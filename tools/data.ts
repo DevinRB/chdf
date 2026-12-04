@@ -310,7 +310,7 @@ const BINARY: Record<string, (a: string, b: string) => string> = {
   div: (a, b) => `Quotient<${a}, ${b}>`,
 };
 const UNARY: Record<string, (a: string) => string> = {
-  ...Object.fromEntries(["neg", "abs", "widen", "floordiv", "mod", "pow"].map((op) => [op, (a: string) => `Out<Expr<${a}, false>["${op}"]>`])),
+  ...Object.fromEntries(["neg", "abs", "widen", "round", "floordiv", "mod", "pow"].map((op) => [op, (a: string) => `Out<Expr<${a}, false>["${op}"]>`])),
   sum: (a) => `SumOf<${a}>`,
   mean: (a) => `MeanOf<${a}>`,
 };
@@ -548,12 +548,16 @@ export function functionsTable(contracts: string, types: TypesFile): FunctionsFi
       const opts: FunctionParam[] = [];
       for (const param of signature.parameters) {
         const typeNode = param.type!;
+        const pName = param.name.getText();
         if (ts.isTypeLiteralNode(typeNode)) for (const field of typeNode.members) opts.push(one(field.name!.getText(), (field as ts.PropertySignature).type!.getText(), true));
-        else (/DurationInput$/.test(typeNode.getText()) ? opts : args).push(one(param.name.getText(), typeNode.getText(), param.questionToken !== undefined));
+        else (/DurationInput$/.test(typeNode.getText()) || pName === "unit" || pName === "decimals" ? opts : args).push(one(pName, typeNode.getText(), param.questionToken !== undefined || param.dotDotDotToken !== undefined));
       }
       const out = signature.type;
-      if (!out || !ts.isTypeReferenceNode(out) || out.typeName.getText() !== "Expr" || out.typeArguments?.length !== 2) throw new Error(`functions: ${name} does not return Expr<T, N>.`);
-      const [result, isNull] = out.typeArguments.map((arg) => arg.getText()) as [string, string];
+      const isExpr = out && ts.isTypeReferenceNode(out) && out.typeName.getText() === "Expr" && out.typeArguments?.length === 2;
+      const isVal = out && ts.isTypeReferenceNode(out) && out.typeName.getText() === "Val" && out.typeArguments?.length === 3;
+      if (!isExpr && !isVal) throw new Error(`functions: ${name} does not return Expr<T, N> or Val<K, T, N>.`);
+      const typeArgs = isVal ? out.typeArguments!.slice(1) : out.typeArguments!;
+      const [result, isNull] = typeArgs.map((arg) => arg.getText()) as [string, string];
       return { receivers, args, options: opts, result, nullable: isNull === "true" ? "always" : "receiver" };
     });
   }
@@ -752,7 +756,7 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
 
   // Top-level constructors & namespaces.
   const constructors: Record<string, string> = {};
-  const ctorNames = ["tableRef", "catalog", "connect", "lit", "ago", "count", "rowNumber", "rank", "denseRank", "asc", "desc", "when", "expr", "where", "sql", "loadPlan", "canonicalize", "planHash", "rolesOf"];
+  const ctorNames = ["tableRef", "catalog", "connect", "lit", "ago", "now", "count", "rowNumber", "rank", "denseRank", "asc", "desc", "when", "expr", "where", "sql", "loadPlan", "canonicalize", "planHash", "rolesOf"];
   for (const name of ctorNames) {
     const decls = funcs.get(name);
     if (!decls?.length) continue;

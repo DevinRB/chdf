@@ -62,14 +62,14 @@
 + chdf 0.5.0\nscan(market, trades).filter(price.ge($from:Float64), symbol.isIn($syms[]?:String), x.eq($p?), y.eq($ q), z.eq($r[]))
 + chdf 0.5.0\nscan(market, trades).filter(`true`.not(), `a``b`.isNull(), fn.isNull(), count.isNull(), `x`@left.isNull())
 + chdf 0.5.0\nscan(market, trades).filter(x.eq(true), y.eq(false), z.eq(null), w.eq(10), v.eq('text'), u.eq([1, 2]), s.eq({ a: 1 }))
-+ chdf 0.5.0\nscan(market, trades).filter(ts.ge(ago(1h)), a.eq(5ns), b.eq(3us), c.eq(2ms), d.eq(1s), e.eq(7m), f.eq(1d), g.eq(1w), h.eq(1q), i.eq(2y))
-+ chdf 0.5.0\nscan(market, days).filter(d.ge(ago(1w, date: 'UTC')), d.lt(ago(0ns, date: 'America/Los_Angeles')))
++ chdf 0.5.0\nscan(market, trades).filter(ts.ge(ago(1h)), ts.lt(now()), a.eq(5ns), b.eq(3us), c.eq(2ms), d.eq(1s), e.eq(7m), f.eq(1d), g.eq(1w), h.eq(1q), i.eq(2y))
++ chdf 0.5.0\nscan(market, days).filter(d.ge(ago(1w, date: 'UTC')), d.lt(now(date: 'America/Los_Angeles')), d.lt(ago(0ns, date: 'America/Los_Angeles')))
 + chdf 0.5.0\nscan(market, trades).filter(price.gt(10))
 
 # ---- methods, calls, lambdas
 + chdf 0.5.0\nscan(market, trades).select(w: qty.cast(Int64), p: price.as(Nullable(Float64)), e: x.cast(Enum8('a' = 1, 'it\\'s' = 2)))
 + chdf 0.5.0\nscan(market, trades).filter(name.str.contains('a':String, ignoreCase: false), name.str . lower().eq('x':String))
-+ chdf 0.5.0\nscan(market, trades).select(k: m.keys(), t: ts.plus(1d), u: ts.minus(2h), at: m.at('k':String), y: ts.dt.year())
++ chdf 0.5.0\nscan(market, trades).select(k: m.keys(), t: ts.plus(1d), u: ts.minus(2h), at: m.at('k':String), y: ts.dt.year(), d: ts.dt.diff(now(), unit: 'h'), s: name.str.concat('-':String, other), r0: price.round(), r2: price.round(decimals: 2))
 + chdf 0.5.0\nscan(market, trades).select(s: name.str.frobnicate())
 + chdf 0.5.0\nscan(market, trades).select(y: xs.arr.map((x) => x.mul(2:Int64)), z: xs.arr.filter((a, b) => a.lt(b)), n: xs.arr.filter(() => true))
 + chdf 0.5.0\nscan(market, trades).select(r: fn.round(price, 2:UInt8), c: fn.now(), q: aggFn.quantileExact(price, params: [0.5:Float64]), p: aggFn.f(params: []))

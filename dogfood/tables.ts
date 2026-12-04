@@ -47,7 +47,7 @@ export const spec = {
     state: column(labels("open", "merged", "closed")),
     created_at: column(utc),
     merged_at: column(`Nullable(${utc})`),
-    hours_open: column("Float64"),
+    closed_at: column(`Nullable(${utc})`),
     closes: column("Nullable(UInt32)", "The first issue its body says it closes (Closes #n)."),
     ci: column(labels("passing", "failing", "pending", "none"), "The workflow runs on its head commit: any failed, else any unfinished, else any passed."),
   },
@@ -94,7 +94,7 @@ export type TableName = keyof typeof spec;
  */
 export const annotations: readonly RoleOverlay[] = [
   { database: DATABASE, table: "issues", roles: { entityKeys: ["number"], eventTime: "created_at", uniqueOrder: true, dimensions: [["kind", { values: ["package", "experiment", "decision", "friction", "bug"] }]] } },
-  { database: DATABASE, table: "pulls", roles: { entityKeys: ["number"], eventTime: "created_at", uniqueOrder: true, measures: [["hours_open", { kind: "additive", unit: "h" }]] } },
+  { database: DATABASE, table: "pulls", roles: { entityKeys: ["number"], eventTime: "created_at", uniqueOrder: true } },
   {
     database: DATABASE,
     table: "runs",
@@ -125,7 +125,7 @@ const semanticFrames = {
       state: t.Enum("open", "merged", "closed"),
       created_at: t.DateTime("UTC"),
       merged_at: t.Nullable(t.DateTime("UTC")),
-      hours_open: t.Float64,
+      closed_at: t.Nullable(t.DateTime("UTC")),
       closes: t.Nullable(t.UInt32),
       ci: t.Enum("passing", "failing", "pending", "none"),
     }),
@@ -152,22 +152,22 @@ export const semantics: readonly TableSemanticsOverlay[] = semanticOverlay(seman
       measures: {
         runs: count(),
         failed: count().where(where`conclusion = 'failure'`),
-        fail_rate: expr`${count().where(where`conclusion = 'failure'`)} / count()`,
-        mean_s: expr`mean(duration_s)`,
-        p95_s: expr`quantile(duration_s, 0.95)`,
+        fail_rate: expr`round(${count().where(where`conclusion = 'failure'`)} / count(), 4)`,
+        mean_s: expr`round(mean(duration_s), 2)`,
+        p95_s: expr`round(quantile(duration_s, 0.95), 2)`,
         slowest_s: expr`max(duration_s)`,
-        range_ratio: expr`(max(duration_s) - min(duration_s)) / mean(duration_s)`,
+        range_ratio: expr`round((max(duration_s) - min(duration_s)) / mean(duration_s), 4)`,
       },
       dimensions: (r) => ({
         hour: r.created_at.dt.hour(),
       }),
     },
     pulls: {
-      measures: {
+      measures: (r) => ({
         merged: count(),
-        median_hours: expr`median(hours_open)`,
-        slowest_hours: expr`max(hours_open)`,
-      },
+        median_hours: r.merged_at.dt.diff(r.created_at, "h").median().round(2),
+        slowest_hours: r.merged_at.dt.diff(r.created_at, "h").max().round(2),
+      }),
       relations: {
         issue: { to: { table: "issues" }, on: { closes: "number" }, expect: "m:1" },
       },

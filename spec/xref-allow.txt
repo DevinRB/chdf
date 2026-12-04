@@ -98,3 +98,7 @@ nullsFirst
 # Decided for M2 and not yet in the contracts: each enters them with the package that builds it (O-26, decision 0065).
 limitBy
 denseRank
+# ClickHouse lowering functions cited in spec/spec.md (decision 0107).
+roundBankers
+reinterpretAsInt64
+concat

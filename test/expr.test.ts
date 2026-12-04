@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ChdfError, count, desc, expr as typedExpr, fn, lit, param, planHash, t, tableRef, when, where, type TFloat } from "../src/index.ts";
+import { ChdfError, count, desc, expr as typedExpr, fn, lit, now, param, planHash, t, tableRef, when, where, type TFloat } from "../src/index.ts";
 import { REDUCTIONS, parseFormula } from "../src/formula.ts";
 import { Engine } from "../dogfood/engine.ts";
 import functions from "../spec/data/functions.json" with { type: "json" };
@@ -382,3 +382,43 @@ test("§5.4 [fixture]: ClickHouse executes SYN2 VWAP, real-estate cap rate, and 
     { market: "Miami", cap_rate_pct: "8", noi_per_sqft: "40" },
   ]);
 });
+
+test("§5.4 [fixture]: formulas support now(), round(), str.concat(), and dt.diff() identically to fluent builders (decision 0107)", () => {
+  const ev = tableRef("market", "ev", {
+    symbol: t.String,
+    tag: t.Nullable(t.String),
+    price: t.Float64,
+    qty: t.UInt32,
+    ts: t.DateTime64(3, "UTC"),
+    d: t.Date,
+  });
+  const cases: readonly [string, () => unknown, (r: any) => unknown][] = [
+    ["now()", () => expr`now()`, () => now()],
+    ["round(price)", () => expr`round(price)`, (r) => r.price.round()],
+    ["round(price, 2)", () => expr`round(price, 2)`, (r) => r.price.round(2)],
+    ["round(price, -1)", () => expr`round(price, -1)`, (r) => r.price.round(-1)],
+    ["str.concat(symbol, '-', 'ok')", () => expr`str.concat(symbol, '-', 'ok')`, (r) => r.symbol.str.concat("-", "ok")],
+    ["str.concat('#', symbol)", () => expr`str.concat('#', symbol)`, (r) => lit("#", t.String).str.concat(r.symbol)],
+    ["str.concat(symbol, tag)", () => expr`str.concat(symbol, ':', tag)`, (r) => r.symbol.str.concat(":", r.tag)],
+    ["dt.diff(now(), ts, 'h')", () => expr`dt.diff(now(), ts, 'h')`, (r) => now().dt.diff(r.ts, "h")],
+    ["dt.diff(ts, '2026-01-01T00:00:00Z', 's')", () => expr`dt.diff(ts, '2026-01-01T00:00:00Z', 's')`, (r) => r.ts.dt.diff("2026-01-01T00:00:00Z", "s")],
+    ["dt.diff(d, '2026-01-01', 'd')", () => expr`dt.diff(d, '2026-01-01', 'd')`, (r) => r.d.dt.diff("2026-01-01", "d")],
+    ["round(dt.diff(now(), ts, 'h'), 2)", () => expr`round(dt.diff(now(), ts, 'h'), 2)`, (r) => now().dt.diff(r.ts, "h").round(2)],
+  ];
+  for (const [label, fromFormula, fromFluent] of cases) {
+    const a = ev.select({ v: fromFormula() as any }).toIR();
+    const b = ev.select((r) => ({ v: fromFluent(r) as any })).toIR();
+    assert.equal(planHash(a), planHash(b), label);
+  }
+  // Aggregate rounding inside expr`...` in .agg().
+  const aggFormula = ev.agg({ avg2: typedExpr`round(mean(price), 2)` });
+  const aggFluent = ev.agg((r) => ({ avg2: r.price.mean().round(2) }));
+  assert.equal(planHash(aggFormula.toIR()), planHash(aggFluent.toIR()));
+  // Refusals in formulas.
+  assert.throws(() => ev.select({ bad: expr`now(1)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => ev.select({ bad: expr`round(price, 1.5)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => ev.select({ bad: expr`str.concat(symbol)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => ev.select({ bad: expr`dt.diff(now(), ts)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => ev.select({ bad: expr`dt.diff(d, '2026-01-01', 'h')` }), (e: ChdfError) => e.code === "E-TYPE");
+});
+

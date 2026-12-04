@@ -150,19 +150,16 @@ export function shape(raw: { issues: RawIssue[]; pulls: RawPull[]; runs: RawRun[
       closed_at: seconds(issue.closed_at),
     };
   });
-  const pulls = raw.pulls.map((pull) => {
-    const end = seconds(pull.merged_at) ?? seconds(pull.closed_at) ?? now;
-    return {
-      number: pull.number,
-      title: pull.title,
-      state: pull.merged_at ? "merged" : pull.state === "closed" ? "closed" : "open",
-      created_at: seconds(pull.created_at),
-      merged_at: seconds(pull.merged_at),
-      hours_open: Math.round(((end - (seconds(pull.created_at) ?? end)) / 3600) * 100) / 100,
-      closes: closes(pull.body)[0] ?? null,
-      ci: ciOf(pull.head?.sha, raw.runs),
-    };
-  });
+  const pulls = raw.pulls.map((pull) => ({
+    number: pull.number,
+    title: pull.title,
+    state: pull.merged_at ? "merged" : pull.state === "closed" ? "closed" : "open",
+    created_at: seconds(pull.created_at),
+    merged_at: seconds(pull.merged_at),
+    closed_at: seconds(pull.closed_at),
+    closes: closes(pull.body)[0] ?? null,
+    ci: ciOf(pull.head?.sha, raw.runs),
+  }));
   const runs = raw.runs
     .filter((run) => run.status === undefined || run.status === "completed")
     .map((run) => ({

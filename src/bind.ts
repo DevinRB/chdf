@@ -41,7 +41,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 /** The node kinds with a lowering. */
 const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|lambda|var|agg|shift|call|aggCall|raw)$/;
 /** The built-ins the printer lowers (spec §5.1, A18, T5). */
-const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like)|bytes\.(len|slice)|dt\.(floor|year|month|day|hour|minute|second)|arr\.(len|at|contains|map|filter)|keys|plus|minus)$/;
+const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like|concat)|bytes\.(len|slice)|dt\.(floor|year|month|day|hour|minute|second|diff)|arr\.(len|at|contains|map|filter)|keys|plus|minus|round)$/;
 const DAY = 86_400_000_000_000n;
 const INT64_MAX = 9_223_372_036_854_775_807n;
 const INT128_MAX = (1n << 127n) - 1n;
@@ -451,6 +451,11 @@ class Binder {
         const litVal = (i: number) => (node.args[i] as Extract<Node, { kind: "lit" }>).value;
         if (/^(str\.(len|lower|upper)|bytes\.len|arr\.len)$/.test(node.name)) return dyn[ns]![method!]!();
         if (node.name === "keys") return hay.keys();
+        if (node.name === "round") return hay.round(node.options.decimals);
+        if (node.name === "str.concat") {
+          const parts = node.args.slice(1).map((a) => ex(a));
+          return dyn["str"]!["concat"]!(...parts);
+        }
         if (node.name === "str.endsWith" || node.name === "str.like") return dyn[ns]![method!]!(litVal(1));
         if (node.name === "str.slice" || node.name === "bytes.slice") return dyn[ns]![method!]!(BigInt(litVal(1) as string), node.args[2] ? BigInt(litVal(2) as string) : undefined);
         if (node.name === "str.startsWith" || node.name === "str.contains") {
@@ -478,6 +483,12 @@ class Binder {
             this.#vars.set(paramName, elem);
             try { return this.ex(lam.body, c, false); } finally { if (prev === undefined) this.#vars.delete(paramName); else this.#vars.set(paramName, prev); }
           });
+        }
+        if (node.name === "dt.diff") {
+          if (hay.rt.kind === "any") return fail("E-TYPE", `dt.diff needs a known date or time type; call .as(...) on the expression first (§6.2).`);
+          const rhs = node.args[1]!;
+          const other = untyped(rhs) ? this.#use(rhs, hay.rt, criterion) : this.ex(rhs, c, false, hay.rt);
+          return dyn["dt"]!["diff"]!(other, node.options.unit);
         }
         if (/^dt\.(year|month|day|hour|minute|second|floor)$/.test(node.name) || node.name === "plus" || node.name === "minus") {
           if (hay.rt.kind === "any") return fail("E-TYPE", `${node.name} needs a known date or time type; call .as(...) on the expression first (§6.2).`);

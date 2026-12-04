@@ -49,7 +49,9 @@ key            = word | backquoted ;
 
 (* ---- a value: a plan, or an operand and the methods called on it, left to right, and an order where it is a sort key *)
 
-value          = plan | operand, { ws, ".", ws, method }, [ ws, ".", ws, order ] ;
+value          = plan
+               | ( "fn" | "aggFn" )
+               | operand, { ws, ".", ws, method }, [ ws, ".", ws, order ] ;
 operand        = typed | column | parameter | lambda | call | list | record
                | duration | number | string | "true" | "false" | "null" ;
 (* Where its NULLs go, the last said. *)
@@ -58,7 +60,9 @@ order          = ( "asc" | "desc" ), ws, none, { ws, ".", ws, ( "nullsFirst" | "
 (* A literal is its canonical text and its type, which the server writes: 10:Float64, 'SPY':String. *)
 typed          = ( number | string ), ws, ":", ws, type ;
 (* A column by its name, and on one side of a join by its side. A name that is a keyword is in backquotes. *)
-column         = ( word - keyword | backquoted ), [ "@", ( "left" | "right" ) ] ;
+column         = ( word - reserved | backquoted ), [ "@", ( "left" | "right" ) ]
+               | ( "fn" | "aggFn" ), "@", ( "left" | "right" ) ;
+reserved       = keyword | "fn" | "aggFn" ;
 keyword        = "true" | "false" | "null" ;
 (* A parameter: [] for a list, ? where it may be omitted, and its type where it has one. *)
 parameter      = "$", ws, word, [ "[]" ], [ "?" ], [ ":", ws, type ] ;
@@ -66,6 +70,7 @@ lambda         = "(", ws, [ word, { ws, ",", ws, word } ], ws, ")", ws, "=>", ws
 
 call           = ( "count(" | "rowNumber(" | "rank(" | "denseRank(" ), ws, [ option, { ws, ",", ws, option } ], ws, ")", reduced
                | "ago(", ws, value, [ ws, ",", ws, "date", ws, ":", ws, string ], ws, ")"
+               | "now(", ws, [ "date", ws, ":", ws, string, ws ], ")"
                | "case(", ws, [ value, { ws, ",", ws, value }, [ ws, ",", ws, otherwise ] | otherwise ], ws, ")"
                | "sql(", ws, [ value, { ws, ",", ws, value } ], ws, ")"
                | ( "fn" | "aggFn" ), ws, ".", ws, word, ws, "(", ws, [ value, { ws, ",", ws, value }, [ ws, ",", ws, given ] | given ], ws, ")" ;
@@ -94,7 +99,7 @@ reduction      = "count" | "sum" | "mean" | "min" | "max" | "nunique" | "quantil
                | "wavg" | "first" | "last" | "ewm" ;
 (* A reduction, and only a reduction, takes the rows it reads and whether it reads each value once. *)
 reduced        = { ws, ".", ws, ( "where", ws, one | "distinct", ws, none ) } ;
-builtin        = ( "str" | "dt" | "arr" | "bytes" ), ws, ".", ws, word | "keys" | "plus" | "minus" ;
+builtin        = ( "str" | "dt" | "arr" | "bytes" ), ws, ".", ws, word | "keys" | "plus" | "minus" | "round" ;
 one            = "(", ws, value, ws, ")" ;
 none           = "(", ws, ")" ;
 

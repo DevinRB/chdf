@@ -7,7 +7,7 @@
 // it in a child process. What it draws is decided by the seed alone.
 
 import { ChdfError } from "../src/errors.ts";
-import { Ex, ago, count, law, literal, param, ranking, when } from "../src/expr.ts";
+import { Ex, ago, count, law, literal, now, param, ranking, when } from "../src/expr.ts";
 import { formula, within } from "../src/formula.ts";
 import { proofOf, tableRef, type Fr } from "../src/frame.ts";
 import { canonicalize } from "../src/plan.ts";
@@ -46,6 +46,8 @@ export type X =
   | { readonly x: "rank"; readonly kernel: "rowNumber" | "rank" | "denseRank"; readonly orderBy: readonly SortSpec[] }
   /** `ago(back)`: now minus a length, measured from `REFERENCE_NOW` (§11.3). */
   | { readonly x: "ago"; readonly back: string }
+  /** `now()`: current instant measured from `REFERENCE_NOW` (§11.3, decision 0107). */
+  | { readonly x: "now" }
   /** `when([[c, v], ...], otherwise?)`. */
   | { readonly x: "when"; readonly branches: readonly (readonly [X, X])[]; readonly otherwise?: X }
   /** `arr.map(x => body)` or `arr.filter(x => body)`. */
@@ -312,6 +314,9 @@ function build(x: X, row: Row, left?: Row, lam?: Ex): any {
     case "ago":
       reached.add("ago");
       return ago(x.back);
+    case "now":
+      reached.add("now");
+      return now();
     case "when": {
       reached.add("when");
       const branches = x.branches.map(([c, v]) => [build(c, row, left, lam), build(v, row, left, lam)] as const);
@@ -357,7 +362,7 @@ function argument(arg: Arg, row: Row, left?: Row, lam?: Ex): unknown {
 /** The methods a formula writes as operators (spec §5.4). */
 const OPERATORS: Readonly<Record<string, string>> = { add: "+", sub: "-", mul: "*", div: "/", mod: "%", pow: "^", eq: "=", ne: "!=", lt: "<", le: "<=", gt: ">", ge: ">=", and: "and", or: "or" };
 /** The built-ins a formula calls with their receiver first, where their arguments are values. */
-const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "bytes.len", "bytes.slice", "arr.len", "arr.at", "arr.contains", "keys", "plus", "minus"]);
+const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "str.concat", "bytes.len", "bytes.slice", "arr.len", "arr.at", "arr.contains", "keys", "plus", "minus", "round"]);
 
 /**
  * `x` written as a formula and read by `expr` (spec §5.4, decision 0059), held to the tree its fluent form builds: an operator
@@ -1371,7 +1376,7 @@ export function exprCase(seed: number, options: Omit<Options, "accept" | "types"
   const xRt = frame.cols.find((c) => c.name === "x")!.rt;
 
   const strExpr = (): X | undefined => {
-    const k = Math.floor(next() * 7);
+    const k = Math.floor(next() * 8);
     if (k === 0) return valid(call("str.len", col("s")));
     if (k === 1) return valid(call("str.upper", col("s")));
     if (k === 2) {
@@ -1381,6 +1386,7 @@ export function exprCase(seed: number, options: Omit<Options, "accept" | "types"
     if (k === 3) return valid(call("str.endsWith", col("s"), { v: pick(["a", "b", "Y", "日本", "", "\0"]) }));
     if (k === 4) return valid(call("str.like", col("s"), { v: pick(["a%", "%a", "_a%", "S_Y", "a\\_%", "a\\%%", "%"]) }));
     if (k === 5) return valid(call("bytes.len", col("s")));
+    if (k === 6) return valid(next() < 0.5 ? call("str.concat", col("s"), { v: "-" }, { v: pick(["ok", "日本", ""]) }) : call("str.concat", col("s"), col("s")));
     // Keep bytes.slice on valid UTF-8 boundaries (ASCII strings or FixedString).
     if (strings === ascii || sRt.text.startsWith("FixedString")) {
       const start = pick([1, 2, -1, 0]);
@@ -1419,13 +1425,18 @@ export function exprCase(seed: number, options: Omit<Options, "accept" | "types"
   };
 
   const condNanExpr = (): X | undefined => {
-    const k = Math.floor(next() * 4);
+    const k = Math.floor(next() * 5);
     if (k === 0) return valid(call("isNaN", col("f")));
     if (k === 1) return valid(call("nanToNull", col("f")));
     if (k === 2) {
       const target = next() < 0.5 ? col("n") : col("s");
       const fill = target.x === "col" && target.name === "n" ? { v: 0 } : { v: "fallback" };
       return valid(call("fillNull", target, fill));
+    }
+    if (k === 3) {
+      if (xRt.kind === "decimal") return valid(call("round", col("x"), { v: pick([0, 1, 2]) }));
+      if (next() < 0.35) return valid(call("round", col("n"), { v: 0 }));
+      return valid(next() < 0.5 ? call("round", col("f")) : call("round", col("f"), { v: pick([0, -1, -2]) }));
     }
     const c1 = call("gt", col("n"), { v: 2 });
     const c2 = call("eq", col("n"), { v: 0 });
@@ -1540,12 +1551,13 @@ export function temporalCase(seed: number): Case {
   const zones = ["UTC", "America/New_York", "Asia/Kolkata", "Europe/Paris"] as const;
 
   const datePartExpr = (): X | undefined => {
-    const k = Math.floor(next() * 6);
+    const k = Math.floor(next() * 7);
     if (k === 0) return valid(call("dt.year", col("d")));
     if (k === 1) return valid(call("dt.month", col("d")));
     if (k === 2) return valid(call("dt.day", col("d")));
     if (k === 3) return valid(call("plus", col("d"), { v: pick(["1d", "7d", "1mo", "1q", "1y"]) }));
     if (k === 4) return valid(call("minus", col("d"), { v: pick(["1d", "7d", "1mo", "1q", "1y"]) }));
+    if (k === 5) return valid(call("dt.diff", col("d"), { v: "2026-01-01" }, { v: pick(["d", "w"]) }));
     const step = pick(["1d", "1w", "1mo", "1q", "1y", "1h"] as const);
     return valid(next() < 0.5 ? call("dt.floor", col("d"), { v: step }) : call("dt.floor", col("d"), { v: step }, { o: { tz: pick(zones) } }));
   };
@@ -1568,6 +1580,10 @@ export function temporalCase(seed: number): Case {
 
   const shiftExpr = (): X | undefined => {
     const target = next() < 0.45 ? col("ts") : col("ts64");
+    if (next() < 0.35) {
+      const unit = pick(["ns", "us", "ms", "s", "m", "h", "d", "w"] as const);
+      return valid(next() < 0.5 ? call("dt.diff", { x: "now" }, target, { v: unit }) : call("dt.diff", target, col("ts"), { v: unit }));
+    }
     const op = next() < 0.5 ? "plus" : "minus";
     const len = pick(["500ms", "1.5s", "5ms", "250us", "10ns", "30s", "2h", "1d", "1mo", "1q", "1y"] as const);
     return valid(call(op, target, { v: len }));

@@ -27,6 +27,7 @@ import {
   law,
   lit,
   loadPlan,
+  now,
   param,
   parseSource,
   planHash,
@@ -88,6 +89,7 @@ import {
   type TemporalKey,
   type TFloat,
   type TInt,
+  type TimeDiffUnit,
   type TOpaque,
   type TStr,
   type TTime,
@@ -1319,6 +1321,88 @@ const core0015Roles: Roles = {
 
 const syn3 = [syn3Model, syn3Sum1, syn3Sum2, syn3Piped, syn3Roll1, syn3Roll2, syn3RollPiped, syn3Validated, syn3FromReq, syn3Desc, syn3Overlay, syn3CallbackFree, core0015Roles];
 
+// ---------------------------------------------------------------------------
+// M2 expression ergonomics (decision 0107): now(), dt.diff(), round(), str.concat()
+// ---------------------------------------------------------------------------
+
+const m2Events = tableRef("market", "events", {
+  id: t.UInt32,
+  name: t.String,
+  tag: t.Nullable(t.String),
+  px: t.Decimal(18, 4),
+  fee: t.Nullable(t.Float64),
+  ts: t.DateTime64(3, "UTC"),
+  closed_at: t.Nullable(t.DateTime("UTC")),
+  d: t.Date,
+  d_end: t.Nullable(t.Date32),
+});
+
+const m2Now = now();
+assert<Equal<typeof m2Now, Expr<TTime, false>>>();
+const m2Unit: TimeDiffUnit = "h";
+
+const m2Rounded = m2Events.select((r) => ({
+  id0: r.id.round(),
+  idNeg: r.id.round(-1),
+  px2: r.px.round(2),
+  fee1: r.fee.round(1),
+  // @ts-expect-error round is only on numeric expressions
+  badStr: r.name.round(),
+}));
+assert<Equal<typeof m2Rounded.c.id0, Expr<TInt<32, false>, false>>>();
+assert<Equal<typeof m2Rounded.c.idNeg, Expr<TInt<32, false>, false>>>();
+assert<Equal<typeof m2Rounded.c.px2, Expr<TDecimal, false>>>();
+assert<Equal<typeof m2Rounded.c.fee1, Expr<TFloat, true>>>();
+
+const m2RoundedAgg = m2Events.agg((r) => ({
+  avgFee: r.fee.mean().round(2),
+  avgPx: r.px.mean().round(2),
+  maxId: r.id.max().round(-1),
+}));
+assert<Equal<typeof m2RoundedAgg.c.avgFee, Expr<TFloat, true>>>();
+assert<Equal<typeof m2RoundedAgg.c.avgPx, Expr<TDecimal, true>>>();
+assert<Equal<typeof m2RoundedAgg.c.maxId, Expr<TInt<32, false>, true>>>();
+
+const m2Concat = m2Events.select((r) => ({
+  plain: r.name.str.concat("-", "ok"),
+  prefixed: lit("#", t.String).str.concat(r.id.cast(t.String)),
+  withNull: r.name.str.concat(":", r.tag),
+  onNull: r.tag.str.concat("!"),
+  // @ts-expect-error str.concat requires at least one part
+  empty: r.name.str.concat(),
+  // @ts-expect-error str.concat rejects numeric parts
+  badPart: r.name.str.concat(r.id),
+}));
+assert<Equal<typeof m2Concat.c.plain, Expr<TStr, false>>>();
+assert<Equal<typeof m2Concat.c.prefixed, Expr<TStr, false>>>();
+assert<Equal<typeof m2Concat.c.withNull, Expr<TStr, true>>>();
+assert<Equal<typeof m2Concat.c.onNull, Expr<TStr, true>>>();
+
+const m2Diff = m2Events.select((r) => ({
+  ageH: now().dt.diff(r.ts, m2Unit),
+  ageLit: r.ts.dt.diff("2026-01-01T00:00:00Z", "s"),
+  ageParam: r.ts.dt.diff(param("since"), "ms"),
+  closedH: r.closed_at.dt.diff(r.ts, "h"),
+  days: r.d.dt.diff("2026-01-01", "d"),
+  weeks: r.d_end.dt.diff(r.d, "w"),
+  // @ts-expect-error DateAccessors.dt.diff does not accept sub-day units
+  badDateUnit: r.d.dt.diff("2026-01-01", "h"),
+  // @ts-expect-error TimeAccessors.dt.diff rejects Date expressions
+  badMixed1: r.ts.dt.diff(r.d, "d"),
+  // @ts-expect-error DateAccessors.dt.diff rejects Time expressions
+  badMixed2: r.d.dt.diff(r.ts, "d"),
+  // @ts-expect-error unknown time diff unit rejected
+  badUnit: r.ts.dt.diff(now(), "y"),
+}));
+assert<Equal<typeof m2Diff.c.ageH, Expr<TFloat, false>>>();
+assert<Equal<typeof m2Diff.c.ageLit, Expr<TFloat, false>>>();
+assert<Equal<typeof m2Diff.c.ageParam, Expr<TFloat, false>>>();
+assert<Equal<typeof m2Diff.c.closedH, Expr<TFloat, true>>>();
+assert<Equal<typeof m2Diff.c.days, Expr<TFloat, false>>>();
+assert<Equal<typeof m2Diff.c.weeks, Expr<TFloat, true>>>();
+
+const m2Ergonomics = [m2Now, m2Rounded, m2RoundedAgg, m2Concat, m2Diff];
+
 export {
   forged,
   staleManifest,
@@ -1361,4 +1445,5 @@ export {
   syn1,
   syn2,
   syn3,
+  m2Ergonomics,
 };

@@ -167,8 +167,8 @@ test("§3.1 rule 7 [fixture]: dogfood semantic model summarize() expands to iden
     .groupBy("workflow")
     .agg({
       runs: count(),
-      fail_rate: expr`${count().where(where`conclusion = 'failure'`)} / count()`,
-      range_ratio: expr`(max(duration_s) - min(duration_s)) / mean(duration_s)`,
+      fail_rate: expr`round(${count().where(where`conclusion = 'failure'`)} / count(), 4)`,
+      range_ratio: expr`round((max(duration_s) - min(duration_s)) / mean(duration_s), 4)`,
     })
     .sortBy("workflow");
   const ciRatesSem = dogfoodSdb.chdf.runs.summarize({ by: "workflow", measures: ["runs", "fail_rate", "range_ratio"] });
@@ -177,7 +177,7 @@ test("§3.1 rule 7 [fixture]: dogfood semantic model summarize() expands to iden
 
   const reviewHand = pulls
     .filter({ state: "merged" })
-    .agg({ merged: count(), median_hours: expr`median(hours_open)`, slowest_hours: expr`max(hours_open)` });
+    .agg((r) => ({ merged: count(), median_hours: r.merged_at.dt.diff(r.created_at, "h").median().round(2), slowest_hours: r.merged_at.dt.diff(r.created_at, "h").max().round(2) }));
   const reviewSem = dogfoodSdb.chdf.pulls.summarize({ where: { state: "merged" }, measures: ["merged", "median_hours", "slowest_hours"] });
   assert.equal(planHash(reviewSem.toIR()), planHash(reviewHand.toIR()));
 

@@ -214,7 +214,14 @@ function replayNode(node: Node, cols: Readonly<Record<string, Ex>>, vars: Readon
         return (target as unknown as DynMethods)[node.name]!(durStr(opt.length!));
       }
       if (node.name === "keys") return (target as unknown as DynMethods)["keys"]!();
+      if (node.name === "round") return (target as unknown as DynMethods)["round"]!(opt.decimals);
       const [ns, method] = node.name.split(".") as [string, string];
+      if (node.name === "dt.diff") {
+        return target[ns]![method]!(ex(rest[0]!), opt.unit!);
+      }
+      if (node.name === "str.concat") {
+        return target[ns]![method]!(...rest.map((a) => ex(a)));
+      }
       const callArgs = rest.map(argVal);
       if (node.name === "dt.floor") {
         return target[ns]![method]!(durStr(opt.every!), opt.tz ? { tz: opt.tz } : undefined);

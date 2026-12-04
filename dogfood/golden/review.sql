@@ -4,11 +4,15 @@
 --   chdf 0.5.0
 --   scan(chdf, pulls)
 --     .filter(state.eq('merged':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)))
---     .agg(merged: count(), median_hours: hours_open.quantile(p: '0.5'), slowest_hours: hours_open.max())
--- plan 2b37bd1ff801451a3b4b1de0138d7583
-SELECT count() AS `merged`, quantileExactInclusiveOrNull({_chdf_p1:Float64})(_chdf_0.`hours_open`) AS `median_hours`, maxOrNull(_chdf_0.`hours_open`) AS `slowest_hours` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'merged' = 2, 'closed' = 3)})
+--     .agg(merged: count(), median_hours: merged_at.dt.diff(created_at, unit: 'h').quantile(p: '0.5').round(decimals: 2), slowest_hours: merged_at.dt.diff(created_at, unit: 'h').max().round(decimals: 2))
+-- plan 4b5b1adf77fcad28ebea0a2427c8c165
+SELECT count() AS `merged`, roundBankers(quantileExactInclusiveOrNull({_chdf_p2:Float64})((toFloat64((toInt64(_chdf_0.`merged_at`) - toInt64(_chdf_0.`created_at`))) / {_chdf_p1:Float64})), {_chdf_p3:Int8}) AS `median_hours`, roundBankers(maxOrNull((toFloat64((toInt64(_chdf_0.`merged_at`) - toInt64(_chdf_0.`created_at`))) / {_chdf_p4:Float64})), {_chdf_p5:Int8}) AS `slowest_hours` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'merged' = 2, 'closed' = 3)})
 -- _chdf_p0 Enum8('open' = 1, 'merged' = 2, 'closed' = 3) = "merged"
--- _chdf_p1 Float64 = "0.5"
+-- _chdf_p1 Float64 = "3600"
+-- _chdf_p2 Float64 = "0.5"
+-- _chdf_p3 Int8 = "2"
+-- _chdf_p4 Float64 = "3600"
+-- _chdf_p5 Int8 = "2"
 -- on the fixture:
 --   merged	median_hours	slowest_hours
 --   2	4	6

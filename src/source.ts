@@ -154,7 +154,12 @@ function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set())
     case "var": return node["name"] as string;
     case "lit": return `${NUMBER_LIKE.test(node["value"] as string) ? node["value"] : quote(node["value"] as string)}:${node["type"]}`;
     case "param": return `$${node["name"]}${node["many"] ? "[]" : ""}${node["optional"] ? "?" : ""}${node["type"] !== undefined ? `:${node["type"]}` : ""}`;
-    case "relativeTime": return `ago(${duration(node["back"] as Obj)}${node["date"] === undefined ? "" : `, date: ${quote(node["date"] as string)}`})`;
+    case "relativeTime": {
+      const back = node["back"] as Obj;
+      const date = node["date"] as string | undefined;
+      if (back["ns"] === "0") return `now(${date === undefined ? "" : `date: ${quote(date)}`})`;
+      return `ago(${duration(back)}${date === undefined ? "" : `, date: ${quote(date)}`})`;
+    }
     case "unary": return `${ex(node["arg"]!)}.${UN[node["op"] as string]}()`;
     case "bin": return `${ex(node["lhs"]!)}.${BIN[node["op"] as string]}(${ex(node["rhs"]!)})`;
     case "decimalDiv": return `${ex(node["num"]!)}.decimalDiv(${ex(node["den"]!)}, scale: ${node["scale"]}, rounding: ${quote(node["rounding"] as string)})`;
@@ -385,6 +390,13 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
           if (date && typeof date.value !== "string") return refuse("ago() date option must be a quoted time zone string");
           return { kind: "relativeTime", back: json(back[0]!), ...(date ? { date: date.value as string } : {}) };
         }
+        case "now": {
+          if (given.length === 0) return { kind: "relativeTime", back: { kind: "fixed", ns: "0" } };
+          if (given.length === 1 && given[0]!.name === "date" && typeof given[0]!.value === "string") {
+            return { kind: "relativeTime", back: { kind: "fixed", ns: "0" }, date: given[0]!.value as string };
+          }
+          return refuse("now() takes no positional arguments (optional date: 'zone' only)");
+        }
         case "case": {
           // What it is otherwise, where it says, comes last.
           const otherwise = given[given.length - 1]?.name === "else" ? given[given.length - 1] : undefined;
@@ -486,7 +498,7 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
         return { kind: "shift", arg: node, n, ...extra };
       }
       default: {
-        if (!/^(str|dt|arr|bytes)\.|^(keys|plus|minus)$/.test(method)) return refuse(`unknown method ${method}`);
+        if (!/^(str|dt|arr|bytes)\.|^(keys|plus|minus|round)$/.test(method)) return refuse(`unknown method ${method}`);
         const positionals = given.filter((arg) => arg.name === undefined);
         return { kind: "builtin", name: method, args: [node, ...positionals.map((arg) => json(arg.value))], options: record(given.filter((arg) => arg.name !== undefined), method) };
       }

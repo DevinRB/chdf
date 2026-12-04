@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChdfError, build, count, law, lit, loadPlan, param, t, tableRef, wireParams, type CompiledQuery as Compiled, type Plan } from "../src/index.ts";
+import { ChdfError, ago, build, count, law, lit, loadPlan, now, param, planHash, t, tableRef, wireParams, type CompiledQuery as Compiled, type Plan } from "../src/index.ts";
 import { parseSource } from "../src/source.ts";
 import { compile } from "../src/bind.ts";
 import { REWRITE_MOST, slotType, sourceKey, type Col } from "../src/sql.ts";
@@ -1024,3 +1024,86 @@ test("L13 [fixture]: let1/let2 inline short pure scalar operands without arrayMa
   assert.ok(qAgg.sql.includes("arrayMap("), `aggregate inside let1 should use arrayMap: ${qAgg.sql}`);
   assert.deepEqual(mapFaults(qAgg, aggInLet.toIR()), []);
 });
+
+test("L8, L10, L15, S15, S25, S27 [fixture]: now(), dt.diff(), round(), and str.concat() SQL shapes, parameter binding, source maps, and refusals (decision 0107)", () => {
+  const events = tableRef("market", "ev", {
+    n: t.UInt32,
+    px: t.Float64,
+    dec: t.Decimal(18, 4),
+    s: t.String,
+    fs: t.FixedString(4),
+    ns: t.Nullable(t.String),
+    dt: t.DateTime("UTC"),
+    dt2: t.DateTime("UTC"),
+    ts: t.DateTime64(3, "UTC"),
+    nts: t.Nullable(t.DateTime64(6, "UTC")),
+    d: t.Date,
+    d32: t.Date32,
+  });
+
+  // 1. now() compiles purely against sql({ now }) into {_chdf_now:DateTime64(9, 'UTC')} and matches last().
+  const qNow = events.filter((r) => r.ts.ge(ago("1h")).and(r.ts.lt(now())));
+  const qLast = events.last("1h", { on: "ts" });
+  assert.equal(planHash(qNow.toIR()), planHash(qLast.toIR()), "now() shares canonical IR with last() upper bound");
+  const cNow = qNow.sql({ now: "2026-11-25T12:00:00Z" });
+  assert.match(cNow.sql, /\{_chdf_now:DateTime64\(9, 'UTC'\)\}/);
+  assert.deepEqual(cNow.params.find((p) => p.name === "_chdf_now"), { name: "_chdf_now", type: "DateTime64(9, 'UTC')", value: "1795608000000000000" });
+  assert.deepEqual(mapFaults(cNow, qNow.toIR()), []);
+
+  // 2. round() and round(0) produce identical IR/planHash and emit roundBankers(x); non-zero decimals bind Int8.
+  const r0a = events.select((r) => ({ v: r.px.round() }));
+  const r0b = events.select((r) => ({ v: r.px.round(0) }));
+  assert.equal(planHash(r0a.toIR()), planHash(r0b.toIR()));
+  assert.match(r0a.sql().sql, /\broundBankers\(_chdf_0\.`px`\)/);
+  const r2 = events.select((r) => ({ p: r.px.round(2), d: r.dec.round(-1) }));
+  const cR2 = r2.sql();
+  assert.match(cR2.sql, /roundBankers\(_chdf_0\.`px`, \{_chdf_p0:Int8\}\)/);
+  assert.match(cR2.sql, /roundBankers\(_chdf_0\.`dec`, \{_chdf_p1:Int8\}\)/);
+  assert.deepEqual(cR2.params, [
+    { name: "_chdf_p0", type: "Int8", value: "2" },
+    { name: "_chdf_p1", type: "Int8", value: "-1" },
+  ]);
+  assert.deepEqual(mapFaults(cR2, r2.toIR()), []);
+
+  // 3. str.concat() wraps FixedString via substring(x, 1) and parameterizes hostile strings (L8).
+  const hostile = "'; DROP TABLE market.ev; --";
+  const qCat = events.select((r) => ({
+    a: lit("#", t.String).str.concat(r.n.cast(t.String), hostile),
+    b: r.fs.str.concat("-", r.ns),
+  }));
+  const cCat = qCat.sql();
+  assert.ok(!cCat.sql.includes("DROP TABLE"), "hostile string must be parameterized (L8)");
+  assert.match(cCat.sql, /\bconcat\(\{_chdf_p0:String\}, toString\(_chdf_0\.`n`\), \{_chdf_p1:String\}\)/);
+  assert.match(cCat.sql, /\bconcat\(substring\(_chdf_0\.`fs`, 1\), \{_chdf_p2:String\}, _chdf_0\.`ns`\)/);
+  assert.deepEqual(mapFaults(cCat, qCat.toIR()), []);
+
+  // 4. dt.diff() shapes: Date->Date32, DateTime/DateTime->Int64, DateTime64->Int128+reinterpretAsInt64, S25 untyped param.
+  const qDiff = events.select((r) => ({
+    dtSec: r.dt.dt.diff(r.dt2, "s"),
+    tsMs: r.ts.dt.diff(param("since"), "ms"),
+    ntsH: r.nts.dt.diff(r.dt, "h"),
+    nowH: now().dt.diff(r.ts, "h"),
+    days: r.d32.dt.diff(r.d, "d"),
+    weeks: r.d.dt.diff("2026-01-01", "w"),
+  })).bind({ since: "2026-11-25T00:00:00.000Z" });
+  const cDiff = qDiff.sql({ now: "2026-11-25T12:00:00Z" });
+  assert.match(cDiff.sql, /toFloat64\(\(toInt64\(_chdf_0\.`dt`\) - toInt64\(_chdf_0\.`dt2`\)\)\)/);
+  assert.match(cDiff.sql, /reinterpretAsInt64\(_chdf_0\.`ts`\)/);
+  assert.match(cDiff.sql, /\{since:DateTime64\(3, 'UTC'\)\}/, "S25 untyped param inferred from receiver DateTime64(3, 'UTC')");
+  assert.match(cDiff.sql, /toInt64\(toDate32\(_chdf_0\.`d32`\)\) - toInt64\(toDate32\(_chdf_0\.`d`\)\)/);
+  assert.deepEqual(mapFaults(cDiff, qDiff.toIR()), []);
+
+  // 5. Refusals (E-TYPE).
+  assert.equal(code(() => events.select((r) => ({ bad: r.px.round(31) }))), "E-TYPE");
+  assert.equal(code(() => events.select((r) => ({ bad: r.px.round(-31) }))), "E-TYPE");
+  assert.equal(code(() => events.select((r) => ({ bad: r.px.round(1.5) }))), "E-TYPE");
+  assert.equal(code(() => events.select((r) => ({ bad: r.px.round(Number.NaN) }))), "E-TYPE");
+  assert.equal(code(() => events.select((r) => ({ bad: r.px.round(Number.POSITIVE_INFINITY) }))), "E-TYPE");
+  assert.equal(code(() => (events as any).select((r: any) => ({ bad: r.s.str.concat() }))), "E-TYPE");
+  assert.equal(code(() => (events as any).select((r: any) => ({ bad: r.s.str.concat(r.n) }))), "E-TYPE");
+  assert.equal(code(() => (events as any).select((r: any) => ({ bad: r.d.dt.diff(r.d32, "h") }))), "E-TYPE");
+  assert.equal(code(() => (events as any).select((r: any) => ({ bad: r.ts.dt.diff(r.d, "d") }))), "E-TYPE");
+  assert.equal(code(() => (events as any).select((r: any) => ({ bad: r.d.dt.diff(r.ts, "d") }))), "E-TYPE");
+  assert.equal(code(() => (events as any).select((r: any) => ({ bad: r.ts.dt.diff(now(), "y") }))), "E-TYPE");
+});
+

@@ -1,6 +1,6 @@
-// Written by chdf pull: the static types of a catalog snapshot (catalogVersion e50de6ef8fde665c9a27734cecd71b5b). Do not edit: pull again.
+// Written by chdf pull: the static types of a catalog snapshot (catalogVersion 9ed8cea9b1357afc63e32701e8593048). Do not edit: pull again.
 
-import type { ColType, TArray, TBool, TEnum, TFloat, TInt, TStr, TTime } from "../src/index.ts";
+import type { ColType, TArray, TBool, TEnum, TInt, TStr, TTime } from "../src/index.ts";
 
 export type Chdf = {
   chdf: {
@@ -44,7 +44,7 @@ export type Chdf = {
       readonly state: ColType<TEnum<"open" | "merged" | "closed">, false>;
       readonly created_at: ColType<TTime, false>;
       readonly merged_at: ColType<TTime, true>;
-      readonly hours_open: ColType<TFloat, false>;
+      readonly closed_at: ColType<TTime, true>;
       readonly closes: ColType<TInt<32, false>, true>;
       readonly ci: ColType<TEnum<"passing" | "failing" | "pending" | "none">, false>;
     };

@@ -19,7 +19,7 @@
 import type { Codec, Duration, FixedDuration, Law, Ledger, SourceMapEntry } from "../spec/contracts.ts";
 import { fnName, ident, paramName, typeText } from "./classify.ts";
 import { fail, notYet } from "./errors.ts";
-import { INSTANT, UNKNOWN, absoluteType, arithmeticType, arrayOf, bucketRt, magnitude, negatedType, nodeType, powerType, quotientType, stepPrecision, sumType, widenedType, zoneOf, type Node, type SortKey } from "./expr.ts";
+import { INSTANT, UNKNOWN, absoluteType, arithmeticType, arrayOf, bucketRt, magnitude, negatedType, nodeType, powerType, quotientType, stepPrecision, sumType, widenedType, zoneOf, type Node, type SortKey, type TimeDiffUnit } from "./expr.ts";
 import { INSPECT, formatCompiledSummary } from "./format.ts";
 import { IR_VERSION, canonicalText, planHash, type PlanNode } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
@@ -2117,6 +2117,12 @@ class Printer {
             const fn = node.name === "str.slice" ? "substringUTF8" : "substring";
             return { sql: [`${fn}(`, node.name === "str.slice" ? text : hay.sql, ", ", argAt(1).sql, ...(len ? [", ", len.sql] : []), ")"], rt: nullable(t.String.rt, n) };
           }
+          case "str.concat": {
+            const asText = (x: Typed): Frag => (/FixedString\(/.test(x.rt.text) ? ["substring(", x.sql, ", 1)"] : x.sql);
+            const rest = node.args.slice(1).map((_, i) => argAt(i + 1));
+            const nulls = n || rest.some((r) => r.rt.nullable);
+            return { sql: ["concat(", ...joined([text, ...rest.map(asText)], ", "), ")"], rt: nullable(t.String.rt, nulls) };
+          }
           case "arr.at": return call2("arrayElementOrNull", hay.sql, nullable(hay.rt.item ?? UNKNOWN));
           case "arr.contains": return call2("has", hay.sql, BOOL, true);
           case "arr.map":
@@ -2148,9 +2154,60 @@ class Printer {
           }
           case "dt.floor":
             return this.#floorTime(hay, node.options.every!, node.options.tz);
+          case "dt.diff": {
+            const other = argAt(1);
+            const unit = node.options.unit!;
+            const resRt = nullable(FLOAT, n || other.rt.nullable);
+            if (hay.rt.kind === "date") {
+              const deltaDays: Frag = ["(toInt64(toDate32(", hay.sql, ")) - toInt64(toDate32(", other.sql, ")))"];
+              return {
+                sql: unit === "d" ? ["toFloat64(", deltaDays, ")"] : ["(toFloat64(", deltaDays, ") / ", this.#litParam("Float64", "7"), ")"],
+                rt: resRt,
+              };
+            }
+            const isDateTime32 = (rt: RType): boolean => !rt.text.startsWith("DateTime64");
+            if (isDateTime32(hay.rt) && isDateTime32(other.rt)) {
+              const deltaSec: Frag = ["(toInt64(", hay.sql, ") - toInt64(", other.sql, "))"];
+              const SEC_DIV: Partial<Record<TimeDiffUnit, string>> = { m: "60", h: "3600", d: "86400", w: "604800" };
+              const SEC_MUL: Partial<Record<TimeDiffUnit, string>> = { ms: "1000", us: "1000000", ns: "1000000000" };
+              if (unit === "s") return { sql: ["toFloat64(", deltaSec, ")"], rt: resRt };
+              if (SEC_DIV[unit]) return { sql: ["(toFloat64(", deltaSec, ") / ", this.#litParam("Float64", SEC_DIV[unit]!), ")"], rt: resRt };
+              return { sql: ["(toFloat64(", deltaSec, ") * ", this.#litParam("Float64", SEC_MUL[unit]!), ")"], rt: resRt };
+            }
+            const toNano128 = (x: Typed): Frag => {
+              if (!x.rt.text.startsWith("DateTime64")) {
+                return ["(toInt128(toInt64(", x.sql, ")) * toInt128(1000000000))"];
+              }
+              const mult = 10n ** BigInt(9 - (x.rt.precision ?? 0));
+              const raw = (v: Frag): Frag => (mult === 1n ? ["toInt128(reinterpretAsInt64(", v, "))"] : ["(toInt128(reinterpretAsInt64(", v, `)) * toInt128(${mult}))`]);
+              return x.rt.nullable ? let1((v) => ["if(isNull(", v, "), NULL, ", raw(["assumeNotNull(", v, ")"]), ")"], x.sql) : raw(x.sql);
+            };
+            const deltaNs: Frag = ["(", toNano128(hay), " - ", toNano128(other), ")"];
+            const UNIT_NS: Record<TimeDiffUnit, string> = {
+              ns: "1",
+              us: "1000",
+              ms: "1000000",
+              s: "1000000000",
+              m: "60000000000",
+              h: "3600000000000",
+              d: "86400000000000",
+              w: "604800000000000",
+            };
+            return {
+              sql: unit === "ns" ? ["toFloat64(", deltaNs, ")"] : ["(toFloat64(", deltaNs, ") / ", this.#litParam("Float64", UNIT_NS[unit]), ")"],
+              rt: resRt,
+            };
+          }
           case "plus":
           case "minus":
             return this.#shiftTime(hay, node.options.length!, node.name === "plus");
+          case "round": {
+            const d = node.options.decimals ?? 0;
+            return {
+              sql: d === 0 ? ["roundBankers(", hay.sql, ")"] : ["roundBankers(", hay.sql, ", ", this.#litParam("Int8", String(d)), ")"],
+              rt: hay.rt,
+            };
+          }
           default: return defect(node satisfies never);
         }
       }

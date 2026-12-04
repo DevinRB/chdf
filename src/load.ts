@@ -16,7 +16,7 @@
 import type { RoleOverlay, LoadOptions, Roles } from "../spec/contracts.ts";
 import { allowedCalls, fnName, ident, illFormed } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
-import { BINARY, BUILTINS, KERNELS, ROUNDINGS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, misplaced, nodeType, type Node } from "./expr.ts";
+import { BINARY, BUILTINS, KERNELS, ROUNDINGS, TIME_DIFF_UNITS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, misplaced, nodeType, type Node } from "./expr.ts";
 import { IR_VERSION, canonicalText, type Plan } from "./plan.ts";
 import { userName } from "./sql.ts";
 import { enumOf, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
@@ -282,31 +282,55 @@ export const TABLES: readonly Record<string, Shape>[] = [
     in: shape({ arg: 1, values: { l: 1 } }),
     at: shape({ base: 1, key: 1 }),
     // chdf's own functions, from a closed list, in safe mode too (L11): what the builder's table says of each (expr.ts).
-    builtin: shape({ name: among(...Object.keys(BUILTINS)), args: { l: 1 }, options: shape({}, { every: DURATION, tz: (value) => tzName(string(value)), length: DURATION }) }, undefined, (made: { name: keyof typeof BUILTINS; args: Written[]; options: object }) => {
-      // Each entry of `args` after the receiver is what the builder's table says it writes there: a literal, of the type
-      // the table fixes where it fixes one, or a lambda of one variable. What depends on the receiver or the value (the
-      // element's type, a start of 1 or more) is a plan-compile check (spec §5.1). The text a `search` looks for is also a
-      // `String` parameter, or the `str.lower` of one or of a literal, since `distinctValues` and `valueCounts` write it so.
-      const { args, options } = BUILTINS[made.name];
-      const given = made.args.slice(1);
-      const text = (arg: Written): boolean => (arg.kind === "lit" || arg.kind === "param") && arg.type === "String";
-      const sought = made.name === "str.startsWith" || made.name === "str.contains";
-      const fits = (arg: Written, token: string): boolean =>
-        token === "fn"
-          ? arg.kind === "lambda" && arg.params?.length === 1
-          : (arg.kind === "lit" && (token === "lit" || arg.type === token)) ||
-            (sought && (text(arg) || (arg.kind === "builtin" && arg.name === "str.lower" && arg.args?.length === 1 && text(arg.args[0]!))));
-      if (
-        made.args.length === 0 ||
-        given.length < args.filter((token) => !token.endsWith("?")).length ||
-        given.length > args.length ||
-        given.some((arg, i) => !fits(arg, args[i]!.replace("?", ""))) ||
-        Object.keys(made.options).some((option) => !options.includes(option) && !options.includes(`${option}!`)) ||
-        options.some((option) => option.endsWith("!") && !Object.hasOwn(made.options, option.slice(0, -1)))
-      ) {
-        refuse(`invalid arguments or options for built-in ${made.name}`);
-      }
-    }),
+    builtin: shape(
+      {
+        name: among(...Object.keys(BUILTINS)),
+        args: { l: 1 },
+        options: shape(
+          {},
+          {
+            every: DURATION,
+            tz: (value) => tzName(string(value)),
+            length: DURATION,
+            unit: among(...TIME_DIFF_UNITS),
+            decimals: (value) => (typeof value === "number" && Number.isInteger(value) && value >= -30 && value <= 30 && value !== 0 ? value : wrong(value, "a non-zero integer between -30 and 30")),
+          },
+        ),
+      },
+      undefined,
+      (made: { name: keyof typeof BUILTINS; args: Written[]; options: object }) => {
+        // Each entry of `args` after the receiver is what the builder's table says it writes there: a literal, of the type
+        // the table fixes where it fixes one, a lambda of one variable, or an expression (`expr` / `expr...`). What depends
+        // on the receiver or the value (the element's type, a start of 1 or more) is a plan-compile check (spec §5.1). The
+        // text a `search` looks for is also a `String` parameter, or the `str.lower` of one or of a literal, since
+        // `distinctValues` and `valueCounts` write it so.
+        const { args, options } = BUILTINS[made.name];
+        const given = made.args.slice(1);
+        const text = (arg: Written): boolean => (arg.kind === "lit" || arg.kind === "param") && arg.type === "String";
+        const sought = made.name === "str.startsWith" || made.name === "str.contains";
+        const variadic = args.length >= 1 && args[args.length - 1]!.startsWith("expr...");
+        const fits = (arg: Written, token: string): boolean =>
+          token === "expr"
+            ? true
+            : token === "fn"
+              ? arg.kind === "lambda" && arg.params?.length === 1
+              : (arg.kind === "lit" && (token === "lit" || arg.type === token)) ||
+                (sought && (text(arg) || (arg.kind === "builtin" && arg.name === "str.lower" && arg.args?.length === 1 && text(arg.args[0]!))));
+        const argsOk = variadic
+          ? given.length >= 1
+          : given.length >= args.filter((token) => !token.endsWith("?")).length &&
+            given.length <= args.length &&
+            given.every((arg, i) => fits(arg, args[i]!.replace("?", "")));
+        if (
+          made.args.length === 0 ||
+          !argsOk ||
+          Object.keys(made.options).some((option) => !options.includes(option) && !options.includes(`${option}!`)) ||
+          options.some((option) => option.endsWith("!") && !Object.hasOwn(made.options, option.slice(0, -1)))
+        ) {
+          refuse(`invalid arguments or options for built-in ${made.name}`);
+        }
+      },
+    ),
     // A server function (§5.5): its name by the grammar here, by the allow-list in safe mode, by the server's list at plan compile.
     // No builder writes parameters to one.
     call: CALL,

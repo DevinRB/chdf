@@ -499,6 +499,7 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   pow: [{ from: "f", nest: (e, r) => e.pow(r.f) }, argument("f", (e, r) => r.f.pow(e))],
   // A type has a widest size: each widen is cast back, so the depth is not bounded by the sizes.
   widen: [{ from: "i", nest: (e) => e.widen().cast(t.Int32) }],
+  round: [{ from: "f", nest: (e) => e.round(2) }, { from: "d", nest: (e) => e.round(2) }, { from: "i", nest: (e) => e.round(-1) }],
   cast: [{ from: "i", nest: (e) => e.cast(t.Int64).cast(t.Int32) }],
   as: [{ from: "f", nest: (e) => e.as(t.Float64) }],
   and: [{ from: "nb", nest: (e, r) => e.and(r.b) }, argument("nb", (e, r) => r.b.and(e))],
@@ -529,7 +530,7 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   plus: [{ from: "day", nest: (e) => e.plus("1d") }, { from: "at", nest: (e) => e.plus("1h") }],
   minus: [{ from: "day", nest: (e) => e.minus("1d") }, { from: "at", nest: (e) => e.minus("1h") }],
   dt: [{ from: "at", nest: (e) => e.dt.floor("1h") }],
-  str: [{ from: "s", nest: (e) => e.str.lower() }, { from: "s", nest: (e) => e.str.slice(1, 3) }],
+  str: [{ from: "s", nest: (e) => e.str.lower() }, { from: "s", nest: (e) => e.str.slice(1, 3) }, { from: "s", nest: (e) => e.str.concat("-") }],
   bytes: [{ from: "s", nest: (e) => e.bytes.slice(1, 3) }],
   arr: [{ from: "a", nest: (e) => e.arr.map((x: any) => x.add(1)) }, { from: "a", nest: (e) => e.arr.filter((x: any) => x.gt(1)) }],
   // Windows over windows.

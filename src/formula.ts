@@ -12,9 +12,9 @@
 
 import { ident } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
-import { BUILTINS, Ex, Placeholder, attachDeferred, count, defer, interpolated, isBool, isDeferred, lit, resolveDeferred, serverCall, type FormulaScope, type Grain } from "./expr.ts";
+import { BUILTINS, Ex, NOW, Placeholder, attachDeferred, count, defer, interpolated, isBool, isDeferred, lit, resolveDeferred, serverCall, type FormulaScope, type Grain } from "./expr.ts";
 import { MAX_DEPTH } from "./load.ts";
-import { ANY, BOOL, nullable } from "./types.ts";
+import { ANY, BOOL, nullable, t } from "./types.ts";
 
 type Names = Readonly<Record<string, unknown>>;
 /** A join's condition: two frames, so a bare name says no side. */
@@ -206,8 +206,8 @@ export function parseFormula(strings: readonly string[]): Formula {
       if (token.kind === "dotted") wrong(`uses member access ${token.text}, which is not supported in formulas`, "Pass the receiver as the first argument (e.g. str.lower(name)), or quote column names containing dots.", at);
       return { kind: "name", text: token.text, at };
     }
-    if (!Object.hasOwn(BUILTINS, token.text) && !REDUCTION_SET.has(token.text) && !FN.test(token.text)) {
-      const near = nearest(token.text, [...Object.keys(BUILTINS), ...REDUCTIONS]);
+    if (!Object.hasOwn(BUILTINS, token.text) && !REDUCTION_SET.has(token.text) && token.text !== "now" && !FN.test(token.text)) {
+      const near = nearest(token.text, [...Object.keys(BUILTINS), ...REDUCTIONS, "now"]);
       fail("E-NAME", `Formula ${JSON.stringify(shown(strings))} calls unknown function ${token.text} at character ${at + 1} (spec §5.4).`, {
         suggestion: `${near ? `Did you mean ${near}? ` : ""}Call expression methods on the result (expr\`x\`.${token.text}()), or prefix server functions with fn.${token.text}.`,
       });
@@ -326,11 +326,19 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
         const args = node.args.map(build);
         if (node.name.startsWith("fn.")) return serverCall(node.name.slice(3), args.map((arg) => (arg instanceof Ex ? arg : valueOf(arg))), false);
         if (REDUCTION_SET.has(node.name)) return buildReduction(node.name, args);
+        if (node.name === "now") {
+          if (args.length !== 0) return fail("E-TYPE", `now() takes no arguments, got ${args.length}.`);
+          return NOW;
+        }
         const name = node.name as keyof typeof BUILTINS;
         if (name === "arr.map" || name === "arr.filter") return fail("E-TYPE", `${name} requires a callback function, which cannot be written inside a formula (spec §5.4).`, { suggestion: `Call it on the expression instead: expr\`xs\`.${name}((x) => ...).` });
         const [receiver, ...rest] = args;
         if (receiver === undefined) return fail("E-TYPE", `${name} requires its receiver as the first argument in a formula: ${name}(x${BUILTINS[name].args.length ? ", ..." : ""}).`);
-        const on = alone(receiver, `The receiver of ${name}`) as unknown as Record<string, Methods>;
+        const on = (
+          name === "str.concat" && !(receiver instanceof Ex) && typeof valueOf(receiver) === "string"
+            ? new Ex(lit(valueOf(receiver), t.String.rt), "row", t.String.rt, false)
+            : alone(receiver, `The receiver of ${name}`)
+        ) as unknown as Record<string, Methods>;
         const [space, method] = name.includes(".") ? (name.split(".") as [string, string]) : [undefined, name];
         const given = rest.map((arg) => (arg instanceof Ex ? arg : valueOf(arg)));
         // A built-in's zone is its last argument, where it takes one: dt.floor(ts, '1h', 'UTC'), dt.year(ts, 'UTC').
