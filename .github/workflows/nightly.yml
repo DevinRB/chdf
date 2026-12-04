@@ -108,3 +108,48 @@ jobs:
         with:
           name: support
           path: support.json
+
+  # Open or update a single issue when a scheduled conformance run fails (#171, decision 0102).
+  alert:
+    name: alert on scheduled failure
+    if: always() && github.event_name == 'schedule' && (needs.cell.result == 'failure' || needs.support.result == 'failure')
+    needs: [cell, support]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cell-*
+          path: cells
+          merge-multiple: true
+        continue-on-error: true
+      - name: Open or update failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          SUMMARY=$(node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const lines = [];
+            if (fs.existsSync("cells")) {
+              for (const f of fs.readdirSync("cells").filter((n) => n.endsWith(".json")).sort()) {
+                const c = JSON.parse(fs.readFileSync(path.join("cells", f), "utf8"));
+                if (c.status === "fail") {
+                  lines.push(`- **${c.server} (${c.version}) / \`${c.profile}\`** — ${c.failed} failing: ${(c.failing || []).join("; ") || "see job logs"}`);
+                }
+              }
+            }
+            console.log(lines.length ? lines.join("\n") : "- One or more conformance jobs failed before uploading a cell report (see run logs).");
+          ')
+          EXISTING=$(gh issue list --state open --label "kind:bug" --search "Nightly conformance matrix failure in:title" --json number --jq '.[0].number // empty')
+          BODY=$(printf "Scheduled conformance matrix failed on %s.\n\n### Failing cells\n%s\n" "${RUN_URL}" "${SUMMARY}")
+          if [[ -n "${EXISTING}" ]]; then
+            gh issue comment "${EXISTING}" --body "${BODY}"
+          else
+            gh issue create --title "Nightly conformance matrix failure" --label "kind:bug" --body "${BODY}"
+          fi
