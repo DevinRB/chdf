@@ -506,7 +506,7 @@ const SCALAR = /^(int|float|decimal|bool|string|enum|date|time|uuid|ip)$/;
 function guarded(arg: { readonly sql: Frag; readonly rt: RType }, list: Frag, simple = true): Frag {
   if (!arg.rt.nullable) return ["(", arg.sql, " IN ", list, ")"];
   const body = (x: Frag): Frag => ["(((", x, " IN ", list, ") OR (isNull(", x, ") AND NULL)) AND materialize(notEmpty(", list, ")))"];
-  return simple ? body(arg.sql) : let1(body(X), arg.sql);
+  return simple ? body(arg.sql) : let1(body, arg.sql);
 }
 
 let everyVerbApart = false;
@@ -2057,9 +2057,10 @@ class Printer {
           case "ABS": return { sql: ["abs(", arg.sql, ")"], rt: absoluteType(arg.rt) };
           case "IS_NAN": return { sql: ["isNaN(", arg.sql, ")"], rt: nullable(BOOL, arg.rt.nullable), uint8Bool: true };
           case "NAN_TO_NULL": {
-            const sql: Frag = this.#isSimple(node.arg, stage)
-              ? (arg.rt.nullable ? ["if(isNaN(", arg.sql, "), NULL, ", arg.sql, ")"] : ["if(isNaN(", arg.sql, "), NULL, toNullable(", arg.sql, "))"])
-              : let1(arg.rt.nullable ? `if(isNaN(${X}), NULL, ${X})` : `if(isNaN(${X}), NULL, toNullable(${X}))`, arg.sql);
+            const sql: Frag = let1(
+              (x) => (arg.rt.nullable ? ["if(isNaN(", x, "), NULL, ", x, ")"] : ["if(isNaN(", x, "), NULL, toNullable(", x, "))"]),
+              arg.sql,
+            );
             return { sql, rt: nullable(arg.rt) };
           }
           default: return defect(node.op);
@@ -2083,12 +2084,14 @@ class Printer {
         const base = this.expr(node.base, below(at, "base"), stage);
         const key = this.expr(node.key, below(at, "key"), stage);
         const item = base.rt.item ?? UNKNOWN;
-        if (this.#isSimple(node.base, stage) && this.#isSimple(node.key, stage)) {
-          const val: Frag = item.nullable ? [base.sql, "[", key.sql, "]"] : ["toNullable(", base.sql, "[", key.sql, "])"];
-          return { sql: ["if(mapContains(", base.sql, ", ", key.sql, "), ", val, ", NULL)"], rt: nullable(item) };
-        }
-        const val = item.nullable ? `${X}[${Y}]` : `toNullable(${X}[${Y}])`;
-        return { sql: let2(`if(mapContains(${X}, ${Y}), ${val}, NULL)`, base.sql, key.sql), rt: nullable(item) };
+        return {
+          sql: let2(
+            (x, y) => ["if(mapContains(", x, ", ", y, "), ", item.nullable ? [x, "[", y, "]"] : ["toNullable(", x, "[", y, "])"], ", NULL)"],
+            base.sql,
+            key.sql,
+          ),
+          rt: nullable(item),
+        };
       }
       case "builtin": {
         // UTF-8 aware (S19, §5.1): `.str` operates by character, `.bytes` by byte. FixedString keeps padding bytes via `substring(x, 1)` (#212).
@@ -2202,7 +2205,7 @@ class Printer {
             : arg.rt.kind === "decimal" ? constant(0, arg.rt)
             : arg.rt.kind === "bool" ? "toBool(0)"
             : `to${arg.rt.text}(0)`;
-          return { sql: let1(`if(isNull(${X}), NULL, accurateCast(ifNull(${X}, ${fallback}), '${innerType}'))`, arg.sql), rt: resRt };
+          return { sql: let1((x) => ["if(isNull(", x, "), NULL, accurateCast(ifNull(", x, `, ${fallback}), '${innerType}'))`], arg.sql), rt: resRt };
         }
         if (resNull) return { sql: ["toNullable(accurateCast(", arg.sql, `, '${innerType}'))`], rt: resRt };
         return { sql: ["accurateCast(", arg.sql, `, '${innerType}')`], rt: resRt };
@@ -2250,16 +2253,19 @@ class Printer {
         });
         const extra = float ? node.values.filter((v) => v.kind !== "lit").length : 0;
         const reuse = !simple && (arg.rt.nullable || (values.length > 0 && extra > 0) || extra > 1);
-        const argX = reuse ? X : arg.sql;
-        const terms: Frag[] = values.length ? [["(", argX, " IN (", ...joined(values.map(([v, where]) => this.expr(v, where, stage, true).sql), ", "), "))"]] : [];
-        // Beside a float, an entry that is not a literal, which only a plan that arrived as data holds (a parameter, bound
-        // or left for later, or any expression), may be either zero: it is an equality with the argument, joined to the rest
-        // by `or`, each `or` of two operands in parentheses. A flat chain of three the server rewrites to `IN` (#130).
-        if (float) node.values.forEach((v, i) => v.kind !== "lit" && terms.push(["(", argX, " = ", this.expr(v, below(at, "values", i), stage, true).sql, ")"]));
-        const combined = terms.reduce((all, term) => ["(", all, " OR ", term, ")"]);
-        if (!arg.rt.nullable) return { sql: reuse ? let1(combined, arg.sql) : combined, rt: BOOL, uint8Bool: true };
-        const withNull: Frag = ["(", combined, " OR (isNull(", argX, ") AND NULL))"];
-        return { sql: reuse ? let1(withNull, arg.sql) : withNull, rt: nullable(BOOL, true), uint8Bool: true };
+        const litSqls = values.map(([v, where]) => this.expr(v, where, stage, true).sql);
+        const extraSqls = float ? node.values.flatMap((v, i) => (v.kind !== "lit" ? [this.expr(v, below(at, "values", i), stage, true).sql] : [])) : [];
+        const buildIn = (argX: Frag): Frag => {
+          const terms: Frag[] = litSqls.length ? [["(", argX, " IN (", ...joined(litSqls, ", "), "))"]] : [];
+          // Beside a float, an entry that is not a literal, which only a plan that arrived as data holds (a parameter, bound
+          // or left for later, or any expression), may be either zero: it is an equality with the argument, joined to the rest
+          // by `or`, each `or` of two operands in parentheses. A flat chain of three the server rewrites to `IN` (#130).
+          for (const rhs of extraSqls) terms.push(["(", argX, " = ", rhs, ")"]);
+          const combined = terms.reduce((all, term) => ["(", all, " OR ", term, ")"]);
+          return arg.rt.nullable ? ["(", combined, " OR (isNull(", argX, ") AND NULL))"] : combined;
+        };
+        const rt = arg.rt.nullable ? nullable(BOOL, true) : BOOL;
+        return { sql: reuse ? let1(buildIn, arg.sql) : buildIn(arg.sql), rt, uint8Bool: true };
       }
       case "agg":
         return this.#agg(node, at, stage);
@@ -2375,11 +2381,17 @@ class Printer {
       const val = this.expr(node.lhs.lhs, below(lhsAt, "lhs"), stage, true);
       const lo = this.expr(node.lhs.rhs, below(lhsAt, "rhs"), stage, true);
       const hi = this.expr(node.rhs.rhs, below(rhsAt, "rhs"), stage, true);
-      const ref: Typed = { sql: X, rt: val.rt };
       const rop = node.rhs.op as "LTE" | "LT";
-      const gte = decimalCompared("GTE", ref, lo) ?? ["(", X, " >= ", lo.sql, ")"];
-      const upper = decimalCompared(rop, ref, hi) ?? ["(", X, rop === "LTE" ? " <= " : " < ", hi.sql, ")"];
-      return { sql: let1(["(", span(lhsAt, gte), " AND ", span(rhsAt, upper), ")"], val.sql), rt: nullable(BOOL, val.rt.nullable || lo.rt.nullable || hi.rt.nullable), uint8Bool: true };
+      return {
+        sql: let1((x) => {
+          const ref: Typed = { sql: x, rt: val.rt };
+          const gte = decimalCompared("GTE", ref, lo) ?? ["(", x, " >= ", lo.sql, ")"];
+          const upper = decimalCompared(rop, ref, hi) ?? ["(", x, rop === "LTE" ? " <= " : " < ", hi.sql, ")"];
+          return ["(", span(lhsAt, gte), " AND ", span(rhsAt, upper), ")"];
+        }, val.sql),
+        rt: nullable(BOOL, val.rt.nullable || lo.rt.nullable || hi.rt.nullable),
+        uint8Bool: true,
+      };
     }
     const compared = /^(EQ|NEQ|[LG]TE?)$/.test(node.op);
     const left = this.expr(node.lhs, this.#child(node, at, "lhs"), stage, compared);
@@ -2477,12 +2489,17 @@ class Printer {
           // deduplicating would merge distinct wide integers above 2^53 (S5, S11). Collect distinct values in full width first,
           // then apply R-7 linear interpolation on the sorted Float64 values.
           const arr: Frag = [`arraySort(arrayMap(${Y} -> toFloat64(${Y}), `, CALL, "groupUniqArray(", arg, ")", OVER, "))"];
-          const interp: Frag = [
-            `arrayMap(${Y} -> if(toUInt64(floor(${Y})) + 1 >= length(${X}), ${X}[length(${X})], ${X}[toUInt64(floor(${Y})) + 1] + (${Y} - floor(${Y})) * (${X}[toUInt64(floor(${Y})) + 2] - ${X}[toUInt64(floor(${Y})) + 1])), [(length(${X}) - 1) * `,
-            slot(name, "Float64"),
-            "])[1]",
-          ];
-          return { sql: let1([`if(empty(${X}), CAST(NULL AS Nullable(Float64)), `, interp, ")"], arr), rt: nullable(FLOAT) };
+          const pSlot = slot(name, "Float64");
+          return {
+            sql: let1(
+              (x) => [
+                "if(empty(", x, "), CAST(NULL AS Nullable(Float64)), ",
+                `arrayMap(${Y} -> if(toUInt64(floor(${Y})) + 1 >= length(`, x, "), ", x, "[length(", x, ")], ", x, `[toUInt64(floor(${Y})) + 1] + (${Y} - floor(${Y})) * (`, x, `[toUInt64(floor(${Y})) + 2] - `, x, `[toUInt64(floor(${Y})) + 1])), [(length(`, x, ") - 1) * ", pSlot, "])[1])",
+              ],
+              arr,
+            ),
+            rt: nullable(FLOAT),
+          };
         }
         const qfn = node.options.approx ? "quantile" : "quantileExactInclusive";
         const qarg = wideInt || (node.options.approx && input.rt.kind === "decimal") ? float(keyed[0]!, input.rt) : keyed[0]!;
@@ -2765,7 +2782,7 @@ class Printer {
     if (isCal || ns % DAY_NS === 0n) {
       const unit = isCal ? BigInt(step.months) : ns / DAY_NS;
       const toIdx = (d32: Frag): Frag =>
-        isCal ? let1(`(toInt64(toYear(${X})) - 1970) * 12 + (toInt64(toMonth(${X})) - 1)`, d32) : ["toInt64(", d32, ")"];
+        isCal ? let1((x) => ["(toInt64(toYear(", x, ")) - 1970) * 12 + (toInt64(toMonth(", x, ")) - 1)"], d32) : ["toInt64(", d32, ")"];
       const fromIdx = (target: Frag): Frag =>
         isCal ? ["addMonths(toDate32(toInt32(0)), ", target, ")"] : ["toDate32(toInt32(", target, "))"];
       return {
@@ -2774,8 +2791,14 @@ class Printer {
           const d32 = d32Of(tzSlot);
           if (!isCal && unit === 1n && label === "left") return midnight(d32, tzSlot);
           const idx = toIdx(d32);
-          if (!isCal && label === "left") return midnight(let1([`toDate32(toInt32(${X} - toInt64(positiveModulo(${X}, `, this.#litParam("Int64", unit.toString()), "))))"], idx), tzSlot);
-          const floored: Frag = unit === 1n ? idx : let1([`${X} - toInt64(positiveModulo(${X}, `, this.#litParam("Int64", unit.toString()), "))"], idx);
+          if (!isCal && label === "left") {
+            const uSlot = this.#litParam("Int64", unit.toString());
+            return midnight(let1((x) => ["toDate32(toInt32(", x, " - toInt64(positiveModulo(", x, ", ", uSlot, "))))"], idx), tzSlot);
+          }
+          const floored: Frag = unit === 1n ? idx : (() => {
+            const uSlot = this.#litParam("Int64", unit.toString());
+            return let1((x) => [x, " - toInt64(positiveModulo(", x, ", ", uSlot, "))"], idx);
+          })();
           const target: Frag = label === "left" ? floored : ["(", floored, " + ", this.#litParam("Int64", unit.toString()), ")"];
           return midnight(fromIdx(target), tzSlot);
         },
@@ -2783,7 +2806,7 @@ class Printer {
           const idx = toIdx(d32Of(this.#litParam("String", tz)));
           if (unit === 1n) return idx;
           const uSlot = this.#litParam("Int64", unit.toString());
-          return let1([`intDiv(${X} - toInt64(positiveModulo(${X}, `, uSlot, ")), ", uSlot, ")"], idx);
+          return let1((x) => ["intDiv(", x, " - toInt64(positiveModulo(", x, ", ", uSlot, ")), ", uSlot, ")"], idx);
         },
         labelFromIndex: (kRef) => {
           const tzSlot = this.#litParam("String", tz);
@@ -2819,14 +2842,17 @@ class Printer {
         const stepSlot = this.#litParam("Int128", stepTicks.toString());
         const addRight: Frag = label === "left" ? "" : [" + ", stepSlot];
         const ticks: Frag = tz === "UTC"
-          ? let1([`toInt64(${X} - toInt128(positiveModulo(${X}, `, stepSlot, "))", addRight, ")"], rawTicks())
-          : let1([`toInt64(${X} - toInt128(positiveModulo(${X} - `, originExpr(), ", ", stepSlot, "))", addRight, ")"], rawTicks());
+          ? let1((x) => ["toInt64(", x, " - toInt128(positiveModulo(", x, ", ", stepSlot, "))", addRight, ")"], rawTicks())
+          : (() => {
+            const orig = originExpr();
+            return let1((x) => ["toInt64(", x, " - toInt128(positiveModulo(", x, " - ", orig, ", ", stepSlot, "))", addRight, ")"], rawTicks());
+          })();
         return fromTicks(ticks);
       },
       indexExpr: () => {
         const stepSlot = this.#litParam("Int128", stepTicks.toString());
         const shifted: Frag = tz === "UTC" ? rawTicks() : ["(", rawTicks(), " - ", originExpr(), ")"];
-        return let1([`toInt64(intDiv(${X} - toInt128(positiveModulo(${X}, `, stepSlot, ")), ", stepSlot, "))"], shifted);
+        return let1((x) => ["toInt64(intDiv(", x, " - toInt128(positiveModulo(", x, ", ", stepSlot, ")), ", stepSlot, "))"], shifted);
       },
       labelFromIndex: (kRef) => {
         const kAdj: Frag = label === "left" ? ["toInt128(", kRef, ")"] : ["(toInt128(", kRef, ") + 1)"];
@@ -3088,12 +3114,78 @@ function exactSum(sql: Frag, rt: RType, fn = "sum"): Frag {
 interface Typed { readonly sql: Frag; readonly rt: RType; readonly uint8Bool?: true }
 type Comparison = "EQ" | "NEQ" | "LT" | "LTE" | "GT" | "GTE";
 
-/** The variables of a function the printer writes around a lowering that reads an operand more than once: reserved names (§10). */
+/** The variables of a function the printer writes around a lowering that reads a large operand more than once: reserved names (§10). */
 const [X, Y] = [`${RESERVED}x`, `${RESERVED}y`];
-/** `body` over the operands as `X` and `Y`, each written once: the text of a lowering nested in itself grows by a constant (L13). */
-const let2 = (body: Frag, x: Frag, y: Frag): Frag => [`arrayMap((${X}, ${Y}) -> `, body, ", [", x, "], [", y, "])[1]"];
-/** The same over one operand, as `X`. */
-const let1 = (body: Frag, x: Frag): Frag => [`arrayMap(${X} -> `, body, ", [", x, "])[1]"];
+
+/**
+ * Maximum rendered character length of a pure scalar operand that `let1`/`let2` inlines
+ * directly instead of wrapping in `arrayMap(...)[1]` (experiment E21 / #269, decision 0106).
+ *
+ * Strictly L13-linear: any operand <= INLINE_MAX expands by a small fixed factor at most once
+ * before crossing INLINE_MAX, after which enclosing `let1`/`let2` calls emit `arrayMap` (+O(1)).
+ * `canInline` short-circuits past INLINE_MAX (O(1) time) and refuses aggregates, windows,
+ * lambdas, and subqueries.
+ */
+const INLINE_MAX = 160;
+
+function canInline(frag: Frag): boolean {
+  let size = 0;
+  const todo: Frag[] = [frag];
+  while (todo.length) {
+    const f = todo.pop()!;
+    if (typeof f === "string") {
+      if (f.includes("->") || /\bSELECT\b/.test(f) || /\bOVER\b/.test(f)) return false;
+      size += f.length;
+      if (size > INLINE_MAX) return false;
+    } else if (f instanceof Ref) {
+      size += f.text.length;
+      if (size > INLINE_MAX) return false;
+    } else if (f instanceof Span) {
+      todo.push(f.body);
+    } else if (Array.isArray(f)) {
+      for (let i = f.length - 1; i >= 0; i--) todo.push(f[i]!);
+    } else {
+      // Windowed, Over, or Call: never duplicate aggregates or windows.
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Wrap a non-atomic fragment in parentheses when substituting directly so operator precedence cannot leak. */
+const ATOM_RE = /^(?:_chdf_\d+\.`(?:[^`\\]|\\.)*`|[A-Za-z0-9_]+|\{_chdf_p\d+:[^}]+\})$/;
+function isAtomic(frag: Frag): boolean {
+  let cur: Frag = frag;
+  while (true) {
+    if (cur instanceof Ref) return true;
+    if (typeof cur === "string") return ATOM_RE.test(cur);
+    if (cur instanceof Span) { cur = cur.body; continue; }
+    if (Array.isArray(cur) && cur.length === 1) { cur = cur[0]!; continue; }
+    return false;
+  }
+}
+function atom(frag: Frag): Frag {
+  return isAtomic(frag) ? frag : ["(", frag, ")"];
+}
+
+/**
+ * `body` over two operands: inlines short pure scalar fragments so ClickHouse's ActionsDAG CSE
+ * runs vectorized without per-row `ColumnArray` wrapping (24–47% faster on 50M rows, E21),
+ * falling back to `arrayMap` past `INLINE_MAX` so nested plans stay linear (L13).
+ */
+function let2(body: (x: Frag, y: Frag) => Frag, x: Frag, y: Frag): Frag {
+  const ix = canInline(x);
+  const iy = canInline(y);
+  if (ix && iy) return body(atom(x), atom(y));
+  if (ix) return [`arrayMap(${Y} -> `, body(atom(x), Y), ", [", y, "])[1]"];
+  if (iy) return [`arrayMap(${X} -> `, body(X, atom(y)), ", [", x, "])[1]"];
+  return [`arrayMap((${X}, ${Y}) -> `, body(X, Y), ", [", x, "], [", y, "])[1]"];
+}
+/** The same over one operand. */
+function let1(body: (x: Frag) => Frag, x: Frag): Frag {
+  if (canInline(x)) return body(atom(x));
+  return [`arrayMap(${X} -> `, body(X), ", [", x, "])[1]"];
+}
 /**
  * Whether any of `tests` holds, written as the function `or`: the operators ` OR ` and ` AND ` in the SQL are the plan's own
  * `or` and `and` (§5.4) and the presence flags (§10), and a guard of a lowering is neither.
@@ -3185,7 +3277,8 @@ const constant = (value: 0 | 1, rt: RType): string => `toDecimal${magnitude(rt) 
  * whatever is stored under the NULL and the other operand as it stands (a table keeps what `nullIf` and `if` left there). That
  * value is nobody's, and it must not fail the query.
  */
-const broughtBack = (wide: Frag, places: number, out: 128 | 256, scale: number): Frag => let1(["if(isNull(", X, "), NULL, ", `toDecimal${out}(ifNull(${X}, toDecimal256(0, ${u8(places)})), ${u8(scale)})`, ")"], wide);
+const broughtBack = (wide: Frag, places: number, out: 128 | 256, scale: number): Frag =>
+  let1((x) => ["if(isNull(", x, "), NULL, ", `toDecimal${out}(ifNull(`, x, `, toDecimal256(0, ${u8(places)})), ${u8(scale)}))`], wide);
 
 /** An operand as a decimal of `width` bits at its own scale: a conversion that multiplies nothing. One that is that already stands. */
 function decimal(x: Typed, width: 128 | 256): Frag {
@@ -3205,9 +3298,11 @@ function exact(symbol: string, a: Typed, b: Typed, rt: RType): Frag {
   // With an operand of more than 128 bits there is nothing above: the result can wrap, or fail on a server that checks (§17).
   // Where one is NULL neither happens: both stand as 0 there, and the result is the NULL.
   if (!a.rt.nullable && !b.rt.nullable) return wide;
-  const none = anyOf([a.rt.nullable ? `isNull(${X})` : "", b.rt.nullable ? `isNull(${Y})` : ""].filter((test) => test));
-  const still = (name: string, x: Typed): Frag => decimal({ sql: ["if(", none, `, ${x.rt.kind === "decimal" ? constant(0, x.rt) : u8(0)}, ${name})`], rt: x.rt }, 256);
-  return let2(["if(", none, ", NULL, (", still(X, a), ` ${symbol} `, still(Y, b), "))"], a.sql, b.sql);
+  return let2((x, y) => {
+    const none = anyOf([...(a.rt.nullable ? [["isNull(", x, ")"] as Frag] : []), ...(b.rt.nullable ? [["isNull(", y, ")"] as Frag] : [])]);
+    const still = (arg: Frag, t: Typed): Frag => decimal({ sql: ["if(", none, `, ${t.rt.kind === "decimal" ? constant(0, t.rt) : u8(0)}, `, arg, ")"], rt: t.rt }, 256);
+    return ["if(", none, ", NULL, (", still(x, a), ` ${symbol} `, still(y, b), "))"];
+  }, a.sql, b.sql);
 }
 
 /**
@@ -3237,12 +3332,15 @@ function quotient(a: Typed, b: Typed, scale: number, truncate: boolean, out: 128
   }
   // Where there is no quotient: a NULL on either side, or a zero divisor. There the dividend is 0 and the divisor 1, before either
   // is made a decimal: an integer is one by a conversion, which fails for a UInt256 past 2^255 on the newer servers.
-  const none = anyOf([a.rt.nullable ? `isNull(${X})` : "", b.rt.nullable ? `isNull(${Y})` : "", `${Y} = 0`].filter((test) => test));
-  const own = (x: Typed, name: string, value: 0 | 1): Frag => (x.rt.kind === "decimal" ? ["if(", none, `, ${constant(value, x.rt)}, ${name})`] : [`toDecimal${magnitude(x.rt) <= 127 ? 128 : 256}(if(`, none, `, ${u8(value)}, ${name}), ${u8(0)})`]);
-  // One place more than the scale whichever the rounding, which the conversion truncates away: on 26.8 `divideDecimal` gives 0 for a
-  // dividend of one digit that it has no zero to append to, 0.01 over 1 at two places (experiment E20).
-  const divided: Frag = ["divideDecimal(", own(a, X, 0), ", ", own(b, Y, 1), `, ${u8(scale + 1)})`];
-  return let2(["if(", none, ", NULL, ", [`toDecimal${out}(`, rounded(divided), `, ${u8(scale)})`], ")"], a.sql, b.sql);
+  return let2((x, y) => {
+    const none = anyOf([...(a.rt.nullable ? [["isNull(", x, ")"] as Frag] : []), ...(b.rt.nullable ? [["isNull(", y, ")"] as Frag] : []), [y, " = 0"]]);
+    const own = (t: Typed, arg: Frag, value: 0 | 1): Frag =>
+      t.rt.kind === "decimal" ? ["if(", none, `, ${constant(value, t.rt)}, `, arg, ")"] : [`toDecimal${magnitude(t.rt) <= 127 ? 128 : 256}(if(`, none, `, ${u8(value)}, `, arg, `), ${u8(0)})`];
+    // One place more than the scale whichever the rounding, which the conversion truncates away: on 26.8 `divideDecimal` gives 0 for a
+    // dividend of one digit that it has no zero to append to, 0.01 over 1 at two places (experiment E20).
+    const divided: Frag = ["divideDecimal(", own(a, x, 0), ", ", own(b, y, 1), `, ${u8(scale + 1)})`];
+    return ["if(", none, ", NULL, ", [`toDecimal${out}(`, rounded(divided), `, ${u8(scale)})`], ")"];
+  }, a.sql, b.sql);
 }
 
 /**
@@ -3265,13 +3363,15 @@ function whole(mod: boolean, a: Typed, b: Typed): Frag {
   if (a.rt.kind === "float") {
     const as64 = (x: Typed): Frag => (x.rt.kind === "float" && x.rt.bits !== 32 ? x.sql : ["toFloat64(", x.sql, ")"]);
     const divisor: Frag = ["nullIf(", as64(b), ", 0)"];
-    const made: Frag = mod ? let2(`${X} - ${Y} * floor(${X} / ${Y})`, as64(a), divisor) : ["floor(", as64(a), " / ", divisor, ")"];
+    const made: Frag = mod ? let2((x, y) => [x, " - ", y, " * floor(", x, " / ", y, ")"], as64(a), divisor) : ["floor(", as64(a), " / ", divisor, ")"];
     return a.rt.bits === 32 ? ["toFloat32(", made, ")"] : made;
   }
   const type = a.rt.text;
   if (a.rt.signed === false) return mod ? [`to${type}(moduloOrNull(`, a.sql, ", ", b.sql, "))"] : ["intDivOrNull(", a.sql, ", ", b.sql, ")"];
-  const down = `(sign(moduloOrZero(${X}, ${Y})) * sign(${Y}) < 0)`;
-  return let2(`to${type}(${mod ? `moduloOrNull(${X}, ${Y}) + ${Y} * ${down}` : `intDivOrNull(${X}, ${Y}) - ${down}`})`, a.sql, b.sql);
+  return let2((x, y) => {
+    const down: Frag = ["(sign(moduloOrZero(", x, ", ", y, ")) * sign(", y, ") < 0)"];
+    return mod ? [`to${type}(moduloOrNull(`, x, ", ", y, ") + ", y, " * ", down, ")"] : [`to${type}(intDivOrNull(`, x, ", ", y, ") - ", down, ")"];
+  }, a.sql, b.sql);
 }
 
 /**
@@ -3294,7 +3394,7 @@ function decimalCompared(op: Comparison, left: Typed, right: Typed): Frag | unde
   const part = (which: "floor" | "ceil", x: Frag): Frag => [`toInt256(${which}(`, decimal({ sql: x, rt: d.rt }, 256), "))"];
   if (as === "EQ" || as === "NEQ") {
     const [test, join] = as === "EQ" ? [" = ", " AND "] : [" != ", " OR "];
-    return let2(["((", part("floor", X), test, Y, ")", join, "(", part("ceil", X), test, Y, "))"], d.sql, i.sql);
+    return let2((x, y) => ["((", part("floor", x), test, y, ")", join, "(", part("ceil", x), test, y, "))"], d.sql, i.sql);
   }
   return ["(", part(as === "LT" || as === "GTE" ? "floor" : "ceil", d.sql), ` ${symbol[as]} `, i.sql, ")"];
 }

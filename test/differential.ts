@@ -832,7 +832,19 @@ function unmasked(sql: string): string {
     out += `${sql.slice(at, found.index)}toDecimal${found[1]}(${unmasked(sql.slice(open, end - 1))}, toUInt8(${found[2]}))`;
     at = head.lastIndex = end + ")[1]".length;
   }
-  return out + sql.slice(at);
+  const pass1 = out + sql.slice(at);
+  // Also match inlined broughtBack: if(isNull(W), NULL, toDecimalN(ifNull(W, toDecimal256(0, toUInt8(P))), toUInt8(S)))
+  return rewriteCalls(pass1, "if", (args) => {
+    const c1 = firstComma(args);
+    const cond = args.slice(0, c1);
+    if (!cond.startsWith("isNull(") || !cond.endsWith(")")) return undefined;
+    const wide = cond.slice("isNull(".length, -1);
+    const rest = args.slice(c1 + 2);
+    if (!rest.startsWith("NULL, toDecimal")) return undefined;
+    const m = /^NULL, toDecimal(128|256)\(ifNull\((.*), toDecimal256\(0, toUInt8\(\d+\)\)\), toUInt8\((\d+)\)\)$/s.exec(rest);
+    if (!m || m[2] !== wide) return undefined;
+    return `toDecimal${m[1]}(${unmasked(wide)}, toUInt8(${m[3]}))`;
+  });
 }
 
 const DISTINCT_PAIRS = ["covarSampStableDistinct", "covarPopStableDistinct", "corrStableDistinct", "avgWeightedDistinctOrNull"] as const;
@@ -889,8 +901,45 @@ export const MUTANTS: readonly Mutant[] = [
   // Decision 0045's lowerings.
   { id: "quotient-not-rounded", rule: "S13", bug: "a decimal quotient, or the mean or the wavg of a decimal, cut at its scale as the server's own quotient is, not rounded half away from zero", mutate: (sql) => rewriteCalls(sql, "round", (args) => (/^(\(toDecimal(128|256)\(|divideDecimal\()/.test(args) ? args.replace(/, \d+$/, "") : undefined)) },
   { id: "zero-divisor-unmasked", rule: "S13, S14", bug: "a decimal quotient, a decimal's mean, or the floordiv or mod of a float over the divisor as it stands: a zero is the server's error or an infinity, not NULL", mutate: (sql) => rewriteCalls(sql, "nullIf", (args) => (args.endsWith(", 0") ? args.slice(0, -3) : undefined)) },
-  { id: "floordiv-toward-zero", rule: "S14", bug: "floordiv of a signed integer as the server's quotient, which rounds toward zero", mutate: (sql) => sql.replaceAll(" - (sign(moduloOrZero(_chdf_x, _chdf_y)) * sign(_chdf_y) < 0)", "") },
-  { id: "mod-sign-of-dividend", rule: "S14", bug: "mod of a signed integer as the server's remainder, which has the dividend's sign", mutate: (sql) => sql.replaceAll(" + _chdf_y * (sign(moduloOrZero(_chdf_x, _chdf_y)) * sign(_chdf_y) < 0)", "") },
+  {
+    id: "floordiv-toward-zero", rule: "S14", bug: "floordiv of a signed integer as the server's quotient, which rounds toward zero",
+    mutate: (sql) => {
+      let out = "";
+      let at = 0;
+      for (let found = sql.indexOf("intDivOrNull(", at); found >= 0; found = sql.indexOf("intDivOrNull(", at)) {
+        const end = closing(sql, found + "intDivOrNull(".length) + 1;
+        if (sql.startsWith(" - (sign(moduloOrZero(", end)) {
+          out += sql.slice(at, end);
+          at = closing(sql, end + " - (".length) + 1;
+        } else {
+          out += sql.slice(at, end);
+          at = end;
+        }
+      }
+      return out + sql.slice(at);
+    },
+  },
+  {
+    id: "mod-sign-of-dividend", rule: "S14", bug: "mod of a signed integer as the server's remainder, which has the dividend's sign",
+    mutate: (sql) => {
+      let out = "";
+      let at = 0;
+      for (let found = sql.indexOf("moduloOrNull(", at); found >= 0; found = sql.indexOf("moduloOrNull(", at)) {
+        const end = closing(sql, found + "moduloOrNull(".length) + 1;
+        if (sql.startsWith(" + ", end)) {
+          const tail = sql.indexOf(" * (sign(moduloOrZero(", end + 3);
+          if (tail >= 0) {
+            out += sql.slice(at, end);
+            at = closing(sql, tail + " * (".length) + 1;
+            continue;
+          }
+        }
+        out += sql.slice(at, end);
+        at = end;
+      }
+      return out + sql.slice(at);
+    },
+  },
   { id: "float-whole-toward-zero", rule: "S14", bug: "floordiv and mod of a float by the quotient rounded toward zero", mutate: (sql) => sql.replace(/(?<!toInt256\()\bfloor\(/g, "trunc(") },
   {
     id: "decimal-int-rescaled", rule: "S27", bug: "a decimal compared with an integer as the server compares them: the integer brought to the decimal's scale in the decimal's width, which it can leave (#160)",
@@ -903,14 +952,17 @@ export const MUTANTS: readonly Mutant[] = [
   { id: "decimal-detour-dropped", rule: "S13, S27", bug: "the arithmetic, the comparison and the sum of decimals of 128 bits in their own width, where the server wraps or refuses: not in 256 bits", mutate: (sql) => sql.replaceAll("toDecimal256(", "toDecimal128(") },
   {
     id: "wavg-weights-of-every-row", rule: "S13, S21", bug: "wavg of a decimal over the sum of every weight, not of the weights whose value is present",
-    // The weight of a row is 0 where its value or the weight is NULL: here it is the weight as it stands. The guards of the other
-    // lowerings test the variables of their own function, and are left.
-    mutate: (sql) => rewriteCalls(sql, "if", (args) => {
-      const test = args.slice(0, firstComma(args));
-      if (!/^(or\()?isNull\(/.test(test) || /_chdf_[xy]\b/.test(test)) return undefined;
-      const rest = args.slice(test.length + 2);
-      const zero = rest.slice(0, firstComma(rest));
-      return /^(toUInt8\(0\)|toDecimal\d+\(0, toUInt8\(\d+\)\))$/.test(zero) ? rest.slice(zero.length + 2) : undefined;
+    // Target the weight guard directly inside sum(...) / sum(toDecimal256(...)), leaving inline exact()/quotient() guards untouched.
+    mutate: (sql) => rewriteCalls(sql, "sum", (sumArgs) => {
+      const strip = (s: string): string => rewriteCalls(s, "if", (args) => {
+        const test = args.slice(0, firstComma(args));
+        if (!/^(or\()?isNull\(/.test(test) || / = 0\)$/.test(test)) return undefined;
+        const rest = args.slice(test.length + 2);
+        const zero = rest.slice(0, firstComma(rest));
+        return /^(toUInt8\(0\)|toDecimal\d+\(0, toUInt8\(\d+\)\))$/.test(zero) ? rest.slice(zero.length + 2) : undefined;
+      });
+      const next = strip(sumArgs);
+      return next === sumArgs ? undefined : `sum(${next})`;
     }),
   },
   { id: "under-null-converted", rule: "S13", bug: "a result that can be NULL brought back to 128 bits as it stands: the server converts what it computed under the NULL, and a NULL operand fails the query where that is past them", mutate: unmasked },

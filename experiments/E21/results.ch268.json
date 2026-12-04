@@ -1,0 +1,850 @@
+{
+  "measuredAt": "2026-12-04T13:16:24.357Z",
+  "machine": {
+    "platform": "linux 6.18.57",
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.30GHz",
+    "cores": 2,
+    "memoryGB": 8,
+    "node": "v22.23.5",
+    "host": "devbox"
+  },
+  "servers": {
+    "ch268": {
+      "serverVersion": "26.8.51.4",
+      "profiles": {
+        "default": {
+          "decimal_arith_nullable": {
+            "description": "Nullable Decimal(38,6) + Decimal(38,6) checked back to Decimal128 (broughtBack / let1 on compound expr)",
+            "rows_10000000": {
+              "answer": "8823529\t882278249137",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 513.75,
+                  "runsMs": [
+                    521.84,
+                    513.75,
+                    461.19
+                  ],
+                  "memoryMB": 19.37
+                },
+                "with_alias": {
+                  "medianMs": 392,
+                  "runsMs": [
+                    392,
+                    392,
+                    420
+                  ],
+                  "memoryMB": 14.68
+                },
+                "direct": {
+                  "medianMs": 384,
+                  "runsMs": [
+                    516,
+                    384,
+                    384
+                  ],
+                  "memoryMB": 13.9
+                }
+              },
+              "arrayMapVsWithPct": 31.06,
+              "arrayMapVsDirectPct": 33.79
+            },
+            "rows_50000000": {
+              "answer": "44117647\t4411398606283",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 2510.7,
+                  "runsMs": [
+                    2254.62,
+                    2807.18,
+                    2510.7
+                  ],
+                  "memoryMB": 19.32
+                },
+                "with_alias": {
+                  "medianMs": 1980.39,
+                  "runsMs": [
+                    1905.89,
+                    2221.44,
+                    1980.39
+                  ],
+                  "memoryMB": 17.31
+                },
+                "direct": {
+                  "medianMs": 2031.66,
+                  "runsMs": [
+                    2031.66,
+                    2467.36,
+                    1920
+                  ],
+                  "memoryMB": 17.34
+                }
+              },
+              "arrayMapVsWithPct": 26.78,
+              "arrayMapVsDirectPct": 23.58
+            }
+          },
+          "decimal_div_native": {
+            "description": "Nullable Decimal(18,4) / Decimal(18,4) native 256-bit division checked back to Decimal128 (broughtBack / let1)",
+            "rows_10000000": {
+              "answer": "8732565\t23408711130.6444",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 1396,
+                  "runsMs": [
+                    1331.32,
+                    1396,
+                    1664
+                  ],
+                  "memoryMB": 18.33
+                },
+                "with_alias": {
+                  "medianMs": 1400,
+                  "runsMs": [
+                    1382.02,
+                    1407.57,
+                    1400
+                  ],
+                  "memoryMB": 14.33
+                },
+                "direct": {
+                  "medianMs": 1482.34,
+                  "runsMs": [
+                    1508.91,
+                    1482.34,
+                    1443.56
+                  ],
+                  "memoryMB": 16
+                }
+              },
+              "arrayMapVsWithPct": -0.29,
+              "arrayMapVsDirectPct": -5.82
+            },
+            "rows_50000000": {
+              "answer": "43662826\t117044416559.3309",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 7337.51,
+                  "runsMs": [
+                    7446.3,
+                    7152.46,
+                    7337.51
+                  ],
+                  "memoryMB": 18.33
+                },
+                "with_alias": {
+                  "medianMs": 7108,
+                  "runsMs": [
+                    7611.46,
+                    7108,
+                    6935.39
+                  ],
+                  "memoryMB": 15.46
+                },
+                "direct": {
+                  "medianMs": 7144,
+                  "runsMs": [
+                    7144,
+                    7392,
+                    7140
+                  ],
+                  "memoryMB": 17.63
+                }
+              },
+              "arrayMapVsWithPct": 3.23,
+              "arrayMapVsDirectPct": 2.71
+            }
+          },
+          "decimal_div_wide": {
+            "description": "Nullable Decimal(38,6) / Decimal(38,6) via divideDecimal (let2 on column leaves; software long division)",
+            "rows_2000000": {
+              "answer": "1746512\t4681699087.846086",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 2632,
+                  "runsMs": [
+                    2632
+                  ],
+                  "memoryMB": 24.01
+                },
+                "with_alias": {
+                  "medianMs": 2382.65,
+                  "runsMs": [
+                    2382.65
+                  ],
+                  "memoryMB": 14.54
+                },
+                "direct": {
+                  "medianMs": 2363.07,
+                  "runsMs": [
+                    2363.07
+                  ],
+                  "memoryMB": 14.67
+                }
+              },
+              "arrayMapVsWithPct": 10.47,
+              "arrayMapVsDirectPct": 11.38
+            },
+            "rows_10000000": {
+              "answer": "8732565\t23408711126.45115",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 12520.85,
+                  "runsMs": [
+                    12520.85
+                  ],
+                  "memoryMB": 25.16
+                },
+                "with_alias": {
+                  "medianMs": 12447.27,
+                  "runsMs": [
+                    12447.27
+                  ],
+                  "memoryMB": 16.36
+                },
+                "direct": {
+                  "medianMs": 11987.38,
+                  "runsMs": [
+                    11987.38
+                  ],
+                  "memoryMB": 15.22
+                }
+              },
+              "arrayMapVsWithPct": 0.59,
+              "arrayMapVsDirectPct": 4.45
+            }
+          },
+          "int_floordiv": {
+            "description": "Signed Int64 floored division (whole / let2 on column leaves)",
+            "rows_10000000": {
+              "answer": "9473684\t3497600",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 271.31,
+                  "runsMs": [
+                    287.48,
+                    252.04,
+                    271.31
+                  ],
+                  "memoryMB": 12.03
+                },
+                "with_alias": {
+                  "medianMs": 216.68,
+                  "runsMs": [
+                    209.99,
+                    216.68,
+                    221.23
+                  ],
+                  "memoryMB": 7.92
+                },
+                "direct": {
+                  "medianMs": 220.72,
+                  "runsMs": [
+                    253.35,
+                    220.72,
+                    218.73
+                  ],
+                  "memoryMB": 7.92
+                }
+              },
+              "arrayMapVsWithPct": 25.21,
+              "arrayMapVsDirectPct": 22.92
+            },
+            "rows_50000000": {
+              "answer": "47368421\t26128863",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 1226.24,
+                  "runsMs": [
+                    1187.74,
+                    1270.84,
+                    1226.24
+                  ],
+                  "memoryMB": 12.03
+                },
+                "with_alias": {
+                  "medianMs": 942.11,
+                  "runsMs": [
+                    942.11,
+                    923.45,
+                    1196.16
+                  ],
+                  "memoryMB": 7.92
+                },
+                "direct": {
+                  "medianMs": 938.52,
+                  "runsMs": [
+                    961.15,
+                    918.71,
+                    938.52
+                  ],
+                  "memoryMB": 7.92
+                }
+              },
+              "arrayMapVsWithPct": 30.16,
+              "arrayMapVsDirectPct": 30.66
+            }
+          },
+          "float_key_norm": {
+            "description": "Float64 group-key NaN/-0 normalization on compound expression (let1 vs WITH vs direct)",
+            "rows_10000000": {
+              "answer": "994\tnan",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 131.86,
+                  "runsMs": [
+                    131.86,
+                    164.43,
+                    128.19
+                  ],
+                  "memoryMB": 8.04
+                },
+                "with_alias": {
+                  "medianMs": 107.92,
+                  "runsMs": [
+                    107.92,
+                    111.3,
+                    103.9
+                  ],
+                  "memoryMB": 8.02
+                },
+                "direct": {
+                  "medianMs": 105.18,
+                  "runsMs": [
+                    106.45,
+                    105.18,
+                    103.25
+                  ],
+                  "memoryMB": 8.04
+                }
+              },
+              "arrayMapVsWithPct": 22.18,
+              "arrayMapVsDirectPct": 25.37
+            },
+            "rows_50000000": {
+              "answer": "994\tnan",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 748.49,
+                  "runsMs": [
+                    586.23,
+                    996.45,
+                    748.49
+                  ],
+                  "memoryMB": 8.04
+                },
+                "with_alias": {
+                  "medianMs": 546.59,
+                  "runsMs": [
+                    527,
+                    555.75,
+                    546.59
+                  ],
+                  "memoryMB": 8.02
+                },
+                "direct": {
+                  "medianMs": 535.62,
+                  "runsMs": [
+                    535.62,
+                    507.72,
+                    601.34
+                  ],
+                  "memoryMB": 8.04
+                }
+              },
+              "arrayMapVsWithPct": 36.94,
+              "arrayMapVsDirectPct": 39.74
+            }
+          },
+          "float_nan_to_null": {
+            "description": "Float64 nanToNull on compound expression (let1 vs WITH vs direct)",
+            "rows_10000000": {
+              "answer": "9687500\t72647656250",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 89.93,
+                  "runsMs": [
+                    89.76,
+                    90.62,
+                    89.93
+                  ],
+                  "memoryMB": 7.94
+                },
+                "with_alias": {
+                  "medianMs": 79.57,
+                  "runsMs": [
+                    88.03,
+                    70.79,
+                    79.57
+                  ],
+                  "memoryMB": 7.93
+                },
+                "direct": {
+                  "medianMs": 71.5,
+                  "runsMs": [
+                    71.5,
+                    72.75,
+                    71.16
+                  ],
+                  "memoryMB": 7.94
+                }
+              },
+              "arrayMapVsWithPct": 13.02,
+              "arrayMapVsDirectPct": 25.78
+            },
+            "rows_50000000": {
+              "answer": "48437500\t363238281250",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 428.94,
+                  "runsMs": [
+                    422,
+                    428.94,
+                    553.48
+                  ],
+                  "memoryMB": 7.94
+                },
+                "with_alias": {
+                  "medianMs": 424,
+                  "runsMs": [
+                    424,
+                    492.04,
+                    329.76
+                  ],
+                  "memoryMB": 7.93
+                },
+                "direct": {
+                  "medianMs": 339.44,
+                  "runsMs": [
+                    328.15,
+                    359.64,
+                    339.44
+                  ],
+                  "memoryMB": 7.94
+                }
+              },
+              "arrayMapVsWithPct": 1.17,
+              "arrayMapVsDirectPct": 26.37
+            }
+          }
+        },
+        "jit_compile": {
+          "decimal_arith_nullable": {
+            "description": "Nullable Decimal(38,6) + Decimal(38,6) checked back to Decimal128 (broughtBack / let1 on compound expr)",
+            "rows_10000000": {
+              "answer": "8823529\t882278249137",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 428,
+                  "runsMs": [
+                    434.51,
+                    413.24,
+                    428
+                  ],
+                  "memoryMB": 18.32
+                },
+                "with_alias": {
+                  "medianMs": 370.25,
+                  "runsMs": [
+                    370.25,
+                    391.57,
+                    364.12
+                  ],
+                  "memoryMB": 14.8
+                },
+                "direct": {
+                  "medianMs": 398.71,
+                  "runsMs": [
+                    398.71,
+                    375.88,
+                    576.11
+                  ],
+                  "memoryMB": 14.84
+                }
+              },
+              "arrayMapVsWithPct": 15.6,
+              "arrayMapVsDirectPct": 7.35
+            },
+            "rows_50000000": {
+              "answer": "44117647\t4411398606283",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 2148.61,
+                  "runsMs": [
+                    2022.4,
+                    2148.61,
+                    2326.17
+                  ],
+                  "memoryMB": 19.31
+                },
+                "with_alias": {
+                  "medianMs": 1935.15,
+                  "runsMs": [
+                    1935.15,
+                    1853.82,
+                    2112
+                  ],
+                  "memoryMB": 17.31
+                },
+                "direct": {
+                  "medianMs": 1886.73,
+                  "runsMs": [
+                    1780.39,
+                    1886.73,
+                    2023.62
+                  ],
+                  "memoryMB": 17.34
+                }
+              },
+              "arrayMapVsWithPct": 11.03,
+              "arrayMapVsDirectPct": 13.88
+            }
+          },
+          "decimal_div_native": {
+            "description": "Nullable Decimal(18,4) / Decimal(18,4) native 256-bit division checked back to Decimal128 (broughtBack / let1)",
+            "rows_10000000": {
+              "answer": "8732565\t23408711130.6444",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 1372,
+                  "runsMs": [
+                    1360,
+                    1372,
+                    1408
+                  ],
+                  "memoryMB": 18.33
+                },
+                "with_alias": {
+                  "medianMs": 1427.36,
+                  "runsMs": [
+                    1734.28,
+                    1382.95,
+                    1427.36
+                  ],
+                  "memoryMB": 15.96
+                },
+                "direct": {
+                  "medianMs": 1484.56,
+                  "runsMs": [
+                    1484.56,
+                    1632.76,
+                    1414.36
+                  ],
+                  "memoryMB": 17.63
+                }
+              },
+              "arrayMapVsWithPct": -3.88,
+              "arrayMapVsDirectPct": -7.58
+            },
+            "rows_50000000": {
+              "answer": "43662826\t117044416559.3309",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 6807.77,
+                  "runsMs": [
+                    6596.61,
+                    6981.69,
+                    6807.77
+                  ],
+                  "memoryMB": 18.33
+                },
+                "with_alias": {
+                  "medianMs": 7087.55,
+                  "runsMs": [
+                    7553.66,
+                    7036.19,
+                    7087.55
+                  ],
+                  "memoryMB": 17.59
+                },
+                "direct": {
+                  "medianMs": 7300,
+                  "runsMs": [
+                    7022.8,
+                    7546.42,
+                    7300
+                  ],
+                  "memoryMB": 17.63
+                }
+              },
+              "arrayMapVsWithPct": -3.95,
+              "arrayMapVsDirectPct": -6.74
+            }
+          },
+          "decimal_div_wide": {
+            "description": "Nullable Decimal(38,6) / Decimal(38,6) via divideDecimal (let2 on column leaves; software long division)",
+            "rows_2000000": {
+              "answer": "1746512\t4681699087.846086",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 2433.72,
+                  "runsMs": [
+                    2433.72
+                  ],
+                  "memoryMB": 24.28
+                },
+                "with_alias": {
+                  "medianMs": 2515.66,
+                  "runsMs": [
+                    2515.66
+                  ],
+                  "memoryMB": 13.67
+                },
+                "direct": {
+                  "medianMs": 2465.85,
+                  "runsMs": [
+                    2465.85
+                  ],
+                  "memoryMB": 13.67
+                }
+              },
+              "arrayMapVsWithPct": -3.26,
+              "arrayMapVsDirectPct": -1.3
+            },
+            "rows_10000000": {
+              "answer": "8732565\t23408711126.45115",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 12359.33,
+                  "runsMs": [
+                    12359.33
+                  ],
+                  "memoryMB": 26.08
+                },
+                "with_alias": {
+                  "medianMs": 12350.18,
+                  "runsMs": [
+                    12350.18
+                  ],
+                  "memoryMB": 14.54
+                },
+                "direct": {
+                  "medianMs": 12243.95,
+                  "runsMs": [
+                    12243.95
+                  ],
+                  "memoryMB": 16.35
+                }
+              },
+              "arrayMapVsWithPct": 0.07,
+              "arrayMapVsDirectPct": 0.94
+            }
+          },
+          "int_floordiv": {
+            "description": "Signed Int64 floored division (whole / let2 on column leaves)",
+            "rows_10000000": {
+              "answer": "9473684\t3497600",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 247.85,
+                  "runsMs": [
+                    245.76,
+                    250.38,
+                    247.85
+                  ],
+                  "memoryMB": 12.03
+                },
+                "with_alias": {
+                  "medianMs": 210.41,
+                  "runsMs": [
+                    216.02,
+                    210.41,
+                    208
+                  ],
+                  "memoryMB": 7.92
+                },
+                "direct": {
+                  "medianMs": 228,
+                  "runsMs": [
+                    232,
+                    228,
+                    208.94
+                  ],
+                  "memoryMB": 7.92
+                }
+              },
+              "arrayMapVsWithPct": 17.79,
+              "arrayMapVsDirectPct": 8.71
+            },
+            "rows_50000000": {
+              "answer": "47368421\t26128863",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 1178.82,
+                  "runsMs": [
+                    1258.46,
+                    1178.82,
+                    1110.44
+                  ],
+                  "memoryMB": 12.03
+                },
+                "with_alias": {
+                  "medianMs": 933.79,
+                  "runsMs": [
+                    933.79,
+                    902.12,
+                    1188
+                  ],
+                  "memoryMB": 7.92
+                },
+                "direct": {
+                  "medianMs": 1081.53,
+                  "runsMs": [
+                    1106.98,
+                    1081.53,
+                    912.37
+                  ],
+                  "memoryMB": 7.92
+                }
+              },
+              "arrayMapVsWithPct": 26.24,
+              "arrayMapVsDirectPct": 9
+            }
+          },
+          "float_key_norm": {
+            "description": "Float64 group-key NaN/-0 normalization on compound expression (let1 vs WITH vs direct)",
+            "rows_10000000": {
+              "answer": "994\tnan",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 212.71,
+                  "runsMs": [
+                    250.57,
+                    180.56,
+                    212.71
+                  ],
+                  "memoryMB": 8.04
+                },
+                "with_alias": {
+                  "medianMs": 109.03,
+                  "runsMs": [
+                    109.03,
+                    109.16,
+                    107.28
+                  ],
+                  "memoryMB": 8.02
+                },
+                "direct": {
+                  "medianMs": 111.14,
+                  "runsMs": [
+                    112.08,
+                    111.14,
+                    104
+                  ],
+                  "memoryMB": 8.04
+                }
+              },
+              "arrayMapVsWithPct": 95.09,
+              "arrayMapVsDirectPct": 91.39
+            },
+            "rows_50000000": {
+              "answer": "994\tnan",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 574.73,
+                  "runsMs": [
+                    571.42,
+                    582.87,
+                    574.73
+                  ],
+                  "memoryMB": 8.04
+                },
+                "with_alias": {
+                  "medianMs": 492,
+                  "runsMs": [
+                    488,
+                    560,
+                    492
+                  ],
+                  "memoryMB": 8.02
+                },
+                "direct": {
+                  "medianMs": 510.62,
+                  "runsMs": [
+                    499.97,
+                    510.62,
+                    592.95
+                  ],
+                  "memoryMB": 8.04
+                }
+              },
+              "arrayMapVsWithPct": 16.82,
+              "arrayMapVsDirectPct": 12.56
+            }
+          },
+          "float_nan_to_null": {
+            "description": "Float64 nanToNull on compound expression (let1 vs WITH vs direct)",
+            "rows_10000000": {
+              "answer": "9687500\t72647656250",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 89.36,
+                  "runsMs": [
+                    180.67,
+                    86.83,
+                    89.36
+                  ],
+                  "memoryMB": 7.94
+                },
+                "with_alias": {
+                  "medianMs": 72,
+                  "runsMs": [
+                    70.49,
+                    75.63,
+                    72
+                  ],
+                  "memoryMB": 7.93
+                },
+                "direct": {
+                  "medianMs": 71.15,
+                  "runsMs": [
+                    70.77,
+                    71.15,
+                    71.36
+                  ],
+                  "memoryMB": 7.94
+                }
+              },
+              "arrayMapVsWithPct": 24.11,
+              "arrayMapVsDirectPct": 25.59
+            },
+            "rows_50000000": {
+              "answer": "48437500\t363238281250",
+              "variants": {
+                "arrayMap": {
+                  "medianMs": 418.74,
+                  "runsMs": [
+                    418.74,
+                    435.2,
+                    407.53
+                  ],
+                  "memoryMB": 7.94
+                },
+                "with_alias": {
+                  "medianMs": 333.02,
+                  "runsMs": [
+                    309.4,
+                    333.02,
+                    335.03
+                  ],
+                  "memoryMB": 7.93
+                },
+                "direct": {
+                  "medianMs": 326.79,
+                  "runsMs": [
+                    319.58,
+                    326.79,
+                    349.26
+                  ],
+                  "memoryMB": 7.94
+                }
+              },
+              "arrayMapVsWithPct": 25.74,
+              "arrayMapVsDirectPct": 28.14
+            }
+          }
+        }
+      }
+    }
+  }
+}
