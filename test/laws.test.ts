@@ -21,12 +21,12 @@ const table = `
 const pass = (...names: string[]): string => names.map((name) => `✔ ${name} (1.5ms)`).join("\n");
 const verdict = (run: string, id: string, at?: Milestone) => suite(table, run, at ? { at } : {}).verdicts.find((v) => v.id === id)!;
 /** Returns a copy of LAWS.md with "Last milestone closed" set to `milestone`. */
-const closing = (text: string, milestone: string): string => text.replace("**Last milestone closed: none.**", `**Last milestone closed: ${milestone}.**`);
+const closing = (text: string, milestone: string): string => text.replace(/\*\*Last milestone closed: [^*]+\*\*/, `**Last milestone closed: ${milestone}.**`);
 
 test("§14 law suite: parses all rows, evidence levels, check IDs, and due milestones from LAWS.md", () => {
   const { laws, problems, closed } = parseLaws(readLaws());
   assert.deepEqual(problems, []);
-  assert.equal(closed, "none", "M0 is in progress");
+  assert.equal(closed, "M1C", "M0–M1C closed in decision 0105");
   const own = laws.filter((law) => !law.part);
   assert.equal(own.filter((law) => law.kind === "law").length, 15);
   assert.equal(own.filter((law) => law.kind === "rule").length, 27);
@@ -181,7 +181,8 @@ test("§14 law suite: advancing closed milestone in LAWS.md fails only on rows d
   const unchecked = new Set(["L7", "L5", "S16"]);
   const run = pass(...laws.filter((law) => law.id === law.target && !unchecked.has(law.id)).flatMap((law) => law.evidence.map((level, i) => `${law.id} [${level}]: test ${i}`)));
   const failing = (text: string): string[] => suite(text, run).verdicts.filter((v) => v.dueNow && !v.checked).map((v) => v.id);
-  assert.equal(suite(real, run).ok, true, "nothing due when closed milestone is none");
+  assert.equal(suite(closing(real, "none"), run).ok, true, "nothing due when closed milestone is none");
+  assert.deepEqual(failing(real), ["L5", "L7"], "real LAWS.md currently enforces through M1C");
   assert.equal(suite(closing(real, "M0"), run).ok, true);
   assert.deepEqual(failing(closing(real, "M1A")), ["L7"]);
   assert.deepEqual(failing(closing(real, "M1B")), ["L7"]);

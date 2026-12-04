@@ -1,0 +1,534 @@
+{
+  "measuredAt": "2026-12-04T05:42:32.054Z",
+  "machine": {
+    "platform": "linux 6.18.57",
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.30GHz",
+    "cores": 2,
+    "memoryGB": 8,
+    "node": "v22.23.5",
+    "host": "devbox"
+  },
+  "servers": {
+    "ch268": {
+      "serverVersion": "26.8.51.4",
+      "checks": [
+        {
+          "scheme": "basic",
+          "status": 200,
+          "errorCode": null,
+          "snippet": "1"
+        },
+        {
+          "scheme": "x-clickhouse-headers",
+          "status": 200,
+          "errorCode": null,
+          "snippet": "1"
+        },
+        {
+          "scheme": "bearer-dummy-jwt",
+          "status": 403,
+          "errorCode": 516,
+          "snippet": "Code: 516. DB::Exception: Invalid authentication: 'Bearer' HTTP Authorization scheme is not supported. (AUTHENTICATION_FAILED)"
+        },
+        {
+          "scheme": "bearer-opaque",
+          "status": 403,
+          "errorCode": 516,
+          "snippet": "Code: 516. DB::Exception: Invalid authentication: 'Bearer' HTTP Authorization scheme is not supported. (AUTHENTICATION_FAILED)"
+        }
+      ],
+      "transfer": [
+        {
+          "rows": 100,
+          "arrow_raw": {
+            "wireBytes": 4160,
+            "payloadBytes": 4160,
+            "fetchMs": 8.47,
+            "unframeMs": 0,
+            "decodeMs": 3.76,
+            "totalMs": 12
+          },
+          "arrow_framed": {
+            "wireBytes": 11949,
+            "payloadBytes": 4160,
+            "fetchMs": 8,
+            "unframeMs": 0,
+            "decodeMs": 0,
+            "totalMs": 8,
+            "dataPackets": 2,
+            "progressPackets": 1
+          },
+          "rowbinary_raw": {
+            "wireBytes": 2755,
+            "payloadBytes": 2755,
+            "fetchMs": 12.13,
+            "unframeMs": 0,
+            "decodeMs": 1.31,
+            "totalMs": 13.16
+          },
+          "framedVsRawWireRatio": 2.87,
+          "framedVsRawTimeRatio": 0.67,
+          "framedExtraMs": -4
+        },
+        {
+          "rows": 5000,
+          "arrow_raw": {
+            "wireBytes": 122072,
+            "payloadBytes": 122072,
+            "fetchMs": 13.79,
+            "unframeMs": 0,
+            "decodeMs": 0.37,
+            "totalMs": 14.16
+          },
+          "arrow_framed": {
+            "wireBytes": 169311,
+            "payloadBytes": 122072,
+            "fetchMs": 12,
+            "unframeMs": 0,
+            "decodeMs": 0,
+            "totalMs": 12,
+            "dataPackets": 2,
+            "progressPackets": 1
+          },
+          "rowbinary_raw": {
+            "wireBytes": 135759,
+            "payloadBytes": 135759,
+            "fetchMs": 12,
+            "unframeMs": 0,
+            "decodeMs": 4,
+            "totalMs": 20
+          },
+          "framedVsRawWireRatio": 1.39,
+          "framedVsRawTimeRatio": 0.85,
+          "framedExtraMs": -2.16
+        },
+        {
+          "rows": 50000,
+          "arrow_raw": {
+            "wireBytes": 1202072,
+            "payloadBytes": 1202072,
+            "fetchMs": 35.9,
+            "unframeMs": 0,
+            "decodeMs": 0,
+            "totalMs": 35.9
+          },
+          "arrow_framed": {
+            "wireBytes": 1609334,
+            "payloadBytes": 1202072,
+            "fetchMs": 56.82,
+            "unframeMs": 7.23,
+            "decodeMs": 1.33,
+            "totalMs": 65.4,
+            "dataPackets": 2,
+            "progressPackets": 1
+          },
+          "rowbinary_raw": {
+            "wireBytes": 1357075,
+            "payloadBytes": 1357075,
+            "fetchMs": 56,
+            "unframeMs": 0,
+            "decodeMs": 20.05,
+            "totalMs": 76.05
+          },
+          "framedVsRawWireRatio": 1.34,
+          "framedVsRawTimeRatio": 1.82,
+          "framedExtraMs": 29.5
+        },
+        {
+          "rows": 250000,
+          "arrow_raw": {
+            "wireBytes": 6002968,
+            "payloadBytes": 6002968,
+            "fetchMs": 102.89,
+            "unframeMs": 0,
+            "decodeMs": 2.51,
+            "totalMs": 105.4
+          },
+          "arrow_framed": {
+            "wireBytes": 8014470,
+            "payloadBytes": 6002968,
+            "fetchMs": 260.14,
+            "unframeMs": 33.51,
+            "decodeMs": 3.44,
+            "totalMs": 297.09,
+            "dataPackets": 5,
+            "progressPackets": 2
+          },
+          "rowbinary_raw": {
+            "wireBytes": 6785209,
+            "payloadBytes": 6785209,
+            "fetchMs": 214.38,
+            "unframeMs": 0,
+            "decodeMs": 106.22,
+            "totalMs": 320.6
+          },
+          "framedVsRawWireRatio": 1.34,
+          "framedVsRawTimeRatio": 2.82,
+          "framedExtraMs": 191.69
+        },
+        {
+          "rows": 1000000,
+          "arrow_raw": {
+            "wireBytes": 24006520,
+            "payloadBytes": 24006520,
+            "fetchMs": 327.02,
+            "unframeMs": 0,
+            "decodeMs": 14.83,
+            "totalMs": 352.4
+          },
+          "arrow_framed": {
+            "wireBytes": 32032485,
+            "payloadBytes": 24006520,
+            "fetchMs": 584.11,
+            "unframeMs": 119.69,
+            "decodeMs": 13.15,
+            "totalMs": 721.24,
+            "dataPackets": 17,
+            "progressPackets": 6
+          },
+          "rowbinary_raw": {
+            "wireBytes": 27140671,
+            "payloadBytes": 27140671,
+            "fetchMs": 592.05,
+            "unframeMs": 0,
+            "decodeMs": 376.03,
+            "totalMs": 1016.08
+          },
+          "framedVsRawWireRatio": 1.33,
+          "framedVsRawTimeRatio": 2.05,
+          "framedExtraMs": 368.84
+        }
+      ],
+      "multipart": [
+        {
+          "items": 50,
+          "multipart": false,
+          "urlLength": 842,
+          "threshold": 4096,
+          "status": 200,
+          "returnedCount": 50,
+          "ok": true
+        },
+        {
+          "items": 400,
+          "multipart": true,
+          "urlLength": 57,
+          "threshold": 4096,
+          "status": 200,
+          "returnedCount": 400,
+          "ok": true
+        },
+        {
+          "items": 600,
+          "multipart": true,
+          "urlLength": 57,
+          "threshold": 4096,
+          "status": 200,
+          "returnedCount": 600,
+          "ok": true
+        },
+        {
+          "items": 5000,
+          "multipart": true,
+          "urlLength": 58,
+          "threshold": 4096,
+          "status": 200,
+          "returnedCount": 5000,
+          "ok": true
+        }
+      ]
+    },
+    "chnew": {
+      "serverVersion": "26.11.6.4",
+      "checks": [
+        {
+          "scheme": "basic",
+          "status": 200,
+          "errorCode": null,
+          "snippet": "1"
+        },
+        {
+          "scheme": "x-clickhouse-headers",
+          "status": 200,
+          "errorCode": null,
+          "snippet": "1"
+        },
+        {
+          "scheme": "bearer-dummy-jwt",
+          "status": 403,
+          "errorCode": 516,
+          "snippet": "Code: 516. DB::Exception: Invalid authentication: 'Bearer' HTTP Authorization scheme is not supported. (AUTHENTICATION_FAILED)"
+        },
+        {
+          "scheme": "bearer-opaque",
+          "status": 403,
+          "errorCode": 516,
+          "snippet": "Code: 516. DB::Exception: Invalid authentication: 'Bearer' HTTP Authorization scheme is not supported. (AUTHENTICATION_FAILED)"
+        }
+      ],
+      "transfer": [
+        {
+          "rows": 100,
+          "arrow_raw": {
+            "wireBytes": 4160,
+            "payloadBytes": 4160,
+            "fetchMs": 7.7,
+            "unframeMs": 0,
+            "decodeMs": 0.23,
+            "totalMs": 7.93
+          },
+          "arrow_framed": {
+            "wireBytes": 11943,
+            "payloadBytes": 4160,
+            "fetchMs": 6.8,
+            "unframeMs": 0.13,
+            "decodeMs": 0.31,
+            "totalMs": 7.35,
+            "dataPackets": 2,
+            "progressPackets": 1
+          },
+          "rowbinary_raw": {
+            "wireBytes": 2755,
+            "payloadBytes": 2755,
+            "fetchMs": 10.79,
+            "unframeMs": 0,
+            "decodeMs": 0.33,
+            "totalMs": 11.42
+          },
+          "framedVsRawWireRatio": 2.87,
+          "framedVsRawTimeRatio": 0.93,
+          "framedExtraMs": -0.58
+        },
+        {
+          "rows": 5000,
+          "arrow_raw": {
+            "wireBytes": 122072,
+            "payloadBytes": 122072,
+            "fetchMs": 8.36,
+            "unframeMs": 0,
+            "decodeMs": 0.3,
+            "totalMs": 8.64
+          },
+          "arrow_framed": {
+            "wireBytes": 169156,
+            "payloadBytes": 122072,
+            "fetchMs": 10.59,
+            "unframeMs": 0.75,
+            "decodeMs": 0.25,
+            "totalMs": 11.57,
+            "dataPackets": 2,
+            "progressPackets": 1
+          },
+          "rowbinary_raw": {
+            "wireBytes": 135759,
+            "payloadBytes": 135759,
+            "fetchMs": 10.25,
+            "unframeMs": 0,
+            "decodeMs": 1.97,
+            "totalMs": 12.35
+          },
+          "framedVsRawWireRatio": 1.39,
+          "framedVsRawTimeRatio": 1.34,
+          "framedExtraMs": 2.93
+        },
+        {
+          "rows": 50000,
+          "arrow_raw": {
+            "wireBytes": 1202072,
+            "payloadBytes": 1202072,
+            "fetchMs": 35.38,
+            "unframeMs": 0,
+            "decodeMs": 0.35,
+            "totalMs": 35.73
+          },
+          "arrow_framed": {
+            "wireBytes": 1608590,
+            "payloadBytes": 1202072,
+            "fetchMs": 62.91,
+            "unframeMs": 5.79,
+            "decodeMs": 0.44,
+            "totalMs": 69.14,
+            "dataPackets": 2,
+            "progressPackets": 1
+          },
+          "rowbinary_raw": {
+            "wireBytes": 1357075,
+            "payloadBytes": 1357075,
+            "fetchMs": 52.01,
+            "unframeMs": 0,
+            "decodeMs": 28.21,
+            "totalMs": 80.22
+          },
+          "framedVsRawWireRatio": 1.34,
+          "framedVsRawTimeRatio": 1.94,
+          "framedExtraMs": 33.41
+        },
+        {
+          "rows": 250000,
+          "arrow_raw": {
+            "wireBytes": 6002968,
+            "payloadBytes": 6002968,
+            "fetchMs": 99.05,
+            "unframeMs": 0,
+            "decodeMs": 2.7,
+            "totalMs": 107.94
+          },
+          "arrow_framed": {
+            "wireBytes": 8014267,
+            "payloadBytes": 6002968,
+            "fetchMs": 172.13,
+            "unframeMs": 28.87,
+            "decodeMs": 2.05,
+            "totalMs": 203.05,
+            "dataPackets": 5,
+            "progressPackets": 2
+          },
+          "rowbinary_raw": {
+            "wireBytes": 6785209,
+            "payloadBytes": 6785209,
+            "fetchMs": 222.71,
+            "unframeMs": 0,
+            "decodeMs": 94.55,
+            "totalMs": 319.98
+          },
+          "framedVsRawWireRatio": 1.34,
+          "framedVsRawTimeRatio": 1.88,
+          "framedExtraMs": 95.11
+        },
+        {
+          "rows": 1000000,
+          "arrow_raw": {
+            "wireBytes": 24006520,
+            "payloadBytes": 24006520,
+            "fetchMs": 484.68,
+            "unframeMs": 0,
+            "decodeMs": 22.79,
+            "totalMs": 497.11
+          },
+          "arrow_framed": {
+            "wireBytes": 32032643,
+            "payloadBytes": 24006520,
+            "fetchMs": 590.48,
+            "unframeMs": 119.8,
+            "decodeMs": 19.69,
+            "totalMs": 727.67,
+            "dataPackets": 17,
+            "progressPackets": 6
+          },
+          "rowbinary_raw": {
+            "wireBytes": 27140671,
+            "payloadBytes": 27140671,
+            "fetchMs": 496.43,
+            "unframeMs": 0,
+            "decodeMs": 365.1,
+            "totalMs": 857.25
+          },
+          "framedVsRawWireRatio": 1.33,
+          "framedVsRawTimeRatio": 1.46,
+          "framedExtraMs": 230.56
+        }
+      ],
+      "multipart": [
+        {
+          "items": 50,
+          "multipart": false,
+          "urlLength": 842,
+          "threshold": 4096,
+          "status": 200,
+          "returnedCount": 50,
+          "ok": true
+        },
+        {
+          "items": 400,
+          "multipart": true,
+          "urlLength": 57,
+          "threshold": 4096,
+          "status": 200,
+          "returnedCount": 400,
+          "ok": true
+        },
+        {
+          "items": 600,
+          "multipart": true,
+          "urlLength": 57,
+          "threshold": 4096,
+          "status": 200,
+          "returnedCount": 600,
+          "ok": true
+        },
+        {
+          "items": 5000,
+          "multipart": true,
+          "urlLength": 58,
+          "threshold": 4096,
+          "status": 200,
+          "returnedCount": 5000,
+          "ok": true
+        }
+      ]
+    }
+  },
+  "wideStorage": {
+    "rows_100000": {
+      "decimal128": {
+        "limbBytes": 1600000,
+        "limbViewMs": 0,
+        "limbSample10kMs": 1.45,
+        "limbFullScanMs": 13.58,
+        "limbHeapDeltaMB": 12.14,
+        "boxedBuildMs": 22.72,
+        "boxedSample10kMs": 2.11,
+        "boxedFullScanMs": 6.56,
+        "boxedHeapDeltaMB": 11.55,
+        "chdfArrowEncodeMs": 2.5
+      },
+      "decimal256": {
+        "limbBytes": 3200000,
+        "limbViewMs": 0,
+        "limbSample10kMs": 14.54,
+        "boxedBuildMs": 41.56,
+        "boxedSample10kMs": 1.55,
+        "boxedHeapDeltaMB": 13.98
+      },
+      "fixed16Binary": {
+        "rawBytes": 1600000,
+        "lazyViewMs": 0.01,
+        "uuidLazySample10kMs": 12.22,
+        "uuidEagerBuildMs": 276.92,
+        "uuidEagerHeapDeltaMB": 46.86,
+        "ipv6EagerBuildMs": 406.54,
+        "ipv6EagerHeapDeltaMB": 18.05
+      }
+    },
+    "rows_1000000": {
+      "decimal128": {
+        "limbBytes": 16000000,
+        "limbViewMs": 0,
+        "limbSample10kMs": 5.92,
+        "limbFullScanMs": 288.57,
+        "limbHeapDeltaMB": 18.3,
+        "boxedBuildMs": 670.16,
+        "boxedSample10kMs": 5.15,
+        "boxedFullScanMs": 64.83,
+        "boxedHeapDeltaMB": 68.87
+      },
+      "decimal256": {
+        "limbBytes": 32000000,
+        "limbViewMs": 0,
+        "limbSample10kMs": 3.57,
+        "boxedBuildMs": 353.59,
+        "boxedSample10kMs": 2.8,
+        "boxedHeapDeltaMB": 49.04
+      },
+      "fixed16Binary": {
+        "rawBytes": 16000000,
+        "lazyViewMs": 0,
+        "uuidLazySample10kMs": 6.36,
+        "uuidEagerBuildMs": 2227.89,
+        "uuidEagerHeapDeltaMB": 466.15,
+        "ipv6EagerBuildMs": 1469.43,
+        "ipv6EagerHeapDeltaMB": 75.63
+      }
+    }
+  }
+}

@@ -5,9 +5,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Engine, httpRequest, paramText, parseProfile, parseRows, profileName, targetOf } from "../dogfood/engine.ts";
-import { param, wireParams } from "../src/index.ts";
+import { count, param, wireParams } from "../src/index.ts";
 import { cellName, FILES, merge, PROFILES, README, readSupport, SERVERS, table, withTable, type Cell } from "../tools/conformance.ts";
-import { trades } from "./fixture.ts";
+import { tablesIn, trades } from "./fixture.ts";
 
 test("engine: defaults to embedded chdb with empty profile when env vars are unset", () => {
   assert.deepEqual(targetOf({}), { profile: {}, reset: false });
@@ -178,3 +178,94 @@ test("nightly: .github/workflows/nightly.yml matrix matches SERVERS, PROFILES, a
   for (const file of FILES) assert.ok(readFileSync(new URL(`../${file}`, import.meta.url), "utf8").length > 0, file);
   for (const profile of PROFILES) assert.doesNotThrow(() => parseProfile(profile));
 });
+
+test("L9 [fixture]: queries return identical results across every settings profile in the matrix and non-UTC session timezones, and support.json records green baseline/newest matrix conformance", () => {
+  // Reuse the file's single Engine session (embedded chdb allows one session per process)
+  // in an isolated database so every profile runs against the same fixture rows.
+  profiled.create("l9_matrix");
+  profiled.exec(`CREATE TABLE l9_matrix.trades (
+    symbol LowCardinality(String), side Enum8('BUY' = 1, 'SELL' = 2), ts DateTime64(3, 'UTC'),
+    price Float64, qty UInt32, fee Nullable(Float64), venue Nullable(String)) ENGINE = Memory`);
+  profiled.exec(`INSERT INTO l9_matrix.trades VALUES
+    ('SPY', 'BUY',  '2026-10-05 14:30:00.000', 10, 5, NULL, 'NYSE'),
+    ('SPY', 'SELL', '2026-10-05 14:31:00.000', 20, 1, 0.5,  'ARCA'),
+    ('QQQ', 'BUY',  '2026-10-05 14:32:00.000', 30, 2, NULL, NULL),
+    ('QQQ', 'BUY',  '2026-10-05 14:33:00.500', 40, 3, 0.25, NULL)`);
+  const { trades: l9Trades } = tablesIn("l9_matrix");
+
+  // Representative plans exercising every setting in PROFILES plus session_timezone:
+  // 1) empty reductions (aggregate_functions_null_for_empty)
+  // 2) alias shadowing across select -> groupBy (prefer_column_name_to_alias)
+  // 3) integer true division (sql_compatible_division_for_integers)
+  // 4) left outer join with unmatched right row (join_use_nulls)
+  // 5) expression + aggregate compilation (min_count_to_compile_expression / aggregate_expression)
+  // 6) UTC timestamp filtering and extraction (session_timezone)
+  const rightOnlySpy = l9Trades
+    .filter((r) => r.symbol.eq("SPY"))
+    .groupBy("symbol")
+    .agg((r) => ({ total_qty: r.qty.sum() }));
+
+  const plans = {
+    emptyAgg: l9Trades
+      .filter((r) => r.qty.gt(1000))
+      .agg((r) => ({ n: count(), s: r.qty.sum(), sn: r.qty.sumOrNull(), m: r.price.mean() })),
+    aliasShadow: l9Trades
+      .select((r) => ({ symbol: r.symbol, price: r.price.add(1), qty: r.qty }))
+      .groupBy("symbol")
+      .agg((r) => ({ p: r.price.sum(), q: r.qty.sum() }))
+      .sortBy("symbol"),
+    intDiv: l9Trades.agg((r) => ({ per_row: r.qty.sum().div(count()) })),
+    leftJoin: l9Trades
+      .select("symbol", "qty")
+      .join(rightOnlySpy, { on: "symbol", how: "left" })
+      .sortBy((r) => [r.symbol.asc(), r.qty.asc()]),
+    utcRange: l9Trades
+      .filter((r) => r.ts.inRange("2026-10-05T14:30:00Z", "2026-10-05T14:32:01Z"))
+      .select((r) => ({ symbol: r.symbol, hr: r.ts.dt.hour({ tz: "UTC" }), qty: r.qty }))
+      .sortBy((r) => [r.symbol.asc(), r.qty.asc()]),
+  } as const;
+
+  const defaultPins: Record<string, string | number> = {};
+  for (const [k, v] of Object.entries(profiled.existing({ aggregate_functions_null_for_empty: 0 }))) {
+    if (v !== undefined) defaultPins[k] = v;
+  }
+  const baseline = Object.fromEntries(Object.entries(plans).map(([k, f]) => [k, profiled.run(f, defaultPins)]));
+  const extraProfiles: readonly Record<string, string>[] = [
+    ...PROFILES.map((p) => parseProfile(p)),
+    { session_timezone: "Asia/Kolkata" },
+    { session_timezone: "America/New_York" },
+  ];
+
+  for (const prof of extraProfiles) {
+    const { session_timezone: tz, ...querySettings } = prof;
+    const merged: Record<string, string | number> = { ...defaultPins };
+    for (const [k, v] of Object.entries(querySettings)) {
+      if (v !== undefined) merged[k] = v;
+    }
+    const supported: Record<string, string | number> = {};
+    for (const [k, v] of Object.entries(profiled.existing(merged))) {
+      if (v !== undefined) supported[k] = v;
+    }
+    const session: Record<string, string> = tz ? { session_timezone: tz } : {};
+    for (const [k, f] of Object.entries(plans)) {
+      assert.deepEqual(
+        profiled.run(f, supported, {}, session),
+        baseline[k],
+        `L9 violation for ${k} under ${JSON.stringify(prof)}`,
+      );
+    }
+  }
+
+  // Recorded nightly matrix conformance in test/support.json must cover every profile on baseline (26.8 LTS) and newest with zero failures.
+  const support = readSupport();
+  for (const id of ["baseline", "newest"] as const) {
+    const server = support.servers.find((s) => s.id === id);
+    if (!server) throw new Error(`support.json must record ${id} server`);
+    for (const profile of PROFILES) {
+      const entry: { readonly status: string } | undefined = server.cells[profile];
+      if (!entry) throw new Error(`support.json ${id} missing profile ${profile}`);
+      assert.ok(entry.status === "pass" || entry.status === "absent", `support.json ${id} failed profile ${profile}: ${JSON.stringify(entry)}`);
+    }
+  }
+});
+

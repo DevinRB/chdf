@@ -2963,7 +2963,7 @@ export type ColumnStorage =
   | { readonly kind: "float32"; readonly values: Float32Array }
   | { readonly kind: "float64"; readonly values: Float64Array }
   | { readonly kind: "bool"; readonly bits: Uint8Array }
-  /** Integers and decimals wider than 64 bits, little-endian limbs **[OPEN O-15]**. */
+  /** Integers and decimals wider than 64 bits, plus UUID and IPv6, as little-endian 64-bit limbs (decision 0104). */
   | { readonly kind: "wide"; readonly limbs: BigUint64Array; readonly limbsPerValue: 2 | 4; readonly signed: boolean }
   /** Decoded on access. */
   | { readonly kind: "utf8"; readonly offsets: Int32Array | BigInt64Array; readonly bytes: Uint8Array }

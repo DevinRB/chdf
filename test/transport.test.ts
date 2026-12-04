@@ -243,3 +243,34 @@ test("§9.2 (L9): probe() includes query_id with zero settings so endpoints redi
   assert.equal(requests.length, 1);
   assert.deepEqual([...requests[0]!.params.keys()], ["query_id"], "probe() must send only query_id (no settings)");
 });
+
+test("§9.1, §9.2 (E4): canonical ClickHouse 26.8/26.11 http_wait_end_of_query setting controls wait_end_of_query=1 emission", async () => {
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const compiled = tbl.select("n").sql();
+
+  // readonly=0 / readonly=2 self-managed ClickHouse reports http_wait_end_of_query with readonly=0 (and no wait_end_of_query row).
+  const { mockFetch: rwFetch, requests: rwReqs } = createMockClickHouseFetch([
+    ["framing_output_format", "None", 0],
+    ["enable_http_compression", "1", 0],
+    ["http_wait_end_of_query", "0", 0],
+    ["log_comment", "", 0],
+  ]);
+  const rwTransport = createDirectTransport({ url: "http://127.0.0.1:8123", fetch: rwFetch });
+  await rwTransport.probe();
+  await rwTransport.execute({ queryId: "e4-rw", query: compiled, small: true });
+  assert.equal(rwReqs[1]!.params.get("wait_end_of_query"), "1", "buffered execute() sends wait_end_of_query=1 when http_wait_end_of_query is changeable");
+  assert.equal(rwReqs[1]!.params.has("http_wait_end_of_query"), false, "wire parameter remains the HTTP alias wait_end_of_query");
+
+  // readonly=1 reports http_wait_end_of_query with readonly=1; execute() omits wait_end_of_query so Cloud profiles enforcing Code 164 stay safe.
+  const { mockFetch: roFetch, requests: roReqs } = createMockClickHouseFetch([
+    ["framing_output_format", "None", 1],
+    ["enable_http_compression", "1", 1],
+    ["http_wait_end_of_query", "0", 1],
+    ["log_comment", "", 1],
+  ]);
+  const roTransport = createDirectTransport({ url: "http://127.0.0.1:8123", fetch: roFetch });
+  await roTransport.probe();
+  await roTransport.execute({ queryId: "e4-ro1", query: compiled, small: true });
+  assert.equal(roReqs[1]!.params.has("wait_end_of_query"), false, "buffered execute() omits wait_end_of_query when http_wait_end_of_query is readonly=1");
+});
+

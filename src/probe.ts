@@ -43,6 +43,7 @@ const FEATURE_SETTINGS: readonly string[] = [
   "use_query_cache",
   "cancel_http_readonly_queries_on_client_close",
   "log_comment",
+  "http_wait_end_of_query",
   "wait_end_of_query",
   "join_use_nulls",
   "use_query_condition_cache",

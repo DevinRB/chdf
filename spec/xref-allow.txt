@@ -3,6 +3,7 @@
 ArrowStream
 BigInt
 JSONCompactEachRowWithNamesAndTypes
+JSONEachPacketBase64
 RowBinaryWithNamesAndTypes
 WeakMap
 __proto__
@@ -19,6 +20,7 @@ enable_analyzer
 enable_nullable_tuple_type
 formatDateTime
 framing_output_format
+http_wait_end_of_query
 http_write_exception_in_output_format
 join_algorithm
 join_use_nulls
