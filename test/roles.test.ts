@@ -55,7 +55,7 @@ const NOT_BUILT: Readonly<Record<string, () => unknown>> = {
 test("L12, L12/time [property]: generated role propagations match spec/data/verbs.json and report every dropped role once at the dropping verb", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
   // The oracle was written against these words. When a cell of the table changes, update test/roles.ts first, then re-pin this hash.
-  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "71dab87fb3e91b7c22a68ecd36824227", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
+  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "176f77552dd393eb98c3277e24fa7aeb", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
 
   const reached: Record<string, number> = {};
   // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.
@@ -136,7 +136,7 @@ test("L12, L12/time [property]: generated role propagations match spec/data/verb
   assert.deepEqual([...waiting].filter((name) => !NOT_LOWERED.includes(name)), [], "pass 1 rejected an unexpected unlowered node not in NOT_LOWERED");
   // And every outcome: each role lost somewhere and kept somewhere, each refusal, a fold and a pick a filter held, standing through a union and a sum.
   for (const [outcome, n] of Object.entries(seen)) assert.ok(n >= CASES / 250, `${outcome}: ${n} of ${seen.steps} steps`);
-  const ROLES = ["appendOnly", "assumedLag", "dimensions", "entityKeys", "eventTime", "knownAt", "lateness", "measures", "tieBreakSeq", "uniqueOrder", "validInterval"];
+  const ROLES = ["appendOnly", "assumedLag", "dimensions", "entityKeys", "eventTime", "knownAt", "lateness", "measures", "tieBreakSeq", "uniqueKeys", "uniqueOrder", "validInterval"];
   assert.deepEqual([[...lostRoles].sort(), [...keptRoles].sort()], [ROLES, ROLES]);
   assert.deepEqual(Object.keys(refusals).sort(), ["Inconsistent roles", "ewm", "join({ knownAt: \"later\" })", "mean", "no eventTime role", "sum", "sums ", "wavg"]);
   for (const [kind, n] of Object.entries(refusals)) assert.ok(n >= CASES / 1000, `refused for ${kind}: ${n}`);
@@ -825,5 +825,51 @@ test("§8.1, §8.3 [fixture]: withRoles({ measures: [[col, { kind: 'none' }]] })
   assert.match(
     refusal(() => catalog(snapshot({ inferred: { measures: [["bal", { kind: "none" }]] }, annotated: {} }, NONE)))!.message,
     /has inferred role cleared measure, which cannot be inferred/,
+  );
+});
+
+test("L12 [fixture]: uniqueKeys requires entityKeys, survives dropping eventTime, drops on entityKeys loss/duplication, and is never inferred (#195, decision 0108)", () => {
+  // Declaring uniqueKeys without entityKeys fails with E-TYPE.
+  assert.equal(refusal(() => trades({}).withRoles({ uniqueKeys: true }))?.code, "E-TYPE");
+  assert.match(refusal(() => trades({}).withRoles({ uniqueKeys: true }))!.message, /uniqueKeys requires entityKeys/);
+
+  // Works without eventTime; survives dropping eventTime while uniqueOrder drops.
+  const both = trades({ entityKeys: ["sym"], eventTime: "ts", uniqueOrder: true, uniqueKeys: true });
+  const noTime = both.drop("ts");
+  assert.deepEqual(noTime.roles().roles, { entityKeys: ["sym"], uniqueKeys: true });
+  assert.ok(noTime.roles().dropped.some((d: { role: string }) => d.role === "uniqueOrder"));
+  assert.ok(!noTime.roles().dropped.some((d: { role: string }) => d.role === "uniqueKeys"));
+
+  // Drops when entityKeys are dropped or replaced via withRoles.
+  const noKey = both.drop("sym");
+  assert.equal(noKey.roles().roles.uniqueKeys, undefined);
+  assert.ok(noKey.roles().dropped.some((d: { role: string }) => d.role === "uniqueKeys"));
+  const movedKey = both.withRoles({ entityKeys: ["venue"] });
+  assert.equal(movedKey.roles().roles.uniqueKeys, undefined);
+  assert.ok(movedKey.roles().dropped.some((d: { role: string }) => d.role === "uniqueKeys"));
+
+  // Retracting uniqueKeys: false removes it cleanly with no drop recorded.
+  const retracted = both.withRoles({ uniqueKeys: false });
+  assert.equal(retracted.roles().roles.uniqueKeys, undefined);
+  assert.deepEqual(retracted.roles().dropped, []);
+
+  // Survives rename, distinct, groupBy covering entityKeys, and non-duplicating join; drops on duplicating join, full join, and union.
+  assert.deepEqual(both.rename({ sym: "ticker" }).roles().roles.entityKeys, ["ticker"]);
+  assert.equal(both.rename({ sym: "ticker" }).roles().roles.uniqueKeys, true);
+  assert.equal(both.distinct().roles().roles.uniqueKeys, true);
+  assert.equal(both.groupBy("sym").agg((r: any) => ({ n: r.qty.count() })).roles().roles.uniqueKeys, true);
+  assert.equal(both.groupBy("venue").agg((r: any) => ({ n: r.qty.count() })).roles().roles.uniqueKeys, undefined);
+
+  const rightPlain = tablesOf({ trades: NONE, quotes: NONE }).quotes;
+  const rightUnique = tablesOf({ trades: NONE, quotes: { inferred: {}, annotated: { entityKeys: ["sym"], uniqueKeys: true } } }).quotes;
+  assert.equal(both.leftJoin(rightUnique, { on: "sym", suffix: "_q" }).roles().roles.uniqueKeys, true);
+  assert.equal(both.leftJoin(rightPlain, { on: "sym", suffix: "_q" }).roles().roles.uniqueKeys, undefined);
+  assert.equal(both.join(rightUnique, { on: "sym", how: "full", suffix: "_q" }).roles().roles.uniqueKeys, undefined);
+  assert.equal(both.union(both).roles().roles.uniqueKeys, undefined);
+
+  // Never allowed as an inferred role in a catalog snapshot (§8.5).
+  assert.match(
+    refusal(() => catalog(snapshot({ inferred: { entityKeys: ["sym"], uniqueKeys: true }, annotated: {} }, NONE)))!.message,
+    /has inferred role uniqueKeys, which cannot be inferred/,
   );
 });

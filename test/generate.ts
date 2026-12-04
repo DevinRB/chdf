@@ -222,6 +222,8 @@ for (const made of [
   t.Nullable(t.FixedString(5)),
   t.Enum("paid", "open", "other"),
   t.Nullable(t.Enum("paid", "open", "other")),
+  // Numbered Enum16 with negative and >127 codes (#211, decision 0108).
+  t.Enum16({ neg: -10, high: 300 }),
 ]) REGISTRY.set(made.text, made);
 /** Drawn more often than the rest: most of what is built is arithmetic and reductions. */
 const FAVOURED = ["Int32", "Nullable(Int32)", "UInt8", "Int64", "UInt32", "Float64", "Nullable(Float64)", "String", "Nullable(String)", "Int8", "UInt64", "Bool"];
@@ -1329,6 +1331,7 @@ export function numericCase(seed: number, options: Omit<Options, "accept" | "typ
 const EXPR_TYPES: readonly string[] = [
   "Int32", "Nullable(Int32)", "UInt8", "Int64", "Float64", "Nullable(Float64)", "Float32",
   "Decimal(9, 2)", "String", "Nullable(String)", "FixedString(3)", "Bool", "Date",
+  "Enum16('neg' = -10, 'high' = 300)",
   "Array(Int32)", "Array(Nullable(Int32))", "Array(String)", "Map(String, Int32)", "Map(String, Nullable(String))",
 ];
 

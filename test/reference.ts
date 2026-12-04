@@ -150,7 +150,7 @@ export function parseType(text: string): Ty {
   if (inner === "IPv4" || inner === "IPv6") return { ...base, kind: "ip" };
   if ((m = /^Enum(?:8|16)\((.*)\)$/s.exec(inner))) {
     const members: [string, number][] = [];
-    for (const one of m[1]!.matchAll(/'((?:[^'\\]|\\[^])*)' = (\d+)(?:, |$)/gs)) members.push([one[1]!.replace(/\\([^])/g, "$1"), Number(one[2])]);
+    for (const one of m[1]!.matchAll(/'((?:[^'\\]|\\[^])*)' = (-?\d+)(?:, |$)/gs)) members.push([one[1]!.replace(/\\([^])/g, "$1"), Number(one[2])]);
     return { ...base, kind: "enum", labels: members.sort((a, b) => a[1] - b[1]).map(([label]) => label) };
   }
   if ((m = /^Array\((.*)\)$/s.exec(inner))) return { ...base, kind: "array", item: parseType(m[1]!) };
@@ -2581,6 +2581,7 @@ function castValue(v: Value, from: Ty, target: Ty): Value {
     }
     if (from.kind === "string") {
       const s = v as string;
+      if (s === "") throw new Failure(32, `Cannot parse "" as ${target.text}`);
       const m = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(s);
       if (!m) throw new Failure(6, `Cannot parse ${JSON.stringify(s)} as ${target.text}`);
       const neg = m[1] === "-";

@@ -209,7 +209,7 @@ const ABOUT_TIME: readonly Key[] = ["tieBreakSeq", "assumedLag", "lateness", "un
 /** They say how rows arrive: what can change or remove a row of any event time as rows arrive keeps neither (spec §8.1). */
 const ARRIVING: readonly Key[] = ["lateness", "appendOnly"];
 /** They say that rows can be told apart: they go with the entity keys too, and where a row can be there twice (spec §8.1, §8.4). */
-const TELL_APART: readonly Key[] = ["tieBreakSeq", "uniqueOrder"];
+const TELL_APART: readonly Key[] = ["tieBreakSeq", "uniqueOrder", "uniqueKeys"];
 
 function measureClaim(column: string, m: Measure, inferred: boolean): Claim {
   const beside = m.kind === "ratio" ? [m.numerator, m.denominator] : m.kind === "snapshot" ? [...m.entityKey] : [];
@@ -240,7 +240,7 @@ function claimsOf(roles: Roles, inferred: boolean): Claim[] {
     const offset = roles.knownAt.offset;
     out.push({ role: "knownAt", names: [roles.knownAt.column], say: ([n]) => (offset ? { column: n, offset } : { column: n }), inferred });
   }
-  for (const key of ["assumedLag", "lateness", "appendOnly", "uniqueOrder"] as const) if (roles[key] !== undefined) out.push({ role: key, names: [], say: () => roles[key], inferred });
+  for (const key of ["assumedLag", "lateness", "appendOnly", "uniqueOrder", "uniqueKeys"] as const) if (roles[key] !== undefined) out.push({ role: key, names: [], say: () => roles[key], inferred });
   for (const [column, m] of roles.measures ?? []) out.push(measureClaim(column, m, inferred));
   for (const [column, d] of roles.dimensions ?? []) out.push(dimensionClaim(column, d, inferred));
   return out;
@@ -291,6 +291,13 @@ function through(m: Pick<Model, "claims">, to: (column: string, claim: Claim) =>
   const has = (role: Key): boolean => kept.some((claim) => claim.role === role);
   const hadKeys = m.claims.some((claim) => claim.role === "entityKeys");
   for (const claim of [...kept]) {
+    if (claim.role === "uniqueKeys") {
+      if (!has("entityKeys")) {
+        kept = kept.filter((one) => one !== claim);
+        lost.push(was.get(claim) ?? claim);
+      }
+      continue;
+    }
     if (!ABOUT_TIME.includes(claim.role)) continue;
     if (has("eventTime") && !(TELL_APART.includes(claim.role) && hadKeys && !has("entityKeys"))) continue;
     kept = kept.filter((one) => one !== claim);
@@ -400,10 +407,11 @@ function aggregated(m: Model, keys: readonly string[], measures: readonly Reduct
  */
 function tellsApart(right: Model, on: readonly string[]): boolean {
   const claim = (role: Key): Claim | undefined => right.claims.find((one) => one.role === role);
-  const [time, entity, unique, tie] = [claim("eventTime"), claim("entityKeys"), claim("uniqueOrder"), claim("tieBreakSeq")];
+  const [time, entity, unique, uniqueKeys, tie] = [claim("eventTime"), claim("entityKeys"), claim("uniqueOrder"), claim("uniqueKeys"), claim("tieBreakSeq")];
+  const covered = (names: readonly string[]): boolean => names.every((name) => on.includes(name));
+  if (uniqueKeys?.say(uniqueKeys.names) === true && !uniqueKeys.inferred && entity && !entity.inferred && covered(entity.names)) return true;
   if (!time || time.inferred || entity?.inferred) return false;
   const keys = [...(entity?.names ?? []), ...time.names];
-  const covered = (names: readonly string[]): boolean => names.every((name) => on.includes(name));
   return (unique?.say(unique.names) === true && covered(keys)) || (tie !== undefined && !tie.inferred && covered([...keys, ...tie.names]));
 }
 
@@ -429,8 +437,8 @@ function joined(m: Model, right: Model, step: Extract<Step, { verb: "join" | "as
     const onSet = new Set(step.on);
     const kept: Claim[] = [];
     const lost: Claim[] = [];
-    const clockRoles: readonly Key[] = ["entityKeys", "eventTime", "validInterval", "knownAt", "assumedLag", "tieBreakSeq", "uniqueOrder", "appendOnly", "lateness"];
-    const alwaysDrop = new Set<Key>(["tieBreakSeq", "uniqueOrder", "appendOnly", "lateness"]);
+    const clockRoles: readonly Key[] = ["entityKeys", "eventTime", "validInterval", "knownAt", "assumedLag", "tieBreakSeq", "uniqueOrder", "uniqueKeys", "appendOnly", "lateness"];
+    const alwaysDrop = new Set<Key>(["tieBreakSeq", "uniqueOrder", "uniqueKeys", "appendOnly", "lateness"]);
     for (const role of clockRoles) {
       const lc = m.claims.find((c) => c.role === role);
       const rc = right.claims.find((c) => c.role === role);
@@ -522,6 +530,7 @@ function declared(m: Model, roles: Roles): Outcome {
   const stale = (claim: Claim): boolean => !says(claim.role) && ((timeMoved && ABOUT_TIME.includes(claim.role)) || (keysMoved && TELL_APART.includes(claim.role)));
   const kept = over(m.claims.filter((claim) => !stale(claim)), more);
   if (!kept.some((claim) => claim.role === "eventTime") && kept.some((claim) => ABOUT_TIME.includes(claim.role))) return { error: "E-TYPE" };
+  if (!kept.some((claim) => claim.role === "entityKeys") && kept.some((claim) => claim.role === "uniqueKeys")) return { error: "E-TYPE" };
   // A declaration can say that a frame is folded, and cannot say that a folded one is not.
   return next(m, kept, m.claims.filter(stale), m.bounded && names(kept, "knownAt") === names(m.claims, "knownAt") && !hasOffset(kept.find((c) => c.role === "knownAt")), m.folded || roles.knownAt?.collapsed === true);
 }
@@ -676,7 +685,10 @@ export function drawRoles(next: () => number, columns: Columns, plenty = 1): Tab
     if (chance(0.3)) put("lateness", length(3600e9));
     if (chance(0.4)) put("uniqueOrder", true);
   }
-  if (chance(0.6)) put("entityKeys", [...new Set([pick(strings), pick(strings)])].slice(0, next() < 0.5 ? 1 : 2), true);
+  if (chance(0.6)) {
+    put("entityKeys", [...new Set([pick(strings), pick(strings)])].slice(0, next() < 0.5 ? 1 : 2), true);
+    if (chance(0.4)) put("uniqueKeys", true);
+  }
   if (chance(0.25)) {
     const start = pick(times);
     put("validInterval", [start, pick(times.filter((time) => time !== start))]);
@@ -893,6 +905,8 @@ function drawDeclared(next: () => number, kinds: ReadonlyMap<string, string>, mo
   if (timed && chance(0.15)) roles["lateness"] = length(60e9);
   if (timed && chance(0.1)) roles["assumedLag"] = length(1e9);
   if (strings.length && chance(0.35)) roles["entityKeys"] = [...new Set([pick(strings), pick(strings)])];
+  const hasKeys = roles["entityKeys"] !== undefined || model.claims.some((claim) => claim.role === "entityKeys") || next() < (plain ? 0.04 : 0.2);
+  if (hasKeys && chance(0.25)) roles["uniqueKeys"] = next() < 0.85;
   if (times.length && chance(0.3)) roles["knownAt"] = next() < 0.15 ? { column: pick(times), collapsed: true } : { column: pick(times) };
   if (times.length > 1 && chance(0.15)) roles["validInterval"] = [times[0], times[1]];
   if (chance(0.2)) roles["appendOnly"] = next() < 0.8;

@@ -1,7 +1,7 @@
 {
   "snapshotVersion": "0.5",
   "serverVersion": "26.11.1.1",
-  "pulledAt": "2026-12-04T14:27:23Z",
+  "pulledAt": "2026-12-04T15:37:40Z",
   "catalogVersion": "9ed8cea9b1357afc63e32701e8593048",
   "tables": [
     {
@@ -145,6 +145,7 @@
         "inferred": {"dimensions":[["state",{}],["kind",{}],["milestone",{}],["status",{}],["assignee",{}],["owner",{}]]},
         "annotated": {
           "dimensions": [["kind",{"values":["package","experiment","decision","friction","bug"]}]],
+          "uniqueKeys": true,
           "uniqueOrder": true,
           "eventTime": "created_at",
           "entityKeys": ["number"]
@@ -388,7 +389,7 @@
         }
       ],
       "constraints": [],
-      "roles": {"inferred":{"dimensions":[["state",{}],["ci",{}]]},"annotated":{"uniqueOrder":true,"eventTime":"created_at","entityKeys":["number"]}},
+      "roles": {"inferred":{"dimensions":[["state",{}],["ci",{}]]},"annotated":{"uniqueKeys":true,"uniqueOrder":true,"eventTime":"created_at","entityKeys":["number"]}},
       "measures": [
         {"name":"merged","expr":{"kind":"agg","kernel":"count","args":[],"options":{},"where":null,"distinct":false}},
         {

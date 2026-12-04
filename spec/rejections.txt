@@ -102,3 +102,6 @@ TS2769  DateAccessors.dt.diff does not accept sub-day units
 TS2769  TimeAccessors.dt.diff rejects Date expressions
 TS2769  DateAccessors.dt.diff rejects Time expressions
 TS2769  unknown time diff unit rejected
+TS2769  numbered Enum still closes its domain against unknown labels
+TS2769  Enum record values must be numbers
+TS2322  uniqueKeys must be a boolean

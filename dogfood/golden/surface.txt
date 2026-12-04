@@ -76,6 +76,8 @@ built     TypeSpecs.FixedString
 built     TypeSpecs.DateTime
 built     TypeSpecs.DateTime64
 built     TypeSpecs.Enum
+built     TypeSpecs.Enum8
+built     TypeSpecs.Enum16
 built     TypeSpecs.Hint
 built     TypeSpecs.Nullable
 built     TypeSpecs.LowCardinality

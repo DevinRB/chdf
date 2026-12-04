@@ -12,9 +12,5 @@ export const model = catalog<Chdf>(snapshot as unknown as CatalogSnapshot);
 export const db = model.db;
 
 /** Declarative semantic model loaded from the same catalog snapshot (spec §4.3, decision 0082). */
-export const semantic = createModel<Chdf, ChdfSemantics>(model, {
-  chdf: {
-    issues: { unique: ["number"] },
-  },
-});
+export const semantic = createModel<Chdf, ChdfSemantics>(model);
 export const sdb = semantic.db;

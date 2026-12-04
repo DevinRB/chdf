@@ -296,7 +296,12 @@ test("plan generator reaches every built verb, expression, reduction, constructo
     asofCase(seed);
     limitByCase(seed);
   }
-  const types = new Set([...cases, ...exprCases].flatMap((c) => c.columns.map(([, type]) => type)).flatMap((type) => type.match(/[A-Za-z]+\d*/g) ?? []).map((name) => name.replace(/^Enum8$/, "Enum")));
+  const types = new Set(
+    [...cases, ...exprCases]
+      .flatMap((c) => c.columns.map(([, type]) => type))
+      .flatMap((type) => type.match(/[A-Za-z]+\d*/g) ?? [])
+      .flatMap((name) => (/^Enum(8|16)$/.test(name) ? [name, "Enum"] : [name])),
+  );
   const called = [...reached].map((entry) => entry.split(":"));
   const reaches = (member: string): boolean => {
     const [owner, ...rest] = member.split(".") as [string, ...string[]];
