@@ -41,14 +41,14 @@ const NO_ROLES: Roles = Object.freeze({});
 export const NONE: Facts = Object.freeze({ roles: NO_ROLES, inferred: new Set<string>(), bounded: false, folded: false, pinned: new Set<string>(), dropped: null, verb: 0 });
 
 /** The order a frame's roles are written in: the contracts'. */
-const ORDER: readonly Key[] = ["entityKeys", "eventTime", "tieBreakSeq", "validInterval", "knownAt", "assumedLag", "measures", "dimensions", "lateness", "appendOnly", "uniqueOrder"];
+const ORDER: readonly Key[] = ["entityKeys", "eventTime", "tieBreakSeq", "validInterval", "knownAt", "assumedLag", "measures", "dimensions", "lateness", "appendOnly", "uniqueOrder", "uniqueKeys"];
 /** The roles that are about the event time: each goes when it goes. */
 const TIMED: readonly Key[] = ["tieBreakSeq", "assumedLag", "lateness", "uniqueOrder"];
 /**
- * Of those, the two that say rows can be told apart: by the entity keys and the event time, and by those and the
- * tie-break (§8.4). They go with the entity keys too, and where a row can be there twice.
+ * The roles that say rows can be told apart: by entity keys + event time (+ tie-break) or by entity keys alone
+ * (§8.4, decision 0108). They go when entityKeys change or drop, and where a row can be duplicated.
  */
-const IDENTIFY: readonly Key[] = ["tieBreakSeq", "uniqueOrder"];
+const IDENTIFY: readonly Key[] = ["tieBreakSeq", "uniqueOrder", "uniqueKeys"];
 /** The two that say how rows arrive: that the rows of an event time stop arriving, and that a row that is there stays as it is. */
 const ARRIVING = ["lateness", "appendOnly"] as const;
 /** The column a value is: a column, or a column with NaN made NULL, which every role takes for the column (§8.1). */
@@ -139,10 +139,12 @@ export function named(roles: Roles): string[] {
   return names;
 }
 
-/** Why roles do not hold together, or nothing: a role about the event time where there is none. */
+/** Why roles do not hold together, or nothing: a role about eventTime without eventTime, or uniqueKeys without entityKeys. */
 export function incoherent(roles: Roles): string | undefined {
   const about = roles.eventTime === undefined ? TIMED.find((key) => roles[key] !== undefined) : undefined;
-  return about && `${about} requires eventTime, but no eventTime role is declared`;
+  if (about) return `${about} requires eventTime, but no eventTime role is declared`;
+  if (roles.uniqueKeys !== undefined && !roles.entityKeys?.length) return "uniqueKeys requires entityKeys, but no entityKeys role is declared";
+  return undefined;
 }
 
 /** The roles in force, in their one order, `knownAt` marked as the frame is folded or not, and the one empty value where there are none. */
@@ -257,7 +259,7 @@ function carry(from: Facts, verb: number, to: (column: string, role: Key) => str
     (made) => (Array.isArray(roles.validInterval) ? Object.freeze([made[0]!, made[1]!] as const) : Object.freeze({ ...(roles.validInterval as Exclude<NonNullable<Roles["validInterval"]>, readonly [string, string]>), column: made[0]! })),
   );
   one("knownAt", roles.knownAt && [roles.knownAt.column], ([made]) => Object.freeze({ ...roles.knownAt!, column: made! }));
-  for (const key of ["assumedLag", "lateness", "appendOnly", "uniqueOrder"] as const) if (roles[key] !== undefined && !skip.includes(key)) (out as Record<string, unknown>)[key] = roles[key];
+  for (const key of ["assumedLag", "lateness", "appendOnly", "uniqueOrder", "uniqueKeys"] as const) if (roles[key] !== undefined && !skip.includes(key)) (out as Record<string, unknown>)[key] = roles[key];
   for (const key of ["measures", "dimensions"] as const) {
     if (skip.includes(key) || !roles[key]) continue;
     const list: (readonly [string, Measure | Dimension])[] = [];
@@ -275,6 +277,10 @@ function carry(from: Facts, verb: number, to: (column: string, role: Key) => str
     if (!without) continue;
     drops.push(lost(key, verb, `Requires ${without}, which is not present in the result.`, key === "tieBreakSeq" ? roles.tieBreakSeq : undefined));
     delete out[key];
+  }
+  if (out.uniqueKeys !== undefined && !out.entityKeys) {
+    drops.push(lost("uniqueKeys", verb, "Requires entityKeys, which is not present in the result."));
+    delete out.uniqueKeys;
   }
   return { out, inferred, drops };
 }
@@ -594,7 +600,7 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
         (fOut as Record<string, unknown>)[k] = lv;
         if (left.inferred.has(k) && right.inferred.has(k)) fInf.add(k);
       } else {
-        fDrops.push(lost(k, verb, "Full join keeps clock roles only when both sides declare the same role on join keys, and drops tieBreakSeq, uniqueOrder, appendOnly, and lateness.", clockCol(k, left.roles) ?? clockCol(k, right.roles)));
+        fDrops.push(lost(k, verb, "Full join keeps clock roles only when both sides declare the same role on join keys, and drops tieBreakSeq, uniqueOrder, uniqueKeys, appendOnly, and lateness.", clockCol(k, left.roles) ?? clockCol(k, right.roles)));
       }
     }
     for (const kind of ["measures", "dimensions"] as const) {
@@ -653,7 +659,7 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
     (column, role) => (role === "measures" || role === "dimensions" ? there(column) : undefined),
     (column, role) => (role !== "measures" && role !== "dimensions" ? clocks : none ? `Right-side columns are not included in ${node.how === "anti" ? "an anti" : "a semi"} join.` : `Right-side join key ${quote(column)} is replaced by the left-side column.`),
   );
-  for (const drop of mine.drops) drops.push(TIMED.includes(drop.role) ? lost(drop.role, verb, clocks, drop.column) : drop);
+  for (const drop of mine.drops) drops.push(TIMED.includes(drop.role) || drop.role === "uniqueKeys" ? lost(drop.role, verb, clocks, drop.column) : drop);
   for (const key of ["measures", "dimensions"] as const) {
     const list = new Map<string, Measure | Dimension>(out[key] ?? []);
     for (const [column, value] of (mine.out[key] ?? []) as readonly (readonly [string, Measure | Dimension])[]) {

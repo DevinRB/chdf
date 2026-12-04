@@ -129,7 +129,10 @@ test("report renders tables, catalog info, and law coverage from query answers",
   assert.match(text, /## The data\n\n[^\n]*\n\n### issues\n\n\| column \| type \| roles \| domain \| comment \|\n[^\n]*\n\| number \| UInt32 \| entityKey \|  \|  \|/);
   assert.match(text, /\| kind \| LowCardinality\(String\) \| dimension \| declared: package, experiment, decision, friction, bug \| From the kind:\* label\. \|/);
   assert.match(text, /### runs\n\n[^\n]*\n[^\n]*\n\| id \| UInt64 \| tieBreakSeq \|/);
-  assert.match(text, /### LAWS\.md coverage by due milestone\n\n\| due \| checked \| rows \|\n[^\n]*\n\| M1A \| 3 \| 5 \|\n\| M1C \| 0 \| 1 \|\n\| M2 \| 0 \| 1 \|/);
+  assert.match(text, /### LAWS\.md coverage by due milestone\n\n\| due \| checked \| rows \|\n[^\n]*\n\| M1A \| 3 \| 5 \|\n\| M1C \| 0 \| 1 \|\n\| M2 \| 0 \| 1 \|\n\| Total \| 3 \| 7 \|/);
+  const closingFrame = questions.find((q) => q.id === "closing")!.frame();
+  assert.deepEqual(closingFrame.advise(), [], "closing join has zero A-FANOUT advisories via uniqueKeys (#195)");
+  assert.ok(closingFrame.ledger().entries.some((e) => e.source === "uniqueKeys"), "closing ledger records uniqueKeys assumption");
 });
 
 test("WAITS mapping stays in sync with built members in both directions", () => {

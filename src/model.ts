@@ -522,7 +522,7 @@ function expandRelations(
       return fail(
         "E-LAW",
         `Relation ${JSON.stringify(relName)} to ${tableKey(target.database, target.table)} has no uniqueness evidence on [${rkList}] (§8.4): summarize() refuses potential fan-out joins that would multiply measures.`,
-        { suggestion: `Declare uniqueness on ${target.table} with unique: [${JSON.stringify(rel.on.map(([, rk]) => rk))}] in createModel(), or prove it with law.unique() / latestBy().` },
+        { suggestion: `Annotate ${target.table} with entityKeys and uniqueKeys: true, declare unique: [${JSON.stringify(rel.on.map(([, rk]) => rk))}] in createModel(), or prove it with law.unique() / latestBy().` },
       );
     }
     current = current.join(rightFrame, { on: onMap, how: rel.how, expect: rel.expect, suffix });

@@ -151,7 +151,7 @@
       "schema": "merged",
       "order": "none",
       "notes": "S6–S9, S20",
-      "clocks": "Takes the left side's clocks, except: `tieBreakSeq` and `uniqueOrder` are dropped if the join can duplicate left rows; `lateness` is dropped; and `appendOnly` is dropped unless the join is `inner` or `semi` and both sides are `appendOnly`. When both sides have `knownAt` (or `assumedLag`), a joined row is known at the later of the two, which neither column holds alone, so `knownAt` is dropped—except for an `anti` join (which has no matching right rows) and an `inner` or `left` join with `knownAt: \"later\"` (which writes the later timestamp into the left column). A `full` join keeps a clock only when all its columns are join keys and both sides agree, and always drops `tieBreakSeq`, `uniqueOrder`, `appendOnly`, and `lateness`. `knownAt` is marked `collapsed` if either side's is.",
+      "clocks": "Takes the left side's clocks, except: `tieBreakSeq`, `uniqueOrder`, and `uniqueKeys` are dropped if the join can duplicate left rows; `lateness` is dropped; and `appendOnly` is dropped unless the join is `inner` or `semi` and both sides are `appendOnly`. When both sides have `knownAt` (or `assumedLag`), a joined row is known at the later of the two, which neither column holds alone, so `knownAt` is dropped—except for an `anti` join (which has no matching right rows) and an `inner` or `left` join with `knownAt: \"later\"` (which writes the later timestamp into the left column). A `full` join keeps a clock only when all its columns are join keys and both sides agree, and always drops `tieBreakSeq`, `uniqueOrder`, `uniqueKeys`, `appendOnly`, and `lateness`. `knownAt` is marked `collapsed` if either side's is.",
       "measures": "Keeps each side's measures (using the join's output names on the right side, S9), except additive measures from any side whose rows the join can duplicate. Merged join keys keep the left side's measures in `inner`, `left`, `semi`, and `anti` joins, and only agreed measures in a `full` join.",
       "staging": null
     },
@@ -169,7 +169,7 @@
       "schema": "same",
       "order": "none",
       "notes": "Input schemas must match in column names and types.",
-      "clocks": "Kept where all inputs agree, except `tieBreakSeq` and `uniqueOrder`. `knownAt` is marked `collapsed` if any input's is.",
+      "clocks": "Kept where all inputs agree, except `tieBreakSeq`, `uniqueOrder`, and `uniqueKeys`. `knownAt` is marked `collapsed` if any input's is.",
       "measures": "Kept where all inputs agree.",
       "staging": null
     },

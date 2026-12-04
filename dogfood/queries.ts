@@ -109,13 +109,13 @@ export const questions: readonly Question[] = [
   {
     id: "closing",
     asks: "Which open pull requests link a closing issue, and what is that issue's status?",
-    // Each PR links at most one closing issue by unique issue number. Because the model's entity key is
-    // `(number, created_at)` (dogfood/tables.ts), the join explicitly declares `expect: "m:1"` on `number`.
+    // Mapped-key join (`on: { closes: "number" }`) with `issues` annotated `uniqueKeys: true` (§8.4, decision 0108):
+    // no left-side renaming projection and no `expect: "m:1"` override required; `issues` projects scalar columns (decision 0051, #194).
     frame: () =>
       pulls
         .filter({ state: "open" }, (r) => r.closes.notNull())
-        .select({ pull: "number", title: "title", number: "closes" })
-        .leftJoin(issues.select({ number: "number", closes_title: "title", status: "status", milestone: "milestone" }), { on: "number", expect: "m:1" })
+        .leftJoin(issues.select("number", "title", "status", "milestone"), { on: { closes: "number" } })
+        .select({ pull: "number", title: "title", number: "closes", closes_title: "title_right", status: "status", milestone: "milestone" })
         .sortBy("pull"),
   },
   {
@@ -304,7 +304,15 @@ export const questions: readonly Question[] = [
   {
     id: "laws",
     asks: "How many LAWS.md rows pass at their required evidence level, grouped by due milestone?",
-    frame: () => sdb.chdf.laws.summarize({ by: "due", measures: ["checked", "rows"] }),
+    frame: () => {
+      const byMilestone = sdb.chdf.laws
+        .summarize({ by: "due", measures: ["checked", "rows"] })
+        .select((r) => ({ ord: lit(0, t.UInt8), due: r.due!.cast(t.String), checked: r.checked!, rows: r.rows! }));
+      const total = sdb.chdf.laws
+        .summarize({ measures: ["checked", "rows"] })
+        .select((r) => ({ ord: lit(1, t.UInt8), due: lit("Total", t.String), checked: r.checked!, rows: r.rows! }));
+      return byMilestone.untyped().union(total.untyped()).sortBy("ord", "due").select("due", "checked", "rows");
+    },
   },
 
   {

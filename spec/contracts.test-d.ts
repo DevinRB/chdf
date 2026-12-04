@@ -1401,7 +1401,32 @@ assert<Equal<typeof m2Diff.c.closedH, Expr<TFloat, true>>>();
 assert<Equal<typeof m2Diff.c.days, Expr<TFloat, false>>>();
 assert<Equal<typeof m2Diff.c.weeks, Expr<TFloat, true>>>();
 
-const m2Ergonomics = [m2Now, m2Rounded, m2RoundedAgg, m2Concat, m2Diff];
+// ---- M2 ergonomics batch 2: Roles.uniqueKeys (#195) & numbered t.Enum/Enum8/Enum16 (#211, decision 0108) ----
+
+assert<Equal<"uniqueKeys" extends LedgerSource ? true : false, true>>();
+const keyedTbl = tableRef("m", "items", {
+  id: t.UInt32,
+  eAuto: t.Enum({ b: 1, a: 2, c: -3 }),
+  e8Seq: t.Enum8("x", "y"),
+  e8Map: t.Enum8({ low: -128, high: 127 }),
+  e16Seq: t.Enum16("p", "q"),
+  e16Map: t.Enum16({ min: -32768, max: 32767 }),
+}).withRoles({ entityKeys: ["id"], uniqueKeys: true });
+type KeyedTbl = typeof keyedTbl extends Frame<infer S> ? S : never;
+assert<Equal<KeyedTbl["eAuto"], ColType<TEnum<"a" | "b" | "c">, false>>>();
+assert<Equal<KeyedTbl["e8Seq"], ColType<TEnum<"x" | "y">, false>>>();
+assert<Equal<KeyedTbl["e8Map"], ColType<TEnum<"low" | "high">, false>>>();
+assert<Equal<KeyedTbl["e16Seq"], ColType<TEnum<"p" | "q">, false>>>();
+assert<Equal<KeyedTbl["e16Map"], ColType<TEnum<"min" | "max">, false>>>();
+keyedTbl.filter((r) => [r.eAuto.is.c, r.e8Map.eq("low"), r.e16Map.isIn(["min", "max"])]);
+// @ts-expect-error numbered Enum still closes its domain against unknown labels
+keyedTbl.filter((r) => r.eAuto.eq("d"));
+// @ts-expect-error Enum record values must be numbers
+t.Enum({ a: "1" });
+// @ts-expect-error uniqueKeys must be a boolean
+keyedTbl.withRoles({ uniqueKeys: "yes" });
+
+const m2Ergonomics = [m2Now, m2Rounded, m2RoundedAgg, m2Concat, m2Diff, keyedTbl];
 
 export {
   forged,

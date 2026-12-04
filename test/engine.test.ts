@@ -2347,7 +2347,7 @@ test("§10 staging [fixture]: lowered statistical measures work in HAVING, ORDER
  */
 const orderedTable = (() => {
   let made = false;
-  const columns = { g: t.String, n: t.UInt8, k: t.Nullable(t.Float64), e: t.Enum("b", "a", "c"), u: t.UUID, i: t.IPv6, s: t.Nullable(t.String), x: t.Nullable(t.Int32), ts: t.Nullable(t.DateTime64(3, "UTC")) };
+  const columns = { g: t.String, n: t.UInt8, k: t.Nullable(t.Float64), e: t.Enum({ b: 1, a: 2, c: -3 }), u: t.UUID, i: t.IPv6, s: t.Nullable(t.String), x: t.Nullable(t.Int32), ts: t.Nullable(t.DateTime64(3, "UTC")) };
   return () => {
     if (!made) {
       db.exec("CREATE TABLE market.ordered (g String, n UInt8, k Nullable(Float64), e Enum8('b' = 1, 'a' = 2, 'c' = -3), u UUID, i IPv6, s Nullable(String), x Nullable(Int32), ts Nullable(DateTime64(3, 'UTC'))) ENGINE = Memory");
@@ -2360,8 +2360,8 @@ const orderedTable = (() => {
         ('a', 6, -inf, 'c', '00000002-0000-0000-0000-000000000000', '::', 'b', 60, '2026-01-01 03:00:00')`);
       made = true;
     }
-    // n tells the rows apart: stated, so that an order with n in it is total (S1, §8.3). The Enum is declared with its labels
-    // alone, which number them 1 to 3: the order is the server's, by the numbers the table has.
+    // n tells the rows apart: stated, so that an order with n in it is total (S1, §8.3).
+    // e uses explicit numeric codes matching the table DDL (#211, decision 0108).
     return tableRef("market", "ordered", columns).expect(law.unique("n"), { assume: true });
   };
 })();
@@ -4413,6 +4413,38 @@ test("L8, L9 [fixture]: StringAccessors.str.concat() handles String, LowCardinal
   for (const settings of runSettings) {
     assert.deepEqual(db.run(q, settings), expected, `str.concat ${JSON.stringify(settings)}`);
   }
+});
+
+test("S2, L14 [fixture]: numbered t.Enum, t.Enum8, and t.Enum16 match ClickHouse negative and 16-bit codes, sort in code order, and enforce closed domains (#211, decision 0108)", () => {
+  db.exec("DROP TABLE IF EXISTS market.m2_enums");
+  db.exec(`CREATE TABLE market.m2_enums (
+    id UInt8,
+    e8 Enum8('b' = 1, 'a' = 2, 'c' = -3),
+    e16 Enum16('hi' = 32767, 'lo' = -32768, 'mid' = 0)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.m2_enums VALUES
+    (1, 'a', 'hi'),
+    (2, 'b', 'mid'),
+    (3, 'c', 'lo')
+  `);
+  const tbl = tableRef("market", "m2_enums", {
+    id: t.UInt8,
+    e8: t.Enum8({ b: 1, a: 2, c: -3 }),
+    e16: t.Enum16({ hi: 32767, lo: -32768, mid: 0 }),
+  });
+  const sorted8 = tbl.select("id", "e8").sortBy("e8");
+  const sorted16 = tbl.select("id", "e16").sortBy("e16");
+  const filtered = tbl.filter((r) => [r.e8.is.c, r.e16.eq("lo")]).select("id", "e8", "e16");
+  const runSettings: readonly Record<string, string | number>[] = [{}, { min_count_to_compile_expression: 0 }];
+  for (const settings of runSettings) {
+    // S2: Enum sorts by numeric code (-3 < 1 < 2 and -32768 < 0 < 32767), not label text.
+    assert.deepEqual(db.run(sorted8, settings), [{ id: "3", e8: "c" }, { id: "2", e8: "b" }, { id: "1", e8: "a" }], `e8 sort ${JSON.stringify(settings)}`);
+    assert.deepEqual(db.run(sorted16, settings), [{ id: "3", e16: "lo" }, { id: "2", e16: "mid" }, { id: "1", e16: "hi" }], `e16 sort ${JSON.stringify(settings)}`);
+    assert.deepEqual(db.run(filtered, settings), [{ id: "3", e8: "c", e16: "lo" }], `enum filter ${JSON.stringify(settings)}`);
+  }
+  // Closed domain enforces E-VALUE for unknown labels.
+  assert.throws(() => tbl.filter((r) => r.e8.eq("unknown" as never)), /E-VALUE/);
+  assert.throws(() => tbl.filter((r) => r.e16.eq("unknown" as never)), /E-VALUE/);
 });
 
 

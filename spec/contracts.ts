@@ -515,6 +515,11 @@ export interface Roles {
    * the same of the three together (§8.4).
    */
   readonly uniqueOrder?: boolean;
+  /**
+   * Declares that `entityKeys` alone uniquely identify a row (independent of `eventTime`),
+   * supplying assumed uniqueness evidence for joins, deduplication, and total order (§8.4, decision 0108).
+   */
+  readonly uniqueKeys?: boolean;
 }
 
 /** Roles constrained to the columns of a known schema `S`, for `frame.withRoles`. */
@@ -627,6 +632,7 @@ export type LedgerSource =
   | "role"
   | "assumedLag"
   | "uniqueOrder"
+  | "uniqueKeys"
   | "law"
   | "tieBreak"
   | "joinExpect"
@@ -1341,6 +1347,14 @@ export interface TypeSpecs {
   DateTime(tz?: string): TypeSpec<TTime, false>;
   DateTime64(precision: DateTimePrecision, tz?: string): TypeSpec<TTime, false>;
   Enum<const L extends string>(...labels: readonly L[]): TypeSpec<TEnum<L>, false>;
+  /** Enum with explicit numeric codes (canonicalized in ascending code order; chooses `Enum8` when all codes fit in `[-128, 127]`, else `Enum16`). */
+  Enum<const M extends Readonly<Record<string, number>>>(members: M): TypeSpec<TEnum<Extract<keyof M, string>>, false>;
+  /** 8-bit Enum (`[-128, 127]`) from sequential labels (`1..n`) or an explicit `{ [label]: code }` map (decision 0108). */
+  Enum8<const L extends string>(...labels: readonly L[]): TypeSpec<TEnum<L>, false>;
+  Enum8<const M extends Readonly<Record<string, number>>>(members: M): TypeSpec<TEnum<Extract<keyof M, string>>, false>;
+  /** 16-bit Enum (`[-32768, 32767]`) from sequential labels (`1..n`) or an explicit `{ [label]: code }` map (decision 0108). */
+  Enum16<const L extends string>(...labels: readonly L[]): TypeSpec<TEnum<L>, false>;
+  Enum16<const M extends Readonly<Record<string, number>>>(members: M): TypeSpec<TEnum<Extract<keyof M, string>>, false>;
   /** A `String` with suggested values, for a hand-written schema. The server type is still `String`. */
   Hint<const H extends string>(...values: readonly H[]): TypeSpec<TStr<H>, false>;
   /** The server has no `Nullable(Nullable(T))`, so the inner type is not nullable. */

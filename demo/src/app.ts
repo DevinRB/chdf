@@ -2917,6 +2917,7 @@ class PlaygroundApp {
       if (r.eventTime) roleEntries.push(`eventTime: <code>${escHtml(r.eventTime)}</code>`);
       if (r.entityKeys?.length) roleEntries.push(`entityKeys: <code>[${r.entityKeys.map(escHtml).join(", ")}]</code>`);
       if (r.uniqueOrder) roleEntries.push(`uniqueOrder: <code>true</code>`);
+      if (r.uniqueKeys) roleEntries.push(`uniqueKeys: <code>true</code>`);
       if (r.knownAt) roleEntries.push(`knownAt: <code>${escHtml(r.knownAt.column)}</code>`);
       if (r.validInterval) roleEntries.push(`validInterval: <code>${escHtml(JSON.stringify(r.validInterval))}</code>`);
     }

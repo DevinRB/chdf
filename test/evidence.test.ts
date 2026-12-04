@@ -297,3 +297,42 @@ test("S10 [fixture]: latestBy() raises A-NONUNIQUE-ORDER without uniqueness evid
   assert.equal(compiled(cleared), "E-ORDER");
 });
 
+test("S1, S7, S10, S20 [fixture]: annotated uniqueKeys supplies uniqueness evidence without eventTime and never activates on inferred entityKeys (#195, decision 0108)", () => {
+  const { trades } = tables();
+  // Right side with annotated entityKeys + uniqueKeys (no eventTime needed).
+  const keyedQuotes = tables({}, {}, { inferred: {}, annotated: { entityKeys: ["sym"], uniqueKeys: true } }).quotes;
+  const joined = trades.leftJoin(keyedQuotes, { on: "sym", suffix: "_q" });
+  assert.equal(compiled(joined), "SQL");
+  assert.deepEqual(joined.advise(), [], "uniqueKeys eliminates A-FANOUT without expect: m:1");
+  assert.deepEqual(joined.ledger().entries, [
+    { verdict: "assumed", source: "uniqueKeys", what: 'uniqueKeys: assumes rows are unique on entityKeys "sym"', verb: 1 },
+  ]);
+
+  // Mapped-key join renames right key before join and preserves uniqueKeys evidence cleanly.
+  const mappedQuotes = tables({}, {}, { inferred: {}, annotated: { entityKeys: ["sym"], uniqueKeys: true } }).quotes;
+  const mapped = trades.leftJoin(mappedQuotes, { on: { venue: "sym" }, suffix: "_q" });
+  assert.deepEqual(mapped.advise(), []);
+  assert.equal(mapped.ledger().entries[0].source, "uniqueKeys");
+  assert.match(mapped.ledger().entries[0].what, /"venue"/);
+
+  // Order-dependent windows, latestBy, asofJoin, and limitBy accept uniqueKeys covering (partition + orderBy).
+  const keyedTrades = tables({ entityKeys: ["sym"], uniqueKeys: true }).trades;
+  const shifted = keyedTrades.assign((r: any) => ({ prev: r.px.shift(1, { orderBy: "sym" }) }));
+  assert.equal(compiled(shifted), "SQL");
+  assert.equal(shifted.ledger().entries[0].source, "uniqueKeys");
+  const latest = keyedTrades.latestBy({ key: "venue", orderBy: "sym" });
+  assert.deepEqual(latest.advise(), []);
+  assert.equal(latest.ledger().entries[0].source, "uniqueKeys");
+  const asof = trades.asofJoin(keyedQuotes, { on: ["sym"], time: ["ts", "ts"], tieBreak: ["seq"], suffix: "_q" });
+  assert.deepEqual(asof.advise(), []);
+  assert.equal(asof.ledger().entries[0].source, "uniqueKeys");
+  const lb = keyedTrades.sortBy("sym").limitBy(1, { by: "venue" });
+  assert.equal(compiled(lb), "SQL");
+
+  // §8.5: inferred entityKeys + annotated uniqueKeys does NOT qualify as uniqueness evidence.
+  const inferredQuotes = (catalog(snapshot(NONE, { inferred: { entityKeys: ["sym"] }, annotated: { uniqueKeys: true } })) as any).db.m.quotes;
+  const inferredJoin = trades.leftJoin(inferredQuotes, { on: "sym", suffix: "_q" });
+  assert.deepEqual(inferredJoin.advise().map((a: { code: string }) => a.code), ["A-FANOUT"]);
+  assert.deepEqual(inferredJoin.ledger().entries, []);
+});
+

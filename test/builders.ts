@@ -81,6 +81,7 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
       lateness: { kind: "fixed", ns: "60000000000" },
       appendOnly: true,
       uniqueOrder: false,
+      uniqueKeys: true,
     }),
   "the latest by an expression": () => probe.latestBy({ key: "s", orderBy: probe.c.ts }),
   "reductions with every option left out": () =>

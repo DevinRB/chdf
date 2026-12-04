@@ -1391,7 +1391,7 @@ export function compile(
       if (found?.source && join.expect !== "1:1" && join.expect !== "m:1") return false;
       const againLeft = !found && join.expect !== "1:1" && join.expect !== "m:1";
       if (againLeft) {
-        if (lf.roles.entityKeys || lf.roles.uniqueOrder || lf.roles.tieBreakSeq) return false;
+        if (lf.roles.entityKeys || lf.roles.uniqueOrder || lf.roles.tieBreakSeq || lf.roles.uniqueKeys) return false;
         if (lf.roles.measures?.some(([, m]) => m.kind === "additive")) return false;
       }
       return lp.unique.length === 0;

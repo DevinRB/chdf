@@ -93,8 +93,8 @@ export type TableName = keyof typeof spec;
  * pull request are one row a number. Two runs of a workflow can start in one second, and their ids tell them apart.
  */
 export const annotations: readonly RoleOverlay[] = [
-  { database: DATABASE, table: "issues", roles: { entityKeys: ["number"], eventTime: "created_at", uniqueOrder: true, dimensions: [["kind", { values: ["package", "experiment", "decision", "friction", "bug"] }]] } },
-  { database: DATABASE, table: "pulls", roles: { entityKeys: ["number"], eventTime: "created_at", uniqueOrder: true } },
+  { database: DATABASE, table: "issues", roles: { entityKeys: ["number"], eventTime: "created_at", uniqueOrder: true, uniqueKeys: true, dimensions: [["kind", { values: ["package", "experiment", "decision", "friction", "bug"] }]] } },
+  { database: DATABASE, table: "pulls", roles: { entityKeys: ["number"], eventTime: "created_at", uniqueOrder: true, uniqueKeys: true } },
   {
     database: DATABASE,
     table: "runs",

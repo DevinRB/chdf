@@ -3,11 +3,10 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, issues)
---     .expect([{ atLeast: 'assumed', law: { keys: ['number'], kind: 'unique' } }])
 --     .filter(state.eq('closed':Enum8('open' = 1, 'closed' = 2)))
 --     .resample(every: 1w, fill: { policy: 'none' }, label: 'left', on: closed_at, tz: 'UTC').agg(closed: count())
 --     .sortBy(closed_at.asc())
--- plan 58ed4738fa77f63ae8de515145302202
+-- plan ba659f7c071518ecd6338532618e58a4
 SELECT toDateTime(toDate32(toInt32((toInt64(toDate32(assumeNotNull(_chdf_0.`closed_at`), {_chdf_p1:String}))) - toInt64(positiveModulo((toInt64(toDate32(assumeNotNull(_chdf_0.`closed_at`), {_chdf_p1:String}))), {_chdf_p2:Int64})))), {_chdf_p1:String}) AS `closed_at`, count() AS `closed` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'closed' = 2)}) AND (_chdf_0.`closed_at` IS NOT NULL) GROUP BY toDateTime(toDate32(toInt32((toInt64(toDate32(assumeNotNull(_chdf_0.`closed_at`), {_chdf_p1:String}))) - toInt64(positiveModulo((toInt64(toDate32(assumeNotNull(_chdf_0.`closed_at`), {_chdf_p1:String}))), {_chdf_p2:Int64})))), {_chdf_p1:String}) ORDER BY toDateTime(toDate32(toInt32((toInt64(toDate32(assumeNotNull(_chdf_0.`closed_at`), {_chdf_p1:String}))) - toInt64(positiveModulo((toInt64(toDate32(assumeNotNull(_chdf_0.`closed_at`), {_chdf_p1:String}))), {_chdf_p2:Int64})))), {_chdf_p1:String}) ASC NULLS LAST
 -- _chdf_p0 Enum8('open' = 1, 'closed' = 2) = "closed"
 -- _chdf_p1 String = "UTC"

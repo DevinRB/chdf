@@ -5,10 +5,18 @@
 --   scan(chdf, laws)
 --     .groupBy(due: due).agg(checked: count().where(checked), rows: count())
 --     .sortBy(due.asc())
--- plan dc9b60bd7179f7c1ec6d8e64c0b15894
-SELECT _chdf_0.`due` AS `due`, countIf(_chdf_0.`checked`) AS `checked`, count() AS `rows` FROM `chdf`.`laws` AS _chdf_0 GROUP BY _chdf_0.`due` ORDER BY _chdf_0.`due` ASC NULLS LAST
+--     .select(ord: 0:UInt8, due: due.cast(String), checked: checked, rows: rows)
+--     .union(scan(chdf, laws).agg(checked: count().where(checked), rows: count()).select(ord: 1:UInt8, due: 'Total':String, checked: checked, rows: rows))
+--     .sortBy(ord.asc(), due.asc())
+--     .select(due: due, checked: checked, rows: rows)
+-- plan 28589c44e34252fb903cbe9fb339d6e1
+SELECT _chdf_2.`_chdf_u1` AS `due`, _chdf_2.`_chdf_u2` AS `checked`, _chdf_2.`_chdf_u3` AS `rows` FROM ((SELECT {_chdf_p0:UInt8} AS `_chdf_u0`, toString(_chdf_0.`due`) AS `_chdf_u1`, countIf(_chdf_0.`checked`) AS `_chdf_u2`, count() AS `_chdf_u3` FROM `chdf`.`laws` AS _chdf_0 GROUP BY _chdf_0.`due` ORDER BY _chdf_0.`due` ASC NULLS LAST) UNION ALL (SELECT {_chdf_p1:UInt8} AS `_chdf_u0`, {_chdf_p2:String} AS `_chdf_u1`, countIf(_chdf_1.`checked`) AS `_chdf_u2`, count() AS `_chdf_u3` FROM `chdf`.`laws` AS _chdf_1)) AS _chdf_2 ORDER BY _chdf_2.`_chdf_u0` ASC NULLS LAST, _chdf_2.`_chdf_u1` ASC NULLS LAST
+-- _chdf_p0 UInt8 = "0"
+-- _chdf_p1 UInt8 = "1"
+-- _chdf_p2 String = "Total"
 -- on the fixture:
 --   due	checked	rows
 --   M1A	3	5
 --   M1C	0	1
 --   M2	0	1
+--   Total	3	7

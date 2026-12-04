@@ -202,6 +202,7 @@ const ROLE: Record<string, Type> = {
   lateness: FIXED,
   appendOnly: flag,
   uniqueOrder: flag,
+  uniqueKeys: flag,
 };
 /** A column has one measure and one dimension: of two said of it, neither is the one meant. */
 const apart = (made: Roles): void => {

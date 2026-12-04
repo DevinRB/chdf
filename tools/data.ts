@@ -776,7 +776,7 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
   }
   const typeSpecs = faces.get("TypeSpecs");
   if (typeSpecs) {
-    const names = typeSpecs.members.flatMap((m) => (m.name && ts.isIdentifier(m.name) ? [m.name.text] : []));
+    const names = [...new Set(typeSpecs.members.flatMap((m) => (m.name && ts.isIdentifier(m.name) ? [m.name.text] : [])))];
     constructors["t.*"] = names.join(" ");
   }
   const lawType = varTypes.get("law");

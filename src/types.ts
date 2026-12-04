@@ -82,6 +82,32 @@ export function enumOf(members: readonly (readonly [label: string, value: number
   return spec(text, { kind: "enum", labels: Object.freeze(labels) });
 }
 
+/** Parse either variadic labels (`1..n`) or a `{ [label]: code }` record sorted by ascending integer code (decision 0108). */
+function makeEnum(args: readonly unknown[], bits?: 8 | 16): TypeSpecImpl {
+  if (args.length === 0) fail("E-TYPE", "An Enum needs at least one label.");
+  const first = args[0];
+  if (typeof first === "object" && first !== null && !Array.isArray(first)) {
+    if (args.length > 1) fail("E-TYPE", "An Enum record takes a single object argument.");
+    const proto = Object.getPrototypeOf(first);
+    if (proto !== Object.prototype && proto !== null) fail("E-TYPE", "An Enum map must be a plain object mapping labels to integer codes.");
+    const entries = Object.entries(first);
+    if (entries.length === 0) fail("E-TYPE", "An Enum needs at least one label.");
+    const pairs: [string, number][] = [];
+    const seen = new Set<number>();
+    for (const [label, value] of entries) {
+      if (typeof value !== "number" || !Number.isInteger(value)) fail("E-TYPE", `An Enum value must be an integer, not ${String(value)}.`);
+      if (seen.has(value)) fail("E-TYPE", `Enum numeric codes must be distinct (duplicate code ${value}).`);
+      seen.add(value);
+      pairs.push([label, value]);
+    }
+    const width = bits ?? (pairs.every(([, v]) => v >= -128 && v <= 127) ? 8 : 16);
+    pairs.sort((a, b) => a[1] - b[1]);
+    return enumOf(pairs, width);
+  }
+  const width = bits ?? (args.length <= 127 ? 8 : 16);
+  return enumOf(args.map((label, i) => [label as string, i + 1]), width);
+}
+
 const specs = {
   Bool: spec("Bool", { kind: "bool", labels: ["true", "false"] }),
   Int8: int(8, true), Int16: int(16, true), Int32: int(32, true), Int64: int(64, true), Int128: int(128, true), Int256: int(256, true),
@@ -110,8 +136,14 @@ const specs = {
     count(precision, "DateTime64 precision", 0, 9);
     return spec(`DateTime64(${precision}${tz === undefined ? "" : `, ${zone(tz)}`})`, { kind: "time", precision });
   },
-  Enum(...labels: readonly string[]): TypeSpecImpl {
-    return enumOf(labels.map((label, i) => [label, i + 1]));
+  Enum(...args: readonly unknown[]): TypeSpecImpl {
+    return makeEnum(args);
+  },
+  Enum8(...args: readonly unknown[]): TypeSpecImpl {
+    return makeEnum(args, 8);
+  },
+  Enum16(...args: readonly unknown[]): TypeSpecImpl {
+    return makeEnum(args, 16);
   },
   /** A `String` with suggested values. The server type is still `String`. */
   Hint(...values: readonly string[]): TypeSpecImpl {

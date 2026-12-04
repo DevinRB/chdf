@@ -377,6 +377,8 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "TypeSpecs.DateTime": [() => t, "UTC"],
     "TypeSpecs.DateTime64": [() => t, 3, "UTC"],
     "TypeSpecs.Enum": [() => t, "a", "b", "c"],
+    "TypeSpecs.Enum8": [() => t, "a", "b"],
+    "TypeSpecs.Enum16": [() => t, "a", "b"],
     "TypeSpecs.Hint": [() => t, "a", "b"],
     "TypeSpecs.Nullable": [() => t, t.UInt8],
     "TypeSpecs.LowCardinality": [() => t, t.String],
@@ -1653,4 +1655,46 @@ test("widen() and matching cast() produce identical IR and emit ClickHouse type 
   assert.equal(bytes(cast), bytes(widened));
   assert.equal(sqlOf(cast), "SELECT toUInt64(_chdf_0.`n`) AS `v` FROM `probe`.`probe` AS _chdf_0");
   assert.equal(sqlOf(probe.select((r) => ({ v: r.x.cast(t.Float64) }))), "SELECT toFloat64(_chdf_0.`x`) AS `v` FROM `probe`.`probe` AS _chdf_0");
+});
+
+test("L15 [fixture]: t.Enum, t.Enum8, and t.Enum16 accept numbered records, canonicalize by ascending code, and validate bounds (#211, decision 0108)", () => {
+  const e1 = t.Enum({ b: 1, a: 2, c: -3 }) as unknown as { text: string; rt: { labels: readonly string[] } };
+  const e2 = t.Enum({ c: -3, b: 1, a: 2 }) as unknown as { text: string; rt: { labels: readonly string[] } };
+  assert.equal(e1.text, "Enum8('c' = -3, 'b' = 1, 'a' = 2)");
+  assert.deepEqual(e1.rt.labels, ["c", "b", "a"]);
+  assert.equal(e2.text, e1.text);
+  // Identical IR and planHash regardless of JS object key insertion order (L15).
+  const f1 = tableRef("m", "t", { e: t.Enum({ b: 1, a: 2, c: -3 }) }).filter((r) => r.e.eq("a"));
+  const f2 = tableRef("m", "t", { e: t.Enum({ c: -3, b: 1, a: 2 }) }).filter((r) => r.e.eq("a"));
+  assert.equal(bytes(f1), bytes(f2));
+  assert.equal(planHash(f1.toIR()), planHash(f2.toIR()));
+  assert.equal(planHash(loadPlan(bytes(f1), { mode: "safe" })), planHash(f1.toIR()));
+
+  // Width selection & explicit Enum8 / Enum16 constructors.
+  assert.equal((t.Enum({ lo: -128, hi: 127 }) as unknown as { text: string }).text, "Enum8('lo' = -128, 'hi' = 127)");
+  assert.equal((t.Enum({ lo: -129, hi: 128 }) as unknown as { text: string }).text, "Enum16('lo' = -129, 'hi' = 128)");
+  assert.equal((t.Enum8("x", "y") as unknown as { text: string }).text, "Enum8('x' = 1, 'y' = 2)");
+  assert.equal((t.Enum16("x", "y") as unknown as { text: string }).text, "Enum16('x' = 1, 'y' = 2)");
+  assert.equal((t.Enum16({ min: -32768, max: 32767 }) as unknown as { text: string }).text, "Enum16('min' = -32768, 'max' = 32767)");
+
+  // Null-prototype record accepted.
+  const nullProto = Object.assign(Object.create(null), { z: 0, a: -1 }) as Record<string, number>;
+  assert.equal((t.Enum8(nullProto) as unknown as { text: string }).text, "Enum8('a' = -1, 'z' = 0)");
+
+  // Validation errors (E-TYPE).
+  assert.throws(() => t.Enum(), /E-TYPE: An Enum needs at least one label/);
+  assert.throws(() => t.Enum({}), /E-TYPE: An Enum needs at least one label/);
+  assert.throws(() => t.Enum8({}), /E-TYPE: An Enum needs at least one label/);
+  assert.throws(() => t.Enum16({}), /E-TYPE: An Enum needs at least one label/);
+  assert.throws(() => (t.Enum as (...a: unknown[]) => unknown)({ a: 1 }, "b"), /E-TYPE: An Enum record takes a single object argument/);
+  assert.throws(() => (t.Enum as (a: unknown) => unknown)(new Date()), /E-TYPE: An Enum map must be a plain object/);
+  assert.throws(() => t.Enum({ a: 1, b: 1 }), /E-TYPE: Enum numeric codes must be distinct/);
+  assert.throws(() => t.Enum({ a: 1.5 }), /E-TYPE: An Enum value must be an integer/);
+  assert.throws(() => t.Enum({ a: Number.NaN }), /E-TYPE: An Enum value must be an integer/);
+  assert.throws(() => t.Enum8({ a: 128 }), /E-TYPE: An Enum value must be an integer from -128 to 127/);
+  assert.throws(() => t.Enum8({ a: -129 }), /E-TYPE: An Enum value must be an integer from -128 to 127/);
+  assert.throws(() => t.Enum16({ a: 32768 }), /E-TYPE: An Enum value must be an integer from -32768 to 32767/);
+  assert.throws(() => t.Enum16({ a: -32769 }), /E-TYPE: An Enum value must be an integer from -32768 to 32767/);
+  assert.throws(() => t.Enum8(...Array.from({ length: 128 }, (_, i) => `v${i}`)), /E-TYPE: An Enum value must be an integer from -128 to 127/);
+  assert.throws(() => t.Enum("a", "a"), /E-TYPE: Enum labels must be distinct/);
 });

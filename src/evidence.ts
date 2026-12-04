@@ -65,18 +65,23 @@ export const lawText = (law: Law): string =>
 /** A column a value is, for what tells rows apart: the column itself and nothing else. NaN made NULL is not: two NaNs and a NULL become equal. */
 const columnOf = (node: Node | undefined): string | undefined => (node?.kind === "col" ? node.name : undefined);
 
+type RoleSource = "role" | "uniqueOrder" | "uniqueKeys";
+
 /**
- * The key sets the roles of a frame stand for (§8.4): an annotated `tieBreakSeq` for the entity keys, the event time and
- * the tie-break together, and `uniqueOrder` for the entity keys and the event time. Each is an assumption, and only
- * annotated roles are evidence: an inferred one never is (§8.5).
+ * The key sets the roles of a frame stand for (§8.4): an annotated `uniqueKeys` for `entityKeys` alone, an annotated
+ * `tieBreakSeq` for the entity keys, the event time and the tie-break together, and `uniqueOrder` for the entity keys
+ * and the event time. Each is an assumption, and only annotated roles are evidence: an inferred one never is (§8.5).
  */
-function declared(facts: Facts): { keys: readonly string[]; source: "role" | "uniqueOrder"; what: string }[] {
+function declared(facts: Facts): { keys: readonly string[]; source: RoleSource; what: string }[] {
   const { roles, inferred } = facts;
   const said = (key: "eventTime" | "entityKeys"): boolean => roles[key] !== undefined && !inferred.has(key);
-  if (!said("eventTime") || (roles.entityKeys && !said("entityKeys"))) return [];
+  const out: { keys: readonly string[]; source: RoleSource; what: string }[] = [];
+  if (roles.uniqueKeys === true && said("entityKeys") && !inferred.has("uniqueKeys")) {
+    out.push({ keys: roles.entityKeys!, source: "uniqueKeys", what: `uniqueKeys: assumes rows are unique on entityKeys ${listed(roles.entityKeys!)}` });
+  }
+  if (!said("eventTime") || (roles.entityKeys && !said("entityKeys"))) return out;
   const keys = [...(roles.entityKeys ?? []), roles.eventTime!];
   const keyed = roles.entityKeys ? `entityKeys ${listed(roles.entityKeys)}, ` : "";
-  const out: { keys: readonly string[]; source: "role" | "uniqueOrder"; what: string }[] = [];
   if (roles.tieBreakSeq !== undefined && !inferred.has("tieBreakSeq")) out.push({ keys: [...keys, roles.tieBreakSeq], source: "role", what: `tieBreakSeq ${quote(roles.tieBreakSeq)}: assumes rows are unique on ${keyed}eventTime ${quote(roles.eventTime!)} and tieBreakSeq ${quote(roles.tieBreakSeq)}` });
   if (roles.uniqueOrder === true) out.push({ keys, source: "uniqueOrder", what: `uniqueOrder: assumes rows are unique on ${keyed ? `${keyed.slice(0, -2)} and ` : ""}eventTime ${quote(roles.eventTime!)}` });
   return out;
@@ -173,21 +178,21 @@ function projected(node: Extract<PlanNode, { kind: "project" }>, unique: readonl
  * The evidence that the keys of a join tell the rows of its right side apart (S7, §8.4): the strongest key set among its keys
  * that the right side proves, checks or assumes, its roles included. Where there is one, the join repeats no row of its left side.
  */
-export function meets(node: Extract<PlanNode, { kind: "join" }>, right: Proof, facts: Facts): (Unique & { source?: "role" | "uniqueOrder"; what?: string }) | undefined {
+export function meets(node: Extract<PlanNode, { kind: "join" }>, right: Proof, facts: Facts): (Unique & { source?: RoleSource; what?: string }) | undefined {
   // NULL-safe, every NULL key meets every other: only a set the algebra proves takes NULL as one value (S5); what is assumed or
   // checked says nothing of NULLs.
   const sets = node.nullsEqual ? right.unique.filter((one) => one.verdict === "proved") : [...right.unique, ...declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }))];
-  return cover<{ keys: readonly string[]; source?: "role" | "uniqueOrder"; what?: string }>(sets, new Set(node.on));
+  return cover<{ keys: readonly string[]; source?: RoleSource; what?: string }>(sets, new Set(node.on));
 }
 
 /**
  * The evidence that a `latestBy` pick's key and order columns cover a unique key set of its input (S10, §8.4).
  * When absent, the pick appends the selected columns as a deterministic fallback tie-break and raises `A-NONUNIQUE-ORDER`.
  */
-export function picksUnique(node: Extract<PlanNode, { kind: "latestBy" }>, input: Proof, facts: Facts): (Unique & { source?: "role" | "uniqueOrder"; what?: string }) | undefined {
+export function picksUnique(node: Extract<PlanNode, { kind: "latestBy" }>, input: Proof, facts: Facts): (Unique & { source?: RoleSource; what?: string }) | undefined {
   const columns = new Set([...node.key.flatMap((k) => columnOf(k) ?? []), ...node.orderBy.flatMap((k) => columnOf(k.expr) ?? [])]);
   const sets = [...input.unique, ...declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }))];
-  return cover<{ keys: readonly string[]; source?: "role" | "uniqueOrder"; what?: string }>(sets, columns);
+  return cover<{ keys: readonly string[]; source?: RoleSource; what?: string }>(sets, columns);
 }
 
 /**
@@ -195,11 +200,11 @@ export function picksUnique(node: Extract<PlanNode, { kind: "latestBy" }>, input
  * When absent (and `tieBreak !== "unique"`), right-side deduplication appends all right columns as a deterministic fallback
  * tie-break and raises `A-NONUNIQUE-ORDER`.
  */
-export function asofPicksUnique(node: Extract<PlanNode, { kind: "asofJoin" }>, right: Proof, facts: Facts): (Unique & { source?: "role" | "uniqueOrder"; what?: string }) | undefined {
+export function asofPicksUnique(node: Extract<PlanNode, { kind: "asofJoin" }>, right: Proof, facts: Facts): (Unique & { source?: RoleSource; what?: string }) | undefined {
   if (node.tieBreak === "unique") return { keys: [...node.on, node.time[1]], verdict: "assumed" };
   const columns = new Set([...node.on, node.time[1], ...node.tieBreak.flatMap((k) => columnOf(k.expr) ?? [])]);
   const sets = [...right.unique, ...declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }))];
-  return cover<{ keys: readonly string[]; source?: "role" | "uniqueOrder"; what?: string }>(sets, columns);
+  return cover<{ keys: readonly string[]; source?: RoleSource; what?: string }>(sets, columns);
 }
 
 /** Whether a `limitBy` has a total order within each `by` group (S1, §8.4, decision 0093). */
@@ -383,7 +388,7 @@ export function prove(
       const ordered = !order.length ? "its expression-only orderBy (which references no columns)" : `orderBy ${listed(order)}${!site.orderBy.length || theirs ? named : ""}`;
       const roles = declared(own).map((one) => ({ ...one, verdict: "assumed" as const }));
       const evidence = [...from.unique, ...roles];
-      const best = cover<{ keys: readonly string[]; source?: "role" | "uniqueOrder"; what?: string }>(evidence, columns);
+      const best = cover<{ keys: readonly string[]; source?: RoleSource; what?: string }>(evidence, columns);
       if (!best) {
         const within = site.partition.length ? `partition ${listed(site.partition)} and ${ordered}` : ordered;
         // The key set it comes nearest to, and what it lacks of it: that is what would make it total.
