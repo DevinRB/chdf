@@ -1,0 +1,33 @@
+<clickhouse>
+    <profiles>
+        <e4_ro0_profile>
+            <readonly>0</readonly>
+        </e4_ro0_profile>
+        <e4_ro1_profile>
+            <readonly>1</readonly>
+        </e4_ro1_profile>
+        <e4_ro2_profile>
+            <readonly>2</readonly>
+        </e4_ro2_profile>
+    </profiles>
+    <users>
+        <e4_ro0>
+            <password></password>
+            <networks><ip>::/0</ip></networks>
+            <profile>e4_ro0_profile</profile>
+            <quota>default</quota>
+        </e4_ro0>
+        <e4_ro1>
+            <password></password>
+            <networks><ip>::/0</ip></networks>
+            <profile>e4_ro1_profile</profile>
+            <quota>default</quota>
+        </e4_ro1>
+        <e4_ro2>
+            <password></password>
+            <networks><ip>::/0</ip></networks>
+            <profile>e4_ro2_profile</profile>
+            <quota>default</quota>
+        </e4_ro2>
+    </users>
+</clickhouse>

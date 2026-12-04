@@ -7,7 +7,7 @@ Measured bundle-size and type-check cost budgets for chdf. This file is the sing
 | Budget | Pinned | Margin | What it is |
 | :-- | --: | --: | :-- |
 | `core.gzip` | 192 003 B | 10 % | Full `chdf` entry point (all core + folded exports and auto-registered `ArrowStream` + LZ4 codec), bundled and minified with esbuild, gzipped; pure folded modules (`model`, `local`, `source`, `ts`, `exact`) remain tree-shakeable when unused (decision 0097) |
-| `core.gzip.max` | 256 000 B | ceiling | Core bundle ceiling (spec §3.2), raised from 30 000 B via decisions 0032 (40 KB), 0043 (60 KB), 0056 (75 KB), 0074 (100 KB), 0084 (130 KB), and 0095 (256 KB). See "Open" below |
+| `core.gzip.max` | 256 000 B | ceiling | Core bundle ceiling (spec §3.2), raised from 30 000 B via decisions 0032 (40 KB), 0043 (60 KB), 0056 (75 KB), 0074 (100 KB), 0084 (130 KB), and 0095 (256 KB), and finalized in decision 0105 (E11) |
 | `guide.gzip` | 24 679 B | 10 % | Full `chdf/guide` entry point (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs` and its seven data files including `docs.json`), bundled and gzipped; tracked separately from `core.gzip` (decisions 0022, 0100) |
 | `arrow.gzip` | 29 898 B | 10 % | Standalone `chdf/arrow` entry point (Flechette codec, framing checks, batched UTF-8 strings, LZ4 Frame decompression), bundled and gzipped; auto-registered by `chdf` and retained standalone so `chdf/sealed` apps can opt in without pulling the compiler (decisions 0011, 0029, 0078, 0097) |
 | `sealed.gzip` | 19 573 B | 10 % | Full `chdf/sealed` compiler-free, Arrow-free browser runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`), bundled and gzipped; imports zero compiler and zero Arrow/Flechette code (decisions 0083, 0097) |
@@ -87,11 +87,10 @@ Decision 0097 consolidated the package from 10 subpath entry points down to 5 (`
 
 ## Open
 
-Budgets specified in spec §3.2 that are not yet finalized or whose entry points are not yet built. None are enforced by a gate; each keeps its **[HYP]** tag in spec §3.2 until finalized.
+Budgets specified in spec §3.2 whose entry points are not yet built. None are enforced by a gate; each keeps its **[HYP]** tag in spec §3.2 until built and measured. The complete `@chdf/chdf` core budget (all 304 of 304 contract members built, 192.0 KB gzipped against the 256 KB ceiling; 132.6 KB gzipped for a minimal tree-shaken `{ tableRef, t }` consumer) was finalized in decision 0105 (closing E11 / #22).
 
 | Entry point | Spec §3.2 | Standing |
 | :-- | :-- | :-- |
-| `chdf`, complete | 256 KB ceiling **[HYP]** | **Open.** Raised from 30 KB with owner approval across decisions 0032 (40 KB), 0043 (60 KB), 0056 (75 KB), 0074 (100 KB), 0084 (130 KB), and 0095 (256 KB), then consolidated to 5 entry points under decision 0097 (304 of 304 contract members built). Currently 189.1 KB gzipped (73.8% of ceiling; 132.6 KB gzipped for a minimal tree-shaken `{ tableRef, t }` consumer). |
 | `chdf/advise` | **[HYP M3]** | Open: not built |
 | `chdf/console` | **[HYP M4]** | Open: not built |
 

@@ -1,0 +1,1254 @@
+{
+  "measuredAt": "2026-12-04T05:38:40.806Z",
+  "serverName": "ch268",
+  "serverVersion": "26.8.51.4",
+  "machine": {
+    "platform": "linux 6.18.57",
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.30GHz",
+    "cores": 2,
+    "memoryGB": 8,
+    "node": "v22.23.5",
+    "host": "devbox"
+  },
+  "profiles": {
+    "readonly=0": {
+      "user": "e4_ro0",
+      "queryIdAccepted": true,
+      "queryParamAccepted": true,
+      "explainEstimateAccepted": true,
+      "ddlAllowed": true,
+      "buffering500kRows": {
+        "unbuffered": {
+          "status": 200,
+          "summaryResultRows": "0",
+          "errorCode": null
+        },
+        "wait_end_of_query=1": {
+          "status": 200,
+          "summaryResultRows": "500000",
+          "errorCode": null
+        },
+        "http_wait_end_of_query=1": {
+          "status": 200,
+          "summaryResultRows": "500000",
+          "errorCode": null
+        }
+      },
+      "settings": {
+        "cancel_http_readonly_queries_on_client_close": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "distinct_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "enable_http_compression": {
+          "inSystemSettings": true,
+          "defaultValue": "1",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "framing_output_format": {
+          "inSystemSettings": true,
+          "defaultValue": "None",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "group_by_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "http_wait_end_of_query": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "http_write_exception_in_output_format": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "join_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "join_use_nulls": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "log_comment": {
+          "inSystemSettings": true,
+          "defaultValue": "",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_bytes_before_external_group_by": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_bytes_in_distinct": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_bytes_in_join": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_bytes_in_set": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_bytes_to_read": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_bytes_to_read_leaf": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_bytes_to_sort": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_bytes_to_transfer": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_execution_time": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_result_bytes": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_result_rows": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_rows_in_distinct": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_rows_in_join": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_rows_in_set": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_rows_to_group_by": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_rows_to_read": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_rows_to_read_leaf": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_rows_to_sort": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_rows_to_transfer": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "output_format_arrow_compression_method": {
+          "inSystemSettings": true,
+          "defaultValue": "lz4_frame",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "output_format_arrow_low_cardinality_as_dictionary": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "read_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "read_overflow_mode_leaf": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "result_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "send_progress_in_http_headers": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "set_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "sort_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "timeout_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "transfer_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "use_query_cache": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "use_query_condition_cache": {
+          "inSystemSettings": true,
+          "defaultValue": "1",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "use_skip_indexes_on_data_read": {
+          "inSystemSettings": true,
+          "defaultValue": "1",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "wait_end_of_query": {
+          "inSystemSettings": false,
+          "defaultValue": null,
+          "systemReadonlyFlag": null,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": false,
+          "sqlErrorCode": 115
+        }
+      }
+    },
+    "readonly=1": {
+      "user": "e4_ro1",
+      "queryIdAccepted": true,
+      "queryParamAccepted": true,
+      "explainEstimateAccepted": true,
+      "ddlAllowed": false,
+      "buffering500kRows": {
+        "unbuffered": {
+          "status": 200,
+          "summaryResultRows": "0",
+          "errorCode": null
+        },
+        "wait_end_of_query=1": {
+          "status": 200,
+          "summaryResultRows": "500000",
+          "errorCode": null
+        },
+        "http_wait_end_of_query=1": {
+          "status": 500,
+          "summaryResultRows": "0",
+          "errorCode": 164
+        }
+      },
+      "settings": {
+        "cancel_http_readonly_queries_on_client_close": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "distinct_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "enable_http_compression": {
+          "inSystemSettings": true,
+          "defaultValue": "1",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "framing_output_format": {
+          "inSystemSettings": true,
+          "defaultValue": "None",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "group_by_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "http_wait_end_of_query": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "http_write_exception_in_output_format": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "join_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "join_use_nulls": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "log_comment": {
+          "inSystemSettings": true,
+          "defaultValue": "",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_bytes_before_external_group_by": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_bytes_in_distinct": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_bytes_in_join": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_bytes_in_set": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_bytes_to_read": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_bytes_to_read_leaf": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_bytes_to_sort": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_bytes_to_transfer": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_execution_time": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_result_bytes": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_result_rows": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_rows_in_distinct": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_rows_in_join": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_rows_in_set": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_rows_to_group_by": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_rows_to_read": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_rows_to_read_leaf": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_rows_to_sort": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "max_rows_to_transfer": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "output_format_arrow_compression_method": {
+          "inSystemSettings": true,
+          "defaultValue": "lz4_frame",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "output_format_arrow_low_cardinality_as_dictionary": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "read_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "read_overflow_mode_leaf": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "result_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "send_progress_in_http_headers": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "set_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "sort_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "timeout_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "transfer_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "use_query_cache": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "use_query_condition_cache": {
+          "inSystemSettings": true,
+          "defaultValue": "1",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "use_skip_indexes_on_data_read": {
+          "inSystemSettings": true,
+          "defaultValue": "1",
+          "systemReadonlyFlag": 1,
+          "urlAccepted": false,
+          "urlErrorCode": 164,
+          "sqlAccepted": false,
+          "sqlErrorCode": 164
+        },
+        "wait_end_of_query": {
+          "inSystemSettings": false,
+          "defaultValue": null,
+          "systemReadonlyFlag": null,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": false,
+          "sqlErrorCode": 115
+        }
+      }
+    },
+    "readonly=2": {
+      "user": "e4_ro2",
+      "queryIdAccepted": true,
+      "queryParamAccepted": true,
+      "explainEstimateAccepted": true,
+      "ddlAllowed": false,
+      "buffering500kRows": {
+        "unbuffered": {
+          "status": 200,
+          "summaryResultRows": "0",
+          "errorCode": null
+        },
+        "wait_end_of_query=1": {
+          "status": 200,
+          "summaryResultRows": "500000",
+          "errorCode": null
+        },
+        "http_wait_end_of_query=1": {
+          "status": 200,
+          "summaryResultRows": "500000",
+          "errorCode": null
+        }
+      },
+      "settings": {
+        "cancel_http_readonly_queries_on_client_close": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "distinct_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "enable_http_compression": {
+          "inSystemSettings": true,
+          "defaultValue": "1",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "framing_output_format": {
+          "inSystemSettings": true,
+          "defaultValue": "None",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "group_by_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "http_wait_end_of_query": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "http_write_exception_in_output_format": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "join_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "join_use_nulls": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "log_comment": {
+          "inSystemSettings": true,
+          "defaultValue": "",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_bytes_before_external_group_by": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_bytes_in_distinct": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_bytes_in_join": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_bytes_in_set": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_bytes_to_read": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_bytes_to_read_leaf": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_bytes_to_sort": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_bytes_to_transfer": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_execution_time": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_result_bytes": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_result_rows": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_rows_in_distinct": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_rows_in_join": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_rows_in_set": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_rows_to_group_by": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_rows_to_read": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_rows_to_read_leaf": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_rows_to_sort": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "max_rows_to_transfer": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "output_format_arrow_compression_method": {
+          "inSystemSettings": true,
+          "defaultValue": "lz4_frame",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "output_format_arrow_low_cardinality_as_dictionary": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "read_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "read_overflow_mode_leaf": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "result_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "send_progress_in_http_headers": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "set_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "sort_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "timeout_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "transfer_overflow_mode": {
+          "inSystemSettings": true,
+          "defaultValue": "throw",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "use_query_cache": {
+          "inSystemSettings": true,
+          "defaultValue": "0",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "use_query_condition_cache": {
+          "inSystemSettings": true,
+          "defaultValue": "1",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "use_skip_indexes_on_data_read": {
+          "inSystemSettings": true,
+          "defaultValue": "1",
+          "systemReadonlyFlag": 0,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": true,
+          "sqlErrorCode": null
+        },
+        "wait_end_of_query": {
+          "inSystemSettings": false,
+          "defaultValue": null,
+          "systemReadonlyFlag": null,
+          "urlAccepted": true,
+          "urlErrorCode": null,
+          "sqlAccepted": false,
+          "sqlErrorCode": 115
+        }
+      }
+    }
+  }
+}
