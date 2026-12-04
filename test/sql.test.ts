@@ -981,8 +981,46 @@ test("T3, S18, L3 [fixture]: Pass 2 pushes partition-key, upper-time, and widene
   assert.deepEqual(mapFaults(cJoin, joinedRoll.toIR()), []);
 });
 
+test("L13 [fixture]: let1/let2 inline short pure scalar operands without arrayMap and fall back past INLINE_MAX or on aggregates/windows (§10, #269, decision 0106)", () => {
+  const tbl = tableRef("market", "nums", {
+    a: t.Int64,
+    b: t.Int64,
+    f: t.Float64,
+    da: t.Nullable(t.Decimal(38, 6)),
+    db: t.Nullable(t.Decimal(38, 6)),
+    ns: t.Nullable(t.String),
+    ts: t.DateTime64(3, "UTC"),
+  });
 
+  // 1. Short pure scalar lowerings emit no arrayMap(...)[1].
+  const fast = tbl.select((r) => ({
+    q: r.a.floordiv(r.b),
+    m: r.a.mod(r.b),
+    d: r.da.add(r.db),
+    fn: r.f.add(1).nanToNull(),
+    ok: r.ns.isIn(["x", "y"]),
+    bk: r.ts.dt.floor("5m"),
+  }));
+  const qFast = fast.sql();
+  assert.ok(!qFast.sql.includes("arrayMap("), `short operands should inline without arrayMap: ${qFast.sql}`);
+  assert.deepEqual(mapFaults(qFast, fast.toIR()), []);
 
+  // 2. Large nested operand (> INLINE_MAX = 160 chars) falls back to arrayMap to keep SQL linear (L13).
+  const deep = tbl.select((r) => {
+    let e = r.a.floordiv(r.b);
+    for (let i = 0; i < 7; i++) e = e.floordiv(r.b);
+    return { z: e };
+  });
+  const qDeep = deep.sql();
+  assert.ok(qDeep.sql.includes("arrayMap("), `deep expression should fall back to arrayMap: ${qDeep.sql}`);
+  assert.deepEqual(mapFaults(qDeep, deep.toIR()), []);
 
-
-
+  // 3. Aggregates and windows are never duplicated by let1/let2 (still wrapped in arrayMap).
+  const aggInLet = tbl.agg((r) => ({
+    fn: r.f.mean().nanToNull(),
+  }));
+  const qAgg = aggInLet.sql();
+  assert.equal((qAgg.sql.match(/\bavgOrNull\(/g) ?? []).length, 1, `aggregate call must appear once: ${qAgg.sql}`);
+  assert.ok(qAgg.sql.includes("arrayMap("), `aggregate inside let1 should use arrayMap: ${qAgg.sql}`);
+  assert.deepEqual(mapFaults(qAgg, aggInLet.toIR()), []);
+});
