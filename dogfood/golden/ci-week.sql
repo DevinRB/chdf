@@ -3,7 +3,7 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)
---     .filter(created_at.ge(ago(1w)).and(created_at.lt(ago(0ns))))
+--     .filter(created_at.ge(ago(1w)).and(created_at.lt(now())))
 --     .groupBy(conclusion: conclusion).agg(runs: count())
 --     .sortBy(conclusion.asc())
 -- plan 8e9342af859cf4832f72b5ba8823cd9d

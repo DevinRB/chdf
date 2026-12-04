@@ -12,7 +12,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import * as chdf from "../src/index.ts";
-import { ChdfError, ago, count, law, lit, loadPlan, param, sql, t, tableRef, when, type AnyFrame } from "../src/index.ts";
+import { ChdfError, ago, count, law, lit, loadPlan, now, param, sql, t, tableRef, when, type AnyFrame } from "../src/index.ts";
 import * as sealedEntry from "../src/sealed.ts";
 import * as sealEntry from "../src/seal.ts";
 import { syncMockConnection } from "../src/connect.ts";
@@ -197,15 +197,24 @@ test("loadPlan schema tables match the exact node kinds, fields, operators, kern
     assert.deepEqual(sorted(seen.kernels.get(kernel) ?? []), sorted(expected), `kernel ${kernel} args and options`);
   }
   assert.deepEqual(sorted(seen.kernels.keys()), sorted(Object.keys(KERNELS)));
-  // Built-ins match expr.ts BUILTINS definitions (decisions/0037).
+  // Built-ins match expr.ts BUILTINS definitions (decisions/0037, 0107).
   for (const [name, row] of Object.entries(BUILTINS) as [string, { args: readonly string[]; options: readonly string[] }][]) {
     const least = row.args.filter((token) => !token.endsWith("?")).length;
     const kinds = row.args.map((token, i) => {
       const plain = token.replace("?", "");
-      return `${i + 1}: ${plain === "fn" ? "lambda" : plain === "lit" ? "lit" : `lit ${plain}`}`;
+      return `${i + 1}: ${plain === "fn" ? "lambda" : plain === "expr" || plain === "expr..." ? "expr" : plain === "lit" ? "lit" : `lit ${plain}`}`;
     });
-    // Collapse element-typed literal entries to generic "lit" when the spec allows any element type.
-    const seenHere = new Set([...(seen.builtins.get(name) ?? [])].map((entry) => entry.replace(/^(\d+): lit .*$/, (whole, at: string) => (row.args[Number(at) - 1]?.replace("?", "") === "lit" ? `${at}: lit` : whole))));
+    // Collapse element-typed literals to "lit" and arbitrary expression slots to "expr".
+    const seenHere = new Set(
+      [...(seen.builtins.get(name) ?? [])].map((entry) =>
+        entry.replace(/^(\d+): .*$/, (whole, at: string) => {
+          const tok = row.args[Number(at) - 1]?.replace("?", "");
+          if (tok === "expr" || tok === "expr...") return `${at}: expr`;
+          if (tok === "lit" && /^\d+: lit /.test(whole)) return `${at}: lit`;
+          return whole;
+        }),
+      ),
+    );
     // search patterns can also be parameters or lower() builtins (spec §5.1).
     const searched = name === "str.startsWith" || name === "str.contains" ? ["1: param", "1: builtin"] : [];
     const expected = new Set([`${least} after the receiver`, `${row.args.length} after the receiver`, ...kinds, ...searched, ...row.options.map((option) => option.replace("!", ""))]);
@@ -327,6 +336,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     lit: [() => lib, 1.5, t.Float64],
     param: [() => lib, "n", t.UInt32],
     ago: [() => lib, "1h"],
+    now: [() => lib],
     when: [() => lib, [[r.n.gt(1), r.s]], "few"],
     catalog: [() => lib, snapshot],
     tableRef: [() => lib, "probe", "third", { n: t.UInt8 }],
@@ -398,6 +408,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "NumericOps.neg": [() => r.n],
     "NumericOps.abs": [() => r.x],
     "NumericOps.widen": [() => r.n],
+    "NumericOps.round": [() => r.x, 2],
     "FloatOps.isNaN": [() => r.x],
     "FloatOps.nanToNull": [() => r.x],
     "BoolOps.and": [() => r.b, r.n.gt(1)],
@@ -438,12 +449,14 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "StringAccessors.str.startsWith": [() => r.s, "a"],
     "StringAccessors.str.endsWith": [() => r.s, "z"],
     "StringAccessors.str.like": [() => r.s, "a_%"],
+    "StringAccessors.str.concat": [() => r.s, "-", "ok"],
     "StringAccessors.bytes.len": [() => r.s],
     "StringAccessors.bytes.slice": [() => r.s, 1, 2],
     "TimeAccessors.inRange": [() => r.ts, "2026-01-01T00:00:00Z", ago("1h")],
     "TimeAccessors.plus": [() => r.ts, "5ms"],
     "TimeAccessors.minus": [() => r.ts, "1mo"],
     "TimeAccessors.dt.floor": [() => r.ts, "1d", { tz: "Europe/Paris" }],
+    "TimeAccessors.dt.diff": [() => r.ts, now(), "h"],
     "TimeAccessors.dt.year": [() => r.ts, { tz: "Europe/Paris" }],
     "TimeAccessors.dt.month": [() => r.ts, { tz: "UTC" }],
     "TimeAccessors.dt.day": [() => r.ts, { tz: "UTC" }],
@@ -456,6 +469,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "DateAccessors.dt.month": [() => r.d],
     "DateAccessors.dt.day": [() => r.d],
     "DateAccessors.dt.floor": [() => r.d, "1w", { tz: "Europe/Paris" }],
+    "DateAccessors.dt.diff": [() => r.d, "2026-01-01", "d"],
     "MapAccessors.at": [() => r.m, "key"],
     "MapAccessors.keys": [() => r.m],
     "ArrayAccessors.arr.len": [() => r.a],

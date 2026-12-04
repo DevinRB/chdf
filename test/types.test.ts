@@ -41,14 +41,12 @@ test("S14, S24 [fixture]: contracts, runtime type inference, and ClickHouse DESC
   // Every cell is accounted for, one way or another. Nothing is skipped.
   assert.deepEqual(
     { cells: found.cells, agree: found.agree, refused: found.refused, disagree: found.disagree, notBuilt: found.notBuilt },
-    // 658 agreed and 130 were not built until decision 0045 lowered the numerics: the arithmetic, the quotient, the mean and the
-    // widening of a decimal, and floordiv and mod of an integer and of a float, 128 cells, agree with the server in every instance.
-    { cells: 896, agree: 786, refused: 108, disagree: 0, notBuilt: 2 },
+    // 658 agreed and 130 were not built until decision 0045 lowered the numerics; decision 0107 added 14 numeric cells for round().
+    { cells: 910, agree: 800, refused: 108, disagree: 0, notBuilt: 2 },
   );
   assert.equal(found.agree + found.refused + found.disagree + found.notBuilt, found.cells);
-  // 9 504 until decision 0037: an integer dividend of floordiv and mod takes a divisor of its own type and no other,
-  // so the walk asks those cells with that divisor alone. The test below verifies every other divisor returns E-TYPE.
-  assert.equal(found.instances, 7872, "expected exact instance count across all concrete server types and nullability combinations");
+  // 9 504 until decision 0037; +36 instances for round() (18 concrete numeric types x non-null/nullable, decision 0107).
+  assert.equal(found.instances, 7908, "expected exact instance count across all concrete server types and nullability combinations");
 });
 
 test("S14 [fixture]: integer floordiv and mod require a matching divisor type and reject mismatches with E-TYPE (decisions/0037)", () => {

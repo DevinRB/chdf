@@ -172,7 +172,7 @@ test("§6.1: types.json cites a verified server run covering all cells and fails
   const generated = generatedTypes;
   const types = file<typeof generated>("types.json");
   const cited = types.established!;
-  assert.equal(typeCells(generated), 4 * 14 * 14 + 8 * 14);
+  assert.equal(typeCells(generated), 4 * 14 * 14 + 9 * 14);
   assert.equal(cited.cells, typeCells(generated));
   assert.match(cited.server, /^ClickHouse \d+\.\d+/);
   assert.equal(generated.established, undefined, "generated table omits server metadata until verified by a run");
@@ -184,7 +184,7 @@ test("§6.1: types.json cites a verified server run covering all cells and fails
   // Adding a new cell invalidates the prior run citation until re-verified.
   const grown = structuredClone(generated) as { unary: Record<string, Record<string, string>> };
   grown.unary["sqrt"] = { float: "float" };
-  assert.match(typesProblems({ ...grown, established: cited }, grown as typeof generated).join("\n"), /the run it cites covered 896 cells, and the contracts give 897/);
+  assert.match(typesProblems({ ...grown, established: cited }, grown as typeof generated).join("\n"), /the run it cites covered 910 cells, and the contracts give 911/);
 });
 
 test("§5.1: functions.json matches contracts and runtime BUILTINS table (decisions/0037)", () => {

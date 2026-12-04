@@ -47,6 +47,8 @@ test("S11, S19, S27 [property]: on generated tables with strings, floats, arrays
     "str.slice": /substringUTF8\(/,
     "str.endsWith": /endsWith\(/,
     "str.like": /like\(/,
+    "str.concat": /\bconcat\(/,
+    "round": /\broundBankers\(/,
     "bytes.len or arr.len": /length\(/,
     "bytes.slice": /substring\(/,
     "arr.at": /arrayElementOrNull\(/,
@@ -76,7 +78,7 @@ test("S11, S19, S27 [property]: on generated tables with strings, floats, arrays
   console.log(`A18 expressions compared: ${exprs.length} of ${CASES}; ${JSON.stringify(held)}`);
 });
 
-test("S15 [property]: on generated tables of dates and zoned times, dt.year..second, dt.floor, plus and minus agree with the reference interpreter (#239)", () => {
+test("S15 [property]: on generated tables of dates and zoned times, dt.year..second, dt.floor, dt.diff, now(), plus and minus agree with the reference interpreter (#239)", () => {
   const temporals = sampleOf(temporalSample);
   const verdicts = { agree: 0, open: 0, disagree: 0 };
   const shapes: Readonly<Record<string, RegExp>> = {
@@ -88,6 +90,8 @@ test("S15 [property]: on generated tables of dates and zoned times, dt.year..sec
     "toSecond": /\btoSecond\(/,
     "floor sub-day": /\bpositiveModulo\(/,
     "floor day/cal": /\btoDate32\(/,
+    "dt.diff": /\btoFloat64\(/,
+    "now": /_chdf_now:/,
     "add/sub days": /\b(add|subtract)Days\(/,
     "add/sub months": /\b(add|subtract)Months\(/,
     "add/sub seconds": /\b(add|subtract)Seconds\(/,

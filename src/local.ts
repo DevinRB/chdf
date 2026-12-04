@@ -81,6 +81,7 @@ const ALLOWED_BUILTINS = /* @__PURE__ */ new Set([
   "str.startsWith",
   "str.endsWith",
   "str.slice",
+  "str.concat",
 ]);
 
 const unsupported = (detail: string): never =>
@@ -961,6 +962,15 @@ function evalRowExpr(node: Node, rowIdx: number, data: LocalData, colIndex: Read
             return { v: chars.slice(start, start + len).join(""), base: STRING_DTYPE };
           }
           return { v: chars.slice(start).join(""), base: STRING_DTYPE };
+        }
+        case "str.concat": {
+          let out = s;
+          for (let j = 1; j < node.args.length; j++) {
+            const part = evalRowExpr(node.args[j]!, rowIdx, data, colIndex);
+            if (part.v === null) return { v: null, base: STRING_DTYPE };
+            out += String(part.v);
+          }
+          return { v: out, base: STRING_DTYPE };
         }
         default:
           return unsupported(`Built-in ${JSON.stringify(node.name)} is not supported in toLocal().`);

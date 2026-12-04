@@ -11,6 +11,7 @@ built     desc
 built     lit
 built     param
 built     ago
+built     now
 built     when
 built     expr
 built     where
@@ -104,6 +105,7 @@ built     NumericOps.pow
 built     NumericOps.neg
 built     NumericOps.abs
 built     NumericOps.widen
+built     NumericOps.round
 built     FloatOps.isNaN
 built     FloatOps.nanToNull
 built     BoolOps.and
@@ -144,12 +146,14 @@ built     StringAccessors.str.contains
 built     StringAccessors.str.startsWith
 built     StringAccessors.str.endsWith
 built     StringAccessors.str.like
+built     StringAccessors.str.concat
 built     StringAccessors.bytes.len
 built     StringAccessors.bytes.slice
 built     TimeAccessors.inRange
 built     TimeAccessors.plus
 built     TimeAccessors.minus
 built     TimeAccessors.dt.floor
+built     TimeAccessors.dt.diff
 built     TimeAccessors.dt.year
 built     TimeAccessors.dt.month
 built     TimeAccessors.dt.day
@@ -159,6 +163,7 @@ built     TimeAccessors.dt.second
 built     DateAccessors.plus
 built     DateAccessors.minus
 built     DateAccessors.dt.floor
+built     DateAccessors.dt.diff
 built     DateAccessors.dt.year
 built     DateAccessors.dt.month
 built     DateAccessors.dt.day

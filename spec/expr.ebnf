@@ -30,11 +30,11 @@ primary        = number | string | boolean | interpolation | call | identifier
 
 (* A call is a built-in, its receiver first, a reduction, or a server function. Anything else is E-NAME. *)
 call           = function, ws, "(", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], ")" ;
-function       = builtin | reduction | "fn.", name ;
+function       = builtin | reduction | "now" | "fn.", name ;
 builtin        = "str.len" | "str.lower" | "str.upper" | "str.slice" | "str.contains" | "str.startsWith"
-               | "str.endsWith" | "str.like" | "bytes.len" | "bytes.slice" | "dt.floor" | "dt.year" | "dt.month"
-               | "dt.day" | "dt.hour" | "dt.minute" | "dt.second" | "arr.len" | "arr.at" | "arr.contains"
-               | "arr.map" | "arr.filter" | "keys" | "plus" | "minus" ;
+               | "str.endsWith" | "str.like" | "str.concat" | "bytes.len" | "bytes.slice" | "dt.floor" | "dt.diff"
+               | "dt.year" | "dt.month" | "dt.day" | "dt.hour" | "dt.minute" | "dt.second" | "arr.len" | "arr.at"
+               | "arr.contains" | "arr.map" | "arr.filter" | "keys" | "plus" | "minus" | "round" ;
 reduction      = "count" | "sum" | "sumOrNull" | "mean" | "min" | "max" | "nunique" | "quantile" | "median"
                | "std" | "var" | "cov" | "corr" | "wavg" | "first" | "last" ;
 

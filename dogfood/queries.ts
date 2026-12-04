@@ -8,7 +8,7 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { ago, count, desc, expr, law, lit, param, rank, t, where, type AnyFrame } from "../src/index.ts";
+import { ago, count, desc, expr, law, lit, now, param, rank, t, where, type AnyFrame } from "../src/index.ts";
 import { ts } from "../src/packs/ts.ts";
 import { db, sdb } from "./model.ts";
 
@@ -94,7 +94,17 @@ export const questions: readonly Question[] = [
   {
     id: "open-pulls",
     asks: "Which pull requests are open, how long have they been open, and what is their CI status?",
-    frame: () => pulls.filter({ state: "open" }).select("number", "title", "closes", "hours_open", "ci").sortBy("number"),
+    frame: () =>
+      pulls
+        .filter({ state: "open" })
+        .select((r) => ({
+          number: r.number,
+          title: r.title,
+          closes: r.closes,
+          hours_open: now().dt.diff(r.created_at, "h").round(2),
+          ci: r.ci,
+        }))
+        .sortBy("number"),
   },
   {
     id: "closing",
@@ -429,11 +439,11 @@ export const questions: readonly Question[] = [
     frame: () =>
       issues
         .filter((r) => r.state.is.open)
-        .select((r) => ({ kind: lit("issue", t.String), number: r.number, title: r.title, created_at: r.created_at }))
+        .select((r) => ({ kind: lit("issue", t.String), ref: lit("#", t.String).str.concat(r.number.cast(t.String)), number: r.number, title: r.title, created_at: r.created_at }))
         .union(
           pulls
             .filter((r) => r.state.is.open)
-            .select((r) => ({ created_at: r.created_at, title: r.title, number: r.number, kind: lit("pull", t.String) })),
+            .select((r) => ({ created_at: r.created_at, title: r.title, number: r.number, ref: lit("#", t.String).str.concat(r.number.cast(t.String)), kind: lit("pull", t.String) })),
         )
         .sortBy({ by: "created_at", dir: "desc" }, "kind", "number"),
   },

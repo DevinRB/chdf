@@ -719,9 +719,11 @@ export type Builtin =
   | "str.startsWith"
   | "str.endsWith"
   | "str.like"
+  | "str.concat"
   | "bytes.len"
   | "bytes.slice"
   | "dt.floor"
+  | "dt.diff"
   | "dt.year"
   | "dt.month"
   | "dt.day"
@@ -735,7 +737,11 @@ export type Builtin =
   | "arr.filter"
   | "keys"
   | "plus"
-  | "minus";
+  | "minus"
+  | "round";
+
+/** Fixed elapsed-time unit for `dt.diff`. */
+export type TimeDiffUnit = "ns" | "us" | "ms" | "s" | "m" | "h" | "d" | "w";
 
 /** What a built-in takes that is not an expression. Each is written only where it is given. */
 export interface BuiltinOptions {
@@ -745,6 +751,10 @@ export interface BuiltinOptions {
   readonly tz?: TzName;
   /** `plus` and `minus`. */
   readonly length?: Duration;
+  /** `dt.diff`: fixed elapsed-time unit. */
+  readonly unit?: TimeDiffUnit;
+  /** `round`: decimal places (integer in [-30, 30]; omitted when 0). */
+  readonly decimals?: number;
 }
 
 export interface KernelOptions {
@@ -1550,6 +1560,11 @@ export interface NumericOps<K extends Kind, T extends NumLike, N extends boolean
    * widest precision, 18, 38 or 76 digits, with the same places (S13).
    */
   widen(): Val<K, Widened<T>, N>;
+  /**
+   * Rounds to `decimals` decimal places (default `0`, integer in `[-30, 30]`; negative rounds left of the decimal point)
+   * using half-to-even (banker's) tie breaking (decision 0107). Preserves numeric type and nullability.
+   */
+  round(decimals?: number): Val<K, T, N>;
 }
 
 export interface FloatOps<K extends Kind, N extends boolean> {
@@ -1654,6 +1669,11 @@ export interface AggOps<T extends ValidType, N extends boolean> {
 
 // ---- Accessors: hang off expressions, never off column namespaces (L2) ------
 
+/** True if any element in a `str.concat` argument list is a nullable string expression. */
+type AnyPartNull<P extends readonly unknown[]> = P extends readonly [infer H, ...infer T]
+  ? Or<H extends Typed<"row", ValidType, infer HN> ? HN : false, AnyPartNull<T>>
+  : false;
+
 export interface StringAccessors<N extends boolean> {
   /** UTF-8 aware (S19). */
   readonly str: {
@@ -1673,6 +1693,11 @@ export interface StringAccessors<N extends boolean> {
     endsWith(suffix: string): Expr<TBool, N>;
     /** SQL `LIKE` pattern match (`%` and `_` wildcards). */
     like(pattern: string): Expr<TBool, N>;
+    /** Concatenates this string with one or more string literals or string expressions. NULL if any operand is NULL (decision 0107). */
+    concat<
+      const First extends string | Typed<"row", TStr | TAny, boolean>,
+      const Rest extends readonly (string | Typed<"row", TStr | TAny, boolean>)[],
+    >(first: First, ...rest: Rest): Expr<TStr, Or<N, AnyPartNull<readonly [First, ...Rest]>>>;
   };
   /** Byte-wise. */
   readonly bytes: {
@@ -1692,9 +1717,9 @@ export interface EnumAccessors<L extends string, N extends boolean> {
 }
 
 /**
- * A temporal expression accepted as an `inRange` endpoint, such as `ago("1h")` or another temporal column. It has the
- * kind of its receiver: a date beside a `Date`, an instant beside a `DateTime`. `ago()` is an instant, so it is no
- * endpoint beside a `Date` (S27).
+ * A temporal expression accepted as an `inRange` endpoint or `dt.diff` operand, such as `ago("1h")`, `now()`, or
+ * another temporal column. It has the kind of its receiver: a date beside a `Date`, an instant beside a `DateTime`.
+ * `ago()` and `now()` are instants, so neither is an endpoint beside a `Date` (S27).
  */
 export type TimeBoundExpr<NBound extends boolean = boolean, T extends TDate | TTime = TDate | TTime> = Typed<"row", T | TAny, NBound>;
 
@@ -1702,7 +1727,7 @@ export interface TimeAccessors<T extends TDate | TTime, N extends boolean> {
   /**
    * Half-open: from ≤ t < to. Accepts UTC strings, Dates, untyped parameters
    * (`param("from")`, `param.optional("from")`) and temporal expressions such
-   * as `ago("1h")` (S15, S25, S26).
+   * as `ago("1h")` and `now()` (S15, S25, S26).
    */
   inRange(from: Lit<T> | Placeholder<string>, to: Lit<T> | Placeholder<string>): Expr<TBool, N>;
   inRange<N1 extends boolean = false, N2 extends boolean = false>(
@@ -1716,6 +1741,12 @@ export interface TimeAccessors<T extends TDate | TTime, N extends boolean> {
   readonly dt: {
     /** Truncates down to the start of a bucket. Day-or-coarser steps need `tz` unless the column has a zone (S15). */
     floor(every: DurationInput, options?: { readonly tz?: string }): Expr<TTime, N>;
+    /**
+     * Elapsed time `this - other` as `Float64` in fixed `unit` (`"ns"` to `"w"`, decision 0107).
+     * Positive when `this` is later than `other`; NULL when either operand is NULL.
+     */
+    diff(other: Lit<T> | Placeholder<string>, unit: TimeDiffUnit): Expr<TFloat, N>;
+    diff<N2 extends boolean>(other: TimeBoundExpr<N2, T>, unit: TimeDiffUnit): Expr<TFloat, Or<N, N2>>;
     /**
      * Calendar year (`UInt16`). `year` to `hour` are read in `tz`, else in the column's zone; a time with
      * neither is `E-TYPE`. `minute` and `second` are read in the column's zone,
@@ -1748,6 +1779,9 @@ export interface DateAccessors<N extends boolean> extends Pick<TimeAccessors<TDa
   readonly dt: {
     /** Floors over calendar dates from 1970-01-01 to the instant that date begins at in `tz` (UTC by default, decisions 0069 and 0085). */
     floor(every: DurationInput, options?: { readonly tz?: string }): Expr<TTime, N>;
+    /** Calendar difference `this - other` as `Float64` in days (`"d"`) or weeks (`"w"`, decision 0107). */
+    diff(other: Lit<TDate> | Placeholder<string>, unit: "d" | "w"): Expr<TFloat, N>;
+    diff<N2 extends boolean>(other: TimeBoundExpr<N2, TDate>, unit: "d" | "w"): Expr<TFloat, Or<N, N2>>;
     /** Calendar year (`UInt16`, e.g. 2025). */
     year(): Expr<TInt<16, false>, N>;
     /** Calendar month (`1–12`). */
@@ -1907,6 +1941,9 @@ export declare const param: ParamBuilder;
 
 /** "Now" minus `back`. Stays relative in permalinks and sealed queries (§11.3). */
 export declare function ago(back: FixedDurationInput): Expr<TTime, false>;
+
+/** The relative current instant ("now", zero offset). Stays relative in permalinks and sealed queries (§11.3, decision 0107). */
+export declare function now(): Expr<TTime, false>;
 
 /** `if / else if / else` over expressions. */
 export declare function when<T extends ValidType, N extends boolean>(

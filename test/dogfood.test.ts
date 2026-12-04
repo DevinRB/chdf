@@ -215,6 +215,33 @@ test("question doing: shows assignee, linked PR, and staleness relative to the p
 test("question open-pulls: lists open PRs with linked issue, age, and CI status", () => {
   const rows = answers.find((a) => a.id === "open-pulls")?.rows ?? [];
   assert.deepEqual(rows.map((r) => [r["number"], r["closes"], r["hours_open"], r["ci"]]), [["14", "3", "26", "pending"], ["22", null, "50", "failing"], ["23", "4", "4", "passing"]]);
+  // #50, #250: open-pulls computes hours_open via now().dt.diff(created_at, 'h').round(2) from raw timestamps (no precomputed hours_open in pulls).
+  const openPullsSql = answers.find((a) => a.id === "open-pulls")?.sql ?? "";
+  assert.match(openPullsSql, /_chdf_now:DateTime64\(9, 'UTC'\)/);
+  assert.match(openPullsSql, /roundBankers\(/);
+  assert.equal("hours_open" in ((fixture.pulls as Record<string, unknown>[])[0] ?? {}), false, "pulls export no longer precomputes hours_open");
+  assert.equal("closed_at" in ((fixture.pulls as Record<string, unknown>[])[0] ?? {}), true, "pulls export carries raw closed_at");
+});
+
+test("question open-work: formats #n ref via str.concat and ci/review round metrics to <= 2 decimals (#60, #77)", () => {
+  const workRows = answers.find((a) => a.id === "open-work")?.rows ?? [];
+  assert.deepEqual(workRows.slice(0, 4).map((r) => [r["kind"], r["ref"], r["number"]]), [
+    ["pull", "#23", "23"],
+    ["pull", "#14", "14"],
+    ["pull", "#22", "22"],
+    ["issue", "#3", "3"],
+  ]);
+  const text = render(answers, coverage(), "Fixture.");
+  assert.match(text, /\| ci \| 6 \| 2 \| 55\.17 \| 68 \| 70 \|/, "ci mean_s is rounded to 2 decimal places");
+  const atMostTwoDecimals = (v: string | null | undefined): boolean => v == null || /^-?\d+(?:\.\d{1,2})?$/.test(v);
+  for (const r of answers.find((a) => a.id === "ci")?.rows ?? []) {
+    assert.ok(atMostTwoDecimals(r["mean_s"]), `ci.mean_s has >2 decimals: ${r["mean_s"]}`);
+    assert.ok(atMostTwoDecimals(r["p95_s"]), `ci.p95_s has >2 decimals: ${r["p95_s"]}`);
+  }
+  for (const r of answers.find((a) => a.id === "review")?.rows ?? []) {
+    assert.ok(atMostTwoDecimals(r["median_hours"]), `review.median_hours has >2 decimals: ${r["median_hours"]}`);
+    assert.ok(atMostTwoDecimals(r["slowest_hours"]), `review.slowest_hours has >2 decimals: ${r["slowest_hours"]}`);
+  }
 });
 
 test("question closed: returns issues closed in the last seven days (done or dropped)", () => {

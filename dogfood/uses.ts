@@ -11,7 +11,7 @@
 // (tools/browsers.ts) and with the network, the clock, randomness, timers and
 // storage taken away (test/builders.ts, L10).
 
-import { aggFn, ago, asc, build, catalog, count, denseRank, desc, expr, fn, law, lit, param, rank, rolesOf, rowNumber, sql, t, tableRef, when, where, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
+import { aggFn, ago, asc, build, catalog, count, denseRank, desc, expr, fn, law, lit, now, param, rank, rolesOf, rowNumber, sql, t, tableRef, when, where, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
 
 export const probe = tableRef("probe", "probe", {
   n: t.UInt32,
@@ -109,6 +109,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   param: criterion((r) => r.n.eq(param("n"))),
   "ParamBuilder.optional": criterion((r) => r.n.eq(param.optional("n"))),
   ago: criterion((r) => r.ts.ge(ago("1h"))),
+  now: criterion((r) => r.ts.lt(now())),
   when: column((r) => when([[r.n.gt(1), r.s]], "few")),
   // Formula surface (spec §5.4, decisions 0059, 0081): reductions inside expr and predicate-typed where.
   expr: () => probe.groupBy("s").agg({ v: expr`sum(n) / count()` }),
@@ -224,6 +225,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "NumericOps.neg": column((r) => r.n.neg()),
   "NumericOps.abs": column((r) => r.x.abs()),
   "NumericOps.widen": column((r) => r.n.widen()),
+  "NumericOps.round": column((r) => r.x.round(2)),
   "FloatOps.isNaN": criterion((r) => r.x.isNaN()),
   "FloatOps.nanToNull": column((r) => r.x.nanToNull()),
   "BoolOps.and": criterion((r) => r.b.and(r.n.gt(1))),
@@ -240,11 +242,13 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "StringAccessors.str.startsWith": criterion((r) => r.s.str.startsWith("a")),
   "StringAccessors.str.endsWith": criterion((r) => r.s.str.endsWith("z")),
   "StringAccessors.str.like": criterion((r) => r.s.str.like("a_%")),
+  "StringAccessors.str.concat": () => probe.select((r) => ({ a: lit("#", t.String).str.concat(r.s), b: r.s.str.concat("-", "ok") })),
   "StringAccessors.bytes.len": column((r) => r.s.bytes.len()),
   "StringAccessors.bytes.slice": column((r) => r.s.bytes.slice(1)),
   "TimeAccessors.plus": column((r) => r.ts.plus("5ms")),
   "TimeAccessors.minus": column((r) => r.ts.minus("1mo")),
   "TimeAccessors.dt.floor": column((r) => r.ts.dt.floor("1d", { tz: "Europe/Paris" })),
+  "TimeAccessors.dt.diff": column((r) => now().dt.diff(r.ts, "h")),
   "TimeAccessors.dt.year": column((r) => r.ts.dt.year({ tz: "Europe/Paris" })),
   "TimeAccessors.dt.month": column((r) => r.ts.dt.month({ tz: "UTC" })),
   "TimeAccessors.dt.day": column((r) => r.ts.dt.day()),
@@ -255,6 +259,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "DateAccessors.plus": column((r) => r.d.plus("3d")),
   "DateAccessors.minus": column((r) => r.d.minus("1mo")),
   "DateAccessors.dt.floor": column((r) => r.d.dt.floor("1w")),
+  "DateAccessors.dt.diff": column((r) => r.d.dt.diff("2026-01-01", "d")),
   "DateAccessors.dt.year": column((r) => r.d.dt.year()),
   "DateAccessors.dt.month": column((r) => r.d.dt.month()),
   "DateAccessors.dt.day": column((r) => r.d.dt.day()),

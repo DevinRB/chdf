@@ -132,7 +132,7 @@ export function table(rows: readonly Row[], empty = "_Nothing._"): string {
   const first = rows[0];
   if (!first) return empty;
   const names = Object.keys(first);
-  return [`| ${names.join(" | ")} |`, `| ${names.map(() => "---").join(" | ")} |`, ...rows.map((row) => `| ${names.map((name) => (REFERENCES.has(name) && row[name] ? `#${row[name]}` : cell(row[name] ?? null))).join(" | ")} |`)].join("\n");
+  return [`| ${names.join(" | ")} |`, `| ${names.map(() => "---").join(" | ")} |`, ...rows.map((row) => `| ${names.map((name) => (REFERENCES.has(name) && row[name] && !row[name].startsWith("#") ? `#${row[name]}` : cell(row[name] ?? null))).join(" | ")} |`)].join("\n");
 }
 
 const RUNG = { 1: "written", 2: "compiles", 3: "answers", 4: "native" } as const;

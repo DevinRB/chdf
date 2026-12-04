@@ -895,6 +895,102 @@ class Machine {
           },
         };
       }
+      case "str.concat": {
+        if (hay.ty.kind !== "string") return refuse(`str.concat of ${hay.ty.text}`);
+        const rest = node.args.slice(1).map((a) => this.prepare(a, cols));
+        if (rest.some((r) => r.ty.kind !== "string")) return refuse(`str.concat of non-string`);
+        const reduced = hay.reduced === true || rest.some((r) => r.reduced === true);
+        const nulls = hay.ty.nullable || rest.some((r) => r.ty.nullable);
+        return {
+          ty: orNull(STRING, nulls),
+          reduced,
+          at: (row, group) => {
+            const first = hay.at(row, group);
+            if (first === null) return null;
+            let out = first as string;
+            for (const part of rest) {
+              const v = part.at(row, group);
+              if (v === null) return null;
+              out += v as string;
+            }
+            return out;
+          },
+        };
+      }
+      case "dt.diff": {
+        const other = this.prepare(node.args[1]!, cols, hay.ty);
+        const unit = node.options.unit!;
+        const reduced = hay.reduced === true || other.reduced === true;
+        const nulls = hay.ty.nullable || other.ty.nullable;
+        if (hay.ty.kind === "date") {
+          if (other.ty.kind !== "date") return refuse(`dt.diff of ${hay.ty.text} and ${other.ty.text}`);
+          const div = unit === "w" ? 7 : 1;
+          return {
+            ty: orNull(FLOAT64, nulls),
+            reduced,
+            at: (row, group) => {
+              const [a, b] = [hay.at(row, group), other.at(row, group)];
+              if (a === null || b === null) return null;
+              return Number((a as bigint) - (b as bigint)) / div;
+            },
+          };
+        }
+        if (hay.ty.kind !== "time" || other.ty.kind !== "time") return refuse(`dt.diff of ${hay.ty.text} and ${other.ty.text}`);
+        const mulA = 10n ** BigInt(9 - hay.ty.scale);
+        const mulB = 10n ** BigInt(9 - other.ty.scale);
+        const UNIT_NS: Record<string, number> = { ns: 1, us: 1e3, ms: 1e6, s: 1e9, m: 6e10, h: 3.6e12, d: 8.64e13, w: 6.048e14 };
+        const div = UNIT_NS[unit]!;
+        return {
+          ty: orNull(FLOAT64, nulls),
+          reduced,
+          at: (row, group) => {
+            const [a, b] = [hay.at(row, group), other.at(row, group)];
+            if (a === null || b === null) return null;
+            const deltaNs = (a as bigint) * mulA - (b as bigint) * mulB;
+            return Number(deltaNs) / div;
+          },
+        };
+      }
+      case "round": {
+        if (!numeric(hay.ty)) return refuse(`round of ${hay.ty.text}`);
+        const d = node.options.decimals ?? 0;
+        const roundHalfEvenBig = (v: bigint, step: bigint): bigint => {
+          const neg = v < 0n;
+          const a = neg ? -v : v;
+          const q = a / step;
+          const r = a % step;
+          const twoR = r * 2n;
+          const up = twoR > step || (twoR === step && (q & 1n) === 1n);
+          const out = (up ? q + 1n : q) * step;
+          return neg ? -out : out;
+        };
+        const roundHalfEvenNum = (v: number): number => {
+          if (!Number.isFinite(v)) return v;
+          const scale = 10 ** Math.abs(d);
+          const scaled = d >= 0 ? v * scale : v / scale;
+          if (!Number.isFinite(scaled)) return v;
+          const fl = Math.floor(scaled);
+          const diff = scaled - fl;
+          let rounded = diff > 0.5 ? fl + 1 : diff < 0.5 ? fl : fl % 2 === 0 ? fl : fl + 1;
+          if (rounded === 0 && v < 0) rounded = -0;
+          const res = d >= 0 ? rounded / scale : rounded * scale;
+          return hay.ty.bits === 32 ? Math.fround(res) : res;
+        };
+        return {
+          ty: hay.ty,
+          reduced: hay.reduced === true,
+          approx: hay.approx === true,
+          at: (row, group) => {
+            const v = hay.at(row, group);
+            if (v === null) return null;
+            if (hay.ty.kind === "float") return roundHalfEvenNum(v as number);
+            const drop = (hay.ty.kind === "decimal" ? hay.ty.scale : 0) - d;
+            if (drop <= 0) return v;
+            const rounded = roundHalfEvenBig(v as bigint, 10n ** BigInt(drop));
+            return hay.ty.kind === "int" ? wrap(rounded, hay.ty) : rounded;
+          },
+        };
+      }
       default: return refuse(`the built-in ${node.name}, which the reference interpreter does not know`);
     }
   }

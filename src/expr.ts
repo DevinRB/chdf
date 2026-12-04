@@ -42,17 +42,26 @@ export interface BuiltinShape {
 }
 const shapeOf = (args: string, options = ""): BuiltinShape => Object.freeze({ args: Object.freeze(args ? args.split(" ") : []), options: Object.freeze(options ? options.split(" ") : []) });
 
+/** Fixed elapsed-time units accepted by `dt.diff()` (decision 0107). */
+export const TIME_DIFF_UNITS = ["ns", "us", "ms", "s", "m", "h", "d", "w"] as const;
+export const DATE_DIFF_UNITS = ["d", "w"] as const;
+export type TimeDiffUnit = (typeof TIME_DIFF_UNITS)[number];
+
 /**
  * Each built-in (contracts: `Builtin`, spec §5.1), as the builder writes it and `loadPlan` reads it. `arr.map` and
  * `arr.filter` hold a lambda as their second entry of `args`, and no other built-in holds one.
+ * Argument tokens: `Int64`/`String`/`lit` for typed literals, `fn` for 1-param lambdas, `expr` for an expression,
+ * and `expr...` for one or more expressions.
  */
 export const BUILTINS = {
   "str.len": shapeOf(""), "str.lower": shapeOf(""), "str.upper": shapeOf(""), "str.slice": shapeOf("Int64 Int64?"),
   "str.contains": shapeOf("String"), "str.startsWith": shapeOf("String"), "str.endsWith": shapeOf("String"), "str.like": shapeOf("String"),
+  "str.concat": shapeOf("expr expr...?"),
   "bytes.len": shapeOf(""), "bytes.slice": shapeOf("Int64 Int64?"),
-  "dt.floor": shapeOf("", "every! tz"), "dt.year": shapeOf("", "tz"), "dt.month": shapeOf("", "tz"), "dt.day": shapeOf("", "tz"), "dt.hour": shapeOf("", "tz"), "dt.minute": shapeOf(""), "dt.second": shapeOf(""),
+  "dt.floor": shapeOf("", "every! tz"), "dt.diff": shapeOf("expr", "unit!"),
+  "dt.year": shapeOf("", "tz"), "dt.month": shapeOf("", "tz"), "dt.day": shapeOf("", "tz"), "dt.hour": shapeOf("", "tz"), "dt.minute": shapeOf(""), "dt.second": shapeOf(""),
   "arr.len": shapeOf(""), "arr.at": shapeOf("Int64"), "arr.contains": shapeOf("lit"), "arr.map": shapeOf("fn"), "arr.filter": shapeOf("fn"),
-  keys: shapeOf(""), plus: shapeOf("", "length!"), minus: shapeOf("", "length!"),
+  keys: shapeOf(""), plus: shapeOf("", "length!"), minus: shapeOf("", "length!"), round: shapeOf("", "decimals"),
 } as const satisfies Record<string, BuiltinShape>;
 
 /** The literal a built-in holds as its argument `index` (from 1), of the type its shape fixes, or of `element`'s for `lit`. */
@@ -97,6 +106,8 @@ export interface BuiltinOptions {
   readonly every?: Duration;
   readonly tz?: string;
   readonly length?: Duration;
+  readonly unit?: TimeDiffUnit;
+  readonly decimals?: number;
 }
 
 export interface Options {
@@ -868,6 +879,22 @@ export class Ex {
     return this.#derive(freeze({ kind: "cast", arg: this.node, to: rt.text }), rt);
   }
 
+  /**
+   * Rounds to `decimals` decimal places (default 0, integer in [-30, 30]) using half-to-even tie breaking (decision 0107).
+   * Preserves numeric type, nullability, and grain (`row` or `agg`).
+   */
+  round(decimals?: unknown): Ex {
+    if (this.rt.kind !== "any" && !isNumeric(this.rt)) fail("E-TYPE", `round() requires a numeric expression, not ${name(this.rt)}.`);
+    let d = 0;
+    if (decimals !== undefined) {
+      if (typeof decimals !== "number" || !Number.isInteger(decimals) || decimals < -30 || decimals > 30) {
+        fail("E-TYPE", `round() decimals must be an integer between -30 and 30, got ${String(decimals)}.`);
+      }
+      d = decimals + 0;
+    }
+    return this.#derive(freeze({ kind: "builtin", name: "round", args: freeze([this.node]), options: freeze(d === 0 ? {} : { decimals: d }) }), this.rt);
+  }
+
   // ---- floats: NaN is a value, and NULL the only missing marker (S3) ------------
   isNaN(): Ex { return this.#derive(this.#float("IS_NAN", "isNaN"), nullable(BOOL, this.rt.nullable)); }
   nanToNull(): Ex { return this.#derive(this.#float("NAN_TO_NULL", "nanToNull"), nullable(this.rt)); }
@@ -899,6 +926,24 @@ export class Ex {
       startsWith: takes("str.startsWith", 1, (prefix: unknown) => text("str.startsWith", prefix)),
       endsWith: takes("str.endsWith", 1, (suffix: unknown) => text("str.endsWith", suffix)),
       like: takes("str.like", 1, (pattern: unknown) => text("str.like", pattern)),
+      concat: (...parts: unknown[]): Ex => {
+        if (parts.length === 0) fail("E-TYPE", "str.concat() requires at least one string argument.");
+        const nodes: Node[] = [];
+        let nulls = this.rt.nullable;
+        for (const part of parts) {
+          if (typeof part === "string") {
+            nodes.push(lit(part, t.String.rt));
+          } else if (part instanceof Ex) {
+            if (part.grain !== "row") fail("E-COMBO", "str.concat() applies to row expressions.");
+            if (part.rt.kind !== "string" && part.rt.kind !== "any") fail("E-TYPE", `str.concat() expects string arguments, not ${name(part.rt)}.`);
+            nodes.push(part.node);
+            if (part.rt.nullable) nulls = true;
+          } else {
+            fail("E-TYPE", `str.concat() expects string literals or string expressions, not ${typeof part}.`);
+          }
+        }
+        return this.#builtin("str.concat", "string", "a string", nullable(t.String.rt, nulls), nodes);
+      },
     });
   }
 
@@ -936,6 +981,33 @@ export class Ex {
           fail("E-TYPE", `dt.floor() with a step of 1 day or longer requires a time zone, but ${this.rt.text} has none (S15).`, { suggestion: 'Pass a time zone, such as { tz: "UTC" }.' });
         }
         return this.#builtin("dt.floor", "time", "a date or a time", bucketRt(this.rt, step, zone, true), [], { every: step, ...(zone === undefined ? {} : { tz: zone }) });
+      }),
+      diff: takes("dt.diff", 2, (other: unknown, unit: unknown): Ex => {
+        if (typeof unit !== "string" || !(TIME_DIFF_UNITS as readonly string[]).includes(unit)) {
+          fail("E-TYPE", `dt.diff() unit must be one of ${TIME_DIFF_UNITS.join(", ")}, got ${String(unit)}.`);
+        }
+        if (this.rt.kind === "date" && !(DATE_DIFF_UNITS as readonly string[]).includes(unit)) {
+          fail("E-TYPE", `dt.diff() on a Date supports only 'd' or 'w', not ${JSON.stringify(unit)}.`, { suggestion: "Cast the Date to a DateTime or DateTime64 first for sub-day units." });
+        }
+        let rhsNode: Node;
+        let rhsNull = false;
+        if (other instanceof Ex) {
+          if (other.grain !== "row") fail("E-COMBO", "dt.diff() applies to row expressions.");
+          if (this.rt.kind === "time" && other.rt.kind !== "time" && other.rt.kind !== "any") {
+            fail("E-TYPE", `dt.diff() on ${name(this.rt)} requires a timestamp operand, not ${name(other.rt)} (S27).`);
+          }
+          if (this.rt.kind === "date" && other.rt.kind !== "date" && other.rt.kind !== "any") {
+            fail("E-TYPE", `dt.diff() on ${name(this.rt)} requires a Date operand, not ${name(other.rt)} (S27).`);
+          }
+          rhsNode = other.node;
+          rhsNull = other.rt.nullable;
+        } else if (other instanceof Placeholder) {
+          rhsNode = freeze({ kind: "param", name: other.name, ...(other.required ? {} : { optional: true }) });
+        } else {
+          const targetRt = this.rt.kind === "any" ? (typeof other === "string" && /^\d{4}-\d{2}-\d{2}$/.test(other) ? t.Date32.rt : INSTANT) : this.rt;
+          rhsNode = lit(other, targetRt);
+        }
+        return this.#builtin("dt.diff", "time", "a date or a time", nullable(FLOAT, this.rt.nullable || rhsNull), [rhsNode], { unit: unit as TimeDiffUnit });
       }),
       year: part("dt.year", t.UInt16.rt, true),
       month: part("dt.month", t.UInt8.rt, true),
@@ -1428,6 +1500,9 @@ export function relativeDate(back: FixedDuration, zone: string): Ex {
 /** Now: a relative time of no length, the upper bound `last` writes (decisions/0037). `ago()` refuses a length of zero, as every length a user writes. */
 export const NOW = new Ex(freeze({ kind: "relativeTime", back: freeze({ kind: "fixed", ns: "0" }) }), "row", INSTANT, false);
 
+/** The relative current instant ("now", zero offset). Stays relative in permalinks and sealed queries (§11.3, decision 0107). */
+export const now = takes("now", 0, (): Ex => NOW);
+
 /** `if / else if / else` over row expressions of one type. With no `otherwise`, NULL where no branch holds. */
 export function when(branches: unknown, otherwise?: unknown): Ex {
   const pairs = list(Array.isArray(branches) ? branches : null);
@@ -1552,7 +1627,7 @@ export const param = Object.assign(takes("param", 2, makeParam(true)), { optiona
 strict(Ex.prototype, {
   eq: 1, ne: 1, lt: 1, le: 1, gt: 1, ge: 1, between: 2, inRange: 2, isIn: 1, isNull: 0, notNull: 0, fillNull: 1, cast: 1, as: 1,
   asc: "1 nulls collate", desc: "1 nulls collate",
-  and: 1, or: 1, not: 0, add: 1, sub: 1, mul: 1, div: 1, pow: 1, floordiv: 1, mod: 1, neg: 0, abs: 0, widen: 0, isNaN: 0, nanToNull: 0,
+  and: 1, or: 1, not: 0, add: 1, sub: 1, mul: 1, div: 1, pow: 1, floordiv: 1, mod: 1, neg: 0, abs: 0, widen: 0, round: 1, isNaN: 0, nanToNull: 0,
   at: 1, keys: 0, plus: 1, minus: 1,
   count: 0, nunique: "1 approx", sum: 1, sumOrNull: 0, first: "1 orderBy", last: "1 orderBy", shift: "2 by orderBy", diff: "2 by orderBy",
   pctChange: "2 by orderBy", mean: 0, min: 0, max: 0, quantile: "2 approx", median: "1 approx", std: "1 ddof", var: "1 ddof", cov: "2 ddof", corr: 1,

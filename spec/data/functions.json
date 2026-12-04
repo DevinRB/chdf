@@ -17,6 +17,15 @@
     "str.startsWith": [{"receivers": ["string"], "args": [{"name": "prefix", "type": "string"}], "options": [], "result": "TBool", "nullable": "receiver"}],
     "str.endsWith": [{"receivers": ["string"], "args": [{"name": "suffix", "type": "string"}], "options": [], "result": "TBool", "nullable": "receiver"}],
     "str.like": [{"receivers": ["string"], "args": [{"name": "pattern", "type": "string"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "str.concat": [
+      {
+        "receivers": ["string"],
+        "args": [{"name": "first", "type": "First"}, {"name": "rest", "type": "Rest", "optional": true}],
+        "options": [],
+        "result": "TStr",
+        "nullable": "receiver"
+      }
+    ],
     "bytes.len": [{"receivers": ["string"], "args": [], "options": [], "result": "TInt<64, false>", "nullable": "receiver"}],
     "bytes.slice": [
       {
@@ -40,6 +49,22 @@
         "args": [],
         "options": [{"name": "every", "type": "DurationInput"}, {"name": "tz", "type": "string", "optional": true}],
         "result": "TTime",
+        "nullable": "receiver"
+      }
+    ],
+    "dt.diff": [
+      {
+        "receivers": ["date"],
+        "args": [{"name": "other", "type": "Lit<TDate> | Placeholder<string>"}],
+        "options": [{"name": "unit", "type": "\"d\" | \"w\""}],
+        "result": "TFloat",
+        "nullable": "receiver"
+      },
+      {
+        "receivers": ["time"],
+        "args": [{"name": "other", "type": "Lit<T> | Placeholder<string>"}],
+        "options": [{"name": "unit", "type": "TimeDiffUnit"}],
+        "result": "TFloat",
         "nullable": "receiver"
       }
     ],
@@ -73,6 +98,7 @@
     "minus": [
       {"receivers": ["date"], "args": [], "options": [{"name": "length", "type": "DurationInput"}], "result": "TDate", "nullable": "receiver"},
       {"receivers": ["time"], "args": [], "options": [{"name": "length", "type": "DurationInput"}], "result": "TTime", "nullable": "receiver"}
-    ]
+    ],
+    "round": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [{"name": "decimals", "type": "number", "optional": true}], "result": "T", "nullable": "receiver"}]
   }
 }

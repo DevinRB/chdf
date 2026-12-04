@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as core from "../src/index.ts";
-import { ChdfError, canonicalize, loadPlan, planHash, t, tableRef } from "../src/index.ts";
+import { ChdfError, canonicalize, lit, loadPlan, now, planHash, t, tableRef } from "../src/index.ts";
 import * as sourceEntry from "../src/source.ts";
 import { parseSource, toSource } from "../src/source.ts";
 import { bundleEntry } from "../tools/budgets.ts";
@@ -257,3 +257,43 @@ test("§3.2: toSource and parseSource are exported from core chdf, ./source subp
   const { metafile: sealedMeta } = await bundleEntry("sealed");
   assert.ok(!Object.keys(sealedMeta.inputs).some((path) => path.endsWith("src/source.ts")), "chdf/sealed bundle must not include src/source.ts");
 });
+
+test("§5.4, L15 [fixture]: canonical source prints now() and now(date:) instead of ago(0ns), parses legacy ago(0ns), and round-trips round/str.concat/dt.diff (decision 0107)", () => {
+  const ev = tableRef("market", "ev", {
+    n: t.UInt32,
+    px: t.Float64,
+    s: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    d: t.Date,
+  });
+  // last('7d') prints now(), not ago(0ns), and matches now() IR/planHash.
+  const viaLast = ev.withRoles({ eventTime: "ts" }).last("7d");
+  const srcLast = toSource(viaLast.toIR());
+  assert.ok(srcLast.includes("ts.lt(now())"), `expected now() in canonical source:\n${srcLast}`);
+  assert.ok(!srcLast.includes("ago(0ns)"), `must not emit ago(0ns):\n${srcLast}`);
+  assert.equal(planHash(parseSource(srcLast, SAFE)), planHash(viaLast.toIR()));
+  // Legacy ago(0ns) parses to the exact same IR as now().
+  const legacy = srcLast.replace("now()", "ago(0ns)");
+  assert.equal(planHash(parseSource(legacy, SAFE)), planHash(viaLast.toIR()));
+
+  // Relative date zero-offset prints now(date: 'UTC') and accepts legacy ago(0ns, date: 'UTC').
+  const viaDateToday = parseSource("chdf 0.5.0\nscan(market, ev).filter(d.eq(ago(0ns, date: 'UTC')))", SAFE);
+  const printedDateToday = toSource(viaDateToday);
+  assert.ok(printedDateToday.includes("now(date: 'UTC')"), printedDateToday);
+  assert.equal(planHash(parseSource(printedDateToday, SAFE)), planHash(viaDateToday));
+
+  // round(), str.concat(), dt.diff() round-trip cleanly.
+  const rich = ev.select((r) => ({
+    age: now().dt.diff(r.ts, "h").round(2),
+    r0: r.px.round(),
+    rn: r.px.round(-1),
+    ref: lit("#", t.String).str.concat(r.n.cast(t.String), "-", r.s),
+  }));
+  const srcRich = toSource(rich.toIR());
+  assert.ok(srcRich.includes("now().dt.diff(ts, unit: 'h').round(decimals: 2)"), srcRich);
+  assert.ok(srcRich.includes("px.round()"), srcRich);
+  assert.ok(srcRich.includes("px.round(decimals: -1)"), srcRich);
+  assert.ok(srcRich.includes("str.concat("), srcRich);
+  assert.equal(planHash(parseSource(srcRich, SAFE)), planHash(rich.toIR()));
+});
+

@@ -21,6 +21,10 @@
       "summary": "Represent a relative point in time back from query execution (`now - back`).",
       "example": "r.ts.ge(ago(\"7d\"))"
     },
+    "now": {
+      "summary": "Represent the relative current instant (`now`) resolved to a bound parameter at compile or execution time.",
+      "example": "now().dt.diff(r.created_at, \"h\")"
+    },
     "count": {
       "summary": "Count all rows in the frame or current group (including rows with NULLs).",
       "example": ".agg(() => ({ rows: count() }))"
@@ -395,6 +399,10 @@
       "summary": "Promote an integer or decimal to the next wider type to prevent overflow (`A-INT-WRAP`).",
       "example": "r.price.widen().mul(r.qty.widen())"
     },
+    "round": {
+      "summary": "Round a numeric row expression or aggregate reduction to `decimals` places (default 0) using half-to-even tie breaking.",
+      "example": "r.duration_s.mean().round(2)"
+    },
     "isNaN": {
       "summary": "Return true when a floating-point value is IEEE `NaN`.",
       "example": "r.ratio.isNaN()"
@@ -553,6 +561,10 @@
       "summary": "Match the string against a SQL `LIKE` pattern (`%` and `_` wildcards).",
       "example": "r.town.str.like(\"LON%\")"
     },
+    "str.concat": {
+      "summary": "Concatenate the string with one or more string literals or string expressions, returning NULL if any operand is NULL.",
+      "example": "lit(\"#\", t.String).str.concat(r.number.cast(t.String))"
+    },
     "bytes.len": {
       "summary": "Return the raw byte length of a string (faster than UTF-8 character length).",
       "example": "r.body.bytes.len()"
@@ -564,6 +576,10 @@
     "dt.floor": {
       "summary": "Truncate a date or timestamp down to the start of a fixed or calendar bucket.",
       "example": "r.created_at.dt.floor(\"1mo\", { tz: \"UTC\" })"
+    },
+    "dt.diff": {
+      "summary": "Return the signed elapsed time `this - other` as a `Float64` in the chosen fixed unit (`\"ns\"` to `\"w\"`, or `\"d\"`/`\"w\"` on dates).",
+      "example": "r.merged_at.dt.diff(r.created_at, \"h\")"
     },
     "dt.year": {
       "summary": "Extract the calendar year (`UInt16`, e.g. 2025) from a date or timestamp.",
@@ -620,6 +636,10 @@
     "minus": {
       "summary": "Shift a date or timestamp backward by a fixed or calendar duration.",
       "example": "r.date.minus(\"30d\")"
+    },
+    "round": {
+      "summary": "Round a numeric expression to `decimals` places (default 0) using half-to-even tie breaking.",
+      "example": "r.price.round(2)"
     }
   },
   "helpers": {

@@ -3,7 +3,7 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, issues)
---     .filter(closed_at.ge(ago(1w)).and(closed_at.lt(ago(0ns))))
+--     .filter(closed_at.ge(ago(1w)).and(closed_at.lt(now())))
 --     .filter(state.eq('closed':Enum8('open' = 1, 'closed' = 2)))
 --     .select(number: number, title: title, status: status, pull: pull, closed_at: closed_at)
 --     .sortBy(closed_at.desc(), number.asc())

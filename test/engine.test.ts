@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { ago, aggFn, canonicalize, catalog, connect, count, denseRank, fn, law, lit, loadPlan, param, rank, rowNumber, sql, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
+import { ago, aggFn, canonicalize, catalog, connect, count, denseRank, fn, law, lit, loadPlan, now, param, rank, rowNumber, sql, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
 import { pull } from "../tools/pull.ts";
 import { corpus } from "./corpus.ts";
 import { setParams, type Row } from "../dogfood/engine.ts";
@@ -4228,6 +4228,190 @@ test("J4, S6, S8, S9 [fixture]: how: 'full' outer join agrees across every join_
     assert.deepEqual(db.run(qStd, settings), expectedStd, `full std ${JSON.stringify(settings)}`);
     assert.deepEqual(db.run(qNullEq, settings), expectedNullEq, `full nullsEqual ${JSON.stringify(settings)}`);
     assert.deepEqual(db.run(qWhere, settings), expectedWhere, `full where ${JSON.stringify(settings)}`);
+  }
+});
+
+test("S13, S14, S24, L9 [fixture]: NumericOps.round() performs exact half-to-even (roundBankers) across Float, Int, Decimal32..256, Nullable, scalar/agg/window, and special floats (#60, decision 0107)", () => {
+  db.exec("DROP TABLE IF EXISTS market.m2_round");
+  db.exec(`CREATE TABLE market.m2_round (
+    id UInt8,
+    f32 Float32,
+    f64 Float64,
+    nf64 Nullable(Float64),
+    i32 Int32,
+    u64 UInt64,
+    d32 Decimal(9, 2),
+    d64 Decimal(18, 4),
+    d128 Decimal(38, 10),
+    d256 Decimal(76, 4)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.m2_round VALUES
+    (1, 0.5, 0.5, 0.5, 5, 15, toDecimal32('1.05', 2), toDecimal64('1.0500', 4), toDecimal128('1.0500000000', 10), toDecimal256('1000000000000000000000000000000000000000.0500', 4)),
+    (2, 1.5, 1.5, 1.5, 15, 25, toDecimal32('1.15', 2), toDecimal64('1.1500', 4), toDecimal128('1.1500000000', 10), toDecimal256('1000000000000000000000000000000000000000.1500', 4)),
+    (3, 2.5, 2.5, NULL, 25, 35, toDecimal32('1.25', 2), toDecimal64('1.2500', 4), toDecimal128('1.2500000000', 10), toDecimal256('1000000000000000000000000000000000000000.2500', 4)),
+    (4, -1.5, -1.5, -2.5, -15, 45, toDecimal32('-1.35', 2), toDecimal64('-1.3500', 4), toDecimal128('-1.3500000000', 10), toDecimal256('-1000000000000000000000000000000000000000.3500', 4)),
+    (5, nan, inf, -inf, -25, 0, toDecimal32('0.00', 2), toDecimal64('0.0000', 4), toDecimal128('0.0000000000', 10), toDecimal256('0.0000', 4))
+  `);
+  const tbl = tableRef("market", "m2_round", {
+    id: t.UInt8,
+    f32: t.Float32,
+    f64: t.Float64,
+    nf64: t.Nullable(t.Float64),
+    i32: t.Int32,
+    u64: t.UInt64,
+    d32: t.Decimal(9, 2),
+    d64: t.Decimal(18, 4),
+    d128: t.Decimal(38, 10),
+    d256: t.Decimal(76, 4),
+  });
+  const scalar = tbl.select((r) => ({
+    id: r.id,
+    f32_0: r.f32.round(),
+    f64_0: r.f64.round(0),
+    nf64_0: r.nf64.round(),
+    i32_n1: r.i32.round(-1),
+    u64_n1: r.u64.round(-1),
+    d32_1: r.d32.round(1),
+    d64_1: r.d64.round(1),
+    d128_1: r.d128.round(1),
+    d256_1: r.d256.round(1),
+  })).sortBy("id");
+
+  const expectedScalar = [
+    { id: "1", f32_0: "0", f64_0: "0", nf64_0: "0", i32_n1: "0", u64_n1: "20", d32_1: "1", d64_1: "1", d128_1: "1", d256_1: "1000000000000000000000000000000000000000" },
+    { id: "2", f32_0: "2", f64_0: "2", nf64_0: "2", i32_n1: "20", u64_n1: "20", d32_1: "1.2", d64_1: "1.2", d128_1: "1.2", d256_1: "1000000000000000000000000000000000000000.2" },
+    { id: "3", f32_0: "2", f64_0: "2", nf64_0: null, i32_n1: "20", u64_n1: "40", d32_1: "1.2", d64_1: "1.2", d128_1: "1.2", d256_1: "1000000000000000000000000000000000000000.2" },
+    { id: "4", f32_0: "-2", f64_0: "-2", nf64_0: "-2", i32_n1: "-20", u64_n1: "40", d32_1: "-1.4", d64_1: "-1.4", d128_1: "-1.4", d256_1: "-1000000000000000000000000000000000000000.4" },
+    { id: "5", f32_0: "nan", f64_0: "inf", nf64_0: "-inf", i32_n1: "-20", u64_n1: "0", d32_1: "0", d64_1: "0", d128_1: "0", d256_1: "0" },
+  ];
+
+  // Aggregate and window contexts: round() preserves aggregate/window result type.
+  const aggQ = tbl.filter((r) => r.id.le(4)).agg((r) => ({
+    meanF: r.f64.mean().round(2),
+    meanD: r.d32.mean().round(1),
+  }));
+  const winQ = tbl.filter((r) => r.id.le(3)).select((r) => ({
+    id: r.id,
+    wMean: r.f64.mean().over().round(2),
+  })).sortBy("id");
+
+  const runSettings: readonly Record<string, string | number>[] = [{}, { decimal_check_overflow: 0 }, { min_count_to_compile_expression: 0 }, { short_circuit_function_evaluation: "disable" }];
+  for (const settings of runSettings) {
+    assert.deepEqual(db.run(scalar, settings), expectedScalar, `round scalar ${JSON.stringify(settings)}`);
+    assert.deepEqual(db.run(aggQ, settings), [{ meanF: "0.75", meanD: "0.5" }], `round agg ${JSON.stringify(settings)}`);
+    assert.deepEqual(db.run(winQ, settings), [
+      { id: "1", wMean: "1.5" },
+      { id: "2", wMean: "1.5" },
+      { id: "3", wMean: "1.5" },
+    ], `round win ${JSON.stringify(settings)}`);
+  }
+});
+
+test("S15, S25, L9, L10 [fixture]: now() and dt.diff() agree across DateTime, DateTime64(0..9), mixed zones, pre-1970, year 2299, Date/Date32, Nullable, and untyped params (#50, #250, decision 0107)", () => {
+  db.exec("DROP TABLE IF EXISTS market.m2_diff");
+  db.exec(`CREATE TABLE market.m2_diff (
+    id UInt8,
+    dt_utc DateTime('UTC'),
+    dt_ny DateTime('America/New_York'),
+    ts0 DateTime64(0, 'UTC'),
+    ts3 DateTime64(3, 'UTC'),
+    ts9 DateTime64(9, 'UTC'),
+    nts Nullable(DateTime64(3, 'UTC')),
+    d Date,
+    d32 Date32,
+    nd32 Nullable(Date32)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.m2_diff VALUES
+    (1, '2026-11-25 12:00:00', '2026-11-25 07:00:00', '2026-11-25 10:00:00', '2026-11-25 10:30:00.500', '2026-11-25 11:59:59.000000500', '2026-11-25 11:00:00.000', '2026-11-25', '2026-11-25', '2026-11-18'),
+    (2, '2026-11-24 12:00:00', '2026-11-24 07:00:00', '1969-12-31 23:00:00', '2299-12-31 00:00:00.000', '1970-01-01 00:00:00.000000000', NULL, '2024-03-01', '1969-12-25', NULL)
+  `);
+  const tbl = tableRef("market", "m2_diff", {
+    id: t.UInt8,
+    dt_utc: t.DateTime("UTC"),
+    dt_ny: t.DateTime("America/New_York"),
+    ts0: t.DateTime64(0, "UTC"),
+    ts3: t.DateTime64(3, "UTC"),
+    ts9: t.DateTime64(9, "UTC"),
+    nts: t.Nullable(t.DateTime64(3, "UTC")),
+    d: t.Date,
+    d32: t.Date32,
+    nd32: t.Nullable(t.Date32),
+  });
+  const NOW = "2026-11-25T12:00:00Z";
+  const q = tbl.select((r) => ({
+    id: r.id,
+    sameInstantZones: r.dt_utc.dt.diff(r.dt_ny, "s"),
+    nowMinusTs0H: now().dt.diff(r.ts0, "h"),
+    nowMinusTs3Ms: now().dt.diff(r.ts3, "ms"),
+    nowMinusTs9Us: now().dt.diff(r.ts9, "us"),
+    nowMinusTs9Ns: now().dt.diff(r.ts9, "ns"),
+    ntsMinusTs0M: r.nts.dt.diff(r.ts0, "m"),
+    paramDiffH: r.dt_utc.dt.diff(param("ref"), "h"),
+    dateDays: r.d.dt.diff("2024-02-28", "d"),
+    d32DiffD: r.d32.dt.diff("1970-01-01", "d"),
+    nd32DiffW: r.d32.dt.diff(r.nd32, "w"),
+    farFutureD: r.ts3.dt.diff("2299-12-30T00:00:00Z", "d"),
+  })).bind({ ref: "2026-11-25T06:00:00Z" }).sortBy("id");
+
+  const compiled = q.sql({ now: NOW });
+  const runSettings: readonly Record<string, string>[] = [{}, { min_count_to_compile_expression: "0" }, { short_circuit_function_evaluation: "disable" }];
+  for (const settings of runSettings) {
+    const rows = db.query(compiled.sql, wireParams(compiled), settings);
+    assert.equal(rows.length, 2);
+    // Row 1: exact sub-second, same instant across UTC/NY, 1h/90m/etc., leap-year date diff.
+    assert.equal(rows[0]!["sameInstantZones"], "0", JSON.stringify(settings));
+    assert.equal(rows[0]!["nowMinusTs0H"], "2");
+    assert.equal(rows[0]!["nowMinusTs3Ms"], "5399500");
+    assert.equal(rows[0]!["nowMinusTs9Us"], "999999.5");
+    assert.equal(rows[0]!["nowMinusTs9Ns"], "999999500");
+    assert.equal(rows[0]!["ntsMinusTs0M"], "60");
+    assert.equal(rows[0]!["paramDiffH"], "6");
+    assert.equal(rows[0]!["nd32DiffW"], "1");
+    // Row 2: pre-1970 negative ticks, year 2299 (no DECIMAL_OVERFLOW!), NULL propagation, 2024 leap day.
+    assert.equal(rows[1]!["sameInstantZones"], "0");
+    assert.equal(rows[1]!["ntsMinusTs0M"], null);
+    assert.equal(rows[1]!["paramDiffH"], "-18");
+    assert.equal(rows[1]!["dateDays"], "2", "2024-03-01 minus 2024-02-28 is 2 days (leap year)");
+    assert.equal(rows[1]!["d32DiffD"], "-7", "1969-12-25 minus 1970-01-01 is -7 days");
+    assert.equal(rows[1]!["nd32DiffW"], null);
+    assert.equal(rows[1]!["farFutureD"], "1", "2299-12-31 minus 2299-12-30 works past year 2262");
+  }
+});
+
+test("L8, L9 [fixture]: StringAccessors.str.concat() handles String, LowCardinality, Nullable, FixedString, UTF-8, and hostile values (#77, decision 0107)", () => {
+  db.exec("DROP TABLE IF EXISTS market.m2_concat");
+  db.exec(`CREATE TABLE market.m2_concat (
+    id UInt8,
+    s String,
+    lc LowCardinality(String),
+    ns Nullable(String),
+    fs FixedString(4)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.m2_concat VALUES
+    (1, 'alpha', 'LC', 'ok', 'AB'),
+    (2, '日本', '', NULL, 'WXYZ')
+  `);
+  const tbl = tableRef("market", "m2_concat", {
+    id: t.UInt8,
+    s: t.String,
+    lc: t.LowCardinality(t.String),
+    ns: t.Nullable(t.String),
+    fs: t.FixedString(4),
+  });
+  const q = tbl.select((r) => ({
+    id: r.id,
+    ref: lit("#", t.String).str.concat(r.id.cast(t.String), ":", r.s, "-", r.lc),
+    withNull: r.s.str.concat("/", r.ns),
+    withFixed: r.fs.str.concat("!"),
+    hostile: r.s.str.concat("'\\", "🚀"),
+  })).sortBy("id");
+  const expected = [
+    { id: "1", ref: "#1:alpha-LC", withNull: "alpha/ok", withFixed: "AB\0\0!", hostile: "alpha'\\🚀" },
+    { id: "2", ref: "#2:日本-", withNull: null, withFixed: "WXYZ!", hostile: "日本'\\🚀" },
+  ];
+  const runSettings: readonly Record<string, string | number>[] = [{}, { min_count_to_compile_expression: 0 }, { short_circuit_function_evaluation: "disable" }];
+  for (const settings of runSettings) {
+    assert.deepEqual(db.run(q, settings), expected, `str.concat ${JSON.stringify(settings)}`);
   }
 });
 
