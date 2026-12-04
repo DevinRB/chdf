@@ -48,7 +48,12 @@ test("fixtures: committed discovery.snapshot.json matches a fresh pull from the 
   assert.deepEqual(asCommitted(fresh, snapshot), snapshot, "fixtures/discovery.snapshot.json is stale. Run: node tools/pull.ts");
 });
 
-test("fixtures: engine results match pinned expected rows across all computed cases and profiles", () => {
+const FIXTURE_EVIDENCE_RULES = [
+  "L14", "S1", "S2", "S3", "S4", "S5", "S6", "S8", "S9", "S10",
+  "S11", "S13", "S14", "S15", "S16", "S17", "S20", "S23", "S24", "S25",
+] as const;
+
+test("L14, S1, S2, S3, S4, S5, S6, S8, S9, S10, S11, S13, S14, S15, S16, S17, S20, S23, S24, S25 [fixture]: engine results match owner-reviewed expected rows across all computed cases and profiles (decision 0102)", () => {
   const verdict = check(engine, fixtures);
   assert.equal(report(engine, verdict), "");
   // Cases requiring user identities run on servers with access control and are explicitly declined on embedded chdb.
@@ -58,6 +63,21 @@ test("fixtures: engine results match pinned expected rows across all computed ca
   const computed = fixtures.flatMap((fixture) => fixture.cases.filter(asked).flatMap((one) => (one.params.under ?? [{}]).map(() => keyOf(fixture, one))));
   assert.equal(verdict.agreed.length + verdict.declined.length, computed.length);
   assert.ok(verdict.agreed.length >= 25, "engine must evaluate and verify fixture cases");
+  // Verify every rule claimed above is backed by an owner-reviewed, agreed fixture case (excluding L5 wire and L9 matrix).
+  const reviewed = readReviewed();
+  const now = asRead();
+  assert.ok(reviewed, "fixtures/reviewed.json must exist before fixtures/ claims [fixture] evidence");
+  const agreedKeys = new Set(verdict.agreed.map((what) => what.replace(/ \[[^\]]+\]$/, "")));
+  const backed = new Set<string>();
+  for (const fixture of fixtures) {
+    for (const one of fixture.cases.filter(asked)) {
+      const key = keyOf(fixture, one);
+      if (reviewed.cases[key] === now.cases[key] && agreedKeys.has(key)) {
+        for (const rule of one.params.rules) if (rule !== "L5" && rule !== "L9") backed.add(rule);
+      }
+    }
+  }
+  for (const rule of FIXTURE_EVIDENCE_RULES) assert.ok(backed.has(rule), `claimed rule ${rule} lacks an owner-reviewed agreed case in fixtures/`);
 });
 
 test("fixtures: reference interpreter matches pinned rows or explicitly declines unsupported cases", () => {

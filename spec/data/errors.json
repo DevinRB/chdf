@@ -1,6 +1,6 @@
 {
   "source": "spec/spec.md §13",
-  "reviewed": null,
+  "reviewed": "DevinRB 2026-12-03",
   "codes": {
     "E-NAME": {
       "when": "Unknown column, table, or database, or a user-provided name using the reserved prefix (§10)",

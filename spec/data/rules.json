@@ -13,7 +13,7 @@
     {"id": "L10", "forAll": "public functions that do not return a Promise", "holds": "they complete even with `fetch`, `Date.now`, `Math.random`, timers, and storage removed"},
     {"id": "L11", "forAll": "plans loaded from outside the running program", "holds": "the plan is validated against the closed node set and never executed on arrival; no derived fields are trusted; safe mode rejects raw SQL and functions outside the allow-list"},
     {"id": "L12", "forAll": "verbs `v` and input role sets `R`", "holds": "the output roles match the rules in `verbs.json` for `v`, and every role in `R` that is not preserved is reported as dropped"},
-    {"id": "L13", "forAll": "plans of `n` nodes", "holds": "compilation runs in a fixed number of passes taking time linear in `n`, and plans exceeding the node or depth limit are rejected"},
+    {"id": "L13", "forAll": "plans of `n` nodes", "holds": "compilation runs in a fixed number of passes taking time linear in `n` times the live frame width, and plans exceeding the node or depth limit are rejected"},
     {"id": "L14", "forAll": "literals and bound values `x` paired with a column `c`", "holds": "values outside a closed domain fail compilation; values outside a declared list or a complete observed list compile with an advisory; observed values never enter a plan, result schema, or manifest; every value list records its standing, completeness, read time, and identity"},
     {"id": "L15", "forAll": "plans, catalog facts, bindings, capability sets, codecs, `now` timestamps, and compiler versions", "holds": "`sql()` is a pure function of those seven inputs and nothing else; equal inputs produce byte-identical `sql`, `wireSql`, `params`, and `settings`"}
   ],
