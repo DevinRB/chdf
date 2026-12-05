@@ -46,8 +46,8 @@ export interface Answer {
   readonly error?: string;
 }
 
-export function load(rows: Rows): Engine {
-  const engine = new Engine();
+export function load(rows: Rows, target?: ConstructorParameters<typeof Engine>[0]): Engine {
+  const engine = new Engine(target);
   engine.create(DATABASE);
   for (const table of Object.keys(rows) as TableName[]) {
     engine.exec(ddl(table));
