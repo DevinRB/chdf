@@ -1,4 +1,4 @@
-// Written by chdf pull: the static types of a catalog snapshot (catalogVersion 9ed8cea9b1357afc63e32701e8593048). Do not edit: pull again.
+// Written by chdf pull: the static types of a catalog snapshot (catalogVersion 97100cbe8fc9b4384352e7b0643ea512). Do not edit: pull again.
 
 import type { ColType, TArray, TBool, TEnum, TInt, TStr, TTime } from "../src/index.ts";
 
@@ -47,6 +47,13 @@ export type Chdf = {
       readonly closed_at: ColType<TTime, true>;
       readonly closes: ColType<TInt<32, false>, true>;
       readonly ci: ColType<TEnum<"passing" | "failing" | "pending" | "none">, false>;
+    };
+    run_daily: {
+      readonly day: ColType<TTime, false>;
+      readonly workflow: ColType<TStr, false>;
+      readonly runs: ColType<TInt<64, false>, false>;
+      readonly total_duration_s: ColType<TInt<64, false>, false>;
+      readonly slowest_s: ColType<TInt<32, false>, false>;
     };
     runs: {
       readonly id: ColType<TInt<64, false>, false>;

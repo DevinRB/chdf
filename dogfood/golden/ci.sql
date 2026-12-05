@@ -7,11 +7,10 @@
 --     .sortBy(workflow.asc())
 --     .expect([{ atLeast: 'proved', law: { keys: ['workflow'], kind: 'unique' } }])
 -- plan e14e31b5801b79a7404a2684bcc347ee
-SELECT _chdf_0.`workflow` AS `workflow`, count() AS `runs`, countIf((_chdf_0.`conclusion` = {_chdf_p0:String})) AS `failed`, roundBankers(avgOrNull(toUInt128(_chdf_0.`duration_s`)), {_chdf_p1:Int8}) AS `mean_s`, roundBankers(quantileExactInclusiveOrNull({_chdf_p2:Float64})(_chdf_0.`duration_s`), {_chdf_p3:Int8}) AS `p95_s`, maxOrNull(_chdf_0.`duration_s`) AS `slowest_s` FROM `chdf`.`runs` AS _chdf_0 GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
+SELECT _chdf_0.`workflow` AS `workflow`, count() AS `runs`, countIf((_chdf_0.`conclusion` = {_chdf_p0:String})) AS `failed`, roundBankers(avgOrNull(toUInt128(_chdf_0.`duration_s`)), {_chdf_p1:Int8}) AS `mean_s`, roundBankers(quantileExactInclusiveOrNull({_chdf_p2:Float64})(_chdf_0.`duration_s`), {_chdf_p1:Int8}) AS `p95_s`, maxOrNull(_chdf_0.`duration_s`) AS `slowest_s` FROM `chdf`.`runs` AS _chdf_0 GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
 -- _chdf_p0 String = "failure"
 -- _chdf_p1 Int8 = "2"
 -- _chdf_p2 Float64 = "0.95"
--- _chdf_p3 Int8 = "2"
 -- on the fixture:
 --   workflow	runs	failed	mean_s	p95_s	slowest_s
 --   ci	6	2	55.17	68	70

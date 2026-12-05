@@ -266,8 +266,8 @@ export const TABLES: readonly Record<string, Shape>[] = [
       if (made.type !== undefined) nodeType.set(made as never, typeOf(made.type));
     }),
     lit: shape({ type: string, value: string }, undefined, (made: { type: string; value: string }) => {
-      // A literal is of a type with no wrapper: what is NULL is a type, and `LowCardinality` is an encoding (S23).
-      if (/^(Nullable|LowCardinality)\(/.test(made.type)) refuse(`literal cannot have wrapper type ${made.type}`);
+      // A literal is of a type with no wrapper: what is NULL is a type, and `LowCardinality` / `SimpleAggregateFunction` are storage wrappers (S23).
+      if (/^(Nullable|LowCardinality|SimpleAggregateFunction)\(/.test(made.type)) refuse(`literal cannot have wrapper type ${made.type}`);
       const rt = nullable(typeOf(made.type), false);
       if (canonical(read(made.value, rt), rt) !== made.value) refuse(`${show(made.value)} is not a valid canonical ${made.type} literal`);
       nodeType.set(made as never, rt);
@@ -303,12 +303,12 @@ export const TABLES: readonly Record<string, Shape>[] = [
         // Each entry of `args` after the receiver is what the builder's table says it writes there: a literal, of the type
         // the table fixes where it fixes one, a lambda of one variable, or an expression (`expr` / `expr...`). What depends
         // on the receiver or the value (the element's type, a start of 1 or more) is a plan-compile check (spec §5.1). The
-        // text a `search` looks for is also a `String` parameter, or the `str.lower` of one or of a literal, since
-        // `distinctValues` and `valueCounts` write it so.
+        // The text a string matcher (`str.contains`, `str.startsWith`, `str.endsWith`, `str.like`, and `search`) looks for may
+        // also be a `String` parameter, or the `str.lower` of one or of a literal (decision 0110).
         const { args, options } = BUILTINS[made.name];
         const given = made.args.slice(1);
         const text = (arg: Written): boolean => (arg.kind === "lit" || arg.kind === "param") && arg.type === "String";
-        const sought = made.name === "str.startsWith" || made.name === "str.contains";
+        const sought = made.name === "str.startsWith" || made.name === "str.contains" || made.name === "str.endsWith" || made.name === "str.like";
         const variadic = args.length >= 1 && args[args.length - 1]!.startsWith("expr...");
         const fits = (arg: Written, token: string): boolean =>
           token === "expr"

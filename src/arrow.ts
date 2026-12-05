@@ -264,6 +264,7 @@ function formatDtype(d: ChDtype): string {
     case "ipv6": return "IPv6";
     case "nullable": return `Nullable(${formatDtype(d.inner)})`;
     case "lowCardinality": return `LowCardinality(${formatDtype(d.inner)})`;
+    case "simpleAggregateFunction": return `SimpleAggregateFunction(${d.fn}, ${formatDtype(d.inner)})`;
     case "array": return `Array(${formatDtype(d.item)})`;
     case "map": return `Map(${formatDtype(d.key)}, ${formatDtype(d.value)})`;
     case "tuple":
@@ -301,13 +302,22 @@ interface ResolvedType {
 /**
  * Reconcile an Arrow field against an optional expected ClickHouse `ChDtype`.
  * Preserves ClickHouse-only distinctions erased by Arrow (Enum, DateTime, IPv4/IPv6, UUID,
- * Int128..UInt256, Date/Date32, DateTime64 precision, LowCardinality) ONLY when the Arrow
- * wire type is compatible with the expected type, so genuine schema drift is never masked.
+ * Int128..UInt256, Date/Date32, DateTime64 precision, LowCardinality, SimpleAggregateFunction)
+ * ONLY when the Arrow wire type is compatible with the expected type, so genuine schema drift is never masked.
  */
 function resolveField(field: FlField, expected?: ChDtype): ResolvedType {
   const arrowType = field.type;
   const metaHint = !expected && field.metadata?.get("chdf:type");
   const hint = expected ?? (metaHint ? parseDtype(metaHint) : undefined);
+
+  if (hint?.kind === "simpleAggregateFunction") {
+    const inner = resolveField(field, hint.inner);
+    if (inner.matchedExpected) {
+      const dtype: ChDtype = { kind: "simpleAggregateFunction", fn: hint.fn, inner: inner.dtype };
+      return { dtype, typeText: `SimpleAggregateFunction(${hint.fn}, ${inner.typeText})`, matchedExpected: true };
+    }
+    return inner;
+  }
 
   if (arrowType.typeId === Type.Dictionary) {
     const innerExp = hint?.kind === "lowCardinality" ? hint.inner : hint;
@@ -1164,7 +1174,7 @@ function arrowTypeForBase(base: ChDtype, storage?: ColumnStorage): any {
 
 function isNullableDtype(d: ChDtype): boolean {
   let cur = d;
-  while (cur.kind === "lowCardinality") cur = cur.inner;
+  while (cur.kind === "lowCardinality" || cur.kind === "simpleAggregateFunction") cur = cur.inner;
   return cur.kind === "nullable";
 }
 
@@ -1181,7 +1191,9 @@ function encodeStorage(
   const valBuf = nullCount > 0 && validity ? validity : EMPTY_U8;
 
   if (storage.kind === "dictionary") {
-    const innerDtype = dtype.kind === "lowCardinality" ? dtype.inner : dtype;
+    let innerDtype = dtype;
+    while (innerDtype.kind === "simpleAggregateFunction") innerDtype = innerDtype.inner;
+    if (innerDtype.kind === "lowCardinality") innerDtype = innerDtype.inner;
     const dictLen = storageLength(storage.dictionary);
     const dictEnc = encodeStorage(storage.dictionary, innerDtype, dictLen, 0, undefined, undefined, nextDictId);
     const idxBits = storage.codes instanceof Int8Array ? 8 : storage.codes instanceof Int16Array ? 16 : 32;

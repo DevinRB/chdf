@@ -540,9 +540,10 @@ test("compactTypeLabel compacts closed Enum8/Enum16 definitions across Table, Fr
   assert.equal(formatExprSummary(gh.c.opt_tag as never), "Expr<Nullable(Enum8(5)) | row>");
   assert.equal(formatExprSummary(gh.c.tags as never), "Expr<Array(Enum8(5)) | row>");
 
-  const compiled = gh.filter((r) => [r.event_type.eq("WatchEvent"), r.event_type.ne(param("ev"))]).sql();
+  const compiled = gh.filter((r) => [r.event_type.eq("WatchEvent"), r.event_type.ne(param("ev"))]).select((r) => ({ fallback: r.opt_tag.fillNull("a") })).sql();
   const compiledText = formatCompiledSummary(compiled);
-  assert.ok(compiledText.includes('_chdf_p0 (Enum8(17)) = "WatchEvent"'), compiledText);
+  assert.ok(compiledText.includes('_chdf_p0 (String) = "WatchEvent"'), compiledText);
+  assert.ok(compiledText.includes('_chdf_p1 (Enum8(5)) = "a"'), compiledText);
   assert.ok(compiledText.includes("Unbound: ev (Enum8(17))"), compiledText);
 });
 

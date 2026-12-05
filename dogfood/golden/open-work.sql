@@ -8,13 +8,11 @@
 --     .union(scan(chdf, pulls).filter(state.eq('open':Enum8('open' = 1, 'merged' = 2, 'closed' = 3))).select(created_at: created_at, title: title, number: number, ref: '#':String.str.concat(number.cast(String)), kind: 'pull':String))
 --     .sortBy(created_at.desc(), kind.asc(), number.asc())
 -- plan 37514662a94897471b33a53c7f1cdd06
-SELECT _chdf_2.`_chdf_u0` AS `kind`, _chdf_2.`_chdf_u1` AS `ref`, _chdf_2.`_chdf_u2` AS `number`, _chdf_2.`_chdf_u3` AS `title`, _chdf_2.`_chdf_u4` AS `created_at` FROM ((SELECT {_chdf_p1:String} AS `_chdf_u0`, concat({_chdf_p2:String}, toString(_chdf_0.`number`)) AS `_chdf_u1`, _chdf_0.`number` AS `_chdf_u2`, _chdf_0.`title` AS `_chdf_u3`, _chdf_0.`created_at` AS `_chdf_u4` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'closed' = 2)})) UNION ALL (SELECT {_chdf_p5:String} AS `_chdf_u0`, concat({_chdf_p4:String}, toString(_chdf_1.`number`)) AS `_chdf_u1`, _chdf_1.`number` AS `_chdf_u2`, _chdf_1.`title` AS `_chdf_u3`, _chdf_1.`created_at` AS `_chdf_u4` FROM `chdf`.`pulls` AS _chdf_1 WHERE (_chdf_1.`state` = {_chdf_p3:Enum8('open' = 1, 'merged' = 2, 'closed' = 3)}))) AS _chdf_2 ORDER BY _chdf_2.`_chdf_u4` DESC NULLS LAST, _chdf_2.`_chdf_u0` ASC NULLS LAST, _chdf_2.`_chdf_u2` ASC NULLS LAST
--- _chdf_p0 Enum8('open' = 1, 'closed' = 2) = "open"
+SELECT _chdf_2.`_chdf_u0` AS `kind`, _chdf_2.`_chdf_u1` AS `ref`, _chdf_2.`_chdf_u2` AS `number`, _chdf_2.`_chdf_u3` AS `title`, _chdf_2.`_chdf_u4` AS `created_at` FROM ((SELECT {_chdf_p1:String} AS `_chdf_u0`, concat({_chdf_p2:String}, toString(_chdf_0.`number`)) AS `_chdf_u1`, _chdf_0.`number` AS `_chdf_u2`, _chdf_0.`title` AS `_chdf_u3`, _chdf_0.`created_at` AS `_chdf_u4` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String})) UNION ALL (SELECT {_chdf_p3:String} AS `_chdf_u0`, concat({_chdf_p2:String}, toString(_chdf_1.`number`)) AS `_chdf_u1`, _chdf_1.`number` AS `_chdf_u2`, _chdf_1.`title` AS `_chdf_u3`, _chdf_1.`created_at` AS `_chdf_u4` FROM `chdf`.`pulls` AS _chdf_1 WHERE (_chdf_1.`state` = {_chdf_p0:String}))) AS _chdf_2 ORDER BY _chdf_2.`_chdf_u4` DESC NULLS LAST, _chdf_2.`_chdf_u0` ASC NULLS LAST, _chdf_2.`_chdf_u2` ASC NULLS LAST
+-- _chdf_p0 String = "open"
 -- _chdf_p1 String = "issue"
 -- _chdf_p2 String = "#"
--- _chdf_p3 Enum8('open' = 1, 'merged' = 2, 'closed' = 3) = "open"
--- _chdf_p4 String = "#"
--- _chdf_p5 String = "pull"
+-- _chdf_p3 String = "pull"
 -- on the fixture:
 --   kind	ref	number	title	created_at
 --   pull	#23	23	E2: codecs	2026-11-25 08:00:00

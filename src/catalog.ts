@@ -59,6 +59,7 @@ const DTYPES = nodes({
   ipv6: shape({}),
   nullable: shape({ inner: 5 }),
   lowCardinality: shape({ inner: 5 }),
+  simpleAggregateFunction: shape({ fn: fnName, inner: 5 }),
   array: shape({ item: 5 }),
   map: shape({ key: 5, value: 5 }),
   tuple: shape({ elements: many(shape({ dtype: 5 }, { name: text })) }),
@@ -147,6 +148,10 @@ export function specOf(d: ChDtype): TypeSpecImpl | undefined {
     case "enum": return enumOf(d.members, d.bits);
     case "nullable": return of("Nullable", d.inner);
     case "lowCardinality": return of("LowCardinality", d.inner);
+    case "simpleAggregateFunction": {
+      const inner = specOf(d.inner);
+      return inner ? Object.freeze({ ...inner, text: `SimpleAggregateFunction(${d.fn}, ${inner.text})` }) : undefined;
+    }
     case "array": return of("Array", d.item);
     case "map": return of("Map", d.key, d.value);
     case "tuple": case "opaque": return undefined;

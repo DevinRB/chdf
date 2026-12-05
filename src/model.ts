@@ -51,8 +51,7 @@ import {
   when,
   type Node,
 } from "./expr.ts";
-import { within } from "./formula.ts";
-import type { Fr } from "./frame.ts";
+import { call, type Fr } from "./frame.ts";
 import { MAX_DEPTH, typeOf } from "./load.ts";
 import type { SortKey } from "./plan.ts";
 import { catalogSemantics, framePinned, isFrame } from "./semantics.ts";
@@ -390,7 +389,7 @@ function evalDefRecord(
   what: string,
   expectedGrain: "agg" | "row",
 ): Map<string, Ex> {
-  const raw = typeof source === "function" ? within([frame.c], () => source(frame.c)) : source;
+  const raw = typeof source === "function" ? call(source, what, frame.c) : source;
   const out = new Map<string, Ex>();
   for (const [name, val] of plainEntries(raw, what)) {
     ident(name);

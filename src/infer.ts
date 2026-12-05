@@ -7,7 +7,7 @@ import type { ChDtype, ColumnInfo, InferredFact, Roles, TableInfo } from "../spe
 
 function bareDtype(d: ChDtype): ChDtype {
   let at = d;
-  while (at.kind === "nullable" || at.kind === "lowCardinality") at = at.inner;
+  while (at.kind === "nullable" || at.kind === "lowCardinality" || at.kind === "simpleAggregateFunction") at = at.inner;
   return at;
 }
 
@@ -90,8 +90,9 @@ export function inferRoles(
   const known = new Set(byName.keys());
 
   // 1. Dimensions by type: Enum, Bool, LowCardinality (§4.3, §8.5).
+  const isLowCard = (d: ChDtype): boolean => d.kind === "lowCardinality" || (d.kind === "simpleAggregateFunction" && isLowCard(d.inner));
   const dimensions = columns
-    .filter((c) => c.dtype.kind === "lowCardinality" || /^(enum|bool)$/.test(bareDtype(c.dtype).kind))
+    .filter((c) => isLowCard(c.dtype) || /^(enum|bool)$/.test(bareDtype(c.dtype).kind))
     .map((c) => [c.name, {}] as const);
 
   // 2. eventTime: unique temporal column referenced in sortingKey, else unique one in partitionKey.

@@ -156,6 +156,10 @@ function specOfDtype(d: ChDtype): TypeSpecImpl | undefined {
     case "enum": return enumOf(d.members, d.bits);
     case "nullable": return of("Nullable", d.inner);
     case "lowCardinality": return of("LowCardinality", d.inner);
+    case "simpleAggregateFunction": {
+      const inner = specOfDtype(d.inner);
+      return inner ? Object.freeze({ ...inner, text: `SimpleAggregateFunction(${d.fn}, ${inner.text})` }) : undefined;
+    }
     case "array": return of("Array", d.item);
     case "map": return of("Map", d.key, d.value);
     case "tuple": case "opaque": return undefined;
@@ -181,9 +185,9 @@ function makeNullableCol(name: string, base: ChDtype, typeText: string): ResultC
 function stripWrappers(text: string): string {
   let cur = text.trim();
   for (;;) {
-    const m = /^(?:Nullable|LowCardinality)\((.*)\)$/s.exec(cur);
+    const m = /^(?:(?:Nullable|LowCardinality)\((.*)\)|SimpleAggregateFunction\(\s*[A-Za-z_][A-Za-z0-9_]*\s*,\s*(.*)\))$/s.exec(cur);
     if (!m) return cur;
-    cur = m[1]!;
+    cur = (m[1] ?? m[2]!).trim();
   }
 }
 
@@ -774,6 +778,7 @@ function dtypeToText(d: ChDtype): string {
     case "ipv6": return "IPv6";
     case "nullable": return `Nullable(${dtypeToText(d.inner)})`;
     case "lowCardinality": return `LowCardinality(${dtypeToText(d.inner)})`;
+    case "simpleAggregateFunction": return `SimpleAggregateFunction(${d.fn}, ${dtypeToText(d.inner)})`;
     case "opaque": return d.text;
     default: return "String";
   }

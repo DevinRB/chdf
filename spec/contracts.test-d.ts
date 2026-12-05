@@ -50,6 +50,7 @@ import {
   type AnyTable,
   type CatalogSnapshot,
   type CausalCertificate,
+  type ChDtype,
   type ColType,
   type CompiledQuery,
   type CountCol,
@@ -1426,7 +1427,21 @@ t.Enum({ a: "1" });
 // @ts-expect-error uniqueKeys must be a boolean
 keyedTbl.withRoles({ uniqueKeys: "yes" });
 
-const m2Ergonomics = [m2Now, m2Rounded, m2RoundedAgg, m2Concat, m2Diff, keyedTbl];
+// M3 ergonomics (decision 0110): parameterized str.* matchers (#155) and SimpleAggregateFunction ChDtype (#131).
+const m3StrParams = orders.filter((r) => [
+  r.symbol.str.contains(param("q")),
+  r.symbol.str.startsWith(param.optional("pre")),
+  r.symbol.str.endsWith(param("suf")),
+  r.symbol.str.like(param.optional("pat")),
+]);
+assert<Equal<typeof m3StrParams, typeof orders>>();
+// @ts-expect-error numeric literal rejected by str.contains
+orders.filter((r) => r.symbol.str.contains(123));
+// @ts-expect-error column expression rejected by str.like
+orders.filter((r) => r.symbol.str.like(r.symbol));
+const m3SafDtype: ChDtype = { kind: "simpleAggregateFunction", fn: "sum", inner: { kind: "int", bits: 64, signed: false } };
+
+const m2Ergonomics = [m2Now, m2Rounded, m2RoundedAgg, m2Concat, m2Diff, keyedTbl, m3StrParams, m3SafDtype];
 
 export {
   forged,

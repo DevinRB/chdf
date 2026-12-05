@@ -214,10 +214,10 @@ const checkDetached = (state: DetachState): void => {
   if (state.detached) fail("E-DETACHED", "This table has been detached and its buffers transferred.");
 };
 
-/** Unwrap Nullable and LowCardinality to find the semantic scalar dtype. */
+/** Unwrap Nullable, LowCardinality, and SimpleAggregateFunction to find the semantic scalar dtype. */
 export function unwrapDtype(d: ChDtype): ChDtype {
   let cur = d;
-  while (cur.kind === "nullable" || cur.kind === "lowCardinality") cur = cur.inner;
+  while (cur.kind === "nullable" || cur.kind === "lowCardinality" || cur.kind === "simpleAggregateFunction") cur = cur.inner;
   return cur;
 }
 
@@ -456,13 +456,37 @@ export class TableImpl {
 
 strict(TableImpl.prototype, { col: 1, rows: 0, toArrow: 0, detach: 0, toString: 0 });
 
-/** Strip `LowCardinality(...)` recursively so schema drift ignores encoding wrappers (§6.2). */
+/** Strip `LowCardinality(...)` and `SimpleAggregateFunction(f, ...)` recursively so schema drift ignores storage wrappers (§6.2, decision 0110). */
 export function stripLowCardinality(typeText: string): string {
-  let prev = typeText;
+  const re = /\b(?:LowCardinality\(|SimpleAggregateFunction\(\s*[A-Za-z_][A-Za-z0-9_]*\s*,\s*)/g;
+  let cur = typeText;
   for (;;) {
-    const next = prev.replace(/\bLowCardinality\(([^()]+|\([^()]*\))\)/g, "$1");
-    if (next === prev) return next;
-    prev = next;
+    re.lastIndex = 0;
+    const m = re.exec(cur);
+    if (!m) return cur;
+    const start = m.index;
+    const innerStart = start + m[0].length;
+    let depth = 1;
+    let quoted = false;
+    let end = -1;
+    for (let i = innerStart; i < cur.length; i++) {
+      const ch = cur[i]!;
+      if (quoted) {
+        if (ch === "\\") i++;
+        else if (ch === "'") quoted = false;
+      } else if (ch === "'") {
+        quoted = true;
+      } else if (ch === "(") {
+        depth++;
+      } else if (ch === ")") {
+        if (--depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    if (end < 0) return cur;
+    cur = cur.slice(0, start) + cur.slice(innerStart, end) + cur.slice(end + 1);
   }
 }
 

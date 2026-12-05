@@ -64,7 +64,7 @@ SELECT _chdf_0.`symbol` AS `symbol`,
        ifNull(sum(_chdf_0.`qty`), 0) AS `volume`,
        (toFloat64(ifNull(sum((_chdf_0.`price` * _chdf_0.`qty`)), 0)) / toFloat64(ifNull(sum(_chdf_0.`qty`), 0))) AS `vwap`
 FROM `market`.`trades` AS _chdf_0
-WHERE (_chdf_0.`side` = {_chdf_p0:Enum8('BUY' = 1, 'SELL' = 2)})
+WHERE (_chdf_0.`side` = {_chdf_p0:String})
   AND ((_chdf_0.`ts` >= {from:DateTime64(3, 'UTC')}) AND (_chdf_0.`ts` < {to:DateTime64(3, 'UTC')}))
 GROUP BY _chdf_0.`symbol`
 ```

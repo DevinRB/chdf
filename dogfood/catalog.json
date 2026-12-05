@@ -1,8 +1,8 @@
 {
   "snapshotVersion": "0.5",
   "serverVersion": "26.11.1.1",
-  "pulledAt": "2026-12-04T15:37:40Z",
-  "catalogVersion": "9ed8cea9b1357afc63e32701e8593048",
+  "pulledAt": "2026-12-05T00:15:22Z",
+  "catalogVersion": "97100cbe8fc9b4384352e7b0643ea512",
   "tables": [
     {
       "database": "chdf",
@@ -430,6 +430,69 @@
         }
       ],
       "relations": [{"name":"issue","to":{"table":"issues"},"on":[["closes","number"]],"expect":"m:1"}]
+    },
+    {
+      "database": "chdf",
+      "table": "run_daily",
+      "engine": "AggregatingMergeTree",
+      "sortingKey": ["workflow","day"],
+      "primaryKey": ["workflow","day"],
+      "columns": [
+        {
+          "name": "day",
+          "position": 1,
+          "typeText": "DateTime('UTC')",
+          "dtype": {"kind":"datetime","timezone":"UTC"},
+          "comment": "Start of UTC day.",
+          "keys": {"sorting":true,"primary":true,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "workflow",
+          "position": 2,
+          "typeText": "LowCardinality(String)",
+          "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
+          "keys": {"sorting":true,"primary":true,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "runs",
+          "position": 3,
+          "typeText": "SimpleAggregateFunction(sum, UInt64)",
+          "dtype": {"kind":"simpleAggregateFunction","fn":"sum","inner":{"kind":"int","bits":64,"signed":false}},
+          "comment": "Completed workflow runs on this day.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "total_duration_s",
+          "position": 4,
+          "typeText": "SimpleAggregateFunction(sum, UInt64)",
+          "dtype": {"kind":"simpleAggregateFunction","fn":"sum","inner":{"kind":"int","bits":64,"signed":false}},
+          "comment": "Cumulative run duration in seconds.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "slowest_s",
+          "position": 5,
+          "typeText": "SimpleAggregateFunction(max, UInt32)",
+          "dtype": {"kind":"simpleAggregateFunction","fn":"max","inner":{"kind":"int","bits":32,"signed":false}},
+          "comment": "Longest single run on this day in seconds.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        }
+      ],
+      "constraints": [],
+      "roles": {
+        "inferred": {
+          "entityKeys": ["workflow"],
+          "eventTime": "day",
+          "measures": [["runs",{"kind":"additive"}],["total_duration_s",{"kind":"additive"}]],
+          "dimensions": [["workflow",{}]]
+        },
+        "annotated": {}
+      }
     },
     {
       "database": "chdf",

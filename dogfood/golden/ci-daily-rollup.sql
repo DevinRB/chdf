@@ -1,0 +1,15 @@
+-- ci-daily-rollup: Across the daily CI rollup table, how many runs and total seconds has each workflow logged, and what was its slowest run?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, run_daily)
+--     .groupBy(workflow: workflow).agg(runs: runs.sum(), total_s: total_duration_s.sum(), mean_s: total_duration_s.sum().div(runs.sum()).round(decimals: 2), slowest_s: slowest_s.max())
+--     .sortBy(workflow.asc())
+-- plan 9ad87ac1aa5f55f1d40ac4c7baf53d34
+SELECT _chdf_0.`workflow` AS `workflow`, ifNull(sum(_chdf_0.`runs`), 0) AS `runs`, ifNull(sum(_chdf_0.`total_duration_s`), 0) AS `total_s`, roundBankers((toFloat64(ifNull(sum(_chdf_0.`total_duration_s`), 0)) / toFloat64(ifNull(sum(_chdf_0.`runs`), 0))), {_chdf_p0:Int8}) AS `mean_s`, maxOrNull(_chdf_0.`slowest_s`) AS `slowest_s` FROM `chdf`.`run_daily` AS _chdf_0 GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
+-- _chdf_p0 Int8 = "2"
+-- on the fixture:
+--   workflow	runs	total_s	mean_s	slowest_s
+--   ci	6	331	55.17	70
+--   dependabot-updates	2	108	54	55
+--   dogfood	2	64	32	34

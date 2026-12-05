@@ -388,10 +388,10 @@ test("S27 [fixture]: NaN literals and bound values in comparisons or lists fail 
   assert.deepEqual(wireParams(kept as never), { _chdf_p0: "5", _chdf_p1: "NaN", w: "NaN" });
   // Only floats can be NaN; the string "NaN" is valid for String, Enum, and FixedString columns.
   const text = frame.filter((row: Row) => [row.symbol.eq("NaN"), row.symbol.isIn(["NaN", "A"]), row.venue.ne(p("v")), row.symbol.isIn(p("these"))]).bind({ v: "NaN", these: ["NaN"] }).sql();
-  assert.deepEqual((text.params as { type: string; value: unknown }[]).map((one) => [one.type, one.value]), [["String", "NaN"], ["String", "NaN"], ["String", "A"], ["String", "NaN"], ["Array(String)", ["NaN"]]]);
+  assert.deepEqual((text.params as { type: string; value: unknown }[]).map((one) => [one.type, one.value]), [["String", "NaN"], ["String", "A"], ["String", "NaN"], ["Array(String)", ["NaN"]]]);
   const labelled = tableRef("x", "labelled", { e: t.Enum("NaN", "x"), f: t.FixedString(3) }) as unknown as Row;
   const labels = labelled.filter((row: Row) => [row.e.eq("NaN"), row.e.isIn(["NaN"]), row.f.eq("NaN")]).sql();
-  assert.deepEqual((labels.params as { type: string; value: unknown }[]).map((one) => [one.type, one.value]), [["Enum8('NaN' = 1, 'x' = 2)", "NaN"], ["Enum8('NaN' = 1, 'x' = 2)", "NaN"], ["FixedString(3)", "NaN"]]);
+  assert.deepEqual((labels.params as { type: string; value: unknown }[]).map((one) => [one.type, one.value]), [["String", "NaN"], ["FixedString(3)", "NaN"]]);
 });
 
 test("S27 [fixture]: Decimal-vs-Float and Date-vs-DateTime comparisons fail with E-TYPE suggesting a cast, while other incompatible pairs cite no rule", () => {
@@ -419,9 +419,9 @@ test("S27 [fixture]: isIn expands float zeros to both +0 and -0 and guards nulla
   assert.equal(
     / WHERE (.*)$/.exec(written.sql)?.[1],
     "(_chdf_0.`d` IN ({_chdf_p0:Float64}, {_chdf_p1:Float64}, {_chdf_p2:Float64})) AND ((_chdf_0.`s` IN ({_chdf_p3:Float32}, {_chdf_p4:Float32}, {_chdf_p5:Float32})) OR (isNull(_chdf_0.`s`) AND NULL))" +
-      " AND (_chdf_0.`d` IN ({_chdf_p6:Float64}, {_chdf_p7:Float64})) AND (_chdf_0.`n` IN ({_chdf_p8:UInt8}))",
+      " AND (_chdf_0.`d` IN ({_chdf_p1:Float64}, {_chdf_p2:Float64})) AND (_chdf_0.`n` IN ({_chdf_p6:UInt8}))",
   );
-  assert.deepEqual(written.params.map((one) => one.value), ["1", "0", "-0", "-0", "0", "2", "0", "-0", "0"]);
+  assert.deepEqual(written.params.map((one) => one.value), ["1", "0", "-0", "-0", "0", "2", "0"]);
   // Plan IR keeps the original literal list; signed-zero expansion happens in the SQL printer so planHash stays stable.
   assert.deepEqual(((floats.filter((row) => row.d.isIn([1, 0])).toIR().root as unknown as { predicates: { values: unknown[] }[] }).predicates[0]!.values).length, 2);
   // Bound arrays expand signed zeros in params and guard nullable columns with notEmpty().

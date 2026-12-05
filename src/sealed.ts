@@ -324,7 +324,7 @@ function canonicalScalar(value: unknown, dtype: ChDtype, typeStr: string, what: 
     return null;
   }
   let d = dtype;
-  while (d.kind === "nullable" || d.kind === "lowCardinality") d = d.inner;
+  while (d.kind === "nullable" || d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") d = d.inner;
 
   switch (d.kind) {
     case "enum": {

@@ -168,6 +168,9 @@ export class Placeholder {
     this.required = required;
     Object.freeze(this);
   }
+  toString(): string {
+    return `${this.required ? "param" : "param.optional"}(${JSON.stringify(this.name)})`;
+  }
 }
 
 /** The run-time type of a typed parameter or a literal node, which the node's type text alone does not carry. */
@@ -916,7 +919,26 @@ export class Ex {
   /** UTF-8 aware (S19): by character. */
   get str(): Readonly<Record<string, (...args: never[]) => Ex>> {
     const of = (name: Builtin, rt: RType, ...args: readonly Node[]): Ex => this.#builtin(name, "string", "a string", rt, args);
-    const text = (name: Builtin, value: unknown): Ex => of(name, BOOL, argument(name, 1, value));
+    const text = (name: Builtin, value: unknown): Ex => {
+      if (value instanceof Placeholder) {
+        const node: Node = freeze({ kind: "param", name: value.name, type: "String", ...(value.required ? {} : { optional: true as const }) });
+        nodeType.set(node, t.String.rt);
+        return of(name, BOOL, node);
+      }
+      if (value instanceof Ex) {
+        if (value.node.kind === "param") {
+          if (value.rt.text === "String" && !value.rt.nullable) return of(name, BOOL, value.node);
+          const got = value.rt.nullable ? `Nullable(${value.rt.text})` : value.rt.text || value.rt.kind;
+          return fail("E-TYPE", `${name} expects a string or String parameter, not param(${JSON.stringify(value.node.name)}, ${got}).`, {
+            suggestion: `Pass a string literal or an untyped param(${JSON.stringify(value.node.name)}) (S25).`,
+          });
+        }
+        return fail("E-TYPE", `${name} requires a string literal or String parameter here, not an expression.`, {
+          suggestion: "Pass a plain JavaScript string, param(name), or param.optional(name) (spec §5.1).",
+        });
+      }
+      return of(name, BOOL, argument(name, 1, value));
+    };
     return freeze({
       len: takes("str.len", 0, () => of("str.len", UINT64)),
       lower: takes("str.lower", 0, () => of("str.lower", t.String.rt)),
@@ -1608,12 +1630,12 @@ function makeParam(required: boolean) {
 }
 
 /**
- * `str.startsWith` or `str.contains` with an expression for its needle, as `search` writes it (spec §4.4, §5.1): a literal, a
- * parameter of `String`, or the lower case of either. A builder writes a literal there, from a JavaScript value.
+ * `str.startsWith`, `str.contains`, `str.endsWith`, or `str.like` with an expression for its needle (spec §4.4, §5.1, decision 0110):
+ * a literal, a parameter of `String`, or the lower case of either.
  */
-export function stringTest(name: "str.startsWith" | "str.contains", hay: Ex, needle: Ex): Ex {
+export function stringTest(name: "str.startsWith" | "str.contains" | "str.endsWith" | "str.like", hay: Ex, needle: Ex): Ex {
   if (hay.grain !== "row") fail("E-COMBO", `${name} applies to a row expression.`);
-  if (hay.rt.kind !== "string") fail("E-TYPE", `${name} needs a string, not ${hay.rt.text || hay.rt.kind}.`);
+  if (hay.rt.kind !== "string" && hay.rt.kind !== "any") fail("E-TYPE", `${name} needs a string, not ${hay.rt.text || hay.rt.kind}.`);
   if (needle.rt.kind !== "string") fail("E-TYPE", `Search argument for ${name}() must be a String, not ${needle.rt.text || needle.rt.kind}.`);
   return new Ex(freeze({ kind: "builtin", name, args: freeze([hay.node, needle.node]), options: freeze({}) }), "row", nullable(BOOL, hay.rt.nullable), false);
 }

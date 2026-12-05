@@ -36,12 +36,12 @@ test("golden: filter, group, reduce", () => {
     q.sql,
     "SELECT _chdf_0.`symbol` AS `symbol`, count() AS `n`, ifNull(sum(_chdf_0.`qty`), 0) AS `volume`, avgOrNull(_chdf_0.`price`) AS `mean_px` " +
       "FROM `market`.`trades` AS _chdf_0 " +
-      "WHERE (_chdf_0.`symbol` = {_chdf_p0:String}) AND (_chdf_0.`side` = {_chdf_p1:Enum8('BUY' = 1, 'SELL' = 2)}) " +
+      "WHERE (_chdf_0.`symbol` = {_chdf_p0:String}) AND (_chdf_0.`side` = {_chdf_p1:String}) " +
       "GROUP BY _chdf_0.`symbol`",
   );
   assert.deepEqual(q.params, [
     { name: "_chdf_p0", type: "String", value: "SPY" },
-    { name: "_chdf_p1", type: "Enum8('BUY' = 1, 'SELL' = 2)", value: "BUY" },
+    { name: "_chdf_p1", type: "String", value: "BUY" },
   ]);
 });
 
@@ -142,10 +142,10 @@ test("S15 [fixture]: timestamps normalize to exact ticks and bind as UTC text in
   const beside = zoned.filter((r) => [r.plain.ge(at), r.tokyo.lt(at), r.fine.eq(at), r.ny.isIn([at]), r.day.eq("2026-10-05"), r.tokyo.ge(param("from")), r.fine.isIn(param("these")), r.ny.le(param.optional("to"))]).sql();
   assert.equal(
     / WHERE (.*)$/.exec(beside.sql)?.[1],
-    "(_chdf_0.`plain` >= {_chdf_p0:DateTime('UTC')}) AND (_chdf_0.`tokyo` < {_chdf_p1:DateTime('UTC')}) AND (_chdf_0.`fine` = {_chdf_p2:DateTime64(3, 'UTC')}) AND ((_chdf_0.`ny` IN ({_chdf_p3:DateTime64(6, 'UTC')})) OR (isNull(_chdf_0.`ny`) AND NULL)) AND (_chdf_0.`day` = {_chdf_p4:Date})" +
+    "(_chdf_0.`plain` >= {_chdf_p0:DateTime('UTC')}) AND (_chdf_0.`tokyo` < {_chdf_p0:DateTime('UTC')}) AND (_chdf_0.`fine` = {_chdf_p1:DateTime64(3, 'UTC')}) AND ((_chdf_0.`ny` IN ({_chdf_p2:DateTime64(6, 'UTC')})) OR (isNull(_chdf_0.`ny`) AND NULL)) AND (_chdf_0.`day` = {_chdf_p3:Date})" +
       " AND (_chdf_0.`tokyo` >= {from:DateTime('UTC')}) AND (_chdf_0.`fine` IN {these:Array(DateTime64(3, 'UTC'))}) AND ({_chdf_set_to:UInt8} = 0 OR (_chdf_0.`ny` <= {to:DateTime64(6, 'UTC')}))",
   );
-  assert.deepEqual(beside.params.map((p) => p.type), ["DateTime('UTC')", "DateTime('UTC')", "DateTime64(3, 'UTC')", "DateTime64(6, 'UTC')", "Date"]);
+  assert.deepEqual(beside.params.map((p) => p.type), ["DateTime('UTC')", "DateTime64(3, 'UTC')", "DateTime64(6, 'UTC')", "Date"]);
   assert.deepEqual(beside.unbound.map((p) => [p.name, p.type]), [["from", "DateTime('UTC')"], ["these", "Array(DateTime64(3, 'UTC'))"], ["to", "DateTime64(6, 'UTC')"]]);
   // Every instant in a type is retyped, at any depth, and nothing else is: a label in quotes is not looked into, the name of a tuple's field is not a type,
   // a type that only begins like one is another type, and a spelling the server does not write is left as it stands.
@@ -341,7 +341,7 @@ const staged = {
   ],
   "a grouping after a filter and a projection reduces the expression the projection made": [
     fromSource(`scan(market, trades).filter(side.eq('BUY':Enum8('BUY' = 1, 'SELL' = 2))).assign(notional: price.mul(qty)).groupBy(symbol: symbol).agg(total: notional.sum())`),
-    "SELECT _chdf_0.`symbol` AS `symbol`, ifNull(sum((_chdf_0.`price` * _chdf_0.`qty`)), 0) AS `total` FROM `market`.`trades` AS _chdf_0 WHERE (_chdf_0.`side` = {_chdf_p0:Enum8('BUY' = 1, 'SELL' = 2)}) GROUP BY _chdf_0.`symbol`",
+    "SELECT _chdf_0.`symbol` AS `symbol`, ifNull(sum((_chdf_0.`price` * _chdf_0.`qty`)), 0) AS `total` FROM `market`.`trades` AS _chdf_0 WHERE (_chdf_0.`side` = {_chdf_p0:String}) GROUP BY _chdf_0.`symbol`",
   ],
   "a sort and a limit after distinct join it, the sort over the float key as distinct wrote it (S5)": [
     fromSource(`scan(market, trades).select(symbol: symbol, price: price).distinct().sortBy(price.asc()).limit(2)`),
@@ -619,9 +619,9 @@ test("golden: non-nullable isNull/notNull wrap in toNullable and empty isIn() lo
   assert.equal(nullable.select((r) => ({ x: r.arr.isNull() })).sql().sql, "SELECT toBool((_chdf_0.`arr` IS NULL)) AS `x` FROM `market`.`n` AS _chdf_0");
   // The empty list: a parameter typed as a bound list beside the argument, sent as the empty list; where the argument can be NULL, also asked whether it is NULL or the list is not empty (S27).
   const empty = nullable.select((r) => ({ v: r.a.isIn([]), w: r.b.isIn([]) })).sql();
-  assert.equal(empty.sql, "SELECT toBool((_chdf_0.`a` IN {_chdf_p0:Array(Int8)})) AS `v`, toBool((((_chdf_0.`b` IN {_chdf_p1:Array(Int8)}) OR (isNull(_chdf_0.`b`) AND NULL)) AND materialize(notEmpty({_chdf_p1:Array(Int8)})))) AS `w` FROM `market`.`n` AS _chdf_0");
-  assert.deepEqual(empty.params, [{ name: "_chdf_p0", type: "Array(Int8)", value: [] }, { name: "_chdf_p1", type: "Array(Int8)", value: [] }]);
-  assert.deepEqual(wireParams(empty), { _chdf_p0: "[]", _chdf_p1: "[]" });
+  assert.equal(empty.sql, "SELECT toBool((_chdf_0.`a` IN {_chdf_p0:Array(Int8)})) AS `v`, toBool((((_chdf_0.`b` IN {_chdf_p0:Array(Int8)}) OR (isNull(_chdf_0.`b`) AND NULL)) AND materialize(notEmpty({_chdf_p0:Array(Int8)})))) AS `w` FROM `market`.`n` AS _chdf_0");
+  assert.deepEqual(empty.params, [{ name: "_chdf_p0", type: "Array(Int8)", value: [] }]);
+  assert.deepEqual(wireParams(empty), { _chdf_p0: "[]" });
   // Written or bound, one shape.
   const bound = nullable.select((r) => ({ v: r.a.isIn(param("l")) })).bind({ l: [] }).sql();
   assert.equal(bound.sql.replace("{l:", "{_chdf_p0:"), nullable.select((r) => ({ v: r.a.isIn([]) })).sql().sql);
@@ -1106,4 +1106,60 @@ test("L8, L10, L15, S15, S25, S27 [fixture]: now(), dt.diff(), round(), and str.
   assert.equal(code(() => (events as any).select((r: any) => ({ bad: r.d.dt.diff(r.ts, "d") }))), "E-TYPE");
   assert.equal(code(() => (events as any).select((r: any) => ({ bad: r.ts.dt.diff(now(), "y") }))), "E-TYPE");
 });
+
+test("L8, L15 [fixture]: Enum comparisons emit String parameters, non-comparison Enum contexts keep Enum types, and equal literals share one deterministic slot (#56, decision 0110)", () => {
+  const statusType = t.Enum("ready", "doing", "blocked", "done");
+  const tasks = tableRef("app", "tasks", {
+    id: t.UInt32,
+    status: statusType,
+    opt: t.Nullable(statusType),
+    tags: t.Array(statusType),
+    x: t.Float64,
+  });
+
+  // 1. Multiple Enum comparisons emit String parameters and deduplicate repeated values deterministically (L15).
+  const counts = tasks.agg((r) => ({
+    done1: count().where(r.status.is.done),
+    doing: count().where(r.status.is.doing),
+    done2: count().where(r.status.eq("done")),
+    notDone: count().where(r.status.ne("done")),
+    active: count().where(r.status.isIn(["ready", "doing"])),
+    empty: count().where(r.status.isIn([])),
+  }));
+  const c1 = counts.sql();
+  const c2 = counts.sql();
+  assert.equal(c1.sql, c2.sql, "L15 deterministic SQL");
+  assert.deepEqual(c1.params, c2.params, "L15 deterministic params");
+  assert.doesNotMatch(c1.sql, /Enum8\(/, "Enum comparisons and IN lists should not repeat Enum8(...)");
+  assert.deepEqual(c1.params, [
+    { name: "_chdf_p0", type: "String", value: "done" },
+    { name: "_chdf_p1", type: "String", value: "doing" },
+    { name: "_chdf_p2", type: "String", value: "ready" },
+    { name: "_chdf_p3", type: "Array(String)", value: [] },
+  ]);
+
+  // 2. Projections, fillNull, when, arr.contains, and user param() preserve the typed Enum parameter so result types never widen to String.
+  const typed = tasks.filter((r) => [r.status.eq(param("s")), r.tags.arr.contains("done")]).select((r) => ({
+    filled: r.opt.fillNull("ready"),
+    litEnum: lit("doing", statusType),
+  })).sql();
+  assert.equal(typed.unbound[0]?.type, "Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4)");
+  assert.deepEqual(
+    typed.params.map((p) => [p.type, p.value]),
+    [
+      ["Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4)", "done"],
+      ["Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4)", "ready"],
+      ["Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4)", "doing"],
+    ],
+  );
+
+  // 3. Stage-fusion rollback (#naming) unwinds #litSlots cleanly without leaking stale parameter slots.
+  const rolled = tasks
+    .select((r) => ({ id: r.id, x: r.x.add(10) }))
+    .assign((r) => ({ x: lit(5, t.Float64), y: r.x.add(5) }))
+    .sql();
+  assert.ok(rolled.params.every((p) => rolled.sql.includes(`{${p.name}:`)), "no orphaned parameters after #naming rollback");
+  assert.equal(rolled.params.filter((p) => p.type === "Float64" && p.value === "5").length, 1, "equal Float64 literals share one slot even after rollback");
+});
+
 

@@ -120,7 +120,7 @@ test("R1, L12, §8.5 [fixture]: frame.info() lists inferred facts with sources a
           { name: "ts", position: 2, typeText: "DateTime('UTC')", dtype: { kind: "datetime" as const, timezone: "UTC" }, keys: { sorting: true, primary: true, partition: false, sampling: false }, domain: {} },
           { name: "ts_alt", position: 3, typeText: "DateTime('UTC')", dtype: { kind: "datetime" as const, timezone: "UTC" }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: {} },
           { name: "bytes", position: 4, typeText: "UInt64", dtype: { kind: "int" as const, bits: 64 as const, signed: false }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: {} },
-          { name: "extra", position: 5, typeText: "SimpleAggregateFunction(sum, UInt64)", dtype: { kind: "opaque" as const, text: "SimpleAggregateFunction(sum, UInt64)" }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: {} },
+          { name: "extra", position: 5, typeText: "SimpleAggregateFunction(sum, UInt64)", dtype: { kind: "simpleAggregateFunction" as const, fn: "sum", inner: { kind: "int" as const, bits: 64 as const, signed: false } }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: {} },
         ],
         constraints: [],
         roles: {

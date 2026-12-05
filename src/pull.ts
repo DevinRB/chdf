@@ -599,6 +599,12 @@ function typeFrom(list: readonly Token[]): ChDtype | null {
   switch (name) {
     case "Nullable": return a && args.length === 1 ? { kind: "nullable", inner: a } : null;
     case "LowCardinality": return a && args.length === 1 ? { kind: "lowCardinality", inner: a } : null;
+    case "SimpleAggregateFunction": {
+      if (args.length !== 2) return null;
+      const fnPart = args[0]!;
+      const fn = fnPart.length === 1 && fnPart[0]!.kind === "word" ? fnPart[0]!.text : null;
+      return fn && b ? { kind: "simpleAggregateFunction", fn, inner: b } : null;
+    }
     case "Array": return a && args.length === 1 ? { kind: "array", item: a } : null;
     case "Map": return a && b && args.length === 2 ? { kind: "map", key: a, value: b } : null;
     case "FixedString": {
@@ -654,6 +660,7 @@ function printed(d: ChDtype): string {
   const wrap: Readonly<Record<string, string>> = { nullable: "Nullable", lowCardinality: "LowCardinality", array: "Array" };
   switch (d.kind) {
     case "nullable": case "lowCardinality": return `${wrap[d.kind]}(${printed(d.inner)})`;
+    case "simpleAggregateFunction": return `SimpleAggregateFunction(${d.fn}, ${printed(d.inner)})`;
     case "array": return `Array(${printed(d.item)})`;
     case "map": return `Map(${printed(d.key)}, ${printed(d.value)})`;
     case "tuple": return `Tuple(${d.elements.map((element) => `${element.name === undefined ? "" : `${quoteName(element.name)} `}${printed(element.dtype)}`).join(", ")})`;
@@ -677,9 +684,9 @@ export function dtypeOf(typeText: string): ChDtype {
   return { kind: "opaque", text: typeText };
 }
 
-/** The type under `Nullable` and `LowCardinality`: what the values are. */
+/** The type under `Nullable`, `LowCardinality`, and `SimpleAggregateFunction`: what the values are. */
 function bare(d: ChDtype): ChDtype {
-  return d.kind === "nullable" || d.kind === "lowCardinality" ? bare(d.inner) : d;
+  return d.kind === "nullable" || d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction" ? bare(d.inner) : d;
 }
 
 // ---- domains (spec §4.2) -----------------------------------------------------------------
@@ -967,16 +974,18 @@ function staticType(dtype: ChDtype, domain: Domain | undefined, used: Set<string
       case "enum": return name(`TEnum<${union(d.members.map(([label]) => label))}>`);
       case "uuid": return name("TUuid");
       case "ipv4": case "ipv6": return name("TIp");
-      case "lowCardinality": return of(d.inner);
+      case "lowCardinality": case "simpleAggregateFunction": return of(d.inner);
       // The server has no Nullable inside a type's own Nullable, so what is under one is a type.
       case "nullable": return of(d.inner);
-      case "array": return name(`TArray<${of(d.item)}, ${d.item.kind === "nullable" || (d.item.kind === "lowCardinality" && d.item.inner.kind === "nullable")}>`);
+      case "array": return name(`TArray<${of(d.item)}, ${isNullable(d.item)}>`);
       case "map": return name(`TMap<${of(d.key)}, ${of(d.value)}>`);
       default: return name("TOpaque");
     }
   };
+  const isNullable = (d: ChDtype): boolean =>
+    d.kind === "nullable" || ((d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") && isNullable(d.inner));
   used.add("ColType");
-  return `ColType<${of(dtype)}, ${dtype.kind === "nullable" || (dtype.kind === "lowCardinality" && dtype.inner.kind === "nullable")}>`;
+  return `ColType<${of(dtype)}, ${isNullable(dtype)}>`;
 }
 
 const property = (name: string): string => (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) ? name : JSON.stringify(name));

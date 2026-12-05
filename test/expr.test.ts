@@ -188,7 +188,7 @@ test("L8 [fixture]: formulas parameterize all literals and interpolations and ba
   const hostile = "x'; DROP TABLE market.trades; --";
   const compiled = trades.filter(() => expr`symbol = 'x''; DROP TABLE market.trades; --' or symbol = ${hostile} or "it's" > 1`).sql();
   assert.ok(!compiled.sql.includes("DROP"), compiled.sql);
-  assert.deepEqual(compiled.params.map((p: { value: unknown }) => p.value), [hostile, hostile, "1"]);
+  assert.deepEqual(compiled.params.map((p: { value: unknown }) => p.value), [hostile, "1"]);
   assert.match(compiled.sql, /`it's`/);
   // Direct where`...` without callback obeys L8 identically.
   const direct = trades.filter(where`symbol = 'x''; DROP TABLE market.trades; --' or symbol = ${hostile} or "it's" > 1`).sql();

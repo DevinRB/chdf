@@ -19,7 +19,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { catalog } from "../src/index.ts";
-import { STATEMENTS, constraintsOf, dictionaryOf, shownConstraints, snapshotOf, type Pulled, type Row } from "../src/pull.ts";
+import { STATEMENTS, constraintsOf, dictionaryOf, shownConstraints, snapshotOf, typesOf, type Pulled, type Row } from "../src/pull.ts";
 
 const column = (name: string, ordinal: number, type: string, key: boolean): Row => ({
   database: "r8", table: "accounts", name, ordinal: String(ordinal), type, comment: "", default_kind: "", sorting: key ? "1" : "0", primary: key ? "1" : "0", partition: "0", sampling: "0", compressed: "0",
@@ -431,13 +431,45 @@ test("R1, §8.5 [fixture]: model inference derives eventTime, entityKeys and add
     ["bucket", "DateTime('UTC')", true],
     ["total_bytes", "SimpleAggregateFunction(sum, UInt64)"],
     ["max_ms", "SimpleAggregateFunction(max, Float64)"],
+    ["last_note", "SimpleAggregateFunction(anyLast, Nullable(String))"],
+    ["last_tag", "SimpleAggregateFunction(anyLast, LowCardinality(String))"],
     ["u", "AggregateFunction(uniq, UInt64)"],
   ]);
   assert.deepEqual(t9.roles.inferred, {
     entityKeys: ["service"],
     eventTime: "bucket",
     measures: [["total_bytes", { kind: "additive" }]],
-    dimensions: [["service", {}]],
+    dimensions: [["service", {}], ["last_tag", {}]],
   });
+  // #131 (decision 0110): SimpleAggregateFunction(f, T) models as simpleAggregateFunction wrapper preserving typeText; AggregateFunction stays opaque.
+  assert.deepEqual(t9.columns.find((c) => c.name === "total_bytes")!.dtype, { kind: "simpleAggregateFunction", fn: "sum", inner: { kind: "int", bits: 64, signed: false } });
+  assert.equal(t9.columns.find((c) => c.name === "total_bytes")!.typeText, "SimpleAggregateFunction(sum, UInt64)");
+  assert.deepEqual(t9.columns.find((c) => c.name === "last_note")!.dtype, { kind: "simpleAggregateFunction", fn: "anyLast", inner: { kind: "nullable", inner: { kind: "string" } } });
+  assert.deepEqual(t9.columns.find((c) => c.name === "u")!.dtype, { kind: "opaque", text: "AggregateFunction(uniq, UInt64)" });
+  const snap9 = snapshotOf({
+    serverVersion: "26.11.0",
+    pulledAt: "2026-12-04T00:00:00Z",
+    tables: [{ database: "m", name: "agg_rollup", engine: "AggregatingMergeTree", sorting_key: "service, bucket", primary_key: "service, bucket", partition_key: "", sampling_key: "", total_rows: "0", total_bytes: "0", comment: "", create_table_query: "" }],
+    columns: [
+      { database: "m", table: "agg_rollup", name: "service", position: "1", type: "LowCardinality(String)", comment: "", default_kind: "", is_in_sorting_key: "1", is_in_primary_key: "1", is_in_partition_key: "0", is_in_sampling_key: "0", data_compressed_bytes: "0" },
+      { database: "m", table: "agg_rollup", name: "bucket", position: "2", type: "DateTime('UTC')", comment: "", default_kind: "", is_in_sorting_key: "1", is_in_primary_key: "1", is_in_partition_key: "0", is_in_sampling_key: "0", data_compressed_bytes: "0" },
+      { database: "m", table: "agg_rollup", name: "total_bytes", position: "3", type: "SimpleAggregateFunction(sum, UInt64)", comment: "", default_kind: "", is_in_sorting_key: "0", is_in_primary_key: "0", is_in_partition_key: "0", is_in_sampling_key: "0", data_compressed_bytes: "0" },
+      { database: "m", table: "agg_rollup", name: "max_ms", position: "4", type: "SimpleAggregateFunction(max, Float64)", comment: "", default_kind: "", is_in_sorting_key: "0", is_in_primary_key: "0", is_in_partition_key: "0", is_in_sampling_key: "0", data_compressed_bytes: "0" },
+      { database: "m", table: "agg_rollup", name: "last_note", position: "5", type: "SimpleAggregateFunction(anyLast, Nullable(String))", comment: "", default_kind: "", is_in_sorting_key: "0", is_in_primary_key: "0", is_in_partition_key: "0", is_in_sampling_key: "0", data_compressed_bytes: "0" },
+      { database: "m", table: "agg_rollup", name: "u", position: "6", type: "AggregateFunction(uniq, UInt64)", comment: "", default_kind: "", is_in_sorting_key: "0", is_in_primary_key: "0", is_in_partition_key: "0", is_in_sampling_key: "0", data_compressed_bytes: "0" },
+    ],
+  });
+  const dts9 = typesOf(snap9, "M", "../src/index.ts");
+  assert.match(dts9, /readonly total_bytes: ColType<TInt<64, false>, false>;/);
+  assert.match(dts9, /readonly max_ms: ColType<TFloat, false>;/);
+  assert.match(dts9, /readonly last_note: ColType<TStr, true>;/);
+  assert.match(dts9, /readonly u: ColType<TOpaque, false>;/);
+  const cat9 = catalog(snap9) as unknown as { db: { m: { agg_rollup: any } } };
+  const f9 = cat9.db.m.agg_rollup;
+  // Full T operators (sum, arithmetic, ordering, str.contains) work while info() keeps SimpleAggregateFunction(...) text.
+  const q9 = f9.filter((r: any) => [r.total_bytes.gt(10), r.last_note.str.contains("ok")]).groupBy("service").agg((r: any) => ({ bytes: r.total_bytes.sum(), peak: r.max_ms.max(), scaled: r.total_bytes.add(1).sum() })).sql();
+  assert.match(q9.sql, /ifNull\(sum\(_chdf_0\.`total_bytes`\), 0\) AS `bytes`/);
+  assert.equal(f9.info().fields.find((f: any) => f.name === "total_bytes")!.typeText, "SimpleAggregateFunction(sum, UInt64)");
 });
+
 

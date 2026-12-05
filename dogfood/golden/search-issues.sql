@@ -1,0 +1,24 @@
+-- search-issues: Which open issues match an optional title substring or SQL LIKE pattern?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(state.eq('open':Enum8('open' = 1, 'closed' = 2)), title.str.contains($q?:String), title.str.like($pat?:String))
+--     .select(number: number, title: title, milestone: milestone, status: status)
+--     .sortBy(number.asc())
+-- plan ea8eee36a9f390059a40aa4f2e790db5
+SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, _chdf_0.`milestone` AS `milestone`, _chdf_0.`status` AS `status` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) AND ({_chdf_set_q:UInt8} = 0 OR (position(_chdf_0.`title`, {q:String}) > 0)) AND ({_chdf_set_pat:UInt8} = 0 OR like(_chdf_0.`title`, {pat:String})) ORDER BY _chdf_0.`number` ASC NULLS LAST
+-- _chdf_p0 String = "open"
+-- on the fixture:
+--   number	title	milestone	status
+--   3	E1: Namespaces and completion	M0	doing
+--   4	E2: Codecs	M0	ready
+--   5	E7: Plan hash	M0	ready
+--   6	A1: Canonical values	M1A	ready
+--   7	A2: Plan nodes and loadPlan	M1A	blocked
+--   8	A6: Pass 1, bind and type	M1A	blocked
+--   9	No verb for the time between two instants		ready
+--   11	Choose a licence	M0	ready
+--   17	E3: The type table	M0	doing
+--   19	E4: Wire formats	M0	ready
+--   21	A7: Pass 2, lower	M1A	blocked

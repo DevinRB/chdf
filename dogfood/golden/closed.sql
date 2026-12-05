@@ -8,8 +8,8 @@
 --     .select(number: number, title: title, status: status, pull: pull, closed_at: closed_at)
 --     .sortBy(closed_at.desc(), number.asc())
 -- plan 93249568655a414ea8565fd5dd84eca2
-SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, _chdf_0.`status` AS `status`, _chdf_0.`pull` AS `pull`, _chdf_0.`closed_at` AS `closed_at` FROM `chdf`.`issues` AS _chdf_0 WHERE ((_chdf_0.`closed_at` >= {_chdf_ago0:DateTime64(9, 'UTC')}) AND (_chdf_0.`closed_at` < {_chdf_now:DateTime64(9, 'UTC')})) AND (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'closed' = 2)}) ORDER BY _chdf_0.`closed_at` DESC NULLS LAST, _chdf_0.`number` ASC NULLS LAST
--- _chdf_p0 Enum8('open' = 1, 'closed' = 2) = "closed"
+SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, _chdf_0.`status` AS `status`, _chdf_0.`pull` AS `pull`, _chdf_0.`closed_at` AS `closed_at` FROM `chdf`.`issues` AS _chdf_0 WHERE ((_chdf_0.`closed_at` >= {_chdf_ago0:DateTime64(9, 'UTC')}) AND (_chdf_0.`closed_at` < {_chdf_now:DateTime64(9, 'UTC')})) AND (_chdf_0.`state` = {_chdf_p0:String}) ORDER BY _chdf_0.`closed_at` DESC NULLS LAST, _chdf_0.`number` ASC NULLS LAST
+-- _chdf_p0 String = "closed"
 -- _chdf_ago0 DateTime64(9, 'UTC') = "1795003200000000000"
 -- _chdf_now DateTime64(9, 'UTC') = "1795608000000000000"
 -- on the fixture:

@@ -132,6 +132,7 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
   "a grid that is the ttl, under buckets of a month": () => probe.cached("1h").resample("1mo", { on: "ts", tz: "UTC" }).agg(() => ({ rows: count() })),
   "the last day, cached": () => probe.last("1d", { on: "ts" }).cached("15m"),
   "a list for a parameter": () => probe.filter((r) => [r.e.isIn(param("sides")), r.s.isIn(param.optional("names"))]),
+  "parameterized string matchers": () => probe.filter((r) => [r.s.str.contains(param("q")), r.s.str.startsWith(param.optional("pre")), r.s.str.endsWith(param("suf")), r.s.str.like(param.optional("pat"))]),
   "a search, in either case": () => probe.distinctValues("s", { search: "ab" }),
   // The escape hatches (§5.5), over the catalog that lists the server's functions: every field of a call, an aggregate call and a fragment.
   "a server function, stated": () => model.db.probe.listed.select((r) => ({ low: fn.lower!(r.s).as(t.String), month: fn.plus!(r.n, 1) })),

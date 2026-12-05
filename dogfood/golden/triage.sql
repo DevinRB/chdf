@@ -7,8 +7,8 @@
 --     .select(number: number, title: title, kind: kind)
 --     .sortBy(number.asc())
 -- plan 16149f7587a70b35b04ed4a939316f87
-SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, _chdf_0.`kind` AS `kind` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'closed' = 2)}) AND (_chdf_0.`milestone` = {_chdf_p1:String}) ORDER BY _chdf_0.`number` ASC NULLS LAST
--- _chdf_p0 Enum8('open' = 1, 'closed' = 2) = "open"
+SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, _chdf_0.`kind` AS `kind` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) AND (_chdf_0.`milestone` = {_chdf_p1:String}) ORDER BY _chdf_0.`number` ASC NULLS LAST
+-- _chdf_p0 String = "open"
 -- _chdf_p1 String = ""
 -- on the fixture:
 --   number	title	kind
