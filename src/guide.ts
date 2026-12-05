@@ -61,8 +61,9 @@ const param = (p: Param): string => `${p.name}${p.optional ? "?" : ""}: ${p.type
 
 function builtinSig(name: string, row: (typeof functions.functions)[keyof typeof functions.functions][number]): string {
   const options = row.options as readonly Param[];
-  const record = options.filter((p) => !p.type.endsWith("DurationInput")).map(param);
-  const given = [...(row.args as readonly Param[]), ...options.filter((p) => p.type.endsWith("DurationInput"))].map(param);
+  const isPositional = (p: Param): boolean => p.type.endsWith("DurationInput") || p.name === "decimals";
+  const record = options.filter((p) => !isPositional(p)).map(param);
+  const given = [...(row.args as readonly Param[]), ...options.filter(isPositional)].map(param);
   if (record.length) given.push(`{ ${record.join(", ")} }`);
   return `${name}(${given.join(", ")}) on ${row.receivers.join(" ")}: ${row.result}${row.nullable === "always" ? ", or NULL" : ""}`;
 }
@@ -287,6 +288,16 @@ function render(options?: GuideOptions): string {
       return `${name}: same; order kept.${summary ? ` ${sentence(summary)}` : ""} Call: ${sig}`;
     }),
     "",
+    "## Option Shapes",
+    "SortSpec / OrderSpec: `\"col\" | asc(\"col\") | desc(\"col\")` (or an array `[asc(\"a\"), desc(\"b\")]`; optional `{ nulls: \"first\" | \"last\" }`).",
+    "DurationInput: fixed strings like `\"500ms\"`, `\"30s\"`, `\"5m\"`, `\"1h\"`, `\"7d\"`, `\"1w\"` (plus calendar `\"1mo\"`, `\"1q\"`, `\"1y\"` where supported).",
+    "withRoles(roles): `{ eventTime?, entityKeys?, uniqueOrder?, uniqueKeys?, tieBreakSeq?, knownAt?, assumedLag?, lateness?, appendOnly?, measures? }`.",
+    "resample(every, opts): `{ on, by?, tz?, label?: \"left\" | \"right\", fill?: \"none\" | \"locf\" | \"zero\" | \"linear\" | { policy, stalenessCap? } }` (bucket column keeps `on`'s name).",
+    "asofJoin(right, opts): `{ on, time: [leftCol, rightCol], tieBreak: \"unique\" | K | K[], how?: \"left\" | \"inner\", direction?: \"backward\" | \"forward\" | \"nearest\", allowExact?: boolean, tolerance?, validateMatch?, suffix? }`.",
+    "roll(opts): row-count `{ rows: number, by?, orderBy?, minPeriods?, support? }` or time-range `{ window: FixedDurationInput, on?, by?, orderBy?, closed?, minPeriods?, support? }` (`by`/`orderBy` inherit `entityKeys`/`eventTime` roles when omitted).",
+    "cum(opts?): `{ by?, orderBy?, support? }` (`by`/`orderBy` inherit `entityKeys`/`eventTime` roles when omitted).",
+    "dictGet(dictionary, attribute, key, opts?): `dictionary` is `\"db.name\"` (or `\"name\"`); `key` is a row expression or `[k1, k2, ...]` tuple (`UInt32` widens cleanly to `UInt64` keys).",
+    "",
     "## Roles",
     "How each verb and operation below propagates input roles (L12).",
     ...grouped([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, `clocks: ${row.clocks} Measures: ${row.measures}`])),
@@ -306,7 +317,7 @@ function render(options?: GuideOptions): string {
     }),
     "",
     "## Built-ins",
-    "name(arguments) on receivers: result — explanation. Plans reference each built-in by this name in a builtin node (§5.1).",
+    "name(arguments) on receivers: result — explanation (call via accessor property on row expressions, e.g. `r.s.str.lower().str.contains(\"x\")`, `r.ts.dt.hour({ tz: \"UTC\" })`). Plans reference each built-in by this name in a builtin node (§5.1).",
     ...builtins(),
     "",
     "## Laws",

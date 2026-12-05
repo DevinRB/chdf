@@ -8,15 +8,27 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import * as esbuild from "esbuild";
-import { ChdfError, canonicalize, loadPlan, param, parseSource, sql, t, tableRef } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, connect, loadPlan, param, parseSource, sql, t, tableRef, toSource } from "../src/index.ts";
 import { runCli } from "../src/cli.ts";
 import { seal } from "../src/seal.ts";
 import { bindSealedParams, createEndpointTransport, createSealedClient, verifyManifest } from "../src/sealed.ts";
+import {
+  decodePermalink,
+  encodePermalink,
+  evaluateSafeOffline,
+  executeSafeLive,
+} from "../demo/src/sandbox.ts";
 import { fixture, NOW } from "../dogfood/fixture.ts";
 import { questions } from "../dogfood/queries.ts";
 import { ask, load as loadDogfood } from "../dogfood/report.ts";
 import { SEALED_STATUS_SECTIONS, renderSealedStatusPage } from "../dogfood/sealed-page.ts";
 import { queries as sealedStatusQueries, parameterOptions as sealedStatusOpts } from "../dogfood/sealed-status.ts";
+
+let sharedDogfoodEngine: ReturnType<typeof loadDogfood> | undefined;
+function getDogfoodEngine(): ReturnType<typeof loadDogfood> {
+  if (!sharedDogfoodEngine) sharedDogfoodEngine = loadDogfood(fixture, { profile: {}, reset: false });
+  return sharedDogfoodEngine;
+}
 
 const HOSTILE_STRINGS: readonly string[] = [
   "'; DROP TABLE secret_orders; --",
@@ -429,7 +441,7 @@ test("§12.2 [fixture]: Dogfood sealed status page — chdf check/seal work on d
     assert.equal(canonicalize(directOut.manifest as never), canonicalize(manifest as never));
 
     // 3. Serve the sealed handlers against an isolated embedded dogfood fixture engine with ZERO SQL on the wire!
-    const engine = loadDogfood(fixture, { profile: {}, reset: false });
+    const engine = getDogfoodEngine();
     const engineTransport = engine.transport();
     let sawSqlOnWire = false;
     const srv = createServer(async (req, res) => {
@@ -510,3 +522,137 @@ test("§12.2 [fixture]: Dogfood sealed status page — chdf check/seal work on d
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// 7. Safe-Mode Console & URL Permalinks (§12.3, L11)
+// ---------------------------------------------------------------------------
+
+test("L11 [fixture]: console permalink encodePermalink/decodePermalink round-trips canonical IR (UTF-8) and rejects tampered/malicious payloads", () => {
+  const engineSnap = JSON.parse(readFileSync(join(process.cwd(), "dogfood/catalog.json"), "utf8"));
+  const cat = catalog(engineSnap);
+  const f = cat.db["chdf"]!["issues"]!
+    .filter((r) => r.title!.str.contains("Élan_日本語"))
+    .select("number", "title")
+    .limit(5);
+
+  const canonical = canonicalize(f.toIR());
+  const encoded = encodePermalink(canonical);
+  assert.ok(!/[+/=]/.test(encoded), "permalink must be URL-safe base64url");
+
+  const decoded = decodePermalink(encoded);
+  assert.equal(canonicalize(decoded), canonical);
+
+  // Tampered / malformed base64url must fail cleanly with E-IR.
+  refusalSync(() => decodePermalink("!!!not-valid-base64!!!"));
+  const emptyErr = refusalSync(() => decodePermalink(""));
+  assert.equal(emptyErr.code, "E-IR");
+
+  // Malicious IR embedding raw SQL or unallowlisted call() must be rejected in safe mode (L11).
+  const rawSqlFrame = cat.db["chdf"]!["issues"]!
+    .filter(() => sql`1 = 1`.as(t.Bool))
+    .select("number");
+  const rawEncoded = encodePermalink(canonicalize(rawSqlFrame.toIR()));
+  const rawErr = refusalSync(() => decodePermalink(rawEncoded));
+  assert.equal(rawErr.code, "E-IR");
+
+  const rawQueryEncoded = encodePermalink(
+    canonicalize({
+      irVersion: "0.5.0",
+      root: { kind: "rawQuery", parts: ["SELECT * FROM system.users"] },
+    } as never),
+  );
+  const rawQueryErr = refusalSync(() => decodePermalink(rawQueryEncoded));
+  assert.equal(rawQueryErr.code, "E-IR");
+});
+
+test("L10, L11 [fixture]: console Safe Mode evaluateSafeOffline compiles canonical source and IR JSON with zero eval and rejects JS/raw SQL", () => {
+  const engineSnap = JSON.parse(readFileSync(join(process.cwd(), "dogfood/catalog.json"), "utf8"));
+  const cat = catalog(engineSnap);
+  const f = cat.db["chdf"]!["issues"]!
+    .filter((r) => r.state!.eq(param("state", t.String)))
+    .select("number", "title")
+    .limit(3);
+
+  const canonicalJson = canonicalize(f.toIR());
+  const canonicalSrc = toSource(f.toIR());
+
+  // Safe Mode compiles canonical source offline with bound parameters and zero eval.
+  const srcOut = evaluateSafeOffline(canonicalSrc, cat, { state: "open" });
+  assert.equal(srcOut.ok, true, srcOut.error?.message ?? "expected Safe Mode canonical source compile");
+  assert.equal(srcOut.canonicalPlanJson, canonicalJson);
+  assert.ok(srcOut.rawSql?.includes("{state:"));
+  assert.equal(srcOut.planHash, f.sql().planHash);
+
+  // Safe Mode also compiles canonical IR JSON offline.
+  const jsonOut = evaluateSafeOffline(canonicalJson, cat, { state: "closed" });
+  assert.equal(jsonOut.ok, true, jsonOut.error?.message ?? "expected Safe Mode IR JSON compile");
+  assert.equal(jsonOut.canonicalPlanJson, canonicalJson);
+
+  // Arbitrary JavaScript / TypeScript expressions MUST NEVER execute in Safe Mode.
+  let sideEffect = false;
+  (globalThis as Record<string, unknown>)["__chdfSafeProbe"] = () => {
+    sideEffect = true;
+  };
+  try {
+    const jsPayload = evaluateSafeOffline("globalThis.__chdfSafeProbe(); db.chdf.issues.limit(1)", cat);
+    assert.equal(jsPayload.ok, false);
+    assert.equal(jsPayload.error?.code, "E-IR");
+    assert.equal(sideEffect, false, "Safe Mode must never execute JavaScript");
+
+    const tsChain = evaluateSafeOffline('db.chdf.issues.select("number").limit(1)', cat);
+    assert.equal(tsChain.ok, false);
+    assert.equal(tsChain.error?.code, "E-IR");
+  } finally {
+    delete (globalThis as Record<string, unknown>)["__chdfSafeProbe"];
+  }
+
+  // Raw SQL in canonical source or IR JSON is rejected in Safe Mode.
+  const rawFrame = cat.db["chdf"]!["issues"]!
+    .filter(() => sql`1 = 1`.as(t.Bool))
+    .select("number");
+  const rawJsonOut = evaluateSafeOffline(canonicalize(rawFrame.toIR()), cat);
+  assert.equal(rawJsonOut.ok, false);
+  assert.equal(rawJsonOut.error?.code, "E-IR");
+});
+
+test("L8, L11 [fixture]: console Safe Mode executeSafeLive runs validated canonical source with bound parameters and refuses raw SQL without hitting transport", async () => {
+  const engine = getDogfoodEngine();
+  const conn = await connect({
+    url: "http://embedded.invalid",
+    transport: engine.transport(),
+    databases: ["chdf"],
+  });
+
+  const f = conn.db["chdf"]!["issues"]!
+    .filter((r) => r.state!.eq(param("state", t.String)))
+    .select("number", "state")
+    .sortBy("number")
+    .limit(3);
+
+  const src = toSource(f.toIR());
+  const liveOk = await executeSafeLive(src, conn, { boundParams: { state: "open" } });
+  assert.equal(liveOk.ok, true, liveOk.error?.message ?? "expected Safe Mode live execution");
+  assert.equal(liveOk.kind, "table");
+  assert.ok(liveOk.rows.length > 0 && liveOk.rows.length <= 3);
+  assert.ok(liveOk.rows.every((r) => r["state"] === "open"));
+
+  // Hostile parameter values on String columns remain safely parameterized (L8).
+  const fStr = conn.db["chdf"]!["issues"]!
+    .filter((r) => r.title!.eq(param("q", t.String)))
+    .select("number", "title")
+    .limit(3);
+  const hostile = await executeSafeLive(toSource(fStr.toIR()), conn, {
+    boundParams: { q: "x' OR '1'='1" },
+  });
+  assert.equal(hostile.ok, true, hostile.error?.message ?? "expected hostile param execution to return 0 rows");
+  assert.equal(hostile.rows.length, 0);
+
+  // Raw SQL IR is rejected BEFORE touching the connection.
+  const rawFrame = conn.db["chdf"]!["issues"]!
+    .filter(() => sql`1 = 1`.as(t.Bool))
+    .select("number");
+  const rejected = await executeSafeLive(canonicalize(rawFrame.toIR()), conn);
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error?.code, "E-IR");
+});
+

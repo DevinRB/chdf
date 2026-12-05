@@ -1579,6 +1579,84 @@ export function evaluateOffline(
   }
 }
 
+// ---- Safe-mode console & URL permalinks (§12.3, L11 — ZERO eval / Function) --
+
+/** Encode canonical Plan JSON into a URL-safe base64url permalink token (UTF-8 safe in browser & Node). */
+export function encodePermalink(planJson: string): string {
+  const bytes = new TextEncoder().encode(planJson);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+/**
+ * Decode a URL permalink token and strictly validate it with `loadPlan(..., { mode: "safe" })` (L11).
+ * Never executes arbitrary code, never trusts derived fields, and rejects raw SQL / unallowlisted calls.
+ */
+export function decodePermalink(encoded: string): ReturnType<typeof loadPlan> {
+  const cleaned = encoded.trim();
+  if (!cleaned || !/^[A-Za-z0-9_-]+$/.test(cleaned)) {
+    fail("E-IR", "Invalid permalink token: expected URL-safe base64url characters.");
+  }
+  const padded = cleaned.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (cleaned.length % 4)) % 4);
+  let binary: string;
+  try {
+    binary = atob(padded);
+  } catch {
+    fail("E-IR", "Invalid permalink token: malformed base64url encoding.");
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  return loadPlan(text, { mode: "safe" });
+}
+
+/**
+ * Parse safe-mode editor text (canonical source or canonical IR JSON) with ZERO `eval` / `Function` (§12.3, L11).
+ */
+export function parseSafePlanInput(input: string): ReturnType<typeof loadPlan> {
+  const trimmed = input.trim();
+  if (!trimmed) {
+    fail("E-IR", "Safe Mode expects canonical source (starting with `chdf 0.5.0`) or canonical IR JSON.");
+  }
+  return trimmed.startsWith("{")
+    ? loadPlan(trimmed, { mode: "safe" })
+    : parseSource(trimmed, { mode: "safe" });
+}
+
+/**
+ * Compile untrusted canonical source or IR JSON in Safe Mode against an offline catalog (§12.3, L11).
+ * Uses strictly `parseSource`/`loadPlan` in `mode: "safe"` + `catalog.frame(plan)` — zero `eval`, zero network.
+ */
+export function evaluateSafeOffline(
+  input: string,
+  offlineCatalog: Catalog,
+  boundParams?: Readonly<Record<string, unknown>>,
+): CompileOutcome {
+  const startMs = nowMs();
+  const catalogInfo = offlineCatalog.info();
+  const catalogVersion = offlineCatalog.catalogVersion;
+  try {
+    const plan = parseSafePlanInput(input);
+    const frame = offlineCatalog.frame(plan) as unknown as Fr;
+    return compileFrameDetails(
+      frame,
+      catalogInfo,
+      catalogVersion,
+      { kind: "frame", frame: frame as unknown as AnyFrame },
+      startMs,
+      boundParams,
+    );
+  } catch (err) {
+    return {
+      ok: false,
+      compileMs: nowMs() - startMs,
+      catalogVersion,
+      error: extractSandboxError(err),
+    };
+  }
+}
+
 // ---- Live execution against a chdf Connection -------------------------------
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (
@@ -1927,6 +2005,82 @@ export async function executeLiveCode(
       ...(primaryTable ? { primaryTable } : {}),
       consoleText: scalarText,
       ...(lastSql ? { sql: lastSql } : {}),
+    };
+  } catch (err) {
+    const elapsedMs = nowMs() - startMs;
+    const error = extractSandboxError(err);
+    const primaryTable = lastFrame ? extractPrimaryTable(lastFrame, catalogInfo) : undefined;
+    const consoleText = error.suggestion
+      ? `${error.code}: ${error.message}\n  Fix: ${error.suggestion}`
+      : `${error.code}: ${error.message}`;
+    return {
+      ok: false,
+      kind: "error",
+      elapsedMs,
+      rows: [],
+      columns: [],
+      ...(error.estimate ? { estimate: error.estimate } : {}),
+      ...(primaryTable ? { primaryTable } : {}),
+      consoleText,
+      ...(lastSql ? { sql: lastSql } : {}),
+      error,
+    };
+  }
+}
+
+/**
+ * Execute validated Safe Mode input (canonical source or IR JSON) live against a `Connection`
+ * with ZERO `eval` / `Function` (§12.3, L11). Only called on explicit user Run action.
+ */
+export async function executeSafeLive(
+  input: string,
+  liveConn: Connection,
+  options?: LiveExecOptions,
+): Promise<LiveRunOutcome> {
+  const startMs = nowMs();
+  const catalogInfo = liveConn.info();
+  let lastFrame: Fr | undefined;
+  let lastSql: string | undefined;
+  try {
+    const plan = parseSafePlanInput(input);
+    const frame = liveConn.frame(plan) as unknown as Fr;
+    lastFrame = frame;
+    const rawCompiled = frame.sql();
+    const { boundFrame: boundFr } = applyBoundParams(frame, rawCompiled, options?.boundParams);
+    let ready = boundFr;
+    if (options?.useCache && !cacheOf(ready)) ready = ready.cached("5m");
+    const cacheActive = cacheOf(ready) !== undefined;
+    try {
+      lastSql = formatSql(ready.sql().sql);
+    } catch {
+      lastSql = undefined;
+    }
+    const execFrame = liveConn.attach(ready as unknown as Parameters<Connection["attach"]>[0]) as unknown as AnyFrame;
+    const execOpts: ExecOptions = {
+      ...(options?.budget ? { budget: options.budget } : {}),
+      ...(options?.signal ? { signal: options.signal } : {}),
+      ...(!cacheActive && options?.onProgress ? { onProgress: options.onProgress } : {}),
+    };
+    const table = (await execFrame.collect(execOpts)) as unknown as Table;
+    const elapsedMs = nowMs() - startMs;
+    const primaryTable = extractPrimaryTable(frame, catalogInfo);
+    const sealRes = sealFramePreview(frame as unknown as AnyFrame);
+    const codec = liveConn.capabilities?.codec;
+    return {
+      ok: true,
+      kind: "table",
+      elapsedMs,
+      table,
+      rows: normalizeTableRows(table),
+      columns: table.columns,
+      meta: table.meta,
+      stats: table.meta.stats,
+      ...(codec ? { codec } : {}),
+      ...(primaryTable ? { primaryTable } : {}),
+      consoleText: formatTablePreview(table, { maxRows: Math.min(table.numRows, 25) }),
+      ...(lastSql ? { sql: lastSql } : {}),
+      ...(sealRes?.output ? { sealManifest: sealRes.output } : {}),
+      ...(sealRes?.error ? { sealError: sealRes.error } : {}),
     };
   } catch (err) {
     const elapsedMs = nowMs() - startMs;
