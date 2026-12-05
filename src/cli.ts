@@ -5,12 +5,14 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Auth, Capabilities, Catalog, CatalogSnapshot, CompiledQuery, ParameterOptions, SealTarget, Transport } from "../spec/contracts.ts";
+import type { Auth, Capabilities, Catalog, CatalogInfo, CatalogSnapshot, CompiledQuery, FixedDurationInput, FrameInfo, ParameterOptions, Profile, SealTarget, Transport } from "../spec/contracts.ts";
 import { catalog } from "./catalog.ts";
-import { buildConnection, connectionSnapshot } from "./connect.ts";
+import { buildConnection, connectImpl as connect, connectionSnapshot } from "./connect.ts";
 import { ChdfError, fail } from "./errors.ts";
+import { formatHumanCount } from "./format.ts";
 import { Fr } from "./frame.ts";
 import { guide, help, searchDocs } from "./guide.ts";
+import { said } from "./info.ts";
 import { buildDoctorReport, defaultCapabilities } from "./probe.ts";
 import { STATEMENTS, parseOverlay, snapshotOf, typesOf, type Row } from "./pull.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
@@ -27,6 +29,8 @@ const DEFAULT_IO: CliIo = {
   stderr: (t) => process.stderr.write(`${t}\n`),
 };
 
+const BOOLEAN_FLAGS = new Set(["json", "exact"]);
+
 function parseFlags(args: readonly string[]): { readonly positional: string[]; readonly flags: Record<string, string | true> } {
   const positional: string[] = [];
   const flags: Record<string, string | true> = {};
@@ -40,7 +44,7 @@ function parseFlags(args: readonly string[]): { readonly positional: string[]; r
       } else {
         const key = a.slice(2);
         const next = args[i + 1];
-        if (next !== undefined && !next.startsWith("--")) { flags[key] = next; i++; }
+        if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith("--")) { flags[key] = next; i++; }
         else flags[key] = true;
       }
     } else {
@@ -54,6 +58,92 @@ const strFlag = (flags: Record<string, string | true>, name: string): string | u
   const v = flags[name];
   return typeof v === "string" ? v : undefined;
 };
+
+const jsonReplacer = (_key: string, value: unknown): unknown => (typeof value === "bigint" ? value.toString() : value);
+
+function formatAlignedTable(headers: readonly string[], rows: readonly (readonly string[])[]): string {
+  const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? "").length)));
+  const fmt = (cells: readonly string[]): string => cells.map((c, i) => c.padEnd(widths[i]!)).join("  ").trimEnd();
+  return [fmt(headers), widths.map((w) => "-".repeat(w)).join("  "), ...rows.map(fmt)].join("\n");
+}
+
+function formatCatalogInfoText(info: CatalogInfo, dictCount = 0): string {
+  const header = `Catalog (${info.tables.length} table(s)${dictCount ? `, ${dictCount} dictionary(ies)` : ""})`;
+  if (!info.tables.length) return `${header}\n(no tables)`;
+  const rows = info.tables.map((t) => [
+    `${t.database}.${t.table}`,
+    t.engine ?? "",
+    t.rows !== undefined ? formatHumanCount(BigInt(t.rows)) : "",
+    String(t.columns),
+    t.sortingKey.join(", "),
+    t.comment ?? "",
+  ]);
+  return `${header}\n\n${formatAlignedTable(["table", "engine", "rows", "cols", "sortingKey", "comment"], rows)}`;
+}
+
+function formatFrameInfoText(title: string, info: FrameInfo): string {
+  const rows = info.fields.map((f) => {
+    const keyFlags = [
+      f.keys?.primary ? "PK" : "",
+      f.keys?.sorting ? "SK" : "",
+      f.keys?.partition ? "PART" : "",
+      f.keys?.sampling ? "SAMP" : "",
+    ].filter(Boolean).join(",");
+    return [
+      f.name,
+      f.typeText ?? "",
+      keyFlags,
+      f.roles.join(", "),
+      said(f.domain),
+      f.comment ?? "",
+    ];
+  });
+  return `${title} (${info.fields.length} column(s))\n\n${formatAlignedTable(["column", "type", "keys", "roles", "domain", "comment"], rows)}`;
+}
+
+function formatProfileText(title: string, profile: Profile): string {
+  const head = [
+    `${title} — ${formatHumanCount(profile.rows)} row(s), complete=${String(profile.complete)}`,
+    profile.meta.asOf ? `asOf=${profile.meta.asOf}` : "",
+  ].filter(Boolean).join(", ");
+  const rows = profile.columns.map((c) => [
+    c.column,
+    c.typeText,
+    String(c.nulls),
+    c.nans !== undefined ? String(c.nans) : "",
+    `${c.distinct.count}${c.distinct.exact ? "" : "~"}`,
+    c.min ?? "",
+    c.max ?? "",
+    c.mean !== undefined ? Number(c.mean.toPrecision(6)).toString() : "",
+    c.top.slice(0, 3).map((v) => `${v.value === null ? "NULL" : String(v.value)}${v.count !== undefined ? `(${v.count})` : ""}`).join(", "),
+  ]);
+  return `${head}\n\n${formatAlignedTable(["column", "type", "nulls", "nans", "distinct", "min", "max", "mean", "top"], rows)}`;
+}
+
+function resolveTableTarget(
+  dbMap: Readonly<Record<string, Readonly<Record<string, unknown>>>>,
+  rawTable: string,
+): { readonly database: string; readonly table: string; readonly handle: unknown } {
+  const dot = rawTable.indexOf(".");
+  if (dot >= 0) {
+    const database = rawTable.slice(0, dot);
+    const table = rawTable.slice(dot + 1);
+    const handle = dbMap[database]?.[table];
+    if (!handle) fail("E-NAME", `Table ${JSON.stringify(rawTable)} was not found in the catalog.`);
+    return { database, table, handle };
+  }
+  const matches: { database: string; table: string; handle: unknown }[] = [];
+  for (const [database, tables] of Object.entries(dbMap)) {
+    if (Object.hasOwn(tables, rawTable)) matches.push({ database, table: rawTable, handle: tables[rawTable] });
+  }
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1) {
+    fail("E-NAME", `Table ${JSON.stringify(rawTable)} is ambiguous across databases: ${matches.map((m) => `${m.database}.${m.table}`).join(", ")}.`, {
+      suggestion: `Qualify the table name as <database>.${rawTable}.`,
+    });
+  }
+  fail("E-NAME", `Table ${JSON.stringify(rawTable)} was not found in the catalog.`);
+}
 
 function authFromFlags(flags: Record<string, string | true>): Auth | undefined {
   const user = strFlag(flags, "user") ?? process.env["CHDF_USER"];
@@ -127,11 +217,13 @@ const USAGE = [
   "Usage: chdf <command> [options]",
   "",
   "Commands:",
-  "  pull   --url <url> [--db <d1,d2>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts>] [--no-stats] [--no-docs]",
-  "  seal   <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--prune <deployed.json>]",
-  "  check  <module> [--snapshot <catalog.json>] [--now <iso>]",
-  "  doctor --url <url>",
-  "  guide  [name] [--search <query>]",
+  "  pull     --url <url> [--db <d1,d2>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts>] [--no-stats] [--no-docs]",
+  "  seal     <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--prune <deployed.json>]",
+  "  check    <module> [--snapshot <catalog.json>] [--now <iso>]",
+  "  doctor   --url <url>",
+  "  info     [--snapshot <catalog.json> | --url <url> [--db <d1,d2>]] [--table <db.table>] [--json]",
+  "  describe --url <url> --table <db.table> [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--top <n>] [--exact] [--scan <bounded|full>] [--window <dur>] [--json]",
+  "  guide    [name] [--search <query>]",
   "",
   "Auth flags (or CHDF_USER / CHDF_PASSWORD / CHDF_KEY / CHDF_TOKEN env):",
   "  --user <u> --password <p> | --user <u> --key <k> | --token <t>",
@@ -171,6 +263,97 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const { capabilities } = await transport.probe();
       io.stdout(buildDoctorReport(capabilities).text);
       return 0;
+    }
+
+    if (cmd === "info") {
+      const snapPath = strFlag(flags, "snapshot");
+      const url = strFlag(flags, "url") ?? (!snapPath ? process.env["CHDF_URL"] : undefined);
+      const tableArg = strFlag(flags, "table") ?? positional[0];
+      const asJson = flags["json"] === true;
+      if (!snapPath && !url) fail("E-TYPE", "chdf info requires --snapshot <catalog.json> or --url <url> (or CHDF_URL).");
+      if (snapPath) {
+        const snap = JSON.parse(readFileSync(resolve(snapPath), "utf8")) as CatalogSnapshot;
+        const cat = catalog(snap) as Catalog;
+        if (tableArg) {
+          const { database, table, handle } = resolveTableTarget(cat.db as unknown as Record<string, Record<string, unknown>>, tableArg);
+          const info = (handle as { info(): FrameInfo }).info();
+          io.stdout(asJson ? JSON.stringify(info, jsonReplacer, 2) : formatFrameInfoText(`${database}.${table}`, info));
+        } else {
+          const info = cat.info();
+          io.stdout(asJson ? JSON.stringify(info, jsonReplacer, 2) : formatCatalogInfoText(info, snap.dictionaries.length));
+        }
+        return 0;
+      }
+      const auth = authFromFlags(flags);
+      const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
+      const databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+      const conn = await connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
+      try {
+        if (tableArg) {
+          const { database, table, handle } = resolveTableTarget(conn.db as unknown as Record<string, Record<string, unknown>>, tableArg);
+          const info = (handle as { info(): FrameInfo }).info();
+          io.stdout(asJson ? JSON.stringify(info, jsonReplacer, 2) : formatFrameInfoText(`${database}.${table}`, info));
+        } else {
+          const info = conn.info();
+          const snap = connectionSnapshot(conn);
+          io.stdout(asJson ? JSON.stringify(info, jsonReplacer, 2) : formatCatalogInfoText(info, snap?.dictionaries.length ?? 0));
+        }
+        return 0;
+      } finally {
+        await conn.disconnect();
+      }
+    }
+
+    if (cmd === "describe") {
+      const url = strFlag(flags, "url") ?? process.env["CHDF_URL"];
+      if (!url) fail("E-TYPE", "chdf describe requires --url <url> (or CHDF_URL).");
+      const tableArg = strFlag(flags, "table") ?? positional[0];
+      if (!tableArg) fail("E-TYPE", "chdf describe requires --table <db.table> (or positional <db.table>).");
+      const asJson = flags["json"] === true;
+      const colsFlag = strFlag(flags, "columns");
+      const columns = colsFlag ? colsFlag.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+      let top: number | undefined;
+      if (flags["top"] !== undefined) {
+        const rawTop = strFlag(flags, "top");
+        const parsedTop = rawTop && /^\d+$/.test(rawTop) ? Number(rawTop) : NaN;
+        if (!Number.isSafeInteger(parsedTop) || parsedTop < 0) fail("E-TYPE", "chdf describe --top must be a non-negative integer.");
+        top = parsedTop;
+      }
+      const exact = flags["exact"] === true ? true : undefined;
+      const scanFlag = strFlag(flags, "scan");
+      if (scanFlag !== undefined && scanFlag !== "bounded" && scanFlag !== "full") {
+        fail("E-TYPE", `chdf describe --scan must be "bounded" or "full", got ${JSON.stringify(scanFlag)}.`);
+      }
+      const windowFlag = strFlag(flags, "window") as FixedDurationInput | undefined;
+      const auth = authFromFlags(flags);
+      const snapPath = strFlag(flags, "snapshot");
+      const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
+      const inferredDb = tableArg.includes(".") ? [tableArg.slice(0, tableArg.indexOf("."))] : undefined;
+      const databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : inferredDb;
+      let conn;
+      if (snapPath) {
+        const snap = JSON.parse(readFileSync(resolve(snapPath), "utf8")) as CatalogSnapshot;
+        const transport = createDirectTransport({ url, ...(auth ? { auth } : {}) });
+        const { capabilities } = await transport.probe();
+        conn = buildConnection(snap, capabilities, transport, { endpoint: url, ...(auth ? { auth } : {}) });
+      } else {
+        conn = await connect({ url, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
+      }
+      try {
+        const { database, table, handle } = resolveTableTarget(conn.db as unknown as Record<string, Record<string, unknown>>, tableArg);
+        const descOpts = {
+          ...(columns?.length ? { columns } : {}),
+          ...(top !== undefined ? { top } : {}),
+          ...(exact !== undefined ? { exact } : {}),
+          ...(scanFlag ? { scan: scanFlag as "bounded" | "full" } : {}),
+          ...(windowFlag ? { window: windowFlag } : {}),
+        };
+        const profile = await (handle as { describe(o?: unknown): Promise<Profile> }).describe(descOpts);
+        io.stdout(asJson ? JSON.stringify(profile, jsonReplacer, 2) : formatProfileText(`${database}.${table}`, profile));
+        return 0;
+      } finally {
+        await conn.disconnect();
+      }
     }
 
     if (cmd === "pull") {
