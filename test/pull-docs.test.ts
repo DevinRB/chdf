@@ -417,3 +417,283 @@ test("§4.6 [fixture]: chdf pull --overlay supports core-chdf-overlay/v1 and pla
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("L6, L14/observed [fixture]: chdf pull --profile embeds bounded observations, keeps .d.ts and catalogVersion unchanged, and handles 497 honestly", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "chdf-pull-profile-"));
+  const varint = (n: number): Buffer => {
+    const out: number[] = [];
+    let v = n;
+    while (v >= 0x80) {
+      out.push((v & 0x7f) | 0x80);
+      v >>>= 7;
+    }
+    out.push(v);
+    return Buffer.from(out);
+  };
+  const encStr = (s: string): Buffer => {
+    const b = Buffer.from(s, "utf8");
+    return Buffer.concat([varint(b.length), b]);
+  };
+  const u64 = (n: bigint): Buffer => {
+    const b = Buffer.alloc(8);
+    b.writeBigUInt64LE(n);
+    return b;
+  };
+  const u32 = (n: number): Buffer => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32LE(n);
+    return b;
+  };
+  const rowBinaryStrings = (cols: readonly string[], rows: readonly Record<string, string>[]): Buffer => {
+    const parts: Buffer[] = [varint(cols.length)];
+    for (const c of cols) parts.push(encStr(c));
+    for (const _ of cols) parts.push(encStr("String"));
+    for (const row of rows) for (const c of cols) parts.push(encStr(row[c] ?? ""));
+    return Buffer.concat(parts);
+  };
+  const rowBinaryTyped = (cols: readonly (readonly [string, string])[], cells: readonly Buffer[]): Buffer => {
+    const parts: Buffer[] = [varint(cols.length)];
+    for (const [name] of cols) parts.push(encStr(name));
+    for (const [, type] of cols) parts.push(encStr(type));
+    parts.push(...cells);
+    return Buffer.concat(parts);
+  };
+
+  let denyProbe = false;
+  let observedLimitSeen: string | null = null;
+  let observedRowCount = 3n;
+
+  const srv = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const sql = Buffer.concat(chunks).toString("utf8");
+      const sendStrings = (cols: readonly string[], rows: readonly Record<string, string>[]) => {
+        res.writeHead(200, { "content-type": "application/octet-stream" });
+        res.end(rowBinaryStrings(cols, rows));
+      };
+      if (/system\.functions/.test(sql) || /system\.aggregate_function_combinators/.test(sql)) {
+        res.writeHead(403, { "x-clickhouse-exception-code": "497" });
+        res.end("Code: 497.");
+        return;
+      }
+      if (/system\.settings/.test(sql)) {
+        if (denyProbe) {
+          res.writeHead(403, { "x-clickhouse-exception-code": "497" });
+          res.end("Code: 497. DB::Exception: restricted_user: Not enough privileges.");
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "x-clickhouse-query-id": "probe-1",
+          "x-clickhouse-timezone": "UTC",
+        });
+        res.end(
+          rowBinaryTyped(
+            [
+              ["server_version", "String"],
+              ["server_timezone", "String"],
+              ["settings_list", "Array(Tuple(String, String, UInt8))"],
+            ],
+            [encStr("26.11.0.0"), encStr("UTC"), varint(0)],
+          ),
+        );
+        return;
+      }
+      if (/SELECT version\(\)/.test(sql)) return sendStrings(["v"], [{ v: "26.11.0.0" }]);
+      if (/FROM system\.tables/.test(sql)) {
+        return sendStrings(
+          ["database", "name", "engine", "comment", "sorting_key", "primary_key", "partition_key", "sampling_key", "rows", "bytes", "definition"],
+          [
+            {
+              database: "shop",
+              name: "orders",
+              engine: "MergeTree",
+              comment: "Orders",
+              sorting_key: "id",
+              primary_key: "id",
+              partition_key: "",
+              sampling_key: "",
+              rows: "3",
+              bytes: "512",
+              definition: "CREATE TABLE shop.orders (`id` UInt32, `region` LowCardinality(String)) ENGINE = MergeTree ORDER BY id",
+            },
+            {
+              database: "shop",
+              name: "secret",
+              engine: "MergeTree",
+              comment: "",
+              sorting_key: "id",
+              primary_key: "id",
+              partition_key: "",
+              sampling_key: "",
+              rows: "10",
+              bytes: "256",
+              definition: "CREATE TABLE shop.secret (`id` UInt32, `note` String) ENGINE = MergeTree ORDER BY id",
+            },
+          ],
+        );
+      }
+      if (/FROM system\.columns/.test(sql)) {
+        return sendStrings(
+          ["database", "table", "name", "ordinal", "type", "comment", "default_kind", "sorting", "primary", "partition", "sampling", "compressed"],
+          [
+            { database: "shop", table: "orders", name: "id", ordinal: "1", type: "UInt32", comment: "", default_kind: "", sorting: "1", primary: "1", partition: "0", sampling: "0", compressed: "12" },
+            { database: "shop", table: "orders", name: "region", ordinal: "2", type: "LowCardinality(String)", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "12" },
+            { database: "shop", table: "secret", name: "id", ordinal: "1", type: "UInt32", comment: "", default_kind: "", sorting: "1", primary: "1", partition: "0", sampling: "0", compressed: "12" },
+            { database: "shop", table: "secret", name: "note", ordinal: "2", type: "String", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "12" },
+          ],
+        );
+      }
+      if (/FROM\s+`shop`\.`secret`/.test(sql)) {
+        res.writeHead(403, { "x-clickhouse-exception-code": "497" });
+        res.end("Code: 497. DB::Exception: Not enough privileges for shop.secret.");
+        return;
+      }
+      if (/FROM\s+`shop`\.`orders`/.test(sql)) {
+        const m = /LIMIT\s+(\d+)/.exec(sql);
+        observedLimitSeen = m ? m[1]! : null;
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "x-clickhouse-summary": JSON.stringify({ read_rows: String(observedRowCount), result_rows: "1" }),
+        });
+        res.end(
+          rowBinaryTyped(
+            [
+              ["_chdf_rows", "UInt64"],
+              ["_chdf_null_0", "UInt64"],
+              ["_chdf_dist_0", "UInt64"],
+              ["_chdf_vals_0", "Array(UInt32)"],
+              ["_chdf_min_0", "Nullable(UInt32)"],
+              ["_chdf_max_0", "Nullable(UInt32)"],
+              ["_chdf_null_1", "UInt64"],
+              ["_chdf_dist_1", "UInt64"],
+              ["_chdf_vals_1", "Array(String)"],
+              ["_chdf_min_1", "Nullable(String)"],
+              ["_chdf_max_1", "Nullable(String)"],
+            ],
+            [
+              u64(observedRowCount),
+              u64(0n),
+              u64(3n),
+              Buffer.concat([varint(3), u32(1), u32(2), u32(3)]),
+              Buffer.concat([Buffer.from([0]), u32(1)]),
+              Buffer.concat([Buffer.from([0]), u32(3)]),
+              u64(0n),
+              u64(2n),
+              Buffer.concat([varint(2), encStr("EU"), encStr("US")]),
+              Buffer.concat([Buffer.from([0]), encStr("EU")]),
+              Buffer.concat([Buffer.from([0]), encStr("US")]),
+            ],
+          ),
+        );
+        return;
+      }
+      sendStrings(["v"], []);
+    });
+  });
+
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    const port = (srv.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const snapPlain = join(dir, "plain.json");
+    const typesPlain = join(dir, "plain.d.ts");
+    const snapProf = join(dir, "profiled.json");
+    const typesProf = join(dir, "profiled.d.ts");
+    const snapBounded = join(dir, "bounded.json");
+    const snapRestricted = join(dir, "restricted.json");
+
+    const plainOut: string[] = [];
+    const plainErr: string[] = [];
+    assert.equal(
+      await runCli(
+        ["pull", "--url", baseUrl, "--db", "shop", "--now", "2026-12-04T00:00:00Z", "--out", snapPlain, "--types", typesPlain],
+        { stdout: (s) => plainOut.push(s), stderr: (s) => plainErr.push(s) },
+      ),
+      0,
+    );
+
+    const profOut: string[] = [];
+    const profErr: string[] = [];
+    assert.equal(
+      await runCli(
+        ["pull", "--url", baseUrl, "--db", "shop", "--user", "analyst", "--now", "2026-12-04T00:00:00Z", "--profile", "--out", snapProf, "--types", typesProf],
+        { stdout: (s) => profOut.push(s), stderr: (s) => profErr.push(s) },
+      ),
+      0,
+    );
+
+    const sPlain = JSON.parse(readFileSync(snapPlain, "utf8"));
+    const sProf = JSON.parse(readFileSync(snapProf, "utf8"));
+
+    // Observations do not change catalogVersion or generated .d.ts (L14).
+    assert.equal(sProf.catalogVersion, sPlain.catalogVersion);
+    assert.equal(readFileSync(typesProf, "utf8"), readFileSync(typesPlain, "utf8"));
+    assert.equal(sPlain.observations, undefined);
+    assert.equal(sProf.observations.length, 2);
+    assert.match(profOut.join("\n"), /profiled 2 column\(s\)/);
+    assert.match(profErr.join("\n"), /could not profile shop\.secret \(ACCESS_DENIED 497\)/);
+
+    const regionObs = sProf.observations.find((o: { column: string }) => o.column === "region");
+    assert.ok(regionObs);
+    assert.equal(regionObs.observed.at, "2026-12-04T00:00:00Z");
+    assert.equal(regionObs.observed.identity, "basic:analyst");
+    assert.equal(regionObs.observed.complete, true);
+    assert.deepEqual(regionObs.values, [{ value: "EU" }, { value: "US" }]);
+    assert.deepEqual(regionObs.range, { min: "EU", max: "US" });
+
+    // Offline catalog loads profiled observations cleanly and advises on unseen values (L14/observed).
+    const cat = catalog(sProf) as any;
+    assert.equal(cat.info().tables.find((t: { table: string }) => t.table === "orders").observedAt, "2026-12-04T00:00:00Z");
+    const orders = cat.db.shop.orders;
+    const regionField = orders.info().fields.find((f: { name: string }) => f.name === "region");
+    assert.equal(regionField.domain.list.standing, "observed");
+    assert.deepEqual(regionField.domain.list.values, [{ value: "EU" }, { value: "US" }]);
+    const adv = orders.filter((r: any) => r.region.eq("APAC")).advise();
+    assert.ok(adv.some((a: { code: string }) => a.code === "A-VALUE-OUTSIDE"));
+
+    // --profile-rows bounds the discovery subquery and marks observations incomplete when bound is hit.
+    observedRowCount = 50n;
+    assert.equal(
+      await runCli(
+        ["pull", "--url", baseUrl, "--db", "shop", "--now", "2026-12-04T00:00:00Z", "--profile", "--profile-rows", "50", "--out", snapBounded],
+        { stdout: () => {}, stderr: () => {} },
+      ),
+      0,
+    );
+    assert.equal(observedLimitSeen, "50");
+    const sBounded = JSON.parse(readFileSync(snapBounded, "utf8"));
+    assert.equal(sBounded.observations[0].observed.complete, false);
+
+    // When system.settings probe fails with 497, completeness stays honestly "unknown" (L6, L14/observed).
+    denyProbe = true;
+    observedRowCount = 3n;
+    const restrictedErr: string[] = [];
+    assert.equal(
+      await runCli(
+        ["pull", "--url", baseUrl, "--db", "shop", "--now", "2026-12-04T00:00:00Z", "--profile", "--out", snapRestricted],
+        { stdout: () => {}, stderr: (s) => restrictedErr.push(s) },
+      ),
+      0,
+    );
+    const sRestricted = JSON.parse(readFileSync(snapRestricted, "utf8"));
+    assert.equal(sRestricted.observations[0].observed.complete, "unknown");
+    assert.match(restrictedErr.join("\n"), /ACCESS_DENIED 497/);
+
+    // Invalid flag combinations fail fast with E-TYPE before hitting the server.
+    for (const badArgs of [
+      ["pull", "--url", baseUrl, "--profile-rows", "100"],
+      ["pull", "--url", baseUrl, "--profile", "--profile-rows", "0"],
+      ["pull", "--url", baseUrl, "--profile", "--profile-rows", "abc"],
+      ["pull", "--url", baseUrl, "--profile", "extra"],
+    ]) {
+      const errs: string[] = [];
+      assert.equal(await runCli(badArgs, { stdout: () => {}, stderr: (s) => errs.push(s) }), 1);
+      assert.match(errs.join("\n"), /^E-TYPE:/);
+    }
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
