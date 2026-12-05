@@ -147,12 +147,12 @@ export const bundleCore = (): ReturnType<typeof bundleEntry> => bundleEntry("cor
 /** Returns gzipped byte length at default zlib compression level. */
 export const gzipBytes = (code: Uint8Array): number => gzipSync(code).length;
 
-/** Measures gzip bytes for every entry point plus `core.gzip.max`. */
+/** Measures gzip bytes for every entry point plus `core.gzip.max` and `guide.gzip.max`. */
 export async function measureSize(): Promise<Record<string, number>> {
   const names = Object.keys(ENTRY_POINTS) as EntryPoint[];
   const bytes = await Promise.all(names.map(async (entry) => gzipBytes((await bundleEntry(entry)).code)));
   const measured: Record<string, number> = Object.fromEntries(names.map((entry, i) => [`${entry}.gzip`, bytes[i]!]));
-  return { ...measured, "core.gzip.max": measured["core.gzip"]! };
+  return { ...measured, "core.gzip.max": measured["core.gzip"]!, "guide.gzip.max": measured["guide.gzip"]! };
 }
 
 // ---------------------------------------------------------------------------

@@ -656,3 +656,79 @@ test("L8, L11 [fixture]: console Safe Mode executeSafeLive runs validated canoni
   assert.equal(rejected.error?.code, "E-IR");
 });
 
+// ---------------------------------------------------------------------------
+// 8. O-25: ParameterOptions factories & auto-detected searchParam (decision 0112)
+// ---------------------------------------------------------------------------
+
+test("L11 [fixture]: seal() accepts SealableQuery factories in parameterOptions, auto-detects searchParam on options entries, and verifyManifest rejects forged searchParam (O-25)", () => {
+  const engineSnap = JSON.parse(readFileSync(join(process.cwd(), "dogfood/catalog.json"), "utf8"));
+  const out = seal(
+    {
+      byKind: (cat) =>
+        cat.db["chdf"]!["issues"]!
+          .filter((r) => r.kind!.eq(param.optional("kind", t.String)))
+          .select("number", "title")
+          .limit(10),
+    },
+    {
+      target: "handlers",
+      snapshot: engineSnap,
+      parameterOptions: {
+        byKind: {
+          kind: (cat) =>
+            cat.db["chdf"]!["issues"]!
+              .distinctValues("kind", { search: param.optional("prefix"), match: "prefix" })
+              .limit(25),
+        },
+      },
+    },
+  );
+
+  const parent = out.manifest.queries.find((q) => q.alias === "byKind");
+  assert.ok(parent);
+  const optHash = parent.parameters.find((p) => p.name === "kind")?.options;
+  assert.ok(optHash);
+
+  const optEntry = out.manifest.queries.find((q) => q.hash === optHash);
+  assert.ok(optEntry);
+  assert.equal(optEntry.alias, "byKind__options__kind");
+  assert.equal(optEntry.searchParam, "prefix");
+  assert.equal(parent.searchParam, undefined);
+
+  // Also works with valueCounts({ search: param("q"), match: "contains", ignoreCase: false }).
+  const vcOut = seal(
+    {
+      byTitle: (cat) =>
+        cat.db["chdf"]!["issues"]!
+          .filter((r) => r.title!.eq(param("title", t.String)))
+          .select("number")
+          .limit(5),
+    },
+    {
+      target: "direct",
+      snapshot: engineSnap,
+      parameterOptions: {
+        byTitle: {
+          title: (cat) =>
+            cat.db["chdf"]!["issues"]!
+              .valueCounts("title", { search: param("q"), match: "contains", ignoreCase: false })
+              .limit(10),
+        },
+      },
+    },
+  );
+  const vcOpt = vcOut.manifest.queries.find((q) => q.alias === "byTitle__options__title");
+  assert.ok(vcOpt);
+  assert.equal(vcOpt.searchParam, "q");
+
+  // verifyManifest() rejects forged searchParam not declared in entry.parameters (L11).
+  const tampered = JSON.parse(JSON.stringify(out.manifest)) as {
+    queries: { alias: string; searchParam?: string }[];
+  };
+  const targetEntry = tampered.queries.find((q) => q.alias === "byKind__options__kind")!;
+  targetEntry.searchParam = "not_a_param";
+  const err = refusalSync(() => verifyManifest(tampered));
+  assert.equal(err.code, "E-IR");
+});
+
+

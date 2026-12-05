@@ -172,6 +172,46 @@ function escapeCdata(sql: string): string {
   return sql.replace(/]]>/g, "]]]]><![CDATA[>");
 }
 
+/**
+ * Detect the search parameter name from a `distinctValues` / `valueCounts` options query IR (O-25, decision 0112).
+ * Matches the `#searched()` filter shape: `str.startsWith` / `str.contains` whose needle (or `str.lower(needle)`)
+ * is a `{ kind: "param", name }` node.
+ */
+function detectSearchParam(node: unknown): string | undefined {
+  if (!node || typeof node !== "object") return undefined;
+  const obj = node as Record<string, unknown>;
+  const unwrapParam = (e: unknown): string | undefined => {
+    if (!e || typeof e !== "object") return undefined;
+    const o = e as Record<string, unknown>;
+    if (o["kind"] === "param" && typeof o["name"] === "string") return o["name"];
+    if (o["kind"] === "builtin" && o["name"] === "str.lower" && Array.isArray(o["args"]) && o["args"].length === 1) {
+      return unwrapParam(o["args"][0]);
+    }
+    return undefined;
+  };
+  if (
+    obj["kind"] === "builtin" &&
+    (obj["name"] === "str.startsWith" || obj["name"] === "str.contains") &&
+    Array.isArray(obj["args"]) &&
+    obj["args"].length === 2
+  ) {
+    const found = unwrapParam(obj["args"][1]);
+    if (found) return found;
+  }
+  for (const val of Object.values(obj)) {
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        const found = detectSearchParam(item);
+        if (found) return found;
+      }
+    } else if (val && typeof val === "object") {
+      const found = detectSearchParam(val);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
 interface CompiledSealRecord {
   readonly alias: string;
   readonly hash: string;
@@ -188,6 +228,7 @@ interface CompiledSealRecord {
   }[];
   readonly columns: readonly { readonly name: string; readonly type: string }[];
   readonly cacheTtlSeconds?: number;
+  readonly searchParam?: string;
 }
 
 function compileOne(
@@ -196,6 +237,7 @@ function compileOne(
   cat: Catalog | undefined,
   options: SealOptions,
   paramOptionHashes?: ReadonlyMap<string, string>,
+  isOptionsQuery = false,
 ): CompiledSealRecord {
   const resolved = typeof rawFrame === "function"
     ? (cat ? rawFrame(cat) : fail("E-TYPE", `Query ${JSON.stringify(alias)} is a factory function, so seal() requires { snapshot } or { catalog }.`))
@@ -229,6 +271,10 @@ function compileOne(
     ? Math.max(1, Number(BigInt(plan.quantize.ns) / 1_000_000_000n))
     : undefined;
 
+  const detectedSearch = isOptionsQuery ? detectSearchParam(plan.root) : undefined;
+  const searchParam =
+    detectedSearch && baseParams.some((p) => p.name === detectedSearch) ? detectedSearch : undefined;
+
   return {
     alias,
     hash,
@@ -239,6 +285,7 @@ function compileOne(
     parameters: Object.freeze(parameters),
     columns: Object.freeze(columns),
     ...(cacheTtlSeconds !== undefined ? { cacheTtlSeconds } : {}),
+    ...(searchParam !== undefined ? { searchParam } : {}),
   };
 }
 
@@ -359,7 +406,10 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
         fail("E-IR", `Sealed queries ${JSON.stringify(prevUser)} and ${JSON.stringify(rec.alias)} compile to identical hash ${rec.hash}; export a single alias.`);
       }
       // User query matches an option-only query: keep its hash and promote the user alias/metadata.
-      orderedRecords[existingIdx] = rec;
+      const prevOpt = orderedRecords[existingIdx]!;
+      orderedRecords[existingIdx] = prevOpt.searchParam && !rec.searchParam
+        ? { ...rec, searchParam: prevOpt.searchParam }
+        : rec;
       userHashes.set(rec.hash, rec.alias);
     };
 
@@ -373,7 +423,7 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
         for (const [pName, optFrame] of Object.entries(paramMap)) {
           if (FORBIDDEN_KEYS.has(pName)) fail("E-IR", `Forbidden parameter key ${JSON.stringify(pName)} in parameterOptions.`);
           const optAlias = `${qAlias}__options__${pName}`;
-          const optRec = compileOne(optAlias, optFrame, cat, options);
+          const optRec = compileOne(optAlias, optFrame, cat, options, undefined, true);
           if ((options.target === "endpoints" || options.target === "handlers") && !options.acknowledgeCountDisclosure) {
             if (optRec.columns.some((c) => c.name === "count")) {
               warnings.push(
@@ -406,6 +456,7 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
         parameters: r.parameters,
         columns: r.columns,
         ...(r.cacheTtlSeconds !== undefined ? { cacheTtlSeconds: r.cacheTtlSeconds } : {}),
+        ...(r.searchParam !== undefined ? { searchParam: r.searchParam } : {}),
       };
       if (options.target === "endpoints" || options.target === "handlers") {
         return { ...base, route: `/q/${r.hash}` } as SealedRouteEntry;

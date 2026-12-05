@@ -69,7 +69,7 @@ const ISO_DATE_RE = /^(-?\d{4,6})-(\d{2})-(\d{2})$/;
 const ISO_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
 const DECIMAL_RE = /^([+-]?)(\d+)(?:\.(\d+))?$/;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const BASE_KEYS = new Set(["hash", "planHash", "alias", "compilerVersion", "parameters", "columns", "cacheTtlSeconds"]);
+const BASE_KEYS = new Set(["hash", "planHash", "alias", "compilerVersion", "parameters", "columns", "cacheTtlSeconds", "searchParam"]);
 const PARAM_KEYS = new Set(["name", "type", "required", "many", "options"]);
 const COL_KEYS = new Set(["name", "type"]);
 
@@ -225,6 +225,11 @@ export const verifyManifest: (manifest: unknown) => SealManifest = takes("verify
       return Object.freeze({ name: nonEmptyStr(c["name"], "column.name"), type: typeText(c["type"]) });
     });
 
+    const searchParam = item["searchParam"] !== undefined ? paramName(item["searchParam"]) : undefined;
+    if (searchParam !== undefined && !pNames.has(searchParam)) {
+      fail("E-IR", `entry.searchParam ${JSON.stringify(searchParam)} in ${alias} is not a declared parameter.`);
+    }
+
     const base = {
       hash,
       planHash,
@@ -233,6 +238,7 @@ export const verifyManifest: (manifest: unknown) => SealManifest = takes("verify
       parameters: Object.freeze(parameters),
       columns: Object.freeze(columns),
       ...(cacheTtlSeconds !== undefined ? { cacheTtlSeconds } : {}),
+      ...(searchParam !== undefined ? { searchParam } : {}),
     };
 
     if (target === "endpoints" || target === "handlers") {
