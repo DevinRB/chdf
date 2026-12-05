@@ -21,6 +21,7 @@ import {
   count,
   createModel,
   desc,
+  dictGet,
   expr,
   fn,
   fromRequest,
@@ -1441,7 +1442,34 @@ orders.filter((r) => r.symbol.str.contains(123));
 orders.filter((r) => r.symbol.str.like(r.symbol));
 const m3SafDtype: ChDtype = { kind: "simpleAggregateFunction", fn: "sum", inner: { kind: "int", bits: 64, signed: false } };
 
-const m2Ergonomics = [m2Now, m2Rounded, m2RoundedAgg, m2Concat, m2Diff, keyedTbl, m3StrParams, m3SafDtype];
+// M3 owner rulings (decision 0111): core typed dictGet (O-20) and values/describe opt-in window (O-22).
+const m3DictFrame = orders.assign((r) => ({
+  venueOpaque: dictGet("ref.venues", "name", r.venue_id),
+  venueStr: dictGet<TStr, false>("ref.venues", "name", r.venue_id, { default: "UNKNOWN" }).str.upper(),
+  venueNull: dictGet("ref.venues", "name", r.venue_id, { orNull: true }),
+  composite: dictGet("ref.rates", "rate", [r.symbol, r.venue_id], { default: param("fallback") }),
+}));
+type M3Dict = typeof m3DictFrame extends Frame<infer S> ? S : never;
+assert<Equal<M3Dict["venueOpaque"], ColType<TOpaque, boolean>>>();
+assert<Equal<M3Dict["venueStr"], ColType<TStr, false>>>();
+// @ts-expect-error dictGet rejects combining orNull and default
+dictGet("ref.venues", "name", orders.c.venue_id, { orNull: true, default: "x" });
+// @ts-expect-error dictGet requires at least one key in a composite tuple
+dictGet("ref.venues", "name", []);
+
+async function m3WindowDiscovery() {
+  const wVals = await orders.values("symbol", { window: "7d", limit: 20 });
+  assert<Equal<typeof wVals.values[number]["label"], string | undefined>>();
+  await orders.values("symbol", { window: [24, "hour"] });
+  const wDesc = await orders.describe({ window: "7d", columns: ["px"] });
+  assert<Equal<typeof wDesc.columns[number]["column"], "px">>();
+  // @ts-expect-error values({ window }) requires a fixed duration, not a calendar duration
+  await orders.values("symbol", { window: "1mo" });
+  // @ts-expect-error describe({ window }) requires a fixed duration, not a calendar duration
+  await orders.describe({ window: "1mo" });
+}
+
+const m2Ergonomics = [m2Now, m2Rounded, m2RoundedAgg, m2Concat, m2Diff, keyedTbl, m3StrParams, m3SafDtype, m3DictFrame, m3WindowDiscovery];
 
 export {
   forged,

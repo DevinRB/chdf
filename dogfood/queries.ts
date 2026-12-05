@@ -8,7 +8,7 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { ago, count, desc, expr, law, lit, now, param, rank, t, where, type AnyFrame } from "../src/index.ts";
+import { ago, count, desc, dictGet, expr, law, lit, now, param, rank, t, where, type AnyFrame } from "../src/index.ts";
 import { ts } from "../src/packs/ts.ts";
 import { db, sdb } from "./model.ts";
 
@@ -550,6 +550,19 @@ export const questions: readonly Question[] = [
       issues
         .filter({ state: "open" }, (r) => [r.title.str.contains(param.optional("q")), r.title.str.like(param.optional("pat"))])
         .select("number", "title", "milestone", "status")
+        .sortBy("number"),
+  },
+  {
+    id: "pull-issue-labels",
+    asks: "For each open pull request, what issue title does it close (looked up via dictionary)?",
+    // Exercises typed core dictGet AST node with Nullable(UInt32) -> UInt64 widening and orNull guard (O-20, decision 0111).
+    frame: () =>
+      pulls
+        .filter({ state: "open" })
+        .assign((r) => ({
+          issue_title: dictGet("chdf.issue_labels", "title", r.closes, { orNull: true }),
+        }))
+        .select("number", "title", "closes", "issue_title")
         .sortBy("number"),
   },
 ];

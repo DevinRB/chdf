@@ -27,7 +27,7 @@ import { fetchRows, lawRows, memberRows, type Rows } from "./export.ts";
 import { fixture, NOW } from "./fixture.ts";
 import { db } from "./model.ts";
 import { questions, type Question } from "./queries.ts";
-import { DATABASE, ddl, type TableName } from "./tables.ts";
+import { DATABASE, ddl, dictionaryDdl, type TableName } from "./tables.ts";
 
 export interface Answer {
   readonly id: string;
@@ -53,6 +53,7 @@ export function load(rows: Rows): Engine {
     engine.exec(ddl(table));
     engine.load(`${DATABASE}.\`${table}\``, rows[table]);
   }
+  for (const stmt of dictionaryDdl()) engine.exec(stmt);
   return engine;
 }
 

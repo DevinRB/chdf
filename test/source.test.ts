@@ -297,3 +297,22 @@ test("§5.4, L15 [fixture]: canonical source prints now() and now(date:) instead
   assert.equal(planHash(parseSource(srcRich, SAFE)), planHash(rich.toIR()));
 });
 
+test("L11, L15 [fixture]: canonical source (§5.4) round-trips dictGet (single key, composite key, orNull, default) in safe mode (O-20, decision 0111)", () => {
+  const cases = [
+    "chdf 0.5.0\nscan(market, trades)\n  .select(label: dictGet('ref.venues', 'name', venue_id))\n",
+    "chdf 0.5.0\nscan(market, trades)\n  .select(label: dictGet('ref.venues', 'name', venue_id, orNull: true))\n",
+    "chdf 0.5.0\nscan(market, trades)\n  .select(label: dictGet('ref.venues', 'name', venue_id, default: 'unknown':String))\n",
+    "chdf 0.5.0\nscan(market, trades)\n  .select(rate: dictGet('ref.fx', 'rate', [ccy, day], default: $fallback:Float64))\n",
+  ];
+  for (const text of cases) {
+    assert.ok(grammarReads(text), `spec/source.ebnf rejected:\n${text}`);
+    const parsed = parseSource(text, SAFE);
+    assert.equal(toSource(parsed), text);
+    assert.equal(roundTrip(parsed, SAFE), undefined);
+  }
+  // Safe mode rejects combining orNull and default on the same dictGet node.
+  assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, trades).select(v: dictGet('d', 'a', k, orNull: true, default: 'x':String))", SAFE)), "E-IR");
+  assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, trades).select(v: dictGet('d', 'a', []))", SAFE)), "E-IR");
+});
+
+

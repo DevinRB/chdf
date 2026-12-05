@@ -888,6 +888,19 @@ export type ExprNode =
    */
   | { readonly kind: "builtin"; readonly name: Builtin; readonly args: readonly ExprNode[]; readonly options: BuiltinOptions }
   /**
+   * A ClickHouse dictionary lookup (`dictGet` / `dictGetOrNull` / `dictGetOrDefault`, O-20, decision 0111).
+   * Safe in `loadPlan` safe mode (L11), non-opaque to roles and causality, and validated offline against
+   * `CatalogSnapshot.dictionaries` in Pass 1 (`dictionary` is `"database.name"` or unambiguous `"name"`).
+   */
+  | {
+      readonly kind: "dictGet";
+      readonly dictionary: string;
+      readonly attribute: Ident;
+      readonly keys: readonly ExprNode[];
+      readonly default?: ExprNode;
+      readonly orNull?: true;
+    }
+  /**
    * Lets `arr.map`, `arr.filter` and a `call` take a function, so a solver
    * needs no node of its own. A variable is named by its level: `v` and the
    * number of lambda variables already in scope where it is bound (§3.1 rule 5).
@@ -1966,6 +1979,41 @@ export declare function when<T extends ValidType, N extends boolean>(
   otherwise?: Typed<"row", T, boolean> | Lit<T> | null,
 ): Expr<T, boolean>;
 
+/** Value accepted as a dictionary lookup key or default expression (O-20, decision 0111). */
+export type DictKeyInput = RowValue | number | bigint | string | boolean | Date | Placeholder<string, boolean>;
+
+/** Options for `dictGet(dictionary, attribute, key, options)` (O-20, decision 0111). */
+export type DictGetOptions =
+  | {
+      /** Return NULL when the key is absent (`dictGetOrNull`). Mutually exclusive with `default`. */
+      readonly orNull?: true;
+      readonly default?: never;
+    }
+  | {
+      readonly orNull?: false;
+      /** Fallback expression or literal when the key is absent (`dictGetOrDefault`). Mutually exclusive with `orNull`. */
+      readonly default?: DictKeyInput | null;
+    };
+
+/**
+ * Typed ClickHouse dictionary lookup (O-20, decision 0111). Safe in `loadPlan` safe mode (L11),
+ * non-opaque to roles and causality, and validated offline against `CatalogSnapshot.dictionaries`
+ * in Pass 1 (no `.as(type)` required). Supply an optional static type parameter (`dictGet<TStr>(...)`)
+ * when static accessors such as `.str` are needed before compilation.
+ */
+export declare function dictGet(
+  dictionary: string,
+  attribute: string,
+  key: DictKeyInput | readonly [DictKeyInput, ...DictKeyInput[]],
+  options?: DictGetOptions,
+): Expr<TOpaque, boolean>;
+export declare function dictGet<T extends ValidType, N extends boolean = boolean>(
+  dictionary: string,
+  attribute: string,
+  key: DictKeyInput | readonly [DictKeyInput, ...DictKeyInput[]],
+  options?: DictGetOptions,
+): Expr<T, N>;
+
 /** Something a template may interpolate: an expression splices in, anything else binds as a parameter. */
 export type Interpolation = RowValue | number | bigint | string | boolean | Date | null;
 
@@ -2459,6 +2507,12 @@ export type ValuesOptions = DistinctValuesOptions & {
   readonly limit?: number;
   /** "bounded" (default) reads at most `budget.discoveryRows`. "full" reads everything under the cost guard. */
   readonly scan?: "bounded" | "full";
+  /**
+   * Optional recency window (`last(window)`) over the frame's `eventTime` role (O-22, decision 0111).
+   * Applied before the discovery row bound so MergeTree time keys can prune partitions/granules.
+   * Marks `complete: false` because it samples a time slice of the frame (L6); requires an `eventTime` role.
+   */
+  readonly window?: FixedDurationInput;
 } & (
   | {
       /**
@@ -2499,6 +2553,11 @@ export interface DescribeOptions<S extends Schema> {
   /** Exact distinct counts instead of approximate ones (S11). */
   readonly exact?: boolean;
   readonly scan?: "bounded" | "full";
+  /**
+   * Optional recency window (`last(window)`) over the frame's `eventTime` role (O-22, decision 0111).
+   * Applied before the discovery row bound and marks `complete: false` (L6); requires an `eventTime` role.
+   */
+  readonly window?: FixedDurationInput;
 }
 
 export interface ColumnSummary<K extends string = string> {
@@ -2774,7 +2833,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
   ): Promise<ValueList<JsOf<S[K]>>>;
   /** A summary per column: NULLs, NaNs, distinct count, range and most frequent values. */
   describe<const K extends keyof S & string = keyof S & string>(
-    options?: { readonly columns?: readonly K[]; readonly top?: number; readonly exact?: boolean; readonly scan?: "bounded" | "full" } & ExecOptions,
+    options?: { readonly columns?: readonly K[]; readonly top?: number; readonly exact?: boolean; readonly scan?: "bounded" | "full"; readonly window?: FixedDurationInput } & ExecOptions,
   ): Promise<Profile<K>>;
 
   // ---- terminals ----

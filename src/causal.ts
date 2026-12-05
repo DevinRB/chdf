@@ -273,6 +273,10 @@ export function checkCausalPlan(
         if (n.otherwise) fn(n.otherwise, [...p, "otherwise"]);
         return;
       case "at": fn(n.base, [...p, "base"]); fn(n.key, [...p, "key"]); return;
+      case "dictGet":
+        n.keys.forEach((k, i) => fn(k, [...p, "keys", i]));
+        if (n.default) fn(n.default, [...p, "default"]);
+        return;
       case "builtin": n.args.forEach((a, i) => fn(a, [...p, "args", i])); return;
       case "lambda": fn(n.body, [...p, "body"]); return;
       case "agg":

@@ -15,7 +15,7 @@
 import type { Advisory, CausalCertificate, Codec, ExecOptions, FixedDuration, FrameInfo, FrameRoles, Ledger, Roles, Table as ResultTable, TableRoles } from "../spec/contracts.ts";
 import { bind, compile } from "./bind.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
-import { illFormed } from "./classify.ts";
+import { catalogDictionaries, exprDictionaries, illFormed, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
 import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, list, natural, nodeType, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
 import { JOINED, within } from "./formula.ts";
@@ -34,8 +34,23 @@ import { canonical, duration, fixedDuration } from "./value.ts";
 type Namespace = Readonly<Record<string, Ex>>;
 type Builder<T> = (...rows: readonly Namespace[]) => T;
 
+function dictsOfSources(sources: ReadonlyMap<string, readonly Col[]>, ...extras: (readonly ResolvedDictionary[] | undefined)[]): readonly ResolvedDictionary[] | undefined {
+  let first: readonly ResolvedDictionary[] | undefined;
+  let merged: Map<string, ResolvedDictionary> | undefined;
+  const add = (list: readonly ResolvedDictionary[] | undefined): void => {
+    if (!list?.length) return;
+    if (!first) { first = list; return; }
+    if (list === first) return;
+    if (!merged) { merged = new Map(); for (const d of first) merged.set(d.fullName, d); }
+    for (const d of list) merged.set(d.fullName, d);
+  };
+  for (const cols of sources.values()) add(catalogDictionaries.get(cols));
+  for (const extra of extras) add(extra);
+  return merged ? Object.freeze([...merged.values()]) : first;
+}
+
 /** `side` is for the two rows a join's callback is handed: a reference taken from one carries its side (spec §5.1). */
-function namespace(cols: readonly Col[], reuse?: Namespace, side?: "left" | "right"): Namespace {
+function namespace(cols: readonly Col[], reuse?: Namespace, side?: "left" | "right", dicts?: readonly ResolvedDictionary[]): Namespace {
   const c = Object.create(null) as Record<string, Ex>;
   // Counted, not `for … of`: the iterator costs one 40-byte object a column on V8 (experiments/E1).
   for (let i = 0; i < cols.length; i++) {
@@ -44,9 +59,18 @@ function namespace(cols: readonly Col[], reuse?: Namespace, side?: "left" | "rig
     if (col.name in c) fail("E-DUPCOL", `Duplicate output column name ${JSON.stringify(col.name)}.`);
     const before = reuse?.[col.name];
     // A column a verb did not change keeps its expression: a reference carries no lineage (spec §5.1).
-    c[col.name] = before && before.rt === col.rt && before.node.kind === "col" ? before : new Ex(Object.freeze(side ? { kind: "col", name: col.name, side } : { kind: "col", name: col.name }), "row", col.rt);
+    let ex: Ex;
+    if (before && before.rt === col.rt && before.node.kind === "col") {
+      ex = before;
+    } else {
+      ex = new Ex(Object.freeze(side ? { kind: "col", name: col.name, side } : { kind: "col", name: col.name }), "row", col.rt);
+      if (dicts) exprDictionaries.set(ex, dicts);
+    }
+    c[col.name] = ex;
   }
-  return Object.freeze(c);
+  const frozen = Object.freeze(c);
+  if (dicts) scopeDictionaries.set(frozen, dicts);
+  return frozen;
 }
 
 /**
@@ -200,7 +224,7 @@ export let proofOf: (frame: Fr) => Proof;
 /** The frame `node` makes over `source`, with the columns given: for pass 1, which types the keys and the measures of an aggregation itself. */
 export let after: (source: Fr, node: PlanNode, cols: readonly Col[], others?: readonly Fr[]) => Fr;
 /** Attach an offline frame to a connection, keeping its bindings, cache, roles and proof (§4.1). */
-export let attachFrame: (frame: Fr, exec: FrameExecutor) => Fr;
+export let attachFrame: (frame: Fr, exec: FrameExecutor, dicts?: readonly ResolvedDictionary[]) => Fr;
 /** Read the attached executor of a frame, if any. */
 export let execOf: (frame: Fr) => FrameExecutor | undefined;
 /** Read the cache TTL/quantize specification attached to a frame, if any (§11.2, §11.3). */
@@ -242,6 +266,7 @@ export class Fr {
   readonly #facts: Facts;
   readonly #proof: Proof;
   readonly #exec: FrameExecutor | undefined;
+  readonly #dicts: readonly ResolvedDictionary[] | undefined;
 
   static {
     Object.defineProperty(Fr.prototype, FRAME_BRAND, { value: true });
@@ -253,28 +278,34 @@ export class Fr {
     factsOf = (frame) => frame.#facts;
     proofOf = (frame) => frame.#proof;
     after = (source, node, cols, others) => source.#make(node, cols, others);
-    attachFrame = (frame, exec) => new Fr(frame.node, frame.cols, frame.#sources, frame.#bindings, frame.c, frame.#cache, frame.#facts, frame.#proof, exec);
+    attachFrame = (frame, exec, dicts) => {
+      const mergedDicts = dicts?.length ? dictsOfSources(frame.#sources, frame.#dicts, dicts) : frame.#dicts;
+      const nextC = mergedDicts === scopeDictionaries.get(frame.c) ? frame.c : namespace(frame.cols, frame.c, undefined, mergedDicts);
+      return new Fr(frame.node, frame.cols, frame.#sources, frame.#bindings, nextC, frame.#cache, frame.#facts, frame.#proof, exec, mergedDicts);
+    };
     execOf = (frame) => frame.#exec;
     cacheOf = (frame) => frame.#cache;
-    boundFrame = (frame, bound) => new Fr(boundLeaves(frame.node, bound), frame.cols, frame.#sources, frame.#bindings, frame.c, frame.#cache, frame.#facts, frame.#proof, frame.#exec);
+    boundFrame = (frame, bound) => new Fr(boundLeaves(frame.node, bound), frame.cols, frame.#sources, frame.#bindings, frame.c, frame.#cache, frame.#facts, frame.#proof, frame.#exec, frame.#dicts);
     frameFromNode = (node, like) => {
       const checked = loadPlan({ irVersion: IR_VERSION, root: node }, { mode: "trusted" }).root;
-      const bound = bind(checked, like.#sources, like.#bindings, undefined, true);
-      return new Fr(checked, bound.cols, like.#sources, like.#bindings, undefined, like.#cache, bound.facts, bound.proof, like.#exec);
+      const bound = bind(checked, like.#sources, like.#bindings, undefined, true, like.#dicts);
+      return new Fr(checked, bound.cols, like.#sources, like.#bindings, undefined, like.#cache, bound.facts, bound.proof, like.#exec, like.#dicts);
     };
   }
 
   /** Without `facts` the frame is a scan, and its roles are the ones a catalog declared for its columns, or none. */
-  constructor(node: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, c?: Namespace, cache?: Cache, facts?: Facts, proof?: Proof, exec?: FrameExecutor) {
+  constructor(node: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, c?: Namespace, cache?: Cache, facts?: Facts, proof?: Proof, exec?: FrameExecutor, dicts?: readonly ResolvedDictionary[]) {
     this.node = node;
     this.cols = cols;
-    this.c = c ?? namespace(cols);
+    const resolvedDicts = dicts ?? dictsOfSources(sources);
+    this.c = c ?? namespace(cols, undefined, undefined, resolvedDicts);
     this.#sources = sources;
     this.#bindings = bindings;
     this.#cache = cache;
     this.#facts = facts ?? DECLARED.get(cols) ?? NONE;
     this.#proof = proof ?? NO_PROOF;
     this.#exec = exec;
+    this.#dicts = resolvedDicts;
     registerFramePinned(this, this.#facts.pinned);
     // A table of a catalog has more to say of itself before it is frozen.
     if (new.target === Fr) Object.freeze(this);
@@ -292,9 +323,11 @@ export class Fr {
     // The cache and executor travel as bindings do. Of two frames that meet, this one's, and else the first of the others that has one.
     let cache = this.#cache;
     let exec = this.#exec;
+    let extraDicts = this.#dicts;
     for (const other of others) {
       cache ??= other.#cache;
       exec ??= other.#exec;
+      if (other.#dicts && other.#dicts !== extraDicts) extraDicts = dictsOfSources(sources, extraDicts, other.#dicts);
       for (const [name, value] of other.#bindings) {
         if (bindings.has(name) && !Object.is(bindings.get(name), value)) fail("E-PARAM", `Parameter ${JSON.stringify(name)} is bound to conflicting values on the two inputs.`);
       }
@@ -313,7 +346,9 @@ export class Fr {
             checkCausalPlan(node.source, scanInfoFrom(sources, DECLARED), { granularity, ...(allowLookahead ? { allowLookahead } : {}) }).certificate
         : undefined;
     const proof = prove(node, proofs ?? [this.#proof, ...others.map((other) => other.#proof)], [this.#facts, ...others.map((other) => other.#facts)], cols, facts.verb, causalCheck);
-    return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, same ? this.c : namespace(cols, this.c), cache, facts, proof, exec);
+    const nextDicts = others.length ? dictsOfSources(sources, extraDicts) : this.#dicts;
+    const nextC = same && nextDicts === scopeDictionaries.get(this.c) ? this.c : namespace(cols, this.c, undefined, nextDicts);
+    return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, nextC, cache, facts, proof, exec, nextDicts);
   }
 
   #has(name: unknown): Col {
@@ -717,10 +752,14 @@ export class Fr {
         ? origWhere
         : (leftRow: Namespace, _renamedRightRow: Namespace) => {
             const mappedRight = Object.create(null) as Record<string, Ex>;
+            const rightDicts = scopeDictionaries.get(_renamedRightRow) ?? dictsOfSources(right.#sources, right.#dicts);
             for (const col of right.cols) {
               const targetName = rightNameToTarget.get(col.name) ?? col.name;
-              mappedRight[col.name] = new Ex(Object.freeze({ kind: "col", name: targetName, side: "right" }), "row", col.rt);
+              const ex = new Ex(Object.freeze({ kind: "col", name: targetName, side: "right" }), "row", col.rt);
+              if (rightDicts?.length) exprDictionaries.set(ex, rightDicts);
+              mappedRight[col.name] = ex;
             }
+            if (rightDicts?.length) scopeDictionaries.set(mappedRight, rightDicts);
             Object.freeze(mappedRight);
             return call(origWhere, "where", leftRow, mappedRight);
           };
@@ -729,7 +768,12 @@ export class Fr {
     const { other, on, how, rightSuffix, cols } = this.#pair(right, options, "join", 1, ...JOINS);
     const knownAt = options.knownAt === "later" ? this.#later(other, how) : undefined;
     const where: Node[] = [];
-    if (options.where !== undefined) criteria(call(options.where, "where", namespace(this.cols, undefined, "left"), namespace(other.cols, undefined, "right")), where, JOINED);
+    if (options.where !== undefined) {
+      const joinSources = new Map(this.#sources);
+      for (const [k, v] of other.#sources) joinSources.set(k, v);
+      const joinDicts = dictsOfSources(joinSources, this.#dicts, other.#dicts);
+      criteria(call(options.where, "where", namespace(this.cols, undefined, "left", joinDicts), namespace(other.cols, undefined, "right", joinDicts)), where, JOINED);
+    }
     const node: PlanNode = {
       kind: "join",
       how,
@@ -790,7 +834,9 @@ export class Fr {
     const [mine, theirs] = list(options?.time).map((name, i) => (i ? other : this).#has(name));
     if (!mine || !theirs || !/time|date|any/.test(mine.rt.kind) || !comparable(mine.rt, theirs.rt)) return fail("E-TYPE", "asofJoin() requires time: [leftCol, rightCol] with comparable date or time columns (S20).");
     // The right row as the join sees it: what orders it and what validates it are references to the right side.
-    const sided = namespace(other.cols, undefined, "right");
+    const asofSources = new Map(this.#sources);
+    for (const [k, v] of other.#sources) asofSources.set(k, v);
+    const sided = namespace(other.cols, undefined, "right", dictsOfSources(asofSources, this.#dicts, other.#dicts));
     const tieBreak = options.tieBreak === "unique" ? "unique" : Object.freeze(other.#names(options.tieBreak, "tieBreak").map((name) => sortKey(name, () => sided[name]!.node)));
     const status: Col[] = [];
     let validate: { valid: Node; statusAs: string } | null = null;
@@ -900,7 +946,7 @@ export class Fr {
   bind(values: Record<string, unknown>): Fr {
     const next = new Map(this.#bindings);
     for (const [name, value] of entries(values, "bind")) next.set(name, value);
-    return new Fr(this.node, this.cols, this.#sources, next, this.c, this.#cache, this.#facts, this.#proof, this.#exec);
+    return new Fr(this.node, this.cols, this.#sources, next, this.c, this.#cache, this.#facts, this.#proof, this.#exec, this.#dicts);
   }
 
   /**
@@ -910,7 +956,7 @@ export class Fr {
   cached(ttl: unknown, options?: { quantize?: unknown }): Fr {
     const quantize = options?.quantize;
     const cache: Cache = Object.freeze({ ttl: fixedDuration(ttl), ...(quantize === undefined ? {} : { quantize: fixedDuration(quantize) }) });
-    return new Fr(this.node, this.cols, this.#sources, this.#bindings, this.c, cache, this.#facts, this.#proof, this.#exec);
+    return new Fr(this.node, this.cols, this.#sources, this.#bindings, this.c, cache, this.#facts, this.#proof, this.#exec, this.#dicts);
   }
 
   // ---- inspection, no network ------------------------------------------------
@@ -929,6 +975,7 @@ export class Fr {
       rewrites: options?.rewrites !== false,
       ...(now === undefined ? {} : { now }),
       codec,
+      ...(this.#dicts ? { dicts: this.#dicts } : {}),
     });
   }
 
@@ -949,7 +996,7 @@ export class Fr {
    */
   advise(): readonly Advisory[] {
     const advice: Advisory[] = [];
-    bind(this.node, this.#sources, this.#bindings, advice);
+    bind(this.node, this.#sources, this.#bindings, advice, false, this.#dicts);
     return Object.freeze(advice);
   }
 
@@ -1072,8 +1119,8 @@ export function tableRef(database: string, table: string, columns?: Record<strin
 }
 
 /** Build a source frame for connection.view, connection.inline, or connection.query. */
-export function sourceFrame(node: PlanNode, cols: readonly Col[], bindings: ReadonlyMap<string, unknown>, exec?: FrameExecutor): Fr {
-  return new Fr(Object.freeze(node), Object.freeze([...cols]), new Map(), bindings, undefined, undefined, undefined, undefined, exec);
+export function sourceFrame(node: PlanNode, cols: readonly Col[], bindings: ReadonlyMap<string, unknown>, exec?: FrameExecutor, dicts?: readonly ResolvedDictionary[]): Fr {
+  return new Fr(Object.freeze(node), Object.freeze([...cols]), new Map(), bindings, undefined, undefined, undefined, undefined, exec, dicts);
 }
 
 // A terminal on a frame with no connection is E-OFFLINE (spec §4.1).
@@ -1108,8 +1155,8 @@ strict(Fr.prototype, {
   collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS}`,
   stream: `1 ${EXEC_OPTS}`, toArrow: `1 ${EXEC_OPTS}`, schema: `1 ${EXEC_OPTS}`, estimate: `1 ${EXEC_OPTS}`,
   explain: `1 ${EXEC_OPTS} indexes`,
-  values: `2 search match ignoreCase dropNull limit scan counts order ${EXEC_OPTS}`,
-  describe: `1 columns top exact scan ${EXEC_OPTS}`,
+  values: `2 search match ignoreCase dropNull limit scan window counts order ${EXEC_OPTS}`,
+  describe: `1 columns top exact scan window ${EXEC_OPTS}`,
 });
 strict(Table.prototype, { open: 0 });
 Object.freeze(Fr.prototype);

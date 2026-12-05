@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { ago, aggFn, canonicalize, catalog, connect, count, denseRank, fn, law, lit, loadPlan, now, param, rank, rowNumber, sql, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
+import { ChdfError, ago, aggFn, canonicalize, catalog, connect, count, denseRank, dictGet, fn, law, lit, loadPlan, now, param, rank, rowNumber, sql, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
 import { pull } from "../tools/pull.ts";
 import { corpus } from "./corpus.ts";
 import { setParams, type Row } from "../dogfood/engine.ts";
@@ -4573,6 +4573,277 @@ test("§6.1, §6.2 [fixture]: SimpleAggregateFunction(f, T) columns unwrap to T 
     await conn.disconnect();
   }
   db.exec("DROP DATABASE IF EXISTS m3_saf_db");
+});
+
+test("L8, L9, L11, L15 [fixture]: dictGet() (§4.3) validates offline, lowers with bound dict/attr params, guards nullable & composite keys on 26.8/26.11, stays non-opaque to ledger and checkCausal, and works in safe-mode loadPlan (O-20, decision 0111)", () => {
+  const codeOf = (run: () => unknown): string => {
+    try {
+      run();
+      return "ok";
+    } catch (err) {
+      assert.ok(err instanceof ChdfError, String(err));
+      return err.code;
+    }
+  };
+  db.exec("DROP DATABASE IF EXISTS m3_dict_db");
+  db.exec("CREATE DATABASE m3_dict_db");
+  try {
+    db.exec(`CREATE TABLE m3_dict_db.venues_src (id UInt64, name String, tags Array(String)) ENGINE = Memory`);
+    db.exec(`INSERT INTO m3_dict_db.venues_src VALUES (1, 'New York', ['lit','us']), (2, 'London', ['eu'])`);
+    db.exec(`CREATE DICTIONARY m3_dict_db.venues (
+      id UInt64,
+      name String DEFAULT 'FALLBACK',
+      tags Array(String) DEFAULT '[]'
+    ) PRIMARY KEY id
+      SOURCE(CLICKHOUSE(DB 'm3_dict_db' TABLE 'venues_src'))
+      LAYOUT(FLAT())
+      LIFETIME(0)`);
+
+    db.exec(`CREATE TABLE m3_dict_db.rates_src (ccy String, tier UInt32, rate Float64) ENGINE = Memory`);
+    db.exec(`INSERT INTO m3_dict_db.rates_src VALUES ('USD', 1, 1.0), ('EUR', 2, 1.08)`);
+    db.exec(`CREATE DICTIONARY m3_dict_db.rates (
+      ccy String,
+      tier UInt32,
+      rate Float64 DEFAULT -1.0
+    ) PRIMARY KEY ccy, tier
+      SOURCE(CLICKHOUSE(DB 'm3_dict_db' TABLE 'rates_src'))
+      LAYOUT(COMPLEX_KEY_HASHED())
+      LIFETIME(0)`);
+
+    db.exec(`CREATE TABLE m3_dict_db.orders (
+      id UInt32,
+      ts DateTime64(3, 'UTC'),
+      venue_id UInt32,
+      opt_venue Nullable(UInt32),
+      ccy Enum8('USD' = 1, 'EUR' = 2, 'GBP' = 3),
+      lc_ccy LowCardinality(String),
+      opt_ccy Nullable(String),
+      tier UInt32,
+      opt_tier Nullable(UInt32)
+    ) ENGINE = Memory`);
+    db.exec(`INSERT INTO m3_dict_db.orders VALUES
+      (1, '2026-01-01 00:00:00.000', 1, 1, 'USD', 'USD', 'USD', 1, 1),
+      (2, '2026-01-01 00:01:00.000', 2, 99, 'EUR', 'EUR', NULL, 2, 2),
+      (3, '2026-01-01 00:02:00.000', 99, NULL, 'GBP', 'GBP', 'EUR', 1, NULL)`);
+
+    const snap = pull(db, ["m3_dict_db"], { pulledAt: "2026-12-04T00:00:00Z", stats: false });
+    assert.deepEqual(snap.dictionaries.map((d) => `${d.database}.${d.name}`).sort(), ["m3_dict_db.rates", "m3_dict_db.venues"]);
+    const cat = catalog(snap);
+    const orders = (cat.db as any).m3_dict_db.orders;
+
+    const q = orders
+      .select((r: any) => ({
+        id: r.id,
+        // Unqualified unambiguous dictionary name resolves to "m3_dict_db.venues" for L9 independence.
+        v_raw: dictGet("venues", "name", r.venue_id),
+        v_null: dictGet("m3_dict_db.venues", "name", r.venue_id, { orNull: true }),
+        v_def: dictGet("m3_dict_db.venues", "name", r.venue_id, { default: param("fallback") }),
+        // Nullable single key + compound nullable key expression (avoids ClickHouse 26.8 Code 349).
+        opt_null: dictGet("m3_dict_db.venues", "name", r.opt_venue, { orNull: true }),
+        opt_def: dictGet("m3_dict_db.venues", "name", r.opt_venue, { default: "NONE" }),
+        opt_expr: dictGet("m3_dict_db.venues", "name", r.opt_venue.add(0), { orNull: true }),
+        // Composite key with Enum -> String, LowCardinality(String), and Nullable key components (avoids 26.8/26.11 Code 349).
+        r_enum: dictGet("m3_dict_db.rates", "rate", [r.ccy, r.tier], { orNull: true }),
+        r_lc: dictGet("m3_dict_db.rates", "rate", [r.lc_ccy, r.tier], { default: 0.0 }),
+        r_opt1: dictGet("m3_dict_db.rates", "rate", [r.opt_ccy, r.tier], { orNull: true }),
+        r_opt2: dictGet("m3_dict_db.rates", "rate", [r.ccy, r.opt_tier], { default: -9.5 }),
+      }))
+      .sortBy("id")
+      .bind({ fallback: "MISS" });
+
+    const compiled: CompiledQuery = q.sql();
+    // L8: dictionary and attribute names travel as bound String parameters, never interpolated string literals.
+    assert.doesNotMatch(compiled.sql, /'m3_dict_db\.venues'|'m3_dict_db\.rates'|'venues'/);
+    assert.ok(compiled.params.some((p) => p.type === "String" && p.value === "m3_dict_db.venues"));
+    assert.ok(compiled.params.some((p) => p.type === "String" && p.value === "m3_dict_db.rates"));
+    assert.ok(compiled.params.some((p) => p.name === "fallback" && p.type === "String" && p.value === "MISS"));
+    // Zero opaque ledger entries.
+    assert.equal(q.ledger().entries.filter((e: any) => e.verdict === "opaque").length, 0);
+    // L11 & L15: safe-mode loadPlan + catalog.frame(plan) compiles to byte-identical SQL.
+    const safeLoaded = loadPlan(canonicalize(q.toIR()), { mode: "safe" });
+    assert.equal((cat.frame(safeLoaded) as any).bind({ fallback: "MISS" }).sql().sql, compiled.sql);
+
+    // Execute across default and JIT-compiled expression settings.
+    const expected = [
+      { id: "1", v_raw: "New York", v_null: "New York", v_def: "New York", opt_null: "New York", opt_def: "New York", opt_expr: "New York", r_enum: "1", r_lc: "1", r_opt1: "1", r_opt2: "1" },
+      { id: "2", v_raw: "London", v_null: "London", v_def: "London", opt_null: null, opt_def: "NONE", opt_expr: null, r_enum: "1.08", r_lc: "1.08", r_opt1: null, r_opt2: "1.08" },
+      { id: "3", v_raw: "FALLBACK", v_null: null, v_def: "MISS", opt_null: null, opt_def: null, opt_expr: null, r_enum: null, r_lc: "0", r_opt1: null, r_opt2: null },
+    ];
+    for (const settings of [{}, { min_count_to_compile_expression: "0" }] as readonly Record<string, string>[]) {
+      assert.deepEqual(db.run(q, settings), expected, JSON.stringify(settings));
+    }
+
+    // Transparency to checkCausal(): past/current key passes; look-ahead key is caught.
+    const sequenced = orders.withRoles({ eventTime: "ts", tieBreakSeq: "id" });
+    const causalOk = sequenced.assign((r: any) => ({ lbl: dictGet("m3_dict_db.venues", "name", r.venue_id, { orNull: true }) })).checkCausal();
+    assert.equal(causalOk.ok, true);
+    const causalBad = sequenced.assign((r: any) => ({ lbl: dictGet("m3_dict_db.venues", "name", r.venue_id.shift(-1), { orNull: true }) })).checkCausal();
+    assert.equal(causalBad.ok, false);
+
+    // Offline validation errors: E-NAME for missing dict/attr/ambiguous dict; E-TYPE for bad arity/types/orNull/default.
+    assert.equal(codeOf(() => orders.select((r: any) => ({ x: dictGet("m3_dict_db.nope", "name", r.venue_id) })).sql()), "E-NAME");
+    assert.equal(codeOf(() => orders.select((r: any) => ({ x: dictGet("m3_dict_db.venues", "no_attr", r.venue_id) })).sql()), "E-NAME");
+    assert.equal(codeOf(() => orders.select((r: any) => ({ x: dictGet("m3_dict_db.rates", "rate", r.ccy) })).sql()), "E-TYPE");
+    assert.equal(codeOf(() => orders.select((r: any) => ({ x: dictGet("m3_dict_db.venues", "name", r.lc_ccy) })).sql()), "E-TYPE");
+    assert.equal(codeOf(() => orders.select((r: any) => ({ x: dictGet("m3_dict_db.venues", "tags", r.venue_id, { orNull: true }) })).sql()), "E-TYPE");
+    assert.equal(codeOf(() => orders.select((r: any) => ({ x: dictGet("m3_dict_db.venues", "name", r.venue_id, { default: r.opt_ccy }) })).sql()), "E-TYPE");
+    assert.equal(codeOf(() => orders.select((r: any) => ({ x: dictGet("m3_dict_db.venues", "name", r.venue_id, { orNull: true, default: "x" } as never) })).sql()), "E-TYPE");
+    // Ambiguous unqualified dictionary across two databases fails with E-NAME.
+    const dupSnap = {
+      ...snap,
+      dictionaries: [
+        ...snap.dictionaries,
+        { database: "other_db", name: "venues", keys: [["id", "UInt64"]] as const, attributes: [["name", "String"]] as const },
+      ],
+    };
+    const dupOrders = (catalog(dupSnap as any).db as any).m3_dict_db.orders;
+    assert.equal(codeOf(() => dupOrders.select((r: any) => ({ x: dictGet("venues", "name", r.venue_id) })).sql()), "E-NAME");
+  } finally {
+    db.exec("DROP DATABASE IF EXISTS m3_dict_db");
+  }
+});
+
+test("L8 [fixture]: values() (§4.3, §4.5) hydrates ValueItem.label via dictGet from dimension labels, and live connect() introspects dictionaries separately from tables (O-20, decision 0111)", async () => {
+  db.exec("DROP DATABASE IF EXISTS m3_lbl_db");
+  db.exec("CREATE DATABASE m3_lbl_db");
+  try {
+    db.exec("CREATE TABLE m3_lbl_db.venues_src (id UInt64, name String) ENGINE = Memory");
+    db.exec("INSERT INTO m3_lbl_db.venues_src VALUES (1, 'NYSE'), (2, 'NASDAQ')");
+    db.exec(`CREATE DICTIONARY m3_lbl_db.venues (
+      id UInt64,
+      name String DEFAULT ''
+    ) PRIMARY KEY id
+      SOURCE(CLICKHOUSE(DB 'm3_lbl_db' TABLE 'venues_src'))
+      LAYOUT(FLAT())
+      LIFETIME(0)`);
+    db.exec("CREATE TABLE m3_lbl_db.trades (venue_id Nullable(UInt32), px Float64) ENGINE = Memory");
+    db.exec("INSERT INTO m3_lbl_db.trades VALUES (1, 10.0), (1, 11.0), (2, 20.0), (99, 30.0), (NULL, 40.0)");
+
+    // Live connect() introspects Dictionary-engine rows into snapshot.dictionaries and keeps them out of info().tables.
+    const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: ["m3_lbl_db"] });
+    try {
+      const tableNames = conn.info().tables.map((tb) => tb.table).sort();
+      assert.deepEqual(tableNames, ["trades", "venues_src"]);
+
+      // Direct dictGet works on a live-connected table without manual snapshot pulling.
+      const direct = await (conn.db as any).m3_lbl_db.trades
+        .assign((r: any) => ({ venue_name: dictGet("m3_lbl_db.venues", "name", r.venue_id, { orNull: true }) }))
+        .sortBy("px")
+        .collect();
+      assert.deepEqual(
+        [...direct.rows()].map((r: any) => r.venue_name),
+        ["NYSE", "NYSE", "NASDAQ", null, null],
+      );
+
+      // Annotate dimension labels via conn.annotate() and check info() + values() with counts: true and counts: false.
+      const labeledConn = conn.annotate([
+        {
+          database: "m3_lbl_db",
+          table: "trades",
+          roles: { dimensions: [["venue_id", { labels: { dictionary: "m3_lbl_db.venues", attribute: "name" } }]] },
+        },
+      ]);
+      const tradesTbl = (labeledConn.db as any).m3_lbl_db.trades;
+      const fieldInfo = tradesTbl.info().fields.find((f: any) => f.name === "venue_id");
+      assert.deepEqual(fieldInfo.domain.labels, { dictionary: "m3_lbl_db.venues", attribute: "name" });
+
+      const counted = await tradesTbl.values("venue_id", { counts: true, order: "value" });
+      assert.deepEqual(counted.values, [
+        { value: 1, count: 2n, label: "NYSE" },
+        { value: 2, count: 1n, label: "NASDAQ" },
+        { value: 99, count: 1n },
+        { value: null, count: 1n },
+      ]);
+
+      const uncounted = await tradesTbl.values("venue_id", { counts: false });
+      assert.deepEqual(uncounted.values, [
+        { value: 1, label: "NYSE" },
+        { value: 2, label: "NASDAQ" },
+        { value: 99 },
+        { value: null },
+      ]);
+
+      // Attached offline tableRef with withRoles() also resolves dictionaries from the connection.
+      const attached = conn.attach(
+        tableRef("m3_lbl_db", "trades", { venue_id: t.Nullable(t.UInt32), px: t.Float64 }).withRoles({
+          dimensions: [["venue_id", { labels: { dictionary: "m3_lbl_db.venues", attribute: "name" } }]],
+        }),
+      );
+      const fromAttached = await attached.values("venue_id", { counts: false, dropNull: true });
+      assert.deepEqual(fromAttached.values, [
+        { value: 1, label: "NYSE" },
+        { value: 2, label: "NASDAQ" },
+        { value: 99 },
+      ]);
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    db.exec("DROP DATABASE IF EXISTS m3_lbl_db");
+  }
+});
+
+test("L6 [fixture]: values({ window }) and describe({ window }) (§4.5) narrow via eventTime before the discovery row bound, report complete=false with meta.asOf, and reject missing eventTime or calendar durations (O-22, decision 0111)", async () => {
+  db.exec("DROP DATABASE IF EXISTS m3_win_db");
+  db.exec("CREATE DATABASE m3_win_db");
+  try {
+    db.exec("CREATE TABLE m3_win_db.events (ts DateTime64(3, 'UTC'), tag String, val Int32) ENGINE = MergeTree ORDER BY ts");
+    db.exec(`INSERT INTO m3_win_db.events VALUES
+      ('2026-11-20 00:00:00.000', 'old_1', 100),
+      ('2026-11-21 00:00:00.000', 'old_2', 200),
+      ('2026-11-22 00:00:00.000', 'old_3', 300),
+      ('2026-12-04 10:00:00.000', 'new_a', 10),
+      ('2026-12-04 11:00:00.000', 'new_a', 20),
+      ('2026-12-04 11:30:00.000', 'new_b', 30)`);
+
+    const snap = pull(db, ["m3_win_db"], { pulledAt: "2026-12-04T12:00:00Z", stats: false });
+    const fixedNow = "2026-12-04T12:00:00Z";
+    const conn = buildConnection(snap, defaultCapabilities({ codec: "row_binary" }), db.transport(), { now: () => fixedNow });
+    try {
+      const events = (conn.db as any).m3_win_db.events.withRoles({ eventTime: "ts" });
+
+      // values({ window: "1d" }) excludes old rows, reports complete=false, and stamps meta.asOf.
+      const vals = await events.values("tag", { window: "1d", order: "value" });
+      assert.deepEqual(vals.values, [
+        { value: "new_a", count: 2n },
+        { value: "new_b", count: 1n },
+      ]);
+      assert.equal(vals.complete, false);
+      assert.equal(vals.meta.asOf, fixedNow);
+
+      // Even with scan: "full", window samples a time slice rather than the whole frame -> complete remains false (L6).
+      const valsFull = await events.values("tag", { window: "1d", scan: "full", order: "value" });
+      assert.equal(valsFull.complete, false);
+      assert.equal(valsFull.meta.asOf, fixedNow);
+
+      // Window narrows BEFORE the discoveryRows cap: even with discoveryRows: 2 (smaller than the 3 old rows), only recent values are read.
+      const valsTight = await events.values("tag", { window: "1d", budget: { discoveryRows: 2 } });
+      assert.ok(valsTight.values.length > 0 && valsTight.values.every((v: any) => String(v.value).startsWith("new_")));
+      assert.equal(valsTight.complete, false);
+
+      // describe({ window: "1d" }) profiles only the 3 recent rows and reports complete=false + meta.asOf.
+      const desc = await events.describe({ window: "1d", columns: ["tag", "val"] });
+      assert.equal(desc.rows, 3n);
+      assert.equal(desc.complete, false);
+      assert.equal(desc.meta.asOf, fixedNow);
+      const valSummary = desc.columns.find((c: any) => c.column === "val");
+      assert.equal(valSummary.min, "10");
+      assert.equal(valSummary.max, "30");
+
+      // Without eventTime role, window fails with E-TYPE.
+      const noTime = conn.attach(tableRef("m3_win_db", "events", { ts: t.DateTime64(3, "UTC"), tag: t.String, val: t.Int32 }));
+      await assert.rejects(() => noTime.values("tag", { window: "1d" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+      await assert.rejects(() => noTime.describe({ window: "1d" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+      // Calendar durations are rejected with E-TYPE.
+      await assert.rejects(() => events.values("tag", { window: "1mo" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+      await assert.rejects(() => events.describe({ window: "1mo" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    } finally {
+      await conn.disconnect();
+    }
+  } finally {
+    db.exec("DROP DATABASE IF EXISTS m3_win_db");
+  }
 });
 
 

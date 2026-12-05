@@ -401,6 +401,7 @@ class Machine {
       case "in": return this.#mentionsOmitted(node.arg) || node.values.some((value) => this.#mentionsOmitted(value));
       case "case": return node.branches.some(([c, v]) => this.#mentionsOmitted(c) || this.#mentionsOmitted(v)) || (node.otherwise !== null && this.#mentionsOmitted(node.otherwise));
       case "at": return this.#mentionsOmitted(node.base) || this.#mentionsOmitted(node.key);
+      case "dictGet": return node.keys.some((k) => this.#mentionsOmitted(k)) || (node.default !== undefined && this.#mentionsOmitted(node.default));
       case "lambda": return this.#mentionsOmitted(node.body);
       case "agg": return node.args.some((arg) => this.#mentionsOmitted(arg)) || (node.where !== null && this.#mentionsOmitted(node.where));
       case "builtin": return node.args.some((arg) => this.#mentionsOmitted(arg));
@@ -420,6 +421,7 @@ class Machine {
       case "in": return this.#loose(node.arg, cols);
       case "case": return node.branches.some(([c, v]) => this.#loose(c, cols) || this.#loose(v, cols)) || (node.otherwise !== null && this.#loose(node.otherwise, cols));
       case "at": return this.#loose(node.base, cols) || this.#loose(node.key, cols);
+      case "dictGet": return node.keys.some((k) => this.#loose(k, cols)) || (node.default !== undefined && this.#loose(node.default, cols));
       case "lambda": return this.#loose(node.body, cols);
       case "builtin": return node.args.some((arg) => this.#loose(arg, cols));
       case "agg": return /^(var|std|cov|corr)$/.test(node.kernel) || node.args.some((arg) => this.#loose(arg, cols));

@@ -110,6 +110,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   fn: "a server function, which only the server can evaluate: test/engine.test.ts pins what it lowers to",
   aggFn: "a server aggregate, which only the server can evaluate: test/engine.test.ts pins what it lowers to",
   sql: "a raw fragment, which only the server can read: test/engine.test.ts pins what it lowers to",
+  dictGet: "a server dictionary lookup, which only the server can evaluate (§4.3, decision 0111): test/engine.test.ts pins its lowering and runtime semantics",
   "Catalog.info": "describes a catalog's tables, not a part of a plan: test/info.test.ts holds it",
   "Frame.ledger": "a report of what a plan proves and relies on, not a part of it: test/evidence.test.ts holds it",
   "Frame.schema": "asks the server for the result schema, not a part of a plan: test/terminals.test.ts holds it",
@@ -882,7 +883,7 @@ test("reference interpreter matches pinned engine output for all dogfood queries
     const pinned = pinnedRows(question.id);
     if (!pinned) continue;
     const plan = JSON.parse(JSON.stringify(question.frame().toIR())) as Plan;
-    if (/"kind":"(call|aggCall|raw)"/.test(JSON.stringify(plan))) {
+    if (/"kind":"(call|aggCall|raw|dictGet)"/.test(JSON.stringify(plan))) {
       server.add(question.id);
       continue;
     }
@@ -892,7 +893,7 @@ test("reference interpreter matches pinned engine output for all dogfood queries
     assert.deepEqual([...answer.unspecified, ...answer.indeterminate], open[question.id] ?? [], question.id);
     answered++;
   }
-  assert.deepEqual([...server], ["opened-weeks"]);
+  assert.deepEqual([...server], ["opened-weeks", "pull-issue-labels"]);
   assert.equal(answered + server.size, questions.filter((q) => pinnedRows(q.id)).length);
   assert.ok(answered >= 13, `${answered} questions answer`);
 });

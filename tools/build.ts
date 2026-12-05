@@ -73,6 +73,7 @@ export declare const catalog: typeof C.catalog;
 export declare const lit: typeof C.lit;
 export declare const ago: typeof C.ago;
 export declare const when: typeof C.when;
+export declare const dictGet: typeof C.dictGet;
 export declare const law: typeof C.law;
 export declare const rolesOf: typeof C.rolesOf;
 export declare const expr: typeof C.expr;

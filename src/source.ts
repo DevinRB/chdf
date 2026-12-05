@@ -168,6 +168,11 @@ function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set())
     case "case": return `case(${args(...(node["branches"] as Json[]).map((branch) => ex(branch)), node["otherwise"] === null ? undefined : `else: ${ex(node["otherwise"]!)}`)})`;
     case "in": return `${ex(node["arg"]!)}.isIn(${(node["values"] as Json[]).map((v) => ex(v)).join(", ")})`;
     case "at": return `${ex(node["base"]!)}.at(${ex(node["key"]!)})`;
+    case "dictGet": {
+      const keys = node["keys"] as Json[];
+      const keyText = keys.length === 1 ? ex(keys[0]!) : ex(keys);
+      return `dictGet(${args(quote(node["dictionary"] as string), quote(node["attribute"] as string), keyText, node["orNull"] ? "orNull: true" : undefined, node["default"] !== undefined ? `default: ${ex(node["default"]!)}` : undefined)})`;
+    }
     case "builtin": {
       const [receiver, ...rest] = node["args"] as Json[];
       return `${ex(receiver!)}.${node["name"]}(${args(...rest.map((part) => ex(part)), options(node["options"] as Obj, d))})`;
@@ -401,6 +406,18 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
           // What it is otherwise, where it says, comes last.
           const otherwise = given[given.length - 1]?.name === "else" ? given[given.length - 1] : undefined;
           return { kind: "case", branches: positional(given.filter((arg) => arg !== otherwise), "case").map(json), otherwise: otherwise ? json(otherwise.value) : null };
+        }
+        case "dictGet": {
+          if (given.length < 3 || given[0]!.name !== undefined || given[1]!.name !== undefined || given[2]!.name !== undefined) {
+            return refuse("dictGet() requires dictionary, attribute, and key arguments");
+          }
+          if (typeof given[0]!.value !== "string" || typeof given[1]!.value !== "string") {
+            return refuse("dictGet() dictionary and attribute must be quoted strings");
+          }
+          const rawKey = json(given[2]!.value);
+          const keys = Array.isArray(rawKey) ? rawKey : [rawKey];
+          const opts = record(given.slice(3), "dictGet");
+          return { kind: "dictGet", dictionary: given[0]!.value, attribute: given[1]!.value, keys, ...opts };
         }
         case "sql": return { kind: "raw", parts: positional(given, "sql").map(json) };
         default: return refuse(`unknown function ${text}`);

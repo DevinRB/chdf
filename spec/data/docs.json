@@ -53,6 +53,10 @@
       "summary": "Build a typed conditional `CASE WHEN ... ELSE ... END` expression.",
       "example": "when([[r.price.ge(1000000), \"luxury\"]], \"standard\")"
     },
+    "dictGet": {
+      "summary": "Look up a ClickHouse dictionary attribute as a typed, safe-mode core AST node validated offline against the catalog snapshot.",
+      "example": "dictGet(\"market.venues\", \"name\", r.venue_id, { orNull: true })"
+    },
     "expr": {
       "summary": "Parse a typed arithmetic or aggregate formula template into a safe expression AST.",
       "example": "expr`sum(price) / count()`"
