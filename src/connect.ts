@@ -1382,10 +1382,19 @@ export function buildConnection(
       }),
     };
 
-    return Object.freeze(conn) as unknown as Connection;
+    const frozenConn = Object.freeze(conn) as unknown as Connection;
+    connSnapshots.set(frozenConn, curSnapshot);
+    return frozenConn;
   };
 
   return wrapCatalog(snapshot, baseCat, options.roles);
+}
+
+const connSnapshots = new WeakMap<object, CatalogSnapshot>();
+
+/** @internal Read the underlying `CatalogSnapshot` for a `Connection` (used by `chdf pull --profile`). */
+export function connectionSnapshot(conn: Connection): CatalogSnapshot | undefined {
+  return connSnapshots.get(conn);
 }
 
 /** Connect to a ClickHouse server, probe its capabilities, and return a `Connection` (§4.1, §9.1). */

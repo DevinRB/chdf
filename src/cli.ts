@@ -5,12 +5,13 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Auth, Catalog, CatalogSnapshot, CompiledQuery, ParameterOptions, SealTarget, Transport } from "../spec/contracts.ts";
+import type { Auth, Capabilities, Catalog, CatalogSnapshot, CompiledQuery, ParameterOptions, SealTarget, Transport } from "../spec/contracts.ts";
 import { catalog } from "./catalog.ts";
+import { buildConnection, connectionSnapshot } from "./connect.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { Fr } from "./frame.ts";
 import { guide, help, searchDocs } from "./guide.ts";
-import { buildDoctorReport } from "./probe.ts";
+import { buildDoctorReport, defaultCapabilities } from "./probe.ts";
 import { STATEMENTS, parseOverlay, snapshotOf, typesOf, type Row } from "./pull.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
 import { pruneHashes, seal, type SealableQuery } from "./seal.ts";
@@ -126,7 +127,7 @@ const USAGE = [
   "Usage: chdf <command> [options]",
   "",
   "Commands:",
-  "  pull   --url <url> [--db <d1,d2>] [--overlay <overlay.json>] [--out <catalog.json>] [--types <catalog.d.ts>] [--no-stats] [--no-docs]",
+  "  pull   --url <url> [--db <d1,d2>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts>] [--no-stats] [--no-docs]",
   "  seal   <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--prune <deployed.json>]",
   "  check  <module> [--snapshot <catalog.json>] [--now <iso>]",
   "  doctor --url <url>",
@@ -175,19 +176,55 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     if (cmd === "pull") {
       const url = strFlag(flags, "url") ?? process.env["CHDF_URL"];
       if (!url) fail("E-TYPE", "chdf pull requires --url <url> (or CHDF_URL).");
+      const rawProfile = flags["profile"];
+      let profile = false;
+      if (rawProfile === true || rawProfile === "true") profile = true;
+      else if (rawProfile !== undefined && rawProfile !== "false") {
+        fail("E-TYPE", `chdf pull --profile does not take a value (got ${JSON.stringify(rawProfile)}).`);
+      }
+      let profileRows: number | undefined;
+      if (flags["profile-rows"] !== undefined) {
+        if (!profile) fail("E-TYPE", "chdf pull --profile-rows requires --profile.");
+        const rawRows = strFlag(flags, "profile-rows");
+        const parsedRows = rawRows && /^[1-9]\d*$/.test(rawRows) ? Number(rawRows) : NaN;
+        if (!Number.isSafeInteger(parsedRows) || parsedRows <= 0) {
+          fail("E-TYPE", "chdf pull --profile-rows must be a positive integer.");
+        }
+        profileRows = parsedRows;
+      }
+      if (flags["overlay"] === true) fail("E-TYPE", "chdf pull --overlay requires a file path.");
+      const overlayPath = strFlag(flags, "overlay");
+      const overlay = overlayPath ? parseOverlay(readFileSync(resolve(overlayPath), "utf8")) : undefined;
+
       const auth = authFromFlags(flags);
       const transport = createDirectTransport({ url, ...(auth ? { auth } : {}) });
       const warnings: string[] = [];
       const isDenied = (err: unknown): boolean =>
         err instanceof ChdfError && err.code === "E-SERVER" && (err.server?.code === 497 || /ACCESS_DENIED|Not enough privileges/i.test(err.message));
       let serverVersion: string;
+      let capabilities: Capabilities;
       try {
-        serverVersion = (await transport.probe()).capabilities.serverVersion;
+        capabilities = (await transport.probe()).capabilities;
+        serverVersion = capabilities.serverVersion;
       } catch (err) {
         if (!isDenied(err)) throw err;
         warnings.push("Warning: could not read server settings (ACCESS_DENIED 497); fell back to SELECT version().");
         const vRows = await queryTextRows(transport, "SELECT version() AS v");
         serverVersion = vRows[0]?.["v"] ?? "unknown";
+        const baseCaps = defaultCapabilities({
+          serverVersion,
+          codec: "row_binary",
+          headersReadable: false,
+          framedResponses: false,
+          exceptionTag: false,
+          serverQueryCache: false,
+        });
+        capabilities = Object.freeze({
+          ...baseCaps,
+          overflow: Object.freeze(
+            baseCaps.overflow.map((o) => Object.freeze({ ...o, value: "unknown", limit: null, changeable: false, canTruncate: true })),
+          ),
+        });
       }
       const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
       let databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : [];
@@ -215,11 +252,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       if (withheld > 0) {
         warnings.push(`Note: server withheld CREATE TABLE definitions for ${withheld} table(s); constraints were not read for those tables.`);
       }
-      if (flags["overlay"] === true) fail("E-TYPE", "chdf pull --overlay requires a file path.");
-      const overlayPath = strFlag(flags, "overlay");
-      const overlay = overlayPath ? parseOverlay(readFileSync(resolve(overlayPath), "utf8")) : undefined;
       const pulledAt = strFlag(flags, "now") ?? new Date().toISOString().replace(/\.\d+Z$/, "Z");
-      const snapshot = snapshotOf({
+      let snapshot = snapshotOf({
         serverVersion,
         pulledAt,
         tables,
@@ -229,6 +263,27 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         ...(overlay?.semantics ? { semantics: overlay.semantics } : {}),
         stats: flags["no-stats"] !== true,
       });
+      if (profile && snapshot.tables.length > 0) {
+        let conn = buildConnection(snapshot, capabilities, transport, {
+          now: () => pulledAt,
+          endpoint: url,
+          ...(auth ? { auth } : {}),
+          ...(profileRows !== undefined ? { budget: { discoveryRows: profileRows } } : {}),
+        });
+        try {
+          for (const tb of snapshot.tables) {
+            try {
+              conn = await conn.observe([{ database: tb.database, table: tb.table }]);
+            } catch (err) {
+              if (!isDenied(err)) throw err;
+              warnings.push(`Warning: could not profile ${tb.database}.${tb.table} (ACCESS_DENIED 497); omitted from observations.`);
+            }
+          }
+          snapshot = connectionSnapshot(conn) ?? snapshot;
+        } finally {
+          await conn.disconnect();
+        }
+      }
       const outPath = resolve(strFlag(flags, "out") ?? "catalog.json");
       mkdirSync(dirname(outPath), { recursive: true });
       writeFileSync(outPath, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
@@ -243,7 +298,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         );
       }
       for (const w of warnings) io.stderr(w);
-      io.stdout(`Pulled ${snapshot.tables.length} table(s) and ${snapshot.dictionaries.length} dictionary(ies) -> ${outPath} (version ${snapshot.catalogVersion})`);
+      const profiledNote = profile ? `, profiled ${snapshot.observations?.length ?? 0} column(s)` : "";
+      io.stdout(`Pulled ${snapshot.tables.length} table(s) and ${snapshot.dictionaries.length} dictionary(ies)${profiledNote} -> ${outPath} (version ${snapshot.catalogVersion})`);
       return 0;
     }
 

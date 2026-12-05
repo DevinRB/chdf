@@ -717,6 +717,8 @@ test("§12.2 [fixture]: live ClickHouse execution of sealed queries (views DDL, 
     try {
       const snapOut = join(cliDir, "catalog.json");
       const typesOut = join(cliDir, "catalog.d.ts");
+      const profiledOut = join(cliDir, "catalog.profiled.json");
+      const profiledTypesOut = join(cliDir, "catalog.profiled.d.ts");
       const logs: string[] = [];
       const io = { stdout: (s: string) => logs.push(s), stderr: (s: string) => logs.push(s) };
       assert.equal(await runCli(["doctor", "--url", liveUrl], io), 0);
@@ -728,6 +730,27 @@ test("§12.2 [fixture]: live ClickHouse execution of sealed queries (views DDL, 
       const cat = catalog(pulledSnap) as { db: Record<string, Record<string, unknown>> };
       assert.ok(cat.db[testDb]?.["items"], "pulled snapshot loads cleanly in catalog()");
       assert.match(readFileSync(typesOut, "utf8"), /items/);
+
+      logs.length = 0;
+      assert.equal(
+        await runCli(
+          ["pull", "--url", liveUrl, "--db", testDb, "--profile", "--profile-rows", "1000", "--out", profiledOut, "--types", profiledTypesOut],
+          io,
+        ),
+        0,
+        logs.join("\n"),
+      );
+      assert.match(logs.join("\n"), /profiled 2 column\(s\)/);
+      const profiledSnap = JSON.parse(readFileSync(profiledOut, "utf8"));
+      assert.equal(profiledSnap.catalogVersion, pulledSnap.catalogVersion);
+      assert.equal(readFileSync(profiledTypesOut, "utf8"), readFileSync(typesOut, "utf8"));
+      const labelObs = profiledSnap.observations.find((o: { column: string }) => o.column === "label");
+      assert.ok(labelObs, "label column observed by chdf pull --profile");
+      assert.equal(labelObs.observed.complete, true);
+      assert.deepEqual(labelObs.values, [{ value: "alpha" }, { value: "beta" }, { value: "gamma" }]);
+      const profCat = catalog(profiledSnap) as { db: Record<string, Record<string, any>> };
+      const profAdvice = profCat.db[testDb]!["items"].filter((r: any) => r.label.eq("delta")).advise();
+      assert.ok(profAdvice.some((a: { code: string }) => a.code === "A-VALUE-OUTSIDE"));
     } finally {
       rmSync(cliDir, { recursive: true, force: true });
     }
