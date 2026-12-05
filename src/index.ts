@@ -22,7 +22,7 @@ import { catalog as catalogImpl } from "./catalog.ts";
 import { fnName, ident } from "./classify.ts";
 import { connectImpl } from "./connect.ts";
 import { ChdfError, fail } from "./errors.ts";
-import { Ex, ago as agoImpl, ascSpec, count as countImpl, descSpec, isDeferred, law as lawImpl, literal, now as nowImpl, param as paramImpl, ranking, rawSql, serverCall, typeSpec, when as whenImpl } from "./expr.ts";
+import { Ex, ago as agoImpl, ascSpec, count as countImpl, descSpec, dictGetImpl, isDeferred, law as lawImpl, literal, now as nowImpl, param as paramImpl, ranking, rawSql, serverCall, typeSpec, when as whenImpl } from "./expr.ts";
 import { formula, whereFormula } from "./formula.ts";
 import { Fr, frameFromNode, tableRef as tableRefImpl } from "./frame.ts";
 import { loadExpr, loadPlan as loadPlanImpl } from "./load.ts";
@@ -54,6 +54,7 @@ export const lit = /* @__PURE__ */ takes("lit", 2, literal) as unknown as typeof
 export const ago = /* @__PURE__ */ takes("ago", 1, agoImpl) as unknown as typeof C.ago;
 export const now = /* @__PURE__ */ takes("now", 0, nowImpl) as unknown as typeof C.now;
 export const when = /* @__PURE__ */ takes("when", 2, whenImpl) as unknown as typeof C.when;
+export const dictGet = /* @__PURE__ */ takes("dictGet", "4 orNull default", dictGetImpl) as unknown as typeof C.dictGet;
 export const law = lawImpl as unknown as typeof C.law;
 
 /** The roles of a plan's output: the plan bound to the snapshot's tables, with the roles each has there (spec §8.1). */

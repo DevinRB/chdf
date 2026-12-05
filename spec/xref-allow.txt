@@ -16,6 +16,9 @@ argMax
 arrayFold
 changeable_in_readonly
 dictGet
+dictGetOrNull
+dictGetOrDefault
+assumeNotNull
 divideDecimal
 enable_analyzer
 enable_nullable_tuple_type

@@ -11,7 +11,7 @@
 // into a browser (tools/browsers.ts).
 
 import * as chdf from "../src/index.ts";
-import { ChdfError, aggFn, ago, canonicalize, count, fn, law, lit, loadPlan, param, planHash, sql, t, tableRef, when, wireParams, type AnyFrame } from "../src/index.ts";
+import { ChdfError, aggFn, ago, canonicalize, count, dictGet, fn, law, lit, loadPlan, param, planHash, sql, t, tableRef, when, wireParams, type AnyFrame } from "../src/index.ts";
 import { syncMockConnection } from "../src/connect.ts";
 import { model, other, probe, snapshot, uses } from "../dogfood/uses.ts";
 
@@ -133,6 +133,12 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
   "the last day, cached": () => probe.last("1d", { on: "ts" }).cached("15m"),
   "a list for a parameter": () => probe.filter((r) => [r.e.isIn(param("sides")), r.s.isIn(param.optional("names"))]),
   "parameterized string matchers": () => probe.filter((r) => [r.s.str.contains(param("q")), r.s.str.startsWith(param.optional("pre")), r.s.str.endsWith(param("suf")), r.s.str.like(param.optional("pat"))]),
+  "a dictionary lookup with default and orNull": () =>
+    model.db.probe.listed.select((r) => ({
+      def: dictGet("probe.labels", "label", r.n, { default: "missing" }),
+      nul: dictGet("probe.labels", "label", r.n, { orNull: true }),
+      raw: dictGet("probe.labels", "label", r.n),
+    })),
   "a search, in either case": () => probe.distinctValues("s", { search: "ab" }),
   // The escape hatches (§5.5), over the catalog that lists the server's functions: every field of a call, an aggregate call and a fragment.
   "a server function, stated": () => model.db.probe.listed.select((r) => ({ low: fn.lower!(r.s).as(t.String), month: fn.plus!(r.n, 1) })),
@@ -172,6 +178,7 @@ const stops = (): Record<string, unknown> => ({
   "a typed parameter": param("p", t.String),
   "a relative time": ago("1h"),
   "a case": when([[probe.c.b, probe.c.n]]),
+  "a dictionary lookup": dictGet("probe.labels", "label", model.db.probe.listed.c.n, { orNull: true }),
   "a law": law.causal(),
   "a type": t.Nullable(t.String),
   "the law constructors": law,

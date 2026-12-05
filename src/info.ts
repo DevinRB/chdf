@@ -184,6 +184,9 @@ export function frameInfo(root: PlanNode, cols: readonly Col[], sources: Readonl
     const same = column && source!.find((one) => one.name === column.name)?.rt === col.rt;
     const text = col.rt.nullable && col.rt.kind !== "opaque" ? `Nullable(${col.rt.text})` : col.rt.text;
     const obsDim = Boolean(obs?.distinct && /^\d+$/.test(obs.distinct.count) && BigInt(obs.distinct.count) <= 1000n);
+    const dimLabels = roles.dimensions?.find(([c]) => c === col.name)?.[1]?.labels;
+    const baseDomain = column?.domain ?? domainOf(col.rt);
+    const domainWithLabels = dimLabels && !baseDomain.labels ? Object.freeze({ ...baseDomain, labels: dimLabels }) : baseDomain;
     return Object.freeze({
       name: col.name,
       // What only the server can type has no text offline (§6.2): a call, or a fragment, until `.as(type)` states one.
@@ -191,7 +194,7 @@ export function frameInfo(root: PlanNode, cols: readonly Col[], sources: Readonl
       ...(same ? { dtype: column.dtype } : {}),
       nullable: col.rt.nullable,
       roles: Object.freeze(rolesOf(roles, col.name, obsDim)),
-      domain: mergeObservedDomain(column?.domain ?? domainOf(col.rt), obs),
+      domain: mergeObservedDomain(domainWithLabels, obs),
       ...(column?.comment ? { comment: column.comment } : {}),
       ...(origin ? { origin: Object.freeze(origin) } : {}),
       ...(column ? { keys: column.keys } : {}),

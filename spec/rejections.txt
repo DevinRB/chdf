@@ -107,3 +107,7 @@ TS2769  Enum record values must be numbers
 TS2322  uniqueKeys must be a boolean
 TS2345  numeric literal rejected by str.contains
 TS2345  column expression rejected by str.like
+TS2769  dictGet rejects combining orNull and default
+TS2769  dictGet requires at least one key in a composite tuple
+TS2322  values({ window }) requires a fixed duration, not a calendar duration
+TS2322  describe({ window }) requires a fixed duration, not a calendar duration

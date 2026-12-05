@@ -2,7 +2,8 @@
 // one of these four, and each has a grammar. Everything else is a bound value.
 
 import type { FnName, Ident, ParamName, TypeText } from "../spec/contracts.ts";
-import { fail } from "./errors.ts";
+import { fail, nearest } from "./errors.ts";
+import type { RType } from "./types.ts";
 
 /** A lone surrogate has no UTF-8 encoding, so it would not arrive as what was written. */
 export const illFormed = (text: string): boolean => /\p{Surrogate}/u.test(text);
@@ -17,6 +18,18 @@ const show = (value: unknown): string => (typeof value === "string" ? JSON.strin
 export function ident(name: unknown): Ident {
   if (typeof name !== "string" || name === "" || name.includes("\0") || illFormed(name)) return fail("E-NAME", `${show(name)} is not a name.`);
   return name as Ident;
+}
+
+/** A dictionary reference: `"name"` or `"database.name"` (O-20, decision 0111). */
+export function dictName(name: unknown): string {
+  if (typeof name !== "string" || name === "" || name.includes("\0") || illFormed(name)) {
+    return fail("E-NAME", `${show(name)} is not a dictionary name.`);
+  }
+  const parts = name.split(".");
+  if (parts.length > 2 || parts.some((p) => p === "" || p.startsWith("_chdf_"))) {
+    return fail("E-NAME", `${show(name)} is not a valid dictionary name (expected "name" or "database.name").`);
+  }
+  return name;
 }
 
 const WORD = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -34,11 +47,60 @@ export interface Functions {
   readonly combinators: readonly string[];
 }
 
+/** A parsed catalog dictionary entry used by `dictGet` builder and Pass 1 validation (O-20, decision 0111). */
+export interface ResolvedDictionary {
+  readonly database: string;
+  readonly name: string;
+  readonly fullName: string;
+  readonly keys: readonly { readonly name: string; readonly typeText: string; readonly rt: RType }[];
+  readonly attributes: ReadonlyMap<string, { readonly name: string; readonly typeText: string; readonly rt: RType }>;
+}
+
 /** The calls of a plan that `loadPlan` read in safe mode and found in its allow-list. */
 export const allowedCalls = new WeakSet<object>();
 
 /** The functions of the server a catalog's snapshot was pulled from, kept by the columns a frame's sources hold for each of its tables. */
 export const serverFunctions = new WeakMap<object, Functions>();
+
+/** Catalog dictionaries keyed by table source columns (L2-safe, zero properties on namespaces). */
+export const catalogDictionaries = new WeakMap<object, readonly ResolvedDictionary[]>();
+
+/** Catalog dictionaries attached to a frame's `c` namespace for deferred `dictGet()` resolution (L2-safe). */
+export const scopeDictionaries = new WeakMap<object, readonly ResolvedDictionary[]>();
+
+/** Catalog dictionaries propagated onto expressions derived from a catalog frame for eager `dictGet()` typing. */
+export const exprDictionaries = new WeakMap<object, readonly ResolvedDictionary[]>();
+
+/** Resolve `"database.name"` or unambiguous `"name"` against the available catalog dictionaries. */
+export function resolveDictionary(ref: string, lists: Iterable<readonly ResolvedDictionary[]>): ResolvedDictionary {
+  const byFull = new Map<string, ResolvedDictionary>();
+  for (const list of lists) for (const d of list) byFull.set(d.fullName, d);
+  const all = [...byFull.values()];
+  if (!all.length) {
+    return fail("E-NAME", `Dictionary ${JSON.stringify(ref)} not found in catalog (this frame has no catalog dictionaries).`, {
+      suggestion: "Create the frame from a catalog snapshot that includes the dictionary (re-run chdf pull).",
+    });
+  }
+  if (ref.includes(".")) {
+    const found = byFull.get(ref);
+    if (found) return found;
+    const near = nearest(ref, all.map((d) => d.fullName));
+    return fail("E-NAME", `Dictionary ${JSON.stringify(ref)} not found in catalog.`, {
+      suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : `Available dictionaries: ${all.map((d) => d.fullName).join(", ")}.`,
+    });
+  }
+  const matches = all.filter((d) => d.name === ref);
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1) {
+    return fail("E-NAME", `Dictionary ${JSON.stringify(ref)} is ambiguous across databases: ${matches.map((d) => d.fullName).join(", ")}.`, {
+      suggestion: `Qualify the dictionary name, e.g. ${JSON.stringify(matches[0]!.fullName)}.`,
+    });
+  }
+  const near = nearest(ref, all.map((d) => d.name));
+  return fail("E-NAME", `Dictionary ${JSON.stringify(ref)} not found in catalog.`, {
+    suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : `Available dictionaries: ${all.map((d) => d.fullName).join(", ")}.`,
+  });
+}
 
 /** An aggregate by the server's list: one it lists, or one with combinators after it (`sumIf`, `sumOrNull`, `uniqStateIf`). */
 const aggregates = (name: string, functions: Functions, depth = 0): boolean =>

@@ -1,7 +1,7 @@
 {
   "snapshotVersion": "0.5",
   "serverVersion": "26.11.1.1",
-  "pulledAt": "2026-12-05T00:15:22Z",
+  "pulledAt": "2026-12-05T03:10:15Z",
   "catalogVersion": "97100cbe8fc9b4384352e7b0643ea512",
   "tables": [
     {
@@ -389,7 +389,16 @@
         }
       ],
       "constraints": [],
-      "roles": {"inferred":{"dimensions":[["state",{}],["ci",{}]]},"annotated":{"uniqueKeys":true,"uniqueOrder":true,"eventTime":"created_at","entityKeys":["number"]}},
+      "roles": {
+        "inferred": {"dimensions":[["state",{}],["ci",{}]]},
+        "annotated": {
+          "dimensions": [["closes",{"labels":{"attribute":"title","dictionary":"chdf.issue_labels"}}]],
+          "uniqueKeys": true,
+          "uniqueOrder": true,
+          "eventTime": "created_at",
+          "entityKeys": ["number"]
+        }
+      },
       "measures": [
         {"name":"merged","expr":{"kind":"agg","kernel":"count","args":[],"options":{},"where":null,"distinct":false}},
         {
@@ -641,7 +650,7 @@
       "dimensions": [{"name":"hour","expr":{"kind":"builtin","name":"dt.hour","args":[{"kind":"col","name":"created_at"}],"options":{}}}]
     }
   ],
-  "dictionaries": [],
+  "dictionaries": [{"database":"chdf","name":"issue_labels","keys":[["number","UInt64"]],"attributes":[["title","String"],["milestone","String"]]}],
   "functions": {
     "scalar": [
       "AIClassify",

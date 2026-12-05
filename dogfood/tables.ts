@@ -102,7 +102,17 @@ export type TableName = keyof typeof spec;
  */
 export const annotations: readonly RoleOverlay[] = [
   { database: DATABASE, table: "issues", roles: { entityKeys: ["number"], eventTime: "created_at", uniqueOrder: true, uniqueKeys: true, dimensions: [["kind", { values: ["package", "experiment", "decision", "friction", "bug"] }]] } },
-  { database: DATABASE, table: "pulls", roles: { entityKeys: ["number"], eventTime: "created_at", uniqueOrder: true, uniqueKeys: true } },
+  {
+    database: DATABASE,
+    table: "pulls",
+    roles: {
+      entityKeys: ["number"],
+      eventTime: "created_at",
+      uniqueOrder: true,
+      uniqueKeys: true,
+      dimensions: [["closes", { labels: { dictionary: `${DATABASE}.issue_labels`, attribute: "title" } }]],
+    },
+  },
   {
     database: DATABASE,
     table: "runs",
@@ -208,8 +218,16 @@ export function ddl(table: TableName): string {
   return `CREATE TABLE ${DATABASE}.\`${table}\` (${columns.join(", ")}) ENGINE = ${engine}`;
 }
 
+/** Dictionary statements created alongside the dogfood tables (O-20, decision 0111). */
+export function dictionaryDdl(): readonly string[] {
+  return [
+    `CREATE DICTIONARY ${DATABASE}.\`issue_labels\` (\`number\` UInt64, \`title\` String DEFAULT '', \`milestone\` String DEFAULT '') PRIMARY KEY number SOURCE(CLICKHOUSE(DB ${quoted(DATABASE)} TABLE 'issues')) LAYOUT(FLAT()) LIFETIME(0)`,
+  ];
+}
+
 /** The database and its tables, empty, on `engine`. */
 export function create(engine: { create(database: string): void; exec(statement: string): void }): void {
   engine.create(DATABASE);
   for (const table of Object.keys(spec) as TableName[]) engine.exec(ddl(table));
+  for (const stmt of dictionaryDdl()) engine.exec(stmt);
 }

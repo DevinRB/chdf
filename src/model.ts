@@ -40,6 +40,7 @@ import {
   Placeholder,
   ago,
   count,
+  dictGetImpl,
   isEx,
   law,
   param,
@@ -189,6 +190,11 @@ function replayNode(node: Node, cols: Readonly<Record<string, Ex>>, vars: Readon
       if (node.key.kind !== "lit") return fail("E-IR", "Dynamic key in at() of semantic expression is not supported.");
       const key = node.key.type === "String" ? node.key.value : Number(node.key.value);
       return ex(node.base).at(key);
+    }
+    case "dictGet": {
+      const keys = node.keys.map((k) => ex(k));
+      const opts = node.orNull ? { orNull: true as const } : node.default ? { default: ex(node.default) } : undefined;
+      return dictGetImpl(node.dictionary, node.attribute, keys.length === 1 ? keys[0]! : keys, opts);
     }
     case "builtin": {
       const [recv, ...rest] = node.args;

@@ -11,7 +11,7 @@
 // (tools/browsers.ts) and with the network, the clock, randomness, timers and
 // storage taken away (test/builders.ts, L10).
 
-import { aggFn, ago, asc, build, catalog, count, denseRank, desc, expr, fn, law, lit, now, param, rank, rolesOf, rowNumber, sql, t, tableRef, when, where, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
+import { aggFn, ago, asc, build, catalog, count, denseRank, desc, dictGet, expr, fn, law, lit, now, param, rank, rolesOf, rowNumber, sql, t, tableRef, when, where, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
 
 export const probe = tableRef("probe", "probe", {
   n: t.UInt32,
@@ -53,7 +53,14 @@ export const snapshot: CatalogSnapshot = {
       roles: { inferred: { dimensions: [["e", {}]] }, annotated: {} },
     },
   ],
-  dictionaries: [],
+  dictionaries: [
+    {
+      database: "probe",
+      name: "labels",
+      keys: [["n", "UInt64"]],
+      attributes: [["label", "String"]],
+    },
+  ],
   // A few of what the server lists, for `fn` and `aggFn` to be checked against (§5.5).
   functions: { scalar: ["lower", "toYYYYMM", "plus"], aggregate: ["sum", "uniqExact", "argMax"], combinators: ["If", "OrNull"] } as never,
 };
@@ -111,6 +118,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   ago: criterion((r) => r.ts.ge(ago("1h"))),
   now: criterion((r) => r.ts.lt(now())),
   when: column((r) => when([[r.n.gt(1), r.s]], "few")),
+  dictGet: () => model.db.probe.listed.select((r) => ({ label: dictGet("probe.labels", "label", r.n, { orNull: true }) })),
   // Formula surface (spec §5.4, decisions 0059, 0081): reductions inside expr and predicate-typed where.
   expr: () => probe.groupBy("s").agg({ v: expr`sum(n) / count()` }),
   where: () => probe.filter(where`n > 1 and str.lower(s) = 'a'`),

@@ -18,11 +18,11 @@
 // column's `domain`, and becomes the suggestions of its type.
 
 import type { CatalogSnapshot, ChDtype, ColumnInfo, Observations, Roles, TableRoles } from "../spec/contracts.ts";
-import { fnName, serverFunctions, type Functions } from "./classify.ts";
+import { catalogDictionaries, fnName, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
 import { fail, nearest } from "./errors.ts";
 import { bind } from "./bind.ts";
 import { Fr, Table, declareRoles } from "./frame.ts";
-import { ANY_ROLES, MAX_DEPTH, TABLES, among, flag, integer, known, name, natural, nodes, orNull, readOverlays, reason, shape, text, walk, type Type } from "./load.ts";
+import { ANY_ROLES, MAX_DEPTH, TABLES, among, flag, integer, known, name, natural, nodes, orNull, readOverlays, reason, shape, text, typeOf, walk, type Type } from "./load.ts";
 import { catalogInfo, described, observed } from "./info.ts";
 import { hashOf, type Plan } from "./plan.ts";
 import { registerCatalogSemantics } from "./semantics.ts";
@@ -305,6 +305,32 @@ function hasRaw(root: unknown): boolean {
   return false;
 }
 
+function resolveDictType(text: string): RType {
+  try {
+    return typeOf(text);
+  } catch {
+    return Object.freeze({ kind: "opaque", nullable: false, text });
+  }
+}
+
+export function buildResolvedDictionaries(dictionaries: CatalogSnapshot["dictionaries"]): readonly ResolvedDictionary[] {
+  return Object.freeze(
+    dictionaries.map((d) => {
+      const attrs = new Map<string, { readonly name: string; readonly typeText: string; readonly rt: RType }>();
+      for (const [name, typeText] of d.attributes) {
+        attrs.set(name, Object.freeze({ name, typeText, rt: resolveDictType(typeText) }));
+      }
+      return Object.freeze({
+        database: d.database,
+        name: d.name,
+        fullName: `${d.database}.${d.name}`,
+        keys: Object.freeze(d.keys.map(([name, typeText]) => Object.freeze({ name, typeText, rt: resolveDictType(typeText) }))),
+        attributes: attrs,
+      });
+    }),
+  );
+}
+
 /**
  * The model of the tables, with `more` roles declared over the ones `declared` before (contracts: `Catalog`). A table
  * with roles of its own declared here is made again, so that the catalog it was taken from keeps the roles it had.
@@ -321,6 +347,7 @@ function model(
 ): unknown {
   const overlays = new Map(declared);
   if (more !== undefined) for (const [table, roles] of overlaid(more, tables)) overlays.set(table, [...(overlays.get(table) ?? []), ...roles]);
+  const resolvedDicts = dictionaries.length ? buildResolvedDictionaries(dictionaries) : undefined;
   const db = Object.create(null) as Record<string, Record<string, Table>>;
   const sources = new Map<string, readonly Col[]>();
   for (const table of tables) {
@@ -338,6 +365,7 @@ function model(
     const tableObs = obsByTable.get(key);
     if (tableObs) observed.set(cols, tableObs);
     if (functions) serverFunctions.set(cols, functions);
+    if (resolvedDicts) catalogDictionaries.set(cols, resolvedDicts);
     (db[table.database] ??= Object.create(null) as Record<string, Table>)[table.table] = new Table(table.database, table.table, cols);
   }
   // Namespaces are frozen objects with no prototype, of own data properties (L2).

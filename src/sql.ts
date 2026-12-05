@@ -77,6 +77,15 @@ export interface Bound {
   readonly pendingChecks: readonly PendingCheckSpec[];
   /** `latestBy` nodes lacking uniqueness evidence, which append input columns as a deterministic fallback tie-break (S10). */
   readonly fallbackTieBreak?: ReadonlySet<PlanNode>;
+  /** Resolved ClickHouse dictionary lookups validated offline in Pass 1 (O-20). */
+  readonly dicts?: ReadonlyMap<Node, ResolvedDict>;
+}
+
+/** Resolved metadata for one `dictGet` expression node validated in Pass 1 (O-20, decision 0111). */
+export interface ResolvedDict {
+  readonly fullName: string;
+  readonly attrRt: RType;
+  readonly keyRts: readonly RType[];
 }
 
 /**
@@ -175,6 +184,7 @@ const inside = (node: Node): readonly Node[] => {
     case "in": return [node.arg, ...node.values];
     case "case": return [...node.branches.flat(), ...(node.otherwise ? [node.otherwise] : [])];
     case "at": return [node.base, node.key];
+    case "dictGet": return node.default ? [...node.keys, node.default] : node.keys;
     case "lambda": return [node.body];
     case "builtin": case "call": case "aggCall": case "raw": case "as": return held(node);
     case "agg": return parts(node);
@@ -221,7 +231,7 @@ const leaves = (node: Node, found: Node[] = []): Node[] => {
     case "decimalDiv": leaves(node.num, found); leaves(node.den, found); break;
     case "in": for (const part of [node.arg, ...node.values]) leaves(part, found); break;
     case "case": for (const [when, then] of node.branches) { leaves(when, found); leaves(then, found); } if (node.otherwise) leaves(node.otherwise, found); break;
-    case "at": case "lambda": for (const part of inside(node)) leaves(part, found); break;
+    case "at": case "dictGet": case "lambda": for (const part of inside(node)) leaves(part, found); break;
     case "builtin": case "raw": case "as": for (const part of held(node)) leaves(part, found); break;
     default: break;
   }
@@ -239,7 +249,7 @@ export function mentions(node: Node, among: ReadonlySet<string>, found = new Set
     case "bin": mentions(node.lhs, among, found); mentions(node.rhs, among, found); break;
     case "decimalDiv": mentions(node.num, among, found); mentions(node.den, among, found); break;
     case "in": for (const part of [node.arg, ...node.values]) mentions(part, among, found); break;
-    case "case": case "at": case "lambda": for (const part of inside(node)) mentions(part, among, found); break;
+    case "case": case "at": case "dictGet": case "lambda": for (const part of inside(node)) mentions(part, among, found); break;
     case "agg": for (const part of parts(node)) mentions(part, among, found); break;
     case "window": for (const part of scoped(node)) mentions(part, among, found); break;
     case "builtin": case "call": case "aggCall": case "raw": case "as": for (const part of held(node)) mentions(part, among, found); break;
@@ -587,6 +597,7 @@ function uses(nodes: readonly Node[], times: number, into = new Map<string, numb
         else for (const part of inside(node)) visit(part, n);
         break;
       case "at": visit(node.base, n); visit(node.key, n); break;
+      case "dictGet": for (const part of inside(node)) visit(part, n); break;
       case "lambda": visit(node.body, n); break;
       case "builtin": case "call": case "aggCall": case "raw": case "as": for (const part of held(node)) visit(part, n); break;
       case "in": {
@@ -1818,7 +1829,7 @@ class Printer {
       case "case": return isFillNull(node)
         ? this.#flags(node.otherwise!, stage) || this.#flags(node.branches[0]![1], stage)
         : inside(node).some((part) => this.#flags(part, stage));
-      case "at": case "lambda": case "shift": return inside(node).some((part) => this.#flags(part, stage));
+      case "at": case "dictGet": case "lambda": case "shift": return inside(node).some((part) => this.#flags(part, stage));
       case "agg": return parts(node).some((part) => this.#flags(part, stage));
       case "window": return scoped(node).some((part) => this.#flags(part, stage));
       case "builtin": case "call": case "aggCall": case "raw": case "as": return held(node).some((part) => this.#flags(part, stage));
@@ -1862,7 +1873,7 @@ class Printer {
       case "case": return isFillNull(node)
         ? 1 + this.#size(node.otherwise!, stage) + this.#size(node.branches[0]![1], stage)
         : inside(node).reduce((n, part) => n + this.#size(part, stage), 1);
-      case "at": case "lambda": case "shift": return inside(node).reduce((n, part) => n + this.#size(part, stage), 1);
+      case "at": case "dictGet": case "lambda": case "shift": return inside(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "agg": return parts(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "window": return scoped(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "builtin": case "call": case "aggCall": case "raw": case "as": return held(node).reduce((n, part) => n + this.#size(part, stage), 1);
@@ -2099,6 +2110,85 @@ class Printer {
           ),
           rt: nullable(item),
         };
+      }
+      case "dictGet": {
+        // Parameterize dictionary (fully qualified for L9) and attribute names (L8), and guard nullable keys against ClickHouse Code 349 (decision 0111).
+        const info = this.bound.dicts?.get(node);
+        if (!info) fail("E-INTERNAL", `Missing resolved dictionary metadata for dictGet(${JSON.stringify(node.dictionary)}, ${JSON.stringify(node.attribute)}).`);
+        const dictParam = this.#litParam("String", info.fullName);
+        const attrParam = this.#litParam("String", node.attribute);
+        const keyTyped = node.keys.map((k, i) => this.expr(k, below(at, "keys", i), stage));
+        const defTyped = node.default ? this.expr(node.default, below(at, "default"), stage) : undefined;
+        const anyKeyNull = keyTyped.some((k) => k.rt.nullable);
+        const attrRt = info.attrRt;
+        const outNull = Boolean(attrRt.nullable || node.orNull || anyKeyNull);
+        const outRt = nullable(attrRt, outNull);
+        const fn = node.orNull ? "dictGetOrNull" : defTyped ? "dictGetOrDefault" : "dictGet";
+
+        const castKey = (frag: Frag, gotRt: RType, expRt: RType, composite: boolean): Frag => {
+          if (gotRt.kind === "enum" && expRt.kind === "string") return ["CAST(", frag, " AS String)"];
+          if (gotRt.kind === "int" && expRt.kind === "int" && gotRt.text !== expRt.text && (composite || gotRt.signed !== expRt.signed)) {
+            return ["CAST(", frag, " AS ", typeText(expRt.text), ")"];
+          }
+          return frag;
+        };
+        const defFrag: Frag | undefined = defTyped
+          ? defTyped.rt.kind === "int" && attrRt.kind === "int" && defTyped.rt.text !== attrRt.text
+            ? ["CAST(", defTyped.sql, " AS ", typeText(attrRt.text), ")"]
+            : defTyped.sql
+          : undefined;
+
+        const callWith = (keyFrags: readonly Frag[]): Frag => {
+          const composite = keyFrags.length > 1;
+          const keyArg: Frag = composite
+            ? ["tuple(", ...joined(keyFrags.map((f, i) => castKey(f, keyTyped[i]!.rt, info.keyRts[i]!, true)), ", "), ")"]
+            : castKey(keyFrags[0]!, keyTyped[0]!.rt, info.keyRts[0]!, false);
+          const args: Frag[] = [dictParam, attrParam, keyArg, ...(defFrag !== undefined ? [defFrag] : [])];
+          return [`${fn}(`, ...joined(args, ", "), ")"];
+        };
+
+        if (!anyKeyNull) {
+          return { sql: callWith(keyTyped.map((k) => k.sql)), rt: outRt };
+        }
+
+        const wrapResult = (callFrag: Frag): Frag => (node.orNull || attrRt.nullable ? callFrag : ["toNullable(", callFrag, ")"]);
+        const nullCast: Frag = ["CAST(NULL AS ", typeText(`Nullable(${attrRt.text})`), ")"];
+
+        if (keyTyped.length === 1) {
+          return {
+            sql: let1(
+              (x) => ["if(isNull(", x, "), ", nullCast, ", ", wrapResult(callWith([["assumeNotNull(", x, ")"]])), ")"],
+              keyTyped[0]!.sql,
+            ),
+            rt: outRt,
+          };
+        }
+
+        const boundVars: string[] = [];
+        const boundInputs: Frag[] = [];
+        const nullTests: Frag[] = [];
+        const argFrags: Frag[] = keyTyped.map((k, i) => {
+          if (!k.rt.nullable) return k.sql;
+          let ref: Frag;
+          if (canInline(k.sql)) {
+            ref = atom(k.sql);
+          } else {
+            const v = `_chdf_dk${i}`;
+            boundVars.push(v);
+            boundInputs.push(k.sql);
+            ref = v;
+          }
+          nullTests.push(["isNull(", ref, ")"]);
+          return ["assumeNotNull(", ref, ")"];
+        });
+        const body: Frag = ["if(", anyOf(nullTests), ", ", nullCast, ", ", wrapResult(callWith(argFrags)), ")"];
+        const guarded: Frag =
+          boundVars.length === 0
+            ? body
+            : boundVars.length === 1
+              ? [`arrayMap(${boundVars[0]} -> `, body, ", [", boundInputs[0]!, "])[1]"]
+              : [`arrayMap((${boundVars.join(", ")}) -> `, body, ", ", ...joined(boundInputs.map((b) => ["[", b, "]"]), ", "), ")[1]"];
+        return { sql: guarded, rt: outRt };
       }
       case "builtin": {
         // UTF-8 aware (S19, §5.1): `.str` operates by character, `.bytes` by byte. FixedString keeps padding bytes via `substring(x, 1)` (#212).

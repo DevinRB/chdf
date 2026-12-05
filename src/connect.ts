@@ -43,13 +43,13 @@ import {
   validateBudget,
   validateCacheOptions,
 } from "./cache.ts";
-import { catalog as buildCatalog, specOf, versionOf } from "./catalog.ts";
+import { buildResolvedDictionaries, catalog as buildCatalog, specOf, versionOf } from "./catalog.ts";
 import { paramName } from "./classify.ts";
 import { getArrowCodec } from "./codec.ts";
 import { inferRoles } from "./infer.ts";
 import { ChdfError, fail, notYet } from "./errors.ts";
 import { lawText } from "./evidence.ts";
-import { Ex, Placeholder, lit, row, type Node } from "./expr.ts";
+import { Ex, Placeholder, dictGetImpl, lit, row, type Node } from "./expr.ts";
 import { formatTablePreview } from "./format.ts";
 import { Fr, Table, UnopenedTable, attachFrame, boundFrame, cacheOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
@@ -284,10 +284,30 @@ async function introspectSnapshot(transport: Transport, capabilities: Capabiliti
   }
 
   const tables: CatalogSnapshot["tables"][number][] = [];
+  const dictionaries: CatalogSnapshot["dictionaries"][number][] = [];
+  const unquote = (s: string): string => {
+    const t = s.trim();
+    return t.startsWith("`") && t.endsWith("`") ? t.slice(1, -1).replace(/``/g, "`") : t;
+  };
   for (let r = 0; r < tablesRes.rows; r++) {
     const db = strAt(tablesRes, 0, r), tbl = strAt(tablesRes, 1, r), engine = strAt(tablesRes, 2, r), comment = strAt(tablesRes, 3, r);
-    const partitionKey = strAt(tablesRes, 6, r) || undefined, samplingKey = strAt(tablesRes, 7, r) || undefined;
+    const definition = tablesRes.columns.length > 10 ? strAt(tablesRes, 10, r) : "";
     const columns = colsByTable.get(`${db}\0${tbl}`) ?? [];
+    if (engine === "Dictionary") {
+      if (!/^\s*(?:CREATE|ATTACH)\s+DICTIONARY\b/i.test(definition)) continue;
+      const pkMatch = /\bPRIMARY\s+KEY\s+\(?([^)]+?)\)?(?:\s+(?:SOURCE|LAYOUT|LIFETIME|RANGE|SETTINGS|COMMENT)\b|$)/i.exec(definition);
+      if (!pkMatch) continue;
+      const keyNames = pkMatch[1]!.split(",").map(unquote).filter(Boolean);
+      const colByName = new Map(columns.map((c) => [c.name, c.typeText]));
+      const rangeMatch = /\bRANGE\s*\(\s*MIN\s+(`(?:[^`]|``)+`|\S+)\s+MAX\s+(`(?:[^`]|``)+`|\S+)\s*\)/i.exec(definition);
+      const ranged = new Set(rangeMatch ? [unquote(rangeMatch[1]!), unquote(rangeMatch[2]!)] : []);
+      const keySet = new Set(keyNames);
+      const keys = keyNames.filter((n) => colByName.has(n)).map((n) => [n, colByName.get(n)!] as const);
+      const attributes = columns.filter((c) => !keySet.has(c.name) && !ranged.has(c.name)).map((c) => [c.name, c.typeText] as const);
+      if (keys.length) dictionaries.push({ database: db, name: tbl, keys, attributes, ...(comment ? { comment } : {}) });
+      continue;
+    }
+    const partitionKey = strAt(tablesRes, 6, r) || undefined, samplingKey = strAt(tablesRes, 7, r) || undefined;
     if (!columns.length) continue;
     const splitCsv = (c: number) => strAt(tablesRes, c, r).split(",").map((s) => s.trim()).filter(Boolean);
     const sortingKey = splitCsv(4), primaryKey = splitCsv(5);
@@ -295,14 +315,14 @@ async function introspectSnapshot(transport: Transport, capabilities: Capabiliti
       database: db, table: tbl, engine, ...(comment ? { comment } : {}), sortingKey, primaryKey,
       ...(partitionKey ? { partitionKey } : {}), ...(samplingKey ? { samplingKey } : {}),
       rows: strAt(tablesRes, 8, r), bytes: strAt(tablesRes, 9, r), columns, constraints: [],
-      roles: { inferred: inferRoles(engine, sortingKey, partitionKey, columns, tablesRes.columns.length > 10 ? strAt(tablesRes, 10, r) : ""), annotated: {} },
+      roles: { inferred: inferRoles(engine, sortingKey, partitionKey, columns, definition), annotated: {} },
     });
   }
 
   return {
     snapshotVersion: "0.5", serverVersion: capabilities.serverVersion,
     pulledAt: new Date().toISOString().replace(/\.\d+Z$/, "Z"), catalogVersion: versionOf(tables),
-    tables, dictionaries: [],
+    tables, dictionaries,
   };
 }
 
@@ -906,7 +926,9 @@ export function buildConnection(
     const budget = mergeBudget(opts.budget);
     const discoveryRows = budget.discoveryRows ?? DEFAULT_DISCOVERY_ROWS;
     const isBounded = scan === "bounded";
-    const base = isBounded ? boundFrame(frame, discoveryRows) : frame;
+    const hasWindow = opts.window !== undefined;
+    const windowed = hasWindow ? frame.last(opts.window) : frame;
+    const base = isBounded ? (hasWindow ? windowed.limit(discoveryRows) : boundFrame(frame, discoveryRows)) : windowed;
 
     const searchOpts = {
       ...(opts.search !== undefined ? { search: opts.search } : {}),
@@ -914,14 +936,21 @@ export function buildConnection(
       ...(opts.ignoreCase !== undefined ? { ignoreCase: opts.ignoreCase } : {}),
       ...(opts.dropNull !== undefined ? { dropNull: opts.dropNull } : {}),
     };
-    const queryFrame = (counts ? base.valueCounts(column, { ...searchOpts, order }) : base.distinctValues(column, searchOpts)).limit(limit + 1);
+    const field = frame.info().fields.find((f) => f.name === column);
+    const labels = field?.domain.labels;
+    const baseQuery = (counts ? base.valueCounts(column, { ...searchOpts, order }) : base.distinctValues(column, searchOpts)).limit(limit + 1);
+    const queryFrame = labels
+      ? baseQuery.assign((r: Readonly<Record<string, unknown>>) => ({
+          label: dictGetImpl(labels.dictionary, labels.attribute, r["value"]!, { orNull: true }),
+        }))
+      : baseQuery;
 
     const codec = activeCodec();
     const nowIso = nowClock();
     const compiled = compileForExec(queryFrame, codec, nowIso);
     const frameCache = cacheOf(frame);
     const settings = buildSettings(compiled, budget, isBounded, frameCache);
-    const cacheKey = makeCacheKey(compiled, settings, `values:${column}:${limit}:${counts}:${scan}`);
+    const cacheKey = makeCacheKey(compiled, settings, `values:${column}:${limit}:${counts}:${scan}${labels ? `:${labels.dictionary}.${labels.attribute}` : ""}${hasWindow ? ":w" : ""}`);
     const execQuery: CompiledQuery = { ...compiled, settings } as unknown as CompiledQuery;
 
     return runCachedDiscovery(
@@ -937,18 +966,23 @@ export function buildConnection(
         const limitHit = table.numRows > limit;
         const valCol = table.col("value" as never);
         const cntCol = counts ? table.col("count" as never) : undefined;
+        const lblCol = labels ? table.col("label" as never) : undefined;
 
         let totalSeen = 0n;
         if (cntCol) for (let r = 0; r < table.numRows; r++) totalSeen += BigInt(cntCol.get(r) as bigint | number);
-        const items: ValueItem<unknown>[] = Array.from({ length: Math.min(table.numRows, limit) }, (_, r) =>
-          Object.freeze(cntCol ? { value: valCol.get(r), count: BigInt(cntCol.get(r) as bigint | number) } : { value: valCol.get(r) }),
-        );
+        const items: ValueItem<unknown>[] = Array.from({ length: Math.min(table.numRows, limit) }, (_, r) => {
+          const lbl = lblCol ? lblCol.get(r) : null;
+          return Object.freeze({
+            value: valCol.get(r),
+            ...(lbl !== null && lbl !== undefined ? { label: String(lbl) } : {}),
+            ...(cntCol ? { count: BigInt(cntCol.get(r) as bigint | number) } : {}),
+          });
+        });
         const searchParam = opts.search instanceof Placeholder ? opts.search : undefined;
         const hasActiveSearch = opts.search !== undefined && !(searchParam && !searchParam.required && !compiled.params.some((p) => p.name === searchParam.name));
         const boundHit = isBounded && ((wireInfo?.summary?.rowsRead !== undefined && wireInfo.summary.rowsRead >= BigInt(discoveryRows)) || (counts && totalSeen >= BigInt(discoveryRows)));
-        const complete = discoveryComplete(baseMeta, isBounded, limitHit || boundHit || hasActiveSearch, frame, wireInfo, discoveryRows);
+        const complete = discoveryComplete(baseMeta, isBounded, limitHit || boundHit || hasActiveSearch || hasWindow, frame, wireInfo, discoveryRows);
         const meta: ResultMeta = Object.freeze({ ...baseMeta, complete, ...(limitHit && !baseMeta.incomplete ? { incomplete: Object.freeze({ reason: "limit" as const }) } : {}) });
-        const field = frame.info().fields.find((f) => f.name === column);
         return Object.freeze({ column, domain: field?.domain ?? Object.freeze({}), values: Object.freeze(items), complete, readAt: nowIso, meta });
       },
       (list) => 256 + list.values.length * 64,
@@ -979,13 +1013,15 @@ export function buildConnection(
     const budget = mergeBudget(opts.budget);
     const discoveryRows = budget.discoveryRows ?? DEFAULT_DISCOVERY_ROWS;
     const isBounded = scan === "bounded";
-    const base = isBounded ? boundFrame(frame, discoveryRows) : frame;
+    const hasWindow = opts.window !== undefined;
+    const windowed = hasWindow ? frame.last(opts.window) : frame;
+    const base = isBounded ? (hasWindow ? windowed.limit(discoveryRows) : boundFrame(frame, discoveryRows)) : windowed;
 
     const nowIso = nowClock();
     const compiled = compileForExec(base, "row_binary", nowIso);
     const frameCache = cacheOf(frame);
     const settings = buildSettings(compiled, budget, isBounded, frameCache);
-    const cacheKey = makeCacheKey(compiled, settings, `describe:${targetCols.map((c) => c.name).join(",")}:${top}:${exact}:${scan}`);
+    const cacheKey = makeCacheKey(compiled, settings, `describe:${targetCols.map((c) => c.name).join(",")}:${top}:${exact}:${scan}${hasWindow ? ":w" : ""}`);
 
     const loadFactor = Math.max(100, Math.min(top * 10, 10_000));
     const exprs: string[] = ["count() AS `_chdf_rows`"];
@@ -1051,7 +1087,7 @@ export function buildConnection(
 
         const baseMeta = makeMetaShared(queryId, base, compiled, wireInfo);
         const boundHit = isBounded && (rows >= BigInt(discoveryRows) || (wireInfo?.summary?.rowsRead !== undefined && wireInfo.summary.rowsRead >= BigInt(discoveryRows)));
-        const complete = discoveryComplete(baseMeta, isBounded, boundHit, frame, wireInfo, discoveryRows);
+        const complete = discoveryComplete(baseMeta, isBounded, boundHit || hasWindow, frame, wireInfo, discoveryRows);
         const approx: readonly ("distinct" | "top")[] = Object.freeze([...(exact ? [] : ["distinct"] as const), ...(top > 0 ? ["top"] as const : [])]);
         return Object.freeze({ rows, columns: Object.freeze(summaries), complete, approximate: approx, readAt: nowIso, meta: Object.freeze({ ...baseMeta, complete }) });
       },
@@ -1239,6 +1275,7 @@ export function buildConnection(
     }
     const frozenDb = Object.freeze(db);
     const tableInfoByKey = new Map(curSnapshot.tables.map((tb) => [`${tb.database}\0${tb.table}`, tb]));
+    const resolvedDicts = curSnapshot.dictionaries.length ? buildResolvedDictionaries(curSnapshot.dictionaries) : undefined;
 
     const conn: Record<string, unknown> = {
       db: frozenDb,
@@ -1277,7 +1314,7 @@ export function buildConnection(
         });
       }),
 
-      frame: takes("frame", 1, (plan: unknown) => attachFrame((cat.frame as unknown as (p: unknown) => Fr)(plan), exec)),
+      frame: takes("frame", 1, (plan: unknown) => attachFrame((cat.frame as unknown as (p: unknown) => Fr)(plan), exec, resolvedDicts)),
 
       annotate: takes("annotate", 1, (overlays: unknown) => {
         const nextCat = (cat.annotate as (o: unknown) => Catalog)(overlays);
@@ -1288,7 +1325,7 @@ export function buildConnection(
 
       attach: takes("attach", 1, (frame: unknown) => {
         if (!(frame instanceof Fr)) fail("E-TYPE", "attach() takes a Frame.");
-        return attachFrame(frame, exec);
+        return attachFrame(frame, exec, resolvedDicts);
       }),
 
       view: takes("view", 2, (rawName: unknown, rawArgs: unknown) => {
@@ -1304,14 +1341,14 @@ export function buildConnection(
             const pName = paramName(k);
             return Object.freeze([pName, viewArgNode(pName, (rawArgs as Record<string, unknown>)[k])] as const);
           });
-        return sourceFrame({ kind: "view", database, name, args: Object.freeze(entries) }, [], new Map(), exec);
+        return sourceFrame({ kind: "view", database, name, args: Object.freeze(entries) }, [], new Map(), exec, resolvedDicts);
       }),
 
       query: takes("query", 1, (statement: unknown) => {
         if (!(statement instanceof Ex) || statement.node.kind !== "raw") {
           fail("E-TYPE", "query() takes a sql`...` fragment.", { suggestion: "Pass sql`SELECT ...`." });
         }
-        return sourceFrame({ kind: "rawQuery", parts: statement.node.parts }, [], new Map(), exec);
+        return sourceFrame({ kind: "rawQuery", parts: statement.node.parts }, [], new Map(), exec, resolvedDicts);
       }),
 
       inline: takes("inline", 2, (rows: unknown, columns: unknown) => {
@@ -1339,6 +1376,7 @@ export function buildConnection(
           cols,
           new Map([[pName, tupleArrayLiteral]]),
           exec,
+          resolvedDicts,
         );
       }),
 

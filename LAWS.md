@@ -17,7 +17,7 @@
 
 **When a row is due.** `Due M1A` means the check must pass before M1A can be marked closed. Milestone completion is recorded in one place, on the next line.
 
-**Last milestone closed: M2.**
+**Last milestone closed: M3.**
 
 Closing a milestone requires updating that line to name it, and nothing else counts. Because this file is under the spec lock, updating it requires a decision record. The `laws` gate fails if any row due at or before the named milestone does not pass at its required evidence level, so a milestone cannot close before its checks pass. Milestones close in roadmap order (spec §15): M0, M1A, M1B, M1C, M2, M3, M4, M5. `none` means M0 is in progress and no row is due yet. Run `node tools/laws.ts --at M1A` to see what closing M1A requires.
 

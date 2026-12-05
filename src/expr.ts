@@ -3,8 +3,8 @@
 // `Expr` / `Agg` in spec/contracts.ts; this is the part of it that is built.
 
 import type { Duration, FixedDuration } from "../spec/contracts.ts";
-import { fnName, ident, illFormed, paramName } from "./classify.ts";
-import { fail, notYet } from "./errors.ts";
+import { dictName, exprDictionaries, fnName, ident, illFormed, paramName, resolveDictionary, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
+import { fail, nearest, notYet } from "./errors.ts";
 import { INSPECT, formatExprSummary } from "./format.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
 import { ANY, BOOL, FLOAT, UINT64, castOneSide, comparable, isNumeric, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
@@ -149,6 +149,7 @@ export type Node =
   | { readonly kind: "in"; readonly arg: Node; readonly values: readonly Node[] }
   | { readonly kind: "at"; readonly base: Node; readonly key: Node }
   | { readonly kind: "builtin"; readonly name: Builtin; readonly args: readonly Node[]; readonly options: BuiltinOptions }
+  | { readonly kind: "dictGet"; readonly dictionary: string; readonly attribute: string; readonly keys: readonly Node[]; readonly default?: Node; readonly orNull?: true }
   | { readonly kind: "lambda"; readonly params: readonly string[]; readonly body: Node }
   | { readonly kind: "var"; readonly name: string }
   | { readonly kind: "agg"; readonly kernel: Kernel; readonly args: readonly Node[]; readonly options: Options; readonly where: Node | null; readonly distinct: boolean }
@@ -1224,7 +1225,10 @@ export class Ex {
   // ---- helpers ---------------------------------------------------------------
   #derive(node: Node, rt: RType, grain: Grain = this.grain): Ex {
     checkBound(this);
-    return new Ex(node, grain, rt, false);
+    const made = new Ex(node, grain, rt, false);
+    const dicts = exprDictionaries.get(this);
+    if (dicts) exprDictionaries.set(made, dicts);
+    return made;
   }
 
   #needBool(what: string): void {
@@ -1556,6 +1560,182 @@ export function when(branches: unknown, otherwise?: unknown): Ex {
   if (!rt) return fail("E-TYPE", "when() requires at least one [condition, value] branch.");
   const last = otherwise === undefined || otherwise === null ? null : same(otherwise instanceof Ex ? row(otherwise, "The otherwise of when") : new Ex(lit(otherwise, rt), "row", nullable(rt, false), false)).node;
   return new Ex(freeze({ kind: "case", branches: freeze(made), otherwise: last }), "row", nullable(rt, nulls), false);
+}
+
+const SCALAR_DICT_ATTR = /^(int|float|decimal|bool|string|enum|date|time|uuid|ip|any)$/;
+
+/** Validate one key expression against a dictionary's declared key type (O-20, decision 0111). */
+function checkDictKey(keyEx: Ex, spec: { readonly name: string; readonly typeText: string; readonly rt: RType }, fullName: string): void {
+  const got = keyEx.rt;
+  const exp = spec.rt;
+  if (got.kind === "any" || exp.kind === "opaque") return;
+  if (got.text === exp.text) return;
+  // FLAT / HASHED dictionaries declare UInt64 keys and accept narrower unsigned ints; same-sign widening is lossless.
+  if (got.kind === "int" && exp.kind === "int" && got.signed === exp.signed && (got.bits ?? 0) <= (exp.bits ?? 0)) return;
+  // A plain JS integer literal created outside a catalog (Int64) is valid for any integer key whose range contains it.
+  if (keyEx.node.kind === "lit" && got.kind === "int" && exp.kind === "int") {
+    canonical(BigInt(keyEx.node.value as string), exp, `Dictionary ${JSON.stringify(fullName)} key ${JSON.stringify(spec.name)}`);
+    return;
+  }
+  // Enum codes can look up String-keyed label dictionaries by their label text.
+  if (got.kind === "enum" && exp.kind === "string") return;
+  fail("E-TYPE", `Dictionary ${JSON.stringify(fullName)} key ${JSON.stringify(spec.name)} expects ${spec.typeText}, got ${got.text || got.kind}.`);
+}
+
+/** Validate a `dictGet` default expression against the dictionary attribute's declared type. */
+function checkDictDefault(defEx: Ex, attr: { readonly name: string; readonly typeText: string; readonly rt: RType }, fullName: string): void {
+  if (defEx.rt.nullable && !attr.rt.nullable) {
+    fail("E-TYPE", `dictGet() default for non-nullable attribute ${JSON.stringify(attr.name)} (${attr.typeText}) on ${JSON.stringify(fullName)} cannot be Nullable.`, {
+      suggestion: "Use { orNull: true } followed by .fillNull(default) instead.",
+    });
+  }
+  if (defEx.rt.kind !== "any" && attr.rt.kind !== "opaque" && defEx.rt.text !== attr.rt.text) {
+    // Allow a plain integer literal whose value fits the attribute's integer type.
+    if (defEx.node.kind === "lit" && defEx.rt.kind === "int" && attr.rt.kind === "int") {
+      canonical(BigInt(defEx.node.value as string), attr.rt, `dictGet() default for ${JSON.stringify(attr.name)}`);
+      return;
+    }
+    fail("E-TYPE", `dictGet() default for attribute ${JSON.stringify(attr.name)} must be ${attr.typeText}, got ${defEx.rt.text || defEx.rt.kind}.`);
+  }
+}
+
+/** Validate and type a `dictGet` lookup against catalog dictionaries (shared by builder and Pass 1, O-20). */
+export function checkDictLookup(
+  dictionary: string,
+  attribute: string,
+  keys: readonly Ex[],
+  defaultEx: Ex | undefined,
+  orNull: boolean,
+  lists: Iterable<readonly ResolvedDictionary[]>,
+): { readonly ex: Ex; readonly fullName: string; readonly attrRt: RType; readonly keyRts: readonly RType[] } {
+  const dict = resolveDictionary(dictionary, lists);
+  const attr = dict.attributes.get(attribute);
+  if (!attr) {
+    const names = [...dict.attributes.keys()];
+    const near = nearest(attribute, names);
+    return fail("E-NAME", `Dictionary ${JSON.stringify(dict.fullName)} has no attribute ${JSON.stringify(attribute)}.`, {
+      suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : `Available attributes: ${names.join(", ")}.`,
+    });
+  }
+  if (keys.length !== dict.keys.length) {
+    fail("E-TYPE", `Dictionary ${JSON.stringify(dict.fullName)} expects ${dict.keys.length} key(s) (${dict.keys.map((k) => k.name).join(", ")}), got ${keys.length}.`);
+  }
+  let anyKeyNull = false;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
+    checkDictKey(k, dict.keys[i]!, dict.fullName);
+    if (k.rt.nullable) anyKeyNull = true;
+  }
+  if (defaultEx) checkDictDefault(defaultEx, attr, dict.fullName);
+  if ((orNull || anyKeyNull) && !SCALAR_DICT_ATTR.test(attr.rt.kind)) {
+    fail("E-TYPE", `Dictionary ${JSON.stringify(dict.fullName)} attribute ${JSON.stringify(attribute)} (${attr.typeText}) cannot be Nullable.`);
+  }
+  const grain = grainOf([...keys, ...(defaultEx ? [defaultEx] : [])], "dictGet()");
+  const outRt = nullable(attr.rt, Boolean(attr.rt.nullable || orNull || anyKeyNull));
+  const node: Node = freeze({
+    kind: "dictGet",
+    dictionary,
+    attribute,
+    keys: freeze(keys.map((k) => k.node)),
+    ...(orNull ? { orNull: true as const } : {}),
+    ...(defaultEx ? { default: defaultEx.node } : {}),
+  });
+  return { ex: new Ex(node, grain, outRt, false), fullName: dict.fullName, attrRt: attr.rt, keyRts: freeze(dict.keys.map((k) => k.rt)) };
+}
+
+/**
+ * Typed ClickHouse dictionary lookup (O-20, decision 0111). Safe in `loadPlan` safe mode (L11),
+ * non-opaque to roles and causality, and validated offline against `CatalogSnapshot.dictionaries`.
+ */
+export function dictGetImpl(dictionary: unknown, attribute: unknown, key: unknown, options?: { readonly orNull?: unknown; readonly default?: unknown }): Ex {
+  const dictRef = dictName(dictionary);
+  const attrName = ident(attribute);
+  if (attrName.startsWith("_chdf_")) fail("E-NAME", `Dictionary attribute ${JSON.stringify(attrName)} cannot start with "_chdf_".`);
+  if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
+    fail("E-TYPE", "dictGet() options must be an object with { orNull } or { default }.");
+  }
+  if (options?.orNull !== undefined && typeof options.orNull !== "boolean") {
+    fail("E-TYPE", "dictGet({ orNull }) must be a boolean.");
+  }
+  const orNull = options?.orNull === true;
+  const hasDefault = options !== undefined && Object.hasOwn(options, "default") && options.default !== undefined;
+  if (orNull && hasDefault) fail("E-TYPE", "dictGet() cannot take both orNull and default.");
+  if (hasDefault && options.default === null) fail("E-TYPE", "dictGet() default cannot be null; use { orNull: true } instead.");
+
+  const rawKeys: readonly unknown[] = Array.isArray(key) ? key : [key];
+  if (!rawKeys.length) fail("E-TYPE", "dictGet() requires at least one key.");
+
+  if (rawKeys.some(isDeferred) || (hasDefault && isDeferred(options!.default))) {
+    const frozenKeys = freeze([...rawKeys]);
+    const rawDef = hasDefault ? options!.default : undefined;
+    return defer((scope) => {
+      const resolvedKeys = frozenKeys.map((k) => resolveDeferred(k, scope));
+      const resolvedOpts = hasDefault ? { default: resolveDeferred(rawDef, scope) } : orNull ? { orNull: true } : undefined;
+      return dictGetImpl(dictRef, attrName, Array.isArray(key) ? resolvedKeys : resolvedKeys[0], resolvedOpts);
+    });
+  }
+
+  const coerce = (raw: unknown, target?: RType): Ex => {
+    if (raw instanceof Ex) {
+      checkBound(raw);
+      return raw;
+    }
+    if (raw instanceof Placeholder) {
+      return new Ex(freeze({ kind: "param", name: raw.name, ...(raw.required ? {} : { optional: true }) }), "row", target ?? ANY, false);
+    }
+    if (target && target.kind !== "any" && target.kind !== "opaque") {
+      return new Ex(lit(raw, target), "row", nullable(target, false), false);
+    }
+    return interpolated(raw, "dictGet()");
+  };
+
+  const buildWithDicts = (dicts: readonly ResolvedDictionary[]): Ex => {
+    const dict = resolveDictionary(dictRef, [dicts]);
+    const attr = dict.attributes.get(attrName);
+    if (!attr) {
+      const names = [...dict.attributes.keys()];
+      const near = nearest(attrName, names);
+      return fail("E-NAME", `Dictionary ${JSON.stringify(dict.fullName)} has no attribute ${JSON.stringify(attrName)}.`, {
+        suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : `Available attributes: ${names.join(", ")}.`,
+      });
+    }
+    if (rawKeys.length !== dict.keys.length) {
+      fail("E-TYPE", `Dictionary ${JSON.stringify(dict.fullName)} expects ${dict.keys.length} key(s) (${dict.keys.map((k) => k.name).join(", ")}), got ${rawKeys.length}.`);
+    }
+    const keyExs = rawKeys.map((k, i) => coerce(k, dict.keys[i]!.rt));
+    const defEx = hasDefault ? coerce(options!.default, attr.rt) : undefined;
+    const { ex } = checkDictLookup(dictRef, attrName, keyExs, defEx, orNull, [dicts]);
+    exprDictionaries.set(ex, dicts);
+    return ex;
+  };
+
+  let eagerDicts: readonly ResolvedDictionary[] | undefined;
+  for (const k of rawKeys) {
+    if (k instanceof Ex) {
+      const d = exprDictionaries.get(k);
+      if (d) { eagerDicts = d; break; }
+    }
+  }
+  if (!eagerDicts && hasDefault && options!.default instanceof Ex) eagerDicts = exprDictionaries.get(options!.default);
+  if (eagerDicts) return buildWithDicts(eagerDicts);
+
+  // No catalog dictionaries seen on the arguments yet (e.g. literal key or tableRef): build real node and resolve on frame attach.
+  const keyExs = rawKeys.map((k) => coerce(k));
+  const defEx = hasDefault ? coerce(options!.default) : undefined;
+  const grain = grainOf([...keyExs, ...(defEx ? [defEx] : [])], "dictGet()");
+  const fallbackNode: Node = freeze({
+    kind: "dictGet",
+    dictionary: dictRef,
+    attribute: attrName,
+    keys: freeze(keyExs.map((k) => k.node)),
+    ...(orNull ? { orNull: true as const } : {}),
+    ...(defEx ? { default: defEx.node } : {}),
+  });
+  const made = new Ex(fallbackNode, grain, ANY, false);
+  return attachDeferred(made, (scope) => {
+    const sd = scope && typeof scope === "object" ? scopeDictionaries.get(scope) : undefined;
+    return sd ? buildWithDicts(sd) : made;
+  });
 }
 
 const named = (kind: "unique" | "notNull", field: "keys" | "columns") => (...columns: readonly unknown[]) =>

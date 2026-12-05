@@ -14,7 +14,7 @@
 // in both directions.
 
 import type { RoleOverlay, LoadOptions, Roles } from "../spec/contracts.ts";
-import { allowedCalls, fnName, ident, illFormed } from "./classify.ts";
+import { allowedCalls, dictName, fnName, ident, illFormed } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { BINARY, BUILTINS, KERNELS, ROUNDINGS, TIME_DIFF_UNITS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, misplaced, nodeType, type Node } from "./expr.ts";
 import { IR_VERSION, canonicalText, type Plan } from "./plan.ts";
@@ -330,6 +330,15 @@ export const TABLES: readonly Record<string, Shape>[] = [
         ) {
           refuse(`invalid arguments or options for built-in ${made.name}`);
         }
+      },
+    ),
+    // Typed ClickHouse dictionary lookup (O-20, decision 0111): allowed in safe mode (L11), non-opaque.
+    dictGet: shape(
+      { dictionary: (value) => dictName(string(value)), attribute: name, keys: { l: 1 } },
+      { orNull: among(true), default: 1 },
+      (made: { keys: unknown[]; orNull?: true; default?: unknown }) => {
+        some(made.keys, "dictGet keys");
+        if (made.orNull && made.default !== undefined) refuse("dictGet cannot have both orNull and default");
       },
     ),
     // A server function (§5.5): its name by the grammar here, by the allow-list in safe mode, by the server's list at plan compile.

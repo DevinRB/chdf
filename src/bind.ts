@@ -14,8 +14,8 @@
 
 import type { Advisory, Codec, ColumnOrigin, Duration, FixedDuration } from "../spec/contracts.ts";
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
-import { allowedCalls, checkFunction, ident, serverFunctions, type Functions } from "./classify.ts";
-import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, count, noNaN, nodeType, ranking, rawFrom, serverCall, stepPrecision, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
+import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
+import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, count, noNaN, nodeType, ranking, rawFrom, serverCall, stepPrecision, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { asofPicksUnique, ledgerOf, limitByTotal, meets, picksUnique } from "./evidence.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf } from "./frame.ts";
@@ -24,7 +24,7 @@ import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { report } from "./roles.ts";
-import { keep, mentions, print, quote, sidesOf, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Seen, type UserParam } from "./sql.ts";
+import { keep, mentions, print, quote, sidesOf, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
 import { ANY, fullKeyType, joinKeys, nullable, t, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
@@ -39,7 +39,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|lambda|var|agg|shift|call|aggCall|raw)$/;
+const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|dictGet|lambda|var|agg|shift|call|aggCall|raw)$/;
 /** The built-ins the printer lowers (spec §5.1, A18, T5). */
 const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like|concat)|bytes\.(len|slice)|dt\.(floor|year|month|day|hour|minute|second|diff)|arr\.(len|at|contains|map|filter)|keys|plus|minus|round)$/;
 const DAY = 86_400_000_000_000n;
@@ -276,13 +276,19 @@ class Binder {
   /** What pass 2 asks of the plan, as this pass bound it: columns, types, roles, and proofs of each plan node. */
   readonly seen: Seen = { frames: new WeakMap(), types: new WeakMap(), facts: new WeakMap(), proofs: new WeakMap() };
 
+  /** Resolved ClickHouse dictionary lookups (`dictGet`) validated offline against catalog snapshots (O-20). */
+  readonly dicts = new Map<Node, ResolvedDict>();
   /** The server's functions, as each catalog the plan's tables come from lists them (§3.1 rule 8). */
   readonly #functions: ReadonlySet<Functions>;
+  readonly #dictionaries: readonly (readonly ResolvedDictionary[])[];
 
-  constructor(sources: ReadonlyMap<string, readonly Col[]>, advice: Advisory[] | undefined) {
+  constructor(sources: ReadonlyMap<string, readonly Col[]>, advice: Advisory[] | undefined, extraDicts?: readonly ResolvedDictionary[]) {
     this.#sources = sources;
     this.#advice = advice;
     this.#functions = new Set([...sources.values()].flatMap((cols) => serverFunctions.get(cols) ?? []));
+    const dicts = [...sources.values()].map((cols) => catalogDictionaries.get(cols)).filter((d): d is readonly ResolvedDictionary[] => Boolean(d?.length));
+    if (extraDicts?.length) dicts.push(extraDicts);
+    this.#dictionaries = [...new Set(dicts)];
   }
 
   /** Complete observed value list for a column reference, when collecting advisories; undefined for incomplete/unknown observations (L14/observed). */
@@ -443,6 +449,36 @@ class Binder {
           return fail("E-TYPE", `at key must be ${base.rt.key!.text}, not ${key.rt.text || key.rt.kind}.`);
         }
         return new Ex(node, base.grain, nullable(item), false);
+      }
+      case "dictGet": {
+        const dict = resolveDictionary(node.dictionary, this.#dictionaries);
+        const attr = dict.attributes.get(node.attribute);
+        if (!attr) {
+          const names = [...dict.attributes.keys()];
+          const near = nearest(node.attribute, names);
+          return fail("E-NAME", `Dictionary ${JSON.stringify(dict.fullName)} has no attribute ${JSON.stringify(node.attribute)}.`, {
+            suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : `Available attributes: ${names.join(", ")}.`,
+          });
+        }
+        if (node.keys.length !== dict.keys.length) {
+          fail("E-TYPE", `Dictionary ${JSON.stringify(dict.fullName)} expects ${dict.keys.length} key(s) (${dict.keys.map((k) => k.name).join(", ")}), got ${node.keys.length}.`);
+        }
+        const bindArg = (part: Node, target: RType): Ex => {
+          if (part.kind === "param" && part.type === undefined) {
+            this.#use(part, target, criterion, false);
+            const base = nullable(target, false);
+            const { types } = this.seen;
+            if (!types.has(part)) types.set(part, base);
+            else if (types.get(part)?.text !== base.text) types.set(part, null);
+            return new Ex(part, "row", base, false);
+          }
+          return this.ex(part, c, criterion, target);
+        };
+        const keyExs = node.keys.map((k, i) => bindArg(k, dict.keys[i]!.rt));
+        const defEx = node.default ? bindArg(node.default, attr.rt) : undefined;
+        const checked = checkDictLookup(node.dictionary, node.attribute, keyExs, defEx, node.orNull === true, [[dict]]);
+        this.dicts.set(node, { fullName: checked.fullName, attrRt: checked.attrRt, keyRts: checked.keyRts });
+        return checked.ex;
       }
       case "builtin": {
         const hay = ex(node.args[0]!);
@@ -965,10 +1001,10 @@ class Binder {
  * plan can have is found here, with the code spec §13 names for it, and what has no lowering yet refuses here
  * by name. `advice`, when given, is filled with what `advise()` reports. It changes nothing that is bound.
  */
-export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, advice?: Advisory[], allowUnused = false): Bound {
+export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>, bindings: ReadonlyMap<string, unknown>, advice?: Advisory[], allowUnused = false, extraDicts?: readonly ResolvedDictionary[]): Bound {
   compiles(root, true);
   placesWindows(root);
-  const binder = new Binder(sources, advice);
+  const binder = new Binder(sources, advice, extraDicts);
   const frame = binder.frame(root);
   // An order that is not total, a law that is not proved (spec §8.3, §8.4); then what has no lowering yet, by name.
   const proof = proofOf(frame);
@@ -1016,7 +1052,7 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
     if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value, binder.paramObs.get(name));
   }
   if (advice) advisePlan(root, sources, advice, omitted, flagged);
-  return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof, seen: binder.seen, pendingChecks: binder.pendingChecks, fallbackTieBreak: binder.fallbackTieBreak };
+  return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof, seen: binder.seen, pendingChecks: binder.pendingChecks, fallbackTieBreak: binder.fallbackTieBreak, dicts: binder.dicts };
 }
 
 const EWM_LARGE_ROWS = 100_000n;
@@ -1311,7 +1347,7 @@ function compileChecks(
   sources: ReadonlyMap<string, readonly Col[]>,
   bindings: ReadonlyMap<string, unknown>,
   quantize: FixedDuration | undefined,
-  options: { readonly rewrites?: boolean; readonly now?: bigint; readonly codec: Codec },
+  options: { readonly rewrites?: boolean; readonly now?: bigint; readonly codec: Codec; readonly dicts?: readonly ResolvedDictionary[] },
 ): readonly CompiledCheck[] {
   if (!pending.length) return [];
   const subCache = new Map<PlanNode, Compiled>();
@@ -1349,14 +1385,14 @@ export function compile(
   sources: ReadonlyMap<string, readonly Col[]>,
   bindings: ReadonlyMap<string, unknown>,
   quantize?: FixedDuration,
-  options?: { readonly rewrites?: boolean; readonly now?: bigint; readonly codec?: Codec; readonly skipChecks?: boolean; readonly allowUnused?: boolean },
+  options?: { readonly rewrites?: boolean; readonly now?: bigint; readonly codec?: Codec; readonly skipChecks?: boolean; readonly allowUnused?: boolean; readonly dicts?: readonly ResolvedDictionary[] },
 ): Compiled {
   const now = options?.now;
   const codec = options?.codec ?? "row_binary";
-  const bound = bind(root, sources, bindings, undefined, options?.allowUnused === true);
+  const bound = bind(root, sources, bindings, undefined, options?.allowUnused === true, options?.dicts);
   const checks = options?.skipChecks
     ? []
-    : compileChecks(bound.pendingChecks, sources, bindings, quantize, { rewrites: options?.rewrites, now, codec });
+    : compileChecks(bound.pendingChecks, sources, bindings, quantize, { rewrites: options?.rewrites, now, codec, dicts: options?.dicts });
   if (options?.rewrites === false) return print(bound, quantize, undefined, now, codec, checks, undefined, false);
   // The kernel binds what pass 2 gave, as it bound what it was given, and confirms what a result-preserving rewrite cannot change.
   // Pass 2 reads only parts of a plan pass 1 bound, and what it made: whatever refuses on the way is a refusal of what it made.
@@ -1399,7 +1435,7 @@ export function compile(
   });
   let again: Bound;
   try {
-    again = rewritten.root === root ? bound : bind(rewritten.root, sources, bindings, undefined, options?.allowUnused === true);
+    again = rewritten.root === root ? bound : bind(rewritten.root, sources, bindings, undefined, options?.allowUnused === true, options?.dicts);
   } catch (error) {
     if (!(error instanceof ChdfError) || error.code === "E-INTERNAL") throw error;
     return fail("E-INTERNAL", `Rewrite pass produced an invalid plan rejected by the binder: ${error.message}`, { suggestion: fixFor("E-INTERNAL") });

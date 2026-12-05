@@ -1,0 +1,19 @@
+-- pull-issue-labels: For each open pull request, what issue title does it close (looked up via dictionary)?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, pulls)
+--     .filter(state.eq('open':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)))
+--     .assign(issue_title: dictGet('chdf.issue_labels', 'title', closes, orNull: true))
+--     .select(number: number, title: title, closes: closes, issue_title: issue_title)
+--     .sortBy(number.asc())
+-- plan 3516b7004157a8acf72190458e69ea95
+SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, _chdf_0.`closes` AS `closes`, if(isNull(_chdf_0.`closes`), CAST(NULL AS Nullable(String)), dictGetOrNull({_chdf_p1:String}, {_chdf_p2:String}, assumeNotNull(_chdf_0.`closes`))) AS `issue_title` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) ORDER BY _chdf_0.`number` ASC NULLS LAST
+-- _chdf_p0 String = "open"
+-- _chdf_p1 String = "chdf.issue_labels"
+-- _chdf_p2 String = "title"
+-- on the fixture:
+--   number	title	closes	issue_title
+--   14	E1: namespaces	3	E1: Namespaces and completion
+--   22	docs: a typo in the README	\N	\N
+--   23	E2: codecs	4	E2: Codecs

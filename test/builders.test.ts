@@ -343,6 +343,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     ago: [() => lib, "1h"],
     now: [() => lib],
     when: [() => lib, [[r.n.gt(1), r.s]], "few"],
+    dictGet: [() => lib, "probe.labels", "label", model.db.probe.listed.c.n, { orNull: true }],
     catalog: [() => lib, snapshot],
     tableRef: [() => lib, "probe", "third", { n: t.UInt8 }],
     loadPlan: [() => lib, canonicalize(plan), { mode: "safe" }],
