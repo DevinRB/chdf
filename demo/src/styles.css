@@ -2162,6 +2162,13 @@ details.quiet-details .code-block {
   min-width: 0;
 }
 
+.artifact-stamp-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .artifact-stamp-item {
   display: inline-flex;
   align-items: baseline;

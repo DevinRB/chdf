@@ -34,7 +34,7 @@ import type {
 } from "../../spec/contracts.ts";
 import { daysFromCivil, parseDtype } from "../../src/dtype.ts";
 import { functionDocs, searchDocs } from "../../src/guide.ts";
-import { asc, catalog, connect, desc, t, toLocal, wireParams } from "../../src/index.ts";
+import { asc, catalog, connect, desc, t, toLocal, toSource, wireParams } from "../../src/index.ts";
 import {
   DateValueImpl,
   DecimalValueImpl,
@@ -69,8 +69,12 @@ import {
 import { LESSON_PHASES, LESSONS, RECIPES, type Lesson, type Recipe } from "./lessons.ts";
 import {
   createDevToolsRepl,
+  decodePermalink,
+  encodePermalink,
   evaluateOffline,
+  evaluateSafeOffline,
   executeLiveCode,
+  executeSafeLive,
   sealFramePreview,
   type CompileOutcome,
   type FormattedSqlSpan,
@@ -114,7 +118,7 @@ interface SampleEntry {
 
 const SAMPLES = samplesRaw as unknown as Readonly<Record<string, SampleEntry>>;
 
-type AppMode = "walkthrough" | "scratchpad";
+type AppMode = "walkthrough" | "scratchpad" | "safe";
 type RailSubTab = "guide" | "schema";
 type TargetKind = "playground" | "local" | "offline";
 type OutputTab = "results" | "sql" | "provenance" | "console" | "seal";
@@ -800,9 +804,77 @@ class PlaygroundApp {
     this.#applyTheme();
     this.#buildShell();
     this.#initEditor();
-    this.#loadLesson(0, false);
+    if (!this.#loadFromLocationHash()) {
+      this.#loadLesson(0, false);
+    }
+    window.addEventListener("hashchange", () => {
+      this.#loadFromLocationHash();
+    });
     this.#exposeDebugHook();
     this.#exposeDevToolsConsole();
+  }
+
+  /**
+   * Decode an untrusted `#plan=<base64url>` permalink on arrival in Safe Mode (L11, §12.3):
+   * validates strictly with `loadPlan(..., { mode: "safe" })`, displays canonical source + SQL + ledger
+   * with zero network requests, and never executes until the user explicitly clicks Run.
+   */
+  #loadFromLocationHash(): boolean {
+    const hash = window.location.hash || "";
+    const match = /(?:^#|&)plan=([^&]+)/.exec(hash);
+    if (!match?.[1]) return false;
+    this.#setWorkspaceMode("safe", false);
+    try {
+      const plan = decodePermalink(decodeURIComponent(match[1]));
+      const src = toSource(plan);
+      this.#editor.setValue(src);
+      this.#liveOutcome = undefined;
+      this.#baseTable = null;
+      this.#displayTable = null;
+      this.#compileOffline();
+      this.#setActiveTab("sql", false);
+      this.#renderResultsPanel();
+      if (this.#compileOutcome?.ok) {
+        this.#setTelemetryRaw(
+          `Safe Mode permalink loaded (plan ${(this.#compileOutcome.planHash ?? "").slice(0, 12)} · 0 network) — inspect SQL & Provenance before clicking Run`,
+          "",
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.#editor.setValue("");
+      this.#compileOutcome = {
+        ok: false,
+        compileMs: 0,
+        catalogVersion: offlineCatalog.catalogVersion,
+        error: { code: "E-IR", message: msg, kind: "chdf" },
+      };
+      this.#setTelemetryRaw(`Permalink rejected in Safe Mode · ${msg}`, "error");
+      this.#renderSqlPanel();
+      this.#renderProvenancePanel();
+      this.#renderResultsPanel();
+    }
+    return true;
+  }
+
+  #setWorkspaceMode(next: AppMode, populateSafeFromCurrent = true): void {
+    const prev = this.#mode;
+    this.#mode = next;
+    const btnWalk = this.#elTopbar.querySelector<HTMLButtonElement>("#mode-walkthrough");
+    const btnScratch = this.#elTopbar.querySelector<HTMLButtonElement>("#mode-scratchpad");
+    const btnSafe = this.#elTopbar.querySelector<HTMLButtonElement>("#mode-safe");
+    btnWalk?.setAttribute("aria-pressed", String(next === "walkthrough"));
+    btnScratch?.setAttribute("aria-pressed", String(next === "scratchpad"));
+    btnSafe?.setAttribute("aria-pressed", String(next === "safe"));
+    this.#railSubTab = next === "walkthrough" ? "guide" : "schema";
+    if (next === "safe" && prev !== "safe" && populateSafeFromCurrent) {
+      const currentSrc = this.#compileOutcome?.rawCanonicalSource;
+      if (currentSrc) this.#editor.setValue(currentSrc);
+      this.#compileOffline();
+    } else if (next !== "safe" && prev === "safe") {
+      this.#compileOffline();
+    }
+    this.#renderRail();
   }
 
   #loadCompletedLessons(): Set<string> {
@@ -844,6 +916,7 @@ class PlaygroundApp {
         <div class="inline-switch" role="group" aria-label="Workspace mode">
           <button type="button" data-testid="mode-walkthrough" id="mode-walkthrough" aria-pressed="true">Walkthrough</button>
           <button type="button" data-testid="mode-scratchpad" id="mode-scratchpad" aria-pressed="false">Scratchpad</button>
+          <button type="button" data-testid="mode-safe" id="mode-safe" aria-pressed="false" title="Safe Mode (§12.3): canonical source or IR JSON only, zero JS eval">Safe</button>
         </div>
         <div class="topbar-spacer"></div>
         <span class="select-wrap">
@@ -1004,19 +1077,10 @@ class PlaygroundApp {
 
     const btnWalk = this.#elTopbar.querySelector<HTMLButtonElement>("#mode-walkthrough")!;
     const btnScratch = this.#elTopbar.querySelector<HTMLButtonElement>("#mode-scratchpad")!;
-    const setMode = (next: AppMode): void => {
-      this.#mode = next;
-      btnWalk.setAttribute("aria-pressed", String(next === "walkthrough"));
-      btnScratch.setAttribute("aria-pressed", String(next === "scratchpad"));
-      if (next === "scratchpad") {
-        this.#railSubTab = "schema";
-      } else {
-        this.#railSubTab = "guide";
-      }
-      this.#renderRail();
-    };
-    btnWalk.addEventListener("click", () => setMode("walkthrough"));
-    btnScratch.addEventListener("click", () => setMode("scratchpad"));
+    const btnSafe = this.#elTopbar.querySelector<HTMLButtonElement>("#mode-safe")!;
+    btnWalk.addEventListener("click", () => this.#setWorkspaceMode("walkthrough"));
+    btnScratch.addEventListener("click", () => this.#setWorkspaceMode("scratchpad"));
+    btnSafe.addEventListener("click", () => this.#setWorkspaceMode("safe"));
 
     const targetSelect = this.#elTopbar.querySelector<HTMLSelectElement>("#target-select")!;
     targetSelect.addEventListener("change", () => {
@@ -1342,12 +1406,15 @@ class PlaygroundApp {
 
   #compileOffline(): void {
     const code = this.#editor.getValue();
-    const outcome = evaluateOffline(
-      code,
-      (tsCode) => this.#editor.transpileSync(tsCode),
-      offlineCatalog,
-      this.#paramValues,
-    );
+    const outcome =
+      this.#mode === "safe"
+        ? evaluateSafeOffline(code, offlineCatalog, this.#paramValues)
+        : evaluateOffline(
+            code,
+            (tsCode) => this.#editor.transpileSync(tsCode),
+            offlineCatalog,
+            this.#paramValues,
+          );
     this.#compileOutcome = outcome;
 
     // Update editor caption strip (table + MergeTree sorting key — avoids repeating row count from telemetry)
@@ -1355,8 +1422,12 @@ class PlaygroundApp {
       const fullName = `${outcome.primaryTable.database}.${outcome.primaryTable.table}`;
       const tblInfo = snapshotTableMap.get(fullName);
       const keyPart = tblInfo?.sortingKey.length ? ` · ORDER BY (${tblInfo.sortingKey.join(", ")})` : "";
-      this.#elDatasetLabel.innerHTML = `${escHtml(fullName)}${keyPart ? `<span class="dataset-key">${escHtml(keyPart)}</span>` : ""}`;
-      this.#elDatasetLabel.title = `${fullName}${keyPart}`;
+      const safePart = this.#mode === "safe" ? " · Safe Mode (no eval)" : "";
+      this.#elDatasetLabel.innerHTML = `${escHtml(fullName)}${keyPart ? `<span class="dataset-key">${escHtml(keyPart)}</span>` : ""}${safePart ? `<span class="dataset-key">${escHtml(safePart)}</span>` : ""}`;
+      this.#elDatasetLabel.title = `${fullName}${keyPart}${safePart}`;
+    } else if (this.#mode === "safe") {
+      this.#elDatasetLabel.textContent = "Safe Mode · canonical source or IR JSON only (no JS eval)";
+      this.#elDatasetLabel.title = "Safe Mode (§12.3): no JS eval";
     } else if (this.#mode === "walkthrough") {
       const l = this.#activeLesson();
       const tblInfo = snapshotTableMap.get(l.table);
@@ -1440,20 +1511,34 @@ class PlaygroundApp {
     this.#streamTimer = window.setInterval(updateStreamingBar, 100);
 
     try {
-      const jsCode = await this.#editor.transpileCurrent();
       const conn = await this.#getLiveConnection();
       const budget = this.#activeBudget();
 
-      const live = await executeLiveCode(code, () => jsCode, conn, {
-        boundParams: this.#paramValues,
-        budget,
-        useCache: this.#cacheEnabled,
-        signal: this.#abortCtrl.signal,
-        onProgress: (p) => {
-          lastProgress = p;
-          updateStreamingBar();
-        },
-      });
+      let live: LiveRunOutcome;
+      if (this.#mode === "safe") {
+        live = await executeSafeLive(code, conn, {
+          boundParams: this.#paramValues,
+          budget,
+          useCache: this.#cacheEnabled,
+          signal: this.#abortCtrl.signal,
+          onProgress: (p) => {
+            lastProgress = p;
+            updateStreamingBar();
+          },
+        });
+      } else {
+        const jsCode = await this.#editor.transpileCurrent();
+        live = await executeLiveCode(code, () => jsCode, conn, {
+          boundParams: this.#paramValues,
+          budget,
+          useCache: this.#cacheEnabled,
+          signal: this.#abortCtrl.signal,
+          onProgress: (p) => {
+            lastProgress = p;
+            updateStreamingBar();
+          },
+        });
+      }
 
       this.#liveOutcome = live;
       this.#baseTable = live.table ?? null;
@@ -2851,7 +2936,7 @@ class PlaygroundApp {
     }
     if (items.length === 0) return "";
     const copyBtn = opts.hasIrPermalink
-      ? `<button type="button" class="btn btn-sm" data-copy-ir-permalink="1" title="Copy canonical toIR() JSON permalink">Copy IR Permalink</button>`
+      ? `<span class="artifact-stamp-actions"><button type="button" class="btn btn-sm" data-copy-permalink-url="1" title="Copy shareable Safe Mode URL (#plan=...)">Copy Permalink URL</button><button type="button" class="btn btn-sm" data-copy-ir-permalink="1" title="Copy canonical toIR() JSON permalink">Copy IR Permalink</button></span>`
       : "";
     return `
       <div class="artifact-stamp" data-testid="${escHtml(opts.testId)}">
@@ -3032,6 +3117,15 @@ class PlaygroundApp {
     `;
 
     this.#elPanelProvenance
+      .querySelector<HTMLButtonElement>("[data-copy-permalink-url]")
+      ?.addEventListener("click", (e) => {
+        if (outcome.canonicalPlanJson) {
+          const url = `${window.location.origin}${window.location.pathname}#plan=${encodePermalink(outcome.canonicalPlanJson)}`;
+          void copyText(url, e.currentTarget as HTMLButtonElement);
+        }
+      });
+
+    this.#elPanelProvenance
       .querySelector<HTMLButtonElement>("[data-copy-ir-permalink]")
       ?.addEventListener("click", (e) => {
         if (outcome.canonicalPlanJson) {
@@ -3207,6 +3301,15 @@ class PlaygroundApp {
         this.#renderSealPanel();
       });
     });
+
+    this.#elPanelSeal
+      .querySelector<HTMLButtonElement>("[data-copy-permalink-url]")
+      ?.addEventListener("click", (e) => {
+        if (outcome?.canonicalPlanJson) {
+          const url = `${window.location.origin}${window.location.pathname}#plan=${encodePermalink(outcome.canonicalPlanJson)}`;
+          void copyText(url, e.currentTarget as HTMLButtonElement);
+        }
+      });
 
     this.#elPanelSeal
       .querySelector<HTMLButtonElement>("[data-copy-ir-permalink]")
