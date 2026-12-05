@@ -16,13 +16,14 @@ const asPinned = (): Record<string, number> =>
 test("budgets §3.2: BUDGETS.md contains all required budget rows and passes at pinned values", () => {
   // Removing a row must fail the test. Floor-compiler rows are optional (BUDGETS.md).
   const optional = ["types.floor.instantiations", "types.floor.seconds.max"];
-  assert.deepEqual(stated.map(({ id }) => id).filter((id) => !optional.includes(id)).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "sealed.gzip", "types.current.instantiations", "types.current.seconds.max"]);
+  assert.deepEqual(stated.map(({ id }) => id).filter((id) => !optional.includes(id)).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "guide.gzip.max", "sealed.gzip", "types.current.instantiations", "types.current.seconds.max"]);
   for (const { id, pinned, margin } of stated) {
     assert.ok(Number.isFinite(pinned) && pinned > 0, `${id} must be a positive number`);
     assert.ok(margin === "ceiling" || (margin > 0 && margin <= 0.1), `${id} margin must be at most 10%`);
   }
-  // Pinned core bundle size must remain below its ceiling.
+  // Pinned core and guide bundle sizes must remain below their ceilings.
   assert.ok(at("core.gzip").pinned < at("core.gzip.max").pinned);
+  assert.ok(at("guide.gzip").pinned < at("guide.gzip.max").pinned);
   assert.deepEqual(verdict(stated, asPinned()).problems, []);
 });
 
@@ -62,15 +63,17 @@ test("budgets §3.2: all subpath entry points enforce ±10% size margins indepen
     delete unmeasured[id];
     assert.match(verdict(stated, unmeasured).problems.join("\n"), new RegExp(`^${esc}: listed in BUDGETS\\.md but not measured by any gate`));
   }
-  // Core ceiling changes only via explicit decision records (decisions 0032, 0043, 0056, 0074, 0084, 0095).
+  // Core and guide ceilings change only via explicit decision records (decisions 0032, 0043, 0056, 0074, 0084, 0095, 0112).
   assert.deepEqual(at("core.gzip.max"), { id: "core.gzip.max", pinned: 256_000, margin: "ceiling" });
+  assert.deepEqual(at("guide.gzip.max"), { id: "guide.gzip.max", pinned: 35_000, margin: "ceiling" });
 });
 
-test("budgets §3.2: measureSize() bundles every entry point uniformly and sets core.gzip.max from core.gzip", async () => {
+test("budgets §3.2: measureSize() bundles every entry point uniformly and sets core.gzip.max and guide.gzip.max", async () => {
   assert.deepEqual(ENTRY_POINTS, { core: "src/index.ts", guide: "src/guide.ts", arrow: "src/arrow.ts", sealed: "src/sealed.ts" });
   const [measured, guideBundle, sealedBundle, arrowBundle] = await Promise.all([measureSize(), bundleEntry("guide"), bundleEntry("sealed"), bundleEntry("arrow")]);
-  assert.deepEqual(Object.keys(measured).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "sealed.gzip"]);
+  assert.deepEqual(Object.keys(measured).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "guide.gzip.max", "sealed.gzip"]);
   assert.equal(measured["core.gzip.max"], measured["core.gzip"]);
+  assert.equal(measured["guide.gzip.max"], measured["guide.gzip"]);
   for (const entry of ["core", "guide", "arrow", "sealed"] as const) {
     assert.ok(Number.isInteger(measured[`${entry}.gzip`]) && measured[`${entry}.gzip`]! > 0, `${entry}.gzip must be a positive integer`);
   }

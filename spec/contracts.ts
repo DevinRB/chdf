@@ -3437,6 +3437,11 @@ interface SealedEntryBase {
   /** Names and types only: no comments, key flags or observed values. */
   readonly columns: readonly { readonly name: string; readonly type: string }[];
   readonly cacheTtlSeconds?: number;
+  /**
+   * For a sealed options query (`distinctValues` or `valueCounts` with `{ search: param(...) }`),
+   * the parameter name that accepts the interactive typeahead search term (O-25, decision 0112).
+   */
+  readonly searchParam?: ParamName;
 }
 
 /** Shape-locked: the server holds the SQL and the client sends parameters. No SQL in the manifest. */
@@ -3462,13 +3467,13 @@ export type SealManifest =
   | { readonly sealVersion: "0.5"; readonly target: "direct"; readonly queries: readonly SealedDirectEntry[] };
 
 /**
- * Names, per sealed query and parameter, the exported frame that lists the
- * parameter's values: a `valueCounts` or count-free `distinctValues` frame
- * with a limit. `chdf seal` reads it beside the exported frames. A value list
- * discloses data, so nothing is sealed for a parameter not named here (§12.2).
+ * Names, per sealed query and parameter, the exported frame (or catalog factory)
+ * that lists the parameter's values: a `valueCounts` or count-free `distinctValues`
+ * frame with a limit. `chdf seal` reads it beside the exported frames. A value list
+ * discloses data, so nothing is sealed for a parameter not named here (§12.2, O-25).
  */
 export type ParameterOptions = {
-  readonly [query: string]: { readonly [parameter: string]: AnyFrame };
+  readonly [query: string]: { readonly [parameter: string]: SealableQuery };
 };
 
 /** What `chdf seal` writes. The runtime never applies `serverArtifact`; an administrator does. */
