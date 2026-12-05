@@ -228,7 +228,7 @@ const SCALAR_KIND = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip)$/;
 /** Returns undefined when a cast from `from` to `to` has a verified ClickHouse lowering (A18), or a refusal reason. */
 function castRefusal(from: RType, to: RType, rawTo: string): string | undefined {
   if (from.kind === "any" || to.kind === "any") return "both source and target types must be known";
-  if (/^(LowCardinality|FixedString)\(/.test(rawTo) || /^FixedString\(/.test(to.text)) return "target wrapper or FixedString width has no checked lowering";
+  if (/^(LowCardinality|FixedString|SimpleAggregateFunction)\(/.test(rawTo) || /^FixedString\(/.test(to.text)) return "target wrapper or FixedString width has no checked lowering";
   if (from.text === to.text) return SCALAR_KIND.test(to.kind) ? undefined : "non-scalar target";
   if (to.text === "String") return SCALAR_KIND.test(from.kind) ? undefined : "non-scalar source";
   if (from.kind === "string") {
@@ -456,9 +456,8 @@ class Binder {
           const parts = node.args.slice(1).map((a) => ex(a));
           return dyn["str"]!["concat"]!(...parts);
         }
-        if (node.name === "str.endsWith" || node.name === "str.like") return dyn[ns]![method!]!(litVal(1));
         if (node.name === "str.slice" || node.name === "bytes.slice") return dyn[ns]![method!]!(BigInt(litVal(1) as string), node.args[2] ? BigInt(litVal(2) as string) : undefined);
-        if (node.name === "str.startsWith" || node.name === "str.contains") {
+        if (node.name === "str.startsWith" || node.name === "str.contains" || node.name === "str.endsWith" || node.name === "str.like") {
           let needle = node.args[1]!;
           if (needle.kind === "param" && needle.type === undefined) { needle = Object.freeze({ ...needle, type: "String" }); nodeType.set(needle, t.String.rt); }
           return stringTest(node.name, hay, ex(needle));

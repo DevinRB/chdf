@@ -108,7 +108,7 @@ export function decodeRowBinaryRaw(bytes: Uint8Array): DecodedRowBinary {
   const types = Array.from({ length: colCount }, readHeaderString);
 
   const makeReader = (dtype: ChDtype, typeStr: string): Reader => {
-    if (dtype.kind === "lowCardinality") return makeReader(dtype.inner, typeStr);
+    if (dtype.kind === "lowCardinality" || dtype.kind === "simpleAggregateFunction") return makeReader(dtype.inner, typeStr);
 
     if (dtype.kind === "nullable") {
       const inner = makeReader(dtype.inner, typeStr);

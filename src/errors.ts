@@ -19,6 +19,7 @@ export interface ErrorExtra {
   readonly path?: NodePath;
   readonly server?: { readonly code: number; readonly message: string; readonly queryId: string };
   readonly estimate?: Estimate;
+  readonly cause?: unknown;
 }
 
 export class ChdfError extends Error {
@@ -32,7 +33,7 @@ export class ChdfError extends Error {
 
   constructor(code: ErrorCode, message: string, extra: ErrorExtra = {}) {
     const suggestion = extra.suggestion ?? fixFor(code);
-    super(`${code}: ${message} ${suggestion}`);
+    super(`${code}: ${message} ${suggestion}`, extra.cause !== undefined ? { cause: extra.cause } : undefined);
     this.name = "ChdfError";
     this.code = code;
     this.suggestion = suggestion;

@@ -13,10 +13,10 @@
         "nullable": "receiver"
       }
     ],
-    "str.contains": [{"receivers": ["string"], "args": [{"name": "needle", "type": "string"}], "options": [], "result": "TBool", "nullable": "receiver"}],
-    "str.startsWith": [{"receivers": ["string"], "args": [{"name": "prefix", "type": "string"}], "options": [], "result": "TBool", "nullable": "receiver"}],
-    "str.endsWith": [{"receivers": ["string"], "args": [{"name": "suffix", "type": "string"}], "options": [], "result": "TBool", "nullable": "receiver"}],
-    "str.like": [{"receivers": ["string"], "args": [{"name": "pattern", "type": "string"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "str.contains": [{"receivers": ["string"], "args": [{"name": "needle", "type": "string | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "str.startsWith": [{"receivers": ["string"], "args": [{"name": "prefix", "type": "string | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "str.endsWith": [{"receivers": ["string"], "args": [{"name": "suffix", "type": "string | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "str.like": [{"receivers": ["string"], "args": [{"name": "pattern", "type": "string | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
     "str.concat": [
       {
         "receivers": ["string"],

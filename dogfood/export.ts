@@ -170,7 +170,21 @@ export function shape(raw: { issues: RawIssue[]; pulls: RawPull[]; runs: RawRun[
       created_at: seconds(run.created_at),
       duration_s: Math.max(0, (seconds(run.updated_at) ?? 0) - (seconds(run.run_started_at ?? run.created_at) ?? 0)),
     }));
-  return { issues, pulls, runs };
+  const dailyMap = new Map<string, { day: number; workflow: string; runs: number; total_duration_s: number; slowest_s: number }>();
+  for (const r of runs) {
+    const day = Math.floor((r.created_at ?? 0) / 86_400) * 86_400;
+    const key = `${r.workflow}\0${day}`;
+    const cur = dailyMap.get(key);
+    if (cur) {
+      cur.runs += 1;
+      cur.total_duration_s += r.duration_s;
+      if (r.duration_s > cur.slowest_s) cur.slowest_s = r.duration_s;
+    } else {
+      dailyMap.set(key, { day, workflow: r.workflow, runs: 1, total_duration_s: r.duration_s, slowest_s: r.duration_s });
+    }
+  }
+  const run_daily = [...dailyMap.values()].sort((a, b) => (a.workflow < b.workflow ? -1 : a.workflow > b.workflow ? 1 : a.day - b.day));
+  return { issues, pulls, runs, run_daily };
 }
 
 /**

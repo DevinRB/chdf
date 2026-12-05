@@ -155,6 +155,7 @@ export type ChDtype =
   | { readonly kind: "ipv6" }
   | { readonly kind: "nullable"; readonly inner: ChDtype }
   | { readonly kind: "lowCardinality"; readonly inner: ChDtype }
+  | { readonly kind: "simpleAggregateFunction"; readonly fn: string; readonly inner: ChDtype }
   | { readonly kind: "array"; readonly item: ChDtype }
   | { readonly kind: "map"; readonly key: ChDtype; readonly value: ChDtype }
   | { readonly kind: "tuple"; readonly elements: readonly { readonly name?: string; readonly dtype: ChDtype }[] }
@@ -1699,14 +1700,14 @@ export interface StringAccessors<N extends boolean> {
     upper(): Expr<TStr, N>;
     /** By character. `start` counts from 1, as `arr.at` does, and is 1 or more; `length` is 0 or more. */
     slice(start: number, length?: number): Expr<TStr, N>;
-    /** True when the string contains `needle`. */
-    contains(needle: string): Expr<TBool, N>;
-    /** True when the string starts with `prefix`. */
-    startsWith(prefix: string): Expr<TBool, N>;
-    /** True when the string ends with `suffix`. */
-    endsWith(suffix: string): Expr<TBool, N>;
-    /** SQL `LIKE` pattern match (`%` and `_` wildcards). */
-    like(pattern: string): Expr<TBool, N>;
+    /** True when the string contains `needle` (string literal or `String` parameter, decision 0110). */
+    contains(needle: string | Placeholder<string>): Expr<TBool, N>;
+    /** True when the string starts with `prefix` (string literal or `String` parameter, decision 0110). */
+    startsWith(prefix: string | Placeholder<string>): Expr<TBool, N>;
+    /** True when the string ends with `suffix` (string literal or `String` parameter, decision 0110). */
+    endsWith(suffix: string | Placeholder<string>): Expr<TBool, N>;
+    /** SQL `LIKE` pattern match (`%` and `_` wildcards; string literal or `String` parameter, decision 0110). */
+    like(pattern: string | Placeholder<string>): Expr<TBool, N>;
     /** Concatenates this string with one or more string literals or string expressions. NULL if any operand is NULL (decision 0107). */
     concat<
       const First extends string | Typed<"row", TStr | TAny, boolean>,

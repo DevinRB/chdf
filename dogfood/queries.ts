@@ -12,7 +12,7 @@ import { ago, count, desc, expr, law, lit, now, param, rank, t, where, type AnyF
 import { ts } from "../src/packs/ts.ts";
 import { db, sdb } from "./model.ts";
 
-const { issues, members, pulls, runs } = db.chdf;
+const { issues, members, pulls, run_daily, runs } = db.chdf;
 
 export interface Question {
   readonly id: string;
@@ -526,5 +526,30 @@ export const questions: readonly Question[] = [
         .select("id", "workflow", "created_at", "duration_s", "prev3_mean_s", "next_duration_s", "hindsight_delta_s")
         .sortBy("workflow", "created_at", "id")
         .expect(law.causal({ allowLookahead: ["next_duration_s", "hindsight_delta_s"] })),
+  },
+  {
+    id: "ci-daily-rollup",
+    asks: "Across the daily CI rollup table, how many runs and total seconds has each workflow logged, and what was its slowest run?",
+    // Reads SimpleAggregateFunction(sum, UInt64) and SimpleAggregateFunction(max, UInt32) columns through a catalog frame (#131, decision 0110).
+    frame: () =>
+      run_daily
+        .groupBy("workflow")
+        .agg((r) => ({
+          runs: r.runs.sum(),
+          total_s: r.total_duration_s.sum(),
+          mean_s: r.total_duration_s.sum().div(r.runs.sum()).round(2),
+          slowest_s: r.slowest_s.max(),
+        }))
+        .sortBy("workflow"),
+  },
+  {
+    id: "search-issues",
+    asks: "Which open issues match an optional title substring or SQL LIKE pattern?",
+    // Exercises parameterized str.contains and str.like with optional parameters behind S26 presence flags (#155, decision 0110).
+    frame: () =>
+      issues
+        .filter({ state: "open" }, (r) => [r.title.str.contains(param.optional("q")), r.title.str.like(param.optional("pat"))])
+        .select("number", "title", "milestone", "status")
+        .sortBy("number"),
   },
 ];

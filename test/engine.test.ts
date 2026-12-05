@@ -12,6 +12,8 @@ import { setParams, type Row } from "../dogfood/engine.ts";
 import { engine, trades, wide } from "./fixture.ts";
 import { rng } from "./generate.ts";
 import { apart } from "../src/sql.ts";
+import { buildConnection } from "../src/connect.ts";
+import { defaultCapabilities } from "../src/probe.ts";
 import { snapshotOf, table } from "./snapshots.ts";
 
 const db = engine();
@@ -4446,6 +4448,133 @@ test("S2, L14 [fixture]: numbered t.Enum, t.Enum8, and t.Enum16 match ClickHouse
   assert.throws(() => tbl.filter((r) => r.e8.eq("unknown" as never)), /E-VALUE/);
   assert.throws(() => tbl.filter((r) => r.e16.eq("unknown" as never)), /E-VALUE/);
 });
+
+test("L8, S25, S26 [fixture]: parameterized str.contains/startsWith/endsWith/like run cleanly across bound, omitted, flagged, and hostile inputs (#155, decision 0110)", () => {
+  db.exec("DROP TABLE IF EXISTS market.m3_str_params");
+  db.exec("CREATE TABLE market.m3_str_params (id UInt8, s String, ns Nullable(String)) ENGINE = Memory");
+  db.exec(`INSERT INTO market.m3_str_params VALUES
+    (1, 'alpha_beta', 'alpha_beta'),
+    (2, 'alpha_gamma', NULL),
+    (3, 'café_日本', 'café_日本'),
+    (4, 'x''; DROP TABLE x; --', 'x''; DROP TABLE x; --')
+  `);
+  const tbl = tableRef("market", "m3_str_params", { id: t.UInt8, s: t.String, ns: t.Nullable(t.String) });
+  const runSettings: readonly Record<string, string>[] = [{}, { min_count_to_compile_expression: "0" }];
+
+  const qAll = tbl
+    .filter((r) => [
+      r.s.str.contains(param("q")),
+      r.s.str.startsWith(param("pre")),
+      r.s.str.endsWith(param("suf")),
+      r.s.str.like(param("pat")),
+    ])
+    .select("id")
+    .sortBy("id");
+  const bound = qAll.bind({ q: "pha_", pre: "alpha", suf: "beta", pat: "%_b_ta" });
+  const hostile = tbl.filter((r) => r.s.str.contains(param("q"))).select("id").bind({ q: "'; DROP TABLE x;" });
+  const utf8 = tbl.filter((r) => [r.s.str.startsWith(param("p")), r.s.str.endsWith(param("e"))]).select("id").bind({ p: "café", e: "日本" });
+  const opt = tbl.filter((r) => [r.s.str.contains(param.optional("q")), r.s.str.like(param.optional("pat"))]).select("id").sortBy("id");
+
+  for (const settings of runSettings) {
+    assert.deepEqual(db.run(bound, settings), [{ id: "1" }], `bound ${JSON.stringify(settings)}`);
+    assert.deepEqual(db.run(hostile, settings), [{ id: "4" }], `hostile L8 ${JSON.stringify(settings)}`);
+    assert.deepEqual(db.run(utf8, settings), [{ id: "3" }], `utf8 ${JSON.stringify(settings)}`);
+    assert.deepEqual(db.run(opt.bind({ q: "alpha", pat: undefined }), settings), [{ id: "1" }, { id: "2" }], `opt bound ${JSON.stringify(settings)}`);
+    assert.deepEqual(db.run(opt.bind({ q: undefined, pat: undefined }), settings), [{ id: "1" }, { id: "2" }, { id: "3" }, { id: "4" }], `opt omitted ${JSON.stringify(settings)}`);
+    // Unbound optional parameters run via S26 presence flags.
+    const flagged = opt.sql();
+    assert.deepEqual(db.query(flagged.sql, { ...wireParams(flagged), ...setParams(opt as never, { pat: "%gamma" }) }, settings), [{ id: "2" }], `flagged set ${JSON.stringify(settings)}`);
+    assert.deepEqual(db.query(flagged.sql, wireParams(flagged), settings), [{ id: "1" }, { id: "2" }, { id: "3" }, { id: "4" }], `flagged unset ${JSON.stringify(settings)}`);
+  }
+});
+
+test("L8, L15 [fixture]: String parameters on Enum comparisons preserve MergeTree primary-key pruning while non-comparison Enum outputs keep Enum8 type (#56, decision 0110)", () => {
+  db.exec("DROP TABLE IF EXISTS market.m3_enum_idx");
+  db.exec(`CREATE TABLE market.m3_enum_idx (
+    id UInt32,
+    k Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4),
+    nk Nullable(Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4))
+  ) ENGINE = MergeTree ORDER BY k SETTINGS index_granularity = 1`);
+  db.exec(`INSERT INTO market.m3_enum_idx
+    SELECT number, ['ready','doing','blocked','done'][(number % 4) + 1],
+           if(number % 5 = 0, NULL, ['ready','doing','blocked','done'][(number % 4) + 1])
+    FROM numbers(64)`);
+  const status = t.Enum("ready", "doing", "blocked", "done");
+  const tbl = tableRef("market", "m3_enum_idx", { id: t.UInt32, k: status, nk: t.Nullable(status) });
+
+  // 1. Primary-key granule pruning matches Enum8 typed parameter identically.
+  const qEq = tbl.filter((r) => r.k.is.done).agg({ n: count() });
+  const cEq = qEq.sql();
+  assert.doesNotMatch(cEq.sql, /Enum8\(/);
+  const explainStr = db.query(`EXPLAIN indexes = 1 ${cEq.sql}`, wireParams(cEq)).map((r) => Object.values(r)[0] ?? "").join("\n");
+  assert.match(explainStr, /Condition: \(k in \[4, 4\]\)/, explainStr);
+  assert.match(explainStr, /Granules: 17\/64/, explainStr);
+
+  // 2. Repeated Enum comparisons & IN lists share parameters and return exact counts under default and JIT.
+  const qCounts = tbl.agg((r) => ({
+    done1: count().where(r.k.is.done),
+    done2: count().where(r.k.eq("done")),
+    active: count().where(r.k.isIn(["ready", "doing"])),
+    empty: count().where(r.k.isIn([])),
+  }));
+  const runSettings: readonly Record<string, string>[] = [{}, { min_count_to_compile_expression: "0" }];
+  for (const settings of runSettings) {
+    assert.deepEqual(db.run(qCounts, settings), [{ done1: "16", done2: "16", active: "32", empty: "0" }], JSON.stringify(settings));
+  }
+
+  // 3. fillNull() on Nullable(Enum8) still keeps Enum8 result type (not widened to String).
+  const qFill = tbl.select((r) => ({ filled: r.nk.fillNull("ready") })).limit(1);
+  const cFill = qFill.sql();
+  assert.equal(db.typed(cFill.sql, wireParams(cFill)).types["filled"], "Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4)");
+});
+
+test("§6.1, §6.2 [fixture]: SimpleAggregateFunction(f, T) columns unwrap to T operators, keep typeText, and decode with zero schemaDrift over RowBinary and ArrowStream (#131, decision 0110)", async () => {
+  db.exec("DROP DATABASE IF EXISTS m3_saf_db");
+  db.exec("CREATE DATABASE m3_saf_db");
+  db.exec(`CREATE TABLE m3_saf_db.rollup (
+    k LowCardinality(String),
+    s SimpleAggregateFunction(sum, UInt64),
+    m SimpleAggregateFunction(max, DateTime('UTC')),
+    opt SimpleAggregateFunction(anyLast, Nullable(String)),
+    lc SimpleAggregateFunction(anyLast, LowCardinality(String))
+  ) ENGINE = AggregatingMergeTree ORDER BY k`);
+  db.exec(`INSERT INTO m3_saf_db.rollup VALUES
+    ('a', 10, '2026-01-01 00:00:00', 'hi', 'tag1'),
+    ('b', 25, '2026-01-02 12:30:00', NULL, 'tag2')`);
+
+  const snap = pull(db, ["m3_saf_db"], { pulledAt: "2026-12-04T00:00:00Z", stats: false });
+  const cols = snap.tables[0]!.columns;
+  assert.deepEqual(cols.find((c) => c.name === "s")!.dtype, { kind: "simpleAggregateFunction", fn: "sum", inner: { kind: "int", bits: 64, signed: false } });
+  assert.equal(cols.find((c) => c.name === "s")!.typeText, "SimpleAggregateFunction(sum, UInt64)");
+
+  for (const codec of ["row_binary", "arrow_uncompressed"] as const) {
+    const conn = buildConnection(snap, defaultCapabilities({ codec }), db.transport());
+    const tbl = (conn.db as any).m3_saf_db.rollup;
+    // Direct select preserves zero schemaDrift and decodes every SimpleAggregateFunction column cleanly.
+    const raw = await tbl.select("k", "s", "m", "opt", "lc").sortBy("k").collect();
+    assert.equal(raw.meta.schemaDrift, undefined, `${codec} direct select should have zero schemaDrift`);
+    assert.deepEqual(
+      [...raw.rows()].map((r: any) => ({ k: r.k, s: r.s, m: r.m.toISOString(), opt: r.opt, lc: r.lc })),
+      [
+        { k: "a", s: 10n, m: "2026-01-01T00:00:00Z", opt: "hi", lc: "tag1" },
+        { k: "b", s: 25n, m: "2026-01-02T12:30:00Z", opt: null, lc: "tag2" },
+      ],
+      codec,
+    );
+    // Aggregations, arithmetic, ordering, and string matchers all operate as plain T.
+    const agg = await tbl
+      .filter((r: any) => r.s.gt(5))
+      .agg((r: any) => ({ total: r.s.sum(), bumped: r.s.add(1).sum(), latest: r.m.max() }))
+      .collect();
+    assert.equal(agg.meta.schemaDrift, undefined, `${codec} agg should have zero schemaDrift`);
+    assert.equal(agg.col("total").get(0), 35n, codec);
+    assert.equal(agg.col("bumped").get(0), 37n, codec);
+    assert.equal((agg.col("latest").get(0) as { toISOString(): string }).toISOString(), "2026-01-02T12:30:00Z", codec);
+    await conn.disconnect();
+  }
+  db.exec("DROP DATABASE IF EXISTS m3_saf_db");
+});
+
 
 
 

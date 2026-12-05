@@ -10,9 +10,9 @@
 --     .select(number: number, title: title, pull: pull, done: done)
 --     .sortBy(number.asc(), pull.asc())
 -- plan 3a9faa0285b9da938020945f0bd05288
-SELECT _chdf_2.`_chdf_l0` AS `number`, _chdf_2.`_chdf_l1` AS `title`, if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r1`, NULL) AS `pull`, if(_chdf_3.`_chdf_seen` = 1, if(isNull(_chdf_2.`_chdf_l2`) OR isNull(_chdf_3.`_chdf_r2`), NULL, greatest(_chdf_2.`_chdf_l2`, _chdf_3.`_chdf_r2`)), _chdf_2.`_chdf_l2`) AS `done` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`title` AS `_chdf_l1`, _chdf_0.`closed_at` AS `_chdf_l2` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'closed' = 2)})) AS _chdf_2 ALL LEFT JOIN (SELECT _chdf_1.`closes` AS `_chdf_r0`, _chdf_1.`number` AS `_chdf_r1`, _chdf_1.`merged_at` AS `_chdf_r2`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`pulls` AS _chdf_1 WHERE (_chdf_1.`state` = {_chdf_p1:Enum8('open' = 1, 'merged' = 2, 'closed' = 3)})) AS _chdf_3 ON (_chdf_2.`_chdf_l0` = _chdf_3.`_chdf_r0`) ORDER BY _chdf_2.`_chdf_l0` ASC NULLS LAST, if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r1`, NULL) ASC NULLS LAST
--- _chdf_p0 Enum8('open' = 1, 'closed' = 2) = "closed"
--- _chdf_p1 Enum8('open' = 1, 'merged' = 2, 'closed' = 3) = "merged"
+SELECT _chdf_2.`_chdf_l0` AS `number`, _chdf_2.`_chdf_l1` AS `title`, if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r1`, NULL) AS `pull`, if(_chdf_3.`_chdf_seen` = 1, if(isNull(_chdf_2.`_chdf_l2`) OR isNull(_chdf_3.`_chdf_r2`), NULL, greatest(_chdf_2.`_chdf_l2`, _chdf_3.`_chdf_r2`)), _chdf_2.`_chdf_l2`) AS `done` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`title` AS `_chdf_l1`, _chdf_0.`closed_at` AS `_chdf_l2` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String})) AS _chdf_2 ALL LEFT JOIN (SELECT _chdf_1.`closes` AS `_chdf_r0`, _chdf_1.`number` AS `_chdf_r1`, _chdf_1.`merged_at` AS `_chdf_r2`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`pulls` AS _chdf_1 WHERE (_chdf_1.`state` = {_chdf_p1:String})) AS _chdf_3 ON (_chdf_2.`_chdf_l0` = _chdf_3.`_chdf_r0`) ORDER BY _chdf_2.`_chdf_l0` ASC NULLS LAST, if(_chdf_3.`_chdf_seen` = 1, _chdf_3.`_chdf_r1`, NULL) ASC NULLS LAST
+-- _chdf_p0 String = "closed"
+-- _chdf_p1 String = "merged"
 -- on the fixture:
 --   number	title	pull	done
 --   1	B1: Repository, CI and protected paths	12	2026-11-21 12:00:00

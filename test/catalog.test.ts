@@ -535,7 +535,9 @@ test("L11 [fixture]: server-numbered Enums remain closed domains and round-trip 
   const frame = model.db["shop"]!["fills"]!;
   assert.deepEqual(frame.cols.map((col) => typeOf(col.rt)), columns.map(([, type]) => type));
   const asked = frame.filter(frame.c["side"]!.eq("BUY"), frame.c["wide"]!.isIn(["b"]), frame.c["radio"]!.ne(""), frame.c["pair"]!.eq("y"));
-  assert.deepEqual(asked.sql().params.map((p) => [p.type, p.value]), [...columns.slice(0, 2).map(([, type], i) => [type, ["BUY", "b"][i]]), [columns[2]![1], ""], [columns[3]![1], "y"]]);
+  assert.deepEqual(asked.sql().params.map((p) => [p.type, p.value]), [["String", "BUY"], ["String", "b"], ["String", ""], ["String", "y"]]);
+  // User parameters beside server-numbered Enums still retain the exact server Enum type (S25).
+  assert.deepEqual((frame.filter(frame.c["side"]!.eq(param("s"))).sql() as unknown as { unbound: readonly { name: string; type: string }[] }).unbound.map((p) => [p.name, p.type]), [["s", columns[0]![1]]]);
   assert.equal(refusal(() => frame.c["side"]!.eq("HOLD"))?.code, "E-VALUE");
   // loadPlan parses server-numbered Enum types so plans round-trip with identical IR and planHash (decision 0028).
   const loaded = loadPlan(canonicalize(asked.toIR()), { mode: "safe" });
@@ -639,9 +641,12 @@ test("SQL payloads in snapshot strings only appear quoted, as bound parameters, 
   const frame = load({ ...snapshot, serverVersion: attack, dictionaries: [{ database: attack, name: attack, keys: [[attack, attack]], attributes: [[attack, attack]], comment: attack }] }).db[attack]![attack]!;
   const { sql, params } = frame.filter(frame.c[attack]!.eq(attack), frame.c["tier"]!.eq(attack)).sql();
   const name = "`x\\`; DROP TABLE shop.orders; --'\"\\\\`";
-  // Identifiers with hostile characters are isolated in an alias projection stage (decision 0039, point 10).
-  assert.equal(sql, `SELECT _chdf_1.\`_chdf_a0\` AS ${name}, _chdf_1.\`_chdf_a1\` AS \`tier\` FROM (SELECT _chdf_0.${name} AS \`_chdf_a0\`, _chdf_0.\`tier\` AS \`_chdf_a1\` FROM ${name}.${name} AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.\`_chdf_a0\` = {_chdf_p0:Enum8('x\`; DROP TABLE shop.orders; --\\'"\\\\' = 1)}) AND (_chdf_1.\`_chdf_a1\` = {_chdf_p1:String})`);
-  assert.deepEqual(params.map((p) => p.value), [attack, attack]);
+  // Identifiers with hostile characters are isolated in an alias projection stage (decision 0039, point 10);
+  // equal String comparison literals share one parameter slot (decision 0110).
+  assert.equal(sql, `SELECT _chdf_1.\`_chdf_a0\` AS ${name}, _chdf_1.\`_chdf_a1\` AS \`tier\` FROM (SELECT _chdf_0.${name} AS \`_chdf_a0\`, _chdf_0.\`tier\` AS \`_chdf_a1\` FROM ${name}.${name} AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.\`_chdf_a0\` = {_chdf_p0:String}) AND (_chdf_1.\`_chdf_a1\` = {_chdf_p0:String})`);
+  assert.deepEqual(params.map((p) => p.value), [attack]);
+  // Hostile Enum type text is still properly escaped when emitted in a typed Enum user parameter slot (L8).
+  assert.match(frame.filter(frame.c[attack]!.eq(param("p"))).sql().sql, /\{p:Enum8\('x`; DROP TABLE shop\.orders; --\\'"\\\\' = 1\)\}/);
 });
 
 test("unmodeled server types become opaque columns that can be selected and type-checked safely", () => {

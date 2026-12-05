@@ -81,7 +81,7 @@ test("L3, S6 [fixture]: after join({ knownAt: 'later' }), left knownAt filters s
     const moved = JSON.parse(placed(kl.join(kr, { on: "k", how, knownAt: "later" }).filter((w: Row) => [w.at.ge("2026-01-01T00:00:00Z"), w.x.gt(1), w.at_right.ge("2026-01-01T00:00:00Z")])));
     assert.equal(moved.left, "(_chdf_0.`x` > {_chdf_p0:Float64})", how);
     assert.equal(moved.right, how === "inner" ? "(_chdf_1.`at` >= {_chdf_p1:DateTime('UTC')})" : "", how);
-    assert.match(moved.after, how === "inner" ? /^\(greatest\(_chdf_\d\.`_chdf_l1`, _chdf_\d\.`_chdf_r1`\) >= \{_chdf_p2:DateTime\('UTC'\)\}\)$/ : /^\(if\(.*greatest.*\) >= \{_chdf_p1:DateTime\('UTC'\)\}\) AND /, how);
+    assert.match(moved.after, how === "inner" ? /^\(greatest\(_chdf_\d\.`_chdf_l1`, _chdf_\d\.`_chdf_r1`\) >= \{_chdf_p1:DateTime\('UTC'\)\}\)$/ : /^\(if\(.*greatest.*\) >= \{_chdf_p1:DateTime\('UTC'\)\}\) AND /, how);
   }
   // Without the later of the two, the left side's column is its own, and its predicate moves.
   assert.match(JSON.parse(placed(kl.join(kr, { on: "k" }).filter((w: Row) => w.at.ge("2026-01-01T00:00:00Z")))).left, /_chdf_0\.`at` >= /);

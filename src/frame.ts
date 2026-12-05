@@ -80,8 +80,57 @@ function criteria(made: unknown, into: Node[], scope?: FormulaScope): void {
   }
 }
 
+/**
+ * Re-run a failed pure callback once with temporary internal spy wrappers to see whether the `TypeError` came from
+ * reading a missing column on one of the row namespaces (issue #55, decision 0110). `frame.c` itself stays frozen
+ * plain data with no proxy or getter (L2), and the happy path pays zero overhead.
+ */
+function diagnoseMissingColumn(fn: Builder<unknown>, what: string, rows: readonly Namespace[], original: TypeError): void {
+  let missed: { readonly prop: string; readonly columns: readonly string[] } | undefined;
+  const spies = rows.map((row) => {
+    const columns = Object.keys(row);
+    return new Proxy(row, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && !(prop in target)) {
+          missed = { prop, columns };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+  });
+  try {
+    within(rows, () => fn(...spies));
+  } catch (second) {
+    if (second instanceof TypeError && missed) {
+      if (missed.columns.length === 0) {
+        fail("E-NAME", `There is no column ${JSON.stringify(missed.prop)} in ${what}(): this frame has no known schema.`, {
+          suggestion: `Use col(${JSON.stringify(missed.prop)}) or pass column types to tableRef().`,
+          cause: original,
+        });
+      }
+      const near = nearest(missed.prop, missed.columns);
+      const avail =
+        missed.columns.length <= 12
+          ? missed.columns.join(", ")
+          : `${missed.columns.slice(0, 12).join(", ")}, … (${missed.columns.length} columns)`;
+      fail("E-NAME", `There is no column ${JSON.stringify(missed.prop)} in ${what}(). Available columns: ${avail}.`, {
+        ...(near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {}),
+        cause: original,
+      });
+    }
+  }
+}
+
 /** A callback, with the names of its frame in scope for a formula written in it (spec §5.4). */
-const call = (fn: unknown, what: string, ...rows: readonly Namespace[]): unknown => (typeof fn === "function" ? within(rows, () => (fn as Builder<unknown>)(...rows)) : fail("E-TYPE", `${what} expects a row callback function.`));
+export function call(fn: unknown, what: string, ...rows: readonly Namespace[]): unknown {
+  if (typeof fn !== "function") return fail("E-TYPE", `${what} expects a row callback function.`);
+  try {
+    return within(rows, () => (fn as Builder<unknown>)(...rows));
+  } catch (error) {
+    if (error instanceof TypeError) diagnoseMissingColumn(fn as Builder<unknown>, what, rows, error);
+    throw error;
+  }
+}
 
 function unique(names: readonly string[], what: string): void {
   const seen = new Set<string>();

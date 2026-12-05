@@ -6,8 +6,8 @@
 --     .filter(state.eq('merged':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)), title.str.startsWith('spec:':String))
 --     .agg(merged: count(), median_hours: merged_at.dt.diff(created_at, unit: 'h').quantile(p: '0.5').round(decimals: 2))
 -- plan a39b1fc2c26a88ade4e13fc936a51fd8
-SELECT count() AS `merged`, roundBankers(quantileExactInclusiveOrNull({_chdf_p3:Float64})((toFloat64((toInt64(_chdf_0.`merged_at`) - toInt64(_chdf_0.`created_at`))) / {_chdf_p2:Float64})), {_chdf_p4:Int8}) AS `median_hours` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'merged' = 2, 'closed' = 3)}) AND startsWith(_chdf_0.`title`, {_chdf_p1:String})
--- _chdf_p0 Enum8('open' = 1, 'merged' = 2, 'closed' = 3) = "merged"
+SELECT count() AS `merged`, roundBankers(quantileExactInclusiveOrNull({_chdf_p3:Float64})((toFloat64((toInt64(_chdf_0.`merged_at`) - toInt64(_chdf_0.`created_at`))) / {_chdf_p2:Float64})), {_chdf_p4:Int8}) AS `median_hours` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) AND startsWith(_chdf_0.`title`, {_chdf_p1:String})
+-- _chdf_p0 String = "merged"
 -- _chdf_p1 String = "spec:"
 -- _chdf_p2 Float64 = "3600"
 -- _chdf_p3 Float64 = "0.5"

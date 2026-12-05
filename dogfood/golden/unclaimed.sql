@@ -8,12 +8,11 @@
 --     .select(issue: number, title: title, milestone: milestone, status: status)
 --     .sortBy(milestone.asc(), issue.desc())
 -- plan da3267085efd4d99a88bf2c7ea83fb02
-SELECT _chdf_2.`_chdf_l0` AS `issue`, _chdf_2.`_chdf_l1` AS `title`, _chdf_2.`_chdf_l2` AS `milestone`, _chdf_2.`_chdf_l3` AS `status` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`title` AS `_chdf_l1`, _chdf_0.`milestone` AS `_chdf_l2`, _chdf_0.`status` AS `_chdf_l3` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'closed' = 2)}) AND (_chdf_0.`status` IN ({_chdf_p1:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)}, {_chdf_p2:Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)})) AND (_chdf_0.`milestone` != {_chdf_p3:String})) AS _chdf_2 ALL LEFT JOIN (SELECT DISTINCT _chdf_1.`closes` AS `_chdf_r0`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`pulls` AS _chdf_1 WHERE (_chdf_1.`state` = {_chdf_p4:Enum8('open' = 1, 'merged' = 2, 'closed' = 3)}) AND (NOT (_chdf_1.`closes` IS NULL))) AS _chdf_3 ON (_chdf_2.`_chdf_l0` = _chdf_3.`_chdf_r0`) WHERE (NOT ifNull(_chdf_3.`_chdf_seen` = 1, 0)) ORDER BY _chdf_2.`_chdf_l2` ASC NULLS LAST, _chdf_2.`_chdf_l0` DESC NULLS LAST
--- _chdf_p0 Enum8('open' = 1, 'closed' = 2) = "open"
--- _chdf_p1 Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5) = "ready"
--- _chdf_p2 Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5) = "doing"
+SELECT _chdf_2.`_chdf_l0` AS `issue`, _chdf_2.`_chdf_l1` AS `title`, _chdf_2.`_chdf_l2` AS `milestone`, _chdf_2.`_chdf_l3` AS `status` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`title` AS `_chdf_l1`, _chdf_0.`milestone` AS `_chdf_l2`, _chdf_0.`status` AS `_chdf_l3` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) AND (_chdf_0.`status` IN ({_chdf_p1:String}, {_chdf_p2:String})) AND (_chdf_0.`milestone` != {_chdf_p3:String})) AS _chdf_2 ALL LEFT JOIN (SELECT DISTINCT _chdf_1.`closes` AS `_chdf_r0`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`pulls` AS _chdf_1 WHERE (_chdf_1.`state` = {_chdf_p0:String}) AND (NOT (_chdf_1.`closes` IS NULL))) AS _chdf_3 ON (_chdf_2.`_chdf_l0` = _chdf_3.`_chdf_r0`) WHERE (NOT ifNull(_chdf_3.`_chdf_seen` = 1, 0)) ORDER BY _chdf_2.`_chdf_l2` ASC NULLS LAST, _chdf_2.`_chdf_l0` DESC NULLS LAST
+-- _chdf_p0 String = "open"
+-- _chdf_p1 String = "ready"
+-- _chdf_p2 String = "doing"
 -- _chdf_p3 String = ""
--- _chdf_p4 Enum8('open' = 1, 'merged' = 2, 'closed' = 3) = "open"
 -- on the fixture:
 --   issue	title	milestone	status
 --   19	E4: Wire formats	M0	ready

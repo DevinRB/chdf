@@ -56,7 +56,7 @@ function one(type: string, value: Canonical): unknown {
 export function zeroWireValue(type: string): Canonical {
   if (type.startsWith("Array(")) return [];
   let d = parseDtype(type);
-  while (d.kind === "nullable" || d.kind === "lowCardinality") d = d.inner;
+  while (d.kind === "nullable" || d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") d = d.inner;
   return d.kind === "enum" ? d.members[0]![0] : d.kind === "bool" ? "false" : d.kind === "string" ? "" : d.kind === "uuid" ? "00000000-0000-0000-0000-000000000000" : d.kind === "ipv4" ? "0.0.0.0" : d.kind === "ipv6" ? "::" : "0";
 }
 

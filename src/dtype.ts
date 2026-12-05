@@ -80,6 +80,13 @@ export function parseDtype(text: string): ChDtype {
     case "IPv6": return { kind: "ipv6" };
     case "Nullable": return { kind: "nullable", inner: parseDtype(args) };
     case "LowCardinality": return { kind: "lowCardinality", inner: parseDtype(args) };
+    case "SimpleAggregateFunction": {
+      const [fn, inner] = splitTopLevel(args);
+      if (fn && inner && /^[A-Za-z_][A-Za-z0-9_]*$/.test(fn)) {
+        return { kind: "simpleAggregateFunction", fn, inner: parseDtype(inner) };
+      }
+      return { kind: "opaque", text: trimmed };
+    }
     case "Array": return { kind: "array", item: parseDtype(args) };
     case "Map": {
       const [k, v] = splitTopLevel(args);
@@ -88,7 +95,7 @@ export function parseDtype(text: string): ChDtype {
     case "Tuple": {
       const elements = splitTopLevel(args).map((part) => {
         const named = /^(`(?:``|[^`])*`|[A-Za-z_]\w*)\s+(.+)$/s.exec(part);
-        if (named && !/^(Int|UInt|Float|Decimal|String|FixedString|Date|DateTime|Enum|Nullable|LowCardinality|Array|Map|Tuple|Bool|UUID|IPv4|IPv6)\b/.test(named[1]!)) {
+        if (named && !/^(Int|UInt|Float|Decimal|String|FixedString|Date|DateTime|Enum|Nullable|LowCardinality|SimpleAggregateFunction|Array|Map|Tuple|Bool|UUID|IPv4|IPv6)\b/.test(named[1]!)) {
           const rawName = named[1]!;
           const cleanName = rawName.startsWith("`") ? rawName.slice(1, -1).replace(/``/g, "`") : rawName;
           return { name: cleanName, dtype: parseDtype(named[2]!) };

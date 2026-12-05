@@ -6,8 +6,8 @@
 --     .filter(state.eq('open':Enum8('open' = 1, 'closed' = 2)), kind.eq($kind?).or(milestone.eq($milestone?)))
 --     .agg(open: count())
 -- plan 2fa881b3ac16d50611ec5a25952dfb1f
-SELECT count() AS `open` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'closed' = 2)}) AND (({_chdf_set_kind:UInt8} = 0 AND {_chdf_set_milestone:UInt8} = 0) OR (({_chdf_set_kind:UInt8} = 1 AND (_chdf_0.`kind` = {kind:String})) OR ({_chdf_set_milestone:UInt8} = 1 AND (_chdf_0.`milestone` = {milestone:String}))))
--- _chdf_p0 Enum8('open' = 1, 'closed' = 2) = "open"
+SELECT count() AS `open` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) AND (({_chdf_set_kind:UInt8} = 0 AND {_chdf_set_milestone:UInt8} = 0) OR (({_chdf_set_kind:UInt8} = 1 AND (_chdf_0.`kind` = {kind:String})) OR ({_chdf_set_milestone:UInt8} = 1 AND (_chdf_0.`milestone` = {milestone:String}))))
+-- _chdf_p0 String = "open"
 -- on the fixture:
 --   open
 --   11

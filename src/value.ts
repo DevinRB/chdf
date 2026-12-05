@@ -179,7 +179,17 @@ function text(value: unknown, rt: RType, what: string): string {
   return value + "\0".repeat(room);
 }
 
-const show = (value: unknown): string => (typeof value === "bigint" ? `${value}n` : typeof value === "string" ? JSON.stringify(value) : String(value));
+const show = (value: unknown): string => {
+  if (typeof value === "bigint") return `${value}n`;
+  if (typeof value === "string") return JSON.stringify(value);
+  if (value !== null && typeof value === "object") {
+    const text = String(value);
+    if (text !== "[object Object]") return text;
+    const ctor = (value as { constructor?: { name?: string } }).constructor?.name;
+    return ctor && ctor !== "Object" ? `${ctor} instance` : "an object";
+  }
+  return String(value);
+};
 
 /** The one canonical spelling of `value` as a `rt`, or an error that says why not. */
 export function canonical(value: unknown, rt: RType, what = "The column"): string {

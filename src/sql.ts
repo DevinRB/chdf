@@ -660,6 +660,8 @@ class Printer {
   readonly relative = new Map<string, RelativeParam>();
   #stages = 0;
   #literals = 0;
+  /** Allocated literal parameter slots keyed by `type + NUL + JSON(value)` so equal literals share one slot (L15, decision 0110). */
+  readonly #litSlots = new Map<string, string>();
   readonly bound: Bound;
   readonly #apart = everyVerbApart;
   /** For an `and`, `or` or `not` rebuilt without what is omitted, where each operand it holds sits in the plan. */
@@ -832,6 +834,10 @@ class Printer {
     if (this.#hidden(stage) === undefined) return stage;
     Object.assign(stage, { cols: saved.cols, group: saved.group, distinct: saved.distinct, verbs: mark.verbs, last: mark.last });
     stage.where.length = saved.where;
+    for (let i = saved.params; i < this.params.length; i++) {
+      const p = this.params[i]!;
+      this.#litSlots.delete(`${p.type}\0${JSON.stringify(p.value)}`);
+    }
     this.params.length = saved.params;
     this.#literals = saved.literals;
     const next = keepOrder && stage.order ? this.#closeKeepingOrder(stage, at) : this.#close(stage, at);
@@ -1994,23 +2000,25 @@ class Printer {
    * written again in the span of the node that defined it: no reference inside a stage is by an output alias (decision 0039).
    * `compared` is whether the expression is an operand of a comparison, where the zone of an instant's type says nothing.
    */
-  expr(node: Node, at: At, stage: Stage, compared = false): Typed {
+  expr(node: Node, at: At, stage: Stage, compared = false, enumAsString = false): Typed {
     if (node.kind === "col") {
       const c = this.#col(stage, node.name, node.side);
       // A column a join moved is read by its side's name: the reference is this node's text, as an input column's is.
       return { sql: c.sql === undefined ? span(at, new Ref(stage.alias, c.input!)) : c.sql instanceof Ref ? span(at, c.sql) : c.sql, rt: c.rt, ...(c.uint8Bool ? { uint8Bool: true as const } : {}) };
     }
-    const out = this.#node(node, at, stage, compared);
+    const out = this.#node(node, at, stage, compared, enumAsString);
     return { ...out, sql: span(at, out.sql) };
   }
 
-  #node(node: Node, at: At, stage: Stage, compared: boolean): Typed {
+  #node(node: Node, at: At, stage: Stage, compared: boolean, enumAsString: boolean): Typed {
     switch (node.kind) {
       case "lit": {
-        const name = `${RESERVED}p${this.#literals++}`;
+        const rt = nodeType.get(node) ?? ANY;
+        if (enumAsString && rt.kind === "enum") {
+          return { sql: this.#litParam("String", node.value), rt };
+        }
         const type = slotType(node.type);
-        this.params.push({ name, type, value: node.value });
-        return { sql: stated(slot(name, type), node.type, type, compared), rt: nodeType.get(node) ?? ANY };
+        return { sql: stated(this.#litParam(type, node.value), node.type, type, compared), rt };
       }
       case "param": {
         const { type, rt } = this.bound.user.get(node.name) ?? defect(node.name);
@@ -2028,9 +2036,8 @@ class Printer {
         if (node.date === undefined) return { sql: slot(made.name, made.type), rt: INSTANT };
         // As a date: the first in the zone that begins at or after it, which is the day after the date of the instant before it
         // (decision 0069). The zone is a parameter, as every value is (L8).
-        const zone = `${RESERVED}p${this.#literals++}`;
-        this.params.push({ name: zone, type: "String", value: node.date as Canonical });
-        return { sql: ["addDays(toDate32(subtractNanoseconds(", slot(made.name, made.type), ", 1), ", slot(zone, "String"), "), 1)"], rt: t.Date32.rt };
+        const zone = this.#litParam("String", node.date as Canonical);
+        return { sql: ["addDays(toDate32(subtractNanoseconds(", slot(made.name, made.type), ", 1), ", zone, "), 1)"], rt: t.Date32.rt };
       }
       case "var":
         return { sql: `${RESERVED}${node.name}`, rt: this.#vars.get(node.name) ?? UNKNOWN };
@@ -2289,12 +2296,11 @@ class Printer {
         // The empty written list is written as a bound one is: a parameter of the printer's own, typed as a bound list beside this
         // argument would be, sent empty. So the text names the argument, as every isIn does, and is no constant: a constant would drop
         // the argument (a reduction under it, a column a filter reads) and is a position as a key (experiment E18, decision 0040).
+        const enumIn = arg.rt.kind === "enum";
         if (node.values.length === 0) {
           if (arg.rt.kind === "any" || arg.rt.text === "") return defect("an empty list beside an argument of no known type");
-          const name = `${RESERVED}p${this.#literals++}`;
-          const type = slotType(`Array(${nullable(arg.rt, false).text})`);
-          this.params.push({ name, type, value: [] as unknown as Canonical });
-          const list = slot(name, type);
+          const type = enumIn ? "Array(String)" : slotType(`Array(${nullable(arg.rt, false).text})`);
+          const list = this.#litParam(type, [] as unknown as Canonical);
           return { sql: guarded(arg, list, simple), rt: nullable(BOOL, arg.rt.nullable), uint8Bool: true };
         }
         const float = arg.rt.kind === "float";
@@ -2310,7 +2316,7 @@ class Printer {
         });
         const extra = float ? node.values.filter((v) => v.kind !== "lit").length : 0;
         const reuse = !simple && (arg.rt.nullable || (values.length > 0 && extra > 0) || extra > 1);
-        const litSqls = values.map(([v, where]) => this.expr(v, where, stage, true).sql);
+        const litSqls = values.map(([v, where]) => this.expr(v, where, stage, true, enumIn).sql);
         const extraSqls = float ? node.values.flatMap((v, i) => (v.kind !== "lit" ? [this.expr(v, below(at, "values", i), stage, true).sql] : [])) : [];
         const buildIn = (argX: Frag): Frag => {
           const terms: Frag[] = litSqls.length ? [["(", argX, " IN (", ...joined(litSqls, ", "), "))"]] : [];
@@ -2451,8 +2457,9 @@ class Printer {
       };
     }
     const compared = /^(EQ|NEQ|[LG]TE?)$/.test(node.op);
-    const left = this.expr(node.lhs, this.#child(node, at, "lhs"), stage, compared);
-    const rhs = this.expr(node.rhs, this.#child(node, at, "rhs"), stage, compared);
+    const enumEq = node.op === "EQ" || node.op === "NEQ";
+    const left = this.expr(node.lhs, this.#child(node, at, "lhs"), stage, compared, enumEq);
+    const rhs = this.expr(node.rhs, this.#child(node, at, "rhs"), stage, compared, enumEq);
     const symbol = { ADD: "+", SUB: "-", MUL: "*", EQ: "=", NEQ: "!=", LT: "<", LTE: "<=", GT: ">", GTE: ">=", AND: "AND", OR: "OR", DIV: "", POW: "", INT_DIV_OR_NULL: "", MOD_OR_NULL: "" } as const;
     if (node.op === "DIV") return { sql: ["(toFloat64(", left.sql, ") / toFloat64(", rhs.sql, "))"], rt: quotientType(left.rt, rhs.rt) };
     if (node.op === "POW") return { sql: ["pow(", asFloat(left), ", ", asFloat(rhs), ")"], rt: powerType(left.rt, rhs.rt) };
@@ -2524,9 +2531,8 @@ class Printer {
         const total: Frag = ["ifNull(", exactSum(keyed[0]!, input.rt, fn("sum")), ", 0)"];
         if (node.options.minCount === undefined) return { sql: total, rt: sumType(input.rt) };
         // sumOrNull() is sum({ minCount: 1 }): one node, one form, for every k (S4).
-        const name = `${RESERVED}p${this.#literals++}`;
-        this.params.push({ name, type: "UInt64", value: String(node.options.minCount) as Canonical });
-        return { sql: ["if(", counted(), ` >= ${slot(name, "UInt64")}, `, total, ", NULL)"], rt: nullable(sumType(input.rt)) };
+        const minSlot = this.#litParam("UInt64", String(node.options.minCount) as Canonical);
+        return { sql: ["if(", counted(), ` >= ${minSlot}, `, total, ", NULL)"], rt: nullable(sumType(input.rt)) };
       }
       case "mean": {
         if (input.rt.kind !== "decimal") return { sql: [CALL, `${fn("avg")}OrNull(`, exactMean(keyed[0]!, input.rt), ")", OVER], rt: nullable(FLOAT) };
@@ -2538,15 +2544,13 @@ class Printer {
       case "min": return { sql: [CALL, "minOrNull(", arg, ")", OVER], rt: nullable(input.rt), ...(input.uint8Bool ? { uint8Bool: true as const } : {}) };
       case "max": return { sql: [CALL, "maxOrNull(", arg, ")", OVER], rt: nullable(input.rt), ...(input.uint8Bool ? { uint8Bool: true as const } : {}) };
       case "quantile": {
-        const name = `${RESERVED}p${this.#literals++}`;
-        this.params.push({ name, type: "Float64", value: node.options.p ?? "0.5" });
+        const pSlot = this.#litParam("Float64", node.options.p ?? "0.5");
         const wideInt = input.rt.kind === "int" && (input.rt.bits ?? 0) >= 128;
         if (wideInt && distinct && !node.options.approx) {
           // ClickHouse's quantileExactInclusive refuses 128/256-bit integers (error 43), and converting to Float64 before
           // deduplicating would merge distinct wide integers above 2^53 (S5, S11). Collect distinct values in full width first,
           // then apply R-7 linear interpolation on the sorted Float64 values.
           const arr: Frag = [`arraySort(arrayMap(${Y} -> toFloat64(${Y}), `, CALL, "groupUniqArray(", arg, ")", OVER, "))"];
-          const pSlot = slot(name, "Float64");
           return {
             sql: let1(
               (x) => [
@@ -2560,7 +2564,7 @@ class Printer {
         }
         const qfn = node.options.approx ? "quantile" : "quantileExactInclusive";
         const qarg = wideInt || (node.options.approx && input.rt.kind === "decimal") ? float(keyed[0]!, input.rt) : keyed[0]!;
-        return { sql: [CALL, `${fn(qfn)}OrNull(${slot(name, "Float64")})(`, qarg, ")", OVER], rt: nullable(FLOAT) };
+        return { sql: [CALL, `${fn(qfn)}OrNull(${pSlot})(`, qarg, ")", OVER], rt: nullable(FLOAT) };
       }
       // NULL below ddof + 1 values (S12); the thresholds are the printer's own constants, written as they are (decision 0041).
       case "var": case "std": {
@@ -2729,9 +2733,7 @@ class Printer {
     const { tuple, reversed, keys } = this.#ordering(node, at, stage);
     const halflife = node.options.halflife!;
     const timed = !("rows" in halflife);
-    const name = `${RESERVED}p${this.#literals++}`;
-    this.params.push({ name, type: "Float64", value: String(timed ? halflife.ns : halflife.rows) as Canonical });
-    const h = slot(name, "Float64");
+    const h = this.#litParam("Float64", String(timed ? halflife.ns : halflife.rows) as Canonical);
     const time = timed ? keys[0]! : undefined;
     // The value, and the time as a count of its ticks, at the end of each row's tuple: a NULL under them is never read, as the row is skipped.
     const value: Frag = canBeNull ? ["assumeNotNull(", float(arg, rt), ")"] : float(arg, rt);
@@ -2763,10 +2765,17 @@ class Printer {
     return bare ? [CALL, `${uniq}If(`, key, ", (", key, " IS NOT NULL))", OVER] : [CALL, `${uniq}(`, key, ")", OVER];
   }
 
-  /** Allocate a typed literal parameter slot (`{_chdf_pN:Type}`) so no value ever enters SQL text (L8). */
+  /**
+   * Allocate or reuse a typed literal parameter slot (`{_chdf_pN:Type}`) so no value ever enters SQL text (L8) and equal
+   * literals of one type share a single deterministic slot (L15, decision 0110).
+   */
   #litParam(type: string, value: Canonical): string {
+    const key = `${type}\0${JSON.stringify(value)}`;
+    const existing = this.#litSlots.get(key);
+    if (existing !== undefined) return slot(existing, type);
     const name = `${RESERVED}p${this.#literals++}`;
     this.params.push({ name, type, value });
+    this.#litSlots.set(key, name);
     return slot(name, type);
   }
 

@@ -79,6 +79,14 @@ export const spec = {
     issue: column("Nullable(UInt32)", "The issue of that package. NULL for a member that is built."),
     issue_state: column(`Nullable(${labels("open", "closed", "unknown")})`, "Whether that issue is open. A member that waits for a closed issue was left behind; unknown is an issue the export did not read."),
   },
+  /** Daily CI workflow rollup table using ClickHouse SimpleAggregateFunction storage wrappers (decision 0110, #131). */
+  run_daily: {
+    day: column(utc, "Start of UTC day."),
+    workflow: column("LowCardinality(String)"),
+    runs: column("SimpleAggregateFunction(sum, UInt64)", "Completed workflow runs on this day."),
+    total_duration_s: column("SimpleAggregateFunction(sum, UInt64)", "Cumulative run duration in seconds."),
+    slowest_s: column("SimpleAggregateFunction(max, UInt32)", "Longest single run on this day in seconds."),
+  },
 } as const;
 
 export type TableName = keyof typeof spec;
@@ -196,7 +204,8 @@ const quoted = (text: string): string => `'${text.replace(/[\\']/g, "\\$&")}'`;
 /** The statement that creates one table. */
 export function ddl(table: TableName): string {
   const columns = Object.entries(spec[table] as Record<string, { text: string; comment?: string }>).map(([name, { text, comment }]) => `\`${name}\` ${text}${comment === undefined ? "" : ` COMMENT ${quoted(comment)}`}`);
-  return `CREATE TABLE ${DATABASE}.\`${table}\` (${columns.join(", ")}) ENGINE = Memory`;
+  const engine = table === "run_daily" ? "AggregatingMergeTree ORDER BY (workflow, day)" : "Memory";
+  return `CREATE TABLE ${DATABASE}.\`${table}\` (${columns.join(", ")}) ENGINE = ${engine}`;
 }
 
 /** The database and its tables, empty, on `engine`. */

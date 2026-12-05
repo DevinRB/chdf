@@ -7,8 +7,8 @@
 --     .select(number: number, title: title, closes: closes, hours_open: now().dt.diff(created_at, unit: 'h').round(decimals: 2), ci: ci)
 --     .sortBy(number.asc())
 -- plan 6091859f6c0492ff56d2825246ca9941
-SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, _chdf_0.`closes` AS `closes`, roundBankers((toFloat64((toInt128(reinterpretAsInt64({_chdf_now:DateTime64(9, 'UTC')})) - (toInt128(toInt64(_chdf_0.`created_at`)) * toInt128(1000000000)))) / {_chdf_p1:Float64}), {_chdf_p2:Int8}) AS `hours_open`, _chdf_0.`ci` AS `ci` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:Enum8('open' = 1, 'merged' = 2, 'closed' = 3)}) ORDER BY _chdf_0.`number` ASC NULLS LAST
--- _chdf_p0 Enum8('open' = 1, 'merged' = 2, 'closed' = 3) = "open"
+SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, _chdf_0.`closes` AS `closes`, roundBankers((toFloat64((toInt128(reinterpretAsInt64({_chdf_now:DateTime64(9, 'UTC')})) - (toInt128(toInt64(_chdf_0.`created_at`)) * toInt128(1000000000)))) / {_chdf_p1:Float64}), {_chdf_p2:Int8}) AS `hours_open`, _chdf_0.`ci` AS `ci` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) ORDER BY _chdf_0.`number` ASC NULLS LAST
+-- _chdf_p0 String = "open"
 -- _chdf_p1 Float64 = "3600000000000"
 -- _chdf_p2 Int8 = "2"
 -- _chdf_now DateTime64(9, 'UTC') = "1795608000000000000"

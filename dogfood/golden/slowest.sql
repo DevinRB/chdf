@@ -7,9 +7,8 @@
 --     .select(workflow: workflow, minutes: slowest_s.floordiv(60:UInt32), seconds: slowest_s.mod(60:UInt32))
 --     .sortBy(workflow.asc())
 -- plan 9b4fc0694b7e276775fb5afe7e3c73c5
-SELECT _chdf_0.`workflow` AS `workflow`, intDivOrNull(maxOrNull(_chdf_0.`duration_s`), {_chdf_p0:UInt32}) AS `minutes`, toUInt32(moduloOrNull(maxOrNull(_chdf_0.`duration_s`), {_chdf_p1:UInt32})) AS `seconds` FROM `chdf`.`runs` AS _chdf_0 GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
+SELECT _chdf_0.`workflow` AS `workflow`, intDivOrNull(maxOrNull(_chdf_0.`duration_s`), {_chdf_p0:UInt32}) AS `minutes`, toUInt32(moduloOrNull(maxOrNull(_chdf_0.`duration_s`), {_chdf_p0:UInt32})) AS `seconds` FROM `chdf`.`runs` AS _chdf_0 GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
 -- _chdf_p0 UInt32 = "60"
--- _chdf_p1 UInt32 = "60"
 -- on the fixture:
 --   workflow	minutes	seconds
 --   ci	1	10

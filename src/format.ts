@@ -705,7 +705,7 @@ export interface PreviewableTable {
 
 function isRightAligned(dtype: ChDtype): boolean {
   let cur = dtype;
-  while (cur.kind === "nullable" || cur.kind === "lowCardinality") cur = cur.inner;
+  while (cur.kind === "nullable" || cur.kind === "lowCardinality" || cur.kind === "simpleAggregateFunction") cur = cur.inner;
   return cur.kind === "int" || cur.kind === "float" || cur.kind === "decimal";
 }
 

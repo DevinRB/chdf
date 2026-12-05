@@ -135,7 +135,10 @@ function splitPair(text: string): [string, string] {
 export function parseType(text: string): Ty {
   let inner = text;
   let nullable = false;
-  for (let m; (m = /^(LowCardinality|Nullable)\((.*)\)$/s.exec(inner)); inner = m[2]!) if (m[1] === "Nullable") nullable = true;
+  for (let m; (m = /^(?:(LowCardinality|Nullable)\((.*)\)|SimpleAggregateFunction\([A-Za-z_][A-Za-z0-9_]*,\s*(.*)\))$/s.exec(inner)); ) {
+    if (m[1] === "Nullable") nullable = true;
+    inner = m[2] ?? m[3]!;
+  }
   const base = { nullable, bits: 0, signed: false, scale: 0, labels: [] as string[], text: inner };
   let m: RegExpExecArray | null;
   if ((m = /^(U?)Int(8|16|32|64|128|256)$/.exec(inner))) return { ...base, kind: "int", bits: Number(m[2]), signed: m[1] === "" };

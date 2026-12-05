@@ -215,8 +215,13 @@ test("loadPlan schema tables match the exact node kinds, fields, operators, kern
         }),
       ),
     );
-    // search patterns can also be parameters or lower() builtins (spec §5.1).
-    const searched = name === "str.startsWith" || name === "str.contains" ? ["1: param", "1: builtin"] : [];
+    // search patterns can also be parameters or lower() builtins (spec §5.1, decision 0110).
+    const searched =
+      name === "str.startsWith" || name === "str.contains"
+        ? ["1: param", "1: builtin"]
+        : name === "str.endsWith" || name === "str.like"
+          ? ["1: param"]
+          : [];
     const expected = new Set([`${least} after the receiver`, `${row.args.length} after the receiver`, ...kinds, ...searched, ...row.options.map((option) => option.replace("!", ""))]);
     assert.deepEqual(sorted(seenHere), sorted(expected), `builtin ${name} args and options`);
   }
@@ -1572,7 +1577,8 @@ test("L11 [fixture]: lambda parameters use deterministic depth-indexed names, re
     ["str.slice with column length", { kind: "builtin", name: "str.slice", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int64", value: "1" }, { kind: "col", name: "n" }], options: {} }],
     ["str.contains with column needle", { kind: "builtin", name: "str.contains", args: [{ kind: "col", name: "s" }, { kind: "col", name: "s" }], options: {} }],
     ["str.contains with Int64 needle", { kind: "builtin", name: "str.contains", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int64", value: "1" }], options: {} }],
-    ["str.like with parameter pattern", { kind: "builtin", name: "str.like", args: [{ kind: "col", name: "s" }, { kind: "param", name: "p", type: "String" }], options: {} }],
+    ["str.like with Int64 parameter pattern", { kind: "builtin", name: "str.like", args: [{ kind: "col", name: "s" }, { kind: "param", name: "p", type: "Int64" }], options: {} }],
+    ["str.endsWith with Int64 parameter suffix", { kind: "builtin", name: "str.endsWith", args: [{ kind: "col", name: "s" }, { kind: "param", name: "p", type: "Int64" }], options: {} }],
     ["arr.at with column index", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }, { kind: "col", name: "n" }], options: {} }],
     ["arr.at with UInt8 index", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }, { kind: "lit", type: "UInt8", value: "1" }], options: {} }],
     ["arr.contains with column needle", { kind: "builtin", name: "arr.contains", args: [{ kind: "col", name: "a" }, { kind: "col", name: "n" }], options: {} }],
@@ -1698,3 +1704,104 @@ test("L15 [fixture]: t.Enum, t.Enum8, and t.Enum16 accept numbered records, cano
   assert.throws(() => t.Enum8(...Array.from({ length: 128 }, (_, i) => `v${i}`)), /E-TYPE: An Enum value must be an integer from -128 to 127/);
   assert.throws(() => t.Enum("a", "a"), /E-TYPE: Enum labels must be distinct/);
 });
+
+test("S25, S26, L8 [fixture]: str.contains, str.startsWith, str.endsWith, and str.like accept String parameters (required or optional) and refuse invalid arguments without [object Object] (#155, decision 0110)", () => {
+  const req = probe.filter((r) => [
+    r.s.str.contains(param("q")),
+    r.s.str.startsWith(param("pre")),
+    r.s.str.endsWith(param("suf")),
+    r.s.str.like(param("pat")),
+  ]);
+  const reqCompiled = req.sql();
+  assert.deepEqual(
+    reqCompiled.unbound.map((p) => [p.name, p.type, p.required]),
+    [["q", "String", true], ["pre", "String", true], ["suf", "String", true], ["pat", "String", true]],
+  );
+  assert.equal(
+    / WHERE (.*)$/.exec(reqCompiled.sql)?.[1],
+    "(position(_chdf_0.`s`, {q:String}) > 0) AND startsWith(_chdf_0.`s`, {pre:String}) AND endsWith(_chdf_0.`s`, {suf:String}) AND like(_chdf_0.`s`, {pat:String})",
+  );
+  // Canonical source & loadPlan round-trip cleanly in safe mode (L11).
+  assert.equal(planHash(loadPlan(bytes(req), { mode: "safe" })), planHash(req.toIR()));
+  assert.equal(planHash(chdf.parseSource(chdf.toSource(req.toIR()), { mode: "safe" })), planHash(req.toIR()));
+
+  // Optional parameters drop omitted criteria and emit S26 presence flags when left unbound.
+  const opt = probe.filter((r) => [
+    r.s.str.contains(param.optional("q")),
+    r.s.str.startsWith(param.optional("pre")),
+    r.s.str.endsWith(param.optional("suf")),
+    r.s.str.like(param.optional("pat")),
+  ]);
+  const flagged = opt.sql();
+  assert.match(flagged.sql, /\{_chdf_set_q:UInt8\} = 0 OR \(position\(_chdf_0\.`s`, \{q:String\}\) > 0\)/);
+  assert.match(flagged.sql, /\{_chdf_set_suf:UInt8\} = 0 OR endsWith\(_chdf_0\.`s`, \{suf:String\}\)/);
+  assert.match(flagged.sql, /\{_chdf_set_pat:UInt8\} = 0 OR like\(_chdf_0\.`s`, \{pat:String\}\)/);
+  const partial = opt.bind({ q: undefined, pre: "ab", suf: undefined, pat: "%z" }).sql();
+  assert.match(partial.sql, /WHERE startsWith\(_chdf_0\.`s`, \{pre:String\}\) AND like\(_chdf_0\.`s`, \{pat:String\}\)$/);
+  const allOmitted = opt.bind({ q: undefined, pre: undefined, suf: undefined, pat: undefined }).sql();
+  assert.doesNotMatch(allOmitted.sql, /\bWHERE\b/);
+
+  // Typed String parameter works at runtime; non-String typed params, column exprs, and objects fail clearly without [object Object].
+  assert.equal(planHash(probe.filter((r) => r.s.str.like(param("p", t.String) as never)).toIR()), planHash(probe.filter((r) => r.s.str.like(param("p"))).toIR()));
+  assert.throws(() => probe.filter((r) => r.s.str.contains(param("n", t.Int64) as never)), /E-TYPE: str\.contains expects a string or String parameter, not param\("n", Int64\)/);
+  assert.throws(() => probe.filter((r) => r.s.str.like(r.s as never)), /E-TYPE: str\.like requires a string literal or String parameter here, not an expression/);
+  assert.throws(() => probe.filter((r) => r.s.str.endsWith({} as never)), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && !err.message.includes("[object Object]"));
+  // Placeholder.toString() avoids [object Object] even in literal-only positions like str.slice().
+  assert.throws(() => probe.select((r) => ({ x: r.s.str.slice(param("k") as never) })), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && err.message.includes('param("k")') && !err.message.includes("[object Object]"));
+
+  // Schemaless tableRef supports parameterized string matchers too.
+  const rawTbl = tableRef("db", "raw");
+  const dyn = rawTbl.filter(rawTbl.col("col").str.endsWith(param("suf"))).bind({ suf: ".ts" }).sql();
+  assert.match(dyn.sql, /WHERE endsWith\(_chdf_0\.`col`, \{suf:String\}\)$/);
+});
+
+test("L2 [fixture]: misspelt columns in plain JS verb callbacks throw E-NAME with column list and suggestion while frame.c stays plain frozen data (#55, decision 0110)", () => {
+  const trades = tableRef("market", "trades", { symbol: t.String, price: t.Float64, qty: t.UInt32 });
+  // L2: frame.c has null prototype, is frozen, and contains only own data properties (no proxy, no getter).
+  assert.equal(Object.getPrototypeOf(trades.c), null);
+  assert.equal(Object.isFrozen(trades.c), true);
+  for (const key of Object.keys(trades.c)) {
+    const desc = Object.getOwnPropertyDescriptor(trades.c, key);
+    assert.ok(desc && "value" in desc && !desc.get && !desc.set, `L2 data property check for ${key}`);
+  }
+
+  // Single-frame verb callbacks (filter, select, assign, agg, sortBy) + destructuring.
+  for (const [what, fn] of [
+    ["filter", () => trades.filter((r: any) => r.prise.gt(1))],
+    ["filter destructured", () => trades.filter(({ prise }: any) => prise.gt(1))],
+    ["select", () => trades.select((r: any) => ({ p: r.prise.mul(2) }))],
+    ["assign", () => trades.assign((r: any) => ({ v: r.symbl.str.upper() }))],
+    ["agg", () => trades.agg((r: any) => ({ total: r.qyt.sum() }))],
+    ["sortBy", () => trades.sortBy((r: any) => r.prise.desc())],
+  ] as const) {
+    let caught: unknown;
+    try { fn(); } catch (e) { caught = e; }
+    assert.ok(caught instanceof ChdfError, `${what} should throw ChdfError`);
+    assert.equal(caught.code, "E-NAME", what);
+    assert.match(caught.message, /Available columns: symbol, price, qty\./, what);
+    assert.ok(caught.suggestion?.startsWith("Did you mean "), `${what}: ${caught.suggestion}`);
+    assert.ok(caught.cause instanceof TypeError, `${what} should attach original TypeError cause`);
+  }
+
+  // Two-frame join callback diagnoses both left and right typos against the right namespace.
+  const quotes = tableRef("market", "quotes", { symbol: t.String, bid: t.Float64, ask: t.Float64 });
+  assert.throws(
+    () => trades.join(quotes, { on: "symbol", where: (l: any, r: any) => l.prise.lt(r.bid) }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-NAME" && err.message.includes('"prise"') && err.suggestion === 'Did you mean "price"?',
+  );
+  assert.throws(
+    () => trades.join(quotes, { on: "symbol", where: (l: any, r: any) => r.bdi.gt(l.price) }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-NAME" && err.message.includes('"bdi"') && err.suggestion === 'Did you mean "bid"?',
+  );
+
+  // Schemaless frame gives actionable E-NAME pointing to col() / tableRef schema.
+  assert.throws(
+    () => tableRef("db", "raw").filter((r: any) => r.price.gt(1)),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-NAME" && err.message.includes("no known schema") && err.suggestion?.includes('col("price")'),
+  );
+
+  // Unrelated TypeErrors (e.g. typo on an Expr method or local undefined) rethrow untouched as TypeError.
+  assert.throws(() => trades.filter((r: any) => r.price.gtt(1)), (err: unknown) => err instanceof TypeError && !(err instanceof ChdfError));
+  assert.throws(() => trades.filter(() => (undefined as any).foo), (err: unknown) => err instanceof TypeError && !(err instanceof ChdfError));
+});
+
