@@ -9,17 +9,30 @@ import { canonicalize, fn, law, lit, loadPlan, planHash, t, tableRef } from "../
 import {
   bsGreeks,
   bsPrice,
+  cleanVol,
   diff,
   drawdown,
+  eventVol,
   executionVsMid,
+  forwardVol,
   grad,
+  impliedDailyMove,
   impliedVol,
+  kellyFraction,
   normCdf,
   normPdf,
+  normalizedSkew,
+  optionPnlDecomp,
+  parkinsonVol,
   qf,
   realizedVol,
   sharpe,
   solveRoot,
+  straddleApprox,
+  volDrag,
+  volRegime,
+  vrp,
+  weightedVega,
 } from "../src/packs/qf.ts";
 
 const DB = "qf_pack_test";
@@ -115,6 +128,49 @@ before(() => {
     ('B', 2,  0.01),
     ('B', 3,  0.00),
     ('B', 4,  0.01)`);
+
+  db.exec(`CREATE TABLE ${DB}.regime_bars (
+    sym String,
+    day UInt16,
+    close Float64
+  ) ENGINE = Memory`);
+  const regimeRows: string[] = [];
+  // TREND: 26 bars (day 0..25), constant +1% log return each day
+  let pxTrend = 100.0;
+  regimeRows.push(`('TREND', 0, ${pxTrend})`);
+  for (let d = 1; d <= 25; d++) {
+    pxTrend *= Math.exp(0.01);
+    regimeRows.push(`('TREND', ${d}, ${pxTrend})`);
+  }
+  // CHOP: 26 bars, alternating +1% / -1% log return each day
+  let pxChop = 100.0;
+  regimeRows.push(`('CHOP', 0, ${pxChop})`);
+  for (let d = 1; d <= 25; d++) {
+    pxChop *= Math.exp(d % 2 === 1 ? 0.01 : -0.01);
+    regimeRows.push(`('CHOP', ${d}, ${pxChop})`);
+  }
+  // SPIKE (Moontower Stock B): 19 days of 0.60% log return + 1 jump day of 3.6277% log return
+  let pxSpike = 100.0;
+  regimeRows.push(`('SPIKE', 0, ${pxSpike})`);
+  for (let d = 1; d <= 20; d++) {
+    const r = d === 10 ? 0.036277 : 0.006;
+    pxSpike *= Math.exp(r);
+    regimeRows.push(`('SPIKE', ${d}, ${pxSpike})`);
+  }
+  db.exec(`INSERT INTO ${DB}.regime_bars VALUES ${regimeRows.join(", ")}`);
+
+  db.exec(`CREATE TABLE ${DB}.ohlc_bars (
+    sym String,
+    day UInt8,
+    high Float64,
+    low Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.ohlc_bars VALUES
+    ('SPY', 1, 102.0,  99.0),
+    ('SPY', 2, 103.5, 100.5),
+    ('SPY', 3, 101.0,  98.0),
+    ('SPY', 4, 104.0, 100.0),
+    ('SPY', 5, 105.0, 102.0)`);
 });
 
 const scalars = tableRef(DB, "scalars", {
@@ -158,6 +214,19 @@ const returnsTbl = tableRef(DB, "returns", {
   sym: t.String,
   day: t.UInt8,
   ret: t.Float64,
+});
+
+const regimeBars = tableRef(DB, "regime_bars", {
+  sym: t.String,
+  day: t.UInt16,
+  close: t.Float64,
+});
+
+const ohlcBars = tableRef(DB, "ohlc_bars", {
+  sym: t.String,
+  day: t.UInt8,
+  high: t.Float64,
+  low: t.Float64,
 });
 
 test("§5.6 [fixture]: qf.diff and qf.grad match exact derivatives on ClickHouse with constant folding", () => {
@@ -237,11 +306,20 @@ test("§5.6 [fixture]: normPdf, normCdf, bsPrice, and bsGreeks satisfy put-call 
         vega: g.vega,
         theta: g.theta,
         rho: g.rho,
+        vanna: g.vanna,
+        volga: g.volga,
+        charm: g.charm,
+        speed: g.speed,
         sym_delta: diff(px, "spot"),
         sym_gamma: diff(g.delta, "spot"),
         sym_vega: diff(px, "vol"),
         sym_theta: diff(px, "time").neg(),
         sym_rho: diff(px, "rate"),
+        sym_vanna_dv: diff(g.delta, "vol"),
+        sym_vanna_ds: diff(g.vega, "spot"),
+        sym_volga: diff(g.vega, "vol"),
+        sym_charm: diff(g.delta, "time").neg(),
+        sym_speed: diff(g.gamma, "spot"),
         pdf0: normPdf(0),
         cdf0: normCdf(0),
       };
@@ -268,6 +346,11 @@ test("§5.6 [fixture]: normPdf, normCdf, bsPrice, and bsGreeks satisfy put-call 
     closeTo(row.sym_vega, num(row.vega), 1e-7, `id=${row.id} vega vs diff`);
     closeTo(row.sym_theta, num(row.theta), 1e-7, `id=${row.id} theta vs diff`);
     closeTo(row.sym_rho, num(row.rho), 1e-7, `id=${row.id} rho vs diff`);
+    closeTo(row.sym_vanna_dv, num(row.vanna), 1e-7, `id=${row.id} vanna vs d(delta)/d(vol)`);
+    closeTo(row.sym_vanna_ds, num(row.vanna), 1e-7, `id=${row.id} vanna vs d(vega)/d(spot)`);
+    closeTo(row.sym_volga, num(row.volga), 1e-7, `id=${row.id} volga vs d(vega)/d(vol)`);
+    closeTo(row.sym_charm, num(row.charm), 1e-7, `id=${row.id} charm vs -d(delta)/d(time)`);
+    closeTo(row.sym_speed, num(row.speed), 1e-7, `id=${row.id} speed vs d(gamma)/d(spot)`);
   }
 });
 
@@ -461,4 +544,274 @@ test("L1, L10 [fixture]: packs/qf expands strictly to pure core IR and round-tri
     allowFunctions: ["exp", "log", "sqrt", "erfc"],
   });
   assert.equal(planHash(bsLoaded), planHash(bsPlan));
+});
+
+test("§5.6 [fixture]: forwardVol, eventVol, cleanVol, and weightedVega match Moontower term-structure & earnings math", () => {
+  const frame = scalars
+    .filter((r) => r.id.eq(1))
+    .assign(() => {
+      // Moontower BTC forward vol: 20d @ 40%, 30d @ 42% -> 10d fwd vol = sqrt((0.42^2*30 - 0.40^2*20)/10) = 45.7383865%
+      const fwdBtc = forwardVol({ nearVol: 0.4, nearTime: 20 / 365, farVol: 0.42, farTime: 30 / 365 });
+      const fwdZero = forwardVol({ nearVol: 0.5, nearTime: 0.25, farVol: 0.25, farTime: 1.0 });
+      const fwdInv = forwardVol({ nearVol: 0.5, nearTime: 20 / 365, farVol: 0.3, farTime: 30 / 365 });
+
+      // Moontower NVDA earnings: 40d @ 36%, base 24%, 1 event day
+      const ev252 = eventVol({ termVol: 0.36, baseVol: 0.24, termDays: 40, eventDays: 1, annualize: 252 });
+      const ev256 = eventVol({ termVol: 0.36, baseVol: 0.24, termDays: 40, eventDays: 1, annualize: 256 });
+      const cleanFromStraddle = cleanVol({
+        termVol: 0.36,
+        eventMovePct: ev252.eventStraddlePct,
+        termDays: 40,
+        eventDays: 1,
+        annualize: 252,
+      });
+      const cleanFromStd = cleanVol({
+        termVol: 0.36,
+        eventMovePct: ev252.eventMoveStd,
+        termDays: 40,
+        eventDays: 1,
+        annualize: 252,
+        moveIsStd: true,
+      });
+      const cleanImpossible = cleanVol({ termVol: 0.2, eventMovePct: 0.3, termDays: 10, eventDays: 1, annualize: 252 });
+
+      // Weighted vega normalized to 30d fulcrum
+      const wv30 = weightedVega({ vega: 10, time: 30 / 365, fulcrumDays: 30, annualize: 365 });
+      const wv120 = weightedVega({ vega: 10, time: 120 / 365, fulcrumDays: 30, annualize: 365 });
+      const wvZero = weightedVega({ vega: 10, time: 0 });
+
+      return {
+        fwd_btc: fwdBtc,
+        fwd_zero: fwdZero,
+        fwd_inv: fwdInv,
+        ev_vol: ev252.eventVol,
+        ev_std_252: ev252.eventMoveStd,
+        ev_straddle_252: ev252.eventStraddlePct,
+        ev_share: ev252.eventVarShare,
+        ev_std_256: ev256.eventMoveStd,
+        clean_straddle: cleanFromStraddle,
+        clean_std: cleanFromStd,
+        clean_imp: cleanImpossible,
+        wv30,
+        wv120,
+        wv_zero: wvZero,
+      };
+    });
+
+  const rows = db.run(frame);
+  assert.equal(rows.length, 1);
+  const row = rows[0]!;
+  closeTo(row.fwd_btc, Math.sqrt((0.42 * 0.42 * 30 - 0.4 * 0.4 * 20) / 10), 1e-10, "BTC forward vol");
+  closeTo(row.fwd_zero, 0, 1e-10, "zero forward variance");
+  assert.equal(row.fwd_inv, null, "calendar arb returns NULL");
+
+  const expectedEvVol = Math.sqrt(40 * 0.36 * 0.36 - 39 * 0.24 * 0.24);
+  closeTo(row.ev_vol, expectedEvVol, 1e-10, "NVDA eventVol (~171.4%)");
+  closeTo(row.ev_std_252, expectedEvVol / Math.sqrt(252), 1e-10, "NVDA eventMoveStd (252)");
+  closeTo(row.ev_straddle_252, (expectedEvVol / Math.sqrt(252)) * Math.sqrt(2 / Math.PI), 1e-10, "NVDA eventStraddlePct (~8.6%)");
+  closeTo(row.ev_share, (expectedEvVol * expectedEvVol) / (40 * 0.36 * 0.36), 1e-10, "NVDA eventVarShare (~56.7%)");
+  closeTo(row.ev_std_256, expectedEvVol / 16, 1e-10, "NVDA eventMoveStd Rule-of-16 (~10.71%)");
+  closeTo(row.clean_straddle, 0.24, 1e-10, "cleanVol round-trip from straddle move");
+  closeTo(row.clean_std, 0.24, 1e-10, "cleanVol round-trip from 1-SD move");
+  assert.equal(row.clean_imp, null, "impossible event move returns NULL");
+
+  closeTo(row.wv30, 10, 1e-10, "weightedVega at 30d fulcrum");
+  closeTo(row.wv120, 5, 1e-10, "weightedVega at 120d = 0.5x");
+  assert.equal(row.wv_zero, null, "weightedVega at T=0 returns NULL");
+});
+
+test("§5.6 [fixture]: straddleApprox, impliedDailyMove, normalizedSkew, vrp, optionPnlDecomp, volDrag, and kellyFraction match exact formulas", () => {
+  const frame = scalars
+    .filter((r) => r.id.eq(1))
+    .assign(() => {
+      // ATM straddle approximation vs exact BS call+put at r=q=0
+      const strApprox = straddleApprox({ spot: 100, vol: 0.2, time: 1 });
+      const strExact = bsPrice({ spot: 100, strike: 100, rate: 0, vol: 0.2, time: 1, kind: "call" }).add(
+        bsPrice({ spot: 100, strike: 100, rate: 0, vol: 0.2, time: 1, kind: "put" }),
+      );
+      const dm = impliedDailyMove({ vol: 0.16, annualize: 256 });
+      const sk = normalizedSkew({ wingVol: 0.26, atmVol: 0.2, spot: 100, strike: 90, time: 0.25 });
+      const v = vrp({ impliedVol: 0.25, realizedVol: 0.2 });
+
+      // Moontower daily breakeven: 1% move at 16% IV (dt = 1/256) => variancePnl = 0
+      const pnlBe = optionPnlDecomp({
+        spot: 100,
+        dSpot: 1,
+        vol: 0.16,
+        dVol: 0.01,
+        dt: 1 / 256,
+        delta: 0.5,
+        gamma: 0.04,
+        vega: 20,
+        theta: -12,
+        vanna: 0.1,
+        volga: 5,
+        actualPnl: 0.72,
+      });
+      const pnlScaled = optionPnlDecomp({
+        spot: 100,
+        dSpot: 2,
+        vol: 0.16,
+        dVol: 0,
+        dt: 1 / 256,
+        delta: 0,
+        gamma: 0.05,
+        vega: 10,
+        theta: -5,
+        contracts: 10,
+        multiplier: 100,
+      });
+
+      const vd = volDrag({ meanReturn: 0.1, vol: 0.14 });
+      const kFull = kellyFraction({ expectedReturn: 0.12, riskFree: 0.04, vol: 0.2 });
+      const kHalf = kellyFraction({ expectedReturn: 0.12, riskFree: 0.04, vol: 0.2, fraction: 0.5 });
+      const kCapped = kellyFraction({ expectedReturn: 0.12, riskFree: 0.04, vol: 0.2, maxLeverage: 1.5 });
+
+      return {
+        str_approx: strApprox,
+        str_exact: strExact,
+        dm_std: dm.dailyStd,
+        dm_straddle: dm.dailyStraddlePct,
+        sk_norm: sk.normalizedSkew,
+        sk_spread: sk.volSpread,
+        sk_moneyness: sk.stdMoneyness!,
+        vrp_spread: v.volSpread,
+        vrp_ratio: v.volRatio,
+        vrp_var: v.varSpread,
+        pnl_delta: pnlBe.deltaPnl,
+        pnl_gamma: pnlBe.gammaPnl,
+        pnl_theta: pnlBe.thetaPnl,
+        pnl_vega: pnlBe.vegaPnl,
+        pnl_rv: pnlBe.realizedVolPnl,
+        pnl_var: pnlBe.variancePnl,
+        pnl_vanna: pnlBe.vannaPnl!,
+        pnl_volga: pnlBe.volgaPnl!,
+        pnl_vol: pnlBe.volPnl,
+        pnl_total: pnlBe.totalPnl,
+        pnl_unexp: pnlBe.unexplainedPnl!,
+        pnl_scaled_var: pnlScaled.variancePnl,
+        vd_drag: vd.drag,
+        vd_geo: vd.geometricReturn,
+        k_full: kFull.fullKelly,
+        k_full_g: kFull.expectedGrowth,
+        k_half_f: kHalf.fraction,
+        k_half_g: kHalf.expectedGrowth,
+        k_cap_f: kCapped.fraction,
+      };
+    });
+
+  const rows = db.run(frame);
+  assert.equal(rows.length, 1);
+  const row = rows[0]!;
+
+  closeTo(row.str_approx, Math.sqrt(2 / Math.PI) * 20, 1e-10, "straddleApprox");
+  assert.ok(Math.abs(num(row.str_approx) - num(row.str_exact)) / num(row.str_exact) < 0.005, "straddleApprox within 0.5% of exact BS");
+  closeTo(row.dm_std, 0.01, 1e-10, "Rule-of-16 dailyStd");
+  closeTo(row.dm_straddle, 0.01 * Math.sqrt(2 / Math.PI), 1e-10, "Rule-of-16 dailyStraddlePct");
+  closeTo(row.sk_norm, 0.3, 1e-10, "normalizedSkew");
+  closeTo(row.sk_spread, 0.06, 1e-10, "volSpread");
+  closeTo(row.sk_moneyness, Math.log(0.9) / (0.2 * 0.5), 1e-8, "stdMoneyness");
+  closeTo(row.vrp_spread, 0.05, 1e-10, "vrp volSpread");
+  closeTo(row.vrp_ratio, 1.25, 1e-10, "vrp volRatio");
+  closeTo(row.vrp_var, 0.0225, 1e-10, "vrp varSpread");
+
+  closeTo(row.pnl_delta, 0.5, 1e-10, "deltaPnl");
+  closeTo(row.pnl_gamma, 0.02, 1e-10, "gammaPnl");
+  closeTo(row.pnl_theta, -12 / 256, 1e-10, "thetaPnl");
+  closeTo(row.pnl_vega, 0.2, 1e-10, "vegaPnl");
+  closeTo(row.pnl_rv, 0.02 - 12 / 256, 1e-10, "realizedVolPnl");
+  closeTo(row.pnl_var, 0, 1e-10, "variancePnl = 0 at exact 1% Rule-of-16 breakeven");
+  closeTo(row.pnl_vanna, 0.001, 1e-10, "vannaPnl");
+  closeTo(row.pnl_volga, 0.00025, 1e-10, "volgaPnl");
+  const expectedTotal = 0.5 + 0.02 - 12 / 256 + 0.2 + 0.001 + 0.00025;
+  closeTo(row.pnl_vol, expectedTotal - 0.5, 1e-10, "volPnl");
+  closeTo(row.pnl_total, expectedTotal, 1e-10, "totalPnl");
+  closeTo(row.pnl_unexp, 0.72 - expectedTotal, 1e-10, "unexplainedPnl");
+  // Scaled: 0.5 * 0.05 * (4 - 1) * 10 * 100 = 75
+  closeTo(row.pnl_scaled_var, 75, 1e-10, "scaled variancePnl");
+
+  closeTo(row.vd_drag, 0.0098, 1e-10, "volDrag (14% vol -> 0.98%)");
+  closeTo(row.vd_geo, 0.0902, 1e-10, "geometricReturn");
+  closeTo(row.k_full, 2.0, 1e-10, "fullKelly");
+  closeTo(row.k_full_g, 0.12, 1e-10, "fullKelly expectedGrowth");
+  closeTo(row.k_half_f, 1.0, 1e-10, "half-Kelly fraction");
+  closeTo(row.k_half_g, 0.1, 1e-10, "half-Kelly captures 75% of excess growth");
+  closeTo(row.k_cap_f, 1.5, 1e-10, "capped Kelly leverage");
+
+  // Partial stdMoneyness arguments throw E-TYPE
+  assert.throws(
+    () => normalizedSkew({ wingVol: 0.25, atmVol: 0.2, spot: 100 }),
+    /E-TYPE|all three/,
+  );
+  assert.equal(qf.forwardVol, forwardVol);
+  assert.equal(qf.eventVol, eventVol);
+  assert.equal(qf.cleanVol, cleanVol);
+  assert.equal(qf.weightedVega, weightedVega);
+  assert.equal(qf.straddleApprox, straddleApprox);
+  assert.equal(qf.impliedDailyMove, impliedDailyMove);
+  assert.equal(qf.normalizedSkew, normalizedSkew);
+  assert.equal(qf.vrp, vrp);
+  assert.equal(qf.optionPnlDecomp, optionPnlDecomp);
+  assert.equal(qf.volDrag, volDrag);
+  assert.equal(qf.kellyFraction, kellyFraction);
+});
+
+test("L11, S1 [fixture]: volRegime, parkinsonVol, and realizedVol(zeroMean) match Moontower TR/VR/VCR & Parkinson math causally", () => {
+  const rbUnique = regimeBars.expect(law.unique("sym", "day"), { assume: true });
+  // 1. volRegime (step = 5, rows = 20)
+  const regimeFrame = rbUnique
+    .pipe(volRegime({ price: "close", by: "sym", orderBy: "day", rows: 20, step: 5, minPeriods: 20, annualize: 252 }))
+    .pipe(realizedVol({ price: "close", by: "sym", orderBy: "day", rows: 20, minPeriods: 20, annualize: 252, zeroMean: true, as: "rv_zm" }))
+    .filter((r) => r.sym!.eq("TREND").and(r.day!.eq(25)).or(r.sym!.eq("SPIKE").and(r.day!.eq(20))))
+    .sortBy("sym", "day");
+
+  assert.equal(regimeFrame.checkCausal().violations.length, 0, "volRegime + realizedVol(zeroMean) must have zero causal violations");
+  const rRows = db.run(regimeFrame);
+  assert.equal(rRows.length, 2);
+  // SPIKE (Moontower Stock B): 19d @ 0.60% + 1d @ 3.6277% => VCR = 0.036277^2 / (19*0.006^2 + 0.036277^2) = 65.8%
+  const spikeRow = rRows[0]!;
+  assert.equal(spikeRow.sym, "SPIKE");
+  const expectedSpikeVcr = (0.036277 * 0.036277) / (19 * 0.006 * 0.006 + 0.036277 * 0.036277);
+  closeTo(spikeRow.vcr, expectedSpikeVcr, 1e-7, "SPIKE Moontower Stock B VCR (~65.8%)");
+  closeTo(spikeRow.rv_daily, num(spikeRow.rv_zm), 1e-8, "volRegime rv_daily matches realizedVol(zeroMean)");
+
+  // TREND: constant +1%/day => rv_daily = 0.01*sqrt(252), TR = sqrt(5), VR = 5, VCR = 1/20 = 0.05
+  const trendRow = rRows[1]!;
+  assert.equal(trendRow.sym, "TREND");
+  closeTo(trendRow.rv_daily, 0.01 * Math.sqrt(252), 1e-8, "TREND rv_daily");
+  closeTo(trendRow.trend_ratio, Math.sqrt(5), 1e-8, "TREND TR = sqrt(5)");
+  closeTo(trendRow.variance_ratio, 5, 1e-7, "TREND VR = 5");
+  closeTo(trendRow.vcr, 0.05, 1e-8, "TREND uniform VCR = 5%");
+
+  // 2. CHOP (step = 2): alternating +1% / -1% => 2-day return = 0 => TR = 0, VR = 0
+  const chopFrame = rbUnique
+    .filter((r) => r.sym.eq("CHOP"))
+    .pipe(volRegime({ price: "close", by: "sym", orderBy: "day", rows: 20, step: 2, minPeriods: 20, annualize: 252, prefix: "m_" }))
+    .filter((r) => r.day!.eq(25));
+  const chopRows = db.run(chopFrame);
+  assert.equal(chopRows.length, 1);
+  closeTo(chopRows[0]!.m_trend_ratio, 0, 1e-8, "CHOP TR = 0");
+  closeTo(chopRows[0]!.m_variance_ratio, 0, 1e-8, "CHOP VR = 0");
+
+  // 3. parkinsonVol: causal high-low range estimator
+  const ohlcUnique = ohlcBars.expect(law.unique("sym", "day"), { assume: true });
+  const pkFrame = ohlcUnique
+    .pipe(parkinsonVol({ high: "high", low: "low", by: "sym", orderBy: "day", rows: 5, minPeriods: 5, annualize: 252 }))
+    .sortBy("day");
+  assert.equal(pkFrame.checkCausal().violations.length, 0, "parkinsonVol must have zero causal violations");
+  const pkRows = db.run(pkFrame);
+  assert.equal(pkRows.length, 5);
+  assert.equal(pkRows[0]!.parkinson_vol, null, "before minPeriods -> NULL");
+  const hlPairs: [number, number][] = [
+    [102.0, 99.0],
+    [103.5, 100.5],
+    [101.0, 98.0],
+    [104.0, 100.0],
+    [105.0, 102.0],
+  ];
+  const meanHlSq = hlPairs.reduce((acc, [h, l]) => acc + Math.log(h / l) ** 2, 0) / hlPairs.length;
+  const expectedPk = Math.sqrt((252 / (4 * Math.LN2)) * meanHlSq);
+  closeTo(pkRows[4]!.parkinson_vol, expectedPk, 1e-8, "parkinsonVol row 5");
+  assert.equal(qf.volRegime, volRegime);
+  assert.equal(qf.parkinsonVol, parkinsonVol);
 });
