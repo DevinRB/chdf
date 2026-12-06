@@ -22,7 +22,7 @@ import { testing } from "../src/rewrite.ts";
 import { corpus } from "./corpus.ts";
 import { KNOWN, LIMITS, Lab, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, compare, joinSample, numericSample, planData, reductionSample, reference, refusals, sample, stands, statistics, timeSample, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
-import { DATABASE, REFERENCE_NOW, asofCase, bindingsOf, exprCase, frameOf, generateCase, limitByCase, orderedRowCase, reached, resampleCase, rollTimeCase, sentOf, show, shrink, sizeOf, temporalCase, unionCase, type Case, type X } from "./generate.ts";
+import { DATABASE, REFERENCE_NOW, asofCase, bindingsOf, exprCase, frameOf, generateCase, joinCase, limitByCase, orderedRowCase, reached, resampleCase, rollTimeCase, sentOf, show, shrink, sizeOf, temporalCase, unionCase, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
 import { mapFaults, stagesOf, writtenAgain } from "./sourcemap.ts";
 import { REWRITE_MOST } from "../src/sql.ts";
@@ -1187,4 +1187,46 @@ test("§6.1 [fixture]: an assigned comparison returns Bool true/false with no ui
   const c: Case = { table: "known_bool", columns: [["a", "UInt8"]], rows: [[1], [2]], steps: [{ verb: "selectAs", exprs: [["b", { x: "call", method: "eq", on: { x: "col", name: "a" }, args: [{ v: 1 }] }]] }] };
   assert.equal(lab.check(c).kind, "agree");
   assert.equal(reference(c).columns[0]!.type.kind, "bool");
+});
+
+test("S11 [fixture]: rounded-statistic error scale propagates through arithmetic (join seed 4877, #225)", () => {
+  // Pinned regression case from #225: count(q - 3) - std(c) over large close values (4294967294..4294967295).
+  const seed4877 = joinCase(4877);
+  const verdict = lab.check(seed4877);
+  assert.equal(verdict.kind, "agree", verdict.kind === "disagree" ? verdict.what : verdict.kind);
+
+  // Explicit +, -, *, /, unary neg over std(x) of large close Float64 values must agree with server Float64 error.
+  const stdExpr: X = { x: "call", method: "std", on: { x: "col", name: "c" }, args: [] };
+  const arithCase: Case = {
+    table: "stat_arith_225",
+    columns: [["c", "UInt32"]],
+    rows: [[4294967294], [4294967294], [4294967295], [4294967294]],
+    steps: [
+      {
+        verb: "agg",
+        keys: null,
+        dropNull: false,
+        measures: [
+          ["s", stdExpr],
+          ["sub", { x: "call", method: "sub", on: { x: "count" }, args: [stdExpr] }],
+          ["add", { x: "call", method: "add", on: stdExpr, args: [{ v: 10 }] }],
+          ["mul", { x: "call", method: "mul", on: stdExpr, args: [{ v: 7 }] }],
+          ["div_l", { x: "call", method: "div", on: stdExpr, args: [{ v: 3 }] }],
+          ["div_r", { x: "call", method: "div", on: { x: "count" }, args: [stdExpr] }],
+          ["neg", { x: "call", method: "neg", on: stdExpr, args: [] }],
+        ],
+      },
+    ],
+  };
+  const arithVerdict = lab.check(arithCase);
+  assert.equal(arithVerdict.kind, "agree", arithVerdict.kind === "disagree" ? arithVerdict.what : arithVerdict.kind);
+
+  // Non-statistic float arithmetic must still be compared strictly (no tolerance leakage).
+  const plain: Case = {
+    table: "plain_arith_225",
+    columns: [["x", "Float64"]],
+    rows: [[0.5]],
+    steps: [{ verb: "selectAs", exprs: [["y", { x: "call", method: "sub", on: { x: "lit", value: 4, type: "Float64" }, args: [{ x: "col", name: "x" }] }]] }],
+  };
+  assert.notEqual(compare([{ y: "3.5000000397364315" }], reference(plain)), undefined);
 });
