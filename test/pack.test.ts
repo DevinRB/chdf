@@ -80,7 +80,7 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
     assert.equal(pkgJson.version, PKG_VERSION);
     assert.equal(Object.keys(pkgJson.dependencies ?? {}).length, 0, "zero runtime dependencies");
     assert.deepEqual(pkgJson.sideEffects, ["./dist/arrow.js", "./src/arrow.ts"]);
-    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./guide", "./packs/qf", "./seal", "./sealed"]);
+    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./guide", "./packs/otel", "./packs/qf", "./seal", "./sealed"]);
 
     // 3a. Consumer ESM check importing ONLY "@chdf/chdf" (zero separate "@chdf/chdf/arrow" import): verifies toArrow() works via auto-registered arrowCodec.
     writeFileSync(join(consumer, "package.json"), JSON.stringify({ name: "consumer", type: "module" }));
@@ -171,6 +171,7 @@ import { arrowCodec, walkArrowStream, checkArrowFraming, createArrowBatchDecoder
 import { verifyManifest, createSealedClient } from "@chdf/chdf/sealed";
 import { seal, pruneHashes } from "@chdf/chdf/seal";
 import { qf, bsPrice, diff, solveRoot } from "@chdf/chdf/packs/qf";
+import { otel, redMetrics, traceRoles, apdex } from "@chdf/chdf/packs/otel";
 
 const trades = tableRef("market", "trades", {
   sym: t.String,
@@ -205,6 +206,20 @@ const qfFramed = trades
   .pipe(solveRoot({ as: "root_x", f: (r, x) => x.mul(x).sub(r.price), initial: 10, iterations: 4 }));
 assert.ok(qfFramed.sql().sql.includes("root_x_converged"));
 assert.equal(qf.bsPrice, bsPrice);
+
+// @chdf/chdf/packs/otel smoke check
+const spans = tableRef("otel", "otel_traces", {
+  Timestamp: t.DateTime64(9, "UTC"),
+  TraceId: t.String,
+  SpanId: t.String,
+  ParentSpanId: t.String,
+  ServiceName: t.String,
+  Duration: t.Int64,
+  StatusCode: t.String,
+});
+assert.ok(spans.withRoles(traceRoles()).pipe(redMetrics({ every: "1m" })).sql().sql.includes("p95_ms"));
+assert.ok(spans.groupBy("ServiceName").agg((r) => ({ a: apdex({ duration: r.Duration, status: r.StatusCode, targetMs: 100 }) })).sql().sql.includes("SELECT "));
+assert.equal(otel.redMetrics, redMetrics);
 
 // chdf/arrow standalone framing exports
 const emptyWalk = walkArrowStream(new Uint8Array(0));
@@ -402,6 +417,22 @@ import {
   type BsGreeks,
   type QfFloatExpr,
 } from "@chdf/chdf/packs/qf";
+import {
+  otel,
+  traceRoles,
+  logRoles,
+  withDurationMs,
+  rootSpans,
+  errorSpans,
+  slowSpans,
+  redMetrics,
+  apdex,
+  sloSummary,
+  traceSummary,
+  serviceDependencies,
+  logSummary,
+  correlateLogs,
+} from "@chdf/chdf/packs/otel";
 
 const trades = tableRef("market", "trades", {
   sym: t.String,
@@ -450,7 +481,34 @@ const qfPiped = trades
   .pipe(realizedVol({ price: "price", on: "ts", by: "sym", rows: 5 }))
   .pipe(solveRoot({ as: "r", f: (r, x) => x.sub(r.price), initial: 1 }))
   .pipe(impliedVol({ price: "price", spot: 100, strike: 100, rate: 0.05, time: 1 }));
-void [ChdfError, compiled, bars, g, m, arrowCodec, useLocal, end, at, framingErr, createArrowBatchDecoder, qf, qfCheck, qfPiped];
+const spans = tableRef("otel", "otel_traces", {
+  Timestamp: t.DateTime64(9, "UTC"),
+  TraceId: t.String,
+  SpanId: t.String,
+  ParentSpanId: t.String,
+  ServiceName: t.String,
+  Duration: t.Int64,
+  StatusCode: t.String,
+});
+const otelLogs = tableRef("otel", "otel_logs", {
+  Timestamp: t.DateTime64(9, "UTC"),
+  TraceId: t.String,
+  SpanId: t.String,
+  ServiceName: t.String,
+  SeverityNumber: t.Int32,
+});
+const otelCheck = [
+  spans.withRoles(traceRoles()).pipe(rootSpans()).pipe(errorSpans()).pipe(withDurationMs()),
+  spans.pipe(slowSpans({ thresholdMs: 100, perService: 5 })),
+  spans.pipe(redMetrics({ every: "1m" })),
+  spans.groupBy("ServiceName").agg((r) => ({ score: apdex({ duration: r.Duration, status: r.StatusCode, targetMs: 100 }) })),
+  spans.pipe(sloSummary({ objective: 0.99 })),
+  spans.pipe(traceSummary()),
+  serviceDependencies(spans),
+  otelLogs.withRoles(logRoles()).pipe(logSummary({ every: "5m" })),
+  correlateLogs(spans, otelLogs, { bySpan: true }),
+];
+void [ChdfError, compiled, bars, g, m, arrowCodec, useLocal, end, at, framingErr, createArrowBatchDecoder, qf, qfCheck, qfPiped, otel, otelCheck];
 `,
     );
     writeFileSync(

@@ -67,6 +67,10 @@
     "./packs/qf": {
       "types": "./dist/packs/qf.d.ts",
       "import": "./dist/packs/qf.js"
+    },
+    "./packs/otel": {
+      "types": "./dist/packs/otel.d.ts",
+      "import": "./dist/packs/otel.js"
     }
   },
   "scripts": {

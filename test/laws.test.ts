@@ -26,7 +26,7 @@ const closing = (text: string, milestone: string): string => text.replace(/\*\*L
 test("§14 law suite: parses all rows, evidence levels, check IDs, and due milestones from LAWS.md", () => {
   const { laws, problems, closed } = parseLaws(readLaws());
   assert.deepEqual(problems, []);
-  assert.equal(closed, "M4", "M0–M4 closed in decision 0112");
+  assert.equal(closed, "M5", "M0–M5 closed in decision 0114");
   const own = laws.filter((law) => !law.part);
   assert.equal(own.filter((law) => law.kind === "law").length, 15);
   assert.equal(own.filter((law) => law.kind === "rule").length, 27);

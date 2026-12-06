@@ -13,7 +13,11 @@ export type Shape = number | string;
 
 /** One argument more than `most` is refused, never dropped. */
 export function atMost(what: string, most: number, given: number): void {
-  if (given > most) fail("E-TYPE", `${what} takes ${most ? `at most ${most} argument${most > 1 ? "s" : ""}` : "no argument"}, and was given ${given}.`);
+  if (given > most) {
+    fail("E-TYPE", `${what} takes ${most ? `at most ${most} argument${most > 1 ? "s" : ""}` : "no argument"}, and was given ${given}.`, {
+      suggestion: most ? `Pass at most ${most} argument${most > 1 ? "s" : ""} to ${what}.` : `Call ${what} with no arguments.`,
+    });
+  }
 }
 
 /**
@@ -25,9 +29,17 @@ export function atMost(what: string, most: number, given: number): void {
 export function given(options: unknown, what: string, ...known: readonly string[]): Record<string, unknown> {
   if (options === undefined) return {};
   const proto: unknown = options !== null && typeof options === "object" ? Object.getPrototypeOf(options) : undefined;
-  if (proto === undefined || (proto !== null && Object.getPrototypeOf(proto) !== null)) return fail("E-TYPE", `${what} takes a record of options.`);
+  if (proto === undefined || (proto !== null && Object.getPrototypeOf(proto) !== null)) {
+    return fail("E-TYPE", `${what} takes a record of options.`, {
+      suggestion: known.length ? `Pass a plain object with keys from: ${known.join(", ")}.` : `Pass a plain options object or omit it.`,
+    });
+  }
   for (const key of Object.keys(options as object)) {
-    if (!known.includes(key)) fail("E-TYPE", `${what} takes no option ${JSON.stringify(key)}${known.length ? `: it takes ${known.join(", ")}` : ""}.`);
+    if (!known.includes(key)) {
+      fail("E-TYPE", `${what} takes no option ${JSON.stringify(key)}${known.length ? `: it takes ${known.join(", ")}` : ""}.`, {
+        suggestion: known.length ? `Use only supported options: ${known.join(", ")}.` : `Remove unknown option ${JSON.stringify(key)}.`,
+      });
+    }
   }
   return options as Record<string, unknown>;
 }
