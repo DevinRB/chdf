@@ -424,7 +424,7 @@ class Machine {
       case "dictGet": return node.keys.some((k) => this.#loose(k, cols)) || (node.default !== undefined && this.#loose(node.default, cols));
       case "lambda": return this.#loose(node.body, cols);
       case "builtin": return node.args.some((arg) => this.#loose(arg, cols));
-      case "agg": return /^(var|std|cov|corr)$/.test(node.kernel) || node.args.some((arg) => this.#loose(arg, cols));
+      case "agg": return /^(var|std|cov|corr|ewm)$/.test(node.kernel) || node.args.some((arg) => this.#loose(arg, cols));
       case "window": return this.#loose(node.body, cols);
       case "shift": return this.#loose(node.arg, cols);
       default: return false;
@@ -1002,10 +1002,10 @@ class Machine {
 
   #unary(node: Extract<Node, { kind: "unary" }>, cols: readonly Col[]): Prepared {
     const arg = this.prepare(node.arg, cols);
-    return { ...this.#unaryOf(node, arg), reduced: arg.reduced === true, approx: arg.approx === true };
+    return { ...this.#unaryOf(node, arg, this.#loose(node.arg, cols)), reduced: arg.reduced === true, approx: arg.approx === true };
   }
 
-  #unaryOf(node: Extract<Node, { kind: "unary" }>, arg: Prepared): Prepared {
+  #unaryOf(node: Extract<Node, { kind: "unary" }>, arg: Prepared, argLoose: boolean): Prepared {
     switch (node.op) {
       case "NOT": return { ty: arg.ty, at: (row, group) => ((v) => (v === null ? null : !v))(arg.at(row, group)) };
       case "IS_NULL": return { ty: BOOL, at: (row, group) => arg.at(row, group) === null };
@@ -1019,7 +1019,11 @@ class Machine {
           at: (row, group) => {
             const v = arg.at(row, group);
             if (v === null) return null;
-            if (typeof v === "number") return op === "neg" ? -v : Math.abs(v);
+            if (typeof v === "number") {
+              const res = op === "neg" ? -v : Math.abs(v);
+              const size = argLoose ? this.floats.rounded.get(v) : undefined;
+              return size !== undefined && Number.isFinite(res) ? this.#rounded(res, size) : res;
+            }
             const n = op === "neg" || (v as bigint) < 0n ? -(v as bigint) : (v as bigint);
             return ty.kind === "decimal" ? n : wrap(n, ty);
           },
@@ -1034,13 +1038,15 @@ class Machine {
     const first = untyped(node.lhs) ? null : this.prepare(node.lhs, cols);
     const rhs = this.prepare(node.rhs, cols, first?.ty);
     const lhs = first ?? this.prepare(node.lhs, cols, rhs.ty);
-    const made = { ...this.#binaryOf(node, lhs, rhs), reduced: lhs.reduced === true || rhs.reduced === true };
+    const lhsLoose = this.#loose(node.lhs, cols);
+    const rhsLoose = this.#loose(node.rhs, cols);
+    const made = { ...this.#binaryOf(node, lhs, rhs, lhsLoose, rhsLoose), reduced: lhs.reduced === true || rhs.reduced === true };
     // The whole part of a float's quotient is not continuous: of a statistic, which is held to a tolerance, it is not decided.
-    if ((node.op !== "INT_DIV_OR_NULL" && node.op !== "MOD_OR_NULL") || lhs.ty.kind !== "float" || !(this.#loose(node.lhs, cols) || this.#loose(node.rhs, cols))) return made;
+    if ((node.op !== "INT_DIV_OR_NULL" && node.op !== "MOD_OR_NULL") || lhs.ty.kind !== "float" || !(lhsLoose || rhsLoose)) return made;
     return { ...made, at: (row, group) => ((v) => (v === null ? v : (this.indeterminate.add("float-statistic-step"), v)))(made.at(row, group)) };
   }
 
-  #binaryOf(node: Extract<Node, { kind: "bin" }>, lhs: Prepared, rhs: Prepared): Prepared {
+  #binaryOf(node: Extract<Node, { kind: "bin" }>, lhs: Prepared, rhs: Prepared, lhsLoose: boolean, rhsLoose: boolean): Prepared {
     const nullable = lhs.ty.nullable || rhs.ty.nullable;
     const both = (ty: Ty, f: (a: Exclude<Value, null>, b: Exclude<Value, null>) => Value): Prepared => ({
       ty,
@@ -1050,6 +1056,8 @@ class Machine {
         return a === null || b === null ? null : f(a, b);
       },
     });
+    const roundedSize = (loose: boolean, ty: Ty, v: number): number | undefined =>
+      loose && ty.kind === "float" ? this.floats.rounded.get(v) : undefined;
     switch (node.op) {
       case "AND": case "OR": {
         // Kleene: false decides an and, true decides an or, and otherwise a NULL makes the result NULL.
@@ -1072,7 +1080,14 @@ class Machine {
         if (ty.kind === "float") {
           return both(ty, (a, b) => {
             const [x, y] = [toFloat(a, lhs.ty)!, toFloat(b, rhs.ty)!];
-            return op === "add" ? x + y : op === "sub" ? x - y : x * y;
+            const res = op === "add" ? x + y : op === "sub" ? x - y : x * y;
+            const sx = roundedSize(lhsLoose, lhs.ty, x);
+            const sy = roundedSize(rhsLoose, rhs.ty, y);
+            if ((sx !== undefined || sy !== undefined) && Number.isFinite(res)) {
+              const size = op === "mul" ? (sx ?? 0) * Math.abs(y) + (sy ?? 0) * Math.abs(x) : (sx ?? 0) + (sy ?? 0);
+              return this.#rounded(res, size);
+            }
+            return res;
           });
         }
         return both(ty, (a, b) => {
@@ -1082,7 +1097,21 @@ class Machine {
       }
       case "DIV": {
         const cell = (table.binary.div as Record<string, Record<string, string>>)[typeKey(lhs.ty)]?.[typeKey(rhs.ty)];
-        return both(orNull(resultType(cell, `${lhs.ty.text} div ${rhs.ty.text}`), nullable), (a, b) => toFloat(a, lhs.ty)! / toFloat(b, rhs.ty)!);
+        return both(orNull(resultType(cell, `${lhs.ty.text} div ${rhs.ty.text}`), nullable), (a, b) => {
+          const [x, y] = [toFloat(a, lhs.ty)!, toFloat(b, rhs.ty)!];
+          const res = x / y;
+          const sx = roundedSize(lhsLoose, lhs.ty, x);
+          const sy = roundedSize(rhsLoose, rhs.ty, y);
+          if (sy !== undefined && y === 0) {
+            this.indeterminate.add("float-statistic-step");
+            return res;
+          }
+          if ((sx !== undefined || sy !== undefined) && Number.isFinite(res)) {
+            const size = ((sx ?? 0) + Math.abs(res) * (sy ?? 0)) / Math.abs(y);
+            return this.#rounded(res, size);
+          }
+          return res;
+        });
       }
       case "POW": {
         resultType((table.unary.pow as Record<string, string>)[typeKey(lhs.ty)], `pow of ${lhs.ty.text}`);

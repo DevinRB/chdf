@@ -2,7 +2,7 @@
 // the compiler share. The static types live in spec/contracts.ts; this file is
 // what they mean at run time. It is a first cut of the type table (spec §6.1).
 
-import { typeText } from "./classify.ts";
+import { illFormed, typeText } from "./classify.ts";
 import { fail } from "./errors.ts";
 import { strict } from "./takes.ts";
 
@@ -65,6 +65,7 @@ const zone = (tz: string): string => `'${tzName(tz)}'`;
 /** A string literal inside type text, as the server writes one. */
 export function quoteLabel(label: string): string {
   if (typeof label !== "string") fail("E-TYPE", `An Enum label must be a string, not ${typeof label}.`);
+  if (illFormed(label)) fail("E-TYPE", "An Enum label must be valid UTF-8 (no lone surrogates).");
   return `'${label.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 }
 

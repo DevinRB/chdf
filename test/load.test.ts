@@ -10,7 +10,7 @@ import * as chdf from "../src/index.ts";
 import { ChdfError, count, loadPlan, param, t, type LoadOptions, type Plan } from "../src/index.ts";
 import { parseSource, toSource } from "../src/source.ts";
 import { MAX_DEPTH, MAX_NODES } from "../src/load.ts";
-import { compile } from "../src/bind.ts";
+import { MAX_EXPR_DEPTH, compile } from "../src/bind.ts";
 import { quote, sourceKey, type Col } from "../src/sql.ts";
 import { t as runtimeTypes } from "../src/types.ts";
 import { corpus } from "./corpus.ts";
@@ -780,4 +780,46 @@ test("L15 [property]: generated plans keep identical canonical bytes, hash, sour
   assert.ok(withDrop, "found a chain opening with drop of length > 10");
   const least = shrink(withDrop, (steps) => (apply(steps) && steps.some((step) => step.verb === "drop") ? "has a drop" : undefined));
   assert.deepEqual(least.map((step) => step.verb), ["drop"]);
+});
+
+test("L13, L11 [fixture]: compiler bounds deep built expressions, rejects unknown drop/rename columns on loaded plans, and rejects ill-formed Enum labels (#96, decision 0116)", () => {
+  // 1. Loaded plans with unknown drop/rename column names fail compile() with E-NAME.
+  const scan = { kind: "scan", database: "market", table: "trades", final: false };
+  const badDrop = loadPlan({ irVersion: "0.5.0", root: { kind: "drop", source: scan, names: ["no_such_col"] } }, SAFE);
+  assert.throws(() => compile(badDrop.root as never, tradeSources, new Map()), /E-NAME/);
+  const badRename = loadPlan({ irVersion: "0.5.0", root: { kind: "rename", source: scan, pairs: [["no_such_col", "alias"]] } }, SAFE);
+  assert.throws(() => compile(badRename.root as never, tradeSources, new Map()), /E-NAME/);
+
+  // 2. Built chains of 4,000 verbs compile without stack overflow; built expressions deeper than MAX_EXPR_DEPTH fail with E-IR (never RangeError).
+  const tbl = chdf.tableRef("db", "t", { x: t.Int64 });
+  let deepChain = tbl;
+  for (let i = 0; i < 4000; i++) deepChain = deepChain.filter((r) => r.x.gt(i));
+  assert.ok(deepChain.sql().sql.length > 0, "4,000-verb chain compiles stack-free");
+
+  const okExpr = tbl.assign((r) => {
+    let e = r.x;
+    for (let i = 0; i < MAX_EXPR_DEPTH - 2; i++) e = e.add(1);
+    return { y: e };
+  });
+  assert.ok(okExpr.sql().sql.length > 0, "expression within MAX_EXPR_DEPTH compiles");
+
+  const tooDeepExpr = tbl.assign((r) => {
+    let e = r.x;
+    for (let i = 0; i < MAX_EXPR_DEPTH + 10; i++) e = e.add(1);
+    return { y: e };
+  });
+  assert.throws(
+    () => tooDeepExpr.sql(),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-IR",
+    "expression exceeding MAX_EXPR_DEPTH must fail cleanly with E-IR instead of RangeError",
+  );
+
+  // 3. t.Enum rejects lone surrogates (variadic & map) and out-of-range Enum16 label counts with E-TYPE.
+  assert.throws(() => t.Enum("\uD800"), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE");
+  assert.throws(() => t.Enum({ "\uDC00": 1 }), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE");
+  assert.throws(() => t.Enum16({ a: 32768 }), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE");
+  assert.throws(
+    () => t.Enum(...Array.from({ length: 32768 }, (_, i) => `l${i}`)),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
+  );
 });

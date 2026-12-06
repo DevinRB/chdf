@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fnName, ident, paramName, typeText } from "../src/classify.ts";
+import { fnName, ident, illFormed, paramName, typeText } from "../src/classify.ts";
 import { ChdfError, aggFn, build, fn, param, t, tableRef } from "../src/index.ts";
 import { quote } from "../src/sql.ts";
 import { corpus } from "./corpus.ts";
@@ -91,7 +91,10 @@ test("L8 [fixture]: public API rejects injection corpus in names/types and param
 });
 
 test("L8 [fixture]: typeText() accepts all built and ClickHouse server types and rejects forged runtime types", () => {
-  const hostile = corpus.filter((entry) => entry !== "");
+  const hostile = corpus.filter((entry) => entry !== "" && !illFormed(entry));
+  for (const bad of corpus.filter((entry) => illFormed(entry))) {
+    assert.equal(code(() => t.Enum(bad)), "E-TYPE", `Enum must reject lone surrogate ${JSON.stringify(bad)}`);
+  }
   const built = [
     ...Object.values(t).filter((value) => typeof value === "object"),
     t.Decimal(76, 38), t.FixedString(16), t.DateTime(), t.DateTime("Europe/Berlin"), t.DateTime64(9, "Etc/GMT+5"), t.DateTime64(3),

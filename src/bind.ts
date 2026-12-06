@@ -250,6 +250,8 @@ type Scoped = Record<"over" | "cum" | "roll", (options: object) => Ex>;
 type Param = Extract<Node, { kind: "param" }>;
 const untyped = (node: Node): node is Param => node.kind === "param" && node.type === undefined;
 const NONE: ReadonlyMap<string, unknown> = new Map();
+/** Maximum expression nesting depth accepted by compilation, safely below JS call-stack limits (L13, decision 0116). */
+export const MAX_EXPR_DEPTH = 512;
 
 class Binder {
   readonly user = new Map<string, UserParam>();
@@ -273,6 +275,8 @@ class Binder {
   readonly paramObs = new Map<string, readonly string[]>();
   /** Bound lambda element variables currently in scope during arr.map/arr.filter binding. */
   readonly #vars = new Map<string, Ex>();
+  /** Current expression recursion depth during binding (L13). */
+  #exprDepth = 0;
   /** What pass 2 asks of the plan, as this pass bound it: columns, types, roles, and proofs of each plan node. */
   readonly seen: Seen = { frames: new WeakMap(), types: new WeakMap(), facts: new WeakMap(), proofs: new WeakMap() };
 
@@ -352,12 +356,22 @@ class Binder {
    * list says of it; `grain` is the grain of the expression a literal stands beside, which a literal takes.
    */
   ex(node: Node, c: Fr["c"], criterion: boolean, peer?: RType, grain: Grain = "row", peerObs?: readonly string[]): Ex {
-    const made = this.#ex(node, c, criterion, peer, grain, peerObs);
-    // A node met twice with two types, which a shared node could be, has none that pass 2 may rely on.
-    const { types } = this.seen;
-    if (!types.has(node)) types.set(node, made.rt);
-    else if (types.get(node)?.text !== made.rt?.text) types.set(node, null);
-    return made;
+    if (++this.#exprDepth > MAX_EXPR_DEPTH) {
+      this.#exprDepth--;
+      fail("E-IR", `Expression nesting exceeds the compiler's maximum depth of ${MAX_EXPR_DEPTH} (L13).`, {
+        suggestion: "Break deep expression chains across intermediate .assign() stages so compilation stays bounded.",
+      });
+    }
+    try {
+      const made = this.#ex(node, c, criterion, peer, grain, peerObs);
+      // A node met twice with two types, which a shared node could be, has none that pass 2 may rely on.
+      const { types } = this.seen;
+      if (!types.has(node)) types.set(node, made.rt);
+      else if (types.get(node)?.text !== made.rt?.text) types.set(node, null);
+      return made;
+    } finally {
+      this.#exprDepth--;
+    }
   }
 
   #ex(node: Node, c: Fr["c"], criterion: boolean, peer?: RType, grain: Grain = "row", peerObs?: readonly string[]): Ex {
