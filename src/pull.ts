@@ -988,7 +988,7 @@ function staticType(dtype: ChDtype, domain: Domain | undefined, used: Set<string
   return `ColType<${of(dtype)}, ${isNullable(dtype)}>`;
 }
 
-const property = (name: string): string => (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) ? name : JSON.stringify(name));
+const property = (name: string): string => (name !== "__proto__" && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) ? name : JSON.stringify(name));
 
 const MAX_DOC_VALUES = 8;
 
