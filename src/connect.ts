@@ -37,7 +37,11 @@ import type {
 import {
   DEFAULT_DISCOVERY_ROWS,
   DEFAULT_DISCOVERY_TABLES,
+  DEFAULT_MEMORY_CACHE_BYTES,
   MemoryCache,
+  PersistentCache,
+  decodeTaggedJson,
+  encodeTaggedJson,
   identityOfAuth,
   serializeCacheKey,
   validateBudget,
@@ -440,6 +444,7 @@ export function buildConnection(
     readonly now?: () => string;
     readonly budget?: QueryBudget;
     readonly cache?: { readonly memoryBytes?: number; readonly persistent?: boolean };
+    readonly persistentCache?: PersistentCache;
     readonly endpoint?: string;
     readonly identity?: string;
     readonly auth?: Auth;
@@ -456,6 +461,11 @@ export function buildConnection(
   const resultCache = new MemoryCache<ResultTable>(cacheOpts.memoryBytes);
   const valuesCache = new MemoryCache<ValueList>(cacheOpts.memoryBytes);
   const describeCache = new MemoryCache<Profile>(cacheOpts.memoryBytes);
+  const persistentCache =
+    options.persistentCache ??
+    (cacheOpts.persistent
+      ? new PersistentCache(`${endpoint}\0${identity}`, cacheOpts.memoryBytes > 0 ? cacheOpts.memoryBytes : DEFAULT_MEMORY_CACHE_BYTES)
+      : undefined);
   const nowClock = options.now ?? (() => new Date().toISOString());
   const autoObserve = options.observe === "auto" && transport.kind !== "endpoint";
   let autoObservedCount = 0;
@@ -642,6 +652,53 @@ export function buildConnection(
           ? ((hit as unknown as TableImpl)[WITH_META]({ cache: "memory" }) as unknown as ResultTable)
           : hit;
       }
+      if (persistentCache) {
+        interface PersistedTableMeta {
+          readonly codec: Codec;
+          readonly queryId: string;
+          readonly complete: Completeness;
+          readonly incomplete?: ResultMeta["incomplete"];
+          readonly order: ResultMeta["order"];
+          readonly approximate: ResultMeta["approximate"];
+          readonly asOf?: string;
+          readonly stats?: ResultMeta["stats"];
+        }
+        const persisted = await persistentCache.get<PersistedTableMeta>(cacheKey, nowMs);
+        if (persisted?.meta) {
+          try {
+            const pMeta = persisted.meta;
+            const meta: ResultMeta = Object.freeze({
+              queryId: pMeta.queryId,
+              planHash: compiled.planHash,
+              complete: pMeta.complete,
+              ...(pMeta.incomplete ? { incomplete: pMeta.incomplete } : {}),
+              order: pMeta.order,
+              approximate: pMeta.approximate,
+              ...(pMeta.asOf ? { asOf: pMeta.asOf } : {}),
+              cache: "persistent",
+              advice: frame.advise(),
+              ...(pMeta.stats ? { stats: pMeta.stats } : {}),
+              ledger: resolveLedger(compiled.ledger),
+            });
+            const arrow = getArrowCodec();
+            const rawDecoded =
+              pMeta.codec !== "row_binary" && pMeta.codec !== "json_compact" && arrow
+                ? arrow.decode(persisted.payload, meta, expectedColumnsOf(frame))
+                : decodeRowBinary(persisted.payload, meta, expectedColumnsOf(frame));
+            const restored =
+              maxRows !== undefined && rawDecoded.numRows > maxRows
+                ? ((rawDecoded as unknown as TableImpl)[SLICE](maxRows, {
+                    complete: false,
+                    incomplete: Object.freeze({ reason: "limit" as const }),
+                  }) as unknown as ResultTable)
+                : rawDecoded;
+            storeCached(resultCache, frameCache, false, undefined, cacheKey, restored, tableBytes(restored), nowMs);
+            return restored;
+          } catch {
+            // Corrupt cached payload: fall through to live execution.
+          }
+        }
+      }
     }
 
     await runPreflightGuard(frame, compiled, budget, execOptions);
@@ -650,7 +707,9 @@ export function buildConnection(
     const execQuery: CompiledQuery = { ...probeCompiled, settings: effectiveSettings } as unknown as CompiledQuery;
     const dedupKey = execOptions?.onProgress || execOptions?.verify ? undefined : cacheKey;
 
-    const runOne = async (query: CompiledQuery, signal: AbortSignal, runCompiledChecks: boolean, small: boolean): Promise<ResultTable> => {
+    let persistPayload: { readonly bytes: Uint8Array; readonly codec: Codec } | undefined;
+
+    const runOne = async (query: CompiledQuery, signal: AbortSignal, runCompiledChecks: boolean, small: boolean, captureRaw: boolean): Promise<ResultTable> => {
       if (runCompiledChecks) await runChecks(transport, compiled.checks, signal);
       const startMs = Date.now();
       let response: Awaited<ReturnType<Transport["execute"]>>;
@@ -690,6 +749,10 @@ export function buildConnection(
         }) as unknown as ResultTable;
       }
 
+      if (captureRaw) {
+        persistPayload = { bytes, codec: response.codec };
+      }
+
       if (execOptions?.onProgress && !serverProgressSeen) {
         execOptions.onProgress(Object.freeze({
           source: "client",
@@ -700,14 +763,15 @@ export function buildConnection(
       return result;
     };
 
+    const shouldPersist = Boolean(persistentCache && frameCache?.ttl && !execOptions?.verify);
     const { value: decoded, deduped } = await scheduler.run(
       async (signal) => {
-        const primary = await runOne(execQuery, signal, true, smallHint || codec === "row_binary");
+        const primary = await runOne(execQuery, signal, true, smallHint || codec === "row_binary", shouldPersist);
         if (execOptions?.verify === "differential") {
           const unrewrittenFrame = maxRows !== undefined ? frame.limit(maxRows + 1) : frame;
           const unrewritten = compileForExec(unrewrittenFrame, codec, nowIso, false);
           const unrewrittenQuery: CompiledQuery = { ...unrewritten, settings: buildSettings(unrewritten, budget, false, frameCache, useFramed) } as unknown as CompiledQuery;
-          const baseline = await runOne(unrewrittenQuery, signal, false, smallHint || codec === "row_binary");
+          const baseline = await runOne(unrewrittenQuery, signal, false, smallHint || codec === "row_binary", false);
           if (!tablesEqual(primary, baseline, primary.meta.order === "total")) {
             fail("E-INTERNAL", "Differential verification failed: rewritten and unrewritten queries returned different results (L3).");
           }
@@ -718,6 +782,26 @@ export function buildConnection(
     );
 
     storeCached(resultCache, frameCache, deduped, execOptions?.verify, cacheKey, decoded, tableBytes(decoded), nowMs);
+    if (shouldPersist && !deduped && persistPayload && frameCache?.ttl && persistentCache) {
+      const ttlMs = Number(BigInt(frameCache.ttl.ns) / 1_000_000n);
+      if (ttlMs > 0) {
+        await persistentCache.set(
+          cacheKey,
+          {
+            codec: persistPayload.codec,
+            queryId: decoded.meta.queryId,
+            complete: decoded.meta.complete,
+            ...(decoded.meta.incomplete ? { incomplete: decoded.meta.incomplete } : {}),
+            order: decoded.meta.order,
+            approximate: decoded.meta.approximate,
+            ...(decoded.meta.asOf ? { asOf: decoded.meta.asOf } : {}),
+            ...(decoded.meta.stats ? { stats: decoded.meta.stats } : {}),
+          },
+          persistPayload.bytes,
+          nowMs + ttlMs,
+        );
+      }
+    }
 
     if (deduped && decoded.meta.cache !== "inflight" && WITH_META in (decoded as unknown as Record<symbol, unknown>)) {
       return (decoded as unknown as TableImpl)[WITH_META]({ cache: "inflight" }) as unknown as ResultTable;
@@ -907,9 +991,28 @@ export function buildConnection(
     if (frameCache?.ttl && !opts.verify) {
       const hit = cache.get(cacheKey, nowMs);
       if (hit) return Object.freeze({ ...hit, meta: Object.freeze({ ...hit.meta, cache: "memory" as const }) });
+      if (persistentCache) {
+        const persisted = await persistentCache.get<{ readonly kind: "discovery" }>(cacheKey, nowMs);
+        if (persisted?.meta?.kind === "discovery") {
+          try {
+            const restored = decodeTaggedJson<T>(persisted.payload);
+            const tagged = Object.freeze({ ...restored, meta: Object.freeze({ ...restored.meta, cache: "persistent" as const }) });
+            storeCached(cache, frameCache, false, undefined, cacheKey, tagged, sizeOf(tagged), nowMs);
+            return tagged;
+          } catch {
+            // Corrupt cached discovery payload: fall through to live execution.
+          }
+        }
+      }
     }
     const { value, deduped } = await scheduler.run(work, { key: opts.verify ? undefined : cacheKey, slot: opts.slot, signal: opts.signal });
     storeCached(cache, frameCache, deduped, opts.verify, cacheKey, value, sizeOf(value), nowMs);
+    if (persistentCache && frameCache?.ttl && !deduped && !opts.verify) {
+      const ttlMs = Number(BigInt(frameCache.ttl.ns) / 1_000_000n);
+      if (ttlMs > 0) {
+        await persistentCache.set(cacheKey, { kind: "discovery" as const }, encodeTaggedJson(value), nowMs + ttlMs);
+      }
+    }
     return deduped ? Object.freeze({ ...value, meta: Object.freeze({ ...value.meta, cache: "inflight" as const }) }) : value;
   };
 
@@ -1417,6 +1520,7 @@ export function buildConnection(
         estimateCache.clear();
         schemaCache.clear();
         scheduler.abortAll();
+        if (persistentCache) await persistentCache.clear();
       }),
     };
 
@@ -1455,6 +1559,16 @@ export function connectImpl(options: unknown): Promise<Connection> {
     });
 
   return (async () => {
+    const endpoint = opts.url ?? "direct";
+    const identity = identityOfAuth(opts.auth);
+    let persistentCache: PersistentCache | undefined;
+    if (validatedCache?.persistent) {
+      persistentCache = new PersistentCache(
+        `${endpoint}\0${identity}`,
+        validatedCache.memoryBytes > 0 ? validatedCache.memoryBytes : DEFAULT_MEMORY_CACHE_BYTES,
+      );
+      await persistentCache.prepare();
+    }
     const probed = await transport.probe();
     const snapshot =
       opts.snapshot ??
@@ -1466,6 +1580,7 @@ export function connectImpl(options: unknown): Promise<Connection> {
       ...(opts.databases ? { databases: opts.databases } : {}),
       ...(validatedBudget ? { budget: validatedBudget } : {}),
       ...(validatedCache ? { cache: validatedCache } : {}),
+      ...(persistentCache ? { persistentCache } : {}),
       ...(opts.url ? { endpoint: opts.url } : {}),
       ...(opts.auth ? { auth: opts.auth } : {}),
       ...(opts.observe ? { observe: opts.observe } : {}),

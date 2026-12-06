@@ -1,7 +1,8 @@
-// Identity-partitioned in-memory LRU cache (§11.2) and cost-guard option validation (§11.1).
+// Identity-partitioned in-memory LRU and opt-in OPFS persistent cache (§11.2) plus cost-guard option validation (§11.1).
 
 import type { Auth, CacheKey, GuardMode, QueryBudget } from "../spec/contracts.ts";
 import { fail } from "./errors.ts";
+import { hash128 } from "./plan.ts";
 import { given } from "./takes.ts";
 
 export const DEFAULT_MEMORY_CACHE_BYTES = 64 * 1024 * 1024;
@@ -166,3 +167,291 @@ export class MemoryCache<V> {
     this.#totalBytes = 0;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Opt-in Persistent OPFS Cache (§11.2, #49)
+// ---------------------------------------------------------------------------
+
+interface OpfsWritable {
+  write(data: Uint8Array | string): Promise<void>;
+  close(): Promise<void>;
+}
+
+interface OpfsFileHandle {
+  getFile(): Promise<{ readonly arrayBuffer: () => Promise<ArrayBuffer>; readonly text?: () => Promise<string> }>;
+  createWritable(): Promise<OpfsWritable>;
+}
+
+interface OpfsDirectoryHandle {
+  getDirectoryHandle(name: string, options?: { readonly create?: boolean }): Promise<OpfsDirectoryHandle>;
+  getFileHandle(name: string, options?: { readonly create?: boolean }): Promise<OpfsFileHandle>;
+  removeEntry(name: string, options?: { readonly recursive?: boolean }): Promise<void>;
+  entries?(): AsyncIterableIterator<[string, unknown]>;
+}
+
+const OPFS_DIR_NAME = "chdf-cache-v1";
+const OPFS_IDENTITY_FILE = "identity.txt";
+const OPFS_MAGIC = new Uint8Array([0x43, 0x48, 0x44, 0x46]); // "CHDF"
+
+const utf8Enc = new TextEncoder();
+const utf8Dec = new TextDecoder();
+
+function keyHashHex(text: string): string {
+  return hash128(utf8Enc.encode(text));
+}
+
+async function getOpfsRoot(): Promise<OpfsDirectoryHandle | undefined> {
+  const nav = (globalThis as { navigator?: { storage?: { getDirectory?: () => Promise<OpfsDirectoryHandle> } } }).navigator;
+  if (!nav?.storage?.getDirectory) return undefined;
+  try {
+    return await nav.storage.getDirectory();
+  } catch {
+    return undefined;
+  }
+}
+
+function packTagged(v: unknown): unknown {
+  if (typeof v === "bigint") return { __chdf_t: "bi", v: v.toString() };
+  if (v instanceof Date) return { __chdf_t: "dt", v: v.getTime() };
+  if (typeof v === "number") {
+    if (Number.isNaN(v)) return { __chdf_t: "f", v: "NaN" };
+    if (v === Infinity) return { __chdf_t: "f", v: "Inf" };
+    if (v === -Infinity) return { __chdf_t: "f", v: "-Inf" };
+    if (Object.is(v, -0)) return { __chdf_t: "f", v: "-0" };
+    return v;
+  }
+  if (Array.isArray(v)) return v.map(packTagged);
+  if (v !== null && typeof v === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+      if (val !== undefined) out[k] = packTagged(val);
+    }
+    return out;
+  }
+  return v;
+}
+
+function unpackTagged(v: unknown): unknown {
+  if (Array.isArray(v)) return Object.freeze(v.map(unpackTagged));
+  if (v !== null && typeof v === "object") {
+    const rec = v as Record<string, unknown>;
+    const tag = rec["__chdf_t"];
+    if (typeof tag === "string" && Object.keys(rec).length === 2 && "v" in rec) {
+      if (tag === "bi" && typeof rec["v"] === "string") return BigInt(rec["v"]);
+      if (tag === "dt" && typeof rec["v"] === "number") return new Date(rec["v"]);
+      if (tag === "f" && typeof rec["v"] === "string") {
+        if (rec["v"] === "NaN") return Number.NaN;
+        if (rec["v"] === "Inf") return Number.POSITIVE_INFINITY;
+        if (rec["v"] === "-Inf") return Number.NEGATIVE_INFINITY;
+        if (rec["v"] === "-0") return -0;
+      }
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(rec)) out[k] = unpackTagged(val);
+    return Object.freeze(out);
+  }
+  return v;
+}
+
+/** Lossless UTF-8 JSON encoding preserving BigInt, Date, NaN, ±Infinity, and -0 (L5). */
+export function encodeTaggedJson(value: unknown): Uint8Array {
+  return utf8Enc.encode(JSON.stringify(packTagged(value)));
+}
+
+/** Decode bytes produced by `encodeTaggedJson`. */
+export function decodeTaggedJson<T>(bytes: Uint8Array): T {
+  return unpackTagged(JSON.parse(utf8Dec.decode(bytes))) as T;
+}
+
+export interface PersistentHit<M> {
+  readonly meta: M;
+  readonly payload: Uint8Array;
+}
+
+/**
+ * Identity-partitioned, opt-in OPFS persistent cache (§11.2, L10).
+ *
+ * - Never touches `navigator.storage` until `prepare()` / `get()` / `set()` / `clear()` are called.
+ * - Stores only a 128-bit identity hash marker; wipes all stored entries on identity change or `clear()` (`disconnect()`).
+ * - Self-heals on expired, corrupt, or truncated entries by deleting them and returning a cache miss.
+ */
+export class PersistentCache {
+  readonly #identityToken: string;
+  readonly #maxBytes: number;
+  readonly #trackedSizes = new Map<string, number>();
+  #trackedTotal = 0;
+  #dirPromise: Promise<OpfsDirectoryHandle | undefined> | undefined;
+
+  constructor(identitySeed: string, maxBytes: number = DEFAULT_MEMORY_CACHE_BYTES) {
+    this.#identityToken = keyHashHex(identitySeed);
+    this.#maxBytes = Math.max(0, maxBytes);
+  }
+
+  /** Initialize the OPFS cache directory and wipe prior entries if the connection identity changed (§11.2). */
+  async prepare(): Promise<void> {
+    await this.#ensureDir();
+  }
+
+  async #ensureDir(): Promise<OpfsDirectoryHandle | undefined> {
+    if (this.#dirPromise) return this.#dirPromise;
+    this.#dirPromise = (async () => {
+      const root = await getOpfsRoot();
+      if (!root) return undefined;
+      try {
+        let dir = await root.getDirectoryHandle(OPFS_DIR_NAME, { create: true });
+        let storedIdentity: string | undefined;
+        try {
+          const idHandle = await dir.getFileHandle(OPFS_IDENTITY_FILE);
+          const file = await idHandle.getFile();
+          storedIdentity = (file.text ? await file.text() : utf8Dec.decode(await file.arrayBuffer())).trim();
+        } catch {
+          storedIdentity = undefined;
+        }
+        if (storedIdentity !== undefined && storedIdentity !== this.#identityToken) {
+          // §11.2: identity changed — wipe all prior persistent entries before serving any reads.
+          try {
+            await root.removeEntry(OPFS_DIR_NAME, { recursive: true });
+          } catch {
+            // Ignore concurrent removal.
+          }
+          this.#trackedSizes.clear();
+          this.#trackedTotal = 0;
+          dir = await root.getDirectoryHandle(OPFS_DIR_NAME, { create: true });
+          storedIdentity = undefined;
+        }
+        if (storedIdentity !== this.#identityToken) {
+          const idHandle = await dir.getFileHandle(OPFS_IDENTITY_FILE, { create: true });
+          const writer = await idHandle.createWritable();
+          await writer.write(this.#identityToken);
+          await writer.close();
+        }
+        return dir;
+      } catch {
+        return undefined;
+      }
+    })();
+    return this.#dirPromise;
+  }
+
+  async get<M>(cacheKey: string, nowMs: number): Promise<PersistentHit<M> | undefined> {
+    const dir = await this.#ensureDir();
+    if (!dir) return undefined;
+    const kHash = keyHashHex(cacheKey);
+    const fileName = `e_${kHash}.bin`;
+    try {
+      const handle = await dir.getFileHandle(fileName);
+      const buf = new Uint8Array(await (await handle.getFile()).arrayBuffer());
+      if (buf.byteLength < 8) {
+        await this.#removeQuiet(dir, fileName);
+        return undefined;
+      }
+      for (let i = 0; i < 4; i++) {
+        if (buf[i] !== OPFS_MAGIC[i]) {
+          await this.#removeQuiet(dir, fileName);
+          return undefined;
+        }
+      }
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const headerLen = view.getUint32(4, false);
+      if (headerLen === 0 || 8 + headerLen > buf.byteLength) {
+        await this.#removeQuiet(dir, fileName);
+        return undefined;
+      }
+      const header = JSON.parse(utf8Dec.decode(buf.subarray(8, 8 + headerLen))) as {
+        readonly v?: number;
+        readonly keyHash?: string;
+        readonly expiresAt?: number;
+        readonly meta?: M;
+      };
+      if (header.v !== 1 || header.keyHash !== kHash || typeof header.expiresAt !== "number" || header.expiresAt <= nowMs) {
+        await this.#removeQuiet(dir, fileName);
+        return undefined;
+      }
+      const payload = buf.slice(8 + headerLen);
+      this.#touchTracked(fileName, buf.byteLength);
+      return { meta: unpackTagged(header.meta) as M, payload };
+    } catch {
+      return undefined;
+    }
+  }
+
+  async set<M>(cacheKey: string, meta: M, payload: Uint8Array, expiresAt: number): Promise<void> {
+    if (this.#maxBytes <= 0 || payload.byteLength > this.#maxBytes) return;
+    const dir = await this.#ensureDir();
+    if (!dir) return;
+    const kHash = keyHashHex(cacheKey);
+    const fileName = `e_${kHash}.bin`;
+    try {
+      const headerBytes = utf8Enc.encode(JSON.stringify({ v: 1, keyHash: kHash, expiresAt, meta: packTagged(meta) }));
+      const totalLen = 8 + headerBytes.byteLength + payload.byteLength;
+      if (totalLen > this.#maxBytes) return;
+
+      const prevSize = this.#trackedSizes.get(fileName);
+      if (prevSize !== undefined) {
+        this.#trackedSizes.delete(fileName);
+        this.#trackedTotal -= prevSize;
+      }
+      while (this.#trackedTotal + totalLen > this.#maxBytes) {
+        const oldest = this.#trackedSizes.keys().next();
+        if (oldest.done) break;
+        const oldName = oldest.value;
+        const oldSize = this.#trackedSizes.get(oldName)!;
+        this.#trackedSizes.delete(oldName);
+        this.#trackedTotal -= oldSize;
+        await this.#removeQuiet(dir, oldName);
+      }
+
+      const out = new Uint8Array(totalLen);
+      out.set(OPFS_MAGIC, 0);
+      new DataView(out.buffer).setUint32(4, headerBytes.byteLength, false);
+      out.set(headerBytes, 8);
+      out.set(payload, 8 + headerBytes.byteLength);
+
+      const handle = await dir.getFileHandle(fileName, { create: true });
+      const writer = await handle.createWritable();
+      await writer.write(out);
+      await writer.close();
+      this.#touchTracked(fileName, totalLen);
+    } catch {
+      // Storage quota or permission failures degrade cleanly without breaking queries.
+    }
+  }
+
+  /** Clear all persisted cache entries (§11.2: called on `disconnect()`). */
+  async clear(): Promise<void> {
+    this.#dirPromise = undefined;
+    this.#trackedSizes.clear();
+    this.#trackedTotal = 0;
+    const root = await getOpfsRoot();
+    if (!root) return;
+    try {
+      await root.removeEntry(OPFS_DIR_NAME, { recursive: true });
+    } catch {
+      // Directory may not exist yet.
+    }
+  }
+
+  #touchTracked(fileName: string, size: number): void {
+    const prev = this.#trackedSizes.get(fileName);
+    if (prev !== undefined) {
+      this.#trackedSizes.delete(fileName);
+      this.#trackedTotal -= prev;
+    }
+    this.#trackedSizes.set(fileName, size);
+    this.#trackedTotal += size;
+  }
+
+  async #removeQuiet(dir: OpfsDirectoryHandle, fileName: string): Promise<void> {
+    const prev = this.#trackedSizes.get(fileName);
+    if (prev !== undefined) {
+      this.#trackedSizes.delete(fileName);
+      this.#trackedTotal -= prev;
+    }
+    try {
+      await dir.removeEntry(fileName);
+    } catch {
+      // Ignore already-deleted entry.
+    }
+  }
+}
+

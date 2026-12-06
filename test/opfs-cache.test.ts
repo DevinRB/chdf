@@ -1,0 +1,413 @@
+// Persistent OPFS cache tests (§11.2, #49; L5, L6, L10) and #51 (`__proto__` guard & `.d.ts` quoting).
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Transport, TransportRequest } from "../spec/contracts.ts";
+import { Engine } from "../dogfood/engine.ts";
+import { ChdfError, connect, t, tableRef } from "../src/index.ts";
+import { PersistentCache, decodeTaggedJson, encodeTaggedJson } from "../src/cache.ts";
+import { typesOf } from "../src/pull.ts";
+
+// ---------------------------------------------------------------------------
+// Spec-compliant in-memory OPFS mock for deterministic Node testing
+// ---------------------------------------------------------------------------
+
+interface MockFileNode {
+  kind: "file";
+  data: Uint8Array;
+}
+interface MockDirNode {
+  kind: "directory";
+  children: Map<string, MockFileNode | MockDirNode>;
+}
+
+function createMockOpfs() {
+  const rootNode: MockDirNode = { kind: "directory", children: new Map() };
+  let getDirectoryCalls = 0;
+
+  const makeFileHandle = (node: MockFileNode) => ({
+    async getFile() {
+      const copy = new Uint8Array(node.data);
+      return {
+        async arrayBuffer() {
+          return copy.buffer;
+        },
+        async text() {
+          return new TextDecoder().decode(copy);
+        },
+      };
+    },
+    async createWritable() {
+      const chunks: Uint8Array[] = [];
+      return {
+        async write(data: Uint8Array | string) {
+          chunks.push(typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data));
+        },
+        async close() {
+          const total = chunks.reduce((s, c) => s + c.byteLength, 0);
+          const merged = new Uint8Array(total);
+          let off = 0;
+          for (const c of chunks) {
+            merged.set(c, off);
+            off += c.byteLength;
+          }
+          node.data = merged;
+        },
+      };
+    },
+  });
+
+  const makeDirHandle = (dir: MockDirNode) => ({
+    async getDirectoryHandle(name: string, options?: { create?: boolean }) {
+      const existing = dir.children.get(name);
+      if (existing) {
+        if (existing.kind !== "directory") throw new Error(`TypeMismatchError: ${name}`);
+        return makeDirHandle(existing);
+      }
+      if (!options?.create) throw new Error(`NotFoundError: ${name}`);
+      const next: MockDirNode = { kind: "directory", children: new Map() };
+      dir.children.set(name, next);
+      return makeDirHandle(next);
+    },
+    async getFileHandle(name: string, options?: { create?: boolean }) {
+      const existing = dir.children.get(name);
+      if (existing) {
+        if (existing.kind !== "file") throw new Error(`TypeMismatchError: ${name}`);
+        return makeFileHandle(existing);
+      }
+      if (!options?.create) throw new Error(`NotFoundError: ${name}`);
+      const next: MockFileNode = { kind: "file", data: new Uint8Array(0) };
+      dir.children.set(name, next);
+      return makeFileHandle(next);
+    },
+    async removeEntry(name: string, options?: { recursive?: boolean }) {
+      const existing = dir.children.get(name);
+      if (!existing) throw new Error(`NotFoundError: ${name}`);
+      if (existing.kind === "directory" && existing.children.size > 0 && !options?.recursive) {
+        throw new Error(`InvalidModificationError: ${name}`);
+      }
+      dir.children.delete(name);
+    },
+  });
+
+  const storage = {
+    async getDirectory() {
+      getDirectoryCalls++;
+      return makeDirHandle(rootNode);
+    },
+  };
+
+  return {
+    rootNode,
+    storage,
+    get calls() {
+      return getDirectoryCalls;
+    },
+  };
+}
+
+async function withMockOpfs<T>(fn: (opfs: ReturnType<typeof createMockOpfs>) => Promise<T>): Promise<T> {
+  const opfs = createMockOpfs();
+  const prevDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const prevNav = (globalThis as unknown as { navigator?: Record<string, unknown> }).navigator;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    writable: true,
+    value: { ...(prevNav ?? {}), storage: opfs.storage },
+  });
+  try {
+    return await fn(opfs);
+  } finally {
+    if (prevDesc) Object.defineProperty(globalThis, "navigator", prevDesc);
+    else delete (globalThis as unknown as { navigator?: unknown }).navigator;
+  }
+}
+
+let sharedOpfsEngine: Engine | undefined;
+function getOpfsEngine(): Engine {
+  if (!sharedOpfsEngine) {
+    sharedOpfsEngine = new Engine({ profile: {}, reset: true });
+    sharedOpfsEngine.exec("CREATE DATABASE IF NOT EXISTS opfs_test");
+    sharedOpfsEngine.exec(`CREATE TABLE opfs_test.items (
+      id Int64,
+      sym LowCardinality(String),
+      side Enum8('buy' = 1, 'sell' = 2),
+      val Float64,
+      note Nullable(String)
+    ) ENGINE = MergeTree() ORDER BY id`);
+    sharedOpfsEngine.exec(`INSERT INTO opfs_test.items VALUES
+      (1, 'AAPL', 'buy',  101.25, 'first'),
+      (2, 'AAPL', 'sell', -0.0,   NULL),
+      (3, 'MSFT', 'buy',  nan,    'nan-row'),
+      (4, 'NVDA', 'buy',  800.5,  'last')`);
+  }
+  return sharedOpfsEngine;
+}
+
+function countingTransport(inner: Transport): { readonly transport: Transport; count: number; reset(): void } {
+  const tracker = {
+    count: 0,
+    reset() {
+      tracker.count = 0;
+    },
+    transport: {
+      kind: inner.kind,
+      probe: () => inner.probe(),
+      execute: (req: TransportRequest) => {
+        tracker.count++;
+        return inner.execute(req);
+      },
+    } as Transport,
+  };
+  return tracker;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Persistent OPFS cache (§11.2, #49)
+// ---------------------------------------------------------------------------
+
+test("L10 [fixture]: persistent OPFS cache is strictly opt-in and never touches navigator.storage by default (§11.2)", async () => {
+  await withMockOpfs(async (opfs) => {
+    const engine = getOpfsEngine();
+    const counted = countingTransport(engine.transport());
+    const conn = await connect({
+      url: "http://opfs-test.invalid",
+      transport: counted.transport,
+      databases: ["opfs_test"],
+    });
+    const f = conn.db["opfs_test"]!["items"]!.sortBy("id").cached("60s");
+    const t1 = await f.collect();
+    assert.equal(t1.meta.cache, "none");
+    assert.equal(opfs.calls, 0, "default connection must not touch navigator.storage");
+    await conn.disconnect();
+    assert.equal(opfs.calls, 0, "disconnect without persistent cache must not touch navigator.storage");
+  });
+});
+
+test("L5, L6 [fixture]: persistent OPFS cache serves cold connections losslessly across collect, head, values, and describe (§11.2, #49)", async () => {
+  await withMockOpfs(async (opfs) => {
+    const engine = getOpfsEngine();
+    const auth = { basic: { user: "alice", password: "pw" } } as const;
+
+    // Connection 1 populates persistent OPFS cache for collect(), head(), values(), and describe().
+    const c1 = countingTransport(engine.transport());
+    const conn1 = await connect({
+      url: "http://opfs-test.invalid",
+      auth,
+      transport: c1.transport,
+      databases: ["opfs_test"],
+      cache: { persistent: true },
+    });
+    const base = conn1.db["opfs_test"]!["items"]!.sortBy("id").cached("60s");
+    const liveTable = await base.collect();
+    assert.equal(liveTable.meta.cache, "none");
+    assert.equal(liveTable.numRows, 4);
+
+    const liveHead = await base.head(2);
+    assert.equal(liveHead.meta.cache, "none");
+    assert.equal(liveHead.numRows, 2);
+    assert.equal(liveHead.meta.complete, false);
+    assert.equal(liveHead.meta.incomplete?.reason, "limit");
+
+    const liveVals = await base.values("sym");
+    assert.equal(liveVals.meta.cache, "none");
+    assert.equal(liveVals.values.length, 3);
+
+    const liveDesc = await base.describe({ columns: ["id", "val"] });
+    assert.equal(liveDesc.meta.cache, "none");
+    assert.equal(liveDesc.rows, 4n);
+    assert.ok(c1.count >= 4);
+    assert.ok(opfs.rootNode.children.has("chdf-cache-v1"));
+
+    // Connection 2 (fresh cold memory, same endpoint & identity) must serve ALL four from OPFS with ZERO server calls!
+    const c2 = countingTransport(engine.transport());
+    const conn2 = await connect({
+      url: "http://opfs-test.invalid",
+      auth,
+      transport: c2.transport,
+      databases: ["opfs_test"],
+      cache: { persistent: true },
+    });
+    // Reset count after connect() introspection so we strictly verify query execution count = 0.
+    c2.reset();
+
+    const base2 = conn2.db["opfs_test"]!["items"]!.sortBy("id").cached("60s");
+    const persistedTable = await base2.collect();
+    assert.equal(c2.count, 0, "cold collect() must hit OPFS with zero transport calls");
+    assert.equal(persistedTable.meta.cache, "persistent");
+    assert.equal(persistedTable.numRows, 4);
+    const rows = [...persistedTable.rows()];
+    assert.equal(rows[0]!["id"], 1n);
+    assert.equal(rows[0]!["val"], 101.25);
+    assert.equal(rows[0]!["note"], "first");
+    assert.equal(Object.is(rows[1]!["val"], -0), true, "-0 must round-trip losslessly (L5)");
+    assert.equal(rows[1]!["note"], null);
+    assert.equal(Number.isNaN(rows[2]!["val"]), true, "NaN must round-trip losslessly (L5)");
+    assert.equal(rows[3]!["id"], 4n);
+
+    // Subsequent read on same connection promotes to memory LRU.
+    const memHit = await base2.collect();
+    assert.equal(memHit.meta.cache, "memory");
+    assert.equal(c2.count, 0);
+
+    // head(2) preserves L6 truncation metadata from OPFS.
+    const persistedHead = await base2.head(2);
+    assert.equal(c2.count, 0);
+    assert.equal(persistedHead.meta.cache, "persistent");
+    assert.equal(persistedHead.numRows, 2);
+    assert.equal(persistedHead.meta.complete, false);
+    assert.equal(persistedHead.meta.incomplete?.reason, "limit");
+
+    // values() preserves BigInt counts from OPFS.
+    const persistedVals = await base2.values("sym");
+    assert.equal(c2.count, 0);
+    assert.equal(persistedVals.meta.cache, "persistent");
+    assert.equal(persistedVals.values[0]!.value, "AAPL");
+    assert.equal(persistedVals.values[0]!.count, 2n);
+
+    // describe() preserves BigInt rowCount and stats from OPFS.
+    const persistedDesc = await base2.describe({ columns: ["id", "val"] });
+    assert.equal(c2.count, 0);
+    assert.equal(persistedDesc.meta.cache, "persistent");
+    assert.equal(persistedDesc.rows, 4n);
+
+    // §11.2: disconnect() wipes the persistent OPFS directory.
+    await conn2.disconnect();
+    assert.equal(opfs.rootNode.children.has("chdf-cache-v1"), false, "disconnect() must clear OPFS cache directory");
+  });
+});
+
+test("L11 [fixture]: persistent OPFS cache wipes entries on identity change and self-heals on corrupt or expired entries (§11.2, #49)", async () => {
+  await withMockOpfs(async (opfs) => {
+    const engine = getOpfsEngine();
+
+    // 1. Alice writes a cached entry to OPFS.
+    const aliceConn = await connect({
+      url: "http://opfs-test.invalid",
+      auth: { basic: { user: "alice", password: "pw" } },
+      transport: engine.transport(),
+      databases: ["opfs_test"],
+      cache: { persistent: true },
+    });
+    await aliceConn.db["opfs_test"]!["items"]!.sortBy("id").cached("60s").collect();
+    const cacheDir = opfs.rootNode.children.get("chdf-cache-v1");
+    assert.ok(cacheDir && cacheDir.kind === "directory");
+    const aliceEntryCount = [...cacheDir.children.keys()].filter((k) => k.startsWith("e_")).length;
+    assert.equal(aliceEntryCount, 1);
+
+    // 2. Bob connects with persistent: true -> identity change IMMEDIATELY wipes Alice's entries!
+    const bobTracked = countingTransport(engine.transport());
+    const bobConn = await connect({
+      url: "http://opfs-test.invalid",
+      auth: { basic: { user: "bob", password: "pw" } },
+      transport: bobTracked.transport,
+      databases: ["opfs_test"],
+      cache: { persistent: true },
+    });
+    const postSwitchDir = opfs.rootNode.children.get("chdf-cache-v1");
+    assert.ok(postSwitchDir && postSwitchDir.kind === "directory");
+    const remainingEntries = [...postSwitchDir.children.keys()].filter((k) => k.startsWith("e_"));
+    assert.equal(remainingEntries.length, 0, "identity change must clear prior identity's OPFS entries");
+
+    bobTracked.reset();
+    const bobTable = await bobConn.db["opfs_test"]!["items"]!.sortBy("id").cached("60s").collect();
+    assert.equal(bobTable.meta.cache, "none");
+    assert.equal(bobTracked.count, 1);
+
+    // 3. Corrupt Bob's stored OPFS file -> next connection self-heals cleanly without throwing.
+    const bobDir = opfs.rootNode.children.get("chdf-cache-v1");
+    assert.ok(bobDir && bobDir.kind === "directory");
+    for (const [name, node] of bobDir.children.entries()) {
+      if (name.startsWith("e_") && node.kind === "file") {
+        node.data = new Uint8Array([0x00, 0x01, 0x02, 0x03, 0xff]);
+      }
+    }
+    const bob2Tracked = countingTransport(engine.transport());
+    const bob2 = await connect({
+      url: "http://opfs-test.invalid",
+      auth: { basic: { user: "bob", password: "pw" } },
+      transport: bob2Tracked.transport,
+      databases: ["opfs_test"],
+      cache: { persistent: true },
+    });
+    bob2Tracked.reset();
+    const healed = await bob2.db["opfs_test"]!["items"]!.sortBy("id").cached("60s").collect();
+    assert.equal(healed.meta.cache, "none", "corrupt OPFS entry must fall back to live transport");
+    assert.equal(bob2Tracked.count, 1);
+    assert.equal(healed.numRows, 4);
+
+    // 4. Direct unit checks on PersistentCache: TTL expiry, byte-bounded eviction, and tagged JSON fidelity.
+    const pc = new PersistentCache("unit-identity", 512);
+    await pc.set("k1", { n: 1n }, new Uint8Array(120), 1000);
+    const hit1 = await pc.get<{ n: bigint }>("k1", 500);
+    assert.ok(hit1);
+    assert.equal(hit1.meta.n, 1n);
+    assert.equal(hit1.payload.byteLength, 120);
+    // Expired read returns undefined and removes entry.
+    assert.equal(await pc.get("k1", 1000), undefined);
+
+    // Eviction when exceeding maxBytes.
+    await pc.set("a", { idx: 1 }, new Uint8Array(180), 9999);
+    await pc.set("b", { idx: 2 }, new Uint8Array(180), 9999);
+    await pc.set("c", { idx: 3 }, new Uint8Array(180), 9999);
+    assert.equal(await pc.get("a", 500), undefined, "oldest OPFS entry should be evicted past maxBytes");
+    assert.ok(await pc.get("c", 500));
+
+    // Lossless tagged JSON round-trip (BigInt, Date, NaN, ±Infinity, -0).
+    const sample = { bi: 90071992547409931234n, dt: new Date("2025-05-01T10:00:00.000Z"), nan: Number.NaN, inf: Infinity, ninf: -Infinity, nz: -0 };
+    const decoded = decodeTaggedJson<typeof sample>(encodeTaggedJson(sample));
+    assert.equal(decoded.bi, sample.bi);
+    assert.equal(decoded.dt.getTime(), sample.dt.getTime());
+    assert.equal(Number.isNaN(decoded.nan), true);
+    assert.equal(decoded.inf, Infinity);
+    assert.equal(decoded.ninf, -Infinity);
+    assert.equal(Object.is(decoded.nz, -0), true);
+
+    await pc.clear();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. #51: `__proto__` column guard in tableRef & quoting in generated `.d.ts`
+// ---------------------------------------------------------------------------
+
+test("L2 [fixture]: tableRef refuses custom-prototype column spec from bare __proto__ and typesOf quotes __proto__ (#51)", () => {
+  assert.throws(
+    () => tableRef("db", "t", { __proto__: t.String } as unknown as Record<string, typeof t.String>),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-NAME" && /__proto__/.test(err.message),
+  );
+
+  // Computed property key works cleanly and preserves the column.
+  const ok = tableRef("db", "t", { ["__proto__"]: t.String });
+  assert.deepEqual(ok.info().fields.map((f) => f.name), ["__proto__"]);
+
+  // Generated catalog `.d.ts` quotes `__proto__` so it never emits a bare `__proto__` key.
+  const dts = typesOf(
+    {
+      snapshotVersion: "0.5",
+      catalogVersion: "v1",
+      pulledAt: "2025-05-01T00:00:00Z",
+      serverVersion: "26.8.0",
+      dictionaries: [],
+      tables: [
+        {
+          database: "default",
+          table: "weird",
+          engine: "MergeTree",
+          sortingKey: [],
+          primaryKey: [],
+          constraints: [],
+          roles: { inferred: {}, annotated: {} },
+          columns: [
+            { name: "__proto__", position: 1, typeText: "String", dtype: { kind: "string" }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: {} },
+            { name: "normal", position: 2, typeText: "Int64", dtype: { kind: "int", bits: 64, signed: true }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: {} },
+          ],
+        },
+      ],
+    },
+    "WeirdCatalog",
+    "@chdf/chdf",
+  );
+  assert.ok(dts.includes('readonly "__proto__":'), `expected quoted "__proto__" in:\n${dts}`);
+  assert.ok(!dts.includes("readonly __proto__:"), "must not emit bare unquoted __proto__");
+});
