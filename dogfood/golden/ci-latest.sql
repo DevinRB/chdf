@@ -3,12 +3,14 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
 --     .assign(delta_s: duration_s.sub(duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])))
 --     .latestBy(key: [workflow], orderBy: [created_at.asc(), id.asc()])
 --     .select(workflow: workflow, id: id, created_at: created_at, conclusion: conclusion, duration_s: duration_s, delta_s: delta_s)
 --     .sortBy(workflow.asc())
--- plan 346c1ffcd5aae3fc4f5cdc10ea14feab
-SELECT assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 2)) AS `workflow`, assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 1)) AS `id`, assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 5)) AS `created_at`, assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 4)) AS `conclusion`, assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 6)) AS `duration_s`, tupleElement(_chdf_2.`_chdf_b0`, 7) AS `delta_s` FROM (SELECT argMax(tuple(_chdf_1.`_chdf_a0`, _chdf_1.`_chdf_a1`, _chdf_1.`_chdf_a2`, _chdf_1.`_chdf_a3`, _chdf_1.`_chdf_a4`, _chdf_1.`_chdf_a5`, _chdf_1.`_chdf_a6`), tuple(_chdf_1.`_chdf_a4`, _chdf_1.`_chdf_a0`)) AS `_chdf_b0` FROM (SELECT _chdf_0.`id` AS `_chdf_a0`, _chdf_0.`workflow` AS `_chdf_a1`, _chdf_0.`event` AS `_chdf_a2`, _chdf_0.`conclusion` AS `_chdf_a3`, _chdf_0.`created_at` AS `_chdf_a4`, _chdf_0.`duration_s` AS `_chdf_a5`, (_chdf_0.`duration_s` - lagInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) AS `_chdf_a6` FROM `chdf`.`runs` AS _chdf_0) AS _chdf_1 GROUP BY _chdf_1.`_chdf_a1`) AS _chdf_2 ORDER BY assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 2)) ASC NULLS LAST
+-- plan b35319c1793550dddb148a4d1477b125
+SELECT assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 2)) AS `workflow`, assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 1)) AS `id`, assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 6)) AS `created_at`, assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 5)) AS `conclusion`, assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 7)) AS `duration_s`, tupleElement(_chdf_2.`_chdf_b0`, 9) AS `delta_s` FROM (SELECT argMax(tuple(_chdf_1.`_chdf_a0`, _chdf_1.`_chdf_a1`, _chdf_1.`_chdf_a2`, _chdf_1.`_chdf_a3`, _chdf_1.`_chdf_a4`, _chdf_1.`_chdf_a5`, _chdf_1.`_chdf_a6`, _chdf_1.`_chdf_a7`, _chdf_1.`_chdf_a8`), tuple(_chdf_1.`_chdf_a5`, _chdf_1.`_chdf_a0`)) AS `_chdf_b0` FROM (SELECT _chdf_0.`id` AS `_chdf_a0`, _chdf_0.`workflow` AS `_chdf_a1`, _chdf_0.`event` AS `_chdf_a2`, _chdf_0.`status` AS `_chdf_a3`, _chdf_0.`conclusion` AS `_chdf_a4`, _chdf_0.`created_at` AS `_chdf_a5`, _chdf_0.`duration_s` AS `_chdf_a6`, _chdf_0.`head_sha` AS `_chdf_a7`, (_chdf_0.`duration_s` - lagInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) AS `_chdf_a8` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String})) AS _chdf_1 GROUP BY _chdf_1.`_chdf_a1`) AS _chdf_2 ORDER BY assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 2)) ASC NULLS LAST
+-- _chdf_p0 String = "completed"
 -- on the fixture:
 --   workflow	id	created_at	conclusion	duration_s	delta_s
 --   ci	111	2026-11-25 08:00:00	success	49	-13

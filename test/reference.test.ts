@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { coverage } from "../dogfood/coverage.ts";
+import { coverage, isBuilt } from "../dogfood/coverage.ts";
 import { fixture, NOW } from "../dogfood/fixture.ts";
 import { questions } from "../dogfood/queries.ts";
 import { DATABASE as DOGFOOD, spec as dogfoodSpec } from "../dogfood/tables.ts";
@@ -313,7 +313,7 @@ test("plan generator reaches every built verb, expression, reduction, constructo
     const offered = OFFERED[owner];
     return offered !== undefined && called.some(([grain, kind, method]) => grain === offered.grain && offered.kinds.test(kind ?? "") && method === name);
   };
-  const built = coverage().members.filter((m) => m.status === "built").map((m) => m.name);
+  const built = coverage().members.filter((m) => isBuilt(m.status)).map((m) => m.name);
   assert.ok(built.length > 80, `${built.length} members are built`);
   const unreached = built.filter((member) => !reaches(member));
   // Newly built members fail here until added to the generator and interpreter.

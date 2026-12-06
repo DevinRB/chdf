@@ -3,16 +3,25 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, issues)
---     .filter(state.eq('open':Enum8('open' = 1, 'closed' = 2)), status.isIn('ready':Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5), 'doing':Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)), milestone.ne('':String))
+--     .join(scan(chdf, needs).join(scan(chdf, issues).select(blocker_issue: number, blocker_state: state), on: ['blocker_issue'], how: 'left').filter(case([blocker_state.eq('open':Enum8('open' = 1, 'closed' = 2)).isNull(), 'false':Bool], else: blocker_state.eq('open':Enum8('open' = 1, 'closed' = 2))).or(external_open)).groupBy(issue: issue).agg(blocked_by: blocker_key.nunique()).rename(issue: number), on: ['number'], how: 'left')
+--     .assign(blocked_by: case([blocked_by.isNull(), 0:UInt64], else: blocked_by))
+--     .assign(status: case([state.eq('closed':Enum8('open' = 1, 'closed' = 2)).and(dropped), 'dropped':String], [state.eq('closed':Enum8('open' = 1, 'closed' = 2)), 'done':String], [labels.arr.contains('doing':String), 'doing':String], [blocked_by.gt(0:UInt64), 'blocked':String], else: 'ready':String))
+--     .filter(state.eq('open':Enum8('open' = 1, 'closed' = 2)), status.isIn('ready':String, 'doing':String), milestone.ne('':String))
 --     .join(scan(chdf, pulls).filter(state.eq('open':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)), closes.isNull().not()).rename(closes: number, number: number_right), on: ['number'], how: 'anti')
 --     .select(issue: number, title: title, milestone: milestone, status: status)
 --     .sortBy(milestone.asc(), issue.desc())
--- plan da3267085efd4d99a88bf2c7ea83fb02
-SELECT _chdf_2.`_chdf_l0` AS `issue`, _chdf_2.`_chdf_l1` AS `title`, _chdf_2.`_chdf_l2` AS `milestone`, _chdf_2.`_chdf_l3` AS `status` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`title` AS `_chdf_l1`, _chdf_0.`milestone` AS `_chdf_l2`, _chdf_0.`status` AS `_chdf_l3` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) AND (_chdf_0.`status` IN ({_chdf_p1:String}, {_chdf_p2:String})) AND (_chdf_0.`milestone` != {_chdf_p3:String})) AS _chdf_2 ALL LEFT JOIN (SELECT DISTINCT _chdf_1.`closes` AS `_chdf_r0`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`pulls` AS _chdf_1 WHERE (_chdf_1.`state` = {_chdf_p0:String}) AND (NOT (_chdf_1.`closes` IS NULL))) AS _chdf_3 ON (_chdf_2.`_chdf_l0` = _chdf_3.`_chdf_r0`) WHERE (NOT ifNull(_chdf_3.`_chdf_seen` = 1, 0)) ORDER BY _chdf_2.`_chdf_l2` ASC NULLS LAST, _chdf_2.`_chdf_l0` DESC NULLS LAST
+-- plan dbd57be80c05824c91aad73e72cdf4c7
+SELECT _chdf_12.`_chdf_l0` AS `issue`, _chdf_12.`_chdf_l1` AS `title`, _chdf_12.`_chdf_l2` AS `milestone`, _chdf_12.`_chdf_l3` AS `status` FROM (SELECT _chdf_10.`_chdf_b0` AS `_chdf_l0`, _chdf_10.`_chdf_b1` AS `_chdf_l1`, _chdf_10.`_chdf_b3` AS `_chdf_l2`, _chdf_10.`_chdf_b4` AS `_chdf_l3` FROM (SELECT _chdf_6.`_chdf_l0` AS `_chdf_b0`, _chdf_6.`_chdf_l1` AS `_chdf_b1`, _chdf_6.`_chdf_l2` AS `_chdf_b2`, _chdf_6.`_chdf_l4` AS `_chdf_b3`, multiIf(((_chdf_6.`_chdf_l2` = {_chdf_p3:String}) AND _chdf_6.`_chdf_l3`), {_chdf_p4:String}, (_chdf_6.`_chdf_l2` = {_chdf_p3:String}), {_chdf_p5:String}, has(_chdf_6.`_chdf_l5`, {_chdf_p6:String}), {_chdf_p6:String}, (ifNull(if(_chdf_8.`_chdf_seen` = 1, _chdf_8.`_chdf_r1`, NULL), {_chdf_p2:UInt64}) > {_chdf_p2:UInt64}), {_chdf_p7:String}, {_chdf_p8:String}) AS `_chdf_b4` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`title` AS `_chdf_l1`, _chdf_0.`state` AS `_chdf_l2`, _chdf_0.`dropped` AS `_chdf_l3`, _chdf_0.`milestone` AS `_chdf_l4`, _chdf_0.`labels` AS `_chdf_l5` FROM `chdf`.`issues` AS _chdf_0) AS _chdf_6 ALL LEFT JOIN (SELECT _chdf_7.`_chdf_b0` AS `_chdf_r0`, _chdf_7.`_chdf_b1` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM (SELECT _chdf_3.`_chdf_l0` AS `_chdf_b0`, uniqExact(_chdf_3.`_chdf_l2`) AS `_chdf_b1` FROM (SELECT _chdf_1.`issue` AS `_chdf_l0`, _chdf_1.`blocker_issue` AS `_chdf_l1`, _chdf_1.`blocker_key` AS `_chdf_l2`, _chdf_1.`external_open` AS `_chdf_l3` FROM `chdf`.`needs` AS _chdf_1) AS _chdf_3 ALL LEFT JOIN (SELECT _chdf_2.`number` AS `_chdf_r0`, _chdf_2.`state` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`issues` AS _chdf_2) AS _chdf_4 ON (_chdf_3.`_chdf_l1` = _chdf_4.`_chdf_r0`) WHERE (ifNull((if(_chdf_4.`_chdf_seen` = 1, _chdf_4.`_chdf_r1`, NULL) = {_chdf_p0:String}), {_chdf_p1:Bool}) OR _chdf_3.`_chdf_l3`) GROUP BY _chdf_3.`_chdf_l0`) AS _chdf_7) AS _chdf_8 ON (_chdf_6.`_chdf_l0` = _chdf_8.`_chdf_r0`)) AS _chdf_10 WHERE (_chdf_10.`_chdf_b2` = {_chdf_p0:String}) AND (_chdf_10.`_chdf_b4` IN ({_chdf_p8:String}, {_chdf_p6:String})) AND (_chdf_10.`_chdf_b3` != {_chdf_p9:String})) AS _chdf_12 ALL LEFT JOIN (SELECT DISTINCT _chdf_11.`closes` AS `_chdf_r0`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`pulls` AS _chdf_11 WHERE (_chdf_11.`state` = {_chdf_p0:String}) AND (NOT (_chdf_11.`closes` IS NULL))) AS _chdf_13 ON (_chdf_12.`_chdf_l0` = _chdf_13.`_chdf_r0`) WHERE (NOT ifNull(_chdf_13.`_chdf_seen` = 1, 0)) ORDER BY _chdf_12.`_chdf_l2` ASC NULLS LAST, _chdf_12.`_chdf_l0` DESC NULLS LAST
 -- _chdf_p0 String = "open"
--- _chdf_p1 String = "ready"
--- _chdf_p2 String = "doing"
--- _chdf_p3 String = ""
+-- _chdf_p1 Bool = "false"
+-- _chdf_p2 UInt64 = "0"
+-- _chdf_p3 String = "closed"
+-- _chdf_p4 String = "dropped"
+-- _chdf_p5 String = "done"
+-- _chdf_p6 String = "doing"
+-- _chdf_p7 String = "blocked"
+-- _chdf_p8 String = "ready"
+-- _chdf_p9 String = ""
 -- on the fixture:
 --   issue	title	milestone	status
 --   19	E4: Wire formats	M0	ready

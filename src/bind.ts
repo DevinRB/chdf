@@ -199,6 +199,110 @@ function placesWindows(root: PlanNode): void {
   }
 }
 
+/**
+ * Collects every distinct missing lowering (`Compiling ...`) in `root`, in the order the plan holds them:
+ * upstream plan stages first (source / left then right / inputs), then the stage itself, then its expressions
+ * left-to-right (#153). Iterative for L13 stack safety; internal helper (not re-exported from `src/index.ts`).
+ */
+export function missingLowerings(input: PlanNode | { readonly root: PlanNode }): string[] {
+  const root: PlanNode = "root" in input ? input.root : input;
+  const found: string[] = [];
+  const added = new Set<string>();
+  const record = (reason: string): void => {
+    if (!added.has(reason)) {
+      added.add(reason);
+      found.push(reason);
+    }
+  };
+  const checkExpr = (exprRoot: unknown, initialWhere: string): void => {
+    const todo: (readonly [unknown, string])[] = [[exprRoot, initialWhere]];
+    const seen = new WeakMap<object, string>();
+    while (todo.length) {
+      const [value, where] = todo.pop()!;
+      if (value === null || typeof value !== "object") continue;
+      if (Array.isArray(value)) {
+        for (let i = value.length - 1; i >= 0; i--) todo.push([value[i], where]);
+        continue;
+      }
+      const node = value as { kind?: string; name?: string; op?: string; kernel?: string; body?: Node; scope?: { kind: string; support?: string }; where?: unknown; distinct?: boolean; options?: { orderBy?: readonly SortKey[] } };
+      if (node.kind !== "agg") {
+        if (seen.get(value) === where) continue;
+        seen.set(value, where);
+      }
+      if (node.kind === "window") {
+        if (where !== "a projection") record(`Compiling a window in ${where}`);
+        const made = leavesOf(node.body!);
+        if (node.scope?.support === "joint" && made.length > 1 && made.some((leaf) => leaf.kind === "aggCall")) {
+          record("Compiling a server aggregate alongside another reduction in the same window");
+        }
+      }
+      if (node.kind === "shift" && where !== "a projection") record(`Compiling a shift in ${where}`);
+      let waits: string | undefined;
+      if (node.kind === "builtin") waits = BUILT.test(node.name!) ? undefined : written(node.name!);
+      else if (node.kind === "window") waits = undefined;
+      else if (node.kind !== undefined && !LOWERED.test(node.kind)) waits = written(node.scope?.kind ?? node.kind);
+      else if (node.op && Object.hasOwn(WRITTEN, node.op)) waits = written(node.op);
+      else if (node.kind === "agg" && !RANKED.test(node.kernel!)) {
+        try {
+          waits = reduction(node);
+        } catch {
+          waits = undefined;
+        }
+      }
+      if (waits) record(`Compiling ${waits}`);
+      if (node.kind === "relativeTime" || node.kind === "lit" || node.kind === "param" || node.kind === "col" || node.kind === "var") continue;
+      const nextWhere = node.kind === "window" || node.kind === "shift" || node.kind === "agg" ? "a reduction over a window" : where;
+      const children: readonly unknown[] =
+        node.kind === "builtin" ? (value as Extract<Node, { kind: "builtin" }>).args
+        : node.kind === "shift" || node.kind === "window" || node.kind === "agg" ? expressionsOf(value as Node)
+        : Object.values(value);
+      const childWhere = node.kind === "agg" && where !== "a projection" ? where : nextWhere;
+      for (let i = children.length - 1; i >= 0; i--) todo.push([children[i], childWhere]);
+    }
+  };
+
+  // Iterative post-order over plan stages: upstream sources first, then this stage and its expressions left-to-right.
+  const stack: { node: PlanNode; visited: boolean }[] = [{ node: root, visited: false }];
+  const seenPlans = new WeakSet<object>();
+  while (stack.length) {
+    const frame = stack.pop()!;
+    const node = frame.node as PlanNode & { source?: PlanNode; left?: PlanNode; right?: PlanNode; inputs?: readonly PlanNode[]; kind: string };
+    if (!frame.visited) {
+      if (seenPlans.has(node)) continue;
+      seenPlans.add(node);
+      stack.push({ node, visited: true });
+      const upstream: PlanNode[] = [];
+      if (node.source && typeof node.source === "object" && "kind" in node.source) upstream.push(node.source);
+      if (node.left && typeof node.left === "object" && "kind" in node.left) upstream.push(node.left);
+      if (node.right && typeof node.right === "object" && "kind" in node.right) upstream.push(node.right);
+      if (Array.isArray(node.inputs)) {
+        for (const inp of node.inputs) if (inp && typeof inp === "object" && "kind" in inp) upstream.push(inp);
+      }
+      for (let i = upstream.length - 1; i >= 0; i--) stack.push({ node: upstream[i]!, visited: false });
+      continue;
+    }
+    if (!LOWERED.test(node.kind)) record(`Compiling ${written(node.kind)}`);
+    const where = PLAN_KINDS[node.kind] ?? "a plan";
+    if (node.kind === "scan" || node.kind === "inline" || node.kind === "drop" || node.kind === "rename" || node.kind === "distinct" || node.kind === "limit" || node.kind === "limitBy" || node.kind === "annotate" || node.kind === "expect") continue;
+    if (node.kind === "aggregate") {
+      const a = node as Extract<PlanNode, { kind: "aggregate" }>;
+      checkExpr(a.keys, where);
+      if (a.bucket) checkExpr(a.bucket.on, where);
+      checkExpr(a.measures, where);
+    } else if (node.kind === "asofJoin") {
+      const a = node as Extract<PlanNode, { kind: "asofJoin" }>;
+      if (a.tieBreak !== "unique") checkExpr(a.tieBreak, where);
+      if (a.validate) checkExpr(a.validate.valid, where);
+    } else {
+      for (const [key, part] of Object.entries(node)) {
+        if (key === "kind" || key === "source" || key === "left" || key === "right" || key === "inputs") continue;
+        checkExpr(part, where);
+      }
+    }
+  }
+  return found;
+}
+
 /** The reductions a composite is made of. */
 function leavesOf(node: Node, found: Node[] = []): Node[] {
   const todo: unknown[] = [node];

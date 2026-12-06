@@ -3,13 +3,15 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
 --     .assign(place: rank(orderBy: [duration_s.desc()]).window({ by: [workflow], kind: 'over', support: 'joint' }))
 --     .filter(place.le(3:UInt64))
 --     .select(workflow: workflow, place: place, id: id, duration_s: duration_s)
 --     .sortBy(workflow.asc(), place.asc(), id.asc())
--- plan 58966483c94354f1720dce105dc71930
-SELECT _chdf_1.`_chdf_a1` AS `workflow`, _chdf_1.`_chdf_a3` AS `place`, _chdf_1.`_chdf_a0` AS `id`, _chdf_1.`_chdf_a2` AS `duration_s` FROM (SELECT _chdf_0.`id` AS `_chdf_a0`, _chdf_0.`workflow` AS `_chdf_a1`, _chdf_0.`duration_s` AS `_chdf_a2`, rank() OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`duration_s` DESC NULLS LAST) AS `_chdf_a3` FROM `chdf`.`runs` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`_chdf_a3` <= {_chdf_p0:UInt64}) ORDER BY _chdf_1.`_chdf_a1` ASC NULLS LAST, _chdf_1.`_chdf_a3` ASC NULLS LAST, _chdf_1.`_chdf_a0` ASC NULLS LAST
--- _chdf_p0 UInt64 = "3"
+-- plan 0131491b1fea595a84a62436fe1bc92c
+SELECT _chdf_1.`_chdf_a1` AS `workflow`, _chdf_1.`_chdf_a3` AS `place`, _chdf_1.`_chdf_a0` AS `id`, _chdf_1.`_chdf_a2` AS `duration_s` FROM (SELECT _chdf_0.`id` AS `_chdf_a0`, _chdf_0.`workflow` AS `_chdf_a1`, _chdf_0.`duration_s` AS `_chdf_a2`, rank() OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`duration_s` DESC NULLS LAST) AS `_chdf_a3` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String})) AS _chdf_1 WHERE (_chdf_1.`_chdf_a3` <= {_chdf_p1:UInt64}) ORDER BY _chdf_1.`_chdf_a1` ASC NULLS LAST, _chdf_1.`_chdf_a3` ASC NULLS LAST, _chdf_1.`_chdf_a0` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 UInt64 = "3"
 -- on the fixture:
 --   workflow	place	id	duration_s
 --   ci	1	103	70

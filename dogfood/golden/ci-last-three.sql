@@ -3,11 +3,13 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
 --     .assign(last3_s: duration_s.mean().window({ by: [workflow], frame: { kind: 'rows', n: 3, orderBy: [created_at.asc(), id.asc()] }, kind: 'roll', minPeriods: 3, support: 'joint' }))
 --     .select(workflow: workflow, created_at: created_at, id: id, duration_s: duration_s, last3_s: last3_s)
 --     .sortBy(workflow.asc(), created_at.asc(), id.asc())
--- plan 65f6bdc8e08633b58b790f3b2e5fc09c
-SELECT _chdf_1.`_chdf_a0` AS `workflow`, _chdf_1.`_chdf_a1` AS `created_at`, _chdf_1.`_chdf_a2` AS `id`, _chdf_1.`_chdf_a3` AS `duration_s`, _chdf_1.`_chdf_a4` AS `last3_s` FROM (SELECT _chdf_0.`workflow` AS `_chdf_a0`, _chdf_0.`created_at` AS `_chdf_a1`, _chdf_0.`id` AS `_chdf_a2`, _chdf_0.`duration_s` AS `_chdf_a3`, if(count() OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) >= 3, avgOrNull(toUInt128(_chdf_0.`duration_s`)) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), NULL) AS `_chdf_a4` FROM `chdf`.`runs` AS _chdf_0) AS _chdf_1 ORDER BY _chdf_1.`_chdf_a0` ASC NULLS LAST, _chdf_1.`_chdf_a1` ASC NULLS LAST, _chdf_1.`_chdf_a2` ASC NULLS LAST
+-- plan a4be14d4d7e5463c60d3b6efdb49025e
+SELECT _chdf_1.`_chdf_a0` AS `workflow`, _chdf_1.`_chdf_a1` AS `created_at`, _chdf_1.`_chdf_a2` AS `id`, _chdf_1.`_chdf_a3` AS `duration_s`, _chdf_1.`_chdf_a4` AS `last3_s` FROM (SELECT _chdf_0.`workflow` AS `_chdf_a0`, _chdf_0.`created_at` AS `_chdf_a1`, _chdf_0.`id` AS `_chdf_a2`, _chdf_0.`duration_s` AS `_chdf_a3`, if(count() OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) >= 3, avgOrNull(toUInt128(_chdf_0.`duration_s`)) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), NULL) AS `_chdf_a4` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String})) AS _chdf_1 ORDER BY _chdf_1.`_chdf_a0` ASC NULLS LAST, _chdf_1.`_chdf_a1` ASC NULLS LAST, _chdf_1.`_chdf_a2` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
 -- on the fixture:
 --   workflow	created_at	id	duration_s	last3_s
 --   ci	2026-11-21 09:00:00	101	48	\N

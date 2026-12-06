@@ -3,11 +3,13 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
 --     .assign(mean_s: duration_s.mean().window({ by: [workflow], kind: 'over', support: 'joint' }))
 --     .filter(duration_s.gt(mean_s.mul(2:Float64)))
 --     .select(workflow: workflow, created_at: created_at, duration_s: duration_s)
--- plan 9abcf9c7484b08b1bbeb3bf4072b4bda
-SELECT _chdf_1.`_chdf_a0` AS `workflow`, _chdf_1.`_chdf_a1` AS `created_at`, _chdf_1.`_chdf_a2` AS `duration_s` FROM (SELECT _chdf_0.`workflow` AS `_chdf_a0`, _chdf_0.`created_at` AS `_chdf_a1`, _chdf_0.`duration_s` AS `_chdf_a2`, avgOrNull(toUInt128(_chdf_0.`duration_s`)) OVER (PARTITION BY _chdf_0.`workflow`) AS `_chdf_a3` FROM `chdf`.`runs` AS _chdf_0) AS _chdf_1 WHERE (_chdf_1.`_chdf_a2` > (_chdf_1.`_chdf_a3` * {_chdf_p0:Float64}))
--- _chdf_p0 Float64 = "2"
+-- plan d17d1e512bd252ddfbfba42991c4c3ad
+SELECT _chdf_1.`_chdf_a0` AS `workflow`, _chdf_1.`_chdf_a1` AS `created_at`, _chdf_1.`_chdf_a2` AS `duration_s` FROM (SELECT _chdf_0.`workflow` AS `_chdf_a0`, _chdf_0.`created_at` AS `_chdf_a1`, _chdf_0.`duration_s` AS `_chdf_a2`, avgOrNull(toUInt128(_chdf_0.`duration_s`)) OVER (PARTITION BY _chdf_0.`workflow`) AS `_chdf_a3` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String})) AS _chdf_1 WHERE (_chdf_1.`_chdf_a2` > (_chdf_1.`_chdf_a3` * {_chdf_p1:Float64}))
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 Float64 = "2"
 -- on the fixture:
 --   (no rows)

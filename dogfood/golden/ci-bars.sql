@@ -3,11 +3,13 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
 --     .resample(every: 1d, fill: { policy: 'none' }, label: 'left', on: created_at).groupBy(workflow: workflow).agg(open: duration_s.first(orderBy: [created_at.asc(), id.asc()]), high: duration_s.max(), low: duration_s.min(), close: duration_s.last(orderBy: [created_at.asc(), id.asc()]), count: count())
 --     .sortBy(workflow.asc(), created_at.asc())
--- plan 6f2ffa3b6780287f68efc783e9109240
-SELECT toDateTime(toDate32(_chdf_0.`created_at`, {_chdf_p0:String}), {_chdf_p0:String}) AS `created_at`, _chdf_0.`workflow` AS `workflow`, argMinOrNull(_chdf_0.`duration_s`, tuple(_chdf_0.`created_at`, _chdf_0.`id`)) AS `open`, maxOrNull(_chdf_0.`duration_s`) AS `high`, minOrNull(_chdf_0.`duration_s`) AS `low`, argMaxOrNull(_chdf_0.`duration_s`, tuple(_chdf_0.`created_at`, _chdf_0.`id`)) AS `close`, count() AS `count` FROM `chdf`.`runs` AS _chdf_0 GROUP BY toDateTime(toDate32(_chdf_0.`created_at`, {_chdf_p0:String}), {_chdf_p0:String}), _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST, toDateTime(toDate32(_chdf_0.`created_at`, {_chdf_p0:String}), {_chdf_p0:String}) ASC NULLS LAST
--- _chdf_p0 String = "UTC"
+-- plan d03addd7758f0d0f04feeb2144780dc6
+SELECT toDateTime(toDate32(_chdf_0.`created_at`, {_chdf_p1:String}), {_chdf_p1:String}) AS `created_at`, _chdf_0.`workflow` AS `workflow`, argMinOrNull(_chdf_0.`duration_s`, tuple(_chdf_0.`created_at`, _chdf_0.`id`)) AS `open`, maxOrNull(_chdf_0.`duration_s`) AS `high`, minOrNull(_chdf_0.`duration_s`) AS `low`, argMaxOrNull(_chdf_0.`duration_s`, tuple(_chdf_0.`created_at`, _chdf_0.`id`)) AS `close`, count() AS `count` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY toDateTime(toDate32(_chdf_0.`created_at`, {_chdf_p1:String}), {_chdf_p1:String}), _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST, toDateTime(toDate32(_chdf_0.`created_at`, {_chdf_p1:String}), {_chdf_p1:String}) ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 String = "UTC"
 -- on the fixture:
 --   created_at	workflow	open	high	low	close	count
 --   2026-11-21 00:00:00	ci	48	52	48	52	2

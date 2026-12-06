@@ -21,7 +21,7 @@ import { BINARY, BUILTINS, KERNELS, NOW, UNARY, closed } from "../src/expr.ts";
 import { TABLES } from "../src/load.ts";
 import { compile } from "../src/bind.ts";
 import { sourceKey, type Col } from "../src/sql.ts";
-import { coverage } from "../dogfood/coverage.ts";
+import { coverage, isBuilt } from "../dogfood/coverage.ts";
 import { model, other, probe, snapshot, uses } from "../dogfood/uses.ts";
 import { surface, takes as takesOf } from "../tools/surface.ts";
 import { checkL1, checkL2, checkL10, controls, frames, more, odd } from "./builders.ts";
@@ -599,7 +599,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
   ]);
   const bareName = (name: string): string => name.replace(/ \([^)]+\)$/, "");
   const contracts = takesOf();
-  const walked = coverage().members.filter((m) => m.status === "built" && !apart.has(m.name) && contracts.has(bareName(m.name)));
+  const walked = coverage().members.filter((m) => isBuilt(m.status) && !apart.has(m.name) && contracts.has(bareName(m.name)));
   assert.ok(walked.length > 140, `built callable member count: ${walked.length}`);
   assert.deepEqual(walked.filter((m) => !(bareName(m.name) in calls)).map((m) => bareName(m.name)), [], "every built member has a sample call");
   assert.deepEqual(Object.keys(calls).filter((name) => !walked.some((m) => bareName(m.name) === name)), [], "every sample call belongs to a built member");

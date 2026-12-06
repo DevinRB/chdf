@@ -7,14 +7,15 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
-import { canonicalize, connect, loadPlan, planHash } from "../src/index.ts";
-import { coverage, line, waiting, type Member } from "../dogfood/coverage.ts";
-import { blockersOf, ciOf, closes, GitHubError, needs, shape, withBlockers, workflowOf } from "../dogfood/export.ts";
+import { build, canonicalize, connect, loadPlan, planHash, t, tableRef } from "../src/index.ts";
+import { missingLowerings } from "../src/bind.ts";
+import { coverage, isBuilt, line, probeUse, waiting, type Member } from "../dogfood/coverage.ts";
+import { blockersOf, closes, GitHubError, needs, shape, withBlockers, workflowOf } from "../dogfood/export.ts";
 import { fixture, NOW } from "../dogfood/fixture.ts";
 import { model } from "../dogfood/model.ts";
-import { questions } from "../dogfood/queries.ts";
-import { ask, golden, load, render, type Answer } from "../dogfood/report.ts";
-import { DATABASE, annotations, semantics, spec } from "../dogfood/tables.ts";
+import { issuesWithPull, issuesWithStatus, pullsWithCi, questions } from "../dogfood/queries.ts";
+import { allMissingLowerings, ask, golden, load, render, waitsSummary, type Answer } from "../dogfood/report.ts";
+import { DATABASE, annotations, semantics, spec, type TableName } from "../dogfood/tables.ts";
 import { COMMITTED, asCommitted, committed, dogfoodTypes, pull } from "../tools/pull.ts";
 
 const dir = new URL("../dogfood/golden/", import.meta.url).pathname;
@@ -113,31 +114,102 @@ test("every golden file belongs to a question", () => {
   assert.equal(new Set(questions.map((q) => q.id)).size, questions.length, "question ids are unique");
 });
 
-test("built surface: every contract member exists at runtime and matches golden/surface.txt", () => {
+test("built surface: every contract member exists at runtime and matches golden/surface.txt (#150)", () => {
   const found = coverage();
   assert.deepEqual(found.missing, [], "contract members missing at runtime; implement them or add an E-CAPABILITY stub");
+  assert.ok(found.compiles >= 165, `expected >= 165 compiling plan-building members, got ${found.compiles}`);
   // One line per contract member; unbuilt members must map to their owning package issue.
   pinned("surface.txt", `${found.members.map(line).join("\n")}\n`);
-  for (const member of found.members) assert.equal(member.waits === undefined, member.status === "built", member.name);
+  for (const member of found.members) assert.equal(member.waits === undefined, isBuilt(member.status), member.name);
+});
+
+test("surface probe distinguishes compiles from builder-only built (#150)", () => {
+  const sample = tableRef("probe", "dec", { d: t.Decimal(10, 2) });
+  // A plan whose sql() succeeds reports "compiles".
+  assert.equal(probeUse(() => sample.select("d"), "sample.select"), "compiles");
+  // A plan whose builder round-trips through canonical IR but whose sql() throws E-CAPABILITY reports "built".
+  assert.equal(probeUse(() => sample.select((r) => ({ q: r.d.floordiv(2) })), "sample.decFloordiv"), "built");
+  // waiting() treats both "compiles" and "built" as implemented (no WAITS entry required).
+  const mixed: Member[] = [
+    { group: "Frame verbs", name: "Frame.filter", status: "compiles" },
+    { group: "Expressions", name: "NumericOps.floordiv", status: "built" },
+    { group: "Frame verbs", name: "Frame.roles", status: "specified" },
+  ];
+  const resolved = waiting(mixed, [[29, "A7", ["Frame.roles"]]]);
+  assert.deepEqual(resolved.map((m) => m.waits), [undefined, undefined, { issue: 29, package: "A7" }]);
+  assert.equal(line(mixed[0]!), "compiles  Frame.filter");
+  assert.equal(line(mixed[1]!), "built     NumericOps.floordiv");
+});
+
+test("ladder reports every missing lowering in plan order and counts holdbacks in status report (#153)", async () => {
+  // 1. Structural AST multi-lowering in plan order (upstream stage first, then left-to-right expressions).
+  const base = tableRef("probe", "t", { a: t.Int32, b: t.Int32 });
+  const multiPlan = {
+    kind: "project",
+    mode: "select",
+    source: {
+      kind: "filter",
+      source: build.planOf(base),
+      predicates: [{ kind: "builtin", name: "future.pred", args: [{ kind: "col", name: "a" }] }],
+    },
+    exprs: [
+      ["first", { kind: "builtin", name: "future.firstOp", args: [{ kind: "col", name: "a" }] }],
+      ["second", { kind: "builtin", name: "future.secondOp", args: [{ kind: "col", name: "b" }] }],
+      // Duplicate of firstOp should be deduplicated while preserving first-seen order.
+      ["again", { kind: "builtin", name: "future.firstOp", args: [{ kind: "col", name: "b" }] }],
+    ],
+  };
+  assert.deepEqual(missingLowerings(multiPlan as never), [
+    "Compiling future.pred()",
+    "Compiling future.firstOp()",
+    "Compiling future.secondOp()",
+  ]);
+
+  // 2. End-to-end ask() + golden() + allMissingLowerings() on a real frame hitting two Pass 1 E-CAPABILITY refusals in column order.
+  const dec = tableRef("probe", "dec", { x: t.Decimal(10, 2) });
+  const twoRefusals = () => dec.select((r) => ({ q: r.x.floordiv(2), m: r.x.mod(2) }));
+  assert.deepEqual(allMissingLowerings(twoRefusals(), NOW, "Compiling floordiv() of a Decimal"), [
+    "Compiling floordiv() of a Decimal",
+    "Compiling mod() of a Decimal",
+  ]);
+  const ans1 = await ask({ id: "synthetic-1", asks: "Synthetic multi-blocker question?", frame: twoRefusals }, engine, NOW);
+  assert.equal(ans1.rung, 1);
+  assert.deepEqual(ans1.waitsAll, ["Compiling floordiv() of a Decimal", "Compiling mod() of a Decimal"]);
+  assert.equal(ans1.waits, "Compiling floordiv() of a Decimal; Compiling mod() of a Decimal");
+  assert.match(golden(ans1), /^-- rung 1, written\. Waits for: Compiling floordiv\(\) of a Decimal; Compiling mod\(\) of a Decimal$/m);
+
+  // 3. waitsSummary() and render() count how many waiting questions each missing lowering holds back, sorted descending.
+  const ans2 = await ask({ id: "synthetic-2", asks: "Second question blocked on mod?", frame: () => dec.select((r) => ({ m: r.x.mod(3) })) }, engine, NOW);
+  const held = waitsSummary([...answers, ans1, ans2]);
+  assert.deepEqual(held, [
+    { lowering: "Compiling mod() of a Decimal", count: 2 },
+    { lowering: "Compiling floordiv() of a Decimal", count: 1 },
+  ]);
+  const md = render([...answers, ans1, ans2], coverage(), "Fixture.");
+  assert.match(
+    md,
+    /### Missing lowerings holding questions back\n\n\| lowering \| questions \|\n\| --- \| --- \|\n\| `Compiling mod\(\) of a Decimal` \| 2 \|\n\| `Compiling floordiv\(\) of a Decimal` \| 1 \|/,
+  );
 });
 
 test("report renders tables, catalog info, and law coverage from query answers", () => {
   const text = render(answers, coverage(), "Fixture.");
   assert.match(text, /\| milestone \| done \| doing \| ready \| blocked \| dropped \| total \|\n[^\n]*\n\| M0 \| 3 \| 2 \| 4 \| 0 \| 1 \| 10 \|/);
   assert.match(text, /questions answer/);
+  assert.match(text, /\| area \| compiles \| built \| specified \|/);
   // Offline `info()` output from the catalog snapshot: closed/declared domains, roles, and comments (§4.4).
   assert.match(text, /## The data\n\n[^\n]*\n\n### issues\n\n\| column \| type \| roles \| domain \| comment \|\n[^\n]*\n\| number \| UInt32 \| entityKey \|  \|  \|/);
   assert.match(text, /\| kind \| LowCardinality\(String\) \| dimension \| declared: package, experiment, decision, friction, bug \| From the kind:\* label\. \|/);
   assert.match(text, /### runs\n\n[^\n]*\n[^\n]*\n\| id \| UInt64 \| tieBreakSeq \|/);
   assert.match(text, /### LAWS\.md coverage by due milestone\n\n\| due \| checked \| rows \|\n[^\n]*\n\| M1A \| 3 \| 5 \|\n\| M1C \| 0 \| 1 \|\n\| M2 \| 0 \| 1 \|\n\| Total \| 3 \| 7 \|/);
   const closingFrame = questions.find((q) => q.id === "closing")!.frame();
-  assert.deepEqual(closingFrame.advise(), [], "closing join has zero A-FANOUT advisories via uniqueKeys (#195)");
+  assert.deepEqual(closingFrame.advise().filter((a) => a.code === "A-FANOUT"), [], "closing join has zero A-FANOUT advisories via uniqueKeys (#195)");
   assert.ok(closingFrame.ledger().entries.some((e) => e.source === "uniqueKeys"), "closing ledger records uniqueKeys assumption");
 });
 
 test("WAITS mapping stays in sync with built members in both directions", () => {
   const members: Member[] = [
-    { group: "Frame verbs", name: "Frame.filter", status: "built" },
+    { group: "Frame verbs", name: "Frame.filter", status: "compiles" },
     { group: "Frame verbs", name: "Frame.roles", status: "specified" },
     { group: "Results", name: "Table.rows", status: "specified" },
     { group: "Results", name: "Table.col", status: "specified" },
@@ -165,8 +237,15 @@ test("export: unbuilt members include their owning package and tracking issue st
   assert.match(text, /### Unbuilt contract members by package\n\n\| package \| issue \| issue_state \| members \|\n[^\n]*\n\| B3 \| #2 \| closed \| 1 \|\n\| A6 \| #8 \| open \| 2 \|\n\| E4 \| #19 \| open \| 1 \|\n\| M5 \| #99 \| unknown \| 1 \|/);
 });
 
-test("export: issue status is derived from state, doing label, and open blockers", () => {
-  const status = Object.fromEntries((fixture.issues as { number: number; status: string; blocked_by: number }[]).map((i) => [i.number, i.status]));
+test("joins (#80): issue status and blocked_by are derived via issues.leftJoin(needs), not precomputed on export", async () => {
+  const rawIssue = (fixture.issues as Record<string, unknown>[])[0] ?? {};
+  for (const col of ["status", "blocked_by", "pull", "active_at"]) assert.equal(col in rawIssue, false, `issues export must not precompute ${col}`);
+  assert.equal("ci" in ((fixture.pulls as Record<string, unknown>[])[0] ?? {}), false, "pulls export must not precompute ci");
+
+  const res = await ask({ id: "status-check", asks: "status", frame: () => issuesWithStatus().select("number", "status", "blocked_by").sortBy("number") }, engine, NOW);
+  assert.equal(res.rung, 4);
+  const status = Object.fromEntries((res.rows ?? []).map((i) => [Number(i["number"]), i["status"]]));
+  const blockedBy = Object.fromEntries((res.rows ?? []).map((i) => [Number(i["number"]), Number(i["blocked_by"])]));
   assert.equal(status[1], "done");
   assert.equal(status[3], "doing", "doing label overrides ready");
   assert.equal(status[4], "ready", "only blocker is closed");
@@ -175,7 +254,6 @@ test("export: issue status is derived from state, doing label, and open blockers
   assert.equal(status[19], "ready", "dropped blockers do not block");
   assert.equal(status[20], "done");
   assert.equal(status[21], "blocked", "GitHub blocked-by relation counts as a blocker");
-  const blockedBy = Object.fromEntries((fixture.issues as { number: number; blocked_by: number }[]).map((i) => [i.number, i.blocked_by]));
   assert.equal(blockedBy[21], 1, "one of two linked blockers is open");
   assert.equal(blockedBy[7], 2, "duplicate body and relation blockers count once");
   assert.equal(status[12], undefined, "pull requests are excluded from issues");
@@ -212,7 +290,7 @@ test("question doing: shows assignee, linked PR, and staleness relative to the p
   assert.deepEqual(earlier.rows?.map((r) => r["stale"]), ["false", "false"], "two days after last activity nothing is stale");
   // Relative time stays parameterized in SQL using the passed timestamp (§11.3, #79).
   assert.match(earlier.sql ?? "", /< \{_chdf_ago0:DateTime64\(9, 'UTC'\)\}/);
-  assert.deepEqual(earlier.params?.at(-1), { name: "_chdf_ago0", type: "DateTime64(9, 'UTC')", value: "1795176000000000000" });
+  assert.deepEqual(earlier.params?.find((p) => p.name === "_chdf_ago0"), { name: "_chdf_ago0", type: "DateTime64(9, 'UTC')", value: "1795176000000000000" });
 });
 
 test("question open-pulls: lists open PRs with linked issue, age, and CI status", () => {
@@ -267,21 +345,92 @@ test("export: closes() parses GitHub closing keywords from PR bodies", () => {
   assert.deepEqual(closes(null), []);
 });
 
-test("export: ciOf() aggregates the latest run per workflow on the head commit", () => {
-  const run = (id: number, name: string, conclusion: string | null, created_at: string, head_sha = "abc") => ({ id, name, event: "pull_request", conclusion, status: conclusion ? "completed" : "in_progress", created_at, updated_at: created_at, head_sha });
-  assert.equal(ciOf("abc", []), "none");
-  assert.equal(ciOf(undefined, [run(1, "ci", "success", "2026-11-24T10:00:00Z")]), "none");
-  assert.equal(ciOf("abc", [run(1, "ci", "success", "2026-11-24T10:00:00Z", "other")]), "none", "runs on other commits are ignored");
-  assert.equal(ciOf("abc", [run(1, "ci", "success", "2026-11-24T10:00:00Z")]), "passing");
-  assert.equal(ciOf("abc", [run(1, "ci", "failure", "2026-11-24T10:00:00Z"), run(2, "ci", "success", "2026-11-24T11:00:00Z")]), "passing", "newer run of same workflow supersedes earlier run");
-  assert.equal(ciOf("abc", [run(1, "ci", "success", "2026-11-24T10:00:00Z"), run(2, "ci", null, "2026-11-24T11:00:00Z")]), "pending");
-  assert.equal(ciOf("abc", [run(1, "ci", "success", "2026-11-24T10:00:00Z"), run(2, "lint", "failure", "2026-11-24T09:00:00Z"), run(3, "docs", null, "2026-11-24T11:00:00Z")]), "failing", "any failed workflow yields failing");
-  assert.equal(ciOf("abc", [run(1, "ci", "timed_out", "2026-11-24T10:00:00Z")]), "failing");
-  assert.equal(ciOf("abc", [run(1, "ci", "cancelled", "2026-11-24T10:00:00Z"), run(2, "lint", "skipped", "2026-11-24T10:00:00Z")]), "none");
+async function withRows<T>(rows: Partial<Record<TableName, object[]>>, fn: () => Promise<T>): Promise<T> {
+  const reload = (data: Partial<Record<TableName, object[]>>): void => {
+    for (const table of ["issues", "needs", "pulls", "runs", "run_daily"] as const) {
+      engine.exec(`TRUNCATE TABLE ${DATABASE}.\`${table}\``);
+      engine.load(`${DATABASE}.\`${table}\``, data[table] ?? []);
+    }
+  };
+  reload(rows);
+  try {
+    return await fn();
+  } finally {
+    reload(fixture);
+  }
+}
+
+test("joins (#80): pullsWithCi() aggregates the latest run per workflow on the head commit on ClickHouse", async () => {
+  const run = (id: number, name: string, conclusion: string | null, created_at: string, head_sha: string) => ({
+    id,
+    name,
+    event: "pull_request",
+    conclusion,
+    status: conclusion ? "completed" : "in_progress",
+    created_at,
+    updated_at: created_at,
+    head_sha,
+  });
+  const pr = (number: number, sha?: string) => ({
+    number,
+    title: `pr ${number}`,
+    state: "open",
+    body: "",
+    created_at: "2026-11-24T08:00:00Z",
+    updated_at: "2026-11-24T08:00:00Z",
+    merged_at: null,
+    closed_at: null,
+    head: sha ? { sha } : null,
+  });
+  const shaped = shape(
+    {
+      issues: [],
+      pulls: [
+        pr(1, "empty"),
+        pr(2, undefined),
+        pr(3, "other-only"),
+        pr(4, "passing"),
+        pr(5, "supersede"),
+        pr(6, "pending"),
+        pr(7, "failing"),
+        pr(8, "timed-out"),
+        pr(9, "cancelled-skipped"),
+      ],
+      runs: [
+        run(1, "ci", "success", "2026-11-24T10:00:00Z", "unrelated"),
+        run(2, "ci", "success", "2026-11-24T10:00:00Z", "passing"),
+        run(3, "ci", "failure", "2026-11-24T10:00:00Z", "supersede"),
+        run(4, "ci", "success", "2026-11-24T11:00:00Z", "supersede"),
+        run(5, "ci", "success", "2026-11-24T10:00:00Z", "pending"),
+        run(6, "ci", null, "2026-11-24T11:00:00Z", "pending"),
+        run(7, "ci", "success", "2026-11-24T10:00:00Z", "failing"),
+        run(8, "lint", "failure", "2026-11-24T09:00:00Z", "failing"),
+        run(9, "docs", null, "2026-11-24T11:00:00Z", "failing"),
+        run(10, "ci", "timed_out", "2026-11-24T10:00:00Z", "timed-out"),
+        run(11, "ci", "cancelled", "2026-11-24T10:00:00Z", "cancelled-skipped"),
+        run(12, "lint", "skipped", "2026-11-24T10:00:00Z", "cancelled-skipped"),
+      ],
+    },
+    0,
+  );
+  await withRows(shaped, async () => {
+    const res = await ask({ id: "ci-cases", asks: "ci", frame: () => pullsWithCi().select("number", "ci").sortBy("number") }, engine, NOW);
+    assert.equal(res.rung, 4);
+    const byNum = Object.fromEntries((res.rows ?? []).map((r) => [Number(r["number"]), r["ci"]]));
+    assert.equal(byNum[1], "none", "no runs on commit");
+    assert.equal(byNum[2], "none", "missing head_sha");
+    assert.equal(byNum[3], "none", "runs on other commits are ignored");
+    assert.equal(byNum[4], "passing");
+    assert.equal(byNum[5], "passing", "newer run of same workflow supersedes earlier run");
+    assert.equal(byNum[6], "pending");
+    assert.equal(byNum[7], "failing", "any failed workflow yields failing");
+    assert.equal(byNum[8], "failing", "timed_out maps to failing");
+    assert.equal(byNum[9], "none", "cancelled and skipped say nothing");
+  });
 });
 
 // Minimal payloads matching GitHub REST schemas for issues, PRs, workflow runs, and blocked_by dependencies.
-test("export: shape() extracts assignees, closing PRs, and last activity from GitHub REST fields", () => {
+test("joins (#80): shape() + issuesWithPull() + pullsWithCi() resolve assignees, closing PRs, last activity, and CI", async () => {
   const repository_url = "https://api.github.com/repos/o/r";
   const issue = (number: number, more: object = {}) => ({ number, title: `issue ${number}`, state: "open", state_reason: null, body: null, repository_url, created_at: "2026-11-20T12:00:00Z", updated_at: "2026-11-21T12:00:00Z", closed_at: null, labels: [{ id: 1, name: "doing" }], assignee: null, assignees: [], milestone: null, ...more });
   const pull = (number: number, body: string, more: object = {}) => ({ number, title: `pull ${number}`, state: "open", body, created_at: "2026-11-22T12:00:00Z", updated_at: "2026-11-24T12:00:00Z", merged_at: null, closed_at: null, head: { sha: `sha${number}`, ref: "b" }, ...more });
@@ -306,20 +455,26 @@ test("export: shape() extracts assignees, closing PRs, and last activity from Gi
     },
     Date.parse("2026-11-25T12:00:00Z") / 1000,
   );
-  const issues = Object.fromEntries((rows.issues as { number: number; assignee: string; pull: number | null; active_at: number; status: string }[]).map((i) => [i.number, i]));
-  const at = (iso: string): number => Date.parse(iso) / 1000;
-  assert.deepEqual([issues[1]!.assignee, issues[2]!.assignee, issues[3]!.assignee], ["ada", "bob", ""]);
-  assert.equal(issues[1]!.pull, 11, "picks newer open PR");
-  assert.equal(issues[1]!.active_at, at("2026-11-25T08:00:00Z"), "open PR updates count as claim activity");
-  assert.equal(issues[2]!.pull, null, "unmerged closed PR does not close an issue");
-  assert.equal(issues[2]!.active_at, at("2026-11-21T12:00:00Z"));
-  assert.equal(issues[4]!.pull, 14, "picks most recently merged PR");
-  assert.deepEqual([issues[4]!.status, issues[5]!.status, issues[6]!.status], ["done", "dropped", "done"], "duplicate maps to dropped; null state_reason maps to done");
-  const pulls = Object.fromEntries((rows.pulls as { number: number; closes: number | null; ci: string; state: string }[]).map((p) => [p.number, p]));
-  assert.deepEqual([pulls[11]!.closes, pulls[11]!.ci, pulls[10]!.ci, pulls[12]!.state], [1, "passing", "none", "closed"]);
+  await withRows(rows, async () => {
+    const issueRes = await ask({ id: "issue-pull", asks: "issues", frame: () => issuesWithPull().select("number", "assignee", "pull", "active_at", "status").sortBy("number") }, engine, NOW);
+    assert.equal(issueRes.rung, 4);
+    const issues = Object.fromEntries((issueRes.rows ?? []).map((i) => [Number(i["number"]), i]));
+    assert.deepEqual([issues[1]!["assignee"], issues[2]!["assignee"], issues[3]!["assignee"]], ["ada", "bob", ""]);
+    assert.equal(issues[1]!["pull"], "11", "picks newer open PR");
+    assert.equal(issues[1]!["active_at"], "2026-11-25 08:00:00", "open PR updates count as claim activity");
+    assert.equal(issues[2]!["pull"], null, "unmerged closed PR does not close an issue");
+    assert.equal(issues[2]!["active_at"], "2026-11-21 12:00:00");
+    assert.equal(issues[4]!["pull"], "14", "picks most recently merged PR");
+    assert.deepEqual([issues[4]!["status"], issues[5]!["status"], issues[6]!["status"]], ["done", "dropped", "done"], "duplicate maps to dropped; null state_reason maps to done");
+
+    const pullRes = await ask({ id: "pull-ci", asks: "pulls", frame: () => pullsWithCi().select("number", "closes", "ci", "state").sortBy("number") }, engine, NOW);
+    assert.equal(pullRes.rung, 4);
+    const pulls = Object.fromEntries((pullRes.rows ?? []).map((p) => [Number(p["number"]), p]));
+    assert.deepEqual([pulls[11]!["closes"], pulls[11]!["ci"], pulls[10]!["ci"], pulls[12]!["state"]], ["1", "passing", "none", "closed"]);
+  });
 });
 
-test("export: GitHub blocked-by relations count as open blockers across repositories", () => {
+test("joins (#80): GitHub blocked-by relations count as open blockers across repositories via issues.leftJoin(needs)", async () => {
   const repository_url = "https://api.github.com/repos/o/r";
   const issue = (number: number, more: object = {}) => ({ number, title: `issue ${number}`, state: "open", body: "", repository_url, created_at: "2026-11-20T12:00:00Z", labels: [], ...more });
   const blocker = (number: number, state: string, url = repository_url) => ({ id: number, number, state, state_reason: state === "open" ? null : "completed", repository_url: url, title: "b" });
@@ -337,11 +492,15 @@ test("export: GitHub blocked-by relations count as open blockers across reposito
     },
     0,
   );
-  const issues = Object.fromEntries((rows.issues as { number: number; status: string; blocked_by: number }[]).map((i) => [i.number, [i.status, i.blocked_by]]));
-  assert.deepEqual(issues[3], ["blocked", 1], "#1 listed twice counts once; dropped #2 does not block");
-  assert.deepEqual(issues[4], ["blocked", 2], "#1 in this repo and #1 in another repo are distinct blockers");
-  assert.deepEqual(issues[5], ["ready", 0], "closed blockers do not block");
-  assert.deepEqual(issues[6], ["doing", 1], "doing label takes precedence");
+  await withRows(rows, async () => {
+    const res = await ask({ id: "blocked-by", asks: "blocked", frame: () => issuesWithStatus().select("number", "status", "blocked_by").sortBy("number") }, engine, NOW);
+    assert.equal(res.rung, 4);
+    const issues = Object.fromEntries((res.rows ?? []).map((i) => [Number(i["number"]), [i["status"], Number(i["blocked_by"])]]));
+    assert.deepEqual(issues[3], ["blocked", 1], "#1 listed twice counts once; dropped #2 does not block");
+    assert.deepEqual(issues[4], ["blocked", 2], "#1 in this repo and #1 in another repo are distinct blockers");
+    assert.deepEqual(issues[5], ["ready", 0], "closed blockers do not block");
+    assert.deepEqual(issues[6], ["doing", 1], "doing label takes precedence");
+  });
 });
 
 test("export: blockersOf() queries only eligible issues and treats 404/410 as empty", async () => {

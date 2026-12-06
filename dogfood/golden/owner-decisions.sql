@@ -3,13 +3,25 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, issues)
+--     .join(scan(chdf, needs).join(scan(chdf, issues).select(blocker_issue: number, blocker_state: state), on: ['blocker_issue'], how: 'left').filter(case([blocker_state.eq('open':Enum8('open' = 1, 'closed' = 2)).isNull(), 'false':Bool], else: blocker_state.eq('open':Enum8('open' = 1, 'closed' = 2))).or(external_open)).groupBy(issue: issue).agg(blocked_by: blocker_key.nunique()).rename(issue: number), on: ['number'], how: 'left')
+--     .assign(blocked_by: case([blocked_by.isNull(), 0:UInt64], else: blocked_by))
+--     .assign(status: case([state.eq('closed':Enum8('open' = 1, 'closed' = 2)).and(dropped), 'dropped':String], [state.eq('closed':Enum8('open' = 1, 'closed' = 2)), 'done':String], [labels.arr.contains('doing':String), 'doing':String], [blocked_by.gt(0:UInt64), 'blocked':String], else: 'ready':String))
 --     .filter(labels.arr.contains('owner':String), labels.arr.contains('kind:decision':String))
 --     .select(number: number, title: title, status: status, label_count: labels.arr.len())
 --     .sortBy(number.asc())
--- plan c4206abe0e979690a7d6fb25488e3d8e
-SELECT _chdf_0.`number` AS `number`, _chdf_0.`title` AS `title`, _chdf_0.`status` AS `status`, length(_chdf_0.`labels`) AS `label_count` FROM `chdf`.`issues` AS _chdf_0 WHERE has(_chdf_0.`labels`, {_chdf_p0:String}) AND has(_chdf_0.`labels`, {_chdf_p1:String}) ORDER BY _chdf_0.`number` ASC NULLS LAST
--- _chdf_p0 String = "owner"
--- _chdf_p1 String = "kind:decision"
+-- plan c0b6643215199118778658a24e8ab901
+SELECT _chdf_6.`_chdf_l0` AS `number`, _chdf_6.`_chdf_l1` AS `title`, multiIf(((_chdf_6.`_chdf_l2` = {_chdf_p3:String}) AND _chdf_6.`_chdf_l3`), {_chdf_p4:String}, (_chdf_6.`_chdf_l2` = {_chdf_p3:String}), {_chdf_p5:String}, has(_chdf_6.`_chdf_l4`, {_chdf_p6:String}), {_chdf_p6:String}, (ifNull(if(_chdf_8.`_chdf_seen` = 1, _chdf_8.`_chdf_r1`, NULL), {_chdf_p2:UInt64}) > {_chdf_p2:UInt64}), {_chdf_p7:String}, {_chdf_p8:String}) AS `status`, length(_chdf_6.`_chdf_l4`) AS `label_count` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`title` AS `_chdf_l1`, _chdf_0.`state` AS `_chdf_l2`, _chdf_0.`dropped` AS `_chdf_l3`, _chdf_0.`labels` AS `_chdf_l4` FROM `chdf`.`issues` AS _chdf_0) AS _chdf_6 ALL LEFT JOIN (SELECT _chdf_7.`_chdf_b0` AS `_chdf_r0`, _chdf_7.`_chdf_b1` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM (SELECT _chdf_3.`_chdf_l0` AS `_chdf_b0`, uniqExact(_chdf_3.`_chdf_l2`) AS `_chdf_b1` FROM (SELECT _chdf_1.`issue` AS `_chdf_l0`, _chdf_1.`blocker_issue` AS `_chdf_l1`, _chdf_1.`blocker_key` AS `_chdf_l2`, _chdf_1.`external_open` AS `_chdf_l3` FROM `chdf`.`needs` AS _chdf_1) AS _chdf_3 ALL LEFT JOIN (SELECT _chdf_2.`number` AS `_chdf_r0`, _chdf_2.`state` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`issues` AS _chdf_2) AS _chdf_4 ON (_chdf_3.`_chdf_l1` = _chdf_4.`_chdf_r0`) WHERE (ifNull((if(_chdf_4.`_chdf_seen` = 1, _chdf_4.`_chdf_r1`, NULL) = {_chdf_p0:String}), {_chdf_p1:Bool}) OR _chdf_3.`_chdf_l3`) GROUP BY _chdf_3.`_chdf_l0`) AS _chdf_7) AS _chdf_8 ON (_chdf_6.`_chdf_l0` = _chdf_8.`_chdf_r0`) WHERE has(_chdf_6.`_chdf_l4`, {_chdf_p9:String}) AND has(_chdf_6.`_chdf_l4`, {_chdf_p10:String}) ORDER BY _chdf_6.`_chdf_l0` ASC NULLS LAST
+-- _chdf_p0 String = "open"
+-- _chdf_p1 Bool = "false"
+-- _chdf_p2 UInt64 = "0"
+-- _chdf_p3 String = "closed"
+-- _chdf_p4 String = "dropped"
+-- _chdf_p5 String = "done"
+-- _chdf_p6 String = "doing"
+-- _chdf_p7 String = "blocked"
+-- _chdf_p8 String = "ready"
+-- _chdf_p9 String = "owner"
+-- _chdf_p10 String = "kind:decision"
 -- on the fixture:
 --   number	title	status	label_count
 --   11	Choose a licence	ready	2
