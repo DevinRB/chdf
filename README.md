@@ -185,6 +185,7 @@ Engine tests, dogfood queries, the type table, and differential tests comparing 
 | `join_use_nulls=1` | not run | pass | pass |
 | `min_count_to_compile_expression=0` | not run | pass | pass |
 | `min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0` | not run | pass | pass |
+| `compatibility=25.5` | not run | pass | pass |
 
 - **Embedded (chdb)**: run on every commit, by `npm run gates`.
 - **26.8 LTS (baseline)**: run on 2026-12-02 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/46775197963).

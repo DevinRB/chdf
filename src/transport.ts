@@ -318,7 +318,7 @@ export function verifyResponsePayload(input: {
   const isBuffered = input.buffered ?? (!input.framed && (input.codec === "row_binary" || input.codec === "json_compact"));
   const hdr = parseSummaryHeader(input.summaryHeader);
   if (hdr) {
-    if (!input.framed && isBuffered && hdr.resultRows !== undefined) expectedRows = hdr.resultRows;
+    if (!input.framed && hdr.resultRows !== undefined && (isBuffered || hdr.resultRows > 0)) expectedRows = hdr.resultRows;
     summary = hdr.summary;
   }
   if (!summary && progress.length) summary = summaryFromProgress(progress[progress.length - 1]!);
@@ -529,8 +529,8 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         // Tier A: Buffered (wait_end_of_query=1 when changeable) — RowBinary fallback & small interactive queries.
         if (buffered) {
           const serverBuffered =
-            !caps ||
             settings["wait_end_of_query"] === "1" ||
+            settings["http_wait_end_of_query"] === "1" ||
             waitSetting?.value === "1";
           const verified = verify(await readBodyWithIdleTimeout(res, idleTimeoutMs, request.queryId, tag, controller, false), false, serverBuffered);
           async function* oneBatch(): AsyncIterable<Uint8Array> { yield verified.payload; }

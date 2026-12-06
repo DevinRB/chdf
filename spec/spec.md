@@ -1180,7 +1180,7 @@ Advisories use `A-` codes and never throw.
 
 Every requirement in this specification is backed by executable test suites.
 
-**Server settings matrix.** Tested on both the baseline LTS (26.8) and the latest ClickHouse release across these settings profiles: `join_use_nulls` (0, 1); `aggregate_functions_null_for_empty` (0, 1); `prefer_column_name_to_alias` (0, 1); `readonly` (0, 1, 2); `enable_nullable_tuple_type` and `sql_compatible_division_for_integers` (0, 1 where supported); and each overflow mode set to `break`.
+**Server settings matrix.** Tested on both the baseline LTS (26.8) and the latest ClickHouse release across these settings profiles: `join_use_nulls` (0, 1); `aggregate_functions_null_for_empty` (0, 1); `prefer_column_name_to_alias` (0, 1); `readonly` (0, 1, 2); `enable_nullable_tuple_type` and `sql_compatible_division_for_integers` (0, 1 where supported); `compatibility` (`25.5`, decision 0117); and each overflow mode set to `break`.
 
 | Suite | Coverage |
 | :-- | :-- |
