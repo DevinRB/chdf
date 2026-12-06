@@ -272,5 +272,12 @@ test("§9.1, §9.2 (E4): canonical ClickHouse 26.8/26.11 http_wait_end_of_query 
   await roTransport.probe();
   await roTransport.execute({ queryId: "e4-ro1", query: compiled, small: true });
   assert.equal(roReqs[1]!.params.has("wait_end_of_query"), false, "buffered execute() omits wait_end_of_query when http_wait_end_of_query is readonly=1");
+
+  // Unprobed direct transport does not send wait_end_of_query=1 and must not treat pre-body result_rows=0 as truncation (#129).
+  const unprobed = createDirectTransport({ url: "http://127.0.0.1:8123", fetch: roFetch });
+  const resp = await unprobed.execute({ queryId: "e4-unprobed", query: compiled, small: true });
+  const chunks: Uint8Array[] = [];
+  for await (const b of resp.batches) chunks.push(b);
+  assert.ok(chunks.length > 0, "unprobed execute() must return payload without false truncation");
 });
 

@@ -20,9 +20,9 @@ import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue }
 import type { Plan } from "../src/plan.ts";
 import { testing } from "../src/rewrite.ts";
 import { corpus } from "./corpus.ts";
-import { KNOWN, LIMITS, Lab, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, compare, joinSample, numericSample, planData, reductionSample, reference, refusals, sample, stands, statistics, timeSample, type Verdict } from "./differential.ts";
+import { KNOWN, LIMITS, Lab, STATISTIC_TOLERANCE, WRONG_REWRITES, accepts, compare, joinSample, numericSample, planData, reductionSample, reference, refusals, sample, stands, statistics, timeSample, underNull, type Verdict } from "./differential.ts";
 import { engine, tablesIn } from "./fixture.ts";
-import { DATABASE, REFERENCE_NOW, asofCase, bindingsOf, exprCase, frameOf, generateCase, joinCase, limitByCase, orderedRowCase, reached, resampleCase, rollTimeCase, sentOf, show, shrink, sizeOf, temporalCase, unionCase, type Case, type X } from "./generate.ts";
+import { DATABASE, REFERENCE_NOW, TYPES, asofCase, bindingsOf, exprCase, frameOf, generateCase, joinCase, limitByCase, orderedRowCase, reached, resampleCase, rollTimeCase, sentOf, show, shrink, sizeOf, temporalCase, unionCase, type Case, type X } from "./generate.ts";
 import { INDETERMINATE, UNSPECIFIED, interpret, parseType, type Table } from "./reference.ts";
 import { mapFaults, stagesOf, writtenAgain } from "./sourcemap.ts";
 import { REWRITE_MOST } from "../src/sql.ts";
@@ -1229,4 +1229,71 @@ test("S11 [fixture]: rounded-statistic error scale propagates through arithmetic
     steps: [{ verb: "selectAs", exprs: [["y", { x: "call", method: "sub", on: { x: "lit", value: 4, type: "Float64" }, args: [{ x: "col", name: "x" }] }]] }],
   };
   assert.notEqual(compare([{ y: "3.5000000397364315" }], reference(plain)), undefined);
+});
+
+test("S11 [fixture]: boundary comparisons/sorts over rounded statistics are marked indeterminate and underNull covers every nullable scalar type (#182)", () => {
+  const stdExpr: X = { x: "call", method: "std", on: { x: "col", name: "c" }, args: [] };
+  const baseRows = [[4294967294], [4294967294], [4294967295], [4294967294]];
+  // Boundary comparison (std = 0.5 within tolerance 3.4e-5 of 0.5) must mark float-statistic-step.
+  for (const [label, pred] of [
+    ["eq", { x: "call", method: "eq", on: { x: "col", name: "s" }, args: [{ v: 0.5 }] }],
+    ["lt", { x: "call", method: "lt", on: { x: "col", name: "s" }, args: [{ v: 0.5 }] }],
+    ["between", { x: "call", method: "between", on: { x: "col", name: "s" }, args: [{ v: 0.5 }, { v: 1.0 }] }],
+    ["isIn", { x: "call", method: "isIn", on: { x: "col", name: "s" }, args: [{ v: [0.5, 1.0] }] }],
+  ] as const) {
+    const c: Case = {
+      table: `stat_cmp_182_${label}`,
+      columns: [["c", "UInt32"]],
+      rows: baseRows,
+      steps: [
+        { verb: "agg", keys: null, dropNull: false, measures: [["s", stdExpr]] },
+        { verb: "selectAs", exprs: [["p", pred as X]] },
+      ],
+    };
+    assert.ok(reference(c).indeterminate.includes("float-statistic-step"), `${label}: boundary comparison over std must be indeterminate`);
+  }
+  // Far-from-boundary comparison (std = 0.5 vs 0.0) stays determinate and agrees with the server.
+  const farCase: Case = {
+    table: "stat_cmp_182_far",
+    columns: [["c", "UInt32"]],
+    rows: baseRows,
+    steps: [
+      { verb: "agg", keys: null, dropNull: false, measures: [["s", stdExpr]] },
+      { verb: "selectAs", exprs: [["p", { x: "call", method: "gt", on: { x: "col", name: "s" }, args: [{ v: 0 }] }]] },
+    ],
+  };
+  assert.deepEqual(reference(farCase).indeterminate, []);
+  assert.equal(lab.check(farCase).kind, "agree");
+
+  // Sorting two groups whose rounded std values lie within tolerance (0.5 vs 0.50000001) marks float-statistic-step.
+  const sortCase: Case = {
+    table: "stat_sort_182",
+    columns: [["g", "UInt8"], ["c", "Float64"]],
+    rows: [
+      [1, 4294967294], [1, 4294967294], [1, 4294967295], [1, 4294967294],
+      [2, 4294967294], [2, 4294967294], [2, 4294967295.0000005], [2, 4294967294],
+    ],
+    steps: [
+      { verb: "agg", keys: ["g"], dropNull: false, measures: [["s", stdExpr]] },
+      { verb: "sortBy", keys: [{ by: "s", dir: "asc", nulls: "last" }] },
+    ],
+  };
+  assert.ok(reference(sortCase).indeterminate.includes("float-statistic-step"), "sortBy over near-equal rounded statistics must be indeterminate");
+
+  // underNull covers every nullable type the generator draws, and a table with NULLs of all of them loads and agrees.
+  const nullableTypes = [
+    ...TYPES.filter((ty) => parseType(ty).nullable),
+    "Nullable(FixedString(4))",
+    "Nullable(DateTime64(9, 'UTC'))",
+  ];
+  for (const typeText of nullableTypes) {
+    assert.notEqual(underNull(parseType(typeText)), null, `underNull(${typeText}) must store a non-default value under NULL`);
+  }
+  const allNulls: Case = {
+    table: "under_null_182",
+    columns: nullableTypes.map((ty, i) => [`c${i}`, ty] as [string, string]),
+    rows: [nullableTypes.map(() => null)],
+    steps: [],
+  };
+  assert.equal(lab.check(allNulls).kind, "agree");
 });

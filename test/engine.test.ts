@@ -1721,8 +1721,13 @@ test("S13, S27 [fixture]: typed compiler constants (toUInt8) avoid old-analyzer 
   if (hasOld) {
     assert.throws(() => db.query(scale, { h: "4" }), /Code: 43\b.*scale Int8/s);
     assert.throws(() => db.query(places, { h: "5" }), /Code: 43\b.*Int8/s);
-    assert.deepEqual(db.query(zero("any(toTypeName(if(k = 101, 0, u)))"), { h: "0" }), [{ v: "Variant(Int8, UInt64)" }]);
-    assert.notDeepEqual(db.query(zero("toString(sum(if(k = 101, 0, u)))"), { h: "0" }), [{ v: "10" }]);
+    const variantCommon = /^(1|true)$/i.test(db.query("SELECT getSetting('use_variant_as_common_type') AS v")[0]?.["v"] ?? "");
+    if (variantCommon) {
+      assert.deepEqual(db.query(zero("any(toTypeName(if(k = 101, 0, u)))"), { h: "0" }), [{ v: "Variant(Int8, UInt64)" }]);
+      assert.notDeepEqual(db.query(zero("toString(sum(if(k = 101, 0, u)))"), { h: "0" }), [{ v: "10" }]);
+    } else {
+      assert.throws(() => db.query(zero("any(toTypeName(if(k = 101, 0, u)))"), { h: "0" }), /Code: 386\b/);
+    }
   } else {
     assert.deepEqual(db.query(scale, { h: "4" }), [{ v: "0.5" }]);
     assert.deepEqual(db.query(places, { h: "5" }), [{ v: "1" }]);
@@ -2804,11 +2809,11 @@ test("A18 [fixture]: casts beyond widening (Float32, narrowing ints, string->num
   assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.i.cast(t.Int8) }))), /Code: 70\b/);
   assert.throws(() => db.run(tbl.filter((r) => r.k.eq(1)).select((r) => ({ bad: r.f.cast(t.Int32) }))), /Code: 70\b/);
   assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.s.cast(t.Int32) }))), /Code: 6\b/);
-  assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.s.cast(t.Float64) }))), /Code: 72\b/);
-  assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.ns.cast(t.Float64) }))), /Code: 72\b/);
+  assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.s.cast(t.Float64) }))), /Code: (?:6|72)\b/);
+  assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.ns.cast(t.Float64) }))), /Code: (?:6|72)\b/);
   assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.ns.cast(t.Int32) }))), /Code: 6\b/);
   assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.ns.cast(t.Decimal(9, 2)) }))), /Code: 6\b/);
-  assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.s.cast(t.Nullable(t.Float64)) }))), /Code: 72\b/);
+  assert.throws(() => db.run(tbl.filter((r) => r.k.eq(2)).select((r) => ({ bad: r.s.cast(t.Nullable(t.Float64)) }))), /Code: (?:6|72)\b/);
   // Under-NULL garbage (e.g. out-of-range Int32 stored under a NULL bit) must stay NULL on narrowing cast, even on 26.8.
   db.exec("INSERT INTO market.a18_cast SELECT 3, 200, nullIf(toInt32(200), 200), 1.0, '1', nullIf('aa', 'aa'), 1.00, '2026-01-01', '2026-01-01'");
   assert.deepEqual(

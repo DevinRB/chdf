@@ -130,8 +130,8 @@ export function parseRows(text: string): Row[] {
   });
 }
 
-/** A setting's value as SQL: a number bare, a word quoted. The words were checked by `parseProfile` or by `sessionOf`. */
-const settingValue = (value: string): string => (/^-?\d+(\.\d+)?$/.test(value) ? value : `'${value}'`);
+/** A setting's value as SQL: an integer bare, any other value (including dotted versions like `25.5`) quoted. */
+export const settingValue = (value: string): string => (/^-?\d+$/.test(value) ? value : `'${value}'`);
 
 /**
  * Settings a test gives: a plain name and a plain value, which may be a zone such as `America/New_York`.

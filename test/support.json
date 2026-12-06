@@ -89,6 +89,12 @@
           "passed": 221,
           "failed": 0,
           "failing": []
+        },
+        "compatibility=25.5": {
+          "status": "pass",
+          "passed": 228,
+          "failed": 0,
+          "failing": []
         }
       }
     },
@@ -164,6 +170,12 @@
         "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0": {
           "status": "pass",
           "passed": 221,
+          "failed": 0,
+          "failing": []
+        },
+        "compatibility=25.5": {
+          "status": "pass",
+          "passed": 237,
           "failed": 0,
           "failing": []
         }

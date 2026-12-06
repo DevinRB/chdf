@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { Engine, httpRequest, paramText, parseProfile, parseRows, profileName, targetOf } from "../dogfood/engine.ts";
+import { Engine, httpRequest, paramText, parseProfile, parseRows, profileName, settingValue, targetOf } from "../dogfood/engine.ts";
 import { count, param, wireParams } from "../src/index.ts";
 import { cellName, FILES, merge, PROFILES, README, readSupport, SERVERS, table, withTable, type Cell } from "../tools/conformance.ts";
 import { tablesIn, trades } from "./fixture.ts";
@@ -20,6 +20,11 @@ test("engine: parses valid name=value settings profiles and rejects invalid inpu
   assert.deepEqual(parseProfile(""), {});
   assert.deepEqual(parseProfile("default"), {});
   assert.deepEqual(parseProfile("aggregate_functions_null_for_empty=1, read_overflow_mode=break"), { aggregate_functions_null_for_empty: "1", read_overflow_mode: "break" });
+  assert.deepEqual(parseProfile("compatibility=25.5"), { compatibility: "25.5" });
+  assert.equal(settingValue("1"), "1");
+  assert.equal(settingValue("-1"), "-1");
+  assert.equal(settingValue("25.5"), "'25.5'", "version-like settings must be SQL-quoted so SET compatibility = '25.5' works (#129)");
+  assert.equal(settingValue("break"), "'break'");
   assert.equal(profileName({}), "default");
   assert.equal(profileName(parseProfile("a=1,b=break")), "a=1,b=break");
   for (const hostile of ["a", "a=", "=1", "a=1;DROP", "a=1 SETTINGS b=2", "a='x'", "A=1", "a=1&b=2"]) assert.throws(() => parseProfile(hostile), /is not name=value/, hostile);
@@ -95,6 +100,7 @@ test("§14: per-request settings apply during parameter parsing and do not leak 
   // Same behavior through run(), rejecting malformed or injected setting values (#138).
   const asked = { sql: () => ({ sql: "SELECT getSetting('date_time_input_format') AS format, timezone() AS zone", params: [], unbound: [] }) };
   assert.deepEqual(profiled.run(asked, { date_time_input_format: "best_effort" }, {}, { session_timezone: "America/New_York" }), [{ format: "best_effort", zone: "America/New_York" }]);
+  assert.deepEqual(profiled.query("SELECT getSetting('compatibility') AS c", {}, { compatibility: "25.5" }), [{ c: "25.5" }], "compatibility=25.5 applies cleanly on embedded and HTTP engines (#129)");
   assert.throws(() => profiled.run(asked, { date_time_input_format: "best effort" }), /"date_time_input_format=best effort" is not name=value/);
   assert.throws(() => profiled.query("SELECT 1", {}, { session_timezone: "UTC', readonly = '0" }), /is not name=value/);
 });

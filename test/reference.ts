@@ -357,6 +357,9 @@ export class Failure extends Error {
 /** Told, as each is evaluated, the operands of a pow. A test uses it to stay clear of what a server is known to get wrong. */
 export type Watch = (what: "pow", x: number, y: number) => void;
 
+/** Relative error bound for statistical kernels and arithmetic/comparisons over them (decision 0041, #182). */
+export const STATISTIC_TOLERANCE = 2e-15;
+
 class Machine {
   readonly unspecified = new Set<Unspecified>();
   readonly indeterminate = new Set<Indeterminate>();
@@ -429,6 +432,22 @@ class Machine {
       case "shift": return this.#loose(node.arg, cols);
       default: return false;
     }
+  }
+
+  /**
+   * Whether a comparison between `a` and `b` involves a rounded statistic whose tolerance band spans `b`
+   * (so the server's Float64 statistic could land on either side of the boundary; #182).
+   */
+  #nearStatistic(a: Exclude<Value, null>, ta: Ty, aLoose: boolean, b: Exclude<Value, null>, tb: Ty, bLoose: boolean): boolean {
+    if (!aLoose && !bLoose) return false;
+    if (!numeric(ta) || !numeric(tb)) return false;
+    const sa = aLoose && ta.kind === "float" ? this.floats.rounded.get(a as number) : undefined;
+    const sb = bLoose && tb.kind === "float" ? this.floats.rounded.get(b as number) : undefined;
+    if (sa === undefined && sb === undefined) return false;
+    const x = toFloat(a, ta)!;
+    const y = toFloat(b, tb)!;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+    return Math.abs(x - y) <= STATISTIC_TOLERANCE * ((sa ?? 0) + (sb ?? 0));
   }
 
   /** The predicate that is left: a tree of and, or and not over criteria, without the criteria that go. Null when nothing is left. */
@@ -1168,6 +1187,7 @@ class Machine {
           if (wide && (ta.kind === "int" || tb.kind === "int") && past76((ta.kind === "decimal" ? a : b) as bigint)) this.indeterminate.add("decimal-past-256");
           // IEEE 754: NaN equals nothing, itself included, and is less and greater than nothing (S27).
           if ((typeof a === "number" && Number.isNaN(a)) || (typeof b === "number" && Number.isNaN(b))) return op === "NEQ";
+          if (this.#nearStatistic(a, lhs.ty, lhsLoose, b, rhs.ty, rhsLoose)) this.indeterminate.add("float-statistic-step");
           const c = this.#compare(a, lhs.ty, b, rhs.ty, ordered);
           return op === "EQ" ? c === 0 : op === "NEQ" ? c !== 0 : op === "LT" ? c < 0 : op === "LTE" ? c <= 0 : op === "GT" ? c > 0 : c >= 0;
         });
@@ -1222,6 +1242,7 @@ class Machine {
 
   #in(node: Extract<Node, { kind: "in" }>, cols: readonly Col[]): Prepared {
     const arg = this.prepare(node.arg, cols);
+    const argLoose = this.#loose(node.arg, cols);
     const first = node.values[0];
     const item = orNull(arg.ty, false);
     const list: Value[] = first?.kind === "param" && first.many ? (this.#bound(first, item) as Value[]) : node.values.map((value) => this.prepare(value, cols, item).at(null, null));
@@ -1235,6 +1256,9 @@ class Machine {
         if (list.length === 0) return false;
         if (v === null) return null;
         if (typeof v === "number" && Number.isNaN(v)) return false;
+        if (argLoose && list.some((x) => x !== null && this.#nearStatistic(v, arg.ty, true, x, item, false))) {
+          this.indeterminate.add("float-statistic-step");
+        }
         return list.some((x) => x !== null && this.#compare(v, arg.ty, x, item, false) === 0);
       },
     };
@@ -1966,7 +1990,7 @@ class Machine {
       }
       case "sort": {
         const source = this.run(node.source);
-        const keys = node.keys.map((key) => ({ key, ...this.prepare(key.expr, source.cols) }));
+        const keys = node.keys.map((key) => ({ key, ...this.prepare(key.expr, source.cols), loose: this.#loose(key.expr, source.cols) }));
         const keyed = source.rows.map((row) => ({ row, by: keys.map((k) => k.at(row, null)) }));
         const order = (a: Value[], b: Value[]): number => {
           for (const [i, { key, ty }] of keys.entries()) {
@@ -1977,7 +2001,24 @@ class Machine {
         };
         keyed.sort((a, b) => order(a.by, b.by));
         let rank = 0;
-        const ranks = keyed.map((entry, i) => (i > 0 && order(keyed[i - 1]!.by, entry.by) !== 0 ? ++rank : rank));
+        const ranks = keyed.map((entry, i) => {
+          if (i === 0) return rank;
+          const prev = keyed[i - 1]!.by;
+          const cur = entry.by;
+          const diff = order(prev, cur);
+          if (diff !== 0) {
+            for (const [k, { key, ty, loose }] of keys.entries()) {
+              const c = this.#sortKey(prev[k]!, cur[k]!, key, ty);
+              if (loose && prev[k] !== null && cur[k] !== null && this.#nearStatistic(prev[k]!, ty, true, cur[k]!, ty, true)) {
+                this.indeterminate.add("float-statistic-step");
+                break;
+              }
+              if (c !== 0) break;
+            }
+            return ++rank;
+          }
+          return rank;
+        });
         return { cols: source.cols, rows: keyed.map((entry) => entry.row), ranks };
       }
       case "limit": {

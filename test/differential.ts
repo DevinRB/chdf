@@ -12,7 +12,7 @@ import { canonical } from "../src/value.ts";
 import type { RType } from "../src/types.ts";
 import { wireParams } from "../src/wire.ts";
 import { DATABASE, REFERENCE_NOW, REFERENCE_NOW_NS, TIME_TYPES, asofCase, bindingsOf, exprCase, frameOf, generateCase, joinCase, limitByCase, numericCase, orderedRowCase, reached, reductionCase, resampleCase, rollTimeCase, sentOf, show, spec, tableOf, temporalCase, unionCase, type Case, type Options, type X } from "./generate.ts";
-import { interpret, parseType, wallParts, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
+import { STATISTIC_TOLERANCE, interpret, parseType, wallParts, type Answer, type Table, type Ty, type Value, type Watch } from "./reference.ts";
 
 // ---- a case as a table, for each side ---------------------------------------------------------
 
@@ -100,17 +100,29 @@ export function cellSql(text: string | null, ty: Ty): string {
 }
 
 /**
- * What a generated table stores under a NULL of a number: the largest value of its type. A Nullable column keeps a value under
- * each NULL (`if(c, NULL, x)` and `nullIf(x, y)` leave x there, and an INSERT stores it), and a server computes over it before
- * it puts the NULL back: a lowering that converts or divides what it finds there fails the query for a row whose answer is NULL
- * (decision 0045, experiment E20). So the tables hold one, and every lowering is held to not showing it.
+ * What a generated table stores under a NULL of every nullable scalar type: a non-default extreme value of its type.
+ * A Nullable column keeps a value under each NULL (`if(c, NULL, x)` and `nullIf(x, y)` leave x there, and an INSERT
+ * stores it), and a server computes over it before putting the NULL back: a lowering that converts, parses, or divides
+ * what it finds there fails the query for a row whose answer is NULL (decision 0045, experiment E20, #182).
  */
 export function underNull(ty: Ty): string | null {
   if (!ty.nullable) return null;
-  if (ty.kind === "int") return String(ty.signed ? (1n << BigInt(ty.bits - 1)) - 1n : (1n << BigInt(ty.bits)) - 1n);
-  if (ty.kind === "decimal") return ty.scale === ty.bits ? `0.${"9".repeat(ty.scale)}` : `${"9".repeat(ty.bits - ty.scale)}${ty.scale ? `.${"9".repeat(ty.scale)}` : ""}`;
-  if (ty.kind === "float") return ty.bits === 32 ? "3.4028234663852886e38" : "1.7976931348623157e308";
-  return null;
+  switch (ty.kind) {
+    case "int": return String(ty.signed ? (1n << BigInt(ty.bits - 1)) - 1n : (1n << BigInt(ty.bits)) - 1n);
+    case "decimal": return ty.scale === ty.bits ? `0.${"9".repeat(ty.scale)}` : `${"9".repeat(ty.bits - ty.scale)}${ty.scale ? `.${"9".repeat(ty.scale)}` : ""}`;
+    case "float": return ty.bits === 32 ? "3.4028234663852886e38" : "1.7976931348623157e308";
+    case "bool": return "true";
+    case "string": return ty.text.startsWith("FixedString") ? "~" : "under_null";
+    case "enum": return ty.labels[ty.labels.length - 1] ?? null;
+    case "date": return ty.text === "Date" ? "65535" : "120529";
+    case "time": {
+      if (ty.text.startsWith("DateTime64")) return String(4102444799n * 10n ** BigInt(ty.scale));
+      return "2147483647";
+    }
+    case "uuid": return "ffffffff-ffff-ffff-ffff-ffffffffffff";
+    case "ip": return ty.text === "IPv4" ? "255.255.255.255" : "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
+    default: return null;
+  }
 }
 
 // ---- comparing ----------------------------------------------------------------------------------
@@ -166,7 +178,7 @@ export function serverText(v: Exclude<Value, null>, ty: Ty): string {
  * on the embedded engine, 26.8.49.6 and 26.11.4.11 alike, 12 070 statistics, 5 704 of them compared exactly, and the largest
  * difference of the rest 7.4e-17 of their size. The bound is about thirty times that.
  */
-export const STATISTIC_TOLERANCE = 2e-15;
+export { STATISTIC_TOLERANCE };
 /** Stated relative error tolerance for approximate reductions (`nunique({ approx })`, `quantile({ approx })`, A18). */
 export const APPROX_TOLERANCE = 0.05;
 /** The largest difference seen between a server's statistic and the reference's, relative to its size, over this process. */
@@ -386,7 +398,6 @@ export class Lab {
     // `values` table of each value and whether it is NULL. (Not a UNION ALL of constants: the server gives -0 and 0 so joined
     // as the first of them twice.) Non-UTC time columns travel through `values()` as UTC and convert with `toTimeZone` in SELECT,
     // avoiding a ClickHouse 26.8 bug where `values()` re-parses wall-clock text across DST fall-back transitions.
-    const under = types.map((ty) => ((text) => (text === null ? null : cellSql(text, ty)))(underNull(ty)));
     const quoted = (text: string): string => text.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
     const utcLoad = types.map((ty) => {
       if (ty.kind !== "time") return null;
@@ -395,12 +406,34 @@ export class Lab {
       const base = ty.text.startsWith("DateTime64") ? `DateTime64(${ty.scale}, 'UTC')` : "DateTime('UTC')";
       return { tz, valueType: ty.nullable ? `Nullable(${base})` : base, loadTy: { ...ty, text: base } };
     });
-    const rows = tableData(c).rows.map((row) => `(${row.map((cell, i) => (utcLoad[i] ? cellSql(cell, utcLoad[i]!.loadTy) : under[i] === null ? cellSql(cell, types[i]!) : `${cell === null ? under[i] : cellSql(cell, types[i]!)}, ${cell === null ? 1 : 0}`)).join(", ")})`);
+    const under = types.map((ty, i) => {
+      const text = underNull(ty);
+      return text === null ? null : cellSql(text, utcLoad[i] ? utcLoad[i]!.loadTy : ty);
+    });
+    const rows = tableData(c).rows.map(
+      (row) =>
+        `(${row
+          .map((cell, i) => {
+            const loadTy = utcLoad[i] ? utcLoad[i]!.loadTy : types[i]!;
+            return under[i] === null
+              ? cellSql(cell, loadTy)
+              : `${cell === null ? under[i] : cellSql(cell, loadTy)}, ${cell === null ? 1 : 0}`;
+          })
+          .join(", ")})`,
+    );
     if (rows.length) {
       const structure = c.columns
-        .map(([, type], i) => (utcLoad[i] ? `v${i} ${quoted(utcLoad[i]!.valueType)}` : under[i] === null ? `v${i} ${quoted(type)}` : `v${i} ${quoted(types[i]!.text)}, n${i} UInt8`))
+        .map(([, type], i) => {
+          if (under[i] !== null) return `v${i} ${quoted(utcLoad[i] ? utcLoad[i]!.loadTy.text : types[i]!.text)}, n${i} UInt8`;
+          return utcLoad[i] ? `v${i} ${quoted(utcLoad[i]!.valueType)}` : `v${i} ${quoted(type)}`;
+        })
         .join(", ");
-      const sel = types.map((_, i) => (utcLoad[i] ? `toTimeZone(v${i}, '${utcLoad[i]!.tz}')` : under[i] === null ? `v${i}` : `if(n${i} = 1, NULL, v${i})`)).join(", ");
+      const sel = types
+        .map((_, i) => {
+          const val = utcLoad[i] ? `toTimeZone(v${i}, '${utcLoad[i]!.tz}')` : `v${i}`;
+          return under[i] === null ? val : `if(n${i} = 1, NULL, ${val})`;
+        })
+        .join(", ");
       this.engine.exec(`INSERT INTO ${name} SELECT ${sel} FROM values('${structure}', ${rows.join(", ")})`);
     }
     this.#loaded.set(c.table, key);
@@ -423,8 +456,12 @@ export class Lab {
       rows = this.engine.query(sql, params);
     } catch (error) {
       // Where the spec says the query fails, the server is held to failing with the error it names (S13).
+      // Under precise_float_parsing = 0 (compatibility=25.5), string->float parse errors raise Code 6 instead of Code 72.
       const said = String(error).split("\n")[0]!;
-      if (answer.failure && new RegExp(`Code: ${answer.failure.code}\\b`).test(said)) return { kind: "agree" };
+      if (answer.failure) {
+        const expected = answer.failure.code === 72 ? "(?:6|72)" : String(answer.failure.code);
+        if (new RegExp(`Code: ${expected}\\b`).test(said)) return { kind: "agree" };
+      }
       // A known limit lets the case through only where its own signature matches and the same statement, sent again with the
       // settings that do not show it, agrees: a defect of the compiler that is also wrong there still shows.
       const limit = LIMITS.find((known) => known.applies(this, c, said));

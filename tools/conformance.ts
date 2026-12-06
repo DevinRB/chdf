@@ -45,6 +45,8 @@ export const PROFILES = [
   "min_count_to_compile_expression=0",
   // Also JIT-compile aggregate functions on first execution (decision 0041, E19).
   "min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0",
+  // ClickHouse Cloud compatibility pin (spec §14, #129, decision 0117).
+  "compatibility=25.5",
 ] as const;
 
 /** Test files executed for each matrix cell. */
