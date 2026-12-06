@@ -194,6 +194,169 @@ export declare const seal: typeof C.seal;
 export declare const pruneHashes: typeof C.pruneHashes;
 `,
   );
+
+  // 6. `chdf/packs/qf`
+  mkdirSync(resolve(DIST, "packs"), { recursive: true });
+  writeFileSync(
+    resolve(DIST, "packs/qf.d.ts"),
+    `import type {
+  Agg,
+  AnyFrame,
+  DynamicSchema,
+  Expr,
+  FixedDurationInput,
+  Frame,
+  FrameFn,
+  NumericKey,
+  OrderSpec,
+  RowOf,
+  Schema,
+  TAny,
+  TDecimal,
+  TFloat,
+  TInt,
+  TStr,
+  TemporalKey,
+} from "../contracts.js";
+
+export type QfNumExpr = Expr<TFloat, boolean> | Expr<TInt, boolean> | Expr<TDecimal, boolean> | Expr<TAny, boolean>;
+export type QfNumInput = QfNumExpr | number;
+export type QfFloatExpr = Expr<TFloat, boolean>;
+
+export interface BsOptions {
+  readonly spot: QfNumInput;
+  readonly strike: QfNumInput;
+  readonly rate: QfNumInput;
+  readonly vol: QfNumInput;
+  readonly time: QfNumInput;
+  readonly kind?: "call" | "put" | Expr<TStr, boolean>;
+  readonly dividend?: QfNumInput;
+}
+
+export interface BsGreeks {
+  readonly price: QfFloatExpr;
+  readonly delta: QfFloatExpr;
+  readonly gamma: QfFloatExpr;
+  readonly vega: QfFloatExpr;
+  readonly theta: QfFloatExpr;
+  readonly rho: QfFloatExpr;
+}
+
+export interface SolveRootOptions<S extends Schema = DynamicSchema> {
+  readonly as?: string;
+  readonly f: (r: RowOf<S>, x: QfFloatExpr) => QfNumInput;
+  readonly df?: (r: RowOf<S>, x: QfFloatExpr) => QfNumInput;
+  readonly initial: QfNumInput | ((r: RowOf<S>) => QfNumInput);
+  readonly target?: QfNumInput | ((r: RowOf<S>) => QfNumInput);
+  readonly iterations?: number;
+  readonly tolerance?: number;
+  readonly min?: QfNumInput;
+  readonly max?: QfNumInput;
+}
+
+export interface ImpliedVolOptions {
+  readonly price: string | number;
+  readonly spot: string | number;
+  readonly strike: string | number;
+  readonly rate: string | number;
+  readonly time: string | number;
+  readonly kind?: "call" | "put" | string;
+  readonly dividend?: string | number;
+  readonly as?: string;
+  readonly initial?: number;
+  readonly min?: number;
+  readonly max?: number;
+  readonly iterations?: number;
+  readonly tolerance?: number;
+}
+
+export interface ExecutionVsMidOptions {
+  readonly on?: string | readonly string[];
+  readonly time?: string | readonly [string, string];
+  readonly side?: string;
+  readonly price?: string;
+  readonly bid?: string;
+  readonly ask?: string;
+  readonly tolerance?: FixedDurationInput;
+  readonly tieBreak?: "unique" | string | readonly string[];
+  readonly suffix?: string;
+}
+
+export interface DrawdownOptions<
+  S extends Schema = DynamicSchema,
+  K extends NumericKey<S> = NumericKey<S>,
+  Prefix extends string = "",
+> {
+  readonly value: K;
+  readonly on?: TemporalKey<S>;
+  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  readonly orderBy?: OrderSpec;
+  readonly prefix?: Prefix;
+}
+
+export interface RealizedVolOptions<
+  S extends Schema = DynamicSchema,
+  K extends NumericKey<S> = NumericKey<S>,
+  As extends string = "realized_vol",
+> {
+  readonly price: K;
+  readonly on?: TemporalKey<S>;
+  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  readonly orderBy?: OrderSpec;
+  readonly window?: FixedDurationInput;
+  readonly rows?: number;
+  readonly minPeriods?: number;
+  readonly annualize?: number;
+  readonly ddof?: 0 | 1;
+  readonly method?: "log" | "simple";
+  readonly as?: As;
+}
+
+export interface SharpeOptions {
+  readonly returns: QfNumInput;
+  readonly riskFree?: number;
+  readonly annualize?: number;
+  readonly ddof?: 0 | 1;
+}
+
+export declare function diff(expr: QfNumExpr, wrt: string | QfNumExpr): QfFloatExpr;
+export declare function grad<const K extends readonly string[]>(
+  expr: QfNumExpr,
+  wrt: K,
+): { readonly [P in K[number]]: QfFloatExpr };
+export declare function normPdf(x: QfNumInput): QfFloatExpr;
+export declare function normCdf(x: QfNumInput): QfFloatExpr;
+export declare function bsPrice(opts: BsOptions): QfFloatExpr;
+export declare function bsGreeks(opts: BsOptions): BsGreeks;
+export declare function solveRoot<S extends Schema = DynamicSchema>(opts: SolveRootOptions<S>): FrameFn<S, DynamicSchema>;
+export declare function impliedVol<S extends Schema = DynamicSchema>(opts: ImpliedVolOptions): FrameFn<S, DynamicSchema>;
+export declare function executionVsMid(trades: AnyFrame, quotes: AnyFrame, opts?: ExecutionVsMidOptions): Frame<DynamicSchema>;
+export declare function drawdown<S extends Schema, K extends NumericKey<S>, Prefix extends string = "">(
+  opts: DrawdownOptions<S, K, Prefix>,
+): FrameFn<S, DynamicSchema>;
+export declare function realizedVol<S extends Schema, K extends NumericKey<S>, As extends string = "realized_vol">(
+  opts: RealizedVolOptions<S, K, As>,
+): FrameFn<S, DynamicSchema>;
+export declare function sharpe(opts: SharpeOptions): Agg<TFloat, true>;
+
+export interface QfNamespace {
+  readonly diff: typeof diff;
+  readonly grad: typeof grad;
+  readonly normPdf: typeof normPdf;
+  readonly normCdf: typeof normCdf;
+  readonly bsPrice: typeof bsPrice;
+  readonly bsGreeks: typeof bsGreeks;
+  readonly solveRoot: typeof solveRoot;
+  readonly impliedVol: typeof impliedVol;
+  readonly executionVsMid: typeof executionVsMid;
+  readonly drawdown: typeof drawdown;
+  readonly realizedVol: typeof realizedVol;
+  readonly sharpe: typeof sharpe;
+}
+
+export declare const qf: QfNamespace;
+`,
+  );
 }
 
 const SEALED_FORBIDDEN_COMPILER = [
@@ -217,7 +380,7 @@ export async function buildDist(): Promise<{
   rmSync(DIST, { recursive: true, force: true });
   mkdirSync(DIST, { recursive: true });
 
-  // 1. Shared ESM build for the 5 entry points (`splitting: true` shares singletons like ChdfError & codec registry).
+  // 1. Shared ESM build (`splitting: true` shares singletons like ChdfError & codec registry).
   const shared = await build({
     entryPoints: {
       index: resolve(ROOT, "src/index.ts"),
@@ -225,6 +388,7 @@ export async function buildDist(): Promise<{
       arrow: resolve(ROOT, "src/arrow.ts"),
       sealed: resolve(ROOT, "src/sealed.ts"),
       seal: resolve(ROOT, "src/seal.ts"),
+      "packs/qf": resolve(ROOT, "src/packs/qf.ts"),
     },
     outdir: DIST,
     chunkNames: "chunks/[name]-[hash]",

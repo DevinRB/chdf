@@ -80,7 +80,7 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
     assert.equal(pkgJson.version, PKG_VERSION);
     assert.equal(Object.keys(pkgJson.dependencies ?? {}).length, 0, "zero runtime dependencies");
     assert.deepEqual(pkgJson.sideEffects, ["./dist/arrow.js", "./src/arrow.ts"]);
-    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./guide", "./seal", "./sealed"]);
+    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./guide", "./packs/qf", "./seal", "./sealed"]);
 
     // 3a. Consumer ESM check importing ONLY "@chdf/chdf" (zero separate "@chdf/chdf/arrow" import): verifies toArrow() works via auto-registered arrowCodec.
     writeFileSync(join(consumer, "package.json"), JSON.stringify({ name: "consumer", type: "module" }));
@@ -170,6 +170,7 @@ import { guide } from "@chdf/chdf/guide";
 import { arrowCodec, walkArrowStream, checkArrowFraming, createArrowBatchDecoder } from "@chdf/chdf/arrow";
 import { verifyManifest, createSealedClient } from "@chdf/chdf/sealed";
 import { seal, pruneHashes } from "@chdf/chdf/seal";
+import { qf, bsPrice, diff, solveRoot } from "@chdf/chdf/packs/qf";
 
 const trades = tableRef("market", "trades", {
   sym: t.String,
@@ -194,6 +195,16 @@ const bars = trades
   .expect(law.unique("sym", "ts"), { assume: true })
   .pipe(ts.ohlcv({ on: "ts", every: "5m", price: "price", size: "qty", by: "sym", orderBy: "ts" }));
 assert.ok(bars.sql().sql.includes("SELECT "));
+
+// @chdf/chdf/packs/qf smoke check
+const qfFramed = trades
+  .assign((r) => ({
+    call_px: bsPrice({ spot: r.price, strike: 100, rate: 0.05, vol: 0.2, time: 1 }),
+    d_sq: diff(r.price.mul(r.price), "price"),
+  }))
+  .pipe(solveRoot({ as: "root_x", f: (r, x) => x.mul(x).sub(r.price), initial: 10, iterations: 4 }));
+assert.ok(qfFramed.sql().sql.includes("root_x_converged"));
+assert.equal(qf.bsPrice, bsPrice);
 
 // chdf/arrow standalone framing exports
 const emptyWalk = walkArrowStream(new Uint8Array(0));
@@ -377,6 +388,20 @@ import {
 } from "@chdf/chdf/arrow";
 import { verifyManifest, createSealedClient } from "@chdf/chdf/sealed";
 import { seal, pruneHashes } from "@chdf/chdf/seal";
+import {
+  qf,
+  bsPrice,
+  bsGreeks,
+  diff,
+  grad,
+  solveRoot,
+  impliedVol,
+  drawdown,
+  realizedVol,
+  sharpe,
+  type BsGreeks,
+  type QfFloatExpr,
+} from "@chdf/chdf/packs/qf";
 
 const trades = tableRef("market", "trades", {
   sym: t.String,
@@ -389,6 +414,7 @@ const q = trades.groupBy("sym").agg((r) => ({
   n: count(),
   v: exact.var(r.price),
   wa: exact.wavg(r.price, r.qty),
+  sh: sharpe({ returns: r.price }),
 }));
 const compiled: CompiledQuery = q.sql();
 const src: string = toSource(q.toIR());
@@ -413,7 +439,18 @@ void first?.metaLength;
 void first?.bodyLength;
 void first?.next;
 const framingErr: string | null = checkArrowFraming(new Uint8Array(0));
-void [ChdfError, compiled, bars, g, m, arrowCodec, useLocal, end, at, framingErr, createArrowBatchDecoder];
+const qfCheck = trades.assign((r) => {
+  const greeks: BsGreeks = bsGreeks({ spot: r.price, strike: 100, rate: 0.05, vol: 0.2, time: 1 });
+  const dp: QfFloatExpr = diff(bsPrice({ spot: r.price, strike: 100, rate: 0.05, vol: 0.2, time: 1 }), "price");
+  const gr = grad(r.price.mul(r.qty), ["price", "qty"] as const);
+  return { delta: greeks.delta, dp, gx: gr.price };
+});
+const qfPiped = trades
+  .pipe(drawdown({ value: "price", on: "ts", by: "sym" }))
+  .pipe(realizedVol({ price: "price", on: "ts", by: "sym", rows: 5 }))
+  .pipe(solveRoot({ as: "r", f: (r, x) => x.sub(r.price), initial: 1 }))
+  .pipe(impliedVol({ price: "price", spot: 100, strike: 100, rate: 0.05, time: 1 }));
+void [ChdfError, compiled, bars, g, m, arrowCodec, useLocal, end, at, framingErr, createArrowBatchDecoder, qf, qfCheck, qfPiped];
 `,
     );
     writeFileSync(

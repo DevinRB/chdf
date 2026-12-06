@@ -63,6 +63,10 @@
     "./guide": {
       "types": "./dist/guide.d.ts",
       "import": "./dist/guide.js"
+    },
+    "./packs/qf": {
+      "types": "./dist/packs/qf.d.ts",
+      "import": "./dist/packs/qf.js"
     }
   },
   "scripts": {
