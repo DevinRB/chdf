@@ -331,13 +331,15 @@ test("§3.2, §4.4, §4.5 [fixture]: chdf CLI `info` and `describe` inspect snap
   assert.equal(catText.code, 0, catText.stderr);
   assert.match(catText.stdout, /Catalog \(\d+ table\(s\), 1 dictionary\(ies\)\)/);
   assert.match(catText.stdout, /chdf\.issues/);
+  assert.match(catText.stdout, /chdf\.needs/);
   assert.match(catText.stdout, /chdf\.pulls/);
 
   const tblText = await capture(["info", "--snapshot", snapPath, "--table", "chdf.issues"]);
   assert.equal(tblText.code, 0, tblText.stderr);
   assert.match(tblText.stdout, /chdf\.issues \(\d+ column\(s\)\)/);
   assert.match(tblText.stdout, /milestone/);
-  assert.match(tblText.stdout, /status/);
+  assert.match(tblText.stdout, /state/);
+  assert.match(tblText.stdout, /dropped/);
 
   const tblJson = await capture(["info", "--snapshot", snapPath, "--json", "issues"]);
   assert.equal(tblJson.code, 0, tblJson.stderr);

@@ -8,11 +8,93 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { ago, count, desc, dictGet, expr, law, lit, now, param, rank, t, where, type AnyFrame } from "../src/index.ts";
+import { ago, count, desc, dictGet, expr, law, lit, now, param, rank, t, when, where, type AnyFrame } from "../src/index.ts";
 import { ts } from "../src/packs/ts.ts";
 import { db, sdb } from "./model.ts";
 
-const { issues, members, pulls, run_daily, runs } = db.chdf;
+const { issues, members, needs, pulls, run_daily, runs } = db.chdf;
+
+/** Completed workflow runs only (raw `runs` also retains in-progress runs so `pullsWithCi()` can compute `"pending"`). */
+export const completedRuns = () => runs.filter({ status: "completed" });
+
+/** Open blockers per issue, joining `needs` to `issues` on in-repo blockers and keeping open cross-repo blockers (#80). */
+const openBlockers = () =>
+  needs
+    .leftJoin(issues.select({ blocker_issue: "number", blocker_state: "state" }), { on: "blocker_issue" })
+    .filter((r) => r.blocker_state.eq("open").fillNull(false).or(r.external_open))
+    .groupBy("issue")
+    .agg((r) => ({ blocked_by: r.blocker_key.nunique() }));
+
+/** Issues enriched with `blocked_by` and `status` computed via `issues.leftJoin(needs)` (#80). */
+export const issuesWithStatus = () =>
+  issues
+    .leftJoin(openBlockers(), { on: { number: "issue" } })
+    .assign((r) => ({ blocked_by: r.blocked_by.fillNull(0) }))
+    .assign((r) => ({
+      status: when(
+        [
+          [r.state.is.closed.and(r.dropped), lit("dropped", t.String)],
+          [r.state.is.closed, lit("done", t.String)],
+          [r.labels.arr.contains("doing"), lit("doing", t.String)],
+          [r.blocked_by.gt(0), lit("blocked", t.String)],
+        ],
+        lit("ready", t.String),
+      ),
+    }));
+
+const latestOpenPull = () =>
+  pulls
+    .filter((r) => [r.state.is.open, r.closes.notNull()])
+    .latestBy({ key: "closes", orderBy: ["number"] })
+    .select({ number: "closes", open_pull: "number", open_updated_at: "updated_at" });
+
+const latestMergedPull = () =>
+  pulls
+    .filter((r) => [r.state.is.merged, r.closes.notNull()])
+    .latestBy({ key: "closes", orderBy: ["merged_at", "number"] })
+    .select({ number: "closes", merged_pull: "number" });
+
+/** Issues enriched with `status`, `blocked_by`, closing `pull`, and `active_at` via `issues.leftJoin(pulls)` (#80). */
+export const issuesWithPull = () =>
+  issuesWithStatus()
+    .leftJoin(latestOpenPull(), { on: "number" })
+    .leftJoin(latestMergedPull(), { on: "number" })
+    .assign((r) => ({
+      pull: when([[r.open_pull.notNull(), r.open_pull]], r.merged_pull),
+      candidate_at: r.open_updated_at.fillNull(r.updated_at),
+    }))
+    .assign((r) => ({
+      active_at: when([[r.candidate_at.gt(r.updated_at), r.candidate_at]], r.updated_at),
+    }));
+
+/** Latest workflow run per `(head_sha, workflow)` aggregated to commit CI status via `latestBy` + `when` (#80). */
+const latestCommitCi = () =>
+  runs
+    .filter((r) => r.head_sha.ne(""))
+    .latestBy({ key: ["head_sha", "workflow"], orderBy: ["created_at", "id"] })
+    .groupBy("head_sha")
+    .agg((r) => ({
+      failed: count().where(r.conclusion.isIn(["failure", "timed_out", "startup_failure"])),
+      pending: count().where(r.status.ne("completed")),
+      passed: count().where(r.conclusion.eq("success")),
+    }))
+    .select((r) => ({
+      head_sha: r.head_sha,
+      ci: when(
+        [
+          [r.failed.gt(0), lit("failing", t.String)],
+          [r.pending.gt(0), lit("pending", t.String)],
+          [r.passed.gt(0), lit("passing", t.String)],
+        ],
+        lit("none", t.String),
+      ),
+    }));
+
+/** Pull requests enriched with `ci` computed via `pulls.leftJoin(runs)` on `head_sha` (#80). */
+export const pullsWithCi = () =>
+  pulls
+    .leftJoin(latestCommitCi(), { on: "head_sha" })
+    .assign((r) => ({ ci: r.ci.fillNull("none") }));
 
 export interface Question {
   readonly id: string;
@@ -30,15 +112,15 @@ export const questions: readonly Question[] = [
     id: "plan",
     asks: "Where does each milestone stand?",
     frame: () =>
-      issues
+      issuesWithStatus()
         .filter((r) => r.milestone.ne(""))
         .groupBy("milestone")
         .agg((r) => ({
-          done: count().where(r.status.is.done),
-          doing: count().where(r.status.is.doing),
-          ready: count().where(r.status.is.ready),
-          blocked: count().where(r.status.is.blocked),
-          dropped: count().where(r.status.is.dropped),
+          done: count().where(r.status.eq("done")),
+          doing: count().where(r.status.eq("doing")),
+          ready: count().where(r.status.eq("ready")),
+          blocked: count().where(r.status.eq("blocked")),
+          dropped: count().where(r.status.eq("dropped")),
           total: count(),
         }))
         .sortBy("milestone"),
@@ -47,8 +129,8 @@ export const questions: readonly Question[] = [
     id: "next",
     asks: "What can be picked up now?",
     frame: () =>
-      issues
-        .filter((r) => [r.status.is.ready, r.milestone.ne(""), r.owner.not()])
+      issuesWithStatus()
+        .filter((r) => [r.status.eq("ready"), r.milestone.ne(""), r.owner.not()])
         .select("number", "title", "kind", "milestone")
         .sortBy("milestone", "number")
         .limit(10),
@@ -57,7 +139,7 @@ export const questions: readonly Question[] = [
     id: "owner",
     asks: "What is waiting on the owner?",
     frame: () =>
-      issues
+      issuesWithStatus()
         .filter((r) => [r.state.is.open, r.owner])
         .select("number", "title", "status")
         .sortBy("number"),
@@ -67,7 +149,7 @@ export const questions: readonly Question[] = [
     asks: "Which issues carry both the owner and kind:decision labels, and how many labels does each have?",
     // Exercises A18 Array lowerings (`arr.contains` and `arr.len`) on `issues.labels` (#152).
     frame: () =>
-      issues
+      issuesWithStatus()
         .filter((r) => [r.labels.arr.contains("owner"), r.labels.arr.contains("kind:decision")])
         .select((r) => ({ number: r.number, title: r.title, status: r.status, label_count: r.labels.arr.len() }))
         .sortBy("number"),
@@ -85,7 +167,7 @@ export const questions: readonly Question[] = [
     id: "doing",
     asks: "What is in flight, who holds it, and has the claim gone stale?",
     frame: () =>
-      issues
+      issuesWithPull()
         .filter({ status: "doing" })
         .assign((r) => ({ stale: r.active_at.lt(ago(`${STALE_DAYS}d`)) }))
         .select("number", "title", "milestone", "assignee", "pull", "stale")
@@ -95,7 +177,7 @@ export const questions: readonly Question[] = [
     id: "open-pulls",
     asks: "Which pull requests are open, how long have they been open, and what is their CI status?",
     frame: () =>
-      pulls
+      pullsWithCi()
         .filter({ state: "open" })
         .select((r) => ({
           number: r.number,
@@ -110,11 +192,11 @@ export const questions: readonly Question[] = [
     id: "closing",
     asks: "Which open pull requests link a closing issue, and what is that issue's status?",
     // Mapped-key join (`on: { closes: "number" }`) with `issues` annotated `uniqueKeys: true` (§8.4, decision 0108):
-    // no left-side renaming projection and no `expect: "m:1"` override required; `issues` projects scalar columns (decision 0051, #194).
+    // `issuesWithStatus()` preserves `uniqueKeys` through its m:1 `openBlockers` leftJoin, so no `expect: "m:1"` override is required; `select` drops non-scalar `labels` (decision 0051, #194).
     frame: () =>
       pulls
         .filter({ state: "open" }, (r) => r.closes.notNull())
-        .leftJoin(issues.select("number", "title", "status", "milestone"), { on: { closes: "number" } })
+        .leftJoin(issuesWithStatus().select("number", "title", "status", "milestone"), { on: { closes: "number" } })
         .select({ pull: "number", title: "title", number: "closes", closes_title: "title_right", status: "status", milestone: "milestone" })
         .sortBy("pull"),
   },
@@ -127,7 +209,7 @@ export const questions: readonly Question[] = [
         .filter({ state: "open" }, (r) => r.closes.notNull())
         .select({ pull: "number", number: "closes" })
         .expect(law.unique("pull"), { check: true })
-        .leftJoin(issues.select("number", "status"), { on: "number", expect: "m:1", validate: true })
+        .leftJoin(issuesWithStatus().select("number", "status"), { on: "number", expect: "m:1", validate: true })
         .sortBy("pull"),
   },
   {
@@ -136,7 +218,7 @@ export const questions: readonly Question[] = [
     // Exercises SYN1 ergonomics end to end: record-shorthand filter with array isIn, mapped-key antiJoin,
     // record-shorthand select rename/project, and callback sortBy with .asc()/.desc().
     frame: () =>
-      issues
+      issuesWithStatus()
         .filter({ state: "open", status: ["ready", "doing"] }, (r) => r.milestone.ne(""))
         .antiJoin(pulls.filter({ state: "open" }, (r) => r.closes.notNull()), { on: { number: "closes" } })
         .select({ issue: "number", title: "title", milestone: "milestone", status: "status" })
@@ -185,7 +267,7 @@ export const questions: readonly Question[] = [
     asks: "What closed in the last seven days?",
     // Trailing 7-day window on `closed_at` up to `now` (§11.3).
     frame: () =>
-      issues
+      issuesWithPull()
         .last(`${CLOSED_DAYS}d`, { on: "closed_at" })
         .filter({ state: "closed" })
         .select("number", "title", "status", "pull", "closed_at")
@@ -220,12 +302,12 @@ export const questions: readonly Question[] = [
     id: "friction",
     asks: "How much friction has dogfooding found, and how much is fixed?",
     frame: () =>
-      issues
+      issuesWithStatus()
         .filter({ kind: "friction" })
         .agg((r) => ({
           found: count(),
-          fixed: count().where(r.status.is.done),
-          dropped: count().where(r.status.is.dropped),
+          fixed: count().where(r.status.eq("done")),
+          dropped: count().where(r.status.eq("dropped")),
           open: count().where(r.state.is.open),
         })),
   },
@@ -234,20 +316,20 @@ export const questions: readonly Question[] = [
     asks: "Is CI fast and green?",
     frame: () =>
       sdb.chdf.runs
-        .summarize({ by: "workflow", measures: ["runs", "failed", "mean_s", "p95_s", "slowest_s"] })
+        .summarize({ where: { status: "completed" }, by: "workflow", measures: ["runs", "failed", "mean_s", "p95_s", "slowest_s"] })
         // Grouping proves one row per workflow; any change breaking that fails compilation with E-LAW (§8.3).
         .expect(law.unique("workflow")),
   },
   {
     id: "ci-rates",
     asks: "What is each workflow's failure rate and duration spread relative to its mean?",
-    frame: () => sdb.chdf.runs.summarize({ by: "workflow", measures: ["runs", "fail_rate", "range_ratio"] }),
+    frame: () => sdb.chdf.runs.summarize({ where: { status: "completed" }, by: "workflow", measures: ["runs", "fail_rate", "range_ratio"] }),
   },
   {
     id: "ci-spread",
     asks: "How variable is each workflow's runtime (standard deviation and distinct duration count)?",
     frame: () =>
-      runs
+      completedRuns()
         .groupBy("workflow")
         .agg((r) => ({ runs: count(), sd_s: r.duration_s.std(), durations: r.duration_s.count().distinct() }))
         .sortBy("workflow"),
@@ -272,7 +354,7 @@ export const questions: readonly Question[] = [
     id: "off-budget",
     asks: "Which runs deviated furthest from one minute (faster or slower)?",
     frame: () =>
-      runs
+      completedRuns()
         .select((r) => ({ id: r.id, workflow: r.workflow, off_s: r.duration_s.sub(60).abs() }))
         .sortBy(desc("off_s"), "id")
         .limit(3),
@@ -282,7 +364,7 @@ export const questions: readonly Question[] = [
     asks: "How long was each workflow's slowest run, split into whole minutes and remaining seconds?",
     // Integer `floordiv` and `mod` (S14, decision 0045, #32): 60 inherits UInt32 in both fluent and `expr` form (§5.4).
     frame: () =>
-      runs
+      completedRuns()
         .groupBy("workflow")
         .agg((r) => ({ slowest_s: r.duration_s.max() }))
         .select((r) => ({ workflow: r.workflow, minutes: r.slowest_s.floordiv(60), seconds: expr`slowest_s % 60` }))
@@ -293,7 +375,7 @@ export const questions: readonly Question[] = [
     asks: "When did each workflow's slowest run start and how did it end (breaking ties by earliest run)?",
     // Mixed-direction ordering (#210): longest first, then earliest `created_at` and lowest `id` for total order.
     frame: () =>
-      runs
+      completedRuns()
         .groupBy("workflow")
         .agg((r) => {
           const slowest = { orderBy: [desc("duration_s"), "created_at", "id"] };
@@ -331,7 +413,7 @@ export const questions: readonly Question[] = [
     asks: "How did each workflow's latest run end, when did it start, and what is its exponentially weighted mean duration?",
     // Uses model roles (`created_at`, `id`) for total order (§8.5); `ewm` halves weight every 5 runs.
     frame: () =>
-      runs
+      completedRuns()
         .groupBy("workflow")
         .agg((r) => ({
           conclusion: r.conclusion.last(),
@@ -348,7 +430,7 @@ export const questions: readonly Question[] = [
     asks: "What is each workflow's cumulative CI runtime, run by run?",
     // Resolves default ordering (`created_at`, `id`) from model roles (§8.5).
     frame: () =>
-      runs
+      completedRuns()
         .assign((r) => ({ total_s: r.duration_s.sum().cum({ by: "workflow" }) }))
         .select("workflow", "created_at", "id", "duration_s", "total_s")
         .sortBy("workflow", "created_at", "id"),
@@ -359,7 +441,7 @@ export const questions: readonly Question[] = [
     asks: "What is each workflow's rolling 3-run mean duration (once at least 3 runs exist)?",
     // Resolves default ordering from model roles (§8.5).
     frame: () =>
-      runs
+      completedRuns()
         .assign((r) => ({ last3_s: r.duration_s.mean().roll({ rows: 3, by: "workflow", minPeriods: 3 }) }))
         .select("workflow", "created_at", "id", "duration_s", "last3_s")
         .sortBy("workflow", "created_at", "id"),
@@ -369,7 +451,7 @@ export const questions: readonly Question[] = [
     id: "slowest-runs",
     asks: "What were each workflow's three slowest runs (with ties sharing a rank)?",
     frame: () =>
-      runs
+      completedRuns()
         .assign({ place: rank({ orderBy: desc("duration_s") }).over({ by: "workflow" }) })
         .filter(where`place <= 3`)
         .select("workflow", "place", "id", "duration_s")
@@ -382,7 +464,7 @@ export const questions: readonly Question[] = [
     // Exercises T4 `diff()` (taking `by: ["workflow"]` and `orderBy: ["created_at", "id"]` from roles, §8.5)
     // composed with `latestBy()` (taking every attribute from one winning row, S10).
     frame: () =>
-      runs
+      completedRuns()
         .assign((r) => ({ delta_s: r.duration_s.diff() }))
         .latestBy({ key: "workflow", orderBy: ["created_at", "id"] })
         .select("workflow", "id", "created_at", "conclusion", "duration_s", "delta_s")
@@ -398,18 +480,18 @@ export const questions: readonly Question[] = [
     id: "ci-week",
     asks: "How has CI behaved over the last seven days?",
     // Resolves `last: "7d"` against the table's `eventTime` role (`created_at`, §8.5).
-    frame: () => sdb.chdf.runs.summarize({ last: "7d", by: "conclusion", measures: ["runs"] }),
+    frame: () => sdb.chdf.runs.summarize({ where: { status: "completed" }, last: "7d", by: "conclusion", measures: ["runs"] }),
   },
   {
     id: "ci-hours",
     asks: "At which hour of the day, in UTC, do CI runs start, and how many of them fail?",
-    frame: () => sdb.chdf.runs.summarize({ by: "hour", measures: ["runs", "failed"] }),
+    frame: () => sdb.chdf.runs.summarize({ where: { status: "completed" }, by: "hour", measures: ["runs", "failed"] }),
   },
   {
     id: "ci-trend",
     asks: "For each workflow run, what is the trailing 7-day mean duration and percent change from the previous run?",
     frame: () =>
-      runs
+      completedRuns()
         .assign((r) => ({
           week_mean_s: r.duration_s.mean().roll({ window: "7d", on: "created_at", by: "workflow" }),
           change: r.duration_s.pctChange(1, { by: "workflow", orderBy: ["created_at", "id"] }),
@@ -430,7 +512,7 @@ export const questions: readonly Question[] = [
     id: "slow-days",
     asks: "Which days had CI runs slower than twice the mean?",
     frame: () =>
-      runs
+      completedRuns()
         .assign((r) => ({ mean_s: r.duration_s.mean().over({ by: "workflow" }) }))
         .filter(where`duration_s > mean_s * 2`)
         .select("workflow", "created_at", "duration_s"),
@@ -461,7 +543,7 @@ export const questions: readonly Question[] = [
     frame: () =>
       pulls
         .filter((r) => r.state.is.merged)
-        .asofJoin(runs, {
+        .asofJoin(completedRuns(), {
           time: ["merged_at", "created_at"],
           tolerance: "24h",
           tieBreak: "id",
@@ -474,7 +556,7 @@ export const questions: readonly Question[] = [
     id: "ci-bars",
     asks: "For each workflow and day, what were the opening, slowest, fastest, and closing CI durations and run count?",
     frame: () =>
-      runs
+      completedRuns()
         .pipe(
           ts.ohlcv({
             on: "created_at",
@@ -500,11 +582,11 @@ export const questions: readonly Question[] = [
     id: "issue-pull-coverage",
     asks: "Across open issues in a milestone and open pull requests linked to an issue, which appear on both sides or on only one?",
     frame: () =>
-      issues
+      issuesWithStatus()
         .filter({ state: "open" }, (r) => r.milestone.ne(""))
         .select({ issue: "number", title: "title", status: "status" })
         .join(
-          pulls
+          pullsWithCi()
             .filter({ state: "open" }, (r) => r.closes.notNull())
             .select({ issue: "closes", pull: "number", ci: "ci" }),
           { on: "issue", how: "full" },
@@ -515,7 +597,7 @@ export const questions: readonly Question[] = [
     id: "ci-hindsight",
     asks: "For each workflow run, how did its trailing 3-run mean compare to the next run's duration in hindsight?",
     frame: () =>
-      runs
+      completedRuns()
         .assign((r) => ({
           prev3_mean_s: r.duration_s.mean().roll({ rows: 3, by: "workflow", orderBy: ["created_at", "id"] }),
           next_duration_s: r.duration_s.shift(-1, { by: "workflow", orderBy: ["created_at", "id"] }),
@@ -547,7 +629,7 @@ export const questions: readonly Question[] = [
     asks: "Which open issues match an optional title substring or SQL LIKE pattern?",
     // Exercises parameterized str.contains and str.like with optional parameters behind S26 presence flags (#155, decision 0110).
     frame: () =>
-      issues
+      issuesWithStatus()
         .filter({ state: "open" }, (r) => [r.title.str.contains(param.optional("q")), r.title.str.like(param.optional("pat"))])
         .select("number", "title", "milestone", "status")
         .sortBy("number"),

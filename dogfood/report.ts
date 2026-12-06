@@ -13,9 +13,11 @@
 //   4 native    collect() returns typed results over chdf's transport
 
 import { appendFileSync, readFileSync } from "node:fs";
-import type { Capabilities, CausalCertificate, Table } from "../spec/contracts.ts";
+import type { AnyFrame, Capabilities, CausalCertificate, Table } from "../spec/contracts.ts";
+import { missingLowerings } from "../src/bind.ts";
 import { buildConnection } from "../src/connect.ts";
-import { ChdfError } from "../src/index.ts";
+import { ChdfError, build } from "../src/index.ts";
+import type { PlanNode } from "../src/plan.ts";
 import { toSource } from "../src/source.ts";
 import { said } from "../src/info.ts";
 import { parseBudgets } from "../tools/budgets.ts";
@@ -33,8 +35,10 @@ export interface Answer {
   readonly id: string;
   readonly asks: string;
   readonly rung: 1 | 2 | 3 | 4;
-  /** Rung 1: missing capability reported by E-CAPABILITY. */
+  /** Rung 1: missing capability (or semicolon-joined list of every missing lowering in plan order, #153). */
   readonly waits?: string;
+  /** Rung 1: every distinct missing lowering the question waits for, in plan order (#153). */
+  readonly waitsAll?: readonly string[];
   readonly sql?: string;
   /** Canonical source for the query plan (spec §5.4), when the plan builds. */
   readonly source?: string;
@@ -96,10 +100,78 @@ function tableToRows(result: Table<Record<string, never>>): Row[] {
   return out;
 }
 
+const capabilityReason = (error: ChdfError): string =>
+  error.message.replace(/^E-CAPABILITY: /, "").replace(/ is specified but not implemented yet\..*$/, "");
+
+/**
+ * Collects every distinct missing lowering a frame waits for, in plan order (#153).
+ * Starts with structural/AST lowerings from `missingLowerings(plan)` (source-first, left-to-right),
+ * then also probes individual columns/measures on `project`/`aggregate` nodes when compilation failed
+ * on a type-dependent Pass 1 lowering refusal (e.g. two columns hitting different Decimal refusals).
+ */
+export function allMissingLowerings(frame: AnyFrame, now: string, firstReason?: string): string[] {
+  const ir = frame.toIR() as { readonly root: PlanNode };
+  const root = ir.root;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (reason: string): void => {
+    if (!seen.has(reason)) {
+      seen.add(reason);
+      out.push(reason);
+    }
+  };
+  for (const reason of missingLowerings(root)) add(reason);
+  // If Pass 1 rejected a type-dependent lowering not caught by the structural walker, probe per-expression
+  // in plan order so every column/measure/predicate's missing lowering is reported, not just the first.
+  if (firstReason && !seen.has(firstReason)) {
+    const probePlan = (node: PlanNode): void => {
+      try {
+        (build.frame(node as never, frame) as unknown as { sql(o?: { now?: string }): unknown }).sql({ now });
+      } catch (error) {
+        if (error instanceof ChdfError && error.code === "E-CAPABILITY") add(capabilityReason(error));
+      }
+    };
+    const walkTypeRefusals = (node: PlanNode): void => {
+      const anyNode = node as PlanNode & { source?: PlanNode; left?: PlanNode; right?: PlanNode; inputs?: readonly PlanNode[] };
+      if (anyNode.source && typeof anyNode.source === "object" && "kind" in anyNode.source) walkTypeRefusals(anyNode.source);
+      if (anyNode.left && typeof anyNode.left === "object" && "kind" in anyNode.left) walkTypeRefusals(anyNode.left);
+      if (anyNode.right && typeof anyNode.right === "object" && "kind" in anyNode.right) walkTypeRefusals(anyNode.right);
+      if (Array.isArray(anyNode.inputs)) for (const inp of anyNode.inputs) walkTypeRefusals(inp);
+      if (node.kind === "project") {
+        for (const expr of node.exprs) probePlan({ ...node, exprs: [expr] });
+      } else if (node.kind === "filter") {
+        for (const pred of node.predicates) probePlan({ ...node, predicates: [pred] });
+      } else if (node.kind === "aggregate") {
+        for (const m of node.measures) probePlan({ ...node, measures: [m] });
+      } else {
+        probePlan(node);
+      }
+    };
+    walkTypeRefusals(root);
+    add(firstReason);
+  } else if (firstReason) {
+    add(firstReason);
+  }
+  return out;
+}
+
+/** Counts, for each missing lowering, how many rung-1 questions it holds back, sorted descending by count (#153). */
+export function waitsSummary(answers: readonly Answer[]): readonly { readonly lowering: string; readonly count: number }[] {
+  const counts = new Map<string, number>();
+  for (const a of answers) {
+    if (a.rung !== 1) continue;
+    const list = a.waitsAll ?? (a.waits ? [a.waits] : []);
+    for (const lowering of new Set(list)) counts.set(lowering, (counts.get(lowering) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([lowering, count]) => ({ lowering, count }))
+    .sort((a, b) => b.count - a.count || (a.lowering < b.lowering ? -1 : a.lowering > b.lowering ? 1 : 0));
+}
+
 /** `now` anchors relative-time queries (`stale`, last 7 days) to either the fixture timestamp or the live run time. */
 export async function ask(question: Question, engine: Engine, now: string): Promise<Answer> {
   const { id, asks } = question;
-  let frame;
+  let frame: AnyFrame | undefined;
   let compiled;
   let source: string | undefined;
   try {
@@ -108,7 +180,11 @@ export async function ask(question: Question, engine: Engine, now: string): Prom
     // Pass one shared timestamp to every query; only relative-time queries consume it (§11.3).
     compiled = frame.sql({ now });
   } catch (error) {
-    if (error instanceof ChdfError && error.code === "E-CAPABILITY") return { id, asks, rung: 1, ...(source === undefined ? {} : { source }), waits: error.message.replace(/^E-CAPABILITY: /, "").replace(/ is specified but not implemented yet\..*$/, "") };
+    if (error instanceof ChdfError && error.code === "E-CAPABILITY") {
+      const first = capabilityReason(error);
+      const waitsAll = frame ? allMissingLowerings(frame, now, first) : [first];
+      return { id, asks, rung: 1, ...(source === undefined ? {} : { source }), waits: waitsAll.join("; "), waitsAll };
+    }
     throw error;
   }
   const { sql, params, planHash } = compiled;
@@ -221,11 +297,11 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
     described(),
     "## The tool",
     "",
-    `**${built.built} of ${built.total}** specified contract members are built (${percent}%), verified by probing the library against the contracts.`,
+    `**${built.built} of ${built.total}** specified contract members are built (${percent}%; **${built.compiles}** plan-building members compile via \`sql()\`), verified by probing the library against the contracts.`,
     "",
-    "| area | built | specified |",
-    "| --- | --- | --- |",
-    ...built.groups.map((g) => `| ${g.group} | ${g.built} | ${g.total} |`),
+    "| area | compiles | built | specified |",
+    "| --- | --- | --- | --- |",
+    ...built.groups.map((g) => `| ${g.group} | ${g.compiles} | ${g.built} | ${g.total} |`),
     "",
     section("owed", "Unbuilt contract members by package", "_All specified contract members are built._"),
     "### Causal checks (time-dependent questions)",
@@ -252,8 +328,23 @@ export function render(answers: readonly Answer[], built: Coverage, source: stri
     "",
     "| question | rung | waits for |",
     "| --- | --- | --- |",
-    ...answers.map((a) => `| ${a.asks} | ${a.rung} ${RUNG[a.rung]} | ${a.rung === 1 ? `\`${a.waits}\`` : a.error ?? ""} |`),
+    ...answers.map((a) => {
+      const waitsCell = a.rung === 1 ? (a.waitsAll ?? (a.waits ? [a.waits] : [])).map((w) => `\`${w}\``).join("; ") : a.error ?? "";
+      return `| ${a.asks} | ${a.rung} ${RUNG[a.rung]} | ${waitsCell} |`;
+    }),
     "",
+    ...(() => {
+      const held = waitsSummary(answers);
+      if (!held.length) return [];
+      return [
+        "### Missing lowerings holding questions back",
+        "",
+        "| lowering | questions |",
+        "| --- | --- |",
+        ...held.map(({ lowering, count }) => `| \`${lowering}\` | ${count} |`),
+        "",
+      ];
+    })(),
   ]
     .filter((line, i, all) => !(line === "" && all[i - 1] === ""))
     .join("\n");

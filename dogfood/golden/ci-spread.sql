@@ -3,10 +3,12 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
 --     .groupBy(workflow: workflow).agg(runs: count(), sd_s: duration_s.std(ddof: 1), durations: duration_s.count().distinct())
 --     .sortBy(workflow.asc())
--- plan c52b27577c4a9bf0c888289b06ced475
-SELECT _chdf_0.`workflow` AS `workflow`, count() AS `runs`, if(count(_chdf_0.`duration_s`) >= 2, stddevSampStable(_chdf_0.`duration_s`), NULL) AS `sd_s`, uniqExact(_chdf_0.`duration_s`) AS `durations` FROM `chdf`.`runs` AS _chdf_0 GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
+-- plan b5cfab861574fcf51f3f66f0c414db5a
+SELECT _chdf_0.`workflow` AS `workflow`, count() AS `runs`, if(count(_chdf_0.`duration_s`) >= 2, stddevSampStable(_chdf_0.`duration_s`), NULL) AS `sd_s`, uniqExact(_chdf_0.`duration_s`) AS `durations` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
 -- on the fixture:
 --   workflow	runs	sd_s	durations
 --   ci	6	8.863783992554572	6

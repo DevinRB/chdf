@@ -1,8 +1,8 @@
 {
   "snapshotVersion": "0.5",
   "serverVersion": "26.11.1.1",
-  "pulledAt": "2026-12-05T03:10:15Z",
-  "catalogVersion": "97100cbe8fc9b4384352e7b0643ea512",
+  "pulledAt": "2026-12-06T23:23:40Z",
+  "catalogVersion": "ba7da1bc2ac686da5b84829f49ab70a3",
   "tables": [
     {
       "database": "chdf",
@@ -36,8 +36,17 @@
           "domain": {"list":{"standing":"closed","sources":["type"],"values":[{"value":"open"},{"value":"closed"}]}}
         },
         {
-          "name": "kind",
+          "name": "dropped",
           "position": 4,
+          "typeText": "Bool",
+          "dtype": {"kind":"bool"},
+          "comment": "Closed as not planned or as a duplicate (state_reason in not_planned, duplicate).",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {"list":{"standing":"closed","sources":["type"],"values":[{"value":"true"},{"value":"false"}]}}
+        },
+        {
+          "name": "kind",
+          "position": 5,
           "typeText": "LowCardinality(String)",
           "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
           "comment": "From the kind:* label.",
@@ -52,35 +61,15 @@
         },
         {
           "name": "milestone",
-          "position": 5,
+          "position": 6,
           "typeText": "LowCardinality(String)",
           "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
           "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
           "domain": {}
         },
         {
-          "name": "status",
-          "position": 6,
-          "typeText": "Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5)",
-          "dtype": {"kind":"enum","bits":8,"members":[["ready",1],["doing",2],["blocked",3],["done",4],["dropped",5]]},
-          "comment": "Derived on export: closed is done, or dropped when it was closed as not planned or as a duplicate; the doing label is doing; open with an open need is blocked; else ready.",
-          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
-          "domain": {
-            "list": {"standing":"closed","sources":["type"],"values":[{"value":"ready"},{"value":"doing"},{"value":"blocked"},{"value":"done"},{"value":"dropped"}]}
-          }
-        },
-        {
-          "name": "blocked_by",
-          "position": 7,
-          "typeText": "UInt16",
-          "dtype": {"kind":"int","bits":16,"signed":false},
-          "comment": "How many open issues it needs: the Needs: line of its body and GitHub's blocked-by relation, each issue once.",
-          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
-          "domain": {}
-        },
-        {
           "name": "assignee",
-          "position": 8,
+          "position": 7,
           "typeText": "LowCardinality(String)",
           "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
           "comment": "Who holds the claim: the first assignee, or empty when nobody is assigned.",
@@ -88,17 +77,8 @@
           "domain": {}
         },
         {
-          "name": "pull",
-          "position": 9,
-          "typeText": "Nullable(UInt32)",
-          "dtype": {"kind":"nullable","inner":{"kind":"int","bits":32,"signed":false}},
-          "comment": "The pull request that says it closes this: an open one if there is one, else the last merged.",
-          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
-          "domain": {}
-        },
-        {
           "name": "owner",
-          "position": 10,
+          "position": 8,
           "typeText": "Bool",
           "dtype": {"kind":"bool"},
           "comment": "The owner label: a choice or an account only the repository owner has.",
@@ -107,7 +87,7 @@
         },
         {
           "name": "labels",
-          "position": 11,
+          "position": 9,
           "typeText": "Array(LowCardinality(String))",
           "dtype": {"kind":"array","item":{"kind":"lowCardinality","inner":{"kind":"string"}}},
           "comment": "All labels on the issue.",
@@ -116,24 +96,24 @@
         },
         {
           "name": "created_at",
-          "position": 12,
+          "position": 10,
           "typeText": "DateTime('UTC')",
           "dtype": {"kind":"datetime","timezone":"UTC"},
           "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
           "domain": {}
         },
         {
-          "name": "active_at",
-          "position": 13,
+          "name": "updated_at",
+          "position": 11,
           "typeText": "DateTime('UTC')",
           "dtype": {"kind":"datetime","timezone":"UTC"},
-          "comment": "The last activity on the issue, or on the open pull request that closes it.",
+          "comment": "Last update timestamp on the issue itself.",
           "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
           "domain": {}
         },
         {
           "name": "closed_at",
-          "position": 14,
+          "position": 12,
           "typeText": "Nullable(DateTime('UTC'))",
           "dtype": {"kind":"nullable","inner":{"kind":"datetime","timezone":"UTC"}},
           "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
@@ -142,7 +122,7 @@
       ],
       "constraints": [],
       "roles": {
-        "inferred": {"dimensions":[["state",{}],["kind",{}],["milestone",{}],["status",{}],["assignee",{}],["owner",{}]]},
+        "inferred": {"dimensions":[["state",{}],["dropped",{}],["kind",{}],["milestone",{}],["assignee",{}],["owner",{}]]},
         "annotated": {
           "dimensions": [["kind",{"values":["package","experiment","decision","friction","bug"]}]],
           "uniqueKeys": true,
@@ -316,6 +296,53 @@
     },
     {
       "database": "chdf",
+      "table": "needs",
+      "engine": "Memory",
+      "sortingKey": [],
+      "primaryKey": [],
+      "columns": [
+        {
+          "name": "issue",
+          "position": 1,
+          "typeText": "UInt32",
+          "dtype": {"kind":"int","bits":32,"signed":false},
+          "comment": "The issue that declares or carries the dependency.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "blocker_issue",
+          "position": 2,
+          "typeText": "Nullable(UInt32)",
+          "dtype": {"kind":"nullable","inner":{"kind":"int","bits":32,"signed":false}},
+          "comment": "The blocking issue number in this repository, or NULL for a cross-repository blocker.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "blocker_key",
+          "position": 3,
+          "typeText": "String",
+          "dtype": {"kind":"string"},
+          "comment": "Unique key for the blocker: its number in this repository, or repository_url#number for another repository.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "external_open",
+          "position": 4,
+          "typeText": "Bool",
+          "dtype": {"kind":"bool"},
+          "comment": "Whether a cross-repository blocker is open according to GitHub; false for in-repository blockers.",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {"list":{"standing":"closed","sources":["type"],"values":[{"value":"true"},{"value":"false"}]}}
+        }
+      ],
+      "constraints": [],
+      "roles": {"inferred":{"dimensions":[["external_open",{}]]},"annotated":{}}
+    },
+    {
+      "database": "chdf",
       "table": "pulls",
       "engine": "Memory",
       "sortingKey": [],
@@ -354,15 +381,16 @@
           "domain": {}
         },
         {
-          "name": "merged_at",
+          "name": "updated_at",
           "position": 5,
-          "typeText": "Nullable(DateTime('UTC'))",
-          "dtype": {"kind":"nullable","inner":{"kind":"datetime","timezone":"UTC"}},
+          "typeText": "DateTime('UTC')",
+          "dtype": {"kind":"datetime","timezone":"UTC"},
+          "comment": "Last update timestamp on the pull request.",
           "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
           "domain": {}
         },
         {
-          "name": "closed_at",
+          "name": "merged_at",
           "position": 6,
           "typeText": "Nullable(DateTime('UTC'))",
           "dtype": {"kind":"nullable","inner":{"kind":"datetime","timezone":"UTC"}},
@@ -370,8 +398,16 @@
           "domain": {}
         },
         {
-          "name": "closes",
+          "name": "closed_at",
           "position": 7,
+          "typeText": "Nullable(DateTime('UTC'))",
+          "dtype": {"kind":"nullable","inner":{"kind":"datetime","timezone":"UTC"}},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "closes",
+          "position": 8,
           "typeText": "Nullable(UInt32)",
           "dtype": {"kind":"nullable","inner":{"kind":"int","bits":32,"signed":false}},
           "comment": "The first issue its body says it closes (Closes #n).",
@@ -379,18 +415,18 @@
           "domain": {}
         },
         {
-          "name": "ci",
-          "position": 8,
-          "typeText": "Enum8('passing' = 1, 'failing' = 2, 'pending' = 3, 'none' = 4)",
-          "dtype": {"kind":"enum","bits":8,"members":[["passing",1],["failing",2],["pending",3],["none",4]]},
-          "comment": "The workflow runs on its head commit: any failed, else any unfinished, else any passed.",
+          "name": "head_sha",
+          "position": 9,
+          "typeText": "String",
+          "dtype": {"kind":"string"},
+          "comment": "Head commit SHA of the pull request.",
           "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
-          "domain": {"list":{"standing":"closed","sources":["type"],"values":[{"value":"passing"},{"value":"failing"},{"value":"pending"},{"value":"none"}]}}
+          "domain": {}
         }
       ],
       "constraints": [],
       "roles": {
-        "inferred": {"dimensions":[["state",{}],["ci",{}]]},
+        "inferred": {"dimensions":[["state",{}]]},
         "annotated": {
           "dimensions": [["closes",{"labels":{"attribute":"title","dictionary":"chdf.issue_labels"}}]],
           "uniqueKeys": true,
@@ -535,8 +571,17 @@
           "domain": {}
         },
         {
-          "name": "conclusion",
+          "name": "status",
           "position": 4,
+          "typeText": "LowCardinality(String)",
+          "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
+          "comment": "Workflow run status (completed, in_progress, queued, etc.).",
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "conclusion",
+          "position": 5,
           "typeText": "LowCardinality(String)",
           "dtype": {"kind":"lowCardinality","inner":{"kind":"string"}},
           "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
@@ -544,7 +589,7 @@
         },
         {
           "name": "created_at",
-          "position": 5,
+          "position": 6,
           "typeText": "DateTime('UTC')",
           "dtype": {"kind":"datetime","timezone":"UTC"},
           "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
@@ -552,16 +597,25 @@
         },
         {
           "name": "duration_s",
-          "position": 6,
+          "position": 7,
           "typeText": "UInt32",
           "dtype": {"kind":"int","bits":32,"signed":false},
+          "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
+          "domain": {}
+        },
+        {
+          "name": "head_sha",
+          "position": 8,
+          "typeText": "String",
+          "dtype": {"kind":"string"},
+          "comment": "Head commit SHA the workflow run executed on.",
           "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
           "domain": {}
         }
       ],
       "constraints": [],
       "roles": {
-        "inferred": {"dimensions":[["workflow",{}],["event",{}],["conclusion",{}]]},
+        "inferred": {"dimensions":[["workflow",{}],["event",{}],["status",{}],["conclusion",{}]]},
         "annotated": {
           "dimensions": [["conclusion",{"values":["success","failure","cancelled","skipped"]}]],
           "measures": [["duration_s",{"unit":"s","kind":"additive"}]],

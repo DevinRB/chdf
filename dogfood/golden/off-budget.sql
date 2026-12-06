@@ -3,12 +3,14 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
 --     .select(id: id, workflow: workflow, off_s: duration_s.sub(60:UInt32).abs())
 --     .sortBy(off_s.desc(), id.asc())
 --     .limit(3)
--- plan e59fd77fe1821b96526d823ca60b9c8a
-SELECT _chdf_0.`id` AS `id`, _chdf_0.`workflow` AS `workflow`, abs((_chdf_0.`duration_s` - {_chdf_p0:UInt32})) AS `off_s` FROM `chdf`.`runs` AS _chdf_0 ORDER BY abs((_chdf_0.`duration_s` - {_chdf_p0:UInt32})) DESC NULLS LAST, _chdf_0.`id` ASC NULLS LAST LIMIT 3
--- _chdf_p0 UInt32 = "60"
+-- plan 1687f8d4382462a5788bfdfd753f5d66
+SELECT _chdf_0.`id` AS `id`, _chdf_0.`workflow` AS `workflow`, abs((_chdf_0.`duration_s` - {_chdf_p1:UInt32})) AS `off_s` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) ORDER BY abs((_chdf_0.`duration_s` - {_chdf_p1:UInt32})) DESC NULLS LAST, _chdf_0.`id` ASC NULLS LAST LIMIT 3
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 UInt32 = "60"
 -- on the fixture:
 --   id	workflow	off_s
 --   105	dogfood	30

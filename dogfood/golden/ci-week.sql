@@ -4,10 +4,12 @@
 --   chdf 0.5.0
 --   scan(chdf, runs)
 --     .filter(created_at.ge(ago(1w)).and(created_at.lt(now())))
+--     .filter(status.eq('completed':String))
 --     .groupBy(conclusion: conclusion).agg(runs: count())
 --     .sortBy(conclusion.asc())
--- plan 8e9342af859cf4832f72b5ba8823cd9d
-SELECT _chdf_0.`conclusion` AS `conclusion`, count() AS `runs` FROM `chdf`.`runs` AS _chdf_0 WHERE ((_chdf_0.`created_at` >= {_chdf_ago0:DateTime64(9, 'UTC')}) AND (_chdf_0.`created_at` < {_chdf_now:DateTime64(9, 'UTC')})) GROUP BY _chdf_0.`conclusion` ORDER BY _chdf_0.`conclusion` ASC NULLS LAST
+-- plan 3726b9682124c1b02eb642be3753092e
+SELECT _chdf_0.`conclusion` AS `conclusion`, count() AS `runs` FROM `chdf`.`runs` AS _chdf_0 WHERE ((_chdf_0.`created_at` >= {_chdf_ago0:DateTime64(9, 'UTC')}) AND (_chdf_0.`created_at` < {_chdf_now:DateTime64(9, 'UTC')})) AND (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY _chdf_0.`conclusion` ORDER BY _chdf_0.`conclusion` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
 -- _chdf_ago0 DateTime64(9, 'UTC') = "1795003200000000000"
 -- _chdf_now DateTime64(9, 'UTC') = "1795608000000000000"
 -- on the fixture:

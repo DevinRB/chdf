@@ -2,11 +2,15 @@
 // in a checklist. tools/surface.ts reads the specified surface out of
 // spec/contracts.ts; this file asks the running library about each member.
 //
-//   built      it exists and does not refuse by name. For a constructor, a
-//              frame verb, an expression operator or a reduction that is not
-//              enough: its use in dogfood/uses.ts, a real call typed by the
-//              contracts, must return a frame whose plan loads back from its
-//              canonical bytes as the same plan
+//   compiles   a plan-building member (constructor, frame verb, expression
+//              operator, or reduction) whose use in dogfood/uses.ts round-trips
+//              through canonical bytes AND compiles cleanly via `sql()`
+//   built      it exists and does not refuse by name. For a plan-building
+//              member, its use in dogfood/uses.ts builds a valid plan that
+//              round-trips through canonical bytes, but `sql()` still refuses
+//              with E-CAPABILITY (waits for a lowering). For non-plan members
+//              (results, connections, terminals, codecs), `built` means the
+//              runtime member is implemented
 //   specified  it exists and refuses with E-CAPABILITY (or needs a transport
 //              that does not exist yet). Each one names the issue of the
 //              package that builds it (WAITS, below), so that nothing the
@@ -14,13 +18,10 @@
 //   missing    the contracts name it and nothing is there: a gate failure,
 //              because code that type-checks would fail as "not a function"
 //
-// "Built" is the builder: the member makes its node of the plan, checked and
-// typed as far as a builder can. It does not say that `sql()` can lower that
-// node yet. Whether a chain compiles and answers is what the ladder of
-// queries.ts measures, and compiling what has no lowering refuses by name.
-// "Built" is a floor, not a verdict: how well a member works is the business
-// of the tests and of the questions in queries.ts.
+// "compiles" and "built" are floors, not verdicts: how well a member works is
+// the business of the tests and of the questions in queries.ts.
 
+import type { AnyFrame } from "../spec/contracts.ts";
 import * as guideEntry from "../src/guide.ts";
 import * as chdf from "../src/index.ts";
 import { ChdfError, canonicalize, loadPlan, planHash, tableRef } from "../src/index.ts";
@@ -31,7 +32,10 @@ import * as sealedEntry from "../src/sealed.ts";
 import { surface } from "../tools/surface.ts";
 import { model, probe, snapshot, uses } from "./uses.ts";
 
-export type Status = "built" | "specified" | "missing";
+export type Status = "compiles" | "built" | "specified" | "missing";
+/** True for members whose runtime implementation exists (`compiles` or `built`). */
+export const isBuilt = (s: Status): boolean => s === "compiles" || s === "built";
+
 export interface Member {
   readonly group: string;
   readonly name: string;
@@ -41,10 +45,11 @@ export interface Member {
 }
 export interface Coverage {
   readonly members: readonly Member[];
+  readonly compiles: number;
   readonly built: number;
   readonly total: number;
   readonly missing: readonly string[];
-  readonly groups: readonly { readonly group: string; readonly built: number; readonly total: number }[];
+  readonly groups: readonly { readonly group: string; readonly compiles: number; readonly built: number; readonly total: number }[];
 }
 
 const lib = chdf as unknown as Record<string, unknown>;
@@ -178,7 +183,7 @@ const WAITS: Waits = [];
 
 /** Each member with what it waits for, where it is not built. Throws where the table and the library disagree. */
 export function waiting(members: readonly Member[], table: Waits = WAITS): Member[] {
-  const unbuilt = new Map(members.filter((m) => m.status !== "built").map((m) => [m.name, m]));
+  const unbuilt = new Map(members.filter((m) => !isBuilt(m.status)).map((m) => [m.name, m]));
   const waits = new Map<string, { issue: number; package: string }>();
   const wrong: string[] = [];
   for (const [issue, name, listed] of table) {
@@ -187,7 +192,7 @@ export function waiting(members: readonly Member[], table: Waits = WAITS): Membe
       const own = all ? members.filter((m) => m.name.startsWith(entry.slice(0, -1))) : members.filter((m) => m.name === entry);
       if (!own.length) wrong.push(`${entry} is listed as waiting for #${issue}, and the contracts name no such member`);
       for (const member of own) {
-        if (member.status === "built") wrong.push(`${member.name} is built, and is still listed as waiting for #${issue}${all ? `: name the members of ${entry.slice(0, -2)} that wait one by one` : ""}`);
+        if (isBuilt(member.status)) wrong.push(`${member.name} is built, and is still listed as waiting for #${issue}${all ? `: name the members of ${entry.slice(0, -2)} that wait one by one` : ""}`);
         else if (waits.has(member.name)) wrong.push(`${member.name} is listed as waiting for #${waits.get(member.name)!.issue} and for #${issue}`);
         else waits.set(member.name, { issue, package: name });
       }
@@ -216,6 +221,31 @@ const TERMINALS = new Set([
   "Frame.describe",
 ]);
 
+/** Fixed anchor timestamp used when probing whether a plan-building member's use compiles via `sql()`. */
+const PROBE_NOW = "2026-10-05T00:00:00Z";
+
+/**
+ * Verifies one use of a plan-building member: its plan must round-trip through canonical bytes with the same
+ * `planHash`. Then probes `sql()`: returns `"compiles"` when `sql()` succeeds, or `"built"` when `sql()` refuses
+ * with `E-CAPABILITY` (meaning the builder exists, but its SQL lowering is still pending; #150). Any other error
+ * is rethrown so compiler bugs fail the probe rather than silently downgrading to `"built"`.
+ */
+export function probeUse(use: () => AnyFrame, name: string): "compiles" | "built" {
+  const frame = use();
+  const plan = frame.toIR();
+  const bytes = canonicalize(plan);
+  // A plan with a raw fragment or a server call is the program's own, read back as trusted: safe mode refuses what it holds (L11).
+  const back = loadPlan(bytes, { mode: /"kind":"(raw|rawQuery|call|aggCall)"/.test(bytes) ? "trusted" : "safe" });
+  if (canonicalize(back) !== bytes || planHash(back) !== planHash(plan)) throw new Error(`${name}: the plan its use builds does not load back as itself.`);
+  try {
+    (frame as unknown as { sql(options?: { now?: string }): unknown }).sql({ now: PROBE_NOW });
+    return "compiles";
+  } catch (error) {
+    if (error instanceof ChdfError && error.code === "E-CAPABILITY") return "built";
+    throw error;
+  }
+}
+
 /**
  * The use of a member that does not refuse by name: it returns a frame, and the plan of that frame is a
  * permalink. Anything else is a failure of this probe, not a status: a member that neither refuses by
@@ -227,12 +257,7 @@ function proven(group: string, name: string): Status {
     if (!BUILDERS.has(group) || TERMINALS.has(name)) return "built";
     throw new Error(`${name} does not refuse by name, and dogfood/uses.ts has no use of it. A member counts as built when a real call builds a plan: add its use.`);
   }
-  const plan = use().toIR();
-  const bytes = canonicalize(plan);
-  // A plan with a raw fragment or a server call is the program's own, read back as trusted: safe mode refuses what it holds (L11).
-  const back = loadPlan(bytes, { mode: /"kind":"(raw|rawQuery|call|aggCall)"/.test(bytes) ? "trusted" : "safe" });
-  if (canonicalize(back) !== bytes || planHash(back) !== planHash(plan)) throw new Error(`${name}: the plan its use builds does not load back as itself.`);
-  return "built";
+  return probeUse(use, name);
 }
 
 /** One member as a line of `dogfood/golden/surface.txt`: what it is, and for one that is not built, who builds it. */
@@ -262,7 +287,7 @@ export function coverage(): Coverage {
     const value = lib[name];
     if (value === undefined) members.push({ group, name, status: "missing" });
     else if (typeof value === "function") members.push({ group, name, status: status(lib, name) === "built" ? proven(group, name) : "specified" });
-    else members.push({ group, name, status: status(value, "anything") === "specified" ? "specified" : "built" });
+    else members.push({ group, name, status: status(value, "anything") === "specified" ? "specified" : proven(group, name) });
   }
 
   for (const name of specified.callable) {
@@ -287,13 +312,19 @@ export function coverage(): Coverage {
   const order = [...new Set(Object.values(receivers).map(([group]) => group))];
   const groups = order.map((group) => {
     const own = members.filter((m) => m.group === group);
-    return { group, built: own.filter((m) => m.status === "built").length, total: own.length };
+    return {
+      group,
+      compiles: own.filter((m) => m.status === "compiles").length,
+      built: own.filter((m) => isBuilt(m.status)).length,
+      total: own.length,
+    };
   });
   // A member the contracts name and nothing implements is a gate failure of its own, reported by `missing` below.
   const present = members.some((m) => m.status === "missing") ? members : waiting(members);
   return {
     members: present,
-    built: members.filter((m) => m.status === "built").length,
+    compiles: members.filter((m) => m.status === "compiles").length,
+    built: members.filter((m) => isBuilt(m.status)).length,
     total: members.length,
     missing: members.filter((m) => m.status === "missing").map((m) => m.name),
     groups,
@@ -302,8 +333,11 @@ export function coverage(): Coverage {
 
 if (import.meta.main) {
   const found = coverage();
-  for (const { group, built, total } of found.groups) console.log(`${String(built).padStart(4)} / ${String(total).padEnd(4)} ${group}`);
-  console.log(`${String(found.built).padStart(4)} / ${String(found.total).padEnd(4)} built`);
+  for (const { group, compiles, built, total } of found.groups) {
+    const note = compiles > 0 ? ` (${compiles} compiles)` : "";
+    console.log(`${String(built).padStart(4)} / ${String(total).padEnd(4)} ${group}${note}`);
+  }
+  console.log(`${String(found.built).padStart(4)} / ${String(found.total).padEnd(4)} built (${found.compiles} compiles)`);
   if (process.argv.includes("--list")) for (const m of found.members) console.log(line(m));
   if (found.missing.length) {
     console.error(`missing at run time: ${found.missing.join(", ")}`);

@@ -14,15 +14,15 @@ queries.ts ──chdf, over db.chdf.*──▶ sql() + params                   
 
 | File | Purpose |
 | :-- | :-- |
-| `tables.ts` | DDL declarations for the five tables, column comments, and declared value lists (work kinds and workflow conclusions). |
+| `tables.ts` | DDL declarations for the dogfood tables (`issues`, `needs`, `pulls`, `runs`, `laws`, `members`, `run_daily`), column comments, and declared value lists (work kinds and workflow conclusions). |
 | `catalog.json`, `catalog.d.ts` | Catalog snapshot and generated static types pulled from embedded ClickHouse (spec §4.6). Regenerated only via `node tools/pull.ts`; `test/dogfood.test.ts` fails if they drift. |
 | `model.ts` | Offline `catalog(snapshot)` model (spec §4.1). Queries are typed against this model rather than `tables.ts`. |
 | `queries.ts` | Dogfood queries written in chdf against `db.chdf.*`. Add new queries here. |
-| `export.ts` | Read-only exporter that turns GitHub REST data (issues, PRs, claims, closing links, blockers, CI status), `LAWS.md` gate results, and contract coverage into table rows. |
+| `export.ts` | Read-only exporter that turns GitHub REST data (raw issues, dependency edges, PRs, workflow runs), `LAWS.md` gate results, and contract coverage into table rows. Relations (`issues.status`, `issues.blocked_by`, `issues.pull`, `issues.active_at`, `pulls.ci`) are computed via chdf joins in `queries.ts`. |
 | `fixture.ts` | Static repository snapshot used by deterministic tests. |
 | `engine.ts` | ClickHouse runner using in-process `chdb`, or an HTTP server when `CHDF_ENGINE_URL` is set (used by the nightly matrix and `test/` engine tests). |
-| `coverage.ts` | Probes the library for every member in `spec/contracts.ts` (built, specified, or missing). Any unbuilt member must be mapped to its tracking issue in `WAITS`, or the probe fails. |
-| `uses.ts` | Exercises every built verb, operator, and reduction with a real, contract-typed call and verifies that its plan round-trips through canonical bytes. |
+| `coverage.ts` | Probes the library for every member in `spec/contracts.ts` (`compiles`, `built`, `specified`, or `missing`). Any unbuilt member must be mapped to its tracking issue in `WAITS`, or the probe fails. |
+| `uses.ts` | Exercises every built verb, operator, and reduction with a real, contract-typed call, verifies that its plan round-trips through canonical bytes, and probes whether `sql()` lowers it. |
 | `report.ts` | Executes all queries and renders the status issue Markdown. |
 | `golden/` | Pinned SQL, plans, and fixture results for each query, plus the built-surface list. Updated only via `npm run golden`. |
 
@@ -32,16 +32,25 @@ Every query sits on one of four rungs. Queries are never promoted manually — t
 
 | Rung | Meaning | Recorded in `golden/` |
 | :-- | :-- | :-- |
-| 1 written | Type-checks against the contracts, but building or compiling throws `E-CAPABILITY`. The report lists the missing feature (verb name if unbuilt, or `Compiling ...` if its lowering is missing). | `golden/<id>.sql` contains two comment lines |
+| 1 written | Type-checks against the contracts, but building or compiling throws `E-CAPABILITY`. The report lists every missing lowering in plan order (verb name if unbuilt, or every `Compiling ...` refusal collected from the plan). When any question sits on rung 1, the status report also counts how many questions each missing lowering holds back. | `golden/<id>.sql` contains comment lines (and canonical source when the plan builds) |
 | 2 compiles | `sql()` succeeds. | Plan hash, SQL, and bound parameters are pinned |
 | 3 answers | Compiled SQL executes on ClickHouse. | Fixture result rows are pinned |
 | 4 native | `collect()` runs end-to-end over chdf's own transport. | Typed result rows on the fixture are pinned |
 
 If a query compiles but ClickHouse rejects the SQL, that is a compiler bug and tests fail.
 
-**Every specified member is assigned to a package.** Unbuilt members in `golden/surface.txt` list the owning package and tracking issue (for example, `specified Frame.ledger   A7 #29`), maintained in `WAITS` in `coverage.ts` (decision 0046). PRs that implement a member remove its `WAITS` entry; PRs that add a new contract member must assign an owner or the probe fails. The status issue queries the `members` table alongside issue states so any unbuilt member tied to a closed issue stands out.
+## The surface report (`golden/surface.txt`)
 
-**Built does not imply compiled.** `golden/surface.txt` tracks whether a member's plan builder exists and round-trips through canonical IR, not whether `sql()` can lower it. A query whose builders exist but whose SQL lowering is missing stays on rung 1 with a "waits for" entry starting with `Compiling`.
+`dogfood/coverage.ts` probes every member declared in `spec/contracts.ts` and assigns one of four status words:
+
+| Status | Meaning |
+| :-- | :-- |
+| `compiles` | A plan-building member (constructor, frame verb, expression operator, or reduction) whose use in `uses.ts` round-trips through canonical IR **and** compiles cleanly via `sql()`. |
+| `built` | Implemented at runtime without refusing `E-CAPABILITY`. For a plan-building member, `built` (rather than `compiles`) means the builder exists and round-trips through canonical IR, but `sql()` still refuses with `E-CAPABILITY` (it waits for a lowering). For non-plan members (execution terminals, results, connections, codecs, local frames), `built` is the final status. |
+| `specified` | Declared in `spec/contracts.ts` and present at runtime as an `E-CAPABILITY` stub, assigned to an owning package in `WAITS` (`coverage.ts`, decision 0046). |
+| `missing` | Declared in `spec/contracts.ts` and absent at runtime — a gate failure. |
+
+**Every specified member is assigned to a package.** Unbuilt members in `golden/surface.txt` list the owning package and tracking issue (for example, `specified Frame.ledger   A7 #29`), maintained in `WAITS` in `coverage.ts` (decision 0046). PRs that implement a member remove its `WAITS` entry; PRs that add a new contract member must assign an owner or the probe fails. The status issue queries the `members` table alongside issue states so any unbuilt member tied to a closed issue stands out.
 
 ## Changing a table
 

@@ -71,7 +71,7 @@ export function workflowOf(run: Pick<RawRun, "name" | "path">): string {
  */
 export function memberRows(members: readonly { readonly group: string; readonly name: string; readonly status: string; readonly waits?: { readonly issue: number; readonly package: string } }[], issues: readonly object[]): object[] {
   const state = new Map((issues as { number: number; state: string }[]).map((issue) => [issue.number, issue.state]));
-  return members.map((m) => ({ name: m.name, area: m.group, built: m.status === "built", package: m.waits?.package ?? "", issue: m.waits?.issue ?? null, issue_state: m.waits ? state.get(m.waits.issue) ?? "unknown" : null }));
+  return members.map((m) => ({ name: m.name, area: m.group, built: m.status === "compiles" || m.status === "built", package: m.waits?.package ?? "", issue: m.waits?.issue ?? null, issue_state: m.waits ? state.get(m.waits.issue) ?? "unknown" : null }));
 }
 
 /** The law suite's verdicts as rows of the `laws` table. */
@@ -79,99 +79,79 @@ export function lawRows(verdicts: readonly Verdict[]): object[] {
   return verdicts.map((v) => ({ id: v.id, law: v.law, part: v.part, kind: v.kind, evidence: v.evidence.join(", "), check: v.check, due: v.due, checked: v.checked }));
 }
 
-const FAILED = new Set(["failure", "timed_out", "startup_failure"]);
-
-/**
- * What CI says about a commit, from the last run of each workflow on it: any
- * failed is failing, else any unfinished is pending, else any passed is
- * passing. A cancelled or skipped run says nothing.
- */
-export function ciOf(sha: string | null | undefined, runs: readonly RawRun[]): "passing" | "failing" | "pending" | "none" {
-  if (!sha) return "none";
-  const last = new Map<string, RawRun>();
-  for (const run of runs) {
-    if (run.head_sha !== sha) continue;
-    const workflow = workflowOf(run);
-    const seen = last.get(workflow);
-    if (!seen || run.created_at > seen.created_at || (run.created_at === seen.created_at && run.id > seen.id)) last.set(workflow, run);
-  }
-  const latest = [...last.values()];
-  if (latest.some((run) => FAILED.has(run.conclusion ?? ""))) return "failing";
-  if (latest.some((run) => run.status !== undefined && run.status !== "completed")) return "pending";
-  return latest.some((run) => run.conclusion === "success") ? "passing" : "none";
-}
-
 /** An issue closed as not planned, or as a duplicate, was dropped: it is not done. */
 const DROPPED = new Set(["not_planned", "duplicate"]);
 
-/** Turns API responses into table rows. Pure, so the same function serves CI and the fixture. */
-export function shape(raw: { issues: RawIssue[]; pulls: RawPull[]; runs: RawRun[]; blockedBy?: Blockers }, now: number): Omit<Rows, "laws" | "members"> {
+/** Turns API responses into raw table rows (`issues`, `needs`, `pulls`, `runs`, `run_daily`). Pure, so the same function serves CI and the fixture (#80). */
+export function shape(raw: { issues: RawIssue[]; pulls: RawPull[]; runs: RawRun[]; blockedBy?: Blockers }, _now: number): Omit<Rows, "laws" | "members"> {
   const labelsOf = (issue: RawIssue): string[] => issue.labels.map((label) => (typeof label === "string" ? label : label.name ?? ""));
   // A pull request is not an issue, and the status issue is the report itself.
   const real = raw.issues.filter((issue) => !issue.pull_request && !labelsOf(issue).includes("status"));
-  const open = new Set(real.filter((issue) => issue.state === "open").map((issue) => issue.number));
-  // The pull requests that say they close each issue. One closed without merging closes nothing.
-  const closing = new Map<number, RawPull[]>();
-  for (const pull of raw.pulls) {
-    if (pull.state === "closed" && !pull.merged_at) continue;
-    for (const n of new Set(closes(pull.body))) closing.set(n, [...(closing.get(n) ?? []), pull]);
-  }
+  const needsRows: { issue: number; blocker_issue: number | null; blocker_key: string; external_open: boolean }[] = [];
   const issues = real.map((issue) => {
     const labels = labelsOf(issue);
-    // A need is an open issue named on the `Needs:` line or by GitHub's "blocked by" relation. An issue
-    // here counts once however it is named. One in another repository is known by the state the relation gives.
-    const blocking = new Set<string>(needs(issue.body).filter((n) => open.has(n)).map(String));
-    for (const blocker of raw.blockedBy?.[issue.number] ?? []) {
-      if (blocker.state !== "open") continue;
-      const here = !blocker.repository_url || !issue.repository_url || blocker.repository_url === issue.repository_url;
-      blocking.add(here ? String(blocker.number) : `${blocker.repository_url}#${blocker.number}`);
-    }
-    const blockedBy = blocking.size;
-    const closed = DROPPED.has(issue.state_reason ?? "") ? "dropped" : "done";
-    const status = issue.state === "closed" ? closed : labels.includes("doing") ? "doing" : blockedBy > 0 ? "blocked" : "ready";
-    const candidates = closing.get(issue.number) ?? [];
-    const openPull = candidates.filter((pull) => pull.state === "open").sort((a, b) => b.number - a.number)[0];
-    const merged = candidates.filter((pull) => pull.merged_at).sort((a, b) => (seconds(b.merged_at) ?? 0) - (seconds(a.merged_at) ?? 0))[0];
     const created = seconds(issue.created_at);
+    const seenNeed = new Set<string>();
+    for (const blockerNum of needs(issue.body)) {
+      const key = String(blockerNum);
+      if (seenNeed.has(key)) continue;
+      seenNeed.add(key);
+      needsRows.push({ issue: issue.number, blocker_issue: blockerNum, blocker_key: key, external_open: false });
+    }
+    for (const blocker of raw.blockedBy?.[issue.number] ?? []) {
+      const here = !blocker.repository_url || !issue.repository_url || blocker.repository_url === issue.repository_url;
+      const key = here ? String(blocker.number) : `${blocker.repository_url}#${blocker.number}`;
+      if (seenNeed.has(key)) continue;
+      seenNeed.add(key);
+      needsRows.push({
+        issue: issue.number,
+        blocker_issue: here ? blocker.number : null,
+        blocker_key: key,
+        external_open: here ? false : blocker.state === "open",
+      });
+    }
     return {
       number: issue.number,
       title: issue.title,
       state: issue.state === "closed" ? "closed" : "open",
+      dropped: issue.state === "closed" && DROPPED.has(issue.state_reason ?? ""),
       kind: labels.find((label) => label.startsWith("kind:"))?.slice(5) ?? "",
       milestone: issue.milestone?.title ?? "",
-      status,
-      blocked_by: blockedBy,
       assignee: issue.assignee?.login ?? issue.assignees?.[0]?.login ?? "",
-      pull: (openPull ?? merged)?.number ?? null,
       owner: labels.includes("owner"),
       labels: labels.filter(Boolean),
       created_at: created,
-      active_at: Math.max(seconds(issue.updated_at) ?? created ?? 0, seconds(openPull?.updated_at) ?? 0),
+      updated_at: seconds(issue.updated_at) ?? created ?? 0,
       closed_at: seconds(issue.closed_at),
     };
   });
-  const pulls = raw.pulls.map((pull) => ({
-    number: pull.number,
-    title: pull.title,
-    state: pull.merged_at ? "merged" : pull.state === "closed" ? "closed" : "open",
-    created_at: seconds(pull.created_at),
-    merged_at: seconds(pull.merged_at),
-    closed_at: seconds(pull.closed_at),
-    closes: closes(pull.body)[0] ?? null,
-    ci: ciOf(pull.head?.sha, raw.runs),
+  const pulls = raw.pulls.map((pull) => {
+    const created = seconds(pull.created_at);
+    return {
+      number: pull.number,
+      title: pull.title,
+      state: pull.merged_at ? "merged" : pull.state === "closed" ? "closed" : "open",
+      created_at: created,
+      updated_at: seconds(pull.updated_at) ?? created ?? 0,
+      merged_at: seconds(pull.merged_at),
+      closed_at: seconds(pull.closed_at),
+      closes: closes(pull.body)[0] ?? null,
+      head_sha: pull.head?.sha ?? "",
+    };
+  });
+  const runs = raw.runs.map((run) => ({
+    id: run.id,
+    workflow: workflowOf(run),
+    event: run.event,
+    status: run.status ?? "completed",
+    conclusion: run.conclusion ?? "",
+    created_at: seconds(run.created_at),
+    duration_s: Math.max(0, (seconds(run.updated_at) ?? 0) - (seconds(run.run_started_at ?? run.created_at) ?? 0)),
+    head_sha: run.head_sha ?? "",
   }));
-  const runs = raw.runs
-    .filter((run) => run.status === undefined || run.status === "completed")
-    .map((run) => ({
-      id: run.id,
-      workflow: workflowOf(run),
-      event: run.event,
-      conclusion: run.conclusion ?? "",
-      created_at: seconds(run.created_at),
-      duration_s: Math.max(0, (seconds(run.updated_at) ?? 0) - (seconds(run.run_started_at ?? run.created_at) ?? 0)),
-    }));
   const dailyMap = new Map<string, { day: number; workflow: string; runs: number; total_duration_s: number; slowest_s: number }>();
   for (const r of runs) {
+    if (r.status !== "completed") continue;
     const day = Math.floor((r.created_at ?? 0) / 86_400) * 86_400;
     const key = `${r.workflow}\0${day}`;
     const cur = dailyMap.get(key);
@@ -184,7 +164,7 @@ export function shape(raw: { issues: RawIssue[]; pulls: RawPull[]; runs: RawRun[
     }
   }
   const run_daily = [...dailyMap.values()].sort((a, b) => (a.workflow < b.workflow ? -1 : a.workflow > b.workflow ? 1 : a.day - b.day));
-  return { issues, pulls, runs, run_daily };
+  return { issues, needs: needsRows, pulls, runs, run_daily };
 }
 
 /**

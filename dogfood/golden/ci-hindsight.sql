@@ -3,13 +3,15 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
 --     .assign(prev3_mean_s: duration_s.mean().window({ by: [workflow], frame: { kind: 'rows', n: 3, orderBy: [created_at.asc(), id.asc()] }, kind: 'roll', minPeriods: 0, support: 'joint' }), next_duration_s: duration_s.shift(-1, by: [workflow], orderBy: [created_at.asc(), id.asc()]))
 --     .assign(hindsight_delta_s: next_duration_s.sub(duration_s))
 --     .select(id: id, workflow: workflow, created_at: created_at, duration_s: duration_s, prev3_mean_s: prev3_mean_s, next_duration_s: next_duration_s, hindsight_delta_s: hindsight_delta_s)
 --     .sortBy(workflow.asc(), created_at.asc(), id.asc())
 --     .expect([{ atLeast: 'proved', law: { allowLookahead: ['hindsight_delta_s', 'next_duration_s'], granularity: 'time', kind: 'causal' } }])
--- plan 89b83efdc3a9fc4bddf715462548a40b
-SELECT _chdf_1.`_chdf_a0` AS `id`, _chdf_1.`_chdf_a1` AS `workflow`, _chdf_1.`_chdf_a2` AS `created_at`, _chdf_1.`_chdf_a3` AS `duration_s`, _chdf_1.`_chdf_a4` AS `prev3_mean_s`, _chdf_1.`_chdf_a5` AS `next_duration_s`, (_chdf_1.`_chdf_a5` - _chdf_1.`_chdf_a3`) AS `hindsight_delta_s` FROM (SELECT _chdf_0.`id` AS `_chdf_a0`, _chdf_0.`workflow` AS `_chdf_a1`, _chdf_0.`created_at` AS `_chdf_a2`, _chdf_0.`duration_s` AS `_chdf_a3`, avgOrNull(toUInt128(_chdf_0.`duration_s`)) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS `_chdf_a4`, leadInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS `_chdf_a5` FROM `chdf`.`runs` AS _chdf_0) AS _chdf_1 ORDER BY _chdf_1.`_chdf_a1` ASC NULLS LAST, _chdf_1.`_chdf_a2` ASC NULLS LAST, _chdf_1.`_chdf_a0` ASC NULLS LAST
+-- plan 86a833ae28207cc757b6dbcd241dfe79
+SELECT _chdf_1.`_chdf_a0` AS `id`, _chdf_1.`_chdf_a1` AS `workflow`, _chdf_1.`_chdf_a2` AS `created_at`, _chdf_1.`_chdf_a3` AS `duration_s`, _chdf_1.`_chdf_a4` AS `prev3_mean_s`, _chdf_1.`_chdf_a5` AS `next_duration_s`, (_chdf_1.`_chdf_a5` - _chdf_1.`_chdf_a3`) AS `hindsight_delta_s` FROM (SELECT _chdf_0.`id` AS `_chdf_a0`, _chdf_0.`workflow` AS `_chdf_a1`, _chdf_0.`created_at` AS `_chdf_a2`, _chdf_0.`duration_s` AS `_chdf_a3`, avgOrNull(toUInt128(_chdf_0.`duration_s`)) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS `_chdf_a4`, leadInFrame(toNullable(_chdf_0.`duration_s`), 1, NULL) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`created_at` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS `_chdf_a5` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String})) AS _chdf_1 ORDER BY _chdf_1.`_chdf_a1` ASC NULLS LAST, _chdf_1.`_chdf_a2` ASC NULLS LAST, _chdf_1.`_chdf_a0` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
 -- on the fixture:
 --   id	workflow	created_at	duration_s	prev3_mean_s	next_duration_s	hindsight_delta_s
 --   101	ci	2026-11-21 09:00:00	48	48	52	4

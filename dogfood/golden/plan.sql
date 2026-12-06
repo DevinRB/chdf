@@ -3,17 +3,24 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, issues)
+--     .join(scan(chdf, needs).join(scan(chdf, issues).select(blocker_issue: number, blocker_state: state), on: ['blocker_issue'], how: 'left').filter(case([blocker_state.eq('open':Enum8('open' = 1, 'closed' = 2)).isNull(), 'false':Bool], else: blocker_state.eq('open':Enum8('open' = 1, 'closed' = 2))).or(external_open)).groupBy(issue: issue).agg(blocked_by: blocker_key.nunique()).rename(issue: number), on: ['number'], how: 'left')
+--     .assign(blocked_by: case([blocked_by.isNull(), 0:UInt64], else: blocked_by))
+--     .assign(status: case([state.eq('closed':Enum8('open' = 1, 'closed' = 2)).and(dropped), 'dropped':String], [state.eq('closed':Enum8('open' = 1, 'closed' = 2)), 'done':String], [labels.arr.contains('doing':String), 'doing':String], [blocked_by.gt(0:UInt64), 'blocked':String], else: 'ready':String))
 --     .filter(milestone.ne('':String))
---     .groupBy(milestone: milestone).agg(done: count().where(status.eq('done':Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5))), doing: count().where(status.eq('doing':Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5))), ready: count().where(status.eq('ready':Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5))), blocked: count().where(status.eq('blocked':Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5))), dropped: count().where(status.eq('dropped':Enum8('ready' = 1, 'doing' = 2, 'blocked' = 3, 'done' = 4, 'dropped' = 5))), total: count())
+--     .groupBy(milestone: milestone).agg(done: count().where(status.eq('done':String)), doing: count().where(status.eq('doing':String)), ready: count().where(status.eq('ready':String)), blocked: count().where(status.eq('blocked':String)), dropped: count().where(status.eq('dropped':String)), total: count())
 --     .sortBy(milestone.asc())
--- plan c3e0a3c770a9de7fbed5ca07e7c45a40
-SELECT _chdf_0.`milestone` AS `milestone`, countIf((_chdf_0.`status` = {_chdf_p1:String})) AS `done`, countIf((_chdf_0.`status` = {_chdf_p2:String})) AS `doing`, countIf((_chdf_0.`status` = {_chdf_p3:String})) AS `ready`, countIf((_chdf_0.`status` = {_chdf_p4:String})) AS `blocked`, countIf((_chdf_0.`status` = {_chdf_p5:String})) AS `dropped`, count() AS `total` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`milestone` != {_chdf_p0:String}) GROUP BY _chdf_0.`milestone` ORDER BY _chdf_0.`milestone` ASC NULLS LAST
--- _chdf_p0 String = ""
--- _chdf_p1 String = "done"
--- _chdf_p2 String = "doing"
--- _chdf_p3 String = "ready"
--- _chdf_p4 String = "blocked"
--- _chdf_p5 String = "dropped"
+-- plan 2d9d209f1980969cd9c866116d7b8a34
+SELECT _chdf_10.`_chdf_b0` AS `milestone`, countIf((_chdf_10.`_chdf_b1` = {_chdf_p5:String})) AS `done`, countIf((_chdf_10.`_chdf_b1` = {_chdf_p6:String})) AS `doing`, countIf((_chdf_10.`_chdf_b1` = {_chdf_p8:String})) AS `ready`, countIf((_chdf_10.`_chdf_b1` = {_chdf_p7:String})) AS `blocked`, countIf((_chdf_10.`_chdf_b1` = {_chdf_p4:String})) AS `dropped`, count() AS `total` FROM (SELECT _chdf_6.`_chdf_l3` AS `_chdf_b0`, multiIf(((_chdf_6.`_chdf_l1` = {_chdf_p3:String}) AND _chdf_6.`_chdf_l2`), {_chdf_p4:String}, (_chdf_6.`_chdf_l1` = {_chdf_p3:String}), {_chdf_p5:String}, has(_chdf_6.`_chdf_l4`, {_chdf_p6:String}), {_chdf_p6:String}, (ifNull(if(_chdf_8.`_chdf_seen` = 1, _chdf_8.`_chdf_r1`, NULL), {_chdf_p2:UInt64}) > {_chdf_p2:UInt64}), {_chdf_p7:String}, {_chdf_p8:String}) AS `_chdf_b1` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`state` AS `_chdf_l1`, _chdf_0.`dropped` AS `_chdf_l2`, _chdf_0.`milestone` AS `_chdf_l3`, _chdf_0.`labels` AS `_chdf_l4` FROM `chdf`.`issues` AS _chdf_0) AS _chdf_6 ALL LEFT JOIN (SELECT _chdf_7.`_chdf_b0` AS `_chdf_r0`, _chdf_7.`_chdf_b1` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM (SELECT _chdf_3.`_chdf_l0` AS `_chdf_b0`, uniqExact(_chdf_3.`_chdf_l2`) AS `_chdf_b1` FROM (SELECT _chdf_1.`issue` AS `_chdf_l0`, _chdf_1.`blocker_issue` AS `_chdf_l1`, _chdf_1.`blocker_key` AS `_chdf_l2`, _chdf_1.`external_open` AS `_chdf_l3` FROM `chdf`.`needs` AS _chdf_1) AS _chdf_3 ALL LEFT JOIN (SELECT _chdf_2.`number` AS `_chdf_r0`, _chdf_2.`state` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`issues` AS _chdf_2) AS _chdf_4 ON (_chdf_3.`_chdf_l1` = _chdf_4.`_chdf_r0`) WHERE (ifNull((if(_chdf_4.`_chdf_seen` = 1, _chdf_4.`_chdf_r1`, NULL) = {_chdf_p0:String}), {_chdf_p1:Bool}) OR _chdf_3.`_chdf_l3`) GROUP BY _chdf_3.`_chdf_l0`) AS _chdf_7) AS _chdf_8 ON (_chdf_6.`_chdf_l0` = _chdf_8.`_chdf_r0`) WHERE (_chdf_6.`_chdf_l3` != {_chdf_p9:String})) AS _chdf_10 GROUP BY _chdf_10.`_chdf_b0` ORDER BY _chdf_10.`_chdf_b0` ASC NULLS LAST
+-- _chdf_p0 String = "open"
+-- _chdf_p1 Bool = "false"
+-- _chdf_p2 UInt64 = "0"
+-- _chdf_p3 String = "closed"
+-- _chdf_p4 String = "dropped"
+-- _chdf_p5 String = "done"
+-- _chdf_p6 String = "doing"
+-- _chdf_p7 String = "blocked"
+-- _chdf_p8 String = "ready"
+-- _chdf_p9 String = ""
 -- on the fixture:
 --   milestone	done	doing	ready	blocked	dropped	total
 --   M0	3	2	4	0	1	10

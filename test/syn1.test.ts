@@ -22,6 +22,7 @@ import {
 } from "../src/index.ts";
 import { fixture, NOW } from "../dogfood/fixture.ts";
 import { db } from "../dogfood/model.ts";
+import { issuesWithStatus } from "../dogfood/queries.ts";
 import { load } from "../dogfood/report.ts";
 import { COMMITTED, committed } from "../tools/pull.ts";
 
@@ -262,7 +263,7 @@ test("SYN1 [fixture]: live ClickHouse execution of all SYN1 ergonomics over dogf
     const { issues, pulls } = db.chdf;
     const mappedClosing = pulls
       .filter({ state: "open" }, (r) => r.closes.notNull())
-      .leftJoin(issues.select("number", "status", "milestone"), { on: { closes: "number" }, expect: "m:1" })
+      .leftJoin(issuesWithStatus().select("number", "status", "milestone"), { on: { closes: "number" }, expect: "m:1" })
       .select({ pull: "number", title: "title", issue: "closes", status: "status", milestone: "milestone" })
       .sortBy((r) => [r.pull.asc()]);
     const tb1 = await conn.attach(mappedClosing as never).collect();
@@ -275,7 +276,7 @@ test("SYN1 [fixture]: live ClickHouse execution of all SYN1 ergonomics over dogf
     );
 
     // 2. Mapped-key antiJoin with array-shorthand filter + desc sort
-    const unclaimed = issues
+    const unclaimed = issuesWithStatus()
       .filter({ state: "open", status: ["ready", "doing"] }, (r) => r.milestone.ne(""))
       .antiJoin(pulls.filter({ state: "open" }, (r) => r.closes.notNull()), { on: { number: "closes" } })
       .select({ issue: "number", status: "status" })

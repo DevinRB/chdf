@@ -3,12 +3,14 @@
 -- source:
 --   chdf 0.5.0
 --   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
 --     .groupBy(hour: created_at.dt.hour()).agg(runs: count(), failed: count().where(conclusion.eq('failure':String)))
 --     .sortBy(hour.asc())
--- plan d7c7a108080e4a8ba6ece7449f80378b
-SELECT toHour(_chdf_0.`created_at`, {_chdf_p0:String}) AS `hour`, count() AS `runs`, countIf((_chdf_0.`conclusion` = {_chdf_p1:String})) AS `failed` FROM `chdf`.`runs` AS _chdf_0 GROUP BY toHour(_chdf_0.`created_at`, {_chdf_p0:String}) ORDER BY toHour(_chdf_0.`created_at`, {_chdf_p0:String}) ASC NULLS LAST
--- _chdf_p0 String = "UTC"
--- _chdf_p1 String = "failure"
+-- plan abd049617299c2180a2c084b18d37e7a
+SELECT toHour(_chdf_0.`created_at`, {_chdf_p1:String}) AS `hour`, count() AS `runs`, countIf((_chdf_0.`conclusion` = {_chdf_p2:String})) AS `failed` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY toHour(_chdf_0.`created_at`, {_chdf_p1:String}) ORDER BY toHour(_chdf_0.`created_at`, {_chdf_p1:String}) ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 String = "UTC"
+-- _chdf_p2 String = "failure"
 -- on the fixture:
 --   hour	runs	failed
 --   6	2	0
