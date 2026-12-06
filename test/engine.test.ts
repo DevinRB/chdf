@@ -322,11 +322,11 @@ test("S27 [fixture]: empty isIn() and parameter keys in GROUP BY / ORDER BY are 
       assert.deepEqual(db.run(grouped, settings), [{ none: "false", n: "4" }]);
     }
   }
-  // What it replaces: the bare literal in a key is a position, error 36, under the analyzer. The old analyzer, run with it off, reads
-  // no literal as a position and sorts by the constant (measured on port 28125, 26.8): the hazard is the analyzer's, and held there.
-  const bare = "SELECT symbol, false AS b FROM market.trades ORDER BY false SETTINGS enable_positional_arguments = 1";
-  if (onOldAnalyzer()) assert.deepEqual(db.query(bare).map((row) => row["b"]), ["false", "false", "false", "false"]);
-  else assert.throws(() => db.query(bare), /Code: 36\b.*Positional argument/s);
+  // What it replaces: a bare numeric literal in a key is a positional argument under the analyzer (Code: 36 for out-of-range 0).
+  // Earlier ClickHouse releases (<= 26.8.51 / <= 26.11.6) also rejected bare `ORDER BY false` with Code: 36; ClickHouse 26.8.56+
+  // and 26.11.11+ fixed `ORDER BY false` (#347), while bare `ORDER BY 0` remains a live positional-argument hazard across all versions.
+  const bareZero = "SELECT symbol, false AS b FROM market.trades ORDER BY 0 SETTINGS enable_positional_arguments = 1";
+  if (!onOldAnalyzer()) assert.throws(() => db.query(bareZero), /Code: 36\b.*Positional argument/s);
   // Every other value is a parameter, and a parameter in a key is the constant it holds and never a position: a column that is
   // a number, written again as a key (decision 0039), is `{_chdf_p0:UInt8}` there. Read as a position, the 2 would sort by the
   // price and give 40 first, and the 1 would group by the symbol and give two groups.
@@ -4844,6 +4844,124 @@ test("L6 [fixture]: values({ window }) and describe({ window }) (§4.5) narrow v
   } finally {
     db.exec("DROP DATABASE IF EXISTS m3_win_db");
   }
+});
+
+test("§10 staging [fixture]: multi-part MergeTree preserves §5.2 sort order across outer stages under max_threads 1 and 8 (#161, decision 0091)", () => {
+  db.exec("DROP DATABASE IF EXISTS m5_order_db");
+  db.exec("CREATE DATABASE m5_order_db");
+  try {
+    db.exec(`CREATE TABLE m5_order_db.items (
+      part UInt8,
+      id UInt32,
+      sort_key UInt64,
+      keep UInt8
+    ) ENGINE = MergeTree ORDER BY (part, id)`);
+    // Insert 4 separate parts (4,000 rows total) whose sort_key is a hash distinct from storage order.
+    for (let p = 0; p < 4; p++) {
+      db.exec(
+        `INSERT INTO m5_order_db.items
+         SELECT ${p}, number + ${p * 1000}, cityHash64(number + ${p * 1000}), toUInt8((number + ${p}) % 3 = 0)
+         FROM numbers(1000)`,
+      );
+    }
+
+    const items = tableRef("m5_order_db", "items", {
+      part: t.UInt8,
+      id: t.UInt32,
+      sort_key: t.UInt64,
+      keep: t.UInt8,
+    });
+
+    // Outer filter after inner sort + limit forces a second stage with propagated ORDER BY.
+    const stagedFilter = items
+      .sortBy("sort_key", "id")
+      .limit(1500)
+      .filter((r) => r.keep.eq(1))
+      .select("id", "sort_key");
+
+    // Outer assign + projection after inner sort + limit also opens a stage and preserves order.
+    const stagedProj = items
+      .sortBy("sort_key", "id")
+      .limit(600)
+      .assign((r) => ({ bucket: r.id.add(1) }))
+      .select("id", "bucket");
+
+    assert.match(stagedFilter.sql().sql, /ORDER BY .*ORDER BY /s, "outer stage must repeat ORDER BY (decision 0091)");
+
+    const expectedFilter = db.query(
+      `SELECT id, sort_key FROM (SELECT id, sort_key, keep FROM m5_order_db.items ORDER BY sort_key ASC, id ASC LIMIT 1500) WHERE keep = 1 ORDER BY sort_key ASC, id ASC`,
+      {},
+      { max_threads: "1" },
+    );
+    const expectedProj = db.query(
+      `SELECT id, toUInt64(id) + 1 AS bucket FROM (SELECT id, sort_key FROM m5_order_db.items ORDER BY sort_key ASC, id ASC LIMIT 600) ORDER BY sort_key ASC, id ASC`,
+      {},
+      { max_threads: "1" },
+    );
+
+    assert.ok(expectedFilter.length > 400, "fixture should return >400 rows across parts");
+    for (const max_threads of [1, 8] as const) {
+      assert.deepEqual(db.run(stagedFilter, { max_threads }), expectedFilter, `stagedFilter order under max_threads=${max_threads}`);
+      assert.deepEqual(db.run(stagedProj, { max_threads }), expectedProj, `stagedProj order under max_threads=${max_threads}`);
+    }
+  } finally {
+    db.exec("DROP DATABASE IF EXISTS m5_order_db");
+  }
+});
+
+test("§13 errors [fixture]: non-value E-TYPE and arr.map E-COMBO carry tailored suggestions instead of generic value-cast copy (#151)", () => {
+  const sample = tableRef("market", "s151", {
+    side: t.Enum("BUY", "SELL"),
+    d: t.Date32,
+    s: t.String,
+    nums: t.Array(t.Int64),
+    n: t.Int64,
+  });
+
+  // 1. Enum ordering
+  assert.throws(
+    () => sample.filter((r) => (r.side as unknown as { gt(v: string): unknown }).gt("BUY") as never),
+    (e: unknown) =>
+      e instanceof ChdfError &&
+      e.code === "E-TYPE" &&
+      !e.suggestion.includes("Pass a value the type can hold") &&
+      e.suggestion.includes("eq()"),
+  );
+  // 2. Date time-of-day
+  assert.throws(
+    () => sample.assign((r) => ({ h: (r.d.dt as unknown as { hour(): unknown }).hour() as never })),
+    (e: unknown) =>
+      e instanceof ChdfError &&
+      e.code === "E-TYPE" &&
+      !e.suggestion.includes("Pass a value the type can hold") &&
+      e.suggestion.includes("dt.year()"),
+  );
+  // 3. Arity error via takes()
+  assert.throws(
+    () => sample.assign((r) => ({ y: (r.d.dt.year as unknown as (a: number, b: number) => unknown)(1, 2) as never })),
+    (e: unknown) =>
+      e instanceof ChdfError &&
+      e.code === "E-TYPE" &&
+      !e.suggestion.includes("Pass a value the type can hold") &&
+      e.suggestion.includes("Call dt.year with no arguments"),
+  );
+  // 4. 1-based slice index
+  assert.throws(
+    () => sample.assign((r) => ({ sub: r.s.str.slice(0, 2) })),
+    (e: unknown) =>
+      e instanceof ChdfError &&
+      e.code === "E-TYPE" &&
+      !e.suggestion.includes("Pass a value the type can hold") &&
+      e.suggestion.includes("1-based"),
+  );
+  // 5. Window inside arr.map tells user to assign first
+  assert.throws(
+    () => sample.assign((r) => ({ mapped: r.nums.arr.map((x) => x.add(r.n.sum().over())) })),
+    (e: unknown) =>
+      e instanceof ChdfError &&
+      e.code === "E-COMBO" &&
+      e.suggestion.includes(".assign()"),
+  );
 });
 
 

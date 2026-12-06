@@ -524,10 +524,18 @@ export const arrayOf = (item: RType): RType =>
 /** The start and the length of a slice: positions count from 1, and a length is 0 or more (spec §5.1). Each is an `Int64` literal. */
 function slice(name: "str.slice" | "bytes.slice", start: unknown, length: unknown): Node[] {
   const at = argument(name, 1, start);
-  if (BigInt(canonicalOf(at)) < 1n) fail("E-TYPE", `Slice start index must be >= 1 (1-based indexing, matching arr.at), got ${String(start)}.`);
+  if (BigInt(canonicalOf(at)) < 1n) {
+    fail("E-TYPE", `Slice start index must be >= 1 (1-based indexing, matching arr.at), got ${String(start)}.`, {
+      suggestion: "Pass a 1-based start position (>= 1).",
+    });
+  }
   if (length === undefined) return [at];
   const n = argument(name, 2, length);
-  if (BigInt(canonicalOf(n)) < 0n) fail("E-TYPE", `Slice length must be >= 0, got ${String(length)}.`);
+  if (BigInt(canonicalOf(n)) < 0n) {
+    fail("E-TYPE", `Slice length must be >= 0, got ${String(length)}.`, {
+      suggestion: "Pass a non-negative integer length (>= 0) or omit length to slice to the end.",
+    });
+  }
   return [at, n];
 }
 const canonicalOf = (node: Node): string => (node as { value: string }).value;
@@ -986,7 +994,11 @@ export class Ex {
   get dt(): Readonly<Record<string, (...args: never[]) => Ex>> {
     const part = (name: Builtin, rt: RType, zoned: boolean) => takes(name, zoned && this.rt.kind !== "date" ? 1 : 0, (options?: unknown): Ex => {
       if (this.rt.kind === "date") {
-        if (!zoned || name === "dt.hour") fail("E-TYPE", `${name}() cannot be called on a Date: Date values have no time-of-day component.`);
+        if (!zoned || name === "dt.hour") {
+          fail("E-TYPE", `${name}() cannot be called on a Date: Date values have no time-of-day component.`, {
+            suggestion: "Use dt.year(), dt.month(), or dt.day() on a Date, or cast to DateTime/DateTime64 first.",
+          });
+        }
         return this.#builtin(name, "time", "a date or a time", rt);
       }
       const { tz } = given(options, name, ...(zoned ? ["tz"] : []));
@@ -1270,7 +1282,11 @@ export class Ex {
   #ordered(op: BinOp, other: unknown): Ex {
     // An Enum has no order to compare by, on either side: beside a string the server would compare text with a column
     // and the Enum's numbers with a parameter (decision 0036). It still equals a string by its label.
-    if (this.rt.kind === "enum" || (other instanceof Ex && other.rt.kind === "enum" && comparable(this.rt, other.rt))) fail("E-TYPE", "Enum values are not ordered; compare with eq(), ne(), or isIn().");
+    if (this.rt.kind === "enum" || (other instanceof Ex && other.rt.kind === "enum" && comparable(this.rt, other.rt))) {
+      fail("E-TYPE", "Enum values are not ordered.", {
+        suggestion: "Compare Enum values with eq(), ne(), or isIn(), or cast to String first.",
+      });
+    }
     // A UUID and an address sort as the server sorts them (S2), and have no order to compare by (contracts: types.json).
     if (/^(bool|array|map|opaque|uuid|ip)$/.test(this.rt.kind)) fail("E-TYPE", `${this.rt.text} values are not ordered; compare with eq(), ne(), or isIn().`);
     return this.#compare(op, other);
@@ -1345,7 +1361,11 @@ export class Ex {
       for (const free of unbound(body.node)) if (!ACTIVE.includes(free)) fail("E-TYPE", `Callback for ${what}() references ${outside}.`, { suggestion: "Use the element parameter only inside the callback that defines it." });
       // A lambda maps the elements of one row; a reduction, a scope over one and a shift range over the rows of a frame
       // (S21), and nothing gives one inside the other a meaning. `row()` refuses an unscoped reduction with the same code.
-      if (overRows(body.node)) fail("E-COMBO", `Callback for ${what}() cannot contain a reduction, window scope, or shift (array callbacks operate within a single row; S21).`);
+      if (overRows(body.node)) {
+        fail("E-COMBO", `Callback for ${what}() cannot contain a reduction, window scope, or shift (array callbacks operate within a single row; S21).`, {
+          suggestion: "Assign the reduction, window, or shift to a column in an earlier .assign() step, then reference that column inside the callback.",
+        });
+      }
       const lambda: Node = freeze({ kind: "lambda", params: freeze([v.name]), body: body.node });
       BINDS.set(lambda, [v]);
       return { lambda, body };

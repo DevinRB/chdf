@@ -357,6 +357,150 @@ export interface QfNamespace {
 export declare const qf: QfNamespace;
 `,
   );
+
+  // 7. `chdf/packs/otel`
+  writeFileSync(
+    resolve(DIST, "packs/otel.d.ts"),
+    `import type {
+  Agg,
+  AnyFrame,
+  DynamicSchema,
+  Expr,
+  FixedDurationInput,
+  Frame,
+  FrameFn,
+  Schema,
+  ScopedRoles,
+  TAny,
+  TDecimal,
+  TFloat,
+  TInt,
+  TStr,
+} from "../contracts.js";
+
+export type OtelDurationUnit = "ns" | "us" | "ms" | "s";
+export type OtelNumExpr = Expr<TFloat, boolean> | Expr<TInt, boolean> | Expr<TDecimal, boolean> | Expr<TAny, boolean>;
+
+export interface OtelTraceColumns {
+  readonly time?: string;
+  readonly traceId?: string;
+  readonly spanId?: string;
+  readonly parentSpanId?: string;
+  readonly service?: string;
+  readonly spanName?: string;
+  readonly duration?: string;
+  readonly durationUnit?: OtelDurationUnit;
+  readonly status?: string;
+  readonly errorCode?: string;
+}
+
+export interface OtelLogColumns {
+  readonly time?: string;
+  readonly traceId?: string;
+  readonly spanId?: string;
+  readonly service?: string;
+  readonly severityText?: string;
+  readonly severityNumber?: string;
+}
+
+export interface WithDurationMsOptions {
+  readonly duration?: string;
+  readonly unit?: OtelDurationUnit;
+  readonly as?: string;
+}
+
+export interface RootSpansOptions {
+  readonly parentSpanId?: string;
+}
+
+export interface ErrorSpansOptions {
+  readonly status?: string;
+  readonly errorCode?: string;
+}
+
+export interface SlowSpansOptions extends OtelTraceColumns {
+  readonly thresholdMs: number;
+  readonly limit?: number;
+  readonly perService?: number;
+}
+
+export interface RedMetricsOptions extends OtelTraceColumns {
+  readonly every?: FixedDurationInput;
+  readonly tz?: string;
+  readonly bucketAs?: string;
+  readonly by?: string | readonly string[];
+}
+
+export interface ApdexOptions {
+  readonly duration: OtelNumExpr;
+  readonly targetMs: number;
+  readonly unit?: OtelDurationUnit;
+  readonly status?: Expr<TStr, boolean> | Expr<TAny, boolean>;
+  readonly errorCode?: string;
+}
+
+export interface SloSummaryOptions extends OtelTraceColumns {
+  readonly by?: string | readonly string[];
+  readonly objective?: number;
+  readonly maxLatencyMs?: number;
+}
+
+export interface TraceSummaryOptions extends OtelTraceColumns {}
+
+export interface ServiceDependenciesOptions extends OtelTraceColumns {
+  readonly includeSelfCalls?: boolean;
+}
+
+export interface LogSummaryOptions extends OtelLogColumns {
+  readonly every?: FixedDurationInput;
+  readonly tz?: string;
+  readonly bucketAs?: string;
+  readonly by?: string | readonly string[];
+}
+
+export interface CorrelateLogsOptions {
+  readonly bySpan?: boolean;
+  readonly traceId?: string;
+  readonly spanId?: string;
+  readonly severityNumber?: string;
+  readonly severityText?: string;
+  readonly logTraceId?: string;
+  readonly logSpanId?: string;
+}
+
+export declare function traceRoles(opts?: OtelTraceColumns): ScopedRoles<never>;
+export declare function logRoles(opts?: OtelLogColumns): ScopedRoles<never>;
+export declare function withDurationMs<S extends Schema = DynamicSchema>(opts?: WithDurationMsOptions): FrameFn<S, DynamicSchema>;
+export declare function rootSpans<S extends Schema = DynamicSchema>(opts?: RootSpansOptions): FrameFn<S, S>;
+export declare function errorSpans<S extends Schema = DynamicSchema>(opts?: ErrorSpansOptions): FrameFn<S, S>;
+export declare function slowSpans<S extends Schema = DynamicSchema>(opts: SlowSpansOptions): FrameFn<S, DynamicSchema>;
+export declare function redMetrics<S extends Schema = DynamicSchema>(opts?: RedMetricsOptions): FrameFn<S, DynamicSchema>;
+export declare function apdex(opts: ApdexOptions): Agg<TFloat, true>;
+export declare function sloSummary<S extends Schema = DynamicSchema>(opts?: SloSummaryOptions): FrameFn<S, DynamicSchema>;
+export declare function traceSummary<S extends Schema = DynamicSchema>(opts?: TraceSummaryOptions): FrameFn<S, DynamicSchema>;
+export declare function serviceDependencies(spans: AnyFrame, opts?: ServiceDependenciesOptions): Frame<DynamicSchema>;
+export declare function logSummary<S extends Schema = DynamicSchema>(opts?: LogSummaryOptions): FrameFn<S, DynamicSchema>;
+export declare function correlateLogs(spans: AnyFrame, logs: AnyFrame, opts?: CorrelateLogsOptions): Frame<DynamicSchema>;
+
+export interface OtelNamespace {
+  readonly traceRoles: typeof traceRoles;
+  readonly logRoles: typeof logRoles;
+  readonly withDurationMs: typeof withDurationMs;
+  readonly rootSpans: typeof rootSpans;
+  readonly errorSpans: typeof errorSpans;
+  readonly slowSpans: typeof slowSpans;
+  readonly redMetrics: typeof redMetrics;
+  readonly apdex: typeof apdex;
+  readonly sloSummary: typeof sloSummary;
+  readonly traceSummary: typeof traceSummary;
+  readonly serviceDependencies: typeof serviceDependencies;
+  readonly logSummary: typeof logSummary;
+  readonly correlateLogs: typeof correlateLogs;
+}
+
+export declare const otel: OtelNamespace;
+`,
+  );
 }
 
 const SEALED_FORBIDDEN_COMPILER = [
@@ -389,6 +533,7 @@ export async function buildDist(): Promise<{
       sealed: resolve(ROOT, "src/sealed.ts"),
       seal: resolve(ROOT, "src/seal.ts"),
       "packs/qf": resolve(ROOT, "src/packs/qf.ts"),
+      "packs/otel": resolve(ROOT, "src/packs/otel.ts"),
     },
     outdir: DIST,
     chunkNames: "chunks/[name]-[hash]",
