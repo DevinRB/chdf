@@ -170,7 +170,7 @@ import { guide } from "@chdf/chdf/guide";
 import { arrowCodec, walkArrowStream, checkArrowFraming, createArrowBatchDecoder } from "@chdf/chdf/arrow";
 import { verifyManifest, createSealedClient } from "@chdf/chdf/sealed";
 import { seal, pruneHashes } from "@chdf/chdf/seal";
-import { qf, bsPrice, diff, solveRoot } from "@chdf/chdf/packs/qf";
+import { qf, bsPrice, diff, solveRoot, eventVol, forwardVol, volRegime, kellyFraction } from "@chdf/chdf/packs/qf";
 import { otel, redMetrics, traceRoles, apdex } from "@chdf/chdf/packs/otel";
 
 const trades = tableRef("market", "trades", {
@@ -199,13 +199,20 @@ assert.ok(bars.sql().sql.includes("SELECT "));
 
 // @chdf/chdf/packs/qf smoke check
 const qfFramed = trades
+  .expect(law.unique("sym", "ts"), { assume: true })
   .assign((r) => ({
     call_px: bsPrice({ spot: r.price, strike: 100, rate: 0.05, vol: 0.2, time: 1 }),
     d_sq: diff(r.price.mul(r.price), "price"),
+    fwd: forwardVol({ nearVol: 0.4, nearTime: 20 / 365, farVol: 0.42, farTime: 30 / 365 }),
+    ev: eventVol({ termVol: 0.36, baseVol: 0.24, termDays: 40 }).eventStraddlePct,
+    kelly: kellyFraction({ expectedReturn: 0.12, vol: 0.2, riskFree: 0.04 }).fraction,
   }))
-  .pipe(solveRoot({ as: "root_x", f: (r, x) => x.mul(x).sub(r.price), initial: 10, iterations: 4 }));
+  .pipe(solveRoot({ as: "root_x", f: (r, x) => x.mul(x).sub(r.price), initial: 10, iterations: 4 }))
+  .pipe(volRegime({ price: "price", on: "ts", by: "sym", rows: 10, step: 2 }));
 assert.ok(qfFramed.sql().sql.includes("root_x_converged"));
+assert.ok(qfFramed.sql().sql.includes("trend_ratio"));
 assert.equal(qf.bsPrice, bsPrice);
+assert.equal(qf.eventVol, eventVol);
 
 // @chdf/chdf/packs/otel smoke check
 const spans = tableRef("otel", "otel_traces", {
@@ -414,8 +421,24 @@ import {
   drawdown,
   realizedVol,
   sharpe,
+  forwardVol,
+  eventVol,
+  cleanVol,
+  weightedVega,
+  straddleApprox,
+  impliedDailyMove,
+  normalizedSkew,
+  vrp,
+  optionPnlDecomp,
+  volRegime,
+  parkinsonVol,
+  volDrag,
+  kellyFraction,
   type BsGreeks,
   type QfFloatExpr,
+  type EventVolResult,
+  type OptionPnlDecompResult,
+  type KellyResult,
 } from "@chdf/chdf/packs/qf";
 import {
   otel,
@@ -474,11 +497,47 @@ const qfCheck = trades.assign((r) => {
   const greeks: BsGreeks = bsGreeks({ spot: r.price, strike: 100, rate: 0.05, vol: 0.2, time: 1 });
   const dp: QfFloatExpr = diff(bsPrice({ spot: r.price, strike: 100, rate: 0.05, vol: 0.2, time: 1 }), "price");
   const gr = grad(r.price.mul(r.qty), ["price", "qty"] as const);
-  return { delta: greeks.delta, dp, gx: gr.price };
+  const ev: EventVolResult = eventVol({ termVol: 0.36, baseVol: 0.24, termDays: 40 });
+  const pnl: OptionPnlDecompResult = optionPnlDecomp({
+    spot: r.price,
+    dSpot: 1,
+    vol: 0.2,
+    dVol: 0.01,
+    dt: 1 / 252,
+    delta: greeks.delta,
+    gamma: greeks.gamma,
+    vega: greeks.vega,
+    theta: greeks.theta,
+    vanna: greeks.vanna,
+    volga: greeks.volga,
+  });
+  const kelly: KellyResult = kellyFraction({ expectedReturn: 0.12, vol: 0.2, riskFree: 0.04, fraction: 0.5, maxLeverage: 2 });
+  return {
+    delta: greeks.delta,
+    vanna: greeks.vanna,
+    volga: greeks.volga,
+    charm: greeks.charm,
+    speed: greeks.speed,
+    dp,
+    gx: gr.price,
+    fwd: forwardVol({ nearVol: 0.4, nearTime: 20 / 365, farVol: 0.42, farTime: 30 / 365 }),
+    evVol: ev.eventVol,
+    clean: cleanVol({ termVol: 0.36, eventMovePct: ev.eventStraddlePct, termDays: 40 }),
+    wv: weightedVega({ vega: greeks.vega, time: 1 }),
+    straddle: straddleApprox({ spot: r.price, vol: 0.2, time: 1 }),
+    dm: impliedDailyMove({ vol: 0.16, annualize: 256 }).dailyStraddlePct,
+    skew: normalizedSkew({ wingVol: 0.25, atmVol: 0.2, spot: r.price, strike: 90, time: 0.25 }).normalizedSkew,
+    vrpSpread: vrp({ impliedVol: 0.25, realizedVol: 0.2 }).varSpread,
+    varPnl: pnl.variancePnl,
+    drag: volDrag({ meanReturn: 0.1, vol: 0.14 }).drag,
+    kellyF: kelly.fraction,
+  };
 });
 const qfPiped = trades
   .pipe(drawdown({ value: "price", on: "ts", by: "sym" }))
-  .pipe(realizedVol({ price: "price", on: "ts", by: "sym", rows: 5 }))
+  .pipe(realizedVol({ price: "price", on: "ts", by: "sym", rows: 5, zeroMean: true }))
+  .pipe(volRegime({ price: "price", on: "ts", by: "sym", rows: 10, step: 2 }))
+  .pipe(parkinsonVol({ high: "price", low: "qty", on: "ts", by: "sym", rows: 5 }))
   .pipe(solveRoot({ as: "r", f: (r, x) => x.sub(r.price), initial: 1 }))
   .pipe(impliedVol({ price: "price", spot: 100, strike: 100, rate: 0.05, time: 1 }));
 const spans = tableRef("otel", "otel_traces", {

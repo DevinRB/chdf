@@ -93,6 +93,14 @@ export interface BsGreeks {
   readonly vega: QfFloatExpr;
   readonly theta: QfFloatExpr;
   readonly rho: QfFloatExpr;
+  /** Cross sensitivity `d(delta)/d(vol) = d(vega)/d(spot)` (spot-vol correlation sensitivity). */
+  readonly vanna: QfFloatExpr;
+  /** Volatility convexity `d^2(price)/d(vol)^2 = d(vega)/d(vol)` (a.k.a. vomma). */
+  readonly volga: QfFloatExpr;
+  /** Delta decay `-d(delta)/d(time)`. */
+  readonly charm: QfFloatExpr;
+  /** Gamma sensitivity `d(gamma)/d(spot)`. */
+  readonly speed: QfFloatExpr;
 }
 
 export interface SolveRootOptions<S extends Schema = DynamicSchema> {
@@ -184,6 +192,8 @@ export interface RealizedVolOptions<
   readonly annualize?: number;
   readonly ddof?: 0 | 1;
   readonly method?: "log" | "simple";
+  /** Use zero-mean quadratic variation `sqrt(annualize * mean(r^2))` (vol-trading convention including drift; default `false`). */
+  readonly zeroMean?: boolean;
   readonly as?: As;
 }
 
@@ -192,6 +202,189 @@ export interface SharpeOptions {
   readonly riskFree?: number;
   readonly annualize?: number;
   readonly ddof?: 0 | 1;
+}
+
+export interface ForwardVolOptions {
+  readonly nearVol: QfNumInput;
+  readonly farVol: QfNumInput;
+  readonly nearTime: QfNumInput;
+  readonly farTime: QfNumInput;
+}
+
+export interface EventVolOptions {
+  /** Annualized term volatility spanning regular days + event day(s). */
+  readonly termVol: QfNumInput;
+  /** Annualized non-event ("clean" / "base") daily volatility. */
+  readonly baseVol: QfNumInput;
+  /** Total business/trading days in the term. */
+  readonly termDays: QfNumInput;
+  /** Number of event days inside the term (default `1`). */
+  readonly eventDays?: QfNumInput;
+  /** Trading days per year for converting annualized event vol to daily move (default `252`). */
+  readonly annualize?: number;
+}
+
+export interface EventVolResult {
+  readonly eventVol: QfFloatExpr;
+  readonly eventMoveStd: QfFloatExpr;
+  readonly eventStraddlePct: QfFloatExpr;
+  readonly eventVarShare: QfFloatExpr;
+}
+
+export interface CleanVolOptions {
+  /** Annualized dirty term volatility containing the event. */
+  readonly termVol: QfNumInput;
+  /** Implied or assumed event move as a decimal fraction of spot (default: straddle/MAD move, e.g. `0.065` for 6.5%). */
+  readonly eventMovePct: QfNumInput;
+  /** Total business/trading days in the term. */
+  readonly termDays: QfNumInput;
+  /** Number of event days removed (default `1`). */
+  readonly eventDays?: QfNumInput;
+  /** Trading days per year (default `252`). */
+  readonly annualize?: number;
+  /** If `true`, `eventMovePct` is already a 1-SD move instead of a straddle/MAD move (default `false`). */
+  readonly moveIsStd?: boolean;
+}
+
+export interface WeightedVegaOptions {
+  readonly vega: QfNumInput;
+  /** Option time to expiry in years (or same unit as `fulcrumDays / annualize`). */
+  readonly time: QfNumInput;
+  /** Fulcrum tenor in days (default `30` days). */
+  readonly fulcrumDays?: number;
+  /** Days per year matching `time` (default `365`). */
+  readonly annualize?: number;
+}
+
+export interface StraddleApproxOptions {
+  readonly spot: QfNumInput;
+  readonly vol: QfNumInput;
+  readonly time: QfNumInput;
+}
+
+export interface ImpliedDailyMoveOptions {
+  readonly vol: QfNumInput;
+  readonly annualize?: number;
+}
+
+export interface ImpliedDailyMoveResult {
+  readonly dailyStd: QfFloatExpr;
+  readonly dailyStraddlePct: QfFloatExpr;
+}
+
+export interface NormalizedSkewOptions {
+  readonly wingVol: QfNumInput;
+  readonly atmVol: QfNumInput;
+  readonly spot?: QfNumInput;
+  readonly strike?: QfNumInput;
+  readonly time?: QfNumInput;
+}
+
+export interface NormalizedSkewResult {
+  readonly normalizedSkew: QfFloatExpr;
+  readonly volSpread: QfFloatExpr;
+  readonly stdMoneyness?: QfFloatExpr;
+}
+
+export interface VrpOptions {
+  readonly impliedVol: QfNumInput;
+  readonly realizedVol: QfNumInput;
+}
+
+export interface VrpResult {
+  readonly volSpread: QfFloatExpr;
+  readonly volRatio: QfFloatExpr;
+  readonly varSpread: QfFloatExpr;
+}
+
+export interface OptionPnlDecompOptions {
+  readonly spot: QfNumInput;
+  readonly dSpot: QfNumInput;
+  readonly vol: QfNumInput;
+  readonly dVol: QfNumInput;
+  /** Elapsed time fraction in years (e.g. `1 / 252` for one trading day). */
+  readonly dt: QfNumInput;
+  readonly delta: QfNumInput;
+  readonly gamma: QfNumInput;
+  readonly vega: QfNumInput;
+  readonly theta: QfNumInput;
+  readonly vanna?: QfNumInput;
+  readonly volga?: QfNumInput;
+  readonly actualPnl?: QfNumInput;
+  readonly contracts?: QfNumInput;
+  readonly multiplier?: QfNumInput;
+}
+
+export interface OptionPnlDecompResult {
+  readonly deltaPnl: QfFloatExpr;
+  readonly gammaPnl: QfFloatExpr;
+  readonly thetaPnl: QfFloatExpr;
+  readonly vegaPnl: QfFloatExpr;
+  readonly realizedVolPnl: QfFloatExpr;
+  readonly variancePnl: QfFloatExpr;
+  readonly volPnl: QfFloatExpr;
+  readonly vannaPnl?: QfFloatExpr;
+  readonly volgaPnl?: QfFloatExpr;
+  readonly totalPnl: QfFloatExpr;
+  readonly unexplainedPnl?: QfFloatExpr;
+}
+
+export interface VolRegimeOptions<S extends Schema = DynamicSchema, K extends NumericKey<S> = NumericKey<S>> {
+  readonly price: K;
+  readonly on?: TemporalKey<S>;
+  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  readonly orderBy?: OrderSpec;
+  /** Trailing lookback window in bars (default `20`). */
+  readonly rows?: number;
+  /** Slow sampling stride in bars for Trend Ratio / Variance Ratio (default `5`, weekly vs. daily). */
+  readonly step?: number;
+  readonly minPeriods?: number;
+  readonly annualize?: number;
+  readonly prefix?: string;
+}
+
+export interface ParkinsonVolOptions<
+  S extends Schema = DynamicSchema,
+  H extends NumericKey<S> = NumericKey<S>,
+  L extends NumericKey<S> = NumericKey<S>,
+  As extends string = "parkinson_vol",
+> {
+  readonly high: H;
+  readonly low: L;
+  readonly on?: TemporalKey<S>;
+  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  readonly orderBy?: OrderSpec;
+  readonly window?: FixedDurationInput;
+  readonly rows?: number;
+  readonly minPeriods?: number;
+  readonly annualize?: number;
+  readonly as?: As;
+}
+
+export interface VolDragOptions {
+  readonly meanReturn: QfNumInput;
+  readonly vol: QfNumInput;
+}
+
+export interface VolDragResult {
+  readonly drag: QfFloatExpr;
+  readonly geometricReturn: QfFloatExpr;
+}
+
+export interface KellyOptions {
+  readonly expectedReturn: QfNumInput;
+  readonly vol: QfNumInput;
+  readonly riskFree?: QfNumInput;
+  /** Kelly multiplier (e.g. `0.5` for half-Kelly, default `1`). */
+  readonly fraction?: QfNumInput;
+  /** Optional symmetric leverage cap `[-maxLeverage, +maxLeverage]`. */
+  readonly maxLeverage?: QfNumInput;
+}
+
+export interface KellyResult {
+  readonly fullKelly: QfFloatExpr;
+  readonly fraction: QfFloatExpr;
+  readonly expectedGrowth: QfFloatExpr;
 }
 
 export interface QfNamespace {
@@ -207,11 +400,26 @@ export interface QfNamespace {
   readonly drawdown: typeof drawdown;
   readonly realizedVol: typeof realizedVol;
   readonly sharpe: typeof sharpe;
+  readonly forwardVol: typeof forwardVol;
+  readonly eventVol: typeof eventVol;
+  readonly cleanVol: typeof cleanVol;
+  readonly weightedVega: typeof weightedVega;
+  readonly straddleApprox: typeof straddleApprox;
+  readonly impliedDailyMove: typeof impliedDailyMove;
+  readonly normalizedSkew: typeof normalizedSkew;
+  readonly vrp: typeof vrp;
+  readonly optionPnlDecomp: typeof optionPnlDecomp;
+  readonly volRegime: typeof volRegime;
+  readonly parkinsonVol: typeof parkinsonVol;
+  readonly volDrag: typeof volDrag;
+  readonly kellyFraction: typeof kellyFraction;
 }
 
 const INV_SQRT_2PI = 1 / Math.sqrt(2 * Math.PI);
 const INV_SQRT_2 = 1 / Math.SQRT2;
 const TWO_OVER_SQRT_PI = 2 / Math.sqrt(Math.PI);
+const SQRT_2_OVER_PI = Math.sqrt(2 / Math.PI);
+const PARKINSON_DENOM = 4 * Math.LN2;
 
 function f64Lit(n: number): ExprNode {
   if (!Number.isFinite(n)) fail("E-TYPE", `Expected finite numeric constant, got ${String(n)}.`);
@@ -533,7 +741,7 @@ export const bsPrice: (opts: BsOptions) => QfFloatExpr = takes("qf.bsPrice", 1, 
   return p.pick(p.callPrice, p.putPrice);
 });
 
-/** Black-Scholes-Merton price and analytical Greeks (`price`, `delta`, `gamma`, `vega`, `theta`, `rho`) as core Float64 `Expr`s. */
+/** Black-Scholes-Merton price and analytical 1st- and 2nd-order Greeks (`price`, `delta`, `gamma`, `vega`, `theta`, `rho`, `vanna`, `volga`, `charm`, `speed`). */
 export const bsGreeks: (opts: BsOptions) => BsGreeks = takes("qf.bsGreeks", 1, (opts: BsOptions): BsGreeks => {
   const p = bsParts(opts);
   const price = p.pick(p.callPrice, p.putPrice);
@@ -557,7 +765,19 @@ export const bsGreeks: (opts: BsOptions) => BsGreeks = takes("qf.bsGreeks", 1, (
   const putRho = p.K.mul(p.T).mul(p.discR).mul(p.nNegD2).neg() as unknown as QfFloatExpr;
   const rho = p.pick(callRho, putRho);
 
-  return Object.freeze({ price, delta, gamma, vega, theta, rho });
+  // Higher-order Greeks (Moontower Vanna-Vega-Volga / Cost-of-Gammas framework):
+  const vanna = p.discQ.mul(p.pdfD1).mul(p.d2).div(p.sigma).neg() as unknown as QfFloatExpr;
+  const volga = vega.mul(p.d1).mul(p.d2).div(p.sigma) as unknown as QfFloatExpr;
+  const charmCommon = p.discQ
+    .mul(p.pdfD1)
+    .mul(p.r.sub(p.q).mul(p.T).mul(2).sub(p.d2.mul(p.volSqrtT)))
+    .div(p.T.mul(p.volSqrtT).mul(2)) as unknown as QfFloatExpr;
+  const callCharm = p.q.mul(p.discQ).mul(p.nd1).sub(charmCommon) as unknown as QfFloatExpr;
+  const putCharm = p.q.mul(p.discQ).mul(p.nNegD1).neg().sub(charmCommon) as unknown as QfFloatExpr;
+  const charm = p.pick(callCharm, putCharm);
+  const speed = gamma.div(p.S).mul(p.d1.div(p.volSqrtT).add(1)).neg() as unknown as QfFloatExpr;
+
+  return Object.freeze({ price, delta, gamma, vega, theta, rho, vanna, volga, charm, speed });
 });
 
 // ---------------------------------------------------------------------------
@@ -982,10 +1202,16 @@ export const realizedVol: <S extends Schema, K extends NumericKey<S>, As extends
     if (method !== "log" && method !== "simple") {
       fail("E-TYPE", `qf.realizedVol({ method }) must be "log" or "simple", got ${JSON.stringify(method)}.`);
     }
+    const zeroMean = opts.zeroMean ?? false;
+    if (typeof zeroMean !== "boolean") {
+      fail("E-TYPE", `qf.realizedVol({ zeroMean }) must be a boolean, got ${typeof zeroMean}.`);
+    }
     const scale = Math.sqrt(annualize);
     const byList = opts.by === undefined ? undefined : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
     const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
     const scratchRet = "__qf_log_ret";
+    const scratchRetSq = "__qf_log_ret_sq";
+    const scratchMeanSq = "__qf_mean_ret_sq";
 
     return ((frame: Frame<S>) => {
       const u = frame.untyped();
@@ -1007,7 +1233,7 @@ export const realizedVol: <S extends Schema, K extends NumericKey<S>, As extends
               ...(orderSpec ? { orderBy: orderSpec } : {}),
               ...(opts.minPeriods !== undefined ? { minPeriods: opts.minPeriods } : {}),
             };
-      return u
+      const withRet = u
         .assign((r) => {
           const px = r[priceCol]!.cast(t.Float64);
           const prev = px.shift(1, shiftOpts);
@@ -1017,7 +1243,31 @@ export const realizedVol: <S extends Schema, K extends NumericKey<S>, As extends
               : when([[prev.notNull().and(prev.gt(0)).and(px.gt(0)), callFloat("log", px.div(prev))]], null);
           return { [scratchRet]: retExpr };
         })
-        .untyped()
+        .untyped();
+
+      if (zeroMean) {
+        return withRet
+          .assign((r) => {
+            const ret = r[scratchRet]!.cast(t.Float64);
+            return { [scratchRetSq]: ret.mul(ret) };
+          })
+          .untyped()
+          .assign((r) => ({
+            [scratchMeanSq]: r[scratchRetSq]!.cast(t.Float64).mean().roll(rollOpts as never),
+          }))
+          .untyped()
+          .assign((r) => {
+            const m = r[scratchMeanSq]!.cast(t.Float64);
+            return {
+              [outCol]: when([[m.notNull().and(m.ge(0)), callFloat("sqrt", m).mul(scale)]], null),
+            };
+          })
+          .untyped()
+          .drop(scratchRet as never, scratchRetSq as never, scratchMeanSq as never)
+          .untyped();
+      }
+
+      return withRet
         .assign((r) => ({
           [outCol]: r[scratchRet]!.cast(t.Float64).std({ ddof: opts.ddof ?? 1 }).roll(rollOpts as never).mul(scale),
         }))
@@ -1047,6 +1297,546 @@ export const sharpe: (opts: SharpeOptions) => Agg<TFloat, true> = takes("qf.shar
   return meanEx.div(stdEx).mul(scale) as unknown as Agg<TFloat, true>;
 });
 
+// ---------------------------------------------------------------------------
+// 5. Volatility surface, term-structure, regime & sizing analytics (decision 0115)
+// ---------------------------------------------------------------------------
+
+/**
+ * Forward volatility between `nearTime` and `farTime` from variance additivity:
+ * `sqrt((farVol^2 * farTime - nearVol^2 * nearTime) / (farTime - nearTime))`.
+ * Returns `NULL` when `farTime <= nearTime` or calendar variance is negative.
+ */
+export const forwardVol: (opts: ForwardVolOptions) => QfFloatExpr = takes(
+  "qf.forwardVol",
+  1,
+  (opts: ForwardVolOptions): QfFloatExpr => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.forwardVol() takes an options record.");
+    const nearV = asFloatExpr(opts.nearVol, "nearVol");
+    const farV = asFloatExpr(opts.farVol, "farVol");
+    const nearT = asFloatExpr(opts.nearTime, "nearTime");
+    const farT = asFloatExpr(opts.farTime, "farTime");
+    const dt = farT.sub(nearT) as unknown as QfFloatExpr;
+    const fwdVar = farV.mul(farV).mul(farT).sub(nearV.mul(nearV).mul(nearT)).div(dt) as unknown as QfFloatExpr;
+    const valid = dt.gt(0).and(nearT.ge(0)).and(nearV.ge(0)).and(farV.ge(0)).and(fwdVar.ge(0));
+    return when([[valid, callFloat("sqrt", fwdVar)]], null) as unknown as QfFloatExpr;
+  },
+);
+
+/**
+ * Extract implied event volatility, 1-SD event move, ATM straddle/MAD move (`sqrt(2/pi) * eventMoveStd`),
+ * and event share of total term variance from a term volatility and clean non-event base volatility.
+ */
+export const eventVol: (opts: EventVolOptions) => EventVolResult = takes(
+  "qf.eventVol",
+  1,
+  (opts: EventVolOptions): EventVolResult => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.eventVol() takes an options record.");
+    const termV = asFloatExpr(opts.termVol, "termVol");
+    const baseV = asFloatExpr(opts.baseVol, "baseVol");
+    const termD = asFloatExpr(opts.termDays, "termDays");
+    const eventD = opts.eventDays !== undefined ? asFloatExpr(opts.eventDays, "eventDays") : (lit(1, t.Float64) as unknown as QfFloatExpr);
+    const annualize = opts.annualize ?? 252;
+    if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+      fail("E-TYPE", `qf.eventVol({ annualize }) must be a positive finite number, got ${String(annualize)}.`);
+    }
+
+    const totalVar = termD.mul(termV).mul(termV) as unknown as QfFloatExpr;
+    const baseTotalVar = termD.sub(eventD).mul(baseV).mul(baseV) as unknown as QfFloatExpr;
+    const evTotalVar = totalVar.sub(baseTotalVar) as unknown as QfFloatExpr;
+    const valid = termD.gt(0).and(eventD.gt(0)).and(termD.ge(eventD)).and(termV.ge(0)).and(baseV.ge(0)).and(evTotalVar.ge(0));
+
+    const evVolExpr = when([[valid, callFloat("sqrt", evTotalVar.div(eventD))]], null) as unknown as QfFloatExpr;
+    const evStdExpr = when([[valid, callFloat("sqrt", evTotalVar.div(annualize))]], null) as unknown as QfFloatExpr;
+    const evStraddleExpr = when(
+      [[valid, callFloat("sqrt", evTotalVar.div(annualize)).mul(SQRT_2_OVER_PI)]],
+      null,
+    ) as unknown as QfFloatExpr;
+    const evShareExpr = when([[valid.and(totalVar.gt(0)), evTotalVar.div(totalVar)]], null) as unknown as QfFloatExpr;
+
+    return Object.freeze({
+      eventVol: evVolExpr,
+      eventMoveStd: evStdExpr,
+      eventStraddlePct: evStraddleExpr,
+      eventVarShare: evShareExpr,
+    });
+  },
+);
+
+/**
+ * Inverse of `eventVol()`: strip an implied/assumed event move out of a dirty term volatility
+ * to recover the clean (ex-event) annualized base volatility.
+ */
+export const cleanVol: (opts: CleanVolOptions) => QfFloatExpr = takes(
+  "qf.cleanVol",
+  1,
+  (opts: CleanVolOptions): QfFloatExpr => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.cleanVol() takes an options record.");
+    const termV = asFloatExpr(opts.termVol, "termVol");
+    const movePct = asFloatExpr(opts.eventMovePct, "eventMovePct");
+    const termD = asFloatExpr(opts.termDays, "termDays");
+    const eventD = opts.eventDays !== undefined ? asFloatExpr(opts.eventDays, "eventDays") : (lit(1, t.Float64) as unknown as QfFloatExpr);
+    const annualize = opts.annualize ?? 252;
+    if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+      fail("E-TYPE", `qf.cleanVol({ annualize }) must be a positive finite number, got ${String(annualize)}.`);
+    }
+    const moveIsStd = opts.moveIsStd ?? false;
+    if (typeof moveIsStd !== "boolean") {
+      fail("E-TYPE", `qf.cleanVol({ moveIsStd }) must be a boolean, got ${typeof moveIsStd}.`);
+    }
+
+    const evStd = moveIsStd ? movePct : (movePct.div(SQRT_2_OVER_PI) as unknown as QfFloatExpr);
+    const evTotalVar = evStd.mul(evStd).mul(annualize) as unknown as QfFloatExpr;
+    const cleanDays = termD.sub(eventD) as unknown as QfFloatExpr;
+    const remVar = termD.mul(termV).mul(termV).sub(evTotalVar) as unknown as QfFloatExpr;
+    const valid = cleanDays.gt(0).and(eventD.ge(0)).and(termV.ge(0)).and(movePct.ge(0)).and(remVar.ge(0));
+    return when([[valid, callFloat("sqrt", remVar.div(cleanDays))]], null) as unknown as QfFloatExpr;
+  },
+);
+
+/**
+ * Term-structure-normalized weighted vega: `vega * sqrt((fulcrumDays / annualize) / time)`.
+ * Normalizes vega exposures across maturities to a common fulcrum tenor (default 30d / 365).
+ */
+export const weightedVega: (opts: WeightedVegaOptions) => QfFloatExpr = takes(
+  "qf.weightedVega",
+  1,
+  (opts: WeightedVegaOptions): QfFloatExpr => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.weightedVega() takes an options record.");
+    const vega = asFloatExpr(opts.vega, "vega");
+    const T = asFloatExpr(opts.time, "time");
+    const fulcrumDays = opts.fulcrumDays ?? 30;
+    if (typeof fulcrumDays !== "number" || !Number.isFinite(fulcrumDays) || fulcrumDays <= 0) {
+      fail("E-TYPE", `qf.weightedVega({ fulcrumDays }) must be a positive finite number, got ${String(fulcrumDays)}.`);
+    }
+    const annualize = opts.annualize ?? 365;
+    if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+      fail("E-TYPE", `qf.weightedVega({ annualize }) must be a positive finite number, got ${String(annualize)}.`);
+    }
+    const fulcrumT = fulcrumDays / annualize;
+    return when([[T.gt(0), vega.mul(callFloat("sqrt", lit(fulcrumT, t.Float64).div(T)))]], null) as unknown as QfFloatExpr;
+  },
+);
+
+/**
+ * ATM straddle price approximation: `sqrt(2 / pi) * spot * vol * sqrt(time)` (~`0.7979 * S * sigma * sqrt(T)`).
+ */
+export const straddleApprox: (opts: StraddleApproxOptions) => QfFloatExpr = takes(
+  "qf.straddleApprox",
+  1,
+  (opts: StraddleApproxOptions): QfFloatExpr => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.straddleApprox() takes an options record.");
+    const S = asFloatExpr(opts.spot, "spot");
+    const sigma = asFloatExpr(opts.vol, "vol");
+    const T = asFloatExpr(opts.time, "time");
+    const valid = S.ge(0).and(sigma.ge(0)).and(T.ge(0));
+    return when([[valid, S.mul(sigma).mul(callFloat("sqrt", T)).mul(SQRT_2_OVER_PI)]], null) as unknown as QfFloatExpr;
+  },
+);
+
+/**
+ * Implied 1-day standard deviation (`vol / sqrt(annualize)`) and 1-day ATM straddle/MAD breakeven
+ * (`sqrt(2 / pi) * dailyStd`). Pass `annualize: 256` for the exact Rule-of-16 (`vol / 16`).
+ */
+export const impliedDailyMove: (opts: ImpliedDailyMoveOptions) => ImpliedDailyMoveResult = takes(
+  "qf.impliedDailyMove",
+  1,
+  (opts: ImpliedDailyMoveOptions): ImpliedDailyMoveResult => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.impliedDailyMove() takes an options record.");
+    const sigma = asFloatExpr(opts.vol, "vol");
+    const annualize = opts.annualize ?? 252;
+    if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+      fail("E-TYPE", `qf.impliedDailyMove({ annualize }) must be a positive finite number, got ${String(annualize)}.`);
+    }
+    const invSqrtA = 1 / Math.sqrt(annualize);
+    const dailyStd = when([[sigma.ge(0), sigma.mul(invSqrtA)]], null) as unknown as QfFloatExpr;
+    const dailyStraddlePct = when([[sigma.ge(0), sigma.mul(invSqrtA * SQRT_2_OVER_PI)]], null) as unknown as QfFloatExpr;
+    return Object.freeze({ dailyStd, dailyStraddlePct });
+  },
+);
+
+/**
+ * Vol-regime-invariant skew comparison: `normalizedSkew = wingVol / atmVol - 1` and `volSpread = wingVol - atmVol`.
+ * When `spot`, `strike`, and `time` are all supplied, also computes standardized moneyness
+ * `ln(strike / spot) / (atmVol * sqrt(time))`.
+ */
+export const normalizedSkew: (opts: NormalizedSkewOptions) => NormalizedSkewResult = takes(
+  "qf.normalizedSkew",
+  1,
+  (opts: NormalizedSkewOptions): NormalizedSkewResult => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.normalizedSkew() takes an options record.");
+    const wingV = asFloatExpr(opts.wingVol, "wingVol");
+    const atmV = asFloatExpr(opts.atmVol, "atmVol");
+    const volSpread = wingV.sub(atmV) as unknown as QfFloatExpr;
+    const normSkew = when([[atmV.gt(0), wingV.div(atmV).sub(1)]], null) as unknown as QfFloatExpr;
+
+    const hasSpot = opts.spot !== undefined;
+    const hasStrike = opts.strike !== undefined;
+    const hasTime = opts.time !== undefined;
+    if (hasSpot || hasStrike || hasTime) {
+      if (!(hasSpot && hasStrike && hasTime)) {
+        fail("E-TYPE", "qf.normalizedSkew() requires all three of `spot`, `strike`, and `time` when computing stdMoneyness.");
+      }
+      const S = asFloatExpr(opts.spot!, "spot");
+      const K = asFloatExpr(opts.strike!, "strike");
+      const T = asFloatExpr(opts.time!, "time");
+      const valid = S.gt(0).and(K.gt(0)).and(atmV.gt(0)).and(T.gt(0));
+      const stdMoneyness = when(
+        [[valid, callFloat("log", K.div(S)).div(atmV.mul(callFloat("sqrt", T)))]],
+        null,
+      ) as unknown as QfFloatExpr;
+      return Object.freeze({ normalizedSkew: normSkew, volSpread, stdMoneyness });
+    }
+
+    return Object.freeze({ normalizedSkew: normSkew, volSpread });
+  },
+);
+
+/**
+ * Variance Risk Premium (VRP) metrics comparing implied vs. realized volatility:
+ * `volSpread = iv - rv`, `volRatio = iv / rv`, and `varSpread = iv^2 - rv^2`.
+ */
+export const vrp: (opts: VrpOptions) => VrpResult = takes("qf.vrp", 1, (opts: VrpOptions): VrpResult => {
+  if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.vrp() takes an options record.");
+  const iv = asFloatExpr(opts.impliedVol, "impliedVol");
+  const rv = asFloatExpr(opts.realizedVol, "realizedVol");
+  const volSpread = iv.sub(rv) as unknown as QfFloatExpr;
+  const volRatio = when([[rv.gt(0), iv.div(rv)]], null) as unknown as QfFloatExpr;
+  const varSpread = iv.mul(iv).sub(rv.mul(rv)) as unknown as QfFloatExpr;
+  return Object.freeze({ volSpread, volRatio, varSpread });
+});
+
+/**
+ * First- and second-order options P&L decomposition including realized-vol (`gamma + theta`),
+ * theoretical delta-hedged variance P&L (`0.5 * gamma * (dSpot^2 - (spot * vol)^2 * dt)`),
+ * optional `vannaPnl`, `volgaPnl`, and `unexplainedPnl`.
+ */
+export const optionPnlDecomp: (opts: OptionPnlDecompOptions) => OptionPnlDecompResult = takes(
+  "qf.optionPnlDecomp",
+  1,
+  (opts: OptionPnlDecompOptions): OptionPnlDecompResult => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.optionPnlDecomp() takes an options record.");
+    const S = asFloatExpr(opts.spot, "spot");
+    const dS = asFloatExpr(opts.dSpot, "dSpot");
+    const vol = asFloatExpr(opts.vol, "vol");
+    const dVol = asFloatExpr(opts.dVol, "dVol");
+    const dt = asFloatExpr(opts.dt, "dt");
+    const delta = asFloatExpr(opts.delta, "delta");
+    const gamma = asFloatExpr(opts.gamma, "gamma");
+    const vega = asFloatExpr(opts.vega, "vega");
+    const theta = asFloatExpr(opts.theta, "theta");
+
+    const scale = (ex: QfFloatExpr): QfFloatExpr => {
+      let out = ex;
+      if (opts.contracts !== undefined) out = out.mul(asFloatExpr(opts.contracts, "contracts")) as unknown as QfFloatExpr;
+      if (opts.multiplier !== undefined) out = out.mul(asFloatExpr(opts.multiplier, "multiplier")) as unknown as QfFloatExpr;
+      return out;
+    };
+
+    const deltaPnl = scale(delta.mul(dS) as unknown as QfFloatExpr);
+    const gammaPnl = scale(gamma.mul(dS).mul(dS).mul(0.5) as unknown as QfFloatExpr);
+    const thetaPnl = scale(theta.mul(dt) as unknown as QfFloatExpr);
+    const vegaPnl = scale(vega.mul(dVol) as unknown as QfFloatExpr);
+    const realizedVolPnl = gammaPnl.add(thetaPnl) as unknown as QfFloatExpr;
+    const expectedMoveSq = S.mul(vol).mul(S.mul(vol)).mul(dt) as unknown as QfFloatExpr;
+    const variancePnl = scale(gamma.mul(dS.mul(dS).sub(expectedMoveSq)).mul(0.5) as unknown as QfFloatExpr);
+
+    const vannaPnl =
+      opts.vanna !== undefined
+        ? scale(asFloatExpr(opts.vanna, "vanna").mul(dS).mul(dVol) as unknown as QfFloatExpr)
+        : undefined;
+    const volgaPnl =
+      opts.volga !== undefined
+        ? scale(asFloatExpr(opts.volga, "volga").mul(dVol).mul(dVol).mul(0.5) as unknown as QfFloatExpr)
+        : undefined;
+
+    let volPnl = realizedVolPnl.add(vegaPnl) as unknown as QfFloatExpr;
+    if (vannaPnl !== undefined) volPnl = volPnl.add(vannaPnl) as unknown as QfFloatExpr;
+    if (volgaPnl !== undefined) volPnl = volPnl.add(volgaPnl) as unknown as QfFloatExpr;
+
+    const totalPnl = deltaPnl.add(volPnl) as unknown as QfFloatExpr;
+    const unexplainedPnl =
+      opts.actualPnl !== undefined
+        ? (asFloatExpr(opts.actualPnl, "actualPnl").sub(totalPnl) as unknown as QfFloatExpr)
+        : undefined;
+
+    return Object.freeze({
+      deltaPnl,
+      gammaPnl,
+      thetaPnl,
+      vegaPnl,
+      realizedVolPnl,
+      variancePnl,
+      volPnl,
+      ...(vannaPnl !== undefined ? { vannaPnl } : {}),
+      ...(volgaPnl !== undefined ? { volgaPnl } : {}),
+      totalPnl,
+      ...(unexplainedPnl !== undefined ? { unexplainedPnl } : {}),
+    });
+  },
+);
+
+/**
+ * Causal path-dependence and volatility regime diagnostics (`<prefix>rv_daily`, `<prefix>rv_slow`,
+ * `<prefix>trend_ratio`, `<prefix>variance_ratio`, `<prefix>vcr`) using zero-mean quadratic variation.
+ * - `trend_ratio = rv_slow / rv_daily` (`> 1` trending, `~1` random walk, `< 1` mean-reverting)
+ * - `variance_ratio = trend_ratio^2` (Lo-MacKinlay variance ratio)
+ * - `vcr = max(r_1^2) / sum(r_1^2)` (Variance Contribution Ratio: `1/N` uniform, high = single-jump outlier)
+ * Certified causal by `checkCausal()`.
+ */
+export const volRegime: <S extends Schema, K extends NumericKey<S>>(
+  opts: VolRegimeOptions<S, K>,
+) => FrameFn<S, DynamicSchema> = takes(
+  "qf.volRegime",
+  1,
+  <S extends Schema, K extends NumericKey<S>>(opts: VolRegimeOptions<S, K>): FrameFn<S, DynamicSchema> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.volRegime() takes an options record.");
+    const priceCol = ident(opts.price);
+    const rows = opts.rows ?? 20;
+    if (!Number.isSafeInteger(rows) || rows < 2) {
+      fail("E-TYPE", `qf.volRegime({ rows }) must be an integer >= 2, got ${String(rows)}.`);
+    }
+    const step = opts.step ?? 5;
+    if (!Number.isSafeInteger(step) || step < 2) {
+      fail("E-TYPE", `qf.volRegime({ step }) must be an integer >= 2, got ${String(step)}.`);
+    }
+    const annualize = opts.annualize ?? 252;
+    if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+      fail("E-TYPE", `qf.volRegime({ annualize }) must be a positive finite number, got ${String(annualize)}.`);
+    }
+    const prefix = opts.prefix ?? "";
+    const rvDailyName = ident(`${prefix}rv_daily`);
+    const rvSlowName = ident(`${prefix}rv_slow`);
+    const trName = ident(`${prefix}trend_ratio`);
+    const vrName = ident(`${prefix}variance_ratio`);
+    const vcrName = ident(`${prefix}vcr`);
+
+    const byList = opts.by === undefined ? undefined : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
+    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+
+    const sR1 = "__qf_vr_r1";
+    const sRk = "__qf_vr_rk";
+    const sR1Sq = "__qf_vr_r1sq";
+    const sRkSq = "__qf_vr_rksq";
+    const sMean1 = "__qf_vr_m1";
+    const sMeanK = "__qf_vr_mk";
+    const sMax1 = "__qf_vr_max1";
+    const sSum1 = "__qf_vr_sum1";
+
+    return ((frame: Frame<S>) => {
+      const u = frame.untyped();
+      const shiftOpts = {
+        ...(byList ? { by: byList } : {}),
+        ...(orderSpec ? { orderBy: orderSpec } : {}),
+      };
+      const rollOpts = {
+        rows,
+        ...(byList ? { by: byList } : {}),
+        ...(orderSpec ? { orderBy: orderSpec } : {}),
+        ...(opts.minPeriods !== undefined ? { minPeriods: opts.minPeriods } : {}),
+      };
+
+      return u
+        .assign((r) => {
+          const px = r[priceCol]!.cast(t.Float64);
+          const p1 = px.shift(1, shiftOpts);
+          const pk = px.shift(step, shiftOpts);
+          return {
+            [sR1]: when([[p1.notNull().and(p1.gt(0)).and(px.gt(0)), callFloat("log", px.div(p1))]], null),
+            [sRk]: when([[pk.notNull().and(pk.gt(0)).and(px.gt(0)), callFloat("log", px.div(pk))]], null),
+          };
+        })
+        .untyped()
+        .assign((r) => {
+          const r1 = r[sR1]!.cast(t.Float64);
+          const rk = r[sRk]!.cast(t.Float64);
+          return {
+            [sR1Sq]: r1.mul(r1),
+            [sRkSq]: rk.mul(rk),
+          };
+        })
+        .untyped()
+        .assign((r) => {
+          const r1sq = r[sR1Sq]!.cast(t.Float64);
+          const rksq = r[sRkSq]!.cast(t.Float64);
+          return {
+            [sMean1]: r1sq.mean().roll(rollOpts as never),
+            [sMeanK]: rksq.mean().roll(rollOpts as never),
+            [sMax1]: r1sq.max().roll(rollOpts as never),
+            [sSum1]: r1sq.sum().roll(rollOpts as never),
+          };
+        })
+        .untyped()
+        .assign((r) => {
+          const m1 = r[sMean1]!.cast(t.Float64);
+          const mk = r[sMeanK]!.cast(t.Float64);
+          const max1 = r[sMax1]!.cast(t.Float64);
+          const sum1 = r[sSum1]!.cast(t.Float64);
+          return {
+            [rvDailyName]: when([[m1.notNull().and(m1.ge(0)), callFloat("sqrt", m1.mul(annualize))]], null),
+            [rvSlowName]: when([[mk.notNull().and(mk.ge(0)), callFloat("sqrt", mk.mul(annualize / step))]], null),
+            [vcrName]: when([[sum1.notNull().and(sum1.gt(0)).and(max1.notNull()), max1.div(sum1)]], null),
+          };
+        })
+        .untyped()
+        .assign((r) => {
+          const rvD = r[rvDailyName]!.cast(t.Float64);
+          const rvS = r[rvSlowName]!.cast(t.Float64);
+          return {
+            [trName]: when([[rvD.notNull().and(rvD.gt(0)).and(rvS.notNull()), rvS.div(rvD)]], null),
+          };
+        })
+        .untyped()
+        .assign((r) => {
+          const tr = r[trName]!.cast(t.Float64);
+          return {
+            [vrName]: when([[tr.notNull(), tr.mul(tr)]], null),
+          };
+        })
+        .untyped()
+        .drop(
+          sR1 as never,
+          sRk as never,
+          sR1Sq as never,
+          sRkSq as never,
+          sMean1 as never,
+          sMeanK as never,
+          sMax1 as never,
+          sSum1 as never,
+        )
+        .untyped();
+    }) as FrameFn<S, DynamicSchema>;
+  },
+);
+
+/**
+ * Causal trailing Parkinson (1980) high-low range volatility estimator:
+ * `sqrt((annualize / (4 * ln(2))) * mean(ln(high / low)^2))`.
+ * Certified causal by `checkCausal()`.
+ */
+export const parkinsonVol: <
+  S extends Schema,
+  H extends NumericKey<S>,
+  L extends NumericKey<S>,
+  As extends string = "parkinson_vol",
+>(
+  opts: ParkinsonVolOptions<S, H, L, As>,
+) => FrameFn<S, DynamicSchema> = takes(
+  "qf.parkinsonVol",
+  1,
+  <S extends Schema, H extends NumericKey<S>, L extends NumericKey<S>, As extends string = "parkinson_vol">(
+    opts: ParkinsonVolOptions<S, H, L, As>,
+  ): FrameFn<S, DynamicSchema> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.parkinsonVol() takes an options record.");
+    const highCol = ident(opts.high);
+    const lowCol = ident(opts.low);
+    const outCol = ident(opts.as ?? "parkinson_vol");
+    const annualize = opts.annualize ?? 252;
+    if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+      fail("E-TYPE", `qf.parkinsonVol({ annualize }) must be a positive finite number, got ${String(annualize)}.`);
+    }
+    const byList = opts.by === undefined ? undefined : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
+    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+
+    const sHl = "__qf_pk_hl";
+    const sHlSq = "__qf_pk_hlsq";
+    const sMean = "__qf_pk_mean";
+
+    return ((frame: Frame<S>) => {
+      const u = frame.untyped();
+      const rollOpts =
+        opts.window !== undefined
+          ? {
+              window: opts.window,
+              ...(opts.on ? { on: ident(opts.on as string) } : {}),
+              ...(byList ? { by: byList } : {}),
+              ...(opts.minPeriods !== undefined ? { minPeriods: opts.minPeriods } : {}),
+            }
+          : {
+              rows: opts.rows ?? 20,
+              ...(byList ? { by: byList } : {}),
+              ...(orderSpec ? { orderBy: orderSpec } : {}),
+              ...(opts.minPeriods !== undefined ? { minPeriods: opts.minPeriods } : {}),
+            };
+
+      return u
+        .assign((r) => {
+          const h = r[highCol]!.cast(t.Float64);
+          const l = r[lowCol]!.cast(t.Float64);
+          return {
+            [sHl]: when([[h.gt(0).and(l.gt(0)).and(h.ge(l)), callFloat("log", h.div(l))]], null),
+          };
+        })
+        .untyped()
+        .assign((r) => {
+          const hl = r[sHl]!.cast(t.Float64);
+          return { [sHlSq]: hl.mul(hl) };
+        })
+        .untyped()
+        .assign((r) => ({
+          [sMean]: r[sHlSq]!.cast(t.Float64).mean().roll(rollOpts as never),
+        }))
+        .untyped()
+        .assign((r) => {
+          const m = r[sMean]!.cast(t.Float64);
+          return {
+            [outCol]: when([[m.notNull().and(m.ge(0)), callFloat("sqrt", m.mul(annualize / PARKINSON_DENOM))]], null),
+          };
+        })
+        .untyped()
+        .drop(sHl as never, sHlSq as never, sMean as never)
+        .untyped();
+    }) as FrameFn<S, DynamicSchema>;
+  },
+);
+
+/**
+ * Volatility / variance drag (`0.5 * vol^2`) and continuous-time geometric compound return (`meanReturn - 0.5 * vol^2`).
+ */
+export const volDrag: (opts: VolDragOptions) => VolDragResult = takes("qf.volDrag", 1, (opts: VolDragOptions): VolDragResult => {
+  if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.volDrag() takes an options record.");
+  const mu = asFloatExpr(opts.meanReturn, "meanReturn");
+  const sigma = asFloatExpr(opts.vol, "vol");
+  const drag = sigma.mul(sigma).mul(0.5) as unknown as QfFloatExpr;
+  const geometricReturn = mu.sub(drag) as unknown as QfFloatExpr;
+  return Object.freeze({ drag, geometricReturn });
+});
+
+/**
+ * Continuous-time Kelly sizing (`fullKelly = (expectedReturn - riskFree) / vol^2`), fractional/capped position
+ * size (`fraction`), and expected geometric log-wealth growth rate (`rf + f * (mu - rf) - 0.5 * f^2 * vol^2`).
+ */
+export const kellyFraction: (opts: KellyOptions) => KellyResult = takes(
+  "qf.kellyFraction",
+  1,
+  (opts: KellyOptions): KellyResult => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.kellyFraction() takes an options record.");
+    const mu = asFloatExpr(opts.expectedReturn, "expectedReturn");
+    const sigma = asFloatExpr(opts.vol, "vol");
+    const rf = opts.riskFree !== undefined ? asFloatExpr(opts.riskFree, "riskFree") : (lit(0, t.Float64) as unknown as QfFloatExpr);
+    const mult = opts.fraction !== undefined ? asFloatExpr(opts.fraction, "fraction") : (lit(1, t.Float64) as unknown as QfFloatExpr);
+    const excess = mu.sub(rf) as unknown as QfFloatExpr;
+    const varExpr = sigma.mul(sigma) as unknown as QfFloatExpr;
+    const valid = sigma.gt(0);
+
+    const fullKelly = when([[valid, excess.div(varExpr)]], null) as unknown as QfFloatExpr;
+    const rawSized = excess.div(varExpr).mul(mult) as unknown as QfFloatExpr;
+    let sizedInner = rawSized;
+    let validSized = valid;
+    if (opts.maxLeverage !== undefined) {
+      const cap = asFloatExpr(opts.maxLeverage, "maxLeverage");
+      sizedInner = clampExpr(rawSized, cap.neg() as unknown as QfFloatExpr, cap);
+      validSized = valid.and(cap.ge(0));
+    }
+    const fraction = when([[validSized, sizedInner]], null) as unknown as QfFloatExpr;
+    const growthInner = rf
+      .add(sizedInner.mul(excess))
+      .sub(sizedInner.mul(sizedInner).mul(varExpr).mul(0.5)) as unknown as QfFloatExpr;
+    const expectedGrowth = when([[validSized, growthInner]], null) as unknown as QfFloatExpr;
+
+    return Object.freeze({ fullKelly, fraction, expectedGrowth });
+  },
+);
+
 /** Namespace bundle mirroring `@chdf/chdf/packs/qf` named exports. */
 export const qf: QfNamespace = Object.freeze({
   diff,
@@ -1061,4 +1851,17 @@ export const qf: QfNamespace = Object.freeze({
   drawdown,
   realizedVol,
   sharpe,
+  forwardVol,
+  eventVol,
+  cleanVol,
+  weightedVega,
+  straddleApprox,
+  impliedDailyMove,
+  normalizedSkew,
+  vrp,
+  optionPnlDecomp,
+  volRegime,
+  parkinsonVol,
+  volDrag,
+  kellyFraction,
 });

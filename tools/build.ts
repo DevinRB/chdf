@@ -240,6 +240,10 @@ export interface BsGreeks {
   readonly vega: QfFloatExpr;
   readonly theta: QfFloatExpr;
   readonly rho: QfFloatExpr;
+  readonly vanna: QfFloatExpr;
+  readonly volga: QfFloatExpr;
+  readonly charm: QfFloatExpr;
+  readonly speed: QfFloatExpr;
 }
 
 export interface SolveRootOptions<S extends Schema = DynamicSchema> {
@@ -309,6 +313,7 @@ export interface RealizedVolOptions<
   readonly annualize?: number;
   readonly ddof?: 0 | 1;
   readonly method?: "log" | "simple";
+  readonly zeroMean?: boolean;
   readonly as?: As;
 }
 
@@ -317,6 +322,170 @@ export interface SharpeOptions {
   readonly riskFree?: number;
   readonly annualize?: number;
   readonly ddof?: 0 | 1;
+}
+
+export interface ForwardVolOptions {
+  readonly nearVol: QfNumInput;
+  readonly farVol: QfNumInput;
+  readonly nearTime: QfNumInput;
+  readonly farTime: QfNumInput;
+}
+
+export interface EventVolOptions {
+  readonly termVol: QfNumInput;
+  readonly baseVol: QfNumInput;
+  readonly termDays: QfNumInput;
+  readonly eventDays?: QfNumInput;
+  readonly annualize?: number;
+}
+
+export interface EventVolResult {
+  readonly eventVol: QfFloatExpr;
+  readonly eventMoveStd: QfFloatExpr;
+  readonly eventStraddlePct: QfFloatExpr;
+  readonly eventVarShare: QfFloatExpr;
+}
+
+export interface CleanVolOptions {
+  readonly termVol: QfNumInput;
+  readonly eventMovePct: QfNumInput;
+  readonly termDays: QfNumInput;
+  readonly eventDays?: QfNumInput;
+  readonly annualize?: number;
+  readonly moveIsStd?: boolean;
+}
+
+export interface WeightedVegaOptions {
+  readonly vega: QfNumInput;
+  readonly time: QfNumInput;
+  readonly fulcrumDays?: number;
+  readonly annualize?: number;
+}
+
+export interface StraddleApproxOptions {
+  readonly spot: QfNumInput;
+  readonly vol: QfNumInput;
+  readonly time: QfNumInput;
+}
+
+export interface ImpliedDailyMoveOptions {
+  readonly vol: QfNumInput;
+  readonly annualize?: number;
+}
+
+export interface ImpliedDailyMoveResult {
+  readonly dailyStd: QfFloatExpr;
+  readonly dailyStraddlePct: QfFloatExpr;
+}
+
+export interface NormalizedSkewOptions {
+  readonly wingVol: QfNumInput;
+  readonly atmVol: QfNumInput;
+  readonly spot?: QfNumInput;
+  readonly strike?: QfNumInput;
+  readonly time?: QfNumInput;
+}
+
+export interface NormalizedSkewResult {
+  readonly normalizedSkew: QfFloatExpr;
+  readonly volSpread: QfFloatExpr;
+  readonly stdMoneyness?: QfFloatExpr;
+}
+
+export interface VrpOptions {
+  readonly impliedVol: QfNumInput;
+  readonly realizedVol: QfNumInput;
+}
+
+export interface VrpResult {
+  readonly volSpread: QfFloatExpr;
+  readonly volRatio: QfFloatExpr;
+  readonly varSpread: QfFloatExpr;
+}
+
+export interface OptionPnlDecompOptions {
+  readonly spot: QfNumInput;
+  readonly dSpot: QfNumInput;
+  readonly vol: QfNumInput;
+  readonly dVol: QfNumInput;
+  readonly dt: QfNumInput;
+  readonly delta: QfNumInput;
+  readonly gamma: QfNumInput;
+  readonly vega: QfNumInput;
+  readonly theta: QfNumInput;
+  readonly vanna?: QfNumInput;
+  readonly volga?: QfNumInput;
+  readonly actualPnl?: QfNumInput;
+  readonly contracts?: QfNumInput;
+  readonly multiplier?: QfNumInput;
+}
+
+export interface OptionPnlDecompResult {
+  readonly deltaPnl: QfFloatExpr;
+  readonly gammaPnl: QfFloatExpr;
+  readonly thetaPnl: QfFloatExpr;
+  readonly vegaPnl: QfFloatExpr;
+  readonly realizedVolPnl: QfFloatExpr;
+  readonly variancePnl: QfFloatExpr;
+  readonly volPnl: QfFloatExpr;
+  readonly vannaPnl?: QfFloatExpr;
+  readonly volgaPnl?: QfFloatExpr;
+  readonly totalPnl: QfFloatExpr;
+  readonly unexplainedPnl?: QfFloatExpr;
+}
+
+export interface VolRegimeOptions<S extends Schema = DynamicSchema, K extends NumericKey<S> = NumericKey<S>> {
+  readonly price: K;
+  readonly on?: TemporalKey<S>;
+  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  readonly orderBy?: OrderSpec;
+  readonly rows?: number;
+  readonly step?: number;
+  readonly minPeriods?: number;
+  readonly annualize?: number;
+  readonly prefix?: string;
+}
+
+export interface ParkinsonVolOptions<
+  S extends Schema = DynamicSchema,
+  H extends NumericKey<S> = NumericKey<S>,
+  L extends NumericKey<S> = NumericKey<S>,
+  As extends string = "parkinson_vol",
+> {
+  readonly high: H;
+  readonly low: L;
+  readonly on?: TemporalKey<S>;
+  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  readonly orderBy?: OrderSpec;
+  readonly window?: FixedDurationInput;
+  readonly rows?: number;
+  readonly minPeriods?: number;
+  readonly annualize?: number;
+  readonly as?: As;
+}
+
+export interface VolDragOptions {
+  readonly meanReturn: QfNumInput;
+  readonly vol: QfNumInput;
+}
+
+export interface VolDragResult {
+  readonly drag: QfFloatExpr;
+  readonly geometricReturn: QfFloatExpr;
+}
+
+export interface KellyOptions {
+  readonly expectedReturn: QfNumInput;
+  readonly vol: QfNumInput;
+  readonly riskFree?: QfNumInput;
+  readonly fraction?: QfNumInput;
+  readonly maxLeverage?: QfNumInput;
+}
+
+export interface KellyResult {
+  readonly fullKelly: QfFloatExpr;
+  readonly fraction: QfFloatExpr;
+  readonly expectedGrowth: QfFloatExpr;
 }
 
 export declare function diff(expr: QfNumExpr, wrt: string | QfNumExpr): QfFloatExpr;
@@ -338,6 +507,26 @@ export declare function realizedVol<S extends Schema, K extends NumericKey<S>, A
   opts: RealizedVolOptions<S, K, As>,
 ): FrameFn<S, DynamicSchema>;
 export declare function sharpe(opts: SharpeOptions): Agg<TFloat, true>;
+export declare function forwardVol(opts: ForwardVolOptions): QfFloatExpr;
+export declare function eventVol(opts: EventVolOptions): EventVolResult;
+export declare function cleanVol(opts: CleanVolOptions): QfFloatExpr;
+export declare function weightedVega(opts: WeightedVegaOptions): QfFloatExpr;
+export declare function straddleApprox(opts: StraddleApproxOptions): QfFloatExpr;
+export declare function impliedDailyMove(opts: ImpliedDailyMoveOptions): ImpliedDailyMoveResult;
+export declare function normalizedSkew(opts: NormalizedSkewOptions): NormalizedSkewResult;
+export declare function vrp(opts: VrpOptions): VrpResult;
+export declare function optionPnlDecomp(opts: OptionPnlDecompOptions): OptionPnlDecompResult;
+export declare function volRegime<S extends Schema, K extends NumericKey<S>>(
+  opts: VolRegimeOptions<S, K>,
+): FrameFn<S, DynamicSchema>;
+export declare function parkinsonVol<
+  S extends Schema,
+  H extends NumericKey<S>,
+  L extends NumericKey<S>,
+  As extends string = "parkinson_vol",
+>(opts: ParkinsonVolOptions<S, H, L, As>): FrameFn<S, DynamicSchema>;
+export declare function volDrag(opts: VolDragOptions): VolDragResult;
+export declare function kellyFraction(opts: KellyOptions): KellyResult;
 
 export interface QfNamespace {
   readonly diff: typeof diff;
@@ -352,6 +541,19 @@ export interface QfNamespace {
   readonly drawdown: typeof drawdown;
   readonly realizedVol: typeof realizedVol;
   readonly sharpe: typeof sharpe;
+  readonly forwardVol: typeof forwardVol;
+  readonly eventVol: typeof eventVol;
+  readonly cleanVol: typeof cleanVol;
+  readonly weightedVega: typeof weightedVega;
+  readonly straddleApprox: typeof straddleApprox;
+  readonly impliedDailyMove: typeof impliedDailyMove;
+  readonly normalizedSkew: typeof normalizedSkew;
+  readonly vrp: typeof vrp;
+  readonly optionPnlDecomp: typeof optionPnlDecomp;
+  readonly volRegime: typeof volRegime;
+  readonly parkinsonVol: typeof parkinsonVol;
+  readonly volDrag: typeof volDrag;
+  readonly kellyFraction: typeof kellyFraction;
 }
 
 export declare const qf: QfNamespace;
