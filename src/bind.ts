@@ -489,9 +489,16 @@ class Binder {
         const named = node.side ? this.#sides![node.side] : c;
         const col = node.name in named ? named[node.name] : undefined;
         if (col) return col;
-        if (Object.keys(named).length === 0) return new Ex(node, "row", ANY);
-        const near = nearest(node.name, Object.keys(named));
-        return fail("E-NAME", `Column ${JSON.stringify(node.name)} does not exist in this frame.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+        const available = Object.keys(named);
+        if (available.length === 0) return new Ex(node, "row", ANY);
+        const near = nearest(node.name, available);
+        const preview = available.length <= 8
+          ? available.join(", ")
+          : `${available.slice(0, 8).join(", ")}, … (+${available.length - 8} more)`;
+        const suggestion = near
+          ? `Did you mean ${JSON.stringify(near)}? Available columns: ${preview}.`
+          : `Available columns: ${preview}. If this reference came from another frame, use the callback parameter (r => ...) of this frame.`;
+        return fail("E-NAME", `Column ${JSON.stringify(node.name)} does not exist in this frame.`, { suggestion });
       }
       case "var": {
         const bound = this.#vars.get(node.name);

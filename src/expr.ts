@@ -1549,7 +1549,21 @@ export const NOW = new Ex(freeze({ kind: "relativeTime", back: freeze({ kind: "f
 /** The relative current instant ("now", zero offset). Stays relative in permalinks and sealed queries (§11.3, decision 0107). */
 export const now = takes("now", 0, (): Ex => NOW);
 
-/** `if / else if / else` over row expressions of one type. With no `otherwise`, NULL where no branch holds. */
+/** Infer the default ClickHouse runtime type for a bare JS literal in `when()` (decision 0118). */
+function whenLiteralType(value: unknown): RType | undefined {
+  if (typeof value === "string") return t.String.rt;
+  if (typeof value === "boolean") return t.Bool.rt;
+  if (typeof value === "number") return t.Float64.rt;
+  if (typeof value === "bigint") {
+    return BigInt.asIntN(64, value) === value ? t.Int64.rt
+      : BigInt.asUintN(64, value) === value ? t.UInt64.rt
+      : t.Int256.rt;
+  }
+  if (value instanceof Date) return t.DateTime64(3, "UTC").rt;
+  return undefined;
+}
+
+/** `if / else if / else` over row expressions or bare JavaScript literals of one type (decision 0118). With no `otherwise`, NULL where no branch holds. */
 export function when(branches: unknown, otherwise?: unknown): Ex {
   const pairs = list(Array.isArray(branches) ? branches : null);
   for (const pair of pairs) {
@@ -1563,29 +1577,78 @@ export function when(branches: unknown, otherwise?: unknown): Ex {
     const frozen = freeze(pairs.map((pair) => freeze([...list(pair)])));
     return defer((scope) => when(frozen.map(([condition, value]) => [resolveDeferred(condition, scope), resolveDeferred(value, scope)]), resolveDeferred(otherwise, scope)));
   }
+  if (pairs.length === 0) return fail("E-TYPE", "when() requires at least one [condition, value] branch.");
+
+  // Pass 1: validate conditions and find the common outcome type from any Expr outcome first,
+  // falling back to homogeneous bare JavaScript literals (S23, decision 0118).
+  const rawOutcomes: unknown[] = [];
+  const condNodes: Node[] = [];
   let rt: RType | undefined;
   let nulls = otherwise === undefined || otherwise === null;
-  const same = (value: Ex): Ex => {
-    rt ??= value.rt;
-    if (value.rt.text !== rt.text) fail("E-TYPE", `All when() branches must have the same type: expected ${name(rt)}, got ${name(value.rt)}.`);
-    nulls ||= value.rt.nullable;
-    return value;
-  };
-  const made = pairs.map((pair) => {
+
+  for (const pair of pairs) {
     const [condition, value] = list(pair);
     const test = row(condition, "A condition of when");
     if (!isBool(test.rt)) fail("E-TYPE", `when() condition must be a boolean expression, not ${name(test.rt)}.`);
-    if (typeof value === "string" || typeof value === "number" || typeof value === "bigint" || typeof value === "boolean") {
-      const hintType = typeof value === "string" ? "t.String" : typeof value === "boolean" ? "t.Bool" : typeof value === "bigint" || Number.isInteger(value) ? "t.Int64" : "t.Float64";
-      fail("E-TYPE", "A branch of when must be an expression.", {
-        suggestion: `Wrap literal branch values with lit(), e.g. lit(${typeof value === "bigint" ? `${value}n` : JSON.stringify(value)}, ${hintType}).`,
+    condNodes.push(test.node);
+    rawOutcomes.push(value);
+    if (value instanceof Ex) {
+      const checked = row(value, "A branch of when");
+      rt ??= checked.rt;
+    }
+  }
+  if (otherwise instanceof Ex) {
+    const checked = row(otherwise, "The otherwise of when");
+    rt ??= checked.rt;
+  }
+
+  // No Expr outcome: infer common type from homogeneous bare JavaScript literals.
+  if (!rt) {
+    const allLiterals = otherwise !== undefined && otherwise !== null ? [...rawOutcomes, otherwise] : rawOutcomes;
+    let inferred: RType | undefined;
+    for (const value of allLiterals) {
+      if (value === null || value === undefined) {
+        return fail("E-TYPE", "A branch of when cannot be null or undefined.", {
+          suggestion: "Omit otherwise or pass null as otherwise for NULL outcomes, or wrap with lit(value, type).",
+        });
+      }
+      const lt = whenLiteralType(value);
+      if (!lt) return fail("E-TYPE", `A branch of when must be an expression or plain JavaScript value, not ${typeof value}.`);
+      if (!inferred) {
+        inferred = lt;
+      } else if (inferred.kind === "int" && lt.kind === "int") {
+        // Widen bigint width if branches span Int64/UInt64/Int256.
+        if (inferred.text !== lt.text) inferred = inferred.text === "Int256" || lt.text === "Int256" ? t.Int256.rt : t.Int256.rt;
+      } else if (inferred.text !== lt.text) {
+        return fail("E-TYPE", `All when() branches must have the same type: expected ${name(inferred)}, got ${name(lt)}.`, {
+          suggestion: "Use values of one type across all branches, or pass explicit lit(value, type).",
+        });
+      }
+    }
+    rt = inferred;
+  }
+  if (!rt) return fail("E-TYPE", "when() requires at least one [condition, value] branch.");
+
+  const baseRt = nullable(rt, false);
+  const coerce = (value: unknown, what: string): Ex => {
+    if (value instanceof Ex) {
+      const checked = row(value, what);
+      if (checked.rt.text !== baseRt.text) fail("E-TYPE", `All when() branches must have the same type: expected ${name(baseRt)}, got ${name(checked.rt)}.`);
+      nulls ||= checked.rt.nullable;
+      return checked;
+    }
+    if (value === null || value === undefined) {
+      return fail("E-TYPE", `${what} cannot be null or undefined.`, {
+        suggestion: "Omit otherwise or pass null as otherwise for NULL outcomes.",
       });
     }
-    return freeze([test.node, same(row(value, "A branch of when")).node] as const);
-  });
-  if (!rt) return fail("E-TYPE", "when() requires at least one [condition, value] branch.");
-  const last = otherwise === undefined || otherwise === null ? null : same(otherwise instanceof Ex ? row(otherwise, "The otherwise of when") : new Ex(lit(otherwise, rt), "row", nullable(rt, false), false)).node;
-  return new Ex(freeze({ kind: "case", branches: freeze(made), otherwise: last }), "row", nullable(rt, nulls), false);
+    if (!whenLiteralType(value)) return fail("E-TYPE", `${what} must be an expression or plain JavaScript value, not ${typeof value}.`);
+    return new Ex(lit(value, baseRt), "row", baseRt, false);
+  };
+
+  const made = condNodes.map((testNode, i) => freeze([testNode, coerce(rawOutcomes[i], "A branch of when").node] as const));
+  const last = otherwise === undefined || otherwise === null ? null : coerce(otherwise, "The otherwise of when").node;
+  return new Ex(freeze({ kind: "case", branches: freeze(made), otherwise: last }), "row", nullable(baseRt, nulls), false);
 }
 
 const SCALAR_DICT_ATTR = /^(int|float|decimal|bool|string|enum|date|time|uuid|ip|any)$/;

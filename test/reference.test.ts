@@ -230,9 +230,16 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   toLocal: "in-memory local subset entry point over a fetched Table (§5.7, M5 #49, decision 0097): test/local.test.ts holds it",
   "LocalFrame.filter": "in-memory local filter over a fetched Table (§5.7, M5 #49): test/local.test.ts holds it",
   "LocalFrame.select": "in-memory local column selection over a fetched Table (§5.7, M5 #49): test/local.test.ts holds it",
+  "LocalFrame.drop": "in-memory local column drop over a fetched Table (§5.7, #357, decision 0118): test/local.test.ts holds it",
+  "LocalFrame.rename": "in-memory local column rename over a fetched Table (§5.7, #357, decision 0118): test/local.test.ts holds it",
+  "LocalFrame.assign": "in-memory local computed assign over a fetched Table (§5.7, #357, decision 0118): test/local.test.ts holds it",
+  "LocalFrame.distinct": "in-memory local S5 distinct over a fetched Table (§5.7, #357, decision 0118): test/local.test.ts holds it",
   "LocalFrame.sortBy": "in-memory local S2 sort over a fetched Table (§5.7, M5 #49): test/local.test.ts holds it",
+  "LocalFrame.limit": "in-memory local limit/offset slice over a fetched Table (§5.7, #357, decision 0118): test/local.test.ts holds it",
   "LocalFrame.head": "in-memory local head returning a Table (§5.7, M5 #49): test/local.test.ts holds it",
   "LocalFrame.groupBy": "in-memory local groupBy().agg() over a fetched Table (§5.7, M5 #49): test/local.test.ts holds it",
+  "LocalFrame.join": "in-memory local S6/S9 equi-join over a fetched Table (§5.7, #357, decision 0118): test/local.test.ts holds it",
+  "LocalFrame.leftJoin": "in-memory local left equi-join over a fetched Table (§5.7, #357, decision 0118): test/local.test.ts holds it",
   "LocalFrame.collect": "in-memory local collect returning a Table (§5.7, M5 #49): test/local.test.ts holds it",
 };
 

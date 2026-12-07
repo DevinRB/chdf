@@ -2776,6 +2776,30 @@ test("A18 [fixture]: when(), fillNull(), isNaN(), nanToNull(), and Frame.nanToNu
     { k: "2", n: null, f: null, nf: "-0" },
     { k: "3", n: "0", f: "inf", nf: null },
   ]);
+
+  // Decision 0118 (#356): bare JS literal outcomes (string, boolean, number, bigint, and mixed Expr+literal)
+  const bareQ = tbl
+    .select((r) => ({
+      k: r.k,
+      ws: when([[r.n.gt(5), "big"], [r.n.eq(0), "zero"]], "else"),
+      wb: when([[r.n.gt(5), true]], false),
+      wf: when([[r.n.gt(5), 1.5]], 0),
+      wi: when([[r.n.gt(5), 10n]], 0n),
+      wm: when([[r.k.eq(1), r.n]], 99),
+      wmFirstLit: when([[r.k.eq(2), 99]], r.n),
+    }))
+    .sortBy("k");
+  const bareCompiled = bareQ.sql();
+  const bareDesc = db.typed(bareCompiled.sql, wireParams(bareCompiled));
+  assert.equal(bareDesc.types["ws"], "String");
+  assert.equal(bareDesc.types["wb"], "Bool");
+  assert.equal(bareDesc.types["wf"], "Float64");
+  assert.equal(bareDesc.types["wi"], "Int64");
+  assert.deepEqual(db.run(bareQ), [
+    { k: "1", ws: "big", wb: "true", wf: "1.5", wi: "10", wm: "10", wmFirstLit: "10" },
+    { k: "2", ws: "else", wb: "false", wf: "0", wi: "0", wm: "99", wmFirstLit: "99" },
+    { k: "3", ws: "zero", wb: "false", wf: "0", wi: "0", wm: "99", wmFirstLit: "0" },
+  ]);
 });
 
 test("A18 [fixture]: casts beyond widening (Float32, narrowing ints, string->number, Date->Date32) fail loudly out of range and reject silent-clamp casts with E-CAPABILITY (#240)", () => {

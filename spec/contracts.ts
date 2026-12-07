@@ -1973,10 +1973,41 @@ export declare function ago(back: FixedDurationInput): Expr<TTime, false>;
 /** The relative current instant ("now", zero offset). Stays relative in permalinks and sealed queries (§11.3, decision 0107). */
 export declare function now(): Expr<TTime, false>;
 
-/** `if / else if / else` over expressions. */
-export declare function when<T extends ValidType, N extends boolean>(
-  branches: readonly (readonly [condition: BoolValue, value: Typed<"row", T, N>])[],
-  otherwise?: Typed<"row", T, boolean> | Lit<T> | null,
+/** `if / else if / else` over expressions or homogeneous bare JavaScript literals (decision 0118). */
+export declare function when(
+  branches: readonly (readonly [condition: BoolValue, value: string])[],
+  otherwise?: string | null,
+): Expr<TStr, boolean>;
+export declare function when(
+  branches: readonly (readonly [condition: BoolValue, value: boolean])[],
+  otherwise?: boolean | null,
+): Expr<TBool, boolean>;
+export declare function when(
+  branches: readonly (readonly [condition: BoolValue, value: bigint])[],
+  otherwise?: bigint | null,
+): Expr<TInt<64, true>, boolean>;
+export declare function when(
+  branches: readonly (readonly [condition: BoolValue, value: number])[],
+  otherwise?: number | null,
+): Expr<TFloat, boolean>;
+export declare function when(
+  branches: readonly (readonly [condition: BoolValue, value: Date])[],
+  otherwise?: Date | null,
+): Expr<TTime, boolean>;
+export declare function when<T extends ValidType>(
+  branches: readonly [
+    readonly [condition: BoolValue, value: Typed<"row", T, boolean>],
+    ...(readonly [condition: BoolValue, value: Typed<"row", T, boolean> | Lit<NoInfer<T>>])[],
+  ],
+  otherwise?: Typed<"row", T, boolean> | Lit<NoInfer<T>> | null,
+): Expr<T, boolean>;
+export declare function when<T extends ValidType>(
+  branches: readonly (readonly [condition: BoolValue, value: Typed<"row", T, boolean>])[],
+  otherwise?: Typed<"row", T, boolean> | Lit<NoInfer<T>> | null,
+): Expr<T, boolean>;
+export declare function when<T extends ValidType>(
+  branches: readonly (readonly [condition: BoolValue, value: Typed<"row", T, boolean> | Lit<NoInfer<T>>])[],
+  otherwise: Typed<"row", T, boolean>,
 ): Expr<T, boolean>;
 
 /** Value accepted as a dictionary lookup key or default expression (O-20, decision 0111). */
@@ -3858,8 +3889,34 @@ export declare const exact: {
   ) => Agg<TFloat, true>;
 };
 
+/** Join options for `LocalFrame.leftJoin` (decision 0118). */
+export interface LocalLeftJoinOptions<
+  L extends Schema,
+  R extends Schema,
+  On extends JoinOn<L, R>,
+  RS extends string = "_right",
+> {
+  /** Same-named key column(s), or a `{ leftKey: "rightKey" }` map. Left key names stay in the output (S9). */
+  readonly on: On;
+  /** Makes NULL keys match each other (S6). */
+  readonly nullsEqual?: boolean;
+  /** Appended to colliding right-side column names. Default `"_right"` (S9). */
+  readonly suffix?: RS;
+}
+
+/** Join options for `LocalFrame.join` (decision 0118). */
+export interface LocalJoinOptions<
+  L extends Schema,
+  R extends Schema,
+  On extends JoinOn<L, R>,
+  How extends "inner" | "left" | "semi" | "anti" = "inner",
+  RS extends string = "_right",
+> extends LocalLeftJoinOptions<L, R, On, RS> {
+  readonly how?: How;
+}
+
 /**
- * Local execution (§3.2, §5.7; exported from `chdf`, decision 0097): a listed
+ * Local execution (§3.2, §5.7; exported from `chdf`, decisions 0097, 0118): a listed
  * subset over a fetched table, each verb parity-tested against the server. In
  * `agg`, only `count`, `sum`, `min`, `max` and `mean` run; anything else
  * throws `E-UNSUPPORTED-LOCAL`.
@@ -3867,11 +3924,33 @@ export declare const exact: {
 export interface LocalFrame<S extends Schema = DynamicSchema> {
   filter(...predicates: readonly Predicate<S>[]): LocalFrame<S>;
   select<const K extends keyof S & string>(...names: readonly [K, ...K[]]): LocalFrame<Simplify<Pick<S, K>>>;
+  drop<const K extends keyof S & string>(...names: readonly [K, ...K[]]): LocalFrame<Simplify<Omit<S, K>>>;
+  rename<const M extends { readonly [K in keyof S]?: string }>(names: M): LocalFrame<AsSchema<Simplify<Renamed<S, M>>>>;
+  assign<R extends ExprRecord>(build: ((r: RowOf<S>) => R) | R): LocalFrame<Assigned<S, R>>;
+  distinct(): LocalFrame<S>;
   sortBy(...keys: readonly SortSpec<S>[]): LocalFrame<S>;
+  limit(n: number, options?: { readonly offset?: number }): LocalFrame<S>;
   head(n?: number): Table<S>;
   groupBy<const K extends keyof S & string>(keys: K | readonly K[]): {
     agg<R extends AggRecord>(build: (r: RowOf<S>) => R): LocalFrame<Simplify<Pick<S, K> & SchemaOf<R>>>;
   };
+  join<
+    S2 extends Schema,
+    const On extends JoinOn<S, S2>,
+    How extends "inner" | "left" | "semi" | "anti" = "inner",
+    RS extends string = "_right",
+  >(
+    right: LocalFrame<S2> | Table<S2>,
+    options: LocalJoinOptions<S, S2, On, How, RS>,
+  ): LocalFrame<Joined<S, S2, On, How, RS>>;
+  leftJoin<
+    S2 extends Schema,
+    const On extends JoinOn<S, S2>,
+    RS extends string = "_right",
+  >(
+    right: LocalFrame<S2> | Table<S2>,
+    options: LocalLeftJoinOptions<S, S2, On, RS>,
+  ): LocalFrame<Joined<S, S2, On, "left", RS>>;
   collect(): Table<S>;
 }
 export declare function toLocal<S extends Schema>(table: Table<S>): LocalFrame<S>;

@@ -51,7 +51,7 @@ import {
   unwrapDtype,
   type ColumnInit,
 } from "./result.ts";
-import { atMost, strict } from "./takes.ts";
+import { atMost, given, strict } from "./takes.ts";
 import { enumOf, t, type RType, type TypeSpecImpl } from "./types.ts";
 
 export type { LocalFrame };
@@ -1170,11 +1170,67 @@ function evalAggNode(
 
 // ---- Local step execution --------------------------------------------------
 
+type LocalJoinHow = "inner" | "left" | "semi" | "anti";
+
+interface LocalJoinStep {
+  readonly kind: "join";
+  readonly right: LocalFrameImpl;
+  readonly pairs: readonly (readonly [left: string, right: string])[];
+  readonly how: LocalJoinHow;
+  readonly nullsEqual: boolean;
+  readonly rightKeep: readonly { readonly srcIdx: number; readonly col: LocalCol }[];
+}
+
 type LocalStep =
   | { readonly kind: "filter"; readonly predicates: readonly Node[] }
   | { readonly kind: "select"; readonly names: readonly string[] }
+  | { readonly kind: "rename"; readonly mapping: ReadonlyMap<string, string> }
+  | { readonly kind: "assign"; readonly entries: readonly (readonly [string, Node, ResultColumn])[] }
+  | { readonly kind: "distinct" }
   | { readonly kind: "sort"; readonly keys: readonly SortKey[] }
-  | { readonly kind: "agg"; readonly keys: readonly string[]; readonly measures: readonly (readonly [string, Node, ResultColumn])[] };
+  | { readonly kind: "limit"; readonly count: number; readonly offset: number }
+  | { readonly kind: "agg"; readonly keys: readonly string[]; readonly measures: readonly (readonly [string, Node, ResultColumn])[] }
+  | LocalJoinStep;
+
+/** Hash key for a single scalar join value; returns `null` when the value cannot match (NULL unless `nullsEqual`, or NaN). */
+function joinScalarKey(v: unknown, base: ChDtype, nullsEqual: boolean): string | null {
+  if (v === null || v === undefined) return nullsEqual ? "\u0001N" : null;
+  if (typeof v === "number") {
+    if (Number.isNaN(v)) return null;
+    const canon = Object.is(v, -0) ? 0 : v;
+    return `f:${canon}`;
+  }
+  if (typeof v === "bigint") {
+    if (base.kind === "date") return `d:${v.toString()}`;
+    if (base.kind === "datetime" || base.kind === "datetime64") {
+      const prec = base.kind === "datetime64" ? base.precision : 0;
+      // Normalize instants to nanosecond ticks so DateTime and DateTime64(p) join identically.
+      const scale = 10n ** BigInt(9 - prec);
+      return `t:${(v * scale).toString()}`;
+    }
+    if (base.kind === "decimal") {
+      // Canonical decimal numeric string so different scales with equal value match.
+      const sign = v < 0n ? "-" : "";
+      const abs = v < 0n ? -v : v;
+      if (base.scale === 0) return `n:${sign}${abs.toString()}`;
+      const s = abs.toString().padStart(base.scale + 1, "0");
+      const intPart = s.slice(0, s.length - base.scale);
+      const fracPart = s.slice(s.length - base.scale).replace(/0+$/, "");
+      return fracPart ? `n:${sign}${intPart}.${fracPart}` : `n:${sign}${intPart}`;
+    }
+    return `n:${v.toString()}`;
+  }
+  if (typeof v === "boolean") return `b:${v ? "1" : "0"}`;
+  if (typeof v === "string") return `s:${v}`;
+  return null;
+}
+
+function makeNullableLocalCol(col: LocalCol, name: string): LocalCol {
+  if (col.info.dtype.kind === "nullable") {
+    return col.info.name === name ? col : toLocalCol(Object.freeze({ ...col.info, name }));
+  }
+  return toLocalCol(makeNullableCol(name, col.base, col.info.typeText));
+}
 
 function runStep(data: LocalData, step: LocalStep): LocalData {
   const colIndex = new Map(data.cols.map((c, i) => [c.info.name, i]));
@@ -1204,6 +1260,54 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
         order: data.order,
       };
     }
+    case "rename": {
+      const nextCols = data.cols.map((c) => {
+        const nextName = step.mapping.get(c.info.name);
+        return nextName === undefined ? c : toLocalCol(Object.freeze({ ...c.info, name: nextName }));
+      });
+      return { cols: nextCols, colData: data.colData, numRows: data.numRows, order: data.order };
+    }
+    case "assign": {
+      const nextCols = [...data.cols];
+      const nextData = [...data.colData];
+      const slotMap = new Map(colIndex);
+      for (const [name, node, info] of step.entries) {
+        const vals = new Array<unknown>(data.numRows);
+        let sawNull = false;
+        for (let r = 0; r < data.numRows; r++) {
+          const v = evalRowExpr(node, r, data, colIndex).v;
+          if (v === null) sawNull = true;
+          vals[r] = v;
+        }
+        const finalInfo = sawNull && info.dtype.kind !== "nullable"
+          ? makeNullableCol(name, unwrapDtype(info.dtype), info.typeText)
+          : info;
+        const col = toLocalCol(finalInfo);
+        const existing = slotMap.get(name);
+        if (existing !== undefined) {
+          nextCols[existing] = col;
+          nextData[existing] = vals;
+        } else {
+          slotMap.set(name, nextCols.length);
+          nextCols.push(col);
+          nextData.push(vals);
+        }
+      }
+      return { cols: nextCols, colData: nextData, numRows: data.numRows, order: data.order };
+    }
+    case "distinct": {
+      const seen = new Set<string>();
+      const kept: number[] = [];
+      for (let r = 0; r < data.numRows; r++) {
+        const key = data.cols.map((c, i) => groupKeyIdentity(data.colData[i]![r]!, c.base)).join("\u0000");
+        if (!seen.has(key)) {
+          seen.add(key);
+          kept.push(r);
+        }
+      }
+      const colData = data.colData.map((col) => kept.map((r) => col[r]!));
+      return { cols: data.cols, colData, numRows: kept.length, order: data.order };
+    }
     case "sort": {
       const keyed = new Array<{ readonly row: number; readonly vals: readonly TypedVal[] }>(data.numRows);
       for (let r = 0; r < data.numRows; r++) {
@@ -1218,6 +1322,12 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
       });
       const colData = data.colData.map((col) => keyed.map((k) => col[k.row]!));
       return { cols: data.cols, colData, numRows: data.numRows, order: "total" };
+    }
+    case "limit": {
+      const start = Math.min(step.offset, data.numRows);
+      const end = Math.min(start + step.count, data.numRows);
+      const colData = data.colData.map((col) => col.slice(start, end));
+      return { cols: data.cols, colData, numRows: end - start, order: data.order };
     }
     case "agg": {
       const keyIdxs = step.keys.map((k) => colIndex.get(k)!);
@@ -1252,6 +1362,73 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
         }
       }
       return { cols: outCols, colData: outData, numRows: groups.size, order: "arbitrary" };
+    }
+    case "join": {
+      const rData = step.right._run();
+      const rColIndex = new Map(rData.cols.map((c, i) => [c.info.name, i]));
+      const lKeyIdxs = step.pairs.map(([l]) => colIndex.get(l)!);
+      const rKeyIdxs = step.pairs.map(([, r]) => rColIndex.get(r)!);
+
+      const compositeKey = (d: LocalData, idxs: readonly number[], row: number): string | null => {
+        let out = "";
+        for (let i = 0; i < idxs.length; i++) {
+          const idx = idxs[i]!;
+          const part = joinScalarKey(d.colData[idx]![row]!, d.cols[idx]!.base, step.nullsEqual);
+          if (part === null) return null;
+          out += i === 0 ? part : `\u0000${part}`;
+        }
+        return out;
+      };
+
+      const rIndex = new Map<string, number[]>();
+      for (let r = 0; r < rData.numRows; r++) {
+        const key = compositeKey(rData, rKeyIdxs, r);
+        if (key === null) continue;
+        let bucket = rIndex.get(key);
+        if (!bucket) {
+          bucket = [];
+          rIndex.set(key, bucket);
+        }
+        bucket.push(r);
+      }
+
+      if (step.how === "semi" || step.how === "anti") {
+        const want = step.how === "semi";
+        const kept: number[] = [];
+        for (let l = 0; l < data.numRows; l++) {
+          const key = compositeKey(data, lKeyIdxs, l);
+          const matched = key !== null && rIndex.has(key);
+          if (matched === want) kept.push(l);
+        }
+        return {
+          cols: data.cols,
+          colData: data.colData.map((col) => kept.map((r) => col[r]!)),
+          numRows: kept.length,
+          order: "arbitrary",
+        };
+      }
+
+      const outCols: LocalCol[] = [...data.cols, ...step.rightKeep.map((k) => k.col)];
+      const outData: unknown[][] = outCols.map(() => []);
+      const lCount = data.cols.length;
+
+      for (let l = 0; l < data.numRows; l++) {
+        const key = compositeKey(data, lKeyIdxs, l);
+        const matches = key !== null ? rIndex.get(key) : undefined;
+        if (matches && matches.length > 0) {
+          for (const r of matches) {
+            for (let i = 0; i < lCount; i++) outData[i]!.push(data.colData[i]![l]!);
+            for (let j = 0; j < step.rightKeep.length; j++) {
+              outData[lCount + j]!.push(rData.colData[step.rightKeep[j]!.srcIdx]![r]!);
+            }
+          }
+        } else if (step.how === "left") {
+          for (let i = 0; i < lCount; i++) outData[i]!.push(data.colData[i]![l]!);
+          for (let j = 0; j < step.rightKeep.length; j++) outData[lCount + j]!.push(null);
+        }
+      }
+
+      return { cols: outCols, colData: outData, numRows: outData[0]?.length ?? 0, order: "arbitrary" };
     }
   }
 }
@@ -1296,6 +1473,18 @@ class LocalFrameImpl {
     this.#ns = makeNamespace(this.#cols);
     this.#steps = Object.freeze(steps);
     Object.freeze(this);
+  }
+
+  /** @internal */
+  get _cols(): readonly LocalCol[] {
+    return this.#cols;
+  }
+
+  /** @internal */
+  _run(): LocalData {
+    let data = readTableData(this.#source);
+    for (const step of this.#steps) data = runStep(data, step);
+    return data;
   }
 
   #has(name: unknown): LocalCol {
@@ -1347,7 +1536,7 @@ class LocalFrameImpl {
   select(...names: readonly unknown[]): LocalFrame {
     if (names.length === 0) fail("E-TYPE", "select() needs at least one column name.");
     if (typeof names[0] === "function" || (names[0] !== null && typeof names[0] === "object")) {
-      return unsupported("Computed select() expressions are not supported in toLocal() (pass column names).");
+      return unsupported("Computed select() expressions are not supported in toLocal() (use assign() + select() with column names).");
     }
     const seen = new Set<string>();
     const nextCols: LocalCol[] = [];
@@ -1361,6 +1550,88 @@ class LocalFrameImpl {
       nextNames.push(col.info.name);
     }
     return new LocalFrameImpl(this.#source, nextCols, [...this.#steps, { kind: "select", names: Object.freeze(nextNames) }]) as unknown as LocalFrame;
+  }
+
+  drop(...names: readonly unknown[]): LocalFrame {
+    if (names.length === 0) fail("E-TYPE", "drop() needs at least one column name.");
+    const dropped = new Set<string>();
+    for (const raw of names) {
+      if (typeof raw !== "string") fail("E-TYPE", `drop() takes column names, not ${typeof raw}.`);
+      const col = this.#has(raw);
+      if (dropped.has(col.info.name)) fail("E-DUPCOL", `drop() names ${JSON.stringify(col.info.name)} twice.`);
+      dropped.add(col.info.name);
+    }
+    const nextCols = this.#cols.filter((c) => !dropped.has(c.info.name));
+    if (nextCols.length === 0) fail("E-TYPE", "drop() cannot remove every column.");
+    return new LocalFrameImpl(
+      this.#source,
+      nextCols,
+      [...this.#steps, { kind: "select", names: Object.freeze(nextCols.map((c) => c.info.name)) }],
+    ) as unknown as LocalFrame;
+  }
+
+  rename(names: unknown): LocalFrame {
+    const entries = plainEntries(names, "rename");
+    const mapping = new Map<string, string>();
+    for (const [oldName, newVal] of entries) {
+      if (newVal === undefined) continue;
+      this.#has(oldName);
+      const nextName = localColName(newVal, "rename");
+      mapping.set(oldName, nextName);
+    }
+    if (mapping.size === 0) return this as unknown as LocalFrame;
+    const seen = new Set<string>();
+    const nextCols: LocalCol[] = [];
+    for (const col of this.#cols) {
+      const target = mapping.get(col.info.name) ?? col.info.name;
+      if (seen.has(target)) fail("E-DUPCOL", `rename() produces duplicate column ${JSON.stringify(target)}.`);
+      seen.add(target);
+      nextCols.push(target === col.info.name ? col : toLocalCol(Object.freeze({ ...col.info, name: target })));
+    }
+    return new LocalFrameImpl(this.#source, nextCols, [...this.#steps, { kind: "rename", mapping }]) as unknown as LocalFrame;
+  }
+
+  assign(build: unknown): LocalFrame {
+    const raw = typeof build === "function"
+      ? within([this.#ns], () => (build as (r: Namespace) => unknown)(this.#ns))
+      : build;
+    if (isEx(raw) || Array.isArray(raw)) fail("E-TYPE", "assign() takes a record or a function returning a record of expressions.");
+    const entries = plainEntries(raw, "assign");
+    if (entries.length === 0) return this as unknown as LocalFrame;
+
+    const assigned: (readonly [string, Node, ResultColumn])[] = [];
+    const nextCols = [...this.#cols];
+    const indexByName = new Map(this.#cols.map((c, i) => [c.info.name, i]));
+
+    for (const [rawName, val] of entries) {
+      const name = localColName(rawName, "assign");
+      const ex = assertRow(resolveDeferred(val, this.#ns), `The column ${name}`);
+      const node = closed(ex.node, `The column ${name}`);
+      validateNode(node, false);
+      const base = inferNodeBase(node, this.#cols);
+      const text = dtypeToText(base);
+      const info: ResultColumn = ex.rt.nullable
+        ? makeNullableCol(name, base, text)
+        : Object.freeze({ name, typeText: text, dtype: base });
+      assigned.push(Object.freeze([name, node, info] as const));
+      const localCol = toLocalCol(info);
+      const idx = indexByName.get(name);
+      if (idx !== undefined) nextCols[idx] = localCol;
+      else {
+        indexByName.set(name, nextCols.length);
+        nextCols.push(localCol);
+      }
+    }
+
+    return new LocalFrameImpl(
+      this.#source,
+      nextCols,
+      [...this.#steps, { kind: "assign", entries: Object.freeze(assigned) }],
+    ) as unknown as LocalFrame;
+  }
+
+  distinct(): LocalFrame {
+    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "distinct" }]) as unknown as LocalFrame;
   }
 
   sortBy(...keys: readonly unknown[]): LocalFrame {
@@ -1379,6 +1650,16 @@ class LocalFrameImpl {
     });
     if (parsed.length === 0) return this as unknown as LocalFrame;
     return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "sort", keys: Object.freeze(parsed) }]) as unknown as LocalFrame;
+  }
+
+  limit(n: unknown, options?: unknown): LocalFrame {
+    const count = natural(n, "limit() count", 0);
+    let offset = 0;
+    if (options !== undefined) {
+      const opts = given(options, "limit", "offset");
+      if (opts["offset"] !== undefined) offset = natural(opts["offset"], "limit() offset", 0);
+    }
+    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "limit", count, offset }]) as unknown as LocalFrame;
   }
 
   groupBy(keys: unknown): { agg<R extends AggRecord>(build: (r: RowOf<DynamicSchema>) => R): LocalFrame } {
@@ -1428,20 +1709,102 @@ class LocalFrameImpl {
     ) as unknown as LocalFrame;
   }
 
-  #run(): LocalData {
-    let data = readTableData(this.#source);
-    for (const step of this.#steps) data = runStep(data, step);
-    return data;
+  #applyJoin(rightArg: unknown, options: unknown, forcedHow?: LocalJoinHow): LocalFrame {
+    const rightFrame = rightArg instanceof LocalFrameImpl ? rightArg : (toLocal(rightArg as Table) as unknown as LocalFrameImpl);
+    const opts = forcedHow
+      ? given(options, "leftJoin", "on", "nullsEqual", "suffix")
+      : given(options, "join", "on", "how", "nullsEqual", "suffix");
+    const rawHow = forcedHow ?? (opts["how"] === undefined ? "inner" : opts["how"]);
+    if (rawHow === "full") return unsupported('Full outer join is not supported in toLocal() (use "inner", "left", "semi", or "anti").');
+    if (rawHow !== "inner" && rawHow !== "left" && rawHow !== "semi" && rawHow !== "anti") {
+      fail("E-TYPE", `join() how must be "inner", "left", "semi", or "anti", got ${JSON.stringify(rawHow)}.`);
+    }
+    const how: LocalJoinHow = rawHow;
+    const nullsEqual = opts["nullsEqual"] === true;
+    if (opts["nullsEqual"] !== undefined && typeof opts["nullsEqual"] !== "boolean") {
+      fail("E-TYPE", "join() nullsEqual must be a boolean.");
+    }
+    const suffix = opts["suffix"] === undefined ? "_right" : opts["suffix"];
+    if (typeof suffix !== "string") fail("E-TYPE", "join() suffix must be a string.");
+
+    const rawOn = opts["on"];
+    const pairs: (readonly [string, string])[] = [];
+    const seenLeft = new Set<string>();
+    const seenRight = new Set<string>();
+    const addPair = (l: unknown, r: unknown): void => {
+      if (typeof l !== "string" || typeof r !== "string") fail("E-TYPE", "join() on keys must be column names.");
+      const lc = this.#has(l);
+      const rc = rightFrame.#has(r);
+      if (lc.base.kind === "array" || lc.base.kind === "map" || lc.base.kind === "tuple" || rc.base.kind === "array" || rc.base.kind === "map" || rc.base.kind === "tuple") {
+        fail("E-CAPABILITY", `Composite join key ${JSON.stringify(l)} is not supported (cast or join on scalar keys).`);
+      }
+      if (seenLeft.has(lc.info.name)) fail("E-DUPCOL", `join() names left key ${JSON.stringify(lc.info.name)} twice.`);
+      if (seenRight.has(rc.info.name)) fail("E-DUPCOL", `join() names right key ${JSON.stringify(rc.info.name)} twice.`);
+      seenLeft.add(lc.info.name);
+      seenRight.add(rc.info.name);
+      pairs.push(Object.freeze([lc.info.name, rc.info.name] as const));
+    };
+
+    if (typeof rawOn === "string") {
+      addPair(rawOn, rawOn);
+    } else if (Array.isArray(rawOn)) {
+      for (const k of rawOn) addPair(k, k);
+    } else if (rawOn !== null && typeof rawOn === "object") {
+      for (const [l, r] of plainEntries(rawOn, "join on")) {
+        if (r !== undefined) addPair(l, r);
+      }
+    } else {
+      fail("E-TYPE", "join() requires an `on` key column, list of keys, or `{ leftKey: rightKey }` map.");
+    }
+    if (pairs.length === 0) fail("E-TYPE", "join() requires at least one key in `on`.");
+
+    const leftNames = new Set(this.#cols.map((c) => c.info.name));
+    const rightKeep: { readonly srcIdx: number; readonly col: LocalCol }[] = [];
+    const outNames = new Set(leftNames);
+    const nextCols: LocalCol[] = [...this.#cols];
+
+    if (how === "inner" || how === "left") {
+      for (let i = 0; i < rightFrame._cols.length; i++) {
+        const rc = rightFrame._cols[i]!;
+        if (seenRight.has(rc.info.name)) continue;
+        const outName = leftNames.has(rc.info.name) ? `${rc.info.name}${suffix}` : rc.info.name;
+        if (outNames.has(outName)) fail("E-DUPCOL", `join() produces duplicate column ${JSON.stringify(outName)}.`);
+        outNames.add(outName);
+        const col = how === "left"
+          ? makeNullableLocalCol(rc, outName)
+          : outName === rc.info.name ? rc : toLocalCol(Object.freeze({ ...rc.info, name: outName }));
+        rightKeep.push(Object.freeze({ srcIdx: i, col }));
+        nextCols.push(col);
+      }
+    }
+
+    const step: LocalJoinStep = Object.freeze({
+      kind: "join",
+      right: rightFrame,
+      pairs: Object.freeze(pairs),
+      how,
+      nullsEqual,
+      rightKeep: Object.freeze(rightKeep),
+    });
+    return new LocalFrameImpl(this.#source, nextCols, [...this.#steps, step]) as unknown as LocalFrame;
+  }
+
+  join(right: unknown, options: unknown): LocalFrame {
+    return this.#applyJoin(right, options);
+  }
+
+  leftJoin(right: unknown, options: unknown): LocalFrame {
+    return this.#applyJoin(right, options, "left");
   }
 
   collect(): Table {
-    const data = this.#run();
+    const data = this._run();
     return buildTable(data, this.#source.meta);
   }
 
   head(n?: number): Table {
     const limit = n === undefined ? 10 : natural(n, "head() count", 0);
-    const data = this.#run();
+    const data = this._run();
     const cut = Math.min(limit, data.numRows);
     const sliced: LocalData = {
       cols: data.cols,
@@ -1458,14 +1821,25 @@ function sealLocalPrototypes(): void {
   if (localPrototypesSealed) return;
   strict(LocalGroupedImpl.prototype, { agg: 1 });
   Object.freeze(LocalGroupedImpl.prototype);
-  strict(LocalFrameImpl.prototype, { head: 1, groupBy: 1, collect: 0 });
+  strict(LocalFrameImpl.prototype, {
+    rename: 1,
+    assign: 1,
+    distinct: 0,
+    limit: "2 offset",
+    head: 1,
+    groupBy: 1,
+    join: "2 on how nullsEqual suffix",
+    leftJoin: "2 on nullsEqual suffix",
+    collect: 0,
+  });
   Object.freeze(LocalFrameImpl.prototype);
   localPrototypesSealed = true;
 }
 
 /**
- * Wrap a fetched `Table` in a `LocalFrame` for in-memory `filter`, `select`, `sortBy`,
- * `head`, and `groupBy().agg()` (`count`, `sum`, `min`, `max`, `mean`) (§5.7).
+ * Wrap a fetched `Table` in a `LocalFrame` for in-memory `filter`, `select`, `drop`,
+ * `rename`, `assign`, `distinct`, `sortBy`, `limit`, `head`, `groupBy().agg()`
+ * (`count`, `sum`, `min`, `max`, `mean`), and `join`/`leftJoin` (§5.7, decision 0118).
  */
 export function toLocal<S extends Schema>(table: Table<S>): LocalFrame<S> {
   sealLocalPrototypes();
