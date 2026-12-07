@@ -84,6 +84,10 @@
     "./sources": {
       "types": "./dist/sources.d.ts",
       "import": "./dist/sources.js"
+    },
+    "./io": {
+      "types": "./dist/io.d.ts",
+      "import": "./dist/io.js"
     }
   },
   "peerDependencies": {
