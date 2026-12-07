@@ -1575,6 +1575,12 @@ export function when(branches: unknown, otherwise?: unknown): Ex {
     const [condition, value] = list(pair);
     const test = row(condition, "A condition of when");
     if (!isBool(test.rt)) fail("E-TYPE", `when() condition must be a boolean expression, not ${name(test.rt)}.`);
+    if (typeof value === "string" || typeof value === "number" || typeof value === "bigint" || typeof value === "boolean") {
+      const hintType = typeof value === "string" ? "t.String" : typeof value === "boolean" ? "t.Bool" : typeof value === "bigint" || Number.isInteger(value) ? "t.Int64" : "t.Float64";
+      fail("E-TYPE", "A branch of when must be an expression.", {
+        suggestion: `Wrap literal branch values with lit(), e.g. lit(${typeof value === "bigint" ? `${value}n` : JSON.stringify(value)}, ${hintType}).`,
+      });
+    }
     return freeze([test.node, same(row(value, "A branch of when")).node] as const);
   });
   if (!rt) return fail("E-TYPE", "when() requires at least one [condition, value] branch.");

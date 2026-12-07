@@ -20,6 +20,7 @@
 import type { CatalogSnapshot, ChDtype, ColumnInfo, Observations, Roles, TableRoles } from "../spec/contracts.ts";
 import { catalogDictionaries, fnName, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
 import { fail, nearest } from "./errors.ts";
+import { INSPECT } from "./format.ts";
 import { bind } from "./bind.ts";
 import { Fr, Table, declareRoles } from "./frame.ts";
 import { ANY_ROLES, MAX_DEPTH, TABLES, among, flag, integer, known, name, natural, nodes, orNull, readOverlays, reason, shape, text, typeOf, walk, type Type } from "./load.ts";
@@ -370,7 +371,7 @@ function model(
   }
   // Namespaces are frozen objects with no prototype, of own data properties (L2).
   for (const database in db) Object.freeze(db[database]);
-  const built = Object.freeze({
+  const builtObj = {
     db: Object.freeze(db),
     catalogVersion,
     table: takes("table", 2, (database: unknown, table: unknown): Table => {
@@ -390,7 +391,12 @@ function model(
     annotate: takes("annotate", 1, (more: unknown): unknown => model(tables, catalogVersion, dictionaries, functions, obsByTable, obsAtByTable, overlays, more ?? null)),
     /** Every table and dictionary the snapshot describes (spec §4.4). No request. */
     info: takes("info", 0, () => catalogInfo(tables.map((table) => table.read), dictionaries, obsAtByTable)),
+  };
+  Object.defineProperty(builtObj, INSPECT, {
+    value: () =>
+      `Catalog(${tables.length} table${tables.length === 1 ? "" : "s"}${dictionaries.length ? ` · ${dictionaries.length} dict${dictionaries.length === 1 ? "" : "s"}` : ""} · ${catalogVersion.slice(0, 8)})`,
   });
+  const built = Object.freeze(builtObj);
   registerCatalogSemantics(built, Object.freeze(tables.map((table) => table.read)));
   return built;
 }

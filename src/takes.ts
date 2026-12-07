@@ -2,7 +2,7 @@
 // JavaScript, or by an agent that guessed an option's name, is held here. An argument or an option a member does not
 // take is refused with `E-TYPE`, never dropped: a dropped option is a wrong query (decisions/0037, issue #154).
 
-import { fail } from "./errors.ts";
+import { fail, nearest } from "./errors.ts";
 
 /**
  * What a member takes, as the contracts give it: at most this many arguments, and where its last parameter is a record
@@ -36,8 +36,13 @@ export function given(options: unknown, what: string, ...known: readonly string[
   }
   for (const key of Object.keys(options as object)) {
     if (!known.includes(key)) {
+      const guess = known.length ? nearest(key, known) : undefined;
       fail("E-TYPE", `${what} takes no option ${JSON.stringify(key)}${known.length ? `: it takes ${known.join(", ")}` : ""}.`, {
-        suggestion: known.length ? `Use only supported options: ${known.join(", ")}.` : `Remove unknown option ${JSON.stringify(key)}.`,
+        suggestion: guess
+          ? `Did you mean ${JSON.stringify(guess)}? Supported options: ${known.join(", ")}.`
+          : known.length
+            ? `Use only supported options: ${known.join(", ")}.`
+            : `Remove unknown option ${JSON.stringify(key)}.`,
       });
     }
   }
