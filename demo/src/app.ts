@@ -88,7 +88,7 @@ const PLAYGROUND_URL = "https://play.clickhouse.com";
 const PLAYGROUND_HOST = "play.clickhouse.com";
 const PLAYGROUND_AUTH: Auth = { basic: { user: "play", password: "" } };
 const DEFAULT_MAX_SCAN_ROWS = 50_000_000;
-const CHDF_VERSION = "v0.2.0-beta.0";
+const CHDF_VERSION = "v0.2.0-beta.1";
 
 const IS_MAC =
   typeof navigator !== "undefined" &&

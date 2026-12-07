@@ -24,6 +24,6 @@
 
 ## Consequences
 
-- `spec/contracts.ts` gains one method on `LocalFrame` (`show(n?: number): Table<S>`), bringing total specified contract members from `323` to `324`.
+- `spec/contracts.ts` gains one method on `LocalFrame` (`show(n?: number): Table<S>`), bringing total specified contract members from `323` to `324`, and `E-UNSUPPORTED-LOCAL` fix text (`spec/spec.md` §13, `spec/data/errors.json`, `spec/data/fixes.json`, `src/local.ts`) lists `show` alongside `head`.
 - Zero new runtime dependencies are added to `@chdf/chdf`.
 - All three surfaces (`console`, `cli`, `editors/vscode`) share consistent, completeness-aware tabular previews without weakening explicit execution (L1) or synchronous purity (L10).

@@ -4,14 +4,14 @@ All notable changes to `chdf` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0-beta.1] — 2026-12-07
 
 ### Added
 
 - **Table & result previews across console, CLI, and VS Code** ([`decisions/0122-table-and-result-preview.md`](decisions/0122-table-and-result-preview.md)):
-  - `LocalFrame.show(n?)` plus Node `util.inspect.custom` / `toString()` pipeline & schema summaries matching `Frame`.
+  - `LocalFrame.show(n?)` plus Node `util.inspect.custom` / `toString()` pipeline & schema summaries matching `Frame` (`324 / 324` v0.5 contract members built).
   - CLI commands `chdf head` (pretty-print sample rows from ClickHouse tables, local `chdb`, or local files) and `chdf run <module> [export]` (execute and pretty-print exported `Frame`, `LocalFrame`, or `Table` objects with `--param`, `--limit`, `--json`, `--csv`, and `--ndjson`).
-  - VS Code extension `chdf: Preview Result Rows` command, **Preview Rows** CodeLens, and interactive webview toolbar rendering sticky-header HTML result tables with ClickHouse types, completeness warnings, scan telemetry, and collapsible SQL details.
+  - VS Code extension `chdf: Preview Result Rows` command, **Preview Rows** CodeLens, and interactive webview toolbar rendering sticky-header HTML result tables with ClickHouse types, completeness warnings, scan telemetry, and collapsible SQL details (attached as `chdf-vscode-0.2.0-beta.1.vsix` to this GitHub Release).
 
 ## [0.2.0-beta.0] — 2026-12-07
 
