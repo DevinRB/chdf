@@ -1,6 +1,6 @@
 {
   "name": "@chdf/chdf",
-  "version": "0.1.0-beta.1",
+  "version": "0.2.0-beta.0",
   "description": "Typed data models, analytics and checked insight over ClickHouse: one fluent chain compiles to one SELECT.",
   "license": "Apache-2.0",
   "author": "DevinRB",
