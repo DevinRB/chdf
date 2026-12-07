@@ -31,7 +31,10 @@ const preserveArrowSideEffectPlugin: Plugin = {
   name: "preserve-arrow-side-effect",
   setup(b) {
     b.onResolve({ filter: /^\.\/arrow\.ts$/ }, (args) =>
-      args.importer.endsWith("/src/index.ts") || args.importer.endsWith("\\src\\index.ts")
+      args.importer.endsWith("/src/index.ts") ||
+      args.importer.endsWith("\\src\\index.ts") ||
+      args.importer.endsWith("/src/io.ts") ||
+      args.importer.endsWith("\\src\\io.ts")
         ? { path: "./arrow.js", external: true }
         : null,
     );
@@ -928,6 +931,90 @@ export declare function snapshotFromSource(
 ): Promise<CatalogSnapshot>;
 `,
   );
+
+  // 12. `chdf/io`
+  writeFileSync(
+    resolve(DIST, "io.d.ts"),
+    `import type { DynamicSchema, Schema, SchemaOfSpec, SchemaSpec, Table } from "./contracts.js";
+
+export interface DelimitedReadOptions<Spec extends SchemaSpec | undefined = undefined> {
+  readonly delimiter?: string;
+  readonly header?: boolean | readonly string[];
+  readonly nullValues?: readonly string[];
+  readonly columns?: Spec;
+  readonly infer?: boolean;
+  readonly trim?: boolean;
+}
+
+export interface RowsReadOptions<Spec extends SchemaSpec | undefined = undefined> {
+  readonly columns?: Spec;
+}
+
+export interface DelimitedWriteOptions {
+  readonly delimiter?: string;
+  readonly header?: boolean;
+  readonly nullText?: string;
+  readonly lineEnding?: "\\n" | "\\r\\n";
+}
+
+export interface JsonWriteOptions {
+  readonly pretty?: boolean | number;
+  readonly bigintAsString?: "unsafe" | "always";
+}
+
+export declare function fromArrow<S extends Schema = DynamicSchema>(bytes: Uint8Array | ArrayBuffer): Table<S>;
+
+export declare function fromRows<Spec extends SchemaSpec>(
+  rows: readonly Record<string, unknown>[],
+  options: RowsReadOptions<Spec> & { readonly columns: Spec },
+): Table<SchemaOfSpec<Spec>>;
+export declare function fromRows<S extends Schema = DynamicSchema>(
+  rows: readonly Record<string, unknown>[],
+  options?: RowsReadOptions<undefined>,
+): Table<S>;
+
+export declare function fromCsv<Spec extends SchemaSpec>(
+  text: string,
+  options: DelimitedReadOptions<Spec> & { readonly columns: Spec },
+): Table<SchemaOfSpec<Spec>>;
+export declare function fromCsv<S extends Schema = DynamicSchema>(
+  text: string,
+  options?: DelimitedReadOptions<undefined>,
+): Table<S>;
+
+export declare function fromTsv<Spec extends SchemaSpec>(
+  text: string,
+  options: DelimitedReadOptions<Spec> & { readonly columns: Spec },
+): Table<SchemaOfSpec<Spec>>;
+export declare function fromTsv<S extends Schema = DynamicSchema>(
+  text: string,
+  options?: DelimitedReadOptions<undefined>,
+): Table<S>;
+
+export declare function fromJson<Spec extends SchemaSpec>(
+  input: string | readonly Record<string, unknown>[],
+  options: RowsReadOptions<Spec> & { readonly columns: Spec },
+): Table<SchemaOfSpec<Spec>>;
+export declare function fromJson<S extends Schema = DynamicSchema>(
+  input: string | readonly Record<string, unknown>[],
+  options?: RowsReadOptions<undefined>,
+): Table<S>;
+
+export declare function fromNdjson<Spec extends SchemaSpec>(
+  text: string,
+  options: RowsReadOptions<Spec> & { readonly columns: Spec },
+): Table<SchemaOfSpec<Spec>>;
+export declare function fromNdjson<S extends Schema = DynamicSchema>(
+  text: string,
+  options?: RowsReadOptions<undefined>,
+): Table<S>;
+
+export declare function toCsv(table: Table<Schema>, options?: DelimitedWriteOptions): string;
+export declare function toTsv(table: Table<Schema>, options?: DelimitedWriteOptions): string;
+export declare function toJson(table: Table<Schema>, options?: JsonWriteOptions): string;
+export declare function toNdjson(table: Table<Schema>, options?: Omit<JsonWriteOptions, "pretty">): string;
+`,
+  );
 }
 
 const SEALED_FORBIDDEN_COMPILER = [
@@ -963,6 +1050,7 @@ export async function buildDist(): Promise<{
       "packs/otel": resolve(ROOT, "src/packs/otel.ts"),
       chdb: resolve(ROOT, "src/chdb.ts"),
       sources: resolve(ROOT, "src/sources.ts"),
+      io: resolve(ROOT, "src/io.ts"),
     },
     outdir: DIST,
     chunkNames: "chunks/[name]-[hash]",

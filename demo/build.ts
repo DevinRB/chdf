@@ -23,6 +23,7 @@ const CHDF_ENTRY_MAP: Readonly<Record<string, string>> = {
   chdf: resolve(ROOT, "src/index.ts"),
   "chdf/arrow": resolve(ROOT, "src/arrow.ts"),
   "chdf/guide": resolve(ROOT, "src/guide.ts"),
+  "chdf/io": resolve(ROOT, "src/io.ts"),
   "chdf/seal": resolve(ROOT, "src/seal.ts"),
   "chdf/sealed": resolve(ROOT, "src/sealed.ts"),
 };
@@ -48,6 +49,7 @@ function generateExtraLibs(): { readonly outPath: string; readonly count: number
     ["file:///node_modules/chdf/contracts.d.ts", resolve(DIST, "contracts.d.ts")],
     ["file:///node_modules/chdf/index.d.ts", resolve(DIST, "index.d.ts")],
     ["file:///node_modules/chdf/arrow.d.ts", resolve(DIST, "arrow.d.ts")],
+    ["file:///node_modules/chdf/io.d.ts", resolve(DIST, "io.d.ts")],
     ["file:///node_modules/chdf/seal.d.ts", resolve(DIST, "seal.d.ts")],
     ["file:///node_modules/chdf/sealed.d.ts", resolve(DIST, "sealed.d.ts")],
     ["file:///node_modules/chdf/guide.d.ts", resolve(DIST, "guide.d.ts")],

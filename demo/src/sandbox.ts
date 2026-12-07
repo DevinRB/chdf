@@ -91,6 +91,7 @@ import {
   when,
   where,
 } from "../../src/index.ts";
+import { fromArrow, fromCsv, fromJson, fromNdjson, fromRows, fromTsv, toCsv, toJson, toNdjson, toTsv } from "../../src/io.ts";
 import type { PlanNode } from "../../src/plan.ts";
 import { unwrapDtype } from "../../src/result.ts";
 import { verifyManifest } from "../../src/sealed.ts";
@@ -1239,6 +1240,16 @@ function buildSandboxBindings(
     ["ts", ts],
     ["exact", exact],
     ["toLocal", toLocal],
+    ["fromCsv", fromCsv],
+    ["fromTsv", fromTsv],
+    ["fromJson", fromJson],
+    ["fromNdjson", fromNdjson],
+    ["fromRows", fromRows],
+    ["fromArrow", fromArrow],
+    ["toCsv", toCsv],
+    ["toTsv", toTsv],
+    ["toJson", toJson],
+    ["toNdjson", toNdjson],
     ["createModel", createModelWrapped],
     ["defineModel", createModelWrapped],
     ["summarize", summarize],
@@ -2205,6 +2216,16 @@ export function createDevToolsRepl(
     ts,
     exact,
     toLocal,
+    fromCsv,
+    fromTsv,
+    fromJson,
+    fromNdjson,
+    fromRows,
+    fromArrow,
+    toCsv,
+    toTsv,
+    toJson,
+    toNdjson,
     createModel,
     defineModel: createModel,
     summarize,

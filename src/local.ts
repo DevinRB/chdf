@@ -482,7 +482,7 @@ function writeWide(limbs: BigUint64Array, row: number, limbsPerValue: 2 | 4, val
   }
 }
 
-function buildColumn(info: ResultColumn, values: readonly unknown[]): ColumnInit {
+export function buildColumn(info: ResultColumn, values: readonly unknown[]): ColumnInit {
   const n = values.length;
   const base = unwrapDtype(info.dtype);
   let nullCount = 0;

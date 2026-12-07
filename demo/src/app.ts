@@ -35,6 +35,7 @@ import type {
 import { daysFromCivil, parseDtype } from "../../src/dtype.ts";
 import { functionDocs, searchDocs } from "../../src/guide.ts";
 import { asc, catalog, connect, desc, t, toLocal, toSource, wireParams } from "../../src/index.ts";
+import { fromArrow, fromCsv, fromJson, fromNdjson, fromTsv, toCsv, toJson } from "../../src/io.ts";
 import {
   DateValueImpl,
   DecimalValueImpl,
@@ -1066,6 +1067,96 @@ class PlaygroundApp {
     this.#wireResizer();
     this.#wireTabEvents();
     this.#wireModalEvents();
+    this.#wireLocalFileDrop();
+  }
+
+  #wireLocalFileDrop(): void {
+    this.#elPanelResults.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    });
+    this.#elPanelResults.addEventListener("drop", (e) => {
+      e.preventDefault();
+      const file = e.dataTransfer?.files?.[0];
+      if (file) void this.#importLocalFile(file);
+    });
+  }
+
+  #openLocalFilePicker(): void {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".csv,.tsv,.json,.ndjson,.jsonl,.arrow,.ipc";
+    input.addEventListener("change", () => {
+      const file = input.files?.[0];
+      if (file) void this.#importLocalFile(file);
+    });
+    input.click();
+  }
+
+  async #importLocalFile(file: File): Promise<void> {
+    const t0 = performance.now();
+    try {
+      const lower = file.name.toLowerCase();
+      let table: Table;
+      if (lower.endsWith(".arrow") || lower.endsWith(".ipc")) {
+        table = fromArrow(await file.arrayBuffer());
+      } else {
+        const text = await file.text();
+        if (lower.endsWith(".tsv") || lower.endsWith(".tab")) table = fromTsv(text);
+        else if (lower.endsWith(".ndjson") || lower.endsWith(".jsonl")) table = fromNdjson(text);
+        else if (lower.endsWith(".json")) table = fromJson(text);
+        else table = fromCsv(text);
+      }
+      const elapsedMs = Math.max(0.1, Math.round((performance.now() - t0) * 10) / 10);
+      const rows: Record<string, unknown>[] = [];
+      for (const r of table.rows()) {
+        rows.push(r);
+        if (rows.length >= 2000) break;
+      }
+      this.#baseTable = table;
+      this.#displayTable = table;
+      this.#lastQueryTelemetry = null;
+      this.#resetLocalFilterState();
+      this.#liveOutcome = {
+        ok: true,
+        kind: "table",
+        elapsedMs,
+        table,
+        rows,
+        columns: table.columns,
+        meta: table.meta,
+        consoleText: `Loaded ${file.name} locally (${table.numRows} rows × ${table.columns.length} cols, 0 B network)\n${formatTablePreview(table, { maxRows: Math.min(table.numRows, 25) })}`,
+      };
+      this.#setTelemetry({
+        mode: "local",
+        resultRows: table.numRows,
+        elapsedMs,
+      });
+      this.#setActiveTab("results");
+      this.#renderResultsPanel();
+      this.#renderConsolePanel();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.#localError = `Failed to load ${file.name}: ${msg}`;
+      this.#setTelemetryRaw(`File import error · ${msg}`, "error");
+      this.#renderResultsPanel();
+    }
+  }
+
+  #downloadCurrentTable(format: "csv" | "json"): void {
+    const tbl = this.#displayTable ?? this.#baseTable;
+    if (!tbl) return;
+    const content = format === "csv" ? toCsv(tbl) : toJson(tbl, { pretty: true });
+    const mime = format === "csv" ? "text/csv;charset=utf-8" : "application/json;charset=utf-8";
+    const blob = new Blob([content], { type: mime });
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = blobUrl;
+    a.download = `chdf-result.${format}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
   }
 
   #wireTopbarEvents(): void {
@@ -2416,11 +2507,15 @@ class PlaygroundApp {
       this.#elPanelResults.innerHTML = `
         <div class="empty-state">
           <div class="empty-title">Compiled offline with zero network traffic.</div>
-          <div class="empty-sub">Inspect the generated ClickHouse SQL, schema strip, and guardrails right away — or press <strong>${escHtml(modeAction)}</strong> when you are ready to execute against ${this.#target === "playground" ? "play.clickhouse.com" : this.#target === "local" ? escHtml(this.#localUrl) : "the offline snapshot"}.</div>
-          <button type="button" class="btn btn-primary" id="empty-run-btn">${escHtml(modeAction)}</button>
+          <div class="empty-sub">Inspect the generated ClickHouse SQL, schema strip, and guardrails right away — press <strong>${escHtml(modeAction)}</strong> to execute against ${this.#target === "playground" ? "play.clickhouse.com" : this.#target === "local" ? escHtml(this.#localUrl) : "the offline snapshot"}, or drop a local <code>.csv</code>, <code>.tsv</code>, <code>.json</code>, <code>.ndjson</code>, or <code>.arrow</code> file here for client-side <code>toLocal()</code> analysis.</div>
+          <div style="display:flex;gap:8px;align-items:center;justify-content:center;flex-wrap:wrap">
+            <button type="button" class="btn btn-primary" id="empty-run-btn">${escHtml(modeAction)}</button>
+            <button type="button" class="btn" id="empty-import-btn" title="Open a local CSV, TSV, JSON, NDJSON, or Arrow file client-side (0 B network)">Open File…</button>
+          </div>
         </div>
       `;
       this.#elPanelResults.querySelector("#empty-run-btn")?.addEventListener("click", () => void this.#runCurrent());
+      this.#elPanelResults.querySelector("#empty-import-btn")?.addEventListener("click", () => this.#openLocalFilePicker());
       return;
     }
 
@@ -2531,6 +2626,13 @@ class PlaygroundApp {
         <span class="local-status${active ? "" : " hidden"}" id="local-status">${active ? `${shown} / ${total} · 0 B` : ""}</span>
         <span class="topbar-dot${active ? "" : " hidden"}" id="local-reset-sep" aria-hidden="true">·</span>
         <button type="button" class="link-btn${active ? "" : " hidden"}" id="local-reset-btn">Reset</button>
+        <span style="margin-left:auto;display:inline-flex;gap:6px;align-items:center">
+          <button type="button" class="link-btn" id="local-import-btn" title="Open a local CSV, TSV, JSON, NDJSON, or Arrow file client-side">Open File…</button>
+          <span class="topbar-dot" aria-hidden="true">·</span>
+          <button type="button" class="link-btn" id="local-export-csv" title="Download current rows as RFC-4180 CSV via toCsv()">CSV</button>
+          <span class="topbar-dot" aria-hidden="true">·</span>
+          <button type="button" class="link-btn" id="local-export-json" title="Download current rows as lossless JSON via toJson()">JSON</button>
+        </span>
         <span class="local-err" id="local-err">${escHtml(this.#localError)}</span>
       </div>
     `;
@@ -2543,6 +2645,13 @@ class PlaygroundApp {
     const sortSel = this.#elPanelResults.querySelector<HTMLSelectElement>("#local-sort-col")!;
     const dirBtn = this.#elPanelResults.querySelector<HTMLButtonElement>("#local-sort-dir")!;
     const resetBtn = this.#elPanelResults.querySelector<HTMLButtonElement>("#local-reset-btn")!;
+    const importBtn = this.#elPanelResults.querySelector<HTMLButtonElement>("#local-import-btn");
+    const exportCsvBtn = this.#elPanelResults.querySelector<HTMLButtonElement>("#local-export-csv");
+    const exportJsonBtn = this.#elPanelResults.querySelector<HTMLButtonElement>("#local-export-json");
+
+    importBtn?.addEventListener("click", () => this.#openLocalFilePicker());
+    exportCsvBtn?.addEventListener("click", () => this.#downloadCurrentTable("csv"));
+    exportJsonBtn?.addEventListener("click", () => this.#downloadCurrentTable("json"));
 
     colSel.addEventListener("change", () => {
       this.#localFilterCol = colSel.value;

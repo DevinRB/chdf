@@ -90,6 +90,18 @@ export const SANDBOX_ENV_DTS = `import type {
 } from "chdf";
 import type { seal as _seal } from "chdf/seal";
 import type { guide as _guide, help as _help } from "chdf/guide";
+import type {
+  fromArrow as _fromArrow,
+  fromCsv as _fromCsv,
+  fromJson as _fromJson,
+  fromNdjson as _fromNdjson,
+  fromRows as _fromRows,
+  fromTsv as _fromTsv,
+  toCsv as _toCsv,
+  toJson as _toJson,
+  toNdjson as _toNdjson,
+  toTsv as _toTsv,
+} from "chdf/io";
 import type { Playground } from "./playground.catalog";
 
 declare global {
@@ -132,6 +144,26 @@ declare global {
   const exact: typeof _exact;
   /** Zero-network local execution over a fetched Table. */
   const toLocal: typeof _toLocal;
+  /** Parse RFC-4180 CSV text into an immutable Table for \`toLocal()\` (0 B network). */
+  const fromCsv: typeof _fromCsv;
+  /** Parse TSV text into an immutable Table for \`toLocal()\`. */
+  const fromTsv: typeof _fromTsv;
+  /** Parse a JSON array of objects into an immutable Table for \`toLocal()\`. */
+  const fromJson: typeof _fromJson;
+  /** Parse newline-delimited JSON (NDJSON) into an immutable Table for \`toLocal()\`. */
+  const fromNdjson: typeof _fromNdjson;
+  /** Build an immutable Table directly from JS row objects with inferred or explicit schema. */
+  const fromRows: typeof _fromRows;
+  /** Decode an Apache Arrow IPC stream (\`ArrowStream\`) into an immutable Table. */
+  const fromArrow: typeof _fromArrow;
+  /** Serialize an immutable Table to RFC-4180 CSV text without precision loss. */
+  const toCsv: typeof _toCsv;
+  /** Serialize an immutable Table to TSV text without precision loss. */
+  const toTsv: typeof _toTsv;
+  /** Serialize an immutable Table to a JSON array string without precision loss. */
+  const toJson: typeof _toJson;
+  /** Serialize an immutable Table to newline-delimited JSON (NDJSON). */
+  const toNdjson: typeof _toNdjson;
   /** Define a reusable semantic model with governed measures, derived dimensions, and m:1 relations. */
   function createModel<C extends CatalogTypes = CatalogTypes, Sem extends SemanticCatalogTypes = SemanticCatalogTypes>(
     source: Catalog<C>,
@@ -574,6 +606,16 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "ts",
   "exact",
   "toLocal",
+  "fromCsv",
+  "fromTsv",
+  "fromJson",
+  "fromNdjson",
+  "fromRows",
+  "fromArrow",
+  "toCsv",
+  "toTsv",
+  "toJson",
+  "toNdjson",
   "createModel",
   "defineModel",
   "summarize",
