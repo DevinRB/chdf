@@ -1,0 +1,7 @@
+src/
+build.ts
+*.ts
+!dist/**
+!syntaxes/**
+!node_modules/chdf-ts-plugin/**
+.gitignore

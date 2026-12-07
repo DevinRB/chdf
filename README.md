@@ -143,7 +143,7 @@ All 323 / 323 contract members are built with zero runtime dependencies across t
 | `@chdf/chdf/sources` | L8-safe, schema-discovering local file & federated DB source builders (`file`, `url`, `s3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `snapshotFromSource`) | optional subpath |
 | `@chdf/chdf/io` | Pure client-side & browser Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`) for `toLocal()` & lossless export | optional subpath |
 
-Enable IDE IntelliSense inside ``expr`...` `` / ``where`...` ``, schema-card hovers, `Cmd+.` Quick Fixes, and optional schema-diff inlay hints in `tsconfig.json` (in VS Code / Cursor, select **TypeScript: Select TypeScript Version → Use Workspace Version** so `tsserver` loads project plugins):
+Enable IDE IntelliSense inside ``expr`...` `` / ``where`...` ``, schema-card hovers, `Cmd+.` Quick Fixes, and optional schema-diff inlay hints via the zero-config VS Code / Cursor companion extension in [`editors/vscode/`](editors/vscode/) (bundles `@chdf/chdf/ts-plugin`, TextMate formula syntax highlighting, live SQL Preview CodeLens, and a `catalog.json` status bar — no `tsconfig.json` edits needed), or configure `tsconfig.json` directly for JetBrains / Neovim / Zed / Workspace-TS VS Code:
 
 ```json
 {
