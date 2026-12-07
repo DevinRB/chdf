@@ -699,7 +699,7 @@ test("util.inspect() formats FrameInfo, CatalogInfo, DoctorReport, Catalog, Conn
   });
   assert.ok(profStr.includes("price") && profStr.includes("~132.9K") && profStr.includes("1..594300000 μ=225400") && profStr.includes("10M rows × 1 col · sampled"), profStr);
 
-  // 5. Option typo nearest-match suggestions and when() literal branch suggestion
+  // 5. Option typo nearest-match suggestions, when() bare literals (#356), and cross-frame E-NAME hints (#357)
   const f = tableRef("default", "t", { n: t.UInt32, b: t.Bool });
   assert.throws(
     () => f.limit(10, { ofset: 5 } as never),
@@ -709,9 +709,23 @@ test("util.inspect() formats FrameInfo, CatalogInfo, DoctorReport, Catalog, Conn
     () => connect({ url: "http://127.0.0.1:8123", database: "default" } as never),
     (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && e.suggestion.includes('Did you mean "databases"'),
   );
+  // Homogeneous bare JS literals work directly in when() (#356).
+  assert.ok(f.select((r) => ({ s: when([[r.b, "yes"]], "no") })).sql().sql.includes("multiIf"));
+  assert.ok(f.select((r) => ({ v: when([[r.b, r.n]], 0) })).sql().sql.includes("multiIf"));
+  // Mixed incompatible bare JS literals still fail with an actionable E-TYPE suggestion.
   assert.throws(
-    () => f.select((r) => ({ s: when([[r.b, "yes" as never]], "no" as never) })),
-    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && e.suggestion.includes('lit("yes", t.String)'),
+    () => f.select((r) => ({ s: when([[r.b, "yes"], [r.b.not(), 42 as never]]) })),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && e.suggestion.includes("lit(value, type)"),
+  );
+  // Cross-frame column reuse reports available columns and callback guidance (#357).
+  const other = tableRef("default", "other", { totally_different_col: t.String });
+  assert.throws(
+    () => f.select(() => ({ bad: other.c.totally_different_col })).sql(),
+    (e: unknown) =>
+      e instanceof ChdfError &&
+      e.code === "E-NAME" &&
+      e.suggestion.includes("Available columns: n, b") &&
+      e.suggestion.includes("another frame"),
   );
 
   // 6. PROBE_SQL queries system.settings at top level, never inside a scalar subquery (E4-cloud, #264).

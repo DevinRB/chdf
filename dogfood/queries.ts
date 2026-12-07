@@ -33,12 +33,12 @@ export const issuesWithStatus = () =>
     .assign((r) => ({
       status: when(
         [
-          [r.state.is.closed.and(r.dropped), lit("dropped", t.String)],
-          [r.state.is.closed, lit("done", t.String)],
-          [r.labels.arr.contains("doing"), lit("doing", t.String)],
-          [r.blocked_by.gt(0), lit("blocked", t.String)],
+          [r.state.is.closed.and(r.dropped), "dropped"],
+          [r.state.is.closed, "done"],
+          [r.labels.arr.contains("doing"), "doing"],
+          [r.blocked_by.gt(0), "blocked"],
         ],
-        lit("ready", t.String),
+        "ready",
       ),
     }));
 
@@ -82,11 +82,11 @@ const latestCommitCi = () =>
       head_sha: r.head_sha,
       ci: when(
         [
-          [r.failed.gt(0), lit("failing", t.String)],
-          [r.pending.gt(0), lit("pending", t.String)],
-          [r.passed.gt(0), lit("passing", t.String)],
+          [r.failed.gt(0), "failing"],
+          [r.pending.gt(0), "pending"],
+          [r.passed.gt(0), "passing"],
         ],
-        lit("none", t.String),
+        "none",
       ),
     }));
 

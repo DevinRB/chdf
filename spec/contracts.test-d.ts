@@ -1469,7 +1469,43 @@ async function m3WindowDiscovery() {
   await orders.describe({ window: "1mo" });
 }
 
-const m2Ergonomics = [m2Now, m2Rounded, m2RoundedAgg, m2Concat, m2Diff, keyedTbl, m3StrParams, m3SafDtype, m3DictFrame, m3WindowDiscovery];
+// Decision 0118 (#356, #357): bare JS literals in when() and expanded LocalFrame verbs.
+const whenBare = trades.assign((r) => ({
+  tier: when([[r.qty.gt(100), "large"], [r.qty.gt(10), "mid"]], "small"),
+  flag: when([[r.qty.gt(0), true]], false),
+  score: when([[r.qty.gt(0), 1.5]], 0),
+  big: when([[r.qty.gt(0), 10n]], 0n),
+  mixed: when([[r.qty.gt(0), r.qty]], 0),
+  mixedFirstLit: when([[r.qty.eq(0), 0]], r.qty),
+}));
+type WhenBareS = typeof whenBare extends Frame<infer S> ? S : never;
+assert<Equal<WhenBareS["tier"], ColType<TStr, boolean>>>();
+assert<Equal<WhenBareS["flag"], ColType<TBool, boolean>>>();
+assert<Equal<WhenBareS["score"], ColType<TFloat, boolean>>>();
+assert<Equal<WhenBareS["big"], ColType<TInt<64, true>, boolean>>>();
+assert<Equal<WhenBareS["mixed"], ColType<TInt<32, false>, boolean>>>();
+assert<Equal<WhenBareS["mixedFirstLit"], ColType<TInt<32, false>, boolean>>>();
+// @ts-expect-error when() rejects mixed incompatible bare JS literals
+when([[trades.c.qty.gt(0), "yes"], [trades.c.qty.eq(0), 42]]);
+
+declare const localTblA: Table<{ readonly id: ColType<TInt<32, true>, false>; readonly px: ColType<TFloat, false>; readonly tag: ColType<TStr, false> }>;
+declare const localTblB: Table<{ readonly bid: ColType<TInt<32, true>, false>; readonly tag: ColType<TStr, false>; readonly score: ColType<TInt<32, true>, false> }>;
+const localExpanded = toLocal(localTblA)
+  .assign((r) => ({ twice: r.px.mul(2) }))
+  .drop("px")
+  .rename({ tag: "label" })
+  .distinct()
+  .leftJoin(localTblB, { on: { id: "bid" }, suffix: "_b" })
+  .limit(5, { offset: 1 })
+  .collect();
+type LocalExpS = typeof localExpanded extends Table<infer S> ? S : never;
+assert<Equal<LocalExpS["twice"], ColType<TFloat, false>>>();
+assert<Equal<LocalExpS["label"], ColType<TStr, false>>>();
+assert<Equal<LocalExpS["score"], ColType<TInt<32, true>, true>>>();
+// @ts-expect-error LocalFrame.drop rejects unknown column name
+toLocal(localTblA).drop("nope");
+
+const m2Ergonomics = [m2Now, m2Rounded, m2RoundedAgg, m2Concat, m2Diff, keyedTbl, m3StrParams, m3SafDtype, m3DictFrame, m3WindowDiscovery, whenBare, localExpanded];
 
 export {
   forged,

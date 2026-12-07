@@ -235,3 +235,121 @@ test("M5 (#49) §5.7 [fixture]: operations outside the listed subset throw E-UNS
   assert.equal(codeOf(() => lfBeforeDetach.collect()), "E-DETACHED");
   assert.equal(codeOf(() => lfBeforeDetach.head(2)), "E-DETACHED");
 });
+
+test("§5.7, S5, S6, S9 [fixture]: toLocal assign, drop, rename, distinct, limit (offset), join, and leftJoin match ClickHouse cell-for-cell (#357)", async () => {
+  const rightTableName = "local_parity_right";
+  db.exec(`DROP TABLE IF EXISTS default.${rightTableName}`);
+  db.exec(`
+    CREATE TABLE default.${rightTableName} (
+      rkey Nullable(String),
+      score Int32,
+      label String
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${rightTableName} VALUES
+      ('a',  100, 'alpha_r'),
+      ('b',  200, 'beta_r'),
+      ('b',  250, 'beta_r2'),
+      (NULL, 300, 'null_r'),
+      ('z',  999, 'unmatched_r')
+  `);
+
+  const rightRef = tableRef("default", rightTableName, {
+    rkey: t.Nullable(t.String),
+    score: t.Int32,
+    label: t.String,
+  });
+
+  const { conn, attached, fetched } = await setupConn();
+  const rightAttached = conn.attach(rightRef);
+  const rightFetched = await rightAttached.collect();
+
+  // 1. assign (new + overwrite), drop, rename, limit with offset
+  const remoteTransformed = attached
+    .assign((r) => ({
+      doubled: r.val.mul(2),
+      label: r.label.str.upper(),
+    }))
+    .drop("amt", "fkey")
+    .rename({ label: "upper_label" })
+    .sortBy("id")
+    .limit(4, { offset: 2 });
+  const localTransformed = toLocal(fetched)
+    .assign((r) => ({
+      doubled: r.val.mul(2),
+      label: r.label.str.upper(),
+    }))
+    .drop("amt", "fkey")
+    .rename({ label: "upper_label" })
+    .sortBy("id")
+    .limit(4, { offset: 2 });
+  assert.deepEqual(
+    canonicalRows(localTransformed.collect()),
+    canonicalRows(await remoteTransformed.collect()),
+    "assign + drop + rename + limit(offset)",
+  );
+
+  // 2. distinct() preserving S5 (-0/0, NaN/NaN, NULL/NULL collapse)
+  const remoteDistinct = attached.select("grp", "fkey").distinct().sortBy("grp", "fkey");
+  const localDistinct = toLocal(fetched).select("grp", "fkey").distinct().sortBy("grp", "fkey");
+  assert.deepEqual(
+    canonicalRows(localDistinct.collect()),
+    canonicalRows(await remoteDistinct.collect()),
+    "S5 distinct()",
+  );
+
+  // 3. inner, left, semi, anti joins with mapped keys, suffix collision handling, and nullsEqual
+  for (const how of ["inner", "left"] as const) {
+    for (const nullsEqual of [false, true] as const) {
+      const remoteJoined = attached
+        .select("id", "grp", "label")
+        .join(rightAttached, { on: { grp: "rkey" }, how, nullsEqual, suffix: "_r" })
+        .sortBy("id", "score");
+      const localJoined = toLocal(fetched)
+        .select("id", "grp", "label")
+        .join(rightFetched, { on: { grp: "rkey" }, how, nullsEqual, suffix: "_r" })
+        .sortBy("id", "score");
+      assert.deepEqual(
+        canonicalRows(localJoined.collect()),
+        canonicalRows(await remoteJoined.collect()),
+        `S6/S9 join how=${how} nullsEqual=${String(nullsEqual)}`,
+      );
+    }
+  }
+  for (const how of ["semi", "anti"] as const) {
+    for (const nullsEqual of [false, true] as const) {
+      const remoteJoined = attached
+        .select("id", "grp", "label")
+        .join(rightAttached, { on: { grp: "rkey" }, how, nullsEqual })
+        .sortBy("id");
+      const localJoined = toLocal(fetched)
+        .select("id", "grp", "label")
+        .join(rightFetched, { on: { grp: "rkey" }, how, nullsEqual })
+        .sortBy("id");
+      assert.deepEqual(
+        canonicalRows(localJoined.collect()),
+        canonicalRows(await remoteJoined.collect()),
+        `S6/S9 join how=${how} nullsEqual=${String(nullsEqual)}`,
+      );
+    }
+  }
+
+  // 4. leftJoin sugar accepting another LocalFrame directly
+  const rightFilteredLocal = toLocal(rightFetched).filter((r) => r.score.ge(200));
+  const remoteLeft = attached
+    .select("id", "grp")
+    .leftJoin(rightAttached.filter((r) => r.score.ge(200)), { on: { grp: "rkey" } })
+    .sortBy("id", "score");
+  const localLeft = toLocal(fetched)
+    .select("id", "grp")
+    .leftJoin(rightFilteredLocal, { on: { grp: "rkey" } })
+    .sortBy("id", "score");
+  assert.deepEqual(canonicalRows(localLeft.collect()), canonicalRows(await remoteLeft.collect()), "leftJoin with LocalFrame");
+
+  // 5. Validation errors: drop all columns, duplicate rename, unsupported full join
+  assert.equal(codeOf(() => toLocal(fetched).select("id").drop("id")), "E-TYPE");
+  assert.equal(codeOf(() => toLocal(fetched).rename({ id: "grp" })), "E-DUPCOL");
+  assert.equal(codeOf(() => toLocal(fetched).join(rightFetched, { on: { grp: "rkey" }, how: "full" as never })), "E-UNSUPPORTED-LOCAL");
+});
+
