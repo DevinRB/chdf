@@ -771,6 +771,163 @@ export declare function init(modules: { readonly typescript: typeof ts }): {
 export default init;
 `,
   );
+
+  // 9. `chdf/chdb`
+  writeFileSync(
+    resolve(DIST, "chdb.d.ts"),
+    `import type {
+  CatalogTypes,
+  ConnectOptions,
+  Connection,
+  DynamicCatalog,
+  Transport,
+} from "./contracts.js";
+
+export interface ChdbTransportOptions {
+  readonly path?: string;
+  readonly settings?: Readonly<Record<string, string>>;
+  readonly chdbModule?: unknown;
+}
+
+export interface ChdbTransport extends Transport {
+  exec(statement: string): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface ConnectLocalOptions extends Omit<ConnectOptions, "url" | "transport" | "auth"> {
+  readonly path?: string;
+  readonly settings?: Readonly<Record<string, string>>;
+  readonly chdbModule?: unknown;
+}
+
+export declare function createChdbTransport(options?: ChdbTransportOptions): ChdbTransport;
+export declare function connectLocal<C extends CatalogTypes = DynamicCatalog>(options?: ConnectLocalOptions): Promise<Connection<C>>;
+`,
+  );
+
+  // 10. `chdf/sources`
+  writeFileSync(
+    resolve(DIST, "sources.d.ts"),
+    `import type {
+  AnyConnection,
+  CatalogSnapshot,
+  DynamicSchema,
+  Frame,
+  ResultColumn,
+  Schema,
+  SchemaOfSpec,
+  SchemaSpec,
+} from "./contracts.js";
+
+export type SourceKind = "file" | "url" | "s3" | "sqlite" | "postgres" | "mysql" | "iceberg" | "deltaLake";
+
+export interface SourceDescriptor {
+  readonly kind: SourceKind;
+  readonly sql: string;
+  readonly displaySql: string;
+  readonly format?: string;
+  readonly compression?: string;
+}
+
+export interface OpenSourceOptions<Spec extends SchemaSpec | undefined = undefined> {
+  readonly columns?: Spec;
+  readonly signal?: AbortSignal;
+}
+
+export interface FileSourceOptions<Spec extends SchemaSpec | undefined = undefined> extends OpenSourceOptions<Spec> {
+  readonly format?: string;
+  readonly structure?: string;
+  readonly compression?: string;
+}
+
+export interface UrlSourceOptions<Spec extends SchemaSpec | undefined = undefined> extends FileSourceOptions<Spec> {
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+export interface S3SourceOptions<Spec extends SchemaSpec | undefined = undefined> extends FileSourceOptions<Spec> {
+  readonly namedCollection?: string;
+  readonly url?: string;
+  readonly accessKeyId?: string;
+  readonly secretAccessKey?: string;
+  readonly nosign?: boolean;
+}
+
+export interface SqliteSourceOptions<Spec extends SchemaSpec | undefined = undefined> extends OpenSourceOptions<Spec> {}
+
+export interface PostgresSourceOptions<Spec extends SchemaSpec | undefined = undefined> extends OpenSourceOptions<Spec> {
+  readonly namedCollection?: string;
+  readonly host?: string;
+  readonly database?: string;
+  readonly table: string;
+  readonly user?: string;
+  readonly password?: string;
+  readonly schema?: string;
+}
+
+export interface MysqlSourceOptions<Spec extends SchemaSpec | undefined = undefined> extends OpenSourceOptions<Spec> {
+  readonly namedCollection?: string;
+  readonly host?: string;
+  readonly database?: string;
+  readonly table: string;
+  readonly user?: string;
+  readonly password?: string;
+}
+
+export interface LakeSourceOptions<Spec extends SchemaSpec | undefined = undefined> extends OpenSourceOptions<Spec> {
+  readonly namedCollection?: string;
+  readonly url?: string;
+  readonly accessKeyId?: string;
+  readonly secretAccessKey?: string;
+  readonly format?: string;
+}
+
+export declare function detectFileFormat(pathOrUrl: string): { readonly format?: string; readonly compression?: string };
+export declare function redactSourceSql(sqlText: string, secrets?: readonly (string | undefined)[]): string;
+export declare function fileExpr(path: string, options?: FileSourceOptions<SchemaSpec | undefined>): SourceDescriptor;
+export declare function urlExpr(url: string, options?: UrlSourceOptions<SchemaSpec | undefined>): SourceDescriptor;
+export declare function s3Expr(options: S3SourceOptions<SchemaSpec | undefined>): SourceDescriptor;
+export declare function sqliteExpr(path: string, table: string): SourceDescriptor;
+export declare function postgresExpr(options: PostgresSourceOptions<SchemaSpec | undefined>): SourceDescriptor;
+export declare function mysqlExpr(options: MysqlSourceOptions<SchemaSpec | undefined>): SourceDescriptor;
+export declare function icebergExpr(options: LakeSourceOptions<SchemaSpec | undefined>): SourceDescriptor;
+export declare function deltaLakeExpr(options: LakeSourceOptions<SchemaSpec | undefined>): SourceDescriptor;
+
+export declare function describeSource(conn: AnyConnection, source: SourceDescriptor, signal?: AbortSignal): Promise<readonly ResultColumn[]>;
+
+export declare function openSource<S extends Schema = DynamicSchema>(conn: AnyConnection, source: SourceDescriptor, options?: OpenSourceOptions<undefined>): Promise<Frame<S>>;
+export declare function openSource<Spec extends SchemaSpec>(conn: AnyConnection, source: SourceDescriptor, options: OpenSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+
+export declare function file<S extends Schema = DynamicSchema>(conn: AnyConnection, path: string, options?: FileSourceOptions<undefined>): Promise<Frame<S>>;
+export declare function file<Spec extends SchemaSpec>(conn: AnyConnection, path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+
+export declare function url<S extends Schema = DynamicSchema>(conn: AnyConnection, targetUrl: string, options?: UrlSourceOptions<undefined>): Promise<Frame<S>>;
+export declare function url<Spec extends SchemaSpec>(conn: AnyConnection, targetUrl: string, options: UrlSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+
+export declare function s3<S extends Schema = DynamicSchema>(conn: AnyConnection, options: S3SourceOptions<undefined>): Promise<Frame<S>>;
+export declare function s3<Spec extends SchemaSpec>(conn: AnyConnection, options: S3SourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+
+export declare function sqlite<S extends Schema = DynamicSchema>(conn: AnyConnection, path: string, table: string, options?: SqliteSourceOptions<undefined>): Promise<Frame<S>>;
+export declare function sqlite<Spec extends SchemaSpec>(conn: AnyConnection, path: string, table: string, options: SqliteSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+
+export declare function postgres<S extends Schema = DynamicSchema>(conn: AnyConnection, options: PostgresSourceOptions<undefined>): Promise<Frame<S>>;
+export declare function postgres<Spec extends SchemaSpec>(conn: AnyConnection, options: PostgresSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+
+export declare function mysql<S extends Schema = DynamicSchema>(conn: AnyConnection, options: MysqlSourceOptions<undefined>): Promise<Frame<S>>;
+export declare function mysql<Spec extends SchemaSpec>(conn: AnyConnection, options: MysqlSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+
+export declare function iceberg<S extends Schema = DynamicSchema>(conn: AnyConnection, options: LakeSourceOptions<undefined>): Promise<Frame<S>>;
+export declare function iceberg<Spec extends SchemaSpec>(conn: AnyConnection, options: LakeSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+
+export declare function deltaLake<S extends Schema = DynamicSchema>(conn: AnyConnection, options: LakeSourceOptions<undefined>): Promise<Frame<S>>;
+export declare function deltaLake<Spec extends SchemaSpec>(conn: AnyConnection, options: LakeSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+
+export declare function snapshotFromSource(
+  conn: AnyConnection,
+  source: SourceDescriptor,
+  options: { readonly database?: string; readonly table: string; readonly pulledAt?: string; readonly signal?: AbortSignal },
+): Promise<CatalogSnapshot>;
+`,
+  );
 }
 
 const SEALED_FORBIDDEN_COMPILER = [
@@ -804,6 +961,8 @@ export async function buildDist(): Promise<{
       seal: resolve(ROOT, "src/seal.ts"),
       "packs/qf": resolve(ROOT, "src/packs/qf.ts"),
       "packs/otel": resolve(ROOT, "src/packs/otel.ts"),
+      chdb: resolve(ROOT, "src/chdb.ts"),
+      sources: resolve(ROOT, "src/sources.ts"),
     },
     outdir: DIST,
     chunkNames: "chunks/[name]-[hash]",
@@ -813,7 +972,7 @@ export async function buildDist(): Promise<{
     target: "es2022",
     platform: "neutral",
     mainFields: ["module", "main"],
-    external: ["node:*"],
+    external: ["node:*", "chdb"],
     plugins: [preserveArrowSideEffectPlugin],
     sourcemap: true,
     metafile: true,
@@ -828,7 +987,7 @@ export async function buildDist(): Promise<{
     format: "esm",
     target: "node22",
     platform: "node",
-    external: ["node:*"],
+    external: ["node:*", "chdb"],
     sourcemap: true,
     logLevel: "warning",
   });

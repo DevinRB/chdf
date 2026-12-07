@@ -305,6 +305,8 @@ test("§3.2: chdf/guide exports are isolated from core chdf", () => {
     "./packs/qf": { types: "./dist/packs/qf.d.ts", import: "./dist/packs/qf.js" },
     "./packs/otel": { types: "./dist/packs/otel.d.ts", import: "./dist/packs/otel.js" },
     "./ts-plugin": { types: "./dist/ts-plugin.d.ts", import: "./dist/ts-plugin.js", require: "./dist/ts-plugin.cjs" },
+    "./chdb": { types: "./dist/chdb.d.ts", import: "./dist/chdb.js" },
+    "./sources": { types: "./dist/sources.d.ts", import: "./dist/sources.js" },
   });
   assert.deepEqual(Object.keys(entry).sort(), ["functionDocs", "guide", "help", "lookupDoc", "searchDocs"]);
   for (const name of ["guide", "functionDocs", "lookupDoc", "searchDocs", "help"]) {

@@ -3,10 +3,11 @@
 
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Auth, Capabilities, Catalog, CatalogInfo, CatalogSnapshot, CompiledQuery, FixedDurationInput, FrameInfo, ParameterOptions, Profile, SealTarget, Transport } from "../spec/contracts.ts";
 import { catalog } from "./catalog.ts";
+import { connectLocal, createChdbTransport } from "./chdb.ts";
 import { buildConnection, connectImpl as connect, connectionSnapshot } from "./connect.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { formatHumanCount } from "./format.ts";
@@ -17,6 +18,7 @@ import { buildDoctorReport, defaultCapabilities } from "./probe.ts";
 import { STATEMENTS, parseOverlay, snapshotOf, typesOf, type Row } from "./pull.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
 import { pruneHashes, seal, type SealableQuery } from "./seal.ts";
+import { fileExpr, openSource, snapshotFromSource, sqliteExpr, type SourceDescriptor } from "./sources.ts";
 import { concatBytes, createDirectTransport } from "./transport.ts";
 
 export interface CliIo {
@@ -29,7 +31,7 @@ const DEFAULT_IO: CliIo = {
   stderr: (t) => process.stderr.write(`${t}\n`),
 };
 
-const BOOLEAN_FLAGS = new Set(["json", "exact"]);
+const BOOLEAN_FLAGS = new Set(["json", "exact", "local"]);
 
 function parseFlags(args: readonly string[]): { readonly positional: string[]; readonly flags: Record<string, string | true> } {
   const positional: string[] = [];
@@ -213,16 +215,53 @@ async function loadQueryModule(entryPath: string): Promise<{
   return { queries, ...(parameterOptions ? { parameterOptions } : {}) };
 }
 
+function chdbPathFromFlags(flags: Record<string, string | true>, url?: string): string {
+  const explicit = strFlag(flags, "path");
+  if (explicit) return explicit;
+  if (url?.startsWith("chdb://")) {
+    const rest = url.slice("chdb://".length);
+    return !rest || rest === "memory" || rest === ":memory:" ? ":memory:" : rest;
+  }
+  return ":memory:";
+}
+
+function isLocalTarget(flags: Record<string, string | true>, url?: string): boolean {
+  return flags["local"] === true || Boolean(url?.startsWith("chdb://"));
+}
+
+function fileSourceFromFlags(flags: Record<string, string | true>): {
+  readonly descriptor: SourceDescriptor;
+  readonly defaultTable: string;
+  readonly label: string;
+} {
+  const rawFile = strFlag(flags, "file");
+  if (!rawFile) fail("E-TYPE", "--file requires a path.");
+  const absPath = resolve(rawFile);
+  const sqliteTable = strFlag(flags, "sqlite-table");
+  const format = strFlag(flags, "format");
+  const compression = strFlag(flags, "compression");
+  const descriptor = sqliteTable
+    ? sqliteExpr(absPath, sqliteTable)
+    : fileExpr(absPath, {
+        ...(format ? { format } : {}),
+        ...(compression ? { compression } : {}),
+      });
+  const base = basename(absPath).replace(/(\.(gz|gzip|zst|zstd|bz2|xz|lz4|br))?(\.[^.]+)?$/i, "");
+  const clean = (sqliteTable ?? base).replace(/[^A-Za-z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "data";
+  const defaultTable = /^[A-Za-z_]/.test(clean) ? clean : `t_${clean}`;
+  return { descriptor, defaultTable, label: sqliteTable ? `${basename(absPath)}:${sqliteTable}` : basename(absPath) };
+}
+
 const USAGE = [
   "Usage: chdf <command> [options]",
   "",
   "Commands:",
-  "  pull     --url <url> [--db <d1,d2>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts>] [--no-stats] [--no-docs]",
+  "  pull     (--url <url> | --local [--path <dir>] | --file <path> [--format <fmt>]) [--db <d1,d2>] [--table <name>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts>] [--no-stats] [--no-docs]",
   "  seal     <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--prune <deployed.json>]",
   "  check    <module> [--snapshot <catalog.json>] [--now <iso>]",
-  "  doctor   --url <url>",
-  "  info     [--snapshot <catalog.json> | --url <url> [--db <d1,d2>]] [--table <db.table>] [--json]",
-  "  describe --url <url> --table <db.table> [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--top <n>] [--exact] [--scan <bounded|full>] [--window <dur>] [--json]",
+  "  doctor   (--url <url> | --local [--path <dir>])",
+  "  info     [--snapshot <catalog.json> | --url <url> | --local | --file <path>] [--db <d1,d2>] [--table <db.table>] [--json]",
+  "  describe (--url <url> | --local | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--top <n>] [--exact] [--scan <bounded|full>] [--window <dur>] [--json]",
   "  guide    [name] [--search <query>]",
   "",
   "Auth flags (or CHDF_USER / CHDF_PASSWORD / CHDF_KEY / CHDF_TOKEN env):",
@@ -257,20 +296,31 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
     if (cmd === "doctor") {
       const url = strFlag(flags, "url") ?? process.env["CHDF_URL"];
-      if (!url) fail("E-TYPE", "chdf doctor requires --url <url> (or CHDF_URL).");
+      const local = isLocalTarget(flags, url);
+      if (!local && !url) fail("E-TYPE", "chdf doctor requires --url <url> (or CHDF_URL) or --local.");
       const auth = authFromFlags(flags);
-      const transport = createDirectTransport({ url, ...(auth ? { auth } : {}) });
-      const { capabilities } = await transport.probe();
-      io.stdout(buildDoctorReport(capabilities).text);
-      return 0;
+      const transport = local
+        ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
+        : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
+      try {
+        const { capabilities } = await transport.probe();
+        io.stdout(buildDoctorReport(capabilities).text);
+        return 0;
+      } finally {
+        if ("close" in transport && typeof transport.close === "function") await transport.close();
+      }
     }
 
     if (cmd === "info") {
       const snapPath = strFlag(flags, "snapshot");
-      const url = strFlag(flags, "url") ?? (!snapPath ? process.env["CHDF_URL"] : undefined);
+      const fileFlag = strFlag(flags, "file");
+      const url = strFlag(flags, "url") ?? (!snapPath && !fileFlag && !flags["local"] ? process.env["CHDF_URL"] : undefined);
+      const local = isLocalTarget(flags, url) || (Boolean(fileFlag) && !url);
       const tableArg = strFlag(flags, "table") ?? positional[0];
       const asJson = flags["json"] === true;
-      if (!snapPath && !url) fail("E-TYPE", "chdf info requires --snapshot <catalog.json> or --url <url> (or CHDF_URL).");
+      if (!snapPath && !url && !local && !fileFlag) {
+        fail("E-TYPE", "chdf info requires --snapshot <catalog.json>, --url <url> (or CHDF_URL), --local, or --file <path>.");
+      }
       if (snapPath) {
         const snap = JSON.parse(readFileSync(resolve(snapPath), "utf8")) as CatalogSnapshot;
         const cat = catalog(snap) as Catalog;
@@ -287,9 +337,16 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const auth = authFromFlags(flags);
       const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
       const databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
-      const conn = await connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
+      const conn = local
+        ? await connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}) })
+        : await connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
       try {
-        if (tableArg) {
+        if (fileFlag) {
+          const { descriptor, label } = fileSourceFromFlags(flags);
+          const frame = await openSource(conn, descriptor);
+          const info = frame.info();
+          io.stdout(asJson ? JSON.stringify(info, jsonReplacer, 2) : formatFrameInfoText(label, info));
+        } else if (tableArg) {
           const { database, table, handle } = resolveTableTarget(conn.db as unknown as Record<string, Record<string, unknown>>, tableArg);
           const info = (handle as { info(): FrameInfo }).info();
           io.stdout(asJson ? JSON.stringify(info, jsonReplacer, 2) : formatFrameInfoText(`${database}.${table}`, info));
@@ -305,10 +362,12 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     }
 
     if (cmd === "describe") {
-      const url = strFlag(flags, "url") ?? process.env["CHDF_URL"];
-      if (!url) fail("E-TYPE", "chdf describe requires --url <url> (or CHDF_URL).");
+      const fileFlag = strFlag(flags, "file");
+      const url = strFlag(flags, "url") ?? (!fileFlag && !flags["local"] ? process.env["CHDF_URL"] : undefined);
+      const local = isLocalTarget(flags, url) || (Boolean(fileFlag) && !url);
+      if (!local && !url && !fileFlag) fail("E-TYPE", "chdf describe requires --url <url> (or CHDF_URL), --local, or --file <path>.");
       const tableArg = strFlag(flags, "table") ?? positional[0];
-      if (!tableArg) fail("E-TYPE", "chdf describe requires --table <db.table> (or positional <db.table>).");
+      if (!fileFlag && !tableArg) fail("E-TYPE", "chdf describe requires --table <db.table> (or positional <db.table>).");
       const asJson = flags["json"] === true;
       const colsFlag = strFlag(flags, "columns");
       const columns = colsFlag ? colsFlag.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
@@ -328,19 +387,22 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const auth = authFromFlags(flags);
       const snapPath = strFlag(flags, "snapshot");
       const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
-      const inferredDb = tableArg.includes(".") ? [tableArg.slice(0, tableArg.indexOf("."))] : undefined;
+      const inferredDb = tableArg?.includes(".") ? [tableArg.slice(0, tableArg.indexOf("."))] : undefined;
       const databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : inferredDb;
       let conn;
       if (snapPath) {
         const snap = JSON.parse(readFileSync(resolve(snapPath), "utf8")) as CatalogSnapshot;
-        const transport = createDirectTransport({ url, ...(auth ? { auth } : {}) });
+        const transport = local
+          ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
+          : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
         const { capabilities } = await transport.probe();
-        conn = buildConnection(snap, capabilities, transport, { endpoint: url, ...(auth ? { auth } : {}) });
+        conn = buildConnection(snap, capabilities, transport, { endpoint: url ?? "chdb://memory", ...(auth ? { auth } : {}) });
+      } else if (local) {
+        conn = await connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}) });
       } else {
-        conn = await connect({ url, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
+        conn = await connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
       }
       try {
-        const { database, table, handle } = resolveTableTarget(conn.db as unknown as Record<string, Record<string, unknown>>, tableArg);
         const descOpts = {
           ...(columns?.length ? { columns } : {}),
           ...(top !== undefined ? { top } : {}),
@@ -348,8 +410,16 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           ...(scanFlag ? { scan: scanFlag as "bounded" | "full" } : {}),
           ...(windowFlag ? { window: windowFlag } : {}),
         };
-        const profile = await (handle as { describe(o?: unknown): Promise<Profile> }).describe(descOpts);
-        io.stdout(asJson ? JSON.stringify(profile, jsonReplacer, 2) : formatProfileText(`${database}.${table}`, profile));
+        if (fileFlag) {
+          const { descriptor, label } = fileSourceFromFlags(flags);
+          const frame = await openSource(conn, descriptor);
+          const profile = await frame.describe(descOpts);
+          io.stdout(asJson ? JSON.stringify(profile, jsonReplacer, 2) : formatProfileText(label, profile));
+        } else {
+          const { database, table, handle } = resolveTableTarget(conn.db as unknown as Record<string, Record<string, unknown>>, tableArg!);
+          const profile = await (handle as { describe(o?: unknown): Promise<Profile> }).describe(descOpts);
+          io.stdout(asJson ? JSON.stringify(profile, jsonReplacer, 2) : formatProfileText(`${database}.${table}`, profile));
+        }
         return 0;
       } finally {
         await conn.disconnect();
@@ -357,8 +427,46 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     }
 
     if (cmd === "pull") {
-      const url = strFlag(flags, "url") ?? process.env["CHDF_URL"];
-      if (!url) fail("E-TYPE", "chdf pull requires --url <url> (or CHDF_URL).");
+      const fileFlag = strFlag(flags, "file");
+      const url = strFlag(flags, "url") ?? (!fileFlag && !flags["local"] ? process.env["CHDF_URL"] : undefined);
+      const local = isLocalTarget(flags, url) || (Boolean(fileFlag) && !url);
+      if (!local && !url && !fileFlag) fail("E-TYPE", "chdf pull requires --url <url> (or CHDF_URL), --local, or --file <path>.");
+
+      if (fileFlag) {
+        const { descriptor, defaultTable } = fileSourceFromFlags(flags);
+        const auth = authFromFlags(flags);
+        const pulledAt = strFlag(flags, "now") ?? new Date().toISOString().replace(/\.\d+Z$/, "Z");
+        const dbName = strFlag(flags, "db") ?? strFlag(flags, "databases") ?? "local";
+        const tableName = strFlag(flags, "table") ?? defaultTable;
+        const conn = local
+          ? await connectLocal({ path: chdbPathFromFlags(flags, url) })
+          : await connect({ url: url!, ...(auth ? { auth } : {}) });
+        try {
+          const snapshot = await snapshotFromSource(conn, descriptor, {
+            database: dbName.split(",")[0]!.trim() || "local",
+            table: tableName,
+            pulledAt,
+          });
+          const outPath = resolve(strFlag(flags, "out") ?? "catalog.json");
+          mkdirSync(dirname(outPath), { recursive: true });
+          writeFileSync(outPath, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
+          const typesPath = strFlag(flags, "types");
+          if (typesPath) {
+            const resolvedTypes = resolve(typesPath);
+            mkdirSync(dirname(resolvedTypes), { recursive: true });
+            writeFileSync(
+              resolvedTypes,
+              typesOf(snapshot, strFlag(flags, "type-name") ?? "Catalog", strFlag(flags, "contracts") ?? "@chdf/chdf", { docs: flags["no-docs"] !== true }),
+              "utf8",
+            );
+          }
+          io.stdout(`Pulled 1 file source (${dbName.split(",")[0]!.trim() || "local"}.${tableName}) -> ${outPath} (version ${snapshot.catalogVersion})`);
+          return 0;
+        } finally {
+          await conn.disconnect();
+        }
+      }
+
       const rawProfile = flags["profile"];
       let profile = false;
       if (rawProfile === true || rawProfile === "true") profile = true;
@@ -380,110 +488,116 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const overlay = overlayPath ? parseOverlay(readFileSync(resolve(overlayPath), "utf8")) : undefined;
 
       const auth = authFromFlags(flags);
-      const transport = createDirectTransport({ url, ...(auth ? { auth } : {}) });
-      const warnings: string[] = [];
-      const isDenied = (err: unknown): boolean =>
-        err instanceof ChdfError && err.code === "E-SERVER" && (err.server?.code === 497 || /ACCESS_DENIED|Not enough privileges/i.test(err.message));
-      let serverVersion: string;
-      let capabilities: Capabilities;
+      const transport = local
+        ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
+        : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
       try {
-        capabilities = (await transport.probe()).capabilities;
-        serverVersion = capabilities.serverVersion;
-      } catch (err) {
-        if (!isDenied(err)) throw err;
-        warnings.push("Warning: could not read server settings (ACCESS_DENIED 497); fell back to SELECT version().");
-        const vRows = await queryTextRows(transport, "SELECT version() AS v");
-        serverVersion = vRows[0]?.["v"] ?? "unknown";
-        const baseCaps = defaultCapabilities({
-          serverVersion,
-          codec: "row_binary",
-          headersReadable: false,
-          framedResponses: false,
-          exceptionTag: false,
-          serverQueryCache: false,
-        });
-        capabilities = Object.freeze({
-          ...baseCaps,
-          overflow: Object.freeze(
-            baseCaps.overflow.map((o) => Object.freeze({ ...o, value: "unknown", limit: null, changeable: false, canTruncate: true })),
-          ),
-        });
-      }
-      const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
-      let databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : [];
-      if (!databases.length) {
-        const cur = await queryTextRows(transport, "SELECT currentDatabase() AS db");
-        databases = [cur[0]?.["db"] ?? "default"];
-      }
-      const dbsParam = [{ name: "databases", type: "Array(String)", value: databases }];
-      const optionalRows = async (sqlText: string, label: string): Promise<readonly Row[] | undefined> => {
+        const warnings: string[] = [];
+        const isDenied = (err: unknown): boolean =>
+          err instanceof ChdfError && err.code === "E-SERVER" && (err.server?.code === 497 || /ACCESS_DENIED|Not enough privileges/i.test(err.message));
+        let serverVersion: string;
+        let capabilities: Capabilities;
         try {
-          return await queryTextRows(transport, sqlText);
+          capabilities = (await transport.probe()).capabilities;
+          serverVersion = capabilities.serverVersion;
         } catch (err) {
           if (!isDenied(err)) throw err;
-          warnings.push(`Warning: could not read ${label} (ACCESS_DENIED 497); omitted from snapshot.`);
-          return undefined;
+          warnings.push("Warning: could not read server settings (ACCESS_DENIED 497); fell back to SELECT version().");
+          const vRows = await queryTextRows(transport, "SELECT version() AS v");
+          serverVersion = vRows[0]?.["v"] ?? "unknown";
+          const baseCaps = defaultCapabilities({
+            serverVersion,
+            codec: "row_binary",
+            headersReadable: false,
+            framedResponses: false,
+            exceptionTag: false,
+            serverQueryCache: false,
+          });
+          capabilities = Object.freeze({
+            ...baseCaps,
+            overflow: Object.freeze(
+              baseCaps.overflow.map((o) => Object.freeze({ ...o, value: "unknown", limit: null, changeable: false, canTruncate: true })),
+            ),
+          });
         }
-      };
-      const [tables, columns, functions, combinators] = await Promise.all([
-        queryTextRows(transport, STATEMENTS.tables, dbsParam),
-        queryTextRows(transport, STATEMENTS.columns, dbsParam),
-        optionalRows(STATEMENTS.functions, "system.functions (fn.*/aggFn.* calls will not compile against this snapshot)"),
-        optionalRows(STATEMENTS.combinators, "system.aggregate_function_combinators"),
-      ]);
-      const withheld = tables.filter((row) => row["engine"] !== "Dictionary" && !row["definition"]).length;
-      if (withheld > 0) {
-        warnings.push(`Note: server withheld CREATE TABLE definitions for ${withheld} table(s); constraints were not read for those tables.`);
-      }
-      const pulledAt = strFlag(flags, "now") ?? new Date().toISOString().replace(/\.\d+Z$/, "Z");
-      let snapshot = snapshotOf({
-        serverVersion,
-        pulledAt,
-        tables,
-        columns,
-        ...(functions ? { functions, ...(combinators ? { combinators } : {}) } : {}),
-        ...(overlay?.annotations ? { annotations: overlay.annotations } : {}),
-        ...(overlay?.semantics ? { semantics: overlay.semantics } : {}),
-        stats: flags["no-stats"] !== true,
-      });
-      if (profile && snapshot.tables.length > 0) {
-        let conn = buildConnection(snapshot, capabilities, transport, {
-          now: () => pulledAt,
-          endpoint: url,
-          ...(auth ? { auth } : {}),
-          ...(profileRows !== undefined ? { budget: { discoveryRows: profileRows } } : {}),
-        });
-        try {
-          for (const tb of snapshot.tables) {
-            try {
-              conn = await conn.observe([{ database: tb.database, table: tb.table }]);
-            } catch (err) {
-              if (!isDenied(err)) throw err;
-              warnings.push(`Warning: could not profile ${tb.database}.${tb.table} (ACCESS_DENIED 497); omitted from observations.`);
-            }
+        const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
+        let databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : [];
+        if (!databases.length) {
+          const cur = await queryTextRows(transport, "SELECT currentDatabase() AS db");
+          databases = [cur[0]?.["db"] ?? "default"];
+        }
+        const dbsParam = [{ name: "databases", type: "Array(String)", value: databases }];
+        const optionalRows = async (sqlText: string, label: string): Promise<readonly Row[] | undefined> => {
+          try {
+            return await queryTextRows(transport, sqlText);
+          } catch (err) {
+            if (!isDenied(err)) throw err;
+            warnings.push(`Warning: could not read ${label} (ACCESS_DENIED 497); omitted from snapshot.`);
+            return undefined;
           }
-          snapshot = connectionSnapshot(conn) ?? snapshot;
-        } finally {
-          await conn.disconnect();
+        };
+        const [tables, columns, functions, combinators] = await Promise.all([
+          queryTextRows(transport, STATEMENTS.tables, dbsParam),
+          queryTextRows(transport, STATEMENTS.columns, dbsParam),
+          optionalRows(STATEMENTS.functions, "system.functions (fn.*/aggFn.* calls will not compile against this snapshot)"),
+          optionalRows(STATEMENTS.combinators, "system.aggregate_function_combinators"),
+        ]);
+        const withheld = tables.filter((row) => row["engine"] !== "Dictionary" && !row["definition"]).length;
+        if (withheld > 0) {
+          warnings.push(`Note: server withheld CREATE TABLE definitions for ${withheld} table(s); constraints were not read for those tables.`);
         }
+        const pulledAt = strFlag(flags, "now") ?? new Date().toISOString().replace(/\.\d+Z$/, "Z");
+        let snapshot = snapshotOf({
+          serverVersion,
+          pulledAt,
+          tables,
+          columns,
+          ...(functions ? { functions, ...(combinators ? { combinators } : {}) } : {}),
+          ...(overlay?.annotations ? { annotations: overlay.annotations } : {}),
+          ...(overlay?.semantics ? { semantics: overlay.semantics } : {}),
+          stats: flags["no-stats"] !== true,
+        });
+        if (profile && snapshot.tables.length > 0) {
+          let conn = buildConnection(snapshot, capabilities, transport, {
+            now: () => pulledAt,
+            endpoint: url ?? "chdb://memory",
+            ...(auth ? { auth } : {}),
+            ...(profileRows !== undefined ? { budget: { discoveryRows: profileRows } } : {}),
+          });
+          try {
+            for (const tb of snapshot.tables) {
+              try {
+                conn = await conn.observe([{ database: tb.database, table: tb.table }]);
+              } catch (err) {
+                if (!isDenied(err)) throw err;
+                warnings.push(`Warning: could not profile ${tb.database}.${tb.table} (ACCESS_DENIED 497); omitted from observations.`);
+              }
+            }
+            snapshot = connectionSnapshot(conn) ?? snapshot;
+          } finally {
+            await conn.disconnect();
+          }
+        }
+        const outPath = resolve(strFlag(flags, "out") ?? "catalog.json");
+        mkdirSync(dirname(outPath), { recursive: true });
+        writeFileSync(outPath, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
+        const typesPath = strFlag(flags, "types");
+        if (typesPath) {
+          const resolvedTypes = resolve(typesPath);
+          mkdirSync(dirname(resolvedTypes), { recursive: true });
+          writeFileSync(
+            resolvedTypes,
+            typesOf(snapshot, strFlag(flags, "type-name") ?? "Catalog", strFlag(flags, "contracts") ?? "@chdf/chdf", { docs: flags["no-docs"] !== true }),
+            "utf8",
+          );
+        }
+        for (const w of warnings) io.stderr(w);
+        const profiledNote = profile ? `, profiled ${snapshot.observations?.length ?? 0} column(s)` : "";
+        io.stdout(`Pulled ${snapshot.tables.length} table(s) and ${snapshot.dictionaries.length} dictionary(ies)${profiledNote} -> ${outPath} (version ${snapshot.catalogVersion})`);
+        return 0;
+      } finally {
+        if ("close" in transport && typeof transport.close === "function") await transport.close();
       }
-      const outPath = resolve(strFlag(flags, "out") ?? "catalog.json");
-      mkdirSync(dirname(outPath), { recursive: true });
-      writeFileSync(outPath, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
-      const typesPath = strFlag(flags, "types");
-      if (typesPath) {
-        const resolvedTypes = resolve(typesPath);
-        mkdirSync(dirname(resolvedTypes), { recursive: true });
-        writeFileSync(
-          resolvedTypes,
-          typesOf(snapshot, strFlag(flags, "type-name") ?? "Catalog", strFlag(flags, "contracts") ?? "@chdf/chdf", { docs: flags["no-docs"] !== true }),
-          "utf8",
-        );
-      }
-      for (const w of warnings) io.stderr(w);
-      const profiledNote = profile ? `, profiled ${snapshot.observations?.length ?? 0} column(s)` : "";
-      io.stdout(`Pulled ${snapshot.tables.length} table(s) and ${snapshot.dictionaries.length} dictionary(ies)${profiledNote} -> ${outPath} (version ${snapshot.catalogVersion})`);
-      return 0;
     }
 
     if (cmd === "seal") {
