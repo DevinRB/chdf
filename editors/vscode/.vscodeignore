@@ -1,7 +1,9 @@
 src/
 build.ts
 *.ts
-!dist/**
+*.map
+dist/*.map
+!dist/*.cjs
 !syntaxes/**
 !node_modules/chdf-ts-plugin/**
 .gitignore

@@ -24,6 +24,14 @@ Zero-config IDE extension for [`@chdf/chdf`](https://github.com/DevinRB/chdf) â€
 | `chdf.formulaDiagnostics` | `true` | Show inline diagnostics & `Cmd+.` Quick Fixes inside ``expr`...` `` / ``where`...` `` |
 | `chdf.codeLens` | `true` | Show `Preview SQL` CodeLens above exported chdf chains |
 
+## Install from GitHub Releases
+
+Download `chdf-vscode-<version>.vsix` from the latest [GitHub Release](https://github.com/DevinRB/chdf/releases) and install it in VS Code, Cursor, or Windsurf:
+
+```bash
+code --install-extension chdf-vscode-<version>.vsix
+```
+
 ## Build & Package Locally
 
 From the repository root:
@@ -31,6 +39,6 @@ From the repository root:
 ```bash
 npm run build
 node editors/vscode/build.ts
-# Optional: package a .vsix for VS Code / Cursor / OpenVSX:
-cd editors/vscode && npx @vscode/vsce package --no-dependencies
+# Package a .vsix for VS Code / Cursor / Windsurf / OpenVSX:
+npm --prefix editors/vscode run package
 ```

@@ -32,6 +32,11 @@ jobs:
         id: version
         run: |
           VERSION=$(node -p "require('./package.json').version")
+          VSCODE_VERSION=$(node -p "require('./editors/vscode/package.json').version")
+          if [[ "${VSCODE_VERSION}" != "${VERSION}" ]]; then
+            echo "editors/vscode/package.json version (${VSCODE_VERSION}) does not match root package.json (${VERSION})." >&2
+            exit 1
+          fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
           if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "v${VERSION}" ]]; then
@@ -48,6 +53,35 @@ jobs:
       - run: npm run gates
       - run: node tools/build.ts --verify
       - run: npm pack --dry-run
+
+      - name: Build & package VS Code extension (.vsix)
+        working-directory: editors/vscode
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          VSIX_NAME="chdf-vscode-${VERSION}.vsix"
+          node build.ts
+          npx --yes @vscode/vsce package --out "${VSIX_NAME}"
+          python3 -c '
+          import sys, zipfile
+          vsix = sys.argv[1]
+          with zipfile.ZipFile(vsix) as zf:
+            names = set(zf.namelist())
+          required = {
+            "extension/package.json",
+            "extension/dist/extension.cjs",
+            "extension/node_modules/chdf-ts-plugin/index.cjs",
+            "extension/node_modules/chdf-ts-plugin/package.json",
+            "extension/syntaxes/chdf-formula.tmLanguage.json",
+            "extension/LICENSE.txt",
+            "extension/NOTICE",
+          }
+          missing = sorted(required - names)
+          maps = sorted(n for n in names if n.endswith(".map"))
+          if missing or maps:
+            print("VSIX check failed:", {"missing": missing, "maps": maps}, file=sys.stderr)
+            sys.exit(1)
+          print(f"Verified {vsix}: {len(names)} files, 0 source maps.")
+          ' "${VSIX_NAME}"
 
       - name: Publish to npm with OIDC provenance
         run: |
@@ -66,14 +100,16 @@ jobs:
             npm publish --provenance --access public
           fi
 
-      - name: Create GitHub Release
+      - name: Create GitHub Release & attach VS Code VSIX
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="${{ steps.version.outputs.version }}"
           TAG="${{ steps.version.outputs.tag }}"
+          VSIX_PATH="editors/vscode/chdf-vscode-${VERSION}.vsix"
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            echo "GitHub Release ${TAG} already exists."
+            echo "GitHub Release ${TAG} already exists; uploading ${VSIX_PATH}."
+            gh release upload "${TAG}" "${VSIX_PATH}" --clobber
           else
             NOTES_FILE=$(mktemp)
             node -e '
@@ -89,6 +125,6 @@ jobs:
             if [[ "${{ steps.version.outputs.prerelease }}" == "true" ]]; then
               ARGS+=(--prerelease)
             fi
-            gh release create "${TAG}" "${ARGS[@]}"
+            gh release create "${TAG}" "${VSIX_PATH}" "${ARGS[@]}"
             rm -f "${NOTES_FILE}"
           fi

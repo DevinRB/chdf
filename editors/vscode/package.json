@@ -36,7 +36,7 @@
   "main": "./dist/extension.cjs",
   "scripts": {
     "build": "node build.ts",
-    "package": "node build.ts && npx @vscode/vsce package --no-dependencies"
+    "package": "node build.ts && npx --yes @vscode/vsce package"
   },
   "contributes": {
     "typescriptServerPlugins": [
