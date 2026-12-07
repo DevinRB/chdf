@@ -9,8 +9,17 @@
 // - Provides Command Palette actions for `chdf pull`, `chdf doctor`, and `chdf guide`.
 
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import type { ExtensionContext, TextDocument, VscodeApi, WebviewPanel } from "./vscode.d.ts";
-import { buildCliCommand, compileChainPreview, findChdfChains, inspectCatalogFile, renderSqlPreviewHtml } from "./core.ts";
+import {
+  buildCliCommand,
+  compileChainPreview,
+  findChdfChains,
+  inspectCatalogFile,
+  renderRowsPreviewHtml,
+  renderSqlPreviewHtml,
+  runChainPreview,
+} from "./core.ts";
 
 const TS_PLUGIN_ID = "chdf-ts-plugin";
 const TS_EXTENSION_ID = "vscode.typescript-language-features";
@@ -96,36 +105,73 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
     watcher.onDidDelete(refreshStatusBar),
   );
 
-  // 3. Live side-by-side SQL Preview Webview + CodeLens.
+  // 3. Live side-by-side SQL & Result-Row Preview Webview + CodeLens.
   let previewPanel: WebviewPanel | undefined;
-  let previewTarget: { readonly filePath: string; readonly symbolName?: string } | undefined;
+  let previewTarget: { readonly filePath: string; readonly symbolName?: string; readonly mode: "sql" | "rows" } | undefined;
 
-  const updatePreview = async (filePath: string, symbolName?: string): Promise<void> => {
-    previewTarget = { filePath, ...(symbolName ? { symbolName } : {}) };
+  const ensurePreviewPanel = (): WebviewPanel => {
     if (!previewPanel) {
       previewPanel = vscode.window.createWebviewPanel(
         "chdfSqlPreview",
-        "chdf SQL Preview",
+        "chdf Preview",
         vscode.ViewColumn.Beside,
-        { enableScripts: false },
+        { enableScripts: true },
       );
+      previewPanel.webview.onDidReceiveMessage?.((msg: unknown) => {
+        if (!previewTarget || !msg || typeof msg !== "object") return;
+        const type = (msg as { readonly type?: unknown }).type;
+        if (type === "previewRows") {
+          void updateRowsPreview(previewTarget.filePath, previewTarget.symbolName);
+        } else if (type === "previewSql") {
+          void updateSqlPreview(previewTarget.filePath, previewTarget.symbolName);
+        }
+      });
       previewPanel.onDidDispose(() => {
         previewPanel = undefined;
       });
     } else {
       previewPanel.reveal(vscode.ViewColumn.Beside, true);
     }
+    return previewPanel;
+  };
+
+  const updateSqlPreview = async (filePath: string, symbolName?: string): Promise<void> => {
+    previewTarget = { filePath, ...(symbolName ? { symbolName } : {}), mode: "sql" };
+    const panel = ensurePreviewPanel();
     const result = await compileChainPreview(filePath, symbolName);
-    if (previewPanel) {
-      previewPanel.title = `${result.symbol} — chdf SQL`;
-      previewPanel.webview.html = renderSqlPreviewHtml(result);
+    if (previewPanel === panel) {
+      const nonce = randomBytes(16).toString("hex");
+      panel.title = `${result.symbol} — chdf SQL`;
+      panel.webview.html = renderSqlPreviewHtml(result, { nonce });
+    }
+  };
+
+  const updateRowsPreview = async (filePath: string, symbolName?: string): Promise<void> => {
+    previewTarget = { filePath, ...(symbolName ? { symbolName } : {}), mode: "rows" };
+    const panel = ensurePreviewPanel();
+    const cfg = vscode.workspace.getConfiguration("chdf");
+    const limit = cfg.get<number>("previewRowsLimit", 20);
+    const url = cfg.get<string>("previewUrl", "").trim();
+    const useLocalChdb = cfg.get<boolean>("previewLocalChdb", true);
+    const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const result = await runChainPreview(filePath, symbolName, {
+      limit,
+      ...(url ? { url } : {}),
+      useLocalChdb,
+      ...(cwd ? { cwd } : {}),
+    });
+    if (previewPanel === panel) {
+      const nonce = randomBytes(16).toString("hex");
+      panel.title = `${result.symbol} — chdf Rows`;
+      panel.webview.html = renderRowsPreviewHtml(result, { nonce });
     }
   };
 
   context.subscriptions.push(
     vscode.workspace.onDidSaveTextDocument((doc: TextDocument) => {
-      if (previewPanel && previewTarget && doc.fileName === previewTarget.filePath) {
-        void updatePreview(previewTarget.filePath, previewTarget.symbolName);
+      // Auto-refresh pure offline SQL previews on save; never auto-execute remote queries (L1).
+      if (previewPanel && previewTarget && previewTarget.mode === "sql" && doc.fileName === previewTarget.filePath) {
+        void updateSqlPreview(previewTarget.filePath, previewTarget.symbolName);
       }
     }),
   );
@@ -142,21 +188,29 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
         provideCodeLenses(document: TextDocument) {
           if (!vscode.workspace.getConfiguration("chdf").get<boolean>("codeLens", true)) return [];
           const chains = findChdfChains(document.getText());
-          return chains.map(
-            (ch) =>
-              new vscode.CodeLens(new vscode.Range(ch.line, ch.character, ch.line, ch.character + ch.name.length), {
-                title: "$(play) Preview SQL",
-                tooltip: `Compile ${ch.name} and preview its ClickHouse SQL side-by-side`,
+          return chains.flatMap((ch) => {
+            const range = new vscode.Range(ch.line, ch.character, ch.line, ch.character + ch.name.length);
+            return [
+              new vscode.CodeLens(range, {
+                title: "$(code) Preview SQL",
+                tooltip: `Compile ${ch.name} offline and preview its ClickHouse SQL side-by-side`,
                 command: "chdf.previewSql",
                 arguments: [document.fileName, ch.name],
               }),
-          );
+              new vscode.CodeLens(range, {
+                title: "$(table) Preview Rows",
+                tooltip: `Execute ${ch.name}.head() and preview result rows side-by-side`,
+                command: "chdf.previewRows",
+                arguments: [document.fileName, ch.name],
+              }),
+            ];
+          });
         },
       },
     ),
   );
 
-  // 4. Commands: Preview SQL, Pull Catalog, Doctor, Guide.
+  // 4. Commands: Preview SQL, Preview Rows, Pull Catalog, Doctor, Guide.
   const outputChannel = vscode.window.createOutputChannel("chdf");
   context.subscriptions.push(outputChannel);
 
@@ -167,7 +221,18 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
         vscode.window.showWarningMessage("Open a TypeScript or JavaScript file containing an exported chdf query.");
         return;
       }
-      await updatePreview(filePath, typeof symbolArg === "string" ? symbolArg : undefined);
+      await updateSqlPreview(filePath, typeof symbolArg === "string" ? symbolArg : undefined);
+    }),
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("chdf.previewRows", async (fileArg?: unknown, symbolArg?: unknown) => {
+      const filePath = typeof fileArg === "string" ? fileArg : vscode.window.activeTextEditor?.document.fileName;
+      if (!filePath) {
+        vscode.window.showWarningMessage("Open a TypeScript or JavaScript file containing an exported chdf query, LocalFrame, or Table.");
+        return;
+      }
+      await updateRowsPreview(filePath, typeof symbolArg === "string" ? symbolArg : undefined);
     }),
   );
 

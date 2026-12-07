@@ -62,6 +62,7 @@ export interface Terminal extends Disposable {
 
 export interface Webview {
   html: string;
+  onDidReceiveMessage?(listener: (message: unknown) => unknown): Disposable;
 }
 
 export interface WebviewPanel extends Disposable {

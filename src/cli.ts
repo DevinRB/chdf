@@ -5,15 +5,17 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Auth, Capabilities, Catalog, CatalogInfo, CatalogSnapshot, CompiledQuery, FixedDurationInput, FrameInfo, ParameterOptions, Profile, SealTarget, Transport } from "../spec/contracts.ts";
+import type { Auth, Capabilities, Catalog, CatalogInfo, CatalogSnapshot, CompiledQuery, FixedDurationInput, FrameInfo, ParameterOptions, Profile, SealTarget, Table, Transport } from "../spec/contracts.ts";
 import { catalog } from "./catalog.ts";
 import { connectLocal, createChdbTransport } from "./chdb.ts";
 import { buildConnection, connectImpl as connect, connectionSnapshot } from "./connect.ts";
 import { ChdfError, fail } from "./errors.ts";
-import { formatHumanCount } from "./format.ts";
+import { formatHumanCount, formatTablePreview } from "./format.ts";
 import { Fr } from "./frame.ts";
 import { guide, help, searchDocs } from "./guide.ts";
 import { said } from "./info.ts";
+import { toCsv, toJson, toNdjson } from "./io.ts";
+import { toLocal } from "./local.ts";
 import { buildDoctorReport, defaultCapabilities } from "./probe.ts";
 import { STATEMENTS, parseOverlay, snapshotOf, typesOf, type Row } from "./pull.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
@@ -31,29 +33,44 @@ const DEFAULT_IO: CliIo = {
   stderr: (t) => process.stderr.write(`${t}\n`),
 };
 
-const BOOLEAN_FLAGS = new Set(["json", "exact", "local"]);
+const BOOLEAN_FLAGS = new Set(["json", "csv", "ndjson", "exact", "local"]);
 
-function parseFlags(args: readonly string[]): { readonly positional: string[]; readonly flags: Record<string, string | true> } {
+function parseFlags(args: readonly string[]): {
+  readonly positional: string[];
+  readonly flags: Record<string, string | true>;
+  readonly params: string[];
+} {
   const positional: string[] = [];
   const flags: Record<string, string | true> = {};
+  const params: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === "--") { positional.push(...args.slice(i + 1)); break; }
     if (a.startsWith("--")) {
       const eq = a.indexOf("=");
       if (eq >= 0) {
-        flags[a.slice(2, eq)] = a.slice(eq + 1);
+        const key = a.slice(2, eq);
+        const val = a.slice(eq + 1);
+        if (key === "param") params.push(val);
+        else flags[key] = val;
       } else {
         const key = a.slice(2);
         const next = args[i + 1];
-        if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith("--")) { flags[key] = next; i++; }
-        else flags[key] = true;
+        if (key === "param" && next !== undefined) {
+          params.push(next);
+          i++;
+        } else if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith("--")) {
+          flags[key] = next;
+          i++;
+        } else {
+          flags[key] = true;
+        }
       }
     } else {
       positional.push(a);
     }
   }
-  return { positional, flags };
+  return { positional, flags, params };
 }
 
 const strFlag = (flags: Record<string, string | true>, name: string): string | undefined => {
@@ -62,6 +79,62 @@ const strFlag = (flags: Record<string, string | true>, name: string): string | u
 };
 
 const jsonReplacer = (_key: string, value: unknown): unknown => (typeof value === "bigint" ? value.toString() : value);
+
+function parseNonNegIntFlag(flags: Record<string, string | true>, name: string, fallback: number, cmdName: string): number {
+  if (flags[name] === undefined) return fallback;
+  const raw = strFlag(flags, name);
+  const parsed = raw && /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(parsed) || parsed < 0) fail("E-TYPE", `chdf ${cmdName} --${name} must be a non-negative integer.`);
+  return parsed;
+}
+
+function parseParamEntries(entries: readonly string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const entry of entries) {
+    const eq = entry.indexOf("=");
+    if (eq <= 0) fail("E-TYPE", `Invalid --param ${JSON.stringify(entry)}; expected name=value.`);
+    const key = entry.slice(0, eq).trim();
+    const raw = entry.slice(eq + 1);
+    if (!key) fail("E-TYPE", `Invalid --param ${JSON.stringify(entry)}; parameter name cannot be empty.`);
+    if (raw === "true") out[key] = true;
+    else if (raw === "false") out[key] = false;
+    else if (raw === "null") out[key] = null;
+    else if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(raw)) out[key] = Number(raw);
+    else if ((raw.startsWith("[") && raw.endsWith("]")) || (raw.startsWith('"') && raw.endsWith('"'))) {
+      try { out[key] = JSON.parse(raw); } catch { out[key] = raw; }
+    } else {
+      out[key] = raw;
+    }
+  }
+  return out;
+}
+
+function formatTableOutput(table: Table, flags: Record<string, string | true>, maxColWidth: number): string {
+  if (flags["json"] === true) return toJson(table, { pretty: true });
+  if (flags["csv"] === true) return toCsv(table);
+  if (flags["ndjson"] === true) return toNdjson(table);
+  return formatTablePreview(table as never, { maxRows: table.numRows, maxColWidth });
+}
+
+function isTableLike(v: unknown): v is Table {
+  return (
+    v !== null &&
+    typeof v === "object" &&
+    typeof (v as Table).col === "function" &&
+    Array.isArray((v as Table).columns) &&
+    typeof (v as Table).numRows === "number"
+  );
+}
+
+function isLocalFrameLike(v: unknown): v is { head(n?: number): Table; collect(): Table } {
+  return (
+    v !== null &&
+    typeof v === "object" &&
+    !(v instanceof Fr) &&
+    typeof (v as { head?: unknown }).head === "function" &&
+    typeof (v as { collect?: unknown }).collect === "function"
+  );
+}
 
 function formatAlignedTable(headers: readonly string[], rows: readonly (readonly string[])[]): string {
   const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? "").length)));
@@ -262,6 +335,8 @@ const USAGE = [
   "  doctor   (--url <url> | --local [--path <dir>])",
   "  info     [--snapshot <catalog.json> | --url <url> | --local | --file <path>] [--db <d1,d2>] [--table <db.table>] [--json]",
   "  describe (--url <url> | --local | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--top <n>] [--exact] [--scan <bounded|full>] [--window <dur>] [--json]",
+  "  head     (--url <url> | --local | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
+  "  run      <module> [export] [--export <name>] [--url <url> | --local] [--snapshot <catalog.json>] [--param <k=v> ...] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
   "  guide    [name] [--search <query>]",
   "",
   "Auth flags (or CHDF_USER / CHDF_PASSWORD / CHDF_KEY / CHDF_TOKEN env):",
@@ -276,7 +351,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     return 0;
   }
 
-  const { positional, flags } = parseFlags(rest);
+  const { positional, flags, params } = parseFlags(rest);
   try {
     if (cmd === "guide") {
       const searchQ = strFlag(flags, "search");
@@ -663,6 +738,191 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
       io.stdout(`Checked ${ok + failed} query(ies): ${ok} ok, ${failed} failed.`);
       return failed ? 1 : 0;
+    }
+
+    if (cmd === "head") {
+      const fileFlag = strFlag(flags, "file");
+      const url = strFlag(flags, "url") ?? (!fileFlag && !flags["local"] ? process.env["CHDF_URL"] : undefined);
+      const local = isLocalTarget(flags, url) || (Boolean(fileFlag) && !url);
+      if (!local && !url && !fileFlag) {
+        fail("E-TYPE", "chdf head requires --url <url> (or CHDF_URL), --local, or --file <path>.");
+      }
+      const tableArg = strFlag(flags, "table") ?? positional[0];
+      if (!fileFlag && !tableArg) {
+        fail("E-TYPE", "chdf head requires --table <db.table> (or positional <db.table>), or --file <path>.");
+      }
+      const limit = parseNonNegIntFlag(flags, "limit", 20, "head");
+      const maxColWidth = Math.max(4, parseNonNegIntFlag(flags, "max-width", 48, "head"));
+      const colsFlag = strFlag(flags, "columns");
+      const columns = colsFlag ? colsFlag.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+      const auth = authFromFlags(flags);
+      const snapPath = strFlag(flags, "snapshot");
+      const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
+      const inferredDb = tableArg?.includes(".") ? [tableArg.slice(0, tableArg.indexOf("."))] : undefined;
+      const databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : inferredDb;
+      let conn;
+      if (snapPath) {
+        const snap = JSON.parse(readFileSync(resolve(snapPath), "utf8")) as CatalogSnapshot;
+        const transport = local
+          ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
+          : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
+        const { capabilities } = await transport.probe();
+        conn = buildConnection(snap, capabilities, transport, { endpoint: url ?? "chdb://memory", ...(auth ? { auth } : {}) });
+      } else if (local) {
+        conn = await connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}) });
+      } else {
+        conn = await connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
+      }
+      try {
+        let frame: { select(...names: string[]): unknown; head(n?: number): Promise<Table> };
+        if (fileFlag) {
+          const { descriptor } = fileSourceFromFlags(flags);
+          frame = (await openSource(conn, descriptor)) as unknown as typeof frame;
+        } else {
+          const { handle } = resolveTableTarget(conn.db as unknown as Record<string, Record<string, unknown>>, tableArg!);
+          frame = handle as typeof frame;
+        }
+        if (columns?.length) frame = frame.select(...columns) as typeof frame;
+        const table = await frame.head(limit);
+        io.stdout(formatTableOutput(table, flags, maxColWidth));
+        return 0;
+      } finally {
+        await conn.disconnect();
+      }
+    }
+
+    if (cmd === "run") {
+      const entryPath = positional[0];
+      if (!entryPath) fail("E-TYPE", "chdf run requires a module path: chdf run <module> [exportName].");
+      const wantedName = strFlag(flags, "export") ?? positional[1];
+      const limit = parseNonNegIntFlag(flags, "limit", 20, "run");
+      const maxColWidth = Math.max(4, parseNonNegIntFlag(flags, "max-width", 48, "run"));
+      const boundParams = params.length ? parseParamEntries(params) : undefined;
+      const mod = (await import(pathToFileURL(resolve(entryPath)).href)) as Record<string, unknown>;
+
+      let target: unknown;
+      let chosenName = wantedName;
+      if (wantedName) {
+        if (!Object.hasOwn(mod, wantedName)) {
+          const available = Object.keys(mod).filter((k) => k !== "parameterOptions").join(", ");
+          fail("E-NAME", `Export ${JSON.stringify(wantedName)} was not found in ${entryPath}.`, available ? { suggestion: `Available exports: ${available}` } : {});
+        }
+        target = mod[wantedName];
+      } else {
+        const isRunnable = (v: unknown): boolean =>
+          isTableLike(v) || isLocalFrameLike(v) || v instanceof Fr || typeof v === "function";
+        for (const [k, v] of Object.entries(mod)) {
+          if (k === "parameterOptions" || k === "default") continue;
+          if (isRunnable(v)) {
+            chosenName = k;
+            target = v;
+            break;
+          }
+        }
+        if (target === undefined && Object.hasOwn(mod, "default") && isRunnable(mod["default"])) {
+          chosenName = "default";
+          target = mod["default"];
+        }
+        if (target === undefined) {
+          fail("E-TYPE", `Module ${entryPath} exported no Frame, LocalFrame, or Table to run.`);
+        }
+      }
+
+      if (isTableLike(target)) {
+        const table = target.numRows > limit ? toLocal(target).head(limit) : target;
+        io.stdout(formatTableOutput(table, flags, maxColWidth));
+        return 0;
+      }
+
+      if (isLocalFrameLike(target)) {
+        const table = target.head(limit);
+        io.stdout(formatTableOutput(table, flags, maxColWidth));
+        return 0;
+      }
+
+      const explicitUrl = strFlag(flags, "url");
+      const envUrl = !flags["local"] ? process.env["CHDF_URL"] : undefined;
+      const url = explicitUrl ?? envUrl;
+      const explicitLocal = isLocalTarget(flags, explicitUrl);
+      const snapPath = strFlag(flags, "snapshot");
+      const auth = authFromFlags(flags);
+      const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
+      const databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+
+      const openConn = async () => {
+        const useLocal = explicitLocal || isLocalTarget(flags, url);
+        if (!useLocal && !url) {
+          fail("E-OFFLINE", `Export ${JSON.stringify(chosenName ?? "query")} is offline and needs a ClickHouse connection.`, {
+            suggestion: "Pass --url <url> (or set CHDF_URL) or --local to execute against embedded chdb.",
+          });
+        }
+        if (snapPath) {
+          const snap = JSON.parse(readFileSync(resolve(snapPath), "utf8")) as CatalogSnapshot;
+          const transport = useLocal
+            ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
+            : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
+          const { capabilities } = await transport.probe();
+          return buildConnection(snap, capabilities, transport, { endpoint: url ?? "chdb://memory", ...(auth ? { auth } : {}) });
+        }
+        return useLocal
+          ? connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}) })
+          : connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
+      };
+
+      let conn: Awaited<ReturnType<typeof openConn>> | undefined;
+      try {
+        let frameObj: unknown = target;
+        if (typeof frameObj === "function") {
+          if (snapPath && !explicitUrl && !explicitLocal) {
+            const snap = JSON.parse(readFileSync(resolve(snapPath), "utf8")) as CatalogSnapshot;
+            frameObj = (frameObj as (c: Catalog) => unknown)(catalog(snap) as Catalog);
+          } else {
+            conn = await openConn();
+            frameObj = (frameObj as (c: unknown) => unknown)(conn);
+          }
+        }
+        if (!(frameObj instanceof Fr)) {
+          if (isTableLike(frameObj)) {
+            const table = frameObj.numRows > limit ? toLocal(frameObj).head(limit) : frameObj;
+            io.stdout(formatTableOutput(table, flags, maxColWidth));
+            return 0;
+          }
+          if (isLocalFrameLike(frameObj)) {
+            io.stdout(formatTableOutput(frameObj.head(limit), flags, maxColWidth));
+            return 0;
+          }
+          fail("E-TYPE", `Export ${JSON.stringify(chosenName ?? "query")} did not produce a Frame, LocalFrame, or Table.`);
+        }
+
+        let runnable: { bind(v: Record<string, unknown>): unknown; head(n?: number): Promise<Table> } = frameObj as unknown as {
+          bind(v: Record<string, unknown>): unknown;
+          head(n?: number): Promise<Table>;
+        };
+        if (boundParams) runnable = runnable.bind(boundParams) as typeof runnable;
+
+        let table: Table;
+        if (conn || explicitUrl || explicitLocal) {
+          if (!conn) conn = await openConn();
+          const attached = conn.attach(runnable as never) as unknown as typeof runnable;
+          table = await attached.head(limit);
+        } else {
+          try {
+            table = await runnable.head(limit);
+          } catch (err) {
+            if (err instanceof ChdfError && (err.code === "E-OFFLINE" || err.code === "E-DETACHED")) {
+              conn = await openConn();
+              const attached = conn.attach(runnable as never) as unknown as typeof runnable;
+              table = await attached.head(limit);
+            } else {
+              throw err;
+            }
+          }
+        }
+        io.stdout(formatTableOutput(table, flags, maxColWidth));
+        return 0;
+      } finally {
+        if (conn) await conn.disconnect();
+      }
     }
 
     io.stderr(`Unknown command ${JSON.stringify(cmd)}.\n${USAGE}`);

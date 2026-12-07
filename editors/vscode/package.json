@@ -70,6 +70,11 @@
         "category": "chdf"
       },
       {
+        "command": "chdf.previewRows",
+        "title": "Preview Result Rows",
+        "category": "chdf"
+      },
+      {
         "command": "chdf.pullCatalog",
         "title": "Pull Catalog Snapshot (chdf pull)",
         "category": "chdf"
@@ -111,7 +116,24 @@
         "chdf.codeLens": {
           "type": "boolean",
           "default": true,
-          "description": "Show a `Preview SQL` CodeLens above exported chdf query chains."
+          "description": "Show `Preview SQL` and `Preview Rows` CodeLenses above exported chdf query chains."
+        },
+        "chdf.previewUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional ClickHouse HTTP URL used by `chdf: Preview Result Rows` for detached frames (falls back to `CHDF_URL` env or embedded `chdb`)."
+        },
+        "chdf.previewRowsLimit": {
+          "type": "number",
+          "default": 20,
+          "minimum": 1,
+          "maximum": 500,
+          "description": "Maximum number of rows fetched and rendered by `chdf: Preview Result Rows`."
+        },
+        "chdf.previewLocalChdb": {
+          "type": "boolean",
+          "default": true,
+          "description": "When no `chdf.previewUrl` or `CHDF_URL` is configured, allow `chdf: Preview Result Rows` to execute detached frames against embedded local `chdb` if installed."
         }
       }
     }

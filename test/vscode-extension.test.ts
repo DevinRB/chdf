@@ -16,7 +16,9 @@ import {
   findChdfChains,
   formatPreviewSql,
   inspectCatalogFile,
+  renderRowsPreviewHtml,
   renderSqlPreviewHtml,
+  runChainPreview,
 } from "../editors/vscode/src/core.ts";
 import type { Disposable, ExtensionContext, VscodeApi } from "../editors/vscode/src/vscode.d.ts";
 
@@ -44,9 +46,18 @@ test("decision 0119 (#368) [fixture]: VS Code extension manifest and TextMate fo
   assert.equal(pkg.contributes.typescriptServerPlugins[0]?.enableForWorkspaceTypeScriptVersions, true);
   assert.deepEqual(
     pkg.contributes.commands.map((c) => c.command).sort(),
-    ["chdf.doctor", "chdf.guide", "chdf.previewSql", "chdf.pullCatalog"],
+    ["chdf.doctor", "chdf.guide", "chdf.previewRows", "chdf.previewSql", "chdf.pullCatalog"],
   );
-  for (const key of ["chdf.catalog", "chdf.inlayHints", "chdf.hoverSimplification", "chdf.formulaDiagnostics", "chdf.codeLens"]) {
+  for (const key of [
+    "chdf.catalog",
+    "chdf.inlayHints",
+    "chdf.hoverSimplification",
+    "chdf.formulaDiagnostics",
+    "chdf.codeLens",
+    "chdf.previewUrl",
+    "chdf.previewRowsLimit",
+    "chdf.previewLocalChdb",
+  ]) {
     assert.ok(key in pkg.contributes.configuration.properties, `expected setting ${key}`);
   }
 
@@ -86,17 +97,20 @@ test("decision 0119 (#368) [fixture]: VS Code extension core helpers inspect cat
   assert.match(summary.tooltip, /ClickHouse:/);
   assert.equal(inspectCatalogFile(ROOT, "nonexistent_catalog.json"), null);
 
-  // 2. findChdfChains detects exported chdf chains and ignores plain non-chdf exports
+  // 2. findChdfChains detects exported chdf chains (Frame, LocalFrame, Table I/O) and ignores plain exports
   const sampleSrc = [
-    'import { count, t, tableRef } from "@chdf/chdf";',
+    'import { count, t, tableRef, toLocal } from "@chdf/chdf";',
+    'import { fromCsv } from "@chdf/chdf/io";',
     "export const VERSION = 1;",
     'export const trades = tableRef("market", "trades", { symbol: t.String, price: t.Float64 });',
     'export const topSymbols = trades.groupBy("symbol").agg((r) => ({ n: count(), avg: r.price.mean() }));',
+    'export const localCsv = fromCsv("a,b\\n1,2");',
+    'export const filtered = toLocal(localCsv).filter((r) => r.a.gt(0));',
   ].join("\n");
   const chains = findChdfChains(sampleSrc);
   assert.deepEqual(
     chains.map((c) => c.name),
-    ["trades", "topSymbols"],
+    ["trades", "topSymbols", "localCsv", "filtered"],
   );
 
   // 3. buildCliCommand formats --url, --local, and --file cleanly
@@ -107,17 +121,21 @@ test("decision 0119 (#368) [fixture]: VS Code extension core helpers inspect cat
   assert.equal(buildCliCommand("pull", { file: "./trades.parquet", out: "catalog.json" }), "npx chdf pull --file ./trades.parquet --out catalog.json");
   assert.equal(buildCliCommand("doctor", { local: true }), "npx chdf doctor --local");
 
-  // 4. compileChainPreview evaluates a real temporary chdf module in an isolated Node subprocess
+  // 4. compileChainPreview and runChainPreview evaluate real temporary chdf modules in an isolated subprocess
   const tmpDir = mkdtempSync(join(tmpdir(), "chdf-vscode-test-"));
   try {
     const queryFile = join(tmpDir, "queries.ts");
     const indexPath = resolve(ROOT, "src/index.ts").replace(/\\/g, "/");
+    const ioPath = resolve(ROOT, "src/io.ts").replace(/\\/g, "/");
     writeFileSync(
       queryFile,
       [
-        `import { count, t, tableRef } from ${JSON.stringify(indexPath)};`,
+        `import { count, desc, t, tableRef, toLocal } from ${JSON.stringify(indexPath)};`,
+        `import { fromCsv } from ${JSON.stringify(ioPath)};`,
         'const trades = tableRef("market", "trades", { symbol: t.String, price: t.Float64 });',
         'export const bySymbol = trades.filter((r) => r.price.gt(10)).groupBy("symbol").agg((r) => ({ n: count(), avg: r.price.mean() }));',
+        'export const rawTbl = fromCsv("symbol,price\\nAAPL,185.5\\nMSFT,420.25\\nNVDA,\\n");',
+        'export const topLocal = toLocal(rawTbl).sortBy(desc("price"));',
       ].join("\n"),
       "utf8",
     );
@@ -130,11 +148,40 @@ test("decision 0119 (#368) [fixture]: VS Code extension core helpers inspect cat
 
     const formatted = formatPreviewSql(preview.sql!);
     assert.ok(formatted.includes("\nFROM "));
-    const html = renderSqlPreviewHtml(preview);
-    assert.ok(html.includes("bySymbol") && html.includes("SELECT ") && html.includes("Bound Parameters"));
+    const html = renderSqlPreviewHtml(preview, { nonce: "testnonce" });
+    assert.ok(html.includes("bySymbol") && html.includes("SELECT ") && html.includes("Bound Parameters") && html.includes('data-action="previewRows"'));
 
     const errHtml = renderSqlPreviewHtml({ ok: false, symbol: "bad", fileName: queryFile, error: "E-NAME: <oops>", suggestion: "Check column" });
     assert.ok(errHtml.includes("&lt;oops&gt;") && errHtml.includes("Check column"));
+
+    // 5. runChainPreview on LocalFrame (in-memory, zero network)
+    const localRows = await runChainPreview(queryFile, "topLocal", { limit: 10 });
+    assert.equal(localRows.ok, true, `expected localRows ok, got error: ${localRows.error}`);
+    assert.equal(localRows.mode, "local");
+    assert.equal(localRows.columns?.length, 2);
+    assert.equal(localRows.columns?.[1]?.rightAligned, true);
+    assert.equal(localRows.rows?.length, 3);
+    assert.equal(localRows.rows?.[0]?.[0], "MSFT");
+    assert.equal(localRows.rows?.[2]?.[1], null);
+
+    const rowsHtml = renderRowsPreviewHtml(localRows, { nonce: "n2" });
+    assert.ok(rowsHtml.includes("topLocal") && rowsHtml.includes("MSFT") && rowsHtml.includes('<span class="null">NULL</span>') && rowsHtml.includes("col-type"));
+
+    // 6. runChainPreview on Table with truncation sets complete=false and renders warning banner
+    const slicedTbl = await runChainPreview(queryFile, "rawTbl", { limit: 2 });
+    assert.equal(slicedTbl.ok, true);
+    assert.equal(slicedTbl.mode, "table");
+    assert.equal(slicedTbl.numRows, 2);
+    assert.equal(slicedTbl.totalRows, 3);
+    assert.equal(slicedTbl.complete, false);
+    assert.ok(renderRowsPreviewHtml(slicedTbl).includes("WARNING: INCOMPLETE RESULT"));
+
+    // 7. runChainPreview on detached Frame with useLocalChdb=false preserves compiled SQL alongside guidance
+    const det = await runChainPreview(queryFile, "bySymbol", { limit: 5, useLocalChdb: false });
+    assert.equal(det.ok, false);
+    assert.match(det.sql ?? "", /SELECT .*FROM `market`\.`trades`/);
+    assert.match(det.error ?? "", /offline/i);
+    assert.ok(renderRowsPreviewHtml(det).includes("Compiled SQL"));
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -264,7 +311,7 @@ test("decision 0119 (#368) [fixture]: editors/vscode builds extension.cjs + bund
   extMod.activate(ctx, stubVscode);
   await Promise.resolve();
 
-  assert.deepEqual([...registeredCommands].sort(), ["chdf.doctor", "chdf.guide", "chdf.previewSql", "chdf.pullCatalog"]);
+  assert.deepEqual([...registeredCommands].sort(), ["chdf.doctor", "chdf.guide", "chdf.previewRows", "chdf.previewSql", "chdf.pullCatalog"]);
   assert.equal(configuredPlugins.length, 1);
   assert.equal(configuredPlugins[0]!.id, "chdf-ts-plugin");
   assert.deepEqual(configuredPlugins[0]!.config, {
@@ -278,6 +325,10 @@ test("decision 0119 (#368) [fixture]: editors/vscode builds extension.cjs + bund
   const lenses = lensProvider.provideCodeLenses({
     fileName: "q.ts",
     getText: () => 'export const q = tableRef("db", "t", { id: t.Int32 }).filter((r) => r.id.gt(0));',
-  });
-  assert.equal(lenses.length, 1);
+  }) as readonly { readonly command?: { readonly command: string } }[];
+  assert.equal(lenses.length, 2);
+  assert.deepEqual(
+    lenses.map((l) => l.command?.command),
+    ["chdf.previewSql", "chdf.previewRows"],
+  );
 });

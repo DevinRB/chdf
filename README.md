@@ -127,7 +127,7 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
 
 ## Entry points and CLI
 
-All 323 / 323 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0121](decisions/0121-client-table-io.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
+All 324 / 324 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0122](decisions/0122-table-and-result-preview.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
 
 | Entry point | Purpose | Gzipped |
 | :-- | :-- | --: |
@@ -143,7 +143,7 @@ All 323 / 323 contract members are built with zero runtime dependencies across t
 | `@chdf/chdf/sources` | L8-safe, schema-discovering local file & federated DB source builders (`file`, `url`, `s3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `snapshotFromSource`) | optional subpath |
 | `@chdf/chdf/io` | Pure client-side & browser Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`) for `toLocal()` & lossless export | optional subpath |
 
-Enable IDE IntelliSense inside ``expr`...` `` / ``where`...` ``, schema-card hovers, `Cmd+.` Quick Fixes, and optional schema-diff inlay hints via the zero-config VS Code / Cursor companion extension in [`editors/vscode/`](editors/vscode/) (bundles `@chdf/chdf/ts-plugin`, TextMate formula syntax highlighting, live SQL Preview CodeLens, and a `catalog.json` status bar — no `tsconfig.json` edits needed), or configure `tsconfig.json` directly for JetBrains / Neovim / Zed / Workspace-TS VS Code:
+Enable IDE IntelliSense inside ``expr`...` `` / ``where`...` ``, schema-card hovers, `Cmd+.` Quick Fixes, and optional schema-diff inlay hints via the zero-config VS Code / Cursor companion extension in [`editors/vscode/`](editors/vscode/) (bundles `@chdf/chdf/ts-plugin`, TextMate formula syntax highlighting, side-by-side **Preview SQL** & **Preview Rows** CodeLens + webview, and a `catalog.json` status bar — no `tsconfig.json` edits needed), or configure `tsconfig.json` directly for JetBrains / Neovim / Zed / Workspace-TS VS Code:
 
 ```json
 {
@@ -170,6 +170,8 @@ CLI commands (`src/cli.ts`, shipped as `chdf`, or run via `npx @chdf/chdf <comma
 | `chdf pull (--url <url> \| --local \| --file <path>)` | Pull a catalog snapshot (`catalog.json`) and JSDoc `.d.ts` declarations (`--types catalog.d.ts`) from ClickHouse, embedded `chdb`, or a local file, with optional `--overlay` and `--profile` |
 | `chdf info [--snapshot <file> \| --url <url> \| --local \| --file <path>]` | Inspect databases, tables, columns, roles, and domains from a snapshot, live server, local `chdb`, or local file (`--table`, `--json`) |
 | `chdf describe (--url <url> \| --local \| --file <path>) [--table <db.table>]` | Run bounded column profiling (nulls, distinct counts, min/max, top values) with `--columns`, `--top`, `--window`, `--scan`, and `--json` |
+| `chdf head (--url <url> \| --local \| --file <path>) [--table <db.table>]` | Pretty-print sample rows (`--limit`, `--columns`, `--max-width`, `--json`, `--csv`, `--ndjson`) from a ClickHouse table, local `chdb`, or local file |
+| `chdf run <module> [export]` | Execute an exported `Frame`, `LocalFrame`, or `Table` from a `.ts`/`.js` module and pretty-print results (`--url`, `--local`, `--param k=v`, `--limit`, `--json`, `--csv`, `--ndjson`) |
 | `chdf check <module>` | Compile every exported query offline against an optional `--snapshot`, printing plan hashes, unbound parameters, and advisories |
 | `chdf seal <module> --target <target>` | Freeze queries into `manifest.json` and server artifacts (`handlers.xml`, `endpoints.json`, `views.sql`, or `direct.sql`), with optional `--prune` |
 | `chdf doctor (--url <url> \| --local)` | Probe a ClickHouse server (or embedded `chdb`) and print its version, settings, and capability report |

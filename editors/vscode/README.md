@@ -11,7 +11,9 @@ Zero-config IDE extension for [`@chdf/chdf`](https://github.com/DevinRB/chdf) â€
   - Curated + live-reloading `catalog.json` **`fn.*` / `aggFn.*` IntelliSense**.
   - Opt-in **schema-diff inlay hints** (`chdf.inlayHints: true`) on `.assign()`, `.agg()`, and `.select()`.
 - **TextMate injection grammar for ``expr`...` `` / ``where`...` ``**: Instant syntax highlighting for columns, `str.*`/`dt.*`/`arr.*`/`bytes.*` built-ins, reductions, operators, literals, and `${...}` interpolations â€” works under both TS 5/6 and TypeScript 7 (`tsgo`).
-- **Live SQL Preview & CodeLens**: Click **Preview SQL** above any exported chdf query chain (or run `chdf: Preview Compiled SQL`) to open a side-by-side webview showing formatted ClickHouse SQL, bound parameters, plan hash, and advisories â€” automatically updated on save.
+- **Live SQL & Result-Row Preview + CodeLens**:
+  - Click **Preview SQL** above any exported chdf query chain (or run `chdf: Preview Compiled SQL`) for a pure offline side-by-side webview showing formatted ClickHouse SQL, bound parameters, plan hash, and advisories (auto-updated on save).
+  - Click **Preview Rows** (or run `chdf: Preview Result Rows`) to execute `.head(N)` on an exported `Table`, `LocalFrame`, attached `Frame`, or detached `Frame` (via `chdf.previewUrl` / `CHDF_URL` or embedded `chdb`) and inspect a sticky-header HTML table with ClickHouse types, right-aligned numerics, completeness warnings, scan telemetry, and collapsible SQL details.
 - **Catalog Status Bar & CLI Commands**: Displays the detected `catalog.json` table count and pull date in the status bar (auto-updated when `catalog.json` changes), with Command Palette actions for `chdf: Pull Catalog Snapshot`, `chdf: Check ClickHouse Server`, and `chdf: Open DSL Guide / Function Help`.
 
 ## Settings
@@ -22,7 +24,10 @@ Zero-config IDE extension for [`@chdf/chdf`](https://github.com/DevinRB/chdf) â€
 | `chdf.inlayHints` | `false` | Show inline schema-diff hints (`â†’ +col: Type`) on `.assign()`, `.agg()`, `.select()` |
 | `chdf.hoverSimplification` | `true` | Collapse verbose `Frame`/`Expr` hover types into compact schema cards |
 | `chdf.formulaDiagnostics` | `true` | Show inline diagnostics & `Cmd+.` Quick Fixes inside ``expr`...` `` / ``where`...` `` |
-| `chdf.codeLens` | `true` | Show `Preview SQL` CodeLens above exported chdf chains |
+| `chdf.codeLens` | `true` | Show `Preview SQL` and `Preview Rows` CodeLenses above exported chdf chains |
+| `chdf.previewUrl` | `""` | Optional ClickHouse URL for `Preview Result Rows` on detached frames (falls back to `CHDF_URL` or `chdb`) |
+| `chdf.previewRowsLimit` | `20` | Maximum number of rows fetched and rendered by `Preview Result Rows` |
+| `chdf.previewLocalChdb` | `true` | Allow `Preview Result Rows` to execute detached frames locally via `chdb` when no URL is configured |
 
 ## Install from GitHub Releases
 

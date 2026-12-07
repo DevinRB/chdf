@@ -40,6 +40,7 @@ import {
   type Node,
   type SortKey,
 } from "./expr.ts";
+import { INSPECT, formatTablePreview } from "./format.ts";
 import { within } from "./formula.ts";
 import {
   DateValueImpl,
@@ -1814,6 +1815,54 @@ class LocalFrameImpl {
     };
     return buildTable(sliced, this.#source.meta);
   }
+
+  show(n?: number): Table {
+    const t = this.head(n === undefined ? 20 : n);
+    console.log(formatTablePreview(t as never, { maxRows: t.numRows }));
+    return t;
+  }
+
+  #formatSummary(): string {
+    const stepLabels = this.#steps.map((s) => {
+      switch (s.kind) {
+        case "filter": return "filter";
+        case "select": return `select(${s.names.length <= 3 ? s.names.join(", ") : `${s.names.length} cols`})`;
+        case "rename": return `rename(${s.mapping.size})`;
+        case "assign": return `assign(${s.entries.length <= 3 ? s.entries.map(([n]) => n).join(", ") : `${s.entries.length} cols`})`;
+        case "distinct": return "distinct";
+        case "sort": return "sortBy";
+        case "limit": return `limit(${s.count}${s.offset ? `, offset: ${s.offset}` : ""})`;
+        case "agg": return s.keys.length ? `groupBy(${s.keys.join(", ")}) -> agg` : "agg";
+        case "join": return s.how === "left" ? "leftJoin" : `join(${s.how})`;
+      }
+    });
+    const c = this.#cols.length;
+    const r = this.#source.numRows;
+    const st = this.#steps.length;
+    const tags = [
+      `${c} col${c === 1 ? "" : "s"}`,
+      `${r} source row${r === 1 ? "" : "s"}`,
+      ...(st ? [`${st} step${st === 1 ? "" : "s"}`] : []),
+    ];
+    const lines = [
+      `LocalFrame (${tags.join(" · ")})`,
+      `  ${["table", ...stepLabels].join(" -> ")}`,
+    ];
+    if (c > 0) {
+      const shown = this.#cols.slice(0, 8).map((col) => `${col.info.name}: ${col.info.typeText}`);
+      if (c > 8) shown.push(`… (+${c - 8} more)`);
+      lines.push(`  cols: ${shown.join(", ")}`);
+    }
+    return lines.join("\n");
+  }
+
+  [INSPECT](): string {
+    return this.#formatSummary();
+  }
+
+  toString(): string {
+    return this.#formatSummary();
+  }
 }
 
 let localPrototypesSealed = false;
@@ -1827,6 +1876,7 @@ function sealLocalPrototypes(): void {
     distinct: 0,
     limit: "2 offset",
     head: 1,
+    show: 1,
     groupBy: 1,
     join: "2 on how nullsEqual suffix",
     leftJoin: "2 on nullsEqual suffix",
