@@ -25,13 +25,19 @@ For browser applications on public origins, seal reviewed queries at build time 
 - **`chdf seal --target endpoints`** emits route specifications (`endpoints.json`) for an application gateway or proxy.
 - **`chdf seal --target views`** emits `SQL SECURITY DEFINER` views (`views.sql`) paired with a restricted reader role.
 
-Clients then import only `@chdf/chdf/sealed` (`19.6 kB` gzipped), which contains no SQL generator, compiler, or Arrow codec (apps can opt into Arrow via `@chdf/chdf/arrow`), executes only content-addressed SHA-256 query hashes from `manifest.json`, and requires no direct ClickHouse credentials in browser code. When `--public-origin` is enabled, sealing enforces stricter checks on raw SQL and warns on frequency-disclosure queries unless explicitly acknowledged.
+Clients then import only `@chdf/chdf/sealed` (~`19.8 kB` gzipped), which contains no SQL generator, compiler, or Arrow codec (apps can opt into Arrow via `@chdf/chdf/arrow`), executes only content-addressed SHA-256 query hashes from `manifest.json`, and requires no direct ClickHouse credentials in browser code. When `--public-origin` is enabled, sealing enforces stricter checks on raw SQL and warns on frequency-disclosure queries unless explicitly acknowledged.
 
 ### Parameterization, quoting, and raw SQL (`L8`, `L11`)
 
 - All user-supplied values travel out-of-band as typed ClickHouse query parameters (`{name:Type}`); values are never interpolated into SQL text.
 - Identifiers are validated against the identifier grammar and backtick-quoted.
 - Raw `sql\`...\`` fragments are explicitly marked as opaque nodes in the plan IR and are refused when loading external plans or source text in safe mode (`loadPlan(raw, { mode: "safe" })`, `parseSource(text, { mode: "safe" })`).
+
+### Local files, federated sources, and client-side I/O
+
+- **`@chdf/chdf/sources`** escapes all file paths, URLs, format names, and arguments under `L8`, rejects NUL bytes and invalid identifiers, and provides `redactSourceSql()` (and `descriptor.displaySql`) so secrets never appear in logs. For S3, PostgreSQL, MySQL, Iceberg, and Delta Lake, prefer ClickHouse **named collections** over inline credentials.
+- **`@chdf/chdf/chdb`** executes embedded ClickHouse in-process in Node with local filesystem access; treat `connectLocal()` like any local server-side database driver and do not pass untrusted file paths directly into `file()` or `sqlite()`.
+- **`@chdf/chdf/io`** parses and serializes CSV, TSV, JSON, NDJSON, and Arrow buffers purely in memory (`L10`) with zero network, shell, or filesystem access.
 
 ### Untrusted plans and catalog snapshots (`L11`, `L13`)
 

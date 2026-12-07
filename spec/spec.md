@@ -1139,7 +1139,7 @@ Requirements:
 | `E-LAW` | A stated law cannot be proved and is neither checked nor assumed, or failed its runtime check | Provide evidence that proves the law, or pass { check: true } or { assume: true } to expect(). |
 | `E-VALUE` | A literal or bound parameter outside a closed domain (S25) | Use one of the values allowed by the column's type. |
 | `E-CAPABILITY` | The server or build does not support a required feature | Use a server or engine that supports this feature, or rewrite the query without it. |
-| `E-UNSUPPORTED-LOCAL` | Operation outside the supported local execution subset (§5.7) | Run this query on the server: local execution supports filter, select, sortBy, head, and groupBy().agg() with count, sum, min, max, and mean. |
+| `E-UNSUPPORTED-LOCAL` | Operation outside the supported local execution subset (§5.7) | Run this query on the server: local execution supports filter, select, drop, rename, assign, distinct, sortBy, limit, head, groupBy().agg() (count, sum, min, max, mean), and join/leftJoin. |
 | `E-UNBOUND` | A required parameter has no bound value at execution (S26) | Bind every required parameter with bind() before calling a terminal. |
 | `E-PARAM` | A parameter used inconsistently, an optional parameter outside a removable criterion, or a binding for an unused parameter name (S26) | Use each parameter consistently, place optional parameters only inside filter criteria, and bind only names the plan uses. |
 | `E-OFFLINE` | A terminal called on a frame with no connection (§4.1) | Attach the frame to a connection, or compile it with sql() and run the SQL with any ClickHouse client. |

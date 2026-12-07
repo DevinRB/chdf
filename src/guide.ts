@@ -268,7 +268,7 @@ function render(options?: GuideOptions): string {
       const summary = docConstructors[name]?.summary;
       return `${name}: ${summary ? `${sentence(summary)} ` : ""}${sig}`;
     }),
-    "Semantic models, local execution, canonical source, packs & sealing:",
+    "Semantic models, local execution, file/DB sources, Table I/O, canonical source, packs & sealing:",
     ...Object.entries(docHelpers).map(([name, info]) => `${name}: ${sentence(info.summary)} Call: ${info.signature}`),
     "Frame inspection, discovery, and terminals:",
     ...Object.entries(signatures.terminals).map(([name, sig]) => {
@@ -342,12 +342,12 @@ function render(options?: GuideOptions): string {
   lines.push(
     "",
     "## Interactive Console",
-    "Tip: Open your browser's DevTools Console on the live Playground (https://devinrb.github.io/chdf/) to run chdf directly — `db`, `conn`, `help(\"wavg\")`, `searchDocs(\"rolling\")`, `createModel`, `toLocal(chdf.lastTable)`, and every DSL helper are pre-wired on `window` and `window.chdf`.",
+    "Tip: Open your browser's DevTools Console on the live Playground (https://devinrb.github.io/chdf/) to run chdf directly — `db`, `conn`, `help(\"wavg\")`, `searchDocs(\"rolling\")`, `createModel`, `toLocal(chdf.lastTable)`, `fromCsv`/`toCsv`, and every DSL helper are pre-wired on `window` and `window.chdf`.",
     "Frames are lazy (L1), so end a chain with an awaited terminal to evaluate live against ClickHouse:",
     "  Print an aligned table:   await db.default.uk_price_paid.filter(r => r.type.eq(\"detached\")).select(\"date\", \"town\", \"price\").show(5)",
     "  Get plain JS row objects: const tbl = await db.default.uk_price_paid.limit(5).collect(); console.table([...tbl.rows()])",
     "  Return a single scalar:   await db.default.uk_price_paid.agg(() => ({ n: count() })).scalar()",
-    "  Slice last UI result:     console.table([...toLocal(chdf.lastTable).collect().rows()])",
+    "  Slice/export locally:     toCsv(toLocal(chdf.lastTable).limit(10).collect())",
     "",
   );
   return lines.join("\n");

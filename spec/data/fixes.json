@@ -8,7 +8,7 @@
   "E-LAW": "Provide evidence that proves the law, or pass { check: true } or { assume: true } to expect().",
   "E-VALUE": "Use one of the values allowed by the column's type.",
   "E-CAPABILITY": "Use a server or engine that supports this feature, or rewrite the query without it.",
-  "E-UNSUPPORTED-LOCAL": "Run this query on the server: local execution supports filter, select, sortBy, head, and groupBy().agg() with count, sum, min, max, and mean.",
+  "E-UNSUPPORTED-LOCAL": "Run this query on the server: local execution supports filter, select, drop, rename, assign, distinct, sortBy, limit, head, groupBy().agg() (count, sum, min, max, mean), and join/leftJoin.",
   "E-UNBOUND": "Bind every required parameter with bind() before calling a terminal.",
   "E-PARAM": "Use each parameter consistently, place optional parameters only inside filter criteria, and bind only names the plan uses.",
   "E-OFFLINE": "Attach the frame to a connection, or compile it with sql() and run the SQL with any ClickHouse client.",

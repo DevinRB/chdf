@@ -35,12 +35,12 @@ npm run demo -- --base /chdf
 Initial page load makes zero external network requests. Chains compile synchronously in-browser (<2 ms) as you edit, and queries run only when explicitly triggered (`L1`). Switch targets from the toolbar selector:
 
 - **ClickHouse Playground (live)** — connects directly to `https://play.clickhouse.com` across curated public tables (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows, and `hackernews_history`).
-- **Offline Snapshot** — compiles and inspects chains against the committed catalog (`demo/catalog/playground.catalog.json`) and pre-captured sample results (`demo/catalog/samples.json`) with zero network traffic, including in-memory slicing via `toLocal()` from `chdf`.
+- **Offline Snapshot & Local Files** — compiles and inspects chains against the committed catalog (`demo/catalog/playground.catalog.json`) and pre-captured sample results (`demo/catalog/samples.json`) with zero network traffic. Drop any local `.csv`, `.tsv`, `.json`, `.ndjson`, `.jsonl`, or `.arrow` file onto the Results pane (or click **Open File…**) to parse it purely client-side via `@chdf/chdf/io`, filter/sort/slice it via `toLocal()`, and export results via **CSV** or **JSON**.
 - **Local ClickHouse** — points the SPA at a local ClickHouse HTTP server (for example, `http://127.0.0.1:8123` or `http://127.0.0.1:28123`). When running via `npm run demo`, enable **Use `/ch-proxy`** to route requests through the local server's built-in CORS proxy without changing ClickHouse server headers.
 
 ## Browser DevTools Console
 
-Open your browser's DevTools Console (`⌥⌘J` on Mac, `F12` / `Ctrl+Shift+J` on Windows & Linux) on the Playground page to interact with `chdf` directly. All DSL builders, `db`, `conn`, and `@chdf/chdf/guide` helpers (`help`, `guide`, `searchDocs`, `lookupDoc`, `functionDocs`) are pre-bound on `window` and under `window.chdf` (alongside live getters `chdf.lastTable`, `chdf.lastSql`, `chdf.lastPlan`, and `chdf.code`).
+Open your browser's DevTools Console (`⌥⌘J` on Mac, `F12` / `Ctrl+Shift+J` on Windows & Linux) on the Playground page to interact with `chdf` directly. All DSL builders, `db`, `conn`, `@chdf/chdf/io` helpers (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`), and `@chdf/chdf/guide` helpers (`help`, `guide`, `searchDocs`, `lookupDoc`, `functionDocs`) are pre-bound on `window` and under `window.chdf` (alongside live getters `chdf.lastTable`, `chdf.lastSql`, `chdf.lastPlan`, and `chdf.code`).
 
 Because `chdf` frames are lazy (`L1` — `await frame` resolves to the frame itself without hitting the server), end any live query with an awaited terminal (while the Playground target dropdown is set to **ClickHouse Playground** or **Local ClickHouse**):
 
@@ -59,10 +59,11 @@ console.table(rows)
 // 3. Return a single scalar value:
 await db.default.uk_price_paid.agg(() => ({ n: count() })).scalar()
 
-// 4. Discovery, semantic models, offline SQL, local slicing & plain-English docs:
+// 4. Discovery, semantic models, offline SQL, local slicing/I/O & plain-English docs:
 await db.default.uk_price_paid.values("town", { limit: 10 })
 db.default.uk_price_paid.filter(r => r.type.eq("detached")).limit(5).sql() // 0 network
 console.table([...toLocal(chdf.lastTable).collect().rows()])               // 0 network
+toCsv(toLocal(fromCsv("sym,px\nAAPL,190.5")).collect())                    // 0 network
 help("wavg")
 searchDocs("rolling")
 ```

@@ -27,8 +27,8 @@ Two recurring friction items surfaced during real-world authoring and dogfooding
    - All outcomes still lower to standard `case` + typed `lit` IR nodes (zero new IR node kinds, zero change to `canonicalize` / `toSource`).
 2. **Improve cross-frame `E-NAME` suggestions in `src/bind.ts`:**
    - Include a compact preview of available columns on the frame alongside `nearest()` matches, and hint about using the frame's callback parameter when no close column name matches.
-3. **Expand `LocalFrame<S>` in `spec/contracts.ts`, `spec/spec.md` §5.7, and `src/local.ts`:**
-   - Add `assign`, `drop`, `rename`, `distinct`, `limit(n, { offset })`, `join` (`"inner" | "left" | "semi" | "anti"`), and `leftJoin` with ClickHouse S5/S6/S9 parity.
+3. **Expand `LocalFrame<S>` in `spec/contracts.ts`, `spec/spec.md` §5.7 & §13, and `src/local.ts`:**
+   - Add `assign`, `drop`, `rename`, `distinct`, `limit(n, { offset })`, `join` (`"inner" | "left" | "semi" | "anti"`), and `leftJoin` with ClickHouse S5/S6/S9 parity, and keep the §13 `E-UNSUPPORTED-LOCAL` fix copy in sync.
 
 ## Consequences
 
