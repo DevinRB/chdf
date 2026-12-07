@@ -54,7 +54,7 @@ import { inferRoles } from "./infer.ts";
 import { ChdfError, fail, notYet } from "./errors.ts";
 import { lawText } from "./evidence.ts";
 import { Ex, Placeholder, dictGetImpl, lit, row, type Node } from "./expr.ts";
-import { formatTablePreview } from "./format.ts";
+import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
 import { Fr, Table, UnopenedTable, attachFrame, boundFrame, cacheOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities } from "./probe.ts";
@@ -921,6 +921,11 @@ export function buildConnection(
     return value;
   }
 
+  function withInspect<T extends object>(obj: T, format: (v: T) => string): T {
+    Object.defineProperty(obj, INSPECT, { value: () => format(obj) });
+    return Object.freeze(obj);
+  }
+
   async function executeEstimateCompiled(frame: Fr, compiled: Compiled, execOptions?: ExecOptions): Promise<Estimate> {
     const sources = collectSources(frame.node);
     const { value } = await scheduler.run(
@@ -936,7 +941,7 @@ export function buildConnection(
           rows += BigInt(res.columns[3]!.readValue(r) as bigint | number);
           marks += BigInt(res.columns[4]!.readValue(r) as bigint | number);
         }
-        return Object.freeze({ rows, marks, parts, unknown: Object.freeze(sources.filter((s) => !estimated.has(s))) });
+        return withInspect({ rows, marks, parts, unknown: Object.freeze(sources.filter((s) => !estimated.has(s))) }, formatEstimate);
       },
       { slot: execOptions?.slot, signal: execOptions?.signal },
     );
@@ -987,16 +992,17 @@ export function buildConnection(
     opts: ExecOptions,
     work: (signal: AbortSignal) => Promise<T>,
     sizeOf: (v: T) => number,
+    format: (v: T) => string,
   ): Promise<T> => {
     if (frameCache?.ttl && !opts.verify) {
       const hit = cache.get(cacheKey, nowMs);
-      if (hit) return Object.freeze({ ...hit, meta: Object.freeze({ ...hit.meta, cache: "memory" as const }) });
+      if (hit) return withInspect({ ...hit, meta: Object.freeze({ ...hit.meta, cache: "memory" as const }) }, format);
       if (persistentCache) {
         const persisted = await persistentCache.get<{ readonly kind: "discovery" }>(cacheKey, nowMs);
         if (persisted?.meta?.kind === "discovery") {
           try {
             const restored = decodeTaggedJson<T>(persisted.payload);
-            const tagged = Object.freeze({ ...restored, meta: Object.freeze({ ...restored.meta, cache: "persistent" as const }) });
+            const tagged = withInspect({ ...restored, meta: Object.freeze({ ...restored.meta, cache: "persistent" as const }) }, format);
             storeCached(cache, frameCache, false, undefined, cacheKey, tagged, sizeOf(tagged), nowMs);
             return tagged;
           } catch {
@@ -1013,7 +1019,7 @@ export function buildConnection(
         await persistentCache.set(cacheKey, { kind: "discovery" as const }, encodeTaggedJson(value), nowMs + ttlMs);
       }
     }
-    return deduped ? Object.freeze({ ...value, meta: Object.freeze({ ...value.meta, cache: "inflight" as const }) }) : value;
+    return deduped ? withInspect({ ...value, meta: Object.freeze({ ...value.meta, cache: "inflight" as const }) }, format) : value;
   };
 
   async function executeValues(frame: Fr, column: unknown, rawOptions?: ValuesOptions & ExecOptions): Promise<ValueList> {
@@ -1086,9 +1092,10 @@ export function buildConnection(
         const boundHit = isBounded && ((wireInfo?.summary?.rowsRead !== undefined && wireInfo.summary.rowsRead >= BigInt(discoveryRows)) || (counts && totalSeen >= BigInt(discoveryRows)));
         const complete = discoveryComplete(baseMeta, isBounded, limitHit || boundHit || hasActiveSearch || hasWindow, frame, wireInfo, discoveryRows);
         const meta: ResultMeta = Object.freeze({ ...baseMeta, complete, ...(limitHit && !baseMeta.incomplete ? { incomplete: Object.freeze({ reason: "limit" as const }) } : {}) });
-        return Object.freeze({ column, domain: field?.domain ?? Object.freeze({}), values: Object.freeze(items), complete, readAt: nowIso, meta });
+        return withInspect({ column, domain: field?.domain ?? Object.freeze({}), values: Object.freeze(items), complete, readAt: nowIso, meta }, formatValueList);
       },
       (list) => 256 + list.values.length * 64,
+      formatValueList,
     );
   }
 
@@ -1192,9 +1199,10 @@ export function buildConnection(
         const boundHit = isBounded && (rows >= BigInt(discoveryRows) || (wireInfo?.summary?.rowsRead !== undefined && wireInfo.summary.rowsRead >= BigInt(discoveryRows)));
         const complete = discoveryComplete(baseMeta, isBounded, boundHit || hasWindow, frame, wireInfo, discoveryRows);
         const approx: readonly ("distinct" | "top")[] = Object.freeze([...(exact ? [] : ["distinct"] as const), ...(top > 0 ? ["top"] as const : [])]);
-        return Object.freeze({ rows, columns: Object.freeze(summaries), complete, approximate: approx, readAt: nowIso, meta: Object.freeze({ ...baseMeta, complete }) });
+        return withInspect({ rows, columns: Object.freeze(summaries), complete, approximate: approx, readAt: nowIso, meta: Object.freeze({ ...baseMeta, complete }) }, formatProfile);
       },
       (profile) => 512 + profile.columns.length * 256,
+      formatProfile,
     );
   }
 
@@ -1524,6 +1532,10 @@ export function buildConnection(
       }),
     };
 
+    Object.defineProperty(conn, INSPECT, {
+      value: () =>
+        `Connection(ClickHouse ${capabilities.serverVersion} · ${curSnapshot.tables.length} table${curSnapshot.tables.length === 1 ? "" : "s"} · ${capabilities.codec}${disconnected ? " · disconnected" : ""})`,
+    });
     const frozenConn = Object.freeze(conn) as unknown as Connection;
     connSnapshots.set(frozenConn, curSnapshot);
     return frozenConn;

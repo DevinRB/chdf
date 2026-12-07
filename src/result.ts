@@ -17,7 +17,7 @@ import { getArrowCodec } from "./codec.ts";
 import { fail, notYet } from "./errors.ts";
 import { strict } from "./takes.ts";
 import { civilDate, instantISO } from "./dtype.ts";
-import { INSPECT, formatTablePreview } from "./format.ts";
+import { INSPECT, formatColumnPreview, formatTablePreview } from "./format.ts";
 
 const MAX_SAFE = 9_007_199_254_740_991n;
 const MIN_SAFE = -9_007_199_254_740_991n;
@@ -300,6 +300,11 @@ export class ColumnImpl {
     buffersOfStorage(this.#storage, out);
     if (this.#validity) out.add(this.#validity.buffer as ArrayBuffer);
     for (const buf of this.#extraBuffers) out.add(buf);
+  }
+
+  [INSPECT](): string {
+    if (this.#state.detached) return `Column<${this.#info.name}: ${this.#info.typeText}> (detached)`;
+    return formatColumnPreview(this);
   }
 }
 

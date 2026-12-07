@@ -11,6 +11,7 @@ import type {
   SettingState,
 } from "../spec/contracts.ts";
 import { getArrowCodec } from "./codec.ts";
+import { INSPECT } from "./format.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
 
 /** Overflow mode -> [settingName, limitSettingNames]. */
@@ -55,10 +56,15 @@ export const PROBED_SETTINGS: readonly string[] = [
   ...OVERFLOW_SPEC.flatMap(([, mode, limits]) => [mode, ...limits]),
 ];
 
-/** Single batched probe SQL (§9.1): version, timezone, and every probed setting with its readonly flag. */
+/**
+ * Single batched probe SQL (§9.1): version, timezone, and every probed setting with its readonly flag.
+ * Queries `system.settings` at the top level (never inside a scalar subquery) because ClickHouse resets
+ * `max_result_rows` and `max_result_bytes` to `0` inside scalar subqueries (E4-cloud, #264).
+ */
 export const PROBE_SQL =
   `SELECT version() AS server_version, timezone() AS server_timezone, ` +
-  `(SELECT groupArray((name, value, toUInt8(readonly))) FROM system.settings WHERE name IN (${PROBED_SETTINGS.map((s) => `'${s}'`).join(", ")})) AS settings_list ` +
+  `groupArray((name, value, toUInt8(readonly))) AS settings_list ` +
+  `FROM system.settings WHERE name IN (${PROBED_SETTINGS.map((s) => `'${s}'`).join(", ")}) ` +
   `FORMAT RowBinaryWithNamesAndTypes`;
 
 export interface ProbeHeaders {
@@ -214,9 +220,11 @@ export function buildDoctorReport(capabilities: Capabilities): DoctorReport {
     lines.push("", "Fallbacks: none (full capability profile)");
   }
 
-  return Object.freeze({
+  const report: DoctorReport = {
     capabilities,
     fallbacks: Object.freeze(fallbacks),
     text: lines.join("\n"),
-  });
+  };
+  Object.defineProperty(report, INSPECT, { value: () => report.text });
+  return Object.freeze(report);
 }

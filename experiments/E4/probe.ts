@@ -79,9 +79,10 @@ interface HttpReply {
 
 async function query(baseUrl: string, user: string, sql: string, params: Record<string, string> = {}): Promise<HttpReply> {
   const u = new URL(baseUrl);
+  if (!("query_id" in params)) u.searchParams.set("query_id", `e4-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`);
   for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
   const auth = `Basic ${Buffer.from(`${user}:`).toString("base64")}`;
-  const res = await fetch(u, { method: "POST", body: sql, headers: { Authorization: auth } });
+  const res = await fetch(u, { method: "POST", body: sql, headers: { Authorization: auth }, redirect: "manual" });
   const text = (await res.text()).trim();
   const codeMatch = /Code:\s*(\d+)/.exec(text);
   return { status: res.status, code: codeMatch ? Number(codeMatch[1]) : null, text };
@@ -93,17 +94,32 @@ function arg(flag: string): string {
   return process.argv[i + 1]!;
 }
 
+function optArg(flag: string): string | undefined {
+  const i = process.argv.indexOf(flag);
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : undefined;
+}
+
 const baseUrl = arg("--url");
 const name = arg("--name");
-const users = [
-  { level: 0, user: "e4_ro0" },
-  { level: 1, user: "e4_ro1" },
-  { level: 2, user: "e4_ro2" },
-] as const;
+const singleUser = optArg("--user");
+const probeUser = singleUser ?? "e4_ro0";
 
-const versionReply = await query(baseUrl, "e4_ro0", "SELECT version()");
+const versionReply = await query(baseUrl, probeUser, "SELECT version()");
 if (versionReply.status !== 200) throw new Error(`Failed version probe: ${versionReply.text}`);
 const serverVersion = versionReply.text;
+
+const users: readonly { readonly level: number; readonly user: string }[] = singleUser
+  ? [
+      {
+        level: Number((await query(baseUrl, singleUser, "SELECT value FROM system.settings WHERE name = 'readonly'")).text || "1"),
+        user: singleUser,
+      },
+    ]
+  : [
+      { level: 0, user: "e4_ro0" },
+      { level: 1, user: "e4_ro1" },
+      { level: 2, user: "e4_ro2" },
+    ];
 
 const profiles: Record<string, unknown> = {};
 
@@ -161,12 +177,23 @@ for (const { level, user } of users) {
     };
   }
 
-  // Also test query_id, typed query parameters, EXPLAIN ESTIMATE, DDL, and multi-block buffering under each readonly level.
+  // Also test query_id, typed query parameters, EXPLAIN ESTIMATE, DDL, KILL QUERY, scalar-subquery context reset, and multi-block buffering.
   const queryIdRes = await query(baseUrl, user, "SELECT 1", { query_id: `e4-ro${level}-${Date.now()}` });
   const paramRes = await query(baseUrl, user, "SELECT {x:Int32}", { param_x: "42" });
   const explainRes = await query(baseUrl, user, "EXPLAIN ESTIMATE SELECT count() FROM system.one");
   const ddlRes = await query(baseUrl, user, "CREATE TABLE IF NOT EXISTS _e4_should_fail (x UInt8) ENGINE = Memory");
-  if (ddlRes.status === 200) await query(baseUrl, "e4_ro0", "DROP TABLE IF EXISTS _e4_should_fail");
+  if (ddlRes.status === 200 && !singleUser) await query(baseUrl, "e4_ro0", "DROP TABLE IF EXISTS _e4_should_fail");
+  const killRes = await query(baseUrl, user, "KILL QUERY WHERE query_id = 'e4-nonexistent-probe' SYNC");
+  const subqRes = await query(
+    baseUrl,
+    user,
+    "SELECT (SELECT value FROM system.settings WHERE name = 'max_result_rows') AS subq_rows, (SELECT value FROM system.settings WHERE name = 'max_result_bytes') AS subq_bytes FORMAT JSONEachRow",
+  );
+  const topRes = await query(
+    baseUrl,
+    user,
+    "SELECT groupArray((name, value)) AS vals FROM system.settings WHERE name IN ('max_result_rows', 'max_result_bytes') FORMAT JSONEachRow",
+  );
 
   const buffering: Record<string, { readonly status: number; readonly summaryResultRows: string | null; readonly errorCode: number | null }> = {};
   for (const [label, extra] of [
@@ -175,6 +202,7 @@ for (const { level, user } of users) {
     ["http_wait_end_of_query=1", { http_wait_end_of_query: "1" }],
   ] as const) {
     const u = new URL(baseUrl);
+    u.searchParams.set("query_id", `e4-buf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`);
     u.searchParams.set("default_format", "RowBinaryWithNamesAndTypes");
     for (const [k, v] of Object.entries(extra)) u.searchParams.set(k, v);
     const auth = `Basic ${Buffer.from(`${user}:`).toString("base64")}`;
@@ -182,6 +210,7 @@ for (const { level, user } of users) {
       method: "POST",
       body: "SELECT toString(number) || repeat('a', 64) AS s FROM numbers(500000)",
       headers: { Authorization: auth },
+      redirect: "manual",
     });
     const sumHdr = res.headers.get("x-clickhouse-summary");
     const excHdr = res.headers.get("x-clickhouse-exception-code");
@@ -199,6 +228,10 @@ for (const { level, user } of users) {
     queryParamAccepted: paramRes.status === 200,
     explainEstimateAccepted: explainRes.status === 200,
     ddlAllowed: ddlRes.status === 200,
+    ddlErrorCode: ddlRes.status === 200 ? null : ddlRes.code ?? ddlRes.status,
+    killQueryErrorCode: killRes.status === 200 ? null : killRes.code ?? killRes.status,
+    scalarSubqueryResultLimits: subqRes.status === 200 ? JSON.parse(subqRes.text) : subqRes.text,
+    topLevelResultLimits: topRes.status === 200 ? Object.fromEntries((JSON.parse(topRes.text) as { vals: [string, string][] }).vals) : topRes.text,
     buffering500kRows: buffering,
     settings: perSetting,
   };

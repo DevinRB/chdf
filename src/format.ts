@@ -999,3 +999,114 @@ export function formatCompiledSummary(compiled: CompiledLike): string {
   }
   return lines.join("\n");
 }
+
+// ---- Discovery, estimate, and column console summaries ----------------------
+
+export interface ColumnPreviewLike {
+  readonly info: ResultColumn;
+  readonly length: number;
+  readonly nullCount: number;
+  get(row: number): unknown;
+}
+
+/** Render a compact preview of a single result `Column` without dumping raw TypedArray buffers. */
+export function formatColumnPreview(col: ColumnPreviewLike, maxItems = 8): string {
+  const shown = Math.min(col.length, maxItems);
+  const items: string[] = [];
+  for (let i = 0; i < shown; i++) items.push(truncateCell(formatCell(col.get(i)), 32));
+  if (col.length > shown) items.push(`… +${col.length - shown}`);
+  const nullNote = col.nullCount > 0 ? `, ${col.nullCount} null${col.nullCount === 1 ? "" : "s"}` : "";
+  return `Column<${col.info.name}: ${compactTypeLabel(col.info.typeText)}> (${col.length} row${col.length === 1 ? "" : "s"}${nullNote}) [${items.join(", ")}]`;
+}
+
+export interface EstimateLike {
+  readonly rows: bigint;
+  readonly marks: bigint;
+  readonly parts: number;
+  readonly unknown: readonly string[];
+}
+
+/** Render a compact summary of `frame.estimate()`. */
+export function formatEstimate(est: EstimateLike): string {
+  const base = `Estimate: ~${formatHumanCount(est.rows)} rows · ${formatHumanCount(est.marks)} marks · ${est.parts} part${est.parts === 1 ? "" : "s"}`;
+  return est.unknown.length ? `${base} (unestimated: ${est.unknown.join(", ")})` : base;
+}
+
+export interface ValueListLike {
+  readonly column: string;
+  readonly values: readonly { readonly value: unknown; readonly label?: string; readonly count?: bigint }[];
+  readonly complete: boolean | "unknown";
+  readonly meta: ResultMeta;
+}
+
+/** Render a compact table for `frame.values(col)`. */
+export function formatValueList(list: ValueListLike, maxRows = 15): string {
+  const shown = list.values.slice(0, maxRows);
+  const hasCount = shown.some((v) => v.count !== undefined);
+  const hasLabel = shown.some((v) => v.label !== undefined);
+  const head = ["value", ...(hasLabel ? ["label"] : []), ...(hasCount ? ["count"] : [])];
+  const body = shown.map((v) => [
+    truncateCell(formatCell(v.value), 48),
+    ...(hasLabel ? [truncateCell(v.label ?? "", 40)] : []),
+    ...(hasCount ? [v.count !== undefined ? v.count.toLocaleString("en-US") : ""] : []),
+  ]);
+  const widths = head.map((h, ci) => Math.max(h.length, ...body.map((r) => r[ci]!.length)));
+  const renderRow = (cells: readonly string[]): string =>
+    cells.map((c, ci) => (hasCount && ci === head.length - 1 ? c.padStart(widths[ci]!) : c.padEnd(widths[ci]!))).join(" │ ").trimEnd();
+  const lines: string[] = [
+    `Values(${list.column})`,
+    ...(body.length ? [renderRow(head), widths.map((w) => "─".repeat(w)).join("─┼─"), ...body.map(renderRow)] : ["(0 values)"]),
+  ];
+  if (list.values.length > shown.length) lines.push(`… +${list.values.length - shown.length} more`);
+  const status = list.complete === true ? "complete" : list.complete === false ? "incomplete" : "completeness unknown";
+  const footer = [`${list.values.length} value${list.values.length === 1 ? "" : "s"}`, status];
+  if (list.meta.cache && list.meta.cache !== "none") footer.push(`cache: ${list.meta.cache}`);
+  lines.push(footer.join(" · "));
+  return lines.join("\n");
+}
+
+export interface ProfileLike {
+  readonly rows: bigint;
+  readonly columns: readonly {
+    readonly column: string;
+    readonly typeText: string;
+    readonly nulls: bigint;
+    readonly nans?: bigint;
+    readonly distinct: { readonly count: bigint; readonly exact: boolean };
+    readonly min?: string;
+    readonly max?: string;
+    readonly mean?: number;
+    readonly top: readonly { readonly value: string | null; readonly count?: string }[];
+  }[];
+  readonly complete: boolean | "unknown";
+  readonly meta: ResultMeta;
+}
+
+/** Render a compact summary table for `frame.describe()`. */
+export function formatProfile(profile: ProfileLike): string {
+  const head = ["column", "type", "nulls", "distinct", "range / mean", "top"];
+  const body = profile.columns.map((c) => {
+    const nullStr = c.nans ? `${formatHumanCount(c.nulls)} (${formatHumanCount(c.nans)} NaN)` : formatHumanCount(c.nulls);
+    const distStr = `${c.distinct.exact ? "" : "~"}${formatHumanCount(c.distinct.count)}`;
+    const rangeParts: string[] = [];
+    if (c.min !== undefined && c.max !== undefined) rangeParts.push(`${truncateCell(c.min, 16)}..${truncateCell(c.max, 16)}`);
+    if (c.mean !== undefined && Number.isFinite(c.mean)) rangeParts.push(`μ=${Number(c.mean.toPrecision(4))}`);
+    const topStr = c.top
+      .slice(0, 3)
+      .map((t) => `${truncateCell(t.value ?? "NULL", 18)}${t.count !== undefined ? ` (${formatHumanCount(BigInt(t.count))})` : ""}`)
+      .join(", ");
+    return [truncateCell(c.column, 32), truncateCell(compactTypeLabel(c.typeText), 24), nullStr, distStr, rangeParts.join(" "), topStr];
+  });
+  const widths = head.map((h, ci) => Math.max(h.length, ...body.map((r) => r[ci]!.length)));
+  const renderRow = (cells: readonly string[]): string =>
+    cells.map((c, ci) => (ci === 2 || ci === 3 ? c.padStart(widths[ci]!) : c.padEnd(widths[ci]!))).join(" │ ").trimEnd();
+  const status = profile.complete === true ? "complete" : profile.complete === false ? "sampled" : "completeness unknown";
+  const footer = [`${formatHumanCount(profile.rows)} rows × ${profile.columns.length} col${profile.columns.length === 1 ? "" : "s"}`, status];
+  if (profile.meta.cache && profile.meta.cache !== "none") footer.push(`cache: ${profile.meta.cache}`);
+  return [
+    renderRow(head),
+    widths.map((w) => "─".repeat(w)).join("─┼─"),
+    ...body.map(renderRow),
+    footer.join(" · "),
+  ].join("\n");
+}

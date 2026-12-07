@@ -75,6 +75,44 @@ Identical on both `ClickHouse 26.8.51.4` (`ch268`) and `ClickHouse 26.11.6.4` (`
 | Overflow modes (10) | `result_overflow_mode`, `read_overflow_mode`, `read_overflow_mode_leaf`, `timeout_overflow_mode`, `group_by_overflow_mode`, `sort_overflow_mode`, `join_overflow_mode`, `distinct_overflow_mode`, `set_overflow_mode`, `transfer_overflow_mode` (all `throw`) |
 | Overflow limits (19) | `max_result_rows`, `max_result_bytes`, `max_rows_to_read`, `max_bytes_to_read`, `max_rows_to_read_leaf`, `max_bytes_to_read_leaf`, `max_execution_time`, `max_rows_to_group_by`, `max_bytes_before_external_group_by`, `max_rows_to_sort`, `max_bytes_to_sort`, `max_rows_in_join`, `max_bytes_in_join`, `max_rows_in_distinct`, `max_bytes_in_distinct`, `max_rows_in_set`, `max_bytes_in_set`, `max_rows_to_transfer`, `max_bytes_to_transfer` (all `0`) |
 
+## E4-cloud: ClickHouse Cloud Playground (`#264`, `26.12.1.396`, `readonly = 1`)
+
+Measured live against ClickHouse Cloud Playground (`https://play.clickhouse.com`, `play-us-v2`, user `play`, `readonly = 1`, ClickHouse `26.12.1.396`) on `2026-12-06`:
+
+```bash
+node experiments/E4/probe.ts --url https://play.clickhouse.com --name cloud --user play
+```
+
+Raw output is recorded in [`results.cloud.json`](./results.cloud.json).
+
+### Findings & deltas vs. self-managed `26.8` / `26.11`
+
+1. **`system.settings.readonly` remains 100% faithful under Cloud `CHANGEABLE_IN_READONLY` overrides (0 / 42 mismatches).**
+   - Unlike self-managed `readonly = 1` (0 / 42 changeable), ClickHouse Cloud Playground marks two probed settings `CHANGEABLE_IN_READONLY` (`readonly = 0` in `system.settings`):
+     - `framing_output_format` (default `None`) — accepted via both HTTP URL and SQL `SETTINGS`; `framing_output_format=JSONEachPacketBase64` streams framed packets cleanly over `RowBinaryWithNamesAndTypes` and `ArrowStream` + LZ4.
+     - `use_query_cache` (default `0`) — accepted via both HTTP URL and SQL `SETTINGS`.
+   - The remaining 40 real settings report `readonly = 1` and reject non-default values via both HTTP URL and SQL `SETTINGS` with `Code: 164 (READONLY)`.
+   - `wait_end_of_query` behaves identically to self-managed: absent from `system.settings` (SQL `Code: 115`), accepted via HTTP URL (`200`), while `http_wait_end_of_query=1` fails with `Code: 164 (READONLY)`.
+2. **Real `PROBE_SQL` defect uncovered and fixed: scalar subquery resets `max_result_rows` / `max_result_bytes` to `0`.**
+   - ClickHouse Cloud Playground configures `max_result_rows = 1000000` and `max_result_bytes = 1000000000` (plus `max_rows_to_read = 20000000000`, `max_bytes_to_read = 1000000000000`, `max_execution_time = 60`, `max_bytes_before_external_group_by = 10000000000`).
+   - Inside a scalar subquery (`SELECT (SELECT groupArray(...) FROM system.settings ...)`), ClickHouse executes with an inner `Context` that resets `max_result_rows` and `max_result_bytes` to `0`, hiding both limits from `L6/overflow` (`result_overflow_mode` truncation detection) and `conn.doctor()`.
+   - Switching `PROBE_SQL` in `src/probe.ts` to a single top-level `SELECT version() AS server_version, timezone() AS server_timezone, groupArray((name, value, toUInt8(readonly))) AS settings_list FROM system.settings WHERE name IN (...)` preserves the exact 1-row, 3-column wire schema while returning the true outer-context `max_result_rows = 1000000` and `max_result_bytes = 1000000000`.
+3. **`KILL QUERY` works under Cloud `readonly = 1`.**
+   - `KILL QUERY WHERE query_id = '...' SYNC` returns `Code: 785 (NOTHING_TO_KILL)` rather than `Code: 164 (READONLY)`, confirming `capabilities.cancel = "kill-query"` is valid on Cloud `readonly = 1` when `cancel_http_readonly_queries_on_client_close = 0`.
+4. **Cloud HTTP & RBAC details:**
+   - Bare `POST /` with no query string redirects (`302`) to the `/play` web UI; `src/wire.ts` always places `query_id` on the URL (including multipart requests), preventing redirects.
+   - `Access-Control-Expose-Headers` exposes all `X-ClickHouse-*` headers (`Query-Id`, `Summary`, `Server-Display-Name`, `Format`, `Timezone`, `Exception-Code`, `Exception-Tag`).
+   - DDL fails with `Code: 497 (ACCESS_DENIED)` (RBAC) rather than `Code: 164 (READONLY)`.
+
+| Check | Self-managed `readonly = 1` (26.8 / 26.11) | ClickHouse Cloud Playground `readonly = 1` (`26.12.1.396`) |
+| :-- | :-- | :-- |
+| Real settings in `system.settings` | 42 (`0` changeable) | 42 (`2` changeable: `framing_output_format`, `use_query_cache`) |
+| Mismatches (`system.settings.readonly` vs. HTTP/SQL) | **0 / 42** | **0 / 42** |
+| Top-level vs. scalar-subquery `max_result_rows` | `0` vs. `0` (default unlimited) | **`1000000`** vs. `0` (fixed in `src/probe.ts`) |
+| `KILL QUERY` on nonexistent id | `785` (`NOTHING_TO_KILL`) | `785` (`NOTHING_TO_KILL`) |
+| DDL (`CREATE TABLE`) | `164` (`READONLY`) | `497` (`ACCESS_DENIED`) |
+| `?wait_end_of_query=1` / `?http_wait_end_of_query=1` | `200` / `164` | `200` / `164` |
+
 ## Not measured here
 
-- **ClickHouse Cloud custom settings profiles and `CHANGEABLE_IN_READONLY` constraints** (for example, Cloud `stream_reader` and managed constraints on `use_query_cache` observed in E12 where `error 731` fired when `read_overflow_mode = 'break'` was active). These are tracked in follow-up issue #264 per decision 0075 so self-managed core validation is never blocked on provisioned Cloud credentials.
+- **Custom paid ClickHouse Cloud tenant profiles** with non-default overflow modes (e.g., `stream_reader` with `read_overflow_mode = 'break'` where E12 observed `error 731` with `use_query_cache = 1`) require a provisioned paid Cloud service; `#264` remains available for any future paid-tenant profile measurements.

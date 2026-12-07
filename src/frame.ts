@@ -1085,6 +1085,10 @@ export class UnopenedTable {
     }
     return this.#pending;
   }
+
+  [INSPECT](): string {
+    return `TableHandle(${this.database}.${this.table} · unopened — call .open())`;
+  }
 }
 
 for (const name of [

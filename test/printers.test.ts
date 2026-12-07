@@ -633,3 +633,90 @@ test("formatSqlWithMap wraps multi-key and long single-expression GROUP BY / ORD
   assert.equal(formatSql(longMixedOr).includes("\n  AND"), false);
 });
 
+test("util.inspect() formats FrameInfo, CatalogInfo, DoctorReport, Catalog, Connection, UnopenedTable, Column, Estimate, ValueList, and Profile cleanly", async () => {
+  const { catalog, connect, when } = await import("../src/index.ts");
+  const { PROBE_SQL, buildDoctorReport, defaultCapabilities } = await import("../src/probe.ts");
+  const { formatEstimate, formatProfile, formatValueList } = await import("../src/format.ts");
+  const { syncMockConnection } = await import("../src/connect.ts");
+  const { snapshot } = await import("../dogfood/uses.ts");
+
+  // 1. FrameInfo, CatalogInfo, Catalog, DoctorReport
+  const cat = catalog(snapshot);
+  assert.match(inspect(cat), /^Catalog\(1 table · 1 dict · /);
+  const cInfo = cat.info();
+  assert.equal(inspect(cInfo), cInfo.text);
+  assert.equal(Object.keys(cInfo).includes(String(INSPECT)), false);
+  const fInfo = cat.db["probe"]!["listed"]!.info();
+  assert.equal(inspect(fInfo), fInfo.text);
+  const doc = buildDoctorReport(defaultCapabilities());
+  assert.equal(inspect(doc), doc.text);
+
+  // 2. Connection & UnopenedTable
+  const conn = syncMockConnection(snapshot);
+  assert.match(inspect(conn), /^Connection\(ClickHouse 26\.11\.0\.0 · 1 table · /);
+  const unopened = conn.table("other_db", "events");
+  assert.equal(inspect(unopened), "TableHandle(other_db.events · unopened — call .open())");
+
+  // 3. Column preview (and detached safety)
+  const tbl = makeSampleTable({}, 12);
+  const col = tbl.col("town" as never);
+  const colText = inspect(col);
+  assert.match(colText, /^Column<town: LowCardinality\(String\)> \(12 rows\) \[LONDON, /);
+  assert.ok(colText.includes("… +4"), colText);
+  tbl.detach();
+  assert.equal(inspect(col), "Column<town: LowCardinality(String)> (detached)");
+
+  // 4. Estimate, ValueList, Profile formatters
+  const estStr = formatEstimate({ rows: 30_212_555n, marks: 3_689n, parts: 1, unknown: [] });
+  assert.equal(estStr, "Estimate: ~30.2M rows · 3.7K marks · 1 part");
+  const estUnknown = formatEstimate({ rows: 0n, marks: 0n, parts: 0, unknown: ["default.view"] });
+  assert.ok(estUnknown.includes("(unestimated: default.view)"), estUnknown);
+
+  const valStr = formatValueList({
+    column: "type",
+    values: [{ value: "terraced", count: 3051908n }, { value: "flat", label: "Flat / Apt", count: 1745224n }],
+    complete: true,
+    meta: baseMeta(),
+  });
+  assert.ok(valStr.includes("Values(type)") && valStr.includes("3,051,908") && valStr.includes("Flat / Apt") && valStr.includes("2 values · complete"), valStr);
+
+  const profStr = formatProfile({
+    rows: 10_000_000n,
+    columns: [
+      {
+        column: "price",
+        typeText: "UInt32",
+        nulls: 0n,
+        distinct: { count: 132_900n, exact: false },
+        min: "1",
+        max: "594300000",
+        mean: 225400,
+        top: [{ value: "250000", count: "99800" }],
+      },
+    ],
+    complete: false,
+    meta: baseMeta(),
+  });
+  assert.ok(profStr.includes("price") && profStr.includes("~132.9K") && profStr.includes("1..594300000 μ=225400") && profStr.includes("10M rows × 1 col · sampled"), profStr);
+
+  // 5. Option typo nearest-match suggestions and when() literal branch suggestion
+  const f = tableRef("default", "t", { n: t.UInt32, b: t.Bool });
+  assert.throws(
+    () => f.limit(10, { ofset: 5 } as never),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && e.suggestion.includes('Did you mean "offset"'),
+  );
+  assert.throws(
+    () => connect({ url: "http://127.0.0.1:8123", database: "default" } as never),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && e.suggestion.includes('Did you mean "databases"'),
+  );
+  assert.throws(
+    () => f.select((r) => ({ s: when([[r.b, "yes" as never]], "no" as never) })),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && e.suggestion.includes('lit("yes", t.String)'),
+  );
+
+  // 6. PROBE_SQL queries system.settings at top level, never inside a scalar subquery (E4-cloud, #264).
+  assert.ok(!/\(\s*SELECT\b[\s\S]*FROM\s+system\.settings\b/i.test(PROBE_SQL), "PROBE_SQL must not wrap system.settings in a scalar subquery");
+  assert.match(PROBE_SQL, /FROM system\.settings WHERE name IN \(/);
+});
+
+

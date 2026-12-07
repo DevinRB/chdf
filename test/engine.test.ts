@@ -4969,6 +4969,56 @@ test("§13 errors [fixture]: non-value E-TYPE and arr.map E-COMBO carry tailored
   );
 });
 
+test("L6/overflow [fixture]: PROBE_SQL reads outer-context max_result_rows and max_result_bytes from system.settings without scalar-subquery reset (#264)", async () => {
+  const { PROBE_SQL, buildCapabilities } = await import("../src/probe.ts");
+  // 1. Live unmodified probe() succeeds on both embedded chdb and HTTP ClickHouse servers.
+  const live = await db.transport().probe();
+  assert.ok(live.capabilities.serverVersion.length > 0);
+  assert.ok(live.capabilities.overflow.some((o) => o.mode === "result"));
+
+  // 2. E4-cloud (#264): ClickHouse resets max_result_rows/max_result_bytes to 0 inside scalar subqueries.
+  // Passing SETTINGS on the exact PROBE_SQL query (before FORMAT) verifies top-level FROM system.settings
+  // reports the real outer limits on both embedded and stateless HTTP ClickHouse servers.
+  const canSet = db.query("SELECT toUInt8(readonly) AS ro FROM system.settings WHERE name = 'max_result_rows'")[0]?.["ro"] === "0";
+  if (canSet) {
+    const { concatBytes } = await import("../src/transport.ts");
+    const baseSql = PROBE_SQL.replace(/ FORMAT RowBinaryWithNamesAndTypes$/, "");
+    const res = await db.transport().execute({
+      queryId: `probe-limits-${Date.now()}`,
+      query: {
+        planHash: "probe-limits",
+        irVersion: "0.5.0",
+        compilerVersion: "0.0.0",
+        sql: baseSql,
+        wireSql: PROBE_SQL,
+        codec: "row_binary",
+        params: [],
+        unbound: [],
+        settings: [
+          ["max_result_rows", "123456"],
+          ["max_result_bytes", "987654321"],
+          ["result_overflow_mode", "break"],
+        ],
+        opaque: [],
+        map: [],
+        relative: [],
+        checks: [],
+        ledger: { laws: [], entries: [] },
+      },
+      small: true,
+    });
+    const chunks: Uint8Array[] = [];
+    for await (const c of res.batches) chunks.push(c);
+    const caps = buildCapabilities(concatBytes(chunks), { headersReadable: true, exceptionTag: true, summaryReadable: true });
+    const resOv = caps.overflow.find((o) => o.mode === "result");
+    assert.ok(resOv, "result overflow state should be present");
+    assert.equal(resOv.limit, "123456", "PROBE_SQL must report real outer max_result_rows, not scalar-subquery 0");
+    assert.equal(resOv.value, "break");
+    assert.equal(caps.settings.find((s) => s.name === "max_result_bytes")?.value, "987654321");
+  }
+});
+
+
 
 
 

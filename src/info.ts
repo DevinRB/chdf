@@ -6,6 +6,7 @@
 // and the domain of its type.
 
 import type { CatalogInfo, CatalogSnapshot, ColumnOrigin, Domain, Field, FieldRole, FrameInfo, Observations, Roles } from "../spec/contracts.ts";
+import { INSPECT } from "./format.ts";
 import { describeInferred } from "./infer.ts";
 import type { PlanNode } from "./plan.ts";
 import type { Facts } from "./roles.ts";
@@ -209,7 +210,9 @@ export function frameInfo(root: PlanNode, cols: readonly Col[], sources: Readonl
   const text = inferred.length
     ? `${tableText}\ninferred:\n${inferred.map((f) => `  ${f.fact} (${f.columns.join(", ")}): ${f.source}`).join("\n")}`
     : tableText;
-  return Object.freeze({ fields: Object.freeze(fields), constraints: Object.freeze(constraints), inferred, text });
+  const info: FrameInfo = { fields: Object.freeze(fields), constraints: Object.freeze(constraints), inferred, text };
+  Object.defineProperty(info, INSPECT, { value: () => info.text });
+  return Object.freeze(info);
 }
 
 /** `chdf.info()` (spec §4.4): every table of the snapshot with its engine, keys, totals and comment, and every dictionary. */
@@ -238,5 +241,7 @@ export function catalogInfo(
     ["table", "engine", "sorting key", "rows", "columns", "comment"],
     summaries.map((one) => [`${one.database}.${one.table}`, one.engine, one.sortingKey.join(", "), one.rows ?? "", String(one.columns), one.comment ?? ""]),
   );
-  return Object.freeze({ tables: Object.freeze(summaries), dictionaries: Object.freeze([...dictionaries]), text });
+  const info: CatalogInfo = { tables: Object.freeze(summaries), dictionaries: Object.freeze([...dictionaries]), text };
+  Object.defineProperty(info, INSPECT, { value: () => info.text });
+  return Object.freeze(info);
 }
