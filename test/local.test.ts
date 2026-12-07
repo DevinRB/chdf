@@ -353,3 +353,36 @@ test("§5.7, S5, S6, S9 [fixture]: toLocal assign, drop, rename, distinct, limit
   assert.equal(codeOf(() => toLocal(fetched).join(rightFetched, { on: { grp: "rkey" }, how: "full" as never })), "E-UNSUPPORTED-LOCAL");
 });
 
+test("decision 0122 [fixture]: LocalFrame inspect/toString summarizes pipeline lazily and show() prints an aligned table", async () => {
+  const { inspect } = await import("node:util");
+  const { fromCsv } = await import("../src/io.ts");
+  const tbl = fromCsv("symbol,price,qty\nAAPL,185.5,100\nMSFT,420.25,50\nNVDA,130.0,200\n", {
+    columns: { symbol: t.String, price: t.Float64, qty: t.Int32 },
+  });
+  const lf = toLocal(tbl)
+    .filter((r) => r.qty.ge(50))
+    .sortBy(desc("price"));
+
+  const inspected = inspect(lf);
+  assert.match(inspected, /^LocalFrame \(3 cols · 3 source rows · 2 steps\)/);
+  assert.ok(inspected.includes("table -> filter -> sortBy"));
+  assert.ok(inspected.includes("cols: symbol: String, price: Float64, qty: Int32"));
+  assert.equal(String(lf), inspected);
+
+  const logs: string[] = [];
+  const origLog = console.log;
+  console.log = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
+  try {
+    const shown = lf.show(2);
+    assert.equal(shown.numRows, 2);
+    assert.equal(shown.col("symbol").get(0), "MSFT");
+    assert.equal(shown.col("symbol").get(1), "AAPL");
+  } finally {
+    console.log = origLog;
+  }
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0]!.includes("symbol") && logs[0]!.includes("MSFT") && logs[0]!.includes("420.25") && logs[0]!.includes("─┼─"));
+  assert.ok(!logs[0]!.includes("NVDA"), "show(2) should display only top 2 rows");
+});
+
+

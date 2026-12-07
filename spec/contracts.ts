@@ -3969,6 +3969,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   sortBy(...keys: readonly SortSpec<S>[]): LocalFrame<S>;
   limit(n: number, options?: { readonly offset?: number }): LocalFrame<S>;
   head(n?: number): Table<S>;
+  show(n?: number): Table<S>;
   groupBy<const K extends keyof S & string>(keys: K | readonly K[]): {
     agg<R extends AggRecord>(build: (r: RowOf<S>) => R): LocalFrame<Simplify<Pick<S, K> & SchemaOf<R>>>;
   };

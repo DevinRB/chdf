@@ -85,12 +85,49 @@ export function inspectCatalogFile(workspaceRoot: string, configuredPath?: strin
   }
 }
 
+export interface RowsPreviewColumn {
+  readonly name: string;
+  readonly typeText: string;
+  readonly rightAligned: boolean;
+}
+
+export interface RowsPreviewResult {
+  readonly ok: boolean;
+  readonly symbol: string;
+  readonly fileName: string;
+  readonly mode?: "table" | "local" | "attached" | "remote" | "chdb";
+  readonly limit: number;
+  readonly columns?: readonly RowsPreviewColumn[];
+  readonly rows?: readonly (readonly (string | null)[])[];
+  readonly numRows?: number;
+  readonly totalRows?: number;
+  readonly complete?: boolean | "unknown";
+  readonly cache?: string;
+  readonly elapsedMs?: number;
+  readonly rowsRead?: string;
+  readonly bytesRead?: string;
+  readonly sql?: string;
+  readonly params?: Readonly<Record<string, unknown>>;
+  readonly planHash?: string;
+  readonly advisories?: readonly { readonly code: string; readonly message: string }[];
+  readonly error?: string;
+  readonly suggestion?: string;
+}
+
+export interface RunPreviewOptions {
+  readonly limit?: number;
+  readonly url?: string;
+  readonly useLocalChdb?: boolean;
+  readonly nodeBinary?: string;
+  readonly cwd?: string;
+}
+
 const CHDF_CHAIN_HINT =
-  /\b(?:tableRef\s*\(|db\.[A-Za-z_]\w*\.[A-Za-z_]\w*|summarize\s*\(|rollup\s*\(|fromRequest\s*\(|\.(?:filter|select|assign|groupBy|agg|resample|sortBy|join|leftJoin|asofJoin|latestBy|limitBy)\s*\()/;
+  /\b(?:tableRef\s*\(|db\.[A-Za-z_]\w*\.[A-Za-z_]\w*|summarize\s*\(|rollup\s*\(|fromRequest\s*\(|toLocal\s*\(|from(?:Csv|Tsv|Json|Ndjson|Rows|Arrow)\s*\(|openSource\s*\(|\.(?:filter|select|assign|groupBy|agg|resample|sortBy|join|leftJoin|asofJoin|latestBy|limitBy)\s*\()/;
 
 /**
  * Scan a TypeScript or JavaScript source file for exported `chdf` query declarations
- * suitable for CodeLens `Preview SQL` actions.
+ * suitable for CodeLens `Preview SQL` / `Preview Rows` actions.
  */
 export function findChdfChains(sourceText: string): DetectedChain[] {
   const lines = sourceText.split(/\r?\n/);
@@ -153,46 +190,166 @@ export function formatPreviewSql(sql: string): string {
     .replace(/\s+(AND)\s+\(/g, "\n  AND (");
 }
 
-/** Render a theme-aware VS Code Webview HTML document for a compiled SQL preview result. */
-export function renderSqlPreviewHtml(result: SqlPreviewResult): string {
-  const title = `${result.symbol} — chdf SQL Preview`;
-  const style = `
-    body { font-family: var(--vscode-font-family, system-ui, sans-serif); color: var(--vscode-editor-foreground); background: var(--vscode-editor-background); padding: 14px 18px; line-height: 1.5; }
-    h2 { margin: 0 0 8px; font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
-    .meta { font-size: 12px; opacity: 0.78; margin-bottom: 12px; font-family: var(--vscode-editor-font-family, monospace); }
-    pre { background: var(--vscode-textBlockQuote-background, rgba(127,127,127,0.12)); padding: 12px 14px; border-radius: 6px; overflow-x: auto; font-family: var(--vscode-editor-font-family, monospace); font-size: 13px; white-space: pre-wrap; }
-    table { border-collapse: collapse; width: 100%; margin-top: 10px; font-size: 12px; font-family: var(--vscode-editor-font-family, monospace); }
-    th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--vscode-panel-border, rgba(127,127,127,0.25)); }
-    .adv { margin-top: 10px; padding: 8px 10px; border-left: 3px solid var(--vscode-editorWarning-foreground, #d97706); background: rgba(217,119,6,0.08); font-size: 12px; }
-    .err { padding: 10px 12px; border-left: 3px solid var(--vscode-editorError-foreground, #ef4444); background: rgba(239,68,68,0.1); font-size: 13px; }
-    .fix { margin-top: 6px; opacity: 0.85; font-size: 12px; }
-  `;
+const PREVIEW_STYLE = `
+  body { font-family: var(--vscode-font-family, system-ui, sans-serif); color: var(--vscode-editor-foreground); background: var(--vscode-editor-background); padding: 14px 18px; line-height: 1.5; }
+  .header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 6px; }
+  h2 { margin: 0; font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  h3 { margin: 14px 0 6px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.78; }
+  .badge { font-size: 11px; font-weight: 500; padding: 1px 7px; border-radius: 10px; background: var(--vscode-badge-background, rgba(127,127,127,0.2)); color: var(--vscode-badge-foreground, inherit); }
+  .actions { display: flex; gap: 6px; }
+  button { cursor: pointer; font-size: 12px; padding: 4px 10px; border-radius: 4px; border: 1px solid var(--vscode-button-border, transparent); background: var(--vscode-button-secondaryBackground, rgba(127,127,127,0.2)); color: var(--vscode-button-secondaryForeground, inherit); }
+  button.primary { background: var(--vscode-button-background, #0e639c); color: var(--vscode-button-foreground, #fff); }
+  button:hover { opacity: 0.9; }
+  .meta { font-size: 12px; opacity: 0.78; margin-bottom: 12px; font-family: var(--vscode-editor-font-family, monospace); }
+  pre { background: var(--vscode-textBlockQuote-background, rgba(127,127,127,0.12)); padding: 12px 14px; border-radius: 6px; overflow-x: auto; font-family: var(--vscode-editor-font-family, monospace); font-size: 13px; white-space: pre-wrap; }
+  .table-wrap { overflow: auto; max-height: 62vh; border: 1px solid var(--vscode-panel-border, rgba(127,127,127,0.25)); border-radius: 6px; margin-top: 8px; }
+  table { border-collapse: collapse; width: 100%; font-size: 12px; font-family: var(--vscode-editor-font-family, monospace); }
+  th, td { text-align: left; padding: 5px 10px; border-bottom: 1px solid var(--vscode-panel-border, rgba(127,127,127,0.2)); white-space: nowrap; }
+  thead th { position: sticky; top: 0; background: var(--vscode-editorWidget-background, var(--vscode-editor-background)); border-bottom: 1px solid var(--vscode-panel-border, rgba(127,127,127,0.4)); z-index: 1; vertical-align: bottom; }
+  .col-type { display: block; font-size: 10px; font-weight: 400; opacity: 0.65; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .null { font-style: italic; opacity: 0.5; }
+  .warn { margin: 8px 0; padding: 8px 10px; border-left: 3px solid var(--vscode-editorWarning-foreground, #d97706); background: rgba(217,119,6,0.12); font-size: 12px; }
+  .adv { margin-top: 10px; padding: 8px 10px; border-left: 3px solid var(--vscode-editorWarning-foreground, #d97706); background: rgba(217,119,6,0.08); font-size: 12px; }
+  .err { padding: 10px 12px; border-left: 3px solid var(--vscode-editorError-foreground, #ef4444); background: rgba(239,68,68,0.1); font-size: 13px; margin-top: 8px; }
+  .fix { margin-top: 6px; opacity: 0.85; font-size: 12px; }
+  .footer { margin-top: 8px; font-size: 12px; opacity: 0.78; font-family: var(--vscode-editor-font-family, monospace); }
+  details { margin-top: 14px; }
+  summary { cursor: pointer; font-size: 12px; font-weight: 600; opacity: 0.85; }
+`;
 
-  if (!result.ok) {
-    return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>${style}</style></head><body>
-      <h2>${escapeHtml(result.symbol)}</h2>
-      <div class="meta">${escapeHtml(result.fileName)}</div>
-      <div class="err"><strong>Compilation failed:</strong> ${escapeHtml(result.error ?? "Unknown error")}${result.suggestion ? `<div class="fix">Fix: ${escapeHtml(result.suggestion)}</div>` : ""}</div>
-    </body></html>`;
-  }
+function renderToolbarScript(nonce?: string): { readonly csp: string; readonly script: string } {
+  if (!nonce) return { csp: "", script: "" };
+  const safeNonce = escapeHtml(nonce);
+  return {
+    csp: `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${safeNonce}';">`,
+    script: `<script nonce="${safeNonce}">
+      const vscodeApi = typeof acquireVsCodeApi === "function" ? acquireVsCodeApi() : null;
+      for (const btn of document.querySelectorAll("button[data-action]")) {
+        btn.addEventListener("click", () => {
+          if (vscodeApi) vscodeApi.postMessage({ type: btn.getAttribute("data-action") });
+        });
+      }
+    </script>`,
+  };
+}
 
-  const paramEntries = Object.entries(result.params ?? {});
+function renderParamsAndAdvisories(
+  params?: Readonly<Record<string, unknown>>,
+  advisories?: readonly { readonly code: string; readonly message: string }[],
+): string {
+  const paramEntries = Object.entries(params ?? {});
   const paramsHtml = paramEntries.length
     ? `<h3>Bound Parameters (${paramEntries.length})</h3><table><thead><tr><th>Name</th><th>Value</th></tr></thead><tbody>${paramEntries
         .map(([k, v]) => `<tr><td>${escapeHtml(k)}</td><td>${escapeHtml(typeof v === "string" ? v : JSON.stringify(v))}</td></tr>`)
         .join("")}</tbody></table>`
     : `<div class="meta">No bound parameters.</div>`;
 
-  const advHtml = (result.advisories ?? [])
+  const advHtml = (advisories ?? [])
     .map((a) => `<div class="adv"><strong>${escapeHtml(a.code)}</strong>: ${escapeHtml(a.message)}</div>`)
     .join("");
+  return `${paramsHtml}${advHtml}`;
+}
 
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>${style}</style></head><body>
-    <h2>${escapeHtml(result.symbol)}</h2>
+/** Render a theme-aware VS Code Webview HTML document for a compiled SQL preview result. */
+export function renderSqlPreviewHtml(result: SqlPreviewResult, opts?: { readonly nonce?: string }): string {
+  const title = `${result.symbol} — chdf SQL Preview`;
+  const { csp, script } = renderToolbarScript(opts?.nonce);
+  const actionsHtml = opts?.nonce
+    ? `<div class="actions"><button class="primary" data-action="previewRows">Preview Rows</button></div>`
+    : "";
+
+  if (!result.ok) {
+    return `<!DOCTYPE html><html><head><meta charset="utf-8">${csp}<title>${escapeHtml(title)}</title><style>${PREVIEW_STYLE}</style></head><body>
+      <div class="header"><h2>${escapeHtml(result.symbol)}</h2>${actionsHtml}</div>
+      <div class="meta">${escapeHtml(result.fileName)}</div>
+      <div class="err"><strong>Compilation failed:</strong> ${escapeHtml(result.error ?? "Unknown error")}${result.suggestion ? `<div class="fix">Fix: ${escapeHtml(result.suggestion)}</div>` : ""}</div>
+      ${script}
+    </body></html>`;
+  }
+
+  return `<!DOCTYPE html><html><head><meta charset="utf-8">${csp}<title>${escapeHtml(title)}</title><style>${PREVIEW_STYLE}</style></head><body>
+    <div class="header"><h2>${escapeHtml(result.symbol)} <span class="badge">SQL</span></h2>${actionsHtml}</div>
     <div class="meta">${escapeHtml(result.fileName)}${result.planHash ? ` · planHash ${escapeHtml(result.planHash.slice(0, 12))}` : ""}</div>
     <pre>${escapeHtml(formatPreviewSql(result.sql ?? ""))}</pre>
-    ${paramsHtml}
-    ${advHtml}
+    ${renderParamsAndAdvisories(result.params, result.advisories)}
+    ${script}
+  </body></html>`;
+}
+
+/** Render a theme-aware VS Code Webview HTML document for executed result rows alongside optional SQL details. */
+export function renderRowsPreviewHtml(result: RowsPreviewResult, opts?: { readonly nonce?: string }): string {
+  const title = `${result.symbol} — chdf Result Preview`;
+  const { csp, script } = renderToolbarScript(opts?.nonce);
+  const actionsHtml = opts?.nonce
+    ? `<div class="actions"><button class="primary" data-action="previewRows">Refresh Rows</button><button data-action="previewSql">SQL Only</button></div>`
+    : "";
+  const modeBadge = result.mode ? ` <span class="badge">${escapeHtml(result.mode)}</span>` : "";
+
+  const sqlDetailsHtml = result.sql
+    ? `<details${result.ok ? "" : " open"}><summary>Compiled SQL${result.planHash ? ` · planHash ${escapeHtml(result.planHash.slice(0, 12))}` : ""}</summary><pre>${escapeHtml(formatPreviewSql(result.sql))}</pre>${renderParamsAndAdvisories(result.params, result.advisories)}</details>`
+    : "";
+
+  if (!result.ok) {
+    return `<!DOCTYPE html><html><head><meta charset="utf-8">${csp}<title>${escapeHtml(title)}</title><style>${PREVIEW_STYLE}</style></head><body>
+      <div class="header"><h2>${escapeHtml(result.symbol)}${modeBadge}</h2>${actionsHtml}</div>
+      <div class="meta">${escapeHtml(result.fileName)}</div>
+      <div class="err"><strong>Preview failed:</strong> ${escapeHtml(result.error ?? "Unknown error")}${result.suggestion ? `<div class="fix">Fix: ${escapeHtml(result.suggestion)}</div>` : ""}</div>
+      ${sqlDetailsHtml}
+      ${script}
+    </body></html>`;
+  }
+
+  const cols = result.columns ?? [];
+  const rows = result.rows ?? [];
+  const warnHtml =
+    result.complete === false
+      ? `<div class="warn"><strong>WARNING: INCOMPLETE RESULT</strong> — truncated at ${rows.length} row${rows.length === 1 ? "" : "s"} (more rows exist; limit ${result.limit}).</div>`
+      : result.complete === "unknown"
+        ? `<div class="warn"><strong>WARNING: COMPLETENESS UNKNOWN</strong> — server overflow mode(s) may have truncated this result.</div>`
+        : "";
+
+  const truncCell = (s: string, max = 80): string => (s.length <= max ? s : `${s.slice(0, max - 1)}…`);
+  const headHtml = cols
+    .map(
+      (c) =>
+        `<th class="${c.rightAligned ? "num" : ""}">${escapeHtml(c.name)}<span class="col-type">${escapeHtml(c.typeText)}</span></th>`,
+    )
+    .join("");
+  const bodyHtml = rows.length
+    ? rows
+        .map(
+          (r) =>
+            `<tr>${r
+              .map((cell, ci) => {
+                const cls = cols[ci]?.rightAligned ? "num" : "";
+                if (cell === null) return `<td class="${cls}"><span class="null">NULL</span></td>`;
+                const shown = truncCell(cell);
+                const tip = shown !== cell ? ` title="${escapeHtml(cell)}"` : "";
+                return `<td class="${cls}"${tip}>${escapeHtml(shown)}</td>`;
+              })
+              .join("")}</tr>`,
+        )
+        .join("")
+    : `<tr><td colspan="${Math.max(1, cols.length)}" class="null">(0 rows)</td></tr>`;
+
+  const footerParts: string[] = [
+    `${rows.length} row${rows.length === 1 ? "" : "s"}${result.totalRows !== undefined && result.totalRows > rows.length ? ` of ${result.totalRows}` : ""} × ${cols.length} col${cols.length === 1 ? "" : "s"}`,
+    result.complete === true ? "complete" : result.complete === false ? "incomplete (limit)" : "completeness unknown",
+  ];
+  if (result.cache && result.cache !== "none") footerParts.push(`cache: ${result.cache}`);
+  if (result.elapsedMs !== undefined) footerParts.push(`${result.elapsedMs < 100 ? result.elapsedMs.toFixed(1) : Math.round(result.elapsedMs)} ms`);
+  if (result.rowsRead) footerParts.push(`${result.rowsRead} rows read`);
+  if (result.bytesRead) footerParts.push(result.bytesRead);
+
+  return `<!DOCTYPE html><html><head><meta charset="utf-8">${csp}<title>${escapeHtml(title)}</title><style>${PREVIEW_STYLE}</style></head><body>
+    <div class="header"><h2>${escapeHtml(result.symbol)}${modeBadge}</h2>${actionsHtml}</div>
+    <div class="meta">${escapeHtml(result.fileName)}</div>
+    ${warnHtml}
+    <div class="table-wrap"><table><thead><tr>${headHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>
+    <div class="footer">${escapeHtml(footerParts.join(" · "))}</div>
+    ${sqlDetailsHtml}
+    ${script}
   </body></html>`;
 }
 
@@ -263,6 +420,223 @@ try {
         symbol: symbolName ?? "(query)",
         fileName: filePath,
         error: (stderr || err?.message || "Failed to evaluate query module.").trim(),
+      });
+    });
+  });
+}
+
+/**
+ * Execute an exported `Table`, `LocalFrame`, or `Frame` from `filePath` in an isolated Node
+ * subprocess and return up to `limit` formatted rows plus ClickHouse types and telemetry.
+ */
+export function runChainPreview(
+  filePath: string,
+  symbolName?: string,
+  opts?: RunPreviewOptions,
+): Promise<RowsPreviewResult> {
+  const limit = Math.max(1, Math.min(500, Math.floor(opts?.limit ?? 20)));
+  const nodeBinary = opts?.nodeBinary ?? process.execPath;
+  const previewUrl = (opts?.url ?? "").trim();
+  const useLocalChdb = opts?.useLocalChdb !== false;
+  const fileUrl = pathToFileURL(resolve(filePath)).href;
+  const cwd = opts?.cwd ?? resolve(filePath, "..");
+
+  const script = `
+const mod = await import(${JSON.stringify(fileUrl)});
+const wanted = ${JSON.stringify(symbolName ?? "")};
+const limit = ${JSON.stringify(limit)};
+const previewUrl = ${JSON.stringify(previewUrl)} || (process.env.CHDF_URL || "").trim();
+const useLocalChdb = ${JSON.stringify(useLocalChdb)};
+const isTable = (v) => v !== null && typeof v === "object" && typeof v.col === "function" && Array.isArray(v.columns) && typeof v.numRows === "number";
+const isFrame = (v) => v !== null && typeof v === "object" && typeof v.sql === "function" && typeof v.toIR === "function";
+const isLocalFrame = (v) => v !== null && typeof v === "object" && !isFrame(v) && typeof v.head === "function" && typeof v.collect === "function";
+const isPreviewable = (v) => isTable(v) || isLocalFrame(v) || isFrame(v);
+
+let name = wanted;
+let target = wanted ? mod[wanted] : undefined;
+if (!isPreviewable(target)) {
+  for (const [k, v] of Object.entries(mod)) {
+    if (isPreviewable(v)) { name = k; target = v; break; }
+  }
+}
+if (!isPreviewable(target)) {
+  console.log(JSON.stringify({
+    ok: false,
+    symbol: name || "(none)",
+    fileName: ${JSON.stringify(filePath)},
+    limit,
+    error: "No exported chdf Frame, LocalFrame, or Table found in this file.",
+  }));
+  process.exit(0);
+}
+
+const formatCount = (n) => {
+  const num = Number(n);
+  if (!Number.isFinite(num)) return String(n);
+  const abs = Math.abs(num);
+  if (abs < 1000) return String(n);
+  const units = ["", "K", "M", "B", "T"];
+  let val = abs, idx = 0;
+  while (val >= 1000 && idx < units.length - 1) { val /= 1000; idx++; }
+  return (num < 0 ? "-" : "") + val.toFixed(1).replace(/\\.0$/, "") + units[idx];
+};
+const formatBytes = (b) => {
+  const num = Number(b);
+  if (!Number.isFinite(num)) return String(b);
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let val = Math.abs(num), idx = 0;
+  while (val >= 1024 && idx < units.length - 1) { val /= 1024; idx++; }
+  return (num < 0 ? "-" : "") + (val >= 100 ? Math.round(val) : val.toFixed(1).replace(/\\.0$/, "")) + " " + units[idx];
+};
+const isNumType = (t) => /^(?:Nullable\\()?(?:LowCardinality\\()?(?:U?Int(?:8|16|32|64|128|256)|Float(?:32|64)|Decimal)/.test(t || "");
+const fmtCell = (v) => {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "string") return v;
+  if (typeof v === "bigint") return v.toString();
+  if (typeof v === "number") return Object.is(v, -0) ? "-0" : String(v);
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (v instanceof Date) return v.toISOString();
+  if (typeof v === "object" && typeof v.text === "string") return v.text;
+  try {
+    return JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? x.toString() : x));
+  } catch {
+    return String(v);
+  }
+};
+const extractTable = (table, mode, extra = {}) => {
+  const totalRows = table.numRows;
+  const shown = Math.min(totalRows, limit);
+  const columns = table.columns.map((c) => ({
+    name: c.name,
+    typeText: c.typeText || "",
+    rightAligned: isNumType(c.typeText),
+  }));
+  const colObjs = table.columns.map((c) => table.col(c.name));
+  const rows = [];
+  for (let r = 0; r < shown; r++) {
+    rows.push(colObjs.map((col) => fmtCell(col.get(r))));
+  }
+  const meta = table.meta || {};
+  const stats = meta.stats || {};
+  return {
+    ok: true,
+    symbol: name,
+    fileName: ${JSON.stringify(filePath)},
+    mode,
+    limit,
+    columns,
+    rows,
+    numRows: shown,
+    totalRows,
+    complete: totalRows > shown ? false : (meta.complete ?? true),
+    ...(meta.cache && meta.cache !== "none" ? { cache: meta.cache } : {}),
+    ...(stats.elapsedMs !== undefined ? { elapsedMs: stats.elapsedMs } : {}),
+    ...(stats.rowsRead !== undefined ? { rowsRead: formatCount(stats.rowsRead) } : {}),
+    ...(stats.bytesRead !== undefined ? { bytesRead: formatBytes(stats.bytesRead) } : {}),
+    ...extra,
+  };
+};
+
+try {
+  if (isTable(target)) {
+    console.log(JSON.stringify(extractTable(target, "table")));
+    process.exit(0);
+  }
+  if (isLocalFrame(target)) {
+    const table = target.head(limit);
+    console.log(JSON.stringify(extractTable(table, "local")));
+    process.exit(0);
+  }
+
+  const compiled = target.sql();
+  const advisories = typeof target.advise === "function" ? target.advise().map((a) => ({ code: a.code, message: a.message })) : [];
+  const params = {};
+  for (const [k, v] of Object.entries(compiled.params ?? {})) {
+    params[k] = typeof v === "bigint" ? v.toString() : v;
+  }
+  const sqlExtra = { sql: compiled.sql, params, planHash: compiled.planHash, advisories };
+
+  const tryDirect = !previewUrl;
+  if (tryDirect) {
+    try {
+      const table = await target.head(limit);
+      console.log(JSON.stringify(extractTable(table, "attached", sqlExtra)));
+      process.exit(0);
+    } catch (err) {
+      if (!(err && typeof err === "object" && (err.code === "E-OFFLINE" || err.code === "E-DETACHED"))) throw err;
+    }
+  }
+
+  let conn;
+  try {
+    if (previewUrl) {
+      const chdfMod = await import("@chdf/chdf");
+      conn = await chdfMod.connect({ url: previewUrl });
+      const table = await conn.attach(target).head(limit);
+      console.log(JSON.stringify(extractTable(table, "remote", sqlExtra)));
+      process.exit(0);
+    }
+    if (useLocalChdb) {
+      try {
+        const chdbMod = await import("@chdf/chdf/chdb");
+        conn = await chdbMod.connectLocal();
+        const table = await conn.attach(target).head(limit);
+        console.log(JSON.stringify(extractTable(table, "chdb", sqlExtra)));
+        process.exit(0);
+      } catch (localErr) {
+        console.log(JSON.stringify({
+          ok: false,
+          symbol: name,
+          fileName: ${JSON.stringify(filePath)},
+          limit,
+          ...sqlExtra,
+          error: "Exported Frame is offline and could not execute locally: " + (localErr instanceof Error ? localErr.message : String(localErr)),
+          suggestion: "Attach the frame via connect(), set chdf.previewUrl (or CHDF_URL), or install optional peer dependency chdb.",
+        }));
+        process.exit(0);
+      }
+    }
+    console.log(JSON.stringify({
+      ok: false,
+      symbol: name,
+      fileName: ${JSON.stringify(filePath)},
+      limit,
+      ...sqlExtra,
+      error: "Exported Frame is offline and needs a ClickHouse connection to preview rows.",
+      suggestion: "Attach the frame via connect(), or configure chdf.previewUrl (or CHDF_URL).",
+    }));
+  } finally {
+    if (conn && typeof conn.disconnect === "function") await conn.disconnect();
+  }
+} catch (err) {
+  console.log(JSON.stringify({
+    ok: false,
+    symbol: name,
+    fileName: ${JSON.stringify(filePath)},
+    limit,
+    error: err instanceof Error ? err.message : String(err),
+    suggestion: err && typeof err === "object" && typeof err.suggestion === "string" ? err.suggestion : undefined,
+  }));
+}
+`;
+
+  return new Promise((resolvePromise) => {
+    execFile(nodeBinary, ["--input-type=module", "-e", script], { cwd, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const line = stdout.trim().split(/\r?\n/).pop() ?? "";
+      if (line.startsWith("{")) {
+        try {
+          resolvePromise(JSON.parse(line) as RowsPreviewResult);
+          return;
+        } catch {
+          // fall through to generic error
+        }
+      }
+      resolvePromise({
+        ok: false,
+        symbol: symbolName ?? "(query)",
+        fileName: filePath,
+        limit,
+        error: (stderr || err?.message || "Failed to execute query module.").trim(),
       });
     });
   });

@@ -572,7 +572,7 @@ Iterative pack algorithms MUST return structured diagnostics (for example, `{ va
 
 ### 5.7 Local execution
 
-`toLocal(table)` (exported from `chdf`, §3.2, decisions 0097, 0118) executes a fixed, parity-tested subset of verbs in memory over an already fetched `Table`: `filter`, `select`, `drop`, `rename`, `assign`, `distinct`, `sortBy`, `limit` (with optional `offset`), `head`, `groupBy().agg()` with `count`, `sum`, `min`, `max`, and `mean`, and `join`/`leftJoin` (`inner`, `left`, `semi`, `anti` over scalar equi-join keys). Every supported operation is parity-tested against ClickHouse on the fixture suite. Unsupported verbs or kernels fail with `E-UNSUPPORTED-LOCAL`. `toLocal()` is not intended as a general local SQL engine.
+`toLocal(table)` (exported from `chdf`, §3.2, decisions 0097, 0118, 0122) executes a fixed, parity-tested subset of verbs in memory over an already fetched `Table`: `filter`, `select`, `drop`, `rename`, `assign`, `distinct`, `sortBy`, `limit` (with optional `offset`), `head`, `show`, `groupBy().agg()` with `count`, `sum`, `min`, `max`, and `mean`, and `join`/`leftJoin` (`inner`, `left`, `semi`, `anti` over scalar equi-join keys). Every supported operation is parity-tested against ClickHouse on the fixture suite. Unsupported verbs or kernels fail with `E-UNSUPPORTED-LOCAL`. `toLocal()` is not intended as a general local SQL engine.
 
 ---
 

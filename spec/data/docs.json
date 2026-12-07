@@ -683,9 +683,9 @@
       "example": "semanticOverlay(conn, overlay)"
     },
     "toLocal": {
-      "summary": "Wrap a materialized `Table` for zero-network client-side `filter`, `select`, `assign`, `drop`, `rename`, `distinct`, `sortBy`, `limit`, `head`, `groupBy().agg()`, and `join`/`leftJoin`.",
+      "summary": "Wrap a materialized `Table` for zero-network client-side `filter`, `select`, `assign`, `drop`, `rename`, `distinct`, `sortBy`, `limit`, `head`, `show`, `groupBy().agg()`, and `join`/`leftJoin`.",
       "signature": "toLocal(table)",
-      "example": "toLocal(tbl).filter((r) => r.price.gt(500000)).collect()"
+      "example": "toLocal(tbl).filter((r) => r.price.gt(500000)).show(5)"
     },
     "toSource": {
       "summary": "Format a chdf Plan as canonical readable TypeScript chain source code.",

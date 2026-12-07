@@ -302,6 +302,7 @@ built     LocalFrame.distinct
 built     LocalFrame.sortBy
 built     LocalFrame.limit
 built     LocalFrame.head
+built     LocalFrame.show
 built     LocalFrame.groupBy
 built     LocalFrame.join
 built     LocalFrame.leftJoin
