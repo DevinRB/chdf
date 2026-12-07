@@ -714,13 +714,16 @@ export declare const otel: OtelNamespace;
 
 export interface ChdfPluginConfig {
   readonly catalog?: string;
+  readonly projectRoot?: string;
   readonly disableHoverSimplification?: boolean;
   readonly disableFormulaDiagnostics?: boolean;
+  readonly inlayHints?: boolean;
 }
 
 export interface FormulaColumnInfo {
   readonly name: string;
   readonly typeText: string;
+  readonly symbol?: ts.Symbol;
 }
 
 export interface FormulaDiagnostic {
@@ -728,6 +731,7 @@ export interface FormulaDiagnostic {
   readonly message: string;
   readonly start: number;
   readonly length: number;
+  readonly replacement?: { readonly title: string; readonly newText: string; readonly spanStart?: number; readonly spanLength?: number };
 }
 
 export declare const CHDF_DIAG_FORMULA_SYNTAX: 98001;
@@ -740,12 +744,14 @@ export declare function simplifyChdfQuickInfo(
   rawDisplay: string,
   symbolName: string,
   existingDocs: string,
+  frameColumns?: readonly FormulaColumnInfo[],
 ): { readonly display: string; readonly docs: string } | null;
 
 export declare function analyzeFormulaTemplate(
   tagKind: "expr" | "where",
   segments: { readonly strings: readonly string[]; readonly segmentStarts: readonly number[] },
   columns: readonly FormulaColumnInfo[],
+  tagStart?: number,
 ): FormulaDiagnostic[];
 
 export declare function getFormulaCompletions(
@@ -765,12 +771,16 @@ export declare function createChdfLanguageServiceProxy(
   tsLib: typeof ts,
   ls: ts.LanguageService,
   config?: ChdfPluginConfig,
+  projectRoot?: string,
 ): ts.LanguageService;
 
 export declare function init(modules: { readonly typescript: typeof ts }): {
-  create(info: { readonly languageService: ts.LanguageService; readonly config?: ChdfPluginConfig }): ts.LanguageService;
+  create(info: {
+    readonly languageService: ts.LanguageService;
+    readonly config?: ChdfPluginConfig;
+    readonly project?: { getCurrentDirectory?(): string };
+  }): ts.LanguageService;
 };
-
 export default init;
 `,
   );

@@ -138,17 +138,17 @@ All 323 / 323 contract members are built with zero runtime dependencies across t
 | `@chdf/chdf/guide` | Optional DSL reference & plain-English function explanations (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) rendered from [`spec/data/`](spec/data/), extensible with custom workspace docs (0 B in core) | ~26.5 kB |
 | `@chdf/chdf/packs/qf` | Quantitative finance & volatility analytics pack (`qf.*`: Black-Scholes, Greeks, IV solver, forward/event vol, variance/correlation swaps, execution vs mid, drawdowns, Sharpe/Sortino/Calmar) | optional subpath |
 | `@chdf/chdf/packs/otel` | OpenTelemetry traces, logs, and metrics analytics pack (`otel.*`: RED metrics, latency percentiles, slow/error spans, trace trees, service map) | optional subpath |
-| `@chdf/chdf/ts-plugin` | TypeScript Language Service plugin for VS Code / IDEs: simplified `Frame`/`Expr` hovers + `chdf/guide` summaries, ``expr``/``where`` column/built-in completions & diagnostics, and `fn.*`/`aggFn.*` IntelliSense | IDE plugin |
+| `@chdf/chdf/ts-plugin` | TypeScript Language Service plugin for VS Code / JetBrains / Neovim / Zed: schema-card `Frame` hovers + `chdf/guide` summaries, ``expr``/``where`` completions, hovers, Go-to-Definition, `Cmd+.` Quick Fixes, semantic highlighting, opt-in inlay hints, and reloading `catalog.json` `fn.*`/`aggFn.*` IntelliSense | IDE plugin |
 | `@chdf/chdf/chdb` | Embedded in-process ClickHouse transport (`createChdbTransport`, `connectLocal`) via optional peer `chdb` for zero-server local analytics in Node & CLI | Node (optional `chdb`) |
 | `@chdf/chdf/sources` | L8-safe, schema-discovering local file & federated DB source builders (`file`, `url`, `s3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `snapshotFromSource`) | optional subpath |
 | `@chdf/chdf/io` | Pure client-side & browser Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`) for `toLocal()` & lossless export | optional subpath |
 
-Enable IDE IntelliSense inside ``expr`...` `` / ``where`...` `` and simplified hovers in `tsconfig.json` (in VS Code / Cursor, select **TypeScript: Select TypeScript Version → Use Workspace Version** so `tsserver` loads project plugins):
+Enable IDE IntelliSense inside ``expr`...` `` / ``where`...` ``, schema-card hovers, `Cmd+.` Quick Fixes, and optional schema-diff inlay hints in `tsconfig.json` (in VS Code / Cursor, select **TypeScript: Select TypeScript Version → Use Workspace Version** so `tsserver` loads project plugins):
 
 ```json
 {
   "compilerOptions": {
-    "plugins": [{ "name": "@chdf/chdf/ts-plugin", "catalog": "./catalog.json" }]
+    "plugins": [{ "name": "@chdf/chdf/ts-plugin", "catalog": "./catalog.json", "inlayHints": true }]
   }
 }
 ```

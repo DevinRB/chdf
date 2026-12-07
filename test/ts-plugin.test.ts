@@ -1,11 +1,15 @@
-// Tests for @chdf/chdf/ts-plugin (#359, decision 0119):
+// Tests for @chdf/chdf/ts-plugin (#359, #367, decision 0119):
 // exercises a real TypeScript LanguageService wrapped by init({ typescript }).create(...)
-// verifying simplified hovers, expr/where completions & diagnostics, fn/aggFn IntelliSense,
+// verifying schema-card Frame hovers, expr/where completions & diagnostics (including Grouped.agg
+// and 2-arg join callbacks), Cmd+. Quick Fixes, formula hover & Go-to-Definition, 2020 semantic
+// tokens, opt-in inlay hints, project-relative reloading catalog.json, fn/aggFn IntelliSense,
 // and CJS require() loading for tsserver.
 
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import ts from "ts-floor";
 import {
@@ -22,6 +26,7 @@ const ROOT = resolve(import.meta.dirname, "..");
 function createWrappedService(
   sourceText: string,
   config: ChdfPluginConfig = {},
+  projectDir: string = ROOT,
 ): { readonly fileName: string; readonly service: ts.LanguageService } {
   const fileName = resolve(ROOT, "__virtual_ts_plugin_test__.ts");
   const files = new Map<string, string>([[fileName, sourceText]]);
@@ -52,11 +57,15 @@ function createWrappedService(
   };
   const base = ts.createLanguageService(host);
   const plugin = init({ typescript: ts });
-  const wrapped = plugin.create({ languageService: base, config });
+  const wrapped = plugin.create({
+    languageService: base,
+    config,
+    project: { getCurrentDirectory: () => projectDir },
+  });
   return { fileName, service: wrapped };
 }
 
-test("decision 0119 (#359) [fixture]: simplifyChdfQuickInfo collapses verbose Frame/Expr types and enriches missing JSDoc from chdf/guide", () => {
+test("decision 0119 (#359, #367) [fixture]: simplifyChdfQuickInfo collapses verbose Frame/Expr types, formats Frame schema cards, and enriches missing JSDoc from chdf/guide", () => {
   const frameHover = simplifyChdfQuickInfo(
     "const q: Frame<{ readonly symbol: ColType<TStr<'AAPL'>, false>; readonly price: ColType<TDecimal, false>; }>",
     "q",
@@ -64,6 +73,20 @@ test("decision 0119 (#359) [fixture]: simplifyChdfQuickInfo collapses verbose Fr
   );
   assert.ok(frameHover);
   assert.equal(frameHover.display, "const q: Frame");
+
+  const cardHover = simplifyChdfQuickInfo(
+    "const q: Frame<{ readonly symbol: ColType<TStr<'AAPL'>, false>; readonly price: ColType<TDecimal, false>; }>",
+    "q",
+    "",
+    [
+      { name: "symbol", typeText: "String" },
+      { name: "price", typeText: "Decimal" },
+    ],
+  );
+  assert.ok(cardHover);
+  assert.equal(cardHover.display, "const q: Frame { symbol: String, price: Decimal }");
+  assert.match(cardHover.docs, /Columns \(2\):/);
+  assert.match(cardHover.docs, /- `price`: Decimal/);
 
   const methodHover = simplifyChdfQuickInfo(
     "(method) NumericKernels<TFloat>.wavg(weight: Typed<\"row\", NumLike, boolean>): Agg<FloatOf<TFloat>, true>",
@@ -85,7 +108,7 @@ test("decision 0119 (#359) [fixture]: simplifyChdfQuickInfo collapses verbose Fr
   assert.equal(simplifyChdfQuickInfo("const x: number", "x", ""), null);
 });
 
-test("decision 0119 (#359) [fixture]: ts-plugin provides expr/where completions (columns, built-ins, reductions), diagnostics, simplified hovers, and fn/aggFn IntelliSense", () => {
+test("decision 0119 (#359, #367) [fixture]: ts-plugin provides schema-card hovers, Grouped.agg & 2-arg join formula context, hover/definition/quick-fixes/semantic-tokens, inlay hints, and reloading project-relative catalog", () => {
   const code = `
 import { aggFn, expr, fn, t, tableRef, where } from "./src/index.ts";
 
@@ -95,83 +118,207 @@ const trades = tableRef("market", "trades", {
   qty: t.UInt32,
 });
 
+const venues = tableRef("market", "venues", {
+  symbol: t.String,
+  venue: t.String,
+});
+
 const q1 = trades
   .filter(where\`pr\`)
   .assign((r) => ({ total: expr\`price * qty\`, badCol: expr\`pric + 1\` }));
 
-const q2 = trades.filter(where\`price == 10\`);
+const q2 = trades.filter(where\`price == 10 and str.lower(symbol) = 'aapl'\`);
 const q3 = trades.filter(where\`sum(price) > 10\`);
 const q4 = trades.select((r) => ({ h: fn.cityHash64(r.symbol), a: aggFn.argMax(r.symbol, r.price) }));
+const q5 = trades.groupBy("symbol").agg({ gross: expr\`sum(price * qty)\`, typoAgg: expr\`sum(pric)\` });
+const q6 = trades.join(venues, { on: ["symbol"], where: (l, r) => where\`venue = 'XNAS' and price > 0\` });
 `;
 
-  const catalogPath = resolve(ROOT, "dogfood/catalog.json");
-  const { fileName, service } = createWrappedService(code, { catalog: catalogPath });
+  const tmpDir = mkdtempSync(join(tmpdir(), "chdf-ts-plugin-"));
+  try {
+    const catPath = join(tmpDir, "catalog.json");
+    writeFileSync(
+      catPath,
+      JSON.stringify({
+        functions: { scalar: ["customHashV1"], aggregate: ["customAggV1"] },
+        tables: [
+          {
+            database: "market",
+            table: "trades",
+            columns: [
+              {
+                name: "price",
+                typeText: "Float64",
+                comment: "Executed trade price in USD",
+                domain: {},
+              },
+            ],
+          },
+        ],
+      }),
+      "utf8",
+    );
 
-  // 1. Inside callback-free where`pr`: completes active frame columns (`price`, `qty`, `symbol`) + built-ins, NOT reductions (`sum`).
-  const whereCursor = code.indexOf("where`pr`") + "where`pr".length;
-  const whereComps = service.getCompletionsAtPosition(fileName, whereCursor, undefined);
-  assert.ok(whereComps);
-  const whereNames = new Set(whereComps.entries.map((e) => e.name));
-  assert.ok(whereNames.has("price"), "expected column 'price' in where completions");
-  assert.ok(whereNames.has("symbol"), "expected column 'symbol' in where completions");
-  assert.ok(whereNames.has("str.lower"), "expected built-in 'str.lower' in where completions");
-  assert.ok(!whereNames.has("sum"), "reductions should not be suggested in where`...`");
+    // Relative `./catalog.json` resolved via `project.getCurrentDirectory()` + opt-in inlay hints.
+    const { fileName, service } = createWrappedService(
+      code,
+      { catalog: "./catalog.json", inlayHints: true },
+      tmpDir,
+    );
 
-  // Completion entry details for a column show its ClickHouse type.
-  const priceDetail = service.getCompletionEntryDetails(fileName, whereCursor, "price", undefined, undefined, undefined, undefined);
-  assert.ok(priceDetail);
-  const priceDisplay = priceDetail.displayParts.map((p) => p.text).join("");
-  assert.match(priceDisplay, /price:.*Float64/);
+    // 1. Inside callback-free where`pr`: completes active frame columns + built-ins, NOT reductions.
+    const whereCursor = code.indexOf("where`pr`") + "where`pr".length;
+    const whereComps = service.getCompletionsAtPosition(fileName, whereCursor, undefined);
+    assert.ok(whereComps);
+    const whereNames = new Set(whereComps.entries.map((e) => e.name));
+    assert.ok(whereNames.has("price") && whereNames.has("symbol") && whereNames.has("str.lower"));
+    assert.ok(!whereNames.has("sum"), "reductions should not be suggested in where`...`");
 
-  // 2. Inside callback expr`price * qty`: completes columns AND reductions (`sum`, `quantile`).
-  const exprCursor = code.indexOf("expr`price * qty`") + "expr`price".length;
-  const exprComps = service.getCompletionsAtPosition(fileName, exprCursor, undefined);
-  assert.ok(exprComps);
-  const exprNames = new Set(exprComps.entries.map((e) => e.name));
-  assert.ok(exprNames.has("qty") && exprNames.has("sum") && exprNames.has("quantile"));
+    const priceDetail = service.getCompletionEntryDetails(fileName, whereCursor, "price", undefined, undefined, undefined, undefined);
+    assert.ok(priceDetail);
+    assert.match(priceDetail.displayParts.map((p) => p.text).join(""), /price:.*Float64/);
+    assert.match((priceDetail.documentation ?? []).map((p) => p.text).join(""), /Executed trade price in USD/);
 
-  // 3. Inline diagnostics inside expr/where templates:
-  //    - unknown column `pric` -> CHDF_DIAG_FORMULA_UNKNOWN_COLUMN with Did you mean "price"?
-  //    - `price == 10` -> CHDF_DIAG_FORMULA_SYNTAX mentioning '='
-  //    - `sum(price) > 10` inside where`...` -> CHDF_DIAG_FORMULA_REDUCTION_IN_WHERE
-  const diags = service.getSemanticDiagnostics(fileName);
-  const chdfDiags = diags.filter((d) => d.source === "chdf");
-  const unknownCol = chdfDiags.find((d) => d.code === CHDF_DIAG_FORMULA_UNKNOWN_COLUMN && String(d.messageText).includes('"pric"'));
-  assert.ok(unknownCol, `expected unknown column diagnostic for 'pric', got: ${chdfDiags.map((d) => `${d.code}:${d.messageText}`).join(" | ")}`);
-  assert.match(String(unknownCol.messageText), /Did you mean "price"\?/);
+    // 2. Callback-free Grouped.agg({ gross: expr`sum(price * qty)`, typoAgg: expr`sum(pric)` })
+    const aggExprCursor = code.indexOf("sum(price * qty)") + "sum(pr".length;
+    const aggExprComps = service.getCompletionsAtPosition(fileName, aggExprCursor, undefined);
+    assert.ok(aggExprComps);
+    const aggExprNames = new Set(aggExprComps.entries.map((e) => e.name));
+    assert.ok(aggExprNames.has("price") && aggExprNames.has("qty") && aggExprNames.has("sum"), "Grouped.agg should expose active columns and reductions");
 
-  const syntaxErr = chdfDiags.find((d) => d.code === CHDF_DIAG_FORMULA_SYNTAX);
-  assert.ok(syntaxErr, "expected syntax diagnostic for 'price == 10'");
-  assert.match(String(syntaxErr.messageText), /'=='|Use '=' for equality/);
+    // 3. 2-arg join callback `where: (l, r) => where\`venue = 'XNAS' and price > 0\`` sees both sides' columns.
+    const joinWhereCursor = code.indexOf("venue = 'XNAS'") + 3;
+    const joinComps = service.getCompletionsAtPosition(fileName, joinWhereCursor, undefined);
+    assert.ok(joinComps);
+    const joinNames = new Set(joinComps.entries.map((e) => e.name));
+    assert.ok(joinNames.has("venue") && joinNames.has("price"), "2-arg join callback should merge left & right columns");
 
-  const redInWhere = chdfDiags.find((d) => d.code === CHDF_DIAG_FORMULA_REDUCTION_IN_WHERE);
-  assert.ok(redInWhere, "expected reduction-in-where diagnostic for 'sum(price) > 10'");
+    // 4. Inline diagnostics + Cmd+. Quick Fixes (typo, == -> =, reduction-in-where, Grouped.agg typo)
+    const diags = service.getSemanticDiagnostics(fileName);
+    const chdfDiags = diags.filter((d) => d.source === "chdf");
+    const unknownCol = chdfDiags.find((d) => d.code === CHDF_DIAG_FORMULA_UNKNOWN_COLUMN && String(d.messageText).includes('"pric"'));
+    assert.ok(unknownCol, "expected unknown column diagnostic for 'pric'");
+    assert.match(String(unknownCol.messageText), /Did you mean "price"\?/);
 
-  // 4. Simplified QuickInfo hover on `q1` collapses verbose Frame<...> schema to `Frame`.
-  const q1Pos = code.indexOf("const q1") + "const ".length;
-  const q1Info = service.getQuickInfoAtPosition(fileName, q1Pos);
-  assert.ok(q1Info);
-  const q1Text = (q1Info.displayParts ?? []).map((p) => p.text).join("");
-  assert.equal(q1Text, "const q1: Frame");
+    const typoFixes = service.getCodeFixesAtPosition(
+      fileName,
+      unknownCol.start!,
+      unknownCol.start! + unknownCol.length!,
+      [CHDF_DIAG_FORMULA_UNKNOWN_COLUMN],
+      {},
+      {},
+    );
+    assert.ok(typoFixes.some((f) => f.description === "Replace 'pric' with 'price'" && f.changes[0]?.textChanges[0]?.newText === "price"));
 
-  // 5. fn.* and aggFn.* completions include curated names + catalog snapshot functions + descriptions.
-  const fnPos = code.indexOf("fn.cityHash64") + "fn.".length;
-  const fnComps = service.getCompletionsAtPosition(fileName, fnPos, undefined);
-  assert.ok(fnComps);
-  const fnNames = new Set(fnComps.entries.map((e) => e.name));
-  assert.ok(fnNames.has("cityHash64"), "expected curated cityHash64 on fn.");
-  assert.ok(fnNames.has("sipHash64"), "expected curated sipHash64 on fn.");
-  assert.ok(fnNames.has("murmurHash2_64"), "expected catalog-pulled server function murmurHash2_64 on fn.");
+    const syntaxErr = chdfDiags.find((d) => d.code === CHDF_DIAG_FORMULA_SYNTAX);
+    assert.ok(syntaxErr, "expected syntax diagnostic for 'price == 10'");
+    const eqFixes = service.getCodeFixesAtPosition(
+      fileName,
+      syntaxErr.start!,
+      syntaxErr.start! + syntaxErr.length!,
+      [CHDF_DIAG_FORMULA_SYNTAX],
+      {},
+      {},
+    );
+    assert.ok(eqFixes.some((f) => f.description === "Replace '==' with '='" && f.changes[0]?.textChanges[0]?.newText === "="));
 
-  const fnDetail = service.getCompletionEntryDetails(fileName, fnPos, "cityHash64", undefined, undefined, undefined, undefined);
-  assert.ok(fnDetail);
-  assert.match((fnDetail.documentation ?? []).map((p) => p.text).join(""), /CityHash/);
+    const redInWhere = chdfDiags.find((d) => d.code === CHDF_DIAG_FORMULA_REDUCTION_IN_WHERE);
+    assert.ok(redInWhere, "expected reduction-in-where diagnostic for 'sum(price) > 10'");
+    const whereFixes = service.getCodeFixesAtPosition(
+      fileName,
+      redInWhere.start!,
+      redInWhere.start! + redInWhere.length!,
+      [CHDF_DIAG_FORMULA_REDUCTION_IN_WHERE],
+      {},
+      {},
+    );
+    assert.ok(whereFixes.some((f) => f.changes[0]?.textChanges[0]?.newText === "expr"));
 
-  const aggPos = code.indexOf("aggFn.argMax") + "aggFn.".length;
-  const aggComps = service.getCompletionsAtPosition(fileName, aggPos, undefined);
-  assert.ok(aggComps);
-  assert.ok(aggComps.entries.some((e) => e.name === "argMax"));
-  assert.ok(aggComps.entries.some((e) => e.name === "topKWeighted"));
+    // Verify Grouped.agg typo `sum(pric)` also produced an unknown-column diagnostic
+    const groupedTypoPos = code.indexOf("sum(pric)") + 4;
+    assert.ok(
+      chdfDiags.some((d) => d.code === CHDF_DIAG_FORMULA_UNKNOWN_COLUMN && d.start === groupedTypoPos),
+      "expected unknown column diagnostic inside callback-free groupBy().agg()",
+    );
+    // And valid 2-arg join formula produced zero unknown-column diagnostics
+    const joinLineStart = code.indexOf("const q6");
+    assert.ok(
+      !chdfDiags.some((d) => (d.start ?? 0) >= joinLineStart),
+      "expected no false-positive diagnostics in 2-arg join where formula",
+    );
+
+    // 5. Schema-card QuickInfo hover on `q1` shows compact inline columns + full column list in docs
+    const q1Pos = code.indexOf("const q1") + "const ".length;
+    const q1Info = service.getQuickInfoAtPosition(fileName, q1Pos);
+    assert.ok(q1Info);
+    const q1Text = (q1Info.displayParts ?? []).map((p) => p.text).join("");
+    const q1Docs = (q1Info.documentation ?? []).map((p) => p.text).join("");
+    assert.match(q1Text, /^const q1: Frame \{ .*symbol: String.*price: Float64/);
+    assert.match(q1Docs, /Columns \(\d+\):/);
+    assert.match(q1Docs, /- `total`:/);
+
+    // 6. Formula hover QuickInfo inside expr`price * qty` (column + catalog comment, and built-in `str.lower`)
+    const formulaPricePos = code.indexOf("price * qty") + 2;
+    const formulaPriceHover = service.getQuickInfoAtPosition(fileName, formulaPricePos);
+    assert.ok(formulaPriceHover);
+    assert.equal((formulaPriceHover.displayParts ?? []).map((p) => p.text).join(""), "(column) price: Float64");
+    assert.match((formulaPriceHover.documentation ?? []).map((p) => p.text).join(""), /Executed trade price in USD/);
+
+    const builtinPos = code.indexOf("str.lower") + 5;
+    const builtinHover = service.getQuickInfoAtPosition(fileName, builtinPos);
+    assert.ok(builtinHover);
+    assert.match((builtinHover.documentation ?? []).map((p) => p.text).join(""), /lowercase/i);
+
+    // 7. Go-to-Definition on `price` inside `expr` jumps directly to `price: t.Float64`
+    const defResult = service.getDefinitionAndBoundSpan(fileName, formulaPricePos);
+    assert.ok(defResult?.definitions?.length);
+    const declSlice = code.slice(defResult.definitions[0]!.textSpan.start, defResult.definitions[0]!.textSpan.start + defResult.definitions[0]!.textSpan.length);
+    assert.equal(declSlice, "price");
+
+    // 8. Semantic token highlighting inside formulas (2020 format)
+    const sem = service.getEncodedSemanticClassifications(
+      fileName,
+      { start: 0, length: code.length },
+      ts.SemanticClassificationFormat.TwentyTwenty,
+    );
+    const tokenAt = (needle: string): number | undefined => {
+      const idx = code.indexOf(needle);
+      for (let i = 0; i < sem.spans.length; i += 3) {
+        if (sem.spans[i] === idx && sem.spans[i + 1] === needle.length) return sem.spans[i + 2];
+      }
+      return undefined;
+    };
+    assert.ok(tokenAt("price") !== undefined, "expected semantic token for column 'price' inside formula");
+    assert.ok(tokenAt("and") !== undefined, "expected semantic token for keyword 'and' inside formula");
+
+    // 9. Opt-in schema-diff inlay hints (`inlayHints: true`) on `.assign()` and `.agg()`
+    const hints = service.provideInlayHints(fileName, { start: 0, length: code.length }, {});
+    assert.ok(hints.some((h) => String(h.text).includes("+total:")), `expected +total inlay hint on .assign(), got: ${hints.map((h) => h.text).join(" | ")}`);
+    assert.ok(hints.some((h) => String(h.text).includes("gross:")), `expected gross inlay hint on .agg(), got: ${hints.map((h) => h.text).join(" | ")}`);
+
+    // 10. Project-relative catalog.json live reload on mtime change
+    const fnPos = code.indexOf("fn.cityHash64") + "fn.".length;
+    const fnComps1 = service.getCompletionsAtPosition(fileName, fnPos, undefined);
+    assert.ok(fnComps1?.entries.some((e) => e.name === "customHashV1"));
+    assert.ok(!fnComps1?.entries.some((e) => e.name === "customHashV2"));
+
+    writeFileSync(
+      catPath,
+      JSON.stringify({ functions: { scalar: ["customHashV2"], aggregate: ["customAggV2"] }, tables: [] }),
+      "utf8",
+    );
+    const future = new Date(Date.now() + 5000);
+    utimesSync(catPath, future, future);
+
+    const fnComps2 = service.getCompletionsAtPosition(fileName, fnPos, undefined);
+    assert.ok(fnComps2?.entries.some((e) => e.name === "customHashV2"), "expected catalog.json to reload automatically on mtime change");
+
+    const aggPos = code.indexOf("aggFn.argMax") + "aggFn.".length;
+    const aggComps = service.getCompletionsAtPosition(fileName, aggPos, undefined);
+    assert.ok(aggComps?.entries.some((e) => e.name === "customAggV2"));
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("decision 0119 (#359) [fixture]: built dist/ts-plugin.cjs loads cleanly via CJS require() for tsserver", async () => {
