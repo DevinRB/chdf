@@ -237,6 +237,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "LocalFrame.sortBy": "in-memory local S2 sort over a fetched Table (§5.7, M5 #49): test/local.test.ts holds it",
   "LocalFrame.limit": "in-memory local limit/offset slice over a fetched Table (§5.7, #357, decision 0118): test/local.test.ts holds it",
   "LocalFrame.head": "in-memory local head returning a Table (§5.7, M5 #49): test/local.test.ts holds it",
+  "LocalFrame.show": "in-memory local show printing and returning a Table (§5.7, decision 0122): test/local.test.ts holds it",
   "LocalFrame.groupBy": "in-memory local groupBy().agg() over a fetched Table (§5.7, M5 #49): test/local.test.ts holds it",
   "LocalFrame.join": "in-memory local S6/S9 equi-join over a fetched Table (§5.7, #357, decision 0118): test/local.test.ts holds it",
   "LocalFrame.leftJoin": "in-memory local left equi-join over a fetched Table (§5.7, #357, decision 0118): test/local.test.ts holds it",
