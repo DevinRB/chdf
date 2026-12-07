@@ -26,7 +26,7 @@ import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type Pla
 import { NONE, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
 import { NO_PROOF, ledgerOf, meets, prove, type Proof } from "./evidence.ts";
 import { FRAME_BRAND, registerFramePinned } from "./semantics.ts";
-import { sourceKey, userName, type Col, type Compiled } from "./sql.ts";
+import { rawQuerySourceKey, sourceKey, userName, type Col, type Compiled } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
 import { ANY, castOneSide, comparable, fullKeyType, isNumeric, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration } from "./value.ts";
@@ -1124,7 +1124,12 @@ export function tableRef(database: string, table: string, columns?: Record<strin
 
 /** Build a source frame for connection.view, connection.inline, or connection.query. */
 export function sourceFrame(node: PlanNode, cols: readonly Col[], bindings: ReadonlyMap<string, unknown>, exec?: FrameExecutor, dicts?: readonly ResolvedDictionary[]): Fr {
-  return new Fr(Object.freeze(node), Object.freeze([...cols]), new Map(), bindings, undefined, undefined, undefined, undefined, exec, dicts);
+  const frozenCols = Object.freeze([...cols]);
+  const sources =
+    node.kind === "rawQuery" && frozenCols.length > 0
+      ? new Map<string, readonly Col[]>([[rawQuerySourceKey(node.parts), frozenCols]])
+      : new Map<string, readonly Col[]>();
+  return new Fr(Object.freeze(node), frozenCols, sources, bindings, undefined, undefined, undefined, undefined, exec, dicts);
 }
 
 // A terminal on a frame with no connection is E-OFFLINE (spec §4.1).

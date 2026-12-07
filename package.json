@@ -76,6 +76,22 @@
       "types": "./dist/ts-plugin.d.ts",
       "import": "./dist/ts-plugin.js",
       "require": "./dist/ts-plugin.cjs"
+    },
+    "./chdb": {
+      "types": "./dist/chdb.d.ts",
+      "import": "./dist/chdb.js"
+    },
+    "./sources": {
+      "types": "./dist/sources.d.ts",
+      "import": "./dist/sources.js"
+    }
+  },
+  "peerDependencies": {
+    "chdb": ">=3.0.0"
+  },
+  "peerDependenciesMeta": {
+    "chdb": {
+      "optional": true
     }
   },
   "scripts": {

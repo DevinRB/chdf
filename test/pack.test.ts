@@ -80,7 +80,7 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
     assert.equal(pkgJson.version, PKG_VERSION);
     assert.equal(Object.keys(pkgJson.dependencies ?? {}).length, 0, "zero runtime dependencies");
     assert.deepEqual(pkgJson.sideEffects, ["./dist/arrow.js", "./src/arrow.ts"]);
-    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./guide", "./packs/otel", "./packs/qf", "./seal", "./sealed", "./ts-plugin"]);
+    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./chdb", "./guide", "./packs/otel", "./packs/qf", "./seal", "./sealed", "./sources", "./ts-plugin"]);
 
     // 3a. Consumer ESM check importing ONLY "@chdf/chdf" (zero separate "@chdf/chdf/arrow" import): verifies toArrow() works via auto-registered arrowCodec.
     writeFileSync(join(consumer, "package.json"), JSON.stringify({ name: "consumer", type: "module" }));

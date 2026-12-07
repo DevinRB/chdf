@@ -1,0 +1,254 @@
+// End-to-end tests for @chdf/chdf/chdb (#360) and @chdf/chdf/sources (#361, decision 0120):
+// exercises embedded local ClickHouse, real Parquet/CSV/TSV/NDJSON/Arrow/gzip/SQLite files,
+// cross-file joins, L8 escaping & secret redaction, snapshotFromSource -> typesOf(), and CLI --local/--file.
+
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { gzipSync } from "node:zlib";
+import { connectLocal, createChdbTransport } from "../src/chdb.ts";
+import { runCli } from "../src/cli.ts";
+import { ChdfError, count, t } from "../src/index.ts";
+import { typesOf } from "../src/pull.ts";
+import {
+  deltaLakeExpr,
+  detectFileFormat,
+  file,
+  fileExpr,
+  icebergExpr,
+  mysqlExpr,
+  postgresExpr,
+  s3Expr,
+  snapshotFromSource,
+  sqlite,
+  sqliteExpr,
+  urlExpr,
+} from "../src/sources.ts";
+
+test("decision 0120, L8 [fixture]: source expression builders detect formats/compression, escape safely, reject NUL/invalid identifiers, and redact secrets (#361)", () => {
+  assert.deepEqual(detectFileFormat("/data/trades.parquet"), { format: "Parquet" });
+  assert.deepEqual(detectFileFormat("/data/events.csv.gz"), { format: "CSVWithNames", compression: "gzip" });
+  assert.deepEqual(detectFileFormat("https://example.com/logs.ndjson.zst?token=1"), { format: "JSONEachRow", compression: "zstd" });
+  assert.deepEqual(detectFileFormat("/tmp/frame.arrow"), { format: "Arrow" });
+  assert.deepEqual(detectFileFormat("/tmp/data.tsv"), { format: "TabSeparatedWithNames" });
+  assert.deepEqual(detectFileFormat("/tmp/data.orc"), { format: "ORC" });
+  assert.deepEqual(detectFileFormat("/tmp/data.avro"), { format: "Avro" });
+
+  // L8 quote escaping on paths containing single quotes
+  const quoted = fileExpr("/tmp/o'hare/trades.parquet");
+  assert.equal(quoted.sql, "file('/tmp/o\\'hare/trades.parquet', 'Parquet')");
+
+  // S3 with namedCollection vs inline credentials (secrets redacted in displaySql)
+  assert.equal(
+    s3Expr({ namedCollection: "lake_creds", url: "https://s3.example/a.parquet", format: "Parquet" }).sql,
+    "s3(lake_creds, url = 'https://s3.example/a.parquet', format = 'Parquet')",
+  );
+  const s3Inline = s3Expr({
+    url: "https://s3.example/a.parquet",
+    accessKeyId: "AKIA_KEY",
+    secretAccessKey: "SUPER_SECRET_123",
+  });
+  assert.match(s3Inline.sql, /'SUPER_SECRET_123'/);
+  assert.ok(!s3Inline.displaySql.includes("SUPER_SECRET_123"), "displaySql must redact secretAccessKey");
+  assert.ok(s3Inline.displaySql.includes("'***'"));
+  assert.equal(
+    s3Expr({ url: "https://s3.example/public.parquet", nosign: true }).sql,
+    "s3('https://s3.example/public.parquet', NOSIGN, 'Parquet')",
+  );
+
+  // URL, SQLite, PostgreSQL, MySQL, Iceberg, Delta Lake
+  assert.equal(
+    urlExpr("https://example.com/data.csv.gz").sql,
+    "url('https://example.com/data.csv.gz', 'CSVWithNames', 'auto', 'gzip')",
+  );
+  assert.equal(sqliteExpr("/tmp/app.db", "users").sql, "sqlite('/tmp/app.db', 'users')");
+
+  const pgNamed = postgresExpr({ namedCollection: "pg_prod", table: "accounts", schema: "billing" });
+  assert.equal(pgNamed.sql, "postgresql(pg_prod, table = 'accounts', schema = 'billing')");
+  const pgInline = postgresExpr({ host: "127.0.0.1:5432", database: "app", table: "users", user: "ro", password: "pg_secret_pw" });
+  assert.ok(!pgInline.displaySql.includes("pg_secret_pw"), "postgres displaySql must redact password");
+
+  const myInline = mysqlExpr({ host: "127.0.0.1:3306", database: "shop", table: "orders", user: "ro", password: "my_secret_pw" });
+  assert.equal(myInline.sql, "mysql('127.0.0.1:3306', 'shop', 'orders', 'ro', 'my_secret_pw')");
+  assert.ok(!myInline.displaySql.includes("my_secret_pw"));
+
+  assert.equal(
+    icebergExpr({ namedCollection: "iceberg_wh", format: "Parquet" }).sql,
+    "iceberg(iceberg_wh, format = 'Parquet')",
+  );
+  const delta = deltaLakeExpr({ url: "https://s3.example/delta/events", accessKeyId: "AK", secretAccessKey: "SK_999" });
+  assert.equal(delta.sql, "deltaLake('https://s3.example/delta/events', 'AK', 'SK_999')");
+  assert.ok(!delta.displaySql.includes("SK_999"));
+
+  // L8 rejections: NUL bytes, bad identifiers, non-HTTP URLs
+  assert.throws(() => fileExpr("/tmp/bad\0.parquet"), (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+  assert.throws(() => fileExpr("/tmp/a.csv", { format: "CSV; DROP TABLE x" }), (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+  assert.throws(() => s3Expr({ namedCollection: "bad;drop" }), (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+  assert.throws(() => urlExpr("file:///etc/passwd"), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+});
+
+test("decision 0120 (#360, #361) [fixture]: connectLocal + file() + sqlite() read Parquet, CSV, TSV, NDJSON, Arrow, gzip, and SQLite with auto-schema, cross-file joins, describe, and CLI", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "chdf-sources-"));
+  try {
+    const csvPath = join(dir, "trades.csv");
+    const csvGzPath = join(dir, "trades.csv.gz");
+    const tsvPath = join(dir, "regions.tsv");
+    const ndjsonPath = join(dir, "events.ndjson");
+    const parquetPath = join(dir, "trades.parquet");
+    const arrowPath = join(dir, "trades.arrow");
+    const sqlitePath = join(dir, "accounts.db");
+
+    const csvText = [
+      "id,symbol,account_id,price,qty",
+      "1,AAPL,10,185.5,100",
+      "2,MSFT,20,420.0,50",
+      "3,AAPL,10,190.0,200",
+      "4,GOOG,30,175.25,80",
+    ].join("\n") + "\n";
+    writeFileSync(csvPath, csvText, "utf8");
+    writeFileSync(csvGzPath, gzipSync(Buffer.from(csvText, "utf8")));
+
+    writeFileSync(
+      tsvPath,
+      "symbol\tsector\nAAPL\tHardware\nMSFT\tCloud\nGOOG\tSearch\n",
+      "utf8",
+    );
+    writeFileSync(
+      ndjsonPath,
+      [
+        JSON.stringify({ id: 1, tag: "open" }),
+        JSON.stringify({ id: 2, tag: "fill" }),
+        JSON.stringify({ id: 3, tag: "close" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // Create a real SQLite database file using python3's built-in sqlite3 module.
+    execFileSync(
+      "python3",
+      [
+        "-c",
+        `import sqlite3, sys; con = sqlite3.connect(sys.argv[1]); cur = con.cursor(); cur.execute("CREATE TABLE accounts (account_id INTEGER PRIMARY KEY, desk TEXT, tier TEXT)"); cur.executemany("INSERT INTO accounts VALUES (?, ?, ?)", [(10, "Equities", "prime"), (20, "Tech", "core"), (30, "Macro", "prime")]); con.commit(); con.close()`,
+        sqlitePath,
+      ],
+    );
+
+    // 1. Connect to embedded local ClickHouse via @chdf/chdf/chdb and generate real Parquet & Arrow files.
+    const transport = createChdbTransport();
+    await transport.exec(
+      `INSERT INTO FUNCTION file('${parquetPath.replace(/'/g, "\\'")}', 'Parquet') SELECT * FROM file('${csvPath.replace(/'/g, "\\'")}', 'CSVWithNames')`,
+    );
+    await transport.exec(
+      `INSERT INTO FUNCTION file('${arrowPath.replace(/'/g, "\\'")}', 'Arrow') SELECT * FROM file('${csvPath.replace(/'/g, "\\'")}', 'CSVWithNames')`,
+    );
+
+    const conn = await connectLocal();
+    try {
+      // Doctor & capabilities on embedded chdb
+      const doc = conn.doctor();
+      assert.ok(doc.capabilities.serverVersion.length > 0);
+      assert.ok(doc.text.includes("ClickHouse"));
+
+      // 2. Auto-schema discovery across Parquet, CSV, gzipped CSV, TSV, NDJSON, Arrow, and SQLite
+      const pq = await file(conn, parquetPath);
+      assert.deepEqual(pq.info().fields.map((f) => f.name), ["id", "symbol", "account_id", "price", "qty"]);
+
+      const csvFrame = await file(conn, csvPath);
+      const csvGzFrame = await file(conn, csvGzPath);
+      const tsvFrame = await file(conn, tsvPath);
+      const ndjsonFrame = await file(conn, ndjsonPath);
+      const arrowFrame = await file(conn, arrowPath);
+      const sqlFrame = await sqlite(conn, sqlitePath, "accounts");
+
+      // Verify every format collects cleanly with exact row counts
+      assert.equal((await pq.collect()).numRows, 4);
+      assert.equal((await csvFrame.collect()).numRows, 4);
+      assert.equal((await csvGzFrame.collect()).numRows, 4);
+      assert.equal((await tsvFrame.collect()).numRows, 3);
+      assert.equal((await ndjsonFrame.collect()).numRows, 3);
+      assert.equal((await arrowFrame.collect()).numRows, 4);
+      assert.equal((await sqlFrame.collect()).numRows, 3);
+
+      // 3. Federated cross-file join in ONE ClickHouse SELECT: Parquet + TSV + SQLite!
+      const joined = await pq
+        .leftJoin(tsvFrame, { on: "symbol" })
+        .leftJoin(sqlFrame, { on: "account_id" })
+        .filter((r) => r.price!.gt(180))
+        .groupBy("desk")
+        .agg((r) => ({
+          trades: count(),
+          notional: r.price!.mul(r.qty!).sum(),
+        }))
+        .sortBy("desk")
+        .collect();
+      assert.deepEqual(
+        [...joined.rows()].map((row) => ({ desk: row["desk"], trades: row["trades"], notional: Number(row["notional"]) })),
+        [
+          { desk: "Equities", trades: 2n, notional: 56550 },
+          { desk: "Tech", trades: 1n, notional: 21000 },
+        ],
+      );
+
+      // 4. Explicit static schema spec works with zero DESCRIBE round-trip
+      const typedCsv = await file(conn, csvPath, {
+        columns: { id: t.Int64, symbol: t.String, account_id: t.Int64, price: t.Float64, qty: t.Int64 },
+      });
+      const highCount = await typedCsv.filter((r) => r.price.ge(190)).agg(() => ({ n: count() })).scalar();
+      assert.equal(highCount, 2n);
+
+      // 5. Discovery terminals (values + describe) and Arrow export work on file sources
+      const vals = await pq.values("symbol", { limit: 10 });
+      assert.equal(vals.values.length, 3);
+      const prof = await pq.describe({ columns: ["price", "symbol"] });
+      assert.equal(prof.rows, 4n);
+      assert.equal(prof.columns.length, 2);
+      assert.ok((await pq.toArrow()).byteLength > 0);
+
+      // 6. snapshotFromSource -> typesOf() emits valid .d.ts autocomplete catalog directly from Parquet
+      const snap = await snapshotFromSource(conn, fileExpr(parquetPath), { table: "trades" });
+      assert.equal(snap.tables.length, 1);
+      assert.equal(snap.tables[0]!.columns.length, 5);
+      const dts = typesOf(snap, "LocalTrades", "@chdf/chdf", { docs: true });
+      assert.match(dts, /export type LocalTrades = \{/);
+      assert.match(dts, /readonly symbol:/);
+    } finally {
+      await conn.disconnect();
+    }
+
+    // 7. CLI integration: doctor --local, info --file, describe --file, pull --file --types
+    const runCaptured = async (argv: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runCli(argv, { stdout: (s) => out.push(s), stderr: (s) => err.push(s) });
+      return { code, stdout: out.join("\n"), stderr: err.join("\n") };
+    };
+
+    const docCli = await runCaptured(["doctor", "--local"]);
+    assert.equal(docCli.code, 0, docCli.stderr);
+    assert.match(docCli.stdout, /ClickHouse/);
+
+    const infoCli = await runCaptured(["info", "--file", parquetPath]);
+    assert.equal(infoCli.code, 0, infoCli.stderr);
+    assert.match(infoCli.stdout, /symbol/);
+    assert.match(infoCli.stdout, /price/);
+
+    const descCli = await runCaptured(["describe", "--file", csvPath, "--columns", "price,symbol"]);
+    assert.equal(descCli.code, 0, descCli.stderr);
+    assert.match(descCli.stdout, /price/);
+
+    const outJson = join(dir, "local-catalog.json");
+    const outDts = join(dir, "local-catalog.d.ts");
+    const pullCli = await runCaptured(["pull", "--file", parquetPath, "--out", outJson, "--types", outDts]);
+    assert.equal(pullCli.code, 0, pullCli.stderr);
+    assert.match(readFileSync(outDts, "utf8"), /readonly symbol:/);
+
+    const sqliteInfoCli = await runCaptured(["info", "--file", sqlitePath, "--sqlite-table", "accounts"]);
+    assert.equal(sqliteInfoCli.code, 0, sqliteInfoCli.stderr);
+    assert.match(sqliteInfoCli.stdout, /desk/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

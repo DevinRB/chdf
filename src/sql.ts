@@ -142,6 +142,10 @@ export function quote(name: string): string {
 /** The key of a table in a map of schemas: its quoted name, which no other table has. */
 export const sourceKey = (database: string, table: string): string => `${quote(database)}.${quote(table)}`;
 
+/** The key of a typed rawQuery source in a map of schemas (NUL-prefixed so it cannot collide with any table key). */
+export const rawQuerySourceKey = (parts: readonly unknown[]): string =>
+  `\0rawQuery\0${JSON.stringify(parts, (_, v) => (typeof v === "bigint" ? `${v}n` : v))}`;
+
 /** Where a bound value goes. Its name and its type are the only text beside it, and both are classified (L8). */
 const slot = (name: string, type: string): string => `{${paramName(name)}:${typeText(type)}}`;
 
@@ -928,6 +932,10 @@ class Printer {
       const parts: Frag[] = node.parts.map((part, i) =>
         typeof part === "string" ? part : this.expr(part, below(at, "parts", i), empty).sql,
       );
+      const cols = this.bound.seen.frames.get(node) ?? [];
+      if (cols.length > 0) {
+        return this.#open(["(", span(at, parts), ")"], keepCols(cols), at);
+      }
       const opened = this.#open(["(", span(at, parts), ")"], [], at);
       opened.dynamic = true;
       return opened;

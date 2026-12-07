@@ -135,6 +135,8 @@ All 308 / 308 contract members are built across 5 consolidated entry points ([de
 | `@chdf/chdf/seal` | Build-time sealing (`seal`, `pruneHashes`) emitting manifests and server artifacts (`handlers`, `endpoints`, `views`, `direct`) | Node only |
 | `@chdf/chdf/guide` | Optional DSL reference & plain-English function explanations (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) rendered from [`spec/data/`](spec/data/), extensible with custom workspace docs (0 B in core) | 25.2 kB |
 | `@chdf/chdf/ts-plugin` | TypeScript Language Service plugin for VS Code / IDEs: simplified `Frame`/`Expr` hovers + `chdf/guide` summaries, ``expr``/``where`` column/built-in completions & diagnostics, and `fn.*`/`aggFn.*` IntelliSense | IDE plugin |
+| `@chdf/chdf/chdb` | Embedded in-process ClickHouse transport (`createChdbTransport`, `connectLocal`) via optional peer `chdb` for zero-server local analytics in Node & CLI | Node (optional `chdb`) |
+| `@chdf/chdf/sources` | L8-safe, schema-discovering local file & federated DB source builders (`file`, `url`, `s3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `snapshotFromSource`) | optional subpath |
 
 Enable IDE IntelliSense inside ``expr`...` `` / ``where`...` `` and simplified hovers in `tsconfig.json`:
 

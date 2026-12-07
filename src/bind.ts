@@ -24,7 +24,7 @@ import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { report } from "./roles.ts";
-import { keep, mentions, print, quote, sidesOf, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
+import { keep, mentions, print, quote, rawQuerySourceKey, sidesOf, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
 import { ANY, fullKeyType, joinKeys, nullable, t, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
@@ -820,7 +820,7 @@ class Binder {
       this.inlineParams.set(node.param, tupleType);
     } else if (node.kind === "rawQuery") {
       for (const part of node.parts) if (typeof part !== "string") this.ex(part, emptyNs, false);
-      cols = Object.freeze([]);
+      cols = this.#sources.get(rawQuerySourceKey(node.parts)) ?? Object.freeze([]);
     } else {
       return notYet(`Compiling ${(node as { kind: string }).kind}()`);
     }
