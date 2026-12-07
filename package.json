@@ -71,6 +71,11 @@
     "./packs/otel": {
       "types": "./dist/packs/otel.d.ts",
       "import": "./dist/packs/otel.js"
+    },
+    "./ts-plugin": {
+      "types": "./dist/ts-plugin.d.ts",
+      "import": "./dist/ts-plugin.js",
+      "require": "./dist/ts-plugin.cjs"
     }
   },
   "scripts": {

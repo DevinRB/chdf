@@ -1330,8 +1330,8 @@ A consolidated checklist of limitations to review before relying on query result
 - Column references resolve by name; reusing a reference on a frame lacking that column passes `tsc` and fails at plan compile with `E-NAME` (§5.1).
 - `typed<S>()` and explicit type arguments on `connect`, `catalog`, `view`, and `query` are erased at runtime; an incorrect annotation produces misleading TypeScript types, not wrong SQL, and the returned result schema remains authoritative (§6.2).
 - Inside schema-generic TypeScript code, per-`DType` operators do not resolve statically; use `untyped()` and `typed<Out>()` (§5.6).
-- Dynamic property access (`r.level`, `fn.sigmoid`, untyped `chdf.db`) uses index signatures, requiring `!` or `col(name)` under `noUncheckedIndexedAccess` unless generated catalog types are used.
-- Static value suggestions (`TStr<Hint>`) are supported on string columns only; other types discover values at runtime.
+- Dynamic property access (`r.level`, unlisted `fn.*` server names, untyped `chdf.db`) uses index signatures, requiring `!` or `col(name)` under `noUncheckedIndexedAccess` unless generated catalog types or curated `KnownScalarFn`/`KnownAggFn` names are used.
+- Static value suggestions (`TStr<Hint>` and `TInt<W, Signed, Hint>`) are supported on string and `<= 32`-bit integer columns (decision 0119); other types discover values at runtime.
 - `checkCausal` and frame laws evaluate against declared roles and assumptions—wrong annotations produce wrong certificates.
 - Opaque nodes (`fn.*`, `aggFn.*`, `sql`) disable column pruning, role propagation, and causal checking for anything flowing through them.
 - All guarantees apply only to `chdf`'s contract on tested ClickHouse versions; server bugs, untested versions, and items still open in §16 fall outside them. Any formal proof verifies `chdf`'s model of ClickHouse, not the server implementation itself.

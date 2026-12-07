@@ -703,6 +703,74 @@ export interface OtelNamespace {
 export declare const otel: OtelNamespace;
 `,
   );
+
+  // 8. `chdf/ts-plugin`
+  writeFileSync(
+    resolve(DIST, "ts-plugin.d.ts"),
+    `import type * as ts from "typescript";
+
+export interface ChdfPluginConfig {
+  readonly catalog?: string;
+  readonly disableHoverSimplification?: boolean;
+  readonly disableFormulaDiagnostics?: boolean;
+}
+
+export interface FormulaColumnInfo {
+  readonly name: string;
+  readonly typeText: string;
+}
+
+export interface FormulaDiagnostic {
+  readonly code: number;
+  readonly message: string;
+  readonly start: number;
+  readonly length: number;
+}
+
+export declare const CHDF_DIAG_FORMULA_SYNTAX: 98001;
+export declare const CHDF_DIAG_FORMULA_REDUCTION_IN_WHERE: 98002;
+export declare const CHDF_DIAG_FORMULA_UNKNOWN_COLUMN: 98003;
+export declare const KNOWN_SCALAR_FN_DOCS: Readonly<Record<string, string>>;
+export declare const KNOWN_AGG_FN_DOCS: Readonly<Record<string, string>>;
+
+export declare function simplifyChdfQuickInfo(
+  rawDisplay: string,
+  symbolName: string,
+  existingDocs: string,
+): { readonly display: string; readonly docs: string } | null;
+
+export declare function analyzeFormulaTemplate(
+  tagKind: "expr" | "where",
+  segments: { readonly strings: readonly string[]; readonly segmentStarts: readonly number[] },
+  columns: readonly FormulaColumnInfo[],
+): FormulaDiagnostic[];
+
+export declare function getFormulaCompletions(
+  tsLib: typeof ts,
+  tagKind: "expr" | "where",
+  columns: readonly FormulaColumnInfo[],
+  replacementSpan?: ts.TextSpan,
+): ts.CompletionEntry[];
+
+export declare function getFnCompletions(
+  tsLib: typeof ts,
+  kind: "scalar" | "aggregate",
+  catalogFns?: { readonly scalar: readonly string[]; readonly aggregate: readonly string[] } | null,
+): ts.CompletionEntry[];
+
+export declare function createChdfLanguageServiceProxy(
+  tsLib: typeof ts,
+  ls: ts.LanguageService,
+  config?: ChdfPluginConfig,
+): ts.LanguageService;
+
+export declare function init(modules: { readonly typescript: typeof ts }): {
+  create(info: { readonly languageService: ts.LanguageService; readonly config?: ChdfPluginConfig }): ts.LanguageService;
+};
+
+export default init;
+`,
+  );
 }
 
 const SEALED_FORBIDDEN_COMPILER = [
@@ -766,7 +834,32 @@ export async function buildDist(): Promise<{
   });
   chmodSync(resolve(DIST, "cli.js"), 0o755);
 
-  // 3. Declarations (`dist/*.d.ts`).
+  // 3. TypeScript Language Service Plugin (`@chdf/chdf/ts-plugin`, both ESM and CJS for tsserver).
+  await build({
+    entryPoints: [resolve(ROOT, "src/ts-plugin.ts")],
+    outfile: resolve(DIST, "ts-plugin.js"),
+    bundle: true,
+    format: "esm",
+    target: "node22",
+    platform: "node",
+    external: ["node:*", "typescript"],
+    sourcemap: true,
+    logLevel: "warning",
+  });
+  await build({
+    entryPoints: [resolve(ROOT, "src/ts-plugin.ts")],
+    outfile: resolve(DIST, "ts-plugin.cjs"),
+    bundle: true,
+    format: "cjs",
+    target: "node22",
+    platform: "node",
+    external: ["node:*", "typescript"],
+    footer: { js: "module.exports = Object.assign(module.exports.default, module.exports);" },
+    sourcemap: true,
+    logLevel: "warning",
+  });
+
+  // 4. Declarations (`dist/*.d.ts`).
   emitDeclarations();
 
   // Verify `dist/sealed.js` and its transitive chunk imports contain zero compiler modules AND zero Arrow/Flechette modules.

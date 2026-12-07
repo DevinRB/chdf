@@ -134,6 +134,17 @@ All 308 / 308 contract members are built across 5 consolidated entry points ([de
 | `@chdf/chdf/arrow` | Standalone `ArrowStream` codec (`@uwdata/flechette`) and framing utilities for opting `@chdf/chdf/sealed` into Arrow without pulling the compiler | 29.9 kB (`+21.1 kB` on `@chdf/chdf/sealed`) |
 | `@chdf/chdf/seal` | Build-time sealing (`seal`, `pruneHashes`) emitting manifests and server artifacts (`handlers`, `endpoints`, `views`, `direct`) | Node only |
 | `@chdf/chdf/guide` | Optional DSL reference & plain-English function explanations (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) rendered from [`spec/data/`](spec/data/), extensible with custom workspace docs (0 B in core) | 25.2 kB |
+| `@chdf/chdf/ts-plugin` | TypeScript Language Service plugin for VS Code / IDEs: simplified `Frame`/`Expr` hovers + `chdf/guide` summaries, ``expr``/``where`` column/built-in completions & diagnostics, and `fn.*`/`aggFn.*` IntelliSense | IDE plugin |
+
+Enable IDE IntelliSense inside ``expr`...` `` / ``where`...` `` and simplified hovers in `tsconfig.json`:
+
+```json
+{
+  "compilerOptions": {
+    "plugins": [{ "name": "@chdf/chdf/ts-plugin", "catalog": "./catalog.json" }]
+  }
+}
+```
 
 Optionally import `@chdf/chdf/guide` in REPLs, notebooks, or custom analyst workspaces to add plain-English explanations for every `chdf` function (and your own `pipe()` helpers) without adding bytes to core `@chdf/chdf`:
 

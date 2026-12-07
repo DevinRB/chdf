@@ -1505,7 +1505,26 @@ assert<Equal<LocalExpS["score"], ColType<TInt<32, true>, true>>>();
 // @ts-expect-error LocalFrame.drop rejects unknown column name
 toLocal(localTblA).drop("nope");
 
-const m2Ergonomics = [m2Now, m2Rounded, m2RoundedAgg, m2Concat, m2Diff, keyedTbl, m3StrParams, m3SafDtype, m3DictFrame, m3WindowDiscovery, whenBare, localExpanded];
+// Decision 0119 (#358): TInt numeric suggestions (SuggestNum) + curated fn/aggFn autocomplete.
+declare const httpFrame: Frame<{
+  readonly status: ColType<TInt<16, false, 200 | 404 | 500>, false>;
+  readonly path: ColType<TStr, false>;
+}>;
+const httpFiltered = httpFrame.filter((r) => [
+  r.status.eq(200),
+  r.status.eq(201), // unlisted number still accepted (soft suggestion)
+  r.status.isIn([200, 404, 503]),
+]);
+const fnCurated = httpFrame.select((r) => ({
+  h: fn.cityHash64(r.path).as(t.UInt64),
+  custom: fn.myCustomServerFn!(r.path).as(t.String),
+}));
+const aggCurated = httpFrame.agg((r) => ({
+  top: aggFn.argMax(r.path, r.status).as(t.String),
+}));
+assert<Equal<typeof httpFiltered, typeof httpFrame>>();
+
+const m2Ergonomics = [m2Now, m2Rounded, m2RoundedAgg, m2Concat, m2Diff, keyedTbl, m3StrParams, m3SafDtype, m3DictFrame, m3WindowDiscovery, whenBare, localExpanded, httpFiltered, fnCurated, aggCurated];
 
 export {
   forged,
