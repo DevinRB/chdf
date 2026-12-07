@@ -24,8 +24,11 @@ const ROOT = resolve(import.meta.dirname, "..");
 const EXT_ROOT = resolve(ROOT, "editors/vscode");
 
 test("decision 0119 (#368) [fixture]: VS Code extension manifest and TextMate formula injection grammar are valid and match expr/where syntax", () => {
+  const rootPkg = JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf8")) as { readonly version: string };
   const pkg = JSON.parse(readFileSync(resolve(EXT_ROOT, "package.json"), "utf8")) as {
+    readonly version: string;
     readonly main: string;
+    readonly scripts: Record<string, string>;
     readonly contributes: {
       readonly typescriptServerPlugins: readonly { readonly name: string; readonly enableForWorkspaceTypeScriptVersions: boolean }[];
       readonly grammars: readonly { readonly scopeName: string; readonly path: string; readonly injectTo: readonly string[] }[];
@@ -34,7 +37,9 @@ test("decision 0119 (#368) [fixture]: VS Code extension manifest and TextMate fo
     };
   };
 
+  assert.equal(pkg.version, rootPkg.version, "editors/vscode/package.json version must stay synced with root package.json");
   assert.equal(pkg.main, "./dist/extension.cjs");
+  assert.ok(pkg.scripts.package && !pkg.scripts.package.includes("--no-dependencies"), "package script must include bundled chdf-ts-plugin");
   assert.equal(pkg.contributes.typescriptServerPlugins[0]?.name, "chdf-ts-plugin");
   assert.equal(pkg.contributes.typescriptServerPlugins[0]?.enableForWorkspaceTypeScriptVersions, true);
   assert.deepEqual(
@@ -138,6 +143,18 @@ test("decision 0119 (#368) [fixture]: VS Code extension core helpers inspect cat
 test("decision 0119 (#368) [fixture]: editors/vscode builds extension.cjs + bundled chdf-ts-plugin and activates cleanly against a stub VS Code host", async () => {
   const built = await buildVscodeExtension();
   const req = createRequire(import.meta.url);
+
+  // Staged Apache-2.0 files and versioned tsserver plugin manifest exist for VSIX packaging
+  const stagedPluginPkg = JSON.parse(readFileSync(resolve(EXT_ROOT, "node_modules/chdf-ts-plugin/package.json"), "utf8")) as {
+    readonly name: string;
+    readonly version: string;
+    readonly main: string;
+  };
+  assert.equal(stagedPluginPkg.name, "chdf-ts-plugin");
+  assert.equal(stagedPluginPkg.version, built.version);
+  assert.equal(stagedPluginPkg.main, "./index.cjs");
+  assert.ok(readFileSync(resolve(EXT_ROOT, "LICENSE"), "utf8").includes("Apache License"));
+  assert.ok(readFileSync(resolve(EXT_ROOT, "NOTICE"), "utf8").includes("chdf"));
 
   // Bundled tsserver plugin loads cleanly via CJS require()
   const tsPluginInit = req(built.pluginPath) as unknown;
