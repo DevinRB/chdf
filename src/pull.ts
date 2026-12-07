@@ -1129,16 +1129,18 @@ export function typesOf(
   snapshot: CatalogSnapshot,
   name: string,
   contracts: string,
-  options?: { readonly docs?: boolean; readonly functions?: boolean },
+  options?: { readonly docs?: boolean; readonly functions?: boolean; readonly observed?: boolean },
 ): string {
   const docs = options?.docs === true;
   const used = new Set<string>();
   const databases = new Map<string, string[]>();
   const semDatabases = new Map<string, string[]>();
   const obsByCol = new Map<string, readonly string[]>();
-  for (const obs of snapshot.observations ?? []) {
-    const vals = (obs.values ?? []).flatMap((v) => (v.value === null ? [] : [v.value]));
-    if (vals.length) obsByCol.set(`${obs.database}\0${obs.table}\0${obs.column}`, vals);
+  if (options?.observed === true) {
+    for (const obs of snapshot.observations ?? []) {
+      const vals = (obs.values ?? []).flatMap((v) => (v.value === null ? [] : [v.value]));
+      if (vals.length) obsByCol.set(`${obs.database}\0${obs.table}\0${obs.column}`, vals);
+    }
   }
   let hasSemantics = false;
   for (const table of snapshot.tables) {

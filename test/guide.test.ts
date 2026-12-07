@@ -295,7 +295,7 @@ test("§3.2: chdf guide CLI prints full guide, function help, and --search match
 });
 
 test("§3.2: chdf/guide exports are isolated from core chdf", () => {
-  const exports = (JSON.parse(read("package.json")) as { exports: Record<string, { types: string; import: string }> }).exports;
+  const exports = (JSON.parse(read("package.json")) as { exports: Record<string, { types: string; import: string; require?: string }> }).exports;
   assert.deepEqual(exports, {
     ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
     "./sealed": { types: "./dist/sealed.d.ts", import: "./dist/sealed.js" },
@@ -304,6 +304,7 @@ test("§3.2: chdf/guide exports are isolated from core chdf", () => {
     "./guide": { types: "./dist/guide.d.ts", import: "./dist/guide.js" },
     "./packs/qf": { types: "./dist/packs/qf.d.ts", import: "./dist/packs/qf.js" },
     "./packs/otel": { types: "./dist/packs/otel.d.ts", import: "./dist/packs/otel.js" },
+    "./ts-plugin": { types: "./dist/ts-plugin.d.ts", import: "./dist/ts-plugin.js", require: "./dist/ts-plugin.cjs" },
   });
   assert.deepEqual(Object.keys(entry).sort(), ["functionDocs", "guide", "help", "lookupDoc", "searchDocs"]);
   for (const name of ["guide", "functionDocs", "lookupDoc", "searchDocs", "help"]) {

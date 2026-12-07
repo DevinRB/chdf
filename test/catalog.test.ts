@@ -774,7 +774,12 @@ export type Shop = {
       },
     ],
   };
-  const enriched = typesOf(observedSnap, "Web", "chdf", { docs: true, functions: true });
+  // Default preserves L14/observed (observations do not alter .d.ts unless explicitly requested).
+  const defaultEnriched = typesOf(observedSnap, "Web", "chdf", { docs: true });
+  assert.match(defaultEnriched, /readonly status: ColType<TInt<16, false>, false>;/);
+  assert.match(defaultEnriched, /readonly method: ColType<TStr, false>;/);
+  // Opt-in { observed: true, functions: true } emits observed value hints, JSDoc previews, and server function unions.
+  const enriched = typesOf(observedSnap, "Web", "chdf", { docs: true, functions: true, observed: true });
   assert.match(enriched, /readonly status: ColType<TInt<16, false, 200 \| 404 \| 500>, false>;/);
   assert.match(enriched, /readonly method: ColType<TStr<"GET" \| "POST">, false>;/);
   assert.match(enriched, /observed: '200' \| '404' \| '500'/);
