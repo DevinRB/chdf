@@ -957,16 +957,52 @@ export const MAX_SUGGESTIONS = 200;
 const union = (values: readonly string[]): string => values.map((value) => JSON.stringify(value)).join(" | ");
 
 /** The static type of a column (contracts: `ColType`), with the names of the contracts' types it uses added to `used`. */
-function staticType(dtype: ChDtype, domain: Domain | undefined, used: Set<string>): string {
+function parseIntHints(values: readonly string[], bits: number, signed: boolean): number[] {
+  if (bits > 32) return [];
+  const min = signed ? -(2 ** (bits - 1)) : 0;
+  const max = signed ? 2 ** (bits - 1) - 1 : 2 ** bits - 1;
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (const raw of values) {
+    if (!/^-?\d+$/.test(raw)) continue;
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n) || n < min || n > max || seen.has(n)) continue;
+    seen.add(n);
+    out.push(n);
+  }
+  return out;
+}
+
+function staticType(
+  dtype: ChDtype,
+  domain: Domain | undefined,
+  used: Set<string>,
+  observedValues?: readonly string[],
+): string {
+  const hintStrings = (): readonly string[] => {
+    const declared = domain?.list?.standing === "declared"
+      ? domain.list.values.flatMap((one) => (one.value === null ? [] : [one.value]))
+      : [];
+    if (declared.length) return declared;
+    return observedValues ?? [];
+  };
   const of = (d: ChDtype): string => {
     const name = (text: string): string => (used.add(/^\w+/.exec(text)![0]), text);
     switch (d.kind) {
       case "bool": return name("TBool");
-      case "int": return name(`TInt<${d.bits}, ${d.signed}>`);
+      case "int": {
+        if (d === bare(dtype) && d.bits <= 32) {
+          const hints = parseIntHints(hintStrings(), d.bits, d.signed);
+          if (hints.length && hints.length <= MAX_SUGGESTIONS) {
+            return name(`TInt<${d.bits}, ${d.signed}, ${hints.join(" | ")}>`);
+          }
+        }
+        return name(`TInt<${d.bits}, ${d.signed}>`);
+      }
       case "float": return name("TFloat");
       case "decimal": return name("TDecimal");
       case "string": {
-        const values = d === bare(dtype) && domain?.list?.standing === "declared" ? domain.list.values.flatMap((one) => (one.value === null ? [] : [one.value])) : [];
+        const values = d === bare(dtype) ? hintStrings() : [];
         return name(values.length && values.length <= MAX_SUGGESTIONS ? `TStr<${union(values)}>` : "TStr");
       }
       case "date": return name("TDate");
@@ -1041,11 +1077,11 @@ function tableJsDoc(table: TableInfo): string {
   return formatJsDocBlock(lines, "    ");
 }
 
-function domainPreview(column: ColumnInfo): string | undefined {
+function domainPreview(column: ColumnInfo, observedValues?: readonly string[]): string | undefined {
   const base = bare(column.dtype);
   if (base.kind === "bool") return undefined;
   const list = column.domain.list;
-  let label: "closed" | "suggested" | undefined;
+  let label: "closed" | "suggested" | "observed" | undefined;
   let rawValues: readonly (string | null)[] | undefined;
   if (list?.values.length && (list.standing === "closed" || list.standing === "declared")) {
     label = list.standing === "closed" ? "closed" : "suggested";
@@ -1053,6 +1089,9 @@ function domainPreview(column: ColumnInfo): string | undefined {
   } else if (base.kind === "enum" && base.members.length) {
     label = "closed";
     rawValues = base.members.map(([member]) => member);
+  } else if (observedValues?.length) {
+    label = "observed";
+    rawValues = observedValues;
   }
   if (!label || !rawValues?.length) return undefined;
   const shown = rawValues
@@ -1063,7 +1102,7 @@ function domainPreview(column: ColumnInfo): string | undefined {
   return extra > 0 ? `${label}: ${shown} | ... (+${extra} more)` : `${label}: ${shown}`;
 }
 
-function columnJsDoc(column: ColumnInfo): string {
+function columnJsDoc(column: ColumnInfo, observedValues?: readonly string[]): string {
   const parts = [`\`${escapeJsDocInline(column.typeText)}\``];
   const keyTags: string[] = [];
   if (column.keys.sorting) keyTags.push("sorting key");
@@ -1072,7 +1111,7 @@ function columnJsDoc(column: ColumnInfo): string {
   if (column.keys.sampling) keyTags.push("sampling key");
   if (keyTags.length) parts.push(keyTags.join(", "));
   if (column.defaultKind) parts.push(column.defaultKind);
-  const preview = domainPreview(column);
+  const preview = domainPreview(column, observedValues);
   if (preview) parts.push(preview);
   const lines = [parts.join(" · "), ...splitCommentLines(column.comment)];
   return formatJsDocBlock(lines, "      ");
@@ -1081,25 +1120,34 @@ function columnJsDoc(column: ColumnInfo): string {
 /**
  * The static types of a snapshot (contracts: `CatalogTypes`), as the text of a module that exports
  * the type `name`: what `catalog<name>(snapshot)` is given. `contracts` is where the contracts'
- * types are imported from. A closed domain is a union the compiler enforces; a declared list is a
- * union that suggests (spec §4.4). When any table carries named measures, derived dimensions, or
- * declared relations, also emits `<name>Semantics` for `createModel<name, nameSemantics>` (decision 0082).
+ * types are imported from. A closed domain is a union the compiler enforces; a declared or observed
+ * list is a union that suggests (spec §4.4, decision 0119). When any table carries named measures,
+ * derived dimensions, or declared relations, also emits `<name>Semantics` for `createModel<name, nameSemantics>`
+ * (decision 0082). Pass `{ functions: true }` to also emit `<name>Functions` from `snapshot.functions`.
  */
 export function typesOf(
   snapshot: CatalogSnapshot,
   name: string,
   contracts: string,
-  options?: { readonly docs?: boolean },
+  options?: { readonly docs?: boolean; readonly functions?: boolean; readonly observed?: boolean },
 ): string {
   const docs = options?.docs === true;
   const used = new Set<string>();
   const databases = new Map<string, string[]>();
   const semDatabases = new Map<string, string[]>();
+  const obsByCol = new Map<string, readonly string[]>();
+  if (options?.observed === true) {
+    for (const obs of snapshot.observations ?? []) {
+      const vals = (obs.values ?? []).flatMap((v) => (v.value === null ? [] : [v.value]));
+      if (vals.length) obsByCol.set(`${obs.database}\0${obs.table}\0${obs.column}`, vals);
+    }
+  }
   let hasSemantics = false;
   for (const table of snapshot.tables) {
     const columns = table.columns.map((column) => {
-      const line = `      readonly ${property(column.name)}: ${staticType(column.dtype, column.domain, used)};`;
-      return docs ? `${columnJsDoc(column)}\n${line}` : line;
+      const observed = obsByCol.get(`${table.database}\0${table.table}\0${column.name}`);
+      const line = `      readonly ${property(column.name)}: ${staticType(column.dtype, column.domain, used, observed)};`;
+      return docs ? `${columnJsDoc(column, observed)}\n${line}` : line;
     });
     const lines = databases.get(table.database) ?? [];
     databases.set(table.database, lines);
@@ -1132,6 +1180,17 @@ export function typesOf(
   if (hasSemantics) {
     const semBody = [...semDatabases].map(([database, lines]) => `  ${property(database)}: {\n${lines.join("\n")}\n  };`);
     out.push("", `export type ${name}Semantics = {`, ...semBody, "};");
+  }
+  if (options?.functions === true && snapshot.functions) {
+    const scalar = snapshot.functions.scalar.length ? union(snapshot.functions.scalar) : "never";
+    const aggregate = snapshot.functions.aggregate.length ? union(snapshot.functions.aggregate) : "never";
+    out.push(
+      "",
+      `export type ${name}Functions = {`,
+      `  readonly scalar: ${scalar};`,
+      `  readonly aggregate: ${aggregate};`,
+      "};",
+    );
   }
   out.push("");
   return out.join("\n");

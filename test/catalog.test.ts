@@ -718,7 +718,7 @@ export type Shop = {
       readonly status: ColType<TEnum<"new" | "it's">, false>;
       readonly tier: ColType<TStr<"gold" | "sil\\"ver">, false>;
       readonly many: ColType<TStr, false>;
-      readonly size: ColType<TInt<8, false>, false>;
+      readonly size: ColType<TInt<8, false, 1 | 2>, false>;
       readonly note: ColType<TStr, true>;
       readonly at: ColType<TTime, true>;
       readonly tags: ColType<TArray<TStr, true>, false>;
@@ -748,6 +748,44 @@ export type Shop = {
   // Generated types match the hand-written Listed type in dogfood/uses.ts.
   assert.match(typesOf(probeSnapshot, "Listed", "chdf"), /readonly e: ColType<TEnum<"up" \| "down">, false>;\n\s+readonly s: ColType<TStr<"a" \| "b">, false>;\n\s+readonly n: ColType<TInt<8, false>, false>;/);
   assert.equal(probeModel.catalogVersion, probeSnapshot.catalogVersion);
+
+  // Decision 0119 (#358): observed string & integer domains emit soft hints and JSDoc previews, and functions: true emits server function unions.
+  const observedSnap: CatalogSnapshot = {
+    ...snapshotOf([table("web", "http", [["status", "UInt16"], ["method", "String"]])]),
+    functions: { scalar: ["cityHash64", "lowerUTF8"] as never, aggregate: ["argMax", "uniqExact"] as never, combinators: [] },
+    observations: [
+      {
+        database: "web",
+        table: "http",
+        column: "status",
+        observed: { at: "2026-01-01T00:00:00Z", identity: "test", complete: true },
+        values: [{ value: "200", count: "90" }, { value: "404", count: "8" }, { value: "500", count: "2" }],
+        distinct: { count: "3", exact: true },
+        nulls: "0",
+      },
+      {
+        database: "web",
+        table: "http",
+        column: "method",
+        observed: { at: "2026-01-01T00:00:00Z", identity: "test", complete: true },
+        values: [{ value: "GET", count: "80" }, { value: "POST", count: "20" }],
+        distinct: { count: "2", exact: true },
+        nulls: "0",
+      },
+    ],
+  };
+  // Default preserves L14/observed (observations do not alter .d.ts unless explicitly requested).
+  const defaultEnriched = typesOf(observedSnap, "Web", "chdf", { docs: true });
+  assert.match(defaultEnriched, /readonly status: ColType<TInt<16, false>, false>;/);
+  assert.match(defaultEnriched, /readonly method: ColType<TStr, false>;/);
+  // Opt-in { observed: true, functions: true } emits observed value hints, JSDoc previews, and server function unions.
+  const enriched = typesOf(observedSnap, "Web", "chdf", { docs: true, functions: true, observed: true });
+  assert.match(enriched, /readonly status: ColType<TInt<16, false, 200 \| 404 \| 500>, false>;/);
+  assert.match(enriched, /readonly method: ColType<TStr<"GET" \| "POST">, false>;/);
+  assert.match(enriched, /observed: '200' \| '404' \| '500'/);
+  assert.match(enriched, /export type WebFunctions = \{/);
+  assert.match(enriched, /readonly scalar: "cityHash64" \| "lowerUTF8";/);
+  assert.match(enriched, /readonly aggregate: "argMax" \| "uniqExact";/);
 });
 
 // ---- constraint parsing (§4.2) -----------------------------------------------------------------

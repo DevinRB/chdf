@@ -70,8 +70,8 @@ function layout(value: unknown, indent: string): string {
 
 export const written = (snapshot: CatalogSnapshot): string => `${layout(snapshot, "")}\n`;
 
-/** The types of the dogfood catalog, as `catalog.d.ts` holds them. */
-export const dogfoodTypes = (snapshot: CatalogSnapshot): string => typesOf(snapshot, "Chdf", "../src/index.ts");
+/** The types of the dogfood catalog, as `catalog.d.ts` holds them (with JSDoc metadata, decision 0119). */
+export const dogfoodTypes = (snapshot: CatalogSnapshot): string => typesOf(snapshot, "Chdf", "../src/index.ts", { docs: true });
 
 /** A snapshot with the two things a fresh pull of the same model may differ in set aside: the server's version and the instant. */
 export const model = (snapshot: CatalogSnapshot): CatalogSnapshot => ({ ...snapshot, serverVersion: "", pulledAt: "" });

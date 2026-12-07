@@ -1061,10 +1061,12 @@ export declare function rolesOf(plan: Plan, catalog: CatalogSnapshot): FrameRole
 
 export interface TBool { readonly t: "bool" }
 
-export interface TInt<W extends IntWidth = IntWidth, Signed extends boolean = boolean> {
+export interface TInt<W extends IntWidth = IntWidth, Signed extends boolean = boolean, Hint extends number = number> {
   readonly t: "int";
   readonly width: W;
   readonly signed: Signed;
+  /** Suggested numeric values for editor autocomplete (e.g. HTTP/status codes). Never restricts values (decision 0119). */
+  readonly hint?: Hint;
 }
 
 export interface TFloat { readonly t: "float" }
@@ -1263,10 +1265,13 @@ export interface DateValue {
 /** A string type that completes `H` in an editor and accepts any string. Plain `string` when there is no hint. */
 export type Suggest<H extends string> = string extends H ? string : H | (string & {});
 
+/** A number type that completes `H` in an editor and accepts any number. Plain `number` when there is no hint (decision 0119). */
+export type SuggestNum<H extends number> = number extends H ? number : H | (number & {});
+
 export type Js<T extends ValidType> =
   [T] extends [TAny] ? unknown :
   T extends TBool ? boolean :
-  T extends TInt<infer W, boolean> ? (W extends 8 | 16 | 32 ? number : bigint) :
+  T extends TInt<infer W, boolean, infer H> ? (W extends 8 | 16 | 32 ? SuggestNum<H> : bigint) :
   T extends TFloat ? number :
   T extends TDecimal ? DecimalValue :
   T extends TStr<infer H> ? Suggest<H> :
@@ -1294,7 +1299,7 @@ export type JsOf<C extends ColType> = Js<C["dtype"]> | (C["nullable"] extends tr
  */
 export type Lit<T extends ValidType> =
   [T] extends [TAny] ? number | bigint | string | boolean | Date :
-  T extends TInt ? number | bigint :
+  T extends TInt<IntWidth, boolean, infer H> ? SuggestNum<H> | bigint :
   T extends TFloat ? number :
   T extends TDecimal ? number | bigint | string :
   T extends TBool ? boolean :
@@ -2090,16 +2095,49 @@ export declare function where(
   ...values: readonly WhereInterpolation[]
 ): Expr<TBool, boolean>;
 
-/** Any scalar function the server lists (§5.5). The result is opaque until `.as(type)`. */
-export interface FnNamespace {
-  readonly [name: string]: (...args: readonly Interpolation[]) => Expr<TOpaque, boolean>;
-}
+/** Curated common ClickHouse scalar functions for editor autocomplete on `fn.*` (decision 0119). */
+export type KnownScalarFn =
+  | "abs" | "coalesce" | "ifNull" | "nullIf" | "multiIf" | "least" | "greatest" | "clamp"
+  | "exp" | "log" | "ln" | "log2" | "log10" | "sqrt" | "cbrt" | "sin" | "cos" | "tan" | "erf" | "erfc" | "sigmoid"
+  | "floor" | "ceil" | "trunc" | "roundBankers" | "isFinite" | "isInfinite"
+  | "toDate" | "toDate32" | "toDateTime" | "toDateTime64" | "toStartOfInterval" | "toStartOfMinute"
+  | "toStartOfHour" | "toStartOfDay" | "toStartOfWeek" | "toStartOfMonth" | "toStartOfQuarter" | "toStartOfYear"
+  | "dateDiff" | "dateAdd" | "dateSub" | "formatDateTime" | "parseDateTimeBestEffort" | "toUnixTimestamp" | "toUnixTimestamp64Milli"
+  | "lowerUTF8" | "upperUTF8" | "substringUTF8" | "trimBoth" | "trimLeft" | "trimRight" | "leftPadUTF8" | "rightPadUTF8"
+  | "splitByChar" | "splitByString" | "arrayStringConcat" | "extract" | "extractAll" | "match" | "replaceOne" | "replaceAll" | "replaceRegexpOne" | "replaceRegexpAll"
+  | "JSONExtractString" | "JSONExtractInt" | "JSONExtractFloat" | "JSONExtractBool" | "JSONExtractRaw" | "JSONHas" | "JSONLength"
+  | "cityHash64" | "sipHash64" | "xxHash64" | "farmHash64" | "MD5" | "SHA256" | "hex" | "unhex" | "base64Encode" | "base64Decode"
+  | "UUIDStringToNum" | "UUIDNumToString" | "generateUUIDv4" | "IPv4NumToString" | "IPv4StringToNum" | "IPv6NumToString" | "IPv6StringToNum"
+  | "arrayJoin" | "arrayMap" | "arrayFilter" | "arrayDistinct" | "arraySort" | "arrayReverse" | "arrayFlatten" | "arrayReduce" | "has" | "hasAny" | "hasAll"
+  | "mapKeys" | "mapValues" | "mapContains" | "tuple" | "tupleElement"
+  | "bitAnd" | "bitOr" | "bitXor" | "bitNot" | "bitShiftLeft" | "bitShiftRight"
+  | "greatCircleDistance" | "geoDistance" | "bar" | "formatReadableSize" | "formatReadableQuantity" | "version" | "currentDatabase";
+
+/** Curated common ClickHouse aggregate functions for editor autocomplete on `aggFn.*` (decision 0119). */
+export type KnownAggFn =
+  | "count" | "countIf" | "sum" | "sumIf" | "avg" | "avgIf" | "avgWeighted" | "min" | "minIf" | "max" | "maxIf"
+  | "argMin" | "argMax" | "any" | "anyLast" | "anyHeavy" | "topK" | "topKWeighted"
+  | "groupArray" | "groupArrayIf" | "groupUniqArray" | "groupArraySample" | "groupArraySorted"
+  | "uniq" | "uniqIf" | "uniqExact" | "uniqCombined" | "uniqHLL12" | "uniqTheta"
+  | "quantile" | "quantiles" | "quantileExact" | "quantileExactWeighted" | "quantileTDigest" | "median"
+  | "stddevPop" | "stddevSamp" | "varPop" | "varSamp" | "covarPop" | "covarSamp" | "corr"
+  | "skewPop" | "skewSamp" | "kurtPop" | "kurtSamp" | "histogram" | "entropy"
+  | "simpleLinearRegression" | "stochasticLinearRegression" | "retention" | "windowFunnel" | "sequenceMatch" | "sequenceCount"
+  | "deltaSum" | "deltaSumTimestamp" | "exponentialMovingAverage" | "exponentialTimeDecayedAvg";
+
+export type ScalarFnCall = (...args: readonly Interpolation[]) => Expr<TOpaque, boolean>;
+export type AggFnCall = (...args: readonly Interpolation[]) => Agg<TOpaque, true>;
+
+/** Any scalar function the server lists (§5.5). Curated ClickHouse functions autocomplete; any server name is accepted. Result is opaque until `.as(type)`. */
+export type FnNamespace = Readonly<Record<KnownScalarFn, ScalarFnCall>> & {
+  readonly [name: string]: ScalarFnCall;
+};
 export declare const fn: FnNamespace;
 
-/** Any aggregate function the server lists. The result is an opaque reduction. */
-export interface AggFnNamespace {
-  readonly [name: string]: (...args: readonly Interpolation[]) => Agg<TOpaque, true>;
-}
+/** Any aggregate function the server lists. Curated ClickHouse aggregates autocomplete; any server name is accepted. Result is an opaque reduction. */
+export type AggFnNamespace = Readonly<Record<KnownAggFn, AggFnCall>> & {
+  readonly [name: string]: AggFnCall;
+};
 export declare const aggFn: AggFnNamespace;
 
 /** A raw SQL fragment (§5.5). Opaque; refused in safe mode and by `seal` unless allow-listed. */
