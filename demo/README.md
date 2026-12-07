@@ -62,6 +62,7 @@ await db.default.uk_price_paid.agg(() => ({ n: count() })).scalar()
 // 4. Discovery, semantic models, offline SQL, local slicing/I/O & plain-English docs:
 await db.default.uk_price_paid.values("town", { limit: 10 })
 db.default.uk_price_paid.filter(r => r.type.eq("detached")).limit(5).sql() // 0 network
+toLocal(chdf.lastTable).show(5)                                             // aligned table, 0 network
 console.table([...toLocal(chdf.lastTable).collect().rows()])               // 0 network
 toCsv(toLocal(fromCsv("sym,px\nAAPL,190.5")).collect())                    // 0 network
 help("wavg")

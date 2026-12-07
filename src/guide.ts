@@ -347,6 +347,7 @@ function render(options?: GuideOptions): string {
     "  Print an aligned table:   await db.default.uk_price_paid.filter(r => r.type.eq(\"detached\")).select(\"date\", \"town\", \"price\").show(5)",
     "  Get plain JS row objects: const tbl = await db.default.uk_price_paid.limit(5).collect(); console.table([...tbl.rows()])",
     "  Return a single scalar:   await db.default.uk_price_paid.agg(() => ({ n: count() })).scalar()",
+    "  Print locally (0 net):    toLocal(chdf.lastTable).show(5)",
     "  Slice/export locally:     toCsv(toLocal(chdf.lastTable).limit(10).collect())",
     "",
   );

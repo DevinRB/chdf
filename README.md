@@ -19,7 +19,7 @@ Typed data models and analytics over ClickHouse in TypeScript and JavaScript.
 
 - **One query moves from exploration to a sealed production bundle.** Prototype with `db.default.uk_price_paid...collect()`, promote shared metrics with `createModel()`, and run `chdf seal` so browser apps import only `@chdf/chdf/sealed` (~19.8 kB gzipped, zero SQL or compiler in the client).
 
-`0.2.0-beta.0` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Interactive Playground](https://devinrb.github.io/chdf/)
+`0.2.0-beta.1` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Interactive Playground](https://devinrb.github.io/chdf/)
 
 ```bash
 npm install @chdf/chdf
