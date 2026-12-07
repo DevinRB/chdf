@@ -17,7 +17,7 @@ Typed data models and analytics over ClickHouse in TypeScript and JavaScript.
   byCounty.pipe(rollup({ by: ["type"] })); // recomputes sum(price) / count(), not avg(avgPrice)
   ```
 
-- **One query moves from exploration to a sealed production bundle.** Prototype with `db.default.uk_price_paid...collect()`, promote shared metrics with `createModel()`, and run `chdf seal` so browser apps import only `@chdf/chdf/sealed` (~19.6 kB gzipped, zero SQL or compiler in the client).
+- **One query moves from exploration to a sealed production bundle.** Prototype with `db.default.uk_price_paid...collect()`, promote shared metrics with `createModel()`, and run `chdf seal` so browser apps import only `@chdf/chdf/sealed` (~19.8 kB gzipped, zero SQL or compiler in the client).
 
 `0.1.0-beta.1` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Interactive Playground](https://devinrb.github.io/chdf/)
 
@@ -87,7 +87,7 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
 
 ## What sets chdf apart
 
-- **Live catalog types and pre-flight scan budgets.** `chdf pull` reads `system.tables`, `system.columns`, and table constraints into a verified snapshot and `.d.ts` declarations; `connect()` runs `EXPLAIN ESTIMATE` before touching MergeTree data parts and stops unbounded scans with `E-BUDGET`:
+- **Live catalog types and pre-flight scan budgets.** `chdf pull` reads `system.tables`, `system.columns`, dictionaries, and table constraints into a verified snapshot and JSDoc-annotated `.d.ts` declarations (with optional `--profile` bounded observations); `connect()` runs `EXPLAIN ESTIMATE` before touching MergeTree data parts and stops unbounded scans with `E-BUDGET`:
 
   ```ts
   // chdf pull --url https://play.clickhouse.com --out catalog.json --types catalog.d.ts
@@ -104,18 +104,20 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
   const byType = byCounty.pipe(rollup({ by: ["type"] })); // recomputes sum(num) / sum(den), not avg(avg)
   ```
 
-- **Zero-copy Arrow streaming and client-side slicing.** Importing `"@chdf/chdf"` negotiates `ArrowStream` + LZ4 out of the box with lossless integers and decimals (L5). Small result tables filter, sort, and aggregate in memory with zero network round trips:
+- **Zero-copy Arrow streaming, local files, and client-side slicing.** Importing `"@chdf/chdf"` negotiates `ArrowStream` + LZ4 out of the box with lossless integers and decimals (L5). Query local Parquet, CSV, TSV, NDJSON, Arrow, or SQLite files directly in-process via `@chdf/chdf/chdb` + `@chdf/chdf/sources`, or load CSV/JSON/NDJSON/Arrow purely client-side via `@chdf/chdf/io` and slice, assign, join, and aggregate in memory with `toLocal()` (0 B network):
 
   ```ts
   import { count, toLocal } from "@chdf/chdf";
-  const summary = toLocal(table)
+  import { fromCsv, toCsv } from "@chdf/chdf/io";
+
+  const summary = toLocal(fromCsv("type,sales\ndetached,250\nflat,90"))
     .filter((r) => r.sales.gt(100))
     .groupBy("type").agg((r) => ({ n: count(), total: r.sales.sum() })).collect();
   ```
 
 - **Consistent results across ClickHouse settings (L9).** Lowered `SELECT` queries normalize empty sums (`0`), floating-point division, NULL ordering, and join nullability regardless of session settings — verified nightly across 22 server/profile cells covering ClickHouse 26.8 LTS and the newest release.
 
-- **Exploration to sealed production.** Promote shared metrics with `createModel()`, freeze reviewed chains at build time with `chdf seal`, and execute content-addressed queries from `@chdf/chdf/sealed` (19.6 kB gzipped, zero SQL or compiler in browser bundles):
+- **Exploration to sealed production.** Promote shared metrics with `createModel()`, freeze reviewed chains at build time with `chdf seal`, and execute content-addressed queries from `@chdf/chdf/sealed` (~19.8 kB gzipped, zero SQL or compiler in browser bundles):
 
   ```ts
   // chdf seal ./queries.ts --target endpoints --out ./sealed
@@ -125,21 +127,23 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
 
 ## Entry points and CLI
 
-All 308 / 308 contract members are built across 5 consolidated entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) with zero runtime dependencies. Gzipped sizes below match the pinned budgets in [`BUDGETS.md`](BUDGETS.md).
+All 323 / 323 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0121](decisions/0121-client-table-io.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
 
 | Entry point | Purpose | Gzipped |
 | :-- | :-- | --: |
-| `@chdf/chdf` | Core typed query DSL, SQL compiler, `connect()`, `ArrowStream` + LZ4 codec, `createModel`/`summarize`/`rollup`/`fromRequest`, `toLocal`, `toSource`/`parseSource`, `ts` & `exact` packs, causal checks, and query ledger | 192.0 kB full (tree-shakeable) |
-| `@chdf/chdf/sealed` | Compiler-free, Arrow-free browser runtime for sealed manifests, parameter binding, and endpoint transport | 19.6 kB |
-| `@chdf/chdf/arrow` | Standalone `ArrowStream` codec (`@uwdata/flechette`) and framing utilities for opting `@chdf/chdf/sealed` into Arrow without pulling the compiler | 29.9 kB (`+21.1 kB` on `@chdf/chdf/sealed`) |
+| `@chdf/chdf` | Core typed query DSL, SQL compiler, `connect()`, `ArrowStream` + LZ4 codec, `createModel`/`summarize`/`rollup`/`fromRequest`, `toLocal`, `toSource`/`parseSource`, `ts` & `exact` packs, `dictGet`, causal checks, and query ledger | ~200 kB full (tree-shakeable) |
+| `@chdf/chdf/sealed` | Compiler-free, Arrow-free browser runtime for sealed manifests, parameter binding, and endpoint transport | ~19.8 kB |
+| `@chdf/chdf/arrow` | Standalone `ArrowStream` codec (`@uwdata/flechette`) and framing utilities for opting `@chdf/chdf/sealed` into Arrow without pulling the compiler | ~30.2 kB |
 | `@chdf/chdf/seal` | Build-time sealing (`seal`, `pruneHashes`) emitting manifests and server artifacts (`handlers`, `endpoints`, `views`, `direct`) | Node only |
-| `@chdf/chdf/guide` | Optional DSL reference & plain-English function explanations (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) rendered from [`spec/data/`](spec/data/), extensible with custom workspace docs (0 B in core) | 25.2 kB |
+| `@chdf/chdf/guide` | Optional DSL reference & plain-English function explanations (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) rendered from [`spec/data/`](spec/data/), extensible with custom workspace docs (0 B in core) | ~26.5 kB |
+| `@chdf/chdf/packs/qf` | Quantitative finance & volatility analytics pack (`qf.*`: Black-Scholes, Greeks, IV solver, forward/event vol, variance/correlation swaps, execution vs mid, drawdowns, Sharpe/Sortino/Calmar) | optional subpath |
+| `@chdf/chdf/packs/otel` | OpenTelemetry traces, logs, and metrics analytics pack (`otel.*`: RED metrics, latency percentiles, slow/error spans, trace trees, service map) | optional subpath |
 | `@chdf/chdf/ts-plugin` | TypeScript Language Service plugin for VS Code / IDEs: simplified `Frame`/`Expr` hovers + `chdf/guide` summaries, ``expr``/``where`` column/built-in completions & diagnostics, and `fn.*`/`aggFn.*` IntelliSense | IDE plugin |
 | `@chdf/chdf/chdb` | Embedded in-process ClickHouse transport (`createChdbTransport`, `connectLocal`) via optional peer `chdb` for zero-server local analytics in Node & CLI | Node (optional `chdb`) |
 | `@chdf/chdf/sources` | L8-safe, schema-discovering local file & federated DB source builders (`file`, `url`, `s3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `snapshotFromSource`) | optional subpath |
 | `@chdf/chdf/io` | Pure client-side & browser Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`) for `toLocal()` & lossless export | optional subpath |
 
-Enable IDE IntelliSense inside ``expr`...` `` / ``where`...` `` and simplified hovers in `tsconfig.json`:
+Enable IDE IntelliSense inside ``expr`...` `` / ``where`...` `` and simplified hovers in `tsconfig.json` (in VS Code / Cursor, select **TypeScript: Select TypeScript Version → Use Workspace Version** so `tsserver` loads project plugins):
 
 ```json
 {
@@ -159,14 +163,16 @@ searchDocs("rolling");             // [roll, ts.rollingStats, ts.zscore, ts.vwap
 help("cleanTicks", { cleanTicks: "Drop zero-volume and out-of-hours ticks." });
 ```
 
-Implemented CLI commands (`src/cli.ts`, shipped as `chdf`, or run directly via `npx @chdf/chdf <command>`):
+CLI commands (`src/cli.ts`, shipped as `chdf`, or run via `npx @chdf/chdf <command>`):
 
 | Command | Purpose |
 | :-- | :-- |
-| `chdf pull --url <url>` | Pull a ClickHouse catalog snapshot (`catalog.json`), optional TypeScript declarations (`--types catalog.d.ts`), and optional role/semantic overlays (`--overlay overlay.json`) |
+| `chdf pull (--url <url> \| --local \| --file <path>)` | Pull a catalog snapshot (`catalog.json`) and JSDoc `.d.ts` declarations (`--types catalog.d.ts`) from ClickHouse, embedded `chdb`, or a local file, with optional `--overlay` and `--profile` |
+| `chdf info [--snapshot <file> \| --url <url> \| --local \| --file <path>]` | Inspect databases, tables, columns, roles, and domains from a snapshot, live server, local `chdb`, or local file (`--table`, `--json`) |
+| `chdf describe (--url <url> \| --local \| --file <path>) [--table <db.table>]` | Run bounded column profiling (nulls, distinct counts, min/max, top values) with `--columns`, `--top`, `--window`, `--scan`, and `--json` |
 | `chdf check <module>` | Compile every exported query offline against an optional `--snapshot`, printing plan hashes, unbound parameters, and advisories |
 | `chdf seal <module> --target <target>` | Freeze queries into `manifest.json` and server artifacts (`handlers.xml`, `endpoints.json`, `views.sql`, or `direct.sql`), with optional `--prune` |
-| `chdf doctor --url <url>` | Probe a ClickHouse server and print its version, settings, and capability report |
+| `chdf doctor (--url <url> \| --local)` | Probe a ClickHouse server (or embedded `chdb`) and print its version, settings, and capability report |
 | `chdf guide [name] [--search <q>]` | Print the full DSL guide, explain a specific function (`chdf guide wavg`), or search functions in plain English |
 
 ## Interactive Playground
@@ -179,7 +185,7 @@ npm --prefix demo ci
 npm run demo
 ```
 
-The Playground also supports an offline snapshot mode with zero external network traffic, a local ClickHouse mode routed through `/ch-proxy`, and a live **Browser DevTools Console REPL** (`⌥⌘J` / `F12`) with `db`, `conn`, `help("wavg")`, `searchDocs(...)`, `chdf.lastTable`, and every DSL builder pre-bound on `window` and `window.chdf` — end any chain with an awaited terminal such as `await db.default.uk_price_paid.select("date", "town", "price").show(5)` or `console.table([...(await db.default.uk_price_paid.limit(5).collect()).rows()])`. `demo/dist/` uses relative (`./`) asset paths and requires no backend, so the same static output works with `npx serve demo/dist`, on GitHub Pages ([`.github/workflows/pages.yml`](.github/workflows/pages.yml)), or as a single file via `node demo/build.ts --standalone`. See [`demo/README.md`](demo/README.md) for flags, DevTools Console examples, and Playwright end-to-end checks.
+The Playground also supports an offline snapshot mode with zero external network traffic, **client-side local file import** (drag-and-drop or **Open File…** for `.csv`, `.tsv`, `.json`, `.ndjson`, `.jsonl`, and `.arrow` files straight into `toLocal()`, plus **CSV** / **JSON** result export), a local ClickHouse mode routed through `/ch-proxy`, and a live **Browser DevTools Console REPL** (`⌥⌘J` / `F12`) with `db`, `conn`, `help("wavg")`, `searchDocs(...)`, `fromCsv`/`toCsv`, `chdf.lastTable`, and every DSL builder pre-bound on `window` and `window.chdf`. `demo/dist/` uses relative (`./`) asset paths and requires no backend, so the same static output works with `npx serve demo/dist`, on GitHub Pages ([`.github/workflows/pages.yml`](.github/workflows/pages.yml)), or as a single file via `node demo/build.ts --standalone`. See [`demo/README.md`](demo/README.md) for flags, DevTools Console examples, and Playwright end-to-end checks.
 
 ## Server compatibility
 

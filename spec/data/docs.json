@@ -50,7 +50,7 @@
       "example": ".sortBy(desc(\"price\"))"
     },
     "when": {
-      "summary": "Build a typed conditional `CASE WHEN ... ELSE ... END` expression.",
+      "summary": "Build a typed conditional `CASE WHEN ... ELSE ... END` expression using bare JS literals or typed row expressions.",
       "example": "when([[r.price.ge(1000000), \"luxury\"]], \"standard\")"
     },
     "dictGet": {
@@ -683,7 +683,7 @@
       "example": "semanticOverlay(conn, overlay)"
     },
     "toLocal": {
-      "summary": "Wrap a materialized `Table` for zero-network client-side filtering, sorting, and grouping.",
+      "summary": "Wrap a materialized `Table` for zero-network client-side `filter`, `select`, `assign`, `drop`, `rename`, `distinct`, `sortBy`, `limit`, `head`, `groupBy().agg()`, and `join`/`leftJoin`.",
       "signature": "toLocal(table)",
       "example": "toLocal(tbl).filter((r) => r.price.gt(500000)).collect()"
     },
@@ -706,6 +706,106 @@
       "summary": "Identify retired sealed query hashes safe to drop after a deployment (`chdf/seal`).",
       "signature": "pruneHashes(currentManifest, deployedHashes)",
       "example": "pruneHashes(manifest, deployed)"
+    },
+    "connectLocal": {
+      "summary": "Connect to an embedded in-process ClickHouse engine (`@chdf/chdf/chdb`, optional peer `chdb`) for zero-server local analytics.",
+      "signature": "connectLocal({ path?, databases?, budget?, cache?, roles? }?)",
+      "example": "const ch = await connectLocal()"
+    },
+    "file": {
+      "summary": "Open a local Parquet, CSV, TSV, JSON/NDJSON, Arrow, ORC, or Avro file as a typed Frame via ClickHouse `file()` (`@chdf/chdf/sources`).",
+      "signature": "file(conn, path, { format?, compression?, structure?, columns? }?)",
+      "example": "const trades = await file(ch, \"./trades.parquet\")"
+    },
+    "sqlite": {
+      "summary": "Open a local SQLite table as a typed Frame via ClickHouse `sqlite()` (`@chdf/chdf/sources`).",
+      "signature": "sqlite(conn, path, table, { columns? }?)",
+      "example": "const users = await sqlite(ch, \"./app.db\", \"users\")"
+    },
+    "url": {
+      "summary": "Open an HTTP/HTTPS file URL as a typed Frame via ClickHouse `url()` (`@chdf/chdf/sources`).",
+      "signature": "url(conn, targetUrl, { format?, compression?, headers?, columns? }?)",
+      "example": "const df = await url(ch, \"https://example.com/data.parquet\")"
+    },
+    "s3": {
+      "summary": "Open an S3 object or glob as a typed Frame via ClickHouse `s3()` with named-collection and L8 secret-redaction support (`@chdf/chdf/sources`).",
+      "signature": "s3(conn, { url?, namedCollection?, format?, compression?, columns? })",
+      "example": "const df = await s3(ch, { namedCollection: \"analytics_s3\", format: \"Parquet\" })"
+    },
+    "postgres": {
+      "summary": "Open a federated PostgreSQL table as a typed Frame via ClickHouse `postgresql()` (`@chdf/chdf/sources`).",
+      "signature": "postgres(conn, { namedCollection?, host?, database?, table?, schema?, columns? })",
+      "example": "const df = await postgres(ch, { namedCollection: \"pg_prod\", table: \"orders\" })"
+    },
+    "mysql": {
+      "summary": "Open a federated MySQL table as a typed Frame via ClickHouse `mysql()` (`@chdf/chdf/sources`).",
+      "signature": "mysql(conn, { namedCollection?, host?, database?, table?, columns? })",
+      "example": "const df = await mysql(ch, { namedCollection: \"mysql_prod\", table: \"events\" })"
+    },
+    "iceberg": {
+      "summary": "Open an Apache Iceberg table as a typed Frame via ClickHouse `iceberg()` (`@chdf/chdf/sources`).",
+      "signature": "iceberg(conn, { url?, namedCollection?, columns? })",
+      "example": "const df = await iceberg(ch, { namedCollection: \"lake_iceberg\" })"
+    },
+    "deltaLake": {
+      "summary": "Open a Delta Lake table as a typed Frame via ClickHouse `deltaLake()` (`@chdf/chdf/sources`).",
+      "signature": "deltaLake(conn, { url?, namedCollection?, columns? })",
+      "example": "const df = await deltaLake(ch, { namedCollection: \"lake_delta\" })"
+    },
+    "snapshotFromSource": {
+      "summary": "Introspect an external file or federated source descriptor into a valid `CatalogSnapshot` for `typesOf()` `.d.ts` generation (`@chdf/chdf/sources`).",
+      "signature": "snapshotFromSource(conn, descriptor, { database?, table })",
+      "example": "await snapshotFromSource(ch, fileExpr(\"./trades.parquet\"), { table: \"trades\" })"
+    },
+    "fromCsv": {
+      "summary": "Parse RFC-4180 CSV text client-side into an immutable `Table` for `toLocal()` with inferred or explicit schema (`@chdf/chdf/io`).",
+      "signature": "fromCsv(text, { delimiter?, header?, nullValues?, columns?, infer?, trim? }?)",
+      "example": "fromCsv(\"sym,px\\nAAPL,190.5\")"
+    },
+    "fromTsv": {
+      "summary": "Parse tab-separated (TSV) text client-side into an immutable `Table` (`@chdf/chdf/io`).",
+      "signature": "fromTsv(text, { header?, nullValues?, columns?, infer?, trim? }?)",
+      "example": "fromTsv(\"sym\\tpx\\nAAPL\\t190.5\")"
+    },
+    "fromJson": {
+      "summary": "Parse a JSON array of row objects client-side into an immutable `Table` (`@chdf/chdf/io`).",
+      "signature": "fromJson(input, { columns? }?)",
+      "example": "fromJson('[{\"sym\":\"AAPL\",\"px\":190.5}]')"
+    },
+    "fromNdjson": {
+      "summary": "Parse newline-delimited JSON (NDJSON) client-side into an immutable `Table` (`@chdf/chdf/io`).",
+      "signature": "fromNdjson(text, { columns? }?)",
+      "example": "fromNdjson('{\"sym\":\"AAPL\"}\\n{\"sym\":\"MSFT\"}')"
+    },
+    "fromRows": {
+      "summary": "Build an immutable `Table` directly from JavaScript row objects with inferred or explicit schema (`@chdf/chdf/io`).",
+      "signature": "fromRows(rows, { columns? }?)",
+      "example": "fromRows([{ id: 1, price: 12.5 }])"
+    },
+    "fromArrow": {
+      "summary": "Decode an Apache Arrow IPC stream (`ArrowStream`) into an immutable `Table`, round-tripping `table.toArrow()` (`@chdf/chdf/io`).",
+      "signature": "fromArrow(bytes)",
+      "example": "fromArrow(table.toArrow())"
+    },
+    "toCsv": {
+      "summary": "Serialize an immutable `Table` to RFC-4180 CSV text without precision loss (`@chdf/chdf/io`).",
+      "signature": "toCsv(table, { delimiter?, header?, nullText?, lineEnding? }?)",
+      "example": "toCsv(table)"
+    },
+    "toTsv": {
+      "summary": "Serialize an immutable `Table` to TSV text without precision loss (`@chdf/chdf/io`).",
+      "signature": "toTsv(table, { header?, nullText?, lineEnding? }?)",
+      "example": "toTsv(table)"
+    },
+    "toJson": {
+      "summary": "Serialize an immutable `Table` to a lossless JSON array string (`@chdf/chdf/io`).",
+      "signature": "toJson(table, { pretty?, bigintAsString? }?)",
+      "example": "toJson(table, { pretty: true })"
+    },
+    "toNdjson": {
+      "summary": "Serialize an immutable `Table` to lossless newline-delimited JSON (`@chdf/chdf/io`).",
+      "signature": "toNdjson(table, { bigintAsString? }?)",
+      "example": "toNdjson(table)"
     },
     "ts.rollingStats": {
       "summary": "Add causal trailing rolling mean, standard deviation, min, and max columns over a time or row window.",

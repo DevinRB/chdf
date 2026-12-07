@@ -22,7 +22,7 @@ Measured bundle-size and type-check cost budgets for chdf. This file is the sing
 - Rows with a percentage margin track measurements. The gate fails if a value exceeds `pinned × (1 + margin)` (a regression) or drops below `pinned × (1 - margin)` (a stale pin that could mask a future regression). Update pins intentionally with `npm run budgets -- --pin` and explain the change in the PR description.
 - Rows marked `ceiling` are hard upper limits. `--pin` never modifies them; changing a ceiling requires a decision record.
 - Byte sizes and type-instantiation counts are deterministic across runs and across Node 22 and 24; their margins simply avoid re-pinning on minor edits. Wall-clock check times vary substantially on shared machines (1.3–2.3 s across seven runs on the same VM, and up to 12.1 s at load average 20 on four cores where an earlier 8 s limit flaked), so seconds are bounded only by a high ceiling (100× the idle time) to catch non-terminating checks while instantiation count guards type-check cost.
-- All 304 specified contract members are now implemented (`dogfood/golden/surface.txt`). Changes within the margin pass automatically; larger intentional additions require a re-pin visible in the PR diff.
+- All 323 specified contract members are now implemented (`dogfood/golden/surface.txt`). Changes within the margin pass automatically; larger intentional additions require a re-pin visible in the PR diff.
 - Two pull requests that each grow a bundle within the margin can pass independently and exceed it once both merge. Resolve that with a follow-up PR that re-pins (decision 0010).
 
 ## Measured, for reference
@@ -41,7 +41,7 @@ Informational measurements not enforced by a gate. Times show the range of four 
 | Five columns with 3 200 suggested values each | 107 k / 81 k | 0.27–0.40 s | 1.49–1.83 s | 82 / 150 MB |
 | The wide-catalog program of the gate | 378 k / 307 k | 0.39–0.63 s | 1.41–2.14 s | 129 / 176 MB |
 
-The 7.0 column reflects default multi-threaded checking from the E11 baseline. The gate passes `--singleThreaded` to avoid thread-scheduling variance, reporting fewer instantiations for the same program (267,752 vs. 377,820 in the baseline; currently pinned at 300,966).
+The 7.0 column reflects default multi-threaded checking from the E11 baseline. The gate passes `--singleThreaded` to avoid thread-scheduling variance, reporting fewer instantiations for the same program (267,752 vs. 377,820 in the baseline; currently pinned at 309,267).
 
 Early core bundle progression across three commits on one day:
 

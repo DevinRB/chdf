@@ -1,8 +1,8 @@
-// Local execution: listed subset of verbs over a fetched Table (§3.2, §5.7; M5 #49, decision 0097).
+// Local execution: listed subset of verbs over a fetched Table (§3.2, §5.7; M5 #49, decisions 0097, 0118).
 //
-// Runs `filter`, `select`, `sortBy`, `head`, and `groupBy().agg()` with
-// `count`, `sum`, `min`, `max`, and `mean` in memory over a fetched `Table`,
-// parity-tested against ClickHouse on the fixtures (S2, S3, S4, S5, S13, S14, S19).
+// Runs `filter`, `select`, `drop`, `rename`, `assign`, `distinct`, `sortBy`, `limit`, `head`,
+// `groupBy().agg()` (`count`, `sum`, `min`, `max`, `mean`), and `join`/`leftJoin` in memory over a `Table`,
+// parity-tested against ClickHouse on the fixtures (S2, S3, S4, S5, S6, S9, S13, S14, S19).
 // Anything outside the listed subset throws `ChdfError("E-UNSUPPORTED-LOCAL", ...)`.
 //
 // Pure & synchronous (L10), immutable & non-thenable (L1, L2), zero runtime dependencies,
@@ -87,7 +87,7 @@ const ALLOWED_BUILTINS = /* @__PURE__ */ new Set([
 const unsupported = (detail: string): never =>
   fail(
     "E-UNSUPPORTED-LOCAL",
-    `${detail} Local execution covers filter, select, sortBy, head, and groupBy().agg() with count, sum, min, max, and mean.`,
+    `${detail} Local execution covers filter, select, drop, rename, assign, distinct, sortBy, limit, head, groupBy().agg() (count, sum, min, max, mean), and join/leftJoin.`,
     { suggestion: "Run this operation on the server instead of toLocal()." },
   );
 

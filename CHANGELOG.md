@@ -4,6 +4,25 @@ All notable changes to `chdf` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Local analytics & data sources**
+  - `@chdf/chdf/chdb`: embedded in-process ClickHouse transport (`createChdbTransport`, `connectLocal`) via optional peer dependency `chdb` for zero-server local analytics in Node and CLI ([`decisions/0120-chdb-and-sources.md`](decisions/0120-chdb-and-sources.md)).
+  - `@chdf/chdf/sources`: L8-safe, schema-discovering builders for local files and federated databases (`file`, `url`, `s3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `snapshotFromSource`) with automatic format/compression inference, named-collection support, and secret redaction ([`decisions/0120-chdb-and-sources.md`](decisions/0120-chdb-and-sources.md)).
+  - `@chdf/chdf/io`: pure, synchronous (`L10`) client-side and browser Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`) feeding directly into `toLocal()` with lossless `Decimal`/`Instant`/`Date`/`bigint` serialization ([`decisions/0121-client-table-io.md`](decisions/0121-client-table-io.md)).
+- **IDE & autocomplete ergonomics**
+  - `@chdf/chdf/ts-plugin`: dual ESM/CJS TypeScript Language Service plugin providing simplified `Frame`/`Expr` hovers + `chdf/guide` summaries, ``expr``/``where`` column/built-in completions & inline diagnostics, and curated + catalog-backed `fn.*`/`aggFn.*` IntelliSense ([`decisions/0119-pull-metadata-and-ts-plugin.md`](decisions/0119-pull-metadata-and-ts-plugin.md)).
+  - Enriched `chdf pull` `.d.ts` output with JSDoc metadata, declared numeric/code value hints (`SuggestNum`), opt-in `{ observed: true }` / `{ functions: true }`, and curated `KnownScalarFn` / `KnownAggFn` types.
+- **Core DSL, domain packs & CLI**
+  - Bare JavaScript literal outcomes in `when()` branches and fallback, improved cross-frame `E-NAME` diagnostics, and expanded `LocalFrame` (`toLocal()`) verbs: `assign`, `drop`, `rename`, `distinct`, `limit(n, { offset })`, `join` (`inner`/`left`/`semi`/`anti`), and `leftJoin` ([`decisions/0118-when-literals-and-local-verbs.md`](decisions/0118-when-literals-and-local-verbs.md)).
+  - `dictGet()` core AST node with offline validation and `values()` dictionary label hydration, plus opt-in `{ window }` bounds on `values()` and `describe()` ([`decisions/0111-dictionaries-and-discovery-windows.md`](decisions/0111-dictionaries-and-discovery-windows.md)).
+  - Domain analytics packs `@chdf/chdf/packs/qf` (quantitative finance & volatility analytics) and `@chdf/chdf/packs/otel` (OpenTelemetry traces, logs, and metrics), plus persistent OPFS cache support.
+  - CLI commands `chdf info` and `chdf describe`, `chdf pull --profile` bounded observation embedding, and `--local` / `--file` zero-server support across `pull`, `info`, `describe`, and `doctor`.
+- **Interactive Playground**
+  - Client-side local file import (drag-and-drop and **Open File…** for `.csv`, `.tsv`, `.json`, `.ndjson`, `.jsonl`, and `.arrow` straight into `toLocal()`), **CSV** / **JSON** download export in Results, and `@chdf/chdf/io` helpers pre-bound in Monaco and `window.chdf`.
+
 ## [0.1.0-beta.1] — 2026-12-02
 
 ### Changed

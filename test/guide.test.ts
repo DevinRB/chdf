@@ -31,7 +31,7 @@ const under = (heading: string): string[] => {
  * Tracks both the standalone `chdf/guide` bundle and its incremental cost when imported alongside core `chdf`.
  * Re-measure with `npm run guide -- --size` when intentional DSL growth exceeds TOLERANCE.
  */
-const MEASURED = { chars: 49_378, gzip: 17_122, entry: 24_679, besideCore: 24_364 };
+const MEASURED = { chars: 57_824, gzip: 19_665, entry: 27_936, besideCore: 27_659 };
 const TOLERANCE = 0.1;
 
 test("§3.2: guide() documents every verb in verbs.json with schema, order, explanation, and role effects", () => {

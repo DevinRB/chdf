@@ -3746,6 +3746,14 @@ class PlaygroundApp {
             { label: 'help("wavg")', insert: 'help("")', desc: "Print a plain-English explanation and example for any chdf function" },
           ],
         },
+        {
+          group: "Local Tables & File I/O (0 B Network)",
+          items: [
+            { label: "toLocal(table)", insert: "toLocal(table)", desc: "Filter, assign, join, group, and sort a Table in memory" },
+            { label: "fromCsv(text)", insert: 'fromCsv("sym,px\\nAAPL,190.5")', desc: "Parse RFC-4180 CSV into an immutable Table (also fromTsv, fromJson, fromNdjson, fromArrow)" },
+            { label: "toCsv(table)", insert: "toCsv(table)", desc: "Export a Table losslessly to CSV (also toTsv, toJson, toNdjson)" },
+          ],
+        },
       ];
 
       sections.push(`
