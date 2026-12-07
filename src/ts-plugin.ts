@@ -1,4 +1,4 @@
-// TypeScript Language Service Plugin for chdf (`@chdf/chdf/ts-plugin`, #359, decision 0119).
+// TypeScript Language Service Plugin for chdf (`@chdf/chdf/ts-plugin`, #359, #367, decision 0119).
 //
 // Configure in tsconfig.json:
 //   {
@@ -8,16 +8,20 @@
 //   }
 //
 // Features:
-// 1. Concise QuickInfo hover signatures (collapsing Frame<...>, RowExpr<...>, CatalogTable<...>,
-//    generic call parameter lists) enriched with plain-English `chdf/guide` summaries & examples.
+// 1. Concise QuickInfo hover signatures + compact Frame/LocalFrame schema cards enriched with
+//    plain-English `chdf/guide` summaries & pulled `catalog.json` column metadata.
 // 2. Active-frame column, built-in, reduction, and keyword completions inside `expr`...`` and
-//    `where`...`` tagged template literals.
-// 3. Inline diagnostics inside `expr`...`` and `where`...`` for formula syntax errors, reductions
-//    in `where`, and unknown column names (with `nearest()` suggestions).
-// 4. ClickHouse scalar & aggregate function completions + descriptions on `fn.<name>` and `aggFn.<name>`,
-//    optionally augmented by a pulled `catalog.json` snapshot.
+//    `where`...`` tagged template literals (including callback-free `groupBy().agg()`,
+//    `resample().agg()`, `LocalFrame`, and 2-arg join `where: (l, r) => ...`).
+// 3. Inline diagnostics + `Cmd+.` Quick Fixes inside `expr`...`` and `where`...`` (column typo
+//    replacements, `==` -> `=`, and reduction-in-`where` conversion).
+// 4. Hover QuickInfo, Go-to-Definition, and 2020 semantic token highlighting inside `expr`/`where`.
+// 5. ClickHouse scalar & aggregate function completions + descriptions on `fn.<name>` and
+//    `aggFn.<name>`, with project-relative `catalog.json` auto-discovery and live `mtime` reload.
+// 6. Opt-in schema-diff inlay hints (`inlayHints: true`) on `.assign()`, `.agg()`, and `.select()`.
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { isAbsolute, resolve } from "node:path";
 import type ts from "ts-floor";
 import type { CatalogSnapshot } from "../spec/contracts.ts";
 import { ChdfError, nearest } from "./errors.ts";
@@ -26,17 +30,23 @@ import { REDUCTIONS, parseFormula, type Formula } from "./formula.ts";
 import { lookupDoc, type FunctionDoc } from "./guide.ts";
 
 export interface ChdfPluginConfig {
-  /** Optional path to a `chdf pull` catalog.json snapshot to load full server function lists for `fn.*` / `aggFn.*`. */
+  /** Path to a `chdf pull` catalog.json snapshot (resolved relative to project root; auto-discovers `./catalog.json` when omitted). */
   readonly catalog?: string;
+  /** Optional explicit project directory used to resolve relative `catalog` paths (defaults to `info.project.getCurrentDirectory()`). */
+  readonly projectRoot?: string;
   /** Disable hover signature simplification. Default false. */
   readonly disableHoverSimplification?: boolean;
   /** Disable `expr`/`where` formula diagnostics. Default false. */
   readonly disableFormulaDiagnostics?: boolean;
+  /** Enable schema-diff inlay hints on `.assign()`, `.agg()`, and `.select()` lines. Default false. */
+  readonly inlayHints?: boolean;
 }
 
 export interface FormulaColumnInfo {
   readonly name: string;
   readonly typeText: string;
+  /** Optional TypeScript symbol backing this column (enables Go-to-Definition inside `expr`/`where`). */
+  readonly symbol?: ts.Symbol;
 }
 
 export interface FormulaDiagnostic {
@@ -44,6 +54,8 @@ export interface FormulaDiagnostic {
   readonly message: string;
   readonly start: number;
   readonly length: number;
+  /** Optional replacement text for `Cmd+.` Quick Fix actions. */
+  readonly replacement?: { readonly title: string; readonly newText: string; readonly spanStart?: number; readonly spanLength?: number };
 }
 
 export const CHDF_DIAG_FORMULA_SYNTAX = 98001;
@@ -234,13 +246,23 @@ export const KNOWN_AGG_FN_DOCS: Readonly<Record<string, string>> = Object.freeze
 });
 
 const FORMULA_KEYWORDS = ["and", "or", "not", "true", "false"] as const;
+const FORMULA_KEYWORD_SET = new Set<string>(FORMULA_KEYWORDS);
 const REDUCTION_SET = new Set<string>(REDUCTIONS);
 const BUILTIN_NAMES = Object.freeze(Object.keys(BUILTINS));
+const BUILTIN_SET = new Set<string>(BUILTIN_NAMES);
 const FRAME_VERB_METHODS = new Set([
-  "filter", "select", "assign", "sortBy", "groupBy", "agg", "resample", "join", "leftJoin", "semiJoin", "antiJoin",
+  "filter", "select", "assign", "drop", "rename", "sortBy", "groupBy", "agg", "resample",
+  "join", "leftJoin", "semiJoin", "antiJoin", "asofJoin", "having", "distinct",
+  "distinctValues", "valueCounts", "limitBy", "latestBy", "expect", "withRoles", "window", "union",
 ]);
 
-// ---- QuickInfo hover simplification (shared algorithm with demo/src/editor.ts) ----
+// Semantic token encodings matching TypeScript classifier2020 (`((typeIdx + 1) << 8) | modifierSet`)
+const SEM_TOKEN_COLUMN = ((9 + 1) << 8) | (1 << 3); // property + readonly
+const SEM_TOKEN_FUNCTION = ((10 + 1) << 8) | (1 << 4); // function + defaultLibrary
+const SEM_TOKEN_NAMESPACE = ((3 + 1) << 8) | (1 << 4); // namespace + defaultLibrary
+const SEM_TOKEN_KEYWORD = ((8 + 1) << 8) | (1 << 3); // enumMember + readonly (distinct from string)
+
+// ---- QuickInfo hover simplification + schema cards --------------------------
 
 function replaceBalancedGeneric(text: string, name: string, formatInner: (inner: string) => string): string {
   const re = new RegExp(`\\b${name}<`, "g");
@@ -324,6 +346,18 @@ function cleanChdfTypeAtoms(raw: string): string {
   return s;
 }
 
+function formatSchemaCard(columns: readonly FormulaColumnInfo[], maxCols = 10): string {
+  const shown = columns.slice(0, maxCols).map((c) => `- \`${c.name}\`: ${c.typeText}`);
+  if (columns.length > maxCols) shown.push(`- … +${columns.length - maxCols} more`);
+  return `Columns (${columns.length}):\n${shown.join("\n")}`;
+}
+
+function formatCompactSchemaHeader(columns: readonly FormulaColumnInfo[], maxInline = 4): string {
+  const inline = columns.slice(0, maxInline).map((c) => `${c.name}: ${c.typeText}`);
+  if (columns.length > maxInline) inline.push(`+${columns.length - maxInline} more`);
+  return `{ ${inline.join(", ")} }`;
+}
+
 function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | null {
   if (!symbolName) return null;
   if (rawDisplay.includes("CatalogTable<") || rawDisplay.includes("SemanticModel<") || rawDisplay.includes("SemanticTable<")) {
@@ -354,25 +388,42 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
 const CHDF_TYPE_SIGNAL = /\b(?:Frame|LocalFrame|CatalogTable|SemanticTable|SemanticModel|RowExpr|AggExpr|Expr|ColType|CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|NumericKernels|AggOps|StringAccessors|TimeAccessors|DateAccessors|ArrayAccessors|MapAccessors|FnNamespace|AggFnNamespace)\b/;
 
 /**
- * Simplify verbose chdf TypeScript QuickInfo display text and enrich missing JSDoc from `chdf/guide`.
+ * Simplify verbose chdf TypeScript QuickInfo display text, format compact Frame/LocalFrame
+ * schema cards when column types are provided, and enrich missing JSDoc from `chdf/guide`.
  * Returns `null` when the hover is unrelated to chdf types/symbols.
  */
 export function simplifyChdfQuickInfo(
   rawDisplay: string,
   symbolName: string,
   existingDocs: string,
+  frameColumns?: readonly FormulaColumnInfo[],
 ): { readonly display: string; readonly docs: string } | null {
-  const isChdf = CHDF_TYPE_SIGNAL.test(rawDisplay) || Boolean(KNOWN_SCALAR_FN_DOCS[symbolName] && rawDisplay.includes("ScalarFnCall")) || Boolean(KNOWN_AGG_FN_DOCS[symbolName] && rawDisplay.includes("AggFnCall"));
+  const isChdf =
+    CHDF_TYPE_SIGNAL.test(rawDisplay) ||
+    Boolean(KNOWN_SCALAR_FN_DOCS[symbolName] && rawDisplay.includes("ScalarFnCall")) ||
+    Boolean(KNOWN_AGG_FN_DOCS[symbolName] && rawDisplay.includes("AggFnCall"));
   if (!isChdf) return null;
+
+  const isFrameValue =
+    !rawDisplay.startsWith("(method)") &&
+    !rawDisplay.startsWith("function ") &&
+    Boolean(frameColumns && frameColumns.length > 0) &&
+    /\b(?:Frame|LocalFrame|CatalogTable)</.test(rawDisplay);
 
   let s = cleanChdfTypeAtoms(rawDisplay).replace(/\s+/g, " ").trim();
   s = replaceBalancedGeneric(s, "RowExpr", (inner) => inner.trim());
   s = replaceBalancedGeneric(s, "AggExpr", (inner) => inner.trim());
   s = replaceBalancedGeneric(s, "Expr", (inner) => inner.trim());
   s = replaceBalancedGeneric(s, "NoInfer", (inner) => inner.trim());
-  s = replaceBalancedGeneric(s, "Frame", () => "Frame");
-  s = replaceBalancedGeneric(s, "LocalFrame", () => "LocalFrame");
-  s = replaceBalancedGeneric(s, "CatalogTable", () => "Table");
+  s = replaceBalancedGeneric(s, "Frame", () =>
+    isFrameValue && frameColumns ? `Frame ${formatCompactSchemaHeader(frameColumns)}` : "Frame",
+  );
+  s = replaceBalancedGeneric(s, "LocalFrame", () =>
+    isFrameValue && frameColumns ? `LocalFrame ${formatCompactSchemaHeader(frameColumns)}` : "LocalFrame",
+  );
+  s = replaceBalancedGeneric(s, "CatalogTable", () =>
+    isFrameValue && frameColumns ? `Table ${formatCompactSchemaHeader(frameColumns)}` : "Table",
+  );
   s = replaceBalancedGeneric(s, "SemanticTable", () => "SemanticTable");
   s = replaceBalancedGeneric(s, "SemanticModel", () => "SemanticModel");
   s = replaceBalancedGeneric(s, "CatalogOfFrames", () => "Catalog");
@@ -380,10 +431,13 @@ export function simplifyChdfQuickInfo(
   s = replaceBalancedGeneric(s, "Connection", () => "Connection");
   s = replaceBalancedGeneric(s, "RowOf", () => "Row");
   s = stripMethodTypeParams(s);
-  if (s.length > 160) s = `${s.slice(0, 157)}…`;
+  if (s.length > 180) s = `${s.slice(0, 177)}…`;
 
   let docs = existingDocs.trim();
-  if (!docs) {
+  if (isFrameValue && frameColumns && frameColumns.length > 0) {
+    const card = formatSchemaCard(frameColumns);
+    docs = docs ? `${docs}\n\n${card}` : card;
+  } else if (!docs) {
     if (rawDisplay.includes("ScalarFnCall") && KNOWN_SCALAR_FN_DOCS[symbolName]) {
       docs = `ClickHouse scalar function: ${KNOWN_SCALAR_FN_DOCS[symbolName]}`;
     } else if (rawDisplay.includes("AggFnCall") && KNOWN_AGG_FN_DOCS[symbolName]) {
@@ -460,8 +514,10 @@ export function analyzeFormulaTemplate(
   tagKind: "expr" | "where",
   segments: TemplateSegments,
   columns: readonly FormulaColumnInfo[],
+  tagStart?: number,
 ): FormulaDiagnostic[] {
   const diags: FormulaDiagnostic[] = [];
+  const joined = segments.strings.join("${…}");
   let tree: Formula;
   try {
     tree = parseFormula(segments.strings);
@@ -471,7 +527,19 @@ export function analyzeFormulaTemplate(
       const offset = m ? Math.max(0, Number(m[1]) - 1) : 0;
       const start = mapFormulaOffsetToSource(segments, offset);
       const detail = err.suggestion ? `${err.message} ${err.suggestion}` : err.message;
-      diags.push({ code: CHDF_DIAG_FORMULA_SYNTAX, message: detail, start, length: 1 });
+      let length = 1;
+      let replacement: FormulaDiagnostic["replacement"];
+      if (/uses '==' instead of '='/.test(err.message)) {
+        // Point at both `=` characters when `==` appears around `offset`.
+        const eqIdx = joined.slice(Math.max(0, offset - 1), offset + 2).indexOf("==");
+        const eqOffset = eqIdx >= 0 ? Math.max(0, offset - 1) + eqIdx : offset;
+        const eqStart = mapFormulaOffsetToSource(segments, eqOffset);
+        length = 2;
+        replacement = { title: "Replace '==' with '='", newText: "=", spanStart: eqStart, spanLength: 2 };
+        diags.push({ code: CHDF_DIAG_FORMULA_SYNTAX, message: detail, start: eqStart, length, replacement });
+        return diags;
+      }
+      diags.push({ code: CHDF_DIAG_FORMULA_SYNTAX, message: detail, start, length, ...(replacement ? { replacement } : {}) });
       return diags;
     }
     return diags;
@@ -489,6 +557,9 @@ export function analyzeFormulaTemplate(
           message: `Reduction ${call.name}() cannot be used inside where\`...\` (use expr\`...\` inside .agg() instead).`,
           start: mapFormulaOffsetToSource(segments, call.at),
           length: call.name.length,
+          ...(tagStart !== undefined
+            ? { replacement: { title: "Convert where`...` to expr`...`", newText: "expr", spanStart: tagStart, spanLength: 5 } }
+            : {}),
         });
       }
     }
@@ -501,11 +572,15 @@ export function analyzeFormulaTemplate(
       if (!colSet.has(ref.text)) {
         const guess = nearest(ref.text, colNames);
         const preview = colNames.length <= 8 ? colNames.join(", ") : `${colNames.slice(0, 8).join(", ")}, …`;
+        const start = mapFormulaOffsetToSource(segments, ref.at);
         diags.push({
           code: CHDF_DIAG_FORMULA_UNKNOWN_COLUMN,
           message: `Unknown column ${JSON.stringify(ref.text)} in ${tagKind}\`...\`. ${guess ? `Did you mean ${JSON.stringify(guess)}? ` : ""}Available columns: ${preview}.`,
-          start: mapFormulaOffsetToSource(segments, ref.at),
+          start,
           length: ref.text.length,
+          ...(guess
+            ? { replacement: { title: `Replace '${ref.text}' with '${guess}'`, newText: guess, spanStart: start, spanLength: ref.text.length } }
+            : {}),
         });
       }
     }
@@ -514,53 +589,111 @@ export function analyzeFormulaTemplate(
   return diags;
 }
 
-/** Extract column names + simplified types from the enclosing chdf callback or Frame verb call. */
+/** Extract column names, simplified ClickHouse types, and TS symbols from a `RowOf<S>` type. */
+function columnsFromRowType(checker: ts.TypeChecker, rowType: ts.Type, loc: ts.Node): FormulaColumnInfo[] {
+  // Reject open index signatures (`DynamicSchema` / `any`) that would give false-positive unknown column errors.
+  if (rowType.getStringIndexType()) return [];
+  const props = rowType.getProperties();
+  if (!props.length) return [];
+  const out: FormulaColumnInfo[] = [];
+  for (const sym of props) {
+    if (sym.name.startsWith("__") || sym.name === "then") continue;
+    const t = checker.getTypeOfSymbolAtLocation(sym, loc);
+    if (!t.getProperty("eq") || !t.getProperty("isNull")) continue;
+    const innerProps = t.getProperties();
+    const dtypeSym = innerProps.find((p) => p.name.includes("dtypeTag"));
+    const nullSym = innerProps.find((p) => p.name.includes("nullTag"));
+    let typeText = "Expr";
+    if (dtypeSym) {
+      const dtStr = cleanChdfTypeAtoms(checker.typeToString(checker.getTypeOfSymbolAtLocation(dtypeSym, loc)));
+      const isNull = nullSym && checker.typeToString(checker.getTypeOfSymbolAtLocation(nullSym, loc)) === "true";
+      typeText = isNull ? `Nullable(${dtStr})` : dtStr;
+    }
+    out.push({ name: sym.name, typeText, symbol: sym });
+  }
+  return out;
+}
+
+/** Extract column schema from a `Frame` / `LocalFrame` / `CatalogTable` TS type via its `.c` property. */
+function columnsFromFrameType(checker: ts.TypeChecker, frameType: ts.Type, loc: ts.Node): FormulaColumnInfo[] {
+  const cProp = frameType.getProperty("c");
+  if (!cProp) return [];
+  const cType = checker.getTypeOfSymbolAtLocation(cProp, loc);
+  return columnsFromRowType(checker, cType, loc);
+}
+
+/** Extract `RowOf<S>` from a method's callback parameter signature (handles `Grouped.agg`, `Resampled.agg`, etc.). */
+function columnsFromMethodCallbackParam(
+  checker: ts.TypeChecker,
+  call: ts.CallExpression,
+): FormulaColumnInfo[] {
+  const calleeType = checker.getTypeAtLocation(call.expression);
+  for (const sig of calleeType.getCallSignatures()) {
+    const firstParam = sig.parameters[0];
+    if (!firstParam) continue;
+    const paramType = checker.getTypeOfSymbolAtLocation(firstParam, call);
+    const candidates: ts.Type[] = paramType.isUnion() ? paramType.types : [paramType];
+    for (const member of candidates) {
+      for (const cbSig of member.getCallSignatures()) {
+        const cbParam = cbSig.parameters[0];
+        if (!cbParam) continue;
+        const rowType = checker.getTypeOfSymbolAtLocation(cbParam, call);
+        const cols = columnsFromRowType(checker, rowType, call);
+        if (cols.length) return cols;
+      }
+    }
+  }
+  return [];
+}
+
+/** Extract active columns from enclosing 1-arg/2-arg chdf callbacks, Frame/LocalFrame verbs, or Grouped/Resampled `.agg()`. */
 function extractActiveColumns(
   tsLib: typeof ts,
   checker: ts.TypeChecker,
   node: ts.Node,
 ): FormulaColumnInfo[] {
-  const fromRowType = (rowType: ts.Type, loc: ts.Node): FormulaColumnInfo[] => {
-    // Reject open index signatures (`DynamicSchema` / `any`) that would give false-positive unknown column errors.
-    if (rowType.getStringIndexType()) return [];
-    const props = rowType.getProperties();
-    if (!props.length) return [];
+  const mergeUnique = (lists: readonly (readonly FormulaColumnInfo[])[]): FormulaColumnInfo[] => {
+    const seen = new Set<string>();
     const out: FormulaColumnInfo[] = [];
-    for (const sym of props) {
-      if (sym.name.startsWith("__") || sym.name === "then") continue;
-      const t = checker.getTypeOfSymbolAtLocation(sym, loc);
-      if (!t.getProperty("eq") || !t.getProperty("isNull")) continue;
-      const innerProps = t.getProperties();
-      const dtypeSym = innerProps.find((p) => p.name.includes("dtypeTag"));
-      const nullSym = innerProps.find((p) => p.name.includes("nullTag"));
-      let typeText = "Expr";
-      if (dtypeSym) {
-        const dtStr = cleanChdfTypeAtoms(checker.typeToString(checker.getTypeOfSymbolAtLocation(dtypeSym, loc)));
-        const isNull = nullSym && checker.typeToString(checker.getTypeOfSymbolAtLocation(nullSym, loc)) === "true";
-        typeText = isNull ? `Nullable(${dtStr})` : dtStr;
+    for (const list of lists) {
+      for (const col of list) {
+        if (seen.has(col.name)) continue;
+        seen.add(col.name);
+        out.push(col);
       }
-      out.push({ name: sym.name, typeText });
     }
     return out;
   };
 
   let cur: ts.Node | undefined = node.parent;
   while (cur) {
-    if ((tsLib.isArrowFunction(cur) || tsLib.isFunctionExpression(cur)) && cur.parameters.length === 1) {
-      const param = cur.parameters[0]!;
-      const pType = checker.getTypeAtLocation(param);
-      const cols = fromRowType(pType, cur);
-      if (cols.length) return cols;
+    if (tsLib.isArrowFunction(cur) || tsLib.isFunctionExpression(cur)) {
+      if (cur.parameters.length === 1) {
+        const pType = checker.getTypeAtLocation(cur.parameters[0]!);
+        const cols = columnsFromRowType(checker, pType, cur);
+        if (cols.length) return cols;
+      } else if (cur.parameters.length === 2) {
+        // Support 2-arg join `where: (l, r) => ...` callbacks.
+        const leftCols = columnsFromRowType(checker, checker.getTypeAtLocation(cur.parameters[0]!), cur);
+        const rightCols = columnsFromRowType(checker, checker.getTypeAtLocation(cur.parameters[1]!), cur);
+        const merged = mergeUnique([leftCols, rightCols]);
+        if (merged.length) return merged;
+      }
     }
     if (tsLib.isCallExpression(cur) && tsLib.isPropertyAccessExpression(cur.expression)) {
       const methodName = cur.expression.name.text;
       if (FRAME_VERB_METHODS.has(methodName)) {
         const recvType = checker.getTypeAtLocation(cur.expression.expression);
-        const cProp = recvType.getProperty("c");
-        if (cProp) {
-          const cType = checker.getTypeOfSymbolAtLocation(cProp, cur);
-          const cols = fromRowType(cType, cur);
-          if (cols.length) return cols;
+        const direct = columnsFromFrameType(checker, recvType, cur);
+        if (direct.length) return direct;
+        // Handles `Grouped.agg({ ... })`, `Resampled.agg({ ... })`, etc. where receiver has no `.c` property.
+        const viaSig = columnsFromMethodCallbackParam(checker, cur);
+        if (viaSig.length) return viaSig;
+        // Fallback: walk chained call receiver (e.g. `trades.groupBy("sym").agg(...)` -> `trades`).
+        if (tsLib.isCallExpression(cur.expression.expression) && tsLib.isPropertyAccessExpression(cur.expression.expression.expression)) {
+          const parentRecv = checker.getTypeAtLocation(cur.expression.expression.expression.expression);
+          const parentCols = columnsFromFrameType(checker, parentRecv, cur);
+          if (parentCols.length) return parentCols;
         }
       }
     }
@@ -620,22 +753,95 @@ export function getFormulaCompletions(
   return entries;
 }
 
+// ---- Reloading project-relative catalog snapshot cache ----------------------
+
 interface CatalogFunctions {
   readonly scalar: readonly string[];
   readonly aggregate: readonly string[];
 }
 
-function loadCatalogFunctions(path: string | undefined): CatalogFunctions | null {
-  if (!path) return null;
-  try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<CatalogSnapshot>;
-    if (parsed.functions && Array.isArray(parsed.functions.scalar) && Array.isArray(parsed.functions.aggregate)) {
-      return { scalar: parsed.functions.scalar, aggregate: parsed.functions.aggregate };
-    }
-  } catch {
-    // Missing or unreadable snapshot: fall back cleanly to built-in curated list.
+interface CatalogColumnMeta {
+  readonly table: string;
+  readonly typeText: string;
+  readonly comment?: string;
+  readonly domainPreview?: string;
+}
+
+interface LoadedCatalog {
+  readonly functions: CatalogFunctions | null;
+  readonly columnMeta: ReadonlyMap<string, readonly CatalogColumnMeta[]>;
+}
+
+class CatalogCache {
+  readonly #explicitPath: string | undefined;
+  readonly #projectRoot: string;
+  #resolvedPath: string | undefined;
+  #mtimeMs = -1;
+  #loaded: LoadedCatalog = { functions: null, columnMeta: new Map() };
+
+  constructor(explicitPath: string | undefined, projectRoot: string) {
+    this.#explicitPath = explicitPath;
+    this.#projectRoot = projectRoot;
   }
-  return null;
+
+  #resolveTarget(): string | undefined {
+    if (this.#explicitPath) {
+      return isAbsolute(this.#explicitPath) ? this.#explicitPath : resolve(this.#projectRoot, this.#explicitPath);
+    }
+    const candidate = resolve(this.#projectRoot, "catalog.json");
+    return existsSync(candidate) ? candidate : undefined;
+  }
+
+  get(): LoadedCatalog {
+    const target = this.#resolveTarget();
+    if (!target) {
+      this.#resolvedPath = undefined;
+      this.#mtimeMs = -1;
+      this.#loaded = { functions: null, columnMeta: new Map() };
+      return this.#loaded;
+    }
+    try {
+      const st = statSync(target);
+      if (target === this.#resolvedPath && st.mtimeMs === this.#mtimeMs) {
+        return this.#loaded;
+      }
+      const parsed = JSON.parse(readFileSync(target, "utf8")) as Partial<CatalogSnapshot>;
+      const functions: CatalogFunctions | null =
+        parsed.functions && Array.isArray(parsed.functions.scalar) && Array.isArray(parsed.functions.aggregate)
+          ? { scalar: parsed.functions.scalar, aggregate: parsed.functions.aggregate }
+          : null;
+      const columnMeta = new Map<string, CatalogColumnMeta[]>();
+      if (Array.isArray(parsed.tables)) {
+        for (const tbl of parsed.tables) {
+          if (!tbl || !Array.isArray(tbl.columns)) continue;
+          const tblName = `${tbl.database}.${tbl.table}`;
+          for (const col of tbl.columns) {
+            if (!col || typeof col.name !== "string") continue;
+            const rawVals = col.domain?.list?.values as readonly { readonly value: unknown }[] | undefined;
+            const listVals = rawVals?.slice(0, 6).map((v) => v.value);
+            const domainPreview = listVals && listVals.length
+              ? `Values: ${listVals.map((v) => JSON.stringify(v)).join(", ")}${(rawVals?.length ?? 0) > 6 ? ", …" : ""}`
+              : undefined;
+            const meta: CatalogColumnMeta = {
+              table: tblName,
+              typeText: col.typeText,
+              ...(col.comment ? { comment: col.comment } : {}),
+              ...(domainPreview ? { domainPreview } : {}),
+            };
+            const arr = columnMeta.get(col.name) ?? [];
+            arr.push(meta);
+            columnMeta.set(col.name, arr);
+          }
+        }
+      }
+      this.#resolvedPath = target;
+      this.#mtimeMs = st.mtimeMs;
+      this.#loaded = { functions, columnMeta };
+    } catch {
+      // Missing or malformed catalog.json: fall back cleanly to built-in curated list.
+    }
+    return this.#loaded;
+  }
 }
 
 /** Build `fn.*` / `aggFn.*` completion entries from curated docs plus optional pulled catalog functions. */
@@ -668,6 +874,8 @@ export function getFnCompletions(
   return out;
 }
 
+// ---- AST position & formula token helpers -----------------------------------
+
 function findNodeAtPosition(tsLib: typeof ts, root: ts.SourceFile, position: number): ts.Node | undefined {
   let match: ts.Node | undefined;
   const visit = (node: ts.Node): void => {
@@ -697,6 +905,80 @@ function findEnclosingFormulaTemplate(
   return null;
 }
 
+/** Extract the identifier or dotted token (`price`, `str.lower`, `sum`) enclosing `position` inside a formula template. */
+function tokenAtFormulaPosition(
+  sfText: string,
+  templateStart: number,
+  templateEnd: number,
+  position: number,
+): { readonly text: string; readonly start: number; readonly length: number } | null {
+  const minPos = templateStart + 1;
+  const maxPos = templateEnd - 1;
+  if (position < minPos || position > maxPos) return null;
+  const isIdentChar = (ch: string | undefined): boolean => Boolean(ch && /[A-Za-z0-9_.]/.test(ch));
+  let start = position;
+  if (!isIdentChar(sfText[start]) && start > minPos && isIdentChar(sfText[start - 1])) start--;
+  if (!isIdentChar(sfText[start])) return null;
+  while (start > minPos && isIdentChar(sfText[start - 1])) start--;
+  let end = start;
+  while (end < maxPos && isIdentChar(sfText[end])) end++;
+  const text = sfText.slice(start, end);
+  if (!text || /^\d/.test(text)) return null;
+  return { text, start, length: end - start };
+}
+
+/** Emit 2020 semantic classification triples (`[start, length, encoded]`) for one formula template segment. */
+function collectFormulaSemanticTokens(
+  segments: TemplateSegments,
+  colNames: ReadonlySet<string>,
+  spanStart: number,
+  spanEnd: number,
+  out: number[],
+): void {
+  for (let s = 0; s < segments.strings.length; s++) {
+    const text = segments.strings[s]!;
+    const base = segments.segmentStarts[s]!;
+    let i = 0;
+    while (i < text.length) {
+      const ch = text[i]!;
+      // Skip single-quoted string literals inside formulas.
+      if (ch === "'") {
+        i++;
+        while (i < text.length) {
+          if (text[i] === "\\" && i + 1 < text.length) i += 2;
+          else if (text[i] === "'") {
+            i++;
+            break;
+          } else i++;
+        }
+        continue;
+      }
+      if (/[A-Za-z_]/.test(ch)) {
+        const start = i;
+        while (i < text.length && /[A-Za-z0-9_.]/.test(text[i]!)) i++;
+        const word = text.slice(start, i);
+        const absStart = base + start;
+        const absEnd = base + i;
+        if (absEnd < spanStart || absStart > spanEnd) continue;
+
+        if (word.includes(".") && BUILTIN_SET.has(word)) {
+          const dot = word.indexOf(".");
+          out.push(absStart, dot, SEM_TOKEN_NAMESPACE);
+          out.push(absStart + dot + 1, word.length - dot - 1, SEM_TOKEN_FUNCTION);
+        } else if (REDUCTION_SET.has(word) || word === "now") {
+          out.push(absStart, word.length, SEM_TOKEN_FUNCTION);
+        } else if (FORMULA_KEYWORD_SET.has(word)) {
+          out.push(absStart, word.length, SEM_TOKEN_KEYWORD);
+        } else if (colNames.size === 0 || colNames.has(word)) {
+          out.push(absStart, word.length, SEM_TOKEN_COLUMN);
+        }
+        continue;
+      }
+      i++;
+    }
+  }
+}
+
 function detectFnNamespaceAccess(
   tsLib: typeof ts,
   checker: ts.TypeChecker,
@@ -718,16 +1000,29 @@ function detectFnNamespaceAccess(
   return null;
 }
 
+function formatCatalogColumnNote(colName: string, catalog: LoadedCatalog): string | undefined {
+  const hits = catalog.columnMeta.get(colName);
+  if (!hits || !hits.length) return undefined;
+  const parts: string[] = [];
+  const first = hits[0]!;
+  if (first.comment) parts.push(first.comment);
+  if (first.domainPreview) parts.push(first.domainPreview);
+  if (!parts.length) return undefined;
+  return parts.join(" · ");
+}
+
 /**
- * Wrap any TypeScript `LanguageService` with chdf's hover simplification, `expr`/`where` completions
- * & diagnostics, and `fn.*`/`aggFn.*` IntelliSense.
+ * Wrap any TypeScript `LanguageService` with chdf's schema-card hovers, `expr`/`where` completions,
+ * hover docs, Go-to-Definition, `Cmd+.` Quick Fixes, 2020 semantic tokens, opt-in inlay hints,
+ * and reloading `catalog.json`-backed `fn.*`/`aggFn.*` IntelliSense.
  */
 export function createChdfLanguageServiceProxy(
   tsLib: typeof ts,
   ls: ts.LanguageService,
   config: ChdfPluginConfig = {},
+  projectRoot?: string,
 ): ts.LanguageService {
-  const catalogFns = loadCatalogFunctions(config.catalog);
+  const catalogCache = new CatalogCache(config.catalog, config.projectRoot ?? projectRoot ?? process.cwd());
   const proxy: ts.LanguageService = Object.create(null);
   for (const k of Object.keys(ls) as (keyof ts.LanguageService)[]) {
     const fnVal = ls[k];
@@ -735,16 +1030,69 @@ export function createChdfLanguageServiceProxy(
     (proxy as any)[k] = typeof fnVal === "function" ? (...args: unknown[]) => (fnVal as (...a: unknown[]) => unknown).apply(ls, args) : fnVal;
   }
 
-  // 1. Simplified QuickInfo hovers + chdf/guide summaries
+  // 1. Simplified QuickInfo hovers + Frame schema cards + formula token hovers
   proxy.getQuickInfoAtPosition = (fileName, position) => {
+    const program = ls.getProgram();
+    const sf = program?.getSourceFile(fileName);
+    const checker = program?.getTypeChecker();
+
+    if (sf && checker) {
+      const hit = findNodeAtPosition(tsLib, sf, position);
+      const formulaCtx = findEnclosingFormulaTemplate(tsLib, hit, position);
+      if (formulaCtx) {
+        const tok = tokenAtFormulaPosition(sf.text, formulaCtx.tagged.template.getStart(), formulaCtx.tagged.template.getEnd(), position);
+        if (tok) {
+          const cols = extractActiveColumns(tsLib, checker, formulaCtx.tagged);
+          const col = cols.find((c) => c.name === tok.text);
+          if (col) {
+            const catNote = formatCatalogColumnNote(col.name, catalogCache.get());
+            const docText = catNote
+              ? `Column of active frame (${col.typeText}).\n\n${catNote}`
+              : `Column of active frame (${col.typeText}).`;
+            return {
+              kind: tsLib.ScriptElementKind.memberVariableElement,
+              kindModifiers: "",
+              textSpan: { start: tok.start, length: tok.length },
+              displayParts: [{ text: `(column) ${col.name}: ${col.typeText}`, kind: "text" }],
+              documentation: [{ text: docText, kind: "text" }],
+            };
+          }
+          const guideHit = lookupDoc(tok.text)[0];
+          if (guideHit) {
+            return {
+              kind: tsLib.ScriptElementKind.functionElement,
+              kindModifiers: "",
+              textSpan: { start: tok.start, length: tok.length },
+              displayParts: [{ text: guideHit.signature, kind: "text" }],
+              documentation: [
+                {
+                  text: guideHit.example ? `${guideHit.summary}\n\nExample: \`${guideHit.example}\`` : guideHit.summary,
+                  kind: "text",
+                },
+              ],
+            };
+          }
+        }
+      }
+    }
+
     const prior = ls.getQuickInfoAtPosition(fileName, position);
     if (!prior || config.disableHoverSimplification) return prior;
     const rawDisplay = (prior.displayParts ?? []).map((p) => p.text).join("");
     const existingDocs = (prior.documentation ?? []).map((p) => p.text).join("");
-    const program = ls.getProgram();
-    const sf = program?.getSourceFile(fileName);
     const hovered = sf ? sf.text.slice(prior.textSpan.start, prior.textSpan.start + prior.textSpan.length) : "";
-    const simplified = simplifyChdfQuickInfo(rawDisplay, hovered, existingDocs);
+
+    let frameColumns: readonly FormulaColumnInfo[] | undefined;
+    if (sf && checker && /\b(?:Frame|LocalFrame|CatalogTable)</.test(rawDisplay)) {
+      const hit = findNodeAtPosition(tsLib, sf, position);
+      if (hit) {
+        const t = checker.getTypeAtLocation(hit);
+        const cols = columnsFromFrameType(checker, t, hit);
+        if (cols.length) frameColumns = cols;
+      }
+    }
+
+    const simplified = simplifyChdfQuickInfo(rawDisplay, hovered, existingDocs, frameColumns);
     if (!simplified) return prior;
     return {
       ...prior,
@@ -764,7 +1112,6 @@ export function createChdfLanguageServiceProxy(
       const formulaCtx = findEnclosingFormulaTemplate(tsLib, hit, position);
       if (formulaCtx) {
         const columns = extractActiveColumns(tsLib, checker, formulaCtx.tagged);
-        // Compute current identifier token span (supporting dotted built-ins like `str.lo`).
         let start = position;
         while (start > formulaCtx.tagged.template.getStart() + 1 && /[A-Za-z0-9_.]/.test(sf.text[start - 1] ?? "")) start--;
         const replacementSpan: ts.TextSpan = { start, length: position - start };
@@ -780,7 +1127,7 @@ export function createChdfLanguageServiceProxy(
       if (fnKind) {
         const prior = ls.getCompletionsAtPosition(fileName, position, options, formattingSettings);
         const existing = new Set((prior?.entries ?? []).map((e) => e.name));
-        const extra = getFnCompletions(tsLib, fnKind, catalogFns).filter((e) => !existing.has(e.name));
+        const extra = getFnCompletions(tsLib, fnKind, catalogCache.get().functions).filter((e) => !existing.has(e.name));
         return {
           isGlobalCompletion: false,
           isMemberCompletion: true,
@@ -805,12 +1152,16 @@ export function createChdfLanguageServiceProxy(
         const cols = extractActiveColumns(tsLib, checker, formulaCtx.tagged);
         const col = cols.find((c) => c.name === entryName);
         if (col) {
+          const catNote = formatCatalogColumnNote(col.name, catalogCache.get());
+          const docText = catNote
+            ? `Column of active frame (${col.typeText}).\n\n${catNote}`
+            : `Column of active frame (${col.typeText}).`;
           return {
             name: col.name,
             kind: tsLib.ScriptElementKind.memberVariableElement,
             kindModifiers: "",
             displayParts: [{ text: `${col.name}: ${col.typeText}`, kind: "text" }],
-            documentation: [{ text: `Column of active frame (${col.typeText}).`, kind: "text" }],
+            documentation: [{ text: docText, kind: "text" }],
           };
         }
         const doc = lookupDoc(entryName)[0];
@@ -842,6 +1193,23 @@ export function createChdfLanguageServiceProxy(
   };
 
   // 4. Inline semantic diagnostics for `expr` and `where` templates
+  const collectFileFormulaDiags = (sf: ts.SourceFile, checker: ts.TypeChecker): FormulaDiagnostic[] => {
+    const out: FormulaDiagnostic[] = [];
+    const visit = (node: ts.Node): void => {
+      if (tsLib.isTaggedTemplateExpression(node)) {
+        const tagKind = templateTagKind(tsLib, node);
+        if (tagKind) {
+          const segments = extractTemplateSegments(tsLib, node.template);
+          const cols = extractActiveColumns(tsLib, checker, node);
+          out.push(...analyzeFormulaTemplate(tagKind, segments, cols, node.tag.getStart(sf)));
+        }
+      }
+      tsLib.forEachChild(node, visit);
+    };
+    visit(sf);
+    return out;
+  };
+
   proxy.getSemanticDiagnostics = (fileName) => {
     const prior = ls.getSemanticDiagnostics(fileName);
     if (config.disableFormulaDiagnostics) return prior;
@@ -850,30 +1218,173 @@ export function createChdfLanguageServiceProxy(
     const checker = program?.getTypeChecker();
     if (!sf || !checker) return prior;
 
-    const added: ts.Diagnostic[] = [];
+    const added: ts.Diagnostic[] = collectFileFormulaDiags(sf, checker).map((diag) => ({
+      file: sf,
+      start: diag.start,
+      length: diag.length,
+      messageText: diag.message,
+      category: tsLib.DiagnosticCategory.Error,
+      code: diag.code,
+      source: "chdf",
+    }));
+    return added.length ? [...prior, ...added] : prior;
+  };
+
+  // 5. `Cmd+.` Quick Fixes for chdf formula diagnostics
+  proxy.getCodeFixesAtPosition = (fileName, start, end, errorCodes, formatOptions, preferences) => {
+    const prior = ls.getCodeFixesAtPosition(fileName, start, end, errorCodes, formatOptions, preferences);
+    const wantsChdf = errorCodes.some(
+      (c) => c === CHDF_DIAG_FORMULA_UNKNOWN_COLUMN || c === CHDF_DIAG_FORMULA_SYNTAX || c === CHDF_DIAG_FORMULA_REDUCTION_IN_WHERE,
+    );
+    if (!wantsChdf) return prior;
+    const program = ls.getProgram();
+    const sf = program?.getSourceFile(fileName);
+    const checker = program?.getTypeChecker();
+    if (!sf || !checker) return prior;
+
+    const fixes: ts.CodeFixAction[] = [];
+    for (const diag of collectFileFormulaDiags(sf, checker)) {
+      if (!diag.replacement) continue;
+      const diagEnd = diag.start + diag.length;
+      if (diagEnd < start || diag.start > end) continue;
+      if (!errorCodes.includes(diag.code)) continue;
+      const repStart = diag.replacement.spanStart ?? diag.start;
+      const repLen = diag.replacement.spanLength ?? diag.length;
+      fixes.push({
+        fixName: `chdf-formula-fix-${diag.code}`,
+        description: diag.replacement.title,
+        changes: [
+          {
+            fileName,
+            textChanges: [{ span: { start: repStart, length: repLen }, newText: diag.replacement.newText }],
+          },
+        ],
+      });
+    }
+    return fixes.length ? [...fixes, ...prior] : prior;
+  };
+
+  // 6. Go-to-Definition on column names inside `expr` / `where`
+  const resolveFormulaDefinition = (fileName: string, position: number): { readonly textSpan: ts.TextSpan; readonly definitions: ts.DefinitionInfo[] } | null => {
+    const program = ls.getProgram();
+    const sf = program?.getSourceFile(fileName);
+    const checker = program?.getTypeChecker();
+    if (!sf || !checker) return null;
+    const hit = findNodeAtPosition(tsLib, sf, position);
+    const formulaCtx = findEnclosingFormulaTemplate(tsLib, hit, position);
+    if (!formulaCtx) return null;
+    const tok = tokenAtFormulaPosition(sf.text, formulaCtx.tagged.template.getStart(), formulaCtx.tagged.template.getEnd(), position);
+    if (!tok) return null;
+    const cols = extractActiveColumns(tsLib, checker, formulaCtx.tagged);
+    const col = cols.find((c) => c.name === tok.text);
+    const decls = col?.symbol?.declarations;
+    if (!col || !decls || !decls.length) return null;
+    const definitions: ts.DefinitionInfo[] = [];
+    for (const d of decls) {
+      const declSf = d.getSourceFile();
+      const nameNode = tsLib.getNameOfDeclaration(d) ?? d;
+      const dStart = nameNode.getStart(declSf);
+      const dLen = nameNode.getWidth(declSf);
+      definitions.push({
+        fileName: declSf.fileName,
+        textSpan: { start: dStart, length: dLen },
+        kind: tsLib.ScriptElementKind.memberVariableElement,
+        name: col.name,
+        containerKind: tsLib.ScriptElementKind.unknown,
+        containerName: "",
+      });
+    }
+    return definitions.length ? { textSpan: { start: tok.start, length: tok.length }, definitions } : null;
+  };
+
+  proxy.getDefinitionAtPosition = (fileName, position) => {
+    const found = resolveFormulaDefinition(fileName, position);
+    if (found) return found.definitions;
+    return ls.getDefinitionAtPosition(fileName, position);
+  };
+
+  proxy.getDefinitionAndBoundSpan = (fileName, position) => {
+    const found = resolveFormulaDefinition(fileName, position);
+    if (found) return { textSpan: found.textSpan, definitions: found.definitions };
+    return ls.getDefinitionAndBoundSpan(fileName, position);
+  };
+
+  // 7. Semantic token highlighting inside `expr` / `where` templates (TS 2020 format)
+  proxy.getEncodedSemanticClassifications = (fileName, span, format) => {
+    const prior = ls.getEncodedSemanticClassifications(fileName, span, format);
+    if (format !== undefined && format !== tsLib.SemanticClassificationFormat.TwentyTwenty) return prior;
+    const program = ls.getProgram();
+    const sf = program?.getSourceFile(fileName);
+    const checker = program?.getTypeChecker();
+    if (!sf || !checker) return prior;
+
+    const extra: number[] = [];
+    const spanEnd = span.start + span.length;
     const visit = (node: ts.Node): void => {
+      if (node.getEnd() < span.start || node.getFullStart() > spanEnd) return;
       if (tsLib.isTaggedTemplateExpression(node)) {
         const tagKind = templateTagKind(tsLib, node);
         if (tagKind) {
           const segments = extractTemplateSegments(tsLib, node.template);
-          const cols = extractActiveColumns(tsLib, checker, node);
-          for (const diag of analyzeFormulaTemplate(tagKind, segments, cols)) {
-            added.push({
-              file: sf,
-              start: diag.start,
-              length: diag.length,
-              messageText: diag.message,
-              category: tsLib.DiagnosticCategory.Error,
-              code: diag.code,
-              source: "chdf",
-            });
+          const cols = new Set(extractActiveColumns(tsLib, checker, node).map((c) => c.name));
+          collectFormulaSemanticTokens(segments, cols, span.start, spanEnd, extra);
+        }
+      }
+      tsLib.forEachChild(node, visit);
+    };
+    visit(sf);
+    if (!extra.length) return prior;
+    return {
+      endOfLineState: prior.endOfLineState,
+      spans: [...prior.spans, ...extra],
+    };
+  };
+
+  // 8. Opt-in schema-diff inlay hints (`inlayHints: true`) on `.assign()`, `.agg()`, `.select()`
+  proxy.provideInlayHints = (fileName, span, preferences) => {
+    const prior = ls.provideInlayHints(fileName, span, preferences);
+    if (!config.inlayHints) return prior;
+    const program = ls.getProgram();
+    const sf = program?.getSourceFile(fileName);
+    const checker = program?.getTypeChecker();
+    if (!sf || !checker) return prior;
+
+    const hints: ts.InlayHint[] = [];
+    const spanEnd = span.start + span.length;
+    const visit = (node: ts.Node): void => {
+      if (node.getEnd() < span.start || node.getFullStart() > spanEnd) return;
+      if (tsLib.isCallExpression(node) && tsLib.isPropertyAccessExpression(node.expression)) {
+        const m = node.expression.name.text;
+        if (m === "assign" || m === "agg" || m === "select") {
+          const outCols = columnsFromFrameType(checker, checker.getTypeAtLocation(node), node);
+          if (outCols.length) {
+            let text = "";
+            if (m === "assign") {
+              const inCols = new Set(columnsFromFrameType(checker, checker.getTypeAtLocation(node.expression.expression), node).map((c) => c.name));
+              const added = outCols.filter((c) => !inCols.has(c.name));
+              if (added.length) {
+                const preview = added.slice(0, 3).map((c) => `+${c.name}: ${c.typeText}`).join(", ");
+                text = ` → ${preview}${added.length > 3 ? `, +${added.length - 3} more` : ""}`;
+              }
+            } else {
+              const preview = outCols.slice(0, 3).map((c) => `${c.name}: ${c.typeText}`).join(", ");
+              text = ` → { ${preview}${outCols.length > 3 ? `, +${outCols.length - 3} more` : ""} }`;
+            }
+            if (text) {
+              hints.push({
+                text,
+                position: node.getEnd(),
+                kind: tsLib.InlayHintKind.Type,
+                whitespaceBefore: true,
+              });
+            }
           }
         }
       }
       tsLib.forEachChild(node, visit);
     };
     visit(sf);
-    return added.length ? [...prior, ...added] : prior;
+    return hints.length ? [...prior, ...hints] : prior;
   };
 
   return proxy;
@@ -881,11 +1392,16 @@ export function createChdfLanguageServiceProxy(
 
 /** Standard TypeScript Server Language Service Plugin factory (`tsconfig.json` `compilerOptions.plugins`). */
 export function init(modules: { readonly typescript: typeof ts }): {
-  create(info: { readonly languageService: ts.LanguageService; readonly config?: ChdfPluginConfig }): ts.LanguageService;
+  create(info: {
+    readonly languageService: ts.LanguageService;
+    readonly config?: ChdfPluginConfig;
+    readonly project?: { getCurrentDirectory?(): string };
+  }): ts.LanguageService;
 } {
   return {
     create(info) {
-      return createChdfLanguageServiceProxy(modules.typescript, info.languageService, info.config ?? {});
+      const projectRoot = info.project?.getCurrentDirectory?.();
+      return createChdfLanguageServiceProxy(modules.typescript, info.languageService, info.config ?? {}, projectRoot);
     },
   };
 }
