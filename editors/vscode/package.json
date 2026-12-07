@@ -1,0 +1,119 @@
+{
+  "name": "chdf-vscode",
+  "displayName": "chdf — ClickHouse Typed Analytics",
+  "description": "Zero-config IntelliSense for chdf: schema-card Frame hovers, expr/where syntax highlighting, completions, Go-to-Definition, Cmd+. Quick Fixes, live SQL Preview, and catalog status.",
+  "version": "0.1.0-beta.1",
+  "publisher": "chdf",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DevinRB/chdf.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Data Science"
+  ],
+  "keywords": [
+    "clickhouse",
+    "chdf",
+    "dataframe",
+    "sql",
+    "typescript",
+    "analytics"
+  ],
+  "activationEvents": [
+    "onLanguage:typescript",
+    "onLanguage:typescriptreact",
+    "onLanguage:javascript",
+    "onLanguage:javascriptreact",
+    "workspaceContains:**/catalog.json"
+  ],
+  "main": "./dist/extension.cjs",
+  "scripts": {
+    "build": "node build.ts",
+    "package": "node build.ts && npx @vscode/vsce package --no-dependencies"
+  },
+  "contributes": {
+    "typescriptServerPlugins": [
+      {
+        "name": "chdf-ts-plugin",
+        "enableForWorkspaceTypeScriptVersions": true,
+        "languages": [
+          "typescript",
+          "typescriptreact",
+          "javascript",
+          "javascriptreact"
+        ]
+      }
+    ],
+    "grammars": [
+      {
+        "scopeName": "chdf.formula.injection",
+        "path": "./syntaxes/chdf-formula.tmLanguage.json",
+        "injectTo": [
+          "source.ts",
+          "source.tsx",
+          "source.js",
+          "source.jsx"
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "command": "chdf.previewSql",
+        "title": "Preview Compiled SQL",
+        "category": "chdf"
+      },
+      {
+        "command": "chdf.pullCatalog",
+        "title": "Pull Catalog Snapshot (chdf pull)",
+        "category": "chdf"
+      },
+      {
+        "command": "chdf.doctor",
+        "title": "Check ClickHouse Server (chdf doctor)",
+        "category": "chdf"
+      },
+      {
+        "command": "chdf.guide",
+        "title": "Open DSL Guide / Function Help",
+        "category": "chdf"
+      }
+    ],
+    "configuration": {
+      "title": "chdf",
+      "properties": {
+        "chdf.catalog": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to a `chdf pull` catalog.json snapshot (relative to workspace root). Auto-discovers `./catalog.json` when empty."
+        },
+        "chdf.inlayHints": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show inline schema-diff inlay hints (e.g. `→ +total: Float64`) after `.assign()`, `.agg()`, and `.select()` calls."
+        },
+        "chdf.hoverSimplification": {
+          "type": "boolean",
+          "default": true,
+          "description": "Simplify verbose `Frame`/`Expr` hover types into compact schema cards enriched with `chdf/guide` summaries."
+        },
+        "chdf.formulaDiagnostics": {
+          "type": "boolean",
+          "default": true,
+          "description": "Report inline syntax and unknown-column diagnostics (with `Cmd+.` Quick Fixes) inside `expr`...`` and `where`...`` templates."
+        },
+        "chdf.codeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a `Preview SQL` CodeLens above exported chdf query chains."
+        }
+      }
+    }
+  }
+}
