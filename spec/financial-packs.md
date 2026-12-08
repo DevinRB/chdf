@@ -39,7 +39,7 @@ Instead, the packs compute exact sufficient statistics in ClickHouse (`exact.cov
 
 ## 3. Phase 1 — `@chdf/chdf/packs/qf` Extensions (Fixed Income, Credit & Risk Parity)
 
-*Status: Planned (Decision 0124).*  
+*Status: Implemented (Decision 0124).*  
 Extends [`src/packs/qf.ts`](../src/packs/qf.ts) directly, reusing `diff`, `grad`, `normCdf`, `solveRoot`, `realizedVol`, and `sharpe`.
 
 ### 3.1 Fixed Income & Yield Curve
@@ -173,8 +173,8 @@ Published at `"./packs/futures"` (`src/packs/futures.ts`, `dist/packs/futures.js
 
 | Phase | Target Pack(s) | Decision Record | Key Deliverables | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **Step 0** | Specification & roadmap | `0123` | `spec/financial-packs.md`, `spec/spec.md` §3.2 cross-reference | In progress |
-| **Phase 1** | `@chdf/chdf/packs/qf` | `0124` | Fixed-income, credit, and risk-parity extensions in `src/packs/qf.ts`, `tools/build.ts`, `test/qf.test.ts`, `test/pack.test.ts` | Planned |
+| **Step 0** | Specification & roadmap | `0123` | `spec/financial-packs.md`, `spec/spec.md` §3.2 cross-reference | Implemented |
+| **Phase 1** | `@chdf/chdf/packs/qf` | `0124` | Fixed-income, credit, and risk-parity extensions in `src/packs/qf.ts`, `tools/build.ts`, `test/qf.test.ts`, `test/pack.test.ts` | Implemented (Decision 0124) |
 | **Phase 2** | `@chdf/chdf/packs/macro` | `0125` | `src/packs/macro.ts`, `package.json` export, `tools/build.ts`, `test/macro.test.ts`, `test/pack.test.ts` | Planned |
 | **Phase 3** | `@chdf/chdf/packs/futures` + Playground | `0126` | `src/packs/futures.ts`, `package.json` export, `tools/build.ts`, `test/futures.test.ts`, `test/pack.test.ts`, Playground `macro`/`futures` demos & E2E | Planned |
 

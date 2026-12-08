@@ -491,6 +491,204 @@ export interface KellyResult {
   readonly expectedGrowth: QfFloatExpr;
 }
 
+export interface BondPriceOptions {
+  readonly couponRate: QfNumInput;
+  readonly yield: QfNumInput;
+  readonly maturity: QfNumInput;
+  readonly face?: QfNumInput;
+  readonly frequency?: QfNumInput;
+}
+
+export interface BondMetrics {
+  readonly price: QfFloatExpr;
+  readonly macaulayDuration: QfFloatExpr;
+  readonly modifiedDuration: QfFloatExpr;
+  readonly dv01: QfFloatExpr;
+  readonly convexity: QfFloatExpr;
+}
+
+export interface BondYtmOptions {
+  readonly price: string | number;
+  readonly couponRate: string | number;
+  readonly maturity: string | number;
+  readonly face?: string | number;
+  readonly frequency?: string | number;
+  readonly as?: string;
+  readonly initial?: number;
+  readonly min?: number;
+  readonly max?: number;
+  readonly iterations?: number;
+  readonly tolerance?: number;
+}
+
+export interface ForwardRateOptions {
+  readonly nearRate: QfNumInput;
+  readonly farRate: QfNumInput;
+  readonly nearTime: QfNumInput;
+  readonly farTime: QfNumInput;
+  readonly compounding?: "continuous" | "annual";
+}
+
+export interface CurveButterflyOptions {
+  readonly short: QfNumInput;
+  readonly belly: QfNumInput;
+  readonly long: QfNumInput;
+  readonly shortWeight?: QfNumInput;
+  readonly longWeight?: QfNumInput;
+}
+
+export interface CurveButterflyResult {
+  readonly slope: QfFloatExpr;
+  readonly butterfly: QfFloatExpr;
+}
+
+export interface CarryRolldownOptions {
+  readonly yield: QfNumInput;
+  readonly financingRate: QfNumInput;
+  readonly modifiedDuration: QfNumInput;
+  readonly rolledYield: QfNumInput;
+  readonly dt: QfNumInput;
+}
+
+export interface CarryRolldownResult {
+  readonly carry: QfFloatExpr;
+  readonly rolldown: QfFloatExpr;
+  readonly total: QfFloatExpr;
+}
+
+export interface CreditTriangleOptions {
+  readonly spread: QfNumInput;
+  readonly recovery?: QfNumInput;
+  readonly horizon?: QfNumInput;
+}
+
+export interface CreditTriangleResult {
+  readonly lgd: QfFloatExpr;
+  readonly hazardRate: QfFloatExpr;
+  readonly survivalProb: QfFloatExpr;
+  readonly defaultProb: QfFloatExpr;
+}
+
+export interface CdsBasisOptions {
+  readonly cdsSpread: QfNumInput;
+  readonly bondSpread: QfNumInput;
+}
+
+export interface DtsOptions {
+  readonly spreadDuration: QfNumInput;
+  readonly spread: QfNumInput;
+}
+
+export interface ZSpreadCashFlow {
+  readonly time: string | number;
+  readonly cashFlow: string | number;
+  readonly zeroRate: string | number;
+}
+
+export interface ZSpreadCommonOptions {
+  readonly price: string | number;
+  readonly as?: string;
+  readonly initial?: number;
+  readonly min?: number;
+  readonly max?: number;
+  readonly iterations?: number;
+  readonly tolerance?: number;
+}
+
+export interface ZSpreadBondOptions extends ZSpreadCommonOptions {
+  readonly couponRate: string | number;
+  readonly maturity: string | number;
+  readonly zeroRate: string | number;
+  readonly face?: string | number;
+  readonly frequency?: string | number;
+  readonly cashFlows?: undefined;
+}
+
+export interface ZSpreadScheduleOptions extends ZSpreadCommonOptions {
+  readonly cashFlows: readonly ZSpreadCashFlow[];
+  readonly compounding?: "continuous" | "periodic";
+  readonly frequency?: number;
+}
+
+export type ZSpreadOptions = ZSpreadBondOptions | ZSpreadScheduleOptions;
+
+export interface MertonCreditOptions {
+  readonly assetValue: QfNumInput;
+  readonly debt: QfNumInput;
+  readonly rate: QfNumInput;
+  readonly assetVol: QfNumInput;
+  readonly time: QfNumInput;
+  readonly drift?: QfNumInput;
+}
+
+export interface MertonCreditResult {
+  readonly equityValue: QfFloatExpr;
+  readonly debtValue: QfFloatExpr;
+  readonly d1: QfFloatExpr;
+  readonly d2: QfFloatExpr;
+  readonly distanceToDefault: QfFloatExpr;
+  readonly riskNeutralPd: QfFloatExpr;
+  readonly physicalPd: QfFloatExpr;
+  readonly impliedSpread: QfFloatExpr;
+}
+
+export interface VolTargetWeightsOptions<
+  S extends Schema = DynamicSchema,
+  K extends NumericKey<S> = NumericKey<S>,
+> {
+  readonly price: K;
+  readonly by: (keyof S & string) | readonly (keyof S & string)[];
+  readonly on?: TemporalKey<S>;
+  readonly orderBy?: OrderSpec;
+  readonly window?: FixedDurationInput;
+  readonly rows?: number;
+  readonly minPeriods?: number;
+  readonly annualize?: number;
+  readonly ddof?: 0 | 1;
+  readonly method?: "log" | "simple";
+  readonly zeroMean?: boolean;
+  readonly budget?: keyof S & string;
+  readonly targetVol?: number;
+  readonly maxLeverage?: number;
+  readonly prefix?: string;
+}
+
+export interface RollingBetaOptions<
+  S extends Schema = DynamicSchema,
+  A extends NumericKey<S> = NumericKey<S>,
+  F extends NumericKey<S> = NumericKey<S>,
+> {
+  readonly assetReturn: A;
+  readonly factorReturn: F;
+  readonly on?: TemporalKey<S>;
+  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  readonly orderBy?: OrderSpec;
+  readonly window?: FixedDurationInput;
+  readonly rows?: number;
+  readonly minPeriods?: number;
+  readonly prefix?: string;
+}
+
+export interface SortinoOptions {
+  readonly returns: QfNumInput;
+  readonly riskFree?: number;
+  readonly mar?: number;
+  readonly annualize?: number;
+}
+
+export interface CalmarOptions {
+  readonly returns: QfNumInput;
+  readonly drawdown: QfNumInput;
+  readonly annualize?: number;
+}
+
+export interface InformationRatioOptions {
+  readonly returns: QfNumInput;
+  readonly benchmark: QfNumInput;
+  readonly annualize?: number;
+  readonly ddof?: 0 | 1;
+}
+
 export declare function diff(expr: QfNumExpr, wrt: string | QfNumExpr): QfFloatExpr;
 export declare function grad<const K extends readonly string[]>(
   expr: QfNumExpr,
@@ -530,6 +728,28 @@ export declare function parkinsonVol<
 >(opts: ParkinsonVolOptions<S, H, L, As>): FrameFn<S, DynamicSchema>;
 export declare function volDrag(opts: VolDragOptions): VolDragResult;
 export declare function kellyFraction(opts: KellyOptions): KellyResult;
+export declare function bondPrice(opts: BondPriceOptions): QfFloatExpr;
+export declare function bondMetrics(opts: BondPriceOptions): BondMetrics;
+export declare function bondYtm<S extends Schema = DynamicSchema>(opts: BondYtmOptions): FrameFn<S, DynamicSchema>;
+export declare function forwardRate(opts: ForwardRateOptions): QfFloatExpr;
+export declare function curveButterfly(opts: CurveButterflyOptions): CurveButterflyResult;
+export declare function carryRolldown(opts: CarryRolldownOptions): CarryRolldownResult;
+export declare function creditTriangle(opts: CreditTriangleOptions): CreditTriangleResult;
+export declare function cdsBasis(opts: CdsBasisOptions): QfFloatExpr;
+export declare function dts(opts: DtsOptions): QfFloatExpr;
+export declare function zSpread<S extends Schema = DynamicSchema>(opts: ZSpreadOptions): FrameFn<S, DynamicSchema>;
+export declare function mertonCredit(opts: MertonCreditOptions): MertonCreditResult;
+export declare function volTargetWeights<S extends Schema = DynamicSchema, K extends NumericKey<S> = NumericKey<S>>(
+  opts: VolTargetWeightsOptions<S, K>,
+): FrameFn<S, DynamicSchema>;
+export declare function rollingBeta<
+  S extends Schema = DynamicSchema,
+  A extends NumericKey<S> = NumericKey<S>,
+  F extends NumericKey<S> = NumericKey<S>,
+>(opts: RollingBetaOptions<S, A, F>): FrameFn<S, DynamicSchema>;
+export declare function sortino(opts: SortinoOptions): Agg<TFloat, true>;
+export declare function calmar(opts: CalmarOptions): Agg<TFloat, true>;
+export declare function informationRatio(opts: InformationRatioOptions): Agg<TFloat, true>;
 
 export interface QfNamespace {
   readonly diff: typeof diff;
@@ -557,6 +777,22 @@ export interface QfNamespace {
   readonly parkinsonVol: typeof parkinsonVol;
   readonly volDrag: typeof volDrag;
   readonly kellyFraction: typeof kellyFraction;
+  readonly bondPrice: typeof bondPrice;
+  readonly bondMetrics: typeof bondMetrics;
+  readonly bondYtm: typeof bondYtm;
+  readonly forwardRate: typeof forwardRate;
+  readonly curveButterfly: typeof curveButterfly;
+  readonly carryRolldown: typeof carryRolldown;
+  readonly creditTriangle: typeof creditTriangle;
+  readonly cdsBasis: typeof cdsBasis;
+  readonly dts: typeof dts;
+  readonly zSpread: typeof zSpread;
+  readonly mertonCredit: typeof mertonCredit;
+  readonly volTargetWeights: typeof volTargetWeights;
+  readonly rollingBeta: typeof rollingBeta;
+  readonly sortino: typeof sortino;
+  readonly calmar: typeof calmar;
+  readonly informationRatio: typeof informationRatio;
 }
 
 export declare const qf: QfNamespace;

@@ -170,7 +170,32 @@ import { guide } from "@chdf/chdf/guide";
 import { arrowCodec, walkArrowStream, checkArrowFraming, createArrowBatchDecoder } from "@chdf/chdf/arrow";
 import { verifyManifest, createSealedClient } from "@chdf/chdf/sealed";
 import { seal, pruneHashes } from "@chdf/chdf/seal";
-import { qf, bsPrice, diff, solveRoot, eventVol, forwardVol, volRegime, kellyFraction } from "@chdf/chdf/packs/qf";
+import {
+  qf,
+  bsPrice,
+  diff,
+  solveRoot,
+  eventVol,
+  forwardVol,
+  volRegime,
+  kellyFraction,
+  bondPrice,
+  bondMetrics,
+  bondYtm,
+  forwardRate,
+  curveButterfly,
+  carryRolldown,
+  creditTriangle,
+  cdsBasis,
+  dts,
+  zSpread,
+  mertonCredit,
+  volTargetWeights,
+  rollingBeta,
+  sortino,
+  calmar,
+  informationRatio,
+} from "@chdf/chdf/packs/qf";
 import { otel, redMetrics, traceRoles, apdex } from "@chdf/chdf/packs/otel";
 
 const trades = tableRef("market", "trades", {
@@ -185,6 +210,9 @@ const agg = trades.groupBy("sym").agg((r) => ({
   n: count(),
   v: exact.var(r.price),
   wa: exact.wavg(r.price, r.qty),
+  srt: sortino({ returns: r.price }),
+  cal: calmar({ returns: r.price, drawdown: r.qty }),
+  ir: informationRatio({ returns: r.price, benchmark: r.qty }),
 }));
 const sqlOut = agg.sql();
 assert.ok(sqlOut.sql.includes("Int256"));
@@ -206,13 +234,31 @@ const qfFramed = trades
     fwd: forwardVol({ nearVol: 0.4, nearTime: 20 / 365, farVol: 0.42, farTime: 30 / 365 }),
     ev: eventVol({ termVol: 0.36, baseVol: 0.24, termDays: 40 }).eventStraddlePct,
     kelly: kellyFraction({ expectedReturn: 0.12, vol: 0.2, riskFree: 0.04 }).fraction,
+    b_px: bondPrice({ couponRate: 0.05, yield: 0.04, maturity: 5 }),
+    b_dv01: bondMetrics({ couponRate: 0.05, yield: 0.04, maturity: 5 }).dv01,
+    fwd_r: forwardRate({ nearRate: 0.04, farRate: 0.05, nearTime: 2, farTime: 5 }),
+    fly: curveButterfly({ short: 0.04, belly: 0.045, long: 0.05 }).butterfly,
+    carry: carryRolldown({ yield: 0.05, financingRate: 0.04, modifiedDuration: 4, rolledYield: 0.045, dt: 0.5 }).total,
+    hz: creditTriangle({ spread: 0.015 }).hazardRate,
+    basis: cdsBasis({ cdsSpread: 0.014, bondSpread: 0.016 }),
+    dts_v: dts({ spreadDuration: 5, spread: 0.015 }),
+    pd: mertonCredit({ assetValue: 150, debt: 100, rate: 0.04, assetVol: 0.25, time: 1 }).riskNeutralPd,
   }))
   .pipe(solveRoot({ as: "root_x", f: (r, x) => x.mul(x).sub(r.price), initial: 10, iterations: 4 }))
-  .pipe(volRegime({ price: "price", on: "ts", by: "sym", rows: 10, step: 2 }));
+  .pipe(bondYtm({ price: "b_px", couponRate: 0.05, maturity: 5, iterations: 4 }))
+  .pipe(zSpread({ price: "b_px", couponRate: 0.05, maturity: 5, zeroRate: 0.03, iterations: 4 }))
+  .pipe(volRegime({ price: "price", on: "ts", by: "sym", rows: 10, step: 2 }))
+  .pipe(volTargetWeights({ price: "price", on: "ts", by: "sym", rows: 5, method: "simple" }))
+  .pipe(rollingBeta({ assetReturn: "price", factorReturn: "qty", on: "ts", by: "sym", rows: 5 }));
 assert.ok(qfFramed.sql().sql.includes("root_x_converged"));
+assert.ok(qfFramed.sql().sql.includes("ytm_converged"));
+assert.ok(qfFramed.sql().sql.includes("z_spread_converged"));
 assert.ok(qfFramed.sql().sql.includes("trend_ratio"));
 assert.equal(qf.bsPrice, bsPrice);
 assert.equal(qf.eventVol, eventVol);
+assert.equal(qf.bondPrice, bondPrice);
+assert.equal(qf.mertonCredit, mertonCredit);
+assert.equal(qf.volTargetWeights, volTargetWeights);
 
 // @chdf/chdf/packs/otel smoke check
 const spans = tableRef("otel", "otel_traces", {
@@ -434,11 +480,32 @@ import {
   parkinsonVol,
   volDrag,
   kellyFraction,
+  bondPrice,
+  bondMetrics,
+  bondYtm,
+  forwardRate,
+  curveButterfly,
+  carryRolldown,
+  creditTriangle,
+  cdsBasis,
+  dts,
+  zSpread,
+  mertonCredit,
+  volTargetWeights,
+  rollingBeta,
+  sortino,
+  calmar,
+  informationRatio,
   type BsGreeks,
   type QfFloatExpr,
   type EventVolResult,
   type OptionPnlDecompResult,
   type KellyResult,
+  type BondMetrics,
+  type CurveButterflyResult,
+  type CarryRolldownResult,
+  type CreditTriangleResult,
+  type MertonCreditResult,
 } from "@chdf/chdf/packs/qf";
 import {
   otel,
@@ -469,6 +536,9 @@ const q = trades.groupBy("sym").agg((r) => ({
   v: exact.var(r.price),
   wa: exact.wavg(r.price, r.qty),
   sh: sharpe({ returns: r.price }),
+  so: sortino({ returns: r.price, riskFree: 0, mar: 0 }),
+  ca: calmar({ returns: r.price, drawdown: r.qty }),
+  ir: informationRatio({ returns: r.price, benchmark: r.qty }),
 }));
 const compiled: CompiledQuery = q.sql();
 const src: string = toSource(q.toIR());
@@ -512,6 +582,11 @@ const qfCheck = trades.assign((r) => {
     volga: greeks.volga,
   });
   const kelly: KellyResult = kellyFraction({ expectedReturn: 0.12, vol: 0.2, riskFree: 0.04, fraction: 0.5, maxLeverage: 2 });
+  const bm: BondMetrics = bondMetrics({ couponRate: 0.05, yield: 0.04, maturity: 10 });
+  const fly: CurveButterflyResult = curveButterfly({ short: 0.04, belly: 0.045, long: 0.05 });
+  const cr: CarryRolldownResult = carryRolldown({ yield: 0.05, financingRate: 0.04, modifiedDuration: bm.modifiedDuration, rolledYield: 0.045, dt: 0.5 });
+  const ct: CreditTriangleResult = creditTriangle({ spread: 0.015, recovery: 0.4, horizon: 5 });
+  const mc: MertonCreditResult = mertonCredit({ assetValue: 150, debt: 100, rate: 0.04, assetVol: 0.25, time: 2, drift: 0.08 });
   return {
     delta: greeks.delta,
     vanna: greeks.vanna,
@@ -531,6 +606,15 @@ const qfCheck = trades.assign((r) => {
     varPnl: pnl.variancePnl,
     drag: volDrag({ meanReturn: 0.1, vol: 0.14 }).drag,
     kellyF: kelly.fraction,
+    bPx: bondPrice({ couponRate: 0.05, yield: 0.04, maturity: 10 }),
+    bConv: bm.convexity,
+    fwdRate: forwardRate({ nearRate: 0.04, farRate: 0.05, nearTime: 2, farTime: 5, compounding: "annual" }),
+    flyB: fly.butterfly,
+    crTotal: cr.total,
+    ctHaz: ct.hazardRate,
+    basis: cdsBasis({ cdsSpread: 0.014, bondSpread: 0.016 }),
+    dtsV: dts({ spreadDuration: 5, spread: 0.015 }),
+    mcPd: mc.riskNeutralPd,
   };
 });
 const qfPiped = trades
@@ -539,7 +623,12 @@ const qfPiped = trades
   .pipe(volRegime({ price: "price", on: "ts", by: "sym", rows: 10, step: 2 }))
   .pipe(parkinsonVol({ high: "price", low: "qty", on: "ts", by: "sym", rows: 5 }))
   .pipe(solveRoot({ as: "r", f: (r, x) => x.sub(r.price), initial: 1 }))
-  .pipe(impliedVol({ price: "price", spot: 100, strike: 100, rate: 0.05, time: 1 }));
+  .pipe(impliedVol({ price: "price", spot: 100, strike: 100, rate: 0.05, time: 1 }))
+  .pipe(bondYtm({ price: "price", couponRate: 0.05, maturity: 5 }))
+  .pipe(zSpread({ price: "price", couponRate: 0.05, maturity: 5, zeroRate: 0.03 }))
+  .pipe(zSpread({ price: "price", cashFlows: [{ time: 1, cashFlow: 105, zeroRate: 0.04 }] }))
+  .pipe(volTargetWeights({ price: "price", on: "ts", by: "sym", rows: 5, targetVol: 0.12, maxLeverage: 2 }))
+  .pipe(rollingBeta({ assetReturn: "price", factorReturn: "qty", on: "ts", by: "sym", rows: 5 }));
 const spans = tableRef("otel", "otel_traces", {
   Timestamp: t.DateTime64(9, "UTC"),
   TraceId: t.String,
