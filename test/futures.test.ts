@@ -939,3 +939,175 @@ test("§5.2, §5.4, §5.5 [fixture]: futures pack enforces E-NAME on missing col
   );
 });
 
+test("L11, S1, S3 [fixture]: continuousReturns carries across NULL/NaN settlement bars without PnL drift, panamaAdjust propagates missing roll NULLs, and seasonalZScore/cotIndex isolate NaN (#391)", () => {
+  // 1. continuousReturns: 100 -> 110 -> NULL -> 132 -> 132 -> NaN -> 132, plus roll bar right after a NULL bar!
+  db.exec(`CREATE TABLE ${DB}.gap_bars (
+    root String,
+    day UInt8,
+    contract String,
+    close Nullable(Float64),
+    prev_contract_close Nullable(Float64)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.gap_bars VALUES
+    ('NULL_GAP', 1, 'CLM5', 100.0, NULL),
+    ('NULL_GAP', 2, 'CLM5', 110.0, NULL),
+    ('NULL_GAP', 3, 'CLM5', NULL,  NULL),
+    ('NULL_GAP', 4, 'CLM5', 132.0, NULL),
+    ('NULL_GAP', 5, 'CLM5', 132.0, NULL),
+    ('NAN_GAP',  1, 'CLM5', 100.0, NULL),
+    ('NAN_GAP',  2, 'CLM5', 110.0, NULL),
+    ('NAN_GAP',  3, 'CLM5', nan,   NULL),
+    ('NAN_GAP',  4, 'CLM5', 132.0, NULL),
+    ('ROLL_GAP', 1, 'CLM5', 100.0, NULL),
+    ('ROLL_GAP', 2, 'CLM5', 110.0, NULL),
+    ('ROLL_GAP', 3, 'CLM5', NULL,  NULL),
+    ('ROLL_GAP', 4, 'CLN5', 125.0, 121.0),
+    ('ROLL_GAP', 5, 'CLN5', 130.0, NULL)`);
+  const gapBars = tableRef(DB, "gap_bars", {
+    root: t.String,
+    day: t.UInt8,
+    contract: t.String,
+    close: t.Nullable(t.Float64),
+    prev_contract_close: t.Nullable(t.Float64),
+  }).expect(law.unique("root", "day"), { assume: true });
+
+  // 1a. Default missingClose: "carry"
+  const carryPlan = gapBars
+    .pipe(continuousReturns({ close: "close", contract: "contract", prevContractClose: "prev_contract_close", by: "root", orderBy: "day" }))
+    .sortBy("root", "day");
+  const carryCausal = carryPlan.checkCausal();
+  assert.equal(carryCausal.ok, true, `continuousReturns(carry) must be certified causal: ${JSON.stringify(carryCausal)}`);
+  assert.deepEqual(carryCausal.opaque, []);
+  assert.equal(planHash(loadPlan(canonicalize(carryPlan.toIR()), { mode: "safe" })), planHash(carryPlan.toIR()));
+
+  const carryRows = db.run(carryPlan);
+  const nullGap = carryRows.filter((r) => r.root === "NULL_GAP");
+  assert.equal(nullGap[0]!.return, null);
+  closeTo(nullGap[0]!.index_level, 100.0, 1e-10, "NULL_GAP d1 idx");
+  closeTo(nullGap[1]!.return, 0.1, 1e-12, "NULL_GAP d2 ret");
+  closeTo(nullGap[1]!.index_level, 110.0, 1e-10, "NULL_GAP d2 idx");
+  assert.equal(nullGap[2]!.return, null, "NULL_GAP d3 NULL bar -> NULL return");
+  closeTo(nullGap[2]!.index_level, 110.0, 1e-10, "NULL_GAP d3 idx holds at 110.0");
+  closeTo(nullGap[3]!.return, 0.2, 1e-12, "NULL_GAP d4 computes 132/110 - 1 = +20%");
+  closeTo(nullGap[3]!.index_level, 132.0, 1e-8, "NULL_GAP d4 idx = 132.0 (zero PnL erasure!)");
+  closeTo(nullGap[4]!.return, 0.0, 1e-12, "NULL_GAP d5 ret = 0");
+  closeTo(nullGap[4]!.index_level, 132.0, 1e-8, "NULL_GAP d5 idx = 132.0");
+
+  const nanGap = carryRows.filter((r) => r.root === "NAN_GAP");
+  assert.equal(nanGap[2]!.return, null, "NAN_GAP d3 NaN bar -> NULL return");
+  closeTo(nanGap[2]!.index_level, 110.0, 1e-10, "NAN_GAP d3 idx holds at 110.0");
+  closeTo(nanGap[3]!.return, 0.2, 1e-12, "NAN_GAP d4 computes 132/110 - 1 = +20%");
+  closeTo(nanGap[3]!.index_level, 132.0, 1e-8, "NAN_GAP d4 idx = 132.0");
+
+  // Roll bar immediately after a NULL bar computes prevContractClose (121) / last valid close of outgoing CLM5 (110) - 1 = +10%!
+  const rollGap = carryRows.filter((r) => r.root === "ROLL_GAP");
+  assert.equal(rollGap[2]!.return, null);
+  closeTo(rollGap[2]!.index_level, 110.0, 1e-10);
+  assert.equal(rollGap[3]!.roll_flag, "true");
+  closeTo(rollGap[3]!.return, 121.0 / 110.0 - 1, 1e-12, "roll bar after NULL uses last valid close of outgoing contract");
+  closeTo(rollGap[3]!.index_level, 121.0, 1e-8, "ROLL_GAP d4 idx = 121.0");
+  closeTo(rollGap[4]!.return, 130.0 / 125.0 - 1, 1e-12, "ROLL_GAP d5 uses new contract close 125");
+  closeTo(rollGap[4]!.index_level, 121.0 * (130.0 / 125.0), 1e-8, "ROLL_GAP d5 idx");
+
+  // 1b. Explicit missingClose: "skip" preserves strict adjacent-bar shift(1) behavior
+  const skipPlan = gapBars
+    .filter((r) => r.root.eq("NULL_GAP"))
+    .pipe(continuousReturns({ close: "close", contract: "contract", by: "root", orderBy: "day", missingClose: "skip" }))
+    .sortBy("day");
+  assert.equal(skipPlan.checkCausal().ok, true);
+  assert.equal(planHash(loadPlan(canonicalize(skipPlan.toIR()), { mode: "safe" })), planHash(skipPlan.toIR()));
+  const skipRows = db.run(skipPlan);
+  assert.equal(skipRows[2]!.return, null, "skip d3 NULL");
+  assert.equal(skipRows[3]!.return, null, "skip d4 post-NULL is also NULL");
+  closeTo(skipRows[3]!.index_level, 110.0, 1e-10, "skip d4 holds at 110.0");
+  closeTo(skipRows[4]!.return, 0.0, 1e-12);
+  assert.equal(codeOf(() => continuousReturns({ close: "close", contract: "contract", missingClose: "bad" as never })), "E-TYPE");
+
+  // 2. panamaAdjust: missing prevContractClose on Roll 1 must emit NULL on historical bars prior to Roll 1 (never pretend rollGap = 0!)
+  db.exec(`CREATE TABLE ${DB}.panama_missing (
+    root String,
+    day UInt8,
+    contract String,
+    close Nullable(Float64),
+    prev_contract_close Nullable(Float64)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.panama_missing VALUES
+    ('CL', 1, 'CLM5', 70.0, NULL),
+    ('CL', 2, 'CLM5', 71.4, NULL),
+    ('CL', 3, 'CLN5', 75.0, NULL),
+    ('CL', 4, 'CLN5', 76.5, NULL),
+    ('CL', 5, 'CLQ5', 79.0, 75.735),
+    ('CL', 6, 'CLQ5', 80.58, NULL)`);
+  const panamaMissing = tableRef(DB, "panama_missing", {
+    root: t.String,
+    day: t.UInt8,
+    contract: t.String,
+    close: t.Nullable(t.Float64),
+    prev_contract_close: t.Nullable(t.Float64),
+  }).expect(law.unique("root", "day"), { assume: true });
+  const pmRows = db.run(
+    panamaMissing
+      .pipe(panamaAdjust({ close: "close", contract: "contract", prevContractClose: "prev_contract_close", by: "root", orderBy: "day" }))
+      .sortBy("day"),
+  );
+  // Bars 1..2 precede Roll 1 (which has missing prevContractClose) -> MUST be NULL (not silently unadjusted with 0 rollGap)
+  assert.equal(pmRows[0]!.panama_close, null, "bar before missing-prevContractClose roll must be NULL");
+  assert.equal(pmRows[1]!.panama_close, null, "bar before missing-prevContractClose roll must be NULL");
+  // Bars 3..4 only cross valid Roll 2 (+3.265) -> exact adjusted prices; Bars 5..6 are latest contract -> raw prices
+  closeTo(pmRows[2]!.panama_close, 75.0 + 3.265, 1e-10, "bar on/after missing roll still shifts cleanly by valid Roll 2");
+  closeTo(pmRows[3]!.panama_close, 76.5 + 3.265, 1e-10);
+  closeTo(pmRows[4]!.panama_close, 79.0, 1e-10);
+  closeTo(pmRows[5]!.panama_close, 80.58, 1e-10);
+
+  // 3. seasonalZScore: NaN year must NOT poison subsequent years
+  db.exec(`CREATE TABLE ${DB}.seasonal_nan (symbol String, date Date, month UInt8, inventory Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.seasonal_nan VALUES
+    ('NG', '2020-01-15', 1, 2800.0),
+    ('NG', '2021-01-15', 1, 3000.0),
+    ('NG', '2022-01-15', 1, nan),
+    ('NG', '2023-01-15', 1, 2900.0),
+    ('NG', '2024-01-15', 1, 3100.0)`);
+  const seasonalNan = tableRef(DB, "seasonal_nan", { symbol: t.String, date: t.Date, month: t.UInt8, inventory: t.Float64 })
+    .expect(law.unique("symbol", "month", "date"), { assume: true });
+  const szNanPlan = seasonalNan
+    .pipe(seasonalZScore({ value: "inventory", seasonKey: "month", by: "symbol", orderBy: "date", years: 5, minPeriods: 2 }))
+    .sortBy("date");
+  assert.equal(szNanPlan.checkCausal().ok, true);
+  const szNanRows = db.run(szNanPlan);
+  assert.equal(szNanRows[2]!.seasonal_z, null, "NaN year seasonal_z is NULL");
+  // 2023 compares against prior valid years [2800, 3000] (skipping 2022 NaN!)
+  closeTo(szNanRows[3]!.seasonal_mean, 2900.0, 1e-10, "2023 seasonal_mean ignores 2022 NaN");
+  closeTo(szNanRows[3]!.seasonal_z, 0.0, 1e-10, "2023 seasonal_z ignores 2022 NaN");
+  // 2024 compares against [2800, 3000, 2900] -> mean 2900, std 100, z = +2.0
+  closeTo(szNanRows[4]!.seasonal_mean, 2900.0, 1e-10, "2024 seasonal_mean ignores 2022 NaN");
+  closeTo(szNanRows[4]!.seasonal_std, 100.0, 1e-10, "2024 seasonal_std ignores 2022 NaN");
+  closeTo(szNanRows[4]!.seasonal_z, 2.0, 1e-10, "2024 seasonal_z = +2.0");
+
+  // 4. cotIndex: NaN in long/short/openInterest must NOT poison subsequent weeks
+  db.exec(`CREATE TABLE ${DB}.cot_nan (market String, date Date, long_pos Float64, short_pos Float64, open_interest Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.cot_nan VALUES
+    ('CL', '2025-01-07', 250.0, 150.0, 1000.0),
+    ('CL', '2025-01-14', nan,   100.0, 1000.0),
+    ('CL', '2025-01-21', 300.0, 100.0, 1000.0),
+    ('CL', '2025-01-28', 275.0, 125.0, 1000.0)`);
+  const cotNan = tableRef(DB, "cot_nan", {
+    market: t.String,
+    date: t.Date,
+    long_pos: t.Float64,
+    short_pos: t.Float64,
+    open_interest: t.Float64,
+  }).expect(law.unique("market", "date"), { assume: true });
+  const cotNanPlan = cotNan
+    .pipe(cotIndex({ long: "long_pos", short: "short_pos", openInterest: "open_interest", by: "market", orderBy: "date", rows: 4, minPeriods: 2 }))
+    .sortBy("date");
+  assert.equal(cotNanPlan.checkCausal().ok, true);
+  const cotNanRows = db.run(cotNanPlan);
+  assert.equal(cotNanRows[1]!.net_pct_oi, null, "NaN long -> net_pct_oi NULL");
+  assert.equal(cotNanRows[1]!.cot_index, null, "NaN long -> cot_index NULL");
+  // Week 3 (net_pct_oi = 0.20) against valid window [0.10, 0.20] -> cot_index = 1.0
+  closeTo(cotNanRows[2]!.cot_index, 1.0, 1e-12, "week 3 cot_index not poisoned by week 2 NaN");
+  // Week 4 (net_pct_oi = 0.15) against valid window [0.10, 0.20] -> cot_index = 0.5
+  closeTo(cotNanRows[3]!.cot_index, 0.5, 1e-12, "week 4 cot_index not poisoned by week 2 NaN");
+});
+
+

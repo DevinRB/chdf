@@ -966,3 +966,106 @@ test("L12, L5, S13 [fixture]: maturityWall & regimeAttribution enforce E-ROLE th
   );
 });
 
+test("L11, S1, S3 [fixture]: macroSurprise isolates NaN without window poisoning and fedFundsImpliedMove maps NaN to NULL (#391)", () => {
+  // 1. macroSurprise (both explicit expected AND trailing-mean expected): NaN row emits NULL and never poisons subsequent bars
+  db.exec(`CREATE TABLE ${DB}.macro_nan (
+    series_id String,
+    date Date,
+    actual Float64,
+    expected Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.macro_nan VALUES
+    ('CPI', '2025-01-01', 2.1, 2.0),
+    ('CPI', '2025-02-01', 2.4, 2.2),
+    ('CPI', '2025-03-01', nan, 2.1),
+    ('CPI', '2025-04-01', 2.0, 2.1),
+    ('CPI', '2025-05-01', 2.6, 2.2),
+    ('CPI', '2025-06-01', 2.5, nan)`);
+  const macroNan = tableRef(DB, "macro_nan", {
+    series_id: t.String,
+    date: t.Date,
+    actual: t.Float64,
+    expected: t.Float64,
+  }).withRoles({ eventTime: "date", entityKeys: ["series_id"], uniqueOrder: true });
+
+  const expPlan = macroNan
+    .pipe(macroSurprise({ actual: "actual", expected: "expected", by: "series_id", on: "date", rows: 4, minPeriods: 2 }))
+    .sortBy("date");
+  assert.equal(expPlan.checkCausal().ok, true);
+  assert.equal(planHash(loadPlan(canonicalize(expPlan.toIR()), { mode: "safe" })), planHash(expPlan.toIR()));
+  const expRows = db.run(expPlan);
+  assert.equal(expRows[2]!["surprise"], null, "NaN actual -> NULL surprise");
+  assert.equal(expRows[2]!["surprise_z"], null, "NaN actual -> NULL surprise_z");
+  // Bar 3 (2025-04-01): surprises in trailing 4 rows are [0.1, 0.2, NULL, -0.1] -> finite z-score!
+  const w = [0.1, 0.2, -0.1];
+  const m = (0.1 + 0.2 - 0.1) / 3;
+  const s = Math.sqrt(w.reduce((a, v) => a + (v - m) ** 2, 0) / 2);
+  closeTo(expRows[3]!["surprise"], -0.1, 1e-9);
+  closeTo(expRows[3]!["surprise_z"], (-0.1 - m) / s, 1e-9, "bar 3 surprise_z not poisoned by bar 2 NaN");
+  assert.ok(Number.isFinite(num(expRows[4]!["surprise_z"], "bar 4 surprise_z not poisoned")));
+  assert.equal(expRows[5]!["surprise"], null, "NaN expected -> NULL surprise");
+  assert.equal(expRows[5]!["surprise_z"], null, "NaN expected -> NULL surprise_z");
+
+  const trailPlan = macroNan
+    .pipe(macroSurprise({ actual: "actual", by: "series_id", on: "date", rows: 4, minPeriods: 2 }))
+    .sortBy("date");
+  assert.equal(trailPlan.checkCausal().ok, true);
+  assert.equal(planHash(loadPlan(canonicalize(trailPlan.toIR()), { mode: "safe" })), planHash(trailPlan.toIR()));
+  const trailRows = db.run(trailPlan);
+  assert.equal(trailRows[2]!["surprise"], null, "trailing-mean NaN bar -> NULL");
+  assert.ok(Number.isFinite(num(trailRows[3]!["surprise"], "bar 3 trailing surprise not poisoned by bar 2 NaN")));
+  assert.ok(Number.isFinite(num(trailRows[4]!["surprise_z"], "bar 4 trailing surprise_z not poisoned")));
+
+  // 2. fedFundsImpliedMove: NaN inputs must emit NULL (never NaN!) in probabilities and rates
+  db.exec(`CREATE TABLE ${DB}.ff_nan (
+    id UInt8,
+    ff_px Float64,
+    r_pre Float64,
+    meet_day Float64,
+    days_mo Float64,
+    step Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.ff_nan VALUES
+    (1, nan,    0.045, 15.0, 30.0, 0.0025),
+    (2, 95.425, nan,   15.0, 30.0, 0.0025),
+    (3, 95.425, 0.045, 15.0, 30.0, nan),
+    (4, 95.425, 0.045, 15.0, 30.0, 0.0025)`);
+  const ffNan = tableRef(DB, "ff_nan", {
+    id: t.UInt8,
+    ff_px: t.Float64,
+    r_pre: t.Float64,
+    meet_day: t.Float64,
+    days_mo: t.Float64,
+    step: t.Float64,
+  });
+  const ffRows = db.run(
+    ffNan
+      .assign((r) => ({
+        ...fedFundsImpliedMove({
+          futuresPrice: r.ff_px,
+          preMeetingRate: r.r_pre,
+          meetingDay: r.meet_day,
+          daysInMonth: r.days_mo,
+          step: r.step,
+        }),
+      }))
+      .sortBy("id"),
+  );
+  // Row 1 (NaN futuresPrice) & Row 2 (NaN preMeetingRate): all outputs MUST be NULL (never NaN)
+  for (const idx of [0, 1]) {
+    assert.equal(ffRows[idx]!["impliedAvgRate"], null);
+    assert.equal(ffRows[idx]!["postMeetingRate"], null);
+    assert.equal(ffRows[idx]!["expectedMoveBps"], null);
+    assert.equal(ffRows[idx]!["impliedHikeProb"], null);
+    assert.equal(ffRows[idx]!["impliedCutProb"], null);
+  }
+  // Row 3 (NaN step): rates valid, probabilities NULL (never NaN)
+  closeTo(ffRows[2]!["expectedMoveBps"], 15.0, 1e-9);
+  assert.equal(ffRows[2]!["impliedHikeProb"], null);
+  assert.equal(ffRows[2]!["impliedCutProb"], null);
+  // Row 4 (valid): exact 60% hike
+  closeTo(ffRows[3]!["impliedHikeProb"], 0.6, 1e-9);
+  closeTo(ffRows[3]!["impliedCutProb"], 0.0, 1e-9);
+});
+
+

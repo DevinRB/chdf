@@ -370,12 +370,13 @@ function byListOf(by: string | readonly string[] | undefined): readonly string[]
 }
 
 function clamp01(x: MacroFloatExpr): MacroFloatExpr {
+  const clean = x.nanToNull() as unknown as MacroFloatExpr;
   return when(
     [
-      [x.lt(0), lit(0, t.Float64)],
-      [x.gt(1), lit(1, t.Float64)],
+      [clean.lt(0), lit(0, t.Float64)],
+      [clean.gt(1), lit(1, t.Float64)],
     ],
-    x,
+    clean,
   ) as unknown as MacroFloatExpr;
 }
 
@@ -660,14 +661,18 @@ export const macroSurprise: <
       let withSurprise: Frame<DynamicSchema>;
       if (expectedCol !== undefined) {
         withSurprise = u
-          .assign((r) => ({
-            [surpriseCol]: r[actualCol]!.cast(t.Float64).sub(r[expectedCol]!.cast(t.Float64)),
-          }))
+          .assign((r) => {
+            const act = r[actualCol]!.cast(t.Float64).nanToNull();
+            const exp = r[expectedCol]!.cast(t.Float64).nanToNull();
+            return {
+              [surpriseCol]: act.sub(exp),
+            };
+          })
           .untyped();
       } else {
         withSurprise = u
           .assign((r) => ({
-            [sLag]: r[actualCol]!.cast(t.Float64).shift(1, baseScope as never),
+            [sLag]: r[actualCol]!.cast(t.Float64).nanToNull().shift(1, baseScope as never),
           }))
           .untyped()
           .assign((r) => ({
@@ -675,7 +680,7 @@ export const macroSurprise: <
           }))
           .untyped()
           .assign((r) => {
-            const act = r[actualCol]!.cast(t.Float64);
+            const act = r[actualCol]!.cast(t.Float64).nanToNull();
             const exp = r[sExp]!.cast(t.Float64);
             return {
               [surpriseCol]: when([[act.notNull().and(exp.notNull()), act.sub(exp)]], null),
@@ -1143,12 +1148,14 @@ export const fedFundsImpliedMove: (opts: FedFundsImpliedMoveOptions) => FedFunds
   1,
   (opts: FedFundsImpliedMoveOptions): FedFundsImpliedMoveResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.fedFundsImpliedMove() takes an options record.");
-    const P = asFloatExpr(opts.futuresPrice, "futuresPrice");
-    const rPre = asFloatExpr(opts.preMeetingRate, "preMeetingRate");
-    const d = asFloatExpr(opts.meetingDay, "meetingDay");
-    const N = asFloatExpr(opts.daysInMonth, "daysInMonth");
+    const P = asFloatExpr(opts.futuresPrice, "futuresPrice").nanToNull() as unknown as MacroFloatExpr;
+    const rPre = asFloatExpr(opts.preMeetingRate, "preMeetingRate").nanToNull() as unknown as MacroFloatExpr;
+    const d = asFloatExpr(opts.meetingDay, "meetingDay").nanToNull() as unknown as MacroFloatExpr;
+    const N = asFloatExpr(opts.daysInMonth, "daysInMonth").nanToNull() as unknown as MacroFloatExpr;
     const step =
-      opts.step !== undefined ? asFloatExpr(opts.step, "step") : (lit(0.0025, t.Float64) as unknown as MacroFloatExpr);
+      opts.step !== undefined
+        ? (asFloatExpr(opts.step, "step").nanToNull() as unknown as MacroFloatExpr)
+        : (lit(0.0025, t.Float64) as unknown as MacroFloatExpr);
 
     const remDays = N.sub(d) as unknown as MacroFloatExpr;
     const valid = d.ge(0).and(d.lt(N)).and(N.gt(0)).and(P.notNull()).and(rPre.notNull());

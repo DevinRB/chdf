@@ -1292,6 +1292,7 @@ export interface ContinuousReturnsOptions<S extends Schema = DynamicSchema> {
   readonly by?: FuturesColKey<S> | readonly FuturesColKey<S>[];
   readonly prevContractClose?: FuturesNumKey<S>;
   readonly baseLevel?: number;
+  readonly missingClose?: "carry" | "skip";
   readonly prefix?: string;
 }
 
