@@ -1713,7 +1713,7 @@ export const executionVsMid: (trades: AnyFrame, quotes: AnyFrame, opts?: Executi
             : rawSlip;
           const midF = mid.cast(t.Float64);
           const slipF = slippage.cast(t.Float64);
-          const slippageBps = when([[midF.gt(0), slipF.div(midF).mul(10_000)]], lit(0, t.Float64));
+          const slippageBps = when([[midF.notNull().and(midF.gt(0)).and(slipF.notNull()), slipF.div(midF).mul(10_000)]], null);
           return {
             mid,
             spread,
@@ -1721,16 +1721,16 @@ export const executionVsMid: (trades: AnyFrame, quotes: AnyFrame, opts?: Executi
             slippage_bps: slippageBps,
           };
         }
-        const bid = r[bidCol]!.cast(t.Float64);
-        const ask = r[askCol]!.cast(t.Float64);
-        const px = r[priceCol]!.cast(t.Float64);
+        const bid = r[bidCol]!.cast(t.Float64).nanToNull();
+        const ask = r[askCol]!.cast(t.Float64).nanToNull();
+        const px = r[priceCol]!.cast(t.Float64).nanToNull();
         const mid = bid.add(ask).mul(0.5);
         const spread = ask.sub(bid);
         const rawSlip = px.sub(mid);
         const slippage = sideCol
           ? when([[r[sideCol]!.cast(t.String).str.lower().eq("sell"), rawSlip.neg()]], rawSlip)
           : rawSlip;
-        const slippageBps = when([[mid.gt(0), slippage.div(mid).mul(10_000)]], lit(0, t.Float64));
+        const slippageBps = when([[mid.notNull().and(mid.gt(0)).and(slippage.notNull()), slippage.div(mid).mul(10_000)]], null);
         return {
           mid,
           spread,
@@ -1773,7 +1773,7 @@ export const drawdown: <S extends Schema, K extends NumericKey<S>, Prefix extend
       };
       return u
         .assign((r) => ({
-          [peakName]: (keepDecimal ? r[valCol]! : r[valCol]!.cast(t.Float64)).max().cum(cumOpts),
+          [peakName]: (keepDecimal ? r[valCol]! : r[valCol]!.cast(t.Float64).nanToNull()).max().cum(cumOpts),
         }))
         .untyped()
         .assign((r) => {
@@ -1783,16 +1783,16 @@ export const drawdown: <S extends Schema, K extends NumericKey<S>, Prefix extend
             const dd = v.sub(pk);
             const pkF = pk.cast(t.Float64);
             const ddF = dd.cast(t.Float64);
-            const ddPct = when([[pkF.gt(0), ddF.div(pkF)]], lit(0, t.Float64));
+            const ddPct = when([[v.notNull().and(pkF.notNull()).and(pkF.gt(0)), ddF.div(pkF)]], null);
             return {
               [ddName]: dd,
               [ddPctName]: ddPct,
             };
           }
-          const v = r[valCol]!.cast(t.Float64);
+          const v = r[valCol]!.cast(t.Float64).nanToNull();
           const pk = r[peakName]!.cast(t.Float64);
           const dd = v.sub(pk);
-          const ddPct = when([[pk.gt(0), dd.div(pk)]], lit(0, t.Float64));
+          const ddPct = when([[v.notNull().and(pk.notNull()).and(pk.gt(0)), dd.div(pk)]], null);
           return {
             [ddName]: dd,
             [ddPctName]: ddPct,
@@ -1844,28 +1844,30 @@ export const realizedVol: <S extends Schema, K extends NumericKey<S>, As extends
         ...(byList ? { by: byList } : {}),
         ...(orderSpec ? { orderBy: orderSpec } : {}),
       };
+      const rows = opts.window === undefined ? (opts.rows ?? 20) : undefined;
+      const minPeriods = opts.minPeriods ?? (rows !== undefined && rows < 2 ? 1 : 2);
       const rollOpts =
         opts.window !== undefined
           ? {
               window: opts.window,
               ...(opts.on ? { on: ident(opts.on as string) } : {}),
               ...(byList ? { by: byList } : {}),
-              ...(opts.minPeriods !== undefined ? { minPeriods: opts.minPeriods } : {}),
+              minPeriods,
             }
           : {
-              rows: opts.rows ?? 20,
+              rows: rows!,
               ...(byList ? { by: byList } : {}),
               ...(orderSpec ? { orderBy: orderSpec } : {}),
-              ...(opts.minPeriods !== undefined ? { minPeriods: opts.minPeriods } : {}),
+              minPeriods,
             };
       const withRet = u
         .assign((r) => {
-          const px = r[priceCol]!.cast(t.Float64);
+          const px = r[priceCol]!.cast(t.Float64).nanToNull();
           const prev = px.shift(1, shiftOpts);
           const retExpr =
             method === "simple"
-              ? when([[prev.notNull().and(prev.gt(0)), px.sub(prev).div(prev)]], null)
-              : when([[prev.notNull().and(prev.gt(0)).and(px.gt(0)), px.div(prev).ln()]], null);
+              ? when([[prev.notNull().and(prev.gt(0)).and(px.notNull()), px.sub(prev).div(prev)]], null)
+              : when([[prev.notNull().and(prev.gt(0)).and(px.notNull()).and(px.gt(0)), px.div(prev).ln()]], null);
           return { [scratchRet]: retExpr };
         })
         .untyped();
@@ -2265,12 +2267,12 @@ export const volRegime: <S extends Schema, K extends NumericKey<S>>(
 
       return u
         .assign((r) => {
-          const px = r[priceCol]!.cast(t.Float64);
+          const px = r[priceCol]!.cast(t.Float64).nanToNull();
           const p1 = px.shift(1, shiftOpts);
           const pk = px.shift(step, shiftOpts);
           return {
-            [sR1]: when([[p1.notNull().and(p1.gt(0)).and(px.gt(0)), px.div(p1).ln()]], null),
-            [sRk]: when([[pk.notNull().and(pk.gt(0)).and(px.gt(0)), px.div(pk).ln()]], null),
+            [sR1]: when([[p1.notNull().and(p1.gt(0)).and(px.notNull()).and(px.gt(0)), px.div(p1).ln()]], null),
+            [sRk]: when([[pk.notNull().and(pk.gt(0)).and(px.notNull()).and(px.gt(0)), px.div(pk).ln()]], null),
           };
         })
         .untyped()
@@ -2392,10 +2394,10 @@ export const parkinsonVol: <
 
       return u
         .assign((r) => {
-          const h = r[highCol]!.cast(t.Float64);
-          const l = r[lowCol]!.cast(t.Float64);
+          const h = r[highCol]!.cast(t.Float64).nanToNull();
+          const l = r[lowCol]!.cast(t.Float64).nanToNull();
           return {
-            [sHl]: when([[h.gt(0).and(l.gt(0)).and(h.ge(l)), h.div(l).ln()]], null),
+            [sHl]: when([[h.notNull().and(l.notNull()).and(h.gt(0)).and(l.gt(0)).and(h.ge(l)), h.div(l).ln()]], null),
           };
         })
         .untyped()
@@ -3557,7 +3559,7 @@ export const volTargetWeights: <S extends Schema = DynamicSchema, K extends Nume
       const withRaw = withVol
         .assign((r) => {
           const v = r[volCol]!.cast(t.Float64);
-          const b = budgetCol !== undefined ? r[budgetCol]!.cast(t.Float64) : (lit(1, t.Float64) as unknown as QfFloatExpr);
+          const b = budgetCol !== undefined ? r[budgetCol]!.cast(t.Float64).nanToNull() : (lit(1, t.Float64) as unknown as QfFloatExpr);
           const valid = v.notNull().and(v.gt(0)).and(b.notNull()).and(b.gt(0));
           const raw = when([[valid, b.div(v)]], null);
           return targetVol !== undefined
@@ -3697,8 +3699,8 @@ export const rollingBeta: <
 
       return u
         .assign((r) => {
-          const y = r[assetCol]!.cast(t.Float64);
-          const x = r[factorCol]!.cast(t.Float64);
+          const y = r[assetCol]!.cast(t.Float64).nanToNull();
+          const x = r[factorCol]!.cast(t.Float64).nanToNull();
           const valid = x.notNull().and(y.notNull());
           return {
             [sX]: when([[valid, x]], null),
@@ -3736,8 +3738,8 @@ export const rollingBeta: <
           const sy = r[sSumY]!.cast(t.Float64);
           const sn = r[sSumN]!.cast(t.Float64);
           const beta = r[betaCol]!.cast(t.Float64);
-          const y = r[assetCol]!.cast(t.Float64);
-          const x = r[factorCol]!.cast(t.Float64);
+          const y = r[assetCol]!.cast(t.Float64).nanToNull();
+          const x = r[factorCol]!.cast(t.Float64).nanToNull();
           return {
             [alphaCol]: when([[beta.notNull(), sy.div(sn).sub(beta.mul(sx.div(sn)))]], null),
             [residCol]: when([[beta.notNull().and(x.notNull()).and(y.notNull()), y.sub(beta.mul(x))]], null),

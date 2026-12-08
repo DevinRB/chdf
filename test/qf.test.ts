@@ -1930,3 +1930,134 @@ test("§5.6 [fixture]: nullOnNonConverged emits NULL instead of clamped boundary
   assert.equal(srNull[0]!["r"], null, "solveRoot({ nullOnNonConverged: true }) returns NULL on non-converged rows");
   assert.ok(Math.abs(num(srNull[0]!["r_residual"])) >= 10);
 });
+
+test("L11, S1, S3 [fixture]: qf rolling transforms ignore NaN without window poisoning, executionVsMid/drawdown emit NULL instead of 0, and realizedVol defaults minPeriods >= 2 (#391)", () => {
+  // 1. rollingBeta: NaN on day 3 must NOT poison days 4..6
+  db.exec(`CREATE TABLE ${DB}.beta_nan (sym String, day UInt8, ret Float64, mkt Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.beta_nan VALUES
+    ('A', 1,  0.016,  0.010),
+    ('A', 2, -0.029, -0.020),
+    ('A', 3,  nan,    0.030),
+    ('A', 4, -0.014, -0.010),
+    ('A', 5,  0.031,  0.020),
+    ('A', 6,  0.001,  0.000)`);
+  const betaNan = tableRef(DB, "beta_nan", { sym: t.String, day: t.UInt8, ret: t.Float64, mkt: t.Float64 })
+    .expect(law.unique("sym", "day"), { assume: true });
+  const rbNanPlan = betaNan
+    .pipe(rollingBeta({ assetReturn: "ret", factorReturn: "mkt", by: "sym", orderBy: "day", rows: 4, minPeriods: 2 }))
+    .sortBy("day");
+  assert.equal(rbNanPlan.checkCausal().ok, true, "rollingBeta with nanToNull must remain certified causal");
+  assert.equal(planHash(loadPlan(canonicalize(rbNanPlan.toIR()), { mode: "safe" })), planHash(rbNanPlan.toIR()));
+  const rbNanRows = db.run(rbNanPlan);
+  assert.equal(rbNanRows[2]!["residual"], null, "NaN row residual must be NULL");
+  closeTo(rbNanRows[2]!["beta"], 1.5, 1e-10, "day 3 beta ignores day 3 NaN and uses valid days 1..2");
+  closeTo(rbNanRows[3]!["beta"], 1.5, 1e-10, "day 4 beta not poisoned by day 3 NaN");
+  closeTo(rbNanRows[3]!["alpha"], 0.001, 1e-10, "day 4 alpha not poisoned by day 3 NaN");
+  closeTo(rbNanRows[4]!["beta"], 1.5, 1e-10, "day 5 beta not poisoned by day 3 NaN");
+  closeTo(rbNanRows[5]!["beta"], 1.5, 1e-10, "day 6 beta not poisoned by day 3 NaN");
+
+  // 2. realizedVol (log/simple, zeroMean true/false) & volRegime: NaN price must NOT poison subsequent bars
+  db.exec(`CREATE TABLE ${DB}.px_nan (sym String, day UInt8, close Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.px_nan VALUES
+    ('A', 1, 100.0),
+    ('A', 2, 110.0),
+    ('A', 3, 121.0),
+    ('A', 4, nan),
+    ('A', 5, 100.0),
+    ('A', 6, 105.0),
+    ('A', 7, 110.25),
+    ('A', 8, 115.7625)`);
+  const pxNan = tableRef(DB, "px_nan", { sym: t.String, day: t.UInt8, close: t.Float64 })
+    .expect(law.unique("sym", "day"), { assume: true });
+  const rvNanPlan = pxNan
+    .pipe(realizedVol({ price: "close", by: "sym", orderBy: "day", rows: 5, method: "log", as: "rv_log" }))
+    .pipe(realizedVol({ price: "close", by: "sym", orderBy: "day", rows: 5, method: "simple", as: "rv_simple" }))
+    .pipe(realizedVol({ price: "close", by: "sym", orderBy: "day", rows: 5, zeroMean: true, as: "rv_zm" }))
+    .pipe(volRegime({ price: "close", by: "sym", orderBy: "day", rows: 5, step: 2, minPeriods: 2 }))
+    .sortBy("day");
+  assert.equal(rvNanPlan.checkCausal().ok, true, "realizedVol + volRegime with nanToNull must remain certified causal");
+  assert.equal(planHash(loadPlan(canonicalize(rvNanPlan.toIR()), { mode: "safe" })), planHash(rvNanPlan.toIR()));
+  const rvNanRows = db.run(rvNanPlan);
+  // Default minPeriods >= 2: day 2 has only 1 return (110/100) -> rv_zm MUST be NULL (not 158.7%!)
+  assert.equal(rvNanRows[0]!["rv_zm"], null, "day 1 (0 returns) -> NULL");
+  assert.equal(rvNanRows[1]!["rv_zm"], null, "day 2 (1 return, omitted minPeriods) -> NULL, not single-return vol");
+  // Day 3 has 2 valid returns -> finite rv_zm
+  closeTo(rvNanRows[2]!["rv_zm"], Math.log(1.1) * Math.sqrt(252), 1e-8, "day 3 (2 returns) finite zeroMean vol");
+  // Days 6..8 (window still overlaps day 4 NaN) must be finite, never NaN!
+  for (const idx of [5, 6, 7]) {
+    assert.ok(Number.isFinite(num(rvNanRows[idx]!["rv_log"], `day ${idx + 1} rv_log`)));
+    assert.ok(Number.isFinite(num(rvNanRows[idx]!["rv_simple"], `day ${idx + 1} rv_simple`)));
+    assert.ok(Number.isFinite(num(rvNanRows[idx]!["rv_zm"], `day ${idx + 1} rv_zm`)));
+    assert.ok(Number.isFinite(num(rvNanRows[idx]!["rv_daily"], `day ${idx + 1} rv_daily`)));
+  }
+
+  // 3. parkinsonVol: NaN high/low must NOT poison subsequent bars
+  db.exec(`CREATE TABLE ${DB}.ohlc_nan (sym String, day UInt8, high Float64, low Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.ohlc_nan VALUES
+    ('S', 1, 102.0, 99.0),
+    ('S', 2, nan,   98.0),
+    ('S', 3, 104.0, 100.0),
+    ('S', 4, 105.0, 102.0)`);
+  const ohlcNan = tableRef(DB, "ohlc_nan", { sym: t.String, day: t.UInt8, high: t.Float64, low: t.Float64 })
+    .expect(law.unique("sym", "day"), { assume: true });
+  const pkNanPlan = ohlcNan
+    .pipe(parkinsonVol({ high: "high", low: "low", by: "sym", orderBy: "day", rows: 4, minPeriods: 2 }))
+    .sortBy("day");
+  assert.equal(pkNanPlan.checkCausal().ok, true);
+  const pkNanRows = db.run(pkNanPlan);
+  assert.ok(Number.isFinite(num(pkNanRows[2]!["parkinson_vol"], "day 3 parkinsonVol ignores day 2 NaN")));
+  assert.ok(Number.isFinite(num(pkNanRows[3]!["parkinson_vol"], "day 4 parkinsonVol ignores day 2 NaN")));
+
+  // 4. executionVsMid: unmatched trades (mid IS NULL) and mid <= 0 must emit slippage_bps === NULL (NOT 0.0!)
+  db.exec(`CREATE TABLE ${DB}.trades_unmatched (sym String, ts DateTime64(3, 'UTC'), side String, px Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.trades_unmatched VALUES
+    ('AAPL', '2026-10-05 14:30:00.100', 'BUY', 100.05),
+    ('AAPL', '2026-10-05 14:30:01.000', 'BUY', 100.15),
+    ('NONE', '2026-10-05 14:30:02.000', 'SELL', 50.00)`);
+  const trUnmatched = tableRef(DB, "trades_unmatched", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    side: t.String,
+    px: t.Float64,
+  }).expect(law.unique("sym", "ts"), { assume: true });
+  const quotesUnique = quotes.expect(law.unique("sym", "ts"), { assume: true });
+  const execUnmatched = db.run(
+    executionVsMid(trUnmatched, quotesUnique, { on: "sym", time: ["ts", "ts"], side: "side" }).sortBy("sym", "ts"),
+  );
+  assert.equal(execUnmatched.length, 3);
+  // AAPL 14:30:00.100 is BEFORE first AAPL quote (14:30:00.500) -> unmatched -> NULL
+  assert.equal(execUnmatched[0]!["mid"], null);
+  assert.equal(execUnmatched[0]!["slippage"], null);
+  assert.equal(execUnmatched[0]!["slippage_bps"], null, "unmatched trade must emit slippage_bps === NULL, not 0");
+  // AAPL 14:30:01.000 matches quote (99.90, 100.10) -> +15 bps
+  closeTo(execUnmatched[1]!["slippage_bps"], 15.0, 1e-9, "matched trade slippage_bps");
+  // NONE has no quotes at all -> unmatched -> NULL
+  assert.equal(execUnmatched[2]!["slippage_bps"], null, "unmatched symbol must emit slippage_bps === NULL, not 0");
+
+  // 5. drawdown: leading NULLs, mid-series NULL/NaN, and non-positive peak must emit drawdown_pct === NULL (NOT 0.0!)
+  db.exec(`CREATE TABLE ${DB}.nav_nulls (sym String, day UInt8, nav Nullable(Float64)) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.nav_nulls VALUES
+    ('A', 1, NULL),
+    ('A', 2, 100.0),
+    ('A', 3, NULL),
+    ('A', 4, nan),
+    ('A', 5, 90.0),
+    ('B', 1, -10.0)`);
+  const navNulls = tableRef(DB, "nav_nulls", { sym: t.String, day: t.UInt8, nav: t.Nullable(t.Float64) })
+    .expect(law.unique("sym", "day"), { assume: true });
+  const ddNullPlan = navNulls.pipe(drawdown({ value: "nav", by: "sym", orderBy: "day" })).sortBy("sym", "day");
+  assert.equal(ddNullPlan.checkCausal().ok, true);
+  const ddNullRows = db.run(ddNullPlan);
+  const aDd = ddNullRows.filter((r) => r.sym === "A");
+  assert.equal(aDd[0]!["peak"], null, "leading NULL peak is NULL");
+  assert.equal(aDd[0]!["drawdown"], null, "leading NULL drawdown is NULL");
+  assert.equal(aDd[0]!["drawdown_pct"], null, "leading NULL drawdown_pct must be NULL, not 0");
+  closeTo(aDd[1]!["drawdown_pct"], 0.0, 1e-12, "valid peak row drawdown_pct = 0");
+  assert.equal(aDd[2]!["drawdown_pct"], null, "mid-series NULL drawdown_pct is NULL");
+  assert.equal(aDd[3]!["drawdown_pct"], null, "NaN nav drawdown_pct is NULL");
+  closeTo(aDd[4]!["peak"], 100.0, 1e-12, "running peak preserved past NULL/NaN");
+  closeTo(aDd[4]!["drawdown_pct"], -0.1, 1e-12, "valid drawdown after NULL/NaN");
+  const bDd = ddNullRows.filter((r) => r.sym === "B");
+  assert.equal(bDd[0]!["drawdown_pct"], null, "non-positive peak drawdown_pct must be NULL, not 0");
+});
+

@@ -155,6 +155,15 @@ export interface ContinuousReturnsOptions<S extends Schema = DynamicSchema> {
   readonly prevContractClose?: FuturesNumKey<S>;
   /** Starting excess-return index level on bar 0 (default `100`). */
   readonly baseLevel?: number;
+  /**
+   * Policy for `NULL` / `NaN` settlement closes within the same contract:
+   * - `"carry"` (default): causally carry forward the last valid close within each contract so missing bars emit
+   *   `return = NULL` (holding `index_level` flat) and the next valid bar or roll bar computes its return against
+   *   the last valid prior close with zero permanent PnL drift.
+   * - `"skip"`: compare strictly against the immediately preceding bar (`shift(1)`), emitting `return = NULL`
+   *   on both the missing bar and the bar following it.
+   */
+  readonly missingClose?: "carry" | "skip";
   /** Output column prefix (default `""`), emitting `<prefix>roll_flag`, `<prefix>return`, and `<prefix>index_level`. */
   readonly prefix?: string;
 }
@@ -653,6 +662,10 @@ export const continuousReturns: <S extends Schema = DynamicSchema>(
     if (typeof baseLevel !== "number" || !Number.isFinite(baseLevel) || baseLevel <= 0) {
       fail("E-TYPE", `futures.continuousReturns({ baseLevel }) must be a positive finite number, got ${String(baseLevel)}.`);
     }
+    const missingClose = opts.missingClose ?? "carry";
+    if (missingClose !== "carry" && missingClose !== "skip") {
+      fail("E-TYPE", `futures.continuousReturns({ missingClose }) must be "carry" or "skip", got ${JSON.stringify(missingClose)}.`);
+    }
     const byList = byListOf(opts.by);
     const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
     const prefix = opts.prefix ?? "";
@@ -660,6 +673,8 @@ export const continuousReturns: <S extends Schema = DynamicSchema>(
     const returnCol = ident(`${prefix}return`);
     const indexCol = ident(`${prefix}index_level`);
 
+    const sCleanClose = "__fut_cr_clean_close";
+    const sCarriedClose = "__fut_cr_carried_close";
     const sPrevClose = "__fut_cr_prev_close";
     const sPrevContract = "__fut_cr_prev_contract";
     const sLogRet = "__fut_cr_log_ret";
@@ -676,16 +691,43 @@ export const continuousReturns: <S extends Schema = DynamicSchema>(
         ...(byList.length > 0 ? { by: byList } : {}),
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
       };
+      const inheritedBy = byList.length > 0 ? byList : (frame.roles().roles.entityKeys ?? []);
+      const carryBy = inheritedBy.includes(contractCol) ? inheritedBy : [...inheritedBy, contractCol];
+      const lastOpts = orderSpec !== undefined ? { orderBy: orderSpec } : undefined;
+      const carryScope = {
+        by: carryBy,
+        ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
+      };
 
-      return frame
+      const withClean = frame
         .untyped()
         .assign((r) => ({
-          [sPrevClose]: r[closeCol]!.cast(t.Float64).shift(1, scope as never),
-          [sPrevContract]: r[contractCol]!.shift(1, scope as never),
+          [sCleanClose]: r[closeCol]!.cast(t.Float64).nanToNull(),
         }))
-        .untyped()
+        .untyped();
+
+      const withPrev =
+        missingClose === "carry"
+          ? withClean
+              .assign((r) => ({
+                [sCarriedClose]: r[sCleanClose]!.cast(t.Float64).last(lastOpts as never).cum(carryScope as never),
+              }))
+              .untyped()
+              .assign((r) => ({
+                [sPrevClose]: r[sCarriedClose]!.cast(t.Float64).shift(1, scope as never),
+                [sPrevContract]: r[contractCol]!.shift(1, scope as never),
+              }))
+              .untyped()
+          : withClean
+              .assign((r) => ({
+                [sPrevClose]: r[sCleanClose]!.cast(t.Float64).shift(1, scope as never),
+                [sPrevContract]: r[contractCol]!.shift(1, scope as never),
+              }))
+              .untyped();
+
+      const withIndex = withPrev
         .assign((r) => {
-          const curClose = r[closeCol]!.cast(t.Float64);
+          const curClose = r[sCleanClose]!.cast(t.Float64);
           const prevClose = r[sPrevClose]!.cast(t.Float64);
           const curContract = r[contractCol]!;
           const prevContract = r[sPrevContract]!;
@@ -696,7 +738,7 @@ export const continuousReturns: <S extends Schema = DynamicSchema>(
           const rollRet =
             prevContractCloseCol !== undefined
               ? (() => {
-                  const outClose = r[prevContractCloseCol]!.cast(t.Float64);
+                  const outClose = r[prevContractCloseCol]!.cast(t.Float64).nanToNull();
                   return when([[hasPrior.and(outClose.notNull()), outClose.div(safePrevClose).sub(1)]], null);
                 })()
               : lit(0, t.Float64);
@@ -738,9 +780,28 @@ export const continuousReturns: <S extends Schema = DynamicSchema>(
             [indexCol]: when([[wiped, lit(0, t.Float64)]], lit(baseLevel, t.Float64).mul(cumLog.exp())),
           };
         })
-        .untyped()
-        .drop(sPrevClose as never, sPrevContract as never, sLogRet as never, sCumLog as never, sWipeout as never)
         .untyped();
+
+      return (
+        missingClose === "carry"
+          ? withIndex.drop(
+              sCleanClose as never,
+              sCarriedClose as never,
+              sPrevClose as never,
+              sPrevContract as never,
+              sLogRet as never,
+              sCumLog as never,
+              sWipeout as never,
+            )
+          : withIndex.drop(
+              sCleanClose as never,
+              sPrevClose as never,
+              sPrevContract as never,
+              sLogRet as never,
+              sCumLog as never,
+              sWipeout as never,
+            )
+      ).untyped();
     }) as FrameFn<S, DynamicSchema>;
   },
 );
@@ -811,8 +872,11 @@ export const panamaAdjust: <S extends Schema = DynamicSchema>(opts: PanamaAdjust
 
     const sPrevContract = "__fut_pa_prev_contract";
     const sRollGap = "__fut_pa_roll_gap";
+    const sMissingRoll = "__fut_pa_missing_roll";
     const sCumGap = "__fut_pa_cum_gap";
     const sTotalGap = "__fut_pa_total_gap";
+    const sCumMissing = "__fut_pa_cum_missing";
+    const sTotalMissing = "__fut_pa_total_missing";
 
     return ((frame: Frame<S>) => {
       requireCol(frame, closeCol, { numeric: true, caller: "futures.panamaAdjust", label: "close" });
@@ -833,26 +897,44 @@ export const panamaAdjust: <S extends Schema = DynamicSchema>(opts: PanamaAdjust
         }))
         .untyped()
         .assign((r) => {
-          const curClose = r[closeCol]!.cast(t.Float64);
-          const outClose = r[prevContractCloseCol]!.cast(t.Float64);
+          const curClose = r[closeCol]!.cast(t.Float64).nanToNull();
+          const outClose = r[prevContractCloseCol]!.cast(t.Float64).nanToNull();
           const curContract = r[contractCol]!;
           const prevContract = r[sPrevContract]!;
           const isRoll = prevContract.notNull().and(curContract.ne(prevContract));
+          const validRoll = isRoll.and(curClose.notNull()).and(outClose.notNull());
+          const missingRoll = isRoll.and(curClose.isNull().or(outClose.isNull()));
           return {
-            [sRollGap]: when([[isRoll.and(curClose.notNull()).and(outClose.notNull()), curClose.sub(outClose)]], lit(0, t.Float64)),
+            [sRollGap]: when([[validRoll, curClose.sub(outClose)]], lit(0, t.Float64)),
+            [sMissingRoll]: when([[missingRoll, lit(1, t.Int64)]], lit(0, t.Int64)),
           };
         })
         .untyped()
         .assign((r) => ({
           [sCumGap]: r[sRollGap]!.cast(t.Float64).sum().cum(scope as never),
           [sTotalGap]: r[sRollGap]!.cast(t.Float64).sum().over(overOpts as never),
+          [sCumMissing]: r[sMissingRoll]!.cast(t.Int64).sum().cum(scope as never),
+          [sTotalMissing]: r[sMissingRoll]!.cast(t.Int64).sum().over(overOpts as never),
         }))
         .untyped()
-        .assign((r) => ({
-          [outCol]: r[closeCol]!.cast(t.Float64).add(r[sTotalGap]!.cast(t.Float64).sub(r[sCumGap]!.cast(t.Float64))),
-        }))
+        .assign((r) => {
+          const curClose = r[closeCol]!.cast(t.Float64).nanToNull();
+          const futureGap = r[sTotalGap]!.cast(t.Float64).sub(r[sCumGap]!.cast(t.Float64));
+          const futureMissing = r[sTotalMissing]!.cast(t.Int64).sub(r[sCumMissing]!.cast(t.Int64));
+          return {
+            [outCol]: when([[curClose.notNull().and(futureMissing.eq(0)), curClose.add(futureGap)]], null),
+          };
+        })
         .untyped()
-        .drop(sPrevContract as never, sRollGap as never, sCumGap as never, sTotalGap as never)
+        .drop(
+          sPrevContract as never,
+          sRollGap as never,
+          sMissingRoll as never,
+          sCumGap as never,
+          sTotalGap as never,
+          sCumMissing as never,
+          sTotalMissing as never,
+        )
         .untyped();
     }) as FrameFn<S, DynamicSchema>;
   },
@@ -1404,7 +1486,7 @@ export const seasonalZScore: <S extends Schema = DynamicSchema>(
       return frame
         .untyped()
         .assign((r) => ({
-          [sLag]: r[valueCol]!.cast(t.Float64).shift(1, scope as never),
+          [sLag]: r[valueCol]!.cast(t.Float64).nanToNull().shift(1, scope as never),
         }))
         .untyped()
         .assign((r) => ({
@@ -1413,7 +1495,7 @@ export const seasonalZScore: <S extends Schema = DynamicSchema>(
         }))
         .untyped()
         .assign((r) => {
-          const val = r[valueCol]!.cast(t.Float64);
+          const val = r[valueCol]!.cast(t.Float64).nanToNull();
           const mean = r[meanCol]!.cast(t.Float64);
           const std = r[stdCol]!.cast(t.Float64);
           const ok = val.notNull().and(mean.notNull()).and(std.notNull()).and(std.gt(0));
@@ -1482,9 +1564,9 @@ export const cotIndex: <S extends Schema = DynamicSchema>(opts: CotIndexOptions<
       return frame
         .untyped()
         .assign((r) => {
-          const long = r[longCol]!.cast(t.Float64);
-          const short = r[shortCol]!.cast(t.Float64);
-          const oi = r[oiCol]!.cast(t.Float64);
+          const long = r[longCol]!.cast(t.Float64).nanToNull();
+          const short = r[shortCol]!.cast(t.Float64).nanToNull();
+          const oi = r[oiCol]!.cast(t.Float64).nanToNull();
           const net = long.sub(short);
           const safeOi = when([[oi.gt(0), oi]], lit(1, t.Float64)) as unknown as FuturesFloatExpr;
           return {
