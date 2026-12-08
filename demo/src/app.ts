@@ -2120,6 +2120,7 @@ class PlaygroundApp {
           <div class="lesson-index-col">
             ${renderPhaseBlock("declarative")}
             ${renderPhaseBlock("publish", true)}
+            ${renderPhaseBlock("packs", true)}
           </div>
         </div>
       </nav>
@@ -3744,6 +3745,17 @@ class PlaygroundApp {
             { label: ".describe({ columns, top: 3 })", insert: '.describe({ columns: [""], top: 3 })', desc: "Bounded column profile (nulls, distinct, min, max, top)" },
             { label: ".expect(law.unique(...))", insert: '.expect(law.unique(""))', desc: "Prove or check uniqueness, non-null, and causal laws" },
             { label: 'help("wavg")', insert: 'help("")', desc: "Print a plain-English explanation and example for any chdf function" },
+          ],
+        },
+        {
+          group: "Domain Packs (qf & otel)",
+          items: [
+            { label: "qf.realizedVol({ price, rows })", insert: '.pipe(qf.realizedVol({ price: "price", orderBy: "date", by: "symbol", rows: 21 }))', desc: "Annualized rolling realized volatility (also qf.parkinsonVol, qf.drawdown, qf.sharpe)" },
+            { label: "qf.bsGreeks({ spot, strike, ... })", insert: 'qf.bsGreeks({ spot: r.spot, strike: r.strike, time: r.ttm, rate: 0.045, vol: r.iv, kind: "call" })', desc: "Closed-form Black-Scholes price & Greeks (delta, gamma, vega, theta, vanna, volga)" },
+            { label: "qf.vrp({ impliedVol, realizedVol })", insert: "qf.vrp({ impliedVol: r.iv, realizedVol: r.rv })", desc: "MoontowerMeta vol risk premium (also qf.impliedDailyMove, qf.volDrag, qf.kellyFraction)" },
+            { label: "otel.redMetrics({ by })", insert: '.pipe(otel.redMetrics({ by: ["ServiceName"] }))', desc: "OpenTelemetry Rate, Errors & Duration (avg/p50/p95/p99 ms) from trace spans" },
+            { label: "otel.serviceDependencies(spans)", insert: "otel.serviceDependencies(spans)", desc: "Self-join parent/child OTel spans into caller -> callee dependency graph" },
+            { label: "otel.sloSummary({ objective, maxLatencyMs })", insert: '.pipe(otel.sloSummary({ by: ["ServiceName"], objective: 0.99, maxLatencyMs: 250 }))', desc: "SLI attainment, burn rate, and remaining error budget (also otel.apdex, otel.traceSummary)" },
           ],
         },
         {

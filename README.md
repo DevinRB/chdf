@@ -179,7 +179,7 @@ CLI commands (`src/cli.ts`, shipped as `chdf`, or run via `npx @chdf/chdf <comma
 
 ## Interactive Playground
 
-Try the [live interactive Playground](https://devinrb.github.io/chdf/) in your browser, or run it locally with Monaco TypeScript autocomplete (backed by `chdf pull` declarations), an 8-step lifecycle walkthrough (**Explore & Research → Declarative → Stamp & Publish**), and live execution against the public [ClickHouse Playground](https://clickhouse.com/docs/get-started/sample-datasets/playground) (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows):
+Try the [live interactive Playground](https://devinrb.github.io/chdf/) in your browser, or run it locally with Monaco TypeScript autocomplete (backed by `chdf pull` declarations), a 10-step walkthrough (**Explore & Research → Declarative → Stamp & Publish → Domain Packs** including live **`@chdf/chdf/packs/qf`** and **`@chdf/chdf/packs/otel`** demos), and live execution against the public [ClickHouse Playground](https://clickhouse.com/docs/get-started/sample-datasets/playground) (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows):
 
 ```bash
 npm run build
@@ -187,7 +187,7 @@ npm --prefix demo ci
 npm run demo
 ```
 
-The Playground also supports an offline snapshot mode with zero external network traffic, **client-side local file import** (drag-and-drop or **Open File…** for `.csv`, `.tsv`, `.json`, `.ndjson`, `.jsonl`, and `.arrow` files straight into `toLocal()`, plus **CSV** / **JSON** result export), a local ClickHouse mode routed through `/ch-proxy`, and a live **Browser DevTools Console REPL** (`⌥⌘J` / `F12`) with `db`, `conn`, `help("wavg")`, `searchDocs(...)`, `fromCsv`/`toCsv`, `chdf.lastTable`, and every DSL builder pre-bound on `window` and `window.chdf`. `demo/dist/` uses relative (`./`) asset paths and requires no backend, so the same static output works with `npx serve demo/dist`, on GitHub Pages ([`.github/workflows/pages.yml`](.github/workflows/pages.yml)), or as a single file via `node demo/build.ts --standalone`. See [`demo/README.md`](demo/README.md) for flags, DevTools Console examples, and Playwright end-to-end checks.
+The Playground also supports an offline snapshot mode with zero external network traffic, **client-side local file import** (drag-and-drop or **Open File…** for `.csv`, `.tsv`, `.json`, `.ndjson`, `.jsonl`, and `.arrow` files straight into `toLocal()`, plus **CSV** / **JSON** result export), a local ClickHouse mode routed through `/ch-proxy`, and a live **Browser DevTools Console REPL** (`⌥⌘J` / `F12`) with `db`, `conn`, `qf`, `otel`, `help("wavg")`, `searchDocs(...)`, `fromCsv`/`toCsv`, `chdf.lastTable`, and every DSL builder pre-bound on `window` and `window.chdf`. `demo/dist/` uses relative (`./`) asset paths and requires no backend, so the same static output works with `npx serve demo/dist`, on GitHub Pages ([`.github/workflows/pages.yml`](.github/workflows/pages.yml)), or as a single file via `node demo/build.ts --standalone`. See [`demo/README.md`](demo/README.md) for flags, DevTools Console examples, and Playwright end-to-end checks.
 
 ## Server compatibility
 

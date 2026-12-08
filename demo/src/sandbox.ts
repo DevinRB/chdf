@@ -92,6 +92,11 @@ import {
   where,
 } from "../../src/index.ts";
 import { fromArrow, fromCsv, fromJson, fromNdjson, fromRows, fromTsv, toCsv, toJson, toNdjson, toTsv } from "../../src/io.ts";
+import { versionOf } from "../../src/catalog.ts";
+import { buildConnection } from "../../src/connect.ts";
+import { otel } from "../../src/packs/otel.ts";
+import { qf } from "../../src/packs/qf.ts";
+import { defaultCapabilities } from "../../src/probe.ts";
 import type { PlanNode } from "../../src/plan.ts";
 import { unwrapDtype } from "../../src/result.ts";
 import { verifyManifest } from "../../src/sealed.ts";
@@ -1239,6 +1244,8 @@ function buildSandboxBindings(
     ["t", t],
     ["ts", ts],
     ["exact", exact],
+    ["qf", qf],
+    ["otel", otel],
     ["toLocal", toLocal],
     ["fromCsv", fromCsv],
     ["fromTsv", fromTsv],
@@ -1400,6 +1407,26 @@ function compileFrameDetails(
   };
 }
 
+const OFFLINE_INLINE_CONN = buildConnection(
+  {
+    snapshotVersion: "0.5",
+    catalogVersion: versionOf([]),
+    serverVersion: "26.11.0.0",
+    pulledAt: "2026-01-01T00:00:00Z",
+    tables: [],
+    dictionaries: [],
+  },
+  defaultCapabilities(),
+  {
+    kind: "mock",
+    probe: async () => ({ capabilities: defaultCapabilities() }),
+    execute: async () => {
+      throw new Error("offline");
+    },
+  },
+  { endpoint: "offline" },
+);
+
 /**
  * Synchronously transpile, evaluate, and compile user playground code against an
  * offline `Catalog` with zero network I/O. Terminal calls like `.values(...)`,
@@ -1425,6 +1452,8 @@ export function evaluateOffline(
       table: (database: string, tableName: string) => offlineCatalog.table(database, tableName),
       frame: (plan: Parameters<Catalog["frame"]>[0]) => attachFrame(offlineCatalog.frame(plan) as unknown as Fr, CAPTURE_EXEC),
       annotate: (overlays: Parameters<Catalog["annotate"]>[0]) => offlineCatalog.annotate(overlays),
+      inline: (rows: Parameters<Connection["inline"]>[0], columns: Parameters<Connection["inline"]>[1]) =>
+        attachFrame(OFFLINE_INLINE_CONN.inline(rows, columns) as unknown as Fr, CAPTURE_EXEC),
       attach: (frame: unknown) => {
         if (!(frame instanceof Fr)) fail("E-TYPE", "attach() takes a Frame.");
         return attachFrame(frame, CAPTURE_EXEC);
@@ -1746,12 +1775,20 @@ export async function executeLiveCode(
     return base as ExecOptions;
   };
 
+  const hasInlineNode = (n: PlanNode): boolean => {
+    if (n.kind === "inline") return true;
+    if ("source" in n && n.source) return hasInlineNode(n.source);
+    if (n.kind === "join" || n.kind === "asofJoin") return hasInlineNode(n.left) || hasInlineNode(n.right);
+    if (n.kind === "union") return n.inputs.some(hasInlineNode);
+    return false;
+  };
+
   const prepareFrame = (frame: Fr): { readonly execFrame: Fr; readonly cacheActive: boolean } => {
     lastFrame = frame;
     const rawCompiled = frame.sql();
     const { boundFrame: boundFr } = applyBoundParams(frame, rawCompiled, options?.boundParams);
     let ready = boundFr;
-    if (options?.useCache && !cacheOf(ready)) {
+    if (options?.useCache && !cacheOf(ready) && !hasInlineNode(ready.node)) {
       ready = ready.cached("5m");
     }
     const cacheActive = cacheOf(ready) !== undefined;
@@ -1808,6 +1845,8 @@ export async function executeLiveCode(
     const proxiedConn = Object.freeze({
       ...liveConn,
       db: proxiedDb,
+      inline: (rows: Parameters<Connection["inline"]>[0], columns: Parameters<Connection["inline"]>[1]) =>
+        attachFrame(liveConn.inline(rows, columns) as unknown as Fr, liveProxyExec),
       attach: (frame: unknown) => {
         if (!(frame instanceof Fr)) fail("E-TYPE", "attach() takes a Frame.");
         return attachFrame(frame, liveProxyExec);
@@ -2215,6 +2254,8 @@ export function createDevToolsRepl(
     rolesOf,
     ts,
     exact,
+    qf,
+    otel,
     toLocal,
     fromCsv,
     fromTsv,
