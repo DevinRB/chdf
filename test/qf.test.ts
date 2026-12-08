@@ -149,7 +149,7 @@ before(() => {
     pxChop *= Math.exp(d % 2 === 1 ? 0.01 : -0.01);
     regimeRows.push(`('CHOP', ${d}, ${pxChop})`);
   }
-  // SPIKE (Moontower Stock B): 19 days of 0.60% log return + 1 jump day of 3.6277% log return
+  // SPIKE (jump-dominated series): 19 days of 0.60% log return + 1 jump day of 3.6277% log return
   let pxSpike = 100.0;
   regimeRows.push(`('SPIKE', 0, ${pxSpike})`);
   for (let d = 1; d <= 20; d++) {
@@ -546,16 +546,16 @@ test("L1, L10 [fixture]: packs/qf expands strictly to pure core IR and round-tri
   assert.equal(planHash(bsLoaded), planHash(bsPlan));
 });
 
-test("§5.6 [fixture]: forwardVol, eventVol, cleanVol, and weightedVega match Moontower term-structure & earnings math", () => {
+test("§5.6 [fixture]: forwardVol, eventVol, cleanVol, and weightedVega match term-structure & event-variance math", () => {
   const frame = scalars
     .filter((r) => r.id.eq(1))
     .assign(() => {
-      // Moontower BTC forward vol: 20d @ 40%, 30d @ 42% -> 10d fwd vol = sqrt((0.42^2*30 - 0.40^2*20)/10) = 45.7383865%
+      // Forward vol: 20d @ 40%, 30d @ 42% -> 10d fwd vol = sqrt((0.42^2*30 - 0.40^2*20)/10) = 45.7383865%
       const fwdBtc = forwardVol({ nearVol: 0.4, nearTime: 20 / 365, farVol: 0.42, farTime: 30 / 365 });
       const fwdZero = forwardVol({ nearVol: 0.5, nearTime: 0.25, farVol: 0.25, farTime: 1.0 });
       const fwdInv = forwardVol({ nearVol: 0.5, nearTime: 20 / 365, farVol: 0.3, farTime: 30 / 365 });
 
-      // Moontower NVDA earnings: 40d @ 36%, base 24%, 1 event day
+      // Earnings event extraction: 40d @ 36%, base 24%, 1 event day
       const ev252 = eventVol({ termVol: 0.36, baseVol: 0.24, termDays: 40, eventDays: 1, annualize: 252 });
       const ev256 = eventVol({ termVol: 0.36, baseVol: 0.24, termDays: 40, eventDays: 1, annualize: 256 });
       const cleanFromStraddle = cleanVol({
@@ -633,7 +633,7 @@ test("§5.6 [fixture]: straddleApprox, impliedDailyMove, normalizedSkew, vrp, op
       const sk = normalizedSkew({ wingVol: 0.26, atmVol: 0.2, spot: 100, strike: 90, time: 0.25 });
       const v = vrp({ impliedVol: 0.25, realizedVol: 0.2 });
 
-      // Moontower daily breakeven: 1% move at 16% IV (dt = 1/256) => variancePnl = 0
+      // Rule-of-16 daily breakeven: 1% move at 16% IV (dt = 1/256) => variancePnl = 0
       const pnlBe = optionPnlDecomp({
         spot: 100,
         dSpot: 1,
@@ -756,7 +756,7 @@ test("§5.6 [fixture]: straddleApprox, impliedDailyMove, normalizedSkew, vrp, op
   assert.equal(qf.kellyFraction, kellyFraction);
 });
 
-test("L11, S1 [fixture]: volRegime, parkinsonVol, and realizedVol(zeroMean) match Moontower TR/VR/VCR & Parkinson math causally", () => {
+test("L11, S1 [fixture]: volRegime, parkinsonVol, and realizedVol(zeroMean) match TR/VR/VCR & Parkinson math causally", () => {
   const rbUnique = regimeBars.expect(law.unique("sym", "day"), { assume: true });
   // 1. volRegime (step = 5, rows = 20)
   const regimeFrame = rbUnique
@@ -768,11 +768,11 @@ test("L11, S1 [fixture]: volRegime, parkinsonVol, and realizedVol(zeroMean) matc
   assert.equal(regimeFrame.checkCausal().violations.length, 0, "volRegime + realizedVol(zeroMean) must have zero causal violations");
   const rRows = db.run(regimeFrame);
   assert.equal(rRows.length, 2);
-  // SPIKE (Moontower Stock B): 19d @ 0.60% + 1d @ 3.6277% => VCR = 0.036277^2 / (19*0.006^2 + 0.036277^2) = 65.8%
+  // SPIKE (jump-dominated series): 19d @ 0.60% + 1d @ 3.6277% => VCR = 0.036277^2 / (19*0.006^2 + 0.036277^2) = 65.8%
   const spikeRow = rRows[0]!;
   assert.equal(spikeRow.sym, "SPIKE");
   const expectedSpikeVcr = (0.036277 * 0.036277) / (19 * 0.006 * 0.006 + 0.036277 * 0.036277);
-  closeTo(spikeRow.vcr, expectedSpikeVcr, 1e-7, "SPIKE Moontower Stock B VCR (~65.8%)");
+  closeTo(spikeRow.vcr, expectedSpikeVcr, 1e-7, "SPIKE jump-dominated VCR (~65.8%)");
   closeTo(spikeRow.rv_daily, num(spikeRow.rv_zm), 1e-8, "volRegime rv_daily matches realizedVol(zeroMean)");
 
   // TREND: constant +1%/day => rv_daily = 0.01*sqrt(252), TR = sqrt(5), VR = 5, VCR = 1/20 = 0.05

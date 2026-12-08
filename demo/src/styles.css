@@ -947,6 +947,16 @@ pre,
   color: var(--ink-muted);
 }
 
+.lesson-ref-item dd a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.lesson-ref-item dd a:hover {
+  color: var(--ink);
+}
+
 .lesson-ref-item.ref-flash {
   animation: chdf-ref-flash 1.2s ease-out;
 }

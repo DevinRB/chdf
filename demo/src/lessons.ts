@@ -26,6 +26,7 @@ export interface LessonQuickAction {
 export interface LessonRef {
   readonly id: string;
   readonly note: string;
+  readonly url?: string;
 }
 
 export interface LessonCheckContext {
@@ -867,14 +868,21 @@ seal({ uk_county_report: countyReport }, { target: "endpoints" })`,
     tableLabel: "stock · 14.9M rows · @chdf/chdf/packs/qf",
     laws: ["S1", "S12", "S17", "L10"],
     summary:
-      "The optional `@chdf/chdf/packs/qf` pack compiles closed-form Black-Scholes Greeks, MoontowerMeta volatility analytics (VRP, implied daily move, vol drag, Kelly sizing), Parkinson range vol, realized vol, drawdowns, and Sharpe ratios straight into one ClickHouse `SELECT`.",
+      "The optional `@chdf/chdf/packs/qf` pack compiles closed-form Black-Scholes Greeks, volatility analytics (VRP, implied daily move, vol drag, Kelly sizing), Parkinson range vol, realized vol, drawdowns, and Sharpe ratios straight into one ClickHouse `SELECT`.",
     prompt:
       "Click **Run Live** to compute 21-day annualized realized volatility, Parkinson high-low volatility, and underwater drawdown on AAPL & MSFT from `default.stock` (14.9M rows), then try **Black-Scholes Greeks & VRP** or **Sharpe Ratio (252d)**.",
     hint:
       "Type `qf.` in the editor to browse all 21 quantitative finance helpers with full TypeScript autocomplete.",
     aside:
       "Every `qf.*` helper builds pure chdf AST expressions and pipelines—zero runtime dependencies, zero post-processing loops, and full causal / total-order verification (`S1`, `S17`).",
-    refs: refsFor(["S1", "S12", "S17", "L10"]),
+    refs: [
+      ...refsFor(["S1", "S12", "S17", "L10"]),
+      {
+        id: "Vol",
+        note: "Volatility surface, VRP, implied daily move, variance drag, and sizing notes:",
+        url: "https://moontowermeta.com/",
+      },
+    ],
     starterCode: `// Step 9 — Quantitative Finance Pack (@chdf/chdf/packs/qf)
 // Computes 21-day annualized realized vol, Parkinson high/low vol, and drawdown
 // over 14.9M stock rows in one ClickHouse SELECT.
@@ -907,7 +915,7 @@ db.default.stock
         id: "qf-bs-greeks-vrp",
         label: "Black-Scholes Greeks & VRP",
         description: "In-SQL Greeks, implied daily move & vol risk premium",
-        code: `// Black-Scholes Greeks + MoontowerMeta daily move, VRP & vol drag in ClickHouse SQL
+        code: `// Black-Scholes Greeks + implied daily move, VRP & vol drag in ClickHouse SQL
 conn.inline(
   [
     { sym: "AAPL", spot: 185, strike: 185, ttm: 30 / 365, iv: 0.28, rv: 0.22 },
