@@ -873,3 +873,62 @@ test("L12 [fixture]: uniqueKeys requires entityKeys, survives dropping eventTime
     /has inferred role uniqueKeys, which cannot be inferred/,
   );
 });
+
+test("L12 [fixture]: §8.1 columnOf unwraps cast() so casting cannot bypass E-ROLE on snapshot, nonAdditive, ratio, or companion columns (#389)", () => {
+  const guarded = tableRef("m", "ledger", {
+    acct: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    ccy: t.String,
+    uom: t.String,
+    bal: t.Decimal(18, 2),
+    spread: t.Float64,
+    px: t.Float64,
+    fee: t.Decimal(18, 2),
+    qty: t.Decimal(18, 2),
+    amt: t.Decimal(18, 2),
+  }).withRoles({
+    entityKeys: ["acct"],
+    eventTime: "ts",
+    measures: [
+      ["bal", { kind: "snapshot", entityKey: ["acct"], currencyColumn: "ccy" }],
+      ["spread", { kind: "nonAdditive", reason: "credit spread" }],
+      ["px", { kind: "ratio", numerator: "fee", denominator: "qty" }],
+      ["amt", { kind: "additive", currencyColumn: "ccy", unitColumn: "uom" }],
+      ["fee", { kind: "additive", currencyColumn: "ccy", unitColumn: "uom" }],
+    ],
+  });
+
+  // Direct cast() inside agg() or window() MUST still throw E-ROLE.
+  for (const [label, run] of [
+    ["snapshot cast Float64 sum", () => guarded.groupBy(["acct", "ccy"]).agg((r) => ({ s: r.bal.cast(t.Float64).sum() }))],
+    ["snapshot cast Nullable(Float64) sum", () => guarded.groupBy(["acct", "ccy"]).agg((r) => ({ s: r.bal.cast(t.Nullable(t.Float64)).sum() }))],
+    ["snapshot cast Decimal sum", () => guarded.groupBy(["acct", "ccy"]).agg((r) => ({ s: r.bal.cast(t.Decimal(38, 2)).sum() }))],
+    ["snapshot cast + nanToNull sum", () => guarded.groupBy(["acct", "ccy"]).agg((r) => ({ s: r.bal.cast(t.Float64).nanToNull().sum() }))],
+    ["snapshot nanToNull + cast sum", () => guarded.groupBy(["acct", "ccy"]).agg((r) => ({ s: r.bal.cast(t.Float64).nanToNull().cast(t.Float32).sum() }))],
+    ["snapshot cast window over", () => guarded.assign((r) => ({ s: r.bal.cast(t.Float64).sum().over({ by: ["acct", "ccy"] }) }))],
+    ["snapshot 2-step assign cast then sum", () => guarded.assign((r) => ({ bal: r.bal.cast(t.Float64) })).groupBy(["acct", "ccy"]).agg((r) => ({ s: r.bal.sum() }))],
+    ["snapshot 2-step select cast then sum", () => guarded.select((r) => ({ acct: r.acct, ccy: r.ccy, bal: r.bal.cast(t.Float64) })).groupBy(["acct", "ccy"]).agg((r) => ({ s: r.bal.sum() }))],
+    ["nonAdditive cast sum", () => guarded.agg((r) => ({ s: r.spread.cast(t.Float64).sum() }))],
+    ["nonAdditive cast mean", () => guarded.agg((r) => ({ m: r.spread.cast(t.Float64).mean() }))],
+    ["nonAdditive cast wavg", () => guarded.agg((r) => ({ w: r.spread.cast(t.Float64).wavg(r.qty.cast(t.Float64)) }))],
+    ["ratio cast sum", () => guarded.agg((r) => ({ s: r.px.cast(t.Float64).sum() }))],
+    ["ratio cast mean", () => guarded.agg((r) => ({ m: r.px.cast(t.Float64).mean() }))],
+    ["ratio cast wrong wavg", () => guarded.agg((r) => ({ w: r.px.cast(t.Float64).wavg(r.fee.cast(t.Float64)) }))],
+    ["currencyColumn cast sum", () => guarded.groupBy("acct").agg((r) => ({ s: r.amt.cast(t.Float64).sum() }))],
+    ["currencyColumn cast String max", () => guarded.groupBy("acct").agg((r) => ({ s: r.amt.cast(t.String).max() }))],
+    ["currencyColumn cast add sum", () => guarded.groupBy("acct").agg((r) => ({ s: r.amt.cast(t.Float64).add(r.fee.cast(t.Float64)).sum() }))],
+    ["currencyColumn add cast sum", () => guarded.groupBy("acct").agg((r) => ({ s: r.amt.add(r.fee).cast(t.Float64).sum() }))],
+    ["currencyColumn 2-step assign cast sum", () => guarded.assign((r) => ({ amt: r.amt.cast(t.Float64) })).groupBy("acct").agg((r) => ({ s: r.amt.sum() }))],
+    ["currencyColumn window cast sum", () => guarded.assign((r) => ({ w: r.amt.cast(t.Float64).sum().over({ by: "acct" }) }))],
+    ["snapshot date-truncated groupBy does not satisfy eventTime", () => guarded.groupBy((r) => ({ d: r.ts.cast(t.Date), ccy: r.ccy })).agg((r) => ({ s: r.bal.sum() }))],
+  ] as const) {
+    assert.equal(refusal(run)?.code, "E-ROLE", label);
+  }
+
+  // Valid casts still succeed when governance rules are respected:
+  assert.doesNotThrow(() => guarded.agg((r) => ({ w: r.px.cast(t.Float64).wavg(r.qty.cast(t.Float64)) })));
+  assert.doesNotThrow(() => guarded.groupBy(["ts", "ccy"]).agg((r) => ({ s: r.bal.cast(t.Float64).sum() })));
+  const groupedAmt = guarded.groupBy(["ccy", "uom"]).agg((r) => ({ total: r.amt.cast(t.Float64).sum() }));
+  assert.deepEqual(groupedAmt.roles().roles.measures, [["total", { kind: "additive", currencyColumn: "ccy", unitColumn: "uom" }]]);
+});
+

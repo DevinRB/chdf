@@ -828,3 +828,114 @@ test("L1, L10, L11 [fixture]: every futures pack plan round-trips through canoni
   assert.equal(codeOf(() => seasonalZScore({ value: "v", seasonKey: "m", years: 1 })), "E-TYPE");
   assert.equal(codeOf(() => cotIndex({ long: "l", short: "s", openInterest: "oi", rows: 1 })), "E-TYPE");
 });
+
+test("§5.2, §5.4, §5.5 [fixture]: futures pack enforces E-NAME on missing columns and E-TYPE on non-numeric columns offline (#389)", () => {
+  const isErr = (code: string, match?: RegExp) => (err: unknown): boolean =>
+    err instanceof ChdfError && err.code === code && (match ? match.test(`${err.message} ${err.suggestion}`) : true);
+
+  const bars = tableRef(DB, "active_bars", {
+    root: t.String,
+    date: t.Date,
+    contract: t.String,
+    close: t.Float64,
+    prev_contract_close: t.Nullable(t.Float64),
+  });
+  const baskets = tableRef(DB, "treasury_baskets", {
+    contract: t.String,
+    date: t.Date,
+    bond_id: t.String,
+    clean_price: t.Float64,
+    futures_price: t.Float64,
+    cf: t.Float64,
+    ai0: t.Float64,
+    ai1: t.Float64,
+    coupon: t.Float64,
+    days: t.Int32,
+    repo: t.Float64,
+    bond_dv01: t.Float64,
+  });
+  const storage = tableRef(DB, "seasonal_storage", {
+    symbol: t.String,
+    date: t.Date,
+    month: t.UInt8,
+    inventory: t.Float64,
+  });
+  const cot = tableRef(DB, "cot_reports", {
+    market: t.String,
+    date: t.Date,
+    long_pos: t.Float64,
+    short_pos: t.Float64,
+    open_interest: t.Float64,
+  });
+
+  // Missing columns -> E-NAME with closest-match suggestion
+  assert.throws(
+    () => bars.pipe(continuousReturns({ close: "clsoe" as never, contract: "contract", by: "root", orderBy: "date" })),
+    isErr("E-NAME", /Did you mean "close"\?/),
+  );
+  assert.throws(
+    () => bars.pipe(panamaAdjust({ close: "clsoe" as never, contract: "contract", prevContractClose: "prev_contract_close", by: "root", orderBy: "date" })),
+    isErr("E-NAME", /Did you mean "close"\?/),
+  );
+  assert.throws(
+    () =>
+      baskets.pipe(
+        cheapestToDeliver({
+          contract: "contract",
+          bondId: "bond_id",
+          cleanPrice: "clean_prise" as never,
+          futuresPrice: "futures_price",
+          conversionFactor: "cf",
+          daysToDelivery: "days",
+          repoRate: "repo",
+        }),
+      ),
+    isErr("E-NAME", /Did you mean "clean_price"\?/),
+  );
+  assert.throws(
+    () => storage.pipe(seasonalZScore({ value: "inventroy" as never, seasonKey: "month", by: "symbol", orderBy: "date" })),
+    isErr("E-NAME", /Did you mean "inventory"\?/),
+  );
+  assert.throws(
+    () => cot.pipe(cotIndex({ long: "long_pss" as never, short: "short_pos", openInterest: "open_interest", by: "market", orderBy: "date" })),
+    isErr("E-NAME", /Did you mean "long_pos"\?/),
+  );
+
+  // Non-numeric columns (String/Date) -> E-TYPE offline
+  assert.throws(
+    () => bars.pipe(continuousReturns({ close: "contract" as never, contract: "contract", by: "root", orderBy: "date" })),
+    isErr("E-TYPE", /numeric column.*String/),
+  );
+  assert.throws(
+    () => bars.pipe(panamaAdjust({ close: "close", contract: "contract", prevContractClose: "contract" as never, by: "root", orderBy: "date" })),
+    isErr("E-TYPE", /numeric column.*String/),
+  );
+  assert.throws(
+    () =>
+      baskets.pipe(
+        cheapestToDeliver({
+          contract: "contract",
+          bondId: "bond_id",
+          cleanPrice: "bond_id" as never,
+          futuresPrice: "futures_price",
+          conversionFactor: "cf",
+          daysToDelivery: "days",
+          repoRate: "repo",
+        }),
+      ),
+    isErr("E-TYPE", /numeric column.*String/),
+  );
+  assert.throws(
+    () => storage.pipe(seasonalZScore({ value: "symbol" as never, seasonKey: "month", by: "symbol", orderBy: "date" })),
+    isErr("E-TYPE", /numeric column.*String/),
+  );
+  assert.throws(
+    () => cot.pipe(cotIndex({ long: "market" as never, short: "short_pos", openInterest: "open_interest", by: "market", orderBy: "date" })),
+    isErr("E-TYPE", /numeric column.*String/),
+  );
+  assert.throws(
+    () => bars.assign((r) => ({ c: crackSpread({ preset: "1:1", crude: r.contract as never, product: 2.5 }) })),
+    isErr("E-TYPE", /numeric expression.*String/),
+  );
+});
+

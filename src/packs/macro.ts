@@ -46,6 +46,7 @@ import { fail } from "../errors.ts";
 import { ascSpec, count as countImpl, literal, when as whenImpl } from "../expr.ts";
 import { takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
+import { checkNumericExpr, requireCol } from "./_cols.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const count = countImpl as unknown as typeof C.count;
@@ -359,6 +360,7 @@ function asFloatExpr(v: MacroNumInput, label: string): MacroFloatExpr {
   if (!v || typeof v !== "object") fail("E-TYPE", `${label} must be a numeric expression or finite number.`);
   const anyEx = v as unknown as { cast(type: unknown): MacroFloatExpr };
   if (typeof anyEx.cast !== "function") fail("E-TYPE", `${label} must be a numeric expression or finite number.`);
+  checkNumericExpr(v, label);
   return anyEx.cast(t.Float64);
 }
 
@@ -420,6 +422,18 @@ export const vintageAsOf: (base: AnyFrame, macroSeries: AnyFrame, opts?: Vintage
         : opts.periodDate === null
           ? "unique"
           : ident(opts.periodDate ?? "period_date");
+
+    requireCol(base, asOfCol, { caller: "macro.vintageAsOf", label: "asOf" });
+    requireCol(macroSeries, publishedAtCol, { caller: "macro.vintageAsOf", label: "publishedAt" });
+    for (const c of byList) {
+      requireCol(base, c, { caller: "macro.vintageAsOf", label: "by" });
+      requireCol(macroSeries, c, { caller: "macro.vintageAsOf", label: "by" });
+    }
+    if (tieBreak !== "unique") {
+      const tbList = Array.isArray(tieBreak) ? tieBreak : [tieBreak];
+      const tbLabel = opts.tieBreak !== undefined ? "tieBreak" : "periodDate";
+      for (const c of tbList) requireCol(macroSeries, c, { caller: "macro.vintageAsOf", label: tbLabel });
+    }
 
     let leftFrame = (base as Frame<DynamicSchema>).untyped();
     const leftRoles = leftFrame.roles();
@@ -628,6 +642,10 @@ export const macroSurprise: <
     const sStd = "__macro_ms_std";
 
     return ((frame: Frame<S>) => {
+      requireCol(frame, actualCol, { numeric: true, caller: "macro.macroSurprise", label: "actual" });
+      if (expectedCol !== undefined) requireCol(frame, expectedCol, { numeric: true, caller: "macro.macroSurprise", label: "expected" });
+      for (const c of byList) requireCol(frame, c, { caller: "macro.macroSurprise", label: "by" });
+      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "macro.macroSurprise", label: "on" });
       const u = frame.untyped();
       const baseScope = {
         ...(byList.length > 0 ? { by: byList } : {}),
@@ -760,6 +778,9 @@ export const regimeAttribution: <S extends Schema = DynamicSchema>(opts: RegimeA
     const sStd = "__macro_ra_std";
 
     return ((frame: Frame<S>) => {
+      requireCol(frame, regimeCol, { caller: "macro.regimeAttribution", label: "regime" });
+      requireCol(frame, retCol, { numeric: true, caller: "macro.regimeAttribution", label: "returns" });
+      for (const c of byList) requireCol(frame, c, { caller: "macro.regimeAttribution", label: "by" });
       let u = frame.untyped();
       if (dropNull) {
         u = u.filter((r) => r[regimeCol]!.notNull().and(r[retCol]!.notNull())).untyped();
@@ -908,17 +929,24 @@ export const maturityWall: <S extends Schema = DynamicSchema>(opts: MaturityWall
     const sTotal = "__macro_mw_total";
 
     return ((frame: Frame<S>) => {
+      requireCol(frame, bucketCol, { caller: "macro.maturityWall", label: "bucket" });
+      requireCol(frame, principalCol, { numeric: true, caller: "macro.maturityWall", label: "principal" });
+      requireCol(frame, couponCol, { numeric: true, caller: "macro.maturityWall", label: "coupon" });
+      for (const c of byList) requireCol(frame, c, { caller: "macro.maturityWall", label: "by" });
+      if (refiCol !== undefined) requireCol(frame, refiCol, { numeric: true, caller: "macro.maturityWall", label: "refiRate" });
+
       const u = frame.untyped();
       const groupKeys = [...byList, bucketCol];
       const bucketed = u
         .groupBy(groupKeys as never)
         .agg((r) => {
-          const p = r[principalCol]!.cast(t.Float64);
+          const p = r[principalCol]!;
+          const pf = p.cast(t.Float64);
           const c = r[couponCol]!.cast(t.Float64);
           return {
             maturing_principal: p.sum(),
-            [sPcSum]: p.mul(c).sum(),
-            ...(refiCol !== undefined ? { [sRefiPc]: p.mul(r[refiCol]!.cast(t.Float64)).sum() } : {}),
+            [sPcSum]: pf.mul(c).sum(),
+            ...(refiCol !== undefined ? { [sRefiPc]: pf.mul(r[refiCol]!.cast(t.Float64)).sum() } : {}),
           };
         })
         .untyped();

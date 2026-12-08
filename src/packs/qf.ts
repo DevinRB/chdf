@@ -47,6 +47,7 @@ import { Ex, ascSpec, isDeferred, literal, typeSpec, when as whenImpl } from "..
 import { loadExpr } from "../load.ts";
 import { takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
+import { checkNumericExpr, isDecimalCol, requireCol, requireColOrConst } from "./_cols.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const lit = literal as unknown as typeof C.lit;
@@ -706,6 +707,7 @@ function asFloatExpr(v: QfNumInput, label: string): QfFloatExpr {
   if (!v || typeof v !== "object") fail("E-TYPE", `${label} must be a numeric expression or finite number.`);
   const anyEx = v as unknown as { cast(type: unknown): QfFloatExpr };
   if (typeof anyEx.cast !== "function") fail("E-TYPE", `${label} must be a numeric expression or finite number.`);
+  checkNumericExpr(v, label);
   return anyEx.cast(t.Float64);
 }
 
@@ -1265,6 +1267,13 @@ export const impliedVol: <S extends Schema = DynamicSchema>(opts: ImpliedVolOpti
     const sStep = "__qf_iv_step";
 
     return ((frame: Frame<S>) => {
+      requireColOrConst(frame, opts.price, { numeric: true, caller: "qf.impliedVol", label: "price" });
+      requireColOrConst(frame, opts.spot, { numeric: true, caller: "qf.impliedVol", label: "spot" });
+      requireColOrConst(frame, opts.strike, { numeric: true, caller: "qf.impliedVol", label: "strike" });
+      requireColOrConst(frame, opts.rate, { numeric: true, caller: "qf.impliedVol", label: "rate" });
+      requireColOrConst(frame, opts.time, { numeric: true, caller: "qf.impliedVol", label: "time" });
+      if (opts.dividend !== undefined) requireColOrConst(frame, opts.dividend, { numeric: true, caller: "qf.impliedVol", label: "dividend" });
+      if (kindSpec !== "call" && kindSpec !== "put") requireCol(frame, kindSpec, { caller: "qf.impliedVol", label: "kind" });
       let cur: Frame<DynamicSchema> = frame.untyped();
 
       // Precompute loop-invariant Black-Scholes terms once per row.
@@ -1409,6 +1418,29 @@ export const executionVsMid: (trades: AnyFrame, quotes: AnyFrame, opts?: Executi
     const sideCol = opts.side ? ident(opts.side) : undefined;
     const tieBreak = opts.tieBreak ?? "unique";
 
+    const onList = Array.isArray(on) ? on.map(ident) : [ident(on as string)];
+    const [leftTime, rightTime] = typeof time === "string" ? [ident(time), ident(time)] : [ident(time[0]), ident(time[1])];
+    for (const c of onList) {
+      requireCol(trades, c, { caller: "qf.executionVsMid", label: "on" });
+      requireCol(quotes, c, { caller: "qf.executionVsMid", label: "on" });
+    }
+    requireCol(trades, leftTime, { caller: "qf.executionVsMid", label: "time" });
+    requireCol(quotes, rightTime, { caller: "qf.executionVsMid", label: "time" });
+    const pxMeta = requireCol(trades, priceCol, { numeric: true, caller: "qf.executionVsMid", label: "price" });
+    if (sideCol) requireCol(trades, sideCol, { caller: "qf.executionVsMid", label: "side" });
+    const bidMeta = requireCol(quotes, bidCol, { numeric: true, caller: "qf.executionVsMid", label: "bid" });
+    const askMeta = requireCol(quotes, askCol, { numeric: true, caller: "qf.executionVsMid", label: "ask" });
+    if (tieBreak !== "unique") {
+      const tbList = Array.isArray(tieBreak) ? tieBreak : [tieBreak];
+      for (const c of tbList) requireCol(quotes, c, { caller: "qf.executionVsMid", label: "tieBreak" });
+    }
+
+    const priceInputs = [pxMeta, bidMeta, askMeta];
+    const useDecimal =
+      priceInputs.some(isDecimalCol) &&
+      priceInputs.every((c) => c !== undefined && (c.rt.kind === "decimal" || c.rt.kind === "int")) &&
+      Math.max(...priceInputs.map((c) => c?.rt.scale ?? 0)) <= 36;
+
     const joined = (trades as Frame<DynamicSchema>)
       .untyped()
       .asofJoin((quotes as Frame<DynamicSchema>).untyped(), {
@@ -1424,6 +1456,26 @@ export const executionVsMid: (trades: AnyFrame, quotes: AnyFrame, opts?: Executi
 
     return joined
       .assign((r) => {
+        if (useDecimal) {
+          const bid = r[bidCol]!;
+          const ask = r[askCol]!;
+          const px = r[priceCol]!;
+          const mid = bid.add(ask).mul(lit("0.5", t.Decimal(2, 1)));
+          const spread = ask.sub(bid);
+          const rawSlip = px.sub(mid);
+          const slippage = sideCol
+            ? when([[r[sideCol]!.cast(t.String).str.lower().eq("sell"), rawSlip.neg()]], rawSlip)
+            : rawSlip;
+          const midF = mid.cast(t.Float64);
+          const slipF = slippage.cast(t.Float64);
+          const slippageBps = when([[midF.gt(0), slipF.div(midF).mul(10_000)]], lit(0, t.Float64));
+          return {
+            mid,
+            spread,
+            slippage,
+            slippage_bps: slippageBps,
+          };
+        }
         const bid = r[bidCol]!.cast(t.Float64);
         const ask = r[askCol]!.cast(t.Float64);
         const px = r[priceCol]!.cast(t.Float64);
@@ -1465,6 +1517,10 @@ export const drawdown: <S extends Schema, K extends NumericKey<S>, Prefix extend
     const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
 
     return ((frame: Frame<S>) => {
+      const valMeta = requireCol(frame, valCol, { numeric: true, caller: "qf.drawdown", label: "value" });
+      if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.drawdown", label: "by" });
+      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.drawdown", label: "on" });
+      const keepDecimal = isDecimalCol(valMeta);
       const u = frame.untyped();
       const cumOpts = {
         ...(byList ? { by: byList } : {}),
@@ -1472,10 +1528,22 @@ export const drawdown: <S extends Schema, K extends NumericKey<S>, Prefix extend
       };
       return u
         .assign((r) => ({
-          [peakName]: r[valCol]!.cast(t.Float64).max().cum(cumOpts),
+          [peakName]: (keepDecimal ? r[valCol]! : r[valCol]!.cast(t.Float64)).max().cum(cumOpts),
         }))
         .untyped()
         .assign((r) => {
+          if (keepDecimal) {
+            const v = r[valCol]!;
+            const pk = r[peakName]!;
+            const dd = v.sub(pk);
+            const pkF = pk.cast(t.Float64);
+            const ddF = dd.cast(t.Float64);
+            const ddPct = when([[pkF.gt(0), ddF.div(pkF)]], lit(0, t.Float64));
+            return {
+              [ddName]: dd,
+              [ddPctName]: ddPct,
+            };
+          }
           const v = r[valCol]!.cast(t.Float64);
           const pk = r[peakName]!.cast(t.Float64);
           const dd = v.sub(pk);
@@ -1523,6 +1591,9 @@ export const realizedVol: <S extends Schema, K extends NumericKey<S>, As extends
     const scratchMeanSq = "__qf_mean_ret_sq";
 
     return ((frame: Frame<S>) => {
+      requireCol(frame, priceCol, { numeric: true, caller: "qf.realizedVol", label: "price" });
+      if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.realizedVol", label: "by" });
+      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.realizedVol", label: "on" });
       const u = frame.untyped();
       const shiftOpts = {
         ...(byList ? { by: byList } : {}),
@@ -1932,6 +2003,9 @@ export const volRegime: <S extends Schema, K extends NumericKey<S>>(
     const sSum1 = "__qf_vr_sum1";
 
     return ((frame: Frame<S>) => {
+      requireCol(frame, priceCol, { numeric: true, caller: "qf.volRegime", label: "price" });
+      if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.volRegime", label: "by" });
+      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.volRegime", label: "on" });
       const u = frame.untyped();
       const shiftOpts = {
         ...(byList ? { by: byList } : {}),
@@ -2051,6 +2125,10 @@ export const parkinsonVol: <
     const sMean = "__qf_pk_mean";
 
     return ((frame: Frame<S>) => {
+      requireCol(frame, highCol, { numeric: true, caller: "qf.parkinsonVol", label: "high" });
+      requireCol(frame, lowCol, { numeric: true, caller: "qf.parkinsonVol", label: "low" });
+      if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.parkinsonVol", label: "by" });
+      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.parkinsonVol", label: "on" });
       const u = frame.untyped();
       const rollOpts =
         opts.window !== undefined
@@ -2315,7 +2393,7 @@ export const bondYtm: <S extends Schema = DynamicSchema>(opts: BondYtmOptions) =
             return when([[T.gt(0).and(avgPx.gt(0)), approx]], c) as unknown as QfFloatExpr;
           };
 
-    return solveRoot<S>({
+    const solver = solveRoot<S>({
       as: asName,
       f: (r, y) => bondPrice(bondOpts(r as unknown as Readonly<Record<string, unknown>>, y)),
       df: (r, y) => bondParts(bondOpts(r as unknown as Readonly<Record<string, unknown>>, y)).dPdy,
@@ -2326,6 +2404,14 @@ export const bondYtm: <S extends Schema = DynamicSchema>(opts: BondYtmOptions) =
       iterations,
       tolerance,
     });
+    return ((frame: Frame<S>) => {
+      requireColOrConst(frame, opts.price, { numeric: true, caller: "qf.bondYtm", label: "price" });
+      requireColOrConst(frame, opts.couponRate, { numeric: true, caller: "qf.bondYtm", label: "couponRate" });
+      requireColOrConst(frame, opts.maturity, { numeric: true, caller: "qf.bondYtm", label: "maturity" });
+      if (opts.face !== undefined) requireColOrConst(frame, opts.face, { numeric: true, caller: "qf.bondYtm", label: "face" });
+      if (opts.frequency !== undefined) requireColOrConst(frame, opts.frequency, { numeric: true, caller: "qf.bondYtm", label: "frequency" });
+      return solver(frame);
+    }) as FrameFn<S, DynamicSchema>;
   },
 );
 
@@ -2499,7 +2585,7 @@ export const zSpread: <S extends Schema = DynamicSchema>(opts: ZSpreadOptions) =
         return acc!;
       };
 
-      return solveRoot<S>({
+      const solver = solveRoot<S>({
         as: asName,
         f: (r, z) => evalSchedule(r as unknown as Readonly<Record<string, unknown>>, z, false),
         df: (r, z) => evalSchedule(r as unknown as Readonly<Record<string, unknown>>, z, true),
@@ -2510,6 +2596,16 @@ export const zSpread: <S extends Schema = DynamicSchema>(opts: ZSpreadOptions) =
         iterations,
         tolerance,
       });
+      return ((frame: Frame<S>) => {
+        requireColOrConst(frame, opts.price, { numeric: true, caller: "qf.zSpread", label: "price" });
+        for (let i = 0; i < flows.length; i++) {
+          const cf = flows[i]!;
+          requireColOrConst(frame, cf.time, { numeric: true, caller: "qf.zSpread", label: `cashFlows[${i}].time` });
+          requireColOrConst(frame, cf.cashFlow, { numeric: true, caller: "qf.zSpread", label: `cashFlows[${i}].cashFlow` });
+          requireColOrConst(frame, cf.zeroRate, { numeric: true, caller: "qf.zSpread", label: `cashFlows[${i}].zeroRate` });
+        }
+        return solver(frame);
+      }) as FrameFn<S, DynamicSchema>;
     }
 
     const bondOptsObj = opts as ZSpreadBondOptions;
@@ -2536,7 +2632,7 @@ export const zSpread: <S extends Schema = DynamicSchema>(opts: ZSpreadOptions) =
             return when([[T.gt(0).and(avgPx.gt(0)), ytmApprox.sub(z0)]], lit(0.01, t.Float64)) as unknown as QfFloatExpr;
           };
 
-    return solveRoot<S>({
+    const solver = solveRoot<S>({
       as: asName,
       f: (r, z) => bondPrice(makeBondOpts(r as unknown as Readonly<Record<string, unknown>>, z)),
       df: (r, z) => bondParts(makeBondOpts(r as unknown as Readonly<Record<string, unknown>>, z)).dPdy,
@@ -2547,6 +2643,15 @@ export const zSpread: <S extends Schema = DynamicSchema>(opts: ZSpreadOptions) =
       iterations,
       tolerance,
     });
+    return ((frame: Frame<S>) => {
+      requireColOrConst(frame, bondOptsObj.price, { numeric: true, caller: "qf.zSpread", label: "price" });
+      requireColOrConst(frame, bondOptsObj.couponRate, { numeric: true, caller: "qf.zSpread", label: "couponRate" });
+      requireColOrConst(frame, bondOptsObj.maturity, { numeric: true, caller: "qf.zSpread", label: "maturity" });
+      requireColOrConst(frame, bondOptsObj.zeroRate, { numeric: true, caller: "qf.zSpread", label: "zeroRate" });
+      if (bondOptsObj.face !== undefined) requireColOrConst(frame, bondOptsObj.face, { numeric: true, caller: "qf.zSpread", label: "face" });
+      if (bondOptsObj.frequency !== undefined) requireColOrConst(frame, bondOptsObj.frequency, { numeric: true, caller: "qf.zSpread", label: "frequency" });
+      return solver(frame);
+    }) as FrameFn<S, DynamicSchema>;
   },
 );
 
@@ -2643,6 +2748,10 @@ export const volTargetWeights: <S extends Schema = DynamicSchema, K extends Nume
     const sSumBudgetSq = "__qf_vt_sum_bsq";
 
     return ((frame: Frame<S>) => {
+      requireCol(frame, priceCol, { numeric: true, caller: "qf.volTargetWeights", label: "price" });
+      for (const c of byList) requireCol(frame, c, { caller: "qf.volTargetWeights", label: "by" });
+      requireCol(frame, timeCol, { caller: "qf.volTargetWeights", label: opts.on !== undefined ? "on" : "orderBy" });
+      if (budgetCol !== undefined) requireCol(frame, budgetCol, { numeric: true, caller: "qf.volTargetWeights", label: "budget" });
       let u: Frame<DynamicSchema> = frame.untyped();
       const curRoles = u.roles();
       const existingEt = curRoles.roles.eventTime;
@@ -2789,6 +2898,10 @@ export const rollingBeta: <
     const sSumN = "__qf_rb_sn";
 
     return ((frame: Frame<S>) => {
+      requireCol(frame, assetCol, { numeric: true, caller: "qf.rollingBeta", label: "assetReturn" });
+      requireCol(frame, factorCol, { numeric: true, caller: "qf.rollingBeta", label: "factorReturn" });
+      if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.rollingBeta", label: "by" });
+      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.rollingBeta", label: "on" });
       const u = frame.untyped();
       const rollOpts =
         opts.window !== undefined
