@@ -80,7 +80,7 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
     assert.equal(pkgJson.version, PKG_VERSION);
     assert.equal(Object.keys(pkgJson.dependencies ?? {}).length, 0, "zero runtime dependencies");
     assert.deepEqual(pkgJson.sideEffects, ["./dist/arrow.js", "./src/arrow.ts"]);
-    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./chdb", "./guide", "./io", "./packs/macro", "./packs/otel", "./packs/qf", "./seal", "./sealed", "./sources", "./ts-plugin"]);
+    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./chdb", "./guide", "./io", "./packs/futures", "./packs/macro", "./packs/otel", "./packs/qf", "./seal", "./sealed", "./sources", "./ts-plugin"]);
 
     // 3a. Consumer ESM check importing ONLY "@chdf/chdf" (zero separate "@chdf/chdf/arrow" import): verifies toArrow() works via auto-registered arrowCodec.
     writeFileSync(join(consumer, "package.json"), JSON.stringify({ name: "consumer", type: "module" }));
@@ -216,6 +216,28 @@ import {
   realExchangeRate,
   fxCarry,
 } from "@chdf/chdf/packs/macro";
+import {
+  futures,
+  rollYield,
+  convenienceYield,
+  calendarSpread,
+  curveButterfly as futuresCurveButterfly,
+  continuousReturns,
+  futuresReturnDecomp,
+  panamaAdjust,
+  crackSpread,
+  soybeanCrush,
+  oilshare,
+  cattleCrush,
+  sparkSpread,
+  darkSpread,
+  sofrFutures,
+  treasuryBasis,
+  cheapestToDeliver,
+  physicalBasis,
+  seasonalZScore,
+  cotIndex,
+} from "@chdf/chdf/packs/futures";
 
 const trades = tableRef("market", "trades", {
   sym: t.String,
@@ -338,6 +360,70 @@ const sched = tableRef("macro", "sched", {
 assert.ok(sched.pipe(maturityWall({ bucket: "yr", principal: "principal", coupon: "coupon", by: "issuer", refiRate: 0.06 })).sql().sql.includes("rate_reset_shock"));
 assert.ok(balanceSheetRoles({ entityKeys: ["country"], stocks: ["debt"], flows: ["gdp"] }).measures?.length === 2);
 assert.equal(macro.vintageAsOf, vintageAsOf);
+
+// @chdf/chdf/packs/futures smoke check
+const futBars = tableRef("fut", "bars", {
+  root: t.String,
+  date: t.Date,
+  month: t.UInt8,
+  contract: t.String,
+  close: t.Float64,
+  prev_close: t.Nullable(t.Float64),
+  long_pos: t.Float64,
+  short_pos: t.Float64,
+  oi: t.Float64,
+}).expect(law.unique("root", "date"), { assume: true });
+const futCont = futBars.pipe(continuousReturns({ close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", orderBy: "date" }));
+assert.equal(futCont.checkCausal().ok, true);
+assert.ok(futCont.sql().sql.includes("index_level"));
+assert.ok(futBars.pipe(panamaAdjust({ close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", orderBy: "date" })).sql().sql.includes("panama_close"));
+assert.ok(futBars.pipe(cotIndex({ long: "long_pos", short: "short_pos", openInterest: "oi", by: "root", orderBy: "date", rows: 4 })).sql().sql.includes("cot_index"));
+assert.ok(
+  futBars
+    .expect(law.unique("root", "month", "date"), { assume: true })
+    .pipe(seasonalZScore({ value: "close", seasonKey: "month", by: "root", orderBy: "date", years: 3 }))
+    .sql()
+    .sql.includes("seasonal_z"),
+);
+const futBaskets = tableRef("fut", "baskets", {
+  contract: t.String,
+  date: t.Date,
+  bond_id: t.String,
+  clean: t.Float64,
+  fut_px: t.Float64,
+  cf: t.Float64,
+  days: t.Int32,
+  repo: t.Float64,
+  dv01: t.Float64,
+});
+assert.ok(
+  futBaskets
+    .pipe(cheapestToDeliver({ contract: "contract", date: "date", bondId: "bond_id", cleanPrice: "clean", futuresPrice: "fut_px", conversionFactor: "cf", daysToDelivery: "days", repoRate: "repo", bondDv01: "dv01" }))
+    .sql()
+    .sql.includes("futures_dv01"),
+);
+assert.ok(
+  futBars
+    .assign((r) => ({
+      ry: rollYield({ frontPrice: r.close, backPrice: 78, dt: 0.25 }).annualizedRollYield,
+      cy: convenienceYield({ spot: 80, future: r.close, rate: 0.04, time: 0.25 }),
+      cs: calendarSpread({ nearPrice: r.close, farPrice: 78, relative: true }),
+      bf: futuresCurveButterfly({ front: r.close, belly: 79, back: 78 }),
+      rd: futuresReturnDecomp({ spotReturn: 0.05, rollReturn: 0.02 }).totalReturn,
+      ck: crackSpread({ preset: "3:2:1", crude: r.close, gasoline: 2.5, distillate: 2.6 }),
+      sb: soybeanCrush({ beans: 12, meal: 350, oil: 48 }),
+      os: oilshare({ meal: 350, oil: 48 }),
+      cc: cattleCrush({ liveCattle: 190, feederCattle: 250, corn: 4.5 }),
+      sp: sparkSpread({ power: 65, gas: 3.5 }),
+      dk: darkSpread({ power: 65, coal: 4, carbon: 70, emissionFactor: 0.9 }),
+      sf: sofrFutures({ price: 95.25, rateVol: 0.012, t1: 1, t2: 1.25 }).impliedForwardRate,
+      tb: treasuryBasis({ cleanPrice: 99, futuresPrice: 110, conversionFactor: 0.89, daysToDelivery: 60, repoRate: 0.045 }).impliedRepoRate,
+      pb: physicalBasis({ spot: 80, future: r.close }),
+    }))
+    .sql()
+    .sql.includes("SELECT "),
+);
+assert.equal(futures.rollYield, rollYield);
 
 // chdf/arrow standalone framing exports
 const emptyWalk = walkArrowStream(new Uint8Array(0));
@@ -613,6 +699,33 @@ import {
   type RealExchangeRateResult,
   type FxCarryResult,
 } from "@chdf/chdf/packs/macro";
+import {
+  futures,
+  rollYield,
+  convenienceYield,
+  calendarSpread,
+  curveButterfly as futuresCurveButterfly,
+  continuousReturns,
+  futuresReturnDecomp,
+  panamaAdjust,
+  crackSpread,
+  soybeanCrush,
+  oilshare,
+  cattleCrush,
+  sparkSpread,
+  darkSpread,
+  sofrFutures,
+  treasuryBasis,
+  cheapestToDeliver,
+  physicalBasis,
+  seasonalZScore,
+  cotIndex,
+  type FuturesFloatExpr,
+  type RollYieldResult,
+  type FuturesReturnDecompResult,
+  type SofrFuturesResult,
+  type TreasuryBasisResult,
+} from "@chdf/chdf/packs/futures";
 
 const trades = tableRef("market", "trades", {
   sym: t.String,
@@ -795,7 +908,73 @@ const macroCheck = [
     .pipe(regimeAttribution({ regime: "q", returns: "ret", by: "country" })),
   macroSched.pipe(maturityWall({ bucket: "yr", principal: "principal", coupon: "coupon", by: "issuer", refiRate: 0.06 })),
 ];
-void [ChdfError, compiled, bars, g, m, arrowCodec, useLocal, end, at, framingErr, createArrowBatchDecoder, qf, qfCheck, qfPiped, otel, otelCheck, macro, macroCheck];
+const futBars = tableRef("fut", "bars", {
+  root: t.String,
+  date: t.Date,
+  month: t.UInt8,
+  contract: t.String,
+  close: t.Float64,
+  prev_close: t.Nullable(t.Float64),
+  long_pos: t.Float64,
+  short_pos: t.Float64,
+  oi: t.Float64,
+});
+const futBaskets = tableRef("fut", "baskets", {
+  contract: t.String,
+  date: t.Date,
+  bond_id: t.String,
+  clean: t.Float64,
+  fut_px: t.Float64,
+  cf: t.Float64,
+  days: t.Int32,
+  repo: t.Float64,
+  dv01: t.Float64,
+});
+const futuresCheck = [
+  futBars.pipe(continuousReturns({ close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", orderBy: "date" })),
+  futBars.pipe(panamaAdjust({ close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", orderBy: "date" })),
+  futBars.pipe(seasonalZScore({ value: "close", seasonKey: "month", by: "root", orderBy: "date", years: 5 })),
+  futBars.pipe(cotIndex({ long: "long_pos", short: "short_pos", openInterest: "oi", by: "root", orderBy: "date", rows: 156 })),
+  futBaskets.pipe(
+    cheapestToDeliver({
+      contract: "contract",
+      date: "date",
+      bondId: "bond_id",
+      cleanPrice: "clean",
+      futuresPrice: "fut_px",
+      conversionFactor: "cf",
+      daysToDelivery: "days",
+      repoRate: "repo",
+      bondDv01: "dv01",
+    }),
+  ),
+  futBars.assign((r) => {
+    const ry: RollYieldResult = rollYield({ frontPrice: r.close, backPrice: 78, dt: 0.25 });
+    const rd: FuturesReturnDecompResult = futuresReturnDecomp({ spotReturn: 0.05, rollReturn: 0.02, collateralReturn: 0.04 });
+    const sf: SofrFuturesResult = sofrFutures({ price: 95.25, contract: "SR3", rateVol: 0.012, t1: 1, t2: 1.25 });
+    const tb: TreasuryBasisResult = treasuryBasis({ cleanPrice: 99, futuresPrice: 110, conversionFactor: 0.89, daysToDelivery: 60, repoRate: 0.045, bondDv01: 0.06 });
+    const cy: FuturesFloatExpr = convenienceYield({ spot: 80, future: r.close, rate: 0.04, storageCost: 0.01, time: 0.25 });
+    return {
+      ry: ry.annualizedRollYield,
+      reg: ry.regime,
+      cy,
+      cs: calendarSpread({ nearPrice: r.close, farPrice: 78, relative: true }),
+      bf: futuresCurveButterfly({ front: r.close, belly: 79, back: 78 }),
+      tot: rd.totalReturn,
+      ck: crackSpread({ preset: "3:2:1", crude: r.close, gasoline: 2.5, distillate: 2.6 }),
+      ckCustom: crackSpread({ crude: r.close, gasoline: 2.5, distillate: 2.6, crudeRatio: 3, gasRatio: 2, distRatio: 1 }),
+      sb: soybeanCrush({ beans: 12, meal: 350, oil: 48 }),
+      os: oilshare({ meal: 350, oil: 48 }),
+      cc: cattleCrush({ liveCattle: 190, feederCattle: 250, corn: 4.5 }),
+      sp: sparkSpread({ power: 65, gas: 3.5 }),
+      dk: darkSpread({ power: 65, coal: 4, carbon: 70, emissionFactor: 0.9 }),
+      fwd: sf.impliedForwardRate,
+      irr: tb.impliedRepoRate,
+      pb: physicalBasis({ spot: 80, future: r.close, relative: true }),
+    };
+  }),
+];
+void [ChdfError, compiled, bars, g, m, arrowCodec, useLocal, end, at, framingErr, createArrowBatchDecoder, qf, qfCheck, qfPiped, otel, otelCheck, macro, macroCheck, futures, futuresCheck];
 `,
     );
     writeFileSync(

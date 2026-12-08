@@ -1192,6 +1192,311 @@ export declare const macro: MacroNamespace;
 `,
   );
 
+  // 7c. `chdf/packs/futures`
+  writeFileSync(
+    resolve(DIST, "packs/futures.d.ts"),
+    `import type {
+  DynamicSchema,
+  Expr,
+  FrameFn,
+  NumericKey,
+  OrderSpec,
+  Schema,
+  TAny,
+  TDecimal,
+  TFloat,
+  TInt,
+  TStr,
+  TemporalKey,
+} from "../contracts.js";
+
+export type FuturesIntExpr =
+  | Expr<TInt<8, true>, boolean>
+  | Expr<TInt<8, false>, boolean>
+  | Expr<TInt<16, true>, boolean>
+  | Expr<TInt<16, false>, boolean>
+  | Expr<TInt<32, true>, boolean>
+  | Expr<TInt<32, false>, boolean>
+  | Expr<TInt<64, true>, boolean>
+  | Expr<TInt<64, false>, boolean>
+  | Expr<TInt<128, true>, boolean>
+  | Expr<TInt<128, false>, boolean>
+  | Expr<TInt<256, true>, boolean>
+  | Expr<TInt<256, false>, boolean>
+  | Expr<TInt, boolean>;
+export type FuturesNumExpr = Expr<TFloat, boolean> | FuturesIntExpr | Expr<TDecimal, boolean> | Expr<TAny, boolean>;
+export type FuturesNumInput = FuturesNumExpr | number;
+export type FuturesFloatExpr = Expr<TFloat, boolean>;
+export type FuturesColKey<S extends Schema> = string extends keyof S ? string : keyof S & string;
+export type FuturesNumKey<S extends Schema> = string extends keyof S ? string : NumericKey<S>;
+export type FuturesTimeKey<S extends Schema> = string extends keyof S ? string : TemporalKey<S>;
+
+export interface RollYieldOptions {
+  readonly frontPrice: FuturesNumInput;
+  readonly backPrice: FuturesNumInput;
+  readonly dt: FuturesNumInput;
+  readonly method?: "log" | "simple";
+}
+
+export interface RollYieldResult {
+  readonly annualizedRollYield: FuturesFloatExpr;
+  readonly calendarSpread: FuturesFloatExpr;
+  readonly regime: Expr<TStr, true>;
+}
+
+export interface ConvenienceYieldOptions {
+  readonly spot: FuturesNumInput;
+  readonly future: FuturesNumInput;
+  readonly rate: FuturesNumInput;
+  readonly storageCost?: FuturesNumInput;
+  readonly time: FuturesNumInput;
+}
+
+export interface CalendarSpreadOptions {
+  readonly nearPrice: FuturesNumInput;
+  readonly farPrice: FuturesNumInput;
+  readonly relative?: boolean;
+}
+
+export interface CurveButterflyOptions {
+  readonly front: FuturesNumInput;
+  readonly belly: FuturesNumInput;
+  readonly back: FuturesNumInput;
+  readonly frontWeight?: FuturesNumInput;
+  readonly bellyWeight?: FuturesNumInput;
+  readonly backWeight?: FuturesNumInput;
+}
+
+export interface ContinuousReturnsOptions<S extends Schema = DynamicSchema> {
+  readonly close: FuturesNumKey<S>;
+  readonly contract: FuturesColKey<S>;
+  readonly orderBy?: OrderSpec;
+  readonly on?: FuturesTimeKey<S>;
+  readonly by?: FuturesColKey<S> | readonly FuturesColKey<S>[];
+  readonly prevContractClose?: FuturesNumKey<S>;
+  readonly baseLevel?: number;
+  readonly prefix?: string;
+}
+
+export interface FuturesReturnDecompOptions {
+  readonly spotReturn: FuturesNumInput;
+  readonly rollReturn: FuturesNumInput;
+  readonly collateralReturn?: FuturesNumInput;
+  readonly compounding?: "additive" | "multiplicative";
+}
+
+export interface FuturesReturnDecompResult {
+  readonly spotReturn: FuturesFloatExpr;
+  readonly rollReturn: FuturesFloatExpr;
+  readonly collateralReturn: FuturesFloatExpr;
+  readonly excessReturn: FuturesFloatExpr;
+  readonly totalReturn: FuturesFloatExpr;
+}
+
+export interface PanamaAdjustOptions<S extends Schema = DynamicSchema> {
+  readonly close: FuturesNumKey<S>;
+  readonly contract: FuturesColKey<S>;
+  readonly prevContractClose: FuturesNumKey<S>;
+  readonly orderBy?: OrderSpec;
+  readonly on?: FuturesTimeKey<S>;
+  readonly by?: FuturesColKey<S> | readonly FuturesColKey<S>[];
+  readonly as?: string;
+}
+
+export interface CrackSpreadPresetOptions {
+  readonly preset: "3:2:1" | "5:3:2" | "1:1";
+  readonly crude: FuturesNumInput;
+  readonly gasoline?: FuturesNumInput;
+  readonly distillate?: FuturesNumInput;
+  readonly product?: FuturesNumInput;
+  readonly gallonsPerBarrel?: FuturesNumInput;
+}
+
+export interface CrackSpreadCustomOptions {
+  readonly preset?: undefined;
+  readonly crude: FuturesNumInput;
+  readonly gasoline: FuturesNumInput;
+  readonly distillate: FuturesNumInput;
+  readonly crudeRatio: FuturesNumInput;
+  readonly gasRatio: FuturesNumInput;
+  readonly distRatio: FuturesNumInput;
+  readonly gallonsPerBarrel?: FuturesNumInput;
+}
+
+export type CrackSpreadOptions = CrackSpreadPresetOptions | CrackSpreadCustomOptions;
+
+export interface SoybeanCrushOptions {
+  readonly beans: FuturesNumInput;
+  readonly meal: FuturesNumInput;
+  readonly oil: FuturesNumInput;
+  readonly oilUnits?: "cents_per_lb" | "dollars_per_lb";
+  readonly mealYieldLb?: FuturesNumInput;
+  readonly oilYieldLb?: FuturesNumInput;
+}
+
+export interface OilshareOptions {
+  readonly meal: FuturesNumInput;
+  readonly oil: FuturesNumInput;
+  readonly oilUnits?: "cents_per_lb" | "dollars_per_lb";
+  readonly mealYieldLb?: FuturesNumInput;
+  readonly oilYieldLb?: FuturesNumInput;
+}
+
+export interface CattleCrushOptions {
+  readonly liveCattle: FuturesNumInput;
+  readonly feederCattle: FuturesNumInput;
+  readonly corn: FuturesNumInput;
+  readonly liveWeightLb?: FuturesNumInput;
+  readonly feederWeightLb?: FuturesNumInput;
+  readonly cornBushels?: FuturesNumInput;
+  readonly cattleUnits?: "dollars_per_cwt" | "cents_per_lb";
+}
+
+export interface SparkSpreadOptions {
+  readonly power: FuturesNumInput;
+  readonly gas: FuturesNumInput;
+  readonly heatRate?: FuturesNumInput;
+}
+
+export interface DarkSpreadOptions {
+  readonly power: FuturesNumInput;
+  readonly coal: FuturesNumInput;
+  readonly heatRate?: FuturesNumInput;
+  readonly carbon?: FuturesNumInput;
+  readonly emissionFactor?: FuturesNumInput;
+}
+
+export interface SofrFuturesOptions {
+  readonly price: FuturesNumInput;
+  readonly contract?: "SR3" | "SR1";
+  readonly rateVol?: FuturesNumInput;
+  readonly t1?: FuturesNumInput;
+  readonly t2?: FuturesNumInput;
+}
+
+export interface SofrFuturesResult {
+  readonly impliedRate: FuturesFloatExpr;
+  readonly dv01: FuturesFloatExpr;
+  readonly convexityAdjustment: FuturesFloatExpr;
+  readonly impliedForwardRate: FuturesFloatExpr;
+}
+
+export interface TreasuryBasisOptions {
+  readonly cleanPrice: FuturesNumInput;
+  readonly futuresPrice: FuturesNumInput;
+  readonly conversionFactor: FuturesNumInput;
+  readonly accruedSettle?: FuturesNumInput;
+  readonly accruedDelivery?: FuturesNumInput;
+  readonly interimCoupon?: FuturesNumInput;
+  readonly daysToDelivery: FuturesNumInput;
+  readonly repoRate: FuturesNumInput;
+  readonly bondDv01?: FuturesNumInput;
+  readonly dayCountBasis?: FuturesNumInput;
+}
+
+export interface TreasuryBasisResult {
+  readonly invoicePrice: FuturesFloatExpr;
+  readonly dirtyPrice: FuturesFloatExpr;
+  readonly grossBasis: FuturesFloatExpr;
+  readonly impliedRepoRate: FuturesFloatExpr;
+  readonly carry: FuturesFloatExpr;
+  readonly netBasis: FuturesFloatExpr;
+  readonly futuresDv01?: FuturesFloatExpr;
+}
+
+export interface CheapestToDeliverOptions<S extends Schema = DynamicSchema> {
+  readonly contract: FuturesColKey<S>;
+  readonly date?: FuturesColKey<S>;
+  readonly bondId: FuturesColKey<S>;
+  readonly cleanPrice: FuturesNumKey<S>;
+  readonly futuresPrice: FuturesNumKey<S>;
+  readonly conversionFactor: FuturesNumKey<S>;
+  readonly accruedSettle?: FuturesNumKey<S>;
+  readonly accruedDelivery?: FuturesNumKey<S>;
+  readonly interimCoupon?: FuturesNumKey<S>;
+  readonly daysToDelivery: FuturesNumKey<S>;
+  readonly repoRate: FuturesNumKey<S>;
+  readonly bondDv01?: FuturesNumKey<S>;
+  readonly dayCountBasis?: number;
+  readonly criterion?: "max_irr" | "min_net_basis";
+}
+
+export interface PhysicalBasisOptions {
+  readonly spot: FuturesNumInput;
+  readonly future: FuturesNumInput;
+  readonly relative?: boolean;
+}
+
+export interface SeasonalZScoreOptions<S extends Schema = DynamicSchema> {
+  readonly value: FuturesNumKey<S>;
+  readonly seasonKey: FuturesColKey<S>;
+  readonly orderBy?: OrderSpec;
+  readonly on?: FuturesTimeKey<S>;
+  readonly by?: FuturesColKey<S> | readonly FuturesColKey<S>[];
+  readonly years?: number;
+  readonly minPeriods?: number;
+  readonly ddof?: 0 | 1;
+  readonly prefix?: string;
+}
+
+export interface CotIndexOptions<S extends Schema = DynamicSchema> {
+  readonly long: FuturesNumKey<S>;
+  readonly short: FuturesNumKey<S>;
+  readonly openInterest: FuturesNumKey<S>;
+  readonly orderBy?: OrderSpec;
+  readonly on?: FuturesTimeKey<S>;
+  readonly by?: FuturesColKey<S> | readonly FuturesColKey<S>[];
+  readonly rows?: number;
+  readonly minPeriods?: number;
+  readonly prefix?: string;
+}
+
+export declare function rollYield(opts: RollYieldOptions): RollYieldResult;
+export declare function convenienceYield(opts: ConvenienceYieldOptions): FuturesFloatExpr;
+export declare function calendarSpread(opts: CalendarSpreadOptions): FuturesFloatExpr;
+export declare function curveButterfly(opts: CurveButterflyOptions): FuturesFloatExpr;
+export declare function continuousReturns<S extends Schema = DynamicSchema>(opts: ContinuousReturnsOptions<S>): FrameFn<S, DynamicSchema>;
+export declare function futuresReturnDecomp(opts: FuturesReturnDecompOptions): FuturesReturnDecompResult;
+export declare function panamaAdjust<S extends Schema = DynamicSchema>(opts: PanamaAdjustOptions<S>): FrameFn<S, DynamicSchema>;
+export declare function crackSpread(opts: CrackSpreadOptions): FuturesFloatExpr;
+export declare function soybeanCrush(opts: SoybeanCrushOptions): FuturesFloatExpr;
+export declare function oilshare(opts: OilshareOptions): FuturesFloatExpr;
+export declare function cattleCrush(opts: CattleCrushOptions): FuturesFloatExpr;
+export declare function sparkSpread(opts: SparkSpreadOptions): FuturesFloatExpr;
+export declare function darkSpread(opts: DarkSpreadOptions): FuturesFloatExpr;
+export declare function sofrFutures(opts: SofrFuturesOptions): SofrFuturesResult;
+export declare function treasuryBasis(opts: TreasuryBasisOptions): TreasuryBasisResult;
+export declare function cheapestToDeliver<S extends Schema = DynamicSchema>(opts: CheapestToDeliverOptions<S>): FrameFn<S, DynamicSchema>;
+export declare function physicalBasis(opts: PhysicalBasisOptions): FuturesFloatExpr;
+export declare function seasonalZScore<S extends Schema = DynamicSchema>(opts: SeasonalZScoreOptions<S>): FrameFn<S, DynamicSchema>;
+export declare function cotIndex<S extends Schema = DynamicSchema>(opts: CotIndexOptions<S>): FrameFn<S, DynamicSchema>;
+
+export interface FuturesNamespace {
+  readonly rollYield: typeof rollYield;
+  readonly convenienceYield: typeof convenienceYield;
+  readonly calendarSpread: typeof calendarSpread;
+  readonly curveButterfly: typeof curveButterfly;
+  readonly continuousReturns: typeof continuousReturns;
+  readonly futuresReturnDecomp: typeof futuresReturnDecomp;
+  readonly panamaAdjust: typeof panamaAdjust;
+  readonly crackSpread: typeof crackSpread;
+  readonly soybeanCrush: typeof soybeanCrush;
+  readonly oilshare: typeof oilshare;
+  readonly cattleCrush: typeof cattleCrush;
+  readonly sparkSpread: typeof sparkSpread;
+  readonly darkSpread: typeof darkSpread;
+  readonly sofrFutures: typeof sofrFutures;
+  readonly treasuryBasis: typeof treasuryBasis;
+  readonly cheapestToDeliver: typeof cheapestToDeliver;
+  readonly physicalBasis: typeof physicalBasis;
+  readonly seasonalZScore: typeof seasonalZScore;
+  readonly cotIndex: typeof cotIndex;
+}
+
+export declare const futures: FuturesNamespace;
+`,
+  );
+
   // 8. `chdf/ts-plugin`
   writeFileSync(
     resolve(DIST, "ts-plugin.d.ts"),
@@ -1544,6 +1849,7 @@ export async function buildDist(): Promise<{
       "packs/qf": resolve(ROOT, "src/packs/qf.ts"),
       "packs/otel": resolve(ROOT, "src/packs/otel.ts"),
       "packs/macro": resolve(ROOT, "src/packs/macro.ts"),
+      "packs/futures": resolve(ROOT, "src/packs/futures.ts"),
       chdb: resolve(ROOT, "src/chdb.ts"),
       sources: resolve(ROOT, "src/sources.ts"),
       io: resolve(ROOT, "src/io.ts"),

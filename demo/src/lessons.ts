@@ -1268,6 +1268,163 @@ export const RECIPES: readonly Recipe[] = [
 })`,
   },
   {
+    id: "qf-bond-ytm-credit",
+    title: "Fixed-Income YTM & Credit Risk",
+    table: "inline.bonds",
+    badge: "qf fixed-income",
+    description: "In-SQL bond metrics, linear-AST Newton-Raphson YTM solver, credit triangle, and Merton structural PD.",
+    code: `// Fixed-income pricing, duration/DV01, Newton-Raphson YTM, and Merton credit PD in SQL
+conn.inline(
+  [
+    { bond: "UST-5Y",  coupon: 0.0425, maturity: 5,  yield: 0.044, spread: 0.0015, asset_val: 240, debt: 100, asset_vol: 0.18 },
+    { bond: "IG-10Y",  coupon: 0.0525, maturity: 10, yield: 0.056, spread: 0.0125, asset_val: 165, debt: 100, asset_vol: 0.24 },
+    { bond: "HY-7Y",   coupon: 0.0750, maturity: 7,  yield: 0.088, spread: 0.0420, asset_val: 125, debt: 100, asset_vol: 0.34 },
+  ],
+  {
+    bond: t.String,
+    coupon: t.Float64,
+    maturity: t.Float64,
+    yield: t.Float64,
+    spread: t.Float64,
+    asset_val: t.Float64,
+    debt: t.Float64,
+    asset_vol: t.Float64,
+  },
+)
+  .assign((r) => {
+    const bm = qf.bondMetrics({ couponRate: r.coupon, yield: r.yield, maturity: r.maturity });
+    const ct = qf.creditTriangle({ spread: r.spread, recovery: 0.4, horizon: 5 });
+    const mc = qf.mertonCredit({ assetValue: r.asset_val, debt: r.debt, rate: 0.042, assetVol: r.asset_vol, time: 3 });
+    return {
+      clean_px: bm.price.round(2),
+      mod_dur: bm.modifiedDuration.round(2),
+      dv01: bm.dv01.round(4),
+      hazard_pct: ct.hazardRate.mul(100).round(2),
+      merton_pd_pct: mc.riskNeutralPd.mul(100).round(2),
+    };
+  })
+  .pipe(qf.bondYtm({ price: "clean_px", couponRate: "coupon", maturity: "maturity", as: "solved_ytm", iterations: 6 }))
+  .select("bond", "clean_px", "mod_dur", "dv01", "solved_ytm", "solved_ytm_converged", "hazard_pct", "merton_pd_pct")`,
+  },
+  {
+    id: "macro-debt-regimes",
+    title: "Macro Debt Cycles, Regimes & FedWatch",
+    table: "inline.macro",
+    badge: "macro pack",
+    description: "Sovereign r - g debt snowball, amortizing BIS DSR, growth x inflation quadrant, and Fed Funds implied move.",
+    code: `// Sovereign debt dynamics, BIS Debt Service Ratio, macro quadrant & CME FedWatch implied move
+conn.inline(
+  [
+    { country: "US", debt_to_gdp: 1.22, rate: 0.044, growth: 0.052, pb: -0.032, g_sig:  0.6, inf_sig:  0.3, ff_px: 95.72 },
+    { country: "DE", debt_to_gdp: 0.64, rate: 0.025, growth: 0.028, pb:  0.004, g_sig: -0.2, inf_sig: -0.1, ff_px: 97.60 },
+    { country: "UK", debt_to_gdp: 1.01, rate: 0.046, growth: 0.038, pb: -0.015, g_sig: -0.3, inf_sig:  0.5, ff_px: 95.55 },
+    { country: "JP", debt_to_gdp: 2.50, rate: 0.011, growth: 0.026, pb: -0.020, g_sig:  0.4, inf_sig: -0.2, ff_px: 98.95 },
+  ],
+  {
+    country: t.String,
+    debt_to_gdp: t.Float64,
+    rate: t.Float64,
+    growth: t.Float64,
+    pb: t.Float64,
+    g_sig: t.Float64,
+    inf_sig: t.Float64,
+    ff_px: t.Float64,
+  },
+)
+  .assign((r) => {
+    const dd = macro.debtDynamics({ debtToGdp: r.debt_to_gdp, nominalRate: r.rate, nominalGrowth: r.growth, primaryBalance: r.pb });
+    const dsr = macro.debtServiceRatio({ debtToIncome: r.debt_to_gdp, rate: r.rate, maturityPeriods: 15 });
+    const ff = macro.fedFundsImpliedMove({ futuresPrice: r.ff_px, preMeetingRate: r.rate, meetingDay: 15, daysInMonth: 30 });
+    return {
+      quadrant: macro.macroQuadrant({ growth: r.g_sig, inflation: r.inf_sig }),
+      snowball_pct: dd.snowball.mul(100).round(2),
+      d_debt_pct: dd.projectedDebtChange.mul(100).round(2),
+      dsr_pct: dsr.mul(100).round(2),
+      move_bps: ff.expectedMoveBps.round(1),
+      cut_prob: ff.impliedCutProb.round(2),
+    };
+  })
+  .select("country", "quadrant", "snowball_pct", "d_debt_pct", "dsr_pct", "move_bps", "cut_prob")`,
+  },
+  {
+    id: "futures-commodity-spreads",
+    title: "Futures Roll Yield, 3:2:1 Crack & Soy Crush",
+    table: "inline.commodities",
+    badge: "futures pack",
+    description: "Curve roll yield & contango/backwardation regime, CME 3:2:1 refinery crack, soybean board crush, and oilshare.",
+    code: `// Futures roll yield, curve regime, CME 3:2:1 crack spread, soybean crush & nonlinear oilshare
+conn.inline(
+  [
+    { scenario: "Tight Summer", cl_m1: 82.0, cl_m2: 80.2, rbob: 2.65, ho: 2.55, beans: 11.80, meal: 345.0, oil: 50.0 },
+    { scenario: "Balanced",     cl_m1: 75.0, cl_m2: 75.0, rbob: 2.35, ho: 2.45, beans: 12.00, meal: 350.0, oil: 48.0 },
+    { scenario: "Oversupplied", cl_m1: 68.0, cl_m2: 70.5, rbob: 2.05, ho: 2.25, beans: 10.90, meal: 315.0, oil: 44.0 },
+  ],
+  {
+    scenario: t.String,
+    cl_m1: t.Float64,
+    cl_m2: t.Float64,
+    rbob: t.Float64,
+    ho: t.Float64,
+    beans: t.Float64,
+    meal: t.Float64,
+    oil: t.Float64,
+  },
+)
+  .assign((r) => {
+    const ry = futures.rollYield({ frontPrice: r.cl_m1, backPrice: r.cl_m2, dt: 1 / 12 });
+    return {
+      regime: ry.regime,
+      ann_roll_pct: ry.annualizedRollYield.mul(100).round(2),
+      crack_321: futures.crackSpread({ preset: "3:2:1", crude: r.cl_m1, gasoline: r.rbob, distillate: r.ho }).round(2),
+      soy_crush: futures.soybeanCrush({ beans: r.beans, meal: r.meal, oil: r.oil }).round(3),
+      oilshare_pct: futures.oilshare({ meal: r.meal, oil: r.oil }).mul(100).round(2),
+    };
+  })
+  .select("scenario", "regime", "ann_roll_pct", "crack_321", "soy_crush", "oilshare_pct")`,
+  },
+  {
+    id: "futures-treasury-ctd",
+    title: "CME Treasury Futures CTD Basket",
+    table: "inline.treasury_basket",
+    badge: "futures.ctd",
+    description: "Compute gross/net basis, carry, implied repo rate, and futures DV01 to select the Cheapest-to-Deliver bond.",
+    code: `// CME 10Y Treasury futures (TYH6) Cheapest-to-Deliver (CTD) selection across a 3-bond basket
+conn.inline(
+  [
+    { contract: "TYH6", bond_id: "912828-A", clean_price:  98.50, futures_price: 110.0, cf: 0.8850, ai0: 0.50, ai1: 1.25, days: 60, repo: 0.045, bond_dv01: 0.0620 },
+    { contract: "TYH6", bond_id: "912828-B", clean_price: 101.20, futures_price: 110.0, cf: 0.9160, ai0: 0.40, ai1: 1.30, days: 60, repo: 0.045, bond_dv01: 0.0710 },
+    { contract: "TYH6", bond_id: "912828-C", clean_price:  96.80, futures_price: 110.0, cf: 0.8700, ai0: 0.30, ai1: 1.00, days: 60, repo: 0.045, bond_dv01: 0.0580 },
+  ],
+  {
+    contract: t.String,
+    bond_id: t.String,
+    clean_price: t.Float64,
+    futures_price: t.Float64,
+    cf: t.Float64,
+    ai0: t.Float64,
+    ai1: t.Float64,
+    days: t.Int32,
+    repo: t.Float64,
+    bond_dv01: t.Float64,
+  },
+)
+  .pipe(
+    futures.cheapestToDeliver({
+      contract: "contract",
+      bondId: "bond_id",
+      cleanPrice: "clean_price",
+      futuresPrice: "futures_price",
+      conversionFactor: "cf",
+      accruedSettle: "ai0",
+      accruedDelivery: "ai1",
+      daysToDelivery: "days",
+      repoRate: "repo",
+      bondDv01: "bond_dv01",
+    }),
+  )
+  .select("contract", "bond_id", "gross_basis", "implied_repo_rate", "carry", "net_basis", "futures_dv01")`,
+  },
+  {
     id: "otel-red-metrics",
     title: "OTel RED Metrics by Service",
     table: "otel.otel_traces",
