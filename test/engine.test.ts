@@ -5042,6 +5042,47 @@ test("L6/overflow [fixture]: PROBE_SQL reads outer-context max_result_rows and m
   }
 });
 
+test("S1, S3, S4 [fixture]: anyOrNull() lowering for orderless first()/last() over unique partitions handles values, NULLs, NaN, where(), windows, and empty inputs (#380)", () => {
+  db.exec("CREATE TABLE market.uniq_part (k String, m1 Float64, m2 Nullable(Float64)) ENGINE = Memory");
+  db.exec("INSERT INTO market.uniq_part VALUES ('a', 10.0, 1.5), ('b', 20.0, NULL), ('c', 30.0, nan)");
+
+  const tbl = tableRef("market", "uniq_part", {
+    k: t.String,
+    m1: t.Float64,
+    m2: t.Nullable(t.Float64),
+  }).expect(law.unique("k"), { assume: true });
+
+  const grouped = tbl
+    .groupBy("k")
+    .agg((r) => ({
+      m1: r.m1.sum(),
+      m2Last: r.m2.last(),
+      m2First: r.m2.first(),
+      m2Cond: r.m2.last().where(r.m1.gt(15)),
+    }))
+    .sortBy("k");
+
+  assert.match(grouped.sql().sql, /\banyOrNull\(/);
+  assert.deepEqual(db.run(grouped), [
+    { k: "a", m1: "10", m2Last: "1.5", m2First: "1.5", m2Cond: null },
+    { k: "b", m1: "20", m2Last: null, m2First: null, m2Cond: null },
+    { k: "c", m1: "30", m2Last: "nan", m2First: "nan", m2Cond: "nan" },
+  ]);
+
+  const empty = tbl.filter((r) => r.k.eq("missing")).groupBy("k").agg((r) => ({ m2: r.m2.last() }));
+  assert.deepEqual(db.run(empty), []);
+
+  const windowed = tbl
+    .select((r) => ({ k: r.k, m2: r.m2.last().over({ by: "k" }) }))
+    .sortBy("k");
+  assert.match(windowed.sql().sql, /\banyOrNull\(_chdf_0\.`m2`\) OVER \(PARTITION BY _chdf_0\.`k`\)/);
+  assert.deepEqual(db.run(windowed), [
+    { k: "a", m2: "1.5" },
+    { k: "b", m2: null },
+    { k: "c", m2: "nan" },
+  ]);
+});
+
 
 
 

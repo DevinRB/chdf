@@ -2705,6 +2705,10 @@ class Printer {
       case "first": case "last": {
         // The value of the first or the last row in the order that has one (S1, S3): argMin or argMax over a tuple that sorts as the
         // order does. A row whose argument is NULL is skipped, NaN is a value, and no row gives NULL (S4) (decision 0058).
+        // When orderBy is empty (allowed only when partition + pinned columns cover a unique key set, <= 1 row per group), anyOrNull suffices.
+        if (!node.options.orderBy?.length) {
+          return { sql: [CALL, "anyOrNull(", arg, ")", OVER], rt: nullable(input.rt), ...(input.uint8Bool ? { uint8Bool: true as const } : {}) };
+        }
         const { tuple, reversed } = this.#ordering(node, at, stage);
         const least = (node.kernel === "first") !== reversed;
         return { sql: [CALL, least ? "argMinOrNull(" : "argMaxOrNull(", arg, ", ", tuple, ")", OVER], rt: nullable(input.rt), ...(input.uint8Bool ? { uint8Bool: true as const } : {}) };

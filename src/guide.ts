@@ -372,6 +372,17 @@ export const lookupDoc: typeof C.lookupDoc = (name, extra) => {
   return Object.freeze(ci);
 };
 
+const SEARCH_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
+  additivity: ["additive", "nonadditive"],
+  "non-additive": ["nonadditive"],
+  nonadditive: ["non-additive"],
+  uniqueness: ["unique"],
+  causality: ["causal"],
+  nullability: ["nullable", "notnull"],
+  aggregation: ["agg", "aggregate"],
+  aggregations: ["agg", "aggregate"],
+};
+
 /** Case-insensitive search across function names, categories, summaries, and signatures. */
 export const searchDocs: typeof C.searchDocs = (query, extra) => {
   const tokens = query
@@ -384,7 +395,11 @@ export const searchDocs: typeof C.searchDocs = (query, extra) => {
   return Object.freeze(
     catalog.filter((entry) => {
       const hay = `${entry.name} ${entry.category} ${entry.summary} ${entry.signature} ${entry.example ?? ""}`.toLowerCase();
-      return tokens.every((tok) => hay.includes(tok));
+      return tokens.every((tok) => {
+        if (hay.includes(tok)) return true;
+        const alts = SEARCH_SYNONYMS[tok];
+        return alts ? alts.some((alt) => hay.includes(alt)) : false;
+      });
     }),
   );
 };

@@ -1639,7 +1639,7 @@ class Machine {
       }
       case "first": case "last": case "ewm": {
         // The rows with a value, in the order of the reduction (S1, S2): NULL skipped, NaN a value (S3), nothing NULL (S4).
-        const order = (node.options.orderBy ?? refuse(`${node.kernel} with no order, which does not compile (spec §8.5)`)).map((key) => ({ key, by: this.prepare(key.expr, cols) }));
+        const order = (node.options.orderBy ?? (node.kernel === "ewm" ? refuse(`${node.kernel} with no order, which does not compile (spec §8.5)`) : [])).map((key) => ({ key, by: this.prepare(key.expr, cols) }));
         const halflife = node.options.halflife;
         const timed = node.kernel === "ewm" && halflife !== undefined && !("rows" in halflife);
         if (node.kernel === "ewm" && !numeric(ty)) return refuse(`ewm of ${ty.text}`);
