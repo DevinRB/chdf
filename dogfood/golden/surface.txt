@@ -109,6 +109,11 @@ compiles  NumericOps.neg
 compiles  NumericOps.abs
 compiles  NumericOps.widen
 compiles  NumericOps.round
+compiles  NumericOps.ln
+compiles  NumericOps.exp
+compiles  NumericOps.sqrt
+compiles  NumericOps.erf
+compiles  NumericOps.erfc
 compiles  FloatOps.isNaN
 compiles  FloatOps.nanToNull
 compiles  BoolOps.and

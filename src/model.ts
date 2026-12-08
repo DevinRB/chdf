@@ -220,6 +220,9 @@ function replayNode(node: Node, cols: Readonly<Record<string, Ex>>, vars: Readon
       }
       if (node.name === "keys") return (target as unknown as DynMethods)["keys"]!();
       if (node.name === "round") return (target as unknown as DynMethods)["round"]!(opt.decimals);
+      if (node.name === "ln" || node.name === "exp" || node.name === "sqrt" || node.name === "erf" || node.name === "erfc") {
+        return (target as unknown as DynMethods)[node.name]!();
+      }
       const [ns, method] = node.name.split(".") as [string, string];
       if (node.name === "dt.diff") {
         return target[ns]![method]!(ex(rest[0]!), opt.unit!);

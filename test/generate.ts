@@ -364,7 +364,7 @@ function argument(arg: Arg, row: Row, left?: Row, lam?: Ex): unknown {
 /** The methods a formula writes as operators (spec §5.4). */
 const OPERATORS: Readonly<Record<string, string>> = { add: "+", sub: "-", mul: "*", div: "/", mod: "%", pow: "^", eq: "=", ne: "!=", lt: "<", le: "<=", gt: ">", ge: ">=", and: "and", or: "or" };
 /** The built-ins a formula calls with their receiver first, where their arguments are values. */
-const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "str.concat", "bytes.len", "bytes.slice", "arr.len", "arr.at", "arr.contains", "keys", "plus", "minus", "round"]);
+const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "str.concat", "bytes.len", "bytes.slice", "arr.len", "arr.at", "arr.contains", "keys", "plus", "minus", "round", "ln", "exp", "sqrt", "erf", "erfc"]);
 
 /**
  * `x` written as a formula and read by `expr` (spec §5.4, decision 0059), held to the tree its fluent form builds: an operator
@@ -1428,7 +1428,7 @@ export function exprCase(seed: number, options: Omit<Options, "accept" | "types"
   };
 
   const condNanExpr = (): X | undefined => {
-    const k = Math.floor(next() * 5);
+    const k = Math.floor(next() * 6);
     if (k === 0) return valid(call("isNaN", col("f")));
     if (k === 1) return valid(call("nanToNull", col("f")));
     if (k === 2) {
@@ -1440,6 +1440,11 @@ export function exprCase(seed: number, options: Omit<Options, "accept" | "types"
       if (xRt.kind === "decimal") return valid(call("round", col("x"), { v: pick([0, 1, 2]) }));
       if (next() < 0.35) return valid(call("round", col("n"), { v: 0 }));
       return valid(next() < 0.5 ? call("round", col("f")) : call("round", col("f"), { v: pick([0, -1, -2]) }));
+    }
+    if (k === 4) {
+      const op = pick(["ln", "exp", "sqrt", "erf", "erfc"] as const);
+      const target = next() < 0.5 ? col("f") : col("n");
+      return valid(call(op, target));
     }
     const c1 = call("gt", col("n"), { v: 2 });
     const c2 = call("eq", col("n"), { v: 0 });

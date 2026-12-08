@@ -83,6 +83,11 @@ const ALLOWED_BUILTINS = /* @__PURE__ */ new Set([
   "str.endsWith",
   "str.slice",
   "str.concat",
+  "ln",
+  "exp",
+  "sqrt",
+  "erf",
+  "erfc",
 ]);
 
 const unsupported = (detail: string): never =>
@@ -702,6 +707,7 @@ function inferNodeBase(node: Node, cols: readonly LocalCol[]): ChDtype {
     case "builtin":
       if (node.name === "str.len") return UINT64_DTYPE;
       if (node.name === "str.contains" || node.name === "str.startsWith" || node.name === "str.endsWith") return BOOL_DTYPE;
+      if (node.name === "ln" || node.name === "exp" || node.name === "sqrt" || node.name === "erf" || node.name === "erfc") return FLOAT64_DTYPE;
       return STRING_DTYPE;
     case "agg":
       return inferAggResultCol("__agg__", node, cols).dtype.kind === "nullable"
@@ -793,6 +799,62 @@ function toFloatValue(v: unknown, base: ChDtype): number {
   }
   if (typeof v === "boolean") return v ? 1 : 0;
   return Number(v);
+}
+
+// Cody (1969) rational Chebyshev approximation for erf(x) (mode=0) and erfc(x) (mode=1), full IEEE 754 Float64 precision.
+const ERF_A = [3.1611237438705656, 113.864154151050156, 377.485237685302021, 3209.37758913846947, 0.185777706184603153];
+const ERF_B = [23.6012909523441209, 244.024637934444173, 1282.61652607737228, 2844.23683343917062];
+const ERF_C = [0.564188496988670089, 8.88314979438837594, 66.1191906371416295, 298.635138197400131, 881.95222124176909, 1712.04761263407058, 2051.07837782607147, 1230.33935479799725, 2.15311535474403846e-8];
+const ERF_D = [15.7449261107098347, 117.693950891312499, 537.181101862009858, 1621.38957456669019, 3290.79923573345963, 4362.61909014324716, 3439.36767414372164, 1230.33935480374942];
+const ERF_P = [0.305326634961232344, 0.360344899949804439, 0.125781726111229246, 0.0160837851487422766, 6.58749161529837803e-4, 0.0163153871373020978];
+const ERF_Q = [2.56852019228982242, 1.87295284992346047, 0.527905102951428412, 0.0605183413124413191, 0.00233520497626869185];
+const INV_SQRT_PI = 0.56418958354775628695;
+
+function calerf(x: number, mode: 0 | 1): number {
+  if (Number.isNaN(x)) return Number.NaN;
+  const ax = Math.abs(x);
+  if (ax <= 0.46875) {
+    const ysq = ax > 1.1102230246251565e-16 ? ax * ax : 0;
+    let num = ERF_A[4]! * ysq;
+    let den = ysq;
+    for (let i = 0; i < 3; i++) {
+      num = (num + ERF_A[i]!) * ysq;
+      den = (den + ERF_B[i]!) * ysq;
+    }
+    const res = (x * (num + ERF_A[3]!)) / (den + ERF_B[3]!);
+    return mode === 0 ? res : 1 - res;
+  }
+  if (ax <= 4.0) {
+    let num = ERF_C[8]! * ax;
+    let den = ax;
+    for (let i = 0; i < 7; i++) {
+      num = (num + ERF_C[i]!) * ax;
+      den = (den + ERF_D[i]!) * ax;
+    }
+    let res = (num + ERF_C[7]!) / (den + ERF_D[7]!);
+    const ysq = Math.trunc(ax * 16) / 16;
+    const del = (ax - ysq) * (ax + ysq);
+    res = Math.exp(-ysq * ysq) * Math.exp(-del) * res;
+    if (mode === 0) return x < 0 ? res - 1 : 1 - res;
+    return x < 0 ? 2 - res : res;
+  }
+  let res = 0;
+  if (ax < 26.543) {
+    const ysq = 1 / (ax * ax);
+    let num = ERF_P[5]! * ysq;
+    let den = ysq;
+    for (let i = 0; i < 4; i++) {
+      num = (num + ERF_P[i]!) * ysq;
+      den = (den + ERF_Q[i]!) * ysq;
+    }
+    res = (ysq * (num + ERF_P[4]!)) / (den + ERF_Q[4]!);
+    res = (INV_SQRT_PI - res) / ax;
+    const ysq2 = Math.trunc(ax * 16) / 16;
+    const del = (ax - ysq2) * (ax + ysq2);
+    res = Math.exp(-ysq2 * ysq2) * Math.exp(-del) * res;
+  }
+  if (mode === 0) return x < 0 ? res - 1 : 1 - res;
+  return x < 0 ? 2 - res : res;
 }
 
 function evalRowExpr(node: Node, rowIdx: number, data: LocalData, colIndex: ReadonlyMap<string, number>): TypedVal {
@@ -938,6 +1000,11 @@ function evalRowExpr(node: Node, rowIdx: number, data: LocalData, colIndex: Read
     case "builtin": {
       const recv = evalRowExpr(node.args[0]!, rowIdx, data, colIndex);
       if (recv.v === null) return { v: null, base: inferNodeBase(node, data.cols) };
+      if (node.name === "ln") return { v: Math.log(toFloatValue(recv.v, recv.base)), base: FLOAT64_DTYPE };
+      if (node.name === "exp") return { v: Math.exp(toFloatValue(recv.v, recv.base)), base: FLOAT64_DTYPE };
+      if (node.name === "sqrt") return { v: Math.sqrt(toFloatValue(recv.v, recv.base)), base: FLOAT64_DTYPE };
+      if (node.name === "erf") return { v: calerf(toFloatValue(recv.v, recv.base), 0), base: FLOAT64_DTYPE };
+      if (node.name === "erfc") return { v: calerf(toFloatValue(recv.v, recv.base), 1), base: FLOAT64_DTYPE };
       const s = String(recv.v);
       switch (node.name) {
         case "str.len": return { v: BigInt([...s].length), base: UINT64_DTYPE };

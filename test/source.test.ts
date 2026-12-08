@@ -282,18 +282,29 @@ test("§5.4, L15 [fixture]: canonical source prints now() and now(date:) instead
   assert.ok(printedDateToday.includes("now(date: 'UTC')"), printedDateToday);
   assert.equal(planHash(parseSource(printedDateToday, SAFE)), planHash(viaDateToday));
 
-  // round(), str.concat(), dt.diff() round-trip cleanly.
+  // round(), ln(), exp(), sqrt(), erf(), erfc(), str.concat(), dt.diff() round-trip cleanly.
   const rich = ev.select((r) => ({
     age: now().dt.diff(r.ts, "h").round(2),
     r0: r.px.round(),
     rn: r.px.round(-1),
+    l: r.px.ln(),
+    e: r.px.exp(),
+    sq: r.px.sqrt(),
+    ef: r.px.erf(),
+    efc: r.px.erfc(),
     ref: lit("#", t.String).str.concat(r.n.cast(t.String), "-", r.s),
   }));
   const srcRich = toSource(rich.toIR());
   assert.ok(srcRich.includes("now().dt.diff(ts, unit: 'h').round(decimals: 2)"), srcRich);
   assert.ok(srcRich.includes("px.round()"), srcRich);
   assert.ok(srcRich.includes("px.round(decimals: -1)"), srcRich);
+  assert.ok(srcRich.includes("px.ln()"), srcRich);
+  assert.ok(srcRich.includes("px.exp()"), srcRich);
+  assert.ok(srcRich.includes("px.sqrt()"), srcRich);
+  assert.ok(srcRich.includes("px.erf()"), srcRich);
+  assert.ok(srcRich.includes("px.erfc()"), srcRich);
   assert.ok(srcRich.includes("str.concat("), srcRich);
+  assert.ok(grammarReads(srcRich), `spec/source.ebnf rejected:\n${srcRich}`);
   assert.equal(planHash(parseSource(srcRich, SAFE)), planHash(rich.toIR()));
 });
 

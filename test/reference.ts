@@ -259,6 +259,62 @@ function power(x: number, y: number): number {
   return Math.pow(x, y);
 }
 
+// Cody (1969) rational Chebyshev approximation for erf(x) (mode=0) and erfc(x) (mode=1), full IEEE 754 Float64 precision.
+const ERF_A = [3.1611237438705656, 113.864154151050156, 377.485237685302021, 3209.37758913846947, 0.185777706184603153];
+const ERF_B = [23.6012909523441209, 244.024637934444173, 1282.61652607737228, 2844.23683343917062];
+const ERF_C = [0.564188496988670089, 8.88314979438837594, 66.1191906371416295, 298.635138197400131, 881.95222124176909, 1712.04761263407058, 2051.07837782607147, 1230.33935479799725, 2.15311535474403846e-8];
+const ERF_D = [15.7449261107098347, 117.693950891312499, 537.181101862009858, 1621.38957456669019, 3290.79923573345963, 4362.61909014324716, 3439.36767414372164, 1230.33935480374942];
+const ERF_P = [0.305326634961232344, 0.360344899949804439, 0.125781726111229246, 0.0160837851487422766, 6.58749161529837803e-4, 0.0163153871373020978];
+const ERF_Q = [2.56852019228982242, 1.87295284992346047, 0.527905102951428412, 0.0605183413124413191, 0.00233520497626869185];
+const INV_SQRT_PI = 0.56418958354775628695;
+
+function calerf(x: number, mode: 0 | 1): number {
+  if (Number.isNaN(x)) return Number.NaN;
+  const ax = Math.abs(x);
+  if (ax <= 0.46875) {
+    const ysq = ax > 1.1102230246251565e-16 ? ax * ax : 0;
+    let num = ERF_A[4]! * ysq;
+    let den = ysq;
+    for (let i = 0; i < 3; i++) {
+      num = (num + ERF_A[i]!) * ysq;
+      den = (den + ERF_B[i]!) * ysq;
+    }
+    const res = (x * (num + ERF_A[3]!)) / (den + ERF_B[3]!);
+    return mode === 0 ? res : 1 - res;
+  }
+  if (ax <= 4.0) {
+    let num = ERF_C[8]! * ax;
+    let den = ax;
+    for (let i = 0; i < 7; i++) {
+      num = (num + ERF_C[i]!) * ax;
+      den = (den + ERF_D[i]!) * ax;
+    }
+    let res = (num + ERF_C[7]!) / (den + ERF_D[7]!);
+    const ysq = Math.trunc(ax * 16) / 16;
+    const del = (ax - ysq) * (ax + ysq);
+    res = Math.exp(-ysq * ysq) * Math.exp(-del) * res;
+    if (mode === 0) return x < 0 ? res - 1 : 1 - res;
+    return x < 0 ? 2 - res : res;
+  }
+  let res = 0;
+  if (ax < 26.543) {
+    const ysq = 1 / (ax * ax);
+    let num = ERF_P[5]! * ysq;
+    let den = ysq;
+    for (let i = 0; i < 4; i++) {
+      num = (num + ERF_P[i]!) * ysq;
+      den = (den + ERF_Q[i]!) * ysq;
+    }
+    res = (ysq * (num + ERF_P[4]!)) / (den + ERF_Q[4]!);
+    res = (INV_SQRT_PI - res) / ax;
+    const ysq2 = Math.trunc(ax * 16) / 16;
+    const del = (ax - ysq2) * (ax + ysq2);
+    res = Math.exp(-ysq2 * ysq2) * Math.exp(-del) * res;
+  }
+  if (mode === 0) return x < 0 ? res - 1 : 1 - res;
+  return x < 0 ? 2 - res : res;
+}
+
 const utf8 = new TextEncoder();
 function bytewise(a: string, b: string): number {
   const [x, y] = [utf8.encode(a), utf8.encode(b)];
@@ -308,7 +364,7 @@ type Row = readonly Value[];
  * `reduced`: what a reduction produced, or what is made of it, where either zero may stand (S3). `loose`: what a var, std, cov or
  * corr produced, or what is made of it: a float the server computes by its own algorithm, held to a tolerance (decision 0041).
  */
-interface Col { readonly name: string; readonly ty: Ty; readonly reduced?: boolean; readonly loose?: boolean; readonly approx?: boolean }
+interface Col { readonly name: string; readonly ty: Ty; readonly reduced?: boolean; readonly loose?: boolean; readonly approx?: boolean; readonly fastMath?: boolean }
 /** An expression, ready to run: on one row, or, when it holds a reduction, on the rows of one group. */
 interface Prepared { readonly ty: Ty; readonly reduced?: boolean; readonly approx?: boolean; at(row: Row | null, group: readonly Row[] | null): Value }
 
@@ -328,8 +384,8 @@ export interface Table {
 }
 
 export interface Answer {
-  /** `reduced`: a reduction produced the column, so which zero it holds is not specified (S3). `approx`: an approximate reduction (S11). */
-  readonly columns: readonly { readonly name: string; readonly type: Ty; readonly reduced: boolean; readonly approx?: boolean }[];
+  /** `reduced`: a reduction produced the column, so which zero it holds is not specified (S3). `approx`: an approximate reduction (S11). `fastMath`: involves `ln`/`exp` (SIMD fast-math on ClickHouse server, decision 0127). */
+  readonly columns: readonly { readonly name: string; readonly type: Ty; readonly reduced: boolean; readonly approx?: boolean; readonly fastMath?: boolean }[];
   readonly rows: readonly Row[];
   /** Null when the result has no order. Otherwise one number per row: equal numbers are rows the order does not separate. */
   readonly ranks: readonly number[] | null;
@@ -430,6 +486,26 @@ class Machine {
       case "agg": return /^(var|std|cov|corr|ewm)$/.test(node.kernel) || node.args.some((arg) => this.#loose(arg, cols));
       case "window": return this.#loose(node.body, cols);
       case "shift": return this.#loose(node.arg, cols);
+      default: return false;
+    }
+  }
+
+  /** Whether an expression involves `ln` or `exp` (ClickHouse server SIMD fast-math, decision 0127). */
+  #fastMath(node: Node, cols: readonly Col[]): boolean {
+    switch (node.kind) {
+      case "col": return cols.find((col) => col.name === node.name)?.fastMath === true;
+      case "unary": case "cast": case "as": return this.#fastMath(node.arg, cols);
+      case "bin": return this.#fastMath(node.lhs, cols) || this.#fastMath(node.rhs, cols);
+      case "decimalDiv": return this.#fastMath(node.num, cols) || this.#fastMath(node.den, cols);
+      case "in": return this.#fastMath(node.arg, cols);
+      case "case": return node.branches.some(([c, v]) => this.#fastMath(c, cols) || this.#fastMath(v, cols)) || (node.otherwise !== null && this.#fastMath(node.otherwise, cols));
+      case "at": return this.#fastMath(node.base, cols) || this.#fastMath(node.key, cols);
+      case "dictGet": return node.keys.some((k) => this.#fastMath(k, cols)) || (node.default !== undefined && this.#fastMath(node.default, cols));
+      case "lambda": return this.#fastMath(node.body, cols);
+      case "builtin": return node.name === "ln" || node.name === "exp" || node.args.some((arg) => this.#fastMath(arg, cols));
+      case "agg": return node.args.some((arg) => this.#fastMath(arg, cols));
+      case "window": return this.#fastMath(node.body, cols);
+      case "shift": return this.#fastMath(node.arg, cols);
       default: return false;
     }
   }
@@ -1012,6 +1088,29 @@ class Machine {
             if (drop <= 0) return v;
             const rounded = roundHalfEvenBig(v as bigint, 10n ** BigInt(drop));
             return hay.ty.kind === "int" ? wrap(rounded, hay.ty) : rounded;
+          },
+        };
+      }
+      case "ln":
+      case "exp":
+      case "sqrt":
+      case "erf":
+      case "erfc": {
+        if (!numeric(hay.ty)) return refuse(`${node.name} of ${hay.ty.text}`);
+        const fn =
+          node.name === "ln" ? Math.log
+          : node.name === "exp" ? Math.exp
+          : node.name === "sqrt" ? Math.sqrt
+          : node.name === "erf" ? (x: number) => calerf(x, 0)
+          : (x: number) => calerf(x, 1);
+        return {
+          ty: orNull(FLOAT64, hay.ty.nullable),
+          reduced: hay.reduced === true,
+          approx: hay.approx === true,
+          at: (row, group) => {
+            const v = hay.at(row, group);
+            if (v === null) return null;
+            return fn(toFloat(v, hay.ty)!);
           },
         };
       }
@@ -1831,19 +1930,19 @@ class Machine {
         // Every expression reads the input: one assign cannot see what it is itself assigning. A window reads every row of it.
         const was = this.#relation;
         this.#relation = source.rows;
-        let made: { name: string; ty: Ty; reduced?: boolean; loose: boolean; approx?: boolean; at: Prepared["at"] }[];
+        let made: { name: string; ty: Ty; reduced?: boolean; loose: boolean; approx?: boolean; fastMath: boolean; at: Prepared["at"] }[];
         try {
-          made = node.exprs.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols), loose: this.#loose(expr, source.cols) }));
+          made = node.exprs.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols), loose: this.#loose(expr, source.cols), fastMath: this.#fastMath(expr, source.cols) }));
         } finally {
           this.#relation = was;
         }
-        const out: { name: string; ty: Ty; reduced?: boolean; loose?: boolean; approx?: boolean; at: Prepared["at"] }[] = [];
+        const out: { name: string; ty: Ty; reduced?: boolean; loose?: boolean; approx?: boolean; fastMath?: boolean; at: Prepared["at"] }[] = [];
         if (node.mode === "select") out.push(...made);
         else {
-          source.cols.forEach((col, i) => out.push(made.find((m) => m.name === col.name) ?? { name: col.name, ty: col.ty, reduced: col.reduced === true, loose: col.loose === true, approx: col.approx === true, at: (row) => row![i]! }));
+          source.cols.forEach((col, i) => out.push(made.find((m) => m.name === col.name) ?? { name: col.name, ty: col.ty, reduced: col.reduced === true, loose: col.loose === true, approx: col.approx === true, fastMath: col.fastMath === true, at: (row) => row![i]! }));
           out.push(...made.filter((m) => !source.cols.some((col) => col.name === m.name)));
         }
-        return { cols: out.map(({ name, ty, reduced, loose, approx }) => ({ name, ty, reduced: reduced === true, loose: loose === true, approx: approx === true })), rows: source.rows.map((row) => out.map((col) => col.at(row, null))), ranks: source.ranks };
+        return { cols: out.map(({ name, ty, reduced, loose, approx, fastMath }) => ({ name, ty, reduced: reduced === true, loose: loose === true, approx: approx === true, fastMath: fastMath === true })), rows: source.rows.map((row) => out.map((col) => col.at(row, null))), ranks: source.ranks };
       }
       case "drop": case "rename": {
         const source = this.run(node.source);
@@ -1854,8 +1953,8 @@ class Machine {
       }
       case "aggregate": {
         const source = this.run(node.source);
-        const keys = node.keys.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols), loose: this.#loose(expr, source.cols) }));
-        const measures = node.measures.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols), loose: this.#loose(expr, source.cols) }));
+        const keys = node.keys.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols), loose: this.#loose(expr, source.cols), fastMath: this.#fastMath(expr, source.cols) }));
+        const measures = node.measures.map(([name, expr]) => ({ name, ...this.prepare(expr, source.cols), loose: this.#loose(expr, source.cols), fastMath: this.#fastMath(expr, source.cols) }));
         if (node.bucket !== null) {
           const b = node.bucket;
           if (b.on.kind !== "col") return refuse("resample bucket.on is not a column");
@@ -1883,15 +1982,15 @@ class Machine {
             entry.buckets.set(k, list);
           }
           const cap = fill.stalenessCap ? BigInt(fill.stalenessCap.ns) : undefined;
-          const outMeasureCols = measures.map(({ name, ty, reduced, loose, approx }) => {
+          const outMeasureCols = measures.map(({ name, ty, reduced, loose, approx, fastMath }) => {
             let outTy = ty;
             if (fill.policy === "linear") outTy = parseType(ty.nullable || cap !== undefined ? "Nullable(Float64)" : "Float64");
             else if (cap !== undefined) outTy = orNull(ty, true);
-            return { name, ty: outTy, reduced: reduced === true, loose, approx: approx === true };
+            return { name, ty: outTy, reduced: reduced === true, loose, approx: approx === true, fastMath: fastMath === true };
           });
           const outCols = [
-            { name: b.on.name, ty: mapper.outTy, loose: false, approx: false },
-            ...keys.map(({ name, ty, loose, approx }) => ({ name, ty, loose, approx: approx === true })),
+            { name: b.on.name, ty: mapper.outTy, loose: false, approx: false, fastMath: false },
+            ...keys.map(({ name, ty, loose, approx, fastMath }) => ({ name, ty, loose, approx: approx === true, fastMath: fastMath === true })),
             ...outMeasureCols,
           ];
           const zeroOf = (ty: Ty): Value => (ty.kind === "float" ? 0 : 0n);
@@ -1961,7 +2060,7 @@ class Machine {
           groups.set(id, group);
         }
         return {
-          cols: [...keys.map(({ name, ty, loose, approx }) => ({ name, ty, loose, approx: approx === true })), ...measures.map(({ name, ty, reduced, loose, approx }) => ({ name, ty, reduced: reduced === true, loose, approx: approx === true }))],
+          cols: [...keys.map(({ name, ty, loose, approx, fastMath }) => ({ name, ty, loose, approx: approx === true, fastMath: fastMath === true })), ...measures.map(({ name, ty, reduced, loose, approx, fastMath }) => ({ name, ty, reduced: reduced === true, loose, approx: approx === true, fastMath: fastMath === true }))],
           rows: [...groups.values()].map((group) => [...group.key, ...measures.map((m) => m.at(null, group.rows))]),
           ranks: null,
         };
@@ -2075,12 +2174,13 @@ class Machine {
       case "asofJoin": return this.#asofJoin(node);
       case "union": {
         const inputs = node.inputs.map((inp) => this.run(inp));
-        const cols = inputs[0]!.cols;
+        const cols = inputs[0]!.cols.map((c) => ({ ...c }));
         const rows: Row[] = [...inputs[0]!.rows];
         for (const other of inputs.slice(1)) {
           const order = cols.map((c) => {
             const idx = other.cols.findIndex((o) => o.name === c.name);
             if (idx < 0) refuse(`union input missing column ${c.name}`);
+            if (other.cols[idx]!.fastMath) c.fastMath = true;
             return idx;
           });
           for (const row of other.rows) rows.push(order.map((idx) => row[idx]!));
@@ -2460,7 +2560,7 @@ export function interpret(plan: Plan, tables: ReadonlyMap<string, Table>, bindin
     return { columns: [], rows: [], ranks: null, unspecified: [...machine.unspecified].sort(), indeterminate: [...machine.indeterminate].sort(), failure: { code: error.code, why: error.message } };
   }
   return {
-    columns: out.cols.map(({ name, ty, reduced, approx }) => ({ name, type: ty, reduced: reduced === true, ...(approx ? { approx: true } : {}) })),
+    columns: out.cols.map(({ name, ty, reduced, approx, fastMath }) => ({ name, type: ty, reduced: reduced === true, ...(approx ? { approx: true } : {}), ...(fastMath ? { fastMath: true } : {}) })),
     rows: out.rows,
     ranks: out.ranks,
     unspecified: [...machine.unspecified].sort(),

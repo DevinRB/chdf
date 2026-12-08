@@ -226,6 +226,39 @@ test("§8.2 check 5 [fixture]: no whole-sample aggregate feeds a row-level outpu
 
   // A standalone summary aggregate (not joined to row-level) is NOT a check-5 violation.
   assert.equal(stats.checkCausal().ok, true);
+
+  // Decision 0127: same-timestamp cross-sectional .over({ by }) partitioned on annotated eventTime/knownAt/asOf
+  // reads zero future rows under granularity: "time" (both aggregates and arbitrary-order ranks).
+  const csSum = trades.assign((r) => ({ share: r.px.div(r.px.sum().over({ by: ["ts"] })) }));
+  const cCsSum = csSum.checkCausal();
+  assert.equal(cCsSum.ok, true, `same-timestamp over({ by: ['ts'] }) sum must be causal: ${JSON.stringify(cCsSum.violations)}`);
+  assert.ok(cCsSum.assumptions.some((a) => a.includes('eventTime: "ts"')));
+  assert.equal(csSum.expect(law.causal()).ledger().laws[0]!.verdict, "proved");
+
+  const csKnownAt = trades.assign((r) => ({ total_ka: r.qty.sum().over({ by: ["known_at"] }) }));
+  assert.equal(csKnownAt.checkCausal().ok, true);
+
+  const csRank = trades.assign({ rk: rank({ orderBy: [desc("px"), "sym"] }).over({ by: ["ts"] }) });
+  assert.equal(csRank.checkCausal().ok, true, "same-timestamp cross-sectional rank(desc(px)).over({ by: ['ts'] }) must be causal");
+  assert.equal(csRank.expect(law.causal()).ledger().laws[0]!.verdict, "proved");
+
+  // Cross-sectional .over() on left-labelled resampled bars (same bar grid, zero future bars) is also causal.
+  const leftBarsCs = trades
+    .resample("1m", { on: "ts", by: ["sym"], label: "left" })
+    .agg((r) => ({ close: r.px.last() }))
+    .assign((r) => ({ bar_share: r.close.div(r.close.sum().over({ by: ["ts"] })) }));
+  assert.equal(leftBarsCs.checkCausal().ok, true, "same-bar cross-sectional over({ by: ['ts'] }) on resampled bars must be causal");
+
+  // Unannotated time column (no eventTime/knownAt/asOf) must NOT certify over({ by: ["ts"] }).
+  const unannotatedOver = tradesBase.assign((r) => ({ s: r.px.sum().over({ by: ["ts"] }) }));
+  assert.equal(unannotatedOver.checkCausal().ok, false, "unannotated time column cannot certify over({ by })");
+  assert.equal(unannotatedOver.checkCausal({ asOf: "ts" }).ok, true, "explicit asOf certifies same-timestamp over({ by })");
+
+  // Under granularity: "sequence", same-timestamp cross-sectional over({ by: ["ts"] }) is still rejected (S17 peers).
+  const cCsSeq = csSum.checkCausal({ granularity: "sequence" });
+  assert.equal(cCsSeq.ok, false);
+  assert.ok(cCsSeq.violations.some((v) => /same-timestamp peers/.test(v.reason)));
+  assert.equal(csRank.checkCausal({ granularity: "sequence" }).ok, false);
 });
 
 test("§8.2 check 6 [fixture]: granularity 'sequence' rejects time-range frames (roll({ window })) in favour of row frames on a total order", () => {

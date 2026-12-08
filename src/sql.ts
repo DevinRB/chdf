@@ -2313,6 +2313,15 @@ class Printer {
               rt: hay.rt,
             };
           }
+          case "ln":
+          case "exp":
+          case "sqrt":
+          case "erf":
+          case "erfc": {
+            const fn = node.name === "ln" ? "log" : node.name;
+            const arg: Frag = (node.name === "ln" || node.name === "exp") && hay.rt.text === "Float32" ? ["toFloat64(", hay.sql, ")"] : hay.sql;
+            return { sql: [`${fn}(`, arg, ")"], rt: nullable(FLOAT, hay.rt.nullable) };
+          }
           default: return defect(node satisfies never);
         }
       }

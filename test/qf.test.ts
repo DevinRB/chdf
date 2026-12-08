@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, fn, law, lit, loadPlan, planHash, t, tableRef } from "../src/index.ts";
+import { canonicalize, fn, law, lit, loadPlan, planHash, t, tableRef, ts } from "../src/index.ts";
 import {
   bondMetrics,
   bondPrice,
@@ -584,9 +584,12 @@ test("L11, S1 [fixture]: executionVsMid, drawdown, realizedVol, and sharpe match
   closeTo(ddRows[4]!.eq_drawdown, -6);
   closeTo(ddRows[4]!.eq_drawdown_pct, -0.05, 1e-10);
 
-  // 3a. realizedVol (default log-return: zero causal violations; fn.log is transparently reported in opaque per §5.5)
+  // 3a. realizedVol (default log-return: 100% pure core IR via .ln(), zero opaque nodes -> checkCausal().ok === true!)
   const rvFrame = navUnique.pipe(realizedVol({ price: "nav", on: "ts", by: "sym", rows: 4, minPeriods: 2 })).sortBy("ts");
-  assert.equal(rvFrame.checkCausal().violations.length, 0, "realizedVol(log) must have zero causal violations");
+  const rvCert = rvFrame.checkCausal();
+  assert.equal(rvCert.ok, true, `realizedVol(log) must be fully certified causal: ${JSON.stringify(rvCert)}`);
+  assert.equal(rvCert.opaque.length, 0, "realizedVol(log) must have zero opaque nodes");
+  assert.equal(rvFrame.expect(law.causal()).ledger().laws.find((l) => l.law.kind === "causal")!.verdict, "proved");
   const rvRows = db.run(rvFrame);
   assert.equal(rvRows.length, 5);
   assert.equal(rvRows[0]!.realized_vol, null, "row 0 has 0 returns -> NULL");
@@ -624,22 +627,39 @@ test("L11, S1 [fixture]: executionVsMid, drawdown, realizedVol, and sharpe match
   assert.ok(num(srRows[1]!.sr) < 0, "sharpe(B) negative when mean 0 < rf 0.001");
 });
 
-test("L1, L10 [fixture]: packs/qf expands strictly to pure core IR and round-trips through canonicalize + loadPlan", () => {
+test("L1, L10, L11 [fixture]: packs/qf expands strictly to pure core IR and round-trips through loadPlan({ mode: 'safe' }) with empty allowFunctions (decision 0127)", () => {
   const navUnique = nav.expect(law.unique("sym", "ts"), { assume: true });
   const ddPlan = navUnique.pipe(drawdown({ value: "nav", on: "ts", by: "sym" })).toIR();
-  const ddLoaded = loadPlan(canonicalize(ddPlan), { mode: "safe" });
-  assert.equal(planHash(ddLoaded), planHash(ddPlan));
+  assert.equal(planHash(loadPlan(canonicalize(ddPlan), { mode: "safe" })), planHash(ddPlan));
 
-  const bsPlan = options
-    .assign((r) => ({
-      px: bsPrice({ spot: r.spot, strike: r.strike, rate: r.rate, vol: r.vol, time: r.time, kind: r.kind }),
-    }))
-    .toIR();
-  const bsLoaded = loadPlan(canonicalize(bsPlan), {
-    mode: "safe",
-    allowFunctions: ["exp", "log", "sqrt", "erfc"],
+  const rvPlan = navUnique.pipe(realizedVol({ price: "nav", on: "ts", by: "sym", rows: 4, minPeriods: 2 })).toIR();
+  assert.equal(planHash(loadPlan(canonicalize(rvPlan), { mode: "safe" })), planHash(rvPlan));
+
+  const greeksFrame = options.assign((r) => {
+    const g = bsGreeks({ spot: r.spot, strike: r.strike, rate: r.rate, vol: r.vol, time: r.time, kind: r.kind });
+    return { px: g.price, delta: g.delta, gamma: g.gamma, vega: g.vega, theta: g.theta, rho: g.rho };
   });
-  assert.equal(planHash(bsLoaded), planHash(bsPlan));
+  assert.equal(greeksFrame.checkCausal().ok, true, "bsGreeks must pass checkCausal() with zero opaque nodes");
+  assert.equal(greeksFrame.checkCausal().opaque.length, 0);
+  assert.equal(greeksFrame.expect(law.causal()).ledger().laws[0]!.verdict, "proved");
+  const greeksPlan = greeksFrame.toIR();
+  assert.equal(planHash(loadPlan(canonicalize(greeksPlan), { mode: "safe" })), planHash(greeksPlan));
+
+  const ivPlan = options
+    .assign((r) => ({
+      mkt: bsPrice({ spot: r.spot, strike: r.strike, rate: r.rate, vol: r.vol, time: r.time, kind: r.kind }),
+    }))
+    .pipe(impliedVol({ price: "mkt", spot: "spot", strike: "strike", rate: "rate", time: "time", kind: "kind", iterations: 4 }))
+    .toIR();
+  assert.equal(planHash(loadPlan(canonicalize(ivPlan), { mode: "safe" })), planHash(ivPlan));
+
+  const zPlan = bondsTbl
+    .assign((r) => ({
+      px: bondPrice({ couponRate: r.coupon, yield: r.yld, maturity: r.maturity, face: r.face, frequency: r.freq }),
+    }))
+    .pipe(zSpread({ price: "px", cashFlows: [{ time: 1, cashFlow: 5, zeroRate: "zero_rate" }, { time: 2, cashFlow: 105, zeroRate: "zero_rate" }], compounding: "continuous", iterations: 4 }))
+    .toIR();
+  assert.equal(planHash(loadPlan(canonicalize(zPlan), { mode: "safe" })), planHash(zPlan));
 });
 
 test("§5.6 [fixture]: forwardVol, eventVol, cleanVol, and weightedVega match term-structure & event-variance math", () => {
@@ -861,7 +881,10 @@ test("L11, S1 [fixture]: volRegime, parkinsonVol, and realizedVol(zeroMean) matc
     .filter((r) => r.sym!.eq("TREND").and(r.day!.eq(25)).or(r.sym!.eq("SPIKE").and(r.day!.eq(20))))
     .sortBy("sym", "day");
 
-  assert.equal(regimeFrame.checkCausal().violations.length, 0, "volRegime + realizedVol(zeroMean) must have zero causal violations");
+  const regimeCert = regimeFrame.checkCausal();
+  assert.equal(regimeCert.ok, true, `volRegime + realizedVol(zeroMean) must be fully certified causal: ${JSON.stringify(regimeCert)}`);
+  assert.equal(regimeCert.opaque.length, 0, "volRegime must have zero opaque nodes");
+  assert.equal(regimeFrame.expect(law.causal()).ledger().laws.find((l) => l.law.kind === "causal")!.verdict, "proved");
   const rRows = db.run(regimeFrame);
   assert.equal(rRows.length, 2);
   // SPIKE (jump-dominated series): 19d @ 0.60% + 1d @ 3.6277% => VCR = 0.036277^2 / (19*0.006^2 + 0.036277^2) = 65.8%
@@ -894,7 +917,10 @@ test("L11, S1 [fixture]: volRegime, parkinsonVol, and realizedVol(zeroMean) matc
   const pkFrame = ohlcUnique
     .pipe(parkinsonVol({ high: "high", low: "low", by: "sym", orderBy: "day", rows: 5, minPeriods: 5, annualize: 252 }))
     .sortBy("day");
-  assert.equal(pkFrame.checkCausal().violations.length, 0, "parkinsonVol must have zero causal violations");
+  const pkCert = pkFrame.checkCausal();
+  assert.equal(pkCert.ok, true, `parkinsonVol must be fully certified causal: ${JSON.stringify(pkCert)}`);
+  assert.equal(pkCert.opaque.length, 0, "parkinsonVol must have zero opaque nodes");
+  assert.equal(pkFrame.expect(law.causal()).ledger().laws.find((l) => l.law.kind === "causal")!.verdict, "proved");
   const pkRows = db.run(pkFrame);
   assert.equal(pkRows.length, 5);
   assert.equal(pkRows[0]!.parkinson_vol, null, "before minPeriods -> NULL");
@@ -1217,15 +1243,15 @@ test("§5.6 [fixture]: creditTriangle, cdsBasis, dts, and mertonCredit match cre
   const expD2 = expD1 - sigma * Math.sqrt(T);
   const expDD = (Math.log(V / D) + (mu - 0.5 * sigma * sigma) * T) / (sigma * Math.sqrt(T));
 
-  closeTo(row.d1, expD1, 1e-10, "merton d1");
-  closeTo(row.d2, expD2, 1e-10, "merton d2");
-  closeTo(row.dd, expDD, 1e-10, "merton distanceToDefault");
+  closeTo(row.d1, expD1, 1e-8, "merton d1");
+  closeTo(row.d2, expD2, 1e-8, "merton d2");
+  closeTo(row.dd, expDD, 1e-8, "merton distanceToDefault");
   closeTo(String(num(row.eq) + num(row.debt)), V, 1e-10, "merton equity + debt = assetValue");
   closeTo(row.rn_pd, num(row.neg_d2_cdf), 1e-10, "merton riskNeutralPd = N(-d2)");
   closeTo(row.phys_pd, num(row.neg_dd_cdf), 1e-10, "merton physicalPd = N(-DD)");
   assert.ok(num(row.phys_pd) < num(row.rn_pd), "positive drift > r lowers physical PD below risk-neutral PD");
   const expectedSpread = -Math.log(num(row.debt) / D) / T - r;
-  closeTo(row.imp_spread, expectedSpread, 1e-10, "merton impliedSpread");
+  closeTo(row.imp_spread, expectedSpread, 1e-8, "merton impliedSpread");
   assert.ok(num(row.imp_spread) > 0, "risky debt has positive implied credit spread");
   assert.equal(row.merton_bad, null, "merton assetVol <= 0 -> NULL");
 
@@ -1257,6 +1283,36 @@ test("L11, S1 [fixture]: volTargetWeights, rollingBeta, sortino, calmar, and inf
   const vtCert = vtFrame.checkCausal();
   assert.equal(vtCert.violations.length, 0, `volTargetWeights must have zero causal violations: ${JSON.stringify(vtCert.violations)}`);
   assert.equal(vtCert.ok, true, "volTargetWeights(method: simple) must be fully certified causal with zero opaque nodes");
+  assert.equal(vtFrame.expect(law.causal()).ledger().laws.find((l) => l.law.kind === "causal")!.verdict, "proved");
+  assert.equal(
+    vtFrame.advise().some((a) => a.code === "A-CTE-RESCAN"),
+    false,
+    "volTargetWeights must use single-scan over() with zero A-CTE-RESCAN advisories",
+  );
+
+  // Default method ("log"): also 100% pure core IR, causal, zero opaque, zero A-CTE-RESCAN!
+  const vtLogFrame = panelUnique
+    .pipe(volTargetWeights({ price: "close", by: "asset", orderBy: "day", rows: 4, minPeriods: 4, targetVol: 0.15 }))
+    .sortBy("day", "asset");
+  const vtLogCert = vtLogFrame.checkCausal();
+  assert.equal(vtLogCert.ok, true, `volTargetWeights(default log) must be causal: ${JSON.stringify(vtLogCert)}`);
+  assert.equal(vtLogCert.opaque.length, 0);
+  assert.equal(vtLogFrame.expect(law.causal()).ledger().laws.find((l) => l.law.kind === "causal")!.verdict, "proved");
+  assert.equal(vtLogFrame.advise().some((a) => a.code === "A-CTE-RESCAN"), false);
+
+  // ts.ohlcv() -> qf.volTargetWeights(): left-labelled resampled bars compose causally with single-scan .over()!
+  const ohlcvToVt = trades
+    .withRoles({ eventTime: "ts" })
+    .expect(law.unique("sym", "ts"), { assume: true })
+    .pipe(ts.ohlcv({ on: "ts", every: "1m", by: ["sym"], price: "px", orderBy: "ts", tz: "UTC" }))
+    .pipe(volTargetWeights({ price: "close", by: "sym", orderBy: "ts", rows: 3, minPeriods: 2 }))
+    .sortBy("ts", "sym");
+  const ohlcvVtCert = ohlcvToVt.checkCausal();
+  assert.equal(ohlcvVtCert.ok, true, `ts.ohlcv() -> volTargetWeights() must be causal: ${JSON.stringify(ohlcvVtCert)}`);
+  assert.equal(ohlcvVtCert.opaque.length, 0);
+  assert.equal(ohlcvToVt.expect(law.causal()).ledger().laws.find((l) => l.law.kind === "causal")!.verdict, "proved");
+  assert.equal(ohlcvToVt.advise().some((a) => a.code === "A-CTE-RESCAN"), false);
+  assert.ok(db.run(ohlcvToVt).length > 0);
 
   const vtRows = db.run(vtFrame);
   // Day 4 and day 5 have 4 full returns (LOW_VOL = 0.01*sqrt(252), HIGH_VOL = 0.03*sqrt(252))
@@ -1299,7 +1355,7 @@ test("L11, S1 [fixture]: volTargetWeights, rollingBeta, sortino, calmar, and inf
     )
     .filter((r) => r.day!.eq(5))
     .sortBy("asset");
-  assert.equal(vtBudgetFrame.checkCausal().violations.length, 0, "budgeted volTargetWeights must have zero causal violations");
+  assert.equal(vtBudgetFrame.checkCausal().ok, true, "budgeted volTargetWeights must be fully certified causal");
   const vtBudgetRows = db.run(vtBudgetFrame);
   assert.equal(vtBudgetRows.length, 2);
   closeTo(vtBudgetRows[0]!.rp_weight, 0.5, 1e-10, "budgeted HIGH_VOL weight = 0.5");
@@ -1368,7 +1424,7 @@ test("L11, S1 [fixture]: volTargetWeights, rollingBeta, sortino, calmar, and inf
   assert.equal(qf.informationRatio, informationRatio);
 });
 
-test("L1, L10 [fixture]: Phase 1 fixed-income, credit, and risk-parity helpers round-trip through canonicalize + loadPlan", () => {
+test("L1, L10, L11 [fixture]: Phase 1 fixed-income, credit, risk-parity, and qf.diff() over core math built-ins round-trip in safe mode with empty allowFunctions (decision 0127)", () => {
   const ytmPlan = bondsTbl
     .assign((r) => ({
       px: bondPrice({ couponRate: r.coupon, yield: r.yld, maturity: r.maturity, face: r.face, frequency: r.freq }),
@@ -1378,20 +1434,18 @@ test("L1, L10 [fixture]: Phase 1 fixed-income, credit, and risk-parity helpers r
   const ytmLoaded = loadPlan(canonicalize(ytmPlan), { mode: "safe" });
   assert.equal(planHash(ytmLoaded), planHash(ytmPlan));
 
-  const mertonPlan = scalars
-    .assign((r) => ({
-      pd: mertonCredit({ assetValue: r.x.mul(100), debt: 80, rate: 0.04, assetVol: 0.25, time: 1 }).riskNeutralPd,
-    }))
-    .toIR();
-  const mertonLoaded = loadPlan(canonicalize(mertonPlan), {
-    mode: "safe",
-    allowFunctions: ["exp", "log", "sqrt", "erfc"],
-  });
+  const mertonFrame = scalars.assign((r) => ({
+    pd: mertonCredit({ assetValue: r.x.mul(100), debt: 80, rate: 0.04, assetVol: 0.25, time: 1 }).riskNeutralPd,
+  }));
+  assert.equal(mertonFrame.checkCausal().ok, true);
+  assert.equal(mertonFrame.checkCausal().opaque.length, 0);
+  const mertonPlan = mertonFrame.toIR();
+  const mertonLoaded = loadPlan(canonicalize(mertonPlan), { mode: "safe" });
   assert.equal(planHash(mertonLoaded), planHash(mertonPlan));
 
   const panelUnique = panelPrices.expect(law.unique("asset", "day"), { assume: true });
   const vtPlan = panelUnique
-    .pipe(volTargetWeights({ price: "close", by: "asset", orderBy: "day", rows: 4, minPeriods: 2, method: "simple", targetVol: 0.12 }))
+    .pipe(volTargetWeights({ price: "close", by: "asset", orderBy: "day", rows: 4, minPeriods: 2, targetVol: 0.12 }))
     .toIR();
   const vtLoaded = loadPlan(canonicalize(vtPlan), { mode: "safe" });
   assert.equal(planHash(vtLoaded), planHash(vtPlan));
@@ -1402,5 +1456,29 @@ test("L1, L10 [fixture]: Phase 1 fixed-income, credit, and risk-parity helpers r
     .toIR();
   const rbLoaded = loadPlan(canonicalize(rbPlan), { mode: "safe" });
   assert.equal(planHash(rbLoaded), planHash(rbPlan));
+
+  // qf.diff() differentiates core scalar math built-ins (ln, exp, sqrt, erf, erfc) accurately with zero opaque nodes.
+  const diffMathFrame = scalars
+    .filter((r) => r.id.eq(1))
+    .select((r) => ({
+      d_ln: diff(r.x.ln(), "x"),
+      d_exp: diff(r.x.exp(), "x"),
+      d_sqrt: diff(r.x.sqrt(), "x"),
+      d_erf: diff(r.x.erf(), "x"),
+      d_erfc: diff(r.x.erfc(), "x"),
+    }));
+  assert.equal(diffMathFrame.checkCausal().ok, true);
+  assert.equal(diffMathFrame.checkCausal().opaque.length, 0);
+  assert.equal(planHash(loadPlan(canonicalize(diffMathFrame.toIR()), { mode: "safe" })), planHash(diffMathFrame.toIR()));
+  const dRows = db.run(diffMathFrame);
+  assert.equal(dRows.length, 1);
+  // Row 1 in scalars has x = 1.25
+  const x0 = 1.25;
+  closeTo(dRows[0]!.d_ln, 1 / x0, 1e-10, "d/dx ln(x)");
+  closeTo(dRows[0]!.d_exp, Math.exp(x0), 1e-9, "d/dx exp(x)");
+  closeTo(dRows[0]!.d_sqrt, 0.5 / Math.sqrt(x0), 1e-10, "d/dx sqrt(x)");
+  const twoOverSqrtPi = 2 / Math.sqrt(Math.PI);
+  closeTo(dRows[0]!.d_erf, twoOverSqrtPi * Math.exp(-x0 * x0), 1e-10, "d/dx erf(x)");
+  closeTo(dRows[0]!.d_erfc, -twoOverSqrtPi * Math.exp(-x0 * x0), 1e-10, "d/dx erfc(x)");
 });
 

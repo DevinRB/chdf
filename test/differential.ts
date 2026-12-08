@@ -132,11 +132,13 @@ export function underNull(ty: Ty): string | null {
  * column a reduction produced, where which zero comes back is not specified (S3, decision 0036).
  */
 const TOLERANCE = 1e-12;
+/** ClickHouse server vectorized SIMD `log()` / `exp()` has ~1e-9 relative error vs IEEE 754 `Math.log`/`Math.exp` (decision 0127). */
+const FAST_MATH_TOLERANCE = 1e-8;
 
-function sameFloat(a: number, b: number, eitherZero = false): boolean {
+function sameFloat(a: number, b: number, eitherZero = false, tol = TOLERANCE): boolean {
   if (Number.isNaN(a) || Number.isNaN(b)) return Number.isNaN(a) && Number.isNaN(b);
   if (a === b) return eitherZero || Object.is(a, b);
-  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= TOLERANCE * Math.max(Math.abs(a), Math.abs(b));
+  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= tol * Math.max(Math.abs(a), Math.abs(b));
 }
 
 /** One element formatted inside a ClickHouse TSV Array or Map literal (after outer TSV unescape). */
@@ -184,7 +186,7 @@ export const APPROX_TOLERANCE = 0.05;
 /** The largest difference seen between a server's statistic and the reference's, relative to its size, over this process. */
 export const statistics = { compared: 0, exact: 0, largest: 0 };
 
-function sameCell(text: string | null, v: Value, ty: Ty, reduced = false, floats?: Answer["floats"], record = false, approx = false): boolean {
+function sameCell(text: string | null, v: Value, ty: Ty, reduced = false, floats?: Answer["floats"], record = false, approx = false, fastMath = false): boolean {
   if (text === null || v === null) return text === null && v === null;
   if (approx && ty.kind === "int") {
     const got = BigInt(text);
@@ -201,7 +203,7 @@ function sameCell(text: string | null, v: Value, ty: Ty, reduced = false, floats
       const inner = text.slice(1, -1);
       const parts = inner === "" ? [] : inner.split(",");
       if (parts.length !== vals.length) return false;
-      return parts.every((part, i) => sameCell(part === "NULL" ? null : part, vals[i]!, item, reduced));
+      return parts.every((part, i) => sameCell(part === "NULL" ? null : part, vals[i]!, item, reduced, undefined, false, false, fastMath));
     }
     return text === serverText(v, ty);
   }
@@ -226,7 +228,7 @@ function sameCell(text: string | null, v: Value, ty: Ty, reduced = false, floats
     if (record) statistics.largest = Math.max(statistics.largest, difference);
     return difference <= STATISTIC_TOLERANCE;
   }
-  return sameFloat(got, want, reduced);
+  return sameFloat(got, want, reduced, fastMath ? FAST_MATH_TOLERANCE : TOLERANCE);
 }
 
 const printed = (row: readonly Value[], answer: Answer): string => answer.columns.map(({ type }, i) => (row[i] === null ? "NULL" : type.kind === "float" ? show(row[i]) : JSON.stringify(serverText(row[i]!, type)))).join(", ");
@@ -248,8 +250,8 @@ export function compare(server: readonly Row[], answer: Answer): string | undefi
     while (to < server.length && (answer.ranks === null || answer.ranks[to] === answer.ranks[from])) to++;
     const left = server.slice(from, to);
     for (const row of answer.rows.slice(from, to)) {
-      const at = left.findIndex((candidate) => answer.columns.every((col, i) => sameCell(candidate[col.name] ?? null, row[i]!, col.type, col.reduced, answer.floats, false, col.approx === true)));
-      if (at >= 0) answer.columns.forEach((col, i) => sameCell(left[at]![col.name] ?? null, row[i]!, col.type, col.reduced, answer.floats, true, col.approx === true));
+      const at = left.findIndex((candidate) => answer.columns.every((col, i) => sameCell(candidate[col.name] ?? null, row[i]!, col.type, col.reduced, answer.floats, false, col.approx === true, col.fastMath === true)));
+      if (at >= 0) answer.columns.forEach((col, i) => sameCell(left[at]![col.name] ?? null, row[i]!, col.type, col.reduced, answer.floats, true, col.approx === true, col.fastMath === true));
       if (at < 0) return `the reference has the row (${printed(row, answer)})${answer.ranks ? ` at ${from === to - 1 ? `position ${from}` : `positions ${from} to ${to - 1}`}` : ""}, and the server does not${both()}`;
       left.splice(at, 1);
     }

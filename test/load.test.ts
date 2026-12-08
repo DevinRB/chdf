@@ -500,6 +500,11 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   // A type has a widest size: each widen is cast back, so the depth is not bounded by the sizes.
   widen: [{ from: "i", nest: (e) => e.widen().cast(t.Int32) }],
   round: [{ from: "f", nest: (e) => e.round(2) }, { from: "d", nest: (e) => e.round(2) }, { from: "i", nest: (e) => e.round(-1) }],
+  ln: [{ from: "f", nest: (e) => e.ln() }],
+  exp: [{ from: "f", nest: (e) => e.exp() }],
+  sqrt: [{ from: "f", nest: (e) => e.sqrt() }],
+  erf: [{ from: "f", nest: (e) => e.erf() }],
+  erfc: [{ from: "f", nest: (e) => e.erfc() }],
   cast: [{ from: "i", nest: (e) => e.cast(t.Int64).cast(t.Int32) }],
   as: [{ from: "f", nest: (e) => e.as(t.Float64) }],
   and: [{ from: "nb", nest: (e, r) => e.and(r.b) }, argument("nb", (e, r) => r.b.and(e))],

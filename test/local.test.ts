@@ -385,4 +385,31 @@ test("decision 0122 [fixture]: LocalFrame inspect/toString summarizes pipeline l
   assert.ok(!logs[0]!.includes("NVDA"), "show(2) should display only top 2 rows");
 });
 
+test("§5.7, decision 0127 [fixture]: toLocal() evaluates core scalar math built-ins (ln, exp, sqrt, erf, erfc) with IEEE 754 precision and NULL propagation", async () => {
+  const { fromCsv } = await import("../src/io.ts");
+  const tbl = fromCsv("x\n1.0\n0.0\n-1.0\n4.0\n\n", {
+    columns: { x: t.Nullable(t.Float64) },
+  });
+  const res = toLocal(tbl)
+    .assign((r) => ({
+      l: r.x.ln(),
+      e: r.x.exp(),
+      sq: r.x.sqrt(),
+      ef: r.x.erf(),
+      efc: r.x.erfc(),
+    }))
+    .collect();
+  assert.ok(Math.abs((res.col("l").get(0) as number) - 0) < 1e-15);
+  assert.ok(Math.abs((res.col("e").get(0) as number) - Math.E) < 1e-15);
+  assert.ok(Math.abs((res.col("sq").get(0) as number) - 1) < 1e-15);
+  assert.ok(Math.abs((res.col("ef").get(0) as number) - 0.8427007929497149) < 1e-14);
+  assert.ok(Math.abs((res.col("efc").get(0) as number) - 0.15729920705028513) < 1e-14);
+  assert.equal(res.col("l").get(1), -Infinity);
+  assert.ok(Number.isNaN(res.col("l").get(2) as number));
+  assert.ok(Number.isNaN(res.col("sq").get(2) as number));
+  assert.ok(Math.abs((res.col("efc").get(3) as number) - 1.5417257900280018e-8) < 1e-22);
+  assert.equal(res.col("l").get(4), null);
+  assert.equal(res.col("efc").get(4), null);
+});
+
 
