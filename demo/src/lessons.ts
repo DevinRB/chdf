@@ -1,17 +1,18 @@
-// 8 progressive hands-on lessons across 3 lifecycle phases (Explore & Research -> Declarative -> Stamp & Publish)
-// and 6 scratchpad starter recipes for the chdf interactive playground.
+// 10 progressive hands-on lessons across 4 phases (Explore & Research -> Declarative -> Stamp & Publish -> Domain Packs)
+// and 10 scratchpad starter recipes (including @chdf/chdf/packs/qf and @chdf/chdf/packs/otel) for the chdf playground.
 // Every snippet is verified against the real ClickHouse Playground catalog schemas:
 // default.uk_price_paid, default.github_events, default.stock, default.hackernews, default.hackernews_history.
 
 import type { LessonDiagramId } from "./diagrams.ts";
 import type { CompileOutcome, LiveRunOutcome } from "./sandbox.ts";
 
-export type LessonPhase = "explore" | "declarative" | "publish";
+export type LessonPhase = "explore" | "declarative" | "publish" | "packs";
 
 export const LESSON_PHASES = [
   { id: "explore", label: "Explore & Research" },
   { id: "declarative", label: "Declarative" },
   { id: "publish", label: "Stamp & Publish" },
+  { id: "packs", label: "Domain Packs" },
 ] as const;
 
 export interface LessonQuickAction {
@@ -854,6 +855,285 @@ seal({ uk_county_report: countyReport }, { target: "endpoints" })`,
       ctx.liveRun?.ok === true &&
       (ctx.openedSealTab === true || ctx.openedProvenanceTab === true || ctx.usedLocalMode === true),
   },
+
+  // ---- Phase 4: Domain Packs (Steps 9-10) -----------------------------------
+  {
+    id: "pack-qf-analytics",
+    phase: "packs",
+    step: 9,
+    title: "Quantitative Finance Pack (qf)",
+    shortTitle: "Quant Finance (qf)",
+    table: "default.stock",
+    tableLabel: "stock · 14.9M rows · @chdf/chdf/packs/qf",
+    laws: ["S1", "S12", "S17", "L10"],
+    summary:
+      "The optional `@chdf/chdf/packs/qf` pack compiles closed-form Black-Scholes Greeks, MoontowerMeta volatility analytics (VRP, implied daily move, vol drag, Kelly sizing), Parkinson range vol, realized vol, drawdowns, and Sharpe ratios straight into one ClickHouse `SELECT`.",
+    prompt:
+      "Click **Run Live** to compute 21-day annualized realized volatility, Parkinson high-low volatility, and underwater drawdown on AAPL & MSFT from `default.stock` (14.9M rows), then try **Black-Scholes Greeks & VRP** or **Sharpe Ratio (252d)**.",
+    hint:
+      "Type `qf.` in the editor to browse all 21 quantitative finance helpers with full TypeScript autocomplete.",
+    aside:
+      "Every `qf.*` helper builds pure chdf AST expressions and pipelines—zero runtime dependencies, zero post-processing loops, and full causal / total-order verification (`S1`, `S17`).",
+    refs: refsFor(["S1", "S12", "S17", "L10"]),
+    starterCode: `// Step 9 — Quantitative Finance Pack (@chdf/chdf/packs/qf)
+// Computes 21-day annualized realized vol, Parkinson high/low vol, and drawdown
+// over 14.9M stock rows in one ClickHouse SELECT.
+db.default.stock
+  .withRoles({ uniqueOrder: true })
+  .filter(
+    (r) => r.symbol.isIn(["AAPL", "MSFT"]),
+    (r) => r.date.ge("2006-01-01"),
+  )
+  .pipe(qf.realizedVol({ price: "price", orderBy: "date", by: "symbol", rows: 21, as: "rv21" }))
+  .pipe(qf.parkinsonVol({ high: "high", low: "low", orderBy: "date", by: "symbol", rows: 21, as: "pk21" }))
+  .pipe(qf.drawdown({ value: "price", by: "symbol", orderBy: "date" }))
+  .select("symbol", "date", "price", "rv21", "pk21", "drawdown")
+  .sortBy(desc("date"), "symbol")
+  .limit(12)`,
+    solutionCode: `db.default.stock
+  .withRoles({ uniqueOrder: true })
+  .filter(
+    (r) => r.symbol.isIn(["AAPL", "MSFT"]),
+    (r) => r.date.ge("2006-01-01"),
+  )
+  .pipe(qf.realizedVol({ price: "price", orderBy: "date", by: "symbol", rows: 21, as: "rv21" }))
+  .pipe(qf.parkinsonVol({ high: "high", low: "low", orderBy: "date", by: "symbol", rows: 21, as: "pk21" }))
+  .pipe(qf.drawdown({ value: "price", by: "symbol", orderBy: "date" }))
+  .select("symbol", "date", "price", "rv21", "pk21", "drawdown")
+  .sortBy(desc("date"), "symbol")
+  .limit(12)`,
+    quickActions: [
+      {
+        id: "qf-bs-greeks-vrp",
+        label: "Black-Scholes Greeks & VRP",
+        description: "In-SQL Greeks, implied daily move & vol risk premium",
+        code: `// Black-Scholes Greeks + MoontowerMeta daily move, VRP & vol drag in ClickHouse SQL
+conn.inline(
+  [
+    { sym: "AAPL", spot: 185, strike: 185, ttm: 30 / 365, iv: 0.28, rv: 0.22 },
+    { sym: "NVDA", spot: 130, strike: 135, ttm: 30 / 365, iv: 0.52, rv: 0.44 },
+    { sym: "MSFT", spot: 420, strike: 425, ttm: 45 / 365, iv: 0.24, rv: 0.19 },
+    { sym: "SPY",  spot: 520, strike: 520, ttm: 14 / 365, iv: 0.14, rv: 0.11 },
+  ],
+  { sym: t.String, spot: t.Float64, strike: t.Float64, ttm: t.Float64, iv: t.Float64, rv: t.Float64 },
+).assign((r) => {
+  const g = qf.bsGreeks({ spot: r.spot, strike: r.strike, time: r.ttm, rate: 0.045, vol: r.iv, kind: "call" });
+  const move = qf.impliedDailyMove({ vol: r.iv });
+  const prem = qf.vrp({ impliedVol: r.iv, realizedVol: r.rv });
+  const drag = qf.volDrag({ meanReturn: 0.12, vol: r.iv });
+  return {
+    callPrice: g.price.round(2),
+    delta: g.delta.round(3),
+    gamma: g.gamma.round(4),
+    vega: g.vega.round(2),
+    dailyStdPct: move.dailyStd.mul(100).round(2),
+    vrpVolSpread: prem.volSpread.round(3),
+    geomReturn: drag.geometricReturn.round(3),
+  };
+})`,
+      },
+      {
+        id: "qf-sharpe-stocks",
+        label: "Sharpe Ratio (252d)",
+        description: "Annualized return, vol & Sharpe over default.stock",
+        code: `// Annualized return, volatility, and Sharpe ratio across equities
+db.default.stock
+  .withRoles({ uniqueOrder: true })
+  .filter(
+    (r) => r.symbol.isIn(["AAPL", "MSFT", "IBM", "INTC"]),
+    (r) => r.date.ge("2005-01-01"),
+  )
+  .pipe(ts.returns({ value: "price", by: "symbol", orderBy: "date", kind: "simple", as: "ret" }))
+  .groupBy("symbol")
+  .agg((r) => ({
+    days: r.ret.count(),
+    annReturn: r.ret.mean().mul(252).round(3),
+    annVol: r.ret.std().mul(Math.sqrt(252)).round(3),
+    sharpe: qf.sharpe({ returns: r.ret, riskFree: 0.04 / 252, annualize: 252 }).round(2),
+  }))
+  .sortBy(desc("sharpe"))`,
+      },
+      {
+        id: "qf-stock-vol-reset",
+        label: "Stock Vol & Drawdown",
+        description: "Realized vol, Parkinson vol & drawdown on default.stock",
+        code: `db.default.stock
+  .withRoles({ uniqueOrder: true })
+  .filter(
+    (r) => r.symbol.isIn(["AAPL", "MSFT"]),
+    (r) => r.date.ge("2006-01-01"),
+  )
+  .pipe(qf.realizedVol({ price: "price", orderBy: "date", by: "symbol", rows: 21, as: "rv21" }))
+  .pipe(qf.parkinsonVol({ high: "high", low: "low", orderBy: "date", by: "symbol", rows: 21, as: "pk21" }))
+  .pipe(qf.drawdown({ value: "price", by: "symbol", orderBy: "date" }))
+  .select("symbol", "date", "price", "rv21", "pk21", "drawdown")
+  .sortBy(desc("date"), "symbol")
+  .limit(12)`,
+      },
+    ],
+    defaultInspectorTab: "sql",
+    checkComplete: (ctx) => ctx.liveRun?.ok === true && /\bqf\./.test(ctx.code),
+  },
+  {
+    id: "pack-otel-observability",
+    phase: "packs",
+    step: 10,
+    title: "OpenTelemetry Pack (otel)",
+    shortTitle: "OpenTelemetry (otel)",
+    table: "otel.otel_traces",
+    tableLabel: "inline OTel spans · @chdf/chdf/packs/otel",
+    laws: ["L8", "S11", "S15", "L10"],
+    summary:
+      "The optional `@chdf/chdf/packs/otel` pack targets the standard ClickHouse OpenTelemetry schema (`Timestamp`, `TraceId`, `SpanId`, `ParentSpanId`, `ServiceName`, `Duration`, `StatusCode`) to compile RED metrics, SLO error budgets, Apdex, trace rollups, log correlation, and service dependency maps into one SQL query.",
+    prompt:
+      "Click **Run Live** to execute `otel.redMetrics()` on distributed checkout traces inside ClickHouse, then switch to **Service Dependency Map** (`otel.serviceDependencies`) or **SLO Error Budget** (`otel.sloSummary`).",
+    hint:
+      "Type `otel.` in the editor to explore every tracing and logging helper (`redMetrics`, `sloSummary`, `apdex`, `serviceDependencies`, `traceSummary`, `slowSpans`, `correlateLogs`).",
+    aside:
+      "This lesson binds realistic OTel spans via `conn.inline(...)` so it runs live on `play.clickhouse.com` with zero setup; against your own ClickHouse cluster, swap `spans` for `db.otel.otel_traces`.",
+    refs: refsFor(["L8", "S11", "S15", "L10"]),
+    starterCode: `// Step 10 — OpenTelemetry Pack (@chdf/chdf/packs/otel)
+// Computes Rate, Errors, and Duration (avg / p50 / p95 / p99 ms) per service.
+const spans = conn.inline(
+  [
+    { Timestamp: "2026-10-05T10:00:00.000000000Z", TraceId: "t1", SpanId: "s1", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /checkout", Duration: 85_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:00.010000000Z", TraceId: "t1", SpanId: "s2", ParentSpanId: "s1", ServiceName: "payments", SpanName: "POST /charge",  Duration: 62_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:01.000000000Z", TraceId: "t2", SpanId: "s3", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /checkout", Duration: 420_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+    { Timestamp: "2026-10-05T10:00:01.015000000Z", TraceId: "t2", SpanId: "s4", ParentSpanId: "s3", ServiceName: "payments", SpanName: "POST /charge",  Duration: 390_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+    { Timestamp: "2026-10-05T10:00:02.000000000Z", TraceId: "t3", SpanId: "s5", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /catalog",  Duration: 18_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:02.005000000Z", TraceId: "t3", SpanId: "s6", ParentSpanId: "s5", ServiceName: "catalog",  SpanName: "SELECT items",  Duration: 11_000_000n,  StatusCode: "STATUS_CODE_OK" },
+  ],
+  {
+    Timestamp: t.DateTime64(9, "UTC"),
+    TraceId: t.String,
+    SpanId: t.String,
+    ParentSpanId: t.String,
+    ServiceName: t.String,
+    SpanName: t.String,
+    Duration: t.Int64,
+    StatusCode: t.String,
+  },
+);
+
+spans
+  .pipe(otel.redMetrics({ by: ["ServiceName"] }))
+  .sortBy("ServiceName")`,
+    solutionCode: `const spans = conn.inline(
+  [
+    { Timestamp: "2026-10-05T10:00:00.000000000Z", TraceId: "t1", SpanId: "s1", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /checkout", Duration: 85_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:00.010000000Z", TraceId: "t1", SpanId: "s2", ParentSpanId: "s1", ServiceName: "payments", SpanName: "POST /charge",  Duration: 62_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:01.000000000Z", TraceId: "t2", SpanId: "s3", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /checkout", Duration: 420_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+    { Timestamp: "2026-10-05T10:00:01.015000000Z", TraceId: "t2", SpanId: "s4", ParentSpanId: "s3", ServiceName: "payments", SpanName: "POST /charge",  Duration: 390_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+    { Timestamp: "2026-10-05T10:00:02.000000000Z", TraceId: "t3", SpanId: "s5", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /catalog",  Duration: 18_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:02.005000000Z", TraceId: "t3", SpanId: "s6", ParentSpanId: "s5", ServiceName: "catalog",  SpanName: "SELECT items",  Duration: 11_000_000n,  StatusCode: "STATUS_CODE_OK" },
+  ],
+  {
+    Timestamp: t.DateTime64(9, "UTC"),
+    TraceId: t.String,
+    SpanId: t.String,
+    ParentSpanId: t.String,
+    ServiceName: t.String,
+    SpanName: t.String,
+    Duration: t.Int64,
+    StatusCode: t.String,
+  },
+);
+
+spans
+  .pipe(otel.redMetrics({ by: ["ServiceName"] }))
+  .sortBy("ServiceName")`,
+    quickActions: [
+      {
+        id: "otel-service-deps",
+        label: "Service Dependency Map",
+        description: "Self-join parent/child spans into caller -> callee edges",
+        code: `// Directed service dependency graph (caller -> callee calls, errors, avg/p95 ms)
+const spans = conn.inline(
+  [
+    { Timestamp: "2026-10-05T10:00:00.000000000Z", TraceId: "t1", SpanId: "s1", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /checkout", Duration: 85_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:00.010000000Z", TraceId: "t1", SpanId: "s2", ParentSpanId: "s1", ServiceName: "payments", SpanName: "POST /charge",  Duration: 62_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:01.000000000Z", TraceId: "t2", SpanId: "s3", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /checkout", Duration: 420_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+    { Timestamp: "2026-10-05T10:00:01.015000000Z", TraceId: "t2", SpanId: "s4", ParentSpanId: "s3", ServiceName: "payments", SpanName: "POST /charge",  Duration: 390_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+    { Timestamp: "2026-10-05T10:00:02.000000000Z", TraceId: "t3", SpanId: "s5", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /catalog",  Duration: 18_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:02.005000000Z", TraceId: "t3", SpanId: "s6", ParentSpanId: "s5", ServiceName: "catalog",  SpanName: "SELECT items",  Duration: 11_000_000n,  StatusCode: "STATUS_CODE_OK" },
+  ],
+  {
+    Timestamp: t.DateTime64(9, "UTC"),
+    TraceId: t.String,
+    SpanId: t.String,
+    ParentSpanId: t.String,
+    ServiceName: t.String,
+    SpanName: t.String,
+    Duration: t.Int64,
+    StatusCode: t.String,
+  },
+);
+
+otel.serviceDependencies(spans)`,
+      },
+      {
+        id: "otel-slo-budget",
+        label: "SLO Error Budget",
+        description: "SLI attainment, burn rate & remaining budget (<250 ms)",
+        code: `// SLO attainment, burn rate, and remaining error budget (objective 95%, latency <= 250 ms)
+const spans = conn.inline(
+  [
+    { Timestamp: "2026-10-05T10:00:00.000000000Z", TraceId: "t1", SpanId: "s1", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /checkout", Duration: 85_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:00.010000000Z", TraceId: "t1", SpanId: "s2", ParentSpanId: "s1", ServiceName: "payments", SpanName: "POST /charge",  Duration: 62_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:01.000000000Z", TraceId: "t2", SpanId: "s3", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /checkout", Duration: 420_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+    { Timestamp: "2026-10-05T10:00:01.015000000Z", TraceId: "t2", SpanId: "s4", ParentSpanId: "s3", ServiceName: "payments", SpanName: "POST /charge",  Duration: 390_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+    { Timestamp: "2026-10-05T10:00:02.000000000Z", TraceId: "t3", SpanId: "s5", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /catalog",  Duration: 18_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:02.005000000Z", TraceId: "t3", SpanId: "s6", ParentSpanId: "s5", ServiceName: "catalog",  SpanName: "SELECT items",  Duration: 11_000_000n,  StatusCode: "STATUS_CODE_OK" },
+  ],
+  {
+    Timestamp: t.DateTime64(9, "UTC"),
+    TraceId: t.String,
+    SpanId: t.String,
+    ParentSpanId: t.String,
+    ServiceName: t.String,
+    SpanName: t.String,
+    Duration: t.Int64,
+    StatusCode: t.String,
+  },
+);
+
+spans
+  .pipe(otel.sloSummary({ by: ["ServiceName"], objective: 0.95, maxLatencyMs: 250 }))
+  .sortBy("ServiceName")`,
+      },
+      {
+        id: "otel-red-reset",
+        label: "RED Metrics by Service",
+        description: "Rate, errors & p50/p95/p99 latency per service",
+        code: `const spans = conn.inline(
+  [
+    { Timestamp: "2026-10-05T10:00:00.000000000Z", TraceId: "t1", SpanId: "s1", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /checkout", Duration: 85_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:00.010000000Z", TraceId: "t1", SpanId: "s2", ParentSpanId: "s1", ServiceName: "payments", SpanName: "POST /charge",  Duration: 62_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:01.000000000Z", TraceId: "t2", SpanId: "s3", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /checkout", Duration: 420_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+    { Timestamp: "2026-10-05T10:00:01.015000000Z", TraceId: "t2", SpanId: "s4", ParentSpanId: "s3", ServiceName: "payments", SpanName: "POST /charge",  Duration: 390_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+    { Timestamp: "2026-10-05T10:00:02.000000000Z", TraceId: "t3", SpanId: "s5", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /catalog",  Duration: 18_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:02.005000000Z", TraceId: "t3", SpanId: "s6", ParentSpanId: "s5", ServiceName: "catalog",  SpanName: "SELECT items",  Duration: 11_000_000n,  StatusCode: "STATUS_CODE_OK" },
+  ],
+  {
+    Timestamp: t.DateTime64(9, "UTC"),
+    TraceId: t.String,
+    SpanId: t.String,
+    ParentSpanId: t.String,
+    ServiceName: t.String,
+    SpanName: t.String,
+    Duration: t.Int64,
+    StatusCode: t.String,
+  },
+);
+
+spans
+  .pipe(otel.redMetrics({ by: ["ServiceName"] }))
+  .sortBy("ServiceName")`,
+      },
+    ],
+    defaultInspectorTab: "sql",
+    checkComplete: (ctx) => ctx.liveRun?.ok === true && /\botel\./.test(ctx.code),
+  },
 ];
 
 export const RECIPES: readonly Recipe[] = [
@@ -931,6 +1211,113 @@ export const RECIPES: readonly Recipe[] = [
     }),
   )
   .sortBy("date")`,
+  },
+  {
+    id: "qf-stock-vol-drawdown",
+    title: "Stock Volatility & Drawdown",
+    table: "default.stock",
+    badge: "qf pack",
+    description: "21-day annualized realized vol, Parkinson high/low vol, and drawdown on AAPL & MSFT.",
+    code: `db.default.stock
+  .withRoles({ uniqueOrder: true })
+  .filter(
+    (r) => r.symbol.isIn(["AAPL", "MSFT"]),
+    (r) => r.date.ge("2006-01-01"),
+  )
+  .pipe(qf.realizedVol({ price: "price", orderBy: "date", by: "symbol", rows: 21, as: "rv21" }))
+  .pipe(qf.parkinsonVol({ high: "high", low: "low", orderBy: "date", by: "symbol", rows: 21, as: "pk21" }))
+  .pipe(qf.drawdown({ value: "price", by: "symbol", orderBy: "date" }))
+  .select("symbol", "date", "price", "rv21", "pk21", "drawdown")
+  .sortBy(desc("date"), "symbol")
+  .limit(12)`,
+  },
+  {
+    id: "qf-options-greeks-vrp",
+    title: "Options Greeks & Vol Risk Premium",
+    table: "inline.options",
+    badge: "qf.bsGreeks",
+    description: "Black-Scholes Greeks, implied daily move, VRP spread, and volatility drag in SQL.",
+    code: `conn.inline(
+  [
+    { sym: "AAPL", spot: 185, strike: 185, ttm: 30 / 365, iv: 0.28, rv: 0.22 },
+    { sym: "NVDA", spot: 130, strike: 135, ttm: 30 / 365, iv: 0.52, rv: 0.44 },
+    { sym: "MSFT", spot: 420, strike: 425, ttm: 45 / 365, iv: 0.24, rv: 0.19 },
+    { sym: "SPY",  spot: 520, strike: 520, ttm: 14 / 365, iv: 0.14, rv: 0.11 },
+  ],
+  { sym: t.String, spot: t.Float64, strike: t.Float64, ttm: t.Float64, iv: t.Float64, rv: t.Float64 },
+).assign((r) => {
+  const g = qf.bsGreeks({ spot: r.spot, strike: r.strike, time: r.ttm, rate: 0.045, vol: r.iv, kind: "call" });
+  const move = qf.impliedDailyMove({ vol: r.iv });
+  const prem = qf.vrp({ impliedVol: r.iv, realizedVol: r.rv });
+  return {
+    callPrice: g.price.round(2),
+    delta: g.delta.round(3),
+    gamma: g.gamma.round(4),
+    vega: g.vega.round(2),
+    dailyStdPct: move.dailyStd.mul(100).round(2),
+    vrpVolSpread: prem.volSpread.round(3),
+  };
+})`,
+  },
+  {
+    id: "otel-red-metrics",
+    title: "OTel RED Metrics by Service",
+    table: "otel.otel_traces",
+    badge: "otel pack",
+    description: "Rate, error rate, and avg/p50/p95/p99 latency from OpenTelemetry trace spans.",
+    code: `const spans = conn.inline(
+  [
+    { Timestamp: "2026-10-05T10:00:00.000000000Z", TraceId: "t1", SpanId: "s1", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /checkout", Duration: 85_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:00.010000000Z", TraceId: "t1", SpanId: "s2", ParentSpanId: "s1", ServiceName: "payments", SpanName: "POST /charge",  Duration: 62_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:01.000000000Z", TraceId: "t2", SpanId: "s3", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /checkout", Duration: 420_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+    { Timestamp: "2026-10-05T10:00:01.015000000Z", TraceId: "t2", SpanId: "s4", ParentSpanId: "s3", ServiceName: "payments", SpanName: "POST /charge",  Duration: 390_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+    { Timestamp: "2026-10-05T10:00:02.000000000Z", TraceId: "t3", SpanId: "s5", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /catalog",  Duration: 18_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:02.005000000Z", TraceId: "t3", SpanId: "s6", ParentSpanId: "s5", ServiceName: "catalog",  SpanName: "SELECT items",  Duration: 11_000_000n,  StatusCode: "STATUS_CODE_OK" },
+  ],
+  {
+    Timestamp: t.DateTime64(9, "UTC"),
+    TraceId: t.String,
+    SpanId: t.String,
+    ParentSpanId: t.String,
+    ServiceName: t.String,
+    SpanName: t.String,
+    Duration: t.Int64,
+    StatusCode: t.String,
+  },
+);
+
+spans
+  .pipe(otel.redMetrics({ by: ["ServiceName"] }))
+  .sortBy("ServiceName")`,
+  },
+  {
+    id: "otel-service-map",
+    title: "OTel Service Dependency Map",
+    table: "otel.otel_traces",
+    badge: "otel.deps",
+    description: "Self-join parent and child spans to compute caller -> callee edges, errors, and p95 ms.",
+    code: `const spans = conn.inline(
+  [
+    { Timestamp: "2026-10-05T10:00:00.000000000Z", TraceId: "t1", SpanId: "s1", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /checkout", Duration: 85_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:00.010000000Z", TraceId: "t1", SpanId: "s2", ParentSpanId: "s1", ServiceName: "payments", SpanName: "POST /charge",  Duration: 62_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:01.000000000Z", TraceId: "t2", SpanId: "s3", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /checkout", Duration: 420_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+    { Timestamp: "2026-10-05T10:00:01.015000000Z", TraceId: "t2", SpanId: "s4", ParentSpanId: "s3", ServiceName: "payments", SpanName: "POST /charge",  Duration: 390_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+    { Timestamp: "2026-10-05T10:00:02.000000000Z", TraceId: "t3", SpanId: "s5", ParentSpanId: "",   ServiceName: "gateway",  SpanName: "GET /catalog",  Duration: 18_000_000n,  StatusCode: "STATUS_CODE_OK" },
+    { Timestamp: "2026-10-05T10:00:02.005000000Z", TraceId: "t3", SpanId: "s6", ParentSpanId: "s5", ServiceName: "catalog",  SpanName: "SELECT items",  Duration: 11_000_000n,  StatusCode: "STATUS_CODE_OK" },
+  ],
+  {
+    Timestamp: t.DateTime64(9, "UTC"),
+    TraceId: t.String,
+    SpanId: t.String,
+    ParentSpanId: t.String,
+    ServiceName: t.String,
+    SpanName: t.String,
+    Duration: t.Int64,
+    StatusCode: t.String,
+  },
+);
+
+otel.serviceDependencies(spans)`,
   },
   {
     id: "hackernews-top-stories",

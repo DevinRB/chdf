@@ -102,6 +102,8 @@ import type {
   toNdjson as _toNdjson,
   toTsv as _toTsv,
 } from "chdf/io";
+import type { qf as _qf } from "chdf/packs/qf";
+import type { otel as _otel } from "chdf/packs/otel";
 import type { Playground } from "./playground.catalog";
 
 declare global {
@@ -142,6 +144,10 @@ declare global {
   const ts: typeof _ts;
   /** Overflow-free exact Int256 statistics (\`exact.std\`, \`exact.var\`, \`exact.cov\`, \`exact.wavg\`). */
   const exact: typeof _exact;
+  /** Quantitative finance & volatility analytics pack (\`qf.realizedVol\`, \`qf.parkinsonVol\`, \`qf.drawdown\`, \`qf.sharpe\`, \`qf.bsGreeks\`, \`qf.vrp\`, \`qf.impliedDailyMove\`, \`qf.volDrag\`, \`qf.kellyFraction\`). */
+  const qf: typeof _qf;
+  /** OpenTelemetry traces, logs, and metrics analytics pack (\`otel.redMetrics\`, \`otel.sloSummary\`, \`otel.apdex\`, \`otel.serviceDependencies\`, \`otel.traceSummary\`, \`otel.logSummary\`, \`otel.correlateLogs\`). */
+  const otel: typeof _otel;
   /** Zero-network local execution over a fetched Table. */
   const toLocal: typeof _toLocal;
   /** Parse RFC-4180 CSV text into an immutable Table for \`toLocal()\` (0 B network). */
@@ -605,6 +611,8 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "rolesOf",
   "ts",
   "exact",
+  "qf",
+  "otel",
   "toLocal",
   "fromCsv",
   "fromTsv",

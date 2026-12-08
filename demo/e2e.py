@@ -70,13 +70,23 @@ def get_suggest_labels(page) -> list[str]:
 def run_live_and_wait(page, expected_kind: str = "table", timeout_ms: int = 35000) -> None:
     page.evaluate("() => { window.__chdfE2ePrevLive = window.__chdfDemo.liveOutcome || null; }")
     page.locator('[data-testid="run-btn"]').click()
-    page.wait_for_function(
-        """() => {
-          const cur = window.__chdfDemo.liveOutcome;
-          return cur && cur !== window.__chdfE2ePrevLive;
-        }""",
-        timeout=timeout_ms,
-    )
+    try:
+        page.wait_for_function(
+            """() => {
+              const cur = window.__chdfDemo.liveOutcome;
+              return cur && cur !== window.__chdfE2ePrevLive;
+            }""",
+            timeout=timeout_ms,
+        )
+    except Exception as exc:
+        diag = page.evaluate("""() => ({
+          telemetry: document.querySelector('[data-testid="telemetry-bar"]')?.textContent?.trim(),
+          runBtnDisabled: document.querySelector('[data-testid="run-btn"]')?.disabled,
+          cancelVisible: document.querySelector('#cancel-btn')?.style?.display,
+          liveOutcome: window.__chdfDemo.liveOutcome ? { kind: window.__chdfDemo.liveOutcome.kind, error: window.__chdfDemo.liveOutcome.error } : null,
+          sameRef: window.__chdfDemo.liveOutcome === window.__chdfE2ePrevLive,
+        })""")
+        raise RuntimeError(f"run_live_and_wait timed out ({exc}); diag={diag}") from exc
     actual = page.evaluate("() => ({ kind: window.__chdfDemo.liveOutcome?.kind, error: window.__chdfDemo.liveOutcome?.error })")
     assert actual["kind"] == expected_kind, f"Expected liveOutcome.kind={expected_kind!r}, got {actual}"
 
@@ -126,17 +136,18 @@ def main() -> None:
                 ("phase-explore", "Explore & Research"),
                 ("phase-declarative", "Declarative"),
                 ("phase-publish", "Stamp & Publish"),
+                ("phase-packs", "Domain Packs"),
             ]:
                 el = page.locator(f'[data-testid="{phase_id}"]')
                 assert el.is_visible(), f"Phase divider {phase_id} not visible"
                 txt = el.inner_text().strip()
                 assert expected_label.lower() in txt.lower(), f"Expected {expected_label!r} in {phase_id}, got {txt!r}"
-            for step_num in range(1, 9):
+            for step_num in range(1, 11):
                 step_el = page.locator(f'[data-testid="lesson-step-{step_num}"]')
                 assert step_el.is_visible(), f"Lesson step {step_num} not visible"
             progress_text = page.locator(".rail-progress").inner_text().strip()
-            assert "/ 8" in progress_text, f"Expected '/ 8' rail progress counter, got {progress_text!r}"
-            print(f"[1b] Rail phases (3) and steps (1..8) verified, progress: {progress_text}")
+            assert "/ 10" in progress_text, f"Expected '/ 10' rail progress counter, got {progress_text!r}"
+            print(f"[1b] Rail phases (4) and steps (1..10) verified, progress: {progress_text}")
 
             # 2. Real Monaco TypeScript Autocomplete checks
             # 2a. Table completion on `db.default.`
@@ -637,6 +648,44 @@ def main() -> None:
                     f"DevTools Console live execution failed: {devtools_live}"
                 )
                 print(f"[10e] DevTools Console live query & chdf.lastTable OK ({devtools_live})")
+
+                # 10f. Lesson 9 — Quantitative Finance pack (`qf`: realizedVol, parkinsonVol, drawdown, bsGreeks, vrp)
+                page.locator('[data-testid="lesson-step-9"]').click()
+                time.sleep(0.25)
+                run_live_and_wait(page, "table")
+                qf_stock_cols = page.evaluate("() => (window.__chdfDemo.liveOutcome?.columns || []).map(c => c.name)")
+                assert "rv21" in qf_stock_cols and "pk21" in qf_stock_cols and "drawdown" in qf_stock_cols, (
+                    f"Lesson 9 qf stock missing vol/drawdown cols: {qf_stock_cols}"
+                )
+                print(f"[10f] Lesson 9 qf stock vol & drawdown live OK: {qf_stock_cols}")
+
+                page.locator('[data-testid="quick-action-qf-bs-greeks-vrp"]').click()
+                time.sleep(0.25)
+                run_live_and_wait(page, "table")
+                qf_opt_cols = page.evaluate("() => (window.__chdfDemo.liveOutcome?.columns || []).map(c => c.name)")
+                assert "callPrice" in qf_opt_cols and "delta" in qf_opt_cols and "vrpVolSpread" in qf_opt_cols, (
+                    f"Lesson 9 qf Greeks/VRP missing cols: {qf_opt_cols}"
+                )
+                print(f"[10g] Lesson 9 qf Black-Scholes Greeks & VRP live OK: {qf_opt_cols}")
+
+                # 10h. Lesson 10 — OpenTelemetry pack (`otel`: redMetrics, serviceDependencies, sloSummary)
+                page.locator('[data-testid="lesson-step-10"]').click()
+                time.sleep(0.25)
+                run_live_and_wait(page, "table")
+                otel_red_cols = page.evaluate("() => (window.__chdfDemo.liveOutcome?.columns || []).map(c => c.name)")
+                assert "ServiceName" in otel_red_cols and "requests" in otel_red_cols and "p95_ms" in otel_red_cols, (
+                    f"Lesson 10 otel RED missing cols: {otel_red_cols}"
+                )
+                print(f"[10h] Lesson 10 otel RED metrics live OK: {otel_red_cols}")
+
+                page.locator('[data-testid="quick-action-otel-service-deps"]').click()
+                time.sleep(0.25)
+                run_live_and_wait(page, "table")
+                otel_dep_cols = page.evaluate("() => (window.__chdfDemo.liveOutcome?.columns || []).map(c => c.name)")
+                assert "caller" in otel_dep_cols and "callee" in otel_dep_cols and "calls" in otel_dep_cols, (
+                    f"Lesson 10 otel serviceDependencies missing cols: {otel_dep_cols}"
+                )
+                print(f"[10i] Lesson 10 otel service dependency map live OK: {otel_dep_cols}")
 
             assert len(console_errors) == 0, f"Console errors on root: {console_errors}"
             assert len(page_errors) == 0, f"Page errors on root: {page_errors}"
