@@ -72,6 +72,10 @@
       "types": "./dist/packs/otel.d.ts",
       "import": "./dist/packs/otel.js"
     },
+    "./packs/macro": {
+      "types": "./dist/packs/macro.d.ts",
+      "import": "./dist/packs/macro.js"
+    },
     "./ts-plugin": {
       "types": "./dist/ts-plugin.d.ts",
       "import": "./dist/ts-plugin.js",
