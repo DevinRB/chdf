@@ -1,15 +1,19 @@
-// Quantitative finance pack (`@chdf/chdf/packs/qf`, §3.2, §5.6; #49, decision 0113).
+// Quantitative finance pack (`@chdf/chdf/packs/qf`, §3.2, §5.6; #49, decisions 0113, 0115, 0124).
 //
 // Pure functions expanding eagerly to core chdf Expr, Agg, and Frame nodes:
 // - Symbolic differentiation (`diff`, `grad`) over core numeric Expr ASTs with constant folding
 // - Black-Scholes-Merton normal PDF/CDF, European option pricing, and analytical Greeks (`normPdf`, `normCdf`, `bsPrice`, `bsGreeks`)
-// - Linear-AST Newton-Raphson root solver & Black-Scholes implied volatility with structured diagnostics (`solveRoot`, `impliedVol`)
-// - Causal microstructure & portfolio transforms (`executionVsMid`, `drawdown`, `realizedVol`, `sharpe`)
+// - Linear-AST Newton-Raphson root solver & implied volatility with structured diagnostics (`solveRoot`, `impliedVol`)
+// - Causal microstructure, volatility surface/regime, sizing, and portfolio transforms (`executionVsMid`, `drawdown`, `realizedVol`, `sharpe`, ...)
+// - Fixed income & yield curve (`bondPrice`, `bondMetrics`, `bondYtm`, `forwardRate`, `curveButterfly`, `carryRolldown`)
+// - Credit risk (`creditTriangle`, `cdsBasis`, `dts`, `zSpread`, `mertonCredit`)
+// - Portfolio & risk parity (`volTargetWeights`, `rollingBeta`, `sortino`, `calmar`, `informationRatio`)
 //
 // Zero runtime dependencies, zero prototype patching, zero custom IR nodes.
 //
 // Citations:
 // - Volatility surface, term-structure, event-variance, regime, and sizing notes: https://moontowermeta.com/
+// - Merton (1974), Ben Dor et al. (2007), CME Group Treasury/DV01 & Bridgewater All Weather: see `spec/financial-packs.md`.
 
 import type {
   Agg,
@@ -390,6 +394,260 @@ export interface KellyResult {
   readonly expectedGrowth: QfFloatExpr;
 }
 
+export interface BondPriceOptions {
+  /** Annual coupon rate as a decimal (e.g. `0.05` for 5%). */
+  readonly couponRate: QfNumInput;
+  /** Yield to maturity as a decimal (e.g. `0.04` for 4%). */
+  readonly yield: QfNumInput;
+  /** Time to maturity in years (`T > 0`; total periods `N = frequency * maturity`). */
+  readonly maturity: QfNumInput;
+  /** Face / par value (default `100`). */
+  readonly face?: QfNumInput;
+  /** Coupon payments per year (default `2` for semiannual). */
+  readonly frequency?: QfNumInput;
+}
+
+export interface BondMetrics {
+  readonly price: QfFloatExpr;
+  readonly macaulayDuration: QfFloatExpr;
+  readonly modifiedDuration: QfFloatExpr;
+  readonly dv01: QfFloatExpr;
+  readonly convexity: QfFloatExpr;
+}
+
+export interface BondYtmOptions {
+  /** Column name or constant for observed bond clean price. */
+  readonly price: string | number;
+  /** Column name or constant for annual coupon rate (decimal). */
+  readonly couponRate: string | number;
+  /** Column name or constant for time to maturity in years. */
+  readonly maturity: string | number;
+  /** Column name or constant for face / par value (default `100`). */
+  readonly face?: string | number;
+  /** Column name or constant for coupon frequency per year (default `2`). */
+  readonly frequency?: string | number;
+  /** Output column base name (default `"ytm"`, emitting `"ytm"`, `"ytm_residual"`, `"ytm_converged"`). */
+  readonly as?: string;
+  /** Optional fixed initial yield guess (when omitted, uses current-yield + pull-to-par approximation). */
+  readonly initial?: number;
+  /** Lower clamp bound for yield (default `-0.99`). */
+  readonly min?: number;
+  /** Upper clamp bound for yield (default `5.0`). */
+  readonly max?: number;
+  /** Newton-Raphson iterations (`1..16`, default `8`). */
+  readonly iterations?: number;
+  /** Absolute price residual tolerance (default `1e-8`). */
+  readonly tolerance?: number;
+}
+
+export interface ForwardRateOptions {
+  readonly nearRate: QfNumInput;
+  readonly farRate: QfNumInput;
+  readonly nearTime: QfNumInput;
+  readonly farTime: QfNumInput;
+  /** Compounding convention: `"continuous"` (default) or `"annual"`. */
+  readonly compounding?: "continuous" | "annual";
+}
+
+export interface CurveButterflyOptions {
+  readonly short: QfNumInput;
+  readonly belly: QfNumInput;
+  readonly long: QfNumInput;
+  /** Weight on the short wing (default `1`). */
+  readonly shortWeight?: QfNumInput;
+  /** Weight on the long wing (default `1`). */
+  readonly longWeight?: QfNumInput;
+}
+
+export interface CurveButterflyResult {
+  readonly slope: QfFloatExpr;
+  readonly butterfly: QfFloatExpr;
+}
+
+export interface CarryRolldownOptions {
+  readonly yield: QfNumInput;
+  readonly financingRate: QfNumInput;
+  readonly modifiedDuration: QfNumInput;
+  readonly rolledYield: QfNumInput;
+  /** Holding horizon in years (e.g. `0.25` for 3M, `1` for 1Y). */
+  readonly dt: QfNumInput;
+}
+
+export interface CarryRolldownResult {
+  readonly carry: QfFloatExpr;
+  readonly rolldown: QfFloatExpr;
+  readonly total: QfFloatExpr;
+}
+
+export interface CreditTriangleOptions {
+  /** Credit spread as a decimal (e.g. `0.015` for 150 bps). */
+  readonly spread: QfNumInput;
+  /** Assumed recovery rate in `[0, 1)` (default `0.4`). */
+  readonly recovery?: QfNumInput;
+  /** Horizon in years `>= 0` (default `1`). */
+  readonly horizon?: QfNumInput;
+}
+
+export interface CreditTriangleResult {
+  readonly lgd: QfFloatExpr;
+  readonly hazardRate: QfFloatExpr;
+  readonly survivalProb: QfFloatExpr;
+  readonly defaultProb: QfFloatExpr;
+}
+
+export interface CdsBasisOptions {
+  readonly cdsSpread: QfNumInput;
+  readonly bondSpread: QfNumInput;
+}
+
+export interface DtsOptions {
+  readonly spreadDuration: QfNumInput;
+  readonly spread: QfNumInput;
+}
+
+export interface ZSpreadCashFlow {
+  /** Cash-flow payment time in years (column name or constant). */
+  readonly time: string | number;
+  /** Cash-flow amount (column name or constant). */
+  readonly cashFlow: string | number;
+  /** Zero rate at this tenor (column name or constant). */
+  readonly zeroRate: string | number;
+}
+
+export interface ZSpreadCommonOptions {
+  /** Column name or constant for observed bond market price. */
+  readonly price: string | number;
+  /** Output column base name (default `"z_spread"`, emitting `"z_spread"`, `"z_spread_residual"`, `"z_spread_converged"`). */
+  readonly as?: string;
+  /** Initial spread guess (default `0.01` for schedules, or YTM approximation minus `zeroRate` for bonds). */
+  readonly initial?: number;
+  /** Lower clamp bound for spread (default `-0.5`). */
+  readonly min?: number;
+  /** Upper clamp bound for spread (default `5.0`). */
+  readonly max?: number;
+  /** Newton-Raphson iterations (`1..16`, default `8`). */
+  readonly iterations?: number;
+  /** Absolute price residual tolerance (default `1e-8`). */
+  readonly tolerance?: number;
+}
+
+export interface ZSpreadBondOptions extends ZSpreadCommonOptions {
+  readonly couponRate: string | number;
+  readonly maturity: string | number;
+  readonly zeroRate: string | number;
+  readonly face?: string | number;
+  readonly frequency?: string | number;
+  readonly cashFlows?: undefined;
+}
+
+export interface ZSpreadScheduleOptions extends ZSpreadCommonOptions {
+  /** Explicit fixed-tenor cash-flow schedule discounted along a zero curve. */
+  readonly cashFlows: readonly ZSpreadCashFlow[];
+  /** Discounting convention: `"continuous"` (default) or `"periodic"`. */
+  readonly compounding?: "continuous" | "periodic";
+  /** Compounding frequency per year when `compounding: "periodic"` (default `2`). */
+  readonly frequency?: number;
+}
+
+export type ZSpreadOptions = ZSpreadBondOptions | ZSpreadScheduleOptions;
+
+export interface MertonCreditOptions {
+  /** Firm asset value `V > 0`. */
+  readonly assetValue: QfNumInput;
+  /** Face value of zero-coupon debt `D > 0`. */
+  readonly debt: QfNumInput;
+  /** Risk-free interest rate `r` (continuous annualized). */
+  readonly rate: QfNumInput;
+  /** Asset return volatility `sigma_V > 0`. */
+  readonly assetVol: QfNumInput;
+  /** Horizon / debt maturity `T > 0` in years. */
+  readonly time: QfNumInput;
+  /** Physical asset drift `mu` for Distance-to-Default and physical PD (defaults to `rate`). */
+  readonly drift?: QfNumInput;
+}
+
+export interface MertonCreditResult {
+  readonly equityValue: QfFloatExpr;
+  readonly debtValue: QfFloatExpr;
+  readonly d1: QfFloatExpr;
+  readonly d2: QfFloatExpr;
+  readonly distanceToDefault: QfFloatExpr;
+  readonly riskNeutralPd: QfFloatExpr;
+  readonly physicalPd: QfFloatExpr;
+  readonly impliedSpread: QfFloatExpr;
+}
+
+export interface VolTargetWeightsOptions<
+  S extends Schema = DynamicSchema,
+  K extends NumericKey<S> = NumericKey<S>,
+> {
+  readonly price: K;
+  /** Asset / entity partition column(s) for trailing volatility. */
+  readonly by: (keyof S & string) | readonly (keyof S & string)[];
+  /** Time column for temporal windowing and cross-sectional date partitioning. */
+  readonly on?: TemporalKey<S>;
+  /** Order column / specification (when `on` is omitted, its leading column name partitions cross-sectional dates). */
+  readonly orderBy?: OrderSpec;
+  readonly window?: FixedDurationInput;
+  readonly rows?: number;
+  readonly minPeriods?: number;
+  readonly annualize?: number;
+  readonly ddof?: 0 | 1;
+  readonly method?: "log" | "simple";
+  readonly zeroMean?: boolean;
+  /** Optional risk-budget column name (default uniform `1` per asset). */
+  readonly budget?: keyof S & string;
+  /** Optional annualized portfolio target volatility for diagonal-vol leverage scaling. */
+  readonly targetVol?: number;
+  /** Optional maximum total leverage cap when `targetVol` is set. */
+  readonly maxLeverage?: number;
+  /** Output column name prefix (default `""`). */
+  readonly prefix?: string;
+}
+
+export interface RollingBetaOptions<
+  S extends Schema = DynamicSchema,
+  A extends NumericKey<S> = NumericKey<S>,
+  F extends NumericKey<S> = NumericKey<S>,
+> {
+  readonly assetReturn: A;
+  readonly factorReturn: F;
+  readonly on?: TemporalKey<S>;
+  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  readonly orderBy?: OrderSpec;
+  readonly window?: FixedDurationInput;
+  readonly rows?: number;
+  readonly minPeriods?: number;
+  /** Output column name prefix (default `""`), emitting `<prefix>beta`, `<prefix>alpha`, `<prefix>residual`. */
+  readonly prefix?: string;
+}
+
+export interface SortinoOptions {
+  readonly returns: QfNumInput;
+  /** Per-period risk-free rate (default `0`). */
+  readonly riskFree?: number;
+  /** Per-period Minimum Acceptable Return (defaults to `riskFree`). */
+  readonly mar?: number;
+  /** Annualization factor (periods per year, default `252`). */
+  readonly annualize?: number;
+}
+
+export interface CalmarOptions {
+  readonly returns: QfNumInput;
+  /** Drawdown percentage series (non-positive, e.g. `drawdown_pct`). */
+  readonly drawdown: QfNumInput;
+  /** Annualization factor (periods per year, default `252`). */
+  readonly annualize?: number;
+}
+
+export interface InformationRatioOptions {
+  readonly returns: QfNumInput;
+  readonly benchmark: QfNumInput;
+  /** Annualization factor (periods per year, default `252`). */
+  readonly annualize?: number;
+  readonly ddof?: 0 | 1;
+}
+
 export interface QfNamespace {
   readonly diff: typeof diff;
   readonly grad: typeof grad;
@@ -416,6 +674,22 @@ export interface QfNamespace {
   readonly parkinsonVol: typeof parkinsonVol;
   readonly volDrag: typeof volDrag;
   readonly kellyFraction: typeof kellyFraction;
+  readonly bondPrice: typeof bondPrice;
+  readonly bondMetrics: typeof bondMetrics;
+  readonly bondYtm: typeof bondYtm;
+  readonly forwardRate: typeof forwardRate;
+  readonly curveButterfly: typeof curveButterfly;
+  readonly carryRolldown: typeof carryRolldown;
+  readonly creditTriangle: typeof creditTriangle;
+  readonly cdsBasis: typeof cdsBasis;
+  readonly dts: typeof dts;
+  readonly zSpread: typeof zSpread;
+  readonly mertonCredit: typeof mertonCredit;
+  readonly volTargetWeights: typeof volTargetWeights;
+  readonly rollingBeta: typeof rollingBeta;
+  readonly sortino: typeof sortino;
+  readonly calmar: typeof calmar;
+  readonly informationRatio: typeof informationRatio;
 }
 
 const INV_SQRT_2PI = 1 / Math.sqrt(2 * Math.PI);
@@ -1262,7 +1536,7 @@ export const realizedVol: <S extends Schema, K extends NumericKey<S>, As extends
           .assign((r) => {
             const m = r[scratchMeanSq]!.cast(t.Float64);
             return {
-              [outCol]: when([[m.notNull().and(m.ge(0)), callFloat("sqrt", m).mul(scale)]], null),
+              [outCol]: when([[m.notNull().and(m.ge(0)), m.pow(0.5).mul(scale)]], null),
             };
           })
           .untyped()
@@ -1840,6 +2114,800 @@ export const kellyFraction: (opts: KellyOptions) => KellyResult = takes(
   },
 );
 
+// ---------------------------------------------------------------------------
+// 6. Fixed Income & Yield Curve (spec/financial-packs.md §3.1, decision 0124)
+// ---------------------------------------------------------------------------
+
+function colOrConst(r: Readonly<Record<string, unknown>>, spec: string | number, label: string): QfFloatExpr {
+  return asFloatExpr(typeof spec === "number" ? spec : (r[ident(spec)] as QfNumInput), label);
+}
+
+function orderTimeCol(orderBy: OrderSpec | undefined, on: string | undefined, label: string): string {
+  if (on !== undefined) return ident(on);
+  if (orderBy !== undefined) {
+    const first = Array.isArray(orderBy) ? orderBy[0] : orderBy;
+    if (typeof first === "string") return ident(first);
+    if (first && typeof first === "object" && "by" in first && typeof (first as { by: unknown }).by === "string") {
+      return ident((first as { by: string }).by);
+    }
+  }
+  return fail("E-TYPE", `${label} requires \`on\` or a column-named \`orderBy\` to identify the cross-sectional time column.`);
+}
+
+function bondParts(opts: BondPriceOptions) {
+  if (!opts || typeof opts !== "object") fail("E-TYPE", "Bond pricing options must be an object.");
+  const F = opts.face !== undefined ? asFloatExpr(opts.face, "face") : (lit(100, t.Float64) as unknown as QfFloatExpr);
+  const c = asFloatExpr(opts.couponRate, "couponRate");
+  const y = asFloatExpr(opts.yield, "yield");
+  const m = opts.frequency !== undefined ? asFloatExpr(opts.frequency, "frequency") : (lit(2, t.Float64) as unknown as QfFloatExpr);
+  const T = asFloatExpr(opts.maturity, "maturity");
+
+  const N = m.mul(T) as unknown as QfFloatExpr;
+  const r = y.div(m) as unknown as QfFloatExpr;
+  const C = c.mul(F).div(m) as unknown as QfFloatExpr;
+  const v = r.add(1) as unknown as QfFloatExpr;
+  const valid = T.gt(0).and(F.gt(0)).and(m.gt(0)).and(v.gt(0));
+  const nearZero = y.abs().lt(1e-10);
+
+  const d = v.pow(N.neg()) as unknown as QfFloatExpr;
+  const g = lit(1, t.Float64).sub(d).div(r) as unknown as QfFloatExpr;
+  const regularPrice = C.mul(g).add(F.mul(d)) as unknown as QfFloatExpr;
+  const zeroPrice = F.mul(c.mul(T).add(1)) as unknown as QfFloatExpr;
+
+  const price = when(
+    [
+      [valid.and(nearZero), zeroPrice],
+      [valid, regularPrice],
+    ],
+    null,
+  ) as unknown as QfFloatExpr;
+
+  // Analytical 1st & 2nd derivatives wrt yield y:
+  // h(r) = (1 + r)^(-N), g(r) = (1 - h(r)) / r
+  // h'(r) = -N * d / v, h''(r) = N * (N + 1) * d / v^2
+  // g'(r) = (-h'(r) - g(r)) / r, g''(r) = (-h''(r) - 2 * g'(r)) / r
+  const h1 = N.mul(d).div(v).neg() as unknown as QfFloatExpr;
+  const h2 = N.mul(N.add(1)).mul(d).div(v.mul(v)) as unknown as QfFloatExpr;
+  const g1 = h1.neg().sub(g).div(r) as unknown as QfFloatExpr;
+  const g2 = h2.neg().sub(g1.mul(2)).div(r) as unknown as QfFloatExpr;
+
+  const dPdyReg = C.mul(g1).add(F.mul(h1)).div(m) as unknown as QfFloatExpr;
+  const dPdyZero = N.div(m).mul(C.mul(N.add(1).mul(0.5)).add(F)).neg() as unknown as QfFloatExpr;
+  const dPdy = when(
+    [
+      [valid.and(nearZero), dPdyZero],
+      [valid, dPdyReg],
+    ],
+    null,
+  ) as unknown as QfFloatExpr;
+
+  const d2Pdy2Reg = C.mul(g2).add(F.mul(h2)).div(m.mul(m)) as unknown as QfFloatExpr;
+  const d2Pdy2Zero = N.mul(N.add(1)).div(m.mul(m)).mul(C.mul(N.add(2).div(3)).add(F)) as unknown as QfFloatExpr;
+
+  return { F, c, y, m, T, N, r, C, v, valid, nearZero, regularPrice, zeroPrice, price, dPdyReg, dPdyZero, dPdy, d2Pdy2Reg, d2Pdy2Zero };
+}
+
+/**
+ * Closed-form fixed-coupon bond clean price per face `face` (default `100`), annual coupon rate `couponRate`,
+ * yield `yield`, coupon frequency `frequency` (default `2`), and `maturity` in years (`N = m * T`).
+ * Uses smooth limit `F * (1 + c * T)` when `|y| < 1e-10`; returns `NULL` if `T <= 0`, `face <= 0`, `frequency <= 0`, or `1 + y/m <= 0`.
+ */
+export const bondPrice: (opts: BondPriceOptions) => QfFloatExpr = takes("qf.bondPrice", 1, (opts: BondPriceOptions): QfFloatExpr => {
+  return bondParts(opts).price;
+});
+
+/**
+ * Closed-form fixed-coupon bond price and analytical sensitivities (`price`, `macaulayDuration`,
+ * `modifiedDuration`, `dv01`, `convexity`) consistent with `bondPrice()` and `qf.diff()`.
+ */
+export const bondMetrics: (opts: BondPriceOptions) => BondMetrics = takes("qf.bondMetrics", 1, (opts: BondPriceOptions): BondMetrics => {
+  const p = bondParts(opts);
+  const modDurZero = p.dPdyZero.neg().div(p.zeroPrice) as unknown as QfFloatExpr;
+  const modDurReg = p.dPdyReg.neg().div(p.regularPrice) as unknown as QfFloatExpr;
+
+  const modifiedDuration = when(
+    [
+      [p.valid.and(p.nearZero).and(p.zeroPrice.gt(0)), modDurZero],
+      [p.valid.and(p.regularPrice.gt(0)), modDurReg],
+    ],
+    null,
+  ) as unknown as QfFloatExpr;
+
+  const macaulayDuration = when(
+    [
+      [p.valid.and(p.nearZero).and(p.zeroPrice.gt(0)), modDurZero],
+      [p.valid.and(p.regularPrice.gt(0)), modDurReg.mul(p.v)],
+    ],
+    null,
+  ) as unknown as QfFloatExpr;
+
+  const dv01 = when(
+    [
+      [p.valid.and(p.nearZero), p.dPdyZero.neg().mul(1e-4)],
+      [p.valid, p.dPdyReg.neg().mul(1e-4)],
+    ],
+    null,
+  ) as unknown as QfFloatExpr;
+
+  const convexity = when(
+    [
+      [p.valid.and(p.nearZero).and(p.zeroPrice.gt(0)), p.d2Pdy2Zero.div(p.zeroPrice)],
+      [p.valid.and(p.regularPrice.gt(0)), p.d2Pdy2Reg.div(p.regularPrice)],
+    ],
+    null,
+  ) as unknown as QfFloatExpr;
+
+  return Object.freeze({
+    price: p.price,
+    macaulayDuration,
+    modifiedDuration,
+    dv01,
+    convexity,
+  });
+});
+
+/**
+ * Solve fixed-coupon bond Yield-to-Maturity (YTM) per row via safeguarded linear-AST Newton-Raphson (`solveRoot`),
+ * emitting `<as>`, `<as>_residual`, and `<as>_converged` (default `as: "ytm"`, `iterations: 8`, bracket `[-0.99, 5.0]`).
+ */
+export const bondYtm: <S extends Schema = DynamicSchema>(opts: BondYtmOptions) => FrameFn<S, DynamicSchema> = takes(
+  "qf.bondYtm",
+  1,
+  <S extends Schema = DynamicSchema>(opts: BondYtmOptions): FrameFn<S, DynamicSchema> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.bondYtm() takes an options record.");
+    const minYtm = opts.min ?? -0.99;
+    const maxYtm = opts.max ?? 5.0;
+    const iterations = opts.iterations ?? 8;
+    const tolerance = opts.tolerance ?? 1e-8;
+    const asName = opts.as ?? "ytm";
+
+    const bondOpts = (r: Readonly<Record<string, unknown>>, y: QfFloatExpr): BondPriceOptions => ({
+      couponRate: colOrConst(r, opts.couponRate, "couponRate"),
+      yield: y,
+      maturity: colOrConst(r, opts.maturity, "maturity"),
+      face: opts.face !== undefined ? colOrConst(r, opts.face, "face") : 100,
+      frequency: opts.frequency !== undefined ? colOrConst(r, opts.frequency, "frequency") : 2,
+    });
+
+    const initialFn =
+      opts.initial !== undefined
+        ? opts.initial
+        : (r: RowOf<S>): QfNumInput => {
+            const rec = r as unknown as Readonly<Record<string, unknown>>;
+            const P = colOrConst(rec, opts.price, "price");
+            const c = colOrConst(rec, opts.couponRate, "couponRate");
+            const T = colOrConst(rec, opts.maturity, "maturity");
+            const F = opts.face !== undefined ? colOrConst(rec, opts.face, "face") : (lit(100, t.Float64) as unknown as QfFloatExpr);
+            const avgPx = F.add(P).mul(0.5) as unknown as QfFloatExpr;
+            const approx = c.mul(F).add(F.sub(P).div(T)).div(avgPx) as unknown as QfFloatExpr;
+            return when([[T.gt(0).and(avgPx.gt(0)), approx]], c) as unknown as QfFloatExpr;
+          };
+
+    return solveRoot<S>({
+      as: asName,
+      f: (r, y) => bondPrice(bondOpts(r as unknown as Readonly<Record<string, unknown>>, y)),
+      df: (r, y) => bondParts(bondOpts(r as unknown as Readonly<Record<string, unknown>>, y)).dPdy,
+      target: (r) => colOrConst(r as unknown as Readonly<Record<string, unknown>>, opts.price, "price"),
+      initial: initialFn,
+      min: minYtm,
+      max: maxYtm,
+      iterations,
+      tolerance,
+    });
+  },
+);
+
+/**
+ * Implied forward interest rate between tenors `nearTime < farTime` from zero rates `nearRate` and `farRate`.
+ * Supports `"continuous"` (default) and `"annual"` compounding; returns `NULL` when `farTime <= nearTime`.
+ */
+export const forwardRate: (opts: ForwardRateOptions) => QfFloatExpr = takes(
+  "qf.forwardRate",
+  1,
+  (opts: ForwardRateOptions): QfFloatExpr => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.forwardRate() takes an options record.");
+    const r1 = asFloatExpr(opts.nearRate, "nearRate");
+    const r2 = asFloatExpr(opts.farRate, "farRate");
+    const t1 = asFloatExpr(opts.nearTime, "nearTime");
+    const t2 = asFloatExpr(opts.farTime, "farTime");
+    const compounding = opts.compounding ?? "continuous";
+    if (compounding !== "continuous" && compounding !== "annual") {
+      fail("E-TYPE", `qf.forwardRate({ compounding }) must be "continuous" or "annual", got ${JSON.stringify(compounding)}.`);
+    }
+    const dt = t2.sub(t1) as unknown as QfFloatExpr;
+    if (compounding === "continuous") {
+      const valid = dt.gt(0).and(t1.ge(0));
+      return when([[valid, r2.mul(t2).sub(r1.mul(t1)).div(dt)]], null) as unknown as QfFloatExpr;
+    }
+    const base1 = r1.add(1) as unknown as QfFloatExpr;
+    const base2 = r2.add(1) as unknown as QfFloatExpr;
+    const valid = dt.gt(0).and(t1.ge(0)).and(base1.gt(0)).and(base2.gt(0));
+    const ratio = base2.pow(t2).div(base1.pow(t1)) as unknown as QfFloatExpr;
+    const annualFwd = ratio.pow(lit(1, t.Float64).div(dt)).sub(1) as unknown as QfFloatExpr;
+    return when([[valid, annualFwd]], null) as unknown as QfFloatExpr;
+  },
+);
+
+/**
+ * Yield curve slope (`long - short`) and butterfly (`(shortWeight + longWeight) * belly - (shortWeight * short + longWeight * long)`).
+ * With default weights `1, 1`, `butterfly = 2 * belly - (short + long)`.
+ */
+export const curveButterfly: (opts: CurveButterflyOptions) => CurveButterflyResult = takes(
+  "qf.curveButterfly",
+  1,
+  (opts: CurveButterflyOptions): CurveButterflyResult => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.curveButterfly() takes an options record.");
+    const shortY = asFloatExpr(opts.short, "short");
+    const bellyY = asFloatExpr(opts.belly, "belly");
+    const longY = asFloatExpr(opts.long, "long");
+    const wShort = opts.shortWeight !== undefined ? asFloatExpr(opts.shortWeight, "shortWeight") : (lit(1, t.Float64) as unknown as QfFloatExpr);
+    const wLong = opts.longWeight !== undefined ? asFloatExpr(opts.longWeight, "longWeight") : (lit(1, t.Float64) as unknown as QfFloatExpr);
+    const slope = longY.sub(shortY) as unknown as QfFloatExpr;
+    const butterfly = wShort.add(wLong).mul(bellyY).sub(wShort.mul(shortY).add(wLong.mul(longY))) as unknown as QfFloatExpr;
+    return Object.freeze({ slope, butterfly });
+  },
+);
+
+/**
+ * Single-horizon fixed-income carry & rolldown return decomposition assuming an unchanged yield curve over `dt`:
+ * `carry = (yield - financingRate) * dt`, `rolldown = -modifiedDuration * (rolledYield - yield)`, `total = carry + rolldown`.
+ */
+export const carryRolldown: (opts: CarryRolldownOptions) => CarryRolldownResult = takes(
+  "qf.carryRolldown",
+  1,
+  (opts: CarryRolldownOptions): CarryRolldownResult => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.carryRolldown() takes an options record.");
+    const y = asFloatExpr(opts.yield, "yield");
+    const fin = asFloatExpr(opts.financingRate, "financingRate");
+    const modDur = asFloatExpr(opts.modifiedDuration, "modifiedDuration");
+    const rolledY = asFloatExpr(opts.rolledYield, "rolledYield");
+    const dt = asFloatExpr(opts.dt, "dt");
+    const carry = y.sub(fin).mul(dt) as unknown as QfFloatExpr;
+    const rolldown = modDur.neg().mul(rolledY.sub(y)) as unknown as QfFloatExpr;
+    const total = carry.add(rolldown) as unknown as QfFloatExpr;
+    return Object.freeze({ carry, rolldown, total });
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 7. Credit Risk (spec/financial-packs.md §3.2, decision 0124)
+// ---------------------------------------------------------------------------
+
+/**
+ * Credit triangle approximation from spread `s`, recovery rate `R` (default `0.4`), and horizon `T` (default `1`):
+ * `lgd = 1 - R`, `hazardRate = s / (1 - R)`, `survivalProb = exp(-hazardRate * T)`, `defaultProb = 1 - survivalProb`.
+ * Returns `NULL` when `recovery < 0 || recovery >= 1 || spread < 0 || horizon < 0`.
+ */
+export const creditTriangle: (opts: CreditTriangleOptions) => CreditTriangleResult = takes(
+  "qf.creditTriangle",
+  1,
+  (opts: CreditTriangleOptions): CreditTriangleResult => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.creditTriangle() takes an options record.");
+    const s = asFloatExpr(opts.spread, "spread");
+    const R = opts.recovery !== undefined ? asFloatExpr(opts.recovery, "recovery") : (lit(0.4, t.Float64) as unknown as QfFloatExpr);
+    const T = opts.horizon !== undefined ? asFloatExpr(opts.horizon, "horizon") : (lit(1, t.Float64) as unknown as QfFloatExpr);
+
+    const valid = R.ge(0).and(R.lt(1)).and(s.ge(0)).and(T.ge(0));
+    const lgdInner = lit(1, t.Float64).sub(R) as unknown as QfFloatExpr;
+    const lambdaInner = s.div(lgdInner) as unknown as QfFloatExpr;
+    const survInner = callFloat("exp", lambdaInner.mul(T).neg());
+
+    const lgd = when([[valid, lgdInner]], null) as unknown as QfFloatExpr;
+    const hazardRate = when([[valid, lambdaInner]], null) as unknown as QfFloatExpr;
+    const survivalProb = when([[valid, survInner]], null) as unknown as QfFloatExpr;
+    const defaultProb = when([[valid, lit(1, t.Float64).sub(survInner)]], null) as unknown as QfFloatExpr;
+    return Object.freeze({ lgd, hazardRate, survivalProb, defaultProb });
+  },
+);
+
+/** Cash-bond vs. CDS basis: `cdsSpread - bondSpread`. */
+export const cdsBasis: (opts: CdsBasisOptions) => QfFloatExpr = takes("qf.cdsBasis", 1, (opts: CdsBasisOptions): QfFloatExpr => {
+  if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.cdsBasis() takes an options record.");
+  return asFloatExpr(opts.cdsSpread, "cdsSpread").sub(asFloatExpr(opts.bondSpread, "bondSpread")) as unknown as QfFloatExpr;
+});
+
+/** Ben Dor et al. (2007) Duration Times Spread: `spreadDuration * spread`. */
+export const dts: (opts: DtsOptions) => QfFloatExpr = takes("qf.dts", 1, (opts: DtsOptions): QfFloatExpr => {
+  if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.dts() takes an options record.");
+  return asFloatExpr(opts.spreadDuration, "spreadDuration").mul(asFloatExpr(opts.spread, "spread")) as unknown as QfFloatExpr;
+});
+
+/**
+ * Solve constant Z-spread `z` added to a zero rate (for a fixed-coupon bond) or an explicit cash-flow schedule
+ * via safeguarded linear-AST Newton-Raphson (`solveRoot`), emitting `<as>`, `<as>_residual`, and `<as>_converged`
+ * (default `as: "z_spread"`, `iterations: 8`).
+ */
+export const zSpread: <S extends Schema = DynamicSchema>(opts: ZSpreadOptions) => FrameFn<S, DynamicSchema> = takes(
+  "qf.zSpread",
+  1,
+  <S extends Schema = DynamicSchema>(opts: ZSpreadOptions): FrameFn<S, DynamicSchema> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.zSpread() takes an options record.");
+    const minSpread = opts.min ?? -0.5;
+    const maxSpread = opts.max ?? 5.0;
+    const iterations = opts.iterations ?? 8;
+    const tolerance = opts.tolerance ?? 1e-8;
+    const asName = opts.as ?? "z_spread";
+
+    if ("cashFlows" in opts && opts.cashFlows !== undefined) {
+      const flows = opts.cashFlows;
+      if (!Array.isArray(flows) || flows.length === 0) {
+        fail("E-TYPE", "qf.zSpread({ cashFlows }) requires a non-empty array of { time, cashFlow, zeroRate } entries.");
+      }
+      const compounding = opts.compounding ?? "continuous";
+      if (compounding !== "continuous" && compounding !== "periodic") {
+        fail("E-TYPE", `qf.zSpread({ compounding }) must be "continuous" or "periodic", got ${JSON.stringify(compounding)}.`);
+      }
+      const freq = opts.frequency ?? 2;
+      if (typeof freq !== "number" || !Number.isFinite(freq) || freq <= 0) {
+        fail("E-TYPE", `qf.zSpread({ frequency }) must be a positive finite number, got ${String(freq)}.`);
+      }
+      const evalSchedule = (r: Readonly<Record<string, unknown>>, z: QfFloatExpr, deriv: boolean): QfFloatExpr => {
+        let acc: QfFloatExpr | undefined;
+        for (let i = 0; i < flows.length; i++) {
+          const cf = flows[i]!;
+          const ti = colOrConst(r, cf.time, `cashFlows[${i}].time`);
+          const cfi = colOrConst(r, cf.cashFlow, `cashFlows[${i}].cashFlow`);
+          const ri = colOrConst(r, cf.zeroRate, `cashFlows[${i}].zeroRate`);
+          const rate = ri.add(z) as unknown as QfFloatExpr;
+          let term: QfFloatExpr;
+          if (compounding === "continuous") {
+            const disc = callFloat("exp", rate.mul(ti).neg());
+            term = deriv
+              ? (cfi.mul(ti).neg().mul(disc) as unknown as QfFloatExpr)
+              : (cfi.mul(disc) as unknown as QfFloatExpr);
+          } else {
+            const base = lit(1, t.Float64).add(rate.div(freq)) as unknown as QfFloatExpr;
+            const nPer = ti.mul(freq) as unknown as QfFloatExpr;
+            term = deriv
+              ? (cfi.mul(ti).neg().mul(base.pow(nPer.add(1).neg())) as unknown as QfFloatExpr)
+              : (cfi.mul(base.pow(nPer.neg())) as unknown as QfFloatExpr);
+          }
+          acc = acc ? (acc.add(term) as unknown as QfFloatExpr) : term;
+        }
+        return acc!;
+      };
+
+      return solveRoot<S>({
+        as: asName,
+        f: (r, z) => evalSchedule(r as unknown as Readonly<Record<string, unknown>>, z, false),
+        df: (r, z) => evalSchedule(r as unknown as Readonly<Record<string, unknown>>, z, true),
+        target: (r) => colOrConst(r as unknown as Readonly<Record<string, unknown>>, opts.price, "price"),
+        initial: opts.initial ?? 0.01,
+        min: minSpread,
+        max: maxSpread,
+        iterations,
+        tolerance,
+      });
+    }
+
+    const bondOptsObj = opts as ZSpreadBondOptions;
+    const makeBondOpts = (r: Readonly<Record<string, unknown>>, z: QfFloatExpr): BondPriceOptions => ({
+      couponRate: colOrConst(r, bondOptsObj.couponRate, "couponRate"),
+      yield: colOrConst(r, bondOptsObj.zeroRate, "zeroRate").add(z) as unknown as QfFloatExpr,
+      maturity: colOrConst(r, bondOptsObj.maturity, "maturity"),
+      face: bondOptsObj.face !== undefined ? colOrConst(r, bondOptsObj.face, "face") : 100,
+      frequency: bondOptsObj.frequency !== undefined ? colOrConst(r, bondOptsObj.frequency, "frequency") : 2,
+    });
+
+    const initialFn =
+      opts.initial !== undefined
+        ? opts.initial
+        : (r: RowOf<S>): QfNumInput => {
+            const rec = r as unknown as Readonly<Record<string, unknown>>;
+            const P = colOrConst(rec, bondOptsObj.price, "price");
+            const c = colOrConst(rec, bondOptsObj.couponRate, "couponRate");
+            const T = colOrConst(rec, bondOptsObj.maturity, "maturity");
+            const z0 = colOrConst(rec, bondOptsObj.zeroRate, "zeroRate");
+            const F = bondOptsObj.face !== undefined ? colOrConst(rec, bondOptsObj.face, "face") : (lit(100, t.Float64) as unknown as QfFloatExpr);
+            const avgPx = F.add(P).mul(0.5) as unknown as QfFloatExpr;
+            const ytmApprox = c.mul(F).add(F.sub(P).div(T)).div(avgPx) as unknown as QfFloatExpr;
+            return when([[T.gt(0).and(avgPx.gt(0)), ytmApprox.sub(z0)]], lit(0.01, t.Float64)) as unknown as QfFloatExpr;
+          };
+
+    return solveRoot<S>({
+      as: asName,
+      f: (r, z) => bondPrice(makeBondOpts(r as unknown as Readonly<Record<string, unknown>>, z)),
+      df: (r, z) => bondParts(makeBondOpts(r as unknown as Readonly<Record<string, unknown>>, z)).dPdy,
+      target: (r) => colOrConst(r as unknown as Readonly<Record<string, unknown>>, bondOptsObj.price, "price"),
+      initial: initialFn,
+      min: minSpread,
+      max: maxSpread,
+      iterations,
+      tolerance,
+    });
+  },
+);
+
+/**
+ * Structural Merton (1974) credit model treating equity as a European call on firm assets `V` with strike `debt` `D`:
+ * returns `{ equityValue, debtValue, d1, d2, distanceToDefault, riskNeutralPd, physicalPd, impliedSpread }`.
+ * Returns `NULL` when `assetValue <= 0 || debt <= 0 || assetVol <= 0 || time <= 0`.
+ */
+export const mertonCredit: (opts: MertonCreditOptions) => MertonCreditResult = takes(
+  "qf.mertonCredit",
+  1,
+  (opts: MertonCreditOptions): MertonCreditResult => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.mertonCredit() takes an options record.");
+    const V = asFloatExpr(opts.assetValue, "assetValue");
+    const D = asFloatExpr(opts.debt, "debt");
+    const r = asFloatExpr(opts.rate, "rate");
+    const sigma = asFloatExpr(opts.assetVol, "assetVol");
+    const T = asFloatExpr(opts.time, "time");
+    const mu = opts.drift !== undefined ? asFloatExpr(opts.drift, "drift") : r;
+
+    const valid = V.gt(0).and(D.gt(0)).and(sigma.gt(0)).and(T.gt(0));
+    const sqrtT = callFloat("sqrt", T);
+    const volSqrtT = sigma.mul(sqrtT) as unknown as QfFloatExpr;
+    const logVD = callFloat("log", V.div(D));
+    const halfVar = sigma.mul(sigma).mul(0.5) as unknown as QfFloatExpr;
+
+    const d1Inner = logVD.add(r.add(halfVar).mul(T)).div(volSqrtT) as unknown as QfFloatExpr;
+    const d2Inner = d1Inner.sub(volSqrtT) as unknown as QfFloatExpr;
+    const ddInner = logVD.add(mu.sub(halfVar).mul(T)).div(volSqrtT) as unknown as QfFloatExpr;
+
+    const discD = D.mul(callFloat("exp", r.mul(T).neg())) as unknown as QfFloatExpr;
+    const equityInner = V.mul(normCdf(d1Inner)).sub(discD.mul(normCdf(d2Inner))) as unknown as QfFloatExpr;
+    const debtInner = V.sub(equityInner) as unknown as QfFloatExpr;
+    const rnPdInner = normCdf(d2Inner.neg() as unknown as QfFloatExpr);
+    const physPdInner = normCdf(ddInner.neg() as unknown as QfFloatExpr);
+    const spreadInner = callFloat("log", debtInner.div(D)).neg().div(T).sub(r) as unknown as QfFloatExpr;
+
+    return Object.freeze({
+      equityValue: when([[valid, equityInner]], null) as unknown as QfFloatExpr,
+      debtValue: when([[valid, debtInner]], null) as unknown as QfFloatExpr,
+      d1: when([[valid, d1Inner]], null) as unknown as QfFloatExpr,
+      d2: when([[valid, d2Inner]], null) as unknown as QfFloatExpr,
+      distanceToDefault: when([[valid, ddInner]], null) as unknown as QfFloatExpr,
+      riskNeutralPd: when([[valid, rnPdInner]], null) as unknown as QfFloatExpr,
+      physicalPd: when([[valid, physPdInner]], null) as unknown as QfFloatExpr,
+      impliedSpread: when([[valid.and(debtInner.gt(0)), spreadInner]], null) as unknown as QfFloatExpr,
+    });
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 8. Portfolio & Risk Parity (spec/financial-packs.md §3.3, decision 0124)
+// ---------------------------------------------------------------------------
+
+/**
+ * Causal rolling inverse-volatility / risk-budget portfolio weights across assets partitioned by date:
+ * computes trailing `realizedVol` per asset, raw weight `budget / vol`, cross-sectionally normalized weight
+ * `raw / sum(raw)` per timestamp (via a causal same-timestamp group-and-join), and optional target-volatility
+ * leverage scaling (`port_vol`, `leverage`, `scaled_weight`). Certified causal by `checkCausal()`.
+ */
+export const volTargetWeights: <S extends Schema = DynamicSchema, K extends NumericKey<S> = NumericKey<S>>(
+  opts: VolTargetWeightsOptions<S, K>,
+) => FrameFn<S, DynamicSchema> = takes(
+  "qf.volTargetWeights",
+  1,
+  <S extends Schema = DynamicSchema, K extends NumericKey<S> = NumericKey<S>>(
+    opts: VolTargetWeightsOptions<S, K>,
+  ): FrameFn<S, DynamicSchema> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.volTargetWeights() takes an options record.");
+    const priceCol = ident(opts.price);
+    const byList = Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
+    if (byList.length === 0) fail("E-TYPE", "qf.volTargetWeights({ by }) requires at least one asset partition column.");
+    const timeCol = orderTimeCol(opts.orderBy, opts.on as string | undefined, "qf.volTargetWeights()");
+    const budgetCol = opts.budget !== undefined ? ident(opts.budget) : undefined;
+    const targetVol = opts.targetVol;
+    if (targetVol !== undefined && (typeof targetVol !== "number" || !Number.isFinite(targetVol) || targetVol <= 0)) {
+      fail("E-TYPE", `qf.volTargetWeights({ targetVol }) must be a positive finite number, got ${String(targetVol)}.`);
+    }
+    const maxLeverage = opts.maxLeverage;
+    if (maxLeverage !== undefined && (typeof maxLeverage !== "number" || !Number.isFinite(maxLeverage) || maxLeverage <= 0)) {
+      fail("E-TYPE", `qf.volTargetWeights({ maxLeverage }) must be a positive finite number, got ${String(maxLeverage)}.`);
+    }
+
+    const prefix = opts.prefix ?? "";
+    const volCol = ident(`${prefix}vol`);
+    const rawCol = ident(`${prefix}raw_weight`);
+    const weightCol = ident(`${prefix}weight`);
+    const portVolCol = ident(`${prefix}port_vol`);
+    const levCol = ident(`${prefix}leverage`);
+    const scaledCol = ident(`${prefix}scaled_weight`);
+
+    const sSumRaw = "__qf_vt_sum_raw";
+    const sBudgetSq = "__qf_vt_bsq";
+    const sSumBudgetSq = "__qf_vt_sum_bsq";
+
+    return ((frame: Frame<S>) => {
+      let u: Frame<DynamicSchema> = frame.untyped();
+      const existingEt = u.roles().roles.eventTime;
+      if (existingEt === undefined || existingEt === timeCol) {
+        u = u.withRoles({ eventTime: timeCol }).untyped();
+      }
+
+      const withVol = u
+        .pipe(
+          realizedVol({
+            price: priceCol as never,
+            by: byList as never,
+            ...(opts.on !== undefined ? { on: opts.on as never } : {}),
+            ...(opts.orderBy !== undefined ? { orderBy: opts.orderBy } : {}),
+            ...(opts.window !== undefined ? { window: opts.window } : { rows: opts.rows ?? 20 }),
+            ...(opts.minPeriods !== undefined ? { minPeriods: opts.minPeriods } : {}),
+            ...(opts.annualize !== undefined ? { annualize: opts.annualize } : {}),
+            ...(opts.ddof !== undefined ? { ddof: opts.ddof } : {}),
+            ...(opts.method !== undefined ? { method: opts.method } : {}),
+            ...(opts.zeroMean !== undefined ? { zeroMean: opts.zeroMean } : {}),
+            as: volCol as never,
+          }),
+        )
+        .untyped();
+
+      const withRaw = withVol
+        .assign((r) => {
+          const v = r[volCol]!.cast(t.Float64);
+          const b = budgetCol !== undefined ? r[budgetCol]!.cast(t.Float64) : (lit(1, t.Float64) as unknown as QfFloatExpr);
+          const valid = v.notNull().and(v.gt(0)).and(b.notNull()).and(b.gt(0));
+          const raw = when([[valid, b.div(v)]], null);
+          return targetVol !== undefined
+            ? { [rawCol]: raw, [sBudgetSq]: when([[valid, b.mul(b)]], null) }
+            : { [rawCol]: raw };
+        })
+        .untyped();
+
+      // Same-timestamp cross-sectional normalization: retains `eventTime` as group key so `checkCausal()` certifies zero lookahead.
+      const cs = withRaw
+        .groupBy(timeCol)
+        .agg((r) => ({
+          [sSumRaw]: r[rawCol]!.cast(t.Float64).sum(),
+          ...(targetVol !== undefined ? { [sSumBudgetSq]: r[sBudgetSq]!.cast(t.Float64).sum() } : {}),
+        }))
+        .untyped();
+
+      const joined = withRaw.join(cs, { on: timeCol, how: "left" }).untyped();
+
+      if (targetVol === undefined) {
+        return joined
+          .assign((r) => {
+            const raw = r[rawCol]!.cast(t.Float64);
+            const sumRaw = r[sSumRaw]!.cast(t.Float64);
+            return {
+              [weightCol]: when([[raw.notNull().and(sumRaw.notNull()).and(sumRaw.gt(0)), raw.div(sumRaw)]], null),
+            };
+          })
+          .untyped()
+          .drop(sSumRaw as never)
+          .untyped();
+      }
+
+      return joined
+        .assign((r) => {
+          const raw = r[rawCol]!.cast(t.Float64);
+          const sumRaw = r[sSumRaw]!.cast(t.Float64);
+          const sumBsq = r[sSumBudgetSq]!.cast(t.Float64);
+          const validW = raw.notNull().and(sumRaw.notNull()).and(sumRaw.gt(0));
+          const validP = validW.and(sumBsq.notNull()).and(sumBsq.gt(0));
+          const portVol = when([[validP, sumBsq.pow(0.5).div(sumRaw)]], null);
+          return {
+            [weightCol]: when([[validW, raw.div(sumRaw)]], null),
+            [portVolCol]: portVol,
+          };
+        })
+        .untyped()
+        .assign((r) => {
+          const pv = r[portVolCol]!.cast(t.Float64);
+          const rawLev = lit(targetVol, t.Float64).div(pv) as unknown as QfFloatExpr;
+          const levInner =
+            maxLeverage !== undefined
+              ? (when([[rawLev.gt(maxLeverage), lit(maxLeverage, t.Float64)]], rawLev) as unknown as QfFloatExpr)
+              : rawLev;
+          return {
+            [levCol]: when([[pv.notNull().and(pv.gt(0)), levInner]], null),
+          };
+        })
+        .untyped()
+        .assign((r) => {
+          const w = r[weightCol]!.cast(t.Float64);
+          const lev = r[levCol]!.cast(t.Float64);
+          return {
+            [scaledCol]: when([[w.notNull().and(lev.notNull()), w.mul(lev)]], null),
+          };
+        })
+        .untyped()
+        .drop(sSumRaw as never, sBudgetSq as never, sSumBudgetSq as never)
+        .untyped();
+    }) as FrameFn<S, DynamicSchema>;
+  },
+);
+
+/**
+ * Causal trailing window OLS regression of `assetReturn` against `factorReturn` over `rows` (or time `window`):
+ * emits `<prefix>beta = Cov(r_a, r_f) / Var(r_f)`, `<prefix>alpha = mean(r_a) - beta * mean(r_f)`, and
+ * `<prefix>residual = assetReturn - beta * factorReturn`. Pure core IR (zero opaque calls); certified causal by `checkCausal()`.
+ */
+export const rollingBeta: <
+  S extends Schema = DynamicSchema,
+  A extends NumericKey<S> = NumericKey<S>,
+  F extends NumericKey<S> = NumericKey<S>,
+>(
+  opts: RollingBetaOptions<S, A, F>,
+) => FrameFn<S, DynamicSchema> = takes(
+  "qf.rollingBeta",
+  1,
+  <
+    S extends Schema = DynamicSchema,
+    A extends NumericKey<S> = NumericKey<S>,
+    F extends NumericKey<S> = NumericKey<S>,
+  >(
+    opts: RollingBetaOptions<S, A, F>,
+  ): FrameFn<S, DynamicSchema> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.rollingBeta() takes an options record.");
+    const assetCol = ident(opts.assetReturn);
+    const factorCol = ident(opts.factorReturn);
+    const minPeriods = opts.minPeriods ?? 2;
+    if (!Number.isSafeInteger(minPeriods) || minPeriods < 2) {
+      fail("E-TYPE", `qf.rollingBeta({ minPeriods }) must be an integer >= 2, got ${String(minPeriods)}.`);
+    }
+    const prefix = opts.prefix ?? "";
+    const betaCol = ident(`${prefix}beta`);
+    const alphaCol = ident(`${prefix}alpha`);
+    const residCol = ident(`${prefix}residual`);
+    const byList = opts.by === undefined ? undefined : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
+    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+
+    const sX = "__qf_rb_x";
+    const sY = "__qf_rb_y";
+    const sXY = "__qf_rb_xy";
+    const sXX = "__qf_rb_xx";
+    const sN = "__qf_rb_n";
+    const sSumX = "__qf_rb_sx";
+    const sSumY = "__qf_rb_sy";
+    const sSumXY = "__qf_rb_sxy";
+    const sSumXX = "__qf_rb_sxx";
+    const sSumN = "__qf_rb_sn";
+
+    return ((frame: Frame<S>) => {
+      const u = frame.untyped();
+      const rollOpts =
+        opts.window !== undefined
+          ? {
+              window: opts.window,
+              ...(opts.on ? { on: ident(opts.on as string) } : {}),
+              ...(byList ? { by: byList } : {}),
+              minPeriods,
+            }
+          : {
+              rows: opts.rows ?? 20,
+              ...(byList ? { by: byList } : {}),
+              ...(orderSpec ? { orderBy: orderSpec } : {}),
+              minPeriods,
+            };
+
+      return u
+        .assign((r) => {
+          const y = r[assetCol]!.cast(t.Float64);
+          const x = r[factorCol]!.cast(t.Float64);
+          const valid = x.notNull().and(y.notNull());
+          return {
+            [sX]: when([[valid, x]], null),
+            [sY]: when([[valid, y]], null),
+            [sXY]: when([[valid, x.mul(y)]], null),
+            [sXX]: when([[valid, x.mul(x)]], null),
+            [sN]: when([[valid, lit(1, t.Float64)]], null),
+          };
+        })
+        .untyped()
+        .assign((r) => ({
+          [sSumX]: r[sX]!.cast(t.Float64).sum().roll(rollOpts as never),
+          [sSumY]: r[sY]!.cast(t.Float64).sum().roll(rollOpts as never),
+          [sSumXY]: r[sXY]!.cast(t.Float64).sum().roll(rollOpts as never),
+          [sSumXX]: r[sXX]!.cast(t.Float64).sum().roll(rollOpts as never),
+          [sSumN]: r[sN]!.cast(t.Float64).sum().roll(rollOpts as never),
+        }))
+        .untyped()
+        .assign((r) => {
+          const sx = r[sSumX]!.cast(t.Float64);
+          const sy = r[sSumY]!.cast(t.Float64);
+          const sxy = r[sSumXY]!.cast(t.Float64);
+          const sxx = r[sSumXX]!.cast(t.Float64);
+          const sn = r[sSumN]!.cast(t.Float64);
+          const covNum = sxy.sub(sx.mul(sy).div(sn));
+          const varDen = sxx.sub(sx.mul(sx).div(sn));
+          const ok = sn.notNull().and(sn.ge(minPeriods)).and(varDen.gt(1e-18));
+          return {
+            [betaCol]: when([[ok, covNum.div(varDen)]], null),
+          };
+        })
+        .untyped()
+        .assign((r) => {
+          const sx = r[sSumX]!.cast(t.Float64);
+          const sy = r[sSumY]!.cast(t.Float64);
+          const sn = r[sSumN]!.cast(t.Float64);
+          const beta = r[betaCol]!.cast(t.Float64);
+          const y = r[assetCol]!.cast(t.Float64);
+          const x = r[factorCol]!.cast(t.Float64);
+          return {
+            [alphaCol]: when([[beta.notNull(), sy.div(sn).sub(beta.mul(sx.div(sn)))]], null),
+            [residCol]: when([[beta.notNull().and(x.notNull()).and(y.notNull()), y.sub(beta.mul(x))]], null),
+          };
+        })
+        .untyped()
+        .drop(
+          sX as never,
+          sY as never,
+          sXY as never,
+          sXX as never,
+          sN as never,
+          sSumX as never,
+          sSumY as never,
+          sSumXY as never,
+          sSumXX as never,
+          sSumN as never,
+        )
+        .untyped();
+    }) as FrameFn<S, DynamicSchema>;
+  },
+);
+
+/**
+ * Annualized Sortino ratio aggregate reduction: `(mean(r - rf) / sqrt(mean(min(0, r - mar)^2))) * sqrt(annualize)`.
+ * Returns `NULL` when downside deviation is zero.
+ */
+export const sortino: (opts: SortinoOptions) => Agg<TFloat, true> = takes("qf.sortino", 1, (opts: SortinoOptions): Agg<TFloat, true> => {
+  if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.sortino() takes an options record.");
+  const ret = asFloatExpr(opts.returns, "returns");
+  const rf = opts.riskFree ?? 0;
+  if (typeof rf !== "number" || !Number.isFinite(rf)) fail("E-TYPE", "qf.sortino({ riskFree }) must be a finite number.");
+  const mar = opts.mar ?? rf;
+  if (typeof mar !== "number" || !Number.isFinite(mar)) fail("E-TYPE", "qf.sortino({ mar }) must be a finite number.");
+  const annualize = opts.annualize ?? 252;
+  if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+    fail("E-TYPE", "qf.sortino({ annualize }) must be a positive finite number.");
+  }
+  const scale = Math.sqrt(annualize);
+  const excessMean = rf === 0 ? ret.mean() : ret.mean().sub(rf);
+  const marDiff = mar === 0 ? ret : (ret.sub(mar) as unknown as QfFloatExpr);
+  const downside = when(
+    [
+      [marDiff.lt(0), marDiff],
+      [marDiff.notNull(), lit(0, t.Float64)],
+    ],
+    null,
+  ) as unknown as QfFloatExpr;
+  // Pure core NULL guard when no return falls below MAR (so ClickHouse returns NULL rather than Inf).
+  const hasDownside = marDiff.min().where(marDiff.lt(0)).mul(0);
+  const downsideDev = hasDownside.add(downside.mul(downside).mean()).pow(0.5);
+  return excessMean.div(downsideDev).mul(scale) as unknown as Agg<TFloat, true>;
+});
+
+/**
+ * Calmar ratio aggregate reduction: `(mean(returns) * annualize) / abs(min(drawdown))`.
+ * Returns `NULL` if no negative drawdown occurred (`min(drawdown) >= 0`).
+ */
+export const calmar: (opts: CalmarOptions) => Agg<TFloat, true> = takes("qf.calmar", 1, (opts: CalmarOptions): Agg<TFloat, true> => {
+  if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.calmar() takes an options record.");
+  const ret = asFloatExpr(opts.returns, "returns");
+  const dd = asFloatExpr(opts.drawdown, "drawdown");
+  const annualize = opts.annualize ?? 252;
+  if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+    fail("E-TYPE", "qf.calmar({ annualize }) must be a positive finite number.");
+  }
+  const annReturn = ret.mean().mul(annualize);
+  const maxDdMag = dd.min().where(dd.lt(0)).neg();
+  return annReturn.div(maxDdMag) as unknown as Agg<TFloat, true>;
+});
+
+/**
+ * Annualized Information Ratio aggregate reduction: `(mean(r - benchmark) / std(r - benchmark)) * sqrt(annualize)`.
+ */
+export const informationRatio: (opts: InformationRatioOptions) => Agg<TFloat, true> = takes(
+  "qf.informationRatio",
+  1,
+  (opts: InformationRatioOptions): Agg<TFloat, true> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.informationRatio() takes an options record.");
+    const ret = asFloatExpr(opts.returns, "returns");
+    const bench = asFloatExpr(opts.benchmark, "benchmark");
+    const annualize = opts.annualize ?? 252;
+    if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+      fail("E-TYPE", "qf.informationRatio({ annualize }) must be a positive finite number.");
+    }
+    const active = ret.sub(bench) as unknown as QfFloatExpr;
+    return active.mean().div(active.std({ ddof: opts.ddof ?? 1 })).mul(Math.sqrt(annualize)) as unknown as Agg<TFloat, true>;
+  },
+);
+
 /** Namespace bundle mirroring `@chdf/chdf/packs/qf` named exports. */
 export const qf: QfNamespace = Object.freeze({
   diff,
@@ -1867,4 +2935,20 @@ export const qf: QfNamespace = Object.freeze({
   parkinsonVol,
   volDrag,
   kellyFraction,
+  bondPrice,
+  bondMetrics,
+  bondYtm,
+  forwardRate,
+  curveButterfly,
+  carryRolldown,
+  creditTriangle,
+  cdsBasis,
+  dts,
+  zSpread,
+  mertonCredit,
+  volTargetWeights,
+  rollingBeta,
+  sortino,
+  calmar,
+  informationRatio,
 });

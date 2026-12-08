@@ -7,18 +7,30 @@ import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
 import { canonicalize, fn, law, lit, loadPlan, planHash, t, tableRef } from "../src/index.ts";
 import {
+  bondMetrics,
+  bondPrice,
+  bondYtm,
   bsGreeks,
   bsPrice,
+  calmar,
+  carryRolldown,
+  cdsBasis,
   cleanVol,
+  creditTriangle,
+  curveButterfly,
   diff,
   drawdown,
+  dts,
   eventVol,
   executionVsMid,
+  forwardRate,
   forwardVol,
   grad,
   impliedDailyMove,
   impliedVol,
+  informationRatio,
   kellyFraction,
+  mertonCredit,
   normCdf,
   normPdf,
   normalizedSkew,
@@ -26,13 +38,17 @@ import {
   parkinsonVol,
   qf,
   realizedVol,
+  rollingBeta,
   sharpe,
   solveRoot,
+  sortino,
   straddleApprox,
   volDrag,
   volRegime,
+  volTargetWeights,
   vrp,
   weightedVega,
+  zSpread,
 } from "../src/packs/qf.ts";
 
 const DB = "qf_pack_test";
@@ -171,6 +187,61 @@ before(() => {
     ('SPY', 3, 101.0,  98.0),
     ('SPY', 4, 104.0, 100.0),
     ('SPY', 5, 105.0, 102.0)`);
+
+  db.exec(`CREATE TABLE ${DB}.bonds (
+    id UInt8,
+    coupon Float64,
+    yld Float64,
+    maturity Float64,
+    face Float64,
+    freq Float64,
+    zero_rate Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.bonds VALUES
+    (1, 0.05,  0.05,  10.0,  100.0, 2.0,  0.035),
+    (2, 0.03,  0.06,   5.0,  100.0, 2.0,  0.040),
+    (3, 0.08,  0.04,   7.0, 1000.0, 1.0,  0.030),
+    (4, 0.00,  0.05,  10.0,  100.0, 2.0,  0.045),
+    (5, 0.05,  0.00,   5.0,  100.0, 2.0,  0.000),
+    (6, 0.02, -0.005,  3.0,  100.0, 2.0, -0.010)`);
+
+  db.exec(`CREATE TABLE ${DB}.panel_prices (
+    asset String,
+    day UInt16,
+    close Float64,
+    budget Float64
+  ) ENGINE = Memory`);
+  // LOW_VOL alternates +/-1% simple returns; HIGH_VOL alternates +/-3% simple returns (exact 3:1 vol ratio).
+  const panelRows: string[] = [];
+  let pLow = 100.0;
+  let pHigh = 100.0;
+  panelRows.push(`('LOW_VOL', 0, ${pLow}, 1.0)`, `('HIGH_VOL', 0, ${pHigh}, 3.0)`);
+  for (let d = 1; d <= 5; d++) {
+    const sign = d % 2 === 1 ? 1 : -1;
+    pLow *= 1 + sign * 0.01;
+    pHigh *= 1 + sign * 0.03;
+    panelRows.push(`('LOW_VOL', ${d}, ${pLow}, 1.0)`, `('HIGH_VOL', ${d}, ${pHigh}, 3.0)`);
+  }
+  db.exec(`INSERT INTO ${DB}.panel_prices VALUES ${panelRows.join(", ")}`);
+
+  db.exec(`CREATE TABLE ${DB}.factor_returns (
+    sym String,
+    day UInt16,
+    ret Float64,
+    mkt Float64,
+    dd Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.factor_returns VALUES
+    ('A', 1,  0.016,  0.010,  0.00),
+    ('A', 2, -0.029, -0.020, -0.04),
+    ('A', 3,  0.046,  0.030, -0.01),
+    ('A', 4, -0.014, -0.010, -0.05),
+    ('A', 5,  0.031,  0.020, -0.02),
+    ('B', 1,  0.010,  0.005,  0.00),
+    ('B', 2,  0.020,  0.010,  0.00),
+    ('B', 3,  0.015,  0.010,  0.00),
+    ('B', 4,  0.025,  0.015,  0.00),
+    ('B', 5,  0.030,  0.020,  0.00)`);
 });
 
 const scalars = tableRef(DB, "scalars", {
@@ -227,6 +298,31 @@ const ohlcBars = tableRef(DB, "ohlc_bars", {
   day: t.UInt8,
   high: t.Float64,
   low: t.Float64,
+});
+
+const bondsTbl = tableRef(DB, "bonds", {
+  id: t.UInt8,
+  coupon: t.Float64,
+  yld: t.Float64,
+  maturity: t.Float64,
+  face: t.Float64,
+  freq: t.Float64,
+  zero_rate: t.Float64,
+});
+
+const panelPrices = tableRef(DB, "panel_prices", {
+  asset: t.String,
+  day: t.UInt16,
+  close: t.Float64,
+  budget: t.Float64,
+});
+
+const factorReturns = tableRef(DB, "factor_returns", {
+  sym: t.String,
+  day: t.UInt16,
+  ret: t.Float64,
+  mkt: t.Float64,
+  dd: t.Float64,
 });
 
 test("§5.6 [fixture]: qf.diff and qf.grad match exact derivatives on ClickHouse with constant folding", () => {
@@ -815,3 +911,496 @@ test("L11, S1 [fixture]: volRegime, parkinsonVol, and realizedVol(zeroMean) matc
   assert.equal(qf.volRegime, volRegime);
   assert.equal(qf.parkinsonVol, parkinsonVol);
 });
+
+test("§5.6 [fixture]: bondPrice, bondMetrics, forwardRate, curveButterfly, and carryRolldown match closed-form math and qf.diff() to <1e-8", () => {
+  const frame = bondsTbl
+    .assign((r) => {
+      const opts = {
+        couponRate: r.coupon,
+        yield: r.yld,
+        maturity: r.maturity,
+        face: r.face,
+        frequency: r.freq,
+      };
+      const px = bondPrice(opts);
+      const bm = bondMetrics(opts);
+      const dP = diff(px, "yld");
+      const d2P = diff(dP, "yld");
+      return {
+        px,
+        bm_px: bm.price,
+        mac_dur: bm.macaulayDuration,
+        mod_dur: bm.modifiedDuration,
+        dv01: bm.dv01,
+        conv: bm.convexity,
+        sym_mod_dur: dP.neg().div(px),
+        sym_dv01: dP.neg().mul(1e-4),
+        sym_conv: d2P.div(px),
+      };
+    })
+    .sortBy("id");
+
+  const rows = db.run(frame);
+  assert.equal(rows.length, 6);
+
+  // Exact JS reference for bond price/metrics by explicit period cash-flow sum
+  for (const row of rows) {
+    const id = Number(row.id);
+    const c = num(row.coupon);
+    const y = num(row.yld);
+    const T = num(row.maturity);
+    const F = num(row.face);
+    const m = num(row.freq);
+    const N = Math.round(m * T);
+    const r = y / m;
+    const C = (c * F) / m;
+    let refP = 0;
+    let refDP = 0;
+    let refD2P = 0;
+    for (let k = 1; k <= N; k++) {
+      const cf = k === N ? C + F : C;
+      const v = 1 + r;
+      refP += cf * v ** -k;
+      refDP += -(k / m) * cf * v ** -(k + 1);
+      refD2P += ((k * (k + 1)) / (m * m)) * cf * v ** -(k + 2);
+    }
+    const refModDur = -refDP / refP;
+    const refMacDur = refModDur * (1 + r);
+    const refDv01 = -refDP * 1e-4;
+    const refConv = refD2P / refP;
+
+    closeTo(row.px, refP, 1e-10, `bond ${id} price`);
+    closeTo(row.bm_px, refP, 1e-10, `bond ${id} bm.price`);
+    closeTo(row.mod_dur, refModDur, 1e-10, `bond ${id} modifiedDuration`);
+    closeTo(row.mac_dur, refMacDur, 1e-10, `bond ${id} macaulayDuration`);
+    closeTo(row.dv01, refDv01, 1e-10, `bond ${id} dv01`);
+    closeTo(row.conv, refConv, 1e-9, `bond ${id} convexity`);
+
+    // On all non-zero-yield rows, verify analytical bondMetrics matches symbolic qf.diff() to <1e-8
+    if (Math.abs(y) >= 1e-10) {
+      closeTo(row.sym_mod_dur, refModDur, 1e-8, `bond ${id} modDur vs qf.diff`);
+      closeTo(row.sym_dv01, refDv01, 1e-8, `bond ${id} dv01 vs qf.diff`);
+      closeTo(row.sym_conv, refConv, 1e-8, `bond ${id} convexity vs qf.diff`);
+    }
+  }
+  // Row 5 (y = 0, c = 5%, T = 5, F = 100): smooth limit P(0) = 125, ModDur = MacDur = 4.55, Convexity = 24.2
+  closeTo(rows[4]!.px, 125.0, 1e-12, "zero-yield limit price");
+  closeTo(rows[4]!.mod_dur, 4.55, 1e-10, "zero-yield limit modDur");
+  closeTo(rows[4]!.mac_dur, 4.55, 1e-10, "zero-yield limit macDur");
+  closeTo(rows[4]!.dv01, 0.056875, 1e-10, "zero-yield limit dv01");
+  closeTo(rows[4]!.conv, 24.2, 1e-10, "zero-yield limit convexity");
+
+  // Curve, carry/rolldown, and invalid-input NULL guards
+  const curveFrame = scalars
+    .filter((r) => r.id.eq(1))
+    .assign(() => {
+      const badMat = bondPrice({ couponRate: 0.05, yield: 0.04, maturity: 0 });
+      const badYld = bondPrice({ couponRate: 0.05, yield: -2.0, maturity: 5, frequency: 2 });
+      const fwdCont = forwardRate({ nearRate: 0.04, farRate: 0.05, nearTime: 2, farTime: 5 });
+      const fwdAnn = forwardRate({ nearRate: 0.04, farRate: 0.05, nearTime: 2, farTime: 5, compounding: "annual" });
+      const fwdBad = forwardRate({ nearRate: 0.04, farRate: 0.05, nearTime: 5, farTime: 5 });
+      const flyEq = curveButterfly({ short: 0.042, belly: 0.045, long: 0.047 });
+      const flyW = curveButterfly({ short: 0.042, belly: 0.045, long: 0.047, shortWeight: 0.8, longWeight: 1.2 });
+      const cr = carryRolldown({ yield: 0.048, financingRate: 0.040, modifiedDuration: 6.5, rolledYield: 0.045, dt: 0.5 });
+      return {
+        bad_mat: badMat,
+        bad_yld: badYld,
+        fwd_cont: fwdCont,
+        fwd_ann: fwdAnn,
+        fwd_bad: fwdBad,
+        slope: flyEq.slope,
+        fly_eq: flyEq.butterfly,
+        fly_w: flyW.butterfly,
+        carry: cr.carry,
+        rolldown: cr.rolldown,
+        total: cr.total,
+      };
+    });
+  const cRow = db.run(curveFrame)[0]!;
+  assert.equal(cRow.bad_mat, null, "maturity <= 0 -> NULL");
+  assert.equal(cRow.bad_yld, null, "1 + y/m <= 0 -> NULL");
+  closeTo(cRow.fwd_cont, (0.05 * 5 - 0.04 * 2) / 3, 1e-12, "continuous forwardRate");
+  closeTo(cRow.fwd_ann, (1.05 ** 5 / 1.04 ** 2) ** (1 / 3) - 1, 1e-10, "annual forwardRate");
+  assert.equal(cRow.fwd_bad, null, "farTime <= nearTime -> NULL");
+  closeTo(cRow.slope, 0.005, 1e-12, "curve slope");
+  closeTo(cRow.fly_eq, 2 * 0.045 - (0.042 + 0.047), 1e-12, "equal-weight butterfly");
+  closeTo(cRow.fly_w, 2 * 0.045 - (0.8 * 0.042 + 1.2 * 0.047), 1e-12, "weighted butterfly");
+  closeTo(cRow.carry, 0.004, 1e-12, "carry");
+  closeTo(cRow.rolldown, 6.5 * 0.003, 1e-12, "rolldown");
+  closeTo(cRow.total, 0.004 + 6.5 * 0.003, 1e-12, "carry + rolldown total");
+
+  assert.equal(qf.bondPrice, bondPrice);
+  assert.equal(qf.bondMetrics, bondMetrics);
+  assert.equal(qf.forwardRate, forwardRate);
+  assert.equal(qf.curveButterfly, curveButterfly);
+  assert.equal(qf.carryRolldown, carryRolldown);
+});
+
+test("L13 [fixture]: bondYtm and zSpread round-trip bond and cash-flow schedule prices to <1e-9 with linear O(N) AST", () => {
+  // 1. bondYtm and fixed-coupon zSpread round-trip across all 6 bonds
+  const ytmFrame = bondsTbl
+    .assign((r) => ({
+      mkt_px: bondPrice({
+        couponRate: r.coupon,
+        yield: r.yld,
+        maturity: r.maturity,
+        face: r.face,
+        frequency: r.freq,
+      }),
+    }))
+    .pipe(
+      bondYtm({
+        price: "mkt_px",
+        couponRate: "coupon",
+        maturity: "maturity",
+        face: "face",
+        frequency: "freq",
+        iterations: 8,
+        tolerance: 1e-10,
+      }),
+    )
+    .pipe(
+      zSpread({
+        price: "mkt_px",
+        couponRate: "coupon",
+        maturity: "maturity",
+        face: "face",
+        frequency: "freq",
+        zeroRate: "zero_rate",
+        iterations: 8,
+        tolerance: 1e-10,
+      }),
+    )
+    .sortBy("id");
+
+  const rows = db.run(ytmFrame);
+  assert.equal(rows.length, 6);
+  for (const row of rows) {
+    const id = row.id;
+    const expectedYld = num(row.yld);
+    const expectedZ = expectedYld - num(row.zero_rate);
+    closeTo(row.ytm, expectedYld, 1e-9, `bond ${id} ytm round-trip`);
+    assert.ok(Math.abs(num(row.ytm_residual)) <= 1e-9, `bond ${id} ytm_residual=${row.ytm_residual}`);
+    assert.equal(boolVal(row.ytm_converged), true, `bond ${id} ytm_converged`);
+
+    closeTo(row.z_spread, expectedZ, 1e-9, `bond ${id} z_spread round-trip`);
+    assert.ok(Math.abs(num(row.z_spread_residual)) <= 1e-9, `bond ${id} z_spread_residual=${row.z_spread_residual}`);
+    assert.equal(boolVal(row.z_spread_converged), true, `bond ${id} z_spread_converged`);
+  }
+
+  // 2. zSpread explicit cash-flow schedule (both continuous and periodic compounding)
+  const trueZ = 0.0175;
+  const cfSchedule = [
+    { time: 0.5, cashFlow: 3.0, zeroRate: 0.030 },
+    { time: 1.0, cashFlow: 3.0, zeroRate: 0.034 },
+    { time: 1.5, cashFlow: 3.0, zeroRate: 0.038 },
+    { time: 2.0, cashFlow: 103.0, zeroRate: 0.042 },
+  ] as const;
+  const contPx = cfSchedule.reduce((acc, cf) => acc + cf.cashFlow * Math.exp(-(cf.zeroRate + trueZ) * cf.time), 0);
+  const perPx = cfSchedule.reduce((acc, cf) => acc + cf.cashFlow * (1 + (cf.zeroRate + trueZ) / 2) ** (-2 * cf.time), 0);
+
+  const schedFrame = scalars
+    .filter((r) => r.id.eq(1))
+    .assign(() => ({
+      cont_px: lit(contPx, t.Float64),
+      per_px: lit(perPx, t.Float64),
+    }))
+    .pipe(
+      zSpread({
+        as: "z_cont",
+        price: "cont_px",
+        cashFlows: cfSchedule,
+        compounding: "continuous",
+        iterations: 8,
+        tolerance: 1e-10,
+      }),
+    )
+    .pipe(
+      zSpread({
+        as: "z_per",
+        price: "per_px",
+        cashFlows: cfSchedule,
+        compounding: "periodic",
+        frequency: 2,
+        iterations: 8,
+        tolerance: 1e-10,
+      }),
+    );
+
+  const sRow = db.run(schedFrame)[0]!;
+  closeTo(sRow.z_cont, trueZ, 1e-9, "zSpread continuous schedule");
+  assert.equal(boolVal(sRow.z_cont_converged), true);
+  assert.ok(Math.abs(num(sRow.z_cont_residual)) <= 1e-9);
+  closeTo(sRow.z_per, trueZ, 1e-9, "zSpread periodic schedule");
+  assert.equal(boolVal(sRow.z_per_converged), true);
+  assert.ok(Math.abs(num(sRow.z_per_residual)) <= 1e-9);
+
+  // 3. Linear O(N) SQL growth (L13)
+  const ytmSql4 = bondsTbl.pipe(bondYtm({ price: 98, couponRate: "coupon", maturity: "maturity", iterations: 4 })).sql().sql;
+  const ytmSql8 = bondsTbl.pipe(bondYtm({ price: 98, couponRate: "coupon", maturity: "maturity", iterations: 8 })).sql().sql;
+  assert.ok(ytmSql8.length < ytmSql4.length * 2.5, `bondYtm SQL should grow linearly: len(4)=${ytmSql4.length}, len(8)=${ytmSql8.length}`);
+
+  const zSql4 = scalars.pipe(zSpread({ price: contPx, cashFlows: cfSchedule, iterations: 4 })).sql().sql;
+  const zSql8 = scalars.pipe(zSpread({ price: contPx, cashFlows: cfSchedule, iterations: 8 })).sql().sql;
+  assert.ok(zSql8.length < zSql4.length * 2.5, `zSpread SQL should grow linearly: len(4)=${zSql4.length}, len(8)=${zSql8.length}`);
+
+  assert.equal(qf.bondYtm, bondYtm);
+  assert.equal(qf.zSpread, zSpread);
+});
+
+test("§5.6 [fixture]: creditTriangle, cdsBasis, dts, and mertonCredit match credit risk identities on ClickHouse", () => {
+  const frame = scalars
+    .filter((r) => r.id.eq(1))
+    .assign(() => {
+      const ct = creditTriangle({ spread: 0.015, recovery: 0.4, horizon: 5 });
+      const ctBadRec = creditTriangle({ spread: 0.015, recovery: 1.0, horizon: 5 });
+      const ctBadSpr = creditTriangle({ spread: -0.01, recovery: 0.4, horizon: 1 });
+      const basis = cdsBasis({ cdsSpread: 0.014, bondSpread: 0.0165 });
+      const dtsVal = dts({ spreadDuration: 5.5, spread: 0.018 });
+      const merton = mertonCredit({
+        assetValue: 150,
+        debt: 100,
+        rate: 0.04,
+        assetVol: 0.25,
+        time: 2,
+        drift: 0.08,
+      });
+      const mertonBad = mertonCredit({
+        assetValue: 150,
+        debt: 100,
+        rate: 0.04,
+        assetVol: 0,
+        time: 2,
+      });
+      return {
+        lgd: ct.lgd,
+        hazard: ct.hazardRate,
+        surv: ct.survivalProb,
+        dp: ct.defaultProb,
+        bad_rec: ctBadRec.hazardRate,
+        bad_spr: ctBadSpr.defaultProb,
+        basis,
+        dts: dtsVal,
+        eq: merton.equityValue,
+        debt: merton.debtValue,
+        d1: merton.d1,
+        d2: merton.d2,
+        dd: merton.distanceToDefault,
+        rn_pd: merton.riskNeutralPd,
+        phys_pd: merton.physicalPd,
+        imp_spread: merton.impliedSpread,
+        neg_d2_cdf: normCdf(merton.d2.neg()),
+        neg_dd_cdf: normCdf(merton.distanceToDefault.neg()),
+        merton_bad: mertonBad.equityValue,
+      };
+    });
+
+  const row = db.run(frame)[0]!;
+  closeTo(row.lgd, 0.6, 1e-12, "creditTriangle lgd");
+  closeTo(row.hazard, 0.025, 1e-12, "creditTriangle hazardRate");
+  closeTo(row.surv, Math.exp(-0.025 * 5), 1e-10, "creditTriangle survivalProb");
+  closeTo(row.dp, 1 - Math.exp(-0.025 * 5), 1e-10, "creditTriangle defaultProb");
+  assert.equal(row.bad_rec, null, "recovery >= 1 -> NULL");
+  assert.equal(row.bad_spr, null, "spread < 0 -> NULL");
+  closeTo(row.basis, -0.0025, 1e-12, "cdsBasis");
+  closeTo(row.dts, 5.5 * 0.018, 1e-12, "dts");
+
+  // Merton (1974) identities:
+  // equity + debt = assetValue (150), riskNeutralPd = N(-d2), physicalPd = N(-DD), impliedSpread = -ln(debt/D)/T - r
+  const V = 150;
+  const D = 100;
+  const r = 0.04;
+  const sigma = 0.25;
+  const T = 2;
+  const mu = 0.08;
+  const expD1 = (Math.log(V / D) + (r + 0.5 * sigma * sigma) * T) / (sigma * Math.sqrt(T));
+  const expD2 = expD1 - sigma * Math.sqrt(T);
+  const expDD = (Math.log(V / D) + (mu - 0.5 * sigma * sigma) * T) / (sigma * Math.sqrt(T));
+
+  closeTo(row.d1, expD1, 1e-10, "merton d1");
+  closeTo(row.d2, expD2, 1e-10, "merton d2");
+  closeTo(row.dd, expDD, 1e-10, "merton distanceToDefault");
+  closeTo(String(num(row.eq) + num(row.debt)), V, 1e-10, "merton equity + debt = assetValue");
+  closeTo(row.rn_pd, num(row.neg_d2_cdf), 1e-10, "merton riskNeutralPd = N(-d2)");
+  closeTo(row.phys_pd, num(row.neg_dd_cdf), 1e-10, "merton physicalPd = N(-DD)");
+  assert.ok(num(row.phys_pd) < num(row.rn_pd), "positive drift > r lowers physical PD below risk-neutral PD");
+  const expectedSpread = -Math.log(num(row.debt) / D) / T - r;
+  closeTo(row.imp_spread, expectedSpread, 1e-10, "merton impliedSpread");
+  assert.ok(num(row.imp_spread) > 0, "risky debt has positive implied credit spread");
+  assert.equal(row.merton_bad, null, "merton assetVol <= 0 -> NULL");
+
+  assert.equal(qf.creditTriangle, creditTriangle);
+  assert.equal(qf.cdsBasis, cdsBasis);
+  assert.equal(qf.dts, dts);
+  assert.equal(qf.mertonCredit, mertonCredit);
+});
+
+test("L11, S1 [fixture]: volTargetWeights, rollingBeta, sortino, calmar, and informationRatio match exact values and preserve causality", () => {
+  // 1. volTargetWeights: uniform & budgeted, simple (pure causal ok=true) and targetVol + maxLeverage
+  const panelUnique = panelPrices.expect(law.unique("asset", "day"), { assume: true });
+  const vtFrame = panelUnique
+    .pipe(
+      volTargetWeights({
+        price: "close",
+        by: "asset",
+        orderBy: "day",
+        rows: 4,
+        minPeriods: 4,
+        annualize: 252,
+        method: "simple",
+        zeroMean: true,
+        targetVol: 0.15,
+      }),
+    )
+    .sortBy("day", "asset");
+
+  const vtCert = vtFrame.checkCausal();
+  assert.equal(vtCert.violations.length, 0, `volTargetWeights must have zero causal violations: ${JSON.stringify(vtCert.violations)}`);
+  assert.equal(vtCert.ok, true, "volTargetWeights(method: simple) must be fully certified causal with zero opaque nodes");
+
+  const vtRows = db.run(vtFrame);
+  // Day 4 and day 5 have 4 full returns (LOW_VOL = 0.01*sqrt(252), HIGH_VOL = 0.03*sqrt(252))
+  const day4Rows = vtRows.filter((r) => Number(r.day) === 4);
+  assert.equal(day4Rows.length, 2);
+  const highRow = day4Rows.find((r) => r.asset === "HIGH_VOL")!;
+  const lowRow = day4Rows.find((r) => r.asset === "LOW_VOL")!;
+  const vLow = 0.01 * Math.sqrt(252);
+  const vHigh = 0.03 * Math.sqrt(252);
+  closeTo(lowRow.vol, vLow, 1e-10, "LOW_VOL realized vol");
+  closeTo(highRow.vol, vHigh, 1e-10, "HIGH_VOL realized vol");
+  // Inverse-vol weights: LOW_VOL gets 3/4 = 0.75, HIGH_VOL gets 1/4 = 0.25
+  closeTo(lowRow.weight, 0.75, 1e-10, "LOW_VOL weight = 0.75");
+  closeTo(highRow.weight, 0.25, 1e-10, "HIGH_VOL weight = 0.25");
+  closeTo(String(num(lowRow.weight) + num(highRow.weight)), 1.0, 1e-10, "weights sum to 1");
+  // Diagonal portfolio vol: sqrt((0.75*vLow)^2 + (0.25*vHigh)^2) = sqrt(2) * 0.75 * vLow
+  const expectedPortVol = Math.sqrt((0.75 * vLow) ** 2 + (0.25 * vHigh) ** 2);
+  closeTo(lowRow.port_vol, expectedPortVol, 1e-10, "port_vol");
+  closeTo(lowRow.leverage, 0.15 / expectedPortVol, 1e-10, "uncapped leverage");
+  const scaledPortVol = Math.sqrt((num(lowRow.scaled_weight) * vLow) ** 2 + (num(highRow.scaled_weight) * vHigh) ** 2);
+  closeTo(String(scaledPortVol), 0.15, 1e-10, "scaled weights hit exact targetVol");
+
+  // With budget column (LOW_VOL budget=1, HIGH_VOL budget=3) => equal raw weights 1/vLow = 3/vHigh => 0.5 / 0.5, plus maxLeverage cap
+  const vtBudgetFrame = panelUnique
+    .pipe(
+      volTargetWeights({
+        price: "close",
+        by: "asset",
+        orderBy: "day",
+        rows: 4,
+        minPeriods: 4,
+        annualize: 252,
+        method: "simple",
+        zeroMean: true,
+        budget: "budget",
+        targetVol: 0.50,
+        maxLeverage: 1.5,
+        prefix: "rp_",
+      }),
+    )
+    .filter((r) => r.day!.eq(5))
+    .sortBy("asset");
+  assert.equal(vtBudgetFrame.checkCausal().violations.length, 0, "budgeted volTargetWeights must have zero causal violations");
+  const vtBudgetRows = db.run(vtBudgetFrame);
+  assert.equal(vtBudgetRows.length, 2);
+  closeTo(vtBudgetRows[0]!.rp_weight, 0.5, 1e-10, "budgeted HIGH_VOL weight = 0.5");
+  closeTo(vtBudgetRows[1]!.rp_weight, 0.5, 1e-10, "budgeted LOW_VOL weight = 0.5");
+  closeTo(vtBudgetRows[0]!.rp_leverage, 1.5, 1e-10, "maxLeverage caps leverage at 1.5");
+  closeTo(vtBudgetRows[0]!.rp_scaled_weight, 0.75, 1e-10, "capped scaled_weight = 0.75");
+
+  // 2. rollingBeta: pure causal OLS over trailing rows
+  const frUnique = factorReturns.expect(law.unique("sym", "day"), { assume: true });
+  const rbFrame = frUnique
+    .pipe(rollingBeta({ assetReturn: "ret", factorReturn: "mkt", by: "sym", orderBy: "day", rows: 5, minPeriods: 3, prefix: "ols_" }))
+    .sortBy("sym", "day");
+  const rbCert = rbFrame.checkCausal();
+  assert.equal(rbCert.violations.length, 0, "rollingBeta must have zero causal violations");
+  assert.equal(rbCert.ok, true, "rollingBeta must be 100% pure core IR with zero opaque nodes");
+
+  const rbRows = db.run(rbFrame);
+  const aRows = rbRows.filter((r) => r.sym === "A");
+  assert.equal(aRows[0]!.ols_beta, null, "day 1 < minPeriods=3 -> NULL");
+  assert.equal(aRows[1]!.ols_beta, null, "day 2 < minPeriods=3 -> NULL");
+  // Asset A has exact ret = 0.001 + 1.5 * mkt across all 5 days!
+  for (const idx of [2, 3, 4]) {
+    closeTo(aRows[idx]!.ols_beta, 1.5, 1e-10, `A day ${idx + 1} beta = 1.5`);
+    closeTo(aRows[idx]!.ols_alpha, 0.001, 1e-10, `A day ${idx + 1} alpha = 0.001`);
+    closeTo(aRows[idx]!.ols_residual, 0.001, 1e-10, `A day ${idx + 1} residual = ret - beta*mkt = 0.001`);
+  }
+
+  // 3. sortino, calmar, informationRatio aggregates
+  const ratioFrame = factorReturns
+    .groupBy("sym")
+    .agg((r) => ({
+      sr_sortino: sortino({ returns: r.ret, riskFree: 0.001, mar: 0.0, annualize: 252 }),
+      sr_calmar: calmar({ returns: r.ret, drawdown: r.dd, annualize: 252 }),
+      sr_ir: informationRatio({ returns: r.ret, benchmark: r.mkt, annualize: 252 }),
+    }))
+    .sortBy("sym");
+  const ratioRows = db.run(ratioFrame);
+  assert.equal(ratioRows.length, 2);
+
+  // Exact JS reference for Asset A
+  const aRets = [0.016, -0.029, 0.046, -0.014, 0.031];
+  const aMkt = [0.010, -0.020, 0.030, -0.010, 0.020];
+  const aMean = aRets.reduce((s, x) => s + x, 0) / aRets.length;
+  const aDownDev = Math.sqrt(aRets.reduce((s, x) => s + Math.min(0, x) ** 2, 0) / aRets.length);
+  const expectedSortinoA = ((aMean - 0.001) / aDownDev) * Math.sqrt(252);
+  const expectedCalmarA = (aMean * 252) / 0.05;
+  const activeA = aRets.map((r, i) => r - aMkt[i]!);
+  const actMeanA = activeA.reduce((s, x) => s + x, 0) / activeA.length;
+  const actStdA = Math.sqrt(activeA.reduce((s, x) => s + (x - actMeanA) ** 2, 0) / (activeA.length - 1));
+  const expectedIrA = (actMeanA / actStdA) * Math.sqrt(252);
+
+  closeTo(ratioRows[0]!.sr_sortino, expectedSortinoA, 1e-10, "sortino(A)");
+  closeTo(ratioRows[0]!.sr_calmar, expectedCalmarA, 1e-10, "calmar(A)");
+  closeTo(ratioRows[0]!.sr_ir, expectedIrA, 1e-10, "informationRatio(A)");
+
+  // Asset B has strictly positive returns and zero drawdowns -> sortino = NULL, calmar = NULL, IR finite > 0
+  assert.equal(ratioRows[1]!.sym, "B");
+  assert.equal(ratioRows[1]!.sr_sortino, null, "sortino returns NULL when downside deviation is 0");
+  assert.equal(ratioRows[1]!.sr_calmar, null, "calmar returns NULL when min(drawdown) >= 0");
+  assert.ok(num(ratioRows[1]!.sr_ir) > 0, "informationRatio(B) positive");
+
+  assert.equal(qf.volTargetWeights, volTargetWeights);
+  assert.equal(qf.rollingBeta, rollingBeta);
+  assert.equal(qf.sortino, sortino);
+  assert.equal(qf.calmar, calmar);
+  assert.equal(qf.informationRatio, informationRatio);
+});
+
+test("L1, L10 [fixture]: Phase 1 fixed-income, credit, and risk-parity helpers round-trip through canonicalize + loadPlan", () => {
+  const ytmPlan = bondsTbl
+    .assign((r) => ({
+      px: bondPrice({ couponRate: r.coupon, yield: r.yld, maturity: r.maturity, face: r.face, frequency: r.freq }),
+    }))
+    .pipe(bondYtm({ price: "px", couponRate: "coupon", maturity: "maturity", face: "face", frequency: "freq", iterations: 4 }))
+    .toIR();
+  const ytmLoaded = loadPlan(canonicalize(ytmPlan), { mode: "safe" });
+  assert.equal(planHash(ytmLoaded), planHash(ytmPlan));
+
+  const mertonPlan = scalars
+    .assign((r) => ({
+      pd: mertonCredit({ assetValue: r.x.mul(100), debt: 80, rate: 0.04, assetVol: 0.25, time: 1 }).riskNeutralPd,
+    }))
+    .toIR();
+  const mertonLoaded = loadPlan(canonicalize(mertonPlan), {
+    mode: "safe",
+    allowFunctions: ["exp", "log", "sqrt", "erfc"],
+  });
+  assert.equal(planHash(mertonLoaded), planHash(mertonPlan));
+
+  const panelUnique = panelPrices.expect(law.unique("asset", "day"), { assume: true });
+  const vtPlan = panelUnique
+    .pipe(volTargetWeights({ price: "close", by: "asset", orderBy: "day", rows: 4, minPeriods: 2, method: "simple", targetVol: 0.12 }))
+    .toIR();
+  const vtLoaded = loadPlan(canonicalize(vtPlan), { mode: "safe" });
+  assert.equal(planHash(vtLoaded), planHash(vtPlan));
+
+  const frUnique = factorReturns.expect(law.unique("sym", "day"), { assume: true });
+  const rbPlan = frUnique
+    .pipe(rollingBeta({ assetReturn: "ret", factorReturn: "mkt", by: "sym", orderBy: "day", rows: 4, minPeriods: 2 }))
+    .toIR();
+  const rbLoaded = loadPlan(canonicalize(rbPlan), { mode: "safe" });
+  assert.equal(planHash(rbLoaded), planHash(rbPlan));
+});
+
