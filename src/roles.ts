@@ -51,9 +51,23 @@ const TIMED: readonly Key[] = ["tieBreakSeq", "assumedLag", "lateness", "uniqueO
 const IDENTIFY: readonly Key[] = ["tieBreakSeq", "uniqueOrder", "uniqueKeys"];
 /** The two that say how rows arrive: that the rows of an event time stop arriving, and that a row that is there stays as it is. */
 const ARRIVING = ["lateness", "appendOnly"] as const;
-/** The column a value is: a column, or a column with NaN made NULL, which every role takes for the column (§8.1). */
-function columnOf(value: Node | undefined): string | undefined {
-  const inner = value?.kind === "unary" && value.op === "NAN_TO_NULL" ? value.arg : value;
+/** Numeric target type text (including Nullable/LowCardinality wrappers), used to recognize numeric casts. */
+const NUMERIC_CAST = /^(?:Nullable\(|LowCardinality\()*(?:Float(?:32|64)|U?Int(?:8|16|32|64|128|256)|Decimal(?:32|64|128|256)?\([^)]+\))\)*$/;
+
+/** Unwrap `NAN_TO_NULL` and optionally `cast` nodes (`"numeric"` for numeric casts, `"any"` for all casts). */
+function unwrapNode(value: Node | undefined, casts: "none" | "numeric" | "any" = "none"): Node | undefined {
+  let cur = value;
+  while (cur) {
+    if (cur.kind === "unary" && cur.op === "NAN_TO_NULL") cur = cur.arg;
+    else if (cur.kind === "cast" && (casts === "any" || (casts === "numeric" && NUMERIC_CAST.test(cur.to)))) cur = cur.arg;
+    else break;
+  }
+  return cur;
+}
+
+/** The column a value is: a column, or a column with NaN made NULL (and optionally casts) (§8.1). */
+function columnOf(value: Node | undefined, casts: "none" | "numeric" | "any" = "none"): string | undefined {
+  const inner = unwrapNode(value, casts);
   return inner?.kind === "col" ? inner.name : undefined;
 }
 const quote = (name: string): string => JSON.stringify(name);
@@ -301,10 +315,10 @@ function additive(root: Node, measures: ReadonlyMap<string, Measure>, leaves: st
   let found: Extract<Measure, { kind: "additive" }> | undefined;
   const todo: Node[] = [root];
   while (todo.length) {
-    const node = todo.pop()!;
+    const node = unwrapNode(todo.pop()!, "numeric")!;
     if (node.kind === "bin" && (node.op === "ADD" || node.op === "SUB")) todo.push(node.lhs, node.rhs);
     else {
-      const column = columnOf(node);
+      const column = columnOf(node, "numeric");
       const measure = column === undefined ? undefined : measures.get(column);
       if (measure?.kind !== "additive" || (found && !sameMeasureQualifiers(found, measure))) return undefined;
       found ??= measure;
@@ -384,7 +398,7 @@ function admit(name: string, kernel: string, weight: Node | undefined, column: s
   }
   // A level summed at one instant, the event time a group key, is a total across entities, and carries no role (decision 0057).
   if (measure.kind === "snapshot" && kernel === "sum" && !instant) fail("E-ROLE", `Measure ${quote(name)} sums snapshot column ${quote(column)}: snapshots can only be summed at a single instant (with eventTime in the group keys).`);
-  if (measure.kind === "ratio" && /^(sum|mean|ewm|wavg)$/.test(kernel) && !(kernel === "wavg" && columnOf(weight) === measure.denominator)) {
+  if (measure.kind === "ratio" && /^(sum|mean|ewm|wavg)$/.test(kernel) && !(kernel === "wavg" && columnOf(weight, "numeric") === measure.denominator)) {
     fail("E-ROLE", `Measure ${quote(name)} cannot apply ${kernel}() to ratio column ${quote(column)} (${quote(measure.numerator)} / ${quote(measure.denominator)}).`);
   }
   if (!/^(count|nunique)$/.test(kernel)) checkCompanions(name, column, measure, allowedCols);
@@ -403,13 +417,16 @@ function checkAggs(name: string, root: Node, measures: ReadonlyMap<string, Measu
     if (n.kind === "lambda" || n.kind === "window") continue;
     if (n.kind === "agg") {
       const [arg, weight] = n.args;
-      const column = columnOf(arg);
+      const column = columnOf(arg, "any");
       const of = column === undefined ? undefined : measures.get(column);
       if (of) admit(name, n.kernel, weight, column!, of, instant, allowedCols);
-      else if (n.kernel === "sum" && arg?.kind === "bin" && !/^(count|nunique)$/.test(n.kernel)) {
-        const leaves: string[] = [];
-        const comp = additive(arg, measures, leaves);
-        if (comp && leaves.length) checkCompanions(name, leaves[0]!, comp, allowedCols);
+      else if (!/^(count|nunique)$/.test(n.kernel)) {
+        const inner = unwrapNode(arg, "numeric");
+        if (inner?.kind === "bin") {
+          const leaves: string[] = [];
+          const comp = additive(inner, measures, leaves);
+          if (comp && leaves.length) checkCompanions(name, leaves[0]!, comp, allowedCols);
+        }
       }
       continue;
     }
@@ -490,7 +507,7 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
     checkAggs(name, m, before, asKey, allowedCols);
     if (m.kind !== "agg") continue;
     const [arg] = m.args;
-    const column = columnOf(arg);
+    const column = columnOf(arg, "numeric");
     const of = column === undefined ? undefined : before.get(column);
     const leaves: string[] = [];
     const sum = m.kernel === "sum" && !m.distinct && arg ? additive(arg, before, leaves) : undefined;
@@ -516,28 +533,40 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
 function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb: number): Facts {
   const select = node.mode === "select";
   // In `select`, a column remains where an output is that column and nothing else: under its own name if one is, and else the
-  // first. In `assign`, unless it is given a value that is not its own.
+  // first. In `assign`, unless it is given a value that is not its own. Pure numeric casts preserve measure roles so casting
+  // a measure cannot bypass downstream `E-ROLE` checks.
   const kept = new Map<string, string>();
+  const keptMeasure = new Map<string, string>();
   const assigned = new Set<string>();
+  const assignedMeasure = new Set<string>();
   const before = new Map(from.roles.measures ?? []);
   for (const [name, value] of node.exprs) {
     checkWindowRoles(name, value, before, from.roles.eventTime, from.pinned);
     const column = columnOf(value);
+    const measureCol = columnOf(value, "numeric");
     if (!select) {
       if (column !== name) assigned.add(name);
-    } else if (column !== undefined && (!kept.has(column) || name === column)) kept.set(column, name);
+      if (measureCol !== name) assignedMeasure.add(name);
+    } else {
+      if (column !== undefined && (!kept.has(column) || name === column)) kept.set(column, name);
+      if (measureCol !== undefined && (!keptMeasure.has(measureCol) || name === measureCol)) keptMeasure.set(measureCol, name);
+    }
   }
   const { out, inferred, drops } = carry(
     from,
     verb,
-    (column) => (select ? kept.get(column) : assigned.has(column) ? undefined : column),
+    (column, role) =>
+      role === "measures"
+        ? select ? keptMeasure.get(column) : assignedMeasure.has(column) ? undefined : column
+        : select ? kept.get(column) : assigned.has(column) ? undefined : column,
     (column) => (select ? `${quote(column)} is not selected.` : `${quote(column)} is assigned a new value.`),
   );
   // A new column that is a sum or a difference of additive measures is one (§8.1). Everything else new has no role.
   const measures = new Map(out.measures ?? []);
   for (const [name, value] of node.exprs) {
+    const inner = unwrapNode(value, "numeric");
     const leaves: string[] = [];
-    const sum = value.kind === "bin" ? additive(value, before, leaves) : undefined;
+    const sum = inner?.kind === "bin" ? additive(inner, before, leaves) : undefined;
     if (!sum) continue;
     measures.set(name, sum);
     if (leaves.every((leaf) => from.inferred.has(mark("measures", leaf)))) inferred.add(mark("measures", name));

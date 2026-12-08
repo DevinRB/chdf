@@ -832,3 +832,137 @@ test("L1, L10, L11 [fixture]: packs/macro expands strictly to pure core IR with 
     assert.equal(planHash(reloaded), planHash(ir), "canonicalize + loadPlan(safe) preserves planHash");
   }
 });
+
+test("L12, L5, S13 [fixture]: maturityWall & regimeAttribution enforce E-ROLE through casts, preserve Decimal exactness, and macro pack validates missing/non-numeric columns (#389)", () => {
+  db.exec(`CREATE TABLE ${DB}.debt_decimal (
+    as_of_date Date,
+    issuer String,
+    currency String,
+    maturity_year UInt16,
+    principal Decimal(18, 2),
+    coupon Float64
+  ) ENGINE = Memory`);
+  // Values > 2^53 / 100 so Float64 would lose cent precision, while Decimal(18, 2) stays exact!
+  db.exec(`INSERT INTO ${DB}.debt_decimal VALUES
+    ('2025-12-31', 'ACME', 'USD', 2026, 90071992547409.01, 0.04),
+    ('2025-12-31', 'ACME', 'USD', 2026,              0.02, 0.06),
+    ('2025-12-31', 'ACME', 'USD', 2027, 10000000000000.05, 0.05),
+    ('2025-12-31', 'BETA', 'EUR', 2026, 50000000000000.10, 0.03),
+    ('2026-01-31', 'ACME', 'USD', 2026, 90071992547409.01, 0.04)`);
+
+  const debtDec = tableRef(DB, "debt_decimal", {
+    as_of_date: t.Date,
+    issuer: t.String,
+    currency: t.String,
+    maturity_year: t.UInt16,
+    principal: t.Decimal(18, 2),
+    coupon: t.Float64,
+  });
+
+  // 1. Mixed-currency flows: maturityWall MUST throw E-ROLE when currency is neither grouped nor pinned.
+  const flowGuarded = debtDec.withRoles(
+    balanceSheetRoles({
+      eventTime: "as_of_date",
+      entityKeys: ["issuer"],
+      flows: ["principal"],
+      currencyColumn: "currency",
+    }),
+  );
+  assert.equal(
+    codeOf(() => flowGuarded.pipe(maturityWall({ bucket: "maturity_year", principal: "principal", coupon: "coupon" }))),
+    "E-ROLE",
+    "maturityWall must reject ungrouped mixed-currency principal with E-ROLE",
+  );
+  assert.equal(
+    codeOf(() => flowGuarded.pipe(maturityWall({ bucket: "maturity_year", principal: "principal", coupon: "coupon", by: ["issuer"] }))),
+    "E-ROLE",
+    "maturityWall grouped only by issuer (missing currency) must throw E-ROLE",
+  );
+
+  // Grouping by currency OR pinning to a single currency SUCCEEDS and preserves exact Decimal(38, 2) maturing_principal!
+  const byCurrency = flowGuarded
+    .filter((r) => r.as_of_date.eq("2025-12-31"))
+    .pipe(maturityWall({ bucket: "maturity_year", principal: "principal", coupon: "coupon", by: ["currency"] }))
+    .sortBy("currency", "maturity_year");
+  const mpField = byCurrency.info().fields.find((f) => f.name === "maturing_principal");
+  assert.equal(mpField?.typeText, "Decimal(38, 2)", "maturing_principal must preserve Decimal(38, 2) exactness");
+  const byCcyRows = db.run(byCurrency);
+  assert.equal(byCcyRows.length, 3);
+  assert.equal(byCcyRows[0]!["currency"], "EUR");
+  assert.equal(byCcyRows[0]!["maturing_principal"], "50000000000000.1");
+  assert.equal(byCcyRows[1]!["currency"], "USD");
+  assert.equal(byCcyRows[1]!["maturing_principal"], "90071992547409.03");
+  assert.equal(byCcyRows[2]!["maturing_principal"], "10000000000000.05");
+
+  const usdPinned = flowGuarded
+    .filter((r) => r.currency.eq("USD").and(r.as_of_date.eq("2025-12-31")))
+    .pipe(maturityWall({ bucket: "maturity_year", principal: "principal", coupon: "coupon" }))
+    .sortBy("maturity_year");
+  const usdRows = db.run(usdPinned);
+  assert.equal(usdRows.length, 2);
+  assert.equal(usdRows[0]!["maturing_principal"], "90071992547409.03");
+
+  // 2. Snapshot stock principal: maturityWall MUST throw E-ROLE unless eventTime (as_of_date) AND currency are grouped!
+  const stockGuarded = debtDec.withRoles(
+    balanceSheetRoles({
+      eventTime: "as_of_date",
+      entityKeys: ["issuer"],
+      stocks: ["principal"],
+      currencyColumn: "currency",
+    }),
+  );
+  assert.equal(
+    codeOf(() => stockGuarded.pipe(maturityWall({ bucket: "maturity_year", principal: "principal", coupon: "coupon", by: ["currency"] }))),
+    "E-ROLE",
+    "maturityWall summing snapshot stock principal across dates must throw E-ROLE",
+  );
+  assert.doesNotThrow(
+    () => stockGuarded.pipe(maturityWall({ bucket: "maturity_year", principal: "principal", coupon: "coupon", by: ["as_of_date", "currency"] })).sql(),
+    "maturityWall summing snapshot stock at a single instant (as_of_date + currency in by) is admitted",
+  );
+
+  // 3. regimeAttribution MUST enforce E-ROLE when returns is tagged nonAdditive or has ungrouped currencyColumn.
+  const nonAddRet = regimeReturns.withRoles({
+    measures: [["ret", { kind: "nonAdditive", reason: "index level" }]],
+  });
+  assert.equal(
+    codeOf(() => nonAddRet.pipe(regimeAttribution({ regime: "regime", returns: "ret" }))),
+    "E-ROLE",
+    "regimeAttribution must enforce E-ROLE on nonAdditive returns through Float64 cast",
+  );
+
+  // 4. Offline column existence (E-NAME with closest-match suggestion) & numeric dtype guards (E-TYPE).
+  assert.throws(
+    () => debtSchedule.pipe(maturityWall({ bucket: "maturity_year", principal: "principel" as never, coupon: "coupon" })),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-NAME" && err.suggestion.includes('"principal"'),
+  );
+  assert.throws(
+    () => debtSchedule.pipe(maturityWall({ bucket: "maturity_year", principal: "issuer" as never, coupon: "coupon" })),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && /numeric column/.test(err.message),
+  );
+  assert.throws(
+    () => macroReleases.pipe(macroSurprise({ actual: "actul" as never, by: "series_id", on: "date" })),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-NAME" && err.suggestion.includes('"actual"'),
+  );
+  assert.throws(
+    () => macroReleases.pipe(macroSurprise({ actual: "series_id" as never, by: "series_id", on: "date" })),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && /numeric column/.test(err.message),
+  );
+  assert.throws(
+    () => regimeReturns.pipe(regimeAttribution({ regime: "regme" as never, returns: "ret" })),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-NAME" && err.suggestion.includes('"regime"'),
+  );
+  assert.throws(
+    () => regimeReturns.pipe(regimeAttribution({ regime: "regime", returns: "asset" as never })),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && /numeric column/.test(err.message),
+  );
+  assert.throws(
+    () => vintageAsOf(marketPanel, gdpVintages, { asOf: "dte", by: "country" }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-NAME" && err.suggestion.includes('"date"'),
+  );
+  assert.throws(
+    () => debtSchedule.assign((r) => ({ x: fisherRealRate({ nominal: r.issuer as never, inflation: 0.02 }) })),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE" && /numeric expression/.test(err.message),
+  );
+});
+

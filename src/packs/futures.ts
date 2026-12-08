@@ -45,6 +45,7 @@ import { fail } from "../errors.ts";
 import { ascSpec, descSpec, literal, ranking, when as whenImpl } from "../expr.ts";
 import { takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
+import { checkNumericExpr, requireCol } from "./_cols.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const lit = literal as unknown as typeof C.lit;
@@ -476,6 +477,7 @@ function asFloatExpr(v: FuturesNumInput, label: string): FuturesFloatExpr {
   if (!v || typeof v !== "object") fail("E-TYPE", `${label} must be a numeric expression or finite number.`);
   const anyEx = v as unknown as { cast(type: unknown): FuturesFloatExpr };
   if (typeof anyEx.cast !== "function") fail("E-TYPE", `${label} must be a numeric expression or finite number.`);
+  checkNumericExpr(v, label);
   return anyEx.cast(t.Float64);
 }
 
@@ -665,6 +667,11 @@ export const continuousReturns: <S extends Schema = DynamicSchema>(
     const sWipeout = "__fut_cr_wipeout";
 
     return ((frame: Frame<S>) => {
+      requireCol(frame, closeCol, { numeric: true, caller: "futures.continuousReturns", label: "close" });
+      requireCol(frame, contractCol, { caller: "futures.continuousReturns", label: "contract" });
+      if (prevContractCloseCol !== undefined) requireCol(frame, prevContractCloseCol, { numeric: true, caller: "futures.continuousReturns", label: "prevContractClose" });
+      for (const c of byList) requireCol(frame, c, { caller: "futures.continuousReturns", label: "by" });
+      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "futures.continuousReturns", label: "on" });
       const scope = {
         ...(byList.length > 0 ? { by: byList } : {}),
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
@@ -808,6 +815,11 @@ export const panamaAdjust: <S extends Schema = DynamicSchema>(opts: PanamaAdjust
     const sTotalGap = "__fut_pa_total_gap";
 
     return ((frame: Frame<S>) => {
+      requireCol(frame, closeCol, { numeric: true, caller: "futures.panamaAdjust", label: "close" });
+      requireCol(frame, contractCol, { caller: "futures.panamaAdjust", label: "contract" });
+      requireCol(frame, prevContractCloseCol, { numeric: true, caller: "futures.panamaAdjust", label: "prevContractClose" });
+      for (const c of byList) requireCol(frame, c, { caller: "futures.panamaAdjust", label: "by" });
+      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "futures.panamaAdjust", label: "on" });
       const scope = {
         ...(byList.length > 0 ? { by: byList } : {}),
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
@@ -1248,6 +1260,19 @@ export const cheapestToDeliver: <S extends Schema = DynamicSchema>(
     const sRank = "__fut_ctd_rank";
 
     return ((frame: Frame<S>) => {
+      requireCol(frame, contractCol, { caller: "futures.cheapestToDeliver", label: "contract" });
+      if (dateCol !== undefined) requireCol(frame, dateCol, { caller: "futures.cheapestToDeliver", label: "date" });
+      requireCol(frame, bondIdCol, { caller: "futures.cheapestToDeliver", label: "bondId" });
+      requireCol(frame, cleanCol, { numeric: true, caller: "futures.cheapestToDeliver", label: "cleanPrice" });
+      requireCol(frame, futCol, { numeric: true, caller: "futures.cheapestToDeliver", label: "futuresPrice" });
+      requireCol(frame, cfCol, { numeric: true, caller: "futures.cheapestToDeliver", label: "conversionFactor" });
+      if (ai0Col !== undefined) requireCol(frame, ai0Col, { numeric: true, caller: "futures.cheapestToDeliver", label: "accruedSettle" });
+      if (ai1Col !== undefined) requireCol(frame, ai1Col, { numeric: true, caller: "futures.cheapestToDeliver", label: "accruedDelivery" });
+      if (cpnCol !== undefined) requireCol(frame, cpnCol, { numeric: true, caller: "futures.cheapestToDeliver", label: "interimCoupon" });
+      requireCol(frame, daysCol, { numeric: true, caller: "futures.cheapestToDeliver", label: "daysToDelivery" });
+      requireCol(frame, repoCol, { numeric: true, caller: "futures.cheapestToDeliver", label: "repoRate" });
+      if (dv01Col !== undefined) requireCol(frame, dv01Col, { numeric: true, caller: "futures.cheapestToDeliver", label: "bondDv01" });
+
       let u: Frame<DynamicSchema> = frame.untyped();
       if (dateCol !== undefined) {
         const cur = u.roles();
@@ -1362,6 +1387,10 @@ export const seasonalZScore: <S extends Schema = DynamicSchema>(
     const sLag = "__fut_sz_lag1";
 
     return ((frame: Frame<S>) => {
+      requireCol(frame, valueCol, { numeric: true, caller: "futures.seasonalZScore", label: "value" });
+      requireCol(frame, seasonKeyCol, { caller: "futures.seasonalZScore", label: "seasonKey" });
+      for (const c of byList) requireCol(frame, c, { caller: "futures.seasonalZScore", label: "by" });
+      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "futures.seasonalZScore", label: "on" });
       const scope = {
         by: partKeys,
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
@@ -1435,6 +1464,11 @@ export const cotIndex: <S extends Schema = DynamicSchema>(opts: CotIndexOptions<
     const sMax = "__fut_cot_max";
 
     return ((frame: Frame<S>) => {
+      requireCol(frame, longCol, { numeric: true, caller: "futures.cotIndex", label: "long" });
+      requireCol(frame, shortCol, { numeric: true, caller: "futures.cotIndex", label: "short" });
+      requireCol(frame, oiCol, { numeric: true, caller: "futures.cotIndex", label: "openInterest" });
+      for (const c of byList) requireCol(frame, c, { caller: "futures.cotIndex", label: "by" });
+      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "futures.cotIndex", label: "on" });
       const scope = {
         ...(byList.length > 0 ? { by: byList } : {}),
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),

@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, fn, law, lit, loadPlan, planHash, t, tableRef, ts } from "../src/index.ts";
+import { ChdfError, canonicalize, fn, law, lit, loadPlan, planHash, t, tableRef, ts } from "../src/index.ts";
 import {
   bondMetrics,
   bondPrice,
@@ -1481,4 +1481,203 @@ test("L1, L10, L11 [fixture]: Phase 1 fixed-income, credit, risk-parity, and qf.
   closeTo(dRows[0]!.d_erf, twoOverSqrtPi * Math.exp(-x0 * x0), 1e-10, "d/dx erf(x)");
   closeTo(dRows[0]!.d_erfc, -twoOverSqrtPi * Math.exp(-x0 * x0), 1e-10, "d/dx erfc(x)");
 });
+
+test("L5, L12, S13 [fixture]: qf pack enforces E-NAME on missing columns, E-TYPE on non-numeric columns, E-ROLE on reductions, and preserves Decimal exactness on drawdown & executionVsMid (#389)", () => {
+  const isErr = (code: string, match?: RegExp) => (err: unknown): boolean =>
+    err instanceof ChdfError && err.code === code && (match ? match.test(`${err.message} ${err.suggestion}`) : true);
+
+  // 1. Missing columns -> E-NAME with closest-match suggestion (never E-TYPE "must be a numeric expression").
+  const bondsWithPx = bondsTbl.assign((r) => ({ price: r.face }));
+  assert.throws(
+    () => bondsWithPx.pipe(bondYtm({ price: "prise", couponRate: "coupon", maturity: "maturity" })),
+    isErr("E-NAME", /Did you mean "price"\?/),
+  );
+  assert.throws(
+    () => options.pipe(impliedVol({ price: "prise", spot: "spot", strike: "strike", rate: "rate", time: "time" })),
+    isErr("E-NAME", /Available columns:/),
+  );
+  assert.throws(
+    () => bondsWithPx.pipe(zSpread({ price: "prise", couponRate: "coupon", maturity: "maturity", zeroRate: "zero_rate" })),
+    isErr("E-NAME", /Did you mean "price"\?/),
+  );
+  assert.throws(
+    () => bondsWithPx.pipe(zSpread({ price: "price", cashFlows: [{ time: "maturty", cashFlow: 100, zeroRate: "zero_rate" }] })),
+    isErr("E-NAME", /Did you mean "maturity"\?/),
+  );
+  assert.throws(
+    () => executionVsMid(trades, quotes, { price: "p_x" }),
+    isErr("E-NAME", /Did you mean "px"\?/),
+  );
+  assert.throws(
+    () => nav.pipe(drawdown({ value: "naav" as never, on: "ts", by: "sym" })),
+    isErr("E-NAME", /Did you mean "nav"\?/),
+  );
+  assert.throws(
+    () => regimeBars.pipe(realizedVol({ price: "clsoe" as never, by: "sym", orderBy: "day" })),
+    isErr("E-NAME", /Did you mean "close"\?/),
+  );
+  assert.throws(
+    () => regimeBars.pipe(volRegime({ price: "clsoe" as never, by: "sym", orderBy: "day" })),
+    isErr("E-NAME", /Did you mean "close"\?/),
+  );
+  assert.throws(
+    () => ohlcBars.pipe(parkinsonVol({ high: "hiigh" as never, low: "low", by: "sym", orderBy: "day" })),
+    isErr("E-NAME", /Did you mean "high"\?/),
+  );
+  assert.throws(
+    () => panelPrices.pipe(volTargetWeights({ price: "clsoe" as never, by: "asset", orderBy: "day" })),
+    isErr("E-NAME", /Did you mean "close"\?/),
+  );
+  assert.throws(
+    () => factorReturns.pipe(rollingBeta({ assetReturn: "rret" as never, factorReturn: "mkt", by: "sym", orderBy: "day" })),
+    isErr("E-NAME", /Did you mean "ret"\?/),
+  );
+
+  // 2. Non-numeric columns (String/DateTime64) -> E-TYPE offline (never silently compiles toFloat64(string_col)).
+  assert.throws(
+    () => regimeBars.pipe(realizedVol({ price: "sym" as never, by: "sym", orderBy: "day" })),
+    isErr("E-TYPE", /numeric column.*String/),
+  );
+  assert.throws(
+    () => regimeBars.pipe(volRegime({ price: "sym" as never, by: "sym", orderBy: "day" })),
+    isErr("E-TYPE", /numeric column.*String/),
+  );
+  assert.throws(
+    () => ohlcBars.pipe(parkinsonVol({ high: "sym" as never, low: "low", by: "sym", orderBy: "day" })),
+    isErr("E-TYPE", /numeric column.*String/),
+  );
+  assert.throws(
+    () => panelPrices.pipe(volTargetWeights({ price: "asset" as never, by: "asset", orderBy: "day" })),
+    isErr("E-TYPE", /numeric column.*String/),
+  );
+  assert.throws(
+    () => factorReturns.pipe(rollingBeta({ assetReturn: "sym" as never, factorReturn: "mkt", by: "sym", orderBy: "day" })),
+    isErr("E-TYPE", /numeric column.*String/),
+  );
+  assert.throws(
+    () => nav.pipe(drawdown({ value: "sym" as never, on: "ts", by: "sym" })),
+    isErr("E-TYPE", /numeric column.*String/),
+  );
+  assert.throws(
+    () => executionVsMid(trades, quotes, { price: "side" }),
+    isErr("E-TYPE", /numeric column.*String/),
+  );
+  assert.throws(
+    () => options.pipe(impliedVol({ price: "kind", spot: "spot", strike: "strike", rate: "rate", time: "time" })),
+    isErr("E-TYPE", /numeric column.*String/),
+  );
+  const bondsWithStr = bondsTbl.assign(() => ({ label: lit("bad", t.String) }));
+  assert.throws(
+    () => bondsWithStr.pipe(bondYtm({ price: "label", couponRate: "coupon", maturity: "maturity" })),
+    isErr("E-TYPE", /numeric column.*String/),
+  );
+  assert.throws(
+    () => bondsWithStr.pipe(zSpread({ price: "label", couponRate: "coupon", maturity: "maturity", zeroRate: "zero_rate" })),
+    isErr("E-TYPE", /numeric column.*String/),
+  );
+  assert.throws(
+    () => options.assign((r) => ({ p: bsPrice({ spot: r.kind as never, strike: 100, rate: 0.05, vol: 0.2, time: 1 }) })),
+    isErr("E-TYPE", /numeric expression.*String/),
+  );
+  assert.throws(
+    () => returnsTbl.groupBy("sym").agg((r) => ({ s: sharpe({ returns: r.sym as never }) })),
+    isErr("E-TYPE", /numeric expression.*String/),
+  );
+
+  // 3. qf aggregate reductions (sharpe/sortino/calmar/informationRatio) enforce E-ROLE through internal Float64 casts.
+  const roleReturns = factorReturns.withRoles({
+    measures: [
+      ["ret", { kind: "nonAdditive", reason: "price level" }],
+      ["dd", { kind: "additive", currencyColumn: "sym" }],
+    ],
+  });
+  assert.throws(() => roleReturns.agg((r) => ({ s: sharpe({ returns: r.ret }) })), isErr("E-ROLE"));
+  assert.throws(() => roleReturns.agg((r) => ({ s: sortino({ returns: r.ret }) })), isErr("E-ROLE"));
+  assert.throws(() => roleReturns.agg((r) => ({ s: calmar({ returns: r.ret, drawdown: r.dd }) })), isErr("E-ROLE"));
+  const ccyReturns = factorReturns.withRoles({
+    measures: [
+      ["ret", { kind: "additive", currencyColumn: "sym" }],
+      ["mkt", { kind: "additive", currencyColumn: "sym" }],
+    ],
+  });
+  assert.throws(() => ccyReturns.agg((r) => ({ s: informationRatio({ returns: r.ret, benchmark: r.mkt }) })), isErr("E-ROLE"));
+  assert.doesNotThrow(() => ccyReturns.groupBy("sym").agg((r) => ({ s: informationRatio({ returns: r.ret, benchmark: r.mkt }) })));
+
+  // 4. Decimal(18, 2) exactness on ClickHouse for drawdown (peak, drawdown) and executionVsMid (mid, spread, slippage).
+  db.exec(`CREATE TABLE ${DB}.nav_dec (
+    sym String,
+    ts DateTime64(3, 'UTC'),
+    nav Decimal(18, 2)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.nav_dec VALUES
+    ('A', '2026-10-01 00:00:00.000', 90071992547409.10),
+    ('A', '2026-10-02 00:00:00.000', 90071992547409.25),
+    ('A', '2026-10-03 00:00:00.000', 90071992547409.12)`);
+
+  const navDec = tableRef(DB, "nav_dec", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    nav: t.Decimal(18, 2),
+  }).expect(law.unique("sym", "ts"), { assume: true });
+  const ddDec = navDec.pipe(drawdown({ value: "nav", on: "ts", by: "sym" })).sortBy("ts");
+  assert.equal(ddDec.info().fields.find((f) => f.name === "peak")?.typeText, "Nullable(Decimal(18, 2))");
+  assert.equal(ddDec.info().fields.find((f) => f.name === "drawdown")?.typeText, "Nullable(Decimal(38, 2))");
+  const ddDecRows = db.run(ddDec);
+  assert.equal(ddDecRows[2]!["peak"], "90071992547409.25");
+  assert.equal(ddDecRows[2]!["drawdown"], "-0.13");
+  closeTo(ddDecRows[2]!["drawdown_pct"], -0.13 / 90071992547409.25, 1e-12, "decimal drawdown_pct");
+
+  db.exec(`CREATE TABLE ${DB}.trades_dec (
+    sym String,
+    ts DateTime64(3, 'UTC'),
+    side String,
+    px Decimal(18, 2)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.trades_dec VALUES
+    ('AAPL', '2026-10-05 14:30:01.000', 'BUY',  100.03),
+    ('AAPL', '2026-10-05 14:30:03.000', 'SELL', 100.00),
+    ('BIG',  '2026-10-05 14:30:02.000', 'BUY',  90071992547409.03)`);
+
+  db.exec(`CREATE TABLE ${DB}.quotes_dec (
+    sym String,
+    ts DateTime64(3, 'UTC'),
+    bid Decimal(18, 2),
+    ask Decimal(18, 2)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.quotes_dec VALUES
+    ('AAPL', '2026-10-05 14:30:00.500', 100.01, 100.02),
+    ('BIG',  '2026-10-05 14:30:01.000', 90071992547409.01, 90071992547409.02)`);
+
+  const tradesDec = tableRef(DB, "trades_dec", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    side: t.String,
+    px: t.Decimal(18, 2),
+  }).expect(law.unique("sym", "ts"), { assume: true });
+  const quotesDec = tableRef(DB, "quotes_dec", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    bid: t.Decimal(18, 2),
+    ask: t.Decimal(18, 2),
+  }).expect(law.unique("sym", "ts"), { assume: true });
+
+  const execDec = executionVsMid(tradesDec, quotesDec, { side: "side" }).sortBy("sym", "ts");
+  assert.equal(execDec.info().fields.find((f) => f.name === "mid")?.typeText, "Nullable(Decimal(38, 3))");
+  assert.equal(execDec.info().fields.find((f) => f.name === "spread")?.typeText, "Nullable(Decimal(38, 2))");
+  assert.equal(execDec.info().fields.find((f) => f.name === "slippage")?.typeText, "Nullable(Decimal(38, 3))");
+  const execDecRows = db.run(execDec);
+  assert.equal(execDecRows.length, 3);
+  // AAPL BUY at 100.03 vs bid=100.01, ask=100.02 -> mid=100.015 (exact half-cent!), spread=0.01, slippage=+0.015
+  assert.equal(execDecRows[0]!["mid"], "100.015");
+  assert.equal(execDecRows[0]!["spread"], "0.01");
+  assert.equal(execDecRows[0]!["slippage"], "0.015");
+  closeTo(execDecRows[0]!["slippage_bps"], (0.015 / 100.015) * 10_000, 1e-8, "AAPL BUY slippage_bps");
+  // AAPL SELL at 100.00 vs mid=100.015 -> signed slippage = -(100.00 - 100.015) = +0.015 (sold below mid = positive cost)
+  assert.equal(execDecRows[1]!["slippage"], "0.015");
+  // BIG BUY at 90071992547409.03 vs 90071992547409.01/02 -> exact Decimal(38, 3) with zero Float64 precision loss!
+  assert.equal(execDecRows[2]!["mid"], "90071992547409.015");
+  assert.equal(execDecRows[2]!["spread"], "0.01");
+  assert.equal(execDecRows[2]!["slippage"], "0.015");
+});
+
 
