@@ -1,0 +1,217 @@
+# Financial Packs Specification (`qf`, `macro`, `futures`)
+
+Companion specification to [`spec/spec.md`](spec.md) (§3.2, §5.6) covering the three-pack financial analytics suite:
+
+1. **`@chdf/chdf/packs/qf`** — Asset pricing, volatility, derivatives, fixed-income/credit math, and risk-targeted portfolio primitives (existing pack extended in Phase 1).
+2. **`@chdf/chdf/packs/macro`** — Macro-fundamentals, bitemporal point-in-time vintage alignment, growth × inflation regimes, debt cycles, central-bank policy pricing, and balance-sheet role presets (Phase 2).
+3. **`@chdf/chdf/packs/futures`** — Multi-expiry futures curves, roll & convenience yield, causal continuous return stitching, CME commodity product spreads, CME rate/Treasury futures basis & CTD, seasonality, and positioning (Phase 3).
+
+---
+
+## 1. Architectural Invariants
+
+Every helper across `@chdf/chdf/packs/qf`, `@chdf/chdf/packs/macro`, and `@chdf/chdf/packs/futures` MUST satisfy:
+
+1. **Zero core bundle overhead (§3.2):** Optional subpath exports (`dist/packs/*.js`, `dist/packs/*.d.ts`) adding `0 B` to `@chdf/chdf` and `@chdf/chdf/sealed`. Zero runtime dependencies.
+2. **Pure eager expansion to core IR (§5.6, L1, L10, L11):** Every helper expands synchronously and purely into core `Frame`, `Expr`, `Agg`, `fn.*`, `when`, and `build` primitives. No prototype patching, no custom IR nodes, and zero pack dependency when round-tripping serialized `Plan`s through `canonicalize()` / `loadPlan()` / sealed manifests.
+3. **Linear AST discipline (L13):** Iterative root solvers (`bondYtm`, `zSpread`, `impliedVol`, `solveRoot`) MUST unroll Newton-Raphson steps across chained `.assign()` stages so AST node count grows linearly $O(N)$ in iteration count, emitting structured diagnostics (`<as>`, `<as>_residual`, `<as>_converged`).
+4. **Total-order & causal certification (S1, S17):** Every rolling, cumulative, lag, vintage-join, and continuous-return transform MUST require total ordering (`S1`) and pass `frame.checkCausal()` with zero lookahead violations. Any deliberately non-causal display helper (such as backward Panama price adjustment) MUST be documented explicitly as non-causal and never presented as a causal backtest transform.
+5. **Semantic role & numeric precision safety (L5, L12, S12, S13):**
+   - Stock quantities (debt outstanding, reserves, inventory, FX rates) use `snapshot` roles so `rollup()` never sums them across periods.
+   - Flow quantities (GDP, fiscal balance, EBITDA, interest paid) use `additive` roles.
+   - Ratios (Debt/GDP, DSR, interest coverage) use `ratio` roles so `rollup()` recomputes $\sum\text{num} / \sum\text{den}$.
+   - Multi-unit commodity spreads document explicit unit conversions (gal → bbl, lb → short ton, cents/lb → \$/bu) and preserve `unitColumn` / `currencyColumn` semantics where present.
+6. **Verified on ClickHouse (`AGENTS.md`):** Every formula and pipeline MUST be verified against live/embedded ClickHouse execution alongside exact closed-form or symbolic-derivative cross-checks.
+
+---
+
+## 2. Out-of-SQL Boundaries
+
+To respect bounded SQL ASTs (`L13`) and ClickHouse's columnar execution model, the following workloads are explicitly **out of scope** for in-SQL pack lowering:
+
+- Full $N \times N$ covariance-matrix optimization (numerical equal-risk-contribution QP, Markowitz efficient frontier, Ledoit-Wolf shrinkage across large asset universes).
+- Multi-factor state-space / Kalman term-premium estimation (e.g., ACM / DKW affine models).
+- Irregular variable-length cash-flow swap/CDS curve bootstrapping loops.
+
+Instead, the packs compute exact sufficient statistics in ClickHouse (`exact.cov`, rolling volatilities, carry, surprises, tenor/maturity buckets) and return compact `Table` results for `toLocal()` or external numerical solvers.
+
+---
+
+## 3. Phase 1 — `@chdf/chdf/packs/qf` Extensions (Fixed Income, Credit & Risk Parity)
+
+*Status: Planned (Decision 0124).*  
+Extends [`src/packs/qf.ts`](../src/packs/qf.ts) directly, reusing `diff`, `grad`, `normCdf`, `solveRoot`, `realizedVol`, and `sharpe`.
+
+### 3.1 Fixed Income & Yield Curve
+
+| Export | Kind | Mathematical Definition & Lowering |
+| :--- | :--- | :--- |
+| `bondPrice(opts)` | `Expr` | Closed-form fixed-coupon bond clean price per face $F$ with annual coupon rate $c$, yield $y$, frequency $m$ (default `2`), and remaining periods $N = m \cdot T$: $$P(y) = \frac{cF}{m} \cdot \frac{1 - (1 + y/m)^{-N}}{y/m} + F(1 + y/m)^{-N}$$ with smooth limit $P(0) = F(1 + cT)$ when $|y| < 10^{-10}$. |
+| `bondMetrics(opts)` | Record of `Expr` | Returns `{ price, macaulayDuration, modifiedDuration, dv01, convexity }`. Analytical sensitivities derived consistently with `bondPrice` (verified against `qf.diff(price, y)` to $< 10^{-8}$): $\text{ModDur} = -\frac{1}{P}\frac{\partial P}{\partial y}$, $\text{MacDur} = \text{ModDur}\cdot(1 + y/m)$, $\text{DV01} = -\frac{\partial P}{\partial y}\cdot 10^{-4}$, $\text{Convexity} = \frac{1}{P}\frac{\partial^2 P}{\partial y^2}$. |
+| `bondYtm(opts)` | `FrameFn` | Solves `bondPrice({ ..., yield: y }) - price = 0` via `solveRoot` (safeguarded linear-AST Newton-Raphson, default 8 iterations, initial guess from current-yield + pull-to-par approximation). Emits `<as>`, `<as>_residual`, `<as>_converged`. |
+| `forwardRate(opts)` | `Expr` | Implied forward interest rate between tenors $T_1 < T_2$ from zero rates $r_1, r_2$: continuous $\frac{r_2 T_2 - r_1 T_1}{T_2 - T_1}$ or annual-compounded $\left(\frac{(1+r_2)^{T_2}}{(1+r_1)^{T_1}}\right)^{1/(T_2 - T_1)} - 1$. Returns `NULL` when $T_2 \le T_1$. |
+| `curveButterfly(opts)` | Record of `Expr` | Computes `{ slope, butterfly }` from short/belly/long yields: `slope = long - short`, `butterfly = 2 * belly - (short + long)` (or custom weights $w_{\text{short}}, w_{\text{long}}$ summing to 2 for DV01-neutral butterflies). |
+| `carryRolldown(opts)` | Record of `Expr` | Single-horizon expected fixed-income return assuming unchanged yield curve over $\Delta t$: `carry = (yield - financingRate) * dt`, `rolldown = -modifiedDuration * (rolledYield - yield)`, `total = carry + rolldown`. |
+
+### 3.2 Credit Risk
+
+| Export | Kind | Mathematical Definition & Lowering |
+| :--- | :--- | :--- |
+| `creditTriangle(opts)` | Record of `Expr` | From spread $s$ (decimal), recovery rate $R$ (default `0.4`), and horizon $T$ (default `1`): `lgd = 1 - R`, `hazardRate = s / (1 - R)`, `survivalProb = exp(-hazardRate * T)`, `defaultProb = 1 - survivalProb`. Returns `NULL` for invalid $R \ge 1$ or $s < 0$. |
+| `cdsBasis(opts)` | `Expr` | Cash-bond vs CDS basis: `cdsSpread - bondSpread` (preserving consistent units, decimal or bps). |
+| `dts(opts)` | `Expr` | Ben Dor et al. Duration Times Spread: `spreadDuration * spread`. |
+| `zSpread(opts)` | `FrameFn` | Solves constant spread $z$ added to a flat or fixed-tenor zero rate (or supplied discount curve points) matching market bond price via `solveRoot`, emitting `<as>`, `<as>_residual`, `<as>_converged`. |
+| `mertonCredit(opts)` | Record of `Expr` | Structural Merton (1974) credit model given asset value $V$, debt barrier $D$, asset drift $\mu$ (or risk-free $r$), asset volatility $\sigma_V$, and horizon $T$: $$d_1 = \frac{\ln(V/D) + (r + \tfrac{1}{2}\sigma_V^2)T}{\sigma_V\sqrt{T}}, \quad d_2 = d_1 - \sigma_V\sqrt{T}$$ $$DD = \frac{\ln(V/D) + (\mu - \tfrac{1}{2}\sigma_V^2)T}{\sigma_V\sqrt{T}}$$ Returns `{ equityValue, debtValue, d1, d2, distanceToDefault, riskNeutralPd, physicalPd, impliedSpread }` using `normCdf`. |
+
+### 3.3 Portfolio & Risk Parity
+
+| Export | Kind | Mathematical Definition & Lowering |
+| :--- | :--- | :--- |
+| `volTargetWeights(opts)` | `FrameFn` | Causal rolling inverse-volatility / risk-budget weighting across assets partitioned by date: computes trailing `realizedVol` per asset, raw weight $u_{i,t} = b_i / \hat{\sigma}_{i,t}$, normalized weight $w_{i,t} = u_{i,t} / \sum_j u_{j,t}$, and optional target-volatility scaled weight $w^{\text{scaled}}_{i,t} = \min(\text{maxLeverage}, \sigma_{\text{target}} / \hat{\sigma}_{\text{port},t}) \cdot w_{i,t}$ (diagonal/uncorrelated vol proxy or per-asset vol scaling). Certified causal by `checkCausal()`. |
+| `rollingBeta(opts)` | `FrameFn` | Causal trailing window OLS beta of `assetReturn` against `factorReturn` over `rows` bars: $\beta_t = \frac{\text{Cov}(r_a, r_f)}{\text{Var}(r_f)}$, $\alpha_t = \bar{r}_a - \beta_t \bar{r}_f$, and residual return $r_{\text{resid},t} = r_{a,t} - \beta_t r_{f,t}$. Certified causal by `checkCausal()`. |
+| `sortino(opts)` | `Agg` | Annualized Sortino ratio aggregate: $\frac{\text{mean}(r - r_f)}{\sqrt{\text{mean}(\min(0, r - r_{\text{MAR}})^2)}} \cdot \sqrt{A}$. |
+| `calmar(opts)` | `Agg` | Calmar ratio aggregate from annualized return and max drawdown magnitude: `annReturn / abs(maxDrawdown)`. |
+| `informationRatio(opts)` | `Agg` | Annualized Information Ratio aggregate from active return `r - benchmark`: $\frac{\text{mean}(r - b)}{\text{std}(r - b)} \cdot \sqrt{A}$. |
+
+---
+
+## 4. Phase 2 — `@chdf/chdf/packs/macro` (Macro-Fundamentals, Regimes & Debt Cycles)
+
+*Status: Planned (Decision 0125).*  
+Published at `"./packs/macro"` (`src/packs/macro.ts`, `dist/packs/macro.js`, `dist/packs/macro.d.ts`).
+
+### 4.1 Bitemporal Point-in-Time Alignment
+
+| Export | Kind | Mathematical Definition & Lowering |
+| :--- | :--- | :--- |
+| `vintageAsOf(base, macro, opts)` | `Frame` | Aligns a market/panel frame `base` (ordered by `asOf`) with a bitemporal macro revision table `macro` carrying `(seriesId?, periodDate, publishedAt, value)`. Joins strictly on `publishedAt <= asOf` via `asofJoin` (or filtered latest-vintage pick when multiple periods exist per publication timestamp), guaranteeing zero revision lookahead and passing `checkCausal()`. |
+| `vintageRoles(opts)` | `TableOverlay` | Role preset for ALFRED/FRED-style vintage tables (`eventTime: publishedAt`, `uniqueOrder` / `entityKeys`). |
+| `balanceSheetRoles(opts)` | `TableOverlay` | Role preset tagging sovereign/corporate stocks as `snapshot`, flows as `additive`, and ratios as `ratio` with `currencyColumn` protection (`L12`). |
+
+### 4.2 Growth × Inflation Regimes & Surprises
+
+| Export | Kind | Mathematical Definition & Lowering |
+| :--- | :--- | :--- |
+| `macroSurprise(opts)` | `FrameFn` | Computes causal surprise (`actual - expected`, or `actual - trailingMean` when consensus is omitted) and trailing z-score (`(surprise - mean) / std`) over `rows` observations. Certified causal by `checkCausal()`. |
+| `macroQuadrant(opts)` | `Expr` | Classifies `(growthSignal, inflationSignal)` relative to thresholds (default `0`) into 4 canonical environments: `"reflation"` ($g \ge 0, \pi \ge 0$), `"goldilocks"` ($g \ge 0, \pi < 0$), `"stagflation"` ($g < 0, \pi \ge 0$), `"deflation"` ($g < 0, \pi < 0$), returning `NULL` if either signal is `NULL`. |
+| `regimeAttribution(opts)` | `FrameFn` | Groups a return panel by `regime` (and optional `by` columns), computing count, annualized mean return, annualized volatility, Sharpe ratio, and hit rate (`mean(r > 0)`) per macro environment. |
+
+### 4.3 Debt Cycles & Sovereign/Corporate Fundamentals
+
+| Export | Kind | Mathematical Definition & Lowering |
+| :--- | :--- | :--- |
+| `debtDynamics(opts)` | Record of `Expr` | Sovereign / sector debt-to-GDP snowball decomposition given `debtToGdp` ($d_{t-1}$), nominal effective interest rate `nominalRate` ($r$), nominal GDP growth `nominalGrowth` ($g$), and optional `primaryBalance` ($pb$, % of GDP): `growthRateSpread = g - r`, `snowball = ((r - g) / (1 + g)) * d`, `stabilizingPrimaryBalance = snowball`, and `projectedDebtChange = snowball - pb`. |
+| `debtServiceRatio(opts)` | `Expr` | Amortizing BIS-style Debt Service Ratio: $$\text{DSR} = \frac{i}{1 - (1 + i)^{-s}} \cdot \frac{D}{Y}$$ given periodic interest rate $i$, remaining maturity in periods $s$, and debt-to-income ratio $D/Y$ (smooth limit $(1/s)\cdot(D/Y)$ when $|i| < 10^{-10}$). |
+| `maturityWall(opts)` | `FrameFn` | Aggregates a debt-schedule table by maturity bucket (e.g., year or quarter) and optional `by` keys (`issuer`, `currency`): computes `maturingPrincipal`, `shareOfTotal` (window ratio), `weightedAvgCoupon`, and optional `rateResetShock = maturingPrincipal * (refiRate - weightedAvgCoupon)`. |
+| `creditFundamentals(opts)` | Record of `Expr` | Computes `{ interestCoverage, grossLeverage, netLeverage, fixedChargeCoverage, debtToCapital }` with safe zero-denominator `NULL` guards (`EBITDA / interestExpense`, `totalDebt / EBITDA`, `(totalDebt - cash) / EBITDA`, etc.). |
+
+### 4.4 Rates, Inflation Decomposition, Policy Pricing & FX
+
+| Export | Kind | Mathematical Definition & Lowering |
+| :--- | :--- | :--- |
+| `fisherRealRate(opts)` | `Expr` | Exact Fisher real rate `(1 + nominal) / (1 + inflation) - 1` (or linear `nominal - inflation` when `exact: false`). |
+| `breakevenInflation(opts)` | `Expr` | Market-implied breakeven inflation `nominalYield - realYield` (or exact `(1 + nominalYield)/(1 + realYield) - 1`). |
+| `forwardInflation(opts)` | `Expr` | Implied forward inflation / rate between tenors $T_1 < T_2$ (e.g., 5y5y from 5y and 10y breakevens): linear `(T2 * r2 - T1 * r1) / (T2 - T1)` or exact compounded. |
+| `fedFundsImpliedMove(opts)` | Record of `Expr` | CME FedWatch-style single-meeting extraction from 30-day Fed Funds futures price $P$ (`impliedAvgRate = (100 - P) / 100`), pre-meeting rate $r_{\text{pre}}$, meeting day $d$, days in month $N$, and step size $\Delta$ (default `0.0025` = 25 bp): `postMeetingRate = (N * impliedAvgRate - d * r_pre) / (N - d)`, `expectedMoveBps = (postMeetingRate - r_pre) * 10000`, `impliedHikeProb = clamp((postMeetingRate - r_pre) / step, 0, 1)`, `impliedCutProb = clamp((r_pre - postMeetingRate) / step, 0, 1)`. |
+| `realExchangeRate(opts)` | `Expr` | Real exchange rate $e_{\text{real}} = e_{\text{nom}} \cdot (P_{\text{foreign}} / P_{\text{domestic}})$ and optional PPP deviation `realFx / pppBaseline - 1`. |
+| `fxCarry(opts)` | Record of `Expr` | Interest-rate differential carry `domesticRate - foreignRate` (or forward-points implied annualized carry `(forward / spot - 1) / T`). |
+
+---
+
+## 5. Phase 3 — `@chdf/chdf/packs/futures` (Curves, Carry, Commodity Spreads & CME Rates Futures)
+
+*Status: Planned (Decision 0126).*  
+Published at `"./packs/futures"` (`src/packs/futures.ts`, `dist/packs/futures.js`, `dist/packs/futures.d.ts`).
+
+### 5.1 Curve Economics & Storage
+
+| Export | Kind | Mathematical Definition & Lowering |
+| :--- | :--- | :--- |
+| `rollYield(opts)` | Record of `Expr` | From front price $F_1$, back price $F_2$, and tenor spacing $\Delta T = T_2 - T_1 > 0$: `annualizedRollYield = ln(F1 / F2) / dt` (or simple `(F1 / F2 - 1) / dt`), `calendarSpread = F1 - F2`, `regime = when([[F1 > F2, "backwardation"], [F1 < F2, "contango"]], "flat")`. |
+| `convenienceYield(opts)` | `Expr` | Implied annualized convenience yield from cost-of-carry identity $F = S e^{(r + u - y_c)T}$: $y_c = r + u - \frac{1}{T}\ln(F / S)$. |
+| `calendarSpread(opts)` | `Expr` | `nearPrice - farPrice` (or relative `(nearPrice - farPrice) / nearPrice`). |
+| `curveButterfly(opts)` | `Expr` | `front - 2 * belly + back` (or custom leg weights). |
+
+### 5.2 Continuous Futures Stitching & Return Attribution
+
+| Export | Kind | Mathematical Definition & Lowering |
+| :--- | :--- | :--- |
+| `continuousReturns(opts)` | `FrameFn` | **Causal** roll-date return stitching: given active-contract daily bars with `contract` and `close` (and optional `prevContractClose` or paired front/next prices on roll dates), computes intra-contract return `r_t` strictly without jumping across contract expiries, compounds into a causal excess-return index `index_level = 100 * exp(cumSum(ln(1 + r_t)))`, and passes `checkCausal()`. |
+| `futuresReturnDecomp(opts)` | Record of `Expr` | Decomposes total futures return into `{ spotReturn, rollReturn, collateralReturn, excessReturn, totalReturn }`. |
+| `panamaAdjust(opts)` | `FrameFn` | **Explicitly non-causal display adjustment** (backward Panama additive shift from latest contract) for charting only; JSDoc and runtime docs warn that backward shifts use future roll gaps and must not be used as causal signals. |
+
+### 5.3 CME Commodity Product Spreads
+
+| Export | Kind | Mathematical Definition & Lowering |
+| :--- | :--- | :--- |
+| `crackSpread(opts)` | `Expr` | Refinery gross margin in \$/bbl (converting \$/gal product quotes via 42 gal/bbl): supports preset `"3:2:1"` ($14(2 P_{\text{RBOB}} + P_{\text{HO}}) - P_{\text{CL}}$), `"5:3:2"` ($\frac{42(3 P_{\text{RBOB}} + 2 P_{\text{HO}})}{5} - P_{\text{CL}}$), `"1:1"` ($42 P_{\text{prod}} - P_{\text{CL}}$), or custom `{ crudeRatio, gasRatio, distRatio }`. |
+| `soybeanCrush(opts)` | `Expr` | CME Board Crush in \$/bu: `0.022 * mealPrice + 0.11 * oilPrice - beanPrice` (44 lb meal at \$/short ton + 11 lb oil at cents/lb per 60 lb bushel; configurable `oilUnits: "cents_per_lb" | "dollars_per_lb"`). |
+| `oilshare(opts)` | `Expr` | Nonlinear soybean oil revenue share: `oilRevenue / (oilRevenue + mealRevenue)` where `oilRevenue = 0.11 * oilPrice` and `mealRevenue = 0.022 * mealPrice`. |
+| `cattleCrush(opts)` | `Expr` | Cattle feeding margin per head (or per cwt) from Live Cattle, Feeder Cattle, and Corn prices with explicit weight/bushel conversion factors (default CME standard: 1,250 lb live steer − 750 lb feeder steer − 50 bu corn). |
+| `sparkSpread(opts)` | `Expr` | Power generation margin (\$/MWh): `powerPrice - heatRate * gasPrice` (default `heatRate = 7.0` MMBtu/MWh). |
+| `darkSpread(opts)` | `Expr` | Coal generation margin (\$/MWh): `powerPrice - heatRate * coalPrice - emissionFactor * carbonPrice`. |
+
+### 5.4 CME Rates & Treasury Futures
+
+| Export | Kind | Mathematical Definition & Lowering |
+| :--- | :--- | :--- |
+| `sofrFutures(opts)` | Record of `Expr` | From SOFR futures price $P$ and optional rate volatility $\sigma_r$, $T_1, T_2$: `impliedRate = (100 - P) / 100`, `dv01` (`25` for 3M `SR3`, `41.67` for 1M `SR1`), `convexityAdjustment = 0.5 * sigma_r^2 * T1 * T2`, `impliedForwardRate = impliedRate - convexityAdjustment`. |
+| `treasuryBasis(opts)` | Record of `Expr` | Cash-vs-Treasury-futures delivery analytics given clean bond price $P_{\text{clean}}$, futures price $F$, conversion factor $CF$, accrued interest at settle/delivery ($AI_0, AI_1$), interim coupon $C$, days to delivery $D$, and repo rate $r_{\text{repo}}$: `invoicePrice = F * CF + AI_1`, `dirtyPrice = P_clean + AI_0`, `grossBasis = P_clean - F * CF`, `impliedRepoRate = ((invoicePrice + C - dirtyPrice) / dirtyPrice) * (360 / D)`, `carry = (AI_1 - AI_0 + C) - dirtyPrice * r_repo * (D / 360)`, `netBasis = grossBasis - carry`, `futuresDv01 = bondDv01 / CF`. |
+| `cheapestToDeliver(opts)` | `FrameFn` | Groups a deliverable bond basket by `(contract, date)` and selects the Cheapest-to-Deliver (CTD) bond by maximum `impliedRepoRate` (or minimum `netBasis`) with deterministic `S1` tie-breaking (`bondId`), emitting CTD fields and `futuresDv01`. |
+
+### 5.5 Physical Basis, Seasonality & Positioning
+
+| Export | Kind | Mathematical Definition & Lowering |
+| :--- | :--- | :--- |
+| `physicalBasis(opts)` | `Expr` | Locational/cash basis `spotPrice - futuresPrice` (or relative `(spotPrice - futuresPrice) / futuresPrice`). |
+| `seasonalZScore(opts)` | `FrameFn` | Causal trailing multi-year seasonal z-score and percentile rank partitioned by `(symbol, seasonKey)` (e.g., ISO week or calendar month) over trailing `years` observations. Certified causal by `checkCausal()`. |
+| `cotIndex(opts)` | `FrameFn` | CFTC Commitment of Traders net positioning `(long - short) / openInterest` and causal rolling min-max COT Index `(net - min_w) / (max_w - min_w)` over `rows` weekly reports (default `156` ≈ 3 years). Certified causal by `checkCausal()`. |
+
+---
+
+## 6. Phased Execution Plan
+
+| Phase | Target Pack(s) | Decision Record | Key Deliverables | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **Step 0** | Specification & roadmap | `0123` | `spec/financial-packs.md`, `spec/spec.md` §3.2 cross-reference | In progress |
+| **Phase 1** | `@chdf/chdf/packs/qf` | `0124` | Fixed-income, credit, and risk-parity extensions in `src/packs/qf.ts`, `tools/build.ts`, `test/qf.test.ts`, `test/pack.test.ts` | Planned |
+| **Phase 2** | `@chdf/chdf/packs/macro` | `0125` | `src/packs/macro.ts`, `package.json` export, `tools/build.ts`, `test/macro.test.ts`, `test/pack.test.ts` | Planned |
+| **Phase 3** | `@chdf/chdf/packs/futures` + Playground | `0126` | `src/packs/futures.ts`, `package.json` export, `tools/build.ts`, `test/futures.test.ts`, `test/pack.test.ts`, Playground `macro`/`futures` demos & E2E | Planned |
+
+---
+
+## 7. Citations
+
+### Macro, Risk Parity & Debt Cycles
+- Bridgewater Associates, *The All Weather Story*: https://www.bridgewater.com/research-and-insights/the-all-weather-story
+- Bridgewater Associates, *Principles for Navigating Big Debt Crises*: https://www.bridgewater.com/big-debt-crises/principles-for-navigating-big-debt-crises-by-ray-dalio.pdf
+- Bridgewater Associates, *What Monetary Policy 3 (MP3) Will Look Like*: https://www.bridgewater.com/_document/what-monetary-policy-3-mp3-will-look-like?id=0000019a-35c7-db42-a3be-f5e7f4630000
+- IMF Working Paper WP/18/140, *A Macroeconomic Approach to the Term Premium*: https://www.imf.org/-/media/files/publications/wp/2018/wp18140.pdf
+- Federal Reserve Board FEDS 2010-19, *The Informational Content of Treasury Inflation-Protected Security Prices*: https://www.federalreserve.gov/pubs/feds/2010/201019/index.html
+- NBER Working Paper w35956, *Ratings, Debt, and Deficits* ($r - g$ debt dynamics): https://www.nber.org/system/files/working_papers/w35956/w35956.pdf
+- Bank for International Settlements (BIS), *Debt Service Ratios for the Private Non-Financial Sector*: https://www.bis.org/statistics/dsr.htm
+
+### CME Group Rates & Fixed Income
+- CME Group, *Understanding the CME Group FedWatch Tool Methodology*: https://www.cmegroup.com/articles/2023/understanding-the-cme-group-fedwatch-tool-methodology.html
+- CME Group, *Treasury Analytics User Guide* (Conversion Factors, CTD, Implied Repo, Basis): https://www.cmegroup.com/tools-information/quikstrike/quikstrike-treasury-analytics-user-guide.html
+- CME Group, *Calculating the Dollar Value of a Basis Point (DV01)*: https://www.cmegroup.com/trading/interest-rates/files/Calculating_the_Dollar_Value_of_a_Basis_Point.pdf
+- CME Group, *SOFR Futures and Options*: https://www.cmegroup.com/markets/interest-rates/secured-overnight-financing-rate
+
+### CME Group Commodities & Futures Curves
+- CME Group, *What is Contango and Backwardation*: https://www.cmegroup.com/education/courses/introduction-to-ferrous-metals/what-is-contango-and-backwardation
+- CME Group, *An Introduction to Crack Spreads*: https://www.cmegroup.com/articles/whitepapers/an-introduction-to-crack-spreads.html
+- CME Group, *Soybean Crush Reference Guide*: https://www.cmegroup.com/content/dam/cmegroup/education/files/soybean-crush-reference-guide.pdf
+- CME Group, *Why Soybean Oilshare Is Not Linear*: https://www.cmegroup.com/articles/2025/why-soybean-oilshare-is-not-linear.html
+- CME Group, *An Introduction to Cattle Feeding Spreads*: https://www.cmegroup.com/trading/agricultural/files/AC-378_CattleFeedingWhitePaper_r2.pdf
+- CME Group, *A Guide to Understanding CME Group Rolling Futures Indices*: https://www.cmegroup.com/articles/2025/a-guide-to-understanding-cme-group-rolling-futures-indices.html
+
+### Credit Risk, Options & Quantitative Finance
+- Federal Reserve Bank of New York EPR 2018, *Trends in Credit Basis Spreads*: https://www.newyorkfed.org/medialibrary/media/research/epr/2018/EPR_2018_trends-in-credit-basis-spreads_boyarchenko.pdf
+- IMF Working Paper WP/06/104, *Market-Based Estimation of Default Probabilities*: https://www.imf.org/external/pubs/ft/wp/2006/wp06104.pdf
+- Black, F., & Scholes, M. (1973). *The Pricing of Options and Corporate Liabilities*. Journal of Political Economy.
+- Merton, R. C. (1974). *On the Pricing of Corporate Debt: The Risk Structure of Interest Rates*. Journal of Finance.
+- Parkinson, M. (1980). *The Extreme Value Method for Estimating the Variance of the Rate of Return*. Journal of Business.
+- Lo, A. W., & MacKinlay, A. C. (1988). *Stock Market Prices Do Not Follow Random Walks: Evidence from a Simple Specification Test*. Review of Financial Studies.
+- Kelly, J. L. (1956). *A New Interpretation of Information Rate*. Bell System Technical Journal.
+- Ben Dor, A., Dynkin, L., Hyman, J., Houweling, P., van Leeuwen, E., & Penninga, O. (2007). *DTS (Duration Times Spread)*. Journal of Portfolio Management.
+- Volatility surface, term-structure, event-variance, regime, and sizing notes: https://moontowermeta.com/
