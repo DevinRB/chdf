@@ -484,32 +484,6 @@ function byListOf(by: string | readonly string[] | undefined): readonly string[]
   return Array.isArray(by) ? by.map(ident) : [ident(by as string)];
 }
 
-/**
- * Pure core IR `exp(x)` using `e^x` (`POW` operator, zero `fn.*` escape hatches).
- * Matches IEEE-754 `Math.exp(x)` to ~1e-15 relative accuracy while passing `loadPlan(..., { mode: "safe" })`
- * and `checkCausal()` with zero opaque nodes.
- */
-function pureExp(x: FuturesFloatExpr): FuturesFloatExpr {
-  return lit(Math.E, t.Float64).pow(x) as unknown as FuturesFloatExpr;
-}
-
-/**
- * Pure core IR `ln(safeX)` for `safeX > 0` using range reduction `a = safeX^(1/64)` and the
- * [1/1] Padé rational approximant in `u^2 = ((a - 1) / (a + 1))^2`:
- * `ln(safeX) ≈ 128 * u * (4/9 + 25 / (45 - 27 * u^2))`.
- *
- * Uses strictly core arithmetic and `pow` (zero `fn.*` escape hatches, zero opaque nodes).
- * Accurate to `< 1e-15` near 1, `< 1e-12` on `[0.1, 10]`, and `< 1e-9` on `[0.001, 1000]`.
- */
-function pureLogPositive(safeX: FuturesFloatExpr): FuturesFloatExpr {
-  const a = safeX.pow(1 / 64) as unknown as FuturesFloatExpr;
-  const u = a.sub(1).div(a.add(1)) as unknown as FuturesFloatExpr;
-  const pade = lit(4 / 9, t.Float64).add(
-    lit(25, t.Float64).div(lit(45, t.Float64).sub(u.pow(2).mul(27))),
-  ) as unknown as FuturesFloatExpr;
-  return u.mul(128).mul(pade) as unknown as FuturesFloatExpr;
-}
-
 // ---------------------------------------------------------------------------
 // 1. Curve Economics & Storage (spec/financial-packs.md §5.1)
 // ---------------------------------------------------------------------------
@@ -543,7 +517,7 @@ export const rollYield: (opts: RollYieldOptions) => RollYieldResult = takes(
 
     const rawYield =
       method === "log"
-        ? (pureLogPositive(safeRatio).div(safeDt) as unknown as FuturesFloatExpr)
+        ? (safeRatio.ln().div(safeDt) as unknown as FuturesFloatExpr)
         : (ratio.sub(1).div(safeDt) as unknown as FuturesFloatExpr);
 
     const annualizedRollYield = when([[validRoll, rawYield]], null) as unknown as FuturesFloatExpr;
@@ -589,7 +563,7 @@ export const convenienceYield: (opts: ConvenienceYieldOptions) => FuturesFloatEx
     const safeTime = when([[time.gt(0), time]], lit(1, t.Float64)) as unknown as FuturesFloatExpr;
     const safeRatio = when([[spot.gt(0).and(future.gt(0)), future.div(safeSpot)]], lit(1, t.Float64)) as unknown as FuturesFloatExpr;
 
-    const yc = rate.add(storage).sub(pureLogPositive(safeRatio).div(safeTime)) as unknown as FuturesFloatExpr;
+    const yc = rate.add(storage).sub(safeRatio.ln().div(safeTime)) as unknown as FuturesFloatExpr;
     return when([[valid, yc]], null) as unknown as FuturesFloatExpr;
   },
 );
@@ -686,8 +660,6 @@ export const continuousReturns: <S extends Schema = DynamicSchema>(
 
     const sPrevClose = "__fut_cr_prev_close";
     const sPrevContract = "__fut_cr_prev_contract";
-    const sA = "__fut_cr_a";
-    const sU = "__fut_cr_u";
     const sLogRet = "__fut_cr_log_ret";
     const sCumLog = "__fut_cr_cum_log";
     const sWipeout = "__fut_cr_wipeout";
@@ -736,30 +708,14 @@ export const continuousReturns: <S extends Schema = DynamicSchema>(
           };
         })
         .untyped()
-        // Linear-AST pure core IR log(1 + r_t) via a = (1 + r)^(1/32), u = (a - 1) / (a + 1), Padé [1/1].
         .assign((r) => {
           const ret = r[returnCol]!.cast(t.Float64);
           const onePlusR = ret.add(1);
           const validPos = ret.notNull().and(onePlusR.gt(0));
           const safeGross = when([[validPos, onePlusR]], lit(1, t.Float64)) as unknown as FuturesFloatExpr;
           return {
-            [sA]: safeGross.pow(1 / 32),
+            [sLogRet]: safeGross.ln(),
             [sWipeout]: when([[ret.notNull().and(onePlusR.le(0)), lit(1, t.Int64)]], lit(0, t.Int64)),
-          };
-        })
-        .untyped()
-        .assign((r) => {
-          const a = r[sA]!.cast(t.Float64);
-          return {
-            [sU]: a.sub(1).div(a.add(1)),
-          };
-        })
-        .untyped()
-        .assign((r) => {
-          const u = r[sU]!.cast(t.Float64);
-          const pade = lit(4 / 9, t.Float64).add(lit(25, t.Float64).div(lit(45, t.Float64).sub(u.pow(2).mul(27))));
-          return {
-            [sLogRet]: u.mul(64).mul(pade),
           };
         })
         .untyped()
@@ -772,11 +728,11 @@ export const continuousReturns: <S extends Schema = DynamicSchema>(
           const cumLog = r[sCumLog]!.cast(t.Float64);
           const wiped = r[sWipeout]!.cast(t.Int64).gt(0);
           return {
-            [indexCol]: when([[wiped, lit(0, t.Float64)]], lit(baseLevel, t.Float64).mul(pureExp(cumLog as unknown as FuturesFloatExpr))),
+            [indexCol]: when([[wiped, lit(0, t.Float64)]], lit(baseLevel, t.Float64).mul(cumLog.exp())),
           };
         })
         .untyped()
-        .drop(sPrevClose as never, sPrevContract as never, sA as never, sU as never, sLogRet as never, sCumLog as never, sWipeout as never)
+        .drop(sPrevClose as never, sPrevContract as never, sLogRet as never, sCumLog as never, sWipeout as never)
         .untyped();
     }) as FrameFn<S, DynamicSchema>;
   },
@@ -1292,8 +1248,15 @@ export const cheapestToDeliver: <S extends Schema = DynamicSchema>(
     const sRank = "__fut_ctd_rank";
 
     return ((frame: Frame<S>) => {
-      return frame
-        .untyped()
+      let u: Frame<DynamicSchema> = frame.untyped();
+      if (dateCol !== undefined) {
+        const cur = u.roles();
+        const existingEt = cur.roles.eventTime;
+        if (existingEt === undefined || (existingEt === dateCol && cur.inferred.includes("eventTime"))) {
+          u = u.withRoles({ eventTime: dateCol }).untyped();
+        }
+      }
+      return u
         .assign((r) => {
           const b = treasuryBasis({
             cleanPrice: r[cleanCol]!.cast(t.Float64),

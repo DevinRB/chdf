@@ -407,6 +407,26 @@
       "summary": "Round a numeric row expression or aggregate reduction to `decimals` places (default 0) using half-to-even tie breaking.",
       "example": "r.duration_s.mean().round(2)"
     },
+    "ln": {
+      "summary": "Natural logarithm (`ln(x)`) as IEEE 754 `Float64`, propagating `NULL`.",
+      "example": "r.price.div(r.prev_price).ln()"
+    },
+    "exp": {
+      "summary": "Natural exponential (`e^x`) as IEEE 754 `Float64`, propagating `NULL`.",
+      "example": "r.cum_log_ret.exp()"
+    },
+    "sqrt": {
+      "summary": "Square root (`√x`) as IEEE 754 `Float64`, propagating `NULL`.",
+      "example": "r.variance.sqrt()"
+    },
+    "erf": {
+      "summary": "Gauss error function (`erf(x)`) as IEEE 754 `Float64`, propagating `NULL`.",
+      "example": "r.z.erf()"
+    },
+    "erfc": {
+      "summary": "Complementary error function (`1 - erf(x)`) as IEEE 754 `Float64`, propagating `NULL`.",
+      "example": "r.z.mul(-Math.SQRT1_2).erfc().mul(0.5)"
+    },
     "isNaN": {
       "summary": "Return true when a floating-point value is IEEE `NaN`.",
       "example": "r.ratio.isNaN()"
@@ -644,6 +664,26 @@
     "round": {
       "summary": "Round a numeric expression to `decimals` places (default 0) using half-to-even tie breaking.",
       "example": "r.price.round(2)"
+    },
+    "ln": {
+      "summary": "Natural logarithm (`ln(x)`) as IEEE 754 `Float64`, propagating `NULL`.",
+      "example": "r.price.ln()"
+    },
+    "exp": {
+      "summary": "Natural exponential (`e^x`) as IEEE 754 `Float64`, propagating `NULL`.",
+      "example": "r.log_ret.exp()"
+    },
+    "sqrt": {
+      "summary": "Square root (`√x`) as IEEE 754 `Float64`, propagating `NULL`.",
+      "example": "r.variance.sqrt()"
+    },
+    "erf": {
+      "summary": "Gauss error function (`erf(x)`) as IEEE 754 `Float64`, propagating `NULL`.",
+      "example": "r.z.erf()"
+    },
+    "erfc": {
+      "summary": "Complementary error function (`1 - erf(x)`) as IEEE 754 `Float64`, propagating `NULL`.",
+      "example": "r.z.erfc()"
     }
   },
   "helpers": {

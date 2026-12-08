@@ -372,19 +372,31 @@ export function checkCausalPlan(
       if (node.kind === "window") {
         const { scope } = node;
         if (scope.kind === "over") {
-          const collectLeaves = (n: Node, p: NodePath): void => {
-            if (n.kind !== "agg") { walkChildren(n, p, collectLeaves); return; }
-            if (!RANKED.test(n.kernel)) {
-              report(at, verb, `over() feeds a whole-partition aggregate (${n.kernel}) into a row-level output, reading future rows.`);
-            } else if (
-              checkOrder(n.options.orderBy?.[0], p, `${n.kernel}()`, `${n.kernel}() over a descending order reads future rows.`, "reads", false) &&
-              granularity === "sequence" &&
-              (n.kernel === "rank" || n.kernel === "denseRank")
-            ) {
-              report(p, verb, `${n.kernel}() groups same-timestamp peers together; with granularity "sequence", use rowNumber() on a total order.`);
-            }
-          };
-          collectLeaves(node.body, [...at, "body"]);
+          const byTimeCol = scope.by.map((b) => colOf(b)?.name).find((n): n is string => n !== undefined && timeline.has(n));
+          if (byTimeCol !== undefined && granularity === "time") {
+            const et = annotated(inputState.facts, "eventTime");
+            const ka = annotated(inputState.facts, "knownAt");
+            if (et === byTimeCol) assume(`eventTime: ${quote(et)}`);
+            else if (ka?.column === byTimeCol) assume(`knownAt: ${quote(ka.column)}`);
+          } else {
+            const collectLeaves = (n: Node, p: NodePath): void => {
+              if (n.kind !== "agg") { walkChildren(n, p, collectLeaves); return; }
+              if (!RANKED.test(n.kernel)) {
+                if (byTimeCol !== undefined) {
+                  report(at, verb, `over({ by }) partitioned on ${quote(byTimeCol)} includes same-timestamp peers; with granularity "sequence", use a row frame roll({ rows }) on a total order.`);
+                } else {
+                  report(at, verb, `over() feeds a whole-partition aggregate (${n.kernel}) into a row-level output, reading future rows.`);
+                }
+              } else if (
+                checkOrder(n.options.orderBy?.[0], p, `${n.kernel}()`, `${n.kernel}() over a descending order reads future rows.`, "reads", false) &&
+                granularity === "sequence" &&
+                (n.kernel === "rank" || n.kernel === "denseRank")
+              ) {
+                report(p, verb, `${n.kernel}() groups same-timestamp peers together; with granularity "sequence", use rowNumber() on a total order.`);
+              }
+            };
+            collectLeaves(node.body, [...at, "body"]);
+          }
         } else if (scope.kind === "cum") {
           checkOrder(scope.orderBy[0], at, "cum()", "cum() over a descending order extends into future rows.", "can read", true);
         } else if (scope.frame.kind === "time") {

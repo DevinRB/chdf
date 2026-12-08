@@ -99,6 +99,11 @@
       {"receivers": ["date"], "args": [], "options": [{"name": "length", "type": "DurationInput"}], "result": "TDate", "nullable": "receiver"},
       {"receivers": ["time"], "args": [], "options": [{"name": "length", "type": "DurationInput"}], "result": "TTime", "nullable": "receiver"}
     ],
-    "round": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [{"name": "decimals", "type": "number", "optional": true}], "result": "T", "nullable": "receiver"}]
+    "round": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [{"name": "decimals", "type": "number", "optional": true}], "result": "T", "nullable": "receiver"}],
+    "ln": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "FloatOf<T>", "nullable": "receiver"}],
+    "exp": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "FloatOf<T>", "nullable": "receiver"}],
+    "sqrt": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "FloatOf<T>", "nullable": "receiver"}],
+    "erf": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "FloatOf<T>", "nullable": "receiver"}],
+    "erfc": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "FloatOf<T>", "nullable": "receiver"}]
   }
 }

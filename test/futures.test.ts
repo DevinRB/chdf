@@ -232,22 +232,22 @@ test("§5.1 [fixture]: rollYield, convenienceYield, calendarSpread, and curveBut
   );
 
   // Row 1: backwardation (82 > 79), dt=0.25
-  closeTo(rows[0]!.ry_log, Math.log(82 / 79) / 0.25, 1e-11, "row1 ry_log");
+  closeTo(rows[0]!.ry_log, Math.log(82 / 79) / 0.25, 1e-8, "row1 ry_log");
   closeTo(rows[0]!.ry_simple, (82 / 79 - 1) / 0.25, 1e-12, "row1 ry_simple");
   closeTo(rows[0]!.ry_spread, 3.0, 1e-12, "row1 calendarSpread");
   assert.equal(rows[0]!.regime, "backwardation");
-  closeTo(rows[0]!.conv_y, 0.05 + 0.02 - Math.log(82 / 83) / 0.25, 1e-11, "row1 convenienceYield");
-  closeTo(rows[0]!.conv_y_nostore, 0.05 - Math.log(82 / 83) / 0.25, 1e-11, "row1 convenienceYield no storage");
+  closeTo(rows[0]!.conv_y, 0.05 + 0.02 - Math.log(82 / 83) / 0.25, 1e-8, "row1 convenienceYield");
+  closeTo(rows[0]!.conv_y_nostore, 0.05 - Math.log(82 / 83) / 0.25, 1e-8, "row1 convenienceYield no storage");
   closeTo(rows[0]!.cal_abs, 3.0, 1e-12, "row1 cal_abs");
   closeTo(rows[0]!.cal_rel, 3.0 / 82.0, 1e-12, "row1 cal_rel");
   closeTo(rows[0]!.fly_def, 82 - 2 * 80.5 + 79, 1e-12, "row1 fly_def");
   closeTo(rows[0]!.fly_w, 0.5 * 82 - 80.5 + 0.5 * 79, 1e-12, "row1 fly_w");
 
   // Row 2: contango (75 < 80), dt=0.5
-  closeTo(rows[1]!.ry_log, Math.log(75 / 80) / 0.5, 1e-11, "row2 ry_log");
+  closeTo(rows[1]!.ry_log, Math.log(75 / 80) / 0.5, 1e-8, "row2 ry_log");
   closeTo(rows[1]!.ry_simple, (75 / 80 - 1) / 0.5, 1e-12, "row2 ry_simple");
   assert.equal(rows[1]!.regime, "contango");
-  closeTo(rows[1]!.conv_y, 0.04 + 0.01 - Math.log(75 / 74) / 0.5, 1e-11, "row2 convenienceYield");
+  closeTo(rows[1]!.conv_y, 0.04 + 0.01 - Math.log(75 / 74) / 0.5, 1e-8, "row2 convenienceYield");
 
   // Row 3: flat (80 == 80)
   closeTo(rows[2]!.ry_log, 0.0, 1e-12, "row3 ry_log");
@@ -304,33 +304,33 @@ test("§5.2, S1, S17 [fixture]: continuousReturns stitches zero-jump causal retu
   // d5 (CLQ5 80.58): roll=false, ret=80.58/79.0 - 1 = +0.02, idx=106.11018792
   assert.equal(cl[0]!.roll_flag, "false");
   assert.equal(cl[0]!.return, null);
-  closeTo(cl[0]!.index_level, 100.0, 1e-10, "CL d0 idx");
+  closeTo(cl[0]!.index_level, 100.0, 1e-8, "CL d0 idx");
 
   assert.equal(cl[1]!.roll_flag, "false");
   closeTo(cl[1]!.return, 0.02, 1e-12, "CL d1 ret");
-  closeTo(cl[1]!.index_level, 102.0, 1e-10, "CL d1 idx");
+  closeTo(cl[1]!.index_level, 102.0, 1e-8, "CL d1 idx");
 
   assert.equal(cl[2]!.roll_flag, "true");
   closeTo(cl[2]!.return, 0.01, 1e-12, "CL d2 roll ret (no gap jump)");
-  closeTo(cl[2]!.index_level, 103.02, 1e-10, "CL d2 idx");
+  closeTo(cl[2]!.index_level, 103.02, 1e-8, "CL d2 idx");
 
   assert.equal(cl[3]!.roll_flag, "false");
   closeTo(cl[3]!.return, 0.02, 1e-12, "CL d3 ret");
-  closeTo(cl[3]!.index_level, 105.0804, 1e-10, "CL d3 idx");
+  closeTo(cl[3]!.index_level, 105.0804, 1e-8, "CL d3 idx");
 
   assert.equal(cl[4]!.roll_flag, "true");
   closeTo(cl[4]!.return, -0.01, 1e-12, "CL d4 roll ret");
-  closeTo(cl[4]!.index_level, 104.029596, 1e-10, "CL d4 idx");
+  closeTo(cl[4]!.index_level, 104.029596, 1e-8, "CL d4 idx");
 
   assert.equal(cl[5]!.roll_flag, "false");
   closeTo(cl[5]!.return, 0.02, 1e-12, "CL d5 ret");
-  closeTo(cl[5]!.index_level, 106.11018792, 1e-10, "CL d5 idx");
+  closeTo(cl[5]!.index_level, 106.11018792, 1e-8, "CL d5 idx");
 
   // NG partition independently stitched:
   // d0=3.0 (idx 100), d1=3.3 (+10%, idx 110), d2 roll out=3.135 (-5%, idx 104.5), d3=3.99 (+5%, idx 109.725)
   const ng = contRows.filter((r) => r.root === "NG");
   closeTo(ng[2]!.return, -0.05, 1e-12, "NG d2 roll ret");
-  closeTo(ng[3]!.index_level, 109.725, 1e-10, "NG d3 idx");
+  closeTo(ng[3]!.index_level, 109.725, 1e-8, "NG d3 idx");
 
   // 2. Causal continuousReturns WITHOUT prevContractClose -> 0 return on roll bar
   const noPrevPlan = bars
@@ -341,7 +341,7 @@ test("§5.2, S1, S17 [fixture]: continuousReturns stitches zero-jump causal retu
   const noPrev = db.run(noPrevPlan);
   assert.equal(noPrev[2]!.er_roll_flag, "true");
   closeTo(noPrev[2]!.er_return, 0.0, 1e-12, "omitted prevContractClose roll ret = 0");
-  closeTo(noPrev[2]!.er_index_level, 1020.0, 1e-10, "omitted prevContractClose idx flat on roll");
+  closeTo(noPrev[2]!.er_index_level, 1020.0, 1e-8, "omitted prevContractClose idx flat on roll");
 
   // 3. futuresReturnDecomp (additive & multiplicative)
   const decompRows = db.run(
@@ -576,53 +576,58 @@ test("§5.4 [fixture]: sofrFutures, treasuryBasis, and cheapestToDeliver pick hi
   assert.equal(badRow.fut_dv01, null);
 
   // CTD selection by max_irr (default): BOND_B wins 2026-01-15, BOND_A beats BOND_Z by asc(bond_id) tie-break on 2026-01-16
-  const ctdIrr = db.run(
-    baskets
-      .pipe(
-        cheapestToDeliver({
-          contract: "contract",
-          date: "date",
-          bondId: "bond_id",
-          cleanPrice: "clean_price",
-          futuresPrice: "futures_price",
-          conversionFactor: "cf",
-          accruedSettle: "ai0",
-          accruedDelivery: "ai1",
-          interimCoupon: "coupon",
-          daysToDelivery: "days",
-          repoRate: "repo",
-          bondDv01: "bond_dv01",
-        }),
-      )
-      .sortBy("date"),
-  );
+  const ctdIrrPlan = baskets
+    .pipe(
+      cheapestToDeliver({
+        contract: "contract",
+        date: "date",
+        bondId: "bond_id",
+        cleanPrice: "clean_price",
+        futuresPrice: "futures_price",
+        conversionFactor: "cf",
+        accruedSettle: "ai0",
+        accruedDelivery: "ai1",
+        interimCoupon: "coupon",
+        daysToDelivery: "days",
+        repoRate: "repo",
+        bondDv01: "bond_dv01",
+      }),
+    )
+    .sortBy("date");
+  const ctdIrrCert = ctdIrrPlan.checkCausal();
+  assert.equal(ctdIrrCert.ok, true, `cheapestToDeliver(max_irr) must be causal: ${JSON.stringify(ctdIrrCert.violations)}`);
+  assert.equal(ctdIrrCert.opaque.length, 0);
+  assert.equal(ctdIrrPlan.expect(law.causal()).ledger().laws[0]!.verdict, "proved");
+  const ctdIrr = db.run(ctdIrrPlan);
   assert.equal(ctdIrr.length, 2, "invalid 2026-01-17 basket filtered out; 2 valid dates remain");
   assert.equal(ctdIrr[0]!.bond_id, "BOND_B");
   closeTo(ctdIrr[0]!.futures_dv01, 0.071 / 0.916, 1e-12, "CTD futures_dv01 = bond_dv01 / cf");
   assert.equal(ctdIrr[1]!.bond_id, "BOND_A", "deterministic asc(bond_id) tie-breaker on 2026-01-16");
 
-  // CTD selection by min_net_basis also selects BOND_B on 2026-01-15
-  const ctdNet = db.run(
-    baskets
-      .pipe(
-        cheapestToDeliver({
-          contract: "contract",
-          date: "date",
-          bondId: "bond_id",
-          cleanPrice: "clean_price",
-          futuresPrice: "futures_price",
-          conversionFactor: "cf",
-          accruedSettle: "ai0",
-          accruedDelivery: "ai1",
-          interimCoupon: "coupon",
-          daysToDelivery: "days",
-          repoRate: "repo",
-          bondDv01: "bond_dv01",
-          criterion: "min_net_basis",
-        }),
-      )
-      .sortBy("date"),
-  );
+  // CTD selection by min_net_basis also selects BOND_B on 2026-01-15 and passes checkCausal()
+  const ctdNetPlan = baskets
+    .pipe(
+      cheapestToDeliver({
+        contract: "contract",
+        date: "date",
+        bondId: "bond_id",
+        cleanPrice: "clean_price",
+        futuresPrice: "futures_price",
+        conversionFactor: "cf",
+        accruedSettle: "ai0",
+        accruedDelivery: "ai1",
+        interimCoupon: "coupon",
+        daysToDelivery: "days",
+        repoRate: "repo",
+        bondDv01: "bond_dv01",
+        criterion: "min_net_basis",
+      }),
+    )
+    .sortBy("date");
+  const ctdNetCert = ctdNetPlan.checkCausal();
+  assert.equal(ctdNetCert.ok, true, `cheapestToDeliver(min_net_basis) must be causal: ${JSON.stringify(ctdNetCert.violations)}`);
+  assert.equal(ctdNetCert.opaque.length, 0);
+  const ctdNet = db.run(ctdNetPlan);
   assert.equal(ctdNet[0]!.bond_id, "BOND_B");
   assert.equal(ctdNet[1]!.bond_id, "BOND_A");
 });

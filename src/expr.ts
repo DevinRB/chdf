@@ -62,6 +62,7 @@ export const BUILTINS = {
   "dt.year": shapeOf("", "tz"), "dt.month": shapeOf("", "tz"), "dt.day": shapeOf("", "tz"), "dt.hour": shapeOf("", "tz"), "dt.minute": shapeOf(""), "dt.second": shapeOf(""),
   "arr.len": shapeOf(""), "arr.at": shapeOf("Int64"), "arr.contains": shapeOf("lit"), "arr.map": shapeOf("fn"), "arr.filter": shapeOf("fn"),
   keys: shapeOf(""), plus: shapeOf("", "length!"), minus: shapeOf("", "length!"), round: shapeOf("", "decimals"),
+  ln: shapeOf(""), exp: shapeOf(""), sqrt: shapeOf(""), erf: shapeOf(""), erfc: shapeOf(""),
 } as const satisfies Record<string, BuiltinShape>;
 
 /** The literal a built-in holds as its argument `index` (from 1), of the type its shape fixes, or of `element`'s for `lit`. */
@@ -906,6 +907,23 @@ export class Ex {
     }
     return this.#derive(freeze({ kind: "builtin", name: "round", args: freeze([this.node]), options: freeze(d === 0 ? {} : { decimals: d }) }), this.rt);
   }
+
+  #math(op: "ln" | "exp" | "sqrt" | "erf" | "erfc"): Ex {
+    return this.#derive(
+      freeze({ kind: "builtin", name: op, args: freeze([this.node]), options: freeze({}) }),
+      numbers(op, this.rt) ? nullable(FLOAT, this.rt.nullable) : ANY,
+    );
+  }
+  /** Natural logarithm (`ln(x)` -> `Float64`, decision 0127). */
+  ln(): Ex { return this.#math("ln"); }
+  /** Natural exponential (`e^x` -> `Float64`, decision 0127). */
+  exp(): Ex { return this.#math("exp"); }
+  /** Square root (`√x` -> `Float64`, decision 0127). */
+  sqrt(): Ex { return this.#math("sqrt"); }
+  /** Gauss error function (`erf(x)` -> `Float64`, decision 0127). */
+  erf(): Ex { return this.#math("erf"); }
+  /** Complementary error function (`1 - erf(x)` -> `Float64`, decision 0127). */
+  erfc(): Ex { return this.#math("erfc"); }
 
   // ---- floats: NaN is a value, and NULL the only missing marker (S3) ------------
   isNaN(): Ex { return this.#derive(this.#float("IS_NAN", "isNaN"), nullable(BOOL, this.rt.nullable)); }
@@ -1918,7 +1936,8 @@ export const param = Object.assign(takes("param", 2, makeParam(true)), { optiona
 strict(Ex.prototype, {
   eq: 1, ne: 1, lt: 1, le: 1, gt: 1, ge: 1, between: 2, inRange: 2, isIn: 1, isNull: 0, notNull: 0, fillNull: 1, cast: 1, as: 1,
   asc: "1 nulls collate", desc: "1 nulls collate",
-  and: 1, or: 1, not: 0, add: 1, sub: 1, mul: 1, div: 1, pow: 1, floordiv: 1, mod: 1, neg: 0, abs: 0, widen: 0, round: 1, isNaN: 0, nanToNull: 0,
+  and: 1, or: 1, not: 0, add: 1, sub: 1, mul: 1, div: 1, pow: 1, floordiv: 1, mod: 1, neg: 0, abs: 0, widen: 0, round: 1,
+  ln: 0, exp: 0, sqrt: 0, erf: 0, erfc: 0, isNaN: 0, nanToNull: 0,
   at: 1, keys: 0, plus: 1, minus: 1,
   count: 0, nunique: "1 approx", sum: 1, sumOrNull: 0, first: "1 orderBy", last: "1 orderBy", shift: "2 by orderBy", diff: "2 by orderBy",
   pctChange: "2 by orderBy", mean: 0, min: 0, max: 0, quantile: "2 approx", median: "1 approx", std: "1 ddof", var: "1 ddof", cov: "2 ddof", corr: 1,

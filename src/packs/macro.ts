@@ -906,7 +906,6 @@ export const maturityWall: <S extends Schema = DynamicSchema>(opts: MaturityWall
     const sPcSum = "__macro_mw_pc_sum";
     const sRefiPc = "__macro_mw_refi_pc";
     const sTotal = "__macro_mw_total";
-    const sKey = "__macro_mw_k";
 
     return ((frame: Frame<S>) => {
       const u = frame.untyped();
@@ -924,34 +923,17 @@ export const maturityWall: <S extends Schema = DynamicSchema>(opts: MaturityWall
         })
         .untyped();
 
-      let joined: Frame<DynamicSchema>;
-      if (byList.length > 0) {
-        const totals = bucketed
-          .groupBy(byList as never)
-          .agg((r) => ({
-            [sTotal]: r["maturing_principal"]!.cast(t.Float64).sum(),
-          }))
-          .untyped();
-        joined = bucketed.join(totals, { on: byList as never, how: "left" }).untyped();
-      } else {
-        const keyed = bucketed
-          .assign(() => ({ [sKey]: lit(1, t.UInt8) }))
-          .untyped();
-        const totals = keyed
-          .groupBy(sKey as never)
-          .agg((r) => ({
-            [sTotal]: r["maturing_principal"]!.cast(t.Float64).sum(),
-          }))
-          .untyped();
-        joined = keyed
-          .join(totals, { on: sKey as never, how: "left" })
-          .untyped()
-          .drop(sKey as never)
-          .untyped();
-      }
+      const withTotals = bucketed
+        .assign((r) => ({
+          [sTotal]:
+            byList.length > 0
+              ? r["maturing_principal"]!.cast(t.Float64).sum().over({ by: byList as never })
+              : r["maturing_principal"]!.cast(t.Float64).sum().over(),
+        }))
+        .untyped();
 
       const withMetrics = hasRefi
-        ? joined
+        ? withTotals
             .assign((r) => {
               const mp = r["maturing_principal"]!.cast(t.Float64);
               const tot = r[sTotal]!.cast(t.Float64);
@@ -970,7 +952,7 @@ export const maturityWall: <S extends Schema = DynamicSchema>(opts: MaturityWall
               };
             })
             .untyped()
-        : joined
+        : withTotals
             .assign((r) => {
               const mp = r["maturing_principal"]!.cast(t.Float64);
               const tot = r[sTotal]!.cast(t.Float64);

@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { ChdfError, ago, aggFn, canonicalize, catalog, connect, count, denseRank, dictGet, fn, law, lit, loadPlan, now, param, rank, rowNumber, sql, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
+import { ChdfError, ago, aggFn, canonicalize, catalog, connect, count, denseRank, dictGet, expr, fn, law, lit, loadPlan, now, param, planHash, rank, rowNumber, sql, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
 import { pull } from "../tools/pull.ts";
 import { corpus } from "./corpus.ts";
 import { setParams, type Row } from "../dogfood/engine.ts";
@@ -4335,6 +4335,134 @@ test("S13, S14, S24, L9 [fixture]: NumericOps.round() performs exact half-to-eve
       { id: "2", wMean: "1.5" },
       { id: "3", wMean: "1.5" },
     ], `round win ${JSON.stringify(settings)}`);
+  }
+});
+
+test("§5.1, §5.4, §5.7, L9, L11 [fixture]: NumericOps scalar math built-ins (ln, exp, sqrt, erf, erfc) match ClickHouse across types, NULL/NaN/Inf, agg/window, formulas, safe mode, and toLocal() (decision 0127)", () => {
+  db.exec("DROP TABLE IF EXISTS market.core_math");
+  db.exec(`CREATE TABLE market.core_math (
+    id UInt8,
+    f64 Float64,
+    nf64 Nullable(Float64),
+    i32 Int32,
+    d32 Decimal(9, 2)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.core_math VALUES
+    (1, 1.0, 1.0, 4, 1.50),
+    (2, 0.0, NULL, 1, 2.25),
+    (3, -1.0, -1.0, 9, 0.25),
+    (4, nan, inf, 16, 4.00),
+    (5, -inf, 0.5, 0, 1.00)
+  `);
+  const tbl = tableRef("market", "core_math", {
+    id: t.UInt8,
+    f64: t.Float64,
+    nf64: t.Nullable(t.Float64),
+    i32: t.Int32,
+    d32: t.Decimal(9, 2),
+  });
+  const scalar = tbl
+    .select((r) => ({
+      id: r.id,
+      ln_f: r.f64.ln(),
+      exp_f: r.f64.exp(),
+      sqrt_f: r.f64.sqrt(),
+      erf_f: r.f64.erf(),
+      erfc_f: r.f64.erfc(),
+      ln_n: r.nf64.ln(),
+      sqrt_i: r.i32.sqrt(),
+      ln_d: r.d32.ln(),
+      exp_d: r.d32.exp(),
+      erf_d: r.d32.erf(),
+      erfc_d: r.d32.erfc(),
+    }))
+    .sortBy("id");
+
+  // Safe mode accepts all 5 built-ins with empty allowFunctions and checkCausal() reports zero opaque nodes.
+  const loaded = loadPlan(canonicalize(scalar.toIR()), { mode: "safe" });
+  assert.equal(planHash(loaded), planHash(scalar.toIR()));
+  const cert = scalar.checkCausal();
+  assert.equal(cert.ok, true);
+  assert.equal(cert.opaque.length, 0);
+
+  // Formula syntax produces the exact same planHash as fluent builders.
+  const viaFormula = tbl
+    .select({
+      id: expr`id`,
+      ln_f: expr`ln(f64)`,
+      exp_f: expr`exp(f64)`,
+      sqrt_f: expr`sqrt(f64)`,
+      erf_f: expr`erf(f64)`,
+      erfc_f: expr`erfc(f64)`,
+      ln_n: expr`ln(nf64)`,
+      sqrt_i: expr`sqrt(i32)`,
+      ln_d: expr`ln(d32)`,
+      exp_d: expr`exp(d32)`,
+      erf_d: expr`erf(d32)`,
+      erfc_d: expr`erfc(d32)`,
+    })
+    .sortBy("id");
+  assert.equal(planHash(viaFormula.toIR()), planHash(scalar.toIR()));
+
+  // Aggregate reduction chaining works too (mean().sqrt(), sum().ln()).
+  const aggQ = tbl.filter((r) => r.id.le(3)).agg((r) => ({
+    s: r.i32.mean().sqrt(),
+    e: r.d32.mean().exp(),
+  }));
+
+  const close = (got: string | null | undefined, want: number, tol: number, label: string): void => {
+    const n = Number(got);
+    assert.ok(got !== null && got !== undefined && Number.isFinite(n), `${label}: expected finite, got ${String(got)}`);
+    assert.ok(Math.abs(n - want) <= tol, `${label}: got ${n}, want ${want} (diff=${Math.abs(n - want)})`);
+  };
+
+  const mathSettings: readonly Record<string, string | number>[] = [{}, { min_count_to_compile_expression: 0 }];
+  for (const settings of mathSettings) {
+    const rows = db.run(scalar, settings);
+    assert.equal(rows.length, 5);
+    // Row 1: f64=1, nf64=1, i32=4, d32=1.50
+    close(rows[0]!.ln_f, 0, 1e-12, "ln(1)");
+    close(rows[0]!.exp_f, Math.E, 1e-10, "exp(1)");
+    close(rows[0]!.sqrt_f, 1, 1e-12, "sqrt(1)");
+    close(rows[0]!.erf_f, 0.8427007929497149, 1e-12, "erf(1)");
+    close(rows[0]!.erfc_f, 0.15729920705028513, 1e-12, "erfc(1)");
+    close(rows[0]!.ln_n, 0, 1e-12, "ln(Nullable 1)");
+    close(rows[0]!.sqrt_i, 2, 1e-12, "sqrt(Int32 4)");
+    close(rows[0]!.ln_d, Math.log(1.5), 1e-8, "ln(Decimal 1.5)");
+    close(rows[0]!.exp_d, Math.exp(1.5), 1e-10, "exp(Decimal 1.5)");
+    close(rows[0]!.erf_d, 0.9661051464753108, 1e-12, "erf(Decimal 1.5)");
+    close(rows[0]!.erfc_d, 0.033894853524689274, 1e-12, "erfc(Decimal 1.5)");
+    // Row 2: f64=0, nf64=NULL
+    assert.equal(rows[1]!.ln_f, "-inf");
+    close(rows[1]!.exp_f, 1, 1e-12, "exp(0)");
+    close(rows[1]!.sqrt_f, 0, 1e-12, "sqrt(0)");
+    close(rows[1]!.erf_f, 0, 1e-12, "erf(0)");
+    close(rows[1]!.erfc_f, 1, 1e-12, "erfc(0)");
+    assert.equal(rows[1]!.ln_n, null);
+    // Row 3: f64=-1
+    assert.equal(rows[2]!.ln_f, "nan");
+    close(rows[2]!.exp_f, Math.exp(-1), 1e-10, "exp(-1)");
+    assert.equal(rows[2]!.sqrt_f, "nan");
+    close(rows[2]!.erf_f, -0.8427007929497149, 1e-12, "erf(-1)");
+    close(rows[2]!.erfc_f, 1.842700792949715, 1e-12, "erfc(-1)");
+    // Row 4: f64=nan, nf64=inf
+    assert.equal(rows[3]!.ln_f, "nan");
+    assert.equal(rows[3]!.exp_f, "nan");
+    assert.equal(rows[3]!.sqrt_f, "nan");
+    assert.equal(rows[3]!.erf_f, "nan");
+    assert.equal(rows[3]!.erfc_f, "nan");
+    assert.equal(rows[3]!.ln_n, "inf");
+    // Row 5: f64=-inf
+    assert.equal(rows[4]!.ln_f, "nan");
+    close(rows[4]!.exp_f, 0, 1e-12, "exp(-inf)");
+    assert.equal(rows[4]!.sqrt_f, "nan");
+    close(rows[4]!.erf_f, -1, 1e-12, "erf(-inf)");
+    close(rows[4]!.erfc_f, 2, 1e-12, "erfc(-inf)");
+
+    const aggRows = db.run(aggQ, settings);
+    close(aggRows[0]!.s, Math.sqrt(14 / 3), 1e-12, "mean().sqrt()");
+    // d32 is Decimal(9, 2), so S13 decimal mean rounds 4.00 / 3 to 1.33 before exp().
+    close(aggRows[0]!.e, Math.exp(1.33), 1e-10, "mean().exp()");
   }
 });
 

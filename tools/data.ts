@@ -310,7 +310,7 @@ const BINARY: Record<string, (a: string, b: string) => string> = {
   div: (a, b) => `Quotient<${a}, ${b}>`,
 };
 const UNARY: Record<string, (a: string) => string> = {
-  ...Object.fromEntries(["neg", "abs", "widen", "round", "floordiv", "mod", "pow"].map((op) => [op, (a: string) => `Out<Expr<${a}, false>["${op}"]>`])),
+  ...Object.fromEntries(["neg", "abs", "widen", "round", "ln", "exp", "sqrt", "erf", "erfc", "floordiv", "mod", "pow"].map((op) => [op, (a: string) => `Out<Expr<${a}, false>["${op}"]>`])),
   sum: (a) => `SumOf<${a}>`,
   mean: (a) => `MeanOf<${a}>`,
 };

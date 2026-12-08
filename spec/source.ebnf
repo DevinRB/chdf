@@ -100,7 +100,7 @@ reduction      = "count" | "sum" | "mean" | "min" | "max" | "nunique" | "quantil
                | "wavg" | "first" | "last" | "ewm" ;
 (* A reduction, and only a reduction, takes the rows it reads and whether it reads each value once. *)
 reduced        = { ws, ".", ws, ( "where", ws, one | "distinct", ws, none ) } ;
-builtin        = ( "str" | "dt" | "arr" | "bytes" ), ws, ".", ws, word | "keys" | "plus" | "minus" | "round" ;
+builtin        = ( "str" | "dt" | "arr" | "bytes" ), ws, ".", ws, word | "keys" | "plus" | "minus" | "round" | "ln" | "exp" | "sqrt" | "erf" | "erfc" ;
 one            = "(", ws, value, ws, ")" ;
 none           = "(", ws, ")" ;
 

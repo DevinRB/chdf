@@ -597,12 +597,16 @@ test("§4.3 [fixture]: debtDynamics(), debtServiceRatio(), maturityWall(), and c
   // Row 6: dti = -0.5 < 0 -> DSR NULL
   assert.equal(debtRes[5]!["dsr"], null);
 
-  // 2. maturityWall with `by` + constant refiRate AND without `by` + column refiRate
-  const wallByIssuer = db.run(
-    debtSchedule
-      .pipe(maturityWall({ bucket: "maturity_year", principal: "principal", coupon: "coupon", by: ["issuer", "currency"], refiRate: 0.06 }))
-      .sortBy("issuer", "maturity_year"),
+  // 2. maturityWall with `by` + constant refiRate AND without `by` + column refiRate (single-scan: zero A-CTE-RESCAN!)
+  const wallByIssuerPlan = debtSchedule
+    .pipe(maturityWall({ bucket: "maturity_year", principal: "principal", coupon: "coupon", by: ["issuer", "currency"], refiRate: 0.06 }))
+    .sortBy("issuer", "maturity_year");
+  assert.equal(
+    wallByIssuerPlan.advise().some((a) => a.code === "A-CTE-RESCAN"),
+    false,
+    "macro.maturityWall(by) must use single-scan over() with zero A-CTE-RESCAN",
   );
+  const wallByIssuer = db.run(wallByIssuerPlan);
   assert.equal(wallByIssuer.length, 4);
   // ACME 2026: principal = 400 (share 0.4), wac = (100*0.03 + 300*0.05)/400 = 0.045, shock = 400*(0.06-0.045) = 6.0
   assert.equal(wallByIssuer[0]!["issuer"], "ACME");
@@ -621,11 +625,15 @@ test("§4.3 [fixture]: debtDynamics(), debtServiceRatio(), maturityWall(), and c
   closeTo(wallByIssuer[3]!["share_of_total"], 0.5, 1e-9);
 
   // Global maturity wall (no `by`) with column `refi_rate`
-  const wallGlobal = db.run(
-    debtSchedule
-      .pipe(maturityWall({ bucket: "maturity_year", principal: "principal", coupon: "coupon", refiRate: "refi_rate" }))
-      .sortBy("maturity_year"),
+  const wallGlobalPlan = debtSchedule
+    .pipe(maturityWall({ bucket: "maturity_year", principal: "principal", coupon: "coupon", refiRate: "refi_rate" }))
+    .sortBy("maturity_year");
+  assert.equal(
+    wallGlobalPlan.advise().some((a) => a.code === "A-CTE-RESCAN"),
+    false,
+    "macro.maturityWall(global) must use single-scan over() with zero A-CTE-RESCAN",
   );
+  const wallGlobal = db.run(wallGlobalPlan);
   assert.equal(wallGlobal.length, 2);
   // 2026 total = 600 / 1400, 2027 total = 800 / 1400
   closeTo(wallGlobal[0]!["maturing_principal"], 600.0, 1e-9);

@@ -41,7 +41,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 /** The node kinds with a lowering. */
 const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|dictGet|lambda|var|agg|shift|call|aggCall|raw)$/;
 /** The built-ins the printer lowers (spec §5.1, A18, T5). */
-const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like|concat)|bytes\.(len|slice)|dt\.(floor|year|month|day|hour|minute|second|diff)|arr\.(len|at|contains|map|filter)|keys|plus|minus|round)$/;
+const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like|concat)|bytes\.(len|slice)|dt\.(floor|year|month|day|hour|minute|second|diff)|arr\.(len|at|contains|map|filter)|keys|plus|minus|round|ln|exp|sqrt|erf|erfc)$/;
 const DAY = 86_400_000_000_000n;
 const INT64_MAX = 9_223_372_036_854_775_807n;
 const INT128_MAX = (1n << 127n) - 1n;
@@ -613,6 +613,9 @@ class Binder {
         if (/^(str\.(len|lower|upper)|bytes\.len|arr\.len)$/.test(node.name)) return dyn[ns]![method!]!();
         if (node.name === "keys") return hay.keys();
         if (node.name === "round") return hay.round(node.options.decimals);
+        if (node.name === "ln" || node.name === "exp" || node.name === "sqrt" || node.name === "erf" || node.name === "erfc") {
+          return hay[node.name]();
+        }
         if (node.name === "str.concat") {
           const parts = node.args.slice(1).map((a) => ex(a));
           return dyn["str"]!["concat"]!(...parts);

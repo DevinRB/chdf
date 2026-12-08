@@ -43,7 +43,7 @@ import type {
 import type * as C from "../../spec/contracts.ts";
 import { allowedCalls, fnName, ident } from "../classify.ts";
 import { fail } from "../errors.ts";
-import { Ex, ascSpec, isDeferred, literal, serverCall, typeSpec, when as whenImpl } from "../expr.ts";
+import { Ex, ascSpec, isDeferred, literal, typeSpec, when as whenImpl } from "../expr.ts";
 import { loadExpr } from "../load.ts";
 import { takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
@@ -52,11 +52,6 @@ const t = tImpl as unknown as TypeSpecs;
 const lit = literal as unknown as typeof C.lit;
 const when = whenImpl as unknown as typeof C.when;
 const asc = ascSpec as unknown as typeof C.asc;
-const callFloat = (name: string, ...args: readonly unknown[]): QfFloatExpr => {
-  const ex = serverCall(fnName(name), args, false);
-  allowedCalls.add(ex.node);
-  return (ex as unknown as { as(ty: unknown): QfFloatExpr }).as(t.Float64);
-};
 const exprOf = (value: Typed<"row", ValidType, boolean>): ExprNode => {
   if (!(value instanceof Ex) || isDeferred(value)) fail("E-TYPE", "Expected a bound row expression.");
   return value.node as unknown as ExprNode;
@@ -780,6 +775,21 @@ function mkBin(op: "ADD" | "SUB" | "MUL" | "DIV" | "POW" | "GT" | "LT", lhs: Exp
   return Object.freeze({ kind: "bin", op, lhs, rhs });
 }
 
+function mkBuiltin(name: "ln" | "exp" | "sqrt" | "erf" | "erfc", arg: ExprNode): ExprNode {
+  const c = constOf(arg);
+  if (c !== undefined) {
+    if (name === "exp") return f64Lit(Math.exp(c));
+    if (name === "ln" && c > 0) return f64Lit(Math.log(c));
+    if (name === "sqrt" && c >= 0) return f64Lit(Math.sqrt(c));
+  }
+  return Object.freeze({
+    kind: "builtin",
+    name,
+    args: Object.freeze([arg]),
+    options: Object.freeze({}),
+  });
+}
+
 function mkCall(name: string, ...args: ExprNode[]): ExprNode {
   return Object.freeze({
     kind: "as",
@@ -832,7 +842,7 @@ function diffNode(node: ExprNode, wrt: string): ExprNode {
         });
       }
       return fail("E-TYPE", `qf.diff() cannot differentiate unary operator ${JSON.stringify(node.op)}.`, {
-        suggestion: "Differentiate smooth numeric expressions (+, -, *, /, pow, neg, abs, exp, log, sqrt, sin, cos, tan, erf, erfc).",
+        suggestion: "Differentiate smooth numeric expressions (+, -, *, /, pow, neg, abs, exp, ln, log, sqrt, sin, cos, tan, erf, erfc).",
       });
     }
 
@@ -860,7 +870,7 @@ function diffNode(node: ExprNode, wrt: string): ExprNode {
           if (vc === 2) return mkBin("MUL", mkBin("MUL", TWO, u), du);
           return mkBin("MUL", mkBin("MUL", f64Lit(vc), mkBin("POW", u, f64Lit(vc - 1))), du);
         }
-        const term1 = mkBin("MUL", dv, mkCall("log", u));
+        const term1 = mkBin("MUL", dv, mkBuiltin("ln", u));
         const term2 = mkBin("DIV", mkBin("MUL", v, du), u);
         return mkBin("MUL", mkBin("POW", u, v), mkBin("ADD", term1, term2));
       }
@@ -875,6 +885,28 @@ function diffNode(node: ExprNode, wrt: string): ExprNode {
       return Object.freeze({ kind: "case", branches: Object.freeze(branches), otherwise });
     }
 
+    case "builtin": {
+      const name = node.name;
+      const args = node.args;
+      if (args.length === 1) {
+        const u = toFloatNode(args[0]!);
+        const du = diffNode(args[0]!, wrt);
+        if (constOf(du) === 0) return ZERO;
+        if (name === "exp") return mkBin("MUL", mkBuiltin("exp", u), du);
+        if (name === "ln") return mkBin("DIV", du, u);
+        if (name === "sqrt") return mkBin("DIV", du, mkBin("MUL", TWO, mkBuiltin("sqrt", u)));
+        if (name === "erf") {
+          return mkBin("MUL", mkBin("MUL", f64Lit(TWO_OVER_SQRT_PI), mkBuiltin("exp", mkNeg(mkBin("MUL", u, u)))), du);
+        }
+        if (name === "erfc") {
+          return mkBin("MUL", mkBin("MUL", f64Lit(-TWO_OVER_SQRT_PI), mkBuiltin("exp", mkNeg(mkBin("MUL", u, u)))), du);
+        }
+      }
+      return fail("E-TYPE", `qf.diff() does not have a derivative rule for built-in ${JSON.stringify(name)}.`, {
+        suggestion: "Supported smooth built-ins: exp, ln, sqrt, erf, erfc.",
+      });
+    }
+
     case "call": {
       const name = String(node.fn);
       const args = node.args;
@@ -882,11 +914,11 @@ function diffNode(node: ExprNode, wrt: string): ExprNode {
         const u = toFloatNode(args[0]!);
         const du = diffNode(args[0]!, wrt);
         if (constOf(du) === 0) return ZERO;
-        if (name === "exp") return mkBin("MUL", mkCall("exp", u), du);
+        if (name === "exp") return mkBin("MUL", mkBuiltin("exp", u), du);
         if (name === "log" || name === "ln") return mkBin("DIV", du, u);
         if (name === "log2") return mkBin("DIV", du, mkBin("MUL", u, f64Lit(Math.LN2)));
         if (name === "log10") return mkBin("DIV", du, mkBin("MUL", u, f64Lit(Math.LN10)));
-        if (name === "sqrt") return mkBin("DIV", du, mkBin("MUL", TWO, mkCall("sqrt", u)));
+        if (name === "sqrt") return mkBin("DIV", du, mkBin("MUL", TWO, mkBuiltin("sqrt", u)));
         if (name === "sin") return mkBin("MUL", mkCall("cos", u), du);
         if (name === "cos") return mkBin("MUL", mkNeg(mkCall("sin", u)), du);
         if (name === "tan") {
@@ -894,10 +926,10 @@ function diffNode(node: ExprNode, wrt: string): ExprNode {
           return mkBin("DIV", du, mkBin("MUL", c, c));
         }
         if (name === "erf") {
-          return mkBin("MUL", mkBin("MUL", f64Lit(TWO_OVER_SQRT_PI), mkCall("exp", mkNeg(mkBin("MUL", u, u)))), du);
+          return mkBin("MUL", mkBin("MUL", f64Lit(TWO_OVER_SQRT_PI), mkBuiltin("exp", mkNeg(mkBin("MUL", u, u)))), du);
         }
         if (name === "erfc") {
-          return mkBin("MUL", mkBin("MUL", f64Lit(-TWO_OVER_SQRT_PI), mkCall("exp", mkNeg(mkBin("MUL", u, u)))), du);
+          return mkBin("MUL", mkBin("MUL", f64Lit(-TWO_OVER_SQRT_PI), mkBuiltin("exp", mkNeg(mkBin("MUL", u, u)))), du);
         }
       }
       if (args.length === 2 && name === "pow") {
@@ -961,14 +993,14 @@ export const grad: <const K extends readonly string[]>(
 /** Standard normal PDF: `exp(-0.5 * x^2) / sqrt(2 * pi)` as a core Float64 `Expr`. */
 export const normPdf: (x: QfNumInput) => QfFloatExpr = takes("qf.normPdf", 1, (x: QfNumInput): QfFloatExpr => {
   const xf = asFloatExpr(x, "normPdf(x)");
-  const expTerm = callFloat("exp", xf.mul(xf).mul(-0.5));
+  const expTerm = xf.mul(xf).mul(-0.5).exp();
   return expTerm.mul(INV_SQRT_2PI) as unknown as QfFloatExpr;
 });
 
 /** Standard normal CDF: `0.5 * erfc(-x / sqrt(2))` as a core Float64 `Expr`. */
 export const normCdf: (x: QfNumInput) => QfFloatExpr = takes("qf.normCdf", 1, (x: QfNumInput): QfFloatExpr => {
   const xf = asFloatExpr(x, "normCdf(x)");
-  const erfcTerm = callFloat("erfc", xf.mul(-INV_SQRT_2));
+  const erfcTerm = xf.mul(-INV_SQRT_2).erfc();
   return erfcTerm.mul(0.5) as unknown as QfFloatExpr;
 });
 
@@ -981,15 +1013,15 @@ function bsParts(opts: BsOptions) {
   const sigma = asFloatExpr(opts.vol, "vol");
   const T = asFloatExpr(opts.time, "time");
 
-  const sqrtT = callFloat("sqrt", T);
+  const sqrtT = T.sqrt() as unknown as QfFloatExpr;
   const volSqrtT = sigma.mul(sqrtT) as unknown as QfFloatExpr;
-  const logSK = callFloat("log", S.div(K));
+  const logSK = S.div(K).ln() as unknown as QfFloatExpr;
   const halfVolSq = sigma.mul(sigma).mul(0.5) as unknown as QfFloatExpr;
   const d1 = logSK.add(r.sub(q).add(halfVolSq).mul(T)).div(volSqrtT) as unknown as QfFloatExpr;
   const d2 = d1.sub(volSqrtT) as unknown as QfFloatExpr;
 
-  const discR = callFloat("exp", r.mul(T).neg());
-  const discQ = opts.dividend !== undefined ? callFloat("exp", q.mul(T).neg()) : (lit(1, t.Float64) as unknown as QfFloatExpr);
+  const discR = r.mul(T).neg().exp() as unknown as QfFloatExpr;
+  const discQ = opts.dividend !== undefined ? (q.mul(T).neg().exp() as unknown as QfFloatExpr) : (lit(1, t.Float64) as unknown as QfFloatExpr);
 
   const nd1 = normCdf(d1);
   const nd2 = normCdf(d2);
@@ -1245,13 +1277,13 @@ export const impliedVol: <S extends Schema = DynamicSchema>(opts: ImpliedVolOpti
           const div = opts.dividend !== undefined ? colOf(rec, opts.dividend, "dividend") : (lit(0, t.Float64) as unknown as QfFloatExpr);
           const T = colOf(rec, opts.time, "time");
           const mkt = colOf(rec, opts.price, "price");
-          const discR = callFloat("exp", rate.mul(T).neg());
-          const discQ = opts.dividend !== undefined ? callFloat("exp", div.mul(T).neg()) : (lit(1, t.Float64) as unknown as QfFloatExpr);
+          const discR = rate.mul(T).neg().exp() as unknown as QfFloatExpr;
+          const discQ = opts.dividend !== undefined ? (div.mul(T).neg().exp() as unknown as QfFloatExpr) : (lit(1, t.Float64) as unknown as QfFloatExpr);
           return {
             [sSDq]: S.mul(discQ),
             [sKDr]: K.mul(discR),
-            [sSqrtT]: callFloat("sqrt", T),
-            [sLogDrift]: callFloat("log", S.div(K)).add(rate.sub(div).mul(T)),
+            [sSqrtT]: T.sqrt(),
+            [sLogDrift]: S.div(K).ln().add(rate.sub(div).mul(T)),
             [sHalfT]: T.mul(0.5),
             [sMkt]: mkt,
             [sX]: clampExpr(asFloatExpr(initVol, "initial"), minVol, maxVol),
@@ -1517,7 +1549,7 @@ export const realizedVol: <S extends Schema, K extends NumericKey<S>, As extends
           const retExpr =
             method === "simple"
               ? when([[prev.notNull().and(prev.gt(0)), px.sub(prev).div(prev)]], null)
-              : when([[prev.notNull().and(prev.gt(0)).and(px.gt(0)), callFloat("log", px.div(prev))]], null);
+              : when([[prev.notNull().and(prev.gt(0)).and(px.gt(0)), px.div(prev).ln()]], null);
           return { [scratchRet]: retExpr };
         })
         .untyped();
@@ -1536,7 +1568,7 @@ export const realizedVol: <S extends Schema, K extends NumericKey<S>, As extends
           .assign((r) => {
             const m = r[scratchMeanSq]!.cast(t.Float64);
             return {
-              [outCol]: when([[m.notNull().and(m.ge(0)), m.pow(0.5).mul(scale)]], null),
+              [outCol]: when([[m.notNull().and(m.ge(0)), m.sqrt().mul(scale)]], null),
             };
           })
           .untyped()
@@ -1595,7 +1627,7 @@ export const forwardVol: (opts: ForwardVolOptions) => QfFloatExpr = takes(
     const dt = farT.sub(nearT) as unknown as QfFloatExpr;
     const fwdVar = farV.mul(farV).mul(farT).sub(nearV.mul(nearV).mul(nearT)).div(dt) as unknown as QfFloatExpr;
     const valid = dt.gt(0).and(nearT.ge(0)).and(nearV.ge(0)).and(farV.ge(0)).and(fwdVar.ge(0));
-    return when([[valid, callFloat("sqrt", fwdVar)]], null) as unknown as QfFloatExpr;
+    return when([[valid, fwdVar.sqrt()]], null) as unknown as QfFloatExpr;
   },
 );
 
@@ -1622,10 +1654,10 @@ export const eventVol: (opts: EventVolOptions) => EventVolResult = takes(
     const evTotalVar = totalVar.sub(baseTotalVar) as unknown as QfFloatExpr;
     const valid = termD.gt(0).and(eventD.gt(0)).and(termD.ge(eventD)).and(termV.ge(0)).and(baseV.ge(0)).and(evTotalVar.ge(0));
 
-    const evVolExpr = when([[valid, callFloat("sqrt", evTotalVar.div(eventD))]], null) as unknown as QfFloatExpr;
-    const evStdExpr = when([[valid, callFloat("sqrt", evTotalVar.div(annualize))]], null) as unknown as QfFloatExpr;
+    const evVolExpr = when([[valid, evTotalVar.div(eventD).sqrt()]], null) as unknown as QfFloatExpr;
+    const evStdExpr = when([[valid, evTotalVar.div(annualize).sqrt()]], null) as unknown as QfFloatExpr;
     const evStraddleExpr = when(
-      [[valid, callFloat("sqrt", evTotalVar.div(annualize)).mul(SQRT_2_OVER_PI)]],
+      [[valid, evTotalVar.div(annualize).sqrt().mul(SQRT_2_OVER_PI)]],
       null,
     ) as unknown as QfFloatExpr;
     const evShareExpr = when([[valid.and(totalVar.gt(0)), evTotalVar.div(totalVar)]], null) as unknown as QfFloatExpr;
@@ -1666,7 +1698,7 @@ export const cleanVol: (opts: CleanVolOptions) => QfFloatExpr = takes(
     const cleanDays = termD.sub(eventD) as unknown as QfFloatExpr;
     const remVar = termD.mul(termV).mul(termV).sub(evTotalVar) as unknown as QfFloatExpr;
     const valid = cleanDays.gt(0).and(eventD.ge(0)).and(termV.ge(0)).and(movePct.ge(0)).and(remVar.ge(0));
-    return when([[valid, callFloat("sqrt", remVar.div(cleanDays))]], null) as unknown as QfFloatExpr;
+    return when([[valid, remVar.div(cleanDays).sqrt()]], null) as unknown as QfFloatExpr;
   },
 );
 
@@ -1690,7 +1722,7 @@ export const weightedVega: (opts: WeightedVegaOptions) => QfFloatExpr = takes(
       fail("E-TYPE", `qf.weightedVega({ annualize }) must be a positive finite number, got ${String(annualize)}.`);
     }
     const fulcrumT = fulcrumDays / annualize;
-    return when([[T.gt(0), vega.mul(callFloat("sqrt", lit(fulcrumT, t.Float64).div(T)))]], null) as unknown as QfFloatExpr;
+    return when([[T.gt(0), vega.mul(lit(fulcrumT, t.Float64).div(T).sqrt())]], null) as unknown as QfFloatExpr;
   },
 );
 
@@ -1706,7 +1738,7 @@ export const straddleApprox: (opts: StraddleApproxOptions) => QfFloatExpr = take
     const sigma = asFloatExpr(opts.vol, "vol");
     const T = asFloatExpr(opts.time, "time");
     const valid = S.ge(0).and(sigma.ge(0)).and(T.ge(0));
-    return when([[valid, S.mul(sigma).mul(callFloat("sqrt", T)).mul(SQRT_2_OVER_PI)]], null) as unknown as QfFloatExpr;
+    return when([[valid, S.mul(sigma).mul(T.sqrt()).mul(SQRT_2_OVER_PI)]], null) as unknown as QfFloatExpr;
   },
 );
 
@@ -1758,7 +1790,7 @@ export const normalizedSkew: (opts: NormalizedSkewOptions) => NormalizedSkewResu
       const T = asFloatExpr(opts.time!, "time");
       const valid = S.gt(0).and(K.gt(0)).and(atmV.gt(0)).and(T.gt(0));
       const stdMoneyness = when(
-        [[valid, callFloat("log", K.div(S)).div(atmV.mul(callFloat("sqrt", T)))]],
+        [[valid, K.div(S).ln().div(atmV.mul(T.sqrt()))]],
         null,
       ) as unknown as QfFloatExpr;
       return Object.freeze({ normalizedSkew: normSkew, volSpread, stdMoneyness });
@@ -1918,8 +1950,8 @@ export const volRegime: <S extends Schema, K extends NumericKey<S>>(
           const p1 = px.shift(1, shiftOpts);
           const pk = px.shift(step, shiftOpts);
           return {
-            [sR1]: when([[p1.notNull().and(p1.gt(0)).and(px.gt(0)), callFloat("log", px.div(p1))]], null),
-            [sRk]: when([[pk.notNull().and(pk.gt(0)).and(px.gt(0)), callFloat("log", px.div(pk))]], null),
+            [sR1]: when([[p1.notNull().and(p1.gt(0)).and(px.gt(0)), px.div(p1).ln()]], null),
+            [sRk]: when([[pk.notNull().and(pk.gt(0)).and(px.gt(0)), px.div(pk).ln()]], null),
           };
         })
         .untyped()
@@ -1949,8 +1981,8 @@ export const volRegime: <S extends Schema, K extends NumericKey<S>>(
           const max1 = r[sMax1]!.cast(t.Float64);
           const sum1 = r[sSum1]!.cast(t.Float64);
           return {
-            [rvDailyName]: when([[m1.notNull().and(m1.ge(0)), callFloat("sqrt", m1.mul(annualize))]], null),
-            [rvSlowName]: when([[mk.notNull().and(mk.ge(0)), callFloat("sqrt", mk.mul(annualize / step))]], null),
+            [rvDailyName]: when([[m1.notNull().and(m1.ge(0)), m1.mul(annualize).sqrt()]], null),
+            [rvSlowName]: when([[mk.notNull().and(mk.ge(0)), mk.mul(annualize / step).sqrt()]], null),
             [vcrName]: when([[sum1.notNull().and(sum1.gt(0)).and(max1.notNull()), max1.div(sum1)]], null),
           };
         })
@@ -2040,7 +2072,7 @@ export const parkinsonVol: <
           const h = r[highCol]!.cast(t.Float64);
           const l = r[lowCol]!.cast(t.Float64);
           return {
-            [sHl]: when([[h.gt(0).and(l.gt(0)).and(h.ge(l)), callFloat("log", h.div(l))]], null),
+            [sHl]: when([[h.gt(0).and(l.gt(0)).and(h.ge(l)), h.div(l).ln()]], null),
           };
         })
         .untyped()
@@ -2056,7 +2088,7 @@ export const parkinsonVol: <
         .assign((r) => {
           const m = r[sMean]!.cast(t.Float64);
           return {
-            [outCol]: when([[m.notNull().and(m.ge(0)), callFloat("sqrt", m.mul(annualize / PARKINSON_DENOM))]], null),
+            [outCol]: when([[m.notNull().and(m.ge(0)), m.mul(annualize / PARKINSON_DENOM).sqrt()]], null),
           };
         })
         .untyped()
@@ -2390,7 +2422,7 @@ export const creditTriangle: (opts: CreditTriangleOptions) => CreditTriangleResu
     const valid = R.ge(0).and(R.lt(1)).and(s.ge(0)).and(T.ge(0));
     const lgdInner = lit(1, t.Float64).sub(R) as unknown as QfFloatExpr;
     const lambdaInner = s.div(lgdInner) as unknown as QfFloatExpr;
-    const survInner = callFloat("exp", lambdaInner.mul(T).neg());
+    const survInner = lambdaInner.mul(T).neg().exp() as unknown as QfFloatExpr;
 
     const lgd = when([[valid, lgdInner]], null) as unknown as QfFloatExpr;
     const hazardRate = when([[valid, lambdaInner]], null) as unknown as QfFloatExpr;
@@ -2451,7 +2483,7 @@ export const zSpread: <S extends Schema = DynamicSchema>(opts: ZSpreadOptions) =
           const rate = ri.add(z) as unknown as QfFloatExpr;
           let term: QfFloatExpr;
           if (compounding === "continuous") {
-            const disc = callFloat("exp", rate.mul(ti).neg());
+            const disc = rate.mul(ti).neg().exp() as unknown as QfFloatExpr;
             term = deriv
               ? (cfi.mul(ti).neg().mul(disc) as unknown as QfFloatExpr)
               : (cfi.mul(disc) as unknown as QfFloatExpr);
@@ -2536,21 +2568,21 @@ export const mertonCredit: (opts: MertonCreditOptions) => MertonCreditResult = t
     const mu = opts.drift !== undefined ? asFloatExpr(opts.drift, "drift") : r;
 
     const valid = V.gt(0).and(D.gt(0)).and(sigma.gt(0)).and(T.gt(0));
-    const sqrtT = callFloat("sqrt", T);
+    const sqrtT = T.sqrt() as unknown as QfFloatExpr;
     const volSqrtT = sigma.mul(sqrtT) as unknown as QfFloatExpr;
-    const logVD = callFloat("log", V.div(D));
+    const logVD = V.div(D).ln() as unknown as QfFloatExpr;
     const halfVar = sigma.mul(sigma).mul(0.5) as unknown as QfFloatExpr;
 
     const d1Inner = logVD.add(r.add(halfVar).mul(T)).div(volSqrtT) as unknown as QfFloatExpr;
     const d2Inner = d1Inner.sub(volSqrtT) as unknown as QfFloatExpr;
     const ddInner = logVD.add(mu.sub(halfVar).mul(T)).div(volSqrtT) as unknown as QfFloatExpr;
 
-    const discD = D.mul(callFloat("exp", r.mul(T).neg())) as unknown as QfFloatExpr;
+    const discD = D.mul(r.mul(T).neg().exp()) as unknown as QfFloatExpr;
     const equityInner = V.mul(normCdf(d1Inner)).sub(discD.mul(normCdf(d2Inner))) as unknown as QfFloatExpr;
     const debtInner = V.sub(equityInner) as unknown as QfFloatExpr;
     const rnPdInner = normCdf(d2Inner.neg() as unknown as QfFloatExpr);
     const physPdInner = normCdf(ddInner.neg() as unknown as QfFloatExpr);
-    const spreadInner = callFloat("log", debtInner.div(D)).neg().div(T).sub(r) as unknown as QfFloatExpr;
+    const spreadInner = debtInner.div(D).ln().neg().div(T).sub(r) as unknown as QfFloatExpr;
 
     return Object.freeze({
       equityValue: when([[valid, equityInner]], null) as unknown as QfFloatExpr,
@@ -2571,8 +2603,8 @@ export const mertonCredit: (opts: MertonCreditOptions) => MertonCreditResult = t
 
 /**
  * Causal rolling inverse-volatility / risk-budget portfolio weights across assets partitioned by date:
- * computes trailing `realizedVol` per asset, raw weight `budget / vol`, cross-sectionally normalized weight
- * `raw / sum(raw)` per timestamp (via a causal same-timestamp group-and-join), and optional target-volatility
+ * computes trailing `realizedVol` per asset, raw weight `budget / vol`, single-scan same-timestamp
+ * cross-sectional normalization `raw / sum(raw).over({ by: [timeCol] })`, and optional target-volatility
  * leverage scaling (`port_vol`, `leverage`, `scaled_weight`). Certified causal by `checkCausal()`.
  */
 export const volTargetWeights: <S extends Schema = DynamicSchema, K extends NumericKey<S> = NumericKey<S>>(
@@ -2612,8 +2644,9 @@ export const volTargetWeights: <S extends Schema = DynamicSchema, K extends Nume
 
     return ((frame: Frame<S>) => {
       let u: Frame<DynamicSchema> = frame.untyped();
-      const existingEt = u.roles().roles.eventTime;
-      if (existingEt === undefined || existingEt === timeCol) {
+      const curRoles = u.roles();
+      const existingEt = curRoles.roles.eventTime;
+      if (existingEt === undefined || (existingEt === timeCol && curRoles.inferred.includes("eventTime"))) {
         u = u.withRoles({ eventTime: timeCol }).untyped();
       }
 
@@ -2647,19 +2680,16 @@ export const volTargetWeights: <S extends Schema = DynamicSchema, K extends Nume
         })
         .untyped();
 
-      // Same-timestamp cross-sectional normalization: retains `eventTime` as group key so `checkCausal()` certifies zero lookahead.
-      const cs = withRaw
-        .groupBy(timeCol)
-        .agg((r) => ({
-          [sSumRaw]: r[rawCol]!.cast(t.Float64).sum(),
-          ...(targetVol !== undefined ? { [sSumBudgetSq]: r[sBudgetSq]!.cast(t.Float64).sum() } : {}),
+      // Single-scan same-timestamp cross-sectional normalization: partitioned on `eventTime` (`timeCol`) so `checkCausal()` certifies zero lookahead and zero `A-CTE-RESCAN`.
+      const withSums = withRaw
+        .assign((r) => ({
+          [sSumRaw]: r[rawCol]!.cast(t.Float64).sum().over({ by: [timeCol] }),
+          ...(targetVol !== undefined ? { [sSumBudgetSq]: r[sBudgetSq]!.cast(t.Float64).sum().over({ by: [timeCol] }) } : {}),
         }))
         .untyped();
 
-      const joined = withRaw.join(cs, { on: timeCol, how: "left" }).untyped();
-
       if (targetVol === undefined) {
-        return joined
+        return withSums
           .assign((r) => {
             const raw = r[rawCol]!.cast(t.Float64);
             const sumRaw = r[sSumRaw]!.cast(t.Float64);
@@ -2672,14 +2702,14 @@ export const volTargetWeights: <S extends Schema = DynamicSchema, K extends Nume
           .untyped();
       }
 
-      return joined
+      return withSums
         .assign((r) => {
           const raw = r[rawCol]!.cast(t.Float64);
           const sumRaw = r[sSumRaw]!.cast(t.Float64);
           const sumBsq = r[sSumBudgetSq]!.cast(t.Float64);
           const validW = raw.notNull().and(sumRaw.notNull()).and(sumRaw.gt(0));
           const validP = validW.and(sumBsq.notNull()).and(sumBsq.gt(0));
-          const portVol = when([[validP, sumBsq.pow(0.5).div(sumRaw)]], null);
+          const portVol = when([[validP, sumBsq.sqrt().div(sumRaw)]], null);
           return {
             [weightCol]: when([[validW, raw.div(sumRaw)]], null),
             [portVolCol]: portVol,

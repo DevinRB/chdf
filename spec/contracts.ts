@@ -745,7 +745,12 @@ export type Builtin =
   | "keys"
   | "plus"
   | "minus"
-  | "round";
+  | "round"
+  | "ln"
+  | "exp"
+  | "sqrt"
+  | "erf"
+  | "erfc";
 
 /** Fixed elapsed-time unit for `dt.diff`. */
 export type TimeDiffUnit = "ns" | "us" | "ms" | "s" | "m" | "h" | "d" | "w";
@@ -1598,6 +1603,16 @@ export interface NumericOps<K extends Kind, T extends NumLike, N extends boolean
    * using half-to-even (banker's) tie breaking (decision 0107). Preserves numeric type and nullability.
    */
   round(decimals?: number): Val<K, T, N>;
+  /** Natural logarithm (`ln(x)`). IEEE 754 `Float64`: `ln(0) = -Infinity`, `ln(x < 0) = NaN`, `NULL` propagates (decision 0127). */
+  ln(): Val<K, FloatOf<T>, N>;
+  /** Natural exponential (`e^x`). IEEE 754 `Float64`; `NULL` propagates (decision 0127). */
+  exp(): Val<K, FloatOf<T>, N>;
+  /** Square root (`√x`). IEEE 754 `Float64`: `sqrt(x < 0) = NaN`, `NULL` propagates (decision 0127). */
+  sqrt(): Val<K, FloatOf<T>, N>;
+  /** Gauss error function (`erf(x)`). IEEE 754 `Float64`; `NULL` propagates (decision 0127). */
+  erf(): Val<K, FloatOf<T>, N>;
+  /** Complementary error function (`1 - erf(x)`). IEEE 754 `Float64`; `NULL` propagates (decision 0127). */
+  erfc(): Val<K, FloatOf<T>, N>;
 }
 
 export interface FloatOps<K extends Kind, N extends boolean> {
