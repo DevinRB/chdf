@@ -7,6 +7,9 @@
 // - Causal microstructure & portfolio transforms (`executionVsMid`, `drawdown`, `realizedVol`, `sharpe`)
 //
 // Zero runtime dependencies, zero prototype patching, zero custom IR nodes.
+//
+// Citations:
+// - Volatility surface, term-structure, event-variance, regime, and sizing notes: https://moontowermeta.com/
 
 import type {
   Agg,
@@ -765,7 +768,7 @@ export const bsGreeks: (opts: BsOptions) => BsGreeks = takes("qf.bsGreeks", 1, (
   const putRho = p.K.mul(p.T).mul(p.discR).mul(p.nNegD2).neg() as unknown as QfFloatExpr;
   const rho = p.pick(callRho, putRho);
 
-  // Higher-order Greeks (Moontower Vanna-Vega-Volga / Cost-of-Gammas framework):
+  // Higher-order Greeks (vanna, volga, charm, speed):
   const vanna = p.discQ.mul(p.pdfD1).mul(p.d2).div(p.sigma).neg() as unknown as QfFloatExpr;
   const volga = vega.mul(p.d1).mul(p.d2).div(p.sigma) as unknown as QfFloatExpr;
   const charmCommon = p.discQ
