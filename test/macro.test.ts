@@ -1,0 +1,826 @@
+// Tests for `@chdf/chdf/packs/macro` (§3.2, §5.6; decision 0125).
+// Runs against embedded ClickHouse by default, and against live ClickHouse servers when
+// `CHDF_ENGINE_URL` is set (26.8 baseline and latest).
+
+import assert from "node:assert/strict";
+import { before, test } from "node:test";
+import { Engine } from "../dogfood/engine.ts";
+import {
+  ChdfError,
+  asc,
+  canonicalize,
+  createModel,
+  law,
+  loadPlan,
+  planHash,
+  rollup,
+  t,
+  tableRef,
+} from "../src/index.ts";
+import {
+  balanceSheetRoles,
+  breakevenInflation,
+  creditFundamentals,
+  debtDynamics,
+  debtServiceRatio,
+  fedFundsImpliedMove,
+  fisherRealRate,
+  forwardInflation,
+  fxCarry,
+  macro,
+  macroQuadrant,
+  macroSurprise,
+  maturityWall,
+  realExchangeRate,
+  regimeAttribution,
+  vintageAsOf,
+  vintageRoles,
+} from "../src/packs/macro.ts";
+
+const DB = "macro_pack_test";
+let db: Engine;
+
+function num(v: string | null | undefined, label = ""): number {
+  const n = Number(v);
+  assert.ok(v !== null && v !== undefined && Number.isFinite(n), `${label}: expected finite number, got ${String(v)}`);
+  return n;
+}
+
+function closeTo(actual: string | null | undefined, expected: number, tol = 1e-9, label = ""): void {
+  const n = num(actual, label);
+  const err = Math.abs(n - expected);
+  const limit = tol * Math.max(1, Math.abs(expected));
+  assert.ok(err <= limit, `${label}: expected ${expected} ± ${limit}, got ${n} (|err| = ${err})`);
+}
+
+function codeOf(fn: () => unknown): string | undefined {
+  try {
+    fn();
+    return undefined;
+  } catch (err) {
+    return err instanceof ChdfError ? err.code : undefined;
+  }
+}
+
+before(() => {
+  db = new Engine();
+  db.create(DB);
+
+  // 1. Market trades & bitemporal GDP vintages (ALFRED/FRED style)
+  db.exec(`CREATE TABLE ${DB}.market_panel (
+    id UInt8,
+    country String,
+    date Date,
+    spy_px Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.market_panel VALUES
+    (1, 'US', '2025-01-15', 590.0),
+    (2, 'US', '2025-03-15', 605.0),
+    (3, 'US', '2025-05-15', 618.0),
+    (4, 'EU', '2025-03-15', 520.0),
+    (5, 'EU', '2025-05-15', 530.0)`);
+
+  // On 2025-02-01, US publishes BOTH a revision to 2024-Q3 (2.8) AND initial 2024-Q4 (2.3).
+  // On 2025-05-01, US publishes revised 2024-Q4 (2.5).
+  // A 2025-03-15 US row MUST see 2024-Q4 = 2.3 (published 2025-02-01), NEVER 2.5 (published 2025-05-01) and NEVER 2.8 (older period_date)!
+  db.exec(`CREATE TABLE ${DB}.gdp_vintages (
+    country String,
+    period_date Date,
+    published_at Date,
+    gdp_yoy Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.gdp_vintages VALUES
+    ('US', '2024-09-30', '2025-02-01', 2.8),
+    ('US', '2024-12-31', '2025-02-01', 2.3),
+    ('US', '2024-12-31', '2025-05-01', 2.5),
+    ('EU', '2024-12-31', '2025-02-15', 1.1),
+    ('EU', '2024-12-31', '2025-05-01', 1.3)`);
+
+  // 2. Sovereign quarterly balance sheets & fiscal flows
+  db.exec(`CREATE TABLE ${DB}.sovereigns (
+    country String,
+    region String,
+    ccy String,
+    date Date,
+    public_debt Float64,
+    gdp Float64,
+    primary_balance Float64,
+    pb_to_gdp Float64,
+    bond_yield Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.sovereigns VALUES
+    ('US', 'NA', 'USD', '2024-03-31', 34000.0, 7000.0, -210.0, -3.0, 4.2),
+    ('US', 'NA', 'USD', '2024-06-30', 34800.0, 7200.0, -144.0, -2.0, 4.4),
+    ('CA', 'NA', 'USD', '2024-03-31',  1200.0,  500.0,   10.0,  2.0, 3.5),
+    ('CA', 'NA', 'USD', '2024-06-30',  1250.0,  500.0,    5.0,  1.0, 3.6),
+    ('DE', 'EU', 'EUR', '2024-03-31',  2500.0, 1000.0,   20.0,  2.0, 2.4),
+    ('DE', 'EU', 'EUR', '2024-06-30',  2550.0, 1000.0,   10.0,  1.0, 2.5)`);
+
+  // 3. Macro releases for macroSurprise
+  db.exec(`CREATE TABLE ${DB}.macro_releases (
+    series_id String,
+    date Date,
+    actual Float64,
+    expected Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.macro_releases VALUES
+    ('CPI', '2025-01-01', 2.1, 2.0),
+    ('CPI', '2025-02-01', 2.4, 2.2),
+    ('CPI', '2025-03-01', 2.0, 2.1),
+    ('CPI', '2025-04-01', 2.6, 2.2),
+    ('CPI', '2025-05-01', 2.5, 2.5),
+    ('GDP', '2025-01-01', 10.0, 10.0),
+    ('GDP', '2025-02-01', 12.0, 11.0),
+    ('GDP', '2025-03-01', 14.0, 12.0),
+    ('GDP', '2025-04-01', 20.0, 14.0)`);
+
+  // 4. Growth x inflation signals for macroQuadrant
+  db.exec(`CREATE TABLE ${DB}.quad_signals (
+    id UInt8,
+    growth Nullable(Float64),
+    inflation Nullable(Float64)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.quad_signals VALUES
+    (1,  0.5,  0.3),
+    (2,  0.5, -0.3),
+    (3, -0.5,  0.3),
+    (4, -0.5, -0.3),
+    (5,  0.0,  0.0),
+    (6, NULL,  0.2),
+    (7,  0.2, NULL)`);
+
+  // 5. Return panel for regimeAttribution
+  db.exec(`CREATE TABLE ${DB}.regime_returns (
+    asset String,
+    regime Nullable(String),
+    ret Nullable(Float64)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.regime_returns VALUES
+    ('EQ', 'goldilocks',  0.02),
+    ('EQ', 'goldilocks',  0.04),
+    ('EQ', 'goldilocks', -0.01),
+    ('EQ', 'goldilocks',  0.03),
+    ('EQ', 'stagflation', -0.03),
+    ('EQ', 'stagflation', -0.01),
+    ('EQ', 'stagflation',  0.01),
+    ('EQ', 'deflation',    0.05),
+    ('EQ', NULL,           0.10),
+    ('EQ', 'goldilocks',   NULL)`);
+
+  // 6. Debt dynamics & DSR rows
+  db.exec(`CREATE TABLE ${DB}.debt_cases (
+    id UInt8,
+    d Float64,
+    r Float64,
+    g Float64,
+    pb Float64,
+    s Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.debt_cases VALUES
+    (1, 1.0, 0.05, 0.03,  0.01, 40.0),
+    (2, 1.2, 0.02, 0.05, -0.02, 20.0),
+    (3, 2.0, 0.00, 0.04,  0.00, 40.0),
+    (4, 2.0, 1e-12, 0.04, 0.00, 40.0),
+    (5, 1.0, 0.04, -1.0,  0.00,  0.0),
+    (6, -0.5, 0.04, 0.02, 0.00, 10.0)`);
+
+  // 7. Debt maturity schedule for maturityWall
+  db.exec(`CREATE TABLE ${DB}.debt_schedule (
+    issuer String,
+    currency String,
+    maturity_year UInt16,
+    principal Float64,
+    coupon Float64,
+    refi_rate Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.debt_schedule VALUES
+    ('ACME', 'USD', 2026, 100.0, 0.03, 0.06),
+    ('ACME', 'USD', 2026, 300.0, 0.05, 0.06),
+    ('ACME', 'USD', 2027, 600.0, 0.04, 0.055),
+    ('BETA', 'EUR', 2026, 200.0, 0.02, 0.04),
+    ('BETA', 'EUR', 2027, 200.0, 0.03, 0.04)`);
+
+  // 8. Corporate credit fundamentals
+  db.exec(`CREATE TABLE ${DB}.credit_rows (
+    id UInt8,
+    ebitda Float64,
+    interest Float64,
+    total_debt Float64,
+    cash Float64,
+    fixed_charges Float64,
+    equity Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.credit_rows VALUES
+    (1, 200.0, 25.0, 600.0, 100.0, 40.0, 400.0),
+    (2,   0.0, 10.0, 300.0,  50.0, 10.0, 100.0),
+    (3, 100.0,  0.0, 200.0,  50.0,  0.0, -250.0)`);
+
+  // 9. Rates, inflation, Fed Funds futures, and FX rows
+  db.exec(`CREATE TABLE ${DB}.rates_fx (
+    id UInt8,
+    nominal Float64,
+    real_y Float64,
+    infl Float64,
+    r5 Float64,
+    r10 Float64,
+    t1 Float64,
+    t2 Float64,
+    ff_px Float64,
+    r_pre Float64,
+    meet_day Float64,
+    days_mo Float64,
+    nom_fx Float64,
+    p_for Float64,
+    p_dom Float64,
+    ppp_base Float64,
+    r_dom Float64,
+    r_for Float64,
+    spot Float64,
+    fwd Float64,
+    tenor Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.rates_fx VALUES
+    (1, 0.05, 0.025, 0.02, 0.022, 0.025, 5.0, 10.0, 95.425, 0.045, 15.0, 30.0, 1.10, 120.0, 100.0, 1.20, 0.05, 0.03, 1.10, 1.111, 0.5),
+    (2, 0.04, 0.015, -1.0, 0.022, 0.025, 10.0, 5.0, 95.600, 0.045, 15.0, 30.0, 1.10, 120.0,   0.0, 1.20, 0.05, 0.03, 1.10, 1.122, 1.0),
+    (3, 0.04, 0.015, 0.02, 0.020, 0.020, 5.0, 10.0, 95.500, 0.045, 15.0, 30.0, 1.10, 120.0, 100.0, 1.20, 0.04, 0.04, 1.00, 1.000, 1.0),
+    (4, 0.04, 0.015, 0.02, 0.020, 0.020, 5.0, 10.0, 95.100, 0.045, 30.0, 30.0, 1.10, 120.0, 100.0, 0.00, 0.04, 0.02, 0.00, 1.050, 1.0),
+    (5, 0.04, 0.015, 0.02, 0.020, 0.020, 5.0, 10.0, 95.100, 0.045, 15.0, 30.0, 1.10, 120.0, 100.0, 1.20, 0.04, 0.02, 1.10, 1.120, 0.0)`);
+});
+
+const marketPanel = tableRef(DB, "market_panel", {
+  id: t.UInt8,
+  country: t.String,
+  date: t.Date,
+  spy_px: t.Float64,
+});
+
+const gdpVintages = tableRef(DB, "gdp_vintages", {
+  country: t.String,
+  period_date: t.Date,
+  published_at: t.Date,
+  gdp_yoy: t.Float64,
+});
+
+const sovereigns = tableRef(DB, "sovereigns", {
+  country: t.String,
+  region: t.String,
+  ccy: t.String,
+  date: t.Date,
+  public_debt: t.Float64,
+  gdp: t.Float64,
+  primary_balance: t.Float64,
+  pb_to_gdp: t.Float64,
+  bond_yield: t.Float64,
+});
+
+const macroReleases = tableRef(DB, "macro_releases", {
+  series_id: t.String,
+  date: t.Date,
+  actual: t.Float64,
+  expected: t.Float64,
+});
+
+const quadSignals = tableRef(DB, "quad_signals", {
+  id: t.UInt8,
+  growth: t.Nullable(t.Float64),
+  inflation: t.Nullable(t.Float64),
+});
+
+const regimeReturns = tableRef(DB, "regime_returns", {
+  asset: t.String,
+  regime: t.Nullable(t.String),
+  ret: t.Nullable(t.Float64),
+});
+
+const debtCases = tableRef(DB, "debt_cases", {
+  id: t.UInt8,
+  d: t.Float64,
+  r: t.Float64,
+  g: t.Float64,
+  pb: t.Float64,
+  s: t.Float64,
+});
+
+const debtSchedule = tableRef(DB, "debt_schedule", {
+  issuer: t.String,
+  currency: t.String,
+  maturity_year: t.UInt16,
+  principal: t.Float64,
+  coupon: t.Float64,
+  refi_rate: t.Float64,
+});
+
+const creditRows = tableRef(DB, "credit_rows", {
+  id: t.UInt8,
+  ebitda: t.Float64,
+  interest: t.Float64,
+  total_debt: t.Float64,
+  cash: t.Float64,
+  fixed_charges: t.Float64,
+  equity: t.Float64,
+});
+
+const ratesFx = tableRef(DB, "rates_fx", {
+  id: t.UInt8,
+  nominal: t.Float64,
+  real_y: t.Float64,
+  infl: t.Float64,
+  r5: t.Float64,
+  r10: t.Float64,
+  t1: t.Float64,
+  t2: t.Float64,
+  ff_px: t.Float64,
+  r_pre: t.Float64,
+  meet_day: t.Float64,
+  days_mo: t.Float64,
+  nom_fx: t.Float64,
+  p_for: t.Float64,
+  p_dom: t.Float64,
+  ppp_base: t.Float64,
+  r_dom: t.Float64,
+  r_for: t.Float64,
+  spot: t.Float64,
+  fwd: t.Float64,
+  tenor: t.Float64,
+});
+
+test("§4.1, S1, S17 [fixture]: vintageAsOf() prevents revision lookahead, breaks multi-period same-publication ties by latest periodDate, and passes checkCausal()", () => {
+  const taggedVintages = gdpVintages.withRoles(
+    vintageRoles({ entityKeys: ["country"], publishedAt: "published_at", value: "gdp_yoy" }),
+  );
+  const aligned = vintageAsOf(marketPanel, taggedVintages, {
+    asOf: "date",
+    publishedAt: "published_at",
+    periodDate: "period_date",
+    by: "country",
+  }).sortBy("id");
+
+  const cert = aligned.checkCausal();
+  assert.equal(cert.ok, true, `expected causal certificate ok, got violations: ${JSON.stringify(cert.violations)}, opaque: ${JSON.stringify(cert.opaque)}`);
+  assert.equal(cert.violations.length, 0);
+  assert.equal(cert.opaque.length, 0);
+
+  const rows = db.run(aligned);
+  assert.equal(rows.length, 5);
+  // Row 1: US 2025-01-15 -> before any US publication -> NULL
+  assert.equal(rows[0]!["gdp_yoy"], null);
+  // Row 2: US 2025-03-15 -> sees 2024-Q4 initial release published 2025-02-01 (2.3), NOT 2024-Q3 (2.8) and NOT revised 2.5 published 2025-05-01!
+  assert.equal(rows[1]!["period_date"], "2024-12-31");
+  assert.equal(rows[1]!["published_at"], "2025-02-01");
+  closeTo(rows[1]!["gdp_yoy"], 2.3, 1e-12, "US March sees initial Feb 1 release");
+  // Row 3: US 2025-05-15 -> sees revised 2024-Q4 published 2025-05-01 (2.5)
+  assert.equal(rows[2]!["published_at"], "2025-05-01");
+  closeTo(rows[2]!["gdp_yoy"], 2.5, 1e-12, "US May sees revised May 1 release");
+  // Row 4 & 5: EU partition isolation
+  closeTo(rows[3]!["gdp_yoy"], 1.1, 1e-12, "EU March sees Feb 15 release");
+  closeTo(rows[4]!["gdp_yoy"], 1.3, 1e-12, "EU May sees May 1 release");
+
+  // Contrast: joining a vintageRoles()-annotated table on period_date instead of published_at MUST fail checkCausal()!
+  const leaky = marketPanel
+    .withRoles({ eventTime: "date" })
+    .asofJoin(taggedVintages, { on: "country", time: ["date", "period_date"], direction: "backward", tieBreak: "published_at" });
+  assert.equal(leaky.checkCausal().ok, false, "joining on period_date instead of knownAt=published_at must fail checkCausal()");
+});
+
+test("§4.1, L12 [fixture]: vintageRoles() and balanceSheetRoles() enforce snapshot, ratio, nonAdditive, and currencyColumn safety under createModel() / rollup()", () => {
+  // vintageRoles marks value column nonAdditive -> rollup refuses summing vintages
+  const vFrame = gdpVintages.withRoles(vintageRoles({ entityKeys: ["country"], value: "gdp_yoy" }));
+  assert.equal(codeOf(() => rollup(vFrame, { by: "country", columns: ["gdp_yoy"] })), "E-ROLE");
+
+  // balanceSheetRoles tags public_debt as snapshot, gdp/primary_balance as additive, pb_to_gdp as ratio, bond_yield as nonAdditive, ccy as currencyColumn
+  const bsFrame = sovereigns.withRoles(
+    balanceSheetRoles({
+      entityKeys: ["country"],
+      eventTime: "date",
+      stocks: ["public_debt"],
+      flows: ["gdp", "primary_balance"],
+      ratios: [{ column: "pb_to_gdp", numerator: "primary_balance", denominator: "gdp", scale: 100 }],
+      nonAdditive: ["bond_yield"],
+      currencyColumn: "ccy",
+    }),
+  );
+
+  // 1. Snapshot stock cannot be summed across quarters (E-ROLE)
+  assert.equal(
+    codeOf(() => bsFrame.groupBy("country").agg((r) => ({ bad_sum: r.public_debt.sum() })).sql()),
+    "E-ROLE",
+    "snapshot debt stock must reject sum()",
+  );
+  // 2. Snapshot cannot collapse across entities (grouping by region drops country entityKey -> E-ROLE)
+  assert.equal(codeOf(() => rollup(bsFrame, { by: ["region", "ccy"], columns: ["public_debt"] })), "E-ROLE");
+  // 3. Non-additive bond_yield cannot be rolled up automatically (E-ROLE)
+  assert.equal(codeOf(() => rollup(bsFrame, { by: ["country", "ccy"], columns: ["bond_yield"] })), "E-ROLE");
+  // 4. L12 currencyColumn protection: rolling up flows without grouping or pinning ccy fails with E-ROLE
+  assert.equal(codeOf(() => rollup(bsFrame, { by: ["region"], columns: ["gdp"] })), "E-ROLE");
+
+  // 5. Safe rollups via createModel:
+  const model = createModel({ [DB]: { sovereigns: bsFrame } });
+  // Closing debt stock per (country, ccy) uses last() across quarters:
+  const closingDebt = db.run(
+    model.db[DB].sovereigns.rollup({ by: ["country", "ccy"], columns: ["public_debt"] }).sortBy("country"),
+  );
+  assert.equal(closingDebt.length, 3);
+  closeTo(closingDebt[0]!["public_debt"], 1250.0, 1e-9, "CA closing debt");
+  closeTo(closingDebt[1]!["public_debt"], 2550.0, 1e-9, "DE closing debt");
+  closeTo(closingDebt[2]!["public_debt"], 34800.0, 1e-9, "US closing debt");
+
+  // Ratio pb_to_gdp recomputes sum(primary_balance) / sum(gdp) * 100 cleanly per currency!
+  // USD: primary_balance = -210 - 144 + 10 + 5 = -339; gdp = 7000 + 7200 + 500 + 500 = 15200 -> -339 / 15200 * 100 = -2.2302631578947367%
+  // EUR: primary_balance = 20 + 10 = 30; gdp = 2000 -> 1.5%
+  const fiscalByCcy = db.run(
+    model.db[DB].sovereigns.rollup({ by: ["ccy"], columns: ["gdp", "primary_balance", "pb_to_gdp"] }).sortBy("ccy"),
+  );
+  assert.equal(fiscalByCcy.length, 2);
+  closeTo(fiscalByCcy[0]!["gdp"], 2000.0, 1e-9, "EUR gdp");
+  closeTo(fiscalByCcy[0]!["primary_balance"], 30.0, 1e-9, "EUR primary_balance");
+  closeTo(fiscalByCcy[0]!["pb_to_gdp"], 1.5, 1e-9, "EUR pb_to_gdp weighted ratio");
+  closeTo(fiscalByCcy[1]!["gdp"], 15200.0, 1e-9, "USD gdp");
+  closeTo(fiscalByCcy[1]!["primary_balance"], -339.0, 1e-9, "USD primary_balance");
+  closeTo(fiscalByCcy[1]!["pb_to_gdp"], (-339 / 15200) * 100, 1e-9, "USD pb_to_gdp weighted ratio");
+
+  // Pinned currency in where allows rolling up without ccy in by
+  const usdOnly = db.run(rollup(bsFrame, { where: { ccy: "USD" }, columns: ["gdp", "pb_to_gdp"] }));
+  closeTo(usdOnly[0]!["gdp"], 15200.0, 1e-9, "USD pinned gdp");
+  closeTo(usdOnly[0]!["pb_to_gdp"], (-339 / 15200) * 100, 1e-9, "USD pinned pb_to_gdp");
+});
+
+test("§4.2, S1, S17 [fixture]: macroSurprise() computes consensus and trailing-mean surprises + z-scores and passes checkCausal()", () => {
+  // 1. Explicit expected column (CPI surprises: [0.1, 0.2, -0.1, 0.4, 0.0])
+  const cpiWithExp = macroReleases
+    .filter((r) => r.series_id.eq("CPI"))
+    .withRoles({ eventTime: "date", entityKeys: ["series_id"], uniqueOrder: true })
+    .pipe(macroSurprise({ actual: "actual", expected: "expected", by: "series_id", on: "date", rows: 3, minPeriods: 3, prefix: "cpi_" }))
+    .sortBy("date");
+
+  const cert1 = cpiWithExp.checkCausal();
+  assert.equal(cert1.ok, true, `macroSurprise (expected) must be causal: ${JSON.stringify(cert1.violations)}`);
+  assert.equal(cert1.opaque.length, 0);
+
+  const rows1 = db.run(cpiWithExp);
+  assert.equal(rows1.length, 5);
+  closeTo(rows1[0]!["cpi_surprise"], 0.1, 1e-9);
+  assert.equal(rows1[0]!["cpi_surprise_z"], null, "fewer than minPeriods=3");
+  assert.equal(rows1[1]!["cpi_surprise_z"], null, "fewer than minPeriods=3");
+  // Bar 2 (2025-03-01): window of surprises = [0.1, 0.2, -0.1], mean = 0.2/3, sample std = sqrt(((0.1-m)^2+(0.2-m)^2+(-0.1-m)^2)/2)
+  const w2 = [0.1, 0.2, -0.1];
+  const m2 = (w2[0]! + w2[1]! + w2[2]!) / 3;
+  const s2 = Math.sqrt(w2.reduce((a, v) => a + (v - m2) ** 2, 0) / 2);
+  closeTo(rows1[2]!["cpi_surprise"], -0.1, 1e-9);
+  closeTo(rows1[2]!["cpi_surprise_z"], (-0.1 - m2) / s2, 1e-9, "CPI bar 2 z-score");
+  // Bar 3 (2025-04-01): window = [0.2, -0.1, 0.4]
+  const w3 = [0.2, -0.1, 0.4];
+  const m3 = (w3[0]! + w3[1]! + w3[2]!) / 3;
+  const s3 = Math.sqrt(w3.reduce((a, v) => a + (v - m3) ** 2, 0) / 2);
+  closeTo(rows1[3]!["cpi_surprise"], 0.4, 1e-9);
+  closeTo(rows1[3]!["cpi_surprise_z"], (0.4 - m3) / s3, 1e-9, "CPI bar 3 z-score");
+
+  // 2. Omitted expected column -> causal trailing mean of strictly preceding `rows` bars (GDP: [10, 12, 14, 20], rows=2, minPeriods=2)
+  const gdpTrailing = macroReleases
+    .filter((r) => r.series_id.eq("GDP"))
+    .withRoles({ eventTime: "date", entityKeys: ["series_id"], uniqueOrder: true })
+    .pipe(macroSurprise({ actual: "actual", by: "series_id", orderBy: [asc("date")], rows: 2, minPeriods: 2 }))
+    .sortBy("date");
+
+  const cert2 = gdpTrailing.checkCausal();
+  assert.equal(cert2.ok, true, `macroSurprise (trailing mean) must be causal: ${JSON.stringify(cert2.violations)}`);
+  assert.equal(cert2.opaque.length, 0);
+
+  const rows2 = db.run(gdpTrailing);
+  assert.equal(rows2.length, 4);
+  // Bar 0 (10): no prior bar -> surprise NULL
+  assert.equal(rows2[0]!["surprise"], null);
+  assert.equal(rows2[0]!["surprise_z"], null);
+  // Bar 1 (12): trailing mean of [10] = 10 -> surprise = 2; only 1 surprise -> z NULL
+  closeTo(rows2[1]!["surprise"], 2.0, 1e-9, "GDP bar 1 trailing surprise");
+  assert.equal(rows2[1]!["surprise_z"], null);
+  // Bar 2 (14): trailing mean of [10, 12] = 11 -> surprise = 3; window of surprises = [2, 3], mean = 2.5, sample std = sqrt(0.5), z = +1/sqrt(2)
+  closeTo(rows2[2]!["surprise"], 3.0, 1e-9, "GDP bar 2 trailing surprise");
+  closeTo(rows2[2]!["surprise_z"], (3 - 2.5) / Math.SQRT1_2, 1e-9, "GDP bar 2 z-score");
+  // Bar 3 (20): trailing mean of [12, 14] = 13 -> surprise = 7; window of surprises = [3, 7], mean = 5, sample std = sqrt(8), z = +1/sqrt(2)
+  closeTo(rows2[3]!["surprise"], 7.0, 1e-9, "GDP bar 3 trailing surprise");
+  closeTo(rows2[3]!["surprise_z"], (7 - 5) / Math.sqrt(8), 1e-9, "GDP bar 3 z-score");
+});
+
+test("§4.2 [fixture]: macroQuadrant() and regimeAttribution() classify all 4 regimes with NULL handling and exact performance attribution", () => {
+  const quads = db.run(
+    quadSignals
+      .assign((r) => ({
+        q_default: macroQuadrant({ growth: r.growth, inflation: r.inflation }),
+        q_shifted: macroQuadrant({ growth: r.growth, inflation: r.inflation, growthThreshold: 0.25, inflationThreshold: 0.25 }),
+      }))
+      .sortBy("id"),
+  );
+  assert.equal(quads[0]!["q_default"], "reflation");
+  assert.equal(quads[1]!["q_default"], "goldilocks");
+  assert.equal(quads[2]!["q_default"], "stagflation");
+  assert.equal(quads[3]!["q_default"], "deflation");
+  assert.equal(quads[4]!["q_default"], "reflation", "exact threshold 0,0 maps to reflation");
+  assert.equal(quads[5]!["q_default"], null, "NULL growth maps to NULL");
+  assert.equal(quads[6]!["q_default"], null, "NULL inflation maps to NULL");
+  assert.equal(quads[4]!["q_shifted"], "deflation", "0 < 0.25 for both thresholds -> deflation");
+
+  const attr = db.run(
+    regimeReturns
+      .pipe(regimeAttribution({ regime: "regime", returns: "ret", by: "asset", annualize: 12, riskFree: 0.005 }))
+      .sortBy("regime"),
+  );
+  // NULL regime row and NULL return row dropped by default -> 3 regimes: deflation (1 obs), goldilocks (4 obs), stagflation (3 obs)
+  assert.equal(attr.length, 3);
+  const byRegime = Object.fromEntries(attr.map((row) => [row["regime"]!, row]));
+
+  // goldilocks: [0.02, 0.04, -0.01, 0.03] -> mean = 0.02, sample std = sqrt((0 + 0.0004 + 0.0009 + 0.0001)/3) = sqrt(0.0014/3), hit_rate = 0.75
+  const gMean = 0.02;
+  const gStd = Math.sqrt(0.0014 / 3);
+  assert.equal(byRegime["goldilocks"]!["obs"], "4");
+  closeTo(byRegime["goldilocks"]!["ann_return"], gMean * 12, 1e-9, "goldilocks ann_return");
+  closeTo(byRegime["goldilocks"]!["ann_vol"], gStd * Math.sqrt(12), 1e-9, "goldilocks ann_vol");
+  closeTo(byRegime["goldilocks"]!["sharpe"], ((gMean - 0.005) / gStd) * Math.sqrt(12), 1e-9, "goldilocks sharpe");
+  closeTo(byRegime["goldilocks"]!["hit_rate"], 0.75, 1e-9, "goldilocks hit_rate");
+
+  // stagflation: [-0.03, -0.01, 0.01] -> mean = -0.01, sample std = 0.02, hit_rate = 1/3
+  assert.equal(byRegime["stagflation"]!["obs"], "3");
+  closeTo(byRegime["stagflation"]!["ann_return"], -0.12, 1e-9, "stagflation ann_return");
+  closeTo(byRegime["stagflation"]!["ann_vol"], 0.02 * Math.sqrt(12), 1e-9, "stagflation ann_vol");
+  closeTo(byRegime["stagflation"]!["sharpe"], ((-0.01 - 0.005) / 0.02) * Math.sqrt(12), 1e-9, "stagflation sharpe");
+  closeTo(byRegime["stagflation"]!["hit_rate"], 1 / 3, 1e-9, "stagflation hit_rate");
+
+  // deflation: 1 obs -> sample std is NULL -> sharpe is NULL (no Inf/NaN), hit_rate = 1.0
+  assert.equal(byRegime["deflation"]!["obs"], "1");
+  closeTo(byRegime["deflation"]!["ann_return"], 0.6, 1e-9, "deflation ann_return");
+  assert.equal(byRegime["deflation"]!["sharpe"], null, "1-obs regime must return NULL sharpe");
+  closeTo(byRegime["deflation"]!["hit_rate"], 1.0, 1e-9, "deflation hit_rate");
+});
+
+test("§4.3 [fixture]: debtDynamics(), debtServiceRatio(), maturityWall(), and creditFundamentals() match closed-form math and NULL guards", () => {
+  // 1. debtDynamics & debtServiceRatio
+  const debtRes = db.run(
+    debtCases
+      .assign((r) => {
+        const dd = debtDynamics({ debtToGdp: r.d, nominalRate: r.r, nominalGrowth: r.g, primaryBalance: r.pb });
+        const ddNoPb = debtDynamics({ debtToGdp: r.d, nominalRate: r.r, nominalGrowth: r.g });
+        return {
+          gr_spread: dd.growthRateSpread,
+          snowball: dd.snowball,
+          pb_star: dd.stabilizingPrimaryBalance,
+          delta_d: dd.projectedDebtChange,
+          delta_d_nopb: ddNoPb.projectedDebtChange,
+          dsr: debtServiceRatio({ debtToIncome: r.d, rate: r.r, maturityPeriods: r.s }),
+        };
+      })
+      .sortBy("id"),
+  );
+
+  // Row 1: d=1.0, r=0.05, g=0.03, pb=0.01, s=40
+  const sb1 = ((0.05 - 0.03) / 1.03) * 1.0;
+  closeTo(debtRes[0]!["gr_spread"], -0.02, 1e-12);
+  closeTo(debtRes[0]!["snowball"], sb1, 1e-12);
+  closeTo(debtRes[0]!["pb_star"], sb1, 1e-12);
+  closeTo(debtRes[0]!["delta_d"], sb1 - 0.01, 1e-12);
+  closeTo(debtRes[0]!["delta_d_nopb"], sb1, 1e-12);
+  closeTo(debtRes[0]!["dsr"], (0.05 / (1 - 1.05 ** -40)) * 1.0, 1e-12, "DSR positive rate");
+
+  // Row 2: d=1.2, r=0.02, g=0.05, pb=-0.02, s=20 (favorable g > r)
+  const sb2 = ((0.02 - 0.05) / 1.05) * 1.2;
+  closeTo(debtRes[1]!["gr_spread"], 0.03, 1e-12);
+  closeTo(debtRes[1]!["snowball"], sb2, 1e-12);
+  closeTo(debtRes[1]!["delta_d"], sb2 - -0.02, 1e-12);
+  closeTo(debtRes[1]!["dsr"], (0.02 / (1 - 1.02 ** -20)) * 1.2, 1e-12);
+
+  // Row 3: r=0.0 -> exact zero-rate limit dti / s = 2.0 / 40 = 0.05
+  closeTo(debtRes[2]!["dsr"], 0.05, 1e-12, "DSR zero-rate limit");
+  // Row 4: r=1e-12 -> smooth near-zero limit = 0.05
+  closeTo(debtRes[3]!["dsr"], 0.05, 1e-9, "DSR near-zero continuity");
+  // Row 5: g=-1.0 (1+g=0) -> snowball/delta_d NULL; s=0 -> DSR NULL
+  assert.equal(debtRes[4]!["snowball"], null);
+  assert.equal(debtRes[4]!["delta_d"], null);
+  assert.equal(debtRes[4]!["dsr"], null);
+  // Row 6: dti = -0.5 < 0 -> DSR NULL
+  assert.equal(debtRes[5]!["dsr"], null);
+
+  // 2. maturityWall with `by` + constant refiRate AND without `by` + column refiRate
+  const wallByIssuer = db.run(
+    debtSchedule
+      .pipe(maturityWall({ bucket: "maturity_year", principal: "principal", coupon: "coupon", by: ["issuer", "currency"], refiRate: 0.06 }))
+      .sortBy("issuer", "maturity_year"),
+  );
+  assert.equal(wallByIssuer.length, 4);
+  // ACME 2026: principal = 400 (share 0.4), wac = (100*0.03 + 300*0.05)/400 = 0.045, shock = 400*(0.06-0.045) = 6.0
+  assert.equal(wallByIssuer[0]!["issuer"], "ACME");
+  assert.equal(wallByIssuer[0]!["maturity_year"], "2026");
+  closeTo(wallByIssuer[0]!["maturing_principal"], 400.0, 1e-9);
+  closeTo(wallByIssuer[0]!["share_of_total"], 0.4, 1e-9);
+  closeTo(wallByIssuer[0]!["weighted_avg_coupon"], 0.045, 1e-9);
+  closeTo(wallByIssuer[0]!["rate_reset_shock"], 6.0, 1e-9);
+  // ACME 2027: principal = 600 (share 0.6), wac = 0.04, shock = 600*(0.06-0.04) = 12.0
+  closeTo(wallByIssuer[1]!["maturing_principal"], 600.0, 1e-9);
+  closeTo(wallByIssuer[1]!["share_of_total"], 0.6, 1e-9);
+  closeTo(wallByIssuer[1]!["weighted_avg_coupon"], 0.04, 1e-9);
+  closeTo(wallByIssuer[1]!["rate_reset_shock"], 12.0, 1e-9);
+  // BETA 2026 & 2027: 200 each -> share 0.5 each
+  closeTo(wallByIssuer[2]!["share_of_total"], 0.5, 1e-9);
+  closeTo(wallByIssuer[3]!["share_of_total"], 0.5, 1e-9);
+
+  // Global maturity wall (no `by`) with column `refi_rate`
+  const wallGlobal = db.run(
+    debtSchedule
+      .pipe(maturityWall({ bucket: "maturity_year", principal: "principal", coupon: "coupon", refiRate: "refi_rate" }))
+      .sortBy("maturity_year"),
+  );
+  assert.equal(wallGlobal.length, 2);
+  // 2026 total = 600 / 1400, 2027 total = 800 / 1400
+  closeTo(wallGlobal[0]!["maturing_principal"], 600.0, 1e-9);
+  closeTo(wallGlobal[0]!["share_of_total"], 600 / 1400, 1e-9);
+  // 2026 wac = (3 + 15 + 4)/600 = 22/600; refi weighted = (24 + 8)/600 = 32/600 -> shock = 600*(32-22)/600 = 10.0
+  closeTo(wallGlobal[0]!["weighted_avg_coupon"], 22 / 600, 1e-9);
+  closeTo(wallGlobal[0]!["rate_reset_shock"], 10.0, 1e-9);
+  closeTo(wallGlobal[1]!["share_of_total"], 800 / 1400, 1e-9);
+
+  // 3. creditFundamentals
+  const cfRes = db.run(
+    creditRows
+      .assign((r) => ({
+        ...creditFundamentals({
+          ebitda: r.ebitda,
+          interestExpense: r.interest,
+          totalDebt: r.total_debt,
+          cash: r.cash,
+          fixedCharges: r.fixed_charges,
+          equity: r.equity,
+        }),
+        no_eq_dtc: creditFundamentals({
+          ebitda: r.ebitda,
+          interestExpense: r.interest,
+          totalDebt: r.total_debt,
+        }).debtToCapital,
+      }))
+      .sortBy("id"),
+  );
+  // Row 1: ebitda=200, int=25, debt=600, cash=100, fc=40, eq=400
+  closeTo(cfRes[0]!["interestCoverage"], 8.0, 1e-12);
+  closeTo(cfRes[0]!["grossLeverage"], 3.0, 1e-12);
+  closeTo(cfRes[0]!["netLeverage"], 2.5, 1e-12);
+  closeTo(cfRes[0]!["fixedChargeCoverage"], 5.0, 1e-12);
+  closeTo(cfRes[0]!["debtToCapital"], 0.6, 1e-12);
+  assert.equal(cfRes[0]!["no_eq_dtc"], null, "omitted equity yields NULL debtToCapital");
+  // Row 2: ebitda=0 -> gross/net leverage NULL, interestCoverage = 0
+  closeTo(cfRes[1]!["interestCoverage"], 0.0, 1e-12);
+  assert.equal(cfRes[1]!["grossLeverage"], null);
+  assert.equal(cfRes[1]!["netLeverage"], null);
+  // Row 3: interest=0, fixed=0, debt+equity=-50 <= 0 -> interestCoverage, fixedChargeCoverage, debtToCapital all NULL
+  assert.equal(cfRes[2]!["interestCoverage"], null);
+  assert.equal(cfRes[2]!["fixedChargeCoverage"], null);
+  assert.equal(cfRes[2]!["debtToCapital"], null);
+  closeTo(cfRes[2]!["grossLeverage"], 2.0, 1e-12);
+  closeTo(cfRes[2]!["netLeverage"], 1.5, 1e-12);
+});
+
+test("§4.4 [fixture]: fisherRealRate(), breakevenInflation(), forwardInflation(), fedFundsImpliedMove(), realExchangeRate(), and fxCarry() match exact formulas", () => {
+  const res = db.run(
+    ratesFx
+      .assign((r) => {
+        const ff = fedFundsImpliedMove({
+          futuresPrice: r.ff_px,
+          preMeetingRate: r.r_pre,
+          meetingDay: r.meet_day,
+          daysInMonth: r.days_mo,
+        });
+        const rfx = realExchangeRate({
+          nominalFx: r.nom_fx,
+          foreignPrice: r.p_for,
+          domesticPrice: r.p_dom,
+          pppBaseline: r.ppp_base,
+        });
+        const carry = fxCarry({
+          domesticRate: r.r_dom,
+          foreignRate: r.r_for,
+          spot: r.spot,
+          forward: r.fwd,
+          time: r.tenor,
+        });
+        return {
+          fisher_exact: fisherRealRate({ nominal: r.nominal, inflation: r.infl }),
+          fisher_lin: fisherRealRate({ nominal: r.nominal, inflation: r.infl, exact: false }),
+          bei_lin: breakevenInflation({ nominalYield: r.nominal, realYield: r.real_y }),
+          bei_exact: breakevenInflation({ nominalYield: r.nominal, realYield: r.real_y, exact: true }),
+          fwd_lin: forwardInflation({ nearRate: r.r5, nearTime: r.t1, farRate: r.r10, farTime: r.t2 }),
+          fwd_comp: forwardInflation({ nearRate: r.r5, nearTime: r.t1, farRate: r.r10, farTime: r.t2, compounding: "compound" }),
+          ff_avg: ff.impliedAvgRate,
+          ff_post: ff.postMeetingRate,
+          ff_bps: ff.expectedMoveBps,
+          ff_hike: ff.impliedHikeProb,
+          ff_cut: ff.impliedCutProb,
+          real_fx: rfx.realFx,
+          ppp_dev: rfx.pppDeviation!,
+          rate_carry: carry.rateDiffCarry,
+          fwd_carry: carry.forwardImpliedCarry!,
+        };
+      })
+      .sortBy("id"),
+  );
+
+  // Row 1: exact happy path + FedWatch 60% hike case
+  closeTo(res[0]!["fisher_exact"], 1.05 / 1.02 - 1, 1e-12);
+  closeTo(res[0]!["fisher_lin"], 0.03, 1e-12);
+  closeTo(res[0]!["bei_lin"], 0.025, 1e-12);
+  closeTo(res[0]!["bei_exact"], 1.05 / 1.025 - 1, 1e-12);
+  closeTo(res[0]!["fwd_lin"], 0.028, 1e-12, "5y5y linear forward inflation");
+  closeTo(res[0]!["fwd_comp"], (1.025 ** 10 / 1.022 ** 5) ** (1 / 5) - 1, 1e-12, "5y5y compound forward inflation");
+  closeTo(res[0]!["ff_avg"], 0.04575, 1e-12);
+  closeTo(res[0]!["ff_post"], 0.0465, 1e-12);
+  closeTo(res[0]!["ff_bps"], 15.0, 1e-9);
+  closeTo(res[0]!["ff_hike"], 0.6, 1e-9);
+  closeTo(res[0]!["ff_cut"], 0.0, 1e-9);
+  closeTo(res[0]!["real_fx"], 1.1 * (120 / 100), 1e-12);
+  closeTo(res[0]!["ppp_dev"], 1.32 / 1.2 - 1, 1e-12);
+  closeTo(res[0]!["rate_carry"], 0.02, 1e-12);
+  closeTo(res[0]!["fwd_carry"], (1.111 / 1.1 - 1) / 0.5, 1e-12);
+
+  // Row 2: infl = -1.0 -> fisher_exact NULL; t2 < t1 -> fwd NULL; FedWatch 80% cut case (95.60); p_dom = 0 -> real_fx NULL
+  assert.equal(res[1]!["fisher_exact"], null);
+  assert.equal(res[1]!["fwd_lin"], null);
+  assert.equal(res[1]!["fwd_comp"], null);
+  closeTo(res[1]!["ff_avg"], 0.044, 1e-12);
+  closeTo(res[1]!["ff_post"], 0.043, 1e-12);
+  closeTo(res[1]!["ff_bps"], -20.0, 1e-9);
+  closeTo(res[1]!["ff_hike"], 0.0, 1e-9);
+  closeTo(res[1]!["ff_cut"], 0.8, 1e-9);
+  assert.equal(res[1]!["real_fx"], null);
+  assert.equal(res[1]!["ppp_dev"], null);
+
+  // Row 3: FedWatch hold case (95.50 -> 0 bps, 0% hike, 0% cut)
+  closeTo(res[2]!["ff_post"], 0.045, 1e-12);
+  closeTo(res[2]!["ff_bps"], 0.0, 1e-9);
+  closeTo(res[2]!["ff_hike"], 0.0, 1e-9);
+  closeTo(res[2]!["ff_cut"], 0.0, 1e-9);
+
+  // Row 4: meetingDay == daysInMonth -> FedWatch NULL; ppp_base = 0 -> ppp_dev NULL; spot = 0 -> fwd_carry NULL
+  assert.equal(res[3]!["ff_avg"], null);
+  assert.equal(res[3]!["ff_post"], null);
+  assert.equal(res[3]!["ff_bps"], null);
+  assert.equal(res[3]!["ff_hike"], null);
+  assert.equal(res[3]!["ff_cut"], null);
+  assert.equal(res[3]!["ppp_dev"], null);
+  assert.equal(res[3]!["fwd_carry"], null);
+
+  // Row 5: large implied hike (+80 bps -> clamped at 1.0, cut 0.0); tenor = 0 -> fwd_carry NULL
+  closeTo(res[4]!["ff_bps"], 80.0, 1e-9);
+  closeTo(res[4]!["ff_hike"], 1.0, 1e-9, "hike probability clamped to 1");
+  closeTo(res[4]!["ff_cut"], 0.0, 1e-9);
+  assert.equal(res[4]!["fwd_carry"], null);
+});
+
+test("L1, L10, L11 [fixture]: packs/macro expands strictly to pure core IR with zero opaque calls and round-trips through canonicalize + loadPlan(safe)", async () => {
+  // L1: Frame is not thenable; namespace is frozen and mirrors every named export
+  assert.equal(Object.isFrozen(macro), true);
+  assert.equal(macro.vintageAsOf, vintageAsOf);
+  assert.equal(macro.vintageRoles, vintageRoles);
+  assert.equal(macro.balanceSheetRoles, balanceSheetRoles);
+  assert.equal(macro.macroSurprise, macroSurprise);
+  assert.equal(macro.macroQuadrant, macroQuadrant);
+  assert.equal(macro.regimeAttribution, regimeAttribution);
+  assert.equal(macro.debtDynamics, debtDynamics);
+  assert.equal(macro.debtServiceRatio, debtServiceRatio);
+  assert.equal(macro.maturityWall, maturityWall);
+  assert.equal(macro.creditFundamentals, creditFundamentals);
+  assert.equal(macro.fisherRealRate, fisherRealRate);
+  assert.equal(macro.breakevenInflation, breakevenInflation);
+  assert.equal(macro.forwardInflation, forwardInflation);
+  assert.equal(macro.fedFundsImpliedMove, fedFundsImpliedMove);
+  assert.equal(macro.realExchangeRate, realExchangeRate);
+  assert.equal(macro.fxCarry, fxCarry);
+
+  const plans = [
+    vintageAsOf(marketPanel, gdpVintages, { by: "country" }),
+    macroReleases
+      .expect(law.unique("series_id", "date"), { assume: true })
+      .pipe(macroSurprise({ actual: "actual", by: "series_id", on: "date", rows: 3 }))
+      .assign((r) => ({
+        q: macroQuadrant({ growth: r["actual"]!, inflation: r["expected"]! }),
+      })),
+    regimeReturns.pipe(regimeAttribution({ regime: "regime", returns: "ret", by: "asset" })),
+    debtSchedule.pipe(maturityWall({ bucket: "maturity_year", principal: "principal", coupon: "coupon", by: "issuer", refiRate: 0.06 })),
+    debtCases.assign((r) => ({
+      ...debtDynamics({ debtToGdp: r.d, nominalRate: r.r, nominalGrowth: r.g, primaryBalance: r.pb }),
+      dsr: debtServiceRatio({ debtToIncome: r.d, rate: r.r, maturityPeriods: r.s }),
+    })),
+    creditRows.assign((r) => ({ ...creditFundamentals({ ebitda: r.ebitda, interestExpense: r.interest, totalDebt: r.total_debt, equity: r.equity }) })),
+    ratesFx.assign((r) => ({
+      fr: fisherRealRate({ nominal: r.nominal, inflation: r.infl }),
+      bei: breakevenInflation({ nominalYield: r.nominal, realYield: r.real_y, exact: true }),
+      fwd: forwardInflation({ nearRate: r.r5, nearTime: r.t1, farRate: r.r10, farTime: r.t2, compounding: "compound" }),
+      ...fedFundsImpliedMove({ futuresPrice: r.ff_px, preMeetingRate: r.r_pre, meetingDay: r.meet_day, daysInMonth: r.days_mo }),
+      ...realExchangeRate({ nominalFx: r.nom_fx, foreignPrice: r.p_for, domesticPrice: r.p_dom }),
+      ...fxCarry({ domesticRate: r.r_dom, foreignRate: r.r_for }),
+    })),
+  ];
+
+  assert.equal(await plans[0], plans[0], "L1: Frame resolves to itself without executing");
+
+  for (const frame of plans) {
+    const ir = frame.toIR();
+    const json = canonicalize(ir);
+    // Zero `allowFunctions` required in safe mode -> proves 100% pure core IR with zero fn.* escape hatches!
+    const reloaded = loadPlan(json, { mode: "safe" });
+    assert.equal(planHash(reloaded), planHash(ir), "canonicalize + loadPlan(safe) preserves planHash");
+  }
+});

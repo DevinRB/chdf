@@ -943,6 +943,255 @@ export declare const otel: OtelNamespace;
 `,
   );
 
+  // 7b. `chdf/packs/macro`
+  writeFileSync(
+    resolve(DIST, "packs/macro.d.ts"),
+    `import type {
+  AnyFrame,
+  DynamicSchema,
+  Expr,
+  FixedDurationInput,
+  Frame,
+  FrameFn,
+  NumericKey,
+  OrderSpec,
+  Schema,
+  ScopedRoles,
+  TAny,
+  TDecimal,
+  TFloat,
+  TInt,
+  TStr,
+  TemporalKey,
+} from "../contracts.js";
+
+export type MacroNumExpr = Expr<TFloat, boolean> | Expr<TInt, boolean> | Expr<TDecimal, boolean> | Expr<TAny, boolean>;
+export type MacroNumInput = MacroNumExpr | number;
+export type MacroFloatExpr = Expr<TFloat, boolean>;
+
+export interface VintageAsOfOptions {
+  readonly asOf?: string;
+  readonly publishedAt?: string;
+  readonly periodDate?: string | null;
+  readonly by?: string | readonly string[];
+  readonly tolerance?: FixedDurationInput;
+  readonly allowExact?: boolean;
+  readonly how?: "left" | "inner";
+  readonly tieBreak?: "unique" | string | readonly string[];
+  readonly suffix?: string;
+}
+
+export interface VintageRolesOptions {
+  readonly publishedAt?: string;
+  readonly entityKeys?: string | readonly string[];
+  readonly uniqueOrder?: boolean;
+  readonly value?: string;
+  readonly unit?: string;
+}
+
+export interface BalanceSheetRatioDef {
+  readonly column: string;
+  readonly numerator: string;
+  readonly denominator: string;
+  readonly scale?: number;
+}
+
+export interface BalanceSheetRolesOptions {
+  readonly eventTime?: string;
+  readonly entityKeys?: string | readonly string[];
+  readonly uniqueOrder?: boolean;
+  readonly stocks?: readonly string[];
+  readonly flows?: readonly string[];
+  readonly ratios?: readonly BalanceSheetRatioDef[];
+  readonly nonAdditive?: readonly string[];
+  readonly currencyColumn?: string;
+  readonly currency?: string;
+  readonly unit?: string;
+}
+
+export interface MacroSurpriseOptions<
+  S extends Schema = DynamicSchema,
+  A extends NumericKey<S> = NumericKey<S>,
+  E extends NumericKey<S> = NumericKey<S>,
+> {
+  readonly actual: A;
+  readonly expected?: E;
+  readonly on?: TemporalKey<S>;
+  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  readonly orderBy?: OrderSpec;
+  readonly rows?: number;
+  readonly minPeriods?: number;
+  readonly ddof?: 0 | 1;
+  readonly prefix?: string;
+}
+
+export interface MacroQuadrantOptions {
+  readonly growth: MacroNumInput;
+  readonly inflation: MacroNumInput;
+  readonly growthThreshold?: MacroNumInput;
+  readonly inflationThreshold?: MacroNumInput;
+}
+
+export interface RegimeAttributionOptions<S extends Schema = DynamicSchema> {
+  readonly regime: keyof S & string;
+  readonly returns: NumericKey<S>;
+  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  readonly annualize?: number;
+  readonly riskFree?: number;
+  readonly ddof?: 0 | 1;
+  readonly dropNull?: boolean;
+}
+
+export interface DebtDynamicsOptions {
+  readonly debtToGdp: MacroNumInput;
+  readonly nominalRate: MacroNumInput;
+  readonly nominalGrowth: MacroNumInput;
+  readonly primaryBalance?: MacroNumInput;
+}
+
+export interface DebtDynamicsResult {
+  readonly growthRateSpread: MacroFloatExpr;
+  readonly snowball: MacroFloatExpr;
+  readonly stabilizingPrimaryBalance: MacroFloatExpr;
+  readonly projectedDebtChange: MacroFloatExpr;
+}
+
+export interface DebtServiceRatioOptions {
+  readonly debtToIncome: MacroNumInput;
+  readonly rate: MacroNumInput;
+  readonly maturityPeriods: MacroNumInput;
+}
+
+export interface MaturityWallOptions<S extends Schema = DynamicSchema> {
+  readonly bucket: keyof S & string;
+  readonly principal: NumericKey<S>;
+  readonly coupon: NumericKey<S>;
+  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  readonly refiRate?: number | (keyof S & string);
+}
+
+export interface CreditFundamentalsOptions {
+  readonly ebitda: MacroNumInput;
+  readonly interestExpense: MacroNumInput;
+  readonly totalDebt: MacroNumInput;
+  readonly cash?: MacroNumInput;
+  readonly fixedCharges?: MacroNumInput;
+  readonly equity?: MacroNumInput;
+}
+
+export interface CreditFundamentalsResult {
+  readonly interestCoverage: MacroFloatExpr;
+  readonly grossLeverage: MacroFloatExpr;
+  readonly netLeverage: MacroFloatExpr;
+  readonly fixedChargeCoverage: MacroFloatExpr;
+  readonly debtToCapital: MacroFloatExpr;
+}
+
+export interface FisherRealRateOptions {
+  readonly nominal: MacroNumInput;
+  readonly inflation: MacroNumInput;
+  readonly exact?: boolean;
+}
+
+export interface BreakevenInflationOptions {
+  readonly nominalYield: MacroNumInput;
+  readonly realYield: MacroNumInput;
+  readonly exact?: boolean;
+}
+
+export interface ForwardInflationOptions {
+  readonly nearRate: MacroNumInput;
+  readonly nearTime: MacroNumInput;
+  readonly farRate: MacroNumInput;
+  readonly farTime: MacroNumInput;
+  readonly compounding?: "linear" | "compound";
+}
+
+export interface FedFundsImpliedMoveOptions {
+  readonly futuresPrice: MacroNumInput;
+  readonly preMeetingRate: MacroNumInput;
+  readonly meetingDay: MacroNumInput;
+  readonly daysInMonth: MacroNumInput;
+  readonly step?: MacroNumInput;
+}
+
+export interface FedFundsImpliedMoveResult {
+  readonly impliedAvgRate: MacroFloatExpr;
+  readonly postMeetingRate: MacroFloatExpr;
+  readonly expectedMoveBps: MacroFloatExpr;
+  readonly impliedHikeProb: MacroFloatExpr;
+  readonly impliedCutProb: MacroFloatExpr;
+}
+
+export interface RealExchangeRateOptions {
+  readonly nominalFx: MacroNumInput;
+  readonly foreignPrice: MacroNumInput;
+  readonly domesticPrice: MacroNumInput;
+  readonly pppBaseline?: MacroNumInput;
+}
+
+export interface RealExchangeRateResult {
+  readonly realFx: MacroFloatExpr;
+  readonly pppDeviation?: MacroFloatExpr;
+}
+
+export interface FxCarryOptions {
+  readonly domesticRate: MacroNumInput;
+  readonly foreignRate: MacroNumInput;
+  readonly spot?: MacroNumInput;
+  readonly forward?: MacroNumInput;
+  readonly time?: MacroNumInput;
+}
+
+export interface FxCarryResult {
+  readonly rateDiffCarry: MacroFloatExpr;
+  readonly forwardImpliedCarry?: MacroFloatExpr;
+}
+
+export declare function vintageAsOf(base: AnyFrame, macroSeries: AnyFrame, opts?: VintageAsOfOptions): Frame<DynamicSchema>;
+export declare function vintageRoles(opts?: VintageRolesOptions): ScopedRoles<never>;
+export declare function balanceSheetRoles(opts: BalanceSheetRolesOptions): ScopedRoles<never>;
+export declare function macroSurprise<
+  S extends Schema = DynamicSchema,
+  A extends NumericKey<S> = NumericKey<S>,
+  E extends NumericKey<S> = NumericKey<S>,
+>(opts: MacroSurpriseOptions<S, A, E>): FrameFn<S, DynamicSchema>;
+export declare function macroQuadrant(opts: MacroQuadrantOptions): Expr<TStr, true>;
+export declare function regimeAttribution<S extends Schema = DynamicSchema>(opts: RegimeAttributionOptions<S>): FrameFn<S, DynamicSchema>;
+export declare function debtDynamics(opts: DebtDynamicsOptions): DebtDynamicsResult;
+export declare function debtServiceRatio(opts: DebtServiceRatioOptions): MacroFloatExpr;
+export declare function maturityWall<S extends Schema = DynamicSchema>(opts: MaturityWallOptions<S>): FrameFn<S, DynamicSchema>;
+export declare function creditFundamentals(opts: CreditFundamentalsOptions): CreditFundamentalsResult;
+export declare function fisherRealRate(opts: FisherRealRateOptions): MacroFloatExpr;
+export declare function breakevenInflation(opts: BreakevenInflationOptions): MacroFloatExpr;
+export declare function forwardInflation(opts: ForwardInflationOptions): MacroFloatExpr;
+export declare function fedFundsImpliedMove(opts: FedFundsImpliedMoveOptions): FedFundsImpliedMoveResult;
+export declare function realExchangeRate(opts: RealExchangeRateOptions): RealExchangeRateResult;
+export declare function fxCarry(opts: FxCarryOptions): FxCarryResult;
+
+export interface MacroNamespace {
+  readonly vintageAsOf: typeof vintageAsOf;
+  readonly vintageRoles: typeof vintageRoles;
+  readonly balanceSheetRoles: typeof balanceSheetRoles;
+  readonly macroSurprise: typeof macroSurprise;
+  readonly macroQuadrant: typeof macroQuadrant;
+  readonly regimeAttribution: typeof regimeAttribution;
+  readonly debtDynamics: typeof debtDynamics;
+  readonly debtServiceRatio: typeof debtServiceRatio;
+  readonly maturityWall: typeof maturityWall;
+  readonly creditFundamentals: typeof creditFundamentals;
+  readonly fisherRealRate: typeof fisherRealRate;
+  readonly breakevenInflation: typeof breakevenInflation;
+  readonly forwardInflation: typeof forwardInflation;
+  readonly fedFundsImpliedMove: typeof fedFundsImpliedMove;
+  readonly realExchangeRate: typeof realExchangeRate;
+  readonly fxCarry: typeof fxCarry;
+}
+
+export declare const macro: MacroNamespace;
+`,
+  );
+
   // 8. `chdf/ts-plugin`
   writeFileSync(
     resolve(DIST, "ts-plugin.d.ts"),
@@ -1294,6 +1543,7 @@ export async function buildDist(): Promise<{
       seal: resolve(ROOT, "src/seal.ts"),
       "packs/qf": resolve(ROOT, "src/packs/qf.ts"),
       "packs/otel": resolve(ROOT, "src/packs/otel.ts"),
+      "packs/macro": resolve(ROOT, "src/packs/macro.ts"),
       chdb: resolve(ROOT, "src/chdb.ts"),
       sources: resolve(ROOT, "src/sources.ts"),
       io: resolve(ROOT, "src/io.ts"),

@@ -80,7 +80,7 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
     assert.equal(pkgJson.version, PKG_VERSION);
     assert.equal(Object.keys(pkgJson.dependencies ?? {}).length, 0, "zero runtime dependencies");
     assert.deepEqual(pkgJson.sideEffects, ["./dist/arrow.js", "./src/arrow.ts"]);
-    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./chdb", "./guide", "./io", "./packs/otel", "./packs/qf", "./seal", "./sealed", "./sources", "./ts-plugin"]);
+    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./chdb", "./guide", "./io", "./packs/macro", "./packs/otel", "./packs/qf", "./seal", "./sealed", "./sources", "./ts-plugin"]);
 
     // 3a. Consumer ESM check importing ONLY "@chdf/chdf" (zero separate "@chdf/chdf/arrow" import): verifies toArrow() works via auto-registered arrowCodec.
     writeFileSync(join(consumer, "package.json"), JSON.stringify({ name: "consumer", type: "module" }));
@@ -197,6 +197,25 @@ import {
   informationRatio,
 } from "@chdf/chdf/packs/qf";
 import { otel, redMetrics, traceRoles, apdex } from "@chdf/chdf/packs/otel";
+import {
+  macro,
+  vintageAsOf,
+  vintageRoles,
+  balanceSheetRoles,
+  macroSurprise,
+  macroQuadrant,
+  regimeAttribution,
+  debtDynamics,
+  debtServiceRatio,
+  maturityWall,
+  creditFundamentals,
+  fisherRealRate,
+  breakevenInflation,
+  forwardInflation,
+  fedFundsImpliedMove,
+  realExchangeRate,
+  fxCarry,
+} from "@chdf/chdf/packs/macro";
 
 const trades = tableRef("market", "trades", {
   sym: t.String,
@@ -273,6 +292,52 @@ const spans = tableRef("otel", "otel_traces", {
 assert.ok(spans.withRoles(traceRoles()).pipe(redMetrics({ every: "1m" })).sql().sql.includes("p95_ms"));
 assert.ok(spans.groupBy("ServiceName").agg((r) => ({ a: apdex({ duration: r.Duration, status: r.StatusCode, targetMs: 100 }) })).sql().sql.includes("SELECT "));
 assert.equal(otel.redMetrics, redMetrics);
+
+// @chdf/chdf/packs/macro smoke check
+const mkt = tableRef("macro", "mkt", {
+  country: t.String,
+  date: t.Date,
+  ret: t.Float64,
+  growth: t.Float64,
+  inflation: t.Float64,
+});
+const vint = tableRef("macro", "vint", {
+  country: t.String,
+  period_date: t.Date,
+  published_at: t.Date,
+  val: t.Float64,
+}).withRoles(vintageRoles({ entityKeys: ["country"], value: "val" }));
+const macroAligned = vintageAsOf(mkt, vint, { by: "country" });
+assert.equal(macroAligned.checkCausal().ok, true);
+assert.ok(
+  mkt
+    .expect(law.unique("country", "date"), { assume: true })
+    .pipe(macroSurprise({ actual: "growth", by: "country", on: "date", rows: 3 }))
+    .assign((r) => ({
+      q: macroQuadrant({ growth: r.growth, inflation: r.inflation }),
+      sb: debtDynamics({ debtToGdp: 1.1, nominalRate: 0.04, nominalGrowth: 0.05 }).snowball,
+      dsr: debtServiceRatio({ debtToIncome: 1.5, rate: 0.03, maturityPeriods: 20 }),
+      ic: creditFundamentals({ ebitda: 100, interestExpense: 10, totalDebt: 300 }).interestCoverage,
+      fr: fisherRealRate({ nominal: 0.05, inflation: 0.02 }),
+      bei: breakevenInflation({ nominalYield: 0.05, realYield: 0.025 }),
+      fwd: forwardInflation({ nearRate: 0.022, nearTime: 5, farRate: 0.025, farTime: 10 }),
+      ff: fedFundsImpliedMove({ futuresPrice: 95.5, preMeetingRate: 0.045, meetingDay: 15, daysInMonth: 30 }).expectedMoveBps,
+      rfx: realExchangeRate({ nominalFx: 1.1, foreignPrice: 120, domesticPrice: 100 }).realFx,
+      fxc: fxCarry({ domesticRate: 0.05, foreignRate: 0.03 }).rateDiffCarry,
+    }))
+    .pipe(regimeAttribution({ regime: "q", returns: "ret", by: "country" }))
+    .sql()
+    .sql.includes("SELECT "),
+);
+const sched = tableRef("macro", "sched", {
+  issuer: t.String,
+  yr: t.UInt16,
+  principal: t.Float64,
+  coupon: t.Float64,
+});
+assert.ok(sched.pipe(maturityWall({ bucket: "yr", principal: "principal", coupon: "coupon", by: "issuer", refiRate: 0.06 })).sql().sql.includes("rate_reset_shock"));
+assert.ok(balanceSheetRoles({ entityKeys: ["country"], stocks: ["debt"], flows: ["gdp"] }).measures?.length === 2);
+assert.equal(macro.vintageAsOf, vintageAsOf);
 
 // chdf/arrow standalone framing exports
 const emptyWalk = walkArrowStream(new Uint8Array(0));
@@ -523,6 +588,31 @@ import {
   logSummary,
   correlateLogs,
 } from "@chdf/chdf/packs/otel";
+import {
+  macro,
+  vintageAsOf,
+  vintageRoles,
+  balanceSheetRoles,
+  macroSurprise,
+  macroQuadrant,
+  regimeAttribution,
+  debtDynamics,
+  debtServiceRatio,
+  maturityWall,
+  creditFundamentals,
+  fisherRealRate,
+  breakevenInflation,
+  forwardInflation,
+  fedFundsImpliedMove,
+  realExchangeRate,
+  fxCarry,
+  type MacroFloatExpr,
+  type DebtDynamicsResult,
+  type CreditFundamentalsResult,
+  type FedFundsImpliedMoveResult,
+  type RealExchangeRateResult,
+  type FxCarryResult,
+} from "@chdf/chdf/packs/macro";
 
 const trades = tableRef("market", "trades", {
   sym: t.String,
@@ -656,7 +746,56 @@ const otelCheck = [
   otelLogs.withRoles(logRoles()).pipe(logSummary({ every: "5m" })),
   correlateLogs(spans, otelLogs, { bySpan: true }),
 ];
-void [ChdfError, compiled, bars, g, m, arrowCodec, useLocal, end, at, framingErr, createArrowBatchDecoder, qf, qfCheck, qfPiped, otel, otelCheck];
+const macroMkt = tableRef("macro", "mkt", {
+  country: t.String,
+  date: t.Date,
+  ret: t.Float64,
+  growth: t.Float64,
+  inflation: t.Float64,
+  debt: t.Float64,
+  gdp: t.Float64,
+});
+const macroVint = tableRef("macro", "vint", {
+  country: t.String,
+  period_date: t.Date,
+  published_at: t.Date,
+  val: t.Float64,
+});
+const macroSched = tableRef("macro", "sched", {
+  issuer: t.String,
+  yr: t.UInt16,
+  principal: t.Float64,
+  coupon: t.Float64,
+});
+const macroCheck = [
+  vintageAsOf(macroMkt, macroVint.withRoles(vintageRoles({ entityKeys: ["country"], value: "val" })), { by: "country" }),
+  macroMkt.withRoles(balanceSheetRoles({ entityKeys: ["country"], stocks: ["debt"], flows: ["gdp"] })),
+  macroMkt
+    .pipe(macroSurprise({ actual: "growth", by: "country", on: "date", rows: 6 }))
+    .assign((r) => {
+      const dd: DebtDynamicsResult = debtDynamics({ debtToGdp: r.debt, nominalRate: 0.04, nominalGrowth: 0.05 });
+      const dsr: MacroFloatExpr = debtServiceRatio({ debtToIncome: r.debt, rate: 0.03, maturityPeriods: 20 });
+      const cf: CreditFundamentalsResult = creditFundamentals({ ebitda: r.gdp, interestExpense: 10, totalDebt: r.debt, equity: 100 });
+      const ff: FedFundsImpliedMoveResult = fedFundsImpliedMove({ futuresPrice: 95.5, preMeetingRate: 0.045, meetingDay: 15, daysInMonth: 30 });
+      const rfx: RealExchangeRateResult = realExchangeRate({ nominalFx: 1.1, foreignPrice: 120, domesticPrice: 100, pppBaseline: 1.2 });
+      const carry: FxCarryResult = fxCarry({ domesticRate: 0.05, foreignRate: 0.03, spot: 1.1, forward: 1.12, time: 1 });
+      return {
+        q: macroQuadrant({ growth: r.growth, inflation: r.inflation }),
+        sb: dd.snowball,
+        dsr,
+        ic: cf.interestCoverage,
+        fr: fisherRealRate({ nominal: 0.05, inflation: 0.02 }),
+        bei: breakevenInflation({ nominalYield: 0.05, realYield: 0.025, exact: true }),
+        fwd: forwardInflation({ nearRate: 0.022, nearTime: 5, farRate: 0.025, farTime: 10, compounding: "compound" }),
+        ffBps: ff.expectedMoveBps,
+        realFx: rfx.realFx,
+        carryDiff: carry.rateDiffCarry,
+      };
+    })
+    .pipe(regimeAttribution({ regime: "q", returns: "ret", by: "country" })),
+  macroSched.pipe(maturityWall({ bucket: "yr", principal: "principal", coupon: "coupon", by: "issuer", refiRate: 0.06 })),
+];
+void [ChdfError, compiled, bars, g, m, arrowCodec, useLocal, end, at, framingErr, createArrowBatchDecoder, qf, qfCheck, qfPiped, otel, otelCheck, macro, macroCheck];
 `,
     );
     writeFileSync(
