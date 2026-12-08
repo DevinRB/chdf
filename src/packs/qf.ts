@@ -18,6 +18,7 @@
 import type {
   Agg,
   AnyFrame,
+  ColType,
   DynamicSchema,
   Expr,
   ExprNode,
@@ -28,13 +29,11 @@ import type {
   OrderSpec,
   RowOf,
   Schema,
-  TAny,
   TArray,
   TBool,
   TDecimal,
   TFloat,
   TInt,
-  TStr,
   TemporalKey,
   TypeSpecs,
   TypeText,
@@ -46,9 +45,21 @@ import { allowedCalls, fnName, ident } from "../classify.ts";
 import { fail } from "../errors.ts";
 import { Ex, ascSpec, isDeferred, literal, typeSpec, when as whenImpl } from "../expr.ts";
 import { loadExpr } from "../load.ts";
-import { takes } from "../takes.ts";
+import { given, takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { checkNumericExpr, isDecimalCol, requireCol, requireColOrConst } from "./_cols.ts";
+import type {
+  PackAsofSchema,
+  PackAssign,
+  PackFloatExpr,
+  PackFloatFields,
+  PackNumExpr,
+  PackNumInput,
+  PackSingleFloat,
+  PackSolverSchema,
+  PackStrExpr,
+  SchemaOfFrame,
+} from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const lit = literal as unknown as typeof C.lit;
@@ -76,9 +87,114 @@ const rowFloat = (node: ExprNode): QfFloatExpr => {
   return new Ex(loaded, "row", typeSpec(t.Float64, "qf.diff").rt) as unknown as QfFloatExpr;
 };
 
-export type QfNumExpr = Expr<TFloat, boolean> | Expr<TInt, boolean> | Expr<TDecimal, boolean> | Expr<TAny, boolean>;
-export type QfNumInput = QfNumExpr | number;
-export type QfFloatExpr = Expr<TFloat, boolean>;
+export type QfNumExpr = PackNumExpr;
+export type QfNumInput = PackNumInput;
+export type QfFloatExpr = PackFloatExpr;
+
+export type WithBsGreeksSchema<S extends Schema, Prefix extends string = ""> = PackFloatFields<
+  S,
+  Prefix,
+  "price" | "delta" | "gamma" | "vega" | "theta" | "rho" | "vanna" | "volga" | "charm" | "speed"
+>;
+
+export type SolveRootSchema<S extends Schema, As extends string = ""> =
+  string extends As
+    ? DynamicSchema
+    : As extends ""
+      ? PackAssign<
+          S,
+          {
+            readonly value: ColType<TFloat, true>;
+            readonly residual: ColType<TFloat, true>;
+            readonly converged: ColType<TBool, false>;
+          }
+        >
+      : PackSolverSchema<S, As>;
+
+export type ImpliedVolSchema<S extends Schema, As extends string = "iv"> = PackSolverSchema<S, As>;
+export type BondYtmSchema<S extends Schema, As extends string = "ytm"> = PackSolverSchema<S, As>;
+export type ZSpreadSchema<S extends Schema, As extends string = "z_spread"> = PackSolverSchema<S, As>;
+
+type ExecPriceDType<
+  L extends Schema,
+  R extends Schema,
+  P extends string,
+  B extends string,
+  A extends string,
+> = P extends keyof L
+  ? B extends keyof R
+    ? A extends keyof R
+      ? (L[P]["dtype"] | R[B]["dtype"] | R[A]["dtype"]) extends infer U
+        ? TFloat extends U
+          ? TFloat
+          : TDecimal extends U
+            ? TDecimal
+            : TFloat
+        : TFloat
+      : TFloat
+    : TFloat
+  : TFloat;
+
+export type ExecutionVsMidSchema<
+  L extends Schema,
+  R extends Schema,
+  On extends string = "sym",
+  RS extends string = "_right",
+  P extends string = "px",
+  B extends string = "bid",
+  A extends string = "ask",
+> = PackAsofSchema<L, R, On, "left", RS> extends infer Base extends Schema
+  ? PackAssign<
+      Base,
+      {
+        readonly mid: ColType<ExecPriceDType<L, R, P, B, A>, true>;
+        readonly spread: ColType<ExecPriceDType<L, R, P, B, A>, true>;
+        readonly slippage: ColType<ExecPriceDType<L, R, P, B, A>, true>;
+        readonly slippage_bps: ColType<TFloat, true>;
+      }
+    >
+  : DynamicSchema;
+
+export type DrawdownSchema<S extends Schema, K extends NumericKey<S>, Prefix extends string = ""> =
+  string extends Prefix
+    ? DynamicSchema
+    : PackAssign<
+        S,
+        {
+          readonly [P in `${Prefix}peak` | `${Prefix}drawdown` | `${Prefix}drawdown_pct`]: P extends `${Prefix}drawdown_pct`
+            ? ColType<TFloat, true>
+            : ColType<K extends keyof S ? (S[K]["dtype"] extends TDecimal ? TDecimal : TFloat) : TFloat, true>;
+        }
+      >;
+
+export type RealizedVolSchema<S extends Schema, As extends string = "realized_vol"> = PackSingleFloat<S, As>;
+
+export type VolRegimeSchema<S extends Schema, Prefix extends string = ""> = PackFloatFields<
+  S,
+  Prefix,
+  "rv_daily" | "rv_slow" | "trend_ratio" | "variance_ratio" | "vcr"
+>;
+
+export type ParkinsonVolSchema<S extends Schema, As extends string = "parkinson_vol"> = PackSingleFloat<S, As>;
+
+export type VolTargetWeightsSchema<
+  S extends Schema,
+  Prefix extends string = "",
+  TargetVol extends number | undefined = undefined,
+> = PackFloatFields<
+  S,
+  Prefix,
+  | "vol"
+  | "raw_weight"
+  | "weight"
+  | ([TargetVol] extends [number] ? "port_vol" | "leverage" | "scaled_weight" : never)
+>;
+
+export type RollingBetaSchema<S extends Schema, Prefix extends string = ""> = PackFloatFields<
+  S,
+  Prefix,
+  "beta" | "alpha" | "residual"
+>;
 
 export interface BsOptions {
   readonly spot: QfNumInput;
@@ -86,7 +202,7 @@ export interface BsOptions {
   readonly rate: QfNumInput;
   readonly vol: QfNumInput;
   readonly time: QfNumInput;
-  readonly kind?: "call" | "put" | Expr<TStr, boolean>;
+  readonly kind?: "call" | "put" | PackStrExpr;
   readonly dividend?: QfNumInput;
 }
 
@@ -107,7 +223,7 @@ export interface BsGreeks {
   readonly speed: QfFloatExpr;
 }
 
-export interface WithBsGreeksOptions {
+export interface WithBsGreeksOptions<Prefix extends string = string> {
   /** Column name or constant for underlying spot price. */
   readonly spot: string | number;
   /** Column name or constant for option strike price. */
@@ -123,12 +239,12 @@ export interface WithBsGreeksOptions {
   /** Optional column name or constant for continuous dividend yield (default `0`). */
   readonly dividend?: string | number;
   /** Optional output column prefix (default `""`), emitting `<prefix>price`, `<prefix>delta`, `<prefix>gamma`, `<prefix>vega`, `<prefix>theta`, `<prefix>rho`, `<prefix>vanna`, `<prefix>volga`, `<prefix>charm`, `<prefix>speed`. */
-  readonly prefix?: string;
+  readonly prefix?: Prefix;
 }
 
-export interface SolveRootOptions<S extends Schema = DynamicSchema> {
+export interface SolveRootOptions<S extends Schema = DynamicSchema, As extends string = string> {
   /** Output column base name (default `"value"`, producing `"value"`, `"residual"`, `"converged"`; when set to e.g. `"iv"`, produces `"iv"`, `"iv_residual"`, `"iv_converged"`). */
-  readonly as?: string;
+  readonly as?: As;
   /** Objective function `f(r, x)` whose root `f(r, x) = target` is solved per row. */
   readonly f: (r: RowOf<S>, x: QfFloatExpr) => QfNumInput;
   /** Optional analytical derivative `df/dx`. When omitted, `f(r, x)` is differentiated symbolically via `diff()`. */
@@ -149,7 +265,7 @@ export interface SolveRootOptions<S extends Schema = DynamicSchema> {
   readonly nullOnNonConverged?: boolean;
 }
 
-export interface ImpliedVolOptions {
+export interface ImpliedVolOptions<As extends string = string> {
   /** Column name or constant for observed option market price. */
   readonly price: string | number;
   /** Column name or constant for underlying spot price. */
@@ -165,7 +281,7 @@ export interface ImpliedVolOptions {
   /** Optional column name or constant for continuous dividend yield (default `0`). */
   readonly dividend?: string | number;
   /** Output column base name (default `"iv"`, emitting `"iv"`, `"iv_residual"`, `"iv_converged"`). */
-  readonly as?: string;
+  readonly as?: As;
   /** Initial volatility guess (default `0.25`). */
   readonly initial?: number;
   /** Lower clamp bound for volatility (default `1e-4`). */
@@ -180,22 +296,28 @@ export interface ImpliedVolOptions {
   readonly nullOnNonConverged?: boolean;
 }
 
-export interface ExecutionVsMidOptions {
-  readonly on?: string | readonly string[];
+export interface ExecutionVsMidOptions<
+  On extends string = string,
+  RS extends string = string,
+  P extends string = string,
+  B extends string = string,
+  A extends string = string,
+> {
+  readonly on?: On | readonly On[];
   readonly time?: string | readonly [string, string];
   readonly side?: string;
-  readonly price?: string;
-  readonly bid?: string;
-  readonly ask?: string;
+  readonly price?: P;
+  readonly bid?: B;
+  readonly ask?: A;
   readonly tolerance?: FixedDurationInput;
   readonly tieBreak?: "unique" | string | readonly string[];
-  readonly suffix?: string;
+  readonly suffix?: RS;
 }
 
 export interface DrawdownOptions<
   S extends Schema = DynamicSchema,
   K extends NumericKey<S> = NumericKey<S>,
-  Prefix extends string = "",
+  Prefix extends string = string,
 > {
   readonly value: K;
   readonly on?: TemporalKey<S>;
@@ -207,7 +329,7 @@ export interface DrawdownOptions<
 export interface RealizedVolOptions<
   S extends Schema = DynamicSchema,
   K extends NumericKey<S> = NumericKey<S>,
-  As extends string = "realized_vol",
+  As extends string = string,
 > {
   readonly price: K;
   readonly on?: TemporalKey<S>;
@@ -356,7 +478,11 @@ export interface OptionPnlDecompResult {
   readonly unexplainedPnl?: QfFloatExpr;
 }
 
-export interface VolRegimeOptions<S extends Schema = DynamicSchema, K extends NumericKey<S> = NumericKey<S>> {
+export interface VolRegimeOptions<
+  S extends Schema = DynamicSchema,
+  K extends NumericKey<S> = NumericKey<S>,
+  Prefix extends string = string,
+> {
   readonly price: K;
   readonly on?: TemporalKey<S>;
   readonly by?: (keyof S & string) | readonly (keyof S & string)[];
@@ -367,14 +493,14 @@ export interface VolRegimeOptions<S extends Schema = DynamicSchema, K extends Nu
   readonly step?: number;
   readonly minPeriods?: number;
   readonly annualize?: number;
-  readonly prefix?: string;
+  readonly prefix?: Prefix;
 }
 
 export interface ParkinsonVolOptions<
   S extends Schema = DynamicSchema,
   H extends NumericKey<S> = NumericKey<S>,
   L extends NumericKey<S> = NumericKey<S>,
-  As extends string = "parkinson_vol",
+  As extends string = string,
 > {
   readonly high: H;
   readonly low: L;
@@ -435,7 +561,7 @@ export interface BondMetrics {
   readonly convexity: QfFloatExpr;
 }
 
-export interface BondYtmOptions {
+export interface BondYtmOptions<As extends string = string> {
   /** Column name or constant for observed bond clean price. */
   readonly price: string | number;
   /** Column name or constant for annual coupon rate (decimal). */
@@ -447,7 +573,7 @@ export interface BondYtmOptions {
   /** Column name or constant for coupon frequency per year (default `2`). */
   readonly frequency?: string | number;
   /** Output column base name (default `"ytm"`, emitting `"ytm"`, `"ytm_residual"`, `"ytm_converged"`). */
-  readonly as?: string;
+  readonly as?: As;
   /** Optional fixed initial yield guess (when omitted, uses current-yield + pull-to-par approximation). */
   readonly initial?: number;
   /** Lower clamp bound for yield (default `-0.99`). */
@@ -536,11 +662,11 @@ export interface ZSpreadCashFlow {
   readonly zeroRate: string | number;
 }
 
-export interface ZSpreadCommonOptions {
+export interface ZSpreadCommonOptions<As extends string = string> {
   /** Column name or constant for observed bond market price. */
   readonly price: string | number;
   /** Output column base name (default `"z_spread"`, emitting `"z_spread"`, `"z_spread_residual"`, `"z_spread_converged"`). */
-  readonly as?: string;
+  readonly as?: As;
   /** Initial spread guess (default `0.01` for schedules, or YTM approximation minus `zeroRate` for bonds). */
   readonly initial?: number;
   /** Lower clamp bound for spread (default `-0.5`). */
@@ -555,7 +681,7 @@ export interface ZSpreadCommonOptions {
   readonly nullOnNonConverged?: boolean;
 }
 
-export interface ZSpreadBondOptions extends ZSpreadCommonOptions {
+export interface ZSpreadBondOptions<As extends string = string> extends ZSpreadCommonOptions<As> {
   readonly couponRate: string | number;
   readonly maturity: string | number;
   readonly zeroRate: string | number;
@@ -564,7 +690,7 @@ export interface ZSpreadBondOptions extends ZSpreadCommonOptions {
   readonly cashFlows?: undefined;
 }
 
-export interface ZSpreadScheduleOptions extends ZSpreadCommonOptions {
+export interface ZSpreadScheduleOptions<As extends string = string> extends ZSpreadCommonOptions<As> {
   /** Explicit fixed-tenor cash-flow schedule discounted along a zero curve. */
   readonly cashFlows: readonly ZSpreadCashFlow[];
   /** Discounting convention: `"continuous"` (default) or `"periodic"`. */
@@ -573,7 +699,7 @@ export interface ZSpreadScheduleOptions extends ZSpreadCommonOptions {
   readonly frequency?: number;
 }
 
-export type ZSpreadOptions = ZSpreadBondOptions | ZSpreadScheduleOptions;
+export type ZSpreadOptions<As extends string = string> = ZSpreadBondOptions<As> | ZSpreadScheduleOptions<As>;
 
 export interface MertonCreditOptions {
   /** Firm asset value `V > 0`. */
@@ -604,6 +730,8 @@ export interface MertonCreditResult {
 export interface VolTargetWeightsOptions<
   S extends Schema = DynamicSchema,
   K extends NumericKey<S> = NumericKey<S>,
+  Prefix extends string = string,
+  TargetVol extends number | undefined = number | undefined,
 > {
   readonly price: K;
   /** Asset / entity partition column(s) for trailing volatility. */
@@ -622,17 +750,18 @@ export interface VolTargetWeightsOptions<
   /** Optional risk-budget column name (default uniform `1` per asset). */
   readonly budget?: keyof S & string;
   /** Optional annualized portfolio target volatility for diagonal-vol leverage scaling. */
-  readonly targetVol?: number;
+  readonly targetVol?: TargetVol;
   /** Optional maximum total leverage cap when `targetVol` is set. */
   readonly maxLeverage?: number;
   /** Output column name prefix (default `""`). */
-  readonly prefix?: string;
+  readonly prefix?: Prefix;
 }
 
 export interface RollingBetaOptions<
   S extends Schema = DynamicSchema,
   A extends NumericKey<S> = NumericKey<S>,
   F extends NumericKey<S> = NumericKey<S>,
+  Prefix extends string = string,
 > {
   readonly assetReturn: A;
   readonly factorReturn: F;
@@ -643,7 +772,7 @@ export interface RollingBetaOptions<
   readonly rows?: number;
   readonly minPeriods?: number;
   /** Output column name prefix (default `""`), emitting `<prefix>beta`, `<prefix>alpha`, `<prefix>residual`. */
-  readonly prefix?: string;
+  readonly prefix?: Prefix;
 }
 
 export interface SortinoOptions {
@@ -1076,49 +1205,57 @@ function bsParts(opts: BsOptions) {
 }
 
 /** Black-Scholes-Merton European option price as a pure core Float64 `Expr` (§5.6, decision 0113). */
-export const bsPrice: (opts: BsOptions) => QfFloatExpr = takes("qf.bsPrice", 1, (opts: BsOptions): QfFloatExpr => {
-  const p = bsParts(opts);
-  return p.pick(p.callPrice, p.putPrice);
-});
+export const bsPrice: (opts: BsOptions) => QfFloatExpr = takes(
+  "qf.bsPrice",
+  "1 spot strike rate vol time kind dividend",
+  (opts: BsOptions): QfFloatExpr => {
+    const p = bsParts(opts);
+    return p.pick(p.callPrice, p.putPrice);
+  },
+);
 
 /** Black-Scholes-Merton price and analytical 1st- and 2nd-order Greeks (`price`, `delta`, `gamma`, `vega`, `theta`, `rho`, `vanna`, `volga`, `charm`, `speed`). */
-export const bsGreeks: (opts: BsOptions) => BsGreeks = takes("qf.bsGreeks", 1, (opts: BsOptions): BsGreeks => {
-  const p = bsParts(opts);
-  const price = p.pick(p.callPrice, p.putPrice);
-  const callDelta = p.discQ.mul(p.nd1) as unknown as QfFloatExpr;
-  const putDelta = p.discQ.mul(p.nd1.sub(1)) as unknown as QfFloatExpr;
-  const delta = p.pick(callDelta, putDelta);
+export const bsGreeks: (opts: BsOptions) => BsGreeks = takes(
+  "qf.bsGreeks",
+  "1 spot strike rate vol time kind dividend",
+  (opts: BsOptions): BsGreeks => {
+    const p = bsParts(opts);
+    const price = p.pick(p.callPrice, p.putPrice);
+    const callDelta = p.discQ.mul(p.nd1) as unknown as QfFloatExpr;
+    const putDelta = p.discQ.mul(p.nd1.sub(1)) as unknown as QfFloatExpr;
+    const delta = p.pick(callDelta, putDelta);
 
-  const gamma = p.discQ.mul(p.pdfD1).div(p.S.mul(p.volSqrtT)) as unknown as QfFloatExpr;
-  const vega = p.S.mul(p.discQ).mul(p.pdfD1).mul(p.sqrtT) as unknown as QfFloatExpr;
+    const gamma = p.discQ.mul(p.pdfD1).div(p.S.mul(p.volSqrtT)) as unknown as QfFloatExpr;
+    const vega = p.S.mul(p.discQ).mul(p.pdfD1).mul(p.sqrtT) as unknown as QfFloatExpr;
 
-  const commonTheta = p.S.mul(p.discQ).mul(p.pdfD1).mul(p.sigma).div(p.sqrtT.mul(2)).neg() as unknown as QfFloatExpr;
-  const callTheta = commonTheta
-    .sub(p.r.mul(p.K).mul(p.discR).mul(p.nd2))
-    .add(p.q.mul(p.S).mul(p.discQ).mul(p.nd1)) as unknown as QfFloatExpr;
-  const putTheta = commonTheta
-    .add(p.r.mul(p.K).mul(p.discR).mul(p.nNegD2))
-    .sub(p.q.mul(p.S).mul(p.discQ).mul(p.nNegD1)) as unknown as QfFloatExpr;
-  const theta = p.pick(callTheta, putTheta);
+    const commonTheta = p.S.mul(p.discQ).mul(p.pdfD1).mul(p.sigma).div(p.sqrtT.mul(2)).neg() as unknown as QfFloatExpr;
+    const callTheta = commonTheta
+      .sub(p.r.mul(p.K).mul(p.discR).mul(p.nd2))
+      .add(p.q.mul(p.S).mul(p.discQ).mul(p.nd1)) as unknown as QfFloatExpr;
+    const putTheta = commonTheta
+      .add(p.r.mul(p.K).mul(p.discR).mul(p.nNegD2))
+      .sub(p.q.mul(p.S).mul(p.discQ).mul(p.nNegD1)) as unknown as QfFloatExpr;
+    const theta = p.pick(callTheta, putTheta);
 
-  const callRho = p.K.mul(p.T).mul(p.discR).mul(p.nd2) as unknown as QfFloatExpr;
-  const putRho = p.K.mul(p.T).mul(p.discR).mul(p.nNegD2).neg() as unknown as QfFloatExpr;
-  const rho = p.pick(callRho, putRho);
+    const callRho = p.K.mul(p.T).mul(p.discR).mul(p.nd2) as unknown as QfFloatExpr;
+    const putRho = p.K.mul(p.T).mul(p.discR).mul(p.nNegD2).neg() as unknown as QfFloatExpr;
+    const rho = p.pick(callRho, putRho);
 
-  // Higher-order Greeks (vanna, volga, charm, speed):
-  const vanna = p.discQ.mul(p.pdfD1).mul(p.d2).div(p.sigma).neg() as unknown as QfFloatExpr;
-  const volga = vega.mul(p.d1).mul(p.d2).div(p.sigma) as unknown as QfFloatExpr;
-  const charmCommon = p.discQ
-    .mul(p.pdfD1)
-    .mul(p.r.sub(p.q).mul(p.T).mul(2).sub(p.d2.mul(p.volSqrtT)))
-    .div(p.T.mul(p.volSqrtT).mul(2)) as unknown as QfFloatExpr;
-  const callCharm = p.q.mul(p.discQ).mul(p.nd1).sub(charmCommon) as unknown as QfFloatExpr;
-  const putCharm = p.q.mul(p.discQ).mul(p.nNegD1).neg().sub(charmCommon) as unknown as QfFloatExpr;
-  const charm = p.pick(callCharm, putCharm);
-  const speed = gamma.div(p.S).mul(p.d1.div(p.volSqrtT).add(1)).neg() as unknown as QfFloatExpr;
+    // Higher-order Greeks (vanna, volga, charm, speed):
+    const vanna = p.discQ.mul(p.pdfD1).mul(p.d2).div(p.sigma).neg() as unknown as QfFloatExpr;
+    const volga = vega.mul(p.d1).mul(p.d2).div(p.sigma) as unknown as QfFloatExpr;
+    const charmCommon = p.discQ
+      .mul(p.pdfD1)
+      .mul(p.r.sub(p.q).mul(p.T).mul(2).sub(p.d2.mul(p.volSqrtT)))
+      .div(p.T.mul(p.volSqrtT).mul(2)) as unknown as QfFloatExpr;
+    const callCharm = p.q.mul(p.discQ).mul(p.nd1).sub(charmCommon) as unknown as QfFloatExpr;
+    const putCharm = p.q.mul(p.discQ).mul(p.nNegD1).neg().sub(charmCommon) as unknown as QfFloatExpr;
+    const charm = p.pick(callCharm, putCharm);
+    const speed = gamma.div(p.S).mul(p.d1.div(p.volSqrtT).add(1)).neg() as unknown as QfFloatExpr;
 
-  return Object.freeze({ price, delta, gamma, vega, theta, rho, vanna, volga, charm, speed });
-});
+    return Object.freeze({ price, delta, gamma, vega, theta, rho, vanna, volga, charm, speed });
+  },
+);
 
 /**
  * Staged Black-Scholes-Merton pricing & analytical Greeks `FrameFn`: materializes `sqrtT`, `discR`,
@@ -1127,10 +1264,18 @@ export const bsGreeks: (opts: BsOptions) => BsGreeks = takes("qf.bsGreeks", 1, (
  * `<prefix>vanna`, `<prefix>volga`, `<prefix>charm`, `<prefix>speed`) and dropping scratch columns.
  * Cuts transcendental calls per row from ~83 down to 6–7 while matching `bsGreeks()` to `<1e-12`.
  */
-export const withBsGreeks: <S extends Schema = DynamicSchema>(opts: WithBsGreeksOptions) => FrameFn<S, DynamicSchema> = takes(
+export const withBsGreeks: <
+  S extends Schema = DynamicSchema,
+  const Prefix extends string = "",
+>(
+  opts: WithBsGreeksOptions<Prefix>,
+) => FrameFn<S, WithBsGreeksSchema<S, Prefix>> = takes(
   "qf.withBsGreeks",
-  1,
-  <S extends Schema = DynamicSchema>(opts: WithBsGreeksOptions): FrameFn<S, DynamicSchema> => {
+  "1 spot strike rate vol time kind dividend prefix",
+  <
+    S extends Schema = DynamicSchema,
+    const Prefix extends string = "",
+  >(opts: WithBsGreeksOptions<Prefix>): FrameFn<S, WithBsGreeksSchema<S, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.withBsGreeks() takes an options record.");
     const kindSpec = opts.kind ?? "call";
     const prefix = opts.prefix ?? "";
@@ -1321,8 +1466,8 @@ export const withBsGreeks: <S extends Schema = DynamicSchema>(opts: WithBsGreeks
           sNd1 as never,
           sNd2 as never,
         )
-        .untyped();
-    }) as FrameFn<S, DynamicSchema>;
+        .typed<WithBsGreeksSchema<S, Prefix>>();
+    }) as FrameFn<S, WithBsGreeksSchema<S, Prefix>>;
   },
 );
 
@@ -1350,10 +1495,18 @@ function clampExpr(x: QfFloatExpr, minVal?: QfNumInput, maxVal?: QfNumInput): Qf
  * Uses chained `.assign()` stages over an internal column so AST size stays strictly linear O(iterations)
  * (L13). When `df` is omitted, `f(r, x)` is differentiated symbolically with `qf.diff()`.
  */
-export const solveRoot: <S extends Schema = DynamicSchema>(opts: SolveRootOptions<S>) => FrameFn<S, DynamicSchema> = takes(
+export const solveRoot: <
+  S extends Schema = DynamicSchema,
+  const As extends string = "",
+>(
+  opts: SolveRootOptions<S, As>,
+) => FrameFn<S, SolveRootSchema<S, As>> = takes(
   "qf.solveRoot",
-  1,
-  <S extends Schema = DynamicSchema>(opts: SolveRootOptions<S>): FrameFn<S, DynamicSchema> => {
+  "1 as f df initial target iterations tolerance min max nullOnNonConverged",
+  <
+    S extends Schema = DynamicSchema,
+    const As extends string = "",
+  >(opts: SolveRootOptions<S, As>): FrameFn<S, SolveRootSchema<S, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.solveRoot() takes an options record.");
     if (typeof opts.f !== "function") fail("E-TYPE", "qf.solveRoot() requires a callback `f: (r, x) => Expr`.");
     const iterations = opts.iterations ?? 8;
@@ -1452,8 +1605,8 @@ export const solveRoot: <S extends Schema = DynamicSchema>(opts: SolveRootOption
         })
         .untyped();
 
-      return cur.drop(scratchX as never, scratchFx as never, scratchDfx as never, scratchStep as never).untyped();
-    }) as FrameFn<S, DynamicSchema>;
+      return cur.drop(scratchX as never, scratchFx as never, scratchDfx as never, scratchStep as never).typed<SolveRootSchema<S, As>>();
+    }) as FrameFn<S, SolveRootSchema<S, As>>;
   },
 );
 
@@ -1462,10 +1615,18 @@ export const solveRoot: <S extends Schema = DynamicSchema>(opts: SolveRootOption
  * precomputing loop-invariant discount and moneyness terms once so SQL stays compact and strictly O(iterations).
  * Returns structured diagnostics (`<as>`, `<as>_residual`, `<as>_converged`; default `as: "iv"`).
  */
-export const impliedVol: <S extends Schema = DynamicSchema>(opts: ImpliedVolOptions) => FrameFn<S, DynamicSchema> = takes(
+export const impliedVol: <
+  S extends Schema = DynamicSchema,
+  const As extends string = "iv",
+>(
+  opts: ImpliedVolOptions<As>,
+) => FrameFn<S, ImpliedVolSchema<S, As>> = takes(
   "qf.impliedVol",
-  1,
-  <S extends Schema = DynamicSchema>(opts: ImpliedVolOptions): FrameFn<S, DynamicSchema> => {
+  "1 price spot strike rate time kind dividend as initial min max iterations tolerance nullOnNonConverged",
+  <
+    S extends Schema = DynamicSchema,
+    const As extends string = "iv",
+  >(opts: ImpliedVolOptions<As>): FrameFn<S, ImpliedVolSchema<S, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.impliedVol() takes an options record.");
     const iterations = opts.iterations ?? 10;
     if (!Number.isSafeInteger(iterations) || iterations < 1 || iterations > 16) {
@@ -1638,8 +1799,8 @@ export const impliedVol: <S extends Schema = DynamicSchema>(opts: ImpliedVolOpti
           sVega as never,
           sStep as never,
         )
-        .untyped();
-    }) as FrameFn<S, DynamicSchema>;
+        .typed<ImpliedVolSchema<S, As>>();
+    }) as FrameFn<S, ImpliedVolSchema<S, As>>;
   },
 );
 
@@ -1651,10 +1812,34 @@ export const impliedVol: <S extends Schema = DynamicSchema>(opts: ImpliedVolOpti
  * Join `trades` to `quotes` with a causal backward `asofJoin` and compute quote `mid`, `spread`,
  * signed `slippage` (`+1` for buy, `-1` for sell), and `slippage_bps` (`spec/contracts.ts` §12).
  */
-export const executionVsMid: (trades: AnyFrame, quotes: AnyFrame, opts?: ExecutionVsMidOptions) => Frame<DynamicSchema> = takes(
+export const executionVsMid: <
+  L extends AnyFrame,
+  R extends AnyFrame,
+  const On extends string = "sym",
+  const RS extends string = "_right",
+  const P extends string = "px",
+  const B extends string = "bid",
+  const A extends string = "ask",
+>(
+  trades: L,
+  quotes: R,
+  opts?: ExecutionVsMidOptions<On, RS, P, B, A>,
+) => Frame<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>> = takes(
   "qf.executionVsMid",
   "3 on time side price bid ask tolerance tieBreak suffix",
-  (trades: AnyFrame, quotes: AnyFrame, opts: ExecutionVsMidOptions = {}): Frame<DynamicSchema> => {
+  <
+    L extends AnyFrame,
+    R extends AnyFrame,
+    const On extends string = "sym",
+    const RS extends string = "_right",
+    const P extends string = "px",
+    const B extends string = "bid",
+    const A extends string = "ask",
+  >(
+    trades: L,
+    quotes: R,
+    opts: ExecutionVsMidOptions<On, RS, P, B, A> = {},
+  ): Frame<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>> => {
     const on = opts.on ?? "sym";
     const time = opts.time ?? ["ts", "ts"];
     const priceCol = ident(opts.price ?? "px");
@@ -1686,9 +1871,9 @@ export const executionVsMid: (trades: AnyFrame, quotes: AnyFrame, opts?: Executi
       priceInputs.every((c) => c !== undefined && (c.rt.kind === "decimal" || c.rt.kind === "int")) &&
       Math.max(...priceInputs.map((c) => c?.rt.scale ?? 0)) <= 36;
 
-    const joined = (trades as Frame<DynamicSchema>)
+    const joined = trades
       .untyped()
-      .asofJoin((quotes as Frame<DynamicSchema>).untyped(), {
+      .asofJoin(quotes.untyped(), {
         on: on as never,
         time: (typeof time === "string" ? [time, time] : time) as never,
         direction: "backward",
@@ -1738,7 +1923,7 @@ export const executionVsMid: (trades: AnyFrame, quotes: AnyFrame, opts?: Executi
           slippage_bps: slippageBps,
         };
       })
-      .untyped();
+      .typed<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>>();
   },
 );
 
@@ -1746,12 +1931,20 @@ export const executionVsMid: (trades: AnyFrame, quotes: AnyFrame, opts?: Executi
  * Causal running peak and drawdown (`<prefix>peak`, `<prefix>drawdown`, `<prefix>drawdown_pct`).
  * Certified causal by `checkCausal()`.
  */
-export const drawdown: <S extends Schema, K extends NumericKey<S>, Prefix extends string = "">(
+export const drawdown: <
+  S extends Schema,
+  const K extends NumericKey<S>,
+  const Prefix extends string = "",
+>(
   opts: DrawdownOptions<S, K, Prefix>,
-) => FrameFn<S, DynamicSchema> = takes(
+) => FrameFn<S, DrawdownSchema<S, K, Prefix>> = takes(
   "qf.drawdown",
-  1,
-  <S extends Schema, K extends NumericKey<S>, Prefix extends string = "">(opts: DrawdownOptions<S, K, Prefix>): FrameFn<S, DynamicSchema> => {
+  "1 value on by orderBy prefix",
+  <
+    S extends Schema,
+    const K extends NumericKey<S>,
+    const Prefix extends string = "",
+  >(opts: DrawdownOptions<S, K, Prefix>): FrameFn<S, DrawdownSchema<S, K, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.drawdown() takes an options record.");
     const valCol = ident(opts.value);
     const prefix = opts.prefix ?? "";
@@ -1798,8 +1991,8 @@ export const drawdown: <S extends Schema, K extends NumericKey<S>, Prefix extend
             [ddPctName]: ddPct,
           };
         })
-        .untyped();
-    }) as FrameFn<S, DynamicSchema>;
+        .typed<DrawdownSchema<S, K, Prefix>>();
+    }) as FrameFn<S, DrawdownSchema<S, K, Prefix>>;
   },
 );
 
@@ -1807,12 +2000,20 @@ export const drawdown: <S extends Schema, K extends NumericKey<S>, Prefix extend
  * Causal trailing realized volatility over log-returns (`ln(p_t / p_{t-1})`), annualized by `sqrt(annualize)`
  * (default `252`). Certified causal by `checkCausal()`.
  */
-export const realizedVol: <S extends Schema, K extends NumericKey<S>, As extends string = "realized_vol">(
+export const realizedVol: <
+  S extends Schema,
+  const K extends NumericKey<S>,
+  const As extends string = "realized_vol",
+>(
   opts: RealizedVolOptions<S, K, As>,
-) => FrameFn<S, DynamicSchema> = takes(
+) => FrameFn<S, RealizedVolSchema<S, As>> = takes(
   "qf.realizedVol",
-  1,
-  <S extends Schema, K extends NumericKey<S>, As extends string = "realized_vol">(opts: RealizedVolOptions<S, K, As>): FrameFn<S, DynamicSchema> => {
+  "1 price on by orderBy window rows minPeriods annualize ddof method zeroMean as",
+  <
+    S extends Schema,
+    const K extends NumericKey<S>,
+    const As extends string = "realized_vol",
+  >(opts: RealizedVolOptions<S, K, As>): FrameFn<S, RealizedVolSchema<S, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.realizedVol() takes an options record.");
     const priceCol = ident(opts.price);
     const outCol = ident(opts.as ?? "realized_vol");
@@ -1891,7 +2092,7 @@ export const realizedVol: <S extends Schema, K extends NumericKey<S>, As extends
           })
           .untyped()
           .drop(scratchRet as never, scratchRetSq as never, scratchMeanSq as never)
-          .untyped();
+          .typed<RealizedVolSchema<S, As>>();
       }
 
       return withRet
@@ -1900,8 +2101,8 @@ export const realizedVol: <S extends Schema, K extends NumericKey<S>, As extends
         }))
         .untyped()
         .drop(scratchRet as never)
-        .untyped();
-    }) as FrameFn<S, DynamicSchema>;
+        .typed<RealizedVolSchema<S, As>>();
+    }) as FrameFn<S, RealizedVolSchema<S, As>>;
   },
 );
 
@@ -1909,20 +2110,24 @@ export const realizedVol: <S extends Schema, K extends NumericKey<S>, As extends
  * Annualized Sharpe ratio aggregate reduction: `((mean(r) - rf) / std(r)) * sqrt(annualize)`.
  * Composes directly inside `.agg(...)` or `.groupBy(...).agg(...)`.
  */
-export const sharpe: (opts: SharpeOptions) => Agg<TFloat, true> = takes("qf.sharpe", 1, (opts: SharpeOptions): Agg<TFloat, true> => {
-  if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.sharpe() takes an options record.");
-  const ret = asFloatExpr(opts.returns, "returns");
-  const rf = opts.riskFree ?? 0;
-  if (typeof rf !== "number" || !Number.isFinite(rf)) fail("E-TYPE", `qf.sharpe({ riskFree }) must be a finite number.`);
-  const annualize = opts.annualize ?? 252;
-  if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
-    fail("E-TYPE", `qf.sharpe({ annualize }) must be a positive finite number.`);
-  }
-  const scale = Math.sqrt(annualize);
-  const meanEx = rf === 0 ? ret.mean() : ret.mean().sub(rf);
-  const stdEx = ret.std({ ddof: opts.ddof ?? 1 });
-  return meanEx.div(stdEx).mul(scale) as unknown as Agg<TFloat, true>;
-});
+export const sharpe: (opts: SharpeOptions) => Agg<TFloat, true> = takes(
+  "qf.sharpe",
+  "1 returns riskFree annualize ddof",
+  (opts: SharpeOptions): Agg<TFloat, true> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.sharpe() takes an options record.");
+    const ret = asFloatExpr(opts.returns, "returns");
+    const rf = opts.riskFree ?? 0;
+    if (typeof rf !== "number" || !Number.isFinite(rf)) fail("E-TYPE", `qf.sharpe({ riskFree }) must be a finite number.`);
+    const annualize = opts.annualize ?? 252;
+    if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+      fail("E-TYPE", `qf.sharpe({ annualize }) must be a positive finite number.`);
+    }
+    const scale = Math.sqrt(annualize);
+    const meanEx = rf === 0 ? ret.mean() : ret.mean().sub(rf);
+    const stdEx = ret.std({ ddof: opts.ddof ?? 1 });
+    return meanEx.div(stdEx).mul(scale) as unknown as Agg<TFloat, true>;
+  },
+);
 
 // ---------------------------------------------------------------------------
 // 5. Volatility surface, term-structure, regime & sizing analytics (decision 0115)
@@ -1935,7 +2140,7 @@ export const sharpe: (opts: SharpeOptions) => Agg<TFloat, true> = takes("qf.shar
  */
 export const forwardVol: (opts: ForwardVolOptions) => QfFloatExpr = takes(
   "qf.forwardVol",
-  1,
+  "1 nearVol farVol nearTime farTime",
   (opts: ForwardVolOptions): QfFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.forwardVol() takes an options record.");
     const nearV = asFloatExpr(opts.nearVol, "nearVol");
@@ -1955,7 +2160,7 @@ export const forwardVol: (opts: ForwardVolOptions) => QfFloatExpr = takes(
  */
 export const eventVol: (opts: EventVolOptions) => EventVolResult = takes(
   "qf.eventVol",
-  1,
+  "1 termVol baseVol termDays eventDays annualize",
   (opts: EventVolOptions): EventVolResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.eventVol() takes an options record.");
     const termV = asFloatExpr(opts.termVol, "termVol");
@@ -1995,7 +2200,7 @@ export const eventVol: (opts: EventVolOptions) => EventVolResult = takes(
  */
 export const cleanVol: (opts: CleanVolOptions) => QfFloatExpr = takes(
   "qf.cleanVol",
-  1,
+  "1 termVol eventMovePct termDays eventDays annualize moveIsStd",
   (opts: CleanVolOptions): QfFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.cleanVol() takes an options record.");
     const termV = asFloatExpr(opts.termVol, "termVol");
@@ -2026,7 +2231,7 @@ export const cleanVol: (opts: CleanVolOptions) => QfFloatExpr = takes(
  */
 export const weightedVega: (opts: WeightedVegaOptions) => QfFloatExpr = takes(
   "qf.weightedVega",
-  1,
+  "1 vega time fulcrumDays annualize",
   (opts: WeightedVegaOptions): QfFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.weightedVega() takes an options record.");
     const vega = asFloatExpr(opts.vega, "vega");
@@ -2049,7 +2254,7 @@ export const weightedVega: (opts: WeightedVegaOptions) => QfFloatExpr = takes(
  */
 export const straddleApprox: (opts: StraddleApproxOptions) => QfFloatExpr = takes(
   "qf.straddleApprox",
-  1,
+  "1 spot vol time",
   (opts: StraddleApproxOptions): QfFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.straddleApprox() takes an options record.");
     const S = asFloatExpr(opts.spot, "spot");
@@ -2066,7 +2271,7 @@ export const straddleApprox: (opts: StraddleApproxOptions) => QfFloatExpr = take
  */
 export const impliedDailyMove: (opts: ImpliedDailyMoveOptions) => ImpliedDailyMoveResult = takes(
   "qf.impliedDailyMove",
-  1,
+  "1 vol annualize",
   (opts: ImpliedDailyMoveOptions): ImpliedDailyMoveResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.impliedDailyMove() takes an options record.");
     const sigma = asFloatExpr(opts.vol, "vol");
@@ -2088,7 +2293,7 @@ export const impliedDailyMove: (opts: ImpliedDailyMoveOptions) => ImpliedDailyMo
  */
 export const normalizedSkew: (opts: NormalizedSkewOptions) => NormalizedSkewResult = takes(
   "qf.normalizedSkew",
-  1,
+  "1 wingVol atmVol spot strike time",
   (opts: NormalizedSkewOptions): NormalizedSkewResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.normalizedSkew() takes an options record.");
     const wingV = asFloatExpr(opts.wingVol, "wingVol");
@@ -2122,15 +2327,19 @@ export const normalizedSkew: (opts: NormalizedSkewOptions) => NormalizedSkewResu
  * Variance Risk Premium (VRP) metrics comparing implied vs. realized volatility:
  * `volSpread = iv - rv`, `volRatio = iv / rv`, and `varSpread = iv^2 - rv^2`.
  */
-export const vrp: (opts: VrpOptions) => VrpResult = takes("qf.vrp", 1, (opts: VrpOptions): VrpResult => {
-  if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.vrp() takes an options record.");
-  const iv = asFloatExpr(opts.impliedVol, "impliedVol");
-  const rv = asFloatExpr(opts.realizedVol, "realizedVol");
-  const volSpread = iv.sub(rv) as unknown as QfFloatExpr;
-  const volRatio = when([[rv.gt(0), iv.div(rv)]], null) as unknown as QfFloatExpr;
-  const varSpread = iv.mul(iv).sub(rv.mul(rv)) as unknown as QfFloatExpr;
-  return Object.freeze({ volSpread, volRatio, varSpread });
-});
+export const vrp: (opts: VrpOptions) => VrpResult = takes(
+  "qf.vrp",
+  "1 impliedVol realizedVol",
+  (opts: VrpOptions): VrpResult => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.vrp() takes an options record.");
+    const iv = asFloatExpr(opts.impliedVol, "impliedVol");
+    const rv = asFloatExpr(opts.realizedVol, "realizedVol");
+    const volSpread = iv.sub(rv) as unknown as QfFloatExpr;
+    const volRatio = when([[rv.gt(0), iv.div(rv)]], null) as unknown as QfFloatExpr;
+    const varSpread = iv.mul(iv).sub(rv.mul(rv)) as unknown as QfFloatExpr;
+    return Object.freeze({ volSpread, volRatio, varSpread });
+  },
+);
 
 /**
  * First- and second-order options P&L decomposition including realized-vol (`gamma + theta`),
@@ -2139,7 +2348,7 @@ export const vrp: (opts: VrpOptions) => VrpResult = takes("qf.vrp", 1, (opts: Vr
  */
 export const optionPnlDecomp: (opts: OptionPnlDecompOptions) => OptionPnlDecompResult = takes(
   "qf.optionPnlDecomp",
-  1,
+  "1 spot dSpot vol dVol dt delta gamma vega theta vanna volga actualPnl contracts multiplier",
   (opts: OptionPnlDecompOptions): OptionPnlDecompResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.optionPnlDecomp() takes an options record.");
     const S = asFloatExpr(opts.spot, "spot");
@@ -2210,12 +2419,20 @@ export const optionPnlDecomp: (opts: OptionPnlDecompOptions) => OptionPnlDecompR
  * - `vcr = max(r_1^2) / sum(r_1^2)` (Variance Contribution Ratio: `1/N` uniform, high = single-jump outlier)
  * Certified causal by `checkCausal()`.
  */
-export const volRegime: <S extends Schema, K extends NumericKey<S>>(
-  opts: VolRegimeOptions<S, K>,
-) => FrameFn<S, DynamicSchema> = takes(
+export const volRegime: <
+  S extends Schema,
+  const K extends NumericKey<S>,
+  const Prefix extends string = "",
+>(
+  opts: VolRegimeOptions<S, K, Prefix>,
+) => FrameFn<S, VolRegimeSchema<S, Prefix>> = takes(
   "qf.volRegime",
-  1,
-  <S extends Schema, K extends NumericKey<S>>(opts: VolRegimeOptions<S, K>): FrameFn<S, DynamicSchema> => {
+  "1 price on by orderBy rows step minPeriods annualize prefix",
+  <
+    S extends Schema,
+    const K extends NumericKey<S>,
+    const Prefix extends string = "",
+  >(opts: VolRegimeOptions<S, K, Prefix>): FrameFn<S, VolRegimeSchema<S, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.volRegime() takes an options record.");
     const priceCol = ident(opts.price);
     const rows = opts.rows ?? 20;
@@ -2333,8 +2550,8 @@ export const volRegime: <S extends Schema, K extends NumericKey<S>>(
           sMax1 as never,
           sSum1 as never,
         )
-        .untyped();
-    }) as FrameFn<S, DynamicSchema>;
+        .typed<VolRegimeSchema<S, Prefix>>();
+    }) as FrameFn<S, VolRegimeSchema<S, Prefix>>;
   },
 );
 
@@ -2345,17 +2562,22 @@ export const volRegime: <S extends Schema, K extends NumericKey<S>>(
  */
 export const parkinsonVol: <
   S extends Schema,
-  H extends NumericKey<S>,
-  L extends NumericKey<S>,
-  As extends string = "parkinson_vol",
+  const H extends NumericKey<S>,
+  const L extends NumericKey<S>,
+  const As extends string = "parkinson_vol",
 >(
   opts: ParkinsonVolOptions<S, H, L, As>,
-) => FrameFn<S, DynamicSchema> = takes(
+) => FrameFn<S, ParkinsonVolSchema<S, As>> = takes(
   "qf.parkinsonVol",
-  1,
-  <S extends Schema, H extends NumericKey<S>, L extends NumericKey<S>, As extends string = "parkinson_vol">(
+  "1 high low on by orderBy window rows minPeriods annualize as",
+  <
+    S extends Schema,
+    const H extends NumericKey<S>,
+    const L extends NumericKey<S>,
+    const As extends string = "parkinson_vol",
+  >(
     opts: ParkinsonVolOptions<S, H, L, As>,
-  ): FrameFn<S, DynamicSchema> => {
+  ): FrameFn<S, ParkinsonVolSchema<S, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.parkinsonVol() takes an options record.");
     const highCol = ident(opts.high);
     const lowCol = ident(opts.low);
@@ -2418,22 +2640,26 @@ export const parkinsonVol: <
         })
         .untyped()
         .drop(sHl as never, sHlSq as never, sMean as never)
-        .untyped();
-    }) as FrameFn<S, DynamicSchema>;
+        .typed<ParkinsonVolSchema<S, As>>();
+    }) as FrameFn<S, ParkinsonVolSchema<S, As>>;
   },
 );
 
 /**
  * Volatility / variance drag (`0.5 * vol^2`) and continuous-time geometric compound return (`meanReturn - 0.5 * vol^2`).
  */
-export const volDrag: (opts: VolDragOptions) => VolDragResult = takes("qf.volDrag", 1, (opts: VolDragOptions): VolDragResult => {
-  if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.volDrag() takes an options record.");
-  const mu = asFloatExpr(opts.meanReturn, "meanReturn");
-  const sigma = asFloatExpr(opts.vol, "vol");
-  const drag = sigma.mul(sigma).mul(0.5) as unknown as QfFloatExpr;
-  const geometricReturn = mu.sub(drag) as unknown as QfFloatExpr;
-  return Object.freeze({ drag, geometricReturn });
-});
+export const volDrag: (opts: VolDragOptions) => VolDragResult = takes(
+  "qf.volDrag",
+  "1 meanReturn vol",
+  (opts: VolDragOptions): VolDragResult => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.volDrag() takes an options record.");
+    const mu = asFloatExpr(opts.meanReturn, "meanReturn");
+    const sigma = asFloatExpr(opts.vol, "vol");
+    const drag = sigma.mul(sigma).mul(0.5) as unknown as QfFloatExpr;
+    const geometricReturn = mu.sub(drag) as unknown as QfFloatExpr;
+    return Object.freeze({ drag, geometricReturn });
+  },
+);
 
 /**
  * Continuous-time Kelly sizing (`fullKelly = (expectedReturn - riskFree) / vol^2`), fractional/capped position
@@ -2441,7 +2667,7 @@ export const volDrag: (opts: VolDragOptions) => VolDragResult = takes("qf.volDra
  */
 export const kellyFraction: (opts: KellyOptions) => KellyResult = takes(
   "qf.kellyFraction",
-  1,
+  "1 expectedReturn vol riskFree fraction maxLeverage",
   (opts: KellyOptions): KellyResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.kellyFraction() takes an options record.");
     const mu = asFloatExpr(opts.expectedReturn, "expectedReturn");
@@ -2549,59 +2775,67 @@ function bondParts(opts: BondPriceOptions) {
  * yield `yield`, coupon frequency `frequency` (default `2`), and `maturity` in years (`N = m * T`).
  * Uses smooth limit `F * (1 + c * T)` when `|y| < 1e-10`; returns `NULL` if `T <= 0`, `face <= 0`, `frequency <= 0`, or `1 + y/m <= 0`.
  */
-export const bondPrice: (opts: BondPriceOptions) => QfFloatExpr = takes("qf.bondPrice", 1, (opts: BondPriceOptions): QfFloatExpr => {
-  return bondParts(opts).price;
-});
+export const bondPrice: (opts: BondPriceOptions) => QfFloatExpr = takes(
+  "qf.bondPrice",
+  "1 couponRate yield maturity face frequency",
+  (opts: BondPriceOptions): QfFloatExpr => {
+    return bondParts(opts).price;
+  },
+);
 
 /**
  * Closed-form fixed-coupon bond price and analytical sensitivities (`price`, `macaulayDuration`,
  * `modifiedDuration`, `dv01`, `convexity`) consistent with `bondPrice()` and `qf.diff()`.
  */
-export const bondMetrics: (opts: BondPriceOptions) => BondMetrics = takes("qf.bondMetrics", 1, (opts: BondPriceOptions): BondMetrics => {
-  const p = bondParts(opts);
-  const modDurZero = p.dPdyZero.neg().div(p.zeroPrice) as unknown as QfFloatExpr;
-  const modDurReg = p.dPdyReg.neg().div(p.regularPrice) as unknown as QfFloatExpr;
+export const bondMetrics: (opts: BondPriceOptions) => BondMetrics = takes(
+  "qf.bondMetrics",
+  "1 couponRate yield maturity face frequency",
+  (opts: BondPriceOptions): BondMetrics => {
+    const p = bondParts(opts);
+    const modDurZero = p.dPdyZero.neg().div(p.zeroPrice) as unknown as QfFloatExpr;
+    const modDurReg = p.dPdyReg.neg().div(p.regularPrice) as unknown as QfFloatExpr;
 
-  const modifiedDuration = when(
-    [
-      [p.valid.and(p.nearZero).and(p.zeroPrice.gt(0)), modDurZero],
-      [p.valid.and(p.regularPrice.gt(0)), modDurReg],
-    ],
-    null,
-  ) as unknown as QfFloatExpr;
+    const modifiedDuration = when(
+      [
+        [p.valid.and(p.nearZero).and(p.zeroPrice.gt(0)), modDurZero],
+        [p.valid.and(p.regularPrice.gt(0)), modDurReg],
+      ],
+      null,
+    ) as unknown as QfFloatExpr;
 
-  const macaulayDuration = when(
-    [
-      [p.valid.and(p.nearZero).and(p.zeroPrice.gt(0)), modDurZero],
-      [p.valid.and(p.regularPrice.gt(0)), modDurReg.mul(p.v)],
-    ],
-    null,
-  ) as unknown as QfFloatExpr;
+    const macaulayDuration = when(
+      [
+        [p.valid.and(p.nearZero).and(p.zeroPrice.gt(0)), modDurZero],
+        [p.valid.and(p.regularPrice.gt(0)), modDurReg.mul(p.v)],
+      ],
+      null,
+    ) as unknown as QfFloatExpr;
 
-  const dv01 = when(
-    [
-      [p.valid.and(p.nearZero), p.dPdyZero.neg().mul(1e-4)],
-      [p.valid, p.dPdyReg.neg().mul(1e-4)],
-    ],
-    null,
-  ) as unknown as QfFloatExpr;
+    const dv01 = when(
+      [
+        [p.valid.and(p.nearZero), p.dPdyZero.neg().mul(1e-4)],
+        [p.valid, p.dPdyReg.neg().mul(1e-4)],
+      ],
+      null,
+    ) as unknown as QfFloatExpr;
 
-  const convexity = when(
-    [
-      [p.valid.and(p.nearZero).and(p.zeroPrice.gt(0)), p.d2Pdy2Zero.div(p.zeroPrice)],
-      [p.valid.and(p.regularPrice.gt(0)), p.d2Pdy2Reg.div(p.regularPrice)],
-    ],
-    null,
-  ) as unknown as QfFloatExpr;
+    const convexity = when(
+      [
+        [p.valid.and(p.nearZero).and(p.zeroPrice.gt(0)), p.d2Pdy2Zero.div(p.zeroPrice)],
+        [p.valid.and(p.regularPrice.gt(0)), p.d2Pdy2Reg.div(p.regularPrice)],
+      ],
+      null,
+    ) as unknown as QfFloatExpr;
 
-  return Object.freeze({
-    price: p.price,
-    macaulayDuration,
-    modifiedDuration,
-    dv01,
-    convexity,
-  });
-});
+    return Object.freeze({
+      price: p.price,
+      macaulayDuration,
+      modifiedDuration,
+      dv01,
+      convexity,
+    });
+  },
+);
 
 interface FixedBondSolveConfig {
   readonly caller: string;
@@ -2626,7 +2860,9 @@ interface FixedBondSolveConfig {
  * once before the loop, then stages `r`, `v = 1 + r`, `d = v^(-N)` (exactly ONE `pow()` per iteration),
  * `g`, and `h1` before computing `f` and `df`. Cuts `pow()` calls and SQL size by >70% vs naive unrolling.
  */
-function solveFixedBondYield<S extends Schema = DynamicSchema>(cfg: FixedBondSolveConfig): FrameFn<S, DynamicSchema> {
+function solveFixedBondYield<S extends Schema = DynamicSchema, Out extends Schema = DynamicSchema>(
+  cfg: FixedBondSolveConfig,
+): FrameFn<S, Out> {
   if (!Number.isSafeInteger(cfg.iterations) || cfg.iterations < 1 || cfg.iterations > 16) {
     fail("E-TYPE", `${cfg.caller}({ iterations }) must be an integer between 1 and 16, got ${String(cfg.iterations)}.`);
   }
@@ -2856,8 +3092,8 @@ function solveFixedBondYield<S extends Schema = DynamicSchema>(cfg: FixedBondSol
     if (priceColName === undefined) dropCols.push(sMkt);
     if (hasZ0 && z0Const === undefined) dropCols.push(sZ0);
     if (!constBounds) dropCols.push(sLo, sHi);
-    return cur.drop(...(dropCols as never[])).untyped();
-  }) as FrameFn<S, DynamicSchema>;
+    return cur.drop(...(dropCols as never[])).typed<Out>();
+  }) as FrameFn<S, Out>;
 }
 
 /**
@@ -2865,12 +3101,20 @@ function solveFixedBondYield<S extends Schema = DynamicSchema>(cfg: FixedBondSol
  * precomputing loop-invariant bond parameters once and evaluating `d = (1 + y/m)^(-N)` once per iteration.
  * Emits `<as>`, `<as>_residual`, and `<as>_converged` (default `as: "ytm"`, `iterations: 8`, bracket `[-0.99, 5.0]`, `nullOnNonConverged: true`).
  */
-export const bondYtm: <S extends Schema = DynamicSchema>(opts: BondYtmOptions) => FrameFn<S, DynamicSchema> = takes(
+export const bondYtm: <
+  S extends Schema = DynamicSchema,
+  const As extends string = "ytm",
+>(
+  opts: BondYtmOptions<As>,
+) => FrameFn<S, BondYtmSchema<S, As>> = takes(
   "qf.bondYtm",
-  1,
-  <S extends Schema = DynamicSchema>(opts: BondYtmOptions): FrameFn<S, DynamicSchema> => {
+  "1 price couponRate maturity face frequency as initial min max iterations tolerance nullOnNonConverged",
+  <
+    S extends Schema = DynamicSchema,
+    const As extends string = "ytm",
+  >(opts: BondYtmOptions<As>): FrameFn<S, BondYtmSchema<S, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.bondYtm() takes an options record.");
-    return solveFixedBondYield<S>({
+    return solveFixedBondYield<S, BondYtmSchema<S, As>>({
       caller: "qf.bondYtm",
       price: opts.price,
       couponRate: opts.couponRate,
@@ -2894,7 +3138,7 @@ export const bondYtm: <S extends Schema = DynamicSchema>(opts: BondYtmOptions) =
  */
 export const forwardRate: (opts: ForwardRateOptions) => QfFloatExpr = takes(
   "qf.forwardRate",
-  1,
+  "1 nearRate farRate nearTime farTime compounding",
   (opts: ForwardRateOptions): QfFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.forwardRate() takes an options record.");
     const r1 = asFloatExpr(opts.nearRate, "nearRate");
@@ -2925,7 +3169,7 @@ export const forwardRate: (opts: ForwardRateOptions) => QfFloatExpr = takes(
  */
 export const curveButterfly: (opts: CurveButterflyOptions) => CurveButterflyResult = takes(
   "qf.curveButterfly",
-  1,
+  "1 short belly long shortWeight longWeight",
   (opts: CurveButterflyOptions): CurveButterflyResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.curveButterfly() takes an options record.");
     const shortY = asFloatExpr(opts.short, "short");
@@ -2945,7 +3189,7 @@ export const curveButterfly: (opts: CurveButterflyOptions) => CurveButterflyResu
  */
 export const carryRolldown: (opts: CarryRolldownOptions) => CarryRolldownResult = takes(
   "qf.carryRolldown",
-  1,
+  "1 yield financingRate modifiedDuration rolledYield dt",
   (opts: CarryRolldownOptions): CarryRolldownResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.carryRolldown() takes an options record.");
     const y = asFloatExpr(opts.yield, "yield");
@@ -2971,7 +3215,7 @@ export const carryRolldown: (opts: CarryRolldownOptions) => CarryRolldownResult 
  */
 export const creditTriangle: (opts: CreditTriangleOptions) => CreditTriangleResult = takes(
   "qf.creditTriangle",
-  1,
+  "1 spread recovery horizon",
   (opts: CreditTriangleOptions): CreditTriangleResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.creditTriangle() takes an options record.");
     const s = asFloatExpr(opts.spread, "spread");
@@ -2992,16 +3236,24 @@ export const creditTriangle: (opts: CreditTriangleOptions) => CreditTriangleResu
 );
 
 /** Cash-bond vs. CDS basis: `cdsSpread - bondSpread`. */
-export const cdsBasis: (opts: CdsBasisOptions) => QfFloatExpr = takes("qf.cdsBasis", 1, (opts: CdsBasisOptions): QfFloatExpr => {
-  if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.cdsBasis() takes an options record.");
-  return asFloatExpr(opts.cdsSpread, "cdsSpread").sub(asFloatExpr(opts.bondSpread, "bondSpread")) as unknown as QfFloatExpr;
-});
+export const cdsBasis: (opts: CdsBasisOptions) => QfFloatExpr = takes(
+  "qf.cdsBasis",
+  "1 cdsSpread bondSpread",
+  (opts: CdsBasisOptions): QfFloatExpr => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.cdsBasis() takes an options record.");
+    return asFloatExpr(opts.cdsSpread, "cdsSpread").sub(asFloatExpr(opts.bondSpread, "bondSpread")) as unknown as QfFloatExpr;
+  },
+);
 
 /** Ben Dor et al. (2007) Duration Times Spread: `spreadDuration * spread`. */
-export const dts: (opts: DtsOptions) => QfFloatExpr = takes("qf.dts", 1, (opts: DtsOptions): QfFloatExpr => {
-  if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.dts() takes an options record.");
-  return asFloatExpr(opts.spreadDuration, "spreadDuration").mul(asFloatExpr(opts.spread, "spread")) as unknown as QfFloatExpr;
-});
+export const dts: (opts: DtsOptions) => QfFloatExpr = takes(
+  "qf.dts",
+  "1 spreadDuration spread",
+  (opts: DtsOptions): QfFloatExpr => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.dts() takes an options record.");
+    return asFloatExpr(opts.spreadDuration, "spreadDuration").mul(asFloatExpr(opts.spread, "spread")) as unknown as QfFloatExpr;
+  },
+);
 
 type QfIntArrExpr = Expr<TArray<TInt<64, true>, false>, false>;
 type QfFloatArrExpr = Expr<TArray<TFloat, boolean>, false>;
@@ -3016,10 +3268,18 @@ const asFloatArr = (col: unknown): QfFloatArrExpr => col as QfFloatArrExpr;
  * Cash-flow schedules lower via precomputed loop-invariant arrays and `arr.map`/`arr.at`/`arr.sum`,
  * keeping AST and SQL size strictly O(iterations) independent of cash-flow count (decision 0128).
  */
-export const zSpread: <S extends Schema = DynamicSchema>(opts: ZSpreadOptions) => FrameFn<S, DynamicSchema> = takes(
+export const zSpread: <
+  S extends Schema = DynamicSchema,
+  const As extends string = "z_spread",
+>(
+  opts: ZSpreadOptions<As>,
+) => FrameFn<S, ZSpreadSchema<S, As>> = takes(
   "qf.zSpread",
-  1,
-  <S extends Schema = DynamicSchema>(opts: ZSpreadOptions): FrameFn<S, DynamicSchema> => {
+  "1 price as initial min max iterations tolerance nullOnNonConverged couponRate maturity zeroRate face frequency cashFlows compounding",
+  <
+    S extends Schema = DynamicSchema,
+    const As extends string = "z_spread",
+  >(opts: ZSpreadOptions<As>): FrameFn<S, ZSpreadSchema<S, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.zSpread() takes an options record.");
     const minSpread = opts.min ?? -0.5;
     const maxSpread = opts.max ?? 5.0;
@@ -3056,6 +3316,9 @@ export const zSpread: <S extends Schema = DynamicSchema>(opts: ZSpreadOptions) =
       const residualName = `${outName}_residual`;
       const convergedName = `${outName}_converged`;
 
+      for (let i = 0; i < flows.length; i++) {
+        given(flows[i], `qf.zSpread({ cashFlows[${i}] })`, "time", "cashFlow", "zeroRate");
+      }
       const timeSpecs = flows.map((cf) => cf.time);
       const cfSpecs = flows.map((cf) => cf.cashFlow);
       const rateSpecs = flows.map((cf) => cf.zeroRate);
@@ -3268,7 +3531,7 @@ export const zSpread: <S extends Schema = DynamicSchema>(opts: ZSpreadOptions) =
           const drops = [sZ, sPv, sFx, sDfx];
           if (!allConst) drops.push(sIdx, sT, sW);
           if (priceColName === undefined) drops.push(sMkt);
-          return cur.drop(...(drops as never[])).untyped();
+          return cur.drop(...(drops as never[])).typed<ZSpreadSchema<S, As>>();
         }
 
         // Periodic compounding via exact substitution u = z / m, b0_i = 1 + r_i / m, nPer_i = -m * t_i:
@@ -3410,12 +3673,12 @@ export const zSpread: <S extends Schema = DynamicSchema>(opts: ZSpreadOptions) =
         const drops = [sZ, sPv, sFx, sDfx];
         if (!allConst) drops.push(sIdx, sCf, sR, sNPer);
         if (priceColName === undefined) drops.push(sMkt);
-        return cur.drop(...(drops as never[])).untyped();
-      }) as FrameFn<S, DynamicSchema>;
+        return cur.drop(...(drops as never[])).typed<ZSpreadSchema<S, As>>();
+      }) as FrameFn<S, ZSpreadSchema<S, As>>;
     }
 
-    const bondOptsObj = opts as ZSpreadBondOptions;
-    return solveFixedBondYield<S>({
+    const bondOptsObj = opts as ZSpreadBondOptions<As>;
+    return solveFixedBondYield<S, ZSpreadSchema<S, As>>({
       caller: "qf.zSpread",
       price: bondOptsObj.price,
       couponRate: bondOptsObj.couponRate,
@@ -3441,7 +3704,7 @@ export const zSpread: <S extends Schema = DynamicSchema>(opts: ZSpreadOptions) =
  */
 export const mertonCredit: (opts: MertonCreditOptions) => MertonCreditResult = takes(
   "qf.mertonCredit",
-  1,
+  "1 assetValue debt rate assetVol time drift",
   (opts: MertonCreditOptions): MertonCreditResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.mertonCredit() takes an options record.");
     const V = asFloatExpr(opts.assetValue, "assetValue");
@@ -3491,14 +3754,24 @@ export const mertonCredit: (opts: MertonCreditOptions) => MertonCreditResult = t
  * cross-sectional normalization `raw / sum(raw).over({ by: [timeCol] })`, and optional target-volatility
  * leverage scaling (`port_vol`, `leverage`, `scaled_weight`). Certified causal by `checkCausal()`.
  */
-export const volTargetWeights: <S extends Schema = DynamicSchema, K extends NumericKey<S> = NumericKey<S>>(
-  opts: VolTargetWeightsOptions<S, K>,
-) => FrameFn<S, DynamicSchema> = takes(
+export const volTargetWeights: <
+  S extends Schema = DynamicSchema,
+  const K extends NumericKey<S> = NumericKey<S>,
+  const Prefix extends string = "",
+  const TargetVol extends number | undefined = undefined,
+>(
+  opts: VolTargetWeightsOptions<S, K, Prefix, TargetVol>,
+) => FrameFn<S, VolTargetWeightsSchema<S, Prefix, TargetVol>> = takes(
   "qf.volTargetWeights",
-  1,
-  <S extends Schema = DynamicSchema, K extends NumericKey<S> = NumericKey<S>>(
-    opts: VolTargetWeightsOptions<S, K>,
-  ): FrameFn<S, DynamicSchema> => {
+  "1 price by on orderBy window rows minPeriods annualize ddof method zeroMean budget targetVol maxLeverage prefix",
+  <
+    S extends Schema = DynamicSchema,
+    const K extends NumericKey<S> = NumericKey<S>,
+    const Prefix extends string = "",
+    const TargetVol extends number | undefined = undefined,
+  >(
+    opts: VolTargetWeightsOptions<S, K, Prefix, TargetVol>,
+  ): FrameFn<S, VolTargetWeightsSchema<S, Prefix, TargetVol>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.volTargetWeights() takes an options record.");
     const priceCol = ident(opts.price);
     const byList = Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
@@ -3587,7 +3860,7 @@ export const volTargetWeights: <S extends Schema = DynamicSchema, K extends Nume
           })
           .untyped()
           .drop(sSumRaw as never)
-          .untyped();
+          .typed<VolTargetWeightsSchema<S, Prefix, TargetVol>>();
       }
 
       return withSums
@@ -3625,8 +3898,8 @@ export const volTargetWeights: <S extends Schema = DynamicSchema, K extends Nume
         })
         .untyped()
         .drop(sSumRaw as never, sBudgetSq as never, sSumBudgetSq as never)
-        .untyped();
-    }) as FrameFn<S, DynamicSchema>;
+        .typed<VolTargetWeightsSchema<S, Prefix, TargetVol>>();
+    }) as FrameFn<S, VolTargetWeightsSchema<S, Prefix, TargetVol>>;
   },
 );
 
@@ -3637,20 +3910,22 @@ export const volTargetWeights: <S extends Schema = DynamicSchema, K extends Nume
  */
 export const rollingBeta: <
   S extends Schema = DynamicSchema,
-  A extends NumericKey<S> = NumericKey<S>,
-  F extends NumericKey<S> = NumericKey<S>,
+  const A extends NumericKey<S> = NumericKey<S>,
+  const F extends NumericKey<S> = NumericKey<S>,
+  const Prefix extends string = "",
 >(
-  opts: RollingBetaOptions<S, A, F>,
-) => FrameFn<S, DynamicSchema> = takes(
+  opts: RollingBetaOptions<S, A, F, Prefix>,
+) => FrameFn<S, RollingBetaSchema<S, Prefix>> = takes(
   "qf.rollingBeta",
-  1,
+  "1 assetReturn factorReturn on by orderBy window rows minPeriods prefix",
   <
     S extends Schema = DynamicSchema,
-    A extends NumericKey<S> = NumericKey<S>,
-    F extends NumericKey<S> = NumericKey<S>,
+    const A extends NumericKey<S> = NumericKey<S>,
+    const F extends NumericKey<S> = NumericKey<S>,
+    const Prefix extends string = "",
   >(
-    opts: RollingBetaOptions<S, A, F>,
-  ): FrameFn<S, DynamicSchema> => {
+    opts: RollingBetaOptions<S, A, F, Prefix>,
+  ): FrameFn<S, RollingBetaSchema<S, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.rollingBeta() takes an options record.");
     const assetCol = ident(opts.assetReturn);
     const factorCol = ident(opts.factorReturn);
@@ -3758,8 +4033,8 @@ export const rollingBeta: <
           sSumXX as never,
           sSumN as never,
         )
-        .untyped();
-    }) as FrameFn<S, DynamicSchema>;
+        .typed<RollingBetaSchema<S, Prefix>>();
+    }) as FrameFn<S, RollingBetaSchema<S, Prefix>>;
   },
 );
 
@@ -3767,56 +4042,64 @@ export const rollingBeta: <
  * Annualized Sortino ratio aggregate reduction: `(mean(r - rf) / sqrt(mean(min(0, r - mar)^2))) * sqrt(annualize)`.
  * Returns `NULL` when downside deviation is zero.
  */
-export const sortino: (opts: SortinoOptions) => Agg<TFloat, true> = takes("qf.sortino", 1, (opts: SortinoOptions): Agg<TFloat, true> => {
-  if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.sortino() takes an options record.");
-  const ret = asFloatExpr(opts.returns, "returns");
-  const rf = opts.riskFree ?? 0;
-  if (typeof rf !== "number" || !Number.isFinite(rf)) fail("E-TYPE", "qf.sortino({ riskFree }) must be a finite number.");
-  const mar = opts.mar ?? rf;
-  if (typeof mar !== "number" || !Number.isFinite(mar)) fail("E-TYPE", "qf.sortino({ mar }) must be a finite number.");
-  const annualize = opts.annualize ?? 252;
-  if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
-    fail("E-TYPE", "qf.sortino({ annualize }) must be a positive finite number.");
-  }
-  const scale = Math.sqrt(annualize);
-  const excessMean = rf === 0 ? ret.mean() : ret.mean().sub(rf);
-  const marDiff = mar === 0 ? ret : (ret.sub(mar) as unknown as QfFloatExpr);
-  const downside = when(
-    [
-      [marDiff.lt(0), marDiff],
-      [marDiff.notNull(), lit(0, t.Float64)],
-    ],
-    null,
-  ) as unknown as QfFloatExpr;
-  // Pure core NULL guard when no return falls below MAR (so ClickHouse returns NULL rather than Inf).
-  const hasDownside = marDiff.min().where(marDiff.lt(0)).mul(0);
-  const downsideDev = hasDownside.add(downside.mul(downside).mean()).pow(0.5);
-  return excessMean.div(downsideDev).mul(scale) as unknown as Agg<TFloat, true>;
-});
+export const sortino: (opts: SortinoOptions) => Agg<TFloat, true> = takes(
+  "qf.sortino",
+  "1 returns riskFree mar annualize",
+  (opts: SortinoOptions): Agg<TFloat, true> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.sortino() takes an options record.");
+    const ret = asFloatExpr(opts.returns, "returns");
+    const rf = opts.riskFree ?? 0;
+    if (typeof rf !== "number" || !Number.isFinite(rf)) fail("E-TYPE", "qf.sortino({ riskFree }) must be a finite number.");
+    const mar = opts.mar ?? rf;
+    if (typeof mar !== "number" || !Number.isFinite(mar)) fail("E-TYPE", "qf.sortino({ mar }) must be a finite number.");
+    const annualize = opts.annualize ?? 252;
+    if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+      fail("E-TYPE", "qf.sortino({ annualize }) must be a positive finite number.");
+    }
+    const scale = Math.sqrt(annualize);
+    const excessMean = rf === 0 ? ret.mean() : ret.mean().sub(rf);
+    const marDiff = mar === 0 ? ret : (ret.sub(mar) as unknown as QfFloatExpr);
+    const downside = when(
+      [
+        [marDiff.lt(0), marDiff],
+        [marDiff.notNull(), lit(0, t.Float64)],
+      ],
+      null,
+    ) as unknown as QfFloatExpr;
+    // Pure core NULL guard when no return falls below MAR (so ClickHouse returns NULL rather than Inf).
+    const hasDownside = marDiff.min().where(marDiff.lt(0)).mul(0);
+    const downsideDev = hasDownside.add(downside.mul(downside).mean()).pow(0.5);
+    return excessMean.div(downsideDev).mul(scale) as unknown as Agg<TFloat, true>;
+  },
+);
 
 /**
  * Calmar ratio aggregate reduction: `(mean(returns) * annualize) / abs(min(drawdown))`.
  * Returns `NULL` if no negative drawdown occurred (`min(drawdown) >= 0`).
  */
-export const calmar: (opts: CalmarOptions) => Agg<TFloat, true> = takes("qf.calmar", 1, (opts: CalmarOptions): Agg<TFloat, true> => {
-  if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.calmar() takes an options record.");
-  const ret = asFloatExpr(opts.returns, "returns");
-  const dd = asFloatExpr(opts.drawdown, "drawdown");
-  const annualize = opts.annualize ?? 252;
-  if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
-    fail("E-TYPE", "qf.calmar({ annualize }) must be a positive finite number.");
-  }
-  const annReturn = ret.mean().mul(annualize);
-  const maxDdMag = dd.min().where(dd.lt(0)).neg();
-  return annReturn.div(maxDdMag) as unknown as Agg<TFloat, true>;
-});
+export const calmar: (opts: CalmarOptions) => Agg<TFloat, true> = takes(
+  "qf.calmar",
+  "1 returns drawdown annualize",
+  (opts: CalmarOptions): Agg<TFloat, true> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.calmar() takes an options record.");
+    const ret = asFloatExpr(opts.returns, "returns");
+    const dd = asFloatExpr(opts.drawdown, "drawdown");
+    const annualize = opts.annualize ?? 252;
+    if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+      fail("E-TYPE", "qf.calmar({ annualize }) must be a positive finite number.");
+    }
+    const annReturn = ret.mean().mul(annualize);
+    const maxDdMag = dd.min().where(dd.lt(0)).neg();
+    return annReturn.div(maxDdMag) as unknown as Agg<TFloat, true>;
+  },
+);
 
 /**
  * Annualized Information Ratio aggregate reduction: `(mean(r - benchmark) / std(r - benchmark)) * sqrt(annualize)`.
  */
 export const informationRatio: (opts: InformationRatioOptions) => Agg<TFloat, true> = takes(
   "qf.informationRatio",
-  1,
+  "1 returns benchmark annualize ddof",
   (opts: InformationRatioOptions): Agg<TFloat, true> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.informationRatio() takes an options record.");
     const ret = asFloatExpr(opts.returns, "returns");

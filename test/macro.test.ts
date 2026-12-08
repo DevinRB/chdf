@@ -1068,4 +1068,107 @@ test("L11, S1, S3 [fixture]: macroSurprise isolates NaN without window poisoning
   closeTo(ffRows[3]!["impliedCutProb"], 0.0, 1e-9);
 });
 
+test("§5.6 [fixture]: macro preserves static output schemas, accepts all concrete TInt widths, and rejects unknown options with E-TYPE suggestions (#392)", () => {
+  type AssertNotDynamic<F> = F extends { readonly c: infer R } ? (string extends keyof R ? never : true) : never;
+
+  const mkt = tableRef(DB, "typed_mkt", {
+    country: t.String,
+    date: t.Date,
+    ret: t.Float64,
+    growth: t.Float64,
+    inflation: t.Float64,
+    i32: t.Int32,
+    u16: t.UInt16,
+    i64: t.Int64,
+    f32: t.Float32,
+    dec: t.Decimal(18, 2),
+  }).expect(law.unique("country", "date"), { assume: true });
+  const vint = tableRef(DB, "typed_vint", {
+    country: t.String,
+    period_date: t.Date,
+    published_at: t.Date,
+    val: t.Float64,
+  }).expect(law.unique("country", "period_date", "published_at"), { assume: true });
+  const sched = tableRef(DB, "typed_sched", {
+    issuer: t.String,
+    yr: t.UInt16,
+    principal: t.Float64,
+    coupon: t.Float64,
+  });
+
+  // Concrete TInt<W, S>, Float32, Decimal(18, 2) expressions accepted with zero casts.
+  const widePlan = mkt.assign((r) => ({
+    q: macroQuadrant({ growth: r.i32, inflation: r.f32, growthThreshold: r.u16 }),
+    sb: debtDynamics({ debtToGdp: r.dec, nominalRate: 0.04, nominalGrowth: 0.05 }).snowball,
+    dsr: debtServiceRatio({ debtToIncome: r.f32, rate: 0.03, maturityPeriods: r.u16 }),
+    ic: creditFundamentals({ ebitda: r.i64, interestExpense: r.i32, totalDebt: r.dec }).interestCoverage,
+    fr: fisherRealRate({ nominal: r.f32, inflation: 0.02 }),
+    ff: fedFundsImpliedMove({ futuresPrice: r.f32, preMeetingRate: 0.045, meetingDay: r.u16, daysInMonth: r.i32 }).expectedMoveBps,
+  }));
+  assert.ok(widePlan.sql().sql.includes("ff"));
+
+  // Every macro Frame/FrameFn preserves exact static schema (no DynamicSchema, no `!` needed downstream).
+  const fVint = vintageAsOf(mkt, vint, { by: "country" });
+  const _okVint: AssertNotDynamic<typeof fVint> = true;
+  const fVintDown = fVint.assign((r) => ({ c: r.val.add(r.growth) }));
+  assert.ok(fVintDown.sql().sql.includes("val"));
+
+  const fSurp = mkt.pipe(macroSurprise({ actual: "growth", by: "country", on: "date", rows: 4, prefix: "gdp_" }));
+  const _okSurp: AssertNotDynamic<typeof fSurp> = true;
+  const fSurpDown = fSurp.assign((r) => ({
+    c: r.gdp_surprise.add(r.gdp_surprise_z).add(r.growth),
+    quad: macroQuadrant({ growth: r.gdp_surprise_z, inflation: r.inflation }),
+  }));
+  assert.ok(fSurpDown.sql().sql.includes("gdp_surprise_z"));
+
+  const fAttr = fSurpDown.pipe(regimeAttribution({ regime: "quad", returns: "ret", by: "country" }));
+  const _okAttr: AssertNotDynamic<typeof fAttr> = true;
+  const fAttrDown = fAttr.filter((r) => r.obs.gt(0)).assign((r) => ({ c: r.sharpe.add(r.ann_return).add(r.ann_vol).add(r.hit_rate) }));
+  assert.ok(fAttrDown.sql().sql.includes("sharpe"));
+
+  const fWallRefi = sched.pipe(maturityWall({ bucket: "yr", principal: "principal", coupon: "coupon", by: "issuer", refiRate: 0.06 }));
+  const _okWallRefi: AssertNotDynamic<typeof fWallRefi> = true;
+  const fWallRefiDown = fWallRefi.assign((r) => ({
+    c: r.maturing_principal.add(r.rate_reset_shock).add(r.share_of_total).add(r.weighted_avg_coupon),
+  }));
+  assert.ok(fWallRefiDown.sql().sql.includes("rate_reset_shock"));
+
+  const fWallPlain = sched.pipe(maturityWall({ bucket: "yr", principal: "principal", coupon: "coupon", by: "issuer" }));
+  const _okWallPlain: AssertNotDynamic<typeof fWallPlain> = true;
+  const fWallPlainDown = fWallPlain.assign((r) => ({ c: r.share_of_total.add(r.weighted_avg_coupon) }));
+  assert.ok(fWallPlainDown.sql().sql.includes("weighted_avg_coupon"));
+
+  void [_okVint, _okSurp, _okAttr, _okWallRefi, _okWallPlain];
+
+  // Runtime takes() option-key allowlists across all 16 macro exports.
+  const expectUnknownOpt = (fnCall: () => unknown, badKey: string, expectedGuess: string) => {
+    assert.throws(fnCall, (err: unknown) => {
+      assert.ok(err instanceof ChdfError, `expected ChdfError, got ${String(err)}`);
+      assert.equal(err.code, "E-TYPE");
+      assert.ok(err.message.includes(badKey), `message should mention ${badKey}: ${err.message}`);
+      assert.ok((err.suggestion ?? "").includes(expectedGuess), `suggestion should mention ${expectedGuess}: ${err.suggestion}`);
+      return true;
+    });
+  };
+
+  expectUnknownOpt(() => vintageAsOf(mkt, vint, { published_at: "published_at" } as never), "published_at", "publishedAt");
+  expectUnknownOpt(() => vintageRoles({ published_at: "published_at" } as never), "published_at", "publishedAt");
+  expectUnknownOpt(() => balanceSheetRoles({ entity_keys: ["issuer"] } as never), "entity_keys", "entityKeys");
+  expectUnknownOpt(() => balanceSheetRoles({ ratios: [{ column: "r", numerator: "a", denominator: "b", scal: 100 } as never] }), "scal", "scale");
+  expectUnknownOpt(() => macroSurprise({ actual: "growth", min_periods: 3 } as never), "min_periods", "minPeriods");
+  expectUnknownOpt(() => macroQuadrant({ growth: 1, inflation: 1, growth_threshold: 0 } as never), "growth_threshold", "growthThreshold");
+  expectUnknownOpt(() => regimeAttribution({ regime: "country", returns: "ret", risk_free: 0 } as never), "risk_free", "riskFree");
+  expectUnknownOpt(() => debtDynamics({ debtToGdp: 1, nominalRate: 0.04, nominalGrowth: 0.05, primary_balance: 0 } as never), "primary_balance", "primaryBalance");
+  expectUnknownOpt(() => debtServiceRatio({ debtToIncome: 1, rate: 0.03, maturity_periods: 10 } as never), "maturity_periods", "maturityPeriods");
+  expectUnknownOpt(() => maturityWall({ bucket: "yr", principal: "principal", coupon: "coupon", refi_rate: 0.06 } as never), "refi_rate", "refiRate");
+  expectUnknownOpt(() => creditFundamentals({ ebitda: 100, interestExpense: 10, totalDebt: 200, total_debt: 200 } as never), "total_debt", "totalDebt");
+  expectUnknownOpt(() => fisherRealRate({ nominal: 0.05, inflation: 0.02, exac: true } as never), "exac", "exact");
+  expectUnknownOpt(() => breakevenInflation({ nominalYield: 0.05, realYield: 0.02, real_yield: 0.02 } as never), "real_yield", "realYield");
+  expectUnknownOpt(() => forwardInflation({ nearRate: 0.02, nearTime: 5, farRate: 0.03, farTime: 10, compound: "linear" } as never), "compound", "compounding");
+  expectUnknownOpt(() => fedFundsImpliedMove({ futuresPrice: 95, preMeetingRate: 0.04, meetingDay: 15, daysInMonth: 30, days_in_month: 30 } as never), "days_in_month", "daysInMonth");
+  expectUnknownOpt(() => realExchangeRate({ nominalFx: 1.1, foreignPrice: 100, domesticPrice: 100, ppp_baseline: 1 } as never), "ppp_baseline", "pppBaseline");
+  expectUnknownOpt(() => fxCarry({ domesticRate: 0.05, foreignRate: 0.03, domestic_rate: 0.05 } as never), "domestic_rate", "domesticRate");
+});
+
+
 

@@ -23,9 +23,7 @@ import type {
   FrameFn,
   Schema,
   ScopedRoles,
-  TAny,
   TBool,
-  TDecimal,
   TFloat,
   TInt,
   TStr,
@@ -37,6 +35,7 @@ import { ascSpec, count as countImpl, descSpec, literal, ranking, when as whenIm
 import { takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { fixedDuration } from "../value.ts";
+import type { PackNumExpr, PackStrExpr } from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const count = countImpl as unknown as typeof C.count;
@@ -47,7 +46,7 @@ const desc = descSpec as unknown as typeof C.desc;
 const rowNumber = (options?: unknown) => ranking("rowNumber", options);
 
 export type OtelDurationUnit = "ns" | "us" | "ms" | "s";
-export type OtelNumExpr = Expr<TFloat, boolean> | Expr<TInt, boolean> | Expr<TDecimal, boolean> | Expr<TAny, boolean>;
+export type OtelNumExpr = PackNumExpr;
 
 export interface OtelTraceColumns {
   readonly time?: string;
@@ -114,7 +113,7 @@ export interface ApdexOptions {
   /** Unit of `duration` expression (default `"ns"`). */
   readonly unit?: OtelDurationUnit;
   /** Optional status expression; rows matching `errorCode` (default `"STATUS_CODE_ERROR"`) count as frustrated. */
-  readonly status?: Expr<TStr, boolean> | Expr<TAny, boolean>;
+  readonly status?: PackStrExpr;
   /** Error status code value (default `"STATUS_CODE_ERROR"`). */
   readonly errorCode?: string;
 }
