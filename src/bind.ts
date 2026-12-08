@@ -17,7 +17,7 @@ import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, count, noNaN, nodeType, ranking, rawFrom, serverCall, stepPrecision, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
-import { asofPicksUnique, ledgerOf, limitByTotal, meets, picksUnique } from "./evidence.ts";
+import { asofPicksUnique, ledgerOf, limitByTotal, limitTotal, meets, picksUnique } from "./evidence.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf } from "./frame.ts";
 import { described, observed, scanOrigins, stepOrigins } from "./info.ts";
 import { typeOf } from "./load.ts";
@@ -72,9 +72,9 @@ export function establish<T>(run: () => T): T {
 }
 
 /** Why a reduction does not compile, or nothing: its kernel has no lowering, its cell is not `ok`, or it carries an option with none. */
-function reduction(node: { kernel?: string; where?: unknown; distinct?: boolean; options?: { orderBy?: readonly SortKey[] } }): string | undefined {
+function reduction(node: { kernel?: string; where?: unknown; distinct?: boolean; options?: { orderBy?: readonly SortKey[] } }, uniqueOrdered?: ReadonlySet<Node>): string | undefined {
   if (!KERNELS.test(node.kernel!)) return `${node.kernel}()`;
-  if (ORDERED.test(node.kernel!)) {
+  if (ORDERED.test(node.kernel!) && !uniqueOrdered?.has(node as Node)) {
     const keys = node.options!.orderBy;
     // A builder writes the order into the plan, the frame's event time and tie-break where none is given (spec §8.5). A plan that
     // arrived as data with none says nothing of its order, and a role writes no SQL, so the frame's roles do not supply one.
@@ -98,7 +98,7 @@ const written = (name: string): string => `${Object.hasOwn(WRITTEN, name) ? WRIT
  * A loop over an explicit stack, so a deep plan costs no stack (L13). `first` passes over what depends on the order of
  * rows: pass 1 holds its order to the frame's evidence (S1) before anything that has no lowering refuses by name.
  */
-function compiles(root: PlanNode, first = false): void {
+function compiles(root: PlanNode, first = false, uniqueOrdered?: ReadonlySet<Node>): void {
   const todo: unknown[] = [root];
   // The ranks that stand alone under over, where alone they mean something (decision 0073).
   const ranks = new WeakSet<object>();
@@ -134,7 +134,7 @@ function compiles(root: PlanNode, first = false): void {
       : !LOWERED.test(node.kind) ? written(node.scope?.kind ?? node.kind)
       : node.op && Object.hasOwn(WRITTEN, node.op) ? written(node.op)
       : node.kind !== "agg" ? undefined
-      : reduction(node as Parameters<typeof reduction>[0]);
+      : reduction(node as Parameters<typeof reduction>[0], uniqueOrdered);
     if (waits) notYet(`Compiling ${waits}`);
     // How far back a relative time is, is a length and not a node.
     if (node.kind === "relativeTime") continue;
@@ -367,6 +367,8 @@ class Binder {
   readonly pendingChecks: PendingCheckSpec[] = [];
   /** `latestBy` nodes lacking uniqueness evidence, which append input columns as a deterministic fallback tie-break (S10). */
   readonly fallbackTieBreak = new Set<PlanNode>();
+  /** Order-dependent agg nodes whose empty orderBy was proved total by partition uniqueness alone (S1, §8.4). */
+  readonly uniqueOrdered = new Set<Node>();
   readonly #sources: ReadonlyMap<string, readonly Col[]>;
   readonly #advice: Advisory[] | undefined;
   /** The columns of each side of the join whose condition is being bound (spec §5.1). */
@@ -829,9 +831,11 @@ class Binder {
     }
     let frame = new Fr(node, cols, this.#sources, NONE);
     const recordSeen = (at: PlanNode, fr: Fr): void => {
+      const proof = proofOf(fr);
       this.seen.frames.set(at, fr.cols);
       this.seen.facts.set(at, factsOf(fr));
-      this.seen.proofs.set(at, proofOf(fr));
+      this.seen.proofs.set(at, proof);
+      if (proof.uniqueOrdered) for (const n of proof.uniqueOrdered) this.uniqueOrdered.add(n);
     };
     recordSeen(node, frame);
     const savedOrigins = this.#curOrigins;
@@ -859,7 +863,10 @@ class Binder {
     switch (node.kind) {
       case "filter":
         return frame.filter(...node.predicates.map((predicate) => ex(predicate, true)));
-      case "project": return node.mode === "select" ? frame.select(record(node.exprs)) : frame.assign(record(node.exprs));
+      case "project": {
+        const made = node.mode === "select" ? frame.select(record(node.exprs)) : frame.assign(record(node.exprs));
+        return after(frame, node, made.cols);
+      }
       case "drop": return frame.drop(...node.names);
       case "rename": return frame.rename(listed(node.pairs) as never);
       case "aggregate": {
@@ -913,7 +920,7 @@ class Binder {
       case "distinct": return frame.distinct();
       case "sort": return frame.sortBy(...node.keys.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls })));
       case "limit": {
-        if (this.#advice && !proofOf(frame).totalOrder) {
+        if (this.#advice && !limitTotal(proofOf(frame), factsOf(frame))) {
           this.#advice.push(Object.freeze({
             code: "A-NONUNIQUE-ORDER",
             message: "Order before limit() is not proved total; tied or unordered rows may be truncated non-deterministically (S1, §8.4).",
@@ -1137,7 +1144,7 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
   // An order that is not total, a law that is not proved (spec §8.3, §8.4); then what has no lowering yet, by name.
   const proof = proofOf(frame);
   if (proof.refused) throw proof.refused;
-  compiles(root);
+  compiles(root, false, binder.uniqueOrdered);
   const { cols } = frame;
   const { user } = binder;
   if (!allowUnused) {

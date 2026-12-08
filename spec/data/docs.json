@@ -224,7 +224,7 @@
       "example": ".expect(law.causal())"
     },
     "withRoles": {
-      "summary": "Declare or retract semantic clock, dimension, and measure roles (`additive`, `ratio`, `snapshot`, `none`).",
+      "summary": "Declare or retract semantic clock, dimension, and measure additivity roles (`additive`, `nonAdditive`, `ratio`, `snapshot`, `none`).",
       "example": ".withRoles({ measures: { avgPrice: { kind: \"ratio\", num: \"volume\", den: \"sales\" } } })"
     }
   },
@@ -246,7 +246,7 @@
       "example": "frame.checkCausal({ allowLookahead: [\"nextClose\"] })"
     },
     "roles": {
-      "summary": "Inspect active clock, dimension, and measure roles on the frame along with any dropped roles (no I/O).",
+      "summary": "Inspect active clock, dimension, and measure additivity roles on the frame along with any dropped roles (no I/O).",
       "example": "frame.roles()"
     },
     "ledger": {
@@ -688,7 +688,7 @@
   },
   "helpers": {
     "createModel": {
-      "summary": "Define a declarative semantic model with reusable measures, derived dimensions, and m:1 relations.",
+      "summary": "Define a declarative semantic model with reusable measures (`additive`, `nonAdditive`, `ratio`, `snapshot`), derived dimensions, and m:1 relations.",
       "signature": "createModel(source, overlay?)",
       "example": "createModel(conn, { default: { uk_price_paid: { measures: { sales: count() } } } })"
     },
@@ -698,12 +698,12 @@
       "example": "defineModel(conn, overlay)"
     },
     "summarize": {
-      "summary": "Query a semantic table or frame by named dimensions and measures, automatically stamping measure roles.",
+      "summary": "Query a semantic table or frame by named dimensions and measures, automatically stamping measure additivity roles.",
       "signature": "summarize(tableOrFrame, { by?, where?, measures, orderBy?, limit? })",
       "example": "summarize(housing.default.uk_price_paid, { by: [\"saleYear\"], measures: [\"sales\", \"avgPrice\"] })"
     },
     "rollup": {
-      "summary": "Re-aggregate a summarized frame safely by roles, recomputing ratios as Σnum / Σden instead of averaging averages.",
+      "summary": "Re-aggregate a summarized frame safely by measure additivity roles (summing `additive`, recomputing `ratio` as Σnum / Σden, keeping `snapshot` via `last()`, and refusing `nonAdditive`).",
       "signature": "rollup(frame, { by?, orderBy?, limit? })",
       "example": "rollup(byYearAndType, { by: [\"type\"] })"
     },

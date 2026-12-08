@@ -336,3 +336,94 @@ test("S1, S7, S10, S20 [fixture]: annotated uniqueKeys supplies uniqueness evide
   assert.deepEqual(inferredJoin.ledger().entries, []);
 });
 
+test("L7, S1 [fixture]: first()/last() without orderBy compile to anyOrNull() when partition + pinned columns cover a unique key set (§8.4, #380)", () => {
+  const { trades } = tables();
+  // 1) Assumed law.unique("sym") + groupBy("sym") + last() without orderBy or eventTime.
+  const assumedGrouped = trades
+    .withRoles({ dimensions: [["sym", { enabled: true }]], measures: [["qty", { kind: "additive" }], ["px", { kind: "nonAdditive" }]] })
+    .expect(law.unique("sym"), { assume: true })
+    .groupBy("sym")
+    .agg((r: any) => ({ qty: r.qty.sum(), px: r.px.last() }));
+  assert.equal(compiled(assumedGrouped), "SQL");
+  assert.match(assumedGrouped.sql().sql, /\banyOrNull\(_chdf_0\.`px`\) AS `px`/);
+  assert.equal(assumedGrouped.ledger().entries[0]?.source, "law");
+
+  // 2) Annotated uniqueKeys on entityKeys ("sym") works identically (including loaded IR against catalog).
+  const keyedTrades = tables({ entityKeys: ["sym"], uniqueKeys: true }).trades;
+  const keyedGrouped = keyedTrades.groupBy("sym").agg((r: any) => ({ f: r.px.first() }));
+  assert.equal(compiled(keyedGrouped), "SQL");
+  assert.equal(keyedGrouped.ledger().entries[0]?.source, "uniqueKeys");
+  const reloaded = (catalog(snapshot({ inferred: {}, annotated: { entityKeys: ["sym"], uniqueKeys: true } }, NONE)) as any).frame(read(keyedGrouped));
+  assert.equal(reloaded.sql().sql, keyedGrouped.sql().sql);
+
+  // 3) Proved uniqueness from an earlier groupBy("sym") compiles first()/last() without orderBy and leaves an empty ledger.
+  const provedGrouped = trades
+    .groupBy("sym")
+    .agg((r: any) => ({ px: r.px.max() }))
+    .groupBy("sym")
+    .agg((r: any) => ({ px: r.px.last() }));
+  assert.equal(compiled(provedGrouped), "SQL");
+  assert.deepEqual(provedGrouped.ledger(), { laws: [], entries: [] });
+
+  // 4) Windowed first()/last().over({ by }) without orderBy also compiles when partition is unique.
+  const windowed = keyedTrades.select((r: any) => ({ sym: r.sym, px: r.px.last().over({ by: "sym" }) }));
+  assert.equal(compiled(windowed), "SQL");
+  assert.match(windowed.sql().sql, /\banyOrNull\(_chdf_0\.`px`\) OVER \(PARTITION BY _chdf_0\.`sym`\)/);
+  assert.equal((catalog(snapshot({ inferred: {}, annotated: { entityKeys: ["sym"], uniqueKeys: true } }, NONE)) as any).frame(read(windowed)).sql().sql, windowed.sql().sql);
+
+  // 5) Pinned constant column satisfies remaining key in law.unique("sym", "ts") so groupBy("ts") + last() compiles.
+  const pinnedGrouped = trades
+    .expect(law.unique("sym", "ts"), { assume: true })
+    .filter((r: any) => r.sym.eq("AAPL"))
+    .groupBy("ts")
+    .agg((r: any) => ({ px: r.px.last() }));
+  assert.equal(compiled(pinnedGrouped), "SQL");
+  assert.match(pinnedGrouped.sql().sql, /\banyOrNull\(_chdf_0\.`px`\) AS `px`/);
+});
+
+test("§8.4 [fixture]: groupBy() preserves upstream unique key subsets and pinned constant columns satisfy totalOrder / limit / limitBy / join (#381)", () => {
+  const { trades, quotes } = tables();
+  const nonUnique = (frame: { advise(): readonly { code: string }[] }) => frame.advise().filter((a) => a.code === "A-NONUNIQUE-ORDER");
+
+  // Upstream law.unique("sym") survives groupBy(["sym", "ts"]) when "sym" remains a bare group key.
+  const groupedSubset = trades
+    .expect(law.unique("sym"), { assume: true })
+    .groupBy(["sym", "ts"])
+    .agg((r: any) => ({ q: r.qty.sum() }))
+    .sortBy("sym")
+    .limit(13);
+  assert.deepEqual(nonUnique(groupedSubset), []);
+
+  // Upstream proved uniqueness survives renamed bare group keys too, while bucketed resample does not preserve non-bucket uniqueness.
+  const provedSubset = trades
+    .groupBy("sym")
+    .agg((r: any) => ({ q: r.qty.sum(), ts: r.ts.max() }))
+    .groupBy((r: any) => ({ s: r.sym, ts: r.ts }))
+    .agg((r: any) => ({ q: r.q.sum() }))
+    .expect(law.unique("s"));
+  assert.equal(provedSubset.ledger().laws[0]?.verdict, "proved");
+
+  // Pinned constant column via filter(eq) makes remaining key unique for sortBy().limit() and limitBy().
+  const filteredSort = trades
+    .expect(law.unique("sym", "ts"), { assume: true })
+    .filter((r: any) => r.sym.eq("AAPL"))
+    .sortBy("ts")
+    .limit(13);
+  assert.deepEqual(nonUnique(filteredSort), []);
+
+  const filteredLimitBy = trades
+    .expect(law.unique("sym", "ts", "seq"), { assume: true })
+    .filter((r: any) => r.sym.eq("AAPL"))
+    .sortBy("seq")
+    .limitBy(2, { by: "ts" });
+  assert.deepEqual(nonUnique(filteredLimitBy), []);
+
+  // Keyless agg() (at most 1 output row) followed by limit() does not raise A-NONUNIQUE-ORDER.
+  const keylessLimit = trades.agg((r: any) => ({ q: r.qty.sum() })).limit(1);
+  assert.deepEqual(nonUnique(keylessLimit), []);
+
+  // Pinned column on right side of join eliminates A-FANOUT when join key + pinned column cover unique key.
+  const pinnedRight = quotes.expect(law.unique("sym", "ts"), { assume: true }).filter((r: any) => r.ts.eq("2026-01-01T00:00:00Z"));
+  assert.deepEqual(trades.leftJoin(pinnedRight, { on: "sym", suffix: "_q" }).advise().filter((a: { code: string }) => a.code === "A-FANOUT"), []);
+});
+

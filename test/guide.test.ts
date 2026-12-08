@@ -245,9 +245,15 @@ test("L10 [fixture]: chdf/guide lookupDoc, searchDocs, functionDocs, help, and c
   const countHits = lookupDoc("count");
   assert.ok(countHits.some((h) => h.category === "constructor") && countHits.some((h) => h.category === "operator"));
 
-  // Case-insensitive token search
+  // Case-insensitive token search and domain synonym/stem matching (#379)
   const rollingHits = searchDocs("rolling");
   assert.ok(rollingHits.some((h) => h.name === "roll") && rollingHits.some((h) => h.name === "ts.rollingStats"));
+  const additivityHits = searchDocs("additivity").map((h) => h.name);
+  assert.ok(additivityHits.includes("withRoles") && additivityHits.includes("rollup") && additivityHits.includes("createModel"));
+  const nonAdditiveHits = searchDocs("nonAdditive").map((h) => h.name);
+  assert.ok(nonAdditiveHits.includes("withRoles") && nonAdditiveHits.includes("rollup") && nonAdditiveHits.includes("createModel"));
+  assert.deepEqual(searchDocs("non-additive").map((h) => h.name), nonAdditiveHits);
+  assert.ok(searchDocs("uniqueness").some((h) => h.name === "expect"));
 
   // Formatted help() for known, near-match, unknown, and full guide
   const wavgHelp = help("wavg");

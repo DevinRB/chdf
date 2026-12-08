@@ -44,6 +44,8 @@ export interface Proof {
   readonly totalOrder?: boolean;
   /** Column names from the active sortBy order (present when an explicit sort is still in force). */
   readonly orderCols?: readonly string[];
+  /** Order-dependent agg nodes whose empty orderBy is proved total by partition uniqueness alone (S1, §8.4). */
+  readonly uniqueOrdered?: ReadonlySet<Node>;
 }
 
 export const NO_PROOF: Proof = Object.freeze({ unique: Object.freeze([]), laws: Object.freeze([]), entries: Object.freeze([]), refused: undefined, totalOrder: false });
@@ -95,6 +97,8 @@ interface Site {
   readonly orderBy: readonly SortKey[];
   /** `rank` and `denseRank` need an order and not a total one: rows that tie share a place, however they are taken (decision 0073). */
   readonly partial?: true;
+  readonly kernel?: string;
+  readonly node?: Node;
 }
 
 const KERNEL: Readonly<Record<string, string>> = { first: "first", last: "last", ewm: "ewm", rowNumber: "rowNumber", rank: "rank", denseRank: "denseRank" };
@@ -123,7 +127,7 @@ function sites(root: Node, partition: readonly string[], out: Site[]): void {
       todo.push([node.body, by]);
       continue;
     }
-    if (node.kind === "agg" && KERNEL[node.kernel] !== undefined) out.push({ what: `${node.kernel}(${node.args[0] ? describe(node.args[0]) : ""})`, partition: within, orderBy: node.options.orderBy ?? [], ...(node.kernel === "rank" || node.kernel === "denseRank" ? { partial: true as const } : {}) });
+    if (node.kind === "agg" && KERNEL[node.kernel] !== undefined) out.push({ what: `${node.kernel}(${node.args[0] ? describe(node.args[0]) : ""})`, partition: within, orderBy: node.options.orderBy ?? [], ...(node.kernel === "rank" || node.kernel === "denseRank" ? { partial: true as const } : {}), kernel: node.kernel, node });
     for (const inner of Object.values(node)) todo.push([inner, within]);
   }
 }
@@ -182,7 +186,7 @@ export function meets(node: Extract<PlanNode, { kind: "join" }>, right: Proof, f
   // NULL-safe, every NULL key meets every other: only a set the algebra proves takes NULL as one value (S5); what is assumed or
   // checked says nothing of NULLs.
   const sets = node.nullsEqual ? right.unique.filter((one) => one.verdict === "proved") : [...right.unique, ...declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }))];
-  return cover<{ keys: readonly string[]; source?: RoleSource; what?: string }>(sets, new Set(node.on));
+  return cover<{ keys: readonly string[]; source?: RoleSource; what?: string }>(sets, new Set([...node.on, ...facts.pinned]));
 }
 
 /**
@@ -190,7 +194,7 @@ export function meets(node: Extract<PlanNode, { kind: "join" }>, right: Proof, f
  * When absent, the pick appends the selected columns as a deterministic fallback tie-break and raises `A-NONUNIQUE-ORDER`.
  */
 export function picksUnique(node: Extract<PlanNode, { kind: "latestBy" }>, input: Proof, facts: Facts): (Unique & { source?: RoleSource; what?: string }) | undefined {
-  const columns = new Set([...node.key.flatMap((k) => columnOf(k) ?? []), ...node.orderBy.flatMap((k) => columnOf(k.expr) ?? [])]);
+  const columns = new Set([...node.key.flatMap((k) => columnOf(k) ?? []), ...node.orderBy.flatMap((k) => columnOf(k.expr) ?? []), ...facts.pinned]);
   const sets = [...input.unique, ...declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }))];
   return cover<{ keys: readonly string[]; source?: RoleSource; what?: string }>(sets, columns);
 }
@@ -202,7 +206,7 @@ export function picksUnique(node: Extract<PlanNode, { kind: "latestBy" }>, input
  */
 export function asofPicksUnique(node: Extract<PlanNode, { kind: "asofJoin" }>, right: Proof, facts: Facts): (Unique & { source?: RoleSource; what?: string }) | undefined {
   if (node.tieBreak === "unique") return { keys: [...node.on, node.time[1]], verdict: "assumed" };
-  const columns = new Set([...node.on, node.time[1], ...node.tieBreak.flatMap((k) => columnOf(k.expr) ?? [])]);
+  const columns = new Set([...node.on, node.time[1], ...node.tieBreak.flatMap((k) => columnOf(k.expr) ?? []), ...facts.pinned]);
   const sets = [...right.unique, ...declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }))];
   return cover<{ keys: readonly string[]; source?: RoleSource; what?: string }>(sets, columns);
 }
@@ -210,9 +214,16 @@ export function asofPicksUnique(node: Extract<PlanNode, { kind: "asofJoin" }>, r
 /** Whether a `limitBy` has a total order within each `by` group (S1, §8.4, decision 0093). */
 export function limitByTotal(node: Extract<PlanNode, { kind: "limitBy" }>, input: Proof, facts: Facts): boolean {
   if (input.orderCols === undefined) return false;
-  const columns = new Set([...node.by, ...input.orderCols]);
+  const columns = new Set([...node.by, ...input.orderCols, ...facts.pinned]);
   const sets = [...input.unique, ...declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }))];
   return cover(sets, columns) !== undefined;
+}
+
+/** Whether a `limit` is deterministic: either an explicit total order holds or pinned columns already cover a unique key set (e.g. keyless agg). */
+export function limitTotal(input: Proof, facts: Facts): boolean {
+  if (input.totalOrder) return true;
+  const roles = declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }));
+  return cover([...input.unique, ...roles], facts.pinned) !== undefined;
 }
 
 /**
@@ -241,7 +252,20 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], 
       return through(from, (column) => to.get(column) ?? column);
     }
     // A group is one row: its keys, and its bucket, tell the rows apart. With no key there is one row.
-    case "aggregate": return [{ keys: [...(node.bucket ? [columnOf(node.bucket.on)!] : []), ...node.keys.map(([name]) => name)], verdict: "proved" }];
+    // Non-bucketed groupBy also preserves upstream unique sets whose columns remain as bare group keys.
+    case "aggregate": {
+      const groupKeys = [...(node.bucket ? [columnOf(node.bucket.on)!] : []), ...node.keys.map(([name]) => name)];
+      const base: Unique = { keys: groupKeys, verdict: "proved" };
+      if (node.bucket !== null) return [base];
+      const to = new Map<string, string>();
+      for (const [name, key] of node.keys) {
+        const col = columnOf(key);
+        if (col !== undefined && (!to.has(col) || name === col)) to.set(col, name);
+      }
+      const groupSet = new Set(groupKeys);
+      const kept = through(from, (col) => to.get(col)).filter((one) => !(one.keys.length === groupSet.size && one.keys.every((k) => groupSet.has(k))));
+      return [base, ...kept];
+    }
     case "distinct": return [...from, { keys: cols.map((col) => col.name), verdict: "proved" }];
     case "latestBy": {
       const keys = node.key.map(columnOf);
@@ -370,24 +394,41 @@ export function prove(
   }
 
   // An order-dependent operation needs an order that is total within its partition (S1, L7).
+  const uniqueOrdered = new Set<Node>();
   if (own) {
     const found: Site[] = [];
     for (const [expr, partition] of expressions(node)) sites(expr, partition, found);
     for (const site of found) {
+      const roles = declared(own).map((one) => ({ ...one, verdict: "assumed" as const }));
+      const evidence = [...from.unique, ...roles];
       const order = site.orderBy.length ? site.orderBy.flatMap((key) => columnOf(key.expr) ?? []) : own.roles.eventTime !== undefined ? [own.roles.eventTime, ...(own.roles.tieBreakSeq !== undefined ? [own.roles.tieBreakSeq] : [])] : undefined;
       if (order === undefined) {
+        if (!site.partial && (site.kernel === "first" || site.kernel === "last")) {
+          const best = cover<{ keys: readonly string[]; source?: RoleSource; what?: string }>(evidence, new Set([...site.partition, ...own.pinned]));
+          if (best) {
+            if (best.source) rely({ verdict: "assumed", source: best.source, what: best.what!, verb });
+            if (site.node) uniqueOrdered.add(site.node);
+            continue;
+          }
+        }
         refused ??= new ChdfError("E-ORDER", `${capital(site.what)} requires an explicit row order, but no orderBy was given and the frame has no eventTime role (S1).`, { suggestion: "Pass orderBy, or declare eventTime and tieBreakSeq roles." });
         continue;
       }
       if (site.partial) continue;
-      const columns = new Set([...site.partition, ...order]);
+      if (!site.orderBy.length && (site.kernel === "first" || site.kernel === "last")) {
+        const partBest = cover<{ keys: readonly string[]; source?: RoleSource; what?: string }>(evidence, new Set([...site.partition, ...own.pinned]));
+        if (partBest) {
+          if (partBest.source) rely({ verdict: "assumed", source: partBest.source, what: partBest.what!, verb });
+          if (site.node) uniqueOrdered.add(site.node);
+          continue;
+        }
+      }
+      const columns = new Set([...site.partition, ...order, ...own.pinned]);
       // The order a builder wrote where none was given is the frame's event time and tie-break (§8.5), and is named so.
       const clock = own.roles.eventTime !== undefined ? [own.roles.eventTime, ...(own.roles.tieBreakSeq !== undefined ? [own.roles.tieBreakSeq] : [])] : [];
       const theirs = clock.length > 0 && site.orderBy.length === clock.length && site.orderBy.every((key, i) => key.expr.kind === "col" && key.expr.name === clock[i] && key.dir === "asc" && key.nulls === "last");
       const named = ` (from the frame's eventTime${clock.length > 1 ? " and tieBreakSeq" : ""}${site.orderBy.length ? "" : ", since no orderBy was given"})`;
       const ordered = !order.length ? "its expression-only orderBy (which references no columns)" : `orderBy ${listed(order)}${!site.orderBy.length || theirs ? named : ""}`;
-      const roles = declared(own).map((one) => ({ ...one, verdict: "assumed" as const }));
-      const evidence = [...from.unique, ...roles];
       const best = cover<{ keys: readonly string[]; source?: RoleSource; what?: string }>(evidence, columns);
       if (!best) {
         const within = site.partition.length ? `partition ${listed(site.partition)} and ${ordered}` : ordered;
@@ -462,7 +503,7 @@ export function prove(
     const sortCols = node.keys.flatMap((k) => columnOf(k.expr) ?? []);
     const roles = own ? declared(own).map((one) => ({ ...one, verdict: "assumed" as const })) : [];
     orderCols = Object.freeze(sortCols);
-    totalOrder = cover([...from.unique, ...roles], new Set(sortCols)) !== undefined;
+    totalOrder = cover([...from.unique, ...roles], new Set([...sortCols, ...(own?.pinned ?? [])])) !== undefined;
   } else if (node.kind === "filter" || node.kind === "limit" || node.kind === "limitBy" || node.kind === "expect" || node.kind === "annotate") {
     totalOrder = from.totalOrder === true;
     orderCols = from.orderCols;
@@ -489,7 +530,7 @@ export function prove(
       }
     }
   }
-  return Object.freeze({ unique: Object.freeze(set), laws: Object.freeze(laws), entries: Object.freeze([...entries, ...others]), refused, ...(before ? { before } : {}), totalOrder, ...(orderCols !== undefined ? { orderCols } : {}) });
+  return Object.freeze({ unique: Object.freeze(set), laws: Object.freeze(laws), entries: Object.freeze([...entries, ...others]), refused, ...(before ? { before } : {}), totalOrder, ...(orderCols !== undefined ? { orderCols } : {}), ...(uniqueOrdered.size ? { uniqueOrdered } : {}) });
 }
 
 const capital = (text: string): string => (/^[a-zA-Z]+\(/.test(text) ? text : text[0]!.toUpperCase() + text.slice(1));
