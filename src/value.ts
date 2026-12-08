@@ -192,7 +192,7 @@ const show = (value: unknown): string => {
 };
 
 /** The one canonical spelling of `value` as a `rt`, or an error that says why not. */
-export function canonical(value: unknown, rt: RType, what = "The column"): string {
+export function canonical(value: unknown, rt: RType, what = "The column"): Canonical {
   switch (rt.kind) {
     case "int":
       return integer(value, rt, what);
@@ -219,6 +219,23 @@ export function canonical(value: unknown, rt: RType, what = "The column"): strin
     case "uuid":
     case "ip":
       return text(value, rt, what);
+    case "array": {
+      if (!Array.isArray(value)) return fail("E-TYPE", `${what} is ${rt.text}, and ${show(value)} is not an array.`);
+      const item = rt.item;
+      if (!item || !item.text || item.kind === "array" || item.kind === "map" || item.kind === "opaque" || item.kind === "any") {
+        return fail("E-TYPE", `${what} has type ${rt.text} and cannot accept an array literal here.`);
+      }
+      const base: RType = item.nullable ? { ...item, nullable: false } : item;
+      return Object.freeze(
+        value.map((el, i): Canonical => {
+          if (el === null) {
+            if (!item.nullable) return fail("E-TYPE", `${what}[${i}] is ${item.text}, and null is not allowed (use t.Nullable(...)).`);
+            return null;
+          }
+          return canonical(el, base, `${what}[${i}]`);
+        }),
+      );
+    }
     default:
       return fail("E-TYPE", `${what} has type ${rt.text || "unknown"} and cannot accept a literal here.`, {
         suggestion: "Give the frame a schema with tableRef(database, table, columns).",

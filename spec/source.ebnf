@@ -57,8 +57,8 @@ operand        = typed | column | parameter | lambda | call | list | record
 (* Where its NULLs go, the last said. *)
 order          = ( "asc" | "desc" ), ws, none, { ws, ".", ws, ( "nullsFirst" | "nullsLast" ), ws, none } ;
 
-(* A literal is its canonical text and its type, which the server writes: 10:Float64, 'SPY':String. *)
-typed          = ( number | string ), ws, ":", ws, type ;
+(* A literal is its canonical text and its type, which the server writes: 10:Float64, 'SPY':String, ['1', '2']:Array(Int64). *)
+typed          = ( number | string | list ), ws, ":", ws, type ;
 (* A column by its name, and on one side of a join by its side. A name that is a keyword is in backquotes. *)
 column         = ( word - reserved | backquoted ), [ "@", ( "left" | "right" ) ]
                | ( "fn" | "aggFn" ), "@", ( "left" | "right" ) ;

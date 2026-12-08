@@ -261,6 +261,10 @@ function fromLiteral(typeText: string, value: unknown): TypedVal {
   const dtype = parseDtype(typeText);
   const base = unwrapDtype(dtype);
   if (value === null) return { v: null, base };
+  if (base.kind === "array" && Array.isArray(value)) {
+    const itemText = dtypeToText(base.item);
+    return { v: value.map((el) => fromLiteral(itemText, el).v), base };
+  }
   const text = String(value);
   switch (base.kind) {
     case "int":

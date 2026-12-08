@@ -60,7 +60,7 @@ export const BUILTINS = {
   "bytes.len": shapeOf(""), "bytes.slice": shapeOf("Int64 Int64?"),
   "dt.floor": shapeOf("", "every! tz"), "dt.diff": shapeOf("expr", "unit!"),
   "dt.year": shapeOf("", "tz"), "dt.month": shapeOf("", "tz"), "dt.day": shapeOf("", "tz"), "dt.hour": shapeOf("", "tz"), "dt.minute": shapeOf(""), "dt.second": shapeOf(""),
-  "arr.len": shapeOf(""), "arr.at": shapeOf("Int64"), "arr.contains": shapeOf("lit"), "arr.map": shapeOf("fn"), "arr.filter": shapeOf("fn"),
+  "arr.len": shapeOf(""), "arr.at": shapeOf("expr"), "arr.contains": shapeOf("lit"), "arr.map": shapeOf("fn"), "arr.filter": shapeOf("fn"), "arr.sum": shapeOf(""),
   keys: shapeOf(""), plus: shapeOf("", "length!"), minus: shapeOf("", "length!"), round: shapeOf("", "decimals"),
   ln: shapeOf(""), exp: shapeOf(""), sqrt: shapeOf(""), erf: shapeOf(""), erfc: shapeOf(""),
 } as const satisfies Record<string, BuiltinShape>;
@@ -1076,7 +1076,19 @@ export class Ex {
     const item = this.rt.item ?? ANY;
     return freeze({
       len: takes("arr.len", 0, () => this.#builtin("arr.len", "array", "an array", UINT64)),
-      at: takes("arr.at", 1, (index: unknown) => this.#builtin("arr.at", "array", "an array", nullable(item), [argument("arr.at", 1, index)])),
+      at: takes("arr.at", 1, (index: unknown) => {
+        let idxNode: Node;
+        if (index instanceof Ex) {
+          if (index.grain !== "row") fail("E-COMBO", "arr.at() index must be a row expression.");
+          if (index.rt.kind !== "int" && index.rt.kind !== "any") {
+            fail("E-TYPE", `arr.at() index must be an integer expression, not ${name(index.rt)}.`);
+          }
+          idxNode = index.node;
+        } else {
+          idxNode = lit(index, t.Int64.rt);
+        }
+        return this.#builtin("arr.at", "array", "an array", nullable(item), [idxNode]);
+      }),
       contains: takes("arr.contains", 1, (value: unknown) => this.#builtin("arr.contains", "array", "an array", BOOL, [argument("arr.contains", 1, value, item)])),
       map: takes("arr.map", 1, (fn: unknown) => {
         const { lambda, body } = this.#lambda("arr.map", fn);
@@ -1086,6 +1098,13 @@ export class Ex {
         const { lambda, body } = this.#lambda("arr.filter", fn);
         if (!isBool(body.rt)) fail("E-TYPE", `arr.filter() callback must return a boolean expression, not ${name(body.rt)}.`);
         return this.#builtin("arr.filter", "array", "an array", this.rt, [lambda]);
+      }),
+      sum: takes("arr.sum", 0, () => {
+        if (this.rt.kind === "array" && !isNumeric(item) && item.kind !== "bool" && item.kind !== "any") {
+          fail("E-TYPE", `arr.sum() requires an Array of numeric or Bool elements, not ${name(this.rt)}.`);
+        }
+        const outRt = item.kind === "any" ? ANY : sumType(item);
+        return this.#builtin("arr.sum", "array", "an array", nullable(outRt, this.rt.nullable));
       }),
     });
   }

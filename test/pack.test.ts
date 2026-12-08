@@ -173,6 +173,7 @@ import { seal, pruneHashes } from "@chdf/chdf/seal";
 import {
   qf,
   bsPrice,
+  withBsGreeks,
   diff,
   solveRoot,
   eventVol,
@@ -287,15 +288,18 @@ const qfFramed = trades
   }))
   .pipe(solveRoot({ as: "root_x", f: (r, x) => x.mul(x).sub(r.price), initial: 10, iterations: 4 }))
   .pipe(bondYtm({ price: "b_px", couponRate: 0.05, maturity: 5, iterations: 4 }))
-  .pipe(zSpread({ price: "b_px", couponRate: 0.05, maturity: 5, zeroRate: 0.03, iterations: 4 }))
+  .pipe(withBsGreeks({ spot: "price", strike: 100, rate: 0.05, vol: 0.2, time: 1, prefix: "bs_" }))
+  .pipe(zSpread({ price: "b_px", couponRate: 0.05, maturity: 5, zeroRate: 0.03, iterations: 4, nullOnNonConverged: true }))
   .pipe(volRegime({ price: "price", on: "ts", by: "sym", rows: 10, step: 2 }))
   .pipe(volTargetWeights({ price: "price", on: "ts", by: "sym", rows: 5, method: "simple" }))
   .pipe(rollingBeta({ assetReturn: "price", factorReturn: "qty", on: "ts", by: "sym", rows: 5 }));
 assert.ok(qfFramed.sql().sql.includes("root_x_converged"));
 assert.ok(qfFramed.sql().sql.includes("ytm_converged"));
+assert.ok(qfFramed.sql().sql.includes("bs_vega"));
 assert.ok(qfFramed.sql().sql.includes("z_spread_converged"));
 assert.ok(qfFramed.sql().sql.includes("trend_ratio"));
 assert.equal(qf.bsPrice, bsPrice);
+assert.equal(qf.withBsGreeks, withBsGreeks);
 assert.equal(qf.eventVol, eventVol);
 assert.equal(qf.bondPrice, bondPrice);
 assert.equal(qf.mertonCredit, mertonCredit);
@@ -611,6 +615,7 @@ import {
   qf,
   bsPrice,
   bsGreeks,
+  withBsGreeks,
   diff,
   grad,
   solveRoot,
@@ -648,6 +653,7 @@ import {
   calmar,
   informationRatio,
   type BsGreeks,
+  type WithBsGreeksOptions,
   type QfFloatExpr,
   type EventVolResult,
   type OptionPnlDecompResult,
@@ -820,16 +826,18 @@ const qfCheck = trades.assign((r) => {
     mcPd: mc.riskNeutralPd,
   };
 });
+const bsOpts: WithBsGreeksOptions = { spot: "price", strike: 100, rate: 0.05, vol: 0.2, time: 1, prefix: "bs_" };
 const qfPiped = trades
   .pipe(drawdown({ value: "price", on: "ts", by: "sym" }))
   .pipe(realizedVol({ price: "price", on: "ts", by: "sym", rows: 5, zeroMean: true }))
   .pipe(volRegime({ price: "price", on: "ts", by: "sym", rows: 10, step: 2 }))
   .pipe(parkinsonVol({ high: "price", low: "qty", on: "ts", by: "sym", rows: 5 }))
-  .pipe(solveRoot({ as: "r", f: (r, x) => x.sub(r.price), initial: 1 }))
-  .pipe(impliedVol({ price: "price", spot: 100, strike: 100, rate: 0.05, time: 1 }))
-  .pipe(bondYtm({ price: "price", couponRate: 0.05, maturity: 5 }))
-  .pipe(zSpread({ price: "price", couponRate: 0.05, maturity: 5, zeroRate: 0.03 }))
-  .pipe(zSpread({ price: "price", cashFlows: [{ time: 1, cashFlow: 105, zeroRate: 0.04 }] }))
+  .pipe(withBsGreeks(bsOpts))
+  .pipe(solveRoot({ as: "r", f: (r, x) => x.sub(r.price), initial: 1, nullOnNonConverged: true }))
+  .pipe(impliedVol({ price: "price", spot: 100, strike: 100, rate: 0.05, time: 1, nullOnNonConverged: false }))
+  .pipe(bondYtm({ price: "price", couponRate: 0.05, maturity: 5, nullOnNonConverged: true }))
+  .pipe(zSpread({ price: "price", couponRate: 0.05, maturity: 5, zeroRate: 0.03, nullOnNonConverged: true }))
+  .pipe(zSpread({ price: "price", cashFlows: [{ time: 1, cashFlow: 105, zeroRate: 0.04 }], nullOnNonConverged: false }))
   .pipe(volTargetWeights({ price: "price", on: "ts", by: "sym", rows: 5, targetVol: 0.12, maxLeverage: 2 }))
   .pipe(rollingBeta({ assetReturn: "price", factorReturn: "qty", on: "ts", by: "sym", rows: 5 }));
 const spans = tableRef("otel", "otel_traces", {

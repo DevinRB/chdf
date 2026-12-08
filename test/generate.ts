@@ -364,7 +364,7 @@ function argument(arg: Arg, row: Row, left?: Row, lam?: Ex): unknown {
 /** The methods a formula writes as operators (spec §5.4). */
 const OPERATORS: Readonly<Record<string, string>> = { add: "+", sub: "-", mul: "*", div: "/", mod: "%", pow: "^", eq: "=", ne: "!=", lt: "<", le: "<=", gt: ">", ge: ">=", and: "and", or: "or" };
 /** The built-ins a formula calls with their receiver first, where their arguments are values. */
-const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "str.concat", "bytes.len", "bytes.slice", "arr.len", "arr.at", "arr.contains", "keys", "plus", "minus", "round", "ln", "exp", "sqrt", "erf", "erfc"]);
+const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "str.concat", "bytes.len", "bytes.slice", "arr.len", "arr.at", "arr.contains", "arr.sum", "keys", "plus", "minus", "round", "ln", "exp", "sqrt", "erf", "erfc"]);
 
 /**
  * `x` written as a formula and read by `expr` (spec §5.4, decision 0059), held to the tree its fluent form builds: an operator
@@ -1399,7 +1399,9 @@ export function exprCase(seed: number, options: Omit<Options, "accept" | "types"
   };
 
   const arrExpr = (): X | undefined => {
-    const k = Math.floor(next() * 5);
+    const canSum = aRt.item!.kind === "int" || aRt.item!.kind === "float" || aRt.item!.kind === "decimal" || aRt.item!.kind === "bool";
+    const k = Math.floor(next() * (canSum ? 6 : 5));
+    if (k === 5) return valid(call("arr.sum", col("a")));
     if (k === 0) return valid(call("arr.len", col("a")));
     if (k === 1) return valid(call("arr.at", col("a"), { v: pick([-2, -1, 0, 1, 2, 5]) }));
     if (k === 2) {

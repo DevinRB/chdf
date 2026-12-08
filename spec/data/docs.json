@@ -634,7 +634,7 @@
       "example": "r.tags.arr.len()"
     },
     "arr.at": {
-      "summary": "Read the 1-based element at `index` from an array (returns `NULL` if out of bounds).",
+      "summary": "Read the 1-based element at `index` (literal or integer expression) from an array (returns `NULL` if out of bounds).",
       "example": "r.tags.arr.at(1)"
     },
     "arr.contains": {
@@ -648,6 +648,10 @@
     "arr.filter": {
       "summary": "Keep only elements of an array matching a typed boolean callback.",
       "example": "r.scores.arr.filter((s) => s.gt(0))"
+    },
+    "arr.sum": {
+      "summary": "Sum elements of a numeric or Bool array (`0` when empty; ignores `NULL` elements).",
+      "example": "r.scores.arr.sum()"
     },
     "keys": {
       "summary": "Return an array of all keys present in a `Map` column.",

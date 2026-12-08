@@ -19,7 +19,7 @@ const code = (fn: () => unknown): string => {
   return "no error";
 };
 
-const text = (value: unknown, type: TypeSpecImpl): string => canonical(value, type.rt);
+const text = (value: unknown, type: TypeSpecImpl): string => canonical(value, type.rt) as string;
 
 /** Canonical text read back into a value a user could have written, by the plainest reader there is for each kind. */
 function back(canon: string, rt: RType): unknown {
@@ -140,7 +140,7 @@ test("§3.1 rule 3, S15, S23: out-of-range or mismatched literals fail with E-TY
     [t.IPv4, "256.0.0.1"], [t.IPv4, "001.2.3.4"], [t.IPv4, "1.2.3"], [t.IPv4, "1.2.3.4 "], [t.IPv4, "::1"],
     [t.IPv6, "1.2.3.4"], [t.IPv6, "1::2::3"], [t.IPv6, ":::"], [t.IPv6, "12345::"], [t.IPv6, "1:2:3:4:5:6:7"], [t.IPv6, "1:2:3:4:5:6:7:8:9"], [t.IPv6, "1:2:3:4:5:6:7:8::"],
     [t.IPv6, "::ffff:1.2.3.256"], [t.IPv6, "::g"], [t.IPv6, "::1%eth0"], [t.IPv6, ""],
-    [t.Array(t.UInt8), [1]], [t.Map(t.String, t.UInt8), {}], [t.opaque("JSON"), "{}"],
+    [t.Array(t.UInt8), 1], [t.Array(t.UInt8), [256]], [t.Array(t.Array(t.UInt8)), [[1]]], [t.Map(t.String, t.UInt8), {}], [t.opaque("JSON"), "{}"],
   ];
   for (const [type, value] of refused) {
     assert.equal(code(() => text(value, type)), "E-TYPE", `${inspect(value)} as ${type.text}`);

@@ -29,6 +29,7 @@ import type {
   RowOf,
   Schema,
   TAny,
+  TArray,
   TBool,
   TDecimal,
   TFloat,
@@ -106,6 +107,25 @@ export interface BsGreeks {
   readonly speed: QfFloatExpr;
 }
 
+export interface WithBsGreeksOptions {
+  /** Column name or constant for underlying spot price. */
+  readonly spot: string | number;
+  /** Column name or constant for option strike price. */
+  readonly strike: string | number;
+  /** Column name or constant for risk-free rate (annualized continuous). */
+  readonly rate: string | number;
+  /** Column name or constant for option volatility (annualized). */
+  readonly vol: string | number;
+  /** Column name or constant for time to maturity in years. */
+  readonly time: string | number;
+  /** `"call"`, `"put"`, or column name holding `"call"` / `"put"` (default `"call"`). */
+  readonly kind?: "call" | "put" | string;
+  /** Optional column name or constant for continuous dividend yield (default `0`). */
+  readonly dividend?: string | number;
+  /** Optional output column prefix (default `""`), emitting `<prefix>price`, `<prefix>delta`, `<prefix>gamma`, `<prefix>vega`, `<prefix>theta`, `<prefix>rho`, `<prefix>vanna`, `<prefix>volga`, `<prefix>charm`, `<prefix>speed`. */
+  readonly prefix?: string;
+}
+
 export interface SolveRootOptions<S extends Schema = DynamicSchema> {
   /** Output column base name (default `"value"`, producing `"value"`, `"residual"`, `"converged"`; when set to e.g. `"iv"`, produces `"iv"`, `"iv_residual"`, `"iv_converged"`). */
   readonly as?: string;
@@ -125,6 +145,8 @@ export interface SolveRootOptions<S extends Schema = DynamicSchema> {
   readonly min?: QfNumInput;
   /** Optional upper clamp bound for iterates. */
   readonly max?: QfNumInput;
+  /** When `true`, emit `NULL` in `<as>` for non-converged rows while preserving `<as>_residual` and `<as>_converged = false` (default `false`). */
+  readonly nullOnNonConverged?: boolean;
 }
 
 export interface ImpliedVolOptions {
@@ -154,6 +176,8 @@ export interface ImpliedVolOptions {
   readonly iterations?: number;
   /** Absolute price residual tolerance (default `1e-8`). */
   readonly tolerance?: number;
+  /** When `true` (default), emit `NULL` in `<as>` for non-converged rows so clamped boundaries never poison downstream aggregates. */
+  readonly nullOnNonConverged?: boolean;
 }
 
 export interface ExecutionVsMidOptions {
@@ -434,6 +458,8 @@ export interface BondYtmOptions {
   readonly iterations?: number;
   /** Absolute price residual tolerance (default `1e-8`). */
   readonly tolerance?: number;
+  /** When `true` (default), emit `NULL` in `<as>` for non-converged rows so clamped boundaries never poison downstream aggregates. */
+  readonly nullOnNonConverged?: boolean;
 }
 
 export interface ForwardRateOptions {
@@ -525,6 +551,8 @@ export interface ZSpreadCommonOptions {
   readonly iterations?: number;
   /** Absolute price residual tolerance (default `1e-8`). */
   readonly tolerance?: number;
+  /** When `true` (default), emit `NULL` in `<as>` for non-converged rows so clamped boundaries never poison downstream aggregates. */
+  readonly nullOnNonConverged?: boolean;
 }
 
 export interface ZSpreadBondOptions extends ZSpreadCommonOptions {
@@ -651,6 +679,7 @@ export interface QfNamespace {
   readonly normCdf: typeof normCdf;
   readonly bsPrice: typeof bsPrice;
   readonly bsGreeks: typeof bsGreeks;
+  readonly withBsGreeks: typeof withBsGreeks;
   readonly solveRoot: typeof solveRoot;
   readonly impliedVol: typeof impliedVol;
   readonly executionVsMid: typeof executionVsMid;
@@ -1091,6 +1120,212 @@ export const bsGreeks: (opts: BsOptions) => BsGreeks = takes("qf.bsGreeks", 1, (
   return Object.freeze({ price, delta, gamma, vega, theta, rho, vanna, volga, charm, speed });
 });
 
+/**
+ * Staged Black-Scholes-Merton pricing & analytical Greeks `FrameFn`: materializes `sqrtT`, `discR`,
+ * `discQ`, `d1`, `d2`, `pdfD1`, `nd1`, and `nd2` once per row in `.assign()` before computing all 10
+ * Greeks (`<prefix>price`, `<prefix>delta`, `<prefix>gamma`, `<prefix>vega`, `<prefix>theta`, `<prefix>rho`,
+ * `<prefix>vanna`, `<prefix>volga`, `<prefix>charm`, `<prefix>speed`) and dropping scratch columns.
+ * Cuts transcendental calls per row from ~83 down to 6–7 while matching `bsGreeks()` to `<1e-12`.
+ */
+export const withBsGreeks: <S extends Schema = DynamicSchema>(opts: WithBsGreeksOptions) => FrameFn<S, DynamicSchema> = takes(
+  "qf.withBsGreeks",
+  1,
+  <S extends Schema = DynamicSchema>(opts: WithBsGreeksOptions): FrameFn<S, DynamicSchema> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.withBsGreeks() takes an options record.");
+    const kindSpec = opts.kind ?? "call";
+    const prefix = opts.prefix ?? "";
+    const outPrice = ident(`${prefix}price`);
+    const outDelta = ident(`${prefix}delta`);
+    const outGamma = ident(`${prefix}gamma`);
+    const outVega = ident(`${prefix}vega`);
+    const outTheta = ident(`${prefix}theta`);
+    const outRho = ident(`${prefix}rho`);
+    const outVanna = ident(`${prefix}vanna`);
+    const outVolga = ident(`${prefix}volga`);
+    const outCharm = ident(`${prefix}charm`);
+    const outSpeed = ident(`${prefix}speed`);
+
+    const colOf = (r: Readonly<Record<string, unknown>>, spec: string | number, label: string): QfFloatExpr =>
+      asFloatExpr(typeof spec === "number" ? spec : (r[ident(spec)] as QfNumInput), label);
+    const pick = (r: Readonly<Record<string, unknown>>, callEx: QfFloatExpr, putEx: QfFloatExpr): QfFloatExpr => {
+      if (kindSpec === "call") return callEx;
+      if (kindSpec === "put") return putEx;
+      const isCall = (r[ident(kindSpec)] as unknown as { eq(v: string): Expr<TBool, boolean> }).eq("call");
+      return when([[isCall, callEx]], putEx) as unknown as QfFloatExpr;
+    };
+
+    const sS = "__qf_bs_s";
+    const sK = "__qf_bs_k";
+    const sR = "__qf_bs_r";
+    const sQ = "__qf_bs_q";
+    const sSig = "__qf_bs_sig";
+    const sT = "__qf_bs_t";
+    const sSqrtT = "__qf_bs_st";
+    const sDiscR = "__qf_bs_dr";
+    const sDiscQ = "__qf_bs_dq";
+    const sLogSK = "__qf_bs_lsk";
+    const sVolSqrtT = "__qf_bs_vst";
+    const sD1 = "__qf_bs_d1";
+    const sD2 = "__qf_bs_d2";
+    const sPdfD1 = "__qf_bs_pdf";
+    const sNd1 = "__qf_bs_nd1";
+    const sNd2 = "__qf_bs_nd2";
+
+    return ((frame: Frame<S>) => {
+      requireColOrConst(frame, opts.spot, { numeric: true, caller: "qf.withBsGreeks", label: "spot" });
+      requireColOrConst(frame, opts.strike, { numeric: true, caller: "qf.withBsGreeks", label: "strike" });
+      requireColOrConst(frame, opts.rate, { numeric: true, caller: "qf.withBsGreeks", label: "rate" });
+      requireColOrConst(frame, opts.vol, { numeric: true, caller: "qf.withBsGreeks", label: "vol" });
+      requireColOrConst(frame, opts.time, { numeric: true, caller: "qf.withBsGreeks", label: "time" });
+      if (opts.dividend !== undefined) requireColOrConst(frame, opts.dividend, { numeric: true, caller: "qf.withBsGreeks", label: "dividend" });
+      if (kindSpec !== "call" && kindSpec !== "put") requireCol(frame, kindSpec, { caller: "qf.withBsGreeks", label: "kind" });
+
+      return frame
+        .untyped()
+        .assign((r) => {
+          const rec = r as unknown as Readonly<Record<string, unknown>>;
+          const S = colOf(rec, opts.spot, "spot");
+          const K = colOf(rec, opts.strike, "strike");
+          const rate = colOf(rec, opts.rate, "rate");
+          const q = opts.dividend !== undefined ? colOf(rec, opts.dividend, "dividend") : (lit(0, t.Float64) as unknown as QfFloatExpr);
+          const sig = colOf(rec, opts.vol, "vol");
+          const T = colOf(rec, opts.time, "time");
+          return {
+            [sS]: S,
+            [sK]: K,
+            [sR]: rate,
+            [sQ]: q,
+            [sSig]: sig,
+            [sT]: T,
+            [sSqrtT]: T.sqrt(),
+            [sDiscR]: rate.mul(T).neg().exp(),
+            [sDiscQ]: opts.dividend !== undefined ? q.mul(T).neg().exp() : lit(1, t.Float64),
+            [sLogSK]: S.div(K).ln(),
+          };
+        })
+        .untyped()
+        .assign((r) => {
+          const sig = r[sSig]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const st = r[sSqrtT]!.cast(t.Float64) as unknown as QfFloatExpr;
+          return { [sVolSqrtT]: sig.mul(st) };
+        })
+        .untyped()
+        .assign((r) => {
+          const rate = r[sR]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const q = r[sQ]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const sig = r[sSig]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const T = r[sT]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const lsk = r[sLogSK]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const vst = r[sVolSqrtT]!.cast(t.Float64) as unknown as QfFloatExpr;
+          return { [sD1]: lsk.add(rate.sub(q).add(sig.mul(sig).mul(0.5)).mul(T)).div(vst) };
+        })
+        .untyped()
+        .assign((r) => {
+          const d1 = r[sD1]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const vst = r[sVolSqrtT]!.cast(t.Float64) as unknown as QfFloatExpr;
+          return { [sD2]: d1.sub(vst) };
+        })
+        .untyped()
+        .assign((r) => {
+          const d1 = r[sD1]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const d2 = r[sD2]!.cast(t.Float64) as unknown as QfFloatExpr;
+          return {
+            [sPdfD1]: normPdf(d1),
+            [sNd1]: normCdf(d1),
+            [sNd2]: normCdf(d2),
+          };
+        })
+        .untyped()
+        .assign((r) => {
+          const rec = r as unknown as Readonly<Record<string, unknown>>;
+          const S = r[sS]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const K = r[sK]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const rate = r[sR]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const q = r[sQ]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const sig = r[sSig]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const T = r[sT]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const st = r[sSqrtT]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const dr = r[sDiscR]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const dq = r[sDiscQ]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const vst = r[sVolSqrtT]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const d2 = r[sD2]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const pdf = r[sPdfD1]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const nd1 = r[sNd1]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const nd2 = r[sNd2]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const nNegD1 = lit(1, t.Float64).sub(nd1) as unknown as QfFloatExpr;
+          const nNegD2 = lit(1, t.Float64).sub(nd2) as unknown as QfFloatExpr;
+
+          const callPx = S.mul(dq).mul(nd1).sub(K.mul(dr).mul(nd2)) as unknown as QfFloatExpr;
+          const putPx = K.mul(dr).mul(nNegD2).sub(S.mul(dq).mul(nNegD1)) as unknown as QfFloatExpr;
+          const callDelta = dq.mul(nd1) as unknown as QfFloatExpr;
+          const putDelta = dq.mul(nd1.sub(1)) as unknown as QfFloatExpr;
+          const gamma = dq.mul(pdf).div(S.mul(vst)) as unknown as QfFloatExpr;
+          const vega = S.mul(dq).mul(pdf).mul(st) as unknown as QfFloatExpr;
+
+          const commonTheta = S.mul(dq).mul(pdf).mul(sig).div(st.mul(2)).neg() as unknown as QfFloatExpr;
+          const callTheta = commonTheta.sub(rate.mul(K).mul(dr).mul(nd2)).add(q.mul(S).mul(dq).mul(nd1)) as unknown as QfFloatExpr;
+          const putTheta = commonTheta.add(rate.mul(K).mul(dr).mul(nNegD2)).sub(q.mul(S).mul(dq).mul(nNegD1)) as unknown as QfFloatExpr;
+
+          const callRho = K.mul(T).mul(dr).mul(nd2) as unknown as QfFloatExpr;
+          const putRho = K.mul(T).mul(dr).mul(nNegD2).neg() as unknown as QfFloatExpr;
+
+          const vanna = dq.mul(pdf).mul(d2).div(sig).neg() as unknown as QfFloatExpr;
+          const charmCommon = dq
+            .mul(pdf)
+            .mul(rate.sub(q).mul(T).mul(2).sub(d2.mul(vst)))
+            .div(T.mul(vst).mul(2)) as unknown as QfFloatExpr;
+          const callCharm = q.mul(dq).mul(nd1).sub(charmCommon) as unknown as QfFloatExpr;
+          const putCharm = q.mul(dq).mul(nNegD1).neg().sub(charmCommon) as unknown as QfFloatExpr;
+
+          return {
+            [outPrice]: pick(rec, callPx, putPx),
+            [outDelta]: pick(rec, callDelta, putDelta),
+            [outGamma]: gamma,
+            [outVega]: vega,
+            [outTheta]: pick(rec, callTheta, putTheta),
+            [outRho]: pick(rec, callRho, putRho),
+            [outVanna]: vanna,
+            [outCharm]: pick(rec, callCharm, putCharm),
+          };
+        })
+        .untyped()
+        .assign((r) => {
+          const S = r[sS]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const sig = r[sSig]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const vst = r[sVolSqrtT]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const d1 = r[sD1]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const d2 = r[sD2]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const gamma = r[outGamma]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const vega = r[outVega]!.cast(t.Float64) as unknown as QfFloatExpr;
+          return {
+            [outVolga]: vega.mul(d1).mul(d2).div(sig),
+            [outSpeed]: gamma.div(S).mul(d1.div(vst).add(1)).neg(),
+          };
+        })
+        .untyped()
+        .drop(
+          sS as never,
+          sK as never,
+          sR as never,
+          sQ as never,
+          sSig as never,
+          sT as never,
+          sSqrtT as never,
+          sDiscR as never,
+          sDiscQ as never,
+          sLogSK as never,
+          sVolSqrtT as never,
+          sD1 as never,
+          sD2 as never,
+          sPdfD1 as never,
+          sNd1 as never,
+          sNd2 as never,
+        )
+        .untyped();
+    }) as FrameFn<S, DynamicSchema>;
+  },
+);
+
 // ---------------------------------------------------------------------------
 // 3. Linear-AST Newton-Raphson root solver & implied volatility (§5.6)
 // ---------------------------------------------------------------------------
@@ -1128,6 +1363,10 @@ export const solveRoot: <S extends Schema = DynamicSchema>(opts: SolveRootOption
     const tolerance = opts.tolerance ?? 1e-8;
     if (typeof tolerance !== "number" || !Number.isFinite(tolerance) || tolerance <= 0) {
       fail("E-TYPE", `qf.solveRoot({ tolerance }) must be a positive finite number, got ${String(tolerance)}.`);
+    }
+    const nullOnNonConverged = opts.nullOnNonConverged ?? false;
+    if (typeof nullOnNonConverged !== "boolean") {
+      fail("E-TYPE", `qf.solveRoot({ nullOnNonConverged }) must be a boolean, got ${typeof nullOnNonConverged}.`);
     }
     const minDeriv = 1e-12;
     const outName = opts.as ? ident(opts.as) : "value";
@@ -1204,10 +1443,11 @@ export const solveRoot: <S extends Schema = DynamicSchema>(opts: SolveRootOption
         .assign((r) => {
           const x = r[scratchX]!.cast(t.Float64) as unknown as QfFloatExpr;
           const residual = r[scratchFx]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const conv = residual.abs().le(tolerance);
           return {
-            [outName]: x,
+            [outName]: nullOnNonConverged ? when([[conv, x]], null) : x,
             [residualName]: residual,
-            [convergedName]: residual.abs().le(tolerance),
+            [convergedName]: conv,
           };
         })
         .untyped();
@@ -1234,6 +1474,10 @@ export const impliedVol: <S extends Schema = DynamicSchema>(opts: ImpliedVolOpti
     const tolerance = opts.tolerance ?? 1e-8;
     if (typeof tolerance !== "number" || !Number.isFinite(tolerance) || tolerance <= 0) {
       fail("E-TYPE", `qf.impliedVol({ tolerance }) must be a positive finite number, got ${String(tolerance)}.`);
+    }
+    const nullOnNonConverged = opts.nullOnNonConverged ?? true;
+    if (typeof nullOnNonConverged !== "boolean") {
+      fail("E-TYPE", `qf.impliedVol({ nullOnNonConverged }) must be a boolean, got ${typeof nullOnNonConverged}.`);
     }
     const minVol = opts.min ?? 1e-4;
     const maxVol = opts.max ?? 5.0;
@@ -1370,10 +1614,11 @@ export const impliedVol: <S extends Schema = DynamicSchema>(opts: ImpliedVolOpti
         .assign((r) => {
           const x = r[sX]!.cast(t.Float64) as unknown as QfFloatExpr;
           const residual = r[sFx]!.cast(t.Float64) as unknown as QfFloatExpr;
+          const conv = residual.abs().le(tolerance);
           return {
-            [outName]: x,
+            [outName]: nullOnNonConverged ? when([[conv, x]], null) : x,
             [residualName]: residual,
-            [convergedName]: residual.abs().le(tolerance),
+            [convergedName]: conv,
           };
         })
         .untyped();
@@ -2356,62 +2601,288 @@ export const bondMetrics: (opts: BondPriceOptions) => BondMetrics = takes("qf.bo
   });
 });
 
+interface FixedBondSolveConfig {
+  readonly caller: string;
+  readonly price: string | number;
+  readonly couponRate: string | number;
+  readonly maturity: string | number;
+  readonly face?: string | number | undefined;
+  readonly frequency?: string | number | undefined;
+  readonly zeroRate?: string | number | undefined;
+  readonly as: string;
+  readonly initial?: number | undefined;
+  readonly min: number;
+  readonly max: number;
+  readonly iterations: number;
+  readonly tolerance: number;
+  readonly nullOnNonConverged: boolean;
+}
+
 /**
- * Solve fixed-coupon bond Yield-to-Maturity (YTM) per row via safeguarded linear-AST Newton-Raphson (`solveRoot`),
- * emitting `<as>`, `<as>_residual`, and `<as>_converged` (default `as: "ytm"`, `iterations: 8`, bracket `[-0.99, 5.0]`).
+ * Shared staged Newton-Raphson solver for fixed-coupon `bondYtm` and fixed-coupon `zSpread`:
+ * precomputes loop-invariant `F`, `m`, `N = m*T`, `C = c*F/m`, zero-yield price/slope, and `target`
+ * once before the loop, then stages `r`, `v = 1 + r`, `d = v^(-N)` (exactly ONE `pow()` per iteration),
+ * `g`, and `h1` before computing `f` and `df`. Cuts `pow()` calls and SQL size by >70% vs naive unrolling.
+ */
+function solveFixedBondYield<S extends Schema = DynamicSchema>(cfg: FixedBondSolveConfig): FrameFn<S, DynamicSchema> {
+  if (!Number.isSafeInteger(cfg.iterations) || cfg.iterations < 1 || cfg.iterations > 16) {
+    fail("E-TYPE", `${cfg.caller}({ iterations }) must be an integer between 1 and 16, got ${String(cfg.iterations)}.`);
+  }
+  if (typeof cfg.tolerance !== "number" || !Number.isFinite(cfg.tolerance) || cfg.tolerance <= 0) {
+    fail("E-TYPE", `${cfg.caller}({ tolerance }) must be a positive finite number, got ${String(cfg.tolerance)}.`);
+  }
+  if (typeof cfg.nullOnNonConverged !== "boolean") {
+    fail("E-TYPE", `${cfg.caller}({ nullOnNonConverged }) must be a boolean, got ${typeof cfg.nullOnNonConverged}.`);
+  }
+  const minDeriv = 1e-12;
+  const outName = ident(cfg.as);
+  const residualName = `${outName}_residual`;
+  const convergedName = `${outName}_converged`;
+  const hasZ0 = cfg.zeroRate !== undefined;
+  const fCol = (r: Readonly<Record<string, unknown>>, name: string): QfFloatExpr => r[name] as QfFloatExpr;
+
+  const sF = "__qf_by_f";
+  const sM = "__qf_by_m";
+  const sN = "__qf_by_n";
+  const sC = "__qf_by_c";
+  const sOk = "__qf_by_ok";
+  const sZ0 = "__qf_by_z0";
+  const sLo = "__qf_by_lo";
+  const sHi = "__qf_by_hi";
+  const sZeroP = "__qf_by_zp";
+  const sZeroDp = "__qf_by_zdp";
+  const sMkt = "__qf_by_mkt";
+  const sX = "__qf_by_x";
+  const sD = "__qf_by_d";
+  const sFx = "__qf_by_fx";
+  const sDfx = "__qf_by_dfx";
+
+  return ((frame: Frame<S>) => {
+    requireColOrConst(frame, cfg.price, { numeric: true, caller: cfg.caller, label: "price" });
+    requireColOrConst(frame, cfg.couponRate, { numeric: true, caller: cfg.caller, label: "couponRate" });
+    requireColOrConst(frame, cfg.maturity, { numeric: true, caller: cfg.caller, label: "maturity" });
+    if (cfg.zeroRate !== undefined) requireColOrConst(frame, cfg.zeroRate, { numeric: true, caller: cfg.caller, label: "zeroRate" });
+    if (cfg.face !== undefined) requireColOrConst(frame, cfg.face, { numeric: true, caller: cfg.caller, label: "face" });
+    if (cfg.frequency !== undefined) requireColOrConst(frame, cfg.frequency, { numeric: true, caller: cfg.caller, label: "frequency" });
+
+    let cur: Frame<DynamicSchema> = frame.untyped();
+
+    // Stage 0: precompute all loop-invariant bond parameters once per row and iterate directly
+    // in periodic rate r = (z0 + x) / m so each iteration needs 1 pow() and zero / m scaling.
+    const priceColName = typeof cfg.price === "string" ? ident(cfg.price) : undefined;
+    const getMkt = (rec: Readonly<Record<string, unknown>>): QfFloatExpr =>
+      priceColName !== undefined ? (rec[priceColName] as QfFloatExpr) : fCol(rec, sMkt);
+    const faceConst = typeof cfg.face === "number" ? cfg.face : cfg.face === undefined ? 100 : undefined;
+    const freqConst = typeof cfg.frequency === "number" ? cfg.frequency : cfg.frequency === undefined ? 2 : undefined;
+    const z0Const = typeof cfg.zeroRate === "number" ? cfg.zeroRate : !hasZ0 ? 0 : undefined;
+    const constBounds = freqConst !== undefined && freqConst > 0 && z0Const !== undefined;
+    const loConst = constBounds ? (z0Const + cfg.min) / freqConst : undefined;
+    const hiConst = constBounds ? (z0Const + cfg.max) / freqConst : undefined;
+    const initRConst =
+      constBounds && typeof cfg.initial === "number"
+        ? Math.min(hiConst!, Math.max(loConst!, (z0Const + cfg.initial) / freqConst))
+        : undefined;
+    const getF = (rec: Readonly<Record<string, unknown>>): QfFloatExpr =>
+      faceConst !== undefined ? (lit(faceConst > 0 ? faceConst : 100, t.Float64) as unknown as QfFloatExpr) : fCol(rec, sF);
+    const getM = (rec: Readonly<Record<string, unknown>>): QfFloatExpr =>
+      freqConst !== undefined ? (lit(freqConst > 0 ? freqConst : 2, t.Float64) as unknown as QfFloatExpr) : fCol(rec, sM);
+    const getLo = (rec: Readonly<Record<string, unknown>>): QfFloatExpr =>
+      loConst !== undefined ? (lit(loConst, t.Float64) as unknown as QfFloatExpr) : fCol(rec, sLo);
+    const getHi = (rec: Readonly<Record<string, unknown>>): QfFloatExpr =>
+      hiConst !== undefined ? (lit(hiConst, t.Float64) as unknown as QfFloatExpr) : fCol(rec, sHi);
+
+    cur = cur
+      .assign((r) => {
+        const rec = r as unknown as Readonly<Record<string, unknown>>;
+        const P = colOrConst(rec, cfg.price, "price");
+        const c = colOrConst(rec, cfg.couponRate, "couponRate");
+        const T = colOrConst(rec, cfg.maturity, "maturity");
+        const F = cfg.face !== undefined ? colOrConst(rec, cfg.face, "face") : (lit(100, t.Float64) as unknown as QfFloatExpr);
+        const m = cfg.frequency !== undefined ? colOrConst(rec, cfg.frequency, "frequency") : (lit(2, t.Float64) as unknown as QfFloatExpr);
+        const z0 = hasZ0 ? colOrConst(rec, cfg.zeroRate!, "zeroRate") : (lit(0, t.Float64) as unknown as QfFloatExpr);
+        const safeT = when([[T.gt(0), T]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+        const safeF = faceConst !== undefined ? (lit(faceConst > 0 ? faceConst : 100, t.Float64) as unknown as QfFloatExpr) : (when([[F.gt(0), F]], lit(100, t.Float64)) as unknown as QfFloatExpr);
+        const safeM = freqConst !== undefined ? (lit(freqConst > 0 ? freqConst : 2, t.Float64) as unknown as QfFloatExpr) : (when([[m.gt(0), m]], lit(2, t.Float64)) as unknown as QfFloatExpr);
+        const N = safeM.mul(safeT) as unknown as QfFloatExpr;
+        const C = c.mul(safeF).div(safeM) as unknown as QfFloatExpr;
+        const avgPx = safeF.add(P).mul(0.5) as unknown as QfFloatExpr;
+        const ytmApprox = c.mul(safeF).add(safeF.sub(P).div(safeT)).div(avgPx) as unknown as QfFloatExpr;
+        const rawInitR =
+          initRConst !== undefined
+            ? (lit(initRConst, t.Float64) as unknown as QfFloatExpr)
+            : cfg.initial !== undefined
+              ? (hasZ0 ? z0.add(asFloatExpr(cfg.initial, "initial")).div(safeM) : asFloatExpr(cfg.initial, "initial").div(safeM)) as unknown as QfFloatExpr
+              : (when([[T.gt(0).and(avgPx.gt(0)), ytmApprox]], hasZ0 ? z0.add(0.01) : c).div(safeM) as unknown as QfFloatExpr);
+        const okNum = when([[T.gt(0).and(F.gt(0)).and(m.gt(0)), lit(1, t.Float64)]], lit(0, t.Float64));
+        return {
+          ...(faceConst === undefined ? { [sF]: safeF } : {}),
+          ...(freqConst === undefined ? { [sM]: safeM } : {}),
+          [sN]: N,
+          [sC]: C,
+          [sOk]: okNum,
+          [sZeroP]: safeF.mul(c.mul(safeT).add(1)).sub(P),
+          [sZeroDp]: N.mul(C.mul(N.add(1).mul(0.5)).add(safeF)).neg(),
+          ...(priceColName === undefined ? { [sMkt]: P } : {}),
+          ...(hasZ0 && z0Const === undefined ? { [sZ0]: z0 } : {}),
+          ...(!constBounds ? { [sLo]: (hasZ0 ? z0.add(cfg.min) : lit(cfg.min, t.Float64)).div(safeM), [sHi]: (hasZ0 ? z0.add(cfg.max) : lit(cfg.max, t.Float64)).div(safeM) } : {}),
+          [sX]: rawInitR,
+        };
+      })
+      .untyped();
+
+    if (initRConst === undefined) {
+      cur = cur
+        .assign((r) => {
+          const rec = r as unknown as Readonly<Record<string, unknown>>;
+          const x = fCol(rec, sX);
+          const lo = getLo(rec);
+          const hi = getHi(rec);
+          return {
+            [sX]: when(
+              [
+                [x.lt(lo), lo],
+                [x.gt(hi), hi],
+              ],
+              x,
+            ),
+          };
+        })
+        .untyped();
+    }
+
+    const evalD = (c: Frame<DynamicSchema>): Frame<DynamicSchema> =>
+      c
+        .assign((r) => {
+          const rec = r as unknown as Readonly<Record<string, unknown>>;
+          const perR = fCol(rec, sX);
+          const N = fCol(rec, sN);
+          const v = perR.add(1) as unknown as QfFloatExpr;
+          const safeV = when([[v.gt(1e-12), v]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+          return {
+            [sD]: safeV.pow(N.neg()),
+          };
+        })
+        .untyped();
+
+    for (let i = 0; i < cfg.iterations; i++) {
+      cur = evalD(cur)
+        .assign((r) => {
+          const rec = r as unknown as Readonly<Record<string, unknown>>;
+          const F = getF(rec);
+          const N = fCol(rec, sN);
+          const C = fCol(rec, sC);
+          const zeroFx = fCol(rec, sZeroP);
+          const zeroDp = fCol(rec, sZeroDp);
+          const mkt = getMkt(rec);
+          const perR = fCol(rec, sX);
+          const d = fCol(rec, sD);
+          const v = perR.add(1) as unknown as QfFloatExpr;
+          const nearZero = perR.abs().lt(1e-10);
+          const g = lit(1, t.Float64).sub(d).div(perR) as unknown as QfFloatExpr;
+          const posH1 = N.mul(d).div(v) as unknown as QfFloatExpr;
+          const g1 = posH1.sub(g).div(perR) as unknown as QfFloatExpr;
+          return {
+            [sFx]: when([[nearZero, zeroFx]], C.mul(g).add(F.mul(d)).sub(mkt)),
+            [sDfx]: when([[nearZero, zeroDp]], C.mul(g1).sub(F.mul(posH1))),
+          };
+        })
+        .untyped()
+        .assign((r) => {
+          const rec = r as unknown as Readonly<Record<string, unknown>>;
+          const perR = fCol(rec, sX);
+          const fx = fCol(rec, sFx);
+          const dfx = fCol(rec, sDfx);
+          const lo = getLo(rec);
+          const hi = getHi(rec);
+          const cand = perR.sub(fx.div(dfx)) as unknown as QfFloatExpr;
+          return {
+            [sX]: when(
+              [[fx.abs().le(cfg.tolerance).or(dfx.abs().le(minDeriv)), perR]],
+              when(
+                [
+                  [cand.lt(lo), lo],
+                  [cand.gt(hi), hi],
+                ],
+                cand,
+              ),
+            ),
+          };
+        })
+        .untyped();
+    }
+
+    // Final residual evaluation (1 pow() call) with domain validity guard via Float64 flag.
+    cur = evalD(cur)
+      .assign((r) => {
+        const rec = r as unknown as Readonly<Record<string, unknown>>;
+        const F = getF(rec);
+        const C = fCol(rec, sC);
+        const zeroFx = fCol(rec, sZeroP);
+        const mkt = getMkt(rec);
+        const perR = fCol(rec, sX);
+        const d = fCol(rec, sD);
+        const nearZero = perR.abs().lt(1e-10);
+        const regP = C.mul(lit(1, t.Float64).sub(d).div(perR)).add(F.mul(d)) as unknown as QfFloatExpr;
+        const rawFx = when([[nearZero, zeroFx]], regP.sub(mkt));
+        const okV = when([[perR.add(1).gt(0), fCol(rec, sOk)]], lit(0, t.Float64));
+        return {
+          [sFx]: rawFx,
+          [sOk]: okV,
+        };
+      })
+      .untyped()
+      .assign((r) => {
+        const rec = r as unknown as Readonly<Record<string, unknown>>;
+        const y = fCol(rec, sX).mul(getM(rec)) as unknown as QfFloatExpr;
+        const outVal = hasZ0
+          ? (z0Const !== undefined ? y.sub(z0Const) : y.sub(fCol(rec, sZ0))) as unknown as QfFloatExpr
+          : y;
+        const residual = fCol(rec, sFx);
+        const ok = fCol(rec, sOk).gt(0.5);
+        const conv = ok.and(residual.abs().le(cfg.tolerance));
+        return {
+          [outName]: cfg.nullOnNonConverged ? when([[conv, outVal]], null) : when([[ok, outVal]], null),
+          [residualName]: when([[ok, residual]], null),
+          [convergedName]: conv,
+        };
+      })
+      .untyped();
+
+    const dropCols = [sN, sC, sOk, sZeroP, sZeroDp, sX, sD, sFx, sDfx];
+    if (faceConst === undefined) dropCols.push(sF);
+    if (freqConst === undefined) dropCols.push(sM);
+    if (priceColName === undefined) dropCols.push(sMkt);
+    if (hasZ0 && z0Const === undefined) dropCols.push(sZ0);
+    if (!constBounds) dropCols.push(sLo, sHi);
+    return cur.drop(...(dropCols as never[])).untyped();
+  }) as FrameFn<S, DynamicSchema>;
+}
+
+/**
+ * Solve fixed-coupon bond Yield-to-Maturity (YTM) per row via staged safeguarded Newton-Raphson,
+ * precomputing loop-invariant bond parameters once and evaluating `d = (1 + y/m)^(-N)` once per iteration.
+ * Emits `<as>`, `<as>_residual`, and `<as>_converged` (default `as: "ytm"`, `iterations: 8`, bracket `[-0.99, 5.0]`, `nullOnNonConverged: true`).
  */
 export const bondYtm: <S extends Schema = DynamicSchema>(opts: BondYtmOptions) => FrameFn<S, DynamicSchema> = takes(
   "qf.bondYtm",
   1,
   <S extends Schema = DynamicSchema>(opts: BondYtmOptions): FrameFn<S, DynamicSchema> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.bondYtm() takes an options record.");
-    const minYtm = opts.min ?? -0.99;
-    const maxYtm = opts.max ?? 5.0;
-    const iterations = opts.iterations ?? 8;
-    const tolerance = opts.tolerance ?? 1e-8;
-    const asName = opts.as ?? "ytm";
-
-    const bondOpts = (r: Readonly<Record<string, unknown>>, y: QfFloatExpr): BondPriceOptions => ({
-      couponRate: colOrConst(r, opts.couponRate, "couponRate"),
-      yield: y,
-      maturity: colOrConst(r, opts.maturity, "maturity"),
-      face: opts.face !== undefined ? colOrConst(r, opts.face, "face") : 100,
-      frequency: opts.frequency !== undefined ? colOrConst(r, opts.frequency, "frequency") : 2,
+    return solveFixedBondYield<S>({
+      caller: "qf.bondYtm",
+      price: opts.price,
+      couponRate: opts.couponRate,
+      maturity: opts.maturity,
+      face: opts.face,
+      frequency: opts.frequency,
+      as: opts.as ?? "ytm",
+      initial: opts.initial,
+      min: opts.min ?? -0.99,
+      max: opts.max ?? 5.0,
+      iterations: opts.iterations ?? 8,
+      tolerance: opts.tolerance ?? 1e-8,
+      nullOnNonConverged: opts.nullOnNonConverged ?? true,
     });
-
-    const initialFn =
-      opts.initial !== undefined
-        ? opts.initial
-        : (r: RowOf<S>): QfNumInput => {
-            const rec = r as unknown as Readonly<Record<string, unknown>>;
-            const P = colOrConst(rec, opts.price, "price");
-            const c = colOrConst(rec, opts.couponRate, "couponRate");
-            const T = colOrConst(rec, opts.maturity, "maturity");
-            const F = opts.face !== undefined ? colOrConst(rec, opts.face, "face") : (lit(100, t.Float64) as unknown as QfFloatExpr);
-            const avgPx = F.add(P).mul(0.5) as unknown as QfFloatExpr;
-            const approx = c.mul(F).add(F.sub(P).div(T)).div(avgPx) as unknown as QfFloatExpr;
-            return when([[T.gt(0).and(avgPx.gt(0)), approx]], c) as unknown as QfFloatExpr;
-          };
-
-    const solver = solveRoot<S>({
-      as: asName,
-      f: (r, y) => bondPrice(bondOpts(r as unknown as Readonly<Record<string, unknown>>, y)),
-      df: (r, y) => bondParts(bondOpts(r as unknown as Readonly<Record<string, unknown>>, y)).dPdy,
-      target: (r) => colOrConst(r as unknown as Readonly<Record<string, unknown>>, opts.price, "price"),
-      initial: initialFn,
-      min: minYtm,
-      max: maxYtm,
-      iterations,
-      tolerance,
-    });
-    return ((frame: Frame<S>) => {
-      requireColOrConst(frame, opts.price, { numeric: true, caller: "qf.bondYtm", label: "price" });
-      requireColOrConst(frame, opts.couponRate, { numeric: true, caller: "qf.bondYtm", label: "couponRate" });
-      requireColOrConst(frame, opts.maturity, { numeric: true, caller: "qf.bondYtm", label: "maturity" });
-      if (opts.face !== undefined) requireColOrConst(frame, opts.face, { numeric: true, caller: "qf.bondYtm", label: "face" });
-      if (opts.frequency !== undefined) requireColOrConst(frame, opts.frequency, { numeric: true, caller: "qf.bondYtm", label: "frequency" });
-      return solver(frame);
-    }) as FrameFn<S, DynamicSchema>;
   },
 );
 
@@ -2530,10 +3001,18 @@ export const dts: (opts: DtsOptions) => QfFloatExpr = takes("qf.dts", 1, (opts: 
   return asFloatExpr(opts.spreadDuration, "spreadDuration").mul(asFloatExpr(opts.spread, "spread")) as unknown as QfFloatExpr;
 });
 
+type QfIntArrExpr = Expr<TArray<TInt<64, true>, false>, false>;
+type QfFloatArrExpr = Expr<TArray<TFloat, boolean>, false>;
+const asIntArr = (col: unknown): QfIntArrExpr => col as QfIntArrExpr;
+const asFloatArr = (col: unknown): QfFloatArrExpr => col as QfFloatArrExpr;
+
 /**
  * Solve constant Z-spread `z` added to a zero rate (for a fixed-coupon bond) or an explicit cash-flow schedule
- * via safeguarded linear-AST Newton-Raphson (`solveRoot`), emitting `<as>`, `<as>_residual`, and `<as>_converged`
- * (default `as: "z_spread"`, `iterations: 8`).
+ * via staged safeguarded Newton-Raphson, emitting `<as>`, `<as>_residual`, and `<as>_converged`
+ * (default `as: "z_spread"`, `iterations: 8`, `nullOnNonConverged: true`).
+ *
+ * Cash-flow schedules lower via precomputed loop-invariant arrays and `arr.map`/`arr.at`/`arr.sum`,
+ * keeping AST and SQL size strictly O(iterations) independent of cash-flow count (decision 0128).
  */
 export const zSpread: <S extends Schema = DynamicSchema>(opts: ZSpreadOptions) => FrameFn<S, DynamicSchema> = takes(
   "qf.zSpread",
@@ -2545,11 +3024,21 @@ export const zSpread: <S extends Schema = DynamicSchema>(opts: ZSpreadOptions) =
     const iterations = opts.iterations ?? 8;
     const tolerance = opts.tolerance ?? 1e-8;
     const asName = opts.as ?? "z_spread";
+    const nullOnNonConverged = opts.nullOnNonConverged ?? true;
 
     if ("cashFlows" in opts && opts.cashFlows !== undefined) {
       const flows = opts.cashFlows;
       if (!Array.isArray(flows) || flows.length === 0) {
         fail("E-TYPE", "qf.zSpread({ cashFlows }) requires a non-empty array of { time, cashFlow, zeroRate } entries.");
+      }
+      if (!Number.isSafeInteger(iterations) || iterations < 1 || iterations > 16) {
+        fail("E-TYPE", `qf.zSpread({ iterations }) must be an integer between 1 and 16, got ${String(iterations)}.`);
+      }
+      if (typeof tolerance !== "number" || !Number.isFinite(tolerance) || tolerance <= 0) {
+        fail("E-TYPE", `qf.zSpread({ tolerance }) must be a positive finite number, got ${String(tolerance)}.`);
+      }
+      if (typeof nullOnNonConverged !== "boolean") {
+        fail("E-TYPE", `qf.zSpread({ nullOnNonConverged }) must be a boolean, got ${typeof nullOnNonConverged}.`);
       }
       const compounding = opts.compounding ?? "continuous";
       if (compounding !== "continuous" && compounding !== "periodic") {
@@ -2559,43 +3048,74 @@ export const zSpread: <S extends Schema = DynamicSchema>(opts: ZSpreadOptions) =
       if (typeof freq !== "number" || !Number.isFinite(freq) || freq <= 0) {
         fail("E-TYPE", `qf.zSpread({ frequency }) must be a positive finite number, got ${String(freq)}.`);
       }
-      const evalSchedule = (r: Readonly<Record<string, unknown>>, z: QfFloatExpr, deriv: boolean): QfFloatExpr => {
-        let acc: QfFloatExpr | undefined;
-        for (let i = 0; i < flows.length; i++) {
-          const cf = flows[i]!;
-          const ti = colOrConst(r, cf.time, `cashFlows[${i}].time`);
-          const cfi = colOrConst(r, cf.cashFlow, `cashFlows[${i}].cashFlow`);
-          const ri = colOrConst(r, cf.zeroRate, `cashFlows[${i}].zeroRate`);
-          const rate = ri.add(z) as unknown as QfFloatExpr;
-          let term: QfFloatExpr;
-          if (compounding === "continuous") {
-            const disc = rate.mul(ti).neg().exp() as unknown as QfFloatExpr;
-            term = deriv
-              ? (cfi.mul(ti).neg().mul(disc) as unknown as QfFloatExpr)
-              : (cfi.mul(disc) as unknown as QfFloatExpr);
-          } else {
-            const base = lit(1, t.Float64).add(rate.div(freq)) as unknown as QfFloatExpr;
-            const nPer = ti.mul(freq) as unknown as QfFloatExpr;
-            term = deriv
-              ? (cfi.mul(ti).neg().mul(base.pow(nPer.add(1).neg())) as unknown as QfFloatExpr)
-              : (cfi.mul(base.pow(nPer.neg())) as unknown as QfFloatExpr);
-          }
-          acc = acc ? (acc.add(term) as unknown as QfFloatExpr) : term;
+      const initSpread = opts.initial ?? 0.01;
+      const minDeriv = 1e-12;
+      const outName = ident(asName);
+      const residualName = `${outName}_residual`;
+      const convergedName = `${outName}_converged`;
+
+      const timeSpecs = flows.map((cf) => cf.time);
+      const cfSpecs = flows.map((cf) => cf.cashFlow);
+      const rateSpecs = flows.map((cf) => cf.zeroRate);
+      const allConst =
+        timeSpecs.every((v): v is number => typeof v === "number") &&
+        cfSpecs.every((v): v is number => typeof v === "number") &&
+        rateSpecs.every((v): v is number => typeof v === "number");
+      for (let i = 0; i < flows.length; i++) {
+        const cf = flows[i]!;
+        if (typeof cf.time === "number" && !Number.isFinite(cf.time)) fail("E-TYPE", `cashFlows[${i}].time must be finite.`);
+        if (typeof cf.cashFlow === "number" && !Number.isFinite(cf.cashFlow)) fail("E-TYPE", `cashFlows[${i}].cashFlow must be finite.`);
+        if (typeof cf.zeroRate === "number" && !Number.isFinite(cf.zeroRate)) fail("E-TYPE", `cashFlows[${i}].zeroRate must be finite.`);
+      }
+      const indices = Array.from({ length: flows.length }, (_, i) => i + 1);
+
+      const buildFloatArr = (
+        rec: Readonly<Record<string, unknown>>,
+        idxExpr: QfIntArrExpr,
+        specs: readonly (string | number)[],
+        label: string,
+      ): QfFloatArrExpr => {
+        if (specs.every((v): v is number => typeof v === "number")) {
+          return lit(specs, t.Array(t.Float64)) as unknown as QfFloatArrExpr;
         }
-        return acc!;
+        const first = specs[0]!;
+        if (typeof first === "string" && specs.every((v) => v === first)) {
+          const c = colOrConst(rec, first, `${label}[0]`);
+          return idxExpr.arr.map(() => c) as unknown as QfFloatArrExpr;
+        }
+        if (specs.length === 1) {
+          const c = colOrConst(rec, first, `${label}[0]`);
+          return idxExpr.arr.map(() => c) as unknown as QfFloatArrExpr;
+        }
+        return idxExpr.arr.map((i) =>
+          when(
+            specs.slice(0, -1).map((sp, k) => [i.eq(k + 1), colOrConst(rec, sp, `${label}[${k}]`)] as const),
+            colOrConst(rec, specs[specs.length - 1]!, `${label}[${specs.length - 1}]`),
+          ),
+        ) as unknown as QfFloatArrExpr;
       };
 
-      const solver = solveRoot<S>({
-        as: asName,
-        f: (r, z) => evalSchedule(r as unknown as Readonly<Record<string, unknown>>, z, false),
-        df: (r, z) => evalSchedule(r as unknown as Readonly<Record<string, unknown>>, z, true),
-        target: (r) => colOrConst(r as unknown as Readonly<Record<string, unknown>>, opts.price, "price"),
-        initial: opts.initial ?? 0.01,
-        min: minSpread,
-        max: maxSpread,
-        iterations,
-        tolerance,
-      });
+      const sIdx = "__qf_zs_idx";
+      const sT = "__qf_zs_t";
+      const sW = "__qf_zs_w";
+      const sCf = "__qf_zs_cf";
+      const sR = "__qf_zs_r";
+      const sNPer = "__qf_zs_np";
+      const sMkt = "__qf_zs_mkt";
+      const sZ = "__qf_zs_z";
+      const sPv = "__qf_zs_pv";
+      const sFx = "__qf_zs_fx";
+      const sDfx = "__qf_zs_dfx";
+      const fCol = (r: Readonly<Record<string, unknown>>, name: string): QfFloatExpr => r[name] as QfFloatExpr;
+      const lo = lit(minSpread, t.Float64) as unknown as QfFloatExpr;
+      const hi = lit(maxSpread, t.Float64) as unknown as QfFloatExpr;
+      const initConst =
+        typeof initSpread === "number" ? Math.min(maxSpread, Math.max(minSpread, initSpread)) : undefined;
+      const priceColName = typeof opts.price === "string" ? ident(opts.price) : undefined;
+      const getMkt = (rec: Readonly<Record<string, unknown>>): QfFloatExpr =>
+        priceColName !== undefined ? (rec[priceColName] as QfFloatExpr) : fCol(rec, sMkt);
+      const idxLit = lit(indices, t.Array(t.Int64)) as unknown as QfIntArrExpr;
+
       return ((frame: Frame<S>) => {
         requireColOrConst(frame, opts.price, { numeric: true, caller: "qf.zSpread", label: "price" });
         for (let i = 0; i < flows.length; i++) {
@@ -2604,54 +3124,311 @@ export const zSpread: <S extends Schema = DynamicSchema>(opts: ZSpreadOptions) =
           requireColOrConst(frame, cf.cashFlow, { numeric: true, caller: "qf.zSpread", label: `cashFlows[${i}].cashFlow` });
           requireColOrConst(frame, cf.zeroRate, { numeric: true, caller: "qf.zSpread", label: `cashFlows[${i}].zeroRate` });
         }
-        return solver(frame);
+
+        let cur: Frame<DynamicSchema> = frame.untyped();
+        const initZExpr =
+          initConst !== undefined
+            ? (lit(initConst, t.Float64) as unknown as QfFloatExpr)
+            : clampExpr(asFloatExpr(initSpread, "initial"), minSpread, maxSpread);
+
+        if (compounding === "continuous") {
+          const negTLit = allConst
+            ? (lit((timeSpecs as number[]).map((ti) => -ti), t.Array(t.Float64)) as unknown as QfFloatArrExpr)
+            : undefined;
+          const wLit = allConst
+            ? (lit(
+                flows.map((cf) => (cf.cashFlow as number) * Math.exp(-(cf.zeroRate as number) * (cf.time as number))),
+                t.Array(t.Float64),
+              ) as unknown as QfFloatArrExpr)
+            : undefined;
+          const getIdx = (rec: Readonly<Record<string, unknown>>): QfIntArrExpr => (allConst ? idxLit : asIntArr(rec[sIdx]!));
+          const getNegT = (rec: Readonly<Record<string, unknown>>): QfFloatArrExpr => (negTLit ?? asFloatArr(rec[sT]!));
+          const getW = (rec: Readonly<Record<string, unknown>>): QfFloatArrExpr => (wLit ?? asFloatArr(rec[sW]!));
+
+          if (allConst) {
+            cur = cur
+              .assign((r) => {
+                const rec = r as unknown as Readonly<Record<string, unknown>>;
+                return {
+                  ...(priceColName === undefined ? { [sMkt]: colOrConst(rec, opts.price, "price") } : {}),
+                  [sZ]: initZExpr,
+                };
+              })
+              .untyped();
+          } else {
+            cur = cur
+              .assign((r) => {
+                const rec = r as unknown as Readonly<Record<string, unknown>>;
+                return {
+                  [sIdx]: idxLit,
+                  ...(priceColName === undefined ? { [sMkt]: colOrConst(rec, opts.price, "price") } : {}),
+                  [sZ]: initZExpr,
+                };
+              })
+              .untyped()
+              .assign((r) => {
+                const rec = r as unknown as Readonly<Record<string, unknown>>;
+                const idxExpr = asIntArr(r[sIdx]!);
+                return {
+                  [sT]: buildFloatArr(rec, idxExpr, timeSpecs, "cashFlows.time").arr.map((ti) => ti.neg()),
+                  [sCf]: buildFloatArr(rec, idxExpr, cfSpecs, "cashFlows.cashFlow"),
+                  [sR]: buildFloatArr(rec, idxExpr, rateSpecs, "cashFlows.zeroRate"),
+                };
+              })
+              .untyped()
+              .assign((r) => {
+                const idxExpr = asIntArr(r[sIdx]!);
+                const negTs = asFloatArr(r[sT]!);
+                const cfs = asFloatArr(r[sCf]!);
+                const rs = asFloatArr(r[sR]!);
+                return {
+                  [sW]: idxExpr.arr.map((i) => cfs.arr.at(i).mul(rs.arr.at(i).mul(negTs.arr.at(i)).exp())),
+                };
+              })
+              .untyped()
+              .drop(sCf as never, sR as never)
+              .untyped();
+          }
+
+          for (let iter = 0; iter < iterations; iter++) {
+            cur = cur
+              .assign((r) => {
+                const rec = r as unknown as Readonly<Record<string, unknown>>;
+                const idxExpr = getIdx(rec);
+                const w = getW(rec);
+                const negTs = getNegT(rec);
+                const z = fCol(rec, sZ);
+                return {
+                  [sPv]: idxExpr.arr.map((i) => w.arr.at(i).mul(z.mul(negTs.arr.at(i)).exp())),
+                };
+              })
+              .untyped()
+              .assign((r) => {
+                const rec = r as unknown as Readonly<Record<string, unknown>>;
+                const idxExpr = getIdx(rec);
+                const pv = asFloatArr(r[sPv]!);
+                const negTs = getNegT(rec);
+                const mkt = getMkt(rec);
+                return {
+                  [sFx]: pv.arr.sum().sub(mkt),
+                  [sDfx]: idxExpr.arr.map((i) => pv.arr.at(i).mul(negTs.arr.at(i))).arr.sum(),
+                };
+              })
+              .untyped()
+              .assign((r) => {
+                const rec = r as unknown as Readonly<Record<string, unknown>>;
+                const z = fCol(rec, sZ);
+                const fx = fCol(rec, sFx);
+                const dfx = fCol(rec, sDfx);
+                const cand = z.sub(fx.div(dfx)) as unknown as QfFloatExpr;
+                return {
+                  [sZ]: when(
+                    [[fx.abs().le(tolerance).or(dfx.abs().le(minDeriv)), z]],
+                    when(
+                      [
+                        [cand.lt(lo), lo],
+                        [cand.gt(hi), hi],
+                      ],
+                      cand,
+                    ),
+                  ),
+                };
+              })
+              .untyped();
+          }
+
+          cur = cur
+            .assign((r) => {
+              const rec = r as unknown as Readonly<Record<string, unknown>>;
+              const idxExpr = getIdx(rec);
+              const w = getW(rec);
+              const negTs = getNegT(rec);
+              const z = fCol(rec, sZ);
+              const mkt = getMkt(rec);
+              return {
+                [sFx]: idxExpr.arr.map((i) => w.arr.at(i).mul(z.mul(negTs.arr.at(i)).exp())).arr.sum().sub(mkt),
+              };
+            })
+            .untyped()
+            .assign((r) => {
+              const rec = r as unknown as Readonly<Record<string, unknown>>;
+              const z = fCol(rec, sZ);
+              const residual = fCol(rec, sFx);
+              const conv = residual.abs().le(tolerance).fillNull(false);
+              return {
+                [outName]: nullOnNonConverged ? when([[conv, z]], null) : z,
+                [residualName]: residual,
+                [convergedName]: conv,
+              };
+            })
+            .untyped();
+
+          const drops = [sZ, sPv, sFx, sDfx];
+          if (!allConst) drops.push(sIdx, sT, sW);
+          if (priceColName === undefined) drops.push(sMkt);
+          return cur.drop(...(drops as never[])).untyped();
+        }
+
+        // Periodic compounding via exact substitution u = z / m, b0_i = 1 + r_i / m, nPer_i = -m * t_i:
+        // PV(u) = sum_i cf_i * (b0_i + u)^(nPer_i), PV'(u) = sum_i pv_i * nPer_i / (b0_i + u), z = u * m.
+        const loU = lit(minSpread / freq, t.Float64) as unknown as QfFloatExpr;
+        const hiU = lit(maxSpread / freq, t.Float64) as unknown as QfFloatExpr;
+        const minDerivU = minDeriv * freq;
+        const initUExpr =
+          initConst !== undefined
+            ? (lit(initConst / freq, t.Float64) as unknown as QfFloatExpr)
+            : (initZExpr.div(freq) as unknown as QfFloatExpr);
+        const cfLit = allConst ? (lit(cfSpecs as number[], t.Array(t.Float64)) as unknown as QfFloatArrExpr) : undefined;
+        const b0Lit = allConst
+          ? (lit((rateSpecs as number[]).map((ri) => 1 + ri / freq), t.Array(t.Float64)) as unknown as QfFloatArrExpr)
+          : undefined;
+        const nPerLit = allConst
+          ? (lit((timeSpecs as number[]).map((ti) => -freq * ti), t.Array(t.Float64)) as unknown as QfFloatArrExpr)
+          : undefined;
+        const getIdx = (rec: Readonly<Record<string, unknown>>): QfIntArrExpr => (allConst ? idxLit : asIntArr(rec[sIdx]!));
+        const getCf = (rec: Readonly<Record<string, unknown>>): QfFloatArrExpr => (cfLit ?? asFloatArr(rec[sCf]!));
+        const getB0 = (rec: Readonly<Record<string, unknown>>): QfFloatArrExpr => (b0Lit ?? asFloatArr(rec[sR]!));
+        const getNPer = (rec: Readonly<Record<string, unknown>>): QfFloatArrExpr => (nPerLit ?? asFloatArr(rec[sNPer]!));
+
+        if (allConst) {
+          cur = cur
+            .assign((r) => {
+              const rec = r as unknown as Readonly<Record<string, unknown>>;
+              return {
+                ...(priceColName === undefined ? { [sMkt]: colOrConst(rec, opts.price, "price") } : {}),
+                [sZ]: initUExpr,
+              };
+            })
+            .untyped();
+        } else {
+          cur = cur
+            .assign((r) => {
+              const rec = r as unknown as Readonly<Record<string, unknown>>;
+              return {
+                [sIdx]: idxLit,
+                ...(priceColName === undefined ? { [sMkt]: colOrConst(rec, opts.price, "price") } : {}),
+                [sZ]: initUExpr,
+              };
+            })
+            .untyped()
+            .assign((r) => {
+              const rec = r as unknown as Readonly<Record<string, unknown>>;
+              const idxExpr = asIntArr(r[sIdx]!);
+              return {
+                [sNPer]: buildFloatArr(rec, idxExpr, timeSpecs, "cashFlows.time").arr.map((ti) => ti.mul(-freq)),
+                [sCf]: buildFloatArr(rec, idxExpr, cfSpecs, "cashFlows.cashFlow"),
+                [sR]: buildFloatArr(rec, idxExpr, rateSpecs, "cashFlows.zeroRate").arr.map((ri) => lit(1, t.Float64).add(ri.div(freq))),
+              };
+            })
+            .untyped();
+        }
+
+        for (let iter = 0; iter < iterations; iter++) {
+          cur = cur
+            .assign((r) => {
+              const rec = r as unknown as Readonly<Record<string, unknown>>;
+              const idxExpr = getIdx(rec);
+              const cfs = getCf(rec);
+              const b0 = getB0(rec);
+              const nPer = getNPer(rec);
+              const u = fCol(rec, sZ);
+              return {
+                [sPv]: idxExpr.arr.map((i) => cfs.arr.at(i).mul(b0.arr.at(i).add(u).pow(nPer.arr.at(i)))),
+              };
+            })
+            .untyped()
+            .assign((r) => {
+              const rec = r as unknown as Readonly<Record<string, unknown>>;
+              const idxExpr = getIdx(rec);
+              const pv = asFloatArr(r[sPv]!);
+              const b0 = getB0(rec);
+              const nPer = getNPer(rec);
+              const u = fCol(rec, sZ);
+              const mkt = getMkt(rec);
+              return {
+                [sFx]: pv.arr.sum().sub(mkt),
+                [sDfx]: idxExpr.arr
+                  .map((i) => pv.arr.at(i).mul(nPer.arr.at(i)).div(b0.arr.at(i).add(u)))
+                  .arr.sum(),
+              };
+            })
+            .untyped()
+            .assign((r) => {
+              const rec = r as unknown as Readonly<Record<string, unknown>>;
+              const u = fCol(rec, sZ);
+              const fx = fCol(rec, sFx);
+              const dfx = fCol(rec, sDfx);
+              const cand = u.sub(fx.div(dfx)) as unknown as QfFloatExpr;
+              return {
+                [sZ]: when(
+                  [[fx.abs().le(tolerance).or(dfx.abs().le(minDerivU)), u]],
+                  when(
+                    [
+                      [cand.lt(loU), loU],
+                      [cand.gt(hiU), hiU],
+                    ],
+                    cand,
+                  ),
+                ),
+              };
+            })
+            .untyped();
+        }
+
+        cur = cur
+          .assign((r) => {
+            const rec = r as unknown as Readonly<Record<string, unknown>>;
+            const idxExpr = getIdx(rec);
+            const cfs = getCf(rec);
+            const b0 = getB0(rec);
+            const nPer = getNPer(rec);
+            const u = fCol(rec, sZ);
+            const mkt = getMkt(rec);
+            return {
+              [sFx]: idxExpr.arr
+                .map((i) => cfs.arr.at(i).mul(b0.arr.at(i).add(u).pow(nPer.arr.at(i))))
+                .arr.sum()
+                .sub(mkt),
+            };
+          })
+          .untyped()
+          .assign((r) => {
+            const rec = r as unknown as Readonly<Record<string, unknown>>;
+            const z = fCol(rec, sZ).mul(freq);
+            const residual = fCol(rec, sFx);
+            const conv = residual.abs().le(tolerance).fillNull(false);
+            return {
+              [outName]: nullOnNonConverged ? when([[conv, z]], null) : z,
+              [residualName]: residual,
+              [convergedName]: conv,
+            };
+          })
+          .untyped();
+
+        const drops = [sZ, sPv, sFx, sDfx];
+        if (!allConst) drops.push(sIdx, sCf, sR, sNPer);
+        if (priceColName === undefined) drops.push(sMkt);
+        return cur.drop(...(drops as never[])).untyped();
       }) as FrameFn<S, DynamicSchema>;
     }
 
     const bondOptsObj = opts as ZSpreadBondOptions;
-    const makeBondOpts = (r: Readonly<Record<string, unknown>>, z: QfFloatExpr): BondPriceOptions => ({
-      couponRate: colOrConst(r, bondOptsObj.couponRate, "couponRate"),
-      yield: colOrConst(r, bondOptsObj.zeroRate, "zeroRate").add(z) as unknown as QfFloatExpr,
-      maturity: colOrConst(r, bondOptsObj.maturity, "maturity"),
-      face: bondOptsObj.face !== undefined ? colOrConst(r, bondOptsObj.face, "face") : 100,
-      frequency: bondOptsObj.frequency !== undefined ? colOrConst(r, bondOptsObj.frequency, "frequency") : 2,
-    });
-
-    const initialFn =
-      opts.initial !== undefined
-        ? opts.initial
-        : (r: RowOf<S>): QfNumInput => {
-            const rec = r as unknown as Readonly<Record<string, unknown>>;
-            const P = colOrConst(rec, bondOptsObj.price, "price");
-            const c = colOrConst(rec, bondOptsObj.couponRate, "couponRate");
-            const T = colOrConst(rec, bondOptsObj.maturity, "maturity");
-            const z0 = colOrConst(rec, bondOptsObj.zeroRate, "zeroRate");
-            const F = bondOptsObj.face !== undefined ? colOrConst(rec, bondOptsObj.face, "face") : (lit(100, t.Float64) as unknown as QfFloatExpr);
-            const avgPx = F.add(P).mul(0.5) as unknown as QfFloatExpr;
-            const ytmApprox = c.mul(F).add(F.sub(P).div(T)).div(avgPx) as unknown as QfFloatExpr;
-            return when([[T.gt(0).and(avgPx.gt(0)), ytmApprox.sub(z0)]], lit(0.01, t.Float64)) as unknown as QfFloatExpr;
-          };
-
-    const solver = solveRoot<S>({
+    return solveFixedBondYield<S>({
+      caller: "qf.zSpread",
+      price: bondOptsObj.price,
+      couponRate: bondOptsObj.couponRate,
+      maturity: bondOptsObj.maturity,
+      face: bondOptsObj.face,
+      frequency: bondOptsObj.frequency,
+      zeroRate: bondOptsObj.zeroRate,
       as: asName,
-      f: (r, z) => bondPrice(makeBondOpts(r as unknown as Readonly<Record<string, unknown>>, z)),
-      df: (r, z) => bondParts(makeBondOpts(r as unknown as Readonly<Record<string, unknown>>, z)).dPdy,
-      target: (r) => colOrConst(r as unknown as Readonly<Record<string, unknown>>, bondOptsObj.price, "price"),
-      initial: initialFn,
+      initial: opts.initial,
       min: minSpread,
       max: maxSpread,
       iterations,
       tolerance,
+      nullOnNonConverged,
     });
-    return ((frame: Frame<S>) => {
-      requireColOrConst(frame, bondOptsObj.price, { numeric: true, caller: "qf.zSpread", label: "price" });
-      requireColOrConst(frame, bondOptsObj.couponRate, { numeric: true, caller: "qf.zSpread", label: "couponRate" });
-      requireColOrConst(frame, bondOptsObj.maturity, { numeric: true, caller: "qf.zSpread", label: "maturity" });
-      requireColOrConst(frame, bondOptsObj.zeroRate, { numeric: true, caller: "qf.zSpread", label: "zeroRate" });
-      if (bondOptsObj.face !== undefined) requireColOrConst(frame, bondOptsObj.face, { numeric: true, caller: "qf.zSpread", label: "face" });
-      if (bondOptsObj.frequency !== undefined) requireColOrConst(frame, bondOptsObj.frequency, { numeric: true, caller: "qf.zSpread", label: "frequency" });
-      return solver(frame);
-    }) as FrameFn<S, DynamicSchema>;
   },
 );
 
@@ -3059,6 +3836,7 @@ export const qf: QfNamespace = Object.freeze({
   normCdf,
   bsPrice,
   bsGreeks,
+  withBsGreeks,
   solveRoot,
   impliedVol,
   executionVsMid,

@@ -88,13 +88,17 @@ function formatInlineCell(value: unknown, rt: RType, colName: string): string {
     if (!rt.nullable) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} (${rt.text}) is not Nullable.`);
     return "NULL";
   }
+  if (rt.kind === "array") {
+    if (!Array.isArray(value)) fail("E-TYPE", `Inline column ${JSON.stringify(colName)} is ${rt.text}, expected an array.`);
+    return `[${value.map((el) => formatInlineCell(el, rt.item ?? t.String.rt, colName)).join(",")}]`;
+  }
   const canon = canonical(value, rt, `inline column ${JSON.stringify(colName)}`);
   if (canon === null) return "NULL";
-  if (Array.isArray(canon)) return `[${canon.map((el) => formatInlineCell(el, rt.item ?? t.String.rt, colName)).join(",")}]`;
-  if (/^(int|float|decimal|bool)$/.test(rt.kind)) return String(canon);
+  if (typeof canon !== "string") return `[${canon.map((el) => (el === null ? "NULL" : String(el))).join(",")}]`;
+  if (/^(int|float|decimal|bool)$/.test(rt.kind)) return canon;
   if (rt.kind === "time") return tupleString(instantWire(BigInt(canon), rt.precision ?? 0));
   if (rt.kind === "date") return tupleString(civilDate(BigInt(canon)).text);
-  return tupleString(String(canon));
+  return tupleString(canon);
 }
 
 /** Infer a literal Node for one argument of `connection.view(name, args)`. */

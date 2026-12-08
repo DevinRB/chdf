@@ -265,11 +265,28 @@ export const TABLES: readonly Record<string, Shape>[] = [
     param: shape({ name: (value) => checkParamName(string(value)) }, { type: string, many: among(true), optional: among(true) }, (made: { type?: string }) => {
       if (made.type !== undefined) nodeType.set(made as never, typeOf(made.type));
     }),
-    lit: shape({ type: string, value: string }, undefined, (made: { type: string; value: string }) => {
+    lit: shape({ type: string, value: { arr: { l: orNull(string) }, obj: string } }, undefined, (made: { type: string; value: string | readonly (string | null)[] }) => {
       // A literal is of a type with no wrapper: what is NULL is a type, and `LowCardinality` / `SimpleAggregateFunction` are storage wrappers (S23).
       if (/^(Nullable|LowCardinality|SimpleAggregateFunction)\(/.test(made.type)) refuse(`literal cannot have wrapper type ${made.type}`);
       const rt = nullable(typeOf(made.type), false);
-      if (canonical(read(made.value, rt), rt) !== made.value) refuse(`${show(made.value)} is not a valid canonical ${made.type} literal`);
+      if (rt.kind === "array") {
+        if (!Array.isArray(made.value)) return refuse(`expected an array for ${made.type} literal`);
+        const item = rt.item;
+        if (!item || !item.text || item.kind === "array" || item.kind === "map" || item.kind === "opaque" || item.kind === "any") {
+          return refuse(`${made.type} cannot hold an array literal`);
+        }
+        const base = nullable(item, false);
+        for (const el of made.value) {
+          if (el === null) {
+            if (!item.nullable) return refuse(`null element is not allowed in ${made.type} literal`);
+          } else if (canonical(read(el, base), base) !== el) {
+            return refuse(`${show(el)} is not a valid canonical ${base.text} literal`);
+          }
+        }
+      } else {
+        if (typeof made.value !== "string") return refuse(`expected a string for ${made.type} literal`);
+        if (canonical(read(made.value, rt), rt) !== made.value) return refuse(`${show(made.value)} is not a valid canonical ${made.type} literal`);
+      }
       nodeType.set(made as never, rt);
     }),
     unary: shape({ op: among(...UNARY), arg: 1 }),

@@ -427,6 +427,12 @@ function sourceMap(spans: readonly Spanned[]): readonly SourceMapEntry[] {
  */
 export const REWRITE_MOST = 16;
 
+/** Built-ins (transcendentals and array loops) whose computed columns are never duplicated when referenced more than once (L13). */
+const EXPENSIVE_BUILTINS = new Set([
+  "exp", "ln", "log10", "sqrt", "erf", "erfc",
+  "arr.map", "arr.filter", "arr.sum", "arr.any", "arr.all",
+]);
+
 /** A column of a stage, as an expression over the stage's input. */
 interface Column {
   readonly name: string;
@@ -584,6 +590,23 @@ const isBetween = (node: Extract<Node, { kind: "bin" }>): node is Extract<Node, 
   !isLeaf(node.lhs.lhs) && node.lhs.lhs.kind !== "col" &&
   isLeaf(node.lhs.rhs) && isLeaf(node.rhs.rhs) &&
   (node.lhs.lhs === node.rhs.lhs || canonicalText(node.lhs.lhs) === canonicalText(node.rhs.lhs));
+
+/** Whether a `case` node is a clamp pattern `when([[x < lo, lo], [x > hi, hi]], x)` over a compound expression with leaf/column bounds (L13). */
+const isClamp = (node: Extract<Node, { kind: "case" }>): node is Extract<Node, { kind: "case" }> & {
+  readonly branches: readonly [readonly [Extract<Node, { kind: "bin" }>, Node], readonly [Extract<Node, { kind: "bin" }>, Node]];
+  readonly otherwise: Node;
+} =>
+  node.branches.length === 2 &&
+  node.otherwise !== null &&
+  !isLeaf(node.otherwise) && node.otherwise.kind !== "col" &&
+  node.branches[0]![0].kind === "bin" && node.branches[0]![0].op === "LT" &&
+  node.branches[1]![0].kind === "bin" && node.branches[1]![0].op === "GT" &&
+  (isLeaf(node.branches[0]![0].rhs) || node.branches[0]![0].rhs.kind === "col") &&
+  (isLeaf(node.branches[1]![0].rhs) || node.branches[1]![0].rhs.kind === "col") &&
+  (node.branches[0]![1] === node.branches[0]![0].rhs || canonicalText(node.branches[0]![1]) === canonicalText(node.branches[0]![0].rhs)) &&
+  (node.branches[1]![1] === node.branches[1]![0].rhs || canonicalText(node.branches[1]![1]) === canonicalText(node.branches[1]![0].rhs)) &&
+  (node.branches[0]![0].lhs === node.otherwise || canonicalText(node.branches[0]![0].lhs) === canonicalText(node.otherwise)) &&
+  (node.branches[1]![0].lhs === node.otherwise || canonicalText(node.branches[1]![0].lhs) === canonicalText(node.otherwise));
 
 function uses(nodes: readonly Node[], times: number, into = new Map<string, number>(), decimal: (column: string) => boolean = () => true): Map<string, number> {
   const visit = (node: Node, n: number): void => {
@@ -1875,7 +1898,7 @@ class Printer {
       case "unary": case "cast": return 1 + this.#size(node.arg, stage);
       case "bin": return isBetween(node)
         ? 1 + this.#size(node.lhs.lhs, stage) + this.#size(node.lhs.rhs, stage) + this.#size(node.rhs.rhs, stage)
-        : 1 + this.#size(node.lhs, stage) + this.#size(node.rhs, stage);
+        : (node.op === "POW" ? REWRITE_MOST : 1) + this.#size(node.lhs, stage) + this.#size(node.rhs, stage);
       case "decimalDiv": return 1 + this.#size(node.num, stage) + this.#size(node.den, stage);
       case "in": return node.values.reduce((n, v) => n + this.#size(v, stage), 1 + this.#size(node.arg, stage));
       case "case": return isFillNull(node)
@@ -1884,7 +1907,8 @@ class Printer {
       case "at": case "dictGet": case "lambda": case "shift": return inside(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "agg": return parts(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "window": return scoped(node).reduce((n, part) => n + this.#size(part, stage), 1);
-      case "builtin": case "call": case "aggCall": case "raw": case "as": return held(node).reduce((n, part) => n + this.#size(part, stage), 1);
+      case "builtin": return held(node).reduce((n, part) => n + this.#size(part, stage), EXPENSIVE_BUILTINS.has(node.name) ? REWRITE_MOST : 1);
+      case "call": case "aggCall": case "raw": case "as": return held(node).reduce((n, part) => n + this.#size(part, stage), 1);
       default: return 1;
     }
   }
@@ -2098,6 +2122,15 @@ class Printer {
           const fill = this.expr(node.branches[0]![1], below(at, "branches", 0, 1), stage);
           return { sql: ["ifNull(", base.sql, ", ", fill.sql, ")"], rt: nullable(base.rt, fill.rt.nullable), ...(base.uint8Bool || fill.uint8Bool ? { uint8Bool: true as const } : {}) };
         }
+        if (isClamp(node)) {
+          const val = this.expr(node.otherwise, below(at, "otherwise"), stage);
+          const lo = this.expr(node.branches[0][1], below(at, "branches", 0, 1), stage);
+          const hi = this.expr(node.branches[1][1], below(at, "branches", 1, 1), stage);
+          if (val.rt.kind === "float" && lo.rt.kind === "float" && hi.rt.kind === "float") {
+            const rt = nullable(val.rt, val.rt.nullable || lo.rt.nullable || hi.rt.nullable);
+            return { sql: [`arrayMap(${X} -> multiIf((${X} < `, lo.sql, "), ", lo.sql, `, (${X} > `, hi.sql, "), ", hi.sql, `, ${X}), [`, val.sql, "])[1]"], rt };
+          }
+        }
         const pairs = node.branches.map(([c, v], i) => [this.expr(c, below(at, "branches", i, 0), stage), this.expr(v, below(at, "branches", i, 1), stage)] as const);
         const otherwise = node.otherwise !== null ? this.expr(node.otherwise, below(at, "otherwise"), stage) : undefined;
         const branchRt = pairs[0]![1].rt;
@@ -2230,6 +2263,15 @@ class Printer {
           }
           case "arr.at": return call2("arrayElementOrNull", hay.sql, nullable(hay.rt.item ?? UNKNOWN));
           case "arr.contains": return call2("has", hay.sql, BOOL, true);
+          case "arr.sum": {
+            const item = hay.rt.item ?? UNKNOWN;
+            const outRt = item.kind === "opaque" || item.kind === "any" ? UNKNOWN : nullable(sumType(item), n);
+            if (item.nullable && item.kind !== "opaque" && item.kind !== "any") {
+              const zero = item.kind === "float" && item.bits === 64 ? "0." : this.#zeroLit(nullable(item, false));
+              return { sql: ["arraySum(_chdf_s -> ifNull(_chdf_s, ", zero, "), ", hay.sql, ")"], rt: outRt };
+            }
+            return call1("arraySum", hay.sql, outRt);
+          }
           case "arr.map":
           case "arr.filter": {
             const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;

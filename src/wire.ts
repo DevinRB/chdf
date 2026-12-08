@@ -33,9 +33,10 @@ function one(type: string, value: Canonical): unknown {
   const array = /^Array\((.*)\)$/.exec(type);
   if (typeof value !== "string") {
     const item = array ? array[1]! : type;
+    const inner = /^Nullable\((.*)\)$/.exec(item)?.[1] ?? item;
     if (/^Float/.test(item) && value.includes(null)) notYet(`NULL in a list bound as ${type}`);
-    if (/^(U?Int|Float|Decimal|Bool)/.test(item)) return `[${value.map((v) => (v === null ? "NULL" : String(v))).join(",")}]`;
-    return value.map((v) => one(item, v));
+    if (/^(U?Int|Float|Decimal|Bool)/.test(inner)) return `[${value.map((v) => (v === null ? "NULL" : String(v))).join(",")}]`;
+    return value.map((v) => one(inner, v));
   }
   const precise = /^DateTime64\((\d)/.exec(type);
   if (precise) return instantWire(BigInt(value), Number(precise[1]));
