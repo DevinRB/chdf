@@ -82,6 +82,23 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
     assert.deepEqual(pkgJson.sideEffects, ["./dist/arrow.js", "./src/arrow.ts"]);
     assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./chdb", "./guide", "./io", "./packs/futures", "./packs/macro", "./packs/otel", "./packs/qf", "./seal", "./sealed", "./sources", "./ts-plugin"]);
 
+    // Verify auto-generated pack declarations preserve JSDoc, emit zero stray internal .d.ts files, and only import from ../contracts.js.
+    for (const helper of ["_types.d.ts", "_cols.d.ts"]) {
+      assert.equal(existsSync(join(pkgDir, "dist", "packs", helper)), false, `tarball must not ship internal ${helper}`);
+    }
+    for (const pack of ["qf", "otel", "macro", "futures"] as const) {
+      const dts = readFileSync(join(pkgDir, "dist", "packs", `${pack}.d.ts`), "utf8");
+      const jsdocCount = (dts.match(/\/\*\*/g) ?? []).length;
+      assert.ok(jsdocCount > 0, `dist/packs/${pack}.d.ts must preserve JSDoc comments (found ${jsdocCount})`);
+      const specifiers = [...dts.matchAll(/from\s+["']([^"']+)["']/g)].map((m) => m[1]);
+      assert.ok(specifiers.length > 0, `dist/packs/${pack}.d.ts should import from ../contracts.js`);
+      for (const spec of specifiers) {
+        assert.equal(spec, "../contracts.js", `dist/packs/${pack}.d.ts has unexpected import specifier ${spec}`);
+      }
+    }
+    const futuresDts = readFileSync(join(pkgDir, "dist", "packs", "futures.d.ts"), "utf8");
+    assert.ok(futuresDts.includes("NON-CAUSAL"), "dist/packs/futures.d.ts must preserve panamaAdjust NON-CAUSAL JSDoc warning");
+
     // 3a. Consumer ESM check importing ONLY "@chdf/chdf" (zero separate "@chdf/chdf/arrow" import): verifies toArrow() works via auto-registered arrowCodec.
     writeFileSync(join(consumer, "package.json"), JSON.stringify({ name: "consumer", type: "module" }));
     writeFileSync(join(consumer, "catalog.json"), readFileSync(join(ROOT, "dogfood/catalog.json"), "utf8"));
@@ -620,6 +637,7 @@ import {
   grad,
   solveRoot,
   impliedVol,
+  executionVsMid,
   drawdown,
   realizedVol,
   sharpe,
@@ -982,7 +1000,128 @@ const futuresCheck = [
     };
   }),
 ];
-void [ChdfError, compiled, bars, g, m, arrowCodec, useLocal, end, at, framingErr, createArrowBatchDecoder, qf, qfCheck, qfPiped, otel, otelCheck, macro, macroCheck, futures, futuresCheck];
+// #392: verify static output schema preservation (no DynamicSchema, zero '!' downstream) & concrete TInt/Float32/Decimal widening on both TS 5.0 floor and TS 7.0 current.
+type AssertNotDynamic<F> = F extends { readonly c: infer R } ? (string extends keyof R ? never : true) : never;
+
+const wideNums = tableRef("wide", "nums", {
+  sym: t.String,
+  ts: t.DateTime64(3, "UTC"),
+  i8: t.Int8,
+  u16: t.UInt16,
+  i32: t.Int32,
+  i64: t.Int64,
+  f32: t.Float32,
+  f64: t.Float64,
+  dec: t.Decimal(18, 2),
+});
+const wideQuotes = tableRef("wide", "quotes", {
+  sym: t.String,
+  ts: t.DateTime64(3, "UTC"),
+  bid: t.Float64,
+  ask: t.Float64,
+});
+const wideExprCheck = wideNums.assign((r) => ({
+  bs: bsPrice({ spot: r.i32, strike: r.u16, rate: 0.05, vol: r.f32, time: r.i8 }),
+  bond: bondPrice({ couponRate: 0.05, yield: 0.04, maturity: r.i8, face: r.dec, frequency: r.u16 }),
+  quad: macroQuadrant({ growth: r.i32, inflation: r.f32, growthThreshold: r.u16 }),
+  snowball: debtDynamics({ debtToGdp: r.dec, nominalRate: 0.04, nominalGrowth: 0.05 }).snowball,
+  ff: fedFundsImpliedMove({ futuresPrice: r.f32, preMeetingRate: 0.045, meetingDay: r.u16, daysInMonth: r.i32 }).expectedMoveBps,
+  ry: rollYield({ frontPrice: r.i32, backPrice: r.u16, dt: 0.25 }).annualizedRollYield,
+  tb: treasuryBasis({ cleanPrice: r.dec, futuresPrice: r.f32, conversionFactor: 0.89, daysToDelivery: r.u16, repoRate: 0.04 }).impliedRepoRate,
+  ck: crackSpread({ preset: "3:2:1", crude: r.i64, gasoline: 2.5, distillate: 2.6 }),
+}));
+const otelWide = wideNums.groupBy("sym").agg((r) => ({
+  score: apdex({ duration: r.i32, targetMs: 100 }),
+}));
+
+// qf Frame/FrameFn static schemas (inline literal options keep exact closed schemas).
+const qfStaticChain = trades
+  .pipe(drawdown({ value: "price", on: "ts", by: "sym", prefix: "eq_" }))
+  .pipe(realizedVol({ price: "price", on: "ts", by: "sym", rows: 5, as: "rv5" }))
+  .pipe(volRegime({ price: "price", on: "ts", by: "sym", rows: 10, step: 2 }))
+  .pipe(parkinsonVol({ high: "price", low: "qty", on: "ts", by: "sym", rows: 5 }))
+  .pipe(withBsGreeks({ spot: "price", strike: 100, rate: 0.05, vol: 0.2, time: 1, prefix: "g_" }))
+  .pipe(solveRoot({ as: "root_x", f: (r, x) => x.sub(r.price), initial: 1 }))
+  .pipe(impliedVol({ price: "price", spot: 100, strike: 100, rate: 0.05, time: 1, as: "iv_out" }))
+  .pipe(bondYtm({ price: "price", couponRate: 0.05, maturity: 5 }))
+  .pipe(zSpread({ price: "price", couponRate: 0.05, maturity: 5, zeroRate: 0.03 }))
+  .pipe(volTargetWeights({ price: "price", on: "ts", by: "sym", rows: 5, targetVol: 0.12 }))
+  .pipe(rollingBeta({ assetReturn: "price", factorReturn: "qty", on: "ts", by: "sym", rows: 5 }));
+const _qfStaticOk: AssertNotDynamic<typeof qfStaticChain> = true;
+const qfDownstream = qfStaticChain.assign((r) => ({
+  s: r.price
+    .add(r.eq_drawdown_pct)
+    .add(r.rv5)
+    .add(r.trend_ratio)
+    .add(r.parkinson_vol)
+    .add(r.g_delta)
+    .add(r.root_x)
+    .add(r.iv_out)
+    .add(r.ytm)
+    .add(r.z_spread)
+    .add(r.weight)
+    .add(r.leverage)
+    .add(r.scaled_weight)
+    .add(r.beta),
+}));
+const qfExecStatic = executionVsMid(wideNums, wideQuotes, { on: "sym", time: ["ts", "ts"], price: "f64", bid: "bid", ask: "ask" });
+const _qfExecOk: AssertNotDynamic<typeof qfExecStatic> = true;
+const qfExecDown = qfExecStatic.assign((r) => ({ s: r.slippage_bps.add(r.mid).add(r.f64) }));
+
+// macro Frame/FrameFn static schemas.
+const macroVintStatic = vintageAsOf(macroMkt, macroVint, { by: "country" });
+const _macroVintOk: AssertNotDynamic<typeof macroVintStatic> = true;
+const macroVintDown = macroVintStatic.assign((r) => ({ s: r.val.add(r.growth) }));
+const macroSurpStatic = macroMkt.pipe(macroSurprise({ actual: "growth", by: "country", on: "date", rows: 6, prefix: "gdp_" }));
+const _macroSurpOk: AssertNotDynamic<typeof macroSurpStatic> = true;
+const macroSurpDown = macroSurpStatic.assign((r) => ({
+  s: r.gdp_surprise.add(r.gdp_surprise_z).add(r.growth),
+  q: macroQuadrant({ growth: r.gdp_surprise_z, inflation: r.inflation }),
+}));
+const macroAttrStatic = macroSurpDown.pipe(regimeAttribution({ regime: "q", returns: "ret", by: "country" }));
+const _macroAttrOk: AssertNotDynamic<typeof macroAttrStatic> = true;
+const macroAttrDown = macroAttrStatic.filter((r) => r.obs.gt(0)).assign((r) => ({ s: r.sharpe.add(r.ann_return) }));
+const macroWallStatic = macroSched.pipe(maturityWall({ bucket: "yr", principal: "principal", coupon: "coupon", by: "issuer", refiRate: 0.06 }));
+const _macroWallOk: AssertNotDynamic<typeof macroWallStatic> = true;
+const macroWallDown = macroWallStatic.assign((r) => ({ s: r.maturing_principal.add(r.rate_reset_shock).add(r.share_of_total) }));
+
+// futures FrameFn static schemas.
+const futContStatic = futBars.pipe(continuousReturns({ close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", orderBy: "date", prefix: "c_" }));
+const _futContOk: AssertNotDynamic<typeof futContStatic> = true;
+const futContDown = futContStatic.filter((r) => r.c_roll_flag.eq(false)).assign((r) => ({ s: r.c_return.add(r.c_index_level).add(r.close) }));
+const futPanStatic = futBars.pipe(panamaAdjust({ close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", orderBy: "date", as: "adj_close" }));
+const _futPanOk: AssertNotDynamic<typeof futPanStatic> = true;
+const futPanDown = futPanStatic.assign((r) => ({ s: r.adj_close.sub(r.close) }));
+const futCtdStatic = futBaskets.pipe(
+  cheapestToDeliver({
+    contract: "contract",
+    date: "date",
+    bondId: "bond_id",
+    cleanPrice: "clean",
+    futuresPrice: "fut_px",
+    conversionFactor: "cf",
+    daysToDelivery: "days",
+    repoRate: "repo",
+    bondDv01: "dv01",
+  }),
+);
+const _futCtdOk: AssertNotDynamic<typeof futCtdStatic> = true;
+const futCtdDown = futCtdStatic.assign((r) => ({ s: r.implied_repo_rate.add(r.net_basis).add(r.futures_dv01) }));
+const futSeasStatic = futBars.pipe(seasonalZScore({ value: "close", seasonKey: "month", by: "root", orderBy: "date", years: 5, prefix: "s_" }));
+const _futSeasOk: AssertNotDynamic<typeof futSeasStatic> = true;
+const futSeasDown = futSeasStatic.assign((r) => ({ s: r.s_seasonal_z.add(r.s_seasonal_mean).add(r.close) }));
+const futCotStatic = futBars.pipe(cotIndex({ long: "long_pos", short: "short_pos", openInterest: "oi", by: "root", orderBy: "date", rows: 156, prefix: "cot_" }));
+const _futCotOk: AssertNotDynamic<typeof futCotStatic> = true;
+const futCotDown = futCotStatic.assign((r) => ({ s: r.cot_cot_index.add(r.cot_net_pct_oi).add(r.close) }));
+
+void [
+  ChdfError, compiled, bars, g, m, arrowCodec, useLocal, end, at, framingErr, createArrowBatchDecoder,
+  qf, qfCheck, qfPiped, otel, otelCheck, macro, macroCheck, futures, futuresCheck,
+  wideExprCheck, otelWide,
+  _qfStaticOk, qfDownstream, _qfExecOk, qfExecDown,
+  _macroVintOk, macroVintDown, _macroSurpOk, macroSurpDown, _macroAttrOk, macroAttrDown, _macroWallOk, macroWallDown,
+  _futContOk, futContDown, _futPanOk, futPanDown, _futCtdOk, futCtdDown, _futSeasOk, futSeasDown, _futCotOk, futCotDown,
+];
 `,
     );
     writeFileSync(

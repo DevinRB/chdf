@@ -23,6 +23,9 @@
 import type * as C from "../../spec/contracts.ts";
 import type {
   AnyFrame,
+  AsSchema,
+  ColType,
+  CountCol,
   DynamicSchema,
   Expr,
   FixedDurationInput,
@@ -33,10 +36,9 @@ import type {
   OrderSpec,
   Schema,
   ScopedRoles,
-  TAny,
-  TDecimal,
+  Simplify,
+  SumCol,
   TFloat,
-  TInt,
   TStr,
   TemporalKey,
   TypeSpecs,
@@ -44,9 +46,10 @@ import type {
 import { ident } from "../classify.ts";
 import { fail } from "../errors.ts";
 import { ascSpec, count as countImpl, literal, when as whenImpl } from "../expr.ts";
-import { takes } from "../takes.ts";
+import { given, takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { checkNumericExpr, requireCol } from "./_cols.ts";
+import type { PackAsofSchema, PackFloatExpr, PackFloatFields, PackNumExpr, PackNumInput, SchemaOfFrame } from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const count = countImpl as unknown as typeof C.count;
@@ -54,11 +57,73 @@ const lit = literal as unknown as typeof C.lit;
 const when = whenImpl as unknown as typeof C.when;
 const asc = ascSpec as unknown as typeof C.asc;
 
-export type MacroNumExpr = Expr<TFloat, boolean> | Expr<TInt, boolean> | Expr<TDecimal, boolean> | Expr<TAny, boolean>;
-export type MacroNumInput = MacroNumExpr | number;
-export type MacroFloatExpr = Expr<TFloat, boolean>;
+export type MacroNumExpr = PackNumExpr;
+export type MacroNumInput = PackNumInput;
+export type MacroFloatExpr = PackFloatExpr;
 
-export interface VintageAsOfOptions {
+export type VintageAsOfSchema<
+  L extends Schema,
+  R extends Schema,
+  By extends string = never,
+  How extends "left" | "inner" = "left",
+  RS extends string = "_right",
+> = PackAsofSchema<L, R, By, How, RS>;
+
+export type MacroSurpriseSchema<S extends Schema, Prefix extends string = ""> = PackFloatFields<
+  S,
+  Prefix,
+  "surprise" | "surprise_z"
+>;
+
+export type RegimeAttributionSchema<
+  S extends Schema,
+  Regime extends keyof S & string,
+  By extends keyof S & string = never,
+> = string extends keyof S
+  ? DynamicSchema
+  : string extends Regime
+    ? DynamicSchema
+    : string extends By
+      ? DynamicSchema
+      : AsSchema<
+          Simplify<
+            Pick<S, Regime | By> & {
+              readonly obs: CountCol;
+              readonly hit_rate: ColType<TFloat, true>;
+              readonly ann_return: ColType<TFloat, true>;
+              readonly ann_vol: ColType<TFloat, true>;
+              readonly sharpe: ColType<TFloat, true>;
+            }
+          >
+        >;
+
+export type MaturityWallSchema<
+  S extends Schema,
+  Bucket extends keyof S & string,
+  P extends NumericKey<S>,
+  By extends keyof S & string = never,
+  RefiRate extends number | (keyof S & string) | undefined = undefined,
+> = string extends keyof S
+  ? DynamicSchema
+  : string extends Bucket
+    ? DynamicSchema
+    : string extends By
+      ? DynamicSchema
+      : AsSchema<
+          Simplify<
+            Pick<S, By | Bucket> & {
+              readonly maturing_principal: SumCol<S, P>;
+              readonly share_of_total: ColType<TFloat, true>;
+              readonly weighted_avg_coupon: ColType<TFloat, true>;
+            } & ([RefiRate] extends [undefined] ? {} : { readonly rate_reset_shock: ColType<TFloat, true> })
+          >
+        >;
+
+export interface VintageAsOfOptions<
+  By extends string = string,
+  How extends "left" | "inner" = "left" | "inner",
+  RS extends string = string,
+> {
   /** Point-in-time decision timestamp column on `base` (default `"date"`). */
   readonly asOf?: string;
   /** Publication / release timestamp column on `macroSeries` (default `"published_at"`). */
@@ -71,17 +136,17 @@ export interface VintageAsOfOptions {
    */
   readonly periodDate?: string | null;
   /** Optional equality join key(s) shared by `base` and `macroSeries` (e.g. `"country"` or `["country", "series_id"]`). */
-  readonly by?: string | readonly string[];
+  readonly by?: By | readonly By[];
   /** Optional maximum staleness tolerance (e.g. `"90d"`, `"365d"`). */
   readonly tolerance?: FixedDurationInput;
   /** Whether an exact publication timestamp match `publishedAt == asOf` is permitted (default `true`). */
   readonly allowExact?: boolean;
   /** Join mode: `"left"` (default) or `"inner"`. */
-  readonly how?: "left" | "inner";
+  readonly how?: How;
   /** Explicit tie-break column(s) or `"unique"` on `macroSeries` when multiple rows share `(by, publishedAt)`. */
   readonly tieBreak?: "unique" | string | readonly string[];
   /** Suffix for overlapping non-key columns from `macroSeries`. */
-  readonly suffix?: string;
+  readonly suffix?: RS;
 }
 
 export interface VintageRolesOptions {
@@ -135,6 +200,7 @@ export interface MacroSurpriseOptions<
   S extends Schema = DynamicSchema,
   A extends NumericKey<S> = NumericKey<S>,
   E extends NumericKey<S> = NumericKey<S>,
+  Prefix extends string = string,
 > {
   /** Observed macro release column name. */
   readonly actual: A;
@@ -156,7 +222,7 @@ export interface MacroSurpriseOptions<
   /** Degrees of freedom for trailing std (`1` sample default, or `0` population). */
   readonly ddof?: 0 | 1;
   /** Output column name prefix (default `""`), emitting `<prefix>surprise` and `<prefix>surprise_z`. */
-  readonly prefix?: string;
+  readonly prefix?: Prefix;
 }
 
 export interface MacroQuadrantOptions {
@@ -170,13 +236,17 @@ export interface MacroQuadrantOptions {
   readonly inflationThreshold?: MacroNumInput;
 }
 
-export interface RegimeAttributionOptions<S extends Schema = DynamicSchema> {
+export interface RegimeAttributionOptions<
+  S extends Schema = DynamicSchema,
+  Regime extends keyof S & string = keyof S & string,
+  By extends keyof S & string = keyof S & string,
+> {
   /** Macro regime column name (e.g. `"regime"` or `"quadrant"`). */
-  readonly regime: keyof S & string;
+  readonly regime: Regime;
   /** Return column name (periodic return in decimal). */
   readonly returns: NumericKey<S>;
   /** Optional additional grouping column(s) alongside `regime` (e.g. `"asset"` or `["asset", "country"]`). */
-  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  readonly by?: By | readonly By[];
   /** Annualization factor (periods per year, default `252`). */
   readonly annualize?: number;
   /** Per-period risk-free rate subtracted before computing Sharpe (default `0`). */
@@ -218,17 +288,23 @@ export interface DebtServiceRatioOptions {
   readonly maturityPeriods: MacroNumInput;
 }
 
-export interface MaturityWallOptions<S extends Schema = DynamicSchema> {
+export interface MaturityWallOptions<
+  S extends Schema = DynamicSchema,
+  Bucket extends keyof S & string = keyof S & string,
+  P extends NumericKey<S> = NumericKey<S>,
+  By extends keyof S & string = keyof S & string,
+  RefiRate extends number | (keyof S & string) | undefined = number | (keyof S & string) | undefined,
+> {
   /** Maturity bucket column (e.g. `"maturity_year"` or `"maturity_quarter"`). */
-  readonly bucket: keyof S & string;
+  readonly bucket: Bucket;
   /** Principal / face value column. */
-  readonly principal: NumericKey<S>;
+  readonly principal: P;
   /** Coupon rate column (decimal, e.g. `0.045`). */
   readonly coupon: NumericKey<S>;
   /** Optional grouping key(s) such as `"issuer"` or `["issuer", "currency"]`. */
-  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  readonly by?: By | readonly By[];
   /** Optional refinancing rate (finite constant or column name). Emits `rate_reset_shock = maturing_principal * (refiRate - weighted_avg_coupon)`. */
-  readonly refiRate?: number | (keyof S & string);
+  readonly refiRate?: RefiRate;
 }
 
 export interface CreditFundamentalsOptions {
@@ -397,10 +473,30 @@ function nullFloat(): MacroFloatExpr {
  * reference periods are published at the same `(by, publishedAt)` timestamp. Guarantees zero revision lookahead
  * and passes `checkCausal()`.
  */
-export const vintageAsOf: (base: AnyFrame, macroSeries: AnyFrame, opts?: VintageAsOfOptions) => Frame<DynamicSchema> = takes(
+export const vintageAsOf: <
+  L extends AnyFrame,
+  R extends AnyFrame,
+  const By extends string = never,
+  const How extends "left" | "inner" = "left",
+  const RS extends string = "_right",
+>(
+  base: L,
+  macroSeries: R,
+  opts?: VintageAsOfOptions<By, How, RS>,
+) => Frame<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>> = takes(
   "macro.vintageAsOf",
   "3 asOf publishedAt periodDate by tolerance allowExact how tieBreak suffix",
-  (base: AnyFrame, macroSeries: AnyFrame, opts: VintageAsOfOptions = {}): Frame<DynamicSchema> => {
+  <
+    L extends AnyFrame,
+    R extends AnyFrame,
+    const By extends string = never,
+    const How extends "left" | "inner" = "left",
+    const RS extends string = "_right",
+  >(
+    base: L,
+    macroSeries: R,
+    opts: VintageAsOfOptions<By, How, RS> = {},
+  ): Frame<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>> => {
     const asOfCol = ident(opts.asOf ?? "date");
     const publishedAtCol = ident(opts.publishedAt ?? "published_at");
     const byList = byListOf(opts.by);
@@ -436,7 +532,7 @@ export const vintageAsOf: (base: AnyFrame, macroSeries: AnyFrame, opts?: Vintage
       for (const c of tbList) requireCol(macroSeries, c, { caller: "macro.vintageAsOf", label: tbLabel });
     }
 
-    let leftFrame = (base as Frame<DynamicSchema>).untyped();
+    let leftFrame = base.untyped();
     const leftRoles = leftFrame.roles();
     const leftHasAnnotatedTime =
       (leftRoles.roles.eventTime !== undefined && !leftRoles.inferred.includes("eventTime")) ||
@@ -445,7 +541,7 @@ export const vintageAsOf: (base: AnyFrame, macroSeries: AnyFrame, opts?: Vintage
       leftFrame = leftFrame.withRoles({ eventTime: asOfCol }).untyped();
     }
 
-    let rightFrame = (macroSeries as Frame<DynamicSchema>).untyped();
+    let rightFrame = macroSeries.untyped();
     const rightRoles = rightFrame.roles();
     const rightHasAnnotatedKnownAt =
       rightRoles.roles.knownAt !== undefined && !rightRoles.inferred.includes("knownAt");
@@ -471,7 +567,7 @@ export const vintageAsOf: (base: AnyFrame, macroSeries: AnyFrame, opts?: Vintage
         ...(opts.tolerance !== undefined ? { tolerance: opts.tolerance } : {}),
         ...(opts.suffix !== undefined ? { suffix: opts.suffix } : {}),
       })
-      .untyped();
+      .typed<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>>();
   },
 );
 
@@ -481,7 +577,7 @@ export const vintageAsOf: (base: AnyFrame, macroSeries: AnyFrame, opts?: Vintage
  */
 export const vintageRoles: (opts?: VintageRolesOptions) => ScopedRoles<never> = takes(
   "macro.vintageRoles",
-  1,
+  "1 publishedAt entityKeys uniqueOrder value unit",
   (opts: VintageRolesOptions = {}): ScopedRoles<never> => {
     const publishedAt = ident(opts.publishedAt ?? "published_at");
     const entityKeys = opts.entityKeys !== undefined ? byListOf(opts.entityKeys) : ["series_id"];
@@ -520,7 +616,7 @@ export const vintageRoles: (opts?: VintageRolesOptions) => ScopedRoles<never> = 
  */
 export const balanceSheetRoles: (opts: BalanceSheetRolesOptions) => ScopedRoles<never> = takes(
   "macro.balanceSheetRoles",
-  1,
+  "1 eventTime entityKeys uniqueOrder stocks flows ratios nonAdditive currencyColumn currency unit",
   (opts: BalanceSheetRolesOptions): ScopedRoles<never> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.balanceSheetRoles() takes an options record.");
     const eventTime = ident(opts.eventTime ?? "date");
@@ -560,6 +656,7 @@ export const balanceSheetRoles: (opts: BalanceSheetRolesOptions) => ScopedRoles<
     }
     for (const r of opts.ratios ?? []) {
       if (!r || typeof r !== "object") fail("E-TYPE", "macro.balanceSheetRoles({ ratios }) entries must be { column, numerator, denominator, scale? }.");
+      given(r, "macro.balanceSheetRoles({ ratios })", "column", "numerator", "denominator", "scale");
       if (r.scale !== undefined && (typeof r.scale !== "number" || !Number.isFinite(r.scale) || r.scale <= 0)) {
         fail("E-TYPE", `macro.balanceSheetRoles() ratio ${JSON.stringify(r.column)} scale must be a positive finite number.`);
       }
@@ -602,20 +699,22 @@ export const balanceSheetRoles: (opts: BalanceSheetRolesOptions) => ScopedRoles<
  */
 export const macroSurprise: <
   S extends Schema = DynamicSchema,
-  A extends NumericKey<S> = NumericKey<S>,
-  E extends NumericKey<S> = NumericKey<S>,
+  const A extends NumericKey<S> = NumericKey<S>,
+  const E extends NumericKey<S> = NumericKey<S>,
+  const Prefix extends string = "",
 >(
-  opts: MacroSurpriseOptions<S, A, E>,
-) => FrameFn<S, DynamicSchema> = takes(
+  opts: MacroSurpriseOptions<S, A, E, Prefix>,
+) => FrameFn<S, MacroSurpriseSchema<S, Prefix>> = takes(
   "macro.macroSurprise",
-  1,
+  "1 actual expected on by orderBy rows minPeriods ddof prefix",
   <
     S extends Schema = DynamicSchema,
-    A extends NumericKey<S> = NumericKey<S>,
-    E extends NumericKey<S> = NumericKey<S>,
+    const A extends NumericKey<S> = NumericKey<S>,
+    const E extends NumericKey<S> = NumericKey<S>,
+    const Prefix extends string = "",
   >(
-    opts: MacroSurpriseOptions<S, A, E>,
-  ): FrameFn<S, DynamicSchema> => {
+    opts: MacroSurpriseOptions<S, A, E, Prefix>,
+  ): FrameFn<S, MacroSurpriseSchema<S, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.macroSurprise() takes an options record.");
     const actualCol = ident(opts.actual);
     const expectedCol = opts.expected !== undefined ? ident(opts.expected) : undefined;
@@ -708,8 +807,8 @@ export const macroSurprise: <
         })
         .untyped()
         .drop(sMean as never, sStd as never)
-        .untyped();
-    }) as FrameFn<S, DynamicSchema>;
+        .typed<MacroSurpriseSchema<S, Prefix>>();
+    }) as FrameFn<S, MacroSurpriseSchema<S, Prefix>>;
   },
 );
 
@@ -724,7 +823,7 @@ export const macroSurprise: <
  */
 export const macroQuadrant: (opts: MacroQuadrantOptions) => Expr<TStr, true> = takes(
   "macro.macroQuadrant",
-  1,
+  "1 growth inflation growthThreshold inflationThreshold",
   (opts: MacroQuadrantOptions): Expr<TStr, true> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.macroQuadrant() takes an options record.");
     const g = asFloatExpr(opts.growth, "growth");
@@ -755,10 +854,22 @@ export const macroQuadrant: (opts: MacroQuadrantOptions) => Expr<TStr, true> = t
  * Group a return panel by `regime` (and optional `by` keys) and compute per-regime performance attribution:
  * `obs`, `ann_return`, `ann_vol`, `sharpe`, and `hit_rate`.
  */
-export const regimeAttribution: <S extends Schema = DynamicSchema>(opts: RegimeAttributionOptions<S>) => FrameFn<S, DynamicSchema> = takes(
+export const regimeAttribution: <
+  S extends Schema = DynamicSchema,
+  const Regime extends keyof S & string = keyof S & string,
+  const By extends keyof S & string = never,
+>(
+  opts: RegimeAttributionOptions<S, Regime, By>,
+) => FrameFn<S, RegimeAttributionSchema<S, Regime, By>> = takes(
   "macro.regimeAttribution",
-  1,
-  <S extends Schema = DynamicSchema>(opts: RegimeAttributionOptions<S>): FrameFn<S, DynamicSchema> => {
+  "1 regime returns by annualize riskFree ddof dropNull",
+  <
+    S extends Schema = DynamicSchema,
+    const Regime extends keyof S & string = keyof S & string,
+    const By extends keyof S & string = never,
+  >(
+    opts: RegimeAttributionOptions<S, Regime, By>,
+  ): FrameFn<S, RegimeAttributionSchema<S, Regime, By>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.regimeAttribution() takes an options record.");
     const regimeCol = ident(opts.regime);
     const retCol = ident(opts.returns);
@@ -821,8 +932,8 @@ export const regimeAttribution: <S extends Schema = DynamicSchema>(opts: RegimeA
         })
         .untyped()
         .drop(sMean as never, sStd as never)
-        .untyped();
-    }) as FrameFn<S, DynamicSchema>;
+        .typed<RegimeAttributionSchema<S, Regime, By>>();
+    }) as FrameFn<S, RegimeAttributionSchema<S, Regime, By>>;
   },
 );
 
@@ -839,7 +950,7 @@ export const regimeAttribution: <S extends Schema = DynamicSchema>(opts: RegimeA
  */
 export const debtDynamics: (opts: DebtDynamicsOptions) => DebtDynamicsResult = takes(
   "macro.debtDynamics",
-  1,
+  "1 debtToGdp nominalRate nominalGrowth primaryBalance",
   (opts: DebtDynamicsOptions): DebtDynamicsResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.debtDynamics() takes an options record.");
     const d = asFloatExpr(opts.debtToGdp, "debtToGdp");
@@ -876,7 +987,7 @@ export const debtDynamics: (opts: DebtDynamicsOptions) => DebtDynamicsResult = t
  */
 export const debtServiceRatio: (opts: DebtServiceRatioOptions) => MacroFloatExpr = takes(
   "macro.debtServiceRatio",
-  1,
+  "1 debtToIncome rate maturityPeriods",
   (opts: DebtServiceRatioOptions): MacroFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.debtServiceRatio() takes an options record.");
     const dti = asFloatExpr(opts.debtToIncome, "debtToIncome");
@@ -909,10 +1020,26 @@ export const debtServiceRatio: (opts: DebtServiceRatioOptions) => MacroFloatExpr
  * computes `maturing_principal`, `share_of_total` (via grouped total join), `weighted_avg_coupon`, and
  * when `refiRate` is provided, `rate_reset_shock = maturing_principal * (refiRate - weighted_avg_coupon)`.
  */
-export const maturityWall: <S extends Schema = DynamicSchema>(opts: MaturityWallOptions<S>) => FrameFn<S, DynamicSchema> = takes(
+export const maturityWall: <
+  S extends Schema = DynamicSchema,
+  const Bucket extends keyof S & string = keyof S & string,
+  const P extends NumericKey<S> = NumericKey<S>,
+  const By extends keyof S & string = never,
+  const RefiRate extends number | (keyof S & string) | undefined = undefined,
+>(
+  opts: MaturityWallOptions<S, Bucket, P, By, RefiRate>,
+) => FrameFn<S, MaturityWallSchema<S, Bucket, P, By, RefiRate>> = takes(
   "macro.maturityWall",
-  1,
-  <S extends Schema = DynamicSchema>(opts: MaturityWallOptions<S>): FrameFn<S, DynamicSchema> => {
+  "1 bucket principal coupon by refiRate",
+  <
+    S extends Schema = DynamicSchema,
+    const Bucket extends keyof S & string = keyof S & string,
+    const P extends NumericKey<S> = NumericKey<S>,
+    const By extends keyof S & string = never,
+    const RefiRate extends number | (keyof S & string) | undefined = undefined,
+  >(
+    opts: MaturityWallOptions<S, Bucket, P, By, RefiRate>,
+  ): FrameFn<S, MaturityWallSchema<S, Bucket, P, By, RefiRate>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.maturityWall() takes an options record.");
     const bucketCol = ident(opts.bucket);
     const principalCol = ident(opts.principal);
@@ -997,10 +1124,12 @@ export const maturityWall: <S extends Schema = DynamicSchema>(opts: MaturityWall
             })
             .untyped();
 
-      return refiCol !== undefined
-        ? withMetrics.drop(sPcSum as never, sTotal as never, sRefiPc as never).untyped()
-        : withMetrics.drop(sPcSum as never, sTotal as never).untyped();
-    }) as FrameFn<S, DynamicSchema>;
+      return (
+        refiCol !== undefined
+          ? withMetrics.drop(sPcSum as never, sTotal as never, sRefiPc as never)
+          : withMetrics.drop(sPcSum as never, sTotal as never)
+      ).typed<MaturityWallSchema<S, Bucket, P, By, RefiRate>>();
+    }) as FrameFn<S, MaturityWallSchema<S, Bucket, P, By, RefiRate>>;
   },
 );
 
@@ -1014,7 +1143,7 @@ export const maturityWall: <S extends Schema = DynamicSchema>(opts: MaturityWall
  */
 export const creditFundamentals: (opts: CreditFundamentalsOptions) => CreditFundamentalsResult = takes(
   "macro.creditFundamentals",
-  1,
+  "1 ebitda interestExpense totalDebt cash fixedCharges equity",
   (opts: CreditFundamentalsOptions): CreditFundamentalsResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.creditFundamentals() takes an options record.");
     const ebitda = asFloatExpr(opts.ebitda, "ebitda");
@@ -1060,7 +1189,7 @@ export const creditFundamentals: (opts: CreditFundamentalsOptions) => CreditFund
  */
 export const fisherRealRate: (opts: FisherRealRateOptions) => MacroFloatExpr = takes(
   "macro.fisherRealRate",
-  1,
+  "1 nominal inflation exact",
   (opts: FisherRealRateOptions): MacroFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.fisherRealRate() takes an options record.");
     const nominal = asFloatExpr(opts.nominal, "nominal");
@@ -1081,7 +1210,7 @@ export const fisherRealRate: (opts: FisherRealRateOptions) => MacroFloatExpr = t
  */
 export const breakevenInflation: (opts: BreakevenInflationOptions) => MacroFloatExpr = takes(
   "macro.breakevenInflation",
-  1,
+  "1 nominalYield realYield exact",
   (opts: BreakevenInflationOptions): MacroFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.breakevenInflation() takes an options record.");
     const nom = asFloatExpr(opts.nominalYield, "nominalYield");
@@ -1103,7 +1232,7 @@ export const breakevenInflation: (opts: BreakevenInflationOptions) => MacroFloat
  */
 export const forwardInflation: (opts: ForwardInflationOptions) => MacroFloatExpr = takes(
   "macro.forwardInflation",
-  1,
+  "1 nearRate nearTime farRate farTime compounding",
   (opts: ForwardInflationOptions): MacroFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.forwardInflation() takes an options record.");
     const r1 = asFloatExpr(opts.nearRate, "nearRate");
@@ -1145,7 +1274,7 @@ export const forwardInflation: (opts: ForwardInflationOptions) => MacroFloatExpr
  */
 export const fedFundsImpliedMove: (opts: FedFundsImpliedMoveOptions) => FedFundsImpliedMoveResult = takes(
   "macro.fedFundsImpliedMove",
-  1,
+  "1 futuresPrice preMeetingRate meetingDay daysInMonth step",
   (opts: FedFundsImpliedMoveOptions): FedFundsImpliedMoveResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.fedFundsImpliedMove() takes an options record.");
     const P = asFloatExpr(opts.futuresPrice, "futuresPrice").nanToNull() as unknown as MacroFloatExpr;
@@ -1186,7 +1315,7 @@ export const fedFundsImpliedMove: (opts: FedFundsImpliedMoveOptions) => FedFunds
  */
 export const realExchangeRate: (opts: RealExchangeRateOptions) => RealExchangeRateResult = takes(
   "macro.realExchangeRate",
-  1,
+  "1 nominalFx foreignPrice domesticPrice pppBaseline",
   (opts: RealExchangeRateOptions): RealExchangeRateResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.realExchangeRate() takes an options record.");
     const nom = asFloatExpr(opts.nominalFx, "nominalFx");
@@ -1215,7 +1344,7 @@ export const realExchangeRate: (opts: RealExchangeRateOptions) => RealExchangeRa
  */
 export const fxCarry: (opts: FxCarryOptions) => FxCarryResult = takes(
   "macro.fxCarry",
-  1,
+  "1 domesticRate foreignRate spot forward time",
   (opts: FxCarryOptions): FxCarryResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.fxCarry() takes an options record.");
     const dom = asFloatExpr(opts.domesticRate, "domesticRate");

@@ -1110,4 +1110,134 @@ test("L11, S1, S3 [fixture]: continuousReturns carries across NULL/NaN settlemen
   closeTo(cotNanRows[3]!.cot_index, 0.5, 1e-12, "week 4 cot_index not poisoned by week 2 NaN");
 });
 
+test("§5.6 [fixture]: futures preserves static output schemas, accepts all concrete TInt widths, and rejects unknown options with E-TYPE suggestions (#392)", () => {
+  type AssertNotDynamic<F> = F extends { readonly c: infer R } ? (string extends keyof R ? never : true) : never;
+
+  const bars = tableRef(DB, "typed_fut_bars", {
+    root: t.String,
+    date: t.Date,
+    month: t.UInt8,
+    contract: t.String,
+    close: t.Float64,
+    prev_close: t.Nullable(t.Float64),
+    long_pos: t.Float64,
+    short_pos: t.Float64,
+    oi: t.Float64,
+    i32: t.Int32,
+    u16: t.UInt16,
+    i64: t.Int64,
+    f32: t.Float32,
+    dec: t.Decimal(18, 2),
+  }).expect(law.unique("root", "date"), { assume: true });
+  const baskets = tableRef(DB, "typed_fut_baskets", {
+    contract: t.String,
+    date: t.Date,
+    bond_id: t.String,
+    clean: t.Float64,
+    fut_px: t.Float64,
+    cf: t.Float64,
+    days: t.Int32,
+    repo: t.Float64,
+    dv01: t.Float64,
+  }).expect(law.unique("contract", "date", "bond_id"), { assume: true });
+
+  // Concrete TInt<W, S>, Float32, Decimal(18, 2) expressions accepted with zero casts.
+  const widePlan = bars.assign((r) => ({
+    ry: rollYield({ frontPrice: r.i32, backPrice: r.u16, dt: 0.25 }).annualizedRollYield,
+    cy: convenienceYield({ spot: r.dec, future: r.f32, rate: 0.04, time: 0.25 }),
+    ck: crackSpread({ preset: "3:2:1", crude: r.i64, gasoline: 2.5, distillate: 2.6 }),
+    sf: sofrFutures({ price: r.f32 }).impliedForwardRate,
+    tb: treasuryBasis({ cleanPrice: r.dec, futuresPrice: r.f32, conversionFactor: 0.89, daysToDelivery: r.u16, repoRate: 0.04 }).impliedRepoRate,
+    pb: physicalBasis({ spot: r.i32, future: r.i64 }),
+  }));
+  assert.ok(widePlan.sql().sql.includes("ry"));
+
+  // Every futures FrameFn preserves exact static schema (no DynamicSchema, no `!` needed downstream).
+  const fCont = bars.pipe(continuousReturns({ close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", orderBy: "date", prefix: "c_" }));
+  const _okCont: AssertNotDynamic<typeof fCont> = true;
+  const fContDown = fCont.filter((r) => r.c_roll_flag.eq(false)).assign((r) => ({ v: r.c_return.add(r.c_index_level).add(r.close) }));
+  assert.ok(fContDown.sql().sql.includes("c_index_level"));
+
+  const fPan = bars.pipe(panamaAdjust({ close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", orderBy: "date", as: "adj_close" }));
+  const _okPan: AssertNotDynamic<typeof fPan> = true;
+  const fPanDown = fPan.assign((r) => ({ v: r.adj_close.sub(r.close) }));
+  assert.ok(fPanDown.sql().sql.includes("adj_close"));
+
+  const fCtdDv = baskets.pipe(
+    cheapestToDeliver({
+      contract: "contract",
+      date: "date",
+      bondId: "bond_id",
+      cleanPrice: "clean",
+      futuresPrice: "fut_px",
+      conversionFactor: "cf",
+      daysToDelivery: "days",
+      repoRate: "repo",
+      bondDv01: "dv01",
+    }),
+  );
+  const _okCtdDv: AssertNotDynamic<typeof fCtdDv> = true;
+  const fCtdDvDown = fCtdDv.assign((r) => ({ v: r.implied_repo_rate.add(r.net_basis).add(r.futures_dv01) }));
+  assert.ok(fCtdDvDown.sql().sql.includes("futures_dv01"));
+
+  const fCtdPlain = baskets.pipe(
+    cheapestToDeliver({
+      contract: "contract",
+      bondId: "bond_id",
+      cleanPrice: "clean",
+      futuresPrice: "fut_px",
+      conversionFactor: "cf",
+      daysToDelivery: "days",
+      repoRate: "repo",
+    }),
+  );
+  const _okCtdPlain: AssertNotDynamic<typeof fCtdPlain> = true;
+  const fCtdPlainDown = fCtdPlain.assign((r) => ({ v: r.invoice_price.add(r.dirty_price).add(r.gross_basis).add(r.carry) }));
+  assert.ok(fCtdPlainDown.sql().sql.includes("invoice_price"));
+
+  const fSz = bars.pipe(seasonalZScore({ value: "close", seasonKey: "month", by: "root", orderBy: "date", years: 3, prefix: "s_" }));
+  const _okSz: AssertNotDynamic<typeof fSz> = true;
+  const fSzDown = fSz.assign((r) => ({ v: r.s_seasonal_mean.add(r.s_seasonal_std).add(r.s_seasonal_z) }));
+  assert.ok(fSzDown.sql().sql.includes("s_seasonal_z"));
+
+  const fCot = bars.pipe(cotIndex({ long: "long_pos", short: "short_pos", openInterest: "oi", by: "root", orderBy: "date", rows: 4 }));
+  const _okCot: AssertNotDynamic<typeof fCot> = true;
+  const fCotDown = fCot.assign((r) => ({ v: r.net_position.add(r.net_pct_oi).add(r.cot_index) }));
+  assert.ok(fCotDown.sql().sql.includes("cot_index"));
+
+  void [_okCont, _okPan, _okCtdDv, _okCtdPlain, _okSz, _okCot];
+
+  // Runtime takes() option-key allowlists across all 19 futures exports.
+  const expectUnknownOpt = (fnCall: () => unknown, badKey: string, expectedGuess: string) => {
+    assert.throws(fnCall, (err: unknown) => {
+      assert.ok(err instanceof ChdfError, `expected ChdfError, got ${String(err)}`);
+      assert.equal(err.code, "E-TYPE");
+      assert.ok(err.message.includes(badKey), `message should mention ${badKey}: ${err.message}`);
+      assert.ok((err.suggestion ?? "").includes(expectedGuess), `suggestion should mention ${expectedGuess}: ${err.suggestion}`);
+      return true;
+    });
+  };
+
+  expectUnknownOpt(() => rollYield({ front_price: 80, backPrice: 78, dt: 0.25 } as never), "front_price", "frontPrice");
+  expectUnknownOpt(() => convenienceYield({ spot: 80, future: 78, rate: 0.04, time: 0.25, storage_cost: 0.01 } as never), "storage_cost", "storageCost");
+  expectUnknownOpt(() => calendarSpread({ nearPrice: 80, farPrice: 78, near_price: 80 } as never), "near_price", "nearPrice");
+  expectUnknownOpt(() => curveButterfly({ front: 80, belly: 79, back: 78, front_weight: 1 } as never), "front_weight", "frontWeight");
+  expectUnknownOpt(() => continuousReturns({ close: "close", contract: "contract", base_level: 100 } as never), "base_level", "baseLevel");
+  expectUnknownOpt(() => futuresReturnDecomp({ spotReturn: 0.05, rollReturn: 0.02, spot_return: 0.05 } as never), "spot_return", "spotReturn");
+  expectUnknownOpt(() => panamaAdjust({ close: "close", contract: "contract", prevContractClose: "prev_close", order_by: "date" } as never), "order_by", "orderBy");
+  expectUnknownOpt(() => crackSpread({ preset: "3:2:1", crude: 80, gasoline: 2.5, distillate: 2.6, gallons_per_barrel: 42 } as never), "gallons_per_barrel", "gallonsPerBarrel");
+  expectUnknownOpt(() => soybeanCrush({ beans: 12, meal: 350, oil: 48, oil_units: "cents_per_lb" } as never), "oil_units", "oilUnits");
+  expectUnknownOpt(() => oilshare({ meal: 350, oil: 48, meal_yield_lb: 44 } as never), "meal_yield_lb", "mealYieldLb");
+  expectUnknownOpt(() => cattleCrush({ liveCattle: 190, feederCattle: 250, corn: 4.5, live_weight_lb: 1250 } as never), "live_weight_lb", "liveWeightLb");
+  expectUnknownOpt(() => sparkSpread({ power: 65, gas: 3.5, heat_rate: 7 } as never), "heat_rate", "heatRate");
+  expectUnknownOpt(() => darkSpread({ power: 65, coal: 4, emission_factor: 0.9 } as never), "emission_factor", "emissionFactor");
+  expectUnknownOpt(() => sofrFutures({ price: 95.25, rate_vol: 0.01 } as never), "rate_vol", "rateVol");
+  expectUnknownOpt(() => treasuryBasis({ cleanPrice: 99, futuresPrice: 110, conversionFactor: 0.89, daysToDelivery: 60, repoRate: 0.04, repo_rate: 0.04 } as never), "repo_rate", "repoRate");
+  expectUnknownOpt(() => cheapestToDeliver({ contract: "contract", bondId: "bond_id", cleanPrice: "clean", futuresPrice: "fut_px", conversionFactor: "cf", daysToDelivery: "days", repoRate: "repo", bond_dv01: "dv01" } as never), "bond_dv01", "bondDv01");
+  expectUnknownOpt(() => physicalBasis({ spot: 80, future: 78, rel: true } as never), "rel", "relative");
+  expectUnknownOpt(() => seasonalZScore({ value: "close", seasonKey: "month", min_periods: 2 } as never), "min_periods", "minPeriods");
+  expectUnknownOpt(() => cotIndex({ long: "long_pos", short: "short_pos", openInterest: "oi", open_interest: "oi" } as never), "open_interest", "openInterest");
+});
+
+
 

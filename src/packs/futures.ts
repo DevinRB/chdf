@@ -25,6 +25,7 @@
 
 import type * as C from "../../spec/contracts.ts";
 import type {
+  ColType,
   DynamicSchema,
   Expr,
   Frame,
@@ -32,8 +33,7 @@ import type {
   NumericKey,
   OrderSpec,
   Schema,
-  TAny,
-  TDecimal,
+  TBool,
   TFloat,
   TInt,
   TStr,
@@ -46,6 +46,15 @@ import { ascSpec, descSpec, literal, ranking, when as whenImpl } from "../expr.t
 import { takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { checkNumericExpr, requireCol } from "./_cols.ts";
+import type {
+  PackAssign,
+  PackFloatExpr,
+  PackFloatFields,
+  PackIntExpr,
+  PackNumExpr,
+  PackNumInput,
+  PackSingleFloat,
+} from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const lit = literal as unknown as typeof C.lit;
@@ -54,26 +63,56 @@ const asc = ascSpec as unknown as typeof C.asc;
 const desc = descSpec as unknown as typeof C.desc;
 const rank = (options?: unknown) => ranking("rank", options);
 
-export type FuturesIntExpr =
-  | Expr<TInt<8, true>, boolean>
-  | Expr<TInt<8, false>, boolean>
-  | Expr<TInt<16, true>, boolean>
-  | Expr<TInt<16, false>, boolean>
-  | Expr<TInt<32, true>, boolean>
-  | Expr<TInt<32, false>, boolean>
-  | Expr<TInt<64, true>, boolean>
-  | Expr<TInt<64, false>, boolean>
-  | Expr<TInt<128, true>, boolean>
-  | Expr<TInt<128, false>, boolean>
-  | Expr<TInt<256, true>, boolean>
-  | Expr<TInt<256, false>, boolean>
-  | Expr<TInt, boolean>;
-export type FuturesNumExpr = Expr<TFloat, boolean> | FuturesIntExpr | Expr<TDecimal, boolean> | Expr<TAny, boolean>;
-export type FuturesNumInput = FuturesNumExpr | number;
-export type FuturesFloatExpr = Expr<TFloat, boolean>;
+export type FuturesIntExpr = PackIntExpr;
+export type FuturesNumExpr = PackNumExpr;
+export type FuturesNumInput = PackNumInput;
+export type FuturesFloatExpr = PackFloatExpr;
 export type FuturesColKey<S extends Schema> = string extends keyof S ? string : keyof S & string;
 export type FuturesNumKey<S extends Schema> = string extends keyof S ? string : NumericKey<S>;
 export type FuturesTimeKey<S extends Schema> = string extends keyof S ? string : TemporalKey<S>;
+
+export type ContinuousReturnsSchema<S extends Schema, Prefix extends string = ""> =
+  string extends Prefix
+    ? DynamicSchema
+    : PackAssign<
+        S,
+        {
+          readonly [K in `${Prefix}roll_flag` | `${Prefix}return` | `${Prefix}index_level`]: K extends `${Prefix}roll_flag`
+            ? ColType<TBool, false>
+            : ColType<TFloat, true>;
+        }
+      >;
+
+export type PanamaAdjustSchema<S extends Schema, As extends string = "panama_close"> = PackSingleFloat<S, As>;
+
+export type CheapestToDeliverSchema<
+  S extends Schema,
+  Dv01 extends string | undefined = undefined,
+> = PackAssign<
+  S,
+  {
+    readonly [K in
+      | "invoice_price"
+      | "dirty_price"
+      | "gross_basis"
+      | "implied_repo_rate"
+      | "carry"
+      | "net_basis"
+      | ([Dv01] extends [undefined] ? never : "futures_dv01")]: ColType<TFloat, true>;
+  }
+>;
+
+export type SeasonalZScoreSchema<S extends Schema, Prefix extends string = ""> = PackFloatFields<
+  S,
+  Prefix,
+  "seasonal_mean" | "seasonal_std" | "seasonal_z"
+>;
+
+export type CotIndexSchema<S extends Schema, Prefix extends string = ""> = PackFloatFields<
+  S,
+  Prefix,
+  "net_position" | "net_pct_oi" | "cot_index"
+>;
 
 // ---------------------------------------------------------------------------
 // Options & Result Interfaces
@@ -136,7 +175,7 @@ export interface CurveButterflyOptions {
   readonly backWeight?: FuturesNumInput;
 }
 
-export interface ContinuousReturnsOptions<S extends Schema = DynamicSchema> {
+export interface ContinuousReturnsOptions<S extends Schema = DynamicSchema, Prefix extends string = string> {
   /** Active-contract close price column. */
   readonly close: FuturesNumKey<S>;
   /** Contract identifier column (e.g. `"CLM5"`, `"CLN5"`). A change vs. the prior bar flags a roll. */
@@ -165,7 +204,7 @@ export interface ContinuousReturnsOptions<S extends Schema = DynamicSchema> {
    */
   readonly missingClose?: "carry" | "skip";
   /** Output column prefix (default `""`), emitting `<prefix>roll_flag`, `<prefix>return`, and `<prefix>index_level`. */
-  readonly prefix?: string;
+  readonly prefix?: Prefix;
 }
 
 export interface FuturesReturnDecompOptions {
@@ -187,7 +226,7 @@ export interface FuturesReturnDecompResult {
   readonly totalReturn: FuturesFloatExpr;
 }
 
-export interface PanamaAdjustOptions<S extends Schema = DynamicSchema> {
+export interface PanamaAdjustOptions<S extends Schema = DynamicSchema, As extends string = string> {
   /** Active-contract close price column. */
   readonly close: FuturesNumKey<S>;
   /** Contract identifier column. A change vs. the prior bar flags a roll. */
@@ -201,7 +240,7 @@ export interface PanamaAdjustOptions<S extends Schema = DynamicSchema> {
   /** Optional partition key(s), e.g. `"root"` or `"symbol"`. */
   readonly by?: FuturesColKey<S> | readonly FuturesColKey<S>[];
   /** Output column name (default `"panama_close"`). */
-  readonly as?: string;
+  readonly as?: As;
 }
 
 export interface CrackSpreadPresetOptions {
@@ -370,7 +409,10 @@ export interface TreasuryBasisResult {
   readonly futuresDv01?: FuturesFloatExpr;
 }
 
-export interface CheapestToDeliverOptions<S extends Schema = DynamicSchema> {
+export interface CheapestToDeliverOptions<
+  S extends Schema = DynamicSchema,
+  Dv01 extends FuturesNumKey<S> | undefined = FuturesNumKey<S> | undefined,
+> {
   /** Futures contract column name (e.g. `"TYH6"`). */
   readonly contract: FuturesColKey<S>;
   /** Optional observation date column name (partitions delivery baskets by `(contract, date)` when provided). */
@@ -394,7 +436,7 @@ export interface CheapestToDeliverOptions<S extends Schema = DynamicSchema> {
   /** Term repo rate column name. */
   readonly repoRate: FuturesNumKey<S>;
   /** Optional cash bond DV01 column name; emits `futures_dv01` when provided. */
-  readonly bondDv01?: FuturesNumKey<S>;
+  readonly bondDv01?: Dv01;
   /** Money-market day-count denominator (default `360`). */
   readonly dayCountBasis?: number;
   /** CTD selection criterion: `"max_irr"` (default, highest implied repo rate) or `"min_net_basis"` (lowest net basis). */
@@ -410,7 +452,7 @@ export interface PhysicalBasisOptions {
   readonly relative?: boolean;
 }
 
-export interface SeasonalZScoreOptions<S extends Schema = DynamicSchema> {
+export interface SeasonalZScoreOptions<S extends Schema = DynamicSchema, Prefix extends string = string> {
   /** Observed series value column (e.g. storage inventory, basis, or spread). */
   readonly value: FuturesNumKey<S>;
   /** Seasonal bucket column (e.g. ISO week number or calendar month). */
@@ -428,10 +470,10 @@ export interface SeasonalZScoreOptions<S extends Schema = DynamicSchema> {
   /** Degrees of freedom for seasonal std (`1` sample default, or `0` population). */
   readonly ddof?: 0 | 1;
   /** Output column prefix (default `""`), emitting `<prefix>seasonal_mean`, `<prefix>seasonal_std`, `<prefix>seasonal_z`. */
-  readonly prefix?: string;
+  readonly prefix?: Prefix;
 }
 
-export interface CotIndexOptions<S extends Schema = DynamicSchema> {
+export interface CotIndexOptions<S extends Schema = DynamicSchema, Prefix extends string = string> {
   /** Reportable long open-interest position column. */
   readonly long: FuturesNumKey<S>;
   /** Reportable short open-interest position column. */
@@ -449,7 +491,7 @@ export interface CotIndexOptions<S extends Schema = DynamicSchema> {
   /** Minimum reports required before emitting `<prefix>cot_index` (default `min(2, rows)`, must be `>= 2`). */
   readonly minPeriods?: number;
   /** Output column prefix (default `""`), emitting `<prefix>net_position`, `<prefix>net_pct_oi`, and `<prefix>cot_index`. */
-  readonly prefix?: string;
+  readonly prefix?: Prefix;
 }
 
 export interface FuturesNamespace {
@@ -508,7 +550,7 @@ function byListOf(by: string | readonly string[] | undefined): readonly string[]
  */
 export const rollYield: (opts: RollYieldOptions) => RollYieldResult = takes(
   "futures.rollYield",
-  1,
+  "1 frontPrice backPrice dt method",
   (opts: RollYieldOptions): RollYieldResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.rollYield() takes an options record.");
     const front = asFloatExpr(opts.frontPrice, "frontPrice");
@@ -557,7 +599,7 @@ export const rollYield: (opts: RollYieldOptions) => RollYieldResult = takes(
  */
 export const convenienceYield: (opts: ConvenienceYieldOptions) => FuturesFloatExpr = takes(
   "futures.convenienceYield",
-  1,
+  "1 spot future rate storageCost time",
   (opts: ConvenienceYieldOptions): FuturesFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.convenienceYield() takes an options record.");
     const spot = asFloatExpr(opts.spot, "spot");
@@ -586,7 +628,7 @@ export const convenienceYield: (opts: ConvenienceYieldOptions) => FuturesFloatEx
  */
 export const calendarSpread: (opts: CalendarSpreadOptions) => FuturesFloatExpr = takes(
   "futures.calendarSpread",
-  1,
+  "1 nearPrice farPrice relative",
   (opts: CalendarSpreadOptions): FuturesFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.calendarSpread() takes an options record.");
     const near = asFloatExpr(opts.nearPrice, "nearPrice");
@@ -609,7 +651,7 @@ export const calendarSpread: (opts: CalendarSpreadOptions) => FuturesFloatExpr =
  */
 export const curveButterfly: (opts: CurveButterflyOptions) => FuturesFloatExpr = takes(
   "futures.curveButterfly",
-  1,
+  "1 front belly back frontWeight bellyWeight backWeight",
   (opts: CurveButterflyOptions): FuturesFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.curveButterfly() takes an options record.");
     const front = asFloatExpr(opts.front, "front");
@@ -647,12 +689,18 @@ export const curveButterfly: (opts: CurveButterflyOptions) => FuturesFloatExpr =
  * Emits `<prefix>roll_flag`, `<prefix>return`, and `<prefix>index_level`.
  * Certified causal by `checkCausal().ok === true` with zero opaque nodes.
  */
-export const continuousReturns: <S extends Schema = DynamicSchema>(
-  opts: ContinuousReturnsOptions<S>,
-) => FrameFn<S, DynamicSchema> = takes(
+export const continuousReturns: <
+  S extends Schema = DynamicSchema,
+  const Prefix extends string = "",
+>(
+  opts: ContinuousReturnsOptions<S, Prefix>,
+) => FrameFn<S, ContinuousReturnsSchema<S, Prefix>> = takes(
   "futures.continuousReturns",
-  1,
-  <S extends Schema = DynamicSchema>(opts: ContinuousReturnsOptions<S>): FrameFn<S, DynamicSchema> => {
+  "1 close contract orderBy on by prevContractClose baseLevel missingClose prefix",
+  <
+    S extends Schema = DynamicSchema,
+    const Prefix extends string = "",
+  >(opts: ContinuousReturnsOptions<S, Prefix>): FrameFn<S, ContinuousReturnsSchema<S, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.continuousReturns() takes an options record.");
     const closeCol = ident(opts.close);
     const contractCol = ident(opts.contract);
@@ -801,8 +849,8 @@ export const continuousReturns: <S extends Schema = DynamicSchema>(
               sCumLog as never,
               sWipeout as never,
             )
-      ).untyped();
-    }) as FrameFn<S, DynamicSchema>;
+      ).typed<ContinuousReturnsSchema<S, Prefix>>();
+    }) as FrameFn<S, ContinuousReturnsSchema<S, Prefix>>;
   },
 );
 
@@ -814,7 +862,7 @@ export const continuousReturns: <S extends Schema = DynamicSchema>(
  */
 export const futuresReturnDecomp: (opts: FuturesReturnDecompOptions) => FuturesReturnDecompResult = takes(
   "futures.futuresReturnDecomp",
-  1,
+  "1 spotReturn rollReturn collateralReturn compounding",
   (opts: FuturesReturnDecompOptions): FuturesReturnDecompResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.futuresReturnDecomp() takes an options record.");
     const spotReturn = asFloatExpr(opts.spotReturn, "spotReturn");
@@ -858,10 +906,18 @@ export const futuresReturnDecomp: (opts: FuturesReturnDecompOptions) => FuturesR
  * non-causal** and flagged by `checkCausal()`. Use solely for charting and visual inspection — never as
  * a causal backtest signal or return series (use `continuousReturns()` for causal backtests).
  */
-export const panamaAdjust: <S extends Schema = DynamicSchema>(opts: PanamaAdjustOptions<S>) => FrameFn<S, DynamicSchema> = takes(
+export const panamaAdjust: <
+  S extends Schema = DynamicSchema,
+  const As extends string = "panama_close",
+>(
+  opts: PanamaAdjustOptions<S, As>,
+) => FrameFn<S, PanamaAdjustSchema<S, As>> = takes(
   "futures.panamaAdjust",
-  1,
-  <S extends Schema = DynamicSchema>(opts: PanamaAdjustOptions<S>): FrameFn<S, DynamicSchema> => {
+  "1 close contract prevContractClose orderBy on by as",
+  <
+    S extends Schema = DynamicSchema,
+    const As extends string = "panama_close",
+  >(opts: PanamaAdjustOptions<S, As>): FrameFn<S, PanamaAdjustSchema<S, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.panamaAdjust() takes an options record.");
     const closeCol = ident(opts.close);
     const contractCol = ident(opts.contract);
@@ -935,8 +991,8 @@ export const panamaAdjust: <S extends Schema = DynamicSchema>(opts: PanamaAdjust
           sCumMissing as never,
           sTotalMissing as never,
         )
-        .untyped();
-    }) as FrameFn<S, DynamicSchema>;
+        .typed<PanamaAdjustSchema<S, As>>();
+    }) as FrameFn<S, PanamaAdjustSchema<S, As>>;
   },
 );
 
@@ -953,7 +1009,7 @@ export const panamaAdjust: <S extends Schema = DynamicSchema>(opts: PanamaAdjust
  */
 export const crackSpread: (opts: CrackSpreadOptions) => FuturesFloatExpr = takes(
   "futures.crackSpread",
-  1,
+  "1 preset crude gasoline distillate product crudeRatio gasRatio distRatio gallonsPerBarrel",
   (opts: CrackSpreadOptions): FuturesFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.crackSpread() takes an options record.");
     const crude = asFloatExpr(opts.crude, "crude");
@@ -1018,7 +1074,7 @@ function oilFactorExpr(oilYieldLb: FuturesFloatExpr, oilUnits: "cents_per_lb" | 
  */
 export const soybeanCrush: (opts: SoybeanCrushOptions) => FuturesFloatExpr = takes(
   "futures.soybeanCrush",
-  1,
+  "1 beans meal oil oilUnits mealYieldLb oilYieldLb",
   (opts: SoybeanCrushOptions): FuturesFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.soybeanCrush() takes an options record.");
     const beans = asFloatExpr(opts.beans, "beans");
@@ -1049,7 +1105,7 @@ export const soybeanCrush: (opts: SoybeanCrushOptions) => FuturesFloatExpr = tak
  */
 export const oilshare: (opts: OilshareOptions) => FuturesFloatExpr = takes(
   "futures.oilshare",
-  1,
+  "1 meal oil oilUnits mealYieldLb oilYieldLb",
   (opts: OilshareOptions): FuturesFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.oilshare() takes an options record.");
     const meal = asFloatExpr(opts.meal, "meal");
@@ -1083,7 +1139,7 @@ export const oilshare: (opts: OilshareOptions) => FuturesFloatExpr = takes(
  */
 export const cattleCrush: (opts: CattleCrushOptions) => FuturesFloatExpr = takes(
   "futures.cattleCrush",
-  1,
+  "1 liveCattle feederCattle corn liveWeightLb feederWeightLb cornBushels cattleUnits",
   (opts: CattleCrushOptions): FuturesFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.cattleCrush() takes an options record.");
     const live = asFloatExpr(opts.liveCattle, "liveCattle");
@@ -1115,7 +1171,7 @@ export const cattleCrush: (opts: CattleCrushOptions) => FuturesFloatExpr = takes
  */
 export const sparkSpread: (opts: SparkSpreadOptions) => FuturesFloatExpr = takes(
   "futures.sparkSpread",
-  1,
+  "1 power gas heatRate",
   (opts: SparkSpreadOptions): FuturesFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.sparkSpread() takes an options record.");
     const power = asFloatExpr(opts.power, "power");
@@ -1135,7 +1191,7 @@ export const sparkSpread: (opts: SparkSpreadOptions) => FuturesFloatExpr = takes
  */
 export const darkSpread: (opts: DarkSpreadOptions) => FuturesFloatExpr = takes(
   "futures.darkSpread",
-  1,
+  "1 power coal heatRate carbon emissionFactor",
   (opts: DarkSpreadOptions): FuturesFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.darkSpread() takes an options record.");
     const power = asFloatExpr(opts.power, "power");
@@ -1170,7 +1226,7 @@ export const darkSpread: (opts: DarkSpreadOptions) => FuturesFloatExpr = takes(
  */
 export const sofrFutures: (opts: SofrFuturesOptions) => SofrFuturesResult = takes(
   "futures.sofrFutures",
-  1,
+  "1 price contract rateVol t1 t2",
   (opts: SofrFuturesOptions): SofrFuturesResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.sofrFutures() takes an options record.");
     const price = asFloatExpr(opts.price, "price");
@@ -1226,7 +1282,7 @@ export const sofrFutures: (opts: SofrFuturesOptions) => SofrFuturesResult = take
  */
 export const treasuryBasis: (opts: TreasuryBasisOptions) => TreasuryBasisResult = takes(
   "futures.treasuryBasis",
-  1,
+  "1 cleanPrice futuresPrice conversionFactor accruedSettle accruedDelivery interimCoupon daysToDelivery repoRate bondDv01 dayCountBasis",
   (opts: TreasuryBasisOptions): TreasuryBasisResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.treasuryBasis() takes an options record.");
     const clean = asFloatExpr(opts.cleanPrice, "cleanPrice");
@@ -1305,12 +1361,18 @@ export const treasuryBasis: (opts: TreasuryBasisOptions) => TreasuryBasisResult 
  * `desc(implied_repo_rate), asc(bondId)` (default `"max_irr"`) or `asc(net_basis), asc(bondId)` (`"min_net_basis"`),
  * and retains the #1 CTD bond (`rank == 1`).
  */
-export const cheapestToDeliver: <S extends Schema = DynamicSchema>(
-  opts: CheapestToDeliverOptions<S>,
-) => FrameFn<S, DynamicSchema> = takes(
+export const cheapestToDeliver: <
+  S extends Schema = DynamicSchema,
+  const Dv01 extends FuturesNumKey<S> | undefined = undefined,
+>(
+  opts: CheapestToDeliverOptions<S, Dv01>,
+) => FrameFn<S, CheapestToDeliverSchema<S, Dv01>> = takes(
   "futures.cheapestToDeliver",
-  1,
-  <S extends Schema = DynamicSchema>(opts: CheapestToDeliverOptions<S>): FrameFn<S, DynamicSchema> => {
+  "1 contract date bondId cleanPrice futuresPrice conversionFactor accruedSettle accruedDelivery interimCoupon daysToDelivery repoRate bondDv01 dayCountBasis criterion",
+  <
+    S extends Schema = DynamicSchema,
+    const Dv01 extends FuturesNumKey<S> | undefined = undefined,
+  >(opts: CheapestToDeliverOptions<S, Dv01>): FrameFn<S, CheapestToDeliverSchema<S, Dv01>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.cheapestToDeliver() takes an options record.");
     const contractCol = ident(opts.contract);
     const dateCol = opts.date !== undefined ? ident(opts.date) : undefined;
@@ -1399,8 +1461,8 @@ export const cheapestToDeliver: <S extends Schema = DynamicSchema>(
         .filter((r) => r[sRank]!.eq(1))
         .untyped()
         .drop(sRank as never)
-        .untyped();
-    }) as FrameFn<S, DynamicSchema>;
+        .typed<CheapestToDeliverSchema<S, Dv01>>();
+    }) as FrameFn<S, CheapestToDeliverSchema<S, Dv01>>;
   },
 );
 
@@ -1414,7 +1476,7 @@ export const cheapestToDeliver: <S extends Schema = DynamicSchema>(
  */
 export const physicalBasis: (opts: PhysicalBasisOptions) => FuturesFloatExpr = takes(
   "futures.physicalBasis",
-  1,
+  "1 spot future relative",
   (opts: PhysicalBasisOptions): FuturesFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.physicalBasis() takes an options record.");
     const spot = asFloatExpr(opts.spot, "spot");
@@ -1438,12 +1500,18 @@ export const physicalBasis: (opts: PhysicalBasisOptions) => FuturesFloatExpr = t
  *
  * Certified causal by `checkCausal().ok === true` with zero opaque nodes.
  */
-export const seasonalZScore: <S extends Schema = DynamicSchema>(
-  opts: SeasonalZScoreOptions<S>,
-) => FrameFn<S, DynamicSchema> = takes(
+export const seasonalZScore: <
+  S extends Schema = DynamicSchema,
+  const Prefix extends string = "",
+>(
+  opts: SeasonalZScoreOptions<S, Prefix>,
+) => FrameFn<S, SeasonalZScoreSchema<S, Prefix>> = takes(
   "futures.seasonalZScore",
-  1,
-  <S extends Schema = DynamicSchema>(opts: SeasonalZScoreOptions<S>): FrameFn<S, DynamicSchema> => {
+  "1 value seasonKey orderBy on by years minPeriods ddof prefix",
+  <
+    S extends Schema = DynamicSchema,
+    const Prefix extends string = "",
+  >(opts: SeasonalZScoreOptions<S, Prefix>): FrameFn<S, SeasonalZScoreSchema<S, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.seasonalZScore() takes an options record.");
     const valueCol = ident(opts.value);
     const seasonKeyCol = ident(opts.seasonKey);
@@ -1506,8 +1574,8 @@ export const seasonalZScore: <S extends Schema = DynamicSchema>(
         })
         .untyped()
         .drop(sLag as never)
-        .untyped();
-    }) as FrameFn<S, DynamicSchema>;
+        .typed<SeasonalZScoreSchema<S, Prefix>>();
+    }) as FrameFn<S, SeasonalZScoreSchema<S, Prefix>>;
   },
 );
 
@@ -1520,10 +1588,18 @@ export const seasonalZScore: <S extends Schema = DynamicSchema>(
  *
  * Certified causal by `checkCausal().ok === true` with zero opaque nodes.
  */
-export const cotIndex: <S extends Schema = DynamicSchema>(opts: CotIndexOptions<S>) => FrameFn<S, DynamicSchema> = takes(
+export const cotIndex: <
+  S extends Schema = DynamicSchema,
+  const Prefix extends string = "",
+>(
+  opts: CotIndexOptions<S, Prefix>,
+) => FrameFn<S, CotIndexSchema<S, Prefix>> = takes(
   "futures.cotIndex",
-  1,
-  <S extends Schema = DynamicSchema>(opts: CotIndexOptions<S>): FrameFn<S, DynamicSchema> => {
+  "1 long short openInterest orderBy on by rows minPeriods prefix",
+  <
+    S extends Schema = DynamicSchema,
+    const Prefix extends string = "",
+  >(opts: CotIndexOptions<S, Prefix>): FrameFn<S, CotIndexSchema<S, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.cotIndex() takes an options record.");
     const longCol = ident(opts.long);
     const shortCol = ident(opts.short);
@@ -1593,8 +1669,8 @@ export const cotIndex: <S extends Schema = DynamicSchema>(opts: CotIndexOptions<
         })
         .untyped()
         .drop(sMin as never, sMax as never)
-        .untyped();
-    }) as FrameFn<S, DynamicSchema>;
+        .typed<CotIndexSchema<S, Prefix>>();
+    }) as FrameFn<S, CotIndexSchema<S, Prefix>>;
   },
 );
 

@@ -2061,3 +2061,164 @@ test("L11, S1, S3 [fixture]: qf rolling transforms ignore NaN without window poi
   assert.equal(bDd[0]!["drawdown_pct"], null, "non-positive peak drawdown_pct must be NULL, not 0");
 });
 
+test("§5.6 [fixture]: qf preserves static output schemas, accepts all concrete TInt widths, and rejects unknown options with E-TYPE suggestions (#392)", () => {
+  type AssertNotDynamic<F> = F extends { readonly c: infer R } ? (string extends keyof R ? never : true) : never;
+
+  const trades = tableRef(DB, "typed_trades", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    px: t.Float64,
+    high: t.Float64,
+    low: t.Float64,
+    ret: t.Float64,
+    fac: t.Float64,
+    i8: t.Int8,
+    u16: t.UInt16,
+    i32: t.Int32,
+    i64: t.Int64,
+    f32: t.Float32,
+    dec: t.Decimal(18, 2),
+  }).expect(law.unique("sym", "ts"), { assume: true });
+  const quotes = tableRef(DB, "typed_quotes", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    bid: t.Float64,
+    ask: t.Float64,
+  }).expect(law.unique("sym", "ts"), { assume: true });
+
+  // Concrete TInt<W, S>, Float32, Decimal(18, 2) expressions accepted with zero casts.
+  const wideExprPlan = trades.assign((r) => ({
+    bs_i32: bsPrice({ spot: r.i32, strike: r.u16, rate: 0.05, vol: r.f32, time: 1 }),
+    bond_dec: bondPrice({ couponRate: 0.05, yield: 0.04, maturity: r.i8, face: r.dec, frequency: r.u16 }),
+    fwd_i64: forwardRate({ nearRate: 0.03, farRate: 0.04, nearTime: r.i8, farTime: r.i64 }),
+    ct_f32: creditTriangle({ spread: r.f32, horizon: r.i32 }).hazardRate,
+    d_i32: diff(r.i32.mul(r.i32), "i32"),
+  }));
+  assert.ok(wideExprPlan.sql().sql.includes("bs_i32"));
+
+  // Every qf Frame/FrameFn preserves exact static schema (no DynamicSchema, no `!` needed downstream).
+  const fExec = executionVsMid(trades, quotes, { on: "sym", time: ["ts", "ts"], price: "px", bid: "bid", ask: "ask" });
+  const _okExec: AssertNotDynamic<typeof fExec> = true;
+  const fExecDown = fExec.assign((r) => ({ check: r.slippage_bps.add(r.mid).add(r.px) }));
+  assert.ok(fExecDown.sql().sql.includes("slippage_bps"));
+
+  const fDd = trades.pipe(drawdown({ value: "px", by: "sym", orderBy: "ts", prefix: "eq_" }));
+  const _okDd: AssertNotDynamic<typeof fDd> = true;
+  const fDdDown = fDd.assign((r) => ({ c: r.eq_peak.add(r.eq_drawdown).add(r.eq_drawdown_pct).add(r.px) }));
+  assert.ok(fDdDown.sql().sql.includes("eq_drawdown_pct"));
+
+  const fRv = trades.pipe(realizedVol({ price: "px", by: "sym", on: "ts", rows: 5, as: "rv5" }));
+  const _okRv: AssertNotDynamic<typeof fRv> = true;
+  const fRvDown = fRv.assign((r) => ({ c: r.rv5.mul(100).add(r.px) }));
+  assert.ok(fRvDown.sql().sql.includes("rv5"));
+
+  const fVr = trades.pipe(volRegime({ price: "px", by: "sym", on: "ts", rows: 10, step: 2 }));
+  const _okVr: AssertNotDynamic<typeof fVr> = true;
+  const fVrDown = fVr.assign((r) => ({ c: r.rv_daily.add(r.rv_slow).add(r.trend_ratio).add(r.variance_ratio).add(r.vcr) }));
+  assert.ok(fVrDown.sql().sql.includes("trend_ratio"));
+
+  const fPk = trades.pipe(parkinsonVol({ high: "high", low: "low", by: "sym", on: "ts", rows: 5 }));
+  const _okPk: AssertNotDynamic<typeof fPk> = true;
+  const fPkDown = fPk.assign((r) => ({ c: r.parkinson_vol.add(r.high) }));
+  assert.ok(fPkDown.sql().sql.includes("parkinson_vol"));
+
+  const fBs = trades.pipe(withBsGreeks({ spot: "px", strike: 100, rate: 0.05, vol: 0.2, time: 1, prefix: "opt_" }));
+  const _okBs: AssertNotDynamic<typeof fBs> = true;
+  const fBsDown = fBs.assign((r) => ({ c: r.opt_price.add(r.opt_delta).add(r.opt_vega).add(r.opt_speed) }));
+  assert.ok(fBsDown.sql().sql.includes("opt_vega"));
+
+  const fRootDef = trades.pipe(solveRoot({ f: (r, x) => x.sub(r.px), initial: 1, iterations: 2 }));
+  const _okRootDef: AssertNotDynamic<typeof fRootDef> = true;
+  const fRootDefDown = fRootDef.filter((r) => r.converged).assign((r) => ({ c: r.value.add(r.residual) }));
+  assert.ok(fRootDefDown.sql().sql.includes("converged"));
+
+  const fRootAs = trades.pipe(solveRoot({ as: "sol", f: (r, x) => x.sub(r.px), initial: 1, iterations: 2 }));
+  const _okRootAs: AssertNotDynamic<typeof fRootAs> = true;
+  const fRootAsDown = fRootAs.filter((r) => r.sol_converged).assign((r) => ({ c: r.sol.add(r.sol_residual) }));
+  assert.ok(fRootAsDown.sql().sql.includes("sol_converged"));
+
+  const fIv = trades.pipe(impliedVol({ price: "px", spot: 100, strike: 100, rate: 0.05, time: 1, iterations: 2 }));
+  const _okIv: AssertNotDynamic<typeof fIv> = true;
+  const fIvDown = fIv.filter((r) => r.iv_converged).assign((r) => ({ c: r.iv.add(r.iv_residual) }));
+  assert.ok(fIvDown.sql().sql.includes("iv_converged"));
+
+  const fYtm = trades.pipe(bondYtm({ price: "px", couponRate: 0.05, maturity: 5, iterations: 2 }));
+  const _okYtm: AssertNotDynamic<typeof fYtm> = true;
+  const fYtmDown = fYtm.filter((r) => r.ytm_converged).assign((r) => ({ c: r.ytm.add(r.ytm_residual) }));
+  assert.ok(fYtmDown.sql().sql.includes("ytm_converged"));
+
+  const fZs = trades.pipe(zSpread({ price: "px", couponRate: 0.05, maturity: 5, zeroRate: 0.03, iterations: 2 }));
+  const _okZs: AssertNotDynamic<typeof fZs> = true;
+  const fZsDown = fZs.filter((r) => r.z_spread_converged).assign((r) => ({ c: r.z_spread.add(r.z_spread_residual) }));
+  assert.ok(fZsDown.sql().sql.includes("z_spread_converged"));
+
+  const fVtScaled = trades.pipe(volTargetWeights({ price: "px", by: "sym", on: "ts", rows: 5, targetVol: 0.12 }));
+  const _okVtScaled: AssertNotDynamic<typeof fVtScaled> = true;
+  const fVtScaledDown = fVtScaled.assign((r) => ({ c: r.weight.add(r.port_vol).add(r.leverage).add(r.scaled_weight) }));
+  assert.ok(fVtScaledDown.sql().sql.includes("scaled_weight"));
+
+  const fVtPlain = trades.pipe(volTargetWeights({ price: "px", by: "sym", on: "ts", rows: 5 }));
+  const _okVtPlain: AssertNotDynamic<typeof fVtPlain> = true;
+  const fVtPlainDown = fVtPlain.assign((r) => ({ c: r.vol.add(r.raw_weight).add(r.weight) }));
+  assert.ok(fVtPlainDown.sql().sql.includes("raw_weight"));
+
+  const fBeta = trades.pipe(rollingBeta({ assetReturn: "ret", factorReturn: "fac", by: "sym", on: "ts", rows: 5 }));
+  const _okBeta: AssertNotDynamic<typeof fBeta> = true;
+  const fBetaDown = fBeta.assign((r) => ({ c: r.beta.add(r.alpha).add(r.residual) }));
+  assert.ok(fBetaDown.sql().sql.includes("residual"));
+
+  void [_okExec, _okDd, _okRv, _okVr, _okPk, _okBs, _okRootDef, _okRootAs, _okIv, _okYtm, _okZs, _okVtScaled, _okVtPlain, _okBeta];
+
+  // Runtime takes() option-key allowlists: typos throw E-TYPE with "Did you mean?" suggestions.
+  const expectUnknownOpt = (fnCall: () => unknown, badKey: string, expectedGuess: string) => {
+    assert.throws(fnCall, (err: unknown) => {
+      assert.ok(err instanceof ChdfError, `expected ChdfError, got ${String(err)}`);
+      assert.equal(err.code, "E-TYPE");
+      assert.ok(err.message.includes(badKey), `message should mention ${badKey}: ${err.message}`);
+      assert.ok((err.suggestion ?? "").includes(expectedGuess), `suggestion should mention ${expectedGuess}: ${err.suggestion}`);
+      return true;
+    });
+  };
+
+  expectUnknownOpt(() => volTargetWeights({ price: "px", by: "sym", on: "ts", target_vol: 0.1 } as never), "target_vol", "targetVol");
+  expectUnknownOpt(() => bondPrice({ coupon: 0.05, yield: 0.04, maturity: 5 } as never), "coupon", "couponRate");
+  expectUnknownOpt(() => realizedVol({ price: "px", min_periods: 3 } as never), "min_periods", "minPeriods");
+  expectUnknownOpt(() => bsPrice({ spot: 100, strike: 100, rate: 0.05, vol: 0.2, time: 1, div: 0.01 } as never), "div", "dividend");
+  expectUnknownOpt(() => bsGreeks({ spot: 100, strike: 100, rate: 0.05, vol: 0.2, time: 1, strik: 100 } as never), "strik", "strike");
+  expectUnknownOpt(() => withBsGreeks({ spot: "px", strike: 100, rate: 0.05, vol: 0.2, time: 1, pref: "bs_" } as never), "pref", "prefix");
+  expectUnknownOpt(() => solveRoot({ f: (_r: unknown, x: unknown) => x, initial: 1, iters: 4 } as never), "iters", "iterations");
+  expectUnknownOpt(() => impliedVol({ price: "px", spot: 100, strike: 100, rate: 0.05, time: 1, tol: 1e-6 } as never), "tol", "tolerance");
+  expectUnknownOpt(() => executionVsMid(trades, quotes, { suff: "_q" } as never), "suff", "suffix");
+  expectUnknownOpt(() => drawdown({ value: "px", order_by: "ts" } as never), "order_by", "orderBy");
+  expectUnknownOpt(() => sharpe({ returns: 0.01, risk_free: 0 } as never), "risk_free", "riskFree");
+  expectUnknownOpt(() => forwardVol({ nearVol: 0.2, farVol: 0.2, nearTime: 0.1, farTime: 0.2, near_vol: 0.2 } as never), "near_vol", "nearVol");
+  expectUnknownOpt(() => eventVol({ termVol: 0.3, baseVol: 0.2, termDays: 20, event_days: 1 } as never), "event_days", "eventDays");
+  expectUnknownOpt(() => cleanVol({ termVol: 0.3, eventMovePct: 0.05, termDays: 20, move_is_std: true } as never), "move_is_std", "moveIsStd");
+  expectUnknownOpt(() => weightedVega({ vega: 1, time: 1, fulcrum: 30 } as never), "fulcrum", "fulcrumDays");
+  expectUnknownOpt(() => straddleApprox({ spot: 100, vol: 0.2, time: 1, volatility: 0.2 } as never), "volatility", "vol");
+  expectUnknownOpt(() => impliedDailyMove({ vol: 0.2, annual: 252 } as never), "annual", "annualize");
+  expectUnknownOpt(() => normalizedSkew({ wingVol: 0.25, atmVol: 0.2, wing_vol: 0.25 } as never), "wing_vol", "wingVol");
+  expectUnknownOpt(() => vrp({ impliedVol: 0.25, realizedVol: 0.2, realized_vol: 0.2 } as never), "realized_vol", "realizedVol");
+  expectUnknownOpt(() => optionPnlDecomp({ spot: 100, dSpot: 1, vol: 0.2, dVol: 0.01, dt: 0.01, delta: 0.5, gamma: 0.02, vega: 10, theta: -5, actual_pnl: 1 } as never), "actual_pnl", "actualPnl");
+  expectUnknownOpt(() => volRegime({ price: "px", min_periods: 3 } as never), "min_periods", "minPeriods");
+  expectUnknownOpt(() => parkinsonVol({ high: "high", low: "low", annual: 252 } as never), "annual", "annualize");
+  expectUnknownOpt(() => volDrag({ meanReturn: 0.1, vol: 0.2, mean_return: 0.1 } as never), "mean_return", "meanReturn");
+  expectUnknownOpt(() => kellyFraction({ expectedReturn: 0.1, vol: 0.2, max_leverage: 2 } as never), "max_leverage", "maxLeverage");
+  expectUnknownOpt(() => bondMetrics({ couponRate: 0.05, yield: 0.04, maturity: 5, freq: 2 } as never), "freq", "frequency");
+  expectUnknownOpt(() => bondYtm({ price: "px", couponRate: 0.05, maturity: 5, coupon: 0.05 } as never), "coupon", "couponRate");
+  expectUnknownOpt(() => forwardRate({ nearRate: 0.04, farRate: 0.05, nearTime: 1, farTime: 2, compound: "annual" } as never), "compound", "compounding");
+  expectUnknownOpt(() => curveButterfly({ short: 0.04, belly: 0.045, long: 0.05, short_weight: 1 } as never), "short_weight", "shortWeight");
+  expectUnknownOpt(() => carryRolldown({ yield: 0.05, financingRate: 0.04, modifiedDuration: 4, rolledYield: 0.045, dt: 0.5, finRate: 0.04 } as never), "finRate", "financingRate");
+  expectUnknownOpt(() => creditTriangle({ spread: 0.01, recov: 0.4 } as never), "recov", "recovery");
+  expectUnknownOpt(() => cdsBasis({ cdsSpread: 0.01, bondSpread: 0.02, cds_spread: 0.01 } as never), "cds_spread", "cdsSpread");
+  expectUnknownOpt(() => dts({ spreadDuration: 5, spread: 0.01, spread_duration: 5 } as never), "spread_duration", "spreadDuration");
+  expectUnknownOpt(() => zSpread({ price: "px", couponRate: 0.05, maturity: 5, zeroRate: 0.03, zero_rate: 0.03 } as never), "zero_rate", "zeroRate");
+  expectUnknownOpt(() => zSpread({ price: "px", cashFlows: [{ time: 1, cashFlow: 105, zero_rate: 0.04 } as never] }), "zero_rate", "zeroRate");
+  expectUnknownOpt(() => mertonCredit({ assetValue: 150, debt: 100, rate: 0.04, assetVol: 0.25, time: 1, asset_vol: 0.25 } as never), "asset_vol", "assetVol");
+  expectUnknownOpt(() => rollingBeta({ assetReturn: "ret", factorReturn: "fac", factor_return: "fac" } as never), "factor_return", "factorReturn");
+  expectUnknownOpt(() => sortino({ returns: 0.01, risk_free: 0 } as never), "risk_free", "riskFree");
+  expectUnknownOpt(() => calmar({ returns: 0.01, drawdown: -0.1, annual: 252 } as never), "annual", "annualize");
+  expectUnknownOpt(() => informationRatio({ returns: 0.01, benchmark: 0.005, bench: 0.005 } as never), "bench", "benchmark");
+});
+
+
