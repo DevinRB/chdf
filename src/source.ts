@@ -152,7 +152,14 @@ function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set())
   switch (kind) {
     case "col": return `${name(node["name"] as string, scope)}${node["side"] ? `@${node["side"]}` : ""}`;
     case "var": return node["name"] as string;
-    case "lit": return `${NUMBER_LIKE.test(node["value"] as string) ? node["value"] : quote(node["value"] as string)}:${node["type"]}`;
+    case "lit": {
+      const v = node["value"];
+      if (Array.isArray(v)) {
+        const items = v.map((el) => (el === null ? "null" : quote(el as string)));
+        return `[${items.join(", ")}]:${node["type"]}`;
+      }
+      return `${NUMBER_LIKE.test(v as string) ? v : quote(v as string)}:${node["type"]}`;
+    }
     case "param": return `$${node["name"]}${node["many"] ? "[]" : ""}${node["optional"] ? "?" : ""}${node["type"] !== undefined ? `:${node["type"]}` : ""}`;
     case "relativeTime": {
       const back = node["back"] as Obj;
@@ -324,7 +331,29 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
       const optional = source[i] === "?" ? (i++, true) : false;
       return { kind: "param", name, ...(source[i] === ":" ? (i++, { type: type() }) : {}), ...(many ? { many: true } : {}), ...(optional ? { optional: true } : {}) };
     }
-    if (c === "[") return i++, positional(list("]"), "a list").map(json);
+    if (c === "[") {
+      i++;
+      const items = positional(list("]"), "a list").map(json);
+      if (at(":")) {
+        i++;
+        const litType = type();
+        const raw = items.map((el) =>
+          el === null
+            ? null
+            : typeof el === "string"
+              ? el
+              : typeof el === "number"
+                ? Object.is(el, -0)
+                  ? "-0"
+                  : String(el)
+                : typeof el === "boolean"
+                  ? String(el)
+                  : refuse("array literal elements must be scalar values or null"),
+        );
+        return { kind: "lit", type: litType, value: raw };
+      }
+      return items;
+    }
     if (c === "{") return i++, record(list("}"), "a record");
     if (c === "(") {
       i++;

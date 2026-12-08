@@ -41,7 +41,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 /** The node kinds with a lowering. */
 const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|dictGet|lambda|var|agg|shift|call|aggCall|raw)$/;
 /** The built-ins the printer lowers (spec §5.1, A18, T5). */
-const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like|concat)|bytes\.(len|slice)|dt\.(floor|year|month|day|hour|minute|second|diff)|arr\.(len|at|contains|map|filter)|keys|plus|minus|round|ln|exp|sqrt|erf|erfc)$/;
+const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like|concat)|bytes\.(len|slice)|dt\.(floor|year|month|day|hour|minute|second|diff)|arr\.(len|at|contains|map|filter|sum)|keys|plus|minus|round|ln|exp|sqrt|erf|erfc)$/;
 const DAY = 86_400_000_000_000n;
 const INT64_MAX = 9_223_372_036_854_775_807n;
 const INT128_MAX = (1n << 127n) - 1n;
@@ -629,7 +629,13 @@ class Binder {
         if (node.name === "arr.at") {
           if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.at needs an array, not ${hay.rt.text || hay.rt.kind}.`);
           if (hay.rt.kind === "array" && hay.rt.item!.kind !== "any" && !SCALAR_KIND.test(hay.rt.item!.kind)) return notYet(`Compiling arr.at() on Array of non-scalar ${hay.rt.item!.text || hay.rt.item!.kind}`);
-          return dyn["arr"]!["at"]!(BigInt(litVal(1) as string));
+          const idxArg = node.args[1]!;
+          if (idxArg.kind === "lit" && idxArg.type === "Int64") return dyn["arr"]!["at"]!(BigInt(idxArg.value as string));
+          return dyn["arr"]!["at"]!(this.ex(idxArg, c, false));
+        }
+        if (node.name === "arr.sum") {
+          if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.sum needs an array, not ${hay.rt.text || hay.rt.kind}.`);
+          return dyn["arr"]!["sum"]!();
         }
         if (node.name === "arr.contains") {
           if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.contains needs an array, not ${hay.rt.text || hay.rt.kind}.`);
@@ -1172,7 +1178,7 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
       if (!Array.isArray(value)) fail("E-TYPE", `${what} expects an array of values.`);
       const items = (value as unknown[]).map((item) => canonical(item, info.rt, what));
       for (const item of items) noNaN(item, info.rt, `Element of parameter ${JSON.stringify(name)}`);
-      params.push({ name, type: info.type, value: info.rt.kind === "float" ? bothZeros(items) : items });
+      params.push({ name, type: info.type, value: info.rt.kind === "float" ? bothZeros(items as string[]) : items });
     } else {
       params.push({ name, type: info.type, value: canonical(value, info.rt, what) });
       if (binder.compared.has(name)) noNaN(params.at(-1)!.value, info.rt, what);

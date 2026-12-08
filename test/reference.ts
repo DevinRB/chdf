@@ -173,22 +173,26 @@ const orNull = (ty: Ty, nullable = true): Ty => (ty.nullable === nullable ? ty :
 const arrayTy = (item: Ty): Ty => ({ nullable: false, bits: 0, signed: false, scale: 0, labels: [], kind: "array", item, text: `Array(${item.nullable ? `Nullable(${item.text})` : item.text})` });
 
 /** A cell of a table or a literal of a plan: canonical text (spec §3.1 rules 3 and 4) to a value. */
-export function fromCanonical(text: string | null, ty: Ty): Value {
+export function fromCanonical(text: string | null | readonly (string | null)[], ty: Ty): Value {
   if (text === null) return null;
+  if (ty.kind === "array") {
+    const items = Array.isArray(text) ? text : (JSON.parse(text as string) as (string | null)[]);
+    return items.map((el) => fromCanonical(el, ty.item!));
+  }
+  const s = text as string;
   switch (ty.kind) {
-    case "int": case "date": case "time": return BigInt(text);
+    case "int": case "date": case "time": return BigInt(s);
     case "decimal": {
-      const [whole = "0", fraction = ""] = text.split(".");
+      const [whole = "0", fraction = ""] = s.split(".");
       return BigInt(whole + fraction.padEnd(ty.scale, "0").slice(0, ty.scale));
     }
     case "float": {
-      const x = text === "NaN" ? NaN : Number(text);
+      const x = s === "NaN" ? NaN : Number(s);
       return ty.bits === 32 ? Math.fround(x) : x;
     }
-    case "bool": return text === "true";
-    case "array": return (JSON.parse(text) as (string | null)[]).map((el) => fromCanonical(el, ty.item!));
-    case "map": return (JSON.parse(text) as [string, string | null][]).map(([k, v]) => [fromCanonical(k, ty.key!), fromCanonical(v, ty.item!)] as const);
-    default: return text;
+    case "bool": return s === "true";
+    case "map": return (JSON.parse(s) as [string, string | null][]).map(([k, v]) => [fromCanonical(k, ty.key!), fromCanonical(v, ty.item!)] as const);
+    default: return s;
   }
 }
 
@@ -624,7 +628,7 @@ class Machine {
       }
       case "lit": {
         const ty = parseType(node.type);
-        const value = fromCanonical(node.value as string | null, ty);
+        const value = fromCanonical(node.value as string | null | readonly (string | null)[], ty);
         return { ty, at: () => value };
       }
       case "param": {
@@ -797,12 +801,50 @@ class Machine {
           reduced: hay.reduced === true || idx.reduced === true,
           at: (row, group) => {
             const arr = hay.at(row, group) as readonly Value[];
-            const i = Number(idx.at(row, group) as bigint);
+            const rawIdx = idx.at(row, group);
+            if (rawIdx === null) return null;
+            const i = Number(rawIdx as bigint);
             if (i === 0) return null;
             const at = i > 0 ? i - 1 : arr.length + i;
             return at >= 0 && at < arr.length ? arr[at]! : null;
           },
         };
+      }
+      case "arr.sum": {
+        if (hay.ty.kind !== "array") return refuse(`arr.sum of ${hay.ty.text}`);
+        const item = hay.ty.item!;
+        if (item.kind === "bool") {
+          return {
+            ty: UINT64,
+            reduced: hay.reduced === true,
+            at: (row, group) => BigInt((hay.at(row, group) as readonly Value[]).filter((v) => v === true).length),
+          };
+        }
+        if (item.kind === "decimal") {
+          const wide = parseType(`Decimal(${item.bits > 38 ? 76 : 38}, ${item.scale})`);
+          return {
+            ty: wide,
+            reduced: hay.reduced === true,
+            at: (row, group) => (hay.at(row, group) as readonly Value[]).reduce<bigint>((s, v) => (v === null ? s : s + (v as bigint)), 0n),
+          };
+        }
+        if (item.kind === "int") {
+          const bits = Math.max(item.bits, 64);
+          const outTy = parseType(`${item.signed ? "" : "U"}Int${bits}`);
+          return {
+            ty: outTy,
+            reduced: hay.reduced === true,
+            at: (row, group) => (hay.at(row, group) as readonly Value[]).reduce<bigint>((s, v) => (v === null ? s : s + (v as bigint)), 0n),
+          };
+        }
+        if (item.kind === "float") {
+          return {
+            ty: FLOAT64,
+            reduced: hay.reduced === true,
+            at: (row, group) => (hay.at(row, group) as readonly Value[]).reduce<number>((s, v) => (v === null ? s : s + (v as number)), 0),
+          };
+        }
+        return refuse(`arr.sum of ${hay.ty.text}`);
       }
       case "arr.contains": {
         if (hay.ty.kind !== "array") return refuse(`arr.contains of ${hay.ty.text}`);

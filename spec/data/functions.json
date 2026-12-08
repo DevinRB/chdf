@@ -84,12 +84,13 @@
     "dt.minute": [{"receivers": ["time"], "args": [], "options": [], "result": "TInt<8, false>", "nullable": "receiver"}],
     "dt.second": [{"receivers": ["time"], "args": [], "options": [], "result": "TInt<8, false>", "nullable": "receiver"}],
     "arr.len": [{"receivers": ["array"], "args": [], "options": [], "result": "TInt<64, false>", "nullable": "receiver"}],
-    "arr.at": [{"receivers": ["array"], "args": [{"name": "index", "type": "number"}], "options": [], "result": "E", "nullable": "always"}],
+    "arr.at": [{"receivers": ["array"], "args": [{"name": "index", "type": "number | bigint | Expr<TInt | TAny, boolean>"}], "options": [], "result": "E", "nullable": "always"}],
     "arr.contains": [{"receivers": ["array"], "args": [{"name": "value", "type": "Lit<E>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
     "arr.map": [
       {"receivers": ["array"], "args": [{"name": "fn", "type": "(item: Expr<E, EN>) => Typed<\"row\", U, UN>"}], "options": [], "result": "TArray<U, UN>", "nullable": "receiver"}
     ],
     "arr.filter": [{"receivers": ["array"], "args": [{"name": "fn", "type": "(item: Expr<E, EN>) => BoolValue"}], "options": [], "result": "TArray<E, EN>", "nullable": "receiver"}],
+    "arr.sum": [{"receivers": ["array"], "args": [], "options": [], "result": "ArraySumOf<E>", "nullable": "receiver"}],
     "keys": [{"receivers": ["map"], "args": [], "options": [], "result": "TArray<MK, false>", "nullable": "receiver"}],
     "plus": [
       {"receivers": ["date"], "args": [], "options": [{"name": "length", "type": "DurationInput"}], "result": "TDate", "nullable": "receiver"},

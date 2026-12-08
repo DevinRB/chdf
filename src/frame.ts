@@ -966,7 +966,7 @@ export class Fr {
     // `rewrites: false` skips pass 2 and nothing else, so that the two forms can be compared (L3).
     if (options?.rewrites !== undefined && typeof options.rewrites !== "boolean") fail("E-TYPE", "sql({ rewrites }) takes true or false.");
     // Now is an instant with a zone designator, as a literal beside a time is (S15); the relative times are resolved to it (§11.3).
-    const now = options?.now === undefined ? undefined : BigInt(canonical(options.now, INSTANT, "sql({ now })"));
+    const now = options?.now === undefined ? undefined : BigInt(canonical(options.now, INSTANT, "sql({ now })") as string);
     const codec = options?.codec === undefined
       ? "row_binary"
       : choice(options.codec, "codec", "row_binary", "arrow_uncompressed", "arrow_lz4_worker", "arrow_zstd_worker", "json_compact") as Codec;

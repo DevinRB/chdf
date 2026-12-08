@@ -490,6 +490,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "ArrayAccessors.arr.contains": [() => r.a, 3],
     "ArrayAccessors.arr.map": [() => r.a, (item: typeof r.n) => item.mul(2)],
     "ArrayAccessors.arr.filter": [() => r.a, (item: typeof r.n) => item.gt(1)],
+    "ArrayAccessors.arr.sum": [() => r.a],
     "law.unique": [() => law, "n", "s"],
     "law.notNull": [() => law, "n", "s"],
     "law.causal": [() => law, { granularity: "sequence" }],
@@ -1593,8 +1594,8 @@ test("L11 [fixture]: lambda parameters use deterministic depth-indexed names, re
     ["str.contains with Int64 needle", { kind: "builtin", name: "str.contains", args: [{ kind: "col", name: "s" }, { kind: "lit", type: "Int64", value: "1" }], options: {} }],
     ["str.like with Int64 parameter pattern", { kind: "builtin", name: "str.like", args: [{ kind: "col", name: "s" }, { kind: "param", name: "p", type: "Int64" }], options: {} }],
     ["str.endsWith with Int64 parameter suffix", { kind: "builtin", name: "str.endsWith", args: [{ kind: "col", name: "s" }, { kind: "param", name: "p", type: "Int64" }], options: {} }],
-    ["arr.at with column index", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }, { kind: "col", name: "n" }], options: {} }],
-    ["arr.at with UInt8 index", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }, { kind: "lit", type: "UInt8", value: "1" }], options: {} }],
+    ["arr.at missing index", { kind: "builtin", name: "arr.at", args: [{ kind: "col", name: "a" }], options: {} }],
+    ["arr.sum with extra argument", { kind: "builtin", name: "arr.sum", args: [{ kind: "col", name: "a" }, { kind: "lit", type: "Int64", value: "1" }], options: {} }],
     ["arr.contains with column needle", { kind: "builtin", name: "arr.contains", args: [{ kind: "col", name: "a" }, { kind: "col", name: "n" }], options: {} }],
     ["arr.map with two-parameter lambda", { kind: "builtin", name: "arr.map", args: [{ kind: "col", name: "a" }, { kind: "lambda", params: ["v0", "v1"], body: { kind: "var", name: "v0" } }], options: {} }],
   ] as const) {

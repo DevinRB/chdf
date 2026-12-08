@@ -249,6 +249,17 @@ export interface BsGreeks {
   readonly speed: QfFloatExpr;
 }
 
+export interface WithBsGreeksOptions {
+  readonly spot: string | number;
+  readonly strike: string | number;
+  readonly rate: string | number;
+  readonly vol: string | number;
+  readonly time: string | number;
+  readonly kind?: "call" | "put" | string;
+  readonly dividend?: string | number;
+  readonly prefix?: string;
+}
+
 export interface SolveRootOptions<S extends Schema = DynamicSchema> {
   readonly as?: string;
   readonly f: (r: RowOf<S>, x: QfFloatExpr) => QfNumInput;
@@ -259,6 +270,7 @@ export interface SolveRootOptions<S extends Schema = DynamicSchema> {
   readonly tolerance?: number;
   readonly min?: QfNumInput;
   readonly max?: QfNumInput;
+  readonly nullOnNonConverged?: boolean;
 }
 
 export interface ImpliedVolOptions {
@@ -275,6 +287,7 @@ export interface ImpliedVolOptions {
   readonly max?: number;
   readonly iterations?: number;
   readonly tolerance?: number;
+  readonly nullOnNonConverged?: boolean;
 }
 
 export interface ExecutionVsMidOptions {
@@ -519,6 +532,7 @@ export interface BondYtmOptions {
   readonly max?: number;
   readonly iterations?: number;
   readonly tolerance?: number;
+  readonly nullOnNonConverged?: boolean;
 }
 
 export interface ForwardRateOptions {
@@ -593,6 +607,7 @@ export interface ZSpreadCommonOptions {
   readonly max?: number;
   readonly iterations?: number;
   readonly tolerance?: number;
+  readonly nullOnNonConverged?: boolean;
 }
 
 export interface ZSpreadBondOptions extends ZSpreadCommonOptions {
@@ -698,6 +713,7 @@ export declare function normPdf(x: QfNumInput): QfFloatExpr;
 export declare function normCdf(x: QfNumInput): QfFloatExpr;
 export declare function bsPrice(opts: BsOptions): QfFloatExpr;
 export declare function bsGreeks(opts: BsOptions): BsGreeks;
+export declare function withBsGreeks<S extends Schema = DynamicSchema>(opts: WithBsGreeksOptions): FrameFn<S, DynamicSchema>;
 export declare function solveRoot<S extends Schema = DynamicSchema>(opts: SolveRootOptions<S>): FrameFn<S, DynamicSchema>;
 export declare function impliedVol<S extends Schema = DynamicSchema>(opts: ImpliedVolOptions): FrameFn<S, DynamicSchema>;
 export declare function executionVsMid(trades: AnyFrame, quotes: AnyFrame, opts?: ExecutionVsMidOptions): Frame<DynamicSchema>;
@@ -758,6 +774,7 @@ export interface QfNamespace {
   readonly normCdf: typeof normCdf;
   readonly bsPrice: typeof bsPrice;
   readonly bsGreeks: typeof bsGreeks;
+  readonly withBsGreeks: typeof withBsGreeks;
   readonly solveRoot: typeof solveRoot;
   readonly impliedVol: typeof impliedVol;
   readonly executionVsMid: typeof executionVsMid;

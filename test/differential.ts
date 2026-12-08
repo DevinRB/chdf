@@ -20,7 +20,7 @@ function cellCanonical(cell: unknown, rt: RType): string | null {
   if (cell === null) return null;
   if (rt.kind === "array") return JSON.stringify((cell as readonly unknown[]).map((el) => cellCanonical(el, rt.item!)));
   if (rt.kind === "map") return JSON.stringify((cell as readonly (readonly [unknown, unknown])[]).map(([k, v]) => [cellCanonical(k, rt.key!), cellCanonical(v, rt.item!)]));
-  return canonical(cell, rt);
+  return canonical(cell, rt) as string;
 }
 
 /** The case's table as the interpreter reads one: canonical text per cell. */

@@ -742,6 +742,7 @@ export type Builtin =
   | "arr.contains"
   | "arr.map"
   | "arr.filter"
+  | "arr.sum"
   | "keys"
   | "plus"
   | "minus"
@@ -1311,7 +1312,9 @@ export type Lit<T extends ValidType> =
   T extends TStr<infer H> ? Suggest<H> :
   T extends TEnum<infer L> ? L :
   T extends TDate | TTime ? string | Date :
-  T extends TUuid | TIp ? string : never;
+  T extends TUuid | TIp ? string :
+  T extends TArray<infer E, infer EN> ? readonly (EN extends true ? Lit<E> | null : Lit<E>)[] :
+  never;
 
 /**
  * Types that may be compared with `T`. An integer compares with every number; a decimal compares with integers and
@@ -1846,18 +1849,26 @@ export interface MapAccessors<MK extends ValidType, MV extends ValidType, N exte
   keys(): Expr<TArray<MK, false>, N>;
 }
 
+export type ArraySumOf<E extends ValidType> =
+  [E] extends [TAny] ? TAny :
+  E extends TBool ? TInt<64, false> :
+  E extends TInt | TFloat | TDecimal ? SumOf<E> :
+  never;
+
 export interface ArrayAccessors<E extends ValidType, EN extends boolean, N extends boolean> {
   readonly arr: {
     /** Number of elements in the array. */
     len(): Expr<TInt<64, false>, N>;
     /** One-based, as on the server, and from the end below 0. NULL when out of range, 0 included. */
-    at(index: number): Expr<E, true>;
+    at(index: number | bigint | Expr<TInt | TAny, boolean>): Expr<E, true>;
     /** True when the array contains `value`. */
     contains(value: Lit<E>): Expr<TBool, N>;
     /** Maps each array element through a typed row callback. */
     map<U extends ValidType, UN extends boolean>(fn: (item: Expr<E, EN>) => Typed<"row", U, UN>): Expr<TArray<U, UN>, N>;
     /** Keeps array elements matching a typed boolean callback. */
     filter(fn: (item: Expr<E, EN>) => BoolValue): Expr<TArray<E, EN>, N>;
+    /** Sum of elements in a numeric or Bool array (`0` when empty; ignores NULL elements). */
+    sum(): Expr<ArraySumOf<E>, N>;
   };
 }
 

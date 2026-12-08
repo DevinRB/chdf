@@ -48,6 +48,7 @@ import {
   volTargetWeights,
   vrp,
   weightedVega,
+  withBsGreeks,
   zSpread,
 } from "../src/packs/qf.ts";
 
@@ -1680,4 +1681,252 @@ test("L5, L12, S13 [fixture]: qf pack enforces E-NAME on missing columns, E-TYPE
   assert.equal(execDecRows[2]!["slippage"], "0.015");
 });
 
+test("L1, L11, L13 [fixture]: 60-cash-flow 30Y zSpread(8 & 16, continuous & periodic) stays <25 KB SQL / <2000 IR nodes, round-trips safe loadPlan, and recovers exact z-spread on ClickHouse (#390, decision 0128)", () => {
+  const countIrNodes = (obj: unknown): number => {
+    let n = 0;
+    const stack: unknown[] = [obj];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (!cur || typeof cur !== "object") continue;
+      if (Array.isArray(cur)) {
+        for (const x of cur) stack.push(x);
+        continue;
+      }
+      if ("kind" in cur) n++;
+      for (const v of Object.values(cur)) stack.push(v);
+    }
+    return n;
+  };
 
+  // Standard 30Y semi-annual 5% coupon bond: 60 cash flows on an upward-sloping zero curve.
+  const flows60 = Array.from({ length: 60 }, (_, i) => ({
+    time: (i + 1) * 0.5,
+    cashFlow: i === 59 ? 102.5 : 2.5,
+    zeroRate: 0.03 + 0.0004 * i,
+  }));
+  const zTrueCont = 0.0175;
+  const zTruePer = 0.0215;
+  const pxCont = flows60.reduce((s, f) => s + f.cashFlow * Math.exp(-(f.zeroRate + zTrueCont) * f.time), 0);
+  const pxPer = flows60.reduce((s, f) => s + f.cashFlow * Math.pow(1 + (f.zeroRate + zTruePer) / 2, -2 * f.time), 0);
+
+  db.exec(`CREATE TABLE ${DB}.bond30y_c (id UInt8, px Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.bond30y_c VALUES (1, ${pxCont})`);
+  db.exec(`CREATE TABLE ${DB}.bond30y_p (id UInt8, px Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.bond30y_p VALUES (1, ${pxPer})`);
+
+  const bond30c = tableRef(DB, "bond30y_c", { id: t.UInt8, px: t.Float64 });
+  const bond30p = tableRef(DB, "bond30y_p", { id: t.UInt8, px: t.Float64 });
+
+  for (const iterations of [8, 16] as const) {
+    // Continuous compounding
+    const qCont = bond30c.pipe(zSpread({ price: "px", cashFlows: flows60, compounding: "continuous", iterations }));
+    const sqlCont = qCont.sql().sql;
+    const irCont = qCont.toIR();
+    const nodesCont = countIrNodes(irCont);
+    assert.ok(sqlCont.length < 25_000, `30Y continuous zSpread(${iterations}) SQL must be < 25 KB, got ${sqlCont.length} B`);
+    assert.ok(nodesCont < 2_000, `30Y continuous zSpread(${iterations}) IR nodes must be < 2,000, got ${nodesCont}`);
+    assert.equal((sqlCont.match(/\bexp\(/g) ?? []).length, iterations + 1, "continuous zSpread must evaluate exp() once per iteration + final residual");
+    assert.equal(planHash(loadPlan(canonicalize(irCont), { mode: "safe" })), planHash(irCont));
+    assert.equal(qCont.checkCausal().ok, true);
+    const rowsCont = db.run(qCont);
+    assert.equal(boolVal(rowsCont[0]!["z_spread_converged"]), true);
+    closeTo(rowsCont[0]!["z_spread"], zTrueCont, 1e-9, `30Y continuous zSpread(${iterations})`);
+    assert.ok(Math.abs(num(rowsCont[0]!["z_spread_residual"])) < 1e-8);
+
+    // Periodic compounding
+    const qPer = bond30p.pipe(zSpread({ price: "px", cashFlows: flows60, compounding: "periodic", frequency: 2, iterations }));
+    const sqlPer = qPer.sql().sql;
+    const irPer = qPer.toIR();
+    const nodesPer = countIrNodes(irPer);
+    assert.ok(sqlPer.length < 25_000, `30Y periodic zSpread(${iterations}) SQL must be < 25 KB, got ${sqlPer.length} B`);
+    assert.ok(nodesPer < 2_000, `30Y periodic zSpread(${iterations}) IR nodes must be < 2,000, got ${nodesPer}`);
+    assert.equal((sqlPer.match(/\bpow\(/g) ?? []).length, iterations + 1, "periodic zSpread must evaluate pow() once per iteration + final residual");
+    assert.equal(planHash(loadPlan(canonicalize(irPer), { mode: "safe" })), planHash(irPer));
+    assert.equal(qPer.checkCausal().ok, true);
+    const rowsPer = db.run(qPer);
+    assert.equal(boolVal(rowsPer[0]!["z_spread_converged"]), true);
+    closeTo(rowsPer[0]!["z_spread"], zTruePer, 1e-9, `30Y periodic zSpread(${iterations})`);
+    assert.ok(Math.abs(num(rowsPer[0]!["z_spread_residual"])) < 1e-8);
+  }
+
+  // Dynamic column-referenced cashFlows schedule also works cleanly via arr.map + arr.at + arr.sum.
+  db.exec(`CREATE TABLE ${DB}.bond_dyn_cf (id UInt8, px Float64, cpn Float64, zr Float64) ENGINE = Memory`);
+  const dynFlows = [
+    { time: 0.5, cashFlow: "cpn", zeroRate: "zr" },
+    { time: 1.0, cashFlow: "cpn", zeroRate: "zr" },
+    { time: 1.5, cashFlow: "cpn", zeroRate: "zr" },
+    { time: 2.0, cashFlow: 103.0, zeroRate: "zr" },
+  ] as const;
+  const cpnVal = 3.0;
+  const zrVal = 0.035;
+  const zDynTrue = 0.0125;
+  const dynPx =
+    cpnVal * Math.exp(-(zrVal + zDynTrue) * 0.5) +
+    cpnVal * Math.exp(-(zrVal + zDynTrue) * 1.0) +
+    cpnVal * Math.exp(-(zrVal + zDynTrue) * 1.5) +
+    103.0 * Math.exp(-(zrVal + zDynTrue) * 2.0);
+  db.exec(`INSERT INTO ${DB}.bond_dyn_cf VALUES (1, ${dynPx}, ${cpnVal}, ${zrVal})`);
+  const dynTbl = tableRef(DB, "bond_dyn_cf", { id: t.UInt8, px: t.Float64, cpn: t.Float64, zr: t.Float64 });
+  const qDyn = dynTbl.pipe(zSpread({ price: "px", cashFlows: dynFlows, compounding: "continuous", iterations: 8 }));
+  assert.equal(planHash(loadPlan(canonicalize(qDyn.toIR()), { mode: "safe" })), planHash(qDyn.toIR()));
+  const dynRows = db.run(qDyn);
+  assert.equal(boolVal(dynRows[0]!["z_spread_converged"]), true);
+  closeTo(dynRows[0]!["z_spread"], zDynTrue, 1e-9, "dynamic column cashFlows zSpread");
+});
+
+test("L13 [fixture]: §5.6 bondYtm(8 & 16) cuts pow() calls from 42 to 9 and SQL >50%, and withBsGreeks matches bsGreeks to <1e-12 with <=8 transcendentals (#390)", () => {
+  db.exec(`CREATE TABLE ${DB}.bonds_opt (id UInt8, px Float64, c Float64, T Float64) ENGINE = Memory`);
+  const yTrue = 0.0625;
+  const cRate = 0.05;
+  const mat = 10;
+  const n = 20;
+  const rPer = yTrue / 2;
+  const pxVal = (cRate * 100 / 2) * ((1 - Math.pow(1 + rPer, -n)) / rPer) + 100 * Math.pow(1 + rPer, -n);
+  db.exec(`INSERT INTO ${DB}.bonds_opt VALUES (1, ${pxVal}, ${cRate}, ${mat}), (2, 100.0, 0.05, 10.0)`);
+  const bondsOpt = tableRef(DB, "bonds_opt", { id: t.UInt8, px: t.Float64, c: t.Float64, T: t.Float64 });
+
+  // bondYtm(8): 9 pow() calls (down from 42, -79%) and < 26 KB SQL (down from 52.6 KB, >50% reduction)
+  const qYtm8 = bondsOpt.pipe(bondYtm({ price: "px", couponRate: "c", maturity: "T", iterations: 8 })).sortBy("id");
+  const sql8 = qYtm8.sql().sql;
+  assert.equal((sql8.match(/\bpow\(/g) ?? []).length, 9, "bondYtm(8) must emit exactly 9 pow() calls (1 per iter + final residual)");
+  assert.ok(sql8.length < 26_500, `bondYtm(8) SQL must be < 26.5 KB (>50% reduction from 52.6 KB), got ${sql8.length} B`);
+  const rows8 = db.run(qYtm8);
+  closeTo(rows8[0]!["ytm"], yTrue, 1e-9, "bondYtm(8) discount bond");
+  closeTo(rows8[1]!["ytm"], 0.05, 1e-9, "bondYtm(8) par bond");
+
+  // bondYtm(16): 17 pow() calls (down from 82)
+  const qYtm16 = bondsOpt.pipe(bondYtm({ price: "px", couponRate: "c", maturity: "T", iterations: 16 })).sortBy("id");
+  const sql16 = qYtm16.sql().sql;
+  assert.equal((sql16.match(/\bpow\(/g) ?? []).length, 17, "bondYtm(16) must emit exactly 17 pow() calls");
+  const rows16 = db.run(qYtm16);
+  closeTo(rows16[0]!["ytm"], yTrue, 1e-9, "bondYtm(16) discount bond");
+
+  // withBsGreeks matches bsGreeks to < 1e-12 on all 10 Greeks while cutting transcendentals from >80 down to 7.
+  const countTrans = (sql: string): number => (sql.match(/\b(exp|erfc|erf|log|sqrt)\(/g) ?? []).length;
+  const inlineCall = options.assign((r) => ({
+    ...bsGreeks({ spot: r.spot, strike: r.strike, rate: r.rate, dividend: r.dividend, vol: r.vol, time: r.time, kind: r.kind }),
+  })).sortBy("id");
+  const stagedCall = options
+    .pipe(withBsGreeks({ spot: "spot", strike: "strike", rate: "rate", dividend: "dividend", vol: "vol", time: "time", kind: "kind" }))
+    .sortBy("id");
+  const stagedPrefixed = options
+    .pipe(withBsGreeks({ spot: "spot", strike: "strike", rate: "rate", dividend: "dividend", vol: "vol", time: "time", kind: "kind", prefix: "bs_" }))
+    .sortBy("id");
+
+  const inlineTrans = countTrans(inlineCall.sql().sql);
+  const stagedTrans = countTrans(stagedCall.sql().sql);
+  assert.ok(inlineTrans > 80, `inline bsGreeks baseline has >80 transcendentals, got ${inlineTrans}`);
+  assert.ok(stagedTrans <= 8, `withBsGreeks must emit <= 8 transcendentals per row, got ${stagedTrans}`);
+  assert.equal(planHash(loadPlan(canonicalize(stagedCall.toIR()), { mode: "safe" })), planHash(stagedCall.toIR()));
+  assert.equal(stagedCall.checkCausal().ok, true);
+  assert.equal(qf.withBsGreeks, withBsGreeks);
+
+  const inlineRows = db.run(inlineCall);
+  const stagedRows = db.run(stagedCall);
+  const prefixedRows = db.run(stagedPrefixed);
+  const greekKeys = ["price", "delta", "gamma", "vega", "theta", "rho", "vanna", "volga", "charm", "speed"] as const;
+  assert.equal(inlineRows.length, stagedRows.length);
+  for (let i = 0; i < inlineRows.length; i++) {
+    for (const k of greekKeys) {
+      closeTo(stagedRows[i]![k], num(inlineRows[i]![k]), 1e-12, `withBsGreeks row ${i} ${k}`);
+      closeTo(prefixedRows[i]![`bs_${k}`], num(inlineRows[i]![k]), 1e-12, `withBsGreeks(prefix) row ${i} bs_${k}`);
+    }
+  }
+});
+
+test("§5.6 [fixture]: nullOnNonConverged emits NULL instead of clamped boundary values when solvers fail to converge (#390)", () => {
+  // Unsolvable prices:
+  //   row 1 = valid solvable bond (px = 100, c = 0.05, T = 10 -> ytm = 0.05, z_spread = 0.02)
+  //   row 2 = unsolvable bond (px = 5000 >> 150 max par+coupons -> hits lower clamp -0.99, converged = false)
+  //   row 3 = invalid domain bond (T = -1 -> residual = NULL, converged = false)
+  db.exec(`CREATE TABLE ${DB}.nonconv_bonds (id UInt8, px Float64, c Float64, T Float64, z0 Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.nonconv_bonds VALUES
+    (1, 100.0,  0.05, 10.0, 0.03),
+    (2, 5000.0, 0.05, 10.0, 0.03),
+    (3, 100.0,  0.05, -1.0, 0.03)`);
+  const ncBonds = tableRef(DB, "nonconv_bonds", { id: t.UInt8, px: t.Float64, c: t.Float64, T: t.Float64, z0: t.Float64 });
+
+  // 1. bondYtm default (nullOnNonConverged: true) vs explicit nullOnNonConverged: false
+  const ytmNullRows = db.run(ncBonds.pipe(bondYtm({ price: "px", couponRate: "c", maturity: "T", iterations: 6 })).sortBy("id"));
+  assert.equal(boolVal(ytmNullRows[0]!["ytm_converged"]), true);
+  closeTo(ytmNullRows[0]!["ytm"], 0.05, 1e-9, "bondYtm solvable row");
+  assert.equal(boolVal(ytmNullRows[1]!["ytm_converged"]), false);
+  assert.equal(ytmNullRows[1]!["ytm"], null, "bondYtm default nullOnNonConverged=true must return NULL on unsolvable price");
+  assert.ok(Math.abs(num(ytmNullRows[1]!["ytm_residual"])) > 1, "residual is preserved even when ytm is NULL");
+  assert.equal(boolVal(ytmNullRows[2]!["ytm_converged"]), false);
+  assert.equal(ytmNullRows[2]!["ytm"], null, "bondYtm invalid domain must return NULL");
+  assert.equal(ytmNullRows[2]!["ytm_residual"], null);
+
+  const ytmClampRows = db.run(
+    ncBonds.pipe(bondYtm({ price: "px", couponRate: "c", maturity: "T", iterations: 6, nullOnNonConverged: false })).sortBy("id"),
+  );
+  assert.equal(boolVal(ytmClampRows[1]!["ytm_converged"]), false);
+  assert.ok(ytmClampRows[1]!["ytm"] !== null && Number.isFinite(Number(ytmClampRows[1]!["ytm"])), "nullOnNonConverged=false returns clamped value");
+
+  // Portfolio mean over default bondYtm is NOT poisoned by row 2's clamped boundary!
+  const avgYtmRows = db.run(
+    ncBonds
+      .pipe(bondYtm({ price: "px", couponRate: "c", maturity: "T", iterations: 6 }))
+      .agg((r) => ({ mean_ytm: (r["ytm"] as unknown as { mean(): unknown }).mean() as never })),
+  );
+  closeTo(avgYtmRows[0]!["mean_ytm"], 0.05, 1e-9, "portfolio mean(ytm) ignores non-converged NULL rows");
+
+  // 2. zSpread (fixed-coupon and cashFlows continuous & periodic): default nullOnNonConverged: true vs false
+  const zBondRows = db.run(
+    ncBonds.pipe(zSpread({ price: "px", couponRate: "c", maturity: "T", zeroRate: "z0", iterations: 6 })).sortBy("id"),
+  );
+  assert.equal(boolVal(zBondRows[0]!["z_spread_converged"]), true);
+  closeTo(zBondRows[0]!["z_spread"], 0.02, 1e-9, "zSpread(bond) solvable row");
+  assert.equal(boolVal(zBondRows[1]!["z_spread_converged"]), false);
+  assert.equal(zBondRows[1]!["z_spread"], null, "zSpread(bond) default nullOnNonConverged=true returns NULL on unsolvable price");
+
+  const smallFlows = [
+    { time: 1, cashFlow: 5, zeroRate: 0.03 },
+    { time: 2, cashFlow: 105, zeroRate: 0.03 },
+  ] as const;
+  for (const compounding of ["continuous", "periodic"] as const) {
+    const zCfNull = db.run(
+      ncBonds.pipe(zSpread({ price: "px", cashFlows: smallFlows, compounding, iterations: 6 })).sortBy("id"),
+    );
+    assert.equal(boolVal(zCfNull[1]!["z_spread_converged"]), false);
+    assert.equal(zCfNull[1]!["z_spread"], null, `zSpread(cashFlows, ${compounding}) default nullOnNonConverged=true returns NULL`);
+    assert.ok(Math.abs(num(zCfNull[1]!["z_spread_residual"])) > 1);
+
+    const zCfClamp = db.run(
+      ncBonds.pipe(zSpread({ price: "px", cashFlows: smallFlows, compounding, iterations: 6, nullOnNonConverged: false })).sortBy("id"),
+    );
+    assert.equal(boolVal(zCfClamp[1]!["z_spread_converged"]), false);
+    closeTo(zCfClamp[1]!["z_spread"], -0.5, 1e-9, `zSpread(cashFlows, ${compounding}, nullOnNonConverged=false) returns clamped lower bound`);
+  }
+
+  // 3. impliedVol: default nullOnNonConverged: true vs false
+  db.exec(`CREATE TABLE ${DB}.nonconv_opts (id UInt8, px Float64, S Float64, K Float64, r Float64, T Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.nonconv_opts VALUES (1, 10.450583572185565, 100, 100, 0.05, 1.0), (2, 150.0, 100, 100, 0.05, 1.0)`);
+  const ncOpts = tableRef(DB, "nonconv_opts", { id: t.UInt8, px: t.Float64, S: t.Float64, K: t.Float64, r: t.Float64, T: t.Float64 });
+  const ivNullRows = db.run(ncOpts.pipe(impliedVol({ price: "px", spot: "S", strike: "K", rate: "r", time: "T", iterations: 6 })).sortBy("id"));
+  assert.equal(boolVal(ivNullRows[0]!["iv_converged"]), true);
+  closeTo(ivNullRows[0]!["iv"], 0.2, 1e-6, "impliedVol solvable row");
+  assert.equal(boolVal(ivNullRows[1]!["iv_converged"]), false);
+  assert.equal(ivNullRows[1]!["iv"], null, "impliedVol default nullOnNonConverged=true returns NULL on above-spot price");
+  assert.ok(Math.abs(num(ivNullRows[1]!["iv_residual"])) > 1);
+
+  const ivClampRows = db.run(
+    ncOpts.pipe(impliedVol({ price: "px", spot: "S", strike: "K", rate: "r", time: "T", iterations: 6, nullOnNonConverged: false })).sortBy("id"),
+  );
+  assert.equal(boolVal(ivClampRows[1]!["iv_converged"]), false);
+  assert.ok(ivClampRows[1]!["iv"] !== null && Number.isFinite(Number(ivClampRows[1]!["iv"])));
+
+  // 4. solveRoot: defaults nullOnNonConverged to false (backward compat), returns NULL when nullOnNonConverged: true
+  const srDefault = db.run(
+    scalars.pipe(solveRoot({ as: "r", f: (_r, x) => x.mul(x).add(10), initial: 1, min: -5, max: 5, iterations: 4 })).sortBy("id"),
+  );
+  assert.equal(boolVal(srDefault[0]!["r_converged"]), false);
+  assert.ok(srDefault[0]!["r"] !== null && Number.isFinite(Number(srDefault[0]!["r"])), "solveRoot default nullOnNonConverged=false returns clamped value");
+
+  const srNull = db.run(
+    scalars.pipe(solveRoot({ as: "r", f: (_r, x) => x.mul(x).add(10), initial: 1, min: -5, max: 5, iterations: 4, nullOnNonConverged: true })).sortBy("id"),
+  );
+  assert.equal(boolVal(srNull[0]!["r_converged"]), false);
+  assert.equal(srNull[0]!["r"], null, "solveRoot({ nullOnNonConverged: true }) returns NULL on non-converged rows");
+  assert.ok(Math.abs(num(srNull[0]!["r_residual"])) >= 10);
+});

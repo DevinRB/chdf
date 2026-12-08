@@ -182,6 +182,7 @@ compiles  ArrayAccessors.arr.at
 compiles  ArrayAccessors.arr.contains
 compiles  ArrayAccessors.arr.map
 compiles  ArrayAccessors.arr.filter
+compiles  ArrayAccessors.arr.sum
 compiles  DynamicAccessors.is
 compiles  DynamicAccessors.inRange
 compiles  DynamicAccessors.at

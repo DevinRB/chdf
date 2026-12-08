@@ -709,11 +709,11 @@ function ordered(text: string, rt: RType): bigint | number | null {
 /** A constraint's literal as the canonical text of a value of the column's type, or null where it is not one. */
 function canonicalLiteral(literal: Literal, rt: RType): string | null {
   try {
-    if (literal.type === "string") return /^(string|date|uuid|ip)$/.test(rt.kind) ? canonical(literal.value, rt) : null;
-    if (rt.kind === "int") return /^-?\d+$/.test(literal.text) ? canonical(BigInt(literal.text), rt) : null;
+    if (literal.type === "string") return /^(string|date|uuid|ip)$/.test(rt.kind) ? (canonical(literal.value, rt) as string) : null;
+    if (rt.kind === "int") return /^-?\d+$/.test(literal.text) ? (canonical(BigInt(literal.text), rt) as string) : null;
     // The server writes 1000000. for a float: the same number, and no spelling of a decimal.
-    if (rt.kind === "decimal") return canonical(literal.text.replace(/\.$/, ""), rt);
-    return rt.kind === "float" ? canonical(Number(literal.text), rt) : null;
+    if (rt.kind === "decimal") return canonical(literal.text.replace(/\.$/, ""), rt) as string;
+    return rt.kind === "float" ? (canonical(Number(literal.text), rt) as string) : null;
   } catch {
     return null;
   }
@@ -724,7 +724,7 @@ function beside(text: string, rt: RType, step: 1 | -1): string | null {
   if (rt.kind !== "int" && rt.kind !== "date") return null;
   try {
     const next = BigInt(text) + BigInt(step);
-    return canonical(rt.kind === "int" ? next : new Date(Number(next) * 86_400_000).toISOString().slice(0, 10), rt);
+    return canonical(rt.kind === "int" ? next : new Date(Number(next) * 86_400_000).toISOString().slice(0, 10), rt) as string;
   } catch {
     return null;
   }
