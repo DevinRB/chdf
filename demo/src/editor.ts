@@ -474,7 +474,7 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
     rawDisplay.includes("=>") ||
     rawDisplay.startsWith("(method)") ||
     rawDisplay.startsWith("function ") ||
-    /\b(ts|exact|law|build|fn|aggFn|t|param)\b/.test(symbolName);
+    /\b(ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel)\b/.test(symbolName);
   if (!looksCallable) return null;
 
   const hits = lookupDoc(symbolName);
@@ -489,9 +489,9 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
     return hits.find((h) => h.category === "operator") ?? hits[0]!;
   }
   if (/\b(?:StringAccessors|DateAccessors|ArrayAccessors|MapAccessors)\b/.test(rawDisplay) || symbolName.includes(".")) {
-    return hits.find((h) => h.category === "builtin" || h.category === "helper") ?? hits[0]!;
+    return hits.find((h) => h.category === "builtin" || h.category === "helper" || h.category === "pack") ?? hits[0]!;
   }
-  return hits.find((h) => h.category === "constructor" || h.category === "helper") ?? hits[0]!;
+  return hits.find((h) => h.category === "constructor" || h.category === "helper" || h.category === "pack") ?? hits[0]!;
 }
 
 function registerCleanHoverProvider(): void {

@@ -1,8 +1,10 @@
-// Local execution: listed subset of verbs over a fetched Table (§3.2, §5.7; M5 #49, decisions 0097, 0118).
+// Local execution: listed subset of verbs over a fetched Table (§3.2, §5.7; M5 #49, decisions 0097, 0118, 0122, 0129).
 //
-// Runs `filter`, `select`, `drop`, `rename`, `assign`, `distinct`, `sortBy`, `limit`, `head`,
-// `groupBy().agg()` (`count`, `sum`, `min`, `max`, `mean`), and `join`/`leftJoin` in memory over a `Table`,
-// parity-tested against ClickHouse on the fixtures (S2, S3, S4, S5, S6, S9, S13, S14, S19).
+// Runs `filter`, `select`, `drop`, `rename`, `assign`, `distinct`, `sortBy`, `limit`, `head`, `show`,
+// `pipe`, `untyped`, `typed`, `info`, `describe`, `groupBy().agg()` and partition `.over()` windows
+// (`count`, `sum`, `min`, `max`, `mean`, `std`, `var`, `cov`, `corr`, `wavg`), built-ins (`str.*`,
+// `ln`/`exp`/`sqrt`/`erf`/`erfc`/`round`, `dt.*`, `arr.*`), and `join`/`leftJoin` in memory over a `Table`,
+// parity-tested against ClickHouse on the fixtures (S2, S3, S4, S5, S6, S9, S12, S13, S14, S19).
 // Anything outside the listed subset throws `ChdfError("E-UNSUPPORTED-LOCAL", ...)`.
 //
 // Pure & synchronous (L10), immutable & non-thenable (L1, L2), zero runtime dependencies,
@@ -10,14 +12,20 @@
 
 import type {
   AggRecord,
+  CanonicalText,
   ChDtype,
   ColumnStorage,
+  ColumnSummary,
   DateTimePrecision,
   DateValue,
   DecimalValue,
+  Domain,
   DynamicSchema,
+  Field,
+  FrameInfo,
   InstantValue,
   LocalFrame,
+  Profile,
   ResultColumn,
   ResultMeta,
   RowOf,
@@ -40,8 +48,9 @@ import {
   type Node,
   type SortKey,
 } from "./expr.ts";
-import { INSPECT, formatTablePreview } from "./format.ts";
+import { INSPECT, formatProfile, formatTablePreview } from "./format.ts";
 import { within } from "./formula.ts";
+import { said, tabled } from "./info.ts";
 import {
   DateValueImpl,
   DecimalValueImpl,
@@ -52,6 +61,7 @@ import {
   unwrapDtype,
   type ColumnInit,
 } from "./result.ts";
+import type { Col } from "./sql.ts";
 import { atMost, given, strict } from "./takes.ts";
 import { enumOf, t, type RType, type TypeSpecImpl } from "./types.ts";
 
@@ -59,7 +69,7 @@ export type { LocalFrame };
 
 function assertAgg(value: unknown, what: string): Ex {
   if (!(value instanceof Ex) || value.grain !== "agg") {
-    fail("E-TYPE", `${what} must be an aggregate expression (count, sum, min, max, or mean).`);
+    fail("E-TYPE", `${what} must be an aggregate expression (count, sum, min, max, mean, std, var, cov, corr, or wavg).`);
   }
   return value;
 }
@@ -73,7 +83,18 @@ function localColName(name: unknown, what: string): string {
 
 // ---- Supported subset guards (§5.7) ----------------------------------------
 
-const ALLOWED_KERNELS = /* @__PURE__ */ new Set(["count", "sum", "min", "max", "mean"]);
+const ALLOWED_KERNELS = /* @__PURE__ */ new Set([
+  "count",
+  "sum",
+  "min",
+  "max",
+  "mean",
+  "std",
+  "var",
+  "cov",
+  "corr",
+  "wavg",
+]);
 const ALLOWED_BUILTINS = /* @__PURE__ */ new Set([
   "str.len",
   "str.lower",
@@ -88,52 +109,76 @@ const ALLOWED_BUILTINS = /* @__PURE__ */ new Set([
   "sqrt",
   "erf",
   "erfc",
+  "round",
+  "dt.year",
+  "dt.month",
+  "dt.day",
+  "dt.hour",
+  "dt.minute",
+  "dt.second",
+  "dt.diff",
+  "arr.len",
+  "arr.at",
+  "arr.contains",
+  "arr.map",
+  "arr.filter",
+  "arr.sum",
 ]);
 
 const unsupported = (detail: string): never =>
   fail(
     "E-UNSUPPORTED-LOCAL",
-    `${detail} Local execution covers filter, select, drop, rename, assign, distinct, sortBy, limit, head, show, groupBy().agg() (count, sum, min, max, mean), and join/leftJoin.`,
+    `${detail} Local execution covers filter, select, drop, rename, assign, distinct, sortBy, limit, head, show, pipe, untyped, typed, info, describe, groupBy().agg() and partition over() (count, sum, min, max, mean, std, var, cov, corr, wavg), and join/leftJoin.`,
     { suggestion: "Run this operation on the server instead of toLocal()." },
   );
 
-function validateNode(node: Node, allowAgg: boolean): void {
+function validateNode(node: Node, allowAgg: boolean, allowWindow = false): void {
   switch (node.kind) {
     case "col":
     case "lit":
+    case "var":
       return;
     case "unary":
-      validateNode(node.arg, allowAgg);
+      validateNode(node.arg, allowAgg, allowWindow);
       return;
     case "bin":
-      validateNode(node.lhs, allowAgg);
-      validateNode(node.rhs, allowAgg);
+      validateNode(node.lhs, allowAgg, allowWindow);
+      validateNode(node.rhs, allowAgg, allowWindow);
       return;
     case "in":
-      validateNode(node.arg, allowAgg);
-      for (const v of node.values) validateNode(v, allowAgg);
+      validateNode(node.arg, allowAgg, allowWindow);
+      for (const v of node.values) validateNode(v, allowAgg, allowWindow);
       return;
     case "case":
       for (const [w, th] of node.branches) {
-        validateNode(w, allowAgg);
-        validateNode(th, allowAgg);
+        validateNode(w, allowAgg, allowWindow);
+        validateNode(th, allowAgg, allowWindow);
       }
-      if (node.otherwise) validateNode(node.otherwise, allowAgg);
+      if (node.otherwise) validateNode(node.otherwise, allowAgg, allowWindow);
       return;
     case "cast":
     case "as":
-      validateNode(node.arg, allowAgg);
+      validateNode(node.arg, allowAgg, allowWindow);
+      return;
+    case "lambda":
+      validateNode(node.body, allowAgg, allowWindow);
       return;
     case "builtin":
       if (!ALLOWED_BUILTINS.has(node.name)) unsupported(`Built-in ${JSON.stringify(node.name)} is not supported in toLocal().`);
-      for (const arg of node.args) validateNode(arg, allowAgg);
+      for (const arg of node.args) validateNode(arg, allowAgg, allowWindow);
+      return;
+    case "window":
+      if (!allowWindow) unsupported("Window expressions are only supported inside assign() in toLocal().");
+      if (node.scope.kind !== "over") unsupported(`Window scope ${JSON.stringify(node.scope.kind)} is not supported in toLocal() (only partition over()).`);
+      for (const b of node.scope.by) validateNode(b, false, false);
+      validateNode(node.body, true, false);
       return;
     case "agg":
-      if (!allowAgg) unsupported(`Aggregate ${JSON.stringify(node.kernel)} is only supported inside groupBy().agg().`);
+      if (!allowAgg) unsupported(`Aggregate ${JSON.stringify(node.kernel)} is only supported inside groupBy().agg() or partition over().`);
       if (!ALLOWED_KERNELS.has(node.kernel)) unsupported(`Reduction ${JSON.stringify(node.kernel)} is not supported in toLocal().`);
       if (node.distinct) unsupported(`distinct() on ${JSON.stringify(node.kernel)} is not supported in toLocal().`);
-      for (const arg of node.args) validateNode(arg, false);
-      if (node.where) validateNode(node.where, false);
+      for (const arg of node.args) validateNode(arg, false, false);
+      if (node.where) validateNode(node.where, false, false);
       return;
     default:
       unsupported(`Expression node ${JSON.stringify(node.kind)} is not supported in toLocal().`);
@@ -666,20 +711,24 @@ function buildTable<S extends Schema>(data: LocalData, sourceMeta: ResultMeta): 
 
 const FLOAT64_DTYPE: ChDtype = { kind: "float", bits: 64 };
 const BOOL_DTYPE: ChDtype = { kind: "bool" };
+const UINT8_DTYPE: ChDtype = { kind: "int", bits: 8, signed: false };
+const UINT16_DTYPE: ChDtype = { kind: "int", bits: 16, signed: false };
 const UINT64_DTYPE: ChDtype = { kind: "int", bits: 64, signed: false };
 const STRING_DTYPE: ChDtype = { kind: "string" };
 
-function inferNodeBase(node: Node, cols: readonly LocalCol[]): ChDtype {
+function inferNodeBase(node: Node, cols: readonly LocalCol[], varTypes?: ReadonlyMap<string, ChDtype>): ChDtype {
   switch (node.kind) {
     case "col": {
       const c = cols.find((x) => x.info.name === node.name);
       return c ? c.base : { kind: "opaque", text: "Any" };
     }
+    case "var":
+      return varTypes?.get(node.name) ?? FLOAT64_DTYPE;
     case "lit":
       return unwrapDtype(parseDtype(node.type));
     case "unary": {
       if (node.op === "NOT" || node.op === "IS_NULL" || node.op === "IS_NAN") return BOOL_DTYPE;
-      const a = inferNodeBase(node.arg, cols);
+      const a = inferNodeBase(node.arg, cols, varTypes);
       if (node.op === "NEG" && a.kind === "int" && !a.signed) {
         return { kind: "int", bits: a.bits < 64 ? ((a.bits * 2) as 16 | 32 | 64) : a.bits, signed: true };
       }
@@ -688,8 +737,8 @@ function inferNodeBase(node: Node, cols: readonly LocalCol[]): ChDtype {
     case "bin": {
       if (["EQ", "NEQ", "LT", "LTE", "GT", "GTE", "AND", "OR"].includes(node.op)) return BOOL_DTYPE;
       if (node.op === "DIV" || node.op === "POW") return FLOAT64_DTYPE;
-      const l = inferNodeBase(node.lhs, cols);
-      const r = inferNodeBase(node.rhs, cols);
+      const l = inferNodeBase(node.lhs, cols, varTypes);
+      const r = inferNodeBase(node.rhs, cols, varTypes);
       if (l.kind === "float" || r.kind === "float") return FLOAT64_DTYPE;
       if (l.kind === "decimal") return l;
       if (r.kind === "decimal") return r;
@@ -707,16 +756,73 @@ function inferNodeBase(node: Node, cols: readonly LocalCol[]): ChDtype {
     case "as":
       return unwrapDtype(parseDtype(node.type));
     case "case":
-      return node.branches.length ? inferNodeBase(node.branches[0]![1], cols) : node.otherwise ? inferNodeBase(node.otherwise, cols) : FLOAT64_DTYPE;
-    case "builtin":
-      if (node.name === "str.len") return UINT64_DTYPE;
-      if (node.name === "str.contains" || node.name === "str.startsWith" || node.name === "str.endsWith") return BOOL_DTYPE;
-      if (node.name === "ln" || node.name === "exp" || node.name === "sqrt" || node.name === "erf" || node.name === "erfc") return FLOAT64_DTYPE;
-      return STRING_DTYPE;
-    case "agg":
-      return inferAggResultCol("__agg__", node, cols).dtype.kind === "nullable"
-        ? unwrapDtype(inferAggResultCol("__agg__", node, cols).dtype)
-        : inferAggResultCol("__agg__", node, cols).dtype;
+      return node.branches.length
+        ? inferNodeBase(node.branches[0]![1], cols, varTypes)
+        : node.otherwise
+          ? inferNodeBase(node.otherwise, cols, varTypes)
+          : FLOAT64_DTYPE;
+    case "builtin": {
+      switch (node.name) {
+        case "str.len":
+        case "arr.len":
+          return UINT64_DTYPE;
+        case "str.contains":
+        case "str.startsWith":
+        case "str.endsWith":
+        case "arr.contains":
+          return BOOL_DTYPE;
+        case "ln":
+        case "exp":
+        case "sqrt":
+        case "erf":
+        case "erfc":
+        case "dt.diff":
+          return FLOAT64_DTYPE;
+        case "round":
+          return inferNodeBase(node.args[0]!, cols, varTypes);
+        case "dt.year":
+          return UINT16_DTYPE;
+        case "dt.month":
+        case "dt.day":
+        case "dt.hour":
+        case "dt.minute":
+        case "dt.second":
+          return UINT8_DTYPE;
+        case "arr.at": {
+          const recvBase = inferNodeBase(node.args[0]!, cols, varTypes);
+          return recvBase.kind === "array" ? unwrapDtype(recvBase.item) : FLOAT64_DTYPE;
+        }
+        case "arr.filter":
+          return inferNodeBase(node.args[0]!, cols, varTypes);
+        case "arr.map": {
+          const recvBase = inferNodeBase(node.args[0]!, cols, varTypes);
+          const itemBase = recvBase.kind === "array" ? unwrapDtype(recvBase.item) : FLOAT64_DTYPE;
+          const lam = node.args[1];
+          if (lam && lam.kind === "lambda") {
+            const nextVars = new Map(varTypes);
+            if (lam.params[0]) nextVars.set(lam.params[0], itemBase);
+            return { kind: "array", item: inferNodeBase(lam.body, cols, nextVars) };
+          }
+          return recvBase;
+        }
+        case "arr.sum": {
+          const recvBase = inferNodeBase(node.args[0]!, cols, varTypes);
+          const el = recvBase.kind === "array" ? unwrapDtype(recvBase.item) : FLOAT64_DTYPE;
+          if (el.kind === "bool") return UINT64_DTYPE;
+          if (el.kind === "int") return { kind: "int", bits: (el.bits < 64 ? 64 : el.bits) as 64 | 128 | 256, signed: el.signed };
+          if (el.kind === "decimal") return { kind: "decimal", precision: el.precision > 38 ? 76 : 38, scale: el.scale };
+          return FLOAT64_DTYPE;
+        }
+        default:
+          return STRING_DTYPE;
+      }
+    }
+    case "window":
+      return inferNodeBase(node.body, cols, varTypes);
+    case "agg": {
+      const col = inferAggResultCol("__agg__", node, cols);
+      return col.dtype.kind === "nullable" ? unwrapDtype(col.dtype) : col.dtype;
+    }
     default:
       return FLOAT64_DTYPE;
   }
@@ -769,6 +875,25 @@ function inferAggResultCol(name: string, node: Extract<Node, { kind: "agg" }>, c
       }
       return unsupported(`mean() on ${argBase.kind} is not supported in toLocal().`);
     }
+    case "std":
+    case "var":
+    case "cov":
+    case "corr":
+      return makeNullableCol(name, FLOAT64_DTYPE, "Float64");
+    case "wavg": {
+      const argBase = inferNodeBase(node.args[0]!, cols);
+      const wtBase = inferNodeBase(node.args[1]!, cols);
+      if (argBase.kind === "decimal") {
+        if (wtBase.kind === "float") return unsupported(`wavg() of Decimal by Float is not supported (S13).`);
+        const p = argBase.precision > 38 || (wtBase.kind === "decimal" && wtBase.precision > 38) ? 76 : 38;
+        const d: ChDtype = { kind: "decimal", precision: p, scale: argBase.scale };
+        return makeNullableCol(name, d, `Decimal(${p}, ${argBase.scale})`);
+      }
+      if (argBase.kind === "int" || argBase.kind === "float" || argBase.kind === "bool") {
+        return makeNullableCol(name, FLOAT64_DTYPE, "Float64");
+      }
+      return unsupported(`wavg() on ${argBase.kind} is not supported in toLocal().`);
+    }
     default:
       return unsupported(`Reduction ${JSON.stringify(node.kernel)} is not supported in toLocal().`);
   }
@@ -787,6 +912,7 @@ function dtypeToText(d: ChDtype): string {
     case "uuid": return "UUID";
     case "ipv4": return "IPv4";
     case "ipv6": return "IPv6";
+    case "array": return `Array(${dtypeToText(d.item)})`;
     case "nullable": return `Nullable(${dtypeToText(d.inner)})`;
     case "lowCardinality": return `LowCardinality(${dtypeToText(d.inner)})`;
     case "simpleAggregateFunction": return `SimpleAggregateFunction(${d.fn}, ${dtypeToText(d.inner)})`;
@@ -861,17 +987,124 @@ function calerf(x: number, mode: 0 | 1): number {
   return x < 0 ? 2 - res : res;
 }
 
-function evalRowExpr(node: Node, rowIdx: number, data: LocalData, colIndex: ReadonlyMap<string, number>): TypedVal {
+function floorDivBig(a: bigint, b: bigint): bigint {
+  const q = a / b;
+  return a % b < 0n ? q - 1n : q;
+}
+
+function ymdFromDays(z: number): { readonly y: number; readonly m: number; readonly d: number } {
+  const s = z + 719468;
+  const era = Math.floor(s / 146097);
+  const doe = s - era * 146097;
+  const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+  const y0 = yoe + era * 400;
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const d = doy - Math.floor((153 * mp + 2) / 5) + 1;
+  const m = mp < 10 ? mp + 3 : mp - 9;
+  return { y: m <= 2 ? y0 + 1 : y0, m, d };
+}
+
+const tzFormatters = /* @__PURE__ */ new Map<string, Intl.DateTimeFormat>();
+function localWallParts(secs: bigint, tz: string): { readonly y: number; readonly m: number; readonly d: number; readonly h: number; readonly mi: number; readonly s: number } {
+  if (tz === "UTC") {
+    const days = floorDivBig(secs, 86400n);
+    const tod = Number(secs - days * 86400n);
+    const { y, m, d } = ymdFromDays(Number(days));
+    return { y, m, d, h: Math.floor(tod / 3600), mi: Math.floor((tod % 3600) / 60), s: tod % 60 };
+  }
+  let f = tzFormatters.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    tzFormatters.set(tz, f);
+  }
+  const parts = f.formatToParts(new Date(Number(secs) * 1000));
+  let y = 0, m = 0, d = 0, h = 0, mi = 0, s = 0;
+  for (const p of parts) {
+    if (p.type === "year") y = Number(p.value);
+    else if (p.type === "month") m = Number(p.value);
+    else if (p.type === "day") d = Number(p.value);
+    else if (p.type === "hour") h = Number(p.value) % 24;
+    else if (p.type === "minute") mi = Number(p.value);
+    else if (p.type === "second") s = Number(p.value);
+  }
+  return { y, m, d, h, mi, s };
+}
+
+const TIME_DIFF_UNIT_NS: Readonly<Record<string, number>> = {
+  ns: 1,
+  us: 1e3,
+  ms: 1e6,
+  s: 1e9,
+  m: 6e10,
+  h: 3.6e12,
+  d: 8.64e13,
+  w: 6.048e14,
+};
+
+function roundHalfEvenBig(v: bigint, step: bigint): bigint {
+  const neg = v < 0n;
+  const a = neg ? -v : v;
+  const q = a / step;
+  const r = a % step;
+  const twoR = r * 2n;
+  const up = twoR > step || (twoR === step && (q & 1n) === 1n);
+  const out = (up ? q + 1n : q) * step;
+  return neg ? -out : out;
+}
+
+function roundHalfEvenNum(v: number, d: number, bits: number): number {
+  if (!Number.isFinite(v)) return v;
+  const scale = 10 ** Math.abs(d);
+  const scaled = d >= 0 ? v * scale : v / scale;
+  if (!Number.isFinite(scaled)) return v;
+  const fl = Math.floor(scaled);
+  const diff = scaled - fl;
+  let rounded = diff > 0.5 ? fl + 1 : diff < 0.5 ? fl : fl % 2 === 0 ? fl : fl + 1;
+  if (rounded === 0 && v < 0) rounded = -0;
+  const res = d >= 0 ? rounded / scale : rounded * scale;
+  return bits === 32 ? Math.fround(res) : res;
+}
+
+type WindowCache = ReadonlyMap<Node, readonly TypedVal[]>;
+
+function evalRowExpr(
+  node: Node,
+  rowIdx: number,
+  data: LocalData,
+  colIndex: ReadonlyMap<string, number>,
+  env?: ReadonlyMap<string, TypedVal>,
+  winCache?: WindowCache,
+): TypedVal {
   switch (node.kind) {
     case "col": {
       const idx = colIndex.get(node.name);
       if (idx === undefined) fail("E-NAME", `There is no column ${JSON.stringify(node.name)}.`);
       return { v: data.colData[idx]![rowIdx]!, base: data.cols[idx]!.base };
     }
+    case "var": {
+      const bound = env?.get(node.name);
+      if (!bound) fail("E-NAME", `Unbound lambda variable ${JSON.stringify(node.name)}.`);
+      return bound;
+    }
+    case "window": {
+      const cached = winCache?.get(node);
+      if (!cached) return unsupported("Window expression evaluated outside assign() in toLocal().");
+      return cached[rowIdx]!;
+    }
     case "lit":
       return fromLiteral(node.type, node.value);
     case "unary": {
-      const a = evalRowExpr(node.arg, rowIdx, data, colIndex);
+      const a = evalRowExpr(node.arg, rowIdx, data, colIndex, env, winCache);
       switch (node.op) {
         case "IS_NULL": return { v: a.v === null, base: BOOL_DTYPE };
         case "IS_NAN": return { v: a.v === null ? null : typeof a.v === "number" && Number.isNaN(a.v), base: BOOL_DTYPE };
@@ -898,8 +1131,8 @@ function evalRowExpr(node: Node, rowIdx: number, data: LocalData, colIndex: Read
       }
     }
     case "bin": {
-      const l = evalRowExpr(node.lhs, rowIdx, data, colIndex);
-      const r = evalRowExpr(node.rhs, rowIdx, data, colIndex);
+      const l = evalRowExpr(node.lhs, rowIdx, data, colIndex, env, winCache);
+      const r = evalRowExpr(node.rhs, rowIdx, data, colIndex, env, winCache);
       if (node.op === "AND") {
         if (l.v === false || r.v === false) return { v: false, base: BOOL_DTYPE };
         if (l.v === null || r.v === null) return { v: null, base: BOOL_DTYPE };
@@ -951,12 +1184,12 @@ function evalRowExpr(node: Node, rowIdx: number, data: LocalData, colIndex: Read
     }
     case "in": {
       // S27: isIn is the OR of eq over the list (3-valued logic).
-      const target = evalRowExpr(node.arg, rowIdx, data, colIndex);
+      const target = evalRowExpr(node.arg, rowIdx, data, colIndex, env, winCache);
       if (node.values.length === 0) return { v: false, base: BOOL_DTYPE };
       if (target.v === null) return { v: null, base: BOOL_DTYPE };
       let sawNull = false;
       for (const itemNode of node.values) {
-        const item = evalRowExpr(itemNode, rowIdx, data, colIndex);
+        const item = evalRowExpr(itemNode, rowIdx, data, colIndex, env, winCache);
         if (item.v === null) {
           sawNull = true;
           continue;
@@ -971,15 +1204,15 @@ function evalRowExpr(node: Node, rowIdx: number, data: LocalData, colIndex: Read
     }
     case "case": {
       for (const [w, th] of node.branches) {
-        const cond = evalRowExpr(w, rowIdx, data, colIndex);
-        if (cond.v === true) return evalRowExpr(th, rowIdx, data, colIndex);
+        const cond = evalRowExpr(w, rowIdx, data, colIndex, env, winCache);
+        if (cond.v === true) return evalRowExpr(th, rowIdx, data, colIndex, env, winCache);
       }
-      if (node.otherwise) return evalRowExpr(node.otherwise, rowIdx, data, colIndex);
+      if (node.otherwise) return evalRowExpr(node.otherwise, rowIdx, data, colIndex, env, winCache);
       return { v: null, base: inferNodeBase(node, data.cols) };
     }
     case "cast":
     case "as": {
-      const inner = evalRowExpr(node.arg, rowIdx, data, colIndex);
+      const inner = evalRowExpr(node.arg, rowIdx, data, colIndex, env, winCache);
       const target = unwrapDtype(parseDtype(node.kind === "cast" ? node.to : node.type));
       if (inner.v === null) return { v: null, base: target };
       switch (target.kind) {
@@ -1002,38 +1235,188 @@ function evalRowExpr(node: Node, rowIdx: number, data: LocalData, colIndex: Read
       }
     }
     case "builtin": {
-      const recv = evalRowExpr(node.args[0]!, rowIdx, data, colIndex);
+      const recv = evalRowExpr(node.args[0]!, rowIdx, data, colIndex, env, winCache);
       if (recv.v === null) return { v: null, base: inferNodeBase(node, data.cols) };
       if (node.name === "ln") return { v: Math.log(toFloatValue(recv.v, recv.base)), base: FLOAT64_DTYPE };
       if (node.name === "exp") return { v: Math.exp(toFloatValue(recv.v, recv.base)), base: FLOAT64_DTYPE };
       if (node.name === "sqrt") return { v: Math.sqrt(toFloatValue(recv.v, recv.base)), base: FLOAT64_DTYPE };
       if (node.name === "erf") return { v: calerf(toFloatValue(recv.v, recv.base), 0), base: FLOAT64_DTYPE };
       if (node.name === "erfc") return { v: calerf(toFloatValue(recv.v, recv.base), 1), base: FLOAT64_DTYPE };
+      if (node.name === "round") {
+        const d = node.options.decimals ?? 0;
+        if (recv.base.kind === "float") {
+          return { v: roundHalfEvenNum(recv.v as number, d, recv.base.bits), base: recv.base };
+        }
+        if (recv.base.kind === "int" || recv.base.kind === "decimal") {
+          const drop = (recv.base.kind === "decimal" ? recv.base.scale : 0) - d;
+          if (drop <= 0) return recv;
+          const rounded = roundHalfEvenBig(recv.v as bigint, 10n ** BigInt(drop));
+          return {
+            v: recv.base.kind === "int" ? wrapInt(rounded, recv.base.bits, recv.base.signed) : rounded,
+            base: recv.base,
+          };
+        }
+        return unsupported(`round() on ${recv.base.kind} is not supported in toLocal().`);
+      }
+      if (
+        node.name === "dt.year" ||
+        node.name === "dt.month" ||
+        node.name === "dt.day" ||
+        node.name === "dt.hour" ||
+        node.name === "dt.minute" ||
+        node.name === "dt.second"
+      ) {
+        const outBase = node.name === "dt.year" ? UINT16_DTYPE : UINT8_DTYPE;
+        if (recv.base.kind === "date") {
+          const { y, m, d } = ymdFromDays(Number(recv.v as bigint));
+          if (node.name === "dt.year") return { v: BigInt(y), base: outBase };
+          if (node.name === "dt.month") return { v: BigInt(m), base: outBase };
+          if (node.name === "dt.day") return { v: BigInt(d), base: outBase };
+          return unsupported(`${node.name}() on Date is not supported.`);
+        }
+        if (recv.base.kind === "datetime" || recv.base.kind === "datetime64") {
+          const per = 10n ** BigInt(instantPrecision(recv.base));
+          const secs = floorDivBig(recv.v as bigint, per);
+          const tz = node.options.tz ?? recv.base.timezone ?? "UTC";
+          const w = localWallParts(secs, tz);
+          const part =
+            node.name === "dt.year" ? w.y
+            : node.name === "dt.month" ? w.m
+            : node.name === "dt.day" ? w.d
+            : node.name === "dt.hour" ? w.h
+            : node.name === "dt.minute" ? w.mi
+            : w.s;
+          return { v: BigInt(part), base: outBase };
+        }
+        return unsupported(`${node.name}() on ${recv.base.kind} is not supported in toLocal().`);
+      }
+      if (node.name === "dt.diff") {
+        const other = evalRowExpr(node.args[1]!, rowIdx, data, colIndex, env, winCache);
+        if (other.v === null) return { v: null, base: FLOAT64_DTYPE };
+        const unit = node.options.unit ?? "s";
+        if (recv.base.kind === "date" && other.base.kind === "date") {
+          const div = unit === "w" ? 7 : 1;
+          return { v: Number((recv.v as bigint) - (other.v as bigint)) / div, base: FLOAT64_DTYPE };
+        }
+        if (
+          (recv.base.kind === "datetime" || recv.base.kind === "datetime64") &&
+          (other.base.kind === "datetime" || other.base.kind === "datetime64")
+        ) {
+          const mulA = 10n ** BigInt(9 - instantPrecision(recv.base));
+          const mulB = 10n ** BigInt(9 - instantPrecision(other.base));
+          const deltaNs = (recv.v as bigint) * mulA - (other.v as bigint) * mulB;
+          return { v: Number(deltaNs) / (TIME_DIFF_UNIT_NS[unit] ?? 1e9), base: FLOAT64_DTYPE };
+        }
+        return unsupported(`dt.diff() between ${recv.base.kind} and ${other.base.kind} is not supported in toLocal().`);
+      }
+      if (node.name.startsWith("arr.")) {
+        const arr = recv.v as readonly unknown[];
+        const itemBase = recv.base.kind === "array" ? unwrapDtype(recv.base.item) : FLOAT64_DTYPE;
+        switch (node.name) {
+          case "arr.len":
+            return { v: BigInt(arr.length), base: UINT64_DTYPE };
+          case "arr.at": {
+            const idxVal = evalRowExpr(node.args[1]!, rowIdx, data, colIndex, env, winCache);
+            if (idxVal.v === null) return { v: null, base: itemBase };
+            const rawIdx = typeof idxVal.v === "bigint" ? Number(idxVal.v) : Math.trunc(Number(idxVal.v));
+            const pos = rawIdx > 0 ? rawIdx - 1 : rawIdx < 0 ? arr.length + rawIdx : -1;
+            if (pos < 0 || pos >= arr.length) return { v: null, base: itemBase };
+            return { v: toInternal(arr[pos], itemBase), base: itemBase };
+          }
+          case "arr.contains": {
+            const needle = evalRowExpr(node.args[1]!, rowIdx, data, colIndex, env, winCache);
+            const targetKey = groupKeyIdentity(needle.v, itemBase);
+            for (const el of arr) {
+              if (groupKeyIdentity(toInternal(el, itemBase), itemBase) === targetKey) return { v: true, base: BOOL_DTYPE };
+            }
+            return { v: false, base: BOOL_DTYPE };
+          }
+          case "arr.sum": {
+            if (itemBase.kind === "bool") {
+              let total = 0n;
+              for (const el of arr) if (el === true) total++;
+              return { v: total, base: UINT64_DTYPE };
+            }
+            if (itemBase.kind === "int") {
+              const bits = (itemBase.bits < 64 ? 64 : itemBase.bits) as 64 | 128 | 256;
+              let total = 0n;
+              for (const el of arr) {
+                const v = toInternal(el, itemBase);
+                if (v !== null) total += v as bigint;
+              }
+              return { v: wrapInt(total, bits, itemBase.signed), base: { kind: "int", bits, signed: itemBase.signed } };
+            }
+            if (itemBase.kind === "decimal") {
+              const p = itemBase.precision > 38 ? 76 : 38;
+              let total = 0n;
+              for (const el of arr) {
+                const v = toInternal(el, itemBase);
+                if (v !== null) total += v as bigint;
+              }
+              return { v: total, base: { kind: "decimal", precision: p, scale: itemBase.scale } };
+            }
+            let total = 0;
+            for (const el of arr) {
+              const v = toInternal(el, itemBase);
+              if (v !== null) total += toFloatValue(v, itemBase);
+            }
+            return { v: total, base: FLOAT64_DTYPE };
+          }
+          case "arr.map": {
+            const lam = node.args[1];
+            if (!lam || lam.kind !== "lambda") return unsupported("arr.map() requires a lambda in toLocal().");
+            const paramName = lam.params[0]!;
+            const out: unknown[] = new Array(arr.length);
+            let outItemBase: ChDtype | undefined;
+            for (let i = 0; i < arr.length; i++) {
+              const nextEnv = new Map(env);
+              nextEnv.set(paramName, { v: toInternal(arr[i], itemBase), base: itemBase });
+              const res = evalRowExpr(lam.body, rowIdx, data, colIndex, nextEnv, winCache);
+              out[i] = res.v;
+              if (outItemBase === undefined) outItemBase = res.base;
+            }
+            return { v: out, base: { kind: "array", item: outItemBase ?? FLOAT64_DTYPE } };
+          }
+          case "arr.filter": {
+            const lam = node.args[1];
+            if (!lam || lam.kind !== "lambda") return unsupported("arr.filter() requires a lambda in toLocal().");
+            const paramName = lam.params[0]!;
+            const out: unknown[] = [];
+            for (let i = 0; i < arr.length; i++) {
+              const nextEnv = new Map(env);
+              const val = toInternal(arr[i], itemBase);
+              nextEnv.set(paramName, { v: val, base: itemBase });
+              if (evalRowExpr(lam.body, rowIdx, data, colIndex, nextEnv, winCache).v === true) out.push(val);
+            }
+            return { v: out, base: recv.base };
+          }
+        }
+      }
       const s = String(recv.v);
       switch (node.name) {
         case "str.len": return { v: BigInt([...s].length), base: UINT64_DTYPE };
         case "str.lower": return { v: s.toLowerCase(), base: STRING_DTYPE };
         case "str.upper": return { v: s.toUpperCase(), base: STRING_DTYPE };
         case "str.contains": {
-          const sub = evalRowExpr(node.args[1]!, rowIdx, data, colIndex);
+          const sub = evalRowExpr(node.args[1]!, rowIdx, data, colIndex, env, winCache);
           return { v: sub.v === null ? null : s.includes(String(sub.v)), base: BOOL_DTYPE };
         }
         case "str.startsWith": {
-          const sub = evalRowExpr(node.args[1]!, rowIdx, data, colIndex);
+          const sub = evalRowExpr(node.args[1]!, rowIdx, data, colIndex, env, winCache);
           return { v: sub.v === null ? null : s.startsWith(String(sub.v)), base: BOOL_DTYPE };
         }
         case "str.endsWith": {
-          const sub = evalRowExpr(node.args[1]!, rowIdx, data, colIndex);
+          const sub = evalRowExpr(node.args[1]!, rowIdx, data, colIndex, env, winCache);
           return { v: sub.v === null ? null : s.endsWith(String(sub.v)), base: BOOL_DTYPE };
         }
         case "str.slice": {
-          const startVal = evalRowExpr(node.args[1]!, rowIdx, data, colIndex);
+          const startVal = evalRowExpr(node.args[1]!, rowIdx, data, colIndex, env, winCache);
           if (startVal.v === null) return { v: null, base: STRING_DTYPE };
           const chars = [...s];
           const rawStart = Number(startVal.v as bigint);
           const start = rawStart > 0 ? rawStart - 1 : rawStart < 0 ? Math.max(0, chars.length + rawStart) : 0;
           if (node.args.length >= 3) {
-            const lenVal = evalRowExpr(node.args[2]!, rowIdx, data, colIndex);
+            const lenVal = evalRowExpr(node.args[2]!, rowIdx, data, colIndex, env, winCache);
             if (lenVal.v === null) return { v: null, base: STRING_DTYPE };
             const len = Math.max(0, Number(lenVal.v as bigint));
             return { v: chars.slice(start, start + len).join(""), base: STRING_DTYPE };
@@ -1043,7 +1426,7 @@ function evalRowExpr(node: Node, rowIdx: number, data: LocalData, colIndex: Read
         case "str.concat": {
           let out = s;
           for (let j = 1; j < node.args.length; j++) {
-            const part = evalRowExpr(node.args[j]!, rowIdx, data, colIndex);
+            const part = evalRowExpr(node.args[j]!, rowIdx, data, colIndex, env, winCache);
             if (part.v === null) return { v: null, base: STRING_DTYPE };
             out += String(part.v);
           }
@@ -1058,7 +1441,7 @@ function evalRowExpr(node: Node, rowIdx: number, data: LocalData, colIndex: Read
   }
 }
 
-/** Round `num / den` half-away-from-zero (S13 decimal mean). */
+/** Round `num / den` half-away-from-zero (S13 decimal mean & wavg). */
 function divRoundHalfAway(num: bigint, den: bigint): bigint {
   const neg = (num < 0n) !== (den < 0n);
   const a = num < 0n ? -num : num;
@@ -1203,14 +1586,130 @@ function evalAggNode(
         }
         return unsupported(`mean() on ${argBase.kind} is not supported in toLocal().`);
       }
+      case "var":
+      case "std": {
+        const argBase = inferNodeBase(node.args[0]!, data.cols);
+        const ddof = node.options.ddof ?? 1;
+        const xs: number[] = [];
+        for (const r of matching) {
+          const v = evalRowExpr(node.args[0]!, r, data, colIndex).v;
+          if (v !== null) xs.push(toFloatValue(v, argBase));
+        }
+        const n = xs.length;
+        // S12: fewer than ddof + 1 values return NULL.
+        if (n < ddof + 1) return { v: null, base: FLOAT64_DTYPE };
+        // S3 / S12: any NaN or infinite input yields NaN.
+        for (let i = 0; i < n; i++) if (!Number.isFinite(xs[i]!)) return { v: Number.NaN, base: FLOAT64_DTYPE };
+        let same = true;
+        for (let i = 1; i < n; i++) if (xs[i]! !== xs[0]!) { same = false; break; }
+        if (same) return { v: 0, base: FLOAT64_DTYPE };
+        let sum = 0;
+        for (let i = 0; i < n; i++) sum += xs[i]!;
+        const mean = sum / n;
+        let ss = 0;
+        for (let i = 0; i < n; i++) {
+          const d = xs[i]! - mean;
+          ss += d * d;
+        }
+        const variance = ss / (n - ddof);
+        return { v: node.kernel === "std" ? Math.sqrt(variance) : variance, base: FLOAT64_DTYPE };
+      }
+      case "cov":
+      case "corr": {
+        const xBase = inferNodeBase(node.args[0]!, data.cols);
+        const yBase = inferNodeBase(node.args[1]!, data.cols);
+        const ddof = node.kernel === "corr" ? 1 : (node.options.ddof ?? 1);
+        const xs: number[] = [];
+        const ys: number[] = [];
+        for (const r of matching) {
+          const xv = evalRowExpr(node.args[0]!, r, data, colIndex).v;
+          if (xv === null) continue;
+          const yv = evalRowExpr(node.args[1]!, r, data, colIndex).v;
+          if (yv === null) continue;
+          xs.push(toFloatValue(xv, xBase));
+          ys.push(toFloatValue(yv, yBase));
+        }
+        const n = xs.length;
+        // S12 / S21: joint non-NULL pairs; NULL below 2 for corr or below ddof + 1 for cov.
+        if (n < (node.kernel === "corr" ? 2 : ddof + 1)) return { v: null, base: FLOAT64_DTYPE };
+        for (let i = 0; i < n; i++) {
+          if (!Number.isFinite(xs[i]!) || !Number.isFinite(ys[i]!)) return { v: Number.NaN, base: FLOAT64_DTYPE };
+        }
+        let sx = 0, sy = 0;
+        for (let i = 0; i < n; i++) { sx += xs[i]!; sy += ys[i]!; }
+        const mx = sx / n;
+        const my = sy / n;
+        let sxx = 0, syy = 0, sxy = 0;
+        for (let i = 0; i < n; i++) {
+          const dx = xs[i]! - mx;
+          const dy = ys[i]! - my;
+          sxx += dx * dx;
+          syy += dy * dy;
+          sxy += dx * dy;
+        }
+        if (node.kernel === "corr") {
+          // S12: zero variance in either side yields 0/0 (NaN), matching ClickHouse corrStable.
+          if (sxx === 0 || syy === 0) return { v: Number.NaN, base: FLOAT64_DTYPE };
+          return { v: sxy / Math.sqrt(sxx * syy), base: FLOAT64_DTYPE };
+        }
+        if (sxx === 0 || syy === 0) return { v: 0, base: FLOAT64_DTYPE };
+        return { v: sxy / (n - ddof), base: FLOAT64_DTYPE };
+      }
+      case "wavg": {
+        const xBase = inferNodeBase(node.args[0]!, data.cols);
+        const wBase = inferNodeBase(node.args[1]!, data.cols);
+        if (xBase.kind === "decimal") {
+          if (wBase.kind === "float") return unsupported("wavg() of Decimal by Float is not supported (S13).");
+          const p = xBase.precision > 38 || (wBase.kind === "decimal" && wBase.precision > 38) ? 76 : 38;
+          const outBase: ChDtype = { kind: "decimal", precision: p, scale: xBase.scale };
+          let top = 0n;
+          let bottom = 0n;
+          let cnt = 0;
+          for (const r of matching) {
+            const xv = evalRowExpr(node.args[0]!, r, data, colIndex).v;
+            if (xv === null) continue;
+            const wv = evalRowExpr(node.args[1]!, r, data, colIndex).v;
+            if (wv === null) continue;
+            const wb = typeof wv === "boolean" ? (wv ? 1n : 0n) : (wv as bigint);
+            top += (xv as bigint) * wb;
+            bottom += wb;
+            cnt++;
+          }
+          if (cnt === 0 || bottom === 0n) return { v: null, base: outBase };
+          return { v: divRoundHalfAway(top, bottom), base: outBase };
+        }
+        let top = 0;
+        let bottom = 0;
+        let cnt = 0;
+        for (const r of matching) {
+          const xv = evalRowExpr(node.args[0]!, r, data, colIndex).v;
+          if (xv === null) continue;
+          const wv = evalRowExpr(node.args[1]!, r, data, colIndex).v;
+          if (wv === null) continue;
+          const xf = toFloatValue(xv, xBase);
+          const wf = toFloatValue(wv, wBase);
+          top += xf * wf;
+          bottom += wf;
+          cnt++;
+        }
+        if (cnt === 0) return { v: null, base: FLOAT64_DTYPE };
+        return { v: top / bottom, base: FLOAT64_DTYPE };
+      }
       default:
         return unsupported(`Reduction ${JSON.stringify(node.kernel)} is not supported in toLocal().`);
     }
   }
 
-  // Post-agg scalar composition (e.g. `r.x.sum().div(count())`) over the 5 allowed kernels.
+  // Post-agg scalar composition (e.g. `r.x.sum().div(count())`, `qf.sharpe(...).round(2)`).
   if (node.kind === "lit") return fromLiteral(node.type, node.value);
-  if (node.kind === "unary" || node.kind === "bin" || node.kind === "cast" || node.kind === "as" || node.kind === "case") {
+  if (
+    node.kind === "unary" ||
+    node.kind === "bin" ||
+    node.kind === "cast" ||
+    node.kind === "as" ||
+    node.kind === "case" ||
+    node.kind === "builtin"
+  ) {
     // Evaluate recursively by substituting sub-agg results into a single-row synthetic dataset.
     const synthCols: LocalCol[] = [];
     const synthData: unknown[][] = [];
@@ -1230,6 +1729,7 @@ function evalAggNode(
         case "cast": return { ...n, arg: rewrite(n.arg) };
         case "as": return { ...n, arg: rewrite(n.arg) };
         case "case": return { ...n, branches: n.branches.map(([w, th]) => [rewrite(w), rewrite(th)] as const), otherwise: n.otherwise ? rewrite(n.otherwise) : null };
+        case "builtin": return { ...n, args: n.args.map(rewrite) };
         default: return n;
       }
     };
@@ -1304,6 +1804,87 @@ function makeNullableLocalCol(col: LocalCol, name: string): LocalCol {
   return toLocalCol(makeNullableCol(name, col.base, col.info.typeText));
 }
 
+function collectWindows(node: Node, out: Extract<Node, { kind: "window" }>[]): void {
+  switch (node.kind) {
+    case "window":
+      out.push(node);
+      return;
+    case "unary":
+    case "cast":
+    case "as":
+      collectWindows(node.arg, out);
+      return;
+    case "bin":
+      collectWindows(node.lhs, out);
+      collectWindows(node.rhs, out);
+      return;
+    case "in":
+      collectWindows(node.arg, out);
+      for (const v of node.values) collectWindows(v, out);
+      return;
+    case "case":
+      for (const [w, th] of node.branches) {
+        collectWindows(w, out);
+        collectWindows(th, out);
+      }
+      if (node.otherwise) collectWindows(node.otherwise, out);
+      return;
+    case "builtin":
+      for (const arg of node.args) collectWindows(arg, out);
+      return;
+    case "lambda":
+      collectWindows(node.body, out);
+      return;
+  }
+}
+
+function evalWindowsForExpr(
+  node: Node,
+  data: LocalData,
+  colIndex: ReadonlyMap<string, number>,
+): WindowCache | undefined {
+  const wins: Extract<Node, { kind: "window" }>[] = [];
+  collectWindows(node, wins);
+  if (wins.length === 0) return undefined;
+  const cache = new Map<Node, readonly TypedVal[]>();
+  for (const win of wins) {
+    if (cache.has(win)) continue;
+    if (win.scope.kind !== "over") {
+      unsupported(`Window scope ${JSON.stringify(win.scope.kind)} is not supported in toLocal() (only partition over()).`);
+    }
+    const perRow = new Array<TypedVal>(data.numRows);
+    if (win.scope.by.length === 0) {
+      const allRows = Array.from({ length: data.numRows }, (_, i) => i);
+      if (allRows.length > 0) {
+        const val = evalAggNode(win.body, allRows, data, colIndex);
+        for (let r = 0; r < data.numRows; r++) perRow[r] = val;
+      }
+    } else {
+      const partitions = new Map<string, number[]>();
+      for (let r = 0; r < data.numRows; r++) {
+        let key = "";
+        for (let b = 0; b < win.scope.by.length; b++) {
+          const kv = evalRowExpr(win.scope.by[b]!, r, data, colIndex);
+          const part = groupKeyIdentity(kv.v, kv.base);
+          key += b === 0 ? part : `\u0000${part}`;
+        }
+        let rows = partitions.get(key);
+        if (!rows) {
+          rows = [];
+          partitions.set(key, rows);
+        }
+        rows.push(r);
+      }
+      for (const rows of partitions.values()) {
+        const val = evalAggNode(win.body, rows, data, colIndex);
+        for (const r of rows) perRow[r] = val;
+      }
+    }
+    cache.set(win, perRow);
+  }
+  return cache;
+}
+
 function runStep(data: LocalData, step: LocalStep): LocalData {
   const colIndex = new Map(data.cols.map((c, i) => [c.info.name, i]));
 
@@ -1344,10 +1925,11 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
       const nextData = [...data.colData];
       const slotMap = new Map(colIndex);
       for (const [name, node, info] of step.entries) {
+        const winCache = evalWindowsForExpr(node, data, colIndex);
         const vals = new Array<unknown>(data.numRows);
         let sawNull = false;
         for (let r = 0; r < data.numRows; r++) {
-          const v = evalRowExpr(node, r, data, colIndex).v;
+          const v = evalRowExpr(node, r, data, colIndex, undefined, winCache).v;
           if (v === null) sawNull = true;
           vals[r] = v;
         }
@@ -1533,17 +2115,69 @@ class LocalGroupedImpl {
   }
 }
 
+function isOrderableBase(base: ChDtype): boolean {
+  return (
+    base.kind === "int" ||
+    base.kind === "float" ||
+    base.kind === "decimal" ||
+    base.kind === "string" ||
+    base.kind === "date" ||
+    base.kind === "datetime" ||
+    base.kind === "datetime64" ||
+    base.kind === "bool" ||
+    base.kind === "enum" ||
+    base.kind === "uuid" ||
+    base.kind === "ipv4" ||
+    base.kind === "ipv6"
+  );
+}
+
+function isNumericBase(base: ChDtype): boolean {
+  return base.kind === "int" || base.kind === "float" || base.kind === "decimal";
+}
+
+function canonicalLocalValue(v: unknown, base: ChDtype): CanonicalText | null {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "boolean") return (v ? "true" : "false") as CanonicalText;
+  if (typeof v === "bigint") {
+    if (base.kind === "date") return new DateValueImpl(Number(v)).toISOString() as CanonicalText;
+    if (base.kind === "datetime") return new InstantValueImpl(v, 0, base.timezone).toISOString() as CanonicalText;
+    if (base.kind === "datetime64") return new InstantValueImpl(v, base.precision as DateTimePrecision, base.timezone).toISOString() as CanonicalText;
+    if (base.kind === "decimal") return new DecimalValueImpl(v, base.scale).toString() as CanonicalText;
+    return v.toString() as CanonicalText;
+  }
+  if (typeof v === "number") return (Object.is(v, -0) ? "0" : String(v)) as CanonicalText;
+  if (typeof v === "string") return v as CanonicalText;
+  return JSON.stringify(v) as CanonicalText;
+}
+
+function localDomainOf(rt: RType): Domain {
+  if (rt.kind === "enum" || rt.kind === "bool") {
+    return Object.freeze({
+      list: Object.freeze({
+        standing: "closed" as const,
+        sources: Object.freeze(["type" as const]),
+        values: Object.freeze((rt.labels ?? ["true", "false"]).map((value) => Object.freeze({ value }))),
+      }),
+    });
+  }
+  return Object.freeze({});
+}
+
 class LocalFrameImpl {
   readonly #source: Table;
   readonly #cols: readonly LocalCol[];
   readonly #ns: Namespace;
   readonly #steps: readonly LocalStep[];
+  /** Schema columns matching `Frame.cols` so pack validators (`src/packs/_cols.ts`) work on `LocalFrame`. */
+  readonly cols: readonly Col[];
 
   constructor(source: Table, cols: readonly LocalCol[], steps: readonly LocalStep[]) {
     this.#source = source;
     this.#cols = Object.freeze(cols);
     this.#ns = makeNamespace(this.#cols);
     this.#steps = Object.freeze(steps);
+    this.cols = Object.freeze(this.#cols.map((c) => Object.freeze({ name: c.info.name, rt: c.rt })));
     Object.freeze(this);
   }
 
@@ -1679,7 +2313,7 @@ class LocalFrameImpl {
       const name = localColName(rawName, "assign");
       const ex = assertRow(resolveDeferred(val, this.#ns), `The column ${name}`);
       const node = closed(ex.node, `The column ${name}`);
-      validateNode(node, false);
+      validateNode(node, false, true);
       const base = inferNodeBase(node, this.#cols);
       const text = dtypeToText(base);
       const info: ResultColumn = ex.rt.nullable
@@ -1869,6 +2503,169 @@ class LocalFrameImpl {
     return this.#applyJoin(right, options, "left");
   }
 
+  pipe(fn: unknown): unknown {
+    if (typeof fn !== "function") fail("E-TYPE", "pipe() takes a function of the frame.");
+    return (fn as (f: unknown) => unknown)(this);
+  }
+
+  untyped(): LocalFrame {
+    return this as unknown as LocalFrame;
+  }
+
+  typed(): LocalFrame {
+    return this as unknown as LocalFrame;
+  }
+
+  info(): FrameInfo {
+    const fields = this.#cols.map((col): Field => {
+      const domain = localDomainOf(col.rt);
+      return Object.freeze({
+        name: col.info.name,
+        typeText: col.info.typeText,
+        dtype: col.info.dtype,
+        nullable: col.rt.nullable,
+        roles: Object.freeze([]),
+        domain,
+      });
+    });
+    const text = tabled(
+      ["column", "type", "roles", "domain", "from", "comment"],
+      fields.map((f) => [f.name, f.typeText ?? "", "", said(f.domain), "", ""]),
+    );
+    const out: FrameInfo = {
+      fields: Object.freeze(fields),
+      constraints: Object.freeze([]),
+      inferred: Object.freeze([]),
+      text,
+    };
+    Object.defineProperty(out, INSPECT, { value: () => out.text });
+    return Object.freeze(out);
+  }
+
+  describe(options?: unknown): Profile {
+    let top = 5;
+    let targetNames: readonly string[] | undefined;
+    if (options !== undefined) {
+      const opts = given(options, "describe", "columns", "top");
+      if (opts["top"] !== undefined) top = natural(opts["top"], "describe({ top })", 0);
+      if (opts["columns"] !== undefined) {
+        const rawCols = opts["columns"];
+        if (!Array.isArray(rawCols) || rawCols.length === 0) {
+          fail("E-TYPE", "describe({ columns }) must be a non-empty array of column names.");
+        }
+        targetNames = rawCols.map((name) => {
+          if (typeof name !== "string") fail("E-TYPE", "describe({ columns }) entries must be strings.");
+          return this.#has(name).info.name;
+        });
+      }
+    }
+
+    const data = this._run();
+    const colIndex = new Map(data.cols.map((c, i) => [c.info.name, i]));
+    const selectedIdxs = targetNames
+      ? targetNames.map((n) => colIndex.get(n)!)
+      : data.cols.map((_, i) => i);
+
+    const summaries: ColumnSummary[] = selectedIdxs.map((idx) => {
+      const col = data.cols[idx]!;
+      const vals = data.colData[idx]!;
+      const base = col.base;
+      let nulls = 0n;
+      let nans = 0n;
+      const distinct = new Set<string>();
+      const counts = new Map<string, { readonly value: CanonicalText | null; count: bigint }>();
+      let minVal: unknown = null;
+      let maxVal: unknown = null;
+      const orderable = isOrderableBase(base);
+      const numeric = isNumericBase(base);
+      let floatSum = 0;
+      let intSum = 0n;
+      let numCount = 0;
+
+      for (let r = 0; r < data.numRows; r++) {
+        const v = vals[r]!;
+        if (v === null) {
+          nulls++;
+          continue;
+        }
+        const isNan = typeof v === "number" && Number.isNaN(v);
+        if (isNan) nans++;
+        const id = groupKeyIdentity(v, base);
+        distinct.add(id);
+        if (top > 0 && base.kind !== "opaque") {
+          const entry = counts.get(id);
+          if (entry) entry.count++;
+          else counts.set(id, { value: canonicalLocalValue(v, base), count: 1n });
+        }
+        if (orderable && !isNan) {
+          if (minVal === null || compareNonNull(v, base, minVal, base, true) < 0) minVal = v;
+          if (maxVal === null || compareNonNull(v, base, maxVal, base, true) > 0) maxVal = v;
+        }
+        if (numeric) {
+          numCount++;
+          if (base.kind === "float") floatSum += v as number;
+          else intSum += v as bigint;
+        }
+      }
+
+      let mean: number | undefined;
+      if (numeric && numCount > 0) {
+        if (base.kind === "float") mean = floatSum / numCount;
+        else if (base.kind === "decimal") mean = exactRatioToFloat64(intSum, BigInt(numCount) * 10n ** BigInt(base.scale));
+        else mean = exactRatioToFloat64(intSum, BigInt(numCount));
+      }
+
+      const topItems: { readonly value: CanonicalText | null; readonly count: CanonicalText; readonly _n: bigint }[] = [];
+      if (top > 0 && base.kind !== "opaque") {
+        for (const item of counts.values()) {
+          topItems.push({ value: item.value, count: String(item.count) as CanonicalText, _n: item.count });
+        }
+        if (nulls > 0n) topItems.push({ value: null, count: String(nulls) as CanonicalText, _n: nulls });
+        topItems.sort((a, b) =>
+          b._n !== a._n
+            ? b._n > a._n ? 1 : -1
+            : a.value === b.value ? 0 : a.value === null ? 1 : b.value === null ? -1 : a.value < b.value ? -1 : 1,
+        );
+      }
+
+      const minText = minVal !== null ? canonicalLocalValue(minVal, base) : null;
+      const maxText = maxVal !== null ? canonicalLocalValue(maxVal, base) : null;
+
+      return Object.freeze({
+        column: col.info.name,
+        typeText: col.info.typeText,
+        nulls,
+        ...(base.kind === "float" ? { nans } : {}),
+        distinct: Object.freeze({ count: BigInt(distinct.size), exact: true }),
+        ...(minText !== null ? { min: minText } : {}),
+        ...(maxText !== null ? { max: maxText } : {}),
+        ...(mean !== undefined ? { mean } : {}),
+        top: Object.freeze(topItems.slice(0, top).map(({ value, count }) => Object.freeze({ value, count }))),
+      });
+    });
+
+    const meta: ResultMeta = Object.freeze({
+      queryId: "local",
+      planHash: "local",
+      complete: this.#source.meta.complete,
+      order: data.order,
+      approximate: Object.freeze([]),
+      cache: "none" as const,
+      advice: Object.freeze([]),
+      ledger: Object.freeze({ laws: Object.freeze([]), entries: Object.freeze([]) }),
+    });
+    const profile: Profile = {
+      rows: BigInt(data.numRows),
+      columns: Object.freeze(summaries),
+      complete: this.#source.meta.complete,
+      approximate: Object.freeze([]),
+      readAt: "",
+      meta,
+    };
+    Object.defineProperty(profile, INSPECT, { value: () => formatProfile(profile) });
+    return Object.freeze(profile);
+  }
+
   collect(): Table {
     const data = this._run();
     return buildTable(data, this.#source.meta);
@@ -1951,6 +2748,11 @@ function sealLocalPrototypes(): void {
     groupBy: 1,
     join: "2 on how nullsEqual suffix",
     leftJoin: "2 on nullsEqual suffix",
+    pipe: 1,
+    untyped: 0,
+    typed: 0,
+    info: 0,
+    describe: "1 columns top",
     collect: 0,
   });
   Object.freeze(LocalFrameImpl.prototype);
@@ -1959,8 +2761,10 @@ function sealLocalPrototypes(): void {
 
 /**
  * Wrap a fetched `Table` in a `LocalFrame` for in-memory `filter`, `select`, `drop`,
- * `rename`, `assign`, `distinct`, `sortBy`, `limit`, `head`, `groupBy().agg()`
- * (`count`, `sum`, `min`, `max`, `mean`), and `join`/`leftJoin` (§5.7, decision 0118).
+ * `rename`, `assign`, `distinct`, `sortBy`, `limit`, `head`, `show`, `pipe`, `untyped`,
+ * `typed`, `info`, `describe`, `groupBy().agg()` / partition `.over()` (`count`, `sum`,
+ * `min`, `max`, `mean`, `std`, `var`, `cov`, `corr`, `wavg`), and `join`/`leftJoin`
+ * (§5.7, decisions 0118, 0122, 0129).
  */
 export function toLocal<S extends Schema>(table: Table<S>): LocalFrame<S> {
   sealLocalPrototypes();

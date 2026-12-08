@@ -312,6 +312,11 @@ built     LocalFrame.show
 built     LocalFrame.groupBy
 built     LocalFrame.join
 built     LocalFrame.leftJoin
+built     LocalFrame.pipe
+built     LocalFrame.untyped
+built     LocalFrame.typed
+built     LocalFrame.info
+built     LocalFrame.describe
 built     LocalFrame.collect
 built     SemanticTable.database
 built     SemanticTable.table

@@ -575,7 +575,7 @@ Iterative pack algorithms MUST return structured diagnostics (for example, `{ va
 
 ### 5.7 Local execution
 
-`toLocal(table)` (exported from `chdf`, §3.2, decisions 0097, 0118, 0122) executes a fixed, parity-tested subset of verbs in memory over an already fetched `Table`: `filter`, `select`, `drop`, `rename`, `assign`, `distinct`, `sortBy`, `limit` (with optional `offset`), `head`, `show`, `groupBy().agg()` with `count`, `sum`, `min`, `max`, and `mean`, and `join`/`leftJoin` (`inner`, `left`, `semi`, `anti` over scalar equi-join keys). Every supported operation is parity-tested against ClickHouse on the fixture suite. Unsupported verbs or kernels fail with `E-UNSUPPORTED-LOCAL`. `toLocal()` is not intended as a general local SQL engine.
+`toLocal(table)` (exported from `chdf`, §3.2, decisions 0097, 0118, 0122, 0129) executes a fixed, parity-tested subset of verbs in memory over an already fetched `Table`: `filter`, `select`, `drop`, `rename`, `assign`, `distinct`, `sortBy`, `limit` (with optional `offset`), `head`, `show`, `pipe`, `untyped`, `typed`, `info`, `describe`, `groupBy().agg()` and partition `.over()` windows with `count`, `sum`, `min`, `max`, `mean`, `std`, `var`, `cov`, `corr`, and `wavg`, built-ins (`str.*`, `ln`, `exp`, `sqrt`, `erf`, `erfc`, `round`, `dt.year`, `dt.month`, `dt.day`, `dt.hour`, `dt.minute`, `dt.second`, `dt.diff`, `arr.len`, `arr.at`, `arr.contains`, `arr.map`, `arr.filter`, `arr.sum`), and `join`/`leftJoin` (`inner`, `left`, `semi`, `anti` over scalar equi-join keys). Every supported operation is parity-tested against ClickHouse on the fixture suite. Unsupported verbs or kernels fail with `E-UNSUPPORTED-LOCAL`. `toLocal()` is not intended as a general local SQL engine.
 
 ---
 
@@ -1373,7 +1373,7 @@ A consolidated checklist of limitations to review before relying on query result
 - Fallback RowBinary responses are always buffered by the server and do not stream incrementally (§9.4).
 - In-transit corruption preserving framing and row counts is not detected at the codec layer and relies on TLS (§9.4).
 - Node's built-in `fetch` (undici) can crash with an uncaught internal error on mid-stream truncated 4–5 MB gzip responses (§9.4).
-- `toLocal()` supports only a small listed subset of operations (no windows, resamples, or ASOF joins offline), and `chdf` performs no writes.
+- `toLocal()` supports only a listed subset of operations (no rolling/ranking windows, resamples, or ASOF joins offline), and `chdf` performs no writes.
 
 ---
 

@@ -3980,10 +3980,10 @@ export interface LocalJoinOptions<
 }
 
 /**
- * Local execution (§3.2, §5.7; exported from `chdf`, decisions 0097, 0118): a listed
- * subset over a fetched table, each verb parity-tested against the server. In
- * `agg`, only `count`, `sum`, `min`, `max` and `mean` run; anything else
- * throws `E-UNSUPPORTED-LOCAL`.
+ * Local execution (§3.2, §5.7; exported from `chdf`, decisions 0097, 0118, 0122, 0129): a listed
+ * subset over a fetched table, each verb parity-tested against the server. In `agg` and partition
+ * `over()`, `count`, `sum`, `min`, `max`, `mean`, `std`, `var`, `cov`, `corr`, and `wavg` run;
+ * anything outside the listed subset throws `E-UNSUPPORTED-LOCAL`.
  */
 export interface LocalFrame<S extends Schema = DynamicSchema> {
   filter(...predicates: readonly Predicate<S>[]): LocalFrame<S>;
@@ -4016,6 +4016,19 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
     right: LocalFrame<S2> | Table<S2>,
     options: LocalLeftJoinOptions<S, S2, On, RS>,
   ): LocalFrame<Joined<S, S2, On, "left", RS>>;
+  /** Pipe through a local transform or a compatible `FrameFn` pack transform (decision 0129). */
+  pipe<Out>(fn: (frame: LocalFrame<S>) => Out): Out;
+  pipe<Out extends Schema>(fn: FrameFn<S, Out>): LocalFrame<Out>;
+  /** Dynamic-schema view of the same `LocalFrame` for generic helpers and packs (decision 0129). */
+  untyped(): LocalFrame<DynamicSchema>;
+  /** Static-only schema assertion (erased at runtime), mirroring `Frame.typed()` (decision 0129). */
+  typed<S2 extends Schema>(): LocalFrame<S2>;
+  /** Pure synchronous schema summary for this `LocalFrame` (L10, decision 0129). */
+  info(): FrameInfo;
+  /** Pure synchronous per-column summary statistics (`nulls`, `nans`, `distinct`, `min`, `max`, `mean`, `top`) over the local rows (L10, decision 0129). */
+  describe<const K extends keyof S & string = keyof S & string>(
+    options?: { readonly columns?: readonly K[]; readonly top?: number },
+  ): Profile<K>;
   collect(): Table<S>;
 }
 export declare function toLocal<S extends Schema>(table: Table<S>): LocalFrame<S>;
@@ -4034,8 +4047,8 @@ export declare function toSource(plan: Plan): string;
  */
 export declare function parseSource(source: string, options: LoadOptions): Plan;
 
-/** Category of a documented chdf symbol in `chdf/guide` (decision 0100). */
-export type FunctionCategory = "constructor" | "verb" | "terminal" | "operator" | "builtin" | "helper" | "custom";
+/** Category of a documented chdf symbol in `chdf/guide` (decisions 0100, 0129). */
+export type FunctionCategory = "constructor" | "verb" | "terminal" | "operator" | "builtin" | "helper" | "pack" | "custom";
 
 /** Structured plain-English explanation of one chdf function, verb, operator, built-in, or custom helper (decision 0100). */
 export interface FunctionDoc {

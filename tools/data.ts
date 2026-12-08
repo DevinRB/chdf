@@ -882,9 +882,10 @@ export interface DocsFile {
   readonly operators: Readonly<Record<string, DocEntry>>;
   readonly builtins: Readonly<Record<string, DocEntry>>;
   readonly helpers: Readonly<Record<string, HelperDocEntry>>;
+  readonly packs?: Readonly<Record<string, HelperDocEntry>>;
 }
 
-/** Verify every constructor, verb, terminal, operator, built-in, and toolkit helper has a non-empty plain-English explanation. */
+/** Verify every constructor, verb, terminal, operator, built-in, toolkit helper, and pack entry has a non-empty plain-English explanation. */
 export function docsProblems(
   file: DocsFile,
   signatures: SignaturesFile,
@@ -920,18 +921,22 @@ export function docsProblems(
   checkSection("operators", Object.keys(signatures.operators));
   checkSection("builtins", Object.keys(functions.functions));
 
-  if (!file.helpers || typeof file.helpers !== "object" || Object.keys(file.helpers).length === 0) {
-    problems.push("docs.json: helpers section must document toolkit helpers");
-  } else {
-    for (const [key, entry] of Object.entries(file.helpers)) {
+  const checkEntries = (sectionName: "helpers" | "packs", bucket: Readonly<Record<string, HelperDocEntry>> | undefined): void => {
+    if (!bucket || typeof bucket !== "object" || Object.keys(bucket).length === 0) {
+      problems.push(`docs.json: ${sectionName} section must document ${sectionName === "helpers" ? "toolkit helpers" : "optional packs"}`);
+      return;
+    }
+    for (const [key, entry] of Object.entries(bucket)) {
       if (typeof entry.summary !== "string" || !/\S.*\.$/.test(entry.summary)) {
-        problems.push(`docs.json: helpers.${key} needs a non-empty sentence summary ending with a period`);
+        problems.push(`docs.json: ${sectionName}.${key} needs a non-empty sentence summary ending with a period`);
       }
       if (typeof entry.signature !== "string" || !entry.signature.trim()) {
-        problems.push(`docs.json: helpers.${key} needs a signature`);
+        problems.push(`docs.json: ${sectionName}.${key} needs a signature`);
       }
     }
-  }
+  };
+  checkEntries("helpers", file.helpers);
+  checkEntries("packs", file.packs);
   return problems;
 }
 

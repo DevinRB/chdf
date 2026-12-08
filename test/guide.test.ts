@@ -31,7 +31,7 @@ const under = (heading: string): string[] => {
  * Tracks both the standalone `chdf/guide` bundle and its incremental cost when imported alongside core `chdf`.
  * Re-measure with `npm run guide -- --size` when intentional DSL growth exceeds TOLERANCE.
  */
-const MEASURED = { chars: 57_824, gzip: 19_665, entry: 27_936, besideCore: 27_659 };
+const MEASURED = { chars: 61_083, gzip: 20_757, entry: 33_846, besideCore: 33_526 };
 const TOLERANCE = 0.1;
 
 test("§3.2: guide() documents every verb in verbs.json with schema, order, explanation, and role effects", () => {
@@ -321,6 +321,87 @@ test("§3.2: chdf/guide exports are isolated from core chdf", () => {
   for (const name of ["guide", "functionDocs", "lookupDoc", "searchDocs", "help"]) {
     assert.equal(typeof (entry as Record<string, unknown>)[name], "function");
     assert.ok(!(name in core), `${name} must only be exported from chdf/guide, not core chdf (decisions 0022, 0100)`);
+  }
+});
+
+test("§14, #393: every ts.* entry in docs.json matches runtime takes() option keys and examples compile without E-TYPE", () => {
+  const docsFile = file<DocsFile>("docs.json");
+  const tsSrc = read("src/packs/ts.ts");
+  const takesByFn = new Map<string, readonly string[]>();
+  for (const m of tsSrc.matchAll(/takes\(\s*"(ts\.\w+)",\s*"1 ([^"]+)"/g)) {
+    takesByFn.set(m[1]!, m[2]!.trim().split(/\s+/));
+  }
+  assert.equal(takesByFn.size, 6, "expected 6 ts.* takes() definitions");
+  for (const [fnName, runtimeKeys] of takesByFn) {
+    const entryDoc = docsFile.helpers[fnName];
+    assert.ok(entryDoc, `missing docs.json helpers.${fnName}`);
+    // Extract option keys from `{ ... }` in signature (splitting on `,` and `|`, stripping `?` and type annotations)
+    const brace = /\{([^}]+)\}/.exec(entryDoc.signature);
+    assert.ok(brace?.[1], `${fnName} signature must document an options object: ${entryDoc.signature}`);
+    const docKeys = brace[1]!
+      .split(/[,|]/)
+      .map((s) => s.trim().replace(/:.*$/, "").replace(/\?$/, "").trim())
+      .filter((k) => /^[A-Za-z_]\w*$/.test(k));
+    assert.ok(docKeys.length > 0, `${fnName} signature has no parsed option keys`);
+    for (const k of docKeys) {
+      assert.ok(runtimeKeys.includes(k), `docs.json helpers.${fnName} documents unknown option "${k}" (runtime takes: ${runtimeKeys.join(", ")})`);
+    }
+    // Also verify example option keys are accepted at runtime without E-TYPE
+    const exMatch = new RegExp(`${fnName.replace(".", "\\.")}\\((\\{[\\s\\S]*?\\})\\)`).exec(entryDoc.example ?? "");
+    assert.ok(exMatch?.[1], `${fnName} example must include an options literal: ${entryDoc.example}`);
+    const optsObj = new Function(`return (${exMatch[1]!});`)() as Record<string, unknown>;
+    const method = fnName.slice(3) as keyof typeof core.ts;
+    assert.doesNotThrow(() => (core.ts[method] as (o: unknown) => unknown)(optsObj), `docs.json example for ${fnName} threw at runtime`);
+  }
+  // Explicitly guard the 4 previously stale fields (#393)
+  assert.ok(!docsFile.helpers["ts.ohlcv"]!.signature.includes("volume"), "ts.ohlcv must document size, not volume");
+  assert.ok(!docsFile.helpers["ts.returns"]!.summary.includes("log"), "ts.returns must not claim kind: log");
+  assert.ok(docsFile.helpers["ts.returns"]!.signature.includes("orderBy"), "ts.returns must document orderBy");
+  assert.ok(!docsFile.helpers["ts.vwap"]!.signature.includes("volume") && !docsFile.helpers["ts.vwap"]!.signature.includes("every"), "ts.vwap must document size and window|rows");
+  assert.ok(docsFile.helpers["ts.lagFeatures"]!.signature.includes("orderBy") && !/\bon\b/.test(docsFile.helpers["ts.lagFeatures"]!.signature), "ts.lagFeatures must document orderBy, not on");
+});
+
+test("§3.2, #393 (decision 0129): chdf/guide indexes all 4 optional packs (qf, macro, futures, otel) with lookup, wildcard, bare-name, and search support", async () => {
+  const [qfMod, macroMod, futuresMod, otelMod] = await Promise.all([
+    import("../src/packs/qf.ts"),
+    import("../src/packs/macro.ts"),
+    import("../src/packs/futures.ts"),
+    import("../src/packs/otel.ts"),
+  ]);
+  const all = functionDocs();
+  const packDocs = all.filter((d) => d.category === "pack");
+  const expectedNames = [
+    ...Object.keys(qfMod.qf).map((k) => `qf.${k}`),
+    ...Object.keys(macroMod.macro).map((k) => `macro.${k}`),
+    ...Object.keys(futuresMod.futures).map((k) => `futures.${k}`),
+    ...Object.keys(otelMod.otel).map((k) => `otel.${k}`),
+  ];
+  assert.deepEqual(packDocs.map((d) => d.name).sort(), expectedNames.sort(), "every export across qf, macro, futures, and otel must be indexed in docs.json");
+
+  // Qualified, bare-name, and wildcard lookups
+  assert.ok(help("qf.bsGreeks").includes("qf.bsGreeks (pack)") && help("qf.bsGreeks").includes("@chdf/chdf/packs/qf"));
+  assert.ok(help("bsGreeks").includes("qf.bsGreeks (pack)"));
+  assert.ok(help("macro.vintageAsOf").includes("macro.vintageAsOf (pack)") && help("macro.vintageAsOf").includes("@chdf/chdf/packs/macro"));
+  assert.ok(help("futures.crackSpread").includes("futures.crackSpread (pack)") && help("futures.crackSpread").includes("@chdf/chdf/packs/futures"));
+  assert.ok(help("otel.redMetrics").includes("otel.redMetrics (pack)") && help("otel.redMetrics").includes("@chdf/chdf/packs/otel"));
+  assert.equal(lookupDoc("qf.*").length, Object.keys(qfMod.qf).length);
+  assert.equal(lookupDoc("macro.*").length, Object.keys(macroMod.macro).length);
+  assert.equal(lookupDoc("futures.*").length, Object.keys(futuresMod.futures).length);
+  assert.equal(lookupDoc("otel.*").length, Object.keys(otelMod.otel).length);
+  // Core operators are not shadowed by pack names, and qualified pack names do not leak core operators
+  assert.deepEqual(lookupDoc("diff").map((d) => `${d.category}:${d.name}`), ["operator:diff"]);
+  assert.deepEqual(lookupDoc("qf.diff").map((d) => `${d.category}:${d.name}`), ["pack:qf.diff"]);
+
+  // Search queries across all 4 packs
+  assert.ok(searchDocs("vintage").some((d) => d.name === "macro.vintageAsOf"));
+  assert.ok(searchDocs("crackSpread").some((d) => d.name === "futures.crackSpread"));
+  assert.ok(searchDocs("black-scholes").some((d) => d.name === "qf.bsGreeks"));
+  assert.ok(searchDocs("redMetrics").some((d) => d.name === "otel.redMetrics"));
+
+  // guide() mentions all 4 optional pack subpath imports
+  const packSection = under("Optional Domain Packs").join("\n");
+  for (const ns of ["qf", "macro", "futures", "otel"]) {
+    assert.ok(packSection.includes(`@chdf/chdf/packs/${ns}`), `guide() must list @chdf/chdf/packs/${ns}`);
   }
 });
 

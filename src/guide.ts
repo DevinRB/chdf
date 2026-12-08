@@ -38,6 +38,9 @@ const docTerminals = docs.terminals as Readonly<Record<string, DocItem>>;
 const docOperators = docs.operators as Readonly<Record<string, DocItem>>;
 const docBuiltins = docs.builtins as Readonly<Record<string, DocItem>>;
 const docHelpers = docs.helpers as Readonly<Record<string, HelperDocItem>>;
+const docPacks = ((docs as { readonly packs?: Readonly<Record<string, HelperDocItem>> }).packs ?? {}) as Readonly<Record<string, HelperDocItem>>;
+const PACK_NAMESPACES = ["qf", "macro", "futures", "otel"] as const;
+const HELPER_NAMESPACES = ["ts", "exact"] as const;
 
 /** Collapses rows with identical descriptions into one line: `a, b: text`. */
 function grouped(rows: readonly (readonly [name: string, text: string])[]): string[] {
@@ -129,6 +132,21 @@ function buildCatalog(extra?: CustomDocs): readonly FunctionDoc[] {
         summary: info.summary,
         signature: info.signature,
         ...(info.example ? { example: info.example } : {}),
+      }),
+    );
+  }
+
+  for (const [name, info] of Object.entries(docPacks)) {
+    const ns = name.slice(0, name.indexOf("."));
+    const example = info.example ?? (ns ? `import { ${ns} } from "@chdf/chdf/packs/${ns}";` : undefined);
+    const signature = info.signature.startsWith(name) ? info.signature : `${name}${info.signature}`;
+    entries.push(
+      Object.freeze({
+        name,
+        category: "pack",
+        summary: info.summary,
+        signature,
+        ...(example ? { example } : {}),
       }),
     );
   }
@@ -230,13 +248,19 @@ function candidateNames(raw: string): readonly string[] {
   // Strip common receiver prefixes like `Frame.filter`, `r.wavg`, `frame.select`, `Expr.ewm`
   const parts = cleaned.split(".");
   if (parts.length >= 2) {
+    const head = parts[0]!;
     const last = parts[parts.length - 1]!;
     const lastTwo = parts.slice(-2).join(".");
     out.add(lastTwo);
-    out.add(last);
-    if (VERB_ALIASES[last]) out.add(VERB_ALIASES[last]!);
+    // Preserve qualified pack/helper lookups (`qf.diff`, `macro.vintageAsOf`, `ts.ohlcv`) without matching bare core operators.
+    const isQualifiedPack =
+      parts.length === 2 &&
+      ((PACK_NAMESPACES as readonly string[]).includes(head) || (HELPER_NAMESPACES as readonly string[]).includes(head));
+    if (!isQualifiedPack) {
+      out.add(last);
+      if (VERB_ALIASES[last]) out.add(VERB_ALIASES[last]!);
+    }
     // Namespace wildcards like `t.String` -> `t.*`, `law.unique` -> `law.*`, `build.planOf` -> `build.*`
-    const head = parts[0]!;
     if (head === "t" || head === "law" || head === "build") out.add(`${head}.*`);
     if (head === "fn" || head === "aggFn") out.add("fn.* / aggFn.*");
   }
@@ -331,6 +355,21 @@ function render(options?: GuideOptions): string {
     ...codes.map(([code, entry]) => `${code}. ${sentence(entry.when)} Fix: ${entry.fix}`),
   ];
 
+  const packGroups = PACK_NAMESPACES.map((ns) => {
+    const members = Object.keys(docPacks)
+      .filter((k) => k.startsWith(`${ns}.`))
+      .map((k) => k.slice(ns.length + 1));
+    return members.length ? `@chdf/chdf/packs/${ns} (${members.length}): ${members.join(", ")}` : "";
+  }).filter(Boolean);
+  if (packGroups.length) {
+    lines.push(
+      "",
+      "## Optional Domain Packs",
+      "Optional subpath packs (0 B core overhead; look up any function with `help(\"qf.bsGreeks\")`, `help(\"qf.*\")`, or `searchDocs(\"...\")`)",
+      ...packGroups,
+    );
+  }
+
   if (customEntries.length) {
     lines.push(
       "",
@@ -360,7 +399,7 @@ export const guide: typeof C.guide = render;
 /** Structured, frozen catalog of plain-English explanations for every chdf function, optionally merged with custom `extra` docs. */
 export const functionDocs: typeof C.functionDocs = (extra) => buildCatalog(extra);
 
-/** Look up plain-English explanation(s) by bare or qualified name (e.g. `"wavg"`, `"Frame.filter"`, `"dt.floor"`, `"ts.rollingStats"`). */
+/** Look up plain-English explanation(s) by bare or qualified name (e.g. `"wavg"`, `"Frame.filter"`, `"dt.floor"`, `"ts.rollingStats"`, `"qf.bsGreeks"`, `"qf.*"`). */
 export const lookupDoc: typeof C.lookupDoc = (name, extra) => {
   const candidates = candidateNames(name);
   if (!candidates.length) return Object.freeze([]);
@@ -369,7 +408,25 @@ export const lookupDoc: typeof C.lookupDoc = (name, extra) => {
   const exact = catalog.filter((entry) => candidates.includes(entry.name));
   if (exact.length) return Object.freeze(exact);
   const ci = catalog.filter((entry) => lowerCandidates.has(entry.name.toLowerCase()));
-  return Object.freeze(ci);
+  if (ci.length) return Object.freeze(ci);
+
+  const cleaned = candidates[0]!;
+  // Pack/helper wildcard lookup such as `qf.*`, `macro.*`, `futures.*`, `otel.*`, `ts.*`, `exact.*`
+  if (cleaned.endsWith(".*")) {
+    const prefix = cleaned.slice(0, -1).toLowerCase();
+    const matched = catalog.filter((entry) => entry.name.toLowerCase().startsWith(prefix));
+    if (matched.length) return Object.freeze(matched);
+  }
+  // Bare pack/helper function name fallback such as `bsGreeks` -> `qf.bsGreeks`, `crackSpread` -> `futures.crackSpread`
+  if (!cleaned.includes(".")) {
+    const prefixed = [...PACK_NAMESPACES, ...HELPER_NAMESPACES].map((ns) => `${ns}.${cleaned}`);
+    const lowerPrefixed = new Set(prefixed.map((c) => c.toLowerCase()));
+    const packExact = catalog.filter((entry) => prefixed.includes(entry.name));
+    if (packExact.length) return Object.freeze(packExact);
+    const packCi = catalog.filter((entry) => lowerPrefixed.has(entry.name.toLowerCase()));
+    if (packCi.length) return Object.freeze(packCi);
+  }
+  return Object.freeze([]);
 };
 
 const SEARCH_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
