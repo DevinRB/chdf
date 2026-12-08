@@ -76,6 +76,10 @@
       "types": "./dist/packs/macro.d.ts",
       "import": "./dist/packs/macro.js"
     },
+    "./packs/futures": {
+      "types": "./dist/packs/futures.d.ts",
+      "import": "./dist/packs/futures.js"
+    },
     "./ts-plugin": {
       "types": "./dist/ts-plugin.d.ts",
       "import": "./dist/ts-plugin.js",

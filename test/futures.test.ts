@@ -1,0 +1,825 @@
+// Tests for `@chdf/chdf/packs/futures` (§3.2, §5.6; decision 0126).
+// Runs against embedded ClickHouse by default, and against live ClickHouse servers when
+// `CHDF_ENGINE_URL` is set (26.8 baseline and latest).
+
+import assert from "node:assert/strict";
+import { before, test } from "node:test";
+import { Engine } from "../dogfood/engine.ts";
+import {
+  ChdfError,
+  canonicalize,
+  law,
+  loadPlan,
+  planHash,
+  t,
+  tableRef,
+} from "../src/index.ts";
+import {
+  calendarSpread,
+  cattleCrush,
+  cheapestToDeliver,
+  continuousReturns,
+  convenienceYield,
+  cotIndex,
+  crackSpread,
+  curveButterfly,
+  darkSpread,
+  futures,
+  futuresReturnDecomp,
+  oilshare,
+  panamaAdjust,
+  physicalBasis,
+  rollYield,
+  seasonalZScore,
+  sofrFutures,
+  soybeanCrush,
+  sparkSpread,
+  treasuryBasis,
+} from "../src/packs/futures.ts";
+
+const DB = "futures_pack_test";
+let db: Engine;
+
+function num(v: string | null | undefined, label = ""): number {
+  const n = Number(v);
+  assert.ok(v !== null && v !== undefined && Number.isFinite(n), `${label}: expected finite number, got ${String(v)}`);
+  return n;
+}
+
+function closeTo(actual: string | null | undefined, expected: number, tol = 1e-9, label = ""): void {
+  const n = num(actual, label);
+  const err = Math.abs(n - expected);
+  const limit = tol * Math.max(1, Math.abs(expected));
+  assert.ok(err <= limit, `${label}: expected ${expected} ± ${limit}, got ${n} (|err| = ${err})`);
+}
+
+function codeOf(fn: () => unknown): string | undefined {
+  try {
+    fn();
+    return undefined;
+  } catch (err) {
+    return err instanceof ChdfError ? err.code : undefined;
+  }
+}
+
+before(() => {
+  db = new Engine();
+  db.create(DB);
+
+  // 1. Curve & storage quotes
+  db.exec(`CREATE TABLE ${DB}.curves (
+    id UInt8,
+    front Float64,
+    belly Float64,
+    back Float64,
+    dt Float64,
+    spot Float64,
+    rate Float64,
+    storage Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.curves VALUES
+    (1, 82.0, 80.5, 79.0, 0.25, 83.0, 0.05, 0.02),
+    (2, 75.0, 77.5, 80.0, 0.50, 74.0, 0.04, 0.01),
+    (3, 80.0, 80.0, 80.0, 0.25, 80.0, 0.03, 0.00),
+    (4, 80.0, 79.0, 78.0, 0.00, 80.0, 0.04, 0.01),
+    (5,  0.0, 75.0, 76.0, 0.25,  0.0, 0.04, 0.01)`);
+
+  // 2. Active-contract daily bars with roll dates & outgoing contract closes
+  db.exec(`CREATE TABLE ${DB}.active_bars (
+    root String,
+    date Date,
+    contract String,
+    close Float64,
+    prev_contract_close Nullable(Float64)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.active_bars VALUES
+    ('CL', '2025-05-01', 'CLM5', 70.0, NULL),
+    ('CL', '2025-05-02', 'CLM5', 71.4, NULL),
+    ('CL', '2025-05-05', 'CLN5', 75.0, 72.114),
+    ('CL', '2025-05-06', 'CLN5', 76.5, NULL),
+    ('CL', '2025-05-07', 'CLQ5', 79.0, 75.735),
+    ('CL', '2025-05-08', 'CLQ5', 80.58, NULL),
+    ('NG', '2025-05-01', 'NGM5',  3.0, NULL),
+    ('NG', '2025-05-02', 'NGM5',  3.3, NULL),
+    ('NG', '2025-05-05', 'NGN5',  3.8,  3.135),
+    ('NG', '2025-05-06', 'NGN5',  3.99, NULL)`);
+
+  // 3. Commodity spread quotes (energy, ags, cattle, power)
+  db.exec(`CREATE TABLE ${DB}.commodities (
+    id UInt8,
+    crude Float64,
+    rbob Float64,
+    ho Float64,
+    beans Float64,
+    meal Float64,
+    oil_cents Float64,
+    oil_dollars Float64,
+    live_cattle Float64,
+    feeder_cattle Float64,
+    corn Float64,
+    power Float64,
+    gas Float64,
+    coal Float64,
+    carbon Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.commodities VALUES
+    (1, 75.0, 2.50, 2.60, 12.00, 350.0, 48.0, 0.48, 190.0, 250.0, 4.50, 65.0, 3.50, 4.00, 70.0),
+    (2, 80.0, 2.40, 2.80, 11.50,   0.0,  0.0, 0.00, 185.0, 240.0, 4.20, 45.0, 4.00, 3.50, 50.0)`);
+
+  // 4. SOFR futures quotes
+  db.exec(`CREATE TABLE ${DB}.sofr (
+    id UInt8,
+    price Float64,
+    rate_vol Float64,
+    t1 Float64,
+    t2 Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.sofr VALUES
+    (1, 95.25, 0.012, 1.0, 1.25),
+    (2, 96.00, 0.010, 2.0, 2.25),
+    (3, 95.50, -0.01, 1.0, 1.25)`);
+
+  // 5. Deliverable Treasury bond baskets (3 bonds per contract/date + a tie-break date)
+  db.exec(`CREATE TABLE ${DB}.treasury_baskets (
+    contract String,
+    date Date,
+    bond_id String,
+    clean_price Float64,
+    futures_price Float64,
+    cf Float64,
+    ai0 Float64,
+    ai1 Float64,
+    coupon Float64,
+    days Int32,
+    repo Float64,
+    bond_dv01 Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.treasury_baskets VALUES
+    ('TYH6', '2026-01-15', 'BOND_A',  98.50, 110.0, 0.8850, 0.50, 1.25, 0.0, 60, 0.045, 0.0620),
+    ('TYH6', '2026-01-15', 'BOND_B', 101.20, 110.0, 0.9160, 0.40, 1.30, 0.0, 60, 0.045, 0.0710),
+    ('TYH6', '2026-01-15', 'BOND_C',  96.80, 110.0, 0.8700, 0.30, 1.00, 0.0, 60, 0.045, 0.0580),
+    ('TYH6', '2026-01-16', 'BOND_Z',  99.00, 110.0, 0.8950, 0.50, 1.25, 0.0, 60, 0.045, 0.0640),
+    ('TYH6', '2026-01-16', 'BOND_A',  99.00, 110.0, 0.8950, 0.50, 1.25, 0.0, 60, 0.045, 0.0640),
+    ('TYH6', '2026-01-17', 'BOND_BAD', 99.00, 110.0, 0.0,   0.50, 1.25, 0.0,  0, 0.045, 0.0640)`);
+
+  // 6. Seasonal inventory data (6 years x 2 months for NG)
+  db.exec(`CREATE TABLE ${DB}.seasonal_storage (
+    symbol String,
+    date Date,
+    month UInt8,
+    inventory Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.seasonal_storage VALUES
+    ('NG', '2020-01-15', 1, 2800.0),
+    ('NG', '2021-01-15', 1, 3000.0),
+    ('NG', '2022-01-15', 1, 2600.0),
+    ('NG', '2023-01-15', 1, 2900.0),
+    ('NG', '2024-01-15', 1, 3100.0),
+    ('NG', '2025-01-15', 1, 3400.0),
+    ('NG', '2020-07-15', 7, 3200.0),
+    ('NG', '2021-07-15', 7, 3200.0),
+    ('NG', '2022-07-15', 7, 3300.0)`);
+
+  // 7. Weekly CFTC COT positioning
+  db.exec(`CREATE TABLE ${DB}.cot_reports (
+    market String,
+    date Date,
+    long_pos Float64,
+    short_pos Float64,
+    open_interest Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.cot_reports VALUES
+    ('CL', '2025-01-07', 250.0, 150.0, 1000.0),
+    ('CL', '2025-01-14', 300.0, 100.0, 1000.0),
+    ('CL', '2025-01-21', 200.0, 150.0, 1000.0),
+    ('CL', '2025-01-28', 275.0, 125.0, 1000.0),
+    ('CL', '2025-02-04', 200.0, 100.0,    0.0),
+    ('GC', '2025-01-07', 100.0,  50.0,  500.0),
+    ('GC', '2025-01-14', 100.0,  50.0,  500.0)`);
+});
+
+test("§5.1 [fixture]: rollYield, convenienceYield, calendarSpread, and curveButterfly match exact closed forms on ClickHouse", () => {
+  const curves = tableRef(DB, "curves", {
+    id: t.UInt8,
+    front: t.Float64,
+    belly: t.Float64,
+    back: t.Float64,
+    dt: t.Float64,
+    spot: t.Float64,
+    rate: t.Float64,
+    storage: t.Float64,
+  });
+
+  const rows = db.run(
+    curves
+      .assign((r) => {
+        const ryLog = rollYield({ frontPrice: r.front, backPrice: r.back, dt: r.dt, method: "log" });
+        const rySimple = rollYield({ frontPrice: r.front, backPrice: r.back, dt: r.dt, method: "simple" });
+        return {
+          ry_log: ryLog.annualizedRollYield,
+          ry_simple: rySimple.annualizedRollYield,
+          ry_spread: ryLog.calendarSpread,
+          regime: ryLog.regime,
+          conv_y: convenienceYield({ spot: r.spot, future: r.front, rate: r.rate, storageCost: r.storage, time: r.dt }),
+          conv_y_nostore: convenienceYield({ spot: r.spot, future: r.front, rate: r.rate, time: r.dt }),
+          cal_abs: calendarSpread({ nearPrice: r.front, farPrice: r.back }),
+          cal_rel: calendarSpread({ nearPrice: r.front, farPrice: r.back, relative: true }),
+          fly_def: curveButterfly({ front: r.front, belly: r.belly, back: r.back }),
+          fly_w: curveButterfly({ front: r.front, belly: r.belly, back: r.back, frontWeight: 0.5, bellyWeight: -1, backWeight: 0.5 }),
+        };
+      })
+      .sortBy("id"),
+  );
+
+  // Row 1: backwardation (82 > 79), dt=0.25
+  closeTo(rows[0]!.ry_log, Math.log(82 / 79) / 0.25, 1e-11, "row1 ry_log");
+  closeTo(rows[0]!.ry_simple, (82 / 79 - 1) / 0.25, 1e-12, "row1 ry_simple");
+  closeTo(rows[0]!.ry_spread, 3.0, 1e-12, "row1 calendarSpread");
+  assert.equal(rows[0]!.regime, "backwardation");
+  closeTo(rows[0]!.conv_y, 0.05 + 0.02 - Math.log(82 / 83) / 0.25, 1e-11, "row1 convenienceYield");
+  closeTo(rows[0]!.conv_y_nostore, 0.05 - Math.log(82 / 83) / 0.25, 1e-11, "row1 convenienceYield no storage");
+  closeTo(rows[0]!.cal_abs, 3.0, 1e-12, "row1 cal_abs");
+  closeTo(rows[0]!.cal_rel, 3.0 / 82.0, 1e-12, "row1 cal_rel");
+  closeTo(rows[0]!.fly_def, 82 - 2 * 80.5 + 79, 1e-12, "row1 fly_def");
+  closeTo(rows[0]!.fly_w, 0.5 * 82 - 80.5 + 0.5 * 79, 1e-12, "row1 fly_w");
+
+  // Row 2: contango (75 < 80), dt=0.5
+  closeTo(rows[1]!.ry_log, Math.log(75 / 80) / 0.5, 1e-11, "row2 ry_log");
+  closeTo(rows[1]!.ry_simple, (75 / 80 - 1) / 0.5, 1e-12, "row2 ry_simple");
+  assert.equal(rows[1]!.regime, "contango");
+  closeTo(rows[1]!.conv_y, 0.04 + 0.01 - Math.log(75 / 74) / 0.5, 1e-11, "row2 convenienceYield");
+
+  // Row 3: flat (80 == 80)
+  closeTo(rows[2]!.ry_log, 0.0, 1e-12, "row3 ry_log");
+  assert.equal(rows[2]!.regime, "flat");
+
+  // Row 4: dt == 0 -> annualizedRollYield & convenienceYield NULL
+  assert.equal(rows[3]!.ry_log, null);
+  assert.equal(rows[3]!.ry_simple, null);
+  assert.equal(rows[3]!.conv_y, null);
+  assert.equal(rows[3]!.regime, "backwardation");
+
+  // Row 5: front == 0, spot == 0 -> invalid prices NULL
+  assert.equal(rows[4]!.ry_log, null);
+  assert.equal(rows[4]!.regime, null);
+  assert.equal(rows[4]!.conv_y, null);
+  assert.equal(rows[4]!.cal_rel, null);
+});
+
+test("§5.2, S1, S17 [fixture]: continuousReturns stitches zero-jump causal returns & index, futuresReturnDecomp decomposes returns, and panamaAdjust aligns historical prices", () => {
+  const bars = tableRef(DB, "active_bars", {
+    root: t.String,
+    date: t.Date,
+    contract: t.String,
+    close: t.Float64,
+    prev_contract_close: t.Nullable(t.Float64),
+  }).expect(law.unique("root", "date"), { assume: true });
+
+  // 1. Causal continuousReturns WITH prevContractClose
+  const contPlan = bars
+    .pipe(
+      continuousReturns({
+        close: "close",
+        contract: "contract",
+        prevContractClose: "prev_contract_close",
+        by: "root",
+        orderBy: "date",
+      }),
+    )
+    .sortBy("root", "date");
+
+  const causal = contPlan.checkCausal();
+  assert.equal(causal.ok, true, `continuousReturns must be certified causal: ${JSON.stringify(causal)}`);
+  assert.deepEqual(causal.opaque, [], "continuousReturns must emit zero opaque nodes");
+
+  const contRows = db.run(contPlan);
+  const cl = contRows.filter((r) => r.root === "CL");
+  assert.equal(cl.length, 6);
+  // CL daily returns:
+  // d0 (CLM5 70.0): roll=false, ret=NULL, idx=100
+  // d1 (CLM5 71.4): roll=false, ret=71.4/70.0 - 1 = +0.02, idx=102
+  // d2 (CLN5 75.0, out=72.114): roll=true, ret=72.114/71.4 - 1 = +0.01 (NO jump from 71.4 -> 75.0!), idx=103.02
+  // d3 (CLN5 76.5): roll=false, ret=76.5/75.0 - 1 = +0.02, idx=105.0804
+  // d4 (CLQ5 79.0, out=75.735): roll=true, ret=75.735/76.5 - 1 = -0.01, idx=104.029596
+  // d5 (CLQ5 80.58): roll=false, ret=80.58/79.0 - 1 = +0.02, idx=106.11018792
+  assert.equal(cl[0]!.roll_flag, "false");
+  assert.equal(cl[0]!.return, null);
+  closeTo(cl[0]!.index_level, 100.0, 1e-10, "CL d0 idx");
+
+  assert.equal(cl[1]!.roll_flag, "false");
+  closeTo(cl[1]!.return, 0.02, 1e-12, "CL d1 ret");
+  closeTo(cl[1]!.index_level, 102.0, 1e-10, "CL d1 idx");
+
+  assert.equal(cl[2]!.roll_flag, "true");
+  closeTo(cl[2]!.return, 0.01, 1e-12, "CL d2 roll ret (no gap jump)");
+  closeTo(cl[2]!.index_level, 103.02, 1e-10, "CL d2 idx");
+
+  assert.equal(cl[3]!.roll_flag, "false");
+  closeTo(cl[3]!.return, 0.02, 1e-12, "CL d3 ret");
+  closeTo(cl[3]!.index_level, 105.0804, 1e-10, "CL d3 idx");
+
+  assert.equal(cl[4]!.roll_flag, "true");
+  closeTo(cl[4]!.return, -0.01, 1e-12, "CL d4 roll ret");
+  closeTo(cl[4]!.index_level, 104.029596, 1e-10, "CL d4 idx");
+
+  assert.equal(cl[5]!.roll_flag, "false");
+  closeTo(cl[5]!.return, 0.02, 1e-12, "CL d5 ret");
+  closeTo(cl[5]!.index_level, 106.11018792, 1e-10, "CL d5 idx");
+
+  // NG partition independently stitched:
+  // d0=3.0 (idx 100), d1=3.3 (+10%, idx 110), d2 roll out=3.135 (-5%, idx 104.5), d3=3.99 (+5%, idx 109.725)
+  const ng = contRows.filter((r) => r.root === "NG");
+  closeTo(ng[2]!.return, -0.05, 1e-12, "NG d2 roll ret");
+  closeTo(ng[3]!.index_level, 109.725, 1e-10, "NG d3 idx");
+
+  // 2. Causal continuousReturns WITHOUT prevContractClose -> 0 return on roll bar
+  const noPrevPlan = bars
+    .filter((r) => r.root.eq("CL"))
+    .pipe(continuousReturns({ close: "close", contract: "contract", by: "root", orderBy: "date", baseLevel: 1000, prefix: "er_" }))
+    .sortBy("date");
+  assert.equal(noPrevPlan.checkCausal().ok, true);
+  const noPrev = db.run(noPrevPlan);
+  assert.equal(noPrev[2]!.er_roll_flag, "true");
+  closeTo(noPrev[2]!.er_return, 0.0, 1e-12, "omitted prevContractClose roll ret = 0");
+  closeTo(noPrev[2]!.er_index_level, 1020.0, 1e-10, "omitted prevContractClose idx flat on roll");
+
+  // 3. futuresReturnDecomp (additive & multiplicative)
+  const decompRows = db.run(
+    bars
+      .filter((r) => r.root.eq("CL"))
+      .limit(1)
+      .assign(() => {
+        const add = futuresReturnDecomp({ spotReturn: 0.08, rollReturn: 0.03, collateralReturn: 0.04 });
+        const addNoCol = futuresReturnDecomp({ spotReturn: 0.08, rollReturn: -0.02 });
+        const mult = futuresReturnDecomp({ spotReturn: 0.1, rollReturn: 0.05, collateralReturn: 0.04, compounding: "multiplicative" });
+        return {
+          add_excess: add.excessReturn,
+          add_total: add.totalReturn,
+          add_nc_total: addNoCol.totalReturn,
+          mult_excess: mult.excessReturn,
+          mult_total: mult.totalReturn,
+        };
+      }),
+  );
+  closeTo(decompRows[0]!.add_excess, 0.11, 1e-12, "additive excess");
+  closeTo(decompRows[0]!.add_total, 0.15, 1e-12, "additive total");
+  closeTo(decompRows[0]!.add_nc_total, 0.06, 1e-12, "additive default collateral=0");
+  closeTo(decompRows[0]!.mult_excess, 1.1 * 1.05 - 1, 1e-12, "mult excess");
+  closeTo(decompRows[0]!.mult_total, 1.1 * 1.05 * 1.04 - 1, 1e-12, "mult total");
+
+  // 4. panamaAdjust — explicitly non-causal backward shift so latest contract stays raw
+  const panamaPlan = bars
+    .pipe(
+      panamaAdjust({
+        close: "close",
+        contract: "contract",
+        prevContractClose: "prev_contract_close",
+        by: "root",
+        orderBy: "date",
+        as: "adj_close",
+      }),
+    )
+    .sortBy("root", "date");
+
+  // Explicitly verify checkCausal flags panamaAdjust as non-causal (display only!)
+  assert.equal(panamaPlan.checkCausal().ok, false, "panamaAdjust must be flagged non-causal by checkCausal()");
+
+  const pRows = db.run(panamaPlan).filter((r) => r.root === "CL");
+  // Roll 1 gap (d2): 75.0 - 72.114 = 2.886
+  // Roll 2 gap (d4): 79.0 - 75.735 = 3.265
+  // Total gap = 6.151
+  // Latest contract (d4, d5): raw close (79.0, 80.58)
+  // Middle contract (d2, d3): close + 3.265 -> (78.265, 79.765)
+  // First contract (d0, d1): close + 6.151 -> (76.151, 77.551)
+  closeTo(pRows[0]!.adj_close, 70.0 + 6.151, 1e-12, "panama d0");
+  closeTo(pRows[1]!.adj_close, 71.4 + 6.151, 1e-12, "panama d1");
+  closeTo(pRows[2]!.adj_close, 75.0 + 3.265, 1e-12, "panama d2");
+  closeTo(pRows[3]!.adj_close, 76.5 + 3.265, 1e-12, "panama d3");
+  closeTo(pRows[4]!.adj_close, 79.0, 1e-12, "panama d4 latest raw");
+  closeTo(pRows[5]!.adj_close, 80.58, 1e-12, "panama d5 latest raw");
+  // Check roll-bar transition equals exact outgoing contract move (no jump!):
+  closeTo(String(Number(pRows[2]!.adj_close) - Number(pRows[1]!.adj_close)), 72.114 - 71.4, 1e-12, "roll 1 smooth diff");
+  closeTo(String(Number(pRows[4]!.adj_close) - Number(pRows[3]!.adj_close)), 75.735 - 76.5, 1e-12, "roll 2 smooth diff");
+});
+
+test("§5.3 [fixture]: crackSpread, soybeanCrush, oilshare, cattleCrush, sparkSpread, and darkSpread match CME conventions on ClickHouse", () => {
+  const comm = tableRef(DB, "commodities", {
+    id: t.UInt8,
+    crude: t.Float64,
+    rbob: t.Float64,
+    ho: t.Float64,
+    beans: t.Float64,
+    meal: t.Float64,
+    oil_cents: t.Float64,
+    oil_dollars: t.Float64,
+    live_cattle: t.Float64,
+    feeder_cattle: t.Float64,
+    corn: t.Float64,
+    power: t.Float64,
+    gas: t.Float64,
+    coal: t.Float64,
+    carbon: t.Float64,
+  });
+
+  const rows = db.run(
+    comm
+      .assign((r) => ({
+        crack_321: crackSpread({ preset: "3:2:1", crude: r.crude, gasoline: r.rbob, distillate: r.ho }),
+        crack_532: crackSpread({ preset: "5:3:2", crude: r.crude, gasoline: r.rbob, distillate: r.ho }),
+        crack_11: crackSpread({ preset: "1:1", crude: r.crude, product: r.rbob }),
+        crack_custom: crackSpread({ crude: r.crude, gasoline: r.rbob, distillate: r.ho, crudeRatio: 3, gasRatio: 2, distRatio: 1 }),
+        crack_bad: crackSpread({ crude: r.crude, gasoline: r.rbob, distillate: r.ho, crudeRatio: 0, gasRatio: 2, distRatio: 1 }),
+        crush_cents: soybeanCrush({ beans: r.beans, meal: r.meal, oil: r.oil_cents }),
+        crush_dollars: soybeanCrush({ beans: r.beans, meal: r.meal, oil: r.oil_dollars, oilUnits: "dollars_per_lb" }),
+        oilsh: oilshare({ meal: r.meal, oil: r.oil_cents }),
+        oilsh_dollars: oilshare({ meal: r.meal, oil: r.oil_dollars, oilUnits: "dollars_per_lb" }),
+        cattle_cwt: cattleCrush({ liveCattle: r.live_cattle, feederCattle: r.feeder_cattle, corn: r.corn }),
+        cattle_cpl: cattleCrush({ liveCattle: r.live_cattle, feederCattle: r.feeder_cattle, corn: r.corn, cattleUnits: "cents_per_lb" }),
+        spark_def: sparkSpread({ power: r.power, gas: r.gas }),
+        spark_hr: sparkSpread({ power: r.power, gas: r.gas, heatRate: 8.5 }),
+        dark_def: darkSpread({ power: r.power, coal: r.coal }),
+        dark_clean: darkSpread({ power: r.power, coal: r.coal, heatRate: 9.5, carbon: r.carbon, emissionFactor: 0.9 }),
+      }))
+      .sortBy("id"),
+  );
+
+  // Row 1: crude=75, rbob=2.50, ho=2.60
+  const exp321 = (2 * 42 * 2.5 + 42 * 2.6) / 3 - 75;
+  const exp532 = (3 * 42 * 2.5 + 2 * 42 * 2.6) / 5 - 75;
+  const exp11 = 42 * 2.5 - 75;
+  closeTo(rows[0]!.crack_321, exp321, 1e-12, "crack 3:2:1");
+  closeTo(rows[0]!.crack_532, exp532, 1e-12, "crack 5:3:2");
+  closeTo(rows[0]!.crack_11, exp11, 1e-12, "crack 1:1");
+  closeTo(rows[0]!.crack_custom, exp321, 1e-12, "crack custom == 3:2:1");
+  assert.equal(rows[0]!.crack_bad, null);
+
+  // Soybean crush: 0.022 * 350 + 0.11 * 48 - 12.00 = 7.7 + 5.28 - 12 = 0.98
+  closeTo(rows[0]!.crush_cents, 0.98, 1e-12, "soybeanCrush cents/lb");
+  closeTo(rows[0]!.crush_dollars, 0.98, 1e-12, "soybeanCrush $/lb");
+  closeTo(rows[0]!.oilsh, 5.28 / (5.28 + 7.7), 1e-12, "oilshare cents/lb");
+  closeTo(rows[0]!.oilsh_dollars, 5.28 / (5.28 + 7.7), 1e-12, "oilshare $/lb");
+  // Row 2 has meal=0, oil=0 -> oilshare NULL
+  assert.equal(rows[1]!.oilsh, null);
+
+  // Cattle crush: 12.5 * 190 - 7.5 * 250 - 50 * 4.5 = 2375 - 1875 - 225 = 275
+  closeTo(rows[0]!.cattle_cwt, 275.0, 1e-12, "cattleCrush $/cwt");
+  closeTo(rows[0]!.cattle_cpl, 275.0, 1e-12, "cattleCrush cents/lb");
+
+  // Spark & Dark spreads
+  closeTo(rows[0]!.spark_def, 65 - 7.0 * 3.5, 1e-12, "spark default");
+  closeTo(rows[0]!.spark_hr, 65 - 8.5 * 3.5, 1e-12, "spark custom heatRate");
+  closeTo(rows[0]!.dark_def, 65 - 9.0 * 4.0, 1e-12, "dark default");
+  closeTo(rows[0]!.dark_clean, 65 - 9.5 * 4.0 - 0.9 * 70.0, 1e-12, "clean dark spread");
+});
+
+test("§5.4 [fixture]: sofrFutures, treasuryBasis, and cheapestToDeliver pick highest-IRR / lowest-net-basis CTD deterministically on ClickHouse", () => {
+  const sofr = tableRef(DB, "sofr", {
+    id: t.UInt8,
+    price: t.Float64,
+    rate_vol: t.Float64,
+    t1: t.Float64,
+    t2: t.Float64,
+  });
+
+  const sofrRows = db.run(
+    sofr
+      .assign((r) => {
+        const sr3 = sofrFutures({ price: r.price, contract: "SR3", rateVol: r.rate_vol, t1: r.t1, t2: r.t2 });
+        const sr1 = sofrFutures({ price: r.price, contract: "SR1" });
+        return {
+          sr3_rate: sr3.impliedRate,
+          sr3_dv01: sr3.dv01,
+          sr3_conv: sr3.convexityAdjustment,
+          sr3_fwd: sr3.impliedForwardRate,
+          sr1_dv01: sr1.dv01,
+          sr1_conv: sr1.convexityAdjustment,
+        };
+      })
+      .sortBy("id"),
+  );
+
+  const expConv1 = 0.5 * 0.012 * 0.012 * 1.0 * 1.25;
+  closeTo(sofrRows[0]!.sr3_rate, 0.0475, 1e-12, "SR3 impliedRate");
+  closeTo(sofrRows[0]!.sr3_dv01, 25.0, 1e-12, "SR3 dv01");
+  closeTo(sofrRows[0]!.sr3_conv, expConv1, 1e-12, "SR3 convexityAdjustment");
+  closeTo(sofrRows[0]!.sr3_fwd, 0.0475 - expConv1, 1e-12, "SR3 impliedForwardRate");
+  closeTo(sofrRows[0]!.sr1_dv01, 41.67, 1e-12, "SR1 dv01");
+  closeTo(sofrRows[0]!.sr1_conv, 0.0, 1e-12, "SR1 default conv=0");
+  // Row 3 has negative rateVol -> convexityAdjustment NULL
+  assert.equal(sofrRows[2]!.sr3_conv, null);
+
+  // Treasury basis + CTD over 3-bond delivery basket
+  const baskets = tableRef(DB, "treasury_baskets", {
+    contract: t.String,
+    date: t.Date,
+    bond_id: t.String,
+    clean_price: t.Float64,
+    futures_price: t.Float64,
+    cf: t.Float64,
+    ai0: t.Float64,
+    ai1: t.Float64,
+    coupon: t.Float64,
+    days: t.Int32,
+    repo: t.Float64,
+    bond_dv01: t.Float64,
+  });
+
+  // Direct treasuryBasis verification on all rows including invalid row (cf=0, days=0)
+  const basisRows = db.run(
+    baskets
+      .assign((r) => {
+        const b = treasuryBasis({
+          cleanPrice: r.clean_price,
+          futuresPrice: r.futures_price,
+          conversionFactor: r.cf,
+          accruedSettle: r.ai0,
+          accruedDelivery: r.ai1,
+          interimCoupon: r.coupon,
+          daysToDelivery: r.days,
+          repoRate: r.repo,
+          bondDv01: r.bond_dv01,
+        });
+        return {
+          invoice: b.invoicePrice,
+          dirty: b.dirtyPrice,
+          gross: b.grossBasis,
+          irr: b.impliedRepoRate,
+          carry: b.carry,
+          net: b.netBasis,
+          fut_dv01: b.futuresDv01!,
+        };
+      })
+      .sortBy("date", "bond_id"),
+  );
+
+  // Check BOND_B (2026-01-15): clean=101.2, fut=110, cf=0.916, ai0=0.4, ai1=1.3, days=60, repo=0.045, dv01=0.071
+  const bondB = basisRows.find((r) => r.date === "2026-01-15" && r.bond_id === "BOND_B")!;
+  const expInvB = 110 * 0.916 + 1.3;
+  const expDirtyB = 101.2 + 0.4;
+  const expGrossB = 101.2 - 110 * 0.916;
+  const expIrrB = ((expInvB - expDirtyB) / expDirtyB) * (360 / 60);
+  const expCarryB = 1.3 - 0.4 - expDirtyB * 0.045 * (60 / 360);
+  const expNetB = expGrossB - expCarryB;
+  closeTo(bondB.invoice, expInvB, 1e-12, "BOND_B invoice");
+  closeTo(bondB.dirty, expDirtyB, 1e-12, "BOND_B dirty");
+  closeTo(bondB.gross, expGrossB, 1e-12, "BOND_B grossBasis");
+  closeTo(bondB.irr, expIrrB, 1e-12, "BOND_B impliedRepoRate");
+  closeTo(bondB.carry, expCarryB, 1e-12, "BOND_B carry");
+  closeTo(bondB.net, expNetB, 1e-12, "BOND_B netBasis");
+  closeTo(bondB.fut_dv01, 0.071 / 0.916, 1e-12, "BOND_B futuresDv01");
+
+  // Invalid row (2026-01-17) returns NULLs
+  const badRow = basisRows.find((r) => r.bond_id === "BOND_BAD")!;
+  assert.equal(badRow.invoice, null);
+  assert.equal(badRow.irr, null);
+  assert.equal(badRow.net, null);
+  assert.equal(badRow.fut_dv01, null);
+
+  // CTD selection by max_irr (default): BOND_B wins 2026-01-15, BOND_A beats BOND_Z by asc(bond_id) tie-break on 2026-01-16
+  const ctdIrr = db.run(
+    baskets
+      .pipe(
+        cheapestToDeliver({
+          contract: "contract",
+          date: "date",
+          bondId: "bond_id",
+          cleanPrice: "clean_price",
+          futuresPrice: "futures_price",
+          conversionFactor: "cf",
+          accruedSettle: "ai0",
+          accruedDelivery: "ai1",
+          interimCoupon: "coupon",
+          daysToDelivery: "days",
+          repoRate: "repo",
+          bondDv01: "bond_dv01",
+        }),
+      )
+      .sortBy("date"),
+  );
+  assert.equal(ctdIrr.length, 2, "invalid 2026-01-17 basket filtered out; 2 valid dates remain");
+  assert.equal(ctdIrr[0]!.bond_id, "BOND_B");
+  closeTo(ctdIrr[0]!.futures_dv01, 0.071 / 0.916, 1e-12, "CTD futures_dv01 = bond_dv01 / cf");
+  assert.equal(ctdIrr[1]!.bond_id, "BOND_A", "deterministic asc(bond_id) tie-breaker on 2026-01-16");
+
+  // CTD selection by min_net_basis also selects BOND_B on 2026-01-15
+  const ctdNet = db.run(
+    baskets
+      .pipe(
+        cheapestToDeliver({
+          contract: "contract",
+          date: "date",
+          bondId: "bond_id",
+          cleanPrice: "clean_price",
+          futuresPrice: "futures_price",
+          conversionFactor: "cf",
+          accruedSettle: "ai0",
+          accruedDelivery: "ai1",
+          interimCoupon: "coupon",
+          daysToDelivery: "days",
+          repoRate: "repo",
+          bondDv01: "bond_dv01",
+          criterion: "min_net_basis",
+        }),
+      )
+      .sortBy("date"),
+  );
+  assert.equal(ctdNet[0]!.bond_id, "BOND_B");
+  assert.equal(ctdNet[1]!.bond_id, "BOND_A");
+});
+
+test("§5.5, S1, S17 [fixture]: physicalBasis, seasonalZScore (causal), and cotIndex (causal) behave accurately on ClickHouse", () => {
+  // 1. physicalBasis
+  const curves = tableRef(DB, "curves", {
+    id: t.UInt8,
+    front: t.Float64,
+    spot: t.Float64,
+  });
+  const basisRows = db.run(
+    curves
+      .assign((r) => ({
+        pb_abs: physicalBasis({ spot: r.spot, future: r.front }),
+        pb_rel: physicalBasis({ spot: r.spot, future: r.front, relative: true }),
+      }))
+      .sortBy("id"),
+  );
+  closeTo(basisRows[0]!.pb_abs, 1.0, 1e-12, "physicalBasis abs");
+  closeTo(basisRows[0]!.pb_rel, 1.0 / 82.0, 1e-12, "physicalBasis rel");
+  assert.equal(basisRows[4]!.pb_rel, null, "physicalBasis rel NULL when future == 0");
+
+  // 2. seasonalZScore (strictly preceding years -> causal!)
+  const storage = tableRef(DB, "seasonal_storage", {
+    symbol: t.String,
+    date: t.Date,
+    month: t.UInt8,
+    inventory: t.Float64,
+  }).expect(law.unique("symbol", "month", "date"), { assume: true });
+
+  const szPlan = storage
+    .pipe(seasonalZScore({ value: "inventory", seasonKey: "month", by: "symbol", orderBy: "date", years: 5, minPeriods: 2 }))
+    .sortBy("month", "date");
+  const szCausal = szPlan.checkCausal();
+  assert.equal(szCausal.ok, true, `seasonalZScore must be certified causal: ${JSON.stringify(szCausal)}`);
+  assert.deepEqual(szCausal.opaque, []);
+
+  const szRows = db.run(szPlan);
+  const jan = szRows.filter((r) => r.month === "1");
+  // Prior years for 2020 -> 0 obs (NULL), 2021 -> 1 obs (<minPeriods=2, NULL), 2022 -> [2800, 3000] (mean=2900, std=sqrt(20000))
+  assert.equal(jan[0]!.seasonal_mean, null);
+  assert.equal(jan[1]!.seasonal_mean, null);
+  const std2022 = Math.sqrt(20000);
+  closeTo(jan[2]!.seasonal_mean, 2900.0, 1e-10, "Jan 2022 trailing mean");
+  closeTo(jan[2]!.seasonal_std, std2022, 1e-10, "Jan 2022 trailing std");
+  closeTo(jan[2]!.seasonal_z, (2600 - 2900) / std2022, 1e-10, "Jan 2022 z");
+
+  // Jan 2025 compares 3400 strictly against prior 5 Januaries [2800, 3000, 2600, 2900, 3100]:
+  // mean = 2880, sample var = (( -80)^2 + 120^2 + (-280)^2 + 20^2 + 220^2) / 4 = 148000 / 4 = 37000, std = sqrt(37000)
+  const mean2025 = 2880.0;
+  const std2025 = Math.sqrt(37000);
+  closeTo(jan[5]!.seasonal_mean, mean2025, 1e-10, "Jan 2025 5y trailing mean");
+  closeTo(jan[5]!.seasonal_std, std2025, 1e-10, "Jan 2025 5y trailing std");
+  closeTo(jan[5]!.seasonal_z, (3400 - mean2025) / std2025, 1e-10, "Jan 2025 seasonal z");
+
+  // July 2022 has prior [3200, 3200] -> std = 0 -> seasonal_z = NULL
+  const jul = szRows.filter((r) => r.month === "7");
+  closeTo(jul[2]!.seasonal_mean, 3200.0, 1e-10, "Jul 2022 mean");
+  closeTo(jul[2]!.seasonal_std, 0.0, 1e-10, "Jul 2022 std=0");
+  assert.equal(jul[2]!.seasonal_z, null, "Jul 2022 zero std -> z NULL");
+
+  // 3. cotIndex (causal!)
+  const cot = tableRef(DB, "cot_reports", {
+    market: t.String,
+    date: t.Date,
+    long_pos: t.Float64,
+    short_pos: t.Float64,
+    open_interest: t.Float64,
+  }).expect(law.unique("market", "date"), { assume: true });
+
+  const cotPlan = cot
+    .pipe(cotIndex({ long: "long_pos", short: "short_pos", openInterest: "open_interest", by: "market", orderBy: "date", rows: 4, minPeriods: 2 }))
+    .sortBy("market", "date");
+  const cotCausal = cotPlan.checkCausal();
+  assert.equal(cotCausal.ok, true, `cotIndex must be certified causal: ${JSON.stringify(cotCausal)}`);
+  assert.deepEqual(cotCausal.opaque, []);
+
+  const cotRows = db.run(cotPlan);
+  const clCot = cotRows.filter((r) => r.market === "CL");
+  // CL net_pct_oi: [0.10, 0.20, 0.05, 0.15, NULL]
+  closeTo(clCot[0]!.net_position, 100.0, 1e-12, "CL w0 net_position");
+  closeTo(clCot[0]!.net_pct_oi, 0.10, 1e-12, "CL w0 net_pct_oi");
+  assert.equal(clCot[0]!.cot_index, null, "CL w0 < minPeriods");
+  closeTo(clCot[1]!.cot_index, 1.0, 1e-12, "CL w1 max of [0.10, 0.20] -> 1.0");
+  closeTo(clCot[2]!.cot_index, 0.0, 1e-12, "CL w2 min of [0.10, 0.20, 0.05] -> 0.0");
+  closeTo(clCot[3]!.cot_index, (0.15 - 0.05) / (0.20 - 0.05), 1e-12, "CL w3 in [0.05, 0.20]");
+  assert.equal(clCot[4]!.net_pct_oi, null, "CL w4 OI=0 -> net_pct_oi NULL");
+  assert.equal(clCot[4]!.cot_index, null, "CL w4 OI=0 -> cot_index NULL");
+
+  // GC has identical net_pct_oi [0.10, 0.10] -> max == min -> cot_index NULL
+  const gcCot = cotRows.filter((r) => r.market === "GC");
+  assert.equal(gcCot[1]!.cot_index, null, "GC flat positioning -> cot_index NULL");
+});
+
+test("L1, L10, L11 [fixture]: every futures pack plan round-trips through canonicalize() + loadPlan({ mode: 'safe' }) with zero allowFunctions, namespace is frozen, and bad inputs throw E-TYPE", () => {
+  assert.equal(Object.isFrozen(futures), true);
+  assert.equal(futures.rollYield, rollYield);
+  assert.equal(futures.cheapestToDeliver, cheapestToDeliver);
+  assert.equal(futures.cotIndex, cotIndex);
+
+  const curves = tableRef(DB, "curves", {
+    id: t.UInt8,
+    front: t.Float64,
+    belly: t.Float64,
+    back: t.Float64,
+    dt: t.Float64,
+    spot: t.Float64,
+    rate: t.Float64,
+    storage: t.Float64,
+  });
+  const bars = tableRef(DB, "active_bars", {
+    root: t.String,
+    date: t.Date,
+    contract: t.String,
+    close: t.Float64,
+    prev_contract_close: t.Nullable(t.Float64),
+  }).expect(law.unique("root", "date"), { assume: true });
+  const baskets = tableRef(DB, "treasury_baskets", {
+    contract: t.String,
+    date: t.Date,
+    bond_id: t.String,
+    clean_price: t.Float64,
+    futures_price: t.Float64,
+    cf: t.Float64,
+    ai0: t.Float64,
+    ai1: t.Float64,
+    coupon: t.Float64,
+    days: t.Int32,
+    repo: t.Float64,
+    bond_dv01: t.Float64,
+  });
+  const storage = tableRef(DB, "seasonal_storage", {
+    symbol: t.String,
+    date: t.Date,
+    month: t.UInt8,
+    inventory: t.Float64,
+  }).expect(law.unique("symbol", "month", "date"), { assume: true });
+  const cot = tableRef(DB, "cot_reports", {
+    market: t.String,
+    date: t.Date,
+    long_pos: t.Float64,
+    short_pos: t.Float64,
+    open_interest: t.Float64,
+  }).expect(law.unique("market", "date"), { assume: true });
+
+  const frames = [
+    curves.assign((r) => ({
+      ry: rollYield({ frontPrice: r.front, backPrice: r.back, dt: r.dt }).annualizedRollYield,
+      cy: convenienceYield({ spot: r.spot, future: r.front, rate: r.rate, storageCost: r.storage, time: r.dt }),
+      cs: calendarSpread({ nearPrice: r.front, farPrice: r.back, relative: true }),
+      bf: curveButterfly({ front: r.front, belly: r.belly, back: r.back }),
+      rd: futuresReturnDecomp({ spotReturn: 0.05, rollReturn: 0.02, collateralReturn: 0.04 }).totalReturn,
+      ck: crackSpread({ preset: "3:2:1", crude: r.front, gasoline: 2.5, distillate: 2.6 }),
+      sb: soybeanCrush({ beans: 12, meal: 350, oil: 48 }),
+      os: oilshare({ meal: 350, oil: 48 }),
+      cc: cattleCrush({ liveCattle: 190, feederCattle: 250, corn: 4.5 }),
+      sp: sparkSpread({ power: 65, gas: 3.5 }),
+      dk: darkSpread({ power: 65, coal: 4, carbon: 70, emissionFactor: 0.9 }),
+      sf: sofrFutures({ price: 95.25, rateVol: 0.012, t1: 1, t2: 1.25 }).impliedForwardRate,
+      tb: treasuryBasis({ cleanPrice: 99, futuresPrice: 110, conversionFactor: 0.89, daysToDelivery: 60, repoRate: 0.045, bondDv01: 0.06 }).impliedRepoRate,
+      pb: physicalBasis({ spot: r.spot, future: r.front, relative: true }),
+    })),
+    bars.pipe(continuousReturns({ close: "close", contract: "contract", prevContractClose: "prev_contract_close", by: "root", orderBy: "date" })),
+    bars.pipe(panamaAdjust({ close: "close", contract: "contract", prevContractClose: "prev_contract_close", by: "root", orderBy: "date" })),
+    baskets.pipe(
+      cheapestToDeliver({
+        contract: "contract",
+        date: "date",
+        bondId: "bond_id",
+        cleanPrice: "clean_price",
+        futuresPrice: "futures_price",
+        conversionFactor: "cf",
+        daysToDelivery: "days",
+        repoRate: "repo",
+        bondDv01: "bond_dv01",
+      }),
+    ),
+    storage.pipe(seasonalZScore({ value: "inventory", seasonKey: "month", by: "symbol", orderBy: "date" })),
+    cot.pipe(cotIndex({ long: "long_pos", short: "short_pos", openInterest: "open_interest", by: "market", orderBy: "date" })),
+  ];
+
+  for (const frame of frames) {
+    const plan = frame.toIR();
+    const json = canonicalize(plan);
+    const loaded = loadPlan(json, { mode: "safe" });
+    assert.equal(planHash(loaded), planHash(plan), "safe-mode round-trip must preserve planHash with zero allowFunctions");
+  }
+
+  // Input validation checks (E-TYPE)
+  assert.equal(codeOf(() => rollYield({ frontPrice: 80, backPrice: 78, dt: 0.25, method: "bad" as never })), "E-TYPE");
+  assert.equal(codeOf(() => continuousReturns({ close: "close", contract: "contract", baseLevel: -10 })), "E-TYPE");
+  assert.equal(codeOf(() => crackSpread({ preset: "3:2:1", crude: 75 })), "E-TYPE");
+  assert.equal(codeOf(() => crackSpread({ preset: "1:1", crude: 75 })), "E-TYPE");
+  assert.equal(codeOf(() => soybeanCrush({ beans: 12, meal: 350, oil: 48, oilUnits: "bad" as never })), "E-TYPE");
+  assert.equal(codeOf(() => sofrFutures({ price: 95, contract: "SR3", rateVol: 0.01 })), "E-TYPE");
+  assert.equal(codeOf(() => cheapestToDeliver({ contract: "c", bondId: "b", cleanPrice: "p", futuresPrice: "f", conversionFactor: "cf", daysToDelivery: "d", repoRate: "r", criterion: "bad" as never })), "E-TYPE");
+  assert.equal(codeOf(() => seasonalZScore({ value: "v", seasonKey: "m", years: 1 })), "E-TYPE");
+  assert.equal(codeOf(() => cotIndex({ long: "l", short: "s", openInterest: "oi", rows: 1 })), "E-TYPE");
+});

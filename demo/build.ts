@@ -26,6 +26,8 @@ const CHDF_ENTRY_MAP: Readonly<Record<string, string>> = {
   "chdf/io": resolve(ROOT, "src/io.ts"),
   "chdf/packs/qf": resolve(ROOT, "src/packs/qf.ts"),
   "chdf/packs/otel": resolve(ROOT, "src/packs/otel.ts"),
+  "chdf/packs/macro": resolve(ROOT, "src/packs/macro.ts"),
+  "chdf/packs/futures": resolve(ROOT, "src/packs/futures.ts"),
   "chdf/seal": resolve(ROOT, "src/seal.ts"),
   "chdf/sealed": resolve(ROOT, "src/sealed.ts"),
 };
@@ -54,6 +56,8 @@ function generateExtraLibs(): { readonly outPath: string; readonly count: number
     ["file:///node_modules/chdf/io.d.ts", resolve(DIST, "io.d.ts")],
     ["file:///node_modules/chdf/packs/qf.d.ts", resolve(DIST, "packs/qf.d.ts")],
     ["file:///node_modules/chdf/packs/otel.d.ts", resolve(DIST, "packs/otel.d.ts")],
+    ["file:///node_modules/chdf/packs/macro.d.ts", resolve(DIST, "packs/macro.d.ts")],
+    ["file:///node_modules/chdf/packs/futures.d.ts", resolve(DIST, "packs/futures.d.ts")],
     ["file:///node_modules/chdf/seal.d.ts", resolve(DIST, "seal.d.ts")],
     ["file:///node_modules/chdf/sealed.d.ts", resolve(DIST, "sealed.d.ts")],
     ["file:///node_modules/chdf/guide.d.ts", resolve(DIST, "guide.d.ts")],
@@ -170,7 +174,12 @@ export async function buildDemo(options: { readonly standalone?: boolean } = {})
   readonly standalone?: { readonly outPath: string; readonly bytes: number };
 }> {
   // Step A: Ensure dist/contracts.d.ts (and companion dist/*.d.ts) exist.
-  if (!existsSync(resolve(DIST, "contracts.d.ts")) || !existsSync(resolve(DIST, "sealed.d.ts"))) {
+  if (
+    !existsSync(resolve(DIST, "contracts.d.ts")) ||
+    !existsSync(resolve(DIST, "sealed.d.ts")) ||
+    !existsSync(resolve(DIST, "packs/macro.d.ts")) ||
+    !existsSync(resolve(DIST, "packs/futures.d.ts"))
+  ) {
     console.log("dist/ declarations missing — running tools/build.ts ...");
     await buildDist();
   }

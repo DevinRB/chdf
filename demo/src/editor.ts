@@ -104,6 +104,8 @@ import type {
 } from "chdf/io";
 import type { qf as _qf } from "chdf/packs/qf";
 import type { otel as _otel } from "chdf/packs/otel";
+import type { macro as _macro } from "chdf/packs/macro";
+import type { futures as _futures } from "chdf/packs/futures";
 import type { Playground } from "./playground.catalog";
 
 declare global {
@@ -144,10 +146,14 @@ declare global {
   const ts: typeof _ts;
   /** Overflow-free exact Int256 statistics (\`exact.std\`, \`exact.var\`, \`exact.cov\`, \`exact.wavg\`). */
   const exact: typeof _exact;
-  /** Quantitative finance & volatility analytics pack (\`qf.realizedVol\`, \`qf.parkinsonVol\`, \`qf.drawdown\`, \`qf.sharpe\`, \`qf.bsGreeks\`, \`qf.vrp\`, \`qf.impliedDailyMove\`, \`qf.volDrag\`, \`qf.kellyFraction\`). */
+  /** Quantitative finance, fixed-income, credit & portfolio analytics pack (\`qf.realizedVol\`, \`qf.bsGreeks\`, \`qf.bondMetrics\`, \`qf.bondYtm\`, \`qf.creditTriangle\`, \`qf.mertonCredit\`, \`qf.volTargetWeights\`, \`qf.sharpe\`). */
   const qf: typeof _qf;
   /** OpenTelemetry traces, logs, and metrics analytics pack (\`otel.redMetrics\`, \`otel.sloSummary\`, \`otel.apdex\`, \`otel.serviceDependencies\`, \`otel.traceSummary\`, \`otel.logSummary\`, \`otel.correlateLogs\`). */
   const otel: typeof _otel;
+  /** Macro-fundamentals, regimes & debt-cycles pack (\`macro.vintageAsOf\`, \`macro.macroQuadrant\`, \`macro.debtDynamics\`, \`macro.debtServiceRatio\`, \`macro.maturityWall\`, \`macro.fedFundsImpliedMove\`, \`macro.fxCarry\`). */
+  const macro: typeof _macro;
+  /** Multi-expiry futures curves, commodity spreads & CME rates/Treasury basis pack (\`futures.rollYield\`, \`futures.continuousReturns\`, \`futures.crackSpread\`, \`futures.soybeanCrush\`, \`futures.sofrFutures\`, \`futures.cheapestToDeliver\`, \`futures.cotIndex\`). */
+  const futures: typeof _futures;
   /** Zero-network local execution over a fetched Table. */
   const toLocal: typeof _toLocal;
   /** Parse RFC-4180 CSV text into an immutable Table for \`toLocal()\` (0 B network). */
@@ -613,6 +619,8 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "exact",
   "qf",
   "otel",
+  "macro",
+  "futures",
   "toLocal",
   "fromCsv",
   "fromTsv",

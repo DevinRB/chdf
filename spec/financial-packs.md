@@ -120,7 +120,7 @@ Published at `"./packs/macro"` (`src/packs/macro.ts`, `dist/packs/macro.js`, `di
 
 ## 5. Phase 3 — `@chdf/chdf/packs/futures` (Curves, Carry, Commodity Spreads & CME Rates Futures)
 
-*Status: Planned (Decision 0126).*  
+*Status: Implemented (Decision 0126).*  
 Published at `"./packs/futures"` (`src/packs/futures.ts`, `dist/packs/futures.js`, `dist/packs/futures.d.ts`).
 
 ### 5.1 Curve Economics & Storage
@@ -176,7 +176,7 @@ Published at `"./packs/futures"` (`src/packs/futures.ts`, `dist/packs/futures.js
 | **Step 0** | Specification & roadmap | `0123` | `spec/financial-packs.md`, `spec/spec.md` §3.2 cross-reference | Implemented |
 | **Phase 1** | `@chdf/chdf/packs/qf` | `0124` | Fixed-income, credit, and risk-parity extensions in `src/packs/qf.ts`, `tools/build.ts`, `test/qf.test.ts`, `test/pack.test.ts` | Implemented (Decision 0124) |
 | **Phase 2** | `@chdf/chdf/packs/macro` | `0125` | `src/packs/macro.ts`, `package.json` export, `tools/build.ts`, `test/macro.test.ts`, `test/pack.test.ts` | Implemented (Decision 0125) |
-| **Phase 3** | `@chdf/chdf/packs/futures` + Playground | `0126` | `src/packs/futures.ts`, `package.json` export, `tools/build.ts`, `test/futures.test.ts`, `test/pack.test.ts`, Playground `macro`/`futures` demos & E2E | Planned |
+| **Phase 3** | `@chdf/chdf/packs/futures` + Playground | `0126` | `src/packs/futures.ts`, `package.json` export, `tools/build.ts`, `test/futures.test.ts`, `test/pack.test.ts`, Playground `macro`/`futures` demos & E2E | Implemented (Decision 0126) |
 
 ---
 

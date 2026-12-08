@@ -3752,11 +3752,15 @@ class PlaygroundApp {
           ],
         },
         {
-          group: "Domain Packs (qf & otel)",
+          group: "Domain Packs (qf, macro, futures & otel)",
           items: [
             { label: "qf.realizedVol({ price, rows })", insert: '.pipe(qf.realizedVol({ price: "price", orderBy: "date", by: "symbol", rows: 21 }))', desc: "Annualized rolling realized volatility (also qf.parkinsonVol, qf.drawdown, qf.sharpe)" },
             { label: "qf.bsGreeks({ spot, strike, ... })", insert: 'qf.bsGreeks({ spot: r.spot, strike: r.strike, time: r.ttm, rate: 0.045, vol: r.iv, kind: "call" })', desc: "Closed-form Black-Scholes price & Greeks (delta, gamma, vega, theta, vanna, volga)" },
-            { label: "qf.vrp({ impliedVol, realizedVol })", insert: "qf.vrp({ impliedVol: r.iv, realizedVol: r.rv })", desc: "Implied vs realized volatility risk premium (also qf.impliedDailyMove, qf.volDrag, qf.kellyFraction)" },
+            { label: "qf.bondMetrics({ couponRate, yield, maturity })", insert: "qf.bondMetrics({ couponRate: 0.05, yield: 0.045, maturity: 10 })", desc: "Fixed-income price, duration, DV01 & convexity (also qf.bondYtm, qf.creditTriangle, qf.mertonCredit)" },
+            { label: "macro.debtDynamics({ debtToGdp, nominalRate, nominalGrowth })", insert: "macro.debtDynamics({ debtToGdp: r.debt_to_gdp, nominalRate: r.rate, nominalGrowth: r.growth, primaryBalance: r.pb })", desc: "Sovereign/sector r - g snowball & stabilizing primary balance (also macro.debtServiceRatio, macro.maturityWall)" },
+            { label: "macro.macroQuadrant({ growth, inflation })", insert: "macro.macroQuadrant({ growth: r.growth, inflation: r.inflation })", desc: "2x2 growth x inflation regime classifier (also macro.vintageAsOf, macro.fedFundsImpliedMove, macro.fxCarry)" },
+            { label: "futures.crackSpread({ preset: '3:2:1', ... })", insert: 'futures.crackSpread({ preset: "3:2:1", crude: r.crude, gasoline: r.rbob, distillate: r.ho })', desc: "CME refinery crack margin in $/bbl (also futures.rollYield, futures.soybeanCrush, futures.oilshare, futures.cattleCrush)" },
+            { label: "futures.cheapestToDeliver({ contract, bondId, ... })", insert: '.pipe(futures.cheapestToDeliver({ contract: "contract", bondId: "bond_id", cleanPrice: "clean", futuresPrice: "fut_px", conversionFactor: "cf", daysToDelivery: "days", repoRate: "repo", bondDv01: "dv01" }))', desc: "CME Treasury futures delivery basis & deterministic CTD bond selection (also futures.sofrFutures, futures.continuousReturns, futures.cotIndex)" },
             { label: "otel.redMetrics({ by })", insert: '.pipe(otel.redMetrics({ by: ["ServiceName"] }))', desc: "OpenTelemetry Rate, Errors & Duration (avg/p50/p95/p99 ms) from trace spans" },
             { label: "otel.serviceDependencies(spans)", insert: "otel.serviceDependencies(spans)", desc: "Self-join parent/child OTel spans into caller -> callee dependency graph" },
             { label: "otel.sloSummary({ objective, maxLatencyMs })", insert: '.pipe(otel.sloSummary({ by: ["ServiceName"], objective: 0.99, maxLatencyMs: 250 }))', desc: "SLI attainment, burn rate, and remaining error budget (also otel.apdex, otel.traceSummary)" },
