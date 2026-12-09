@@ -438,6 +438,7 @@ Each verb is defined by four properties: output schema, effect on row order, eff
 | `union` | same | none | Input schemas must match in column names and types. |
 | `latestBy` | same | none | S10 |
 | `pipe(fn)` | whatever `fn` returns | — | Extension point for reusable transforms (§5.6). |
+| `tap` | same | kept | Calls `fn(frame)` synchronously for inspection and returns `frame` unchanged (L1, L10, decision 0133). |
 | `untyped`, `typed` | dynamic / as stated | kept | Toggles static schema typing for generic code. Has no effect on the plan. |
 
 **Ergonomic shorthand (decision 0080, §3.1 rule 7).** All shorthands expand immediately to core plan nodes when called:
@@ -575,7 +576,7 @@ Iterative pack algorithms MUST return structured diagnostics (for example, `{ va
 
 ### 5.7 Local execution
 
-`toLocal(table)` (exported from `chdf`, §3.2, decisions 0097, 0118, 0122, 0129) executes a fixed, parity-tested subset of verbs in memory over an already fetched `Table`: `filter`, `select`, `drop`, `rename`, `assign`, `distinct`, `sortBy`, `limit` (with optional `offset`), `head`, `show`, `pipe`, `untyped`, `typed`, `info`, `describe`, `groupBy().agg()` and partition `.over()` windows with `count`, `sum`, `min`, `max`, `mean`, `std`, `var`, `cov`, `corr`, and `wavg`, built-ins (`str.*`, `ln`, `exp`, `sqrt`, `erf`, `erfc`, `round`, `dt.year`, `dt.month`, `dt.day`, `dt.hour`, `dt.minute`, `dt.second`, `dt.diff`, `arr.len`, `arr.at`, `arr.contains`, `arr.map`, `arr.filter`, `arr.sum`), and `join`/`leftJoin` (`inner`, `left`, `semi`, `anti` over scalar equi-join keys). Every supported operation is parity-tested against ClickHouse on the fixture suite. Unsupported verbs or kernels fail with `E-UNSUPPORTED-LOCAL`. `toLocal()` is not intended as a general local SQL engine.
+`toLocal(table)` (exported from `chdf`, §3.2, decisions 0097, 0118, 0122, 0129, 0133) executes a fixed, parity-tested subset of verbs in memory over an already fetched `Table`: `filter`, `select`, `drop`, `rename`, `assign`, `distinct`, `sortBy`, `limit` (with optional `offset`), `head`, `show`, `pipe`, `tap`, `untyped`, `typed`, `info`, `describe`, `groupBy().agg()` and partition `.over()` windows with `count`, `sum`, `min`, `max`, `mean`, `std`, `var`, `cov`, `corr`, and `wavg`, built-ins (`str.*`, `ln`, `exp`, `sqrt`, `erf`, `erfc`, `round`, `dt.year`, `dt.month`, `dt.day`, `dt.hour`, `dt.minute`, `dt.second`, `dt.diff`, `arr.len`, `arr.at`, `arr.contains`, `arr.map`, `arr.filter`, `arr.sum`), and `join`/`leftJoin` (`inner`, `left`, `semi`, `anti` over scalar equi-join keys). Every supported operation is parity-tested against ClickHouse on the fixture suite. Unsupported verbs or kernels fail with `E-UNSUPPORTED-LOCAL`. `toLocal()` is not intended as a general local SQL engine.
 
 ---
 
@@ -718,7 +719,7 @@ Roles describe what a column *means*—which clock it represents or what kind of
 | `pipe(fn)` | Same as the verbs executed inside `fn`: `pipe(fn)` is equivalent to `fn(frame)`. | Same. |
 | `fn.*`, `sql` | Dropped for their outputs. | Dropped. |
 | `withRoles` | Declared roles replace earlier ones from this point onward and count as annotated. Changing `eventTime` drops roles tied to the previous `eventTime` unless re-declared; changing `entityKeys` drops row-uniqueness roles tied to the previous `entityKeys` unless re-declared. | Same, replaced per column. |
-| `expect`, `cached`, `bind`, `untyped`, `typed` | Unchanged. | Unchanged. |
+| `expect`, `cached`, `bind`, `tap`, `untyped`, `typed` | Unchanged. | Unchanged. |
 
 This table summarizes `spec/data/verbs.json`, which is the normative table tested by the L12 property suite (§14). The cross-verb rules shared across rows are specified below (decision 0047):
 

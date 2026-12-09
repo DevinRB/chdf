@@ -561,6 +561,24 @@ test("§5.7, L10, decision 0129 [fixture]: LocalFrame.pipe(), untyped(), typed()
   assert.equal(piped.collect().numRows, 3);
   assert.equal(codeOf(() => lf.pipe("not-a-fn" as never)), "E-TYPE");
 
+  // tap() invokes callback synchronously with exact LocalFrame and returns exact `this` (L1, L10, decision 0133)
+  let tappedRef: unknown;
+  let tappedCols: readonly string[] = [];
+  let tappedRows = 0n;
+  const filtered = lf.filter((r) => r.qty.ge(20));
+  const afterTap = filtered.tap((f) => {
+    tappedRef = f;
+    tappedCols = f.info().fields.map((col) => col.name);
+    tappedRows = f.describe().rows;
+  });
+  assert.equal(afterTap, filtered);
+  assert.equal(tappedRef, filtered);
+  assert.deepEqual(tappedCols, ["sym", "px", "qty"]);
+  assert.equal(tappedRows, 3n);
+  assert.equal(afterTap.collect().numRows, 3);
+  assert.equal(codeOf(() => lf.tap("not-a-fn" as never)), "E-TYPE");
+  assert.equal(codeOf(() => (lf as any).tap(() => {}, "extra")), "E-TYPE");
+
   // info() returns pure synchronous FrameInfo with formatted table
   const info = lf.info();
   assert.ok(Object.isFrozen(info));

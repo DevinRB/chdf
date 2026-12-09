@@ -159,6 +159,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Frame.union": () => probe.union(probe.filter((r) => r.b), probe.limit(1)),
   "Frame.latestBy": () => probe.latestBy({ key: ["s", "e"], orderBy: ["ts", { by: "n", dir: "desc" }] }),
   "Frame.pipe": () => probe.pipe((frame) => frame.limit(1)),
+  "Frame.tap": () => probe.tap((frame) => { frame.info(); }),
   "Frame.untyped": () => probe.untyped(),
   "Frame.typed": () => probe.typed<{ n: { dtype: { t: "any" }; nullable: boolean } }>(),
   "Frame.bind": () => probe.filter((r) => r.n.gt(param("least"))).bind({ least: 1 }),

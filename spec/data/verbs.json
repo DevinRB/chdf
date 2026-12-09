@@ -192,6 +192,15 @@
       "staging": null
     },
     {
+      "name": "tap",
+      "schema": "same",
+      "order": "kept",
+      "notes": "Calls `fn(frame)` synchronously for inspection and returns `frame` unchanged (L1, L10, decision 0133).",
+      "clocks": "Unchanged.",
+      "measures": "Unchanged.",
+      "staging": null
+    },
+    {
       "name": "untyped",
       "schema": "dynamic / as stated",
       "order": "kept",

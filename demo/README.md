@@ -1,6 +1,6 @@
 # chdf Interactive Playground
 
-Static browser playground for `chdf`, pairing Monaco Editor (wired to generated `chdf pull` `.d.ts` declarations for TypeScript autocomplete and diagnostics) with a 10-step lifecycle walkthrough (**Explore & Research → Declarative → Stamp & Publish → Domain Packs**) and 14 standalone recipes covering `@chdf/chdf/packs/qf`, `@chdf/chdf/packs/macro`, `@chdf/chdf/packs/futures`, and `@chdf/chdf/packs/otel`.
+Static browser playground for `chdf`, pairing Monaco Editor (wired to generated `chdf pull` `.d.ts` declarations for TypeScript autocomplete and diagnostics) with an 11-step lifecycle walkthrough (**Explore & Research → Declarative → Stamp & Publish → Domain Packs**, covering `qf`, `otel`, `macro`, and `futures`) and 14 standalone recipes covering `@chdf/chdf/packs/qf`, `@chdf/chdf/packs/macro`, `@chdf/chdf/packs/futures`, and `@chdf/chdf/packs/otel`.
 
 ## Running locally
 
@@ -87,7 +87,7 @@ node demo/pull-playground.ts
 
 ## End-to-end verification
 
-The Playwright test suite in [`demo/e2e.py`](e2e.py) verifies Monaco TypeScript autocomplete, zero unexpected diagnostics across all 8 lessons and 6 recipes, live ClickHouse Playground execution, offline behavior, and `/chdf` subpath hosting. Requires Python 3 and Playwright with Chromium:
+The Playwright test suite in [`demo/e2e.py`](e2e.py) verifies Monaco TypeScript autocomplete, zero unexpected diagnostics across all 11 lessons and 14 recipes, live ClickHouse Playground execution, offline behavior, and `/chdf` subpath hosting. Requires Python 3 and Playwright with Chromium:
 
 ```bash
 python3 demo/e2e.py --offline           # deterministic checks with zero external network calls
