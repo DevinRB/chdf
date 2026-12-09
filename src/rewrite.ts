@@ -89,6 +89,7 @@ const isDroppable = (root: Node, failable: (expr: Node) => boolean, allowAgg = f
   !walkExpr(root, (n) => n.kind !== undefined && (NON_DROPPABLE.test(n.kind) || (!allowAgg && n.kind === "agg"))) && !failable(root);
 
 function renamed(root: Node, names: ReadonlyMap<string, string>): Node {
+  if (!walkExpr(root, (n) => n.kind === "col" && !n.side && names.has(n.name!) && names.get(n.name!) !== n.name)) return root;
   const copy = (value: unknown): unknown => {
     if (value === null || typeof value !== "object") return value;
     if (Array.isArray(value)) return Object.freeze(value.map(copy));
@@ -150,12 +151,18 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
     origin.set(frozen, Object.freeze({ at: where, below }));
     return frozen;
   };
+  const knownSafe = new WeakSet<Node>();
   const ask: Context = {
     names: (node) => context.names(written(node)),
-    failable: (predicate) => context.failable(predicate),
+    failable: (predicate) => (knownSafe.has(predicate) ? false : context.failable(predicate)),
     colKind: context.colKind ? (node, name) => context.colKind!(written(node), name) : undefined,
     canSemi: context.canSemi ? (join, deduped) => context.canSemi!(written(join) as Join, deduped) : undefined,
     canPruneAsofRight: context.canPruneAsofRight ? (asof) => context.canPruneAsofRight!(written(asof) as AsofJoin) : undefined,
+  };
+  const renameExpr = (expr: Node, names: ReadonlyMap<string, string>): Node => {
+    const out = renamed(expr, names);
+    if (out !== expr && !ask.failable(expr)) knownSafe.add(out);
+    return out;
   };
   const tops = new Map<PlanNode, number>();
   const seenNodes = new WeakSet<PlanNode>();
@@ -195,9 +202,7 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
           if (moved.size) origin.set(now, Object.freeze({ at: { place: places[i]!, verb }, below: moved }));
         }
       } else if (key && below !== was) now = made({ ...node, [key]: below! } as PlanNode, node);
-      if (now.kind === "filter" && now.source.kind === "join") now = pushed(now, { place: places[i]!, verb }, now.source, { place: places[i + 1]!, verb: verb - 1 });
-      else if (now.kind === "filter" && now.source.kind === "asofJoin" && rules === RULES) now = pushedAsof(now, { place: places[i]!, verb }, now.source, { place: places[i + 1]!, verb: verb - 1 });
-      else if (now.kind === "filter" && now.source.kind === "project" && rules === RULES) now = pushedWindow(now, { place: places[i]!, verb }, now.source, { place: places[i + 1]!, verb: verb - 1 });
+      if (now.kind === "filter") now = pushDown(now, { place: places[i]!, verb }, { place: places[i + 1]!, verb: verb - 1 }, false, true);
       if (seenNodes.has(now)) sharedNodes.add(now);
       else seenNodes.add(now);
       below = now;
@@ -252,8 +257,21 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
           ...splitAnd(node.rhs, { place: { up: place.place, key: "rhs" }, verb: place.verb }),
         ]
       : [[node, place]];
-  /** Pass 2 widened scan predicate pushdown below a windowed projection (T3, S18, L3, decision 0090). */
-  const pushedWindow = (filter: Filter, here: At, project: Project, projAt: At): PlanNode => {
+  const canCascade = (node: PlanNode): boolean => {
+    let cur = node;
+    while (cur.kind === "annotate" || cur.kind === "expect") cur = cur.source;
+    return cur.kind === "project" || cur.kind === "drop" || cur.kind === "rename" || cur.kind === "join" || cur.kind === "asofJoin";
+  };
+  const childAtOf = (parent: PlanNode, parentAt: At, key: "source" | "left" | "right", ch: PlanNode): At => {
+    const known = origin.get(ch)?.at ?? origin.get(parent)?.below.get(key);
+    if (known) return known;
+    return at(parentAt.place, key, key === "right" ? tops.get(written(ch))! : parentAt.verb - 1);
+  };
+  const predAtOf = (filter: Filter, here: At, i: number): At =>
+    origin.get(filter)?.below.get(`predicates/${i}`) ?? at({ up: here.place, key: "predicates" }, i, here.verb);
+
+  /** Pass 2 pushdown across a projection: exact pass-through move for pure projections, widened/partition scan pushdown for windowed projections (T3, S18, L3, decision 0090, #395). */
+  const pushedProject = (filter: Filter, here: At, project: Project, projAt: At, isCopy: boolean, allowJoin: boolean): PlanNode => {
     const windows: Extract<Node, { kind: "window" | "shift" }>[] = [];
     for (const [, expr] of project.exprs) {
       if (ask.failable(expr)) return filter;
@@ -261,7 +279,6 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
         if (n.kind === "window" || n.kind === "shift") windows.push(n as Extract<Node, { kind: "window" | "shift" }>);
       });
     }
-    if (!windows.length) return filter;
     const inNames = ask.names(project.source);
     const passThrough = new Map<string, string>();
     if (project.mode === "assign") {
@@ -271,6 +288,43 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
     for (const [name, expr] of project.exprs) {
       if (expr.kind === "col" && !expr.side) passThrough.set(name, expr.name);
     }
+
+    const projWhere = origin.get(project)?.at ?? projAt;
+    const projOriginBelow = origin.get(project)?.below;
+    const subChildAt = childAtOf(project, projWhere, "source", project.source);
+
+    // Pure (non-windowed) projection: push predicates referencing only pass-through columns below `project` when a downstream barrier/stage can consume them (#395).
+    if (!windows.length) {
+      if (!isCopy && !canCascade(project.source)) return filter;
+      const moved: (readonly [Node, At])[] = [];
+      const kept: (readonly [Node, At])[] = [];
+      const canMove = (expr: Node): boolean => {
+        const cols = reads(expr);
+        return cols !== undefined && [...cols].every((c) => passThrough.has(c));
+      };
+      filter.predicates.forEach((predicate, i) => {
+        const pAt = predAtOf(filter, here, i);
+        if (canMove(predicate)) {
+          moved.push([renameExpr(predicate, passThrough), pAt]);
+        } else if (predicate.kind === "bin" && predicate.op === "AND") {
+          for (const [conj, conjAt] of splitAnd(predicate, pAt)) {
+            if (canMove(conj)) moved.push([renameExpr(conj, passThrough), conjAt]);
+            else kept.push([conj, conjAt]);
+          }
+        } else {
+          kept.push([predicate, pAt]);
+        }
+      });
+      if (!moved.length) return filter;
+      const subSteps = new Map<string, At>(moved.map(([, cAt], j) => [`predicates/${j}`, cAt]));
+      if (!origin.has(project.source)) subSteps.set("source", subChildAt);
+      let sub: PlanNode = record({ kind: "filter", source: project.source, predicates: Object.freeze(moved.map(([p]) => p)) }, project.source, here, subSteps);
+      if (sub.kind === "filter") sub = pushDown(sub, here, subChildAt, isCopy, allowJoin);
+      const nextProj = record({ ...project, source: sub }, project, projWhere, projOriginBelow);
+      if (!kept.length || isCopy) return nextProj;
+      return record({ ...filter, source: nextProj, predicates: Object.freeze(kept.map(([p]) => p)) }, filter, here, new Map(kept.map(([, kAt], j) => [`predicates/${j}`, kAt])));
+    }
+
     // Common non-float partition columns across every window/shift in this projection.
     let commonBy: Set<string> | undefined;
     for (const w of windows) {
@@ -323,19 +377,19 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
       allBoundedTime = false;
     }
 
-    const predicatesAt = { place: { up: here.place, key: "predicates" }, verb: here.verb };
-    const placed = (i: number): At => origin.get(filter)?.below.get(`predicates/${i}`) ?? at(predicatesAt.place, i, here.verb);
     const toPush: (readonly [Node, At])[] = [];
+    let allExactPartition = true;
 
     filter.predicates.forEach((predicate, i) => {
-      for (const [conj, conjAt] of splitAnd(predicate, placed(i))) {
-        if (ask.failable(conj) || unsafeCopy(conj)) continue;
+      for (const [conj, conjAt] of splitAnd(predicate, predAtOf(filter, here, i))) {
+        if (ask.failable(conj) || unsafeCopy(conj)) { allExactPartition = false; continue; }
         const cols = reads(conj);
-        if (!cols || !cols.size) continue;
+        if (!cols || !cols.size) { allExactPartition = false; continue; }
         if (commonBy && commonBy.size && [...cols].every((c) => { const inc = passThrough.get(c); return inc !== undefined && commonBy!.has(inc); })) {
-          toPush.push([renamed(conj, passThrough), conjAt]);
+          toPush.push([renameExpr(conj, passThrough), conjAt]);
           continue;
         }
+        allExactPartition = false;
         if (!backTimeCol || conj.kind !== "bin") continue;
         const { op, lhs, rhs } = conj;
         const lCol = lhs.kind === "col" && !lhs.side ? passThrough.get(lhs.name) : undefined;
@@ -345,8 +399,11 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
         if (!colSide) continue;
         const litNode = (colSide === "lhs" ? rhs : lhs) as Extract<Node, { kind: "lit" }>;
         const colNode = Object.freeze({ kind: "col" as const, name: backTimeCol });
-        const mkBin = (binOp: "LT" | "LTE" | "GT" | "GTE", litVal: Node): Node =>
-          Object.freeze(colSide === "lhs" ? { kind: "bin" as const, op: binOp, lhs: colNode, rhs: litVal } : { kind: "bin" as const, op: binOp, lhs: litVal, rhs: colNode });
+        const mkBin = (binOp: "LT" | "LTE" | "GT" | "GTE", litVal: Node): Node => {
+          const out: Node = Object.freeze(colSide === "lhs" ? { kind: "bin" as const, op: binOp, lhs: colNode, rhs: litVal } : { kind: "bin" as const, op: binOp, lhs: litVal, rhs: colNode });
+          knownSafe.add(out);
+          return out;
+        };
         // Upper time bound (safe for all backward windows on ts ASC NULLS LAST).
         const isUpper = (colSide === "lhs" && (op === "LT" || op === "LTE" || op === "EQ")) || (colSide === "rhs" && (op === "GT" || op === "GTE" || op === "EQ"));
         if (isUpper) {
@@ -363,47 +420,48 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
     });
 
     if (!toPush.length) return filter;
-    const projWhere = origin.get(project)?.at ?? projAt;
-    const projOriginBelow = origin.get(project)?.below;
     const subSteps = new Map<string, At>(toPush.map(([, cAt], j) => [`predicates/${j}`, cAt]));
-    if (!origin.has(project.source)) {
-      subSteps.set("source", projOriginBelow?.get("source") ?? at(projWhere.place, "source", projWhere.verb - 1));
-    }
+    if (!origin.has(project.source)) subSteps.set("source", subChildAt);
     let sub: PlanNode = record({ kind: "filter", source: project.source, predicates: Object.freeze(toPush.map(([p]) => p)) }, project.source, here, subSteps);
-    // Cascade the pushed scan filter into an underlying join or asofJoin when directly adjacent.
-    if (sub.kind === "filter" && sub.source.kind === "join") {
-      const jAt = origin.get(sub.source)?.at ?? subSteps.get("source") ?? at(projWhere.place, "source", projWhere.verb - 1);
-      sub = pushed(sub, here, sub.source, jAt);
-    } else if (sub.kind === "filter" && sub.source.kind === "asofJoin") {
-      const aAt = origin.get(sub.source)?.at ?? subSteps.get("source") ?? at(projWhere.place, "source", projWhere.verb - 1);
-      sub = pushedAsof(sub, here, sub.source, aAt);
-    }
+    // Cascade the pushed scan filter through stacked windows, drop/rename/pure projects, and underlying joins.
+    if (sub.kind === "filter") sub = pushDown(sub, here, subChildAt, true, allowJoin);
     const nextProj = record({ ...project, source: sub }, project, projWhere, projOriginBelow);
+    // For synthetic scan copies already guarded by an outer filter above, avoid duplicating exact partition-key filters on every intermediate window stage.
+    if (isCopy && allExactPartition) return nextProj;
     return record({ ...filter, source: nextProj }, filter, here, origin.get(filter)?.below);
   };
-  const pushedAsof = (filter: Filter, here: At, asof: AsofJoin, asofAt: At): PlanNode => {
+  const pushedAsof = (filter: Filter, here: At, asof: AsofJoin, asofAt: At, isCopy: boolean): PlanNode => {
     const leftNames = new Set(ask.names(asof.left));
-    const pushLeft: number[] = [];
-    filter.predicates.forEach((predicate, i) => {
+    const canLeft = (predicate: Node): boolean => {
       const names = reads(predicate);
-      if (names && [...names].every((name) => leftNames.has(name)) && (asof.how === "left" || !ask.failable(predicate))) pushLeft.push(i);
+      return names !== undefined && [...names].every((name) => leftNames.has(name)) && (asof.how === "left" || !ask.failable(predicate));
+    };
+    const pushLeft: (readonly [Node, At])[] = [];
+    const kept: (readonly [Node, At])[] = [];
+    filter.predicates.forEach((predicate, i) => {
+      const pAt = predAtOf(filter, here, i);
+      if (canLeft(predicate)) pushLeft.push([predicate, pAt]);
+      else if (predicate.kind === "bin" && predicate.op === "AND") {
+        for (const [conj, conjAt] of splitAnd(predicate, pAt)) {
+          if (canLeft(conj)) pushLeft.push([conj, conjAt]);
+          else kept.push([conj, conjAt]);
+        }
+      } else kept.push([predicate, pAt]);
     });
     if (!pushLeft.length) return filter;
-    const predicatesAt = { place: { up: here.place, key: "predicates" }, verb: here.verb };
-    const placed = (i: number): At => origin.get(filter)?.below.get(`predicates/${i}`) ?? at(predicatesAt.place, i, here.verb);
     const where = origin.get(asof)?.at ?? asofAt;
-    const moved = new Set(pushLeft);
-    const steps = new Map<string, At>(pushLeft.map((i, j) => [`predicates/${j}`, placed(i)]));
-    if (!origin.has(asof.left)) steps.set("source", at(where.place, "left", where.verb - 1));
-    const left = record({ kind: "filter", source: asof.left, predicates: Object.freeze(pushLeft.map((i) => filter.predicates[i]!)) }, asof.left, here, steps);
+    const leftAt = childAtOf(asof, where, "left", asof.left);
+    const steps = new Map<string, At>(pushLeft.map(([, pAt], j) => [`predicates/${j}`, pAt]));
+    if (!origin.has(asof.left)) steps.set("source", leftAt);
+    let left: PlanNode = record({ kind: "filter", source: asof.left, predicates: Object.freeze(pushLeft.map(([p]) => p)) }, asof.left, here, steps);
+    if (left.kind === "filter") left = pushDown(left, here, leftAt, isCopy, false);
     const joined: AsofJoin = { ...asof, left };
-    const kept = filter.predicates.map((predicate, i) => [i, predicate] as const).filter(([i]) => !moved.has(i));
     const carried = origin.get(asof)?.below;
-    if (!kept.length) return record(joined, asof, where, carried);
+    if (!kept.length || isCopy) return record(joined, asof, where, carried);
     const nextAsof = origin.has(asof) ? record(joined, asof, where, carried) : made(joined, asof);
-    return record({ ...filter, source: nextAsof, predicates: Object.freeze(kept.map(([, predicate]) => predicate)) }, filter, here, new Map(kept.map(([i], j) => [`predicates/${j}`, placed(i)])));
+    return record({ ...filter, source: nextAsof, predicates: Object.freeze(kept.map(([p]) => p)) }, filter, here, new Map(kept.map(([, kAt], j) => [`predicates/${j}`, kAt])));
   };
-  const pushed = (filter: Filter, here: At, join: Join, joinAt: At): PlanNode => {
+  const pushed = (filter: Filter, here: At, join: Join, joinAt: At, isCopy: boolean): PlanNode => {
     const predicatesAt = { place: { up: here.place, key: "predicates" }, verb: here.verb };
     for (const rule of rules) {
       const push = rule(filter, join, ask);
@@ -415,18 +473,41 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
       const into = (side: "left" | "right", predicates: readonly (readonly [number, Node])[]): PlanNode => {
         const input = join[side];
         if (!predicates.length) return input;
+        const sideAt = childAtOf(join, where, side, input);
         const steps = new Map<string, At>(predicates.map(([i], j) => [`predicates/${j}`, placed(i)]));
-        if (!origin.has(input)) steps.set("source", at(where.place, side, side === "left" ? where.verb - 1 : tops.get((written(join) as Join).right)!));
-        return record({ kind: "filter", source: input, predicates: Object.freeze(predicates.map(([, predicate]) => predicate)) }, input, here, steps);
+        if (!origin.has(input)) steps.set("source", sideAt);
+        let sub: PlanNode = record({ kind: "filter", source: input, predicates: Object.freeze(predicates.map(([, predicate]) => predicate)) }, input, here, steps);
+        if (rules === RULES && sub.kind === "filter") sub = pushDown(sub, here, sideAt, isCopy, false);
+        return sub;
       };
       const left = into("left", push.left.map((i) => [i, filter.predicates[i]!] as const));
       const right = into("right", push.right);
       const joined: Join = { ...join, left, right, ...(push.how ? { how: push.how } : {}) };
       const kept = filter.predicates.map((predicate, i) => [i, predicate] as const).filter(([i]) => !moved.has(i));
       const carried = origin.get(join)?.below;
-      if (!kept.length) return record(joined, join, where, carried);
+      if (!kept.length || isCopy) return record(joined, join, where, carried);
       join = origin.has(join) ? record(joined, join, where, carried) : made(joined, join);
       filter = record({ ...filter, source: join, predicates: Object.freeze(kept.map(([, predicate]) => predicate)) }, filter, here, new Map(kept.map(([i], j) => [`predicates/${j}`, placed(i)])));
+    }
+    return filter;
+  };
+  const pushDown = (filter: Filter, here: At, childAt: At, isCopy: boolean, allowJoin: boolean): PlanNode => {
+    const ch = filter.source;
+    if (ch.kind === "join") return allowJoin ? pushed(filter, here, ch, childAt, isCopy) : filter;
+    if (rules !== RULES) return filter;
+    if (ch.kind === "asofJoin") return allowJoin ? pushedAsof(filter, here, ch, childAt, isCopy) : filter;
+    if (ch.kind === "project") return pushedProject(filter, here, ch, childAt, isCopy, allowJoin);
+    if (ch.kind === "drop" || ch.kind === "rename" || (ch.kind === "expect" && canCascade(ch.source)) || (ch.kind === "annotate" && canCascade(ch.source) && (isCopy || !ch.roles.knownAt))) {
+      const chWhere = origin.get(ch)?.at ?? childAt;
+      const chOrigBelow = origin.get(ch)?.below;
+      const subChildAt = childAtOf(ch, chWhere, "source", ch.source);
+      const rev = ch.kind === "rename" ? new Map(ch.pairs.map(([from, to]) => [to, from])) : undefined;
+      const preds = rev ? Object.freeze(filter.predicates.map((p) => renameExpr(p, rev))) : filter.predicates;
+      const subSteps = new Map<string, At>(filter.predicates.map((_, i) => [`predicates/${i}`, predAtOf(filter, here, i)]));
+      if (!origin.has(ch.source)) subSteps.set("source", subChildAt);
+      let sub: PlanNode = record({ kind: "filter", source: ch.source, predicates: preds }, ch.source, here, subSteps);
+      if (sub.kind === "filter") sub = pushDown(sub, here, subChildAt, isCopy, allowJoin);
+      return record({ ...ch, source: sub } as PlanNode, ch, chWhere, chOrigBelow);
     }
     return filter;
   };

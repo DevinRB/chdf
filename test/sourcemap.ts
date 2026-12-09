@@ -164,8 +164,9 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
   scan(/\bDISTINCT\b/, planKind("distinct", "join"), "DISTINCT");
   scan(/\bWHERE\b/, planKind("filter", "aggregate", "join", "asofJoin"), "WHERE");
   scan(/\bALL (?:INNER|LEFT) JOIN\b/, planKind("join"), "the words of a join");
+  scan(/\bASOF (?:INNER|LEFT) JOIN\b/, planKind("asofJoin"), "the words of an as-of join");
   scan(/\bUNION ALL\b/, planKind("union", "asofJoin", "join"), "UNION ALL");
-  scan(/ ON \(/, planKind("join", "aggregate"), "the keys of a join");
+  scan(/ ON \(/, planKind("join", "asofJoin", "aggregate"), "the keys of a join");
   scan(/\bGROUP BY\b/, planKind("aggregate", "latestBy", "asofJoin"), "GROUP BY");
   scan(/\bHAVING\b/, planKind("filter", "join", "aggregate"), "HAVING");
   // Inside the clause of a window (` OVER (`), its order is the window's, written beside each reduction it holds (decision 0070), or a resample fill's (decision 0085), or an as-of join's (decision 0089).

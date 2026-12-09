@@ -22,7 +22,7 @@ const isNumeric = (c: ColumnInfo): boolean => {
 };
 
 /** Extract column identifiers referenced by a ClickHouse key expression (excluding function calls). */
-function extractRefs(expr: string, known: ReadonlySet<string>): string[] {
+export function extractRefs(expr: string, known: ReadonlySet<string>): string[] {
   const out: string[] = [];
   const re = /`((?:[^`\\]|\\.|``)+)`|"((?:[^"\\]|\\.|"")+)"|'[^'\\]*(?:\\.[^'\\]*)*'|([A-Za-z_][A-Za-z0-9_]*)\s*(\(?)/g;
   for (let m = re.exec(expr); m; m = re.exec(expr)) {
@@ -36,7 +36,7 @@ function extractRefs(expr: string, known: ReadonlySet<string>): string[] {
 }
 
 /** Bare column identifier if a sorting-key item is a single column name (possibly backtick/double-quoted), else null. */
-function bareKeyCol(entry: string, known: ReadonlySet<string>): string | null {
+export function bareKeyCol(entry: string, known: ReadonlySet<string>): string | null {
   const trimmed = entry.trim();
   if (known.has(trimmed)) return trimmed;
   if (trimmed.length >= 2 && ((trimmed.startsWith("`") && trimmed.endsWith("`")) || (trimmed.startsWith('"') && trimmed.endsWith('"')))) {

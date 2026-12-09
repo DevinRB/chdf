@@ -10,11 +10,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ChdfError, law, param, t, tableRef } from "../src/index.ts";
+import { futures } from "../src/packs/futures.ts";
+import { qf } from "../src/packs/qf.ts";
 import { bind, confirm } from "../src/bind.ts";
 import { pushIntoJoin, reads, testing, type Rule } from "../src/rewrite.ts";
 import { sourceKey } from "../src/sql.ts";
 import { WRONG_REWRITES } from "./differential.ts";
 import { engine } from "./fixture.ts";
+import { mapFaults } from "./sourcemap.ts";
 
 const l = tableRef("db", "l", { k: t.UInt32, a: t.String, x: t.Float64, d: t.Decimal(9, 2), w: t.Decimal(40, 3) });
 const r = tableRef("db", "r", { k: t.UInt32, a: t.String, y: t.UInt8 });
@@ -437,4 +440,82 @@ test("L13 [fixture]: pass 2 projection pushdown makes wide multi-stage chains en
   assert.ok(m160.on < 2.2 * m80.on, `80->160 on: ${m80.on} -> ${m160.on}`);
   assert.ok(m160.off > 20 * m160.on, `expected >20x shrink at 160 steps: on=${m160.on}, off=${m160.off}`);
 });
+
+test("L3, S18 [fixture]: pass 2 pushes post-pipe filters past drop, rename, pure non-windowed project, and stacked windowed projections while keeping non-partition filters above windows (#395)", () => {
+  const prices = tableRef("market", "pp_prices", { sym: t.String, ts: t.DateTime("UTC"), close: t.Float64 })
+    .withRoles({ eventTime: "ts", entityKeys: ["sym"] })
+    .expect(law.unique("sym", "ts"), { assume: true });
+  const fut = tableRef("market", "pp_fut", { root: t.String, contract: t.String, ts: t.DateTime("UTC"), close: t.Float64 })
+    .withRoles({ eventTime: "ts", entityKeys: ["root"] })
+    .expect(law.unique("root", "ts"), { assume: true });
+  const scanWhere = (tbl: string, sql: string): string => {
+    const m = new RegExp(`FROM \`market\`\\.\`${tbl}\` AS _chdf_0([\\s\\S]*?)\\) AS _chdf_1`).exec(sql);
+    return m ? m[1]! : "";
+  };
+
+  // 1. qf.realizedVol ends with drop() over two stacked windowed projects: sym and upper ts bound push all the way to the base scan.
+  const rvSym = prices.pipe(qf.realizedVol({ price: "close", by: "sym", on: "ts", rows: 5 })).filter((w) => w.sym.eq("AAPL"));
+  assert.match(scanWhere("pp_prices", rvSym.sql().sql), /WHERE \(_chdf_0\.`sym` = \{_chdf_p\d+:String\}\)/);
+  assert.equal(scanWhere("pp_prices", rvSym.sql({ rewrites: false }).sql), "");
+  assert.equal(rvSym.sql().planHash, rvSym.sql({ rewrites: false }).planHash);
+  assert.deepEqual(mapFaults(rvSym.sql(), rvSym.toIR()), []);
+
+  const rvSymTs = prices
+    .pipe(qf.realizedVol({ price: "close", by: "sym", on: "ts", rows: 5 }))
+    .filter((w) => w.sym.eq("AAPL").and(w.ts.le("2026-01-10T00:00:00Z")).and(w.close.gt(100)));
+  const rvWhere = scanWhere("pp_prices", rvSymTs.sql().sql);
+  assert.match(rvWhere, /_chdf_0\.`sym` = /);
+  assert.match(rvWhere, /_chdf_0\.`ts` <= /);
+  assert.doesNotMatch(rvWhere, /`close`/, "non-partition filter must never cross windowed project");
+  assert.deepEqual(mapFaults(rvSymTs.sql(), rvSymTs.toIR()), []);
+
+  // 2. qf.drawdown ends with pure non-windowed assign over a windowed project: sym pushes to base scan.
+  const ddSym = prices.pipe(qf.drawdown({ value: "close", by: "sym", on: "ts" })).filter((w) => w.sym.eq("AAPL"));
+  assert.match(scanWhere("pp_prices", ddSym.sql().sql), /WHERE \(_chdf_0\.`sym` = /);
+  assert.deepEqual(mapFaults(ddSym.sql(), ddSym.toIR()), []);
+
+  // 3. futures.continuousReturns stacks drop + pure assign + 3 windowed projects: root pushes all the way to base scan.
+  const crRoot = fut.pipe(futures.continuousReturns({ close: "close", contract: "contract", by: "root", on: "ts" })).filter((w) => w.root.eq("ES"));
+  assert.match(scanWhere("pp_fut", crRoot.sql().sql), /WHERE \(_chdf_0\.`root` = /);
+  assert.deepEqual(mapFaults(crRoot.sql(), crRoot.toIR()), []);
+
+  // 4. qf.volTargetWeights has a cross-sectional over({ by: ts }) window: sym filter MUST NOT cross it!
+  const vtSym = prices.pipe(qf.volTargetWeights({ price: "close", by: "sym", on: "ts", rows: 5 })).filter((w) => w.sym.eq("AAPL"));
+  assert.equal(scanWhere("pp_prices", vtSym.sql().sql), "", "sym filter must not cross cross-sectional ts-partitioned window");
+
+  // 5. rename + drop above a windowed project still pushes partition filter down under original column name.
+  const renWin = prices
+    .assign((w) => ({ ma: w.close.mean().roll({ rows: 3, by: "sym", orderBy: "ts" }), scratch: w.close.add(1) }))
+    .drop("scratch")
+    .rename({ sym: "ticker" })
+    .filter((w) => w.ticker.eq("AAPL"));
+  assert.match(scanWhere("pp_prices", renWin.sql().sql), /WHERE \(_chdf_0\.`sym` = /);
+  assert.deepEqual(mapFaults(renWin.sql(), renWin.toIR()), []);
+
+  // 6. Live ClickHouse L3 verification: rewritten and rewrites: false produce identical rows across all packs.
+  const db = getDb();
+  db.exec("CREATE TABLE market.pp_prices (sym String, ts DateTime('UTC'), close Float64) ENGINE = Memory");
+  db.load("market.pp_prices", [
+    { sym: "AAPL", ts: "2026-01-01 00:00:00", close: 100 },
+    { sym: "AAPL", ts: "2026-01-02 00:00:00", close: 105 },
+    { sym: "AAPL", ts: "2026-01-03 00:00:00", close: 102 },
+    { sym: "AAPL", ts: "2026-01-04 00:00:00", close: 110 },
+    { sym: "MSFT", ts: "2026-01-01 00:00:00", close: 200 },
+    { sym: "MSFT", ts: "2026-01-02 00:00:00", close: 210 },
+    { sym: "MSFT", ts: "2026-01-03 00:00:00", close: 195 },
+    { sym: "MSFT", ts: "2026-01-04 00:00:00", close: 205 },
+  ]);
+  db.exec("CREATE TABLE market.pp_fut (root String, contract String, ts DateTime('UTC'), close Float64) ENGINE = Memory");
+  db.load("market.pp_fut", [
+    { root: "ES", contract: "ESH26", ts: "2026-01-01 00:00:00", close: 5000 },
+    { root: "ES", contract: "ESH26", ts: "2026-01-02 00:00:00", close: 5050 },
+    { root: "ES", contract: "ESM26", ts: "2026-01-03 00:00:00", close: 5100 },
+    { root: "NQ", contract: "NQH26", ts: "2026-01-01 00:00:00", close: 18000 },
+    { root: "NQ", contract: "NQH26", ts: "2026-01-02 00:00:00", close: 18200 },
+  ]);
+  for (const q of [rvSym.sortBy("ts"), rvSymTs.sortBy("ts"), ddSym.sortBy("ts"), vtSym.sortBy("ts"), renWin.sortBy("ts"), crRoot.sortBy("ts")]) {
+    assert.deepEqual(db.run(q), db.run({ sql: () => q.sql({ rewrites: false }) }));
+  }
+});
+
 

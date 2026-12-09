@@ -5211,6 +5211,110 @@ test("S1, S3, S4 [fixture]: anyOrNull() lowering for orderless first()/last() ov
   ]);
 });
 
+test("S20, S8, L3 [fixture]: native ASOF LEFT/INNER JOIN fast path and no-tolerance bound pushdown agree across join_use_nulls=0/1, min_count_to_compile_expression=0, backward/forward, exact/strict, tolerance, empty on, and Enum8/LowCardinality/Nullable right columns (#395)", () => {
+  db.exec(`CREATE TABLE market.af_fast_l (
+    id UInt8, sym String, ts DateTime64(3, 'UTC'), d Date
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.af_fast_l VALUES
+    (1, 'SPY', '2026-01-01 00:00:00.000', '2026-01-01'),
+    (2, 'SPY', '2026-01-01 00:00:01.000', '2026-01-02'),
+    (3, 'SPY', '2026-01-01 00:00:05.000', '2026-01-05'),
+    (4, 'QQQ', '2026-01-01 00:00:02.000', '2026-01-03')`);
+
+  db.exec(`CREATE TABLE market.af_fast_r (
+    sym String, ts DateTime64(6, 'America/New_York'), d Date32, px Float64,
+    venue LowCardinality(String), tag Enum8('a' = 1, 'b' = 2), opt Nullable(Int32), flag Bool
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.af_fast_r VALUES
+    ('SPY', '2025-12-31 19:00:01.000000', '2026-01-02', 100.0, 'NYSE', 'a', 10, true),
+    ('SPY', '2025-12-31 19:00:03.000000', '2026-01-03', 103.0, 'ARCA', 'b', NULL, false),
+    ('QQQ', '2025-12-31 19:00:02.000000', '2026-01-02', 200.0, 'BATS', 'a', 20, true)`);
+
+  const L = tableRef("market", "af_fast_l", { id: t.UInt8, sym: t.String, ts: t.DateTime64(3, "UTC"), d: t.Date });
+  const R = tableRef("market", "af_fast_r", {
+    sym: t.String,
+    ts: t.DateTime64(6, "America/New_York"),
+    d: t.Date32,
+    px: t.Float64,
+    venue: t.LowCardinality(t.String),
+    tag: t.Enum("a", "b"),
+    opt: t.Nullable(t.Int32),
+    flag: t.Bool,
+  });
+
+  const profiles: readonly Record<string, number>[] = [
+    { join_use_nulls: 0 },
+    { join_use_nulls: 1 },
+    { join_use_nulls: 0, min_count_to_compile_expression: 0 },
+    { join_use_nulls: 1, min_count_to_compile_expression: 0 },
+  ];
+
+  // 1. Backward exact LEFT with tolerance=2s + mixed precision/TZ + LC/Enum8/Nullable/Bool right columns.
+  const qLeft = L
+    .asofJoin(R, { on: "sym", time: ["ts", "ts"], tolerance: "2s", tieBreak: "unique" })
+    .select("id", "px", "venue", "tag", "opt", "flag")
+    .sortBy("id");
+  assert.match(qLeft.sql().sql, /\bASOF LEFT JOIN\b/);
+  const dueLeft = [
+    { id: "1", px: null, venue: null, tag: null, opt: null, flag: null },
+    { id: "2", px: "100", venue: "NYSE", tag: "a", opt: "10", flag: "true" },
+    { id: "3", px: "103", venue: "ARCA", tag: "b", opt: null, flag: "false" },
+    { id: "4", px: "200", venue: "BATS", tag: "a", opt: "20", flag: "true" },
+  ];
+  for (const s of profiles) assert.deepEqual(db.run(qLeft, s), dueLeft, JSON.stringify(s));
+  const cLeft = qLeft.sql();
+  assert.deepEqual(db.typed(cLeft.sql, wireParams(cLeft)).types, {
+    id: "UInt8",
+    px: "Nullable(Float64)",
+    venue: "Nullable(String)",
+    tag: "Nullable(Enum8('a' = 1, 'b' = 2))",
+    opt: "Nullable(Int32)",
+    flag: "Nullable(Bool)",
+  });
+
+  // 2. Forward strict INNER with tolerance=2s.
+  const qInner = L
+    .asofJoin(R, { on: "sym", time: ["ts", "ts"], how: "inner", direction: "forward", allowExact: false, tolerance: "2s", tieBreak: "unique" })
+    .select("id", "px", "tag", "flag")
+    .sortBy("id");
+  assert.match(qInner.sql().sql, /\bASOF INNER JOIN\b/);
+  const dueInner = [
+    { id: "1", px: "100", tag: "a", flag: "true" },
+    { id: "2", px: "103", tag: "b", flag: "false" },
+  ];
+  for (const s of profiles) assert.deepEqual(db.run(qInner, s), dueInner, JSON.stringify(s));
+
+  // 3. Empty on: [] (dummy equi-key) + backward strict.
+  const qNoOn = L
+    .filter((r) => r.id.eq(4))
+    .asofJoin(R, { time: ["ts", "ts"], allowExact: false, tieBreak: "unique" })
+    .select("id", "px");
+  assert.match(qNoOn.sql().sql, /\bASOF LEFT JOIN\b/);
+  for (const s of profiles) assert.deepEqual(db.run(qNoOn, s), [{ id: "4", px: "100" }], JSON.stringify(s));
+
+  // 4. Empty right side preserves NULLs under both join_use_nulls=0 and 1.
+  const qEmptyR = L
+    .filter((r) => r.id.eq(2))
+    .asofJoin(R.filter((r) => r.px.gt(999)), { on: "sym", time: ["ts", "ts"], tieBreak: "unique" })
+    .select("id", "px", "tag");
+  for (const s of profiles) assert.deepEqual(db.run(qEmptyR, s), [{ id: "2", px: null, tag: null }], JSON.stringify(s));
+
+  // 5. No-tolerance upper/lower bound pushdown matches rewrites: false identically.
+  const qBackBound = L
+    .filter((r) => r.d.le("2026-01-03"))
+    .asofJoin(R, { on: "sym", time: ["d", "d"], direction: "backward", tieBreak: "unique" })
+    .select("id", "px")
+    .sortBy("id");
+  assert.deepEqual(db.run(qBackBound), db.run(qBackBound, undefined, { rewrites: false }));
+  const qFwdBound = L
+    .filter((r) => r.d.ge("2026-01-02"))
+    .asofJoin(R, { on: "sym", time: ["d", "d"], direction: "forward", tieBreak: "unique" })
+    .select("id", "px")
+    .sortBy("id");
+  assert.deepEqual(db.run(qFwdBound), db.run(qFwdBound, undefined, { rewrites: false }));
+});
+
+
 
 
 

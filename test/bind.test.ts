@@ -881,3 +881,90 @@ test("#136 [fixture]: advise() flags eq + another comparison on a LowCardinality
   assert.deepEqual(lcCodes(t0.filter((r: Row) => [r.nonkey.eq("A"), r.nonkey.le("Z")])), []);
   assert.deepEqual(lcCodes(t0.filter((r: Row) => r.sym.eq("K07")).sortBy("sym").limit(10).filter((r: Row) => r.sym.le("K07"))), []);
 });
+
+test("§13 (#395) [fixture]: advise() emits A-KEY-FILTER for unpruned leading sorting-key scans and A-KEY-WRAPPED for non-monotonic key wrappers, respecting Pass 2 pushdown", () => {
+  const baseTbl = table("market", "keyed_ticks", [
+    ["sym", "String"],
+    ["ts", "DateTime('UTC')"],
+    ["id", "UInt64"],
+    ["px", "Float64"],
+  ]);
+  const bigTbl = {
+    ...baseTbl,
+    rows: "500000",
+    sortingKey: ["sym", "ts"],
+    primaryKey: ["sym", "ts"],
+    columns: baseTbl.columns.map((c) =>
+      c.name === "sym" || c.name === "ts" ? { ...c, keys: { ...c.keys, sorting: true, primary: true } } : c,
+    ),
+  };
+  const smallTbl = { ...bigTbl, table: "tiny_ticks", rows: "100" };
+  const dateLeadTbl = {
+    ...table("market", "ts_lead", [["ts", "DateTime('UTC')"], ["id", "UInt64"], ["px", "Float64"]]),
+    rows: "250000",
+    sortingKey: ["ts DESC", "id"],
+    primaryKey: ["ts", "id"],
+  };
+  const cat = catalog(snapshotOf([bigTbl, smallTbl, dateLeadTbl])) as unknown as { table(d: string, t: string): Row };
+  const big = cat.table("market", "keyed_ticks").expect(law.unique("sym", "ts"), { assume: true });
+  const tiny = cat.table("market", "tiny_ticks");
+  const tsLead = cat.table("market", "ts_lead");
+  const keyCodes = (f: Row): string[] =>
+    (f.advise() as { code: string }[]).map((a) => a.code).filter((c) => c === "A-KEY-FILTER" || c === "A-KEY-WRAPPED");
+
+  // Unfiltered or non-key filter triggers A-KEY-FILTER.
+  assert.deepEqual(keyCodes(big), ["A-KEY-FILTER"]);
+  assert.deepEqual(keyCodes(big.filter((r: Row) => r.px.gt(10))), ["A-KEY-FILTER"]);
+  assert.deepEqual(keyCodes(big.filter((r: Row) => r.ts.ge("2026-01-01T00:00:00Z"))), ["A-KEY-FILTER"]);
+  assert.deepEqual(keyCodes(big.filter((r: Row) => r.sym.ne("AAPL"))), ["A-KEY-FILTER"]);
+  assert.deepEqual(keyCodes(big.filter((r: Row) => r.sym.eq("AAPL").or(r.px.gt(10)))), ["A-KEY-FILTER"]);
+
+  // Direct filters on leading key clear A-KEY-FILTER.
+  assert.deepEqual(keyCodes(big.filter((r: Row) => r.sym.eq("AAPL"))), []);
+  assert.deepEqual(keyCodes(big.filter((r: Row) => r.sym.isIn(["AAPL", "MSFT"]))), []);
+  assert.deepEqual(keyCodes(big.filter((r: Row) => r.sym.between("A", "M"))), []);
+  assert.deepEqual(keyCodes(big.filter((r: Row) => r.sym.str.startsWith("AA"))), []);
+  assert.deepEqual(keyCodes(big.filter((r: Row) => r.sym.eq("AAPL").or(r.sym.eq("MSFT")))), []);
+  assert.deepEqual(keyCodes(big.filter((r: Row) => r.sym.eq(param("s")))), []);
+
+  // Optional params: unbound or omitted still emit A-KEY-FILTER; bound clears it.
+  const opt = big.filter((r: Row) => r.sym.eq(param.optional("s")));
+  assert.deepEqual(keyCodes(opt), ["A-KEY-FILTER"]);
+  assert.deepEqual(keyCodes(opt.bind({ s: undefined })), ["A-KEY-FILTER"]);
+  assert.deepEqual(keyCodes(opt.bind({ s: "AAPL" })), []);
+
+  // Non-monotonic wrappers emit A-KEY-WRAPPED (leading key, secondary key, and computed aliases).
+  assert.deepEqual(keyCodes(big.filter((r: Row) => r.sym.str.lower().eq("aapl"))), ["A-KEY-WRAPPED"]);
+  assert.deepEqual(keyCodes(big.filter((r: Row) => r.sym.str.contains("AA"))), ["A-KEY-WRAPPED"]);
+  assert.deepEqual(keyCodes(big.filter((r: Row) => r.sym.eq("AAPL").and(r.ts.dt.month().eq(3)))), ["A-KEY-WRAPPED"]);
+  assert.deepEqual(keyCodes(big.assign((r: Row) => ({ lo: r.sym.str.lower() })).filter((r: Row) => r.lo.eq("aapl"))), ["A-KEY-WRAPPED"]);
+  assert.deepEqual(keyCodes(tsLead.filter((r: Row) => r.ts.ge("2026-01-01T00:00:00Z").and(r.id.add(1).gt(10)))), ["A-KEY-WRAPPED"]);
+
+  // Monotonic wrappers (dt.year, dt.floor) prune without emitting A-KEY-WRAPPED or A-KEY-FILTER.
+  assert.deepEqual(keyCodes(tsLead.filter((r: Row) => r.ts.dt.year().eq(2026))), []);
+  assert.deepEqual(keyCodes(tsLead.filter((r: Row) => r.ts.dt.floor("1d").ge("2026-01-01T00:00:00Z"))), []);
+
+  // Direct + wrapped on the same key does not emit A-KEY-WRAPPED since the key is already pruned.
+  assert.deepEqual(keyCodes(big.filter((r: Row) => r.sym.eq("AAPL").and(r.sym.str.lower().eq("aapl")))), []);
+
+  // Post-window / post-drop filter pushed down by Pass 2 clears A-KEY-FILTER while non-partition filter keeps it.
+  const postWin = big
+    .assign((r: Row) => ({ ma: r.px.mean().roll({ rows: 5, by: "sym", orderBy: "ts" }), tmp: r.px.add(1) }))
+    .drop("tmp");
+  assert.deepEqual(keyCodes(postWin.filter((r: Row) => r.sym.eq("AAPL"))), []);
+  assert.deepEqual(keyCodes(postWin.filter((r: Row) => r.ma.gt(5))), ["A-KEY-FILTER"]);
+
+  // Single-granule small table (<= 8192 rows) and tables without sortingKey do not emit A-KEY-FILTER.
+  assert.deepEqual(keyCodes(tiny.filter((r: Row) => r.px.gt(10))), []);
+  assert.deepEqual(keyCodes(trades as unknown as Row), []);
+
+  // Self-join with one filtered and one unfiltered scan flags the unfiltered branch.
+  const halfFiltered = big.filter((r: Row) => r.sym.eq("AAPL")).join(big, { on: "sym", suffix: "_r", expect: "m:m" });
+  assert.deepEqual(keyCodes(halfFiltered), ["A-KEY-FILTER"]);
+
+  // advise() never alters compiled SQL or planHash.
+  const before = big.filter((r: Row) => r.px.gt(10)).sql();
+  big.filter((r: Row) => r.px.gt(10)).advise();
+  assert.deepEqual(big.filter((r: Row) => r.px.gt(10)).sql(), before);
+});
+

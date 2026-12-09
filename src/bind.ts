@@ -12,13 +12,14 @@
 // parameter takes (S25); where an optional one may stand, and what the
 // bindings make of each (S26).
 
-import type { Advisory, Codec, ColumnOrigin, Duration, FixedDuration } from "../spec/contracts.ts";
+import type { Advisory, Codec, ColumnOrigin, Duration, FixedDuration, TableInfo } from "../spec/contracts.ts";
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, count, noNaN, nodeType, ranking, rawFrom, serverCall, stepPrecision, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { asofPicksUnique, ledgerOf, limitByTotal, limitTotal, meets, picksUnique } from "./evidence.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf } from "./frame.ts";
+import { bareKeyCol, extractRefs } from "./infer.ts";
 import { described, observed, scanOrigins, stepOrigins } from "./info.ts";
 import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
@@ -1192,11 +1193,12 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
     }
     if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value, binder.paramObs.get(name));
   }
-  if (advice) advisePlan(root, sources, advice, omitted, flagged);
+  if (advice) advisePlan(root, sources, advice, omitted, flagged, binder.seen);
   return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof, seen: binder.seen, pendingChecks: binder.pendingChecks, fallbackTieBreak: binder.fallbackTieBreak, dicts: binder.dicts };
 }
 
 const EWM_LARGE_ROWS = 100_000n;
+const GRANULE_ROWS = 8_192n;
 
 function planChildren(node: PlanNode): readonly PlanNode[] {
   if ("source" in node) return [node.source];
@@ -1226,13 +1228,14 @@ const exprHasWindowOrShift = (root: Node): boolean => exprHasKind(root, (obj) =>
 
 type LcFilterState = { eq: number; other: number; reported: boolean };
 
-/** Plan-level cost advisories: repeated subplans / self-joins (A-CTE-RESCAN, E9, §3.1), unpartitioned or large ewm (A-EWM-LARGE, §17), and redundant LowCardinality key filters (A-LC-REDUNDANT-KEY, §17). Strictly O(N) over the plan tree (L13). */
+/** Plan-level cost advisories: repeated subplans / self-joins (A-CTE-RESCAN, E9, §3.1), unpartitioned or large ewm (A-EWM-LARGE, §17), redundant LowCardinality key filters (A-LC-REDUNDANT-KEY, §17), and MergeTree sorting-key pruning (A-KEY-FILTER, A-KEY-WRAPPED, §13). Strictly O(N) over the plan tree (L13). */
 function advisePlan(
   root: PlanNode,
   sources: ReadonlyMap<string, readonly Col[]>,
   advice: Advisory[],
   omitted: ReadonlySet<string>,
   flagged: ReadonlySet<string>,
+  seen: Seen,
 ): void {
   const order: PlanNode[] = [];
   const stack: PlanNode[] = [root];
@@ -1466,6 +1469,206 @@ function advisePlan(
     const kids = planChildren(node);
     for (let i = kids.length - 1; i >= 0; i--) top.push([kids[i]!, nextInRepeat]);
   }
+
+  const hasKeyedScan = order.some((node) => {
+    if (node.kind !== "scan") return false;
+    const cols = sources.get(sourceKey(node.database, node.table));
+    const desc = cols && described.get(cols);
+    return Boolean(desc && desc.sortingKey.length > 0);
+  });
+  if (hasKeyedScan) adviseSortingKeys(root, sources, advice, omitted, flagged, seen);
+}
+
+const KEY_EXPAND_MAX = 64;
+
+function keyColOf(entry: string, known: ReadonlySet<string>): string | undefined {
+  const cleaned = entry.trim().replace(/\s+(?:ASC|DESC)$/i, "").trim();
+  const bare = bareKeyCol(cleaned, known);
+  if (bare !== null) return bare;
+  const refs = extractRefs(cleaned, known);
+  return refs.length === 1 ? refs[0] : undefined;
+}
+
+function substituteCols(root: Node, mapping: ReadonlyMap<string, Node>): Node {
+  if (!mapping.size) return root;
+  if (!exprHasKind(root, (obj) => obj["kind"] === "col" && !obj["side"] && mapping.has(obj["name"] as string))) return root;
+  let budget = KEY_EXPAND_MAX;
+  const copy = (value: unknown): unknown => {
+    if (value === null || typeof value !== "object" || budget <= 0) return value;
+    if (Array.isArray(value)) return value.map(copy);
+    const obj = value as Record<string, unknown>;
+    if (obj["kind"] === "col" && !obj["side"] && mapping.has(obj["name"] as string)) {
+      budget--;
+      return mapping.get(obj["name"] as string)!;
+    }
+    budget--;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) out[k] = copy(v);
+    return out;
+  };
+  return copy(root) as Node;
+}
+
+const exprHasAnyCol = (root: Node): boolean => exprHasKind(root, (obj) => obj["kind"] === "col");
+const exprMentionsCol = (root: Node, col: string): boolean => exprHasKind(root, (obj) => obj["kind"] === "col" && !obj["side"] && obj["name"] === col);
+
+/** True when `expr` is `col` itself or a ClickHouse primary-index-monotonic wrapper of `col` (`dt.year`, `dt.floor`). */
+function isMonotonicKey(expr: Node, col: string): boolean {
+  let cur: Node = expr;
+  while (cur.kind === "builtin" && (cur.name === "dt.year" || cur.name === "dt.floor") && cur.args.length >= 1) {
+    cur = cur.args[0]!;
+  }
+  return cur.kind === "col" && !cur.side && cur.name === col;
+}
+
+/** True when `expr` references `col` inside a non-monotonic / key-defeating expression. */
+function isWrappedKey(expr: Node, col: string): boolean {
+  return !isMonotonicKey(expr, col) && exprMentionsCol(expr, col);
+}
+
+/** True when scan-level predicate `atom` allows ClickHouse MergeTree primary-index pruning on `col`. */
+function prunesKey(atom: Node, col: string): boolean {
+  if (atom.kind === "bin") {
+    if (atom.op === "AND") return prunesKey(atom.lhs, col) || prunesKey(atom.rhs, col);
+    if (atom.op === "OR") return prunesKey(atom.lhs, col) && prunesKey(atom.rhs, col);
+    if (/^(EQ|LT|LTE|GT|GTE)$/.test(atom.op)) {
+      return (isMonotonicKey(atom.lhs, col) && !exprHasAnyCol(atom.rhs)) || (isMonotonicKey(atom.rhs, col) && !exprHasAnyCol(atom.lhs));
+    }
+    return false;
+  }
+  if (atom.kind === "in") {
+    return isMonotonicKey(atom.arg, col) && atom.values.every((v) => !exprHasAnyCol(v));
+  }
+  if (atom.kind === "builtin" && atom.name === "str.startsWith" && atom.args.length === 2) {
+    return isMonotonicKey(atom.args[0]!, col) && !exprHasAnyCol(atom.args[1]!);
+  }
+  return false;
+}
+
+/** True when scan-level predicate `atom` compares or tests `col` wrapped in a non-monotonic expression (`A-KEY-WRAPPED`). */
+function wrapsKey(atom: Node, col: string): boolean {
+  if (atom.kind === "bin") {
+    if (atom.op === "AND" || atom.op === "OR") return wrapsKey(atom.lhs, col) || wrapsKey(atom.rhs, col);
+    if (/^(EQ|NEQ|LT|LTE|GT|GTE)$/.test(atom.op)) return isWrappedKey(atom.lhs, col) || isWrappedKey(atom.rhs, col);
+    return false;
+  }
+  if (atom.kind === "in") return isWrappedKey(atom.arg, col);
+  if (atom.kind === "unary" && atom.op === "NOT") return wrapsKey(atom.arg, col);
+  if (atom.kind === "builtin" && /^str\.(contains|endsWith|like)$/.test(atom.name) && atom.args.length >= 1) {
+    return exprMentionsCol(atom.args[0]!, col);
+  }
+  if (atom.kind === "call" || atom.kind === "raw") return exprMentionsCol(atom, col);
+  return false;
+}
+
+/** Check MergeTree sorting-key pruning (`A-KEY-FILTER`) and wrapped key predicates (`A-KEY-WRAPPED`) on the Pass-2-pushed plan (§13, #395). */
+function adviseSortingKeys(
+  root: PlanNode,
+  sources: ReadonlyMap<string, readonly Col[]>,
+  advice: Advisory[],
+  omitted: ReadonlySet<string>,
+  flagged: ReadonlySet<string>,
+  seen: Seen,
+): void {
+  const { frames, types } = seen;
+  const rewritten = rewrite(root, RULES, {
+    names: (node) => frames.get(node)?.map((c) => c.name) ?? [],
+    colKind: (node, name) => frames.get(node)?.find((c) => c.name === name)?.rt.kind,
+    failable: (predicate) => failable(predicate, (part) => types.get(part)),
+  });
+  const reported = new Set<string>();
+  const visitedEmpty = new WeakSet<PlanNode>();
+  const stack: (readonly [PlanNode, readonly Node[]])[] = [[rewritten.root, []]];
+
+  while (stack.length) {
+    const [node, filters] = stack.pop()!;
+    if (filters.length === 0) {
+      if (visitedEmpty.has(node)) continue;
+      visitedEmpty.add(node);
+    }
+    if (node.kind === "scan") {
+      const cols = sources.get(sourceKey(node.database, node.table));
+      const desc: TableInfo | undefined = cols && described.get(cols);
+      if (!desc || !desc.sortingKey.length) continue;
+      const known = new Set(desc.columns.map((c) => c.name));
+      const leadCol = keyColOf(desc.sortingKey[0]!, known);
+      const keyCols: string[] = [];
+      for (const entry of desc.sortingKey) {
+        const col = keyColOf(entry, known);
+        if (col && !keyCols.includes(col)) keyCols.push(col);
+      }
+      if (!keyCols.length) continue;
+      const pruned = new Set<string>();
+      const wrapped = new Set<string>();
+      for (const atom of filters) {
+        for (const col of keyCols) {
+          if (prunesKey(atom, col)) pruned.add(col);
+          else if (wrapsKey(atom, col)) wrapped.add(col);
+        }
+      }
+      const isTiny = desc.rows !== undefined && /^\d+$/.test(desc.rows) && BigInt(desc.rows) <= GRANULE_ROWS;
+      for (const col of keyCols) {
+        if (wrapped.has(col) && !pruned.has(col)) {
+          const dedup = `${desc.database}\0${desc.table}\0W\0${col}`;
+          if (!reported.has(dedup)) {
+            reported.add(dedup);
+            advice.push(
+              Object.freeze({
+                code: "A-KEY-WRAPPED",
+                message: `Filter wraps sorting-key column ${JSON.stringify(col)} (${desc.database}.${desc.table}) in a non-monotonic expression, preventing primary-key granule pruning (§13).`,
+                suggestion: fixFor("A-KEY-WRAPPED"),
+              }),
+            );
+          }
+        }
+      }
+      if (leadCol && !isTiny && !pruned.has(leadCol) && !wrapped.has(leadCol)) {
+        const dedup = `${desc.database}\0${desc.table}\0F\0${leadCol}`;
+        if (!reported.has(dedup)) {
+          reported.add(dedup);
+          advice.push(
+            Object.freeze({
+              code: "A-KEY-FILTER",
+              message: `Scan of ${desc.database}.${desc.table} does not filter on leading sorting-key column ${JSON.stringify(leadCol)} (ORDER BY ${desc.sortingKey.join(", ")}), preventing primary-key granule pruning (§13).`,
+              suggestion: fixFor("A-KEY-FILTER"),
+            }),
+          );
+        }
+      }
+      continue;
+    }
+    if (node.kind === "filter") {
+      const atoms: Node[] = [...filters];
+      for (const rawPred of node.predicates) {
+        const pred = keep(rawPred, omitted);
+        if (!pred) continue;
+        const todo: Node[] = [pred];
+        while (todo.length) {
+          const cur = todo.pop()!;
+          if (cur.kind === "bin" && cur.op === "AND") todo.push(cur.rhs, cur.lhs);
+          else if (flagged.size === 0 || mentions(cur, flagged).size === 0) atoms.push(cur);
+        }
+      }
+      stack.push([node.source, atoms]);
+      continue;
+    }
+    if (node.kind === "drop" || node.kind === "annotate" || node.kind === "expect" || node.kind === "sort") {
+      stack.push([node.source, filters]);
+      continue;
+    }
+    if (node.kind === "rename") {
+      const rev = new Map<string, Node>(node.pairs.map(([from, to]) => [to, { kind: "col", name: from }]));
+      stack.push([node.source, filters.length ? filters.map((f) => substituteCols(f, rev)) : filters]);
+      continue;
+    }
+    if (node.kind === "project" && !node.exprs.some(([, e]) => exprHasWindowOrShift(e))) {
+      const mapping = new Map<string, Node>(node.exprs);
+      stack.push([node.source, filters.length ? filters.map((f) => substituteCols(f, mapping)) : filters]);
+      continue;
+    }
+    const kids = planChildren(node);
+    for (let i = kids.length - 1; i >= 0; i--) stack.push([kids[i]!, []]);
+  }
 }
 
 /**
@@ -1610,7 +1813,7 @@ function failable(root: Node, typeOf: (part: Node) => RType | null | undefined):
     }
     if (node.kind === "cast") {
       const arg = typeOf(node.arg!);
-      const to = nodeType.get(node);
+      const to = nodeType.get(node) ?? typeOf(node);
       if (!arg || !to) return true;
       const safe =
         to.text === "String" ||
