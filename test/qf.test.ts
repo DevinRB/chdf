@@ -12,12 +12,14 @@ import {
   bondYtm,
   bsGreeks,
   bsPrice,
+  cagr,
   calmar,
   carryRolldown,
   cdsBasis,
   cleanVol,
   creditTriangle,
   curveButterfly,
+  cvar,
   diff,
   drawdown,
   dts,
@@ -30,19 +32,26 @@ import {
   impliedVol,
   informationRatio,
   kellyFraction,
+  kurtosis,
+  maxDrawdownDuration,
   mertonCredit,
+  mertonInvert,
   normCdf,
   normPdf,
   normalizedSkew,
   optionPnlDecomp,
   parkinsonVol,
+  portfolioReturns,
   qf,
   realizedVol,
   rollingBeta,
   sharpe,
+  skewness,
   solveRoot,
   sortino,
   straddleApprox,
+  stressGrid,
+  varHistorical,
   volDrag,
   volRegime,
   volTargetWeights,
@@ -2480,5 +2489,408 @@ test("§8.3, §13, L11 [fixture]: Decision 0131 (#396) qf.volTargetWeights (targ
   assert.equal(zsCurve.ledger().entries.filter((e) => e.source === "model").length, 0);
   assert.equal(zsCurve.advise().filter((a) => a.code === "A-MODEL-ASSUMPTION").length, 0);
 });
+
+test("S1, S17, L11 [fixture]: Decision 0132 (#397) qf tail risk & distribution helpers (varHistorical, cvar, skewness, kurtosis, cagr, maxDrawdownDuration) on ClickHouse", () => {
+  assert.equal(qf.varHistorical, varHistorical);
+  assert.equal(qf.cvar, cvar);
+  assert.equal(qf.skewness, skewness);
+  assert.equal(qf.kurtosis, kurtosis);
+  assert.equal(qf.cagr, cagr);
+  assert.equal(qf.maxDrawdownDuration, maxDrawdownDuration);
+
+  db.exec(`CREATE TABLE ${DB}.tail_397 (grp String, r Nullable(Float64)) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.tail_397 VALUES
+    ('sym', -0.10), ('sym', -0.10), ('sym', 0.10), ('sym', 0.10),
+    ('skew', 0.01), ('skew', 0.02), ('skew', 0.02), ('skew', 0.10),
+    ('tail', -0.20), ('tail', -0.10), ('tail', -0.05), ('tail', 0.01), ('tail', 0.02), ('tail', 0.03), ('tail', 0.04), ('tail', 0.05),
+    ('const', 0.05), ('const', 0.05), ('const', 0.05), ('const', 0.05),
+    ('small2', 0.01), ('small2', 0.02),
+    ('small3', 0.01), ('small3', 0.02), ('small3', 0.05),
+    ('wipeout', 0.10), ('wipeout', -1.00), ('wipeout', 0.05),
+    ('allnull', NULL)`);
+
+  const tbl = tableRef(DB, "tail_397", { grp: t.String, r: t.Nullable(t.Float64) });
+  const aggPlan = tbl
+    .groupBy("grp")
+    .agg((r) => ({
+      var95_loss: varHistorical({ returns: r.r, confidence: 0.95 }),
+      var75_ret: varHistorical({ returns: r.r, confidence: 0.75, sign: "return" }),
+      sk: skewness({ returns: r.r }),
+      kurt_ex: kurtosis({ returns: r.r }),
+      kurt_raw: kurtosis({ returns: r.r, excess: false }),
+      cagr12: cagr({ returns: r.r, annualize: 12 }),
+    }))
+    .sortBy("grp");
+  assert.equal(planHash(loadPlan(canonicalize(aggPlan.toIR()), { mode: "safe" })), planHash(aggPlan.toIR()));
+  const aggRows = db.run(aggPlan);
+  const byGrp = Object.fromEntries(aggRows.map((r) => [String(r["grp"]), r]));
+
+  // Symmetric Bernoulli {-0.1, -0.1, +0.1, +0.1}: skew = 0, raw kurt = 1, excess kurt = -2
+  closeTo(byGrp["sym"]!["sk"], 0.0, 1e-12, "symmetric skewness == 0");
+  closeTo(byGrp["sym"]!["kurt_raw"], 1.0, 1e-12, "symmetric raw kurtosis == 1");
+  closeTo(byGrp["sym"]!["kurt_ex"], -2.0, 1e-12, "symmetric excess kurtosis == -2");
+  closeTo(byGrp["sym"]!["cagr12"], Math.exp((Math.log(0.9) + Math.log(1.1)) * 6) - 1, 1e-10, "sym geometric CAGR");
+
+  // Right-skewed [0.01, 0.02, 0.02, 0.10]
+  const xs = [0.01, 0.02, 0.02, 0.1];
+  const mu = xs.reduce((a, b) => a + b, 0) / xs.length;
+  const m2 = xs.reduce((a, b) => a + (b - mu) ** 2, 0) / xs.length;
+  const m3 = xs.reduce((a, b) => a + (b - mu) ** 3, 0) / xs.length;
+  const m4 = xs.reduce((a, b) => a + (b - mu) ** 4, 0) / xs.length;
+  closeTo(byGrp["skew"]!["sk"], m3 / m2 ** 1.5, 1e-10, "moment skewness matches exact formula");
+  closeTo(byGrp["skew"]!["kurt_ex"], m4 / m2 ** 2 - 3, 1e-10, "excess kurtosis matches exact formula");
+  closeTo(byGrp["skew"]!["kurt_raw"], m4 / m2 ** 2, 1e-10, "raw kurtosis matches exact formula");
+
+  // NULL guards: const (zero std), small2 (<3), small3 (<4 for kurt), wipeout (1+r<=0), allnull
+  assert.equal(byGrp["const"]!["sk"], null, "zero-variance skewness -> NULL");
+  assert.equal(byGrp["const"]!["kurt_ex"], null, "zero-variance kurtosis -> NULL");
+  assert.equal(byGrp["small2"]!["sk"], null, "n=2 skewness -> NULL");
+  assert.equal(byGrp["small2"]!["kurt_ex"], null, "n=2 kurtosis -> NULL");
+  assert.ok(byGrp["small3"]!["sk"] !== null, "n=3 skewness defined");
+  assert.equal(byGrp["small3"]!["kurt_ex"], null, "n=3 kurtosis -> NULL");
+  assert.equal(byGrp["wipeout"]!["cagr12"], null, "cagr with -100% wipeout -> NULL");
+  assert.equal(byGrp["allnull"]!["var95_loss"], null, "allnull var -> NULL");
+  assert.equal(byGrp["allnull"]!["sk"], null, "allnull skew -> NULL");
+  assert.equal(byGrp["allnull"]!["cagr12"], null, "allnull cagr -> NULL");
+
+  // Historical VaR loss vs return sign on 'tail'
+  closeTo(byGrp["tail"]!["var75_ret"], -num(db.run(tbl.filter((r) => r.grp.eq("tail")).agg((r) => ({ v: varHistorical({ returns: r.r, confidence: 0.75, sign: "loss" }) })))[0]!["v"]), 1e-12, "varHistorical loss sign == -return sign");
+
+  // CVaR grouped & global & fixed threshold
+  const cvarGrouped = tbl
+    .filter((r) => r.grp.isIn(["tail", "sym", "allnull"]))
+    .pipe(cvar({ returns: "r", confidence: 0.75, by: "grp", prefix: "es_" }))
+    .sortBy("grp");
+  assert.equal(planHash(loadPlan(canonicalize(cvarGrouped.toIR()), { mode: "safe" })), planHash(cvarGrouped.toIR()));
+  const cvarRows = db.run(cvarGrouped);
+  const cvarByGrp = Object.fromEntries(cvarRows.map((r) => [String(r["grp"]), r]));
+  // tail has 8 sorted values [-0.20, -0.10, -0.05, 0.01, 0.02, 0.03, 0.04, 0.05]; 25th pctile falls between -0.10 and -0.05 -> tail_obs = 2 (-0.20, -0.10), cvar = 0.15!
+  assert.equal(Number(cvarByGrp["tail"]!["es_tail_obs"]), 2);
+  closeTo(cvarByGrp["tail"]!["es_cvar"], 0.15, 1e-12, "grouped CVaR equals exact tail mean loss");
+  assert.ok(num(cvarByGrp["tail"]!["es_cvar"]) >= num(cvarByGrp["tail"]!["es_var"]), "CVaR >= VaR");
+  assert.equal(cvarByGrp["allnull"]!["es_cvar"], null, "allnull CVaR -> NULL");
+  assert.equal(Number(cvarByGrp["allnull"]!["es_tail_obs"]), 0);
+
+  // CVaR global with fixed threshold & return sign
+  const cvarGlobal = tbl
+    .filter((r) => r.grp.eq("tail"))
+    .pipe(cvar({ returns: "r", threshold: -0.05, sign: "return" }));
+  const gRow = db.run(cvarGlobal)[0]!;
+  assert.equal(Number(gRow["tail_obs"]), 3);
+  closeTo(gRow["var"], -0.05, 1e-12, "fixed threshold var in return sign");
+  closeTo(gRow["cvar"], (-0.2 - 0.1 - 0.05) / 3, 1e-12, "fixed threshold cvar in return sign");
+
+  // maxDrawdownDuration: causal running underwater bars & max underwater bars
+  db.exec(`CREATE TABLE ${DB}.mdd_397 (asset String, d Date, nav Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.mdd_397 VALUES
+    ('A', '2025-01-01', 100.0),
+    ('A', '2025-01-02', 110.0),
+    ('A', '2025-01-03', 105.0),
+    ('A', '2025-01-04', 102.0),
+    ('A', '2025-01-05', 110.0),
+    ('A', '2025-01-06', 108.0),
+    ('A', '2025-01-07', 120.0)`);
+  const mddTbl = tableRef(DB, "mdd_397", { asset: t.String, d: t.Date, nav: t.Float64 }).withRoles({
+    eventTime: "d",
+    entityKeys: ["asset"],
+    uniqueOrder: true,
+  });
+  const mddPlan = mddTbl.pipe(maxDrawdownDuration({ value: "nav", by: "asset", orderBy: "d", prefix: "dd_" })).sortBy("d");
+  assert.equal(mddPlan.checkCausal().ok, true, "maxDrawdownDuration must pass checkCausal()");
+  assert.equal(planHash(loadPlan(canonicalize(mddPlan.toIR()), { mode: "safe" })), planHash(mddPlan.toIR()));
+  const mddRows = db.run(mddPlan);
+  assert.deepEqual(
+    mddRows.map((r) => Number(r["dd_underwater_bars"])),
+    [0, 0, 1, 2, 0, 1, 0],
+  );
+  assert.deepEqual(
+    mddRows.map((r) => Number(r["dd_max_underwater_bars"])),
+    [0, 0, 1, 2, 2, 2, 2],
+  );
+
+  // Validation guards
+  assert.throws(() => varHistorical({ returns: 0.01, confidence: 1.0 }), /E-TYPE|confidence/);
+  assert.throws(() => cvar({ returns: "r", sign: "bad" as never }), /sign/);
+  assert.throws(() => cagr({ returns: 0.01, annualize: 0 }), /annualize/);
+});
+
+test("S1, S17, L11 [fixture]: Decision 0132 (#397) qf.portfolioReturns enforces lagged weights, turnover/cost drag, NAV, and diversification ratio causally on ClickHouse", () => {
+  assert.equal(qf.portfolioReturns, portfolioReturns);
+
+  db.exec(`CREATE TABLE ${DB}.port_panel_397 (
+    asset String,
+    date Date,
+    ret Float64,
+    w Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.port_panel_397 VALUES
+    ('A', '2025-01-01',  0.02, 0.6), ('B', '2025-01-01', -0.02, 0.4),
+    ('A', '2025-01-02',  0.03, 0.5), ('B', '2025-01-02', -0.01, 0.5),
+    ('A', '2025-01-03', -0.02, 0.5), ('B', '2025-01-03',  0.04, 0.5),
+    ('A', '2025-01-04',  0.04, 0.7), ('B', '2025-01-04', -0.03, 0.3),
+    ('A', '2025-01-05', -0.01, 0.7), ('B', '2025-01-05',  0.02, 0.3)`);
+
+  const panel = tableRef(DB, "port_panel_397", {
+    asset: t.String,
+    date: t.Date,
+    ret: t.Float64,
+    w: t.Float64,
+  }).withRoles({ eventTime: "date", entityKeys: ["asset"], uniqueOrder: true });
+
+  const port = panel.pipe(
+    portfolioReturns({
+      returns: "ret",
+      weight: "w",
+      asset: "asset",
+      orderBy: "date",
+      costBps: 10,
+      volRows: 3,
+      annualize: 252,
+    }),
+  );
+  assert.equal(port.checkCausal().ok, true, "portfolioReturns must pass checkCausal()");
+  assert.equal(planHash(loadPlan(canonicalize(port.toIR()), { mode: "safe" })), planHash(port.toIR()));
+
+  // Downstream composition with drawdown & maxDrawdownDuration works with zero E-ORDER errors
+  const withDd = port.pipe(drawdown({ value: "nav", orderBy: "date" })).pipe(maxDrawdownDuration({ value: "nav", orderBy: "date" }));
+  assert.equal(withDd.checkCausal().ok, true);
+
+  const rows = db.run(port.sortBy("date"));
+  assert.equal(rows.length, 5);
+  // Day 1 (lagWeights=1): no executed weight yet -> gross/net NULL, nav = 100
+  assert.equal(rows[0]!["gross_return"], null);
+  assert.equal(rows[0]!["net_return"], null);
+  closeTo(rows[0]!["nav"], 100.0, 1e-12, "day 1 base NAV = 100");
+  // Day 2: uses day 1 weights (A=0.6, B=0.4) on day 2 returns (A=0.03, B=-0.01) => 0.014, first executed bar turnover = 0
+  closeTo(rows[1]!["gross_return"], 0.014, 1e-12, "day 2 lagged gross return");
+  closeTo(rows[1]!["turnover"], 0.0, 1e-12, "day 2 first executed bar turnover == 0");
+  closeTo(rows[1]!["cost"], 0.0, 1e-12, "day 2 cost == 0");
+  closeTo(rows[1]!["net_return"], 0.014, 1e-12, "day 2 net return");
+  closeTo(rows[1]!["nav"], 101.4, 1e-10, "day 2 compounded NAV");
+  closeTo(rows[1]!["gross_leverage"], 1.0, 1e-12, "day 2 gross leverage");
+  // Day 3: uses day 2 weights (A=0.5, B=0.5) => gross = 0.01, turnover = |0.5-0.6|+|0.5-0.4| = 0.20, cost = 0.20 * 10bps = 0.0002
+  closeTo(rows[2]!["gross_return"], 0.01, 1e-12, "day 3 gross return");
+  closeTo(rows[2]!["turnover"], 0.2, 1e-12, "day 3 turnover");
+  closeTo(rows[2]!["cost"], 0.0002, 1e-12, "day 3 transaction cost");
+  closeTo(rows[2]!["net_return"], 0.0098, 1e-12, "day 3 net return");
+  closeTo(rows[2]!["nav"], 101.4 * 1.0098, 1e-10, "day 3 compounded NAV");
+  // Anti-correlated assets A and B must show diversification_ratio > 1
+  assert.ok(num(rows[2]!["realized_vol"]) > 0, "rolling realized_vol > 0");
+  assert.ok(num(rows[2]!["diversification_ratio"]) > 1.0, "anti-correlated portfolio has diversification_ratio > 1");
+  assert.ok(num(rows[4]!["diversification_ratio"]) > 1.0, "day 5 diversification_ratio > 1");
+
+  // Validation guards
+  assert.throws(() => panel.pipe(portfolioReturns({ returns: "ret", weight: "w", asset: "asset", orderBy: "date", lagWeights: -1 })), /lagWeights/);
+  assert.throws(() => panel.pipe(portfolioReturns({ returns: "ret", weight: "w", asset: "asset", orderBy: "date", costBps: -5 })), /costBps/);
+  assert.throws(() => panel.pipe(portfolioReturns({ returns: "ret", weight: "w", asset: "asset", orderBy: "date", volRows: 1 })), /volRows/);
+});
+
+test("L13, L11 [fixture]: Decision 0132 (#397) qf.mertonInvert recovers firm (V, sigma_V, DD, PD) to <1e-6 across IG/HY/distressed firms on ClickHouse", () => {
+  assert.equal(qf.mertonInvert, mertonInvert);
+
+  db.exec(`CREATE TABLE ${DB}.kmv_firms_397 (
+    name String,
+    V Float64,
+    sigV Float64,
+    D Float64,
+    r Float64,
+    T Float64,
+    mu Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.kmv_firms_397 VALUES
+    ('IG',     200.0, 0.20, 100.0, 0.04, 1.0, 0.08),
+    ('HY',     130.0, 0.30, 100.0, 0.05, 1.0, 0.09),
+    ('Dist',    95.0, 0.45, 100.0, 0.05, 1.0, 0.05),
+    ('Deep',    75.0, 0.55, 100.0, 0.04, 2.0, 0.04),
+    ('Long5Y', 150.0, 0.25, 100.0, 0.04, 5.0, 0.07)`);
+
+  const firms = tableRef(DB, "kmv_firms_397", {
+    name: t.String,
+    V: t.Float64,
+    sigV: t.Float64,
+    D: t.Float64,
+    r: t.Float64,
+    T: t.Float64,
+    mu: t.Float64,
+  });
+
+  const inverted = firms
+    .assign((r) => {
+      const m = mertonCredit({ assetValue: r.V, debt: r.D, rate: r.r, assetVol: r.sigV, time: r.T, drift: r.mu });
+      return {
+        E: m.equityValue,
+        sigE: normCdf(m.d1).mul(r.sigV).mul(r.V).div(m.equityValue),
+        ref_dd: m.distanceToDefault,
+        ref_pd: m.riskNeutralPd,
+      };
+    })
+    .pipe(
+      mertonInvert({
+        equityValue: "E",
+        equityVol: "sigE",
+        debt: "D",
+        rate: "r",
+        time: "T",
+        drift: "mu",
+        prefix: "kmv_",
+      }),
+    );
+
+  assert.equal(planHash(loadPlan(canonicalize(inverted.toIR()), { mode: "safe" })), planHash(inverted.toIR()));
+  const rows = db.run(inverted);
+  assert.equal(rows.length, 5);
+  for (const row of rows) {
+    assert.equal(boolVal(row["kmv_converged"]), true, `${row["name"]} must converge`);
+    closeTo(row["kmv_asset_value"], num(row["V"]), 1e-6, `${row["name"]} asset_value recovery`);
+    closeTo(row["kmv_asset_vol"], num(row["sigV"]), 1e-6, `${row["name"]} asset_vol recovery`);
+    closeTo(row["kmv_distance_to_default"], num(row["ref_dd"]), 1e-6, `${row["name"]} DD recovery`);
+    closeTo(row["kmv_risk_neutral_pd"], num(row["ref_pd"]), 1e-6, `${row["name"]} PD recovery`);
+  }
+
+  // Invalid / NULL / NaN inputs -> converged = false and NULL outputs
+  db.exec(`CREATE TABLE ${DB}.kmv_bad_397 (
+    name String,
+    E Nullable(Float64),
+    sigE Nullable(Float64),
+    D Float64,
+    r Nullable(Float64),
+    T Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.kmv_bad_397 VALUES
+    ('negE',  -10.0, 0.3, 100.0, 0.04,  1.0),
+    ('zeroS',  50.0, 0.0, 100.0, 0.04,  1.0),
+    ('nullE',  NULL, 0.3, 100.0, 0.04,  1.0),
+    ('nullR',  50.0, 0.3, 100.0, NULL,  1.0),
+    ('nanS',   50.0, nan, 100.0, 0.04,  1.0),
+    ('negT',   50.0, 0.3, 100.0, 0.04, -1.0)`);
+  const badTbl = tableRef(DB, "kmv_bad_397", {
+    name: t.String,
+    E: t.Nullable(t.Float64),
+    sigE: t.Nullable(t.Float64),
+    D: t.Float64,
+    r: t.Nullable(t.Float64),
+    T: t.Float64,
+  });
+  const badRows = db.run(badTbl.pipe(mertonInvert({ equityValue: "E", equityVol: "sigE", debt: "D", rate: "r", time: "T" })));
+  for (const row of badRows) {
+    assert.equal(boolVal(row["converged"]), false, `${row["name"]} must not converge`);
+    assert.equal(row["asset_value"], null, `${row["name"]} asset_value -> NULL`);
+    assert.equal(row["asset_vol"], null, `${row["name"]} asset_vol -> NULL`);
+    assert.equal(row["distance_to_default"], null, `${row["name"]} DD -> NULL`);
+    assert.equal(row["risk_neutral_pd"], null, `${row["name"]} PD -> NULL`);
+  }
+
+  // Linear AST growth check (L13)
+  const sql4 = badTbl.pipe(mertonInvert({ equityValue: "E", equityVol: "sigE", debt: "D", rate: "r", time: "T", iterations: 4 })).sql().sql.length;
+  const sql8 = badTbl.pipe(mertonInvert({ equityValue: "E", equityVol: "sigE", debt: "D", rate: "r", time: "T", iterations: 8 })).sql().sql.length;
+  assert.ok(sql8 < sql4 * 2.5, `mertonInvert SQL must grow linearly (4 iters=${sql4} B, 8 iters=${sql8} B)`);
+});
+
+test("L11 [fixture]: Decision 0132 (#397) qf.stressGrid computes multi-factor Taylor P&L decomposition and scenario rollups in one ClickHouse pass", () => {
+  assert.equal(qf.stressGrid, stressGrid);
+
+  db.exec(`CREATE TABLE ${DB}.sg_hold_397 (
+    book String,
+    mv Float64,
+    dv01 Nullable(Float64),
+    conv Nullable(Float64),
+    sd Nullable(Float64),
+    cs01 Nullable(Float64),
+    delta Nullable(Float64),
+    gamma Nullable(Float64),
+    vega Nullable(Float64),
+    fx Nullable(Float64)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.sg_hold_397 VALUES
+    ('FI', 1000000.0, 500.0, 40.0, 4.5, 450.0, NULL, NULL,   NULL, 200000.0),
+    ('EQ', 2000000.0,  NULL, NULL, NULL, NULL,  1.0,  0.5, 1500.0, 500000.0)`);
+
+  db.exec(`CREATE TABLE ${DB}.sg_scen_397 (
+    scenario String,
+    r_bps Float64,
+    s_bps Float64,
+    eq Float64,
+    vol Float64,
+    fx Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.sg_scen_397 VALUES
+    ('Crash',   -50.0, 150.0, -0.20, 12.0, -0.08),
+    ('RatesUp', 100.0,  25.0, -0.05,  3.0,  0.02)`);
+
+  const hold = tableRef(DB, "sg_hold_397", {
+    book: t.String,
+    mv: t.Float64,
+    dv01: t.Nullable(t.Float64),
+    conv: t.Nullable(t.Float64),
+    sd: t.Nullable(t.Float64),
+    cs01: t.Nullable(t.Float64),
+    delta: t.Nullable(t.Float64),
+    gamma: t.Nullable(t.Float64),
+    vega: t.Nullable(t.Float64),
+    fx: t.Nullable(t.Float64),
+  });
+  const scen = tableRef(DB, "sg_scen_397", {
+    scenario: t.String,
+    r_bps: t.Float64,
+    s_bps: t.Float64,
+    eq: t.Float64,
+    vol: t.Float64,
+    fx: t.Float64,
+  });
+
+  // 1. Grouped scenario ladder using spreadDuration
+  const ladder = stressGrid(hold, scen, {
+    marketValue: "mv",
+    dv01: "dv01",
+    convexity: "conv",
+    spreadDuration: "sd",
+    delta: "delta",
+    gamma: "gamma",
+    vega: "vega",
+    fxExposure: "fx",
+    rateShockBps: "r_bps",
+    spreadShockBps: "s_bps",
+    equityShockPct: "eq",
+    volShockPts: "vol",
+    fxShockPct: "fx",
+    groupBy: ["scenario"],
+  }).sortBy("scenario");
+  assert.equal(planHash(loadPlan(canonicalize(ladder.toIR()), { mode: "safe" })), planHash(ladder.toIR()));
+  const rows = db.run(ladder);
+  assert.equal(rows.length, 2);
+  // Crash: rate=+25500, credit=-67500, equity=-380000, vol=+18000, fx=-56000, total=-460000
+  closeTo(rows[0]!["rate_pnl"], 25500, 1e-9, "Crash rate_pnl");
+  closeTo(rows[0]!["credit_pnl"], -67500, 1e-9, "Crash credit_pnl");
+  closeTo(rows[0]!["equity_pnl"], -380000, 1e-9, "Crash equity_pnl");
+  closeTo(rows[0]!["vol_pnl"], 18000, 1e-9, "Crash vol_pnl");
+  closeTo(rows[0]!["fx_pnl"], -56000, 1e-9, "Crash fx_pnl");
+  closeTo(rows[0]!["total_pnl"], -460000, 1e-9, "Crash total_pnl");
+  // RatesUp: rate=-48000, credit=-11250, equity=-98750, vol=+4500, fx=+14000, total=-139500
+  closeTo(rows[1]!["rate_pnl"], -48000, 1e-9, "RatesUp rate_pnl");
+  closeTo(rows[1]!["credit_pnl"], -11250, 1e-9, "RatesUp credit_pnl");
+  closeTo(rows[1]!["equity_pnl"], -98750, 1e-9, "RatesUp equity_pnl");
+  closeTo(rows[1]!["vol_pnl"], 4500, 1e-9, "RatesUp vol_pnl");
+  closeTo(rows[1]!["fx_pnl"], 14000, 1e-9, "RatesUp fx_pnl");
+  closeTo(rows[1]!["total_pnl"], -139500, 1e-9, "RatesUp total_pnl");
+
+  // 2. Per-holding (ungrouped) grid with cs01 & notional alias
+  const perHolding = stressGrid(hold, scen, {
+    notional: "mv",
+    cs01: "cs01",
+    spreadShockBps: "s_bps",
+    prefix: "s_",
+  });
+  const phRows = db.run(perHolding);
+  assert.equal(phRows.length, 4, "2 holdings x 2 scenarios = 4 rows");
+  const fiCrash = phRows.find((r) => r["book"] === "FI" && r["scenario"] === "Crash")!;
+  closeTo(fiCrash["s_credit_pnl"], -450 * 150, 1e-9, "cs01 credit P&L");
+  closeTo(fiCrash["s_total_pnl"], -450 * 150, 1e-9, "cs01 total P&L");
+
+  // 3. Validation guards
+  assert.throws(() => stressGrid(hold, scen, { marketValue: "mv", notional: "mv" }), /at most one/);
+  assert.throws(() => stressGrid(hold, scen, { cs01: "cs01", spreadDuration: "sd", marketValue: "mv" }), /at most one/);
+  assert.throws(() => stressGrid(hold, scen, { delta: "delta", equityShockPct: "eq" }), /marketValue/);
+});
+
 
 

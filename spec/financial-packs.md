@@ -33,7 +33,7 @@ To respect bounded SQL ASTs (`L13`) and ClickHouse's columnar execution model, t
 - Multi-factor state-space / Kalman term-premium estimation (e.g., ACM / DKW affine models).
 - Irregular variable-length cash-flow swap/CDS curve bootstrapping loops.
 
-Instead, the packs compute exact sufficient statistics in ClickHouse (`exact.cov`, rolling volatilities, carry, surprises, tenor/maturity buckets) and return compact `Table` results for `toLocal()` or external numerical solvers.
+Instead, the packs compute exact sufficient statistics in ClickHouse (core `cov`/`corr` for `Float64` returns, `exact.cov` for exact integer series, rolling volatilities, carry, surprises, tenor/maturity buckets) and return compact `Table` results for `toLocal()` or external numerical solvers.
 
 ---
 
@@ -63,16 +63,25 @@ Extends [`src/packs/qf.ts`](../src/packs/qf.ts) directly, reusing `diff`, `grad`
 | `dts(opts)` | `Expr` | Ben Dor et al. Duration Times Spread: `spreadDuration * spread`. |
 | `zSpread(opts)` | `FrameFn` | Solves constant spread $z$ added to a flat zero rate (fixed-coupon bond, staged 1 `pow()`/iter) or an explicit cash-flow schedule (precomputed loop-invariant arrays + `arr.map`/`arr.at`/`arr.sum` for $O(\text{iterations})$ AST independent of cash-flow count $K$; continuous or periodic compounding with $1 + (r_i + z)/m > 0$ domain guard; default `nullOnNonConverged: true`). Emits `<as>`, `<as>_residual`, `<as>_converged`. |
 | `mertonCredit(opts)` | Record of `Expr` | Structural Merton (1974) credit model given asset value $V$, debt barrier $D$, asset drift $\mu$ (or risk-free $r$), asset volatility $\sigma_V$, and horizon $T$: $$d_1 = \frac{\ln(V/D) + (r + \tfrac{1}{2}\sigma_V^2)T}{\sigma_V\sqrt{T}}, \quad d_2 = d_1 - \sigma_V\sqrt{T}, \quad DD = \frac{\ln(V/D) + (\mu - \tfrac{1}{2}\sigma_V^2)T}{\sigma_V\sqrt{T}}$$ Computes `debtValue = D * exp(-r * T) * N(d2) + V * N(-d1)` directly (avoiding catastrophic cancellation in `V - equityValue` for low-leverage firms). Returns `{ equityValue, debtValue, d1, d2, distanceToDefault, riskNeutralPd, physicalPd, impliedSpread }`. |
+| `mertonInvert(opts)` | `FrameFn` | KMV equity-to-asset credit calibration inverting observable equity value $E$ and equity volatility $\sigma_E$ (given debt barrier $D$, rate $r$, horizon $T$, optional drift $\mu$) into firm asset value $V$ and asset volatility $\sigma_V$ via staged 2D Newton-Raphson over the exact Merton Jacobian (default 8 iterations, `nullOnNonConverged: true`). Emits `<prefix>asset_value`, `<prefix>asset_vol`, `<prefix>distance_to_default`, `<prefix>risk_neutral_pd`, `<prefix>converged`. |
 
-### 3.3 Portfolio & Risk Parity
+### 3.3 Portfolio, Tail Risk & Stress Testing
 
 | Export | Kind | Mathematical Definition & Lowering |
 | :--- | :--- | :--- |
 | `volTargetWeights(opts)` | `FrameFn` | Causal rolling inverse-volatility / risk-budget weighting across assets partitioned by date: accepts either `price` (computing trailing `realizedVol`) or precomputed `returns`, computes raw weight $u_{i,t} = b_i / \hat{\sigma}_{i,t}$, normalized weight `<prefix>weight` $= u_{i,t} / \sum_j u_{j,t}$, optional target-volatility `<prefix>leverage` & `<prefix>scaled_weight`, and optional `lagWeights` (default `0`, shifting output weights forward by $k$ bars via `.shift(k)` to prevent same-bar execution lookahead). Certified causal by `checkCausal()`. |
-| `rollingBeta(opts)` | `FrameFn` | Causal trailing window OLS beta of `assetReturn` against `factorReturn` over `rows` bars: emits `<prefix>beta`, `<prefix>alpha`, `<prefix>correlation`, `<prefix>r_squared`, and `<prefix>residual_return`. Certified causal by `checkCausal()`. |
+| `portfolioReturns(opts)` | `FrameFn` | Causal lagged multi-asset portfolio construction and realized risk audit: shifts per-asset `weight` by `lagWeights` (default `1`), computes per-asset one-way turnover $|w_{\text{exec},t} - w_{\text{exec},t-1}|$ (`0` on the first executed bar), aggregates cross-sectionally by time into `<prefix>gross_return`, `<prefix>turnover`, `<prefix>cost`, `<prefix>net_return`, compounded `<prefix>nav` (from `baseNav`, default `100`), and `<prefix>gross_leverage`. When `volRows` is supplied, also emits causal rolling annualized `<prefix>realized_vol` and `<prefix>diversification_ratio` $= \sum_i |w_{\text{exec},i}|\sigma_i / \sigma_p$. Certified causal by `checkCausal()`. |
+| `rollingBeta(opts)` | `FrameFn` | Causal trailing window OLS beta of `assetReturn` against `factorReturn` over `rows` bars: emits `<prefix>beta`, `<prefix>alpha`, and `<prefix>residual`. Certified causal by `checkCausal()`. |
 | `sortino(opts)` | `Agg` | Annualized Sortino ratio aggregate: $\frac{\text{mean}(r - r_f)}{\sqrt{\text{mean}(\min(0, r - r_{\text{MAR}})^2)}} \cdot \sqrt{A}$. |
 | `calmar(opts)` | `Agg` | Calmar ratio aggregate from annualized return and max drawdown magnitude: `annReturn / abs(maxDrawdown)`. |
 | `informationRatio(opts)` | `Agg` | Annualized Information Ratio aggregate from active return `r - benchmark`: $\frac{\text{mean}(r - b)}{\text{std}(r - b)} \cdot \sqrt{A}$. |
+| `varHistorical(opts)` | `Agg` | Historical Value-at-Risk at `confidence` (default `0.95`, quantile $1 - \alpha$): positive loss magnitude `-quantile(1 - confidence)` (`sign: "loss"`, default) or signed return `quantile(1 - confidence)` (`sign: "return"`). |
+| `cvar(opts)` | `FrameFn` | Expected Shortfall / Conditional VaR (`FrameFn` because ClickHouse prohibits nested aggregates): computes empirical per-group (or global) VaR threshold via single-scan `.quantile(1 - confidence).over(...)` (or fixed `threshold`), then aggregates `<prefix>var`, `<prefix>cvar` (conditional mean of returns $\le$ threshold), and `<prefix>tail_obs`. |
+| `skewness(opts)` | `Agg` | Single-pass moment skewness $\mu_3 / \sigma_{\text{pop}}^3$ expanded via `mean(r^k)` and `std({ ddof: 0 })`; returns `NULL` when `count < 3` or $\sigma = 0$. |
+| `kurtosis(opts)` | `Agg` | Single-pass moment kurtosis $\mu_4 / \mu_2^2$ (minus `3` when `excess: true`, default) expanded via `mean(r^k)` and `var({ ddof: 0 })`; returns `NULL` when `count < 4` or $\mu_2 = 0$. |
+| `cagr(opts)` | `Agg` | Geometric Compound Annual Growth Rate $\exp(\text{mean}(\ln(1 + r)) \cdot A) - 1$ (default `annualize = 252`); returns `NULL` if any non-null $1 + r \le 0$. |
+| `maxDrawdownDuration(opts)` | `FrameFn` | Causal consecutive bars underwater since last running peak (`cumMax`): emits `<prefix>underwater_bars` (`0` at peaks) and `<prefix>max_underwater_bars`. Certified causal by `checkCausal()`. |
+| `stressGrid(holdings, scenarios, opts)` | `Frame` | Cross-joins `holdings` sensitivities (`marketValue`/`notional`, `dv01`, `convexity`, `cs01`/`spreadDuration`, `delta`, `gamma`, `vega`, `fxExposure`) against `scenarios` shocks (`rateShockBps`, `spreadShockBps`, `equityShockPct`, `volShockPts`, `fxShockPct`) in one ClickHouse pass, emitting Taylor P&L decomposition (`rate_pnl`, `credit_pnl`, `equity_pnl`, `vol_pnl`, `fx_pnl`, `total_pnl`) with optional `groupBy` rollup. |
 
 ---
 
@@ -116,6 +125,7 @@ Published at `"./packs/macro"` (`src/packs/macro.ts`, `dist/packs/macro.js`, `di
 | `fedFundsImpliedMove(opts)` | Record of `Expr` | CME FedWatch-style single-meeting extraction from 30-day Fed Funds futures price $P$ (`impliedAvgRate = (100 - P) / 100`), pre-meeting rate $r_{\text{pre}}$, meeting day $d$, days in month $N$, and step size $\Delta$ (default `0.0025` = 25 bp): `postMeetingRate = (N * impliedAvgRate - d * r_pre) / (N - d)`, `expectedMoveBps = (postMeetingRate - r_pre) * 10000`, unclamped `expectedSteps = (postMeetingRate - r_pre) / step` (preserving multi-step pricing), and single-step clamped `[0, 1]` `impliedHikeProb` / `impliedCutProb`. |
 | `realExchangeRate(opts)` | Record of `Expr` | Returns `{ realFx, pppDeviation? }` where `realFx = nominalFx * (foreignPrice / domesticPrice)` and optional `pppDeviation = realFx / pppBaseline - 1` when `pppBaseline` is supplied. |
 | `fxCarry(opts)` | Record of `Expr` | Returns `{ rateDiffCarry, forwardImpliedCarry? }` supporting `quoteConvention: "domestic_per_foreign"` (default: `domesticRate - foreignRate`, forward-implied carry `(forward / spot - 1) / T`) or `"pair_base_quote"` (standard FX pair e.g. `EURUSD` quoted as quote-per-base: long-base carry `foreignRate - domesticRate`, forward-implied carry `(spot / forward - 1) / T`). |
+| `convertCurrency(base, fxRates, opts)` | `Frame` | Multi-currency base-FX translation transform: backward-`asofJoin`s `base` (`value`, `currency`, `asOf`) to `fxRates` (`currency`/`fxCurrency`, `time`, `spot` quoted as `baseCurrency` per 1 unit of foreign currency, optional `carryRate`/`forward`) with `direction: "backward"`. Rows already in `baseCurrency` short-circuit to `fx_rate = 1.0` and `value_base = value`. Optional `localReturn` emits `<prefix>local_return`, `<prefix>fx_return`, `<prefix>unhedged_return = (1 + r_loc)(1 + r_fx) - 1`, and optional `<prefix>hedged_return = local_return + carry`. Transitions the output column's measure role to fixed `currency: baseCurrency` (preserving `snapshot` if input was `snapshot`, or `additive` otherwise) so cross-currency sums succeed without `E-ROLE`. Certified causal by `checkCausal()`. |
 
 ---
 
@@ -179,6 +189,7 @@ Published at `"./packs/futures"` (`src/packs/futures.ts`, `dist/packs/futures.js
 | **Phase 2** | `@chdf/chdf/packs/macro` | `0125` | `src/packs/macro.ts`, `package.json` export, `tools/build.ts`, `test/macro.test.ts`, `test/pack.test.ts` | Implemented (Decision 0125) |
 | **Phase 3** | `@chdf/chdf/packs/futures` + Playground | `0126` | `src/packs/futures.ts`, `package.json` export, `tools/build.ts`, `test/futures.test.ts`, `test/pack.test.ts`, Playground `macro`/`futures` demos & E2E | Implemented (Decision 0126) |
 | **Phase 4** | Cross-pack API & math fidelity | `0130` | Cross-pack harmonizations (`yieldButterfly`/`futuresButterfly`, `forwardRate`/`forwardInflation`, `creditTriangle.riskNeutralPd`) & fixed-income, macro bitemporal, and CME futures math fidelity fixes | Implemented (Decision 0130) |
+| **Phase 5** | Portfolio risk, FX, KMV & stress | `0132` | `macro.convertCurrency`, `qf.varHistorical`, `qf.cvar`, `qf.skewness`, `qf.kurtosis`, `qf.cagr`, `qf.maxDrawdownDuration`, `qf.portfolioReturns`, `qf.mertonInvert`, `qf.stressGrid` | Implemented (Decision 0132) |
 
 ---
 

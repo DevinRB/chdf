@@ -49,7 +49,7 @@ import { ascSpec, count as countImpl, descSpec, law as lawImpl, literal, when as
 import { given, takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { checkNumericExpr, requireCol } from "./_cols.ts";
-import type { PackAsofSchema, PackFloatExpr, PackFloatFields, PackNumExpr, PackNumInput, SchemaOfFrame } from "./_types.ts";
+import type { PackAsofSchema, PackAssign, PackFloatExpr, PackFloatFields, PackNumExpr, PackNumInput, SchemaOfFrame } from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const count = countImpl as unknown as typeof C.count;
@@ -125,6 +125,47 @@ export type MaturityWallSchema<
             } & ([RefiRate] extends [undefined] ? {} : { readonly rate_reset_shock: ColType<TFloat, true> })
           >
         >;
+
+export type ConvertCurrencyOutCol<
+  Val extends string,
+  BaseCcy extends string,
+  As extends string | undefined,
+  Prefix extends string,
+> = [As] extends [string] ? As : `${Prefix}${Val}_${Lowercase<BaseCcy>}`;
+
+export type ConvertCurrencyFxCol<
+  FxCol extends string | undefined,
+  Prefix extends string,
+> = [FxCol] extends [string] ? FxCol : `${Prefix}fx_rate`;
+
+export type ConvertCurrencySchema<
+  S extends Schema,
+  OutCol extends string,
+  FxCol extends string = "fx_rate",
+  Prefix extends string = "",
+  LocalReturn extends string | undefined = undefined,
+  HasCarry extends boolean = false,
+> = string extends keyof S
+  ? DynamicSchema
+  : string extends OutCol
+    ? DynamicSchema
+    : string extends FxCol
+      ? DynamicSchema
+      : string extends Prefix
+        ? DynamicSchema
+        : PackAssign<
+            S,
+            { readonly [K in OutCol | FxCol]: ColType<TFloat, true> } &
+              ([LocalReturn] extends [string]
+                ? {
+                    readonly [K in
+                      | `${Prefix}local_return`
+                      | `${Prefix}fx_return`
+                      | `${Prefix}unhedged_return`
+                      | (HasCarry extends true ? `${Prefix}hedged_return` : never)]: ColType<TFloat, true>;
+                  }
+                : {})
+          >;
 
 export interface VintageAsOfOptions<
   By extends string = string,
@@ -463,6 +504,61 @@ export interface FxCarryResult {
   readonly forwardImpliedCarry?: MacroFloatExpr;
 }
 
+export interface ConvertCurrencyOptions<
+  Val extends string = string,
+  BaseCcy extends string = string,
+  As extends string | undefined = string | undefined,
+  FxCol extends string | undefined = string | undefined,
+  Prefix extends string = string,
+  LocalReturn extends string | undefined = string | undefined,
+  CarryCol extends string | undefined = string | undefined,
+  FwdCol extends string | undefined = string | undefined,
+> {
+  /** Monetary value column on `base` to translate into `baseCurrency`. */
+  readonly value: Val;
+  /** Target reporting / base currency code (e.g. `"USD"`). Rows already in `baseCurrency` use `fx_rate = 1.0`. */
+  readonly baseCurrency: BaseCcy;
+  /** Currency code column on `base` (default `"currency"`). Also used on `fxRates` unless `fxCurrency` is specified. */
+  readonly currency?: string;
+  /** Currency code column on `fxRates` when named differently from `currency`. */
+  readonly fxCurrency?: string;
+  /** Point-in-time timestamp column on `base` (default `"date"`). */
+  readonly asOf?: string;
+  /** FX quote timestamp column on `fxRates` (defaults to `asOf`, or `"date"`). */
+  readonly time?: string;
+  /** Spot FX rate column on `fxRates`, quoted as `baseCurrency` per 1 unit of foreign currency (e.g. `EURUSD = 1.10`, default `"spot"`). */
+  readonly spot?: string;
+  /** Optional forward FX rate column on `fxRates` for period FX hedge carry `forward / spot - 1` (mutually exclusive with `carryRate`). */
+  readonly forward?: FwdCol;
+  /** Optional per-period FX hedge carry rate column on `fxRates` (mutually exclusive with `forward`). */
+  readonly carryRate?: CarryCol;
+  /**
+   * Optional local-currency periodic return column on `base`. When provided, emits `<prefix>local_return`,
+   * `<prefix>fx_return`, `<prefix>unhedged_return = (1 + r_loc) * (1 + r_fx) - 1`, and (when `carryRate` or
+   * `forward` is supplied) `<prefix>hedged_return = local_return + carry`.
+   */
+  readonly localReturn?: LocalReturn;
+  /**
+   * Optional entity/position key column(s) on `base` for computing holding-period `fx_return` across `base`'s
+   * own timestamp cadence. When omitted, `fx_return` is computed causally on `fxRates` per currency ordered by `time`.
+   */
+  readonly by?: string | readonly string[];
+  /** Causal ASOF join direction (only `"backward"` is supported, default `"backward"`). */
+  readonly direction?: "backward";
+  /** Optional maximum FX quote staleness tolerance (e.g. `"5d"`). */
+  readonly tolerance?: FixedDurationInput;
+  /** Whether an exact FX quote timestamp match `time == asOf` is permitted (default `true`). */
+  readonly allowExact?: boolean;
+  /** Tie-break specification on `fxRates` when multiple FX quotes share `(currency, time)` (default `"unique"`). */
+  readonly tieBreak?: "unique" | string | readonly string[];
+  /** Output converted value column name (default `${prefix}${value}_${baseCurrency.toLowerCase()}`). */
+  readonly as?: As;
+  /** Output FX rate column name (default `${prefix}fx_rate`). */
+  readonly fxCol?: FxCol;
+  /** Optional output column prefix (default `""`). */
+  readonly prefix?: Prefix;
+}
+
 export interface MacroNamespace {
   readonly vintageAsOf: typeof vintageAsOf;
   readonly vintageRoles: typeof vintageRoles;
@@ -480,6 +576,7 @@ export interface MacroNamespace {
   readonly fedFundsImpliedMove: typeof fedFundsImpliedMove;
   readonly realExchangeRate: typeof realExchangeRate;
   readonly fxCarry: typeof fxCarry;
+  readonly convertCurrency: typeof convertCurrency;
 }
 
 function asFloatExpr(v: MacroNumInput, label: string): MacroFloatExpr {
@@ -1602,6 +1699,336 @@ export const fxCarry: (opts: FxCarryOptions) => FxCarryResult = takes(
   },
 );
 
+/**
+ * Multi-currency base-FX translation transform (`spec/financial-packs.md §4.4`, decision 0132):
+ * backward-`asofJoin`s `base` (carrying monetary column `value`, `currency`, and `asOf`) to `fxRates`
+ * (carrying `spot` quoted as `baseCurrency` per 1 unit of foreign currency, e.g. `EURUSD = 1.10`) on
+ * `(currency)` and `time <= asOf`.
+ *
+ * - Rows already in `baseCurrency` short-circuit cleanly to `fx_rate = 1.0` and `value_base = value` with zero FX lookup miss.
+ * - Optional `localReturn` emits `<prefix>local_return`, `<prefix>fx_return`, `<prefix>unhedged_return = (1 + r_loc) * (1 + r_fx) - 1`,
+ *   and (when `carryRate` or `forward` is provided) `<prefix>hedged_return = local_return + carry`.
+ * - Transitions the measure role on the output column to fixed `currency: baseCurrency` (preserving `snapshot` when the input
+ *   column was `snapshot`, or declaring `additive` otherwise) so downstream sums across formerly mixed-currency rows succeed without `E-ROLE`.
+ * - Certified causal by `checkCausal()`.
+ */
+export const convertCurrency: <
+  L extends AnyFrame,
+  R extends AnyFrame,
+  const Val extends string = string,
+  const BaseCcy extends string = string,
+  const As extends string | undefined = undefined,
+  const FxCol extends string | undefined = undefined,
+  const Prefix extends string = "",
+  const LocalReturn extends string | undefined = undefined,
+  const CarryCol extends string | undefined = undefined,
+  const FwdCol extends string | undefined = undefined,
+>(
+  base: L,
+  fxRates: R,
+  opts: ConvertCurrencyOptions<Val, BaseCcy, As, FxCol, Prefix, LocalReturn, CarryCol, FwdCol>,
+) => Frame<
+  ConvertCurrencySchema<
+    SchemaOfFrame<L>,
+    ConvertCurrencyOutCol<Val, BaseCcy, As, Prefix>,
+    ConvertCurrencyFxCol<FxCol, Prefix>,
+    Prefix,
+    LocalReturn,
+    [CarryCol] extends [string] ? true : [FwdCol] extends [string] ? true : false
+  >
+> = takes(
+  "macro.convertCurrency",
+  "3 value baseCurrency currency fxCurrency asOf time spot forward carryRate localReturn by direction tolerance allowExact tieBreak as fxCol prefix",
+  <
+    L extends AnyFrame,
+    R extends AnyFrame,
+    const Val extends string = string,
+    const BaseCcy extends string = string,
+    const As extends string | undefined = undefined,
+    const FxCol extends string | undefined = undefined,
+    const Prefix extends string = "",
+    const LocalReturn extends string | undefined = undefined,
+    const CarryCol extends string | undefined = undefined,
+    const FwdCol extends string | undefined = undefined,
+  >(
+    base: L,
+    fxRates: R,
+    opts: ConvertCurrencyOptions<Val, BaseCcy, As, FxCol, Prefix, LocalReturn, CarryCol, FwdCol>,
+  ): Frame<
+    ConvertCurrencySchema<
+      SchemaOfFrame<L>,
+      ConvertCurrencyOutCol<Val, BaseCcy, As, Prefix>,
+      ConvertCurrencyFxCol<FxCol, Prefix>,
+      Prefix,
+      LocalReturn,
+      [CarryCol] extends [string] ? true : [FwdCol] extends [string] ? true : false
+    >
+  > => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.convertCurrency() takes an options record.");
+    const valueCol = ident(opts.value);
+    if (typeof opts.baseCurrency !== "string" || opts.baseCurrency.trim().length === 0) {
+      fail("E-TYPE", "macro.convertCurrency({ baseCurrency }) must be a non-empty currency code string.");
+    }
+    const baseCurrency = opts.baseCurrency.trim();
+    const currencyCol = ident(opts.currency ?? "currency");
+    const fxCurrencyCol = ident(opts.fxCurrency ?? currencyCol);
+    const asOfCol = ident(opts.asOf ?? "date");
+    const fxTimeCol = ident(opts.time ?? opts.asOf ?? "date");
+    const spotCol = ident(opts.spot ?? "spot");
+    const forwardCol = opts.forward !== undefined ? ident(opts.forward) : undefined;
+    const carryCol = opts.carryRate !== undefined ? ident(opts.carryRate) : undefined;
+    if (forwardCol !== undefined && carryCol !== undefined) {
+      fail("E-TYPE", "macro.convertCurrency() accepts at most one of `carryRate` or `forward`.");
+    }
+    const localRetCol = opts.localReturn !== undefined ? ident(opts.localReturn) : undefined;
+    const byList = byListOf(opts.by);
+    const direction = opts.direction ?? "backward";
+    if (direction !== "backward") {
+      fail("E-TYPE", `macro.convertCurrency({ direction }) must be "backward", got ${JSON.stringify(direction)}.`);
+    }
+    const allowExact = opts.allowExact ?? true;
+    if (typeof allowExact !== "boolean") {
+      fail("E-TYPE", `macro.convertCurrency({ allowExact }) must be a boolean, got ${String(allowExact)}.`);
+    }
+    const tieBreak =
+      opts.tieBreak !== undefined
+        ? opts.tieBreak === "unique"
+          ? "unique"
+          : Array.isArray(opts.tieBreak)
+            ? opts.tieBreak.map(ident)
+            : ident(opts.tieBreak as string)
+        : "unique";
+    const prefix = opts.prefix ?? "";
+    const outCol = ident(opts.as ?? `${prefix}${valueCol}_${baseCurrency.toLowerCase()}`);
+    const fxOutCol = ident(opts.fxCol ?? `${prefix}fx_rate`);
+
+    requireCol(base, valueCol, { numeric: true, caller: "macro.convertCurrency", label: "value" });
+    requireCol(base, currencyCol, { caller: "macro.convertCurrency", label: "currency" });
+    requireCol(base, asOfCol, { caller: "macro.convertCurrency", label: "asOf" });
+    if (localRetCol !== undefined) {
+      requireCol(base, localRetCol, { numeric: true, caller: "macro.convertCurrency", label: "localReturn" });
+    }
+    for (const c of byList) requireCol(base, c, { caller: "macro.convertCurrency", label: "by" });
+
+    requireCol(fxRates, fxCurrencyCol, { caller: "macro.convertCurrency", label: opts.fxCurrency ? "fxCurrency" : "currency" });
+    requireCol(fxRates, fxTimeCol, { caller: "macro.convertCurrency", label: "time" });
+    requireCol(fxRates, spotCol, { numeric: true, caller: "macro.convertCurrency", label: "spot" });
+    if (carryCol !== undefined) {
+      requireCol(fxRates, carryCol, { numeric: true, caller: "macro.convertCurrency", label: "carryRate" });
+    }
+    if (forwardCol !== undefined) {
+      requireCol(fxRates, forwardCol, { numeric: true, caller: "macro.convertCurrency", label: "forward" });
+    }
+    const tbCols: readonly string[] = tieBreak === "unique" ? [] : Array.isArray(tieBreak) ? tieBreak : [tieBreak];
+    for (const c of tbCols) requireCol(fxRates, c, { caller: "macro.convertCurrency", label: "tieBreak" });
+
+    // Preserve input measure semantics (`snapshot` vs `additive`) while transitioning currencyColumn -> fixed baseCurrency.
+    const baseRolesInfo = base.roles();
+    const valMeasure = (baseRolesInfo.roles.measures ?? []).find(([c]) => c === valueCol)?.[1];
+    const transitionedMeasure: Measure =
+      valMeasure?.kind === "snapshot"
+        ? Object.freeze({
+            kind: "snapshot" as const,
+            entityKey: valMeasure.entityKey,
+            ...(valMeasure.unit !== undefined ? { unit: valMeasure.unit } : {}),
+            currency: baseCurrency,
+          })
+        : Object.freeze({
+            kind: "additive" as const,
+            ...(valMeasure && valMeasure.kind !== "none" && valMeasure.kind !== "ratio" && valMeasure.unit !== undefined
+              ? { unit: valMeasure.unit }
+              : {}),
+            currency: baseCurrency,
+          });
+
+    let leftFrame = base.untyped();
+    const leftHasAnnotatedTime =
+      (baseRolesInfo.roles.eventTime !== undefined && !baseRolesInfo.inferred.includes("eventTime")) ||
+      (baseRolesInfo.roles.knownAt !== undefined && !baseRolesInfo.inferred.includes("knownAt"));
+    if (!leftHasAnnotatedTime || baseRolesInfo.roles.eventTime === asOfCol) {
+      leftFrame = leftFrame.withRoles({ eventTime: asOfCol }).untyped();
+    }
+
+    const sFxTime = "__macro_fx_time";
+    const sFxSpot = "__macro_fx_spot";
+    const sFxCarry = "__macro_fx_carry";
+    const sFxRet = "__macro_fx_ret";
+    const sFxPrev = "__macro_fx_prev";
+    const tbScratch = tbCols.map((_, idx) => `__macro_fx_tb_${idx}`);
+    const hasCarry = carryCol !== undefined || forwardCol !== undefined;
+    const needFxRetOnRight = localRetCol !== undefined && byList.length === 0;
+
+    let rightFrame = fxRates.untyped();
+    const fxRolesInfo = rightFrame.roles();
+    const fxHasKnownAt = fxRolesInfo.roles.knownAt !== undefined && !fxRolesInfo.inferred.includes("knownAt");
+
+    if (needFxRetOnRight) {
+      const fxOrderSpec = [asc(fxTimeCol), ...tbCols.map((c) => asc(c))];
+      const uniqueKeys = [...new Set([fxCurrencyCol, fxTimeCol, ...tbCols])];
+      rightFrame = rightFrame
+        .expect(law.unique(...(uniqueKeys as [string, ...string[]])), { assume: true })
+        .untyped()
+        .assign((r) => ({
+          [sFxPrev]: r[spotCol]!.cast(t.Float64).nanToNull().shift(1, { by: [fxCurrencyCol], orderBy: fxOrderSpec } as never),
+        }))
+        .untyped()
+        .assign((r) => {
+          const cur = r[spotCol]!.cast(t.Float64).nanToNull();
+          const prev = r[sFxPrev]!.cast(t.Float64);
+          return {
+            [sFxRet]: when([[cur.notNull().and(cur.gt(0)).and(prev.notNull()).and(prev.gt(0)), cur.div(prev).sub(1)]], null),
+          };
+        })
+        .untyped();
+    }
+
+    const rightAssignCols: string[] = [currencyCol, sFxTime, sFxSpot];
+    if (hasCarry) rightAssignCols.push(sFxCarry);
+    if (needFxRetOnRight) rightAssignCols.push(sFxRet);
+    rightAssignCols.push(...tbScratch);
+
+    rightFrame = rightFrame
+      .assign((r) => {
+        const spotExpr = r[spotCol]!.cast(t.Float64).nanToNull();
+        const extra: Record<string, unknown> = {
+          ...(fxCurrencyCol !== currencyCol ? { [currencyCol]: r[fxCurrencyCol]! } : {}),
+          [sFxTime]: r[fxTimeCol]!,
+          [sFxSpot]: spotExpr,
+        };
+        if (carryCol !== undefined) {
+          extra[sFxCarry] = r[carryCol]!.cast(t.Float64).nanToNull();
+        } else if (forwardCol !== undefined) {
+          const fwdExpr = r[forwardCol]!.cast(t.Float64).nanToNull();
+          const ok = spotExpr.notNull().and(spotExpr.gt(0)).and(fwdExpr.notNull()).and(fwdExpr.gt(0));
+          const safeSpot = when([[spotExpr.gt(0), spotExpr]], lit(1, t.Float64));
+          extra[sFxCarry] = when([[ok, fwdExpr.div(safeSpot).sub(1)]], null);
+        }
+        for (let i = 0; i < tbCols.length; i++) {
+          extra[tbScratch[i]!] = r[tbCols[i]!]!;
+        }
+        return extra as never;
+      })
+      .untyped()
+      .select(...(rightAssignCols as [never, ...never[]]))
+      .untyped()
+      .withRoles({
+        eventTime: sFxTime,
+        entityKeys: Object.freeze([currencyCol]),
+        ...(tieBreak === "unique" ? { uniqueOrder: true as const } : {}),
+        ...(fxHasKnownAt ? { knownAt: Object.freeze({ column: sFxTime }) } : {}),
+      })
+      .untyped();
+
+    const mappedTieBreak =
+      tieBreak === "unique" ? "unique" : tbScratch.length === 1 ? tbScratch[0]! : tbScratch;
+
+    let joined = leftFrame
+      .asofJoin(rightFrame, {
+        on: [currencyCol] as never,
+        time: [asOfCol, sFxTime] as never,
+        direction: "backward",
+        how: "left",
+        allowExact,
+        tieBreak: mappedTieBreak as never,
+        ...(opts.tolerance !== undefined ? { tolerance: opts.tolerance } : {}),
+      })
+      .untyped();
+
+    joined = joined
+      .assign((r) => {
+        const isBase = r[currencyCol]!.cast(t.String).eq(lit(baseCurrency, t.String));
+        const spotRaw = r[sFxSpot]!.cast(t.Float64).nanToNull();
+        const fxRate = when(
+          [
+            [isBase, lit(1, t.Float64)],
+            [spotRaw.notNull().and(spotRaw.gt(0)), spotRaw],
+          ],
+          null,
+        );
+        const val = r[valueCol]!.cast(t.Float64).nanToNull();
+        return {
+          [fxOutCol]: fxRate,
+          [outCol]: when([[val.notNull().and(fxRate.notNull()), val.mul(fxRate)]], null),
+        };
+      })
+      .untyped();
+
+    const dropCols: string[] = [sFxTime, sFxSpot, ...tbScratch];
+    if (hasCarry) dropCols.push(sFxCarry);
+    if (needFxRetOnRight) dropCols.push(sFxRet);
+
+    if (localRetCol !== undefined) {
+      const locOut = ident(`${prefix}local_return`);
+      const fxRetOut = ident(`${prefix}fx_return`);
+      const unhedgedOut = ident(`${prefix}unhedged_return`);
+      const hedgedOut = ident(`${prefix}hedged_return`);
+
+      if (byList.length > 0) {
+        const sBaseFxPrev = "__macro_fx_base_prev";
+        joined = joined
+          .assign((r) => ({
+            [sBaseFxPrev]: r[fxOutCol]!.cast(t.Float64).shift(1, { by: byList, orderBy: [asc(asOfCol)] } as never),
+          }))
+          .untyped()
+          .assign((r) => {
+            const isBase = r[currencyCol]!.cast(t.String).eq(lit(baseCurrency, t.String));
+            const curFx = r[fxOutCol]!.cast(t.Float64);
+            const prevFx = r[sBaseFxPrev]!.cast(t.Float64);
+            const loc = r[localRetCol]!.cast(t.Float64).nanToNull();
+            const fxRet = when(
+              [
+                [isBase, lit(0, t.Float64)],
+                [curFx.notNull().and(curFx.gt(0)).and(prevFx.notNull()).and(prevFx.gt(0)), curFx.div(prevFx).sub(1)],
+              ],
+              null,
+            );
+            const unhedged = when([[loc.notNull().and(fxRet.notNull()), loc.add(1).mul(fxRet.add(1)).sub(1)]], null);
+            if (!hasCarry) {
+              return { [locOut]: loc, [fxRetOut]: fxRet, [unhedgedOut]: unhedged };
+            }
+            const carry = when([[isBase, lit(0, t.Float64)]], r[sFxCarry]!.cast(t.Float64));
+            const hedged = when([[loc.notNull().and(carry.notNull()), loc.add(carry)]], null);
+            return { [locOut]: loc, [fxRetOut]: fxRet, [unhedgedOut]: unhedged, [hedgedOut]: hedged };
+          })
+          .untyped();
+        dropCols.push(sBaseFxPrev);
+      } else {
+        joined = joined
+          .assign((r) => {
+            const isBase = r[currencyCol]!.cast(t.String).eq(lit(baseCurrency, t.String));
+            const loc = r[localRetCol]!.cast(t.Float64).nanToNull();
+            const fxRet = when([[isBase, lit(0, t.Float64)]], r[sFxRet]!.cast(t.Float64));
+            const unhedged = when([[loc.notNull().and(fxRet.notNull()), loc.add(1).mul(fxRet.add(1)).sub(1)]], null);
+            if (!hasCarry) {
+              return { [locOut]: loc, [fxRetOut]: fxRet, [unhedgedOut]: unhedged };
+            }
+            const carry = when([[isBase, lit(0, t.Float64)]], r[sFxCarry]!.cast(t.Float64));
+            const hedged = when([[loc.notNull().and(carry.notNull()), loc.add(carry)]], null);
+            return { [locOut]: loc, [fxRetOut]: fxRet, [unhedgedOut]: unhedged, [hedgedOut]: hedged };
+          })
+          .untyped();
+      }
+    }
+
+    return joined
+      .drop(...(dropCols as never[]))
+      .untyped()
+      .withRoles({
+        measures: Object.freeze([Object.freeze([outCol, transitionedMeasure] as const)]),
+      })
+      .typed<
+        ConvertCurrencySchema<
+          SchemaOfFrame<L>,
+          ConvertCurrencyOutCol<Val, BaseCcy, As, Prefix>,
+          ConvertCurrencyFxCol<FxCol, Prefix>,
+          Prefix,
+          LocalReturn,
+          [CarryCol] extends [string] ? true : [FwdCol] extends [string] ? true : false
+        >
+      >();
+  },
+);
+
 /** Namespace bundle mirroring `@chdf/chdf/packs/macro` named exports. */
 export const macro: MacroNamespace = Object.freeze({
   vintageAsOf,
@@ -1620,4 +2047,5 @@ export const macro: MacroNamespace = Object.freeze({
   fedFundsImpliedMove,
   realExchangeRate,
   fxCarry,
+  convertCurrency,
 });

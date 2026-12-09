@@ -209,11 +209,20 @@ import {
   dts,
   zSpread,
   mertonCredit,
+  mertonInvert,
   volTargetWeights,
+  portfolioReturns,
   rollingBeta,
   sortino,
   calmar,
   informationRatio,
+  varHistorical,
+  cvar,
+  skewness,
+  kurtosis,
+  cagr,
+  maxDrawdownDuration,
+  stressGrid,
 } from "@chdf/chdf/packs/qf";
 import { otel, redMetrics, traceRoles, apdex } from "@chdf/chdf/packs/otel";
 import {
@@ -234,6 +243,7 @@ import {
   fedFundsImpliedMove,
   realExchangeRate,
   fxCarry,
+  convertCurrency,
 } from "@chdf/chdf/packs/macro";
 import {
   futures,
@@ -274,6 +284,10 @@ const agg = trades.groupBy("sym").agg((r) => ({
   srt: sortino({ returns: r.price }),
   cal: calmar({ returns: r.price, drawdown: r.qty }),
   ir: informationRatio({ returns: r.price, benchmark: r.qty }),
+  vh: varHistorical({ returns: r.price }),
+  sk: skewness({ returns: r.price }),
+  kt: kurtosis({ returns: r.price }),
+  cg: cagr({ returns: r.price }),
 }));
 const sqlOut = agg.sql();
 assert.ok(sqlOut.sql.includes("Int256"));
@@ -309,20 +323,43 @@ const qfFramed = trades
   .pipe(bondYtm({ price: "b_px", couponRate: 0.05, maturity: 5, iterations: 4 }))
   .pipe(withBsGreeks({ spot: "price", strike: 100, rate: 0.05, vol: 0.2, time: 1, prefix: "bs_" }))
   .pipe(zSpread({ price: "b_px", couponRate: 0.05, maturity: 5, zeroRate: 0.03, iterations: 4, nullOnNonConverged: true }))
+  .pipe(mertonInvert({ equityValue: "price", equityVol: 0.4, debt: 100, rate: 0.04, time: 1, iterations: 4, prefix: "kmv_" }))
   .pipe(volRegime({ price: "price", on: "ts", by: "sym", rows: 10, step: 2 }))
   .pipe(volTargetWeights({ price: "price", on: "ts", by: "sym", rows: 5, method: "simple" }))
+  .pipe(maxDrawdownDuration({ value: "price", on: "ts", by: "sym" }))
   .pipe(rollingBeta({ assetReturn: "price", factorReturn: "qty", on: "ts", by: "sym", rows: 5 }));
 assert.ok(qfFramed.sql().sql.includes("root_x_converged"));
 assert.ok(qfFramed.sql().sql.includes("ytm_converged"));
 assert.ok(qfFramed.sql().sql.includes("bs_vega"));
 assert.ok(qfFramed.sql().sql.includes("z_spread_converged"));
+assert.ok(qfFramed.sql().sql.includes("kmv_converged"));
+assert.ok(qfFramed.sql().sql.includes("max_underwater_bars"));
 assert.ok(qfFramed.sql().sql.includes("trend_ratio"));
+assert.ok(trades.pipe(cvar({ returns: "price", by: "sym" })).sql().sql.includes("tail_obs"));
+assert.ok(
+  trades
+    .expect(law.unique("sym", "ts"), { assume: true })
+    .pipe(portfolioReturns({ returns: "price", weight: "qty", asset: "sym", orderBy: "ts", volRows: 3 }))
+    .sql()
+    .sql.includes("diversification_ratio"),
+);
+const scenRef = tableRef("market", "scenarios", { scenario: t.String, rate_bps: t.Float64 });
+assert.ok(stressGrid(trades, scenRef, { dv01: "price", rateShockBps: "rate_bps", groupBy: ["scenario"] }).sql().sql.includes("total_pnl"));
 assert.equal(qf.bsPrice, bsPrice);
 assert.equal(qf.withBsGreeks, withBsGreeks);
 assert.equal(qf.eventVol, eventVol);
 assert.equal(qf.bondPrice, bondPrice);
 assert.equal(qf.mertonCredit, mertonCredit);
+assert.equal(qf.mertonInvert, mertonInvert);
 assert.equal(qf.volTargetWeights, volTargetWeights);
+assert.equal(qf.portfolioReturns, portfolioReturns);
+assert.equal(qf.stressGrid, stressGrid);
+assert.equal(qf.varHistorical, varHistorical);
+assert.equal(qf.cvar, cvar);
+assert.equal(qf.skewness, skewness);
+assert.equal(qf.kurtosis, kurtosis);
+assert.equal(qf.cagr, cagr);
+assert.equal(qf.maxDrawdownDuration, maxDrawdownDuration);
 
 // @chdf/chdf/packs/otel smoke check
 const spans = tableRef("otel", "otel_traces", {
@@ -354,6 +391,12 @@ const vint = tableRef("macro", "vint", {
 }).withRoles(vintageRoles({ entityKeys: ["country"], value: "val" }));
 const macroAligned = vintageAsOf(mkt, vint, { by: "country" });
 assert.equal(macroAligned.checkCausal().ok, true);
+const fxRef = tableRef("macro", "fx", { currency: t.String, date: t.Date, spot: t.Float64 });
+const posRef = tableRef("macro", "pos", { currency: t.String, date: t.Date, mv: t.Float64 });
+const convPos = convertCurrency(posRef, fxRef, { value: "mv", baseCurrency: "USD" });
+assert.equal(convPos.checkCausal().ok, true);
+assert.ok(convPos.sql().sql.includes("mv_usd"));
+assert.equal(macro.convertCurrency, convertCurrency);
 assert.ok(
   mkt
     .expect(law.unique("country", "date"), { assume: true })
@@ -668,11 +711,20 @@ import {
   dts,
   zSpread,
   mertonCredit,
+  mertonInvert,
   volTargetWeights,
+  portfolioReturns,
   rollingBeta,
   sortino,
   calmar,
   informationRatio,
+  varHistorical,
+  cvar,
+  skewness,
+  kurtosis,
+  cagr,
+  maxDrawdownDuration,
+  stressGrid,
   type BsGreeks,
   type WithBsGreeksOptions,
   type QfFloatExpr,
@@ -719,6 +771,7 @@ import {
   fedFundsImpliedMove,
   realExchangeRate,
   fxCarry,
+  convertCurrency,
   type MacroFloatExpr,
   type DebtDynamicsResult,
   type CreditFundamentalsResult,
@@ -1046,6 +1099,7 @@ const otelWide = wideNums.groupBy("sym").agg((r) => ({
 // qf Frame/FrameFn static schemas (inline literal options keep exact closed schemas).
 const qfStaticChain = trades
   .pipe(drawdown({ value: "price", on: "ts", by: "sym", prefix: "eq_" }))
+  .pipe(maxDrawdownDuration({ value: "price", orderBy: "ts", by: "sym", prefix: "dd_" }))
   .pipe(realizedVol({ price: "price", on: "ts", by: "sym", rows: 5, as: "rv5" }))
   .pipe(volRegime({ price: "price", on: "ts", by: "sym", rows: 10, step: 2 }))
   .pipe(parkinsonVol({ high: "price", low: "qty", on: "ts", by: "sym", rows: 5 }))
@@ -1055,11 +1109,14 @@ const qfStaticChain = trades
   .pipe(bondYtm({ price: "price", couponRate: 0.05, maturity: 5 }))
   .pipe(zSpread({ price: "price", couponRate: 0.05, maturity: 5, zeroRate: 0.03 }))
   .pipe(volTargetWeights({ returns: "price", on: "ts", by: "sym", rows: 5, targetVol: 0.12, lagWeights: 1 }))
-  .pipe(rollingBeta({ assetReturn: "price", factorReturn: "qty", on: "ts", by: "sym", rows: 5 }));
+  .pipe(rollingBeta({ assetReturn: "price", factorReturn: "qty", on: "ts", by: "sym", rows: 5 }))
+  .pipe(mertonInvert({ equityValue: "price", equityVol: 0.35, debt: 50, rate: 0.04, time: 1, prefix: "kmv_" }));
 const _qfStaticOk: AssertNotDynamic<typeof qfStaticChain> = true;
 const qfDownstream = qfStaticChain.assign((r) => ({
   s: r.price
     .add(r.eq_drawdown_pct)
+    .add(r.dd_underwater_bars)
+    .add(r.dd_max_underwater_bars)
     .add(r.rv5)
     .add(r.trend_ratio)
     .add(r.parkinson_vol)
@@ -1071,7 +1128,70 @@ const qfDownstream = qfStaticChain.assign((r) => ({
     .add(r.weight)
     .add(r.leverage)
     .add(r.scaled_weight)
-    .add(r.beta),
+    .add(r.beta)
+    .add(r.kmv_asset_value)
+    .add(r.kmv_asset_vol)
+    .add(r.kmv_distance_to_default)
+    .add(r.kmv_risk_neutral_pd),
+  conv: r.kmv_converged,
+}));
+const qfTailAggs = wideNums.groupBy("sym").agg((r) => ({
+  v95: varHistorical({ returns: r.f64, confidence: 0.95 }),
+  sk: skewness({ returns: r.f32 }),
+  ku: kurtosis({ returns: r.f64, excess: true }),
+  cg: cagr({ returns: r.f64, annualize: 252 }),
+}));
+const _qfTailAggsOk: AssertNotDynamic<typeof qfTailAggs> = true;
+const qfCvarStatic = wideNums.pipe(cvar({ returns: "f64", by: "sym", confidence: 0.95, prefix: "t_" }));
+const _qfCvarOk: AssertNotDynamic<typeof qfCvarStatic> = true;
+const qfCvarDown = qfCvarStatic.assign((r) => ({ s: r.t_var.add(r.t_cvar).add(r.t_tail_obs) }));
+const qfPortStatic = qfStaticChain.pipe(
+  portfolioReturns({ returns: "price", weight: "scaled_weight", asset: "sym", orderBy: "ts", volRows: 5, prefix: "p_" }),
+);
+const _qfPortOk: AssertNotDynamic<typeof qfPortStatic> = true;
+const qfPortDown = qfPortStatic.assign((r) => ({
+  s: r.p_gross_return.add(r.p_turnover).add(r.p_cost).add(r.p_net_return).add(r.p_nav).add(r.p_gross_leverage).add(r.p_realized_vol).add(r.p_diversification_ratio),
+}));
+const sgHoldings = tableRef("sg", "holdings", {
+  book: t.String,
+  mv: t.Float64,
+  dv01: t.Float64,
+  conv: t.Float64,
+  cs01: t.Float64,
+  delta: t.Float64,
+  gamma: t.Float64,
+  vega: t.Float64,
+  fx: t.Float64,
+});
+const sgScenarios = tableRef("sg", "scenarios", {
+  scenario: t.String,
+  rate_bp: t.Float64,
+  spread_bp: t.Float64,
+  eq_pct: t.Float64,
+  vol_pts: t.Float64,
+  fx_pct: t.Float64,
+});
+const qfStressStatic = stressGrid(sgHoldings, sgScenarios, {
+  marketValue: "mv",
+  scenario: "scenario",
+  dv01: "dv01",
+  convexity: "conv",
+  cs01: "cs01",
+  delta: "delta",
+  gamma: "gamma",
+  vega: "vega",
+  fxExposure: "fx",
+  rateShockBps: "rate_bp",
+  spreadShockBps: "spread_bp",
+  equityShockPct: "eq_pct",
+  volShockPts: "vol_pts",
+  fxShockPct: "fx_pct",
+  groupBy: ["scenario", "book"] as const,
+  prefix: "s_",
+});
+const _qfStressOk: AssertNotDynamic<typeof qfStressStatic> = true;
+const qfStressDown = qfStressStatic.assign((r) => ({
+  s: r.s_rate_pnl.add(r.s_credit_pnl).add(r.s_equity_pnl).add(r.s_vol_pnl).add(r.s_fx_pnl).add(r.s_total_pnl),
 }));
 const qfExecStatic = executionVsMid(wideNums, wideQuotes, { on: "sym", time: ["ts", "ts"], price: "f64", bid: "bid", ask: "ask" });
 const _qfExecOk: AssertNotDynamic<typeof qfExecStatic> = true;
@@ -1093,6 +1213,32 @@ const macroAttrDown = macroAttrStatic.filter((r) => r.obs.gt(0)).assign((r) => (
 const macroWallStatic = macroSched.pipe(maturityWall({ bucket: "yr", principal: "principal", coupon: "coupon", by: "issuer", refiRate: 0.06 }));
 const _macroWallOk: AssertNotDynamic<typeof macroWallStatic> = true;
 const macroWallDown = macroWallStatic.assign((r) => ({ s: r.maturing_principal.add(r.rate_reset_shock).add(r.share_of_total) }));
+const fxPos = tableRef("fx", "pos", {
+  asset: t.String,
+  ccy: t.String,
+  date: t.Date,
+  mv: t.Float64,
+  loc_ret: t.Float64,
+});
+const fxTable = tableRef("fx", "rates", {
+  ccy: t.String,
+  time: t.Date,
+  spot: t.Float64,
+  carry: t.Float64,
+});
+const macroFxStatic = convertCurrency(fxPos, fxTable, {
+  value: "mv",
+  currency: "ccy",
+  asOf: "date",
+  baseCurrency: "USD",
+  localReturn: "loc_ret",
+  carryRate: "carry",
+  as: "mv_usd",
+});
+const _macroFxOk: AssertNotDynamic<typeof macroFxStatic> = true;
+const macroFxDown = macroFxStatic.assign((r) => ({
+  s: r.mv_usd.add(r.fx_rate).add(r.local_return).add(r.fx_return).add(r.unhedged_return).add(r.hedged_return),
+}));
 
 // futures FrameFn static schemas.
 const futContStatic = futBars.pipe(continuousReturns({ close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", orderBy: "date", prefix: "c_" }));
@@ -1127,8 +1273,8 @@ void [
   ChdfError, compiled, bars, g, m, arrowCodec, useLocal, end, at, framingErr, createArrowBatchDecoder,
   qf, qfCheck, qfPiped, otel, otelCheck, macro, macroCheck, futures, futuresCheck,
   wideExprCheck, otelWide,
-  _qfStaticOk, qfDownstream, _qfExecOk, qfExecDown,
-  _macroVintOk, macroVintDown, _macroSurpOk, macroSurpDown, _macroAttrOk, macroAttrDown, _macroWallOk, macroWallDown,
+  _qfStaticOk, qfDownstream, _qfTailAggsOk, qfTailAggs, _qfCvarOk, qfCvarDown, _qfPortOk, qfPortDown, _qfStressOk, qfStressDown, _qfExecOk, qfExecDown,
+  _macroVintOk, macroVintDown, _macroSurpOk, macroSurpDown, _macroAttrOk, macroAttrDown, _macroWallOk, macroWallDown, _macroFxOk, macroFxDown,
   _futContOk, futContDown, _futPanOk, futPanDown, _futCtdOk, futCtdDown, _futSeasOk, futSeasDown, _futCotOk, futCotDown,
 ];
 `,
