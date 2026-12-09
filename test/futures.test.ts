@@ -25,6 +25,7 @@ import {
   curveButterfly,
   darkSpread,
   futures,
+  futuresButterfly,
   futuresReturnDecomp,
   oilshare,
   panamaAdjust,
@@ -36,6 +37,7 @@ import {
   sparkSpread,
   treasuryBasis,
 } from "../src/packs/futures.ts";
+import { drawdown } from "../src/packs/qf.ts";
 
 const DB = "futures_pack_test";
 let db: Engine;
@@ -485,12 +487,14 @@ test("§5.4 [fixture]: sofrFutures, treasuryBasis, and cheapestToDeliver pick hi
     sofr
       .assign((r) => {
         const sr3 = sofrFutures({ price: r.price, contract: "SR3", rateVol: r.rate_vol, t1: r.t1, t2: r.t2 });
+        const sr3Fwd = sofrFutures({ price: r.price, contract: "SR3", rateVol: r.rate_vol, t1: r.t1, t2: r.t2, compounding: "forward" });
         const sr1 = sofrFutures({ price: r.price, contract: "SR1" });
         return {
           sr3_rate: sr3.impliedRate,
           sr3_dv01: sr3.dv01,
           sr3_conv: sr3.convexityAdjustment,
           sr3_fwd: sr3.impliedForwardRate,
+          sr3_euro_conv: sr3Fwd.convexityAdjustment,
           sr1_dv01: sr1.dv01,
           sr1_conv: sr1.convexityAdjustment,
         };
@@ -498,11 +502,13 @@ test("§5.4 [fixture]: sofrFutures, treasuryBasis, and cheapestToDeliver pick hi
       .sortBy("id"),
   );
 
-  const expConv1 = 0.5 * 0.012 * 0.012 * 1.0 * 1.25;
+  const expConvInArrears = 0.5 * 0.012 * 0.012 * (1.0 * 1.25 + (0.25 * 0.25) / 3);
+  const expConvForward = 0.5 * 0.012 * 0.012 * 1.0 * 1.25;
   closeTo(sofrRows[0]!.sr3_rate, 0.0475, 1e-12, "SR3 impliedRate");
   closeTo(sofrRows[0]!.sr3_dv01, 25.0, 1e-12, "SR3 dv01");
-  closeTo(sofrRows[0]!.sr3_conv, expConv1, 1e-12, "SR3 convexityAdjustment");
-  closeTo(sofrRows[0]!.sr3_fwd, 0.0475 - expConv1, 1e-12, "SR3 impliedForwardRate");
+  closeTo(sofrRows[0]!.sr3_conv, expConvInArrears, 1e-12, "SR3 default in_arrears convexityAdjustment");
+  closeTo(sofrRows[0]!.sr3_fwd, 0.0475 - expConvInArrears, 1e-12, "SR3 impliedForwardRate");
+  closeTo(sofrRows[0]!.sr3_euro_conv, expConvForward, 1e-12, "SR3 explicit forward convexityAdjustment");
   closeTo(sofrRows[0]!.sr1_dv01, 41.67, 1e-12, "SR1 dv01");
   closeTo(sofrRows[0]!.sr1_conv, 0.0, 1e-12, "SR1 default conv=0");
   // Row 3 has negative rateVol -> convexityAdjustment NULL
@@ -1237,6 +1243,168 @@ test("§5.6 [fixture]: futures preserves static output schemas, accepts all conc
   expectUnknownOpt(() => physicalBasis({ spot: 80, future: 78, rel: true } as never), "rel", "relative");
   expectUnknownOpt(() => seasonalZScore({ value: "close", seasonKey: "month", min_periods: 2 } as never), "min_periods", "minPeriods");
   expectUnknownOpt(() => cotIndex({ long: "long_pos", short: "short_pos", openInterest: "oi", open_interest: "oi" } as never), "open_interest", "openInterest");
+});
+
+test("§5.1, §5.3, §5.4, §5.5, L1, L11, S1, S17 [fixture]: Decision 0130 (#394) futuresButterfly, soybean/cattle unit conversions, sofrFutures t2<t1 guard, treasuryBasis/CTD interim coupon repo reinvestment + rowNumber uniqueness into qf.drawdown, and seasonal_pct", () => {
+  assert.equal(futuresButterfly, curveButterfly);
+  assert.equal(futures.futuresButterfly, futuresButterfly);
+
+  // 1. futuresButterfly conventions, soybeanCrush beanUnits, cattleCrush cornUnits/dollars_per_lb, sofrFutures t2<t1, treasuryBasis daysFromCouponToDelivery
+  db.exec(`CREATE TABLE ${DB}.fut_394_one (id UInt8) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.fut_394_one VALUES (1)`);
+  const one = tableRef(DB, "fut_394_one", { id: t.UInt8 });
+
+  // Exact CME IRR identity check with interim coupon C = 2.0, d_c = 30, D = 90, B = 360:
+  // clean = 100.5, fut = 112.0, cf = 0.88, ai0 = 1.2, ai1 = 0.4 -> dirty = 101.7, invoice = 98.96
+  const dirty = 100.5 + 1.2;
+  const invoice = 112.0 * 0.88 + 0.4;
+  const cpn = 2.0;
+  const dc = 30;
+  const days = 90;
+  const expectedIrr = (invoice + cpn - dirty) / (dirty * (days / 360) - cpn * (dc / 360));
+
+  const calcRows = db.run(
+    one.assign(() => {
+      const sofrBad = sofrFutures({ price: 95.25, rateVol: 0.012, t1: 1.5, t2: 1.25 });
+      const tb = treasuryBasis({
+        cleanPrice: 100.5,
+        futuresPrice: 112.0,
+        conversionFactor: 0.88,
+        accruedSettle: 1.2,
+        accruedDelivery: 0.4,
+        interimCoupon: cpn,
+        daysFromCouponToDelivery: dc,
+        daysToDelivery: days,
+        repoRate: expectedIrr,
+      });
+      const tbBadDc = treasuryBasis({
+        cleanPrice: 100.5,
+        futuresPrice: 112.0,
+        conversionFactor: 0.88,
+        interimCoupon: cpn,
+        daysFromCouponToDelivery: 120, // > daysToDelivery (90) -> NULL
+        daysToDelivery: days,
+        repoRate: 0.04,
+      });
+      return {
+        bf_wings: futuresButterfly({ front: 80, belly: 78.5, back: 78 }),
+        bf_belly: futuresButterfly({ front: 80, belly: 78.5, back: 78, convention: "belly" }),
+        soy_usd: soybeanCrush({ beans: 12.5, meal: 380, oil: 48 }),
+        soy_cents: soybeanCrush({ beans: 1250, meal: 380, oil: 48, beanUnits: "cents_per_bu" }),
+        cattle_std: cattleCrush({ liveCattle: 190, feederCattle: 250, corn: 4.5 }),
+        cattle_zc: cattleCrush({ liveCattle: 190, feederCattle: 250, corn: 450, cornUnits: "cents_per_bu" }),
+        cattle_dlb: cattleCrush({ liveCattle: 1.9, feederCattle: 2.5, corn: 450, cattleUnits: "dollars_per_lb", cornUnits: "cents_per_bu" }),
+        sofr_bad_conv: sofrBad.convexityAdjustment,
+        sofr_bad_fwd: sofrBad.impliedForwardRate,
+        tb_irr: tb.impliedRepoRate,
+        tb_net_at_irr: tb.netBasis,
+        tb_bad_irr: tbBadDc.impliedRepoRate,
+        tb_bad_carry: tbBadDc.carry,
+      };
+    }),
+  );
+  const c = calcRows[0]!;
+  closeTo(c["bf_wings"], 80 - 2 * 78.5 + 78, 1e-12, "futuresButterfly default wings convention");
+  closeTo(c["bf_belly"], -num(c["bf_wings"]), 1e-12, "futuresButterfly belly convention is exact negation");
+  closeTo(c["soy_cents"], num(c["soy_usd"]), 1e-12, "soybeanCrush beanUnits: cents_per_bu matches dollars_per_bu");
+  closeTo(c["cattle_zc"], num(c["cattle_std"]), 1e-12, "cattleCrush cornUnits: cents_per_bu matches dollars_per_bu");
+  closeTo(c["cattle_dlb"], num(c["cattle_std"]), 1e-12, "cattleCrush cattleUnits: dollars_per_lb matches dollars_per_cwt");
+  assert.equal(c["sofr_bad_conv"], null, "sofrFutures t2 < t1 -> convexityAdjustment NULL");
+  assert.equal(c["sofr_bad_fwd"], null, "sofrFutures t2 < t1 -> impliedForwardRate NULL");
+  closeTo(c["tb_irr"], expectedIrr, 1e-12, "treasuryBasis exact CME IRR with interim coupon reinvestment");
+  closeTo(c["tb_net_at_irr"], 0.0, 1e-12, "exact CME identity: repoRate == impliedRepoRate => netBasis == 0");
+  assert.equal(c["tb_bad_irr"], null, "daysFromCouponToDelivery > daysToDelivery -> IRR NULL");
+  assert.equal(c["tb_bad_carry"], null, "daysFromCouponToDelivery > daysToDelivery -> carry NULL");
+
+  // 2. cheapestToDeliver: duplicate bondId emits strictly 1 row per (contract, date) AND chains into qf.drawdown with ZERO E-ORDER!
+  db.exec(`CREATE TABLE ${DB}.ctd_dup_394 (
+    contract String,
+    date Date,
+    bond_id String,
+    clean_price Float64,
+    futures_price Float64,
+    cf Float64,
+    ai0 Float64,
+    ai1 Float64,
+    coupon Float64,
+    dc Int32,
+    days Int32,
+    repo Float64
+  ) ENGINE = Memory`);
+  // Duplicate ('TYM5', '2025-03-03', 'BOND_A') rows + 3 consecutive dates to verify downstream drawdown!
+  db.exec(`INSERT INTO ${DB}.ctd_dup_394 VALUES
+    ('TYM5', '2025-03-03', 'BOND_A', 100.5, 112.0, 0.88, 1.2, 0.4, 2.0, 30, 90, 0.04),
+    ('TYM5', '2025-03-03', 'BOND_A', 100.5, 112.0, 0.88, 1.2, 0.4, 2.0, 30, 90, 0.04),
+    ('TYM5', '2025-03-03', 'BOND_B', 103.0, 112.0, 0.88, 1.2, 0.4, 2.0, 30, 90, 0.04),
+    ('TYM5', '2025-03-04', 'BOND_A', 100.2, 112.0, 0.88, 1.2, 0.4, 2.0, 29, 89, 0.04),
+    ('TYM5', '2025-03-05', 'BOND_A', 100.8, 112.0, 0.88, 1.2, 0.4, 2.0, 28, 88, 0.04)`);
+  const ctdDup = tableRef(DB, "ctd_dup_394", {
+    contract: t.String,
+    date: t.Date,
+    bond_id: t.String,
+    clean_price: t.Float64,
+    futures_price: t.Float64,
+    cf: t.Float64,
+    ai0: t.Float64,
+    ai1: t.Float64,
+    coupon: t.Float64,
+    dc: t.Int32,
+    days: t.Int32,
+    repo: t.Float64,
+  });
+
+  const ctdChained = ctdDup
+    .pipe(
+      cheapestToDeliver({
+        contract: "contract",
+        date: "date",
+        bondId: "bond_id",
+        cleanPrice: "clean_price",
+        futuresPrice: "futures_price",
+        conversionFactor: "cf",
+        accruedSettle: "ai0",
+        accruedDelivery: "ai1",
+        interimCoupon: "coupon",
+        daysFromCouponToDelivery: "dc",
+        daysToDelivery: "days",
+        repoRate: "repo",
+      }),
+    )
+    .pipe(drawdown({ value: "net_basis", by: "contract", on: "date" }))
+    .sortBy("date");
+  assert.equal(ctdChained.checkCausal().ok, true, "CTD -> qf.drawdown must be certified causal");
+  assert.equal(planHash(loadPlan(canonicalize(ctdChained.toIR()), { mode: "safe" })), planHash(ctdChained.toIR()));
+  const ctdRows = db.run(ctdChained);
+  assert.equal(ctdRows.length, 3, "rowNumber() guarantees strictly 1 CTD row per (contract, date) even with duplicate bondId rows");
+  assert.equal(ctdRows[0]!["bond_id"], "BOND_A");
+  closeTo(ctdRows[0]!["implied_repo_rate"], expectedIrr, 1e-12, "cheapestToDeliver forwards daysFromCouponToDelivery");
+  assert.ok(Number.isFinite(num(ctdRows[2]!["drawdown"], "downstream qf.drawdown over CTD net_basis succeeds")));
+
+  // 3. seasonalZScore: causal seasonal_pct = Phi(seasonal_z) = 0.5 * erfc(-z / sqrt(2))
+  db.exec(`CREATE TABLE ${DB}.seas_394 (root String, yr UInt16, wk UInt8, storage Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.seas_394 VALUES
+    ('NG', 2020, 10, 1800.0),
+    ('NG', 2021, 10, 1900.0),
+    ('NG', 2022, 10, 2000.0),
+    ('NG', 2023, 10, 1900.0),
+    ('NG', 2024, 10, 2100.0)`);
+  const seasTbl = tableRef(DB, "seas_394", { root: t.String, yr: t.UInt16, wk: t.UInt8, storage: t.Float64 })
+    .expect(law.unique("root", "wk", "yr"), { assume: true });
+  const seasPlan = seasTbl
+    .pipe(seasonalZScore({ value: "storage", seasonKey: "wk", by: "root", orderBy: "yr", years: 4, minPeriods: 2, prefix: "s_" }))
+    .sortBy("yr");
+  assert.equal(seasPlan.checkCausal().ok, true, "seasonalZScore with seasonal_pct must remain certified causal");
+  assert.equal(planHash(loadPlan(canonicalize(seasPlan.toIR()), { mode: "safe" })), planHash(seasPlan.toIR()));
+  const seasRows = db.run(seasPlan);
+  // yr 2020 & 2021: < 2 prior observations -> seasonal_z & seasonal_pct NULL
+  assert.equal(seasRows[0]!["s_seasonal_pct"], null);
+  assert.equal(seasRows[1]!["s_seasonal_pct"], null);
+  // yr 2023: prior 3 obs = [1800, 1900, 2000] -> mean = 1900, std = 100 -> storage = 1900 -> z = 0 -> seasonal_pct = 0.5!
+  closeTo(seasRows[3]!["s_seasonal_z"], 0.0, 1e-12, "yr 2023 seasonal_z = 0");
+  closeTo(seasRows[3]!["s_seasonal_pct"], 0.5, 1e-12, "yr 2023 seasonal_pct = Phi(0) = 0.5");
+  // yr 2024: prior 4 obs = [1800, 1900, 2000, 1900] -> mean = 1900, std = sqrt(20000/3) = 81.649658... -> z > 2.4 -> pct > 0.99
+  const z24 = num(seasRows[4]!["s_seasonal_z"]);
+  assert.ok(z24 > 2.4 && num(seasRows[4]!["s_seasonal_pct"]) > 0.99 && num(seasRows[4]!["s_seasonal_pct"]) < 1.0);
 });
 
 

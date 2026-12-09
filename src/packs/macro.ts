@@ -45,7 +45,7 @@ import type {
 } from "../../spec/contracts.ts";
 import { ident } from "../classify.ts";
 import { fail } from "../errors.ts";
-import { ascSpec, count as countImpl, literal, when as whenImpl } from "../expr.ts";
+import { ascSpec, count as countImpl, descSpec, law as lawImpl, literal, when as whenImpl } from "../expr.ts";
 import { given, takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { checkNumericExpr, requireCol } from "./_cols.ts";
@@ -56,6 +56,8 @@ const count = countImpl as unknown as typeof C.count;
 const lit = literal as unknown as typeof C.lit;
 const when = whenImpl as unknown as typeof C.when;
 const asc = ascSpec as unknown as typeof C.asc;
+const desc = descSpec as unknown as typeof C.desc;
+const law = lawImpl as unknown as typeof C.law;
 
 export type MacroNumExpr = PackNumExpr;
 export type MacroNumInput = PackNumInput;
@@ -79,23 +81,28 @@ export type RegimeAttributionSchema<
   S extends Schema,
   Regime extends keyof S & string,
   By extends keyof S & string = never,
+  Prefix extends string = "",
 > = string extends keyof S
   ? DynamicSchema
   : string extends Regime
     ? DynamicSchema
     : string extends By
       ? DynamicSchema
-      : AsSchema<
-          Simplify<
-            Pick<S, Regime | By> & {
-              readonly obs: CountCol;
-              readonly hit_rate: ColType<TFloat, true>;
-              readonly ann_return: ColType<TFloat, true>;
-              readonly ann_vol: ColType<TFloat, true>;
-              readonly sharpe: ColType<TFloat, true>;
-            }
-          >
-        >;
+      : string extends Prefix
+        ? DynamicSchema
+        : AsSchema<
+            Simplify<
+              Pick<S, Regime | By> & {
+                readonly [K in
+                  | `${Prefix}obs`
+                  | `${Prefix}hit_rate`
+                  | `${Prefix}ann_return`
+                  | `${Prefix}cagr`
+                  | `${Prefix}ann_vol`
+                  | `${Prefix}sharpe`]: K extends `${Prefix}obs` ? CountCol : ColType<TFloat, true>;
+              }
+            >
+          >;
 
 export type MaturityWallSchema<
   S extends Schema,
@@ -135,12 +142,25 @@ export interface VintageAsOfOptions<
    * (uses `tieBreak`, defaulting to `"unique"`).
    */
   readonly periodDate?: string | null;
+  /**
+   * Enforce a causal monotone reference-period frontier before `asofJoin` (default `true` when `periodDate` is active):
+   * filters out retroactive revisions to strictly older reference periods (`periodDate < cumMax(periodDate)` ordered by
+   * `publishedAt`) so an out-of-order revision to e.g. `2024-Q1` published on `2025-02-15` never overwrites an already-published
+   * `2024-Q4` release, while revisions to the current latest period (`periodDate == cumMax(periodDate)`) and new releases are retained.
+   * Pass `false` to join strictly to the most recent publication row regardless of reference period.
+   */
+  readonly latestPeriod?: boolean;
   /** Optional equality join key(s) shared by `base` and `macroSeries` (e.g. `"country"` or `["country", "series_id"]`). */
   readonly by?: By | readonly By[];
   /** Optional maximum staleness tolerance (e.g. `"90d"`, `"365d"`). */
   readonly tolerance?: FixedDurationInput;
-  /** Whether an exact publication timestamp match `publishedAt == asOf` is permitted (default `true`). */
+  /** Whether an exact publication timestamp match `publishedAt == asOf` is permitted (default `true`, unless `strictBefore: true`). */
   readonly allowExact?: boolean;
+  /**
+   * Convenience guard for daily `Date` panels (default `false`): when `true`, requires `publishedAt < asOf`
+   * (`allowExact: false`) to prevent same-day intraday release lookahead. Cannot be combined with `allowExact: true`.
+   */
+  readonly strictBefore?: boolean;
   /** Join mode: `"left"` (default) or `"inner"`. */
   readonly how?: How;
   /** Explicit tie-break column(s) or `"unique"` on `macroSeries` when multiple rows share `(by, publishedAt)`. */
@@ -240,6 +260,7 @@ export interface RegimeAttributionOptions<
   S extends Schema = DynamicSchema,
   Regime extends keyof S & string = keyof S & string,
   By extends keyof S & string = keyof S & string,
+  Prefix extends string = string,
 > {
   /** Macro regime column name (e.g. `"regime"` or `"quadrant"`). */
   readonly regime: Regime;
@@ -255,6 +276,10 @@ export interface RegimeAttributionOptions<
   readonly ddof?: 0 | 1;
   /** Filter out rows with `NULL` `regime` or `returns` before grouping (default `true`). */
   readonly dropNull?: boolean;
+  /** Minimum observations required per regime group before emitting return/vol/Sharpe/CAGR/hit-rate metrics (default `1`, must be integer `>= 1`). */
+  readonly minObs?: number;
+  /** Output metric column prefix (default `""`), emitting `<prefix>obs`, `<prefix>hit_rate`, `<prefix>ann_return`, `<prefix>cagr`, `<prefix>ann_vol`, `<prefix>sharpe`. */
+  readonly prefix?: Prefix;
 }
 
 export interface DebtDynamicsOptions {
@@ -280,12 +305,20 @@ export interface DebtDynamicsResult {
 }
 
 export interface DebtServiceRatioOptions {
-  /** Debt-to-income ratio `D / Y` (must be `>= 0`). */
+  /** Debt-to-income ratio `D / Y` (annual ratio when `periodsPerYear > 1`, or periodic ratio when `periodsPerYear == 1`; must be `>= 0`). */
   readonly debtToIncome: MacroNumInput;
-  /** Periodic interest rate `i` (matching `maturityPeriods` periodicity; `1 + i > 0`). */
+  /** Interest rate `i` (annual rate when `periodsPerYear > 1`, or periodic rate matching `maturityPeriods` when `periodsPerYear == 1`; `1 + i_period > 0`). */
   readonly rate: MacroNumInput;
-  /** Average remaining maturity in periods `s > 0`. */
-  readonly maturityPeriods: MacroNumInput;
+  /** Average remaining maturity in periods `s > 0` (mutually exclusive with `maturityYears`). */
+  readonly maturityPeriods?: MacroNumInput;
+  /** Average remaining maturity in years `> 0`, scaled to `maturityYears * periodsPerYear` periods (mutually exclusive with `maturityPeriods`). */
+  readonly maturityYears?: MacroNumInput;
+  /**
+   * Payment / income periods per year (default `1`).
+   * Set `periodsPerYear: 4` for BIS quarterly DSR when passing annual `debtToIncome` and annual `rate`:
+   * scales `d_period = debtToIncome * periodsPerYear`, `i_period = rate / periodsPerYear`, and (if `maturityYears` is given) `s = maturityYears * periodsPerYear`.
+   */
+  readonly periodsPerYear?: number;
 }
 
 export interface MaturityWallOptions<
@@ -332,7 +365,10 @@ export interface FisherRealRateOptions {
   readonly nominal: MacroNumInput;
   /** Inflation rate (decimal). */
   readonly inflation: MacroNumInput;
-  /** Use exact Fisher identity `(1 + nominal) / (1 + inflation) - 1` (default `true`); `false` uses `nominal - inflation`. */
+  /**
+   * Use exact Fisher identity `(1 + nominal) / (1 + inflation) - 1` (default `true`, matching textbook Fisher real rates);
+   * pass `exact: false` for linear `nominal - inflation`. (Contrast `breakevenInflation`, which defaults `exact: false` per street TIPS quoting convention.)
+   */
   readonly exact?: boolean;
 }
 
@@ -341,7 +377,11 @@ export interface BreakevenInflationOptions {
   readonly nominalYield: MacroNumInput;
   /** Real TIPS / inflation-linked yield (decimal). */
   readonly realYield: MacroNumInput;
-  /** Use exact Fisher breakeven `(1 + nominalYield) / (1 + realYield) - 1` (default `false`: linear `nominalYield - realYield`). */
+  /**
+   * Use exact Fisher breakeven `(1 + nominalYield) / (1 + realYield) - 1` when `true`;
+   * defaults to `false` (`nominalYield - realYield`), matching universal Treasury/TIPS market convention.
+   * (Contrast `fisherRealRate`, which defaults `exact: true`.)
+   */
   readonly exact?: boolean;
 }
 
@@ -350,8 +390,12 @@ export interface ForwardInflationOptions {
   readonly nearTime: MacroNumInput;
   readonly farRate: MacroNumInput;
   readonly farTime: MacroNumInput;
-  /** `"linear"` (default: `(T2 * r2 - T1 * r1) / (T2 - T1)`) or `"compound"` (`((1+r2)^T2 / (1+r1)^T1)^(1/(T2-T1)) - 1`). */
-  readonly compounding?: "linear" | "compound";
+  /**
+   * Compounding convention:
+   * - `"linear"` (default) or `"continuous"` (alias): `(farTime * farRate - nearTime * nearRate) / (farTime - nearTime)`
+   * - `"compound"` or `"annual"` (alias): `((1 + farRate)^farTime / (1 + nearRate)^nearTime)^(1 / (farTime - nearTime)) - 1`.
+   */
+  readonly compounding?: "linear" | "continuous" | "compound" | "annual";
 }
 
 export interface FedFundsImpliedMoveOptions {
@@ -371,7 +415,11 @@ export interface FedFundsImpliedMoveResult {
   readonly impliedAvgRate: MacroFloatExpr;
   readonly postMeetingRate: MacroFloatExpr;
   readonly expectedMoveBps: MacroFloatExpr;
+  /** Unclamped signed policy steps priced by futures: `(postMeetingRate - preMeetingRate) / step` (e.g. `+1.5` for +37.5 bps = 50% +25bp / 50% +50bp). */
+  readonly expectedSteps: MacroFloatExpr;
+  /** Single-step hike probability clamped to `[0, 1]` (`clamp(expectedSteps, 0, 1)`). Use `expectedSteps` for multi-step (>1 step) moves. */
   readonly impliedHikeProb: MacroFloatExpr;
+  /** Single-step cut probability clamped to `[0, 1]` (`clamp(-expectedSteps, 0, 1)`). Use `expectedSteps` for multi-step (>1 step) moves. */
   readonly impliedCutProb: MacroFloatExpr;
 }
 
@@ -392,16 +440,22 @@ export interface RealExchangeRateResult {
 }
 
 export interface FxCarryOptions {
-  /** Domestic interest rate (decimal). */
+  /** Domestic (or quote-currency under `"pair_base_quote"`) interest rate (decimal). */
   readonly domesticRate: MacroNumInput;
-  /** Foreign interest rate (decimal). */
+  /** Foreign (or base-currency under `"pair_base_quote"`) interest rate (decimal). */
   readonly foreignRate: MacroNumInput;
-  /** Optional spot FX rate (domestic per foreign, `> 0`) for forward-implied carry. */
+  /** Optional spot FX rate (`> 0`) for forward-implied carry (domestic/foreign = quote/base). */
   readonly spot?: MacroNumInput;
-  /** Optional forward FX rate (domestic per foreign, `> 0`) for forward-implied carry. */
+  /** Optional forward FX rate (`> 0`) for forward-implied carry (domestic/foreign = quote/base). */
   readonly forward?: MacroNumInput;
   /** Forward tenor in years (`> 0`, default `1`). */
   readonly time?: MacroNumInput;
+  /**
+   * FX carry sign convention:
+   * - `"domestic_per_foreign"` (default): carry of holding domestic currency funded in foreign (`domesticRate - foreignRate`, forward-implied `(forward / spot - 1) / time`).
+   * - `"pair_base_quote"`: long-pair carry (long base/foreign currency funded in quote/domestic currency, e.g. long `EURUSD`: `foreignRate - domesticRate`, forward-implied `(spot / forward - 1) / time`).
+   */
+  readonly quoteConvention?: "domestic_per_foreign" | "pair_base_quote";
 }
 
 export interface FxCarryResult {
@@ -469,9 +523,14 @@ function nullFloat(): MacroFloatExpr {
  * macro vintage table `macroSeries` carrying `publishedAt` (default `"published_at"`) and optional `periodDate`
  * (default `"period_date"`).
  *
- * Joins strictly on `publishedAt <= asOf` via backward `asofJoin`, selecting the latest `periodDate` when multiple
- * reference periods are published at the same `(by, publishedAt)` timestamp. Guarantees zero revision lookahead
- * and passes `checkCausal()`.
+ * When `latestPeriod` is enabled (default `true` whenever `periodDate` is active), filters `macroSeries` to its
+ * causal monotone reference-period frontier (`periodDate >= cumMax(periodDate)` ordered by `publishedAt` ASC,
+ * `periodDate` DESC) before `asofJoin`, so an out-of-order revision to an older historical period (e.g. `2024-Q1`
+ * revised on `2025-02-15`) never overwrites an already-published newer period (`2024-Q4` released on `2025-02-01`),
+ * while revisions to the current latest period and new releases are picked up immediately.
+ *
+ * Pass `strictBefore: true` on daily `Date` panels to require `publishedAt < asOf` (`allowExact: false`) and
+ * eliminate same-day intraday release lookahead. Guarantees zero revision lookahead and passes `checkCausal()`.
  */
 export const vintageAsOf: <
   L extends AnyFrame,
@@ -485,7 +544,7 @@ export const vintageAsOf: <
   opts?: VintageAsOfOptions<By, How, RS>,
 ) => Frame<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>> = takes(
   "macro.vintageAsOf",
-  "3 asOf publishedAt periodDate by tolerance allowExact how tieBreak suffix",
+  "3 asOf publishedAt periodDate latestPeriod by tolerance allowExact strictBefore how tieBreak suffix",
   <
     L extends AnyFrame,
     R extends AnyFrame,
@@ -504,10 +563,33 @@ export const vintageAsOf: <
     if (how !== "left" && how !== "inner") {
       fail("E-TYPE", `macro.vintageAsOf({ how }) must be "left" or "inner", got ${JSON.stringify(how)}.`);
     }
-    const allowExact = opts.allowExact ?? true;
-    if (typeof allowExact !== "boolean") {
-      fail("E-TYPE", `macro.vintageAsOf({ allowExact }) must be a boolean, got ${String(allowExact)}.`);
+    if (opts.allowExact !== undefined && typeof opts.allowExact !== "boolean") {
+      fail("E-TYPE", `macro.vintageAsOf({ allowExact }) must be a boolean, got ${String(opts.allowExact)}.`);
     }
+    const strictBefore = opts.strictBefore ?? false;
+    if (typeof strictBefore !== "boolean") {
+      fail("E-TYPE", `macro.vintageAsOf({ strictBefore }) must be a boolean, got ${String(strictBefore)}.`);
+    }
+    if (strictBefore && opts.allowExact === true) {
+      fail("E-TYPE", "macro.vintageAsOf() cannot combine strictBefore: true with allowExact: true.");
+    }
+    const allowExact = strictBefore ? false : (opts.allowExact ?? true);
+
+    if (opts.latestPeriod !== undefined && typeof opts.latestPeriod !== "boolean") {
+      fail("E-TYPE", `macro.vintageAsOf({ latestPeriod }) must be a boolean, got ${String(opts.latestPeriod)}.`);
+    }
+    const periodDateCol =
+      opts.periodDate === null
+        ? null
+        : opts.periodDate !== undefined
+          ? ident(opts.periodDate)
+          : opts.tieBreak !== undefined && opts.latestPeriod !== true
+            ? null
+            : ident("period_date");
+    if (opts.latestPeriod === true && periodDateCol === null) {
+      fail("E-TYPE", "macro.vintageAsOf({ latestPeriod: true }) requires a periodDate column (cannot combine with periodDate: null).");
+    }
+    const useLatestPeriod = opts.latestPeriod ?? (periodDateCol !== null);
 
     const tieBreak =
       opts.tieBreak !== undefined
@@ -525,6 +607,9 @@ export const vintageAsOf: <
     for (const c of byList) {
       requireCol(base, c, { caller: "macro.vintageAsOf", label: "by" });
       requireCol(macroSeries, c, { caller: "macro.vintageAsOf", label: "by" });
+    }
+    if (periodDateCol !== null) {
+      requireCol(macroSeries, periodDateCol, { caller: "macro.vintageAsOf", label: "periodDate" });
     }
     if (tieBreak !== "unique") {
       const tbList = Array.isArray(tieBreak) ? tieBreak : [tieBreak];
@@ -553,6 +638,58 @@ export const vintageAsOf: <
             ? { eventTime: publishedAtCol }
             : {}),
         })
+        .untyped();
+    }
+
+    if (useLatestPeriod && periodDateCol !== null) {
+      const rRolesNow = rightFrame.roles();
+      const existingEntities = rRolesNow.roles.entityKeys;
+      const entitiesMatchBy =
+        existingEntities === undefined || existingEntities.every((k) => byList.includes(k));
+      const hasUniqueOnPub =
+        rRolesNow.roles.uniqueOrder === true &&
+        rRolesNow.roles.eventTime === publishedAtCol &&
+        entitiesMatchBy;
+      const frontierKeys = [...new Set([...byList, publishedAtCol, periodDateCol])];
+      if (!hasUniqueOnPub) {
+        if (entitiesMatchBy && periodDateCol !== publishedAtCol && rRolesNow.roles.eventTime === publishedAtCol) {
+          rightFrame = rightFrame
+            .withRoles({
+              ...(byList.length > 0 ? { entityKeys: Object.freeze([...byList]) } : {}),
+              eventTime: publishedAtCol,
+              tieBreakSeq: periodDateCol,
+            })
+            .untyped();
+        } else {
+          rightFrame = rightFrame
+            .expect(law.unique(...(frontierKeys as [string, ...string[]])), { assume: true })
+            .untyped();
+        }
+      }
+
+      const sMaxPeriod = "__macro_va_max_period";
+      const orderKeys =
+        periodDateCol === publishedAtCol
+          ? [asc(publishedAtCol)]
+          : [asc(publishedAtCol), desc(periodDateCol)];
+      const cumScope = {
+        ...(byList.length > 0 ? { by: byList } : {}),
+        orderBy: orderKeys,
+      };
+      rightFrame = rightFrame
+        .assign((r) => ({
+          [sMaxPeriod]: (
+            r[periodDateCol]! as unknown as {
+              max(): { cum(scope: unknown): MacroFloatExpr };
+            }
+          )
+            .max()
+            .cum(cumScope),
+        }))
+        .untyped()
+        .filter((r) => r[periodDateCol!]!.ge(r[sMaxPeriod]! as never))
+        .untyped()
+        .drop(sMaxPeriod as never)
         .untyped();
     }
 
@@ -852,24 +989,28 @@ export const macroQuadrant: (opts: MacroQuadrantOptions) => Expr<TStr, true> = t
 
 /**
  * Group a return panel by `regime` (and optional `by` keys) and compute per-regime performance attribution:
- * `obs`, `ann_return`, `ann_vol`, `sharpe`, and `hit_rate`.
+ * `<prefix>obs`, `<prefix>hit_rate`, `<prefix>ann_return`, `<prefix>cagr` (geometric `exp(mean(ln(1 + r)) * annualize) - 1`,
+ * guarded for `1 + r > 0`), `<prefix>ann_vol`, and `<prefix>sharpe`.
+ * When `minObs > 1`, metrics (except `<prefix>obs`) emit `NULL` for regime groups with fewer than `minObs` observations.
  */
 export const regimeAttribution: <
   S extends Schema = DynamicSchema,
   const Regime extends keyof S & string = keyof S & string,
   const By extends keyof S & string = never,
+  const Prefix extends string = "",
 >(
-  opts: RegimeAttributionOptions<S, Regime, By>,
-) => FrameFn<S, RegimeAttributionSchema<S, Regime, By>> = takes(
+  opts: RegimeAttributionOptions<S, Regime, By, Prefix>,
+) => FrameFn<S, RegimeAttributionSchema<S, Regime, By, Prefix>> = takes(
   "macro.regimeAttribution",
-  "1 regime returns by annualize riskFree ddof dropNull",
+  "1 regime returns by annualize riskFree ddof dropNull minObs prefix",
   <
     S extends Schema = DynamicSchema,
     const Regime extends keyof S & string = keyof S & string,
     const By extends keyof S & string = never,
+    const Prefix extends string = "",
   >(
-    opts: RegimeAttributionOptions<S, Regime, By>,
-  ): FrameFn<S, RegimeAttributionSchema<S, Regime, By>> => {
+    opts: RegimeAttributionOptions<S, Regime, By, Prefix>,
+  ): FrameFn<S, RegimeAttributionSchema<S, Regime, By, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.regimeAttribution() takes an options record.");
     const regimeCol = ident(opts.regime);
     const retCol = ident(opts.returns);
@@ -887,11 +1028,26 @@ export const regimeAttribution: <
       fail("E-TYPE", `macro.regimeAttribution({ ddof }) must be 0 or 1, got ${String(ddof)}.`);
     }
     const dropNull = opts.dropNull ?? true;
+    const minObs = opts.minObs ?? 1;
+    if (!Number.isSafeInteger(minObs) || minObs < 1) {
+      fail("E-TYPE", `macro.regimeAttribution({ minObs }) must be an integer >= 1, got ${String(minObs)}.`);
+    }
+    const prefix = opts.prefix ?? "";
+    const obsCol = ident(`${prefix}obs`);
+    const hitCol = ident(`${prefix}hit_rate`);
+    const annRetCol = ident(`${prefix}ann_return`);
+    const cagrCol = ident(`${prefix}cagr`);
+    const annVolCol = ident(`${prefix}ann_vol`);
+    const sharpeCol = ident(`${prefix}sharpe`);
+
     const sqrtAnn = Math.sqrt(annualize);
     const groupKeys = [regimeCol, ...byList];
 
     const sMean = "__macro_ra_mean";
     const sStd = "__macro_ra_std";
+    const sHit = "__macro_ra_hit";
+    const sLogMean = "__macro_ra_log_mean";
+    const sBadLog = "__macro_ra_bad_log";
 
     return ((frame: Frame<S>) => {
       requireCol(frame, regimeCol, { caller: "macro.regimeAttribution", label: "regime" });
@@ -912,28 +1068,52 @@ export const regimeAttribution: <
             ],
             null,
           );
+          const onePlusR = ret.add(1);
+          const safeGross = when([[ret.notNull().and(onePlusR.gt(0)), onePlusR]], lit(1, t.Float64)) as unknown as MacroFloatExpr;
+          const logGross = when([[ret.notNull().and(onePlusR.gt(0)), safeGross.ln()]], null);
+          const badGross = when([[ret.notNull().and(onePlusR.le(0)), lit(1, t.Int64)]], lit(0, t.Int64));
           return {
-            obs: count(),
+            [obsCol]: count(),
             [sMean]: ret.mean(),
             [sStd]: ret.std({ ddof }),
-            hit_rate: pos.mean(),
+            [sHit]: pos.mean(),
+            [sLogMean]: logGross.mean(),
+            [sBadLog]: badGross.sum(),
           };
         })
         .untyped()
         .assign((r) => {
+          const obs = r[obsCol]!.cast(t.Float64);
           const mean = r[sMean]!.cast(t.Float64);
           const std = r[sStd]!.cast(t.Float64);
+          const hit = r[sHit]!.cast(t.Float64);
+          const logMean = r[sLogMean]!.cast(t.Float64);
+          const bad = r[sBadLog]!.cast(t.Int64);
           const excess = rf === 0 ? mean : mean.sub(rf);
+          const cagrBase = bad.eq(0).and(logMean.notNull());
+          const sharpeBase = mean.notNull().and(std.notNull()).and(std.gt(0));
+          if (minObs <= 1) {
+            return {
+              [hitCol]: hit,
+              [annRetCol]: mean.mul(annualize),
+              [cagrCol]: when([[cagrBase, logMean.mul(annualize).exp().sub(1)]], null),
+              [annVolCol]: std.mul(sqrtAnn),
+              [sharpeCol]: when([[sharpeBase, excess.div(std).mul(sqrtAnn)]], null),
+            };
+          }
+          const hasMin = obs.ge(minObs);
           return {
-            ann_return: mean.mul(annualize),
-            ann_vol: std.mul(sqrtAnn),
-            sharpe: when([[mean.notNull().and(std.notNull()).and(std.gt(0)), excess.div(std).mul(sqrtAnn)]], null),
+            [hitCol]: when([[hasMin, hit]], null),
+            [annRetCol]: when([[hasMin, mean.mul(annualize)]], null),
+            [cagrCol]: when([[hasMin.and(cagrBase), logMean.mul(annualize).exp().sub(1)]], null),
+            [annVolCol]: when([[hasMin, std.mul(sqrtAnn)]], null),
+            [sharpeCol]: when([[hasMin.and(sharpeBase), excess.div(std).mul(sqrtAnn)]], null),
           };
         })
         .untyped()
-        .drop(sMean as never, sStd as never)
-        .typed<RegimeAttributionSchema<S, Regime, By>>();
-    }) as FrameFn<S, RegimeAttributionSchema<S, Regime, By>>;
+        .drop(sMean as never, sStd as never, sHit as never, sLogMean as never, sBadLog as never)
+        .typed<RegimeAttributionSchema<S, Regime, By, Prefix>>();
+    }) as FrameFn<S, RegimeAttributionSchema<S, Regime, By, Prefix>>;
   },
 );
 
@@ -982,20 +1162,39 @@ export const debtDynamics: (opts: DebtDynamicsOptions) => DebtDynamicsResult = t
 
 /**
  * Amortizing BIS-style Debt Service Ratio:
- * `DSR = (i / (1 - (1 + i)^(-s))) * (D / Y)` with smooth limit `(1 / s) * (D / Y)` when `|i| < 1e-10`.
- * Returns `NULL` when `maturityPeriods <= 0`, `1 + rate <= 0`, or `debtToIncome < 0`.
+ * `DSR = (i_p / (1 - (1 + i_p)^(-s))) * d_p` with smooth limit `(1 / s) * d_p` when `|i_p| < 1e-10`.
+ * When `periodsPerYear > 1` (e.g. `4` for BIS quarterly DSR with annual `debtToIncome` and annual `rate`),
+ * automatically scales `d_p = debtToIncome * periodsPerYear`, `i_p = rate / periodsPerYear`, and
+ * (when `maturityYears` is supplied) `s = maturityYears * periodsPerYear`.
+ * Returns `NULL` when maturity `<= 0`, `1 + i_p <= 0`, or `debtToIncome < 0`.
  */
 export const debtServiceRatio: (opts: DebtServiceRatioOptions) => MacroFloatExpr = takes(
   "macro.debtServiceRatio",
-  "1 debtToIncome rate maturityPeriods",
+  "1 debtToIncome rate maturityPeriods maturityYears periodsPerYear",
   (opts: DebtServiceRatioOptions): MacroFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.debtServiceRatio() takes an options record.");
-    const dti = asFloatExpr(opts.debtToIncome, "debtToIncome");
-    const i = asFloatExpr(opts.rate, "rate");
-    const s = asFloatExpr(opts.maturityPeriods, "maturityPeriods");
+    const hasPeriods = opts.maturityPeriods !== undefined;
+    const hasYears = opts.maturityYears !== undefined;
+    if (hasPeriods === hasYears) {
+      fail("E-TYPE", "macro.debtServiceRatio() requires exactly one of `maturityPeriods` or `maturityYears`.");
+    }
+    const periodsPerYear = opts.periodsPerYear ?? 1;
+    if (typeof periodsPerYear !== "number" || !Number.isFinite(periodsPerYear) || periodsPerYear <= 0) {
+      fail("E-TYPE", `macro.debtServiceRatio({ periodsPerYear }) must be a positive finite number, got ${String(periodsPerYear)}.`);
+    }
+    const rawDti = asFloatExpr(opts.debtToIncome, "debtToIncome");
+    const rawRate = asFloatExpr(opts.rate, "rate");
+    const dti = periodsPerYear === 1 ? rawDti : (rawDti.mul(periodsPerYear) as unknown as MacroFloatExpr);
+    const i = periodsPerYear === 1 ? rawRate : (rawRate.div(periodsPerYear) as unknown as MacroFloatExpr);
+    const s = hasYears
+      ? (() => {
+          const y = asFloatExpr(opts.maturityYears!, "maturityYears");
+          return periodsPerYear === 1 ? y : (y.mul(periodsPerYear) as unknown as MacroFloatExpr);
+        })()
+      : asFloatExpr(opts.maturityPeriods!, "maturityPeriods");
 
     const onePlusI = i.add(1) as unknown as MacroFloatExpr;
-    const valid = s.gt(0).and(onePlusI.gt(0)).and(dti.ge(0));
+    const valid = s.gt(0).and(onePlusI.gt(0)).and(rawDti.ge(0));
     const nearZero = i.abs().lt(1e-10);
     const safeS = when([[s.gt(0), s]], lit(1, t.Float64)) as unknown as MacroFloatExpr;
     const safeBase = when([[onePlusI.gt(0), onePlusI]], lit(1, t.Float64)) as unknown as MacroFloatExpr;
@@ -1184,8 +1383,9 @@ export const creditFundamentals: (opts: CreditFundamentalsOptions) => CreditFund
 
 /**
  * Fisher real interest rate:
- * - `exact: true` (default): `(1 + nominal) / (1 + inflation) - 1` (`NULL` when `1 + inflation <= 0`)
+ * - `exact: true` (default, textbook Fisher identity): `(1 + nominal) / (1 + inflation) - 1` (`NULL` when `1 + inflation <= 0`)
  * - `exact: false`: `nominal - inflation`.
+ * (Contrast `breakevenInflation`, which defaults `exact: false` per street TIPS/Treasury breakeven convention.)
  */
 export const fisherRealRate: (opts: FisherRealRateOptions) => MacroFloatExpr = takes(
   "macro.fisherRealRate",
@@ -1205,8 +1405,9 @@ export const fisherRealRate: (opts: FisherRealRateOptions) => MacroFloatExpr = t
 
 /**
  * Market-implied breakeven inflation from nominal Treasury and real TIPS yields:
- * - `exact: false` (default): `nominalYield - realYield`
+ * - `exact: false` (default, universal TIPS/Treasury market convention): `nominalYield - realYield`
  * - `exact: true`: `(1 + nominalYield) / (1 + realYield) - 1` (`NULL` when `1 + realYield <= 0`).
+ * (Contrast `fisherRealRate`, which defaults `exact: true`.)
  */
 export const breakevenInflation: (opts: BreakevenInflationOptions) => MacroFloatExpr = takes(
   "macro.breakevenInflation",
@@ -1226,9 +1427,9 @@ export const breakevenInflation: (opts: BreakevenInflationOptions) => MacroFloat
 
 /**
  * Implied forward inflation / rate between tenors `nearTime < farTime` (e.g. 5y5y from 5y and 10y breakevens):
- * - `"linear"` (default): `(farTime * farRate - nearTime * nearRate) / (farTime - nearTime)`
- * - `"compound"`: `((1 + farRate)^farTime / (1 + nearRate)^nearTime)^(1 / (farTime - nearTime)) - 1`
- * Returns `NULL` when `farTime <= nearTime`, `nearTime < 0`, or (under `"compound"`) `1 + rate <= 0`.
+ * - `"linear"` (default) or `"continuous"` (alias): `(farTime * farRate - nearTime * nearRate) / (farTime - nearTime)`
+ * - `"compound"` or `"annual"` (alias): `((1 + farRate)^farTime / (1 + nearRate)^nearTime)^(1 / (farTime - nearTime)) - 1`
+ * Returns `NULL` when `farTime <= nearTime`, `nearTime < 0`, or (under `"compound"`/`"annual"`) `1 + rate <= 0`.
  */
 export const forwardInflation: (opts: ForwardInflationOptions) => MacroFloatExpr = takes(
   "macro.forwardInflation",
@@ -1240,13 +1441,21 @@ export const forwardInflation: (opts: ForwardInflationOptions) => MacroFloatExpr
     const r2 = asFloatExpr(opts.farRate, "farRate");
     const t2 = asFloatExpr(opts.farTime, "farTime");
     const compounding = opts.compounding ?? "linear";
-    if (compounding !== "linear" && compounding !== "compound") {
-      fail("E-TYPE", `macro.forwardInflation({ compounding }) must be "linear" or "compound", got ${JSON.stringify(compounding)}.`);
+    if (
+      compounding !== "linear" &&
+      compounding !== "continuous" &&
+      compounding !== "compound" &&
+      compounding !== "annual"
+    ) {
+      fail(
+        "E-TYPE",
+        `macro.forwardInflation({ compounding }) must be "linear", "continuous", "compound", or "annual", got ${JSON.stringify(compounding)}.`,
+      );
     }
     const dt = t2.sub(t1) as unknown as MacroFloatExpr;
     const safeDt = when([[dt.gt(0), dt]], lit(1, t.Float64)) as unknown as MacroFloatExpr;
 
-    if (compounding === "linear") {
+    if (compounding === "linear" || compounding === "continuous") {
       const valid = dt.gt(0).and(t1.ge(0)).and(r1.notNull()).and(r2.notNull());
       return when([[valid, r2.mul(t2).sub(r1.mul(t1)).div(safeDt)]], null) as unknown as MacroFloatExpr;
     }
@@ -1268,9 +1477,10 @@ export const forwardInflation: (opts: ForwardInflationOptions) => MacroFloatExpr
  * - `impliedAvgRate = (100 - futuresPrice) / 100`
  * - `postMeetingRate = (daysInMonth * impliedAvgRate - meetingDay * preMeetingRate) / (daysInMonth - meetingDay)`
  * - `expectedMoveBps = (postMeetingRate - preMeetingRate) * 10000`
- * - `impliedHikeProb = clamp((postMeetingRate - preMeetingRate) / step, 0, 1)`
- * - `impliedCutProb = clamp((preMeetingRate - postMeetingRate) / step, 0, 1)`
- * Returns `NULL` when `meetingDay < 0 || meetingDay >= daysInMonth || daysInMonth <= 0` (and `NULL` probabilities if `step <= 0`).
+ * - `expectedSteps = (postMeetingRate - preMeetingRate) / step` (unclamped signed step count, preserving multi-step moves e.g. `+1.5` for +37.5 bps)
+ * - `impliedHikeProb = clamp(expectedSteps, 0, 1)` (single-step clamped probability)
+ * - `impliedCutProb = clamp(-expectedSteps, 0, 1)` (single-step clamped probability)
+ * Returns `NULL` when `meetingDay < 0 || meetingDay >= daysInMonth || daysInMonth <= 0` (and `NULL` steps/probabilities if `step <= 0`).
  */
 export const fedFundsImpliedMove: (opts: FedFundsImpliedMoveOptions) => FedFundsImpliedMoveResult = takes(
   "macro.fedFundsImpliedMove",
@@ -1296,13 +1506,15 @@ export const fedFundsImpliedMove: (opts: FedFundsImpliedMoveOptions) => FedFunds
     const postInner = N.mul(avgInner).sub(d.mul(rPre)).div(safeRem) as unknown as MacroFloatExpr;
     const moveInner = postInner.sub(rPre) as unknown as MacroFloatExpr;
     const bpsInner = moveInner.mul(10_000) as unknown as MacroFloatExpr;
-    const hikeInner = clamp01(moveInner.div(safeStep) as unknown as MacroFloatExpr);
-    const cutInner = clamp01(moveInner.neg().div(safeStep) as unknown as MacroFloatExpr);
+    const stepsInner = moveInner.div(safeStep) as unknown as MacroFloatExpr;
+    const hikeInner = clamp01(stepsInner);
+    const cutInner = clamp01(stepsInner.neg() as unknown as MacroFloatExpr);
 
     return Object.freeze({
       impliedAvgRate: when([[valid, avgInner]], null) as unknown as MacroFloatExpr,
       postMeetingRate: when([[valid, postInner]], null) as unknown as MacroFloatExpr,
       expectedMoveBps: when([[valid, bpsInner]], null) as unknown as MacroFloatExpr,
+      expectedSteps: when([[validProb, stepsInner]], null) as unknown as MacroFloatExpr,
       impliedHikeProb: when([[validProb, hikeInner]], null) as unknown as MacroFloatExpr,
       impliedCutProb: when([[validProb, cutInner]], null) as unknown as MacroFloatExpr,
     });
@@ -1338,18 +1550,28 @@ export const realExchangeRate: (opts: RealExchangeRateOptions) => RealExchangeRa
 );
 
 /**
- * FX carry metrics:
- * - `rateDiffCarry = domesticRate - foreignRate`
- * - `forwardImpliedCarry = (forward / spot - 1) / time` (present when `spot` and `forward` are both supplied; `time` defaults to `1`).
+ * FX carry metrics under CIP (`F = S * (1 + r_dom * T) / (1 + r_for * T)` where `S = domestic / foreign = quote / base`):
+ * - `quoteConvention: "domestic_per_foreign"` (default): carry of holding domestic currency funded in foreign:
+ *   `rateDiffCarry = domesticRate - foreignRate`, `forwardImpliedCarry = (forward / spot - 1) / time`.
+ * - `quoteConvention: "pair_base_quote"`: long-pair carry (long base/foreign currency funded in quote/domestic currency, e.g. long `EURUSD`):
+ *   `rateDiffCarry = foreignRate - domesticRate`, `forwardImpliedCarry = (spot / forward - 1) / time`.
+ * `forwardImpliedCarry` is emitted when both `spot` and `forward` are supplied (`time` defaults to `1`).
  */
 export const fxCarry: (opts: FxCarryOptions) => FxCarryResult = takes(
   "macro.fxCarry",
-  "1 domesticRate foreignRate spot forward time",
+  "1 domesticRate foreignRate spot forward time quoteConvention",
   (opts: FxCarryOptions): FxCarryResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.fxCarry() takes an options record.");
+    const quoteConvention = opts.quoteConvention ?? "domestic_per_foreign";
+    if (quoteConvention !== "domestic_per_foreign" && quoteConvention !== "pair_base_quote") {
+      fail(
+        "E-TYPE",
+        `macro.fxCarry({ quoteConvention }) must be "domestic_per_foreign" or "pair_base_quote", got ${JSON.stringify(quoteConvention)}.`,
+      );
+    }
     const dom = asFloatExpr(opts.domesticRate, "domesticRate");
     const forR = asFloatExpr(opts.foreignRate, "foreignRate");
-    const rateDiffCarry = dom.sub(forR) as unknown as MacroFloatExpr;
+    const rateDiffCarry = (quoteConvention === "pair_base_quote" ? forR.sub(dom) : dom.sub(forR)) as unknown as MacroFloatExpr;
 
     const hasSpot = opts.spot !== undefined;
     const hasFwd = opts.forward !== undefined;
@@ -1366,8 +1588,13 @@ export const fxCarry: (opts: FxCarryOptions) => FxCarryResult = takes(
 
     const valid = spot.gt(0).and(fwd.gt(0)).and(T.gt(0));
     const safeSpot = when([[spot.gt(0), spot]], lit(1, t.Float64)) as unknown as MacroFloatExpr;
+    const safeFwd = when([[fwd.gt(0), fwd]], lit(1, t.Float64)) as unknown as MacroFloatExpr;
     const safeT = when([[T.gt(0), T]], lit(1, t.Float64)) as unknown as MacroFloatExpr;
-    const forwardImpliedCarry = when([[valid, fwd.div(safeSpot).sub(1).div(safeT)]], null) as unknown as MacroFloatExpr;
+    const fwdRatio =
+      quoteConvention === "pair_base_quote"
+        ? (spot.div(safeFwd).sub(1).div(safeT) as unknown as MacroFloatExpr)
+        : (fwd.div(safeSpot).sub(1).div(safeT) as unknown as MacroFloatExpr);
+    const forwardImpliedCarry = when([[valid, fwdRatio]], null) as unknown as MacroFloatExpr;
     return Object.freeze({ rateDiffCarry, forwardImpliedCarry });
   },
 );

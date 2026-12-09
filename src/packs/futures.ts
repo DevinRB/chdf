@@ -61,7 +61,8 @@ const lit = literal as unknown as typeof C.lit;
 const when = whenImpl as unknown as typeof C.when;
 const asc = ascSpec as unknown as typeof C.asc;
 const desc = descSpec as unknown as typeof C.desc;
-const rank = (options?: unknown) => ranking("rank", options);
+const rowNumber = (options?: unknown) => ranking("rowNumber", options);
+const INV_SQRT_2 = 1 / Math.SQRT2;
 
 export type FuturesIntExpr = PackIntExpr;
 export type FuturesNumExpr = PackNumExpr;
@@ -105,7 +106,7 @@ export type CheapestToDeliverSchema<
 export type SeasonalZScoreSchema<S extends Schema, Prefix extends string = ""> = PackFloatFields<
   S,
   Prefix,
-  "seasonal_mean" | "seasonal_std" | "seasonal_z"
+  "seasonal_mean" | "seasonal_std" | "seasonal_z" | "seasonal_pct"
 >;
 
 export type CotIndexSchema<S extends Schema, Prefix extends string = ""> = PackFloatFields<
@@ -167,11 +168,17 @@ export interface CurveButterflyOptions {
   readonly belly: FuturesNumInput;
   /** Back-leg futures price. */
   readonly back: FuturesNumInput;
-  /** Weight on `front` (default `1`). */
+  /**
+   * Sign convention when explicit weights are omitted:
+   * - `"wings"` (default, CME futures-curve convention): `front - 2 * belly + back` (default weights `+1, -2, +1`).
+   * - `"belly"` (rates-desk 2s5s10s convention, matching `qf.yieldButterfly`): `2 * belly - (front + back)` (default weights `-1, +2, -1`).
+   */
+  readonly convention?: "wings" | "belly";
+  /** Weight on `front` (defaults to `+1` under `"wings"`, `-1` under `"belly"`). */
   readonly frontWeight?: FuturesNumInput;
-  /** Weight on `belly` (default `-2`). */
+  /** Weight on `belly` (defaults to `-2` under `"wings"`, `+2` under `"belly"`). */
   readonly bellyWeight?: FuturesNumInput;
-  /** Weight on `back` (default `1`). */
+  /** Weight on `back` (defaults to `+1` under `"wings"`, `-1` under `"belly"`). */
   readonly backWeight?: FuturesNumInput;
 }
 
@@ -279,12 +286,14 @@ export interface CrackSpreadCustomOptions {
 export type CrackSpreadOptions = CrackSpreadPresetOptions | CrackSpreadCustomOptions;
 
 export interface SoybeanCrushOptions {
-  /** Soybean price in $/bu (60 lb bushel). */
+  /** Soybean price (`$/bu` by default, or `cents/bu` when `beanUnits: "cents_per_bu"` for raw CME `ZS` quotes; 60 lb bushel). */
   readonly beans: FuturesNumInput;
   /** Soybean meal price in $/short ton (2,000 lb). */
   readonly meal: FuturesNumInput;
   /** Soybean oil price (cents/lb by default, or $/lb when `oilUnits: "dollars_per_lb"`). */
   readonly oil: FuturesNumInput;
+  /** Soybean quoting units: `"dollars_per_bu"` (default) or `"cents_per_bu"` (raw CME `ZS` futures quotes, divided by 100). */
+  readonly beanUnits?: "dollars_per_bu" | "cents_per_bu";
   /** Oil price quoting units: `"cents_per_lb"` (default, CME ZL quote) or `"dollars_per_lb"`. */
   readonly oilUnits?: "cents_per_lb" | "dollars_per_lb";
   /** Pounds of soybean meal yielded per 60 lb bushel (default `44`, i.e. `0.022` short tons/bu). */
@@ -307,11 +316,11 @@ export interface OilshareOptions {
 }
 
 export interface CattleCrushOptions {
-  /** Live cattle price ($/cwt or cents/lb). */
+  /** Live cattle price (`$/cwt` / `cents/lb`, or `$/lb` when `cattleUnits: "dollars_per_lb"`). */
   readonly liveCattle: FuturesNumInput;
-  /** Feeder cattle price ($/cwt or cents/lb). */
+  /** Feeder cattle price (`$/cwt` / `cents/lb`, or `$/lb` when `cattleUnits: "dollars_per_lb"`). */
   readonly feederCattle: FuturesNumInput;
-  /** Corn price ($/bu). */
+  /** Corn price (`$/bu` by default, or `cents/bu` when `cornUnits: "cents_per_bu"` for raw CME `ZC` quotes). */
   readonly corn: FuturesNumInput;
   /** Finished live steer weight in pounds (default `1250`). */
   readonly liveWeightLb?: FuturesNumInput;
@@ -319,8 +328,14 @@ export interface CattleCrushOptions {
   readonly feederWeightLb?: FuturesNumInput;
   /** Corn feed consumption in bushels per head (default `50`). */
   readonly cornBushels?: FuturesNumInput;
-  /** Quoting convention for cattle prices: `"dollars_per_cwt"` (default) or `"cents_per_lb"` (numerically identical factor `weightLb / 100`). */
-  readonly cattleUnits?: "dollars_per_cwt" | "cents_per_lb";
+  /**
+   * Quoting convention for cattle prices:
+   * - `"dollars_per_cwt"` (default) or `"cents_per_lb"`: uses factor `weightLb / 100`.
+   * - `"dollars_per_lb"`: uses factor `weightLb` directly.
+   */
+  readonly cattleUnits?: "dollars_per_cwt" | "cents_per_lb" | "dollars_per_lb";
+  /** Corn quoting units: `"dollars_per_bu"` (default) or `"cents_per_bu"` (raw CME `ZC` futures quotes, divided by 100). */
+  readonly cornUnits?: "dollars_per_bu" | "cents_per_bu";
 }
 
 export interface SparkSpreadOptions {
@@ -354,8 +369,14 @@ export interface SofrFuturesOptions {
   readonly rateVol?: FuturesNumInput;
   /** Optional start of accrual period in years `T1 >= 0` (required with `rateVol` and `t2`). */
   readonly t1?: FuturesNumInput;
-  /** Optional end of accrual period in years `T2 >= 0` (required with `rateVol` and `t1`). */
+  /** Optional end of accrual period in years `T2 >= T1` (required with `rateVol` and `t1`). */
   readonly t2?: FuturesNumInput;
+  /**
+   * Convexity adjustment model:
+   * - `"in_arrears"` (default, exact Ho-Lee compounded SOFR in-arrears): `0.5 * rateVol^2 * (t1 * t2 + (t2 - t1)^2 / 3)`.
+   * - `"forward"` (classic forward-looking Eurodollar / IBOR): `0.5 * rateVol^2 * t1 * t2`.
+   */
+  readonly compounding?: "in_arrears" | "forward";
 }
 
 export interface SofrFuturesResult {
@@ -363,7 +384,7 @@ export interface SofrFuturesResult {
   readonly impliedRate: FuturesFloatExpr;
   /** Dollar value of 1 bp per contract (`25` for `SR3`, `41.67` for `SR1`). */
   readonly dv01: FuturesFloatExpr;
-  /** Hull-White style convexity adjustment `0.5 * rateVol^2 * t1 * t2` (`0` when volatility/tenors are omitted). */
+  /** Ho-Lee convexity adjustment (`0.5 * rateVol^2 * (t1 * t2 + (t2 - t1)^2 / 3)` under `"in_arrears"` default, or `0.5 * rateVol^2 * t1 * t2` under `"forward"`; `0` when omitted; `NULL` when `rateVol < 0`, `t1 < 0`, or `t2 < t1`). */
   readonly convexityAdjustment: FuturesFloatExpr;
   /** Convexity-adjusted implied forward rate `impliedRate - convexityAdjustment`. */
   readonly impliedForwardRate: FuturesFloatExpr;
@@ -382,6 +403,12 @@ export interface TreasuryBasisOptions {
   readonly accruedDelivery?: FuturesNumInput;
   /** Interim coupon received before delivery `C` (default `0`). */
   readonly interimCoupon?: FuturesNumInput;
+  /**
+   * Optional calendar days from interim coupon payment date to futures delivery (`0 <= d_c <= daysToDelivery`, default `0`).
+   * When `> 0`, includes interim coupon repo reinvestment in both `carry` (`C * (1 + r_repo * d_c / basis)`)
+   * and CME exact `impliedRepoRate` (`(invoicePrice + C - dirtyPrice) / (dirtyPrice * (D / basis) - C * (d_c / basis))`).
+   */
+  readonly daysFromCouponToDelivery?: FuturesNumInput;
   /** Calendar days from settlement to futures delivery `D > 0`. */
   readonly daysToDelivery: FuturesNumInput;
   /** Term repo financing rate `r_repo` (decimal). */
@@ -399,9 +426,9 @@ export interface TreasuryBasisResult {
   readonly dirtyPrice: FuturesFloatExpr;
   /** Gross basis `cleanPrice - futuresPrice * conversionFactor`. */
   readonly grossBasis: FuturesFloatExpr;
-  /** Annualized implied repo rate `((invoicePrice + interimCoupon - dirtyPrice) / dirtyPrice) * (dayCountBasis / daysToDelivery)`. */
+  /** Annualized CME implied repo rate `(invoicePrice + C - dirtyPrice) / (dirtyPrice * (D / basis) - C * (d_c / basis))`. */
   readonly impliedRepoRate: FuturesFloatExpr;
-  /** Financing carry `(accruedDelivery - accruedSettle + interimCoupon) - dirtyPrice * repoRate * (daysToDelivery / dayCountBasis)`. */
+  /** Financing carry `(AI1 - AI0 + C * (1 + repoRate * d_c / basis)) - dirtyPrice * repoRate * (D / basis)`. */
   readonly carry: FuturesFloatExpr;
   /** Net basis (basis after carry) `grossBasis - carry`. */
   readonly netBasis: FuturesFloatExpr;
@@ -431,6 +458,8 @@ export interface CheapestToDeliverOptions<
   readonly accruedDelivery?: FuturesNumKey<S>;
   /** Optional interim coupon column name. */
   readonly interimCoupon?: FuturesNumKey<S>;
+  /** Optional calendar days from interim coupon payment date to delivery column name (for interim coupon repo reinvestment). */
+  readonly daysFromCouponToDelivery?: FuturesNumKey<S>;
   /** Days to delivery column name. */
   readonly daysToDelivery: FuturesNumKey<S>;
   /** Term repo rate column name. */
@@ -463,13 +492,17 @@ export interface SeasonalZScoreOptions<S extends Schema = DynamicSchema, Prefix 
   readonly on?: FuturesTimeKey<S>;
   /** Optional additional partition key(s), e.g. `"symbol"` or `"hub"`. */
   readonly by?: FuturesColKey<S> | readonly FuturesColKey<S>[];
-  /** Number of strictly preceding seasonal observations (years) in the trailing window (default `5`, must be `>= 2`). */
+  /**
+   * Number of strictly preceding seasonal observations in the trailing row window (default `5`, must be `>= 2`).
+   * Assumes **1 observation per `(by, seasonKey)` per year** (e.g. monthly data with `seasonKey = month` or weekly
+   * EIA storage with `seasonKey = iso_week`); aggregate daily panels to one row per seasonal bucket first.
+   */
   readonly years?: number;
   /** Minimum prior seasonal observations required before emitting stats (default `min(2, years)`, must be `>= 2`). */
   readonly minPeriods?: number;
   /** Degrees of freedom for seasonal std (`1` sample default, or `0` population). */
   readonly ddof?: 0 | 1;
-  /** Output column prefix (default `""`), emitting `<prefix>seasonal_mean`, `<prefix>seasonal_std`, `<prefix>seasonal_z`. */
+  /** Output column prefix (default `""`), emitting `<prefix>seasonal_mean`, `<prefix>seasonal_std`, `<prefix>seasonal_z`, and `<prefix>seasonal_pct`. */
   readonly prefix?: Prefix;
 }
 
@@ -498,6 +531,7 @@ export interface FuturesNamespace {
   readonly rollYield: typeof rollYield;
   readonly convenienceYield: typeof convenienceYield;
   readonly calendarSpread: typeof calendarSpread;
+  readonly futuresButterfly: typeof futuresButterfly;
   readonly curveButterfly: typeof curveButterfly;
   readonly continuousReturns: typeof continuousReturns;
   readonly futuresReturnDecomp: typeof futuresReturnDecomp;
@@ -645,34 +679,46 @@ export const calendarSpread: (opts: CalendarSpreadOptions) => FuturesFloatExpr =
 );
 
 /**
- * Three-contract futures curve butterfly:
- * `frontWeight * front + bellyWeight * belly + backWeight * back`
- * (defaults `frontWeight = 1`, `bellyWeight = -2`, `backWeight = 1` -> `front - 2 * belly + back`).
+ * Three-contract futures curve butterfly (canonical futures-curve name; `curveButterfly` is an alias):
+ * `frontWeight * front + bellyWeight * belly + backWeight * back`.
+ * - `convention: "wings"` (default, CME futures-desk convention): defaults to `frontWeight = 1`, `bellyWeight = -2`, `backWeight = 1` (`front - 2 * belly + back`).
+ * - `convention: "belly"` (rates-desk 2s5s10s convention, matching `qf.yieldButterfly`): defaults to `frontWeight = -1`, `bellyWeight = 2`, `backWeight = -1` (`2 * belly - (front + back)`).
  */
-export const curveButterfly: (opts: CurveButterflyOptions) => FuturesFloatExpr = takes(
-  "futures.curveButterfly",
-  "1 front belly back frontWeight bellyWeight backWeight",
+export const futuresButterfly: (opts: CurveButterflyOptions) => FuturesFloatExpr = takes(
+  "futures.futuresButterfly",
+  "1 front belly back convention frontWeight bellyWeight backWeight",
   (opts: CurveButterflyOptions): FuturesFloatExpr => {
-    if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.curveButterfly() takes an options record.");
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.futuresButterfly() takes an options record.");
+    const convention = opts.convention ?? "wings";
+    if (convention !== "wings" && convention !== "belly") {
+      fail("E-TYPE", `futures.futuresButterfly({ convention }) must be "wings" or "belly", got ${JSON.stringify(convention)}.`);
+    }
     const front = asFloatExpr(opts.front, "front");
     const belly = asFloatExpr(opts.belly, "belly");
     const back = asFloatExpr(opts.back, "back");
+    const [defF, defM, defB] = convention === "belly" ? [-1, 2, -1] : [1, -2, 1];
     const wf =
       opts.frontWeight !== undefined
         ? asFloatExpr(opts.frontWeight, "frontWeight")
-        : (lit(1, t.Float64) as unknown as FuturesFloatExpr);
+        : (lit(defF, t.Float64) as unknown as FuturesFloatExpr);
     const wm =
       opts.bellyWeight !== undefined
         ? asFloatExpr(opts.bellyWeight, "bellyWeight")
-        : (lit(-2, t.Float64) as unknown as FuturesFloatExpr);
+        : (lit(defM, t.Float64) as unknown as FuturesFloatExpr);
     const wb =
       opts.backWeight !== undefined
         ? asFloatExpr(opts.backWeight, "backWeight")
-        : (lit(1, t.Float64) as unknown as FuturesFloatExpr);
+        : (lit(defB, t.Float64) as unknown as FuturesFloatExpr);
 
     return wf.mul(front).add(wm.mul(belly)).add(wb.mul(back)) as unknown as FuturesFloatExpr;
   },
 );
+
+/**
+ * Alias for `futuresButterfly()` retained for backward compatibility: computes 3-leg futures curve butterfly
+ * defaulting to `convention: "wings"` (`front - 2 * belly + back`), or `convention: "belly"` (`2 * belly - (front + back)`).
+ */
+export const curveButterfly: (opts: CurveButterflyOptions) => FuturesFloatExpr = futuresButterfly;
 
 // ---------------------------------------------------------------------------
 // 2. Continuous Futures Stitching & Return Attribution (spec/financial-packs.md §5.2)
@@ -1068,18 +1114,23 @@ function oilFactorExpr(oilYieldLb: FuturesFloatExpr, oilUnits: "cents_per_lb" | 
 
 /**
  * CME Board Soybean Crush margin in $/bu:
- * `((mealYieldLb / 2000) * meal) + (oilFactor * oil) - beans`
- * where `oilFactor = oilYieldLb / 100` for `"cents_per_lb"` (default: `0.022 * meal + 0.11 * oil - beans`)
+ * `((mealYieldLb / 2000) * meal) + (oilFactor * oil) - beanCost`
+ * where `beanCost = beans` (`"dollars_per_bu"`, default) or `beans / 100` (`"cents_per_bu"` for raw CME `ZS` quotes),
+ * and `oilFactor = oilYieldLb / 100` for `"cents_per_lb"` (default: `0.022 * meal + 0.11 * oil - beanCost`)
  * or `oilYieldLb` (`11`) for `"dollars_per_lb"`.
  */
 export const soybeanCrush: (opts: SoybeanCrushOptions) => FuturesFloatExpr = takes(
   "futures.soybeanCrush",
-  "1 beans meal oil oilUnits mealYieldLb oilYieldLb",
+  "1 beans meal oil beanUnits oilUnits mealYieldLb oilYieldLb",
   (opts: SoybeanCrushOptions): FuturesFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.soybeanCrush() takes an options record.");
     const beans = asFloatExpr(opts.beans, "beans");
     const meal = asFloatExpr(opts.meal, "meal");
     const oil = asFloatExpr(opts.oil, "oil");
+    const beanUnits = opts.beanUnits ?? "dollars_per_bu";
+    if (beanUnits !== "dollars_per_bu" && beanUnits !== "cents_per_bu") {
+      fail("E-TYPE", `futures.soybeanCrush({ beanUnits }) must be "dollars_per_bu" or "cents_per_bu", got ${JSON.stringify(beanUnits)}.`);
+    }
     const oilUnits = opts.oilUnits ?? "cents_per_lb";
     if (oilUnits !== "cents_per_lb" && oilUnits !== "dollars_per_lb") {
       fail("E-TYPE", `futures.soybeanCrush({ oilUnits }) must be "cents_per_lb" or "dollars_per_lb", got ${JSON.stringify(oilUnits)}.`);
@@ -1095,7 +1146,8 @@ export const soybeanCrush: (opts: SoybeanCrushOptions) => FuturesFloatExpr = tak
 
     const mealRev = mealYield.div(2000).mul(meal) as unknown as FuturesFloatExpr;
     const oilRev = oilFactorExpr(oilYield, oilUnits).mul(oil) as unknown as FuturesFloatExpr;
-    return mealRev.add(oilRev).sub(beans) as unknown as FuturesFloatExpr;
+    const beanCost = beanUnits === "cents_per_bu" ? (beans.div(100) as unknown as FuturesFloatExpr) : beans;
+    return mealRev.add(oilRev).sub(beanCost) as unknown as FuturesFloatExpr;
   },
 );
 
@@ -1134,20 +1186,29 @@ export const oilshare: (opts: OilshareOptions) => FuturesFloatExpr = takes(
 
 /**
  * Cattle feeding crush margin in $/head (CME standard defaults: 1,250 lb live steer − 750 lb feeder steer − 50 bu corn):
- * `(liveWeightLb / 100) * liveCattle - (feederWeightLb / 100) * feederCattle - cornBushels * corn`.
- * Both `"dollars_per_cwt"` ($/100 lb) and `"cents_per_lb"` convert to $/head with factor `weightLb / 100`.
+ * `liveScale * liveCattle - feederScale * feederCattle - cornBushels * cornCost`.
+ * - `"dollars_per_cwt"` ($/100 lb, default) and `"cents_per_lb"` convert to $/head with `weightLb / 100`.
+ * - `"dollars_per_lb"` converts with `weightLb`.
+ * - `cornUnits: "dollars_per_bu"` (default) uses `corn`, while `"cents_per_bu"` divides `corn` by `100` for raw CME `ZC` quotes.
  */
 export const cattleCrush: (opts: CattleCrushOptions) => FuturesFloatExpr = takes(
   "futures.cattleCrush",
-  "1 liveCattle feederCattle corn liveWeightLb feederWeightLb cornBushels cattleUnits",
+  "1 liveCattle feederCattle corn liveWeightLb feederWeightLb cornBushels cattleUnits cornUnits",
   (opts: CattleCrushOptions): FuturesFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.cattleCrush() takes an options record.");
     const live = asFloatExpr(opts.liveCattle, "liveCattle");
     const feeder = asFloatExpr(opts.feederCattle, "feederCattle");
     const corn = asFloatExpr(opts.corn, "corn");
     const cattleUnits = opts.cattleUnits ?? "dollars_per_cwt";
-    if (cattleUnits !== "dollars_per_cwt" && cattleUnits !== "cents_per_lb") {
-      fail("E-TYPE", `futures.cattleCrush({ cattleUnits }) must be "dollars_per_cwt" or "cents_per_lb", got ${JSON.stringify(cattleUnits)}.`);
+    if (cattleUnits !== "dollars_per_cwt" && cattleUnits !== "cents_per_lb" && cattleUnits !== "dollars_per_lb") {
+      fail(
+        "E-TYPE",
+        `futures.cattleCrush({ cattleUnits }) must be "dollars_per_cwt", "cents_per_lb", or "dollars_per_lb", got ${JSON.stringify(cattleUnits)}.`,
+      );
+    }
+    const cornUnits = opts.cornUnits ?? "dollars_per_bu";
+    if (cornUnits !== "dollars_per_bu" && cornUnits !== "cents_per_bu") {
+      fail("E-TYPE", `futures.cattleCrush({ cornUnits }) must be "dollars_per_bu" or "cents_per_bu", got ${JSON.stringify(cornUnits)}.`);
     }
     const liveWt =
       opts.liveWeightLb !== undefined
@@ -1162,7 +1223,12 @@ export const cattleCrush: (opts: CattleCrushOptions) => FuturesFloatExpr = takes
         ? asFloatExpr(opts.cornBushels, "cornBushels")
         : (lit(50, t.Float64) as unknown as FuturesFloatExpr);
 
-    return liveWt.div(100).mul(live).sub(feederWt.div(100).mul(feeder)).sub(cornBu.mul(corn)) as unknown as FuturesFloatExpr;
+    const liveRev = (cattleUnits === "dollars_per_lb" ? liveWt.mul(live) : liveWt.div(100).mul(live)) as unknown as FuturesFloatExpr;
+    const feederCost = (
+      cattleUnits === "dollars_per_lb" ? feederWt.mul(feeder) : feederWt.div(100).mul(feeder)
+    ) as unknown as FuturesFloatExpr;
+    const cornPrice = cornUnits === "cents_per_bu" ? (corn.div(100) as unknown as FuturesFloatExpr) : corn;
+    return liveRev.sub(feederCost).sub(cornBu.mul(cornPrice)) as unknown as FuturesFloatExpr;
   },
 );
 
@@ -1221,18 +1287,24 @@ export const darkSpread: (opts: DarkSpreadOptions) => FuturesFloatExpr = takes(
  * CME SOFR futures analytics (`SR3` 3-month default with DV01 = $25, or `SR1` 1-month with DV01 = $41.67):
  * - `impliedRate = (100 - price) / 100`
  * - `dv01 = 25` (`SR3`) or `41.67` (`SR1`)
- * - `convexityAdjustment = 0.5 * rateVol^2 * t1 * t2` (when `rateVol`, `t1`, `t2` are supplied, else `0`)
+ * - `convexityAdjustment` (when `rateVol`, `t1`, `t2` are supplied, else `0`; `NULL` if `rateVol < 0`, `t1 < 0`, or `t2 < t1`):
+ *   - `"in_arrears"` (default, compounded SOFR `SR3`/`SR1`): `0.5 * rateVol^2 * (t1 * t2 + (t2 - t1)^2 / 3)`
+ *   - `"forward"` (forward-looking / Eurodollar): `0.5 * rateVol^2 * t1 * t2`
  * - `impliedForwardRate = impliedRate - convexityAdjustment`.
  */
 export const sofrFutures: (opts: SofrFuturesOptions) => SofrFuturesResult = takes(
   "futures.sofrFutures",
-  "1 price contract rateVol t1 t2",
+  "1 price contract rateVol t1 t2 compounding",
   (opts: SofrFuturesOptions): SofrFuturesResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.sofrFutures() takes an options record.");
     const price = asFloatExpr(opts.price, "price");
     const contract = opts.contract ?? "SR3";
     if (contract !== "SR3" && contract !== "SR1") {
       fail("E-TYPE", `futures.sofrFutures({ contract }) must be "SR3" or "SR1", got ${JSON.stringify(contract)}.`);
+    }
+    const compounding = opts.compounding ?? "in_arrears";
+    if (compounding !== "in_arrears" && compounding !== "forward") {
+      fail("E-TYPE", `futures.sofrFutures({ compounding }) must be "in_arrears" or "forward", got ${JSON.stringify(compounding)}.`);
     }
 
     const hasVol = opts.rateVol !== undefined;
@@ -1251,8 +1323,12 @@ export const sofrFutures: (opts: SofrFuturesOptions) => SofrFuturesResult = take
       const vol = asFloatExpr(opts.rateVol!, "rateVol");
       const t1 = asFloatExpr(opts.t1!, "t1");
       const t2 = asFloatExpr(opts.t2!, "t2");
-      const valid = vol.ge(0).and(t1.ge(0)).and(t2.ge(0));
-      convexityAdjustment = when([[valid, vol.pow(2).mul(t1).mul(t2).mul(0.5)]], null) as unknown as FuturesFloatExpr;
+      const valid = vol.ge(0).and(t1.ge(0)).and(t2.ge(0)).and(t2.ge(t1));
+      const factor =
+        compounding === "in_arrears"
+          ? (t1.mul(t2).add(t2.sub(t1).pow(2).div(3)) as unknown as FuturesFloatExpr)
+          : (t1.mul(t2) as unknown as FuturesFloatExpr);
+      convexityAdjustment = when([[valid, vol.pow(2).mul(factor).mul(0.5)]], null) as unknown as FuturesFloatExpr;
     } else {
       convexityAdjustment = lit(0, t.Float64) as unknown as FuturesFloatExpr;
     }
@@ -1273,16 +1349,18 @@ export const sofrFutures: (opts: SofrFuturesOptions) => SofrFuturesResult = take
  * - `invoicePrice = futuresPrice * conversionFactor + accruedDelivery`
  * - `dirtyPrice = cleanPrice + accruedSettle`
  * - `grossBasis = cleanPrice - futuresPrice * conversionFactor`
- * - `impliedRepoRate = ((invoicePrice + interimCoupon - dirtyPrice) / dirtyPrice) * (dayCountBasis / daysToDelivery)`
- * - `carry = (accruedDelivery - accruedSettle + interimCoupon) - dirtyPrice * repoRate * (daysToDelivery / dayCountBasis)`
+ * - `carry = (accruedDelivery - accruedSettle + interimCoupon * (1 + repoRate * d_c / B)) - dirtyPrice * repoRate * (D / B)`
+ * - `impliedRepoRate = (invoicePrice + interimCoupon - dirtyPrice) / (dirtyPrice * (D / B) - interimCoupon * (d_c / B))`
+ *   (where `d_c = daysFromCouponToDelivery`, default `0`, satisfies `netBasis == 0` identically when `repoRate == impliedRepoRate`)
  * - `netBasis = grossBasis - carry`
  * - `futuresDv01 = bondDv01 / conversionFactor` (when `bondDv01` is provided)
  *
- * Returns `NULL` when `daysToDelivery <= 0`, `dirtyPrice <= 0`, `conversionFactor <= 0`, or `dayCountBasis <= 0`.
+ * Returns `NULL` when `daysToDelivery <= 0`, `dirtyPrice <= 0`, `conversionFactor <= 0`, `dayCountBasis <= 0`,
+ * `daysFromCouponToDelivery < 0`, `daysFromCouponToDelivery > daysToDelivery`, or the IRR denominator is `<= 0`.
  */
 export const treasuryBasis: (opts: TreasuryBasisOptions) => TreasuryBasisResult = takes(
   "futures.treasuryBasis",
-  "1 cleanPrice futuresPrice conversionFactor accruedSettle accruedDelivery interimCoupon daysToDelivery repoRate bondDv01 dayCountBasis",
+  "1 cleanPrice futuresPrice conversionFactor accruedSettle accruedDelivery interimCoupon daysFromCouponToDelivery daysToDelivery repoRate bondDv01 dayCountBasis",
   (opts: TreasuryBasisOptions): TreasuryBasisResult => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "futures.treasuryBasis() takes an options record.");
     const clean = asFloatExpr(opts.cleanPrice, "cleanPrice");
@@ -1300,6 +1378,10 @@ export const treasuryBasis: (opts: TreasuryBasisOptions) => TreasuryBasisResult 
       opts.interimCoupon !== undefined
         ? asFloatExpr(opts.interimCoupon, "interimCoupon")
         : (lit(0, t.Float64) as unknown as FuturesFloatExpr);
+    const hasDc = opts.daysFromCouponToDelivery !== undefined;
+    const dc = hasDc
+      ? asFloatExpr(opts.daysFromCouponToDelivery!, "daysFromCouponToDelivery")
+      : (lit(0, t.Float64) as unknown as FuturesFloatExpr);
     const days = asFloatExpr(opts.daysToDelivery, "daysToDelivery");
     const repo = asFloatExpr(opts.repoRate, "repoRate");
     const basis =
@@ -1312,22 +1394,38 @@ export const treasuryBasis: (opts: TreasuryBasisOptions) => TreasuryBasisResult 
     const grossInner = clean.sub(fut.mul(cf)) as unknown as FuturesFloatExpr;
 
     const validCf = cf.gt(0);
-    const validDelivery = validCf.and(days.gt(0)).and(dirtyInner.gt(0)).and(basis.gt(0));
+    const validDc = hasDc ? dc.ge(0).and(dc.le(days)) : lit(true, t.Bool);
+    const validDelivery = validCf.and(days.gt(0)).and(dirtyInner.gt(0)).and(basis.gt(0)).and(validDc);
     const safeDirty = when([[dirtyInner.gt(0), dirtyInner]], lit(1, t.Float64)) as unknown as FuturesFloatExpr;
     const safeDays = when([[days.gt(0), days]], lit(1, t.Float64)) as unknown as FuturesFloatExpr;
     const safeBasis = when([[basis.gt(0), basis]], lit(360, t.Float64)) as unknown as FuturesFloatExpr;
     const safeCf = when([[cf.gt(0), cf]], lit(1, t.Float64)) as unknown as FuturesFloatExpr;
 
-    const irrInner = invoiceInner.add(coupon).sub(dirtyInner).div(safeDirty).mul(safeBasis.div(safeDays)) as unknown as FuturesFloatExpr;
-    const carryInner = ai1.sub(ai0).add(coupon).sub(dirtyInner.mul(repo).mul(safeDays.div(safeBasis))) as unknown as FuturesFloatExpr;
+    let irrInner: FuturesFloatExpr;
+    let irrValid = validDelivery.and(fut.notNull()).and(ai1.notNull()).and(coupon.notNull());
+    let carryInner: FuturesFloatExpr;
+    if (hasDc) {
+      const irrDenom = dirtyInner.mul(safeDays.div(safeBasis)).sub(coupon.mul(dc.div(safeBasis))) as unknown as FuturesFloatExpr;
+      const safeIrrDenom = when([[irrDenom.gt(0), irrDenom]], lit(1, t.Float64)) as unknown as FuturesFloatExpr;
+      irrInner = invoiceInner.add(coupon).sub(dirtyInner).div(safeIrrDenom) as unknown as FuturesFloatExpr;
+      irrValid = irrValid.and(dc.notNull()).and(irrDenom.gt(0));
+      carryInner = ai1
+        .sub(ai0)
+        .add(coupon.mul(lit(1, t.Float64).add(repo.mul(dc).div(safeBasis))))
+        .sub(dirtyInner.mul(repo).mul(safeDays.div(safeBasis))) as unknown as FuturesFloatExpr;
+    } else {
+      irrInner = invoiceInner.add(coupon).sub(dirtyInner).div(safeDirty).mul(safeBasis.div(safeDays)) as unknown as FuturesFloatExpr;
+      carryInner = ai1.sub(ai0).add(coupon).sub(dirtyInner.mul(repo).mul(safeDays.div(safeBasis))) as unknown as FuturesFloatExpr;
+    }
     const netInner = grossInner.sub(carryInner) as unknown as FuturesFloatExpr;
 
     const invoicePrice = when([[validCf.and(fut.notNull()).and(ai1.notNull()), invoiceInner]], null) as unknown as FuturesFloatExpr;
     const dirtyPrice = dirtyInner;
     const grossBasis = when([[validCf.and(clean.notNull()).and(fut.notNull()), grossInner]], null) as unknown as FuturesFloatExpr;
-    const impliedRepoRate = when([[validDelivery.and(fut.notNull()).and(ai1.notNull()).and(coupon.notNull()), irrInner]], null) as unknown as FuturesFloatExpr;
-    const carry = when([[validDelivery.and(ai1.notNull()).and(coupon.notNull()).and(repo.notNull()), carryInner]], null) as unknown as FuturesFloatExpr;
-    const netBasis = when([[validDelivery.and(fut.notNull()).and(ai1.notNull()).and(coupon.notNull()).and(repo.notNull()), netInner]], null) as unknown as FuturesFloatExpr;
+    const impliedRepoRate = when([[irrValid, irrInner]], null) as unknown as FuturesFloatExpr;
+    const carryValid = validDelivery.and(ai1.notNull()).and(coupon.notNull()).and(repo.notNull()).and(hasDc ? dc.notNull() : lit(true, t.Bool));
+    const carry = when([[carryValid, carryInner]], null) as unknown as FuturesFloatExpr;
+    const netBasis = when([[carryValid.and(fut.notNull()), netInner]], null) as unknown as FuturesFloatExpr;
 
     if (opts.bondDv01 === undefined) {
       return Object.freeze({
@@ -1357,9 +1455,10 @@ export const treasuryBasis: (opts: TreasuryBasisOptions) => TreasuryBasisResult 
 /**
  * Selects the Cheapest-to-Deliver (CTD) Treasury bond per `(contract, date?)` delivery basket:
  * computes `treasuryBasis()` columns (`invoice_price`, `dirty_price`, `gross_basis`, `implied_repo_rate`,
- * `carry`, `net_basis`, and `futures_dv01` when `bondDv01` is provided), ranks deterministically by
- * `desc(implied_repo_rate), asc(bondId)` (default `"max_irr"`) or `asc(net_basis), asc(bondId)` (`"min_net_basis"`),
- * and retains the #1 CTD bond (`rank == 1`).
+ * `carry`, `net_basis`, and `futures_dv01` when `bondDv01` is provided), ranks deterministically with `rowNumber()`
+ * by `desc(implied_repo_rate), asc(bondId)` (default `"max_irr"`) or `asc(net_basis), asc(bondId)` (`"min_net_basis"`),
+ * retains strictly one CTD row (`rowNumber == 1`) per partition, and declares output uniqueness on `(contract, date?)`
+ * so downstream ordered operators (such as `qf.drawdown`) compose with zero `E-ORDER` errors.
  */
 export const cheapestToDeliver: <
   S extends Schema = DynamicSchema,
@@ -1368,7 +1467,7 @@ export const cheapestToDeliver: <
   opts: CheapestToDeliverOptions<S, Dv01>,
 ) => FrameFn<S, CheapestToDeliverSchema<S, Dv01>> = takes(
   "futures.cheapestToDeliver",
-  "1 contract date bondId cleanPrice futuresPrice conversionFactor accruedSettle accruedDelivery interimCoupon daysToDelivery repoRate bondDv01 dayCountBasis criterion",
+  "1 contract date bondId cleanPrice futuresPrice conversionFactor accruedSettle accruedDelivery interimCoupon daysFromCouponToDelivery daysToDelivery repoRate bondDv01 dayCountBasis criterion",
   <
     S extends Schema = DynamicSchema,
     const Dv01 extends FuturesNumKey<S> | undefined = undefined,
@@ -1383,6 +1482,7 @@ export const cheapestToDeliver: <
     const ai0Col = opts.accruedSettle !== undefined ? ident(opts.accruedSettle) : undefined;
     const ai1Col = opts.accruedDelivery !== undefined ? ident(opts.accruedDelivery) : undefined;
     const cpnCol = opts.interimCoupon !== undefined ? ident(opts.interimCoupon) : undefined;
+    const dcCol = opts.daysFromCouponToDelivery !== undefined ? ident(opts.daysFromCouponToDelivery) : undefined;
     const daysCol = ident(opts.daysToDelivery);
     const repoCol = ident(opts.repoRate);
     const dv01Col = opts.bondDv01 !== undefined ? ident(opts.bondDv01) : undefined;
@@ -1413,6 +1513,9 @@ export const cheapestToDeliver: <
       if (ai0Col !== undefined) requireCol(frame, ai0Col, { numeric: true, caller: "futures.cheapestToDeliver", label: "accruedSettle" });
       if (ai1Col !== undefined) requireCol(frame, ai1Col, { numeric: true, caller: "futures.cheapestToDeliver", label: "accruedDelivery" });
       if (cpnCol !== undefined) requireCol(frame, cpnCol, { numeric: true, caller: "futures.cheapestToDeliver", label: "interimCoupon" });
+      if (dcCol !== undefined) {
+        requireCol(frame, dcCol, { numeric: true, caller: "futures.cheapestToDeliver", label: "daysFromCouponToDelivery" });
+      }
       requireCol(frame, daysCol, { numeric: true, caller: "futures.cheapestToDeliver", label: "daysToDelivery" });
       requireCol(frame, repoCol, { numeric: true, caller: "futures.cheapestToDeliver", label: "repoRate" });
       if (dv01Col !== undefined) requireCol(frame, dv01Col, { numeric: true, caller: "futures.cheapestToDeliver", label: "bondDv01" });
@@ -1425,7 +1528,10 @@ export const cheapestToDeliver: <
           u = u.withRoles({ eventTime: dateCol }).untyped();
         }
       }
-      return u
+      const rankKeys = [...new Set([...partKeys, bondIdCol])];
+      u = u.withRoles({ entityKeys: rankKeys, uniqueKeys: true }).untyped();
+
+      let out: Frame<DynamicSchema> = u
         .assign((r) => {
           const b = treasuryBasis({
             cleanPrice: r[cleanCol]!.cast(t.Float64),
@@ -1434,6 +1540,7 @@ export const cheapestToDeliver: <
             ...(ai0Col !== undefined ? { accruedSettle: r[ai0Col]!.cast(t.Float64) } : {}),
             ...(ai1Col !== undefined ? { accruedDelivery: r[ai1Col]!.cast(t.Float64) } : {}),
             ...(cpnCol !== undefined ? { interimCoupon: r[cpnCol]!.cast(t.Float64) } : {}),
+            ...(dcCol !== undefined ? { daysFromCouponToDelivery: r[dcCol]!.cast(t.Float64) } : {}),
             daysToDelivery: r[daysCol]!.cast(t.Float64),
             repoRate: r[repoCol]!.cast(t.Float64),
             ...(dv01Col !== undefined ? { bondDv01: r[dv01Col]!.cast(t.Float64) } : {}),
@@ -1453,7 +1560,7 @@ export const cheapestToDeliver: <
         .filter((r) => r[metricCol]!.notNull())
         .untyped()
         .assign(() => ({
-          [sRank]: (rank({ orderBy: rankOrder }) as unknown as {
+          [sRank]: (rowNumber({ orderBy: rankOrder }) as unknown as {
             over(o: { readonly by: readonly string[] }): Expr<TInt, false>;
           }).over({ by: partKeys }),
         }))
@@ -1461,7 +1568,15 @@ export const cheapestToDeliver: <
         .filter((r) => r[sRank]!.eq(1))
         .untyped()
         .drop(sRank as never)
-        .typed<CheapestToDeliverSchema<S, Dv01>>();
+        .untyped();
+
+      if (dateCol !== undefined && dateCol !== contractCol && out.roles().roles.eventTime === dateCol) {
+        out = out.withRoles({ entityKeys: [contractCol], eventTime: dateCol, uniqueOrder: true }).untyped();
+      } else {
+        out = out.withRoles({ entityKeys: partKeys, uniqueKeys: true }).untyped();
+      }
+
+      return out.typed<CheapestToDeliverSchema<S, Dv01>>();
     }) as FrameFn<S, CheapestToDeliverSchema<S, Dv01>>;
   },
 );
@@ -1496,7 +1611,10 @@ export const physicalBasis: (opts: PhysicalBasisOptions) => FuturesFloatExpr = t
  * Causal trailing multi-year seasonal z-score partitioned by `[...by, seasonKey]` (e.g. ISO week or month):
  * compares each observation strictly against the trailing `years` (default `5`) strictly preceding seasonal
  * occurrences via `shift(1)` + rolling window, emitting `<prefix>seasonal_mean`, `<prefix>seasonal_std`,
- * and `<prefix>seasonal_z`.
+ * `<prefix>seasonal_z`, and `<prefix>seasonal_pct` (`Phi(seasonal_z) = 0.5 * erfc(-seasonal_z / sqrt(2))`).
+ *
+ * Assumes 1 observation per `(by, seasonKey)` per year (for example weekly EIA storage or monthly balance sheets);
+ * for daily panels, resample or aggregate to the target seasonal cadence before calling `seasonalZScore()`.
  *
  * Certified causal by `checkCausal().ok === true` with zero opaque nodes.
  */
@@ -1534,6 +1652,7 @@ export const seasonalZScore: <
     const meanCol = ident(`${prefix}seasonal_mean`);
     const stdCol = ident(`${prefix}seasonal_std`);
     const zCol = ident(`${prefix}seasonal_z`);
+    const pctCol = ident(`${prefix}seasonal_pct`);
     const sLag = "__fut_sz_lag1";
 
     return ((frame: Frame<S>) => {
@@ -1570,6 +1689,13 @@ export const seasonalZScore: <
           const safeStd = when([[std.gt(0), std]], lit(1, t.Float64)) as unknown as FuturesFloatExpr;
           return {
             [zCol]: when([[ok, val.sub(mean).div(safeStd)]], null),
+          };
+        })
+        .untyped()
+        .assign((r) => {
+          const z = r[zCol]!.cast(t.Float64);
+          return {
+            [pctCol]: when([[z.notNull(), z.mul(-INV_SQRT_2).erfc().mul(0.5)]], null),
           };
         })
         .untyped()
@@ -1679,6 +1805,7 @@ export const futures: FuturesNamespace = Object.freeze({
   rollYield,
   convenienceYield,
   calendarSpread,
+  futuresButterfly,
   curveButterfly,
   continuousReturns,
   futuresReturnDecomp,

@@ -206,6 +206,17 @@ export interface BsOptions {
   readonly dividend?: QfNumInput;
 }
 
+export interface BsGreeksOptions extends BsOptions {
+  /**
+   * Greek scaling convention:
+   * - `"math"` (default): raw continuous partial derivatives (`dP/dvol`, `dP/dT` per year, `dP/dr`).
+   * - `"desk"`: trading-desk units (`vega` per +1% vol `* 0.01`, `theta` per calendar day `/ 365`,
+   *   `rho` per +1% rate `* 0.01`, `vanna` per +1% vol `* 0.01`, `volga` per 1% vol^2 `* 0.0001`,
+   *   `charm` per calendar day `/ 365`).
+   */
+  readonly convention?: "math" | "desk";
+}
+
 export interface BsGreeks {
   readonly price: QfFloatExpr;
   readonly delta: QfFloatExpr;
@@ -238,6 +249,11 @@ export interface WithBsGreeksOptions<Prefix extends string = string> {
   readonly kind?: "call" | "put" | string;
   /** Optional column name or constant for continuous dividend yield (default `0`). */
   readonly dividend?: string | number;
+  /**
+   * Greek scaling convention: `"math"` (default, raw partial derivatives) or `"desk"`
+   * (`vega`/`rho`/`vanna` per +1%, `volga` per 1%^2, `theta`/`charm` per calendar day `/ 365`).
+   */
+  readonly convention?: "math" | "desk";
   /** Optional output column prefix (default `""`), emitting `<prefix>price`, `<prefix>delta`, `<prefix>gamma`, `<prefix>vega`, `<prefix>theta`, `<prefix>rho`, `<prefix>vanna`, `<prefix>volga`, `<prefix>charm`, `<prefix>speed`. */
   readonly prefix?: Prefix;
 }
@@ -593,8 +609,12 @@ export interface ForwardRateOptions {
   readonly farRate: QfNumInput;
   readonly nearTime: QfNumInput;
   readonly farTime: QfNumInput;
-  /** Compounding convention: `"continuous"` (default) or `"annual"`. */
-  readonly compounding?: "continuous" | "annual";
+  /**
+   * Compounding convention:
+   * - `"continuous"` (default) or `"linear"` (alias): `(farRate * farTime - nearRate * nearTime) / (farTime - nearTime)`
+   * - `"annual"` or `"compound"` (alias): `((1 + farRate)^farTime / (1 + nearRate)^nearTime)^(1 / (farTime - nearTime)) - 1`.
+   */
+  readonly compounding?: "continuous" | "linear" | "annual" | "compound";
 }
 
 export interface CurveButterflyOptions {
@@ -605,6 +625,12 @@ export interface CurveButterflyOptions {
   readonly shortWeight?: QfNumInput;
   /** Weight on the long wing (default `1`). */
   readonly longWeight?: QfNumInput;
+  /**
+   * Butterfly sign convention:
+   * - `"belly"` (default, rates-desk 2s5s10s convention): `(shortWeight + longWeight) * belly - (shortWeight * short + longWeight * long)` (`2 * belly - (short + long)` for equal weights).
+   * - `"wings"` (futures-curve convention): `(shortWeight * short + longWeight * long) - (shortWeight + longWeight) * belly` (`short - 2 * belly + long` for equal weights).
+   */
+  readonly convention?: "belly" | "wings";
 }
 
 export interface CurveButterflyResult {
@@ -640,6 +666,9 @@ export interface CreditTriangleResult {
   readonly lgd: QfFloatExpr;
   readonly hazardRate: QfFloatExpr;
   readonly survivalProb: QfFloatExpr;
+  /** Risk-neutral implied cumulative default probability `1 - exp(-hazardRate * horizon)` (canonical, matching `mertonCredit.riskNeutralPd`). */
+  readonly riskNeutralPd: QfFloatExpr;
+  /** Backward-compatible alias for `riskNeutralPd` (risk-neutral implied cumulative default probability). */
   readonly defaultProb: QfFloatExpr;
 }
 
@@ -733,7 +762,10 @@ export interface VolTargetWeightsOptions<
   Prefix extends string = string,
   TargetVol extends number | undefined = number | undefined,
 > {
-  readonly price: K;
+  /** Price column used to compute trailing realized volatility (mutually exclusive with `returns`). */
+  readonly price?: K;
+  /** Periodic return column used directly for trailing volatility without synthetic price indices (mutually exclusive with `price`). */
+  readonly returns?: K;
   /** Asset / entity partition column(s) for trailing volatility. */
   readonly by: (keyof S & string) | readonly (keyof S & string)[];
   /** Time column for temporal windowing and cross-sectional date partitioning. */
@@ -753,6 +785,12 @@ export interface VolTargetWeightsOptions<
   readonly targetVol?: TargetVol;
   /** Optional maximum total leverage cap when `targetVol` is set. */
   readonly maxLeverage?: number;
+  /**
+   * Optional non-negative integer bar lag applied to `weight` (and `leverage` / `scaled_weight` when `targetVol` is set)
+   * via causal `.shift(lagWeights)` per asset (default `0`). Pass `lagWeights: 1` for end-of-bar sizing applied to next-bar returns
+   * to avoid same-bar execution lookahead.
+   */
+  readonly lagWeights?: number;
   /** Output column name prefix (default `""`). */
   readonly prefix?: Prefix;
 }
@@ -832,6 +870,7 @@ export interface QfNamespace {
   readonly bondMetrics: typeof bondMetrics;
   readonly bondYtm: typeof bondYtm;
   readonly forwardRate: typeof forwardRate;
+  readonly yieldButterfly: typeof yieldButterfly;
   readonly curveButterfly: typeof curveButterfly;
   readonly carryRolldown: typeof carryRolldown;
   readonly creditTriangle: typeof creditTriangle;
@@ -1173,6 +1212,8 @@ function bsParts(opts: BsOptions) {
   const sigma = asFloatExpr(opts.vol, "vol");
   const T = asFloatExpr(opts.time, "time");
 
+  const valid = S.gt(0).and(K.gt(0)).and(sigma.gt(0)).and(T.gt(0)).and(r.notNull()).and(q.notNull());
+
   const sqrtT = T.sqrt() as unknown as QfFloatExpr;
   const volSqrtT = sigma.mul(sqrtT) as unknown as QfFloatExpr;
   const logSK = S.div(K).ln() as unknown as QfFloatExpr;
@@ -1200,33 +1241,46 @@ function bsParts(opts: BsOptions) {
     const isCall = (kind as unknown as { eq(v: string): Expr<TBool, boolean> }).eq("call");
     return when([[isCall, callExpr]], putExpr) as unknown as QfFloatExpr;
   };
+  const guard = (ex: QfFloatExpr): QfFloatExpr => when([[valid, ex]], null) as unknown as QfFloatExpr;
 
-  return { S, K, r, q, sigma, T, sqrtT, volSqrtT, d1, d2, discR, discQ, nd1, nd2, nNegD1, nNegD2, pdfD1, callPrice, putPrice, pick };
+  return { S, K, r, q, sigma, T, sqrtT, volSqrtT, d1, d2, discR, discQ, nd1, nd2, nNegD1, nNegD2, pdfD1, callPrice, putPrice, pick, guard };
 }
 
-/** Black-Scholes-Merton European option price as a pure core Float64 `Expr` (§5.6, decision 0113). */
+/**
+ * Black-Scholes-Merton European option price as a pure core Float64 `Expr` (§5.6, decision 0113).
+ * Returns `NULL` when `spot <= 0`, `strike <= 0`, `vol <= 0`, or `time <= 0`.
+ */
 export const bsPrice: (opts: BsOptions) => QfFloatExpr = takes(
   "qf.bsPrice",
   "1 spot strike rate vol time kind dividend",
   (opts: BsOptions): QfFloatExpr => {
     const p = bsParts(opts);
-    return p.pick(p.callPrice, p.putPrice);
+    return p.guard(p.pick(p.callPrice, p.putPrice));
   },
 );
 
-/** Black-Scholes-Merton price and analytical 1st- and 2nd-order Greeks (`price`, `delta`, `gamma`, `vega`, `theta`, `rho`, `vanna`, `volga`, `charm`, `speed`). */
-export const bsGreeks: (opts: BsOptions) => BsGreeks = takes(
+/**
+ * Black-Scholes-Merton price and analytical 1st- and 2nd-order Greeks (`price`, `delta`, `gamma`, `vega`, `theta`, `rho`, `vanna`, `volga`, `charm`, `speed`).
+ * Returns `NULL` when `spot <= 0`, `strike <= 0`, `vol <= 0`, or `time <= 0`.
+ * Supports `convention: "math"` (default raw partial derivatives) or `"desk"` (vega/rho/vanna per +1%, volga per 1%^2, theta/charm per calendar day `/ 365`).
+ */
+export const bsGreeks: (opts: BsGreeksOptions) => BsGreeks = takes(
   "qf.bsGreeks",
-  "1 spot strike rate vol time kind dividend",
-  (opts: BsOptions): BsGreeks => {
+  "1 spot strike rate vol time kind dividend convention",
+  (opts: BsGreeksOptions): BsGreeks => {
+    const convention = opts.convention ?? "math";
+    if (convention !== "math" && convention !== "desk") {
+      fail("E-TYPE", `qf.bsGreeks({ convention }) must be "math" or "desk", got ${JSON.stringify(convention)}.`);
+    }
+    const desk = convention === "desk";
     const p = bsParts(opts);
-    const price = p.pick(p.callPrice, p.putPrice);
+    const price = p.guard(p.pick(p.callPrice, p.putPrice));
     const callDelta = p.discQ.mul(p.nd1) as unknown as QfFloatExpr;
     const putDelta = p.discQ.mul(p.nd1.sub(1)) as unknown as QfFloatExpr;
-    const delta = p.pick(callDelta, putDelta);
+    const delta = p.guard(p.pick(callDelta, putDelta));
 
-    const gamma = p.discQ.mul(p.pdfD1).div(p.S.mul(p.volSqrtT)) as unknown as QfFloatExpr;
-    const vega = p.S.mul(p.discQ).mul(p.pdfD1).mul(p.sqrtT) as unknown as QfFloatExpr;
+    const gammaRaw = p.discQ.mul(p.pdfD1).div(p.S.mul(p.volSqrtT)) as unknown as QfFloatExpr;
+    const vegaRaw = p.S.mul(p.discQ).mul(p.pdfD1).mul(p.sqrtT) as unknown as QfFloatExpr;
 
     const commonTheta = p.S.mul(p.discQ).mul(p.pdfD1).mul(p.sigma).div(p.sqrtT.mul(2)).neg() as unknown as QfFloatExpr;
     const callTheta = commonTheta
@@ -1235,23 +1289,32 @@ export const bsGreeks: (opts: BsOptions) => BsGreeks = takes(
     const putTheta = commonTheta
       .add(p.r.mul(p.K).mul(p.discR).mul(p.nNegD2))
       .sub(p.q.mul(p.S).mul(p.discQ).mul(p.nNegD1)) as unknown as QfFloatExpr;
-    const theta = p.pick(callTheta, putTheta);
+    const thetaRaw = p.pick(callTheta, putTheta);
 
     const callRho = p.K.mul(p.T).mul(p.discR).mul(p.nd2) as unknown as QfFloatExpr;
     const putRho = p.K.mul(p.T).mul(p.discR).mul(p.nNegD2).neg() as unknown as QfFloatExpr;
-    const rho = p.pick(callRho, putRho);
+    const rhoRaw = p.pick(callRho, putRho);
 
     // Higher-order Greeks (vanna, volga, charm, speed):
-    const vanna = p.discQ.mul(p.pdfD1).mul(p.d2).div(p.sigma).neg() as unknown as QfFloatExpr;
-    const volga = vega.mul(p.d1).mul(p.d2).div(p.sigma) as unknown as QfFloatExpr;
+    const vannaRaw = p.discQ.mul(p.pdfD1).mul(p.d2).div(p.sigma).neg() as unknown as QfFloatExpr;
+    const volgaRaw = vegaRaw.mul(p.d1).mul(p.d2).div(p.sigma) as unknown as QfFloatExpr;
     const charmCommon = p.discQ
       .mul(p.pdfD1)
       .mul(p.r.sub(p.q).mul(p.T).mul(2).sub(p.d2.mul(p.volSqrtT)))
       .div(p.T.mul(p.volSqrtT).mul(2)) as unknown as QfFloatExpr;
     const callCharm = p.q.mul(p.discQ).mul(p.nd1).sub(charmCommon) as unknown as QfFloatExpr;
     const putCharm = p.q.mul(p.discQ).mul(p.nNegD1).neg().sub(charmCommon) as unknown as QfFloatExpr;
-    const charm = p.pick(callCharm, putCharm);
-    const speed = gamma.div(p.S).mul(p.d1.div(p.volSqrtT).add(1)).neg() as unknown as QfFloatExpr;
+    const charmRaw = p.pick(callCharm, putCharm);
+    const speedRaw = gammaRaw.div(p.S).mul(p.d1.div(p.volSqrtT).add(1)).neg() as unknown as QfFloatExpr;
+
+    const gamma = p.guard(gammaRaw);
+    const vega = p.guard(desk ? (vegaRaw.mul(0.01) as unknown as QfFloatExpr) : vegaRaw);
+    const theta = p.guard(desk ? (thetaRaw.div(365) as unknown as QfFloatExpr) : thetaRaw);
+    const rho = p.guard(desk ? (rhoRaw.mul(0.01) as unknown as QfFloatExpr) : rhoRaw);
+    const vanna = p.guard(desk ? (vannaRaw.mul(0.01) as unknown as QfFloatExpr) : vannaRaw);
+    const volga = p.guard(desk ? (volgaRaw.mul(0.0001) as unknown as QfFloatExpr) : volgaRaw);
+    const charm = p.guard(desk ? (charmRaw.div(365) as unknown as QfFloatExpr) : charmRaw);
+    const speed = p.guard(speedRaw);
 
     return Object.freeze({ price, delta, gamma, vega, theta, rho, vanna, volga, charm, speed });
   },
@@ -1262,7 +1325,8 @@ export const bsGreeks: (opts: BsOptions) => BsGreeks = takes(
  * `discQ`, `d1`, `d2`, `pdfD1`, `nd1`, and `nd2` once per row in `.assign()` before computing all 10
  * Greeks (`<prefix>price`, `<prefix>delta`, `<prefix>gamma`, `<prefix>vega`, `<prefix>theta`, `<prefix>rho`,
  * `<prefix>vanna`, `<prefix>volga`, `<prefix>charm`, `<prefix>speed`) and dropping scratch columns.
- * Cuts transcendental calls per row from ~83 down to 6–7 while matching `bsGreeks()` to `<1e-12`.
+ * Cuts transcendental calls per row from ~83 down to 6–7 while matching `bsGreeks()` to `<1e-12`,
+ * returns `NULL` when `spot <= 0`, `strike <= 0`, `vol <= 0`, or `time <= 0`, and supports `convention: "math" | "desk"`.
  */
 export const withBsGreeks: <
   S extends Schema = DynamicSchema,
@@ -1271,12 +1335,17 @@ export const withBsGreeks: <
   opts: WithBsGreeksOptions<Prefix>,
 ) => FrameFn<S, WithBsGreeksSchema<S, Prefix>> = takes(
   "qf.withBsGreeks",
-  "1 spot strike rate vol time kind dividend prefix",
+  "1 spot strike rate vol time kind dividend convention prefix",
   <
     S extends Schema = DynamicSchema,
     const Prefix extends string = "",
   >(opts: WithBsGreeksOptions<Prefix>): FrameFn<S, WithBsGreeksSchema<S, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.withBsGreeks() takes an options record.");
+    const convention = opts.convention ?? "math";
+    if (convention !== "math" && convention !== "desk") {
+      fail("E-TYPE", `qf.withBsGreeks({ convention }) must be "math" or "desk", got ${JSON.stringify(convention)}.`);
+    }
+    const desk = convention === "desk";
     const kindSpec = opts.kind ?? "call";
     const prefix = opts.prefix ?? "";
     const outPrice = ident(`${prefix}price`);
@@ -1299,6 +1368,7 @@ export const withBsGreeks: <
       return when([[isCall, callEx]], putEx) as unknown as QfFloatExpr;
     };
 
+    const sValid = "__qf_bs_ok";
     const sS = "__qf_bs_s";
     const sK = "__qf_bs_k";
     const sR = "__qf_bs_r";
@@ -1335,17 +1405,23 @@ export const withBsGreeks: <
           const q = opts.dividend !== undefined ? colOf(rec, opts.dividend, "dividend") : (lit(0, t.Float64) as unknown as QfFloatExpr);
           const sig = colOf(rec, opts.vol, "vol");
           const T = colOf(rec, opts.time, "time");
+          const ok = S.gt(0).and(K.gt(0)).and(sig.gt(0)).and(T.gt(0)).and(rate.notNull()).and(q.notNull());
+          const safeS = when([[S.gt(0), S]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+          const safeK = when([[K.gt(0), K]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+          const safeSig = when([[sig.gt(0), sig]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+          const safeT = when([[T.gt(0), T]], lit(1, t.Float64)) as unknown as QfFloatExpr;
           return {
-            [sS]: S,
-            [sK]: K,
+            [sValid]: when([[ok, lit(1, t.Float64)]], lit(0, t.Float64)),
+            [sS]: safeS,
+            [sK]: safeK,
             [sR]: rate,
             [sQ]: q,
-            [sSig]: sig,
-            [sT]: T,
-            [sSqrtT]: T.sqrt(),
-            [sDiscR]: rate.mul(T).neg().exp(),
-            [sDiscQ]: opts.dividend !== undefined ? q.mul(T).neg().exp() : lit(1, t.Float64),
-            [sLogSK]: S.div(K).ln(),
+            [sSig]: safeSig,
+            [sT]: safeT,
+            [sSqrtT]: safeT.sqrt(),
+            [sDiscR]: rate.mul(safeT).neg().exp(),
+            [sDiscQ]: opts.dividend !== undefined ? q.mul(safeT).neg().exp() : lit(1, t.Float64),
+            [sLogSK]: safeS.div(safeK).ln(),
           };
         })
         .untyped()
@@ -1383,6 +1459,8 @@ export const withBsGreeks: <
         .untyped()
         .assign((r) => {
           const rec = r as unknown as Readonly<Record<string, unknown>>;
+          const ok = r[sValid]!.cast(t.Float64).gt(0.5);
+          const guard = (ex: QfFloatExpr): QfFloatExpr => when([[ok, ex]], null) as unknown as QfFloatExpr;
           const S = r[sS]!.cast(t.Float64) as unknown as QfFloatExpr;
           const K = r[sK]!.cast(t.Float64) as unknown as QfFloatExpr;
           const rate = r[sR]!.cast(t.Float64) as unknown as QfFloatExpr;
@@ -1405,36 +1483,40 @@ export const withBsGreeks: <
           const callDelta = dq.mul(nd1) as unknown as QfFloatExpr;
           const putDelta = dq.mul(nd1.sub(1)) as unknown as QfFloatExpr;
           const gamma = dq.mul(pdf).div(S.mul(vst)) as unknown as QfFloatExpr;
-          const vega = S.mul(dq).mul(pdf).mul(st) as unknown as QfFloatExpr;
+          const vegaRaw = S.mul(dq).mul(pdf).mul(st) as unknown as QfFloatExpr;
 
           const commonTheta = S.mul(dq).mul(pdf).mul(sig).div(st.mul(2)).neg() as unknown as QfFloatExpr;
           const callTheta = commonTheta.sub(rate.mul(K).mul(dr).mul(nd2)).add(q.mul(S).mul(dq).mul(nd1)) as unknown as QfFloatExpr;
           const putTheta = commonTheta.add(rate.mul(K).mul(dr).mul(nNegD2)).sub(q.mul(S).mul(dq).mul(nNegD1)) as unknown as QfFloatExpr;
+          const thetaRaw = pick(rec, callTheta, putTheta);
 
           const callRho = K.mul(T).mul(dr).mul(nd2) as unknown as QfFloatExpr;
           const putRho = K.mul(T).mul(dr).mul(nNegD2).neg() as unknown as QfFloatExpr;
+          const rhoRaw = pick(rec, callRho, putRho);
 
-          const vanna = dq.mul(pdf).mul(d2).div(sig).neg() as unknown as QfFloatExpr;
+          const vannaRaw = dq.mul(pdf).mul(d2).div(sig).neg() as unknown as QfFloatExpr;
           const charmCommon = dq
             .mul(pdf)
             .mul(rate.sub(q).mul(T).mul(2).sub(d2.mul(vst)))
             .div(T.mul(vst).mul(2)) as unknown as QfFloatExpr;
           const callCharm = q.mul(dq).mul(nd1).sub(charmCommon) as unknown as QfFloatExpr;
           const putCharm = q.mul(dq).mul(nNegD1).neg().sub(charmCommon) as unknown as QfFloatExpr;
+          const charmRaw = pick(rec, callCharm, putCharm);
 
           return {
-            [outPrice]: pick(rec, callPx, putPx),
-            [outDelta]: pick(rec, callDelta, putDelta),
-            [outGamma]: gamma,
-            [outVega]: vega,
-            [outTheta]: pick(rec, callTheta, putTheta),
-            [outRho]: pick(rec, callRho, putRho),
-            [outVanna]: vanna,
-            [outCharm]: pick(rec, callCharm, putCharm),
+            [outPrice]: guard(pick(rec, callPx, putPx)),
+            [outDelta]: guard(pick(rec, callDelta, putDelta)),
+            [outGamma]: guard(gamma),
+            [outVega]: guard(desk ? (vegaRaw.mul(0.01) as unknown as QfFloatExpr) : vegaRaw),
+            [outTheta]: guard(desk ? (thetaRaw.div(365) as unknown as QfFloatExpr) : thetaRaw),
+            [outRho]: guard(desk ? (rhoRaw.mul(0.01) as unknown as QfFloatExpr) : rhoRaw),
+            [outVanna]: guard(desk ? (vannaRaw.mul(0.01) as unknown as QfFloatExpr) : vannaRaw),
+            [outCharm]: guard(desk ? (charmRaw.div(365) as unknown as QfFloatExpr) : charmRaw),
           };
         })
         .untyped()
         .assign((r) => {
+          const ok = r[sValid]!.cast(t.Float64).gt(0.5);
           const S = r[sS]!.cast(t.Float64) as unknown as QfFloatExpr;
           const sig = r[sSig]!.cast(t.Float64) as unknown as QfFloatExpr;
           const vst = r[sVolSqrtT]!.cast(t.Float64) as unknown as QfFloatExpr;
@@ -1442,13 +1524,18 @@ export const withBsGreeks: <
           const d2 = r[sD2]!.cast(t.Float64) as unknown as QfFloatExpr;
           const gamma = r[outGamma]!.cast(t.Float64) as unknown as QfFloatExpr;
           const vega = r[outVega]!.cast(t.Float64) as unknown as QfFloatExpr;
+          // Note: when desk=true, `outVega` is already scaled by 0.01, so multiplying by an extra 0.01 gives 0.0001 total for volga.
+          const volgaBase = vega.mul(d1).mul(d2).div(sig) as unknown as QfFloatExpr;
+          const volga = desk ? (volgaBase.mul(0.01) as unknown as QfFloatExpr) : volgaBase;
+          const speed = gamma.div(S).mul(d1.div(vst).add(1)).neg() as unknown as QfFloatExpr;
           return {
-            [outVolga]: vega.mul(d1).mul(d2).div(sig),
-            [outSpeed]: gamma.div(S).mul(d1.div(vst).add(1)).neg(),
+            [outVolga]: when([[ok, volga]], null),
+            [outSpeed]: when([[ok, speed]], null),
           };
         })
         .untyped()
         .drop(
+          sValid as never,
           sS as never,
           sK as never,
           sR as never,
@@ -2771,8 +2858,10 @@ function bondParts(opts: BondPriceOptions) {
 }
 
 /**
- * Closed-form fixed-coupon bond clean price per face `face` (default `100`), annual coupon rate `couponRate`,
- * yield `yield`, coupon frequency `frequency` (default `2`), and `maturity` in years (`N = m * T`).
+ * Closed-form fixed-coupon bond clean (= dirty) price on coupon dates per face `face` (default `100`), annual coupon rate
+ * `couponRate`, yield `yield`, coupon frequency `frequency` (default `2`), and `maturity` in years (`N = m * T`).
+ * Assumes integer remaining coupon periods `N` (zero accrued interest); for fractional-period settlement between coupon
+ * dates, discount explicit cash flows via `zSpread({ cashFlows })`.
  * Uses smooth limit `F * (1 + c * T)` when `|y| < 1e-10`; returns `NULL` if `T <= 0`, `face <= 0`, `frequency <= 0`, or `1 + y/m <= 0`.
  */
 export const bondPrice: (opts: BondPriceOptions) => QfFloatExpr = takes(
@@ -2786,6 +2875,7 @@ export const bondPrice: (opts: BondPriceOptions) => QfFloatExpr = takes(
 /**
  * Closed-form fixed-coupon bond price and analytical sensitivities (`price`, `macaulayDuration`,
  * `modifiedDuration`, `dv01`, `convexity`) consistent with `bondPrice()` and `qf.diff()`.
+ * Assumes on-coupon-date settlement (`N = frequency * maturity` periods, zero accrued interest).
  */
 export const bondMetrics: (opts: BondPriceOptions) => BondMetrics = takes(
   "qf.bondMetrics",
@@ -3134,7 +3224,8 @@ export const bondYtm: <
 
 /**
  * Implied forward interest rate between tenors `nearTime < farTime` from zero rates `nearRate` and `farRate`.
- * Supports `"continuous"` (default) and `"annual"` compounding; returns `NULL` when `farTime <= nearTime`.
+ * Supports `"continuous"` (default, alias `"linear"`) and `"annual"` (alias `"compound"`) compounding;
+ * returns `NULL` when `farTime <= nearTime`, `nearTime < 0`, or (under `"annual"`/`"compound"`) `1 + rate <= 0`.
  */
 export const forwardRate: (opts: ForwardRateOptions) => QfFloatExpr = takes(
   "qf.forwardRate",
@@ -3146,42 +3237,66 @@ export const forwardRate: (opts: ForwardRateOptions) => QfFloatExpr = takes(
     const t1 = asFloatExpr(opts.nearTime, "nearTime");
     const t2 = asFloatExpr(opts.farTime, "farTime");
     const compounding = opts.compounding ?? "continuous";
-    if (compounding !== "continuous" && compounding !== "annual") {
-      fail("E-TYPE", `qf.forwardRate({ compounding }) must be "continuous" or "annual", got ${JSON.stringify(compounding)}.`);
+    if (
+      compounding !== "continuous" &&
+      compounding !== "linear" &&
+      compounding !== "annual" &&
+      compounding !== "compound"
+    ) {
+      fail(
+        "E-TYPE",
+        `qf.forwardRate({ compounding }) must be "continuous", "linear", "annual", or "compound", got ${JSON.stringify(compounding)}.`,
+      );
     }
     const dt = t2.sub(t1) as unknown as QfFloatExpr;
-    if (compounding === "continuous") {
-      const valid = dt.gt(0).and(t1.ge(0));
-      return when([[valid, r2.mul(t2).sub(r1.mul(t1)).div(dt)]], null) as unknown as QfFloatExpr;
+    const safeDt = when([[dt.gt(0), dt]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+    if (compounding === "continuous" || compounding === "linear") {
+      const valid = dt.gt(0).and(t1.ge(0)).and(r1.notNull()).and(r2.notNull());
+      return when([[valid, r2.mul(t2).sub(r1.mul(t1)).div(safeDt)]], null) as unknown as QfFloatExpr;
     }
     const base1 = r1.add(1) as unknown as QfFloatExpr;
     const base2 = r2.add(1) as unknown as QfFloatExpr;
     const valid = dt.gt(0).and(t1.ge(0)).and(base1.gt(0)).and(base2.gt(0));
-    const ratio = base2.pow(t2).div(base1.pow(t1)) as unknown as QfFloatExpr;
-    const annualFwd = ratio.pow(lit(1, t.Float64).div(dt)).sub(1) as unknown as QfFloatExpr;
+    const safeBase1 = when([[base1.gt(0), base1]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+    const safeBase2 = when([[base2.gt(0), base2]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+    const ratio = safeBase2.pow(t2).div(safeBase1.pow(t1)) as unknown as QfFloatExpr;
+    const annualFwd = ratio.pow(lit(1, t.Float64).div(safeDt)).sub(1) as unknown as QfFloatExpr;
     return when([[valid, annualFwd]], null) as unknown as QfFloatExpr;
   },
 );
 
 /**
- * Yield curve slope (`long - short`) and butterfly (`(shortWeight + longWeight) * belly - (shortWeight * short + longWeight * long)`).
- * With default weights `1, 1`, `butterfly = 2 * belly - (short + long)`.
+ * Yield curve slope (`long - short`) and butterfly spread (canonical rates-desk name; `curveButterfly` is an alias):
+ * - `convention: "belly"` (default, rates-desk 2s5s10s convention): `(shortWeight + longWeight) * belly - (shortWeight * short + longWeight * long)` (`2 * belly - (short + long)` for default weights `1, 1`).
+ * - `convention: "wings"` (futures-curve convention): `(shortWeight * short + longWeight * long) - (shortWeight + longWeight) * belly` (`short - 2 * belly + long` for default weights `1, 1`).
  */
-export const curveButterfly: (opts: CurveButterflyOptions) => CurveButterflyResult = takes(
-  "qf.curveButterfly",
-  "1 short belly long shortWeight longWeight",
+export const yieldButterfly: (opts: CurveButterflyOptions) => CurveButterflyResult = takes(
+  "qf.yieldButterfly",
+  "1 short belly long shortWeight longWeight convention",
   (opts: CurveButterflyOptions): CurveButterflyResult => {
-    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.curveButterfly() takes an options record.");
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.yieldButterfly() takes an options record.");
+    const convention = opts.convention ?? "belly";
+    if (convention !== "belly" && convention !== "wings") {
+      fail("E-TYPE", `qf.yieldButterfly({ convention }) must be "belly" or "wings", got ${JSON.stringify(convention)}.`);
+    }
     const shortY = asFloatExpr(opts.short, "short");
     const bellyY = asFloatExpr(opts.belly, "belly");
     const longY = asFloatExpr(opts.long, "long");
     const wShort = opts.shortWeight !== undefined ? asFloatExpr(opts.shortWeight, "shortWeight") : (lit(1, t.Float64) as unknown as QfFloatExpr);
     const wLong = opts.longWeight !== undefined ? asFloatExpr(opts.longWeight, "longWeight") : (lit(1, t.Float64) as unknown as QfFloatExpr);
     const slope = longY.sub(shortY) as unknown as QfFloatExpr;
-    const butterfly = wShort.add(wLong).mul(bellyY).sub(wShort.mul(shortY).add(wLong.mul(longY))) as unknown as QfFloatExpr;
+    const bellyLeg = wShort.add(wLong).mul(bellyY) as unknown as QfFloatExpr;
+    const wingsLeg = wShort.mul(shortY).add(wLong.mul(longY)) as unknown as QfFloatExpr;
+    const butterfly = (convention === "belly" ? bellyLeg.sub(wingsLeg) : wingsLeg.sub(bellyLeg)) as unknown as QfFloatExpr;
     return Object.freeze({ slope, butterfly });
   },
 );
+
+/**
+ * Alias for `yieldButterfly()` retained for backward compatibility: computes yield-curve `{ slope, butterfly }`
+ * defaulting to rates-desk `convention: "belly"` (`2 * belly - (short + long)`), or `convention: "wings"` (`short - 2 * belly + long`).
+ */
+export const curveButterfly: (opts: CurveButterflyOptions) => CurveButterflyResult = yieldButterfly;
 
 /**
  * Single-horizon fixed-income carry & rolldown return decomposition assuming an unchanged yield curve over `dt`:
@@ -3210,7 +3325,8 @@ export const carryRolldown: (opts: CarryRolldownOptions) => CarryRolldownResult 
 
 /**
  * Credit triangle approximation from spread `s`, recovery rate `R` (default `0.4`), and horizon `T` (default `1`):
- * `lgd = 1 - R`, `hazardRate = s / (1 - R)`, `survivalProb = exp(-hazardRate * T)`, `defaultProb = 1 - survivalProb`.
+ * `lgd = 1 - R`, `hazardRate = s / (1 - R)`, `survivalProb = exp(-hazardRate * T)`,
+ * `riskNeutralPd = 1 - survivalProb` (with backward-compatible alias `defaultProb` pointing to the same risk-neutral PD).
  * Returns `NULL` when `recovery < 0 || recovery >= 1 || spread < 0 || horizon < 0`.
  */
 export const creditTriangle: (opts: CreditTriangleOptions) => CreditTriangleResult = takes(
@@ -3224,14 +3340,15 @@ export const creditTriangle: (opts: CreditTriangleOptions) => CreditTriangleResu
 
     const valid = R.ge(0).and(R.lt(1)).and(s.ge(0)).and(T.ge(0));
     const lgdInner = lit(1, t.Float64).sub(R) as unknown as QfFloatExpr;
-    const lambdaInner = s.div(lgdInner) as unknown as QfFloatExpr;
+    const safeLgd = when([[lgdInner.gt(0), lgdInner]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+    const lambdaInner = s.div(safeLgd) as unknown as QfFloatExpr;
     const survInner = lambdaInner.mul(T).neg().exp() as unknown as QfFloatExpr;
 
     const lgd = when([[valid, lgdInner]], null) as unknown as QfFloatExpr;
     const hazardRate = when([[valid, lambdaInner]], null) as unknown as QfFloatExpr;
     const survivalProb = when([[valid, survInner]], null) as unknown as QfFloatExpr;
-    const defaultProb = when([[valid, lit(1, t.Float64).sub(survInner)]], null) as unknown as QfFloatExpr;
-    return Object.freeze({ lgd, hazardRate, survivalProb, defaultProb });
+    const riskNeutralPd = when([[valid, lit(1, t.Float64).sub(survInner)]], null) as unknown as QfFloatExpr;
+    return Object.freeze({ lgd, hazardRate, survivalProb, riskNeutralPd, defaultProb: riskNeutralPd });
   },
 );
 
@@ -3536,20 +3653,27 @@ export const zSpread: <
 
         // Periodic compounding via exact substitution u = z / m, b0_i = 1 + r_i / m, nPer_i = -m * t_i:
         // PV(u) = sum_i cf_i * (b0_i + u)^(nPer_i), PV'(u) = sum_i pv_i * nPer_i / (b0_i + u), z = u * m.
-        const loU = lit(minSpread / freq, t.Float64) as unknown as QfFloatExpr;
-        const hiU = lit(maxSpread / freq, t.Float64) as unknown as QfFloatExpr;
+        const loUNum = minSpread / freq;
+        const hiUNum = maxSpread / freq;
+        const loU = lit(loUNum, t.Float64) as unknown as QfFloatExpr;
+        const hiU = lit(hiUNum, t.Float64) as unknown as QfFloatExpr;
         const minDerivU = minDeriv * freq;
-        const initUExpr =
-          initConst !== undefined
-            ? (lit(initConst / freq, t.Float64) as unknown as QfFloatExpr)
-            : (initZExpr.div(freq) as unknown as QfFloatExpr);
         const cfLit = allConst ? (lit(cfSpecs as number[], t.Array(t.Float64)) as unknown as QfFloatArrExpr) : undefined;
-        const b0Lit = allConst
-          ? (lit((rateSpecs as number[]).map((ri) => 1 + ri / freq), t.Array(t.Float64)) as unknown as QfFloatArrExpr)
-          : undefined;
+        const b0Vals = allConst ? (rateSpecs as number[]).map((ri) => 1 + ri / freq) : undefined;
+        const b0Lit = b0Vals ? (lit(b0Vals, t.Array(t.Float64)) as unknown as QfFloatArrExpr) : undefined;
         const nPerLit = allConst
           ? (lit((timeSpecs as number[]).map((ti) => -freq * ti), t.Array(t.Float64)) as unknown as QfFloatArrExpr)
           : undefined;
+        // For constant schedules, clamp u >= max(loU, 1e-9 - min(b0)) once so every (b0_i + u) > 0 with zero per-element CASE overhead.
+        const constMinB0 = b0Vals ? Math.min(...b0Vals) : undefined;
+        const effLoUNum = constMinB0 !== undefined ? Math.max(loUNum, 1e-9 - constMinB0) : loUNum;
+        const effHiUNum = Math.max(hiUNum, effLoUNum);
+        const effLoU = lit(effLoUNum, t.Float64) as unknown as QfFloatExpr;
+        const effHiU = lit(effHiUNum, t.Float64) as unknown as QfFloatExpr;
+        const initUExpr =
+          initConst !== undefined
+            ? (lit(Math.min(effHiUNum, Math.max(effLoUNum, initConst / freq)), t.Float64) as unknown as QfFloatExpr)
+            : clampExpr(initZExpr.div(freq) as unknown as QfFloatExpr, effLoUNum, effHiUNum);
         const getIdx = (rec: Readonly<Record<string, unknown>>): QfIntArrExpr => (allConst ? idxLit : asIntArr(rec[sIdx]!));
         const getCf = (rec: Readonly<Record<string, unknown>>): QfFloatArrExpr => (cfLit ?? asFloatArr(rec[sCf]!));
         const getB0 = (rec: Readonly<Record<string, unknown>>): QfFloatArrExpr => (b0Lit ?? asFloatArr(rec[sR]!));
@@ -3588,6 +3712,7 @@ export const zSpread: <
             .untyped();
         }
 
+        const sBad = "__qf_zs_bad";
         for (let iter = 0; iter < iterations; iter++) {
           cur = cur
             .assign((r) => {
@@ -3598,7 +3723,11 @@ export const zSpread: <
               const nPer = getNPer(rec);
               const u = fCol(rec, sZ);
               return {
-                [sPv]: idxExpr.arr.map((i) => cfs.arr.at(i).mul(b0.arr.at(i).add(u).pow(nPer.arr.at(i)))),
+                [sPv]: idxExpr.arr.map((i) => {
+                  const base = b0.arr.at(i).add(u);
+                  const safeBase = allConst ? base : when([[base.gt(1e-12), base]], lit(1, t.Float64));
+                  return cfs.arr.at(i).mul(safeBase.pow(nPer.arr.at(i)));
+                }),
               };
             })
             .untyped()
@@ -3613,7 +3742,11 @@ export const zSpread: <
               return {
                 [sFx]: pv.arr.sum().sub(mkt),
                 [sDfx]: idxExpr.arr
-                  .map((i) => pv.arr.at(i).mul(nPer.arr.at(i)).div(b0.arr.at(i).add(u)))
+                  .map((i) => {
+                    const base = b0.arr.at(i).add(u);
+                    const safeBase = allConst ? base : when([[base.gt(1e-12), base]], lit(1, t.Float64));
+                    return pv.arr.at(i).mul(nPer.arr.at(i)).div(safeBase);
+                  })
                   .arr.sum(),
               };
             })
@@ -3629,8 +3762,8 @@ export const zSpread: <
                   [[fx.abs().le(tolerance).or(dfx.abs().le(minDerivU)), u]],
                   when(
                     [
-                      [cand.lt(loU), loU],
-                      [cand.gt(hiU), hiU],
+                      [cand.lt(effLoU), effLoU],
+                      [cand.gt(effHiU), effHiU],
                     ],
                     cand,
                   ),
@@ -3651,27 +3784,34 @@ export const zSpread: <
             const mkt = getMkt(rec);
             return {
               [sFx]: idxExpr.arr
-                .map((i) => cfs.arr.at(i).mul(b0.arr.at(i).add(u).pow(nPer.arr.at(i))))
+                .map((i) => {
+                  const base = b0.arr.at(i).add(u);
+                  const safeBase = allConst ? base : when([[base.gt(1e-12), base]], lit(1, t.Float64));
+                  return cfs.arr.at(i).mul(safeBase.pow(nPer.arr.at(i)));
+                })
                 .arr.sum()
                 .sub(mkt),
+              ...(!allConst ? { [sBad]: b0.arr.filter((b) => b.add(u).le(0)).arr.len() } : {}),
             };
           })
           .untyped()
           .assign((r) => {
             const rec = r as unknown as Readonly<Record<string, unknown>>;
-            const z = fCol(rec, sZ).mul(freq);
+            const u = fCol(rec, sZ);
+            const z = u.mul(freq);
             const residual = fCol(rec, sFx);
-            const conv = residual.abs().le(tolerance).fillNull(false);
+            const ok = allConst ? u.le(hiU).and(u.ge(loU)) : (r[sBad] as unknown as Expr<TInt, false>).eq(0);
+            const conv = ok.and(residual.abs().le(tolerance)).fillNull(false);
             return {
-              [outName]: nullOnNonConverged ? when([[conv, z]], null) : z,
-              [residualName]: residual,
+              [outName]: nullOnNonConverged ? when([[conv, z]], null) : when([[ok, z]], null),
+              [residualName]: when([[ok, residual]], null),
               [convergedName]: conv,
             };
           })
           .untyped();
 
         const drops = [sZ, sPv, sFx, sDfx];
-        if (!allConst) drops.push(sIdx, sCf, sR, sNPer);
+        if (!allConst) drops.push(sIdx, sCf, sR, sNPer, sBad);
         if (priceColName === undefined) drops.push(sMkt);
         return cur.drop(...(drops as never[])).typed<ZSpreadSchema<S, As>>();
       }) as FrameFn<S, ZSpreadSchema<S, As>>;
@@ -3700,6 +3840,8 @@ export const zSpread: <
 /**
  * Structural Merton (1974) credit model treating equity as a European call on firm assets `V` with strike `debt` `D`:
  * returns `{ equityValue, debtValue, d1, d2, distanceToDefault, riskNeutralPd, physicalPd, impliedSpread }`.
+ * Computes `debtValue = D * exp(-r * T) * N(d2) + V * N(-d1)` directly to avoid catastrophic cancellation
+ * on low-leverage firms (`debtValue > 0` and `impliedSpread >= 0`).
  * Returns `NULL` when `assetValue <= 0 || debt <= 0 || assetVol <= 0 || time <= 0`.
  */
 export const mertonCredit: (opts: MertonCreditOptions) => MertonCreditResult = takes(
@@ -3714,22 +3856,32 @@ export const mertonCredit: (opts: MertonCreditOptions) => MertonCreditResult = t
     const T = asFloatExpr(opts.time, "time");
     const mu = opts.drift !== undefined ? asFloatExpr(opts.drift, "drift") : r;
 
-    const valid = V.gt(0).and(D.gt(0)).and(sigma.gt(0)).and(T.gt(0));
-    const sqrtT = T.sqrt() as unknown as QfFloatExpr;
-    const volSqrtT = sigma.mul(sqrtT) as unknown as QfFloatExpr;
-    const logVD = V.div(D).ln() as unknown as QfFloatExpr;
-    const halfVar = sigma.mul(sigma).mul(0.5) as unknown as QfFloatExpr;
+    const valid = V.gt(0).and(D.gt(0)).and(sigma.gt(0)).and(T.gt(0)).and(r.notNull()).and(mu.notNull());
+    const safeV = when([[V.gt(0), V]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+    const safeD = when([[D.gt(0), D]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+    const safeSig = when([[sigma.gt(0), sigma]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+    const safeT = when([[T.gt(0), T]], lit(1, t.Float64)) as unknown as QfFloatExpr;
 
-    const d1Inner = logVD.add(r.add(halfVar).mul(T)).div(volSqrtT) as unknown as QfFloatExpr;
+    const sqrtT = safeT.sqrt() as unknown as QfFloatExpr;
+    const volSqrtT = safeSig.mul(sqrtT) as unknown as QfFloatExpr;
+    const logVD = safeV.div(safeD).ln() as unknown as QfFloatExpr;
+    const halfVar = safeSig.mul(safeSig).mul(0.5) as unknown as QfFloatExpr;
+
+    const d1Inner = logVD.add(r.add(halfVar).mul(safeT)).div(volSqrtT) as unknown as QfFloatExpr;
     const d2Inner = d1Inner.sub(volSqrtT) as unknown as QfFloatExpr;
-    const ddInner = logVD.add(mu.sub(halfVar).mul(T)).div(volSqrtT) as unknown as QfFloatExpr;
+    const ddInner = logVD.add(mu.sub(halfVar).mul(safeT)).div(volSqrtT) as unknown as QfFloatExpr;
 
-    const discD = D.mul(r.mul(T).neg().exp()) as unknown as QfFloatExpr;
-    const equityInner = V.mul(normCdf(d1Inner)).sub(discD.mul(normCdf(d2Inner))) as unknown as QfFloatExpr;
-    const debtInner = V.sub(equityInner) as unknown as QfFloatExpr;
+    const discD = safeD.mul(r.mul(safeT).neg().exp()) as unknown as QfFloatExpr;
+    const nd1 = normCdf(d1Inner);
+    const nd2 = normCdf(d2Inner);
+    const nNegD1 = normCdf(d1Inner.neg() as unknown as QfFloatExpr);
+    const equityInner = safeV.mul(nd1).sub(discD.mul(nd2)) as unknown as QfFloatExpr;
+    // Direct put-call parity form avoids V - equityValue cancellation when V >> D:
+    const debtInner = discD.mul(nd2).add(safeV.mul(nNegD1)) as unknown as QfFloatExpr;
     const rnPdInner = normCdf(d2Inner.neg() as unknown as QfFloatExpr);
     const physPdInner = normCdf(ddInner.neg() as unknown as QfFloatExpr);
-    const spreadInner = debtInner.div(D).ln().neg().div(T).sub(r) as unknown as QfFloatExpr;
+    const safeDebt = when([[debtInner.gt(0), debtInner]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+    const spreadInner = safeDebt.div(safeD).ln().neg().div(safeT).sub(r) as unknown as QfFloatExpr;
 
     return Object.freeze({
       equityValue: when([[valid, equityInner]], null) as unknown as QfFloatExpr,
@@ -3750,9 +3902,11 @@ export const mertonCredit: (opts: MertonCreditOptions) => MertonCreditResult = t
 
 /**
  * Causal rolling inverse-volatility / risk-budget portfolio weights across assets partitioned by date:
- * computes trailing `realizedVol` per asset, raw weight `budget / vol`, single-scan same-timestamp
- * cross-sectional normalization `raw / sum(raw).over({ by: [timeCol] })`, and optional target-volatility
- * leverage scaling (`port_vol`, `leverage`, `scaled_weight`). Certified causal by `checkCausal()`.
+ * computes trailing volatility per asset from either `price` (via `realizedVol`) or pre-computed periodic `returns`,
+ * raw weight `budget / vol`, single-scan same-timestamp cross-sectional normalization `raw / sum(raw).over({ by: [timeCol] })`,
+ * optional target-volatility leverage scaling (`port_vol`, `leverage`, `scaled_weight`), and optional `lagWeights`
+ * causal shift (e.g. `lagWeights: 1` for end-of-bar execution weights applied to next-bar returns).
+ * Certified causal by `checkCausal()`.
  */
 export const volTargetWeights: <
   S extends Schema = DynamicSchema,
@@ -3763,7 +3917,7 @@ export const volTargetWeights: <
   opts: VolTargetWeightsOptions<S, K, Prefix, TargetVol>,
 ) => FrameFn<S, VolTargetWeightsSchema<S, Prefix, TargetVol>> = takes(
   "qf.volTargetWeights",
-  "1 price by on orderBy window rows minPeriods annualize ddof method zeroMean budget targetVol maxLeverage prefix",
+  "1 price returns by on orderBy window rows minPeriods annualize ddof method zeroMean budget targetVol maxLeverage lagWeights prefix",
   <
     S extends Schema = DynamicSchema,
     const K extends NumericKey<S> = NumericKey<S>,
@@ -3773,11 +3927,28 @@ export const volTargetWeights: <
     opts: VolTargetWeightsOptions<S, K, Prefix, TargetVol>,
   ): FrameFn<S, VolTargetWeightsSchema<S, Prefix, TargetVol>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.volTargetWeights() takes an options record.");
-    const priceCol = ident(opts.price);
+    const hasPrice = opts.price !== undefined;
+    const hasReturns = opts.returns !== undefined;
+    if (hasPrice === hasReturns) {
+      fail("E-TYPE", "qf.volTargetWeights() requires exactly one of `price` or `returns`.");
+    }
+    const priceCol = hasPrice ? ident(opts.price!) : undefined;
+    const returnsCol = hasReturns ? ident(opts.returns!) : undefined;
+    if (hasReturns && opts.method !== undefined) {
+      fail("E-TYPE", "qf.volTargetWeights({ method }) only applies with `price`, not `returns`.");
+    }
     const byList = Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
     if (byList.length === 0) fail("E-TYPE", "qf.volTargetWeights({ by }) requires at least one asset partition column.");
     const timeCol = orderTimeCol(opts.orderBy, opts.on as string | undefined, "qf.volTargetWeights()");
     const budgetCol = opts.budget !== undefined ? ident(opts.budget) : undefined;
+    const annualize = opts.annualize ?? 252;
+    if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+      fail("E-TYPE", `qf.volTargetWeights({ annualize }) must be a positive finite number, got ${String(annualize)}.`);
+    }
+    const zeroMean = opts.zeroMean ?? false;
+    if (typeof zeroMean !== "boolean") {
+      fail("E-TYPE", `qf.volTargetWeights({ zeroMean }) must be a boolean, got ${typeof zeroMean}.`);
+    }
     const targetVol = opts.targetVol;
     if (targetVol !== undefined && (typeof targetVol !== "number" || !Number.isFinite(targetVol) || targetVol <= 0)) {
       fail("E-TYPE", `qf.volTargetWeights({ targetVol }) must be a positive finite number, got ${String(targetVol)}.`);
@@ -3785,6 +3956,10 @@ export const volTargetWeights: <
     const maxLeverage = opts.maxLeverage;
     if (maxLeverage !== undefined && (typeof maxLeverage !== "number" || !Number.isFinite(maxLeverage) || maxLeverage <= 0)) {
       fail("E-TYPE", `qf.volTargetWeights({ maxLeverage }) must be a positive finite number, got ${String(maxLeverage)}.`);
+    }
+    const lagWeights = opts.lagWeights ?? 0;
+    if (!Number.isSafeInteger(lagWeights) || lagWeights < 0) {
+      fail("E-TYPE", `qf.volTargetWeights({ lagWeights }) must be a non-negative integer, got ${String(lagWeights)}.`);
     }
 
     const prefix = opts.prefix ?? "";
@@ -3798,9 +3973,17 @@ export const volTargetWeights: <
     const sSumRaw = "__qf_vt_sum_raw";
     const sBudgetSq = "__qf_vt_bsq";
     const sSumBudgetSq = "__qf_vt_sum_bsq";
+    const sRetClean = "__qf_vt_ret";
+    const sRetSq = "__qf_vt_retsq";
+    const sMeanSq = "__qf_vt_msq";
+    const orderSpec = opts.orderBy ?? (opts.on !== undefined ? [asc(ident(opts.on as string))] : [asc(timeCol)]);
 
     return ((frame: Frame<S>) => {
-      requireCol(frame, priceCol, { numeric: true, caller: "qf.volTargetWeights", label: "price" });
+      if (priceCol !== undefined) {
+        requireCol(frame, priceCol, { numeric: true, caller: "qf.volTargetWeights", label: "price" });
+      } else {
+        requireCol(frame, returnsCol!, { numeric: true, caller: "qf.volTargetWeights", label: "returns" });
+      }
       for (const c of byList) requireCol(frame, c, { caller: "qf.volTargetWeights", label: "by" });
       requireCol(frame, timeCol, { caller: "qf.volTargetWeights", label: opts.on !== undefined ? "on" : "orderBy" });
       if (budgetCol !== undefined) requireCol(frame, budgetCol, { numeric: true, caller: "qf.volTargetWeights", label: "budget" });
@@ -3811,23 +3994,76 @@ export const volTargetWeights: <
         u = u.withRoles({ eventTime: timeCol }).untyped();
       }
 
-      const withVol = u
-        .pipe(
-          realizedVol({
-            price: priceCol as never,
-            by: byList as never,
-            ...(opts.on !== undefined ? { on: opts.on as never } : {}),
-            ...(opts.orderBy !== undefined ? { orderBy: opts.orderBy } : {}),
-            ...(opts.window !== undefined ? { window: opts.window } : { rows: opts.rows ?? 20 }),
-            ...(opts.minPeriods !== undefined ? { minPeriods: opts.minPeriods } : {}),
-            ...(opts.annualize !== undefined ? { annualize: opts.annualize } : {}),
-            ...(opts.ddof !== undefined ? { ddof: opts.ddof } : {}),
-            ...(opts.method !== undefined ? { method: opts.method } : {}),
-            ...(opts.zeroMean !== undefined ? { zeroMean: opts.zeroMean } : {}),
-            as: volCol as never,
-          }),
-        )
-        .untyped();
+      let withVol: Frame<DynamicSchema>;
+      if (priceCol !== undefined) {
+        withVol = u
+          .pipe(
+            realizedVol({
+              price: priceCol as never,
+              by: byList as never,
+              ...(opts.on !== undefined ? { on: opts.on as never } : {}),
+              ...(opts.orderBy !== undefined ? { orderBy: opts.orderBy } : {}),
+              ...(opts.window !== undefined ? { window: opts.window } : { rows: opts.rows ?? 20 }),
+              ...(opts.minPeriods !== undefined ? { minPeriods: opts.minPeriods } : {}),
+              ...(opts.annualize !== undefined ? { annualize: opts.annualize } : {}),
+              ...(opts.ddof !== undefined ? { ddof: opts.ddof } : {}),
+              ...(opts.method !== undefined ? { method: opts.method } : {}),
+              ...(opts.zeroMean !== undefined ? { zeroMean: opts.zeroMean } : {}),
+              as: volCol as never,
+            }),
+          )
+          .untyped();
+      } else {
+        const scale = Math.sqrt(annualize);
+        const rows = opts.window === undefined ? (opts.rows ?? 20) : undefined;
+        const minPeriods = opts.minPeriods ?? (rows !== undefined && rows < 2 ? 1 : 2);
+        const rollOpts =
+          opts.window !== undefined
+            ? {
+                window: opts.window,
+                ...(opts.on ? { on: ident(opts.on as string) } : { on: timeCol }),
+                by: byList,
+                minPeriods,
+              }
+            : {
+                rows: rows!,
+                by: byList,
+                orderBy: orderSpec,
+                minPeriods,
+              };
+        const withRet = u
+          .assign((r) => ({
+            [sRetClean]: r[returnsCol!]!.cast(t.Float64).nanToNull(),
+          }))
+          .untyped();
+        withVol = zeroMean
+          ? withRet
+              .assign((r) => {
+                const ret = r[sRetClean]!.cast(t.Float64);
+                return { [sRetSq]: ret.mul(ret) };
+              })
+              .untyped()
+              .assign((r) => ({
+                [sMeanSq]: r[sRetSq]!.cast(t.Float64).mean().roll(rollOpts as never),
+              }))
+              .untyped()
+              .assign((r) => {
+                const m = r[sMeanSq]!.cast(t.Float64);
+                return {
+                  [volCol]: when([[m.notNull().and(m.ge(0)), m.sqrt().mul(scale)]], null),
+                };
+              })
+              .untyped()
+              .drop(sRetClean as never, sRetSq as never, sMeanSq as never)
+              .untyped()
+          : withRet
+              .assign((r) => ({
+                [volCol]: r[sRetClean]!.cast(t.Float64).std({ ddof: opts.ddof ?? 1 }).roll(rollOpts as never).mul(scale),
+              }))
+              .untyped()
+              .drop(sRetClean as never)
+              .untyped();
+      }
 
       const withRaw = withVol
         .assign((r) => {
@@ -3849,8 +4085,10 @@ export const volTargetWeights: <
         }))
         .untyped();
 
+      const shiftScope = { by: byList, orderBy: orderSpec };
+
       if (targetVol === undefined) {
-        return withSums
+        let out = withSums
           .assign((r) => {
             const raw = r[rawCol]!.cast(t.Float64);
             const sumRaw = r[sSumRaw]!.cast(t.Float64);
@@ -3860,10 +4098,18 @@ export const volTargetWeights: <
           })
           .untyped()
           .drop(sSumRaw as never)
-          .typed<VolTargetWeightsSchema<S, Prefix, TargetVol>>();
+          .untyped();
+        if (lagWeights > 0) {
+          out = out
+            .assign((r) => ({
+              [weightCol]: r[weightCol]!.cast(t.Float64).shift(lagWeights, shiftScope as never),
+            }))
+            .untyped();
+        }
+        return out.typed<VolTargetWeightsSchema<S, Prefix, TargetVol>>();
       }
 
-      return withSums
+      let out = withSums
         .assign((r) => {
           const raw = r[rawCol]!.cast(t.Float64);
           const sumRaw = r[sSumRaw]!.cast(t.Float64);
@@ -3898,7 +4144,18 @@ export const volTargetWeights: <
         })
         .untyped()
         .drop(sSumRaw as never, sBudgetSq as never, sSumBudgetSq as never)
-        .typed<VolTargetWeightsSchema<S, Prefix, TargetVol>>();
+        .untyped();
+
+      if (lagWeights > 0) {
+        out = out
+          .assign((r) => ({
+            [weightCol]: r[weightCol]!.cast(t.Float64).shift(lagWeights, shiftScope as never),
+            [levCol]: r[levCol]!.cast(t.Float64).shift(lagWeights, shiftScope as never),
+            [scaledCol]: r[scaledCol]!.cast(t.Float64).shift(lagWeights, shiftScope as never),
+          }))
+          .untyped();
+      }
+      return out.typed<VolTargetWeightsSchema<S, Prefix, TargetVol>>();
     }) as FrameFn<S, VolTargetWeightsSchema<S, Prefix, TargetVol>>;
   },
 );
@@ -4145,6 +4402,7 @@ export const qf: QfNamespace = Object.freeze({
   bondMetrics,
   bondYtm,
   forwardRate,
+  yieldButterfly,
   curveButterfly,
   carryRolldown,
   creditTriangle,

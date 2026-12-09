@@ -1170,5 +1170,187 @@ test("§5.6 [fixture]: macro preserves static output schemas, accepts all concre
   expectUnknownOpt(() => fxCarry({ domesticRate: 0.05, foreignRate: 0.03, domestic_rate: 0.05 } as never), "domestic_rate", "domesticRate");
 });
 
+test("§4.1, §4.2, §4.3, §4.4, L1, L11, S1, S17 [fixture]: Decision 0130 (#394) vintageAsOf monotone frontier & strictBefore, BIS quarterly debtServiceRatio, unclamped expectedSteps, pair_base_quote fxCarry, regimeAttribution cagr/minObs/prefix, and forwardInflation aliases", () => {
+  // 1. vintageAsOf: out-of-order historical revision MUST NOT overwrite newer published period
+  db.exec(`CREATE TABLE ${DB}.vint_ooo_394 (
+    series_id String,
+    period_date Date,
+    published_at Date,
+    gdp_yoy Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.vint_ooo_394 VALUES
+    ('US_GDP', '2024-12-31', '2025-02-01', 3.1),
+    ('US_GDP', '2024-03-31', '2025-02-15', 1.4),
+    ('US_GDP', '2024-12-31', '2025-02-20', 3.3)`);
+  db.exec(`CREATE TABLE ${DB}.trades_ooo_394 (
+    series_id String,
+    date Date
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.trades_ooo_394 VALUES
+    ('US_GDP', '2025-02-01'),
+    ('US_GDP', '2025-02-18'),
+    ('US_GDP', '2025-03-01')`);
+
+  const vintOoo = tableRef(DB, "vint_ooo_394", {
+    series_id: t.String,
+    period_date: t.Date,
+    published_at: t.Date,
+    gdp_yoy: t.Float64,
+  }).withRoles(vintageRoles({ publishedAt: "published_at", entityKeys: ["series_id"] }));
+  const trOoo = tableRef(DB, "trades_ooo_394", {
+    series_id: t.String,
+    date: t.Date,
+  }).withRoles({ eventTime: "date", entityKeys: ["series_id"], uniqueOrder: true });
+
+  // Default latestPeriod: true -> Feb 18 trade still sees 2024-Q4 (3.1), NOT retroactively revised 2024-Q1 (1.4); Mar 1 sees 2024-Q4 revision (3.3)!
+  const frontierPlan = vintageAsOf(trOoo, vintOoo, {
+    asOf: "date",
+    publishedAt: "published_at",
+    periodDate: "period_date",
+    by: "series_id",
+  }).sortBy("date");
+  assert.equal(frontierPlan.checkCausal().ok, true, "vintageAsOf monotone frontier must be 100% causal");
+  assert.equal(planHash(loadPlan(canonicalize(frontierPlan.toIR()), { mode: "safe" })), planHash(frontierPlan.toIR()));
+  const frontierRows = db.run(frontierPlan);
+  assert.equal(frontierRows.length, 3);
+  closeTo(frontierRows[0]!["gdp_yoy"], 3.1, 1e-12, "Feb 1 exact-match trade sees 2024-Q4 initial");
+  assert.equal(frontierRows[1]!["period_date"], "2024-12-31", "Feb 18 trade MUST still see 2024-Q4, not 2024-Q1 revision");
+  closeTo(frontierRows[1]!["gdp_yoy"], 3.1, 1e-12, "Feb 18 trade sees 2024-Q4 initial (3.1)");
+  assert.equal(frontierRows[2]!["period_date"], "2024-12-31", "Mar 1 trade sees 2024-Q4");
+  closeTo(frontierRows[2]!["gdp_yoy"], 3.3, 1e-12, "Mar 1 trade picks up Feb 20 revision to current 2024-Q4 frontier (3.3)");
+
+  // Opt-out latestPeriod: false -> Feb 18 sees raw publication-order row (2024-Q1 = 1.4)
+  const rawPubRows = db.run(
+    vintageAsOf(trOoo, vintOoo, {
+      asOf: "date",
+      publishedAt: "published_at",
+      periodDate: "period_date",
+      latestPeriod: false,
+      by: "series_id",
+    }).sortBy("date"),
+  );
+  assert.equal(rawPubRows[1]!["period_date"], "2024-03-31");
+  closeTo(rawPubRows[1]!["gdp_yoy"], 1.4, 1e-12, "latestPeriod: false falls back to raw publishedAt ASOF");
+
+  // strictBefore: true -> Feb 1 trade does NOT see same-day Feb 1 release (prevents intraday release lookahead on Date panels)
+  const strictPlan = vintageAsOf(trOoo, vintOoo, {
+    asOf: "date",
+    publishedAt: "published_at",
+    periodDate: "period_date",
+    strictBefore: true,
+    by: "series_id",
+  }).sortBy("date");
+  assert.equal(strictPlan.checkCausal().ok, true);
+  const strictRows = db.run(strictPlan);
+  assert.equal(strictRows[0]!["gdp_yoy"], null, "strictBefore: true excludes same-day Feb 1 release");
+  closeTo(strictRows[1]!["gdp_yoy"], 3.1, 1e-12, "strictBefore: true still sees prior Feb 1 release on Feb 18");
+  closeTo(strictRows[2]!["gdp_yoy"], 3.3, 1e-12, "strictBefore: true sees prior Feb 20 revision on Mar 1");
+  assert.throws(
+    () => vintageAsOf(trOoo, vintOoo, { asOf: "date", publishedAt: "published_at", strictBefore: true, allowExact: true }),
+    /strictBefore/,
+  );
+
+  // 2. debtServiceRatio (BIS quarterly periodsPerYear + maturityYears), fedFundsImpliedMove (expectedSteps), fxCarry (pair_base_quote), forwardInflation aliases
+  db.exec(`CREATE TABLE ${DB}.macro_394_one (id UInt8) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.macro_394_one VALUES (1)`);
+  const one = tableRef(DB, "macro_394_one", { id: t.UInt8 });
+  // +37.5 bp implied move on day 15 of 30 from r_pre=0.045: avg = 0.045 + 0.00375/2 = 0.046875 -> px = 95.3125
+  // -37.5 bp implied move: avg = 0.045 - 0.00375/2 = 0.043125 -> px = 95.6875
+  const cipSpot = 1.10;
+  const rBase = 0.03; // EUR (foreign)
+  const rQuote = 0.05; // USD (domestic)
+  const cipT = 0.5;
+  const cipFwd = (cipSpot * (1 + rQuote * cipT)) / (1 + rBase * cipT);
+
+  const calcRows = db.run(
+    one.assign(() => {
+      const ffHike = fedFundsImpliedMove({ futuresPrice: 95.3125, preMeetingRate: 0.045, meetingDay: 15, daysInMonth: 30, step: 0.0025 });
+      const ffCut = fedFundsImpliedMove({ futuresPrice: 95.6875, preMeetingRate: 0.045, meetingDay: 15, daysInMonth: 30, step: 0.0025 });
+      const fxPair = fxCarry({
+        domesticRate: rQuote,
+        foreignRate: rBase,
+        spot: cipSpot,
+        forward: cipFwd,
+        time: cipT,
+        quoteConvention: "pair_base_quote",
+      });
+      const fxDom = fxCarry({
+        domesticRate: rQuote,
+        foreignRate: rBase,
+        spot: cipSpot,
+        forward: cipFwd,
+        time: cipT,
+      });
+      return {
+        dsr_manual: debtServiceRatio({ debtToIncome: 1.5 * 4, rate: 0.06 / 4, maturityPeriods: 72 }),
+        dsr_qtr_yrs: debtServiceRatio({ debtToIncome: 1.5, rate: 0.06, maturityYears: 18, periodsPerYear: 4 }),
+        dsr_qtr_per: debtServiceRatio({ debtToIncome: 1.5, rate: 0.06, maturityPeriods: 72, periodsPerYear: 4 }),
+        ff_hike_steps: ffHike.expectedSteps,
+        ff_hike_prob: ffHike.impliedHikeProb,
+        ff_cut_steps: ffCut.expectedSteps,
+        ff_cut_prob: ffCut.impliedCutProb,
+        pair_diff: fxPair.rateDiffCarry,
+        pair_imp: fxPair.forwardImpliedCarry!,
+        dom_diff: fxDom.rateDiffCarry,
+        dom_imp: fxDom.forwardImpliedCarry!,
+        fwd_lin: forwardInflation({ nearRate: 0.022, nearTime: 5, farRate: 0.025, farTime: 10, compounding: "linear" }),
+        fwd_cont: forwardInflation({ nearRate: 0.022, nearTime: 5, farRate: 0.025, farTime: 10, compounding: "continuous" }),
+        fwd_cmp: forwardInflation({ nearRate: 0.022, nearTime: 5, farRate: 0.025, farTime: 10, compounding: "compound" }),
+        fwd_ann: forwardInflation({ nearRate: 0.022, nearTime: 5, farRate: 0.025, farTime: 10, compounding: "annual" }),
+      };
+    }),
+  );
+  const c = calcRows[0]!;
+  closeTo(c["dsr_qtr_yrs"], num(c["dsr_manual"]), 1e-12, "BIS quarterly DSR with maturityYears matches manual quarterly scaling");
+  closeTo(c["dsr_qtr_per"], num(c["dsr_manual"]), 1e-12, "BIS quarterly DSR with maturityPeriods matches manual quarterly scaling");
+  closeTo(c["ff_hike_steps"], 1.5, 1e-9, "+37.5 bp move -> expectedSteps = +1.5");
+  closeTo(c["ff_hike_prob"], 1.0, 1e-9, "single-step impliedHikeProb remains clamped at 1.0");
+  closeTo(c["ff_cut_steps"], -1.5, 1e-9, "-37.5 bp move -> expectedSteps = -1.5");
+  closeTo(c["ff_cut_prob"], 1.0, 1e-9, "single-step impliedCutProb remains clamped at 1.0");
+  closeTo(c["pair_diff"], rBase - rQuote, 1e-12, "pair_base_quote rateDifferential = foreignRate - domesticRate");
+  closeTo(c["pair_imp"], (cipSpot / cipFwd - 1) / cipT, 1e-12, "pair_base_quote impliedCarry = (S/F - 1)/T");
+  assert.ok(num(c["pair_imp"]) < 0 && num(c["pair_diff"]) < 0, "pair_base_quote CIP carry and rate differential share sign");
+  closeTo(c["dom_diff"], rQuote - rBase, 1e-12, "domestic_per_foreign rateDifferential unchanged");
+  closeTo(c["dom_imp"], (cipFwd / cipSpot - 1) / cipT, 1e-12, "domestic_per_foreign impliedCarry unchanged");
+  closeTo(c["fwd_cont"], num(c["fwd_lin"]), 1e-12, "forwardInflation continuous === linear");
+  closeTo(c["fwd_ann"], num(c["fwd_cmp"]), 1e-12, "forwardInflation annual === compound");
+  assert.throws(() => debtServiceRatio({ debtToIncome: 1.5, rate: 0.06, maturityPeriods: 72, maturityYears: 18 }), /exactly one/);
+  assert.throws(() => debtServiceRatio({ debtToIncome: 1.5, rate: 0.06 } as never), /maturityPeriods/);
+
+  // 3. regimeAttribution: cagr, minObs, prefix, and -100% wipeout NULL guard
+  db.exec(`CREATE TABLE ${DB}.reg_394 (regime String, ret Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.reg_394 VALUES
+    ('goldilocks', 0.10),
+    ('goldilocks', 0.20),
+    ('goldilocks', -0.05),
+    ('stagflation', 0.02),
+    ('stagflation', -0.01),
+    ('crash', 0.05),
+    ('crash', -1.00),
+    ('crash', 0.10)`);
+  const regTbl = tableRef(DB, "reg_394", { regime: t.String, ret: t.Float64 });
+  const regPlan = regTbl
+    .pipe(regimeAttribution({ regime: "regime", returns: "ret", annualize: 12, minObs: 3, prefix: "r_" }))
+    .sortBy("regime");
+  assert.equal(planHash(loadPlan(canonicalize(regPlan.toIR()), { mode: "safe" })), planHash(regPlan.toIR()));
+  const regRows = db.run(regPlan);
+  assert.equal(regRows.length, 3);
+  const byReg = Object.fromEntries(regRows.map((r) => [String(r["regime"]), r]));
+  // goldilocks: 3 obs >= minObs -> valid cagr = exp(mean(ln(1+r))*12) - 1
+  const goldExpectedCagr = Math.exp(((Math.log(1.1) + Math.log(1.2) + Math.log(0.95)) / 3) * 12) - 1;
+  assert.equal(Number(byReg["goldilocks"]!["r_obs"]), 3);
+  closeTo(byReg["goldilocks"]!["r_cagr"], goldExpectedCagr, 1e-10, "regimeAttribution geometric cagr");
+  assert.ok(num(byReg["goldilocks"]!["r_sharpe"]) > 0);
+  // stagflation: 2 obs < minObs (3) -> obs preserved, metrics NULL
+  assert.equal(Number(byReg["stagflation"]!["r_obs"]), 2);
+  for (const k of ["r_ann_return", "r_cagr", "r_ann_vol", "r_sharpe", "r_hit_rate"]) {
+    assert.equal(byReg["stagflation"]![k], null, `stagflation ${k} must be NULL when obs < minObs`);
+  }
+  // crash: 3 obs >= minObs, includes -100% wipeout -> r_cagr NULL while r_ann_return stays finite
+  assert.equal(Number(byReg["crash"]!["r_obs"]), 3);
+  assert.equal(byReg["crash"]!["r_cagr"], null, "regimeAttribution cagr must be NULL on -100% wipeout");
+  assert.ok(Number.isFinite(num(byReg["crash"]!["r_ann_return"])));
+});
+
 
 

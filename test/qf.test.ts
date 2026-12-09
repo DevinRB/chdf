@@ -49,6 +49,7 @@ import {
   vrp,
   weightedVega,
   withBsGreeks,
+  yieldButterfly,
   zSpread,
 } from "../src/packs/qf.ts";
 
@@ -2219,6 +2220,213 @@ test("§5.6 [fixture]: qf preserves static output schemas, accepts all concrete 
   expectUnknownOpt(() => sortino({ returns: 0.01, risk_free: 0 } as never), "risk_free", "riskFree");
   expectUnknownOpt(() => calmar({ returns: 0.01, drawdown: -0.1, annual: 252 } as never), "annual", "annualize");
   expectUnknownOpt(() => informationRatio({ returns: 0.01, benchmark: 0.005, bench: 0.005 } as never), "bench", "benchmark");
+});
+
+test("§5.6, L1, L11, S1 [fixture]: Decision 0130 (#394) BS domain NULL guards & desk Greeks, Merton low-leverage debtValue, periodic zSpread base guard, volTargetWeights returns/lagWeights, yieldButterfly, forwardRate aliases, and creditTriangle.riskNeutralPd", () => {
+  // 1. bsPrice, bsGreeks, withBsGreeks: domain NULL guards + "desk" convention parity
+  db.exec(`CREATE TABLE ${DB}.bs_domain_394 (
+    id UInt8, spot Float64, strike Float64, rate Float64, vol Float64, time Float64, kind String
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.bs_domain_394 VALUES
+    (1, 100.0, 100.0, 0.05, 0.20, 1.0, 'call'),
+    (2, 100.0, 105.0, 0.05, 0.25, 0.5, 'put'),
+    (3, 0.0,   100.0, 0.05, 0.20, 1.0, 'call'),
+    (4, 100.0, -10.0, 0.05, 0.20, 1.0, 'call'),
+    (5, 100.0, 100.0, 0.05, 0.0,  1.0, 'call'),
+    (6, 100.0, 100.0, 0.05, 0.20, 0.0, 'put')`);
+  const bsDom = tableRef(DB, "bs_domain_394", {
+    id: t.UInt8,
+    spot: t.Float64,
+    strike: t.Float64,
+    rate: t.Float64,
+    vol: t.Float64,
+    time: t.Float64,
+    kind: t.String,
+  });
+
+  const bsPlan = bsDom
+    .assign((r) => {
+      const m = bsGreeks({ spot: r.spot, strike: r.strike, rate: r.rate, vol: r.vol, time: r.time, kind: r.kind, convention: "math" });
+      const d = bsGreeks({ spot: r.spot, strike: r.strike, rate: r.rate, vol: r.vol, time: r.time, kind: r.kind, convention: "desk" });
+      return {
+        px: bsPrice({ spot: r.spot, strike: r.strike, rate: r.rate, vol: r.vol, time: r.time, kind: r.kind }),
+        m_vega: m.vega,
+        m_theta: m.theta,
+        m_rho: m.rho,
+        m_vanna: m.vanna,
+        m_volga: m.volga,
+        m_charm: m.charm,
+        d_vega: d.vega,
+        d_theta: d.theta,
+        d_rho: d.rho,
+        d_vanna: d.vanna,
+        d_volga: d.volga,
+        d_charm: d.charm,
+      };
+    })
+    .pipe(withBsGreeks({ spot: "spot", strike: "strike", rate: "rate", vol: "vol", time: "time", kind: "kind", convention: "desk", prefix: "st_" }))
+    .sortBy("id");
+  assert.equal(planHash(loadPlan(canonicalize(bsPlan.toIR()), { mode: "safe" })), planHash(bsPlan.toIR()));
+  const bsRows = db.run(bsPlan);
+  for (const idx of [0, 1]) {
+    const row = bsRows[idx]!;
+    closeTo(row["d_vega"], num(row["m_vega"]) * 0.01, 1e-12, `row ${idx + 1} desk vega`);
+    closeTo(row["d_theta"], num(row["m_theta"]) / 365, 1e-12, `row ${idx + 1} desk theta`);
+    closeTo(row["d_rho"], num(row["m_rho"]) * 0.01, 1e-12, `row ${idx + 1} desk rho`);
+    closeTo(row["d_vanna"], num(row["m_vanna"]) * 0.01, 1e-12, `row ${idx + 1} desk vanna`);
+    closeTo(row["d_volga"], num(row["m_volga"]) * 0.0001, 1e-12, `row ${idx + 1} desk volga`);
+    closeTo(row["d_charm"], num(row["m_charm"]) / 365, 1e-12, `row ${idx + 1} desk charm`);
+    // Staged withBsGreeks({ convention: "desk" }) matches inline bsGreeks({ convention: "desk" }) to <1e-12
+    closeTo(row["st_price"], num(row["px"]), 1e-12, `row ${idx + 1} staged price`);
+    closeTo(row["st_vega"], num(row["d_vega"]), 1e-12, `row ${idx + 1} staged desk vega`);
+    closeTo(row["st_theta"], num(row["d_theta"]), 1e-12, `row ${idx + 1} staged desk theta`);
+    closeTo(row["st_rho"], num(row["d_rho"]), 1e-12, `row ${idx + 1} staged desk rho`);
+    closeTo(row["st_vanna"], num(row["d_vanna"]), 1e-12, `row ${idx + 1} staged desk vanna`);
+    closeTo(row["st_volga"], num(row["d_volga"]), 1e-12, `row ${idx + 1} staged desk volga`);
+    closeTo(row["st_charm"], num(row["d_charm"]), 1e-12, `row ${idx + 1} staged desk charm`);
+  }
+  for (const idx of [2, 3, 4, 5]) {
+    const row = bsRows[idx]!;
+    for (const k of ["px", "m_vega", "d_vega", "st_price", "st_delta", "st_vega", "st_volga", "st_speed"]) {
+      assert.equal(row[k], null, `invalid domain row ${idx + 1} ${k} must be NULL`);
+    }
+  }
+
+  // 2. mertonCredit: low-leverage firm avoids catastrophic cancellation in debtValue
+  db.exec(`CREATE TABLE ${DB}.merton_lowlev_394 (id UInt8, v Float64, d Float64, r Float64, sig Float64, t Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.merton_lowlev_394 VALUES
+    (1, 1e16, 100.0, 0.04, 0.20, 1.0),
+    (2, 150.0, 100.0, 0.04, 0.25, 1.0)`);
+  const mLow = tableRef(DB, "merton_lowlev_394", { id: t.UInt8, v: t.Float64, d: t.Float64, r: t.Float64, sig: t.Float64, t: t.Float64 });
+  const mRows = db.run(
+    mLow
+      .assign((r) => {
+        const mc = mertonCredit({ assetValue: r.v, debt: r.d, rate: r.r, assetVol: r.sig, time: r.t });
+        return {
+          eq: mc.equityValue,
+          debt: mc.debtValue,
+          spread: mc.impliedSpread,
+          rn_pd: mc.riskNeutralPd,
+        };
+      })
+      .sortBy("id"),
+  );
+  // Low-leverage V=1e16, D=100: direct formula gives exact risk-free PV D*exp(-r*T) instead of catastrophic 0
+  closeTo(mRows[0]!["debt"], 100 * Math.exp(-0.04), 1e-10, "low-leverage Merton debtValue equals D*exp(-r*T)");
+  assert.ok(num(mRows[0]!["debt"]) > 0, "low-leverage Merton debtValue > 0");
+  assert.ok(num(mRows[0]!["spread"]) >= -1e-12 && num(mRows[0]!["spread"]) < 1e-10, "low-leverage Merton impliedSpread ~ 0");
+  closeTo(String(num(mRows[1]!["eq"]) + num(mRows[1]!["debt"])), 150.0, 1e-11, "moderate-leverage Merton E + D = V");
+
+  // 3. zSpread periodic schedule negative-base guard (no NaN, clean non-convergence)
+  db.exec(`CREATE TABLE ${DB}.zspread_negbase_394 (id UInt8, px Float64, r Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.zspread_negbase_394 VALUES (1, 100.0, -15.0)`);
+  const zsNeg = tableRef(DB, "zspread_negbase_394", { id: t.UInt8, px: t.Float64, r: t.Float64 });
+  const zsConstRows = db.run(
+    zsNeg.pipe(
+      zSpread({
+        price: "px",
+        compounding: "periodic",
+        frequency: 2,
+        cashFlows: [
+          { time: 0.5, cashFlow: 5, zeroRate: -15.0 },
+          { time: 1.0, cashFlow: 105, zeroRate: -15.0 },
+        ],
+        iterations: 4,
+      }),
+    ),
+  );
+  assert.equal(zsConstRows[0]!["z_spread"], null, "constant periodic zSpread with impossible negative base returns NULL");
+  assert.equal(zsConstRows[0]!["z_spread_converged"], "false", "constant periodic zSpread does not converge");
+
+  const zsDynRows = db.run(
+    zsNeg.pipe(
+      zSpread({
+        price: "px",
+        compounding: "periodic",
+        frequency: 2,
+        cashFlows: [
+          { time: 0.5, cashFlow: 5, zeroRate: "r" },
+          { time: 1.0, cashFlow: 105, zeroRate: "r" },
+        ],
+        iterations: 4,
+      }),
+    ),
+  );
+  assert.equal(zsDynRows[0]!["z_spread"], null, "dynamic periodic zSpread with impossible negative base returns NULL");
+  assert.equal(zsDynRows[0]!["z_spread_converged"], "false", "dynamic periodic zSpread does not converge");
+
+  // 4. volTargetWeights: returns mode parity + lagWeights causality
+  db.exec(`CREATE TABLE ${DB}.vt_394 (sym String, day UInt8, px Float64, ret Nullable(Float64)) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.vt_394 VALUES
+    ('EQ', 1, 100.0, NULL),      ('BD', 1, 100.0, NULL),
+    ('EQ', 2, 104.0, 0.04),      ('BD', 2, 100.5, 0.005),
+    ('EQ', 3, 101.92, -0.02),    ('BD', 3, 101.304, 0.008),
+    ('EQ', 4, 107.016, 0.05),    ('BD', 4, 101.101392, -0.002),
+    ('EQ', 5, 103.80552, -0.03), ('BD', 5, 101.505797568, 0.004)`);
+  const vtTbl = tableRef(DB, "vt_394", { sym: t.String, day: t.UInt8, px: t.Float64, ret: t.Nullable(t.Float64) })
+    .expect(law.unique("sym", "day"), { assume: true });
+  const vtFromPx = vtTbl
+    .pipe(volTargetWeights({ price: "px", method: "simple", by: "sym", orderBy: "day", rows: 3, minPeriods: 2, targetVol: 0.10 }))
+    .sortBy("sym", "day");
+  const vtFromRet = vtTbl
+    .pipe(volTargetWeights({ returns: "ret", by: "sym", orderBy: "day", rows: 3, minPeriods: 2, targetVol: 0.10 }))
+    .sortBy("sym", "day");
+  const vtLagged = vtTbl
+    .pipe(volTargetWeights({ returns: "ret", by: "sym", orderBy: "day", rows: 3, minPeriods: 2, targetVol: 0.10, lagWeights: 1 }))
+    .sortBy("sym", "day");
+  assert.equal(vtFromRet.checkCausal().ok, true, "volTargetWeights({ returns }) must be causal");
+  assert.equal(vtLagged.checkCausal().ok, true, "volTargetWeights({ lagWeights: 1 }) must be causal");
+  assert.equal(planHash(loadPlan(canonicalize(vtLagged.toIR()), { mode: "safe" })), planHash(vtLagged.toIR()));
+  const pxW = db.run(vtFromPx);
+  const retW = db.run(vtFromRet);
+  const lagW = db.run(vtLagged);
+  for (let i = 0; i < pxW.length; i++) {
+    if (pxW[i]!["weight"] === null) {
+      assert.equal(retW[i]!["weight"], null);
+    } else {
+      closeTo(retW[i]!["weight"], num(pxW[i]!["weight"]), 1e-10, `returns vs price weight row ${i}`);
+      closeTo(retW[i]!["scaled_weight"], num(pxW[i]!["scaled_weight"]), 1e-10, `returns vs price scaled_weight row ${i}`);
+    }
+  }
+  const eqRet = retW.filter((r) => r.sym === "EQ");
+  const eqLag = lagW.filter((r) => r.sym === "EQ");
+  assert.equal(eqLag[2]!["weight"], null, "lagWeights=1 shifts first valid day 3 weight to day 4");
+  closeTo(eqLag[3]!["weight"], num(eqRet[2]!["weight"]), 1e-12, "lagWeights=1 day 4 weight == unlagged day 3");
+  closeTo(eqLag[4]!["scaled_weight"], num(eqRet[3]!["scaled_weight"]), 1e-12, "lagWeights=1 day 5 scaled_weight == unlagged day 4");
+  assert.throws(() => volTargetWeights({ price: "px", returns: "ret", by: "sym", orderBy: "day" } as never), /E-TYPE|either/);
+  assert.throws(() => volTargetWeights({ returns: "ret", method: "log", by: "sym", orderBy: "day" } as never), /method/);
+  assert.throws(() => volTargetWeights({ returns: "ret", by: "sym", orderBy: "day", lagWeights: -1 } as never), /lagWeights/);
+
+  // 5. yieldButterfly / curveButterfly, forwardRate aliases, creditTriangle.riskNeutralPd
+  assert.equal(yieldButterfly, curveButterfly);
+  assert.equal(qf.yieldButterfly, yieldButterfly);
+  const harmRows = db.run(
+    bsDom
+      .filter((r) => r.id.eq(1))
+      .assign(() => {
+        const bfBelly = yieldButterfly({ short: 0.04, belly: 0.045, long: 0.048 });
+        const bfWings = yieldButterfly({ short: 0.04, belly: 0.045, long: 0.048, convention: "wings" });
+        const ct = creditTriangle({ spread: 0.012, recovery: 0.4, horizon: 5 });
+        return {
+          bf_belly: bfBelly.butterfly,
+          bf_wings: bfWings.butterfly,
+          fwd_cont: forwardRate({ nearRate: 0.04, farRate: 0.05, nearTime: 2, farTime: 5, compounding: "continuous" }),
+          fwd_lin: forwardRate({ nearRate: 0.04, farRate: 0.05, nearTime: 2, farTime: 5, compounding: "linear" }),
+          fwd_ann: forwardRate({ nearRate: 0.04, farRate: 0.05, nearTime: 2, farTime: 5, compounding: "annual" }),
+          fwd_cmp: forwardRate({ nearRate: 0.04, farRate: 0.05, nearTime: 2, farTime: 5, compounding: "compound" }),
+          fwd_bad_base: forwardRate({ nearRate: -1.5, farRate: 0.05, nearTime: 2, farTime: 5, compounding: "annual" }),
+          ct_rn: ct.riskNeutralPd,
+          ct_def: ct.defaultProb,
+        };
+      }),
+  );
+  const h = harmRows[0]!;
+  closeTo(h["bf_belly"], 2 * 0.045 - (0.04 + 0.048), 1e-12, "yieldButterfly belly convention");
+  closeTo(h["bf_wings"], -num(h["bf_belly"]), 1e-12, "yieldButterfly wings convention is exact negation");
+  closeTo(h["fwd_lin"], num(h["fwd_cont"]), 1e-12, "forwardRate linear === continuous");
+  closeTo(h["fwd_cmp"], num(h["fwd_ann"]), 1e-12, "forwardRate compound === annual");
+  assert.equal(h["fwd_bad_base"], null, "forwardRate non-positive annual base -> NULL");
+  closeTo(h["ct_rn"], num(h["ct_def"]), 1e-15, "creditTriangle riskNeutralPd === defaultProb");
 });
 
 
