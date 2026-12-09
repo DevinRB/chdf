@@ -20,6 +20,7 @@ import {
 import {
   balanceSheetRoles,
   breakevenInflation,
+  convertCurrency,
   creditFundamentals,
   debtDynamics,
   debtServiceRatio,
@@ -1376,6 +1377,140 @@ test("§8.3, §13, L11 [fixture]: Decision 0131 (#396) macro.vintageAsOf records
   assert.equal(governedPlan.ledger().entries.filter((e) => e.source === "model").length, 0);
   assert.equal(governedPlan.advise().filter((a) => a.code === "A-MODEL-ASSUMPTION").length, 0);
 });
+
+test("L12, S17, L11 [fixture]: Decision 0132 (#397) macro.convertCurrency translates mixed-currency positions causally, attributes FX returns, and transitions roles on ClickHouse", () => {
+  assert.equal(macro.convertCurrency, convertCurrency);
+
+  db.exec(`CREATE TABLE ${DB}.fx_pos_397 (
+    pos String,
+    date Date,
+    currency String,
+    mv Float64,
+    pnl Float64,
+    local_ret Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.fx_pos_397 VALUES
+    ('US_EQ', '2025-01-01', 'USD',   1000.0,   50.0, 0.05),
+    ('EU_EQ', '2025-01-01', 'EUR',   1000.0,   40.0, 0.04),
+    ('JP_EQ', '2025-01-01', 'JPY', 100000.0, 2000.0, 0.02),
+    ('US_EQ', '2025-01-03', 'USD',   1020.0,   20.0, 0.02),
+    ('EU_EQ', '2025-01-03', 'EUR',   1050.0,   50.0, 0.05),
+    ('JP_EQ', '2025-01-03', 'JPY', 101000.0, 1000.0, 0.01)`);
+
+  // FX table intentionally omits USD (self-currency short-circuit) and has quotes on 01-01, 01-02 (prior to 01-03), and 01-05 (future — must never leak!)
+  db.exec(`CREATE TABLE ${DB}.fx_rates_397 (
+    currency String,
+    quote_date Date,
+    spot Float64,
+    fwd Float64,
+    carry Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.fx_rates_397 VALUES
+    ('EUR', '2025-01-01', 1.1000, 1.1011, 0.0010),
+    ('EUR', '2025-01-02', 1.1220, 1.124244, 0.0020),
+    ('EUR', '2025-01-05', 1.5000, 1.5015, 0.0010),
+    ('JPY', '2025-01-01', 0.0065, 0.006513, 0.0020),
+    ('JPY', '2025-01-02', 0.00663, 0.00664326, 0.0020),
+    ('JPY', '2025-01-05', 0.0100, 0.01002, 0.0020)`);
+
+  const pos = tableRef(DB, "fx_pos_397", {
+    pos: t.String,
+    date: t.Date,
+    currency: t.String,
+    mv: t.Float64,
+    pnl: t.Float64,
+    local_ret: t.Float64,
+  }).withRoles(balanceSheetRoles({ entityKeys: ["pos"], stocks: ["mv"], flows: ["pnl"], currencyColumn: "currency" }));
+
+  const fx = tableRef(DB, "fx_rates_397", {
+    currency: t.String,
+    quote_date: t.Date,
+    spot: t.Float64,
+    fwd: t.Float64,
+    carry: t.Float64,
+  });
+
+  // 1. Raw mixed-currency sums MUST fail with E-ROLE
+  assert.equal(codeOf(() => pos.groupBy("date").agg((r) => ({ total: r.mv.sum() })).sql()), "E-ROLE");
+  assert.equal(codeOf(() => pos.agg((r) => ({ total: r.pnl.sum() })).sql()), "E-ROLE");
+
+  // 2. Converted snapshot MV: causal, safe-mode round-trip, preserves snapshot role with fixed currency: "USD"
+  const convMv = convertCurrency(pos, fx, {
+    value: "mv",
+    baseCurrency: "USD",
+    asOf: "date",
+    time: "quote_date",
+    spot: "spot",
+    localReturn: "local_ret",
+    carryRate: "carry",
+  });
+  assert.equal(convMv.checkCausal().ok, true, "convertCurrency must pass checkCausal()");
+  assert.equal(planHash(loadPlan(canonicalize(convMv.toIR()), { mode: "safe" })), planHash(convMv.toIR()));
+
+  // Snapshot role preserved: summing across multiple dates without grouping by date still fails E-ROLE,
+  // while summing across formerly mixed-currency positions at each date succeeds!
+  assert.equal(codeOf(() => convMv.agg((r) => ({ bad_multi_date: r.mv_usd.sum() })).sql()), "E-ROLE");
+  const byDate = db.run(convMv.groupBy("date").agg((r) => ({ total_usd: r.mv_usd.sum() })).sortBy("date"));
+  assert.equal(byDate.length, 2);
+  // 2025-01-01: 1000*1 + 1000*1.10 + 100000*0.0065 = 2750
+  closeTo(byDate[0]!["total_usd"], 2750.0, 1e-10, "2025-01-01 converted USD total");
+  // 2025-01-03 (backward ASOF picks 01-02 rates, NOT 01-05 future!): 1020*1 + 1050*1.122 + 101000*0.00663 = 2867.73
+  closeTo(byDate[1]!["total_usd"], 2867.73, 1e-10, "2025-01-03 converted USD total (backward ASOF)");
+
+  // Verify per-position FX rate, self-currency short-circuit, and return attribution on 2025-01-03
+  const detail = db.run(convMv.filter((r) => r.date.eq("2025-01-03")).sortBy("pos"));
+  const byPos = Object.fromEntries(detail.map((r) => [String(r["pos"]), r]));
+  // US_EQ (already USD): fx_rate = 1, fx_return = 0, unhedged = hedged = local = 0.02
+  closeTo(byPos["US_EQ"]!["fx_rate"], 1.0, 1e-12, "USD self fx_rate = 1");
+  closeTo(byPos["US_EQ"]!["mv_usd"], 1020.0, 1e-12, "USD self mv_usd = mv");
+  closeTo(byPos["US_EQ"]!["fx_return"], 0.0, 1e-12, "USD self fx_return = 0");
+  closeTo(byPos["US_EQ"]!["unhedged_return"], 0.02, 1e-12, "USD unhedged_return = local_return");
+  closeTo(byPos["US_EQ"]!["hedged_return"], 0.02, 1e-12, "USD hedged_return = local_return");
+  // EU_EQ: spot moved 1.10 -> 1.122 (+2%), local = +5%, carry = +0.2%
+  closeTo(byPos["EU_EQ"]!["fx_rate"], 1.122, 1e-12, "EUR backward ASOF fx_rate");
+  closeTo(byPos["EU_EQ"]!["mv_usd"], 1050 * 1.122, 1e-10, "EUR converted mv_usd");
+  closeTo(byPos["EU_EQ"]!["local_return"], 0.05, 1e-12, "EUR local_return");
+  closeTo(byPos["EU_EQ"]!["fx_return"], 0.02, 1e-12, "EUR fx_return = 1.122/1.10 - 1");
+  closeTo(byPos["EU_EQ"]!["unhedged_return"], 1.05 * 1.02 - 1, 1e-12, "EUR unhedged_return = (1+r_loc)*(1+r_fx)-1");
+  closeTo(byPos["EU_EQ"]!["hedged_return"], 0.05 + 0.002, 1e-12, "EUR hedged_return = local + carry");
+
+  // 3. Forward-implied carry mode (`forward: "fwd"`) + `by: "pos"` holding-period FX return
+  const convFwd = convertCurrency(pos, fx, {
+    value: "mv",
+    baseCurrency: "USD",
+    asOf: "date",
+    time: "quote_date",
+    spot: "spot",
+    forward: "fwd",
+    localReturn: "local_ret",
+    by: "pos",
+    prefix: "usd_",
+  });
+  const fwdRows = db.run(convFwd.filter((r) => r.date.eq("2025-01-03").and(r.pos.eq("EUR".replace("EUR", "EU_EQ")))));
+  // forward/spot - 1 = 1.124244 / 1.122 - 1 = 0.002
+  closeTo(fwdRows[0]!["usd_hedged_return"], 0.05 + 0.002, 1e-10, "forward-implied hedged_return matches carry");
+  closeTo(fwdRows[0]!["usd_fx_return"], 0.02, 1e-12, "by-position holding-period fx_return");
+
+  // 4. Converted additive flow PnL sums globally across ALL dates and currencies without E-ROLE
+  const convPnl = convertCurrency(pos, fx, {
+    value: "pnl",
+    baseCurrency: "USD",
+    asOf: "date",
+    time: "quote_date",
+    spot: "spot",
+  });
+  const globalPnl = db.run(convPnl.agg((r) => ({ total_pnl_usd: r.pnl_usd.sum() })));
+  const expectedPnl = 50 + 40 * 1.1 + 2000 * 0.0065 + 20 + 50 * 1.122 + 1000 * 0.00663;
+  closeTo(globalPnl[0]!["total_pnl_usd"], expectedPnl, 1e-10, "global additive USD PnL sum succeeds after role transition");
+
+  // 5. Validation & takes() guards
+  assert.equal(codeOf(() => convertCurrency(pos, fx, { value: "mv", baseCurrency: "USD", direction: "forward" as never })), "E-TYPE");
+  assert.equal(codeOf(() => convertCurrency(pos, fx, { value: "mv", baseCurrency: "USD", carryRate: "carry", forward: "fwd" })), "E-TYPE");
+  assert.equal(codeOf(() => convertCurrency(pos, fx, { value: "missing_col", baseCurrency: "USD" })), "E-NAME");
+  assert.equal(codeOf(() => convertCurrency(pos, fx, { value: "currency", baseCurrency: "USD" })), "E-TYPE");
+  assert.equal(codeOf(() => convertCurrency(pos, fx, { value: "mv", baseCurrency: "USD", bogusOpt: 1 } as never)), "E-TYPE");
+});
+
 
 
 
