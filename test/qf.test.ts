@@ -2429,4 +2429,56 @@ test("§5.6, L1, L11, S1 [fixture]: Decision 0130 (#394) BS domain NULL guards &
   closeTo(h["ct_rn"], num(h["ct_def"]), 1e-15, "creditTriangle riskNeutralPd === defaultProb");
 });
 
+test("§8.3, §13, L11 [fixture]: Decision 0131 (#396) qf.volTargetWeights (targetVol) and qf.zSpread (bond mode) surface A-MODEL-ASSUMPTION in ledger() and advise() and round-trip canonical IR", () => {
+  const pxTbl = tableRef(DB, "px_396", {
+    sym: t.String,
+    day: t.Date,
+    px: t.Float64,
+  }).withRoles({ entityKeys: ["sym"], eventTime: "day", uniqueOrder: true });
+
+  const vtScaled = pxTbl.pipe(volTargetWeights({ price: "px", by: "sym", on: "day", rows: 5, targetVol: 0.1 }));
+  const vtEntries = vtScaled.ledger().entries.filter((e) => e.source === "model");
+  assert.equal(vtEntries.length, 1);
+  assert.equal(vtEntries[0]!.verdict, "assumed");
+  assert.match(vtEntries[0]!.what, /qf\.volTargetWeights: diagonal \(zero-correlation\) portfolio volatility proxy/);
+  const vtAdv = vtScaled.advise().filter((a) => a.code === "A-MODEL-ASSUMPTION");
+  assert.equal(vtAdv.length, 1);
+  assert.equal(vtAdv[0]!.message, vtEntries[0]!.what);
+  assert.equal(planHash(loadPlan(canonicalize(vtScaled.toIR()), { mode: "safe" })), planHash(vtScaled.toIR()));
+
+  // Without targetVol: no diagonal-vol portfolio assumption recorded.
+  const vtPlain = pxTbl.pipe(volTargetWeights({ price: "px", by: "sym", on: "day", rows: 5 }));
+  assert.equal(vtPlain.ledger().entries.filter((e) => e.source === "model").length, 0);
+  assert.equal(vtPlain.advise().filter((a) => a.code === "A-MODEL-ASSUMPTION").length, 0);
+
+  // zSpread bond mode records flat zeroRate G-spread approximation; cashFlows mode does not.
+  const bondTbl = tableRef(DB, "bonds_396", {
+    id: t.UInt32,
+    px: t.Float64,
+    c: t.Float64,
+    T: t.Float64,
+    z0: t.Float64,
+  });
+  const zsBond = bondTbl.pipe(zSpread({ price: "px", couponRate: "c", maturity: "T", zeroRate: "z0", iterations: 4 }));
+  const zsEntries = zsBond.ledger().entries.filter((e) => e.source === "model");
+  assert.equal(zsEntries.length, 1);
+  assert.equal(zsEntries[0]!.verdict, "assumed");
+  assert.match(zsEntries[0]!.what, /qf\.zSpread\(bond\): flat zeroRate scalar/);
+  assert.ok(zsBond.advise().some((a) => a.code === "A-MODEL-ASSUMPTION" && a.message.includes("G-spread")));
+  assert.equal(planHash(loadPlan(canonicalize(zsBond.toIR()), { mode: "safe" })), planHash(zsBond.toIR()));
+
+  const zsCurve = bondTbl.pipe(
+    zSpread({
+      price: "px",
+      cashFlows: [
+        { time: 1, cashFlow: 5, zeroRate: 0.03 },
+        { time: 2, cashFlow: 105, zeroRate: 0.035 },
+      ],
+      iterations: 4,
+    }),
+  );
+  assert.equal(zsCurve.ledger().entries.filter((e) => e.source === "model").length, 0);
+  assert.equal(zsCurve.advise().filter((a) => a.code === "A-MODEL-ASSUMPTION").length, 0);
+});
+
 

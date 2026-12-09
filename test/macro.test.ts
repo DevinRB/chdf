@@ -1352,5 +1352,30 @@ test("§4.1, §4.2, §4.3, §4.4, L1, L11, S1, S17 [fixture]: Decision 0130 (#39
   assert.ok(Number.isFinite(num(byReg["crash"]!["r_ann_return"])));
 });
 
+test("§8.3, §13, L11 [fixture]: Decision 0131 (#396) macro.vintageAsOf records A-MODEL-ASSUMPTION when auto-annotating knownAt on unannotated macroSeries", () => {
+  const base = tableRef(DB, "base_396", { country: t.String, date: t.Date, ret: t.Float64 });
+  const rawMacro = tableRef(DB, "macro_396", {
+    country: t.String,
+    published_at: t.Date,
+    period_date: t.Date,
+    cpi: t.Float64,
+  });
+
+  // Unannotated macroSeries -> vintageAsOf auto-annotates knownAt and records a model assumption.
+  const autoPlan = vintageAsOf(base, rawMacro, { by: "country" });
+  const autoModel = autoPlan.ledger().entries.filter((e) => e.source === "model");
+  assert.equal(autoModel.length, 1);
+  assert.equal(autoModel[0]!.verdict, "assumed");
+  assert.match(autoModel[0]!.what, /macro\.vintageAsOf: auto-annotated knownAt on unannotated macroSeries table/);
+  assert.ok(autoPlan.advise().some((a) => a.code === "A-MODEL-ASSUMPTION" && a.message.includes("auto-annotated knownAt")));
+  assert.equal(planHash(loadPlan(canonicalize(autoPlan.toIR()), { mode: "safe" })), planHash(autoPlan.toIR()));
+
+  // Explicitly annotated macroSeries via vintageRoles() -> zero auto-knownAt model assumption!
+  const governedMacro = rawMacro.withRoles(vintageRoles({ publishedAt: "published_at", entityKeys: "country" }));
+  const governedPlan = vintageAsOf(base, governedMacro, { by: "country" });
+  assert.equal(governedPlan.ledger().entries.filter((e) => e.source === "model").length, 0);
+  assert.equal(governedPlan.advise().filter((a) => a.code === "A-MODEL-ASSUMPTION").length, 0);
+});
+
 
 

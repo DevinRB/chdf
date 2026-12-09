@@ -484,6 +484,9 @@ export function prove(
           rely({ verdict: "assumed", source: "role", what: `withRoles() cleared measure role on ${quote(col)} (kind: "none").`, verb });
         }
       }
+      for (const claim of node.roles.assumptions ?? []) {
+        rely({ verdict: "assumed", source: "model", what: claim, verb });
+      }
       break;
     default:
       break;

@@ -34,5 +34,7 @@
   "A-VALUE-OUTSIDE": "Check the value against the column's known values, or refresh the list if the data has changed.",
   "A-CTE-RESCAN": "Filter before the join or union, or materialize an expensive shared subplan on the server; ClickHouse evaluates each CTE reference separately.",
   "A-EWM-LARGE": "Partition ewm by an entity key or filter to a smaller window; ewm buffers and sorts every row of its group.",
-  "A-LC-REDUNDANT-KEY": "Remove the redundant comparison or keep only the equality; ClickHouse wraps the equality in a CAST that bypasses primary-key index pruning."
+  "A-LC-REDUNDANT-KEY": "Remove the redundant comparison or keep only the equality; ClickHouse wraps the equality in a CAST that bypasses primary-key index pruning.",
+  "A-MODEL-ASSUMPTION": "Review the modeling assumption in ledger() / advise(), or switch to an exact method before production deployment.",
+  "A-NONCAUSAL": "Use a causal transform for backtests or trading signals, or inspect checkCausal() for look-ahead violations."
 }

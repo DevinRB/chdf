@@ -145,6 +145,14 @@
     "A-LC-REDUNDANT-KEY": {
       "when": "`eq` combined with another comparison on the same `LowCardinality` primary or sorting-key column (§17)",
       "fix": "Remove the redundant comparison or keep only the equality; ClickHouse wraps the equality in a CAST that bypasses primary-key index pruning."
+    },
+    "A-MODEL-ASSUMPTION": {
+      "when": "A financial pack or plan annotation recorded an explicit modeling assumption (`withRoles({ assumptions })`, §8.3)",
+      "fix": "Review the modeling assumption in ledger() / advise(), or switch to an exact method before production deployment."
+    },
+    "A-NONCAUSAL": {
+      "when": "A plan carries an explicit non-causal display adjustment or an assumed causality override with look-ahead violations (§8.2)",
+      "fix": "Use a causal transform for backtests or trading signals, or inspect checkCausal() for look-ahead violations."
     }
   }
 }

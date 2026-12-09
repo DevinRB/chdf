@@ -992,7 +992,7 @@ export const panamaAdjust: <
       };
       const overOpts = byList.length > 0 ? { by: byList } : {};
 
-      return frame
+      const out = frame
         .untyped()
         .assign((r) => ({
           [sPrevContract]: r[contractCol]!.shift(1, scope as never),
@@ -1036,8 +1036,16 @@ export const panamaAdjust: <
           sTotalGap as never,
           sCumMissing as never,
           sTotalMissing as never,
-        )
-        .typed<PanamaAdjustSchema<S, As>>();
+        );
+      return (
+        typeof (out as unknown as { withRoles?: unknown }).withRoles === "function"
+          ? out.withRoles({
+              assumptions: Object.freeze([
+                "futures.panamaAdjust: backward additive roll shift uses future roll gaps (non-causal display series)",
+              ]),
+            })
+          : out
+      ).typed<PanamaAdjustSchema<S, As>>();
     }) as FrameFn<S, PanamaAdjustSchema<S, As>>;
   },
 );

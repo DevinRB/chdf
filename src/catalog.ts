@@ -23,7 +23,7 @@ import { fail, nearest } from "./errors.ts";
 import { INSPECT } from "./format.ts";
 import { bind } from "./bind.ts";
 import { Fr, Table, declareRoles } from "./frame.ts";
-import { ANY_ROLES, MAX_DEPTH, TABLES, among, flag, integer, known, name, natural, nodes, orNull, readOverlays, reason, shape, text, typeOf, walk, type Type } from "./load.ts";
+import { ANY_ROLES, FIXED, MAX_DEPTH, TABLES, among, flag, integer, known, name, natural, nodes, orNull, readOverlays, reason, shape, text, typeOf, walk, type Type } from "./load.ts";
 import { catalogInfo, described, observed } from "./info.ts";
 import { hashOf, type Plan } from "./plan.ts";
 import { registerCatalogSemantics } from "./semantics.ts";
@@ -86,8 +86,29 @@ const COLUMN = shape(
 const NAMED_MEASURE = shape({ name, expr: 1 }, { description: text, unit: text });
 const NAMED_DIMENSION = shape({ name, expr: 1 }, { description: text });
 const RELATION = shape(
-  { name, to: shape({ table: name }, { database: name }), on: many({ p: [name, name] }), expect: among("1:1", "m:1") },
-  { how: among("left", "inner") },
+  { name, to: shape({ table: name }, { database: name }) },
+  {
+    kind: among("equi", "asof"),
+    on: many({ p: [name, name] }),
+    expect: among("1:1", "m:1"),
+    how: among("left", "inner"),
+    time: { p: [name, name] },
+    direction: among("backward", "forward"),
+    tolerance: FIXED,
+    allowExact: flag,
+    tieBreak: { q: "unique", t: many(name) },
+  },
+  (made: Record<string, unknown>) => {
+    if (made["kind"] === "asof") {
+      if (!made["time"]) refuse("asof relation requires time: [left, right]");
+      if (made["expect"] !== undefined) refuse("asof relation does not accept expect");
+    } else {
+      if (!made["on"] || !made["expect"]) refuse("relation requires on and expect");
+      if (made["time"] !== undefined || made["direction"] !== undefined || made["tolerance"] !== undefined || made["allowExact"] !== undefined || made["tieBreak"] !== undefined) {
+        refuse("equi relation does not accept asof fields");
+      }
+    }
+  },
 );
 const TABLE = shape(
   {
@@ -252,8 +273,13 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
         for (const rel of table.relations) {
           if (used.has(rel.name)) refuse(`table ${JSON.stringify(table.table)} has duplicate relation ${JSON.stringify(rel.name)}`);
           used.add(rel.name);
-          if (!rel.on.length) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} has no join keys`);
-          for (const [leftKey] of rel.on) if (!names.has(leftKey)) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown column ${JSON.stringify(leftKey)}`);
+          if (rel.kind === "asof") {
+            if (!names.has(rel.time[0])) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown time column ${JSON.stringify(rel.time[0])}`);
+            for (const [leftKey] of rel.on ?? []) if (!names.has(leftKey)) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown column ${JSON.stringify(leftKey)}`);
+          } else {
+            if (!rel.on.length) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} has no join keys`);
+            for (const [leftKey] of rel.on) if (!names.has(leftKey)) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown column ${JSON.stringify(leftKey)}`);
+          }
         }
       }
       const desc: Described = { database: table.database, table: table.table, cols, names, roles: table.roles, read: table };
@@ -265,7 +291,13 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
         const targetDb = rel.to.database ?? table.database;
         const target = byKey.get(sourceKey(targetDb, rel.to.table));
         if (!target) return refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} targets unknown table ${JSON.stringify(`${targetDb}.${rel.to.table}`)}`);
-        for (const [, rightKey] of rel.on) if (!target.names.has(rightKey)) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown target column ${JSON.stringify(rightKey)}`);
+        for (const [, rightKey] of rel.on ?? []) if (!target.names.has(rightKey)) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown target column ${JSON.stringify(rightKey)}`);
+        if (rel.kind === "asof") {
+          if (!target.names.has(rel.time[1])) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown target time column ${JSON.stringify(rel.time[1])}`);
+          if (Array.isArray(rel.tieBreak)) {
+            for (const tb of rel.tieBreak) if (!target.names.has(tb)) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown tieBreak column ${JSON.stringify(tb)}`);
+          }
+        }
       }
     }
     for (const obs of read.observations ?? []) {

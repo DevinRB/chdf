@@ -33,7 +33,19 @@ const DEFAULT_IO: CliIo = {
   stderr: (t) => process.stderr.write(`${t}\n`),
 };
 
-const BOOLEAN_FLAGS = new Set(["json", "csv", "ndjson", "exact", "local"]);
+const BOOLEAN_FLAGS = new Set([
+  "json",
+  "csv",
+  "ndjson",
+  "exact",
+  "local",
+  "require-causal",
+  "no-assumptions",
+  "fail-on-advisory",
+  "allow-raw",
+  "public-origin",
+  "acknowledge-count-disclosure",
+]);
 
 function parseFlags(args: readonly string[]): {
   readonly positional: string[];
@@ -330,8 +342,8 @@ const USAGE = [
   "",
   "Commands:",
   "  pull     (--url <url> | --local [--path <dir>] | --file <path> [--format <fmt>]) [--db <d1,d2>] [--table <name>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts>] [--no-stats] [--no-docs]",
-  "  seal     <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--prune <deployed.json>]",
-  "  check    <module> [--snapshot <catalog.json>] [--now <iso>]",
+  "  seal     <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--prune <deployed.json>] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
+  "  check    <module> [--snapshot <catalog.json>] [--now <iso>] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
   "  doctor   (--url <url> | --local [--path <dir>])",
   "  info     [--snapshot <catalog.json> | --url <url> | --local | --file <path>] [--db <d1,d2>] [--table <db.table>] [--json]",
   "  describe (--url <url> | --local | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--top <n>] [--exact] [--scan <bounded|full>] [--window <dur>] [--json]",
@@ -694,6 +706,9 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         ...(flags["allow-raw"] === true ? { allowRaw: true } : {}),
         ...(flags["public-origin"] === true ? { publicOrigin: true } : {}),
         ...(flags["acknowledge-count-disclosure"] === true ? { acknowledgeCountDisclosure: true } : {}),
+        ...(flags["require-causal"] === true ? { requireCausal: true } : {}),
+        ...(flags["no-assumptions"] === true ? { noAssumptions: true } : {}),
+        ...(flags["fail-on-advisory"] === true ? { failOnAdvisory: true } : {}),
       });
       const outDir = resolve(strFlag(flags, "out") ?? "sealed");
       mkdirSync(outDir, { recursive: true });
@@ -719,6 +734,9 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const snapPath = strFlag(flags, "snapshot");
       const cat = snapPath ? (catalog(JSON.parse(readFileSync(resolve(snapPath), "utf8")) as CatalogSnapshot) as Catalog) : undefined;
       const now = strFlag(flags, "now");
+      const requireCausal = flags["require-causal"] === true;
+      const noAssumptions = flags["no-assumptions"] === true;
+      const failOnAdvisory = flags["fail-on-advisory"] === true;
       const { queries } = await loadQueryModule(entryPath);
       let ok = 0;
       let failed = 0;
@@ -729,7 +747,31 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           if (!(frame instanceof Fr)) fail("E-TYPE", `${alias} is not a Frame.`);
           const compiled = frame.sql(now ? { now } : {});
           const advice = frame.advise();
-          io.stdout(`ok   ${alias}  plan=${compiled.planHash.slice(0, 12)}  params=${compiled.unbound.length}  advisories=${advice.length}`);
+          const ledger = frame.ledger();
+          if (requireCausal) {
+            const causalLaw = ledger.laws.find((l) => l.law.kind === "causal")?.law;
+            const cert = frame.checkCausal({
+              granularity: causalLaw?.kind === "causal" ? causalLaw.granularity : "time",
+              ...(causalLaw?.kind === "causal" && causalLaw.allowLookahead?.length
+                ? { allowLookahead: causalLaw.allowLookahead }
+                : {}),
+            });
+            if (!cert.ok) {
+              const why = cert.violations[0]?.reason ?? `plan contains ${cert.opaque.length} opaque node(s)`;
+              fail("E-LAW", `Failed --require-causal: ${why}`);
+            }
+          }
+          if (noAssumptions) {
+            const bad = ledger.entries.filter((e) => e.verdict === "assumed" || e.verdict === "opaque");
+            if (bad.length > 0) {
+              fail("E-LAW", `Failed --no-assumptions (${bad.length} assumed/opaque ledger entry(ies)): ${bad[0]!.what}`);
+            }
+          }
+          if (failOnAdvisory && advice.length > 0) {
+            fail("E-LAW", `Failed --fail-on-advisory (${advice.length} advisory(ies): ${advice.map((a) => a.code).join(", ")}).`);
+          }
+          const codes = advice.length ? ` [${advice.map((a) => a.code).join(", ")}]` : "";
+          io.stdout(`ok   ${alias}  plan=${compiled.planHash.slice(0, 12)}  params=${compiled.unbound.length}  advisories=${advice.length}${codes}`);
           ok++;
         } catch (err) {
           io.stderr(`FAIL ${alias}: ${err instanceof Error ? err.message : String(err)}`);

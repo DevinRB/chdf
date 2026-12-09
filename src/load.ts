@@ -171,7 +171,7 @@ const length = (...forms: readonly string[]): Shape =>
     const form = Object.keys(made).sort().join();
     if (!forms.includes(form) || (made["kind"] ?? "fixed") !== (form === "kind,months" ? "calendar" : "fixed")) refuse("duration is not in canonical form");
   });
-const FIXED = length("kind,ns");
+export const FIXED = length("kind,ns");
 const DURATION = length("kind,ns", "kind,months");
 const SORT_KEY = shape({ expr: 1, dir: among(...DIRS), nulls: among(...NULLS) });
 const order: List = { l: SORT_KEY };
@@ -203,6 +203,7 @@ const ROLE: Record<string, Type> = {
   appendOnly: flag,
   uniqueOrder: flag,
   uniqueKeys: flag,
+  assumptions: { l: text, c: true },
 };
 /** A column has one measure and one dimension: of two said of it, neither is the one meant. */
 const apart = (made: Roles): void => {
@@ -211,6 +212,12 @@ const apart = (made: Roles): void => {
     for (const [column] of made[key] ?? []) {
       if (seen.has(column)) refuse(`duplicate column ${JSON.stringify(column)} in ${key}`);
       seen.add(column);
+    }
+  }
+  if (made.assumptions !== undefined) {
+    some(made.assumptions, "assumptions");
+    for (const claim of made.assumptions) {
+      if (!claim.trim()) refuse("assumptions entries must be non-empty strings");
     }
   }
 };

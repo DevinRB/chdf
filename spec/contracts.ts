@@ -305,22 +305,37 @@ export interface NamedDimension {
   readonly description?: string;
 }
 
-/** A declared m:1 or 1:1 relation from this table to another catalog table (§4.3, decision 0082). */
-export interface TableRelation {
-  readonly name: string;
-  readonly to: { readonly database?: string; readonly table: string };
-  readonly on: readonly (readonly [left: string, right: string])[];
-  readonly expect: "1:1" | "m:1";
-  readonly how?: "left" | "inner";
-}
+/** A declared m:1 / 1:1 equi relation or point-in-time as-of relation from this table to another catalog table (§4.3, decisions 0082, 0131). */
+export type TableRelation =
+  | {
+      readonly kind?: "equi";
+      readonly name: string;
+      readonly to: { readonly database?: string; readonly table: string };
+      readonly on: readonly (readonly [left: string, right: string])[];
+      readonly expect: "1:1" | "m:1";
+      readonly how?: "left" | "inner";
+    }
+  | {
+      readonly kind: "asof";
+      readonly name: string;
+      readonly to: { readonly database?: string; readonly table: string };
+      readonly on?: readonly (readonly [left: string, right: string])[];
+      readonly time: readonly [left: string, right: string];
+      readonly direction?: "backward" | "forward";
+      readonly tolerance?: FixedDuration;
+      readonly allowExact?: boolean;
+      readonly how?: "left" | "inner";
+      readonly tieBreak?: "unique" | readonly string[];
+    };
 
-/** Semantic model overlay passed to `chdf pull` to bake measures, derived dimensions, and relations into a snapshot. */
+/** Semantic model overlay passed to `chdf pull` to bake measures, derived dimensions, relations, and roles into a snapshot. */
 export interface TableSemanticsOverlay {
   readonly database: string;
   readonly table: string;
   readonly measures?: readonly NamedMeasure[];
   readonly dimensions?: readonly NamedDimension[];
   readonly relations?: readonly TableRelation[];
+  readonly roles?: Roles;
 }
 
 export interface TableInfo {
@@ -521,6 +536,11 @@ export interface Roles {
    * supplying assumed uniqueness evidence for joins, deduplication, and total order (§8.4, decision 0108).
    */
   readonly uniqueKeys?: boolean;
+  /**
+   * Explicit modeling assumptions recorded on this frame (propagated to `ledger()` as
+   * `{ verdict: "assumed", source: "model" }` and surfaced by `advise()` as `A-MODEL-ASSUMPTION`, decision 0131).
+   */
+  readonly assumptions?: readonly string[];
 }
 
 /** Roles constrained to the columns of a known schema `S`, for `frame.withRoles`. */
@@ -640,7 +660,8 @@ export type LedgerSource =
   | "as"
   | "fn"
   | "aggFn"
-  | "sql";
+  | "sql"
+  | "model";
 
 export interface LedgerEntry {
   readonly verdict: "checked" | "assumed" | "opaque";
@@ -3082,7 +3103,9 @@ export type AdvisoryCode =
   | "A-VALUE-OUTSIDE"    // a literal outside a declared list, or an observed list that was complete (S25)
   | "A-CTE-RESCAN"       // a repeated subplan or self-join ClickHouse executes more than once (E9, §3.1)
   | "A-EWM-LARGE"        // ewm over an unpartitioned or large group where memory scales with group size (§17)
-  | "A-LC-REDUNDANT-KEY"; // eq combined with another comparison on the same LowCardinality key column (§17)
+  | "A-LC-REDUNDANT-KEY" // eq combined with another comparison on the same LowCardinality key column (§17)
+  | "A-MODEL-ASSUMPTION" // financial pack or plan annotation recorded a modeling assumption (§8.3, decision 0131)
+  | "A-NONCAUSAL";       // explicit non-causal display adjustment or assumed causality violation (§8.2, decision 0131)
 
 /** Advisories never throw. */
 export interface Advisory {
@@ -3537,6 +3560,24 @@ interface SealedEntryBase {
    * the parameter name that accepts the interactive typeahead search term (O-25, decision 0112).
    */
   readonly searchParam?: ParamName;
+  /** Static governance provenance recorded at seal time: ledger, causality check, advisories, and active roles (§12.2, decision 0131). */
+  readonly governance?: SealedGovernance;
+}
+
+/** Static governance audit summary embedded per query in `SealManifest` (§12.2, decision 0131). */
+export interface SealedGovernance {
+  readonly ledger: Ledger;
+  readonly causal: {
+    readonly ok: boolean;
+    readonly violations: readonly CausalFinding[];
+    readonly opaque: readonly NodePath[];
+    readonly allowLookahead: readonly string[];
+  };
+  readonly advisories: readonly {
+    readonly code: AdvisoryCode;
+    readonly message: string;
+  }[];
+  readonly roles: Roles;
 }
 
 /** Shape-locked: the server holds the SQL and the client sends parameters. No SQL in the manifest. */
@@ -3619,6 +3660,12 @@ export interface SealOptions {
   readonly acknowledgeCountDisclosure?: boolean;
   readonly publicOrigin?: boolean;
   readonly now?: string;
+  /** Fail sealing if any query fails `checkCausal()` (§8.2, decision 0131). */
+  readonly requireCausal?: boolean;
+  /** Fail sealing if any query's `ledger()` contains `"assumed"` or `"opaque"` entries (§8.3, decision 0131). */
+  readonly noAssumptions?: boolean;
+  /** Fail sealing if any query produces `advise()` advisories (§13, decision 0131). */
+  readonly failOnAdvisory?: boolean;
 }
 
 export type SealableQuery = AnyFrame | ((cat: Catalog<any>) => AnyFrame);
@@ -4113,13 +4160,30 @@ export declare function help(name?: string, extra?: CustomDocs): string;
 // 13. Declarative semantic model (exported from `chdf`, decisions 0082, 0097)
 // ============================================================================
 
-/** TypeScript-level relation declaration for `createModel` / `semanticOverlay`. */
-export interface RelationDef {
+/** TypeScript-level equi-join relation declaration for `createModel` / `semanticOverlay`. */
+export interface EquiRelationDef {
+  readonly kind?: "equi";
   readonly to: string | { readonly database?: string; readonly table: string };
   readonly on: string | readonly string[] | Readonly<Record<string, string>>;
   readonly expect: "1:1" | "m:1";
   readonly how?: "left" | "inner";
 }
+
+/** TypeScript-level point-in-time as-of relation declaration for `createModel` / `semanticOverlay` (decision 0131). */
+export interface AsofRelationDef {
+  readonly kind: "asof";
+  readonly to: string | { readonly database?: string; readonly table: string };
+  readonly on?: string | readonly string[] | Readonly<Record<string, string>>;
+  readonly time: readonly [left: string, right: string];
+  readonly direction?: "backward" | "forward";
+  readonly tolerance?: FixedDurationInput;
+  readonly allowExact?: boolean;
+  readonly how?: "left" | "inner";
+  readonly tieBreak?: "unique" | string | readonly string[];
+}
+
+/** TypeScript-level relation declaration for `createModel` / `semanticOverlay`. */
+export type RelationDef = EquiRelationDef | AsofRelationDef;
 
 /** Per-table semantic declarations supplied inline in TypeScript. */
 export interface TableSemanticDef<S extends Schema = Schema> {
@@ -4128,6 +4192,8 @@ export interface TableSemanticDef<S extends Schema = Schema> {
   readonly relations?: Readonly<Record<string, RelationDef>>;
   /** Columns known unique on this table, establishing §8.4 uniqueness for m:1 relation joins. */
   readonly unique?: readonly (string | readonly string[])[];
+  /** Optional table-level roles (e.g. `macro.balanceSheetRoles(...)`, `macro.vintageRoles(...)`), applied via `withRoles()` and serialized in `toOverlay()` (decision 0131). */
+  readonly roles?: ScopedRoles<keyof S & string>;
 }
 
 /** Inline semantic overlay keyed by database -> table (or table name for single-database models). */
@@ -4239,7 +4305,7 @@ export interface ModelDescription {
     readonly columns: readonly string[];
     readonly measures: readonly { readonly name: string; readonly description?: string; readonly unit?: string }[];
     readonly dimensions: readonly { readonly name: string; readonly description?: string }[];
-    readonly relations: readonly { readonly name: string; readonly to: string; readonly expect: "1:1" | "m:1" }[];
+    readonly relations: readonly { readonly name: string; readonly to: string; readonly kind?: "equi" | "asof"; readonly expect?: "1:1" | "m:1" }[];
   }[];
 }
 

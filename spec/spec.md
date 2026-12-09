@@ -800,7 +800,7 @@ Every unproven reliance is recorded in a single **ledger**, readable offline via
 
 | Verdict | Recorded entries |
 | :-- | :-- |
-| assumed | Annotated roles, retracted measure roles (`kind: "none"`), `assumedLag`, `uniqueOrder`, `uniqueKeys`, `tieBreak: "unique"`, join `expect` without `validate`, `.as(type)`, `allowLookahead` exemptions on `law.causal()`, and assumed laws |
+| assumed | Annotated roles, retracted measure roles (`kind: "none"`), `assumedLag`, `uniqueOrder`, `uniqueKeys`, `tieBreak: "unique"`, join `expect` without `validate`, `.as(type)`, `allowLookahead` exemptions on `law.causal()`, explicit modeling `assumptions` (`source: "model"`), and assumed laws |
 | opaque | Every `fn`, `aggFn`, and `sql` node |
 | checked | Laws and join validations verified by a runtime query on this execution |
 
@@ -1174,6 +1174,8 @@ Advisories use `A-` codes and never throw.
 | `A-CTE-RESCAN` | A repeated subplan or self-join that ClickHouse executes more than once without CTE materialization (E9, §3.1) | Filter before the join or union, or materialize an expensive shared subplan on the server; ClickHouse evaluates each CTE reference separately. |
 | `A-EWM-LARGE` | `ewm` over an unpartitioned or large group where memory scales linearly with group size (§17) | Partition ewm by an entity key or filter to a smaller window; ewm buffers and sorts every row of its group. |
 | `A-LC-REDUNDANT-KEY` | `eq` combined with another comparison on the same `LowCardinality` primary or sorting-key column (§17) | Remove the redundant comparison or keep only the equality; ClickHouse wraps the equality in a CAST that bypasses primary-key index pruning. |
+| `A-MODEL-ASSUMPTION` | A financial pack or plan annotation recorded an explicit modeling assumption (`withRoles({ assumptions })`, §8.3) | Review the modeling assumption in ledger() / advise(), or switch to an exact method before production deployment. |
+| `A-NONCAUSAL` | A plan carries an explicit non-causal display adjustment or an assumed causality override with look-ahead violations (§8.2) | Use a causal transform for backtests or trading signals, or inspect checkCausal() for look-ahead violations. |
 
 **`Table.meta` fields:** `queryId`, `planHash`, `complete`, `incomplete`, `order`, `approximate`, `asOf`, `cache` (which cache tier answered), `schemaDrift`, `ledger`, `advice`, `cancelled`, and `stats` (when provided by the server). Read row and byte counts are optional because browsers may not have CORS access to summary headers.
 

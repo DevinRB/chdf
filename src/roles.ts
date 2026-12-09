@@ -448,7 +448,7 @@ function checkWindowRoles(name: string, root: Node, measures: ReadonlyMap<string
     if (n.kind === "window") {
       // Snapshot sum is admitted at one instant only: over({ by }) partitioned on eventTime (decision 0057, 0090).
       const byCols = n.scope.kind === "over" ? n.scope.by.map((b) => columnOf(b)).filter((c): c is string => c !== undefined) : [];
-      const instant = n.scope.kind === "over" && eventTime !== undefined && byCols.includes(eventTime);
+      const instant = n.scope.kind === "over" && eventTime !== undefined && (byCols.includes(eventTime) || pinned.has(eventTime));
       checkAggs(name, n.body, measures, instant, new Set<string>([...pinned, ...byCols]));
       continue;
     }
@@ -490,6 +490,7 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
   }
   // Only as a key is the event time the time of every row of the group: what is about it holds of the group then, and not else.
   const asKey = bucket === undefined && roles.eventTime !== undefined && kept.has(roles.eventTime);
+  const singleInstant = asKey || (bucket === undefined && roles.eventTime !== undefined && from.pinned.has(roles.eventTime));
   for (const key of TIMED) {
     if (out[key] === undefined || asKey) continue;
     drops.push(lost(key, verb, "Requires eventTime to be a group key.", key === "tieBreakSeq" ? roles.tieBreakSeq : undefined));
@@ -504,7 +505,7 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
   const carried = new Set<string>();
   const measures: (readonly [string, Measure])[] = [];
   for (const [name, m] of node.measures) {
-    checkAggs(name, m, before, asKey, allowedCols);
+    checkAggs(name, m, before, singleInstant, allowedCols);
     if (m.kind !== "agg") continue;
     const [arg] = m.args;
     const column = columnOf(arg, "numeric");

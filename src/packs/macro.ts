@@ -637,6 +637,9 @@ export const vintageAsOf: <
           ...(rightRoles.roles.eventTime === undefined || rightRoles.inferred.includes("eventTime")
             ? { eventTime: publishedAtCol }
             : {}),
+          assumptions: Object.freeze([
+            "macro.vintageAsOf: auto-annotated knownAt on unannotated macroSeries table",
+          ]),
         })
         .untyped();
     }
