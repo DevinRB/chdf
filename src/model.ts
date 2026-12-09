@@ -11,6 +11,7 @@ import type {
   Catalog,
   CatalogOfFrames,
   CatalogTypes,
+  FixedDuration,
   Frame,
   Measure,
   ModelDescription,
@@ -19,6 +20,7 @@ import type {
   NamedMeasure,
   RelationDef,
   RequestPolicy,
+  Roles,
   RollupSpec,
   RowValue,
   Schema,
@@ -54,9 +56,10 @@ import {
 } from "./expr.ts";
 import { call, type Fr } from "./frame.ts";
 import { MAX_DEPTH, typeOf } from "./load.ts";
-import type { SortKey } from "./plan.ts";
+import type { PlanNode, SortKey } from "./plan.ts";
 import { catalogSemantics, framePinned, isFrame } from "./semantics.ts";
 import { given, takes } from "./takes.ts";
+import { fixedDuration } from "./value.ts";
 
 // ---- helpers -------------------------------------------------------------------------------
 
@@ -324,14 +327,29 @@ interface StoredDimension {
   readonly description?: string;
 }
 
-interface StoredRelation {
-  readonly name: string;
-  readonly targetDb: string;
-  readonly targetTable: string;
-  readonly on: readonly (readonly [left: string, right: string])[];
-  readonly expect: "1:1" | "m:1";
-  readonly how: "left" | "inner";
-}
+type StoredRelation =
+  | {
+      readonly kind: "equi";
+      readonly name: string;
+      readonly targetDb: string;
+      readonly targetTable: string;
+      readonly on: readonly (readonly [left: string, right: string])[];
+      readonly expect: "1:1" | "m:1";
+      readonly how: "left" | "inner";
+    }
+  | {
+      readonly kind: "asof";
+      readonly name: string;
+      readonly targetDb: string;
+      readonly targetTable: string;
+      readonly on: readonly (readonly [left: string, right: string])[];
+      readonly time: readonly [left: string, right: string];
+      readonly direction: "backward" | "forward";
+      readonly tolerance?: FixedDuration;
+      readonly allowExact: boolean;
+      readonly how: "left" | "inner";
+      readonly tieBreak?: "unique" | readonly string[];
+    };
 
 interface ModelTableEntry {
   readonly database: string;
@@ -340,6 +358,7 @@ interface ModelTableEntry {
   readonly measures: ReadonlyMap<string, StoredMeasure>;
   readonly dimensions: ReadonlyMap<string, StoredDimension>;
   readonly relations: ReadonlyMap<string, StoredRelation>;
+  readonly roles?: Roles;
 }
 
 interface ModelInternals {
@@ -368,28 +387,83 @@ function resolveTable(internals: ModelInternals, name: string): ModelTableEntry 
   return fail("E-NAME", `Unknown model table ${JSON.stringify(name)}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
 }
 
+function parseRelationOn(
+  relName: string,
+  rawOn: string | readonly (string | readonly [string, string])[] | Readonly<Record<string, string>> | undefined,
+): (readonly [string, string])[] {
+  if (rawOn === undefined) return [];
+  if (typeof rawOn === "string") return [[ident(rawOn), ident(rawOn)]];
+  if (Array.isArray(rawOn)) {
+    return rawOn.map((entry) =>
+      Array.isArray(entry) ? ([ident(entry[0]), ident(entry[1])] as const) : ([ident(entry), ident(entry)] as const),
+    );
+  }
+  return plainEntries(rawOn, `Relation ${JSON.stringify(relName)} on`).map(([l, r]) => [ident(l), ident(r)] as const);
+}
+
 function normalizeRelation(database: string, relName: string, def: RelationDef | TableRelation): StoredRelation {
   ident(relName);
   const to = typeof def.to === "string" ? { database, table: def.to } : { database: def.to.database ?? database, table: def.to.table };
   ident(to.database);
   ident(to.table);
+  const how = def.how ?? "left";
+  if (how !== "left" && how !== "inner") fail("E-TYPE", `Relation ${JSON.stringify(relName)} has invalid join how ${JSON.stringify(how)}.`);
+
+  if (def.kind === "asof") {
+    given(def, `Relation ${JSON.stringify(relName)}`, "kind", "name", "to", "on", "time", "direction", "tolerance", "allowExact", "how", "tieBreak");
+    if (!Array.isArray(def.time) || def.time.length !== 2) {
+      fail("E-TYPE", `Asof relation ${JSON.stringify(relName)} requires time: [leftCol, rightCol].`);
+    }
+    const time: readonly [string, string] = Object.freeze([ident(def.time[0]), ident(def.time[1])] as const);
+    const direction = def.direction ?? "backward";
+    if (direction !== "backward" && direction !== "forward") {
+      fail("E-TYPE", `Asof relation ${JSON.stringify(relName)} direction must be "backward" or "forward", got ${JSON.stringify(direction)}.`);
+    }
+    const allowExact = def.allowExact ?? true;
+    if (typeof allowExact !== "boolean") {
+      fail("E-TYPE", `Asof relation ${JSON.stringify(relName)} allowExact must be boolean.`);
+    }
+    let tolerance: FixedDuration | undefined;
+    if (def.tolerance !== undefined) {
+      tolerance =
+        typeof def.tolerance === "object" && def.tolerance !== null && "kind" in def.tolerance && (def.tolerance as FixedDuration).kind === "fixed"
+          ? Object.freeze({ kind: "fixed" as const, ns: (def.tolerance as FixedDuration).ns })
+          : fixedDuration(def.tolerance);
+    }
+    let tieBreak: "unique" | readonly string[] | undefined;
+    if (def.tieBreak !== undefined) {
+      tieBreak =
+        def.tieBreak === "unique"
+          ? "unique"
+          : Array.isArray(def.tieBreak)
+            ? Object.freeze(def.tieBreak.map(ident))
+            : Object.freeze([ident(def.tieBreak as string)]);
+    }
+    const on = parseRelationOn(relName, def.on);
+    return Object.freeze({
+      kind: "asof" as const,
+      name: relName,
+      targetDb: to.database,
+      targetTable: to.table,
+      on: Object.freeze(on),
+      time,
+      direction,
+      ...(tolerance !== undefined ? { tolerance } : {}),
+      allowExact,
+      how,
+      ...(tieBreak !== undefined ? { tieBreak } : {}),
+    });
+  }
+
+  if (def.kind !== undefined && def.kind !== "equi") {
+    fail("E-TYPE", `Relation ${JSON.stringify(relName)} has unsupported kind ${JSON.stringify(def.kind)}.`);
+  }
   if (def.expect !== "1:1" && def.expect !== "m:1") {
     return fail("E-ROLE", `Relation ${JSON.stringify(relName)} has expect ${JSON.stringify(def.expect)}: declarative relations must be "m:1" or "1:1" to prevent fan-out.`);
   }
-  const how = def.how ?? "left";
-  if (how !== "left" && how !== "inner") fail("E-TYPE", `Relation ${JSON.stringify(relName)} has invalid join how ${JSON.stringify(how)}.`);
-  let on: (readonly [string, string])[];
-  if (typeof def.on === "string") {
-    on = [[ident(def.on), ident(def.on)]];
-  } else if (Array.isArray(def.on)) {
-    on = def.on.map((entry) =>
-      Array.isArray(entry) ? ([ident(entry[0]), ident(entry[1])] as const) : ([ident(entry), ident(entry)] as const),
-    );
-  } else {
-    on = plainEntries(def.on, `Relation ${JSON.stringify(relName)} on`).map(([l, r]) => [ident(l), ident(r)] as const);
-  }
+  const on = parseRelationOn(relName, def.on);
   if (!on.length) fail("E-TYPE", `Relation ${JSON.stringify(relName)} must name at least one join key.`);
-  return Object.freeze({ name: relName, targetDb: to.database, targetTable: to.table, on: Object.freeze(on), expect: def.expect, how });
+  return Object.freeze({ kind: "equi" as const, name: relName, targetDb: to.database, targetTable: to.table, on: Object.freeze(on), expect: def.expect, how });
 }
 
 function evalDefRecord(
@@ -495,6 +569,14 @@ function expandRelations(
     // Determine the minimal column set needed from `target.frame` at this hop.
     const needed = new Set<string>();
     for (const [, rk] of rel.on) needed.add(rk);
+    const asofTieBreak =
+      rel.kind === "asof"
+        ? rel.tieBreak ?? (target.frame.roles().roles.tieBreakSeq ? [target.frame.roles().roles.tieBreakSeq!] : "unique")
+        : undefined;
+    if (rel.kind === "asof") {
+      needed.add(rel.time[1]);
+      if (Array.isArray(asofTieBreak)) for (const tb of asofTieBreak) needed.add(tb);
+    }
     for (const leaf of leavesByPrefix.get(prefix) ?? []) {
       const dim = target.dimensions.get(leaf);
       if (dim) for (const col of nodeCols(dim.node)) needed.add(col);
@@ -502,12 +584,15 @@ function expandRelations(
     }
     for (const childRelName of childrenByPrefix.get(prefix) ?? []) {
       const childRel = target.relations.get(childRelName);
-      if (childRel) for (const [lk] of childRel.on) needed.add(lk);
+      if (childRel) {
+        for (const [lk] of childRel.on) needed.add(lk);
+        if (childRel.kind === "asof") needed.add(childRel.time[0]);
+      }
     }
     const available = new Set(target.frame.cols.map((c) => c.name));
     const keep = target.frame.cols.map((c) => c.name).filter((name) => needed.has(name));
     const rightFrame =
-      target.frame.cols.length > 0 && keep.length > 0 && keep.length < target.frame.cols.length && rel.on.every(([, rk]) => available.has(rk))
+      target.frame.cols.length > 0 && keep.length > 0 && keep.length < target.frame.cols.length && rel.on.every(([, rk]) => available.has(rk)) && (rel.kind !== "asof" || available.has(rel.time[1]))
         ? target.frame.select(...keep)
         : target.frame;
 
@@ -521,25 +606,76 @@ function expandRelations(
     }
     const suffix = `__${prefix.replaceAll(".", "__")}`;
     const leftNames = new Set(current.cols.map((c) => c.name));
-    // §8.4 / #168 Part 4: probe without `expect` so bind.ts checks rightFrame's actual uniqueness evidence;
-    // refuse any potential fan-out join with E-LAW instead of advising.
-    const probe = current.join(rightFrame, { on: onMap, how: rel.how, suffix });
-    const fanout = probe.advise().find((a) => a.code === "A-FANOUT");
-    if (fanout) {
-      const rkList = rel.on.map(([, rk]) => rk).join(", ");
-      return fail(
-        "E-LAW",
-        `Relation ${JSON.stringify(relName)} to ${tableKey(target.database, target.table)} has no uniqueness evidence on [${rkList}] (§8.4): summarize() refuses potential fan-out joins that would multiply measures.`,
-        { suggestion: `Annotate ${target.table} with entityKeys and uniqueKeys: true, declare unique: [${JSON.stringify(rel.on.map(([, rk]) => rk))}] in createModel(), or prove it with law.unique() / latestBy().` },
-      );
+    let rightColsOut = rightFrame.cols;
+    const origToJoinedRight = new Map<string, string>();
+    if (rel.kind === "asof") {
+      const actualLeftTime = parent.colMap ? parent.colMap.get(rel.time[0]) ?? rel.time[0] : rel.time[0];
+      const asofOn: string[] = [];
+      let asofRight = rightFrame;
+      let actualRightTime = rel.time[1];
+      let actualTieBreak: readonly string[] | "unique" = asofTieBreak!;
+      const renameMap: Record<string, string> = Object.create(null);
+      const rightNames = new Set(rightFrame.cols.map((c) => c.name));
+      const rightKeySet = new Set(rel.on.map(([, rk]) => rk));
+      const targetLeftKeys = new Set<string>();
+      for (const [lk, rk] of rel.on) {
+        const actualLeft = parent.colMap ? parent.colMap.get(lk) ?? lk : lk;
+        asofOn.push(actualLeft);
+        targetLeftKeys.add(actualLeft);
+        if (rk !== actualLeft) {
+          renameMap[rk] = actualLeft;
+          origToJoinedRight.set(rk, actualLeft);
+        }
+      }
+      // If a non-key right column collides with a renamed key target, move it out of the way first.
+      for (const name of rightNames) {
+        if (!rightKeySet.has(name) && targetLeftKeys.has(name)) {
+          let fresh = `${name}${suffix}_col`;
+          while (rightNames.has(fresh) || targetLeftKeys.has(fresh)) fresh += "_";
+          renameMap[name] = fresh;
+          origToJoinedRight.set(name, fresh);
+        }
+      }
+      if (Object.keys(renameMap).length > 0) {
+        asofRight = rightFrame.rename(renameMap);
+        actualRightTime = origToJoinedRight.get(actualRightTime) ?? actualRightTime;
+        if (Array.isArray(actualTieBreak)) {
+          actualTieBreak = actualTieBreak.map((tb) => origToJoinedRight.get(tb) ?? tb);
+        }
+        rightColsOut = rightFrame.cols;
+      }
+      current = current.asofJoin(asofRight, {
+        ...(asofOn.length ? { on: asofOn } : {}),
+        time: [actualLeftTime, actualRightTime],
+        how: rel.how,
+        direction: rel.direction,
+        allowExact: rel.allowExact,
+        ...(rel.tolerance ? { tolerance: `${rel.tolerance.ns}ns` } : {}),
+        tieBreak: actualTieBreak,
+        suffix,
+      });
+    } else {
+      // §8.4 / #168 Part 4: probe without `expect` so bind.ts checks rightFrame's actual uniqueness evidence;
+      // refuse any potential fan-out join with E-LAW instead of advising.
+      const probe = current.join(rightFrame, { on: onMap, how: rel.how, suffix });
+      const fanout = probe.advise().find((a) => a.code === "A-FANOUT");
+      if (fanout) {
+        const rkList = rel.on.map(([, rk]) => rk).join(", ");
+        return fail(
+          "E-LAW",
+          `Relation ${JSON.stringify(relName)} to ${tableKey(target.database, target.table)} has no uniqueness evidence on [${rkList}] (§8.4): summarize() refuses potential fan-out joins that would multiply measures.`,
+          { suggestion: `Annotate ${target.table} with entityKeys and uniqueKeys: true, declare unique: [${JSON.stringify(rel.on.map(([, rk]) => rk))}] in createModel(), or prove it with law.unique() / latestBy().` },
+        );
+      }
+      current = current.join(rightFrame, { on: onMap, how: rel.how, expect: rel.expect, suffix });
     }
-    current = current.join(rightFrame, { on: onMap, how: rel.how, expect: rel.expect, suffix });
     const colMap = new Map<string, string>();
-    for (const col of rightFrame.cols) {
+    for (const col of rightColsOut) {
       if (rightKeyToLeft.has(col.name)) {
         colMap.set(col.name, rightKeyToLeft.get(col.name)!);
       } else {
-        colMap.set(col.name, leftNames.has(col.name) ? `${col.name}${suffix}` : col.name);
+        const rightName = origToJoinedRight.get(col.name) ?? col.name;
+        colMap.set(col.name, leftNames.has(rightName) ? `${rightName}${suffix}` : rightName);
       }
     }
     const rec = { entry: target, colMap };
@@ -840,14 +976,46 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
       }
     } else if (role.kind === "snapshot") {
       const missingKey = role.entityKey.find((k) => !bySet.has(k));
-      if (missingKey !== undefined) {
-        return fail(
-          "E-ROLE",
-          `Snapshot measure ${JSON.stringify(colName)} has entityKey [${role.entityKey.join(", ")}], which is not covered by rollup() keys [${byItems.join(", ")}]: a snapshot cannot be collapsed across entities with last() (spec §8.1).`,
-          { suggestion: `Include ${role.entityKey.map((k) => JSON.stringify(k)).join(", ")} in by, or collapse per entity before aggregating.` },
-        );
+      if (missingKey === undefined) {
+        measureRecord[colName] = frame.col(colName).last();
+      } else {
+        const et = roles.eventTime;
+        const wherePinsEt = (): boolean => {
+          if (et === undefined || spec.where === undefined) return false;
+          const items = Array.isArray(spec.where) ? spec.where : [spec.where];
+          for (const item of items) {
+            if (isPlainRecord(item)) {
+              if (et in item && item[et] !== undefined) {
+                try {
+                  if (framePinned(frame.filter({ [et]: item[et] })).has(et)) return true;
+                } catch {
+                  // ignore if unresolvable
+                }
+              }
+            } else {
+              try {
+                if (framePinned(frame.filter(item)).has(et)) return true;
+              } catch {
+                // ignore if predicate references relation columns
+              }
+            }
+          }
+          return false;
+        };
+        const singleInstant =
+          spec.every === undefined &&
+          et !== undefined &&
+          (bySet.has(et) || framePinned(frame).has(et) || wherePinsEt());
+        if (singleInstant) {
+          measureRecord[colName] = frame.col(colName).sum();
+        } else {
+          return fail(
+            "E-ROLE",
+            `Snapshot measure ${JSON.stringify(colName)} has entityKey [${role.entityKey.join(", ")}], which is not covered by rollup() keys [${byItems.join(", ")}]: a snapshot cannot be collapsed across entities without eventTime in by or pinned to a single instant (spec §8.1).`,
+            { suggestion: `Include ${role.entityKey.map((k) => JSON.stringify(k)).join(", ")} in by, or include eventTime${et ? ` ${JSON.stringify(et)}` : ""} in by (or pin it via where) to sum across entities at a single instant.` },
+          );
+        }
       }
-      measureRecord[colName] = frame.col(colName).last();
     } else if (role.kind === "nonAdditive") {
       return fail(
         "E-ROLE",
@@ -1168,7 +1336,7 @@ function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
       if (tablesObj === undefined) continue;
       for (const [tName, def] of plainEntries(tablesObj, `ModelOverlay.${dbName}`)) {
         if (def === undefined) continue;
-        given(def, `ModelOverlay.${dbName}.${tName}`, "measures", "dimensions", "relations", "unique");
+        given(def, `ModelOverlay.${dbName}.${tName}`, "measures", "dimensions", "relations", "unique", "roles");
         overMap.set(tableKey(dbName, tName), def as TableSemanticDef<any>);
       }
     }
@@ -1186,8 +1354,13 @@ function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
       const snap = snapByKey.get(key);
       const over = overMap.get(key);
 
-      // Apply optional declared uniqueness laws so §8.4 proof recognizes m:1 relation targets transparently.
+      // Apply optional declared roles and uniqueness laws so §8.1/§8.4 recognize them transparently.
       let frame: Fr = rawFrame as Fr;
+      let declaredRoles: Roles | undefined;
+      if (over?.roles !== undefined) {
+        frame = frame.withRoles(over.roles);
+        declaredRoles = (frame.node as Extract<PlanNode, { kind: "annotate" }>).roles;
+      }
       for (const u of over?.unique ?? []) {
         const cols = Array.isArray(u) ? u : [u];
         frame = frame.expect(law.unique(...cols), { assume: true });
@@ -1226,7 +1399,15 @@ function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
         }
       }
 
-      const entry: ModelTableEntry = Object.freeze({ database: dbName, table: tName, frame, measures, dimensions, relations });
+      const entry: ModelTableEntry = Object.freeze({
+        database: dbName,
+        table: tName,
+        frame,
+        measures,
+        dimensions,
+        relations,
+        ...(declaredRoles !== undefined ? { roles: declaredRoles } : {}),
+      });
       byKey.set(key, entry);
       const list = byShort.get(tName) ?? [];
       list.push(entry);
@@ -1245,6 +1426,13 @@ function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
       const target = byKey.get(tableKey(rel.targetDb, rel.targetTable));
       if (!target) fail("E-NAME", `Relation ${JSON.stringify(rel.name)} on ${tableKey(entry.database, entry.table)} targets unknown table ${JSON.stringify(tableKey(rel.targetDb, rel.targetTable))}.`);
       for (const [, rk] of rel.on) target!.frame.col(rk);
+      if (rel.kind === "asof") {
+        entry.frame.col(rel.time[0]);
+        target!.frame.col(rel.time[1]);
+        if (Array.isArray(rel.tieBreak)) {
+          for (const tb of rel.tieBreak) target!.frame.col(tb);
+        }
+      }
     }
   }
 
@@ -1254,7 +1442,7 @@ function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
 function serializeInternals(internals: ModelInternals): readonly TableSemanticsOverlay[] {
   const out: TableSemanticsOverlay[] = [];
   for (const entry of internals.ordered) {
-    if (!entry.measures.size && !entry.dimensions.size && !entry.relations.size) continue;
+    if (!entry.measures.size && !entry.dimensions.size && !entry.relations.size && !entry.roles) continue;
     const measures: NamedMeasure[] = [...entry.measures.values()].map((m) =>
       Object.freeze({ name: m.name, expr: m.node, ...(m.description ? { description: m.description } : {}), ...(m.unit ? { unit: m.unit } : {}) }),
     );
@@ -1262,13 +1450,26 @@ function serializeInternals(internals: ModelInternals): readonly TableSemanticsO
       Object.freeze({ name: d.name, expr: d.node, ...(d.description ? { description: d.description } : {}) }),
     );
     const relations: TableRelation[] = [...entry.relations.values()].map((r) =>
-      Object.freeze({
-        name: r.name,
-        to: Object.freeze(r.targetDb === entry.database ? { table: r.targetTable } : { database: r.targetDb, table: r.targetTable }),
-        on: r.on,
-        expect: r.expect,
-        ...(r.how !== "left" ? { how: r.how } : {}),
-      }),
+      r.kind === "asof"
+        ? Object.freeze({
+            kind: "asof" as const,
+            name: r.name,
+            to: Object.freeze(r.targetDb === entry.database ? { table: r.targetTable } : { database: r.targetDb, table: r.targetTable }),
+            ...(r.on.length ? { on: r.on } : {}),
+            time: r.time,
+            ...(r.direction !== "backward" ? { direction: r.direction } : {}),
+            ...(r.tolerance !== undefined ? { tolerance: r.tolerance } : {}),
+            ...(r.allowExact === false ? { allowExact: false } : {}),
+            ...(r.how !== "left" ? { how: r.how } : {}),
+            ...(r.tieBreak !== undefined ? { tieBreak: r.tieBreak } : {}),
+          })
+        : Object.freeze({
+            name: r.name,
+            to: Object.freeze(r.targetDb === entry.database ? { table: r.targetTable } : { database: r.targetDb, table: r.targetTable }),
+            on: r.on,
+            expect: r.expect,
+            ...(r.how !== "left" ? { how: r.how } : {}),
+          }),
     );
     out.push(
       Object.freeze({
@@ -1277,6 +1478,7 @@ function serializeInternals(internals: ModelInternals): readonly TableSemanticsO
         ...(measures.length ? { measures: Object.freeze(measures) } : {}),
         ...(dimensions.length ? { dimensions: Object.freeze(dimensions) } : {}),
         ...(relations.length ? { relations: Object.freeze(relations) } : {}),
+        ...(entry.roles ? { roles: entry.roles } : {}),
       }),
     );
   }
@@ -1293,7 +1495,13 @@ function describeInternals(internals: ModelInternals): ModelDescription {
           columns: Object.freeze(e.frame.cols.map((c) => c.name)),
           measures: Object.freeze([...e.measures.values()].map((m) => Object.freeze({ name: m.name, ...(m.description ? { description: m.description } : {}), ...(m.unit ? { unit: m.unit } : {}) }))),
           dimensions: Object.freeze([...e.dimensions.values()].map((d) => Object.freeze({ name: d.name, ...(d.description ? { description: d.description } : {}) }))),
-          relations: Object.freeze([...e.relations.values()].map((r) => Object.freeze({ name: r.name, to: tableKey(r.targetDb, r.targetTable), expect: r.expect }))),
+          relations: Object.freeze(
+            [...e.relations.values()].map((r) =>
+              r.kind === "asof"
+                ? Object.freeze({ name: r.name, to: tableKey(r.targetDb, r.targetTable), kind: "asof" as const })
+                : Object.freeze({ name: r.name, to: tableKey(r.targetDb, r.targetTable), expect: r.expect }),
+            ),
+          ),
         }),
       ),
     ),

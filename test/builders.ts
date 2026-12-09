@@ -82,6 +82,7 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
       appendOnly: true,
       uniqueOrder: false,
       uniqueKeys: true,
+      assumptions: ["model: sample assumption"],
     }),
   "the latest by an expression": () => probe.latestBy({ key: "s", orderBy: probe.c.ts }),
   "reductions with every option left out": () =>

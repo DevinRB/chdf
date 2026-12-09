@@ -1406,6 +1406,7 @@ assert<Equal<typeof m2Diff.c.weeks, Expr<TFloat, true>>>();
 // ---- M2 ergonomics batch 2: Roles.uniqueKeys (#195) & numbered t.Enum/Enum8/Enum16 (#211, decision 0108) ----
 
 assert<Equal<"uniqueKeys" extends LedgerSource ? true : false, true>>();
+assert<Equal<"model" extends LedgerSource ? true : false, true>>();
 const keyedTbl = tableRef("m", "items", {
   id: t.UInt32,
   eAuto: t.Enum({ b: 1, a: 2, c: -3 }),
@@ -1413,7 +1414,7 @@ const keyedTbl = tableRef("m", "items", {
   e8Map: t.Enum8({ low: -128, high: 127 }),
   e16Seq: t.Enum16("p", "q"),
   e16Map: t.Enum16({ min: -32768, max: 32767 }),
-}).withRoles({ entityKeys: ["id"], uniqueKeys: true });
+}).withRoles({ entityKeys: ["id"], uniqueKeys: true, assumptions: ["test: model assumption"] });
 type KeyedTbl = typeof keyedTbl extends Frame<infer S> ? S : never;
 assert<Equal<KeyedTbl["eAuto"], ColType<TEnum<"a" | "b" | "c">, false>>>();
 assert<Equal<KeyedTbl["e8Seq"], ColType<TEnum<"x" | "y">, false>>>();
@@ -1524,7 +1525,27 @@ const aggCurated = httpFrame.agg((r) => ({
 }));
 assert<Equal<typeof httpFiltered, typeof httpFrame>>();
 
-const m2Ergonomics = [m2Now, m2Rounded, m2RoundedAgg, m2Concat, m2Diff, keyedTbl, m3StrParams, m3SafDtype, m3DictFrame, m3WindowDiscovery, whenBare, localExpanded, httpFiltered, fnCurated, aggCurated];
+// Decision 0131 (#396): governance provenance, SealedGovernance, strict seal flags, model roles & asof relations.
+assert<"A-MODEL-ASSUMPTION" extends import("./contracts").AdvisoryCode ? true : false>();
+assert<"A-NONCAUSAL" extends import("./contracts").AdvisoryCode ? true : false>();
+const govSealOpts: import("./contracts").SealOptions = {
+  target: "handlers",
+  requireCausal: true,
+  noAssumptions: true,
+  failOnAdvisory: true,
+};
+type ManifestGov = import("./contracts").SealManifest["queries"][number]["governance"];
+assert<Equal<ManifestGov, import("./contracts").SealedGovernance | undefined>>();
+const asofRel: import("./contracts").AsofRelationDef = {
+  kind: "asof",
+  to: { table: "fx_rates" },
+  on: ["ccy"],
+  time: ["date", "rate_date"],
+  direction: "backward",
+  tolerance: "7d",
+  allowExact: true,
+};
+const m2Ergonomics = [m2Now, m2Rounded, m2RoundedAgg, m2Concat, m2Diff, keyedTbl, m3StrParams, m3SafDtype, m3DictFrame, m3WindowDiscovery, whenBare, localExpanded, httpFiltered, fnCurated, aggCurated, govSealOpts, asofRel];
 
 export {
   forged,

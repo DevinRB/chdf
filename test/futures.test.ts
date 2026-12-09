@@ -1407,5 +1407,39 @@ test("§5.1, §5.3, §5.4, §5.5, L1, L11, S1, S17 [fixture]: Decision 0130 (#39
   assert.ok(z24 > 2.4 && num(seasRows[4]!["s_seasonal_pct"]) > 0.99 && num(seasRows[4]!["s_seasonal_pct"]) < 1.0);
 });
 
+test("§8.2, §8.3, §13, L11 [fixture]: Decision 0131 (#396) futures.panamaAdjust emits A-NONCAUSAL, A-MODEL-ASSUMPTION, and model ledger entry even without eventTime", () => {
+  const plainBars = tableRef(DB, "fut_396", {
+    root: t.String,
+    date: t.Date,
+    contract: t.String,
+    close: t.Float64,
+    prev_close: t.Float64,
+  }).expect(law.unique("root", "date"), { assume: true });
 
+  const pan = plainBars.pipe(
+    panamaAdjust({
+      close: "close",
+      contract: "contract",
+      prevContractClose: "prev_close",
+      by: "root",
+      orderBy: "date",
+    }),
+  );
 
+  const modelEntries = pan.ledger().entries.filter((e) => e.source === "model");
+  assert.equal(modelEntries.length, 1);
+  assert.equal(modelEntries[0]!.verdict, "assumed");
+  assert.match(modelEntries[0]!.what, /futures\.panamaAdjust: backward additive roll shift uses future roll gaps \(non-causal display series\)/);
+
+  const codes = pan.advise().map((a) => a.code);
+  assert.ok(codes.includes("A-MODEL-ASSUMPTION"), `expected A-MODEL-ASSUMPTION in ${JSON.stringify(codes)}`);
+  assert.ok(codes.includes("A-NONCAUSAL"), `expected A-NONCAUSAL in ${JSON.stringify(codes)}`);
+
+  // Even without an eventTime role, checkCausal() flags the explicit non-causal display adjustment!
+  const cert = pan.checkCausal();
+  assert.equal(cert.ok, false);
+  assert.ok(cert.violations.some((v) => v.reason.includes("panamaAdjust")));
+
+  // Safe-mode IR round-trip preserves plan hash.
+  assert.equal(planHash(loadPlan(canonicalize(pan.toIR()), { mode: "safe" })), planHash(pan.toIR()));
+});

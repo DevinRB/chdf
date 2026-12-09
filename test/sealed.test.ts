@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { build } from "esbuild";
-import { catalog, ChdfError, param, sql, t, tableRef } from "../src/index.ts";
+import { catalog, ChdfError, law, param, sql, t, tableRef } from "../src/index.ts";
 import { runCli } from "../src/cli.ts";
 import { pruneHashes, seal } from "../src/seal.ts";
 import { bindSealedParams, createEndpointTransport, createSealedClient, verifyManifest } from "../src/sealed.ts";
@@ -759,3 +759,144 @@ test("§12.2 [fixture]: live ClickHouse execution of sealed queries (views DDL, 
     await execHttp(`DROP DATABASE IF EXISTS ${testDb}`);
   }
 });
+
+test("§8.2, §8.3, §12.2, L11 [fixture]: Decision 0131 (#396) SealManifest governance block, chdf check advisory codes, and strict governance flags on seal() / chdf check / chdf seal", async () => {
+  const bars = tableRef("mkt", "bars", {
+    sym: t.String,
+    ts: t.DateTime("UTC"),
+    px: t.Float64,
+  }).withRoles({ entityKeys: ["sym"], eventTime: "ts", uniqueOrder: true });
+
+  // 1. Clean causal query vs query with model assumption vs non-causal query
+  const cleanQ = tableRef("mkt", "clean", { id: t.UInt32, px: t.Float64 }).filter((r) => r.px.gt(0)).select("id", "px");
+  const assumedQ = bars
+    .withRoles({ assumptions: ["custom.model: diagonal vol proxy"] })
+    .select("sym", "ts", "px");
+  const nonCausalQ = bars
+    .assign((r) => ({ next_px: r.px.shift(-1, { by: ["sym"], orderBy: ["ts"] }) }))
+    .select("sym", "ts", "next_px");
+  const exemptedNonCausalQ = bars
+    .assign((r) => ({ next_px_exempt: r.px.shift(-1, { by: ["sym"], orderBy: ["ts"] }) }))
+    .select("sym", "ts", "next_px_exempt")
+    .expect(law.causal({ allowLookahead: ["next_px_exempt"] }));
+
+  // Seal populates `governance` (`ledger`, `causal`, `advisories`, `roles`) and round-trips through verifyManifest.
+  const sealed = seal(
+    { clean: cleanQ, assumed: assumedQ, non_causal: nonCausalQ, exempted: exemptedNonCausalQ },
+    { target: "handlers" },
+  );
+  const verified = verifyManifest(JSON.parse(JSON.stringify(sealed.manifest)));
+  const byAlias = Object.fromEntries(verified.queries.map((q) => [q.alias, q]));
+
+  assert.equal(byAlias["clean"]!.governance!.causal.ok, true);
+  assert.deepEqual(byAlias["clean"]!.governance!.ledger.entries, []);
+  assert.deepEqual(byAlias["clean"]!.governance!.advisories, []);
+
+  assert.equal(byAlias["assumed"]!.governance!.causal.ok, true);
+  assert.equal(byAlias["assumed"]!.governance!.ledger.entries.length, 1);
+  assert.equal(byAlias["assumed"]!.governance!.ledger.entries[0]!.source, "model");
+  assert.deepEqual(
+    byAlias["assumed"]!.governance!.advisories.map((a) => a.code),
+    ["A-MODEL-ASSUMPTION"],
+  );
+  assert.equal(byAlias["assumed"]!.governance!.roles.eventTime, "ts");
+  assert.ok(Object.isFrozen(byAlias["assumed"]!.governance), "governance block must be deeply frozen");
+
+  assert.equal(byAlias["non_causal"]!.governance!.causal.ok, false);
+  assert.ok(byAlias["non_causal"]!.governance!.causal.violations.length > 0);
+
+  assert.equal(byAlias["exempted"]!.governance!.causal.ok, true);
+  assert.deepEqual(byAlias["exempted"]!.governance!.causal.allowLookahead, ["next_px_exempt"]);
+
+  // Backward compatibility: manifests omitting `governance` still pass verifyManifest().
+  const legacyRaw = JSON.parse(JSON.stringify(sealed.manifest));
+  for (const q of legacyRaw.queries) delete q.governance;
+  const legacyVerified = verifyManifest(legacyRaw);
+  assert.equal(legacyVerified.queries[0]!.governance, undefined);
+
+  // L11 security: prototype pollution or unexpected keys inside `governance` are refused with E-IR.
+  const pollutedGov = JSON.parse(JSON.stringify(sealed.manifest));
+  pollutedGov.queries[0].governance.extra = 1;
+  assert.equal(refusal(() => verifyManifest(pollutedGov)).code, "E-IR");
+  const protoGov = JSON.parse(JSON.stringify(sealed.manifest));
+  protoGov.queries[0].governance.roles = JSON.parse('{"__proto__":{"polluted":true}}');
+  assert.equal(refusal(() => verifyManifest(protoGov)).code, "E-IR");
+
+  // 2. Programmatic seal() strict governance flags
+  assert.doesNotThrow(() => seal({ clean: cleanQ }, { target: "handlers", requireCausal: true, noAssumptions: true, failOnAdvisory: true }));
+  assert.equal(refusal(() => seal({ non_causal: nonCausalQ }, { target: "handlers", requireCausal: true })).code, "E-LAW");
+  assert.doesNotThrow(() => seal({ exempted: exemptedNonCausalQ }, { target: "handlers", requireCausal: true }));
+  assert.equal(refusal(() => seal({ assumed: assumedQ }, { target: "handlers", noAssumptions: true })).code, "E-LAW");
+  assert.equal(refusal(() => seal({ assumed: assumedQ }, { target: "handlers", failOnAdvisory: true })).code, "E-LAW");
+
+  // 3. CLI `chdf check` prints advisory codes and enforces --require-causal, --no-assumptions, --fail-on-advisory on BOTH `check` and `seal`!
+  const dir = mkdtempSync(join(tmpdir(), "chdf-gov-cli-"));
+  try {
+    const cleanMod = join(dir, "clean.mjs");
+    const assumedMod = join(dir, "assumed.mjs");
+    const nonCausalMod = join(dir, "noncausal.mjs");
+    const idxPath = JSON.stringify(join(process.cwd(), "src/index.ts"));
+    const futPath = JSON.stringify(join(process.cwd(), "src/packs/futures.ts"));
+
+    writeFileSync(
+      cleanMod,
+      [
+        `import { tableRef, t } from ${idxPath};`,
+        `const tbl = tableRef("mkt", "clean", { id: t.UInt32, px: t.Float64 });`,
+        `export const queries = { clean: tbl.filter((r) => r.px.gt(0)).select("id", "px") };`,
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      assumedMod,
+      [
+        `import { tableRef, t } from ${idxPath};`,
+        `const tbl = tableRef("mkt", "a", { id: t.UInt32, px: t.Float64 }).withRoles({ assumptions: ["test.model: flat curve proxy"] });`,
+        `export const queries = { assumed: tbl.select("id", "px") };`,
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      nonCausalMod,
+      [
+        `import { tableRef, t, law } from ${idxPath};`,
+        `import { panamaAdjust } from ${futPath};`,
+        `const bars = tableRef("fut", "bars", { root: t.String, date: t.Date, contract: t.String, close: t.Float64, prev_close: t.Float64 }).expect(law.unique("root", "date"), { assume: true });`,
+        `export const queries = { panama: bars.pipe(panamaAdjust({ close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", orderBy: "date" })) };`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const runCapture = async (args: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runCli(args, { stdout: (s) => out.push(s), stderr: (s) => err.push(s) });
+      return { code, out: out.join("\n"), err: err.join("\n") };
+    };
+
+    // Clean module passes all strict flags on both `check` and `seal` (and flag ordering before/after positional works!).
+    const okCheck = await runCapture(["check", "--require-causal", "--no-assumptions", "--fail-on-advisory", cleanMod]);
+    assert.equal(okCheck.code, 0, okCheck.err);
+    assert.match(okCheck.out, /advisories=0$/m);
+    const okSeal = await runCapture(["seal", cleanMod, "--target", "handlers", "--out", join(dir, "s_clean"), "--require-causal", "--no-assumptions", "--fail-on-advisory"]);
+    assert.equal(okSeal.code, 0, okSeal.err);
+
+    // `chdf check` prints actual advisory codes `[A-MODEL-ASSUMPTION, A-NONCAUSAL]`.
+    const panCheck = await runCapture(["check", nonCausalMod]);
+    assert.equal(panCheck.code, 0);
+    assert.match(panCheck.out, /advisories=2 \[A-MODEL-ASSUMPTION, A-NONCAUSAL\]/);
+
+    // Strict flags fail on `chdf check`
+    assert.equal((await runCapture(["check", nonCausalMod, "--require-causal"])).code, 1);
+    assert.equal((await runCapture(["check", assumedMod, "--no-assumptions"])).code, 1);
+    assert.equal((await runCapture(["check", assumedMod, "--fail-on-advisory"])).code, 1);
+
+    // Strict flags fail on `chdf seal`
+    assert.equal((await runCapture(["seal", nonCausalMod, "--target", "handlers", "--out", join(dir, "s_nc"), "--require-causal"])).code, 1);
+    assert.equal((await runCapture(["seal", assumedMod, "--target", "handlers", "--out", join(dir, "s_na"), "--no-assumptions"])).code, 1);
+    assert.equal((await runCapture(["seal", assumedMod, "--target", "handlers", "--out", join(dir, "s_fa"), "--fail-on-advisory"])).code, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

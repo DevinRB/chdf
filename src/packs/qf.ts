@@ -3818,7 +3818,7 @@ export const zSpread: <
     }
 
     const bondOptsObj = opts as ZSpreadBondOptions<As>;
-    return solveFixedBondYield<S, ZSpreadSchema<S, As>>({
+    const bondSolver = solveFixedBondYield<S, ZSpreadSchema<S, As>>({
       caller: "qf.zSpread",
       price: bondOptsObj.price,
       couponRate: bondOptsObj.couponRate,
@@ -3834,6 +3834,20 @@ export const zSpread: <
       tolerance,
       nullOnNonConverged,
     });
+    return ((frame: Frame<S>) => {
+      const out = bondSolver(frame);
+      if (typeof (out as unknown as { withRoles?: unknown }).withRoles === "function") {
+        return out
+          .untyped()
+          .withRoles({
+            assumptions: Object.freeze([
+              "qf.zSpread(bond): flat zeroRate scalar (G-spread approximation rather than term zero curve)",
+            ]),
+          })
+          .typed<ZSpreadSchema<S, As>>();
+      }
+      return out;
+    }) as FrameFn<S, ZSpreadSchema<S, As>>;
   },
 );
 
@@ -4153,6 +4167,15 @@ export const volTargetWeights: <
             [levCol]: r[levCol]!.cast(t.Float64).shift(lagWeights, shiftScope as never),
             [scaledCol]: r[scaledCol]!.cast(t.Float64).shift(lagWeights, shiftScope as never),
           }))
+          .untyped();
+      }
+      if (typeof (out as unknown as { withRoles?: unknown }).withRoles === "function") {
+        out = out
+          .withRoles({
+            assumptions: Object.freeze([
+              "qf.volTargetWeights: diagonal (zero-correlation) portfolio volatility proxy used for targetVol scaling",
+            ]),
+          })
           .untyped();
       }
       return out.typed<VolTargetWeightsSchema<S, Prefix, TargetVol>>();

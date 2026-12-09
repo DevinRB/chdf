@@ -15,6 +15,7 @@ import type {
   ResultMeta,
   SealedCall,
   SealedDirectEntry,
+  SealedGovernance,
   SealedRouteEntry,
   SealedViewEntry,
   SealManifest,
@@ -69,9 +70,13 @@ const ISO_DATE_RE = /^(-?\d{4,6})-(\d{2})-(\d{2})$/;
 const ISO_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
 const DECIMAL_RE = /^([+-]?)(\d+)(?:\.(\d+))?$/;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const BASE_KEYS = new Set(["hash", "planHash", "alias", "compilerVersion", "parameters", "columns", "cacheTtlSeconds", "searchParam"]);
+const BASE_KEYS = new Set(["hash", "planHash", "alias", "compilerVersion", "parameters", "columns", "cacheTtlSeconds", "searchParam", "governance"]);
 const PARAM_KEYS = new Set(["name", "type", "required", "many", "options"]);
 const COL_KEYS = new Set(["name", "type"]);
+const GOV_KEYS = new Set(["ledger", "causal", "advisories", "roles"]);
+const LEDGER_KEYS = new Set(["laws", "entries"]);
+const CAUSAL_KEYS = new Set(["ok", "violations", "opaque", "allowLookahead"]);
+const ADV_KEYS = new Set(["code", "message"]);
 
 const isPlain = (v: unknown): v is Record<string, unknown> => {
   if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
@@ -89,6 +94,94 @@ const nonEmptyStr = (v: unknown, what: string): string => {
   if (typeof v !== "string" || !v || /[\0\r\n]/.test(v)) fail("E-IR", `${what} must be a non-empty single-line string.`);
   return v;
 };
+
+/** Clone and deeply freeze untrusted plain JSON data iteratively (L11, L13), rejecting non-plain prototypes and forbidden keys. */
+function cloneFreezeJson(root: unknown, what: string, maxNodes = 4096): unknown {
+  let count = 0;
+  const holder: { out?: unknown } = {};
+  const todo: unknown[] = [root, holder, "out"];
+  const toFreeze: object[] = [];
+  while (todo.length) {
+    const key = todo.pop() as string | number;
+    const parent = todo.pop() as Record<string | number, unknown>;
+    const val = todo.pop();
+    if (++count > maxNodes) fail("E-IR", `${what} exceeds maximum size.`);
+    if (val === null || typeof val === "string" || typeof val === "boolean") {
+      parent[key] = val;
+    } else if (typeof val === "number") {
+      if (!Number.isFinite(val)) fail("E-IR", `${what} contains non-finite number.`);
+      parent[key] = val;
+    } else if (Array.isArray(val)) {
+      const arr: unknown[] = new Array(val.length);
+      parent[key] = arr;
+      toFreeze.push(arr);
+      for (let i = val.length - 1; i >= 0; i--) todo.push(val[i], arr, i);
+    } else if (isPlain(val)) {
+      const obj: Record<string, unknown> = {};
+      parent[key] = obj;
+      toFreeze.push(obj);
+      const keys = Object.keys(val);
+      for (let i = keys.length - 1; i >= 0; i--) {
+        const k = keys[i]!;
+        if (FORBIDDEN_KEYS.has(k)) fail("E-IR", `Forbidden key ${JSON.stringify(k)} in ${what}.`);
+        const d = Object.getOwnPropertyDescriptor(val, k);
+        if (!d || !("value" in d)) fail("E-IR", `Non-data property ${JSON.stringify(k)} in ${what}.`);
+        if (d.value !== undefined) todo.push(d.value, obj, k);
+      }
+    } else {
+      fail("E-IR", `Unsupported value in ${what}.`);
+    }
+  }
+  for (let i = toFreeze.length - 1; i >= 0; i--) Object.freeze(toFreeze[i]);
+  return holder.out;
+}
+
+function verifyGovernance(raw: unknown, alias: string): SealedGovernance {
+  const what = `governance of ${alias}`;
+  if (!isPlain(raw)) fail("E-IR", `${what} must be a plain object.`);
+  checkKeys(raw, GOV_KEYS, what);
+  const rawLedger = raw["ledger"];
+  if (!isPlain(rawLedger)) fail("E-IR", `${what}.ledger must be a plain object.`);
+  checkKeys(rawLedger, LEDGER_KEYS, `${what}.ledger`);
+  if (!Array.isArray(rawLedger["laws"]) || !Array.isArray(rawLedger["entries"])) {
+    fail("E-IR", `${what}.ledger requires laws and entries arrays.`);
+  }
+  const rawCausal = raw["causal"];
+  if (!isPlain(rawCausal)) fail("E-IR", `${what}.causal must be a plain object.`);
+  checkKeys(rawCausal, CAUSAL_KEYS, `${what}.causal`);
+  if (typeof rawCausal["ok"] !== "boolean" || !Array.isArray(rawCausal["violations"]) || !Array.isArray(rawCausal["opaque"])) {
+    fail("E-IR", `${what}.causal requires ok (boolean), violations (array), and opaque (array).`);
+  }
+  const rawAllow = rawCausal["allowLookahead"];
+  if (rawAllow !== undefined && (!Array.isArray(rawAllow) || !rawAllow.every((v) => typeof v === "string"))) {
+    fail("E-IR", `${what}.causal.allowLookahead must be an array of strings.`);
+  }
+  const rawAdvisories = raw["advisories"];
+  if (!Array.isArray(rawAdvisories)) fail("E-IR", `${what}.advisories must be an array.`);
+  const advisories = Object.freeze(
+    rawAdvisories.map((a) => {
+      if (!isPlain(a)) fail("E-IR", `Advisory entry in ${what} must be a plain object.`);
+      checkKeys(a, ADV_KEYS, `advisory in ${what}`);
+      return Object.freeze({
+        code: nonEmptyStr(a["code"], `advisory.code in ${what}`),
+        message: nonEmptyStr(a["message"], `advisory.message in ${what}`),
+      });
+    }),
+  );
+  const rawRoles = raw["roles"];
+  if (!isPlain(rawRoles)) fail("E-IR", `${what}.roles must be a plain object.`);
+  return Object.freeze({
+    ledger: cloneFreezeJson(rawLedger, `${what}.ledger`),
+    causal: Object.freeze({
+      ok: rawCausal["ok"],
+      violations: cloneFreezeJson(rawCausal["violations"], `${what}.causal.violations`),
+      opaque: cloneFreezeJson(rawCausal["opaque"], `${what}.causal.opaque`),
+      allowLookahead: Object.freeze([...(rawAllow ?? [])]),
+    }),
+    advisories,
+    roles: cloneFreezeJson(rawRoles, `${what}.roles`),
+  }) as SealedGovernance;
+}
 
 const quoteIdent = (name: string): string => `\`${name.replace(/`/g, "``")}\``;
 
@@ -230,6 +323,8 @@ export const verifyManifest: (manifest: unknown) => SealManifest = takes("verify
       fail("E-IR", `entry.searchParam ${JSON.stringify(searchParam)} in ${alias} is not a declared parameter.`);
     }
 
+    const governance = item["governance"] !== undefined ? verifyGovernance(item["governance"], alias) : undefined;
+
     const base = {
       hash,
       planHash,
@@ -239,6 +334,7 @@ export const verifyManifest: (manifest: unknown) => SealManifest = takes("verify
       columns: Object.freeze(columns),
       ...(cacheTtlSeconds !== undefined ? { cacheTtlSeconds } : {}),
       ...(searchParam !== undefined ? { searchParam } : {}),
+      ...(governance !== undefined ? { governance } : {}),
     };
 
     if (target === "endpoints" || target === "handlers") {

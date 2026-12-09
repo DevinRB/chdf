@@ -26,6 +26,7 @@ import {
 import * as modelEntry from "../src/model.ts";
 import { createModel, fromRequest, rollup, semanticOverlay, summarize, validateRequest } from "../src/model.ts";
 import { snapshotOf, typesOf } from "../src/pull.ts";
+import { balanceSheetRoles, vintageRoles } from "../src/packs/macro.ts";
 import { Engine } from "../dogfood/engine.ts";
 import { db as dogfoodDb, sdb as dogfoodSdb, semantic as dogfoodSemantic } from "../dogfood/model.ts";
 import { bundleEntry } from "../tools/budgets.ts";
@@ -712,3 +713,229 @@ test("#312, CORE 0015 [fixture]: NoInfer overlay inference and rollup() nonAddit
   assert.doesNotThrow(() => rollup(ledger, { by: ["entity", "ccy"], columns: ["amt"] }).sql());
   assert.doesNotThrow(() => rollup(ledger, { by: "entity", columns: ["amt"], where: { ccy: "USD" } }).sql());
 });
+
+test("§4.3, §8.1, L11, L12 [fixture]: Decision 0131 (#396) rollup() single-date cross-entity snapshot sums, createModel() roles overlay, and governed asof relations on ClickHouse", () => {
+  // 1. Institutional balance-sheet & bitemporal macro/FX tables on embedded ClickHouse
+  eng.exec(`CREATE TABLE ${DB}.sovereigns (
+    date Date,
+    entity String,
+    ccy String,
+    public_debt Float64,
+    gdp Float64,
+    debt_to_gdp Float64,
+    deficit Float64
+  ) ENGINE = Memory`);
+  eng.load(`${DB}.sovereigns`, [
+    { date: "2025-12-31", entity: "US", ccy: "USD", public_debt: 35000, gdp: 28000, debt_to_gdp: 125.0, deficit: 1800 },
+    { date: "2025-12-31", entity: "CA", ccy: "USD", public_debt: 2000, gdp: 2200, debt_to_gdp: 90.909, deficit: 100 },
+    { date: "2025-12-31", entity: "DE", ccy: "EUR", public_debt: 2500, gdp: 4000, debt_to_gdp: 62.5, deficit: 80 },
+    { date: "2026-03-31", entity: "US", ccy: "USD", public_debt: 36000, gdp: 29000, debt_to_gdp: 124.138, deficit: 500 },
+    { date: "2026-03-31", entity: "CA", ccy: "USD", public_debt: 2100, gdp: 2300, debt_to_gdp: 91.304, deficit: 40 },
+  ]);
+
+  eng.exec(`CREATE TABLE ${DB}.fx_rates (
+    ccy String,
+    rate_date Date,
+    usd_per_ccy Float64
+  ) ENGINE = Memory`);
+  eng.load(`${DB}.fx_rates`, [
+    { ccy: "USD", rate_date: "2025-01-01", usd_per_ccy: 1.0 },
+    { ccy: "EUR", rate_date: "2025-12-01", usd_per_ccy: 1.08 },
+    { ccy: "EUR", rate_date: "2026-01-15", usd_per_ccy: 1.12 },
+  ]);
+
+  eng.exec(`CREATE TABLE ${DB}.macro_vintages (
+    published_at Date,
+    series_id String,
+    regime String,
+    policy_rate Float64
+  ) ENGINE = Memory`);
+  eng.load(`${DB}.macro_vintages`, [
+    { published_at: "2025-11-01", series_id: "GLOBAL", regime: "Goldilocks", policy_rate: 0.04 },
+    { published_at: "2026-02-01", series_id: "GLOBAL", regime: "Stagflation", policy_rate: 0.05 },
+  ]);
+
+  const sovF = tableRef(DB, "sovereigns", {
+    date: t.Date,
+    entity: t.String,
+    ccy: t.String,
+    public_debt: t.Float64,
+    gdp: t.Float64,
+    debt_to_gdp: t.Float64,
+    deficit: t.Float64,
+  });
+  const fxF = tableRef(DB, "fx_rates", { ccy: t.String, rate_date: t.Date, usd_per_ccy: t.Float64 });
+  const macroF = tableRef(DB, "macro_vintages", {
+    published_at: t.Date,
+    series_id: t.String,
+    regime: t.String,
+    policy_rate: t.Float64,
+  });
+
+  // 2. Plug macro.balanceSheetRoles() and macro.vintageRoles() + asof relations straight into createModel()!
+  const instModel = createModel(
+    { [DB]: { sovereigns: sovF, fx_rates: fxF, macro_vintages: macroF } },
+    {
+      [DB]: {
+        sovereigns: {
+          roles: balanceSheetRoles({
+            eventTime: "date",
+            entityKeys: ["entity"],
+            stocks: ["public_debt", "gdp"],
+            flows: ["deficit"],
+            ratios: [{ column: "debt_to_gdp", numerator: "public_debt", denominator: "gdp", scale: 100 }],
+            currencyColumn: "ccy",
+          }),
+          measures: {
+            total_deficit: expr`sum(deficit)`,
+            total_debt: expr`sum(public_debt)`,
+          },
+          relations: {
+            fx: {
+              kind: "asof",
+              to: { table: "fx_rates" },
+              on: ["ccy"],
+              time: ["date", "rate_date"],
+              direction: "backward",
+              tolerance: "400d",
+              allowExact: true,
+            },
+            macro: {
+              kind: "asof",
+              to: { table: "macro_vintages" },
+              time: ["date", "published_at"],
+              direction: "backward",
+              allowExact: true,
+            },
+          },
+        },
+        macro_vintages: {
+          roles: vintageRoles({ publishedAt: "published_at", entityKeys: ["series_id"], value: "policy_rate" }),
+        },
+      },
+    },
+  );
+
+  // Roles attached to semantic table frame and serialized cleanly in toOverlay().
+  assert.equal(instModel.db[DB].sovereigns.frame.roles().roles.eventTime, "date");
+  assert.equal(instModel.db[DB].macro_vintages.frame.roles().roles.knownAt?.column, "published_at");
+  const overlays = instModel.toOverlay();
+  const sovOv = overlays.find((o) => o.table === "sovereigns")!;
+  assert.equal(sovOv.roles?.eventTime, "date");
+  assert.equal(sovOv.relations?.length, 2);
+  assert.equal(sovOv.relations?.[0]?.kind, "asof");
+
+  // describe() surfaces kind: "asof" cleanly.
+  const desc = instModel.describe();
+  const sovDesc = desc.tables.find((tb) => tb.table === "sovereigns")!;
+  assert.deepEqual(sovDesc.relations, [
+    { name: "fx", to: `${DB}.fx_rates`, kind: "asof" },
+    { name: "macro", to: `${DB}.macro_vintages`, kind: "asof" },
+  ]);
+
+  // 3. Single-date cross-entity snapshot sums in rollup():
+  // (a) eventTime ("date") in `by` + currencyColumn ("ccy") in `by` -> ALLOWED, sums stocks across entities per date+ccy!
+  const byDateCcy = run(instModel.db[DB].sovereigns.rollup({ by: ["date", "ccy"], columns: ["public_debt", "gdp", "debt_to_gdp"] }));
+  assert.deepEqual(byDateCcy, [
+    { date: "2025-12-31", ccy: "EUR", public_debt: "2500", gdp: "4000", debt_to_gdp: "62.5" },
+    { date: "2025-12-31", ccy: "USD", public_debt: "37000", gdp: "30200", debt_to_gdp: String((37000 / 30200) * 100) },
+    { date: "2026-03-31", ccy: "USD", public_debt: "38100", gdp: "31300", debt_to_gdp: String((38100 / 31300) * 100) },
+  ]);
+
+  // (b) eventTime pinned via `where` + currencyColumn pinned via `where` -> ALLOWED, sums across entities at that single date!
+  const pinnedDate = run(
+    instModel.db[DB].sovereigns.rollup({
+      where: { date: "2025-12-31", ccy: "USD" },
+      columns: ["public_debt"],
+    }),
+  );
+  assert.deepEqual(pinnedDate, [{ public_debt: "37000" }]);
+
+  // (c) eventTime pinned via upstream `.filter()` -> ALLOWED!
+  const preFiltered = run(
+    rollup(
+      instModel.db[DB].sovereigns.frame.filter({ date: "2026-03-31", ccy: "USD" }),
+      { columns: ["public_debt"] },
+    ),
+  );
+  assert.deepEqual(preFiltered, [{ public_debt: "38100" }]);
+
+  // (d) Safety refusals preserved (E-ROLE):
+  // - Multi-period snapshot sum (neither entityKey nor eventTime in `by` or pinned) -> E-ROLE!
+  assert.equal(codeOf(() => instModel.db[DB].sovereigns.rollup({ by: ["ccy"], columns: ["public_debt"] })), "E-ROLE");
+  // - Single-date snapshot sum WITHOUT currencyColumn in `by` or pinned (mixed USD + EUR!) -> E-ROLE!
+  assert.equal(codeOf(() => instModel.db[DB].sovereigns.rollup({ by: ["date"], columns: ["public_debt"] })), "E-ROLE");
+  assert.equal(codeOf(() => instModel.db[DB].sovereigns.rollup({ where: { date: "2025-12-31" }, columns: ["public_debt"] })), "E-ROLE");
+
+  // 4. Governed `asof` relation resolution through summarize() and fromRequest() on ClickHouse!
+  const viaSummarize = run(
+    instModel.db[DB].sovereigns.summarize({
+      by: ["date", "ccy", "fx.usd_per_ccy", "macro.regime"],
+      measures: ["total_debt"],
+    }),
+  );
+  assert.deepEqual(viaSummarize, [
+    { date: "2025-12-31", ccy: "EUR", "fx.usd_per_ccy": "1.08", "macro.regime": "Goldilocks", total_debt: "2500" },
+    { date: "2025-12-31", ccy: "USD", "fx.usd_per_ccy": "1", "macro.regime": "Goldilocks", total_debt: "37000" },
+    // USD rate_date 2025-01-01 is 454d before 2026-03-31 (> 400d tolerance), verifying tolerance enforcement on ClickHouse.
+    { date: "2026-03-31", ccy: "USD", "fx.usd_per_ccy": null, "macro.regime": "Stagflation", total_debt: "38100" },
+  ]);
+
+  const reqFrame = fromRequest(instModel, {
+    from: "sovereigns",
+    by: ["date", "ccy", "macro.regime"],
+    rollup: ["public_debt"],
+    where: [{ col: "macro.regime", op: "eq", value: "Goldilocks" }],
+    orderBy: ["ccy"],
+  });
+  // Safe-mode IR round-trip succeeds!
+  assert.equal(planHash(loadPlan(canonicalize(reqFrame.toIR()), { mode: "safe" })), planHash(reqFrame.toIR()));
+  assert.deepEqual(run(reqFrame), [
+    { date: "2025-12-31", ccy: "EUR", "macro.regime": "Goldilocks", public_debt: "2500" },
+    { date: "2025-12-31", ccy: "USD", "macro.regime": "Goldilocks", public_debt: "37000" },
+  ]);
+
+  // 5. Snapshot round-trip of `roles` + `asof` relations via snapshotOf -> catalog -> createModel!
+  const snap = snapshotOf({
+    serverVersion: "26.8.0",
+    pulledAt: "2026-12-09T00:00:00Z",
+    tables: [
+      { database: DB, name: "sovereigns", engine: "Memory", comment: "" },
+      { database: DB, name: "fx_rates", engine: "Memory", comment: "" },
+      { database: DB, name: "macro_vintages", engine: "Memory", comment: "" },
+    ],
+    columns: [
+      { database: DB, table: "sovereigns", name: "date", type: "Date", comment: "", position: "1" },
+      { database: DB, table: "sovereigns", name: "entity", type: "String", comment: "", position: "2" },
+      { database: DB, table: "sovereigns", name: "ccy", type: "String", comment: "", position: "3" },
+      { database: DB, table: "sovereigns", name: "public_debt", type: "Float64", comment: "", position: "4" },
+      { database: DB, table: "sovereigns", name: "gdp", type: "Float64", comment: "", position: "5" },
+      { database: DB, table: "sovereigns", name: "debt_to_gdp", type: "Float64", comment: "", position: "6" },
+      { database: DB, table: "sovereigns", name: "deficit", type: "Float64", comment: "", position: "7" },
+      { database: DB, table: "fx_rates", name: "ccy", type: "String", comment: "", position: "1" },
+      { database: DB, table: "fx_rates", name: "rate_date", type: "Date", comment: "", position: "2" },
+      { database: DB, table: "fx_rates", name: "usd_per_ccy", type: "Float64", comment: "", position: "3" },
+      { database: DB, table: "macro_vintages", name: "published_at", type: "Date", comment: "", position: "1" },
+      { database: DB, table: "macro_vintages", name: "series_id", type: "String", comment: "", position: "2" },
+      { database: DB, table: "macro_vintages", name: "regime", type: "String", comment: "", position: "3" },
+      { database: DB, table: "macro_vintages", name: "policy_rate", type: "Float64", comment: "", position: "4" },
+    ],
+    semantics: overlays,
+  });
+  const roundCat = catalog(JSON.parse(JSON.stringify(snap)) as CatalogSnapshot);
+  const roundModel = createModel(roundCat);
+  assert.equal(roundModel.db[DB]!["sovereigns"]!.frame.roles().roles.eventTime, "date");
+  assert.deepEqual(
+    roundModel.describe().tables.find((tb) => tb.table === "sovereigns")!.relations,
+    [
+      { name: "fx", to: `${DB}.fx_rates`, kind: "asof" },
+      { name: "macro", to: `${DB}.macro_vintages`, kind: "asof" },
+    ],
+  );
+  assert.equal(
+    codeOf(() => roundModel.db[DB]!["sovereigns"]!.summarize({ by: ["date", "fx.usd_per_ccy"], measures: ["total_debt"] })),
+    "E-ROLE",
+  );
+  assert.doesNotThrow(() => roundModel.db[DB]!["sovereigns"]!.summarize({ by: ["date", "ccy", "fx.usd_per_ccy"], measures: ["total_debt"] }).sql());
+});
+

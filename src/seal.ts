@@ -9,6 +9,7 @@ import type {
   CatalogSnapshot,
   ParameterOptions,
   SealedDirectEntry,
+  SealedGovernance,
   SealedRouteEntry,
   SealedViewEntry,
   SealManifest,
@@ -43,6 +44,12 @@ export interface SealOptions {
   readonly publicOrigin?: boolean;
   /** Optional fixed instant (`YYYY-MM-DDTHH:MM:SSZ`) to resolve relative times at seal time; omitted keeps them relative (§11.3). */
   readonly now?: string;
+  /** Fail sealing if any query fails `checkCausal()` (§8.2, decision 0131). */
+  readonly requireCausal?: boolean;
+  /** Fail sealing if any query's `ledger()` contains `"assumed"` or `"opaque"` entries (§8.3, decision 0131). */
+  readonly noAssumptions?: boolean;
+  /** Fail sealing if any query produces `advise()` advisories (§13, decision 0131). */
+  readonly failOnAdvisory?: boolean;
 }
 
 export type SealableQuery = AnyFrame | ((cat: Catalog) => AnyFrame);
@@ -229,6 +236,7 @@ interface CompiledSealRecord {
   readonly columns: readonly { readonly name: string; readonly type: string }[];
   readonly cacheTtlSeconds?: number;
   readonly searchParam?: string;
+  readonly governance: SealedGovernance;
 }
 
 function compileOne(
@@ -252,6 +260,48 @@ function compileOne(
   const compiled = resolved.sql(options.now ? { now: options.now } : {});
   if ((options.target === "views" || options.target === "handlers") && GUARDED_OPTIONAL_RE.test(compiled.sql)) {
     notYet(`Sealing a guarded optional-parameter disjunction (${alias}) for ${options.target} (decision 0032)`);
+  }
+
+  const ledger = resolved.ledger();
+  const advisories = resolved.advise();
+  const causalLaw = ledger.laws.find((l) => l.law.kind === "causal")?.law;
+  const allowLookahead =
+    causalLaw?.kind === "causal" && causalLaw.allowLookahead?.length
+      ? Object.freeze([...causalLaw.allowLookahead])
+      : Object.freeze([]);
+  const causalCert = resolved.checkCausal({
+    granularity: causalLaw?.kind === "causal" ? causalLaw.granularity : "time",
+    ...(allowLookahead.length ? { allowLookahead } : {}),
+  });
+  const roles = resolved.roles().roles;
+  // L14: observed values are advisory only and never enter types, plans, versions, or manifests.
+  const manifestAdvisories = advisories.filter((a) => !(a.code === "A-VALUE-OUTSIDE" && a.message.includes("observed value list")));
+  const governance: SealedGovernance = Object.freeze({
+    ledger,
+    causal: Object.freeze({
+      ok: causalCert.ok,
+      violations: causalCert.violations,
+      opaque: causalCert.opaque,
+      allowLookahead,
+    }),
+    advisories: Object.freeze(manifestAdvisories.map((a) => Object.freeze({ code: a.code, message: a.message }))),
+    roles,
+  });
+
+  if (!isOptionsQuery) {
+    if (options.requireCausal && !causalCert.ok) {
+      const why = causalCert.violations[0]?.reason ?? `plan contains ${causalCert.opaque.length} opaque node(s)`;
+      fail("E-LAW", `Sealed query ${JSON.stringify(alias)} failed requireCausal: ${why}`);
+    }
+    if (options.noAssumptions) {
+      const bad = ledger.entries.filter((e) => e.verdict === "assumed" || e.verdict === "opaque");
+      if (bad.length > 0) {
+        fail("E-LAW", `Sealed query ${JSON.stringify(alias)} failed noAssumptions (${bad.length} assumed/opaque ledger entry(ies)): ${bad[0]!.what}`);
+      }
+    }
+    if (options.failOnAdvisory && advisories.length > 0) {
+      fail("E-LAW", `Sealed query ${JSON.stringify(alias)} failed failOnAdvisory (${advisories.length} advisory(ies): ${advisories.map((a) => a.code).join(", ")}).`);
+    }
   }
 
   const { sql, parameters: baseParams } = finalizeSealedSql(compiled, options);
@@ -286,6 +336,7 @@ function compileOne(
     columns: Object.freeze(columns),
     ...(cacheTtlSeconds !== undefined ? { cacheTtlSeconds } : {}),
     ...(searchParam !== undefined ? { searchParam } : {}),
+    governance,
   };
 }
 
@@ -373,7 +424,7 @@ function renderServerArtifact(records: readonly CompiledSealRecord[], options: S
 /** Seal exported frames into a verified `SealManifest`, target server artifact, and security warnings (§12.2). */
 export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions) => SealOutput = takes(
   "seal",
-  "2 target snapshot catalog parameterOptions viewDatabase viewDefiner readerRole allowRaw now publicOrigin acknowledgeCountDisclosure",
+  "2 target snapshot catalog parameterOptions viewDatabase viewDefiner readerRole allowRaw now publicOrigin acknowledgeCountDisclosure requireCausal noAssumptions failOnAdvisory",
   (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions): SealOutput => {
     if (!options || !TARGETS.includes(options.target)) {
       fail("E-TYPE", `seal() requires target: ${TARGETS.join(" | ")}.`);
@@ -457,6 +508,7 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
         columns: r.columns,
         ...(r.cacheTtlSeconds !== undefined ? { cacheTtlSeconds: r.cacheTtlSeconds } : {}),
         ...(r.searchParam !== undefined ? { searchParam: r.searchParam } : {}),
+        governance: r.governance,
       };
       if (options.target === "endpoints" || options.target === "handlers") {
         return { ...base, route: `/q/${r.hash}` } as SealedRouteEntry;

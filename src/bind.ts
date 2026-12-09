@@ -954,7 +954,7 @@ class Binder {
         const pending = proofOf(made).laws.slice(beforeCount).filter((entry) => entry.pending).map((entry) => entry.law);
         if (pending.length) this.pendingChecks.push({ source: node.source, laws: pending });
         if (this.#advice) {
-          for (const { law } of node.laws) {
+          for (const { law, atLeast } of node.laws) {
             if (law.kind !== "causal") continue;
             const res = checkCausalPlan(node.source, scanInfoFrom(this.#sources, DECLARED), {
               granularity: law.granularity,
@@ -966,6 +966,16 @@ class Binder {
                   code: "A-ASSUMED-LAG",
                   message: `Causal check (${law.granularity}) relies on assumedLag (${durationText(lag)}) rather than an explicit knownAt column (§8.2).`,
                   suggestion: fixFor("A-ASSUMED-LAG"),
+                }),
+              );
+            }
+            if (atLeast === "assumed" && !res.certificate.ok) {
+              const why = res.certificate.violations[0]?.reason ?? `plan contains ${res.certificate.opaque.length} opaque node(s)`;
+              this.#advice.push(
+                Object.freeze({
+                  code: "A-NONCAUSAL",
+                  message: `Assumed law.causal(${JSON.stringify(law.granularity)}) bypasses causality finding: ${why}`,
+                  suggestion: fixFor("A-NONCAUSAL"),
                 }),
               );
             }
@@ -1193,7 +1203,30 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
     }
     if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value, binder.paramObs.get(name));
   }
-  if (advice) advisePlan(root, sources, advice, omitted, flagged, binder.seen);
+  if (advice) {
+    for (const entry of proof.entries) {
+      if (entry.source !== "model") continue;
+      advice.push(
+        Object.freeze({
+          code: "A-MODEL-ASSUMPTION",
+          message: entry.what,
+          ...(entry.verb !== undefined ? { verb: entry.verb } : {}),
+          suggestion: fixFor("A-MODEL-ASSUMPTION"),
+        }),
+      );
+      if (/\bnon-?causal\b/i.test(entry.what)) {
+        advice.push(
+          Object.freeze({
+            code: "A-NONCAUSAL",
+            message: entry.what,
+            ...(entry.verb !== undefined ? { verb: entry.verb } : {}),
+            suggestion: fixFor("A-NONCAUSAL"),
+          }),
+        );
+      }
+    }
+    advisePlan(root, sources, advice, omitted, flagged, binder.seen);
+  }
   return { root, sources, cols, user, omitted, flagged, params, unbound, facts: factsOf(frame), proof, seen: binder.seen, pendingChecks: binder.pendingChecks, fallbackTieBreak: binder.fallbackTieBreak, dicts: binder.dicts };
 }
 

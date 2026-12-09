@@ -3603,10 +3603,10 @@ class PlaygroundApp {
               ${
                 showRels.length
                   ? `<div class="avail-group"><span class="avail-group-label">Relations</span><div class="avail-chips">${showRels
-                      .map(
-                        (rl) =>
-                          `<button type="button" class="avail-chip" data-insert="${escHtml(JSON.stringify(rl.name))}" title="Join ${escHtml(rl.expect)} to ${escHtml(rl.to)}"><span class="avail-chip-name">${escHtml(rl.name)}</span><span class="avail-chip-meta">→ ${escHtml(rl.to)} (${escHtml(rl.expect)})</span></button>`,
-                      )
+                      .map((rl) => {
+                        const badge = rl.expect ?? rl.kind ?? "m:1";
+                        return `<button type="button" class="avail-chip" data-insert="${escHtml(JSON.stringify(rl.name))}" title="Join ${escHtml(badge)} to ${escHtml(rl.to)}"><span class="avail-chip-name">${escHtml(rl.name)}</span><span class="avail-chip-meta">→ ${escHtml(rl.to)} (${escHtml(badge)})</span></button>`;
+                      })
                       .join("")}</div></div>`
                   : ""
               }

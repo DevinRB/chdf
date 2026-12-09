@@ -21,7 +21,7 @@ import { specOf, versionOf } from "./catalog.ts";
 import { typeText } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { inferRoles } from "./infer.ts";
-import { MAX_DEPTH, MAX_NODES, TABLES, among, name, readOverlays, readRoles, shape, text, walk, type Type } from "./load.ts";
+import { ANY_ROLES, FIXED, MAX_DEPTH, MAX_NODES, TABLES, among, flag, name, readOverlays, readRoles, shape, text, walk, type Type } from "./load.ts";
 import type { RType } from "./types.ts";
 import { canonical } from "./value.ts";
 
@@ -789,7 +789,24 @@ const SEMANTICS_OVERLAY: Type = {
     {
       measures: { l: shape({ name, expr: 1 }, { description: text, unit: text }), c: true },
       dimensions: { l: shape({ name, expr: 1 }, { description: text }), c: true },
-      relations: { l: shape({ name, to: shape({ table: name }, { database: name }), on: { l: { p: [name, name] }, c: true }, expect: among("1:1", "m:1") }, { how: among("left", "inner") }), c: true },
+      relations: {
+        l: shape(
+          { name, to: shape({ table: name }, { database: name }) },
+          {
+            kind: among("equi", "asof"),
+            on: { l: { p: [name, name] }, c: true },
+            expect: among("1:1", "m:1"),
+            how: among("left", "inner"),
+            time: { p: [name, name] },
+            direction: among("backward", "forward"),
+            tolerance: FIXED,
+            allowExact: flag,
+            tieBreak: { q: "unique", t: { l: name, c: true } },
+          },
+        ),
+        c: true,
+      },
+      roles: ANY_ROLES,
     },
   ),
   c: true,
@@ -888,8 +905,10 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
     const own = pulled.columns.filter((column) => column["database"] === database && column["table"] === table);
     if (!own.length) return [];
     const key = `${JSON.stringify(database)}.${JSON.stringify(table)}`;
-    const annotated: Roles = annotations.get(key) ?? {};
     const sem = semantics.get(key);
+    const baseAnnotated = annotations.get(key);
+    const semRoles = sem?.roles && Object.keys(sem.roles).length ? readRoles(sem.roles) : undefined;
+    const annotated: Roles = baseAnnotated && semRoles ? { ...baseAnnotated, ...semRoles } : (semRoles ?? baseAnnotated ?? {});
     used.add(key);
     const names = new Set(own.map((column) => need(column, "name")));
     const hints = new Map((annotated.dimensions ?? []).map(([column, dimension]) => [column, dimension.values]));

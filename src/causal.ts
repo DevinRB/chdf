@@ -975,6 +975,9 @@ export function checkCausalPlan(
         }
         const lag = annotated(facts, "assumedLag");
         if (lag) recordLag(lag);
+        for (const claim of node.roles.assumptions ?? []) {
+          if (/\bnon-?causal\b/i.test(claim)) violate(path, facts.verb, claim);
+        }
         return { facts, proof, cols: src.cols, boundedCols: src.boundedCols, wholeSample: src.wholeSample, colTaint: src.colTaint, sortTaint: src.sortTaint };
       }
       case "distinct": {

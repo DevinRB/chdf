@@ -326,4 +326,24 @@ test("L11, L15 [fixture]: canonical source (§5.4) round-trips dictGet (single k
   assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, trades).select(v: dictGet('d', 'a', []))", SAFE)), "E-IR");
 });
 
+test("§5.4, §8.3, L11 [fixture]: Decision 0131 (#396) canonical source round-trips withRoles({ assumptions }) in safe mode with identical planHash", () => {
+  const frame = tableRef("market", "trades", { sym: t.String, px: t.Float64 }).withRoles({
+    entityKeys: ["sym"],
+    assumptions: [
+      "qf.volTargetWeights: diagonal (zero-correlation) portfolio volatility proxy used for targetVol scaling",
+      "futures.panamaAdjust: backward additive roll shift uses future roll gaps (non-causal display series)",
+    ],
+  });
+  const ir = frame.toIR();
+  const src = toSource(ir);
+  assert.ok(src.includes("assumptions:"), src);
+  assert.ok(grammarReads(src), `spec/source.ebnf rejected:\n${src}`);
+  const parsed = parseSource(src, SAFE);
+  assert.equal(planHash(parsed), planHash(ir));
+  assert.equal(toSource(parsed), src);
+  // Empty assumption strings are refused in safe mode.
+  assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, trades).withRoles({ assumptions: [''] })", SAFE)), "E-IR");
+});
+
+
 
