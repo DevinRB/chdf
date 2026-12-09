@@ -201,6 +201,7 @@ import {
   bondMetrics,
   bondYtm,
   forwardRate,
+  yieldButterfly,
   curveButterfly,
   carryRolldown,
   creditTriangle,
@@ -239,6 +240,7 @@ import {
   rollYield,
   convenienceYield,
   calendarSpread,
+  futuresButterfly,
   curveButterfly as futuresCurveButterfly,
   continuousReturns,
   futuresReturnDecomp,
@@ -658,6 +660,7 @@ import {
   bondMetrics,
   bondYtm,
   forwardRate,
+  yieldButterfly,
   curveButterfly,
   carryRolldown,
   creditTriangle,
@@ -728,6 +731,7 @@ import {
   rollYield,
   convenienceYield,
   calendarSpread,
+  futuresButterfly,
   curveButterfly as futuresCurveButterfly,
   continuousReturns,
   futuresReturnDecomp,
@@ -907,17 +911,17 @@ const macroSched = tableRef("macro", "sched", {
   coupon: t.Float64,
 });
 const macroCheck = [
-  vintageAsOf(macroMkt, macroVint.withRoles(vintageRoles({ entityKeys: ["country"], value: "val" })), { by: "country" }),
+  vintageAsOf(macroMkt, macroVint.withRoles(vintageRoles({ entityKeys: ["country"], value: "val" })), { by: "country", latestPeriod: true, strictBefore: false }),
   macroMkt.withRoles(balanceSheetRoles({ entityKeys: ["country"], stocks: ["debt"], flows: ["gdp"] })),
   macroMkt
     .pipe(macroSurprise({ actual: "growth", by: "country", on: "date", rows: 6 }))
     .assign((r) => {
       const dd: DebtDynamicsResult = debtDynamics({ debtToGdp: r.debt, nominalRate: 0.04, nominalGrowth: 0.05 });
-      const dsr: MacroFloatExpr = debtServiceRatio({ debtToIncome: r.debt, rate: 0.03, maturityPeriods: 20 });
+      const dsr: MacroFloatExpr = debtServiceRatio({ debtToIncome: r.debt, rate: 0.03, maturityYears: 18, periodsPerYear: 4 });
       const cf: CreditFundamentalsResult = creditFundamentals({ ebitda: r.gdp, interestExpense: 10, totalDebt: r.debt, equity: 100 });
       const ff: FedFundsImpliedMoveResult = fedFundsImpliedMove({ futuresPrice: 95.5, preMeetingRate: 0.045, meetingDay: 15, daysInMonth: 30 });
       const rfx: RealExchangeRateResult = realExchangeRate({ nominalFx: 1.1, foreignPrice: 120, domesticPrice: 100, pppBaseline: 1.2 });
-      const carry: FxCarryResult = fxCarry({ domesticRate: 0.05, foreignRate: 0.03, spot: 1.1, forward: 1.12, time: 1 });
+      const carry: FxCarryResult = fxCarry({ domesticRate: 0.05, foreignRate: 0.03, spot: 1.1, forward: 1.12, time: 1, quoteConvention: "pair_base_quote" });
       return {
         q: macroQuadrant({ growth: r.growth, inflation: r.inflation }),
         sb: dd.snowball,
@@ -925,13 +929,14 @@ const macroCheck = [
         ic: cf.interestCoverage,
         fr: fisherRealRate({ nominal: 0.05, inflation: 0.02 }),
         bei: breakevenInflation({ nominalYield: 0.05, realYield: 0.025, exact: true }),
-        fwd: forwardInflation({ nearRate: 0.022, nearTime: 5, farRate: 0.025, farTime: 10, compounding: "compound" }),
+        fwd: forwardInflation({ nearRate: 0.022, nearTime: 5, farRate: 0.025, farTime: 10, compounding: "annual" }),
         ffBps: ff.expectedMoveBps,
+        ffSteps: ff.expectedSteps,
         realFx: rfx.realFx,
         carryDiff: carry.rateDiffCarry,
       };
     })
-    .pipe(regimeAttribution({ regime: "q", returns: "ret", by: "country" })),
+    .pipe(regimeAttribution({ regime: "q", returns: "ret", by: "country", minObs: 2, prefix: "r_" })),
   macroSched.pipe(maturityWall({ bucket: "yr", principal: "principal", coupon: "coupon", by: "issuer", refiRate: 0.06 })),
 ];
 const futBars = tableRef("fut", "bars", {
@@ -977,21 +982,22 @@ const futuresCheck = [
   futBars.assign((r) => {
     const ry: RollYieldResult = rollYield({ frontPrice: r.close, backPrice: 78, dt: 0.25 });
     const rd: FuturesReturnDecompResult = futuresReturnDecomp({ spotReturn: 0.05, rollReturn: 0.02, collateralReturn: 0.04 });
-    const sf: SofrFuturesResult = sofrFutures({ price: 95.25, contract: "SR3", rateVol: 0.012, t1: 1, t2: 1.25 });
-    const tb: TreasuryBasisResult = treasuryBasis({ cleanPrice: 99, futuresPrice: 110, conversionFactor: 0.89, daysToDelivery: 60, repoRate: 0.045, bondDv01: 0.06 });
+    const sf: SofrFuturesResult = sofrFutures({ price: 95.25, contract: "SR3", rateVol: 0.012, t1: 1, t2: 1.25, compounding: "in_arrears" });
+    const tb: TreasuryBasisResult = treasuryBasis({ cleanPrice: 99, futuresPrice: 110, conversionFactor: 0.89, interimCoupon: 2, daysFromCouponToDelivery: 30, daysToDelivery: 60, repoRate: 0.045, bondDv01: 0.06 });
     const cy: FuturesFloatExpr = convenienceYield({ spot: 80, future: r.close, rate: 0.04, storageCost: 0.01, time: 0.25 });
     return {
       ry: ry.annualizedRollYield,
       reg: ry.regime,
       cy,
       cs: calendarSpread({ nearPrice: r.close, farPrice: 78, relative: true }),
-      bf: futuresCurveButterfly({ front: r.close, belly: 79, back: 78 }),
+      bf: futuresButterfly({ front: r.close, belly: 79, back: 78, convention: "wings" }),
+      bfAlias: futuresCurveButterfly({ front: r.close, belly: 79, back: 78, convention: "belly" }),
       tot: rd.totalReturn,
       ck: crackSpread({ preset: "3:2:1", crude: r.close, gasoline: 2.5, distillate: 2.6 }),
       ckCustom: crackSpread({ crude: r.close, gasoline: 2.5, distillate: 2.6, crudeRatio: 3, gasRatio: 2, distRatio: 1 }),
-      sb: soybeanCrush({ beans: 12, meal: 350, oil: 48 }),
+      sb: soybeanCrush({ beans: 1200, meal: 350, oil: 48, beanUnits: "cents_per_bu" }),
       os: oilshare({ meal: 350, oil: 48 }),
-      cc: cattleCrush({ liveCattle: 190, feederCattle: 250, corn: 4.5 }),
+      cc: cattleCrush({ liveCattle: 1.9, feederCattle: 2.5, corn: 450, cattleUnits: "dollars_per_lb", cornUnits: "cents_per_bu" }),
       sp: sparkSpread({ power: 65, gas: 3.5 }),
       dk: darkSpread({ power: 65, coal: 4, carbon: 70, emissionFactor: 0.9 }),
       fwd: sf.impliedForwardRate,
@@ -1022,6 +1028,9 @@ const wideQuotes = tableRef("wide", "quotes", {
 });
 const wideExprCheck = wideNums.assign((r) => ({
   bs: bsPrice({ spot: r.i32, strike: r.u16, rate: 0.05, vol: r.f32, time: r.i8 }),
+  bsDesk: bsGreeks({ spot: r.i32, strike: r.u16, rate: 0.05, vol: r.f32, time: r.i8, convention: "desk" }).vega,
+  ybf: yieldButterfly({ short: 0.04, belly: 0.045, long: 0.05, convention: "wings" }).butterfly,
+  ctRn: creditTriangle({ spread: r.f32, recovery: 0.4, horizon: 5 }).riskNeutralPd,
   bond: bondPrice({ couponRate: 0.05, yield: 0.04, maturity: r.i8, face: r.dec, frequency: r.u16 }),
   quad: macroQuadrant({ growth: r.i32, inflation: r.f32, growthThreshold: r.u16 }),
   snowball: debtDynamics({ debtToGdp: r.dec, nominalRate: 0.04, nominalGrowth: 0.05 }).snowball,
@@ -1040,12 +1049,12 @@ const qfStaticChain = trades
   .pipe(realizedVol({ price: "price", on: "ts", by: "sym", rows: 5, as: "rv5" }))
   .pipe(volRegime({ price: "price", on: "ts", by: "sym", rows: 10, step: 2 }))
   .pipe(parkinsonVol({ high: "price", low: "qty", on: "ts", by: "sym", rows: 5 }))
-  .pipe(withBsGreeks({ spot: "price", strike: 100, rate: 0.05, vol: 0.2, time: 1, prefix: "g_" }))
+  .pipe(withBsGreeks({ spot: "price", strike: 100, rate: 0.05, vol: 0.2, time: 1, convention: "desk", prefix: "g_" }))
   .pipe(solveRoot({ as: "root_x", f: (r, x) => x.sub(r.price), initial: 1 }))
   .pipe(impliedVol({ price: "price", spot: 100, strike: 100, rate: 0.05, time: 1, as: "iv_out" }))
   .pipe(bondYtm({ price: "price", couponRate: 0.05, maturity: 5 }))
   .pipe(zSpread({ price: "price", couponRate: 0.05, maturity: 5, zeroRate: 0.03 }))
-  .pipe(volTargetWeights({ price: "price", on: "ts", by: "sym", rows: 5, targetVol: 0.12 }))
+  .pipe(volTargetWeights({ returns: "price", on: "ts", by: "sym", rows: 5, targetVol: 0.12, lagWeights: 1 }))
   .pipe(rollingBeta({ assetReturn: "price", factorReturn: "qty", on: "ts", by: "sym", rows: 5 }));
 const _qfStaticOk: AssertNotDynamic<typeof qfStaticChain> = true;
 const qfDownstream = qfStaticChain.assign((r) => ({
@@ -1080,7 +1089,7 @@ const macroSurpDown = macroSurpStatic.assign((r) => ({
 }));
 const macroAttrStatic = macroSurpDown.pipe(regimeAttribution({ regime: "q", returns: "ret", by: "country" }));
 const _macroAttrOk: AssertNotDynamic<typeof macroAttrStatic> = true;
-const macroAttrDown = macroAttrStatic.filter((r) => r.obs.gt(0)).assign((r) => ({ s: r.sharpe.add(r.ann_return) }));
+const macroAttrDown = macroAttrStatic.filter((r) => r.obs.gt(0)).assign((r) => ({ s: r.sharpe.add(r.ann_return).add(r.cagr) }));
 const macroWallStatic = macroSched.pipe(maturityWall({ bucket: "yr", principal: "principal", coupon: "coupon", by: "issuer", refiRate: 0.06 }));
 const _macroWallOk: AssertNotDynamic<typeof macroWallStatic> = true;
 const macroWallDown = macroWallStatic.assign((r) => ({ s: r.maturing_principal.add(r.rate_reset_shock).add(r.share_of_total) }));
@@ -1109,7 +1118,7 @@ const _futCtdOk: AssertNotDynamic<typeof futCtdStatic> = true;
 const futCtdDown = futCtdStatic.assign((r) => ({ s: r.implied_repo_rate.add(r.net_basis).add(r.futures_dv01) }));
 const futSeasStatic = futBars.pipe(seasonalZScore({ value: "close", seasonKey: "month", by: "root", orderBy: "date", years: 5, prefix: "s_" }));
 const _futSeasOk: AssertNotDynamic<typeof futSeasStatic> = true;
-const futSeasDown = futSeasStatic.assign((r) => ({ s: r.s_seasonal_z.add(r.s_seasonal_mean).add(r.close) }));
+const futSeasDown = futSeasStatic.assign((r) => ({ s: r.s_seasonal_z.add(r.s_seasonal_pct).add(r.s_seasonal_mean).add(r.close) }));
 const futCotStatic = futBars.pipe(cotIndex({ long: "long_pos", short: "short_pos", openInterest: "oi", by: "root", orderBy: "date", rows: 156, prefix: "cot_" }));
 const _futCotOk: AssertNotDynamic<typeof futCotStatic> = true;
 const futCotDown = futCotStatic.assign((r) => ({ s: r.cot_cot_index.add(r.cot_net_pct_oi).add(r.close) }));
