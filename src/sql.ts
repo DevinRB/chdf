@@ -1076,8 +1076,10 @@ class Printer {
   }
 
   /**
-   * Extract literal time bounds on `lTime` from transparent filters on `leftNode`, widen by `tolerance`, and push
-   * range-safe parameterized bounds onto `right` so ClickHouse can prune the right scan (S20, decision 0089).
+   * Extract literal time bounds on `lTime` from transparent filters on `leftNode`, widen by `tolerance` (when present),
+   * and push range-safe parameterized bounds onto `right` so ClickHouse can prune the right scan (S20, decision 0089, #395).
+   * Even when `tolerance` is omitted, backward joins push left upper bounds (`r.time <= hi`) and forward joins push left
+   * lower bounds (`r.time >= lo`).
    */
   #pushAsofBounds(
     right: Stage,
@@ -1085,7 +1087,7 @@ class Printer {
     lTime: string,
     rTimeName: string,
     direction: "backward" | "forward",
-    tolNs: bigint,
+    tolNs: bigint | null,
     at: At,
   ): Stage {
     const rTimeCol = this.#col(right, rTimeName);
@@ -1105,10 +1107,11 @@ class Printer {
     };
     let loNs: bigint | undefined;
     let hiNs: bigint | undefined;
+    let colName = lTime;
     const visitPred = (p: Node): void => {
       if (p.kind !== "bin") return;
       if (p.op === "AND") { visitPred(p.lhs); visitPred(p.rhs); return; }
-      const isCol = (n: Node): boolean => n.kind === "col" && !n.side && n.name === lTime;
+      const isCol = (n: Node): boolean => n.kind === "col" && !n.side && n.name === colName;
       let op = p.op;
       let val: bigint | undefined;
       if (isCol(p.lhs)) val = litNs(p.rhs);
@@ -1124,12 +1127,25 @@ class Printer {
       if (cur.kind === "filter") {
         for (const p of cur.predicates) visitPred(p);
         cur = cur.source;
-      } else if (cur.kind === "annotate" || cur.kind === "expect" || cur.kind === "sort" || cur.kind === "distinct") {
+      } else if (cur.kind === "annotate" || cur.kind === "expect" || cur.kind === "sort" || cur.kind === "distinct" || cur.kind === "drop") {
+        cur = cur.source;
+      } else if (cur.kind === "rename") {
+        const pair = cur.pairs.find(([, to]) => to === colName);
+        if (pair) colName = pair[0];
+        cur = cur.source;
+      } else if (cur.kind === "project") {
+        const assigned = cur.exprs.find(([name]) => name === colName);
+        if (assigned) {
+          if (assigned[1].kind === "col" && !assigned[1].side) colName = assigned[1].name;
+          else break;
+        } else if (cur.mode === "select") {
+          break;
+        }
         cur = cur.source;
       } else break;
     }
-    const rLoNs = direction === "backward" ? (loNs !== undefined ? loNs - tolNs : undefined) : loNs;
-    const rHiNs = direction === "forward" ? (hiNs !== undefined ? hiNs + tolNs : undefined) : hiNs;
+    const rLoNs = direction === "backward" ? (tolNs !== null && loNs !== undefined ? loNs - tolNs : undefined) : loNs;
+    const rHiNs = direction === "forward" ? (tolNs !== null && hiNs !== undefined ? hiNs + tolNs : undefined) : hiNs;
     if (rLoNs === undefined && rHiNs === undefined) return right;
 
     const prec = rRt.precision ?? 0;
@@ -1165,14 +1181,16 @@ class Printer {
   }
 
   /**
-   * `asofJoin(right, { on, time, how, direction, allowExact, tolerance, tieBreak, validateMatch, suffix })` (S20, S10, S8, decision 0089):
-   * lowers via right-side S10 dedup + `UNION ALL` over `Array(Tuple(...))` payloads + `argMaxIf`/`argMinIf` window, making it 100%
-   * independent of `join_algorithm`, `join_use_nulls`, `aggregate_functions_null_for_empty`, and `enable_nullable_tuple_type`.
+   * `asofJoin(right, { on, time, how, direction, allowExact, tolerance, tieBreak, validateMatch, suffix })` (S20, S10, S8, decision 0089, #395):
+   * - Native ClickHouse `ASOF LEFT/INNER JOIN` fast path when right `(on, rTime)` is unique (`tieBreak === "unique"`), `validateMatch` is
+   *   omitted, and all `on`/time keys are non-nullable non-float without lossy casts (using a constant dummy equi-key when `on` is empty).
+   * - Otherwise lowers via right-side S10 dedup + `UNION ALL` over `Array(Tuple(...))` payloads + `argMaxIf`/`argMinIf` window, making it 100%
+   *   independent of `join_algorithm`, `join_use_nulls`, `aggregate_functions_null_for_empty`, and `enable_nullable_tuple_type`.
    */
   #asofJoin(node: Extract<PlanNode, { kind: "asofJoin" }>, at: At, left: Stage): Stage {
     let right = this.#stage(node.right, this.#down(node, at, "right", node.right));
-    if (this.#pushBounds && node.tolerance !== null) {
-      right = this.#pushAsofBounds(right, node.left, node.time[0], node.time[1], node.direction, BigInt(node.tolerance.ns), at);
+    if (this.#pushBounds) {
+      right = this.#pushAsofBounds(right, node.left, node.time[0], node.time[1], node.direction, node.tolerance !== null ? BigInt(node.tolerance.ns) : null, at);
     }
 
     const forms = node.on.map((key) => {
@@ -1186,6 +1204,75 @@ class Printer {
     const lIn = needsClose(left) ? this.#close(left, at) : left;
     const rIn = needsClose(right) ? this.#close(right, at) : right;
 
+    const onSet = new Set(node.on);
+    const leftSchema = this.#live ? new Set((this.bound.seen.frames.get(node.left) ?? []).map((c) => c.name)) : new Set(lIn.cols.map((c) => c.name));
+    const lTimeCol = this.#col(lIn, node.time[0]);
+    const rTimeCol = this.#col(rIn, node.time[1]);
+
+    const canNativeAsof =
+      node.tieBreak === "unique" &&
+      node.validate === null &&
+      !lTimeCol.rt.nullable &&
+      !rTimeCol.rt.nullable &&
+      node.on.every((key, i) => {
+        const lc = this.#col(lIn, key);
+        const rc = this.#col(rIn, key);
+        return !lc.rt.nullable && !rc.rt.nullable && lc.rt.kind !== "float" && rc.rt.kind !== "float" && !meetsNothing(forms[i]![0]) && !meetsNothing(forms[i]![1]);
+      });
+
+    if (canNativeAsof) {
+      const lx: ((s: Stage) => Frag)[] = [];
+      const rx: ((s: Stage) => Frag)[] = [];
+      const add = (list: ((s: Stage) => Frag)[], make: (s: Stage) => Frag): number => list.push(make) - 1;
+      const keyPlan = node.on.length === 0
+        ? [{ l: add(lx, () => "toUInt8(1)"), r: add(rx, () => "toUInt8(1)") }]
+        : node.on.map((key, i) => ({
+            key,
+            l: forms[i]![0].as === "it" ? undefined : add(lx, (s) => keyed(forms[i]![0], this.#value(this.#col(s, key), s))),
+            r: forms[i]![1].as === "it" ? undefined : add(rx, (s) => keyed(forms[i]![1], this.#value(this.#col(s, key), s))),
+          }));
+      const lTimeIdx = add(lx, (s) => this.#timelineNs(this.#value(this.#col(s, node.time[0]), s), lTimeCol.rt));
+      const rTimeIdx = add(rx, (s) => this.#timelineNs(this.#value(this.#col(s, node.time[1]), s), rTimeCol.rt));
+
+      const a = this.#side(lIn, "l", false, at, lx);
+      const b = this.#side(rIn, "r", node.how === "left", at, rx);
+      const lT = a.extra[lTimeIdx]!;
+      const rT = b.extra[rTimeIdx]!;
+      const cmpOp = node.direction === "backward" ? (node.allowExact ? ">=" : ">") : node.allowExact ? "<=" : "<";
+      const ons: Frag[] = [
+        ...keyPlan.map((p): Frag => {
+          const ak = p.l !== undefined ? a.extra[p.l]! : a.cols.get((p as { key: string }).key)!.sql!;
+          const bk = p.r !== undefined ? b.extra[p.r]! : b.cols.get((p as { key: string }).key)!.sql!;
+          return ["(", ak, " = ", bk, ")"];
+        }),
+        ["(", lT, ` ${cmpOp} `, rT, ")"],
+      ];
+
+      let matched: Frag = node.how === "left" ? ["ifNull(", b.seen!, " = 1, 0)"] : "";
+      const where: Clause[] = [];
+      if (node.tolerance !== null) {
+        const tolSlot = this.#litParam("Int128", node.tolerance.ns);
+        const rTVal: Frag = node.how === "left" ? ["ifNull(", rT, ", toInt128(0))"] : rT;
+        const diff: Frag = node.direction === "backward" ? ["(", lT, " - ", rTVal, ")"] : ["(", rTVal, " - ", lT, ")"];
+        if (node.how === "left") matched = [matched, " AND (", diff, " <= ", tolSlot, ")"];
+        else where.push({ at, sql: span(at, "(", diff, " <= ", tolSlot, ")") });
+      }
+
+      const cols: Column[] = [...a.cols.values()];
+      for (const c of b.cols.values()) {
+        if (onSet.has(c.name) || c.name === SEEN) continue;
+        const name = leftSchema.has(c.name) ? c.name + node.rightSuffix : c.name;
+        const val: Frag = c.rt.kind === "bool" && c.uint8Bool ? ["toBool(", c.sql!, ")"] : c.sql!;
+        if (node.how === "inner") {
+          cols.push({ name, rt: c.rt, sql: span(at, val), size: 1, named: at });
+        } else {
+          const rhs: Frag = c.rt.nullable ? val : ["toNullable(", val, ")"];
+          cols.push({ name, rt: nullable(c.rt), sql: span(at, "if(", matched, ", ", rhs, ", NULL)"), size: 2, named: at });
+        }
+      }
+      return this.#mkJoinStage(node.how === "inner" ? "ASOF INNER JOIN" : "ASOF LEFT JOIN", a, b, ons, cols, where, at);
+    }
+
     const packVal = (c: Column, s: Stage): Frag => {
       const v = this.#value(c, s);
       if (hasFloat(c.rt)) return ["materialize(", v, ")"];
@@ -1193,13 +1280,10 @@ class Printer {
       return v;
     };
 
-    const onSet = new Set(node.on);
-    const leftSchema = this.#live ? new Set((this.bound.seen.frames.get(node.left) ?? []).map((c) => c.name)) : new Set(lIn.cols.map((c) => c.name));
     const rOutCols = rIn.cols.filter((c) => !onSet.has(c.name));
     const rOutNames = rOutCols.map((c) => (leftSchema.has(c.name) ? c.name + node.rightSuffix : c.name));
 
     // ---- left branch ----
-    const lTimeCol = this.#col(lIn, node.time[0]);
     const lTimeSql = this.#value(lTimeCol, lIn);
     const lTimeNs: Frag = lTimeCol.rt.nullable
       ? ["if(isNull(", lTimeSql, "), toInt128(0), ", this.#timelineNs(["assumeNotNull(", lTimeSql, ")"], lTimeCol.rt), ")"]
@@ -1218,7 +1302,6 @@ class Printer {
     const lTupleSql: Frag = ["[tuple(", ...joined(lIn.cols.map((c) => packVal(c, lIn)), ", "), ")]"];
 
     // ---- right branch (filter NULL keys/time + validateMatch + S10 dedup) ----
-    const rTimeCol = this.#col(rIn, node.time[1]);
     const rTimeSql = this.#value(rTimeCol, rIn);
     if (rTimeCol.rt.nullable) rIn.where.push({ at, sql: span(at, "(", rTimeSql, " IS NOT NULL)") });
     const rTimeNs: Frag = this.#timelineNs(rTimeCol.rt.nullable ? ["assumeNotNull(", rTimeSql, ")"] : rTimeSql, rTimeCol.rt);
@@ -1506,7 +1589,7 @@ class Printer {
   }
 
   /** Build a raw join Stage over two prepared `Side`s. */
-  #mkJoinStage(joinKind: "ALL INNER JOIN" | "ALL LEFT JOIN", a: Side, b: Side, ons: readonly Frag[], cols: Column[], where: Clause[], at: At, swap = false): Stage {
+  #mkJoinStage(joinKind: "ALL INNER JOIN" | "ALL LEFT JOIN" | "ASOF INNER JOIN" | "ASOF LEFT JOIN", a: Side, b: Side, ons: readonly Frag[], cols: Column[], where: Clause[], at: At, swap = false): Stage {
     return {
       source: span(at, a.sql, " AS ", a.alias, " ", joinKind, " ", b.sql, " AS ", b.alias, " ON ", ...joined(ons, " AND ")),
       alias: `${RESERVED}${this.#stages++}`, last: at, inputs: new Set([...a.names, ...b.names]),

@@ -1162,4 +1162,63 @@ test("L8, L15 [fixture]: Enum comparisons emit String parameters, non-comparison
   assert.equal(rolled.params.filter((p) => p.type === "Float64" && p.value === "5").length, 1, "equal Float64 literals share one slot even after rollback");
 });
 
+test("S20, S10, L3 [fixture]: asofJoin() emits native ASOF LEFT/INNER JOIN fast path when right is unique and keys are non-nullable non-float, falls back safely otherwise, and pushes upper/lower time bounds without tolerance (#395)", () => {
+  const tr = tableRef("market", "tr", { sym: t.String, ts: t.DateTime64(3, "UTC"), px: t.Float64 });
+  const qt = tableRef("market", "qt", { sym: t.String, ts: t.DateTime64(3, "UTC"), seq: t.UInt64, bid: t.Float64, ask: t.Nullable(t.Float64) });
+
+  // 1. Unique non-nullable non-float keys -> native ASOF LEFT JOIN / ASOF INNER JOIN (no UNION ALL / argMaxIf).
+  const fastLeft = tr.asofJoin(qt, { on: "sym", time: ["ts", "ts"], tolerance: "2s", tieBreak: "unique" });
+  const cFastLeft = fastLeft.sql();
+  assert.match(cFastLeft.sql, /\bASOF LEFT JOIN\b/);
+  assert.doesNotMatch(cFastLeft.sql, /\bUNION ALL\b/);
+  assert.match(cFastLeft.sql, /_chdf_seen/);
+  assert.deepEqual(mapFaults(cFastLeft, fastLeft.toIR()), []);
+
+  const fastInner = tr.asofJoin(qt, { on: "sym", time: ["ts", "ts"], how: "inner", direction: "forward", allowExact: false, tolerance: "5s", tieBreak: "unique" });
+  const cFastInner = fastInner.sql();
+  assert.match(cFastInner.sql, /\bASOF INNER JOIN\b/);
+  assert.match(cFastInner.sql, / < _chdf_3\.`_chdf_rk0`\)/);
+  assert.doesNotMatch(cFastInner.sql, /\bUNION ALL\b/);
+  assert.deepEqual(mapFaults(cFastInner, fastInner.toIR()), []);
+
+  // Empty on: [] still uses native ASOF JOIN via a constant dummy equi-key.
+  const fastNoOn = tr.asofJoin(qt, { time: ["ts", "ts"], tieBreak: "unique" });
+  const cFastNoOn = fastNoOn.sql();
+  assert.match(cFastNoOn.sql, /\bASOF LEFT JOIN\b/);
+  assert.match(cFastNoOn.sql, /toUInt8\(1\) AS `_chdf_lk0`/);
+  assert.deepEqual(mapFaults(cFastNoOn, fastNoOn.toIR()), []);
+
+  // 2. Non-unique tieBreak, nullable key/time, float key, or validateMatch fall back safely to UNION ALL + argMaxIf/argMinIf.
+  assert.match(tr.asofJoin(qt, { on: "sym", time: ["ts", "ts"], tieBreak: "seq" }).sql().sql, /\bUNION ALL\b/);
+  const trNull = tableRef("market", "trn", { sym: t.Nullable(t.String), ts: t.DateTime64(3, "UTC"), fk: t.Float64 });
+  const qtNull = tableRef("market", "qtn", { sym: t.Nullable(t.String), ts: t.DateTime64(3, "UTC"), fk: t.Float64, bid: t.Float64 });
+  assert.match(trNull.asofJoin(qtNull, { on: "sym", time: ["ts", "ts"], tieBreak: "unique" }).sql().sql, /\bUNION ALL\b/);
+  assert.match(trNull.asofJoin(qtNull, { on: "fk", time: ["ts", "ts"], tieBreak: "unique" }).sql().sql, /\bUNION ALL\b/);
+
+  // 3. #pushAsofBounds pushes upper bound for backward and lower bound for forward even when tolerance is omitted.
+  const hiMs = String(Date.parse("2026-01-10T00:00:00.000Z"));
+  const loMs = String(Date.parse("2026-01-05T00:00:00.000Z"));
+  const rightWhere = (sql: string): string => /FROM `market`\.`qt` AS _chdf_1([\s\S]*?)\) AS _chdf_3/.exec(sql)?.[1] ?? "";
+  const backNoTol = tr
+    .filter((r) => r.ts.ge("2026-01-05T00:00:00.000Z").and(r.ts.le("2026-01-10T00:00:00.000Z")))
+    .asofJoin(qt, { on: "sym", time: ["ts", "ts"], direction: "backward", tieBreak: "unique" });
+  const cBack = backNoTol.sql();
+  const cBackOff = backNoTol.sql({ rewrites: false });
+  assert.match(rightWhere(cBack.sql), /WHERE \(_chdf_1\.`ts` <= /);
+  assert.doesNotMatch(rightWhere(cBack.sql), />=/);
+  assert.equal(rightWhere(cBackOff.sql), "");
+  assert.ok(cBack.params.some((p) => p.value === hiMs));
+  assert.deepEqual(mapFaults(cBack, backNoTol.toIR()), []);
+
+  const fwdNoTol = tr
+    .filter((r) => r.ts.ge("2026-01-05T00:00:00.000Z").and(r.ts.le("2026-01-10T00:00:00.000Z")))
+    .asofJoin(qt, { on: "sym", time: ["ts", "ts"], direction: "forward", tieBreak: "unique" });
+  const cFwd = fwdNoTol.sql();
+  assert.match(rightWhere(cFwd.sql), /WHERE \(_chdf_1\.`ts` >= /);
+  assert.doesNotMatch(rightWhere(cFwd.sql), /<=/);
+  assert.ok(cFwd.params.some((p) => p.value === loMs));
+  assert.deepEqual(mapFaults(cFwd, fwdNoTol.toIR()), []);
+});
+
+
 

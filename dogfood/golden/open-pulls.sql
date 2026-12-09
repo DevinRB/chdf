@@ -9,19 +9,19 @@
 --     .select(number: number, title: title, closes: closes, hours_open: now().dt.diff(created_at, unit: 'h').round(decimals: 2), ci: ci)
 --     .sortBy(number.asc())
 -- plan e4ea8eecfe1e6e2f2aec8c0cd1da2570
-SELECT _chdf_3.`_chdf_l0` AS `number`, _chdf_3.`_chdf_l1` AS `title`, _chdf_3.`_chdf_l4` AS `closes`, roundBankers((toFloat64((toInt128(reinterpretAsInt64({_chdf_now:DateTime64(9, 'UTC')})) - (toInt128(toInt64(_chdf_3.`_chdf_l3`)) * toInt128(1000000000)))) / {_chdf_p12:Float64}), {_chdf_p13:Int8}) AS `hours_open`, ifNull(if(_chdf_4.`_chdf_seen` = 1, _chdf_4.`_chdf_r1`, NULL), {_chdf_p10:String}) AS `ci` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`title` AS `_chdf_l1`, _chdf_0.`state` AS `_chdf_l2`, _chdf_0.`created_at` AS `_chdf_l3`, _chdf_0.`closes` AS `_chdf_l4`, _chdf_0.`head_sha` AS `_chdf_l5` FROM `chdf`.`pulls` AS _chdf_0) AS _chdf_3 ALL LEFT JOIN (SELECT assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 8)) AS `_chdf_r0`, multiIf((countIf((assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 5)) IN ({_chdf_p1:String}, {_chdf_p2:String}, {_chdf_p3:String}))) > {_chdf_p6:UInt64}), {_chdf_p7:String}, (countIf((assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 4)) != {_chdf_p4:String})) > {_chdf_p6:UInt64}), {_chdf_p8:String}, (countIf((assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 5)) = {_chdf_p5:String})) > {_chdf_p6:UInt64}), {_chdf_p9:String}, {_chdf_p10:String}) AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM (SELECT argMax(tuple(_chdf_1.`id`, _chdf_1.`workflow`, _chdf_1.`event`, _chdf_1.`status`, _chdf_1.`conclusion`, _chdf_1.`created_at`, _chdf_1.`duration_s`, _chdf_1.`head_sha`), tuple(_chdf_1.`created_at`, _chdf_1.`id`)) AS `_chdf_b0` FROM `chdf`.`runs` AS _chdf_1 WHERE (_chdf_1.`head_sha` != {_chdf_p0:String}) GROUP BY _chdf_1.`head_sha`, _chdf_1.`workflow`) AS _chdf_2 GROUP BY assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 8))) AS _chdf_4 ON (_chdf_3.`_chdf_l5` = _chdf_4.`_chdf_r0`) WHERE (_chdf_3.`_chdf_l2` = {_chdf_p11:String}) ORDER BY _chdf_3.`_chdf_l0` ASC NULLS LAST
--- _chdf_p0 String = ""
--- _chdf_p1 String = "failure"
--- _chdf_p2 String = "timed_out"
--- _chdf_p3 String = "startup_failure"
--- _chdf_p4 String = "completed"
--- _chdf_p5 String = "success"
--- _chdf_p6 UInt64 = "0"
--- _chdf_p7 String = "failing"
--- _chdf_p8 String = "pending"
--- _chdf_p9 String = "passing"
--- _chdf_p10 String = "none"
--- _chdf_p11 String = "open"
+SELECT _chdf_3.`_chdf_l0` AS `number`, _chdf_3.`_chdf_l1` AS `title`, _chdf_3.`_chdf_l3` AS `closes`, roundBankers((toFloat64((toInt128(reinterpretAsInt64({_chdf_now:DateTime64(9, 'UTC')})) - (toInt128(toInt64(_chdf_3.`_chdf_l2`)) * toInt128(1000000000)))) / {_chdf_p12:Float64}), {_chdf_p13:Int8}) AS `hours_open`, ifNull(if(_chdf_4.`_chdf_seen` = 1, _chdf_4.`_chdf_r1`, NULL), {_chdf_p11:String}) AS `ci` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`title` AS `_chdf_l1`, _chdf_0.`created_at` AS `_chdf_l2`, _chdf_0.`closes` AS `_chdf_l3`, _chdf_0.`head_sha` AS `_chdf_l4` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String})) AS _chdf_3 ALL LEFT JOIN (SELECT assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 8)) AS `_chdf_r0`, multiIf((countIf((assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 5)) IN ({_chdf_p2:String}, {_chdf_p3:String}, {_chdf_p4:String}))) > {_chdf_p7:UInt64}), {_chdf_p8:String}, (countIf((assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 4)) != {_chdf_p5:String})) > {_chdf_p7:UInt64}), {_chdf_p9:String}, (countIf((assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 5)) = {_chdf_p6:String})) > {_chdf_p7:UInt64}), {_chdf_p10:String}, {_chdf_p11:String}) AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM (SELECT argMax(tuple(_chdf_1.`id`, _chdf_1.`workflow`, _chdf_1.`event`, _chdf_1.`status`, _chdf_1.`conclusion`, _chdf_1.`created_at`, _chdf_1.`duration_s`, _chdf_1.`head_sha`), tuple(_chdf_1.`created_at`, _chdf_1.`id`)) AS `_chdf_b0` FROM `chdf`.`runs` AS _chdf_1 WHERE (_chdf_1.`head_sha` != {_chdf_p1:String}) GROUP BY _chdf_1.`head_sha`, _chdf_1.`workflow`) AS _chdf_2 GROUP BY assumeNotNull(tupleElement(_chdf_2.`_chdf_b0`, 8))) AS _chdf_4 ON (_chdf_3.`_chdf_l4` = _chdf_4.`_chdf_r0`) ORDER BY _chdf_3.`_chdf_l0` ASC NULLS LAST
+-- _chdf_p0 String = "open"
+-- _chdf_p1 String = ""
+-- _chdf_p2 String = "failure"
+-- _chdf_p3 String = "timed_out"
+-- _chdf_p4 String = "startup_failure"
+-- _chdf_p5 String = "completed"
+-- _chdf_p6 String = "success"
+-- _chdf_p7 UInt64 = "0"
+-- _chdf_p8 String = "failing"
+-- _chdf_p9 String = "pending"
+-- _chdf_p10 String = "passing"
+-- _chdf_p11 String = "none"
 -- _chdf_p12 Float64 = "3600000000000"
 -- _chdf_p13 Int8 = "2"
 -- _chdf_now DateTime64(9, 'UTC') = "1795608000000000000"

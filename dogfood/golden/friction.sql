@@ -9,17 +9,17 @@
 --     .filter(kind.eq('friction':String))
 --     .agg(found: count(), fixed: count().where(status.eq('done':String)), dropped: count().where(status.eq('dropped':String)), open: count().where(state.eq('open':Enum8('open' = 1, 'closed' = 2))))
 -- plan 971db851c381e4f7968a7647dfcaf900
-SELECT count() AS `found`, countIf((_chdf_10.`_chdf_b1` = {_chdf_p5:String})) AS `fixed`, countIf((_chdf_10.`_chdf_b1` = {_chdf_p4:String})) AS `dropped`, countIf((_chdf_10.`_chdf_b0` = {_chdf_p0:String})) AS `open` FROM (SELECT _chdf_6.`_chdf_l1` AS `_chdf_b0`, multiIf(((_chdf_6.`_chdf_l1` = {_chdf_p3:String}) AND _chdf_6.`_chdf_l2`), {_chdf_p4:String}, (_chdf_6.`_chdf_l1` = {_chdf_p3:String}), {_chdf_p5:String}, has(_chdf_6.`_chdf_l4`, {_chdf_p6:String}), {_chdf_p6:String}, (ifNull(if(_chdf_8.`_chdf_seen` = 1, _chdf_8.`_chdf_r1`, NULL), {_chdf_p2:UInt64}) > {_chdf_p2:UInt64}), {_chdf_p7:String}, {_chdf_p8:String}) AS `_chdf_b1` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`state` AS `_chdf_l1`, _chdf_0.`dropped` AS `_chdf_l2`, _chdf_0.`kind` AS `_chdf_l3`, _chdf_0.`labels` AS `_chdf_l4` FROM `chdf`.`issues` AS _chdf_0) AS _chdf_6 ALL LEFT JOIN (SELECT _chdf_7.`_chdf_b0` AS `_chdf_r0`, _chdf_7.`_chdf_b1` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM (SELECT _chdf_3.`_chdf_l0` AS `_chdf_b0`, uniqExact(_chdf_3.`_chdf_l2`) AS `_chdf_b1` FROM (SELECT _chdf_1.`issue` AS `_chdf_l0`, _chdf_1.`blocker_issue` AS `_chdf_l1`, _chdf_1.`blocker_key` AS `_chdf_l2`, _chdf_1.`external_open` AS `_chdf_l3` FROM `chdf`.`needs` AS _chdf_1) AS _chdf_3 ALL LEFT JOIN (SELECT _chdf_2.`number` AS `_chdf_r0`, _chdf_2.`state` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`issues` AS _chdf_2) AS _chdf_4 ON (_chdf_3.`_chdf_l1` = _chdf_4.`_chdf_r0`) WHERE (ifNull((if(_chdf_4.`_chdf_seen` = 1, _chdf_4.`_chdf_r1`, NULL) = {_chdf_p0:String}), {_chdf_p1:Bool}) OR _chdf_3.`_chdf_l3`) GROUP BY _chdf_3.`_chdf_l0`) AS _chdf_7) AS _chdf_8 ON (_chdf_6.`_chdf_l0` = _chdf_8.`_chdf_r0`) WHERE (_chdf_6.`_chdf_l3` = {_chdf_p9:String})) AS _chdf_10
--- _chdf_p0 String = "open"
--- _chdf_p1 Bool = "false"
--- _chdf_p2 UInt64 = "0"
--- _chdf_p3 String = "closed"
--- _chdf_p4 String = "dropped"
--- _chdf_p5 String = "done"
--- _chdf_p6 String = "doing"
--- _chdf_p7 String = "blocked"
--- _chdf_p8 String = "ready"
--- _chdf_p9 String = "friction"
+SELECT count() AS `found`, countIf((_chdf_10.`_chdf_b1` = {_chdf_p6:String})) AS `fixed`, countIf((_chdf_10.`_chdf_b1` = {_chdf_p5:String})) AS `dropped`, countIf((_chdf_10.`_chdf_b0` = {_chdf_p1:String})) AS `open` FROM (SELECT _chdf_6.`_chdf_l1` AS `_chdf_b0`, multiIf(((_chdf_6.`_chdf_l1` = {_chdf_p4:String}) AND _chdf_6.`_chdf_l2`), {_chdf_p5:String}, (_chdf_6.`_chdf_l1` = {_chdf_p4:String}), {_chdf_p6:String}, has(_chdf_6.`_chdf_l3`, {_chdf_p7:String}), {_chdf_p7:String}, (ifNull(if(_chdf_8.`_chdf_seen` = 1, _chdf_8.`_chdf_r1`, NULL), {_chdf_p3:UInt64}) > {_chdf_p3:UInt64}), {_chdf_p8:String}, {_chdf_p9:String}) AS `_chdf_b1` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`state` AS `_chdf_l1`, _chdf_0.`dropped` AS `_chdf_l2`, _chdf_0.`labels` AS `_chdf_l3` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`kind` = {_chdf_p0:String})) AS _chdf_6 ALL LEFT JOIN (SELECT _chdf_7.`_chdf_b0` AS `_chdf_r0`, _chdf_7.`_chdf_b1` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM (SELECT _chdf_3.`_chdf_l0` AS `_chdf_b0`, uniqExact(_chdf_3.`_chdf_l2`) AS `_chdf_b1` FROM (SELECT _chdf_1.`issue` AS `_chdf_l0`, _chdf_1.`blocker_issue` AS `_chdf_l1`, _chdf_1.`blocker_key` AS `_chdf_l2`, _chdf_1.`external_open` AS `_chdf_l3` FROM `chdf`.`needs` AS _chdf_1) AS _chdf_3 ALL LEFT JOIN (SELECT _chdf_2.`number` AS `_chdf_r0`, _chdf_2.`state` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`issues` AS _chdf_2) AS _chdf_4 ON (_chdf_3.`_chdf_l1` = _chdf_4.`_chdf_r0`) WHERE (ifNull((if(_chdf_4.`_chdf_seen` = 1, _chdf_4.`_chdf_r1`, NULL) = {_chdf_p1:String}), {_chdf_p2:Bool}) OR _chdf_3.`_chdf_l3`) GROUP BY _chdf_3.`_chdf_l0`) AS _chdf_7) AS _chdf_8 ON (_chdf_6.`_chdf_l0` = _chdf_8.`_chdf_r0`)) AS _chdf_10
+-- _chdf_p0 String = "friction"
+-- _chdf_p1 String = "open"
+-- _chdf_p2 Bool = "false"
+-- _chdf_p3 UInt64 = "0"
+-- _chdf_p4 String = "closed"
+-- _chdf_p5 String = "dropped"
+-- _chdf_p6 String = "done"
+-- _chdf_p7 String = "doing"
+-- _chdf_p8 String = "blocked"
+-- _chdf_p9 String = "ready"
 -- on the fixture:
 --   found	fixed	dropped	open
 --   3	1	1	1
