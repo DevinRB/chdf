@@ -37,7 +37,7 @@ const TOLERANCE = 0.1;
 test("§3.2: guide() documents every verb in verbs.json with schema, order, explanation, and role effects", () => {
   const { verbs, propagation } = file<VerbsFile>("verbs.json");
   const docsFile = file<DocsFile>("docs.json");
-  assert.equal(verbs.length, 23);
+  assert.equal(verbs.length, 24);
   const section = under("Verbs");
   for (const verb of verbs) {
     const line = section.find((l) => l.startsWith(`${verb.name}: `));

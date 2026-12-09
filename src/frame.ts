@@ -890,6 +890,12 @@ export class Fr {
     return fn(this);
   }
 
+  tap(fn: (frame: this) => void): this {
+    if (typeof fn !== "function") fail("E-TYPE", "tap() takes a function of the frame.");
+    fn(this);
+    return this;
+  }
+
   /** Static only: erased, so it cannot change a query (spec §5.6). */
   untyped(): Fr { return this; }
   typed(): Fr { return this; }
@@ -1094,7 +1100,7 @@ export class UnopenedTable {
 for (const name of [
   "col", "filter", "select", "drop", "rename", "assign", "sortBy", "limit", "limitBy", "distinct", "distinctValues",
   "valueCounts", "nanToNull", "last", "groupBy", "agg", "resample", "join", "leftJoin", "semiJoin", "antiJoin",
-  "asofJoin", "union", "latestBy", "pipe", "untyped", "typed", "cached", "bind", "expect", "withRoles",
+  "asofJoin", "union", "latestBy", "pipe", "tap", "untyped", "typed", "cached", "bind", "expect", "withRoles",
   "checkCausal", "sql", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "scalar",
   "stream", "toArrow", "schema", "estimate", "explain", "values", "describe",
 ]) {
@@ -1159,7 +1165,7 @@ strict(Fr.prototype, {
   leftJoin: "2 on where suffix nullsEqual expect validate knownAt",
   semiJoin: "2 on where nullsEqual expect validate",
   antiJoin: "2 on where nullsEqual expect validate",
-  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", pipe: 1,
+  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", pipe: 1, tap: 1,
   untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, checkCausal: "1 asOf granularity allowLookahead", sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
   collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS}`,
   stream: `1 ${EXEC_OPTS}`, toArrow: `1 ${EXEC_OPTS}`, schema: `1 ${EXEC_OPTS}`, estimate: `1 ${EXEC_OPTS}`,

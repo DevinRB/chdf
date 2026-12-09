@@ -497,8 +497,8 @@ export function applyStep(frame: Fr, step: Step): Fr {
     case "valueCounts": return frame.valueCounts(step.column, { order: step.order, dropNull: step.dropNull, ...searchOf(step) });
     case "distinctValues": return frame.distinctValues(step.column, { dropNull: step.dropNull, ...searchOf(step) });
     case "pipe":
-      reached.add("Frame.untyped").add("Frame.typed");
-      return frame.pipe((f) => f.untyped().typed());
+      reached.add("Frame.untyped").add("Frame.typed").add("Frame.tap");
+      return frame.pipe((f) => f.tap(() => {}).untyped().typed());
     case "nanToNull":
       return frame.nanToNull();
     case "knownAt": return frame.withRoles({ knownAt: { column: step.column } });

@@ -221,6 +221,7 @@ compiles  Frame.asofJoin
 compiles  Frame.union
 compiles  Frame.latestBy
 compiles  Frame.pipe
+compiles  Frame.tap
 compiles  Frame.untyped
 compiles  Frame.typed
 compiles  Frame.cached
@@ -313,6 +314,7 @@ built     LocalFrame.groupBy
 built     LocalFrame.join
 built     LocalFrame.leftJoin
 built     LocalFrame.pipe
+built     LocalFrame.tap
 built     LocalFrame.untyped
 built     LocalFrame.typed
 built     LocalFrame.info

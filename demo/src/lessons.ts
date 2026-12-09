@@ -1,5 +1,5 @@
-// 10 progressive hands-on lessons across 4 phases (Explore & Research -> Declarative -> Stamp & Publish -> Domain Packs)
-// and 10 scratchpad starter recipes (including @chdf/chdf/packs/qf and @chdf/chdf/packs/otel) for the chdf playground.
+// 11 progressive hands-on lessons across 4 phases (Explore & Research -> Declarative -> Stamp & Publish -> Domain Packs)
+// and 14 scratchpad starter recipes (including @chdf/chdf/packs/qf, macro, futures, and otel) for the chdf playground.
 // Every snippet is verified against the real ClickHouse Playground catalog schemas:
 // default.uk_price_paid, default.github_events, default.stock, default.hackernews, default.hackernews_history.
 
@@ -80,6 +80,7 @@ export const LAW_REFS: Readonly<Record<string, string>> = Object.freeze({
   L8: "Parameterization and quoting: every value travels out-of-band as a typed ClickHouse parameter and every identifier is validated and quoted—never string-interpolated.",
   L10: "Pure synchronous APIs: every non-Promise call (including compilation and toLocal() transforms) runs with zero network, clock, randomness, or storage access.",
   L11: "Closed-set validation: external plans and JSON analytical requests validate against a closed operator allow-list in safe mode, rejecting raw SQL.",
+  L12: "Role propagation: semantic clock, dimension, currency, and additivity roles propagate across verbs (and report drops) so downstream joins and roll-ups remain sound.",
   L14: "Domain and observation discipline: observed value lists carry completeness and read-time metadata and never enter compiled plans, schemas, or sealed manifests.",
   S1: "Total order requirement: an order-dependent operation compiles only when its order is total within its partition; otherwise compilation fails with E-ORDER.",
   S2: "Explicit sort placement: every sort emits explicit NULLS LAST by default, ordering NaN adjacent to NULL on the side nearer finite values.",
@@ -857,7 +858,7 @@ seal({ uk_county_report: countyReport }, { target: "endpoints" })`,
       (ctx.openedSealTab === true || ctx.openedProvenanceTab === true || ctx.usedLocalMode === true),
   },
 
-  // ---- Phase 4: Domain Packs (Steps 9-10) -----------------------------------
+  // ---- Phase 4: Domain Packs (Steps 9-11) -----------------------------------
   {
     id: "pack-qf-analytics",
     phase: "packs",
@@ -872,7 +873,7 @@ seal({ uk_county_report: countyReport }, { target: "endpoints" })`,
     prompt:
       "Click **Run Live** to compute 21-day annualized realized volatility, Parkinson high-low volatility, and underwater drawdown on AAPL & MSFT from `default.stock` (14.9M rows), then try **Black-Scholes Greeks & VRP** or **Sharpe Ratio (252d)**.",
     hint:
-      "Type `qf.` in the editor to browse all 21 quantitative finance helpers with full TypeScript autocomplete.",
+      "Type `qf.` in the editor to browse all 52 quantitative finance helpers with full TypeScript autocomplete.",
     aside:
       "Every `qf.*` helper builds pure chdf AST expressions and pipelines—zero runtime dependencies, zero post-processing loops, and full causal / total-order verification (`S1`, `S17`).",
     refs: [
@@ -1142,6 +1143,464 @@ spans
     defaultInspectorTab: "sql",
     checkComplete: (ctx) => ctx.liveRun?.ok === true && /\botel\./.test(ctx.code),
   },
+  {
+    id: "pack-macro-futures-backtest",
+    phase: "packs",
+    step: 11,
+    title: "Multi-Pack Macro & Futures Backtest",
+    shortTitle: "Macro + Futures + QF",
+    table: "inline.macro_futures",
+    tableLabel: "inline macro & futures · macro + futures + qf",
+    laws: ["S1", "S17", "L10", "L12"],
+    summary:
+      "Compose `@chdf/chdf/packs/macro` (`vintageAsOf`, `macroQuadrant`), `@chdf/chdf/packs/futures` (`continuousReturns`), and `@chdf/chdf/packs/qf` (`volTargetWeights`) into one causally verified ClickHouse query with zero revision lookahead and zero roll-gap jump.",
+    prompt:
+      "Click **Run Live** to run the vintage-aligned macro + stitched futures + vol-target pipeline (`.expect(law.causal())`), then explore **CME 3:2:1 Crack & Soybean Crush**, **Treasury CTD & Basis**, **Multi-Currency FX & Stress Grid**, or **US FOMC FedWatch**.",
+    hint:
+      "Chain `.tap((f) => console.log(f.info(), f.checkCausal()))` anywhere mid-pipe to inspect intermediate columns or causality without mutating the chain; type `macro.`, `futures.`, or `qf.` to browse helpers.",
+    aside:
+      "On `2025-01-16`, `roll_flag = 1` stitches `CLG5 → CLH5` and `ZNH5 → ZNM5` via `prev_close`, while `macro.vintageAsOf` keeps the initial `Goldilocks` print until the `2025-01-20` `Stagflation` revision is published (ignoring the retroactive `2024-09-30` restatement on `2025-01-22`).",
+    refs: [
+      ...refsFor(["S1", "S17", "L10", "L12"]),
+      {
+        id: "All Weather",
+        note: "Growth × inflation macro regime framework (Bridgewater):",
+        url: "https://www.bridgewater.com/research-and-insights/the-all-weather-story",
+      },
+      {
+        id: "CME Curve",
+        note: "Futures term structure, contango, and backwardation (CME Group):",
+        url: "https://www.cmegroup.com/education/courses/introduction-to-ferrous-metals/what-is-contango-and-backwardation",
+      },
+    ],
+    starterCode: `// Step 11 — Multi-Pack Macro & Futures Backtest (macro + futures + qf)
+// Stitches rolling futures causally, sizes sleeves via inverse-vol targeting,
+// aligns point-in-time revised macro vintages (zero revision lookahead), and verifies law.causal().
+const vintages = conn.inline(
+  [
+    // Initial Q4 release published Jan 10: Goldilocks (rising growth, cooling inflation)
+    { country: "US", period_date: "2024-12-31", published_at: "2025-01-10", growth_z:  0.7, infl_z: -0.2 },
+    // Revision to Q4 published Jan 20: Stagflation (lower growth, hotter inflation)
+    { country: "US", period_date: "2024-12-31", published_at: "2025-01-20", growth_z: -0.4, infl_z:  0.6 },
+    // Retroactive Q3 restatement published Jan 22: ignored by monotone latestPeriod frontier
+    { country: "US", period_date: "2024-09-30", published_at: "2025-01-22", growth_z:  1.1, infl_z: -0.5 },
+  ],
+  { country: t.String, period_date: t.Date, published_at: t.Date, growth_z: t.Float64, infl_z: t.Float64 },
+);
+
+const contracts = conn.inline(
+  [
+    // Crude Oil (CL): rolls CLG5 -> CLH5 on 2025-01-16 with prev_close = 78.90 (zero roll-gap jump)
+    { country: "US", root: "CL", date: "2025-01-13", contract: "CLG5", close:  76.50, prev_close: null },
+    { country: "US", root: "CL", date: "2025-01-14", contract: "CLG5", close:  77.80, prev_close: null },
+    { country: "US", root: "CL", date: "2025-01-15", contract: "CLG5", close:  78.40, prev_close: null },
+    { country: "US", root: "CL", date: "2025-01-16", contract: "CLH5", close:  77.20, prev_close: 78.90 },
+    { country: "US", root: "CL", date: "2025-01-17", contract: "CLH5", close:  78.10, prev_close: null },
+    { country: "US", root: "CL", date: "2025-01-20", contract: "CLH5", close:  79.40, prev_close: null },
+    { country: "US", root: "CL", date: "2025-01-22", contract: "CLH5", close:  78.80, prev_close: null },
+    // 10Y Treasury Note (ZN): rolls ZNH5 -> ZNM5 on 2025-01-16 with prev_close = 109.10
+    { country: "US", root: "ZN", date: "2025-01-13", contract: "ZNH5", close: 108.50, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-14", contract: "ZNH5", close: 108.80, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-15", contract: "ZNH5", close: 109.00, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-16", contract: "ZNM5", close: 108.40, prev_close: 109.10 },
+    { country: "US", root: "ZN", date: "2025-01-17", contract: "ZNM5", close: 108.70, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-20", contract: "ZNM5", close: 108.10, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-22", contract: "ZNM5", close: 107.90, prev_close: null },
+  ],
+  { country: t.String, root: t.String, date: t.Date, contract: t.String, close: t.Float64, prev_close: t.Nullable(t.Float64) },
+);
+
+const stitched = contracts
+  .withRoles({ entityKeys: ["root"], eventTime: "date", uniqueOrder: true })
+  .pipe(
+    futures.continuousReturns({
+      close: "close",
+      contract: "contract",
+      prevContractClose: "prev_close",
+      by: "root",
+      on: "date",
+    }),
+  )
+  .pipe(
+    qf.volTargetWeights({
+      returns: "return",
+      by: "root",
+      on: "date",
+      rows: 3,
+      minPeriods: 2,
+      targetVol: 0.12,
+      maxLeverage: 2.0,
+      lagWeights: 1,
+    }),
+  )
+  .tap((f) => {
+    // Pure mid-chain inspection (returns exact f unchanged, L1 / L10)
+    f.checkCausal();
+  });
+
+macro
+  .vintageAsOf(stitched, vintages, {
+    by: "country",
+    asOf: "date",
+    publishedAt: "published_at",
+    periodDate: "period_date",
+  })
+  .assign((r) => ({
+    regime: macro.macroQuadrant({ growth: r.growth_z, inflation: r.infl_z }),
+    ret_pct: r.return.mul(100).round(2),
+    idx: r.index_level.round(2),
+    wt: r.scaled_weight.round(3),
+  }))
+  .expect(law.causal())
+  .select("date", "root", "contract", "roll_flag", "published_at", "regime", "ret_pct", "idx", "wt")
+  .sortBy("date", "root")`,
+    solutionCode: `const vintages = conn.inline(
+  [
+    { country: "US", period_date: "2024-12-31", published_at: "2025-01-10", growth_z:  0.7, infl_z: -0.2 },
+    { country: "US", period_date: "2024-12-31", published_at: "2025-01-20", growth_z: -0.4, infl_z:  0.6 },
+    { country: "US", period_date: "2024-09-30", published_at: "2025-01-22", growth_z:  1.1, infl_z: -0.5 },
+  ],
+  { country: t.String, period_date: t.Date, published_at: t.Date, growth_z: t.Float64, infl_z: t.Float64 },
+);
+
+const contracts = conn.inline(
+  [
+    { country: "US", root: "CL", date: "2025-01-13", contract: "CLG5", close:  76.50, prev_close: null },
+    { country: "US", root: "CL", date: "2025-01-14", contract: "CLG5", close:  77.80, prev_close: null },
+    { country: "US", root: "CL", date: "2025-01-15", contract: "CLG5", close:  78.40, prev_close: null },
+    { country: "US", root: "CL", date: "2025-01-16", contract: "CLH5", close:  77.20, prev_close: 78.90 },
+    { country: "US", root: "CL", date: "2025-01-17", contract: "CLH5", close:  78.10, prev_close: null },
+    { country: "US", root: "CL", date: "2025-01-20", contract: "CLH5", close:  79.40, prev_close: null },
+    { country: "US", root: "CL", date: "2025-01-22", contract: "CLH5", close:  78.80, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-13", contract: "ZNH5", close: 108.50, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-14", contract: "ZNH5", close: 108.80, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-15", contract: "ZNH5", close: 109.00, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-16", contract: "ZNM5", close: 108.40, prev_close: 109.10 },
+    { country: "US", root: "ZN", date: "2025-01-17", contract: "ZNM5", close: 108.70, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-20", contract: "ZNM5", close: 108.10, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-22", contract: "ZNM5", close: 107.90, prev_close: null },
+  ],
+  { country: t.String, root: t.String, date: t.Date, contract: t.String, close: t.Float64, prev_close: t.Nullable(t.Float64) },
+);
+
+const stitched = contracts
+  .withRoles({ entityKeys: ["root"], eventTime: "date", uniqueOrder: true })
+  .pipe(
+    futures.continuousReturns({
+      close: "close",
+      contract: "contract",
+      prevContractClose: "prev_close",
+      by: "root",
+      on: "date",
+    }),
+  )
+  .pipe(
+    qf.volTargetWeights({
+      returns: "return",
+      by: "root",
+      on: "date",
+      rows: 3,
+      minPeriods: 2,
+      targetVol: 0.12,
+      maxLeverage: 2.0,
+      lagWeights: 1,
+    }),
+  )
+  .tap((f) => {
+    f.checkCausal();
+  });
+
+macro
+  .vintageAsOf(stitched, vintages, {
+    by: "country",
+    asOf: "date",
+    publishedAt: "published_at",
+    periodDate: "period_date",
+  })
+  .assign((r) => ({
+    regime: macro.macroQuadrant({ growth: r.growth_z, inflation: r.infl_z }),
+    ret_pct: r.return.mul(100).round(2),
+    idx: r.index_level.round(2),
+    wt: r.scaled_weight.round(3),
+  }))
+  .expect(law.causal())
+  .select("date", "root", "contract", "roll_flag", "published_at", "regime", "ret_pct", "idx", "wt")
+  .sortBy("date", "root")`,
+    quickActions: [
+      {
+        id: "mp-crack-crush",
+        label: "CME 3:2:1 Crack & Soybean Crush",
+        description: "Refinery crack, soy board crush, oilshare & roll yield",
+        code: `// CME 3:2:1 refinery crack spread, soybean board crush, oilshare & curve roll yield
+conn.inline(
+  [
+    { scenario: "Tight Summer", cl_m1: 82.0, cl_m2: 80.2, rbob: 2.65, ho: 2.55, beans: 11.80, meal: 345.0, oil: 50.0 },
+    { scenario: "Balanced",     cl_m1: 75.0, cl_m2: 75.0, rbob: 2.35, ho: 2.45, beans: 12.00, meal: 350.0, oil: 48.0 },
+    { scenario: "Oversupplied", cl_m1: 68.0, cl_m2: 70.5, rbob: 2.05, ho: 2.25, beans: 10.90, meal: 315.0, oil: 44.0 },
+  ],
+  {
+    scenario: t.String,
+    cl_m1: t.Float64,
+    cl_m2: t.Float64,
+    rbob: t.Float64,
+    ho: t.Float64,
+    beans: t.Float64,
+    meal: t.Float64,
+    oil: t.Float64,
+  },
+)
+  .assign((r) => {
+    const ry = futures.rollYield({ frontPrice: r.cl_m1, backPrice: r.cl_m2, dt: 1 / 12 });
+    return {
+      regime: ry.regime,
+      ann_roll_pct: ry.annualizedRollYield.mul(100).round(2),
+      crack_321: futures.crackSpread({ preset: "3:2:1", crude: r.cl_m1, gasoline: r.rbob, distillate: r.ho }).round(2),
+      soy_crush: futures.soybeanCrush({ beans: r.beans, meal: r.meal, oil: r.oil }).round(3),
+      oilshare_pct: futures.oilshare({ meal: r.meal, oil: r.oil }).mul(100).round(2),
+    };
+  })
+  .select("scenario", "regime", "ann_roll_pct", "crack_321", "soy_crush", "oilshare_pct")`,
+      },
+      {
+        id: "mp-treasury-ctd",
+        label: "Treasury CTD & Basis",
+        description: "CME 10Y Treasury Cheapest-to-Deliver bond selection",
+        code: `// CME 10Y Treasury futures (TYH6) Cheapest-to-Deliver (CTD) basket selection
+conn.inline(
+  [
+    { contract: "TYH6", bond_id: "912828-A", clean_price:  98.50, futures_price: 110.0, cf: 0.8850, ai0: 0.50, ai1: 1.25, days: 60, repo: 0.045, bond_dv01: 0.0620 },
+    { contract: "TYH6", bond_id: "912828-B", clean_price: 101.20, futures_price: 110.0, cf: 0.9160, ai0: 0.40, ai1: 1.30, days: 60, repo: 0.045, bond_dv01: 0.0710 },
+    { contract: "TYH6", bond_id: "912828-C", clean_price:  96.80, futures_price: 110.0, cf: 0.8700, ai0: 0.30, ai1: 1.00, days: 60, repo: 0.045, bond_dv01: 0.0580 },
+  ],
+  {
+    contract: t.String,
+    bond_id: t.String,
+    clean_price: t.Float64,
+    futures_price: t.Float64,
+    cf: t.Float64,
+    ai0: t.Float64,
+    ai1: t.Float64,
+    days: t.Int32,
+    repo: t.Float64,
+    bond_dv01: t.Float64,
+  },
+)
+  .pipe(
+    futures.cheapestToDeliver({
+      contract: "contract",
+      bondId: "bond_id",
+      cleanPrice: "clean_price",
+      futuresPrice: "futures_price",
+      conversionFactor: "cf",
+      accruedSettle: "ai0",
+      accruedDelivery: "ai1",
+      daysToDelivery: "days",
+      repoRate: "repo",
+      bondDv01: "bond_dv01",
+    }),
+  )
+  .select("contract", "bond_id", "gross_basis", "implied_repo_rate", "carry", "net_basis", "futures_dv01")`,
+      },
+      {
+        id: "mp-fx-stress-grid",
+        label: "Multi-Currency FX & Stress Grid",
+        description: "Translate USD/EUR/JPY holdings via macro.convertCurrency into qf.stressGrid",
+        code: `// Multi-currency FX translation (macro.convertCurrency) -> USD Taylor stress grid (qf.stressGrid)
+const holdings = conn
+  .inline(
+    [
+      { date: "2025-01-15", pos: "US_TECH", currency: "USD", mv:  1_000_000, dv01:   0, cs01:   0, delta: 1.15, vega: -1_500, fx_beta: 0.0 },
+      { date: "2025-01-15", pos: "EU_IG",   currency: "EUR", mv:    800_000, dv01: 520, cs01: 480, delta: 0.00, vega:      0, fx_beta: 1.0 },
+      { date: "2025-01-15", pos: "JP_EQ",   currency: "JPY", mv: 90_000_000, dv01:   0, cs01:   0, delta: 0.95, vega:   -800, fx_beta: 1.0 },
+    ],
+    {
+      date: t.Date,
+      pos: t.String,
+      currency: t.String,
+      mv: t.Float64,
+      dv01: t.Float64,
+      cs01: t.Float64,
+      delta: t.Float64,
+      vega: t.Float64,
+      fx_beta: t.Float64,
+    },
+  )
+  .withRoles(
+    macro.balanceSheetRoles({
+      eventTime: "date",
+      entityKeys: ["pos"],
+      stocks: ["mv"],
+      currencyColumn: "currency",
+    }),
+  );
+
+const fxRates = conn.inline(
+  [
+    { quote_date: "2025-01-15", currency: "EUR", spot: 1.0800 },
+    { quote_date: "2025-01-15", currency: "JPY", spot: 0.0066 },
+  ],
+  { quote_date: t.Date, currency: t.String, spot: t.Float64 },
+);
+
+const scenarios = conn.inline(
+  [
+    { scenario: "Risk-Off Shock",   r_bps: -50, s_bps: 120, eq_pct: -0.15, vol_pts:  8, fx_pct: -0.05 },
+    { scenario: "Inflation Spike",  r_bps: 100, s_bps:  60, eq_pct: -0.08, vol_pts:  4, fx_pct: -0.03 },
+    { scenario: "Goldilocks Rally", r_bps: -25, s_bps: -30, eq_pct:  0.10, vol_pts: -3, fx_pct:  0.03 },
+  ],
+  { scenario: t.String, r_bps: t.Float64, s_bps: t.Float64, eq_pct: t.Float64, vol_pts: t.Float64, fx_pct: t.Float64 },
+);
+
+const usdHoldings = macro
+  .convertCurrency(holdings, fxRates, {
+    value: "mv",
+    baseCurrency: "USD",
+    asOf: "date",
+    time: "quote_date",
+    spot: "spot",
+  })
+  .assign((r) => ({
+    fx_usd: r.mv_usd.mul(r.fx_beta),
+  }));
+
+qf.stressGrid(usdHoldings, scenarios, {
+  marketValue: "mv_usd",
+  dv01: "dv01",
+  cs01: "cs01",
+  delta: "delta",
+  vega: "vega",
+  fxExposure: "fx_usd",
+  rateShockBps: "r_bps",
+  spreadShockBps: "s_bps",
+  equityShockPct: "eq_pct",
+  volShockPts: "vol_pts",
+  fxShockPct: "fx_pct",
+  groupBy: ["scenario"],
+})
+  .assign((r) => ({
+    rate_pnl: r.rate_pnl.round(0),
+    credit_pnl: r.credit_pnl.round(0),
+    equity_pnl: r.equity_pnl.round(0),
+    vol_pnl: r.vol_pnl.round(0),
+    fx_pnl: r.fx_pnl.round(0),
+    total_pnl: r.total_pnl.round(0),
+  }))
+  .sortBy("total_pnl")`,
+      },
+      {
+        id: "mp-us-fedwatch",
+        label: "US FOMC FedWatch",
+        description: "CME 30-day Fed Funds futures implied move across US FOMC meetings",
+        code: `// US FOMC CME FedWatch implied rate path from 30-day Fed Funds futures
+conn.inline(
+  [
+    { meeting: "2025-03 FOMC", ff_px: 95.69, pre_effr: 0.0433, meeting_day: 19, days_in_month: 31 },
+    { meeting: "2025-05 FOMC", ff_px: 95.82, pre_effr: 0.0433, meeting_day:  7, days_in_month: 31 },
+    { meeting: "2025-06 FOMC", ff_px: 95.98, pre_effr: 0.0408, meeting_day: 18, days_in_month: 30 },
+  ],
+  { meeting: t.String, ff_px: t.Float64, pre_effr: t.Float64, meeting_day: t.Int32, days_in_month: t.Int32 },
+)
+  .assign((r) => {
+    const ff = macro.fedFundsImpliedMove({
+      futuresPrice: r.ff_px,
+      preMeetingRate: r.pre_effr,
+      meetingDay: r.meeting_day,
+      daysInMonth: r.days_in_month,
+    });
+    return {
+      post_rate_pct: ff.postMeetingRate.mul(100).round(3),
+      move_bps: ff.expectedMoveBps.round(1),
+      steps_25bp: ff.expectedSteps.round(2),
+      cut_prob: ff.impliedCutProb.round(2),
+      hike_prob: ff.impliedHikeProb.round(2),
+    };
+  })
+  .select("meeting", "ff_px", "post_rate_pct", "move_bps", "steps_25bp", "cut_prob", "hike_prob")`,
+      },
+      {
+        id: "mp-vintage-backtest-reset",
+        label: "Vintage Macro + Futures Backtest",
+        description: "Reset to starter causal macro.vintageAsOf + futures + qf backtest",
+        code: `// Step 11 — Multi-Pack Macro & Futures Backtest (macro + futures + qf)
+// Stitches rolling futures causally, sizes sleeves via inverse-vol targeting,
+// aligns point-in-time revised macro vintages (zero revision lookahead), and verifies law.causal().
+const vintages = conn.inline(
+  [
+    { country: "US", period_date: "2024-12-31", published_at: "2025-01-10", growth_z:  0.7, infl_z: -0.2 },
+    { country: "US", period_date: "2024-12-31", published_at: "2025-01-20", growth_z: -0.4, infl_z:  0.6 },
+    { country: "US", period_date: "2024-09-30", published_at: "2025-01-22", growth_z:  1.1, infl_z: -0.5 },
+  ],
+  { country: t.String, period_date: t.Date, published_at: t.Date, growth_z: t.Float64, infl_z: t.Float64 },
+);
+
+const contracts = conn.inline(
+  [
+    { country: "US", root: "CL", date: "2025-01-13", contract: "CLG5", close:  76.50, prev_close: null },
+    { country: "US", root: "CL", date: "2025-01-14", contract: "CLG5", close:  77.80, prev_close: null },
+    { country: "US", root: "CL", date: "2025-01-15", contract: "CLG5", close:  78.40, prev_close: null },
+    { country: "US", root: "CL", date: "2025-01-16", contract: "CLH5", close:  77.20, prev_close: 78.90 },
+    { country: "US", root: "CL", date: "2025-01-17", contract: "CLH5", close:  78.10, prev_close: null },
+    { country: "US", root: "CL", date: "2025-01-20", contract: "CLH5", close:  79.40, prev_close: null },
+    { country: "US", root: "CL", date: "2025-01-22", contract: "CLH5", close:  78.80, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-13", contract: "ZNH5", close: 108.50, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-14", contract: "ZNH5", close: 108.80, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-15", contract: "ZNH5", close: 109.00, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-16", contract: "ZNM5", close: 108.40, prev_close: 109.10 },
+    { country: "US", root: "ZN", date: "2025-01-17", contract: "ZNM5", close: 108.70, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-20", contract: "ZNM5", close: 108.10, prev_close: null },
+    { country: "US", root: "ZN", date: "2025-01-22", contract: "ZNM5", close: 107.90, prev_close: null },
+  ],
+  { country: t.String, root: t.String, date: t.Date, contract: t.String, close: t.Float64, prev_close: t.Nullable(t.Float64) },
+);
+
+const stitched = contracts
+  .withRoles({ entityKeys: ["root"], eventTime: "date", uniqueOrder: true })
+  .pipe(
+    futures.continuousReturns({
+      close: "close",
+      contract: "contract",
+      prevContractClose: "prev_close",
+      by: "root",
+      on: "date",
+    }),
+  )
+  .pipe(
+    qf.volTargetWeights({
+      returns: "return",
+      by: "root",
+      on: "date",
+      rows: 3,
+      minPeriods: 2,
+      targetVol: 0.12,
+      maxLeverage: 2.0,
+      lagWeights: 1,
+    }),
+  )
+  .tap((f) => {
+    f.checkCausal();
+  });
+
+macro
+  .vintageAsOf(stitched, vintages, {
+    by: "country",
+    asOf: "date",
+    publishedAt: "published_at",
+    periodDate: "period_date",
+  })
+  .assign((r) => ({
+    regime: macro.macroQuadrant({ growth: r.growth_z, inflation: r.infl_z }),
+    ret_pct: r.return.mul(100).round(2),
+    idx: r.index_level.round(2),
+    wt: r.scaled_weight.round(3),
+  }))
+  .expect(law.causal())
+  .select("date", "root", "contract", "roll_flag", "published_at", "regime", "ret_pct", "idx", "wt")
+  .sortBy("date", "root")`,
+      },
+    ],
+    defaultInspectorTab: "provenance",
+    checkComplete: (ctx) => ctx.liveRun?.ok === true && /\b(?:macro|futures)\./.test(ctx.code),
+  },
 ];
 
 export const RECIPES: readonly Recipe[] = [
@@ -1308,43 +1767,43 @@ conn.inline(
   },
   {
     id: "macro-debt-regimes",
-    title: "Macro Debt Cycles, Regimes & FedWatch",
+    title: "Sovereign Debt Dynamics & Private-Sector BIS DSR",
     table: "inline.macro",
     badge: "macro pack",
-    description: "Sovereign r - g debt snowball, amortizing BIS DSR, growth x inflation quadrant, and Fed Funds implied move.",
-    code: `// Sovereign debt dynamics, BIS Debt Service Ratio, macro quadrant & CME FedWatch implied move
+    description: "Sovereign r - g debt snowball and growth x inflation quadrant alongside quarterly BIS private-sector DSR (periodsPerYear: 4).",
+    code: `// Sovereign debt dynamics (r - g snowball), macro quadrant & quarterly BIS private-sector DSR
+// (See Step 11 "US FOMC FedWatch" for US 30-day Fed Funds futures implied moves.)
 conn.inline(
   [
-    { country: "US", debt_to_gdp: 1.22, rate: 0.044, growth: 0.052, pb: -0.032, g_sig:  0.6, inf_sig:  0.3, ff_px: 95.72 },
-    { country: "DE", debt_to_gdp: 0.64, rate: 0.025, growth: 0.028, pb:  0.004, g_sig: -0.2, inf_sig: -0.1, ff_px: 97.60 },
-    { country: "UK", debt_to_gdp: 1.01, rate: 0.046, growth: 0.038, pb: -0.015, g_sig: -0.3, inf_sig:  0.5, ff_px: 95.55 },
-    { country: "JP", debt_to_gdp: 2.50, rate: 0.011, growth: 0.026, pb: -0.020, g_sig:  0.4, inf_sig: -0.2, ff_px: 98.95 },
+    { country: "US", sov_debt_gdp: 1.22, sov_rate: 0.044, nom_growth: 0.052, primary_bal: -0.032, priv_debt_inc: 1.52, priv_rate: 0.058, g_sig:  0.6, inf_sig:  0.3 },
+    { country: "DE", sov_debt_gdp: 0.64, sov_rate: 0.025, nom_growth: 0.028, primary_bal:  0.004, priv_debt_inc: 1.26, priv_rate: 0.039, g_sig: -0.2, inf_sig: -0.1 },
+    { country: "UK", sov_debt_gdp: 1.01, sov_rate: 0.046, nom_growth: 0.038, primary_bal: -0.015, priv_debt_inc: 1.48, priv_rate: 0.055, g_sig: -0.3, inf_sig:  0.5 },
+    { country: "JP", sov_debt_gdp: 2.50, sov_rate: 0.011, nom_growth: 0.026, primary_bal: -0.020, priv_debt_inc: 1.85, priv_rate: 0.018, g_sig:  0.4, inf_sig: -0.2 },
   ],
   {
     country: t.String,
-    debt_to_gdp: t.Float64,
-    rate: t.Float64,
-    growth: t.Float64,
-    pb: t.Float64,
+    sov_debt_gdp: t.Float64,
+    sov_rate: t.Float64,
+    nom_growth: t.Float64,
+    primary_bal: t.Float64,
+    priv_debt_inc: t.Float64,
+    priv_rate: t.Float64,
     g_sig: t.Float64,
     inf_sig: t.Float64,
-    ff_px: t.Float64,
   },
 )
   .assign((r) => {
-    const dd = macro.debtDynamics({ debtToGdp: r.debt_to_gdp, nominalRate: r.rate, nominalGrowth: r.growth, primaryBalance: r.pb });
-    const dsr = macro.debtServiceRatio({ debtToIncome: r.debt_to_gdp, rate: r.rate, maturityPeriods: 15 });
-    const ff = macro.fedFundsImpliedMove({ futuresPrice: r.ff_px, preMeetingRate: r.rate, meetingDay: 15, daysInMonth: 30 });
+    const dd = macro.debtDynamics({ debtToGdp: r.sov_debt_gdp, nominalRate: r.sov_rate, nominalGrowth: r.nom_growth, primaryBalance: r.primary_bal });
+    const dsr = macro.debtServiceRatio({ debtToIncome: r.priv_debt_inc, rate: r.priv_rate, maturityYears: 15, periodsPerYear: 4 });
     return {
       quadrant: macro.macroQuadrant({ growth: r.g_sig, inflation: r.inf_sig }),
       snowball_pct: dd.snowball.mul(100).round(2),
+      pb_star_pct: dd.stabilizingPrimaryBalance.mul(100).round(2),
       d_debt_pct: dd.projectedDebtChange.mul(100).round(2),
-      dsr_pct: dsr.mul(100).round(2),
-      move_bps: ff.expectedMoveBps.round(1),
-      cut_prob: ff.impliedCutProb.round(2),
+      bis_priv_dsr_pct: dsr.mul(100).round(2),
     };
   })
-  .select("country", "quadrant", "snowball_pct", "d_debt_pct", "dsr_pct", "move_bps", "cut_prob")`,
+  .select("country", "quadrant", "snowball_pct", "pb_star_pct", "d_debt_pct", "bis_priv_dsr_pct")`,
   },
   {
     id: "futures-commodity-spreads",

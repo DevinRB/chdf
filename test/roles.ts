@@ -74,7 +74,7 @@ export type Step =
   | { readonly verb: "drop"; readonly names: readonly string[] }
   | { readonly verb: "rename"; readonly pairs: readonly (readonly [string, string])[] }
   | { readonly verb: "sortBy"; readonly by: string }
-  | { readonly verb: "limit" | "distinct" | "nanToNull" | "untyped" | "typed" | "cached" | "bind" }
+  | { readonly verb: "limit" | "distinct" | "nanToNull" | "tap" | "untyped" | "typed" | "cached" | "bind" }
   | { readonly verb: "limitBy"; readonly by: readonly string[] }
   | { readonly verb: "last"; readonly on?: string }
   | { readonly verb: "distinctValues"; readonly column: string; readonly dropNull: boolean }
@@ -155,6 +155,7 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
     case "limitBy": return f.limitBy(2, { by: step.by });
     case "distinct": return f.distinct();
     case "nanToNull": return f.nanToNull();
+    case "tap": return f.tap(() => {});
     case "untyped": return f.untyped();
     case "typed": return f.typed();
     case "cached": return f.cached("1m");
@@ -563,8 +564,8 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
     }
     case "sortBy":
       return same(m);
-    // `untyped`, `typed`, `cached` and `bind` add no node, so the frame is where it was on its chain.
-    case "untyped": case "typed": case "cached": case "bind":
+    // `tap`, `untyped`, `typed`, `cached` and `bind` add no node, so the frame is where it was on its chain.
+    case "tap": case "untyped": case "typed": case "cached": case "bind":
       return { model: m };
     // One assignment a float column, each its own value with NaN made NULL: with no float column, no node.
     case "nanToNull": {
@@ -722,7 +723,7 @@ export function drawRoles(next: () => number, columns: Columns, plenty = 1): Tab
 /** The rows of spec/data/verbs.json a step of this file exercises, by the verb a step is. */
 export const ROW_OF: Readonly<Record<Step["verb"], string>> = {
   filter: "filter", select: "select", selectAs: "select", assign: "assign", drop: "drop", rename: "rename", sortBy: "sortBy", limit: "limit", limitBy: "limitBy", distinct: "distinct",
-  nanToNull: "nanToNull", untyped: "untyped", typed: "typed", cached: "cached", bind: "bind", last: "last", distinctValues: "distinctValues", valueCounts: "valueCounts",
+  nanToNull: "nanToNull", tap: "tap", untyped: "untyped", typed: "typed", cached: "cached", bind: "bind", last: "last", distinctValues: "distinctValues", valueCounts: "valueCounts",
   groupBy: "groupBy().agg()", agg: "agg", resample: "resample().agg()", join: "join", asofJoin: "asofJoin", union: "union", latestBy: "latestBy", pipe: "pipe(fn)", withRoles: "withRoles", expect: "expect",
 };
 
@@ -806,7 +807,7 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       const of: Value = measured.length && next() < 0.3 ? { nan: pick(measured) } : floats.length && next() < 0.15 ? { nan: pick(floats) } : { c: column(numbers) };
       return { name, kernel: pick(["sum", "sum", "sum", "mean", "mean", "first", "last", "min", "max", "quantile", "std", "ewm"] as const), of, ...extra };
     });
-  const verbs: Step["verb"][] = ["filter", "select", "selectAs", "assign", "drop", "rename", "sortBy", "limit", "limitBy", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union"];
+  const verbs: Step["verb"][] = ["filter", "select", "selectAs", "assign", "drop", "rename", "sortBy", "limit", "limitBy", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union", "tap"];
   if (times.length) verbs.push("last", "resample", "resample");
   // Where there is a `knownAt`, more filters: one may hold it.
   if (!plain && model.claims.some((claim) => claim.role === "knownAt")) verbs.push("filter", "filter");
@@ -876,7 +877,7 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       };
     }
     case "limitBy": return { verb, by: some(names, 2) };
-    case "join": return { verb, how: pick(["inner", "left", "full", "semi", "anti"] as const), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q", ...(next() < 0.55 ? { knownAt: true as const } : {}) };
+    case "join": return { verb, how: pick(["inner", "left", "full", "semi", "anti"] as const), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q", ...(next() < 0.62 ? { knownAt: true as const } : {}) };
     case "asofJoin": return { verb, how: pick(["left", "inner"] as const), on: ["sym"], suffix: "_q" };
     // The other inputs: the table as it is, the table with its revisions folded, and the table with roles of its own.
     case "union": return { verb, others: Array.from({ length: 1 + Math.floor(next() * 2) }, () => (next() < 0.25 ? {} : !plain && known !== undefined && next() < 0.3 ? { knownAt: { column: known, collapsed: true as const } } : drawDeclared(next, kinds, model, 0.5, plain))) };

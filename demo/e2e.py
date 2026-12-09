@@ -3,12 +3,12 @@
 Headless Chromium end-to-end verification for the chdf ClickHouse Playground SPA.
 Verifies:
   1. Zero console/page errors and zero Playground network traffic on initial load.
-  2. All 3 lifecycle phase dividers (Explore & Research, Declarative, Stamp & Publish) and all 8 steps visible.
+  2. All 4 lifecycle phase dividers (Explore & Research, Declarative, Stamp & Publish, Domain Packs) and all 11 steps visible.
   3. Real Monaco TypeScript autocomplete (tables, closed Enum8 values, post-agg schema narrowing,
      and declarative/stamp globals: createModel, summarize, rollup, fromRequest, law.*, planHash).
-  4. Strict Monaco TypeScriptWorker validation across ALL 8 lessons (starters, solutions, quick actions)
-     and ALL 6 recipes: 0 unexpected diagnostics (only Lesson 1's invalid "condo" raises a diagnostic).
-  5. Live ClickHouse Playground execution across all 8 lessons:
+  4. Strict Monaco TypeScriptWorker validation across ALL 11 lessons (starters, solutions, quick actions)
+     and ALL 14 recipes: 0 unexpected diagnostics (only Lesson 1's invalid "condo" raises a diagnostic).
+  5. Live ClickHouse Playground execution across all 11 lessons:
      - Step 1: invalid "condo" triggers TS diagnostic + E-VALUE; "detached" compiles cleanly.
      - Step 2: uk_price_paid post-agg live execution.
      - Step 3: bounded discovery values("town") & describe() + county-for-local.
@@ -18,6 +18,9 @@ Verifies:
      - Step 7: declarative createModel + summarize live, safe-ratio-rollup (Σvolume / Σsales) live, and fromRequest live.
      - Step 8: stamped declarative model + expect(law.unique/notNull) live, Provenance proved laws + planHash +
        catalogVersion + Copy IR Permalink, and Seal SHA-256 manifest + chdf/sealed snippet.
+     - Step 9: qf pack stock vol & drawdown + Black-Scholes Greeks & VRP live.
+     - Step 10: otel pack RED metrics + service dependency map live.
+     - Step 11: multi-pack macro + futures + qf causal backtest + FX translation & stressGrid live.
   6. GitHub Pages subpath hosting (--base /chdf) with zero 404s.
   7. Optional screenshots saved to --screenshots <dir> for visual review.
 """
@@ -142,12 +145,12 @@ def main() -> None:
                 assert el.is_visible(), f"Phase divider {phase_id} not visible"
                 txt = el.inner_text().strip()
                 assert expected_label.lower() in txt.lower(), f"Expected {expected_label!r} in {phase_id}, got {txt!r}"
-            for step_num in range(1, 11):
+            for step_num in range(1, 12):
                 step_el = page.locator(f'[data-testid="lesson-step-{step_num}"]')
                 assert step_el.is_visible(), f"Lesson step {step_num} not visible"
             progress_text = page.locator(".rail-progress").inner_text().strip()
-            assert "/ 10" in progress_text, f"Expected '/ 10' rail progress counter, got {progress_text!r}"
-            print(f"[1b] Rail phases (4) and steps (1..10) verified, progress: {progress_text}")
+            assert "/ 11" in progress_text, f"Expected '/ 11' rail progress counter, got {progress_text!r}"
+            print(f"[1b] Rail phases (4) and steps (1..11) verified, progress: {progress_text}")
 
             # 2. Real Monaco TypeScript Autocomplete checks
             # 2a. Table completion on `db.default.`
@@ -431,6 +434,13 @@ def main() -> None:
                     f"raw-sealed-manifest preview missing uk_county_report: {seal8_raw[:240]}"
                 )
                 print("[8-offline] Lesson 8 Seal tab manifest & raw-sealed-manifest OK")
+
+                # 11-offline. Lesson 11 — Multi-pack macro + futures + qf causal compile (purely offline)
+                page.locator('[data-testid="lesson-step-11"]').click()
+                time.sleep(0.25)
+                step11_off = page.evaluate("() => ({ ok: window.__chdfDemo.compileOutcome?.ok, causal: window.__chdfDemo.compileOutcome?.causal?.ok })")
+                assert step11_off["ok"] is True and step11_off["causal"] is True, f"Lesson 11 offline causal compile failed: {step11_off}"
+                print(f"[11-offline] Lesson 11 macro + futures + qf causal compile OK: {step11_off}")
                 assert len(play_requests) == 0, f"Expected 0 Playground requests in --offline mode, got {play_requests}"
             else:
                 # 4. Lesson 2 — Live Playground execution (uk_price_paid 30.2M rows)
@@ -686,6 +696,24 @@ def main() -> None:
                     f"Lesson 10 otel serviceDependencies missing cols: {otel_dep_cols}"
                 )
                 print(f"[10i] Lesson 10 otel service dependency map live OK: {otel_dep_cols}")
+
+                # 10j. Lesson 11 — Multi-pack macro + futures + qf causal backtest + FX/stressGrid live
+                page.locator('[data-testid="lesson-step-11"]').click()
+                time.sleep(0.25)
+                assert page.evaluate("() => window.__chdfDemo.compileOutcome?.causal?.ok === true"), "Lesson 11 expected causal.ok === true"
+                run_live_and_wait(page, "table")
+                mp_cols = page.evaluate("() => (window.__chdfDemo.liveOutcome?.columns || []).map(c => c.name)")
+                for expected in ["date", "root", "contract", "roll_flag", "published_at", "regime", "ret_pct", "idx", "wt"]:
+                    assert expected in mp_cols, f"Lesson 11 multi-pack missing col {expected}: {mp_cols}"
+                print(f"[10j] Lesson 11 macro + futures + qf causal backtest live OK: {mp_cols}")
+
+                page.locator('[data-testid="quick-action-mp-fx-stress-grid"]').click()
+                time.sleep(0.25)
+                run_live_and_wait(page, "table")
+                fx_cols = page.evaluate("() => (window.__chdfDemo.liveOutcome?.columns || []).map(c => c.name)")
+                for expected in ["scenario", "rate_pnl", "credit_pnl", "equity_pnl", "fx_pnl", "total_pnl"]:
+                    assert expected in fx_cols, f"Lesson 11 FX + stressGrid missing col {expected}: {fx_cols}"
+                print(f"[10k] Lesson 11 macro.convertCurrency + qf.stressGrid live OK: {fx_cols}")
 
             assert len(console_errors) == 0, f"Console errors on root: {console_errors}"
             assert len(page_errors) == 0, f"Page errors on root: {page_errors}"

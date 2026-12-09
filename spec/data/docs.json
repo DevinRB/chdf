@@ -203,6 +203,10 @@
       "summary": "Pass the frame through a reusable transform function (`frame => nextFrame`), such as `ts.*` helpers.",
       "example": ".pipe(ts.rollingStats({ on: \"date\", by: \"symbol\", value: \"close\", window: \"30d\" }))"
     },
+    "tap": {
+      "summary": "Run `fn(frame)` synchronously for inspection and return the same frame unchanged.",
+      "example": ".tap((f) => console.log(f.info()))"
+    },
     "untyped": {
       "summary": "Switch static schema checking to dynamic mode for generic helper code (no runtime effect).",
       "example": "frame.untyped()"

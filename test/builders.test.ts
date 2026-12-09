@@ -522,6 +522,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "Frame.union": [() => probe, probe.limit(1), probe.limit(2)],
     "Frame.latestBy": [() => probe, { key: "s", orderBy: "ts" }],
     "Frame.pipe": [() => probe, (frame: AnyFrame) => frame],
+    "Frame.tap": [() => probe, (_frame: AnyFrame) => {}],
     "Frame.untyped": [() => probe],
     "Frame.typed": [() => probe],
     "Frame.cached": [() => probe, "1m", { quantize: "1s" }],
@@ -602,6 +603,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "LocalFrame.join": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), { on: "n", how: "inner" }],
     "LocalFrame.leftJoin": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }), { on: "n" }],
     "LocalFrame.pipe": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), (f: any) => f],
+    "LocalFrame.tap": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), (_f: any) => {}],
     "LocalFrame.untyped": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never)],
     "LocalFrame.typed": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never)],
     "LocalFrame.info": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never)],
@@ -1824,4 +1826,48 @@ test("L2 [fixture]: misspelt columns in plain JS verb callbacks throw E-NAME wit
   assert.throws(() => trades.filter((r: any) => r.price.gtt(1)), (err: unknown) => err instanceof TypeError && !(err instanceof ChdfError));
   assert.throws(() => trades.filter(() => (undefined as any).foo), (err: unknown) => err instanceof TypeError && !(err instanceof ChdfError));
 });
+
+test("L1, L10, L12 [fixture]: Frame.tap() inspects intermediate frames synchronously and returns exact this (decision 0133)", () => {
+  const base = tableRef("market", "bars", {
+    symbol: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    price: t.Float64,
+    qty: t.UInt32,
+  })
+    .withRoles({ entityKeys: ["symbol"], eventTime: "ts", uniqueOrder: true, measures: [["qty", { kind: "additive" }]] })
+    .assign((r) => ({ cum_qty: r.qty.sum().cum({ by: "symbol" }) }));
+
+  const beforeHash = planHash(base.toIR());
+  const beforeSql = base.sql().sql;
+  let seenRef: unknown;
+  let seenCols: readonly string[] = [];
+  let seenCausal = false;
+  let seenEventTime: string | undefined;
+  let seenSql = "";
+
+  const after = base.tap((f) => {
+    seenRef = f;
+    seenCols = f.info().fields.map((col) => col.name);
+    seenCausal = f.checkCausal().ok;
+    seenEventTime = f.roles().roles.eventTime;
+    seenSql = f.sql().sql;
+  });
+
+  // Identity return, zero plan mutation, zero role mutation, L1 non-thenable.
+  assert.equal(after, base);
+  assert.equal(seenRef, base);
+  assert.equal("then" in after, false);
+  assert.equal(planHash(after.toIR()), beforeHash);
+  assert.equal(after.sql().sql, beforeSql);
+  assert.equal(seenSql, beforeSql);
+  assert.deepEqual(seenCols, ["symbol", "ts", "price", "qty", "cum_qty"]);
+  assert.equal(seenCausal, true);
+  assert.equal(seenEventTime, "ts");
+
+  // Non-function input or excess arguments fail with E-TYPE.
+  assert.throws(() => base.tap("not-a-fn" as never), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE");
+  assert.throws(() => base.tap(null as never), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE");
+  assert.throws(() => (base as any).tap(() => {}, "extra"), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE");
+});
+
 

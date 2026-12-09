@@ -1,7 +1,7 @@
-// Local execution: listed subset of verbs over a fetched Table (§3.2, §5.7; M5 #49, decisions 0097, 0118, 0122, 0129).
+// Local execution: listed subset of verbs over a fetched Table (§3.2, §5.7; M5 #49, decisions 0097, 0118, 0122, 0129, 0133).
 //
 // Runs `filter`, `select`, `drop`, `rename`, `assign`, `distinct`, `sortBy`, `limit`, `head`, `show`,
-// `pipe`, `untyped`, `typed`, `info`, `describe`, `groupBy().agg()` and partition `.over()` windows
+// `pipe`, `tap`, `untyped`, `typed`, `info`, `describe`, `groupBy().agg()` and partition `.over()` windows
 // (`count`, `sum`, `min`, `max`, `mean`, `std`, `var`, `cov`, `corr`, `wavg`), built-ins (`str.*`,
 // `ln`/`exp`/`sqrt`/`erf`/`erfc`/`round`, `dt.*`, `arr.*`), and `join`/`leftJoin` in memory over a `Table`,
 // parity-tested against ClickHouse on the fixtures (S2, S3, S4, S5, S6, S9, S12, S13, S14, S19).
@@ -128,7 +128,7 @@ const ALLOWED_BUILTINS = /* @__PURE__ */ new Set([
 const unsupported = (detail: string): never =>
   fail(
     "E-UNSUPPORTED-LOCAL",
-    `${detail} Local execution covers filter, select, drop, rename, assign, distinct, sortBy, limit, head, show, pipe, untyped, typed, info, describe, groupBy().agg() and partition over() (count, sum, min, max, mean, std, var, cov, corr, wavg), and join/leftJoin.`,
+    `${detail} Local execution covers filter, select, drop, rename, assign, distinct, sortBy, limit, head, show, pipe, tap, untyped, typed, info, describe, groupBy().agg() and partition over() (count, sum, min, max, mean, std, var, cov, corr, wavg), and join/leftJoin.`,
     { suggestion: "Run this operation on the server instead of toLocal()." },
   );
 
@@ -2508,6 +2508,12 @@ class LocalFrameImpl {
     return (fn as (f: unknown) => unknown)(this);
   }
 
+  tap(fn: unknown): this {
+    if (typeof fn !== "function") fail("E-TYPE", "tap() takes a function of the frame.");
+    (fn as (f: this) => void)(this);
+    return this;
+  }
+
   untyped(): LocalFrame {
     return this as unknown as LocalFrame;
   }
@@ -2749,6 +2755,7 @@ function sealLocalPrototypes(): void {
     join: "2 on how nullsEqual suffix",
     leftJoin: "2 on nullsEqual suffix",
     pipe: 1,
+    tap: 1,
     untyped: 0,
     typed: 0,
     info: 0,
@@ -2761,10 +2768,10 @@ function sealLocalPrototypes(): void {
 
 /**
  * Wrap a fetched `Table` in a `LocalFrame` for in-memory `filter`, `select`, `drop`,
- * `rename`, `assign`, `distinct`, `sortBy`, `limit`, `head`, `show`, `pipe`, `untyped`,
+ * `rename`, `assign`, `distinct`, `sortBy`, `limit`, `head`, `show`, `pipe`, `tap`, `untyped`,
  * `typed`, `info`, `describe`, `groupBy().agg()` / partition `.over()` (`count`, `sum`,
  * `min`, `max`, `mean`, `std`, `var`, `cov`, `corr`, `wavg`), and `join`/`leftJoin`
- * (§5.7, decisions 0118, 0122, 0129).
+ * (§5.7, decisions 0118, 0122, 0129, 0133).
  */
 export function toLocal<S extends Schema>(table: Table<S>): LocalFrame<S> {
   sealLocalPrototypes();

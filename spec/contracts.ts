@@ -2878,6 +2878,8 @@ export interface Frame<S extends Schema = DynamicSchema> {
   latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): Frame<S>;
   /** The extension point (§5.6): `frame.pipe(ts.ohlcv({ ... }))`. */
   pipe<Out>(fn: (frame: Frame<S>) => Out): Out;
+  /** Invoke `fn(this)` synchronously for inspection (e.g. `info()`, `roles()`, `checkCausal()`, `sql()`) and return `this` unchanged (L1, L10, decision 0133). */
+  tap(fn: (frame: this) => void): this;
   /**
    * The same frame with a dynamic static schema. For generic code such as
    * packs, where column names arrive as strings and `S` is a type parameter.
@@ -4066,6 +4068,8 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   /** Pipe through a local transform or a compatible `FrameFn` pack transform (decision 0129). */
   pipe<Out>(fn: (frame: LocalFrame<S>) => Out): Out;
   pipe<Out extends Schema>(fn: FrameFn<S, Out>): LocalFrame<Out>;
+  /** Invoke `fn(this)` synchronously for inspection (e.g. `info()`, `describe()`) and return `this` unchanged (L1, L10, decision 0133). */
+  tap(fn: (frame: this) => void): this;
   /** Dynamic-schema view of the same `LocalFrame` for generic helpers and packs (decision 0129). */
   untyped(): LocalFrame<DynamicSchema>;
   /** Static-only schema assertion (erased at runtime), mirroring `Frame.typed()` (decision 0129). */

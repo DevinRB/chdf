@@ -1547,6 +1547,24 @@ const asofRel: import("./contracts").AsofRelationDef = {
 };
 const m2Ergonomics = [m2Now, m2Rounded, m2RoundedAgg, m2Concat, m2Diff, keyedTbl, m3StrParams, m3SafDtype, m3DictFrame, m3WindowDiscovery, whenBare, localExpanded, httpFiltered, fnCurated, aggCurated, govSealOpts, asofRel];
 
+// Frame.tap / LocalFrame.tap preserve receiver type and receive exact frame type (decision 0133)
+const tappedFrame = trades.tap((f) => {
+  assert<Equal<typeof f, typeof trades>>();
+  f.info();
+  f.roles();
+  f.checkCausal();
+});
+assert<Equal<typeof tappedFrame, typeof trades>>();
+
+declare const localTapTable: Table<{ readonly symbol: ColType<TStr, false>; readonly price: ColType<TFloat, false> }>;
+const localTapInit = toLocal(localTapTable);
+const tappedLocal = localTapInit.tap((f) => {
+  assert<Equal<typeof f, typeof localTapInit>>();
+  f.info();
+  f.describe();
+});
+assert<Equal<typeof tappedLocal, typeof localTapInit>>();
+
 export {
   forged,
   staleManifest,
@@ -1590,4 +1608,6 @@ export {
   syn2,
   syn3,
   m2Ergonomics,
+  tappedFrame,
+  tappedLocal,
 };
