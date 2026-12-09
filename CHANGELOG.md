@@ -4,6 +4,34 @@ All notable changes to `chdf` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-beta.2] — 2026-12-09
+
+### Added
+
+- **Financial analytics packs suite** ([`spec/financial-packs.md`](spec/financial-packs.md), [`decisions/0123`](decisions/0123-financial-packs-spec-and-roadmap.md)–[`0126`](decisions/0126-pack-futures.md), [`0130`](decisions/0130-financial-packs-api-and-math-fidelity.md), [`0132`](decisions/0132-multi-asset-portfolio-risk-and-fx.md)):
+  - **`@chdf/chdf/packs/macro`**: Point-in-time vintage alignment (`asOfVintage`, `macroRoles`, `balanceSheetRoles`), macro surprises & 4-quadrant growth/inflation regime classification (`macroSurprise`, `regimeQuadrant`, `withRegime`, `regimeStats`), debt dynamics & BIS debt-service ratios (`debtDynamics`, `bisDsr`, `maturityWall`, `creditFundamentals`), real yields & breakeven inflation (`realYield`, `breakevenInflation`, `termPremium`), CME FedWatch implied rate probabilities (`fedWatchImplied`), FX carry & conversion (`fxCarry`, `convertCurrency`).
+  - **`@chdf/chdf/packs/futures`**: Multi-expiry term-structure & convenience yield (`termStructure`, `rollYield`, `convenienceYield`), causal continuous returns (`continuousReturns` with strict NULL-bar preservation) and Panama display shift (`panamaShift`), CME commodity spreads (`crackSpread`, `soybeanCrush`, `oilshare`, `cattleCrush`, `sparkSpread`, `darkSpread`, `calendarSpread`), SOFR futures & Treasury basis / CTD analytics (`sofrImpliedRate`, `treasuryBasis`, `ctdRank`), seasonal z-scores (`seasonalZscore`), and CFTC COT positioning index (`cotIndex`).
+  - **`@chdf/chdf/packs/qf` fixed-income, credit, and portfolio extensions**: Bond pricing, Macaulay/modified duration, DV01, convexity, and staged Newton-Raphson YTM (`bondPrice`, `bondDuration`, `bondYtm`) & O(iters) array-backed Z-spread (`zSpread`), staged `withBsGreeks` with `nullOnNonConverged`, credit triangle / Merton default probability & asset-vol inversion (`creditTriangle`, `mertonPd`, `mertonInvert`), risk-parity & vol-target portfolio construction (`volTargetWeights`, `riskParityWeights`, `portfolioReturns`), institutional tail-risk metrics (`historicalVar`, `cvar`, `cagr`), and scenario stress grids (`stressGrid`).
+- **Core DSL & ClickHouse compiler upgrades** ([`decisions/0127`](decisions/0127-core-scalar-math-and-causal-cross-section.md), [`0128`](decisions/0128-core-array-sum-literals-and-qf-solvers.md), [`0133`](decisions/0133-frame-tap-and-multipack-demo.md)):
+  - Pure scalar math built-ins (`ln`, `exp`, `sqrt`, `erf`, `erfc`), typed array literals (`lit([...], t.Array(...))`), `arr.sum()`, and dynamic `arr.at(index)` — zero raw SQL `fn.*` escapes across all financial packs.
+  - Pure `.tap(fn)` on `Frame` and `LocalFrame` for non-intrusive pipeline inspection, logging, and diagnostics (`337 / 337` contract members built).
+  - Causal same-timestamp `.over({ by })` cross-sectional window support in `checkCausal()` / `law.causal()` (enabling risk-parity & cross-sectional z-scores without false look-ahead violations).
+  - Cascading post-pipe filter pushdown, static `A-KEY-FILTER` / `A-KEY-WRAPPED` primary-key index advisories, and native ClickHouse `ASOF JOIN` fast path when sort/direction semantics align.
+- **Institutional governance, models, guide & local analytics** ([`decisions/0129`](decisions/0129-guide-packs-and-local-quant.md), [`0131`](decisions/0131-governance-provenance-and-model-extensions.md)):
+  - `A-MODEL-ASSUMPTION` and `A-NONCAUSAL` advisories, `SealManifest.governance` metadata, and strict `--require-causal`, `--no-assumptions`, and `--fail-on-advisory` gates in `seal()`, `chdf check`, and `chdf seal`.
+  - Single-date cross-entity `snapshot` `rollup()`, plus `roles` overlays and `asof` relations in `createModel()`.
+  - Full `@chdf/chdf/guide` index covering all 90+ optional pack exports (`qf`, `macro`, `futures`, `otel`, `ts`, `exact`), static schema preservation across `pipe()` helpers, and auto-emitted JSDoc `.d.ts` declarations for every pack.
+  - Upgraded in-memory `LocalFrame` (`toLocal()`) with quant math, window/rolling, and `nanToNull()` parity.
+- **Interactive Playground & VS Code extension**:
+  - Expanded 11-step interactive Playground walkthrough (live at `https://devinrb.github.io/chdf/`) with guided `qf`, `macro`, `futures`, `otel`, and multi-pack lessons plus 14 standalone recipes.
+  - Attached `chdf-vscode-0.2.0-beta.2.vsix` to this GitHub Release.
+
+### Fixed
+
+- Unwrapped `cast()` nodes inside `E-ROLE` additivity/companion checks, enforced pack column-role guards, and preserved `Decimal` precision across pack transforms.
+- Isolated `NaN` in rolling windows, preserved `NULL` bars in `continuousReturns()`, and eliminated silent `NULL -> 0` coercions across packs.
+- Harmonized cross-pack option names, units, and fixed-income / CME futures math conventions, and preserved uniqueness proofs through `groupBy` / pinned filters and unique-partition `first()` / `last()`.
+
 ## [0.2.0-beta.1] — 2026-12-07
 
 ### Added
