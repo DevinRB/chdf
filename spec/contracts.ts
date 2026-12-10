@@ -288,13 +288,19 @@ export interface ConstraintInfo {
   readonly recognised: boolean;
 }
 
-/** A named aggregate measure stored in a catalog snapshot as a validated IR expression node (§4.3, decision 0082). */
+/** A named aggregate or derived measure stored in a catalog snapshot as a validated IR expression node (§4.3, decisions 0082, 0137). */
 export interface NamedMeasure {
   readonly name: string;
   /** Validated core IR expression node (same closed grammar as `loadPlan`, no raw SQL fragments). */
   readonly expr: unknown;
+  /** `"base"` (default) evaluates as a pre-aggregation reduction; `"derived"` evaluates post-aggregation over other declared measures. */
+  readonly kind?: "base" | "derived";
+  /** Declared measure names referenced by a `"derived"` measure. */
+  readonly deps?: readonly string[];
   readonly description?: string;
   readonly unit?: string;
+  /** Optional additivity/unit role propagated onto `summarize()` outputs (decision 0137). */
+  readonly role?: Measure;
 }
 
 /** A named derived row dimension stored in a catalog snapshot as a validated IR expression node (§4.3, decision 0082). */
@@ -328,13 +334,14 @@ export type TableRelation =
       readonly tieBreak?: "unique" | readonly string[];
     };
 
-/** Semantic model overlay passed to `chdf pull` to bake measures, derived dimensions, relations, and roles into a snapshot. */
+/** Semantic model overlay passed to `chdf pull` to bake measures, derived dimensions, relations, uniqueness laws, and roles into a snapshot. */
 export interface TableSemanticsOverlay {
   readonly database: string;
   readonly table: string;
   readonly measures?: readonly NamedMeasure[];
   readonly dimensions?: readonly NamedDimension[];
   readonly relations?: readonly TableRelation[];
+  readonly unique?: readonly (readonly string[])[];
   readonly roles?: Roles;
 }
 
@@ -354,10 +361,11 @@ export interface TableInfo {
   readonly columns: readonly ColumnInfo[];
   readonly constraints: readonly ConstraintInfo[];
   readonly roles: TableRoles;
-  /** Optional declarative model entries stored as validated IR trees / relation specs (§4.3, decision 0082). */
+  /** Optional declarative model entries stored as validated IR trees / relation specs (§4.3, decisions 0082, 0137). */
   readonly measures?: readonly NamedMeasure[];
   readonly dimensions?: readonly NamedDimension[];
   readonly relations?: readonly TableRelation[];
+  readonly unique?: readonly (readonly string[])[];
 }
 
 /** A dictionary: the source of labels for a code column (§4.3). */
@@ -4320,10 +4328,33 @@ export interface AsofRelationDef {
 /** TypeScript-level relation declaration for `createModel` / `semanticOverlay`. */
 export type RelationDef = EquiRelationDef | AsofRelationDef;
 
+/** Row namespace inside `createModel()` callbacks: own typed columns plus dotted relation paths (e.g. `r["fx.usd_per_ccy"]`). */
+export type ModelRowOf<S extends Schema> = RowOf<S> & { readonly [dotted: `${string}.${string}`]: any };
+
+/** Structured measure declaration in `createModel()` (base aggregate with metadata/role, or post-aggregation derived measure-over-measure, decision 0137). */
+export type MeasureDef =
+  | {
+      readonly kind?: "base";
+      readonly expr: AggValue | FormulaValue;
+      readonly description?: string;
+      readonly unit?: string;
+      readonly role?: Measure;
+    }
+  | {
+      readonly kind: "derived";
+      readonly expr: ((m: Readonly<Record<string, any>>) => RowValue) | FormulaValue;
+      readonly description?: string;
+      readonly unit?: string;
+      readonly role?: Measure;
+    };
+
+/** Record of bare aggregate expressions and/or structured `MeasureDef` declarations. */
+export type MeasureDefRecord = { readonly [name: string]: AggValue | FormulaValue | MeasureDef };
+
 /** Per-table semantic declarations supplied inline in TypeScript. */
 export interface TableSemanticDef<S extends Schema = Schema> {
-  readonly measures?: ((r: RowOf<S>) => AggRecord) | AggRecord;
-  readonly dimensions?: ((r: RowOf<S>) => ExprRecord) | ExprRecord;
+  readonly measures?: ((r: ModelRowOf<S>) => MeasureDefRecord) | MeasureDefRecord;
+  readonly dimensions?: ((r: ModelRowOf<S>) => ExprRecord) | ExprRecord;
   readonly relations?: Readonly<Record<string, RelationDef>>;
   /** Columns known unique on this table, establishing §8.4 uniqueness for m:1 relation joins. */
   readonly unique?: readonly (string | readonly string[])[];
@@ -4349,33 +4380,17 @@ export type SemanticCatalogTypes = {
   };
 };
 
-/** Declarative summary specification (§4.3, decision 0082). Expands to core plan nodes (§3.1 rule 7). */
-export interface SummarizeSpec<S extends Schema = Schema, M extends string = string, D extends string = string> {
-  readonly by?: (keyof S & string) | D | (string & {}) | readonly ((keyof S & string) | D | (string & {}) | Readonly<Record<string, RowValue>>)[];
-  readonly measures: readonly (M | AggRecord)[] | AggRecord;
-  readonly where?: Predicate<S> | Readonly<Record<string, unknown>> | readonly (Predicate<S> | Readonly<Record<string, unknown>>)[];
-  readonly last?: FixedDurationInput;
-  readonly every?: DurationInput;
-  readonly on?: string;
-  readonly tz?: string;
-  readonly orderBy?: OrderSpec | ((r: RowOf<Schema>) => SortItem<Schema> | readonly SortItem<Schema>[]);
-  readonly limit?: number;
-  readonly offset?: number;
+/** Inclusive bounded time range on a table's `eventTime` (or `on`) column (decision 0137). */
+export interface TimeRange {
+  readonly from: string;
+  readonly to: string;
 }
 
-/** Role-driven roll-up specification (§4.3, §8.1, decision 0082). */
-export interface RollupSpec<S extends Schema = Schema> {
-  readonly by?: string | readonly string[];
-  readonly every?: DurationInput;
-  readonly on?: string;
-  readonly tz?: string;
-  readonly where?: Predicate<S> | Readonly<Record<string, unknown>> | readonly (Predicate<S> | Readonly<Record<string, unknown>>)[];
-  readonly last?: FixedDurationInput;
-  /** Optional subset of measure columns to roll up; any listed column lacking a measure role is `E-ROLE`. */
-  readonly columns?: readonly (keyof S & string)[];
-  readonly orderBy?: OrderSpec | ((r: RowOf<Schema>) => SortItem<Schema> | readonly SortItem<Schema>[]);
-  readonly limit?: number;
-  readonly offset?: number;
+/** Period-over-period comparison specification on a time-bucketed `summarize()` / `AnalyticalRequest` (decision 0137). */
+export interface CompareSpec {
+  readonly shift: DurationInput;
+  /** Suffix for prior-period measure columns (default `"_prev"`). */
+  readonly suffix?: string;
 }
 
 /** Closed operator set for validated JSON analytical requests (L8, L11). */
@@ -4387,9 +4402,11 @@ export type WhereOp =
   | "gt"
   | "gte"
   | "in"
+  | "notIn"
   | "isNull"
   | "notNull"
   | "contains"
+  | "icontains"
   | "startsWith"
   | "endsWith"
   | "between";
@@ -4404,14 +4421,79 @@ export interface WhereClause {
   readonly high?: unknown;
 }
 
-/** Validated JSON analytical request for UI controls, AI agents, and M4 sealing (L8, L11). */
+/** Boolean filter tree (`and` / `or` / `not`) or leaf `WhereClause` for `where` and `having` (L8, L11; decision 0137). */
+export type WhereExpr =
+  | WhereClause
+  | { readonly and: readonly WhereExpr[] }
+  | { readonly or: readonly WhereExpr[] }
+  | { readonly not: WhereExpr };
+
+export type RequestFilter = WhereClause;
+export type RequestFilterExpr = WhereExpr;
+
+/** Row namespace inside `having` callbacks: declared measure names (when known) plus arbitrary post-aggregation measure names. */
+export type HavingRow<M extends string = string> =
+  string extends M
+    ? Readonly<Record<string, any>>
+    : { readonly [K in M]: Expr<TAny, boolean> } & Readonly<Record<string, any>>;
+
+/** Declarative summary specification (§4.3, decisions 0082, 0137). Expands to core plan nodes (§3.1 rule 7). */
+export interface SummarizeSpec<S extends Schema = Schema, M extends string = string, D extends string = string> {
+  readonly by?: (keyof S & string) | D | (string & {}) | readonly ((keyof S & string) | D | (string & {}) | Readonly<Record<string, RowValue>>)[];
+  readonly measures: readonly (M | AggRecord)[] | AggRecord;
+  readonly where?: Predicate<S> | WhereExpr | Readonly<Record<string, unknown>> | readonly (Predicate<S> | WhereExpr | Readonly<Record<string, unknown>>)[];
+  readonly having?:
+    | ((r: HavingRow<M>) => PredicateValue | readonly PredicateValue[])
+    | PredicateValue
+    | WhereExpr
+    | readonly (((r: HavingRow<M>) => PredicateValue | readonly PredicateValue[]) | PredicateValue | WhereExpr)[];
+  readonly last?: FixedDurationInput;
+  readonly timeRange?: TimeRange;
+  readonly every?: DurationInput;
+  readonly on?: string;
+  readonly tz?: string;
+  readonly orderBy?: OrderSpec | ((r: RowOf<Schema>) => SortItem<Schema> | readonly SortItem<Schema>[]);
+  readonly limit?: number;
+  readonly offset?: number;
+  readonly cursor?: Readonly<Record<string, BindValue>>;
+  readonly totals?: boolean;
+  readonly compare?: CompareSpec;
+}
+
+/** Role-driven roll-up specification (§4.3, §8.1, decisions 0082, 0137). */
+export interface RollupSpec<S extends Schema = Schema> {
+  readonly by?: string | readonly string[];
+  readonly every?: DurationInput;
+  readonly on?: string;
+  readonly tz?: string;
+  readonly where?: Predicate<S> | WhereExpr | Readonly<Record<string, unknown>> | readonly (Predicate<S> | WhereExpr | Readonly<Record<string, unknown>>)[];
+  readonly having?:
+    | ((r: HavingRow) => PredicateValue | readonly PredicateValue[])
+    | PredicateValue
+    | WhereExpr
+    | readonly (((r: HavingRow) => PredicateValue | readonly PredicateValue[]) | PredicateValue | WhereExpr)[];
+  readonly last?: FixedDurationInput;
+  readonly timeRange?: TimeRange;
+  /** Optional subset of measure columns to roll up; any listed column lacking a measure role is `E-ROLE`. */
+  readonly columns?: readonly (keyof S & string)[];
+  readonly orderBy?: OrderSpec | ((r: RowOf<Schema>) => SortItem<Schema> | readonly SortItem<Schema>[]);
+  readonly limit?: number;
+  readonly offset?: number;
+  readonly cursor?: Readonly<Record<string, BindValue>>;
+  readonly totals?: boolean;
+  readonly compare?: CompareSpec;
+}
+
+/** Validated JSON analytical request for UI controls, AI agents, and M4 sealing (L8, L11; decision 0137). */
 export interface AnalyticalRequest {
   readonly from: string;
   readonly by?: readonly string[];
   readonly measures?: readonly string[];
   readonly rollup?: boolean | readonly string[];
-  readonly where?: readonly WhereClause[];
+  readonly where?: readonly WhereExpr[];
+  readonly having?: readonly WhereExpr[];
   readonly last?: string;
+  readonly timeRange?: TimeRange;
   readonly every?: string;
   readonly on?: string;
   readonly tz?: string;
@@ -4421,15 +4503,31 @@ export interface AnalyticalRequest {
   )[];
   readonly limit?: number;
   readonly offset?: number;
+  readonly cursor?: Readonly<Record<string, BindValue>>;
+  readonly totals?: boolean;
+  readonly compare?: { readonly shift: string; readonly suffix?: string };
 }
 
-/** Least-authority allow-list for `validateRequest` / `fromRequest` (ready for M4 sealing §12.2). */
+/** Least-authority allow-list, tenant RLS, and complexity caps for `validateRequest` / `fromRequest` (L11; decision 0137). */
 export interface RequestPolicy {
   readonly allowTables?: readonly string[];
   readonly allowMeasures?: readonly string[];
   readonly allowDimensions?: readonly string[];
+  /** Split dimension allow-list for `where` filters (ANDed with `allowDimensions` when both are set). */
+  readonly allowFilterDimensions?: readonly string[];
+  /** Split dimension allow-list for `by` grouping (ANDed with `allowDimensions` when both are set). */
+  readonly allowGroupDimensions?: readonly string[];
   readonly allowRelations?: readonly string[];
+  /** Mandatory server-injected RLS predicates applied as top-level AND before user `where` (flat or per-table map). */
+  readonly requiredFilters?: readonly WhereExpr[] | Readonly<Record<string, readonly WhereExpr[]>>;
+  /** Require every request to bound its `eventTime` / `on` column (via `last`, `timeRange`, or top-level `where`). */
+  readonly requireTimeRange?: boolean;
+  /** Maximum permitted time window span for bounded requests. */
+  readonly maxWindow?: FixedDurationInput;
   readonly maxLimit?: number;
+  readonly maxGroupBy?: number;
+  readonly maxHops?: number;
+  readonly maxWhereClauses?: number;
 }
 
 /** Discovery summary of a semantic model for UI controls and AI agents. */
@@ -4438,11 +4536,44 @@ export interface ModelDescription {
     readonly database: string;
     readonly table: string;
     readonly columns: readonly string[];
-    readonly measures: readonly { readonly name: string; readonly description?: string; readonly unit?: string }[];
+    readonly measures: readonly { readonly name: string; readonly kind?: "base" | "derived"; readonly description?: string; readonly unit?: string }[];
     readonly dimensions: readonly { readonly name: string; readonly description?: string }[];
     readonly relations: readonly { readonly name: string; readonly to: string; readonly kind?: "equi" | "asof"; readonly expect?: "1:1" | "m:1" }[];
   }[];
 }
+
+type SumByKey<B> =
+  B extends string ? B
+  : B extends readonly (infer I)[]
+    ? (I extends string ? I : I extends Readonly<Record<string, RowValue>> ? keyof I & string : never)
+    : never;
+
+type SumMeasureStrKeys<Ms> = Ms extends readonly (infer I)[] ? Extract<I, string> : never;
+type SumMeasureRec<Ms> = Ms extends AggRecord ? Ms : Ms extends readonly (infer I)[] ? Extract<I, AggRecord> : never;
+type SumRecKeys<R> = [R] extends [never] ? never : keyof R & string;
+type SumOnKey<Spec> = Spec extends { readonly every: DurationInput; readonly on: infer On extends string } ? On : never;
+
+type SumHasDynamic<Spec> =
+  Spec extends { readonly compare: CompareSpec } ? true
+  : Spec extends { readonly every: DurationInput }
+    ? (Spec extends { readonly on: infer On extends string } ? (string extends On ? true : false) : true)
+    : false;
+
+type SumKnownCols<S extends Schema, ByK extends string, StrK extends string, Rec, RecK extends string, OnK extends string, Tot extends boolean> = {
+  readonly [K in ByK | StrK | RecK | OnK]: K extends RecK
+    ? (Rec[K & keyof Rec] extends Typed<Kind, infer T, infer N> ? ColType<T, N> : ColType<TAny, boolean>)
+    : K extends ByK | OnK
+      ? (K extends keyof S ? (Tot extends true ? ColType<S[K]["dtype"], true> : S[K]) : ColType<TAny, boolean>)
+      : ColType<TAny, boolean>;
+};
+
+/** Static output schema preserved by `summarize()` when `by` and `measures` are literal keys/records; falls back to `Schema` for dynamic string arrays (decision 0137). */
+export type SummarizedSchema<S extends Schema, Spec extends SummarizeSpec<any, any, any>> =
+  string extends SumByKey<Spec["by"]> | SumMeasureStrKeys<Spec["measures"]> | SumOnKey<Spec> | SumRecKeys<SumMeasureRec<Spec["measures"]>>
+    ? Schema
+    : SumHasDynamic<Spec> extends true
+      ? SumKnownCols<S, SumByKey<Spec["by"]>, SumMeasureStrKeys<Spec["measures"]>, SumMeasureRec<Spec["measures"]>, SumRecKeys<SumMeasureRec<Spec["measures"]>>, SumOnKey<Spec>, Spec["totals"] extends true ? true : false> & DynamicSchema
+      : SumKnownCols<S, SumByKey<Spec["by"]>, SumMeasureStrKeys<Spec["measures"]>, SumMeasureRec<Spec["measures"]>, SumRecKeys<SumMeasureRec<Spec["measures"]>>, SumOnKey<Spec>, Spec["totals"] extends true ? true : false>;
 
 /** One table on a `SemanticModel`, carrying its underlying `Frame` and declarative verbs. */
 export interface SemanticTable<S extends Schema = Schema, M extends string = string, D extends string = string> {
@@ -4452,7 +4583,7 @@ export interface SemanticTable<S extends Schema = Schema, M extends string = str
   readonly measures: readonly M[];
   readonly dimensions: readonly D[];
   readonly relations: readonly string[];
-  summarize(spec: SummarizeSpec<S, M, D>): Frame<Schema>;
+  summarize<const Spec extends SummarizeSpec<S, M, D>>(spec: Spec): Frame<SummarizedSchema<S, Spec>>;
   rollup(spec?: RollupSpec<S>): Frame<Schema>;
 }
 
@@ -4496,8 +4627,8 @@ export declare function createModel<
   Sem extends SemanticCatalogTypes = SemanticCatalogTypes,
 >(source: M, overlay?: ModelOverlay<NoInfer<CatalogOfFrames<M>>>): SemanticModel<CatalogOfFrames<M>, Sem>;
 
-/** Declarative summary (§4.3; exported from `chdf`, decisions 0082, 0097): expand a declarative summary directly or as a pipeable pack function. */
-export declare function summarize<S extends Schema>(frame: Frame<S>, spec: SummarizeSpec<S>): Frame<Schema>;
+/** Declarative summary (§4.3; exported from `chdf`, decisions 0082, 0097, 0137): expand a declarative summary directly or as a pipeable pack function. */
+export declare function summarize<S extends Schema, const Spec extends SummarizeSpec<S>>(frame: Frame<S>, spec: Spec): Frame<SummarizedSchema<S, Spec>>;
 export declare function summarize<S extends Schema>(spec: SummarizeSpec<S>): (frame: Frame<S>) => Frame<Schema>;
 
 /** Role-driven roll-up (§4.3, §8.1; exported from `chdf`, decisions 0082, 0097): role-driven safe roll-up directly or as a pipeable pack function. */

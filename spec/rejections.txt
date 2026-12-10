@@ -95,6 +95,7 @@ TS2769  relation expect cannot be fan-out m:m
 TS2322  unknown column rejected in rollup() columns
 TS2769  NoInfer prevents overlay from widening catalog to accept unknown table (#312)
 TS2769  NoInfer prevents semanticOverlay from widening catalog (#312)
+TS2339  unknown column rejected on statically narrowed summarize() output
 TS2339  round is only on numeric expressions
 TS2555  str.concat requires at least one part
 TS2345  str.concat rejects numeric parts

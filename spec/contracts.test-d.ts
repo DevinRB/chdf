@@ -1326,7 +1326,99 @@ const core0015Roles: Roles = {
   ],
 };
 
-const syn3 = [syn3Model, syn3Sum1, syn3Sum2, syn3Piped, syn3Roll1, syn3Roll2, syn3RollPiped, syn3Validated, syn3FromReq, syn3Desc, syn3Overlay, syn3CallbackFree, core0015Roles];
+// Wave C1 (decision 0137): static return schema preservation on summarize(), cross-relation & derived measures, having, nested WhereExpr, RLS RequestPolicy, cursor, totals, compare
+const c1StaticFilter = syn3Sum1.filter((r) => [r.symbol.eq("AAPL"), r.trades.gt(10), r["ref.sector"].eq("Tech")]);
+const c1StaticAssign = syn3Sum1.assign((r) => ({ spread: r.vwap.sub(100) }));
+const c1StaticSort = syn3Sum1.sortBy("symbol", desc("trades"));
+const c1StandaloneStatic = syn3Sum2.filter((r) => [r.symbol.eq("AAPL"), r.n.gt(0)]);
+// @ts-expect-error unknown column rejected on statically narrowed summarize() output
+syn3Sum1.filter((r) => r.nonexistent.eq(1));
+
+const dynCols: string[] = ["symbol"];
+const c1DynamicFallback = syn3Model.db.market.orders.summarize({ by: dynCols, measures: ["trades"] });
+assert<Equal<typeof c1DynamicFallback, Frame<Schema>>>();
+
+const c1ModelV2 = createModel<Syn3Catalog, Syn3Semantics>(syn3Cat, {
+  market: {
+    orders: {
+      relations: { ref: { to: { table: "ref_map" }, on: { symbol: "ticker" }, expect: "m:1" } },
+      dimensions: (r) => ({ sector: r["ref.sector"] }),
+      measures: (r) => ({
+        trades: { expr: count(), description: "Trade count", role: { kind: "additive" } },
+        notional: r.px.mul(r["ref.mult"]).sum(),
+        vwap: { kind: "derived", expr: (m) => m.notional.div(m.trades) },
+      }),
+    },
+    ref_map: { unique: ["ticker"] },
+  },
+});
+const c1Features = c1ModelV2.db.market.orders.summarize({
+  by: ["symbol"],
+  measures: ["trades", "vwap"],
+  having: [{ or: [{ col: "trades", op: "gt", value: 5 }, { not: { col: "vwap", op: "lt", value: 10 } }] }],
+  timeRange: { from: "2026-01-01", to: "2026-01-07" },
+  every: "1d",
+  on: "ts",
+  compare: { shift: "7d", suffix: "_prev" },
+  orderBy: [desc("trades"), "symbol"],
+  cursor: { trades: 100, symbol: "AAPL" },
+  totals: true,
+  limit: 25,
+});
+const c1PolicyV2: RequestPolicy = {
+  allowTables: ["market.orders"],
+  allowMeasures: ["trades", "vwap"],
+  allowFilterDimensions: ["symbol", "side"],
+  allowGroupDimensions: ["symbol"],
+  allowRelations: ["ref"],
+  requiredFilters: [{ col: "side", op: "notIn", values: ["TEST"] }],
+  requireTimeRange: true,
+  maxWindow: "30d",
+  maxGroupBy: 3,
+  maxHops: 2,
+  maxWhereClauses: 10,
+  maxLimit: 100,
+};
+const c1ReqV2: AnalyticalRequest = validateRequest(
+  c1ModelV2,
+  {
+    from: "orders",
+    by: ["symbol"],
+    measures: ["trades", "vwap"],
+    where: [{ or: [{ col: "symbol", op: "icontains", value: "aa" }, { col: "side", op: "notIn", values: ["CANCEL"] }] }],
+    having: [{ col: "trades", op: "gte", value: 2 }],
+    timeRange: { from: "2026-01-01", to: "2026-01-07" },
+    orderBy: [{ by: "trades", dir: "desc" }],
+    cursor: { trades: 50 },
+    totals: true,
+  },
+  c1PolicyV2,
+);
+
+const syn3 = [
+  syn3Model,
+  syn3Sum1,
+  syn3Sum2,
+  syn3Piped,
+  syn3Roll1,
+  syn3Roll2,
+  syn3RollPiped,
+  syn3Validated,
+  syn3FromReq,
+  syn3Desc,
+  syn3Overlay,
+  syn3CallbackFree,
+  core0015Roles,
+  c1StaticFilter,
+  c1StaticAssign,
+  c1StaticSort,
+  c1StandaloneStatic,
+  c1DynamicFallback,
+  c1ModelV2,
+  c1Features,
+  c1PolicyV2,
+  c1ReqV2,
+];
 
 // ---------------------------------------------------------------------------
 // M2 expression ergonomics (decision 0107): now(), dt.diff(), round(), str.concat()

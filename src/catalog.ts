@@ -83,7 +83,7 @@ const COLUMN = shape(
   { name, position: natural, typeText: text, dtype: 5, keys: shape({ sorting: flag, primary: flag, partition: flag, sampling: flag }), domain: DOMAIN },
   { comment: text, defaultKind: among("DEFAULT", "MATERIALIZED", "ALIAS"), compressedBytes: text, statistics: many(text) },
 );
-const NAMED_MEASURE = shape({ name, expr: 1 }, { description: text, unit: text });
+const NAMED_MEASURE = shape({ name, expr: 1 }, { kind: among("base", "derived"), deps: many(name), description: text, unit: text, role: 2 });
 const NAMED_DIMENSION = shape({ name, expr: 1 }, { description: text });
 const RELATION = shape(
   { name, to: shape({ table: name }, { database: name }) },
@@ -121,7 +121,7 @@ const TABLE = shape(
     constraints: many(shape({ name: text, kind: among("check", "assume"), expression: text, recognised: flag })),
     roles: shape({ inferred: ANY_ROLES, annotated: ANY_ROLES }),
   },
-  { comment: text, partitionKey: text, samplingKey: text, rows: text, bytes: text, measures: many(NAMED_MEASURE), dimensions: many(NAMED_DIMENSION), relations: many(RELATION) },
+  { comment: text, partitionKey: text, samplingKey: text, rows: text, bytes: text, measures: many(NAMED_MEASURE), dimensions: many(NAMED_DIMENSION), relations: many(RELATION), unique: many(many(name)) },
 );
 const STAMP = shape({ at: text, identity: text, complete: among(true, false, "unknown") });
 const SNAPSHOT = shape(
@@ -280,6 +280,12 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
             if (!rel.on.length) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} has no join keys`);
             for (const [leftKey] of rel.on) if (!names.has(leftKey)) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown column ${JSON.stringify(leftKey)}`);
           }
+        }
+      }
+      if (table.unique) {
+        for (const cols of table.unique) {
+          if (!cols.length) refuse(`table ${JSON.stringify(table.table)} has an empty unique key`);
+          for (const col of cols) if (!names.has(col)) refuse(`table ${JSON.stringify(table.table)} unique key references unknown column ${JSON.stringify(col)}`);
         }
       }
       const desc: Described = { database: table.database, table: table.table, cols, names, roles: table.roles, read: table };

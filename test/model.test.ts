@@ -9,6 +9,7 @@ import { test } from "node:test";
 import * as core from "../src/index.ts";
 import {
   ChdfError,
+  asc,
   canonicalize,
   catalog,
   connect,
@@ -22,6 +23,7 @@ import {
   tableRef,
   where,
   type CatalogSnapshot,
+  type RequestPolicy,
 } from "../src/index.ts";
 import * as modelEntry from "../src/model.ts";
 import { createModel, fromRequest, rollup, semanticOverlay, summarize, validateRequest } from "../src/model.ts";
@@ -941,4 +943,525 @@ test("§4.3, §8.1, L11, L12 [fixture]: Decision 0131 (#396) rollup() single-dat
   );
   assert.doesNotThrow(() => roundModel.db[DB]!["sovereigns"]!.summarize({ by: ["date", "ccy", "fx.usd_per_ccy"], measures: ["total_debt"] }).sql());
 });
+
+// ---- 5. Wave C1 (#421, decision 0137): Semantic Layer v2 & Safe Agentic BI ----------------
+
+test("§4.3, §8.1, §8.4, L8, L11 [fixture]: Wave C1 (#421) cross-relation & derived measures, role propagation, unique toOverlay round-trip, having, nested WhereExpr, RLS RequestPolicy, cursor pagination, ratio-safe totals, and period-over-period compare on ClickHouse", () => {
+  eng.exec(`CREATE TABLE ${DB}.c1_customers (
+    id UInt32,
+    region String,
+    tier_mult Float64
+  ) ENGINE = Memory`);
+  eng.load(`${DB}.c1_customers`, [
+    { id: 1, region: "AMER", tier_mult: 1.0 },
+    { id: 2, region: "EMEA", tier_mult: 1.5 },
+    { id: 3, region: "APAC", tier_mult: 2.0 },
+  ]);
+
+  eng.exec(`CREATE TABLE ${DB}.c1_fx (
+    ccy String,
+    rate_date Date,
+    usd_per_ccy Float64
+  ) ENGINE = Memory`);
+  eng.load(`${DB}.c1_fx`, [
+    { ccy: "USD", rate_date: "2026-01-01", usd_per_ccy: 1.0 },
+    { ccy: "EUR", rate_date: "2026-01-01", usd_per_ccy: 1.1 },
+    { ccy: "EUR", rate_date: "2026-01-03", usd_per_ccy: 1.2 },
+  ]);
+
+  eng.exec(`CREATE TABLE ${DB}.c1_sales (
+    id UInt32,
+    tenant_id String,
+    user_id String,
+    cust_id UInt32,
+    day Date,
+    ccy String,
+    category String,
+    note String,
+    amount Float64,
+    cost Float64
+  ) ENGINE = Memory`);
+  eng.load(`${DB}.c1_sales`, [
+    // Tenant t1
+    { id: 1, tenant_id: "t1", user_id: "u1", cust_id: 1, day: "2026-01-01", ccy: "USD", category: "Software", note: "Priority renewal", amount: 100, cost: 40 },
+    { id: 2, tenant_id: "t1", user_id: "u2", cust_id: 1, day: "2026-01-02", ccy: "USD", category: "Software", note: "standard", amount: 150, cost: 60 },
+    { id: 3, tenant_id: "t1", user_id: "u1", cust_id: 2, day: "2026-01-02", ccy: "EUR", category: "Hardware", note: "PRIORITY rush", amount: 200, cost: 100 },
+    { id: 4, tenant_id: "t1", user_id: "u3", cust_id: 2, day: "2026-01-03", ccy: "EUR", category: "Software", note: "expansion", amount: 300, cost: 90 },
+    { id: 5, tenant_id: "t1", user_id: "u2", cust_id: 3, day: "2026-01-03", ccy: "USD", category: "Services", note: "consulting", amount: 250, cost: 150 },
+    // Tenant t2 (must NEVER leak when RLS pins tenant_id = 't1')
+    { id: 6, tenant_id: "t2", user_id: "u9", cust_id: 1, day: "2026-01-02", ccy: "USD", category: "Software", note: "Secret t2 deal", amount: 9000, cost: 100 },
+  ]);
+
+  const customersF = tableRef(DB, "c1_customers", { id: t.UInt32, region: t.String, tier_mult: t.Float64 });
+  const fxF = tableRef(DB, "c1_fx", { ccy: t.String, rate_date: t.Date, usd_per_ccy: t.Float64 });
+  const salesF = tableRef(DB, "c1_sales", {
+    id: t.UInt32,
+    tenant_id: t.String,
+    user_id: t.String,
+    cust_id: t.UInt32,
+    day: t.Date,
+    ccy: t.String,
+    category: t.String,
+    note: t.String,
+    amount: t.Float64,
+    cost: t.Float64,
+  });
+
+  const c1Model = createModel(
+    { [DB]: { c1_customers: customersF, c1_fx: fxF, c1_sales: salesF } },
+    {
+      [DB]: {
+        c1_customers: { unique: ["id"] },
+        c1_sales: {
+          roles: { eventTime: "day" },
+          relations: {
+            customer: { to: { table: "c1_customers" }, on: { cust_id: "id" }, expect: "m:1" },
+            fx: { kind: "asof", to: { table: "c1_fx" }, on: ["ccy"], time: ["day", "rate_date"], direction: "backward", allowExact: true },
+          },
+          dimensions: (r) => ({
+            cust_region: r["customer.region"],
+          }),
+          measures: (r) => ({
+            revenue: { expr: r.amount.sum(), description: "Gross revenue", unit: "ccy", role: { kind: "additive", currencyColumn: "ccy" } },
+            revenue_raw: { expr: r.amount.sum(), role: { kind: "additive" } },
+            cost: { expr: r.cost.sum(), role: { kind: "additive" } },
+            orders: count(),
+            // Cross-relation asof measure: automatically joins `fx` before aggregating!
+            revenue_usd: r.amount.mul(r["fx.usd_per_ccy"]).sum(),
+            // Cross-relation equi m:1 measure: automatically joins `customer` with fan-out safety!
+            weighted_rev: r.amount.mul(r["customer.tier_mult"]).sum(),
+            // Derived (measure-over-measure) measures evaluated post-aggregation!
+            gross_profit: { kind: "derived", expr: (m) => m.revenue_raw.sub(m.cost), role: { kind: "additive" } },
+            margin: { kind: "derived", expr: (m) => m.gross_profit.div(m.revenue_raw) },
+            margin_pct: { kind: "derived", expr: (m) => m.gross_profit.div(m.revenue_raw).mul(100) },
+          }),
+        },
+      },
+    },
+  );
+
+  // 1a. Cross-relation asof & equi measures + cross-relation dimension on ClickHouse
+  const fxSummary = run(
+    c1Model.db[DB].c1_sales.summarize({
+      where: { tenant_id: "t1" },
+      by: ["cust_region"],
+      measures: ["revenue_usd", "weighted_rev", "orders"],
+      orderBy: ["cust_region"],
+    }),
+  );
+  // AMER: (100*1 + 150*1)=250, weighted=(100+150)*1=250
+  // APAC: 250*1=250, weighted=250*2=500
+  // EMEA: 200*1.1 + 300*1.2 = 220 + 360 = 580, weighted=(200+300)*1.5=750
+  assert.deepEqual(fxSummary, [
+    { cust_region: "AMER", revenue_usd: "250", weighted_rev: "250", orders: "2" },
+    { cust_region: "APAC", revenue_usd: "250", weighted_rev: "500", orders: "1" },
+    { cust_region: "EMEA", revenue_usd: "580", weighted_rev: "750", orders: "2" },
+  ]);
+
+  // 1b. Cross-relation measure fan-out safety (E-LAW when target lacks unique evidence)
+  const unsafeModel = createModel(
+    { [DB]: { c1_customers: customersF, c1_sales: salesF } },
+    {
+      [DB]: {
+        c1_sales: {
+          relations: { customer: { to: { table: "c1_customers" }, on: { cust_id: "id" }, expect: "m:1" } },
+          measures: (r) => ({ weighted_rev: r.amount.mul(r["customer.tier_mult"]).sum() }),
+        },
+      },
+    },
+  );
+  assert.equal(codeOf(() => unsafeModel.db[DB].c1_sales.summarize({ by: ["ccy"], measures: ["weighted_rev"] })), "E-LAW");
+
+  // 1c. Derived (measure-over-measure) measures: requesting ONLY `margin` computes hidden deps and returns exact ratios!
+  const marginOnly = run(
+    c1Model.db[DB].c1_sales.summarize({
+      where: { tenant_id: "t1" },
+      by: ["cust_region"],
+      measures: ["margin"],
+      orderBy: ["cust_region"],
+    }),
+  );
+  // AMER: (250-100)/250 = 0.6; APAC: (250-150)/250 = 0.4; EMEA: (500-190)/500 = 0.62
+  assert.deepEqual(marginOnly, [
+    { cust_region: "AMER", margin: "0.6" },
+    { cust_region: "APAC", margin: "0.4" },
+    { cust_region: "EMEA", margin: "0.62" },
+  ]);
+
+  // 1d. Derived cycle detection (E-TYPE)
+  assert.equal(
+    codeOf(() =>
+      createModel(
+        { [DB]: { c1_sales: salesF } },
+        {
+          [DB]: {
+            c1_sales: {
+              measures: {
+                a: { kind: "derived", expr: (m) => m.b.add(1) },
+                b: { kind: "derived", expr: (m) => m.a.add(1) },
+              },
+            },
+          },
+        },
+      ),
+    ),
+    "E-TYPE",
+  );
+  assert.equal(
+    codeOf(() =>
+      createModel(
+        { [DB]: { c1_sales: salesF } },
+        {
+          [DB]: {
+            c1_sales: {
+              measures: {
+                self_loop: { kind: "derived", expr: (m) => m.self_loop.mul(2) },
+              },
+            },
+          },
+        },
+      ),
+    ),
+    "E-TYPE",
+  );
+
+  // 1e. Measure role propagation onto summarize() -> pipe(rollup())!
+  // With numerator & denominator present: `margin` gets ratio role and rollup() recomputes Σgross_profit / Σrevenue_raw!
+  const rolledMargin = run(
+    c1Model.db[DB].c1_sales
+      .summarize({ where: { tenant_id: "t1" }, by: ["cust_region"], measures: ["gross_profit", "revenue_raw", "margin"] })
+      .pipe(rollup({ columns: ["gross_profit", "revenue_raw", "margin"] })),
+  );
+  // Total gross_profit = 150 + 100 + 310 = 560; Total revenue_raw = 250 + 250 + 500 = 1000; ratio = 0.56 (NOT mean(0.6,0.4,0.62)=0.54!)
+  assert.deepEqual(rolledMargin, [{ gross_profit: "560", revenue_raw: "1000", margin: "0.56" }]);
+
+  // Without numerator/denominator: `margin` degrades to nonAdditive so rollup() refuses with E-ROLE!
+  assert.equal(
+    codeOf(() =>
+      c1Model.db[DB].c1_sales
+        .summarize({ where: { tenant_id: "t1" }, by: ["cust_region"], measures: ["margin"] })
+        .pipe(rollup({ columns: ["margin"] })),
+    ),
+    "E-ROLE",
+  );
+
+  // Currency-companion role propagates: grouped by ["cust_region", "ccy"] -> rollup by ["ccy"] succeeds, rollup by ["cust_region"] refuses E-ROLE!
+  const sumByRegionCcy = c1Model.db[DB].c1_sales.summarize({ where: { tenant_id: "t1" }, by: ["cust_region", "ccy"], measures: ["revenue"] });
+  assert.equal(codeOf(() => sumByRegionCcy.pipe(rollup({ by: ["cust_region"] }))), "E-ROLE");
+  assert.deepEqual(run(sumByRegionCcy.pipe(rollup({ by: ["ccy"] }))), [
+    { ccy: "EUR", revenue: "500" },
+    { ccy: "USD", revenue: "500" },
+  ]);
+
+  // 1f. toOverlay() preserves `unique`, derived measures (kind/deps), and measure `role` across snapshotOf -> catalog -> createModel!
+  const ov = c1Model.toOverlay();
+  const custOv = ov.find((o) => o.table === "c1_customers")!;
+  assert.deepEqual(custOv.unique, [["id"]]);
+  const salesOv = ov.find((o) => o.table === "c1_sales")!;
+  const marginOv = salesOv.measures!.find((m) => m.name === "margin")!;
+  assert.equal(marginOv.kind, "derived");
+  assert.deepEqual([...(marginOv.deps ?? [])].sort(), ["gross_profit", "revenue_raw"]);
+  const revOv = salesOv.measures!.find((m) => m.name === "revenue")!;
+  assert.deepEqual(revOv.role, { kind: "additive", currencyColumn: "ccy" });
+
+  const c1Snap = snapshotOf({
+    serverVersion: "26.8.0",
+    pulledAt: "2026-12-10T00:00:00Z",
+    tables: [
+      { database: DB, name: "c1_customers", engine: "Memory", comment: "" },
+      { database: DB, name: "c1_fx", engine: "Memory", comment: "" },
+      { database: DB, name: "c1_sales", engine: "Memory", comment: "" },
+    ],
+    columns: [
+      { database: DB, table: "c1_customers", name: "id", type: "UInt32", comment: "", position: "1" },
+      { database: DB, table: "c1_customers", name: "region", type: "String", comment: "", position: "2" },
+      { database: DB, table: "c1_customers", name: "tier_mult", type: "Float64", comment: "", position: "3" },
+      { database: DB, table: "c1_fx", name: "ccy", type: "String", comment: "", position: "1" },
+      { database: DB, table: "c1_fx", name: "rate_date", type: "Date", comment: "", position: "2" },
+      { database: DB, table: "c1_fx", name: "usd_per_ccy", type: "Float64", comment: "", position: "3" },
+      { database: DB, table: "c1_sales", name: "id", type: "UInt32", comment: "", position: "1" },
+      { database: DB, table: "c1_sales", name: "tenant_id", type: "String", comment: "", position: "2" },
+      { database: DB, table: "c1_sales", name: "user_id", type: "String", comment: "", position: "3" },
+      { database: DB, table: "c1_sales", name: "cust_id", type: "UInt32", comment: "", position: "4" },
+      { database: DB, table: "c1_sales", name: "day", type: "Date", comment: "", position: "5" },
+      { database: DB, table: "c1_sales", name: "ccy", type: "String", comment: "", position: "6" },
+      { database: DB, table: "c1_sales", name: "category", type: "String", comment: "", position: "7" },
+      { database: DB, table: "c1_sales", name: "note", type: "String", comment: "", position: "8" },
+      { database: DB, table: "c1_sales", name: "amount", type: "Float64", comment: "", position: "9" },
+      { database: DB, table: "c1_sales", name: "cost", type: "Float64", comment: "", position: "10" },
+    ],
+    semantics: ov,
+  });
+  const roundC1 = createModel(catalog(JSON.parse(JSON.stringify(c1Snap)) as CatalogSnapshot));
+  // Round-tripped model retains `unique: [["id"]]` (no E-LAW on m:1 join!) AND derived `margin`!
+  assert.deepEqual(
+    run(roundC1.db[DB]!["c1_sales"]!.summarize({ where: { tenant_id: "t1" }, by: ["cust_region"], measures: ["weighted_rev", "margin"], orderBy: ["cust_region"] })),
+    [
+      { cust_region: "AMER", weighted_rev: "250", margin: "0.6" },
+      { cust_region: "APAC", weighted_rev: "500", margin: "0.4" },
+      { cust_region: "EMEA", weighted_rev: "750", margin: "0.62" },
+    ],
+  );
+
+  // 2. `having` post-aggregation filters + nested `and`/`or`/`not` + `notIn` + `icontains` + stronger `validateRequest()`
+  const havingViaSummarize = run(
+    c1Model.db[DB].c1_sales.summarize({
+      where: { tenant_id: "t1" },
+      by: ["cust_region"],
+      measures: ["revenue_raw", "margin"],
+      having: (r) => r.margin.gt(0.5),
+      orderBy: ["cust_region"],
+    }),
+  );
+  assert.deepEqual(havingViaSummarize, [
+    { cust_region: "AMER", revenue_raw: "250", margin: "0.6" },
+    { cust_region: "EMEA", revenue_raw: "500", margin: "0.62" },
+  ]);
+
+  const nestedReq = fromRequest(c1Model, {
+    from: "c1_sales",
+    by: ["category"],
+    measures: ["revenue_raw", "orders"],
+    where: [
+      { col: "tenant_id", op: "eq", value: "t1" },
+      {
+        or: [
+          { col: "note", op: "icontains", value: "priority" },
+          { not: { col: "category", op: "notIn", values: ["Services"] } },
+        ],
+      },
+    ],
+    having: [{ or: [{ col: "revenue_raw", op: "gte", value: 250 }, { col: "orders", op: "eq", value: 1 }] }],
+    orderBy: [{ by: "revenue_raw", dir: "desc" }],
+  });
+  assert.equal(planHash(loadPlan(canonicalize(nestedReq.toIR()), { mode: "safe" })), planHash(nestedReq.toIR()));
+  // Matching t1 rows: id=1 (Software, 100, Priority), id=3 (Hardware, 200, PRIORITY), id=5 (Services, 250)
+  assert.deepEqual(run(nestedReq), [
+    { category: "Services", revenue_raw: "250", orders: "1" },
+    { category: "Hardware", revenue_raw: "200", orders: "1" },
+    { category: "Software", revenue_raw: "100", orders: "1" },
+  ]);
+
+  // L8 parameterization on icontains
+  const hostileIcontains = fromRequest(c1Model, {
+    from: "c1_sales",
+    measures: ["orders"],
+    where: [{ col: "note", op: "icontains", value: "'; DROP TABLE c1_sales; --" }],
+  });
+  const icSql = hostileIcontains.sql();
+  assert.ok(!icSql.sql.includes("DROP TABLE"));
+  assert.ok(icSql.params.some((p) => p.value === "'; drop table c1_sales; --"));
+  assert.deepEqual(run(hostileIcontains), [{ orders: "0" }]);
+
+  // Stronger validateRequest() upfront errors:
+  assert.equal(codeOf(() => validateRequest(c1Model, { from: "c1_sales", measures: ["orders"], where: [{ col: "amount", op: "gt", value: "not-a-number" }] })), "E-TYPE");
+  assert.equal(codeOf(() => validateRequest(c1Model, { from: "c1_sales", measures: ["orders"], where: [{ col: "note", op: "icontains", value: 123 }] })), "E-TYPE");
+  assert.equal(codeOf(() => validateRequest(c1Model, { from: "c1_sales", by: ["category"], measures: ["orders"], orderBy: ["revenue_raw"] })), "E-NAME");
+  assert.equal(codeOf(() => validateRequest(c1Model, { from: "c1_sales", by: ["category"], measures: ["orders"], having: [{ col: "revenue_raw", op: "gt", value: 10 }] })), "E-NAME");
+
+  // 3. Enterprise Multi-Tenant RequestPolicy (L11): RLS requiredFilters, requireTimeRange/maxWindow, split filter/group perms, complexity caps
+  const tenantPolicy: RequestPolicy = {
+    allowTables: [`${DB}.c1_sales`],
+    allowMeasures: ["revenue_raw", "orders", "margin", "revenue_usd"],
+    allowFilterDimensions: ["user_id", "category", "customer.region", "day", "note"],
+    allowGroupDimensions: ["category", "customer.region", "day"],
+    allowRelations: ["customer", "fx"],
+    requiredFilters: {
+      [`${DB}.c1_sales`]: [{ col: "tenant_id", op: "eq", value: "t1" }],
+    },
+    requireTimeRange: true,
+    maxWindow: "7d",
+    maxGroupBy: 2,
+    maxHops: 1,
+    maxWhereClauses: 3,
+    maxLimit: 50,
+  };
+
+  // RLS cannot be bypassed even when user supplies an OR trying to match t2 or filter on user_id
+  const rlsBypassAttempt = fromRequest(
+    c1Model,
+    {
+      from: "c1_sales",
+      by: ["category"],
+      measures: ["revenue_raw"],
+      timeRange: { from: "2026-01-01", to: "2026-01-05" },
+      where: [{ or: [{ col: "user_id", op: "eq", value: "u9" }, { col: "category", op: "eq", value: "Software" }] }],
+      orderBy: ["category"],
+    },
+    tenantPolicy,
+  );
+  // Only t1 Software rows (100 + 150 + 300 = 550); t2's 9000 is blocked by server-injected tenant_id='t1'!
+  assert.deepEqual(run(rlsBypassAttempt), [{ category: "Software", revenue_raw: "550" }]);
+
+  // Split permissions: user_id allowed in `where`, refused in `by`!
+  assert.equal(
+    codeOf(() =>
+      validateRequest(c1Model, { from: "c1_sales", by: ["user_id"], measures: ["orders"], timeRange: { from: "2026-01-01", to: "2026-01-03" } }, tenantPolicy),
+    ),
+    "E-IR",
+  );
+  // requireTimeRange & maxWindow enforcement:
+  assert.equal(codeOf(() => validateRequest(c1Model, { from: "c1_sales", by: ["category"], measures: ["orders"] }, tenantPolicy)), "E-BUDGET");
+  assert.equal(
+    codeOf(() => validateRequest(c1Model, { from: "c1_sales", by: ["category"], measures: ["orders"], timeRange: { from: "2026-01-01", to: "2026-01-20" } }, tenantPolicy)),
+    "E-BUDGET",
+  );
+  assert.equal(
+    codeOf(() => validateRequest(c1Model, { from: "c1_sales", by: ["category"], measures: ["orders"], last: "30d" }, tenantPolicy)),
+    "E-BUDGET",
+  );
+  // Bounded top-level `where` on `day` satisfies requireTimeRange, whereas `or` does NOT!
+  assert.doesNotThrow(() =>
+    validateRequest(
+      c1Model,
+      { from: "c1_sales", by: ["category"], measures: ["orders"], where: [{ col: "day", op: "between", low: "2026-01-01", high: "2026-01-03" }] },
+      tenantPolicy,
+    ),
+  );
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        c1Model,
+        {
+          from: "c1_sales",
+          by: ["category"],
+          measures: ["orders"],
+          where: [{ or: [{ col: "day", op: "between", low: "2026-01-01", high: "2026-01-03" }, { col: "category", op: "eq", value: "Software" }] }],
+        },
+        tenantPolicy,
+      ),
+    ),
+    "E-BUDGET",
+  );
+  // maxGroupBy, maxWhereClauses, maxHops enforcement:
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        c1Model,
+        { from: "c1_sales", by: ["category", "customer.region", "day"], measures: ["orders"], timeRange: { from: "2026-01-01", to: "2026-01-03" } },
+        tenantPolicy,
+      ),
+    ),
+    "E-BUDGET",
+  );
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        c1Model,
+        {
+          from: "c1_sales",
+          measures: ["orders"],
+          timeRange: { from: "2026-01-01", to: "2026-01-03" },
+          where: [
+            { col: "category", op: "eq", value: "Software" },
+            { or: [{ col: "note", op: "contains", value: "a" }, { col: "note", op: "contains", value: "b" }, { col: "note", op: "contains", value: "c" }] },
+          ],
+        },
+        tenantPolicy,
+      ),
+    ),
+    "E-BUDGET",
+  );
+  // maxHops: 0 rejects both direct `customer.region` AND implicit cross-relation measure `revenue_usd`!
+  const zeroHopPolicy: RequestPolicy = { maxHops: 0 };
+  assert.equal(codeOf(() => validateRequest(c1Model, { from: "c1_sales", by: ["customer.region"], measures: ["orders"] }, zeroHopPolicy)), "E-BUDGET");
+  assert.equal(codeOf(() => validateRequest(c1Model, { from: "c1_sales", measures: ["revenue_usd"] }, zeroHopPolicy)), "E-BUDGET");
+
+  // 4a. Keyset cursor pagination on ClickHouse (composite sort: [desc("revenue_raw"), asc("cust_region")])
+  // AMER=250, APAC=250, EMEA=500 -> sorted desc(revenue_raw), asc(cust_region): EMEA(500), AMER(250), APAC(250)
+  const page1 = run(
+    c1Model.db[DB].c1_sales.summarize({
+      where: { tenant_id: "t1" },
+      by: ["cust_region"],
+      measures: ["revenue_raw"],
+      orderBy: [desc("revenue_raw"), asc("cust_region")],
+      limit: 2,
+    }),
+  );
+  assert.deepEqual(page1, [
+    { cust_region: "EMEA", revenue_raw: "500" },
+    { cust_region: "AMER", revenue_raw: "250" },
+  ]);
+  const page2Frame = c1Model.db[DB].c1_sales.summarize({
+    where: { tenant_id: "t1" },
+    by: ["cust_region"],
+    measures: ["revenue_raw"],
+    orderBy: [desc("revenue_raw"), asc("cust_region")],
+    cursor: { revenue_raw: 250, cust_region: "AMER" },
+    limit: 2,
+  });
+  assert.equal(planHash(loadPlan(canonicalize(page2Frame.toIR()), { mode: "safe" })), planHash(page2Frame.toIR()));
+  assert.deepEqual(run(page2Frame), [{ cust_region: "APAC", revenue_raw: "250" }]);
+  // Also works through fromRequest() JSON + rejects invalid cursor payloads!
+  const reqPage2 = run(
+    fromRequest(c1Model, {
+      from: "c1_sales",
+      where: [{ col: "tenant_id", op: "eq", value: "t1" }],
+      by: ["cust_region"],
+      measures: ["revenue_raw"],
+      orderBy: [{ by: "revenue_raw", dir: "desc" }, { by: "cust_region", dir: "asc" }],
+      cursor: { revenue_raw: 250, cust_region: "AMER" },
+      limit: 2,
+    }),
+  );
+  assert.deepEqual(reqPage2, [{ cust_region: "APAC", revenue_raw: "250" }]);
+  assert.equal(codeOf(() => c1Model.db[DB].c1_sales.summarize({ by: ["cust_region"], measures: ["revenue_raw"], cursor: { revenue_raw: 250 } })), "E-TYPE");
+  assert.equal(codeOf(() => c1Model.db[DB].c1_sales.summarize({ by: ["cust_region"], measures: ["revenue_raw"], orderBy: [desc("revenue_raw"), asc("cust_region")], cursor: { revenue_raw: 250 } })), "E-TYPE");
+
+  // 4b. Ratio-safe `totals: true` via pure `union()` on ClickHouse (detail rows first, grand total last with exact ratio!)
+  const withTotalsFrame = c1Model.db[DB].c1_sales.summarize({
+    where: { tenant_id: "t1" },
+    by: ["cust_region"],
+    measures: ["revenue_raw", "gross_profit", "margin"],
+    orderBy: [desc("revenue_raw"), asc("cust_region")],
+    totals: true,
+  });
+  assert.equal(planHash(loadPlan(canonicalize(withTotalsFrame.toIR()), { mode: "safe" })), planHash(withTotalsFrame.toIR()));
+  assert.deepEqual(run(withTotalsFrame), [
+    { cust_region: "EMEA", revenue_raw: "500", gross_profit: "310", margin: "0.62" },
+    { cust_region: "AMER", revenue_raw: "250", gross_profit: "150", margin: "0.6" },
+    { cust_region: "APAC", revenue_raw: "250", gross_profit: "100", margin: "0.4" },
+    // Grand total row: NULL group key + exact ratio 560/1000 = 0.56 (NOT mean of group margins!)
+    { cust_region: null, revenue_raw: "1000", gross_profit: "560", margin: "0.56" },
+  ]);
+
+  // 4c. Period-over-Period (`compare`) on ClickHouse (daily buckets, shift: "1d", including UInt64 count() and timeRange crossing window boundary!)
+  // t1 daily revenue_raw: 2026-01-01 = 100 (1 order), 2026-01-02 = 350 (2 orders), 2026-01-03 = 550 (2 orders)
+  const popFrame = c1Model.db[DB].c1_sales.summarize({
+    where: { tenant_id: "t1" },
+    every: "1d",
+    measures: ["revenue_raw", "orders"],
+    compare: { shift: "1d" },
+  });
+  assert.equal(planHash(loadPlan(canonicalize(popFrame.toIR()), { mode: "safe" })), planHash(popFrame.toIR()));
+  const popRows = run(popFrame);
+  assert.deepEqual(popRows, [
+    { day: "2026-01-01 00:00:00", revenue_raw: "100", orders: "1", revenue_raw_prev: null, orders_prev: null, revenue_raw_delta: null, revenue_raw_pct: null, orders_delta: null, orders_pct: null },
+    { day: "2026-01-02 00:00:00", revenue_raw: "350", orders: "2", revenue_raw_prev: "100", orders_prev: "1", revenue_raw_delta: "250", revenue_raw_pct: "2.5", orders_delta: "1", orders_pct: "1" },
+    { day: "2026-01-03 00:00:00", revenue_raw: "550", orders: "2", revenue_raw_prev: "350", orders_prev: "2", revenue_raw_delta: "200", revenue_raw_pct: String(200 / 350), orders_delta: "0", orders_pct: "0" },
+  ]);
+
+  // With `timeRange` [2026-01-02, 2026-01-03] + custom suffix via fromRequest(), 2026-01-02 STILL sees prior day 2026-01-01 = 100!
+  const popWindowed = run(
+    fromRequest(
+      c1Model,
+      {
+        from: "c1_sales",
+        every: "1d",
+        timeRange: { from: "2026-01-02", to: "2026-01-03" },
+        measures: ["revenue_raw"],
+        compare: { shift: "1d", suffix: "_yday" },
+      },
+      { requiredFilters: [{ col: "tenant_id", op: "eq", value: "t1" }] },
+    ),
+  );
+  assert.deepEqual(popWindowed, [
+    { day: "2026-01-02 00:00:00", revenue_raw: "350", revenue_raw_yday: "100", revenue_raw_delta: "250", revenue_raw_pct: "2.5" },
+    { day: "2026-01-03 00:00:00", revenue_raw: "550", revenue_raw_yday: "350", revenue_raw_delta: "200", revenue_raw_pct: String(200 / 350) },
+  ]);
+
+  // compare without every is refused with E-TYPE
+  assert.equal(codeOf(() => c1Model.db[DB].c1_sales.summarize({ by: ["cust_region"], measures: ["revenue_raw"], compare: { shift: "1d" } })), "E-TYPE");
+});
+
 
