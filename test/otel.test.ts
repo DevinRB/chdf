@@ -5,7 +5,8 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, loadPlan, planHash, t, tableRef } from "../src/index.ts";
+import { canonicalize, ChdfError, loadPlan, planHash, t, tableRef, toLocal } from "../src/index.ts";
+import { fromRows } from "../src/io.ts";
 import {
   apdex,
   correlateLogs,
@@ -303,3 +304,106 @@ test("L1, L10, L11 [fixture]: every packs/otel transform expands to 100% pure co
     assert.equal(planHash(loaded), planHash(plan));
   }
 });
+
+test("§5.6, L1 [fixture]: packs/otel rejects unknown/null options (#413), non-Frame arguments (#412), bad apdex expressions, and runs sloSummary({ by: [] }) on LocalFrame", () => {
+  const expectErr = (fn: () => unknown, expectedCode: string, pattern?: RegExp): void => {
+    assert.throws(fn, (err: unknown) => {
+      assert.ok(err instanceof ChdfError, `expected ChdfError, got ${String(err)}`);
+      assert.equal(err.code, expectedCode, `expected ${expectedCode}, got ${err.code}: ${err.message}`);
+      if (pattern) {
+        const full = `${err.message} ${err.suggestion ?? ""}`;
+        assert.match(full, pattern);
+      }
+      return true;
+    });
+  };
+
+  // 1. All 13 otel exports reject unknown/misspelled option keys with E-TYPE and spelling suggestions (#413)
+  expectErr(() => traceRoles({ timestamp: "Timestamp" } as never), "E-TYPE", /time/);
+  expectErr(() => logRoles({ timestamp: "Timestamp" } as never), "E-TYPE", /time/);
+  expectErr(() => withDurationMs({ bogusOption: 1 } as never), "E-TYPE", /duration/);
+  expectErr(() => rootSpans({ parent_span_id: "ParentSpanId" } as never), "E-TYPE", /parentSpanId/);
+  expectErr(() => errorSpans({ error_code: "ERR" } as never), "E-TYPE", /errorCode/);
+  expectErr(() => slowSpans({ thresholdMs: 100, bogusOption: 1 } as never), "E-TYPE", /thresholdMs/);
+  expectErr(() => redMetrics({ every: "1m", bucket_as: "b" } as never), "E-TYPE", /bucketAs/);
+  expectErr(() => apdex({ duration: traces.c.Duration, targetMs: 100, target_ms: 50 } as never), "E-TYPE", /targetMs/);
+  expectErr(() => sloSummary({ max_latency_ms: 100 } as never), "E-TYPE", /maxLatencyMs/);
+  expectErr(() => traceSummary({ trace_id: "TraceId" } as never), "E-TYPE", /traceId/);
+  expectErr(() => serviceDependencies(traces, { include_self_calls: true } as never), "E-TYPE", /includeSelfCalls/);
+  expectErr(() => logSummary({ severity_text: "SeverityText" } as never), "E-TYPE", /severityText/);
+  expectErr(() => correlateLogs(traces, logs, { by_span: true } as never), "E-TYPE", /bySpan/);
+
+  // Null options rejected cleanly across all 13 exports (zero raw TypeError)
+  for (const call of [
+    () => traceRoles(null as never),
+    () => logRoles(null as never),
+    () => withDurationMs(null as never),
+    () => rootSpans(null as never),
+    () => errorSpans(null as never),
+    () => slowSpans(null as never),
+    () => slowSpans(undefined as never),
+    () => redMetrics(null as never),
+    () => apdex(null as never),
+    () => apdex(undefined as never),
+    () => sloSummary(null as never),
+    () => traceSummary(null as never),
+    () => serviceDependencies(traces, null as never),
+    () => logSummary(null as never),
+    () => correlateLogs(traces, logs, null as never),
+  ]) {
+    expectErr(call, "E-TYPE");
+  }
+
+  // 2. Direct Frame-taking exports reject non-Frame args with E-TYPE (#412)
+  const badFrames: unknown[] = [undefined, null, 123, "traces", {}, []];
+  for (const bad of badFrames) {
+    expectErr(() => serviceDependencies(bad as never), "E-TYPE", /Frame/);
+    expectErr(() => correlateLogs(bad as never, logs), "E-TYPE", /Frame/);
+    expectErr(() => correlateLogs(traces, bad as never), "E-TYPE", /Frame/);
+  }
+
+  // 3. All 8 returned FrameFn closures reject non-Frame args with E-TYPE (#412)
+  const frameFns = [
+    withDurationMs(),
+    rootSpans(),
+    errorSpans(),
+    slowSpans({ thresholdMs: 50 }),
+    redMetrics({ every: "1m" }),
+    sloSummary({ objective: 0.99 }),
+    traceSummary(),
+    logSummary({ every: "1m" }),
+  ];
+  for (const fn of frameFns) {
+    for (const bad of badFrames) {
+      expectErr(() => (fn as (f: unknown) => unknown)(bad), "E-TYPE", /Frame/);
+    }
+  }
+
+  // 4. apdex() validates duration expression, optional status expression, and errorCode string
+  expectErr(() => apdex({ duration: "Duration" as never, targetMs: 100 }), "E-TYPE", /duration/);
+  expectErr(() => apdex({ duration: null as never, targetMs: 100 }), "E-TYPE", /duration/);
+  expectErr(() => apdex({ duration: traces.c.ServiceName as never, targetMs: 100 }), "E-TYPE", /numeric/);
+  expectErr(() => apdex({ duration: traces.c.Duration, status: "StatusCode" as never, targetMs: 100 }), "E-TYPE", /status/);
+  expectErr(() => apdex({ duration: traces.c.Duration, status: null as never, targetMs: 100 }), "E-TYPE", /status/);
+  expectErr(() => apdex({ duration: traces.c.Duration, targetMs: 100, errorCode: 500 as never }), "E-TYPE", /errorCode/);
+
+  // 5. sloSummary({ by: [] }) works cleanly on both ClickHouse Frame and LocalFrame
+  const wholeRows = db.run(traces.pipe(sloSummary({ by: [], objective: 0.9 })));
+  assert.equal(wholeRows.length, 1);
+  assert.equal(num(wholeRows[0]!.total), 8);
+  assert.equal(num(wholeRows[0]!.good), 5);
+
+  const localSpans = fromRows(
+    [
+      { ServiceName: "api", Duration: 50_000_000n, StatusCode: "STATUS_CODE_OK" },
+      { ServiceName: "api", Duration: 250_000_000n, StatusCode: "STATUS_CODE_ERROR" },
+    ],
+    { columns: { ServiceName: t.String, Duration: t.Int64, StatusCode: t.String } },
+  );
+  const localSlo = toLocal(localSpans).pipe(sloSummary({ by: [], objective: 0.9 })).collect();
+  assert.equal(localSlo.numRows, 1);
+  assert.equal(localSlo.col("total").get(0), 2n);
+  assert.equal(localSlo.col("good").get(0), 1n);
+  assert.equal(localSlo.col("sli").get(0), 0.5);
+});
+

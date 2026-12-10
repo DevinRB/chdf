@@ -1443,3 +1443,43 @@ test("§8.2, §8.3, §13, L11 [fixture]: Decision 0131 (#396) futures.panamaAdju
   // Safe-mode IR round-trip preserves plan hash.
   assert.equal(planHash(loadPlan(canonicalize(pan.toIR()), { mode: "safe" })), planHash(pan.toIR()));
 });
+
+test("§5.6 [fixture]: packs/futures validates Frame arguments on all FrameFn closures (#412) and rejects non-string prefix", () => {
+  const expectTypeErr = (fn: () => unknown, pattern?: RegExp): void => {
+    assert.throws(fn, (err: unknown) => {
+      assert.ok(err instanceof ChdfError, `expected ChdfError, got ${String(err)}`);
+      assert.equal(err.code, "E-TYPE", `expected E-TYPE, got ${err.code}: ${err.message}`);
+      if (pattern) assert.match(err.message, pattern);
+      return true;
+    });
+  };
+
+  const badFrames: unknown[] = [undefined, null, 123, "frame", {}, []];
+  const frameFns: readonly ((frame: unknown) => unknown)[] = [
+    continuousReturns({ close: "close", contract: "contract", orderBy: "date" }) as never,
+    panamaAdjust({ close: "close", contract: "contract", prevContractClose: "prev_close", orderBy: "date" }) as never,
+    cheapestToDeliver({
+      contract: "contract",
+      bondId: "bond_id",
+      cleanPrice: "clean",
+      futuresPrice: "fut",
+      conversionFactor: "cf",
+      daysToDelivery: "days",
+      repoRate: "repo",
+    }) as never,
+    seasonalZScore({ value: "inventory", seasonKey: "month", orderBy: "date" }) as never,
+    cotIndex({ long: "long", short: "short", openInterest: "oi", orderBy: "date" }) as never,
+  ];
+  for (const fn of frameFns) {
+    for (const bad of badFrames) {
+      expectTypeErr(() => fn(bad), /Frame/);
+    }
+  }
+
+  for (const badPrefix of [123, null, true, {}]) {
+    expectTypeErr(() => continuousReturns({ close: "close", contract: "contract", prefix: badPrefix as never }), /prefix/);
+    expectTypeErr(() => seasonalZScore({ value: "inventory", seasonKey: "month", prefix: badPrefix as never }), /prefix/);
+    expectTypeErr(() => cotIndex({ long: "long", short: "short", openInterest: "oi", prefix: badPrefix as never }), /prefix/);
+  }
+});
+

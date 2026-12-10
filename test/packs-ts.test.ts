@@ -188,3 +188,43 @@ test("§5.6, §14 [fixture]: chdf/packs/ts functions derive exact static schemas
   assert.equal(Number(rows[2]!["vwap"]), 107);
   assert.ok(Number.isFinite(Number(rows[2]!["price_zscore"])));
 });
+
+test("§5.6 [fixture]: ts helpers validate Frame arguments (#412), returns kind, non-string prefix, and window/rows mutual exclusivity", () => {
+  type TickSchema = {
+    readonly ts: ColType<TTime, false>;
+    readonly price: ColType<TFloat, false>;
+    readonly qty: ColType<TInt<32, false>, false>;
+  };
+  const badFrames: unknown[] = [undefined, null, 123, "ticks", {}, []];
+  const frameFns: readonly ((frame: unknown) => unknown)[] = [
+    ts.ohlcv<TickSchema, "ts", "price">({ on: "ts", every: "5m", price: "price" }) as never,
+    ts.rollingStats<TickSchema, "price">({ value: "price", rows: 2 }) as never,
+    ts.returns<TickSchema, "price">({ value: "price" }) as never,
+    ts.zscore<TickSchema, "price">({ value: "price", rows: 2 }) as never,
+    ts.vwap<TickSchema, "price", "qty">({ price: "price", size: "qty" }) as never,
+    ts.lagFeatures<TickSchema, "price", [1]>({ value: "price", lags: [1] }) as never,
+  ];
+  for (const fn of frameFns) {
+    for (const bad of badFrames) {
+      assert.equal(code(() => fn(bad)), "E-TYPE");
+    }
+  }
+
+  // ts.returns validates kind ("simple" | "diff")
+  assert.equal(code(() => ts.returns<TickSchema, "price">({ value: "price", kind: "log" as never })), "E-TYPE");
+  assert.equal(code(() => ts.returns<TickSchema, "price">({ value: "price", kind: 123 as never })), "E-TYPE");
+
+  // Non-string prefix rejected in rollingStats and lagFeatures
+  for (const badPrefix of [123, null, true, {}]) {
+    assert.equal(code(() => ts.rollingStats<TickSchema, "price">({ value: "price", rows: 2, prefix: badPrefix as never })), "E-TYPE");
+    assert.equal(code(() => ts.lagFeatures<TickSchema, "price", [1]>({ value: "price", lags: [1], prefix: badPrefix as never })), "E-TYPE");
+  }
+
+  // Passing both window and rows simultaneously rejected in rollingStats, zscore, and vwap
+  assert.equal(code(() => ts.rollingStats({ value: "price", window: "5m", rows: 2 } as never)), "E-TYPE");
+  assert.equal(code(() => ts.rollingStats({ value: "price" } as never)), "E-TYPE");
+  assert.equal(code(() => ts.zscore({ value: "price", window: "5m", rows: 2 } as never)), "E-TYPE");
+  assert.equal(code(() => ts.zscore({ value: "price" } as never)), "E-TYPE");
+  assert.equal(code(() => ts.vwap({ price: "price", size: "qty", window: "5m", rows: 2 } as never)), "E-TYPE");
+});
+

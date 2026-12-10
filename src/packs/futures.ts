@@ -45,7 +45,7 @@ import { fail } from "../errors.ts";
 import { ascSpec, descSpec, literal, ranking, when as whenImpl } from "../expr.ts";
 import { takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
-import { checkNumericExpr, requireCol } from "./_cols.ts";
+import { checkNumericExpr, requireCol, requireFrame, requirePrefix } from "./_cols.ts";
 import type {
   PackAssign,
   PackFloatExpr,
@@ -762,7 +762,7 @@ export const continuousReturns: <
     }
     const byList = byListOf(opts.by);
     const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
-    const prefix = opts.prefix ?? "";
+    const prefix = requirePrefix(opts.prefix, "futures.continuousReturns");
     const rollFlagCol = ident(`${prefix}roll_flag`);
     const returnCol = ident(`${prefix}return`);
     const indexCol = ident(`${prefix}index_level`);
@@ -776,6 +776,7 @@ export const continuousReturns: <
     const sWipeout = "__fut_cr_wipeout";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "futures.continuousReturns", undefined, { serverOnly: true });
       requireCol(frame, closeCol, { numeric: true, caller: "futures.continuousReturns", label: "close" });
       requireCol(frame, contractCol, { caller: "futures.continuousReturns", label: "contract" });
       if (prevContractCloseCol !== undefined) requireCol(frame, prevContractCloseCol, { numeric: true, caller: "futures.continuousReturns", label: "prevContractClose" });
@@ -981,6 +982,7 @@ export const panamaAdjust: <
     const sTotalMissing = "__fut_pa_total_missing";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "futures.panamaAdjust");
       requireCol(frame, closeCol, { numeric: true, caller: "futures.panamaAdjust", label: "close" });
       requireCol(frame, contractCol, { caller: "futures.panamaAdjust", label: "contract" });
       requireCol(frame, prevContractCloseCol, { numeric: true, caller: "futures.panamaAdjust", label: "prevContractClose" });
@@ -1512,6 +1514,7 @@ export const cheapestToDeliver: <
     const sRank = "__fut_ctd_rank";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "futures.cheapestToDeliver", undefined, { serverOnly: true });
       requireCol(frame, contractCol, { caller: "futures.cheapestToDeliver", label: "contract" });
       if (dateCol !== undefined) requireCol(frame, dateCol, { caller: "futures.cheapestToDeliver", label: "date" });
       requireCol(frame, bondIdCol, { caller: "futures.cheapestToDeliver", label: "bondId" });
@@ -1656,7 +1659,7 @@ export const seasonalZScore: <
     const byList = byListOf(opts.by).filter((c) => c !== seasonKeyCol);
     const partKeys = [...byList, seasonKeyCol];
     const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
-    const prefix = opts.prefix ?? "";
+    const prefix = requirePrefix(opts.prefix, "futures.seasonalZScore");
     const meanCol = ident(`${prefix}seasonal_mean`);
     const stdCol = ident(`${prefix}seasonal_std`);
     const zCol = ident(`${prefix}seasonal_z`);
@@ -1664,6 +1667,7 @@ export const seasonalZScore: <
     const sLag = "__fut_sz_lag1";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "futures.seasonalZScore");
       requireCol(frame, valueCol, { numeric: true, caller: "futures.seasonalZScore", label: "value" });
       requireCol(frame, seasonKeyCol, { caller: "futures.seasonalZScore", label: "seasonKey" });
       for (const c of byList) requireCol(frame, c, { caller: "futures.seasonalZScore", label: "by" });
@@ -1748,7 +1752,7 @@ export const cotIndex: <
     }
     const byList = byListOf(opts.by);
     const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
-    const prefix = opts.prefix ?? "";
+    const prefix = requirePrefix(opts.prefix, "futures.cotIndex");
     const netCol = ident(`${prefix}net_position`);
     const netPctCol = ident(`${prefix}net_pct_oi`);
     const idxCol = ident(`${prefix}cot_index`);
@@ -1756,6 +1760,7 @@ export const cotIndex: <
     const sMax = "__fut_cot_max";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "futures.cotIndex");
       requireCol(frame, longCol, { numeric: true, caller: "futures.cotIndex", label: "long" });
       requireCol(frame, shortCol, { numeric: true, caller: "futures.cotIndex", label: "short" });
       requireCol(frame, oiCol, { numeric: true, caller: "futures.cotIndex", label: "openInterest" });
