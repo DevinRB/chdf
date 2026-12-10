@@ -1,12 +1,12 @@
 // Build-time query sealing: compiles Frames into a verified SealManifest and server artifacts (spec §12.2).
 // Runs in build tooling and `chdf seal` CLI; never imported by the compiler-free `chdf/sealed` runtime.
 
-import { createHash } from "node:crypto";
 import type {
   AnyFrame,
   BoundParam,
   Catalog,
   CatalogSnapshot,
+  EndpointSpec,
   ParameterOptions,
   SealedDirectEntry,
   SealedGovernance,
@@ -22,8 +22,11 @@ import { civilDate, instantWire } from "./dtype.ts";
 import { fail, notYet } from "./errors.ts";
 import { isFrame } from "./frame.ts";
 import { verifyManifest } from "./sealed.ts";
+import { sha256Hex } from "./sha256.ts";
 import type { Compiled } from "./sql.ts";
 import { takes } from "./takes.ts";
+
+export type { EndpointSpec };
 
 export interface SealOptions {
   readonly target: SealTarget;
@@ -50,11 +53,16 @@ export interface SealOptions {
   readonly noAssumptions?: boolean;
   /** Fail sealing if any query produces `advise()` advisories (§13, decision 0131). */
   readonly failOnAdvisory?: boolean;
+  /** Output format for `handlers` / `endpoints` server artifacts (`"row_binary"` default; decision 0135). */
+  readonly format?: "row_binary" | "arrow" | "negotiated";
+  /** Omit `entry.governance` from `manifest.json` and return it on `SealOutput.governance` (sibling `governance.json`, decision 0135). */
+  readonly stripGovernance?: boolean;
 }
 
 export type SealableQuery = AnyFrame | ((cat: Catalog) => AnyFrame);
 
 const TARGETS: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct"];
+const FORMATS = new Set(["row_binary", "arrow", "negotiated"]);
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const GUARDED_OPTIONAL_RE = /\{_chdf_set_[A-Za-z0-9_]+:UInt8\}\s*=\s*1|\(\(\{_chdf_set_[A-Za-z0-9_]+:UInt8\}\s*=\s*0\s+AND\s+\{_chdf_set_/;
 
@@ -172,7 +180,7 @@ function sealedQueryHash(
     parameters: parameters.map((p) => ({ name: p.name, type: p.type, required: p.required, ...(p.many ? { many: true } : {}) })),
     settings,
   });
-  return createHash("sha256").update(payload, "utf8").digest("hex");
+  return sha256Hex(payload);
 }
 
 function escapeCdata(sql: string): string {
@@ -342,6 +350,7 @@ function compileOne(
 
 function renderServerArtifact(records: readonly CompiledSealRecord[], options: SealOptions): string {
   const target = options.target;
+  const artifactFormat = options.format === "arrow" ? "ArrowStream" : "RowBinaryWithNamesAndTypes";
   if (target === "handlers") {
     const rules = records.map((r) => [
       "    <rule>",
@@ -349,7 +358,7 @@ function renderServerArtifact(records: readonly CompiledSealRecord[], options: S
       "      <methods>POST</methods>",
       "      <handler>",
       "        <type>predefined_query_handler</type>",
-      `        <query><![CDATA[${escapeCdata(r.sql)} FORMAT RowBinaryWithNamesAndTypes]]></query>`,
+      `        <query><![CDATA[${escapeCdata(r.sql)} FORMAT ${artifactFormat}]]></query>`,
       "      </handler>",
       "    </rule>",
     ].join("\n")).join("\n");
@@ -396,10 +405,11 @@ function renderServerArtifact(records: readonly CompiledSealRecord[], options: S
         hash: r.hash,
         alias: r.alias,
         route: `/q/${r.hash}`,
-        format: "RowBinaryWithNamesAndTypes",
+        format: artifactFormat,
         sql: r.sql,
         parameters: r.parameters,
         settings: r.settings,
+        ...(r.cacheTtlSeconds !== undefined ? { cacheTtlSeconds: r.cacheTtlSeconds } : {}),
       })),
       null,
       2,
@@ -424,10 +434,16 @@ function renderServerArtifact(records: readonly CompiledSealRecord[], options: S
 /** Seal exported frames into a verified `SealManifest`, target server artifact, and security warnings (§12.2). */
 export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions) => SealOutput = takes(
   "seal",
-  "2 target snapshot catalog parameterOptions viewDatabase viewDefiner readerRole allowRaw now publicOrigin acknowledgeCountDisclosure requireCausal noAssumptions failOnAdvisory",
+  "2 target snapshot catalog parameterOptions viewDatabase viewDefiner readerRole allowRaw now publicOrigin acknowledgeCountDisclosure requireCausal noAssumptions failOnAdvisory format stripGovernance",
   (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions): SealOutput => {
     if (!options || !TARGETS.includes(options.target)) {
       fail("E-TYPE", `seal() requires target: ${TARGETS.join(" | ")}.`);
+    }
+    if (options.format !== undefined && !FORMATS.has(options.format)) {
+      fail("E-TYPE", `seal() format must be "row_binary", "arrow", or "negotiated", got ${JSON.stringify(options.format)}.`);
+    }
+    if (options.stripGovernance !== undefined && typeof options.stripGovernance !== "boolean") {
+      fail("E-TYPE", "seal() stripGovernance must be a boolean.");
     }
     if (!queries || typeof queries !== "object" || Array.isArray(queries)) {
       fail("E-TYPE", "seal() takes a record of named frames or factory functions.");
@@ -497,6 +513,7 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
       register(rec, true);
     }
 
+    const stripGov = options.stripGovernance === true;
     const viewDb = options.viewDatabase ?? "chdf_views";
     const manifestEntries = orderedRecords.map((r) => {
       const base = {
@@ -508,7 +525,7 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
         columns: r.columns,
         ...(r.cacheTtlSeconds !== undefined ? { cacheTtlSeconds: r.cacheTtlSeconds } : {}),
         ...(r.searchParam !== undefined ? { searchParam: r.searchParam } : {}),
-        governance: r.governance,
+        ...(!stripGov ? { governance: r.governance } : {}),
       };
       if (options.target === "endpoints" || options.target === "handlers") {
         return { ...base, route: `/q/${r.hash}` } as SealedRouteEntry;
@@ -526,7 +543,18 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
     });
 
     const serverArtifact = renderServerArtifact(orderedRecords, options);
-    return Object.freeze({ manifest, serverArtifact, warnings: Object.freeze(warnings) });
+    let governance: Readonly<Record<string, SealedGovernance>> | undefined;
+    if (stripGov) {
+      const map: Record<string, SealedGovernance> = Object.create(null) as Record<string, SealedGovernance>;
+      for (const r of orderedRecords) map[r.alias] = r.governance;
+      governance = Object.freeze(map);
+    }
+    return Object.freeze({
+      manifest,
+      serverArtifact,
+      warnings: Object.freeze(warnings),
+      ...(governance !== undefined ? { governance } : {}),
+    });
   },
 );
 

@@ -45,6 +45,7 @@ const BOOLEAN_FLAGS = new Set([
   "allow-raw",
   "public-origin",
   "acknowledge-count-disclosure",
+  "strip-governance",
 ]);
 
 function parseFlags(args: readonly string[]): {
@@ -342,7 +343,7 @@ const USAGE = [
   "",
   "Commands:",
   "  pull     (--url <url> | --local [--path <dir>] | --file <path> [--format <fmt>]) [--db <d1,d2>] [--table <name>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts>] [--no-stats] [--no-docs]",
-  "  seal     <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--prune <deployed.json>] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
+  "  seal     <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--format <row_binary|arrow|negotiated>] [--strip-governance] [--prune <deployed.json>] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
   "  check    <module> [--snapshot <catalog.json>] [--now <iso>] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
   "  doctor   (--url <url> | --local [--path <dir>])",
   "  info     [--snapshot <catalog.json> | --url <url> | --local | --file <path>] [--db <d1,d2>] [--table <db.table>] [--json]",
@@ -695,6 +696,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const snapPath = strFlag(flags, "snapshot");
       const snapshot = snapPath ? (JSON.parse(readFileSync(resolve(snapPath), "utf8")) as CatalogSnapshot) : undefined;
       const { queries, parameterOptions } = await loadQueryModule(entryPath);
+      const formatFlag = strFlag(flags, "format") as "row_binary" | "arrow" | "negotiated" | undefined;
+      const stripGovernance = flags["strip-governance"] === true;
       const output = seal(queries, {
         target,
         ...(snapshot ? { snapshot } : {}),
@@ -709,6 +712,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         ...(flags["require-causal"] === true ? { requireCausal: true } : {}),
         ...(flags["no-assumptions"] === true ? { noAssumptions: true } : {}),
         ...(flags["fail-on-advisory"] === true ? { failOnAdvisory: true } : {}),
+        ...(formatFlag ? { format: formatFlag } : {}),
+        ...(stripGovernance ? { stripGovernance: true } : {}),
       });
       const outDir = resolve(strFlag(flags, "out") ?? "sealed");
       mkdirSync(outDir, { recursive: true });
@@ -717,8 +722,14 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const artifactPath = resolve(outDir, artifactFile);
       writeFileSync(manifestPath, `${JSON.stringify(output.manifest, null, 2)}\n`, "utf8");
       writeFileSync(artifactPath, output.serverArtifact, "utf8");
+      const written = [manifestPath, artifactPath];
+      if (output.governance) {
+        const governancePath = resolve(outDir, "governance.json");
+        writeFileSync(governancePath, `${JSON.stringify(output.governance, null, 2)}\n`, "utf8");
+        written.push(governancePath);
+      }
       for (const w of output.warnings) io.stderr(`WARNING: ${w}`);
-      io.stdout(`Sealed ${output.manifest.queries.length} query(ies) [${target}] -> ${manifestPath}, ${artifactPath}`);
+      io.stdout(`Sealed ${output.manifest.queries.length} query(ies) [${target}] -> ${written.join(", ")}`);
       const prunePath = strFlag(flags, "prune");
       if (prunePath) {
         const deployed = JSON.parse(readFileSync(resolve(prunePath), "utf8")) as readonly string[];

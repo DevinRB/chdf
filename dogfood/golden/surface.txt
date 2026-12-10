@@ -26,6 +26,7 @@ built     verifyManifest (chdf/sealed)
 built     bindSealedParams (chdf/sealed)
 built     createEndpointTransport (chdf/sealed)
 built     createSealedClient (chdf/sealed)
+built     createSealedHandler (chdf/sealed)
 built     seal (chdf/seal)
 built     pruneHashes (chdf/seal)
 built     toLocal

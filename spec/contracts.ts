@@ -3662,6 +3662,24 @@ export type ParameterOptions = {
   readonly [query: string]: { readonly [parameter: string]: SealableQuery };
 };
 
+/** Server-side route specification emitted in `endpoints.json` by `chdf seal --target endpoints` (§12.2, decision 0135). */
+export interface EndpointSpec {
+  readonly hash: string;
+  readonly alias: string;
+  readonly route: string;
+  readonly format: "RowBinaryWithNamesAndTypes" | "ArrowStream";
+  readonly sql: string;
+  readonly parameters: readonly {
+    readonly name: ParamName;
+    readonly type: TypeText;
+    readonly required: boolean;
+    readonly many?: true;
+    readonly options?: string;
+  }[];
+  readonly settings: readonly (readonly [name: string, value: string])[];
+  readonly cacheTtlSeconds?: number;
+}
+
 /** What `chdf seal` writes. The runtime never applies `serverArtifact`; an administrator does. */
 export interface SealOutput {
   readonly manifest: SealManifest;
@@ -3669,6 +3687,8 @@ export interface SealOutput {
   readonly serverArtifact: string;
   /** For example: `direct` on a public origin, or a missing server prerequisite. */
   readonly warnings: readonly string[];
+  /** Per-alias governance audit map emitted when `stripGovernance: true` (sibling `governance.json`, decision 0135). */
+  readonly governance?: Readonly<Record<string, SealedGovernance>>;
 }
 
 export type SealedEntry = SealedRouteEntry | SealedViewEntry | SealedDirectEntry;
@@ -3679,6 +3699,24 @@ export interface EndpointTransportOptions {
   readonly auth?: Auth;
   readonly fetch?: typeof globalThis.fetch;
   readonly idleTimeoutMs?: number;
+  /** Per-attempt timeout before HTTP response headers arrive (§9.4, decision 0134). */
+  readonly headerTimeout?: FixedDurationInput;
+  /** Total wall-clock timeout across retries and body transfer (§9.4, decision 0134). */
+  readonly timeout?: FixedDurationInput;
+  /** Automatic bounded retry on transient network / 429 / 502 / 503 / 504 errors. Default `true`; pass `false` to disable. */
+  readonly retry?: boolean | RetryOptions;
+  /** Extra HTTP headers merged underneath auth/content-type headers (decision 0134). */
+  readonly headers?: Readonly<Record<string, string>>;
+  /**
+   * Send `wait_end_of_query=1` on `views` and `direct` targets. Default `false` so ClickHouse Cloud
+   * and `readonly=1` profiles never fail with `Code: 164 (READONLY)` (decision 0135).
+   */
+  readonly waitEndOfQuery?: boolean;
+  /**
+   * Negotiate `ArrowStream` when `@chdf/chdf/arrow` is registered (`getArrowCodec()`).
+   * Default `true` (falls back to `RowBinaryWithNamesAndTypes` when Arrow is not imported).
+   */
+  readonly arrow?: boolean;
 }
 
 export interface SealedClientOptions {
@@ -3687,6 +3725,33 @@ export interface SealedClientOptions {
   readonly auth?: Auth;
   readonly fetch?: typeof globalThis.fetch;
   readonly idleTimeoutMs?: number;
+  readonly headerTimeout?: FixedDurationInput;
+  readonly timeout?: FixedDurationInput;
+  readonly retry?: boolean | RetryOptions;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly waitEndOfQuery?: boolean;
+  readonly arrow?: boolean;
+  /** Bounded in-memory cache for entries carrying `cacheTtlSeconds > 0`. Default `true`; pass `false` to disable (decision 0135). */
+  readonly cache?: boolean | { readonly maxEntries?: number; readonly maxBytes?: number };
+}
+
+/** Options for the zero-dependency Web-Fetch server gateway `createSealedHandler()` (`chdf/sealed`, decision 0135). */
+export interface SealedHandlerOptions {
+  readonly url: string;
+  readonly auth?: Auth;
+  readonly basePath?: string;
+  readonly fetch?: typeof globalThis.fetch;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly waitEndOfQuery?: boolean;
+  readonly arrow?: boolean;
+  readonly authorize?: (
+    request: Request,
+    endpoint: EndpointSpec,
+  ) =>
+    | Promise<Readonly<Record<string, BindValue>> | Response | void>
+    | Readonly<Record<string, BindValue>>
+    | Response
+    | void;
 }
 
 /** Compiler-free runtime client over a verified `SealManifest` (`chdf/sealed`, decision 0083). */
@@ -3716,6 +3781,10 @@ export interface SealOptions {
   readonly noAssumptions?: boolean;
   /** Fail sealing if any query produces `advise()` advisories (§13, decision 0131). */
   readonly failOnAdvisory?: boolean;
+  /** Output format for `handlers` / `endpoints` server artifacts (`"row_binary"` default; decision 0135). */
+  readonly format?: "row_binary" | "arrow" | "negotiated";
+  /** Omit `entry.governance` from `manifest.json` and emit it in `SealOutput.governance` / sibling `governance.json` (decision 0135). */
+  readonly stripGovernance?: boolean;
 }
 
 export type SealableQuery = AnyFrame | ((cat: Catalog<any>) => AnyFrame);
@@ -3731,6 +3800,12 @@ export declare function createEndpointTransport(options: EndpointTransportOption
 
 /** `chdf/sealed` (§12.2, decision 0083): compiler-free client over a `SealManifest`. */
 export declare function createSealedClient(manifest: SealManifest, options: SealedClientOptions): SealedClient;
+
+/** `chdf/sealed` (§12.2, L8, L11, decision 0135): zero-dependency Web-Fetch server gateway for `endpoints.json`. */
+export declare function createSealedHandler(
+  endpoints: readonly EndpointSpec[] | string,
+  options: SealedHandlerOptions,
+): (request: Request) => Promise<Response>;
 
 /** `chdf/seal` (§12.2, decision 0083): compile frames at build time into a `SealManifest` and target server artifact. */
 export declare function seal(queries: Readonly<Record<string, SealableQuery>>, options: SealOptions): SealOutput;

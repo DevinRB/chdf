@@ -1,6 +1,7 @@
-// Compiler-free runtime for sealed ClickHouse queries (spec §3.2, §12.2; L8, L10, L11).
-// Imports zero bytes of the compiler (sql.ts, expr.ts, bind.ts, frame.ts, load.ts, catalog.ts).
-// Validates manifests and parameters (including closed Enum domains) client-side before sending.
+// Compiler-free runtime for sealed ClickHouse queries (spec §3.2, §12.2; L8, L10, L11; decisions 0083, 0135).
+// Imports zero bytes of the compiler (sql.ts, expr.ts, bind.ts, frame.ts, load.ts, catalog.ts),
+// zero Arrow/Flechette bytes, and zero `node:*` built-ins.
+// Validates manifests, endpoint specs, and parameters (including closed Enum domains) before sending.
 
 import type {
   Auth,
@@ -9,13 +10,17 @@ import type {
   Capabilities,
   ChDtype,
   Codec,
+  EndpointSpec,
   ExecOptions,
+  FixedDurationInput,
   ParamInfo,
   ResultColumn,
   ResultMeta,
+  RetryOptions,
   SealedCall,
   SealedDirectEntry,
   SealedGovernance,
+  SealedHandlerOptions,
   SealedRouteEntry,
   SealedViewEntry,
   SealManifest,
@@ -29,10 +34,37 @@ import { paramName, typeText } from "./classify.ts";
 import { getArrowCodec } from "./codec.ts";
 import { civilDate, daysFromCivil, parseDtype } from "./dtype.ts";
 import { ChdfError, fail } from "./errors.ts";
+import {
+  classifyFetchError,
+  concatBytes,
+  decodeUtf8,
+  findExceptionBlock,
+  isAbortErr,
+  parseOptionalTimeoutMs,
+  parseRetryAfterMs,
+  parseSummaryHeader,
+  readChunkWithIdleTimeout,
+  RETRYABLE_HTTP_STATUS,
+  sleepAbortable,
+  throwServerError,
+  toAbortError,
+  validateRetryOptions,
+} from "./http-wire.ts";
+import { BYTE_SIZE, IS_DETACHED, WITH_META, type TableImpl } from "./result.ts";
 import { decodeRowBinary } from "./rowbinary.ts";
-import { takes } from "./takes.ts";
-import { authHeaders, encodeHttpRequest, paramText, validateBaseUrl, wireParams } from "./wire.ts";
+import { sha256Hex } from "./sha256.ts";
+import { given, takes } from "./takes.ts";
+import {
+  authHeaders,
+  encodeHttpRequest,
+  MULTIPART_THRESHOLD,
+  paramText,
+  validateBaseUrl,
+  validateHeaders,
+  wireParams,
+} from "./wire.ts";
 
+export type { EndpointSpec, SealedHandlerOptions };
 export type SealedEntry = SealedRouteEntry | SealedViewEntry | SealedDirectEntry;
 
 export interface EndpointTransportOptions {
@@ -41,6 +73,12 @@ export interface EndpointTransportOptions {
   readonly auth?: Auth;
   readonly fetch?: typeof globalThis.fetch;
   readonly idleTimeoutMs?: number;
+  readonly headerTimeout?: FixedDurationInput;
+  readonly timeout?: FixedDurationInput;
+  readonly retry?: boolean | RetryOptions;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly waitEndOfQuery?: boolean;
+  readonly arrow?: boolean;
 }
 
 export interface SealedClientOptions {
@@ -49,6 +87,13 @@ export interface SealedClientOptions {
   readonly auth?: Auth;
   readonly fetch?: typeof globalThis.fetch;
   readonly idleTimeoutMs?: number;
+  readonly headerTimeout?: FixedDurationInput;
+  readonly timeout?: FixedDurationInput;
+  readonly retry?: boolean | RetryOptions;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly waitEndOfQuery?: boolean;
+  readonly arrow?: boolean;
+  readonly cache?: boolean | { readonly maxEntries?: number; readonly maxBytes?: number };
 }
 
 export interface SealedClient {
@@ -68,9 +113,16 @@ const HASH_RE = /^[0-9a-f]{64}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISO_DATE_RE = /^(-?\d{4,6})-(\d{2})-(\d{2})$/;
 const ISO_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+const WIRE_UTC_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?$/;
 const DECIMAL_RE = /^([+-]?)(\d+)(?:\.(\d+))?$/;
+const QUERY_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const ARROW_MIME = "application/vnd.apache.arrow.stream";
+const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
+const DEFAULT_CACHE_MAX_ENTRIES = 64;
+const DEFAULT_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const BASE_KEYS = new Set(["hash", "planHash", "alias", "compilerVersion", "parameters", "columns", "cacheTtlSeconds", "searchParam", "governance"]);
+const ENDPOINT_KEYS = new Set(["hash", "alias", "route", "format", "sql", "parameters", "settings", "cacheTtlSeconds"]);
 const PARAM_KEYS = new Set(["name", "type", "required", "many", "options"]);
 const COL_KEYS = new Set(["name", "type"]);
 const GOV_KEYS = new Set(["ledger", "causal", "advisories", "roles"]);
@@ -185,58 +237,69 @@ function verifyGovernance(raw: unknown, alias: string): SealedGovernance {
 
 const quoteIdent = (name: string): string => `\`${name.replace(/`/g, "``")}\``;
 
-// Pure-TS synchronous SHA-256 (FIPS 180-4, zero `node:*` imports so `chdf/sealed` stays browser-safe).
-const SHA256_K = new Uint32Array([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]);
-
-let shaEncoder: TextEncoder | undefined;
-
-function sha256Hex(input: string): string {
-  const bytes = (shaEncoder ??= new TextEncoder()).encode(input);
-  const bitLenHi = Math.floor((bytes.length * 8) / 0x100000000);
-  const bitLenLo = (bytes.length * 8) >>> 0;
-  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
-  const padded = new Uint8Array(paddedLen);
-  padded.set(bytes);
-  padded[bytes.length] = 0x80;
-  const view = new DataView(padded.buffer);
-  view.setUint32(paddedLen - 8, bitLenHi, false);
-  view.setUint32(paddedLen - 4, bitLenLo, false);
-
-  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
-  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
-  const w = new Uint32Array(64);
-  const rotr = (x: number, n: number): number => (x >>> n) | (x << (32 - n));
-
-  for (let off = 0; off < paddedLen; off += 64) {
-    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
-    for (let i = 16; i < 64; i++) {
-      const s0 = rotr(w[i - 15]!, 7) ^ rotr(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3);
-      const s1 = rotr(w[i - 2]!, 17) ^ rotr(w[i - 2]!, 19) ^ (w[i - 2]! >>> 10);
-      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+function verifyParamList(
+  rawParams: unknown,
+  alias: string,
+  optionRefs?: string[],
+): { readonly parameters: readonly SealedEntry["parameters"][number][]; readonly names: Set<string> } {
+  if (!Array.isArray(rawParams)) fail("E-IR", `entry.parameters for ${alias} must be an array.`);
+  const pNames = new Set<string>();
+  const parameters = rawParams.map((p) => {
+    if (!isPlain(p)) fail("E-IR", `Parameter entry in ${alias} must be a plain object.`);
+    checkKeys(p, PARAM_KEYS, `parameter of ${alias}`);
+    const name = paramName(p["name"]);
+    if (pNames.has(name)) fail("E-IR", `Duplicate parameter ${JSON.stringify(name)} in ${alias}.`);
+    pNames.add(name);
+    const type = typeText(p["type"]);
+    const parsed = parseDtype(type);
+    if (parsed.kind === "opaque") fail("E-IR", `Parameter ${JSON.stringify(name)} has unsupported opaque type ${JSON.stringify(type)}.`);
+    if (typeof p["required"] !== "boolean") fail("E-IR", `Parameter ${JSON.stringify(name)} required flag must be boolean.`);
+    if (p["many"] !== undefined && p["many"] !== true) fail("E-IR", `Parameter ${JSON.stringify(name)} many flag must be true or omitted.`);
+    let options: string | undefined;
+    if (p["options"] !== undefined) {
+      options = nonEmptyStr(p["options"], `parameter.options for ${alias}.${name}`);
+      if (!HASH_RE.test(options)) fail("E-IR", `parameter.options must be a 64-char SHA-256 hash.`);
+      optionRefs?.push(options);
     }
-    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
-    for (let i = 0; i < 64; i++) {
-      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      const ch = (e & f) ^ (~e & g);
-      const temp1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
-      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const temp2 = (S0 + maj) >>> 0;
-      h = g; g = f; f = e; e = (d + temp1) >>> 0; d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    return Object.freeze({
+      name,
+      type,
+      required: p["required"],
+      ...(p["many"] ? { many: true as const } : {}),
+      ...(options ? { options } : {}),
+    });
+  });
+  return { parameters: Object.freeze(parameters), names: pNames };
+}
+
+function verifySettingsList(rawSettings: unknown, alias: string): readonly (readonly [string, string])[] {
+  if (!Array.isArray(rawSettings)) fail("E-IR", `entry.settings in ${alias} must be an array.`);
+  const settings = rawSettings.map((pair) => {
+    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || typeof pair[1] !== "string") {
+      fail("E-IR", `Invalid setting tuple in ${alias}.`);
     }
-    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
-    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+    return Object.freeze([pair[0], pair[1]] as const);
+  });
+  return Object.freeze(settings);
+}
+
+function verifySqlPayloadHash(
+  hash: string,
+  sql: string,
+  parameters: readonly SealedEntry["parameters"][number][],
+  settings: readonly (readonly [string, string])[],
+  label: string,
+): void {
+  const expectedHash = sha256Hex(
+    JSON.stringify({
+      sql,
+      parameters: parameters.map((p) => ({ name: p.name, type: p.type, required: p.required, ...(p.many ? { many: true } : {}) })),
+      settings,
+    }),
+  );
+  if (hash !== expectedHash) {
+    fail("E-IR", `${label} SHA-256 hash mismatch (L8).`);
   }
-  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
 }
 
 /** Validate an untrusted `SealManifest` strictly against §12.2 and L11, returning a deeply frozen copy. */
@@ -283,33 +346,7 @@ export const verifyManifest: (manifest: unknown) => SealManifest = takes("verify
       cacheTtlSeconds = ttl;
     }
 
-    if (!Array.isArray(item["parameters"])) fail("E-IR", `entry.parameters for ${alias} must be an array.`);
-    const pNames = new Set<string>();
-    const parameters = item["parameters"].map((p) => {
-      if (!isPlain(p)) fail("E-IR", `Parameter entry in ${alias} must be a plain object.`);
-      checkKeys(p, PARAM_KEYS, `parameter of ${alias}`);
-      const name = paramName(p["name"]);
-      if (pNames.has(name)) fail("E-IR", `Duplicate parameter ${JSON.stringify(name)} in ${alias}.`);
-      pNames.add(name);
-      const type = typeText(p["type"]);
-      const parsed = parseDtype(type);
-      if (parsed.kind === "opaque") fail("E-IR", `Parameter ${JSON.stringify(name)} has unsupported opaque type ${JSON.stringify(type)}.`);
-      if (typeof p["required"] !== "boolean") fail("E-IR", `Parameter ${JSON.stringify(name)} required flag must be boolean.`);
-      if (p["many"] !== undefined && p["many"] !== true) fail("E-IR", `Parameter ${JSON.stringify(name)} many flag must be true or omitted.`);
-      let options: string | undefined;
-      if (p["options"] !== undefined) {
-        options = nonEmptyStr(p["options"], `parameter.options for ${alias}.${name}`);
-        if (!HASH_RE.test(options)) fail("E-IR", `parameter.options must be a 64-char SHA-256 hash.`);
-        optionRefs.push(options);
-      }
-      return Object.freeze({
-        name,
-        type,
-        required: p["required"],
-        ...(p["many"] ? { many: true as const } : {}),
-        ...(options ? { options } : {}),
-      });
-    });
+    const { parameters, names: pNames } = verifyParamList(item["parameters"], alias, optionRefs);
 
     if (!Array.isArray(item["columns"])) fail("E-IR", `entry.columns for ${alias} must be an array.`);
     const columns = item["columns"].map((c) => {
@@ -330,7 +367,7 @@ export const verifyManifest: (manifest: unknown) => SealManifest = takes("verify
       planHash,
       alias,
       compilerVersion,
-      parameters: Object.freeze(parameters),
+      parameters,
       columns: Object.freeze(columns),
       ...(cacheTtlSeconds !== undefined ? { cacheTtlSeconds } : {}),
       ...(searchParam !== undefined ? { searchParam } : {}),
@@ -354,24 +391,9 @@ export const verifyManifest: (manifest: unknown) => SealManifest = takes("verify
     } else {
       const sql = item["sql"];
       if (typeof sql !== "string" || !sql.trim() || /\0/.test(sql)) fail("E-IR", `entry.sql in ${alias} must be a non-empty SQL string.`);
-      if (!Array.isArray(item["settings"])) fail("E-IR", `entry.settings in ${alias} must be an array.`);
-      const settings = item["settings"].map((pair) => {
-        if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || typeof pair[1] !== "string") {
-          fail("E-IR", `Invalid setting tuple in ${alias}.`);
-        }
-        return Object.freeze([pair[0], pair[1]] as const);
-      });
-      const expectedHash = sha256Hex(
-        JSON.stringify({
-          sql,
-          parameters: parameters.map((p) => ({ name: p.name, type: p.type, required: p.required, ...(p.many ? { many: true } : {}) })),
-          settings,
-        }),
-      );
-      if (hash !== expectedHash) {
-        fail("E-IR", `Direct manifest entry ${JSON.stringify(alias)} SHA-256 hash mismatch (L8).`);
-      }
-      entries.push(Object.freeze({ ...base, sql, settings: Object.freeze(settings) }));
+      const settings = verifySettingsList(item["settings"], alias);
+      verifySqlPayloadHash(hash, sql, parameters, settings, `Direct manifest entry ${JSON.stringify(alias)}`);
+      entries.push(Object.freeze({ ...base, sql, settings }));
     }
   }
 
@@ -526,54 +548,57 @@ function canonicalScalar(value: unknown, dtype: ChDtype, typeStr: string, what: 
   }
 }
 
+interface ParamBindTarget {
+  readonly hash: string;
+  readonly alias: string;
+  readonly parameters: readonly SealedEntry["parameters"][number][];
+}
+
+function bindParamsForTarget(entry: ParamBindTarget, values?: Readonly<Record<string, BindValue>>): SealedCall {
+  if (values !== undefined && !isPlain(values)) fail("E-TYPE", "Sealed query parameters must be a plain object.");
+  const known = new Set<string>(entry.parameters.map((p) => p.name));
+  if (values) {
+    for (const k of Object.keys(values)) {
+      if (FORBIDDEN_KEYS.has(k) || !known.has(k)) {
+        fail("E-PARAM", `Sealed query ${JSON.stringify(entry.alias)} has no parameter ${JSON.stringify(k)}.`);
+      }
+    }
+  }
+
+  const bound: BoundParam[] = [];
+  for (const p of entry.parameters) {
+    const rawVal = values && Object.prototype.hasOwnProperty.call(values, p.name) ? values[p.name] : undefined;
+    if (rawVal === undefined) {
+      if (p.required) fail("E-UNBOUND", `Required parameter ${JSON.stringify(p.name)} is not bound for ${JSON.stringify(entry.alias)} (S26).`);
+      continue;
+    }
+    const dtype = parseDtype(p.type);
+    const what = `Parameter ${JSON.stringify(p.name)}`;
+    if (p.many || dtype.kind === "array") {
+      if (!Array.isArray(rawVal)) fail("E-TYPE", `${what} (${p.type}) expects an array.`);
+      const itemDtype = dtype.kind === "array" ? dtype.item : dtype;
+      const itemText = /^Array\((.*)\)$/.exec(p.type)?.[1] ?? p.type;
+      const items = Object.freeze(rawVal.map((el) => canonicalScalar(el, itemDtype, itemText, what)));
+      bound.push(Object.freeze({ name: p.name, type: p.type, value: items }));
+    } else {
+      const scalar = canonicalScalar(rawVal, dtype, p.type, what);
+      bound.push(Object.freeze({ name: p.name, type: p.type, value: scalar }));
+    }
+  }
+  return Object.freeze({ hash: entry.hash, params: Object.freeze(bound) });
+}
+
 /** Validate and canonically bind caller parameter values against a sealed manifest entry (§12.2, S23, S25, S26). */
-export const bindSealedParams: (entry: SealedEntry, values?: Readonly<Record<string, BindValue>>) => SealedCall = takes(
+export const bindSealedParams: (entry: SealedEntry, values?: Readonly<Record<string, BindValue>>) => SealedCall = /* @__PURE__ */ takes(
   "bindSealedParams",
   2,
-  (entry: SealedEntry, values?: Readonly<Record<string, BindValue>>): SealedCall => {
-    if (values !== undefined && !isPlain(values)) fail("E-TYPE", "Sealed query parameters must be a plain object.");
-    const known = new Set<string>(entry.parameters.map((p) => p.name));
-    if (values) {
-      for (const k of Object.keys(values)) {
-        if (FORBIDDEN_KEYS.has(k) || !known.has(k)) {
-          fail("E-PARAM", `Sealed query ${JSON.stringify(entry.alias)} has no parameter ${JSON.stringify(k)}.`);
-        }
-      }
-    }
-
-    const bound: BoundParam[] = [];
-    for (const p of entry.parameters) {
-      const rawVal = values && Object.prototype.hasOwnProperty.call(values, p.name) ? values[p.name] : undefined;
-      if (rawVal === undefined) {
-        if (p.required) fail("E-UNBOUND", `Required parameter ${JSON.stringify(p.name)} is not bound for ${JSON.stringify(entry.alias)} (S26).`);
-        continue;
-      }
-      const dtype = parseDtype(p.type);
-      const what = `Parameter ${JSON.stringify(p.name)}`;
-      if (p.many || dtype.kind === "array") {
-        if (!Array.isArray(rawVal)) fail("E-TYPE", `${what} (${p.type}) expects an array.`);
-        const itemDtype = dtype.kind === "array" ? dtype.item : dtype;
-        const itemText = /^Array\((.*)\)$/.exec(p.type)?.[1] ?? p.type;
-        const items = Object.freeze(rawVal.map((el) => canonicalScalar(el, itemDtype, itemText, what)));
-        bound.push(Object.freeze({ name: p.name, type: p.type, value: items }));
-      } else {
-        const scalar = canonicalScalar(rawVal, dtype, p.type, what);
-        bound.push(Object.freeze({ name: p.name, type: p.type, value: scalar }));
-      }
-    }
-    return Object.freeze({ hash: entry.hash, params: Object.freeze(bound) });
-  },
+  (entry: SealedEntry, values?: Readonly<Record<string, BindValue>>): SealedCall => bindParamsForTarget(entry, values),
 );
 
 let seq = 1;
 const nextQueryId = (): string => `chdf-s-${Date.now().toString(36)}-${(seq++).toString(36)}`;
 
-function parseServerError(text: string): { readonly code: number; readonly message: string } {
-  const m = /Code:\s*(\d+)\.\s*([\s\S]*)/.exec(text);
-  return { code: m ? Number(m[1]) : 0, message: (m ? m[2]! : text).trim() || "ClickHouse server error" };
-}
-
-function buildWireParamsForEntry(entry: SealedEntry, call: SealedCall): Record<string, unknown> {
+function buildWireParamsForTarget(entry: ParamBindTarget, call: SealedCall): Record<string, unknown> {
   const present = new Set<string>(call.params.map((p) => p.name));
   const extraFlags: BoundParam[] = [];
   const omitted: ParamInfo[] = [];
@@ -586,15 +611,91 @@ function buildWireParamsForEntry(entry: SealedEntry, call: SealedCall): Record<s
   return wireParams({ params: [...call.params, ...extraFlags], unbound: omitted });
 }
 
+interface SealedResponseMeta {
+  readonly expectedRows: number | null;
+  readonly summary?: { readonly elapsedMs?: number; readonly rowsRead?: bigint; readonly bytesRead?: bigint };
+}
+
+const sealedResponseMeta = new WeakMap<TransportResponse, SealedResponseMeta>();
+
+async function readSealedBody(
+  res: Response,
+  idleTimeoutMs: number,
+  queryId: string,
+  tag: string | null,
+  attemptController: AbortController,
+  outerSignal?: AbortSignal,
+  totalSignal?: AbortSignal,
+): Promise<Uint8Array> {
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let doneRead = false;
+    try {
+      for (;;) {
+        const { done, value } = await readChunkWithIdleTimeout(reader, idleTimeoutMs, attemptController);
+        if (done) {
+          doneRead = true;
+          break;
+        }
+        if (value && value.length) chunks.push(value);
+      }
+      return concatBytes(chunks);
+    } catch (err) {
+      const partial = concatBytes(chunks);
+      if (err instanceof ChdfError) throw err;
+      if (outerSignal?.aborted) throw toAbortError(outerSignal.reason, "Query was cancelled by AbortSignal.");
+      if (totalSignal?.aborted && totalSignal.reason instanceof ChdfError) throw totalSignal.reason;
+      const block = findExceptionBlock(partial, tag);
+      if (block) throwServerError(block.message, queryId);
+      const text = decodeUtf8(partial);
+      if (/Code:\s*\d+\.\s*DB::Exception:/.test(text)) throwServerError(text, queryId);
+      if (isAbortErr(err)) throw toAbortError(err, "Stream read was aborted.");
+      fail("E-STREAM-TRUNCATED", `Response body read failed: ${err instanceof Error ? err.message : String(err)}`, {
+        retryable: true,
+        cause: err,
+      });
+    } finally {
+      if (!doneRead) {
+        try { await reader.cancel(); } catch { /* ignore */ }
+      }
+      try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+  }
+  try {
+    return new Uint8Array(await res.arrayBuffer());
+  } catch (err) {
+    throw classifyFetchError(err, outerSignal, attemptController.signal, totalSignal);
+  }
+}
+
+function responseCodecOf(res: Response, fallback: Codec): Codec {
+  const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+  const chFmt = (res.headers.get("x-clickhouse-format") ?? "").toLowerCase();
+  if (ct.includes(ARROW_MIME) || chFmt === "arrowstream") return "arrow_uncompressed";
+  if (chFmt === "rowbinarywithnamesandtypes") return "row_binary";
+  return fallback;
+}
+
 /** Create a compiler-free `Transport` (`kind: "endpoint"`) that executes only manifest-approved `SealedCall`s (§12.2). */
-export const createEndpointTransport: (options: EndpointTransportOptions) => Transport = takes(
+export const createEndpointTransport: (options: EndpointTransportOptions) => Transport = /* @__PURE__ */ takes(
   "createEndpointTransport",
-  "1 manifest url auth fetch idleTimeoutMs",
+  "1 manifest url auth fetch idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow",
   (options: EndpointTransportOptions): Transport => {
     const manifest = verifyManifest(options.manifest);
     const baseUrl = validateBaseUrl(options.url);
     const doFetch = options.fetch ?? globalThis.fetch;
     if (typeof doFetch !== "function") fail("E-CAPABILITY", "No fetch implementation available.");
+    if (options.idleTimeoutMs !== undefined && (typeof options.idleTimeoutMs !== "number" || !Number.isFinite(options.idleTimeoutMs) || options.idleTimeoutMs < 0)) {
+      fail("E-TYPE", `idleTimeoutMs must be a non-negative finite number, got ${String(options.idleTimeoutMs)}.`);
+    }
+    const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    const defaultHeaderTimeoutMs = parseOptionalTimeoutMs(options.headerTimeout);
+    const defaultTotalTimeoutMs = parseOptionalTimeoutMs(options.timeout);
+    const retryOpts = validateRetryOptions(options.retry);
+    const baseHeaders = options.headers !== undefined ? validateHeaders(options.headers, "createEndpointTransport({ headers })") : undefined;
+    const waitEndOfQuery = options.waitEndOfQuery === true;
+    const allowArrow = options.arrow !== false;
 
     const byHash = new Map<string, SealedEntry>();
     for (const q of manifest.queries) byHash.set(q.hash, q);
@@ -606,7 +707,7 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
       headersReadable: true,
       framedResponses: false,
       exceptionTag: false,
-      codec: "row_binary" as const,
+      codec: allowArrow && getArrowCodec() ? ("arrow_uncompressed" as const) : ("row_binary" as const),
       dictionaryEncoding: false,
       httpCompression: true,
       serverQueryCache: false,
@@ -629,27 +730,55 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
         const entry = byHash.get(q.hash);
         if (!entry) fail("E-NAME", `Sealed query hash ${q.hash} is not in this manifest.`);
 
-        const params = buildWireParamsForEntry(entry, q);
-        const controller = new AbortController();
-        const onOuter = () => controller.abort(request.signal?.reason);
-        if (request.signal) {
-          if (request.signal.aborted) controller.abort(request.signal.reason);
-          else request.signal.addEventListener("abort", onOuter, { once: true });
-        }
-        const timer = options.idleTimeoutMs ? setTimeout(() => controller.abort(new ChdfError("E-STREAM-TRUNCATED", "Sealed request timed out.")), options.idleTimeoutMs) : undefined;
+        const params = buildWireParamsForTarget(entry, q);
+        const wantArrow = allowArrow && getArrowCodec() !== undefined;
+        const requestedFormat = wantArrow ? "ArrowStream" : "RowBinaryWithNamesAndTypes";
+        const mergedHeaders =
+          request.headers !== undefined
+            ? Object.freeze({ ...(baseHeaders ?? {}), ...validateHeaders(request.headers) })
+            : baseHeaders;
+        const headerTimeoutMs =
+          request.headerTimeout !== undefined ? parseOptionalTimeoutMs(request.headerTimeout) : defaultHeaderTimeoutMs;
+        const totalTimeoutMs =
+          request.timeout !== undefined ? parseOptionalTimeoutMs(request.timeout) : defaultTotalTimeoutMs;
 
-        try {
-          let res: Response;
+        const buildAttemptRequest = async (attemptQueryId: string): Promise<{
+          readonly url: string;
+          readonly method: "POST";
+          readonly headers: Readonly<Record<string, string>>;
+          readonly body?: string | FormData;
+          readonly redirect: "error";
+        }> => {
           if (manifest.target === "handlers" || manifest.target === "endpoints") {
             const routeEntry = entry as SealedRouteEntry;
-            const headers = await authHeaders(options.auth);
-            const pairs: [string, string][] = [["query_id", request.queryId]];
+            const authHdrs = await authHeaders(options.auth);
+            const headers: Record<string, string> = { ...(mergedHeaders ?? {}), ...authHdrs };
+            if (manifest.target === "endpoints" && wantArrow && !headers["accept"]) {
+              headers["accept"] = `${ARROW_MIME}, application/octet-stream`;
+            }
+            const pairs: [string, string][] = [["query_id", attemptQueryId]];
             for (const [k, v] of Object.entries(params)) pairs.push([`param_${k}`, paramText(v)]);
             const basePath = baseUrl.pathname.replace(/\/+$/, "");
+            const originRoute = `${baseUrl.protocol}//${baseUrl.host}${basePath}${routeEntry.route}`;
             const qs = pairs.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&");
-            const targetUrl = `${baseUrl.protocol}//${baseUrl.host}${basePath}${routeEntry.route}${qs ? `?${qs}` : ""}`;
-            res = await doFetch(targetUrl, { method: "POST", headers, redirect: "error", signal: controller.signal });
-          } else if (manifest.target === "views") {
+            const targetUrl = qs ? `${originRoute}?${qs}` : originRoute;
+            if (targetUrl.length > MULTIPART_THRESHOLD) {
+              const form = new FormData();
+              for (const [k, v] of pairs) {
+                if (k === "query_id") continue;
+                form.append(k, v);
+              }
+              return {
+                url: `${originRoute}?query_id=${encodeURIComponent(attemptQueryId)}`,
+                method: "POST",
+                headers,
+                body: form,
+                redirect: "error",
+              };
+            }
+            return { url: targetUrl, method: "POST", headers, redirect: "error" };
+          }
+          if (manifest.target === "views") {
             const viewEntry = entry as SealedViewEntry;
             const viewArgs: string[] = [];
             for (const p of entry.parameters) {
@@ -657,47 +786,171 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
               viewArgs.push(`${p.name} = {${p.name}:${p.type}}`);
             }
             const callExpr = `${quoteIdent(viewEntry.view.database)}.${quoteIdent(viewEntry.view.name)}${viewArgs.length ? `(${viewArgs.join(", ")})` : ""}`;
-            const req = await encodeHttpRequest({
+            return encodeHttpRequest({
               baseUrl,
-              sql: `SELECT * FROM ${callExpr} FORMAT RowBinaryWithNamesAndTypes`,
+              sql: `SELECT * FROM ${callExpr} FORMAT ${requestedFormat}`,
               params,
-              settings: { wait_end_of_query: "1" },
-              queryId: request.queryId,
+              ...(waitEndOfQuery ? { settings: { wait_end_of_query: "1" } } : {}),
+              queryId: attemptQueryId,
               auth: options.auth,
+              ...(mergedHeaders ? { headers: mergedHeaders } : {}),
             });
-            res = await doFetch(req.url, { method: req.method, headers: req.headers, body: req.body, redirect: req.redirect, signal: controller.signal });
-          } else {
-            const directEntry = entry as SealedDirectEntry;
-            const settings: Record<string, string> = { wait_end_of_query: "1" };
-            for (const [k, v] of directEntry.settings) settings[k] = v;
-            const req = await encodeHttpRequest({
-              baseUrl,
-              sql: `${directEntry.sql} FORMAT RowBinaryWithNamesAndTypes`,
-              params,
-              settings,
-              queryId: request.queryId,
-              auth: options.auth,
-            });
-            res = await doFetch(req.url, { method: req.method, headers: req.headers, body: req.body, redirect: req.redirect, signal: controller.signal });
+          }
+          const directEntry = entry as SealedDirectEntry;
+          const settings: Record<string, string> = {};
+          if (waitEndOfQuery) settings["wait_end_of_query"] = "1";
+          for (const [k, v] of directEntry.settings) settings[k] = v;
+          return encodeHttpRequest({
+            baseUrl,
+            sql: `${directEntry.sql} FORMAT ${requestedFormat}`,
+            params,
+            ...(Object.keys(settings).length ? { settings } : {}),
+            queryId: attemptQueryId,
+            auth: options.auth,
+            ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+          });
+        };
+
+        const totalController = new AbortController();
+        const onOuter = () => totalController.abort(request.signal?.reason);
+        if (request.signal) {
+          if (request.signal.aborted) totalController.abort(request.signal.reason);
+          else request.signal.addEventListener("abort", onOuter, { once: true });
+        }
+        const totalTimer =
+          totalTimeoutMs !== undefined
+            ? setTimeout(() => {
+                totalController.abort(
+                  new ChdfError("E-NETWORK", `Sealed request exceeded total timeout of ${totalTimeoutMs}ms.`, { retryable: true }),
+                );
+              }, totalTimeoutMs)
+            : undefined;
+
+        try {
+          let res: Response | undefined;
+          let attemptController!: AbortController;
+          let attemptQueryId = request.queryId;
+          let onTotalAbort: (() => void) | undefined;
+
+          for (let attempt = 0; attempt < retryOpts.maxAttempts; attempt++) {
+            if (request.signal?.aborted) throw toAbortError(request.signal.reason, "Query was cancelled by AbortSignal.");
+            if (totalController.signal.aborted) {
+              throw classifyFetchError(totalController.signal.reason, request.signal, undefined, totalController.signal);
+            }
+            attemptQueryId = attempt === 0 ? request.queryId : `${request.queryId}-r${attempt}`;
+            const req = await buildAttemptRequest(attemptQueryId);
+
+            attemptController = new AbortController();
+            const curCtrl = attemptController;
+            onTotalAbort = () => curCtrl.abort(totalController.signal.reason);
+            if (totalController.signal.aborted) curCtrl.abort(totalController.signal.reason);
+            else totalController.signal.addEventListener("abort", onTotalAbort, { once: true });
+
+            const headerTimer =
+              headerTimeoutMs !== undefined
+                ? setTimeout(() => {
+                    curCtrl.abort(
+                      new ChdfError("E-NETWORK", `Timed out waiting ${headerTimeoutMs}ms for response headers.`, { retryable: true }),
+                    );
+                  }, headerTimeoutMs)
+                : undefined;
+
+            try {
+              const init: RequestInit = {
+                method: req.method,
+                headers: req.headers,
+                redirect: req.redirect,
+                signal: curCtrl.signal,
+                ...(req.body !== undefined ? { body: req.body } : {}),
+              };
+              res = await doFetch(req.url, init);
+            } catch (err) {
+              if (headerTimer !== undefined) clearTimeout(headerTimer);
+              totalController.signal.removeEventListener("abort", onTotalAbort);
+              const classified = classifyFetchError(err, request.signal, curCtrl.signal, totalController.signal);
+              const canRetry =
+                classified.retryable === true &&
+                classified.code !== "E-ABORTED" &&
+                !request.signal?.aborted &&
+                !totalController.signal.aborted &&
+                attempt + 1 < retryOpts.maxAttempts;
+              if (!canRetry) throw classified;
+              const exp = Math.min(retryOpts.maxDelayMs, retryOpts.baseDelayMs * 2 ** attempt);
+              const delay = exp > 0 ? Math.floor(Math.random() * (exp + 1)) : 0;
+              await sleepAbortable(delay, totalController.signal, request.signal);
+              continue;
+            }
+            if (headerTimer !== undefined) clearTimeout(headerTimer);
+
+            if (
+              RETRYABLE_HTTP_STATUS.has(res.status) &&
+              attempt + 1 < retryOpts.maxAttempts &&
+              !request.signal?.aborted &&
+              !totalController.signal.aborted
+            ) {
+              const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"), retryOpts.maxDelayMs);
+              try { await res.body?.cancel(); } catch { /* ignore */ }
+              totalController.signal.removeEventListener("abort", onTotalAbort);
+              const exp = Math.min(retryOpts.maxDelayMs, retryOpts.baseDelayMs * 2 ** attempt);
+              const delay = retryAfterMs !== undefined ? retryAfterMs : exp > 0 ? Math.floor(Math.random() * (exp + 1)) : 0;
+              await sleepAbortable(delay, totalController.signal, request.signal);
+              continue;
+            }
+            break;
           }
 
-          const buf = new Uint8Array(await res.arrayBuffer());
-          const excCode = res.headers.get("x-clickhouse-exception-code");
-          if (res.status >= 400 || excCode !== null) {
-            const text = new TextDecoder().decode(buf);
-            const parsed = parseServerError(text);
-            const retryable = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
-            fail("E-SERVER", parsed.message, {
-              server: { code: excCode ? Number(excCode) : parsed.code, message: parsed.message, queryId: request.queryId },
-              ...(res.status >= 400 ? { httpStatus: res.status } : {}),
-              retryable,
-            });
+          if (!res) fail("E-NETWORK", "Sealed request failed after exhausting retry attempts.", { retryable: true });
+
+          try {
+            const excCode = res.headers.get("x-clickhouse-exception-code");
+            const excTag = res.headers.get("x-clickhouse-exception-tag");
+            const sumHdr = res.headers.get("x-clickhouse-summary");
+            const buf = await readSealedBody(res, idleTimeoutMs, attemptQueryId, excTag, attemptController, request.signal, totalController.signal);
+
+            if (res.status >= 400 || excCode !== null) {
+              throwServerError(decodeUtf8(buf), attemptQueryId, excCode, `HTTP ${res.status}`, res.status);
+            }
+
+            // §9.4 Rule 5: always scan for mid-stream ClickHouse `__exception__` blocks (essential when wait_end_of_query=0).
+            const block = findExceptionBlock(buf, excTag);
+            if (block) throwServerError(block.message, attemptQueryId);
+
+            const defaultCodec: Codec =
+              manifest.target === "views" || manifest.target === "direct"
+                ? wantArrow
+                  ? "arrow_uncompressed"
+                  : "row_binary"
+                : "row_binary";
+            const codec = responseCodecOf(res, defaultCodec);
+            if (codec !== "row_binary" && codec !== "json_compact") {
+              const arrow = getArrowCodec();
+              if (!arrow) {
+                fail("E-CAPABILITY", "Server returned ArrowStream, but @chdf/chdf/arrow is not imported.", {
+                  suggestion: 'Import "@chdf/chdf/arrow" before creating the sealed client, or pass { arrow: false }.',
+                });
+              }
+              const bad = arrow.checkFraming(buf);
+              if (bad) fail("E-STREAM-TRUNCATED", bad, { retryable: true });
+            }
+
+            const hdr = parseSummaryHeader(sumHdr);
+            const expectedRows =
+              hdr?.resultRows !== undefined && (waitEndOfQuery || hdr.resultRows > 0) ? hdr.resultRows : null;
+
+            async function* oneBatch(): AsyncIterable<Uint8Array> { yield buf; }
+            const out: TransportResponse = Object.freeze({ codec, batches: oneBatch() });
+            if (hdr || expectedRows !== null) {
+              sealedResponseMeta.set(out, {
+                expectedRows,
+                ...(hdr?.summary ? { summary: hdr.summary } : {}),
+              });
+            }
+            return out;
+          } finally {
+            if (onTotalAbort) totalController.signal.removeEventListener("abort", onTotalAbort);
           }
-          const codec: Codec = "row_binary";
-          async function* oneBatch(): AsyncIterable<Uint8Array> { yield buf; }
-          return Object.freeze({ codec, batches: oneBatch() });
         } finally {
-          if (timer) clearTimeout(timer);
+          if (totalTimer !== undefined) clearTimeout(totalTimer);
           if (request.signal) request.signal.removeEventListener("abort", onOuter);
         }
       },
@@ -705,21 +958,55 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
   },
 );
 
+interface SealedCacheEntry {
+  readonly table: TableImpl;
+  readonly expiresAt: number;
+  readonly bytes: number;
+}
+
+function resolveCacheConfig(raw: SealedClientOptions["cache"]): {
+  readonly enabled: boolean;
+  readonly maxEntries: number;
+  readonly maxBytes: number;
+} {
+  if (raw === false) return { enabled: false, maxEntries: 0, maxBytes: 0 };
+  if (raw === undefined || raw === true) {
+    return { enabled: true, maxEntries: DEFAULT_CACHE_MAX_ENTRIES, maxBytes: DEFAULT_CACHE_MAX_BYTES };
+  }
+  const obj = given(raw, "cache", "maxEntries", "maxBytes");
+  const maxEntries = obj["maxEntries"] === undefined ? DEFAULT_CACHE_MAX_ENTRIES : obj["maxEntries"];
+  if (typeof maxEntries !== "number" || !Number.isSafeInteger(maxEntries) || maxEntries < 1) {
+    fail("E-TYPE", `cache.maxEntries must be a positive integer, got ${String(maxEntries)}.`);
+  }
+  const maxBytes = obj["maxBytes"] === undefined ? DEFAULT_CACHE_MAX_BYTES : obj["maxBytes"];
+  if (typeof maxBytes !== "number" || !Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    fail("E-TYPE", `cache.maxBytes must be a positive integer, got ${String(maxBytes)}.`);
+  }
+  return { enabled: true, maxEntries, maxBytes };
+}
+
 /** Create a compiler-free client over a verified `SealManifest` (§12.2). */
-export const createSealedClient: (manifest: SealManifest, options: SealedClientOptions) => SealedClient = takes(
+export const createSealedClient: (manifest: SealManifest, options: SealedClientOptions) => SealedClient = /* @__PURE__ */ takes(
   "createSealedClient",
-  "2 transport url auth fetch idleTimeoutMs",
+  "2 transport url auth fetch idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow cache",
   (rawManifest: SealManifest, options: SealedClientOptions): SealedClient => {
     const manifest = verifyManifest(rawManifest);
+    const cacheCfg = resolveCacheConfig(options.cache);
     const transport =
       options.transport ??
       (options.url
         ? createEndpointTransport({
             manifest,
             url: options.url,
-            ...(options.auth ? { auth: options.auth } : {}),
-            ...(options.fetch ? { fetch: options.fetch } : {}),
-            ...(options.idleTimeoutMs ? { idleTimeoutMs: options.idleTimeoutMs } : {}),
+            ...(options.auth !== undefined ? { auth: options.auth } : {}),
+            ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+            ...(options.idleTimeoutMs !== undefined ? { idleTimeoutMs: options.idleTimeoutMs } : {}),
+            ...(options.headerTimeout !== undefined ? { headerTimeout: options.headerTimeout } : {}),
+            ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+            ...(options.retry !== undefined ? { retry: options.retry } : {}),
+            ...(options.headers !== undefined ? { headers: options.headers } : {}),
+            ...(options.waitEndOfQuery !== undefined ? { waitEndOfQuery: options.waitEndOfQuery } : {}),
+            ...(options.arrow !== undefined ? { arrow: options.arrow } : {}),
           })
         : fail("E-TYPE", "createSealedClient() requires { transport } or { url }."));
 
@@ -730,6 +1017,31 @@ export const createSealedClient: (manifest: SealManifest, options: SealedClientO
       byHash.set(entry.hash, entry);
     }
     const queries = Object.freeze(byAlias);
+
+    const memCache = new Map<string, SealedCacheEntry>();
+    let cachedBytes = 0;
+
+    const evictCacheKey = (key: string): void => {
+      const existing = memCache.get(key);
+      if (existing) {
+        cachedBytes -= existing.bytes;
+        memCache.delete(key);
+      }
+    };
+
+    const putCache = (key: string, table: TableImpl, ttlSeconds: number, fallbackBytes: number): void => {
+      if (!cacheCfg.enabled || ttlSeconds <= 0) return;
+      const bytes = BYTE_SIZE in table ? table[BYTE_SIZE]() : fallbackBytes;
+      if (bytes > cacheCfg.maxBytes) return;
+      evictCacheKey(key);
+      memCache.set(key, { table, expiresAt: Date.now() + ttlSeconds * 1000, bytes });
+      cachedBytes += bytes;
+      while (memCache.size > cacheCfg.maxEntries || cachedBytes > cacheCfg.maxBytes) {
+        const oldest = memCache.keys().next().value;
+        if (oldest === undefined) break;
+        evictCacheKey(oldest);
+      }
+    };
 
     const resolve = (aliasOrHash: string): SealedEntry => {
       const entry = byHash.get(aliasOrHash) ?? (aliasOrHash in queries ? queries[aliasOrHash] : undefined);
@@ -744,19 +1056,36 @@ export const createSealedClient: (manifest: SealManifest, options: SealedClientO
     const execSealed = async (entry: SealedEntry, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): Promise<Table> => {
       const sealedCall = bindSealedParams(entry, params);
       const queryId = nextQueryId();
+      const ttl = entry.cacheTtlSeconds;
+      const cacheKey = cacheCfg.enabled && ttl && ttl > 0
+        ? `${entry.hash}\0${entry.planHash}\0${JSON.stringify(sealedCall.params)}`
+        : undefined;
+
+      if (cacheKey) {
+        const hit = memCache.get(cacheKey);
+        if (hit) {
+          if (Date.now() < hit.expiresAt && !hit.table[IS_DETACHED]()) {
+            memCache.delete(cacheKey);
+            memCache.set(cacheKey, hit);
+            return hit.table[WITH_META]({ queryId, cache: "memory" }) as unknown as Table;
+          }
+          evictCacheKey(cacheKey);
+        }
+      }
+
       const response = await transport.execute({
         queryId,
         query: sealedCall,
         small: true,
         ...(execOptions?.signal ? { signal: execOptions.signal } : {}),
+        ...(execOptions?.headerTimeout !== undefined ? { headerTimeout: execOptions.headerTimeout } : {}),
+        ...(execOptions?.timeout !== undefined ? { timeout: execOptions.timeout } : {}),
+        ...(execOptions?.headers !== undefined ? { headers: execOptions.headers } : {}),
       });
       const chunks: Uint8Array[] = [];
       for await (const chunk of response.batches) chunks.push(chunk);
-      let total = 0;
-      for (const c of chunks) total += c.length;
-      const bytes = new Uint8Array(total);
-      let off = 0;
-      for (const c of chunks) { bytes.set(c, off); off += c.length; }
+      const bytes = concatBytes(chunks);
+      const wireInfo = sealedResponseMeta.get(response);
 
       const expectedCols: readonly ResultColumn[] = entry.columns.map((c) => ({
         name: c.name,
@@ -771,12 +1100,33 @@ export const createSealedClient: (manifest: SealManifest, options: SealedClientO
         approximate: Object.freeze([]),
         cache: "none",
         advice: Object.freeze([]),
-        ledger: Object.freeze({ laws: Object.freeze([]), entries: Object.freeze([]) }),
+        ...(wireInfo?.summary ? { stats: Object.freeze({ source: "server" as const, ...wireInfo.summary }) } : {}),
+        ledger: entry.governance?.ledger ?? Object.freeze({ laws: Object.freeze([]), entries: Object.freeze([]) }),
       });
-      const arrow = getArrowCodec();
-      return response.codec !== "row_binary" && response.codec !== "json_compact" && arrow
-        ? arrow.decode(bytes, meta, expectedCols)
-        : decodeRowBinary(bytes, meta, expectedCols);
+
+      let table: Table;
+      if (response.codec !== "row_binary" && response.codec !== "json_compact") {
+        const arrow = getArrowCodec();
+        if (!arrow) {
+          fail("E-CAPABILITY", "Response used ArrowStream, but @chdf/chdf/arrow is not imported.", {
+            suggestion: 'Import "@chdf/chdf/arrow" to decode ArrowStream responses.',
+          });
+        }
+        table = arrow.decode(bytes, meta, expectedCols);
+      } else {
+        table = decodeRowBinary(bytes, meta, expectedCols);
+      }
+
+      if (wireInfo?.expectedRows !== null && wireInfo?.expectedRows !== undefined && table.numRows !== wireInfo.expectedRows) {
+        fail("E-STREAM-TRUNCATED", `Row count mismatch: received ${table.numRows} rows, server reported ${wireInfo.expectedRows} (§9.4).`, {
+          retryable: true,
+        });
+      }
+
+      if (cacheKey && ttl && WITH_META in (table as unknown as Record<symbol, unknown>)) {
+        putCache(cacheKey, table as unknown as TableImpl, ttl, bytes.byteLength);
+      }
+      return table;
     };
 
     const run = takes(
@@ -806,5 +1156,528 @@ export const createSealedClient: (manifest: SealManifest, options: SealedClientO
     );
 
     return Object.freeze({ manifest, queries, call, run, options: optionsQuery });
+  },
+);
+
+// ---- Zero-Dependency Web-Fetch Server Gateway (`createSealedHandler`, decision 0135) ----
+
+const UNESCAPE_MAP: Readonly<Record<string, string>> = {
+  "\\": "\\",
+  "'": "'",
+  t: "\t",
+  n: "\n",
+  r: "\r",
+  "0": "\0",
+  b: "\b",
+  f: "\f",
+};
+
+function unescapeWireText(raw: string): string {
+  if (!raw.includes("\\")) return raw;
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (ch === "\\" && i + 1 < raw.length) {
+      const next = raw[++i]!;
+      out += UNESCAPE_MAP[next] ?? next;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function parseWireArray(raw: string, what: string): readonly (string | null)[] {
+  const s = raw.trim();
+  if (!s.startsWith("[") || !s.endsWith("]")) {
+    fail("E-TYPE", `${what}: expected wire array literal "[...]".`);
+  }
+  const items: (string | null)[] = [];
+  let i = 1;
+  const end = s.length - 1;
+  while (i < end) {
+    while (i < end && (s[i] === " " || s[i] === "\t")) i++;
+    if (i >= end) break;
+    if (s[i] === "'") {
+      i++;
+      let val = "";
+      let closed = false;
+      while (i < end) {
+        const ch = s[i++]!;
+        if (ch === "\\" && i < end) {
+          const next = s[i++]!;
+          val += UNESCAPE_MAP[next] ?? next;
+        } else if (ch === "'") {
+          closed = true;
+          break;
+        } else {
+          val += ch;
+        }
+      }
+      if (!closed) fail("E-TYPE", `${what}: unterminated quoted element in wire array.`);
+      items.push(val);
+    } else {
+      const start = i;
+      while (i < end && s[i] !== ",") i++;
+      const token = s.slice(start, i).trim();
+      if (!token) fail("E-TYPE", `${what}: empty element in wire array.`);
+      items.push(token === "NULL" ? null : unescapeWireText(token));
+    }
+    while (i < end && (s[i] === " " || s[i] === "\t")) i++;
+    if (i < end) {
+      if (s[i] !== ",") fail("E-TYPE", `${what}: expected "," in wire array.`);
+      i++;
+    }
+  }
+  return items;
+}
+
+function coerceStringScalar(raw: string | null, dtype: ChDtype, typeStr: string, what: string, isWire: boolean): BindValue {
+  if (raw === null) return null;
+  if (isWire && raw === "\\N") return null;
+  const text = isWire ? unescapeWireText(raw) : raw;
+  let d = dtype;
+  while (d.kind === "nullable" || d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") d = d.inner;
+
+  switch (d.kind) {
+    case "bool":
+      if (text === "true" || text === "1") return true;
+      if (text === "false" || text === "0") return false;
+      fail("E-TYPE", `${what} expects a boolean ("true"/"false"), not ${JSON.stringify(text)}.`);
+    case "int":
+      if (!/^[+-]?\d+$/.test(text)) fail("E-TYPE", `${what} expects an integer for ${typeStr}, not ${JSON.stringify(text)}.`);
+      return BigInt(text);
+    case "float": {
+      const lower = text.toLowerCase();
+      if (lower === "nan") return Number.NaN;
+      if (lower === "inf" || lower === "+inf" || lower === "infinity") return Number.POSITIVE_INFINITY;
+      if (lower === "-inf" || lower === "-infinity") return Number.NEGATIVE_INFINITY;
+      if (!text.trim()) fail("E-TYPE", `${what} expects a number for ${typeStr}.`);
+      const n = Number(text);
+      if (Number.isNaN(n)) fail("E-TYPE", `${what} expects a number for ${typeStr}, not ${JSON.stringify(text)}.`);
+      return n;
+    }
+    case "datetime":
+    case "datetime64":
+      // ClickHouse wire timestamps (`instantWire`) omit trailing Z (always UTC); restore Z for wire-encoded params.
+      if (isWire && WIRE_UTC_INSTANT_RE.test(text)) return `${text.replace(" ", "T")}Z`;
+      return text;
+    default:
+      return text;
+  }
+}
+
+function coerceJsonValue(raw: unknown, dtype: ChDtype, typeStr: string, what: string, many?: true): BindValue {
+  if (many || dtype.kind === "array") {
+    if (!Array.isArray(raw)) fail("E-TYPE", `${what} (${typeStr}) expects an array.`);
+    const itemDtype = dtype.kind === "array" ? dtype.item : dtype;
+    const itemText = /^Array\((.*)\)$/.exec(typeStr)?.[1] ?? typeStr;
+    return raw.map((el) => coerceJsonValue(el, itemDtype, itemText, what)) as BindValue;
+  }
+  if (raw === null) return null;
+  let d: ChDtype = dtype;
+  while (d.kind === "nullable" || d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") d = d.inner;
+  // Allow decimal integer strings in JSON for Int64/UInt64/Int128/Int256 (JSON has no bigint literal).
+  if (d.kind === "int" && typeof raw === "string") {
+    if (!/^[+-]?\d+$/.test(raw)) fail("E-TYPE", `${what} expects an integer for ${typeStr}, not ${JSON.stringify(raw)}.`);
+    return BigInt(raw);
+  }
+  return raw as BindValue;
+}
+
+function verifyEndpointSpecs(raw: unknown): readonly EndpointSpec[] {
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      fail("E-IR", "Endpoint specifications JSON is malformed.");
+    }
+  }
+  if (!Array.isArray(parsed)) fail("E-IR", "Endpoint specifications must be an array.");
+
+  const hashes = new Set<string>();
+  const routes = new Set<string>();
+  const out: EndpointSpec[] = [];
+
+  for (const item of parsed) {
+    if (!isPlain(item)) fail("E-IR", "Every endpoint specification must be a plain object.");
+    checkKeys(item, ENDPOINT_KEYS, "endpoint spec");
+
+    const hash = nonEmptyStr(item["hash"], "endpoint.hash");
+    if (!HASH_RE.test(hash)) fail("E-IR", `endpoint.hash must be 64 lowercase hex characters.`);
+    if (hashes.has(hash)) fail("E-IR", `Duplicate endpoint hash ${hash}.`);
+    hashes.add(hash);
+
+    const alias = nonEmptyStr(item["alias"], "endpoint.alias");
+    if (FORBIDDEN_KEYS.has(alias)) fail("E-IR", `Forbidden endpoint alias ${JSON.stringify(alias)}.`);
+
+    const route = nonEmptyStr(item["route"], "endpoint.route");
+    if (!route.startsWith("/") || /[?#]|\.\./.test(route)) {
+      fail("E-IR", `Invalid endpoint route ${JSON.stringify(route)} in ${alias}.`);
+    }
+    if (routes.has(route)) fail("E-IR", `Duplicate endpoint route ${JSON.stringify(route)}.`);
+    routes.add(route);
+
+    const format = item["format"] ?? "RowBinaryWithNamesAndTypes";
+    if (format !== "RowBinaryWithNamesAndTypes" && format !== "ArrowStream") {
+      fail("E-IR", `Invalid endpoint format ${JSON.stringify(format)} in ${alias}.`);
+    }
+
+    const sql = item["sql"];
+    if (typeof sql !== "string" || !sql.trim() || /\0/.test(sql)) {
+      fail("E-IR", `endpoint.sql in ${alias} must be a non-empty SQL string.`);
+    }
+
+    const { parameters } = verifyParamList(item["parameters"], alias);
+    const settings = verifySettingsList(item["settings"] ?? [], alias);
+    verifySqlPayloadHash(hash, sql, parameters, settings, `Endpoint spec ${JSON.stringify(alias)}`);
+
+    let cacheTtlSeconds: number | undefined;
+    if (item["cacheTtlSeconds"] !== undefined) {
+      const ttl = item["cacheTtlSeconds"];
+      if (typeof ttl !== "number" || !Number.isSafeInteger(ttl) || ttl <= 0) {
+        fail("E-IR", `endpoint.cacheTtlSeconds must be a positive integer.`);
+      }
+      cacheTtlSeconds = ttl;
+    }
+
+    out.push(
+      Object.freeze({
+        hash,
+        alias,
+        route,
+        format,
+        sql,
+        parameters,
+        settings,
+        ...(cacheTtlSeconds !== undefined ? { cacheTtlSeconds } : {}),
+      }),
+    );
+  }
+  return Object.freeze(out);
+}
+
+const jsonResponse = (status: number, body: unknown, extraHeaders?: Record<string, string>): Response =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...(extraHeaders ?? {}),
+    },
+  });
+
+const FORWARD_CH_HEADERS = [
+  "x-clickhouse-summary",
+  "x-clickhouse-query-id",
+  "x-clickhouse-exception-code",
+  "x-clickhouse-exception-tag",
+  "x-clickhouse-progress",
+] as const;
+
+/**
+ * Create a zero-dependency Web-Fetch server gateway serving `endpoints.json` over ClickHouse HTTP
+ * (Next.js App Router, Hono, Cloudflare Workers, Deno, Bun, Fastify, Node; §12.2, L8, L11, decision 0135).
+ */
+export const createSealedHandler: (
+  endpoints: readonly EndpointSpec[] | string,
+  options: SealedHandlerOptions,
+) => (request: Request) => Promise<Response> = /* @__PURE__ */ takes(
+  "createSealedHandler",
+  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize",
+  (endpoints: readonly EndpointSpec[] | string, options: SealedHandlerOptions): ((request: Request) => Promise<Response>) => {
+    const specs = verifyEndpointSpecs(endpoints);
+    const baseUrl = validateBaseUrl(options.url);
+    const doFetch = options.fetch ?? globalThis.fetch;
+    if (typeof doFetch !== "function") fail("E-CAPABILITY", "No fetch implementation available.");
+    const upstreamHeaders = options.headers !== undefined ? validateHeaders(options.headers, "createSealedHandler({ headers })") : undefined;
+    const waitEndOfQuery = options.waitEndOfQuery === true;
+    const allowArrow = options.arrow !== false;
+    const authorize = options.authorize;
+    if (authorize !== undefined && typeof authorize !== "function") {
+      fail("E-TYPE", "createSealedHandler({ authorize }) must be a function.");
+    }
+
+    let basePath: string | undefined;
+    if (options.basePath !== undefined) {
+      const bp = nonEmptyStr(options.basePath, "basePath");
+      if (!bp.startsWith("/") || /[?#]|\.\./.test(bp)) {
+        fail("E-TYPE", `Invalid basePath ${JSON.stringify(bp)}; expected a leading "/" path prefix.`);
+      }
+      basePath = bp === "/" ? undefined : bp.replace(/\/+$/, "");
+    }
+
+    const byRoute = new Map<string, EndpointSpec>();
+    for (const ep of specs) byRoute.set(ep.route, ep);
+
+    return async (request: Request): Promise<Response> => {
+      const method = request.method.toUpperCase();
+      if (method !== "GET" && method !== "POST") {
+        return jsonResponse(405, { code: "E-METHOD", message: `Method ${method} not allowed; use GET or POST.` }, { allow: "GET, POST" });
+      }
+
+      let reqUrl: URL;
+      try {
+        reqUrl = new URL(request.url);
+      } catch {
+        return jsonResponse(400, { code: "E-TYPE", message: "Invalid request URL." });
+      }
+
+      let pathname = reqUrl.pathname;
+      if (basePath !== undefined) {
+        if (pathname === basePath) pathname = "/";
+        else if (pathname.startsWith(`${basePath}/`)) pathname = pathname.slice(basePath.length);
+        else return jsonResponse(404, { code: "E-NAME", message: `Unknown sealed endpoint ${JSON.stringify(reqUrl.pathname)}.` });
+      }
+
+      const endpoint = byRoute.get(pathname);
+      if (!endpoint) {
+        return jsonResponse(404, { code: "E-NAME", message: `Unknown sealed endpoint ${JSON.stringify(pathname)}.` });
+      }
+
+      // 1. Authorization & server-injected tenant/auth params before touching ClickHouse.
+      let serverParams: Readonly<Record<string, BindValue>> | undefined;
+      if (authorize) {
+        const authOut = await authorize(request, endpoint);
+        if (authOut instanceof Response) return authOut;
+        if (authOut !== undefined) {
+          if (!isPlain(authOut)) {
+            return jsonResponse(500, { code: "E-INTERNAL", message: "authorize() must return a plain object, Response, or void." });
+          }
+          serverParams = authOut as Readonly<Record<string, BindValue>>;
+        }
+      }
+
+      // 2. Parse client parameters from GET query string, POST query string, POST JSON, POST multipart, or form-urlencoded.
+      const paramByName = new Map(endpoint.parameters.map((p) => [p.name as string, p]));
+      const serverOwned = new Set(serverParams ? Object.keys(serverParams) : []);
+      const wireEntries = new Map<string, { values: string[]; isWire: boolean }>();
+      const omittedOptional = new Set<string>();
+      const jsonValues: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+      let hasJsonValues = false;
+      let queryId: string | undefined;
+      let explicitFormat: "RowBinaryWithNamesAndTypes" | "ArrowStream" | undefined;
+
+      const addPair = (rawKey: string, val: string): void => {
+        if (rawKey === "query_id") {
+          if (!QUERY_ID_RE.test(val)) fail("E-TYPE", `Invalid query_id ${JSON.stringify(val)}.`);
+          queryId = val;
+          return;
+        }
+        if (rawKey === "format") {
+          if (val !== "RowBinaryWithNamesAndTypes" && val !== "ArrowStream") {
+            fail("E-TYPE", `Unsupported format ${JSON.stringify(val)}.`);
+          }
+          explicitFormat = val;
+          return;
+        }
+        const isWire = rawKey.startsWith("param_");
+        const key = isWire ? rawKey.slice(6) : rawKey;
+        if (FORBIDDEN_KEYS.has(key)) fail("E-PARAM", `Forbidden parameter ${JSON.stringify(key)}.`);
+        if (isWire && key.startsWith("_chdf_set_")) {
+          const targetName = key.slice(10);
+          const spec = paramByName.get(targetName);
+          if (!spec || spec.required) {
+            fail("E-PARAM", `Sealed query ${JSON.stringify(endpoint.alias)} has no optional parameter ${JSON.stringify(targetName)}.`);
+          }
+          if (val === "0") omittedOptional.add(targetName);
+          else if (val !== "1") fail("E-TYPE", `Invalid presence flag for ${JSON.stringify(targetName)}.`);
+          return;
+        }
+        const existing = wireEntries.get(key);
+        if (existing) existing.values.push(val);
+        else wireEntries.set(key, { values: [val], isWire });
+      };
+
+      let sealedCall: SealedCall;
+      try {
+        for (const [k, v] of reqUrl.searchParams.entries()) addPair(k, v);
+
+        if (method === "POST") {
+          const ct = (request.headers.get("content-type") ?? "").toLowerCase();
+          if (ct.includes("application/json")) {
+            let parsedBody: unknown;
+            try {
+              parsedBody = await request.json();
+            } catch {
+              fail("E-TYPE", "Malformed JSON request body.");
+            }
+            if (!isPlain(parsedBody)) fail("E-TYPE", "JSON request body must be a plain object.");
+            const keys = Object.keys(parsedBody);
+            for (const k of keys) if (FORBIDDEN_KEYS.has(k)) fail("E-PARAM", `Forbidden key ${JSON.stringify(k)} in request body.`);
+            let rawParamsObj: Record<string, unknown> = parsedBody;
+            if (
+              !paramByName.has("params") &&
+              "params" in parsedBody &&
+              keys.every((k) => k === "params" || k === "queryId" || k === "format")
+            ) {
+              if (parsedBody["queryId"] !== undefined) {
+                if (typeof parsedBody["queryId"] !== "string" || !QUERY_ID_RE.test(parsedBody["queryId"])) {
+                  fail("E-TYPE", "Invalid queryId in JSON body.");
+                }
+                queryId = parsedBody["queryId"];
+              }
+              if (parsedBody["format"] !== undefined) {
+                const f = parsedBody["format"];
+                if (f !== "RowBinaryWithNamesAndTypes" && f !== "ArrowStream") {
+                  fail("E-TYPE", `Unsupported format ${JSON.stringify(f)}.`);
+                }
+                explicitFormat = f;
+              }
+              const inner = parsedBody["params"];
+              if (inner !== undefined) {
+                if (!isPlain(inner)) fail("E-TYPE", "JSON body.params must be a plain object.");
+                rawParamsObj = inner;
+              } else {
+                rawParamsObj = {};
+              }
+            }
+            for (const [k, v] of Object.entries(rawParamsObj)) {
+              if (FORBIDDEN_KEYS.has(k)) fail("E-PARAM", `Forbidden parameter ${JSON.stringify(k)}.`);
+              if (v !== undefined) {
+                jsonValues[k] = v;
+                hasJsonValues = true;
+              }
+            }
+          } else if (ct.includes("multipart/form-data")) {
+            let form: FormData;
+            try {
+              form = await request.formData();
+            } catch {
+              fail("E-TYPE", "Malformed multipart/form-data request body.");
+            }
+            for (const [k, v] of form.entries()) {
+              if (typeof v !== "string") fail("E-TYPE", `Multipart field ${JSON.stringify(k)} must be a text field.`);
+              addPair(k, v);
+            }
+          } else if (ct.includes("application/x-www-form-urlencoded")) {
+            const formParams = new URLSearchParams(await request.text());
+            for (const [k, v] of formParams.entries()) addPair(k, v);
+          }
+        }
+
+        const merged: Record<string, BindValue> = Object.create(null) as Record<string, BindValue>;
+        for (const [k, entry] of wireEntries.entries()) {
+          if (omittedOptional.has(k) || serverOwned.has(k)) continue;
+          const spec = paramByName.get(k);
+          if (!spec) fail("E-PARAM", `Sealed query ${JSON.stringify(endpoint.alias)} has no parameter ${JSON.stringify(k)}.`);
+          const dtype = parseDtype(spec.type);
+          const what = `Parameter ${JSON.stringify(k)}`;
+          if (spec.many || dtype.kind === "array") {
+            const itemDtype = dtype.kind === "array" ? dtype.item : dtype;
+            const itemText = /^Array\((.*)\)$/.exec(spec.type)?.[1] ?? spec.type;
+            if (entry.isWire) {
+              const rawSingle = entry.values[entry.values.length - 1]!;
+              const elems = parseWireArray(rawSingle, what);
+              merged[k] = elems.map((el) => coerceStringScalar(el, itemDtype, itemText, what, false)) as BindValue;
+            } else if (entry.values.length === 1 && entry.values[0]!.trim().startsWith("[")) {
+              let arr: unknown;
+              try {
+                arr = JSON.parse(entry.values[0]!);
+              } catch {
+                fail("E-TYPE", `${what} (${spec.type}) expects a JSON array or repeated query params.`);
+              }
+              merged[k] = coerceJsonValue(arr, dtype, spec.type, what, spec.many);
+            } else {
+              merged[k] = entry.values.map((v) => coerceStringScalar(v, itemDtype, itemText, what, false)) as BindValue;
+            }
+          } else {
+            merged[k] = coerceStringScalar(entry.values[entry.values.length - 1]!, dtype, spec.type, what, entry.isWire);
+          }
+        }
+
+        if (hasJsonValues) {
+          for (const [k, v] of Object.entries(jsonValues)) {
+            if (serverOwned.has(k)) continue;
+            const spec = paramByName.get(k);
+            if (!spec) fail("E-PARAM", `Sealed query ${JSON.stringify(endpoint.alias)} has no parameter ${JSON.stringify(k)}.`);
+            const dtype = parseDtype(spec.type);
+            merged[k] = coerceJsonValue(v, dtype, spec.type, `Parameter ${JSON.stringify(k)}`, spec.many);
+          }
+        }
+
+        // Server-bound params from authorize() always override client input.
+        if (serverParams) {
+          for (const [k, v] of Object.entries(serverParams)) {
+            if (v !== undefined) merged[k] = v;
+          }
+        }
+
+        sealedCall = bindParamsForTarget(endpoint, merged);
+      } catch (err) {
+        if (err instanceof ChdfError) {
+          return jsonResponse(400, { code: err.code, message: err.message });
+        }
+        return jsonResponse(400, { code: "E-TYPE", message: err instanceof Error ? err.message : String(err) });
+      }
+
+      // 3. Negotiate format (ArrowStream if requested and allowed, otherwise endpoint default / RowBinary).
+      let chosenFormat: "RowBinaryWithNamesAndTypes" | "ArrowStream" = endpoint.format;
+      if (allowArrow) {
+        if (explicitFormat) {
+          chosenFormat = explicitFormat;
+        } else {
+          const accept = (request.headers.get("accept") ?? "").toLowerCase();
+          if (accept.includes(ARROW_MIME)) chosenFormat = "ArrowStream";
+        }
+      } else {
+        chosenFormat = "RowBinaryWithNamesAndTypes";
+      }
+
+      const baseSql = endpoint.sql.replace(/\s+FORMAT\s+[A-Za-z0-9_]+\s*;?\s*$/i, "");
+      const execSql = `${baseSql} FORMAT ${chosenFormat}`;
+      const chParams = buildWireParamsForTarget(endpoint, sealedCall);
+      const settings: Record<string, string> = {};
+      if (waitEndOfQuery) settings["wait_end_of_query"] = "1";
+      for (const [k, v] of endpoint.settings) settings[k] = v;
+
+      let chRes: Response;
+      try {
+        const encoded = await encodeHttpRequest({
+          baseUrl,
+          sql: execSql,
+          params: chParams,
+          ...(Object.keys(settings).length ? { settings } : {}),
+          queryId: queryId ?? nextQueryId(),
+          auth: options.auth,
+          ...(upstreamHeaders ? { headers: upstreamHeaders } : {}),
+        });
+        chRes = await doFetch(encoded.url, {
+          method: encoded.method,
+          headers: encoded.headers,
+          body: encoded.body,
+          redirect: encoded.redirect,
+          ...(request.signal ? { signal: request.signal } : {}),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return jsonResponse(502, { code: "E-NETWORK", message: `Upstream ClickHouse request failed: ${msg}` });
+      }
+
+      // 4. Stream upstream ClickHouse response back cleanly with Cache-Control and ClickHouse headers.
+      const resHeaders = new Headers();
+      for (const h of FORWARD_CH_HEADERS) {
+        const v = chRes.headers.get(h);
+        if (v !== null) resHeaders.set(h, v);
+      }
+      const isOk = chRes.status < 400 && chRes.headers.get("x-clickhouse-exception-code") === null;
+      if (isOk) {
+        resHeaders.set("content-type", chosenFormat === "ArrowStream" ? ARROW_MIME : "application/octet-stream");
+        resHeaders.set("x-clickhouse-format", chosenFormat);
+        if (endpoint.cacheTtlSeconds && endpoint.cacheTtlSeconds > 0) {
+          resHeaders.set("cache-control", `${authorize ? "private" : "public"}, max-age=${endpoint.cacheTtlSeconds}`);
+        } else {
+          resHeaders.set("cache-control", "no-store");
+        }
+        if (allowArrow) resHeaders.set("vary", "Accept");
+      } else {
+        resHeaders.set("content-type", chRes.headers.get("content-type") ?? "text/plain; charset=utf-8");
+        resHeaders.set("cache-control", "no-store");
+      }
+
+      const body = chRes.body ?? (await chRes.arrayBuffer());
+      return new Response(body, { status: chRes.status, headers: resHeaders });
+    };
   },
 );

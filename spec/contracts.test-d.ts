@@ -20,6 +20,7 @@ import {
   connect,
   count,
   createModel,
+  createSealedHandler,
   desc,
   dictGet,
   expr,
@@ -1592,9 +1593,53 @@ const b1Exec: ExecOptions = {
   settings: { max_threads: 2 },
 };
 
+// Wave B2 (decision 0135): Sealed parity options, stripGovernance, EndpointSpec & Web-Fetch createSealedHandler
+const b2EndpointOpts: import("./contracts").EndpointTransportOptions = {
+  manifest: {} as import("./contracts").SealManifest,
+  url: "https://ch.example",
+  waitEndOfQuery: false,
+  headerTimeout: "5s",
+  timeout: "30s",
+  retry: b1Retry,
+  headers: { "X-Trace-Id": "abc" },
+  arrow: true,
+};
+const b2ClientOpts: import("./contracts").SealedClientOptions = {
+  url: "https://ch.example",
+  waitEndOfQuery: false,
+  retry: false,
+  cache: { maxEntries: 32, maxBytes: 4_000_000 },
+  arrow: true,
+};
+const b2SealOpts: import("./contracts").SealOptions = {
+  target: "endpoints",
+  format: "negotiated",
+  stripGovernance: true,
+};
+declare const b2SealOut: import("./contracts").SealOutput;
+assert<Equal<typeof b2SealOut.governance, Readonly<Record<string, import("./contracts").SealedGovernance>> | undefined>>();
+declare const b2Specs: readonly import("./contracts").EndpointSpec[];
+const b2HandlerOpts: import("./contracts").SealedHandlerOptions = {
+  url: "https://ch.example",
+  basePath: "/api/chdf",
+  waitEndOfQuery: false,
+  arrow: true,
+  authorize: async (_req, ep) => {
+    const alias: string = ep.alias;
+    return alias ? { tenant: "acme" } : new Response("denied", { status: 403 });
+  },
+};
+const b2Handler = createSealedHandler(b2Specs, b2HandlerOpts);
+assert<Equal<typeof b2Handler, (request: Request) => Promise<Response>>>();
+
 export {
   b1Connect,
   b1Exec,
+  b2EndpointOpts,
+  b2ClientOpts,
+  b2SealOpts,
+  b2HandlerOpts,
+  b2Handler,
   forged,
   staleManifest,
   manifest,

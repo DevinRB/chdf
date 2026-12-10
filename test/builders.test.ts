@@ -359,6 +359,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     bindSealedParams: [() => sealedLib, sealedEntrySample, { s: "a" }],
     createEndpointTransport: [() => sealedLib, { manifest: sealedSample.manifest, url: "https://example.invalid" }],
     createSealedClient: [() => sealedLib, sealedSample.manifest, { url: "https://example.invalid" }],
+    createSealedHandler: [() => sealedLib, [], { url: "https://example.invalid" }],
     seal: [() => sealLib, { by_s: sealedQueryFrame }, { target: "handlers" }],
     pruneHashes: [() => sealLib, [sealedSample.manifest], []],
     "SealedClient.call": [() => sealedClientSample, "by_s", { s: "a" }],
