@@ -11,7 +11,7 @@ import { connectLocal, createChdbTransport } from "./chdb.ts";
 import { buildConnection, connectImpl as connect, connectionSnapshot } from "./connect.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { formatHumanCount, formatTablePreview } from "./format.ts";
-import { Fr } from "./frame.ts";
+import { Fr, isFrame } from "./frame.ts";
 import { guide, help, searchDocs } from "./guide.ts";
 import { said } from "./info.ts";
 import { toCsv, toJson, toNdjson } from "./io.ts";
@@ -142,7 +142,7 @@ function isLocalFrameLike(v: unknown): v is { head(n?: number): Table; collect()
   return (
     v !== null &&
     typeof v === "object" &&
-    !(v instanceof Fr) &&
+    !isFrame(v) &&
     typeof (v as { head?: unknown }).head === "function" &&
     typeof (v as { collect?: unknown }).collect === "function"
   );
@@ -288,13 +288,13 @@ async function loadQueryModule(entryPath: string): Promise<{
   const mod = (await import(pathToFileURL(resolve(entryPath)).href)) as Record<string, unknown>;
   const parameterOptions = mod["parameterOptions"] as ParameterOptions | undefined;
   const candidate = (mod["queries"] ?? mod["default"]) as unknown;
-  if (candidate && typeof candidate === "object" && !Array.isArray(candidate) && !(candidate instanceof Fr)) {
+  if (candidate && typeof candidate === "object" && !Array.isArray(candidate) && !isFrame(candidate)) {
     return { queries: candidate as Record<string, SealableQuery>, ...(parameterOptions ? { parameterOptions } : {}) };
   }
   const queries: Record<string, SealableQuery> = {};
   for (const [k, v] of Object.entries(mod)) {
     if (k === "parameterOptions" || k === "default") continue;
-    if (v instanceof Fr || typeof v === "function") queries[k] = v as SealableQuery;
+    if (isFrame(v) || typeof v === "function") queries[k] = v as SealableQuery;
   }
   if (!Object.keys(queries).length) fail("E-TYPE", `Module ${entryPath} exported no Frame queries.`);
   return { queries, ...(parameterOptions ? { parameterOptions } : {}) };
@@ -744,7 +744,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         try {
           const raw = queries[alias]!;
           const frame = typeof raw === "function" ? (cat ? raw(cat) : fail("E-TYPE", `${alias} requires --snapshot`)) : raw;
-          if (!(frame instanceof Fr)) fail("E-TYPE", `${alias} is not a Frame.`);
+          if (!isFrame(frame)) fail("E-TYPE", `${alias} is not a Frame.`);
           const compiled = frame.sql(now ? { now } : {});
           const advice = frame.advise();
           const ledger = frame.ledger();
@@ -852,7 +852,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         target = mod[wantedName];
       } else {
         const isRunnable = (v: unknown): boolean =>
-          isTableLike(v) || isLocalFrameLike(v) || v instanceof Fr || typeof v === "function";
+          isTableLike(v) || isLocalFrameLike(v) || isFrame(v) || typeof v === "function";
         for (const [k, v] of Object.entries(mod)) {
           if (k === "parameterOptions" || k === "default") continue;
           if (isRunnable(v)) {
@@ -923,7 +923,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
             frameObj = (frameObj as (c: unknown) => unknown)(conn);
           }
         }
-        if (!(frameObj instanceof Fr)) {
+        if (!isFrame(frameObj)) {
           if (isTableLike(frameObj)) {
             const table = frameObj.numRows > limit ? toLocal(frameObj).head(limit) : frameObj;
             io.stdout(formatTableOutput(table, flags, maxColWidth));
@@ -942,10 +942,18 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         };
         if (boundParams) runnable = runnable.bind(boundParams) as typeof runnable;
 
+        const attachRunnable = (activeConn: Awaited<ReturnType<typeof openConn>>): typeof runnable => {
+          if (runnable instanceof Fr) return activeConn.attach(runnable as never) as unknown as typeof runnable;
+          const rebuilt = (activeConn as unknown as { frame(plan: unknown): typeof runnable }).frame(
+            (runnable as unknown as { toIR(): unknown }).toIR(),
+          );
+          return boundParams ? (rebuilt.bind(boundParams) as typeof runnable) : rebuilt;
+        };
+
         let table: Table;
         if (conn || explicitUrl || explicitLocal) {
           if (!conn) conn = await openConn();
-          const attached = conn.attach(runnable as never) as unknown as typeof runnable;
+          const attached = attachRunnable(conn);
           table = await attached.head(limit);
         } else {
           try {
@@ -953,7 +961,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           } catch (err) {
             if (err instanceof ChdfError && (err.code === "E-OFFLINE" || err.code === "E-DETACHED")) {
               conn = await openConn();
-              const attached = conn.attach(runnable as never) as unknown as typeof runnable;
+              const attached = attachRunnable(conn);
               table = await attached.head(limit);
             } else {
               throw err;

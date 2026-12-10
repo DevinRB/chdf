@@ -102,3 +102,41 @@ test("frames, expressions, and IR root nodes are frozen and immutable", () => {
   assert.ok(Object.isFrozen(trades.toIR().root));
   assert.throws(() => { (trades as unknown as { node: unknown }).node = null; }, TypeError);
 });
+
+test("L1, L10, L11 [fixture]: cross-realm Symbol.for brand guards recognize Fr and ChdfError without violating L1/L2/L10", async () => {
+  const { ChdfError, isChdfError } = await import("../src/errors.ts");
+  const { isFrame } = await import("../src/frame.ts");
+
+  assert.equal(isFrame(trades), true);
+  assert.equal(isFrame(null), false);
+  assert.equal(isFrame({}), false);
+  // Simulated cross-realm Frame branded with Symbol.for("chdf.frame")
+  const foreignFrame = Object.freeze({ [Symbol.for("chdf.frame")]: true });
+  assert.equal(isFrame(foreignFrame), true);
+  assert.equal("then" in trades, false);
+  assert.equal(Object.getPrototypeOf(trades.c), null);
+
+  const realErr = new ChdfError("E-TYPE", "bad input", { suggestion: "fix it", verb: 1, expression: "x + 1" });
+  assert.equal(realErr instanceof ChdfError, true);
+  assert.equal(realErr instanceof Error, true);
+  assert.equal(isChdfError(realErr), true);
+  assert.equal(new Error("plain") instanceof ChdfError, false);
+  assert.equal((null as unknown) instanceof ChdfError, false);
+  assert.equal(isChdfError(undefined), false);
+
+  // Simulated cross-realm ChdfError branded with Symbol.for("chdf.error")
+  const foreignErr = Object.assign(new Error("E-OFFLINE: offline"), {
+    [Symbol.for("chdf.error")]: true,
+    code: "E-OFFLINE",
+    suggestion: "connect first",
+  });
+  assert.equal(isChdfError(foreignErr), true);
+  assert.equal(foreignErr instanceof ChdfError, true);
+
+  // Subclass instanceof still respects its own prototype chain
+  class SubChdfError extends ChdfError {}
+  const sub = new SubChdfError("E-TYPE", "sub");
+  assert.equal(sub instanceof SubChdfError, true);
+  assert.equal(sub instanceof ChdfError, true);
+  assert.equal(realErr instanceof SubChdfError, false);
+});

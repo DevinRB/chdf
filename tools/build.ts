@@ -1,25 +1,29 @@
 // Build script for release-ready npm packaging (`dist/*.js`, `dist/*.d.ts`, executable `dist/cli.js`).
 //
-// Design (decision 0097):
-// - Bundles the 5 shared ESM entry points (`index`, `guide`, `arrow`, `sealed`, `seal`)
-//   with `splitting: true` so shared singletons (`ChdfError`, `codec.ts` Arrow registry, `Ex`, `TableImpl`)
-//   are identical across every sub-path import while `chdf/sealed` stays 100% compiler-free and Arrow-free.
+// Design (decision 0097, #414):
+// - Bundles all shared ESM entry points (`index`, `guide`, `arrow`, `sealed`, `seal`, `packs/*`, `chdb`, `sources`, `io`, `cli`)
+//   with `splitting: true` so shared singletons (`Fr`, `ChdfError`, `codec.ts` Arrow registry, `Ex`, `TableImpl`)
+//   are identical across every sub-path and CLI import while `chdf/sealed` stays 100% compiler-free, Arrow-free, and Node-free.
 // - Preserves `import "./arrow.js"` inside `dist/index.js` so `package.json`'s
 //   `"sideEffects": ["./dist/arrow.js", "./src/arrow.ts"]` retains automatic ArrowStream registration
 //   in downstream bundlers while keeping pure folded exports (`model`, `local`, `source`, `ts`, `exact`)
 //   tree-shakeable when unused.
-// - Bundles `cli.js` as a standalone Node >=22 executable with `#!/usr/bin/env node` and mode 0755.
+// - Strips unused `types.binary` / `types.unary` tables from `dist/guide.js` via `guideTypesTrimPlugin`.
+// - Keeps `dist/cli.js` executable (`#!/usr/bin/env node`, mode 0755) while sharing chunks with `dist/index.js`.
 // - Emits clean `.d.ts` declarations backed by `spec/contracts.ts` (verified on TS 5.0 floor and TS 7.0 current).
 //
 // Usage:
 //   npm run build                  build dist/
-//   node tools/build.ts --verify   build dist/ and verify sealed isolation + all exports
+//   node tools/build.ts --verify   build dist/ and verify sealed isolation + runtime-to-.d.ts export parity
 
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { build, type Plugin } from "esbuild";
+import ts from "ts-floor";
+import { guideTypesTrimPlugin } from "./budgets.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const DIST = resolve(ROOT, "dist");
@@ -119,7 +123,8 @@ function emitPackDeclarations(): void {
         .trim();
       sections.push(rewrittenBody);
 
-      const finalDts = `${sections.filter(Boolean).join("\n\n")}\n`;
+      const rawFinal = `${sections.filter(Boolean).join("\n\n")}\n`;
+      const finalDts = /(?:^|\n)export\s*\{\s*\};\s*$/.test(rawFinal) ? rawFinal : `${rawFinal}export {};\n`;
 
       // Verify zero dangling relative imports and preserved JSDoc blocks.
       for (const m of finalDts.matchAll(/\bfrom\s+["']([^"']+)["']/g)) {
@@ -154,13 +159,32 @@ const preserveArrowSideEffectPlugin: Plugin = {
         ? { path: "./arrow.js", external: true }
         : null,
     );
+    // Keep `dist/cli.js` importing root subpath entry points (`./io.js`, `./guide.js`, `./seal.js`,
+    // `./chdb.js`, `./sources.js`) directly so `src/io.ts` stays at `dist/io.js` (preserving its
+    // `./arrow.js` side-effect edge) while `cli.js` still shares `Fr`/`ChdfError` chunks with `index.js`.
+    const CLI_ROOT_SUBPATHS: Readonly<Record<string, string>> = {
+      "./io.ts": "./io.js",
+      "./guide.ts": "./guide.js",
+      "./seal.ts": "./seal.js",
+      "./chdb.ts": "./chdb.js",
+      "./sources.ts": "./sources.js",
+    };
+    b.onResolve({ filter: /^\.\/(?:io|guide|seal|chdb|sources)\.ts$/ }, (args) => {
+      if (!args.importer.endsWith("/src/cli.ts") && !args.importer.endsWith("\\src\\cli.ts")) return null;
+      const mapped = CLI_ROOT_SUBPATHS[args.path];
+      return mapped ? { path: mapped, external: true } : null;
+    });
   },
 };
 
 function emitDeclarations(): void {
   // 1. Copy authoritative contracts as dist/contracts.d.ts (verified on TS 5.0.4 and TS 7.0.2).
+  // Append `export {};` so internal non-exported helper types never leak as public exports (#414).
   const contractsSrc = readFileSync(resolve(ROOT, "spec/contracts.ts"), "utf8");
-  writeFileSync(resolve(DIST, "contracts.d.ts"), contractsSrc);
+  const contractsDts = /(?:^|\n)export\s*\{\s*\};\s*$/.test(contractsSrc)
+    ? contractsSrc
+    : `${contractsSrc.trimEnd()}\nexport {};\n`;
+  writeFileSync(resolve(DIST, "contracts.d.ts"), contractsDts);
 
   // 2. Core entry point: `chdf` (exports all contract types + core and folded runtime values).
   writeFileSync(
@@ -170,10 +194,26 @@ export type * from "./contracts.js";
 
 export declare class ChdfError extends Error {
   readonly code: C.ErrorCode;
-  readonly fix: string;
-  readonly suggestion?: string;
+  readonly suggestion: string;
+  readonly verb?: number;
+  readonly path?: C.NodePath;
+  readonly expression?: string;
+  readonly server?: { readonly code: number; readonly message: string; readonly queryId: string };
+  readonly estimate?: C.Estimate;
   readonly cause?: unknown;
-  constructor(code: C.ErrorCode, message: string, options?: { readonly suggestion?: string; readonly cause?: unknown });
+  constructor(
+    code: C.ErrorCode,
+    message: string,
+    options?: {
+      readonly suggestion?: string;
+      readonly verb?: number;
+      readonly path?: C.NodePath;
+      readonly expression?: string;
+      readonly server?: { readonly code: number; readonly message: string; readonly queryId: string };
+      readonly estimate?: C.Estimate;
+      readonly cause?: unknown;
+    },
+  );
 }
 
 export declare const t: C.TypeSpecs;
@@ -191,6 +231,7 @@ export declare const loadPlan: typeof C.loadPlan;
 export declare const catalog: typeof C.catalog;
 export declare const lit: typeof C.lit;
 export declare const ago: typeof C.ago;
+export declare const now: typeof C.now;
 export declare const when: typeof C.when;
 export declare const dictGet: typeof C.dictGet;
 export declare const law: typeof C.law;
@@ -408,10 +449,35 @@ export default init;
   Transport,
 } from "./contracts.js";
 
+export interface ChdbSessionLike {
+  query(sql: string, format?: string): string;
+  queryAsync(sql: string, opts?: { readonly format?: string; readonly signal?: AbortSignal }): Promise<{
+    bytes(): Uint8Array;
+    readonly elapsed: number;
+    readonly rowsRead: number;
+    readonly bytesRead: number;
+  }>;
+  queryBindAsync(
+    sql: string,
+    params: Record<string, unknown>,
+    opts?: { readonly format?: string; readonly signal?: AbortSignal },
+  ): Promise<{
+    bytes(): Uint8Array;
+    readonly elapsed: number;
+    readonly rowsRead: number;
+    readonly bytesRead: number;
+  }>;
+  cleanup?(): void;
+}
+
+export interface ChdbModuleLike {
+  readonly Session: new (path?: string) => ChdbSessionLike;
+}
+
 export interface ChdbTransportOptions {
   readonly path?: string;
   readonly settings?: Readonly<Record<string, string>>;
-  readonly chdbModule?: unknown;
+  readonly chdbModule?: ChdbModuleLike;
 }
 
 export interface ChdbTransport extends Transport {
@@ -422,7 +488,7 @@ export interface ChdbTransport extends Transport {
 export interface ConnectLocalOptions extends Omit<ConnectOptions, "url" | "transport" | "auth"> {
   readonly path?: string;
   readonly settings?: Readonly<Record<string, string>>;
-  readonly chdbModule?: unknown;
+  readonly chdbModule?: ChdbModuleLike;
 }
 
 export declare function createChdbTransport(options?: ChdbTransportOptions): ChdbTransport;
@@ -660,7 +726,8 @@ export async function buildDist(): Promise<{
   rmSync(DIST, { recursive: true, force: true });
   mkdirSync(DIST, { recursive: true });
 
-  // 1. Shared ESM build (`splitting: true` shares singletons like ChdfError & codec registry).
+  // 1. Shared ESM build (`splitting: true` shares singletons like Fr, ChdfError & codec registry
+  //    across every subpath AND `dist/cli.js`, #414).
   const shared = await build({
     entryPoints: {
       index: resolve(ROOT, "src/index.ts"),
@@ -675,6 +742,7 @@ export async function buildDist(): Promise<{
       chdb: resolve(ROOT, "src/chdb.ts"),
       sources: resolve(ROOT, "src/sources.ts"),
       io: resolve(ROOT, "src/io.ts"),
+      cli: resolve(ROOT, "src/cli.ts"),
     },
     outdir: DIST,
     chunkNames: "chunks/[name]-[hash]",
@@ -685,27 +753,14 @@ export async function buildDist(): Promise<{
     platform: "neutral",
     mainFields: ["module", "main"],
     external: ["node:*", "chdb"],
-    plugins: [preserveArrowSideEffectPlugin],
+    plugins: [preserveArrowSideEffectPlugin, guideTypesTrimPlugin],
     sourcemap: true,
     metafile: true,
     logLevel: "warning",
   });
-
-  // 2. Executable Node CLI (`chdf` bin).
-  await build({
-    entryPoints: [resolve(ROOT, "src/cli.ts")],
-    outfile: resolve(DIST, "cli.js"),
-    bundle: true,
-    format: "esm",
-    target: "node22",
-    platform: "node",
-    external: ["node:*", "chdb"],
-    sourcemap: true,
-    logLevel: "warning",
-  });
   chmodSync(resolve(DIST, "cli.js"), 0o755);
 
-  // 3. TypeScript Language Service Plugin (`@chdf/chdf/ts-plugin`, both ESM and CJS for tsserver).
+  // 2. TypeScript Language Service Plugin (`@chdf/chdf/ts-plugin`, both ESM and CJS for tsserver).
   await build({
     entryPoints: [resolve(ROOT, "src/ts-plugin.ts")],
     outfile: resolve(DIST, "ts-plugin.js"),
@@ -730,54 +785,231 @@ export async function buildDist(): Promise<{
     logLevel: "warning",
   });
 
-  // 4. Declarations (`dist/*.d.ts`).
+  // 3. Declarations (`dist/*.d.ts`).
   emitDeclarations();
 
-  // Verify `dist/sealed.js` and its transitive chunk imports contain zero compiler modules AND zero Arrow/Flechette modules.
+  // Verify `dist/sealed.js` and its transitive chunk imports contain zero compiler modules,
+  // zero Arrow/Flechette modules, and zero `node:*` built-ins; and `dist/index.js` contains zero `node:*` built-ins.
   const outputs = shared.metafile.outputs;
-  const visited = new Set<string>();
-  const queue = ["dist/sealed.js"];
-  let sealedCompilerFree = true;
-  let sealedArrowFree = true;
-  const badCompiler: string[] = [];
-  const badArrow: string[] = [];
-  while (queue.length > 0) {
-    const cur = queue.pop()!;
-    if (visited.has(cur)) continue;
-    visited.add(cur);
-    const meta = outputs[cur];
-    if (!meta) continue;
-    for (const inp of Object.keys(meta.inputs)) {
-      if (SEALED_FORBIDDEN_COMPILER.some((mod) => inp.endsWith(mod))) {
-        sealedCompilerFree = false;
-        badCompiler.push(inp);
-      }
-      if (inp.endsWith("src/arrow.ts") || /flechette/i.test(inp)) {
-        sealedArrowFree = false;
-        badArrow.push(inp);
-      }
-    }
-    for (const imp of meta.imports) {
-      if (imp.kind === "import-statement") {
-        if (imp.external) {
-          if (imp.path === "./arrow.js" || /arrow|flechette/i.test(imp.path)) {
-            sealedArrowFree = false;
-            badArrow.push(imp.path);
-          }
-        } else {
-          queue.push(imp.path);
+  const walkGraph = (entry: string): { readonly inputs: Set<string>; readonly externals: Set<string> } => {
+    const visited = new Set<string>();
+    const inputs = new Set<string>();
+    const externals = new Set<string>();
+    const queue = [entry];
+    while (queue.length > 0) {
+      const cur = queue.pop()!;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      const meta = outputs[cur];
+      if (!meta) continue;
+      for (const inp of Object.keys(meta.inputs)) inputs.add(inp);
+      for (const imp of meta.imports) {
+        if (imp.kind === "import-statement") {
+          if (imp.external) externals.add(imp.path);
+          else queue.push(imp.path);
         }
       }
     }
-  }
+    return { inputs, externals };
+  };
+
+  const sealedGraph = walkGraph("dist/sealed.js");
+  const badCompiler = [...sealedGraph.inputs].filter((inp) => SEALED_FORBIDDEN_COMPILER.some((mod) => inp.endsWith(mod)));
+  const badArrow = [
+    ...[...sealedGraph.inputs].filter((inp) => inp.endsWith("src/arrow.ts") || /flechette/i.test(inp)),
+    ...[...sealedGraph.externals].filter((p) => p === "./arrow.js" || /arrow|flechette/i.test(p)),
+  ];
+  const badSealedNode = [...sealedGraph.externals].filter((p) => p.startsWith("node:"));
+  const sealedCompilerFree = badCompiler.length === 0;
+  const sealedArrowFree = badArrow.length === 0;
   if (!sealedCompilerFree) {
     throw new Error(`dist/sealed.js pulled in compiler modules: ${badCompiler.join(", ")}`);
   }
   if (!sealedArrowFree) {
     throw new Error(`dist/sealed.js pulled in Arrow/Flechette modules: ${badArrow.join(", ")}`);
   }
+  if (badSealedNode.length > 0) {
+    throw new Error(`dist/sealed.js pulled in Node built-ins: ${badSealedNode.join(", ")}`);
+  }
+
+  const indexGraph = walkGraph("dist/index.js");
+  const badIndexNode = [...indexGraph.externals].filter((p) => p.startsWith("node:"));
+  if (badIndexNode.length > 0) {
+    throw new Error(`dist/index.js pulled in Node built-ins: ${badIndexNode.join(", ")}`);
+  }
 
   return { files: Object.keys(outputs), sealedCompilerFree, sealedArrowFree };
+}
+
+/** Extract runtime value export names from a `.d.ts` file (ignoring `export type` and `interface`/`type` declarations). */
+function collectDtsValueExports(dtsPath: string, seen = new Set<string>()): Set<string> {
+  const abs = resolve(dtsPath);
+  if (seen.has(abs)) return new Set();
+  seen.add(abs);
+  const src = readFileSync(abs, "utf8");
+  const sf = ts.createSourceFile(abs, src, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
+  const names = new Set<string>();
+  const hasMod = (node: ts.HasModifiers, kind: ts.SyntaxKind): boolean =>
+    Boolean(ts.getModifiers(node)?.some((m) => m.kind === kind));
+
+  for (const stmt of sf.statements) {
+    if (ts.isVariableStatement(stmt) && hasMod(stmt, ts.SyntaxKind.ExportKeyword)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name)) names.add(decl.name.text);
+      }
+    } else if (ts.isFunctionDeclaration(stmt) && hasMod(stmt, ts.SyntaxKind.ExportKeyword)) {
+      if (hasMod(stmt, ts.SyntaxKind.DefaultKeyword)) names.add("default");
+      else if (stmt.name) names.add(stmt.name.text);
+    } else if (ts.isClassDeclaration(stmt) && hasMod(stmt, ts.SyntaxKind.ExportKeyword)) {
+      if (hasMod(stmt, ts.SyntaxKind.DefaultKeyword)) names.add("default");
+      else if (stmt.name) names.add(stmt.name.text);
+    } else if (ts.isEnumDeclaration(stmt) && hasMod(stmt, ts.SyntaxKind.ExportKeyword)) {
+      names.add(stmt.name.text);
+    } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+      names.add("default");
+    } else if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly) {
+      if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+        for (const el of stmt.exportClause.elements) {
+          if (!el.isTypeOnly) names.add(el.name.text);
+        }
+      } else if (!stmt.exportClause && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        const target = stmt.moduleSpecifier.text.replace(/\.js$/, ".d.ts");
+        for (const n of collectDtsValueExports(resolve(abs, "..", target), seen)) names.add(n);
+      }
+    }
+  }
+  return names;
+}
+
+/**
+ * Verify built `dist/` artifacts (#376, #414):
+ * 1. Exact runtime-to-`.d.ts` export parity across every `package.json` subpath export.
+ * 2. Module scoping (`export {};`) on `dist/contracts.d.ts` and `dist/packs/*.d.ts`.
+ * 3. `dist/cli.js` executable shebang, permissions, and shared chunks with `dist/index.js`.
+ * 4. Type-check `{ now, ChdfError }` from `dist/index.js` and `ChdbModuleLike`/`ChdbSessionLike` from `dist/chdb.js` on TS 5.0 and TS 7.0.
+ */
+export async function verifyDist(): Promise<{ readonly subpathsChecked: number }> {
+  const pkg = JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf8")) as {
+    readonly exports: Readonly<Record<string, { readonly types: string; readonly import: string }>>;
+  };
+
+  let subpathsChecked = 0;
+  for (const [subpath, target] of Object.entries(pkg.exports)) {
+    const jsPath = resolve(ROOT, target.import);
+    const dtsPath = resolve(ROOT, target.types);
+    const mod = (await import(`${pathToFileURL(jsPath).href}?verify=${Date.now()}`)) as Record<string, unknown>;
+    const runtimeNames = new Set(Object.keys(mod));
+    const dtsNames = collectDtsValueExports(dtsPath);
+
+    const missingInDts = [...runtimeNames].filter((n) => !dtsNames.has(n)).sort();
+    const extraInDts = [...dtsNames].filter((n) => !runtimeNames.has(n)).sort();
+    if (missingInDts.length > 0 || extraInDts.length > 0) {
+      throw new Error(
+        `Export parity mismatch for ${subpath} (${target.import} vs ${target.types}):` +
+          (missingInDts.length ? ` missing in .d.ts: [${missingInDts.join(", ")}]` : "") +
+          (extraInDts.length ? ` missing at runtime: [${extraInDts.join(", ")}]` : ""),
+      );
+    }
+    subpathsChecked++;
+  }
+
+  for (const rel of ["contracts.d.ts", ...PACK_NAMES.map((n) => `packs/${n}.d.ts`)]) {
+    const text = readFileSync(resolve(DIST, rel), "utf8");
+    if (!/(?:^|\n)export\s*\{\s*\};\s*$/.test(text)) {
+      throw new Error(`dist/${rel} must end with \`export {};\` so internal helper types do not leak.`);
+    }
+  }
+
+  const cliPath = resolve(DIST, "cli.js");
+  const cliText = readFileSync(cliPath, "utf8");
+  if (!cliText.startsWith("#!/usr/bin/env node\n")) {
+    throw new Error("dist/cli.js must start with #!/usr/bin/env node");
+  }
+  if ((statSync(cliPath).mode & 0o111) === 0) {
+    throw new Error("dist/cli.js must have executable permission bits (0755)");
+  }
+  if (!cliText.includes("./chunks/")) {
+    throw new Error("dist/cli.js must import shared chunks from ./chunks/ to share Fr and ChdfError with dist/index.js");
+  }
+  if (/\bclass\s+(?:Fr|ChdfError)\b/.test(cliText)) {
+    throw new Error("dist/cli.js must not bundle a private copy of Fr or ChdfError");
+  }
+
+  const guideText = readFileSync(resolve(DIST, "guide.js"), "utf8");
+  if (guideText.includes('"binary":') || guideText.includes('"unary":')) {
+    throw new Error("dist/guide.js must not bundle unused types.binary / types.unary tables");
+  }
+
+  const tmpDir = mkdtempSync(join(tmpdir(), "chdf-verify-dts-"));
+  try {
+    writeFileSync(join(tmpDir, "package.json"), JSON.stringify({ name: "verify-dts", type: "module" }), "utf8");
+    const indexSpecifier = resolve(DIST, "index.js").replace(/\\/g, "/");
+    const chdbSpecifier = resolve(DIST, "chdb.js").replace(/\\/g, "/");
+    writeFileSync(
+      join(tmpDir, "check.ts"),
+      `import { now, ChdfError } from ${JSON.stringify(indexSpecifier)};
+import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions } from ${JSON.stringify(chdbSpecifier)};
+
+const tNow = now();
+const err = new ChdfError("E-SERVER", "boom", {
+  suggestion: "try again",
+  verb: 2,
+  expression: "r.x.add(1)",
+  server: { code: 62, message: "syntax", queryId: "q-1" },
+});
+const suggestion: string = err.suggestion;
+const verb: number | undefined = err.verb;
+const exprText: string | undefined = err.expression;
+const srv: { readonly code: number; readonly message: string; readonly queryId: string } | undefined = err.server;
+const est = err.estimate;
+const path = err.path;
+// @ts-expect-error ChdfError does not have a \`fix\` property (#414)
+const badFix = err.fix;
+
+const mod: ChdbModuleLike | undefined = undefined;
+const sess: ChdbSessionLike | undefined = undefined;
+const tOpts: ChdbTransportOptions = { chdbModule: mod };
+const cOpts: ConnectLocalOptions = { chdbModule: mod };
+void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts];
+`,
+      "utf8",
+    );
+    writeFileSync(
+      join(tmpDir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          noEmit: true,
+          strict: true,
+          target: "es2022",
+          module: "nodenext",
+          moduleResolution: "nodenext",
+          lib: ["es2022", "dom"],
+          skipLibCheck: false,
+        },
+        files: ["check.ts"],
+      }),
+      "utf8",
+    );
+    for (const [label, tscBin] of [
+      ["TS 5.0 (floor)", resolve(ROOT, "node_modules/ts-floor/bin/tsc")],
+      ["TS 7.0 (current)", resolve(ROOT, "node_modules/typescript/bin/tsc")],
+    ] as const) {
+      try {
+        execFileSync(process.execPath, [tscBin, "-p", join(tmpDir, "tsconfig.json"), "--pretty", "false"], {
+          cwd: tmpDir,
+          encoding: "utf8",
+          stdio: "pipe",
+        });
+      } catch (err: unknown) {
+        const e = err as { stdout?: string; stderr?: string };
+        throw new Error(`dist declaration verify failed on ${label}:\n${e.stdout ?? ""}\n${e.stderr ?? ""}`);
+      }
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  return { subpathsChecked };
 }
 
 if (import.meta.main) {
@@ -785,6 +1017,14 @@ if (import.meta.main) {
   const res = await buildDist();
   const ms = Math.round(performance.now() - t0);
   console.log(
-    `Built dist/ in ${ms} ms (${res.files.length} shared outputs + cli + declarations; sealed compiler-free: ${res.sealedCompilerFree}, arrow-free: ${res.sealedArrowFree}).`,
+    `Built dist/ in ${ms} ms (${res.files.length} shared outputs + declarations; sealed compiler-free: ${res.sealedCompilerFree}, arrow-free: ${res.sealedArrowFree}).`,
   );
+  if (process.argv.includes("--verify")) {
+    const v0 = performance.now();
+    const verified = await verifyDist();
+    const vms = Math.round(performance.now() - v0);
+    console.log(
+      `Verified dist/ in ${vms} ms (${verified.subpathsChecked} subpath exports matched .d.ts 1:1; CLI shared chunks, TS 5.0 & TS 7.0 checks passed).`,
+    );
+  }
 }

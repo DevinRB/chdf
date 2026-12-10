@@ -25,11 +25,14 @@ import { known, loadPlan, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { NONE, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
 import { NO_PROOF, ledgerOf, meets, prove, type Proof } from "./evidence.ts";
-import { FRAME_BRAND, registerFramePinned } from "./semantics.ts";
+import { FRAME_BRAND, isFrame as isFrameBrand, registerFramePinned } from "./semantics.ts";
 import { rawQuerySourceKey, sourceKey, userName, type Col, type Compiled } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
 import { ANY, castOneSide, comparable, fullKeyType, isNumeric, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration } from "./value.ts";
+
+/** Cross-realm Frame brand guard using `Symbol.for("chdf.frame")` alongside `instanceof Fr`. */
+export const isFrame = (value: unknown): value is Fr => value instanceof Fr || isFrameBrand(value);
 
 type Namespace = Readonly<Record<string, Ex>>;
 type Builder<T> = (...rows: readonly Namespace[]) => T;

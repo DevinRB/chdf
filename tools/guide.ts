@@ -7,7 +7,7 @@
 import { gzipSync } from "node:zlib";
 import { build } from "esbuild";
 import { guide, help, searchDocs } from "../src/guide.ts";
-import { ENTRY_POINTS, bundleEntry, gzipBytes } from "./budgets.ts";
+import { ENTRY_POINTS, bundleEntry, guideTypesTrimPlugin, gzipBytes } from "./budgets.ts";
 
 export interface GuideSize {
   /** UTF-16 code units (`guide().length`). */
@@ -35,7 +35,7 @@ const data = (inputs: Readonly<Record<string, { readonly bytesInOutput: number }
 export async function guideSize(): Promise<GuideSize> {
   const text = guide();
   const [core, entry] = await Promise.all([bundleEntry("core"), bundleEntry("guide")]);
-  const both = await build({ stdin: { contents: `export * from "./${ENTRY_POINTS.core}";\nexport * from "./${ENTRY_POINTS.guide}";`, resolveDir: root, loader: "ts" }, bundle: true, minify: true, format: "esm", target: "es2022", platform: "neutral", mainFields: ["module", "main"], write: false, logLevel: "silent" });
+  const both = await build({ stdin: { contents: `export * from "./${ENTRY_POINTS.core}";\nexport * from "./${ENTRY_POINTS.guide}";`, resolveDir: root, loader: "ts" }, bundle: true, minify: true, format: "esm", target: "es2022", platform: "neutral", mainFields: ["module", "main"], plugins: [guideTypesTrimPlugin], write: false, logLevel: "silent" });
   return {
     chars: text.length,
     tokens: Math.round(text.length / 4),

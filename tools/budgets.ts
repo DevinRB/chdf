@@ -15,7 +15,7 @@
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
-import { build, type Metafile } from "esbuild";
+import { build, type Metafile, type Plugin } from "esbuild";
 import { hintUnions, wideCatalog, wideTable } from "./widecatalog.ts";
 
 // ---------------------------------------------------------------------------
@@ -124,6 +124,22 @@ export function verdict(budgets: readonly Budget[], measured: Readonly<Record<st
 export const ENTRY_POINTS = { core: "src/index.ts", guide: "src/guide.ts", arrow: "src/arrow.ts", sealed: "src/sealed.ts" } as const;
 export type EntryPoint = keyof typeof ENTRY_POINTS;
 
+/**
+ * `src/guide.ts` uses only `types` and `operators` from `spec/data/types.json`, not the large
+ * `binary` / `unary` promotion tables. Node ESM JSON modules expose only `default`, so bundling
+ * `types.json` verbatim retains ~1.3 kB gz of dead tables; this plugin strips them during bundling
+ * while keeping `spec/data/types.json` as the single normative source.
+ */
+export const guideTypesTrimPlugin: Plugin = {
+  name: "trim-guide-types-json",
+  setup(b) {
+    b.onLoad({ filter: /spec[/\\]data[/\\]types\.json$/ }, (args) => {
+      const raw = JSON.parse(readFileSync(args.path, "utf8")) as { readonly types: unknown; readonly operators: unknown };
+      return { contents: JSON.stringify({ types: raw.types, operators: raw.operators }), loader: "json" };
+    });
+  },
+};
+
 /** Bundles a single entry point as a minified ESM module. */
 export async function bundleEntry(entry: EntryPoint): Promise<{ readonly code: Uint8Array; readonly metafile: Metafile }> {
   const bundle = await build({
@@ -134,6 +150,7 @@ export async function bundleEntry(entry: EntryPoint): Promise<{ readonly code: U
     target: "es2022",
     platform: "neutral",
     mainFields: ["module", "main"],
+    plugins: entry === "guide" ? [guideTypesTrimPlugin] : [],
     write: false,
     metafile: true,
     logLevel: "silent",

@@ -9,14 +9,14 @@
 //   6. TypeScript 5.0 (floor) and TypeScript 7.0 (current) type-checking against emitted `.d.ts` files.
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { build as esbuild } from "esbuild";
-import { buildDist } from "../tools/build.ts";
+import { buildDist, verifyDist } from "../tools/build.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const PKG_VERSION = (JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string }).version;
@@ -25,6 +25,8 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
   const built = await buildDist();
   assert.equal(built.sealedCompilerFree, true, "dist/sealed.js must carry zero compiler modules");
   assert.equal(built.sealedArrowFree, true, "dist/sealed.js must carry zero Arrow/Flechette modules");
+  const verified = await verifyDist();
+  assert.equal(verified.subpathsChecked, 13, "verifyDist() must verify all 13 package.json subpath exports");
 
   const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-pack-smoke-"));
   try {
@@ -570,6 +572,53 @@ console.log("CONSUMER_ESM_OK");
     assert.match(symlinkOut, /^\s+pull\s+/m);
     assert.match(symlinkOut, /^\s+seal\s+/m);
 
+    // 4b. Unpacked consumer CLI check/seal/run against `@chdf/chdf` (`dist/index.js` + `dist/cli.js` shared chunks, #414).
+    const cliQueriesPath = join(consumer, "cli-queries.mjs");
+    writeFileSync(
+      cliQueriesPath,
+      `import { desc, now, param, t, tableRef, toLocal } from "@chdf/chdf";
+import { fromCsv } from "@chdf/chdf/io";
+
+export const recent = tableRef("market", "trades", {
+  sym: t.String,
+  ts: t.DateTime64(3, "UTC"),
+  price: t.Float64,
+})
+  .filter((r) => [r.sym.eq(param("sym", t.String)), r.ts.le(now())])
+  .select("sym", "price");
+
+export const localTop = toLocal(fromCsv("sym,price\\nAAPL,185\\nNVDA,130\\nMSFT,420\\n"))
+  .filter((r) => r.price.ge(150))
+  .sortBy(desc("price"));
+`,
+      "utf8",
+    );
+    const checkOut = execFileSync(binLink, ["check", cliQueriesPath, "--now", "2026-10-05T14:30:00Z"], {
+      cwd: consumer,
+      encoding: "utf8",
+    });
+    assert.match(checkOut, /ok\s+recent\s+plan=/, checkOut);
+    assert.match(checkOut, /Checked 1 query\(ies\): 1 ok, 0 failed\./, checkOut);
+
+    const sealOutDir = join(consumer, "sealed-out");
+    const sealOut = execFileSync(binLink, ["seal", cliQueriesPath, "--target", "handlers", "--out", sealOutDir], {
+      cwd: consumer,
+      encoding: "utf8",
+    });
+    assert.match(sealOut, /Sealed 1 query\(ies\) \[handlers\]/, sealOut);
+    assert.equal(existsSync(join(sealOutDir, "manifest.json")), true);
+    assert.equal(existsSync(join(sealOutDir, "handlers.xml")), true);
+
+    const runLocalOut = execFileSync(binLink, ["run", cliQueriesPath, "localTop", "--json"], {
+      cwd: consumer,
+      encoding: "utf8",
+    });
+    const runLocalRows = JSON.parse(runLocalOut) as { sym: string; price: number }[];
+    assert.deepEqual(
+      runLocalRows.map((r) => r.sym),
+      ["MSFT", "AAPL"],
+    );
+
     // 5a. Browser esbuild bundle of browser-safe entry points (`@chdf/chdf`, `@chdf/chdf/sealed`, `@chdf/chdf/arrow`).
     writeFileSync(
       join(consumer, "browser-entry.js"),
@@ -649,6 +698,7 @@ export { walkArrowStream } from "@chdf/chdf/arrow";
   count,
   createModel,
   exact,
+  now,
   param,
   parseSource,
   summarize,
@@ -662,6 +712,7 @@ export { walkArrowStream } from "@chdf/chdf/arrow";
   type SchemaOfSpec,
   type Table,
 } from "@chdf/chdf";
+import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions } from "@chdf/chdf/chdb";
 import { guide } from "@chdf/chdf/guide";
 import {
   arrowCodec,
@@ -1269,8 +1320,30 @@ const futCotStatic = futBars.pipe(cotIndex({ long: "long_pos", short: "short_pos
 const _futCotOk: AssertNotDynamic<typeof futCotStatic> = true;
 const futCotDown = futCotStatic.assign((r) => ({ s: r.cot_cot_index.add(r.cot_net_pct_oi).add(r.close) }));
 
+// #376, #414: verify now(), ChdfError runtime-matched shape, and typed ChdbModuleLike/ChdbSessionLike.
+const nowExpr = now();
+const errSample = new ChdfError("E-SERVER", "boom", {
+  suggestion: "retry",
+  verb: 1,
+  expression: "r.price.add(1)",
+  server: { code: 62, message: "syntax", queryId: "q-smoke" },
+});
+const errSuggestion: string = errSample.suggestion;
+const errServer = errSample.server;
+const errExpr: string | undefined = errSample.expression;
+const errVerb: number | undefined = errSample.verb;
+const errPath = errSample.path;
+const errEst = errSample.estimate;
+// @ts-expect-error ChdfError has no \`fix\` property (#414)
+const errNoFix = errSample.fix;
+const chdbMod: ChdbModuleLike | undefined = undefined;
+const chdbSess: ChdbSessionLike | undefined = undefined;
+const chdbTOpts: ChdbTransportOptions = { chdbModule: chdbMod };
+const chdbCOpts: ConnectLocalOptions = { chdbModule: chdbMod };
+
 void [
   ChdfError, compiled, bars, g, m, arrowCodec, useLocal, end, at, framingErr, createArrowBatchDecoder,
+  nowExpr, errSuggestion, errServer, errExpr, errVerb, errPath, errEst, errNoFix, chdbSess, chdbTOpts, chdbCOpts,
   qf, qfCheck, qfPiped, otel, otelCheck, macro, macroCheck, futures, futuresCheck,
   wideExprCheck, otelWide,
   _qfStaticOk, qfDownstream, _qfTailAggsOk, qfTailAggs, _qfCvarOk, qfCvarDown, _qfPortOk, qfPortDown, _qfStressOk, qfStressDown, _qfExecOk, qfExecDown,
@@ -1310,6 +1383,102 @@ void [
         assert.fail(`${label} type-check failed:\n${e.stdout ?? ""}\n${e.stderr ?? ""}`);
       }
     }
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("L1, L10, L11 [fixture]: dist/cli.js check, seal, and run operate on frames imported from dist/index.js with shared Fr and ChdfError (#414)", async () => {
+  const cliJs = resolve(ROOT, "dist/cli.js");
+  if (!existsSync(cliJs)) await buildDist();
+
+  const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-dist-cli-e2e-"));
+  try {
+    const distIndex = resolve(ROOT, "dist/index.js").replace(/\\/g, "/");
+    const distChdb = resolve(ROOT, "dist/chdb.js").replace(/\\/g, "/");
+    const distSources = resolve(ROOT, "dist/sources.js").replace(/\\/g, "/");
+    const distIo = resolve(ROOT, "dist/io.js").replace(/\\/g, "/");
+    const csvPath = join(work, "ticks.csv");
+    writeFileSync(csvPath, "sym,px,qty\nAAPL,100,10\nMSFT,200,5\nNVDA,300,20\n", "utf8");
+
+    const queriesPath = join(work, "queries.mjs");
+    writeFileSync(
+      queriesPath,
+      [
+        `import { desc, now, param, t, tableRef, toLocal } from ${JSON.stringify(distIndex)};`,
+        `import { fromCsv } from ${JSON.stringify(distIo)};`,
+        `export const offlineQuery = tableRef("market", "trades", { sym: t.String, ts: t.DateTime64(3, "UTC"), px: t.Float64 })`,
+        `  .filter((r) => [r.sym.eq(param("sym", t.String)), r.ts.le(now())])`,
+        `  .select("sym", "px");`,
+        `export const localQuery = toLocal(fromCsv("sym,px\\nAAPL,100\\nMSFT,200\\nNVDA,300\\n")).filter((r) => r.px.ge(150)).sortBy(desc("px"));`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const livePath = join(work, "live.mjs");
+    writeFileSync(
+      livePath,
+      [
+        `import { desc, param, t } from ${JSON.stringify(distIndex)};`,
+        `import { connectLocal } from ${JSON.stringify(distChdb)};`,
+        `import { fileExpr, openSource } from ${JSON.stringify(distSources)};`,
+        `const conn = await connectLocal();`,
+        `const src = await openSource(conn, fileExpr(${JSON.stringify(csvPath)}));`,
+        `export const highPx = src.filter((r) => r.px.ge(param("minPx", t.Float64))).sortBy(desc("px"));`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    // 1. `node dist/cli.js check` recognizes Frame imported from `dist/index.js`
+    const checkOut = execFileSync(process.execPath, [cliJs, "check", queriesPath, "--now", "2026-10-05T14:30:00Z"], {
+      cwd: work,
+      encoding: "utf8",
+    });
+    assert.match(checkOut, /ok\s+offlineQuery\s+plan=/, checkOut);
+    assert.match(checkOut, /Checked 1 query\(ies\): 1 ok, 0 failed\./, checkOut);
+
+    // 2. `node dist/cli.js seal` seals Frame imported from `dist/index.js`
+    const sealedDir = join(work, "sealed");
+    const sealOut = execFileSync(process.execPath, [cliJs, "seal", queriesPath, "--target", "endpoints", "--out", sealedDir], {
+      cwd: work,
+      encoding: "utf8",
+    });
+    assert.match(sealOut, /Sealed 1 query\(ies\) \[endpoints\]/, sealOut);
+    const manifest = JSON.parse(readFileSync(join(sealedDir, "manifest.json"), "utf8")) as { queries: { alias: string }[] };
+    assert.deepEqual(
+      manifest.queries.map((q) => q.alias),
+      ["offlineQuery"],
+    );
+
+    // 3. `node dist/cli.js run` executes LocalFrame and live chdb Frame imported from `dist/index.js`
+    const localOut = execFileSync(process.execPath, [cliJs, "run", queriesPath, "localQuery", "--json"], {
+      cwd: work,
+      encoding: "utf8",
+    });
+    assert.deepEqual(
+      (JSON.parse(localOut) as { sym: string }[]).map((r) => r.sym),
+      ["NVDA", "MSFT"],
+    );
+
+    const liveOut = execFileSync(process.execPath, [cliJs, "run", livePath, "highPx", "--param", "minPx=150", "--json"], {
+      cwd: work,
+      encoding: "utf8",
+    });
+    assert.deepEqual(
+      (JSON.parse(liveOut) as { sym: string }[]).map((r) => r.sym),
+      ["NVDA", "MSFT"],
+    );
+
+    // 4. `node dist/cli.js run` catches `ChdfError` (`E-OFFLINE`) cleanly on an offline Frame without CHDF_URL
+    const env = { ...process.env };
+    delete env["CHDF_URL"];
+    const offlineRun = spawnSync(process.execPath, [cliJs, "run", queriesPath, "offlineQuery"], {
+      cwd: work,
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(offlineRun.status, 1);
+    assert.match(offlineRun.stderr, /E-OFFLINE.*--url/i, offlineRun.stderr);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
