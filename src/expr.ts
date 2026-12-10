@@ -1312,7 +1312,7 @@ export class Ex {
     compared(this.node, this.rt);
     compared(rhs.node, rhs.rt);
     // A literal of another type beside a closed domain is still a value the domain must hold (S25).
-    for (const [closed, { node }] of [[this, rhs], [rhs, this]] as const) if (closed.rt.kind === "enum" && node.kind === "lit" && node.type !== closed.rt.text) canonical(node.value, closed.rt);
+    for (const [closed, { node }] of [[this, rhs], [rhs, this]] as const) if (closed.rt.kind === "enum" && node.kind === "lit" && node.value !== null && node.type !== closed.rt.text) canonical(node.value, closed.rt);
     return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), nullable(BOOL, this.rt.nullable || rhs.rt.nullable));
   }
 
@@ -1493,6 +1493,32 @@ export function lit(value: unknown, rt: RType): Node {
 /** The type of what a server function or a raw fragment gives, which only the server knows: opaque until `.as(type)` (§5.5, §6.2). */
 export const UNKNOWN: RType = freeze({ kind: "opaque", nullable: true, text: "" });
 
+/** Scalar kinds ClickHouse allows inside `Nullable(...)` (S8; decision 0136). */
+export const SCALAR_LIT = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip)$/;
+
+/** Construct a typed `Nullable(T)` NULL literal expression from a runtime type (S8, decision 0136). */
+export function nullLit(rt: RType, what = "lit"): Ex {
+  if (!SCALAR_LIT.test(rt.kind) || !rt.text) {
+    return fail("E-TYPE", `${what}(null, ${rt.text || rt.kind}) cannot construct a Nullable literal for non-scalar type ${rt.text || rt.kind} (S8).`, {
+      suggestion: "ClickHouse only allows Nullable() over scalar types (not Array, Map, or Tuple).",
+    });
+  }
+  const nrt = nullable(rt, true);
+  const node: Node = freeze({ kind: "lit", type: `Nullable(${rt.text})`, value: null });
+  nodeType.set(node, nrt);
+  return new Ex(node, "row", nrt, false);
+}
+
+/** Whether an expression node is a constant parameter value allowed inside ClickHouse parametric aggregate params (decision 0136). */
+export function isParamConst(node: { readonly kind: string; readonly op?: string; readonly arg?: unknown; readonly optional?: boolean; readonly many?: boolean }): boolean {
+  if (node.kind === "lit") return true;
+  if (node.kind === "param") return !node.optional && !node.many;
+  if (node.kind === "unary" && node.op === "NEG" && node.arg && typeof node.arg === "object") {
+    return isParamConst(node.arg as { readonly kind: string; readonly op?: string; readonly arg?: unknown });
+  }
+  return false;
+}
+
 /**
  * What `fn.*`, `aggFn.*` and `sql` take (contracts: `Interpolation`): an expression as it is, and a plain value as a literal of its
  * own type, so it travels as a parameter (L8). A parameter takes no type from a function, so it needs its own.
@@ -1500,7 +1526,7 @@ export const UNKNOWN: RType = freeze({ kind: "opaque", nullable: true, text: "" 
 export function interpolated(value: unknown, what: string): Ex {
   if (value instanceof Ex) return value;
   if (value instanceof Placeholder) return fail("E-PARAM", `Parameter ${JSON.stringify(value.name)} in ${what} requires an explicit type.`, { suggestion: "Write param(name, type)." });
-  if (value === null) return notYet("lit(null, type)");
+  if (value === null) return fail("E-TYPE", `NULL in ${what} requires an explicit type (S23).`, { suggestion: "Write lit(null, type)." });
   const n = typeof value === "bigint" ? value : 0n;
   const type =
     typeof value === "number" ? (Number.isSafeInteger(value) ? t.Int64 : t.Float64)
@@ -1521,16 +1547,38 @@ function grainOf(parts: readonly Ex[], what: string): Grain {
 }
 
 /**
- * `fn.<name>(...)`, or with `aggregate` `aggFn.<name>(...)`: a call of a server function chdf does not list (§5.5). Its name is
- * classified (§3.1 rule 8) here by its grammar, and at plan compile by the server's list where the catalog has one. What it gives
- * is opaque. An aggregate reduces row expressions.
+ * `fn.<name>(...)`, or with `aggregate` `aggFn.<name>(...)` / `aggFn.<name>.with(...params)(...)`: a call of a server function
+ * chdf does not list (§5.5, decision 0136). Its name is classified (§3.1 rule 8) here by its grammar, and at plan compile by
+ * the server's list where the catalog has one. What it gives is opaque. An aggregate reduces row expressions.
  */
-export function serverCall(name: string, values: readonly unknown[], aggregate: boolean): Ex {
+export function serverCall(name: string, values: readonly unknown[], aggregate: boolean, paramValues: readonly unknown[] = []): Ex {
   const what = `${aggregate ? "aggFn" : "fn"}.${name}`;
+  const params = paramValues.map((value) => interpolated(value, `${what}.with()`));
+  if (params.length > 0) {
+    if (!aggregate) fail("E-TYPE", `Scalar function ${what} does not accept aggregate parameters.`);
+    for (const p of params) {
+      if (p.grain !== "row") fail("E-COMBO", `${what}.with() expects constant parameters, not an aggregate reduction.`);
+      if (!isParamConst(p.node)) {
+        fail("E-TYPE", `${what}.with() expects constant literal or typed parameter values, not ${p.node.kind}.`, {
+          suggestion: "Pass plain numbers/strings/booleans, lit(value, type), or param(name, type).",
+        });
+      }
+    }
+  }
   const args = values.map((value) => interpolated(value, what));
   const grain = grainOf(args, what);
   if (aggregate && grain !== "row") fail("E-COMBO", `${what} expects row expressions as arguments, not an aggregate reduction.`);
-  return new Ex(freeze({ kind: aggregate ? "aggCall" : "call", fn: fnName(name), params: freeze([]), args: freeze(args.map((arg) => arg.node)) }), aggregate ? "agg" : grain, UNKNOWN, false);
+  return new Ex(
+    freeze({
+      kind: aggregate ? "aggCall" : "call",
+      fn: fnName(name),
+      params: freeze(params.map((p) => p.node)),
+      args: freeze(args.map((arg) => arg.node)),
+    }),
+    aggregate ? "agg" : grain,
+    UNKNOWN,
+    false,
+  );
 }
 
 /** `sql\`...\``: a raw fragment, opaque (§5.5). Its text is the program's own and is written as it is; each interpolation is a node. */
@@ -1554,10 +1602,10 @@ export function rawFrom(written: readonly (string | Ex)[]): Ex {
   return new Raw(freeze({ kind: "raw", parts: freeze(parts.map((part) => (part instanceof Ex ? part.node : part))) }), grainOf(args, "A sql fragment"), UNKNOWN, false);
 }
 
-/** A typed literal, for the cases S23 refuses to guess: `lit("1.5", t.Decimal(18, 4))`. */
+/** A typed literal, for the cases S23 refuses to guess: `lit("1.5", t.Decimal(18, 4))`, or typed NULL: `lit(null, t.Int64)` (decision 0136). */
 export function literal(value: unknown, type: unknown): Ex {
   const { rt } = typeSpec(type, "lit");
-  if (value === null) return notYet("lit(null, type)");
+  if (value === null) return nullLit(rt, "lit");
   return new Ex(lit(value, rt), "row", nullable(rt, false));
 }
 
@@ -1699,7 +1747,7 @@ function checkDictKey(keyEx: Ex, spec: { readonly name: string; readonly typeTex
   // FLAT / HASHED dictionaries declare UInt64 keys and accept narrower unsigned ints; same-sign widening is lossless.
   if (got.kind === "int" && exp.kind === "int" && got.signed === exp.signed && (got.bits ?? 0) <= (exp.bits ?? 0)) return;
   // A plain JS integer literal created outside a catalog (Int64) is valid for any integer key whose range contains it.
-  if (keyEx.node.kind === "lit" && got.kind === "int" && exp.kind === "int") {
+  if (keyEx.node.kind === "lit" && keyEx.node.value !== null && got.kind === "int" && exp.kind === "int") {
     canonical(BigInt(keyEx.node.value as string), exp, `Dictionary ${JSON.stringify(fullName)} key ${JSON.stringify(spec.name)}`);
     return;
   }
@@ -1717,7 +1765,7 @@ function checkDictDefault(defEx: Ex, attr: { readonly name: string; readonly typ
   }
   if (defEx.rt.kind !== "any" && attr.rt.kind !== "opaque" && defEx.rt.text !== attr.rt.text) {
     // Allow a plain integer literal whose value fits the attribute's integer type.
-    if (defEx.node.kind === "lit" && defEx.rt.kind === "int" && attr.rt.kind === "int") {
+    if (defEx.node.kind === "lit" && defEx.node.value !== null && defEx.rt.kind === "int" && attr.rt.kind === "int") {
       canonical(BigInt(defEx.node.value as string), attr.rt, `dictGet() default for ${JSON.stringify(attr.name)}`);
       return;
     }

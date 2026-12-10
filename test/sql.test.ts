@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChdfError, ago, build, count, law, lit, loadPlan, now, param, planHash, t, tableRef, wireParams, type CompiledQuery as Compiled, type Plan } from "../src/index.ts";
+import { ChdfError, aggFn, ago, build, catalog, count, law, lit, loadPlan, now, param, planHash, t, tableRef, wireParams, type CompiledQuery as Compiled, type Plan } from "../src/index.ts";
 import { parseSource } from "../src/source.ts";
 import { compile } from "../src/bind.ts";
 import { REWRITE_MOST, slotType, sourceKey, type Col } from "../src/sql.ts";
@@ -1218,6 +1218,103 @@ test("S20, S10, L3 [fixture]: asofJoin() emits native ASOF LEFT/INNER JOIN fast 
   assert.doesNotMatch(rightWhere(cFwd.sql), /<=/);
   assert.ok(cFwd.params.some((p) => p.value === loMs));
   assert.deepEqual(mapFaults(cFwd, fwdNoTol.toIR()), []);
+});
+
+test("§5.4, §5.5, §5.2, S8, S20, L8, L15 [fixture]: lit(null, type), parametric aggFn.*.with(), scan.final() + A-FINAL-LARGE + causal collapse, and proved-unique native ASOF JOIN (decision 0136)", async () => {
+  const { snapshotOf, table } = await import("./snapshots.ts");
+
+  // 1. lit(null, type): emits CAST(NULL AS Nullable(T)) with zero parameter slots; rejects non-scalar targets (S8).
+  const nullQ = trades.select((r) => ({
+    sym: r.symbol,
+    ni: lit(null, t.Int64),
+    nni: lit(null, t.Nullable(t.Int64)),
+    nd: lit(null, t.Decimal(18, 4)),
+    ne: lit(null, t.Enum("BUY", "SELL")),
+  }));
+  const cNull = nullQ.sql();
+  assert.equal(cNull.params.length, 0);
+  assert.ok(cNull.sql.includes("CAST(NULL AS Nullable(Int64))"), cNull.sql);
+  assert.ok(cNull.sql.includes("CAST(NULL AS Nullable(Decimal(18, 4)))"), cNull.sql);
+  assert.ok(cNull.sql.includes("CAST(NULL AS Nullable(Enum8('BUY' = 1, 'SELL' = 2)))"), cNull.sql);
+  assert.deepEqual(mapFaults(cNull, nullQ.toIR()), []);
+  assert.equal(code(() => lit(null, t.Array(t.Int64))), "E-TYPE");
+  assert.equal(code(() => lit(null, t.Map(t.String, t.Int64))), "E-TYPE");
+
+  // 2. Parametric aggFn.*.with(...): emits fn(p1, ...)(a1, ...), parameterizes values (L8), rejects empty/non-constant params.
+  const aggSnap = {
+    ...snapshotOf([
+      table("market", "trades", [
+        ["symbol", "String"],
+        ["venue", "String"],
+        ["price", "Decimal(18, 4)"],
+        ["qty", "UInt32"],
+        ["ts", "DateTime64(3, 'UTC')"],
+        ["side", "Enum8('BUY' = 1, 'SELL' = 2)"],
+      ]),
+      { ...table("market", "big_rmt", [["k", "String"], ["v", "Int64"]]), engine: "ReplacingMergeTree", rows: "500000" },
+    ]),
+    functions: {
+      scalar: [],
+      aggregate: ["quantiles", "sequenceMatch", "topK"] as never,
+      combinators: ["If", "OrNull"],
+    },
+  };
+  const cat = catalog(aggSnap);
+  const catTrades = cat.db.market!.trades!;
+  const pAgg = catTrades.groupBy("symbol").agg((r) => ({
+    top: aggFn.topK.with(3)(r.venue!),
+    qs: aggFn.quantiles.with(0.5, 0.9)(r.price!),
+    seq: aggFn.sequenceMatch.with("(?1)(?2)")(r.ts!, r.side!.eq("BUY"), r.side!.eq("SELL")),
+  }));
+  const cAgg = pAgg.sql();
+  assert.match(cAgg.sql, /topK\(\{_chdf_p\d+:Int64\}\)\(_chdf_0\.`venue`\)/);
+  assert.match(cAgg.sql, /quantiles\(\{_chdf_p\d+:Float64\}, \{_chdf_p\d+:Float64\}\)\(_chdf_0\.`price`\)/);
+  assert.match(cAgg.sql, /sequenceMatch\(\{_chdf_p\d+:String\}\)\(_chdf_0\.`ts`,/);
+  assert.deepEqual(mapFaults(cAgg, pAgg.toIR()), []);
+  assert.equal(code(() => aggFn.topK.with()(trades.c.venue)), "E-TYPE");
+  assert.equal(code(() => aggFn.topK.with(trades.c.qty)(trades.c.venue)), "E-TYPE");
+  assert.equal(code(() => aggFn.topK.with(trades.c.qty.sum() as never)(trades.c.venue)), "E-COMBO");
+
+  // 3. scan.final(): emits FROM db.tbl AS alias FINAL, rejects non-scan receiver, emits A-FINAL-LARGE on large tables, and fails checkCausal with knownAt.
+  const finQ = trades.final().filter((r) => r.qty.gt(0));
+  const cFin = finQ.sql();
+  assert.match(cFin.sql, /FROM `market`\.`trades` AS _chdf_0 FINAL WHERE /);
+  assert.deepEqual(mapFaults(cFin, finQ.toIR()), []);
+  assert.equal(code(() => trades.filter((r) => r.qty.gt(0)).final()), "E-TYPE");
+
+  // Large catalog table triggers A-FINAL-LARGE advisory.
+  const bigAdvice = cat.db.market!.big_rmt!.final().advise();
+  assert.ok(bigAdvice.some((a) => a.code === "A-FINAL-LARGE"), JSON.stringify(bigAdvice));
+
+  // Revision collapse: checkCausal reports violation when knownAt is declared on a finalized scan.
+  const revCat = catalog(
+    snapshotOf([
+      {
+        ...table("market", "revs", [
+          ["id", "String"],
+          ["ts", "DateTime64(3, 'UTC')"],
+          ["known_at", "DateTime64(3, 'UTC')"],
+          ["px", "Float64"],
+        ]),
+        roles: { inferred: {}, annotated: { entityKeys: ["id"], eventTime: "ts", knownAt: { column: "known_at" } } },
+      },
+    ]),
+  );
+  const cert = revCat.db.market!.revs!.final().checkCausal();
+  assert.equal(cert.ok, false);
+  assert.ok(cert.violations.some((v) => /FINAL/i.test(v.reason)), JSON.stringify(cert.violations));
+
+  // 4. Proved-unique right side takes native ASOF JOIN automatically without tieBreak: "unique", while assumed uniqueness does NOT.
+  const tr = tableRef("market", "tr2", { sym: t.String, ts: t.DateTime64(3, "UTC"), px: t.Float64 });
+  const qt = tableRef("market", "qt2", { sym: t.String, ts: t.DateTime64(3, "UTC"), seq: t.UInt64, bid: t.Float64 });
+  const qtProved = qt.groupBy(["sym", "ts"]).agg((r) => ({ bid: r.bid.max(), seq: r.seq.max() }));
+  const cProved = tr.asofJoin(qtProved, { on: "sym", time: ["ts", "ts"], tieBreak: "seq" }).sql();
+  assert.match(cProved.sql, /\bASOF LEFT JOIN\b/);
+  assert.doesNotMatch(cProved.sql, /\bUNION ALL\b/);
+
+  const qtAssumed = qt.expect(law.unique("sym", "ts"), { assume: true });
+  const cAssumed = tr.asofJoin(qtAssumed, { on: "sym", time: ["ts", "ts"], tieBreak: "seq" }).sql();
+  assert.match(cAssumed.sql, /\bUNION ALL\b/, "assumed uniqueness must not bypass tieBreak deduplication");
 });
 
 

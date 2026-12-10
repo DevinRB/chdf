@@ -18,7 +18,7 @@ export interface Bucket {
 }
 
 export type PlanNode =
-  | { readonly kind: "scan"; readonly database: string; readonly table: string; readonly final: false }
+  | { readonly kind: "scan"; readonly database: string; readonly table: string; readonly final: boolean }
   | { readonly kind: "view"; readonly database: string; readonly name: string; readonly args: readonly (readonly [string, Node])[] }
   | { readonly kind: "inline"; readonly param: string; readonly columns: readonly (readonly [string, string])[] }
   | { readonly kind: "rawQuery"; readonly parts: readonly (string | Node)[] }

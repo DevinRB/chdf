@@ -81,7 +81,7 @@ function chain(root: Obj, top: boolean, depth: number): string {
   }
   const leaf =
     node["kind"] === "scan"
-      ? `scan(${name(node["database"] as string)}, ${name(node["table"] as string)})`
+      ? `scan(${name(node["database"] as string)}, ${name(node["table"] as string)}${node["final"] ? ", final: true" : ""})`
       : node["kind"] === "view"
         ? `view(${args(name(node["database"] as string), name(node["name"] as string), named(node["args"] as readonly Json[], depth))})`
         : node["kind"] === "inline"
@@ -154,6 +154,7 @@ function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set())
     case "var": return node["name"] as string;
     case "lit": {
       const v = node["value"];
+      if (v === null) return `null:${node["type"]}`;
       if (Array.isArray(v)) {
         const items = v.map((el) => (el === null ? "null" : quote(el as string)));
         return `[${items.join(", ")}]:${node["type"]}`;
@@ -379,7 +380,7 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
     }
     const text = word() ?? refuse(c === undefined ? "unexpected end of source where a value was expected" : `unexpected ${JSON.stringify(c)} where a value was expected`);
     if (text === "true" || text === "false") return text === "true";
-    if (text === "null") return null;
+    if (text === "null") return at(":") ? (i++, { kind: "lit", type: type(), value: null }) : null;
     if ((text === "fn" || text === "aggFn") && at(".")) {
       i++;
       const fn = word() ?? refuse("expected a function name");
@@ -394,8 +395,11 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
       const given = list(")");
       switch (text) {
         case "scan": {
-          const names = positional(given, "scan").map(columnName);
-          return names.length === 2 ? { kind: "scan", database: names[0]!, table: names[1]!, final: false } : refuse("scan() requires two arguments: database and table");
+          const finalOpt = given.length === 3 && given[2]!.name === "final" ? given[2] : undefined;
+          const names = positional(finalOpt ? given.slice(0, 2) : given, "scan").map(columnName);
+          if (names.length !== 2) return refuse("scan() requires two arguments: database and table");
+          if (finalOpt && typeof finalOpt.value !== "boolean") return refuse("scan() final option must be true or false");
+          return { kind: "scan", database: names[0]!, table: names[1]!, final: finalOpt ? (finalOpt.value as boolean) : false };
         }
         case "view": {
           if (given.length < 2 || given[0]!.name !== undefined || given[1]!.name !== undefined) return refuse("view() requires positional database and name arguments");

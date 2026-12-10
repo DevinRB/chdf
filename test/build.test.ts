@@ -4,8 +4,9 @@ import assert from "node:assert/strict";
 import { start } from "node:repl";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { canonicalize, count, param, planHash, t, tableRef } from "../src/index.ts";
+import { aggFn, canonicalize, catalog, count, lit, param, planHash, t, tableRef } from "../src/index.ts";
 import { trades } from "./fixture.ts";
+import { snapshotOf, table } from "./snapshots.ts";
 
 test("L1 [fixture]: frame is not thenable and awaiting it resolves to the frame itself", async () => {
   assert.equal("then" in trades, false);
@@ -149,4 +150,24 @@ test("L1, L10, L11 [fixture]: cross-realm Symbol.for brand guards recognize Fr a
   assert.equal(sub instanceof SubChdfError, true);
   assert.equal(sub instanceof ChdfError, true);
   assert.equal(realErr instanceof SubChdfError, false);
+});
+
+test("L1, L2, L10, L15 [fixture]: Frame.final(), lit(null, type), and aggFn.*.with() preserve builder purity, namespace identity, and deterministic planHash (decision 0136)", async () => {
+  const fin = trades.final();
+  assert.equal("then" in fin, false);
+  assert.equal(await fin, fin);
+  assert.equal(fin.c, trades.c);
+  assert.equal(fin.final(), fin, "final() is idempotent on a final scan");
+  assert.notEqual(planHash(fin.toIR()), planHash(trades.toIR()), "final scan has distinct planHash");
+
+  const cat = catalog({
+    ...snapshotOf([table("market", "trades", [["symbol", "String"], ["side", "String"]])]),
+    functions: { scalar: [], aggregate: ["topK"] as never, combinators: [] },
+  });
+  const base = cat.db.market!.trades!;
+  const q1 = base.final().groupBy("side").agg((r) => ({ top: aggFn.topK.with(3)(r.symbol!), missing: lit(null, t.String).min() }));
+  const q2 = base.final().groupBy("side").agg((r) => ({ top: aggFn.topK.with(3)(r.symbol!), missing: lit(null, t.Nullable(t.String)).min() }));
+  assert.equal(canonicalize(q1.toIR()), canonicalize(q2.toIR()));
+  assert.equal(planHash(q1.toIR()), planHash(q2.toIR()));
+  assert.deepEqual(q1.sql(), q2.sql());
 });

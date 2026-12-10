@@ -200,7 +200,10 @@ test("§3.1 rule 7 [fixture]: dogfood semantic model summarize() expands to iden
   assert.ok(runsInfo.measures.some((m) => m.name === "fail_rate"));
   assert.ok(runsInfo.dimensions.some((d) => d.name === "hour"));
   const pullsInfo = descInfo.tables.find((tb) => tb.table === "pulls")!;
-  assert.deepEqual(pullsInfo.relations, [{ name: "issue", to: "chdf.issues", expect: "m:1" }]);
+  assert.deepEqual(pullsInfo.relations, [
+    { name: "issue", to: "chdf.issues", expect: "m:1" },
+    { name: "latest_run", to: "chdf.runs", kind: "asof" },
+  ]);
 });
 
 // ---- 4. Live ClickHouse fixture: Finance + Real Estate ------------------------------------

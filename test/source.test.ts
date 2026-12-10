@@ -345,5 +345,48 @@ test("§5.4, §8.3, L11 [fixture]: Decision 0131 (#396) canonical source round-t
   assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, trades).withRoles({ assumptions: [''] })", SAFE)), "E-IR");
 });
 
+test("§5.4, L11, L15 [fixture]: canonical source round-trips lit(null, type), parametric aggFn.*.with(), and scan.final() (decision 0136)", () => {
+  const { aggFn } = core;
+  const ev = tableRef("market", "trades", {
+    symbol: t.String,
+    price: t.Decimal(18, 4),
+    qty: t.UInt32,
+  });
+
+  // 1. scan(..., final: true) + typed null literals (scalar Nullable)
+  const withNullsAndFinal = ev.final().select((r) => ({
+    symbol: r.symbol,
+    nInt: lit(null, t.Int64),
+    nDec: lit(null, t.Decimal(18, 4)),
+    nStr: lit(null, t.Nullable(t.String)),
+  }));
+  const srcNullFinal = toSource(withNullsAndFinal.toIR());
+  assert.ok(srcNullFinal.includes("scan(market, trades, final: true)"), srcNullFinal);
+  assert.ok(srcNullFinal.includes("null:Nullable(Int64)"), srcNullFinal);
+  assert.ok(srcNullFinal.includes("null:Nullable(Decimal(18, 4))"), srcNullFinal);
+  assert.ok(srcNullFinal.includes("null:Nullable(String)"), srcNullFinal);
+  assert.ok(grammarReads(srcNullFinal), `spec/source.ebnf rejected:\n${srcNullFinal}`);
+  assert.equal(roundTrip(withNullsAndFinal.toIR(), SAFE), undefined);
+  assert.equal(toSource(parseSource(srcNullFinal, SAFE)), srcNullFinal);
+
+  // 2. Parametric aggFn.*.with(...) round-trips in safe mode when allowlisted and in trusted mode
+  const paramAgg = ev.groupBy("symbol").agg((r) => ({
+    top: aggFn.topK.with(3)(r.symbol),
+    qs: aggFn.quantiles.with(0.5, 0.9)(r.price),
+  }));
+  const srcParam = toSource(paramAgg.toIR());
+  assert.ok(srcParam.includes("aggFn.topK(symbol, params: [3:Int64])"), srcParam);
+  assert.ok(srcParam.includes("aggFn.quantiles(price, params: [0.5:Float64, 0.9:Float64])"), srcParam);
+  assert.ok(grammarReads(srcParam), `spec/source.ebnf rejected:\n${srcParam}`);
+  const safeAllow = { mode: "safe" as const, allowFunctions: ["topK", "quantiles"] };
+  assert.equal(roundTrip(paramAgg.toIR(), safeAllow), undefined);
+  assert.equal(roundTrip(paramAgg.toIR(), TRUSTED), undefined);
+
+  // 3. Rejections in safe mode: non-nullable null literal, non-scalar null literal, non-constant aggFn param
+  assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, trades).select(x: null:Int64)", SAFE)), "E-IR");
+  assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, trades).select(x: null:Nullable(Array(Int64)))", SAFE)), "E-IR");
+  assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, trades).agg(x: aggFn.topK(symbol, params: [qty]))", safeAllow)), "E-IR");
+});
+
 
 

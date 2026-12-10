@@ -1028,6 +1028,115 @@ void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOp
     rmSync(tmpDir, { recursive: true, force: true });
   }
 
+  // 5. Neutral edge/browser runtime smoke test (no Node globals: process, Buffer, global removed).
+  const edgeScript = `
+const distBase = ${JSON.stringify(pathToFileURL(DIST).href + "/")};
+const origExit = process.exit.bind(process);
+const origStderr = process.stderr.write.bind(process.stderr);
+delete globalThis.process;
+delete globalThis.Buffer;
+delete globalThis.global;
+// Node's built-in undici Request/Response internally calls Buffer.isBuffer; install minimal
+// pure-JS Fetch classes so the entire test executes with process, Buffer, and global deleted.
+class EdgeHeaders {
+  #m = new Map();
+  constructor(init) {
+    if (init instanceof EdgeHeaders) {
+      for (const [k, v] of init.entries()) this.set(k, v);
+    } else if (init && typeof init === "object") {
+      for (const [k, v] of Object.entries(init)) this.set(k, String(v));
+    }
+  }
+  get(k) { return this.#m.get(String(k).toLowerCase()) ?? null; }
+  set(k, v) { this.#m.set(String(k).toLowerCase(), String(v)); }
+  has(k) { return this.#m.has(String(k).toLowerCase()); }
+  entries() { return this.#m.entries(); }
+  [Symbol.iterator]() { return this.#m.entries(); }
+}
+class EdgeRequest {
+  constructor(url, init = {}) {
+    this.url = String(url);
+    this.method = String(init.method ?? "GET").toUpperCase();
+    this.headers = new EdgeHeaders(init.headers);
+    this._body = init.body ?? null;
+  }
+  async text() { return typeof this._body === "string" ? this._body : ""; }
+  async json() { return JSON.parse(await this.text()); }
+}
+class EdgeResponse {
+  constructor(body = null, init = {}) {
+    this.status = init.status ?? 200;
+    this.ok = this.status >= 200 && this.status < 300;
+    this.headers = new EdgeHeaders(init.headers);
+    this._bytes = body instanceof Uint8Array ? body : typeof body === "string" ? new TextEncoder().encode(body) : new Uint8Array(0);
+    this.body = null;
+  }
+  async arrayBuffer() { return this._bytes.buffer.slice(this._bytes.byteOffset, this._bytes.byteOffset + this._bytes.byteLength); }
+  async text() { return new TextDecoder().decode(this._bytes); }
+  async json() { return JSON.parse(await this.text()); }
+}
+globalThis.Headers = EdgeHeaders;
+globalThis.Request = EdgeRequest;
+globalThis.Response = EdgeResponse;
+try {
+  if (typeof globalThis.process !== "undefined" || typeof globalThis.Buffer !== "undefined" || typeof globalThis.global !== "undefined") {
+    throw new Error("Failed to strip Node globals for neutral runtime test");
+  }
+  const chdf = await import(distBase + "index.js");
+  const sealMod = await import(distBase + "seal.js");
+  const sealed = await import(distBase + "sealed.js");
+  const arrow = await import(distBase + "arrow.js");
+  const io = await import(distBase + "io.js");
+
+  const frame = chdf.tableRef("edge", "events", { id: chdf.t.UInt64, px: chdf.t.Float64 })
+    .final()
+    .assign((r) => ({ tag: chdf.lit(null, chdf.t.String), doubled: r.px.mul(2) }));
+  const compiled = frame.sql();
+  if (!compiled.sql.includes("FINAL") || !compiled.sql.includes("CAST(NULL AS Nullable(String))")) {
+    throw new Error("Unexpected SQL in edge smoke test: " + compiled.sql);
+  }
+  const srcText = chdf.toSource(frame.toIR());
+  const back = chdf.parseSource(srcText, { mode: "safe" });
+  if (chdf.planHash(back) !== chdf.planHash(frame.toIR())) {
+    throw new Error("Source round-trip hash mismatch in edge smoke test");
+  }
+
+  const csvTable = io.fromCsv("sym,px\\nSPY,500\\nQQQ,400\\n");
+  const localOut = chdf.toLocal(csvTable).filter((r) => r.px.gt(450)).collect();
+  if (localOut.numRows !== 1) throw new Error("Expected 1 filtered row in edge toLocal()");
+
+  const arrowBytes = arrow.encodeArrowStream(localOut);
+  const decoded = arrow.decodeArrowStream(arrowBytes, localOut.meta);
+  if (decoded.numRows !== 1) throw new Error("Arrow round-trip mismatch in edge smoke test");
+
+  const out = sealMod.seal({ ping: frame.filter((r) => r.px.ge(chdf.param("minPx", chdf.t.Float64))) }, { target: "endpoints" });
+  const verified = sealed.verifyManifest(out.manifest);
+  const bound = sealed.bindSealedParams(verified.queries[0], { minPx: 10 });
+  if (bound.params.find((p) => p.name === "minPx")?.value !== "10") throw new Error("bindSealedParams failed in edge smoke test");
+  const handler = sealed.createSealedHandler(out.serverArtifact, {
+    url: "https://ch.example.invalid",
+    fetch: async () => new Response(new Uint8Array([0]), { status: 200 }),
+  });
+  const badRes = await handler(new Request("https://app.example.invalid/unknown", { method: "POST" }));
+  if (badRes.status !== 404) throw new Error("Expected 404 from createSealedHandler on unknown route");
+  const okRes = await handler(new Request("https://app.example.invalid" + verified.queries[0].route + "?minPx=10", { method: "GET" }));
+  if (okRes.status !== 200) throw new Error("Expected 200 from createSealedHandler on valid sealed route, got " + okRes.status);
+} catch (err) {
+  origStderr(String(err?.stack ?? err) + "\\n");
+  origExit(1);
+}
+`;
+  try {
+    execFileSync(process.execPath, ["--input-type=module", "-e", edgeScript], {
+      cwd: ROOT,
+      encoding: "utf8",
+      stdio: "pipe",
+    });
+  } catch (err: unknown) {
+    const e = err as { stdout?: string; stderr?: string };
+    throw new Error(`Neutral edge/browser runtime smoke test failed:\n${e.stdout ?? ""}\n${e.stderr ?? ""}`);
+  }
+
   return { subpathsChecked };
 }
 

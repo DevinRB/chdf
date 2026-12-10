@@ -170,7 +170,13 @@ export function userName(name: unknown, what: string): string {
 
 /** The expressions a built-in, a server call, a raw fragment or a stated type holds. */
 const held = (node: Extract<Node, { kind: "builtin" | "call" | "aggCall" | "raw" | "as" }>): readonly Node[] =>
-  node.kind === "raw" ? node.parts.filter((part): part is Node => typeof part !== "string") : node.kind === "as" ? [node.arg] : node.args;
+  node.kind === "raw"
+    ? node.parts.filter((part): part is Node => typeof part !== "string")
+    : node.kind === "as"
+      ? [node.arg]
+      : node.kind === "call" || node.kind === "aggCall"
+        ? [...node.params, ...node.args]
+        : node.args;
 
 /** The expressions a window holds: what it reduces, its partition, and its order or its time column (S17). */
 const scoped = (node: Extract<Node, { kind: "window" }>): readonly Node[] => {
@@ -475,6 +481,8 @@ interface Stage {
   sealed?: true;
   /** Unknown offline schema (dynamic tableRef, view, or rawQuery): emits `*` until a select narrows columns. */
   dynamic?: true;
+  /** ClickHouse `FINAL` table scan modifier (emitted after `AS alias`, decision 0136). */
+  final?: true;
   /**
    * A join (S6 to S9): `source` is its whole FROM, both sides and what they are joined on, and `alias` names nothing in it. Its
    * columns are each a side's, read by the names that side was given, and a condition of the join reads them by side (`sides`).
@@ -925,6 +933,7 @@ class Printer {
       const name = sourceKey(node.database, node.table);
       const allCols = this.bound.sources.get(name) ?? [];
       const opened = this.#open(span(at, name), keepCols(allCols), at);
+      if (node.final) opened.final = true;
       if (allCols.length === 0) opened.dynamic = true;
       // On 26.8 without the analyzer, a filter that folds to a constant is named by its text (`0`, `false`, `_CAST(0, 'UInt8')`),
       // and a column of the table with that name is taken for it: wrong rows (experiment E16). A table with a column named as an
@@ -1209,8 +1218,17 @@ class Printer {
     const lTimeCol = this.#col(lIn, node.time[0]);
     const rTimeCol = this.#col(rIn, node.time[1]);
 
+    const rightProof = this.bound.seen.proofs.get(node.right);
+    const rightFacts = this.bound.seen.facts.get(node.right);
+    const rightProvedUnique = Boolean(
+      rightProof?.unique.some(
+        (u) =>
+          u.verdict === "proved" &&
+          u.keys.every((k) => onSet.has(k) || k === node.time[1] || rightFacts?.pinned.has(k)),
+      ),
+    );
     const canNativeAsof =
-      node.tieBreak === "unique" &&
+      (node.tieBreak === "unique" || rightProvedUnique) &&
       node.validate === null &&
       !lTimeCol.rt.nullable &&
       !rTimeCol.rt.nullable &&
@@ -2016,7 +2034,7 @@ class Printer {
         parts.push(i ? ", " : "", span(c.named, out, " AS ", quote(names ? names(i) : within ? inner(s, i) : c.name)));
       });
     }
-    parts.push(" FROM ", ...(s.sides ? [s.source] : [s.source, " AS ", s.alias]));
+    parts.push(" FROM ", ...(s.sides ? [s.source] : [s.source, " AS ", s.alias, ...(s.final ? [" FINAL"] : [])]));
     const clause = (at: At, word: string, items: readonly Frag[], between: string): void => void parts.push(" ", span(at, word, ...joined(items, between)));
     if (s.where.length) clause(s.where.at(-1)!.at, "WHERE ", s.where.map((w) => w.sql), " AND ");
     if (s.group?.keys.length) clause(s.group.at, "GROUP BY ", s.group.keys, ", ");
@@ -2140,6 +2158,10 @@ class Printer {
     switch (node.kind) {
       case "lit": {
         const rt = nodeType.get(node) ?? ANY;
+        if (node.value === null) {
+          const base = nullable(rt, false).text || node.type.replace(/^Nullable\((.*)\)$/, "$1");
+          return { sql: `CAST(NULL AS ${typeText(`Nullable(${base})`)})`, rt: nullable(rt, true) };
+        }
         if (enumAsString && rt.kind === "enum") {
           return { sql: this.#litParam("String", node.value), rt };
         }
@@ -2657,8 +2679,23 @@ class Printer {
         return { sql: [fn, "(", argNull, `, ${offset}, NULL) OVER (`, ...partition, ...ordered, ")"], rt: nullable(arg.rt), ...(arg.uint8Bool ? { uint8Bool: true as const } : {}) };
       }
       case "call":
-      case "aggCall":
-        return { sql: [...(node.kind === "aggCall" ? [CALL] : []), fnName(node.fn), "(", ...joined(node.args.map((part, i) => this.expr(part, below(at, "args", i), stage).sql), ", "), ")", ...(node.kind === "aggCall" ? [OVER] : [])], rt: UNKNOWN };
+      case "aggCall": {
+        const paramList: Frag[] = node.params.length
+          ? ["(", ...joined(node.params.map((part, i) => this.expr(part, below(at, "params", i), stage).sql), ", "), ")"]
+          : [];
+        return {
+          sql: [
+            ...(node.kind === "aggCall" ? [CALL] : []),
+            fnName(node.fn),
+            ...paramList,
+            "(",
+            ...joined(node.args.map((part, i) => this.expr(part, below(at, "args", i), stage).sql), ", "),
+            ")",
+            ...(node.kind === "aggCall" ? [OVER] : []),
+          ],
+          rt: UNKNOWN,
+        };
+      }
       // The program's own text as written, each interpolation in parentheses, and the whole in parentheses: a fragment is one operand.
       case "raw":
         return { sql: ["(", ...node.parts.map((part, i) => (typeof part === "string" ? part : ["(", this.expr(part, below(at, "parts", i), stage).sql, ")"])), ")"], rt: UNKNOWN };

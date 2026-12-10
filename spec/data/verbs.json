@@ -192,6 +192,15 @@
       "staging": null
     },
     {
+      "name": "final",
+      "schema": "same",
+      "order": "none",
+      "notes": "Applies ClickHouse `FINAL` to a direct table scan (ReplacingMergeTree deduplication; `E-TYPE` after other verbs, decision 0136).",
+      "clocks": "Kept, except `appendOnly` and `lateness`. `knownAt` is marked `collapsed` unless preceded by a `knownAt <= asOf` filter.",
+      "measures": "Kept.",
+      "staging": null
+    },
+    {
       "name": "tap",
       "schema": "same",
       "order": "kept",

@@ -1997,8 +1997,11 @@ export declare function asc<const K extends ColumnRef>(by: K, options?: SortKeyO
 /** Descending sort key for `sortBy` and `orderBy`: `desc("col")`, `desc(r.x, { nulls: "first" })` (§5.2, decision 0080). */
 export declare function desc<const K extends ColumnRef>(by: K, options?: SortKeyOptions): SortKeySpec<K>;
 
-/** A typed literal, for the cases S23 refuses to guess: `lit("1.5", t.Decimal(18, 4))`. */
-export declare function lit<T extends ValidType, N extends boolean>(value: Lit<T> | null, type: TypeSpec<T, N>): Expr<T, N>;
+/** A typed literal, for the cases S23 refuses to guess: `lit("1.5", t.Decimal(18, 4))`, or typed NULL: `lit(null, t.Int64)` (decision 0136). */
+export declare function lit<T extends ValidType, N extends boolean, V extends Lit<T> | null = Lit<T> | null>(
+  value: V,
+  type: TypeSpec<T, N>,
+): Expr<T, null extends V ? true : N>;
 
 /**
  * A placeholder bound later with `frame.bind` or by a sealed query's caller.
@@ -2173,7 +2176,10 @@ export type KnownAggFn =
   | "deltaSum" | "deltaSumTimestamp" | "exponentialMovingAverage" | "exponentialTimeDecayedAvg";
 
 export type ScalarFnCall = (...args: readonly Interpolation[]) => Expr<TOpaque, boolean>;
-export type AggFnCall = (...args: readonly Interpolation[]) => Agg<TOpaque, true>;
+export type AggFnCall = ((...args: readonly Interpolation[]) => Agg<TOpaque, true>) & {
+  /** Bind constant aggregate parameters for parametric ClickHouse aggregates, e.g. `aggFn.topK.with(5)(r.sym)` (decision 0136). */
+  readonly with: (...params: readonly Interpolation[]) => (...args: readonly Interpolation[]) => Agg<TOpaque, true>;
+};
 
 /** Any scalar function the server lists (§5.5). Curated ClickHouse functions autocomplete; any server name is accepted. Result is opaque until `.as(type)`. */
 export type FnNamespace = Readonly<Record<KnownScalarFn, ScalarFnCall>> & {
@@ -2888,6 +2894,8 @@ export interface Frame<S extends Schema = DynamicSchema> {
   latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): Frame<S>;
   /** The extension point (§5.6): `frame.pipe(ts.ohlcv({ ... }))`. */
   pipe<Out>(fn: (frame: Frame<S>) => Out): Out;
+  /** Apply ClickHouse `FINAL` to a direct table scan (ReplacingMergeTree/CollapsingMergeTree deduplication; fails with `E-TYPE` after other verbs, decision 0136). */
+  final(): Frame<S>;
   /** Invoke `fn(this)` synchronously for inspection (e.g. `info()`, `roles()`, `checkCausal()`, `sql()`) and return `this` unchanged (L1, L10, decision 0133). */
   tap(fn: (frame: this) => void): this;
   /**

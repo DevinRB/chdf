@@ -93,7 +93,7 @@ test("§14: fixes.json mirrors errors.json fixes without descriptions and detect
 
 test("§14: verbs.json matches spec §5.2 verbs and §8.1 role effects (L12)", () => {
   assert.deepEqual(verbsProblems(spec, verbs), []);
-  assert.equal(verbs.verbs.length, 24);
+  assert.equal(verbs.verbs.length, 25);
   // L12 requires every verb (including pipe) to declare both clock and measure role effects (decision 0027).
   assert.deepEqual(verbs.verbs.filter((row) => typeof row.clocks !== "string" || typeof row.measures !== "string" || !row.clocks || !row.measures).map((row) => row.name), []);
   const pipe = verbs.verbs.find((row) => row.name === "pipe(fn)")!;

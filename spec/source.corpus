@@ -207,3 +207,8 @@
 - chdf 0.5.0\nscan(market, trades).sortBy(x.asc().eq(1))
 + chdf 0.5.0\nscan(market, trades).sortBy(x.asc().nullsFirst().nullsLast())
 - chdf 0.5.0\nscan(market, trades).sortBy(x.asc().nullsFirst(1))
++ chdf 0.5.0\nscan(market, trades, final: true)
++ chdf 0.5.0\nscan(market, trades, final: false)
+- chdf 0.5.0\nscan(market, trades, final: 1)
++ chdf 0.5.0\nscan(market, trades).select(n: null:Nullable(Int64))
+- chdf 0.5.0\nscan(market, trades).select(n: null:)

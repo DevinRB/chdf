@@ -197,6 +197,7 @@ export const semantics: readonly TableSemanticsOverlay[] = semanticOverlay(seman
       }),
       relations: {
         issue: { to: { table: "issues" }, on: { closes: "number" }, expect: "m:1" },
+        latest_run: { kind: "asof", to: { table: "runs" }, time: ["merged_at", "created_at"], tolerance: "24h", tieBreak: "id" },
       },
     },
     issues: {

@@ -10,7 +10,9 @@ import {
   connect,
   count,
   desc,
+  expr,
   fn,
+  lit,
   param,
   sql,
   t,
@@ -1295,6 +1297,34 @@ test("§5.7 [fixture]: toLocal() handles invalid dt.* timezone with E-TYPE, post
   assert.equal(numJoined.numRows, 2);
   assert.equal(numJoined.col("rv").get(0), "matched_one");
   assert.equal(numJoined.col("rv").get(1), null);
+});
+
+test("§5.4, §5.7, S1, S8 [fixture]: toLocal() evaluates lit(null, type) and formula null/isNull/notNull/fillNull identically to ClickHouse (decision 0136)", async () => {
+  const { attached, fetched } = await setupConn();
+
+  const spec = (r: typeof remote.c) => ({
+    nInt: lit(null, t.Int64),
+    nStr: lit(null, t.String),
+    filled: lit(null, t.String).fillNull("fallback"),
+    qtyPlusNull: expr`qty + null`,
+    valFilled: expr`fillNull(val, 0)`,
+  });
+
+  const remoteRows = canonicalRows(
+    await attached.filter(where`notNull(grp)`).sortBy("id").assign(spec).select("id", "nInt", "nStr", "filled", "qtyPlusNull", "valFilled").collect(),
+  );
+  const localRows = canonicalRows(
+    toLocal(fetched).filter(where`notNull(grp)`).sortBy("id").assign(spec).select("id", "nInt", "nStr", "filled", "qtyPlusNull", "valFilled").collect(),
+  );
+  assert.deepEqual(localRows, remoteRows, "lit(null, type) + formula null/notNull/fillNull parity");
+
+  const nullGrpRemote = canonicalRows(
+    await attached.filter(where`isNull(grp)`).sortBy("id").select("id", "grp").collect(),
+  );
+  const nullGrpLocal = canonicalRows(
+    toLocal(fetched).filter(where`isNull(grp)`).sortBy("id").select("id", "grp").collect(),
+  );
+  assert.deepEqual(nullGrpLocal, nullGrpRemote, "where`isNull(grp)` parity");
 });
 
 

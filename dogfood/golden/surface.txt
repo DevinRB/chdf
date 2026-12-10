@@ -222,6 +222,7 @@ compiles  Frame.asofJoin
 compiles  Frame.union
 compiles  Frame.latestBy
 compiles  Frame.pipe
+compiles  Frame.final
 compiles  Frame.tap
 compiles  Frame.untyped
 compiles  Frame.typed

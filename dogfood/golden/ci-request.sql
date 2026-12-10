@@ -1,0 +1,18 @@
+-- ci-request: How many completed CI runs and failures does each workflow have via a validated analytical request?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .groupBy(workflow: workflow).agg(runs: count(), failed: count().where(conclusion.eq('failure':String)), mean_s: duration_s.mean().round(decimals: 2))
+--     .sortBy(workflow.asc())
+-- plan 8c3de8c3c4fc356e036497d14bea178e
+SELECT _chdf_0.`workflow` AS `workflow`, count() AS `runs`, countIf((_chdf_0.`conclusion` = {_chdf_p1:String})) AS `failed`, roundBankers(avgOrNull(toUInt128(_chdf_0.`duration_s`)), {_chdf_p2:Int8}) AS `mean_s` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 String = "failure"
+-- _chdf_p2 Int8 = "2"
+-- on the fixture:
+--   workflow	runs	failed	mean_s
+--   ci	6	2	55.17
+--   dependabot-updates	2	0	54
+--   dogfood	2	0	32

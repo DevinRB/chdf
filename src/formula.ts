@@ -11,8 +11,8 @@
 // Recursive descent, its depth held to MAX_DEPTH, the deepest plan loadPlan reads by default (L13).
 
 import { ident } from "./classify.ts";
-import { ChdfError, fail, nearest, notYet } from "./errors.ts";
-import { BUILTINS, Ex, NOW, Placeholder, attachDeferred, count, defer, interpolated, isBool, isDeferred, lit, resolveDeferred, serverCall, type FormulaScope, type Grain } from "./expr.ts";
+import { ChdfError, fail, nearest } from "./errors.ts";
+import { BUILTINS, Ex, NOW, Placeholder, attachDeferred, count, defer, interpolated, isBool, isDeferred, lit, nullLit, resolveDeferred, serverCall, type FormulaScope, type Grain } from "./expr.ts";
 import { MAX_DEPTH } from "./load.ts";
 import { ANY, BOOL, nullable, t } from "./types.ts";
 
@@ -36,6 +36,7 @@ export const REDUCTIONS: readonly string[] = Object.freeze([
   "std", "var", "cov", "corr", "wavg", "first", "last",
 ]);
 const REDUCTION_SET = new Set(REDUCTIONS);
+const NULL_HELPERS = new Set(["isNull", "notNull", "fillNull"]);
 
 interface Token {
   readonly kind: "num" | "str" | "name" | "quoted" | "dotted" | "word" | "op" | "value" | "end";
@@ -49,7 +50,7 @@ interface Token {
 }
 /** The formula as a tree: what the grammar reads, and nothing built yet. */
 export type Formula =
-  | { readonly kind: "num" | "str" | "bool" | "name"; readonly text: string; readonly at: number }
+  | { readonly kind: "num" | "str" | "bool" | "null" | "name"; readonly text: string; readonly at: number }
   | { readonly kind: "value"; readonly index: number; readonly at: number }
   | { readonly kind: "call" | "op"; readonly name: string; readonly args: readonly Formula[]; readonly at: number };
 
@@ -192,7 +193,7 @@ export function parseFormula(strings: readonly string[]): Formula {
     if (token.kind === "value") return k++, { kind: "value", index: token.index!, at };
     if (token.kind === "quoted") return k++, { kind: "name", text: token.text, at };
     if (token.kind === "word" && (token.text === "true" || token.text === "false")) return k++, { kind: "bool", text: token.text, at };
-    if (token.kind === "word" && token.text === "null") return notYet("null literals in formulas (pending lit(null, type))");
+    if (token.kind === "word" && token.text === "null") return k++, { kind: "null", text: token.text, at };
     if (is("(")) {
       k++;
       const inner = nested(disjunction);
@@ -206,8 +207,8 @@ export function parseFormula(strings: readonly string[]): Formula {
       if (token.kind === "dotted") wrong(`uses member access ${token.text}, which is not supported in formulas`, "Pass the receiver as the first argument (e.g. str.lower(name)), or quote column names containing dots.", at);
       return { kind: "name", text: token.text, at };
     }
-    if (!Object.hasOwn(BUILTINS, token.text) && !REDUCTION_SET.has(token.text) && token.text !== "now" && !FN.test(token.text)) {
-      const near = nearest(token.text, [...Object.keys(BUILTINS), ...REDUCTIONS, "now"]);
+    if (!Object.hasOwn(BUILTINS, token.text) && !REDUCTION_SET.has(token.text) && !NULL_HELPERS.has(token.text) && token.text !== "now" && !FN.test(token.text)) {
+      const near = nearest(token.text, [...Object.keys(BUILTINS), ...REDUCTIONS, ...NULL_HELPERS, "now"]);
       fail("E-NAME", `Formula ${JSON.stringify(shown(strings))} calls unknown function ${token.text} at character ${at + 1} (spec §5.4).`, {
         suggestion: `${near ? `Did you mean ${near}? ` : ""}Call expression methods on the result (expr\`x\`.${token.text}()), or prefix server functions with fn.${token.text}.`,
       });
@@ -317,6 +318,7 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
       case "num": return { value: undefined, text: node.text };
       case "str": return { value: node.text };
       case "bool": return { value: node.text === "true" };
+      case "null": return { value: null };
       case "value": {
         const raw = resolveDeferred(values[node.index], scope);
         return raw instanceof Ex ? raw : { value: raw };
@@ -330,6 +332,28 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
           if (args.length !== 0) return fail("E-TYPE", `now() takes no arguments, got ${args.length}.`);
           return NOW;
         }
+        if (node.name === "isNull" || node.name === "notNull") {
+          if (args.length !== 1) return fail("E-TYPE", `${node.name} takes one expression in a formula (spec §5.4).`);
+          return (alone(args[0]!, `The argument of ${node.name}`) as unknown as Methods)[node.name]!();
+        }
+        if (node.name === "fillNull") {
+          if (args.length !== 2) return fail("E-TYPE", "fillNull takes an expression and a fallback value in a formula: fillNull(x, 0) (spec §5.4).");
+          const a0 = args[0]!, fb = args[1]!;
+          const a0Null = !(a0 instanceof Ex) && a0.text === undefined && a0.value === null;
+          const fbNull = !(fb instanceof Ex) && fb.text === undefined && fb.value === null;
+          if (a0Null && fbNull) return fail("E-TYPE", "NULL in fillNull requires an explicit type (S23). Write lit(null, type).");
+          if (a0Null) {
+            const right = alone(fb, "The second argument of fillNull");
+            if (right.rt.kind === "any") return fail("E-TYPE", "Cannot type NULL literal beside column of type unknown (S23).");
+            return nullLit(right.rt, "lit").fillNull(right);
+          }
+          const target = alone(a0, "The first argument of fillNull");
+          if (fbNull) {
+            if (target.rt.kind === "any") return fail("E-TYPE", "Cannot type NULL literal beside column of type unknown (S23).");
+            return target.fillNull(nullLit(target.rt, "lit"));
+          }
+          return target.fillNull(fb instanceof Ex ? fb : valueOf(fb, target));
+        }
         const name = node.name as keyof typeof BUILTINS;
         if (name === "arr.map" || name === "arr.filter") return fail("E-TYPE", `${name} requires a callback function, which cannot be written inside a formula (spec §5.4).`, { suggestion: `Call it on the expression instead: expr\`xs\`.${name}((x) => ...).` });
         const [receiver, ...rest] = args;
@@ -340,7 +364,12 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
             : alone(receiver, `The receiver of ${name}`)
         ) as unknown as Record<string, Methods>;
         const [space, method] = name.includes(".") ? (name.split(".") as [string, string]) : [undefined, name];
-        const given = rest.map((arg) => (arg instanceof Ex ? arg : valueOf(arg)));
+        const given = rest.map((arg) => {
+          if (arg instanceof Ex) return arg;
+          const v = valueOf(arg);
+          if (name === "str.concat" && v === null) return nullLit(t.String.rt, "lit");
+          return v;
+        });
         // A built-in's zone is its last argument, where it takes one: dt.floor(ts, '1h', 'UTC'), dt.year(ts, 'UTC').
         const before = name === "dt.floor" ? 1 : 0;
         const call = BUILTINS[name].options.includes("tz") && given.length > before ? [...given.slice(0, before), { tz: given[before] }, ...given.slice(before + 1)] : given;
@@ -355,14 +384,33 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
         }
         if (node.name === "not") return alone(a, `${what}: what its not takes`).not();
         const method = METHOD[node.name]!;
+        const isNullPart = (p: Part): boolean => !(p instanceof Ex) && p.text === undefined && p.value === null;
+        const typedNullFor = (peer: Ex): Ex => {
+          if (peer.rt.kind === "any") return fail("E-TYPE", "Cannot type NULL literal beside column of type unknown (S23).");
+          const out = nullLit(peer.rt, "lit");
+          return peer.grain === "agg" ? new Ex(out.node, "agg", out.rt, false) : out;
+        };
         // An exponent is a number of its own, never of the base's type (S14): it is given as a number.
-        if (a instanceof Ex) return (a as unknown as Methods)[method]!(b instanceof Ex ? b : valueOf(b!, method === "pow" ? undefined : a));
+        if (a instanceof Ex) {
+          if (isNullPart(b!) && !COMPARE.has(node.name)) {
+            const rhs = method === "pow" ? nullLit(t.Float64.rt, "lit") : typedNullFor(a);
+            return (a as unknown as Methods)[method]!(rhs);
+          }
+          return (a as unknown as Methods)[method]!(b instanceof Ex ? b : valueOf(b!, method === "pow" ? undefined : a));
+        }
         if (b instanceof Ex) {
           // A parameter with no type takes the type of the column beside it, in a comparison (S25): written the other way round.
           if (a.value instanceof Placeholder && TURNED[node.name]) return (b as unknown as Methods)[TURNED[node.name]!]!(a.value);
+          if (isNullPart(a)) {
+            if (COMPARE.has(node.name)) return (b as unknown as Methods)[TURNED[node.name]!]!(null);
+            return (typedNullFor(b) as unknown as Methods)[method]!(b);
+          }
           // A value beside an expression takes its type (S23): the literal the method would make of it, on the left.
           const left = new Ex(lit(valueOf(a, b), b.rt), b.grain, nullable(b.rt, false), false);
           return (left as unknown as Methods)[method]!(b);
+        }
+        if (COMPARE.has(node.name) && (isNullPart(a) || isNullPart(b!))) {
+          return fail("E-TYPE", "NULL is tested with isNull(), never compared.");
         }
         // Two values: each of its own type.
         return (alone(a, what) as unknown as Methods)[method]!(alone(b!, what));

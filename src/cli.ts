@@ -9,7 +9,7 @@ import type { Auth, Capabilities, Catalog, CatalogInfo, CatalogSnapshot, Compile
 import { catalog } from "./catalog.ts";
 import { connectLocal, createChdbTransport } from "./chdb.ts";
 import { buildConnection, connectImpl as connect, connectionSnapshot } from "./connect.ts";
-import { ChdfError, fail } from "./errors.ts";
+import { ChdfError, fail, nearest } from "./errors.ts";
 import { formatHumanCount, formatTablePreview } from "./format.ts";
 import { Fr, isFrame } from "./frame.ts";
 import { guide, help, searchDocs } from "./guide.ts";
@@ -21,6 +21,7 @@ import { STATEMENTS, parseOverlay, snapshotOf, typesOf, type Row } from "./pull.
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
 import { pruneHashes, seal, type SealableQuery } from "./seal.ts";
 import { fileExpr, openSource, snapshotFromSource, sqliteExpr, type SourceDescriptor } from "./sources.ts";
+import { COMPILER_VERSION } from "./sql.ts";
 import { concatBytes, createDirectTransport } from "./transport.ts";
 
 export interface CliIo {
@@ -46,20 +47,48 @@ const BOOLEAN_FLAGS = new Set([
   "public-origin",
   "acknowledge-count-disclosure",
   "strip-governance",
+  "profile",
+  "no-stats",
+  "no-docs",
+  "help",
+  "version",
+  "sql",
+  "dry-run",
 ]);
+
+const AUTH_FLAGS = ["user", "password", "key", "token"] as const;
+const SOURCE_FLAGS = ["file", "sqlite-table", "format", "compression"] as const;
+
+const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
+  guide: ["help", "search"],
+  doctor: ["help", "url", "local", "path", ...AUTH_FLAGS],
+  info: ["help", "snapshot", "url", "local", "path", ...SOURCE_FLAGS, "db", "databases", "table", "json", ...AUTH_FLAGS],
+  describe: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "top", "exact", "scan", "window", "json", ...AUTH_FLAGS],
+  pull: ["help", "url", "local", "path", ...SOURCE_FLAGS, "db", "databases", "table", "overlay", "profile", "profile-rows", "out", "types", "type-name", "contracts", "now", "no-stats", "no-docs", ...AUTH_FLAGS],
+  seal: ["help", "target", "snapshot", "out", "format", "view-db", "view-definer", "reader-role", "now", "allow-raw", "public-origin", "acknowledge-count-disclosure", "require-causal", "no-assumptions", "fail-on-advisory", "strip-governance", "prune"],
+  check: ["help", "snapshot", "now", "require-causal", "no-assumptions", "fail-on-advisory", "json"],
+  head: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "limit", "max-width", "json", "csv", "ndjson", ...AUTH_FLAGS],
+  run: ["help", "export", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "param", "limit", "max-width", "now", "sql", "dry-run", "json", "csv", "ndjson", ...AUTH_FLAGS],
+};
 
 function parseFlags(args: readonly string[]): {
   readonly positional: string[];
   readonly flags: Record<string, string | true>;
   readonly params: string[];
+  readonly unknownShort: string[];
 } {
   const positional: string[] = [];
   const flags: Record<string, string | true> = {};
   const params: string[] = [];
+  const unknownShort: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === "--") { positional.push(...args.slice(i + 1)); break; }
-    if (a.startsWith("--")) {
+    if (a === "-h") {
+      flags["help"] = true;
+    } else if (a === "-v") {
+      flags["version"] = true;
+    } else if (a.startsWith("--")) {
       const eq = a.indexOf("=");
       if (eq >= 0) {
         const key = a.slice(2, eq);
@@ -79,11 +108,33 @@ function parseFlags(args: readonly string[]): {
           flags[key] = true;
         }
       }
+    } else if (a.length > 1 && a.startsWith("-") && !/^-\d/.test(a)) {
+      unknownShort.push(a);
     } else {
       positional.push(a);
     }
   }
-  return { positional, flags, params };
+  return { positional, flags, params, unknownShort };
+}
+
+function validateCommandFlags(cmd: string, flags: Record<string, string | true>, params: readonly string[], unknownShort: readonly string[]): void {
+  if (unknownShort.length > 0) {
+    fail("E-TYPE", `Unknown flag ${unknownShort[0]} for chdf ${cmd}.`, {
+      suggestion: `Run "chdf ${cmd} --help" to see supported options.`,
+    });
+  }
+  const allowed = ALLOWED_FLAGS[cmd];
+  if (!allowed) return;
+  const allowedSet = new Set(allowed);
+  const checkKey = (key: string): void => {
+    if (allowedSet.has(key)) return;
+    const near = nearest(key, allowed);
+    fail("E-TYPE", `Unknown flag --${key} for chdf ${cmd}.`, {
+      suggestion: `${near ? `Did you mean --${near}? ` : ""}Run "chdf ${cmd} --help" to see supported options.`,
+    });
+  };
+  for (const key of Object.keys(flags)) checkKey(key);
+  if (params.length > 0) checkKey("param");
 }
 
 const strFlag = (flags: Record<string, string | true>, name: string): string | undefined => {
@@ -282,11 +333,36 @@ async function queryTextRows(
   return out;
 }
 
+async function importUserModule(entryPath: string): Promise<Record<string, unknown>> {
+  const abs = resolve(entryPath);
+  try {
+    return (await import(pathToFileURL(abs).href)) as Record<string, unknown>;
+  } catch (err: unknown) {
+    const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code) : "";
+    const msg = err instanceof Error ? err.message : String(err);
+    if (code === "ERR_MODULE_NOT_FOUND") {
+      fail("E-TYPE", `Could not load module ${JSON.stringify(entryPath)}: ${msg}`, {
+        suggestion: "Check the file path and ensure relative ESM imports include explicit extensions (e.g. .ts or .js).",
+      });
+    }
+    if (
+      code === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX" ||
+      code === "ERR_UNKNOWN_FILE_EXTENSION" ||
+      (entryPath.endsWith(".ts") && err instanceof SyntaxError)
+    ) {
+      fail("E-TYPE", `Could not execute TypeScript module ${JSON.stringify(entryPath)}: ${msg}`, {
+        suggestion: "Use Node 22.18+ (erasable TypeScript syntax) or run with NODE_OPTIONS=--experimental-transform-types.",
+      });
+    }
+    throw err;
+  }
+}
+
 async function loadQueryModule(entryPath: string): Promise<{
   readonly queries: Record<string, SealableQuery>;
   readonly parameterOptions?: ParameterOptions;
 }> {
-  const mod = (await import(pathToFileURL(resolve(entryPath)).href)) as Record<string, unknown>;
+  const mod = await importUserModule(entryPath);
   const parameterOptions = mod["parameterOptions"] as ParameterOptions | undefined;
   const candidate = (mod["queries"] ?? mod["default"]) as unknown;
   if (candidate && typeof candidate === "object" && !Array.isArray(candidate) && !isFrame(candidate)) {
@@ -338,19 +414,35 @@ function fileSourceFromFlags(flags: Record<string, string | true>): {
   return { descriptor, defaultTable, label: sqliteTable ? `${basename(absPath)}:${sqliteTable}` : basename(absPath) };
 }
 
+const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
+  pull: "Usage: chdf pull (--url <url> | --local [--path <dir>] | --file <path> [--format <fmt>] [--compression <c>] [--sqlite-table <t>]) [--db <d1,d2>] [--table <name>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts>] [--type-name <name>] [--contracts <pkg>] [--now <iso>] [--no-stats] [--no-docs]",
+  seal: "Usage: chdf seal <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--format <row_binary|arrow|negotiated>] [--view-db <db>] [--view-definer <role>] [--reader-role <role>] [--now <iso>] [--strip-governance] [--prune <deployed.json>] [--allow-raw] [--public-origin] [--acknowledge-count-disclosure] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
+  check: "Usage: chdf check <module> [--snapshot <catalog.json>] [--now <iso>] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
+  doctor: "Usage: chdf doctor (--url <url> | --local [--path <dir>])",
+  info: "Usage: chdf info [--snapshot <catalog.json> | --url <url> | --local [--path <dir>] | --file <path>] [--db <d1,d2>] [--table <db.table>] [--json]",
+  describe: "Usage: chdf describe (--url <url> | --local [--path <dir>] | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--top <n>] [--exact] [--scan <bounded|full>] [--window <dur>] [--json]",
+  head: "Usage: chdf head (--url <url> | --local [--path <dir>] | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
+  run: "Usage: chdf run <module> [export] [--export <name>] [--url <url> | --local [--path <dir>] | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--sql | --dry-run] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
+  guide: "Usage: chdf guide [name] [--search <query>]",
+};
+
 const USAGE = [
   "Usage: chdf <command> [options]",
   "",
   "Commands:",
   "  pull     (--url <url> | --local [--path <dir>] | --file <path> [--format <fmt>]) [--db <d1,d2>] [--table <name>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts>] [--no-stats] [--no-docs]",
   "  seal     <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--format <row_binary|arrow|negotiated>] [--strip-governance] [--prune <deployed.json>] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
-  "  check    <module> [--snapshot <catalog.json>] [--now <iso>] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
+  "  check    <module> [--snapshot <catalog.json>] [--now <iso>] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
   "  doctor   (--url <url> | --local [--path <dir>])",
   "  info     [--snapshot <catalog.json> | --url <url> | --local | --file <path>] [--db <d1,d2>] [--table <db.table>] [--json]",
   "  describe (--url <url> | --local | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--top <n>] [--exact] [--scan <bounded|full>] [--window <dur>] [--json]",
   "  head     (--url <url> | --local | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
-  "  run      <module> [export] [--export <name>] [--url <url> | --local] [--snapshot <catalog.json>] [--param <k=v> ...] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
+  "  run      <module> [export] [--export <name>] [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--sql | --dry-run] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
   "  guide    [name] [--search <query>]",
+  "",
+  "Global flags:",
+  "  --help, -h       Show help (use `chdf <command> --help` for command details)",
+  "  --version, -v    Print chdf version",
   "",
   "Auth flags (or CHDF_USER / CHDF_PASSWORD / CHDF_KEY / CHDF_TOKEN env):",
   "  --user <u> --password <p> | --user <u> --key <k> | --token <t>",
@@ -363,9 +455,20 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     io.stdout(USAGE);
     return 0;
   }
+  if (cmd === "--version" || cmd === "-v" || cmd === "version") {
+    io.stdout(`chdf ${COMPILER_VERSION}`);
+    return 0;
+  }
 
-  const { positional, flags, params } = parseFlags(rest);
+  const { positional, flags, params, unknownShort } = parseFlags(rest);
   try {
+    if (cmd in SUBCOMMAND_USAGE) {
+      if (flags["help"] === true) {
+        io.stdout(SUBCOMMAND_USAGE[cmd]!);
+        return 0;
+      }
+      validateCommandFlags(cmd, flags, params, unknownShort);
+    }
     if (cmd === "guide") {
       const searchQ = strFlag(flags, "search");
       if (searchQ !== undefined) {
@@ -515,6 +618,11 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     }
 
     if (cmd === "pull") {
+      if (positional.length > 0) {
+        fail("E-TYPE", `chdf pull does not take positional arguments (got ${JSON.stringify(positional[0])}).`, {
+          suggestion: `Run "chdf pull --help" to see supported options.`,
+        });
+      }
       const fileFlag = strFlag(flags, "file");
       const url = strFlag(flags, "url") ?? (!fileFlag && !flags["local"] ? process.env["CHDF_URL"] : undefined);
       const local = isLocalTarget(flags, url) || (Boolean(fileFlag) && !url);
@@ -748,13 +856,15 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const requireCausal = flags["require-causal"] === true;
       const noAssumptions = flags["no-assumptions"] === true;
       const failOnAdvisory = flags["fail-on-advisory"] === true;
+      const asJson = flags["json"] === true;
       const { queries } = await loadQueryModule(entryPath);
       let ok = 0;
       let failed = 0;
+      const results: Record<string, unknown>[] = [];
       for (const alias of Object.keys(queries).sort()) {
         try {
           const raw = queries[alias]!;
-          const frame = typeof raw === "function" ? (cat ? raw(cat) : fail("E-TYPE", `${alias} requires --snapshot`)) : raw;
+          const frame = typeof raw === "function" ? (cat ? await (raw as (c: Catalog) => unknown)(cat) : fail("E-TYPE", `${alias} requires --snapshot`)) : raw;
           if (!isFrame(frame)) fail("E-TYPE", `${alias} is not a Frame.`);
           const compiled = frame.sql(now ? { now } : {});
           const advice = frame.advise();
@@ -781,15 +891,38 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           if (failOnAdvisory && advice.length > 0) {
             fail("E-LAW", `Failed --fail-on-advisory (${advice.length} advisory(ies): ${advice.map((a) => a.code).join(", ")}).`);
           }
-          const codes = advice.length ? ` [${advice.map((a) => a.code).join(", ")}]` : "";
-          io.stdout(`ok   ${alias}  plan=${compiled.planHash.slice(0, 12)}  params=${compiled.unbound.length}  advisories=${advice.length}${codes}`);
+          if (asJson) {
+            results.push({
+              alias,
+              ok: true,
+              planHash: compiled.planHash,
+              unbound: compiled.unbound.length,
+              advisories: advice.map((a) => ({ code: a.code, message: a.message })),
+            });
+          } else {
+            const codes = advice.length ? ` [${advice.map((a) => a.code).join(", ")}]` : "";
+            io.stdout(`ok   ${alias}  plan=${compiled.planHash.slice(0, 12)}  params=${compiled.unbound.length}  advisories=${advice.length}${codes}`);
+          }
           ok++;
         } catch (err) {
-          io.stderr(`FAIL ${alias}: ${err instanceof Error ? err.message : String(err)}`);
+          if (asJson) {
+            results.push({
+              alias,
+              ok: false,
+              ...(err instanceof ChdfError ? { code: err.code } : {}),
+              error: err instanceof Error ? err.message : String(err),
+            });
+          } else {
+            io.stderr(`FAIL ${alias}: ${err instanceof Error ? err.message : String(err)}`);
+          }
           failed++;
         }
       }
-      io.stdout(`Checked ${ok + failed} query(ies): ${ok} ok, ${failed} failed.`);
+      if (asJson) {
+        io.stdout(JSON.stringify({ ok, failed, queries: results }, jsonReplacer, 2));
+      } else {
+        io.stdout(`Checked ${ok + failed} query(ies): ${ok} ok, ${failed} failed.`);
+      }
       return failed ? 1 : 0;
     }
 
@@ -851,7 +984,10 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const limit = parseNonNegIntFlag(flags, "limit", 20, "run");
       const maxColWidth = Math.max(4, parseNonNegIntFlag(flags, "max-width", 48, "run"));
       const boundParams = params.length ? parseParamEntries(params) : undefined;
-      const mod = (await import(pathToFileURL(resolve(entryPath)).href)) as Record<string, unknown>;
+      const nowFlag = strFlag(flags, "now");
+      const dryRun = flags["sql"] === true || flags["dry-run"] === true;
+      const fileFlag = strFlag(flags, "file");
+      const mod = await importUserModule(entryPath);
 
       let target: unknown;
       let chosenName = wantedName;
@@ -882,31 +1018,34 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
 
       if (isTableLike(target)) {
+        if (dryRun) fail("E-TYPE", `Export ${JSON.stringify(chosenName ?? "value")} is a Table, not a Frame, so --sql/--dry-run cannot compile SQL.`);
         const table = target.numRows > limit ? toLocal(target).head(limit) : target;
         io.stdout(formatTableOutput(table, flags, maxColWidth));
         return 0;
       }
 
       if (isLocalFrameLike(target)) {
+        if (dryRun) fail("E-TYPE", `Export ${JSON.stringify(chosenName ?? "value")} is a LocalFrame, not a ClickHouse Frame, so --sql/--dry-run cannot compile SQL.`);
         const table = target.head(limit);
         io.stdout(formatTableOutput(table, flags, maxColWidth));
         return 0;
       }
 
       const explicitUrl = strFlag(flags, "url");
-      const envUrl = !flags["local"] ? process.env["CHDF_URL"] : undefined;
+      const envUrl = !flags["local"] && !fileFlag ? process.env["CHDF_URL"] : undefined;
       const url = explicitUrl ?? envUrl;
-      const explicitLocal = isLocalTarget(flags, explicitUrl);
+      const explicitLocal = isLocalTarget(flags, explicitUrl) || (Boolean(fileFlag) && !explicitUrl);
       const snapPath = strFlag(flags, "snapshot");
       const auth = authFromFlags(flags);
       const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
       const databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+      const nowClock = nowFlag ? { now: () => nowFlag } : {};
 
       const openConn = async () => {
         const useLocal = explicitLocal || isLocalTarget(flags, url);
         if (!useLocal && !url) {
           fail("E-OFFLINE", `Export ${JSON.stringify(chosenName ?? "query")} is offline and needs a ClickHouse connection.`, {
-            suggestion: "Pass --url <url> (or set CHDF_URL) or --local to execute against embedded chdb.",
+            suggestion: "Pass --url <url> (or set CHDF_URL), --local, or --file <path> to execute against embedded chdb.",
           });
         }
         if (snapPath) {
@@ -915,43 +1054,84 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
             ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
             : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
           const { capabilities } = await transport.probe();
-          return buildConnection(snap, capabilities, transport, { endpoint: url ?? "chdb://memory", ...(auth ? { auth } : {}) });
+          return buildConnection(snap, capabilities, transport, { endpoint: url ?? "chdb://memory", ...(auth ? { auth } : {}), ...nowClock });
         }
         return useLocal
-          ? connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}) })
-          : connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}) });
+          ? connectLocal({ path: chdbPathFromFlags(flags, url), ...(databases?.length ? { databases } : {}), ...nowClock } as never)
+          : connect({ url: url!, ...(auth ? { auth } : {}), ...(databases?.length ? { databases } : {}), ...nowClock } as never);
       };
 
       let conn: Awaited<ReturnType<typeof openConn>> | undefined;
       try {
         let frameObj: unknown = target;
         if (typeof frameObj === "function") {
-          if (snapPath && !explicitUrl && !explicitLocal) {
+          if (fileFlag) {
+            conn = await openConn();
+            const { descriptor } = fileSourceFromFlags(flags);
+            const fileFrame = await openSource(conn, descriptor);
+            frameObj = await (frameObj as (f: unknown, c: unknown) => unknown)(fileFrame, conn);
+          } else if (snapPath && !explicitUrl && !explicitLocal) {
             const snap = JSON.parse(readFileSync(resolve(snapPath), "utf8")) as CatalogSnapshot;
-            frameObj = (frameObj as (c: Catalog) => unknown)(catalog(snap) as Catalog);
+            frameObj = await (frameObj as (c: Catalog) => unknown)(catalog(snap) as Catalog);
           } else {
             conn = await openConn();
-            frameObj = (frameObj as (c: unknown) => unknown)(conn);
+            frameObj = await (frameObj as (c: unknown) => unknown)(conn);
           }
         }
         if (!isFrame(frameObj)) {
           if (isTableLike(frameObj)) {
+            if (dryRun) fail("E-TYPE", `Export ${JSON.stringify(chosenName ?? "value")} produced a Table, not a Frame, so --sql/--dry-run cannot compile SQL.`);
             const table = frameObj.numRows > limit ? toLocal(frameObj).head(limit) : frameObj;
             io.stdout(formatTableOutput(table, flags, maxColWidth));
             return 0;
           }
           if (isLocalFrameLike(frameObj)) {
+            if (dryRun) fail("E-TYPE", `Export ${JSON.stringify(chosenName ?? "value")} produced a LocalFrame, not a ClickHouse Frame, so --sql/--dry-run cannot compile SQL.`);
             io.stdout(formatTableOutput(frameObj.head(limit), flags, maxColWidth));
             return 0;
           }
           fail("E-TYPE", `Export ${JSON.stringify(chosenName ?? "query")} did not produce a Frame, LocalFrame, or Table.`);
         }
 
-        let runnable: { bind(v: Record<string, unknown>): unknown; head(n?: number): Promise<Table> } = frameObj as unknown as {
+        let runnable: {
           bind(v: Record<string, unknown>): unknown;
+          sql(o?: { readonly now?: string }): CompiledQuery;
+          head(n?: number): Promise<Table>;
+        } = frameObj as unknown as {
+          bind(v: Record<string, unknown>): unknown;
+          sql(o?: { readonly now?: string }): CompiledQuery;
           head(n?: number): Promise<Table>;
         };
         if (boundParams) runnable = runnable.bind(boundParams) as typeof runnable;
+
+        if (dryRun) {
+          const compiled = runnable.sql(nowFlag ? { now: nowFlag } : {});
+          if (flags["json"] === true) {
+            io.stdout(
+              JSON.stringify(
+                {
+                  planHash: compiled.planHash,
+                  sql: compiled.sql,
+                  params: compiled.params,
+                  unbound: compiled.unbound,
+                  settings: compiled.settings,
+                },
+                jsonReplacer,
+                2,
+              ),
+            );
+          } else {
+            const lines = [compiled.sql];
+            if (compiled.params.length > 0) {
+              lines.push(`-- params: ${JSON.stringify(Object.fromEntries(compiled.params.map((p) => [p.name, p.value])), jsonReplacer)}`);
+            }
+            if (compiled.unbound.length > 0) {
+              lines.push(`-- unbound: ${compiled.unbound.map((u) => `${u.name}:${u.type}`).join(", ")}`);
+            }
+            io.stdout(lines.join("\n"));
+          }
+          return 0;
+        }
 
         const attachRunnable = (activeConn: Awaited<ReturnType<typeof openConn>>): typeof runnable => {
           if (runnable instanceof Fr) return activeConn.attach(runnable as never) as unknown as typeof runnable;

@@ -523,6 +523,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "Frame.union": [() => probe, probe.limit(1), probe.limit(2)],
     "Frame.latestBy": [() => probe, { key: "s", orderBy: "ts" }],
     "Frame.pipe": [() => probe, (frame: AnyFrame) => frame],
+    "Frame.final": [() => probe],
     "Frame.tap": [() => probe, (_frame: AnyFrame) => {}],
     "Frame.untyped": [() => probe],
     "Frame.typed": [() => probe],

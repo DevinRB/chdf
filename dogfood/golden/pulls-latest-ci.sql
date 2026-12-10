@@ -1,0 +1,16 @@
+-- pulls-latest-ci: Across merged pull requests, which CI workflow ran most recently before merge (via declared asof model relation)?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, pulls)
+--     .asofJoin(scan(chdf, runs).select(id: id, workflow: workflow, created_at: created_at), on: [], allowExact: true, direction: 'backward', how: 'left', suffix: '__latest_run', tieBreak: [id@right.asc()], time: ['merged_at', 'created_at'], tolerance: 1d, validate: null)
+--     .filter(state.eq('merged':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)), merged_at.isNull().not())
+--     .groupBy(`latest_run.workflow`: workflow).agg(merged: count())
+--     .sortBy(`latest_run.workflow`.asc())
+-- plan 99506023d75d22124fd5c3b471bedbd1
+SELECT if(((_chdf_3.`_chdf_ok` = 1) AND notEmpty(_chdf_3.`_chdf_mr`)) AND ((_chdf_3.`_chdf_t` - ifNull(tupleElement(_chdf_3.`_chdf_mr`[1], 1), toInt128(0))) <= {_chdf_p1:Int128}), toNullable(tupleElement(_chdf_3.`_chdf_mr`[1], 3)), NULL) AS `latest_run.workflow`, count() AS `merged` FROM (SELECT _chdf_2.`_chdf_s` AS `_chdf_s`, _chdf_2.`_chdf_ok` AS `_chdf_ok`, _chdf_2.`_chdf_t` AS `_chdf_t`, _chdf_2.`_chdf_lv` AS `_chdf_lv`, argMaxIf(_chdf_2.`_chdf_rv`, _chdf_2.`_chdf_t`, _chdf_2.`_chdf_s` = 0) OVER (ORDER BY _chdf_2.`_chdf_t` ASC, _chdf_2.`_chdf_s` ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS `_chdf_mr` FROM ((SELECT toUInt8(1) AS `_chdf_s`, if(isNull(_chdf_0.`merged_at`), toInt128(0), toInt128(toInt64(assumeNotNull(_chdf_0.`merged_at`))) * 1000000000) AS `_chdf_t`, toUInt8(isNotNull(_chdf_0.`merged_at`)) AS `_chdf_ok`, [tuple(_chdf_0.`merged_at`)] AS `_chdf_lv`, [] AS `_chdf_rv` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) AND (NOT (_chdf_0.`merged_at` IS NULL))) UNION ALL (SELECT toUInt8(0) AS `_chdf_s`, toInt128(toInt64(_chdf_1.`created_at`)) * 1000000000 AS `_chdf_t`, toUInt8(0) AS `_chdf_ok`, [] AS `_chdf_lv`, [argMax(tuple(toInt128(toInt64(_chdf_1.`created_at`)) * 1000000000, _chdf_1.`id`, _chdf_1.`workflow`, _chdf_1.`created_at`), tuple(_chdf_1.`id`, _chdf_1.`id`, _chdf_1.`workflow`, _chdf_1.`created_at`))] AS `_chdf_rv` FROM `chdf`.`runs` AS _chdf_1 GROUP BY toInt128(toInt64(_chdf_1.`created_at`)) * 1000000000)) AS _chdf_2) AS _chdf_3 WHERE (_chdf_3.`_chdf_s` = 1) GROUP BY if(((_chdf_3.`_chdf_ok` = 1) AND notEmpty(_chdf_3.`_chdf_mr`)) AND ((_chdf_3.`_chdf_t` - ifNull(tupleElement(_chdf_3.`_chdf_mr`[1], 1), toInt128(0))) <= {_chdf_p1:Int128}), toNullable(tupleElement(_chdf_3.`_chdf_mr`[1], 3)), NULL) ORDER BY if(((_chdf_3.`_chdf_ok` = 1) AND notEmpty(_chdf_3.`_chdf_mr`)) AND ((_chdf_3.`_chdf_t` - ifNull(tupleElement(_chdf_3.`_chdf_mr`[1], 1), toInt128(0))) <= {_chdf_p1:Int128}), toNullable(tupleElement(_chdf_3.`_chdf_mr`[1], 3)), NULL) ASC NULLS LAST
+-- _chdf_p0 String = "merged"
+-- _chdf_p1 Int128 = "86400000000000"
+-- on the fixture:
+--   latest_run.workflow	merged
+--   ci	2
