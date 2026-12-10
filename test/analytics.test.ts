@@ -1,0 +1,839 @@
+// Tests for `@chdf/chdf/packs/analytics` (§3.2, §5.6; #422, decision 0138).
+// Verifies every export end-to-end against embedded ClickHouse (`chdb`) under default and JIT settings.
+
+import assert from "node:assert/strict";
+import { before, test } from "node:test";
+import { Engine } from "../dogfood/engine.ts";
+import { canonicalize, ChdfError, loadPlan, planHash, rollup, t, tableRef, toLocal } from "../src/index.ts";
+import { fromRows } from "../src/io.ts";
+import {
+  abTest,
+  analytics,
+  attribution,
+  dauMau,
+  eventRoles,
+  funnel,
+  retention,
+  sessionize,
+} from "../src/packs/analytics.ts";
+
+const DB = "analytics_pack_test";
+let db: Engine;
+
+function num(v: string | null | undefined, label = ""): number {
+  const n = Number(v);
+  assert.ok(v !== null && v !== undefined && Number.isFinite(n), `${label}: expected finite number, got ${String(v)}`);
+  return n;
+}
+
+function closeTo(actual: string | null | undefined, expected: number, tol = 1e-9, label = ""): void {
+  const n = num(actual, label);
+  const err = Math.abs(n - expected);
+  assert.ok(err <= tol * Math.max(1, Math.abs(expected)), `${label}: expected ${expected} ± ${tol}, got ${n} (|err| = ${err})`);
+}
+
+function boolVal(v: string | null | undefined): boolean {
+  return v === "true" || v === "1";
+}
+
+/** Reference complementary error function erfc(x) for analytical A/B test checks. */
+function refErfc(x: number): number {
+  // Abramowitz & Stegun 7.1.26 (max error < 1.5e-7)
+  const a = Math.abs(x);
+  const tVal = 1 / (1 + 0.3275911 * a);
+  const poly =
+    tVal * (0.254829592 + tVal * (-0.284496736 + tVal * (1.421413741 + tVal * (-1.453152027 + tVal * 1.061405429))));
+  const res = poly * Math.exp(-a * a);
+  return x >= 0 ? res : 2 - res;
+}
+
+const RUN_SESSIONS: readonly Record<string, string | number>[] = [{}, { min_count_to_compile_expression: 0 }];
+
+before(() => {
+  db = new Engine();
+  db.create(DB);
+
+  // 1. Funnel events (DateTime + DateTime64 + Date)
+  db.exec(`CREATE TABLE ${DB}.funnel_events (
+    user_id String,
+    timestamp DateTime('UTC'),
+    ts64 DateTime64(3, 'UTC'),
+    day Date,
+    event String,
+    channel String,
+    amount Float64
+  ) ENGINE = Memory`);
+
+  // Channel 'organic':
+  //   u1: view(00:00:00.100) -> cart(00:00:00.500) -> buy(00:10:00.000) [all 3 within 1h, strictly increasing ms]
+  //   u2: view(00:00:00.000) -> other(00:01:00.000) -> cart(00:02:00.000) [default=2, strict_order=1]
+  //   u3: view(00:00:00.000) -> cart(00:00:00.000) [same ts: default=2, strict_increase=1]
+  //   u4: view(00:00:00.000) -> cart(02:00:00.000) [outside 1h window -> stage=1]
+  // Channel 'paid':
+  //   u5: view(00:00) -> cart(00:01) -> cart(00:02) -> buy(00:05)
+  //       [strict_deduplication stops at repeated middle step 'cart' -> stage=2; default/strict_increase=3]
+  //   u6: view(00:00) -> cart(00:05) -> buy(00:15) [stage=3]
+  db.exec(`INSERT INTO ${DB}.funnel_events VALUES
+    ('u1', '2026-01-01 00:00:00', '2026-01-01 00:00:00.100', '2026-01-01', 'view',  'organic', 0),
+    ('u1', '2026-01-01 00:00:01', '2026-01-01 00:00:00.500', '2026-01-01', 'cart',  'organic', 0),
+    ('u1', '2026-01-01 00:10:00', '2026-01-01 00:10:00.000', '2026-01-01', 'buy',   'organic', 120),
+    ('u2', '2026-01-01 00:00:00', '2026-01-01 00:00:00.000', '2026-01-01', 'view',  'organic', 0),
+    ('u2', '2026-01-01 00:01:00', '2026-01-01 00:01:00.000', '2026-01-01', 'other', 'organic', 0),
+    ('u2', '2026-01-01 00:02:00', '2026-01-01 00:02:00.000', '2026-01-01', 'cart',  'organic', 0),
+    ('u3', '2026-01-01 00:00:00', '2026-01-01 00:00:00.000', '2026-01-01', 'view',  'organic', 0),
+    ('u3', '2026-01-01 00:00:00', '2026-01-01 00:00:00.000', '2026-01-01', 'cart',  'organic', 0),
+    ('u4', '2026-01-01 00:00:00', '2026-01-01 00:00:00.000', '2026-01-01', 'view',  'organic', 0),
+    ('u4', '2026-01-01 02:00:00', '2026-01-01 02:00:00.000', '2026-01-02', 'cart',  'organic', 0),
+    ('u5', '2026-01-01 00:00:00', '2026-01-01 00:00:00.000', '2026-01-01', 'view',  'paid',    0),
+    ('u5', '2026-01-01 00:01:00', '2026-01-01 00:01:00.000', '2026-01-01', 'cart',  'paid',    0),
+    ('u5', '2026-01-01 00:02:00', '2026-01-01 00:02:00.000', '2026-01-01', 'cart',  'paid',    0),
+    ('u5', '2026-01-01 00:05:00', '2026-01-01 00:05:00.000', '2026-01-01', 'buy',   'paid',    50),
+    ('u6', '2026-01-01 00:00:00', '2026-01-01 00:00:00.000', '2026-01-01', 'view',  'paid',    0),
+    ('u6', '2026-01-01 00:05:00', '2026-01-01 00:05:00.000', '2026-01-01', 'cart',  'paid',    0),
+    ('u6', '2026-01-01 00:15:00', '2026-01-01 00:15:00.000', '2026-01-01', 'buy',   'paid',    200)`);
+
+  // 2. Cohort retention events
+  db.exec(`CREATE TABLE ${DB}.ret_events (
+    user_id String,
+    timestamp DateTime('UTC'),
+    event String,
+    plan String
+  ) ENGINE = Memory`);
+
+  // Cohort 2026-01-01 (3 signup users: u1, u2, u3):
+  //   u1: signup Day 0, active Day 0 (twice!), active Day 1 (twice!), active Day 2
+  //   u2: signup Day 0, active Day 0, active Day 2
+  //   u3: signup Day 0, NEVER active (no 'active' event at all -> must stay in cohort_size=3, contribute 0 not NULL)
+  // Cohort 2026-01-02 (2 signup users: u4, u5):
+  //   u4: signup Day 1, active Day 1, active Day 2
+  //   u5: signup Day 1, active Day 1
+  db.exec(`INSERT INTO ${DB}.ret_events VALUES
+    ('u1', '2026-01-01 09:00:00', 'signup', 'pro'),
+    ('u1', '2026-01-01 10:00:00', 'active', 'pro'),
+    ('u1', '2026-01-01 15:00:00', 'active', 'pro'),
+    ('u1', '2026-01-02 08:00:00', 'active', 'pro'),
+    ('u1', '2026-01-02 20:00:00', 'active', 'pro'),
+    ('u1', '2026-01-03 11:00:00', 'active', 'pro'),
+    ('u2', '2026-01-01 11:00:00', 'signup', 'pro'),
+    ('u2', '2026-01-01 12:00:00', 'active', 'pro'),
+    ('u2', '2026-01-03 09:00:00', 'active', 'pro'),
+    ('u3', '2026-01-01 14:00:00', 'signup', 'pro'),
+    ('u4', '2026-01-02 09:00:00', 'signup', 'free'),
+    ('u4', '2026-01-02 10:00:00', 'active', 'free'),
+    ('u4', '2026-01-03 10:00:00', 'active', 'free'),
+    ('u5', '2026-01-02 11:00:00', 'signup', 'free'),
+    ('u5', '2026-01-02 12:00:00', 'active', 'free')`);
+
+  // 3. Sessionization events
+  db.exec(`CREATE TABLE ${DB}.sess_events (
+    user_id String,
+    timestamp DateTime('UTC'),
+    event String
+  ) ENGINE = Memory`);
+
+  // u1: 10:00 (s1), 10:15 (s1, +15m <= 30m), 10:45 (s1, +30m == 30m -> SAME session!),
+  //     11:15:01 (s2, +30m01s > 30m -> NEW session!), 11:25:01 (s2, +10m)
+  // u2: 12:00 (s1), 13:00 (s2, +60m > 30m)
+  db.exec(`INSERT INTO ${DB}.sess_events VALUES
+    ('u1', '2026-01-01 10:00:00', 'open'),
+    ('u1', '2026-01-01 10:15:00', 'click'),
+    ('u1', '2026-01-01 10:45:00', 'scroll'),
+    ('u1', '2026-01-01 11:15:01', 'open'),
+    ('u1', '2026-01-01 11:25:01', 'buy'),
+    ('u2', '2026-01-01 12:00:00', 'open'),
+    ('u2', '2026-01-01 13:00:00', 'open')`);
+
+  // 4. DAU / WAU / MAU stickiness events
+  db.exec(`CREATE TABLE ${DB}.active_events (
+    user_id String,
+    timestamp DateTime('UTC'),
+    platform String
+  ) ENGINE = Memory`);
+
+  // Exact day boundaries:
+  // Jan 01: u1 (2x), u2 -> DAU=2, WAU=2, MAU=2
+  // Jan 02: u1          -> DAU=1, WAU=2 (u1,u2), MAU=2
+  // Jan 08: u3          -> DAU=1, WAU=2 (u1 on Jan 2 = 6d ago < 7; u2 on Jan 1 = 7d ago OUT!), MAU=3 (u1,u2,u3)
+  // Jan 31: u1          -> DAU=1, WAU=1 (u1), MAU=2 (u1 on Jan 2/31, u3 on Jan 8; u2 on Jan 1 = 30d ago OUT!)
+  db.exec(`INSERT INTO ${DB}.active_events VALUES
+    ('u1', '2026-01-01 09:00:00', 'ios'),
+    ('u1', '2026-01-01 18:00:00', 'ios'),
+    ('u2', '2026-01-01 12:00:00', 'ios'),
+    ('u1', '2026-01-02 10:00:00', 'ios'),
+    ('u3', '2026-01-08 10:00:00', 'ios'),
+    ('u1', '2026-01-31 10:00:00', 'ios')`);
+
+  // 5. Marketing attribution touches & conversions
+  db.exec(`CREATE TABLE ${DB}.touches (
+    user_id String,
+    timestamp DateTime('UTC'),
+    channel String
+  ) ENGINE = Memory`);
+
+  db.exec(`CREATE TABLE ${DB}.conversions (
+    user_id String,
+    timestamp DateTime('UTC'),
+    revenue Float64,
+    region String
+  ) ENGINE = Memory`);
+
+  // u1:
+  //   touch 'search' @ Jan 01 00:00 (14d before conv1 -> 2 half-lives when halfLife=7d -> w=0.25)
+  //   touch 'email'  @ Jan 08 00:00 ( 7d before conv1 -> 1 half-life  when halfLife=7d -> w=0.50)
+  //   touch 'direct' @ Jan 15 00:00 ( 0d before conv1 -> 0 half-lives when halfLife=7d -> w=1.00)
+  //   touch 'future' @ Jan 20 00:00 (POST-conversion! MUST NEVER LEAK!)
+  //   conv1 @ Jan 15 00:00, revenue=175.0, region='US'
+  //   -> time_decay sum_w = 1.75: search=25, email=50, direct=100!
+  // u2:
+  //   touch 'stale'  @ Dec 01 00:00 (45d before conv -> OUTSIDE 30d window!)
+  //   touch 'social' @ Jan 10 00:00 (5d before conv -> INSIDE 30d window)
+  //   conv2 @ Jan 15 00:00, revenue=100.0, region='US'
+  // u3:
+  //   touch 'stale'  @ Nov 01 00:00 (75d before conv -> OUTSIDE 30d window -> unattributed!)
+  //   conv3 @ Jan 15 00:00, revenue=50.0, region='EU'
+  db.exec(`INSERT INTO ${DB}.touches VALUES
+    ('u1', '2026-01-01 00:00:00', 'search'),
+    ('u1', '2026-01-08 00:00:00', 'email'),
+    ('u1', '2026-01-15 00:00:00', 'direct'),
+    ('u1', '2026-01-20 00:00:00', 'future_leak'),
+    ('u2', '2025-12-01 00:00:00', 'stale_old'),
+    ('u2', '2026-01-10 00:00:00', 'social'),
+    ('u3', '2025-11-01 00:00:00', 'stale_old')`);
+
+  db.exec(`INSERT INTO ${DB}.conversions VALUES
+    ('u1', '2026-01-15 00:00:00', 175.0, 'US'),
+    ('u2', '2026-01-15 00:00:00', 100.0, 'US'),
+    ('u3', '2026-01-15 00:00:00',  50.0, 'EU')`);
+
+  // 6. A/B test experiment table (proportion + continuous)
+  db.exec(`CREATE TABLE ${DB}.ab_exp (
+    variant String,
+    converted Bool,
+    conv_u8 UInt8,
+    spend Float64,
+    segment String
+  ) ENGINE = Memory`);
+
+  // control:   n=100, 20 conversions (rate=0.20)
+  // winner:    n=100, 40 conversions (rate=0.40) -> lift=0.20, se=sqrt(0.2*0.8/100 + 0.4*0.6/100)=sqrt(0.004)=0.06324555..., z=3.16227766..., p~0.001565 (significant!)
+  // flat:      n=100, 22 conversions (rate=0.22) -> lift=0.02, se=sqrt(0.0016+0.001716)=0.05758472..., z=0.347314..., p~0.728 (NOT significant!)
+  const abValues: string[] = [];
+  for (let i = 0; i < 100; i++) {
+    const c = i < 20 ? 1 : 0;
+    const spend = 10 + (i % 5); // mean = 12, sample var = 200/99 = 2.020202...
+    abValues.push(`('control', ${c === 1 ? "true" : "false"}, ${c}, ${spend}, 'all')`);
+  }
+  for (let i = 0; i < 100; i++) {
+    const c = i < 40 ? 1 : 0;
+    const spend = 15 + (i % 5); // mean = 17, sample var = 200/99 = 2.020202...
+    abValues.push(`('winner', ${c === 1 ? "true" : "false"}, ${c}, ${spend}, 'all')`);
+  }
+  for (let i = 0; i < 100; i++) {
+    const c = i < 22 ? 1 : 0;
+    const spend = 10.1 + (i % 5); // mean = 12.1
+    abValues.push(`('flat', ${c === 1 ? "true" : "false"}, ${c}, ${spend}, 'all')`);
+  }
+  db.exec(`INSERT INTO ${DB}.ab_exp VALUES ${abValues.join(",")}`);
+});
+
+const funnelEvents = tableRef(DB, "funnel_events", {
+  user_id: t.String,
+  timestamp: t.DateTime("UTC"),
+  ts64: t.DateTime64(3, "UTC"),
+  day: t.Date,
+  event: t.String,
+  channel: t.String,
+  amount: t.Float64,
+});
+
+const retEvents = tableRef(DB, "ret_events", {
+  user_id: t.String,
+  timestamp: t.DateTime("UTC"),
+  event: t.String,
+  plan: t.String,
+});
+
+const sessEvents = tableRef(DB, "sess_events", {
+  user_id: t.String,
+  timestamp: t.DateTime("UTC"),
+  event: t.String,
+});
+
+const activeEvents = tableRef(DB, "active_events", {
+  user_id: t.String,
+  timestamp: t.DateTime("UTC"),
+  platform: t.String,
+});
+
+const touchesTbl = tableRef(DB, "touches", {
+  user_id: t.String,
+  timestamp: t.DateTime("UTC"),
+  channel: t.String,
+});
+
+const convsTbl = tableRef(DB, "conversions", {
+  user_id: t.String,
+  timestamp: t.DateTime("UTC"),
+  revenue: t.Float64,
+  region: t.String,
+});
+
+const abTbl = tableRef(DB, "ab_exp", {
+  variant: t.String,
+  converted: t.Bool,
+  conv_u8: t.UInt8,
+  spend: t.Float64,
+  segment: t.String,
+});
+
+test("L12 [fixture]: analytics.eventRoles declares eventTime, entityKeys, dimensions, additive measures, and nonAdditive guards", () => {
+  const roled = funnelEvents.withRoles(
+    eventRoles({
+      time: "timestamp",
+      entity: "user_id",
+      event: "event",
+      channel: "channel",
+      measure: "amount",
+      currency: "USD",
+    }),
+  );
+  const info = roled.roles().roles;
+  assert.equal(info.eventTime, "timestamp");
+  assert.deepEqual(info.entityKeys, ["user_id"]);
+  assert.deepEqual(
+    (info.dimensions ?? []).map(([c]) => c),
+    ["event", "channel"],
+  );
+  assert.equal(info.measures?.length, 1);
+  assert.equal(info.measures?.[0]?.[0], "amount");
+  assert.equal(info.measures?.[0]?.[1].kind, "additive");
+
+  // rollup() sums additive revenue cleanly
+  const rolled = db.run(roled.pipe(rollup({ by: ["channel"] })).sortBy("channel"));
+  assert.equal(rolled.length, 2);
+  closeTo(rolled[0]!.amount, 120, 1e-9, "organic revenue");
+  closeTo(rolled[1]!.amount, 250, 1e-9, "paid revenue");
+
+  // nonAdditive guard blocks .sum() / .mean() with E-ROLE
+  const nonAdd = funnelEvents.withRoles(eventRoles({ nonAdditive: "amount" }));
+  assert.throws(() => nonAdd.groupBy("channel").agg((r) => ({ s: r.amount.sum() })).sql(), /E-ROLE/);
+  assert.equal(analytics.eventRoles, eventRoles);
+});
+
+test("§5.6, L8, L9, L11, L12 [fixture]: analytics.funnel executes ClickHouse windowFunnel across modes, timestamp types, named/predicate steps, and role guards", () => {
+  // 1. Default mode grouped by channel with named + predicate steps
+  const qDefault = funnelEvents.pipe(
+    funnel({
+      steps: [
+        { name: "view", match: "view" },
+        { name: "cart", match: "cart" },
+        { name: "buy", match: (r) => r.event!.eq("buy").and(r.amount!.gt(0)) },
+      ],
+      window: "1h",
+      by: "channel",
+    }),
+  );
+  assert.ok(qDefault.sql().sql.includes("windowFunnel("), "must lower to native ClickHouse windowFunnel");
+
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qDefault, session);
+    assert.equal(rows.length, 2);
+    // organic: u1(3), u2(2), u3(2), u4(1) -> view=4, cart=3, buy=1
+    assert.equal(rows[0]!.channel, "organic");
+    assert.equal(num(rows[0]!.view_users), 4);
+    assert.equal(num(rows[0]!.cart_users), 3);
+    assert.equal(num(rows[0]!.buy_users), 1);
+    closeTo(rows[0]!.view_rate, 1.0);
+    closeTo(rows[0]!.cart_rate, 0.75);
+    closeTo(rows[0]!.buy_rate, 0.25);
+    closeTo(rows[0]!.cart_conv, 0.75);
+    closeTo(rows[0]!.cart_dropoff, 0.25);
+    closeTo(rows[0]!.buy_conv, 1 / 3);
+    closeTo(rows[0]!.buy_dropoff, 2 / 3);
+
+    // paid: u5(3), u6(3) -> view=2, cart=2, buy=2
+    assert.equal(rows[1]!.channel, "paid");
+    assert.equal(num(rows[1]!.view_users), 2);
+    assert.equal(num(rows[1]!.cart_users), 2);
+    assert.equal(num(rows[1]!.buy_users), 2);
+    closeTo(rows[1]!.buy_rate, 1.0);
+    closeTo(rows[1]!.buy_dropoff, 0.0);
+  }
+
+  // 2. strict_order: u2 has 'other' between view and cart -> organic cart_users drops from 3 to 2
+  const strictOrderRows = db.run(
+    funnelEvents.pipe(funnel({ steps: ["view", "cart", "buy"], window: "1h", by: "channel", mode: "strict_order" })),
+  );
+  assert.equal(num(strictOrderRows[0]!.step_2_users), 2, "strict_order drops u2 (intervening 'other')");
+
+  // 3. strict_deduplication: u5 has repeated middle step 'cart' -> paid reaches step 2 (2 users) but drops step 3 from 2 to 1
+  const strictDedupRows = db.run(
+    funnelEvents.pipe(funnel({ steps: ["view", "cart", "buy"], window: "1h", by: "channel", mode: "strict_deduplication" })),
+  );
+  assert.equal(num(strictDedupRows[1]!.step_2_users), 2, "strict_deduplication reaches cart before duplicate");
+  assert.equal(num(strictDedupRows[1]!.step_3_users), 1, "strict_deduplication drops u5 before buy due to duplicate cart");
+
+  // 4. strict_increase on DateTime64(3): u1 (00:00:00.100 -> 00:00:00.500) PASSES, u3 (00:00:00.000 -> 00:00:00.000) DROPS!
+  const strictInc64 = db.run(
+    funnelEvents.pipe(
+      funnel({ steps: ["view", "cart", "buy"], window: "1h", time: "ts64", by: "channel", mode: "strict_increase" }),
+    ),
+  );
+  // organic: u1(3, sub-second strictly increasing!), u2(2), u3(1, equal ts dropped), u4(1) -> step_2=2, step_3=1
+  assert.equal(num(strictInc64[0]!.step_2_users), 2, "strict_increase on DateTime64 preserves u1 sub-second order and drops u3");
+  assert.equal(num(strictInc64[0]!.step_3_users), 1);
+
+  // 5. Whole-table funnel (no `by`) and Date timestamp column
+  const whole = db.run(funnelEvents.pipe(funnel({ steps: ["view", "cart", "buy"], window: "1h" })));
+  assert.equal(whole.length, 1);
+  assert.equal(num(whole[0]!.step_1_users), 6);
+  assert.equal(num(whole[0]!.step_2_users), 5);
+  assert.equal(num(whole[0]!.step_3_users), 3);
+
+  const byDate = db.run(funnelEvents.pipe(funnel({ steps: ["view", "cart"], window: "12h", time: "day" })));
+  assert.equal(byDate.length, 1);
+  assert.equal(num(byDate[0]!.step_1_users), 6);
+  assert.equal(num(byDate[0]!.step_2_users), 5, "u4 cart is next day (24h > 12h), other 5 are same day (0s <= 12h)");
+
+  // 6. Roles guard conversion rates & drop-off from naive averaging (L12), while rollup() recomputes exact ratio!
+  assert.throws(() => qDefault.agg((r) => ({ bad: r.buy_rate!.mean() })).sql(), /E-ROLE/);
+  assert.throws(() => qDefault.agg((r) => ({ bad: r.buy_dropoff!.mean() })).sql(), /E-ROLE/);
+  const rolledFunnel = db.run(qDefault.pipe(rollup({ columns: ["view_users", "buy_users", "buy_rate"] })));
+  // Total across organic (1/4) + paid (2/2) = 3/6 = 0.5 (NOT naive average (0.25+1.0)/2 = 0.625!)
+  closeTo(rolledFunnel[0]!.buy_rate, 0.5, 1e-9, "rollup recomputes sum(buy_users)/sum(view_users) = 0.5");
+
+  // 7. L11 safe mode requires allowFunctions: ["windowFunnel"]
+  const planJson = canonicalize(qDefault.toIR());
+  assert.throws(() => loadPlan(planJson, { mode: "safe" }), /windowFunnel|allowFunctions/);
+  const safeLoaded = loadPlan(planJson, { mode: "safe", allowFunctions: ["windowFunnel"] });
+  assert.equal(planHash(safeLoaded), planHash(qDefault.toIR()));
+});
+
+test("§5.6, L9, L11, L12 [fixture]: analytics.retention computes exact cohort matrix with deduplicated multi-event buckets, zero non-returners, and ratio roles", () => {
+  const qRet = retEvents.pipe(
+    retention({
+      periods: 3,
+      every: "1d",
+      startEvent: "signup",
+      returnEvent: "active",
+    }),
+  );
+
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qRet, session);
+    assert.equal(rows.length, 2);
+
+    // Cohort 2026-01-01: u1, u2, u3 -> cohort_size=3
+    //   p0 = 2 (u1 counted ONCE despite 2 events, u2=1, u3=0) -> r0 = 2/3
+    //   p1 = 1 (u1 counted ONCE despite 2 events) -> r1 = 1/3
+    //   p2 = 2 (u1, u2) -> r2 = 2/3
+    //   p3 = 0 (NOT NULL!) -> r3 = 0.0
+    assert.equal(num(rows[0]!.cohort_size), 3);
+    assert.equal(num(rows[0]!.p0), 2);
+    assert.equal(num(rows[0]!.p1), 1);
+    assert.equal(num(rows[0]!.p2), 2);
+    assert.equal(num(rows[0]!.p3), 0);
+    closeTo(rows[0]!.r0, 2 / 3);
+    closeTo(rows[0]!.r1, 1 / 3);
+    closeTo(rows[0]!.r2, 2 / 3);
+    closeTo(rows[0]!.r3, 0.0);
+
+    // Cohort 2026-01-02: u4, u5 -> cohort_size=2
+    //   p0 = 2, p1 = 1 (u4), p2 = 0, p3 = 0
+    assert.equal(num(rows[1]!.cohort_size), 2);
+    assert.equal(num(rows[1]!.p0), 2);
+    assert.equal(num(rows[1]!.p1), 1);
+    assert.equal(num(rows[1]!.p2), 0);
+    assert.equal(num(rows[1]!.p3), 0);
+    closeTo(rows[1]!.r0, 1.0);
+    closeTo(rows[1]!.r1, 0.5);
+    closeTo(rows[1]!.r2, 0.0);
+    closeTo(rows[1]!.r3, 0.0);
+  }
+
+  // Grouped by `plan` + predicate returnEvent + default all-events startEvent
+  const byPlan = db.run(
+    retEvents.pipe(
+      retention({
+        periods: 2,
+        every: "1d",
+        by: "plan",
+        startEvent: (r) => r.event!.eq("signup"),
+        returnEvent: (r) => r.event!.eq("active"),
+      }),
+    ),
+  );
+  assert.equal(byPlan.length, 2);
+  assert.equal(byPlan[0]!.plan, "free");
+  assert.equal(num(byPlan[0]!.cohort_size), 2);
+  assert.equal(byPlan[1]!.plan, "pro");
+  assert.equal(num(byPlan[1]!.cohort_size), 3);
+
+  // Roles guard r1 from naive averaging; rollup computes weighted cohort retention (1+1)/(3+2) = 0.4
+  assert.throws(() => qRet.agg((r) => ({ bad: r.r1!.mean() })).sql(), /E-ROLE/);
+  const rolledRet = db.run(qRet.pipe(rollup({ columns: ["cohort_size", "p1", "r1"] })));
+  closeTo(rolledRet[0]!.r1, 2 / 5, 1e-9, "rollup weighted r1 = (1+1)/(3+2) = 0.4");
+
+  // 100% pure core IR (safe mode with zero allowFunctions)
+  const loaded = loadPlan(canonicalize(qRet.toIR()), { mode: "safe" });
+  assert.equal(planHash(loaded), planHash(qRet.toIR()));
+});
+
+test("§5.6, L9, L11, L12 [fixture]: analytics.sessionize is 100% causal (checkCausal().ok === true) and produces exact session IDs and summaries", () => {
+  const qTagged = sessEvents.pipe(sessionize({ gap: "30m" }));
+  const causal = qTagged.checkCausal();
+  assert.equal(causal.ok, true, `expected sessionize to be 100% causal, got: ${JSON.stringify(causal)}`);
+  assert.deepEqual(causal.violations, []);
+  assert.deepEqual(causal.opaque, []);
+
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qTagged.sortBy("user_id", "timestamp"), session);
+    assert.deepEqual(
+      rows.map((r) => ({ u: r.user_id, ev: r.event, num: num(r.session_num), id: r.session_id })),
+      [
+        { u: "u1", ev: "open",   num: 1, id: "u1:1" },
+        { u: "u1", ev: "click",  num: 1, id: "u1:1" },
+        { u: "u1", ev: "scroll", num: 1, id: "u1:1" }, // exact 30m gap stays in session 1
+        { u: "u1", ev: "open",   num: 2, id: "u1:2" }, // 30m01s > 30m starts session 2
+        { u: "u1", ev: "buy",    num: 2, id: "u1:2" },
+        { u: "u2", ev: "open",   num: 1, id: "u2:1" },
+        { u: "u2", ev: "open",   num: 2, id: "u2:2" },
+      ],
+    );
+  }
+
+  // summarize: true produces per-session start, end, duration_s, event_count
+  const qSum = sessEvents.pipe(sessionize({ gap: "30m", summarize: true }));
+  assert.equal(qSum.checkCausal().ok, true);
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qSum, session);
+    assert.equal(rows.length, 4);
+    assert.equal(rows[0]!.session_id, "u1:1");
+    assert.equal(num(rows[0]!.event_count), 3);
+    closeTo(rows[0]!.duration_s, 2700, 1e-9, "u1:1 duration 45m = 2700s");
+    assert.equal(rows[1]!.session_id, "u1:2");
+    assert.equal(num(rows[1]!.event_count), 2);
+    closeTo(rows[1]!.duration_s, 600, 1e-9, "u1:2 duration 10m = 600s");
+    assert.equal(rows[2]!.session_id, "u2:1");
+    assert.equal(num(rows[2]!.event_count), 1);
+    closeTo(rows[2]!.duration_s, 0, 1e-9, "single-event session duration = 0s");
+  }
+
+  // Pure core IR (safe mode with zero allowFunctions)
+  assert.equal(planHash(loadPlan(canonicalize(qTagged.toIR()), { mode: "safe" })), planHash(qTagged.toIR()));
+  assert.equal(planHash(loadPlan(canonicalize(qSum.toIR()), { mode: "safe" })), planHash(qSum.toIR()));
+});
+
+test("§5.6, L9, L11, L12 [fixture]: analytics.dauMau computes exact DAU/WAU/MAU stickiness, supports approx HLL and by, and guards all outputs as nonAdditive", () => {
+  const qExact = activeEvents.pipe(dauMau());
+
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qExact, session);
+    assert.equal(rows.length, 4);
+    // Jan 01: DAU=2, WAU=2, MAU=2
+    assert.equal(num(rows[0]!.dau), 2);
+    assert.equal(num(rows[0]!.wau), 2);
+    assert.equal(num(rows[0]!.mau), 2);
+    closeTo(rows[0]!.dau_wau_ratio, 1.0);
+    closeTo(rows[0]!.dau_mau_ratio, 1.0);
+    // Jan 02: DAU=1, WAU=2, MAU=2
+    assert.equal(num(rows[1]!.dau), 1);
+    assert.equal(num(rows[1]!.wau), 2);
+    assert.equal(num(rows[1]!.mau), 2);
+    closeTo(rows[1]!.dau_wau_ratio, 0.5);
+    closeTo(rows[1]!.dau_mau_ratio, 0.5);
+    // Jan 08: DAU=1, WAU=2 (u1 Jan 2 = 6d ago; u2 Jan 1 = 7d ago OUT), MAU=3
+    assert.equal(num(rows[2]!.dau), 1);
+    assert.equal(num(rows[2]!.wau), 2);
+    assert.equal(num(rows[2]!.mau), 3);
+    closeTo(rows[2]!.dau_wau_ratio, 0.5);
+    closeTo(rows[2]!.dau_mau_ratio, 1 / 3);
+    // Jan 31: DAU=1, WAU=1, MAU=2 (u2 Jan 1 = 30d ago OUT)
+    assert.equal(num(rows[3]!.dau), 1);
+    assert.equal(num(rows[3]!.wau), 1);
+    assert.equal(num(rows[3]!.mau), 2);
+    closeTo(rows[3]!.dau_wau_ratio, 1.0);
+    closeTo(rows[3]!.dau_mau_ratio, 0.5);
+  }
+
+  // Grouped by platform + approx: true uses ClickHouse uniq() (HLL)
+  const qApprox = activeEvents.pipe(dauMau({ by: "platform", approx: true }));
+  assert.ok(qApprox.sql().sql.includes("uniq(") && !qApprox.sql().sql.includes("uniqExact("), "approx: true lowers to uniq()");
+  const approxRows = db.run(qApprox);
+  assert.equal(approxRows.length, 4);
+  assert.equal(approxRows[0]!.platform, "ios");
+  assert.equal(num(approxRows[2]!.mau), 3);
+
+  // All outputs tagged nonAdditive -> .sum() and .mean() fail with E-ROLE
+  assert.throws(() => qExact.agg((r) => ({ bad: r.dau!.sum() })).sql(), /E-ROLE/);
+  assert.throws(() => qExact.agg((r) => ({ bad: r.mau!.sum() })).sql(), /E-ROLE/);
+  assert.throws(() => qExact.agg((r) => ({ bad: r.dau_mau_ratio!.mean() })).sql(), /E-ROLE/);
+  assert.throws(() => qExact.agg((r) => ({ bad: r.dau_wau_ratio!.mean() })).sql(), /E-ROLE/);
+
+  // Pure core IR
+  assert.equal(planHash(loadPlan(canonicalize(qExact.toIR()), { mode: "safe" })), planHash(qExact.toIR()));
+});
+
+test("§5.6, L9, L11, L12 [fixture]: analytics.attribution verifies causal last_touch (asofJoin), first_touch, and 100%-normalized time_decay on ClickHouse", () => {
+  // 1. last_touch (causal backward asofJoin — zero post-conversion leakage, passes checkCausal())
+  const qLast = attribution(touchesTbl, convsTbl, { model: "last_touch", window: "30d", value: "revenue" });
+  const causal = qLast.checkCausal();
+  assert.equal(causal.ok, true, `last_touch attribution must be causal, got: ${JSON.stringify(causal)}`);
+  assert.deepEqual(causal.violations, []);
+  assert.deepEqual(causal.opaque, []);
+
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qLast, session);
+    // u1 -> direct (175), u2 -> social (100), u3 -> outside 30d window (excluded); future_leak NEVER matched!
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0]!.channel, "direct");
+    closeTo(rows[0]!.attributed_conversions, 1.0);
+    closeTo(rows[0]!.attributed_value, 175.0);
+    closeTo(rows[0]!.conversion_share, 0.5);
+    assert.equal(rows[1]!.channel, "social");
+    closeTo(rows[1]!.attributed_conversions, 1.0);
+    closeTo(rows[1]!.attributed_value, 100.0);
+    closeTo(rows[1]!.conversion_share, 0.5);
+  }
+
+  // 2. first_touch (earliest touch within 30d window: u1 -> search 175, u2 -> social 100)
+  const qFirst = attribution(touchesTbl, convsTbl, { model: "first_touch", window: "30d", value: "revenue", by: "region" });
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qFirst, session);
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0]!.region, "US");
+    assert.equal(rows[0]!.channel, "search");
+    closeTo(rows[0]!.attributed_conversions, 1.0);
+    closeTo(rows[0]!.attributed_value, 175.0);
+    assert.equal(rows[1]!.channel, "social");
+    closeTo(rows[1]!.attributed_conversions, 1.0);
+    closeTo(rows[1]!.attributed_value, 100.0);
+  }
+
+  // 3. time_decay (halfLife=7d: u1 weights 0.25, 0.50, 1.00 -> sum=1.75 -> search=25, email=50, direct=100; u2 -> social=100)
+  const qDecay = attribution(touchesTbl, convsTbl, { model: "time_decay", window: "30d", halfLife: "7d", value: "revenue" });
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qDecay, session);
+    const byCh = Object.fromEntries(rows.map((r) => [r.channel!, r]));
+    assert.equal(rows.length, 4);
+    assert.equal(byCh["future_leak"], undefined, "post-conversion touch must never receive credit");
+    assert.equal(byCh["stale_old"], undefined, "touch outside window must never receive credit");
+    closeTo(byCh["direct"]!.attributed_conversions, 1.0 / 1.75, 1e-9, "direct conv credit");
+    closeTo(byCh["direct"]!.attributed_value, 100.0, 1e-9, "direct value credit");
+    closeTo(byCh["email"]!.attributed_conversions, 0.5 / 1.75, 1e-9, "email conv credit");
+    closeTo(byCh["email"]!.attributed_value, 50.0, 1e-9, "email value credit");
+    closeTo(byCh["search"]!.attributed_conversions, 0.25 / 1.75, 1e-9, "search conv credit");
+    closeTo(byCh["search"]!.attributed_value, 25.0, 1e-9, "search value credit");
+    closeTo(byCh["social"]!.attributed_conversions, 1.0, 1e-9, "social conv credit");
+    closeTo(byCh["social"]!.attributed_value, 100.0, 1e-9, "social value credit");
+
+    // Credit conservation: sums to exactly 2.0 conversions and 275.0 revenue
+    const totConv = rows.reduce((acc, r) => acc + num(r.attributed_conversions), 0);
+    const totVal = rows.reduce((acc, r) => acc + num(r.attributed_value), 0);
+    assert.ok(Math.abs(totConv - 2.0) < 1e-9, `expected total attributed_conversions = 2.0, got ${totConv}`);
+    assert.ok(Math.abs(totVal - 275.0) < 1e-9, `expected total attributed_value = 275.0, got ${totVal}`);
+  }
+
+  // Roles guard conversion_share as nonAdditive
+  assert.throws(() => qLast.agg((r) => ({ bad: r.conversion_share!.mean() })).sql(), /E-ROLE/);
+
+  // Pure core IR across all 3 models
+  for (const f of [qLast, qFirst, qDecay]) {
+    assert.equal(planHash(loadPlan(canonicalize(f.toIR()), { mode: "safe" })), planHash(f.toIR()));
+  }
+});
+
+test("§5.6, L9, L11, L12 [fixture]: analytics.abTest verifies exact proportion and continuous Welch z-scores, erfc p-values, CIs, and nonAdditive roles", () => {
+  // 1. Conversion proportion z-test (Bool column)
+  const qProp = abTbl.pipe(abTest({ variant: "variant", control: "control", converted: "converted", alpha: 0.05 }));
+  assert.ok(qProp.sql().sql.includes("erfc(") && qProp.sql().sql.includes("sqrt("), "uses core sqrt() and erfc()");
+
+  const seWinner = Math.sqrt((0.4 * 0.6) / 100 + (0.2 * 0.8) / 100);
+  const zWinner = 0.2 / seWinner;
+  const pWinner = refErfc(Math.abs(zWinner) / Math.SQRT2);
+  const zCrit95 = 1.959963984540054;
+
+  const seFlat = Math.sqrt((0.22 * 0.78) / 100 + (0.2 * 0.8) / 100);
+  const zFlat = 0.02 / seFlat;
+  const pFlat = refErfc(Math.abs(zFlat) / Math.SQRT2);
+
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qProp, session);
+    const byV = Object.fromEntries(rows.map((r) => [r.variant!, r]));
+    assert.equal(rows.length, 3);
+
+    // control arm
+    assert.equal(num(byV["control"]!.n), 100);
+    assert.equal(num(byV["control"]!.conversions), 20);
+    closeTo(byV["control"]!.rate, 0.2);
+    closeTo(byV["control"]!.lift, 0.0);
+    closeTo(byV["control"]!.z_score, 0.0);
+    closeTo(byV["control"]!.p_value, 1.0);
+    assert.equal(boolVal(byV["control"]!.significant), false);
+
+    // winner arm (statistically significant)
+    assert.equal(num(byV["winner"]!.conversions), 40);
+    closeTo(byV["winner"]!.rate, 0.4);
+    closeTo(byV["winner"]!.control_rate, 0.2);
+    closeTo(byV["winner"]!.lift, 0.2);
+    closeTo(byV["winner"]!.relative_lift, 1.0);
+    closeTo(byV["winner"]!.se, seWinner, 1e-9, "winner se");
+    closeTo(byV["winner"]!.z_score, zWinner, 1e-9, "winner z_score");
+    closeTo(byV["winner"]!.p_value, pWinner, 1e-6, "winner p_value");
+    closeTo(byV["winner"]!.ci_low, 0.2 - zCrit95 * seWinner, 1e-7, "winner ci_low");
+    closeTo(byV["winner"]!.ci_high, 0.2 + zCrit95 * seWinner, 1e-7, "winner ci_high");
+    assert.equal(boolVal(byV["winner"]!.significant), true);
+
+    // flat arm (not statistically significant)
+    closeTo(byV["flat"]!.lift, 0.02);
+    closeTo(byV["flat"]!.se, seFlat, 1e-9, "flat se");
+    closeTo(byV["flat"]!.z_score, zFlat, 1e-9, "flat z_score");
+    closeTo(byV["flat"]!.p_value, pFlat, 1e-6, "flat p_value");
+    assert.equal(boolVal(byV["flat"]!.significant), false);
+  }
+
+  // Also works with numeric 0/1 converted column
+  const qPropU8 = abTbl.pipe(abTest({ converted: "conv_u8" }));
+  const u8Rows = db.run(qPropU8);
+  const u8Win = u8Rows.find((r) => r.variant === "winner")!;
+  closeTo(u8Win.z_score, zWinner, 1e-9, "UInt8 converted matches Bool converted");
+
+  // 2. Continuous metric Welch z-test with `by` stratification
+  const qCont = abTbl.pipe(abTest({ variant: "variant", control: "control", metric: "spend", by: "segment", alpha: 0.05 }));
+  const sampleVar = 200 / 99; // variance of 20 repeats of [0,1,2,3,4] with ddof=1
+  const seCont = Math.sqrt(sampleVar / 100 + sampleVar / 100);
+  const zContWin = 5.0 / seCont;
+  const zContFlat = 0.1 / seCont;
+
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qCont, session);
+    const byV = Object.fromEntries(rows.map((r) => [r.variant!, r]));
+    assert.equal(rows.length, 3);
+    assert.equal(byV["winner"]!.segment, "all");
+    closeTo(byV["control"]!.mean, 12.0);
+    closeTo(byV["winner"]!.mean, 17.0);
+    closeTo(byV["winner"]!.variance, sampleVar, 1e-9, "sample variance ddof=1");
+    closeTo(byV["winner"]!.lift, 5.0);
+    closeTo(byV["winner"]!.se, seCont, 1e-9, "continuous Welch se");
+    closeTo(byV["winner"]!.z_score, zContWin, 1e-9, "continuous winner z");
+    assert.equal(boolVal(byV["winner"]!.significant), true);
+
+    closeTo(byV["flat"]!.lift, 0.1);
+    closeTo(byV["flat"]!.z_score, zContFlat, 1e-9, "continuous flat z");
+    assert.equal(boolVal(byV["flat"]!.significant), false);
+  }
+
+  // 3. Roles guard statistical outputs as nonAdditive / ratio (zero naive averaging!)
+  assert.throws(() => qProp.agg((r) => ({ bad: r.rate!.mean() })).sql(), /E-ROLE/);
+  assert.throws(() => qProp.agg((r) => ({ bad: r.lift!.mean() })).sql(), /E-ROLE/);
+  assert.throws(() => qProp.agg((r) => ({ bad: r.z_score!.mean() })).sql(), /E-ROLE/);
+  assert.throws(() => qProp.agg((r) => ({ bad: r.p_value!.mean() })).sql(), /E-ROLE/);
+  assert.throws(() => qCont.agg((r) => ({ bad: r.mean!.mean() })).sql(), /E-ROLE/);
+  assert.throws(() => qCont.agg((r) => ({ bad: r.p_value!.sum() })).sql(), /E-ROLE/);
+
+  // 4. Pure core IR (zero fn.* escape hatches -> safe mode passes with zero allowFunctions)
+  assert.equal(planHash(loadPlan(canonicalize(qProp.toIR()), { mode: "safe" })), planHash(qProp.toIR()));
+  assert.equal(planHash(loadPlan(canonicalize(qCont.toIR()), { mode: "safe" })), planHash(qCont.toIR()));
+});
+
+test("§5.6, L1 [fixture]: packs/analytics enforces strict takes() allowlists, frame/column validation, LocalFrame guards, and zero raw TypeErrors on fuzz inputs", () => {
+  const expectErr = (fn: () => unknown, expectedCode: string, pattern?: RegExp): void => {
+    assert.throws(fn, (err: unknown) => {
+      assert.ok(err instanceof ChdfError, `expected ChdfError, got ${String(err)}`);
+      assert.equal(err.code, expectedCode, `expected ${expectedCode}, got ${err.code}: ${err.message}`);
+      if (pattern) {
+        const full = `${err.message} ${err.suggestion ?? ""}`;
+        assert.match(full, pattern);
+      }
+      return true;
+    });
+  };
+
+  // 1. All 7 exports reject unknown/misspelled option keys with E-TYPE + spelling suggestions
+  expectErr(() => eventRoles({ timestamp: "timestamp" } as never), "E-TYPE", /time/);
+  expectErr(() => funnel({ steps: ["a", "b"], window: "1h", window_s: 3600 } as never), "E-TYPE", /window/);
+  expectErr(() => retention({ periods: 7, start_event: "signup" } as never), "E-TYPE", /startEvent/);
+  expectErr(() => sessionize({ session_id_col: "sid" } as never), "E-TYPE", /sessionIdCol/);
+  expectErr(() => dauMau({ approximate: true } as never), "E-TYPE", /approx/);
+  expectErr(() => attribution(touchesTbl, convsTbl, { half_life: "7d" } as never), "E-TYPE", /halfLife/);
+  expectErr(() => abTest({ metricCol: "spend" } as never), "E-TYPE", /metric/);
+
+  // 2. Domain & option invariant checks
+  expectErr(() => funnel({ steps: ["only_one"], window: "1h" }), "E-TYPE", /at least 2/);
+  expectErr(() => funnel({ steps: [{ name: "dup", match: "a" }, { name: "dup", match: "b" }], window: "1h" }), "E-TYPE", /duplicate/);
+  expectErr(() => funnel({ steps: ["a", "b"], window: "1h", mode: "bogus" as never }), "E-TYPE", /strict_order/);
+  expectErr(() => retention({ periods: 0 }), "E-TYPE", /between 1/);
+  expectErr(() => retention({ periods: 100 }), "E-TYPE", /between 1/);
+  expectErr(() => sessionize({ sessionIdCol: "sid", sessionNumCol: "sid" }), "E-TYPE", /must differ/);
+  expectErr(() => attribution(touchesTbl, convsTbl, { model: "linear" as never }), "E-TYPE", /time_decay/);
+  expectErr(() => abTest({ converted: "converted", metric: "spend" }), "E-TYPE", /both/);
+  expectErr(() => abTest({ alpha: 1.5 }), "E-TYPE", /between 0 and 1/);
+  expectErr(() => abTest({ alpha: 0 }), "E-TYPE", /between 0 and 1/);
+  expectErr(() => eventRoles({ entity: [] }), "E-TYPE", /at least one/);
+  expectErr(() => eventRoles({ measure: "x", nonAdditive: "x" }), "E-TYPE", /more than once/);
+
+  // 3. Missing column checks fail cleanly with E-NAME + suggestions
+  expectErr(() => funnelEvents.pipe(funnel({ steps: ["view", "buy"], window: "1h", entity: "user_idd" })), "E-NAME", /user_id/);
+  expectErr(() => retEvents.pipe(retention({ periods: 2, time: "timestmp" })), "E-NAME", /timestamp/);
+  expectErr(() => sessEvents.pipe(sessionize({ entity: "usr_id" })), "E-NAME", /user_id/);
+  expectErr(() => activeEvents.pipe(dauMau({ time: "ts" })), "E-NAME", /timestamp/);
+  expectErr(() => attribution(touchesTbl, convsTbl, { value: "rev" }), "E-NAME", /revenue/);
+  expectErr(() => abTbl.pipe(abTest({ metric: "spnd" })), "E-NAME", /spend/);
+
+  // 4. Non-numeric column rejected with E-TYPE
+  expectErr(() => attribution(touchesTbl, convsTbl, { value: "region" }), "E-TYPE", /numeric/);
+  expectErr(() => abTbl.pipe(abTest({ metric: "variant" })), "E-TYPE", /numeric/);
+  expectErr(() => abTbl.pipe(abTest({ converted: "variant" })), "E-TYPE", /Bool or numeric/);
+
+  // 5. Non-Frame and LocalFrame rejections across all Frame-taking exports and returned FrameFns
+  const localFrame = toLocal(
+    fromRows([{ user_id: "u1", timestamp: "2026-01-01", event: "view" }], {
+      columns: { user_id: t.String, timestamp: t.String, event: t.String },
+    }),
+  );
+  const badFrames: unknown[] = [undefined, null, 0, 42, "events", {}, []];
+  const frameFns = [
+    funnel({ steps: ["view", "buy"], window: "1h" }),
+    retention({ periods: 3 }),
+    sessionize({ gap: "30m" }),
+    dauMau(),
+    abTest(),
+  ];
+  for (const fn of frameFns) {
+    for (const bad of badFrames) {
+      expectErr(() => (fn as (f: unknown) => unknown)(bad), "E-TYPE", /Frame/);
+    }
+    expectErr(() => (fn as (f: unknown) => unknown)(localFrame), "E-UNSUPPORTED-LOCAL", /LocalFrame/);
+  }
+  for (const bad of badFrames) {
+    expectErr(() => attribution(bad as never, convsTbl), "E-TYPE", /Frame/);
+    expectErr(() => attribution(touchesTbl, bad as never), "E-TYPE", /Frame/);
+  }
+  expectErr(() => attribution(localFrame as never, convsTbl), "E-UNSUPPORTED-LOCAL", /LocalFrame/);
+  expectErr(() => attribution(touchesTbl, localFrame as never), "E-UNSUPPORTED-LOCAL", /LocalFrame/);
+
+  // 6. Fuzz inputs across all 7 exports: zero raw TypeError / RangeError / ReferenceError ever!
+  const fuzzVals: unknown[] = [null, undefined, 0, -1, NaN, Infinity, "", "bad", true, false, [], {}, { unknownKey: 1 }];
+  for (const v of fuzzVals) {
+    const calls: (() => unknown)[] = [
+      () => eventRoles(v as never),
+      () => funnel(v as never),
+      () => retention(v as never),
+      () => sessionize(v as never),
+      () => dauMau(v as never),
+      () => attribution(v as never, v as never, v as never),
+      () => attribution(touchesTbl, convsTbl, v as never),
+      () => abTest(v as never),
+    ];
+    for (const call of calls) {
+      try {
+        call();
+      } catch (err) {
+        assert.ok(
+          err instanceof ChdfError,
+          `Expected ChdfError on fuzz input ${JSON.stringify(v)}, got ${err instanceof Error ? `${err.name}: ${err.message}` : String(err)}`,
+        );
+      }
+    }
+  }
+});

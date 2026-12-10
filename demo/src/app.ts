@@ -3782,7 +3782,7 @@ class PlaygroundApp {
           ],
         },
         {
-          group: "Domain Packs (qf, macro, futures & otel)",
+          group: "Domain Packs (qf, macro, futures, otel & analytics)",
           items: [
             { label: "qf.realizedVol({ price, rows })", insert: '.pipe(qf.realizedVol({ price: "price", orderBy: "date", by: "symbol", rows: 21 }))', desc: "Annualized rolling realized volatility (also qf.parkinsonVol, qf.drawdown, qf.sharpe)" },
             { label: "qf.bsGreeks({ spot, strike, ... })", insert: 'qf.bsGreeks({ spot: r.spot, strike: r.strike, time: r.ttm, rate: 0.045, vol: r.iv, kind: "call" })', desc: "Closed-form Black-Scholes price & Greeks (delta, gamma, vega, theta, vanna, volga)" },
@@ -3794,6 +3794,8 @@ class PlaygroundApp {
             { label: "otel.redMetrics({ by })", insert: '.pipe(otel.redMetrics({ by: ["ServiceName"] }))', desc: "OpenTelemetry Rate, Errors & Duration (avg/p50/p95/p99 ms) from trace spans" },
             { label: "otel.serviceDependencies(spans)", insert: "otel.serviceDependencies(spans)", desc: "Self-join parent/child OTel spans into caller -> callee dependency graph" },
             { label: "otel.sloSummary({ objective, maxLatencyMs })", insert: '.pipe(otel.sloSummary({ by: ["ServiceName"], objective: 0.99, maxLatencyMs: 250 }))', desc: "SLI attainment, burn rate, and remaining error budget (also otel.apdex, otel.traceSummary)" },
+            { label: "analytics.funnel({ steps, window })", insert: '.pipe(analytics.funnel({ steps: ["view", "cart", "buy"], window: "1h", by: "channel" }))', desc: "Multi-step conversion funnel via ClickHouse windowFunnel (also analytics.retention, analytics.dauMau)" },
+            { label: "analytics.sessionize({ gap: '30m' })", insert: '.pipe(analytics.sessionize({ gap: "30m", summarize: true }))', desc: "Causal inactivity-gap sessionization via shift() + cum() (also analytics.attribution, analytics.abTest)" },
           ],
         },
         {

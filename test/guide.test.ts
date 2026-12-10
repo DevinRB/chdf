@@ -312,6 +312,7 @@ test("§3.2: chdf/guide exports are isolated from core chdf", () => {
     "./packs/otel": { types: "./dist/packs/otel.d.ts", import: "./dist/packs/otel.js" },
     "./packs/macro": { types: "./dist/packs/macro.d.ts", import: "./dist/packs/macro.js" },
     "./packs/futures": { types: "./dist/packs/futures.d.ts", import: "./dist/packs/futures.js" },
+    "./packs/analytics": { types: "./dist/packs/analytics.d.ts", import: "./dist/packs/analytics.js" },
     "./ts-plugin": { types: "./dist/ts-plugin.d.ts", import: "./dist/ts-plugin.js", require: "./dist/ts-plugin.cjs" },
     "./chdb": { types: "./dist/chdb.d.ts", import: "./dist/chdb.js" },
     "./sources": { types: "./dist/sources.d.ts", import: "./dist/sources.js" },
@@ -361,12 +362,13 @@ test("§14, #393: every ts.* entry in docs.json matches runtime takes() option k
   assert.ok(docsFile.helpers["ts.lagFeatures"]!.signature.includes("orderBy") && !/\bon\b/.test(docsFile.helpers["ts.lagFeatures"]!.signature), "ts.lagFeatures must document orderBy, not on");
 });
 
-test("§3.2, #393 (decision 0129): chdf/guide indexes all 4 optional packs (qf, macro, futures, otel) with lookup, wildcard, bare-name, and search support", async () => {
-  const [qfMod, macroMod, futuresMod, otelMod] = await Promise.all([
+test("§3.2, #393, #422 (decisions 0129, 0138): chdf/guide indexes all 5 optional packs (qf, macro, futures, otel, analytics) with lookup, wildcard, bare-name, and search support", async () => {
+  const [qfMod, macroMod, futuresMod, otelMod, analyticsMod] = await Promise.all([
     import("../src/packs/qf.ts"),
     import("../src/packs/macro.ts"),
     import("../src/packs/futures.ts"),
     import("../src/packs/otel.ts"),
+    import("../src/packs/analytics.ts"),
   ]);
   const all = functionDocs();
   const packDocs = all.filter((d) => d.category === "pack");
@@ -375,8 +377,9 @@ test("§3.2, #393 (decision 0129): chdf/guide indexes all 4 optional packs (qf, 
     ...Object.keys(macroMod.macro).map((k) => `macro.${k}`),
     ...Object.keys(futuresMod.futures).map((k) => `futures.${k}`),
     ...Object.keys(otelMod.otel).map((k) => `otel.${k}`),
+    ...Object.keys(analyticsMod.analytics).map((k) => `analytics.${k}`),
   ];
-  assert.deepEqual(packDocs.map((d) => d.name).sort(), expectedNames.sort(), "every export across qf, macro, futures, and otel must be indexed in docs.json");
+  assert.deepEqual(packDocs.map((d) => d.name).sort(), expectedNames.sort(), "every export across qf, macro, futures, otel, and analytics must be indexed in docs.json");
 
   // Qualified, bare-name, and wildcard lookups
   assert.ok(help("qf.bsGreeks").includes("qf.bsGreeks (pack)") && help("qf.bsGreeks").includes("@chdf/chdf/packs/qf"));
@@ -384,23 +387,28 @@ test("§3.2, #393 (decision 0129): chdf/guide indexes all 4 optional packs (qf, 
   assert.ok(help("macro.vintageAsOf").includes("macro.vintageAsOf (pack)") && help("macro.vintageAsOf").includes("@chdf/chdf/packs/macro"));
   assert.ok(help("futures.crackSpread").includes("futures.crackSpread (pack)") && help("futures.crackSpread").includes("@chdf/chdf/packs/futures"));
   assert.ok(help("otel.redMetrics").includes("otel.redMetrics (pack)") && help("otel.redMetrics").includes("@chdf/chdf/packs/otel"));
+  assert.ok(help("analytics.funnel").includes("analytics.funnel (pack)") && help("analytics.funnel").includes("@chdf/chdf/packs/analytics"));
+  assert.ok(help("sessionize").includes("analytics.sessionize (pack)"));
   assert.equal(lookupDoc("qf.*").length, Object.keys(qfMod.qf).length);
   assert.equal(lookupDoc("macro.*").length, Object.keys(macroMod.macro).length);
   assert.equal(lookupDoc("futures.*").length, Object.keys(futuresMod.futures).length);
   assert.equal(lookupDoc("otel.*").length, Object.keys(otelMod.otel).length);
+  assert.equal(lookupDoc("analytics.*").length, Object.keys(analyticsMod.analytics).length);
   // Core operators are not shadowed by pack names, and qualified pack names do not leak core operators
   assert.deepEqual(lookupDoc("diff").map((d) => `${d.category}:${d.name}`), ["operator:diff"]);
   assert.deepEqual(lookupDoc("qf.diff").map((d) => `${d.category}:${d.name}`), ["pack:qf.diff"]);
 
-  // Search queries across all 4 packs
+  // Search queries across all 5 packs
   assert.ok(searchDocs("vintage").some((d) => d.name === "macro.vintageAsOf"));
   assert.ok(searchDocs("crackSpread").some((d) => d.name === "futures.crackSpread"));
   assert.ok(searchDocs("black-scholes").some((d) => d.name === "qf.bsGreeks"));
   assert.ok(searchDocs("redMetrics").some((d) => d.name === "otel.redMetrics"));
+  assert.ok(searchDocs("windowFunnel").some((d) => d.name === "analytics.funnel"));
+  assert.ok(searchDocs("retention").some((d) => d.name === "analytics.retention"));
 
-  // guide() mentions all 4 optional pack subpath imports
+  // guide() mentions all 5 optional pack subpath imports
   const packSection = under("Optional Domain Packs").join("\n");
-  for (const ns of ["qf", "macro", "futures", "otel"]) {
+  for (const ns of ["qf", "macro", "futures", "otel", "analytics"]) {
     assert.ok(packSection.includes(`@chdf/chdf/packs/${ns}`), `guide() must list @chdf/chdf/packs/${ns}`);
   }
 });
