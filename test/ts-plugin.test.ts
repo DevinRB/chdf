@@ -353,6 +353,8 @@ test("decision 0119 (#416) [fixture]: ts-plugin highlights bare math built-ins a
 import { exact, expr, t, tableRef, ts as tsPack } from "./src/index.ts";
 import { qf } from "./src/packs/qf.ts";
 import { analytics } from "./src/packs/analytics.ts";
+import { genai } from "./src/packs/genai.ts";
+import { ops } from "./src/packs/ops.ts";
 
 const trades = tableRef("market", "trades", {
   symbol: t.String,
@@ -367,6 +369,8 @@ const q = trades.assign({
 const lowered = trades.assign((r) => ({ lo: r.symbol.str.lower() }));
 const ytmHelper = qf.bondYtm;
 const funnelHelper = analytics.funnel;
+const costHelper = genai.costAttribution;
+const partHelper = ops.partHealth;
 const statsHelper = tsPack.rollingStats;
 const exactStdHelper = exact.std;
 const rolled = trades.over({ orderBy: "price" }).assign({ x: expr\`pr\` });
@@ -394,7 +398,7 @@ const rolled = trades.over({ orderBy: "price" }).assign({ x: expr\`pr\` });
   assert.equal(tokenAt("fn.cityHash64", 0, 2), SEM_TOKEN_NAMESPACE, "expected SEM_TOKEN_NAMESPACE for fn");
   assert.equal(tokenAt("fn.cityHash64", 3, "cityHash64".length), SEM_TOKEN_FUNCTION, "expected SEM_TOKEN_FUNCTION for cityHash64");
 
-  // 2. Dotted hover `lookupDoc`: hovering `bondYtm` in `qf.bondYtm`, `funnel` in `analytics.funnel`, `std` in `exact.std`, and `str.lower` resolves guide docs
+  // 2. Dotted hover `lookupDoc`: hovering `bondYtm` in `qf.bondYtm`, `funnel` in `analytics.funnel`, `costAttribution` in `genai.costAttribution`, `partHealth` in `ops.partHealth`, `std` in `exact.std`, and `str.lower` resolves guide docs
   const bondPos = code.indexOf("qf.bondYtm") + "qf.".length + 2;
   const bondInfo = service.getQuickInfoAtPosition(fileName, bondPos);
   assert.ok(bondInfo);
@@ -404,6 +408,16 @@ const rolled = trades.over({ orderBy: "price" }).assign({ x: expr\`pr\` });
   const funnelInfo = service.getQuickInfoAtPosition(fileName, funnelPos);
   assert.ok(funnelInfo);
   assert.match((funnelInfo.documentation ?? []).map((p) => p.text).join(""), /windowFunnel|funnel/i);
+
+  const genaiPos = code.indexOf("genai.costAttribution") + "genai.".length + 2;
+  const genaiInfo = service.getQuickInfoAtPosition(fileName, genaiPos);
+  assert.ok(genaiInfo);
+  assert.match((genaiInfo.documentation ?? []).map((p) => p.text).join(""), /asofJoin|pricing|cost/i);
+
+  const opsPos = code.indexOf("ops.partHealth") + "ops.".length + 2;
+  const opsInfo = service.getQuickInfoAtPosition(fileName, opsPos);
+  assert.ok(opsInfo);
+  assert.match((opsInfo.documentation ?? []).map((p) => p.text).join(""), /system\.parts|part|compression/i);
 
   const exactPos = code.indexOf("exact.std") + "exact.".length + 1;
   const exactInfo = service.getQuickInfoAtPosition(fileName, exactPos);

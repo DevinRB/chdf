@@ -116,6 +116,8 @@ import type { otel as _otel } from "chdf/packs/otel";
 import type { macro as _macro } from "chdf/packs/macro";
 import type { futures as _futures } from "chdf/packs/futures";
 import type { analytics as _analytics } from "chdf/packs/analytics";
+import type { genai as _genai } from "chdf/packs/genai";
+import type { ops as _ops } from "chdf/packs/ops";
 import type { Playground } from "./playground.catalog";
 
 declare global {
@@ -168,6 +170,10 @@ declare global {
   const futures: typeof _futures;
   /** Product, web & event analytics pack (\`analytics.eventRoles\`, \`analytics.funnel\`, \`analytics.retention\`, \`analytics.sessionize\`, \`analytics.dauMau\`, \`analytics.attribution\`, \`analytics.abTest\`). */
   const analytics: typeof _analytics;
+  /** OpenTelemetry GenAI / LLM telemetry analytics pack (\`genai.genaiRoles\`, \`genai.withGenAiAttrs\`, \`genai.tokenUsage\`, \`genai.costAttribution\`, \`genai.latencyMetrics\`, \`genai.evalSummary\`, \`genai.agentTraceTree\`). */
+  const genai: typeof _genai;
+  /** ClickHouse system.* operational diagnostics pack (\`ops.queryLogSummary\`, \`ops.slowQueries\`, \`ops.fullScanQueries\`, \`ops.partHealth\`, \`ops.columnCompression\`, \`ops.stuckMutations\`, \`ops.activeMerges\`). */
+  const ops: typeof _ops;
   /** Zero-network local execution over a fetched Table. */
   const toLocal: typeof _toLocal;
   /** Parse RFC-4180 CSV text into an immutable Table for \`toLocal()\` (0 B network). */
@@ -494,7 +500,7 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
     rawDisplay.includes("=>") ||
     rawDisplay.startsWith("(method)") ||
     rawDisplay.startsWith("function ") ||
-    /\b(ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel|analytics)\b/.test(symbolName);
+    /\b(ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel|analytics|genai|ops)\b/.test(symbolName);
   if (!looksCallable) return null;
 
   const hits = lookupDoc(symbolName);
@@ -543,7 +549,7 @@ function registerCleanHoverProvider(): void {
           const linePrefix = model.getLineContent(startPosForWord.lineNumber).slice(0, startPosForWord.column - 1);
           const dottedPrefix = /([A-Za-z_]\w*)\.$/.exec(linePrefix)?.[1];
           const lookupKey =
-            dottedPrefix && ["str", "bytes", "dt", "arr", "ts", "exact", "law", "build", "param", "qf", "macro", "futures", "otel", "analytics"].includes(dottedPrefix)
+            dottedPrefix && ["str", "bytes", "dt", "arr", "ts", "exact", "law", "build", "param", "qf", "macro", "futures", "otel", "analytics", "genai", "ops"].includes(dottedPrefix)
               ? `${dottedPrefix}.${hoveredText}`
               : hoveredText;
           const fallback = pickGuideDoc(lookupKey, rawDisplay);
@@ -644,6 +650,8 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "macro",
   "futures",
   "analytics",
+  "genai",
+  "ops",
   "toLocal",
   "fromCsv",
   "fromTsv",

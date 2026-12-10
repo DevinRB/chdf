@@ -26,7 +26,7 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
   assert.equal(built.sealedCompilerFree, true, "dist/sealed.js must carry zero compiler modules");
   assert.equal(built.sealedArrowFree, true, "dist/sealed.js must carry zero Arrow/Flechette modules");
   const verified = await verifyDist();
-  assert.equal(verified.subpathsChecked, 15, "verifyDist() must verify all 15 package.json subpath exports");
+  assert.equal(verified.subpathsChecked, 17, "verifyDist() must verify all 17 package.json subpath exports");
 
   const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-pack-smoke-"));
   try {
@@ -82,13 +82,13 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
     assert.equal(pkgJson.version, PKG_VERSION);
     assert.equal(Object.keys(pkgJson.dependencies ?? {}).length, 0, "zero runtime dependencies");
     assert.deepEqual(pkgJson.sideEffects, ["./dist/arrow.js", "./src/arrow.ts", "./dist/guide/packs.js", "./src/guide-packs.ts"]);
-    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./chdb", "./guide", "./guide/packs", "./io", "./packs/analytics", "./packs/futures", "./packs/macro", "./packs/otel", "./packs/qf", "./seal", "./sealed", "./sources", "./ts-plugin"]);
+    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./chdb", "./guide", "./guide/packs", "./io", "./packs/analytics", "./packs/futures", "./packs/genai", "./packs/macro", "./packs/ops", "./packs/otel", "./packs/qf", "./seal", "./sealed", "./sources", "./ts-plugin"]);
 
     // Verify auto-generated pack declarations preserve JSDoc, emit zero stray internal .d.ts files, and only import from ../contracts.js.
     for (const helper of ["_types.d.ts", "_cols.d.ts"]) {
       assert.equal(existsSync(join(pkgDir, "dist", "packs", helper)), false, `tarball must not ship internal ${helper}`);
     }
-    for (const pack of ["qf", "otel", "macro", "futures", "analytics"] as const) {
+    for (const pack of ["qf", "otel", "macro", "futures", "analytics", "genai", "ops"] as const) {
       const dts = readFileSync(join(pkgDir, "dist", "packs", `${pack}.d.ts`), "utf8");
       const jsdocCount = (dts.match(/\/\*\*/g) ?? []).length;
       assert.ok(jsdocCount > 0, `dist/packs/${pack}.d.ts must preserve JSDoc comments (found ${jsdocCount})`);
@@ -280,6 +280,26 @@ import {
   attribution,
   abTest,
 } from "@chdf/chdf/packs/analytics";
+import {
+  genai,
+  genaiRoles,
+  withGenAiAttrs,
+  tokenUsage,
+  costAttribution,
+  latencyMetrics,
+  evalSummary,
+  agentTraceTree,
+} from "@chdf/chdf/packs/genai";
+import {
+  ops,
+  queryLogSummary,
+  slowQueries,
+  fullScanQueries,
+  partHealth,
+  columnCompression,
+  stuckMutations,
+  activeMerges,
+} from "@chdf/chdf/packs/ops";
 
 const trades = tableRef("market", "trades", {
   sym: t.String,
@@ -524,6 +544,111 @@ assert.equal(anaAttr.checkCausal().ok, true);
 assert.ok(anaAttr.sql().sql.includes("attributed_value"));
 assert.ok(anaEvents.pipe(abTest({ converted: "converted" })).sql().sql.includes("erfc("));
 assert.equal(analytics.funnel, funnel);
+
+// @chdf/chdf/packs/genai smoke check
+const genaiSpans = tableRef("llm", "spans", {
+  Timestamp: t.DateTime("UTC"),
+  TraceId: t.String,
+  SpanId: t.String,
+  ParentSpanId: t.String,
+  Duration: t.Int64,
+  StatusCode: t.String,
+  SpanAttributes: t.Map(t.String, t.String),
+}).withRoles(genaiRoles());
+const genaiFlat = genaiSpans.pipe(withGenAiAttrs());
+assert.ok(genaiFlat.pipe(tokenUsage()).sql().sql.includes("cache_hit_rate"));
+const genaiPricing = tableRef("llm", "pricing", {
+  model: t.String,
+  effective_at: t.DateTime("UTC"),
+  input_per_1m: t.Float64,
+  output_per_1m: t.Float64,
+  cache_read_per_1m: t.Float64,
+});
+const genaiCost = costAttribution(genaiFlat, genaiPricing, { currency: "USD" });
+assert.equal(genaiCost.checkCausal().ok, true);
+assert.ok(genaiCost.sql().sql.includes("cache_savings"));
+assert.ok(genaiFlat.pipe(latencyMetrics()).sql().sql.includes("tokens_per_sec"));
+assert.ok(tableRef("llm", "evals", { model: t.String, score: t.Float64 }).pipe(evalSummary()).sql().sql.includes("pass_rate"));
+assert.ok(genaiFlat.pipe(agentTraceTree()).sql().sql.includes("root_operation"));
+assert.equal(genai.costAttribution, costAttribution);
+
+// @chdf/chdf/packs/ops smoke check
+const opsQlog = tableRef("system", "query_log", {
+  type: t.String,
+  event_time: t.DateTime("UTC"),
+  query_id: t.String,
+  normalized_query_hash: t.UInt64,
+  query_duration_ms: t.UInt64,
+  read_rows: t.UInt64,
+  read_bytes: t.UInt64,
+  result_rows: t.UInt64,
+  memory_usage: t.UInt64,
+  user: t.String,
+  log_comment: t.String,
+  exception_code: t.Int32,
+  query: t.String,
+});
+assert.ok(opsQlog.pipe(queryLogSummary({ by: "chdf", chdfOnly: true })).sql().sql.includes("chdf_plan_hash"));
+assert.ok(opsQlog.pipe(slowQueries({ thresholdMs: 500 })).sql().sql.includes("query_duration_ms"));
+assert.ok(opsQlog.pipe(fullScanQueries()).sql().sql.includes("scan_ratio"));
+assert.ok(
+  tableRef("system", "parts", {
+    database: t.String,
+    table: t.String,
+    active: t.UInt8,
+    rows: t.UInt64,
+    bytes_on_disk: t.UInt64,
+    data_uncompressed_bytes: t.UInt64,
+    part_type: t.String,
+  })
+    .pipe(partHealth())
+    .sql()
+    .sql.includes("part_explosion_warning"),
+);
+assert.ok(
+  tableRef("system", "columns", {
+    database: t.String,
+    table: t.String,
+    name: t.String,
+    type: t.String,
+    data_compressed_bytes: t.UInt64,
+    data_uncompressed_bytes: t.UInt64,
+  })
+    .pipe(columnCompression())
+    .sql()
+    .sql.includes("pct_of_table_bytes"),
+);
+assert.ok(
+  tableRef("system", "mutations", {
+    database: t.String,
+    table: t.String,
+    mutation_id: t.String,
+    command: t.String,
+    create_time: t.DateTime("UTC"),
+    parts_to_do: t.Int64,
+    is_done: t.UInt8,
+    latest_fail_reason: t.String,
+  })
+    .pipe(stuckMutations())
+    .sql({ now: "2026-10-15T12:00:00Z" })
+    .sql.includes("age_seconds"),
+);
+assert.ok(
+  tableRef("system", "merges", {
+    database: t.String,
+    table: t.String,
+    elapsed: t.Float64,
+    progress: t.Float64,
+    num_parts: t.UInt64,
+    total_size_bytes_compressed: t.UInt64,
+    memory_usage: t.UInt64,
+    is_mutation: t.UInt8,
+  })
+    .pipe(activeMerges())
+    .sql()
+    .sql.includes("is_mutation"),
+);
+assert.equal(ops.partHealth, partHealth);
 
 // chdf/arrow standalone framing exports
 const emptyWalk = walkArrowStream(new Uint8Array(0));
@@ -901,6 +1026,28 @@ import {
   abTest,
   type AnalyticsNamespace,
 } from "@chdf/chdf/packs/analytics";
+import {
+  genai,
+  genaiRoles,
+  withGenAiAttrs,
+  tokenUsage,
+  costAttribution,
+  latencyMetrics,
+  evalSummary,
+  agentTraceTree,
+  type GenAiNamespace,
+} from "@chdf/chdf/packs/genai";
+import {
+  ops,
+  queryLogSummary,
+  slowQueries,
+  fullScanQueries,
+  partHealth,
+  columnCompression,
+  stuckMutations,
+  activeMerges,
+  type OpsNamespace,
+} from "@chdf/chdf/packs/ops";
 
 const trades = tableRef("market", "trades", {
   sym: t.String,
@@ -1176,6 +1323,44 @@ const anaCheck = [
   anaTsEvents.pipe(abTest({ variant: "variant", control: "control", metric: "revenue" })),
 ];
 void anaCheck;
+const genaiNs: GenAiNamespace = genai;
+const opsNs: OpsNamespace = ops;
+const genaiTsSpans = tableRef("llm", "spans", {
+  Timestamp: t.DateTime("UTC"),
+  TraceId: t.String,
+  SpanId: t.String,
+  ParentSpanId: t.String,
+  Duration: t.Int64,
+  StatusCode: t.String,
+  SpanAttributes: t.Map(t.String, t.String),
+}).withRoles(genaiRoles());
+const genaiTsPricing = tableRef("llm", "pricing", {
+  model: t.String,
+  effective_at: t.DateTime("UTC"),
+  input_per_1m: t.Float64,
+  output_per_1m: t.Float64,
+  cache_read_per_1m: t.Float64,
+});
+const genaiCheck = [
+  genaiNs,
+  genaiTsSpans.pipe(withGenAiAttrs({ ttftUnit: "ms" })),
+  genaiTsSpans.pipe(withGenAiAttrs()).pipe(tokenUsage({ every: "1h" })),
+  costAttribution(genaiTsSpans.pipe(withGenAiAttrs()), genaiTsPricing, { currency: "USD", summarize: true }),
+  genaiTsSpans.pipe(withGenAiAttrs()).pipe(latencyMetrics()),
+  tableRef("llm", "evals", { model: t.String, score: t.Float64 }).pipe(evalSummary({ passThreshold: 0.7 })),
+  genaiTsSpans.pipe(withGenAiAttrs()).pipe(agentTraceTree()),
+];
+const opsCheck = [
+  opsNs,
+  queryLogSummary({ window: "1h", by: "chdf", chdfOnly: true }),
+  slowQueries({ thresholdMs: 1000 }),
+  fullScanQueries({ minReadRows: 100_000, maxSelectivity: 0.01 }),
+  partHealth({ warnParts: 300 }),
+  columnCompression({ minBytes: 1024 }),
+  stuckMutations({ onlyFailed: true }),
+  activeMerges({ onlyMutations: false }),
+];
+void [genaiCheck, opsCheck];
 // #392: verify static output schema preservation (no DynamicSchema, zero '!' downstream) & concrete TInt/Float32/Decimal widening on both TS 5.0 floor and TS 7.0 current.
 type AssertNotDynamic<F> = F extends { readonly c: infer R } ? (string extends keyof R ? never : true) : never;
 const _anaSessNotDyn: AssertNotDynamic<typeof anaSessStatic> = true;

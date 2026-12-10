@@ -30,6 +30,8 @@ const CHDF_ENTRY_MAP: Readonly<Record<string, string>> = {
   "chdf/packs/macro": resolve(ROOT, "src/packs/macro.ts"),
   "chdf/packs/futures": resolve(ROOT, "src/packs/futures.ts"),
   "chdf/packs/analytics": resolve(ROOT, "src/packs/analytics.ts"),
+  "chdf/packs/genai": resolve(ROOT, "src/packs/genai.ts"),
+  "chdf/packs/ops": resolve(ROOT, "src/packs/ops.ts"),
   "chdf/seal": resolve(ROOT, "src/seal.ts"),
   "chdf/sealed": resolve(ROOT, "src/sealed.ts"),
 };
@@ -61,6 +63,8 @@ function generateExtraLibs(): { readonly outPath: string; readonly count: number
     ["file:///node_modules/chdf/packs/macro.d.ts", resolve(DIST, "packs/macro.d.ts")],
     ["file:///node_modules/chdf/packs/futures.d.ts", resolve(DIST, "packs/futures.d.ts")],
     ["file:///node_modules/chdf/packs/analytics.d.ts", resolve(DIST, "packs/analytics.d.ts")],
+    ["file:///node_modules/chdf/packs/genai.d.ts", resolve(DIST, "packs/genai.d.ts")],
+    ["file:///node_modules/chdf/packs/ops.d.ts", resolve(DIST, "packs/ops.d.ts")],
     ["file:///node_modules/chdf/seal.d.ts", resolve(DIST, "seal.d.ts")],
     ["file:///node_modules/chdf/sealed.d.ts", resolve(DIST, "sealed.d.ts")],
     ["file:///node_modules/chdf/guide.d.ts", resolve(DIST, "guide.d.ts")],
@@ -200,7 +204,9 @@ export async function buildDemo(options: { readonly standalone?: boolean } = {})
     !existsSync(resolve(DIST, "sealed.d.ts")) ||
     !existsSync(resolve(DIST, "packs/macro.d.ts")) ||
     !existsSync(resolve(DIST, "packs/futures.d.ts")) ||
-    !existsSync(resolve(DIST, "packs/analytics.d.ts"))
+    !existsSync(resolve(DIST, "packs/analytics.d.ts")) ||
+    !existsSync(resolve(DIST, "packs/genai.d.ts")) ||
+    !existsSync(resolve(DIST, "packs/ops.d.ts"))
   ) {
     console.log("dist/ declarations missing — running tools/build.ts ...");
     await buildDist();

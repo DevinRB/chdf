@@ -17,6 +17,7 @@ import { guide, help, searchDocs } from "./guide.ts";
 import { said } from "./info.ts";
 import { toCsv, toJson, toNdjson } from "./io.ts";
 import { toLocal } from "./local.ts";
+import { partHealth, queryLogSummary, stuckMutations } from "./packs/ops.ts";
 import { buildDoctorReport, defaultCapabilities } from "./probe.ts";
 import { STATEMENTS, parseOverlay, snapshotOf, typesOf, type Row } from "./pull.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
@@ -55,6 +56,7 @@ const BOOLEAN_FLAGS = new Set([
   "version",
   "sql",
   "dry-run",
+  "chdf-only",
 ]);
 
 const AUTH_FLAGS = ["user", "password", "key", "token"] as const;
@@ -70,6 +72,8 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   check: ["help", "snapshot", "now", "require-causal", "no-assumptions", "fail-on-advisory", "json"],
   head: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "limit", "max-width", "json", "csv", "ndjson", ...AUTH_FLAGS],
   run: ["help", "export", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "param", "limit", "max-width", "now", "sql", "dry-run", "json", "csv", "ndjson", ...AUTH_FLAGS],
+  top: ["help", "url", "local", "path", "table", "window", "limit", "by", "chdf-only", "max-width", "json", ...AUTH_FLAGS],
+  audit: ["help", "url", "local", "path", "database", "db", "warn-parts", "limit", "max-width", "json", ...AUTH_FLAGS],
 };
 
 function parseFlags(args: readonly string[]): {
@@ -424,6 +428,8 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
   describe: "Usage: chdf describe (--url <url> | --local [--path <dir>] | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--top <n>] [--exact] [--scan <bounded|full>] [--window <dur>] [--json]",
   head: "Usage: chdf head (--url <url> | --local [--path <dir>] | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
   run: "Usage: chdf run <module> [export] [--export <name>] [--url <url> | --local [--path <dir>] | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--sql | --dry-run] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
+  top: "Usage: chdf top (--url <url> | --local [--path <dir>]) [--window 1h] [--limit 20] [--by hash|chdf|user] [--chdf-only] [--table <db.table>] [--max-width <n>] [--json]",
+  audit: "Usage: chdf audit (--url <url> | --local [--path <dir>]) [--database <db>] [--warn-parts 300] [--limit 20] [--max-width <n>] [--json]",
   guide: "Usage: chdf guide [name] [--search <query>]",
 };
 
@@ -439,6 +445,8 @@ const USAGE = [
   "  describe (--url <url> | --local | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--top <n>] [--exact] [--scan <bounded|full>] [--window <dur>] [--json]",
   "  head     (--url <url> | --local | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
   "  run      <module> [export] [--export <name>] [--url <url> | --local | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--sql | --dry-run] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
+  "  top      (--url <url> | --local [--path <dir>]) [--window 1h] [--limit 20] [--by hash|chdf|user] [--chdf-only] [--json]",
+  "  audit    (--url <url> | --local [--path <dir>]) [--database <db>] [--warn-parts 300] [--limit 20] [--json]",
   "  guide    [name] [--search <query>]",
   "",
   "Global flags:",
@@ -1164,6 +1172,163 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         return 0;
       } finally {
         if (conn) await conn.disconnect();
+      }
+    }
+
+    if (cmd === "top") {
+      if (positional.length > 0) {
+        fail("E-TYPE", `chdf top does not take positional arguments (got ${JSON.stringify(positional[0])}).`, {
+          suggestion: `Run "chdf top --help" to see supported options.`,
+        });
+      }
+      const url = strFlag(flags, "url") ?? (!flags["local"] ? process.env["CHDF_URL"] : undefined);
+      const local = isLocalTarget(flags, url);
+      if (!local && !url) fail("E-TYPE", "chdf top requires --url <url> (or CHDF_URL) or --local.");
+      const windowVal = strFlag(flags, "window") ?? "1h";
+      const limit = parseNonNegIntFlag(flags, "limit", 20, "top");
+      if (limit < 1) fail("E-TYPE", "chdf top --limit must be a positive integer.");
+      const by = strFlag(flags, "by") ?? "hash";
+      if (by !== "hash" && by !== "chdf" && by !== "user") {
+        fail("E-TYPE", `chdf top --by must be "hash", "chdf", or "user", got ${JSON.stringify(by)}.`);
+      }
+      const chdfOnly = flags["chdf-only"] === true;
+      const maxColWidth = Math.max(4, parseNonNegIntFlag(flags, "max-width", 48, "top"));
+      const tableArg = strFlag(flags, "table") ?? "system.query_log";
+      const targetDb = tableArg.includes(".") ? tableArg.slice(0, tableArg.indexOf(".")) : "system";
+      const transform = queryLogSummary({
+        window: windowVal as FixedDurationInput,
+        by,
+        chdfOnly,
+        limit,
+      });
+      const auth = authFromFlags(flags);
+      const conn = local
+        ? await connectLocal({ path: chdbPathFromFlags(flags, url), databases: [targetDb] })
+        : await connect({ url: url!, ...(auth ? { auth } : {}), databases: [targetDb] });
+      try {
+        let handle: unknown;
+        try {
+          handle = resolveTableTarget(conn.db as unknown as Record<string, Record<string, unknown>>, tableArg).handle;
+        } catch {
+          fail("E-NAME", `Table ${JSON.stringify(tableArg)} was not found on this ClickHouse instance.`, {
+            suggestion:
+              tableArg === "system.query_log"
+                ? "Enable system.query_log on ClickHouse server or pass --table <db.table>."
+                : "Verify the database and table name passed to --table.",
+          });
+        }
+        const table = await (handle as { pipe(fn: unknown): { collect(): Promise<Table> } }).pipe(transform).collect();
+        io.stdout(
+          flags["json"] === true
+            ? toJson(table, { pretty: true })
+            : table.numRows > 0
+              ? formatTablePreview(table as never, { maxRows: table.numRows, maxColWidth })
+              : `No queries found in ${tableArg} for window=${windowVal}.`,
+        );
+        return 0;
+      } finally {
+        await conn.disconnect();
+      }
+    }
+
+    if (cmd === "audit") {
+      if (positional.length > 0) {
+        fail("E-TYPE", `chdf audit does not take positional arguments (got ${JSON.stringify(positional[0])}).`, {
+          suggestion: `Run "chdf audit --help" to see supported options.`,
+        });
+      }
+      const url = strFlag(flags, "url") ?? (!flags["local"] ? process.env["CHDF_URL"] : undefined);
+      const local = isLocalTarget(flags, url);
+      if (!local && !url) fail("E-TYPE", "chdf audit requires --url <url> (or CHDF_URL) or --local.");
+      const database = strFlag(flags, "database") ?? strFlag(flags, "db");
+      const warnParts = parseNonNegIntFlag(flags, "warn-parts", 300, "audit");
+      if (warnParts < 1) fail("E-TYPE", "chdf audit --warn-parts must be a positive integer.");
+      const limit = parseNonNegIntFlag(flags, "limit", 20, "audit");
+      if (limit < 1) fail("E-TYPE", "chdf audit --limit must be a positive integer.");
+      const maxColWidth = Math.max(4, parseNonNegIntFlag(flags, "max-width", 48, "audit"));
+      const partsFn = partHealth({
+        ...(database ? { database } : {}),
+        warnParts,
+        limit,
+      });
+      const mutsFn = stuckMutations({
+        ...(database ? { database } : {}),
+        limit,
+      });
+      const auth = authFromFlags(flags);
+      const conn = local
+        ? await connectLocal({ path: chdbPathFromFlags(flags, url), databases: ["system"] })
+        : await connect({ url: url!, ...(auth ? { auth } : {}), databases: ["system"] });
+      try {
+        const systemDb = (conn.db as unknown as Record<string, Record<string, unknown>>)["system"] ?? {};
+        const partsHandle = systemDb["parts"];
+        if (!partsHandle) {
+          fail("E-NAME", "Table system.parts was not found on this ClickHouse instance.");
+        }
+        const partsTable = await (partsHandle as { pipe(fn: unknown): { collect(): Promise<Table> } }).pipe(partsFn).collect();
+        let mutationsTable: Table | undefined;
+        const mutHandle = systemDb["mutations"];
+        if (mutHandle) {
+          try {
+            mutationsTable = await (mutHandle as { pipe(fn: unknown): { collect(): Promise<Table> } }).pipe(mutsFn).collect();
+          } catch (err) {
+            const denied =
+              err instanceof ChdfError &&
+              err.code === "E-SERVER" &&
+              (err.server?.code === 497 || /ACCESS_DENIED|Not enough privileges/i.test(err.message));
+            if (!denied) throw err;
+          }
+        }
+        let partExplosionTables = 0;
+        const warnCol = partsTable.columns.some((c) => c.name === "part_explosion_warning")
+          ? partsTable.col("part_explosion_warning")
+          : undefined;
+        if (warnCol) {
+          for (let i = 0; i < partsTable.numRows; i++) {
+            if (warnCol.get(i) === true) partExplosionTables++;
+          }
+        }
+        const stuckMutationCount = mutationsTable?.numRows ?? 0;
+
+        if (flags["json"] === true) {
+          io.stdout(
+            JSON.stringify(
+              {
+                parts: JSON.parse(toJson(partsTable)),
+                mutations: mutationsTable ? JSON.parse(toJson(mutationsTable)) : [],
+                warnings: {
+                  warnParts,
+                  partExplosionTables,
+                  stuckMutations: stuckMutationCount,
+                },
+              },
+              jsonReplacer,
+              2,
+            ),
+          );
+          return 0;
+        }
+
+        const sections: string[] = [];
+        sections.push(
+          `Part Health (${partsTable.numRows} table(s), ${partExplosionTables} warning(s) >= ${warnParts} active parts)`,
+        );
+        sections.push(
+          partsTable.numRows > 0
+            ? formatTablePreview(partsTable as never, { maxRows: partsTable.numRows, maxColWidth })
+            : "(no active MergeTree parts)",
+        );
+        sections.push("");
+        sections.push(`Stuck Mutations (${stuckMutationCount} active)`);
+        sections.push(
+          mutationsTable && mutationsTable.numRows > 0
+            ? formatTablePreview(mutationsTable as never, { maxRows: mutationsTable.numRows, maxColWidth })
+            : "(none)",
+        );
+        io.stdout(sections.join("\n"));
+        return 0;
+      } finally {
+        await conn.disconnect();
       }
     }
 

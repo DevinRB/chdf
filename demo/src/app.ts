@@ -3783,7 +3783,7 @@ class PlaygroundApp {
           ],
         },
         {
-          group: "Domain Packs (qf, macro, futures, otel & analytics)",
+          group: "Domain Packs (qf, macro, futures, otel, analytics, genai & ops)",
           items: [
             { label: "qf.realizedVol({ price, rows })", insert: '.pipe(qf.realizedVol({ price: "price", orderBy: "date", by: "symbol", rows: 21 }))', desc: "Annualized rolling realized volatility (also qf.parkinsonVol, qf.drawdown, qf.sharpe)" },
             { label: "qf.bsGreeks({ spot, strike, ... })", insert: 'qf.bsGreeks({ spot: r.spot, strike: r.strike, time: r.ttm, rate: 0.045, vol: r.iv, kind: "call" })', desc: "Closed-form Black-Scholes price & Greeks (delta, gamma, vega, theta, vanna, volga)" },
@@ -3797,6 +3797,8 @@ class PlaygroundApp {
             { label: "otel.sloSummary({ objective, maxLatencyMs })", insert: '.pipe(otel.sloSummary({ by: ["ServiceName"], objective: 0.99, maxLatencyMs: 250 }))', desc: "SLI attainment, burn rate, and remaining error budget (also otel.apdex, otel.traceSummary)" },
             { label: "analytics.funnel({ steps, window })", insert: '.pipe(analytics.funnel({ steps: ["view", "cart", "buy"], window: "1h", by: "channel" }))', desc: "Multi-step conversion funnel via ClickHouse windowFunnel (also analytics.retention, analytics.dauMau)" },
             { label: "analytics.sessionize({ gap: '30m' })", insert: '.pipe(analytics.sessionize({ gap: "30m", summarize: true }))', desc: "Causal inactivity-gap sessionization via shift() + cum() (also analytics.attribution, analytics.abTest)" },
+            { label: "genai.costAttribution(spans, pricing)", insert: 'genai.costAttribution(spans, pricing, { currency: "USD", summarize: true })', desc: "Causal backward asofJoin LLM cost & cache savings attribution (also genai.withGenAiAttrs, genai.tokenUsage, genai.latencyMetrics, genai.evalSummary, genai.agentTraceTree)" },
+            { label: "ops.partHealth({ warnParts: 300 })", insert: ".pipe(ops.partHealth({ warnParts: 300 }))", desc: "ClickHouse MergeTree active part health & compression ratio audit (also ops.queryLogSummary, ops.slowQueries, ops.fullScanQueries, ops.columnCompression, ops.stuckMutations, ops.activeMerges)" },
           ],
         },
         {
