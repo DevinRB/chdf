@@ -134,6 +134,11 @@
           "type": "boolean",
           "default": true,
           "description": "When no `chdf.previewUrl` or `CHDF_URL` is configured, allow `chdf: Preview Result Rows` to execute detached frames against embedded local `chdb` if installed."
+        },
+        "chdf.nodePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to a Node.js (>= 22.18) executable used by `Preview SQL` and `Preview Rows`. When empty, prefers `node` on `PATH` and falls back to the host runtime."
         }
       }
     }

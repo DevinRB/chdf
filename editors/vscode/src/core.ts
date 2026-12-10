@@ -3,7 +3,7 @@
 
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export interface CatalogSummary {
@@ -23,16 +23,40 @@ export interface DetectedChain {
   readonly character: number;
 }
 
+export interface PreviewParam {
+  readonly name: string;
+  readonly type?: string;
+  readonly value: unknown;
+}
+
+export interface PreviewUnboundParam {
+  readonly name: string;
+  readonly type: string;
+  readonly required?: boolean;
+  readonly many?: boolean;
+}
+
 export interface SqlPreviewResult {
   readonly ok: boolean;
   readonly symbol: string;
   readonly fileName: string;
   readonly sql?: string;
-  readonly params?: Readonly<Record<string, unknown>>;
+  readonly params?: readonly PreviewParam[] | Readonly<Record<string, unknown>>;
+  readonly unbound?: readonly PreviewUnboundParam[];
   readonly planHash?: string;
   readonly advisories?: readonly { readonly code: string; readonly message: string }[];
   readonly error?: string;
   readonly suggestion?: string;
+}
+
+export interface CompilePreviewOptions {
+  readonly nodeBinary?: string;
+  readonly cwd?: string;
+}
+
+export interface NodeInvocation {
+  readonly command: string;
+  readonly env: NodeJS.ProcessEnv;
 }
 
 /** Locate and summarize a workspace `catalog.json` snapshot for the VS Code status bar. */
@@ -85,6 +109,82 @@ export function inspectCatalogFile(workspaceRoot: string, configuredPath?: strin
   }
 }
 
+/** Return true when the workspace or active document uses chdf (gates eager status bar display). */
+export function workspaceUsesChdf(
+  workspaceRoot: string,
+  activeDocText?: string,
+  configuredCatalog?: string,
+): boolean {
+  if (configuredCatalog?.trim()) return true;
+  if (inspectCatalogFile(workspaceRoot, configuredCatalog)) return true;
+  if (activeDocText && /['"]@chdf\/chdf(?:\/[^'"]*)?['"]/.test(activeDocText)) return true;
+  const pkgPath = resolve(workspaceRoot, "package.json");
+  if (existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+        readonly name?: unknown;
+        readonly dependencies?: Record<string, unknown>;
+        readonly devDependencies?: Record<string, unknown>;
+        readonly peerDependencies?: Record<string, unknown>;
+        readonly optionalDependencies?: Record<string, unknown>;
+      };
+      if (pkg.name === "@chdf/chdf") return true;
+      for (const deps of [pkg.dependencies, pkg.devDependencies, pkg.peerDependencies, pkg.optionalDependencies]) {
+        if (deps && typeof deps === "object" && "@chdf/chdf" in deps) return true;
+      }
+    } catch {
+      // ignore malformed package.json
+    }
+  }
+  return false;
+}
+
+function findNodeOnPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | null {
+  const pathVal = env.PATH ?? env.Path ?? "";
+  if (!pathVal) return null;
+  const candidates = platform === "win32" ? ["node.exe", "node.cmd"] : ["node"];
+  for (const dir of pathVal.split(delimiter)) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    for (const bin of candidates) {
+      const full = join(trimmed, bin);
+      if (existsSync(full)) return full;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve a Node.js executable and environment suitable for spawning preview subprocesses:
+ * 1. Explicit `configuredPath` (`chdf.nodePath`) when set,
+ * 2. `node` on `PATH` when running inside VS Code's Electron host (`process.versions.electron`),
+ * 3. `process.execPath` with `ELECTRON_RUN_AS_NODE=1` fallback inside Electron (or plain `process.execPath` under Node).
+ */
+export function resolveNodeInvocation(
+  configuredPath?: string,
+  ctx?: {
+    readonly env?: NodeJS.ProcessEnv;
+    readonly versions?: Readonly<Record<string, string | undefined>>;
+    readonly execPath?: string;
+    readonly platform?: NodeJS.Platform;
+  },
+): NodeInvocation {
+  const env: NodeJS.ProcessEnv = { ...(ctx?.env ?? process.env) };
+  const trimmed = configuredPath?.trim();
+  if (trimmed) {
+    return { command: trimmed, env };
+  }
+  const versions = ctx?.versions ?? (process.versions as Readonly<Record<string, string | undefined>>);
+  const execPath = ctx?.execPath ?? process.execPath;
+  const platform = ctx?.platform ?? process.platform;
+  if (versions.electron) {
+    const onPath = findNodeOnPath(env, platform);
+    if (onPath) return { command: onPath, env };
+    return { command: execPath, env: { ...env, ELECTRON_RUN_AS_NODE: "1" } };
+  }
+  return { command: execPath, env };
+}
+
 export interface RowsPreviewColumn {
   readonly name: string;
   readonly typeText: string;
@@ -107,7 +207,8 @@ export interface RowsPreviewResult {
   readonly rowsRead?: string;
   readonly bytesRead?: string;
   readonly sql?: string;
-  readonly params?: Readonly<Record<string, unknown>>;
+  readonly params?: readonly PreviewParam[] | Readonly<Record<string, unknown>>;
+  readonly unbound?: readonly PreviewUnboundParam[];
   readonly planHash?: string;
   readonly advisories?: readonly { readonly code: string; readonly message: string }[];
   readonly error?: string;
@@ -123,7 +224,7 @@ export interface RunPreviewOptions {
 }
 
 const CHDF_CHAIN_HINT =
-  /\b(?:tableRef\s*\(|db\.[A-Za-z_]\w*\.[A-Za-z_]\w*|summarize\s*\(|rollup\s*\(|fromRequest\s*\(|toLocal\s*\(|from(?:Csv|Tsv|Json|Ndjson|Rows|Arrow)\s*\(|openSource\s*\(|\.(?:filter|select|assign|groupBy|agg|resample|sortBy|join|leftJoin|asofJoin|latestBy|limitBy)\s*\()/;
+  /(?:\b(?:tableRef\s*\(|db\.[A-Za-z_]\w*\.[A-Za-z_]\w*|summarize\s*\(|rollup\s*\(|fromRequest\s*\(|toLocal\s*\(|from(?:Csv|Tsv|Json|Ndjson|Rows|Arrow)\s*\(|(?:openSource|file|sqlite|url|s3|postgres|mysql|iceberg|deltaLake)\s*\()|\.(?:filter|select|assign|groupBy|agg|resample|sortBy|join|leftJoin|asofJoin|latestBy|limitBy|tap|pipe|roll|cum|distinct|union)\s*\()/;
 
 /**
  * Scan a TypeScript or JavaScript source file for exported `chdf` query declarations
@@ -234,21 +335,51 @@ function renderToolbarScript(nonce?: string): { readonly csp: string; readonly s
   };
 }
 
+function fmtParamValue(v: unknown): string {
+  if (v === null) return "NULL";
+  if (v === undefined) return "";
+  if (typeof v === "string") return v;
+  if (typeof v === "bigint") return v.toString();
+  try {
+    return JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? x.toString() : x));
+  } catch {
+    return String(v);
+  }
+}
+
 function renderParamsAndAdvisories(
-  params?: Readonly<Record<string, unknown>>,
+  params?: readonly PreviewParam[] | Readonly<Record<string, unknown>>,
   advisories?: readonly { readonly code: string; readonly message: string }[],
+  unbound?: readonly PreviewUnboundParam[],
 ): string {
-  const paramEntries = Object.entries(params ?? {});
-  const paramsHtml = paramEntries.length
-    ? `<h3>Bound Parameters (${paramEntries.length})</h3><table><thead><tr><th>Name</th><th>Value</th></tr></thead><tbody>${paramEntries
-        .map(([k, v]) => `<tr><td>${escapeHtml(k)}</td><td>${escapeHtml(typeof v === "string" ? v : JSON.stringify(v))}</td></tr>`)
+  const paramRows: readonly PreviewParam[] = Array.isArray(params)
+    ? params
+    : params && typeof params === "object"
+      ? Object.entries(params).map(([name, value]) => ({ name, value }))
+      : [];
+  const paramsHtml = paramRows.length
+    ? `<h3>Bound Parameters (${paramRows.length})</h3><table><thead><tr><th>Name</th><th>Type</th><th>Value</th></tr></thead><tbody>${paramRows
+        .map(
+          (p) =>
+            `<tr><td>${escapeHtml(p.name)}</td><td>${escapeHtml(p.type ?? "")}</td><td>${escapeHtml(fmtParamValue(p.value))}</td></tr>`,
+        )
         .join("")}</tbody></table>`
     : `<div class="meta">No bound parameters.</div>`;
+
+  const unboundHtml =
+    unbound && unbound.length
+      ? `<h3>Unbound Parameters (${unbound.length})</h3><table><thead><tr><th>Name</th><th>Type</th><th>Required</th></tr></thead><tbody>${unbound
+          .map(
+            (u) =>
+              `<tr><td>${escapeHtml(u.name)}</td><td>${escapeHtml(u.type)}${u.many ? "[]" : ""}</td><td>${u.required === false ? "optional" : "required"}</td></tr>`,
+          )
+          .join("")}</tbody></table>`
+      : "";
 
   const advHtml = (advisories ?? [])
     .map((a) => `<div class="adv"><strong>${escapeHtml(a.code)}</strong>: ${escapeHtml(a.message)}</div>`)
     .join("");
-  return `${paramsHtml}${advHtml}`;
+  return `${paramsHtml}${unboundHtml}${advHtml}`;
 }
 
 /** Render a theme-aware VS Code Webview HTML document for a compiled SQL preview result. */
@@ -272,7 +403,7 @@ export function renderSqlPreviewHtml(result: SqlPreviewResult, opts?: { readonly
     <div class="header"><h2>${escapeHtml(result.symbol)} <span class="badge">SQL</span></h2>${actionsHtml}</div>
     <div class="meta">${escapeHtml(result.fileName)}${result.planHash ? ` · planHash ${escapeHtml(result.planHash.slice(0, 12))}` : ""}</div>
     <pre>${escapeHtml(formatPreviewSql(result.sql ?? ""))}</pre>
-    ${renderParamsAndAdvisories(result.params, result.advisories)}
+    ${renderParamsAndAdvisories(result.params, result.advisories, result.unbound)}
     ${script}
   </body></html>`;
 }
@@ -287,7 +418,7 @@ export function renderRowsPreviewHtml(result: RowsPreviewResult, opts?: { readon
   const modeBadge = result.mode ? ` <span class="badge">${escapeHtml(result.mode)}</span>` : "";
 
   const sqlDetailsHtml = result.sql
-    ? `<details${result.ok ? "" : " open"}><summary>Compiled SQL${result.planHash ? ` · planHash ${escapeHtml(result.planHash.slice(0, 12))}` : ""}</summary><pre>${escapeHtml(formatPreviewSql(result.sql))}</pre>${renderParamsAndAdvisories(result.params, result.advisories)}</details>`
+    ? `<details${result.ok ? "" : " open"}><summary>Compiled SQL${result.planHash ? ` · planHash ${escapeHtml(result.planHash.slice(0, 12))}` : ""}</summary><pre>${escapeHtml(formatPreviewSql(result.sql))}</pre>${renderParamsAndAdvisories(result.params, result.advisories, result.unbound)}</details>`
     : "";
 
   if (!result.ok) {
@@ -353,6 +484,50 @@ export function renderRowsPreviewHtml(result: RowsPreviewResult, opts?: { readon
   </body></html>`;
 }
 
+const NODE_TS_VERSION_GUARD = (filePath: string, symbolName: string, extraJsonFields = ""): string => `
+const __isTs = /\\.(?:m?ts|tsx)$/i.test(${JSON.stringify(filePath)});
+if (__isTs) {
+  const [__maj = 0, __min = 0] = (process.versions.node || "0.0").split(".").map(Number);
+  if (__maj < 22 || (__maj === 22 && __min < 18)) {
+    console.log(JSON.stringify({
+      ok: false,
+      symbol: ${JSON.stringify(symbolName || "(query)")},
+      fileName: ${JSON.stringify(filePath)},${extraJsonFields}
+      error: "Node.js " + process.versions.node + " cannot import TypeScript files directly (requires Node.js >= 22.18).",
+      suggestion: "Install Node.js >= 22.18 or set chdf.nodePath in VS Code settings to a Node >= 22.18 binary.",
+    }));
+    process.exit(0);
+  }
+}
+`;
+
+const SERIALIZE_PARAMS_SNIPPET = `
+const serializeParamVal = (v) => {
+  if (typeof v === "bigint") return v.toString();
+  if (Array.isArray(v)) return v.map(serializeParamVal);
+  return v;
+};
+const serializeParams = (raw) =>
+  Array.isArray(raw)
+    ? raw.map((p) => ({ name: p.name, type: p.type, value: serializeParamVal(p.value) }))
+    : Object.entries(raw ?? {}).map(([k, v]) => ({ name: k, value: serializeParamVal(v) }));
+const serializeUnbound = (raw) =>
+  Array.isArray(raw)
+    ? raw.map((u) => ({ name: u.name, type: u.type, required: Boolean(u.required), ...(u.many ? { many: true } : {}) }))
+    : [];
+`;
+
+function enrichSubprocessError(filePath: string, rawErr: string): { readonly error: string; readonly suggestion?: string } {
+  const isTs = /\.(?:m?ts|tsx)$/i.test(filePath);
+  if (isTs && /ERR_UNKNOWN_FILE_EXTENSION|Unknown file extension|SyntaxError/i.test(rawErr)) {
+    return {
+      error: rawErr,
+      suggestion: "Running TypeScript files natively requires Node.js >= 22.18. Install Node >= 22.18 or set chdf.nodePath in VS Code settings.",
+    };
+  }
+  return { error: rawErr };
+}
+
 /**
  * Compile an exported chdf query from `filePath` in an isolated Node subprocess (`--input-type=module`)
  * so user module errors never crash the VS Code extension host.
@@ -360,10 +535,17 @@ export function renderRowsPreviewHtml(result: RowsPreviewResult, opts?: { readon
 export function compileChainPreview(
   filePath: string,
   symbolName?: string,
-  nodeBinary: string = process.execPath,
+  nodeBinaryOrOpts?: string | CompilePreviewOptions,
 ): Promise<SqlPreviewResult> {
-  const fileUrl = pathToFileURL(resolve(filePath)).href;
+  const opts: CompilePreviewOptions =
+    typeof nodeBinaryOrOpts === "string" ? { nodeBinary: nodeBinaryOrOpts } : (nodeBinaryOrOpts ?? {});
+  const invocation = resolveNodeInvocation(opts.nodeBinary);
+  const absFile = resolve(filePath);
+  const fileUrl = pathToFileURL(absFile).href;
+  const cwd = opts.cwd ?? dirname(absFile);
   const script = `
+${NODE_TS_VERSION_GUARD(filePath, symbolName ?? "")}
+${SERIALIZE_PARAMS_SNIPPET}
 const mod = await import(${JSON.stringify(fileUrl)});
 const wanted = ${JSON.stringify(symbolName ?? "")};
 const isFrame = (v) => v !== null && typeof v === "object" && typeof v.sql === "function" && typeof v.toIR === "function";
@@ -381,16 +563,15 @@ if (!isFrame(target)) {
 try {
   const compiled = target.sql();
   const advisories = typeof target.advise === "function" ? target.advise().map((a) => ({ code: a.code, message: a.message })) : [];
-  const params = {};
-  for (const [k, v] of Object.entries(compiled.params ?? {})) {
-    params[k] = typeof v === "bigint" ? v.toString() : v;
-  }
+  const params = serializeParams(compiled.params);
+  const unbound = serializeUnbound(compiled.unbound);
   console.log(JSON.stringify({
     ok: true,
     symbol: name,
     fileName: ${JSON.stringify(filePath)},
     sql: compiled.sql,
     params,
+    ...(unbound.length ? { unbound } : {}),
     planHash: compiled.planHash,
     advisories,
   }));
@@ -405,23 +586,30 @@ try {
 }
 `;
   return new Promise((resolvePromise) => {
-    execFile(nodeBinary, ["--input-type=module", "-e", script], { timeout: 10_000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
-      const line = stdout.trim().split(/\r?\n/).pop() ?? "";
-      if (line.startsWith("{")) {
-        try {
-          resolvePromise(JSON.parse(line) as SqlPreviewResult);
-          return;
-        } catch {
-          // fall through to generic error
+    execFile(
+      invocation.command,
+      ["--input-type=module", "-e", script],
+      { cwd, env: invocation.env, timeout: 10_000, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const line = stdout.trim().split(/\r?\n/).pop() ?? "";
+        if (line.startsWith("{")) {
+          try {
+            resolvePromise(JSON.parse(line) as SqlPreviewResult);
+            return;
+          } catch {
+            // fall through to generic error
+          }
         }
-      }
-      resolvePromise({
-        ok: false,
-        symbol: symbolName ?? "(query)",
-        fileName: filePath,
-        error: (stderr || err?.message || "Failed to evaluate query module.").trim(),
-      });
-    });
+        const detail = enrichSubprocessError(filePath, (stderr || err?.message || "Failed to evaluate query module.").trim());
+        resolvePromise({
+          ok: false,
+          symbol: symbolName ?? "(query)",
+          fileName: filePath,
+          error: detail.error,
+          ...(detail.suggestion ? { suggestion: detail.suggestion } : {}),
+        });
+      },
+    );
   });
 }
 
@@ -435,13 +623,16 @@ export function runChainPreview(
   opts?: RunPreviewOptions,
 ): Promise<RowsPreviewResult> {
   const limit = Math.max(1, Math.min(500, Math.floor(opts?.limit ?? 20)));
-  const nodeBinary = opts?.nodeBinary ?? process.execPath;
+  const invocation = resolveNodeInvocation(opts?.nodeBinary);
   const previewUrl = (opts?.url ?? "").trim();
   const useLocalChdb = opts?.useLocalChdb !== false;
-  const fileUrl = pathToFileURL(resolve(filePath)).href;
-  const cwd = opts?.cwd ?? resolve(filePath, "..");
+  const absFile = resolve(filePath);
+  const fileUrl = pathToFileURL(absFile).href;
+  const cwd = opts?.cwd ?? dirname(absFile);
 
   const script = `
+${NODE_TS_VERSION_GUARD(filePath, symbolName ?? "", `\n      limit: ${JSON.stringify(limit)},`)}
+${SERIALIZE_PARAMS_SNIPPET}
 const mod = await import(${JSON.stringify(fileUrl)});
 const wanted = ${JSON.stringify(symbolName ?? "")};
 const limit = ${JSON.stringify(limit)};
@@ -496,7 +687,20 @@ const fmtCell = (v) => {
   if (typeof v === "number") return Object.is(v, -0) ? "-0" : String(v);
   if (typeof v === "boolean") return v ? "true" : "false";
   if (v instanceof Date) return v.toISOString();
-  if (typeof v === "object" && typeof v.text === "string") return v.text;
+  if (typeof v === "object") {
+    if (typeof v.toISOString === "function") return v.toISOString();
+    if (typeof v.text === "string") return v.text;
+    if (
+      !Array.isArray(v) &&
+      !ArrayBuffer.isView(v) &&
+      !(v instanceof Map) &&
+      !(v instanceof Set) &&
+      typeof v.toString === "function" &&
+      v.toString !== Object.prototype.toString
+    ) {
+      return v.toString();
+    }
+  }
   try {
     return JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? x.toString() : x));
   } catch {
@@ -550,11 +754,9 @@ try {
 
   const compiled = target.sql();
   const advisories = typeof target.advise === "function" ? target.advise().map((a) => ({ code: a.code, message: a.message })) : [];
-  const params = {};
-  for (const [k, v] of Object.entries(compiled.params ?? {})) {
-    params[k] = typeof v === "bigint" ? v.toString() : v;
-  }
-  const sqlExtra = { sql: compiled.sql, params, planHash: compiled.planHash, advisories };
+  const params = serializeParams(compiled.params);
+  const unbound = serializeUnbound(compiled.unbound);
+  const sqlExtra = { sql: compiled.sql, params, ...(unbound.length ? { unbound } : {}), planHash: compiled.planHash, advisories };
 
   const tryDirect = !previewUrl;
   if (tryDirect) {
@@ -621,23 +823,30 @@ try {
 `;
 
   return new Promise((resolvePromise) => {
-    execFile(nodeBinary, ["--input-type=module", "-e", script], { cwd, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
-      const line = stdout.trim().split(/\r?\n/).pop() ?? "";
-      if (line.startsWith("{")) {
-        try {
-          resolvePromise(JSON.parse(line) as RowsPreviewResult);
-          return;
-        } catch {
-          // fall through to generic error
+    execFile(
+      invocation.command,
+      ["--input-type=module", "-e", script],
+      { cwd, env: invocation.env, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const line = stdout.trim().split(/\r?\n/).pop() ?? "";
+        if (line.startsWith("{")) {
+          try {
+            resolvePromise(JSON.parse(line) as RowsPreviewResult);
+            return;
+          } catch {
+            // fall through to generic error
+          }
         }
-      }
-      resolvePromise({
-        ok: false,
-        symbol: symbolName ?? "(query)",
-        fileName: filePath,
-        limit,
-        error: (stderr || err?.message || "Failed to execute query module.").trim(),
-      });
-    });
+        const detail = enrichSubprocessError(filePath, (stderr || err?.message || "Failed to execute query module.").trim());
+        resolvePromise({
+          ok: false,
+          symbol: symbolName ?? "(query)",
+          fileName: filePath,
+          limit,
+          error: detail.error,
+          ...(detail.suggestion ? { suggestion: detail.suggestion } : {}),
+        });
+      },
+    );
   });
 }

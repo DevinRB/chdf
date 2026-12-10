@@ -64,7 +64,9 @@ export const SANDBOX_ENV_DTS = `import type {
   asc as _asc,
   lit as _lit,
   ago as _ago,
+  now as _now,
   when as _when,
+  dictGet as _dictGet,
   law as _law,
   expr as _expr,
   where as _where,
@@ -89,7 +91,13 @@ export const SANDBOX_ENV_DTS = `import type {
   parseSource as _parseSource,
 } from "chdf";
 import type { seal as _seal } from "chdf/seal";
-import type { guide as _guide, help as _help } from "chdf/guide";
+import type {
+  functionDocs as _functionDocs,
+  guide as _guide,
+  help as _help,
+  lookupDoc as _lookupDoc,
+  searchDocs as _searchDocs,
+} from "chdf/guide";
 import type {
   fromArrow as _fromArrow,
   fromCsv as _fromCsv,
@@ -122,7 +130,9 @@ declare global {
   const asc: typeof _asc;
   const lit: typeof _lit;
   const ago: typeof _ago;
+  const now: typeof _now;
   const when: typeof _when;
+  const dictGet: typeof _dictGet;
   /** Declarative frame laws (\`law.unique(...)\`, \`law.notNull(...)\`, \`law.causal()\`) checked via \`.expect(...)\`. */
   const law: typeof _law;
   const expr: typeof _expr;
@@ -212,6 +222,12 @@ declare global {
   const help: typeof _help;
   /** Full chdf DSL guide with plain-English explanations for every verb, operator, built-in, law, rule, and error code. */
   const guide: typeof _guide;
+  /** List structured documentation records for all chdf functions and verbs. */
+  const functionDocs: typeof _functionDocs;
+  /** Look up structured documentation entries by exact chdf function name. */
+  const lookupDoc: typeof _lookupDoc;
+  /** Search chdf documentation by keyword (e.g. \`searchDocs("rolling")\`). */
+  const searchDocs: typeof _searchDocs;
 }
 
 export {};
@@ -599,7 +615,9 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "asc",
   "lit",
   "ago",
+  "now",
   "when",
+  "dictGet",
   "law",
   "expr",
   "where",
@@ -643,6 +661,9 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "parseSource",
   "help",
   "guide",
+  "functionDocs",
+  "lookupDoc",
+  "searchDocs",
 ]);
 
 const NOISY_ES_GLOBALS = new Set<string>([

@@ -25,6 +25,7 @@
         { "include": "#string-single" },
         { "include": "#number" },
         { "include": "#builtin-dotted" },
+        { "include": "#builtin-bare" },
         { "include": "#reduction-call" },
         { "include": "#keywords" },
         { "include": "#operators" },
@@ -61,15 +62,21 @@
       "match": "\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b"
     },
     "builtin-dotted": {
-      "match": "\\b(str|dt|arr|bytes)(\\.)([A-Za-z_][A-Za-z0-9_]*)\\b",
+      "match": "\\b(str|dt|arr|bytes|fn)(\\.)([A-Za-z_][A-Za-z0-9_]*)\\b",
       "captures": {
         "1": { "name": "support.class.namespace.chdf" },
         "2": { "name": "punctuation.accessor.chdf" },
         "3": { "name": "support.function.builtin.chdf" }
       }
     },
+    "builtin-bare": {
+      "match": "\\b(ln|exp|sqrt|erf|erfc|round|keys|plus|minus)(?=\\s*\\()",
+      "captures": {
+        "1": { "name": "support.function.builtin.chdf" }
+      }
+    },
     "reduction-call": {
-      "match": "\\b(count|sum|sumOrNull|mean|median|min|max|nunique|std|var|cov|corr|quantile|wavg|first|last|ewm|now)(?=\\s*\\()",
+      "match": "\\b(count|sum|sumOrNull|mean|median|min|max|nunique|std|var|cov|corr|quantile|wavg|first|last|now)(?=\\s*\\()",
       "captures": {
         "1": { "name": "support.function.aggregate.chdf" }
       }

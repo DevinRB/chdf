@@ -252,3 +252,92 @@ test("decision 0120 (#360, #361) [fixture]: connectLocal + file() + sqlite() rea
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("decision 0120, L8 (#417) [fixture]: urlExpr/s3Expr preserve structure & compression on extensionless URLs, disconnect() closes persistent chdb sessions, concurrent :memory: queries serialize, and non-Node runtimes fail with E-CAPABILITY", async () => {
+  // 1. Extensionless urlExpr & s3Expr emit 'auto' format when structure or compression is provided
+  assert.equal(
+    urlExpr("https://example.com/export", { structure: "id Int64, name String" }).sql,
+    "url('https://example.com/export', 'auto', 'id Int64, name String')",
+  );
+  assert.equal(
+    urlExpr("https://example.com/export", { compression: "gzip" }).sql,
+    "url('https://example.com/export', 'auto', 'auto', 'gzip')",
+  );
+  assert.equal(
+    urlExpr("https://example.com/export", { structure: "id Int64", compression: "zstd" }).sql,
+    "url('https://example.com/export', 'auto', 'id Int64', 'zstd')",
+  );
+  assert.equal(
+    s3Expr({ url: "https://s3.example/export", nosign: true, structure: "id Int64", compression: "gzip" }).sql,
+    "s3('https://s3.example/export', NOSIGN, 'auto', 'id Int64', 'gzip')",
+  );
+  assert.equal(
+    s3Expr({ url: "https://s3.example/export", compression: "zstd" }).sql,
+    "s3('https://s3.example/export', 'auto', 'auto', 'zstd')",
+  );
+
+  // 2. conn.disconnect() calls transport.close() -> session.cleanup() for persistent connectLocal({ path })
+  let cleanupCount = 0;
+  const encStr = (s: string): number[] => {
+    const b = [...new TextEncoder().encode(s)];
+    return [b.length, ...b];
+  };
+  const probeBytes = new Uint8Array([
+    3, // 3 columns
+    ...encStr("server_version"), ...encStr("server_timezone"), ...encStr("settings_list"),
+    ...encStr("String"), ...encStr("String"), ...encStr("Array(Tuple(String, String, UInt8))"),
+    ...encStr("26.8.1.1"), ...encStr("UTC"), 0, // 0 settings
+  ]);
+  const trackingMod = {
+    Session: class {
+      query() {
+        return "";
+      }
+      async queryAsync() {
+        return { bytes: () => probeBytes, elapsed: 0.001, rowsRead: 1, bytesRead: probeBytes.byteLength };
+      }
+      async queryBindAsync() {
+        return { bytes: () => probeBytes, elapsed: 0.001, rowsRead: 1, bytesRead: probeBytes.byteLength };
+      }
+      cleanup() {
+        cleanupCount++;
+      }
+    },
+  };
+  const { versionOf } = await import("../src/catalog.ts");
+  const persistentConn = await connectLocal({
+    path: "/tmp/unused-mock-path",
+    chdbModule: trackingMod,
+    snapshot: {
+      snapshotVersion: "0.5",
+      catalogVersion: versionOf([]),
+      serverVersion: "26.8.1.1",
+      pulledAt: "2026-01-01T00:00:00Z",
+      tables: [],
+      dictionaries: [],
+    },
+  });
+  assert.equal(cleanupCount, 0);
+  await persistentConn.disconnect();
+  assert.equal(cleanupCount, 1, "conn.disconnect() must close chdb transport and call session.cleanup()");
+
+  // 3. Concurrent queries across two shared :memory: transports serialize cleanly through sharedMemoryChain
+  const t1 = createChdbTransport();
+  const t2 = createChdbTransport();
+  const [p1, p2] = await Promise.all([t1.probe(), t2.probe()]);
+  assert.equal(p1.capabilities.serverVersion, p2.capabilities.serverVersion);
+
+  // 4. Non-Node runtime detection in loadChdb() fails with clear E-CAPABILITY message
+  const origDesc = Object.getOwnPropertyDescriptor(process, "versions");
+  assert.ok(origDesc);
+  Object.defineProperty(process, "versions", { value: {}, configurable: true });
+  try {
+    const nonNodeTransport = createChdbTransport();
+    await assert.rejects(
+      () => nonNodeTransport.probe(),
+      (err: unknown) => err instanceof ChdfError && err.code === "E-CAPABILITY" && /Node\.js native bindings/i.test(err.message),
+    );
+  } finally {
+    Object.defineProperty(process, "versions", origDesc);
+  }
+});

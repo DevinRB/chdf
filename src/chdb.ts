@@ -105,9 +105,20 @@ function sessionOf(raw: Readonly<Record<string, string>>): Record<string, string
 
 let cachedModulePromise: Promise<ChdbModuleLike> | undefined;
 let sharedMemorySession: ChdbSessionLike | undefined;
+let sharedMemoryChain: Promise<unknown> = Promise.resolve();
 
 async function loadChdb(override?: ChdbModuleLike): Promise<ChdbModuleLike> {
   if (override) return override;
+  if (typeof process === "undefined" || !process.versions?.node) {
+    throw new ChdfError(
+      "E-CAPABILITY",
+      'Embedded ClickHouse transport ("@chdf/chdf/chdb") requires Node.js native bindings and is unavailable in browser or non-Node runtimes.',
+      {
+        suggestion:
+          "Use connect({ url }) over HTTP or toLocal() for browser analytics, or run @chdf/chdf/chdb in Node.js >= 22.18.",
+      },
+    );
+  }
   if (!cachedModulePromise) {
     cachedModulePromise = import("chdb").then(
       (mod) => mod as unknown as ChdbModuleLike,
@@ -130,6 +141,7 @@ async function loadChdb(override?: ChdbModuleLike): Promise<ChdbModuleLike> {
  */
 export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTransport {
   const isMemory = !options.path || options.path === ":memory:";
+  const useSharedMemory = isMemory && !options.chdbModule;
   const baseSettings = sessionOf(options.settings ?? {});
   const probeSql = PROBE_SQL.replace(/\s+FORMAT\s+\S+\s*$/i, "");
 
@@ -139,6 +151,11 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
   let chain: Promise<unknown> = Promise.resolve();
 
   const enqueue = <T>(fn: () => Promise<T>): Promise<T> => {
+    if (useSharedMemory) {
+      const next = sharedMemoryChain.then(fn, fn);
+      sharedMemoryChain = next.catch(() => {});
+      return next;
+    }
     const next = chain.then(fn, fn);
     chain = next.catch(() => {});
     return next;
@@ -148,7 +165,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
     if (closed) fail("E-CAPABILITY", "This chdb transport has been closed.");
     if (ownedSession) return ownedSession;
     const mod = await loadChdb(options.chdbModule);
-    if (isMemory && !options.chdbModule) {
+    if (useSharedMemory) {
       sharedMemorySession ??= new mod.Session();
       ownedSession = sharedMemorySession;
     } else {
@@ -279,6 +296,9 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
 
     async close(): Promise<void> {
       closed = true;
+      if (!useSharedMemory) {
+        await chain;
+      }
       if (ownedSession && ownedSession !== sharedMemorySession) {
         ownedSession.cleanup?.();
       }

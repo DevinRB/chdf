@@ -131,7 +131,8 @@ const q2 = trades.filter(where\`price == 10 and str.lower(symbol) = 'aapl'\`);
 const q3 = trades.filter(where\`sum(price) > 10\`);
 const q4 = trades.select((r) => ({ h: fn.cityHash64(r.symbol), a: aggFn.argMax(r.symbol, r.price) }));
 const q5 = trades.groupBy("symbol").agg({ gross: expr\`sum(price * qty)\`, typoAgg: expr\`sum(pric)\` });
-const q6 = trades.join(venues, { on: ["symbol"], where: (l, r) => where\`venue = 'XNAS' and price > 0\` });
+const q6 = trades.join(venues, { on: ["symbol"], where: (l, r) => where\`\${r.venue} = 'XNAS' and \${l.price} > 0\` });
+const q7 = trades.join(venues, { on: ["symbol"], where: (l, r) => where\`venue = 'XNAS' and price > 0\` });
 `;
 
   const tmpDir = mkdtempSync(join(tmpdir(), "chdf-ts-plugin-"));
@@ -166,13 +167,14 @@ const q6 = trades.join(venues, { on: ["symbol"], where: (l, r) => where\`venue =
       tmpDir,
     );
 
-    // 1. Inside callback-free where`pr`: completes active frame columns + built-ins, NOT reductions.
+    // 1. Inside callback-free where`pr`: completes active frame columns + built-ins, NOT reductions or arr.map/arr.filter.
     const whereCursor = code.indexOf("where`pr`") + "where`pr".length;
     const whereComps = service.getCompletionsAtPosition(fileName, whereCursor, undefined);
     assert.ok(whereComps);
     const whereNames = new Set(whereComps.entries.map((e) => e.name));
-    assert.ok(whereNames.has("price") && whereNames.has("symbol") && whereNames.has("str.lower"));
+    assert.ok(whereNames.has("price") && whereNames.has("symbol") && whereNames.has("str.lower") && whereNames.has("ln"));
     assert.ok(!whereNames.has("sum"), "reductions should not be suggested in where`...`");
+    assert.ok(!whereNames.has("arr.map") && !whereNames.has("arr.filter"), "callback built-ins arr.map/arr.filter must not be suggested in formulas");
 
     const priceDetail = service.getCompletionEntryDetails(fileName, whereCursor, "price", undefined, undefined, undefined, undefined);
     assert.ok(priceDetail);
@@ -185,15 +187,16 @@ const q6 = trades.join(venues, { on: ["symbol"], where: (l, r) => where\`venue =
     assert.ok(aggExprComps);
     const aggExprNames = new Set(aggExprComps.entries.map((e) => e.name));
     assert.ok(aggExprNames.has("price") && aggExprNames.has("qty") && aggExprNames.has("sum"), "Grouped.agg should expose active columns and reductions");
+    assert.ok(!aggExprNames.has("arr.map") && !aggExprNames.has("arr.filter"));
 
-    // 3. 2-arg join callback `where: (l, r) => where\`venue = 'XNAS' and price > 0\`` sees both sides' columns.
+    // 3. 2-arg join callback `where: (l, r) => where\`...\`` must NOT suggest bare column names (requires `${l.col}` / `${r.col}`).
     const joinWhereCursor = code.indexOf("venue = 'XNAS'") + 3;
     const joinComps = service.getCompletionsAtPosition(fileName, joinWhereCursor, undefined);
     assert.ok(joinComps);
     const joinNames = new Set(joinComps.entries.map((e) => e.name));
-    assert.ok(joinNames.has("venue") && joinNames.has("price"), "2-arg join callback should merge left & right columns");
+    assert.ok(!joinNames.has("venue") && !joinNames.has("price"), "2-arg join where must not suggest bare column names");
 
-    // 4. Inline diagnostics + Cmd+. Quick Fixes (typo, == -> =, reduction-in-where, Grouped.agg typo)
+    // 4. Inline diagnostics + Cmd+. Quick Fixes (typo, == -> =, reduction-in-where, Grouped.agg typo, 2-arg join bare columns)
     const diags = service.getSemanticDiagnostics(fileName);
     const chdfDiags = diags.filter((d) => d.source === "chdf");
     const unknownCol = chdfDiags.find((d) => d.code === CHDF_DIAG_FORMULA_UNKNOWN_COLUMN && String(d.messageText).includes('"pric"'));
@@ -240,12 +243,26 @@ const q6 = trades.join(venues, { on: ["symbol"], where: (l, r) => where\`venue =
       chdfDiags.some((d) => d.code === CHDF_DIAG_FORMULA_UNKNOWN_COLUMN && d.start === groupedTypoPos),
       "expected unknown column diagnostic inside callback-free groupBy().agg()",
     );
-    // And valid 2-arg join formula produced zero unknown-column diagnostics
-    const joinLineStart = code.indexOf("const q6");
+    // Valid interpolated 2-arg join formula (`q6`) produces zero diagnostics,
+    // while bare-column 2-arg join formula (`q7`) rejects both `venue` and `price` with interpolation Quick Fixes.
+    const q6Start = code.indexOf("const q6");
+    const q7Start = code.indexOf("const q7");
     assert.ok(
-      !chdfDiags.some((d) => (d.start ?? 0) >= joinLineStart),
-      "expected no false-positive diagnostics in 2-arg join where formula",
+      !chdfDiags.some((d) => (d.start ?? 0) >= q6Start && (d.start ?? 0) < q7Start),
+      "expected no diagnostics in interpolated 2-arg join where formula",
     );
+    const bareVenueDiag = chdfDiags.find((d) => (d.start ?? 0) >= q7Start && String(d.messageText).includes('"venue"'));
+    const barePriceDiag = chdfDiags.find((d) => (d.start ?? 0) >= q7Start && String(d.messageText).includes('"price"'));
+    assert.ok(bareVenueDiag && barePriceDiag, "expected diagnostics rejecting bare columns in 2-arg join where formula");
+    const venueFixes = service.getCodeFixesAtPosition(
+      fileName,
+      bareVenueDiag.start!,
+      bareVenueDiag.start! + bareVenueDiag.length!,
+      [CHDF_DIAG_FORMULA_UNKNOWN_COLUMN],
+      {},
+      {},
+    );
+    assert.ok(venueFixes.some((f) => f.changes[0]?.textChanges[0]?.newText === "${r.venue}"));
 
     // 5. Schema-card QuickInfo hover on `q1` shows compact inline columns + full column list in docs
     const q1Pos = code.indexOf("const q1") + "const ".length;
@@ -329,4 +346,74 @@ test("decision 0119 (#359) [fixture]: built dist/ts-plugin.cjs loads cleanly via
   assert.equal(typeof cjsInit, "function", "dist/ts-plugin.cjs default export must be init function for tsserver");
   const factory = cjsInit({ typescript: ts });
   assert.equal(typeof factory.create, "function");
+});
+
+test("decision 0119 (#416) [fixture]: ts-plugin highlights bare math built-ins and fn.* in formulas, resolves dotted hover docs, and recognizes expanded frame verbs", () => {
+  const code = `
+import { exact, expr, t, tableRef, ts as tsPack } from "./src/index.ts";
+import { qf } from "./src/packs/qf.ts";
+
+const trades = tableRef("market", "trades", {
+  symbol: t.String,
+  price: t.Float64,
+  qty: t.UInt32,
+});
+
+const q = trades.assign({
+  logPx: expr\`ln(price) + sqrt(qty) + round(price, 2)\`,
+  hashed: expr\`fn.cityHash64(symbol)\`,
+});
+const lowered = trades.assign((r) => ({ lo: r.symbol.str.lower() }));
+const ytmHelper = qf.bondYtm;
+const statsHelper = tsPack.rollingStats;
+const exactStdHelper = exact.std;
+const rolled = trades.over({ orderBy: "price" }).assign({ x: expr\`pr\` });
+`;
+  const { fileName, service } = createWrappedService(code);
+
+  // 1. Semantic tokens: bare built-ins (`ln`, `sqrt`, `round`) and `fn.cityHash64` receive function/namespace tokens
+  const sem = service.getEncodedSemanticClassifications(
+    fileName,
+    { start: 0, length: code.length },
+    ts.SemanticClassificationFormat.TwentyTwenty,
+  );
+  const SEM_TOKEN_FUNCTION = ((10 + 1) << 8) | (1 << 4);
+  const SEM_TOKEN_NAMESPACE = ((3 + 1) << 8) | (1 << 4);
+  const tokenAt = (needle: string, offset = 0, len = needle.length): number | undefined => {
+    const idx = code.indexOf(needle) + offset;
+    for (let i = 0; i < sem.spans.length; i += 3) {
+      if (sem.spans[i] === idx && sem.spans[i + 1] === len) return sem.spans[i + 2];
+    }
+    return undefined;
+  };
+  assert.equal(tokenAt("ln(price)", 0, 2), SEM_TOKEN_FUNCTION, "expected SEM_TOKEN_FUNCTION for bare built-in ln");
+  assert.equal(tokenAt("sqrt(qty)", 0, 4), SEM_TOKEN_FUNCTION, "expected SEM_TOKEN_FUNCTION for bare built-in sqrt");
+  assert.equal(tokenAt("round(price, 2)", 0, 5), SEM_TOKEN_FUNCTION, "expected SEM_TOKEN_FUNCTION for bare built-in round");
+  assert.equal(tokenAt("fn.cityHash64", 0, 2), SEM_TOKEN_NAMESPACE, "expected SEM_TOKEN_NAMESPACE for fn");
+  assert.equal(tokenAt("fn.cityHash64", 3, "cityHash64".length), SEM_TOKEN_FUNCTION, "expected SEM_TOKEN_FUNCTION for cityHash64");
+
+  // 2. Dotted hover `lookupDoc`: hovering `bondYtm` in `qf.bondYtm`, `std` in `exact.std`, and `str.lower` resolves guide docs
+  const bondPos = code.indexOf("qf.bondYtm") + "qf.".length + 2;
+  const bondInfo = service.getQuickInfoAtPosition(fileName, bondPos);
+  assert.ok(bondInfo);
+  assert.match((bondInfo.documentation ?? []).map((p) => p.text).join(""), /yield|bond|YTM/i);
+
+  const exactPos = code.indexOf("exact.std") + "exact.".length + 1;
+  const exactInfo = service.getQuickInfoAtPosition(fileName, exactPos);
+  assert.ok(exactInfo);
+  assert.match((exactInfo.documentation ?? []).map((p) => p.text).join(""), /standard deviation|Int256|exact/i);
+
+  const strLowerSimp = simplifyChdfQuickInfo(
+    "(method) StringAccessors.lower(): RowExpr<TStr<string>, false>",
+    "str.lower",
+    "",
+  );
+  assert.ok(strLowerSimp);
+  assert.match(strLowerSimp.docs, /lowercase/i);
+
+  // 3. Expanded FRAME_VERB_METHODS recognizes `.over(...)` chain context for formula completions
+  const overCursor = code.indexOf("expr`pr`") + "expr`pr".length;
+  const overComps = service.getCompletionsAtPosition(fileName, overCursor, undefined);
+  assert.ok(overComps);
+  assert.ok(overComps.entries.some((e) => e.name === "price"));
 });
