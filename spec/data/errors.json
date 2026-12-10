@@ -74,6 +74,14 @@
       "when": "Transport stream ended early or failed framing checks (§9.4)",
       "fix": "Retry the query: the response ended early, and chdf never returns a partial stream as a complete result."
     },
+    "E-NETWORK": {
+      "when": "Network request failed or timed out before a complete response arrived (§9.4)",
+      "fix": "Check connectivity and retry; transient network and timeout errors carry retryable = true."
+    },
+    "E-ABORTED": {
+      "when": "Query was cancelled via AbortSignal or superseded by a newer slot request (§9.6, §9.7)",
+      "fix": "Ignore expected cancellations or pass a fresh AbortSignal to run the query again."
+    },
     "E-CODEC-LOSSY": {
       "when": "`toFloat64Array` precision loss above 2^53 without opt-in",
       "fix": "Read the column in its exact representation, or pass allowPrecisionLoss to accept rounding above 2^53."

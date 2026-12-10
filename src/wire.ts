@@ -170,6 +170,45 @@ export async function authHeaders(auth?: Auth): Promise<Record<string, string>> 
   return headers;
 }
 
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const RESERVED_HEADERS = new Set([
+  "authorization",
+  "x-clickhouse-user",
+  "x-clickhouse-key",
+  "content-type",
+  "content-length",
+  "host",
+  "accept-encoding",
+]);
+
+/**
+ * Validate custom HTTP headers (§9.2, decision 0134): rejects non-objects, invalid
+ * header tokens, CRLF/NUL characters, and attempts to override auth or transport headers.
+ */
+export function validateHeaders(raw: unknown, label = "headers"): Readonly<Record<string, string>> {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    fail("E-TYPE", `${label} must be a plain object mapping header names to strings.`);
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (v === undefined) continue;
+    if (!HEADER_NAME_RE.test(k)) {
+      fail("E-TYPE", `Invalid HTTP header name ${JSON.stringify(k)} in ${label}.`);
+    }
+    const lower = k.toLowerCase();
+    if (RESERVED_HEADERS.has(lower)) {
+      fail("E-TYPE", `Header ${JSON.stringify(k)} is managed by chdf and cannot be set in ${label}.`, {
+        suggestion: "Use ConnectOptions.auth for credentials; content-type and compression headers are managed automatically.",
+      });
+    }
+    if (typeof v !== "string" || /[\r\n\0]/.test(v)) {
+      fail("E-TYPE", `HTTP header ${JSON.stringify(k)} in ${label} must be a single-line string without CR, LF, or NUL.`);
+    }
+    out[lower] = v;
+  }
+  return Object.freeze(out);
+}
+
 /** Build a §9.2 HTTP request: POST with SQL in body (or multipart when URL exceeds threshold), headers-only auth, redirect: "error". */
 export async function encodeHttpRequest(options: {
   readonly baseUrl: URL;
@@ -178,9 +217,12 @@ export async function encodeHttpRequest(options: {
   readonly settings?: Readonly<Record<string, string>>;
   readonly queryId?: string;
   readonly auth?: Auth;
+  readonly headers?: Readonly<Record<string, string>>;
   readonly multipartThreshold?: number;
 }): Promise<EncodedHttpRequest> {
-  const headers = await authHeaders(options.auth);
+  const custom = options.headers ? validateHeaders(options.headers) : undefined;
+  const authHdrs = await authHeaders(options.auth);
+  const headers: Record<string, string> = { ...(custom ?? {}), ...authHdrs };
 
   const pairs: [string, string][] = [];
   if (options.queryId) pairs.push(["query_id", options.queryId]);

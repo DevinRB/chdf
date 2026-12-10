@@ -1160,7 +1160,7 @@ for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "s
 }
 // What each verb and built terminal takes, as the contracts give it (`Shape` in takes.ts). `filter`, `select` with names, `drop`,
 // `sortBy` and `union` take many: their contracts have a rest parameter.
-const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress";
+const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings";
 strict(Fr.prototype, {
   col: 1, rename: 1, assign: 1, limit: "2 offset", limitBy: "2 by offset", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
   valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on tz", groupBy: "2 dropNull", agg: 1,

@@ -124,6 +124,16 @@ test("L1, L10, L11 [fixture]: cross-realm Symbol.for brand guards recognize Fr a
   assert.equal((null as unknown) instanceof ChdfError, false);
   assert.equal(isChdfError(undefined), false);
 
+  const netErr = new ChdfError("E-NETWORK", "timeout", { retryable: true });
+  assert.equal(netErr.code, "E-NETWORK");
+  assert.equal(netErr.retryable, true);
+  const srvErr = new ChdfError("E-SERVER", "rate limited", { httpStatus: 429, retryable: true });
+  assert.equal(srvErr.httpStatus, 429);
+  assert.equal(srvErr.retryable, true);
+  const abortErr = new ChdfError("E-ABORTED", "cancelled", { retryable: false });
+  assert.equal(abortErr.code, "E-ABORTED");
+  assert.equal(abortErr.retryable, false);
+
   // Simulated cross-realm ChdfError branded with Symbol.for("chdf.error")
   const foreignErr = Object.assign(new Error("E-OFFLINE: offline"), {
     [Symbol.for("chdf.error")]: true,

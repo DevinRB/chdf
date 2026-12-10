@@ -17,6 +17,8 @@
   "E-CATALOG-SIZE": "Reduce the catalog size by loading fewer tables in the eager scope or fewer databases in the snapshot.",
   "E-SERVER": "Inspect the server's error message and the mapped verb; use the query ID to look up the run in the server's query log.",
   "E-STREAM-TRUNCATED": "Retry the query: the response ended early, and chdf never returns a partial stream as a complete result.",
+  "E-NETWORK": "Check connectivity and retry; transient network and timeout errors carry retryable = true.",
+  "E-ABORTED": "Ignore expected cancellations or pass a fresh AbortSignal to run the query again.",
   "E-CODEC-LOSSY": "Read the column in its exact representation, or pass allowPrecisionLoss to accept rounding above 2^53.",
   "E-DETACHED": "Use the buffers returned by detach(), or run the query again.",
   "E-IR": "Load a supported plan or catalog snapshot: plans must use known nodes only and stay within size limits.",

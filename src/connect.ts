@@ -63,10 +63,19 @@ import { walkExpr } from "./rewrite.ts";
 import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "./rowbinary.ts";
 import { quote as quoteIdent, userName, type Col, type Compiled, type CompiledCheck } from "./sql.ts";
 import { takes } from "./takes.ts";
-import { Scheduler, concatBytes, createDirectTransport, responseMeta } from "./transport.ts";
+import {
+  Scheduler,
+  concatBytes,
+  createDirectTransport,
+  parseOptionalTimeoutMs,
+  responseMeta,
+  validateLogComment,
+  validateRetryOptions,
+  validateUserSettings,
+} from "./transport.ts";
 import { t, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical } from "./value.ts";
-import { instantWire, civilDate } from "./wire.ts";
+import { civilDate, instantWire, validateHeaders } from "./wire.ts";
 
 const F = Object.freeze;
 let nextQuerySeq = 1;
@@ -112,6 +121,8 @@ function viewArgNode(key: string, value: unknown): ReturnType<typeof lit> {
   return fail("E-TYPE", value === null ? `view argument ${JSON.stringify(key)} cannot be null without a typed expression.` : `Unsupported value for view argument ${JSON.stringify(key)}.`);
 }
 
+type TransportRequestExtras = Pick<import("../spec/contracts.ts").TransportRequest, "headerTimeout" | "timeout" | "logComment" | "headers">;
+
 /** Run one internal metadata or check SQL query through a Transport and decode RowBinaryWithNamesAndTypes. */
 async function runMetadataQuery(
   transport: Transport,
@@ -119,6 +130,7 @@ async function runMetadataQuery(
   params: readonly { readonly name: string; readonly type: string; readonly value: unknown }[] = [],
   signal?: AbortSignal,
   settings: readonly (readonly [string, string])[] = [],
+  extras?: TransportRequestExtras,
 ) {
   const query: CompiledQuery = {
     planHash: "meta", irVersion: "0.5.0", compilerVersion: "0.0.0", sql,
@@ -126,7 +138,7 @@ async function runMetadataQuery(
     params: params as CompiledQuery["params"], unbound: [], settings,
     opaque: [], map: [], relative: [], checks: [], ledger: { laws: [], entries: [] },
   };
-  const res = await transport.execute({ queryId: makeQueryId(), query, small: true, ...(signal ? { signal } : {}) });
+  const res = await transport.execute({ queryId: makeQueryId(), query, small: true, ...(signal ? { signal } : {}), ...(extras ?? {}) });
   return decodeRowBinaryRaw(await readAllBatches(res.batches));
 }
 
@@ -414,6 +426,8 @@ function enrichBudgetError(err: unknown, frame: Fr, snapshot: CatalogSnapshot): 
   if (err instanceof ChdfError && err.code === "E-SERVER" && err.server && SERVER_BUDGET_CODES.has(err.server.code)) {
     throw new ChdfError("E-SERVER", err.message, {
       server: err.server,
+      ...(err.httpStatus !== undefined ? { httpStatus: err.httpStatus } : {}),
+      retryable: false,
       suggestion: sortingKeyHint(frame, snapshot),
     });
   }
@@ -453,10 +467,22 @@ export function buildConnection(
     readonly identity?: string;
     readonly auth?: Auth;
     readonly observe?: "explicit" | "auto";
+    readonly headerTimeout?: import("../spec/contracts.ts").FixedDurationInput;
+    readonly timeout?: import("../spec/contracts.ts").FixedDurationInput;
+    readonly logComment?: string;
+    readonly headers?: Readonly<Record<string, string>>;
+    readonly settings?: Readonly<Record<string, string | number | boolean>>;
   } = {},
 ): Connection {
   const baseBudget: QueryBudget = options.budget ? validateBudget(options.budget) : Object.freeze({});
   const cacheOpts = options.cache ? validateCacheOptions(options.cache) : validateCacheOptions(undefined);
+  if (options.headerTimeout !== undefined) parseOptionalTimeoutMs(options.headerTimeout);
+  if (options.timeout !== undefined) parseOptionalTimeoutMs(options.timeout);
+  const baseHeaderTimeout = options.headerTimeout;
+  const baseTimeout = options.timeout;
+  const baseLogComment = validateLogComment(options.logComment, "connect({ logComment })");
+  const baseHeaders = options.headers !== undefined ? validateHeaders(options.headers, "connect({ headers })") : undefined;
+  const baseSettings = options.settings !== undefined ? validateUserSettings(options.settings, "connect({ settings })") : undefined;
   const endpoint = options.endpoint ?? "direct";
   const identity = identityOfAuth(options.auth, options.identity);
   const scheduler = new Scheduler(options.concurrency ?? 4);
@@ -491,6 +517,34 @@ export function buildConnection(
 
   const mergeBudget = (execBudget?: QueryBudget): QueryBudget =>
     execBudget === undefined ? baseBudget : Object.freeze({ ...baseBudget, ...validateBudget(execBudget) });
+
+  const canChangeSetting = (name: string): boolean =>
+    capabilities.settings.some((s) => s.name === name && s.changeable);
+
+  const gatedUserSettings = (execSettings?: Readonly<Record<string, string | number | boolean>>): [string, string][] => {
+    const reqSettings = execSettings !== undefined ? validateUserSettings(execSettings) : undefined;
+    if (!baseSettings && !reqSettings) return [];
+    const merged: Record<string, string> = { ...(baseSettings ?? {}), ...(reqSettings ?? {}) };
+    const out: [string, string][] = [];
+    for (const [k, v] of Object.entries(merged)) {
+      if (canChangeSetting(k)) out.push([k, v]);
+    }
+    return out;
+  };
+
+  const transportExtras = (execOptions?: ExecOptions): TransportRequestExtras => {
+    const headerTimeout = execOptions?.headerTimeout !== undefined ? (parseOptionalTimeoutMs(execOptions.headerTimeout), execOptions.headerTimeout) : baseHeaderTimeout;
+    const timeout = execOptions?.timeout !== undefined ? (parseOptionalTimeoutMs(execOptions.timeout), execOptions.timeout) : baseTimeout;
+    const logComment = execOptions?.logComment !== undefined ? validateLogComment(execOptions.logComment) : baseLogComment;
+    const reqHeaders = execOptions?.headers !== undefined ? validateHeaders(execOptions.headers) : undefined;
+    const headers = reqHeaders ? Object.freeze({ ...(baseHeaders ?? {}), ...reqHeaders }) : baseHeaders;
+    return {
+      ...(headerTimeout !== undefined ? { headerTimeout } : {}),
+      ...(timeout !== undefined ? { timeout } : {}),
+      ...(logComment !== undefined ? { logComment } : {}),
+      ...(headers !== undefined ? { headers } : {}),
+    };
+  };
 
   const makeCacheKey = (compiled: Compiled, settings: readonly (readonly [string, string])[], extra = ""): string => {
     const key: CacheKey = {
@@ -576,7 +630,9 @@ export function buildConnection(
   const verifyRowCount = (response: Awaited<ReturnType<Transport["execute"]>>, numRows: number): void => {
     const wireInfo = responseMeta.get(response);
     if (wireInfo?.expectedRows !== null && wireInfo?.expectedRows !== undefined && numRows !== wireInfo.expectedRows) {
-      fail("E-STREAM-TRUNCATED", `Row count mismatch: received ${numRows} rows, server reported ${wireInfo.expectedRows} (§9.4).`);
+      fail("E-STREAM-TRUNCATED", `Row count mismatch: received ${numRows} rows, server reported ${wireInfo.expectedRows} (§9.4).`, {
+        retryable: true,
+      });
     }
   };
 
@@ -604,16 +660,34 @@ export function buildConnection(
   const tableBytes = (tbl: ResultTable): number =>
     BYTE_SIZE in (tbl as unknown as Record<symbol, unknown>) ? (tbl as unknown as TableImpl)[BYTE_SIZE]() : 512;
 
-  const buildSettings = (compiled: Compiled, budget: QueryBudget, isBounded: boolean, frameCache?: ReturnType<typeof cacheOf>, framed = false): readonly (readonly [string, string])[] => {
-    const extra: [string, string][] = [...overflowThrowSettings(capabilities, isBounded), ...budgetServerSettings(budget, capabilities, isBounded)];
+  const buildSettings = (
+    compiled: Compiled,
+    budget: QueryBudget,
+    isBounded: boolean,
+    frameCache?: ReturnType<typeof cacheOf>,
+    framed = false,
+    execSettings?: Readonly<Record<string, string | number | boolean>>,
+  ): readonly (readonly [string, string])[] => {
+    const extra: [string, string][] = [
+      ...gatedUserSettings(execSettings),
+      ...overflowThrowSettings(capabilities, isBounded),
+      ...budgetServerSettings(budget, capabilities, isBounded),
+    ];
     if (frameCache?.ttl && capabilities.serverQueryCache) extra.push(["use_query_cache", "1"]);
     if (framed) extra.push(["framing_output_format", "JSONEachPacketBase64"]);
     return mergeSettings(compiled.settings, extra);
   };
 
-  const execAndRead = async (queryId: string, query: CompiledQuery, small: boolean, frame: Fr, signal: AbortSignal) => {
+  const execAndRead = async (
+    queryId: string,
+    query: CompiledQuery,
+    small: boolean,
+    frame: Fr,
+    signal: AbortSignal,
+    extras?: TransportRequestExtras,
+  ) => {
     try {
-      const response = await transport.execute({ queryId, query, small, signal });
+      const response = await transport.execute({ queryId, query, small, signal, ...(extras ?? {}) });
       return { response, bytes: await readAllBatches(response.batches) };
     } catch (err) {
       enrichBudgetError(err, frame, snapshot);
@@ -637,6 +711,7 @@ export function buildConnection(
     checkConnected();
     const maxRows = execOptions?.maxRows !== undefined ? nonNeg(execOptions.maxRows, "maxRows must be a non-negative integer") : undefined;
     const budget = mergeBudget(execOptions?.budget);
+    const reqExtras = transportExtras(execOptions);
 
     const codec = activeCodec();
     const nowIso = nowClock();
@@ -646,7 +721,7 @@ export function buildConnection(
 
     const frameCache = cacheOf(frame);
     const useFramed = execOptions?.onProgress !== undefined && capabilities.framedResponses;
-    const effectiveSettings = buildSettings(probeCompiled, budget, false, frameCache, useFramed);
+    const effectiveSettings = buildSettings(probeCompiled, budget, false, frameCache, useFramed, execOptions?.settings);
     const cacheKey = makeCacheKey(compiled, effectiveSettings, `collect:${codec}:${maxRows ?? "all"}`);
 
     if (frameCache?.ttl && !execOptions?.verify && !execOptions?.onProgress) {
@@ -718,7 +793,7 @@ export function buildConnection(
       const startMs = Date.now();
       let response: Awaited<ReturnType<Transport["execute"]>>;
       try {
-        response = await transport.execute({ queryId, query, small, signal });
+        response = await transport.execute({ queryId, query, small, signal, ...reqExtras });
       } catch (err) {
         enrichBudgetError(err, frame, snapshot);
       }
@@ -739,6 +814,7 @@ export function buildConnection(
         bytes = await readAllBatches(response.batches);
         if (progressTask) await progressTask;
       } catch (err) {
+        progressTask?.catch(() => {});
         enrichBudgetError(err, frame, snapshot);
       }
 
@@ -774,7 +850,7 @@ export function buildConnection(
         if (execOptions?.verify === "differential") {
           const unrewrittenFrame = maxRows !== undefined ? frame.limit(maxRows + 1) : frame;
           const unrewritten = compileForExec(unrewrittenFrame, codec, nowIso, false);
-          const unrewrittenQuery: CompiledQuery = { ...unrewritten, settings: buildSettings(unrewritten, budget, false, frameCache, useFramed) } as unknown as CompiledQuery;
+          const unrewrittenQuery: CompiledQuery = { ...unrewritten, settings: buildSettings(unrewritten, budget, false, frameCache, useFramed, execOptions?.settings) } as unknown as CompiledQuery;
           const baseline = await runOne(unrewrittenQuery, signal, false, smallHint || codec === "row_binary", false);
           if (!tablesEqual(primary, baseline, primary.meta.order === "total")) {
             fail("E-INTERNAL", "Differential verification failed: rewritten and unrewritten queries returned different results (L3).");
@@ -834,14 +910,15 @@ export function buildConnection(
       }
     }
     const budget = mergeBudget(execOptions?.budget);
+    const reqExtras = transportExtras(execOptions);
     const compiled = compileForExec(frame.limit(1), "row_binary", nowClock());
     await runPreflightGuard(frame, compiled, budget, execOptions);
-    const execQuery: CompiledQuery = { ...compiled, settings: buildSettings(compiled, budget, false) } as unknown as CompiledQuery;
+    const execQuery: CompiledQuery = { ...compiled, settings: buildSettings(compiled, budget, false, undefined, false, execOptions?.settings) } as unknown as CompiledQuery;
     const { value } = await scheduler.run(
       async (signal) => {
         await runChecks(transport, compiled.checks, signal);
         const queryId = makeQueryId();
-        const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal);
+        const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras);
         const table = decodeRowBinary(bytes, makeMetaShared(queryId, frame, compiled, undefined, false), expectedColumnsOf(frame));
         verifyRowCount(response, table.numRows);
         if (column === undefined && table.columns.length !== 1) {
@@ -858,15 +935,17 @@ export function buildConnection(
   function executeStream(frame: Fr, execOptions?: ExecOptions): AsyncIterableIterator<ResultTable> {
     checkConnected();
     const budget = mergeBudget(execOptions?.budget);
+    const reqExtras = transportExtras(execOptions);
     const arrow = getArrowCodec();
     const codec = activeCodec();
     const expectedCols = expectedColumnsOf(frame);
+    const useFramed = execOptions?.onProgress !== undefined && capabilities.framedResponses;
 
     return (async function* (): AsyncIterableIterator<ResultTable> {
       checkConnected();
       const compiled = compileForExec(frame, codec, nowClock());
       await runPreflightGuard(frame, compiled, budget, execOptions);
-      const execQuery: CompiledQuery = { ...compiled, settings: buildSettings(compiled, budget, false) } as unknown as CompiledQuery;
+      const execQuery: CompiledQuery = { ...compiled, settings: buildSettings(compiled, budget, false, undefined, useFramed, execOptions?.settings) } as unknown as CompiledQuery;
       const lease = await scheduler.acquire({ slot: execOptions?.slot, signal: execOptions?.signal });
       try {
         await runChecks(transport, compiled.checks, lease.signal);
@@ -874,28 +953,58 @@ export function buildConnection(
         const startMs = Date.now();
         let response: Awaited<ReturnType<Transport["execute"]>>;
         try {
-          response = await transport.execute({ queryId, query: execQuery, small: codec === "row_binary", signal: lease.signal });
+          response = await transport.execute({ queryId, query: execQuery, small: codec === "row_binary", signal: lease.signal, ...reqExtras });
         } catch (err) {
           enrichBudgetError(err, frame, snapshot);
         }
-        const meta = makeMetaShared(queryId, frame, compiled);
+        const meta = makeMetaShared(queryId, frame, compiled, responseMeta.get(response));
+
+        let serverProgressSeen = false;
+        const progressTask =
+          execOptions?.onProgress && response.progress
+            ? (async () => {
+                for await (const p of response.progress!) {
+                  serverProgressSeen = true;
+                  execOptions.onProgress!(p);
+                }
+              })()
+            : undefined;
 
         if (response.codec !== "row_binary" && response.codec !== "json_compact" && arrow?.createBatchDecoder) {
           const decoder = arrow.createBatchDecoder(meta, expectedCols);
           let rowsReceived = 0;
-          for await (const chunk of response.batches) {
-            for (const batchTable of decoder.push(chunk)) {
-              rowsReceived += batchTable.numRows;
-              execOptions?.onProgress?.(Object.freeze({ source: "client", elapsedMs: Date.now() - startMs, rowsReceived }));
-              if (batchTable.numRows > 0) yield batchTable;
+          try {
+            for await (const chunk of response.batches) {
+              for (const batchTable of decoder.push(chunk)) {
+                rowsReceived += batchTable.numRows;
+                if (!serverProgressSeen) {
+                  execOptions?.onProgress?.(Object.freeze({ source: "client", elapsedMs: Date.now() - startMs, rowsReceived }));
+                }
+                if (batchTable.numRows > 0) yield batchTable;
+              }
             }
+          } catch (err) {
+            progressTask?.catch(() => {});
+            enrichBudgetError(err, frame, snapshot);
           }
           decoder.finish();
+          if (progressTask) await progressTask;
+          verifyRowCount(response, rowsReceived);
           return;
         }
 
-        const table = decodeVerified(response, await readAllBatches(response.batches), meta, expectedCols);
-        execOptions?.onProgress?.(Object.freeze({ source: "client", elapsedMs: Date.now() - startMs, rowsReceived: table.numRows }));
+        let bytes: Uint8Array;
+        try {
+          bytes = await readAllBatches(response.batches);
+          if (progressTask) await progressTask;
+        } catch (err) {
+          progressTask?.catch(() => {});
+          enrichBudgetError(err, frame, snapshot);
+        }
+        const table = decodeVerified(response, bytes, meta, expectedCols);
+        if (!serverProgressSeen) {
+          execOptions?.onProgress?.(Object.freeze({ source: "client", elapsedMs: Date.now() - startMs, rowsReceived: table.numRows }));
+        }
         if (table.numRows > 0) yield table;
       } finally {
         lease.release();
@@ -905,12 +1014,13 @@ export function buildConnection(
 
   async function executeSchema(frame: Fr, execOptions?: ExecOptions): Promise<readonly ResultColumn[]> {
     checkConnected();
+    const reqExtras = transportExtras(execOptions);
     const compiled = compileForExec(frame, "row_binary", nowClock());
     const cached = schemaCache.get(compiled.planHash);
     if (cached) return cached;
     const { value } = await scheduler.run(
       async (signal) => {
-        const res = await runMetadataQuery(transport, `DESCRIBE (${compiled.sql})`, compiled.params, signal);
+        const res = await runMetadataQuery(transport, `DESCRIBE (${compiled.sql})`, compiled.params, signal, [], reqExtras);
         const cols: ResultColumn[] = [];
         for (let r = 0; r < res.rows; r++) {
           const name = String(res.columns[0]!.readValue(r));
@@ -931,10 +1041,11 @@ export function buildConnection(
   }
 
   async function executeEstimateCompiled(frame: Fr, compiled: Compiled, execOptions?: ExecOptions): Promise<Estimate> {
+    const reqExtras = transportExtras(execOptions);
     const sources = collectSources(frame.node);
     const { value } = await scheduler.run(
       async (signal) => {
-        const res = await runMetadataQuery(transport, `EXPLAIN ESTIMATE ${compiled.sql}`, compiled.params, signal);
+        const res = await runMetadataQuery(transport, `EXPLAIN ESTIMATE ${compiled.sql}`, compiled.params, signal, [], reqExtras);
         let rows = 0n;
         let marks = 0n;
         let parts = 0;
@@ -960,9 +1071,10 @@ export function buildConnection(
 
   async function executeExplain(frame: Fr, execOptions?: ExecOptions & { readonly indexes?: boolean }): Promise<string> {
     checkConnected();
+    const reqExtras = transportExtras(execOptions);
     const compiled = compileForExec(frame, "row_binary", nowClock());
     const indexes = execOptions?.indexes === true;
-    const extraSettings: [string, string][] = [...compiled.settings.map(([k, v]): [string, string] => [k, v])];
+    const extraSettings: [string, string][] = [...gatedUserSettings(execOptions?.settings), ...compiled.settings.map(([k, v]): [string, string] => [k, v])];
     const locked: string[] = [];
     if (indexes) {
       for (const settingName of ["use_query_condition_cache", "use_skip_indexes_on_data_read"]) {
@@ -973,7 +1085,7 @@ export function buildConnection(
     }
     const { value } = await scheduler.run(
       async (signal) => {
-        const res = await runMetadataQuery(transport, indexes ? `EXPLAIN indexes = 1 ${compiled.sql}` : `EXPLAIN ${compiled.sql}`, compiled.params, signal, extraSettings);
+        const res = await runMetadataQuery(transport, indexes ? `EXPLAIN indexes = 1 ${compiled.sql}` : `EXPLAIN ${compiled.sql}`, compiled.params, signal, extraSettings, reqExtras);
         const lines = Array.from({ length: res.rows }, (_, r) => String(res.columns[0]!.readValue(r)));
         const note = locked.length ? `-- Note: could not disable ${locked.join(", ")} (not changeable); index pruning output may reflect cache/skip-index state (§11.1).\n` : "";
         return `${note}${lines.join("\n")}`;
@@ -1037,6 +1149,7 @@ export function buildConnection(
     const scan = optScan(opts.scan, "values");
 
     const budget = mergeBudget(opts.budget);
+    const reqExtras = transportExtras(opts);
     const discoveryRows = budget.discoveryRows ?? DEFAULT_DISCOVERY_ROWS;
     const isBounded = scan === "bounded";
     const hasWindow = opts.window !== undefined;
@@ -1062,7 +1175,7 @@ export function buildConnection(
     const nowIso = nowClock();
     const compiled = compileForExec(queryFrame, codec, nowIso);
     const frameCache = cacheOf(frame);
-    const settings = buildSettings(compiled, budget, isBounded, frameCache);
+    const settings = buildSettings(compiled, budget, isBounded, frameCache, false, opts.settings);
     const cacheKey = makeCacheKey(compiled, settings, `values:${column}:${limit}:${counts}:${scan}${labels ? `:${labels.dictionary}.${labels.attribute}` : ""}${hasWindow ? ":w" : ""}`);
     const execQuery: CompiledQuery = { ...compiled, settings } as unknown as CompiledQuery;
 
@@ -1072,7 +1185,7 @@ export function buildConnection(
         if (!isBounded) await runPreflightGuard(queryFrame, compiled, budget, opts);
         await runChecks(transport, compiled.checks, signal);
         const queryId = makeQueryId();
-        const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal);
+        const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras);
         const wireInfo = responseMeta.get(response);
         const baseMeta = makeMetaShared(queryId, queryFrame, compiled, wireInfo);
         const table = decodeVerified(response, bytes, baseMeta, expectedColumnsOf(queryFrame));
@@ -1125,6 +1238,7 @@ export function buildConnection(
     }
 
     const budget = mergeBudget(opts.budget);
+    const reqExtras = transportExtras(opts);
     const discoveryRows = budget.discoveryRows ?? DEFAULT_DISCOVERY_ROWS;
     const isBounded = scan === "bounded";
     const hasWindow = opts.window !== undefined;
@@ -1134,7 +1248,7 @@ export function buildConnection(
     const nowIso = nowClock();
     const compiled = compileForExec(base, "row_binary", nowIso);
     const frameCache = cacheOf(frame);
-    const settings = buildSettings(compiled, budget, isBounded, frameCache);
+    const settings = buildSettings(compiled, budget, isBounded, frameCache, false, opts.settings);
     const cacheKey = makeCacheKey(compiled, settings, `describe:${targetCols.map((c) => c.name).join(",")}:${top}:${exact}:${scan}${hasWindow ? ":w" : ""}`);
 
     const loadFactor = Math.max(100, Math.min(top * 10, 10_000));
@@ -1161,7 +1275,7 @@ export function buildConnection(
         if (!isBounded) await runPreflightGuard(base, compiled, budget, opts);
         await runChecks(transport, compiled.checks, signal);
         const queryId = makeQueryId();
-        const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal);
+        const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras);
         const wireInfo = responseMeta.get(response);
         const raw = decodeRowBinaryRaw(bytes);
         verifyRowCount(response, raw.rows);
@@ -1230,15 +1344,16 @@ export function buildConnection(
           const arrow = getArrowCodec();
           if (!arrow) notYet("Frame.toArrow()", 'Import "@chdf/chdf/arrow" to enable ArrowStream encoding and decoding.');
           const execOptions = a0 as ExecOptions | undefined, budget = mergeBudget(execOptions?.budget), codec = activeCodec();
+          const reqExtras = transportExtras(execOptions);
           const compiled = compileForExec(frame, codec, nowClock()), queryId = makeQueryId();
-          const execQuery: CompiledQuery = { ...compiled, settings: buildSettings(compiled, budget, false) } as unknown as CompiledQuery;
+          const execQuery: CompiledQuery = { ...compiled, settings: buildSettings(compiled, budget, false, undefined, false, execOptions?.settings) } as unknown as CompiledQuery;
           return runPreflightGuard(frame, compiled, budget, execOptions).then(() =>
             scheduler.run(async (signal) => {
               await runChecks(transport, compiled.checks, signal);
-              const { response, bytes } = await execAndRead(queryId, execQuery, codec === "row_binary", frame, signal);
+              const { response, bytes } = await execAndRead(queryId, execQuery, codec === "row_binary", frame, signal, reqExtras);
               if (response.codec !== "row_binary" && response.codec !== "json_compact") {
                 const bad = arrow.checkFraming(bytes);
-                if (bad) fail("E-STREAM-TRUNCATED", bad);
+                if (bad) fail("E-STREAM-TRUNCATED", bad, { retryable: true });
                 return bytes;
               }
               const tbl = decodeRowBinary(bytes, makeMetaShared(queryId, frame, compiled));
@@ -1280,11 +1395,12 @@ export function buildConnection(
     if (!targetCols.length) return [];
 
     const budget = mergeBudget(opts?.budget);
+    const reqExtras = transportExtras(opts);
     const discoveryRows = budget.discoveryRows ?? DEFAULT_DISCOVERY_ROWS;
     const base = boundFrame(tblFrame, discoveryRows);
     const nowIso = nowClock();
     const compiled = compileForExec(base, "row_binary", nowIso);
-    const settings = buildSettings(compiled, budget, true);
+    const settings = buildSettings(compiled, budget, true, undefined, false, opts?.settings);
 
     const exprs: string[] = ["count() AS `_chdf_rows`"];
     targetCols.forEach((col, i) => {
@@ -1308,7 +1424,7 @@ export function buildConnection(
       async (signal) => {
         await runChecks(transport, compiled.checks, signal);
         const queryId = makeQueryId();
-        const { response, bytes } = await execAndRead(queryId, execQuery, true, tblFrame, signal);
+        const { response, bytes } = await execAndRead(queryId, execQuery, true, tblFrame, signal, reqExtras);
         const wireInfo = responseMeta.get(response);
         const raw = decodeRowBinaryRaw(bytes);
         verifyRowCount(response, raw.rows);
@@ -1495,7 +1611,7 @@ export function buildConnection(
         );
       }),
 
-      observe: takes("observe", "2 signal slot budget skipEstimate verify onProgress columns", async (rawTables: unknown, rawOptions?: ExecOptions & { readonly columns?: readonly string[] }): Promise<Connection> => {
+      observe: takes("observe", "2 signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings columns", async (rawTables: unknown, rawOptions?: ExecOptions & { readonly columns?: readonly string[] }): Promise<Connection> => {
         checkConnected();
         if (!Array.isArray(rawTables)) fail("E-TYPE", "observe() takes an array of { database, table } entries.");
         const targets: TableName[] = rawTables.map((entry, idx) => {
@@ -1568,12 +1684,24 @@ export function connectImpl(options: unknown): Promise<Connection> {
   }
   const validatedBudget = opts.budget !== undefined ? validateBudget(opts.budget) : undefined;
   const validatedCache = opts.cache !== undefined ? validateCacheOptions(opts.cache) : undefined;
+  if (opts.retry !== undefined) validateRetryOptions(opts.retry);
+  if (opts.headerTimeout !== undefined) parseOptionalTimeoutMs(opts.headerTimeout);
+  if (opts.timeout !== undefined) parseOptionalTimeoutMs(opts.timeout);
+  const validatedLogComment = validateLogComment(opts.logComment, "connect({ logComment })");
+  const validatedHeaders = opts.headers !== undefined ? validateHeaders(opts.headers, "connect({ headers })") : undefined;
+  const validatedSettings = opts.settings !== undefined ? validateUserSettings(opts.settings, "connect({ settings })") : undefined;
   const transport =
     opts.transport ??
     createDirectTransport({
       url: opts.url,
       ...(opts.auth ? { auth: opts.auth } : {}),
       ...(opts.idleTimeout ? { idleTimeout: opts.idleTimeout } : {}),
+      ...(opts.headerTimeout ? { headerTimeout: opts.headerTimeout } : {}),
+      ...(opts.timeout ? { timeout: opts.timeout } : {}),
+      ...(opts.retry !== undefined ? { retry: opts.retry } : {}),
+      ...(validatedHeaders ? { headers: validatedHeaders } : {}),
+      ...(validatedLogComment ? { logComment: validatedLogComment } : {}),
+      ...(validatedSettings ? { settings: validatedSettings } : {}),
     });
 
   return (async () => {
@@ -1602,6 +1730,11 @@ export function connectImpl(options: unknown): Promise<Connection> {
       ...(opts.url ? { endpoint: opts.url } : {}),
       ...(opts.auth ? { auth: opts.auth } : {}),
       ...(opts.observe ? { observe: opts.observe } : {}),
+      ...(opts.headerTimeout ? { headerTimeout: opts.headerTimeout } : {}),
+      ...(opts.timeout ? { timeout: opts.timeout } : {}),
+      ...(validatedLogComment ? { logComment: validatedLogComment } : {}),
+      ...(validatedHeaders ? { headers: validatedHeaders } : {}),
+      ...(validatedSettings ? { settings: validatedSettings } : {}),
     });
     if (opts.observe === "auto" && transport.kind !== "endpoint") {
       const already = new Set((snapshot.observations ?? []).map((o) => `${o.database}\0${o.table}`));

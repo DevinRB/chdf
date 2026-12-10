@@ -51,13 +51,17 @@ import {
   type AnyTable,
   type CatalogSnapshot,
   type CausalCertificate,
+  type ChdfError,
   type ChDtype,
   type ColType,
   type CompiledQuery,
+  type ConnectOptions,
   type CountCol,
   type DecimalValue,
   type ErrorCode,
+  type ExecOptions,
   type Expr,
+  type RetryOptions,
   type ExprNode,
   type FloatCol,
   type Frame,
@@ -1565,7 +1569,32 @@ const tappedLocal = localTapInit.tap((f) => {
 });
 assert<Equal<typeof tappedLocal, typeof localTapInit>>();
 
+// Wave B1 (decision 0134): Transport resilience options & structured ChdfError metadata
+assert<Equal<"E-NETWORK" | "E-ABORTED" extends ErrorCode ? true : false, true>>();
+declare const b1Err: ChdfError;
+assert<Equal<typeof b1Err.httpStatus, number | undefined>>();
+assert<Equal<typeof b1Err.retryable, boolean | undefined>>();
+const b1Retry: RetryOptions = { maxAttempts: 3, baseDelayMs: 150, maxDelayMs: 2_000 };
+const b1Connect: ConnectOptions = {
+  url: "https://ch.example",
+  retry: b1Retry,
+  headerTimeout: "10s",
+  timeout: "60s",
+  logComment: "tenant=acme",
+  headers: { "X-Tenant-Id": "acme" },
+  settings: { max_threads: 4, use_query_cache: true },
+};
+const b1Exec: ExecOptions = {
+  headerTimeout: "5s",
+  timeout: "30s",
+  logComment: "trace=123",
+  headers: { "X-Request-Id": "123" },
+  settings: { max_threads: 2 },
+};
+
 export {
+  b1Connect,
+  b1Exec,
   forged,
   staleManifest,
   manifest,

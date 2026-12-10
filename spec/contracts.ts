@@ -2549,6 +2549,16 @@ export interface ExecOptions {
   /** Also runs the unrewritten query and compares the results. For tests and `doctor` (§10). */
   readonly verify?: "differential";
   readonly onProgress?: (progress: QueryProgress) => void;
+  /** Per-query maximum time to wait for HTTP response headers on each attempt (§9.4, decision 0134). */
+  readonly headerTimeout?: FixedDurationInput;
+  /** Per-query maximum total wall-clock time across retries and body transfer (§9.4, decision 0134). */
+  readonly timeout?: FixedDurationInput;
+  /** Per-query attribution text appended to ClickHouse `log_comment` alongside `chdf:<planHash>` when changeable (§9.2, decision 0134). */
+  readonly logComment?: string;
+  /** Per-query HTTP headers merged over connection headers (§9.2, decision 0134). Cannot override auth or content-type headers. */
+  readonly headers?: Readonly<Record<string, string>>;
+  /** Per-query ClickHouse settings merged over connection settings and gated by probed `changeable` permissions (§9.2, L9, decision 0134). */
+  readonly settings?: Readonly<Record<string, string | number | boolean>>;
 }
 
 export interface Estimate {
@@ -3071,6 +3081,10 @@ export type ErrorCode =
   | "E-CATALOG-SIZE"
   | "E-SERVER"
   | "E-STREAM-TRUNCATED"
+  /** Network failure or pre-header/total request timeout (§9.4, decision 0134). */
+  | "E-NETWORK"
+  /** Query cancelled via AbortSignal or superseded by a newer slot request (§9.6, §9.7, decision 0134). */
+  | "E-ABORTED"
   | "E-CODEC-LOSSY"
   | "E-DETACHED"
   | "E-IR"
@@ -3087,6 +3101,10 @@ export interface ChdfError extends Error {
   readonly suggestion?: string;
   /** For `E-SERVER`. */
   readonly server?: { readonly code: number; readonly message: string; readonly queryId: string };
+  /** HTTP status code when an HTTP error response was received (§9.4, decision 0134). */
+  readonly httpStatus?: number;
+  /** Whether the failure is transient and safe to retry for idempotent read-only queries (§9.4, decision 0134). */
+  readonly retryable?: boolean;
   /** For `E-BUDGET`. */
   readonly estimate?: Estimate;
 }
@@ -3333,6 +3351,14 @@ export interface TransportRequest {
   /** Buffer the response so a failure arrives as a real HTTP error (§9.4). */
   readonly small: boolean;
   readonly signal?: AbortSignal;
+  /** Per-request override for pre-header timeout (§9.4, decision 0134). */
+  readonly headerTimeout?: FixedDurationInput;
+  /** Per-request override for total wall-clock timeout (§9.4, decision 0134). */
+  readonly timeout?: FixedDurationInput;
+  /** Per-request attribution text appended to ClickHouse `log_comment` when changeable (§9.2, decision 0134). */
+  readonly logComment?: string;
+  /** Per-request HTTP headers merged over transport headers (§9.2, decision 0134). */
+  readonly headers?: Readonly<Record<string, string>>;
 }
 
 export interface TransportResponse {
@@ -3353,6 +3379,16 @@ export interface Transport {
   readonly kind: "direct" | "endpoint" | "gateway" | "mock";
   probe(signal?: AbortSignal): Promise<{ readonly capabilities: Capabilities; readonly catalog?: CatalogSnapshot }>;
   execute(request: TransportRequest): Promise<TransportResponse>;
+}
+
+/** Bounded retry policy with exponential backoff and full jitter for idempotent read-only HTTP requests (§9.2, decision 0134). */
+export interface RetryOptions {
+  /** Maximum total attempts including the initial try (integer >= 1). Default 3. */
+  readonly maxAttempts?: number;
+  /** Initial backoff delay in milliseconds before the first retry (integer >= 0). Default 150. */
+  readonly baseDelayMs?: number;
+  /** Upper bound on backoff delay in milliseconds, including `Retry-After` clamping. Default 2000. */
+  readonly maxDelayMs?: number;
 }
 
 /** Everything a cached result is keyed by (§11.2). Two identities never share an entry. */
@@ -3398,6 +3434,18 @@ export interface ConnectOptions {
    * have arrived and starts again at every chunk. Default `"30s"`.
    */
   readonly idleTimeout?: FixedDurationInput;
+  /** Bounded retry policy for idempotent read-only HTTP requests (§9.2, decision 0134). Pass `false` to disable. */
+  readonly retry?: boolean | RetryOptions;
+  /** Maximum time to wait for HTTP response headers on each attempt (§9.4, decision 0134). */
+  readonly headerTimeout?: FixedDurationInput;
+  /** Maximum total wall-clock time for a request across retries and body transfer (§9.4, decision 0134). */
+  readonly timeout?: FixedDurationInput;
+  /** Extra attribution text appended to ClickHouse `log_comment` alongside `chdf:<planHash>` when changeable (§9.2, decision 0134). */
+  readonly logComment?: string;
+  /** Additional HTTP headers merged onto every direct transport request (§9.2, decision 0134). Cannot override auth or content-type headers. */
+  readonly headers?: Readonly<Record<string, string>>;
+  /** Default ClickHouse settings applied when probed as `changeable` on the server (§9.1, §9.2, L9, decision 0134). */
+  readonly settings?: Readonly<Record<string, string | number | boolean>>;
 }
 
 /** One table in `chdf.info()`. */

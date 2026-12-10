@@ -2,10 +2,11 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { QueryProgress } from "../spec/contracts.ts";
 import { encodeArrowStream } from "../src/arrow.ts";
-import { connect, t, tableRef } from "../src/index.ts";
+import { ChdfError, connect, t, tableRef } from "../src/index.ts";
 import { decodeRowBinary } from "../src/rowbinary.ts";
-import { createDirectTransport } from "../src/transport.ts";
+import { createDirectTransport, parseRetryAfterMs } from "../src/transport.ts";
 
 const enc = new TextEncoder();
 
@@ -280,4 +281,515 @@ test("§9.1, §9.2 (E4): canonical ClickHouse 26.8/26.11 http_wait_end_of_query 
   for await (const b of resp.batches) chunks.push(b);
   assert.ok(chunks.length > 0, "unprobed execute() must return payload without false truncation");
 });
+
+// ---- Wave B1 (decision 0134): Retries, timeouts, ChdfError wrapping, stream cancel, KILL QUERY, custom metadata ----
+
+function makeArrowBytes(values: readonly number[]): Uint8Array {
+  const buf = new Uint8Array(values.length * 4);
+  const view = new DataView(buf.buffer);
+  for (let i = 0; i < values.length; i++) view.setUint32(i * 4, values[i]!, true);
+  const rb = new Uint8Array([1, ...encodeRbString("n"), ...encodeRbString("UInt32"), ...buf]);
+  return encodeArrowStream(
+    decodeRowBinary(rb, {
+      queryId: "mock",
+      planHash: "",
+      complete: true,
+      order: "arbitrary",
+      approximate: [],
+      cache: "none",
+      advice: [],
+      ledger: { laws: [], entries: [] },
+    }),
+  );
+}
+
+test("L9 [fixture]: bounded retry recovers from transient network errors and HTTP 429/502/503/504, respects Retry-After & AbortSignal, and never retries 4xx/500/mid-stream (§9.2, decision 0134)", async () => {
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const compiled = tbl.select("n").sql();
+
+  // 1. parseRetryAfterMs supports delta-seconds, HTTP-date, and clamps to maxDelayMs.
+  assert.equal(parseRetryAfterMs("0.2", 500), 200);
+  assert.equal(parseRetryAfterMs("120", 2_000), 2_000);
+  const futureDate = new Date(Date.now() + 5_000).toUTCString();
+  assert.equal(parseRetryAfterMs(futureDate, 500), 500);
+  assert.equal(parseRetryAfterMs("not-a-date", 500), undefined);
+
+  // 2. Transient network reset -> 503 -> 200 succeeds on attempt 3 with suffixed query_ids.
+  const seenQueryIds: string[] = [];
+  let calls = 0;
+  const flakyFetch: typeof globalThis.fetch = async (input) => {
+    const parsed = new URL(String(input));
+    seenQueryIds.push(parsed.searchParams.get("query_id") ?? "");
+    calls++;
+    if (calls === 1) throw new TypeError("fetch failed: ECONNRESET");
+    if (calls === 2) return new Response("overloaded", { status: 503, headers: { "retry-after": "0" } });
+    return new Response(Buffer.from(encodeSingleUInt32Payload("n", 99)), {
+      status: 200,
+      headers: { "x-clickhouse-summary": '{"result_rows":"1"}' },
+    });
+  };
+  const tr = createDirectTransport({
+    url: "http://127.0.0.1:8123",
+    fetch: flakyFetch,
+    retry: { maxAttempts: 3, baseDelayMs: 5, maxDelayMs: 20 },
+  });
+  const res = await tr.execute({ queryId: "q-retry", query: compiled, small: true });
+  const chunks: Uint8Array[] = [];
+  for await (const c of res.batches) chunks.push(c);
+  assert.equal(calls, 3);
+  assert.deepEqual(seenQueryIds, ["q-retry", "q-retry-r1", "q-retry-r2"]);
+  assert.ok(chunks.length > 0);
+
+  // 3. HTTP 429 respects numeric Retry-After (clamped to maxDelayMs) and succeeds on retry.
+  let rateCalls = 0;
+  const start429 = Date.now();
+  const tr429 = createDirectTransport({
+    url: "http://127.0.0.1:8123",
+    retry: { maxAttempts: 2, baseDelayMs: 0, maxDelayMs: 40 },
+    fetch: async () => {
+      rateCalls++;
+      if (rateCalls === 1) return new Response("rate limited", { status: 429, headers: { "retry-after": "10" } });
+      return new Response(Buffer.from(encodeSingleUInt32Payload("n", 7)), { status: 200 });
+    },
+  });
+  await tr429.execute({ queryId: "q-429", query: compiled, small: true });
+  assert.equal(rateCalls, 2);
+  assert.ok(Date.now() - start429 >= 25, "Retry-After should delay retry up to clamped maxDelayMs");
+
+  // 4. Exhausted HTTP 502/504 throws structured E-SERVER with httpStatus and retryable: true.
+  let calls502 = 0;
+  const tr502 = createDirectTransport({
+    url: "http://127.0.0.1:8123",
+    retry: { maxAttempts: 2, baseDelayMs: 1, maxDelayMs: 5 },
+    fetch: async () => {
+      calls502++;
+      return new Response("Bad Gateway", { status: 502 });
+    },
+  });
+  await assert.rejects(
+    () => tr502.execute({ queryId: "q-502", query: compiled, small: true }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER" && e.httpStatus === 502 && e.retryable === true,
+  );
+  assert.equal(calls502, 2);
+
+  // 5. Non-retryable HTTP statuses (400, 401, 403, 404, 500) NEVER retry and carry retryable: false + httpStatus.
+  for (const status of [400, 401, 403, 404, 500] as const) {
+    let attempts = 0;
+    const trFail = createDirectTransport({
+      url: "http://127.0.0.1:8123",
+      retry: { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 5 },
+      fetch: async () => {
+        attempts++;
+        const body = status === 403 ? "Code: 497. DB::Exception: Access denied" : status === 500 ? "Code: 241. DB::Exception: Memory limit exceeded" : `HTTP ${status}`;
+        return new Response(body, { status });
+      },
+    });
+    await assert.rejects(
+      () => trFail.execute({ queryId: `q-${status}`, query: compiled, small: true }),
+      (e: unknown) => {
+        if (!(e instanceof ChdfError)) return false;
+        assert.equal(e.code, "E-SERVER");
+        assert.equal(e.httpStatus, status);
+        assert.equal(e.retryable, false);
+        if (status === 401 || status === 403) assert.match(e.suggestion, /credentials|permissions/i);
+        if (status === 500) assert.match(e.suggestion, /memory/i);
+        return true;
+      },
+    );
+    assert.equal(attempts, 1, `HTTP ${status} must not be retried`);
+  }
+
+  // 6. retry: false disables retries completely on network errors and wraps in E-NETWORK (retryable: true).
+  let noRetryCalls = 0;
+  const trNoRetry = createDirectTransport({
+    url: "http://127.0.0.1:8123",
+    retry: false,
+    fetch: async () => {
+      noRetryCalls++;
+      throw new TypeError("DNS lookup failed");
+    },
+  });
+  await assert.rejects(
+    () => trNoRetry.execute({ queryId: "q-net", query: compiled, small: true }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-NETWORK" && e.retryable === true && e.cause instanceof TypeError,
+  );
+  assert.equal(noRetryCalls, 1);
+
+  // 7. AbortSignal firing during backoff sleep aborts immediately with E-ABORTED (retryable: false) without a second attempt.
+  let sleepCalls = 0;
+  const ac = new AbortController();
+  const trSleep = createDirectTransport({
+    url: "http://127.0.0.1:8123",
+    retry: { maxAttempts: 3, baseDelayMs: 5_000, maxDelayMs: 5_000 },
+    fetch: async () => {
+      sleepCalls++;
+      setTimeout(() => ac.abort(), 15);
+      return new Response("busy", { status: 503, headers: { "retry-after": "5" } });
+    },
+  });
+  const t0 = Date.now();
+  await assert.rejects(
+    () => trSleep.execute({ queryId: "q-abort-sleep", query: compiled, small: true, signal: ac.signal }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-ABORTED" && e.retryable === false,
+  );
+  assert.equal(sleepCalls, 1);
+  assert.ok(Date.now() - t0 < 500, "AbortSignal during backoff sleep must wake immediately");
+
+  // 8. Invalid retry options fail synchronously with E-TYPE.
+  assert.throws(
+    () => createDirectTransport({ url: "http://127.0.0.1:8123", retry: { maxAttempts: 0 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+});
+
+test("§9.4 [fixture]: headerTimeout caps pre-header stalls and timeout caps total wall-clock duration with E-NETWORK (decision 0134)", async () => {
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const compiled = tbl.select("n").sql();
+
+  // 1. Pre-header stall triggers headerTimeout (retried once -> succeeds on attempt 2).
+  let hdrAttempts = 0;
+  const slowFirstHeaderFetch: typeof globalThis.fetch = async (_input, init) => {
+    hdrAttempts++;
+    if (hdrAttempts === 1) {
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+      });
+    }
+    return new Response(Buffer.from(encodeSingleUInt32Payload("n", 11)), { status: 200 });
+  };
+  const trHdrRetry = createDirectTransport({
+    url: "http://127.0.0.1:8123",
+    headerTimeout: "30ms",
+    retry: { maxAttempts: 2, baseDelayMs: 1, maxDelayMs: 5 },
+    fetch: slowFirstHeaderFetch,
+  });
+  await trHdrRetry.execute({ queryId: "q-hdr-ok", query: compiled, small: true });
+  assert.equal(hdrAttempts, 2);
+
+  // 2. Persistent pre-header stall exhausts retries and fails with E-NETWORK (retryable: true).
+  const hangingFetch: typeof globalThis.fetch = async (_input, init) =>
+    await new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+    });
+  const trHdrFail = createDirectTransport({
+    url: "http://127.0.0.1:8123",
+    retry: false,
+    fetch: hangingFetch,
+  });
+  await assert.rejects(
+    () => trHdrFail.execute({ queryId: "q-hdr-fail", query: compiled, small: true, headerTimeout: "25ms" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-NETWORK" && e.retryable === true && /response headers/i.test(e.message),
+  );
+
+  // 3. Total request timeout stops retries and fails with E-NETWORK even if maxAttempts > 1.
+  let totalCalls = 0;
+  const trTotal = createDirectTransport({
+    url: "http://127.0.0.1:8123",
+    timeout: "40ms",
+    retry: { maxAttempts: 5, baseDelayMs: 200, maxDelayMs: 200 },
+    fetch: async (_input, init) => {
+      totalCalls++;
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+      });
+    },
+  });
+  await assert.rejects(
+    () => trTotal.execute({ queryId: "q-total", query: compiled, small: true }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-NETWORK" && e.retryable === true && /total timeout/i.test(e.message),
+  );
+  assert.equal(totalCalls, 1, "total timeout must not trigger further retries");
+});
+
+test("§9.4, §9.6 [fixture]: streamBatches() cancels reader and aborts controller on early break, and executeStream() verifies row count & delivers progress (decision 0134)", async () => {
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const arrow1 = makeArrowBytes([1, 2, 3]);
+  const arrowFull = makeArrowBytes([1, 2, 3, 4, 5]);
+  const probeSettings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["framing_output_format", "none", 0],
+    ["enable_http_compression", "0", 0],
+    ["wait_end_of_query", "0", 0],
+    ["cancel_http_readonly_queries_on_client_close", "1", 1],
+    ["output_format_arrow_compression_method", "none", 0],
+  ];
+
+  // 1. Early break on frame.stream() cancels the underlying ReadableStream reader and aborts the fetch signal!
+  let readerCancelled = false;
+  let fetchAborted = false;
+  const streamingFetch: typeof globalThis.fetch = async (input, init) => {
+    const sql = typeof init?.body === "string" ? init.body : "";
+    if (sql.includes("system.settings")) {
+      return new Response(Buffer.from(encodeProbePayload(probeSettings)), { status: 200 });
+    }
+    if (sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+      return createMockClickHouseFetch(probeSettings).mockFetch(input, init);
+    }
+    init?.signal?.addEventListener("abort", () => { fetchAborted = true; }, { once: true });
+    // Yield a valid batch chunk, then hang waiting to yield more until cancelled.
+    let pulled = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        if (pulled === 0) {
+          pulled++;
+          // Strip trailing 8-byte EOS so decoder yields the batch while stream stays open.
+          ctrl.enqueue(arrow1.subarray(0, arrow1.length - 8));
+        }
+      },
+      cancel() {
+        readerCancelled = true;
+      },
+    });
+    return new Response(body, {
+      status: 200,
+      headers: { "x-clickhouse-summary": '{"result_rows":"100"}' },
+    });
+  };
+
+  const conn = await connect({
+    url: "http://127.0.0.1:8123",
+    transport: createDirectTransport({ url: "http://127.0.0.1:8123", fetch: streamingFetch }),
+  });
+  let receivedBatches = 0;
+  for await (const batch of conn.attach(tbl.select("n")).stream()) {
+    receivedBatches++;
+    assert.equal(batch.numRows, 3);
+    break; // Early break!
+  }
+  assert.equal(receivedBatches, 1);
+  assert.equal(readerCancelled, true, "early break must call reader.cancel() so HTTP stream does not leak");
+  assert.equal(fetchAborted, true, "early break must abort request AbortController");
+  await conn.disconnect();
+
+  // 2. executeStream() calls verifyRowCount when stream finishes naturally -> E-STREAM-TRUNCATED on summary mismatch!
+  const mismatchFetch: typeof globalThis.fetch = async (input, init) => {
+    const sql = typeof init?.body === "string" ? init.body : "";
+    if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+      return createMockClickHouseFetch(probeSettings).mockFetch(input, init);
+    }
+    return new Response(Buffer.from(arrowFull), {
+      status: 200,
+      headers: { "x-clickhouse-summary": '{"result_rows":"99"}' },
+    });
+  };
+  const mismatchConn = await connect({
+    url: "http://127.0.0.1:8123",
+    transport: createDirectTransport({ url: "http://127.0.0.1:8123", fetch: mismatchFetch }),
+  });
+  await assert.rejects(
+    async () => {
+      for await (const _ of mismatchConn.attach(tbl.select("n")).stream()) {
+        // drain to completion
+      }
+    },
+    (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED" && /Row count mismatch/i.test(e.message),
+  );
+  await mismatchConn.disconnect();
+
+  // 3. executeStream({ onProgress }) forwards server progress packets (framed) AND X-ClickHouse-Progress (unframed).
+  const b64Arrow = Buffer.from(arrowFull).toString("base64");
+  const framedBody =
+    `{"packet":"data","data":"${b64Arrow}"}\n` +
+    `{"packet":"progress","progress":{"read_rows":"5","result_rows":"5","elapsed_ns":"2000000"}}\n`;
+  const framedFetch: typeof globalThis.fetch = async (input, init) => {
+    const sql = typeof init?.body === "string" ? init.body : "";
+    if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+      return createMockClickHouseFetch(probeSettings).mockFetch(input, init);
+    }
+    return new Response(framedBody, { status: 200 });
+  };
+  const framedConn = await connect({
+    url: "http://127.0.0.1:8123",
+    transport: createDirectTransport({ url: "http://127.0.0.1:8123", fetch: framedFetch }),
+  });
+  const framedProg: QueryProgress[] = [];
+  let framedRows = 0;
+  for await (const b of framedConn.attach(tbl.select("n")).stream({ onProgress: (p) => framedProg.push(p) })) {
+    framedRows += b.numRows;
+  }
+  assert.equal(framedRows, 5);
+  assert.ok(framedProg.some((p) => p.source === "server" && p.rowsReceived === 5 && p.rowsRead === 5n));
+  await framedConn.disconnect();
+
+  // Unframed X-ClickHouse-Progress header forwarding when framedResponses is false.
+  const noFrameSettings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["framing_output_format", "none", 1],
+    ["output_format_arrow_compression_method", "none", 1],
+  ];
+  const hdrProgFetch: typeof globalThis.fetch = async (input, init) => {
+    const sql = typeof init?.body === "string" ? init.body : "";
+    if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+      return createMockClickHouseFetch(noFrameSettings).mockFetch(input, init);
+    }
+    return new Response(Buffer.from(arrowFull), {
+      status: 200,
+      headers: {
+        "x-clickhouse-progress": '{"read_rows":"50","result_rows":"5","elapsed_ns":"3000000"}',
+        "x-clickhouse-summary": '{"result_rows":"5"}',
+      },
+    });
+  };
+  const hdrProgConn = await connect({
+    url: "http://127.0.0.1:8123",
+    transport: createDirectTransport({ url: "http://127.0.0.1:8123", fetch: hdrProgFetch }),
+  });
+  const hdrProg: QueryProgress[] = [];
+  for await (const _ of hdrProgConn.attach(tbl.select("n")).stream({ onProgress: (p) => hdrProg.push(p) })) {
+    // drain
+  }
+  assert.ok(hdrProg.some((p) => p.source === "server" && p.rowsRead === 50n));
+  await hdrProgConn.disconnect();
+});
+
+test("L8 [fixture]: parameterized KILL QUERY fallback fires on abort when cancel === 'kill-query' and NOT when cancel === 'on-disconnect' (§9.6, decision 0134)", async () => {
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const compiled = tbl.select("n").sql();
+
+  const runCancelCase = async (cancelSetting: readonly [string, string, 0 | 1]) => {
+    const killRequests: { sql: string; params: URLSearchParams }[] = [];
+    const execParams: URLSearchParams[] = [];
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const parsed = new URL(String(input));
+      const sql = typeof init?.body === "string" ? init.body : "";
+      if (sql.includes("system.settings")) {
+        return new Response(Buffer.from(encodeProbePayload([cancelSetting])), { status: 200 });
+      }
+      if (sql.startsWith("KILL QUERY")) {
+        killRequests.push({ sql, params: parsed.searchParams });
+        return new Response("", { status: 200 });
+      }
+      execParams.push(parsed.searchParams);
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+      });
+    };
+    const tr = createDirectTransport({ url: "http://127.0.0.1:8123", fetch: mockFetch, retry: false });
+    const probed = await tr.probe();
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 15);
+    await assert.rejects(
+      () => tr.execute({ queryId: "qid-abort-1", query: compiled, small: true, signal: ac.signal }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-ABORTED",
+    );
+    // Allow best-effort microtask/fetch to dispatch.
+    await new Promise((r) => setTimeout(r, 20));
+    return { cancel: probed.capabilities.cancel, killRequests, execParams };
+  };
+
+  // 1. cancel_http_readonly_queries_on_client_close=0 (readonly=1) -> cancel: "kill-query" -> sends parameterized KILL QUERY!
+  const killed = await runCancelCase(["cancel_http_readonly_queries_on_client_close", "0", 1]);
+  assert.equal(killed.cancel, "kill-query");
+  assert.equal(killed.killRequests.length, 1);
+  assert.equal(killed.killRequests[0]!.sql, "KILL QUERY WHERE query_id = {qid:String} ASYNC");
+  assert.equal(killed.killRequests[0]!.params.get("param_qid"), "qid-abort-1");
+
+  // 2. cancel_http_readonly_queries_on_client_close=1 (readonly=1) -> cancel: "on-disconnect" -> NO KILL QUERY!
+  const disconnect = await runCancelCase(["cancel_http_readonly_queries_on_client_close", "1", 1]);
+  assert.equal(disconnect.cancel, "on-disconnect");
+  assert.equal(disconnect.killRequests.length, 0);
+
+  // 3. cancel_http_readonly_queries_on_client_close=0 (changeable: readonly=0) -> cancel: "on-disconnect", emits setting=1, NO KILL QUERY!
+  const changeable = await runCancelCase(["cancel_http_readonly_queries_on_client_close", "0", 0]);
+  assert.equal(changeable.cancel, "on-disconnect");
+  assert.equal(changeable.execParams[0]!.get("cancel_http_readonly_queries_on_client_close"), "1");
+  assert.equal(changeable.killRequests.length, 0);
+});
+
+test("L8, L9 [fixture]: custom logComment, HTTP headers (with CRLF/auth guards), and probed changeable ClickHouse settings (§9.2, decision 0134)", async () => {
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const rwSettings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["log_comment", "", 0],
+    ["max_threads", "8", 0],
+    ["max_memory_usage", "1000000000", 0],
+    ["custom_tuning_knob", "0", 0],
+    ["locked_setting", "1", 1],
+    ["wait_end_of_query", "0", 0],
+    ["enable_http_compression", "0", 0],
+  ];
+
+  const seenHeaders: Record<string, string>[] = [];
+  const seenParams: URLSearchParams[] = [];
+  const seenSql: string[] = [];
+  const baseMock = createMockClickHouseFetch(rwSettings);
+  const captureFetch: typeof globalThis.fetch = async (input, init) => {
+    const parsed = new URL(String(input));
+    seenParams.push(parsed.searchParams);
+    seenSql.push(typeof init?.body === "string" ? init.body : "");
+    seenHeaders.push({ ...(init?.headers as Record<string, string>) });
+    return baseMock.mockFetch(input, init);
+  };
+
+  // 1. Connect with custom logComment, headers, and settings (including a custom setting name & a locked setting).
+  const conn = await connect({
+    url: "http://127.0.0.1:8123",
+    auth: { headers: { user: "alice", key: "secret" } },
+    logComment: "tenant=acme",
+    headers: { "X-Tenant-Id": "acme", traceparent: "00-abc-def-01" },
+    settings: { max_threads: 4, custom_tuning_knob: true, locked_setting: 99 },
+    transport: createDirectTransport({
+      url: "http://127.0.0.1:8123",
+      auth: { headers: { user: "alice", key: "secret" } },
+      logComment: "tenant=acme",
+      headers: { "X-Tenant-Id": "acme", traceparent: "00-abc-def-01" },
+      settings: { max_threads: 4, custom_tuning_knob: true, locked_setting: 99 },
+      fetch: captureFetch,
+    }),
+  });
+
+  // Probe SQL included custom_tuning_knob and probe received custom headers!
+  assert.match(seenSql[0]!, /'custom_tuning_knob'/);
+  assert.equal(seenHeaders[0]!["x-tenant-id"], "acme");
+  assert.equal(seenHeaders[0]!["x-clickhouse-user"], "alice");
+
+  const query = conn.attach(tbl.select("n")).cached("60s");
+  await query.collect();
+  const q1Idx = seenParams.length - 1;
+  assert.match(seenParams[q1Idx]!.get("log_comment") ?? "", /^chdf:[0-9a-f]+ tenant=acme$/);
+  assert.equal(seenParams[q1Idx]!.get("max_threads"), "4");
+  assert.equal(seenParams[q1Idx]!.get("custom_tuning_knob"), "1");
+  assert.equal(seenParams[q1Idx]!.has("locked_setting"), false, "unchangeable settings must be skipped cleanly (L9)");
+  assert.equal(seenHeaders[q1Idx]!["traceparent"], "00-abc-def-01");
+
+  // Per-query overrides merge headers, override logComment & settings, and partition cache keys!
+  const res2 = await query.collect({
+    logComment: "trace=req-42",
+    headers: { "X-Request-Id": "req-42" },
+    settings: { max_threads: 2 },
+  });
+  assert.equal(res2.meta.cache, "none", "different gated settings must partition CacheKey.settings");
+  const q2Idx = seenParams.length - 1;
+  assert.match(seenParams[q2Idx]!.get("log_comment") ?? "", /^chdf:[0-9a-f]+ trace=req-42$/);
+  assert.equal(seenParams[q2Idx]!.get("max_threads"), "2");
+  assert.equal(seenParams[q2Idx]!.get("custom_tuning_knob"), "1");
+  assert.equal(seenHeaders[q2Idx]!["x-tenant-id"], "acme");
+  assert.equal(seenHeaders[q2Idx]!["x-request-id"], "req-42");
+
+  // 2. Reject CRLF injection, auth/content-type header overrides, and reserved/invalid settings synchronously (E-TYPE).
+  assert.throws(
+    () => connect({ url: "http://127.0.0.1:8123", headers: { "X-Evil": "ok\r\nAuthorization: Basic pwn" } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => connect({ url: "http://127.0.0.1:8123", headers: { Authorization: "Bearer spoof" } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => connect({ url: "http://127.0.0.1:8123", headers: { "Content-Type": "application/json" } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => connect({ url: "http://127.0.0.1:8123", logComment: "bad\nline" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => connect({ url: "http://127.0.0.1:8123", settings: { readonly: 0 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => connect({ url: "http://127.0.0.1:8123", settings: { "bad-name": 1 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+
+  await conn.disconnect();
+});
+
 
