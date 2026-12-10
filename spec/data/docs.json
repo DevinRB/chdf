@@ -1012,6 +1012,13 @@
     "otel.traceSummary": { "summary": "Roll up spans by TraceId into span/error/service counts and duration ms.", "signature": "({ time?, traceId?, service?, duration?, status?, ... }?)" },
     "otel.serviceDependencies": { "summary": "Build caller-to-callee service call graph via parent span self-join.", "signature": "(spans, { includeSelfCalls?, ... }?)" },
     "otel.logSummary": { "summary": "Time-bucketed OpenTelemetry log severity counts (warn/error/fatal) per service.", "signature": "({ every?, tz?, bucketAs?, by?, ... }?)" },
-    "otel.correlateLogs": { "summary": "Join OpenTelemetry spans with correlated log counts by TraceId or SpanId.", "signature": "(spans, logs, { bySpan?, traceId?, spanId?, ... }?)" }
+    "otel.correlateLogs": { "summary": "Join OpenTelemetry spans with correlated log counts by TraceId or SpanId.", "signature": "(spans, logs, { bySpan?, traceId?, spanId?, ... }?)" },
+    "analytics.eventRoles": { "summary": "Semantic role overlay for event tables (eventTime, entityKeys, dimensions, measures).", "signature": "({ time?, entity?, event?, channel?, variant?, dimensions?, measure?, measures?, ... }?)" },
+    "analytics.funnel": { "summary": "Multi-step conversion funnel via ClickHouse windowFunnel with rates and drop-off.", "signature": "({ steps, window, entity?, time?, event?, by?, mode? })" },
+    "analytics.retention": { "summary": "N-period cohort retention matrix with unique entity counts and guarded rates.", "signature": "({ periods, every?, tz?, entity?, time?, event?, startEvent?, returnEvent?, by? })" },
+    "analytics.sessionize": { "summary": "Causal inactivity-gap sessionization via shift() and cum() with optional summaries.", "signature": "({ gap?, entity?, time?, sessionIdCol?, sessionNumCol?, summarize?, by? }?)" },
+    "analytics.dauMau": { "summary": "Daily, trailing 7-day (WAU), and 30-day (MAU) active users and stickiness ratios.", "signature": "({ entity?, time?, by?, approx?, tz? }?)" },
+    "analytics.attribution": { "summary": "Causal marketing attribution (last_touch asofJoin, first_touch, or time_decay).", "signature": "(touches, conversions, { model?, window?, halfLife?, entity?, channel?, value?, by? }?)" },
+    "analytics.abTest": { "summary": "Two-sample proportion or Welch continuous A/B test with lift, z-score, p-value, and CI.", "signature": "({ variant?, control?, converted?, metric?, by?, alpha? }?)" }
   }
 }

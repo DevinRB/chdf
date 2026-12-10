@@ -352,6 +352,7 @@ test("decision 0119 (#416) [fixture]: ts-plugin highlights bare math built-ins a
   const code = `
 import { exact, expr, t, tableRef, ts as tsPack } from "./src/index.ts";
 import { qf } from "./src/packs/qf.ts";
+import { analytics } from "./src/packs/analytics.ts";
 
 const trades = tableRef("market", "trades", {
   symbol: t.String,
@@ -365,6 +366,7 @@ const q = trades.assign({
 });
 const lowered = trades.assign((r) => ({ lo: r.symbol.str.lower() }));
 const ytmHelper = qf.bondYtm;
+const funnelHelper = analytics.funnel;
 const statsHelper = tsPack.rollingStats;
 const exactStdHelper = exact.std;
 const rolled = trades.over({ orderBy: "price" }).assign({ x: expr\`pr\` });
@@ -392,11 +394,16 @@ const rolled = trades.over({ orderBy: "price" }).assign({ x: expr\`pr\` });
   assert.equal(tokenAt("fn.cityHash64", 0, 2), SEM_TOKEN_NAMESPACE, "expected SEM_TOKEN_NAMESPACE for fn");
   assert.equal(tokenAt("fn.cityHash64", 3, "cityHash64".length), SEM_TOKEN_FUNCTION, "expected SEM_TOKEN_FUNCTION for cityHash64");
 
-  // 2. Dotted hover `lookupDoc`: hovering `bondYtm` in `qf.bondYtm`, `std` in `exact.std`, and `str.lower` resolves guide docs
+  // 2. Dotted hover `lookupDoc`: hovering `bondYtm` in `qf.bondYtm`, `funnel` in `analytics.funnel`, `std` in `exact.std`, and `str.lower` resolves guide docs
   const bondPos = code.indexOf("qf.bondYtm") + "qf.".length + 2;
   const bondInfo = service.getQuickInfoAtPosition(fileName, bondPos);
   assert.ok(bondInfo);
   assert.match((bondInfo.documentation ?? []).map((p) => p.text).join(""), /yield|bond|YTM/i);
+
+  const funnelPos = code.indexOf("analytics.funnel") + "analytics.".length + 2;
+  const funnelInfo = service.getQuickInfoAtPosition(fileName, funnelPos);
+  assert.ok(funnelInfo);
+  assert.match((funnelInfo.documentation ?? []).map((p) => p.text).join(""), /windowFunnel|funnel/i);
 
   const exactPos = code.indexOf("exact.std") + "exact.".length + 1;
   const exactInfo = service.getQuickInfoAtPosition(fileName, exactPos);

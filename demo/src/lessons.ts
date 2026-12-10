@@ -1945,6 +1945,68 @@ spans
 otel.serviceDependencies(spans)`,
   },
   {
+    id: "analytics-funnel-conversion",
+    title: "Product Funnel & Conversion Drop-off",
+    table: "inline.events",
+    badge: "analytics pack",
+    description: "ClickHouse windowFunnel conversion funnel with per-step conversion rates, drop-off, and role-guarded ratios.",
+    code: `// Multi-step conversion funnel (view -> cart -> checkout) using ClickHouse windowFunnel
+const events = conn.inline(
+  [
+    { user_id: "u1", timestamp: "2026-10-05T10:00:00Z", event: "view",     channel: "organic" },
+    { user_id: "u1", timestamp: "2026-10-05T10:05:00Z", event: "cart",     channel: "organic" },
+    { user_id: "u1", timestamp: "2026-10-05T10:12:00Z", event: "checkout", channel: "organic" },
+    { user_id: "u2", timestamp: "2026-10-05T10:00:00Z", event: "view",     channel: "organic" },
+    { user_id: "u2", timestamp: "2026-10-05T10:08:00Z", event: "cart",     channel: "organic" },
+    { user_id: "u3", timestamp: "2026-10-05T10:00:00Z", event: "view",     channel: "paid" },
+    { user_id: "u3", timestamp: "2026-10-05T10:04:00Z", event: "cart",     channel: "paid" },
+    { user_id: "u3", timestamp: "2026-10-05T10:09:00Z", event: "checkout", channel: "paid" },
+    { user_id: "u4", timestamp: "2026-10-05T10:00:00Z", event: "view",     channel: "paid" },
+  ],
+  {
+    user_id: t.String,
+    timestamp: t.DateTime("UTC"),
+    event: t.String,
+    channel: t.String,
+  },
+);
+
+events
+  .withRoles(analytics.eventRoles({ event: "event", channel: "channel" }))
+  .pipe(
+    analytics.funnel({
+      steps: [
+        { name: "view", match: "view" },
+        { name: "cart", match: "cart" },
+        { name: "checkout", match: "checkout" },
+      ],
+      window: "1h",
+      by: "channel",
+    }),
+  )`,
+  },
+  {
+    id: "analytics-ab-test",
+    title: "A/B Experiment Lift & p-Value",
+    table: "inline.ab",
+    badge: "analytics.abTest",
+    description: "Two-sample proportion z-test computing conversion lift, standard error, z-score, erfc p-value, and 95% CI.",
+    code: `// Two-sample A/B conversion z-test using core sqrt() and erfc() (zero raw fn.*)
+const exp = conn.inline(
+  [
+    { variant: "control",   converted: 1 }, { variant: "control",   converted: 0 },
+    { variant: "control",   converted: 0 }, { variant: "control",   converted: 0 },
+    { variant: "control",   converted: 0 }, { variant: "control",   converted: 0 },
+    { variant: "treatment", converted: 1 }, { variant: "treatment", converted: 1 },
+    { variant: "treatment", converted: 1 }, { variant: "treatment", converted: 1 },
+    { variant: "treatment", converted: 1 }, { variant: "treatment", converted: 0 },
+  ],
+  { variant: t.String, converted: t.UInt8 },
+);
+
+exp.pipe(analytics.abTest({ variant: "variant", control: "control", converted: "converted", alpha: 0.05 }))`,
+  },
+  {
     id: "hackernews-top-stories",
     title: "Hacker News High-Score Stories",
     table: "default.hackernews",

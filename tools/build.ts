@@ -28,7 +28,7 @@ import { guideTypesTrimPlugin } from "./budgets.ts";
 const ROOT = resolve(import.meta.dirname, "..");
 const DIST = resolve(ROOT, "dist");
 
-const PACK_NAMES = ["qf", "otel", "macro", "futures"] as const;
+const PACK_NAMES = ["qf", "otel", "macro", "futures", "analytics"] as const;
 
 function parseNamedTypeImports(src: string): {
   readonly contracts: Set<string>;
@@ -747,6 +747,7 @@ export async function buildDist(): Promise<{
       "packs/otel": resolve(ROOT, "src/packs/otel.ts"),
       "packs/macro": resolve(ROOT, "src/packs/macro.ts"),
       "packs/futures": resolve(ROOT, "src/packs/futures.ts"),
+      "packs/analytics": resolve(ROOT, "src/packs/analytics.ts"),
       chdb: resolve(ROOT, "src/chdb.ts"),
       sources: resolve(ROOT, "src/sources.ts"),
       io: resolve(ROOT, "src/io.ts"),

@@ -96,6 +96,7 @@ import {
 import { fromArrow, fromCsv, fromJson, fromNdjson, fromRows, fromTsv, toCsv, toJson, toNdjson, toTsv } from "../../src/io.ts";
 import { versionOf } from "../../src/catalog.ts";
 import { buildConnection } from "../../src/connect.ts";
+import { analytics } from "../../src/packs/analytics.ts";
 import { futures } from "../../src/packs/futures.ts";
 import { macro } from "../../src/packs/macro.ts";
 import { otel } from "../../src/packs/otel.ts";
@@ -1253,6 +1254,7 @@ function buildSandboxBindings(
     ["otel", otel],
     ["macro", macro],
     ["futures", futures],
+    ["analytics", analytics],
     ["toLocal", toLocal],
     ["fromCsv", fromCsv],
     ["fromTsv", fromTsv],
@@ -2271,6 +2273,7 @@ export function createDevToolsRepl(
     otel,
     macro,
     futures,
+    analytics,
     toLocal,
     fromCsv,
     fromTsv,

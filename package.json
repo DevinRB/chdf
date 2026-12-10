@@ -80,6 +80,10 @@
       "types": "./dist/packs/futures.d.ts",
       "import": "./dist/packs/futures.js"
     },
+    "./packs/analytics": {
+      "types": "./dist/packs/analytics.d.ts",
+      "import": "./dist/packs/analytics.js"
+    },
     "./ts-plugin": {
       "types": "./dist/ts-plugin.d.ts",
       "import": "./dist/ts-plugin.js",

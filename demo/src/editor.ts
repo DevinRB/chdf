@@ -114,6 +114,7 @@ import type { qf as _qf } from "chdf/packs/qf";
 import type { otel as _otel } from "chdf/packs/otel";
 import type { macro as _macro } from "chdf/packs/macro";
 import type { futures as _futures } from "chdf/packs/futures";
+import type { analytics as _analytics } from "chdf/packs/analytics";
 import type { Playground } from "./playground.catalog";
 
 declare global {
@@ -164,6 +165,8 @@ declare global {
   const macro: typeof _macro;
   /** Multi-expiry futures curves, commodity spreads & CME rates/Treasury basis pack (\`futures.rollYield\`, \`futures.continuousReturns\`, \`futures.crackSpread\`, \`futures.soybeanCrush\`, \`futures.sofrFutures\`, \`futures.cheapestToDeliver\`, \`futures.cotIndex\`). */
   const futures: typeof _futures;
+  /** Product, web & event analytics pack (\`analytics.eventRoles\`, \`analytics.funnel\`, \`analytics.retention\`, \`analytics.sessionize\`, \`analytics.dauMau\`, \`analytics.attribution\`, \`analytics.abTest\`). */
+  const analytics: typeof _analytics;
   /** Zero-network local execution over a fetched Table. */
   const toLocal: typeof _toLocal;
   /** Parse RFC-4180 CSV text into an immutable Table for \`toLocal()\` (0 B network). */
@@ -490,7 +493,7 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
     rawDisplay.includes("=>") ||
     rawDisplay.startsWith("(method)") ||
     rawDisplay.startsWith("function ") ||
-    /\b(ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel)\b/.test(symbolName);
+    /\b(ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel|analytics)\b/.test(symbolName);
   if (!looksCallable) return null;
 
   const hits = lookupDoc(symbolName);
@@ -539,7 +542,7 @@ function registerCleanHoverProvider(): void {
           const linePrefix = model.getLineContent(startPosForWord.lineNumber).slice(0, startPosForWord.column - 1);
           const dottedPrefix = /([A-Za-z_]\w*)\.$/.exec(linePrefix)?.[1];
           const lookupKey =
-            dottedPrefix && ["str", "bytes", "dt", "arr", "ts", "exact", "law", "build", "param"].includes(dottedPrefix)
+            dottedPrefix && ["str", "bytes", "dt", "arr", "ts", "exact", "law", "build", "param", "qf", "macro", "futures", "otel", "analytics"].includes(dottedPrefix)
               ? `${dottedPrefix}.${hoveredText}`
               : hoveredText;
           const fallback = pickGuideDoc(lookupKey, rawDisplay);
@@ -639,6 +642,7 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "otel",
   "macro",
   "futures",
+  "analytics",
   "toLocal",
   "fromCsv",
   "fromTsv",

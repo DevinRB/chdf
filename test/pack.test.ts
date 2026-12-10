@@ -26,7 +26,7 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
   assert.equal(built.sealedCompilerFree, true, "dist/sealed.js must carry zero compiler modules");
   assert.equal(built.sealedArrowFree, true, "dist/sealed.js must carry zero Arrow/Flechette modules");
   const verified = await verifyDist();
-  assert.equal(verified.subpathsChecked, 13, "verifyDist() must verify all 13 package.json subpath exports");
+  assert.equal(verified.subpathsChecked, 14, "verifyDist() must verify all 14 package.json subpath exports");
 
   const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-pack-smoke-"));
   try {
@@ -82,13 +82,13 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
     assert.equal(pkgJson.version, PKG_VERSION);
     assert.equal(Object.keys(pkgJson.dependencies ?? {}).length, 0, "zero runtime dependencies");
     assert.deepEqual(pkgJson.sideEffects, ["./dist/arrow.js", "./src/arrow.ts"]);
-    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./chdb", "./guide", "./io", "./packs/futures", "./packs/macro", "./packs/otel", "./packs/qf", "./seal", "./sealed", "./sources", "./ts-plugin"]);
+    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./chdb", "./guide", "./io", "./packs/analytics", "./packs/futures", "./packs/macro", "./packs/otel", "./packs/qf", "./seal", "./sealed", "./sources", "./ts-plugin"]);
 
     // Verify auto-generated pack declarations preserve JSDoc, emit zero stray internal .d.ts files, and only import from ../contracts.js.
     for (const helper of ["_types.d.ts", "_cols.d.ts"]) {
       assert.equal(existsSync(join(pkgDir, "dist", "packs", helper)), false, `tarball must not ship internal ${helper}`);
     }
-    for (const pack of ["qf", "otel", "macro", "futures"] as const) {
+    for (const pack of ["qf", "otel", "macro", "futures", "analytics"] as const) {
       const dts = readFileSync(join(pkgDir, "dist", "packs", `${pack}.d.ts`), "utf8");
       const jsdocCount = (dts.match(/\/\*\*/g) ?? []).length;
       assert.ok(jsdocCount > 0, `dist/packs/${pack}.d.ts must preserve JSDoc comments (found ${jsdocCount})`);
@@ -270,6 +270,16 @@ import {
   seasonalZScore,
   cotIndex,
 } from "@chdf/chdf/packs/futures";
+import {
+  analytics,
+  eventRoles,
+  funnel,
+  retention,
+  sessionize,
+  dauMau,
+  attribution,
+  abTest,
+} from "@chdf/chdf/packs/analytics";
 
 const trades = tableRef("market", "trades", {
   sym: t.String,
@@ -492,6 +502,28 @@ assert.ok(
     .sql.includes("SELECT "),
 );
 assert.equal(futures.rollYield, rollYield);
+
+// @chdf/chdf/packs/analytics smoke check
+const anaEvents = tableRef("ana", "events", {
+  user_id: t.String,
+  timestamp: t.DateTime("UTC"),
+  event: t.String,
+  channel: t.String,
+  variant: t.String,
+  converted: t.UInt8,
+  revenue: t.Float64,
+}).withRoles(eventRoles({ event: "event", channel: "channel", variant: "variant", measure: "revenue" }));
+assert.ok(anaEvents.pipe(funnel({ steps: ["view", "buy"], window: "1h", by: "channel" })).sql().sql.includes("windowFunnel"));
+assert.ok(anaEvents.pipe(retention({ periods: 3, every: "1d" })).sql().sql.includes("cohort_size"));
+const anaSess = anaEvents.pipe(sessionize({ gap: "30m" }));
+assert.equal(anaSess.checkCausal().ok, true);
+assert.ok(anaSess.sql().sql.includes("session_id"));
+assert.ok(anaEvents.pipe(dauMau()).sql().sql.includes("dau_mau_ratio"));
+const anaAttr = attribution(anaEvents, anaEvents, { model: "last_touch", window: "7d", value: "revenue" });
+assert.equal(anaAttr.checkCausal().ok, true);
+assert.ok(anaAttr.sql().sql.includes("attributed_value"));
+assert.ok(anaEvents.pipe(abTest({ converted: "converted" })).sql().sql.includes("erfc("));
+assert.equal(analytics.funnel, funnel);
 
 // chdf/arrow standalone framing exports
 const emptyWalk = walkArrowStream(new Uint8Array(0));
@@ -858,6 +890,17 @@ import {
   type SofrFuturesResult,
   type TreasuryBasisResult,
 } from "@chdf/chdf/packs/futures";
+import {
+  analytics,
+  eventRoles,
+  funnel,
+  retention,
+  sessionize,
+  dauMau,
+  attribution,
+  abTest,
+  type AnalyticsNamespace,
+} from "@chdf/chdf/packs/analytics";
 
 const trades = tableRef("market", "trades", {
   sym: t.String,
@@ -1110,8 +1153,33 @@ const futuresCheck = [
     };
   }),
 ];
+const anaTsEvents = tableRef("ana", "events", {
+  user_id: t.String,
+  timestamp: t.DateTime("UTC"),
+  event: t.String,
+  channel: t.String,
+  variant: t.String,
+  converted: t.UInt8,
+  revenue: t.Float64,
+}).withRoles(eventRoles({ event: "event", channel: "channel", variant: "variant", measure: "revenue" }));
+const anaNs: AnalyticsNamespace = analytics;
+const anaSessStatic = anaTsEvents.pipe(sessionize({ gap: "30m" }));
+const anaCheck = [
+  anaNs,
+  anaSessStatic.select("user_id", "session_num", "session_id"),
+  anaTsEvents.pipe(sessionize({ gap: "30m", summarize: true })),
+  anaTsEvents.pipe(funnel({ steps: ["view", (r) => r.event!.eq("cart"), { name: "buy", match: "buy" }], window: "1h", by: "channel", mode: "strict_order" })),
+  anaTsEvents.pipe(retention({ periods: 7, every: "1d", startEvent: "view", returnEvent: "buy" })),
+  anaTsEvents.pipe(dauMau({ by: "channel", approx: true })),
+  attribution(anaTsEvents, anaTsEvents, { model: "time_decay", window: "14d", halfLife: "3d", value: "revenue" }),
+  anaTsEvents.pipe(abTest({ variant: "variant", control: "control", converted: "converted", alpha: 0.05 })),
+  anaTsEvents.pipe(abTest({ variant: "variant", control: "control", metric: "revenue" })),
+];
+void anaCheck;
 // #392: verify static output schema preservation (no DynamicSchema, zero '!' downstream) & concrete TInt/Float32/Decimal widening on both TS 5.0 floor and TS 7.0 current.
 type AssertNotDynamic<F> = F extends { readonly c: infer R } ? (string extends keyof R ? never : true) : never;
+const _anaSessNotDyn: AssertNotDynamic<typeof anaSessStatic> = true;
+void _anaSessNotDyn;
 
 const wideNums = tableRef("wide", "nums", {
   sym: t.String,
