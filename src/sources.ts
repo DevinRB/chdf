@@ -237,6 +237,27 @@ export function detectFileFormat(pathOrUrl: string): { readonly format?: string;
 
 // ---- Pure synchronous SQL table-function builders ---------------------------
 
+function appendFormatArgs(
+  args: string[],
+  format: string | undefined,
+  structure: string | undefined,
+  compression: string | undefined,
+): void {
+  if (format) {
+    args.push(sqlQuote(format, "format"));
+    if (structure !== undefined) {
+      args.push(sqlQuote(structure, "structure"));
+      if (compression) args.push(sqlQuote(compression, "compression"));
+    } else if (compression) {
+      args.push("'auto'", sqlQuote(compression, "compression"));
+    }
+  } else if (structure !== undefined || compression) {
+    args.push("'auto'");
+    args.push(structure !== undefined ? sqlQuote(structure, "structure") : "'auto'");
+    if (compression) args.push(sqlQuote(compression, "compression"));
+  }
+}
+
 /** Build an L8-safe ClickHouse `file(...)` table function expression. */
 export function fileExpr(path: string, options: FileSourceOptions<SchemaSpec | undefined> = {}): SourceDescriptor {
   const cleanPath = checkCleanText(path, "file path");
@@ -244,19 +265,7 @@ export function fileExpr(path: string, options: FileSourceOptions<SchemaSpec | u
   const format = options.format !== undefined ? safeIdent(options.format, "format") : detected.format;
   const compression = options.compression !== undefined ? safeCompression(options.compression) : detected.compression;
   const args: string[] = [sqlQuote(cleanPath, "file path")];
-  if (format) {
-    args.push(sqlQuote(format, "format"));
-    if (options.structure !== undefined) {
-      args.push(sqlQuote(options.structure, "structure"));
-      if (compression) args.push(sqlQuote(compression, "compression"));
-    } else if (compression) {
-      args.push("'auto'", sqlQuote(compression, "compression"));
-    }
-  } else if (options.structure !== undefined || compression) {
-    args.push("'auto'");
-    args.push(options.structure !== undefined ? sqlQuote(options.structure, "structure") : "'auto'");
-    if (compression) args.push(sqlQuote(compression, "compression"));
-  }
+  appendFormatArgs(args, format, options.structure, compression);
   const sql = `file(${args.join(", ")})`;
   return Object.freeze({
     kind: "file",
@@ -277,15 +286,7 @@ export function urlExpr(url: string, options: UrlSourceOptions<SchemaSpec | unde
   const format = options.format !== undefined ? safeIdent(options.format, "format") : detected.format;
   const compression = options.compression !== undefined ? safeCompression(options.compression) : detected.compression;
   const args: string[] = [sqlQuote(cleanUrl, "url")];
-  if (format) {
-    args.push(sqlQuote(format, "format"));
-    if (options.structure !== undefined) {
-      args.push(sqlQuote(options.structure, "structure"));
-      if (compression) args.push(sqlQuote(compression, "compression"));
-    } else if (compression) {
-      args.push("'auto'", sqlQuote(compression, "compression"));
-    }
-  }
+  appendFormatArgs(args, format, options.structure, compression);
   if (options.headers && Object.keys(options.headers).length > 0) {
     const hdrs = Object.entries(options.headers).map(([k, v]) => `${sqlQuote(k, "header name")} = ${sqlQuote(v, "header value")}`);
     args.push(`headers(${hdrs.join(", ")})`);
@@ -337,15 +338,7 @@ export function s3Expr(options: S3SourceOptions<SchemaSpec | undefined>): Source
       }
       args.push(sqlQuote(options.accessKeyId, "accessKeyId"), sqlQuote(options.secretAccessKey, "secretAccessKey"));
     }
-    if (format) {
-      args.push(sqlQuote(format, "format"));
-      if (options.structure !== undefined) {
-        args.push(sqlQuote(options.structure, "structure"));
-        if (compression) args.push(sqlQuote(compression, "compression"));
-      } else if (compression) {
-        args.push("'auto'", sqlQuote(compression, "compression"));
-      }
-    }
+    appendFormatArgs(args, format, options.structure, compression);
   }
   const sql = `s3(${args.join(", ")})`;
   return Object.freeze({

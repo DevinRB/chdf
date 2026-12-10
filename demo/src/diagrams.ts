@@ -3,6 +3,8 @@
 // Zero rounded cartoonish shapes, zero drop shadows, zero detached legends —
 // every annotation sits directly on its track, axis, or connector.
 
+import { CHDF_SEALED_GZIP_KB } from "./generated-libs.ts";
+
 export type LessonDiagramId = "pruning" | "causal" | "rollup" | "seal";
 
 function escAttr(text: string): string {
@@ -128,7 +130,7 @@ const LESSON_DIAGRAMS: Readonly<Record<LessonDiagramId, LessonDiagramSpec>> = {
   },
 
   seal: {
-    svg: `<svg viewBox="0 0 320 84" width="100%" role="img" aria-label="Explore to Seal pipeline: Frame to IR to Seal to 19.6 kB chdf/sealed client">
+    svg: `<svg viewBox="0 0 320 84" width="100%" role="img" aria-label="Explore to Seal pipeline: Frame to IR to Seal to ${CHDF_SEALED_GZIP_KB} chdf/sealed client">
   <g ${MONO}>
     <!-- Scope headers and server/browser deploy boundary -->
     <text x="107" y="11" text-anchor="middle" font-size="8" fill="var(--ink-faint)">build · server</text>
@@ -165,11 +167,11 @@ const LESSON_DIAGRAMS: Readonly<Record<LessonDiagramId, LessonDiagramSpec>> = {
     <!-- Node 4: chdf/sealed -->
     <rect x="224" y="20" width="90" height="24" fill="var(--accent-tint, rgba(38, 83, 120, 0.10))" stroke="var(--accent)" stroke-width="1"/>
     <text x="269" y="35" text-anchor="middle" font-size="9" font-weight="500" fill="var(--accent)">chdf/sealed</text>
-    <text x="269" y="59" text-anchor="middle" font-size="8" font-weight="500" fill="var(--accent)">19.6 kB · 0 SQL</text>
+    <text x="269" y="59" text-anchor="middle" font-size="8" font-weight="500" fill="var(--accent)">${CHDF_SEALED_GZIP_KB} · 0 SQL</text>
   </g>
 </svg>`,
     caption:
-      "Fig. 4 — Sealing freezes compiled SQL on the server; the browser ships only a 19.6 kB typed runner.",
+      `Fig. 4 — Sealing freezes compiled SQL on the server; the browser ships only a ${CHDF_SEALED_GZIP_KB} typed runner.`,
   },
 };
 

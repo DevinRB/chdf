@@ -1037,17 +1037,39 @@ function decodeArrowBatches(
   fail("E-CAPABILITY", `Unsupported Arrow data type id ${tid}.`);
 }
 
-/**
- * Decode an ArrowStream IPC payload into an immutable chdf `Table` (L4, L5, §9.3, §9.4 rule 6).
- * Walks the stream framing first and throws `E-STREAM-TRUNCATED` on any missing EOS marker or partial message.
- */
-export function decodeArrowStream(
+function hasArrowMagicAt(bytes: Uint8Array, off: number): boolean {
+  return (
+    off >= 0 &&
+    off + 6 <= bytes.byteLength &&
+    bytes[off] === 0x41 &&
+    bytes[off + 1] === 0x52 &&
+    bytes[off + 2] === 0x52 &&
+    bytes[off + 3] === 0x4f &&
+    bytes[off + 4] === 0x57 &&
+    bytes[off + 5] === 0x31
+  );
+}
+
+/** Return `null` when the payload is a framed Arrow IPC File (`ARROW1` header + valid footer + trailing `ARROW1`), else an error message. */
+function checkArrowFileFraming(bytes: Uint8Array): string | null {
+  if (!hasArrowMagicAt(bytes, 0)) return "Arrow IPC file is missing leading ARROW1 magic header.";
+  if (bytes.byteLength < 18 || !hasArrowMagicAt(bytes, bytes.byteLength - 6)) {
+    return "Arrow IPC file truncated: missing trailing ARROW1 footer magic.";
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const footerLen = view.getInt32(bytes.byteLength - 10, true);
+  if (footerLen <= 0 || 8 + footerLen + 10 > bytes.byteLength) {
+    return "Arrow IPC file has invalid footer length.";
+  }
+  return null;
+}
+
+function decodeArrowIpc(
   bytes: Uint8Array,
   meta: ResultMeta,
-  expected?: readonly ResultColumn[],
+  expected: readonly ResultColumn[] | undefined,
+  label: string,
 ): Table {
-  const bad = checkArrowFraming(bytes);
-  if (bad) fail("E-STREAM-TRUNCATED", bad);
   ensureLz4();
 
   let flTable: ReturnType<typeof tableFromIPC>;
@@ -1057,9 +1079,9 @@ export function decodeArrowStream(
     if (err instanceof ChdfError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
     if (/compression|codec|zstd/i.test(msg)) {
-      fail("E-CAPABILITY", `ArrowStream decompression failed: ${msg}`);
+      fail("E-CAPABILITY", `${label} decompression failed: ${msg}`);
     }
-    fail("E-STREAM-TRUNCATED", `ArrowStream decode failed: ${msg}`);
+    fail("E-STREAM-TRUNCATED", `${label} decode failed: ${msg}`);
   }
 
   const expectedByName = expected ? new Map(expected.map((c) => [c.name, c])) : undefined;
@@ -1090,6 +1112,31 @@ export function decodeArrowStream(
   const drift = computeSchemaDrift(expected, actualCols);
   const finalMeta: ResultMeta = drift ? { ...meta, schemaDrift: drift } : meta;
   return new TableImpl(numRows, colInits, finalMeta) as unknown as Table;
+}
+
+/**
+ * Decode an ArrowStream IPC payload into an immutable chdf `Table` (L4, L5, §9.3, §9.4 rule 6).
+ * Walks the stream framing first and throws `E-STREAM-TRUNCATED` on any missing EOS marker or partial message.
+ */
+export function decodeArrowStream(
+  bytes: Uint8Array,
+  meta: ResultMeta,
+  expected?: readonly ResultColumn[],
+): Table {
+  const bad = checkArrowFraming(bytes);
+  if (bad) fail("E-STREAM-TRUNCATED", bad);
+  return decodeArrowIpc(bytes, meta, expected, "ArrowStream");
+}
+
+/** Decode an Apache Arrow IPC File (`.arrow` / `.feather`, `ARROW1` magic) into an immutable chdf `Table`. */
+function decodeArrowFile(
+  bytes: Uint8Array,
+  meta: ResultMeta,
+  expected?: readonly ResultColumn[],
+): Table {
+  const bad = checkArrowFileFraming(bytes);
+  if (bad) fail("E-STREAM-TRUNCATED", bad);
+  return decodeArrowIpc(bytes, meta, expected, "Arrow IPC file");
 }
 
 // ---- Table -> ArrowStream IPC encoder (`Table.toArrow()`) -------------------
@@ -1671,6 +1718,7 @@ export function createArrowBatchDecoder(meta: ResultMeta, expected?: readonly Re
 
 export const arrowCodec: ArrowCodec = Object.freeze({
   decode: decodeArrowStream,
+  decodeFile: decodeArrowFile,
   encode: encodeArrowStream,
   checkFraming: checkArrowFraming,
   supportsCompression: (kind: "lz4" | "zstd") => kind === "lz4",

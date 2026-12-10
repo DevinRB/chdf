@@ -239,3 +239,95 @@ test("decision 0121, L10 [fixture]: @chdf/chdf/io tables feed directly into toLo
   assert.equal(exported.split("\n")[0], "sector,n,total");
   assert.ok(exported.includes("Hardware,2,5725"));
 });
+
+test("decision 0121, L5, L10 (#417) [fixture]: io infers Array(T), JSON-serializes objects, coerces Array/Map recursively, round-trips CSV NULL tokens & 1-col trailing nulls, coerces scientific decimals, and decodes Arrow IPC File", async () => {
+  // 1. Homogeneous JS arrays infer Array(T) / Array(Nullable(T)), and plain objects serialize via JSON.stringify (never "[object Object]")
+  const inferred = fromJson(
+    JSON.stringify([
+      { nums: [1, 2], maybeNums: [1, null], meta: { a: 1, b: "x" } },
+      { nums: [3], maybeNums: [2], meta: { c: true } },
+    ]),
+  );
+  assert.deepEqual(
+    inferred.columns.map((c) => [c.name, c.typeText]),
+    [
+      ["nums", "Array(Int32)"],
+      ["maybeNums", "Array(Nullable(Int32))"],
+      ["meta", "String"],
+    ],
+  );
+  assert.deepEqual(inferred.col("nums").get(0), [1, 2]);
+  assert.deepEqual(inferred.col("maybeNums").get(0), [1, null]);
+  assert.equal(inferred.col("meta").get(0), '{"a":1,"b":"x"}');
+  assert.equal(inferred.col("meta").get(1), '{"c":true}');
+  // Works directly with toLocal() array helpers and toArrow()
+  const { expr } = await import("../src/index.ts");
+  const localLens = toLocal(inferred).assign({ len: expr`arr.len(nums)` }).collect();
+  assert.deepEqual([...localLens.rows()].map((r) => r["len"]), [2n, 1n]);
+  const rtArrow = fromArrow(inferred.toArrow());
+  assert.deepEqual(rtArrow.col("nums").get(0), [1, 2]);
+
+  // 2. Explicit t.Array(...) and t.Map(...) recursive coercion from JS rows AND CSV JSON strings
+  const csvNested = 'id,tags,attrs\n1,"[10, 20]","{""a"":100,""b"":200}"\n2,"[30]","{""c"":300}"';
+  const parsedNested = fromCsv(csvNested, {
+    columns: { id: t.Int32, tags: t.Array(t.Int32), attrs: t.Map(t.String, t.Int64) },
+  });
+  assert.deepEqual(parsedNested.col("tags").get(0), [10, 20]);
+  const m0 = parsedNested.col("attrs").get(0) as Map<string, bigint>;
+  assert.ok(m0 instanceof Map);
+  assert.equal(m0.get("a"), 100n);
+  assert.equal(m0.get("b"), 200n);
+  const rtNestedArrow = fromArrow(parsedNested.toArrow());
+  assert.deepEqual(rtNestedArrow.col("tags").get(0), [10, 20]);
+  assert.equal((rtNestedArrow.col("attrs").get(0) as Map<string, bigint>).get("a"), 100n);
+
+  // 3. toCsv() -> fromCsv() round-trip quotes literal NULL/null/\N tokens and preserves trailing null rows on 1-column CSV
+  const oneCol = fromRows([{ s: "NULL" }, { s: "null" }, { s: "\\N" }, { s: null }]);
+  const oneColCsv = toCsv(oneCol);
+  const oneColRt = fromCsv(oneColCsv);
+  assert.equal(oneColRt.numRows, 4);
+  assert.deepEqual([...oneColRt.rows()].map((r) => r["s"]), ["NULL", "null", "\\N", null]);
+
+  const oneColEmptyAndNull = fromRows([{ s: "" }, { s: null }]);
+  const oneColEmptyRt = fromCsv(toCsv(oneColEmptyAndNull));
+  assert.equal(oneColEmptyRt.numRows, 2);
+  assert.deepEqual([...oneColEmptyRt.rows()].map((r) => r["s"]), ["", null]);
+
+  // 4. Scientific-notation Decimal coercion (1e-7, 1e21, -2.5e-4) and DecimalValueImpl
+  const sciDecimals = fromRows(
+    [
+      { small: 1e-7, huge: 1e21, exactVal: new DecimalValueImpl(12345n, 2) },
+      { small: -2.5e-4, huge: "1e20", exactVal: "0.50" },
+    ],
+    {
+      columns: {
+        small: t.Decimal(18, 8),
+        huge: t.Decimal(38, 2),
+        exactVal: t.Decimal(10, 2),
+      },
+    },
+  );
+  assert.equal(String(sciDecimals.col("small").get(0)), "0.00000010");
+  assert.equal(String(sciDecimals.col("small").get(1)), "-0.00025000");
+  assert.equal(String(sciDecimals.col("huge").get(0)), "1000000000000000000000.00");
+  assert.equal(String(sciDecimals.col("huge").get(1)), "100000000000000000000.00");
+  assert.equal(String(sciDecimals.col("exactVal").get(0)), "123.45");
+
+  // 5. Arrow IPC File (ARROW1 magic header, .arrow / .feather) decoding & truncated file error
+  const { tableFromIPC, tableToIPC } = await import("@uwdata/flechette");
+  const sample = fromRows([{ id: 1, name: "alpha" }, { id: 2, name: "beta" }]);
+  const flTable = tableFromIPC(sample.toArrow(), { useBigInt: true, useDecimalInt: true, useDate: false });
+  const ipcFileBytes = tableToIPC(flTable, { format: "file" });
+  assert.ok(ipcFileBytes && new TextDecoder().decode(ipcFileBytes.subarray(0, 6)) === "ARROW1");
+  const decodedFile = fromArrow(ipcFileBytes);
+  assert.equal(decodedFile.numRows, 2);
+  assert.equal(decodedFile.col("id").get(0), 1);
+  assert.equal(decodedFile.col("name").get(1), "beta");
+
+  // Truncated ARROW1 file reports clear Arrow IPC file error (not cryptic "byte 0")
+  const truncatedFile = ipcFileBytes.subarray(0, 12);
+  assert.throws(
+    () => fromArrow(truncatedFile),
+    /E-STREAM-TRUNCATED|Arrow IPC file/i,
+  );
+});

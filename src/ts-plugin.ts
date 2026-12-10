@@ -250,10 +250,12 @@ const FORMULA_KEYWORD_SET = new Set<string>(FORMULA_KEYWORDS);
 const REDUCTION_SET = new Set<string>(REDUCTIONS);
 const BUILTIN_NAMES = Object.freeze(Object.keys(BUILTINS));
 const BUILTIN_SET = new Set<string>(BUILTIN_NAMES);
+const FORMULA_BUILTIN_NAMES = Object.freeze(BUILTIN_NAMES.filter((b) => b !== "arr.map" && b !== "arr.filter"));
 const FRAME_VERB_METHODS = new Set([
   "filter", "select", "assign", "drop", "rename", "sortBy", "groupBy", "agg", "resample",
   "join", "leftJoin", "semiJoin", "antiJoin", "asofJoin", "having", "distinct",
   "distinctValues", "valueCounts", "limitBy", "latestBy", "expect", "withRoles", "window", "union",
+  "tap", "pipe", "roll", "cum", "over", "limit", "nanToNull", "fillNull",
 ]);
 
 // Semantic token encodings matching TypeScript classifier2020 (`((typeIdx + 1) << 8) | modifierSet`)
@@ -368,6 +370,7 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
     rawDisplay.includes("=>") ||
     rawDisplay.startsWith("(method)") ||
     rawDisplay.startsWith("function ") ||
+    /^(?:str|dt|arr|bytes|ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel)\./.test(symbolName) ||
     /\b(ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel)\b/.test(symbolName);
   if (!looksCallable) return null;
   const hits = lookupDoc(symbolName);
@@ -379,13 +382,13 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
   if (/\b(?:CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|AggOps|TimeAccessors)\b/.test(rawDisplay)) {
     return hits.find((h) => h.category === "operator") ?? hits[0]!;
   }
-  if (/\b(?:StringAccessors|DateAccessors|ArrayAccessors|MapAccessors)\b/.test(rawDisplay) || symbolName.includes(".")) {
+  if (/\b(?:StringAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors)\b/.test(rawDisplay) || symbolName.includes(".")) {
     return hits.find((h) => h.category === "builtin" || h.category === "helper" || h.category === "pack") ?? hits[0]!;
   }
   return hits.find((h) => h.category === "constructor" || h.category === "helper" || h.category === "pack") ?? hits[0]!;
 }
 
-const CHDF_TYPE_SIGNAL = /\b(?:Frame|LocalFrame|CatalogTable|SemanticTable|SemanticModel|RowExpr|AggExpr|Expr|ColType|CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|NumericKernels|AggOps|StringAccessors|TimeAccessors|DateAccessors|ArrayAccessors|MapAccessors|FnNamespace|AggFnNamespace)\b/;
+const CHDF_TYPE_SIGNAL = /\b(?:Frame|LocalFrame|CatalogTable|SemanticTable|SemanticModel|RowExpr|AggExpr|Expr|ColType|CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|AggOps|StringAccessors|TimeAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|FnNamespace|AggFnNamespace|QfNamespace|MacroNamespace|FuturesNamespace|OtelNamespace|TypeSpec|TypeSpecs|LawSpec|Val|Typed)\b/;
 
 /**
  * Simplify verbose chdf TypeScript QuickInfo display text, format compact Frame/LocalFrame
@@ -507,6 +510,18 @@ function collectFormulaNodes(tree: Formula, names: { text: string; at: number }[
   }
 }
 
+export interface JoinFormulaSides {
+  readonly leftParam: string;
+  readonly rightParam: string;
+  readonly leftColumns: readonly FormulaColumnInfo[];
+  readonly rightColumns: readonly FormulaColumnInfo[];
+}
+
+interface ActiveFormulaContext {
+  readonly columns: readonly FormulaColumnInfo[];
+  readonly joinSides?: JoinFormulaSides;
+}
+
 /**
  * Validate a static `expr` / `where` template against `parseFormula()` and optional active frame columns.
  */
@@ -515,6 +530,7 @@ export function analyzeFormulaTemplate(
   segments: TemplateSegments,
   columns: readonly FormulaColumnInfo[],
   tagStart?: number,
+  joinSides?: JoinFormulaSides,
 ): FormulaDiagnostic[] {
   const diags: FormulaDiagnostic[] = [];
   const joined = segments.strings.join("${…}");
@@ -565,7 +581,30 @@ export function analyzeFormulaTemplate(
     }
   }
 
-  if (columns.length > 0) {
+  if (joinSides) {
+    const leftSet = new Set(joinSides.leftColumns.map((c) => c.name));
+    const rightSet = new Set(joinSides.rightColumns.map((c) => c.name));
+    for (const ref of names) {
+      const start = mapFormulaOffsetToSource(segments, ref.at);
+      const inLeft = leftSet.has(ref.text);
+      const inRight = rightSet.has(ref.text);
+      const fixText =
+        inLeft && !inRight
+          ? `\${${joinSides.leftParam}.${ref.text}}`
+          : inRight && !inLeft
+            ? `\${${joinSides.rightParam}.${ref.text}}`
+            : undefined;
+      diags.push({
+        code: CHDF_DIAG_FORMULA_UNKNOWN_COLUMN,
+        message: `Column ${JSON.stringify(ref.text)} in join condition formula does not specify left or right side. Interpolate the column from its side: \${${joinSides.leftParam}.${ref.text}} or \${${joinSides.rightParam}.${ref.text}}.`,
+        start,
+        length: ref.text.length,
+        ...(fixText
+          ? { replacement: { title: `Interpolate as '${fixText}'`, newText: fixText, spanStart: start, spanLength: ref.text.length } }
+          : {}),
+      });
+    }
+  } else if (columns.length > 0) {
     const colNames = columns.map((c) => c.name);
     const colSet = new Set(colNames);
     for (const ref of names) {
@@ -646,38 +685,34 @@ function columnsFromMethodCallbackParam(
   return [];
 }
 
-/** Extract active columns from enclosing 1-arg/2-arg chdf callbacks, Frame/LocalFrame verbs, or Grouped/Resampled `.agg()`. */
-function extractActiveColumns(
+/** Extract active formula context (columns or 2-arg join sides) from enclosing chdf callbacks or Frame verbs. */
+function extractActiveFormulaContext(
   tsLib: typeof ts,
   checker: ts.TypeChecker,
   node: ts.Node,
-): FormulaColumnInfo[] {
-  const mergeUnique = (lists: readonly (readonly FormulaColumnInfo[])[]): FormulaColumnInfo[] => {
-    const seen = new Set<string>();
-    const out: FormulaColumnInfo[] = [];
-    for (const list of lists) {
-      for (const col of list) {
-        if (seen.has(col.name)) continue;
-        seen.add(col.name);
-        out.push(col);
-      }
-    }
-    return out;
-  };
-
+): ActiveFormulaContext {
   let cur: ts.Node | undefined = node.parent;
   while (cur) {
     if (tsLib.isArrowFunction(cur) || tsLib.isFunctionExpression(cur)) {
       if (cur.parameters.length === 1) {
         const pType = checker.getTypeAtLocation(cur.parameters[0]!);
         const cols = columnsFromRowType(checker, pType, cur);
-        if (cols.length) return cols;
+        if (cols.length) return { columns: cols };
       } else if (cur.parameters.length === 2) {
-        // Support 2-arg join `where: (l, r) => ...` callbacks.
-        const leftCols = columnsFromRowType(checker, checker.getTypeAtLocation(cur.parameters[0]!), cur);
-        const rightCols = columnsFromRowType(checker, checker.getTypeAtLocation(cur.parameters[1]!), cur);
-        const merged = mergeUnique([leftCols, rightCols]);
-        if (merged.length) return merged;
+        // In 2-arg join `where: (l, r) => where\`...\``, bare column names are forbidden (src/formula.ts:25,308):
+        // callers must interpolate `${l.col}` / `${r.col}`.
+        const p0 = cur.parameters[0]!;
+        const p1 = cur.parameters[1]!;
+        const leftCols = columnsFromRowType(checker, checker.getTypeAtLocation(p0), cur);
+        const rightCols = columnsFromRowType(checker, checker.getTypeAtLocation(p1), cur);
+        if (leftCols.length || rightCols.length) {
+          const leftParam = tsLib.isIdentifier(p0.name) ? p0.name.text : "l";
+          const rightParam = tsLib.isIdentifier(p1.name) ? p1.name.text : "r";
+          return {
+            columns: [],
+            joinSides: { leftParam, rightParam, leftColumns: leftCols, rightColumns: rightCols },
+          };
+        }
       }
     }
     if (tsLib.isCallExpression(cur) && tsLib.isPropertyAccessExpression(cur.expression)) {
@@ -685,21 +720,30 @@ function extractActiveColumns(
       if (FRAME_VERB_METHODS.has(methodName)) {
         const recvType = checker.getTypeAtLocation(cur.expression.expression);
         const direct = columnsFromFrameType(checker, recvType, cur);
-        if (direct.length) return direct;
+        if (direct.length) return { columns: direct };
         // Handles `Grouped.agg({ ... })`, `Resampled.agg({ ... })`, etc. where receiver has no `.c` property.
         const viaSig = columnsFromMethodCallbackParam(checker, cur);
-        if (viaSig.length) return viaSig;
+        if (viaSig.length) return { columns: viaSig };
         // Fallback: walk chained call receiver (e.g. `trades.groupBy("sym").agg(...)` -> `trades`).
         if (tsLib.isCallExpression(cur.expression.expression) && tsLib.isPropertyAccessExpression(cur.expression.expression.expression)) {
           const parentRecv = checker.getTypeAtLocation(cur.expression.expression.expression.expression);
           const parentCols = columnsFromFrameType(checker, parentRecv, cur);
-          if (parentCols.length) return parentCols;
+          if (parentCols.length) return { columns: parentCols };
         }
       }
     }
     cur = cur.parent;
   }
-  return [];
+  return { columns: [] };
+}
+
+/** Extract active columns from enclosing 1-arg chdf callbacks, Frame/LocalFrame verbs, or Grouped/Resampled `.agg()`. */
+function extractActiveColumns(
+  tsLib: typeof ts,
+  checker: ts.TypeChecker,
+  node: ts.Node,
+): FormulaColumnInfo[] {
+  return [...extractActiveFormulaContext(tsLib, checker, node).columns];
 }
 
 /** Build completion items for cursor inside an `expr` or `where` tagged template literal. */
@@ -718,7 +762,7 @@ export function getFormulaCompletions(
       ...(replacementSpan ? { replacementSpan } : {}),
     });
   }
-  for (const b of BUILTIN_NAMES) {
+  for (const b of FORMULA_BUILTIN_NAMES) {
     entries.push({
       name: b,
       kind: tsLib.ScriptElementKind.functionElement,
@@ -961,11 +1005,15 @@ function collectFormulaSemanticTokens(
         const absEnd = base + i;
         if (absEnd < spanStart || absStart > spanEnd) continue;
 
-        if (word.includes(".") && BUILTIN_SET.has(word)) {
+        const followedByParen = /^\s*\(/.test(text.slice(i));
+        if (word.includes(".") && (BUILTIN_SET.has(word) || /^fn\.[A-Za-z_][A-Za-z0-9_]*$/.test(word))) {
           const dot = word.indexOf(".");
           out.push(absStart, dot, SEM_TOKEN_NAMESPACE);
           out.push(absStart + dot + 1, word.length - dot - 1, SEM_TOKEN_FUNCTION);
-        } else if (REDUCTION_SET.has(word) || word === "now") {
+        } else if (
+          (BUILTIN_SET.has(word) || REDUCTION_SET.has(word) || word === "now") &&
+          (followedByParen || !colNames.has(word))
+        ) {
           out.push(absStart, word.length, SEM_TOKEN_FUNCTION);
         } else if (FORMULA_KEYWORD_SET.has(word)) {
           out.push(absStart, word.length, SEM_TOKEN_KEYWORD);
@@ -1080,7 +1128,13 @@ export function createChdfLanguageServiceProxy(
     if (!prior || config.disableHoverSimplification) return prior;
     const rawDisplay = (prior.displayParts ?? []).map((p) => p.text).join("");
     const existingDocs = (prior.documentation ?? []).map((p) => p.text).join("");
-    const hovered = sf ? sf.text.slice(prior.textSpan.start, prior.textSpan.start + prior.textSpan.length) : "";
+    const rawHovered = sf ? sf.text.slice(prior.textSpan.start, prior.textSpan.start + prior.textSpan.length) : "";
+    let hovered = rawHovered;
+    if (sf && rawHovered && !rawHovered.includes(".")) {
+      const before = sf.text.slice(Math.max(0, prior.textSpan.start - 24), prior.textSpan.start);
+      const pref = /\b(str|dt|arr|bytes|ts|exact|qf|macro|futures|otel|law|t)\.\s*$/.exec(before);
+      if (pref) hovered = `${pref[1]}.${rawHovered}`;
+    }
 
     let frameColumns: readonly FormulaColumnInfo[] | undefined;
     if (sf && checker && /\b(?:Frame|LocalFrame|CatalogTable)</.test(rawDisplay)) {
@@ -1200,8 +1254,8 @@ export function createChdfLanguageServiceProxy(
         const tagKind = templateTagKind(tsLib, node);
         if (tagKind) {
           const segments = extractTemplateSegments(tsLib, node.template);
-          const cols = extractActiveColumns(tsLib, checker, node);
-          out.push(...analyzeFormulaTemplate(tagKind, segments, cols, node.tag.getStart(sf)));
+          const ctx = extractActiveFormulaContext(tsLib, checker, node);
+          out.push(...analyzeFormulaTemplate(tagKind, segments, ctx.columns, node.tag.getStart(sf), ctx.joinSides));
         }
       }
       tsLib.forEachChild(node, visit);

@@ -19,6 +19,7 @@ import {
   renderRowsPreviewHtml,
   renderSqlPreviewHtml,
   runChainPreview,
+  workspaceUsesChdf,
 } from "./core.ts";
 
 const TS_PLUGIN_ID = "chdf-ts-plugin";
@@ -86,6 +87,11 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
     const configured = vscode.workspace.getConfiguration("chdf").get<string>("catalog", "");
     const summary = inspectCatalogFile(folder.uri.fsPath, configured);
     if (!summary) {
+      const activeText = vscode.window.activeTextEditor?.document.getText();
+      if (!workspaceUsesChdf(folder.uri.fsPath, activeText, configured)) {
+        statusBar.hide();
+        return;
+      }
       statusBar.text = "$(database) chdf: no catalog";
       statusBar.tooltip = "No catalog.json found. Click to run `chdf pull`.";
       statusBar.show();
@@ -96,6 +102,9 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
     statusBar.show();
   };
   refreshStatusBar();
+
+  const editorWatcher = vscode.window.onDidChangeActiveTextEditor?.(refreshStatusBar);
+  if (editorWatcher) context.subscriptions.push(editorWatcher);
 
   const watcher = vscode.workspace.createFileSystemWatcher("**/catalog.json");
   context.subscriptions.push(
@@ -138,7 +147,13 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
   const updateSqlPreview = async (filePath: string, symbolName?: string): Promise<void> => {
     previewTarget = { filePath, ...(symbolName ? { symbolName } : {}), mode: "sql" };
     const panel = ensurePreviewPanel();
-    const result = await compileChainPreview(filePath, symbolName);
+    const cfg = vscode.workspace.getConfiguration("chdf");
+    const nodeBinary = cfg.get<string>("nodePath", "").trim();
+    const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const result = await compileChainPreview(filePath, symbolName, {
+      ...(nodeBinary ? { nodeBinary } : {}),
+      ...(cwd ? { cwd } : {}),
+    });
     if (previewPanel === panel) {
       const nonce = randomBytes(16).toString("hex");
       panel.title = `${result.symbol} — chdf SQL`;
@@ -153,11 +168,13 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
     const limit = cfg.get<number>("previewRowsLimit", 20);
     const url = cfg.get<string>("previewUrl", "").trim();
     const useLocalChdb = cfg.get<boolean>("previewLocalChdb", true);
+    const nodeBinary = cfg.get<string>("nodePath", "").trim();
     const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     const result = await runChainPreview(filePath, symbolName, {
       limit,
       ...(url ? { url } : {}),
       useLocalChdb,
+      ...(nodeBinary ? { nodeBinary } : {}),
       ...(cwd ? { cwd } : {}),
     });
     if (previewPanel === panel) {

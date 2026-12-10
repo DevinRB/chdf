@@ -4,6 +4,7 @@
 // default.uk_price_paid, default.github_events, default.stock, default.hackernews, default.hackernews_history.
 
 import type { LessonDiagramId } from "./diagrams.ts";
+import { CHDF_SEALED_GZIP_KB } from "./generated-libs.ts";
 import type { CompileOutcome, LiveRunOutcome } from "./sandbox.ts";
 
 export type LessonPhase = "explore" | "declarative" | "publish" | "packs";
@@ -720,7 +721,7 @@ fromRequest(housing, {
     tableLabel: "uk_price_paid · 30.2M rows",
     laws: ["§8.3", "L10", "L11"],
     summary:
-      "A checked declarative query becomes a stamped, reproducible artifact: verified law ledger (`expect(law.*)`), deterministic `planHash` + `catalogVersion` + `toIR()` permalink, and SHA-256 `chdf/seal` route manifest for the 19.6 kB compiler-free `chdf/sealed` client.",
+      `A checked declarative query becomes a stamped, reproducible artifact: verified law ledger (\`expect(law.*)\`), deterministic \`planHash\` + \`catalogVersion\` + \`toIR()\` permalink, and SHA-256 \`chdf/seal\` route manifest for the ${CHDF_SEALED_GZIP_KB} compiler-free \`chdf/sealed\` client.`,
     prompt:
       "Run the stamped county model live, inspect the Artifact Stamp and proved laws (`unique`, `notNull`) in Provenance, and open Seal to inspect the SHA-256 route manifest and `chdf/sealed` browser snippet (or slice results client-side via `toLocal()`).",
     hint: "Press Cmd/Ctrl+Enter to execute live, then inspect Provenance (for proved laws + IR permalink) and Seal (for the SHA-256 route manifest).",
@@ -737,7 +738,7 @@ fromRequest(housing, {
     starterCode: `// Step 8 — Stamp, Prove Laws & Seal for Production
 // 1) Combine the declarative model, typed \`minDate\` contract, and compile-time law proofs.
 // 2) Open Provenance to inspect proved laws, \`planHash\`, \`catalogVersion\`, and Copy IR Permalink.
-// 3) Open Seal to preview the SHA-256 route manifest for the 19.6 kB \`chdf/sealed\` client.
+// 3) Open Seal to preview the SHA-256 route manifest for the ${CHDF_SEALED_GZIP_KB} \`chdf/sealed\` client.
 const minDate = param("minDate", t.Date);
 
 const housing = createModel(conn, {

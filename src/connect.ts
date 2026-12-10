@@ -1533,6 +1533,8 @@ export function buildConnection(
         schemaCache.clear();
         scheduler.abortAll();
         if (persistentCache) await persistentCache.clear();
+        const closable = transport as { readonly close?: () => Promise<void> | void };
+        if (typeof closable.close === "function") await closable.close();
       }),
     };
 

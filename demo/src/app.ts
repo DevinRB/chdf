@@ -81,6 +81,7 @@ import {
   type FormattedSqlSpan,
   type LiveRunOutcome,
 } from "./sandbox.ts";
+import { CHDF_PKG_VERSION, CHDF_SEALED_GZIP_KB } from "./generated-libs.ts";
 
 // ---- Constants & Static Data ------------------------------------------------
 
@@ -88,7 +89,7 @@ const PLAYGROUND_URL = "https://play.clickhouse.com";
 const PLAYGROUND_HOST = "play.clickhouse.com";
 const PLAYGROUND_AUTH: Auth = { basic: { user: "play", password: "" } };
 const DEFAULT_MAX_SCAN_ROWS = 50_000_000;
-const CHDF_VERSION = "v0.2.0-beta.2";
+const CHDF_VERSION = CHDF_PKG_VERSION;
 
 const IS_MAC =
   typeof navigator !== "undefined" &&
@@ -687,7 +688,7 @@ function buildSealedClientSnippet(alias: string, target: SealTarget, paramNames:
       ? `, {\n  ${paramNames.map((p) => `${p}: /* bound value */`).join(",\n  ")}\n}`
       : "";
   return [
-    `// Compiler-free browser client (19.6 kB gzipped, zero SQL in browser bundle)`,
+    `// Compiler-free browser client (${CHDF_SEALED_GZIP_KB} gzipped, zero SQL in browser bundle)`,
     `import { createSealedClient } from "@chdf/chdf/sealed";`,
     `import manifest from "./manifest.json" with { type: "json" };`,
     ``,
@@ -1871,12 +1872,13 @@ class PlaygroundApp {
               lf = lf.filter((r) => {
                 const colRef = r[colName] as unknown as {
                   str?: { lower(): { str: { contains(v: string): unknown } } };
+                  fillNull?(v: string): { str: { lower(): { str: { contains(v: string): unknown } } } };
                   cast(spec: unknown): {
                     fillNull(v: string): { str: { lower(): { str: { contains(v: string): unknown } } } };
                   };
                 };
-                return (base.kind === "string" && colRef.str
-                  ? colRef.str.lower().str.contains(needle)
+                return (base.kind === "string" && colRef.str && colRef.fillNull
+                  ? colRef.fillNull("").str.lower().str.contains(needle)
                   : colRef.cast(t.String).fillNull("").str.lower().str.contains(needle)) as never;
               });
             } else {
@@ -1922,6 +1924,34 @@ class PlaygroundApp {
       const n = Number(raw);
       if (Number.isNaN(n)) throw new Error("Expected numeric value.");
       return n;
+    }
+    if (base.kind === "decimal") {
+      const trimmed = raw.trim();
+      if (!/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+        throw new Error(`Expected decimal value (e.g. 12.34) for Decimal(${base.precision}, ${base.scale}).`);
+      }
+      return trimmed;
+    }
+    if (base.kind === "date") {
+      const trimmed = raw.trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+        throw new Error("Expected ISO date (YYYY-MM-DD).");
+      }
+      return trimmed;
+    }
+    if (base.kind === "datetime" || base.kind === "datetime64") {
+      let trimmed = raw.trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+        trimmed = `${trimmed}T00:00:00Z`;
+      } else if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?$/.test(trimmed)) {
+        trimmed = `${trimmed.replace(" ", "T")}Z`;
+      } else if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/.test(trimmed)) {
+        trimmed = trimmed.replace(" ", "T");
+      }
+      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/.test(trimmed)) {
+        throw new Error("Expected ISO timestamp (e.g. 2025-01-15T00:00:00Z).");
+      }
+      return trimmed;
     }
     if (base.kind === "bool") {
       const lower = raw.toLowerCase();
@@ -3298,7 +3328,7 @@ class PlaygroundApp {
     this.#elPanelConsole.innerHTML = `<pre class="console-pre">${escHtml(blocks.join("\n\n") || "// Ready.")}</pre>`;
   }
 
-  // ---- Seal Panel (`chdf/seal` + `chdf/sealed` 19.6 kB Client) --------------
+  // ---- Seal Panel (`chdf/seal` + `chdf/sealed` Client) ----------------------
 
   #renderSealPanel(): void {
     const outcome = this.#compileOutcome;
@@ -3349,7 +3379,7 @@ class PlaygroundApp {
         irVersion: outcome.irVersion ?? "0.5.0",
         ...(firstQ?.hash ? { sealHash: firstQ.hash } : {}),
         labelSha256: true,
-        runtime: "19.6 kB",
+        runtime: CHDF_SEALED_GZIP_KB,
         hasIrPermalink: Boolean(outcome.canonicalPlanJson),
       });
       bodyHtml = this.#renderSealBody(
@@ -3378,7 +3408,7 @@ class PlaygroundApp {
           irVersion: outcome?.irVersion ?? "0.5.0",
           ...(firstQ?.hash ? { sealHash: firstQ.hash } : {}),
           labelSha256: true,
-          runtime: "19.6 kB",
+          runtime: CHDF_SEALED_GZIP_KB,
           hasIrPermalink: Boolean(outcome?.canonicalPlanJson),
         });
         bodyHtml = this.#renderSealBody(

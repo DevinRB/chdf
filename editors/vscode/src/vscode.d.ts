@@ -110,6 +110,7 @@ export interface VscodeApi {
   };
   readonly window: {
     readonly activeTextEditor?: TextEditor;
+    onDidChangeActiveTextEditor?(listener: (editor: TextEditor | undefined) => void): Disposable;
     createStatusBarItem(alignment?: number, priority?: number): StatusBarItem;
     createOutputChannel(name: string): OutputChannel;
     createTerminal(name?: string): Terminal;

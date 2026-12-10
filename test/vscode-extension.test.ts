@@ -4,7 +4,7 @@
 // bundle + bundled tsserver plugin staging, and extension activation against a stub VS Code host.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -18,7 +18,9 @@ import {
   inspectCatalogFile,
   renderRowsPreviewHtml,
   renderSqlPreviewHtml,
+  resolveNodeInvocation,
   runChainPreview,
+  workspaceUsesChdf,
 } from "../editors/vscode/src/core.ts";
 import type { Disposable, ExtensionContext, VscodeApi } from "../editors/vscode/src/vscode.d.ts";
 
@@ -57,6 +59,7 @@ test("decision 0119 (#368) [fixture]: VS Code extension manifest and TextMate fo
     "chdf.previewUrl",
     "chdf.previewRowsLimit",
     "chdf.previewLocalChdb",
+    "chdf.nodePath",
   ]) {
     assert.ok(key in pkg.contributes.configuration.properties, `expected setting ${key}`);
   }
@@ -83,9 +86,15 @@ test("decision 0119 (#368) [fixture]: VS Code extension manifest and TextMate fo
   const builtinRe = new RegExp(grammar.repository["builtin-dotted"]!.match!);
   assert.ok(builtinRe.test("str.lower(symbol)"));
   assert.ok(builtinRe.test("dt.floor(ts)"));
+  assert.ok(builtinRe.test("fn.cityHash64(symbol)"));
+  const bareBuiltinRe = new RegExp(grammar.repository["builtin-bare"]!.match!);
+  for (const call of ["ln(x)", "exp(x)", "sqrt(x)", "erf(x)", "erfc(x)", "round(x, 2)", "keys(m)", "plus(d, '1d')", "minus(d, '1d')"]) {
+    assert.ok(bareBuiltinRe.test(call), `expected builtin-bare to match ${call}`);
+  }
   const aggRe = new RegExp(grammar.repository["reduction-call"]!.match!);
   assert.ok(aggRe.test("quantile(price, 0.95)"));
   assert.ok(!aggRe.test("price_sum"));
+  assert.ok(!aggRe.test("ewm(price, 0.5)"), "ewm is not a valid formula reduction");
 });
 
 test("decision 0119 (#368) [fixture]: VS Code extension core helpers inspect catalogs, detect chdf chains, render SQL preview HTML, and compile queries in an isolated subprocess", async () => {
@@ -331,4 +340,217 @@ test("decision 0119 (#368) [fixture]: editors/vscode builds extension.cjs + bund
     lenses.map((l) => l.command?.command),
     ["chdf.previewSql", "chdf.previewRows"],
   );
+});
+
+test("decision 0119 (#416) [fixture]: VS Code extension resolves Node cleanly under Electron, guards Node < 22.18, renders BoundParam[]/unbound, formats Date/Instant/Decimal cells, detects expanded chains, and gates status bar", async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "chdf-vscode-416-"));
+  try {
+    // 1. resolveNodeInvocation: explicit nodePath, Electron PATH preference, Electron fallback with ELECTRON_RUN_AS_NODE=1
+    const explicit = resolveNodeInvocation("/custom/bin/node", {
+      env: { PATH: "" },
+      versions: { electron: "30.0.0", node: "20.18.0" },
+      execPath: "/Applications/Code.app/Electron",
+    });
+    assert.equal(explicit.command, "/custom/bin/node");
+
+    const fakeBinDir = join(tmpDir, "bin");
+    const fakeNode = join(fakeBinDir, "node");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(fakeBinDir, { recursive: true });
+    writeFileSync(fakeNode, "#!/bin/sh\nexit 0\n", "utf8");
+    chmodSync(fakeNode, 0o755);
+
+    const electronWithPath = resolveNodeInvocation("", {
+      env: { PATH: fakeBinDir },
+      versions: { electron: "30.0.0", node: "20.18.0" },
+      execPath: "/Applications/Code.app/Electron",
+      platform: "linux",
+    });
+    assert.equal(electronWithPath.command, fakeNode);
+    assert.equal(electronWithPath.env.ELECTRON_RUN_AS_NODE, undefined);
+
+    const electronFallback = resolveNodeInvocation("", {
+      env: { PATH: join(tmpDir, "empty-path") },
+      versions: { electron: "30.0.0", node: "20.18.0" },
+      execPath: "/Applications/Code.app/Electron",
+      platform: "linux",
+    });
+    assert.equal(electronFallback.command, "/Applications/Code.app/Electron");
+    assert.equal(electronFallback.env.ELECTRON_RUN_AS_NODE, "1");
+
+    const plainNode = resolveNodeInvocation("", {
+      env: { PATH: "" },
+      versions: { node: "22.18.0" },
+      execPath: "/usr/local/bin/node",
+    });
+    assert.equal(plainNode.command, "/usr/local/bin/node");
+    assert.equal(plainNode.env.ELECTRON_RUN_AS_NODE, undefined);
+
+    // 2. Expanded CHDF_CHAIN_HINT detects tap, pipe, roll, cum, distinct, union, and @chdf/chdf/sources openers
+    const expandedSrc = [
+      "export const a = base.tap(() => {});",
+      "export const b = base.pipe((f) => f);",
+      "export const c = base.roll({ window: '7d' });",
+      "export const d = base.cum({ orderBy: 'ts' });",
+      "export const e = base.distinct();",
+      "export const f = base.union(other);",
+      "export const g = file(conn, './data.parquet');",
+      "export const h = sqlite(conn, './app.db', 'users');",
+      "export const i = url(conn, 'https://example.com/a.csv');",
+      "export const j = s3(conn, { url: 'https://s3.example/a.parquet' });",
+      "export const k = postgres(conn, { namedCollection: 'pg', table: 't' });",
+      "export const l = mysql(conn, { namedCollection: 'my', table: 't' });",
+      "export const m = iceberg(conn, { namedCollection: 'ice' });",
+      "export const n = deltaLake(conn, { url: 'https://s3.example/delta' });",
+      "export const plain = 42;",
+    ].join("\n");
+    assert.deepEqual(
+      findChdfChains(expandedSrc).map((x) => x.name),
+      ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n"],
+    );
+
+    // 3. BoundParam[] array + unbound params + cwd + Date/Instant/Decimal formatting in preview subprocesses
+    const dataSubdir = join(tmpDir, "work");
+    mkdirSync(dataSubdir, { recursive: true });
+    writeFileSync(join(dataSubdir, "marker.txt"), "ok", "utf8");
+
+    const queryFile = join(tmpDir, "typed-preview.ts");
+    const indexPath = resolve(ROOT, "src/index.ts").replace(/\\/g, "/");
+    const ioPath = resolve(ROOT, "src/io.ts").replace(/\\/g, "/");
+    writeFileSync(
+      queryFile,
+      [
+        `import { existsSync } from "node:fs";`,
+        `import { param, t, tableRef } from ${JSON.stringify(indexPath)};`,
+        `import { fromRows } from ${JSON.stringify(ioPath)};`,
+        `if (!existsSync("marker.txt")) throw new Error("cwd was not passed to preview subprocess");`,
+        `const minPx = param("minPx", t.Float64);`,
+        `const trades = tableRef("market", "trades", { symbol: t.String, price: t.Float64 });`,
+        `export const parameterized = trades.filter((r) => r.price.gt(10).and(r.price.ge(minPx)));`,
+        `export const richTable = fromRows(`,
+        `  [{ day: "2025-01-01", at: "2025-01-01T00:00:00.000Z", amt: "123.45", tags: [1, 2] }],`,
+        `  { columns: { day: t.Date32, at: t.DateTime64(3, "UTC"), amt: t.Decimal(10, 2), tags: t.Array(t.Int32) } },`,
+        `);`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const compiled = await compileChainPreview(queryFile, "parameterized", { cwd: dataSubdir });
+    assert.equal(compiled.ok, true, `expected ok, got: ${compiled.error}`);
+    assert.ok(Array.isArray(compiled.params), "compiled.params must serialize as BoundParam[] array");
+    assert.equal(compiled.params.length, 1);
+    assert.equal(compiled.params[0]?.type, "Float64");
+    assert.equal(compiled.params[0]?.value, "10");
+    assert.ok(Array.isArray(compiled.unbound) && compiled.unbound.length === 1);
+    assert.equal(compiled.unbound[0]?.name, "minPx");
+    assert.equal(compiled.unbound[0]?.type, "Float64");
+
+    const sqlHtml = renderSqlPreviewHtml(compiled);
+    assert.ok(sqlHtml.includes("<th>Name</th><th>Type</th><th>Value</th>"));
+    assert.ok(sqlHtml.includes("Float64") && sqlHtml.includes("10"));
+    assert.ok(sqlHtml.includes("Unbound Parameters (1)") && sqlHtml.includes("minPx"));
+
+    // Backward compat: plain Record params still render cleanly
+    const legacyHtml = renderSqlPreviewHtml({
+      ok: true,
+      symbol: "legacy",
+      fileName: queryFile,
+      sql: "SELECT 1",
+      params: { p0: "hello" },
+    });
+    assert.ok(legacyHtml.includes("Bound Parameters (1)") && legacyHtml.includes("p0") && legacyHtml.includes("hello"));
+
+    // DateValue / InstantValue / DecimalValue format as human strings, NOT raw JSON objects
+    const richRows = await runChainPreview(queryFile, "richTable", { cwd: dataSubdir, limit: 5 });
+    assert.equal(richRows.ok, true, `expected richRows ok, got: ${richRows.error}`);
+    assert.deepEqual(richRows.rows?.[0], ["2025-01-01", "2025-01-01T00:00:00.000Z", "123.45", "[1,2]"]);
+
+    // 4. Node < 22.18 guard surfaces actionable error for .ts files
+    const oldNodeShim = join(tmpDir, "old-node.sh");
+    writeFileSync(
+      oldNodeShim,
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} --input-type=module -e 'Object.defineProperty(process.versions, "node", { value: "20.18.0" });\n'"$3"\n`,
+      "utf8",
+    );
+    chmodSync(oldNodeShim, 0o755);
+    const oldNodeRes = await compileChainPreview(queryFile, "parameterized", { nodeBinary: oldNodeShim, cwd: dataSubdir });
+    assert.equal(oldNodeRes.ok, false);
+    assert.match(oldNodeRes.error ?? "", /22\.18/);
+    assert.match(oldNodeRes.suggestion ?? "", /chdf\.nodePath/);
+
+    // 5. Gate eager status bar activation when workspace does not use chdf
+    const plainWs = join(tmpDir, "non-chdf-workspace");
+    mkdirSync(plainWs, { recursive: true });
+    writeFileSync(join(plainWs, "package.json"), JSON.stringify({ name: "other-app", dependencies: { lodash: "^4.0.0" } }), "utf8");
+    assert.equal(workspaceUsesChdf(plainWs, "export const x = 1;"), false);
+    assert.equal(workspaceUsesChdf(plainWs, 'import { tableRef } from "@chdf/chdf";'), true);
+
+    const chdfWs = join(tmpDir, "chdf-dep-workspace");
+    mkdirSync(chdfWs, { recursive: true });
+    writeFileSync(join(chdfWs, "package.json"), JSON.stringify({ name: "analytics-app", dependencies: { "@chdf/chdf": "^0.2.0" } }), "utf8");
+    assert.equal(workspaceUsesChdf(chdfWs, ""), true);
+
+    // Verify activate() hides status bar in non-chdf workspace
+    const built = await buildVscodeExtension();
+    const req = createRequire(import.meta.url);
+    const extMod = req(built.extensionPath) as { activate(ctx: ExtensionContext, vscodeOverride?: VscodeApi): void };
+    let shown = false;
+    let hidden = false;
+    const noopDisposable: Disposable = { dispose() {} };
+    const stubNonChdf: VscodeApi = {
+      StatusBarAlignment: { Left: 1, Right: 2 },
+      ViewColumn: { Beside: 2 },
+      Range: class {
+        readonly start;
+        readonly end;
+        constructor(sl: number, sc: number, el: number, ec: number) {
+          this.start = { line: sl, character: sc };
+          this.end = { line: el, character: ec };
+        }
+      },
+      CodeLens: class {
+        readonly range;
+        readonly command;
+        constructor(range: any, command?: any) {
+          this.range = range;
+          this.command = command;
+        }
+      },
+      workspace: {
+        workspaceFolders: [{ uri: { fsPath: plainWs, toString: () => `file://${plainWs}` }, name: "plain" }],
+        getConfiguration: () => ({ get: <T>(_section: string, def?: T): T => def as T }),
+        onDidChangeConfiguration: () => noopDisposable,
+        onDidSaveTextDocument: () => noopDisposable,
+        createFileSystemWatcher: () => ({
+          ...noopDisposable,
+          onDidChange: () => noopDisposable,
+          onDidCreate: () => noopDisposable,
+          onDidDelete: () => noopDisposable,
+        }),
+      },
+      window: {
+        createStatusBarItem: () => ({
+          ...noopDisposable,
+          text: "",
+          show() { shown = true; },
+          hide() { hidden = true; },
+        }),
+        createOutputChannel: () => ({ ...noopDisposable, clear() {}, appendLine() {}, show() {} }),
+        createTerminal: () => ({ ...noopDisposable, show() {}, sendText() {} }),
+        createWebviewPanel: () => ({ ...noopDisposable, title: "", webview: { html: "" }, reveal() {}, onDidDispose: () => noopDisposable }),
+        showInputBox: async () => undefined,
+        showQuickPick: async () => undefined,
+        showInformationMessage: () => {},
+        showWarningMessage: () => {},
+      },
+      commands: { registerCommand: () => noopDisposable },
+      languages: { registerCodeLensProvider: () => noopDisposable },
+      extensions: { getExtension: () => undefined },
+    };
+    extMod.activate({ subscriptions: [] }, stubNonChdf);
+    assert.equal(shown, false, "status bar should not show in workspaces that do not use chdf");
+    assert.equal(hidden, true, "status bar should be hidden in non-chdf workspaces");
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

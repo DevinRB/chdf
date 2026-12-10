@@ -101,12 +101,13 @@ const INT128_MIN = -(1n << 127n);
 const INT128_MAX = (1n << 127n) - 1n;
 
 const DEFAULT_NULL_TOKENS: readonly string[] = Object.freeze(["", "NULL", "null", "\\N"]);
+const DEFAULT_NULL_TOKEN_SET = new Set<string>(DEFAULT_NULL_TOKENS);
 
 const INT_RE = /^-?(?:0|[1-9]\d*)$/;
 const FLOAT_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+(?:[eE][+-]?\d+)?|[eE][+-]?\d+)$/;
 const DATE_RE = /^(-?\d{4})-(\d{2})-(\d{2})$/;
 const DATETIME_RE = /^(-?\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:(Z)|([+-])(\d{2}):?(\d{2}))?$/;
-const DECIMAL_RE = /^([+-]?)(\d+)(?:\.(\d+))?$/;
+const DECIMAL_RE = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
 
 const LOCAL_IO_META: ResultMeta = Object.freeze({
   queryId: "io",
@@ -198,16 +199,35 @@ function parseDecimalUnscaled(text: string, precision: number, scale: number, co
   const neg = m[1] === "-";
   const intPart = m[2]!;
   const fracPart = m[3] ?? "";
-  if (fracPart.length > scale) {
+  const exp = m[4] !== undefined ? Number(m[4]) : 0;
+  if (!Number.isSafeInteger(exp) || Math.abs(exp) > 1000) {
+    fail("E-TYPE", `Column ${JSON.stringify(colName)}: value ${JSON.stringify(text)} overflows Decimal(${precision}, ${scale}).`);
+  }
+  const allDigits = intPart + fracPart;
+  const pointPos = intPart.length + exp;
+  let intOut: string;
+  let fracOut: string;
+  if (pointPos <= 0) {
+    intOut = "0";
+    fracOut = "0".repeat(-pointPos) + allDigits;
+  } else if (pointPos >= allDigits.length) {
+    intOut = allDigits + "0".repeat(pointPos - allDigits.length);
+    fracOut = "";
+  } else {
+    intOut = allDigits.slice(0, pointPos);
+    fracOut = allDigits.slice(pointPos);
+  }
+  const trimmedFrac = fracOut.replace(/0+$/, "");
+  if (trimmedFrac.length > scale) {
     fail("E-TYPE", `Column ${JSON.stringify(colName)}: value ${JSON.stringify(text)} has more than ${scale} fractional digits for Decimal(${precision}, ${scale}).`);
   }
-  const combined = intPart + fracPart.padEnd(scale, "0");
+  const combined = intOut + trimmedFrac.padEnd(scale, "0");
   const mag = BigInt(combined);
   const maxMag = 10n ** BigInt(precision) - 1n;
   if (mag > maxMag) {
     fail("E-TYPE", `Column ${JSON.stringify(colName)}: value ${JSON.stringify(text)} overflows Decimal(${precision}, ${scale}).`);
   }
-  return neg ? -mag : mag;
+  return neg && mag > 0n ? -mag : mag;
 }
 
 function checkIntRange(value: bigint, bits: number, signed: boolean, colName: string): bigint {
@@ -217,6 +237,27 @@ function checkIntRange(value: bigint, bits: number, signed: boolean, colName: st
     fail("E-TYPE", `Column ${JSON.stringify(colName)}: integer ${value.toString()} is out of range for ${signed ? "Int" : "UInt"}${bits}.`);
   }
   return value;
+}
+
+/** Coerce a value inside a nested Array/Map into its public JS runtime representation (`Table.col().get()` shape). */
+function coerceNestedValue(raw: unknown, dtype: ChDtype, colName: string): unknown {
+  const coerced = coerceValue(raw, dtype, colName);
+  if (coerced === null) return null;
+  const base = unwrapDtype(dtype);
+  switch (base.kind) {
+    case "int":
+      return base.bits <= 32 ? Number(coerced as bigint) : coerced;
+    case "decimal":
+      return new DecimalValueImpl(coerced as bigint, base.scale);
+    case "date":
+      return new DateValueImpl(Number(coerced as bigint));
+    case "datetime":
+      return new InstantValueImpl(coerced as bigint, 0, base.timezone);
+    case "datetime64":
+      return new InstantValueImpl(coerced as bigint, base.precision as DateTimePrecision, base.timezone);
+    default:
+      return coerced;
+  }
 }
 
 function coerceValue(raw: unknown, dtype: ChDtype, colName: string): unknown {
@@ -280,7 +321,6 @@ function coerceValue(raw: unknown, dtype: ChDtype, colName: string): unknown {
     }
     case "decimal": {
       if (isDecimalValue(raw)) {
-        if (raw.scale === base.scale) return parseDecimalUnscaled(raw.toString(), base.precision, base.scale, colName);
         return parseDecimalUnscaled(raw.toString(), base.precision, base.scale, colName);
       }
       if (typeof raw === "bigint") {
@@ -362,11 +402,64 @@ function coerceValue(raw: unknown, dtype: ChDtype, colName: string): unknown {
       }
       return s;
     }
+    case "array": {
+      let arr: unknown;
+      if (Array.isArray(raw)) {
+        arr = raw;
+      } else if (typeof raw === "string") {
+        try {
+          arr = JSON.parse(raw.trim());
+        } catch {
+          fail("E-TYPE", `Column ${JSON.stringify(colName)}: cannot parse ${JSON.stringify(raw)} as Array.`);
+        }
+        if (!Array.isArray(arr)) {
+          fail("E-TYPE", `Column ${JSON.stringify(colName)}: expected JSON array, got ${JSON.stringify(raw)}.`);
+        }
+      } else {
+        fail("E-TYPE", `Column ${JSON.stringify(colName)}: expected Array value, got ${typeof raw}.`);
+      }
+      return (arr as readonly unknown[]).map((el) => coerceNestedValue(el, base.item, colName));
+    }
+    case "map": {
+      let entries: readonly (readonly [unknown, unknown])[];
+      if (raw instanceof Map) {
+        entries = [...raw.entries()];
+      } else if (typeof raw === "string") {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw.trim());
+        } catch {
+          fail("E-TYPE", `Column ${JSON.stringify(colName)}: cannot parse ${JSON.stringify(raw)} as Map.`);
+        }
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          fail("E-TYPE", `Column ${JSON.stringify(colName)}: expected JSON object for Map, got ${JSON.stringify(raw)}.`);
+        }
+        entries = Object.entries(parsed as Record<string, unknown>);
+      } else if (typeof raw === "object" && !Array.isArray(raw)) {
+        entries = Object.entries(raw as Record<string, unknown>);
+      } else {
+        fail("E-TYPE", `Column ${JSON.stringify(colName)}: expected Map or plain object, got ${typeof raw}.`);
+      }
+      const out = new Map<unknown, unknown>();
+      for (const [k, v] of entries) {
+        out.set(coerceNestedValue(k, base.key, colName), coerceNestedValue(v, base.value, colName));
+      }
+      return out;
+    }
     case "string":
     case "uuid":
     case "ipv4":
-    case "ipv6":
-      return typeof raw === "string" ? raw : String(raw);
+    case "ipv6": {
+      if (typeof raw === "string") return raw;
+      if (typeof raw === "object" && raw !== null) {
+        if (isDecimalValue(raw)) return raw.toString();
+        if (isInstantValue(raw)) return raw.toISOString();
+        if (isDateValue(raw)) return raw.toISOString();
+        if (raw instanceof Date) return raw.toISOString();
+        return JSON.stringify(toJsonFriendly(raw, "unsafe"));
+      }
+      return String(raw);
+    }
     default:
       return raw;
   }
@@ -384,6 +477,8 @@ function inferColumnType(values: readonly unknown[], parseStrings: boolean): { r
   let allDecimal = true;
   let allDate = true;
   let allDateTime = true;
+  let allArray = true;
+  const arrayElems: unknown[] = [];
 
   let minInt: bigint | undefined;
   let maxInt: bigint | undefined;
@@ -398,6 +493,13 @@ function inferColumnType(values: readonly unknown[], parseStrings: boolean): { r
       continue;
     }
     nonNullCount++;
+
+    if (Array.isArray(v)) {
+      allBool = allInt = allFloat = allDecimal = allDate = allDateTime = false;
+      for (let j = 0; j < v.length; j++) arrayElems.push(v[j]);
+      continue;
+    }
+    allArray = false;
 
     if (typeof v === "boolean") {
       allInt = allFloat = allDecimal = allDate = allDateTime = false;
@@ -473,6 +575,10 @@ function inferColumnType(values: readonly unknown[], parseStrings: boolean): { r
   if (nonNullCount === 0) {
     baseText = "String";
     hasNull = true;
+  } else if (allArray && !hasNull) {
+    // ClickHouse forbids Nullable(Array(T)); only infer Array(T) when top-level rows are non-null arrays.
+    const elemTypeText = arrayElems.length === 0 ? "String" : inferColumnType(arrayElems, false).typeText;
+    baseText = `Array(${elemTypeText})`;
   } else if (allBool) {
     baseText = "Bool";
   } else if (allInt && minInt !== undefined && maxInt !== undefined) {
@@ -652,13 +758,29 @@ function parseDelimitedRecords(input: string, delimiter: string): ParsedCell[][]
 // ---- Readers -> Table -------------------------------------------------------
 
 /**
- * Decode an Apache Arrow IPC stream (`ArrowStream`) into an immutable `chdf` `Table`.
- * Round-trips `table.toArrow()` losslessly, pure and synchronous (L10).
+ * Decode an Apache Arrow IPC stream (`ArrowStream`) or Arrow IPC File (`.arrow` / `.feather`, `ARROW1` magic)
+ * into an immutable `chdf` `Table`. Pure and synchronous (L10).
  */
 export function fromArrow<S extends Schema = DynamicSchema>(bytes: Uint8Array | ArrayBuffer): Table<S> {
   const u8 = bytes instanceof Uint8Array ? bytes : bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : fail("E-TYPE", "fromArrow() expects a Uint8Array or ArrayBuffer.");
   const codec = getArrowCodec();
   if (!codec) notYet("fromArrow()", 'Import "@chdf/chdf/arrow" to enable ArrowStream decoding.');
+  const isArrowFile =
+    u8.byteLength >= 6 &&
+    u8[0] === 0x41 &&
+    u8[1] === 0x52 &&
+    u8[2] === 0x52 &&
+    u8[3] === 0x4f &&
+    u8[4] === 0x57 &&
+    u8[5] === 0x31;
+  if (isArrowFile) {
+    if (!codec.decodeFile) {
+      fail("E-CAPABILITY", "Arrow IPC File (.arrow/.feather) decoding is not supported by the registered Arrow codec.", {
+        suggestion: 'Import "@chdf/chdf/arrow" or pass an Arrow IPC Stream (ArrowStream) buffer.',
+      });
+    }
+    return codec.decodeFile(u8, LOCAL_IO_META) as unknown as Table<S>;
+  }
   const err = codec.checkFraming(u8);
   if (err) fail("E-STREAM-TRUNCATED", err);
   return codec.decode(u8, LOCAL_IO_META) as unknown as Table<S>;
@@ -955,13 +1077,19 @@ function writeDelimited(table: Table<Schema>, defaultDelimiter: string, options:
       cells[c] =
         val === null
           ? formatted
-          : formatted === "" || formatted === nullText
+          : formatted === "" || formatted === nullText || DEFAULT_NULL_TOKEN_SET.has(formatted)
             ? `"${formatted.replace(/"/g, '""')}"`
             : quoteDelimitedField(formatted, delimiter);
     }
     lines.push(cells.join(delimiter));
   }
-  return lines.join(lineEnding);
+  const out = lines.join(lineEnding);
+  // A 1-column CSV whose final row is empty (unquoted nullText === "") needs a trailing lineEnding
+  // so RFC-4180 parsers distinguish the final null record from a trailing POSIX newline at EOF.
+  if (cols.length === 1 && n > 0 && lines[lines.length - 1] === "") {
+    return out + lineEnding;
+  }
+  return out;
 }
 
 /** Serialize an immutable `chdf` `Table` to RFC-4180 CSV text without float precision loss (L5, L10). */
