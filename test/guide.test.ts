@@ -319,6 +319,8 @@ test("§3.2: chdf/guide exports are isolated from core chdf", () => {
     "./packs/macro": { types: "./dist/packs/macro.d.ts", import: "./dist/packs/macro.js" },
     "./packs/futures": { types: "./dist/packs/futures.d.ts", import: "./dist/packs/futures.js" },
     "./packs/analytics": { types: "./dist/packs/analytics.d.ts", import: "./dist/packs/analytics.js" },
+    "./packs/genai": { types: "./dist/packs/genai.d.ts", import: "./dist/packs/genai.js" },
+    "./packs/ops": { types: "./dist/packs/ops.d.ts", import: "./dist/packs/ops.js" },
     "./ts-plugin": { types: "./dist/ts-plugin.d.ts", import: "./dist/ts-plugin.js", require: "./dist/ts-plugin.cjs" },
     "./chdb": { types: "./dist/chdb.d.ts", import: "./dist/chdb.js" },
     "./sources": { types: "./dist/sources.d.ts", import: "./dist/sources.js" },
@@ -368,23 +370,25 @@ test("§14, #393: every ts.* entry in docs.json matches runtime takes() option k
   assert.ok(docsFile.helpers["ts.lagFeatures"]!.signature.includes("orderBy") && !/\bon\b/.test(docsFile.helpers["ts.lagFeatures"]!.signature), "ts.lagFeatures must document orderBy, not on");
 });
 
-test("§3.2, #393, #422, #423 (decisions 0129, 0138, 0139): standalone chdf/guide stays lean and @chdf/chdf/guide/packs registers all 5 optional packs", async () => {
+test("§3.2, #393, #422, #423, #424 (decisions 0129, 0138, 0139, 0140): standalone chdf/guide stays lean and @chdf/chdf/guide/packs registers all 7 optional packs", async () => {
   const { setPackDocs } = await import("../src/guide-registry.ts");
   // Standalone chdf/guide without guide/packs has 0 bundled pack entries and renders a 1-line pack pointer.
   setPackDocs(Object.freeze({}));
   assert.equal(functionDocs().filter((d) => d.category === "pack").length, 0);
   const leanGuide = guide();
   assert.ok(leanGuide.includes("@chdf/chdf/guide/packs"), "lean guide() should point to @chdf/chdf/guide/packs");
-  assert.ok(leanGuide.includes("@chdf/chdf/packs/{qf,macro,futures,otel,analytics}"));
+  assert.ok(leanGuide.includes("@chdf/chdf/packs/{qf,macro,futures,otel,analytics,genai,ops}"));
 
-  // Importing @chdf/chdf/guide/packs auto-registers all 5 packs.
-  const [packGuideMod, qfMod, macroMod, futuresMod, otelMod, analyticsMod] = await Promise.all([
+  // Importing @chdf/chdf/guide/packs auto-registers all 7 packs.
+  const [packGuideMod, qfMod, macroMod, futuresMod, otelMod, analyticsMod, genaiMod, opsMod] = await Promise.all([
     import("../src/guide-packs.ts"),
     import("../src/packs/qf.ts"),
     import("../src/packs/macro.ts"),
     import("../src/packs/futures.ts"),
     import("../src/packs/otel.ts"),
     import("../src/packs/analytics.ts"),
+    import("../src/packs/genai.ts"),
+    import("../src/packs/ops.ts"),
   ]);
   packGuideMod.registerPackDocs();
   try {
@@ -396,8 +400,10 @@ test("§3.2, #393, #422, #423 (decisions 0129, 0138, 0139): standalone chdf/guid
       ...Object.keys(futuresMod.futures).map((k) => `futures.${k}`),
       ...Object.keys(otelMod.otel).map((k) => `otel.${k}`),
       ...Object.keys(analyticsMod.analytics).map((k) => `analytics.${k}`),
+      ...Object.keys(genaiMod.genai).map((k) => `genai.${k}`),
+      ...Object.keys(opsMod.ops).map((k) => `ops.${k}`),
     ];
-    assert.deepEqual(packDocs.map((d) => d.name).sort(), expectedNames.sort(), "every export across qf, macro, futures, otel, and analytics must be indexed in pack-docs.json");
+    assert.deepEqual(packDocs.map((d) => d.name).sort(), expectedNames.sort(), "every export across all 7 packs must be indexed in pack-docs.json");
     assert.equal(Object.keys(packGuideMod.packDocs).length, expectedNames.length);
 
     // Qualified, bare-name, and wildcard lookups
@@ -408,26 +414,34 @@ test("§3.2, #393, #422, #423 (decisions 0129, 0138, 0139): standalone chdf/guid
     assert.ok(help("otel.redMetrics").includes("otel.redMetrics (pack)") && help("otel.redMetrics").includes("@chdf/chdf/packs/otel"));
     assert.ok(help("analytics.funnel").includes("analytics.funnel (pack)") && help("analytics.funnel").includes("@chdf/chdf/packs/analytics"));
     assert.ok(help("sessionize").includes("analytics.sessionize (pack)"));
+    assert.ok(help("genai.costAttribution").includes("genai.costAttribution (pack)") && help("genai.costAttribution").includes("@chdf/chdf/packs/genai"));
+    assert.ok(help("tokenUsage").includes("genai.tokenUsage (pack)"));
+    assert.ok(help("ops.partHealth").includes("ops.partHealth (pack)") && help("ops.partHealth").includes("@chdf/chdf/packs/ops"));
+    assert.ok(help("queryLogSummary").includes("ops.queryLogSummary (pack)"));
     assert.equal(lookupDoc("qf.*").length, Object.keys(qfMod.qf).length);
     assert.equal(lookupDoc("macro.*").length, Object.keys(macroMod.macro).length);
     assert.equal(lookupDoc("futures.*").length, Object.keys(futuresMod.futures).length);
     assert.equal(lookupDoc("otel.*").length, Object.keys(otelMod.otel).length);
     assert.equal(lookupDoc("analytics.*").length, Object.keys(analyticsMod.analytics).length);
+    assert.equal(lookupDoc("genai.*").length, Object.keys(genaiMod.genai).length);
+    assert.equal(lookupDoc("ops.*").length, Object.keys(opsMod.ops).length);
     // Core operators are not shadowed by pack names, and qualified pack names do not leak core operators
     assert.deepEqual(lookupDoc("diff").map((d) => `${d.category}:${d.name}`), ["operator:diff"]);
     assert.deepEqual(lookupDoc("qf.diff").map((d) => `${d.category}:${d.name}`), ["pack:qf.diff"]);
 
-    // Search queries across all 5 packs
+    // Search queries across all 7 packs
     assert.ok(searchDocs("vintage").some((d) => d.name === "macro.vintageAsOf"));
     assert.ok(searchDocs("crackSpread").some((d) => d.name === "futures.crackSpread"));
     assert.ok(searchDocs("black-scholes").some((d) => d.name === "qf.bsGreeks"));
     assert.ok(searchDocs("redMetrics").some((d) => d.name === "otel.redMetrics"));
     assert.ok(searchDocs("windowFunnel").some((d) => d.name === "analytics.funnel"));
     assert.ok(searchDocs("retention").some((d) => d.name === "analytics.retention"));
+    assert.ok(searchDocs("SpanAttributes").some((d) => d.name === "genai.withGenAiAttrs"));
+    assert.ok(searchDocs("part-explosion").some((d) => d.name === "ops.partHealth"));
 
-    // guide() lists all 5 optional pack subpath imports when pack docs are registered
+    // guide() lists all 7 optional pack subpath imports when pack docs are registered
     const fullText = guide();
-    for (const ns of ["qf", "macro", "futures", "otel", "analytics"]) {
+    for (const ns of ["qf", "macro", "futures", "otel", "analytics", "genai", "ops"]) {
       assert.ok(fullText.includes(`@chdf/chdf/packs/${ns}`), `guide() must list @chdf/chdf/packs/${ns}`);
     }
   } finally {

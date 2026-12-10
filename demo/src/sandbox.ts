@@ -99,7 +99,9 @@ import { versionOf } from "../../src/catalog.ts";
 import { buildConnection } from "../../src/connect.ts";
 import { analytics } from "../../src/packs/analytics.ts";
 import { futures } from "../../src/packs/futures.ts";
+import { genai } from "../../src/packs/genai.ts";
 import { macro } from "../../src/packs/macro.ts";
+import { ops } from "../../src/packs/ops.ts";
 import { otel } from "../../src/packs/otel.ts";
 import { qf } from "../../src/packs/qf.ts";
 import { defaultCapabilities } from "../../src/probe.ts";
@@ -1256,6 +1258,8 @@ function buildSandboxBindings(
     ["macro", macro],
     ["futures", futures],
     ["analytics", analytics],
+    ["genai", genai],
+    ["ops", ops],
     ["toLocal", toLocal],
     ["fromCsv", fromCsv],
     ["fromTsv", fromTsv],
@@ -2275,6 +2279,8 @@ export function createDevToolsRepl(
     macro,
     futures,
     analytics,
+    genai,
+    ops,
     toLocal,
     fromCsv,
     fromTsv,

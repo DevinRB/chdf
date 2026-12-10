@@ -1,0 +1,1418 @@
+// OpenTelemetry GenAI / LLM telemetry analytics pack (`@chdf/chdf/packs/genai`, §3.2, §5.6; #424, decision 0140).
+//
+// Pure functions expanding eagerly to core chdf Expr, Agg, Roles, and Frame nodes over
+// ClickHouse OpenTelemetry `otel_traces` (`SpanAttributes` `Map(String, String)`) or flat typed LLM span tables:
+// - Role preset (`genaiRoles`)
+// - OTel `gen_ai.*` Map attribute extraction with flat-table pass-through (`withGenAiAttrs`)
+// - Token usage & cache hit analytics (`tokenUsage`)
+// - Causal versioned pricing attribution via backward `asofJoin` (`costAttribution`, `checkCausal().ok === true`)
+// - Latency percentiles, TTFT & decode throughput (`latencyMetrics`)
+// - LLM judge / eval quality summaries (`evalSummary`, all score/rate metrics guarded `nonAdditive`)
+// - Multi-step agent/tool trace rollups (`agentTraceTree`)
+//
+// Zero runtime dependencies, zero prototype patching, zero custom IR nodes, and zero `fn.*` escape hatches:
+// every plan produced by `@chdf/chdf/packs/genai` round-trips through `loadPlan(..., { mode: "safe" })`.
+
+import type * as C from "../../spec/contracts.ts";
+import type {
+  AnyFrame,
+  Dimension,
+  DynamicSchema,
+  Expr,
+  FixedDurationInput,
+  Frame,
+  FrameFn,
+  Measure,
+  Schema,
+  ScopedRoles,
+  TBool,
+  TFloat,
+  TStr,
+  TypeSpecs,
+} from "../../spec/contracts.ts";
+import { ident } from "../classify.ts";
+import { fail } from "../errors.ts";
+import { ascSpec, count as countImpl, descSpec, literal, when as whenImpl, zoneOf } from "../expr.ts";
+import type { Col } from "../sql.ts";
+import { takes } from "../takes.ts";
+import { t as tImpl, tzName, type RType } from "../types.ts";
+import { fixedDuration } from "../value.ts";
+import { requireCol, requireFrame, requirePrefix } from "./_cols.ts";
+
+const t = tImpl as unknown as TypeSpecs;
+const count = countImpl as unknown as typeof C.count;
+const lit = literal as unknown as typeof C.lit;
+const when = whenImpl as unknown as typeof C.when;
+const asc = ascSpec as unknown as typeof C.asc;
+const desc = descSpec as unknown as typeof C.desc;
+
+const DAY_NS = 86_400_000_000_000n;
+
+// ---------------------------------------------------------------------------
+// Public Types & Options Interfaces
+// ---------------------------------------------------------------------------
+
+/** Duration unit for span duration or TTFT conversion. */
+export type GenAiDurationUnit = "ns" | "us" | "ms" | "s";
+
+/** Custom attribute extraction spec for `withGenAiAttrs({ custom })`. */
+export interface GenAiAttrSpec {
+  /** Key inside the `SpanAttributes` map (e.g. `"gen_ai.prompt.version"`). */
+  readonly key: string;
+  /** Target scalar type (`"string"` default, `"float"` for `Float64`, `"int"` for `Int64`). */
+  readonly type?: "string" | "float" | "int";
+}
+
+export interface GenAiRolesOptions {
+  /** Event timestamp column name (default `"Timestamp"`). Sets `eventTime`. */
+  readonly time?: string;
+  /** Trace identifier column name (default `"TraceId"`). Used in `entityKeys` when `entity` is omitted. */
+  readonly traceId?: string;
+  /** Span identifier column name (default `"SpanId"`). Used in `entityKeys` when `entity` is omitted. */
+  readonly spanId?: string;
+  /** Explicit entity key column(s) overriding `[traceId, spanId]`. Sets `entityKeys`. */
+  readonly entity?: string | readonly string[];
+  /** Declare `(entityKeys)` unique across rows (defaults to `true` when `entity` is omitted, else `false`). */
+  readonly uniqueKeys?: boolean;
+  /** Optional LLM model column tagged as a `dimension`. */
+  readonly model?: string;
+  /** Optional LLM system/provider column tagged as a `dimension`. */
+  readonly system?: string;
+  /** Optional GenAI operation column tagged as a `dimension`. */
+  readonly operation?: string;
+  /** Optional prompt version column tagged as a `dimension`. */
+  readonly promptVersion?: string;
+  /** Additional dimension column(s) tagged as `dimensions`. */
+  readonly dimensions?: string | readonly string[];
+  /** Optional input token count column tagged as an additive measure (`unit: "tokens"`). */
+  readonly inputTokens?: string;
+  /** Optional output token count column tagged as an additive measure (`unit: "tokens"`). */
+  readonly outputTokens?: string;
+  /** Optional cached token count column tagged as an additive measure (`unit: "tokens"`). */
+  readonly cachedTokens?: string;
+  /** Optional span cost column tagged as an additive measure (with optional `currency`/`currencyColumn`). */
+  readonly cost?: string;
+  /** Additional additive measure column(s). */
+  readonly measures?: string | readonly string[];
+  /** Fixed ISO currency code applied to `cost` (and `measures`) for L12 checks. */
+  readonly currency?: string;
+  /** Currency column name applied to `cost` (and `measures`) for L12 checks. */
+  readonly currencyColumn?: string;
+  /** Optional time-to-first-token column tagged as `nonAdditive` (`unit: "ms"`). */
+  readonly ttft?: string;
+  /** Optional tokens-per-second column tagged as `nonAdditive` (`unit: "tokens/s"`). */
+  readonly tps?: string;
+  /** Optional evaluation score column tagged as `nonAdditive`. */
+  readonly evalScore?: string;
+  /** Additional non-additive numeric column(s). */
+  readonly nonAdditive?: string | readonly string[];
+}
+
+export interface WithGenAiAttrsOptions {
+  /** OTel span attributes `Map(String, String)` column name (default `"SpanAttributes"`). */
+  readonly attrs?: string;
+  /** Optional prefix prepended to extracted column names (default `""`). */
+  readonly prefix?: string;
+  /** Unit of `gen_ai.server.time_to_first_token` values in `attrs` (default `"ms"`, scaled to `ttft_ms`). */
+  readonly ttftUnit?: GenAiDurationUnit;
+  /** Overwrite existing flat columns when present on the input frame (default `false`). */
+  readonly overwrite?: boolean;
+  /** Additional attribute keys to extract into typed scalar columns (`{ outCol: "attr.key" | { key, type? } }`). */
+  readonly custom?: Readonly<Record<string, string | GenAiAttrSpec>>;
+}
+
+export interface TokenUsageOptions {
+  /** Model column name (default `"model"`). */
+  readonly model?: string;
+  /** Input token count column name (default `"input_tokens"`). */
+  readonly inputTokens?: string;
+  /** Output token count column name (default `"output_tokens"`). */
+  readonly outputTokens?: string;
+  /** Cached input token count column name (defaults to `"cached_tokens"` when present on schema, else `0`). */
+  readonly cachedTokens?: string;
+  /** Optional span status column name (defaults to `"StatusCode"` when present on schema). */
+  readonly status?: string;
+  /** Error status code value matched against `status` (default `"STATUS_CODE_ERROR"`). */
+  readonly errorCode?: string;
+  /** Timestamp column name used when `every` time bucketing is set (default `"Timestamp"`). */
+  readonly time?: string;
+  /** Optional fixed time bucket width (e.g. `"5m"`, `"1h"`, `"1d"`). */
+  readonly every?: FixedDurationInput;
+  /** Optional IANA time zone for time bucketing. */
+  readonly tz?: string;
+  /** Output time bucket column name (default `"bucket"`). */
+  readonly bucketAs?: string;
+  /** Optional additional grouping column(s) alongside `model`. */
+  readonly by?: string | readonly string[];
+}
+
+export interface CostAttributionOptions {
+  /** Model column name on `spans` (default `"model"`). */
+  readonly model?: string;
+  /** Model column name on `pricing` (defaults to `model`, i.e. `"model"`). */
+  readonly pricingModel?: string;
+  /** Event timestamp column name on `spans` (default `"Timestamp"`). */
+  readonly time?: string;
+  /** Version effective timestamp column name on `pricing` (default `"effective_at"`). */
+  readonly effectiveAt?: string;
+  /** Input token count column name on `spans` (default `"input_tokens"`). */
+  readonly inputTokens?: string;
+  /** Output token count column name on `spans` (default `"output_tokens"`). */
+  readonly outputTokens?: string;
+  /** Cached input token count column name on `spans` (defaults to `"cached_tokens"` when present, else `0`). */
+  readonly cachedTokens?: string;
+  /** Input price per 1M tokens column name on `pricing` (default `"input_per_1m"`). */
+  readonly inputPer1m?: string;
+  /** Output price per 1M tokens column name on `pricing` (default `"output_per_1m"`). */
+  readonly outputPer1m?: string;
+  /** Cached read price per 1M tokens column name on `pricing` (defaults to `"cache_read_per_1m"` when present, else `0`). */
+  readonly cacheReadPer1m?: string;
+  /** Join mode for backward `asofJoin`: `"left"` (default, keeps unmatched spans as NULL) or `"inner"`. */
+  readonly how?: "left" | "inner";
+  /** Optional fixed currency code attached to emitted cost measures via `withRoles()` (e.g. `"USD"`). */
+  readonly currency?: string;
+  /** Optional currency column name attached to emitted cost measures via `withRoles()`. */
+  readonly currencyColumn?: string;
+  /** When `true`, aggregates span costs by `by` (default `[model]`) into `calls`, tokens, costs, and `cost_per_call`. */
+  readonly summarize?: boolean;
+  /** Grouping column(s) when `summarize: true` (default `[model]`; pass `[]` for whole-table summary). */
+  readonly by?: string | readonly string[];
+  /** Tie-break strategy on `pricing` for equal `(pricingModel, effectiveAt)` timestamps. */
+  readonly tieBreak?: "unique" | string | readonly string[];
+}
+
+export interface LatencyMetricsOptions {
+  /** Span duration column name (default `"Duration"`). */
+  readonly duration?: string;
+  /** Unit of `duration` column (default `"ns"`). */
+  readonly durationUnit?: GenAiDurationUnit;
+  /** Output token count column name used for `tokens_per_sec` (default `"output_tokens"`). */
+  readonly outputTokens?: string;
+  /** Time-to-first-token column name (defaults to `"ttft_ms"` when present on schema; omit if unavailable). */
+  readonly ttft?: string;
+  /** Unit of `ttft` column (default `"ms"`). */
+  readonly ttftUnit?: GenAiDurationUnit;
+  /** Grouping column(s) (default `["model"]`; pass `[]` for whole-table summary). */
+  readonly by?: string | readonly string[];
+  /** Timestamp column name used when `every` time bucketing is set (default `"Timestamp"`). */
+  readonly time?: string;
+  /** Optional fixed time bucket width (e.g. `"5m"`, `"1h"`). */
+  readonly every?: FixedDurationInput;
+  /** Optional IANA time zone for time bucketing. */
+  readonly tz?: string;
+  /** Output time bucket column name (default `"bucket"`). */
+  readonly bucketAs?: string;
+}
+
+export interface EvalSummaryOptions {
+  /** Numeric evaluation/judge score column name (default `"score"`). */
+  readonly score?: string;
+  /** Minimum score threshold for a passing evaluation (`score >= passThreshold`, default `0.5`). */
+  readonly passThreshold?: number;
+  /** Grouping column(s) (default `["model"]`; pass `[]` for overall summary). */
+  readonly by?: string | readonly string[];
+}
+
+export interface AgentTraceTreeOptions {
+  /** Trace identifier column name (default `"TraceId"`). */
+  readonly traceId?: string;
+  /** Span identifier column name (default `"SpanId"`). */
+  readonly spanId?: string;
+  /** Parent span identifier column name (default `"ParentSpanId"`). */
+  readonly parentSpanId?: string;
+  /** Span timestamp column name (default `"Timestamp"`). */
+  readonly time?: string;
+  /** Span duration column name (default `"Duration"`). */
+  readonly duration?: string;
+  /** Unit of `duration` column (default `"ns"`). */
+  readonly durationUnit?: GenAiDurationUnit;
+  /** GenAI operation column name (default `"operation"`, e.g. `"chat"`, `"execute_tool"`, `"invoke_agent"`). */
+  readonly operation?: string;
+  /** Input token count column name (defaults to `"input_tokens"` when present on schema, else `0`). */
+  readonly inputTokens?: string;
+  /** Output token count column name (defaults to `"output_tokens"` when present on schema, else `0`). */
+  readonly outputTokens?: string;
+  /** Span status column name (defaults to `"StatusCode"` when present on schema). */
+  readonly status?: string;
+  /** Error status code value matched against `status` (default `"STATUS_CODE_ERROR"`). */
+  readonly errorCode?: string;
+  /** Optional pre-computed integer span depth column; when omitted, exact parent-chain depth (0..4+) is computed from `ParentSpanId`. */
+  readonly depth?: string;
+  /** Case-insensitive `operation` values counted as LLM calls (default `["chat", "text_completion", "completion", "generate_content", "embeddings"]`). */
+  readonly llmOperations?: readonly string[];
+  /** Case-insensitive `operation` values counted as tool calls (default `["execute_tool", "tool", "tool_call", "function_call"]`). */
+  readonly toolOperations?: readonly string[];
+}
+
+export interface GenAiNamespace {
+  readonly genaiRoles: typeof genaiRoles;
+  readonly withGenAiAttrs: typeof withGenAiAttrs;
+  readonly tokenUsage: typeof tokenUsage;
+  readonly costAttribution: typeof costAttribution;
+  readonly latencyMetrics: typeof latencyMetrics;
+  readonly evalSummary: typeof evalSummary;
+  readonly agentTraceTree: typeof agentTraceTree;
+}
+
+// ---------------------------------------------------------------------------
+// Internal Validation & Pure IR Helpers
+// ---------------------------------------------------------------------------
+
+const UNIT_TO_MS_SCALE: Readonly<Record<GenAiDurationUnit, number>> = Object.freeze({
+  ns: 1e-6,
+  us: 1e-3,
+  ms: 1,
+  s: 1e3,
+});
+
+const DEFAULT_LLM_OPS = Object.freeze(["chat", "text_completion", "completion", "generate_content", "embeddings"]);
+const DEFAULT_TOOL_OPS = Object.freeze(["execute_tool", "tool", "tool_call", "function_call"]);
+
+function unitScale(unit: GenAiDurationUnit | undefined, fallback: GenAiDurationUnit, label: string): number {
+  const u = unit ?? fallback;
+  const scale = UNIT_TO_MS_SCALE[u];
+  if (scale === undefined) fail("E-TYPE", `${label} unit must be "ns", "us", "ms", or "s", got ${JSON.stringify(u)}.`);
+  return scale;
+}
+
+function scaledMsExpr(
+  col: { cast(type: unknown): Expr<TFloat, boolean> },
+  unit: GenAiDurationUnit | undefined,
+  fallback: GenAiDurationUnit,
+  label: string,
+): Expr<TFloat, boolean> {
+  const scale = unitScale(unit, fallback, label);
+  const f = col.cast(t.Float64);
+  return scale === 1 ? f : (f.mul(scale) as unknown as Expr<TFloat, boolean>);
+}
+
+function frameColsOf(frame: AnyFrame): readonly Col[] {
+  return ((frame as unknown as { readonly cols?: readonly Col[] }).cols ?? []);
+}
+
+function strListOf(val: unknown, caller: string, field: string): readonly string[] {
+  if (val === undefined) return [];
+  if (typeof val === "string") return [ident(val)];
+  if (Array.isArray(val)) {
+    const out: string[] = [];
+    for (const item of val) {
+      if (typeof item !== "string") {
+        fail("E-TYPE", `${caller}({ ${field} }) entries must be column name strings, got ${item === null ? "null" : typeof item}.`);
+      }
+      out.push(ident(item));
+    }
+    return out;
+  }
+  return fail("E-TYPE", `${caller}({ ${field} }) must be a column name string or array of strings, got ${val === null ? "null" : typeof val}.`);
+}
+
+function strArrayOf(val: unknown, fallback: readonly string[], caller: string, field: string): readonly string[] {
+  if (val === undefined) return fallback;
+  if (!Array.isArray(val) || val.length === 0) {
+    fail("E-TYPE", `${caller}({ ${field} }) must be a non-empty array of strings.`);
+  }
+  const out: string[] = [];
+  for (const item of val) {
+    if (typeof item !== "string" || item.length === 0) {
+      fail("E-TYPE", `${caller}({ ${field} }) entries must be non-empty strings.`);
+    }
+    out.push(item.toLowerCase());
+  }
+  return out;
+}
+
+function dedupe(items: readonly string[]): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const x of items) {
+    if (!seen.has(x)) {
+      seen.add(x);
+      out.push(x);
+    }
+  }
+  return out;
+}
+
+function requireBool(val: unknown, fallback: boolean, caller: string, field: string): boolean {
+  if (val === undefined) return fallback;
+  if (typeof val !== "boolean") {
+    fail("E-TYPE", `${caller}({ ${field} }) must be a boolean, got ${val === null ? "null" : typeof val}.`);
+  }
+  return val;
+}
+
+function requireErrorCode(val: unknown, caller: string): string {
+  const code = val ?? "STATUS_CODE_ERROR";
+  if (typeof code !== "string") {
+    fail("E-TYPE", `${caller}({ errorCode }) must be a string, got ${code === null ? "null" : typeof code}.`);
+  }
+  return code;
+}
+
+function requireTz(val: unknown, caller: string): string | undefined {
+  if (val === undefined) return undefined;
+  if (typeof val !== "string" || !val.trim()) {
+    fail("E-TYPE", `${caller}({ tz }) must be a non-empty IANA time zone string, got ${String(val)}.`);
+  }
+  return tzName(val);
+}
+
+function requireTemporalCol(frame: AnyFrame, colName: string, caller: string, label: string): RType | undefined {
+  const col = requireCol(frame, colName, { caller, label });
+  if (col && col.rt.kind !== "time" && col.rt.kind !== "date" && col.rt.kind !== "any") {
+    fail(
+      "E-TYPE",
+      `${caller}({ ${label}: ${JSON.stringify(colName)} }) requires a Date, DateTime, or DateTime64 column, got ${col.rt.text || col.rt.kind}.`,
+    );
+  }
+  return col?.rt;
+}
+
+function floorExpr(
+  colExpr: Expr<C.ValidType, boolean>,
+  every: FixedDurationInput,
+  durNs: bigint,
+  colRt: RType | undefined,
+  tz: string | undefined,
+): Expr<C.ValidType, boolean> {
+  if (colRt?.kind === "date") {
+    if (durNs === DAY_NS) return colExpr;
+    return (colExpr as unknown as { dt: { floor(e: FixedDurationInput): Expr<C.ValidType, boolean> } }).dt.floor(every);
+  }
+  const resolvedTz =
+    tz ?? (colRt?.kind === "time" && durNs >= DAY_NS && zoneOf(colRt) === undefined ? "UTC" : undefined);
+  const dtAcc = (colExpr as unknown as {
+    dt: { floor(e: FixedDurationInput, o?: { readonly tz?: string }): Expr<C.ValidType, boolean> };
+  }).dt;
+  return resolvedTz !== undefined ? dtAcc.floor(every, { tz: resolvedTz }) : dtAcc.floor(every);
+}
+
+function sortBySpecs(frame: Frame<DynamicSchema>, specs: readonly unknown[]): Frame<DynamicSchema> {
+  if (specs.length === 0) return frame;
+  return (frame as unknown as { sortBy(...s: unknown[]): Frame<DynamicSchema> }).sortBy(...specs).untyped();
+}
+
+function optionalCol(
+  frame: AnyFrame,
+  explicit: string | undefined,
+  defaultName: string,
+  opts: { readonly numeric?: boolean; readonly caller: string; readonly label: string },
+): string | undefined {
+  if (explicit !== undefined) {
+    const colName = ident(explicit);
+    requireCol(frame, colName, opts);
+    return colName;
+  }
+  const cols = frameColsOf(frame);
+  if (cols.length === 0) return undefined;
+  const found = cols.find((c) => c.name === defaultName);
+  if (!found) return undefined;
+  requireCol(frame, defaultName, opts);
+  return defaultName;
+}
+
+function nonAdditiveRole(reason: string, unit?: string): Measure {
+  return Object.freeze({
+    kind: "nonAdditive" as const,
+    ...(unit ? { unit } : {}),
+    reason,
+  });
+}
+
+function ratioRole(numerator: string, denominator: string): Measure {
+  return Object.freeze({
+    kind: "ratio" as const,
+    numerator,
+    denominator,
+  });
+}
+
+function additiveRole(extra?: { readonly currency?: string; readonly currencyColumn?: string; readonly unit?: string }): Measure {
+  return Object.freeze({
+    kind: "additive" as const,
+    ...(extra?.currency !== undefined ? { currency: extra.currency } : {}),
+    ...(extra?.currencyColumn !== undefined ? { currencyColumn: extra.currencyColumn } : {}),
+    ...(extra?.unit !== undefined ? { unit: extra.unit } : {}),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 1. Semantic Role Preset (`genaiRoles`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Semantic role overlay for OpenTelemetry GenAI / LLM span tables (`eventTime`, `entityKeys` for trace/span/model,
+ * `dimensions` for model/system/operation/prompt_version, additive `measures` for token counts & cost with optional
+ * currency, and `nonAdditive` guards for TTFT, TPS, and eval scores).
+ */
+export const genaiRoles: (opts?: GenAiRolesOptions) => ScopedRoles<never> = takes(
+  "genai.genaiRoles",
+  "1 time traceId spanId entity uniqueKeys model system operation promptVersion dimensions inputTokens outputTokens cachedTokens cost measures currency currencyColumn ttft tps evalScore nonAdditive",
+  (opts: GenAiRolesOptions = {}): ScopedRoles<never> => {
+    const timeCol = ident(opts.time ?? "Timestamp");
+    const entityCols =
+      opts.entity !== undefined
+        ? strListOf(opts.entity, "genai.genaiRoles", "entity")
+        : [ident(opts.traceId ?? "TraceId"), ident(opts.spanId ?? "SpanId")];
+    if (entityCols.length === 0) {
+      fail("E-TYPE", "genai.genaiRoles({ entity }) must contain at least one column.");
+    }
+    const uniqueKeys = requireBool(opts.uniqueKeys, opts.entity === undefined, "genai.genaiRoles", "uniqueKeys");
+    if (opts.currency !== undefined && typeof opts.currency !== "string") {
+      fail("E-TYPE", "genai.genaiRoles({ currency }) must be a string.");
+    }
+    const currencyColumn = opts.currencyColumn !== undefined ? ident(opts.currencyColumn) : undefined;
+
+    const dimNames = dedupe([
+      ...(opts.model !== undefined ? [ident(opts.model)] : []),
+      ...(opts.system !== undefined ? [ident(opts.system)] : []),
+      ...(opts.operation !== undefined ? [ident(opts.operation)] : []),
+      ...(opts.promptVersion !== undefined ? [ident(opts.promptVersion)] : []),
+      ...strListOf(opts.dimensions, "genai.genaiRoles", "dimensions"),
+    ]);
+    const dimensions: (readonly [string, Dimension])[] = dimNames.map((col) =>
+      Object.freeze([col, Object.freeze({ enabled: true as const })] as const),
+    );
+
+    const seenMeasures = new Set<string>();
+    const measures: (readonly [string, Measure])[] = [];
+    const addMeasure = (col: string, spec: Measure): void => {
+      if (seenMeasures.has(col)) {
+        fail("E-TYPE", `genai.genaiRoles() declared measure column ${JSON.stringify(col)} more than once.`);
+      }
+      seenMeasures.add(col);
+      measures.push(Object.freeze([col, spec] as const));
+    };
+
+    for (const tok of [opts.inputTokens, opts.outputTokens, opts.cachedTokens]) {
+      if (tok !== undefined) addMeasure(ident(tok), additiveRole({ unit: "tokens" }));
+    }
+    if (opts.cost !== undefined) {
+      addMeasure(
+        ident(opts.cost),
+        additiveRole({
+          ...(opts.currency !== undefined ? { currency: opts.currency } : {}),
+          ...(currencyColumn !== undefined ? { currencyColumn } : {}),
+        }),
+      );
+    }
+    for (const m of strListOf(opts.measures, "genai.genaiRoles", "measures")) {
+      addMeasure(
+        m,
+        additiveRole({
+          ...(opts.currency !== undefined ? { currency: opts.currency } : {}),
+          ...(currencyColumn !== undefined ? { currencyColumn } : {}),
+        }),
+      );
+    }
+    if (opts.ttft !== undefined) {
+      addMeasure(ident(opts.ttft), nonAdditiveRole("Time-to-first-token is a per-call latency and cannot be summed.", "ms"));
+    }
+    if (opts.tps !== undefined) {
+      addMeasure(ident(opts.tps), nonAdditiveRole("Tokens-per-second is a throughput rate and cannot be summed or averaged.", "tokens/s"));
+    }
+    if (opts.evalScore !== undefined) {
+      addMeasure(ident(opts.evalScore), nonAdditiveRole("Evaluation scores are non-additive across rows."));
+    }
+    for (const col of strListOf(opts.nonAdditive, "genai.genaiRoles", "nonAdditive")) {
+      addMeasure(col, nonAdditiveRole("Non-additive GenAI metric cannot be summed or averaged across rows."));
+    }
+
+    return Object.freeze({
+      eventTime: timeCol,
+      entityKeys: Object.freeze(dedupe(entityCols)),
+      ...(uniqueKeys ? { uniqueKeys: true as const } : {}),
+      ...(dimensions.length > 0 ? { dimensions: Object.freeze(dimensions) } : {}),
+      ...(measures.length > 0 ? { measures: Object.freeze(measures) } : {}),
+    }) as unknown as ScopedRoles<never>;
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 2. OTel `gen_ai.*` Attribute Extraction (`withGenAiAttrs`)
+// ---------------------------------------------------------------------------
+
+interface ResolvedAttr {
+  readonly outCol: string;
+  readonly key: string;
+  readonly type: "string" | "float" | "int";
+  readonly scale: number;
+}
+
+const VALID_ATTR_TYPES = new Set(["string", "float", "int"]);
+
+function parseCustomAttrs(raw: unknown, prefix: string): readonly ResolvedAttr[] {
+  if (raw === undefined) return [];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    fail("E-TYPE", "genai.withGenAiAttrs({ custom }) must be a plain object mapping output names to attribute keys or specs.");
+  }
+  const out: ResolvedAttr[] = [];
+  for (const [col, spec] of Object.entries(raw as Record<string, unknown>)) {
+    const outCol = ident(`${prefix}${col}`);
+    if (typeof spec === "string") {
+      if (!spec.length) fail("E-TYPE", `genai.withGenAiAttrs({ custom.${col} }) attribute key must be non-empty.`);
+      out.push({ outCol, key: spec, type: "string", scale: 1 });
+    } else if (spec && typeof spec === "object" && !Array.isArray(spec)) {
+      const obj = spec as Record<string, unknown>;
+      for (const k of Object.keys(obj)) {
+        if (k !== "key" && k !== "type") {
+          fail("E-TYPE", `genai.withGenAiAttrs({ custom.${col} }) has unknown key ${JSON.stringify(k)} (expected "key" and optional "type").`);
+        }
+      }
+      if (typeof obj["key"] !== "string" || !obj["key"].length) {
+        fail("E-TYPE", `genai.withGenAiAttrs({ custom.${col}.key }) must be a non-empty string.`);
+      }
+      const attrType = (obj["type"] ?? "string") as "string" | "float" | "int";
+      if (typeof attrType !== "string" || !VALID_ATTR_TYPES.has(attrType)) {
+        fail("E-TYPE", `genai.withGenAiAttrs({ custom.${col}.type }) must be "string", "float", or "int", got ${JSON.stringify(attrType)}.`);
+      }
+      out.push({ outCol, key: obj["key"], type: attrType, scale: 1 });
+    } else {
+      fail("E-TYPE", `genai.withGenAiAttrs({ custom.${col} }) must be a string attribute key or { key, type? }.`);
+    }
+  }
+  return out;
+}
+
+/**
+ * Extract OpenTelemetry GenAI semantic-convention attributes (`gen_ai.request.model`, `gen_ai.system`,
+ * `gen_ai.operation.name`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`,
+ * `gen_ai.usage.cache_read_input_tokens`, `gen_ai.response.finish_reasons`, `gen_ai.server.time_to_first_token`,
+ * plus optional `custom` keys) from a `Map(String, String)` `SpanAttributes` column into typed scalar columns
+ * with safe `NULL` handling when keys are absent or empty — or pass through untouched if columns are already flattened.
+ */
+export const withGenAiAttrs: <S extends Schema = DynamicSchema>(opts?: WithGenAiAttrsOptions) => FrameFn<S, DynamicSchema> = takes(
+  "genai.withGenAiAttrs",
+  "1 attrs prefix ttftUnit overwrite custom",
+  <S extends Schema = DynamicSchema>(opts: WithGenAiAttrsOptions = {}): FrameFn<S, DynamicSchema> => {
+    const explicitAttrs = opts.attrs !== undefined;
+    const attrsCol = ident(opts.attrs ?? "SpanAttributes");
+    const prefix = requirePrefix(opts.prefix, "genai.withGenAiAttrs");
+    const ttftScale = unitScale(opts.ttftUnit, "ms", "genai.withGenAiAttrs");
+    const overwrite = requireBool(opts.overwrite, false, "genai.withGenAiAttrs", "overwrite");
+
+    const baseAttrs: readonly ResolvedAttr[] = [
+      { outCol: ident(`${prefix}model`), key: "gen_ai.request.model", type: "string", scale: 1 },
+      { outCol: ident(`${prefix}system`), key: "gen_ai.system", type: "string", scale: 1 },
+      { outCol: ident(`${prefix}operation`), key: "gen_ai.operation.name", type: "string", scale: 1 },
+      { outCol: ident(`${prefix}input_tokens`), key: "gen_ai.usage.input_tokens", type: "int", scale: 1 },
+      { outCol: ident(`${prefix}output_tokens`), key: "gen_ai.usage.output_tokens", type: "int", scale: 1 },
+      { outCol: ident(`${prefix}cached_tokens`), key: "gen_ai.usage.cache_read_input_tokens", type: "int", scale: 1 },
+      { outCol: ident(`${prefix}finish_reasons`), key: "gen_ai.response.finish_reasons", type: "string", scale: 1 },
+      { outCol: ident(`${prefix}ttft_ms`), key: "gen_ai.server.time_to_first_token", type: "float", scale: ttftScale },
+    ];
+    const customAttrs = parseCustomAttrs(opts.custom, prefix);
+    const allAttrs: ResolvedAttr[] = [...baseAttrs];
+    const byName = new Map<string, number>(allAttrs.map((a, i) => [a.outCol, i]));
+    for (const ca of customAttrs) {
+      const idx = byName.get(ca.outCol);
+      if (idx !== undefined) allAttrs[idx] = ca;
+      else {
+        byName.set(ca.outCol, allAttrs.length);
+        allAttrs.push(ca);
+      }
+    }
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "genai.withGenAiAttrs");
+      const cols = frameColsOf(frame);
+      const colNames = new Set(cols.map((c) => c.name));
+
+      if (cols.length > 0 && !colNames.has(attrsCol)) {
+        if (explicitAttrs) {
+          requireCol(frame, attrsCol, { caller: "genai.withGenAiAttrs", label: "attrs" });
+        }
+        const alreadyFlattened = allAttrs.some((a) => colNames.has(a.outCol));
+        if (alreadyFlattened) {
+          return (frame as Frame<S>).untyped();
+        }
+        requireCol(frame, attrsCol, { caller: "genai.withGenAiAttrs", label: "attrs" });
+      }
+
+      if (cols.length > 0) {
+        const attrsInfo = cols.find((c) => c.name === attrsCol)!;
+        if (attrsInfo.rt.kind !== "map" && attrsInfo.rt.kind !== "any") {
+          fail(
+            "E-TYPE",
+            `genai.withGenAiAttrs({ attrs: ${JSON.stringify(attrsCol)} }) requires a Map column, got ${attrsInfo.rt.text || attrsInfo.rt.kind}.`,
+          );
+        }
+      }
+
+      const toExtract = overwrite ? allAttrs : allAttrs.filter((a) => !colNames.has(a.outCol));
+      if (toExtract.length === 0) return (frame as Frame<S>).untyped();
+
+      return (frame as Frame<S>)
+        .untyped()
+        .assign((r) => {
+          const mapExpr = r[attrsCol] as unknown as { at(k: string): Expr<TStr, true> };
+          const rec: Record<string, C.RowValue> = {};
+          for (const spec of toExtract) {
+            const raw = mapExpr.at(spec.key);
+            if (spec.type === "string") {
+              rec[spec.outCol] = raw;
+            } else {
+              const nonEmpty = when([[raw.ne(""), raw]], lit(null, t.String));
+              if (spec.type === "int") {
+                rec[spec.outCol] = nonEmpty.cast(t.Int64);
+              } else {
+                const flt = nonEmpty.cast(t.Float64);
+                rec[spec.outCol] = spec.scale === 1 ? flt : flt.mul(spec.scale);
+              }
+            }
+          }
+          return rec;
+        })
+        .untyped();
+    }) as FrameFn<S, DynamicSchema>;
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 3. Token Usage & Cache Hit Rate (`tokenUsage`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Aggregate LLM calls, `input_tokens`, `output_tokens`, `cached_tokens`, `total_tokens`,
+ * zero-guarded `cache_hit_rate` (`cached / input`), `avg_input_tokens`, `avg_output_tokens`,
+ * and `error_rate` grouped by `model` (plus optional `by` dimensions and `every` time bucket).
+ */
+export const tokenUsage: <S extends Schema = DynamicSchema>(opts?: TokenUsageOptions) => FrameFn<S, DynamicSchema> = takes(
+  "genai.tokenUsage",
+  "1 model inputTokens outputTokens cachedTokens status errorCode time every tz bucketAs by",
+  <S extends Schema = DynamicSchema>(opts: TokenUsageOptions = {}): FrameFn<S, DynamicSchema> => {
+    const modelCol = ident(opts.model ?? "model");
+    const inCol = ident(opts.inputTokens ?? "input_tokens");
+    const outCol = ident(opts.outputTokens ?? "output_tokens");
+    const explicitCached = opts.cachedTokens !== undefined ? ident(opts.cachedTokens) : undefined;
+    const explicitStatus = opts.status !== undefined ? ident(opts.status) : undefined;
+    const errorCode = requireErrorCode(opts.errorCode, "genai.tokenUsage");
+    const timeCol = ident(opts.time ?? "Timestamp");
+    const tz = requireTz(opts.tz, "genai.tokenUsage");
+    const bucketCol = ident(opts.bucketAs ?? "bucket");
+    const byCols = dedupe(strListOf(opts.by, "genai.tokenUsage", "by"));
+
+    let everyDurNs: bigint | undefined;
+    if (opts.every !== undefined) {
+      const dur = fixedDuration(opts.every);
+      everyDurNs = BigInt(dur.ns);
+      if (everyDurNs <= 0n) fail("E-TYPE", "genai.tokenUsage({ every }) must be a positive duration.");
+    }
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "genai.tokenUsage", undefined, { serverOnly: true });
+      requireCol(frame, modelCol, { caller: "genai.tokenUsage", label: "model" });
+      requireCol(frame, inCol, { numeric: true, caller: "genai.tokenUsage", label: "inputTokens" });
+      requireCol(frame, outCol, { numeric: true, caller: "genai.tokenUsage", label: "outputTokens" });
+      const cachedCol = optionalCol(frame, explicitCached, "cached_tokens", {
+        numeric: true,
+        caller: "genai.tokenUsage",
+        label: "cachedTokens",
+      });
+      const statusCol = optionalCol(frame, explicitStatus, "StatusCode", {
+        caller: "genai.tokenUsage",
+        label: "status",
+      });
+      for (const c of byCols) requireCol(frame, c, { caller: "genai.tokenUsage", label: "by" });
+
+      let prepared = (frame as Frame<S>).untyped();
+      if (opts.every !== undefined && everyDurNs !== undefined) {
+        const timeRt = requireTemporalCol(frame, timeCol, "genai.tokenUsage", "time");
+        if (timeRt?.kind === "date" && everyDurNs < DAY_NS) {
+          fail("E-TYPE", `genai.tokenUsage({ every: ${JSON.stringify(opts.every)} }) requires a DateTime/DateTime64 column for sub-day buckets.`);
+        }
+        prepared = prepared
+          .assign((r) => ({
+            [bucketCol]: floorExpr(r[timeCol]!, opts.every!, everyDurNs!, timeRt, tz),
+          }))
+          .untyped();
+      }
+
+      const groupKeys = dedupe([...(opts.every !== undefined ? [bucketCol] : []), modelCol, ...byCols]);
+      const errTmp = "__genai_err_cnt";
+
+      const grouped = prepared
+        .groupBy(groupKeys as never)
+        .agg((r) => {
+          const calls = count();
+          const inSum = r[inCol]!.cast(t.Float64).sum();
+          const outSum = r[outCol]!.cast(t.Float64).sum();
+          const cachedSum = cachedCol ? r[cachedCol]!.cast(t.Float64).sum() : lit(0, t.Float64).sum();
+          const errs = statusCol
+            ? count().where((r[statusCol] as unknown as { cast(ty: unknown): { eq(v: string): Expr<TBool, boolean> } }).cast(t.String).eq(errorCode))
+            : count().where(lit(false, t.Bool));
+          return {
+            calls,
+            input_tokens: inSum,
+            output_tokens: outSum,
+            cached_tokens: cachedSum,
+            [errTmp]: errs,
+          };
+        })
+        .untyped();
+
+      const withDerived = grouped
+        .assign((r) => {
+          const calls = r["calls"]!.cast(t.Float64);
+          const inTok = r["input_tokens"]!.cast(t.Float64);
+          const outTok = r["output_tokens"]!.cast(t.Float64);
+          const cachedTok = r["cached_tokens"]!.cast(t.Float64);
+          const errs = r[errTmp]!.cast(t.Float64);
+          return {
+            total_tokens: inTok.add(outTok),
+            cache_hit_rate: when([[inTok.gt(0), cachedTok.div(inTok)]], lit(0, t.Float64)),
+            avg_input_tokens: when([[calls.gt(0), inTok.div(calls)]], lit(0, t.Float64)),
+            avg_output_tokens: when([[calls.gt(0), outTok.div(calls)]], lit(0, t.Float64)),
+            error_rate: when([[calls.gt(0), errs.div(calls)]], lit(0, t.Float64)),
+          };
+        })
+        .untyped()
+        .drop(errTmp as never)
+        .untyped()
+        .withRoles({
+          measures: Object.freeze([
+            Object.freeze(["calls", additiveRole()] as const),
+            Object.freeze(["input_tokens", additiveRole({ unit: "tokens" })] as const),
+            Object.freeze(["output_tokens", additiveRole({ unit: "tokens" })] as const),
+            Object.freeze(["cached_tokens", additiveRole({ unit: "tokens" })] as const),
+            Object.freeze(["total_tokens", additiveRole({ unit: "tokens" })] as const),
+            Object.freeze(["cache_hit_rate", ratioRole("cached_tokens", "input_tokens")] as const),
+            Object.freeze(["avg_input_tokens", ratioRole("input_tokens", "calls")] as const),
+            Object.freeze(["avg_output_tokens", ratioRole("output_tokens", "calls")] as const),
+            Object.freeze(["error_rate", nonAdditiveRole("Error rate is a ratio and cannot be summed or averaged across groups.")] as const),
+          ]),
+        })
+        .untyped();
+
+      return sortBySpecs(withDerived, groupKeys.map((k) => asc(k)));
+    }) as FrameFn<S, DynamicSchema>;
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 4. Causal Versioned Cost Attribution (`costAttribution`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Join LLM `spans` to a versioned model `pricing` table (`model`, `effective_at`, `input_per_1m`, `output_per_1m`,
+ * optional `cache_read_per_1m`) via causal backward `asofJoin` (`checkCausal().ok === true`), computing per-span
+ * `input_cost`, `output_cost`, `cache_cost`, `total_cost`, and `cache_savings` (or aggregated by `by` when
+ * `summarize: true`) with currency and non-additive roles preserved.
+ */
+export const costAttribution: (spans: AnyFrame, pricing: AnyFrame, opts?: CostAttributionOptions) => Frame<DynamicSchema> = takes(
+  "genai.costAttribution",
+  "3 model pricingModel time effectiveAt inputTokens outputTokens cachedTokens inputPer1m outputPer1m cacheReadPer1m how currency currencyColumn summarize by tieBreak",
+  (spans: AnyFrame, pricing: AnyFrame, opts: CostAttributionOptions = {}): Frame<DynamicSchema> => {
+    requireFrame(spans, "genai.costAttribution", "spans", { serverOnly: true });
+    requireFrame(pricing, "genai.costAttribution", "pricing", { serverOnly: true });
+
+    const modelCol = ident(opts.model ?? "model");
+    const pricingModelCol = ident(opts.pricingModel ?? opts.model ?? "model");
+    const timeCol = ident(opts.time ?? "Timestamp");
+    const effectiveAtCol = ident(opts.effectiveAt ?? "effective_at");
+    const inTokCol = ident(opts.inputTokens ?? "input_tokens");
+    const outTokCol = ident(opts.outputTokens ?? "output_tokens");
+    const explicitCachedTok = opts.cachedTokens !== undefined ? ident(opts.cachedTokens) : undefined;
+    const inRateCol = ident(opts.inputPer1m ?? "input_per_1m");
+    const outRateCol = ident(opts.outputPer1m ?? "output_per_1m");
+    const explicitCacheRate = opts.cacheReadPer1m !== undefined ? ident(opts.cacheReadPer1m) : undefined;
+    const how = opts.how ?? "left";
+    if (how !== "left" && how !== "inner") {
+      fail("E-TYPE", `genai.costAttribution({ how }) must be "left" or "inner", got ${JSON.stringify(how)}.`);
+    }
+    if (opts.currency !== undefined && typeof opts.currency !== "string") {
+      fail("E-TYPE", "genai.costAttribution({ currency }) must be a string.");
+    }
+    const currencyColumn = opts.currencyColumn !== undefined ? ident(opts.currencyColumn) : undefined;
+    const summarize = requireBool(opts.summarize, false, "genai.costAttribution", "summarize");
+    const byCols = opts.by !== undefined ? dedupe(strListOf(opts.by, "genai.costAttribution", "by")) : [modelCol];
+
+    requireCol(spans, modelCol, { caller: "genai.costAttribution", label: "model" });
+    requireTemporalCol(spans, timeCol, "genai.costAttribution", "time");
+    requireCol(spans, inTokCol, { numeric: true, caller: "genai.costAttribution", label: "inputTokens" });
+    requireCol(spans, outTokCol, { numeric: true, caller: "genai.costAttribution", label: "outputTokens" });
+    const cachedTokCol = optionalCol(spans, explicitCachedTok, "cached_tokens", {
+      numeric: true,
+      caller: "genai.costAttribution",
+      label: "cachedTokens",
+    });
+    if (currencyColumn !== undefined) {
+      requireCol(spans, currencyColumn, { caller: "genai.costAttribution", label: "currencyColumn" });
+    }
+    if (summarize) {
+      for (const c of byCols) requireCol(spans, c, { caller: "genai.costAttribution", label: "by" });
+    }
+
+    requireCol(pricing, pricingModelCol, { caller: "genai.costAttribution", label: "pricingModel" });
+    requireTemporalCol(pricing, effectiveAtCol, "genai.costAttribution", "effectiveAt");
+    requireCol(pricing, inRateCol, { numeric: true, caller: "genai.costAttribution", label: "inputPer1m" });
+    requireCol(pricing, outRateCol, { numeric: true, caller: "genai.costAttribution", label: "outputPer1m" });
+    const cacheRateCol = optionalCol(pricing, explicitCacheRate, "cache_read_per_1m", {
+      numeric: true,
+      caller: "genai.costAttribution",
+      label: "cacheReadPer1m",
+    });
+
+    const sEff = "__genai_p_eff";
+    const sInRate = "__genai_p_in";
+    const sOutRate = "__genai_p_out";
+    const sCacheRate = "__genai_p_cache";
+    const extraTieCols: string[] = [];
+    let resolvedTieBreak: "unique" | string | readonly string[] = [sInRate, sOutRate];
+    if (opts.tieBreak !== undefined) {
+      if (opts.tieBreak === "unique") {
+        resolvedTieBreak = "unique";
+      } else {
+        const tbList = strListOf(opts.tieBreak, "genai.costAttribution", "tieBreak");
+        if (tbList.length === 0) fail("E-TYPE", "genai.costAttribution({ tieBreak }) cannot be empty.");
+        const mapped: string[] = [];
+        for (let i = 0; i < tbList.length; i++) {
+          const tbCol = tbList[i]!;
+          requireCol(pricing, tbCol, { caller: "genai.costAttribution", label: "tieBreak" });
+          const alias = `__genai_p_tb_${i}`;
+          extraTieCols.push(tbCol);
+          mapped.push(alias);
+        }
+        resolvedTieBreak = mapped;
+      }
+    }
+
+    const pricingPrepared = (pricing as Frame<DynamicSchema>)
+      .untyped()
+      .select((r) => {
+        const rec: Record<string, C.RowValue> = {
+          [modelCol]: r[pricingModelCol]!,
+          [sEff]: r[effectiveAtCol]!,
+          [sInRate]: r[inRateCol]!.cast(t.Float64),
+          [sOutRate]: r[outRateCol]!.cast(t.Float64),
+          ...(cacheRateCol ? { [sCacheRate]: r[cacheRateCol]!.cast(t.Float64) } : {}),
+        };
+        for (let i = 0; i < extraTieCols.length; i++) {
+          rec[`__genai_p_tb_${i}`] = r[extraTieCols[i]!]!;
+        }
+        return rec;
+      })
+      .untyped()
+      .withRoles({
+        eventTime: sEff,
+        ...(resolvedTieBreak === "unique" ? { entityKeys: Object.freeze([modelCol]), uniqueOrder: true as const } : {}),
+      })
+      .untyped();
+
+    const spansPrepared = (spans as Frame<DynamicSchema>)
+      .untyped()
+      .withRoles({ eventTime: timeCol })
+      .untyped();
+
+    const joined = spansPrepared
+      .asofJoin(pricingPrepared, {
+        on: [modelCol] as never,
+        time: [timeCol, sEff] as never,
+        direction: "backward",
+        allowExact: true,
+        how,
+        tieBreak: resolvedTieBreak as never,
+      })
+      .untyped();
+
+    const costExtra = {
+      ...(opts.currency !== undefined ? { currency: opts.currency } : {}),
+      ...(currencyColumn !== undefined ? { currencyColumn } : {}),
+    };
+
+    const withCosts = joined
+      .assign((r) => {
+        const inTok = r[inTokCol]!.fillNull(0).cast(t.Float64);
+        const outTok = r[outTokCol]!.fillNull(0).cast(t.Float64);
+        const cacheTok = cachedTokCol ? r[cachedTokCol]!.fillNull(0).cast(t.Float64) : lit(0, t.Float64);
+        const uncachedIn = when([[inTok.gt(cacheTok), inTok.sub(cacheTok)]], lit(0, t.Float64));
+        const inRate = r[sInRate]!.cast(t.Float64);
+        const outRate = r[sOutRate]!.cast(t.Float64);
+        const cacheRate = cacheRateCol ? r[sCacheRate]!.fillNull(0).cast(t.Float64) : lit(0, t.Float64);
+        const inCost = uncachedIn.mul(inRate).div(1_000_000);
+        const outCost = outTok.mul(outRate).div(1_000_000);
+        const cacheCost = when([[inRate.notNull(), cacheTok.mul(cacheRate).div(1_000_000)]], lit(null, t.Float64));
+        const savings = when([[inRate.notNull(), cacheTok.mul(inRate.sub(cacheRate)).div(1_000_000)]], lit(null, t.Float64));
+        return {
+          input_cost: inCost,
+          output_cost: outCost,
+          cache_cost: cacheCost,
+          total_cost: inCost.add(outCost).add(cacheCost),
+          cache_savings: savings,
+        };
+      })
+      .untyped();
+
+    const dropCols = [
+      sEff,
+      sInRate,
+      sOutRate,
+      ...(cacheRateCol ? [sCacheRate] : []),
+      ...extraTieCols.map((_, i) => `__genai_p_tb_${i}`),
+    ];
+
+    const cleaned = (withCosts as unknown as { drop(...cols: string[]): Frame<DynamicSchema> }).drop(...dropCols).untyped();
+
+    if (!summarize) {
+      return cleaned
+        .withRoles({
+          measures: Object.freeze([
+            Object.freeze(["input_cost", additiveRole(costExtra)] as const),
+            Object.freeze(["output_cost", additiveRole(costExtra)] as const),
+            Object.freeze(["cache_cost", additiveRole(costExtra)] as const),
+            Object.freeze(["total_cost", additiveRole(costExtra)] as const),
+            Object.freeze(["cache_savings", additiveRole(costExtra)] as const),
+          ]),
+        })
+        .untyped();
+    }
+
+    const aggSpec = (r: C.RowOf<DynamicSchema>) => ({
+      calls: count(),
+      input_tokens: r[inTokCol]!.fillNull(0).cast(t.Float64).sum(),
+      output_tokens: r[outTokCol]!.fillNull(0).cast(t.Float64).sum(),
+      cached_tokens: cachedTokCol ? r[cachedTokCol]!.fillNull(0).cast(t.Float64).sum() : lit(0, t.Float64).sum(),
+      input_cost: r["input_cost"]!.cast(t.Float64).sum(),
+      output_cost: r["output_cost"]!.cast(t.Float64).sum(),
+      cache_cost: r["cache_cost"]!.cast(t.Float64).sum(),
+      total_cost: r["total_cost"]!.cast(t.Float64).sum(),
+      cache_savings: r["cache_savings"]!.cast(t.Float64).sum(),
+    });
+
+    const grouped =
+      byCols.length > 0
+        ? cleaned.groupBy(byCols as never).agg(aggSpec as never).untyped()
+        : cleaned.agg(aggSpec as never).untyped();
+
+    const summary = grouped
+      .assign((r) => {
+        const calls = r["calls"]!.cast(t.Float64);
+        const totalCost = r["total_cost"]!.cast(t.Float64);
+        return {
+          cost_per_call: when([[calls.gt(0), totalCost.div(calls)]], lit(0, t.Float64)),
+        };
+      })
+      .untyped()
+      .withRoles({
+        measures: Object.freeze([
+          Object.freeze(["calls", additiveRole()] as const),
+          Object.freeze(["input_tokens", additiveRole({ unit: "tokens" })] as const),
+          Object.freeze(["output_tokens", additiveRole({ unit: "tokens" })] as const),
+          Object.freeze(["cached_tokens", additiveRole({ unit: "tokens" })] as const),
+          Object.freeze(["input_cost", additiveRole(costExtra)] as const),
+          Object.freeze(["output_cost", additiveRole(costExtra)] as const),
+          Object.freeze(["cache_cost", additiveRole(costExtra)] as const),
+          Object.freeze(["total_cost", additiveRole(costExtra)] as const),
+          Object.freeze(["cache_savings", additiveRole(costExtra)] as const),
+          Object.freeze(["cost_per_call", ratioRole("total_cost", "calls")] as const),
+        ]),
+      })
+      .untyped();
+
+    return byCols.length > 0 ? sortBySpecs(summary, [desc("total_cost"), ...byCols.map((c) => asc(c))]) : summary;
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 5. Latency & Throughput Metrics (`latencyMetrics`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Compute LLM latency percentiles (`duration_p50_ms`, `duration_p95_ms`, `duration_p99_ms`),
+ * optional time-to-first-token percentiles (`ttft_p50_ms`, `ttft_p95_ms`), and zero-guarded
+ * decode throughput `tokens_per_sec`, with all latency/throughput outputs tagged `nonAdditive`.
+ */
+export const latencyMetrics: <S extends Schema = DynamicSchema>(opts?: LatencyMetricsOptions) => FrameFn<S, DynamicSchema> = takes(
+  "genai.latencyMetrics",
+  "1 duration durationUnit outputTokens ttft ttftUnit by time every tz bucketAs",
+  <S extends Schema = DynamicSchema>(opts: LatencyMetricsOptions = {}): FrameFn<S, DynamicSchema> => {
+    const durationCol = ident(opts.duration ?? "Duration");
+    const durationUnit = opts.durationUnit ?? "ns";
+    unitScale(durationUnit, "ns", "genai.latencyMetrics");
+    const outTokCol = ident(opts.outputTokens ?? "output_tokens");
+    const explicitTtft = opts.ttft !== undefined ? ident(opts.ttft) : undefined;
+    const ttftUnit = opts.ttftUnit ?? "ms";
+    unitScale(ttftUnit, "ms", "genai.latencyMetrics");
+    const byCols = opts.by !== undefined ? dedupe(strListOf(opts.by, "genai.latencyMetrics", "by")) : ["model"];
+    const timeCol = ident(opts.time ?? "Timestamp");
+    const tz = requireTz(opts.tz, "genai.latencyMetrics");
+    const bucketCol = ident(opts.bucketAs ?? "bucket");
+
+    let everyDurNs: bigint | undefined;
+    if (opts.every !== undefined) {
+      const dur = fixedDuration(opts.every);
+      everyDurNs = BigInt(dur.ns);
+      if (everyDurNs <= 0n) fail("E-TYPE", "genai.latencyMetrics({ every }) must be a positive duration.");
+    }
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "genai.latencyMetrics", undefined, { serverOnly: true });
+      requireCol(frame, durationCol, { numeric: true, caller: "genai.latencyMetrics", label: "duration" });
+      requireCol(frame, outTokCol, { numeric: true, caller: "genai.latencyMetrics", label: "outputTokens" });
+      const ttftCol = optionalCol(frame, explicitTtft, "ttft_ms", {
+        numeric: true,
+        caller: "genai.latencyMetrics",
+        label: "ttft",
+      });
+      for (const c of byCols) requireCol(frame, c, { caller: "genai.latencyMetrics", label: "by" });
+
+      const durTmp = "__genai_dur_ms";
+      const ttftTmp = "__genai_ttft_ms";
+      const decTmp = "__genai_dec_sec";
+      const outTmp = "__genai_out_sum";
+      const decSumTmp = "__genai_dec_sum";
+
+      let prepared = (frame as Frame<S>).untyped();
+      let timeRt: RType | undefined;
+      if (opts.every !== undefined && everyDurNs !== undefined) {
+        timeRt = requireTemporalCol(frame, timeCol, "genai.latencyMetrics", "time");
+        if (timeRt?.kind === "date" && everyDurNs < DAY_NS) {
+          fail("E-TYPE", `genai.latencyMetrics({ every: ${JSON.stringify(opts.every)} }) requires a DateTime/DateTime64 column for sub-day buckets.`);
+        }
+      }
+
+      prepared = prepared
+        .assign((r) => {
+          const dMs = scaledMsExpr(r[durationCol]!, durationUnit, "ns", "genai.latencyMetrics");
+          const rec: Record<string, C.RowValue> = {
+            [durTmp]: dMs,
+            ...(opts.every !== undefined && everyDurNs !== undefined
+              ? { [bucketCol]: floorExpr(r[timeCol]!, opts.every, everyDurNs, timeRt, tz) }
+              : {}),
+          };
+          if (ttftCol) {
+            const ttftMs = scaledMsExpr(r[ttftCol]!, ttftUnit, "ms", "genai.latencyMetrics");
+            rec[ttftTmp] = ttftMs;
+            rec[decTmp] = when(
+              [
+                [ttftMs.notNull().and(dMs.gt(ttftMs)), dMs.sub(ttftMs).div(1000)],
+                [ttftMs.isNull().and(dMs.gt(0)), dMs.div(1000)],
+              ],
+              lit(0, t.Float64),
+            );
+          } else {
+            rec[decTmp] = when([[dMs.gt(0), dMs.div(1000)]], lit(0, t.Float64));
+          }
+          return rec;
+        })
+        .untyped();
+
+      const groupKeys = dedupe([...(opts.every !== undefined ? [bucketCol] : []), ...byCols]);
+      const aggSpec = (r: C.RowOf<DynamicSchema>) => {
+        const d = r[durTmp]!.cast(t.Float64);
+        const rec: Record<string, C.AggValue> = {
+          calls: count(),
+          duration_p50_ms: d.quantile(0.5),
+          duration_p95_ms: d.quantile(0.95),
+          duration_p99_ms: d.quantile(0.99),
+          ...(ttftCol
+            ? {
+                ttft_p50_ms: r[ttftTmp]!.cast(t.Float64).quantile(0.5),
+                ttft_p95_ms: r[ttftTmp]!.cast(t.Float64).quantile(0.95),
+              }
+            : {}),
+          [outTmp]: r[outTokCol]!.fillNull(0).cast(t.Float64).sum(),
+          [decSumTmp]: r[decTmp]!.cast(t.Float64).sum(),
+        };
+        return rec;
+      };
+
+      const grouped =
+        groupKeys.length > 0
+          ? prepared.groupBy(groupKeys as never).agg(aggSpec as never).untyped()
+          : prepared.agg(aggSpec as never).untyped();
+
+      const roleMeasures: (readonly [string, Measure])[] = [
+        Object.freeze(["calls", additiveRole()] as const),
+        Object.freeze(["duration_p50_ms", nonAdditiveRole("Duration quantiles cannot be summed or averaged.", "ms")] as const),
+        Object.freeze(["duration_p95_ms", nonAdditiveRole("Duration quantiles cannot be summed or averaged.", "ms")] as const),
+        Object.freeze(["duration_p99_ms", nonAdditiveRole("Duration quantiles cannot be summed or averaged.", "ms")] as const),
+        ...(ttftCol
+          ? [
+              Object.freeze(["ttft_p50_ms", nonAdditiveRole("TTFT quantiles cannot be summed or averaged.", "ms")] as const),
+              Object.freeze(["ttft_p95_ms", nonAdditiveRole("TTFT quantiles cannot be summed or averaged.", "ms")] as const),
+            ]
+          : []),
+        Object.freeze(["tokens_per_sec", nonAdditiveRole("Throughput rate cannot be summed or averaged across groups.", "tokens/s")] as const),
+      ];
+
+      const out = grouped
+        .assign((r) => {
+          const outSum = r[outTmp]!.cast(t.Float64);
+          const decSum = r[decSumTmp]!.cast(t.Float64);
+          return {
+            tokens_per_sec: when([[decSum.gt(0), outSum.div(decSum)]], lit(0, t.Float64)),
+          };
+        })
+        .untyped()
+        .drop(outTmp as never, decSumTmp as never)
+        .untyped()
+        .withRoles({ measures: Object.freeze(roleMeasures) })
+        .untyped();
+
+      return groupKeys.length > 0 ? sortBySpecs(out, groupKeys.map((k) => asc(k))) : out;
+    }) as FrameFn<S, DynamicSchema>;
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 6. LLM Judge / Eval Quality Summary (`evalSummary`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Summarize LLM evaluation/judge scores (`eval_count`, `mean_score`, `pass_rate`, `p10_score`, `p50_score`,
+ * `p90_score`, `std_score`) across `by` dimensions (default `["model"]`). Tags all score and rate metrics as
+ * `nonAdditive` via `withRoles()` so `rollup()` refuses unsafe re-averaging.
+ */
+export const evalSummary: <S extends Schema = DynamicSchema>(opts?: EvalSummaryOptions) => FrameFn<S, DynamicSchema> = takes(
+  "genai.evalSummary",
+  "1 score passThreshold by",
+  <S extends Schema = DynamicSchema>(opts: EvalSummaryOptions = {}): FrameFn<S, DynamicSchema> => {
+    const scoreCol = ident(opts.score ?? "score");
+    const passThreshold = opts.passThreshold ?? 0.5;
+    if (typeof passThreshold !== "number" || !Number.isFinite(passThreshold)) {
+      fail("E-TYPE", `genai.evalSummary({ passThreshold }) must be a finite number, got ${String(passThreshold)}.`);
+    }
+    const byCols = opts.by !== undefined ? dedupe(strListOf(opts.by, "genai.evalSummary", "by")) : ["model"];
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "genai.evalSummary", undefined, { serverOnly: true });
+      requireCol(frame, scoreCol, { numeric: true, caller: "genai.evalSummary", label: "score" });
+      for (const c of byCols) requireCol(frame, c, { caller: "genai.evalSummary", label: "by" });
+
+      const passTmp = "__genai_pass_cnt";
+      const aggSpec = (r: C.RowOf<DynamicSchema>) => {
+        const s = r[scoreCol]!.cast(t.Float64);
+        return {
+          eval_count: count().where(s.notNull()),
+          [passTmp]: count().where(s.notNull().and(s.ge(passThreshold))),
+          mean_score: s.mean(),
+          p10_score: s.quantile(0.1),
+          p50_score: s.quantile(0.5),
+          p90_score: s.quantile(0.9),
+          std_score: s.std(),
+        };
+      };
+
+      const base = (frame as Frame<S>).untyped();
+      const grouped =
+        byCols.length > 0
+          ? base.groupBy(byCols as never).agg(aggSpec as never).untyped()
+          : base.agg(aggSpec as never).untyped();
+
+      const out = grouped
+        .assign((r) => {
+          const n = r["eval_count"]!.cast(t.Float64);
+          const p = r[passTmp]!.cast(t.Float64);
+          return {
+            pass_rate: when([[n.gt(0), p.div(n)]], lit(0, t.Float64)),
+          };
+        })
+        .untyped()
+        .drop(passTmp as never)
+        .untyped()
+        .withRoles({
+          measures: Object.freeze([
+            Object.freeze(["eval_count", additiveRole()] as const),
+            Object.freeze(["mean_score", nonAdditiveRole("Mean evaluation score cannot be re-averaged across groups.")] as const),
+            Object.freeze(["pass_rate", nonAdditiveRole("Evaluation pass rate cannot be re-averaged across groups.")] as const),
+            Object.freeze(["p10_score", nonAdditiveRole("Score quantile cannot be re-averaged across groups.")] as const),
+            Object.freeze(["p50_score", nonAdditiveRole("Score quantile cannot be re-averaged across groups.")] as const),
+            Object.freeze(["p90_score", nonAdditiveRole("Score quantile cannot be re-averaged across groups.")] as const),
+            Object.freeze(["std_score", nonAdditiveRole("Score standard deviation cannot be re-averaged across groups.")] as const),
+          ]),
+        })
+        .untyped();
+
+      return byCols.length > 0 ? sortBySpecs(out, byCols.map((c) => asc(c))) : out;
+    }) as FrameFn<S, DynamicSchema>;
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 7. Multi-Step Agent Trace Tree (`agentTraceTree`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Aggregate multi-step agent/tool-call spans by `TraceId`: `span_count`, `llm_calls`, `tool_calls`,
+ * `max_depth`, `root_operation`, `total_tokens`, `total_duration_ms`, `has_error`, `first_ts`, and `last_ts`.
+ */
+export const agentTraceTree: <S extends Schema = DynamicSchema>(opts?: AgentTraceTreeOptions) => FrameFn<S, DynamicSchema> = takes(
+  "genai.agentTraceTree",
+  "1 traceId spanId parentSpanId time duration durationUnit operation inputTokens outputTokens status errorCode depth llmOperations toolOperations",
+  <S extends Schema = DynamicSchema>(opts: AgentTraceTreeOptions = {}): FrameFn<S, DynamicSchema> => {
+    const traceIdCol = ident(opts.traceId ?? "TraceId");
+    const spanIdCol = ident(opts.spanId ?? "SpanId");
+    const parentCol = ident(opts.parentSpanId ?? "ParentSpanId");
+    const timeCol = ident(opts.time ?? "Timestamp");
+    const durationCol = ident(opts.duration ?? "Duration");
+    const durationUnit = opts.durationUnit ?? "ns";
+    unitScale(durationUnit, "ns", "genai.agentTraceTree");
+    const opCol = ident(opts.operation ?? "operation");
+    const explicitInTok = opts.inputTokens !== undefined ? ident(opts.inputTokens) : undefined;
+    const explicitOutTok = opts.outputTokens !== undefined ? ident(opts.outputTokens) : undefined;
+    const explicitStatus = opts.status !== undefined ? ident(opts.status) : undefined;
+    const errorCode = requireErrorCode(opts.errorCode, "genai.agentTraceTree");
+    const explicitDepth = opts.depth !== undefined ? ident(opts.depth) : undefined;
+    const llmOps = strArrayOf(opts.llmOperations, DEFAULT_LLM_OPS, "genai.agentTraceTree", "llmOperations");
+    const toolOps = strArrayOf(opts.toolOperations, DEFAULT_TOOL_OPS, "genai.agentTraceTree", "toolOperations");
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "genai.agentTraceTree", undefined, { serverOnly: true });
+      requireCol(frame, traceIdCol, { caller: "genai.agentTraceTree", label: "traceId" });
+      requireCol(frame, spanIdCol, { caller: "genai.agentTraceTree", label: "spanId" });
+      requireCol(frame, parentCol, { caller: "genai.agentTraceTree", label: "parentSpanId" });
+      requireTemporalCol(frame, timeCol, "genai.agentTraceTree", "time");
+      requireCol(frame, durationCol, { numeric: true, caller: "genai.agentTraceTree", label: "duration" });
+      requireCol(frame, opCol, { caller: "genai.agentTraceTree", label: "operation" });
+      const inTokCol = optionalCol(frame, explicitInTok, "input_tokens", {
+        numeric: true,
+        caller: "genai.agentTraceTree",
+        label: "inputTokens",
+      });
+      const outTokCol = optionalCol(frame, explicitOutTok, "output_tokens", {
+        numeric: true,
+        caller: "genai.agentTraceTree",
+        label: "outputTokens",
+      });
+      const statusCol = optionalCol(frame, explicitStatus, "StatusCode", {
+        caller: "genai.agentTraceTree",
+        label: "status",
+      });
+      if (explicitDepth !== undefined) {
+        requireCol(frame, explicitDepth, { numeric: true, caller: "genai.agentTraceTree", label: "depth" });
+      }
+
+      const durTmp = "__genai_tree_dur";
+      const tokTmp = "__genai_tree_tok";
+      const rootOpTmp = "__genai_root_op";
+      const anyOpTmp = "__genai_any_op";
+      const depthTmp = "__genai_depth";
+      const pNorm = "__genai_p0";
+
+      const base = (frame as Frame<S>)
+        .untyped()
+        .assign((r) => {
+          const p = r[parentCol]!;
+          const pStr = p.cast(t.String).fillNull("");
+          const opStr = r[opCol]!.cast(t.String);
+          const inT = inTokCol ? r[inTokCol]!.fillNull(0).cast(t.Float64) : lit(0, t.Float64);
+          const outT = outTokCol ? r[outTokCol]!.fillNull(0).cast(t.Float64) : lit(0, t.Float64);
+          return {
+            [durTmp]: scaledMsExpr(r[durationCol]!, durationUnit, "ns", "genai.agentTraceTree"),
+            [tokTmp]: inT.add(outT),
+            [pNorm]: pStr,
+            [rootOpTmp]: when([[pStr.eq(""), opStr]], lit(null, t.String)),
+          };
+        })
+        .untyped();
+
+      let withDepth: Frame<DynamicSchema>;
+      if (explicitDepth !== undefined) {
+        withDepth = base
+          .assign((r) => ({ [depthTmp]: r[explicitDepth]!.cast(t.Int64) }))
+          .untyped();
+      } else {
+        // Compute exact parent-chain depth (0 for root, up to 4+ hops) via uniquely keyed span->parent lookup.
+        const parentMap = (outName: string, keyName: string) =>
+          base
+            .groupBy([traceIdCol, spanIdCol] as never)
+            .agg((r) => ({ [outName]: r[pNorm]!.min() }))
+            .untyped()
+            .rename({ [spanIdCol]: keyName } as never)
+            .untyped();
+
+        const hop1 = parentMap("__genai_p1", "__genai_k1");
+        const hop2 = parentMap("__genai_p2", "__genai_k2");
+        const hop3 = parentMap("__genai_p3", "__genai_k3");
+
+        withDepth = base
+          .assign((r) => ({ __genai_k1: r[pNorm]! }))
+          .untyped()
+          .join(hop1, { on: [traceIdCol, "__genai_k1"] as never, how: "left" })
+          .untyped()
+          .assign((r) => ({ __genai_k2: r["__genai_p1"]!.fillNull("") }))
+          .untyped()
+          .join(hop2, { on: [traceIdCol, "__genai_k2"] as never, how: "left" })
+          .untyped()
+          .assign((r) => ({ __genai_k3: r["__genai_p2"]!.fillNull("") }))
+          .untyped()
+          .join(hop3, { on: [traceIdCol, "__genai_k3"] as never, how: "left" })
+          .untyped()
+          .assign((r) => {
+            const p0 = r[pNorm]!;
+            const p1 = r["__genai_p1"]!.fillNull("");
+            const p2 = r["__genai_p2"]!.fillNull("");
+            const p3 = r["__genai_p3"]!.fillNull("");
+            return {
+              [depthTmp]: when(
+                [
+                  [p0.eq(""), lit(0, t.Int64)],
+                  [p1.eq(""), lit(1, t.Int64)],
+                  [p2.eq(""), lit(2, t.Int64)],
+                  [p3.eq(""), lit(3, t.Int64)],
+                ],
+                lit(4, t.Int64),
+              ),
+            };
+          })
+          .untyped();
+      }
+
+      const aggregated = withDepth
+        .groupBy([traceIdCol] as never)
+        .agg((r) => {
+          const opLower = r[opCol]!.cast(t.String).str.lower();
+          const isLlm = opLower.isIn(llmOps);
+          const isTool = opLower.isIn(toolOps);
+          const errs = statusCol
+            ? count().where((r[statusCol] as unknown as { cast(ty: unknown): { eq(v: string): Expr<TBool, boolean> } }).cast(t.String).eq(errorCode))
+            : count().where(lit(false, t.Bool));
+          return {
+            span_count: count(),
+            llm_calls: count().where(isLlm),
+            tool_calls: count().where(isTool),
+            max_depth: r[depthTmp]!.cast(t.Int64).max(),
+            [rootOpTmp]: r[rootOpTmp]!.min(),
+            [anyOpTmp]: r[opCol]!.cast(t.String).min(),
+            total_tokens: r[tokTmp]!.cast(t.Float64).sum(),
+            total_duration_ms: r[durTmp]!.cast(t.Float64).sum(),
+            has_error: errs.gt(0),
+            first_ts: r[timeCol]!.min(),
+            last_ts: r[timeCol]!.max(),
+          };
+        })
+        .untyped()
+        .assign((r) => ({
+          root_operation: r[rootOpTmp]!.fillNull(r[anyOpTmp]! as never),
+        }))
+        .untyped()
+        .drop(rootOpTmp as never, anyOpTmp as never)
+        .untyped()
+        .withRoles({
+          measures: Object.freeze([
+            Object.freeze(["span_count", additiveRole()] as const),
+            Object.freeze(["llm_calls", additiveRole()] as const),
+            Object.freeze(["tool_calls", additiveRole()] as const),
+            Object.freeze(["max_depth", nonAdditiveRole("Maximum trace depth cannot be summed across traces.")] as const),
+            Object.freeze(["total_tokens", additiveRole({ unit: "tokens" })] as const),
+            Object.freeze(["total_duration_ms", nonAdditiveRole("Trace cumulative span duration is not wall-clock additive across traces.", "ms")] as const),
+          ]),
+        })
+        .untyped();
+
+      return sortBySpecs(aggregated, [asc(traceIdCol)]);
+    }) as FrameFn<S, DynamicSchema>;
+  },
+);
+
+/** OpenTelemetry GenAI / LLM telemetry analytics pack (`@chdf/chdf/packs/genai`). */
+export const genai: GenAiNamespace = Object.freeze({
+  genaiRoles,
+  withGenAiAttrs,
+  tokenUsage,
+  costAttribution,
+  latencyMetrics,
+  evalSummary,
+  agentTraceTree,
+});

@@ -41,7 +41,7 @@ const docTerminals = docs.terminals as Readonly<Record<string, DocItem>>;
 const docOperators = docs.operators as Readonly<Record<string, DocItem>>;
 const docBuiltins = docs.builtins as Readonly<Record<string, DocItem>>;
 const docHelpers = docs.helpers as Readonly<Record<string, HelperDocItem>>;
-const PACK_NAMESPACES = ["qf", "macro", "futures", "otel", "analytics"] as const;
+const PACK_NAMESPACES = ["qf", "macro", "futures", "otel", "analytics", "genai", "ops"] as const;
 const HELPER_NAMESPACES = ["ts", "exact"] as const;
 
 /** Collapses rows with identical descriptions into one line: `a, b: text`. */

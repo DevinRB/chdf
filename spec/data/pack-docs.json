@@ -436,6 +436,62 @@
     "analytics.abTest": {
       "summary": "Two-sample proportion or Welch continuous A/B test with lift, z-score, p-value, and CI.",
       "signature": "({ variant?, control?, converted?, metric?, by?, alpha? }?)"
+    },
+    "genai.genaiRoles": {
+      "summary": "Semantic role preset for OTel GenAI/LLM span tables (eventTime, entityKeys, dimensions, tokens, cost, TTFT/TPS/eval).",
+      "signature": "({ time?, traceId?, spanId?, entity?, model?, inputTokens?, outputTokens?, cost?, currency?, ttft?, tps?, evalScore?, ... }?)"
+    },
+    "genai.withGenAiAttrs": {
+      "summary": "Extract typed scalar columns from OTel SpanAttributes Map(String, String) with safe NULL handling or pass through flat tables.",
+      "signature": "({ attrs?, prefix?, ttftUnit?, overwrite?, custom? }?)"
+    },
+    "genai.tokenUsage": {
+      "summary": "Aggregate LLM calls, input/output/cached/total tokens, cache_hit_rate, avg tokens, and error_rate by model or bucket.",
+      "signature": "({ model?, inputTokens?, outputTokens?, cachedTokens?, status?, every?, tz?, by?, ... }?)"
+    },
+    "genai.costAttribution": {
+      "summary": "Causal backward asofJoin linking LLM spans to versioned model pricing tables for input/output/cache cost and savings.",
+      "signature": "(spans, pricing, { model?, time?, effectiveAt?, inputPer1m?, outputPer1m?, cacheReadPer1m?, currency?, summarize?, by?, ... }?)"
+    },
+    "genai.latencyMetrics": {
+      "summary": "Compute LLM duration p50/p95/p99, optional TTFT p50/p95, and zero-guarded tokens_per_sec throughput.",
+      "signature": "({ duration?, durationUnit?, outputTokens?, ttft?, ttftUnit?, by?, every?, tz?, ... }?)"
+    },
+    "genai.evalSummary": {
+      "summary": "Summarize LLM judge/eval scores (count, mean, pass_rate, p10/p50/p90, std) guarded as nonAdditive.",
+      "signature": "({ score?, passThreshold?, by? }?)"
+    },
+    "genai.agentTraceTree": {
+      "summary": "Roll up multi-step agent/tool-call spans per TraceId into span/LLM/tool counts, max_depth, root_operation, tokens, and duration.",
+      "signature": "({ traceId?, spanId?, parentSpanId?, time?, duration?, operation?, depth?, llmOperations?, toolOperations?, ... }?)"
+    },
+    "ops.queryLogSummary": {
+      "summary": "Group system.query_log by normalized_query_hash, chdf_plan_hash, or user with latency quantiles, read cost, peak memory, and error rate.",
+      "signature": "({ window?, chdfOnly?, by?, sortBy?, limit?, includeErrors?, ... }?)"
+    },
+    "ops.slowQueries": {
+      "summary": "Filter system.query_log for slow or heavy queries exceeding thresholdMs, minReadRows, or minMemoryBytes.",
+      "signature": "({ thresholdMs?, minReadRows?, minMemoryBytes?, window?, chdfOnly?, limit?, ... }?)"
+    },
+    "ops.fullScanQueries": {
+      "summary": "Detect low-selectivity system.query_log scans with zero-guarded selectivity and scan_ratio sorted by read_rows.",
+      "signature": "({ minReadRows?, maxSelectivity?, window?, chdfOnly?, limit?, ... }?)"
+    },
+    "ops.partHealth": {
+      "summary": "Analyze active system.parts by (database, table) with compression ratio, compact/wide counts, and part-explosion warnings.",
+      "signature": "({ database?, warnParts?, onlyWarnings?, limit?, ... }?)"
+    },
+    "ops.columnCompression": {
+      "summary": "Analyze system.columns or parts_columns compression ratio and pct_of_table_bytes via .over({ by: ['database', 'table'] }).",
+      "signature": "({ database?, table?, minBytes?, limit?, ... }?)"
+    },
+    "ops.stuckMutations": {
+      "summary": "Filter incomplete system.mutations (is_done = 0) with elapsed age_seconds and failure diagnostics sorted by parts_to_do.",
+      "signature": "({ database?, onlyFailed?, minAgeSeconds?, limit?, ... }?)"
+    },
+    "ops.activeMerges": {
+      "summary": "Inspect active system.merges (elapsed, progress, num_parts, bytes, memory_usage, is_mutation) sorted slowest-first.",
+      "signature": "({ database?, table?, onlyMutations?, minElapsed?, limit?, ... }?)"
     }
   }
 }

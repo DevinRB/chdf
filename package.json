@@ -90,6 +90,14 @@
       "types": "./dist/packs/analytics.d.ts",
       "import": "./dist/packs/analytics.js"
     },
+    "./packs/genai": {
+      "types": "./dist/packs/genai.d.ts",
+      "import": "./dist/packs/genai.js"
+    },
+    "./packs/ops": {
+      "types": "./dist/packs/ops.d.ts",
+      "import": "./dist/packs/ops.js"
+    },
     "./ts-plugin": {
       "types": "./dist/ts-plugin.d.ts",
       "import": "./dist/ts-plugin.js",

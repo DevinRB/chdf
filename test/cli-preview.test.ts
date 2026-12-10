@@ -283,3 +283,105 @@ test("decision 0136 [fixture]: chdf run supports async factories, --sql/--dry-ru
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("decision 0140 (#424) [fixture]: chdf top and chdf audit support --help, strict flag validation, and live --local chdb diagnostics", async () => {
+  // 1. Per-subcommand --help / -h and unknown-flag rejection
+  for (const cmd of ["top", "audit"]) {
+    const h = captureIo();
+    assert.equal(await runCli([cmd, "--help"], h.io), 0, h.err.join("\n"));
+    assert.ok(h.out.join("\n").includes(`chdf ${cmd}`), `expected usage for ${cmd}`);
+  }
+  const badTopFlag = captureIo();
+  assert.equal(await runCli(["top", "--local", "--chdf-onli"], badTopFlag.io), 1);
+  assert.match(badTopFlag.err.join("\n"), /E-TYPE.*--chdf-onli/);
+  assert.match(badTopFlag.err.join("\n"), /--chdf-only/);
+
+  const badAuditFlag = captureIo();
+  assert.equal(await runCli(["audit", "--local", "--warn-part", "50"], badAuditFlag.io), 1);
+  assert.match(badAuditFlag.err.join("\n"), /E-TYPE.*--warn-part/);
+  assert.match(badAuditFlag.err.join("\n"), /--warn-parts/);
+
+  // 2. Seed a persistent chdb directory in an isolated subprocess (chdb allows 1 active data dir per process)
+  //    with real MergeTree parts + a query_log table, then run `chdf audit` and `chdf top` end-to-end.
+  const dir = mkdtempSync(join(tmpdir(), "chdf-cli-ops-"));
+  const dbPath = join(dir, "chdb_data");
+  try {
+    const { spawnSync } = await import("node:child_process");
+    const chdbModUrl = new URL("../src/chdb.ts", import.meta.url).href;
+    const cliEntry = resolve(ROOT, "src/cli.ts");
+    const seedScript = `
+      const { createChdbTransport } = await import(${JSON.stringify(chdbModUrl)});
+      const tr = createChdbTransport({ path: ${JSON.stringify(dbPath)} });
+      try {
+        await tr.exec("CREATE DATABASE IF NOT EXISTS ops_cli");
+        await tr.exec("CREATE TABLE ops_cli.events (id UInt64, msg String) ENGINE = MergeTree ORDER BY id");
+        await tr.exec("INSERT INTO ops_cli.events VALUES (1, 'a'), (2, 'b')");
+        await tr.exec("INSERT INTO ops_cli.events VALUES (3, 'c')");
+        await tr.exec(\`CREATE TABLE ops_cli.query_log (
+          type String,
+          event_time DateTime('UTC'),
+          query_id String,
+          normalized_query_hash UInt64,
+          query_duration_ms UInt64,
+          read_rows UInt64,
+          read_bytes UInt64,
+          result_rows UInt64,
+          memory_usage UInt64,
+          user String,
+          log_comment String,
+          exception_code Int32,
+          query String
+        ) ENGINE = MergeTree ORDER BY event_time\`);
+        await tr.exec(\`INSERT INTO ops_cli.query_log VALUES
+          ('QueryFinish', now() - INTERVAL 5 MINUTE, 'q1', 101, 2500, 100000, 8000000, 10, 50000000, 'alice', 'chdf:11111111111111111111111111111111', 0, 'SELECT 1'),
+          ('QueryFinish', now() - INTERVAL 3 MINUTE, 'q2', 202, 400,  20000,  1600000, 5,  10000000, 'bob',   'adhoc', 0, 'SELECT 2')\`);
+      } finally {
+        await tr.close();
+      }
+    `;
+    const seeded = spawnSync(process.execPath, ["--input-type=module", "-e", seedScript], { encoding: "utf8" });
+    assert.equal(seeded.status, 0, seeded.stderr);
+
+    const runSub = (args: readonly string[]) =>
+      spawnSync(process.execPath, [cliEntry, ...args], { cwd: ROOT, encoding: "utf8" });
+
+    // chdf audit --local --path <dbPath> --database ops_cli --warn-parts 1 (text + --json)
+    const auditText = runSub(["audit", "--local", "--path", dbPath, "--database", "ops_cli", "--warn-parts", "1", "--limit", "10"]);
+    assert.equal(auditText.status, 0, auditText.stderr);
+    assert.ok(auditText.stdout.includes("Part Health") && auditText.stdout.includes("ops_cli") && auditText.stdout.includes("events"), auditText.stdout);
+    assert.ok(auditText.stdout.includes("Stuck Mutations"), auditText.stdout);
+
+    const auditJson = runSub(["audit", "--local", "--path", dbPath, "--database", "ops_cli", "--warn-parts", "1", "--json"]);
+    assert.equal(auditJson.status, 0, auditJson.stderr);
+    const auditPayload = JSON.parse(auditJson.stdout) as {
+      parts: { database: string; table: string; active_parts: number; part_explosion_warning: boolean }[];
+      mutations: unknown[];
+      warnings: { warnParts: number; partExplosionTables: number; stuckMutations: number };
+    };
+    assert.ok(auditPayload.parts.some((p) => p.table === "events" && p.part_explosion_warning === true));
+    assert.equal(auditPayload.warnings.warnParts, 1);
+    assert.ok(auditPayload.warnings.partExplosionTables >= 1);
+
+    // chdf top --local --path <dbPath> --table ops_cli.query_log --window 1h --by chdf --chdf-only --json
+    const topJson = runSub([
+      "top", "--local", "--path", dbPath, "--table", "ops_cli.query_log", "--window", "1h", "--by", "chdf", "--chdf-only", "--limit", "5", "--json",
+    ]);
+    assert.equal(topJson.status, 0, topJson.stderr);
+    const topRows = JSON.parse(topJson.stdout) as { chdf_plan_hash: string; executions: number; total_duration_ms: number }[];
+    assert.equal(topRows.length, 1);
+    assert.equal(topRows[0]!.chdf_plan_hash, "11111111111111111111111111111111");
+    assert.equal(topRows[0]!.executions, 1);
+    assert.equal(topRows[0]!.total_duration_ms, 2500);
+
+    const topPretty = runSub(["top", "--local", "--path", dbPath, "--table", "ops_cli.query_log", "--window", "1h", "--by", "user"]);
+    assert.equal(topPretty.status, 0, topPretty.stderr);
+    assert.ok(topPretty.stdout.includes("alice") && topPretty.stdout.includes("bob"), topPretty.stdout);
+
+    // chdf top --local against empty memory chdb without system.query_log fails cleanly with E-NAME guidance
+    const missingLog = runSub(["top", "--local"]);
+    assert.equal(missingLog.status, 1);
+    assert.match(missingLog.stderr, /E-NAME.*system\.query_log/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

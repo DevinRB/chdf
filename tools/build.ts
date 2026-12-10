@@ -28,7 +28,7 @@ import { guideTypesTrimPlugin } from "./budgets.ts";
 const ROOT = resolve(import.meta.dirname, "..");
 const DIST = resolve(ROOT, "dist");
 
-const PACK_NAMES = ["qf", "otel", "macro", "futures", "analytics"] as const;
+const PACK_NAMES = ["qf", "otel", "macro", "futures", "analytics", "genai", "ops"] as const;
 
 function parseNamedTypeImports(src: string): {
   readonly contracts: Set<string>;
@@ -169,8 +169,9 @@ const preserveArrowSideEffectPlugin: Plugin = {
       "./seal.ts": "./seal.js",
       "./chdb.ts": "./chdb.js",
       "./sources.ts": "./sources.js",
+      "./packs/ops.ts": "./packs/ops.js",
     };
-    b.onResolve({ filter: /^\.\/(?:io|guide|guide-packs|seal|chdb|sources)\.ts$/ }, (args) => {
+    b.onResolve({ filter: /^\.\/(?:io|guide|guide-packs|seal|chdb|sources|packs\/ops)\.ts$/ }, (args) => {
       if (!args.importer.endsWith("/src/cli.ts") && !args.importer.endsWith("\\src\\cli.ts")) return null;
       const mapped = CLI_ROOT_SUBPATHS[args.path];
       return mapped ? { path: mapped, external: true } : null;
@@ -766,6 +767,8 @@ export async function buildDist(): Promise<{
       "packs/macro": resolve(ROOT, "src/packs/macro.ts"),
       "packs/futures": resolve(ROOT, "src/packs/futures.ts"),
       "packs/analytics": resolve(ROOT, "src/packs/analytics.ts"),
+      "packs/genai": resolve(ROOT, "src/packs/genai.ts"),
+      "packs/ops": resolve(ROOT, "src/packs/ops.ts"),
       chdb: resolve(ROOT, "src/chdb.ts"),
       sources: resolve(ROOT, "src/sources.ts"),
       io: resolve(ROOT, "src/io.ts"),

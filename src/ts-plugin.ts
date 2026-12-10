@@ -371,8 +371,8 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
     rawDisplay.includes("=>") ||
     rawDisplay.startsWith("(method)") ||
     rawDisplay.startsWith("function ") ||
-    /^(?:str|dt|arr|bytes|ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel|analytics)\./.test(symbolName) ||
-    /\b(ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel|analytics)\b/.test(symbolName);
+    /^(?:str|dt|arr|bytes|ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel|analytics|genai|ops)\./.test(symbolName) ||
+    /\b(ts|exact|law|build|fn|aggFn|t|param|qf|macro|futures|otel|analytics|genai|ops)\b/.test(symbolName);
   if (!looksCallable) return null;
   const hits = lookupDoc(symbolName);
   if (!hits.length) return null;
@@ -389,7 +389,7 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
   return hits.find((h) => h.category === "constructor" || h.category === "helper" || h.category === "pack") ?? hits[0]!;
 }
 
-const CHDF_TYPE_SIGNAL = /\b(?:Frame|LocalFrame|CatalogTable|SemanticTable|SemanticModel|RowExpr|AggExpr|Expr|ColType|CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|AggOps|StringAccessors|TimeAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|FnNamespace|AggFnNamespace|QfNamespace|MacroNamespace|FuturesNamespace|OtelNamespace|AnalyticsNamespace|TypeSpec|TypeSpecs|LawSpec|Val|Typed)\b/;
+const CHDF_TYPE_SIGNAL = /\b(?:Frame|LocalFrame|CatalogTable|SemanticTable|SemanticModel|RowExpr|AggExpr|Expr|ColType|CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|AggOps|StringAccessors|TimeAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|FnNamespace|AggFnNamespace|QfNamespace|MacroNamespace|FuturesNamespace|OtelNamespace|AnalyticsNamespace|GenAiNamespace|OpsNamespace|TypeSpec|TypeSpecs|LawSpec|Val|Typed)\b/;
 
 /**
  * Simplify verbose chdf TypeScript QuickInfo display text, format compact Frame/LocalFrame
@@ -1133,7 +1133,7 @@ export function createChdfLanguageServiceProxy(
     let hovered = rawHovered;
     if (sf && rawHovered && !rawHovered.includes(".")) {
       const before = sf.text.slice(Math.max(0, prior.textSpan.start - 24), prior.textSpan.start);
-      const pref = /\b(str|dt|arr|bytes|ts|exact|qf|macro|futures|otel|analytics|law|t)\.\s*$/.exec(before);
+      const pref = /\b(str|dt|arr|bytes|ts|exact|qf|macro|futures|otel|analytics|genai|ops|law|t)\.\s*$/.exec(before);
       if (pref) hovered = `${pref[1]}.${rawHovered}`;
     }
 

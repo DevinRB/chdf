@@ -2007,6 +2007,73 @@ const exp = conn.inline(
 exp.pipe(analytics.abTest({ variant: "variant", control: "control", converted: "converted", alpha: 0.05 }))`,
   },
   {
+    id: "genai-cost-attribution",
+    title: "LLM Token Cost & Cache Savings (Causal ASOF)",
+    table: "inline.genai_spans",
+    badge: "genai pack",
+    description: "Join LLM telemetry spans to versioned model pricing via causal backward asofJoin to compute input, output, cache cost, and savings.",
+    code: `// Causal LLM cost attribution across a model price change using backward asofJoin
+const spans = conn.inline(
+  [
+    { Timestamp: "2026-10-01T10:00:00Z", model: "claude-sonnet", input_tokens: 10000, output_tokens: 2000, cached_tokens: 6000 },
+    { Timestamp: "2026-10-15T10:00:00Z", model: "claude-sonnet", input_tokens: 10000, output_tokens: 2000, cached_tokens: 6000 },
+    { Timestamp: "2026-10-15T12:00:00Z", model: "gpt-4o",        input_tokens: 8000,  output_tokens: 1500, cached_tokens: 4000 },
+  ],
+  {
+    Timestamp: t.DateTime("UTC"),
+    model: t.String,
+    input_tokens: t.Int64,
+    output_tokens: t.Int64,
+    cached_tokens: t.Int64,
+  },
+);
+
+const pricing = conn.inline(
+  [
+    { model: "claude-sonnet", effective_at: "2026-09-01T00:00:00Z", input_per_1m: 3.0, output_per_1m: 15.0, cache_read_per_1m: 0.3 },
+    { model: "claude-sonnet", effective_at: "2026-10-10T00:00:00Z", input_per_1m: 2.0, output_per_1m: 10.0, cache_read_per_1m: 0.2 },
+    { model: "gpt-4o",        effective_at: "2026-09-01T00:00:00Z", input_per_1m: 2.5, output_per_1m: 10.0, cache_read_per_1m: 1.25 },
+  ],
+  {
+    model: t.String,
+    effective_at: t.DateTime("UTC"),
+    input_per_1m: t.Float64,
+    output_per_1m: t.Float64,
+    cache_read_per_1m: t.Float64,
+  },
+);
+
+genai.costAttribution(spans, pricing, { currency: "USD", summarize: true })`,
+  },
+  {
+    id: "ops-part-health",
+    title: "ClickHouse MergeTree Part Health Audit",
+    table: "inline.system_parts",
+    badge: "ops pack",
+    description: "Inspect active MergeTree parts by (database, table), compression ratio, compact/wide mix, and part-explosion warnings.",
+    code: `// Audit active ClickHouse MergeTree parts and flag part-explosion tables
+const parts = conn.inline(
+  [
+    { database: "analytics", table: "events",  active: 1, rows: 500000, bytes_on_disk: 4200000, data_uncompressed_bytes: 21000000, part_type: "Wide" },
+    { database: "analytics", table: "events",  active: 1, rows: 450000, bytes_on_disk: 3800000, data_uncompressed_bytes: 19000000, part_type: "Wide" },
+    { database: "analytics", table: "events",  active: 1, rows: 12000,  bytes_on_disk: 180000,  data_uncompressed_bytes: 720000,   part_type: "Compact" },
+    { database: "analytics", table: "metrics", active: 1, rows: 900000, bytes_on_disk: 5000000, data_uncompressed_bytes: 35000000, part_type: "Wide" },
+    { database: "analytics", table: "events",  active: 0, rows: 10000,  bytes_on_disk: 150000,  data_uncompressed_bytes: 600000,   part_type: "Compact" },
+  ],
+  {
+    database: t.String,
+    table: t.String,
+    active: t.UInt8,
+    rows: t.UInt64,
+    bytes_on_disk: t.UInt64,
+    data_uncompressed_bytes: t.UInt64,
+    part_type: t.String,
+  },
+);
+
+parts.pipe(ops.partHealth({ warnParts: 3 }))`,
+  },
+  {
     id: "hackernews-top-stories",
     title: "Hacker News High-Score Stories",
     table: "default.hackernews",
