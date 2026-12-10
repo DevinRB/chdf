@@ -770,5 +770,532 @@ test("§5.7, #393 (decision 0129) [fixture]: toLocal(fromRows(...)) executes qf,
   assert.ok((futOut.col("rollYield").get(0) as number) > 0.3);
 });
 
+test("§5.7, S13, L5 [fixture]: toLocal() exact BigInt Decimal arithmetic (Decimal32/64/128, int alignment, Arrow round-trip) matches ClickHouse (#377, #415)", async () => {
+  const { fromRows, fromArrow } = await import("../src/io.ts");
+
+  // 1. Exact #377 pure-JS reproduction: Float64 -> Decimal(18, 2) cast + Decimal arithmetic.
+  const castOut = toLocal(fromRows([{ a: 100.25 }]))
+    .assign((r) => ({ d: r.a!.cast(t.Decimal(18, 2)) }))
+    .assign((r) => ({
+      sum: r.d.add(r.d),
+      diff: r.d.sub(r.d),
+      prod: r.d.mul(r.d),
+      neg: r.d.neg(),
+      ab: r.d.neg().abs(),
+    }))
+    .collect();
+  assert.equal(castOut.col("d").get(0)?.toString(), "100.25");
+  assert.equal(castOut.col("sum").get(0)?.toString(), "200.50");
+  assert.equal(castOut.col("diff").get(0)?.toString(), "0.00");
+  assert.equal(castOut.col("prod").get(0)?.toString(), "10050.0625");
+  assert.equal(castOut.col("neg").get(0)?.toString(), "-100.25");
+  assert.equal(castOut.col("ab").get(0)?.toString(), "100.25");
+  // decimalDiv stays cleanly rejected with E-UNSUPPORTED-LOCAL.
+  assert.equal(
+    codeOf(() => toLocal(castOut).assign((r) => ({ q: (r as any).d.div((r as any).d) })).collect()),
+    "E-UNSUPPORTED-LOCAL",
+  );
+
+  // 2. ClickHouse parity across Decimal32 (precision <= 9), Decimal64, Decimal128, int alignment, and Arrow round-trip.
+  const decTbl = "local_dec_arith_t";
+  db.exec(`DROP TABLE IF EXISTS default.${decTbl}`);
+  db.exec(`
+    CREATE TABLE default.${decTbl} (
+      id Int32,
+      d32 Decimal(9, 2),
+      d64 Nullable(Decimal(18, 2)),
+      d128 Decimal(38, 4),
+      k Int32
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${decTbl} VALUES
+      (1, 1.50,  2.50,  123456789012345678.1234, 3),
+      (2, -4.25, 10.00, 0.8766,                  -2),
+      (3, 0.00,  NULL,  -5.5000,                 0)
+  `);
+  const decRef = tableRef("default", decTbl, {
+    id: t.Int32,
+    d32: t.Decimal(9, 2),
+    d64: t.Nullable(t.Decimal(18, 2)),
+    d128: t.Decimal(38, 4),
+    k: t.Int32,
+  });
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  const decAttached = conn.attach(decRef);
+  const decFetched = await decAttached.collect();
+  const decArrow = fromArrow(decFetched.toArrow());
+
+  const exprs = (r: typeof decRef.c) => ({
+    s32: r.d32.add(r.d32),
+    m32: r.d32.mul(r.d32),
+    subMix: r.d32.sub(r.d64),
+    add128: r.d128.add(r.d32),
+    mulInt: r.d32.mul(r.k),
+    intAddDec: r.k.add(r.d32),
+    neg32: r.d32.neg(),
+    abs32: r.d32.abs(),
+  });
+  const expected = canonicalRows(await decAttached.assign(exprs).sortBy("id").collect());
+  const actual = canonicalRows(toLocal(decFetched).assign(exprs).sortBy("id").collect());
+  const actualArrow = canonicalRows(toLocal(decArrow).assign((r) => exprs(r as unknown as typeof decRef.c)).sortBy("id").collect());
+  assert.deepEqual(actual, expected, "Decimal32/64/128 arithmetic parity");
+  assert.deepEqual(actualArrow, expected, "Arrow-decoded Decimal arithmetic parity");
+  // Specifically assert Decimal(9, 2) 1.50 + 1.50 = 3.00 (not 0.03!).
+  const d32Check = toLocal(decFetched).assign((r) => ({ s: r.d32.add(r.d32) })).sortBy("id").collect();
+  assert.equal(d32Check.col("s").get(0)?.toString(), "3.00");
+});
+
+test("§5.7, L1, L2 [fixture]: toLocal() throws ChdfError(E-NAME) with available columns and nearest() suggestion for missing columns (#411)", async () => {
+  const { fromRows } = await import("../src/io.ts");
+  const tbl = fromRows(
+    [{ svc: "api", latency: 12.5 }],
+    { columns: { svc: t.String, latency: t.Float64 } },
+  );
+  const lf = toLocal(tbl);
+
+  const checkMissing = (run: () => unknown, expectedSuggestion?: string) => {
+    try {
+      run();
+      assert.fail("expected ChdfError(E-NAME)");
+    } catch (err) {
+      assert.ok(err instanceof ChdfError, `expected ChdfError, got ${String(err)}`);
+      assert.equal(err.code, "E-NAME");
+      assert.ok(err.message.includes("svc") && err.message.includes("latency"), `message should list columns: ${err.message}`);
+      if (expectedSuggestion) assert.ok(err.suggestion?.includes(expectedSuggestion), `expected suggestion ${expectedSuggestion}, got ${String(err.suggestion)}`);
+    }
+  };
+
+  checkMissing(() => lf.assign((r) => ({ y: (r as any).missing_col.add(1) })));
+  checkMissing(() => lf.filter((r) => (r as any).missing_col.eq(1)));
+  checkMissing(() => lf.sortBy((r) => (r as any).missing_col));
+  checkMissing(() => lf.groupBy("svc").agg((r) => ({ total: (r as any).missing_col.sum() })));
+  checkMissing(() => lf.assign((r) => ({ y: (r as any).latncy.add(1) })), "latency");
+
+  // L1: accessing non-string symbols, "then", and "toJSON" on the callback namespace does not throw.
+  lf.assign((r) => {
+    const anyR = r as any;
+    assert.equal(anyR.then, undefined);
+    assert.equal(anyR.toJSON, undefined);
+    assert.equal(anyR[Symbol.toStringTag], undefined);
+    return { x: r.latency.add(1) };
+  });
+
+  // A column genuinely named "then" still resolves normally.
+  const thenTbl = fromRows([{ then: 7 }], { columns: { then: t.Int32 } });
+  const thenOut = toLocal(thenTbl).assign((r) => ({ doubled: (r as any).then.mul(2) })).collect();
+  assert.equal(thenOut.col("doubled").get(0), 14n);
+});
+
+test("§5.7, S14 [fixture]: toLocal() widens narrow integer arithmetic (Int8..32, UInt8..32) matching ClickHouse (#415)", async () => {
+  const intTbl = "local_narrow_int_t";
+  db.exec(`DROP TABLE IF EXISTS default.${intTbl}`);
+  db.exec(`
+    CREATE TABLE default.${intTbl} (
+      id Int32,
+      i8 Int8,
+      u8 UInt8,
+      i16 Int16,
+      i32 Int32
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${intTbl} VALUES
+      (1, 100,  200, 30000, 2000000000),
+      (2, -128, 1,   -30000, -2000000000)
+  `);
+  const intRef = tableRef("default", intTbl, {
+    id: t.Int32,
+    i8: t.Int8,
+    u8: t.UInt8,
+    i16: t.Int16,
+    i32: t.Int32,
+  });
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  const attached = conn.attach(intRef);
+  const fetched = await attached.collect();
+
+  const exprs = (r: typeof intRef.c) => ({
+    i8Add: r.i8.add(r.i8),
+    u8Add: r.u8.add(r.u8),
+    u8SubNeg: r.u8.sub(2),
+    u8SubPos: r.u8.sub(0),
+    i16Add: r.i16.add(r.i16),
+    i32Add: r.i32.add(r.i32),
+    i32Mul: r.i32.mul(3),
+    absI8: r.i8.abs(),
+    negU8: r.u8.neg(),
+  });
+  const expected = canonicalRows(await attached.assign(exprs).sortBy("id").collect());
+  const actualTable = toLocal(fetched).assign(exprs).sortBy("id").collect();
+  assert.deepEqual(canonicalRows(actualTable), expected, "S14 narrow integer widening parity");
+  assert.equal(actualTable.col("i8Add").get(0), 200);
+  assert.equal(actualTable.col("u8Add").get(0), 400);
+  assert.equal(actualTable.col("u8SubNeg").get(1), -1);
+  assert.equal(actualTable.col("u8SubPos").get(0), 200);
+  assert.equal(actualTable.col("i32Add").get(0), 4_000_000_000n);
+  assert.equal(actualTable.col("absI8").get(1), 128);
+  assert.equal(actualTable.col("negU8").get(0), -200);
+});
+
+test("§5.7, S5 [fixture]: toLocal() distinct(), groupBy(), over(), and describe() handle Map, Array(Int64), Array(Decimal), and Tuple(Int64, String) without collision or BigInt crash (#415)", async () => {
+  const compTbl = "local_composite_keys_t";
+  db.exec(`DROP TABLE IF EXISTS default.${compTbl}`);
+  db.exec(`
+    CREATE TABLE default.${compTbl} (
+      id Int32,
+      m Map(String, Int64),
+      ai Array(Int64),
+      ad Array(Decimal(18, 2)),
+      tp Tuple(Int64, String),
+      v Int32
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${compTbl} VALUES
+      (1, map('a', 1), [9007199254740993, 2], [1.50, 2.50], (9007199254740993, 'x'), 10),
+      (2, map('b', 2), [9007199254740994, 2], [1.50, 3.00], (9007199254740994, 'x'), 20),
+      (3, map('a', 1), [9007199254740993, 2], [1.50, 2.50], (9007199254740993, 'x'), 30)
+  `);
+  const compRef = tableRef("default", compTbl, {
+    id: t.Int32,
+    m: t.Map(t.String, t.Int64),
+    ai: t.Array(t.Int64),
+    ad: t.Array(t.Decimal(18, 2)),
+    tp: t.opaque("Tuple(Int64, String)"),
+    v: t.Int32,
+  });
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  const fetched = await conn.attach(compRef).collect();
+  const lf = toLocal(fetched);
+
+  // distinct() must keep 2 distinct rows for Map, Array(Int64), Array(Decimal), and Tuple(Int64, String).
+  assert.equal(lf.select("m").distinct().collect().numRows, 2);
+  assert.equal(lf.select("ai").distinct().collect().numRows, 2);
+  assert.equal(lf.select("ad").distinct().collect().numRows, 2);
+  assert.equal(lf.select("tp").distinct().collect().numRows, 2);
+
+  // groupBy() on each composite column produces 2 groups with exact sums (40n and 20n).
+  for (const key of ["m", "ai", "ad", "tp"] as const) {
+    const grouped = lf.groupBy(key).agg((r) => ({ n: count(), s: r.v.sum() })).sortBy("s").collect();
+    assert.equal(grouped.numRows, 2, `groupBy(${key}) count`);
+    assert.deepEqual([grouped.col("s").get(0), grouped.col("s").get(1)], [20n, 40n], `groupBy(${key}) sums`);
+  }
+
+  // .over({ by }) partitions properly by Map, Array(Int64), and Tuple(Int64, String).
+  const windowed = lf
+    .assign((r) => ({
+      sm: r.v.sum().over({ by: r.m }),
+      sai: r.v.sum().over({ by: r.ai }),
+      stp: r.v.sum().over({ by: r.tp }),
+    }))
+    .sortBy("id")
+    .collect();
+  assert.deepEqual([windowed.col("sm").get(0), windowed.col("sm").get(1), windowed.col("sm").get(2)], [40n, 20n, 40n]);
+  assert.deepEqual([windowed.col("sai").get(0), windowed.col("sai").get(1), windowed.col("sai").get(2)], [40n, 20n, 40n]);
+  assert.deepEqual([windowed.col("stp").get(0), windowed.col("stp").get(1), windowed.col("stp").get(2)], [40n, 20n, 40n]);
+
+  // describe() must not throw on BigInt/Map/Array/Tuple and reports exact distinct count = 2n.
+  const prof = lf.describe({ top: 3 });
+  for (const colName of ["m", "ai", "ad", "tp"]) {
+    const summary = prof.columns.find((c) => c.column === colName)!;
+    assert.equal(summary.distinct.count, 2n, `describe distinct for ${colName}`);
+  }
+  const mapTop = prof.columns.find((c) => c.column === "m")!.top;
+  assert.equal(mapTop.length, 2);
+  assert.notEqual(mapTop[0]!.value, "{}");
+  assert.notEqual(mapTop[0]!.value, mapTop[1]!.value);
+});
+
+test("§5.7, A18 [fixture]: toLocal() cast() validates float->int, scales Decimal, parses Date/DateTime/Bool strings, and formats human strings (#415)", async () => {
+  const { fromRows } = await import("../src/io.ts");
+
+  // 1. Float64 NaN / Infinity / fractional -> Int64 throws ChdfError("E-TYPE"), finite integer succeeds.
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 3.7]) {
+    const tbl = fromRows([{ x: bad }], { columns: { x: t.Float64 } });
+    assert.equal(codeOf(() => toLocal(tbl).assign((r) => ({ i: r.x.cast(t.Int64) })).collect()), "E-TYPE", `Float(${bad}) -> Int64`);
+  }
+  const okInt = toLocal(fromRows([{ x: 42.0, s: "9007199254740993" }], { columns: { x: t.Float64, s: t.String } }))
+    .assign((r) => ({ fi: r.x.cast(t.Int64), si: r.s.cast(t.Int64) }))
+    .collect();
+  assert.equal(okInt.col("fi").get(0), 42n);
+  assert.equal(okInt.col("si").get(0), 9007199254740993n);
+  assert.equal(codeOf(() => toLocal(fromRows([{ x: 200 }], { columns: { x: t.Int32 } })).assign((r) => ({ i8: r.x.cast(t.Int8) })).collect()), "E-TYPE");
+
+  // 2. Float / Int / Decimal / String -> Decimal(p, s) scaling and truncation.
+  const decBase = fromRows(
+    [{ f: 100.25, n: 5n, d2: "1.50", d4: "1.2399", s: "-42.5" }],
+    { columns: { f: t.Float64, n: t.Int64, d2: t.Decimal(18, 2), d4: t.Decimal(18, 4), s: t.String } },
+  );
+  const decCasts = toLocal(decBase)
+    .assign((r) => ({
+      fd: r.f.cast(t.Decimal(18, 2)),
+      nd: r.n.cast(t.Decimal(18, 2)),
+      up: r.d2.cast(t.Decimal(18, 4)),
+      down: r.d4.cast(t.Decimal(18, 2)),
+      sd: r.s.cast(t.Decimal(18, 2)),
+    }))
+    .collect();
+  assert.equal(decCasts.col("fd").get(0)?.toString(), "100.25");
+  assert.equal(decCasts.col("nd").get(0)?.toString(), "5.00");
+  assert.equal(decCasts.col("up").get(0)?.toString(), "1.5000");
+  assert.equal(decCasts.col("down").get(0)?.toString(), "1.23");
+  assert.equal(decCasts.col("sd").get(0)?.toString(), "-42.50");
+  assert.equal(codeOf(() => toLocal(fromRows([{ f: Number.NaN }], { columns: { f: t.Float64 } })).assign((r) => ({ d: r.f.cast(t.Decimal(18, 2)) })).collect()), "E-TYPE");
+
+  // 3. String -> Date / Date32 / DateTime / DateTime64 + invalid strings throw E-TYPE.
+  const dtStrs = fromRows(
+    [{ d: "2024-01-15", d32: "1960-05-01", ts: "2024-01-15 12:30:45", ts64: "2024-01-15T12:30:45.123Z" }],
+    { columns: { d: t.String, d32: t.String, ts: t.String, ts64: t.String } },
+  );
+  const dtParsed = toLocal(dtStrs)
+    .assign((r) => ({
+      cd: r.d.cast(t.Date),
+      cd32: r.d32.cast(t.Date32),
+      cts: r.ts.cast(t.DateTime("UTC")),
+      cts64: r.ts64.cast(t.DateTime64(3, "UTC")),
+    }))
+    .collect();
+  assert.equal((dtParsed.col("cd").get(0) as any).toISOString(), "2024-01-15");
+  assert.equal((dtParsed.col("cd32").get(0) as any).toISOString(), "1960-05-01");
+  assert.equal((dtParsed.col("cts").get(0) as any).toISOString(), "2024-01-15T12:30:45Z");
+  assert.equal((dtParsed.col("cts64").get(0) as any).toISOString(), "2024-01-15T12:30:45.123Z");
+  assert.equal(codeOf(() => toLocal(fromRows([{ s: "not-a-date" }], { columns: { s: t.String } })).assign((r) => ({ d: r.s.cast(t.Date) })).collect()), "E-TYPE");
+  assert.equal(codeOf(() => toLocal(fromRows([{ s: "2024-02-30" }], { columns: { s: t.String } })).assign((r) => ({ d: r.s.cast(t.Date32) })).collect()), "E-TYPE");
+
+  // 4. Decimal / Date / DateTime / DateTime64 -> String formats canonical human strings (not unscaled/day integers).
+  const fmtTable = fromRows(
+    [{ dec: "1.50", d: "2024-01-15", ts: "2024-01-15T12:30:45Z", ts64: "2024-01-15T12:30:45.123Z" }],
+    { columns: { dec: t.Decimal(18, 2), d: t.Date, ts: t.DateTime("UTC"), ts64: t.DateTime64(3, "UTC") } },
+  );
+  const formatted = toLocal(fmtTable)
+    .assign((r) => ({
+      sDec: r.dec.cast(t.String),
+      sDate: r.d.cast(t.String),
+      sTs: r.ts.cast(t.String),
+      sTs64: r.ts64.cast(t.String),
+    }))
+    .collect();
+  assert.equal(formatted.col("sDec").get(0), "1.50");
+  assert.equal(formatted.col("sDate").get(0), "2024-01-15");
+  assert.equal(formatted.col("sTs").get(0), "2024-01-15T12:30:45Z");
+  assert.equal(formatted.col("sTs64").get(0), "2024-01-15T12:30:45.123Z");
+
+  // 5. String -> Bool: "false"/"0"/"" -> false, "true"/"1" -> true, invalid -> E-TYPE.
+  const boolTbl = fromRows(
+    [{ s: "false" }, { s: "0" }, { s: "" }, { s: "true" }, { s: "1" }],
+    { columns: { s: t.String } },
+  );
+  const boolOut = toLocal(boolTbl).assign((r) => ({ b: r.s.cast(t.Bool) })).collect();
+  assert.deepEqual(
+    Array.from({ length: 5 }, (_, i) => boolOut.col("b").get(i)),
+    [false, false, false, true, true],
+  );
+  assert.equal(codeOf(() => toLocal(fromRows([{ s: "maybe" }], { columns: { s: t.String } })).assign((r) => ({ b: r.s.cast(t.Bool) })).collect()), "E-TYPE");
+});
+
+test("§5.7, L5 [fixture]: toLocal() arr.map() and arr.filter() convert elements back to public JS types (number[], DateValue[], DecimalValue[], InstantValue[]) (#415)", async () => {
+  const arrTbl = "local_arr_public_t";
+  db.exec(`DROP TABLE IF EXISTS default.${arrTbl}`);
+  db.exec(`
+    CREATE TABLE default.${arrTbl} (
+      id Int32,
+      a32 Array(Int32),
+      a8 Array(Int8),
+      ad Array(Date),
+      adec Array(Decimal(18, 2)),
+      ats Array(DateTime64(3, 'UTC'))
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${arrTbl} VALUES
+      (1, [1, 2, 3], [10, 20], ['2024-01-01', '2024-06-15'], [1.50, 2.50], ['2024-01-01 00:00:00.125', '2024-06-15 12:00:00.500'])
+  `);
+  const arrRef = tableRef("default", arrTbl, {
+    id: t.Int32,
+    a32: t.Array(t.Int32),
+    a8: t.Array(t.Int8),
+    ad: t.Array(t.Date),
+    adec: t.Array(t.Decimal(18, 2)),
+    ats: t.Array(t.DateTime64(3, "UTC")),
+  });
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  const fetched = await conn.attach(arrRef).collect();
+
+  const out = toLocal(fetched)
+    .assign((r) => ({
+      f32: r.a32.arr.filter((x) => x.gt(1)),
+      m8: r.a8.arr.map((x) => x.add(5)), // Int8 + Int8 -> Int16 (number[])
+      fd: r.ad.arr.filter((x) => x.dt.month().ge(6)),
+      mdec: r.adec.arr.map((x) => x.add(1)),
+      fdec: r.adec.arr.filter((x) => x.gt(2)),
+      fts: r.ats.arr.filter((x) => x.dt.hour().ge(12)),
+    }))
+    .collect();
+
+  const f32 = out.col("f32").get(0) as unknown[];
+  assert.deepEqual(f32, [2, 3]);
+  assert.equal(typeof f32[0], "number");
+
+  const m8 = out.col("m8").get(0) as unknown[];
+  assert.deepEqual(m8, [15, 25]);
+  assert.equal(typeof m8[0], "number");
+
+  const fd = out.col("fd").get(0) as any[];
+  assert.equal(fd.length, 1);
+  assert.equal(fd[0].toISOString(), "2024-06-15");
+
+  const mdec = out.col("mdec").get(0) as any[];
+  assert.deepEqual(mdec.map((d) => d.toString()), ["2.50", "3.50"]);
+
+  const fdec = out.col("fdec").get(0) as any[];
+  assert.deepEqual(fdec.map((d) => d.toString()), ["2.50"]);
+
+  const fts = out.col("fts").get(0) as any[];
+  assert.equal(fts.length, 1);
+  assert.equal(fts[0].toISOString(), "2024-06-15T12:00:00.500Z");
+});
+
+test("§5.7, S6 [fixture]: toLocal() leftJoin() preserves non-nullable right Array/Map/Tuple columns with ClickHouse empty defaults (#415)", async () => {
+  db.exec("DROP TABLE IF EXISTS default.local_lj_l; DROP TABLE IF EXISTS default.local_lj_r;");
+  db.exec("CREATE TABLE default.local_lj_l (k Int32) ENGINE = Memory; INSERT INTO default.local_lj_l VALUES (1), (2);");
+  db.exec(`
+    CREATE TABLE default.local_lj_r (
+      k Int32,
+      a Array(Int32),
+      m Map(String, Int32),
+      tp Tuple(Int64, String),
+      s Int32
+    ) ENGINE = Memory;
+    INSERT INTO default.local_lj_r VALUES (1, [10, 20], map('x', 5), (99, 'hi'), 7);
+  `);
+  const lRef = tableRef("default", "local_lj_l", { k: t.Int32 });
+  const rRef = tableRef("default", "local_lj_r", {
+    k: t.Int32,
+    a: t.Array(t.Int32),
+    m: t.Map(t.String, t.Int32),
+    tp: t.opaque("Tuple(Int64, String)"),
+    s: t.Int32,
+  });
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  const lTable = await conn.attach(lRef).collect();
+  const rTable = await conn.attach(rRef).collect();
+
+  const joined = toLocal(lTable).leftJoin(rTable, { on: "k" }).sortBy("k").collect();
+  assert.equal(joined.numRows, 2);
+  // Matched row
+  assert.deepEqual(joined.col("a").get(0), [10, 20]);
+  assert.equal((joined.col("m").get(0) as Map<string, number>).get("x"), 5);
+  assert.deepEqual(joined.col("tp").get(0), [99n, "hi"]);
+  assert.equal(joined.col("s").get(0), 7);
+  // Unmatched row: empty defaults for Array/Map/Tuple, NULL for scalar
+  assert.deepEqual(joined.col("a").get(1), []);
+  assert.equal((joined.col("m").get(1) as Map<string, number>).size, 0);
+  assert.deepEqual(joined.col("tp").get(1), [0n, ""]);
+  assert.equal(joined.col("s").get(1), null);
+});
+
+test("§5.7, S21 [fixture]: toLocal() .over() enforces default support: 'joint' vs 'perLeaf' matching ClickHouse (#415)", async () => {
+  const winTbl = "local_s21_over_t";
+  db.exec(`DROP TABLE IF EXISTS default.${winTbl}`);
+  db.exec(`
+    CREATE TABLE default.${winTbl} (
+      id Int32,
+      g String,
+      x Nullable(Float64),
+      y Nullable(Float64)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${winTbl} VALUES
+      (1, 'a', 10.0, 2.0),
+      (2, 'a', 50.0, NULL),
+      (3, 'a', NULL, 3.0),
+      (4, 'b', 8.0,  4.0),
+      (5, 'b', 12.0, 6.0)
+  `);
+  const winRef = tableRef("default", winTbl, {
+    id: t.Int32,
+    g: t.String,
+    x: t.Nullable(t.Float64),
+    y: t.Nullable(t.Float64),
+  });
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  const attached = conn.attach(winRef);
+  const fetched = await attached.collect();
+
+  const winExprs = (r: typeof winRef.c) => ({
+    jointBy: r.x.sum().div(r.y.sum()).over({ by: r.g }),
+    sepBy: r.x.sum().div(r.y.sum()).over({ by: r.g, support: "perLeaf" }),
+    jointAll: r.x.sum().div(r.y.sum()).over(),
+    sepAll: r.x.sum().div(r.y.sum()).over({ support: "perLeaf" }),
+  });
+  const expected = canonicalRows(await attached.assign(winExprs).sortBy("id").collect());
+  const actualTbl = toLocal(fetched).assign(winExprs).sortBy("id").collect();
+  assert.deepEqual(canonicalRows(actualTbl), expected, "S21 .over() joint vs perLeaf parity");
+  // Group 'a': joint uses only row 1 (10 / 2 = 5); perLeaf uses (10+50)/(2+3) = 12.
+  assert.equal(actualTbl.col("jointBy").get(0), 5);
+  assert.equal(actualTbl.col("sepBy").get(0), 12);
+});
+
+test("§5.7 [fixture]: toLocal() handles invalid dt.* timezone with E-TYPE, post-agg isIn(), and length-prefixed / numeric-normalized join keys (#415)", async () => {
+  const { fromRows } = await import("../src/io.ts");
+
+  // 1. Invalid timezone in dt.* throws ChdfError("E-TYPE"), never raw RangeError.
+  const tsTbl = fromRows([{ ts: "2024-03-15T12:00:00Z" }], { columns: { ts: t.DateTime64(0, "UTC") } });
+  assert.equal(
+    codeOf(() => toLocal(tsTbl).assign((r) => ({ y: r.ts.dt.year({ tz: "Mars/Olympus_Mons" }) })).collect()),
+    "E-TYPE",
+  );
+
+  // 2. Post-agg isIn() in groupBy().agg() matches ClickHouse.
+  const { attached, fetched } = await setupConn();
+  const aggIn = (r: typeof remote.c) => ({
+    cntHit: count().isIn([2, 3]),
+    sumHit: r.id.sum().isIn([6, 9]),
+  });
+  assert.deepEqual(
+    canonicalRows(toLocal(fetched).groupBy("grp").agg(aggIn).sortBy(asc("grp", { nulls: "last" })).collect()),
+    canonicalRows(await attached.groupBy("grp").agg(aggIn).sortBy(asc("grp", { nulls: "last" })).collect()),
+    "post-agg isIn() parity",
+  );
+
+  // 3. Composite string join keys with embedded NUL bytes do not collide.
+  const leftStr = fromRows(
+    [{ a: "x\u0000s:1:y", b: "z", lv: 1 }],
+    { columns: { a: t.String, b: t.String, lv: t.Int32 } },
+  );
+  const rightStr = fromRows(
+    [
+      { a: "x", b: "y\u0000s:1:z", rv: 100 },
+      { a: "x\u0000s:1:y", b: "z", rv: 200 },
+    ],
+    { columns: { a: t.String, b: t.String, rv: t.Int32 } },
+  );
+  const strJoined = toLocal(leftStr).join(rightStr, { on: ["a", "b"] }).collect();
+  assert.equal(strJoined.numRows, 1);
+  assert.equal(strJoined.col("rv").get(0), 200);
+
+  // 4. Numeric join keys normalize Int64(1n) == Float64(1.0) without colliding past 2^53.
+  const leftNum = fromRows(
+    [
+      { k: 1n, lv: "one" },
+      { k: 9007199254740993n, lv: "big" },
+    ],
+    { columns: { k: t.Int64, lv: t.String } },
+  );
+  const rightNum = fromRows(
+    [
+      { k: 1.0, rv: "matched_one" },
+      { k: 9007199254740992.0, rv: "must_not_match_big" },
+    ],
+    { columns: { k: t.Float64, rv: t.String } },
+  );
+  const numJoined = toLocal(leftNum).leftJoin(rightNum, { on: "k" }).sortBy("k").collect();
+  assert.equal(numJoined.numRows, 2);
+  assert.equal(numJoined.col("rv").get(0), "matched_one");
+  assert.equal(numJoined.col("rv").get(1), null);
+});
+
 
 

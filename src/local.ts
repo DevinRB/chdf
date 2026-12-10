@@ -32,7 +32,7 @@ import type {
   Schema,
   Table,
 } from "../spec/contracts.ts";
-import { parseDtype } from "./dtype.ts";
+import { daysFromCivil, parseDtype } from "./dtype.ts";
 import { fail, nearest } from "./errors.ts";
 import {
   Ex,
@@ -256,12 +256,29 @@ type Namespace = Readonly<Record<string, Ex>>;
 
 function makeNamespace(cols: readonly LocalCol[]): Namespace {
   const ns = Object.create(null) as Record<string, Ex>;
+  const names: string[] = new Array(cols.length);
   for (let i = 0; i < cols.length; i++) {
     const col = cols[i]!;
     if (col.info.name in ns) fail("E-DUPCOL", `The result names ${JSON.stringify(col.info.name)} twice.`);
     ns[col.info.name] = new Ex(Object.freeze({ kind: "col", name: col.info.name }), "row", col.rt);
+    names[i] = col.info.name;
   }
-  return Object.freeze(ns);
+  const frozen = Object.freeze(ns);
+  return new Proxy(frozen, {
+    get(target, prop, receiver) {
+      if (typeof prop !== "string") return Reflect.get(target, prop, receiver);
+      if (prop in target) return target[prop];
+      if (prop === "then" || prop === "toJSON") return undefined;
+      if (names.length === 0) fail("E-NAME", `There is no column ${JSON.stringify(prop)}: this table has no columns.`);
+      const near = nearest(prop, names);
+      const avail = names.length <= 12 ? names.join(", ") : `${names.slice(0, 12).join(", ")}, … (${names.length} columns)`;
+      fail(
+        "E-NAME",
+        `There is no column ${JSON.stringify(prop)}. Available columns: ${avail}.`,
+        near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {},
+      );
+    },
+  });
 }
 
 // ---- Exact scalar value representation & S2/S5/S14/S19 operations ----------
@@ -302,13 +319,35 @@ function toInternal(raw: unknown, base: ChDtype): unknown {
   }
 }
 
+/** Convert an internal scalar back to its public JavaScript Table representation (e.g. inside Array elements). */
+function fromInternal(v: unknown, base: ChDtype): unknown {
+  if (v === null || v === undefined) return null;
+  switch (base.kind) {
+    case "int":
+      return base.bits <= 32 ? Number(v as bigint) : (v as bigint);
+    case "float":
+      return base.bits === 32 ? Math.fround(v as number) : (v as number);
+    case "decimal":
+      return typeof v === "bigint" ? new DecimalValueImpl(v, base.scale) : v;
+    case "date":
+      return typeof v === "bigint" ? new DateValueImpl(Number(v)) : v;
+    case "datetime":
+      return typeof v === "bigint" ? new InstantValueImpl(v, 0, base.timezone) : v;
+    case "datetime64":
+      return typeof v === "bigint" ? new InstantValueImpl(v, base.precision as DateTimePrecision, base.timezone) : v;
+    default:
+      return v;
+  }
+}
+
 function fromLiteral(typeText: string, value: unknown): TypedVal {
   const dtype = parseDtype(typeText);
   const base = unwrapDtype(dtype);
   if (value === null) return { v: null, base };
   if (base.kind === "array" && Array.isArray(value)) {
+    const itemBase = unwrapDtype(base.item);
     const itemText = dtypeToText(base.item);
-    return { v: value.map((el) => fromLiteral(itemText, el).v), base };
+    return { v: value.map((el) => fromInternal(fromLiteral(itemText, el).v, itemBase)), base };
   }
   const text = String(value);
   switch (base.kind) {
@@ -320,7 +359,7 @@ function fromLiteral(typeText: string, value: unknown): TypedVal {
     case "decimal": {
       const [whole = "0", frac = ""] = text.split(".");
       const neg = whole.startsWith("-");
-      const absWhole = neg ? whole.slice(1) : whole;
+      const absWhole = neg || whole.startsWith("+") ? whole.slice(1) : whole;
       const digits = absWhole + frac.padEnd(base.scale, "0").slice(0, base.scale);
       return { v: neg ? -BigInt(digits) : BigInt(digits), base };
     }
@@ -356,10 +395,8 @@ function compareUtf8(a: string, b: string): number {
 }
 
 const doubleView = /* @__PURE__ */ (() => new DataView(new ArrayBuffer(8)))();
-/** Exact comparison of a BigInt against a finite IEEE 754 Float64 (never loses precision past 2^53). */
-function compareBigIntFloat(bi: bigint, fl: number): number {
-  if (!Number.isFinite(fl)) return fl > 0 ? -1 : 1;
-  if (fl === 0) return bi < 0n ? -1 : bi > 0n ? 1 : 0;
+/** Exact IEEE 754 decomposition of a finite non-zero Float64: `fl = sign * mant * 2^shift`. */
+function floatParts(fl: number): { readonly sign: 1n | -1n; readonly mant: bigint; readonly shift: number } {
   doubleView.setFloat64(0, fl, false);
   const bits = doubleView.getBigUint64(0, false);
   const sign = bits >> 63n ? -1n : 1n;
@@ -367,6 +404,30 @@ function compareBigIntFloat(bi: bigint, fl: number): number {
   const frac = bits & ((1n << 52n) - 1n);
   const mant = exp === 0 ? frac : (1n << 52n) | frac;
   const shift = (exp === 0 ? -1022 : exp - 1023) - 52;
+  return { sign, mant, shift };
+}
+
+/** Exact BigInt value of a finite integer-valued IEEE 754 Float64, or `undefined` if non-finite or fractional. */
+function floatToExactInt(fl: number): bigint | undefined {
+  if (!Number.isFinite(fl) || !Number.isInteger(fl)) return undefined;
+  if (fl === 0) return 0n;
+  const { sign, mant, shift } = floatParts(fl);
+  return shift >= 0 ? sign * (mant << BigInt(shift)) : sign * (mant >> BigInt(-shift));
+}
+
+/** Exact scaled BigInt units of a finite Float64 truncated toward zero at `scale`, matching ClickHouse `accurateCast`. */
+function floatToDecimalUnits(fl: number, scale: number): bigint {
+  if (fl === 0) return 0n;
+  const { sign, mant, shift } = floatParts(fl);
+  const p = 10n ** BigInt(scale);
+  return shift >= 0 ? sign * (mant << BigInt(shift)) * p : (sign * mant * p) / (1n << BigInt(-shift));
+}
+
+/** Exact comparison of a BigInt against a finite IEEE 754 Float64 (never loses precision past 2^53). */
+function compareBigIntFloat(bi: bigint, fl: number): number {
+  if (!Number.isFinite(fl)) return fl > 0 ? -1 : 1;
+  if (fl === 0) return bi < 0n ? -1 : bi > 0n ? 1 : 0;
+  const { sign, mant, shift } = floatParts(fl);
   if (shift >= 0) {
     const fExact = sign * (mant << BigInt(shift));
     return bi < fExact ? -1 : bi > fExact ? 1 : 0;
@@ -491,18 +552,60 @@ function compareSortKey(a: unknown, b: unknown, base: ChDtype, key: SortKey): nu
   return compareNonNull(a, base, b, base, true) * (key.dir === "desc" ? -1 : 1);
 }
 
-/** S5 group key identity: NULL is a key, all NaNs are one key, -0 equals 0. */
-function groupKeyIdentity(v: unknown, base: ChDtype): string {
-  if (v === null) return "N";
+function isDecimalObj(v: object): v is DecimalValue {
+  return v instanceof DecimalValueImpl || (typeof (v as DecimalValue).unscaled === "bigint" && typeof (v as DecimalValue).scale === "number");
+}
+function isDateObj(v: object): v is DateValue {
+  return v instanceof DateValueImpl || (typeof (v as DateValue).days === "number" && typeof (v as DateValue).toISOString === "function" && !("ticks" in v));
+}
+function isInstantObj(v: object): v is InstantValue {
+  return v instanceof InstantValueImpl || (typeof (v as InstantValue).ticks === "bigint" && typeof (v as InstantValue).precision === "number");
+}
+
+/** S5 group key identity: NULL is a key, all NaNs are one key, -0 equals 0, recursive for Map/Array/Tuple/BigInt. */
+function groupKeyIdentity(v: unknown, base?: ChDtype): string {
+  if (v === null || v === undefined) return "N";
   if (typeof v === "number") {
     if (Number.isNaN(v)) return "F:NaN";
     if (Object.is(v, -0)) return "F:0";
     return `F:${v}`;
   }
-  if (typeof v === "bigint") return `B:${base.kind === "decimal" ? `${base.scale}:` : ""}${v.toString()}`;
+  if (typeof v === "bigint") return `B:${base?.kind === "decimal" ? `${base.scale}:` : ""}${v.toString()}`;
   if (typeof v === "boolean") return v ? "T:1" : "T:0";
   if (typeof v === "string") return `S:${v.length}:${v}`;
-  return `J:${JSON.stringify(v)}`;
+  if (typeof v === "object") {
+    if (isDecimalObj(v)) return `B:${v.scale}:${v.unscaled.toString()}`;
+    if (isDateObj(v)) return `D:${v.days}`;
+    if (isInstantObj(v)) return `I:${v.precision}:${v.ticks.toString()}`;
+    if (v instanceof Map) {
+      const kb = base?.kind === "map" ? unwrapDtype(base.key) : undefined;
+      const vb = base?.kind === "map" ? unwrapDtype(base.value) : undefined;
+      const parts: string[] = [];
+      for (const [mk, mv] of v) {
+        const ks = groupKeyIdentity(mk, kb);
+        const vs = groupKeyIdentity(mv, vb);
+        parts.push(`${ks.length}:${ks}=${vs.length}:${vs}`);
+      }
+      return `M[${v.size}:${parts.join(",")}]`;
+    }
+    if (Array.isArray(v)) {
+      const isTuple = base?.kind === "tuple";
+      const itemBase = base?.kind === "array" ? unwrapDtype(base.item) : undefined;
+      const parts = v.map((el, i) => {
+        const eb = isTuple ? (base.elements[i] ? unwrapDtype(base.elements[i]!.dtype) : undefined) : itemBase;
+        const s = groupKeyIdentity(el, eb);
+        return `${s.length}:${s}`;
+      });
+      return `${isTuple ? "P" : "A"}[${v.length}:${parts.join(",")}]`;
+    }
+    const keys = Object.keys(v).sort();
+    const parts = keys.map((k) => {
+      const vs = groupKeyIdentity((v as Record<string, unknown>)[k]);
+      return `${k.length}:${k}=${vs.length}:${vs}`;
+    });
+    return `O[${keys.length}:${parts.join(",")}]`;
+  }
+  return `U:${String(v)}`;
 }
 
 // ---- Materialized local dataset & columnar TableImpl reconstruction --------
@@ -716,6 +819,46 @@ const UINT16_DTYPE: ChDtype = { kind: "int", bits: 16, signed: false };
 const UINT64_DTYPE: ChDtype = { kind: "int", bits: 64, signed: false };
 const STRING_DTYPE: ChDtype = { kind: "string" };
 
+const isPast128 = (d: ChDtype): boolean =>
+  (d.kind === "decimal" && d.precision > 38) || (d.kind === "int" && d.bits > 128);
+
+function binaryArithBase(
+  op: "ADD" | "SUB" | "MUL" | "INT_DIV_OR_NULL" | "MOD_OR_NULL",
+  l: ChDtype,
+  r: ChDtype,
+): ChDtype {
+  if (l.kind === "float" || r.kind === "float") {
+    if ((op === "INT_DIV_OR_NULL" || op === "MOD_OR_NULL") && l.kind === "float") return l;
+    return FLOAT64_DTYPE;
+  }
+  if (l.kind === "decimal" || r.kind === "decimal") {
+    if (op === "INT_DIV_OR_NULL" || op === "MOD_OR_NULL") {
+      return unsupported(`${op} on Decimal is not supported in toLocal().`);
+    }
+    const ls = l.kind === "decimal" ? l.scale : 0;
+    const rs = r.kind === "decimal" ? r.scale : 0;
+    const scale = op === "MUL" ? ls + rs : Math.max(ls, rs);
+    const precision = isPast128(l) || isPast128(r) ? 76 : 38;
+    return { kind: "decimal", precision, scale };
+  }
+  if (l.kind === "int" && r.kind === "int") {
+    if (op === "INT_DIV_OR_NULL" || op === "MOD_OR_NULL") return l;
+    const maxBits = Math.max(l.bits, r.bits);
+    const bits = (maxBits >= 64 ? maxBits : maxBits * 2) as 16 | 32 | 64 | 128 | 256;
+    const signed = op === "SUB" || l.signed || r.signed;
+    return { kind: "int", bits, signed };
+  }
+  return FLOAT64_DTYPE;
+}
+
+function binaryResultBase(op: Extract<Node, { kind: "bin" }>["op"], l: ChDtype, r: ChDtype): ChDtype {
+  if (op === "EQ" || op === "NEQ" || op === "LT" || op === "LTE" || op === "GT" || op === "GTE" || op === "AND" || op === "OR") {
+    return BOOL_DTYPE;
+  }
+  if (op === "DIV" || op === "POW") return FLOAT64_DTYPE;
+  return binaryArithBase(op, l, r);
+}
+
 function inferNodeBase(node: Node, cols: readonly LocalCol[], varTypes?: ReadonlyMap<string, ChDtype>): ChDtype {
   switch (node.kind) {
     case "col": {
@@ -730,7 +873,10 @@ function inferNodeBase(node: Node, cols: readonly LocalCol[], varTypes?: Readonl
       if (node.op === "NOT" || node.op === "IS_NULL" || node.op === "IS_NAN") return BOOL_DTYPE;
       const a = inferNodeBase(node.arg, cols, varTypes);
       if (node.op === "NEG" && a.kind === "int" && !a.signed) {
-        return { kind: "int", bits: a.bits < 64 ? ((a.bits * 2) as 16 | 32 | 64) : a.bits, signed: true };
+        return { kind: "int", bits: Math.min(a.bits * 2, 256) as 16 | 32 | 64 | 128 | 256, signed: true };
+      }
+      if (node.op === "ABS" && a.kind === "int") {
+        return { kind: "int", bits: a.bits, signed: false };
       }
       return a;
     }
@@ -739,15 +885,7 @@ function inferNodeBase(node: Node, cols: readonly LocalCol[], varTypes?: Readonl
       if (node.op === "DIV" || node.op === "POW") return FLOAT64_DTYPE;
       const l = inferNodeBase(node.lhs, cols, varTypes);
       const r = inferNodeBase(node.rhs, cols, varTypes);
-      if (l.kind === "float" || r.kind === "float") return FLOAT64_DTYPE;
-      if (l.kind === "decimal") return l;
-      if (r.kind === "decimal") return r;
-      if (l.kind === "int" && r.kind === "int") {
-        const signed = l.signed || r.signed || node.op === "SUB";
-        const bits = Math.max(l.bits, r.bits) as 8 | 16 | 32 | 64 | 128 | 256;
-        return { kind: "int", bits, signed };
-      }
-      return FLOAT64_DTYPE;
+      return binaryArithBase(node.op as "ADD" | "SUB" | "MUL" | "INT_DIV_OR_NULL" | "MOD_OR_NULL", l, r);
     }
     case "in":
       return BOOL_DTYPE;
@@ -913,6 +1051,8 @@ function dtypeToText(d: ChDtype): string {
     case "ipv4": return "IPv4";
     case "ipv6": return "IPv6";
     case "array": return `Array(${dtypeToText(d.item)})`;
+    case "map": return `Map(${dtypeToText(d.key)}, ${dtypeToText(d.value)})`;
+    case "tuple": return `Tuple(${d.elements.map((e) => (e.name ? `${e.name} ${dtypeToText(e.dtype)}` : dtypeToText(e.dtype))).join(", ")})`;
     case "nullable": return `Nullable(${dtypeToText(d.inner)})`;
     case "lowCardinality": return `LowCardinality(${dtypeToText(d.inner)})`;
     case "simpleAggregateFunction": return `SimpleAggregateFunction(${d.fn}, ${dtypeToText(d.inner)})`;
@@ -1015,19 +1155,28 @@ function localWallParts(secs: bigint, tz: string): { readonly y: number; readonl
   }
   let f = tzFormatters.get(tz);
   if (!f) {
-    f = new Intl.DateTimeFormat("en-US", {
-      timeZone: tz,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hourCycle: "h23",
-    });
+    try {
+      f = new Intl.DateTimeFormat("en-US", {
+        timeZone: tz,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hourCycle: "h23",
+      });
+    } catch (err) {
+      fail("E-TYPE", `Invalid time zone ${JSON.stringify(tz)}.`, { cause: err });
+    }
     tzFormatters.set(tz, f);
   }
-  const parts = f.formatToParts(new Date(Number(secs) * 1000));
+  let parts: Intl.DateTimeFormatPart[];
+  try {
+    parts = f.formatToParts(new Date(Number(secs) * 1000));
+  } catch (err) {
+    fail("E-TYPE", `Timestamp out of range for time zone ${JSON.stringify(tz)}.`, { cause: err });
+  }
   let y = 0, m = 0, d = 0, h = 0, mi = 0, s = 0;
   for (const p of parts) {
     if (p.type === "year") y = Number(p.value);
@@ -1038,6 +1187,187 @@ function localWallParts(secs: bigint, tz: string): { readonly y: number; readonl
     else if (p.type === "second") s = Number(p.value);
   }
   return { y, m, d, h, mi, s };
+}
+
+const DATE_CAST_RE = /^(-?\d{4})-(\d{2})-(\d{2})$/;
+const DATETIME_CAST_RE = /^(-?\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:(Z)|([+-])(\d{2}):?(\d{2}))?$/;
+
+function isValidCivil(y: number, m: number, d: number): boolean {
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+  return d <= (m === 2 ? (leap ? 29 : 28) : m === 4 || m === 6 || m === 9 || m === 11 ? 30 : 31);
+}
+
+function checkIntRange(v: bigint, bits: number, signed: boolean): bigint {
+  const min = signed ? -(1n << BigInt(bits - 1)) : 0n;
+  const max = signed ? (1n << BigInt(bits - 1)) - 1n : (1n << BigInt(bits)) - 1n;
+  if (v < min || v > max) fail("E-TYPE", `Value ${v.toString()} is out of range for ${signed ? "Int" : "UInt"}${bits}.`);
+  return v;
+}
+
+function checkDecRange(v: bigint, precision: number, scale: number): bigint {
+  const maxMag = 10n ** BigInt(precision) - 1n;
+  if ((v < 0n ? -v : v) > maxMag) fail("E-TYPE", `Value overflows Decimal(${precision}, ${scale}).`);
+  return v;
+}
+
+function parseDateString(raw: string, wide: boolean): bigint {
+  const m = DATE_CAST_RE.exec(raw.trim());
+  if (!m) fail("E-TYPE", `Cannot cast ${JSON.stringify(raw)} to ${wide ? "Date32" : "Date"}.`);
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  if (!isValidCivil(y, mo, d)) fail("E-TYPE", `Cannot cast invalid date ${JSON.stringify(raw)} to ${wide ? "Date32" : "Date"}.`);
+  const days = daysFromCivil(BigInt(y), BigInt(mo), BigInt(d));
+  if (!wide && (days < 0n || days > 65535n)) fail("E-TYPE", `Date ${JSON.stringify(raw)} is out of range for Date.`);
+  return days;
+}
+
+function parseDateTimeString(raw: string, prec: number): bigint {
+  const s = raw.trim();
+  const label = prec === 0 ? "DateTime" : `DateTime64(${prec})`;
+  if (DATE_CAST_RE.test(s)) {
+    const secs = parseDateString(s, true) * 86_400n;
+    if (prec === 0 && (secs < 0n || secs > 4294967295n)) fail("E-TYPE", `Timestamp ${JSON.stringify(raw)} is out of range for DateTime.`);
+    return secs * 10n ** BigInt(prec);
+  }
+  const m = DATETIME_CAST_RE.exec(s);
+  if (!m) fail("E-TYPE", `Cannot cast ${JSON.stringify(raw)} to ${label}.`);
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const hh = Number(m[4]), mm = Number(m[5]), ss = Number(m[6]);
+  if (!isValidCivil(y, mo, d) || hh > 23 || mm > 59 || ss > 59) fail("E-TYPE", `Cannot cast invalid timestamp ${JSON.stringify(raw)} to ${label}.`);
+  let offsetSec = 0n;
+  if (m[9]) {
+    const oh = Number(m[10]), om = Number(m[11]);
+    if (oh > 23 || om > 59) fail("E-TYPE", `Invalid timezone offset in ${JSON.stringify(raw)}.`);
+    offsetSec = (m[9] === "+" ? 1n : -1n) * (BigInt(oh) * 3600n + BigInt(om) * 60n);
+  }
+  const secs = daysFromCivil(BigInt(y), BigInt(mo), BigInt(d)) * 86_400n + BigInt(hh) * 3600n + BigInt(mm) * 60n + BigInt(ss) - offsetSec;
+  if (prec === 0) {
+    if (secs < 0n || secs > 4294967295n) fail("E-TYPE", `Timestamp ${JSON.stringify(raw)} is out of range for DateTime.`);
+    return secs;
+  }
+  const frac = (m[7] ?? "").slice(0, prec).padEnd(prec, "0");
+  return secs * 10n ** BigInt(prec) + BigInt(frac);
+}
+
+function evalCast(inner: TypedVal, target: ChDtype): TypedVal {
+  if (inner.v === null) return { v: null, base: target };
+  switch (target.kind) {
+    case "float": {
+      if (typeof inner.v === "string") {
+        const s = inner.v.trim();
+        const sl = s.toLowerCase();
+        const n = sl === "nan" ? Number.NaN : sl === "inf" || sl === "+inf" ? Infinity : sl === "-inf" ? -Infinity : s === "" ? Number.NaN : Number(s);
+        if (Number.isNaN(n) && sl !== "nan") fail("E-TYPE", `Cannot cast ${JSON.stringify(inner.v)} to ${dtypeToText(target)}.`);
+        return { v: target.bits === 32 ? Math.fround(n) : n, base: target };
+      }
+      const n = toFloatValue(inner.v, inner.base);
+      return { v: target.bits === 32 ? Math.fround(n) : n, base: target };
+    }
+    case "int": {
+      let bi: bigint;
+      if (inner.base.kind === "float" || typeof inner.v === "number") {
+        const exact = floatToExactInt(inner.v as number);
+        if (exact === undefined) fail("E-TYPE", `Cannot cast ${String(inner.v)} to ${dtypeToText(target)}.`);
+        bi = exact;
+      } else if (inner.base.kind === "decimal") {
+        bi = (inner.v as bigint) / 10n ** BigInt(inner.base.scale);
+      } else if (typeof inner.v === "bigint") {
+        bi = inner.v;
+      } else if (typeof inner.v === "boolean") {
+        bi = inner.v ? 1n : 0n;
+      } else if (typeof inner.v === "string") {
+        const s = inner.v.trim();
+        if (!/^[+-]?\d+$/.test(s)) fail("E-TYPE", `Cannot cast ${JSON.stringify(inner.v)} to ${dtypeToText(target)}.`);
+        bi = BigInt(s);
+      } else {
+        return fail("E-TYPE", `Cannot cast ${inner.base.kind} to ${dtypeToText(target)}.`);
+      }
+      return { v: checkIntRange(bi, target.bits, target.signed), base: target };
+    }
+    case "decimal": {
+      let units: bigint;
+      if (inner.base.kind === "decimal") {
+        const n = inner.v as bigint;
+        units = target.scale >= inner.base.scale ? n * 10n ** BigInt(target.scale - inner.base.scale) : n / 10n ** BigInt(inner.base.scale - target.scale);
+      } else if (inner.base.kind === "int") {
+        units = (inner.v as bigint) * 10n ** BigInt(target.scale);
+      } else if (inner.base.kind === "bool") {
+        units = (inner.v ? 1n : 0n) * 10n ** BigInt(target.scale);
+      } else if (inner.base.kind === "float" || typeof inner.v === "number") {
+        const x = inner.v as number;
+        if (!Number.isFinite(x)) fail("E-TYPE", `Cannot cast ${String(x)} to ${dtypeToText(target)}.`);
+        units = floatToDecimalUnits(x, target.scale);
+      } else if (typeof inner.v === "string") {
+        const m = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(inner.v.trim());
+        if (!m) fail("E-TYPE", `Cannot cast ${JSON.stringify(inner.v)} to ${dtypeToText(target)}.`);
+        const frac = (m[3] ?? "").slice(0, target.scale).padEnd(target.scale, "0");
+        const mag = BigInt(m[2]! + frac);
+        units = m[1] === "-" ? -mag : mag;
+      } else {
+        return fail("E-TYPE", `Cannot cast ${inner.base.kind} to ${dtypeToText(target)}.`);
+      }
+      return { v: checkDecRange(units, target.precision, target.scale), base: target };
+    }
+    case "date": {
+      let days: bigint;
+      if (inner.base.kind === "date") days = inner.v as bigint;
+      else if (inner.base.kind === "datetime" || inner.base.kind === "datetime64") {
+        days = floorDivBig(floorDivBig(inner.v as bigint, 10n ** BigInt(instantPrecision(inner.base))), 86_400n);
+      } else if (typeof inner.v === "string") {
+        return { v: parseDateString(inner.v, target.wide), base: target };
+      } else {
+        return fail("E-TYPE", `Cannot cast ${inner.base.kind} to ${dtypeToText(target)}.`);
+      }
+      if (!target.wide && (days < 0n || days > 65535n)) fail("E-TYPE", `Date value is out of range for Date.`);
+      return { v: days, base: target };
+    }
+    case "datetime":
+    case "datetime64": {
+      const tp = instantPrecision(target);
+      let ticks: bigint;
+      if (inner.base.kind === "datetime" || inner.base.kind === "datetime64") {
+        const fp = instantPrecision(inner.base);
+        const v = inner.v as bigint;
+        ticks = tp >= fp ? v * 10n ** BigInt(tp - fp) : floorDivBig(v, 10n ** BigInt(fp - tp));
+      } else if (inner.base.kind === "date") {
+        ticks = (inner.v as bigint) * 86_400n * 10n ** BigInt(tp);
+      } else if (typeof inner.v === "string") {
+        ticks = parseDateTimeString(inner.v, tp);
+      } else {
+        return fail("E-TYPE", `Cannot cast ${inner.base.kind} to ${dtypeToText(target)}.`);
+      }
+      if (target.kind === "datetime" && (ticks < 0n || ticks > 4294967295n)) fail("E-TYPE", `Timestamp is out of range for DateTime.`);
+      return { v: ticks, base: target };
+    }
+    case "string": {
+      if (inner.base.kind === "decimal") return { v: new DecimalValueImpl(inner.v as bigint, inner.base.scale).toString(), base: target };
+      if (inner.base.kind === "date") return { v: new DateValueImpl(Number(inner.v as bigint)).toISOString(), base: target };
+      if (inner.base.kind === "datetime") return { v: new InstantValueImpl(inner.v as bigint, 0, inner.base.timezone).toISOString(), base: target };
+      if (inner.base.kind === "datetime64") return { v: new InstantValueImpl(inner.v as bigint, inner.base.precision as DateTimePrecision, inner.base.timezone).toISOString(), base: target };
+      if (inner.base.kind === "bool") return { v: inner.v ? "true" : "false", base: target };
+      if (inner.base.kind === "float") {
+        const x = inner.v as number;
+        return { v: Number.isNaN(x) ? "nan" : x === Infinity ? "inf" : x === -Infinity ? "-inf" : Object.is(x, -0) ? "-0" : String(x), base: target };
+      }
+      if (typeof inner.v === "bigint") return { v: inner.v.toString(), base: target };
+      if (typeof inner.v === "string") return { v: inner.v, base: target };
+      return { v: canonicalLocalValue(inner.v, inner.base) ?? "", base: target };
+    }
+    case "bool": {
+      if (typeof inner.v === "boolean") return { v: inner.v, base: target };
+      if (typeof inner.v === "bigint") return { v: inner.v !== 0n, base: target };
+      if (typeof inner.v === "number") return { v: inner.v !== 0, base: target };
+      if (typeof inner.v === "string") {
+        const s = inner.v.trim().toLowerCase();
+        if (s === "true" || s === "1" || s === "t" || s === "y" || s === "yes" || s === "on" || s === "enable" || s === "enabled") return { v: true, base: target };
+        if (s === "false" || s === "0" || s === "" || s === "f" || s === "n" || s === "no" || s === "off" || s === "disable" || s === "disabled") return { v: false, base: target };
+        fail("E-TYPE", `Cannot cast ${JSON.stringify(inner.v)} to Bool.`);
+      }
+      return { v: Boolean(inner.v), base: target };
+    }
+    default:
+      return { v: inner.v, base: target };
+  }
 }
 
 const TIME_DIFF_UNIT_NS: Readonly<Record<string, number>> = {
@@ -1111,22 +1441,23 @@ function evalRowExpr(
         case "NAN_TO_NULL": return { v: typeof a.v === "number" && Number.isNaN(a.v) ? null : a.v, base: a.base };
         case "NOT": return { v: a.v === null ? null : !(a.v as boolean), base: BOOL_DTYPE };
         case "NEG": {
-          if (a.v === null) return a;
+          const outBase: ChDtype = a.base.kind === "int" && !a.base.signed
+            ? { kind: "int", bits: Math.min(a.base.bits * 2, 256) as 16 | 32 | 64 | 128 | 256, signed: true }
+            : a.base;
+          if (a.v === null) return { v: null, base: outBase };
           if (typeof a.v === "bigint") {
-            const outBase = a.base.kind === "int" && !a.base.signed
-              ? ({ kind: "int", bits: a.base.bits < 64 ? ((a.base.bits * 2) as 16 | 32 | 64) : a.base.bits, signed: true } as const)
-              : a.base;
             return { v: outBase.kind === "int" ? wrapInt(-a.v, outBase.bits, true) : -a.v, base: outBase };
           }
-          return { v: -(a.v as number), base: a.base };
+          return { v: -(a.v as number), base: outBase };
         }
         case "ABS": {
-          if (a.v === null) return a;
+          const outBase: ChDtype = a.base.kind === "int" ? { kind: "int", bits: a.base.bits, signed: false } : a.base;
+          if (a.v === null) return { v: null, base: outBase };
           if (typeof a.v === "bigint") {
             const x = a.v < 0n ? -a.v : a.v;
-            return { v: a.base.kind === "int" ? wrapInt(x, a.base.bits, a.base.signed) : x, base: a.base };
+            return { v: outBase.kind === "int" ? wrapInt(x, outBase.bits, false) : x, base: outBase };
           }
-          return { v: Math.abs(a.v as number), base: a.base };
+          return { v: Math.abs(a.v as number), base: outBase };
         }
       }
     }
@@ -1144,7 +1475,7 @@ function evalRowExpr(
         return { v: Boolean(l.v) || Boolean(r.v), base: BOOL_DTYPE };
       }
       if (l.v === null || r.v === null) {
-        return { v: null, base: inferNodeBase(node, data.cols) };
+        return { v: null, base: binaryResultBase(node.op, l.base, r.base) };
       }
       if (node.op === "EQ" || node.op === "NEQ" || node.op === "LT" || node.op === "LTE" || node.op === "GT" || node.op === "GTE") {
         const lNaN = typeof l.v === "number" && Number.isNaN(l.v);
@@ -1164,21 +1495,45 @@ function evalRowExpr(
         const p = x === 1 ? 1 : x === -1 && !Number.isFinite(y) && !Number.isNaN(y) ? 1 : Math.pow(x, y);
         return { v: p, base: FLOAT64_DTYPE };
       }
+      if (
+        (l.base.kind === "decimal" || r.base.kind === "decimal") &&
+        (l.base.kind === "decimal" || l.base.kind === "int") &&
+        (r.base.kind === "decimal" || r.base.kind === "int")
+      ) {
+        const outBase = binaryArithBase(node.op, l.base, r.base) as Extract<ChDtype, { kind: "decimal" }>;
+        const ls = l.base.kind === "decimal" ? l.base.scale : 0;
+        const rs = r.base.kind === "decimal" ? r.base.scale : 0;
+        const a = l.v as bigint;
+        const b = r.v as bigint;
+        const units =
+          node.op === "MUL"
+            ? a * b
+            : a * 10n ** BigInt(outBase.scale - ls) + (node.op === "ADD" ? b : -b) * 10n ** BigInt(outBase.scale - rs);
+        return { v: units, base: outBase };
+      }
       if (l.base.kind === "int" && r.base.kind === "int") {
         const a = l.v as bigint;
         const b = r.v as bigint;
-        const signed = l.base.signed || r.base.signed || node.op === "SUB";
-        const bits = Math.max(l.base.bits, r.base.bits) as 8 | 16 | 32 | 64 | 128 | 256;
-        const outBase: ChDtype = { kind: "int", bits, signed };
-        if (node.op === "INT_DIV_OR_NULL") return b === 0n ? { v: null, base: outBase } : { v: wrapInt(a / b, bits, signed), base: outBase };
-        if (node.op === "MOD_OR_NULL") return b === 0n ? { v: null, base: outBase } : { v: wrapInt(a % b, bits, signed), base: outBase };
+        const outBase = binaryArithBase(node.op, l.base, r.base) as Extract<ChDtype, { kind: "int" }>;
+        if (node.op === "INT_DIV_OR_NULL" || node.op === "MOD_OR_NULL") {
+          const least = outBase.signed ? -(1n << BigInt(outBase.bits - 1)) : 0n;
+          if (b === 0n || (outBase.signed && a === least && b === -1n)) return { v: null, base: outBase };
+          let q = a / b;
+          if (a % b !== 0n && (a < 0n) !== (b < 0n)) q -= 1n;
+          return { v: wrapInt(node.op === "MOD_OR_NULL" ? a - b * q : q, outBase.bits, outBase.signed), base: outBase };
+        }
         const raw = node.op === "ADD" ? a + b : node.op === "SUB" ? a - b : a * b;
-        return { v: wrapInt(raw, bits, signed), base: outBase };
+        return { v: wrapInt(raw, outBase.bits, outBase.signed), base: outBase };
       }
       const x = toFloatValue(l.v, l.base);
       const y = toFloatValue(r.v, r.base);
-      if (node.op === "INT_DIV_OR_NULL") return y === 0 ? { v: null, base: FLOAT64_DTYPE } : { v: Math.trunc(x / y), base: FLOAT64_DTYPE };
-      if (node.op === "MOD_OR_NULL") return y === 0 ? { v: null, base: FLOAT64_DTYPE } : { v: x % y, base: FLOAT64_DTYPE };
+      if (node.op === "INT_DIV_OR_NULL" || node.op === "MOD_OR_NULL") {
+        const outBase = l.base.kind === "float" ? l.base : FLOAT64_DTYPE;
+        if (y === 0) return { v: null, base: outBase };
+        const q = Math.floor(x / y);
+        const val = node.op === "MOD_OR_NULL" ? x - y * q : q;
+        return { v: l.base.kind === "float" && l.base.bits === 32 ? Math.fround(val) : val, base: outBase };
+      }
       const res = node.op === "ADD" ? x + y : node.op === "SUB" ? x - y : x * y;
       return { v: res, base: FLOAT64_DTYPE };
     }
@@ -1214,25 +1569,7 @@ function evalRowExpr(
     case "as": {
       const inner = evalRowExpr(node.arg, rowIdx, data, colIndex, env, winCache);
       const target = unwrapDtype(parseDtype(node.kind === "cast" ? node.to : node.type));
-      if (inner.v === null) return { v: null, base: target };
-      switch (target.kind) {
-        case "float": {
-          const n = toFloatValue(inner.v, inner.base);
-          return { v: target.bits === 32 ? Math.fround(n) : n, base: target };
-        }
-        case "int": {
-          const bi = typeof inner.v === "bigint"
-            ? inner.base.kind === "decimal" ? inner.v / 10n ** BigInt(inner.base.scale) : inner.v
-            : typeof inner.v === "boolean" ? (inner.v ? 1n : 0n) : BigInt(Math.trunc(Number(inner.v)));
-          return { v: wrapInt(bi, target.bits, target.signed), base: target };
-        }
-        case "string":
-          return { v: String(inner.v), base: target };
-        case "bool":
-          return { v: Boolean(inner.v), base: target };
-        default:
-          return { v: inner.v, base: target };
-      }
+      return evalCast(inner, target);
     }
     case "builtin": {
       const recv = evalRowExpr(node.args[0]!, rowIdx, data, colIndex, env, winCache);
@@ -1366,16 +1703,20 @@ function evalRowExpr(
             const lam = node.args[1];
             if (!lam || lam.kind !== "lambda") return unsupported("arr.map() requires a lambda in toLocal().");
             const paramName = lam.params[0]!;
+            const nextVars = new Map<string, ChDtype>();
+            if (env) for (const [k, tv] of env) nextVars.set(k, tv.base);
+            nextVars.set(paramName, itemBase);
+            const inferredItemBase = inferNodeBase(lam.body, data.cols, nextVars);
             const out: unknown[] = new Array(arr.length);
             let outItemBase: ChDtype | undefined;
             for (let i = 0; i < arr.length; i++) {
               const nextEnv = new Map(env);
               nextEnv.set(paramName, { v: toInternal(arr[i], itemBase), base: itemBase });
               const res = evalRowExpr(lam.body, rowIdx, data, colIndex, nextEnv, winCache);
-              out[i] = res.v;
+              out[i] = fromInternal(res.v, res.base);
               if (outItemBase === undefined) outItemBase = res.base;
             }
-            return { v: out, base: { kind: "array", item: outItemBase ?? FLOAT64_DTYPE } };
+            return { v: out, base: { kind: "array", item: outItemBase ?? inferredItemBase } };
           }
           case "arr.filter": {
             const lam = node.args[1];
@@ -1386,7 +1727,7 @@ function evalRowExpr(
               const nextEnv = new Map(env);
               const val = toInternal(arr[i], itemBase);
               nextEnv.set(paramName, { v: val, base: itemBase });
-              if (evalRowExpr(lam.body, rowIdx, data, colIndex, nextEnv, winCache).v === true) out.push(val);
+              if (evalRowExpr(lam.body, rowIdx, data, colIndex, nextEnv, winCache).v === true) out.push(fromInternal(val, itemBase));
             }
             return { v: out, base: recv.base };
           }
@@ -1700,11 +2041,12 @@ function evalAggNode(
     }
   }
 
-  // Post-agg scalar composition (e.g. `r.x.sum().div(count())`, `qf.sharpe(...).round(2)`).
+  // Post-agg scalar composition (e.g. `r.x.sum().div(count())`, `qf.sharpe(...).round(2)`, `count().isIn([1, 2])`).
   if (node.kind === "lit") return fromLiteral(node.type, node.value);
   if (
     node.kind === "unary" ||
     node.kind === "bin" ||
+    node.kind === "in" ||
     node.kind === "cast" ||
     node.kind === "as" ||
     node.kind === "case" ||
@@ -1726,6 +2068,7 @@ function evalAggNode(
       switch (n.kind) {
         case "unary": return { ...n, arg: rewrite(n.arg) };
         case "bin": return { ...n, lhs: rewrite(n.lhs), rhs: rewrite(n.rhs) };
+        case "in": return { ...n, arg: rewrite(n.arg), values: n.values.map(rewrite) };
         case "cast": return { ...n, arg: rewrite(n.arg) };
         case "as": return { ...n, arg: rewrite(n.arg) };
         case "case": return { ...n, branches: n.branches.map(([w, th]) => [rewrite(w), rewrite(th)] as const), otherwise: n.otherwise ? rewrite(n.otherwise) : null };
@@ -1769,8 +2112,9 @@ function joinScalarKey(v: unknown, base: ChDtype, nullsEqual: boolean): string |
   if (v === null || v === undefined) return nullsEqual ? "\u0001N" : null;
   if (typeof v === "number") {
     if (Number.isNaN(v)) return null;
-    const canon = Object.is(v, -0) ? 0 : v;
-    return `f:${canon}`;
+    const exactInt = floatToExactInt(v);
+    if (exactInt !== undefined) return `n:${exactInt.toString()}`;
+    return `f:${Object.is(v, -0) ? 0 : v}`;
   }
   if (typeof v === "bigint") {
     if (base.kind === "date") return `d:${v.toString()}`;
@@ -1793,12 +2137,39 @@ function joinScalarKey(v: unknown, base: ChDtype, nullsEqual: boolean): string |
     return `n:${v.toString()}`;
   }
   if (typeof v === "boolean") return `b:${v ? "1" : "0"}`;
-  if (typeof v === "string") return `s:${v}`;
+  if (typeof v === "string") return `s:${v.length}:${v}`;
   return null;
 }
 
+const isCompositeBase = (base: ChDtype): boolean =>
+  base.kind === "array" || base.kind === "map" || base.kind === "tuple";
+
+/** ClickHouse default value for non-nullable composite columns on unmatched `leftJoin` rows. */
+function defaultValueForDtype(d: ChDtype): unknown {
+  if (d.kind === "nullable") return null;
+  if (d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") return defaultValueForDtype(d.inner);
+  switch (d.kind) {
+    case "array": return [];
+    case "map": return new Map();
+    case "tuple": return Object.freeze(d.elements.map((e) => defaultValueForDtype(e.dtype)));
+    case "int": return d.bits <= 32 ? 0 : 0n;
+    case "float": return 0;
+    case "bool": return false;
+    case "string": return "";
+    case "decimal": return new DecimalValueImpl(0n, d.scale);
+    case "date": return new DateValueImpl(0);
+    case "datetime": return new InstantValueImpl(0n, 0, d.timezone);
+    case "datetime64": return new InstantValueImpl(0n, d.precision as DateTimePrecision, d.timezone);
+    case "enum": return d.members[0]?.[0] ?? "";
+    case "uuid": return "00000000-0000-0000-0000-000000000000";
+    case "ipv4": return "0.0.0.0";
+    case "ipv6": return "::";
+    default: return null;
+  }
+}
+
 function makeNullableLocalCol(col: LocalCol, name: string): LocalCol {
-  if (col.info.dtype.kind === "nullable") {
+  if (col.info.dtype.kind === "nullable" || isCompositeBase(col.base)) {
     return col.info.name === name ? col : toLocalCol(Object.freeze({ ...col.info, name }));
   }
   return toLocalCol(makeNullableCol(name, col.base, col.info.typeText));
@@ -1838,6 +2209,40 @@ function collectWindows(node: Node, out: Extract<Node, { kind: "window" }>[]): v
   }
 }
 
+function collectAggLeaves(node: Node, out: Extract<Node, { kind: "agg" }>[]): void {
+  switch (node.kind) {
+    case "agg":
+      out.push(node);
+      return;
+    case "unary":
+    case "cast":
+    case "as":
+      collectAggLeaves(node.arg, out);
+      return;
+    case "bin":
+      collectAggLeaves(node.lhs, out);
+      collectAggLeaves(node.rhs, out);
+      return;
+    case "in":
+      collectAggLeaves(node.arg, out);
+      for (const v of node.values) collectAggLeaves(v, out);
+      return;
+    case "case":
+      for (const [w, th] of node.branches) {
+        collectAggLeaves(w, out);
+        collectAggLeaves(th, out);
+      }
+      if (node.otherwise) collectAggLeaves(node.otherwise, out);
+      return;
+    case "builtin":
+      for (const arg of node.args) collectAggLeaves(arg, out);
+      return;
+    case "lambda":
+      collectAggLeaves(node.body, out);
+      return;
+  }
+}
+
 function evalWindowsForExpr(
   node: Node,
   data: LocalData,
@@ -1852,11 +2257,23 @@ function evalWindowsForExpr(
     if (win.scope.kind !== "over") {
       unsupported(`Window scope ${JSON.stringify(win.scope.kind)} is not supported in toLocal() (only partition over()).`);
     }
+    // S21: when support === "joint" (default) and a composite window combines multiple aggregate leaves,
+    // restrict the partition sample to rows where every leaf input is non-NULL.
+    const leaves: Extract<Node, { kind: "agg" }>[] = [];
+    collectAggLeaves(win.body, leaves);
+    const jointArgs: Node[] = win.scope.support === "joint" && leaves.length > 1
+      ? leaves.flatMap((leaf) => leaf.args)
+      : [];
+    const sampleRows = (rows: readonly number[]): readonly number[] =>
+      jointArgs.length > 0
+        ? rows.filter((r) => jointArgs.every((arg) => evalRowExpr(arg, r, data, colIndex).v !== null))
+        : rows;
+
     const perRow = new Array<TypedVal>(data.numRows);
     if (win.scope.by.length === 0) {
       const allRows = Array.from({ length: data.numRows }, (_, i) => i);
       if (allRows.length > 0) {
-        const val = evalAggNode(win.body, allRows, data, colIndex);
+        const val = evalAggNode(win.body, sampleRows(allRows), data, colIndex);
         for (let r = 0; r < data.numRows; r++) perRow[r] = val;
       }
     } else {
@@ -1876,7 +2293,7 @@ function evalWindowsForExpr(
         rows.push(r);
       }
       for (const rows of partitions.values()) {
-        const val = evalAggNode(win.body, rows, data, colIndex);
+        const val = evalAggNode(win.body, sampleRows(rows), data, colIndex);
         for (const r of rows) perRow[r] = val;
       }
     }
@@ -1933,8 +2350,9 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
           if (v === null) sawNull = true;
           vals[r] = v;
         }
-        const finalInfo = sawNull && info.dtype.kind !== "nullable"
-          ? makeNullableCol(name, unwrapDtype(info.dtype), info.typeText)
+        const unwrapped = unwrapDtype(info.dtype);
+        const finalInfo = sawNull && info.dtype.kind !== "nullable" && !isCompositeBase(unwrapped)
+          ? makeNullableCol(name, unwrapped, info.typeText)
           : info;
         const col = toLocalCol(finalInfo);
         const existing = slotMap.get(name);
@@ -2078,7 +2496,10 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
           }
         } else if (step.how === "left") {
           for (let i = 0; i < lCount; i++) outData[i]!.push(data.colData[i]![l]!);
-          for (let j = 0; j < step.rightKeep.length; j++) outData[lCount + j]!.push(null);
+          for (let j = 0; j < step.rightKeep.length; j++) {
+            const rkCol = step.rightKeep[j]!.col;
+            outData[lCount + j]!.push(isCompositeBase(rkCol.base) ? defaultValueForDtype(rkCol.base) : null);
+          }
         }
       }
 
@@ -2136,19 +2557,54 @@ function isNumericBase(base: ChDtype): boolean {
   return base.kind === "int" || base.kind === "float" || base.kind === "decimal";
 }
 
-function canonicalLocalValue(v: unknown, base: ChDtype): CanonicalText | null {
+function formatNestedCanonical(v: unknown, base?: ChDtype): string {
+  if (v === null || v === undefined) return "null";
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "bigint") return canonicalLocalValue(v, base) ?? "null";
+  if (typeof v === "number") return Object.is(v, -0) ? "0" : String(v);
+  if (typeof v === "string") return JSON.stringify(v);
+  if (typeof v === "object") {
+    if (isDecimalObj(v)) return v.toString();
+    if (isDateObj(v) || isInstantObj(v)) return JSON.stringify(v.toISOString());
+    if (v instanceof Map) {
+      const kb = base?.kind === "map" ? unwrapDtype(base.key) : undefined;
+      const vb = base?.kind === "map" ? unwrapDtype(base.value) : undefined;
+      const parts: string[] = [];
+      for (const [mk, mv] of v) parts.push(`${formatNestedCanonical(mk, kb)}:${formatNestedCanonical(mv, vb)}`);
+      return `{${parts.join(",")}}`;
+    }
+    if (Array.isArray(v)) {
+      const isTuple = base?.kind === "tuple";
+      const itemBase = base?.kind === "array" ? unwrapDtype(base.item) : undefined;
+      const parts = v.map((el, i) =>
+        formatNestedCanonical(el, isTuple ? (base.elements[i] ? unwrapDtype(base.elements[i]!.dtype) : undefined) : itemBase),
+      );
+      return isTuple ? `(${parts.join(",")})` : `[${parts.join(",")}]`;
+    }
+    const parts = Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${formatNestedCanonical((v as Record<string, unknown>)[k])}`);
+    return `{${parts.join(",")}}`;
+  }
+  return String(v);
+}
+
+function canonicalLocalValue(v: unknown, base?: ChDtype): CanonicalText | null {
   if (v === null || v === undefined) return null;
   if (typeof v === "boolean") return (v ? "true" : "false") as CanonicalText;
   if (typeof v === "bigint") {
-    if (base.kind === "date") return new DateValueImpl(Number(v)).toISOString() as CanonicalText;
-    if (base.kind === "datetime") return new InstantValueImpl(v, 0, base.timezone).toISOString() as CanonicalText;
-    if (base.kind === "datetime64") return new InstantValueImpl(v, base.precision as DateTimePrecision, base.timezone).toISOString() as CanonicalText;
-    if (base.kind === "decimal") return new DecimalValueImpl(v, base.scale).toString() as CanonicalText;
+    if (base?.kind === "date") return new DateValueImpl(Number(v)).toISOString() as CanonicalText;
+    if (base?.kind === "datetime") return new InstantValueImpl(v, 0, base.timezone).toISOString() as CanonicalText;
+    if (base?.kind === "datetime64") return new InstantValueImpl(v, base.precision as DateTimePrecision, base.timezone).toISOString() as CanonicalText;
+    if (base?.kind === "decimal") return new DecimalValueImpl(v, base.scale).toString() as CanonicalText;
     return v.toString() as CanonicalText;
   }
   if (typeof v === "number") return (Object.is(v, -0) ? "0" : String(v)) as CanonicalText;
   if (typeof v === "string") return v as CanonicalText;
-  return JSON.stringify(v) as CanonicalText;
+  if (typeof v === "object") {
+    if (isDecimalObj(v)) return v.toString() as CanonicalText;
+    if (isDateObj(v) || isInstantObj(v)) return v.toISOString() as CanonicalText;
+    return formatNestedCanonical(v, base) as CanonicalText;
+  }
+  return String(v) as CanonicalText;
 }
 
 function localDomainOf(rt: RType): Domain {
@@ -2316,7 +2772,7 @@ class LocalFrameImpl {
       validateNode(node, false, true);
       const base = inferNodeBase(node, this.#cols);
       const text = dtypeToText(base);
-      const info: ResultColumn = ex.rt.nullable
+      const info: ResultColumn = ex.rt.nullable && !isCompositeBase(base)
         ? makeNullableCol(name, base, text)
         : Object.freeze({ name, typeText: text, dtype: base });
       assigned.push(Object.freeze([name, node, info] as const));
@@ -2401,9 +2857,12 @@ class LocalFrameImpl {
       const ex = assertAgg(resolveDeferred(val, this.#ns), `The column ${name}`);
       const node = closed(ex.node, `The column ${name}`);
       validateNode(node, true);
+      const base = inferNodeBase(node, this.#cols);
       const info = node.kind === "agg"
         ? inferAggResultCol(name, node, this.#cols)
-        : makeNullableCol(name, inferNodeBase(node, this.#cols), dtypeToText(inferNodeBase(node, this.#cols)));
+        : isCompositeBase(base)
+          ? Object.freeze({ name, typeText: dtypeToText(base), dtype: base })
+          : makeNullableCol(name, base, dtypeToText(base));
       measures.push(Object.freeze([name, node, info] as const));
       nextCols.push(toLocalCol(info));
     }
