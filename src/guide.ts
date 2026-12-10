@@ -14,6 +14,8 @@ import errors from "../spec/data/errors.json" with { type: "json" };
 import functions from "../spec/data/functions.json" with { type: "json" };
 import rules from "../spec/data/rules.json" with { type: "json" };
 import signatures from "../spec/data/signatures.json" with { type: "json" };
+// Only `types` and `operators` are read below; bundled builds strip `binary`/`unary` via `guideTypesTrimPlugin`
+// because Node ESM JSON modules expose only a default export (#414).
 import types from "../spec/data/types.json" with { type: "json" };
 import verbs from "../spec/data/verbs.json" with { type: "json" };
 

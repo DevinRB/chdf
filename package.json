@@ -99,10 +99,14 @@
     }
   },
   "peerDependencies": {
-    "chdb": ">=3.0.0"
+    "chdb": ">=3.0.0",
+    "typescript": ">=5.0.0"
   },
   "peerDependenciesMeta": {
     "chdb": {
+      "optional": true
+    },
+    "typescript": {
       "optional": true
     }
   },

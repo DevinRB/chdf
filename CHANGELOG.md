@@ -108,4 +108,4 @@ The following specified features currently throw `E-CAPABILITY` or remain deferr
 - Sort keys with an explicit `collate` option.
 - Exact quantiles over `Decimal` columns (`approx: true` is supported).
 - Zstd `ArrowStream` decompression and LZ4 `ArrowStream` encoding in `@chdf/chdf/arrow` (uncompressed and LZ4 Frame decoding are supported).
-- Specification CLI subcommands `chdf info` and `chdf describe`, as well as future optional entry points `@chdf/chdf/advise` and `@chdf/chdf/console`.
+- Specification CLI subcommands `chdf info` and `chdf describe` (shipped in `0.2.0-beta.0`), as well as earlier optional entry points `@chdf/chdf/advise` and `@chdf/chdf/console` (folded into core and `demo/` per decision 0112).

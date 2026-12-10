@@ -23,7 +23,7 @@ import { parseServerException, responseMeta } from "./transport.ts";
 import { paramText as wireParamText, wireParams } from "./wire.ts";
 
 /** Minimal structural shape of a `chdb` Session (loaded dynamically from optional peer `chdb`). */
-interface ChdbSessionLike {
+export interface ChdbSessionLike {
   query(sql: string, format?: string): string;
   queryAsync(sql: string, opts?: { readonly format?: string; readonly signal?: AbortSignal }): Promise<{
     bytes(): Uint8Array;
@@ -44,7 +44,7 @@ interface ChdbSessionLike {
   cleanup?(): void;
 }
 
-interface ChdbModuleLike {
+export interface ChdbModuleLike {
   readonly Session: new (path?: string) => ChdbSessionLike;
 }
 

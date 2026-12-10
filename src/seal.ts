@@ -20,7 +20,7 @@ import { catalog } from "./catalog.ts";
 import { typeText } from "./classify.ts";
 import { civilDate, instantWire } from "./dtype.ts";
 import { fail, notYet } from "./errors.ts";
-import { Fr } from "./frame.ts";
+import { isFrame } from "./frame.ts";
 import { verifyManifest } from "./sealed.ts";
 import type { Compiled } from "./sql.ts";
 import { takes } from "./takes.ts";
@@ -250,7 +250,7 @@ function compileOne(
   const resolved = typeof rawFrame === "function"
     ? (cat ? rawFrame(cat) : fail("E-TYPE", `Query ${JSON.stringify(alias)} is a factory function, so seal() requires { snapshot } or { catalog }.`))
     : rawFrame;
-  if (!(resolved instanceof Fr)) fail("E-TYPE", `Query ${JSON.stringify(alias)} must be a Frame.`);
+  if (!isFrame(resolved)) fail("E-TYPE", `Query ${JSON.stringify(alias)} must be a Frame.`);
 
   const plan = resolved.toIR();
   if (!options.allowRaw && containsRawSql(plan.root)) {

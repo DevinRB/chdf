@@ -22,6 +22,16 @@ export interface ErrorExtra {
   readonly cause?: unknown;
 }
 
+export const CHDF_ERROR_BRAND = Symbol.for("chdf.error");
+
+export function isChdfError(value: unknown): value is ChdfError {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    (value as Record<symbol, unknown>)[CHDF_ERROR_BRAND] === true
+  );
+}
+
 export class ChdfError extends Error {
   readonly code: ErrorCode;
   readonly suggestion: string;
@@ -30,6 +40,14 @@ export class ChdfError extends Error {
   readonly path?: NodePath;
   readonly server?: { readonly code: number; readonly message: string; readonly queryId: string };
   readonly estimate?: Estimate;
+
+  static {
+    Object.defineProperty(ChdfError.prototype, CHDF_ERROR_BRAND, { value: true });
+  }
+
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return this === ChdfError ? isChdfError(value) : Function.prototype[Symbol.hasInstance].call(this, value);
+  }
 
   constructor(code: ErrorCode, message: string, extra: ErrorExtra = {}) {
     const suggestion = extra.suggestion ?? fixFor(code);
