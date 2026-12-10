@@ -176,13 +176,15 @@ const kinds: Permalink[] = [
   { ...text("an unknown function", forged([...PREDICATES, 0], { kind: "call", fn: "sleep", params: [], args: [lit("UInt32", "3")] })), trusted: true },
   { ...text("a function that reads a file", forged([...PREDICATES, 0], { kind: "call", fn: "file", params: [], args: [lit("String", "/etc/passwd")] })), trusted: true },
   { ...text("an aggregate outside the kernels", forged([...MEASURES, 0, 1], { kind: "aggCall", fn: "groupArray", params: [], args: [col("venue")] })), trusted: true },
-  // Never read: a function name that is not a word, an empty fragment, text that is not text, a call with parameters.
+  // Never read: a function name that is not a word, an empty fragment, text that is not text, scalar call with parameters, or aggCall with non-constant parameters.
   text("a function name with a parenthesis", forged([...PREDICATES, 0], { kind: "call", fn: "sleep(3)--", params: [], args: [] })),
   text("an aggregate name with a space", forged([...MEASURES, 0, 1], { kind: "aggCall", fn: "sum (venue)", params: [], args: [] })),
   text("a raw fragment with no part", forged([...PREDICATES, 0], { kind: "raw", parts: [] })),
   text("a raw fragment with an empty text", forged([...PREDICATES, 0], { kind: "raw", parts: [""] })),
   text("a raw fragment with a number for text", forged([...PREDICATES, 0], { kind: "raw", parts: [1] })),
-  text("a call with parameters", forged([...MEASURES, 0, 1], { kind: "aggCall", fn: "quantile", params: [lit("Float64", "0.5")], args: [col("venue")] })),
+  text("a scalar call with parameters", forged([...PREDICATES, 0], { kind: "call", fn: "round", params: [lit("Float64", "0.5")], args: [col("price")] })),
+  text("a parametric aggregate with a column parameter", forged([...MEASURES, 0, 1], { kind: "aggCall", fn: "topK", params: [col("qty")], args: [col("venue")] })),
+  { ...text("a parametric aggregate outside the kernels", forged([...MEASURES, 0, 1], { kind: "aggCall", fn: "quantile", params: [lit("Float64", "0.5")], args: [col("venue")] })), trusted: true },
   // Not a kind at all.
   ...(["Scan", "SCAN", "scan ", " scan", "scan\0", "", "table", "select", "__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty", "0", 0, null, true, ["scan"], { kind: "scan" }] as Json[]).map((kind) =>
     text(`a plan node of kind ${JSON.stringify(kind)}`, over(scan({ kind }))),
@@ -209,7 +211,7 @@ const derived: Permalink[] = [
   text("a quantize of a month", { ...copy(), quantize: { kind: "calendar", months: 1 } }),
   text("a quantize as a number of nanoseconds", { ...copy(), quantize: "1000000000" }),
   text("bindings in the plan", { ...copy(), bindings: { cap: "1" } }),
-  text("a scan that asks for FINAL, which this version does not compile", forged([...SCAN, "final"], true)),
+  text("a scan whose final flag is not a boolean", forged([...SCAN, "final"], 1)),
   text("a bucket with no step", forged(["root", "source", "source", "source", "source", "source", "bucket"], { on: col("ts"), label: "left", fill: { policy: "none" } })),
   text("a bucket whose step is a number of seconds", forged(["root", "source", "source", "source", "source", "source", "bucket"], { on: col("ts"), every: 60, label: "left", fill: { policy: "none" } })),
   text("a bucket with a zone that ends the type", forged(["root", "source", "source", "source", "source", "source", "bucket"], { on: col("ts"), every: { kind: "fixed", ns: "60000000000" }, tz: "UTC') --", label: "left", fill: { policy: "none" } })),
@@ -341,7 +343,7 @@ const pollution: Permalink[] = [
   { what: "a constructor with a prototype", plan: withKey(SCAN, "constructor", { prototype: { polluted: true } }) },
   { what: "a list with a __proto__ in it", plan: JSON.stringify(honest).replace('"names":["last_venue"]', '"names":{"__proto__":[],"0":"last_venue","length":1}') },
   { what: "a list written as an object with a length", plan: JSON.stringify(honest).replace('"names":["last_venue"]', '"names":{"0":"last_venue","length":1}') },
-  { what: "the same field twice, the second forged", plan: '{"irVersion":"0.5.0","root":{"kind":"scan","database":"market","table":"trades","final":false,"final":true}}' },
+  { what: "the same field twice, the second forged", plan: '{"irVersion":"0.5.0","root":{"kind":"scan","database":"market","table":"trades","final":false,"final":1}}' },
   { what: "the same kind twice, the second unknown", plan: '{"irVersion":"0.5.0","root":{"kind":"scan","database":"market","table":"trades","final":false,"kind":"rawQuery"}}' },
 ];
 

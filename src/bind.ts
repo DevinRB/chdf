@@ -509,7 +509,7 @@ class Binder {
       }
       case "lit": {
         const rt = nodeType.get(node) ?? ANY;
-        this.declared(rt.hint ? rt : peer, node.value, peerObs);
+        if (node.value !== null) this.declared(rt.hint ? rt : peer, node.value, peerObs);
         return new Ex(node, grain, rt, false);
       }
       case "param":
@@ -540,7 +540,7 @@ class Binder {
         // A server function, held to the server's list that the catalog of the plan's tables has, or to the allow-list it was read
         // under (§3.1 rule 8, §5.5).
         checkFunction(node.fn, node.kind === "aggCall", this.#functions, allowedCalls.has(node));
-        return serverCall(node.fn, node.args.map((arg) => ex(arg)), node.kind === "aggCall");
+        return serverCall(node.fn, node.args.map((arg) => ex(arg)), node.kind === "aggCall", node.params.map((p) => ex(p)));
       case "raw":
         return rawFrom(node.parts.map((part) => (typeof part === "string" ? part : ex(part))));
       case "case": {
@@ -1507,7 +1507,7 @@ function advisePlan(
     if (node.kind !== "scan") return false;
     const cols = sources.get(sourceKey(node.database, node.table));
     const desc = cols && described.get(cols);
-    return Boolean(desc && desc.sortingKey.length > 0);
+    return Boolean(desc && (desc.sortingKey.length > 0 || (node.final && desc.rows !== undefined)));
   });
   if (hasKeyedScan) adviseSortingKeys(root, sources, advice, omitted, flagged, seen);
 }
@@ -1622,6 +1622,19 @@ function adviseSortingKeys(
     if (node.kind === "scan") {
       const cols = sources.get(sourceKey(node.database, node.table));
       const desc: TableInfo | undefined = cols && described.get(cols);
+      if (node.final && desc?.rows !== undefined && /^\d+$/.test(desc.rows) && BigInt(desc.rows) > EWM_LARGE_ROWS) {
+        const dedup = `${desc.database}\0${desc.table}\0FINAL`;
+        if (!reported.has(dedup)) {
+          reported.add(dedup);
+          advice.push(
+            Object.freeze({
+              code: "A-FINAL-LARGE",
+              message: `Scan of ${desc.database}.${desc.table} (~${desc.rows} rows) uses FINAL, which merges parts at query time (§13).`,
+              suggestion: fixFor("A-FINAL-LARGE"),
+            }),
+          );
+        }
+      }
       if (!desc || !desc.sortingKey.length) continue;
       const known = new Set(desc.columns.map((c) => c.name));
       const leadCol = keyColOf(desc.sortingKey[0]!, known);

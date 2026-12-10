@@ -1,7 +1,7 @@
 {
   "snapshotVersion": "0.5",
   "serverVersion": "26.11.1.1",
-  "pulledAt": "2026-12-06T23:23:40Z",
+  "pulledAt": "2026-12-10T18:04:03Z",
   "catalogVersion": "ba7da1bc2ac686da5b84829f49ab70a3",
   "tables": [
     {
@@ -474,7 +474,17 @@
           }
         }
       ],
-      "relations": [{"name":"issue","to":{"table":"issues"},"on":[["closes","number"]],"expect":"m:1"}]
+      "relations": [
+        {"name":"issue","to":{"table":"issues"},"on":[["closes","number"]],"expect":"m:1"},
+        {
+          "kind": "asof",
+          "name": "latest_run",
+          "to": {"table":"runs"},
+          "time": ["merged_at","created_at"],
+          "tolerance": {"kind":"fixed","ns":"86400000000000"},
+          "tieBreak": ["id"]
+        }
+      ]
     },
     {
       "database": "chdf",

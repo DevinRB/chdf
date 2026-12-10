@@ -71,7 +71,22 @@ export const connect = /* @__PURE__ */ takes("connect", "1 url auth databases sn
 const calls = <T>(aggregate: boolean): T =>
   new Proxy(Object.freeze(Object.create(null) as object), {
     has: (_, key) => typeof key === "string" && key !== "then",
-    get: (_, key) => (typeof key === "symbol" || key === "then" ? undefined : (fnName(key), (...args: unknown[]) => serverCall(key, args, aggregate))),
+    get: (_, key) => {
+      if (typeof key === "symbol" || key === "then") return undefined;
+      fnName(key);
+      const call = (...args: unknown[]) => serverCall(key, args, aggregate);
+      if (aggregate) {
+        Object.defineProperty(call, "with", {
+          value: (...params: unknown[]) => {
+            if (params.length === 0) fail("E-TYPE", `aggFn.${key}.with() requires at least one parameter.`);
+            const frozenParams = Object.freeze([...params]);
+            return (...args: unknown[]) => serverCall(key, args, true, frozenParams);
+          },
+          enumerable: true,
+        });
+      }
+      return Object.freeze(call);
+    },
   }) as T;
 export const fn = /* @__PURE__ */ calls<C.FnNamespace>(false);
 export const aggFn = /* @__PURE__ */ calls<C.AggFnNamespace>(true);

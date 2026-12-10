@@ -290,7 +290,7 @@ function replayNode(node: Node, cols: Readonly<Record<string, Ex>>, vars: Readon
     }
     case "call":
     case "aggCall":
-      return serverCall(node.fn, node.args.map((a) => ex(a)), node.kind === "aggCall");
+      return serverCall(node.fn, node.args.map((a) => ex(a)), node.kind === "aggCall", node.params.map((p) => ex(p)));
     case "shift":
       return ex(node.arg).shift(node.n, { by: node.by.map((k) => ex(k)), orderBy: sortKeys(node.orderBy) });
     case "window": {

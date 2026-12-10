@@ -1632,6 +1632,25 @@ const b2HandlerOpts: import("./contracts").SealedHandlerOptions = {
 const b2Handler = createSealedHandler(b2Specs, b2HandlerOpts);
 assert<Equal<typeof b2Handler, (request: Request) => Promise<Response>>>();
 
+// ---------------------------------------------------------------------------
+// Wave B3 (#420, decision 0136): lit(null, type), aggFn.*.with(), Frame.final()
+// ---------------------------------------------------------------------------
+
+const b3NullInt = lit(null, t.Int64);
+const b3NullNullable = lit(null, t.Nullable(t.String));
+const b3NonNull = lit(5, t.Int64);
+assert<Equal<typeof b3NullInt, Expr<TInt<64, true>, true>>>();
+assert<Equal<typeof b3NullNullable, Expr<TStr, true>>>();
+assert<Equal<typeof b3NonNull, Expr<TInt<64, true>, false>>>();
+
+const b3ParamAgg = aggFn.topK.with(3)(trades.c.symbol);
+const b3MultiParamAgg = aggFn.quantiles.with(0.5, 0.95)(trades.c.price);
+assert<Equal<typeof b3ParamAgg, Agg<TOpaque, true>>>();
+assert<Equal<typeof b3MultiParamAgg, Agg<TOpaque, true>>>();
+
+const b3Final = trades.final();
+assert<Equal<typeof b3Final, typeof trades>>();
+
 export {
   b1Connect,
   b1Exec,
@@ -1640,6 +1659,12 @@ export {
   b2SealOpts,
   b2HandlerOpts,
   b2Handler,
+  b3NullInt,
+  b3NullNullable,
+  b3NonNull,
+  b3ParamAgg,
+  b3MultiParamAgg,
+  b3Final,
   forged,
   staleManifest,
   manifest,

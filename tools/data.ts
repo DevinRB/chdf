@@ -805,7 +805,7 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
   const verbNames = [
     "filter", "select", "drop", "rename", "assign", "sortBy", "limit", "limitBy", "distinct",
     "distinctValues", "valueCounts", "nanToNull", "last", "groupBy", "agg", "resample",
-    "join", "leftJoin", "semiJoin", "antiJoin", "asofJoin", "union", "latestBy", "pipe", "tap", "untyped", "typed",
+    "join", "leftJoin", "semiJoin", "antiJoin", "asofJoin", "union", "latestBy", "pipe", "final", "tap", "untyped", "typed",
     "bind", "cached", "expect", "withRoles",
   ];
   const verbs: Record<string, string> = {};

@@ -237,6 +237,15 @@ export function scanned(table: TableRoles, overlays: readonly Roles[] = []): Fac
   return Object.freeze([table.annotated, ...overlays].reduce<Facts>((facts, roles) => declare(facts, roles, 0), { ...inferred, inferred: all }));
 }
 
+/** Role propagation for a `FINAL` scan (spec §8.1, decision 0136): drops `appendOnly` and `lateness` and marks `knownAt` collapsed. */
+export function finalized(from: Facts): Facts {
+  if (from.roles === NO_ROLES && from.pinned.size === 0) return { ...from, folded: true };
+  const out: Out = { ...from.roles };
+  const drops = ARRIVING.filter((key) => out[key]).map((key) => lost(key, 0, "FINAL collapses replacement/mutated rows at read time."));
+  for (const key of ARRIVING) delete out[key];
+  return after(from, 0, out, from.inferred, drops, from.bounded, true);
+}
+
 /**
  * The roles of `from` in a result where its column `c` is named `to(c, role)`, or is not there. A role is kept where
  * every column it names remains, and dropped where one does not, with that column and with `why` it went. What is

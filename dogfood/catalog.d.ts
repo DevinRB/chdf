@@ -239,7 +239,7 @@ export type ChdfSemantics = {
     };
     pulls: {
       readonly measures: "merged" | "median_hours" | "slowest_hours";
-      readonly relations: { readonly issue: "chdf.issues" };
+      readonly relations: { readonly issue: "chdf.issues"; readonly latest_run: "chdf.runs" };
     };
     runs: {
       readonly measures: "runs" | "failed" | "fail_rate" | "mean_s" | "p95_s" | "slowest_s" | "range_ratio";

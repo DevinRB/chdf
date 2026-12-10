@@ -16,7 +16,7 @@
 import type { RoleOverlay, LoadOptions, Roles } from "../spec/contracts.ts";
 import { allowedCalls, dictName, fnName, ident, illFormed } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
-import { BINARY, BUILTINS, KERNELS, ROUNDINGS, TIME_DIFF_UNITS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, misplaced, nodeType, type Node } from "./expr.ts";
+import { BINARY, BUILTINS, KERNELS, ROUNDINGS, SCALAR_LIT, TIME_DIFF_UNITS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, isParamConst, misplaced, nodeType, type Node } from "./expr.ts";
 import { IR_VERSION, canonicalText, type Plan } from "./plan.ts";
 import { userName } from "./sql.ts";
 import { enumOf, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
@@ -226,11 +226,16 @@ const ROLES = shape({}, ROLE, (made: Roles) => (some(Object.keys(made), "roles")
 export const ANY_ROLES = shape({}, ROLE, apart);
 
 /** The closed set: plan nodes, expressions, measures, laws and scopes, each with the fields it must and may have. */
-const CALL = shape({ fn: fnName, params: { l: 1 }, args: { l: 1 } }, undefined, (made: { params: unknown[] }) => void (made.params.length && refuse("parametric function calls (non-empty params) are not supported")));
+const CALL = shape({ fn: fnName, params: { l: 1 }, args: { l: 1 } }, undefined, (made: { params: unknown[] }) => void (made.params.length && refuse("scalar function calls cannot have aggregate parameters")));
+const AGG_CALL = shape({ fn: fnName, params: { l: 1 }, args: { l: 1 } }, undefined, (made: { params: Written[] }) => {
+  for (const p of made.params) {
+    if (!isParamConst(p)) refuse("aggCall params must be constant literal or parameter expressions");
+  }
+});
 
 export const TABLES: readonly Record<string, Shape>[] = [
   nodes({
-    scan: shape({ database: name, table: name, final: among(false) }),
+    scan: shape({ database: name, table: name, final: flag }),
     view: shape({ database: name, name: name, args: { l: { p: [(value) => checkParamName(string(value)), 1] } } }),
     inline: shape({ param: (value) => checkParamName(string(value)), columns: { l: { p: [name, (value) => (typeOf(string(value) as string), value)] }, c: true } }, undefined, (made: { columns: unknown[] }) => void some(made.columns, "inline table columns")),
     rawQuery: shape({ parts: { l: { q: TEXT, t: 1 } } }, undefined, (made: { parts: unknown[] }) => void some(made.parts, "rawQuery parts")),
@@ -272,8 +277,16 @@ export const TABLES: readonly Record<string, Shape>[] = [
     param: shape({ name: (value) => checkParamName(string(value)) }, { type: string, many: among(true), optional: among(true) }, (made: { type?: string }) => {
       if (made.type !== undefined) nodeType.set(made as never, typeOf(made.type));
     }),
-    lit: shape({ type: string, value: { arr: { l: orNull(string) }, obj: string } }, undefined, (made: { type: string; value: string | readonly (string | null)[] }) => {
-      // A literal is of a type with no wrapper: what is NULL is a type, and `LowCardinality` / `SimpleAggregateFunction` are storage wrappers (S23).
+    lit: shape({ type: string, value: orNull({ arr: { l: orNull(string) }, obj: string }) }, undefined, (made: { type: string; value: string | null | readonly (string | null)[] }) => {
+      if (made.value === null) {
+        // Typed NULL literal: must carry a Nullable(<scalar>) wrapper (S8, decision 0136).
+        if (!/^Nullable\(/.test(made.type)) refuse(`null literal must have Nullable(T) type, got ${made.type}`);
+        const rt = typeOf(made.type);
+        if (!SCALAR_LIT.test(rt.kind) || !rt.text) refuse(`null literal cannot have non-scalar type ${made.type}`);
+        nodeType.set(made as never, nullable(rt, true));
+        return;
+      }
+      // A non-null literal is of a type with no wrapper: `LowCardinality` / `SimpleAggregateFunction` are storage wrappers (S23).
       if (/^(Nullable|LowCardinality|SimpleAggregateFunction)\(/.test(made.type)) refuse(`literal cannot have wrapper type ${made.type}`);
       const rt = nullable(typeOf(made.type), false);
       if (rt.kind === "array") {
@@ -366,9 +379,8 @@ export const TABLES: readonly Record<string, Shape>[] = [
       },
     ),
     // A server function (§5.5): its name by the grammar here, by the allow-list in safe mode, by the server's list at plan compile.
-    // No builder writes parameters to one.
     call: CALL,
-    aggCall: CALL,
+    aggCall: AGG_CALL,
     // The `sql` template: the program's text, and expressions. Safe mode refuses it whole (L11).
     raw: shape({ parts: { l: { q: TEXT, t: 1 } } }, undefined, (made: { parts: unknown[] }) => void some(made.parts, "raw SQL fragment")),
     // Where each stands, and what each is named, is read once the plan is made: `misplaced` (expr.ts).

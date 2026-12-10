@@ -1,0 +1,16 @@
+-- ci-rollup-measures: What is each workflow's rolled-up total CI duration (via role-driven rollup() and .tap() inspection)?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .groupBy(workflow: workflow).agg(duration_s: duration_s.sum())
+--     .sortBy(workflow.asc())
+-- plan 593b1cce0aa3685fbea6d49705228382
+SELECT _chdf_0.`workflow` AS `workflow`, ifNull(sum(_chdf_0.`duration_s`), 0) AS `duration_s` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- on the fixture:
+--   workflow	duration_s
+--   ci	331
+--   dependabot-updates	108
+--   dogfood	64

@@ -203,6 +203,10 @@
       "summary": "Pass the frame through a reusable transform function (`frame => nextFrame`), such as `ts.*` helpers.",
       "example": ".pipe(ts.rollingStats({ on: \"date\", by: \"symbol\", value: \"close\", window: \"30d\" }))"
     },
+    "final": {
+      "summary": "Apply ClickHouse `FINAL` to a direct table scan (ReplacingMergeTree deduplication).",
+      "example": "db.analytics.orders.final().filter({ active: true })"
+    },
     "tap": {
       "summary": "Run `fn(frame)` synchronously for inspection and return the same frame unchanged.",
       "example": ".tap((f) => console.log(f.info()))"

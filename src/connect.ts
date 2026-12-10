@@ -1720,7 +1720,9 @@ export function connectImpl(options: unknown): Promise<Connection> {
       opts.snapshot ??
       probed.catalog ??
       (await introspectSnapshot(transport, probed.capabilities, opts.databases));
+    const nowOpt = (opts as { readonly now?: () => string }).now;
     let conn = buildConnection(snapshot, probed.capabilities, transport, {
+      ...(typeof nowOpt === "function" ? { now: nowOpt } : {}),
       ...(opts.roles ? { roles: opts.roles } : {}),
       ...(opts.concurrency !== undefined ? { concurrency: opts.concurrency } : {}),
       ...(opts.databases ? { databases: opts.databases } : {}),

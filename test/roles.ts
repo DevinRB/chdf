@@ -74,7 +74,7 @@ export type Step =
   | { readonly verb: "drop"; readonly names: readonly string[] }
   | { readonly verb: "rename"; readonly pairs: readonly (readonly [string, string])[] }
   | { readonly verb: "sortBy"; readonly by: string }
-  | { readonly verb: "limit" | "distinct" | "nanToNull" | "tap" | "untyped" | "typed" | "cached" | "bind" }
+  | { readonly verb: "final" | "limit" | "distinct" | "nanToNull" | "tap" | "untyped" | "typed" | "cached" | "bind" }
   | { readonly verb: "limitBy"; readonly by: readonly string[] }
   | { readonly verb: "last"; readonly on?: string }
   | { readonly verb: "distinctValues"; readonly column: string; readonly dropNull: boolean }
@@ -151,6 +151,7 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
     case "drop": return f.drop(...step.names);
     case "rename": return f.rename(Object.fromEntries(step.pairs));
     case "sortBy": return f.sortBy(step.by);
+    case "final": return f.final();
     case "limit": return f.limit(3);
     case "limitBy": return f.limitBy(2, { by: step.by });
     case "distinct": return f.distinct();
@@ -564,6 +565,14 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
     }
     case "sortBy":
       return same(m);
+    // `final` modifies the scan node in place (verb 0): drops appendOnly/lateness and marks knownAt collapsed.
+    case "final": {
+      const kept = m.claims.filter((claim) => !ARRIVING.includes(claim.role));
+      const lost = m.claims.filter((claim) => ARRIVING.includes(claim.role));
+      const dropped = lost.map((claim) => [claim.role, claim.column ?? (claim.names.length === 1 ? claim.names[0] : undefined), 0] as const);
+      const knownClaim = kept.find((claim) => claim.role === "knownAt");
+      return { model: { claims: kept, bounded: m.bounded && knownClaim !== undefined && !hasOffset(knownClaim), folded: true, verb: m.verb, dropped: [...m.dropped, ...dropped] } };
+    }
     // `tap`, `untyped`, `typed`, `cached` and `bind` add no node, so the frame is where it was on its chain.
     case "tap": case "untyped": case "typed": case "cached": case "bind":
       return { model: m };
@@ -722,7 +731,7 @@ export function drawRoles(next: () => number, columns: Columns, plenty = 1): Tab
 
 /** The rows of spec/data/verbs.json a step of this file exercises, by the verb a step is. */
 export const ROW_OF: Readonly<Record<Step["verb"], string>> = {
-  filter: "filter", select: "select", selectAs: "select", assign: "assign", drop: "drop", rename: "rename", sortBy: "sortBy", limit: "limit", limitBy: "limitBy", distinct: "distinct",
+  filter: "filter", select: "select", selectAs: "select", assign: "assign", drop: "drop", rename: "rename", sortBy: "sortBy", final: "final", limit: "limit", limitBy: "limitBy", distinct: "distinct",
   nanToNull: "nanToNull", tap: "tap", untyped: "untyped", typed: "typed", cached: "cached", bind: "bind", last: "last", distinctValues: "distinctValues", valueCounts: "valueCounts",
   groupBy: "groupBy().agg()", agg: "agg", resample: "resample().agg()", join: "join", asofJoin: "asofJoin", union: "union", latestBy: "latestBy", pipe: "pipe(fn)", withRoles: "withRoles", expect: "expect",
 };
@@ -877,7 +886,7 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       };
     }
     case "limitBy": return { verb, by: some(names, 2) };
-    case "join": return { verb, how: pick(["inner", "left", "full", "semi", "anti"] as const), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q", ...(next() < 0.62 ? { knownAt: true as const } : {}) };
+    case "join": return { verb, how: pick(["inner", "left", "full", "semi", "anti"] as const), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q", ...(next() < 0.72 ? { knownAt: true as const } : {}) };
     case "asofJoin": return { verb, how: pick(["left", "inner"] as const), on: ["sym"], suffix: "_q" };
     // The other inputs: the table as it is, the table with its revisions folded, and the table with roles of its own.
     case "union": return { verb, others: Array.from({ length: 1 + Math.floor(next() * 2) }, () => (next() < 0.25 ? {} : !plain && known !== undefined && next() < 0.3 ? { knownAt: { column: known, collapsed: true as const } } : drawDeclared(next, kinds, model, 0.5, plain))) };
@@ -1000,7 +1009,10 @@ export function drawCase(next: () => number, plain = false): Case {
   for (let wanted = 1 + Math.floor(next() * 4), tries = 0; steps.length < wanted && tries < 50; tries++) {
     const kinds = new Map(frame.cols.map((col) => [col.name, col.rt.kind]));
     const hint = next();
-    const step = drawStep(next, kinds, model, fresh, false, pending > 0 && !plain ? (hint < 0.5 ? "latestBy" : hint < 0.75 ? "filter" : undefined) : undefined, plain);
+    const step: Step =
+      steps.length === 0 && frame.node.kind === "scan" && !frame.node.final && hint < 0.04
+        ? { verb: "final" }
+        : drawStep(next, kinds, model, fresh, false, pending > 0 && !plain ? (hint < 0.5 ? "latestBy" : hint < 0.75 ? "filter" : undefined) : undefined, plain);
     const want = expected(model, step, kinds, right, scanned(trades));
     let after: Fr;
     try {

@@ -1,0 +1,16 @@
+-- ci-final-parametric: Across the FINAL daily rollup table, which top 2 workflows appear and what are their 50th/90th duration percentiles?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, run_daily, final: true)
+--     .agg(top_workflows: aggFn.topK(workflow, params: [2:Int64]).as(Array(String)), duration_pcts: aggFn.quantiles(slowest_s, params: [0.5:Float64, 0.9:Float64]).as(Array(Float64)))
+--     .assign(note: case([null:Nullable(String).isNull(), 'final-rollup':String], else: null:Nullable(String)))
+-- plan a2fa49b7a028a8e390063c438acdeb09
+SELECT _chdf_1.`_chdf_a0` AS `top_workflows`, _chdf_1.`_chdf_a1` AS `duration_pcts`, ifNull(CAST(NULL AS Nullable(String)), {_chdf_p3:String}) AS `note` FROM (SELECT topK({_chdf_p0:Int64})(_chdf_0.`workflow`) AS `_chdf_a0`, quantiles({_chdf_p1:Float64}, {_chdf_p2:Float64})(_chdf_0.`slowest_s`) AS `_chdf_a1` FROM `chdf`.`run_daily` AS _chdf_0 FINAL) AS _chdf_1
+-- _chdf_p0 Int64 = "2"
+-- _chdf_p1 Float64 = "0.5"
+-- _chdf_p2 Float64 = "0.9"
+-- _chdf_p3 String = "final-rollup"
+-- on the fixture:
+--   top_workflows	duration_pcts	note
+--   ci,dogfood	52,65.2	final-rollup

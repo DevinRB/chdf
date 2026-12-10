@@ -249,6 +249,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "LocalFrame.info": "pure synchronous FrameInfo schema inspection on LocalFrame (§5.7, #393, decision 0129): test/local.test.ts holds it",
   "LocalFrame.describe": "pure synchronous Profile column summary on LocalFrame (§5.7, #393, decision 0129): test/local.test.ts holds it",
   "LocalFrame.collect": "in-memory local collect returning a Table (§5.7, M5 #49): test/local.test.ts holds it",
+  "Frame.final": "MergeTree storage-engine FINAL modifier (§5.2, §8.1, decision 0136): test/engine.test.ts pins ReplacingMergeTree deduplication",
 };
 
 /**
@@ -908,7 +909,7 @@ test("reference interpreter matches pinned engine output for all dogfood queries
     assert.deepEqual([...answer.unspecified, ...answer.indeterminate], open[question.id] ?? [], question.id);
     answered++;
   }
-  assert.deepEqual([...server], ["opened-weeks", "pull-issue-labels"]);
+  assert.deepEqual([...server], ["opened-weeks", "pull-issue-labels", "ci-final-parametric"]);
   assert.equal(answered + server.size, questions.filter((q) => pinnedRows(q.id)).length);
   assert.ok(answered >= 13, `${answered} questions answer`);
 });

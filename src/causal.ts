@@ -17,7 +17,7 @@ import type { CausalCertificate, CausalFinding, Duration, FixedDuration, NodePat
 import type { Node } from "./expr.ts";
 import type { PlanNode } from "./plan.ts";
 import { NO_PROOF, meets, prove, type Proof } from "./evidence.ts";
-import { NONE, bounds, step, type Facts } from "./roles.ts";
+import { NONE, bounds, finalized, step, type Facts } from "./roles.ts";
 import { sourceKey, type Col } from "./sql.ts";
 
 const RANKED = /^(rowNumber|rank|denseRank)$/;
@@ -504,13 +504,20 @@ export function checkCausalPlan(
     switch (node.kind) {
       case "scan": {
         const info = scanInfo(node.database, node.table);
-        const ka = annotated(info.facts, "knownAt");
+        const facts = node.final ? finalized(info.facts) : info.facts;
+        const ka = annotated(facts, "knownAt");
         if (ka?.collapsed) {
-          violate(path, 0, `Table ${node.database}.${node.table} declares knownAt ${quote(ka.column)} as collapsed; revisions were already folded without an asOf bound.`);
+          violate(
+            path,
+            0,
+            node.final && !annotated(info.facts, "knownAt")?.collapsed
+              ? `Table ${node.database}.${node.table} scanned with FINAL collapses revisions on knownAt ${quote(ka.column)} without an asOf bound.`
+              : `Table ${node.database}.${node.table} declares knownAt ${quote(ka.column)} as collapsed; revisions were already folded without an asOf bound.`,
+          );
         }
-        const lag = annotated(info.facts, "assumedLag");
+        const lag = annotated(facts, "assumedLag");
         if (lag) recordLag(lag);
-        return { facts: info.facts, proof: NO_PROOF, cols: info.cols, boundedCols: new Set(), wholeSample: false, colTaint: EMPTY_TAINT, sortTaint: NO_SORT_TAINT };
+        return { facts, proof: NO_PROOF, cols: info.cols, boundedCols: new Set(), wholeSample: false, colTaint: EMPTY_TAINT, sortTaint: NO_SORT_TAINT };
       }
       case "inline": {
         const cols: Col[] = node.columns.map(([name]) => ({ name, rt: { kind: "any", text: "", nullable: false } }));

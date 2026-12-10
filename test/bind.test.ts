@@ -642,7 +642,8 @@ test("L11 [fixture]: catalog.frame reproduces builder schema, IR, SQL, and advic
   // Unvalidated plan objects are always checked in safe mode.
   assert.deepEqual(model.frame(JSON.parse(canonicalize(chains["grouped"]!.toIR() as never))).sql(), chains["grouped"]!.sql());
   assert.deepEqual(model.frame(chains["grouped"]!.toIR()).sql(), chains["grouped"]!.sql());
-  assert.equal(refusal(() => model.frame({ irVersion: "0.5.0", root: { ...scan(), final: true } }))?.code, "E-IR");
+  assert.match(model.frame({ irVersion: "0.5.0", root: { ...scan(), final: true } }).sql().sql, /\bFINAL\b/);
+  assert.equal(refusal(() => model.frame({ irVersion: "0.5.0", root: { ...scan(), final: 1 } }))?.code, "E-IR");
   assert.equal(refusal(() => model.frame(undefined))?.code, "E-IR");
   // Unknown tables, unknown columns, and unlowered casts fail with their respective codes.
   assert.equal(refusal(() => model.frame(JSON.parse(plan(scan("nope")))))?.code, "E-NAME");

@@ -47,15 +47,12 @@ const dropped = (roles: FrameRoles): string[] => roles.dropped.map((drop) => `${
 /** Every time verb row of verbs.json is now exercised by the L12/time property (decision 0085). */
 const TIME: readonly string[] = [];
 /** Verb rows not yet implemented; verified below so newly implemented verbs are added to the generator. */
-const NOT_BUILT: Readonly<Record<string, () => unknown>> = {
-  // A scan with FINAL is not a plan this version loads.
-  FINAL: () => read(bytes(tableRef("m", "t", { x: t.UInt8 })).replace('"final":false', '"final":true')),
-};
+const NOT_BUILT: Readonly<Record<string, () => unknown>> = {};
 
 test("L12, L12/time [property]: generated role propagations match spec/data/verbs.json and report every dropped role once at the dropping verb", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
   // The oracle was written against these words. When a cell of the table changes, update test/roles.ts first, then re-pin this hash.
-  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "573987c1cdb5c94ebed168d071f327ae", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
+  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "adc7ab1341e738e73913ae483a7d9279", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
 
   const reached: Record<string, number> = {};
   // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.
@@ -81,6 +78,7 @@ test("L12, L12/time [property]: generated role propagations match spec/data/verb
     let made: Fr | undefined;
     const wrong = violates(c, (step, before, after, refused, frame) => {
       reached[ROW_OF[step.verb]] = (reached[ROW_OF[step.verb]] ?? 0) + 1;
+      if (step.verb === "final") reached["FINAL"] = (reached["FINAL"] ?? 0) + 1;
       // A server function's output and a fragment's are the rows `fn.*` and `sql` of verbs.json, wherever a projection makes one.
       if (step.verb === "assign" || step.verb === "selectAs") for (const [, v] of step.exprs) for (const row of ["fn" in v ? "fn.*" : "raw" in v ? "sql" : ""].filter(Boolean)) reached[row] = (reached[row] ?? 0) + 1;
       seen.steps++;

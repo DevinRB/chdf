@@ -1,7 +1,7 @@
 # The corpus of the expr grammar (spec §5.4, decision 0059): texts the grammar reads (+) and texts it does not (-).
 # test/expr.test.ts runs spec/expr.ebnf and src/formula.ts on each, and they must agree with the mark and with each other.
 # A line is a mark, a space and the formula to its end. ${} is an interpolation; \t, \n and \\ are a tab, a line feed and a
-# backslash. A text the parser refuses for what it calls (E-NAME) or for null (E-CAPABILITY) is one the grammar does not read.
+# backslash. A text the parser refuses for what it calls (E-NAME) is one the grammar does not read.
 
 # ---- names, literals, interpolations
 + price
@@ -35,6 +35,7 @@
 + 'a "b" c'
 + true
 + false
++ null
 + ${}
 + (${})
 -
@@ -55,7 +56,6 @@
 - and
 - or
 - not
-- null
 - x.y
 - str.lower
 - `x`
@@ -190,6 +190,10 @@
 + round(x, 2)
 + round(mean(x), 2)
 + now()
++ isNull(x)
++ notNull(x)
++ fillNull(x, 0)
++ x + null
 + fn.sigmoid(x)
 + fn.round(x, 2)
 + fn.now()
@@ -224,7 +228,6 @@
 + count + sum
 - abs(x)
 - lower(name)
-- isNull(x)
 - x(1)
 - str.lower
 - str . lower(s)

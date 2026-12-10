@@ -8,9 +8,9 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { ago, count, desc, dictGet, expr, law, lit, now, param, rank, t, when, where, type AnyFrame } from "../src/index.ts";
+import { aggFn, ago, count, desc, dictGet, expr, fromRequest, law, lit, now, param, rank, rollup, t, validateRequest, when, where, type AnyFrame } from "../src/index.ts";
 import { ts } from "../src/packs/ts.ts";
-import { db, sdb } from "./model.ts";
+import { db, sdb, semantic } from "./model.ts";
 
 const { issues, members, needs, pulls, run_daily, runs } = db.chdf;
 
@@ -646,5 +646,57 @@ export const questions: readonly Question[] = [
         }))
         .select("number", "title", "closes", "issue_title")
         .sortBy("number"),
+  },
+  {
+    id: "ci-rollup-measures",
+    asks: "What is each workflow's rolled-up total CI duration (via role-driven rollup() and .tap() inspection)?",
+    // Exercises rollup() on declared additive measure `duration_s` and pure .tap() inspection (#420, decision 0133).
+    frame: () =>
+      completedRuns()
+        .tap((f) => {
+          f.info();
+        })
+        .pipe(rollup({ by: "workflow", orderBy: "workflow" })),
+  },
+  {
+    id: "ci-request",
+    asks: "How many completed CI runs and failures does each workflow have via a validated analytical request?",
+    // Exercises validateRequest() + fromRequest() against the declarative semantic model (#420).
+    frame: () => {
+      const req = validateRequest(semantic, {
+        from: "chdf.runs",
+        measures: ["runs", "failed", "mean_s"],
+        by: ["workflow"],
+        where: [{ col: "status", op: "eq", value: "completed" }],
+        orderBy: [{ by: "workflow", dir: "asc" }],
+      });
+      return fromRequest(semantic, req);
+    },
+  },
+  {
+    id: "pulls-latest-ci",
+    asks: "Across merged pull requests, which CI workflow ran most recently before merge (via declared asof model relation)?",
+    // Exercises declarative `asof` semantic model relation (`pulls.latest_run -> runs`, #420, decision 0131).
+    frame: () =>
+      sdb.chdf.pulls.summarize({
+        where: [{ state: "merged" }, (r) => r.merged_at.notNull()],
+        by: "latest_run.workflow",
+        measures: ["merged"],
+      }),
+  },
+  {
+    id: "ci-final-parametric",
+    asks: "Across the FINAL daily rollup table, which top 2 workflows appear and what are their 50th/90th duration percentiles?",
+    // Exercises Wave B3 closures: scan.final() (FINAL), parametric aggFn.topK.with(2) / aggFn.quantiles.with(0.5, 0.9), and lit(null, t.String) (decision 0136).
+    frame: () =>
+      run_daily
+        .final()
+        .agg((r) => ({
+          top_workflows: aggFn.topK.with(2)(r.workflow).as(t.Array(t.String)),
+          duration_pcts: aggFn.quantiles.with(0.5, 0.9)(r.slowest_s).as(t.Array(t.Float64)),
+        }))
+        .assign(() => ({
+          note: lit(null, t.String).fillNull("final-rollup"),
+        })),
   },
 ];

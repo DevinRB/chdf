@@ -171,8 +171,10 @@ test("§5.4 [fixture]: invalid formulas fail with structured error codes and cha
   // Unknown function calls fail E-NAME with guidance to use methods or fn.<name>.
   assert.equal(inside`abs(price)`, "E-NAME: Formula \"abs(price)\" calls unknown function abs at character 1 (spec §5.4). Call expression methods on the result (expr`x`.abs()), or prefix server functions with fn.abs.");
   assert.match(inside`lower(symbol)`, /^E-NAME: .* calls unknown function lower/);
-  // null literals and higher-order array lambdas are rejected with clear errors.
-  assert.match(inside`fee = null`, /^E-CAPABILITY: null literals in formulas/);
+  // Comparisons with null reject with E-TYPE (S3: test with isNull()), standalone null requires explicit type, and higher-order array lambdas are rejected with clear errors.
+  assert.match(inside`fee = null`, /^E-TYPE: NULL is tested with isNull\(\), never compared\./);
+  assert.match(inside`null != fee`, /^E-TYPE: NULL is tested with isNull\(\), never compared\./);
+  assert.match(inside`null`, /^E-TYPE: NULL in Formula "null" requires an explicit type/);
   assert.equal(inside`arr.map(tags)`, "E-TYPE: arr.map requires a callback function, which cannot be written inside a formula (spec §5.4). Call it on the expression instead: expr`xs`.arr.map((x) => ...).");
   // Type errors match the exact error messages produced by fluent calls.
   assert.equal(inside`qty + 1.5`, refusal(() => trades.select((r: Row) => ({ v: r.qty.add(1.5) })).sql()));
@@ -420,5 +422,58 @@ test("§5.4 [fixture]: formulas support now(), round(), str.concat(), and dt.dif
   assert.throws(() => ev.select({ bad: expr`str.concat(symbol)` }), (e: ChdfError) => e.code === "E-TYPE");
   assert.throws(() => ev.select({ bad: expr`dt.diff(now(), ts)` }), (e: ChdfError) => e.code === "E-TYPE");
   assert.throws(() => ev.select({ bad: expr`dt.diff(d, '2026-01-01', 'h')` }), (e: ChdfError) => e.code === "E-TYPE");
+});
+
+test("§5.4, S1, S8 [fixture]: formulas support typed null literals, isNull(), notNull(), and fillNull() while rejecting bare null and equality against null (decision 0136)", () => {
+  const ev = tableRef("market", "ev_null", {
+    symbol: t.String,
+    fee: t.Nullable(t.Float64),
+    price: t.Float64,
+    qty: t.Int32,
+    flag: t.Bool,
+    tags: t.Array(t.String),
+  });
+
+  // Equivalence with fluent builders.
+  assert.equal(
+    planHash(ev.filter(where`isNull(fee)`).toIR()),
+    planHash(ev.filter((r) => r.fee.isNull()).toIR()),
+  );
+  assert.equal(
+    planHash(ev.filter(where`notNull(fee)`).toIR()),
+    planHash(ev.filter((r) => r.fee.notNull()).toIR()),
+  );
+  assert.equal(
+    planHash(ev.select({ f: expr`fillNull(fee, 0)` }).toIR()),
+    planHash(ev.select((r) => ({ f: r.fee.fillNull(0) })).toIR()),
+  );
+  assert.equal(
+    planHash(ev.select({ a: expr`price + null`, b: expr`null + price`, c: expr`price ^ null`, d: expr`flag and null`, s: expr`str.concat(symbol, null)` }).toIR()),
+    planHash(
+      ev
+        .select((r) => ({
+          a: r.price.add(lit(null, t.Float64)),
+          b: lit(null, t.Float64).add(r.price),
+          c: r.price.pow(lit(null, t.Float64)),
+          d: r.flag.and(lit(null, t.Bool)),
+          s: r.symbol.str.concat(lit(null, t.String)),
+        }))
+        .toIR(),
+    ),
+  );
+  // fillNull(null, fallback) infers the null type from fallback.
+  assert.equal(
+    planHash(ev.select({ f: expr`fillNull(null, price)` }).toIR()),
+    planHash(ev.select((r) => ({ f: lit(null, t.Float64).fillNull(r.price) })).toIR()),
+  );
+
+  // Refusals: standalone null, comparisons against null (S1), and non-scalar null (S8).
+  assert.throws(() => ev.select({ bad: expr`null` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => ev.filter(where`fee = null`), (e: ChdfError) => e.code === "E-TYPE" && /isNull\(\)/.test(e.message));
+  assert.throws(() => ev.filter(where`fee != null`), (e: ChdfError) => e.code === "E-TYPE" && /isNull\(\)/.test(e.message));
+  assert.throws(() => ev.filter(where`price > null`), (e: ChdfError) => e.code === "E-TYPE" && /isNull\(\)/.test(e.message));
+  assert.throws(() => ev.select({ bad: expr`isNull(fee, 1)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => ev.select({ bad: expr`fillNull(fee)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => ev.select({ bad: expr`fillNull(null, tags)` }), (e: ChdfError) => e.code === "E-TYPE");
 });
 

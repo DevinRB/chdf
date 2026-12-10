@@ -5314,6 +5314,197 @@ test("S20, S8, L3 [fixture]: native ASOF LEFT/INNER JOIN fast path and no-tolera
   assert.deepEqual(db.run(qFwdBound), db.run(qFwdBound, undefined, { rewrites: false }));
 });
 
+test("§5.4, S1, S8, L8, L9 [fixture]: lit(null, type) and formula null/isNull/notNull/fillNull execute cleanly across scalar types under default and JIT settings (decision 0136)", () => {
+  const q = trades
+    .filter((r) => r.symbol.eq("SPY"))
+    .sortBy("ts", "qty")
+    .limit(2)
+    .select((r) => ({
+      qty: r.qty,
+      nInt: lit(null, t.Int64),
+      nNullableInt: lit(null, t.Nullable(t.Int64)),
+      nFloat: lit(null, t.Float64),
+      nDec: lit(null, t.Decimal(18, 4)),
+      nStr: lit(null, t.String),
+      nTs: lit(null, t.DateTime64(3, "UTC")),
+      nEnum: lit(null, t.Enum("BUY", "SELL")),
+      nBool: lit(null, t.Bool),
+      nUuid: lit(null, t.UUID),
+      filled: lit(null, t.Int64).fillNull(42n),
+      isN: lit(null, t.String).isNull(),
+      arith: expr`price + null`,
+      cond: when([[r.qty.gt(15), r.price]], lit(null, t.Float64)),
+    }));
+  const compiled = q.sql();
+  assert.equal(compiled.params.length, 3, "only SPY, 42n, and 15 occupy parameter slots; typed NULLs emit zero params");
+  assert.ok(!compiled.params.some((p) => p.value === "null"), "typed NULL must not occupy a parameter slot");
+
+  const expectedTypes = {
+    qty: "UInt32",
+    nInt: "Nullable(Int64)",
+    nNullableInt: "Nullable(Int64)",
+    nFloat: "Nullable(Float64)",
+    nDec: "Nullable(Decimal(18, 4))",
+    nStr: "Nullable(String)",
+    nTs: "Nullable(DateTime64(3, 'UTC'))",
+    nEnum: "Nullable(Enum8('BUY' = 1, 'SELL' = 2))",
+    nBool: "Nullable(Bool)",
+    nUuid: "Nullable(UUID)",
+    filled: "Int64",
+    isN: "Bool",
+    arith: "Nullable(Float64)",
+    cond: "Nullable(Float64)",
+  };
+  const typedSessions: readonly Record<string, string>[] = [{}, { min_count_to_compile_expression: "0" }];
+  for (const session of typedSessions) {
+    const typed = db.typed(compiled.sql, wireParams(compiled), session);
+    assert.deepEqual(typed.types, expectedTypes, JSON.stringify(session));
+    assert.equal(typed.rows.length, 2);
+    for (const row of typed.rows) {
+      assert.equal(row["nInt"], null);
+      assert.equal(row["nNullableInt"], null);
+      assert.equal(row["nFloat"], null);
+      assert.equal(row["nDec"], null);
+      assert.equal(row["nStr"], null);
+      assert.equal(row["nTs"], null);
+      assert.equal(row["nEnum"], null);
+      assert.equal(row["nBool"], null);
+      assert.equal(row["nUuid"], null);
+      assert.equal(row["filled"], "42");
+      assert.equal(row["isN"], "true");
+      assert.equal(row["arith"], null);
+    }
+  }
+});
+
+test("§5.5, L8, L9 [fixture]: parametric aggFn.*.with() (topK, topKWeighted, quantiles, groupArraySorted, windowFunnel, sequenceMatch, bound param, hostile string) executes in ClickHouse under default and JIT settings (decision 0136)", () => {
+  db.exec(`CREATE TABLE market.b3_funnel (
+    uid UInt32, ts UInt32, step String, weight UInt32, px Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.b3_funnel VALUES
+    (1, 100, 'view', 1, 10.0),
+    (1, 120, 'cart', 5, 20.0),
+    (1, 150, 'buy',  9, 30.0),
+    (2, 200, 'view', 2, 40.0),
+    (2, 260, 'buy',  3, 50.0)`);
+  const cat = catalog({
+    ...snapshotOf([
+      table("market", "b3_funnel", [
+        ["uid", "UInt32"],
+        ["ts", "UInt32"],
+        ["step", "String"],
+        ["weight", "UInt32"],
+        ["px", "Float64"],
+      ]),
+    ]),
+    functions: {
+      scalar: [],
+      aggregate: ["groupArraySorted", "quantiles", "sequenceMatch", "topK", "topKWeighted", "windowFunnel"] as never,
+      combinators: ["If", "OrNull"],
+    },
+  });
+  const F = cat.db.market!.b3_funnel!;
+
+  const q = F.groupBy("uid")
+    .agg((r) => ({
+      topSteps: aggFn.topK.with(2)(r.step!),
+      topW: aggFn.topKWeighted.with(1)(r.step!, r.weight!),
+      sorted: aggFn.groupArraySorted.with(2)(r.step!),
+      qs: aggFn.quantiles.with(0.5, 1.0)(r.px!),
+      funnel: aggFn.windowFunnel.with(100)(r.ts!, r.step!.eq("view"), r.step!.eq("cart"), r.step!.eq("buy")),
+      seqOk: aggFn.sequenceMatch.with("(?1)(?2)")(r.ts!, r.step!.eq("view"), r.step!.eq("cart")),
+    }))
+    .sortBy("uid");
+
+  const runSessions: readonly Record<string, string | number>[] = [{}, { min_count_to_compile_expression: 0 }];
+  for (const session of runSessions) {
+    const rows = db.run(q, session);
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0]!["uid"], "1");
+    assert.equal(rows[0]!["topW"], "['buy']");
+    assert.equal(rows[0]!["sorted"], "['buy','cart']");
+    assert.equal(rows[0]!["funnel"], "3");
+    assert.equal(rows[0]!["seqOk"], "1");
+    assert.equal(rows[1]!["uid"], "2");
+    assert.equal(rows[1]!["funnel"], "1");
+    assert.equal(rows[1]!["seqOk"], "0");
+  }
+
+  // Bound parameter inside .with(param(...)) — total weights: buy=12, cart=5, view=3 (unambiguous).
+  const qParam = F.agg((r) => ({ top: aggFn.topKWeighted.with(param("k", t.UInt64))(r.step!, r.weight!) })).bind({ k: 1n });
+  assert.equal(db.run(qParam)[0]!["top"], "['buy']");
+
+  // L8: hostile string parameter in sequenceMatch is safely parameterized (never interpolated into SQL)
+  const hostile = "')(1); DROP TABLE market.b3_funnel; --";
+  const qHostile = F.agg((r) => ({ m: aggFn.sequenceMatch.with(hostile)(r.ts!, r.step!.eq("view")) }));
+  const compiledHostile = qHostile.sql();
+  assert.ok(!compiledHostile.sql.includes("DROP TABLE"), "hostile string must never appear raw in SQL");
+  assert.ok(compiledHostile.params.some((p) => p.value === hostile));
+});
+
+test("§5.2, §8.1, L9 [fixture]: scan.final() deduplicates ReplacingMergeTree rows standalone and inside joins (decision 0136)", () => {
+  db.exec(`CREATE TABLE market.b3_rmt (
+    k String, ver UInt64, v Int64
+  ) ENGINE = ReplacingMergeTree(ver) ORDER BY k`);
+  // Two separate inserts create two unmerged parts with duplicate key 'a'.
+  db.exec(`INSERT INTO market.b3_rmt VALUES ('a', 1, 10), ('b', 1, 20)`);
+  db.exec(`INSERT INTO market.b3_rmt VALUES ('a', 2, 99)`);
+
+  db.exec(`CREATE TABLE market.b3_dim (k String, label String) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.b3_dim VALUES ('a', 'alpha'), ('b', 'beta')`);
+
+  const Rmt = tableRef("market", "b3_rmt", { k: t.String, ver: t.UInt64, v: t.Int64 });
+  const Dim = tableRef("market", "b3_dim", { k: t.String, label: t.String });
+
+  const rawRows = db.run(Rmt.sortBy("k", "ver"));
+  assert.equal(rawRows.length, 3, "without FINAL, both unmerged parts are visible");
+
+  const finalQ = Rmt.final().sortBy("k");
+  assert.match(finalQ.sql().sql, /FROM `market`\.`b3_rmt` AS _chdf_0 FINAL\b/);
+  assert.deepEqual(db.run(finalQ), [
+    { k: "a", ver: "2", v: "99" },
+    { k: "b", ver: "1", v: "20" },
+  ]);
+
+  const joinedQ = Rmt.final().join(Dim, { on: "k", how: "inner" }).select("k", "v", "label").sortBy("k");
+  assert.deepEqual(db.run(joinedQ), [
+    { k: "a", v: "99", label: "alpha" },
+    { k: "b", v: "20", label: "beta" },
+  ]);
+});
+
+test("S20, S10, L3 [fixture]: asofJoin() takes native ASOF JOIN fast path automatically when right uniqueness on (on, time) is statically proved without tieBreak: 'unique' (decision 0136)", () => {
+  db.exec(`CREATE TABLE market.b3_asof_l (id UInt8, sym String, ts DateTime64(3, 'UTC')) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.b3_asof_l VALUES
+    (1, 'SPY', '2026-01-01 00:00:01.000'),
+    (2, 'SPY', '2026-01-01 00:00:05.000'),
+    (3, 'QQQ', '2026-01-01 00:00:02.000')`);
+
+  db.exec(`CREATE TABLE market.b3_asof_r (sym String, ts DateTime64(3, 'UTC'), px Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.b3_asof_r VALUES
+    ('SPY', '2026-01-01 00:00:01.000', 100.0),
+    ('SPY', '2026-01-01 00:00:01.000', 102.0),
+    ('SPY', '2026-01-01 00:00:03.000', 105.0),
+    ('QQQ', '2026-01-01 00:00:02.000', 200.0)`);
+
+  const L = tableRef("market", "b3_asof_l", { id: t.UInt8, sym: t.String, ts: t.DateTime64(3, "UTC") });
+  const R = tableRef("market", "b3_asof_r", { sym: t.String, ts: t.DateTime64(3, "UTC"), px: t.Float64 });
+
+  // Right side aggregated by (sym, ts) proves uniqueness on (sym, ts) statically.
+  const rightAgg = R.groupBy(["sym", "ts"]).agg((r) => ({ avgPx: r.px.mean() }));
+  const qProved = L
+    .asofJoin(rightAgg, { on: "sym", time: ["ts", "ts"], tolerance: "2s", tieBreak: "avgPx" })
+    .select("id", "avgPx")
+    .sortBy("id");
+  assert.match(qProved.sql().sql, /\bASOF LEFT JOIN\b/);
+  assert.doesNotMatch(qProved.sql().sql, /\bUNION ALL\b/);
+  assert.deepEqual(db.run(qProved), [
+    { id: "1", avgPx: "101" },
+    { id: "2", avgPx: "105" },
+    { id: "3", avgPx: "200" },
+  ]);
+});
+
 
 
 
