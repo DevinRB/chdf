@@ -124,7 +124,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
 };
 
 /** What the caller supplies, so there is nothing of ours to probe. */
-const supplied = new Set(["AnyFrame", "AnyTable", "Transport", "FixtureLab", "FilterJoinOptions", "LeftJoinOptions", "JoinOptions", "AsofOptions", "ExecOptions"]);
+const supplied = new Set(["AnyFrame", "AnyTable", "Transport", "FixtureLab", "FilterJoinOptions", "LeftJoinOptions", "JoinOptions", "AsofOptions", "ExecOptions", "SealedHandlerOptions"]);
 /**
  * Values that belong to another entry point of the package (spec §3.2, decision 0097).
  * One that is built is probed in its own module and listed under its entry point,
@@ -141,6 +141,7 @@ const elsewhere: Record<string, { readonly entry: string; readonly group: string
   bindSealedParams: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
   createEndpointTransport: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
   createSealedClient: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
+  createSealedHandler: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
   seal: { entry: "chdf/seal", group: "Catalog and connection", exports: sealEntry },
   pruneHashes: { entry: "chdf/seal", group: "Catalog and connection", exports: sealEntry },
 };

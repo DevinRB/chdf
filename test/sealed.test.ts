@@ -3,16 +3,20 @@
 // including live ClickHouse execution for `views`, `direct`, and XML-driven `handlers`.
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { build } from "esbuild";
+import { encodeArrowStream } from "../src/arrow.ts";
 import { catalog, ChdfError, law, param, sql, t, tableRef } from "../src/index.ts";
 import { runCli } from "../src/cli.ts";
+import { fromRows } from "../src/io.ts";
 import { pruneHashes, seal } from "../src/seal.ts";
-import { bindSealedParams, createEndpointTransport, createSealedClient, verifyManifest } from "../src/sealed.ts";
+import { bindSealedParams, createEndpointTransport, createSealedClient, createSealedHandler, verifyManifest } from "../src/sealed.ts";
+import { sha256Hex } from "../src/sha256.ts";
 import { questions } from "../dogfood/queries.ts";
 import { db as dogfoodModel } from "../dogfood/model.ts";
 import { engine } from "./fixture.ts";
@@ -899,4 +903,590 @@ test("§8.2, §8.3, §12.2, L11 [fixture]: Decision 0131 (#396) SealManifest gov
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---- Wave B2 (#419, decision 0135) tests -----------------------------------
+
+function makeRowBinaryTwoCols(rows: readonly { readonly id: number; readonly label: string }[]): Uint8Array<ArrayBuffer> {
+  const enc = new TextEncoder();
+  const strPart = (s: string): number[] => {
+    const b = enc.encode(s);
+    const len: number[] = [];
+    let n = b.length;
+    do { len.push((n & 0x7f) | (n >= 0x80 ? 0x80 : 0)); n >>>= 7; } while (n > 0);
+    return [...len, ...b];
+  };
+  const bytes: number[] = [2, ...strPart("id"), ...strPart("label"), ...strPart("UInt32"), ...strPart("String")];
+  for (const r of rows) {
+    bytes.push(r.id & 0xff, (r.id >>> 8) & 0xff, (r.id >>> 16) & 0xff, (r.id >>> 24) & 0xff, ...strPart(r.label));
+  }
+  return new Uint8Array(bytes);
+}
+
+test("L9 [fixture]: views and direct targets omit wait_end_of_query=1 by default (ClickHouse Cloud readonly=1) and send it only when waitEndOfQuery: true (§12.2, decision 0135)", async () => {
+  const tbl = tableRef("shop", "items", { id: t.UInt32, label: t.String });
+  const q = tbl.filter((r) => r.id.ge(param("min_id"))).select("id", "label");
+  const rb = makeRowBinaryTwoCols([{ id: 7, label: "ok" }]);
+
+  for (const target of ["views", "direct"] as const) {
+    const sealed = seal({ q }, { target });
+    const seenUrls: string[] = [];
+    // Strict ClickHouse Cloud readonly=1 mock: rejects any wait_end_of_query parameter with Code 164 (READONLY).
+    const readonlyFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.includes("wait_end_of_query") || (init?.body instanceof FormData && init.body.has("wait_end_of_query"))) {
+        return new Response("Code: 164. DB::Exception: Cannot modify 'wait_end_of_query' setting in readonly mode. (READONLY)", {
+          status: 403,
+          headers: { "x-clickhouse-exception-code": "164" },
+        });
+      }
+      return new Response(rb, { status: 200, headers: { "x-clickhouse-format": "RowBinaryWithNamesAndTypes" } });
+    }) as typeof globalThis.fetch;
+
+    // Default (waitEndOfQuery omitted -> false) succeeds cleanly under strict readonly=1!
+    const roClient = createSealedClient(sealed.manifest, { url: "https://cloud.clickhouse.invalid", fetch: readonlyFetch, arrow: false });
+    const res = await roClient.run("q", { min_id: 1 });
+    assert.equal(res.numRows, 1);
+    assert.equal(res.col("id").get(0), 7);
+    assert.equal(seenUrls.length, 1);
+    assert.doesNotMatch(seenUrls[0]!, /wait_end_of_query/, `${target} must NOT send wait_end_of_query by default`);
+
+    // Explicit opt-in waitEndOfQuery: true DOES send wait_end_of_query=1 (and strict readonly=1 rejects with Code 164).
+    const optInClient = createSealedClient(sealed.manifest, {
+      url: "https://cloud.clickhouse.invalid",
+      fetch: readonlyFetch,
+      waitEndOfQuery: true,
+      arrow: false,
+      retry: false,
+    });
+    const err = await refusalAsync(() => optInClient.run("q", { min_id: 1 }));
+    assert.equal(err.code, "E-SERVER");
+    assert.equal(err.server?.code, 164);
+    assert.equal(err.httpStatus, 403);
+    assert.equal(err.retryable, false);
+    assert.match(seenUrls[1]!, /wait_end_of_query=1/, `${target} must send wait_end_of_query=1 when waitEndOfQuery: true`);
+  }
+});
+
+test("L8 [fixture]: endpoints and handlers switch automatically to multipart/form-data when parameters exceed 4 KB (§9.2, §12.2, decision 0135)", async () => {
+  const tbl = tableRef("shop", "items", { id: t.UInt32, sym: t.String, label: t.String });
+  const q = tbl.filter((r) => r.sym.isIn(param.optional("syms"))).select("id", "label");
+  const bigSyms = Array.from({ length: 600 }, (_, i) => `SYM_${String(i).padStart(4, "0")}`);
+  const rb = makeRowBinaryTwoCols([{ id: 1, label: "hit" }]);
+
+  for (const target of ["handlers", "endpoints"] as const) {
+    const sealed = seal({ q }, { target });
+    const captured: { url: string; method: string; body: unknown }[] = [];
+    const client = createSealedClient(sealed.manifest, {
+      url: "https://sealed.example.invalid",
+      arrow: false,
+      fetch: (async (input, init) => {
+        captured.push({ url: String(input), method: init?.method ?? "GET", body: init?.body });
+        return new Response(rb, { status: 200 });
+      }) as typeof globalThis.fetch,
+    });
+
+    const out = await client.run("q", { syms: bigSyms });
+    assert.equal(out.numRows, 1);
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0]!.method, "POST");
+    assert.ok(captured[0]!.url.length < 256, `${target} multipart URL must stay short (got ${captured[0]!.url.length})`);
+    assert.match(captured[0]!.url, /\?query_id=/);
+    assert.ok(captured[0]!.body instanceof FormData, `${target} >4KB params must switch to FormData`);
+    const form = captured[0]!.body as FormData;
+    assert.equal(form.get("param__chdf_set_syms"), "1");
+    const sentSyms = String(form.get("param_syms"));
+    assert.ok(sentSyms.includes("'SYM_0000'") && sentSyms.includes("'SYM_0599'"));
+  }
+});
+
+test("L9 [fixture]: createEndpointTransport detects mid-stream __exception__, parses X-ClickHouse-Summary stats & row count, enforces retries/timeouts/idleTimeout, and wraps errors (§9.4, §12.2, decision 0135)", async () => {
+  const tbl = tableRef("shop", "items", { id: t.UInt32, label: t.String });
+  const q = tbl.select("id", "label");
+  const sealed = seal({ q }, { target: "endpoints" });
+  const rb = makeRowBinaryTwoCols([{ id: 1, label: "a" }, { id: 2, label: "b" }]);
+
+  // 1. Mid-stream __exception__ block (both with header tag and tagless structural fallback) -> E-SERVER.
+  const tag = "abc12345XY";
+  const excMsg = "Code: 241. DB::Exception: Memory limit exceeded.\n";
+  const excBlock = new TextEncoder().encode(`\r\n__exception__\r\n${tag}\r\n${excMsg}${excMsg.length} ${tag}\r\n__exception__\r\n`);
+  const midStreamPayload = new Uint8Array(rb.length + excBlock.length);
+  midStreamPayload.set(rb, 0);
+  midStreamPayload.set(excBlock, rb.length);
+
+  for (const withHeaderTag of [true, false]) {
+    const client = createSealedClient(sealed.manifest, {
+      url: "https://sealed.example.invalid",
+      retry: false,
+      arrow: false,
+      fetch: (async () =>
+        new Response(midStreamPayload, {
+          status: 200,
+          headers: withHeaderTag ? { "x-clickhouse-exception-tag": tag } : {},
+        })) as typeof globalThis.fetch,
+    });
+    const err = await refusalAsync(() => client.run("q"));
+    assert.equal(err.code, "E-SERVER");
+    assert.equal(err.server?.code, 241);
+    assert.match(err.message, /Memory limit exceeded/);
+  }
+
+  // 2. X-ClickHouse-Summary populates meta.stats and catches row-count truncation with E-STREAM-TRUNCATED.
+  const statsClient = createSealedClient(sealed.manifest, {
+    url: "https://sealed.example.invalid",
+    arrow: false,
+    fetch: (async () =>
+      new Response(rb, {
+        status: 200,
+        headers: {
+          "x-clickhouse-summary": JSON.stringify({ read_rows: "100", read_bytes: "4096", elapsed_ns: "12500000", result_rows: "2" }),
+        },
+      })) as typeof globalThis.fetch,
+  });
+  const okTbl = await statsClient.run("q");
+  assert.equal(okTbl.numRows, 2);
+  assert.deepEqual(okTbl.meta.stats, { source: "server", elapsedMs: 12.5, rowsRead: 100n, bytesRead: 4096n });
+
+  const mismatchClient = createSealedClient(sealed.manifest, {
+    url: "https://sealed.example.invalid",
+    arrow: false,
+    fetch: (async () =>
+      new Response(rb, {
+        status: 200,
+        headers: { "x-clickhouse-summary": JSON.stringify({ result_rows: "5" }) },
+      })) as typeof globalThis.fetch,
+  });
+  const truncErr = await refusalAsync(() => mismatchClient.run("q"));
+  assert.equal(truncErr.code, "E-STREAM-TRUNCATED");
+  assert.equal(truncErr.retryable, true);
+
+  // 3. Bounded retry recovers from HTTP 429 (with Retry-After: 0) and network reset, suffixing query_id; never retries 400.
+  const retryUrls: string[] = [];
+  let attempt = 0;
+  const retryClient = createSealedClient(sealed.manifest, {
+    url: "https://sealed.example.invalid",
+    arrow: false,
+    retry: { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 5 },
+    fetch: (async (input) => {
+      retryUrls.push(String(input));
+      attempt++;
+      if (attempt === 1) throw new TypeError("fetch failed");
+      if (attempt === 2) return new Response("rate limited", { status: 429, headers: { "retry-after": "0" } });
+      return new Response(rb, { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+  const recovered = await retryClient.run("q");
+  assert.equal(recovered.numRows, 2);
+  assert.equal(retryUrls.length, 3);
+  assert.match(retryUrls[1]!, /-r1\b/);
+  assert.match(retryUrls[2]!, /-r2\b/);
+
+  // Non-retryable network error when retry: false -> E-NETWORK (retryable: true).
+  const netClient = createSealedClient(sealed.manifest, {
+    url: "https://sealed.example.invalid",
+    retry: false,
+    fetch: (async () => { throw new TypeError("ECONNRESET"); }) as typeof globalThis.fetch,
+  });
+  const netErr = await refusalAsync(() => netClient.run("q"));
+  assert.equal(netErr.code, "E-NETWORK");
+  assert.equal(netErr.retryable, true);
+
+  // AbortSignal -> E-ABORTED (retryable: false).
+  const ac = new AbortController();
+  ac.abort(new Error("user cancelled"));
+  const abortErr = await refusalAsync(() => netClient.run("q", undefined, { signal: ac.signal }));
+  assert.equal(abortErr.code, "E-ABORTED");
+  assert.equal(abortErr.retryable, false);
+
+  // headerTimeout -> E-NETWORK.
+  const hangHeaderClient = createSealedClient(sealed.manifest, {
+    url: "https://sealed.example.invalid",
+    retry: false,
+    headerTimeout: "25ms",
+    fetch: (async (_input, init) =>
+      new Promise<Response>((_res, rej) => {
+        init?.signal?.addEventListener("abort", () => rej(init.signal?.reason ?? new Error("aborted")), { once: true });
+      })) as typeof globalThis.fetch,
+  });
+  const hdrErr = await refusalAsync(() => hangHeaderClient.run("q"));
+  assert.equal(hdrErr.code, "E-NETWORK");
+  assert.equal(hdrErr.retryable, true);
+
+  // True post-header idleTimeoutMs on chunked stream -> E-STREAM-TRUNCATED.
+  const stallBodyClient = createSealedClient(sealed.manifest, {
+    url: "https://sealed.example.invalid",
+    retry: false,
+    idleTimeoutMs: 30,
+    arrow: false,
+    fetch: (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(rb.subarray(0, 4));
+          // Never closes or emits another chunk -> idle timer fires!
+        },
+      });
+      return new Response(stream, { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+  const idleErr = await refusalAsync(() => stallBodyClient.run("q"));
+  assert.equal(idleErr.code, "E-STREAM-TRUNCATED");
+  assert.equal(idleErr.retryable, true);
+});
+
+test("§8.3, §9.3, §12.2 [fixture]: createSealedClient honors entry.cacheTtlSeconds LRU cache, surfaces entry.governance.ledger, and negotiates ArrowStream when registered (decision 0135)", async () => {
+  const events = tableRef("app", "events", {
+    id: t.UInt32,
+    label: t.String,
+    ts: t.DateTime64(3, "UTC"),
+  }).withRoles({ assumptions: ["sealed.demo: bounded cache window"] });
+
+  const qCached = events
+    .last("1h", { on: "ts" })
+    .filter((r) => r.label.eq(param.optional("label")))
+    .select("id", "label")
+    .cached("1m", { quantize: "1m" });
+
+  const sealed = seal({ qCached }, { target: "endpoints" });
+  const entry = sealed.manifest.queries[0]!;
+  assert.equal(entry.cacheTtlSeconds, 60);
+  assert.ok(entry.governance && entry.governance.ledger.entries.length === 1);
+
+  const sampleTbl = fromRows(
+    [{ id: 10, label: "fast" }, { id: 20, label: "arrow" }],
+    { columns: { id: t.UInt32, label: t.String } },
+  );
+  const arrowBytes = encodeArrowStream(sampleTbl) as Uint8Array<ArrayBuffer>;
+  const rbBytes = makeRowBinaryTwoCols([{ id: 10, label: "fast" }, { id: 20, label: "arrow" }]);
+
+  let fetchCount = 0;
+  const seenAccept: (string | undefined)[] = [];
+  const client = createSealedClient(sealed.manifest, {
+    url: "https://sealed.example.invalid",
+    fetch: (async (_input, init) => {
+      fetchCount++;
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      seenAccept.push(hdrs["accept"]);
+      const wantsArrow = (hdrs["accept"] ?? "").includes("application/vnd.apache.arrow.stream");
+      return new Response(wantsArrow ? arrowBytes : rbBytes, {
+        status: 200,
+        headers: {
+          "content-type": wantsArrow ? "application/vnd.apache.arrow.stream" : "application/octet-stream",
+          "x-clickhouse-format": wantsArrow ? "ArrowStream" : "RowBinaryWithNamesAndTypes",
+        },
+      });
+    }) as typeof globalThis.fetch,
+  });
+
+  // First call: cache miss ("none"), negotiates ArrowStream, surfaces governance.ledger!
+  const t1 = await client.run("qCached", { now: "2026-12-10T12:00:00Z" });
+  assert.equal(fetchCount, 1);
+  assert.equal(t1.numRows, 2);
+  assert.equal(t1.col("label").get(1), "arrow");
+  assert.equal(t1.meta.cache, "none");
+  assert.match(seenAccept[0] ?? "", /application\/vnd\.apache\.arrow\.stream/);
+  assert.equal(t1.meta.ledger.entries.length, 1);
+  assert.equal(t1.meta.ledger.entries[0]!.source, "model");
+
+  // Second call with identical params: served from bounded LRU cache ("memory") without hitting transport!
+  const t2 = await client.run("qCached", { now: "2026-12-10T12:00:00Z" });
+  assert.equal(fetchCount, 1);
+  assert.equal(t2.meta.cache, "memory");
+  assert.equal(t2.col("id").get(0), 10);
+  assert.equal(t2.meta.ledger.entries.length, 1);
+
+  // Different params -> cache miss.
+  const t3 = await client.run("qCached", { now: "2026-12-10T12:00:00Z", label: "fast" });
+  assert.equal(fetchCount, 2);
+  assert.equal(t3.meta.cache, "none");
+
+  // cache: false + arrow: false disables both caching and ArrowStream negotiation.
+  let noCacheCount = 0;
+  const noCacheClient = createSealedClient(sealed.manifest, {
+    url: "https://sealed.example.invalid",
+    cache: false,
+    arrow: false,
+    fetch: (async (_input, init) => {
+      noCacheCount++;
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      assert.equal(hdrs["accept"], undefined);
+      return new Response(rbBytes, { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+  await noCacheClient.run("qCached", { now: "2026-12-10T12:00:00Z" });
+  await noCacheClient.run("qCached", { now: "2026-12-10T12:00:00Z" });
+  assert.equal(noCacheCount, 2);
+});
+
+test("L8, L11 [fixture]: createSealedHandler() Web-Fetch gateway handles GET/POST JSON/multipart, authorize tenant override & 403, 400/404/405, Cache-Control, ArrowStream, and end-to-end client round-trip (§12.2, decision 0135)", async () => {
+  const orders = tableRef("shop", "orders", {
+    id: t.UInt32,
+    tenant: t.String,
+    status: t.Enum("open", "closed"),
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    label: t.String,
+  });
+
+  const qOrders = orders
+    .last("1h", { on: "ts" })
+    .filter((r) => [
+      r.tenant.eq(param("tenant")),
+      r.status.eq(param("status")),
+      r.sym.isIn(param.optional("syms")),
+    ])
+    .select("id", "label")
+    .cached("2m", { quantize: "2m" });
+  const statusOpts = orders.distinctValues("status").limit(10);
+
+  const sealed = seal(
+    { orders: qOrders },
+    { target: "endpoints", parameterOptions: { orders: { status: statusOpts } } },
+  );
+  const endpointsJson = sealed.serverArtifact;
+  const ordersEntry = sealed.manifest.queries.find((q) => q.alias === "orders")!;
+  assert.ok("route" in ordersEntry);
+  assert.equal(ordersEntry.cacheTtlSeconds, 120);
+
+  const sampleTbl = fromRows([{ id: 42, label: "acme-order" }], { columns: { id: t.UInt32, label: t.String } });
+  const arrowBytes = encodeArrowStream(sampleTbl) as Uint8Array<ArrayBuffer>;
+  const rbBytes = makeRowBinaryTwoCols([{ id: 42, label: "acme-order" }]);
+  const optsTbl = fromRows([{ value: "open" }, { value: "closed" }], { columns: { value: t.String } });
+  const optsArrow = encodeArrowStream(optsTbl) as Uint8Array<ArrayBuffer>;
+  const optsRb = (() => {
+    const enc = new TextEncoder();
+    const sp = (s: string) => { const b = enc.encode(s); return [b.length, ...b]; };
+    return new Uint8Array([1, ...sp("value"), ...sp("String"), ...sp("open"), ...sp("closed")]);
+  })();
+
+  const chCalls: { url: string; sql: string; params: Record<string, string>; headers: Record<string, string>; isMultipart: boolean }[] = [];
+  const mockClickHouseFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = String(input);
+    const parsedUrl = new URL(urlStr);
+    const params: Record<string, string> = {};
+    for (const [k, v] of parsedUrl.searchParams.entries()) params[k] = v;
+    let sqlText = "";
+    let isMultipart = false;
+    if (init?.body instanceof FormData) {
+      isMultipart = true;
+      for (const [k, v] of init.body.entries()) {
+        if (k === "query") sqlText = String(v);
+        else params[k] = String(v);
+      }
+    } else if (typeof init?.body === "string") {
+      sqlText = init.body;
+    }
+    chCalls.push({
+      url: urlStr,
+      sql: sqlText,
+      params,
+      headers: (init?.headers ?? {}) as Record<string, string>,
+      isMultipart,
+    });
+    assert.equal(params["wait_end_of_query"], undefined, "gateway must omit wait_end_of_query by default");
+    const isArrow = /FORMAT\s+ArrowStream\s*$/i.test(sqlText);
+    const isOpts = /DISTINCT/i.test(sqlText);
+    const body: Uint8Array<ArrayBuffer> = isOpts ? (isArrow ? optsArrow : optsRb) : isArrow ? arrowBytes : rbBytes;
+    return new Response(body, {
+      status: 200,
+      headers: {
+        "x-clickhouse-summary": JSON.stringify({ read_rows: "50", read_bytes: "1024", elapsed_ns: "5000000", result_rows: isOpts ? "2" : "1" }),
+        "x-clickhouse-query-id": params["query_id"] ?? "ch-qid",
+      },
+    });
+  }) as typeof globalThis.fetch;
+
+  // 1. Public gateway (no authorize -> public Cache-Control) with basePath.
+  const publicHandler = createSealedHandler(endpointsJson, {
+    url: "https://ch.internal.invalid",
+    auth: { headers: { user: "gw_ro", key: "secret" } },
+    basePath: "/api/chdf",
+    fetch: mockClickHouseFetch,
+  });
+
+  // 405 on unsupported method, 404 on unknown path or wrong basePath (0 upstream calls).
+  const r405 = await publicHandler(new Request(`https://app.example/api/chdf${ordersEntry.route}`, { method: "DELETE" }));
+  assert.equal(r405.status, 405);
+  assert.equal(r405.headers.get("allow"), "GET, POST");
+  const r404a = await publicHandler(new Request("https://app.example/api/chdf/q/unknown", { method: "GET" }));
+  assert.equal(r404a.status, 404);
+  const r404b = await publicHandler(new Request(`https://app.example/other${ordersEntry.route}`, { method: "GET" }));
+  assert.equal(r404b.status, 404);
+  assert.equal(chCalls.length, 0);
+
+  // 400 JSON before touching ClickHouse on bad Enum, missing required, or unknown param.
+  const rBadEnum = await publicHandler(
+    new Request(`https://app.example/api/chdf${ordersEntry.route}?tenant=acme&status=BOGUS&now=2026-12-10T12:00:00Z`),
+  );
+  assert.equal(rBadEnum.status, 400);
+  assert.equal((await rBadEnum.json() as { code: string }).code, "E-VALUE");
+
+  const rMissing = await publicHandler(new Request(`https://app.example/api/chdf${ordersEntry.route}?tenant=acme`));
+  assert.equal(rMissing.status, 400);
+  assert.equal((await rMissing.json() as { code: string }).code, "E-UNBOUND");
+
+  const rUnknown = await publicHandler(
+    new Request(`https://app.example/api/chdf${ordersEntry.route}?tenant=acme&status=open&now=2026-12-10T12:00:00Z&evil=1`),
+  );
+  assert.equal(rUnknown.status, 400);
+  assert.equal((await rUnknown.json() as { code: string }).code, "E-PARAM");
+  assert.equal(chCalls.length, 0, "invalid params must NEVER reach ClickHouse");
+
+  // Valid GET with repeated array query params -> public Cache-Control + forwarded X-ClickHouse-Summary + headers auth.
+  const rGet = await publicHandler(
+    new Request(`https://app.example/api/chdf${ordersEntry.route}?tenant=acme&status=open&syms=AAPL&syms=MSFT&now=2026-12-10T12:00:00Z`),
+  );
+  assert.equal(rGet.status, 200);
+  assert.equal(rGet.headers.get("cache-control"), "public, max-age=120");
+  assert.equal(rGet.headers.get("content-type"), "application/octet-stream");
+  assert.ok(rGet.headers.get("x-clickhouse-summary")?.includes('"read_rows":"50"'));
+  assert.equal(chCalls.length, 1);
+  assert.equal(chCalls[0]!.headers["x-clickhouse-user"], "gw_ro");
+  assert.equal(chCalls[0]!.params["param_tenant"], "acme");
+  assert.equal(chCalls[0]!.params["param__chdf_set_syms"], "1");
+  assert.equal(chCalls[0]!.params["param_syms"], "['AAPL','MSFT']");
+
+  // Valid POST JSON { params } with Accept: ArrowStream negotiation.
+  const rPostJson = await publicHandler(
+    new Request(`https://app.example/api/chdf${ordersEntry.route}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/vnd.apache.arrow.stream" },
+      body: JSON.stringify({ params: { tenant: "acme", status: "closed", now: "2026-12-10T12:00:00Z" } }),
+    }),
+  );
+  assert.equal(rPostJson.status, 200);
+  assert.equal(rPostJson.headers.get("content-type"), "application/vnd.apache.arrow.stream");
+  assert.equal(rPostJson.headers.get("x-clickhouse-format"), "ArrowStream");
+  assert.match(chCalls[1]!.sql, /FORMAT ArrowStream$/);
+  assert.equal(chCalls[1]!.params["param__chdf_set_syms"], "0");
+
+  // 2. Authorized gateway: 403 rejection + non-spoofable server-injected tenant + private Cache-Control!
+  const authHandler = createSealedHandler(endpointsJson, {
+    url: "https://ch.internal.invalid",
+    basePath: "/api/chdf",
+    fetch: mockClickHouseFetch,
+    authorize: async (req) => {
+      const token = req.headers.get("authorization");
+      if (token !== "Bearer valid-jwt") {
+        return new Response(JSON.stringify({ code: "E-AUTH", message: "Forbidden" }), { status: 403 });
+      }
+      return { tenant: "tenant_real" };
+    },
+  });
+
+  const beforeAuthCalls = chCalls.length;
+  const rDenied = await authHandler(
+    new Request(`https://app.example/api/chdf${ordersEntry.route}?status=open&now=2026-12-10T12:00:00Z`),
+  );
+  assert.equal(rDenied.status, 403);
+  assert.equal(chCalls.length, beforeAuthCalls, "denied authorize() must never touch ClickHouse");
+
+  // Client attempts to spoof tenant=evil; authorize() forces tenant=tenant_real + private Cache-Control!
+  const rAuthOk = await authHandler(
+    new Request(`https://app.example/api/chdf${ordersEntry.route}?tenant=evil&status=open&now=2026-12-10T12:00:00Z`, {
+      headers: { authorization: "Bearer valid-jwt" },
+    }),
+  );
+  assert.equal(rAuthOk.status, 200);
+  assert.equal(rAuthOk.headers.get("cache-control"), "private, max-age=120");
+  assert.equal(chCalls[chCalls.length - 1]!.params["param_tenant"], "tenant_real");
+
+  // 3. Full live round-trip: createSealedClient -> createEndpointTransport -> createSealedHandler -> mock ClickHouse!
+  //    Covers small query, ArrowStream negotiation, >4 KB multipart params, optional param omitted/bound, options query, and client cache hit!
+  const gatewayFetch = (async (input: string | URL | Request, init?: RequestInit) =>
+    publicHandler(new Request(input, init))) as typeof globalThis.fetch;
+  const rtClient = createSealedClient(sealed.manifest, {
+    url: "https://app.example/api/chdf",
+    fetch: gatewayFetch,
+  });
+
+  const rt1 = await rtClient.run("orders", { tenant: "acme", status: "open", now: "2026-12-10T12:00:00Z" });
+  assert.equal(rt1.numRows, 1);
+  assert.equal(rt1.col("id").get(0), 42);
+  assert.equal(rt1.col("label").get(0), "acme-order");
+  assert.equal(rt1.meta.cache, "none");
+  assert.deepEqual(rt1.meta.stats, { source: "server", elapsedMs: 5, rowsRead: 50n, bytesRead: 1024n });
+
+  // Cached hit on identical params.
+  const callsAfterRt1 = chCalls.length;
+  const rt2 = await rtClient.run("orders", { tenant: "acme", status: "open", now: "2026-12-10T12:00:00Z" });
+  assert.equal(rt2.meta.cache, "memory");
+  assert.equal(chCalls.length, callsAfterRt1);
+
+  // >4 KB multipart array params round-trip through createEndpointTransport -> createSealedHandler -> ClickHouse multipart!
+  const bigSyms = Array.from({ length: 600 }, (_, i) => `SYM_${String(i).padStart(4, "0")}`);
+  const rtBig = await rtClient.run("orders", { tenant: "acme", status: "open", syms: bigSyms, now: "2026-12-10T12:00:00Z" });
+  assert.equal(rtBig.numRows, 1);
+  assert.equal(chCalls[chCalls.length - 1]!.isMultipart, true);
+  assert.ok(chCalls[chCalls.length - 1]!.params["param_syms"]!.includes("'SYM_0599'"));
+
+  // Options query round-trip through createSealedHandler.
+  const rtOpts = await rtClient.options("orders", "status");
+  assert.deepEqual([...rtOpts.rows()].map((r) => r["value"]), ["open", "closed"]);
+});
+
+test("L10 [fixture]: --strip-governance emits slim manifest.json + sibling governance.json, and src/seal.ts uses pure-TS sha256Hex with zero node:crypto (§12.2, decision 0135)", async () => {
+  // 1. Verify src/seal.ts has ZERO node:crypto imports and sha256Hex matches node:crypto byte-for-byte.
+  const sealSrc = readFileSync(join(process.cwd(), "src/seal.ts"), "utf8");
+  assert.doesNotMatch(sealSrc, /node:crypto|createHash/);
+
+  for (const sample of [
+    "",
+    "abc",
+    "a".repeat(55),
+    "a".repeat(56),
+    "a".repeat(64),
+    "a".repeat(129),
+    "ClickHouse 日本語 🚀 — FIPS 180-4 test vector",
+  ]) {
+    assert.equal(sha256Hex(sample), createHash("sha256").update(sample, "utf8").digest("hex"));
+  }
+
+  // 2. Programmatic seal({ stripGovernance: true }) omits manifest entry.governance & returns output.governance.
+  const tbl = tableRef("mkt", "bars", { id: t.UInt32, px: t.Float64 }).withRoles({
+    assumptions: ["audit.only: stripped from browser manifest"],
+  });
+  const q = tbl.select("id", "px");
+
+  const withGov = seal({ bars: q }, { target: "endpoints" });
+  const stripped = seal({ bars: q }, { target: "endpoints", stripGovernance: true });
+  assert.ok(withGov.manifest.queries[0]!.governance !== undefined);
+  assert.equal(withGov.governance, undefined);
+  assert.equal(stripped.manifest.queries[0]!.governance, undefined);
+  assert.equal(stripped.manifest.queries[0]!.hash, withGov.manifest.queries[0]!.hash, "stripping governance must NOT alter query hash");
+  assert.ok(stripped.governance?.["bars"]);
+  assert.deepEqual(stripped.governance!["bars"], withGov.manifest.queries[0]!.governance);
+  assert.ok(Object.isFrozen(stripped.governance));
+  assert.equal(verifyManifest(JSON.parse(JSON.stringify(stripped.manifest))).queries[0]!.governance, undefined);
+
+  // 3. CLI `chdf seal --strip-governance` writes lean manifest.json + endpoints.json + sibling governance.json.
+  const dir = mkdtempSync(join(tmpdir(), "chdf-strip-gov-"));
+  try {
+    const modPath = join(dir, "queries.mjs");
+    const outDir = join(dir, "out");
+    writeFileSync(
+      modPath,
+      [
+        `import { tableRef, t } from ${JSON.stringify(join(process.cwd(), "src/index.ts"))};`,
+        `const bars = tableRef("mkt", "bars", { id: t.UInt32, px: t.Float64 }).withRoles({ assumptions: ["cli.audit: slim manifest"] });`,
+        `export const queries = { bars: bars.select("id", "px") };`,
+      ].join("\n"),
+      "utf8",
+    );
+    const logs: string[] = [];
+    const errs: string[] = [];
+    const code = await runCli(
+      ["seal", modPath, "--target", "endpoints", "--strip-governance", "--out", outDir],
+      { stdout: (s) => logs.push(s), stderr: (s) => errs.push(s) },
+    );
+    assert.equal(code, 0, errs.join("\n"));
+    assert.match(logs.join("\n"), /governance\.json/);
+    const manifestJson = JSON.parse(readFileSync(join(outDir, "manifest.json"), "utf8")) as { queries: { governance?: unknown }[] };
+    assert.equal(manifestJson.queries[0]!.governance, undefined);
+    const govJson = JSON.parse(readFileSync(join(outDir, "governance.json"), "utf8")) as Record<string, { ledger: { entries: unknown[] } }>;
+    assert.equal(govJson["bars"]!.ledger.entries.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 

@@ -1,0 +1,287 @@
+// Shared zero-dependency HTTP wire resilience helpers (§9.4, decisions 0134 & 0135).
+// Imported by both `src/transport.ts` and `src/sealed.ts` with zero compiler, Arrow, or Node imports.
+
+import type { FixedDurationInput } from "../spec/contracts.ts";
+import { ChdfError, fail } from "./errors.ts";
+import { given } from "./takes.ts";
+
+let latin1Dec: TextDecoder | undefined;
+let utf8Dec: TextDecoder | undefined;
+export const decodeLatin1 = (bytes: Uint8Array): string => (latin1Dec ??= new TextDecoder("latin1")).decode(bytes);
+export const decodeUtf8 = (bytes: Uint8Array): string => (utf8Dec ??= new TextDecoder("utf-8", { fatal: false })).decode(bytes);
+
+export function concatBytes(chunks: readonly Uint8Array[]): Uint8Array {
+  if (chunks.length === 0) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0]!;
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  return out;
+}
+
+export interface ResolvedRetryOptions {
+  readonly maxAttempts: number;
+  readonly baseDelayMs: number;
+  readonly maxDelayMs: number;
+}
+
+export const DEFAULT_RETRY: ResolvedRetryOptions = Object.freeze({
+  maxAttempts: 3,
+  baseDelayMs: 150,
+  maxDelayMs: 2_000,
+});
+
+export const RETRYABLE_HTTP_STATUS = new Set([429, 502, 503, 504]);
+
+/** Validate `retry?: boolean | RetryOptions` strictly (decision 0134). */
+export function validateRetryOptions(raw: unknown): ResolvedRetryOptions {
+  if (raw === undefined || raw === true) return DEFAULT_RETRY;
+  if (raw === false) return Object.freeze({ maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 });
+  const obj = given(raw, "retry", "maxAttempts", "baseDelayMs", "maxDelayMs");
+  const maxAttempts = obj["maxAttempts"] === undefined ? DEFAULT_RETRY.maxAttempts : obj["maxAttempts"];
+  if (typeof maxAttempts !== "number" || !Number.isSafeInteger(maxAttempts) || maxAttempts < 1) {
+    fail("E-TYPE", `retry.maxAttempts must be a positive integer, got ${String(maxAttempts)}.`);
+  }
+  const baseDelayMs = obj["baseDelayMs"] === undefined ? DEFAULT_RETRY.baseDelayMs : obj["baseDelayMs"];
+  if (typeof baseDelayMs !== "number" || !Number.isSafeInteger(baseDelayMs) || baseDelayMs < 0) {
+    fail("E-TYPE", `retry.baseDelayMs must be a non-negative integer, got ${String(baseDelayMs)}.`);
+  }
+  const maxDelayMs = obj["maxDelayMs"] === undefined ? DEFAULT_RETRY.maxDelayMs : obj["maxDelayMs"];
+  if (typeof maxDelayMs !== "number" || !Number.isSafeInteger(maxDelayMs) || maxDelayMs < 0) {
+    fail("E-TYPE", `retry.maxDelayMs must be a non-negative integer, got ${String(maxDelayMs)}.`);
+  }
+  return Object.freeze({ maxAttempts, baseDelayMs, maxDelayMs });
+}
+
+const FIXED_UNIT_NS: Readonly<Record<string, bigint>> = {
+  ns: 1n,
+  nanosecond: 1n,
+  us: 1_000n,
+  microsecond: 1_000n,
+  ms: 1_000_000n,
+  millisecond: 1_000_000n,
+  s: 1_000_000_000n,
+  second: 1_000_000_000n,
+  m: 60_000_000_000n,
+  minute: 60_000_000_000n,
+  h: 3_600_000_000_000n,
+  hour: 3_600_000_000_000n,
+  d: 86_400_000_000_000n,
+  day: 86_400_000_000_000n,
+  w: 604_800_000_000_000n,
+  week: 604_800_000_000_000n,
+};
+
+/** Parse optional `FixedDurationInput` timeout into positive milliseconds without pulling `src/value.ts`. */
+export function parseOptionalTimeoutMs(input: FixedDurationInput | undefined): number | undefined {
+  if (input === undefined) return undefined;
+  let amount: number;
+  let unit: string;
+  if (typeof input === "string") {
+    const m = /^(\d+)(ns|us|ms|s|m|h|d|w)$/.exec(input);
+    if (!m) fail("E-TYPE", `Invalid fixed duration ${JSON.stringify(input)}.`);
+    amount = Number(m[1]);
+    unit = m[2]!;
+  } else if (Array.isArray(input) && input.length === 2 && typeof input[0] === "number" && typeof input[1] === "string") {
+    amount = input[0];
+    unit = input[1];
+  } else {
+    fail("E-TYPE", `Invalid fixed duration ${JSON.stringify(input)}.`);
+  }
+  const scale = FIXED_UNIT_NS[unit];
+  if (!scale || !Number.isSafeInteger(amount) || amount <= 0) {
+    fail("E-TYPE", `Invalid fixed duration ${JSON.stringify(input)}.`);
+  }
+  const ns = BigInt(amount) * scale;
+  return Math.max(1, Number(ns / 1_000_000n));
+}
+
+/** Parse HTTP `Retry-After` header (delta-seconds or HTTP-date), clamped to `[0, maxDelayMs]`. */
+export function parseRetryAfterMs(header: string | null, maxDelayMs: number, nowMs = Date.now()): number | undefined {
+  if (!header) return undefined;
+  const s = header.trim();
+  if (!s) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(s)) {
+    return Math.min(maxDelayMs, Math.max(0, Math.round(Number(s) * 1000)));
+  }
+  const parsed = Date.parse(s);
+  if (Number.isFinite(parsed)) {
+    return Math.min(maxDelayMs, Math.max(0, parsed - nowMs));
+  }
+  return undefined;
+}
+
+export const isAbortErr = (err: unknown): boolean =>
+  (err instanceof ChdfError && err.code === "E-ABORTED") ||
+  (err !== null && typeof err === "object" && (err as { name?: unknown }).name === "AbortError");
+
+export function toAbortError(reason: unknown, fallback = "Query was cancelled."): ChdfError {
+  if (reason instanceof ChdfError) return reason;
+  const msg = reason instanceof Error && reason.message ? reason.message : fallback;
+  return new ChdfError("E-ABORTED", msg, { retryable: false, ...(reason !== undefined ? { cause: reason } : {}) });
+}
+
+export function classifyFetchError(
+  err: unknown,
+  outerSignal?: AbortSignal,
+  attemptSignal?: AbortSignal,
+  totalSignal?: AbortSignal,
+): ChdfError {
+  if (err instanceof ChdfError) return err;
+  if (outerSignal?.aborted) return toAbortError(outerSignal.reason, "Query was cancelled by AbortSignal.");
+  if (totalSignal?.aborted && totalSignal.reason instanceof ChdfError) return totalSignal.reason;
+  if (attemptSignal?.aborted && attemptSignal.reason instanceof ChdfError) return attemptSignal.reason;
+  if (isAbortErr(err)) return toAbortError(err, "Request was aborted.");
+  return new ChdfError("E-NETWORK", `Network request failed: ${err instanceof Error ? err.message : String(err)}`, {
+    retryable: true,
+    cause: err,
+  });
+}
+
+export function sleepAbortable(ms: number, signal?: AbortSignal, outerSignal?: AbortSignal): Promise<void> {
+  if (outerSignal?.aborted) return Promise.reject(toAbortError(outerSignal.reason, "Query was cancelled by AbortSignal."));
+  if (signal?.aborted) return Promise.reject(toAbortError(signal.reason, "Request was aborted."));
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        outerSignal?.aborted
+          ? toAbortError(outerSignal.reason, "Query was cancelled by AbortSignal.")
+          : toAbortError(signal?.reason, "Request was aborted."),
+      );
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+const EXC_OPEN = "\r\n__exception__\r\n";
+
+export interface ServerExceptionInfo {
+  readonly code: number;
+  readonly message: string;
+}
+
+/** Extract ClickHouse numeric code and message from server exception text. */
+export function parseServerException(text: string, headerCode?: string | null): ServerExceptionInfo {
+  const m = /Code:\s*(\d+)\.\s*(?:DB::Exception:\s*)?([\s\S]*)$/.exec(text);
+  const code = headerCode && /^\d+$/.test(headerCode) ? Number(headerCode) : m ? Number(m[1]) : 0;
+  const message = (m?.[2] ?? text).trim();
+  return { code, message };
+}
+
+/**
+ * §9.4 Rule 5: Scan bytes for ClickHouse's mid-stream exception block:
+ *   `\r\n__exception__\r\n<tag>\r\n<message>\n<length> <tag>\r\n__exception__\r\n`
+ * With header tag: matches by tag. Without header tag: matches structurally at end of body.
+ */
+export function findExceptionBlock(bytes: Uint8Array, tag: string | null): { readonly message: string; readonly lengthOk: boolean } | null {
+  if (bytes.length === 0) return null;
+  const text = decodeLatin1(bytes);
+  if (tag) {
+    const marker = `${EXC_OPEN}${tag}\r\n`;
+    const at = text.indexOf(marker);
+    if (at < 0) return null;
+    const rest = text.slice(at + marker.length);
+    const close = `${tag}${EXC_OPEN}`;
+    const m = rest.endsWith(close) ? /^([\s\S]*\n)(\d+) $/.exec(rest.slice(0, -close.length)) : null;
+    if (!m) return { message: rest.trim(), lengthOk: false };
+    return { message: m[1]!, lengthOk: Number(m[2]) === m[1]!.length };
+  }
+  if (!text.endsWith(EXC_OPEN)) return null;
+  const m = /\r\n__exception__\r\n([A-Za-z0-9]{8,32})\r\n([\s\S]*?\n)(\d+) \1\r\n__exception__\r\n$/.exec(text);
+  if (!m) return null;
+  return { message: m[2]!, lengthOk: Number(m[3]) === m[2]!.length };
+}
+
+/** Parse optional `X-ClickHouse-Summary` JSON header. */
+export function parseSummaryHeader(header: string | null): {
+  readonly resultRows?: number;
+  readonly summary: { readonly elapsedMs?: number; readonly rowsRead?: bigint; readonly bytesRead?: bigint };
+} | undefined {
+  if (!header) return undefined;
+  try {
+    const parsed = JSON.parse(header) as Record<string, string>;
+    if (parsed === null || typeof parsed !== "object") return undefined;
+    return {
+      ...(parsed["result_rows"] !== undefined ? { resultRows: Number(parsed["result_rows"]) } : {}),
+      summary: Object.freeze({
+        ...(parsed["elapsed_ns"] !== undefined ? { elapsedMs: Number(parsed["elapsed_ns"]) / 1e6 } : {}),
+        ...(parsed["read_rows"] !== undefined ? { rowsRead: BigInt(parsed["read_rows"]) } : {}),
+        ...(parsed["read_bytes"] !== undefined ? { bytesRead: BigInt(parsed["read_bytes"]) } : {}),
+      }),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export const serverSuggestion = (code: number, httpStatus?: number, retryable?: boolean): string | undefined => {
+  if (httpStatus === 401 || httpStatus === 403 || code === 194 || code === 497) {
+    return "Check credentials, auth headers, and ClickHouse user or role permissions.";
+  }
+  if (code === 164) {
+    return "The ClickHouse user is in readonly mode; omit unchangeable settings or grant CHANGEABLE_IN_READONLY.";
+  }
+  if (code === 241) {
+    return "Query exceeded server memory limit; add a filter, reduce cardinality, or raise max_memory_usage.";
+  }
+  if (retryable) {
+    return "Transient server or rate-limit error (retryable); retry with backoff or check server load.";
+  }
+  return undefined;
+};
+
+export const throwServerError = (
+  text: string,
+  queryId: string,
+  headerCode?: string | null,
+  fallback?: string,
+  httpStatus?: number,
+): never => {
+  const exc = parseServerException(text, headerCode);
+  const message = exc.message || fallback || text || "ClickHouse server error";
+  const retryable = httpStatus !== undefined && RETRYABLE_HTTP_STATUS.has(httpStatus);
+  const suggestion = serverSuggestion(exc.code, httpStatus, retryable);
+  fail("E-SERVER", message, {
+    server: { code: exc.code, message, queryId },
+    ...(httpStatus !== undefined && httpStatus >= 400 ? { httpStatus } : {}),
+    retryable,
+    ...(suggestion ? { suggestion } : {}),
+  });
+};
+
+/**
+ * §9.4 Rule 2: Read one chunk from a ReadableStreamDefaultReader with an idle timeout
+ * that resets on every chunk and aborts the request on expiry.
+ */
+export function readChunkWithIdleTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  idleTimeoutMs: number,
+  abortController: AbortController,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (idleTimeoutMs <= 0 || !Number.isFinite(idleTimeoutMs)) return reader.read();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      const err = new ChdfError("E-STREAM-TRUNCATED", `Stream stalled for ${idleTimeoutMs}ms without receiving a byte (§9.4 rule 2).`, {
+        retryable: true,
+      });
+      abortController.abort(err);
+      reject(err);
+    }, idleTimeoutMs);
+    reader.read().then(
+      (res) => { clearTimeout(timer); resolve(res); },
+      (err) => { clearTimeout(timer); reject(err); },
+    );
+  });
+}

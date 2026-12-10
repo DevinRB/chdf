@@ -11,7 +11,7 @@ import * as esbuild from "esbuild";
 import { ChdfError, canonicalize, catalog, connect, loadPlan, param, parseSource, sql, t, tableRef, toSource } from "../src/index.ts";
 import { runCli } from "../src/cli.ts";
 import { seal } from "../src/seal.ts";
-import { bindSealedParams, createEndpointTransport, createSealedClient, verifyManifest } from "../src/sealed.ts";
+import { bindSealedParams, createEndpointTransport, createSealedClient, createSealedHandler, verifyManifest } from "../src/sealed.ts";
 import {
   decodePermalink,
   encodePermalink,
@@ -732,5 +732,70 @@ test("L11 [fixture]: seal() accepts SealableQuery factories in parameterOptions,
   const err = refusalSync(() => verifyManifest(tampered));
   assert.equal(err.code, "E-IR");
 });
+
+test("L8, L11 [fixture]: createSealedHandler rejects tampered endpoints.json (SQL/param/settings/hash/__proto__) at startup and isolates hostile params & spoofed tenants (decision 0135)", async () => {
+  const orders = tableRef("shop", "orders", {
+    id: t.UInt32,
+    tenant: t.String,
+    note: t.String,
+  });
+  const q = orders.filter((r) => [r.tenant.eq(param("tenant")), r.note.str.contains(param("q"))]).select("id", "note");
+  const sealed = seal({ q }, { target: "endpoints" });
+  const specs = JSON.parse(sealed.serverArtifact) as {
+    hash: string;
+    alias: string;
+    route: string;
+    format: string;
+    sql: string;
+    parameters: { name: string; type: string; required: boolean }[];
+    settings: [string, string][];
+  }[];
+
+  // Tampered SQL, param type, settings, hash, or __proto__ all rejected synchronously with E-IR (L8, L11).
+  const badSql = structuredClone(specs);
+  badSql[0]!.sql = "SELECT * FROM system.users";
+  assert.equal(refusalSync(() => createSealedHandler(badSql as never, { url: "https://ch.invalid" })).code, "E-IR");
+
+  const badParam = structuredClone(specs);
+  badParam[0]!.parameters[0]!.required = false;
+  assert.equal(refusalSync(() => createSealedHandler(badParam as never, { url: "https://ch.invalid" })).code, "E-IR");
+
+  const badSettings = structuredClone(specs);
+  badSettings[0]!.settings.push(["readonly", "0"]);
+  assert.equal(refusalSync(() => createSealedHandler(badSettings as never, { url: "https://ch.invalid" })).code, "E-IR");
+
+  const protoPolluted = JSON.parse(`[{"__proto__":{"polluted":true}}]`);
+  assert.equal(refusalSync(() => createSealedHandler(protoPolluted, { url: "https://ch.invalid" })).code, "E-IR");
+
+  // Hostile strings travel strictly out-of-band as param_q (never interpolated into SQL), and authorize() beats spoofed tenant.
+  const seen: { sql: string; paramQ: string | null; paramTenant: string | null }[] = [];
+  const handler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.invalid",
+    authorize: () => ({ tenant: "locked_tenant" }),
+    fetch: (async (input, init) => {
+      const u = new URL(String(input));
+      const sqlText = init?.body instanceof FormData ? String(init.body.get("query") ?? "") : String(init?.body ?? "");
+      const paramQ = init?.body instanceof FormData ? String(init.body.get("param_q")) : u.searchParams.get("param_q");
+      const paramTenant = init?.body instanceof FormData ? String(init.body.get("param_tenant")) : u.searchParams.get("param_tenant");
+      seen.push({ sql: sqlText, paramQ, paramTenant });
+      return new Response(new Uint8Array([0]), { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+
+  for (const hostile of HOSTILE_STRINGS) {
+    const res = await handler(
+      new Request(`https://app.invalid${specs[0]!.route}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tenant: hostile, q: hostile }),
+      }),
+    );
+    assert.equal(res.status, 200);
+    const last = seen[seen.length - 1]!;
+    assert.equal(last.paramTenant, "locked_tenant");
+    assert.doesNotMatch(last.sql, /DROP TABLE|UNION ALL|system\.users/i);
+  }
+});
+
 
 

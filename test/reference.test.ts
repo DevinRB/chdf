@@ -220,6 +220,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "bindSealedParams (chdf/sealed)": "client-side sealed parameter validator and binder (§12.2; decision 0083): test/sealed.test.ts holds it",
   "createEndpointTransport (chdf/sealed)": "compiler-free sealed HTTP endpoint transport (§12.2; decision 0083): test/sealed.test.ts holds it",
   "createSealedClient (chdf/sealed)": "compiler-free sealed query client (§12.2; decision 0083): test/sealed.test.ts holds it",
+  "createSealedHandler (chdf/sealed)": "zero-dependency Web-Fetch server gateway for endpoints.json (§12.2; decision 0135): test/sealed.test.ts holds it",
   "seal (chdf/seal)": "build-time query sealer emitting manifests and server artifacts (§12.2; decision 0083): test/sealed.test.ts holds it",
   "pruneHashes (chdf/seal)": "build-time deployed hash pruner (§12.2; decision 0083): test/sealed.test.ts holds it",
   "SealedClient.manifest": "verified sealed manifest property (decision 0083): test/sealed.test.ts holds it",

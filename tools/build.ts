@@ -322,6 +322,7 @@ export declare const arrowCodec: ArrowCodec;
     `import type * as C from "./contracts.js";
 export type {
   BindValue,
+  EndpointSpec,
   EndpointTransportOptions,
   SealManifest,
   SealedCall,
@@ -330,6 +331,7 @@ export type {
   SealedDirectEntry,
   SealedEntry,
   SealedGovernance,
+  SealedHandlerOptions,
   SealedRouteEntry,
   SealedViewEntry,
   Transport,
@@ -338,6 +340,7 @@ export declare const verifyManifest: typeof C.verifyManifest;
 export declare const bindSealedParams: typeof C.bindSealedParams;
 export declare const createEndpointTransport: typeof C.createEndpointTransport;
 export declare const createSealedClient: typeof C.createSealedClient;
+export declare const createSealedHandler: typeof C.createSealedHandler;
 `,
   );
 
@@ -348,6 +351,7 @@ export declare const createSealedClient: typeof C.createSealedClient;
 export type {
   AnyFrame,
   Catalog,
+  EndpointSpec,
   ParameterOptions,
   SealedGovernance,
   SealManifest,
@@ -842,6 +846,12 @@ export async function buildDist(): Promise<{
     throw new Error(`dist/index.js pulled in Node built-ins: ${badIndexNode.join(", ")}`);
   }
 
+  const sealGraph = walkGraph("dist/seal.js");
+  const badSealNode = [...sealGraph.externals].filter((p) => p.startsWith("node:"));
+  if (badSealNode.length > 0) {
+    throw new Error(`dist/seal.js pulled in Node built-ins: ${badSealNode.join(", ")}`);
+  }
+
   return { files: Object.keys(outputs), sealedCompilerFree, sealedArrowFree };
 }
 
@@ -949,10 +959,12 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     writeFileSync(join(tmpDir, "package.json"), JSON.stringify({ name: "verify-dts", type: "module" }), "utf8");
     const indexSpecifier = resolve(DIST, "index.js").replace(/\\/g, "/");
     const chdbSpecifier = resolve(DIST, "chdb.js").replace(/\\/g, "/");
+    const sealedSpecifier = resolve(DIST, "sealed.js").replace(/\\/g, "/");
     writeFileSync(
       join(tmpDir, "check.ts"),
       `import { now, ChdfError } from ${JSON.stringify(indexSpecifier)};
 import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions } from ${JSON.stringify(chdbSpecifier)};
+import { createSealedHandler, type EndpointSpec, type SealedHandlerOptions } from ${JSON.stringify(sealedSpecifier)};
 
 const tNow = now();
 const err = new ChdfError("E-SERVER", "boom", {
@@ -974,7 +986,10 @@ const mod: ChdbModuleLike | undefined = undefined;
 const sess: ChdbSessionLike | undefined = undefined;
 const tOpts: ChdbTransportOptions = { chdbModule: mod };
 const cOpts: ConnectLocalOptions = { chdbModule: mod };
-void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts];
+const eps: readonly EndpointSpec[] = [];
+const hOpts: SealedHandlerOptions = { url: "https://ch.example.invalid", waitEndOfQuery: false, arrow: true };
+const handler: (req: Request) => Promise<Response> = createSealedHandler(eps, hOpts);
+void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler];
 `,
       "utf8",
     );
