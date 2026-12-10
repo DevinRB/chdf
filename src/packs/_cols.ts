@@ -1,4 +1,4 @@
-// Internal column & numeric-expression validation helpers shared by financial packs (`qf`, `macro`, `futures`).
+// Internal frame, column, prefix & numeric-expression validation helpers shared by packs (`qf`, `macro`, `futures`, `otel`).
 // Never imported by `src/index.ts` (zero bytes in core `@chdf/chdf`).
 
 import type { AnyFrame } from "../../spec/contracts.ts";
@@ -20,12 +20,63 @@ export interface RequireColOptions {
   readonly label?: string;
 }
 
+export interface RequireFrameOptions {
+  /** Require a server ClickHouse `Frame` (with `.roles()`), rejecting `LocalFrame` with `E-UNSUPPORTED-LOCAL`. */
+  readonly serverOnly?: boolean;
+}
+
 function formatDtype(rt: RType): string {
   return rt.nullable && rt.text ? `Nullable(${rt.text})` : rt.text || rt.kind;
 }
 
 /**
+ * Validate that `frame` is a chdf `Frame` (or `LocalFrame` unless `opts.serverOnly` is set).
+ * Rejects `null`, `undefined`, primitives, arrays, and plain objects with `ChdfError("E-TYPE")`.
+ */
+export function requireFrame(
+  frame: unknown,
+  caller: string,
+  argName?: string,
+  opts?: RequireFrameOptions,
+): AnyFrame {
+  if (
+    !frame ||
+    typeof frame !== "object" ||
+    typeof (frame as { untyped?: unknown }).untyped !== "function" ||
+    typeof (frame as { assign?: unknown }).assign !== "function"
+  ) {
+    const where = argName ? `${caller}(${argName})` : `${caller}()`;
+    const got = frame === null ? "null" : frame === undefined ? "undefined" : Array.isArray(frame) ? "array" : typeof frame;
+    fail("E-TYPE", `${where} requires a Frame, got ${got}.`, {
+      suggestion: "Pass a chdf Frame (from tableRef(), catalog().table(), or toLocal()) or compose via frame.pipe(...).",
+    });
+  }
+  if (opts?.serverOnly && typeof (frame as { roles?: unknown }).roles !== "function") {
+    const where = argName ? `${caller}(${argName})` : `${caller}()`;
+    fail("E-UNSUPPORTED-LOCAL", `${where} requires a server Frame and is not supported on LocalFrame.`, {
+      suggestion: "Run this operation on a ClickHouse Frame (tableRef() / catalog().table()) instead of toLocal().",
+    });
+  }
+  return frame as AnyFrame;
+}
+
+/**
+ * Validate an optional `prefix` string option (`undefined` defaults to `""`).
+ * Rejects non-string values (e.g. numbers, booleans, null, objects) with `ChdfError("E-TYPE")`.
+ */
+export function requirePrefix(prefix: unknown, caller: string): string {
+  if (prefix === undefined) return "";
+  if (typeof prefix !== "string") {
+    fail("E-TYPE", `${caller}({ prefix }) must be a string, got ${prefix === null ? "null" : typeof prefix}.`, {
+      suggestion: 'Pass a string prefix (e.g. "port_") or omit prefix.',
+    });
+  }
+  return prefix;
+}
+
+/**
  * Validate a column name against `frame`'s known schema offline (without compiling SQL):
+ * - Non-Frame argument -> throws `E-TYPE`.
  * - Missing column -> throws `E-NAME` with available columns and closest-match suggestion.
  * - Non-numeric column when `numeric: true` -> throws `E-TYPE` with the column's dtype.
  * - Unknown/dynamic schema (`cols.length === 0`) or unresolved column type (`kind === "any"`) -> falls back gracefully.
@@ -35,6 +86,7 @@ export function requireCol(
   name: string,
   opts: RequireColOptions = {},
 ): Col | undefined {
+  requireFrame(frame, opts.caller ?? "requireCol");
   const colName = ident(name);
   const cols = (frame as unknown as FrameCols).cols;
   if (!cols || cols.length === 0) return undefined;

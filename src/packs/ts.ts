@@ -63,6 +63,29 @@ function requireOptions<T extends object>(options: unknown, what: string): T {
   return options as T;
 }
 
+function requireFrame<S extends Schema>(frame: unknown, what: string): Frame<S> {
+  if (
+    !frame ||
+    typeof frame !== "object" ||
+    typeof (frame as { untyped?: unknown }).untyped !== "function" ||
+    typeof (frame as { assign?: unknown }).assign !== "function"
+  ) {
+    const got = frame === null ? "null" : frame === undefined ? "undefined" : Array.isArray(frame) ? "array" : typeof frame;
+    fail("E-TYPE", `${what}() requires a Frame, got ${got}.`, {
+      suggestion: "Pass a chdf Frame (from tableRef(), catalog().table(), or toLocal()) or compose via frame.pipe(...).",
+    });
+  }
+  return frame as Frame<S>;
+}
+
+function requirePrefix(prefix: unknown, fallback: string, what: string): string {
+  if (prefix === undefined) return fallback;
+  if (typeof prefix !== "string") {
+    fail("E-TYPE", `${what}({ prefix }) must be a string, got ${prefix === null ? "null" : typeof prefix}.`);
+  }
+  return prefix;
+}
+
 // ---- ts.ohlcv ---------------------------------------------------------------
 
 function ohlcvImpl<
@@ -80,7 +103,7 @@ function ohlcvImpl<
   const ord = options.orderBy === undefined ? undefined : { orderBy: options.orderBy as never };
 
   return (frame) => {
-    const resampled = frame.untyped().resample(options.every, {
+    const resampled = requireFrame<S>(frame, "ts.ohlcv").untyped().resample(options.every, {
       on,
       ...(by ? { by } : {}),
       ...(options.tz !== undefined ? { tz: options.tz } : {}),
@@ -126,7 +149,13 @@ function rollingStatsImpl<
 >(rawOptions: RollingStatsOptions<S, K, Prefix>): FrameFn<S, RollingStatsSchema<S, K, Prefix>> {
   const options = requireOptions<RollingStatsOptions<S, K, Prefix>>(rawOptions, "ts.rollingStats");
   const value = requireKey(options.value, "ts.rollingStats({ value })");
-  const prefix = (options.prefix ?? `${value}_`) as string;
+  const prefix = requirePrefix(options.prefix, `${value}_`, "ts.rollingStats");
+  if (options.window !== undefined && options.rows !== undefined) {
+    fail("E-TYPE", "ts.rollingStats() accepts either `window` or `rows`, not both.");
+  }
+  if (options.window === undefined && options.rows === undefined) {
+    fail("E-TYPE", "ts.rollingStats() requires either `window` or `rows`.");
+  }
   const rollOpts: Record<string, unknown> = options.window !== undefined
     ? {
         window: options.window,
@@ -141,7 +170,7 @@ function rollingStatsImpl<
   if (options.minPeriods !== undefined) rollOpts["minPeriods"] = options.minPeriods;
 
   return (frame) =>
-    frame
+    requireFrame<S>(frame, "ts.rollingStats")
       .untyped()
       .assign((r) => {
         const col = r[value]!;
@@ -175,12 +204,15 @@ function returnsImpl<
   const as = requireKey(options.as ?? `${value}_ret`, "ts.returns({ as })");
   const periods = options.periods ?? 1;
   const kind = options.kind ?? "simple";
+  if (kind !== "simple" && kind !== "diff") {
+    fail("E-TYPE", `ts.returns({ kind }) must be "simple" or "diff", got ${JSON.stringify(kind)}.`);
+  }
   const shiftOpts: Record<string, unknown> = {};
   if (options.by !== undefined) shiftOpts["by"] = options.by;
   if (options.orderBy !== undefined) shiftOpts["orderBy"] = options.orderBy;
 
   return (frame) =>
-    frame
+    requireFrame<S>(frame, "ts.returns")
       .untyped()
       .assign((r) => ({
         [as]: kind === "diff" ? r[value]!.diff(periods, shiftOpts as never) : r[value]!.pctChange(periods, shiftOpts as never),
@@ -205,6 +237,12 @@ function zscoreImpl<
   const options = requireOptions<ZScoreOptions<S, K, As>>(rawOptions, "ts.zscore");
   const value = requireKey(options.value, "ts.zscore({ value })");
   const as = requireKey(options.as ?? `${value}_zscore`, "ts.zscore({ as })");
+  if (options.window !== undefined && options.rows !== undefined) {
+    fail("E-TYPE", "ts.zscore() accepts either `window` or `rows`, not both.");
+  }
+  if (options.window === undefined && options.rows === undefined) {
+    fail("E-TYPE", "ts.zscore() requires either `window` or `rows`.");
+  }
   const rollOpts: Record<string, unknown> = options.window !== undefined
     ? {
         window: options.window,
@@ -219,7 +257,7 @@ function zscoreImpl<
   if (options.minPeriods !== undefined) rollOpts["minPeriods"] = options.minPeriods;
 
   return (frame) =>
-    frame
+    requireFrame<S>(frame, "ts.zscore")
       .untyped()
       .assign((r) => {
         const col = r[value]!;
@@ -249,9 +287,12 @@ function vwapImpl<
   const price = requireKey(options.price, "ts.vwap({ price })");
   const size = requireKey(options.size, "ts.vwap({ size })");
   const as = requireKey(options.as ?? "vwap", "ts.vwap({ as })");
+  if (options.window !== undefined && options.rows !== undefined) {
+    fail("E-TYPE", "ts.vwap() accepts at most one of `window` or `rows`, not both.");
+  }
 
   return (frame) =>
-    frame
+    requireFrame<S>(frame, "ts.vwap")
       .untyped()
       .assign((r) => {
         const w = r[price]!.wavg(r[size]!);
@@ -303,7 +344,7 @@ function lagFeaturesImpl<
 >(rawOptions: LagFeaturesOptions<S, K, Lags, Prefix>): FrameFn<S, LagFeaturesSchema<S, K, Lags, Prefix>> {
   const options = requireOptions<LagFeaturesOptions<S, K, Lags, Prefix>>(rawOptions, "ts.lagFeatures");
   const value = requireKey(options.value, "ts.lagFeatures({ value })");
-  const prefix = (options.prefix ?? `${value}_lag`) as string;
+  const prefix = requirePrefix(options.prefix, `${value}_lag`, "ts.lagFeatures");
   if (!Array.isArray(options.lags) || !options.lags.length) {
     throw new ChdfError("E-TYPE", "ts.lagFeatures({ lags }) requires at least one lag offset.");
   }
@@ -318,7 +359,7 @@ function lagFeaturesImpl<
   if (options.orderBy !== undefined) shiftOpts["orderBy"] = options.orderBy;
 
   return (frame: Frame<S>) =>
-    frame
+    requireFrame<S>(frame, "ts.lagFeatures")
       .untyped()
       .assign((r) => {
         const out: Record<string, unknown> = {};

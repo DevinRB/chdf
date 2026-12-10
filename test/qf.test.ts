@@ -2892,5 +2892,87 @@ test("L11 [fixture]: Decision 0132 (#397) qf.stressGrid computes multi-factor Ta
   assert.throws(() => stressGrid(hold, scen, { delta: "delta", equityShockPct: "eq" }), /marketValue/);
 });
 
+test("§5.6 [fixture]: packs/qf validates Frame arguments across direct functions and FrameFn closures (#412), bsGreeks missing opts, and non-string prefix", () => {
+  const expectTypeErr = (fn: () => unknown, pattern?: RegExp): void => {
+    assert.throws(fn, (err: unknown) => {
+      assert.ok(err instanceof ChdfError, `expected ChdfError, got ${String(err)}`);
+      assert.equal(err.code, "E-TYPE", `expected E-TYPE, got ${err.code}: ${err.message}`);
+      if (pattern) assert.match(err.message, pattern);
+      return true;
+    });
+  };
+
+  const f = tableRef(DB, "qf_val_dummy", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    px: t.Float64,
+    bid: t.Float64,
+    ask: t.Float64,
+    scenario: t.String,
+    mv: t.Float64,
+  });
+  const badFrames: unknown[] = [undefined, null, 123, "frame", {}, []];
+
+  // 1. Direct Frame-taking functions reject non-Frame args with E-TYPE
+  for (const bad of badFrames) {
+    expectTypeErr(() => executionVsMid(bad as never, f), /Frame/);
+    expectTypeErr(() => executionVsMid(f, bad as never), /Frame/);
+    expectTypeErr(() => stressGrid(bad as never, f), /Frame/);
+    expectTypeErr(() => stressGrid(f, bad as never), /Frame/);
+  }
+
+  // 2. All 15 FrameFn closures (including all-constant solver configs) reject non-Frame args with E-TYPE
+  type ValS = {
+    readonly sym: { readonly dtype: any; readonly nullable: false };
+    readonly ts: { readonly dtype: any; readonly nullable: false };
+    readonly px: { readonly dtype: any; readonly nullable: false };
+    readonly bid: { readonly dtype: any; readonly nullable: false };
+    readonly ask: { readonly dtype: any; readonly nullable: false };
+  };
+  const frameFns: readonly ((frame: unknown) => unknown)[] = [
+    withBsGreeks({ spot: 100, strike: 100, rate: 0.05, vol: 0.2, time: 1 }) as never,
+    solveRoot({ f: (_r, x) => x.sub(2), initial: 1 }) as never,
+    impliedVol({ price: 10, spot: 100, strike: 100, rate: 0.05, time: 1 }) as never,
+    drawdown<ValS, "px">({ value: "px", orderBy: "ts" }) as never,
+    realizedVol<ValS, "px">({ price: "px", orderBy: "ts" }) as never,
+    volRegime<ValS, "px">({ price: "px", orderBy: "ts" }) as never,
+    parkinsonVol<ValS, "ask", "bid">({ high: "ask", low: "bid", orderBy: "ts" }) as never,
+    bondYtm({ price: 100, couponRate: 0.05, maturity: 5 }) as never,
+    zSpread({ price: 100, couponRate: 0.05, maturity: 5, zeroRate: 0.03 }) as never,
+    zSpread({ price: 100, cashFlows: [{ time: 1, cashFlow: 105, zeroRate: 0.03 }] }) as never,
+    volTargetWeights<ValS, "px">({ price: "px", by: "sym", on: "ts" }) as never,
+    rollingBeta<ValS, "px", "bid">({ assetReturn: "px", factorReturn: "bid", orderBy: "ts" }) as never,
+    cvar<ValS, "px">({ returns: "px" }) as never,
+    maxDrawdownDuration<ValS, "px">({ value: "px", orderBy: "ts" }) as never,
+    portfolioReturns<ValS, "px", "bid", "ts">({ returns: "px", weight: "bid", asset: "sym", on: "ts" }) as never,
+    mertonInvert({ equityValue: 50, equityVol: 0.4, debt: 80, rate: 0.05, time: 1 }) as never,
+  ];
+  for (const fn of frameFns) {
+    for (const bad of badFrames) {
+      expectTypeErr(() => fn(bad), /Frame/);
+    }
+  }
+
+  // 3. bsGreeks missing/null opts and invalid kind throw E-TYPE (never raw TypeError)
+  expectTypeErr(() => (bsGreeks as () => unknown)());
+  expectTypeErr(() => bsGreeks(undefined as never));
+  expectTypeErr(() => bsGreeks(null as never));
+  expectTypeErr(() => bsGreeks({ spot: 100, strike: 100, rate: 0.05, vol: 0.2, time: 1, kind: 123 as never }));
+
+  // 4. Non-string prefix rejected across all prefix-accepting qf exports
+  for (const badPrefix of [123, null, true, {}]) {
+    expectTypeErr(() => withBsGreeks({ spot: 100, strike: 100, rate: 0.05, vol: 0.2, time: 1, prefix: badPrefix as never }), /prefix/);
+    expectTypeErr(() => drawdown<ValS, "px">({ value: "px", prefix: badPrefix as never }), /prefix/);
+    expectTypeErr(() => volRegime<ValS, "px">({ price: "px", prefix: badPrefix as never }), /prefix/);
+    expectTypeErr(() => volTargetWeights<ValS, "px">({ price: "px", by: "sym", on: "ts", prefix: badPrefix as never }), /prefix/);
+    expectTypeErr(() => rollingBeta<ValS, "px", "bid">({ assetReturn: "px", factorReturn: "bid", prefix: badPrefix as never }), /prefix/);
+    expectTypeErr(() => cvar<ValS, "px">({ returns: "px", prefix: badPrefix as never }), /prefix/);
+    expectTypeErr(() => maxDrawdownDuration<ValS, "px">({ value: "px", prefix: badPrefix as never }), /prefix/);
+    expectTypeErr(() => portfolioReturns<ValS, "px", "bid", "ts">({ returns: "px", weight: "bid", asset: "sym", on: "ts", prefix: badPrefix as never }), /prefix/);
+    expectTypeErr(() => mertonInvert({ equityValue: 50, equityVol: 0.4, debt: 80, rate: 0.05, time: 1, prefix: badPrefix as never }), /prefix/);
+    expectTypeErr(() => stressGrid(f, f, { prefix: badPrefix as never }), /prefix/);
+  }
+});
+
 
 

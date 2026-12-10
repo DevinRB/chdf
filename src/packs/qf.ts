@@ -51,7 +51,7 @@ import { Ex, ascSpec, count as countImpl, isDeferred, literal, typeSpec, when as
 import { loadExpr } from "../load.ts";
 import { given, takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
-import { checkNumericExpr, isDecimalCol, requireCol, requireColOrConst } from "./_cols.ts";
+import { checkNumericExpr, isDecimalCol, requireCol, requireColOrConst, requireFrame, requirePrefix } from "./_cols.ts";
 import type {
   PackAsofSchema,
   PackAssign,
@@ -1560,6 +1560,9 @@ function bsParts(opts: BsOptions) {
     if (kind === "call") return callExpr;
     if (kind === "put") return putExpr;
     if (typeof kind === "string") fail("E-TYPE", `kind must be "call", "put", or a string expression, got ${JSON.stringify(kind)}.`);
+    if (!kind || typeof kind !== "object" || typeof (kind as { eq?: unknown }).eq !== "function") {
+      fail("E-TYPE", 'kind must be "call", "put", or a string expression.');
+    }
     const isCall = (kind as unknown as { eq(v: string): Expr<TBool, boolean> }).eq("call");
     return when([[isCall, callExpr]], putExpr) as unknown as QfFloatExpr;
   };
@@ -1590,6 +1593,7 @@ export const bsGreeks: (opts: BsGreeksOptions) => BsGreeks = takes(
   "qf.bsGreeks",
   "1 spot strike rate vol time kind dividend convention",
   (opts: BsGreeksOptions): BsGreeks => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.bsGreeks() takes an options record.");
     const convention = opts.convention ?? "math";
     if (convention !== "math" && convention !== "desk") {
       fail("E-TYPE", `qf.bsGreeks({ convention }) must be "math" or "desk", got ${JSON.stringify(convention)}.`);
@@ -1669,7 +1673,7 @@ export const withBsGreeks: <
     }
     const desk = convention === "desk";
     const kindSpec = opts.kind ?? "call";
-    const prefix = opts.prefix ?? "";
+    const prefix = requirePrefix(opts.prefix, "qf.withBsGreeks");
     const outPrice = ident(`${prefix}price`);
     const outDelta = ident(`${prefix}delta`);
     const outGamma = ident(`${prefix}gamma`);
@@ -1709,6 +1713,7 @@ export const withBsGreeks: <
     const sNd2 = "__qf_bs_nd2";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.withBsGreeks");
       requireColOrConst(frame, opts.spot, { numeric: true, caller: "qf.withBsGreeks", label: "spot" });
       requireColOrConst(frame, opts.strike, { numeric: true, caller: "qf.withBsGreeks", label: "strike" });
       requireColOrConst(frame, opts.rate, { numeric: true, caller: "qf.withBsGreeks", label: "rate" });
@@ -1940,7 +1945,7 @@ export const solveRoot: <
     const scratchStep = "__qf_root_step";
 
     return ((frame: Frame<S>) => {
-      let cur: Frame<DynamicSchema> = frame.untyped();
+      let cur: Frame<DynamicSchema> = (requireFrame(frame, "qf.solveRoot") as Frame<S>).untyped();
 
       cur = cur
         .assign((r) => {
@@ -2081,6 +2086,7 @@ export const impliedVol: <
     const sStep = "__qf_iv_step";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.impliedVol");
       requireColOrConst(frame, opts.price, { numeric: true, caller: "qf.impliedVol", label: "price" });
       requireColOrConst(frame, opts.spot, { numeric: true, caller: "qf.impliedVol", label: "spot" });
       requireColOrConst(frame, opts.strike, { numeric: true, caller: "qf.impliedVol", label: "strike" });
@@ -2249,6 +2255,8 @@ export const executionVsMid: <
     quotes: R,
     opts: ExecutionVsMidOptions<On, RS, P, B, A> = {},
   ): Frame<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>> => {
+    requireFrame(trades, "qf.executionVsMid", "trades", { serverOnly: true });
+    requireFrame(quotes, "qf.executionVsMid", "quotes", { serverOnly: true });
     const on = opts.on ?? "sym";
     const time = opts.time ?? ["ts", "ts"];
     const priceCol = ident(opts.price ?? "px");
@@ -2258,7 +2266,12 @@ export const executionVsMid: <
     const tieBreak = opts.tieBreak ?? "unique";
 
     const onList = Array.isArray(on) ? on.map(ident) : [ident(on as string)];
-    const [leftTime, rightTime] = typeof time === "string" ? [ident(time), ident(time)] : [ident(time[0]), ident(time[1])];
+    const [leftTime, rightTime] =
+      typeof time === "string"
+        ? [ident(time), ident(time)]
+        : Array.isArray(time) && time.length === 2
+          ? [ident(time[0]), ident(time[1])]
+          : fail("E-TYPE", "qf.executionVsMid({ time }) must be a column name or [leftTime, rightTime] pair.");
     for (const c of onList) {
       requireCol(trades, c, { caller: "qf.executionVsMid", label: "on" });
       requireCol(quotes, c, { caller: "qf.executionVsMid", label: "on" });
@@ -2356,14 +2369,15 @@ export const drawdown: <
   >(opts: DrawdownOptions<S, K, Prefix>): FrameFn<S, DrawdownSchema<S, K, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.drawdown() takes an options record.");
     const valCol = ident(opts.value);
-    const prefix = opts.prefix ?? "";
-    const peakName = `${prefix}peak`;
-    const ddName = `${prefix}drawdown`;
-    const ddPctName = `${prefix}drawdown_pct`;
+    const prefix = requirePrefix(opts.prefix, "qf.drawdown");
+    const peakName = ident(`${prefix}peak`);
+    const ddName = ident(`${prefix}drawdown`);
+    const ddPctName = ident(`${prefix}drawdown_pct`);
     const byList = opts.by === undefined ? undefined : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
     const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.drawdown");
       const valMeta = requireCol(frame, valCol, { numeric: true, caller: "qf.drawdown", label: "value" });
       if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.drawdown", label: "by" });
       if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.drawdown", label: "on" });
@@ -2446,6 +2460,7 @@ export const realizedVol: <
     const scratchMeanSq = "__qf_mean_ret_sq";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.realizedVol");
       requireCol(frame, priceCol, { numeric: true, caller: "qf.realizedVol", label: "price" });
       if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.realizedVol", label: "by" });
       if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.realizedVol", label: "on" });
@@ -2856,7 +2871,7 @@ export const volRegime: <
     if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
       fail("E-TYPE", `qf.volRegime({ annualize }) must be a positive finite number, got ${String(annualize)}.`);
     }
-    const prefix = opts.prefix ?? "";
+    const prefix = requirePrefix(opts.prefix, "qf.volRegime");
     const rvDailyName = ident(`${prefix}rv_daily`);
     const rvSlowName = ident(`${prefix}rv_slow`);
     const trName = ident(`${prefix}trend_ratio`);
@@ -2876,6 +2891,7 @@ export const volRegime: <
     const sSum1 = "__qf_vr_sum1";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.volRegime");
       requireCol(frame, priceCol, { numeric: true, caller: "qf.volRegime", label: "price" });
       if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.volRegime", label: "by" });
       if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.volRegime", label: "on" });
@@ -3003,6 +3019,7 @@ export const parkinsonVol: <
     const sMean = "__qf_pk_mean";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.parkinsonVol");
       requireCol(frame, highCol, { numeric: true, caller: "qf.parkinsonVol", label: "high" });
       requireCol(frame, lowCol, { numeric: true, caller: "qf.parkinsonVol", label: "low" });
       if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.parkinsonVol", label: "by" });
@@ -3308,6 +3325,7 @@ function solveFixedBondYield<S extends Schema = DynamicSchema, Out extends Schem
   const sDfx = "__qf_by_dfx";
 
   return ((frame: Frame<S>) => {
+    requireFrame(frame, cfg.caller);
     requireColOrConst(frame, cfg.price, { numeric: true, caller: cfg.caller, label: "price" });
     requireColOrConst(frame, cfg.couponRate, { numeric: true, caller: cfg.caller, label: "couponRate" });
     requireColOrConst(frame, cfg.maturity, { numeric: true, caller: cfg.caller, label: "maturity" });
@@ -3821,6 +3839,7 @@ export const zSpread: <
       const idxLit = lit(indices, t.Array(t.Int64)) as unknown as QfIntArrExpr;
 
       return ((frame: Frame<S>) => {
+        requireFrame(frame, "qf.zSpread");
         requireColOrConst(frame, opts.price, { numeric: true, caller: "qf.zSpread", label: "price" });
         for (let i = 0; i < flows.length; i++) {
           const cf = flows[i]!;
@@ -4298,7 +4317,7 @@ export const volTargetWeights: <
       fail("E-TYPE", `qf.volTargetWeights({ lagWeights }) must be a non-negative integer, got ${String(lagWeights)}.`);
     }
 
-    const prefix = opts.prefix ?? "";
+    const prefix = requirePrefix(opts.prefix, "qf.volTargetWeights");
     const volCol = ident(`${prefix}vol`);
     const rawCol = ident(`${prefix}raw_weight`);
     const weightCol = ident(`${prefix}weight`);
@@ -4315,6 +4334,7 @@ export const volTargetWeights: <
     const orderSpec = opts.orderBy ?? (opts.on !== undefined ? [asc(ident(opts.on as string))] : [asc(timeCol)]);
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.volTargetWeights", undefined, { serverOnly: true });
       if (priceCol !== undefined) {
         requireCol(frame, priceCol, { numeric: true, caller: "qf.volTargetWeights", label: "price" });
       } else {
@@ -4535,7 +4555,7 @@ export const rollingBeta: <
     if (!Number.isSafeInteger(minPeriods) || minPeriods < 2) {
       fail("E-TYPE", `qf.rollingBeta({ minPeriods }) must be an integer >= 2, got ${String(minPeriods)}.`);
     }
-    const prefix = opts.prefix ?? "";
+    const prefix = requirePrefix(opts.prefix, "qf.rollingBeta");
     const betaCol = ident(`${prefix}beta`);
     const alphaCol = ident(`${prefix}alpha`);
     const residCol = ident(`${prefix}residual`);
@@ -4554,6 +4574,7 @@ export const rollingBeta: <
     const sSumN = "__qf_rb_sn";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.rollingBeta");
       requireCol(frame, assetCol, { numeric: true, caller: "qf.rollingBeta", label: "assetReturn" });
       requireCol(frame, factorCol, { numeric: true, caller: "qf.rollingBeta", label: "factorReturn" });
       if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.rollingBeta", label: "by" });
@@ -4797,7 +4818,7 @@ export const cvar: <
       fail("E-TYPE", `qf.cvar({ approx }) must be a boolean, got ${String(opts.approx)}.`);
     }
     const byList = opts.by === undefined ? [] : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
-    const prefix = opts.prefix ?? "";
+    const prefix = requirePrefix(opts.prefix, "qf.cvar");
     const varOut = ident(`${prefix}var`);
     const cvarOut = ident(`${prefix}cvar`);
     const tailObsOut = ident(`${prefix}tail_obs`);
@@ -4806,6 +4827,7 @@ export const cvar: <
     const sQ = "__qf_cvar_q";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.cvar");
       requireCol(frame, retCol, { numeric: true, caller: "qf.cvar", label: "returns" });
       for (const c of byList) requireCol(frame, c, { caller: "qf.cvar", label: "by" });
 
@@ -4964,7 +4986,7 @@ export const maxDrawdownDuration: <
   ): FrameFn<S, MaxDrawdownDurationSchema<S, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.maxDrawdownDuration() takes an options record.");
     const valCol = ident(opts.value);
-    const prefix = opts.prefix ?? "";
+    const prefix = requirePrefix(opts.prefix, "qf.maxDrawdownDuration");
     const uwCol = ident(`${prefix}underwater_bars`);
     const maxUwCol = ident(`${prefix}max_underwater_bars`);
     const byList = opts.by === undefined ? undefined : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
@@ -4976,6 +4998,7 @@ export const maxDrawdownDuration: <
     const sPkIdx = "__qf_mdd_pk_idx";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.maxDrawdownDuration");
       requireCol(frame, valCol, { numeric: true, caller: "qf.maxDrawdownDuration", label: "value" });
       if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.maxDrawdownDuration", label: "by" });
       if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.maxDrawdownDuration", label: "on" });
@@ -5103,7 +5126,7 @@ export const portfolioReturns: <
       fail("E-TYPE", `qf.portfolioReturns({ annualize }) must be a positive finite number, got ${String(annualize)}.`);
     }
 
-    const prefix = opts.prefix ?? "";
+    const prefix = requirePrefix(opts.prefix, "qf.portfolioReturns");
     const grossCol = ident(`${prefix}gross_return`);
     const turnCol = ident(`${prefix}turnover`);
     const costCol = ident(`${prefix}cost`);
@@ -5135,6 +5158,7 @@ export const portfolioReturns: <
     const costFactor = costBps / 10_000;
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.portfolioReturns", undefined, { serverOnly: true });
       requireCol(frame, retCol, { numeric: true, caller: "qf.portfolioReturns", label: "returns" });
       requireCol(frame, weightCol, { numeric: true, caller: "qf.portfolioReturns", label: "weight" });
       for (const c of assetList) requireCol(frame, c, { caller: "qf.portfolioReturns", label: "asset" });
@@ -5351,7 +5375,7 @@ export const mertonInvert: <
     if (typeof nullOnNonConverged !== "boolean") {
       fail("E-TYPE", `qf.mertonInvert({ nullOnNonConverged }) must be a boolean, got ${typeof nullOnNonConverged}.`);
     }
-    const prefix = opts.prefix ?? "";
+    const prefix = requirePrefix(opts.prefix, "qf.mertonInvert");
     const outAssetVal = ident(`${prefix}asset_value`);
     const outAssetVol = ident(`${prefix}asset_vol`);
     const outDd = ident(`${prefix}distance_to_default`);
@@ -5384,6 +5408,7 @@ export const mertonInvert: <
     const sValid = "__qf_mi_ok";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.mertonInvert");
       requireColOrConst(frame, opts.equityValue, { numeric: true, caller: "qf.mertonInvert", label: "equityValue" });
       requireColOrConst(frame, opts.equityVol, { numeric: true, caller: "qf.mertonInvert", label: "equityVol" });
       requireColOrConst(frame, opts.debt, { numeric: true, caller: "qf.mertonInvert", label: "debt" });
@@ -5609,6 +5634,8 @@ export const stressGrid: <
     scenarios: R,
     opts: StressGridOptions<GroupBy, Prefix, RS> = {},
   ): Frame<StressGridSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, GroupBy, Prefix, RS>> => {
+    requireFrame(holdings, "qf.stressGrid", "holdings");
+    requireFrame(scenarios, "qf.stressGrid", "scenarios");
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.stressGrid() takes an options record.");
     if (opts.marketValue !== undefined && opts.notional !== undefined) {
       fail("E-TYPE", "qf.stressGrid() accepts at most one of `marketValue` or `notional`.");
@@ -5646,7 +5673,7 @@ export const stressGrid: <
         : Array.isArray(opts.groupBy)
           ? opts.groupBy.map(ident)
           : [ident(opts.groupBy as string)];
-    const prefix = opts.prefix ?? "";
+    const prefix = requirePrefix(opts.prefix, "qf.stressGrid");
     const suffix = opts.suffix ?? "_scenario";
 
     requireCol(scenarios, scenarioCol, { caller: "qf.stressGrid", label: "scenario" });

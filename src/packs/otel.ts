@@ -35,6 +35,7 @@ import { ascSpec, count as countImpl, descSpec, literal, ranking, when as whenIm
 import { takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { fixedDuration } from "../value.ts";
+import { checkNumericExpr, requireFrame } from "./_cols.ts";
 import type { PackNumExpr, PackStrExpr } from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
@@ -197,6 +198,17 @@ function byListOf(by: string | readonly string[] | undefined, fallback: readonly
   return Array.isArray(by) ? by.map(ident) : [ident(by as string)];
 }
 
+const TRACE_COLS = "time traceId spanId parentSpanId service spanName duration durationUnit status errorCode";
+const LOG_COLS = "time traceId spanId service severityText severityNumber";
+
+function requireErrorCode(val: unknown, caller: string): string {
+  const code = val ?? "STATUS_CODE_ERROR";
+  if (typeof code !== "string") {
+    fail("E-TYPE", `${caller}({ errorCode }) must be a string, got ${code === null ? "null" : typeof code}.`);
+  }
+  return code;
+}
+
 function errorPred(r: Readonly<Record<string, unknown>>, statusCol: string, errorCode: string): Expr<TBool, boolean> {
   const col = r[statusCol] as { cast(type: unknown): { eq(v: string): Expr<TBool, boolean> } };
   return col.cast(t.String).eq(errorCode);
@@ -207,51 +219,59 @@ function errorPred(r: Readonly<Record<string, unknown>>, statusCol: string, erro
 // ---------------------------------------------------------------------------
 
 /** Standard OpenTelemetry trace table role overlay (`eventTime`, unique `(TraceId, SpanId)` `entityKeys`, non-additive `Duration`). */
-export const traceRoles: (opts?: OtelTraceColumns) => ScopedRoles<never> = takes("otel.traceRoles", 1, (opts: OtelTraceColumns = {}): ScopedRoles<never> => {
-  const timeCol = ident(opts.time ?? "Timestamp");
-  const traceIdCol = ident(opts.traceId ?? "TraceId");
-  const spanIdCol = ident(opts.spanId ?? "SpanId");
-  const durationCol = ident(opts.duration ?? "Duration");
-  const unit = opts.durationUnit ?? "ns";
-  unitScale(unit, "otel.traceRoles");
-  return Object.freeze({
-    eventTime: timeCol,
-    entityKeys: Object.freeze([traceIdCol, spanIdCol]),
-    uniqueKeys: true as const,
-    measures: Object.freeze([
-      Object.freeze([
-        durationCol,
-        Object.freeze({
-          kind: "nonAdditive" as const,
-          unit,
-          reason: "Span durations are per-span latencies and are not additive across spans.",
-        }),
-      ] as const),
-    ]),
-  });
-});
+export const traceRoles: (opts?: OtelTraceColumns) => ScopedRoles<never> = takes(
+  "otel.traceRoles",
+  `1 ${TRACE_COLS}`,
+  (opts: OtelTraceColumns = {}): ScopedRoles<never> => {
+    const timeCol = ident(opts.time ?? "Timestamp");
+    const traceIdCol = ident(opts.traceId ?? "TraceId");
+    const spanIdCol = ident(opts.spanId ?? "SpanId");
+    const durationCol = ident(opts.duration ?? "Duration");
+    const unit = opts.durationUnit ?? "ns";
+    unitScale(unit, "otel.traceRoles");
+    return Object.freeze({
+      eventTime: timeCol,
+      entityKeys: Object.freeze([traceIdCol, spanIdCol]),
+      uniqueKeys: true as const,
+      measures: Object.freeze([
+        Object.freeze([
+          durationCol,
+          Object.freeze({
+            kind: "nonAdditive" as const,
+            unit,
+            reason: "Span durations are per-span latencies and are not additive across spans.",
+          }),
+        ] as const),
+      ]),
+    });
+  },
+);
 
 /** Standard OpenTelemetry log table role overlay (`eventTime`, `entityKeys`). */
-export const logRoles: (opts?: OtelLogColumns) => ScopedRoles<never> = takes("otel.logRoles", 1, (opts: OtelLogColumns = {}): ScopedRoles<never> => {
-  const timeCol = ident(opts.time ?? "Timestamp");
-  const serviceCol = ident(opts.service ?? "ServiceName");
-  return Object.freeze({
-    eventTime: timeCol,
-    entityKeys: Object.freeze([serviceCol]),
-  });
-});
+export const logRoles: (opts?: OtelLogColumns) => ScopedRoles<never> = takes(
+  "otel.logRoles",
+  `1 ${LOG_COLS}`,
+  (opts: OtelLogColumns = {}): ScopedRoles<never> => {
+    const timeCol = ident(opts.time ?? "Timestamp");
+    const serviceCol = ident(opts.service ?? "ServiceName");
+    return Object.freeze({
+      eventTime: timeCol,
+      entityKeys: Object.freeze([serviceCol]),
+    });
+  },
+);
 
 /** Assign a `Float64` millisecond duration column (`duration_ms` by default) from raw span `Duration` (default `ns`). */
 export const withDurationMs: <S extends Schema = DynamicSchema>(opts?: WithDurationMsOptions) => FrameFn<S, DynamicSchema> = takes(
   "otel.withDurationMs",
-  1,
+  "1 duration unit as",
   <S extends Schema = DynamicSchema>(opts: WithDurationMsOptions = {}): FrameFn<S, DynamicSchema> => {
     const durationCol = ident(opts.duration ?? "Duration");
     const outCol = ident(opts.as ?? "duration_ms");
     const unit = opts.unit ?? "ns";
     unitScale(unit, "otel.withDurationMs");
     return ((frame: Frame<S>) =>
-      frame
+      (requireFrame(frame, "otel.withDurationMs") as Frame<S>)
         .untyped()
         .assign((r) => ({
           [outCol]: durationMsExpr(r[durationCol]!, unit, "otel.withDurationMs"),
@@ -267,11 +287,11 @@ export const withDurationMs: <S extends Schema = DynamicSchema>(opts?: WithDurat
 /** Filter to root spans (`ParentSpanId == ''` or `NULL`). */
 export const rootSpans: <S extends Schema = DynamicSchema>(opts?: RootSpansOptions) => FrameFn<S, S> = takes(
   "otel.rootSpans",
-  1,
+  "1 parentSpanId",
   <S extends Schema = DynamicSchema>(opts: RootSpansOptions = {}): FrameFn<S, S> => {
     const parentCol = ident(opts.parentSpanId ?? "ParentSpanId");
     return ((frame: Frame<S>) =>
-      frame
+      (requireFrame(frame, "otel.rootSpans") as Frame<S>)
         .untyped()
         .filter((r) => {
           const p = r[parentCol]!;
@@ -284,12 +304,12 @@ export const rootSpans: <S extends Schema = DynamicSchema>(opts?: RootSpansOptio
 /** Filter to error spans (`StatusCode == 'STATUS_CODE_ERROR'`). */
 export const errorSpans: <S extends Schema = DynamicSchema>(opts?: ErrorSpansOptions) => FrameFn<S, S> = takes(
   "otel.errorSpans",
-  1,
+  "1 status errorCode",
   <S extends Schema = DynamicSchema>(opts: ErrorSpansOptions = {}): FrameFn<S, S> => {
     const statusCol = ident(opts.status ?? "StatusCode");
-    const errorCode = opts.errorCode ?? "STATUS_CODE_ERROR";
+    const errorCode = requireErrorCode(opts.errorCode, "otel.errorSpans");
     return ((frame: Frame<S>) =>
-      frame
+      (requireFrame(frame, "otel.errorSpans") as Frame<S>)
         .untyped()
         .filter((r) => errorPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCode))
         .typed<S>()) as FrameFn<S, S>;
@@ -302,7 +322,7 @@ export const errorSpans: <S extends Schema = DynamicSchema>(opts?: ErrorSpansOpt
  */
 export const slowSpans: <S extends Schema = DynamicSchema>(opts: SlowSpansOptions) => FrameFn<S, DynamicSchema> = takes(
   "otel.slowSpans",
-  1,
+  `1 ${TRACE_COLS} thresholdMs limit perService`,
   <S extends Schema = DynamicSchema>(opts: SlowSpansOptions): FrameFn<S, DynamicSchema> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "otel.slowSpans() takes an options record.");
     if (typeof opts.thresholdMs !== "number" || !Number.isFinite(opts.thresholdMs) || opts.thresholdMs < 0) {
@@ -322,7 +342,7 @@ export const slowSpans: <S extends Schema = DynamicSchema>(opts: SlowSpansOption
     unitScale(unit, "otel.slowSpans");
 
     return ((frame: Frame<S>) => {
-      let cur = frame
+      let cur = (requireFrame(frame, "otel.slowSpans") as Frame<S>)
         .untyped()
         .assign((r) => ({
           duration_ms: durationMsExpr(r[durationCol]!, unit, "otel.slowSpans"),
@@ -363,13 +383,13 @@ export const slowSpans: <S extends Schema = DynamicSchema>(opts: SlowSpansOption
  */
 export const redMetrics: <S extends Schema = DynamicSchema>(opts?: RedMetricsOptions) => FrameFn<S, DynamicSchema> = takes(
   "otel.redMetrics",
-  1,
+  `1 ${TRACE_COLS} every tz bucketAs by`,
   <S extends Schema = DynamicSchema>(opts: RedMetricsOptions = {}): FrameFn<S, DynamicSchema> => {
     const timeCol = ident(opts.time ?? "Timestamp");
     const serviceCol = ident(opts.service ?? "ServiceName");
     const durationCol = ident(opts.duration ?? "Duration");
     const statusCol = ident(opts.status ?? "StatusCode");
-    const errorCode = opts.errorCode ?? "STATUS_CODE_ERROR";
+    const errorCode = requireErrorCode(opts.errorCode, "otel.redMetrics");
     const unit = opts.durationUnit ?? "ns";
     unitScale(unit, "otel.redMetrics");
     const every = opts.every ?? "1m";
@@ -381,7 +401,7 @@ export const redMetrics: <S extends Schema = DynamicSchema>(opts?: RedMetricsOpt
     const floorOpts = opts.tz ? { tz: opts.tz } : undefined;
 
     return ((frame: Frame<S>) => {
-      const prepared = frame
+      const prepared = (requireFrame(frame, "otel.redMetrics") as Frame<S>)
         .untyped()
         .assign((r) => ({
           [bucketCol]: floorOpts
@@ -424,26 +444,40 @@ export const redMetrics: <S extends Schema = DynamicSchema>(opts?: RedMetricsOpt
  * `satisfied` is non-error and `duration_ms <= targetMs`, and `tolerated` is non-error and `targetMs < duration_ms <= 4 * targetMs`.
  * Composes directly inside `.agg(...)` or `.groupBy(...).agg(...)`.
  */
-export const apdex: (opts: ApdexOptions) => Agg<TFloat, true> = takes("otel.apdex", 1, (opts: ApdexOptions): Agg<TFloat, true> => {
-  if (!opts || typeof opts !== "object") fail("E-TYPE", "otel.apdex() takes an options record.");
-  if (typeof opts.targetMs !== "number" || !Number.isFinite(opts.targetMs) || opts.targetMs <= 0) {
-    fail("E-TYPE", `otel.apdex({ targetMs }) must be a positive finite number, got ${String(opts.targetMs)}.`);
-  }
-  const dMs = durationMsExpr(opts.duration as unknown as { cast(type: unknown): Expr<TFloat, boolean> }, opts.unit, "otel.apdex");
-  const errorCode = opts.errorCode ?? "STATUS_CODE_ERROR";
-  const okPred = opts.status
-    ? (opts.status as unknown as { cast(type: unknown): { ne(v: string): Expr<TBool, boolean> } }).cast(t.String).ne(errorCode)
-    : undefined;
-  const satBase = dMs.le(opts.targetMs);
-  const tolBase = dMs.gt(opts.targetMs).and(dMs.le(opts.targetMs * 4));
-  const satPred = okPred ? okPred.and(satBase) : satBase;
-  const tolPred = okPred ? okPred.and(tolBase) : tolBase;
+export const apdex: (opts: ApdexOptions) => Agg<TFloat, true> = takes(
+  "otel.apdex",
+  "1 duration targetMs unit status errorCode",
+  (opts: ApdexOptions): Agg<TFloat, true> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "otel.apdex() takes an options record.");
+    if (typeof opts.targetMs !== "number" || !Number.isFinite(opts.targetMs) || opts.targetMs <= 0) {
+      fail("E-TYPE", `otel.apdex({ targetMs }) must be a positive finite number, got ${String(opts.targetMs)}.`);
+    }
+    if (!opts.duration || typeof opts.duration !== "object" || typeof (opts.duration as { cast?: unknown }).cast !== "function") {
+      fail("E-TYPE", "otel.apdex({ duration }) must be a bound numeric expression (e.g. r.Duration).");
+    }
+    checkNumericExpr(opts.duration, "otel.apdex({ duration })");
+    if (
+      opts.status !== undefined &&
+      (!opts.status || typeof opts.status !== "object" || typeof (opts.status as { cast?: unknown }).cast !== "function")
+    ) {
+      fail("E-TYPE", "otel.apdex({ status }) must be a bound expression (e.g. r.StatusCode).");
+    }
+    const dMs = durationMsExpr(opts.duration as unknown as { cast(type: unknown): Expr<TFloat, boolean> }, opts.unit, "otel.apdex");
+    const errorCode = requireErrorCode(opts.errorCode, "otel.apdex");
+    const okPred = opts.status
+      ? (opts.status as unknown as { cast(type: unknown): { ne(v: string): Expr<TBool, boolean> } }).cast(t.String).ne(errorCode)
+      : undefined;
+    const satBase = dMs.le(opts.targetMs);
+    const tolBase = dMs.gt(opts.targetMs).and(dMs.le(opts.targetMs * 4));
+    const satPred = okPred ? okPred.and(satBase) : satBase;
+    const tolPred = okPred ? okPred.and(tolBase) : tolBase;
 
-  const satisfied = count().where(satPred).cast(t.Float64);
-  const tolerated = count().where(tolPred).cast(t.Float64);
-  const total = count().cast(t.Float64);
-  return satisfied.add(tolerated.mul(0.5)).div(total) as unknown as Agg<TFloat, true>;
-});
+    const satisfied = count().where(satPred).cast(t.Float64);
+    const tolerated = count().where(tolPred).cast(t.Float64);
+    const total = count().cast(t.Float64);
+    return satisfied.add(tolerated.mul(0.5)).div(total) as unknown as Agg<TFloat, true>;
+  },
+);
 
 /**
  * Compute SLO compliance & error budget burn (`total`, `good`, `bad`, `sli`, `error_budget_remaining`, `burn_rate`)
@@ -451,7 +485,7 @@ export const apdex: (opts: ApdexOptions) => Agg<TFloat, true> = takes("otel.apde
  */
 export const sloSummary: <S extends Schema = DynamicSchema>(opts?: SloSummaryOptions) => FrameFn<S, DynamicSchema> = takes(
   "otel.sloSummary",
-  1,
+  `1 ${TRACE_COLS} by objective maxLatencyMs`,
   <S extends Schema = DynamicSchema>(opts: SloSummaryOptions = {}): FrameFn<S, DynamicSchema> => {
     const objective = opts.objective ?? 0.99;
     if (typeof objective !== "number" || !Number.isFinite(objective) || objective <= 0 || objective >= 1) {
@@ -463,14 +497,14 @@ export const sloSummary: <S extends Schema = DynamicSchema>(opts?: SloSummaryOpt
     const serviceCol = ident(opts.service ?? "ServiceName");
     const statusCol = ident(opts.status ?? "StatusCode");
     const durationCol = ident(opts.duration ?? "Duration");
-    const errorCode = opts.errorCode ?? "STATUS_CODE_ERROR";
+    const errorCode = requireErrorCode(opts.errorCode, "otel.sloSummary");
     const unit = opts.durationUnit ?? "ns";
     unitScale(unit, "otel.sloSummary");
     const byCols = byListOf(opts.by, [serviceCol]);
     const budget = 1 - objective;
 
     return ((frame: Frame<S>) => {
-      const u = frame.untyped();
+      const u = (requireFrame(frame, "otel.sloSummary") as Frame<S>).untyped();
       const buildMeasures = (r: Readonly<Record<string, unknown>>) => {
         const notErr = (r[statusCol] as { cast(type: unknown): { ne(v: string): Expr<TBool, boolean> } })
           .cast(t.String)
@@ -489,12 +523,9 @@ export const sloSummary: <S extends Schema = DynamicSchema>(opts?: SloSummaryOpt
         return { total, good, bad };
       };
 
-      const grouped =
-        byCols.length > 0
-          ? u.groupBy(byCols as never).agg((r) =>
-              buildMeasures(r as unknown as Readonly<Record<string, unknown>>),
-            )
-          : u.agg((r) => buildMeasures(r as unknown as Readonly<Record<string, unknown>>));
+      const grouped = u.groupBy(byCols as never).agg((r) =>
+        buildMeasures(r as unknown as Readonly<Record<string, unknown>>),
+      );
 
       return grouped
         .untyped()
@@ -527,20 +558,20 @@ export const sloSummary: <S extends Schema = DynamicSchema>(opts?: SloSummaryOpt
  */
 export const traceSummary: <S extends Schema = DynamicSchema>(opts?: TraceSummaryOptions) => FrameFn<S, DynamicSchema> = takes(
   "otel.traceSummary",
-  1,
+  `1 ${TRACE_COLS}`,
   <S extends Schema = DynamicSchema>(opts: TraceSummaryOptions = {}): FrameFn<S, DynamicSchema> => {
     const timeCol = ident(opts.time ?? "Timestamp");
     const traceIdCol = ident(opts.traceId ?? "TraceId");
     const serviceCol = ident(opts.service ?? "ServiceName");
     const durationCol = ident(opts.duration ?? "Duration");
     const statusCol = ident(opts.status ?? "StatusCode");
-    const errorCode = opts.errorCode ?? "STATUS_CODE_ERROR";
+    const errorCode = requireErrorCode(opts.errorCode, "otel.traceSummary");
     const unit = opts.durationUnit ?? "ns";
     unitScale(unit, "otel.traceSummary");
     const durCol = "__otel_dur_ms";
 
     return ((frame: Frame<S>) =>
-      frame
+      (requireFrame(frame, "otel.traceSummary") as Frame<S>)
         .untyped()
         .assign((r) => ({
           [durCol]: durationMsExpr(r[durationCol]!, unit, "otel.traceSummary"),
@@ -572,18 +603,22 @@ export const traceSummary: <S extends Schema = DynamicSchema>(opts?: TraceSummar
  */
 export const serviceDependencies: (spans: AnyFrame, opts?: ServiceDependenciesOptions) => Frame<DynamicSchema> = takes(
   "otel.serviceDependencies",
-  2,
+  `2 ${TRACE_COLS} includeSelfCalls`,
   (spans: AnyFrame, opts: ServiceDependenciesOptions = {}): Frame<DynamicSchema> => {
+    requireFrame(spans, "otel.serviceDependencies", "spans");
     const traceIdCol = ident(opts.traceId ?? "TraceId");
     const spanIdCol = ident(opts.spanId ?? "SpanId");
     const parentSpanIdCol = ident(opts.parentSpanId ?? "ParentSpanId");
     const serviceCol = ident(opts.service ?? "ServiceName");
     const durationCol = ident(opts.duration ?? "Duration");
     const statusCol = ident(opts.status ?? "StatusCode");
-    const errorCode = opts.errorCode ?? "STATUS_CODE_ERROR";
+    const errorCode = requireErrorCode(opts.errorCode, "otel.serviceDependencies");
     const unit = opts.durationUnit ?? "ns";
     unitScale(unit, "otel.serviceDependencies");
     const includeSelfCalls = opts.includeSelfCalls ?? false;
+    if (typeof includeSelfCalls !== "boolean") {
+      fail("E-TYPE", `otel.serviceDependencies({ includeSelfCalls }) must be a boolean, got ${String(includeSelfCalls)}.`);
+    }
 
     const base = (spans as Frame<DynamicSchema>).untyped();
     const children = base
@@ -661,7 +696,7 @@ function logSeverityPreds(r: Readonly<Record<string, unknown>>, sevNumCol?: stri
  */
 export const logSummary: <S extends Schema = DynamicSchema>(opts?: LogSummaryOptions) => FrameFn<S, DynamicSchema> = takes(
   "otel.logSummary",
-  1,
+  `1 ${LOG_COLS} every tz bucketAs by`,
   <S extends Schema = DynamicSchema>(opts: LogSummaryOptions = {}): FrameFn<S, DynamicSchema> => {
     const timeCol = ident(opts.time ?? "Timestamp");
     const serviceCol = ident(opts.service ?? "ServiceName");
@@ -674,7 +709,7 @@ export const logSummary: <S extends Schema = DynamicSchema>(opts?: LogSummaryOpt
     const floorOpts = opts.tz ? { tz: opts.tz } : undefined;
 
     return ((frame: Frame<S>) => {
-      const prepared = frame
+      const prepared = (requireFrame(frame, "otel.logSummary") as Frame<S>)
         .untyped()
         .assign((r) => ({
           [bucketCol]: floorOpts
@@ -709,9 +744,14 @@ export const logSummary: <S extends Schema = DynamicSchema>(opts?: LogSummaryOpt
  */
 export const correlateLogs: (spans: AnyFrame, logs: AnyFrame, opts?: CorrelateLogsOptions) => Frame<DynamicSchema> = takes(
   "otel.correlateLogs",
-  3,
+  "3 bySpan traceId spanId severityNumber severityText logTraceId logSpanId",
   (spans: AnyFrame, logs: AnyFrame, opts: CorrelateLogsOptions = {}): Frame<DynamicSchema> => {
+    requireFrame(spans, "otel.correlateLogs", "spans");
+    requireFrame(logs, "otel.correlateLogs", "logs");
     const bySpan = opts.bySpan ?? false;
+    if (typeof bySpan !== "boolean") {
+      fail("E-TYPE", `otel.correlateLogs({ bySpan }) must be a boolean, got ${String(bySpan)}.`);
+    }
     const spanTraceCol = ident(opts.traceId ?? "TraceId");
     const spanIdCol = ident(opts.spanId ?? "SpanId");
     const logTraceCol = ident(opts.logTraceId ?? opts.traceId ?? "TraceId");

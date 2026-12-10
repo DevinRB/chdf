@@ -1511,6 +1511,62 @@ test("L12, S17, L11 [fixture]: Decision 0132 (#397) macro.convertCurrency transl
   assert.equal(codeOf(() => convertCurrency(pos, fx, { value: "mv", baseCurrency: "USD", bogusOpt: 1 } as never)), "E-TYPE");
 });
 
+test("§5.6 [fixture]: packs/macro validates Frame arguments (#412), balanceSheetRoles arrays/elements, and non-string prefix", () => {
+  const expectTypeErr = (fn: () => unknown, pattern?: RegExp): void => {
+    assert.throws(fn, (err: unknown) => {
+      assert.ok(err instanceof ChdfError, `expected ChdfError, got ${String(err)}`);
+      assert.equal(err.code, "E-TYPE", `expected E-TYPE, got ${err.code}: ${err.message}`);
+      if (pattern) assert.match(err.message, pattern);
+      return true;
+    });
+  };
 
+  const base = tableRef(DB, "macro_val_base", {
+    date: t.Date,
+    published_at: t.Date,
+    period_date: t.Date,
+    currency: t.String,
+    value: t.Float64,
+    spot: t.Float64,
+  });
+  const badFrames: unknown[] = [undefined, null, 123, "base", {}, []];
 
+  // 1. Direct Frame-taking exports reject non-Frame args with E-TYPE (#412)
+  for (const bad of badFrames) {
+    expectTypeErr(() => vintageAsOf(bad as never, base), /Frame/);
+    expectTypeErr(() => vintageAsOf(base, bad as never), /Frame/);
+    expectTypeErr(() => convertCurrency(bad as never, base, { value: "value", baseCurrency: "USD" }), /Frame/);
+    expectTypeErr(() => convertCurrency(base, bad as never, { value: "value", baseCurrency: "USD" }), /Frame/);
+  }
 
+  // 2. All 3 FrameFn closures reject non-Frame args with E-TYPE (#412)
+  const frameFns: readonly ((frame: unknown) => unknown)[] = [
+    macroSurprise({ actual: "value", orderBy: "date" } as never) as never,
+    regimeAttribution({ regime: "currency", returns: "value" } as never) as never,
+    maturityWall({ bucket: "currency", principal: "value", coupon: "spot" } as never) as never,
+  ];
+  for (const fn of frameFns) {
+    for (const bad of badFrames) {
+      expectTypeErr(() => fn(bad), /Frame/);
+    }
+  }
+
+  // 3. balanceSheetRoles validates Array.isArray and string element types for stocks, flows, ratios, nonAdditive
+  for (const badArr of [123, "debt", {}, true, null]) {
+    expectTypeErr(() => balanceSheetRoles({ stocks: badArr as never }), /stocks/);
+    expectTypeErr(() => balanceSheetRoles({ flows: badArr as never }), /flows/);
+    expectTypeErr(() => balanceSheetRoles({ ratios: badArr as never }), /ratios/);
+    expectTypeErr(() => balanceSheetRoles({ nonAdditive: badArr as never }), /nonAdditive/);
+  }
+  expectTypeErr(() => balanceSheetRoles({ stocks: [123 as never] }), /stocks/);
+  expectTypeErr(() => balanceSheetRoles({ flows: [null as never] }), /flows/);
+  expectTypeErr(() => balanceSheetRoles({ nonAdditive: [{} as never] }), /nonAdditive/);
+  expectTypeErr(() => balanceSheetRoles({ ratios: [{ column: 1 as never, numerator: "a", denominator: "b" }] }), /ratios/);
+
+  // 4. Non-string prefix rejected across macroSurprise, regimeAttribution, convertCurrency
+  for (const badPrefix of [123, null, true, {}]) {
+    expectTypeErr(() => macroSurprise({ actual: "value", prefix: badPrefix as never } as never), /prefix/);
+    expectTypeErr(() => regimeAttribution({ regime: "currency", returns: "value", prefix: badPrefix as never } as never), /prefix/);
+    expectTypeErr(() => convertCurrency(base, base, { value: "value", baseCurrency: "USD", prefix: badPrefix as never }), /prefix/);
+  }
+});

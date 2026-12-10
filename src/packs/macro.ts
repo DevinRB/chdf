@@ -48,7 +48,7 @@ import { fail } from "../errors.ts";
 import { ascSpec, count as countImpl, descSpec, law as lawImpl, literal, when as whenImpl } from "../expr.ts";
 import { given, takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
-import { checkNumericExpr, requireCol } from "./_cols.ts";
+import { checkNumericExpr, requireCol, requireFrame, requirePrefix } from "./_cols.ts";
 import type { PackAsofSchema, PackAssign, PackFloatExpr, PackFloatFields, PackNumExpr, PackNumInput, SchemaOfFrame } from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
@@ -653,6 +653,8 @@ export const vintageAsOf: <
     macroSeries: R,
     opts: VintageAsOfOptions<By, How, RS> = {},
   ): Frame<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>> => {
+    requireFrame(base, "macro.vintageAsOf", "base", { serverOnly: true });
+    requireFrame(macroSeries, "macro.vintageAsOf", "macroSeries", { serverOnly: true });
     const asOfCol = ident(opts.asOf ?? "date");
     const publishedAtCol = ident(opts.publishedAt ?? "published_at");
     const byList = byListOf(opts.by);
@@ -876,7 +878,23 @@ export const balanceSheetRoles: (opts: BalanceSheetRolesOptions) => ScopedRoles<
       measures.push(Object.freeze([c, Object.freeze(measure)] as const));
     };
 
-    for (const s of opts.stocks ?? []) {
+    const requireStringArray = (val: unknown, label: string): readonly string[] => {
+      if (val === undefined) return [];
+      if (!Array.isArray(val)) {
+        fail("E-TYPE", `macro.balanceSheetRoles({ ${label} }) must be an array of column names.`);
+      }
+      for (let i = 0; i < val.length; i++) {
+        if (typeof val[i] !== "string") {
+          fail("E-TYPE", `macro.balanceSheetRoles({ ${label}[${i}] }) must be a string column name, got ${val[i] === null ? "null" : typeof val[i]}.`);
+        }
+      }
+      return val as readonly string[];
+    };
+    if (opts.ratios !== undefined && !Array.isArray(opts.ratios)) {
+      fail("E-TYPE", "macro.balanceSheetRoles({ ratios }) must be an array of { column, numerator, denominator, scale? }.");
+    }
+
+    for (const s of requireStringArray(opts.stocks, "stocks")) {
       addMeasure(s, {
         kind: "snapshot",
         entityKey: Object.freeze([...entityKeys]),
@@ -884,7 +902,7 @@ export const balanceSheetRoles: (opts: BalanceSheetRolesOptions) => ScopedRoles<
         ...commonCurrency,
       });
     }
-    for (const f of opts.flows ?? []) {
+    for (const f of requireStringArray(opts.flows, "flows")) {
       addMeasure(f, {
         kind: "additive",
         ...commonUnit,
@@ -892,8 +910,11 @@ export const balanceSheetRoles: (opts: BalanceSheetRolesOptions) => ScopedRoles<
       });
     }
     for (const r of opts.ratios ?? []) {
-      if (!r || typeof r !== "object") fail("E-TYPE", "macro.balanceSheetRoles({ ratios }) entries must be { column, numerator, denominator, scale? }.");
+      if (!r || typeof r !== "object" || Array.isArray(r)) fail("E-TYPE", "macro.balanceSheetRoles({ ratios }) entries must be { column, numerator, denominator, scale? }.");
       given(r, "macro.balanceSheetRoles({ ratios })", "column", "numerator", "denominator", "scale");
+      if (typeof r.column !== "string" || typeof r.numerator !== "string" || typeof r.denominator !== "string") {
+        fail("E-TYPE", "macro.balanceSheetRoles({ ratios }) entries must provide string column, numerator, and denominator names.");
+      }
       if (r.scale !== undefined && (typeof r.scale !== "number" || !Number.isFinite(r.scale) || r.scale <= 0)) {
         fail("E-TYPE", `macro.balanceSheetRoles() ratio ${JSON.stringify(r.column)} scale must be a positive finite number.`);
       }
@@ -905,7 +926,7 @@ export const balanceSheetRoles: (opts: BalanceSheetRolesOptions) => ScopedRoles<
         ...(currencyCol !== undefined ? { currencyColumn: currencyCol } : {}),
       });
     }
-    for (const n of opts.nonAdditive ?? []) {
+    for (const n of requireStringArray(opts.nonAdditive, "nonAdditive")) {
       addMeasure(n, {
         kind: "nonAdditive",
         ...commonUnit,
@@ -969,7 +990,7 @@ export const macroSurprise: <
     }
     const byList = byListOf(opts.by);
     const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
-    const prefix = opts.prefix ?? "";
+    const prefix = requirePrefix(opts.prefix, "macro.macroSurprise");
     const surpriseCol = ident(`${prefix}surprise`);
     const zCol = ident(`${prefix}surprise_z`);
 
@@ -979,6 +1000,7 @@ export const macroSurprise: <
     const sStd = "__macro_ms_std";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "macro.macroSurprise");
       requireCol(frame, actualCol, { numeric: true, caller: "macro.macroSurprise", label: "actual" });
       if (expectedCol !== undefined) requireCol(frame, expectedCol, { numeric: true, caller: "macro.macroSurprise", label: "expected" });
       for (const c of byList) requireCol(frame, c, { caller: "macro.macroSurprise", label: "by" });
@@ -1132,7 +1154,7 @@ export const regimeAttribution: <
     if (!Number.isSafeInteger(minObs) || minObs < 1) {
       fail("E-TYPE", `macro.regimeAttribution({ minObs }) must be an integer >= 1, got ${String(minObs)}.`);
     }
-    const prefix = opts.prefix ?? "";
+    const prefix = requirePrefix(opts.prefix, "macro.regimeAttribution");
     const obsCol = ident(`${prefix}obs`);
     const hitCol = ident(`${prefix}hit_rate`);
     const annRetCol = ident(`${prefix}ann_return`);
@@ -1150,6 +1172,7 @@ export const regimeAttribution: <
     const sBadLog = "__macro_ra_bad_log";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "macro.regimeAttribution");
       requireCol(frame, regimeCol, { caller: "macro.regimeAttribution", label: "regime" });
       requireCol(frame, retCol, { numeric: true, caller: "macro.regimeAttribution", label: "returns" });
       for (const c of byList) requireCol(frame, c, { caller: "macro.regimeAttribution", label: "by" });
@@ -1360,6 +1383,7 @@ export const maturityWall: <
     const sTotal = "__macro_mw_total";
 
     return ((frame: Frame<S>) => {
+      requireFrame(frame, "macro.maturityWall");
       requireCol(frame, bucketCol, { caller: "macro.maturityWall", label: "bucket" });
       requireCol(frame, principalCol, { numeric: true, caller: "macro.maturityWall", label: "principal" });
       requireCol(frame, couponCol, { numeric: true, caller: "macro.maturityWall", label: "coupon" });
@@ -1764,6 +1788,8 @@ export const convertCurrency: <
       [CarryCol] extends [string] ? true : [FwdCol] extends [string] ? true : false
     >
   > => {
+    requireFrame(base, "macro.convertCurrency", "base", { serverOnly: true });
+    requireFrame(fxRates, "macro.convertCurrency", "fxRates", { serverOnly: true });
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.convertCurrency() takes an options record.");
     const valueCol = ident(opts.value);
     if (typeof opts.baseCurrency !== "string" || opts.baseCurrency.trim().length === 0) {
@@ -1798,7 +1824,7 @@ export const convertCurrency: <
             ? opts.tieBreak.map(ident)
             : ident(opts.tieBreak as string)
         : "unique";
-    const prefix = opts.prefix ?? "";
+    const prefix = requirePrefix(opts.prefix, "macro.convertCurrency");
     const outCol = ident(opts.as ?? `${prefix}${valueCol}_${baseCurrency.toLowerCase()}`);
     const fxOutCol = ident(opts.fxCol ?? `${prefix}fx_rate`);
 
