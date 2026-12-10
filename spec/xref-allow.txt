@@ -14,6 +14,7 @@ UNKNOWN_QUERY_PARAMETER
 aggregate_functions_null_for_empty
 argMax
 arrayFold
+cancel_http_readonly_queries_on_client_close
 changeable_in_readonly
 dictGet
 dictGetOrNull

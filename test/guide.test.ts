@@ -102,7 +102,7 @@ test("§3.2: guide() lists every law and semantic rule verbatim from LAWS.md", (
 
 test("§3.2: guide() documents every error and advisory code in errors.json with trigger and fix", () => {
   const { codes } = file<ErrorsFile>("errors.json");
-  assert.equal(Object.keys(codes).length, 38);
+  assert.equal(Object.keys(codes).length, 40);
   for (const [code, entry] of Object.entries(codes)) {
     const line = under("Codes").find((l) => l.startsWith(`${code}. `));
     assert.ok(line?.includes(entry.when) && line.endsWith(` Fix: ${entry.fix}`), `${code}: ${line}`);

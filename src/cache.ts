@@ -178,7 +178,13 @@ interface OpfsWritable {
 }
 
 interface OpfsFileHandle {
-  getFile(): Promise<{ readonly arrayBuffer: () => Promise<ArrayBuffer>; readonly text?: () => Promise<string> }>;
+  readonly kind?: "file";
+  getFile(): Promise<{
+    readonly size?: number;
+    readonly lastModified?: number;
+    readonly arrayBuffer: () => Promise<ArrayBuffer>;
+    readonly text?: () => Promise<string>;
+  }>;
   createWritable(): Promise<OpfsWritable>;
 }
 
@@ -191,6 +197,7 @@ interface OpfsDirectoryHandle {
 
 const OPFS_DIR_NAME = "chdf-cache-v1";
 const OPFS_IDENTITY_FILE = "identity.txt";
+const OPFS_ENTRY_RE = /^e_[0-9a-f]+\.bin$/;
 const OPFS_MAGIC = new Uint8Array([0x43, 0x48, 0x44, 0x46]); // "CHDF"
 
 const utf8Enc = new TextEncoder();
@@ -273,6 +280,7 @@ export interface PersistentHit<M> {
  *
  * - Never touches `navigator.storage` until `prepare()` / `get()` / `set()` / `clear()` are called.
  * - Stores only a 128-bit identity hash marker; wipes all stored entries on identity change or `clear()` (`disconnect()`).
+ * - Hydrates tracked entry sizes on startup so `maxBytes` eviction holds accurately across reloads (decision 0134).
  * - Self-heals on expired, corrupt, or truncated entries by deleting them and returning a cache miss.
  */
 export class PersistentCache {
@@ -324,6 +332,8 @@ export class PersistentCache {
           const writer = await idHandle.createWritable();
           await writer.write(this.#identityToken);
           await writer.close();
+        } else {
+          await this.#hydrateTracked(dir);
         }
         return dir;
       } catch {
@@ -331,6 +341,43 @@ export class PersistentCache {
       }
     })();
     return this.#dirPromise;
+  }
+
+  /** Hydrate `#trackedSizes` and `#trackedTotal` from pre-existing OPFS entry files in oldest-first order (decision 0134). */
+  async #hydrateTracked(dir: OpfsDirectoryHandle): Promise<void> {
+    if (typeof dir.entries !== "function") return;
+    const found: { readonly name: string; readonly size: number; readonly mtime: number }[] = [];
+    try {
+      for await (const [name, handle] of dir.entries()) {
+        if (!OPFS_ENTRY_RE.test(name)) continue;
+        try {
+          const fileHandle =
+            handle && typeof (handle as OpfsFileHandle).getFile === "function"
+              ? (handle as OpfsFileHandle)
+              : await dir.getFileHandle(name);
+          const file = await fileHandle.getFile();
+          const size = typeof file.size === "number" ? file.size : (await file.arrayBuffer()).byteLength;
+          const mtime = typeof file.lastModified === "number" ? file.lastModified : 0;
+          found.push({ name, size, mtime });
+        } catch {
+          // Skip entries that vanished or cannot be read.
+        }
+      }
+    } catch {
+      return;
+    }
+    found.sort((a, b) => (a.mtime !== b.mtime ? a.mtime - b.mtime : a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    this.#trackedSizes.clear();
+    this.#trackedTotal = 0;
+    for (const item of found) {
+      this.#trackedSizes.set(item.name, item.size);
+      this.#trackedTotal += item.size;
+    }
+    while (this.#trackedTotal > this.#maxBytes) {
+      const oldest = this.#trackedSizes.keys().next();
+      if (oldest.done) break;
+      await this.#removeQuiet(dir, oldest.value);
+    }
   }
 
   async get<M>(cacheKey: string, nowMs: number): Promise<PersistentHit<M> | undefined> {

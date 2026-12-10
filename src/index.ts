@@ -63,7 +63,7 @@ export const expr = formula as unknown as typeof C.expr;
 export const where = whereFormula as unknown as typeof C.where;
 /** `sql\`...\``: a raw fragment (§5.5). Opaque, and refused in safe mode (L11). */
 export const sql = ((strings: TemplateStringsArray, ...values: unknown[]) => rawSql(strings, values)) as unknown as typeof C.sql;
-export const connect = /* @__PURE__ */ takes("connect", "1 url auth databases snapshot transport budget cache roles observe concurrency idleTimeout", connectImpl) as unknown as typeof C.connect;
+export const connect = /* @__PURE__ */ takes("connect", "1 url auth databases snapshot transport budget cache roles observe concurrency idleTimeout retry headerTimeout timeout logComment headers settings", connectImpl) as unknown as typeof C.connect;
 /**
  * `fn.<name>` and `aggFn.<name>` (§5.5): any name that is a function name by its grammar is a property, and its call is a node.
  * Neither is thenable (L1), and both are quiet for symbols, so that a console can print them.

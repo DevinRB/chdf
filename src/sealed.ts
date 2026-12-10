@@ -63,7 +63,7 @@ export interface SealedClient {
 }
 
 const TARGETS: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct"];
-const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress";
+const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings";
 const HASH_RE = /^[0-9a-f]{64}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISO_DATE_RE = /^(-?\d{4,6})-(\d{2})-(\d{2})$/;
@@ -686,8 +686,11 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
           if (res.status >= 400 || excCode !== null) {
             const text = new TextDecoder().decode(buf);
             const parsed = parseServerError(text);
+            const retryable = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
             fail("E-SERVER", parsed.message, {
               server: { code: excCode ? Number(excCode) : parsed.code, message: parsed.message, queryId: request.queryId },
+              ...(res.status >= 400 ? { httpStatus: res.status } : {}),
+              retryable,
             });
           }
           const codec: Codec = "row_binary";

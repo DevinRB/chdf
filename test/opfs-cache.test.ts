@@ -15,6 +15,7 @@ import { typesOf } from "../src/pull.ts";
 interface MockFileNode {
   kind: "file";
   data: Uint8Array;
+  lastModified: number;
 }
 interface MockDirNode {
   kind: "directory";
@@ -24,11 +25,15 @@ interface MockDirNode {
 function createMockOpfs() {
   const rootNode: MockDirNode = { kind: "directory", children: new Map() };
   let getDirectoryCalls = 0;
+  let mtimeSeq = 1_000;
 
   const makeFileHandle = (node: MockFileNode) => ({
+    kind: "file" as const,
     async getFile() {
       const copy = new Uint8Array(node.data);
       return {
+        size: copy.byteLength,
+        lastModified: node.lastModified,
         async arrayBuffer() {
           return copy.buffer;
         },
@@ -52,12 +57,14 @@ function createMockOpfs() {
             off += c.byteLength;
           }
           node.data = merged;
+          node.lastModified = ++mtimeSeq;
         },
       };
     },
   });
 
   const makeDirHandle = (dir: MockDirNode) => ({
+    kind: "directory" as const,
     async getDirectoryHandle(name: string, options?: { create?: boolean }) {
       const existing = dir.children.get(name);
       if (existing) {
@@ -76,7 +83,7 @@ function createMockOpfs() {
         return makeFileHandle(existing);
       }
       if (!options?.create) throw new Error(`NotFoundError: ${name}`);
-      const next: MockFileNode = { kind: "file", data: new Uint8Array(0) };
+      const next: MockFileNode = { kind: "file", data: new Uint8Array(0), lastModified: ++mtimeSeq };
       dir.children.set(name, next);
       return makeFileHandle(next);
     },
@@ -87,6 +94,11 @@ function createMockOpfs() {
         throw new Error(`InvalidModificationError: ${name}`);
       }
       dir.children.delete(name);
+    },
+    async *entries(): AsyncIterableIterator<[string, unknown]> {
+      for (const [name, child] of dir.children.entries()) {
+        yield [name, child.kind === "file" ? makeFileHandle(child) : makeDirHandle(child)];
+      }
     },
   });
 
@@ -364,6 +376,49 @@ test("L11 [fixture]: persistent OPFS cache wipes entries on identity change and 
     assert.equal(Object.is(decoded.nz, -0), true);
 
     await pc.clear();
+  });
+});
+
+test("L11 [fixture]: PersistentCache hydrates #trackedSizes and oldest-first eviction order from existing OPFS entries across reloads (§11.2, decision 0134)", async () => {
+  await withMockOpfs(async (opfs) => {
+    // Session 1: populate two entries (k1 oldest, k2 newer) under a 520-byte budget.
+    const session1 = new PersistentCache("reload-identity", 520);
+    await session1.set("k1", { v: 1 }, new Uint8Array(120), 99_999);
+    await session1.set("k2", { v: 2 }, new Uint8Array(120), 99_999);
+
+    const dirNode = opfs.rootNode.children.get("chdf-cache-v1");
+    assert.ok(dirNode && dirNode.kind === "directory");
+    const beforeFiles = [...dirNode.children.keys()].filter((k) => k.startsWith("e_"));
+    assert.equal(beforeFiles.length, 2);
+
+    // Session 2 (simulated page reload, brand-new PersistentCache instance, same identity & maxBytes):
+    // Hydrates existing file sizes on startup, so adding k3 (which pushes total over 520 B) MUST evict k1 (oldest) while keeping k2 & k3!
+    const session2 = new PersistentCache("reload-identity", 520);
+    await session2.prepare();
+    await session2.set("k3", { v: 3 }, new Uint8Array(120), 99_999);
+
+    assert.equal(await session2.get("k1", 100), undefined, "oldest pre-reload entry must be evicted once hydrated total exceeds maxBytes");
+    const hit2 = await session2.get<{ v: number }>("k2", 100);
+    const hit3 = await session2.get<{ v: number }>("k3", 100);
+    assert.equal(hit2?.meta.v, 2, "newer pre-reload entry k2 must survive");
+    assert.equal(hit3?.meta.v, 3, "newly written entry k3 must be present");
+
+    const afterFiles = [...dirNode.children.keys()].filter((k) => k.startsWith("e_"));
+    assert.equal(afterFiles.length, 2, "OPFS directory must enforce byte cap across reload instead of growing unbounded");
+    assert.ok(dirNode.children.has("identity.txt"), "identity marker must never be evicted");
+
+    // Session 3 (reload with a tighter maxBytes cap): prepare() immediately trims excess oldest entries.
+    const singleEntrySize = [...dirNode.children.entries()]
+      .filter(([k]) => k.startsWith("e_"))
+      .map(([, v]) => (v.kind === "file" ? v.data.byteLength : 0))[0]!;
+    const session3 = new PersistentCache("reload-identity", singleEntrySize + 10);
+    await session3.prepare();
+    const trimmedFiles = [...dirNode.children.keys()].filter((k) => k.startsWith("e_"));
+    assert.equal(trimmedFiles.length, 1, "prepare() must evict excess oldest entries when hydrated total exceeds maxBytes");
+    assert.equal(await session3.get("k2", 100), undefined, "older k2 should be trimmed under tighter cap");
+    assert.equal((await session3.get<{ v: number }>("k3", 100))?.meta.v, 3, "newest k3 should remain");
+
+    await session3.clear();
   });
 });
 

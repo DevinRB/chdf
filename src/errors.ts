@@ -18,6 +18,8 @@ export interface ErrorExtra {
   readonly verb?: number;
   readonly path?: NodePath;
   readonly server?: { readonly code: number; readonly message: string; readonly queryId: string };
+  readonly httpStatus?: number;
+  readonly retryable?: boolean;
   readonly estimate?: Estimate;
   readonly cause?: unknown;
 }
@@ -39,6 +41,8 @@ export class ChdfError extends Error {
   readonly verb?: number;
   readonly path?: NodePath;
   readonly server?: { readonly code: number; readonly message: string; readonly queryId: string };
+  readonly httpStatus?: number;
+  readonly retryable?: boolean;
   readonly estimate?: Estimate;
 
   static {
@@ -59,6 +63,8 @@ export class ChdfError extends Error {
     if (extra.verb !== undefined) this.verb = extra.verb;
     if (extra.path !== undefined) this.path = extra.path;
     if (extra.server !== undefined) this.server = Object.freeze({ ...extra.server });
+    if (extra.httpStatus !== undefined) this.httpStatus = extra.httpStatus;
+    if (extra.retryable !== undefined) this.retryable = extra.retryable;
     if (extra.estimate !== undefined) this.estimate = extra.estimate;
   }
 }

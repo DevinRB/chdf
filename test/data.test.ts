@@ -24,7 +24,7 @@ const generatedTypes = typesTable();
 
 test("§14: errors.json matches spec §13 tables and detects drift in either direction", () => {
   assert.deepEqual(errorsProblems(spec, contracts, errors), []);
-  assert.equal(Object.keys(errors.codes).length, 38);
+  assert.equal(Object.keys(errors.codes).length, 40);
 
   const { "E-NAME": name, ...rest } = errors.codes;
   assert.match(errorsProblems(spec, contracts, { codes: rest }).join("\n"), /no entry for E-NAME/);

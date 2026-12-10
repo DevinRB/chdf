@@ -49,6 +49,10 @@ const FEATURE_SETTINGS: readonly string[] = [
   "join_use_nulls",
   "use_query_condition_cache",
   "use_skip_indexes_on_data_read",
+  "max_threads",
+  "max_memory_usage",
+  "max_block_size",
+  "priority",
 ];
 
 export const PROBED_SETTINGS: readonly string[] = [
@@ -56,16 +60,33 @@ export const PROBED_SETTINGS: readonly string[] = [
   ...OVERFLOW_SPEC.flatMap(([, mode, limits]) => [mode, ...limits]),
 ];
 
+const SETTING_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Build the single batched probe SQL (§9.1), optionally appending extra validated
+ * setting names configured on `connect({ settings })` (decision 0134).
+ */
+export function buildProbeSql(extraSettings?: readonly string[]): string {
+  const names = new Set<string>(PROBED_SETTINGS);
+  if (extraSettings) {
+    for (const s of extraSettings) {
+      if (SETTING_NAME_RE.test(s)) names.add(s);
+    }
+  }
+  return (
+    `SELECT version() AS server_version, timezone() AS server_timezone, ` +
+    `groupArray((name, value, toUInt8(readonly))) AS settings_list ` +
+    `FROM system.settings WHERE name IN (${[...names].map((s) => `'${s}'`).join(", ")}) ` +
+    `FORMAT RowBinaryWithNamesAndTypes`
+  );
+}
+
 /**
  * Single batched probe SQL (§9.1): version, timezone, and every probed setting with its readonly flag.
  * Queries `system.settings` at the top level (never inside a scalar subquery) because ClickHouse resets
  * `max_result_rows` and `max_result_bytes` to `0` inside scalar subqueries (E4-cloud, #264).
  */
-export const PROBE_SQL =
-  `SELECT version() AS server_version, timezone() AS server_timezone, ` +
-  `groupArray((name, value, toUInt8(readonly))) AS settings_list ` +
-  `FROM system.settings WHERE name IN (${PROBED_SETTINGS.map((s) => `'${s}'`).join(", ")}) ` +
-  `FORMAT RowBinaryWithNamesAndTypes`;
+export const PROBE_SQL = buildProbeSql();
 
 export interface ProbeHeaders {
   readonly headersReadable: boolean;

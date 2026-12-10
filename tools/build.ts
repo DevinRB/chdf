@@ -199,6 +199,8 @@ export declare class ChdfError extends Error {
   readonly path?: C.NodePath;
   readonly expression?: string;
   readonly server?: { readonly code: number; readonly message: string; readonly queryId: string };
+  readonly httpStatus?: number;
+  readonly retryable?: boolean;
   readonly estimate?: C.Estimate;
   readonly cause?: unknown;
   constructor(
@@ -210,6 +212,8 @@ export declare class ChdfError extends Error {
       readonly path?: C.NodePath;
       readonly expression?: string;
       readonly server?: { readonly code: number; readonly message: string; readonly queryId: string };
+      readonly httpStatus?: number;
+      readonly retryable?: boolean;
       readonly estimate?: C.Estimate;
       readonly cause?: unknown;
     },
