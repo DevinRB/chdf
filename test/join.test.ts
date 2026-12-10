@@ -166,8 +166,9 @@ test("V1, J4, S1, S7, §8.4 [fixture]: limitBy(1) proves uniqueness on by, unord
   assert.equal(trades.sortBy("ts", "seq").limitBy(1, { by: "sym" }).expect(law.unique("sym")).ledger().laws[0]?.verdict, "proved");
   assert.equal(refusal(() => trades.sortBy("ts", "seq").limitBy(2, { by: "sym" }).expect(law.unique("sym")).ledger())?.code, "E-LAW");
   // Full join: raises A-FANOUT unless right side has uniqueness evidence; proves uniqueness on `on` when both sides prove it.
-  assert.equal(fanout(trades.join(quotes, { on: "sym", how: "full", suffix: "_q" })).length, 1);
-  assert.equal(fanout(trades.join(quotes.groupBy("sym").agg(() => ({ n: count() })), { on: "sym", how: "full" })).length, 0);
+  const scalarTrades = trades.drop("tags");
+  assert.equal(fanout(scalarTrades.join(quotes, { on: "sym", how: "full", suffix: "_q" })).length, 1);
+  assert.equal(fanout(scalarTrades.join(quotes.groupBy("sym").agg(() => ({ n: count() })), { on: "sym", how: "full" })).length, 0);
   const uLeft = trades.groupBy("sym").agg(() => ({ n: count() }));
   const uRight = quotes.groupBy("sym").agg(() => ({ m: count() }));
   assert.equal(uLeft.join(uRight, { on: "sym", how: "full" }).expect(law.unique("sym")).ledger().laws[0]?.verdict, "proved");

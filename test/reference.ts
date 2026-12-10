@@ -862,7 +862,9 @@ class Machine {
         };
       }
       case "arr.map":
-      case "arr.filter": {
+      case "arr.filter":
+      case "arr.exists":
+      case "arr.all": {
         if (hay.ty.kind !== "array") return refuse(`${node.name} of ${hay.ty.text}`);
         const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;
         const paramName = lam.params[0]!;
@@ -894,10 +896,68 @@ class Machine {
             at: (row, group) => (hay.at(row, group) as readonly Value[]).map((el) => evalBody(el, row, group)),
           };
         }
+        if (node.name === "arr.exists") {
+          return {
+            ty: BOOL,
+            reduced: hay.reduced === true || body.reduced === true,
+            at: (row, group) => (hay.at(row, group) as readonly Value[]).some((el) => evalBody(el, row, group) === true),
+          };
+        }
+        if (node.name === "arr.all") {
+          return {
+            ty: BOOL,
+            reduced: hay.reduced === true || body.reduced === true,
+            at: (row, group) => (hay.at(row, group) as readonly Value[]).every((el) => evalBody(el, row, group) === true),
+          };
+        }
         return {
           ty: hay.ty,
           reduced: hay.reduced === true || body.reduced === true,
           at: (row, group) => (hay.at(row, group) as readonly Value[]).filter((el) => evalBody(el, row, group) === true),
+        };
+      }
+      case "arr.distinct": {
+        if (hay.ty.kind !== "array") return refuse(`arr.distinct of ${hay.ty.text}`);
+        return {
+          ty: arrayTy(orNull(hay.ty.item!, false)),
+          reduced: hay.reduced === true,
+          at: (row, group) => {
+            const seen = new Set<string>();
+            const out: Value[] = [];
+            for (const el of hay.at(row, group) as readonly Value[]) {
+              if (el === null) continue;
+              const id = this.#identity(el);
+              if (!seen.has(id)) {
+                seen.add(id);
+                out.push(el);
+              }
+            }
+            return out;
+          },
+        };
+      }
+      case "arr.sort": {
+        if (hay.ty.kind !== "array") return refuse(`arr.sort of ${hay.ty.text}`);
+        const itemTy = hay.ty.item!;
+        const spec: SortKey = { expr: node.args[0]!, dir: "asc", nulls: "last" };
+        return {
+          ty: hay.ty,
+          reduced: hay.reduced === true,
+          at: (row, group) => [...(hay.at(row, group) as readonly Value[])].sort((a, b) => this.#sortKey(a, b, spec, itemTy)),
+        };
+      }
+      case "arr.flatten": {
+        if (hay.ty.kind !== "array" || hay.ty.item?.kind !== "array") return refuse(`arr.flatten of ${hay.ty.text}`);
+        return {
+          ty: hay.ty.item,
+          reduced: hay.reduced === true,
+          at: (row, group) => {
+            const out: Value[] = [];
+            for (const el of hay.at(row, group) as readonly Value[]) {
+              if (Array.isArray(el)) for (const inner of el) out.push(inner as Value);
+            }
+            return out;
+          },
         };
       }
       case "keys":
@@ -1953,7 +2013,14 @@ class Machine {
         const source = this.run(node.source);
         // Variadic predicates are ANDed, and a row stays when every one is true: NULL does not pass.
         const criteria = node.predicates.map((predicate) => this.#criteria(predicate)).filter((left) => left !== null);
-        const tests = criteria.map((left) => this.prepare(left, source.cols));
+        const was = this.#relation;
+        this.#relation = source.rows;
+        let tests: Prepared[];
+        try {
+          tests = criteria.map((left) => this.prepare(left, source.cols));
+        } finally {
+          this.#relation = was;
+        }
         const keep = source.rows.map((row) => tests.every((test) => test.at(row, null) === true));
         // Right after a join, a predicate that reads one side the server may push into that side, and test on every row of it.
         if (source.joined) {
@@ -1985,6 +2052,36 @@ class Machine {
           out.push(...made.filter((m) => !source.cols.some((col) => col.name === m.name)));
         }
         return { cols: out.map(({ name, ty, reduced, loose, approx, fastMath }) => ({ name, ty, reduced: reduced === true, loose: loose === true, approx: approx === true, fastMath: fastMath === true })), rows: source.rows.map((row) => out.map((col) => col.at(row, null))), ranks: source.ranks };
+      }
+      case "explode": {
+        const source = this.run(node.source);
+        const srcIdx = source.cols.findIndex((c) => c.name === node.column);
+        if (srcIdx < 0) return refuse(`explode missing column ${node.column}`);
+        const srcCol = source.cols[srcIdx]!;
+        if (srcCol.ty.kind !== "array" || !srcCol.ty.item) return refuse(`explode non-array ${srcCol.ty.text}`);
+        const itemTy = srcCol.ty.item;
+        const composite = itemTy.kind === "array" || itemTy.kind === "map";
+        const outTy = node.outer && !composite ? orNull(itemTy, true) : itemTy;
+        const outCol = { name: node.as, ty: outTy };
+        const replaceIdx = source.cols.findIndex((c) => c.name === node.as);
+        const cols = replaceIdx >= 0 ? source.cols.map((c, i) => (i === replaceIdx ? outCol : c)) : [...source.cols, outCol];
+        const emptyVal: Value = !composite ? null : [];
+        const rows: Row[] = [];
+        for (const row of source.rows) {
+          const arr = row[srcIdx] as readonly Value[];
+          if (arr.length === 0) {
+            if (node.outer) {
+              const outRow = replaceIdx >= 0 ? row.map((v, i) => (i === replaceIdx ? emptyVal : v)) : [...row, emptyVal];
+              rows.push(outRow);
+            }
+            continue;
+          }
+          for (const el of arr) {
+            const outRow = replaceIdx >= 0 ? row.map((v, i) => (i === replaceIdx ? el : v)) : [...row, el];
+            rows.push(outRow);
+          }
+        }
+        return { cols, rows, ranks: null };
       }
       case "drop": case "rename": {
         const source = this.run(node.source);
@@ -2131,7 +2228,14 @@ class Machine {
       }
       case "sort": {
         const source = this.run(node.source);
-        const keys = node.keys.map((key) => ({ key, ...this.prepare(key.expr, source.cols), loose: this.#loose(key.expr, source.cols) }));
+        const was = this.#relation;
+        this.#relation = source.rows;
+        let keys: { key: SortKey; ty: Ty; reduced?: boolean; at: Prepared["at"]; loose: boolean }[];
+        try {
+          keys = node.keys.map((key) => ({ key, ...this.prepare(key.expr, source.cols), loose: this.#loose(key.expr, source.cols) }));
+        } finally {
+          this.#relation = was;
+        }
         const keyed = source.rows.map((row) => ({ row, by: keys.map((k) => k.at(row, null)) }));
         const order = (a: Value[], b: Value[]): number => {
           for (const [i, { key, ty }] of keys.entries()) {

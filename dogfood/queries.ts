@@ -8,7 +8,7 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { aggFn, ago, count, desc, dictGet, expr, fromRequest, law, lit, now, param, rank, rollup, t, validateRequest, when, where, type AnyFrame } from "../src/index.ts";
+import { aggFn, ago, count, desc, dictGet, expr, fromRequest, law, lit, now, param, rank, rollup, rowNumber, t, validateRequest, when, where, type AnyFrame } from "../src/index.ts";
 import { ts } from "../src/packs/ts.ts";
 import { db, sdb, semantic } from "./model.ts";
 
@@ -732,5 +732,19 @@ export const questions: readonly Question[] = [
       );
       return fromRequest(semantic, req, policy);
     },
+  },
+  {
+    id: "top-labels-by-state",
+    asks: "Across issues carrying a `kind:` label, what are the top 2 most common distinct labels per issue state?",
+    // Exercises Wave C3 compiler idioms: arr.exists(), arr.distinct(), explode() (ARRAY JOIN), and auto-staged window-in-filter (QUALIFY, decision 0139, #423).
+    frame: () =>
+      issues
+        .filter((r) => r.labels.arr.exists((lbl) => lbl.str.startsWith("kind:")))
+        .assign((r) => ({ distinct_labels: r.labels.arr.distinct() }))
+        .explode("distinct_labels", { as: "label" })
+        .groupBy(["state", "label"])
+        .agg(() => ({ issues: count() }))
+        .filter((r) => rowNumber({ orderBy: [desc("issues"), "label"] }).over({ by: r.state }).le(2))
+        .sortBy("state", desc("issues"), "label"),
   },
 ];

@@ -6,6 +6,7 @@
 // - Understated paper/ink light & dark themes
 
 import * as monaco from "monaco-editor";
+import "../../src/guide-packs.ts";
 import { lookupDoc, type FunctionDoc } from "../../src/guide.ts";
 import { cleanTsHoverText } from "./format.ts";
 import { EXTRA_LIBS } from "./generated-libs.ts";

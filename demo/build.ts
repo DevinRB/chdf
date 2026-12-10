@@ -23,6 +23,7 @@ const CHDF_ENTRY_MAP: Readonly<Record<string, string>> = {
   chdf: resolve(ROOT, "src/index.ts"),
   "chdf/arrow": resolve(ROOT, "src/arrow.ts"),
   "chdf/guide": resolve(ROOT, "src/guide.ts"),
+  "chdf/guide/packs": resolve(ROOT, "src/guide-packs.ts"),
   "chdf/io": resolve(ROOT, "src/io.ts"),
   "chdf/packs/qf": resolve(ROOT, "src/packs/qf.ts"),
   "chdf/packs/otel": resolve(ROOT, "src/packs/otel.ts"),

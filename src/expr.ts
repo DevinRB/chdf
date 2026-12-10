@@ -3,7 +3,7 @@
 // `Expr` / `Agg` in spec/contracts.ts; this is the part of it that is built.
 
 import type { Duration, FixedDuration } from "../spec/contracts.ts";
-import { dictName, exprDictionaries, fnName, ident, illFormed, paramName, resolveDictionary, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
+import { collationName, dictName, exprDictionaries, fnName, ident, illFormed, jsonPathName, paramName, resolveDictionary, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
 import { fail, nearest, notYet } from "./errors.ts";
 import { INSPECT, formatExprSummary } from "./format.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
@@ -60,7 +60,9 @@ export const BUILTINS = {
   "bytes.len": shapeOf(""), "bytes.slice": shapeOf("Int64 Int64?"),
   "dt.floor": shapeOf("", "every! tz"), "dt.diff": shapeOf("expr", "unit!"),
   "dt.year": shapeOf("", "tz"), "dt.month": shapeOf("", "tz"), "dt.day": shapeOf("", "tz"), "dt.hour": shapeOf("", "tz"), "dt.minute": shapeOf(""), "dt.second": shapeOf(""),
-  "arr.len": shapeOf(""), "arr.at": shapeOf("expr"), "arr.contains": shapeOf("lit"), "arr.map": shapeOf("fn"), "arr.filter": shapeOf("fn"), "arr.sum": shapeOf(""),
+  "arr.len": shapeOf(""), "arr.at": shapeOf("expr"), "arr.contains": shapeOf("lit"), "arr.map": shapeOf("fn"), "arr.filter": shapeOf("fn"),
+  "arr.exists": shapeOf("fn"), "arr.all": shapeOf("fn"), "arr.distinct": shapeOf(""), "arr.sort": shapeOf(""), "arr.flatten": shapeOf(""), "arr.sum": shapeOf(""),
+  jsonPath: shapeOf("", "path! type!"), tupleAt: shapeOf("", "index!"),
   keys: shapeOf(""), plus: shapeOf("", "length!"), minus: shapeOf("", "length!"), round: shapeOf("", "decimals"),
   ln: shapeOf(""), exp: shapeOf(""), sqrt: shapeOf(""), erf: shapeOf(""), erfc: shapeOf(""),
 } as const satisfies Record<string, BuiltinShape>;
@@ -72,7 +74,7 @@ export function argument(name: keyof typeof BUILTINS, index: number, value: unkn
   return lit(value, token === "lit" ? element : t[token as "Int64" | "String"].rt);
 }
 /** The built-ins that take a function of the element. */
-export const LAMBDAS: readonly string[] = ["arr.map", "arr.filter"];
+export const LAMBDAS: readonly string[] = ["arr.map", "arr.filter", "arr.exists", "arr.all"];
 /** The name of the variable a lambda binds at `level`: how many lambda variables are already in scope there (spec §3.1 rule 5). */
 export const variable = (level: number): string => `v${level}`;
 
@@ -101,6 +103,8 @@ export interface SortKey {
   readonly dir: "asc" | "desc";
   /** Always explicit (S2). */
   readonly nulls: "first" | "last";
+  /** Optional ClickHouse collation name for String sort keys (S19, L8). */
+  readonly collate?: string;
 }
 
 export interface BuiltinOptions {
@@ -109,6 +113,9 @@ export interface BuiltinOptions {
   readonly length?: Duration;
   readonly unit?: TimeDiffUnit;
   readonly decimals?: number;
+  readonly path?: string;
+  readonly type?: string;
+  readonly index?: number;
 }
 
 export interface Options {
@@ -267,12 +274,15 @@ const ref = (by: unknown): Node => (typeof by === "string" ? freeze({ kind: "col
 
 /**
  * One sort key as a plan holds it. NULL placement is always explicit, last by default in both directions (S2).
- * `collate` is specified and its names have no grammar yet (L8), so it refuses by name.
+ * `collate` is validated against `[A-Za-z][A-Za-z0-9_]*` (S19, L8) and restricted to String keys.
  */
 export function sortKey(key: unknown, resolve: (by: unknown) => Node = ref): SortKey {
   const spec: { by?: unknown; dir?: unknown; nulls?: unknown; collate?: unknown } = key !== null && typeof key === "object" && !(key instanceof Ex) ? given(key, "A sort key", "by", "dir", "nulls", "collate") : { by: key };
-  if (spec.collate !== undefined) notYet("A sort key with collate");
-  return freeze({ expr: resolve(spec.by), dir: choice(spec.dir ?? "asc", "A sort direction", ...DIRS), nulls: choice(spec.nulls ?? "last", "NULL placement", ...NULLS) });
+  const collate = spec.collate === undefined ? undefined : collationName(spec.collate);
+  if (collate !== undefined && spec.by instanceof Ex && spec.by.rt.kind !== "string" && spec.by.rt.kind !== "any") {
+    fail("E-TYPE", `collate (${JSON.stringify(collate)}) requires a String sort key, not ${spec.by.rt.text || spec.by.rt.kind} (S19).`);
+  }
+  return freeze({ expr: resolve(spec.by), dir: choice(spec.dir ?? "asc", "A sort direction", ...DIRS), nulls: choice(spec.nulls ?? "last", "NULL placement", ...NULLS), ...(collate === undefined ? {} : { collate }) });
 }
 
 const keys = (by: unknown): readonly Node[] => freeze(list(by).map(ref));
@@ -1099,6 +1109,24 @@ export class Ex {
         if (!isBool(body.rt)) fail("E-TYPE", `arr.filter() callback must return a boolean expression, not ${name(body.rt)}.`);
         return this.#builtin("arr.filter", "array", "an array", this.rt, [lambda]);
       }),
+      exists: takes("arr.exists", 1, (fn: unknown) => {
+        const { lambda, body } = this.#lambda("arr.exists", fn);
+        if (!isBool(body.rt)) fail("E-TYPE", `arr.exists() callback must return a boolean expression, not ${name(body.rt)}.`);
+        return this.#builtin("arr.exists", "array", "an array", BOOL, [lambda]);
+      }),
+      all: takes("arr.all", 1, (fn: unknown) => {
+        const { lambda, body } = this.#lambda("arr.all", fn);
+        if (!isBool(body.rt)) fail("E-TYPE", `arr.all() callback must return a boolean expression, not ${name(body.rt)}.`);
+        return this.#builtin("arr.all", "array", "an array", BOOL, [lambda]);
+      }),
+      distinct: takes("arr.distinct", 0, () => this.#builtin("arr.distinct", "array", "an array", this.rt.kind === "array" ? arrayOf(nullable(item, false)) : this.rt)),
+      sort: takes("arr.sort", 0, () => this.#builtin("arr.sort", "array", "an array", this.rt)),
+      flatten: takes("arr.flatten", 0, () => {
+        if (this.rt.kind === "array" && item.kind !== "array" && item.kind !== "any") {
+          fail("E-TYPE", `arr.flatten() requires a nested Array(Array(T)), not ${name(this.rt)}.`);
+        }
+        return this.#builtin("arr.flatten", "array", "an array", item.kind === "array" ? item : ANY);
+      }),
       sum: takes("arr.sum", 0, () => {
         if (this.rt.kind === "array" && !isNumeric(item) && item.kind !== "bool" && item.kind !== "any") {
           fail("E-TYPE", `arr.sum() requires an Array of numeric or Bool elements, not ${name(this.rt)}.`);
@@ -1107,6 +1135,37 @@ export class Ex {
         return this.#builtin("arr.sum", "array", "an array", nullable(outRt, this.rt.nullable));
       }),
     });
+  }
+
+  /** Extracts a typed subcolumn along a dot-separated JSON path (L8-validated). */
+  jsonPath(path: unknown, type: unknown): Ex {
+    if (this.grain !== "row") fail("E-COMBO", "jsonPath applies to a row expression.");
+    if (this.rt.kind !== "json" && this.rt.kind !== "string" && this.rt.kind !== "opaque" && this.rt.kind !== "any") {
+      fail("E-TYPE", `jsonPath() requires a JSON, String, or opaque column, not ${this.rt.text || this.rt.kind}.`);
+    }
+    const cleanPath = jsonPathName(path);
+    const target = typeSpec(type, "jsonPath");
+    const outRt = SCALAR_LIT.test(target.rt.kind) ? nullable(target.rt, true) : target.rt;
+    return this.#derive(freeze({ kind: "builtin", name: "jsonPath", args: freeze([this.node]), options: freeze({ path: cleanPath, type: target.text }) }), outRt);
+  }
+
+  /** 1-based positional element lookup on a ClickHouse `Tuple(...)` column (`tupleElement(col, index)`). */
+  tupleAt(index: unknown): Ex {
+    if (this.grain !== "row") fail("E-COMBO", "tupleAt applies to a row expression.");
+    if (this.rt.kind !== "tuple" && this.rt.kind !== "any") {
+      fail("E-TYPE", `tupleAt() requires a Tuple column, not ${this.rt.text || this.rt.kind}.`);
+    }
+    if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 1) {
+      fail("E-TYPE", `tupleAt() index must be a positive 1-based integer, got ${String(index)}.`);
+    }
+    let outRt: RType = ANY;
+    if (this.rt.kind === "tuple" && this.rt.elements) {
+      if (index > this.rt.elements.length) {
+        fail("E-TYPE", `tupleAt(${index}) is out of bounds for ${this.rt.text} (length ${this.rt.elements.length}).`);
+      }
+      outRt = this.rt.elements[index - 1]!;
+    }
+    return this.#derive(freeze({ kind: "builtin", name: "tupleAt", args: freeze([this.node]), options: freeze({ index }) }), nullable(outRt, outRt.nullable || this.rt.nullable));
   }
 
   /** The keys of a map, in its order. */
@@ -1170,10 +1229,9 @@ export class Ex {
   /** Over the values that are not NaN, and NaN when there is nothing else (S3). A type with no order has neither (contracts: types.json). */
   min(): Ex { return this.#reduce("min", rankedType(this.rt, "min")); }
   max(): Ex { return this.#reduce("max", rankedType(this.rt, "max")); }
-  /** R-7 interpolation, exact unless `approx` (S11). */
+  /** R-7 interpolation, exact unless `approx` (S11, O-5). */
   quantile(p: number, options?: { approx?: unknown }): Ex {
     const opt = approx(options);
-    if (this.rt.kind === "decimal" && !opt.approx) notYet("Exact quantiles of a Decimal (O-5)");
     if (!isNumeric(this.rt)) fail("E-TYPE", `quantile() requires a numeric expression, not ${this.rt.text}.`);
     if (typeof p !== "number" || !(p >= 0 && p <= 1)) fail("E-TYPE", `Quantile level p must be between 0 and 1, got ${String(p)}.`);
     return this.#reduce("quantile", nullable(FLOAT), { p: String(p), ...opt });
@@ -1324,8 +1382,8 @@ export class Ex {
         suggestion: "Compare Enum values with eq(), ne(), or isIn(), or cast to String first.",
       });
     }
-    // A UUID and an address sort as the server sorts them (S2), and have no order to compare by (contracts: types.json).
-    if (/^(bool|array|map|opaque|uuid|ip)$/.test(this.rt.kind)) fail("E-TYPE", `${this.rt.text} values are not ordered; compare with eq(), ne(), or isIn().`);
+    // A UUID, IP, JSON, and Tuple have no order to compare by (contracts: types.json).
+    if (/^(bool|array|map|json|tuple|opaque|uuid|ip)$/.test(this.rt.kind)) fail("E-TYPE", `${this.rt.text} values are not ordered; compare with eq(), ne(), or isIn().`);
     return this.#compare(op, other);
   }
 
@@ -1452,8 +1510,11 @@ function makeSortSpec(by: unknown, dir: "asc" | "desc", options?: unknown) {
   const target = typeof by === "string" ? ident(by) : isDeferred(by) ? by : row(by, "A sort key");
   const opt = (options === undefined ? {} : given(options, dir, "nulls", "collate")) as { nulls?: unknown; collate?: unknown };
   const nulls = opt.nulls === undefined ? undefined : choice(opt.nulls, "NULL placement", ...NULLS);
-  if (opt.collate !== undefined) notYet("A sort key with collate");
-  return freeze({ by: target, dir, ...(nulls === undefined ? {} : { nulls }) });
+  const collate = opt.collate === undefined ? undefined : collationName(opt.collate);
+  if (collate !== undefined && target instanceof Ex && target.rt.kind !== "string" && target.rt.kind !== "any") {
+    fail("E-TYPE", `collate (${JSON.stringify(collate)}) requires a String sort key, not ${target.rt.text || target.rt.kind} (S19).`);
+  }
+  return freeze({ by: target, dir, ...(nulls === undefined ? {} : { nulls }), ...(collate === undefined ? {} : { collate }) });
 }
 
 export const ascSpec = (by: unknown, options?: unknown) => makeSortSpec(by, "asc", options);
@@ -2005,7 +2066,7 @@ strict(Ex.prototype, {
   asc: "1 nulls collate", desc: "1 nulls collate",
   and: 1, or: 1, not: 0, add: 1, sub: 1, mul: 1, div: 1, pow: 1, floordiv: 1, mod: 1, neg: 0, abs: 0, widen: 0, round: 1,
   ln: 0, exp: 0, sqrt: 0, erf: 0, erfc: 0, isNaN: 0, nanToNull: 0,
-  at: 1, keys: 0, plus: 1, minus: 1,
+  at: 1, keys: 0, jsonPath: 2, tupleAt: 1, plus: 1, minus: 1,
   count: 0, nunique: "1 approx", sum: 1, sumOrNull: 0, first: "1 orderBy", last: "1 orderBy", shift: "2 by orderBy", diff: "2 by orderBy",
   pctChange: "2 by orderBy", mean: 0, min: 0, max: 0, quantile: "2 approx", median: "1 approx", std: "1 ddof", var: "1 ddof", cov: "2 ddof", corr: 1,
   wavg: 1, ewm: "1 halflife orderBy", where: 1, distinct: 0,

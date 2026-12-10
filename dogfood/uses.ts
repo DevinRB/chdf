@@ -24,6 +24,9 @@ export const probe = tableRef("probe", "probe", {
   d: t.Date,
   m: t.Map(t.String, t.UInt8),
   a: t.Array(t.UInt8),
+  aa: t.Array(t.Array(t.UInt8)),
+  j: t.JSON,
+  tup: t.Tuple(t.UInt32, t.String),
 });
 
 /** Something to join: it shares `n`, `ts` and `x` with the probe. */
@@ -139,6 +142,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Frame.drop": () => probe.drop("a", "m"),
   "Frame.rename": () => probe.rename({ n: "count" }),
   "Frame.assign": () => probe.assign((r) => ({ twice: r.n.mul(2) })),
+  "Frame.explode": () => probe.explode("a", { as: "el", outer: true }),
   "Frame.sortBy": () => probe.sortBy("s", { by: "n", dir: "desc", nulls: "first" }),
   "Frame.limit": () => probe.limit(10, { offset: 5 }),
   "Frame.limitBy": () => probe.sortBy("ts", "n").limitBy(2, { by: "s", offset: 1 }),
@@ -283,10 +287,18 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "ArrayAccessors.arr.contains": criterion((r) => r.a.arr.contains(3)),
   "ArrayAccessors.arr.map": column((r) => r.a.arr.map((item) => item.mul(2))),
   "ArrayAccessors.arr.filter": column((r) => r.a.arr.filter((item) => item.gt(1))),
+  "ArrayAccessors.arr.exists": criterion((r) => r.a.arr.exists((item) => item.gt(1))),
+  "ArrayAccessors.arr.all": criterion((r) => r.a.arr.all((item) => item.ge(0))),
+  "ArrayAccessors.arr.distinct": column((r) => r.a.arr.distinct()),
+  "ArrayAccessors.arr.sort": column((r) => r.a.arr.sort()),
+  "ArrayAccessors.arr.flatten": column((r) => r.aa.arr.flatten()),
   "ArrayAccessors.arr.sum": column((r) => r.a.arr.sum()),
+  "JsonAccessors.jsonPath": column((r) => r.j.jsonPath("user.age", t.Int64)),
+  "TupleAccessors.tupleAt": column((r) => r.tup.tupleAt(2)),
   "DynamicAccessors.is": () => tableRef("probe", "dynamic").filter(tableRef("probe", "dynamic").col("s").is["BUY"]!),
   "DynamicAccessors.inRange": () => tableRef("probe", "dynamic").filter(tableRef("probe", "dynamic").col("ts").inRange("2026-01-01T00:00:00Z", ago("1h"))),
   "DynamicAccessors.at": () => tableRef("probe", "dynamic").select(() => ({ v: tableRef("probe", "dynamic").col("m").at("k") })),
+  "DynamicAccessors.tupleAt": () => tableRef("probe", "dynamic").select(() => ({ v: tableRef("probe", "dynamic").col("tup").tupleAt(1) })),
   "DynamicAccessors.dt": () => probe.untyped().select(() => ({ v: probe.untyped().col("ts").dt.floor("1d", { tz: "UTC" }) })),
 
   // ---- reductions -------------------------------------------------------------

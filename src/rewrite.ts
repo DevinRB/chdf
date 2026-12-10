@@ -492,6 +492,7 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
     return filter;
   };
   const pushDown = (filter: Filter, here: At, childAt: At, isCopy: boolean, allowJoin: boolean): PlanNode => {
+    if (filter.predicates.some((p) => walkExpr(p, (n) => n.kind === "window" || n.kind === "shift"))) return filter;
     const ch = filter.source;
     if (ch.kind === "join") return allowJoin ? pushed(filter, here, ch, childAt, isCopy) : filter;
     if (rules !== RULES) return filter;
@@ -664,8 +665,20 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
         if (node.kind === "filter" || node.kind === "sort") {
           needed = new Set(own);
           mustExist = new Set(mustExist);
-          for (const e of node.kind === "filter" ? node.predicates : node.keys.map((k) => k.expr)) addCols(e, [needed, mustExist]);
+          const exprs = node.kind === "filter" ? node.predicates : node.keys.map((k) => k.expr);
+          for (const e of exprs) addCols(e, [needed, mustExist]);
+          if (deduped && exprs.some((e) => walkExpr(e, (n) => n.kind === "window" || n.kind === "shift"))) deduped = false;
           knownNames = all;
+        } else if (node.kind === "explode") {
+          needed = new Set(own);
+          mustExist = new Set(mustExist);
+          if (node.as !== node.column) {
+            needed.delete(node.as);
+            mustExist.delete(node.as);
+          }
+          needed.add(node.column);
+          mustExist.add(node.column);
+          deduped = false;
         } else if (node.kind === "limitBy") {
           needed = new Set([...own, ...node.by]);
           mustExist = new Set([...mustExist, ...node.by]);

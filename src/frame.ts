@@ -17,7 +17,7 @@ import { bind, compile } from "./bind.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { catalogDictionaries, exprDictionaries, illFormed, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
-import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, list, natural, nodeType, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
+import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, SCALAR_LIT, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, list, natural, nodeType, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
 import { JOINED, within } from "./formula.ts";
 import { FRAME_META, INSPECT, formatFrameSummary } from "./format.ts";
 import { frameInfo } from "./info.ts";
@@ -389,7 +389,25 @@ export class Fr {
   /** Sort keys over this frame's columns. A name is checked here, where the schema is known. */
   #order(keys: readonly unknown[]): readonly SortKey[] {
     const scope = this.#scope();
-    return Object.freeze(keys.map((key) => sortKey(key, (by) => (typeof by === "string" ? this.col(this.#has(by).name).node : this.#ordered(closed(row(resolveDeferred(by, scope), "A sort key").node, "A sort key"))))));
+    return Object.freeze(
+      keys.map((key) => {
+        const spec = key !== null && typeof key === "object" && !isEx(key) ? (key as { by?: unknown; collate?: unknown }) : undefined;
+        return sortKey(key, (by) => {
+          if (typeof by === "string") {
+            const col = this.#has(by);
+            if (spec?.collate !== undefined && col.rt.kind !== "string" && col.rt.kind !== "any") {
+              fail("E-TYPE", `collate (${JSON.stringify(spec.collate)}) requires a String sort key, not ${col.rt.text || col.rt.kind} (S19).`);
+            }
+            return this.col(col.name).node;
+          }
+          const resolved = row(resolveDeferred(by, scope), "A sort key");
+          if (spec?.collate !== undefined && resolved.rt.kind !== "string" && resolved.rt.kind !== "any") {
+            fail("E-TYPE", `collate (${JSON.stringify(spec.collate)}) requires a String sort key, not ${resolved.rt.text || resolved.rt.kind} (S19).`);
+          }
+          return this.#ordered(closed(resolved.node, "A sort key"));
+        });
+      }),
+    );
   }
 
   /** For names that are not identifiers, and for dynamic frames whose schema is not known offline. */
@@ -890,6 +908,24 @@ export class Fr {
     return this.#make({ kind: "latestBy", source: this.node, key: Object.freeze(key.map((name) => this.c[name]!.node)), orderBy });
   }
 
+  /** Expands an `Array(T)` column into one row per element (`ARRAY JOIN`, decision 0139). */
+  explode(column: unknown, options?: { as?: unknown; outer?: unknown }): Fr {
+    const col = this.#has(column);
+    if (col.rt.kind !== "array" && col.rt.kind !== "any") {
+      fail("E-TYPE", `explode() requires an Array column, but ${JSON.stringify(col.name)} is ${col.rt.text || col.rt.kind}.`);
+    }
+    const opts = (options === undefined ? {} : given(options, "explode", "as", "outer")) as { as?: unknown; outer?: unknown };
+    const as = opts.as === undefined ? col.name : userName(opts.as, "explode");
+    const outer = opts.outer === undefined ? false : choice(opts.outer, "explode outer", ...FLAGS);
+    if (as !== col.name && as in this.c) fail("E-DUPCOL", `explode() output column ${JSON.stringify(as)} already exists.`);
+    const item = col.rt.item ?? ANY;
+    const outRt = outer && item.kind !== "any" && SCALAR_LIT.test(item.kind) ? nullable(item, true) : item;
+    const cols = as === col.name
+      ? this.cols.map((c) => (c.name === col.name ? { name: as, rt: outRt } : c))
+      : [...this.cols, { name: as, rt: outRt }];
+    return this.#make({ kind: "explode", source: this.node, column: col.name, as, outer }, cols);
+  }
+
   pipe<Out>(fn: (frame: Fr) => Out): Out {
     return fn(this);
   }
@@ -1180,7 +1216,7 @@ strict(Fr.prototype, {
   leftJoin: "2 on where suffix nullsEqual expect validate knownAt",
   semiJoin: "2 on where nullsEqual expect validate",
   antiJoin: "2 on where nullsEqual expect validate",
-  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", pipe: 1, final: 0, tap: 1,
+  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", explode: "2 as outer", pipe: 1, final: 0, tap: 1,
   untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, checkCausal: "1 asOf granularity allowLookahead", sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
   collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS}`,
   stream: `1 ${EXEC_OPTS}`, toArrow: `1 ${EXEC_OPTS}`, schema: `1 ${EXEC_OPTS}`, estimate: `1 ${EXEC_OPTS}`,

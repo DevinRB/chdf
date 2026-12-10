@@ -771,7 +771,14 @@ export type Builtin =
   | "arr.contains"
   | "arr.map"
   | "arr.filter"
+  | "arr.exists"
+  | "arr.all"
+  | "arr.distinct"
+  | "arr.sort"
+  | "arr.flatten"
   | "arr.sum"
+  | "jsonPath"
+  | "tupleAt"
   | "keys"
   | "plus"
   | "minus"
@@ -797,6 +804,12 @@ export interface BuiltinOptions {
   readonly unit?: TimeDiffUnit;
   /** `round`: decimal places (integer in [-30, 30]; omitted when 0). */
   readonly decimals?: number;
+  /** `jsonPath`: dot-separated identifier path (L8-validated). */
+  readonly path?: string;
+  /** `jsonPath`: target ClickHouse type string (L8-validated). */
+  readonly type?: TypeText;
+  /** `tupleAt`: 1-based positional element index. */
+  readonly index?: number;
 }
 
 export interface KernelOptions {
@@ -1037,6 +1050,8 @@ export type PlanNode =
     }
   | { readonly kind: "union"; readonly inputs: readonly PlanNode[] }
   | { readonly kind: "latestBy"; readonly source: PlanNode; readonly key: readonly ExprNode[]; readonly orderBy: readonly SortKey[] }
+  /** Expands an `Array(T)` column into one row per element (`ARRAY JOIN`; `outer: true` keeps empty-array rows, decision 0139). */
+  | { readonly kind: "explode"; readonly source: PlanNode; readonly column: Ident; readonly as: Ident; readonly outer: boolean }
   /** Roles declared for the frame from this point on: `withRoles` (§4.3, §8). `loadPlan` checks every column name in them. */
   | { readonly kind: "annotate"; readonly source: PlanNode; readonly roles: Roles }
   /** Laws stated about the frame at this point: `expect` (§8.3). Sorted in canonical form; adjacent `expect` nodes merge. */
@@ -1141,6 +1156,15 @@ export interface TMap<MK extends ValidType = ValidType, MV extends ValidType = V
   readonly value: MV;
 }
 
+/** ClickHouse native `JSON` semi-structured object column (decision 0139). */
+export interface TJson { readonly t: "json" }
+
+/** ClickHouse `Tuple(...)` composite column with typed positional elements (decision 0139). */
+export interface TTuple<Items extends readonly ColType[] = readonly ColType[]> {
+  readonly t: "tuple";
+  readonly items: Items;
+}
+
 export interface TOpaque { readonly t: "opaque" }
 
 /** The type of a column whose schema is not known statically. Every operator is offered; checks happen at compile. */
@@ -1165,6 +1189,8 @@ export type ValidType =
   | TIp
   | TArray
   | TMap
+  | TJson
+  | TTuple
   | TOpaque
   | TAny;
 
@@ -1316,6 +1342,12 @@ export type Js<T extends ValidType> =
   T extends TUuid | TIp ? string :
   T extends TArray<infer E, infer EN> ? readonly JsOf<ColType<E, EN>>[] :
   T extends TMap<infer MK, infer MV> ? ReadonlyMap<Js<MK>, Js<MV>> :
+  T extends TJson ? string :
+  T extends TTuple<infer Items>
+    ? readonly ColType[] extends Items
+      ? readonly unknown[]
+      : { readonly [K in keyof Items]: Items[K] extends ColType<infer E, infer EN> ? Js<E> | (EN extends true ? null : never) : unknown }
+    :
   T extends TOpaque ? string : never;
 
 export type JsOf<C extends ColType> = Js<C["dtype"]> | (C["nullable"] extends true ? null : never);
@@ -1418,6 +1450,12 @@ export interface TypeSpecs {
   LowCardinality<T extends ValidType, N extends boolean>(inner: TypeSpec<T, N>): TypeSpec<T, N>;
   Array<T extends ValidType, N extends boolean>(item: TypeSpec<T, N>): TypeSpec<TArray<T, N>, false>;
   Map<K extends ValidType, V extends ValidType>(key: TypeSpec<K, false>, value: TypeSpec<V, boolean>): TypeSpec<TMap<K, V>, false>;
+  /** ClickHouse native `JSON` semi-structured object type (decision 0139). */
+  readonly JSON: TypeSpec<TJson, false>;
+  /** ClickHouse `Tuple(...)` composite type with typed positional elements (decision 0139). */
+  Tuple<const Items extends readonly [TypeSpec<ValidType, boolean>, ...TypeSpec<ValidType, boolean>[]]>(
+    ...items: Items
+  ): TypeSpec<TTuple<{ readonly [K in keyof Items]: Items[K] extends TypeSpec<infer U, infer UN> ? ColType<U, UN> : ColType<TAny, boolean> }>, false>;
   /** Any other server type, by its text. */
   opaque(typeText: string): TypeSpec<TOpaque, false>;
 }
@@ -1884,6 +1922,11 @@ export type ArraySumOf<E extends ValidType> =
   E extends TInt | TFloat | TDecimal ? SumOf<E> :
   never;
 
+export type ArrayFlattenOf<E extends ValidType> =
+  [E] extends [TAny] ? TAny :
+  E extends TArray<infer Inner, infer IN> ? TArray<Inner, IN> :
+  never;
+
 export interface ArrayAccessors<E extends ValidType, EN extends boolean, N extends boolean> {
   readonly arr: {
     /** Number of elements in the array. */
@@ -1896,19 +1939,72 @@ export interface ArrayAccessors<E extends ValidType, EN extends boolean, N exten
     map<U extends ValidType, UN extends boolean>(fn: (item: Expr<E, EN>) => Typed<"row", U, UN>): Expr<TArray<U, UN>, N>;
     /** Keeps array elements matching a typed boolean callback. */
     filter(fn: (item: Expr<E, EN>) => BoolValue): Expr<TArray<E, EN>, N>;
+    /** True when at least one element satisfies `fn` (`arrayExists`; false on empty arrays). */
+    exists(fn: (item: Expr<E, EN>) => BoolValue): Expr<TBool, N>;
+    /** True when every element satisfies `fn` (`arrayAll`; true on empty arrays). */
+    all(fn: (item: Expr<E, EN>) => BoolValue): Expr<TBool, N>;
+    /** Removes duplicate elements (and NULLs, matching ClickHouse `arrayDistinct`) while keeping first-seen order. */
+    distinct(): Expr<TArray<E, false>, N>;
+    /** Sorts elements in ascending order (`arraySort`). */
+    sort(): Expr<TArray<E, EN>, N>;
+    /** Flattens a nested `Array(Array(T))` into `Array(T)` (`arrayFlatten`). */
+    flatten(): Expr<ArrayFlattenOf<E>, N>;
     /** Sum of elements in a numeric or Bool array (`0` when empty; ignores NULL elements). */
     sum(): Expr<ArraySumOf<E>, N>;
   };
 }
 
+export type JsonPathNull<U extends ValidType, UN extends boolean> =
+  U extends TArray | TMap | TTuple | TJson | TOpaque ? UN : true;
+
+export interface JsonAccessors<N extends boolean> {
+  /** Extracts a typed subcolumn along a dot-separated identifier path (L8-validated; NULL when absent for scalar types). */
+  jsonPath<U extends ValidType, UN extends boolean>(path: string, type: TypeSpec<U, UN>): Expr<U, JsonPathNull<U, UN>>;
+}
+
+type TupleIdx1 = [
+  never, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+  16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+];
+
+type TupleNext1 = [
+  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+  17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+];
+
+export type TupleValidIndex<Items extends readonly ColType[]> =
+  number extends Items["length"]
+    ? number
+    : { readonly [K in keyof Items]: K extends keyof TupleNext1 ? TupleNext1[K] : number }[number];
+
+export type TupleElemType<Items extends readonly ColType[], I extends number> =
+  I extends keyof TupleIdx1
+    ? TupleIdx1[I] extends keyof Items
+      ? Items[TupleIdx1[I]] extends ColType<infer T, boolean> ? T : TAny
+      : TAny
+    : TAny;
+
+export type TupleElemNull<Items extends readonly ColType[], I extends number> =
+  I extends keyof TupleIdx1
+    ? TupleIdx1[I] extends keyof Items
+      ? Items[TupleIdx1[I]] extends ColType<ValidType, infer IN> ? IN : boolean
+      : boolean
+    : boolean;
+
+export interface TupleAccessors<Items extends readonly ColType[], N extends boolean> {
+  /** 1-based positional element lookup (`tupleElement(col, index)`), preserving element dtype and nullability. */
+  tupleAt<I extends TupleValidIndex<Items>>(index: I): Expr<TupleElemType<Items, I>, Or<N, TupleElemNull<Items, I>>>;
+}
+
 /** Accessors offered when the type is not known statically. */
-export interface DynamicAccessors extends StringAccessors<boolean> {
+export interface DynamicAccessors extends StringAccessors<boolean>, JsonAccessors<boolean> {
   readonly is: { readonly [label: string]: Expr<TBool, boolean> };
   inRange(
     from: string | Date | Placeholder<string> | TimeBoundExpr,
     to: string | Date | Placeholder<string> | TimeBoundExpr,
   ): Expr<TBool, boolean>;
   at(key: string | number): Expr<TAny, true>;
+  tupleAt(index: number): Expr<TAny, boolean>;
   readonly dt: TimeAccessors<TTime, boolean>["dt"];
 }
 
@@ -1928,7 +2024,7 @@ type OpsFor<K extends Kind, T extends ValidType, N extends boolean> =
   : T extends TBool
     ? BoolOps<K, N> & IfRow<K, BoolKernels>
   : T extends TStr<infer H>
-    ? OrderOps<K, TStr<H>, N> & IfRow<K, OrderKernels<TStr<H>> & StringAccessors<N> & (string extends H ? unknown : EnumAccessors<H, N>)>
+    ? OrderOps<K, TStr<H>, N> & IfRow<K, OrderKernels<TStr<H>> & StringAccessors<N> & JsonAccessors<N> & (string extends H ? unknown : EnumAccessors<H, N>)>
   : T extends TEnum<infer L>
     ? IfRow<K, EnumAccessors<L, N>>
   : T extends TDate
@@ -1939,6 +2035,12 @@ type OpsFor<K extends Kind, T extends ValidType, N extends boolean> =
     ? IfRow<K, MapAccessors<MK, MV, N>>
   : T extends TArray<infer E, infer EN>
     ? IfRow<K, ArrayAccessors<E, EN, N>>
+  : T extends TJson
+    ? IfRow<K, JsonAccessors<N>>
+  : T extends TTuple<infer Items>
+    ? IfRow<K, TupleAccessors<Items, N>>
+  : T extends TOpaque
+    ? IfRow<K, JsonAccessors<N>>
   : unknown;
 
 /** Sort-key helpers on row expressions: `r.col.asc()`, `r.col.desc({ nulls: "first" })` (§5.2, decision 0080). */
@@ -2529,6 +2631,23 @@ export interface Resampled<S extends Schema, On extends keyof S, Keys extends ke
   ): Frame<Simplify<Pick<S, Keys> & { readonly [P in On]: ColType<TTime, false> } & FilledSchema<R, Fill>>>;
 }
 
+export interface ExplodeOptions<As extends string = string, Outer extends boolean = false> {
+  /** Output column name for the exploded element. Defaults to replacing `column` in place. */
+  readonly as?: As;
+  /** Retain rows whose array is empty (NULL for scalar elements, independent of `join_use_nulls`, L9). Default false. */
+  readonly outer?: Outer;
+}
+
+type ExplodeElem<C extends ColType, Outer extends boolean> =
+  C["dtype"] extends TArray<infer E, infer EN>
+    ? ColType<E, Outer extends true ? (E extends TArray | TMap | TTuple | TJson | TOpaque ? EN : true) : EN>
+    : C["dtype"] extends TAny
+      ? ColType<TAny, boolean>
+      : never;
+
+export type Exploded<S extends Schema, K extends keyof S & string, As extends string, Outer extends boolean> =
+  Simplify<Omit<S, As> & { readonly [P in As]: ExplodeElem<S[K], Outer> }>;
+
 /**
  * When to run a pre-flight `EXPLAIN ESTIMATE` round-trip (§11.1).
  *   "auto"      skip pre-flight when server `max_rows_to_read` + `throw`
@@ -2900,6 +3019,15 @@ export interface Frame<S extends Schema = DynamicSchema> {
   union(...others: readonly Frame<S>[]): Frame<S>;
   /** One row per key: the last by `orderBy`, with every column taken from that row (S10). */
   latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): Frame<S>;
+  /**
+   * Expand an `Array(T)` column into one row per element (`ARRAY JOIN`, decision 0139).
+   * Pass `{ as }` to emit a new column while keeping the original array; pass `{ outer: true }`
+   * to retain rows with empty arrays (emitting NULL for scalar elements under every server setting, L9).
+   */
+  explode<const K extends keyof S & string, const As extends string = K, const Outer extends boolean = false>(
+    column: K,
+    options?: ExplodeOptions<As, Outer>,
+  ): Frame<Exploded<S, K, As, Outer>>;
   /** The extension point (§5.6): `frame.pipe(ts.ohlcv({ ... }))`. */
   pipe<Out>(fn: (frame: Frame<S>) => Out): Out;
   /** Apply ClickHouse `FINAL` to a direct table scan (ReplacingMergeTree/CollapsingMergeTree deduplication; fails with `E-TYPE` after other verbs, decision 0136). */
@@ -4180,6 +4308,10 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   rename<const M extends { readonly [K in keyof S]?: string }>(names: M): LocalFrame<AsSchema<Simplify<Renamed<S, M>>>>;
   assign<R extends ExprRecord>(build: ((r: RowOf<S>) => R) | R): LocalFrame<Assigned<S, R>>;
   distinct(): LocalFrame<S>;
+  explode<const K extends keyof S & string, const As extends string = K, const Outer extends boolean = false>(
+    column: K,
+    options?: ExplodeOptions<As, Outer>,
+  ): LocalFrame<Exploded<S, K, As, Outer>>;
   sortBy(...keys: readonly SortSpec<S>[]): LocalFrame<S>;
   limit(n: number, options?: { readonly offset?: number }): LocalFrame<S>;
   head(n?: number): Table<S>;

@@ -176,7 +176,13 @@ export function specOf(d: ChDtype): TypeSpecImpl | undefined {
     }
     case "array": return of("Array", d.item);
     case "map": return of("Map", d.key, d.value);
-    case "tuple": case "opaque": return undefined;
+    case "tuple": {
+      if (d.elements.length === 0 || d.elements.some((el) => el.name !== undefined)) return undefined;
+      const inner = d.elements.map((el) => specOf(el.dtype));
+      return inner.includes(undefined) ? undefined : t.Tuple(...(inner as TypeSpecImpl[]));
+    }
+    case "opaque":
+      return d.text === "JSON" ? t.JSON : undefined;
     default: return make[PLAIN[d.kind]];
   }
 }
@@ -189,9 +195,19 @@ function column(c: ColumnInfo, pulled: string): Col {
   const spec = specOf(c.dtype);
   const said = spec ? spec.text : c.dtype.kind === "opaque" ? c.dtype.text : c.typeText;
   if (said !== c.typeText) refuse(`column ${JSON.stringify(c.name)} typeText ${JSON.stringify(c.typeText)} does not match its dtype ${JSON.stringify(said)}`);
-  // A server prints types the type grammar does not know, such as a tuple with a quoted name. Such a column is
-  // selectable and has no operator. Its text is data here: what reaches SQL goes through the grammar there (L8).
-  const rt: RType = spec ? spec.rt : Object.freeze({ kind: "opaque", nullable: false, text: c.typeText });
+  // Preserve positional element types for named Tuple columns (when all elements are modeled) and native JSON(...) columns from pulled catalogs.
+  const rt: RType = spec
+    ? spec.rt
+    : c.dtype.kind === "tuple" && c.dtype.elements.length > 0 && c.dtype.elements.every((el) => specOf(el.dtype) !== undefined)
+      ? Object.freeze({
+          kind: "tuple" as const,
+          nullable: false,
+          text: c.typeText,
+          elements: Object.freeze(c.dtype.elements.map((el) => specOf(el.dtype)!.rt)),
+        })
+      : c.dtype.kind === "opaque" && /^JSON(?:\(|$)/.test(c.typeText)
+        ? Object.freeze({ kind: "json" as const, nullable: false, text: c.typeText })
+        : Object.freeze({ kind: "opaque" as const, nullable: false, text: c.typeText });
   const list = c.domain.list;
   const values = list?.values.map((one) => one.value) ?? [];
   // Only a type closes a domain (spec §4.2): an Enum or a Bool has its labels as a closed list, and nothing else has one.

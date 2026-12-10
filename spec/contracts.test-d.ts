@@ -89,6 +89,7 @@ import {
   type Simplify,
   type SumCol,
   type Table,
+  type TArray,
   type TBool,
   type TDate,
   type TDecimal,
@@ -1743,6 +1744,54 @@ assert<Equal<typeof b3MultiParamAgg, Agg<TOpaque, true>>>();
 const b3Final = trades.final();
 assert<Equal<typeof b3Final, typeof trades>>();
 
+// ---- Wave C3: array builtins, explode, t.JSON/jsonPath, t.Tuple/tupleAt, collate (decision 0139) ----
+
+const c3Tbl = tableRef("market", "c3_types", {
+  sym: t.String,
+  tags: t.Array(t.Nullable(t.String)),
+  matrix: t.Array(t.Array(t.Int32)),
+  payload: t.JSON,
+  rawJson: t.String,
+  pair: t.Tuple(t.String, t.Nullable(t.Int64)),
+});
+
+const c3ArrExists = c3Tbl.c.tags.arr.exists((s) => s.notNull());
+const c3ArrAll = c3Tbl.c.tags.arr.all((s) => s.notNull());
+const c3ArrDistinct = c3Tbl.c.tags.arr.distinct();
+const c3ArrSort = c3Tbl.c.tags.arr.sort();
+const c3ArrFlatten = c3Tbl.c.matrix.arr.flatten();
+assert<Equal<typeof c3ArrExists, Expr<TBool, false>>>();
+assert<Equal<typeof c3ArrAll, Expr<TBool, false>>>();
+assert<Equal<typeof c3ArrDistinct, Expr<TArray<TStr, false>, false>>>();
+assert<Equal<typeof c3ArrSort, Expr<TArray<TStr, true>, false>>>();
+assert<Equal<typeof c3ArrFlatten, Expr<TArray<TInt<32, true>, false>, false>>>();
+
+const c3ExplodeReplace = c3Tbl.explode("tags");
+const c3ExplodeAs = c3Tbl.explode("matrix", { as: "row" });
+const c3ExplodeOuter = c3Tbl.explode("matrix", { as: "row", outer: true });
+assert<Equal<typeof c3ExplodeReplace.c.tags, Expr<TStr, true>>>();
+assert<Equal<typeof c3ExplodeAs.c.row, Expr<TArray<TInt<32, true>, false>, false>>>();
+assert<Equal<typeof c3ExplodeOuter.c.row, Expr<TArray<TInt<32, true>, false>, false>>>();
+
+const c3JsonInt = c3Tbl.c.payload.jsonPath("user.age", t.Int64);
+const c3JsonArr = c3Tbl.c.payload.jsonPath("user.tags", t.Array(t.String));
+const c3RawJsonStr = c3Tbl.c.rawJson.jsonPath("user.name", t.String);
+assert<Equal<typeof c3JsonInt, Expr<TInt<64, true>, true>>>();
+assert<Equal<typeof c3JsonArr, Expr<TArray<TStr, false>, false>>>();
+assert<Equal<typeof c3RawJsonStr, Expr<TStr, true>>>();
+
+const c3Tup1 = c3Tbl.c.pair.tupleAt(1);
+const c3Tup2 = c3Tbl.c.pair.tupleAt(2);
+assert<Equal<typeof c3Tup1, Expr<TStr, false>>>();
+assert<Equal<typeof c3Tup2, Expr<TInt<64, true>, true>>>();
+// @ts-expect-error tupleAt is 1-based; index 0 is out of bounds
+c3Tbl.c.pair.tupleAt(0);
+// @ts-expect-error tupleAt rejects index past tuple length
+c3Tbl.c.pair.tupleAt(3);
+
+const c3Collate = c3Tbl.sortBy({ by: "sym", dir: "asc", nulls: "last", collate: "en" });
+assert<Equal<typeof c3Collate, typeof c3Tbl>>();
+
 export {
   b1Connect,
   b1Exec,
@@ -1757,6 +1806,20 @@ export {
   b3ParamAgg,
   b3MultiParamAgg,
   b3Final,
+  c3ArrExists,
+  c3ArrAll,
+  c3ArrDistinct,
+  c3ArrSort,
+  c3ArrFlatten,
+  c3ExplodeReplace,
+  c3ExplodeAs,
+  c3ExplodeOuter,
+  c3JsonInt,
+  c3JsonArr,
+  c3RawJsonStr,
+  c3Tup1,
+  c3Tup2,
+  c3Collate,
   forged,
   staleManifest,
   manifest,

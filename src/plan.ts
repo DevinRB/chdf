@@ -68,6 +68,7 @@ export type PlanNode =
     }
   | { readonly kind: "union"; readonly inputs: readonly PlanNode[] }
   | { readonly kind: "latestBy"; readonly source: PlanNode; readonly key: readonly Node[]; readonly orderBy: readonly SortKey[] }
+  | { readonly kind: "explode"; readonly source: PlanNode; readonly column: string; readonly as: string; readonly outer: boolean }
   | { readonly kind: "annotate"; readonly source: PlanNode; readonly roles: Roles }
   | { readonly kind: "expect"; readonly source: PlanNode; readonly laws: readonly LawRequirement[] };
 

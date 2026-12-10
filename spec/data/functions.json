@@ -90,7 +90,22 @@
       {"receivers": ["array"], "args": [{"name": "fn", "type": "(item: Expr<E, EN>) => Typed<\"row\", U, UN>"}], "options": [], "result": "TArray<U, UN>", "nullable": "receiver"}
     ],
     "arr.filter": [{"receivers": ["array"], "args": [{"name": "fn", "type": "(item: Expr<E, EN>) => BoolValue"}], "options": [], "result": "TArray<E, EN>", "nullable": "receiver"}],
+    "arr.exists": [{"receivers": ["array"], "args": [{"name": "fn", "type": "(item: Expr<E, EN>) => BoolValue"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "arr.all": [{"receivers": ["array"], "args": [{"name": "fn", "type": "(item: Expr<E, EN>) => BoolValue"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "arr.distinct": [{"receivers": ["array"], "args": [], "options": [], "result": "TArray<E, false>", "nullable": "receiver"}],
+    "arr.sort": [{"receivers": ["array"], "args": [], "options": [], "result": "TArray<E, EN>", "nullable": "receiver"}],
+    "arr.flatten": [{"receivers": ["array"], "args": [], "options": [], "result": "ArrayFlattenOf<E>", "nullable": "receiver"}],
     "arr.sum": [{"receivers": ["array"], "args": [], "options": [], "result": "ArraySumOf<E>", "nullable": "receiver"}],
+    "jsonPath": [
+      {
+        "receivers": ["string", "json", "opaque"],
+        "args": [],
+        "options": [{"name": "path", "type": "string"}, {"name": "type", "type": "TypeSpec<U, UN>"}],
+        "result": "U",
+        "nullable": "receiver"
+      }
+    ],
+    "tupleAt": [{"receivers": ["tuple"], "args": [], "options": [{"name": "index", "type": "I"}], "result": "TupleElemType<Items, I>", "nullable": "receiver"}],
     "keys": [{"receivers": ["map"], "args": [], "options": [], "result": "TArray<MK, false>", "nullable": "receiver"}],
     "plus": [
       {"receivers": ["date"], "args": [], "options": [{"name": "length", "type": "DurationInput"}], "result": "TDate", "nullable": "receiver"},

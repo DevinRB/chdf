@@ -50,8 +50,8 @@ export type X =
   | { readonly x: "now" }
   /** `when([[c, v], ...], otherwise?)`. */
   | { readonly x: "when"; readonly branches: readonly (readonly [X, X])[]; readonly otherwise?: X }
-  /** `arr.map(x => body)` or `arr.filter(x => body)`. */
-  | { readonly x: "lambda"; readonly op: "map" | "filter"; readonly on: X; readonly body: X }
+  /** `arr.map`, `arr.filter`, `arr.exists`, or `arr.all`. */
+  | { readonly x: "lambda"; readonly op: "map" | "filter" | "exists" | "all"; readonly on: X; readonly body: X }
   /** `column.is.label`. */
   | { readonly x: "is"; readonly on: X; readonly label: string }
   | { readonly x: "call"; readonly method: string; readonly on: X; readonly args: readonly Arg[] };
@@ -325,7 +325,7 @@ function build(x: X, row: Row, left?: Row, lam?: Ex): any {
       return x.otherwise ? when(branches as never, build(x.otherwise, row, left, lam)) : when(branches as never);
     }
     case "lambda": {
-      const on = build(x.on, row, left, lam) as Ex & { arr: { map(f: (e: Ex) => Ex): Ex; filter(f: (e: Ex) => Ex): Ex } };
+      const on = build(x.on, row, left, lam) as Ex & { arr: { map(f: (e: Ex) => Ex): Ex; filter(f: (e: Ex) => Ex): Ex; exists(f: (e: Ex) => Ex): Ex; all(f: (e: Ex) => Ex): Ex } };
       const made = on.arr[x.op]((el: Ex) => build(x.body, row, left, el));
       reached.add(`${on.grain}:${on.rt.kind}:arr.${x.op}`);
       return made;
@@ -364,7 +364,7 @@ function argument(arg: Arg, row: Row, left?: Row, lam?: Ex): unknown {
 /** The methods a formula writes as operators (spec §5.4). */
 const OPERATORS: Readonly<Record<string, string>> = { add: "+", sub: "-", mul: "*", div: "/", mod: "%", pow: "^", eq: "=", ne: "!=", lt: "<", le: "<=", gt: ">", ge: ">=", and: "and", or: "or" };
 /** The built-ins a formula calls with their receiver first, where their arguments are values. */
-const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "str.concat", "bytes.len", "bytes.slice", "arr.len", "arr.at", "arr.contains", "arr.sum", "keys", "plus", "minus", "round", "ln", "exp", "sqrt", "erf", "erfc"]);
+const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "str.concat", "bytes.len", "bytes.slice", "arr.len", "arr.at", "arr.contains", "arr.distinct", "arr.sort", "arr.sum", "keys", "plus", "minus", "round", "ln", "exp", "sqrt", "erf", "erfc"]);
 
 /**
  * `x` written as a formula and read by `expr` (spec §5.4, decision 0059), held to the tree its fluent form builds: an operator
@@ -1400,8 +1400,8 @@ export function exprCase(seed: number, options: Omit<Options, "accept" | "types"
 
   const arrExpr = (): X | undefined => {
     const canSum = aRt.item!.kind === "int" || aRt.item!.kind === "float" || aRt.item!.kind === "decimal" || aRt.item!.kind === "bool";
-    const k = Math.floor(next() * (canSum ? 6 : 5));
-    if (k === 5) return valid(call("arr.sum", col("a")));
+    const k = Math.floor(next() * (canSum ? 10 : 9));
+    if (k === 9) return valid(call("arr.sum", col("a")));
     if (k === 0) return valid(call("arr.len", col("a")));
     if (k === 1) return valid(call("arr.at", col("a"), { v: pick([-2, -1, 0, 1, 2, 5]) }));
     if (k === 2) {
@@ -1417,11 +1417,14 @@ export function exprCase(seed: number, options: Omit<Options, "accept" | "types"
             : call("add", { x: "var" }, { v: 1 });
       return valid({ x: "lambda", op: "map", on: col("a"), body });
     }
+    if (k === 4) return valid(call("arr.distinct", col("a")));
+    if (k === 5) return valid(call("arr.sort", col("a")));
     const pred: X =
       aRt.item!.kind === "string"
         ? call("ne", { x: "var" }, { v: "" })
         : call("gt", { x: "var" }, { v: 0 });
-    return valid({ x: "lambda", op: "filter", on: col("a"), body: pred });
+    const op = k === 6 ? "filter" : k === 7 ? "exists" : "all";
+    return valid({ x: "lambda", op, on: col("a"), body: pred });
   };
 
   const mapExpr = (): X | undefined => {

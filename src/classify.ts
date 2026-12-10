@@ -128,6 +128,24 @@ export function paramName(name: unknown): ParamName {
   return name as ParamName;
 }
 
+const JSON_PATH = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+/** A dotted JSON subcolumn path (L8: ASCII identifier segments only, never spliceable SQL). */
+export function jsonPathName(path: unknown): string {
+  if (typeof path !== "string" || !JSON_PATH.test(path)) {
+    return fail("E-TYPE", `${show(path)} is not a valid JSON path (expected dot-separated identifier segments like "a.b_1").`);
+  }
+  return path;
+}
+
+const COLLATION = /^[A-Za-z][A-Za-z0-9_]*$/;
+/** A ClickHouse sort collation name (S19, L8: ASCII letters/digits/underscore starting with a letter). */
+export function collationName(name: unknown): string {
+  if (typeof name !== "string" || !COLLATION.test(name)) {
+    return fail("E-TYPE", `${show(name)} is not a valid collation name (expected [A-Za-z][A-Za-z0-9_]*, e.g. "en" or "utf8_general_ci").`);
+  }
+  return name;
+}
+
 // A type is `Name` or `Name(arguments)`. Inside the parentheses are names, numbers,
 // quoted strings, commas and `=`, and every parenthesis is opened by a name and closed.
 // Nothing else is a token: no comment, semicolon, backtick, brace or operator.

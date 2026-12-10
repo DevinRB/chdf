@@ -40,9 +40,9 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|dictGet|lambda|var|agg|shift|call|aggCall|raw)$/;
+const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|explode|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|dictGet|lambda|var|agg|shift|call|aggCall|raw)$/;
 /** The built-ins the printer lowers (spec §5.1, A18, T5). */
-const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like|concat)|bytes\.(len|slice)|dt\.(floor|year|month|day|hour|minute|second|diff)|arr\.(len|at|contains|map|filter|sum)|keys|plus|minus|round|ln|exp|sqrt|erf|erfc)$/;
+const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like|concat)|bytes\.(len|slice)|dt\.(floor|year|month|day|hour|minute|second|diff)|arr\.(len|at|contains|map|filter|exists|all|distinct|sort|flatten|sum)|jsonPath|tupleAt|keys|plus|minus|round|ln|exp|sqrt|erf|erfc)$/;
 const DAY = 86_400_000_000_000n;
 const INT64_MAX = 9_223_372_036_854_775_807n;
 const INT128_MAX = (1n << 127n) - 1n;
@@ -161,14 +161,15 @@ function compiles(root: PlanNode, first = false, uniqueOrdered?: ReadonlySet<Nod
 /** The plan nodes, which hold expressions and other plans: an expression in one of them stands in what it says here. */
 const PLAN_KINDS: Readonly<Record<string, string>> = {
   scan: "a scan", view: "a view", inline: "an inline table", rawQuery: "a raw query", filter: "a filter", project: "a projection", drop: "a drop", rename: "a rename", aggregate: "an aggregation", distinct: "a distinct",
-  sort: "a sort key", limit: "a limit", limitBy: "a limitBy", join: "a join's condition", asofJoin: "an as-of join", union: "a union", latestBy: "latestBy", annotate: "roles", expect: "a law",
+  sort: "a sort key", limit: "a limit", limitBy: "a limitBy", join: "a join's condition", asofJoin: "an as-of join", union: "a union", latestBy: "latestBy", explode: "an explode", annotate: "roles", expect: "a law",
 };
 
+const WINDOW_PLACES = new Set(["a projection", "a filter", "a sort key"]);
+
 /**
- * Where a window may stand (S17, S18, decision 0070): in a projection, over the rows of its stage. In a filter, a sort key, a key
- * or a measure of an aggregation, or a join's condition it would have to be computed in a stage of its own first, and inside a
- * window or a reduction it would be a window function inside a window function: each refuses by name until it is staged. A
- * server aggregate cannot share a joint sample, so beside another reduction under one it refuses too. A loop (L13).
+ * Where a window may stand (S17, S18, decisions 0070, 0139): in a projection, a filter, or a sort key
+ * (auto-staged in sql.ts). Inside an aggregation, a join's condition, or another window/reduction it still
+ * refuses by name. A server aggregate cannot share a joint sample, so beside another reduction under one it refuses too. A loop (L13).
  */
 function placesWindows(root: PlanNode): void {
   const todo: (readonly [unknown, string])[] = [[root, "a plan"]];
@@ -185,11 +186,11 @@ function placesWindows(root: PlanNode): void {
     const node = value as { kind?: unknown; body?: Node; scope?: { kind: string; support?: string } };
     const plan = typeof node.kind === "string" && Object.hasOwn(PLAN_KINDS, node.kind) ? node.kind : undefined;
     if (node.kind === "window") {
-      if (where !== "a projection") notYet(`Compiling a window in ${where}`);
+      if (!WINDOW_PLACES.has(where)) notYet(`Compiling a window in ${where}`);
       const made = leavesOf(node.body!);
       if (node.scope!.support === "joint" && made.length > 1 && made.some((leaf) => leaf.kind === "aggCall")) notYet("Compiling a server aggregate alongside another reduction in the same window");
     }
-    if (node.kind === "shift" && where !== "a projection") notYet(`Compiling a shift in ${where}`);
+    if (node.kind === "shift" && !WINDOW_PLACES.has(where)) notYet(`Compiling a shift in ${where}`);
     for (const [key, part] of Object.entries(value)) {
       const here = plan === undefined ? (node.kind === "window" || node.kind === "shift" || node.kind === "agg" ? "a reduction over a window" : where)
         : key === "source" || key === "left" || key === "right" || key === "inputs" ? "a plan"
@@ -231,13 +232,13 @@ export function missingLowerings(input: PlanNode | { readonly root: PlanNode }):
         seen.set(value, where);
       }
       if (node.kind === "window") {
-        if (where !== "a projection") record(`Compiling a window in ${where}`);
+        if (!WINDOW_PLACES.has(where)) record(`Compiling a window in ${where}`);
         const made = leavesOf(node.body!);
         if (node.scope?.support === "joint" && made.length > 1 && made.some((leaf) => leaf.kind === "aggCall")) {
           record("Compiling a server aggregate alongside another reduction in the same window");
         }
       }
-      if (node.kind === "shift" && where !== "a projection") record(`Compiling a shift in ${where}`);
+      if (node.kind === "shift" && !WINDOW_PLACES.has(where)) record(`Compiling a shift in ${where}`);
       let waits: string | undefined;
       if (node.kind === "builtin") waits = BUILT.test(node.name!) ? undefined : written(node.name!);
       else if (node.kind === "window") waits = undefined;
@@ -636,9 +637,9 @@ class Binder {
           if (idxArg.kind === "lit" && idxArg.type === "Int64") return dyn["arr"]!["at"]!(BigInt(idxArg.value as string));
           return dyn["arr"]!["at"]!(this.ex(idxArg, c, false));
         }
-        if (node.name === "arr.sum") {
-          if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.sum needs an array, not ${hay.rt.text || hay.rt.kind}.`);
-          return dyn["arr"]!["sum"]!();
+        if (node.name === "arr.sum" || node.name === "arr.distinct" || node.name === "arr.sort" || node.name === "arr.flatten") {
+          if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `${node.name} needs an array, not ${hay.rt.text || hay.rt.kind}.`);
+          return dyn["arr"]![method!]!();
         }
         if (node.name === "arr.contains") {
           if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.contains needs an array, not ${hay.rt.text || hay.rt.kind}.`);
@@ -647,7 +648,7 @@ class Binder {
           if (item.kind !== "any" && val.rt.text !== item.text) return fail("E-TYPE", `arr.contains value must be ${item.text}, not ${val.rt.text || val.rt.kind}.`);
           return new Ex(node, hay.grain, t.Bool.rt, false);
         }
-        if (node.name === "arr.map" || node.name === "arr.filter") {
+        if (node.name === "arr.map" || node.name === "arr.filter" || node.name === "arr.exists" || node.name === "arr.all") {
           const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;
           const paramName = lam.params[0]!;
           return dyn["arr"]![method!]!((elem: Ex) => {
@@ -655,6 +656,13 @@ class Binder {
             this.#vars.set(paramName, elem);
             try { return this.ex(lam.body, c, false); } finally { if (prev === undefined) this.#vars.delete(paramName); else this.#vars.set(paramName, prev); }
           });
+        }
+        if (node.name === "jsonPath") {
+          const targetRt = typeOf(node.options.type);
+          return hay.jsonPath(node.options.path, { text: node.options.type!, rt: targetRt });
+        }
+        if (node.name === "tupleAt") {
+          return hay.tupleAt(node.options.index);
         }
         if (node.name === "dt.diff") {
           if (hay.rt.kind === "any") return fail("E-TYPE", `dt.diff needs a known date or time type; call .as(...) on the expression first (§6.2).`);
@@ -751,7 +759,7 @@ class Binder {
         const [arg, other] = node.args.map((part) => ex(part));
         const { p, ddof, minCount, orderBy, halflife, approx } = node.options;
         // An order, where one was written: it is held to the frame's uniqueness evidence before any lowering is (S1).
-        const order = orderBy && { orderBy: orderBy.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls })) };
+        const order = orderBy && { orderBy: orderBy.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls, ...(key.collate === undefined ? {} : { collate: key.collate }) })) };
         const made =
           RANKED.test(node.kernel) ? ranking(node.kernel as "rank", order)
           : !arg ? count()
@@ -807,7 +815,7 @@ class Binder {
         return notYet(`Compiling ${node.kind}`);
     }
     function sorted(keys: readonly SortKey[]): unknown[] {
-      return keys.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls }));
+      return keys.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls, ...(key.collate === undefined ? {} : { collate: key.collate }) }));
     }
   }
 
@@ -925,7 +933,7 @@ class Binder {
         return after(frame, node, [...keys, ...measures]);
       }
       case "distinct": return frame.distinct();
-      case "sort": return frame.sortBy(...node.keys.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls })));
+      case "sort": return frame.sortBy(...node.keys.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls, ...(key.collate === undefined ? {} : { collate: key.collate }) })));
       case "limit": {
         if (this.#advice && !limitTotal(proofOf(frame), factsOf(frame))) {
           this.#advice.push(Object.freeze({
@@ -1114,7 +1122,7 @@ class Binder {
           this.ex(k, frame.c, false);
           return k.name;
         });
-        const orderKeys = node.orderBy.map((k) => ({ by: this.ex(k.expr, frame.c, false), dir: k.dir, nulls: k.nulls }));
+        const orderKeys = node.orderBy.map((k) => ({ by: this.ex(k.expr, frame.c, false), dir: k.dir, nulls: k.nulls, ...(k.collate === undefined ? {} : { collate: k.collate }) }));
         if (!orderKeys.length) fail("E-TYPE", "latestBy() requires at least one orderBy key.");
         for (let i = 1; i < orderKeys.length; i++) {
           const k = orderKeys[i]!;
@@ -1139,6 +1147,8 @@ class Binder {
         }
         return frame.latestBy({ key: keyNames, orderBy: orderKeys });
       }
+      case "explode":
+        return frame.explode(node.column, { as: node.as, outer: node.outer });
       case "union": {
         const others = node.inputs.slice(1).map((inp) => this.frame(inp));
         return frame.union(...others);

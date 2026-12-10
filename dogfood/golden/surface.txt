@@ -85,6 +85,8 @@ built     TypeSpecs.Nullable
 built     TypeSpecs.LowCardinality
 built     TypeSpecs.Array
 built     TypeSpecs.Map
+built     TypeSpecs.JSON
+built     TypeSpecs.Tuple
 built     TypeSpecs.opaque
 compiles  CoreOps.eq
 compiles  CoreOps.ne
@@ -183,10 +185,18 @@ compiles  ArrayAccessors.arr.at
 compiles  ArrayAccessors.arr.contains
 compiles  ArrayAccessors.arr.map
 compiles  ArrayAccessors.arr.filter
+compiles  ArrayAccessors.arr.exists
+compiles  ArrayAccessors.arr.all
+compiles  ArrayAccessors.arr.distinct
+compiles  ArrayAccessors.arr.sort
+compiles  ArrayAccessors.arr.flatten
 compiles  ArrayAccessors.arr.sum
+compiles  JsonAccessors.jsonPath
+compiles  TupleAccessors.tupleAt
 compiles  DynamicAccessors.is
 compiles  DynamicAccessors.inRange
 compiles  DynamicAccessors.at
+compiles  DynamicAccessors.tupleAt
 compiles  DynamicAccessors.dt
 compiles  SortOps.asc
 compiles  SortOps.desc
@@ -221,6 +231,7 @@ compiles  Frame.antiJoin
 compiles  Frame.asofJoin
 compiles  Frame.union
 compiles  Frame.latestBy
+compiles  Frame.explode
 compiles  Frame.pipe
 compiles  Frame.final
 compiles  Frame.tap
@@ -308,6 +319,7 @@ built     LocalFrame.drop
 built     LocalFrame.rename
 built     LocalFrame.assign
 built     LocalFrame.distinct
+built     LocalFrame.explode
 built     LocalFrame.sortBy
 built     LocalFrame.limit
 built     LocalFrame.head

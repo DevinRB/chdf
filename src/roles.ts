@@ -817,6 +817,33 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
       const drops = sums.map(([column]) => lost("measures", verb, "distinct() collapses duplicate rows, invalidating additive aggregation.", column));
       return after(from, verb, { ...from.roles, measures: Object.freeze(measures.filter(([, measure]) => measure.kind !== "additive")) }, inferred, drops);
     }
+    case "explode": {
+      const replaced = node.as === node.column;
+      const made = replaced
+        ? carry(from, verb, (column) => (column === node.column ? undefined : column), (column) => `${quote(column)} is replaced by explode().`)
+        : { out: { ...from.roles } as Out, inferred: new Set(from.inferred), drops: [] as RoleDrop[] };
+      const out = made.out;
+      const inferred = new Set(made.inferred);
+      const drops: RoleDrop[] = [...made.drops];
+      for (const key of IDENTIFY) {
+        if (out[key] === undefined) continue;
+        drops.push(lost(key, verb, "explode() duplicates input rows across array elements.", key === "tieBreakSeq" ? out.tieBreakSeq : undefined));
+        delete out[key];
+        inferred.delete(key);
+      }
+      const measures = out.measures ?? [];
+      const sums = measures.filter(([, measure]) => measure.kind === "additive");
+      if (sums.length) {
+        for (const [column] of sums) {
+          inferred.delete(mark("measures", column));
+          drops.push(lost("measures", verb, "explode() duplicates input rows across array elements, invalidating additive aggregation.", column));
+        }
+        out.measures = Object.freeze(measures.filter(([, measure]) => measure.kind !== "additive"));
+      }
+      const pinned = new Set(from.pinned);
+      if (replaced) pinned.delete(node.column);
+      return after(from, verb, out, inferred, drops, from.bounded, from.folded, pinned);
+    }
     case "join":
     case "asofJoin":
       return join(node, from, inputs[1]!, verb, taken, once);

@@ -537,7 +537,8 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   dt: [{ from: "at", nest: (e) => e.dt.floor("1h") }],
   str: [{ from: "s", nest: (e) => e.str.lower() }, { from: "s", nest: (e) => e.str.slice(1, 3) }, { from: "s", nest: (e) => e.str.concat("-") }],
   bytes: [{ from: "s", nest: (e) => e.bytes.slice(1, 3) }],
-  arr: [{ from: "a", nest: (e) => e.arr.map((x: any) => x.add(1)) }, { from: "a", nest: (e) => e.arr.filter((x: any) => x.gt(1)) }],
+  arr: [{ from: "a", nest: (e) => e.arr.map((x: any) => x.add(1)) }, { from: "a", nest: (e) => e.arr.filter((x: any) => x.gt(1)) }, { from: "a", nest: (e) => e.arr.distinct() }, { from: "a", nest: (e) => e.arr.sort() }],
+  jsonPath: [{ from: "s", nest: (e) => e.jsonPath("a", t.String) }],
   // Windows over windows.
   shift: [{ from: "f", nest: (e) => e.shift(1) }],
   diff: [{ from: "f", nest: (e) => e.diff(1) }],
@@ -559,6 +560,7 @@ const NOT_NESTED: Readonly<Record<string, string>> = {
   is: "a Bool, which no operator turns back into an Enum",
   values: "the labels of an Enum, constants that take no argument",
   at: "a map's value, and a value of a map is no map: `map.at(k).at(k)` needs a map of maps, which no operator builds",
+  tupleAt: "a tuple element is not a tuple unless the tuple itself nests tuples",
   keys: "an array of a map's keys, and an array has no keys",
   asc: "a sort key spec for sortBy/orderBy, not an expression",
   desc: "a sort key spec for sortBy/orderBy, not an expression",

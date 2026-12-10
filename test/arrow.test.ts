@@ -15,6 +15,7 @@ import type {
 import {
   checkArrowFraming,
   decodeArrowStream,
+  decompressZstd,
   walkArrowStream,
 } from "../src/arrow.ts";
 import { versionOf } from "../src/catalog.ts";
@@ -498,7 +499,7 @@ test("arrow §9.1, §9.3, §6.2, L5: probe codec selection (uncompressed / lz4 /
   assert.equal(capsLz4.codec, "arrow_lz4_worker");
 
   const capsZstd = buildCapabilities(await probeBytesFor("zstd", 1), { headersReadable: true, exceptionTag: true, summaryReadable: true });
-  assert.equal(capsZstd.codec, "row_binary");
+  assert.equal(capsZstd.codec, "arrow_zstd_worker");
 
   // 2. Schema drift detection on ArrowStream (Int32 -> Int64, Int32 -> Nullable(Int32)), while LowCardinality(String) vs String is NOT drift.
   const driftBytes = await runner.queryBytes(
@@ -624,3 +625,80 @@ test("arrow live HTTP: connect() uses arrow_uncompressed over direct transport i
 
   await conn.disconnect();
 });
+
+// ---- Pure-TS RFC 8878 Zstd ArrowStream decompression (decision 0139) --------
+
+test("L4, L5, L10 [fixture]: pure-TS RFC 8878 Zstd ArrowStream matches uncompressed Arrow across raw/RLE/FSE+Huffman/multi-batch ClickHouse outputs (decision 0139)", async () => {
+  const queries: readonly (readonly [string, string])[] = [
+    ["small raw/RLE table", "SELECT toInt32(number) AS id, 'constant' AS tag, toFloat64(number * 0.5) AS x FROM numbers(8)"],
+    [
+      "large repetitive strings, numbers, nulls, decimals, and arrays (compressed FSE + Huffman)",
+      "SELECT toInt64(number) AS id, concat('sym_', toString(number % 17), '_', repeat('abc', toUInt64(number % 5))) AS s, if(number % 4 = 0, NULL, toFloat64(number) / 3.0) AS px, toDecimal64(number * 123, 2) AS amt, [toInt32(number % 7), toInt32(number % 11)] AS arr FROM numbers(4000)",
+    ],
+    [
+      "high-entropy SHA256 hex strings + RLE zero column (raw/compressed mixed blocks)",
+      "SELECT toUInt64(number) AS id, hex(SHA256(toString(number))) AS hash, toInt32(0) AS zero_rle FROM numbers(2000)",
+    ],
+    [
+      "multi-batch ArrowStream (small max_block_size)",
+      "SELECT toInt32(number) AS id, concat('batch_', toString(number % 23)) AS grp FROM numbers(3500) SETTINGS max_block_size = 500",
+    ],
+  ];
+
+  for (const [label, q] of queries) {
+    const rawBytes = await runner.queryBytes(q, "ArrowStream", {}, { output_format_arrow_compression_method: "none" });
+    const zstdBytes = await runner.queryBytes(q, "ArrowStream", {}, { output_format_arrow_compression_method: "zstd" });
+    assert.equal(checkArrowFraming(zstdBytes), null, `${label}: Zstd Arrow framing valid`);
+    const rawTbl = decodeArrowStream(rawBytes, META);
+    const zstdTbl = decodeArrowStream(zstdBytes, META);
+    assertTablesEqual(`Zstd ArrowStream (${label})`, rawTbl, zstdTbl, true);
+  }
+});
+
+test("L4, L10 [fixture]: decompressZstd handles skippable frames, raw/RLE blocks, and rejects corrupted/truncated frames with E-CODEC (decision 0139)", () => {
+  // Valid skippable frame (magic 0x184D2A50, length 3, payload 1,2,3) followed by a valid single-block Raw Zstd frame ("hi")
+  const skippablePlusRaw = new Uint8Array([
+    0x50, 0x2a, 0x4d, 0x18, 0x03, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03,
+    0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
+    0x20, // single-segment flag, 1-byte FCS
+    0x02, // FCS = 2
+    0x11, 0x00, 0x00, // lastBlock=1, blockType=0 (Raw), blockSize=2 -> (2 << 3) | 1 = 0x11
+    0x68, 0x69, // "hi"
+  ]);
+  const outRaw = decompressZstd(skippablePlusRaw, 2);
+  assert.equal(new TextDecoder().decode(outRaw), "hi");
+
+  // Valid RLE block emitting 5 'A' bytes
+  const rleFrame = new Uint8Array([
+    0x28, 0xb5, 0x2f, 0xfd,
+    0x20, // single-segment, 1-byte FCS
+    0x05, // FCS = 5
+    0x2b, 0x00, 0x00, // lastBlock=1, blockType=1 (RLE), blockSize=5 -> (5 << 3) | (1 << 1) | 1 = 0x2b
+    0x41, // 'A'
+  ]);
+  assert.equal(new TextDecoder().decode(decompressZstd(rleFrame, 5)), "AAAAA");
+
+  // Empty 0-byte input decodes to empty when expectedSize is 0 or omitted, and fails when non-zero bytes are expected.
+  assert.equal(decompressZstd(new Uint8Array(0), 0).length, 0);
+
+  // Corrupted / truncated frames must fail cleanly with ChdfError (never infinite loop or OOB crash).
+  const badInputs: readonly (readonly [string, Uint8Array, number?])[] = [
+    ["empty input expecting non-zero bytes", new Uint8Array(0), 1],
+    ["bad magic", new Uint8Array([0x00, 0x01, 0x02, 0x03, 0x04])],
+    ["truncated skippable frame", new Uint8Array([0x50, 0x2a, 0x4d, 0x18, 0x10, 0x00, 0x00, 0x00, 0x01])],
+    ["truncated frame header", new Uint8Array([0x28, 0xb5, 0x2f, 0xfd])],
+    ["reserved block type 3", new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x01, 0x0f, 0x00, 0x00])],
+    ["truncated raw block payload", new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x05, 0x29, 0x00, 0x00, 0x41])],
+    ["truncated RLE byte", new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x05, 0x2b, 0x00, 0x00])],
+    ["truncated compressed block", new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x10, 0x25, 0x00, 0x00, 0x00])],
+    ["expectedSize mismatch", rleFrame, 99],
+  ];
+  for (const [label, bytes, expectedSize] of badInputs) {
+    assert.throws(
+      () => decompressZstd(bytes, expectedSize),
+      (err: unknown) => err instanceof ChdfError && err.code === "E-STREAM-TRUNCATED",
+      `expected E-STREAM-TRUNCATED for ${label}`,
+    );
+  }
+});
+

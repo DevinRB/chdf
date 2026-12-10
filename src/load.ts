@@ -14,7 +14,7 @@
 // in both directions.
 
 import type { RoleOverlay, LoadOptions, Roles } from "../spec/contracts.ts";
-import { allowedCalls, dictName, fnName, ident, illFormed } from "./classify.ts";
+import { allowedCalls, collationName, dictName, fnName, ident, illFormed, jsonPathName } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { BINARY, BUILTINS, KERNELS, ROUNDINGS, SCALAR_LIT, TIME_DIFF_UNITS, UNARY, ASOF_JOINS, CARDINALITIES, DIRECTIONS, DIRS, FILLS, FLAGS, GRANULARITIES, JOINS, LABELS, NULLS, SUPPORTS, checkParamName, isParamConst, misplaced, nodeType, type Node } from "./expr.ts";
 import { IR_VERSION, canonicalText, type Plan } from "./plan.ts";
@@ -45,6 +45,28 @@ const wrong = (value: unknown, wanted: string): never => refuse(`expected ${want
 const ARGUMENT = /(?:'((?:[^'\\]|\\[^])*)'|(\d+))(?:, |$)/y;
 const MEMBER = /'((?:[^'\\]|\\[^])*)' = (-?\d+)(?:, |$)/y;
 
+function splitTypeArgs(inside: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quoted = false;
+  let from = 0;
+  for (let i = 0; i < inside.length; i++) {
+    const ch = inside[i]!;
+    if (ch === "\\") i++;
+    else if (ch === "'") quoted = !quoted;
+    else if (quoted) continue;
+    else if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (ch === "," && depth === 0) {
+      parts.push(inside.slice(from, i).trim());
+      from = i + 1;
+    }
+  }
+  const tail = inside.slice(from).trim();
+  if (tail || parts.length) parts.push(tail);
+  return parts;
+}
+
 /**
  * The run-time type that type text names: the one `t` builds with exactly this text, or
  * an Enum as the server writes one (`enumOf`, decision 0033). Text that passes the type
@@ -56,7 +78,7 @@ export function typeOf(text: unknown): RType {
   return made?.text === text ? made.rt : t.opaque(text).rt;
 }
 
-/** The type `t` builds with exactly this text, wrappers and all: `Nullable`, `LowCardinality`, `Array` and `Map` around the rest. */
+/** The type `t` builds with exactly this text, wrappers and all: `Nullable`, `LowCardinality`, `Array`, `Map`, and `Tuple` around the rest. */
 function specOfText(text: string): TypeSpecImpl | undefined {
   const m = /^(\w+)(?:\((.+)\))?$/s.exec(text);
   if (!m) return undefined;
@@ -81,6 +103,11 @@ function specOfText(text: string): TypeSpecImpl | undefined {
     const at = inside.indexOf(", ");
     const [key, value] = at < 0 ? [] : [specOfText(inside.slice(0, at)), specOfText(inside.slice(at + 2))];
     return key && value && call(key, value);
+  }
+  if (name === "Tuple") {
+    const parts = splitTypeArgs(inside);
+    const items = parts.map(specOfText);
+    return items.length && !items.includes(undefined) ? call(...items) : undefined;
   }
   if (/^Enum(8|16)$/.test(name)) {
     const members: [string, number][] = [];
@@ -173,7 +200,7 @@ const length = (...forms: readonly string[]): Shape =>
   });
 export const FIXED = length("kind,ns");
 const DURATION = length("kind,ns", "kind,months");
-const SORT_KEY = shape({ expr: 1, dir: among(...DIRS), nulls: among(...NULLS) });
+const SORT_KEY = shape({ expr: 1, dir: among(...DIRS), nulls: among(...NULLS) }, { collate: (value) => collationName(string(value)) });
 const order: List = { l: SORT_KEY };
 const SUPPORT = among(...SUPPORTS);
 const BUCKET = shape(
@@ -264,6 +291,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
     }, undefined, (made: { tieBreak: string | unknown[] }) => void some(made.tieBreak, "asofJoin tieBreak")),
     union: shape({ inputs: { l: 0 } }, undefined, (made: { inputs: unknown[] }) => void (made.inputs.length < 2 && refuse("union requires at least two inputs"))),
     latestBy: shape({ source: 0, key: { l: 1 }, orderBy: order }, undefined, (made: { key: unknown[]; orderBy: unknown[] }) => void (some(made.key, "latestBy key"), some(made.orderBy, "latestBy orderBy"))),
+    explode: shape({ source: 0, column: id, as: name, outer: flag }),
     annotate: shape({ source: 0, roles: ROLES }),
     // The laws are in their one order, and two `expect` nodes in a row are one (contracts: `PlanNode`).
     expect: shape({ source: 0, laws: { l: shape({ law: 3, atLeast: among("proved", "checked", "assumed") }) } }, undefined, (made: { source: { kind: string }; laws: unknown[] }) => {
@@ -292,7 +320,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
       if (rt.kind === "array") {
         if (!Array.isArray(made.value)) return refuse(`expected an array for ${made.type} literal`);
         const item = rt.item;
-        if (!item || !item.text || item.kind === "array" || item.kind === "map" || item.kind === "opaque" || item.kind === "any") {
+        if (!item || !item.text || item.kind === "array" || item.kind === "map" || item.kind === "json" || item.kind === "tuple" || item.kind === "opaque" || item.kind === "any") {
           return refuse(`${made.type} cannot hold an array literal`);
         }
         const base = nullable(item, false);
@@ -332,6 +360,9 @@ export const TABLES: readonly Record<string, Shape>[] = [
             length: DURATION,
             unit: among(...TIME_DIFF_UNITS),
             decimals: (value) => (typeof value === "number" && Number.isInteger(value) && value >= -30 && value <= 30 && value !== 0 ? value : wrong(value, "a non-zero integer between -30 and 30")),
+            path: (value) => jsonPathName(string(value)),
+            type: (value) => { typeOf(string(value)); return value; },
+            index: (value) => (typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : wrong(value, "a positive 1-based integer")),
           },
         ),
       },

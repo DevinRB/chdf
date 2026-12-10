@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChdfError, aggFn, ago, build, catalog, count, law, lit, loadPlan, now, param, planHash, t, tableRef, wireParams, type CompiledQuery as Compiled, type Plan } from "../src/index.ts";
+import { ChdfError, aggFn, ago, asc, build, catalog, count, desc, law, lit, loadPlan, now, param, planHash, rowNumber, t, tableRef, wireParams, type CompiledQuery as Compiled, type Plan } from "../src/index.ts";
 import { parseSource } from "../src/source.ts";
 import { compile } from "../src/bind.ts";
 import { REWRITE_MOST, slotType, sourceKey, type Col } from "../src/sql.ts";
@@ -1315,6 +1315,88 @@ test("§5.4, §5.5, §5.2, S8, S20, L8, L15 [fixture]: lit(null, type), parametr
   const qtAssumed = qt.expect(law.unique("sym", "ts"), { assume: true });
   const cAssumed = tr.asofJoin(qtAssumed, { on: "sym", time: ["ts", "ts"], tieBreak: "seq" }).sql();
   assert.match(cAssumed.sql, /\bUNION ALL\b/, "assumed uniqueness must not bypass tieBreak deduplication");
+});
+
+test("§5.1, §5.2, S11, S19, L8 [fixture]: Wave C3 SQL lowering, source maps, and L8/type rejections (decision 0139)", () => {
+  const tbl = tableRef("market", "c3_sql", {
+    sym: t.String,
+    px: t.Decimal(18, 4),
+    qty: t.Int32,
+    tags: t.Array(t.String),
+    nested: t.Array(t.Array(t.Int32)),
+    doc: t.JSON,
+    raw: t.String,
+    pair: t.Tuple(t.String, t.Nullable(t.Int64)),
+  });
+
+  // 1. Array builtins + explode (inner vs outer)
+  const qExplode = tbl.explode("tags", { as: "tag", outer: true }).select("sym", "tag");
+  const cExplode = qExplode.sql();
+  assert.match(cExplode.sql, /\bARRAY JOIN if\(empty\(/);
+  assert.deepEqual(mapFaults(cExplode, qExplode.toIR()), []);
+  assert.equal(code(() => tbl.explode("sym" as never)), "E-TYPE");
+
+  const qArr = tbl.select((r) => ({
+    ex: r.tags.arr.exists((s) => s.eq("a")),
+    al: r.tags.arr.all((s) => s.str.len().gt(0)),
+    di: r.tags.arr.distinct(),
+    so: r.tags.arr.sort(),
+    fl: r.nested.arr.flatten(),
+  }));
+  const cArr = qArr.sql();
+  assert.match(cArr.sql, /arrayExists\(/);
+  assert.match(cArr.sql, /arrayAll\(/);
+  assert.match(cArr.sql, /arrayDistinct\(/);
+  assert.match(cArr.sql, /arraySort\(/);
+  assert.match(cArr.sql, /arrayFlatten\(/);
+  assert.deepEqual(mapFaults(cArr, qArr.toIR()), []);
+  assert.equal(code(() => tbl.c.tags.arr.flatten()), "E-TYPE");
+
+  // 2. jsonPath L8 validation + native JSON vs String lowering + tupleAt bounds
+  const qSemi = tbl.select((r) => ({
+    a: r.doc.jsonPath("user.age", t.Int64),
+    b: r.raw.jsonPath("user.name", t.String),
+    p1: r.pair.tupleAt(1),
+    p2: r.pair.tupleAt(2),
+  }));
+  const cSemi = qSemi.sql();
+  assert.match(cSemi.sql, /accurateCastOrNull\(_chdf_0\.`doc`\.`user`\.`age`, 'Nullable\(Int64\)'\)/);
+  assert.match(cSemi.sql, /JSONExtract\(_chdf_0\.`raw`, \{_chdf_p\d+:String\}, \{_chdf_p\d+:String\}, 'Nullable\(String\)'\)/);
+  assert.match(cSemi.sql, /tupleElement\(_chdf_0\.`pair`, 1\)/);
+  assert.match(cSemi.sql, /tupleElement\(_chdf_0\.`pair`, 2\)/);
+  assert.deepEqual(mapFaults(cSemi, qSemi.toIR()), []);
+  assert.equal(code(() => tbl.c.doc.jsonPath("user.age; DROP TABLE x", t.Int64)), "E-TYPE");
+  assert.equal(code(() => tbl.c.doc.jsonPath("", t.Int64)), "E-TYPE");
+  assert.equal(code(() => tbl.c.doc.jsonPath("1bad.path", t.Int64)), "E-TYPE");
+  assert.equal(code(() => (tbl.c.pair as never as { tupleAt(i: number): unknown }).tupleAt(0)), "E-TYPE");
+  assert.equal(code(() => (tbl.c.pair as never as { tupleAt(i: number): unknown }).tupleAt(3)), "E-TYPE");
+
+  // 3. Auto-staged windows in filter() and sortBy() (and S1 E-ORDER without uniqueKeys)
+  assert.equal(code(() => tbl.filter((r) => rowNumber({ orderBy: [desc("px"), "sym"] }).over({ by: r.sym }).le(2)).sql()), "E-ORDER");
+  const qWin = tbl
+    .withRoles({ entityKeys: ["sym", "px"], uniqueKeys: true })
+    .filter((r) => rowNumber({ orderBy: [desc("px"), "sym"] }).over({ by: r.sym }).le(2))
+    .sortBy((r) => desc(r.qty.sum().over({ by: r.sym })));
+  const cWin = qWin.sql();
+  assert.match(cWin.sql, /row_number\(\) OVER \(/);
+  assert.match(cWin.sql, /WHERE \(_chdf_1\.`_chdf_a\d+` = 1\)/);
+  assert.match(cWin.sql, /ORDER BY _chdf_2\.`_chdf_b\d+` DESC NULLS LAST/);
+  assert.deepEqual(mapFaults(cWin, qWin.toIR()), []);
+
+  // 4. O-5 exact Decimal quantile + S19 collate L8 & type checks
+  const qDec = tbl.groupBy("sym").agg((r) => ({ med: r.px.median(), q9: r.px.quantile(0.9).distinct() }));
+  const cDec = qDec.sql();
+  assert.match(cDec.sql, /quantileExactInclusiveOrNull\(\{_chdf_p\d+:Float64\}\)\(toFloat64\(/);
+  assert.match(cDec.sql, /groupUniqArray\(/);
+  assert.deepEqual(mapFaults(cDec, qDec.toIR()), []);
+
+  const qCol = tbl.sortBy({ by: "sym", dir: "desc", nulls: "first", collate: "en" });
+  const cCol = qCol.sql();
+  assert.match(cCol.sql, /ORDER BY _chdf_0\.`sym` DESC NULLS FIRST COLLATE 'en'/);
+  assert.deepEqual(mapFaults(cCol, qCol.toIR()), []);
+  assert.equal(code(() => tbl.sortBy({ by: "sym", collate: "en'; DROP TABLE x" })), "E-TYPE");
+  assert.equal(code(() => tbl.sortBy({ by: "qty", collate: "en" }).sql()), "E-TYPE");
+  assert.equal(code(() => asc("sym", { collate: "bad-name" as never })), "E-TYPE");
 });
 
 

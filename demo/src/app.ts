@@ -33,6 +33,7 @@ import type {
   TableInfo,
 } from "../../spec/contracts.ts";
 import { daysFromCivil, parseDtype } from "../../src/dtype.ts";
+import "../../src/guide-packs.ts";
 import { functionDocs, searchDocs } from "../../src/guide.ts";
 import { asc, catalog, connect, desc, t, toLocal, toSource, wireParams } from "../../src/index.ts";
 import { fromArrow, fromCsv, fromJson, fromNdjson, fromTsv, toCsv, toJson } from "../../src/io.ts";

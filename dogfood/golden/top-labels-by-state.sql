@@ -1,0 +1,21 @@
+-- top-labels-by-state: Across issues carrying a `kind:` label, what are the top 2 most common distinct labels per issue state?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(labels.arr.exists((v0) => v0.str.startsWith('kind:':String)))
+--     .assign(distinct_labels: labels.arr.distinct())
+--     .explode(distinct_labels, as: 'label')
+--     .groupBy(state: state, label: label).agg(issues: count())
+--     .filter(rowNumber(orderBy: [issues.desc(), label.asc()]).window({ by: [state], kind: 'over', support: 'joint' }).le(2:UInt64))
+--     .sortBy(state.asc(), issues.desc(), label.asc())
+-- plan 1fe8966a6781b7a9fc8095c7845312b0
+SELECT _chdf_3.`_chdf_a0` AS `state`, _chdf_3.`_chdf_a1` AS `label`, _chdf_3.`_chdf_a2` AS `issues` FROM (SELECT _chdf_2.`_chdf_b0` AS `_chdf_a0`, _chdf_2.`_chdf_b1` AS `_chdf_a1`, _chdf_2.`_chdf_b2` AS `_chdf_a2`, toUInt8(ifNull((row_number() OVER (PARTITION BY _chdf_2.`_chdf_b0` ORDER BY _chdf_2.`_chdf_b2` DESC NULLS LAST, _chdf_2.`_chdf_b1` ASC NULLS LAST) <= {_chdf_p1:UInt64}), 0)) AS `_chdf_a3` FROM (SELECT _chdf_1.`_chdf_a0` AS `_chdf_b0`, _chdf_e0 AS `_chdf_b1`, count() AS `_chdf_b2` FROM (SELECT _chdf_0.`state` AS `_chdf_a0`, arrayDistinct(_chdf_0.`labels`) AS `_chdf_a1` FROM `chdf`.`issues` AS _chdf_0 WHERE arrayExists(_chdf_v0 -> startsWith(_chdf_v0, {_chdf_p0:String}), _chdf_0.`labels`)) AS _chdf_1 ARRAY JOIN _chdf_1.`_chdf_a1` AS _chdf_e0 GROUP BY _chdf_1.`_chdf_a0`, _chdf_e0) AS _chdf_2) AS _chdf_3 WHERE (_chdf_3.`_chdf_a3` = 1) ORDER BY _chdf_3.`_chdf_a0` ASC NULLS LAST, _chdf_3.`_chdf_a2` DESC NULLS LAST, _chdf_3.`_chdf_a1` ASC NULLS LAST
+-- _chdf_p0 String = "kind:"
+-- _chdf_p1 UInt64 = "2"
+-- on the fixture:
+--   state	label	issues
+--   open	kind:experiment	5
+--   open	kind:package	4
+--   closed	kind:package	3
+--   closed	kind:friction	2

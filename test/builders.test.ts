@@ -391,6 +391,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "TypeSpecs.LowCardinality": [() => t, t.String],
     "TypeSpecs.Array": [() => t, t.UInt8],
     "TypeSpecs.Map": [() => t, t.String, t.UInt8],
+    "TypeSpecs.Tuple": [() => t, t.UInt32, t.String],
     "TypeSpecs.opaque": [() => t, "Point"],
     "CoreOps.eq": [() => r.n, 1],
     "CoreOps.ne": [() => r.s, "x"],
@@ -491,7 +492,14 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "ArrayAccessors.arr.contains": [() => r.a, 3],
     "ArrayAccessors.arr.map": [() => r.a, (item: typeof r.n) => item.mul(2)],
     "ArrayAccessors.arr.filter": [() => r.a, (item: typeof r.n) => item.gt(1)],
+    "ArrayAccessors.arr.exists": [() => r.a, (item: typeof r.n) => item.gt(1)],
+    "ArrayAccessors.arr.all": [() => r.a, (item: typeof r.n) => item.ge(0)],
+    "ArrayAccessors.arr.distinct": [() => r.a],
+    "ArrayAccessors.arr.sort": [() => r.a],
+    "ArrayAccessors.arr.flatten": [() => r.aa],
     "ArrayAccessors.arr.sum": [() => r.a],
+    "JsonAccessors.jsonPath": [() => r.j, "user.age", t.Int64],
+    "TupleAccessors.tupleAt": [() => r.tup, 2],
     "law.unique": [() => law, "n", "s"],
     "law.notNull": [() => law, "n", "s"],
     "law.causal": [() => law, { granularity: "sequence" }],
@@ -504,6 +512,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "Frame.drop": [() => probe, "a", "m"],
     "Frame.rename": [() => probe, { n: "count" }],
     "Frame.assign": [() => probe, (row: typeof r) => ({ twice: row.n.mul(2) })],
+    "Frame.explode": [() => probe, "a", { as: "el", outer: true }],
     "Frame.sortBy": [() => probe, "s", { by: "n", dir: "desc", nulls: "first" }, r.x],
     "Frame.limit": [() => probe, 10, { offset: 5 }],
     "Frame.limitBy": [() => probe, 10, { by: "n", offset: 5 }],
@@ -573,6 +582,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "DateValue.toISOString": [() => new DateValueImpl(20_000)],
     "DynamicAccessors.inRange": [() => tableRef("probe", "dynamic").col("ts"), "2026-01-01T00:00:00Z", ago("1h")],
     "DynamicAccessors.at": [() => tableRef("probe", "dynamic").col("m"), "k"],
+    "DynamicAccessors.tupleAt": [() => tableRef("probe", "dynamic").col("tup"), 1],
     "Builders.planOf": [() => chdf.build, probe],
     "Builders.exprOf": [() => chdf.build, probe.c.n],
     "Builders.frame": [() => chdf.build, chdf.build.planOf(probe), probe],
@@ -596,6 +606,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "LocalFrame.drop": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }, { info: { name: "k", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([3]) }, readValue: () => 3 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "m", "k"],
     "LocalFrame.rename": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { n: "n2" }],
     "LocalFrame.assign": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), (row: any) => ({ doubled: row.n.mul(2) })],
+    "LocalFrame.explode": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "a", typeText: "Array(Int32)", dtype: { kind: "array", item: { kind: "int", bits: 32, signed: true } } }, length: 1, nullCount: 0, storage: { kind: "nested" }, readValue: () => [1, 2] }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "a", { as: "el", outer: true }],
     "LocalFrame.distinct": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never)],
     "LocalFrame.sortBy": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n", "m"],
     "LocalFrame.limit": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), 1, { offset: 0 }],
@@ -815,7 +826,7 @@ test("issue #114: floordiv arity, unknown array element types, and receiver-spec
   assert.match(message(() => probe.valueCounts("s", { order: "asc" as never })), /^E-TYPE: valueCounts\(\{ order \}\)/);
 });
 
-test("issue #114: unsupported collate clauses fail with E-CAPABILITY while Date last/resample/dt.floor and eventTime roll() build", () => {
+test("issue #114, #423: collate clauses, Date last/resample/dt.floor, and eventTime roll() build cleanly (decision 0139)", () => {
   const refused = (attempt: () => unknown): string => {
     try {
       attempt();
@@ -839,8 +850,8 @@ test("issue #114: unsupported collate clauses fail with E-CAPABILITY while Date 
       "resample on a Date": "no error",
       "dt.floor on a Date": "no error",
       "roll over time without on": "no error",
-      "sortBy with collate": "E-CAPABILITY: A sort key with collate",
-      "orderBy with collate": "E-CAPABILITY: A sort key with collate",
+      "sortBy with collate": "no error",
+      "orderBy with collate": "no error",
     },
   );
   // roll({ window }) without `on` defaults to the frame's eventTime role (§8.5), or fails with E-TYPE when unset.
@@ -963,7 +974,7 @@ test("L11 [fixture]: loadPlan enforces canonical spelling and non-empty invarian
 // ---- derived schemas, types, and canonicalization -------------------------------------
 
 test("join and asofJoin merge keys, apply suffixes, mark left-join right columns nullable, and type validateMatch as a closed Enum (S9)", () => {
-  const left = ["n: UInt32", "x: Float64", "q: Nullable(Float64)", "b: Bool", "s: String", "e: Enum8('up' = 1, 'down' = 2)", "ts: DateTime64(3, 'UTC')", "d: Date", "m: Map(String, UInt8)", "a: Array(UInt8)"];
+  const left = ["n: UInt32", "x: Float64", "q: Nullable(Float64)", "b: Bool", "s: String", "e: Enum8('up' = 1, 'down' = 2)", "ts: DateTime64(3, 'UTC')", "d: Date", "m: Map(String, UInt8)", "a: Array(UInt8)", "aa: Array(Array(UInt8))", "j: JSON", "tup: Tuple(UInt32, String)"];
   assert.deepEqual(schema(probe), left);
   assert.deepEqual(schema(probe.join(other, { on: "n" })), [...left, "ts_right: DateTime64(3, 'UTC')", "seq: UInt64", "x_right: Float64", "y: String"]);
   assert.deepEqual(schema(probe.join(other, { on: "n", how: "left", suffix: "2" })), [...left, "ts2: Nullable(DateTime64(3, 'UTC'))", "seq: Nullable(UInt64)", "x2: Nullable(Float64)", "y: Nullable(String)"]);
@@ -1245,8 +1256,8 @@ test("builder argument and option validation rejects invalid inputs immediately 
     "shift: fractional offset": ["E-TYPE", () => r.n.shift(0.5)],
     "shift: aggregate receiver": ["E-COMBO", () => (r.n.sum() as unknown as { shift(): unknown }).shift()],
     "shift: aggregate orderBy": ["E-COMBO", () => r.n.shift(1, { orderBy: r.n.sum() as never })],
-    "first: collate option unsupported": ["E-CAPABILITY", () => r.n.first({ orderBy: [{ by: "s", collate: "en" }] })],
-    "sortBy: collate option unsupported": ["E-CAPABILITY", () => probe.sortBy({ by: "s", collate: "en" })],
+    "first: invalid collate name (L8)": ["E-TYPE", () => r.n.first({ orderBy: [{ by: "s", collate: "en'; DROP TABLE x;--" }] })],
+    "sortBy: collate on non-String key": ["E-TYPE", () => probe.sortBy({ by: "n", collate: "en" })],
     "orderBy: invalid direction": ["E-TYPE", () => r.n.first({ orderBy: [{ by: "s", dir: "down" as never }] })],
     "sum: negative minCount": ["E-TYPE", () => r.n.sum({ minCount: -1 })],
     "std: string receiver": ["E-TYPE", () => (r.s as unknown as { std(): unknown }).std()],
@@ -1640,11 +1651,9 @@ test("sql() rejects every unlowered plan node with E-CAPABILITY instead of emitt
   const ordered = probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" });
   const waiting: Record<string, AnyFrame> = {
     "Compiling roll() over time with a window wider than 2,147,483,646 ticks of DateTime64(9, 'UTC')": tableRef("x", "ns", { ts: t.DateTime64(9, "UTC"), n: t.Int32 }).select((r) => ({ v: r.n.sum().roll({ window: "10s", on: "ts" }) })),
-    // Windows and shifts are only lowered inside projection stages (#232, #253).
-    "Compiling a window in a filter": probe.filter((r) => r.n.gt(r.n.sum().over() as never)),
+    // Windows and shifts inside aggregations or nested windows remain unlowered (filter/sortBy auto-stage, decision 0139).
     "Compiling a window in an aggregation": probe.agg((r) => ({ v: (r.n.sum().over() as any).max() })),
     "Compiling a window in a reduction over a window": probe.select((r) => ({ v: (r.n.sum().over() as any).sum().over() })),
-    "Compiling a shift in a filter": ordered.filter((r) => r.n.gt(r.n.shift(1) as never)),
     "Compiling a shift in an aggregation": ordered.agg((r) => ({ v: (r.n.shift(1) as any).max() })),
     "Compiling a shift in a reduction over a window": ordered.select((r) => ({ v: (r.n.shift(1) as any).sum().over() })),
     "Compiling shift() on Array(Int32)": tableRef("x", "arr", { a: t.Array(t.Int32), seq: t.Int32 }).expect(law.unique("seq"), { assume: true }).select((r) => ({ v: r.a.shift(1, { orderBy: "seq" }) })),

@@ -24,13 +24,14 @@ export const TRADES: Columns = [
   ["sym", "LowCardinality(String)"], ["venue", "String"], ["acct", "String"],
   ["ts", "DateTime64(3, 'UTC')"], ["t2", "DateTime64(3, 'UTC')"], ["t3", "DateTime64(3, 'UTC')"], ["seq", "UInt64"],
   ["qty", "UInt32"], ["fee", "UInt32"], ["px", "Float64"], ["bal", "Float64"], ["note", "Nullable(String)"],
+  ["tags", "Array(String)"],
 ];
 /** What a join reads beside the trades: it shares `sym`, `ts`, `t2`, `seq` and `px` with them. */
 export const QUOTES: Columns = [
   ["sym", "LowCardinality(String)"], ["ts", "DateTime64(3, 'UTC')"], ["t2", "DateTime64(3, 'UTC')"], ["seq", "UInt64"],
   ["px", "Float64"], ["bid", "Float64"], ["size", "UInt32"], ["src", "String"],
 ];
-const kindOf = (type: string): "string" | "time" | "number" => (type.includes("String") ? "string" : type.includes("DateTime") ? "time" : "number");
+const kindOf = (type: string): "string" | "time" | "number" | "array" => (type.startsWith("Array(") ? "array" : type.includes("String") ? "string" : type.includes("DateTime") ? "time" : "number");
 
 /** The snapshot of the two tables with the roles given. */
 export function snapshot(trades: TableRoles, quotes: TableRoles): CatalogSnapshot {
@@ -71,6 +72,7 @@ export type Step =
   | { readonly verb: "filter"; readonly on: string; readonly hold: Hold }
   | { readonly verb: "select"; readonly names: readonly string[] }
   | { readonly verb: "selectAs" | "assign"; readonly exprs: readonly (readonly [string, Value])[] }
+  | { readonly verb: "explode"; readonly column: string; readonly as?: string; readonly outer?: boolean }
   | { readonly verb: "drop"; readonly names: readonly string[] }
   | { readonly verb: "rename"; readonly pairs: readonly (readonly [string, string])[] }
   | { readonly verb: "sortBy"; readonly by: string }
@@ -148,6 +150,7 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
     case "select": return f.select(...step.names);
     case "selectAs": return f.select((r: Row) => record(r, step.exprs));
     case "assign": return f.assign((r: Row) => record(r, step.exprs));
+    case "explode": return f.explode(step.column, { ...(step.as ? { as: step.as } : {}), ...(step.outer ? { outer: true } : {}) });
     case "drop": return f.drop(...step.names);
     case "rename": return f.rename(Object.fromEntries(step.pairs));
     case "sortBy": return f.sortBy(step.by);
@@ -594,6 +597,12 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
     }
     case "selectAs": return projected(m, step.exprs, true);
     case "assign": return projected(m, step.exprs, false);
+    case "explode": {
+      const target = step.as ?? step.column;
+      const { kept, lost } = through(m, (column) => (column === target ? undefined : column));
+      const goes = (claim: Claim): boolean => TELL_APART.includes(claim.role) || measureIn(claim)?.kind === "additive";
+      return next(m, kept.filter((claim) => !goes(claim)), [...lost, ...kept.filter(goes)]);
+    }
     case "drop": {
       const { kept, lost } = through(m, (column) => (step.names.includes(column) ? undefined : column));
       return next(m, kept, lost);
@@ -731,7 +740,7 @@ export function drawRoles(next: () => number, columns: Columns, plenty = 1): Tab
 
 /** The rows of spec/data/verbs.json a step of this file exercises, by the verb a step is. */
 export const ROW_OF: Readonly<Record<Step["verb"], string>> = {
-  filter: "filter", select: "select", selectAs: "select", assign: "assign", drop: "drop", rename: "rename", sortBy: "sortBy", final: "final", limit: "limit", limitBy: "limitBy", distinct: "distinct",
+  filter: "filter", select: "select", selectAs: "select", assign: "assign", explode: "explode", drop: "drop", rename: "rename", sortBy: "sortBy", final: "final", limit: "limit", limitBy: "limitBy", distinct: "distinct",
   nanToNull: "nanToNull", tap: "tap", untyped: "untyped", typed: "typed", cached: "cached", bind: "bind", last: "last", distinctValues: "distinctValues", valueCounts: "valueCounts",
   groupBy: "groupBy().agg()", agg: "agg", resample: "resample().agg()", join: "join", asofJoin: "asofJoin", union: "union", latestBy: "latestBy", pipe: "pipe(fn)", withRoles: "withRoles", expect: "expect",
 };
@@ -746,7 +755,8 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
   const pick = <T>(from: readonly T[]): T => from[Math.floor(next() * from.length)]!;
   const names = [...kinds.keys()];
   const of = (kind: string): string[] => names.filter((name) => kinds.get(name) === kind);
-  const [times, numbers, floats] = [of("time"), [...of("int"), ...of("float")], of("float")];
+  const [times, numbers, floats, arrays] = [of("time"), [...of("int"), ...of("float")], of("float"), of("array")];
+  const scalars = names.filter((name) => kinds.get(name) !== "array");
   const some = (from: readonly string[], most: number): string[] => [...new Set(Array.from({ length: 1 + Math.floor(next() * most) }, () => pick(from)))];
   /** A column a role names, half the time where there is one: what a verb does to roles shows on the columns that have them. */
   const roled = model.claims.flatMap((claim) => claim.names).filter((name) => kinds.has(name));
@@ -816,10 +826,12 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       const of: Value = measured.length && next() < 0.3 ? { nan: pick(measured) } : floats.length && next() < 0.15 ? { nan: pick(floats) } : { c: column(numbers) };
       return { name, kernel: pick(["sum", "sum", "sum", "mean", "mean", "first", "last", "min", "max", "quantile", "std", "ewm"] as const), of, ...extra };
     });
-  const verbs: Step["verb"][] = ["filter", "select", "selectAs", "assign", "drop", "rename", "sortBy", "limit", "limitBy", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union", "tap"];
+  const verbs: Step["verb"][] = ["select", "selectAs", "assign", "drop", "rename", "sortBy", "limit", "limitBy", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union", "tap"];
+  if (scalars.length) verbs.push("filter");
+  if (arrays.length) verbs.push("explode", "explode");
   if (times.length) verbs.push("last", "resample", "resample");
   // Where there is a `knownAt`, more filters: one may hold it.
-  if (!plain && model.claims.some((claim) => claim.role === "knownAt")) verbs.push("filter", "filter");
+  if (!plain && scalars.length && model.claims.some((claim) => claim.role === "knownAt")) verbs.push("filter", "filter");
   if (!inner) verbs.push("pipe");
   // A join needs its keys on both sides, and names of the result that do not collide.
   if (["sym", "ts"].every((name) => kinds.has(name)) && !names.some((name) => /_q$|^(bid|size|src)$/.test(name))) verbs.push("join", "join", "asofJoin");
@@ -827,7 +839,7 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
   const known = model.claims.find((claim) => claim.role === "knownAt")?.names[0];
   switch (verb) {
     // The `knownAt` column often, where there is one: a filter holds it to an instant, or does not.
-    case "filter": return { verb, on: !plain && known !== undefined && kinds.has(known) && next() < 0.4 ? known : column(), hold: pick(HOLDS) };
+    case "filter": return { verb, on: !plain && known !== undefined && kinds.has(known) && next() < 0.4 ? known : column(scalars), hold: pick(HOLDS) };
     case "select": return { verb, names: some(names, Math.min(names.length, 5)).map((name) => (next() < 0.5 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i) };
     case "selectAs": {
       // A measure held by inference, or its sum with a declared one, and no other measure beside it: the list of
@@ -854,6 +866,7 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       }
       return { verb, exprs: [...out] };
     }
+    case "explode": return { verb, column: pick(arrays), ...(next() < 0.5 ? { as: next() < 0.5 ? column() : fresh() } : {}), ...(next() < 0.5 ? { outer: true } : {}) };
     case "drop": return names.length > 1 ? { verb, names: some(names, 2).map((name) => (next() < 0.6 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i).slice(0, names.length - 1) } : { verb: "distinct" };
     case "rename": {
       const from = some(names, 2).map((name) => (next() < 0.7 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i);
@@ -886,7 +899,7 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       };
     }
     case "limitBy": return { verb, by: some(names, 2) };
-    case "join": return { verb, how: pick(["inner", "left", "full", "semi", "anti"] as const), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q", ...(next() < 0.72 ? { knownAt: true as const } : {}) };
+    case "join": return { verb, how: pick(arrays.length ? (["inner", "left", "semi", "anti"] as const) : (["inner", "left", "full", "semi", "anti"] as const)), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q", ...(next() < 0.72 ? { knownAt: true as const } : {}) };
     case "asofJoin": return { verb, how: pick(["left", "inner"] as const), on: ["sym"], suffix: "_q" };
     // The other inputs: the table as it is, the table with its revisions folded, and the table with roles of its own.
     case "union": return { verb, others: Array.from({ length: 1 + Math.floor(next() * 2) }, () => (next() < 0.25 ? {} : !plain && known !== undefined && next() < 0.3 ? { knownAt: { column: known, collapsed: true as const } } : drawDeclared(next, kinds, model, 0.5, plain))) };

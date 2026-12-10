@@ -1327,5 +1327,82 @@ test("§5.4, §5.7, S1, S8 [fixture]: toLocal() evaluates lit(null, type) and fo
   assert.deepEqual(nullGrpLocal, nullGrpRemote, "where`isNull(grp)` parity");
 });
 
+test("§5.1, §5.2, §5.7, S19 [fixture]: toLocal() supports Wave C3 explode(), array builtins, jsonPath(), tupleAt(), windowed filter/sortBy, and refuses collate with E-UNSUPPORTED-LOCAL (decision 0139)", async () => {
+  const { fromRows } = await import("../src/io.ts");
+  const tbl = fromRows(
+    [
+      { id: 1, sym: "A", px: 10, nums: [null, 3, 1, null, 3], nested: [[1, 2], [3]], raw: '{"user":{"age":36,"name":"Ada"}}', pair: ["alpha", 10n] },
+      { id: 2, sym: "A", px: 30, nums: [], nested: [], raw: '{"user":{"name":"Bob"}}', pair: ["beta", null] },
+      { id: 3, sym: "B", px: 20, nums: [5, 2], nested: [[4]], raw: "{}", pair: ["gamma", 30n] },
+    ],
+    {
+      columns: {
+        id: t.Int32,
+        sym: t.String,
+        px: t.Float64,
+        nums: t.Array(t.Nullable(t.Int32)),
+        nested: t.Array(t.Array(t.Int32)),
+        raw: t.String,
+        pair: t.Tuple(t.String, t.Nullable(t.Int64)),
+      },
+    },
+  );
+
+  // 1. Array built-ins, jsonPath, tupleAt
+  const computed = toLocal(tbl)
+    .assign((r) => ({
+      hasGt2: r.nums.arr.exists((n) => n.gt(2)),
+      allGt0: r.nums.arr.all((n) => n.gt(0)),
+      uniq: r.nums.arr.distinct(),
+      sorted: r.nums.arr.sort(),
+      flat: r.nested.arr.flatten(),
+      age: r.raw.jsonPath("user.age", t.Int64),
+      name: r.raw.jsonPath("user.name", t.String),
+      k: r.pair.tupleAt(1),
+      v: r.pair.tupleAt(2),
+    }))
+    .select("id", "hasGt2", "allGt0", "uniq", "sorted", "flat", "age", "name", "k", "v")
+    .sortBy("id")
+    .collect();
+
+  assert.deepEqual([...computed.rows()].map((r) => ({ ...r })), [
+    { id: 1, hasGt2: true, allGt0: false, uniq: [3, 1], sorted: [1, 3, 3, null, null], flat: [1, 2, 3], age: 36n, name: "Ada", k: "alpha", v: 10n },
+    { id: 2, hasGt2: false, allGt0: true, uniq: [], sorted: [], flat: [], age: null, name: "Bob", k: "beta", v: null },
+    { id: 3, hasGt2: true, allGt0: true, uniq: [5, 2], sorted: [2, 5], flat: [4], age: null, name: null, k: "gamma", v: 30n },
+  ]);
+
+  // 2. LocalFrame.explode() inner and outer
+  const innerEx = toLocal(tbl).explode("nums", { as: "n" }).select("id", "n").collect();
+  assert.deepEqual([...innerEx.rows()].map((r) => ({ ...r })), [
+    { id: 1, n: null },
+    { id: 1, n: 3 },
+    { id: 1, n: 1 },
+    { id: 1, n: null },
+    { id: 1, n: 3 },
+    { id: 3, n: 5 },
+    { id: 3, n: 2 },
+  ]);
+  const outerEx = toLocal(tbl).explode("nums", { as: "n", outer: true }).select("id", "n").collect();
+  assert.equal(outerEx.numRows, 8);
+  assert.deepEqual({ ...[...outerEx.rows()][5] }, { id: 2, n: null });
+
+  // 3. Auto-staged windows in local filter() and sortBy()
+  const winOut = toLocal(tbl)
+    .filter((r) => r.px.eq(r.px.max().over({ by: r.sym })))
+    .sortBy((r) => desc(r.px.sum().over({ by: r.sym })))
+    .select("id", "sym", "px")
+    .collect();
+  assert.deepEqual([...winOut.rows()].map((r) => ({ ...r })), [
+    { id: 2, sym: "A", px: 30 },
+    { id: 3, sym: "B", px: 20 },
+  ]);
+
+  // 4. Local sortBy with collate refuses explicitly with E-UNSUPPORTED-LOCAL
+  assert.throws(
+    () => toLocal(tbl).sortBy({ by: "sym", collate: "en" }).collect(),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL",
+  );
+});
+
 
 

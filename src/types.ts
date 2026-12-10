@@ -8,7 +8,7 @@ import { strict } from "./takes.ts";
 
 export type Kind =
   | "bool" | "int" | "float" | "decimal" | "string" | "enum" | "date" | "time"
-  | "uuid" | "ip" | "array" | "map" | "opaque" | "any";
+  | "uuid" | "ip" | "array" | "map" | "json" | "tuple" | "opaque" | "any";
 
 /** What the builder and the compiler know about a value's type. */
 export interface RType {
@@ -32,6 +32,8 @@ export interface RType {
   readonly item?: RType;
   /** A `Map`: the type of its keys. `item` is the type of its values. */
   readonly key?: RType;
+  /** A `Tuple`: the runtime type of each positional element (1-based in `tupleAt`). */
+  readonly elements?: readonly RType[];
 }
 
 /** A server type as a value. `text` is the declared type; `rt` is what the client models. */
@@ -152,7 +154,7 @@ const specs = {
   },
   Nullable(inner: TypeSpecImpl): TypeSpecImpl {
     if (inner.rt.nullable) fail("E-TYPE", "The server has no Nullable(Nullable(T)).");
-    if (inner.rt.kind === "array" || inner.rt.kind === "map") fail("E-TYPE", `The server has no Nullable(${inner.text}).`);
+    if (inner.rt.kind === "array" || inner.rt.kind === "map" || inner.rt.kind === "tuple" || inner.rt.kind === "json") fail("E-TYPE", `The server has no Nullable(${inner.text}).`);
     return Object.freeze({ ...inner, text: `Nullable(${inner.text})`, rt: Object.freeze({ ...inner.rt, nullable: true }) });
   },
   /** Changes storage, not values: the client type is the inner one. */
@@ -165,12 +167,22 @@ const specs = {
   Map(key: TypeSpecImpl, value: TypeSpecImpl): TypeSpecImpl {
     return spec(`Map(${key.text}, ${value.text})`, { kind: "map", key: key.rt, item: value.rt });
   },
+  /** ClickHouse native `JSON` semi-structured object column (decision 0139). */
+  JSON: spec("JSON", { kind: "json" }),
+  /** ClickHouse `Tuple(...)` composite column with typed positional elements (decision 0139). */
+  Tuple(...items: readonly TypeSpecImpl[]): TypeSpecImpl {
+    if (items.length === 0) fail("E-TYPE", "Tuple() requires at least one element type.");
+    for (const item of items) {
+      if (!item || typeof item !== "object" || !("rt" in item)) fail("E-TYPE", "Tuple() element must be a type spec from t.");
+    }
+    return spec(`Tuple(${items.map((item) => item.text).join(", ")})`, { kind: "tuple", elements: Object.freeze(items.map((item) => item.rt)) });
+  },
   /** A type outside the modelled subset. Its text passes the type grammar (L8). */
   opaque(text: string): TypeSpecImpl {
     return spec(typeText(text), { kind: "opaque" });
   },
 };
-// What each constructor takes, as the contracts give it. `Enum` and `Hint` take many.
+// What each constructor takes, as the contracts give it. `Enum`, `Hint`, and `Tuple` take many.
 strict(specs, { Decimal: 2, FixedString: 1, DateTime: 1, DateTime64: 2, Nullable: 1, LowCardinality: 1, Array: 1, Map: 2, opaque: 1 });
 export const t = Object.freeze(specs);
 
@@ -188,10 +200,10 @@ export const isNumeric = (rt: RType): boolean => rt.kind === "int" || rt.kind ==
  */
 export function comparable(a: RType, b: RType): boolean {
   if (a.kind === "any" || b.kind === "any") return true;
-  // Two arrays compare when what they hold compares, and two maps when their keys and their values do. A tuple is
-  // opaque here, and records nothing of what it holds.
+  // Two arrays compare when what they hold compares, two maps when their keys and values do, and two tuples when elementwise comparable.
   if (a.kind === "array" && b.kind === "array") return !a.item || !b.item || comparable(a.item, b.item);
   if (a.kind === "map" && b.kind === "map") return !a.key || !b.key || !a.item || !b.item || (comparable(a.key, b.key) && comparable(a.item, b.item));
+  if (a.kind === "tuple" && b.kind === "tuple") return !a.elements || !b.elements || (a.elements.length === b.elements.length && a.elements.every((el, i) => comparable(el, b.elements![i]!)));
   if (a.kind === b.kind) return true;
   return /^(int (float|decimal)|(float|decimal) int|string enum|enum string)$/.test(`${a.kind} ${b.kind}`);
 }

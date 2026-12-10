@@ -34,7 +34,8 @@ function       = builtin | reduction | "now" | "isNull" | "notNull" | "fillNull"
 builtin        = "str.len" | "str.lower" | "str.upper" | "str.slice" | "str.contains" | "str.startsWith"
                | "str.endsWith" | "str.like" | "str.concat" | "bytes.len" | "bytes.slice" | "dt.floor" | "dt.diff"
                | "dt.year" | "dt.month" | "dt.day" | "dt.hour" | "dt.minute" | "dt.second" | "arr.len" | "arr.at"
-               | "arr.contains" | "arr.map" | "arr.filter" | "arr.sum" | "keys" | "plus" | "minus" | "round"
+               | "arr.contains" | "arr.map" | "arr.filter" | "arr.exists" | "arr.all" | "arr.distinct" | "arr.sort"
+               | "arr.flatten" | "arr.sum" | "jsonPath" | "tupleAt" | "keys" | "plus" | "minus" | "round"
                | "ln" | "exp" | "sqrt" | "erf" | "erfc" ;
 reduction      = "count" | "sum" | "sumOrNull" | "mean" | "min" | "max" | "nunique" | "quantile" | "median"
                | "std" | "var" | "cov" | "corr" | "wavg" | "first" | "last" ;

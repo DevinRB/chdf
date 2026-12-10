@@ -302,7 +302,14 @@ const NUMERIC: Record<string, string> = {
   decimal: "TDecimal",
 };
 /** One representative per tag: the contracts choose operators by tag alone. */
-const SAMPLE: Record<string, string> = { int: "TInt<32, true>", enum: 'TEnum<"a">', array: "TArray<TStr, false>", map: "TMap<TStr, TStr>" };
+const SAMPLE: Record<string, string> = {
+  int: "TInt<32, true>",
+  enum: 'TEnum<"a">',
+  array: "TArray<TStr, false>",
+  map: "TMap<TStr, TStr>",
+  json: "C.TJson",
+  tuple: "TTuple<readonly [ColType<TInt<32, true>, false>, ColType<TStr, false>]>",
+};
 const BINARY: Record<string, (a: string, b: string) => string> = {
   add: (a, b) => `Arith<"add", ${a}, ${b}>`,
   sub: (a, b) => `Arith<"sub", ${a}, ${b}>`,
@@ -360,6 +367,7 @@ function contractsProgram(contractsPath: string, contractsText: string): Contrac
     `import type * as C from "./${baseName}";`,
     `type TInt<W extends C.IntWidth = C.IntWidth, S extends boolean = boolean> = C.TInt<W, S>; type TFloat = C.TFloat; type TDecimal = C.TDecimal; type TStr = C.TStr;`,
     `type TEnum<L extends string> = C.TEnum<L>; type TArray<E extends C.ValidType, N extends boolean> = C.TArray<E, N>; type TMap<K extends C.ValidType, V extends C.ValidType> = C.TMap<K, V>;`,
+    `type ColType<T extends C.ValidType, N extends boolean = false> = C.ColType<T, N>; type TTuple<Items extends readonly C.ColType[]> = C.TTuple<Items>;`,
     `type Arith<Op extends C.ArithOp, A extends TInt | TFloat | TDecimal, B extends TInt | TFloat | TDecimal> = C.Arith<Op, A, B>; type Quotient<A extends TInt | TFloat | TDecimal, B extends TInt | TFloat | TDecimal> = C.Quotient<A, B>;`,
     `type SumOf<T extends C.ValidType> = C.SumOf<T>; type MeanOf<T extends C.ValidType> = C.MeanOf<T>; type Expr<T extends C.ValidType, N extends boolean> = C.Expr<T, N>;`,
     `type Out<F> = F extends (...args: never[]) => { readonly [C.dtypeTag]: infer R } ? R : never;`,
@@ -550,7 +558,7 @@ export function functionsTable(contracts: string, types: TypesFile): FunctionsFi
         const typeNode = param.type!;
         const pName = param.name.getText();
         if (ts.isTypeLiteralNode(typeNode)) for (const field of typeNode.members) opts.push(one(field.name!.getText(), (field as ts.PropertySignature).type!.getText(), true));
-        else (/DurationInput$/.test(typeNode.getText()) || pName === "unit" || pName === "decimals" ? opts : args).push(one(pName, typeNode.getText(), param.questionToken !== undefined || param.dotDotDotToken !== undefined));
+        else (/DurationInput$/.test(typeNode.getText()) || pName === "unit" || pName === "decimals" || pName === "path" || pName === "type" || (name === "tupleAt" && pName === "index") ? opts : args).push(one(pName, typeNode.getText(), param.questionToken !== undefined || param.dotDotDotToken !== undefined));
       }
       const out = signature.type;
       const isExpr = out && ts.isTypeReferenceNode(out) && out.typeName.getText() === "Expr" && out.typeArguments?.length === 2;
@@ -803,7 +811,7 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
   const resampledAgg = interfaceSigs(faces.get("Resampled")!, file, taken).get("agg")?.[0] ?? "(build)";
 
   const verbNames = [
-    "filter", "select", "drop", "rename", "assign", "sortBy", "limit", "limitBy", "distinct",
+    "filter", "select", "drop", "rename", "assign", "explode", "sortBy", "limit", "limitBy", "distinct",
     "distinctValues", "valueCounts", "nanToNull", "last", "groupBy", "agg", "resample",
     "join", "leftJoin", "semiJoin", "antiJoin", "asofJoin", "union", "latestBy", "pipe", "final", "tap", "untyped", "typed",
     "bind", "cached", "expect", "withRoles",
@@ -936,7 +944,31 @@ export function docsProblems(
     }
   };
   checkEntries("helpers", file.helpers);
-  checkEntries("packs", file.packs);
+  if (file.packs !== undefined) checkEntries("packs", file.packs);
+  return problems;
+}
+
+export interface PackDocsFile {
+  readonly source: string;
+  readonly packs: Readonly<Record<string, HelperDocEntry>>;
+}
+
+/** Verify every optional subpath pack entry in spec/data/pack-docs.json has a sentence summary and signature. */
+export function packDocsProblems(file: PackDocsFile): string[] {
+  const problems: string[] = [];
+  const bucket = file?.packs;
+  if (!bucket || typeof bucket !== "object" || Object.keys(bucket).length === 0) {
+    problems.push("pack-docs.json: packs section must document optional packs");
+    return problems;
+  }
+  for (const [key, entry] of Object.entries(bucket)) {
+    if (typeof entry.summary !== "string" || !/\S.*\.$/.test(entry.summary)) {
+      problems.push(`pack-docs.json: packs.${key} needs a non-empty sentence summary ending with a period`);
+    }
+    if (typeof entry.signature !== "string" || !entry.signature.trim()) {
+      problems.push(`pack-docs.json: packs.${key} needs a signature`);
+    }
+  }
   return problems;
 }
 
@@ -969,6 +1001,7 @@ export function dataProblems(baseDir: string | URL = root): string[] {
     ...cellsProblems(file("cells.json"), cellsTable(file("reductions.json") as ReductionsFile)),
     ...signaturesProblems(signaturesFile, signaturesTable(contracts, readAt("package.json"), readAt("dogfood/golden/surface.txt"), contractsPath)),
     ...docsProblems(file("docs.json") as DocsFile, signaturesFile, verbsFile, functionsFile),
+    ...packDocsProblems(file("pack-docs.json") as PackDocsFile),
   ];
 }
 

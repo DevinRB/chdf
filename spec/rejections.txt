@@ -114,3 +114,5 @@ TS2322  values({ window }) requires a fixed duration, not a calendar duration
 TS2322  describe({ window }) requires a fixed duration, not a calendar duration
 TS2769  when() rejects mixed incompatible bare JS literals
 TS2345  LocalFrame.drop rejects unknown column name
+TS2345  tupleAt is 1-based; index 0 is out of bounds
+TS2345  tupleAt rejects index past tuple length

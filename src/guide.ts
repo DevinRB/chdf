@@ -18,6 +18,7 @@ import signatures from "../spec/data/signatures.json" with { type: "json" };
 // because Node ESM JSON modules expose only a default export (#414).
 import types from "../spec/data/types.json" with { type: "json" };
 import verbs from "../spec/data/verbs.json" with { type: "json" };
+import { getPackDocs } from "./guide-registry.ts";
 
 export type FunctionCategory = C.FunctionCategory;
 export type FunctionDoc = C.FunctionDoc;
@@ -40,7 +41,6 @@ const docTerminals = docs.terminals as Readonly<Record<string, DocItem>>;
 const docOperators = docs.operators as Readonly<Record<string, DocItem>>;
 const docBuiltins = docs.builtins as Readonly<Record<string, DocItem>>;
 const docHelpers = docs.helpers as Readonly<Record<string, HelperDocItem>>;
-const docPacks = ((docs as { readonly packs?: Readonly<Record<string, HelperDocItem>> }).packs ?? {}) as Readonly<Record<string, HelperDocItem>>;
 const PACK_NAMESPACES = ["qf", "macro", "futures", "otel", "analytics"] as const;
 const HELPER_NAMESPACES = ["ts", "exact"] as const;
 
@@ -66,7 +66,8 @@ const param = (p: Param): string => `${p.name}${p.optional ? "?" : ""}: ${p.type
 
 function builtinSig(name: string, row: (typeof functions.functions)[keyof typeof functions.functions][number]): string {
   const options = row.options as readonly Param[];
-  const isPositional = (p: Param): boolean => p.type.endsWith("DurationInput") || p.name === "decimals";
+  const isPositional = (p: Param): boolean =>
+    p.type.endsWith("DurationInput") || p.name === "decimals" || p.name === "path" || p.name === "type" || p.name === "index";
   const record = options.filter((p) => !isPositional(p)).map(param);
   const given = [...(row.args as readonly Param[]), ...options.filter(isPositional)].map(param);
   if (record.length) given.push(`{ ${record.join(", ")} }`);
@@ -138,7 +139,7 @@ function buildCatalog(extra?: CustomDocs): readonly FunctionDoc[] {
     );
   }
 
-  for (const [name, info] of Object.entries(docPacks)) {
+  for (const [name, info] of Object.entries(getPackDocs())) {
     const ns = name.slice(0, name.indexOf("."));
     const example = info.example ?? (ns ? `import { ${ns} } from "@chdf/chdf/packs/${ns}";` : undefined);
     const signature = info.signature.startsWith(name) ? info.signature : `${name}${info.signature}`;
@@ -315,7 +316,7 @@ function render(options?: GuideOptions): string {
     }),
     "",
     "## Option Shapes",
-    "SortSpec / OrderSpec: `\"col\" | asc(\"col\") | desc(\"col\")` (or an array `[asc(\"a\"), desc(\"b\")]`; optional `{ nulls: \"first\" | \"last\" }`).",
+    "SortSpec / OrderSpec: `\"col\" | asc(\"col\") | desc(\"col\")` (or an array `[asc(\"a\"), desc(\"b\")]`; optional `{ nulls: \"first\" | \"last\", collate?: string }`).",
     "DurationInput: fixed strings like `\"500ms\"`, `\"30s\"`, `\"5m\"`, `\"1h\"`, `\"7d\"`, `\"1w\"` (plus calendar `\"1mo\"`, `\"1q\"`, `\"1y\"` where supported).",
     "withRoles(roles): `{ eventTime?, entityKeys?, uniqueOrder?, uniqueKeys?, tieBreakSeq?, knownAt?, assumedLag?, lateness?, appendOnly?, measures? }`.",
     "resample(every, opts): `{ on, by?, tz?, label?: \"left\" | \"right\", fill?: \"none\" | \"locf\" | \"zero\" | \"linear\" | { policy, stalenessCap? } }` (bucket column keeps `on`'s name).",
@@ -357,6 +358,7 @@ function render(options?: GuideOptions): string {
     ...codes.map(([code, entry]) => `${code}. ${sentence(entry.when)} Fix: ${entry.fix}`),
   ];
 
+  const docPacks = getPackDocs();
   const packGroups = PACK_NAMESPACES.map((ns) => {
     const members = Object.keys(docPacks)
       .filter((k) => k.startsWith(`${ns}.`))
@@ -369,6 +371,12 @@ function render(options?: GuideOptions): string {
       "## Optional Domain Packs",
       "Optional subpath packs (0 B core overhead; look up any function with `help(\"qf.bsGreeks\")`, `help(\"qf.*\")`, or `searchDocs(\"...\")`)",
       ...packGroups,
+    );
+  } else {
+    lines.push(
+      "",
+      "## Optional Domain Packs",
+      `Optional subpath packs (0 B core overhead): @chdf/chdf/packs/{${PACK_NAMESPACES.join(",")}}. Import \`@chdf/chdf/guide/packs\` or run \`chdf guide\` to load full pack docs into \`help()\` and \`searchDocs()\`.`,
     );
   }
 
