@@ -699,4 +699,38 @@ export const questions: readonly Question[] = [
           note: lit(null, t.String).fillNull("final-rollup"),
         })),
   },
+  {
+    id: "ci-policy-totals",
+    asks: "Under a governed request policy (requiredFilters + maxGroupBy), which non-nightly workflows have at least one run matching 'ci' or 'gate' (with a grand-total row)?",
+    // Exercises Wave C1 Semantic Layer v2: requiredFilters RLS, maxGroupBy, nested or/notIn/icontains, having, and ratio-safe totals (decision 0137, #421).
+    frame: () => {
+      const policy = {
+        allowTables: ["chdf.runs"],
+        allowMeasures: ["runs", "failed", "fail_rate"],
+        allowFilterDimensions: ["workflow", "conclusion"],
+        allowGroupDimensions: ["workflow"],
+        requiredFilters: [{ col: "status", op: "eq" as const, value: "completed" }],
+        maxGroupBy: 2,
+        maxWhereClauses: 5,
+        maxLimit: 20,
+      };
+      const req = validateRequest(
+        semantic,
+        {
+          from: "chdf.runs",
+          by: ["workflow"],
+          measures: ["runs", "failed", "fail_rate"],
+          where: [
+            { col: "workflow", op: "notIn", values: ["nightly"] },
+            { or: [{ col: "workflow", op: "icontains", value: "ci" }, { col: "workflow", op: "icontains", value: "gate" }] },
+          ],
+          having: [{ col: "runs", op: "gte", value: 1 }],
+          orderBy: [{ by: "runs", dir: "desc" }, "workflow"],
+          totals: true,
+        },
+        policy,
+      );
+      return fromRequest(semantic, req, policy);
+    },
+  },
 ];

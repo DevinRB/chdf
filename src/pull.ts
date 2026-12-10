@@ -787,7 +787,7 @@ const SEMANTICS_OVERLAY: Type = {
   l: shape(
     { database: name, table: name },
     {
-      measures: { l: shape({ name, expr: 1 }, { description: text, unit: text }), c: true },
+      measures: { l: shape({ name, expr: 1 }, { kind: among("base", "derived"), deps: { l: name, c: true }, description: text, unit: text, role: 2 }), c: true },
       dimensions: { l: shape({ name, expr: 1 }, { description: text }), c: true },
       relations: {
         l: shape(
@@ -806,6 +806,7 @@ const SEMANTICS_OVERLAY: Type = {
         ),
         c: true,
       },
+      unique: { l: { l: name, c: true }, c: true },
       roles: ANY_ROLES,
     },
   ),
@@ -959,6 +960,7 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
       ...(sem?.measures?.length ? { measures: sem.measures } : {}),
       ...(sem?.dimensions?.length ? { dimensions: sem.dimensions } : {}),
       ...(sem?.relations?.length ? { relations: sem.relations } : {}),
+      ...(sem?.unique?.length ? { unique: sem.unique } : {}),
     }];
   });
   for (const key of annotations.keys()) if (!used.has(key)) throw new Error(`the annotation of ${key} is of a table the server did not list with a column`);

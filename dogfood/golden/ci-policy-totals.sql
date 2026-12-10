@@ -1,0 +1,30 @@
+-- ci-policy-totals: Under a governed request policy (requiredFilters + maxGroupBy), which non-nightly workflows have at least one run matching 'ci' or 'gate' (with a grand-total row)?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .filter(workflow.isIn('nightly':String).not(), workflow.str.lower().str.contains('ci':String).or(workflow.str.lower().str.contains('gate':String)))
+--     .groupBy(workflow: workflow).agg(runs: count(), failed: count().where(conclusion.eq('failure':String)), fail_rate: count().where(conclusion.eq('failure':String)).div(count()).round(decimals: 4))
+--     .filter(runs.ge(1:UInt64))
+--     .sortBy(runs.desc(), workflow.asc())
+--     .limit(20)
+--     .select(workflow: workflow.cast(Nullable(String)), runs: runs, failed: failed, fail_rate: fail_rate, __chdf_is_total: 0:UInt8)
+--     .union(scan(chdf, runs).filter(status.eq('completed':String)).filter(workflow.isIn('nightly':String).not(), workflow.str.lower().str.contains('ci':String).or(workflow.str.lower().str.contains('gate':String))).agg(runs: count(), failed: count().where(conclusion.eq('failure':String)), fail_rate: count().where(conclusion.eq('failure':String)).div(count()).round(decimals: 4)).select(workflow: null:Nullable(String), runs: runs, failed: failed, fail_rate: fail_rate, __chdf_is_total: 1:UInt8))
+--     .sortBy(__chdf_is_total.asc(), runs.desc(), workflow.asc())
+--     .select(workflow: workflow, runs: runs, failed: failed, fail_rate: fail_rate)
+-- plan d51c22d47a81874e67012252a98660e2
+SELECT _chdf_3.`_chdf_u0` AS `workflow`, _chdf_3.`_chdf_u1` AS `runs`, _chdf_3.`_chdf_u2` AS `failed`, _chdf_3.`_chdf_u3` AS `fail_rate` FROM ((SELECT toNullable(toString(_chdf_0.`workflow`)) AS `_chdf_u0`, count() AS `_chdf_u1`, countIf((_chdf_0.`conclusion` = {_chdf_p4:String})) AS `_chdf_u2`, materialize(roundBankers((toFloat64(countIf((_chdf_0.`conclusion` = {_chdf_p4:String}))) / toFloat64(count())), {_chdf_p5:Int8})) AS `_chdf_u3`, {_chdf_p7:UInt8} AS `_chdf_u4` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) AND (NOT (_chdf_0.`workflow` IN ({_chdf_p1:String}))) AND ((position(lowerUTF8(_chdf_0.`workflow`), {_chdf_p2:String}) > 0) OR (position(lowerUTF8(_chdf_0.`workflow`), {_chdf_p3:String}) > 0)) GROUP BY _chdf_0.`workflow` HAVING (count() >= {_chdf_p6:UInt64}) ORDER BY count() DESC NULLS LAST, _chdf_0.`workflow` ASC NULLS LAST LIMIT 20) UNION ALL (SELECT CAST(NULL AS Nullable(String)) AS `_chdf_u0`, _chdf_2.`_chdf_b0` AS `_chdf_u1`, _chdf_2.`_chdf_b1` AS `_chdf_u2`, materialize(_chdf_2.`_chdf_b2`) AS `_chdf_u3`, {_chdf_p8:UInt8} AS `_chdf_u4` FROM (SELECT count() AS `_chdf_b0`, countIf((_chdf_1.`conclusion` = {_chdf_p4:String})) AS `_chdf_b1`, roundBankers((toFloat64(countIf((_chdf_1.`conclusion` = {_chdf_p4:String}))) / toFloat64(count())), {_chdf_p5:Int8}) AS `_chdf_b2` FROM `chdf`.`runs` AS _chdf_1 WHERE (_chdf_1.`status` = {_chdf_p0:String}) AND (NOT (_chdf_1.`workflow` IN ({_chdf_p1:String}))) AND ((position(lowerUTF8(_chdf_1.`workflow`), {_chdf_p2:String}) > 0) OR (position(lowerUTF8(_chdf_1.`workflow`), {_chdf_p3:String}) > 0))) AS _chdf_2)) AS _chdf_3 ORDER BY _chdf_3.`_chdf_u4` ASC NULLS LAST, _chdf_3.`_chdf_u1` DESC NULLS LAST, _chdf_3.`_chdf_u0` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 String = "nightly"
+-- _chdf_p2 String = "ci"
+-- _chdf_p3 String = "gate"
+-- _chdf_p4 String = "failure"
+-- _chdf_p5 Int8 = "4"
+-- _chdf_p6 UInt64 = "1"
+-- _chdf_p7 UInt8 = "0"
+-- _chdf_p8 UInt8 = "1"
+-- on the fixture:
+--   workflow	runs	failed	fail_rate
+--   ci	6	2	0.3333
+--   \N	6	2	0.3333
