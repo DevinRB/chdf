@@ -29,7 +29,7 @@ const BIN: Readonly<Record<string, string>> = { ADD: "add", SUB: "sub", MUL: "mu
 const UN: Readonly<Record<string, string>> = { NOT: "not", IS_NULL: "isNull", NEG: "neg", ABS: "abs", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull" };
 const OP = /* @__PURE__ */ (() => Object.fromEntries([...BINARY.map((op) => [BIN[op], ["bin", op]]), ...UNARY.map((op) => [UN[op], ["unary", op]])]) as Record<string, ["bin" | "unary", string]>)();
 const NAMESPACES = /* @__PURE__ */ new Set(["str", "dt", "arr", "bytes"]);
-const PLAN_KINDS = /* @__PURE__ */ new Set(["scan", "view", "inline", "rawQuery", "filter", "project", "drop", "rename", "aggregate", "distinct", "sort", "limit", "limitBy", "join", "asofJoin", "union", "latestBy", "annotate", "expect"]);
+const PLAN_KINDS = /* @__PURE__ */ new Set(["scan", "view", "inline", "rawQuery", "filter", "project", "drop", "rename", "aggregate", "distinct", "sort", "limit", "limitBy", "join", "asofJoin", "union", "latestBy", "explode", "annotate", "expect"]);
 const FIXED: readonly (readonly [string, bigint])[] = [["w", 604_800_000_000_000n], ["d", 86_400_000_000_000n], ["h", 3_600_000_000_000n], ["m", 60_000_000_000n], ["s", 1_000_000_000n], ["ms", 1_000_000n], ["us", 1000n], ["ns", 1n]];
 const NUMBER_LIKE = /^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
 /** Deeper than this the printer stops rather than run out of stack; no plan the loader reads is near it. */
@@ -120,6 +120,7 @@ function verb(node: Obj, depth: number): string {
     case "limit": return `.limit(${args(String(node["n"]), node["offset"] ? `offset: ${node["offset"]}` : undefined)})`;
     case "limitBy": return `.limitBy(${args(String(node["n"]), `by: ${val(node["by"]!, d)}`, node["offset"] ? `offset: ${node["offset"]}` : undefined)})`;
     case "latestBy": return `.latestBy(key: ${val(node["key"]!, d)}, orderBy: ${val(node["orderBy"]!, d)})`;
+    case "explode": return `.explode(${args(name(node["column"] as string), node["as"] !== node["column"] ? `as: ${quote(node["as"] as string)}` : undefined, node["outer"] ? "outer: true" : undefined)})`;
     case "annotate": return `.withRoles(${val(node["roles"]!, d)})`;
     case "expect": return `.expect(${val(node["laws"]!, d)})`;
     default: return fail("E-IR", `toSource() does not support plan node kind ${JSON.stringify(node["kind"])}.`);
@@ -148,7 +149,10 @@ function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set())
   const kind = node["kind"];
   if (typeof kind === "string" && PLAN_KINDS.has(kind)) return chain(node, false, d);
   if (isDuration(node)) return duration(node);
-  if (kind === undefined && Object.keys(node).sort().join() === "dir,expr,nulls") return `${ex(node["expr"]!)}.${node["dir"]}()${node["nulls"] === "first" ? ".nullsFirst()" : ""}`;
+  const skKeys = kind === undefined ? Object.keys(node).sort().join() : "";
+  if (skKeys === "dir,expr,nulls" || skKeys === "collate,dir,expr,nulls") {
+    return `${ex(node["expr"]!)}.${node["dir"]}()${node["nulls"] === "first" ? ".nullsFirst()" : ""}${node["collate"] !== undefined ? `.collate(${quote(node["collate"] as string)})` : ""}`;
+  }
   switch (kind) {
     case "col": return `${name(node["name"] as string, scope)}${node["side"] ? `@${node["side"]}` : ""}`;
     case "var": return node["name"] as string;
@@ -503,6 +507,13 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
           return { kind: "limitBy", source, n: json(n!.value), by: json(by!.value), offset: offset ? json(offset.value) : 0 };
         }
         case "latestBy": return { kind: "latestBy", source, ...record(given, method) };
+        case "explode": {
+          const [colArg, ...rest] = given;
+          if (!colArg || colArg.name !== undefined || rest.some((arg) => arg.name === undefined)) refuse("explode() requires a column name followed by optional as:/outer: arguments");
+          const col = columnName(colArg!.value);
+          const opts = record(rest, method);
+          return { kind: "explode", source, column: col, as: opts["as"] === undefined ? col : opts["as"], outer: opts["outer"] === undefined ? false : opts["outer"] } as Obj;
+        }
         case "withRoles": return { kind: "annotate", source, roles: one() };
         case "expect": return { kind: "expect", source, laws: one() };
         case "union": return { kind: "union", inputs: [source, ...positional(given, method).map(plan)] };
@@ -519,6 +530,7 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
     const node = json(on);
     if (isObj(node) && node["kind"] === undefined && "dir" in node) {
       if (method === "nullsFirst" || method === "nullsLast") return none(), { ...node, nulls: method === "nullsFirst" ? "first" : "last" };
+      if (method === "collate") return { ...node, collate: one() };
       return refuse(`invalid method ${method}() on a sort key`);
     }
     if (OP[method]) {
@@ -548,7 +560,7 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
         return { kind: "shift", arg: node, n, ...extra };
       }
       default: {
-        if (!/^(str|dt|arr|bytes)\.|^(keys|plus|minus|round|ln|exp|sqrt|erf|erfc)$/.test(method)) return refuse(`unknown method ${method}`);
+        if (!/^(str|dt|arr|bytes)\.|^(jsonPath|tupleAt|keys|plus|minus|round|ln|exp|sqrt|erf|erfc)$/.test(method)) return refuse(`unknown method ${method}`);
         const positionals = given.filter((arg) => arg.name === undefined);
         return { kind: "builtin", name: method, args: [node, ...positionals.map((arg) => json(arg.value))], options: record(given.filter((arg) => arg.name !== undefined), method) };
       }

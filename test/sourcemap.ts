@@ -17,7 +17,7 @@
 
 import type { SourceMapEntry } from "../spec/contracts.ts";
 
-const PLAN_NODES = new Set(["scan", "filter", "project", "drop", "rename", "aggregate", "distinct", "sort", "limit", "limitBy", "join", "asofJoin", "union", "latestBy", "annotate", "expect"]);
+const PLAN_NODES = new Set(["scan", "filter", "project", "drop", "rename", "aggregate", "distinct", "sort", "limit", "limitBy", "join", "asofJoin", "union", "latestBy", "explode", "annotate", "expect"]);
 
 type Obj = Record<string | number, unknown>;
 

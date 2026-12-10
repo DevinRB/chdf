@@ -171,3 +171,39 @@ test("L1, L2, L10, L15 [fixture]: Frame.final(), lit(null, type), and aggFn.*.wi
   assert.equal(planHash(q1.toIR()), planHash(q2.toIR()));
   assert.deepEqual(q1.sql(), q2.sql());
 });
+
+test("L1, L2, L10, L15 [fixture]: Wave C3 explode(), t.JSON/jsonPath, t.Tuple/tupleAt, array builtins, windowed filter/sortBy, and collate preserve purity and determinism (decision 0139)", async () => {
+  const { desc, rank } = await import("../src/index.ts");
+  const tbl = tableRef("market", "c3_pure", {
+    sym: t.String,
+    tags: t.Array(t.String),
+    payload: t.JSON,
+    pair: t.Tuple(t.String, t.Int64),
+  });
+  const exploded = tbl.explode("tags", { as: "tag", outer: true });
+  assert.equal("then" in exploded, false);
+  assert.equal(await exploded, exploded);
+  assert.equal(Object.getPrototypeOf(exploded.c), null);
+  assert.ok(Object.isFrozen(exploded.c));
+  assert.ok("tag" in exploded.c);
+
+  const buildChain = () =>
+    tbl
+      .assign((r) => ({
+        hasA: r.tags.arr.exists((x) => x.eq("a")),
+        allOk: r.tags.arr.all((x) => x.str.len().gt(0)),
+        uniq: r.tags.arr.distinct(),
+        sorted: r.tags.arr.sort(),
+        age: r.payload.jsonPath("user.age", t.Int64),
+        k: r.pair.tupleAt(1),
+      }))
+      .explode("uniq", { as: "u" })
+      .filter((r) => rank({ orderBy: desc("age") }).over({ by: r.sym }).le(2))
+      .sortBy({ by: "sym", collate: "en" });
+
+  const q1 = buildChain();
+  const q2 = buildChain();
+  assert.equal(canonicalize(q1.toIR()), canonicalize(q2.toIR()));
+  assert.equal(planHash(q1.toIR()), planHash(q2.toIR()));
+  assert.deepEqual(q1.sql(), q2.sql());
+});

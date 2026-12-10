@@ -165,11 +165,12 @@ const preserveArrowSideEffectPlugin: Plugin = {
     const CLI_ROOT_SUBPATHS: Readonly<Record<string, string>> = {
       "./io.ts": "./io.js",
       "./guide.ts": "./guide.js",
+      "./guide-packs.ts": "./guide/packs.js",
       "./seal.ts": "./seal.js",
       "./chdb.ts": "./chdb.js",
       "./sources.ts": "./sources.js",
     };
-    b.onResolve({ filter: /^\.\/(?:io|guide|seal|chdb|sources)\.ts$/ }, (args) => {
+    b.onResolve({ filter: /^\.\/(?:io|guide|guide-packs|seal|chdb|sources)\.ts$/ }, (args) => {
       if (!args.importer.endsWith("/src/cli.ts") && !args.importer.endsWith("\\src\\cli.ts")) return null;
       const mapped = CLI_ROOT_SUBPATHS[args.path];
       return mapped ? { path: mapped, external: true } : null;
@@ -275,6 +276,21 @@ export declare const help: typeof C.help;
 `,
   );
 
+  // 3b. `chdf/guide/packs`
+  mkdirSync(resolve(DIST, "guide"), { recursive: true });
+  writeFileSync(
+    resolve(DIST, "guide/packs.d.ts"),
+    `export interface PackDocEntry {
+  readonly summary: string;
+  readonly signature: string;
+  readonly example?: string;
+}
+
+export declare const packDocs: Readonly<Record<string, PackDocEntry>>;
+export declare function registerPackDocs(extra?: Readonly<Record<string, PackDocEntry>>): void;
+`,
+  );
+
   // 4. `chdf/arrow`
   writeFileSync(
     resolve(DIST, "arrow.d.ts"),
@@ -307,6 +323,7 @@ export interface ArrowCodec {
   readonly createBatchDecoder?: (meta: ResultMeta, expected?: readonly ResultColumn[]) => ArrowBatchDecoder;
 }
 
+export declare function decompressZstd(src: Uint8Array, expectedSize?: number): Uint8Array;
 export declare function walkArrowStream(bytes: Uint8Array): ArrowWalkResult;
 export declare function checkArrowFraming(bytes: Uint8Array): string | null;
 export declare function decodeArrowStream(bytes: Uint8Array, meta: ResultMeta, expected?: readonly ResultColumn[]): Table;
@@ -740,6 +757,7 @@ export async function buildDist(): Promise<{
     entryPoints: {
       index: resolve(ROOT, "src/index.ts"),
       guide: resolve(ROOT, "src/guide.ts"),
+      "guide/packs": resolve(ROOT, "src/guide-packs.ts"),
       arrow: resolve(ROOT, "src/arrow.ts"),
       sealed: resolve(ROOT, "src/sealed.ts"),
       seal: resolve(ROOT, "src/seal.ts"),

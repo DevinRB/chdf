@@ -52,7 +52,7 @@ const NOT_BUILT: Readonly<Record<string, () => unknown>> = {};
 test("L12, L12/time [property]: generated role propagations match spec/data/verbs.json and report every dropped role once at the dropping verb", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
   // The oracle was written against these words. When a cell of the table changes, update test/roles.ts first, then re-pin this hash.
-  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "adc7ab1341e738e73913ae483a7d9279", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
+  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "f85b6dfbdba254a84a6d8f222aac4b34", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
 
   const reached: Record<string, number> = {};
   // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.
@@ -625,7 +625,7 @@ test("§8.1 [property]: inserting withRoles() anywhere in a generated plan leave
   const frame = tableRef("m", "t", { ts: t.DateTime64(3, "UTC"), x: t.UInt8 });
   const declared = frame.withRoles({ eventTime: "ts", lateness: hour, assumedLag: hour, measures: [["x", { kind: "additive" }]] });
   assert.equal(declared.filter((r) => r.x.gt(1)).sql().sql, frame.filter((r) => r.x.gt(1)).sql().sql);
-  assert.deepEqual([TRADES.length, QUOTES.length], [12, 8]);
+  assert.deepEqual([TRADES.length, QUOTES.length], [13, 8]);
 });
 
 test("CORE 0015 (§8, §8.1): nonAdditive rejects sum/mean/ewm/wavg and allows min/max/first/last/count/nunique", () => {

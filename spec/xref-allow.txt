@@ -107,3 +107,6 @@ denseRank
 roundBankers
 reinterpretAsInt64
 concat
+# ClickHouse lowering functions cited in spec/spec.md (decision 0139).
+accurateCastOrNull
+quantileExactInclusiveOrNull

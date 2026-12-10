@@ -250,6 +250,14 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "LocalFrame.describe": "pure synchronous Profile column summary on LocalFrame (§5.7, #393, decision 0129): test/local.test.ts holds it",
   "LocalFrame.collect": "in-memory local collect returning a Table (§5.7, M5 #49): test/local.test.ts holds it",
   "Frame.final": "MergeTree storage-engine FINAL modifier (§5.2, §8.1, decision 0136): test/engine.test.ts pins ReplacingMergeTree deduplication",
+  "Frame.explode": "ARRAY JOIN / LEFT ARRAY JOIN unnesting (§5.2, §8.1, decision 0139): test/engine.test.ts, test/roles.test.ts, and test/local.test.ts hold it",
+  "LocalFrame.explode": "in-memory local explode over a fetched Table (§5.7, decision 0139): test/local.test.ts holds it",
+  "ArrayAccessors.arr.flatten": "nested Array(Array(T)) flatten (decision 0139): generator tables carry 1D arrays; test/engine.test.ts and test/local.test.ts hold it",
+  "TypeSpecs.JSON": "native ClickHouse JSON type constructor (§6.1, decision 0139): test/engine.test.ts holds JSON subcolumn queries",
+  "TypeSpecs.Tuple": "ClickHouse Tuple type constructor (§6.1, decision 0139): test/engine.test.ts and test/local.test.ts hold Tuple queries",
+  "JsonAccessors.jsonPath": "L8-validated JSON subcolumn path extractor (decision 0139): test/engine.test.ts and test/local.test.ts hold it",
+  "TupleAccessors.tupleAt": "1-based Tuple positional extractor (decision 0139): test/engine.test.ts and test/local.test.ts hold it",
+  "DynamicAccessors.tupleAt": "untyped dynamic frame accessor; generator draws typed tables",
 };
 
 /**

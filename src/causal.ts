@@ -1007,6 +1007,33 @@ export function checkCausalPlan(
         }
         return { facts, proof, cols: src.cols, boundedCols: src.boundedCols, wholeSample: src.wholeSample, colTaint: src.colTaint, sortTaint: NO_SORT_TAINT };
       }
+      case "explode": {
+        const src = analyze(node.source, [...path, "source"]);
+        const facts = step(node, [src.facts]);
+        const srcCol = src.cols.find((c) => c.name === node.column);
+        const itemRt = srcCol?.rt.item ?? { kind: "any" as const, text: "", nullable: true };
+        const outCols: Col[] =
+          node.as === node.column
+            ? src.cols.map((c) => (c.name === node.column ? { name: node.as, rt: itemRt } : c))
+            : [...src.cols, { name: node.as, rt: itemRt }];
+        const proof = prove(node, [src.proof], [src.facts], outCols, facts.verb);
+        const colTaint = new Map<string, ColTaint>(src.colTaint);
+        const arrTaint = src.colTaint.get(node.column);
+        if (arrTaint) {
+          colTaint.set(node.as, arrTaint);
+          if (!node.outer) {
+            violateTaintedOp(
+              path,
+              facts.verb,
+              arrTaint,
+              `explode(${quote(node.column)}) drops rows with empty arrays based on look-ahead column ${quote(node.column)}; row filtering affects all columns and cannot be exempted with column-level allowLookahead.`,
+            );
+          }
+        }
+        const boundedCols = new Set(src.boundedCols);
+        if (node.as === node.column) boundedCols.delete(node.column);
+        return { facts, proof, cols: outCols, boundedCols, wholeSample: src.wholeSample, colTaint, sortTaint: NO_SORT_TAINT };
+      }
       case "limit":
       case "limitBy": {
         const src = analyze(node.source, [...path, "source"]);

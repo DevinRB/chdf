@@ -30,6 +30,7 @@ step           = "filter", ws, values
                | "limit", ws, "(", ws, value, [ ws, ",", ws, "offset", ws, ":", ws, value ], ws, ")"
                | "limitBy", ws, "(", ws, value, ws, ",", ws, "by", ws, ":", ws, value, [ ws, ",", ws, "offset", ws, ":", ws, value ], ws, ")"
                | "latestBy", ws, named
+               | "explode", ws, "(", ws, name, { ws, ",", ws, option }, ws, ")"
                | ( "withRoles" | "expect" ), ws, one
                | "union", ws, "(", ws, [ plan, { ws, ",", ws, plan } ], ws, ")"
                | ( "join" | "asofJoin" ), ws, "(", ws, plan, { ws, ",", ws, option }, ws, ")" ;
@@ -54,8 +55,8 @@ value          = plan
                | operand, { ws, ".", ws, method }, [ ws, ".", ws, order ] ;
 operand        = typed | column | parameter | lambda | call | list | record
                | duration | number | string | "true" | "false" | "null" ;
-(* Where its NULLs go, the last said. *)
-order          = ( "asc" | "desc" ), ws, none, { ws, ".", ws, ( "nullsFirst" | "nullsLast" ), ws, none } ;
+(* Where its NULLs go, and optional collation, the last said. *)
+order          = ( "asc" | "desc" ), ws, none, { ws, ".", ws, ( ( "nullsFirst" | "nullsLast" ), ws, none | "collate", ws, "(", ws, string, ws, ")" ) } ;
 
 (* A literal is its canonical text and its type, which the server writes: 10:Float64, 'SPY':String, ['1', '2']:Array(Int64), null:Nullable(Int64). *)
 typed          = ( number | string | list | "null" ), ws, ":", ws, type ;
@@ -100,7 +101,7 @@ reduction      = "count" | "sum" | "mean" | "min" | "max" | "nunique" | "quantil
                | "wavg" | "first" | "last" | "ewm" ;
 (* A reduction, and only a reduction, takes the rows it reads and whether it reads each value once. *)
 reduced        = { ws, ".", ws, ( "where", ws, one | "distinct", ws, none ) } ;
-builtin        = ( "str" | "dt" | "arr" | "bytes" ), ws, ".", ws, word | "keys" | "plus" | "minus" | "round" | "ln" | "exp" | "sqrt" | "erf" | "erfc" ;
+builtin        = ( "str" | "dt" | "arr" | "bytes" ), ws, ".", ws, word | "jsonPath" | "tupleAt" | "keys" | "plus" | "minus" | "round" | "ln" | "exp" | "sqrt" | "erf" | "erfc" ;
 one            = "(", ws, value, ws, ")" ;
 none           = "(", ws, ")" ;
 

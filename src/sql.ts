@@ -24,8 +24,9 @@ import { INSPECT, formatCompiledSummary } from "./format.ts";
 import { IR_VERSION, canonicalText, planHash, type PlanNode } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
+import { parseDtype } from "./dtype.ts";
 import { ledgerOf, type Proof } from "./evidence.ts";
-import { ANY, BOOL, FLOAT, UINT64, fullKeyType, joinKeys, meetsNothing, nullable, t, type KeyForm, type RType } from "./types.ts";
+import { ANY, BOOL, FLOAT, UINT64, fullKeyType, joinKeys, meetsNothing, nullable, quoteLabel, t, type KeyForm, type RType } from "./types.ts";
 import type { Canonical } from "./value.ts";
 
 export interface Col {
@@ -436,7 +437,7 @@ export const REWRITE_MOST = 16;
 /** Built-ins (transcendentals and array loops) whose computed columns are never duplicated when referenced more than once (L13). */
 const EXPENSIVE_BUILTINS = new Set([
   "exp", "ln", "log10", "sqrt", "erf", "erfc",
-  "arr.map", "arr.filter", "arr.sum", "arr.any", "arr.all",
+  "arr.map", "arr.filter", "arr.exists", "arr.all", "arr.distinct", "arr.sort", "arr.flatten", "arr.sum", "arr.any",
 ]);
 
 /** A column of a stage, as an expression over the stage's input. */
@@ -483,6 +484,8 @@ interface Stage {
   dynamic?: true;
   /** ClickHouse `FINAL` table scan modifier (emitted after `AS alias`, decision 0136). */
   final?: true;
+  /** ClickHouse `[LEFT] ARRAY JOIN expr AS alias` clause for `explode()` (decision 0139). */
+  arrayJoin?: { readonly at: At; readonly left: boolean; readonly expr: Frag; readonly alias: string };
   /**
    * A join (S6 to S9): `source` is its whole FROM, both sides and what they are joined on, and `alias` names nothing in it. Its
    * columns are each a side's, read by the names that side was given, and a condition of the join reads them by side (`sides`).
@@ -502,6 +505,37 @@ interface Stage {
   verbs: number;
   /** A window is written in its projection: a filter after it is a filter of the window's output, and opens a stage (S18). */
   windowed?: true;
+}
+
+/** Emit direction, explicit NULL placement (S2), and optional ClickHouse `COLLATE 'name'` (S19, L8). */
+const sortSuffix = (key: Pick<SortKey, "dir" | "nulls" | "collate">): string =>
+  ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}${key.collate ? ` COLLATE '${key.collate}'` : ""}`;
+
+function rtFromTypeText(text: string): RType {
+  const d = parseDtype(text);
+  const conv = (dt: ReturnType<typeof parseDtype>): RType => {
+    switch (dt.kind) {
+      case "nullable": return nullable(conv(dt.inner), true);
+      case "lowCardinality": case "simpleAggregateFunction": return conv(dt.inner);
+      case "bool": return BOOL;
+      case "int": return Object.freeze({ kind: "int", nullable: false, text: `${dt.signed ? "Int" : "UInt"}${dt.bits}`, bits: dt.bits, signed: dt.signed });
+      case "float": return Object.freeze({ kind: "float", nullable: false, text: `Float${dt.bits}`, bits: dt.bits });
+      case "decimal": return Object.freeze({ kind: "decimal", nullable: false, text: `Decimal(${dt.precision}, ${dt.scale})`, bits: dt.precision, scale: dt.scale });
+      case "string": return dt.fixed !== undefined ? t.FixedString(dt.fixed).rt : t.String.rt;
+      case "date": return dt.wide ? t.Date32.rt : t.Date.rt;
+      case "datetime": return t.DateTime(dt.timezone).rt;
+      case "datetime64": return t.DateTime64(dt.precision, dt.timezone).rt;
+      case "enum": return Object.freeze({ kind: "enum", nullable: false, text, labels: Object.freeze(dt.members.map(([l]) => l)) });
+      case "uuid": return t.UUID.rt;
+      case "ipv4": return t.IPv4.rt;
+      case "ipv6": return t.IPv6.rt;
+      case "array": return arrayOf(conv(dt.item));
+      case "map": return Object.freeze({ kind: "map", nullable: false, text, key: conv(dt.key), item: conv(dt.value) });
+      case "tuple": return Object.freeze({ kind: "tuple", nullable: false, text, elements: Object.freeze(dt.elements.map((e) => conv(e.dtype))) });
+      case "opaque": return dt.text === "JSON" || dt.text.startsWith("JSON(") ? Object.freeze({ kind: "json", nullable: false, text: dt.text }) : Object.freeze({ kind: "opaque", nullable: false, text: dt.text });
+    }
+  };
+  return conv(d);
 }
 
 /**
@@ -1032,10 +1066,69 @@ class Printer {
       case "distinct":
         return this.#distinct(stage, at);
       case "sort": {
+        if (node.keys.some((k) => holdsWindow(k.expr))) {
+          if (stage.ordered && !stage.order && !stage.group && !stage.distinct) notYet("Compiling a window over rows a sort ordered stages before");
+          const fits = !stage.distinct && !stage.group && !stage.limit && !stage.limitBy && !stage.order && !stage.windowed;
+          const keyUses = uses(node.keys.map((k) => k.expr), 1);
+          stage = fits ? this.#join(stage, at, true, keyUses, () => true, keyUses, true) : this.#closeForWindow(stage, at);
+          const shown = stage.cols.length;
+          const addedCols: Column[] = [];
+          const keyMap: (number | null)[] = [];
+          node.keys.forEach((key, i) => {
+            if (holdsWindow(key.expr)) {
+              const built = this.expr(key.expr, below(at, "keys", i, "expr"), stage!);
+              keyMap.push(shown + addedCols.length);
+              addedCols.push({ name: `${RESERVED}w${addedCols.length}`, rt: built.rt, sql: built.sql, size: 1, named: at, windowed: true, ...(built.uint8Bool ? { uint8Bool: true as const } : {}) });
+            } else {
+              keyMap.push(null);
+            }
+          });
+          stage.cols = [...stage.cols, ...addedCols];
+          stage.windowed = true;
+          const outer = this.#close(stage, at);
+          const hiddenCols = outer.cols.slice(shown);
+          outer.cols = outer.cols.slice(0, shown);
+          const parts = node.keys.map((key, i) => {
+            const slot = keyMap[i];
+            if (slot !== null && slot !== undefined) {
+              const hc = hiddenCols[slot - shown]!;
+              return { sql: new Ref(outer.alias, hc.input!), rt: hc.rt, suffix: sortSuffix(key) };
+            }
+            return { ...this.expr(key.expr, below(at, "keys", i, "expr"), outer), suffix: sortSuffix(key) };
+          });
+          outer.order = { at, keys: parts.map((part) => [part.sql, part.suffix]), parts };
+          return outer;
+        }
         stage = this.#join(stage, at, !stage.limit && !stage.limitBy && !stage.windowed && (!stage.distinct || stage.cols.every((c) => SCALAR.test(c.rt.kind))), uses(node.keys.map((key) => key.expr), 1), () => true);
         const s = stage;
-        const parts = node.keys.map((key, i) => ({ ...this.expr(key.expr, below(at, "keys", i, "expr"), s), suffix: ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}` }));
+        const parts = node.keys.map((key, i) => ({ ...this.expr(key.expr, below(at, "keys", i, "expr"), s), suffix: sortSuffix(key) }));
         stage.order = { at, keys: parts.map((part) => [part.sql, part.suffix]), parts };
+        return stage;
+      }
+      case "explode": {
+        const srcCol0 = this.#col(stage, node.column);
+        const fits = !stage.where.length && !stage.group && !stage.distinct && !stage.limit && !stage.limitBy && !stage.order && !stage.windowed && !stage.sealed && !stage.arrayJoin && srcCol0.sql === undefined;
+        stage = this.#join(stage, at, fits);
+        const srcCol = this.#col(stage, node.column);
+        const arrRef = this.#value(srcCol, stage);
+        const elemAlias = `${RESERVED}e0`;
+        const item = srcCol.rt.item ?? UNKNOWN;
+        let outRt: RType;
+        if (node.outer && item.kind !== "any" && SCALAR.test(item.kind)) {
+          const innerType = nullable(item, false).text;
+          outRt = nullable(item, true);
+          const expr: Frag = item.nullable
+            ? ["if(empty(", arrRef, `), [CAST(NULL AS Nullable(${innerType}))], `, arrRef, ")"]
+            : ["if(empty(", arrRef, `), [CAST(NULL AS Nullable(${innerType}))], arrayMap(${X} -> CAST(${X} AS Nullable(${innerType})), `, arrRef, "))"];
+          stage.arrayJoin = { at, left: false, expr, alias: elemAlias };
+        } else {
+          outRt = item;
+          stage.arrayJoin = { at, left: node.outer, expr: arrRef, alias: elemAlias };
+        }
+        const elemCol: Column = { name: node.as, rt: outRt, sql: elemAlias, size: 1, named: at };
+        stage.cols = node.as === node.column
+          ? stage.cols.map((c) => (c.name === node.column ? elemCol : c))
+          : [...stage.cols, elemCol];
         return stage;
       }
       case "limit": {
@@ -1535,6 +1628,38 @@ class Printer {
   #filter(stage: Stage, at: At, predicates: readonly Node[], field: string, node?: PlanNode, only: (predicate: Node) => boolean = () => true): Stage {
     const kept = predicates.map((predicate, i) => (only(predicate) ? this.#kept(predicate, node ? this.#down(node, at, i, predicate, field) : below(at, field, i)) : null)).filter((p): p is readonly [Node, At] => p !== null);
     if (!kept.length) return stage;
+    if (kept.some(([predicate]) => holdsWindow(predicate))) {
+      if (stage.ordered && !stage.order && !stage.group && !stage.distinct) notYet("Compiling a window over rows a sort ordered stages before");
+      const fits = !stage.distinct && !stage.group && !stage.limit && !stage.limitBy && !stage.order && !stage.windowed;
+      const predUses = uses(kept.map(([predicate]) => predicate), 1);
+      stage = fits ? this.#join(stage, at, true, predUses, () => true, predUses, true) : this.#closeForWindow(stage, at);
+      const shown = stage.cols.length;
+      const addedCols: Column[] = [];
+      const plain: (readonly [Node, At])[] = [];
+      for (const pair of kept) {
+        if (holdsWindow(pair[0])) {
+          const predSql = this.#restrict(pair, stage);
+          addedCols.push({
+            name: `${RESERVED}w${addedCols.length}`,
+            rt: BOOL,
+            sql: ["toUInt8(ifNull(", predSql, ", 0))"],
+            size: 1,
+            named: at,
+            windowed: true,
+          });
+        } else {
+          plain.push(pair);
+        }
+      }
+      stage.cols = [...stage.cols, ...addedCols];
+      stage.windowed = true;
+      const outer = stage.order ? this.#closeKeepingOrder(stage, at) : this.#close(stage, at);
+      const hiddenCols = outer.cols.slice(shown);
+      outer.cols = outer.cols.slice(0, shown);
+      for (const hc of hiddenCols) outer.where.push({ at, sql: span(at, "(", new Ref(outer.alias, hc.input!), " = 1)") });
+      for (const pair of plain) outer.where.push({ at, sql: this.#restrict(pair, outer) });
+      return outer;
+    }
     // After a window it restricts the window's output, so it is the WHERE of the next stage (S18).
     stage = this.#join(stage, at, !stage.distinct && !stage.limit && !stage.limitBy && !stage.windowed && !(stage.group && stage.group.keys.length === 0), uses(kept.map(([predicate]) => predicate), 1), () => true, undefined, true);
     for (const predicate of kept) (stage.group ? stage.having : stage.where).push({ at, sql: this.#restrict(predicate, stage) });
@@ -2035,6 +2160,7 @@ class Printer {
       });
     }
     parts.push(" FROM ", ...(s.sides ? [s.source] : [s.source, " AS ", s.alias, ...(s.final ? [" FINAL"] : [])]));
+    if (s.arrayJoin) parts.push(" ", span(s.arrayJoin.at, s.arrayJoin.left ? "LEFT ARRAY JOIN " : "ARRAY JOIN ", s.arrayJoin.expr, " AS ", s.arrayJoin.alias));
     const clause = (at: At, word: string, items: readonly Frag[], between: string): void => void parts.push(" ", span(at, word, ...joined(items, between)));
     if (s.where.length) clause(s.where.at(-1)!.at, "WHERE ", s.where.map((w) => w.sql), " AND ");
     if (s.group?.keys.length) clause(s.group.at, "GROUP BY ", s.group.keys, ", ");
@@ -2378,7 +2504,9 @@ class Printer {
             return call1("arraySum", hay.sql, outRt);
           }
           case "arr.map":
-          case "arr.filter": {
+          case "arr.filter":
+          case "arr.exists":
+          case "arr.all": {
             const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;
             const paramName = lam.params[0]!;
             const prev = this.#vars.get(paramName);
@@ -2390,7 +2518,34 @@ class Printer {
               const mapped: Frag = body.rt.kind === "bool" && body.uint8Bool ? ["toBool(", body.sql, ")"] : body.sql;
               return { sql: ["arrayMap(", lp, " -> ", mapped, ", ", hay.sql, ")"], rt: arrayOf(body.rt) };
             }
-            return { sql: ["arrayFilter(", lp, " -> ", body.rt.nullable ? ["ifNull(", body.sql, ", 0)"] : body.sql, ", ", hay.sql, ")"], rt: hay.rt };
+            const cond: Frag = body.rt.nullable ? ["ifNull(", body.sql, ", 0)"] : body.sql;
+            if (node.name === "arr.filter") return { sql: ["arrayFilter(", lp, " -> ", cond, ", ", hay.sql, ")"], rt: hay.rt };
+            const fnName = node.name === "arr.exists" ? "arrayExists" : "arrayAll";
+            return { sql: [`${fnName}(`, lp, " -> ", cond, ", ", hay.sql, ")"], rt: BOOL, uint8Bool: true };
+          }
+          case "arr.distinct": return call1("arrayDistinct", hay.sql, hay.rt.kind === "array" ? arrayOf(nullable(hay.rt.item ?? UNKNOWN, false)) : hay.rt);
+          case "arr.sort": return call1("arraySort", hay.sql, hay.rt);
+          case "arr.flatten": return call1("arrayFlatten", hay.sql, hay.rt.item ?? UNKNOWN);
+          case "jsonPath": {
+            const targetRt = rtFromTypeText(node.options.type!);
+            const isScalar = SCALAR.test(targetRt.kind);
+            const targetText = isScalar ? `Nullable(${nullable(targetRt, false).text})` : targetRt.text;
+            const outRt = isScalar ? nullable(targetRt, true) : targetRt;
+            const segs = node.options.path!.split(".");
+            const isNativeJson = hay.rt.kind === "json" || hay.rt.text === "JSON" || hay.rt.text.startsWith("JSON(");
+            if (isNativeJson) {
+              const sub: Frag = [hay.sql, ...segs.map((seg) => `.${quote(seg)}`)];
+              return isScalar
+                ? { sql: ["accurateCastOrNull(", sub, `, ${quoteLabel(targetText)})`], rt: outRt }
+                : { sql: ["CAST(", sub, ` AS ${targetText})`], rt: outRt };
+            }
+            const pathParams = segs.map((seg) => this.#litParam("String", seg));
+            return { sql: ["JSONExtract(", hay.sql, ", ", ...joined(pathParams, ", "), `, ${quoteLabel(targetText)})`], rt: outRt };
+          }
+          case "tupleAt": {
+            const idx = node.options.index!;
+            const elRt = hay.rt.elements?.[idx - 1] ?? UNKNOWN;
+            return { sql: ["tupleElement(", hay.sql, `, ${idx})`], rt: nullable(elRt, elRt.nullable || hay.rt.nullable) };
           }
           case "keys": return call1("mapKeys", hay.sql, arrayOf(nullable(hay.rt.key ?? UNKNOWN, false)));
           case "dt.year":
@@ -2627,7 +2782,7 @@ class Printer {
           const path = scope.kind === "cum" ? ["scope", "orderBy"] : ["scope", "frame", "orderBy"];
           const back = scope.kind === "roll" && scope.frame.kind === "rows" ? `${scope.frame.n - 1} PRECEDING` : "UNBOUNDED PRECEDING";
           ordered = order
-            ? [partKeys.length ? " " : "", "ORDER BY ", ...joined(order.map((key, i): Frag => [this.expr(key.expr, below(at, ...path, i, "expr"), stage).sql, ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`]), ", "), ` ROWS BETWEEN ${back} AND CURRENT ROW`]
+            ? [partKeys.length ? " " : "", "ORDER BY ", ...joined(order.map((key, i): Frag => [this.expr(key.expr, below(at, ...path, i, "expr"), stage).sql, sortSuffix(key)]), ", "), ` ROWS BETWEEN ${back} AND CURRENT ROW`]
             : [];
         }
         const clause: Frag = [...partition, ...ordered];
@@ -2667,7 +2822,7 @@ class Printer {
           ...joined(
             node.orderBy.map((key, i): Frag => [
               this.expr(key.expr, below(at, "orderBy", i, "expr"), stage).sql,
-              ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`,
+              sortSuffix(key),
             ]),
             ", ",
           ),
@@ -2767,7 +2922,7 @@ class Printer {
     // A rank, alone under over (pass 1): the server's own, in the rank's order after the window's partition, its keys written as a
     // sort writes them, so that NULL and NaN stand where S2 puts them and keys tie where they compare equal (decision 0073).
     if (RANK_FUNCTIONS[node.kernel]) {
-      const order = joined((node.options.orderBy ?? []).map((key, i): Frag => [this.expr(key.expr, below(at, "options", "orderBy", i, "expr"), stage).sql, ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}`]), ", ");
+      const order = joined((node.options.orderBy ?? []).map((key, i): Frag => [this.expr(key.expr, below(at, "options", "orderBy", i, "expr"), stage).sql, sortSuffix(key)]), ", ");
       return { sql: [CALL, `${RANK_FUNCTIONS[node.kernel]}()`, new Over(order)], rt: UINT64 };
     }
     if (!first) return defect(node.kernel);
@@ -2815,9 +2970,10 @@ class Printer {
       case "quantile": {
         const pSlot = this.#litParam("Float64", node.options.p ?? "0.5");
         const wideInt = input.rt.kind === "int" && (input.rt.bits ?? 0) >= 128;
-        if (wideInt && distinct && !node.options.approx) {
-          // ClickHouse's quantileExactInclusive refuses 128/256-bit integers (error 43), and converting to Float64 before
-          // deduplicating would merge distinct wide integers above 2^53 (S5, S11). Collect distinct values in full width first,
+        const isDec = input.rt.kind === "decimal";
+        if ((wideInt || isDec) && distinct && !node.options.approx) {
+          // ClickHouse's quantileExactInclusive refuses 128/256-bit integers and Decimals (error 43), and converting to Float64 before
+          // deduplicating would merge distinct values above 2^53 (S5, S11, O-5). Collect distinct values in full width first,
           // then apply R-7 linear interpolation on the sorted Float64 values.
           const arr: Frag = [`arraySort(arrayMap(${Y} -> toFloat64(${Y}), `, CALL, "groupUniqArray(", arg, ")", OVER, "))"];
           return {
@@ -2832,7 +2988,7 @@ class Printer {
           };
         }
         const qfn = node.options.approx ? "quantile" : "quantileExactInclusive";
-        const qarg = wideInt || (node.options.approx && input.rt.kind === "decimal") ? float(keyed[0]!, input.rt) : keyed[0]!;
+        const qarg = wideInt || isDec ? float(keyed[0]!, input.rt) : keyed[0]!;
         return { sql: [CALL, `${fn(qfn)}OrNull(${pSlot})(`, qarg, ")", OVER], rt: nullable(FLOAT) };
       }
       // NULL below ddof + 1 values (S12); the thresholds are the printer's own constants, written as they are (decision 0041).

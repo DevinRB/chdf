@@ -6,7 +6,7 @@
       "name": "filter",
       "schema": "same",
       "order": "kept",
-      "notes": "Variadic predicates are combined with AND.",
+      "notes": "Variadic predicates are combined with AND. Window predicates auto-stage into an inner projection (decision 0139).",
       "clocks": "Kept.",
       "measures": "Kept.",
       "staging": null
@@ -48,10 +48,19 @@
       "staging": null
     },
     {
+      "name": "explode",
+      "schema": "replaces or adds element column",
+      "order": "none",
+      "notes": "Expands an `Array(T)` column into one row per element (`ARRAY JOIN`; `{ outer: true }` preserves empty arrays with `NULL` for scalar elements regardless of `join_use_nulls`, L9, decision 0139).",
+      "clocks": "Kept, except `tieBreakSeq`, `uniqueOrder`, and `uniqueKeys` (dropped because exploding can duplicate rows); replacing a role column drops its role.",
+      "measures": "Kept, except additive measures (dropped because exploding can duplicate rows) and any measure on a replaced column.",
+      "staging": null
+    },
+    {
       "name": "sortBy",
       "schema": "same",
       "order": "total if keys are unique",
-      "notes": "S2. ClickHouse sorts UUIDs by their second 8 bytes first, so time-prefixed UUIDs do not sort chronologically.",
+      "notes": "S2. Window sort keys auto-stage into an inner projection (decision 0139). ClickHouse sorts UUIDs by their second 8 bytes first, so time-prefixed UUIDs do not sort chronologically.",
       "clocks": "Kept.",
       "measures": "Kept.",
       "staging": null

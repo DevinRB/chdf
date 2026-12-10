@@ -1,14 +1,14 @@
 {
   "source": "spec/contracts.ts, by tools/data.ts",
   "established": {"by": "test/typetable.ts", "server": "ClickHouse 26.11.1.1", "cells": 980, "instances": 8088, "agree": 870, "refused": 108, "disagree": 0, "notBuilt": 2},
-  "types": ["bool", "int", "float", "decimal", "string", "enum", "date", "time", "uuid", "ip", "array", "map", "opaque", "any"],
+  "types": ["bool", "int", "float", "decimal", "string", "enum", "date", "time", "uuid", "ip", "array", "map", "json", "tuple", "opaque", "any"],
   "operators": {
     "row": {
       "bool": ["and", "as", "asc", "cast", "count", "desc", "eq", "fillNull", "first", "isIn", "isNull", "last", "mean", "ne", "not", "notNull", "nunique", "or", "shift", "sum"],
       "int": ["abs", "add", "as", "asc", "between", "cast", "corr", "count", "cov", "desc", "diff", "div", "eq", "erf", "erfc", "ewm", "exp", "fillNull", "first", "floordiv", "ge", "gt", "isIn", "isNull", "last", "le", "ln", "lt", "max", "mean", "median", "min", "mod", "mul", "ne", "neg", "notNull", "nunique", "pctChange", "pow", "quantile", "round", "shift", "sqrt", "std", "sub", "sum", "sumOrNull", "var", "wavg", "widen"],
       "float": ["abs", "add", "as", "asc", "between", "cast", "corr", "count", "cov", "desc", "diff", "div", "eq", "erf", "erfc", "ewm", "exp", "fillNull", "first", "floordiv", "ge", "gt", "isIn", "isNaN", "isNull", "last", "le", "ln", "lt", "max", "mean", "median", "min", "mod", "mul", "nanToNull", "ne", "neg", "notNull", "nunique", "pctChange", "pow", "quantile", "round", "shift", "sqrt", "std", "sub", "sum", "sumOrNull", "var", "wavg", "widen"],
       "decimal": ["abs", "add", "as", "asc", "between", "cast", "corr", "count", "cov", "desc", "diff", "div", "eq", "erf", "erfc", "ewm", "exp", "fillNull", "first", "floordiv", "ge", "gt", "isIn", "isNull", "last", "le", "ln", "lt", "max", "mean", "median", "min", "mod", "mul", "ne", "neg", "notNull", "nunique", "pctChange", "pow", "quantile", "round", "shift", "sqrt", "std", "sub", "sum", "sumOrNull", "var", "wavg", "widen"],
-      "string": ["as", "asc", "between", "bytes", "cast", "count", "desc", "eq", "fillNull", "first", "ge", "gt", "isIn", "isNull", "last", "le", "lt", "max", "min", "ne", "notNull", "nunique", "shift", "str"],
+      "string": ["as", "asc", "between", "bytes", "cast", "count", "desc", "eq", "fillNull", "first", "ge", "gt", "isIn", "isNull", "jsonPath", "last", "le", "lt", "max", "min", "ne", "notNull", "nunique", "shift", "str"],
       "enum": ["as", "asc", "cast", "count", "desc", "eq", "fillNull", "first", "is", "isIn", "isNull", "last", "ne", "notNull", "nunique", "shift", "values"],
       "date": ["as", "asc", "between", "cast", "count", "desc", "dt", "eq", "fillNull", "first", "ge", "gt", "inRange", "isIn", "isNull", "last", "le", "lt", "max", "min", "minus", "ne", "notNull", "nunique", "plus", "shift"],
       "time": ["as", "asc", "between", "cast", "count", "desc", "dt", "eq", "fillNull", "first", "ge", "gt", "inRange", "isIn", "isNull", "last", "le", "lt", "max", "min", "minus", "ne", "notNull", "nunique", "plus", "shift"],
@@ -16,8 +16,10 @@
       "ip": ["as", "asc", "cast", "count", "desc", "eq", "fillNull", "first", "isIn", "isNull", "last", "ne", "notNull", "nunique", "shift"],
       "array": ["arr", "as", "asc", "cast", "count", "desc", "eq", "fillNull", "first", "isIn", "isNull", "last", "ne", "notNull", "nunique", "shift"],
       "map": ["as", "asc", "at", "cast", "count", "desc", "eq", "fillNull", "first", "isIn", "isNull", "keys", "last", "ne", "notNull", "nunique", "shift"],
-      "opaque": ["as", "asc", "cast", "count", "desc", "eq", "fillNull", "first", "isIn", "isNull", "last", "ne", "notNull", "nunique", "shift"],
-      "any": ["abs", "add", "and", "as", "asc", "at", "between", "bytes", "cast", "corr", "count", "cov", "desc", "diff", "div", "dt", "eq", "erf", "erfc", "ewm", "exp", "fillNull", "first", "floordiv", "ge", "gt", "inRange", "is", "isIn", "isNaN", "isNull", "last", "le", "ln", "lt", "max", "mean", "median", "min", "mod", "mul", "nanToNull", "ne", "neg", "not", "notNull", "nunique", "or", "pctChange", "pow", "quantile", "round", "shift", "sqrt", "std", "str", "sub", "sum", "sumOrNull", "var", "wavg", "widen"]
+      "json": ["as", "asc", "cast", "count", "desc", "eq", "fillNull", "first", "isIn", "isNull", "jsonPath", "last", "ne", "notNull", "nunique", "shift"],
+      "tuple": ["as", "asc", "cast", "count", "desc", "eq", "fillNull", "first", "isIn", "isNull", "last", "ne", "notNull", "nunique", "shift", "tupleAt"],
+      "opaque": ["as", "asc", "cast", "count", "desc", "eq", "fillNull", "first", "isIn", "isNull", "jsonPath", "last", "ne", "notNull", "nunique", "shift"],
+      "any": ["abs", "add", "and", "as", "asc", "at", "between", "bytes", "cast", "corr", "count", "cov", "desc", "diff", "div", "dt", "eq", "erf", "erfc", "ewm", "exp", "fillNull", "first", "floordiv", "ge", "gt", "inRange", "is", "isIn", "isNaN", "isNull", "jsonPath", "last", "le", "ln", "lt", "max", "mean", "median", "min", "mod", "mul", "nanToNull", "ne", "neg", "not", "notNull", "nunique", "or", "pctChange", "pow", "quantile", "round", "shift", "sqrt", "std", "str", "sub", "sum", "sumOrNull", "tupleAt", "var", "wavg", "widen"]
     },
     "agg": {
       "bool": ["and", "as", "cast", "cum", "distinct", "eq", "fillNull", "isIn", "isNull", "ne", "not", "notNull", "or", "over", "roll", "where"],
@@ -32,6 +34,8 @@
       "ip": ["as", "cast", "cum", "distinct", "eq", "fillNull", "isIn", "isNull", "ne", "notNull", "over", "roll", "where"],
       "array": ["as", "cast", "cum", "distinct", "eq", "fillNull", "isIn", "isNull", "ne", "notNull", "over", "roll", "where"],
       "map": ["as", "cast", "cum", "distinct", "eq", "fillNull", "isIn", "isNull", "ne", "notNull", "over", "roll", "where"],
+      "json": ["as", "cast", "cum", "distinct", "eq", "fillNull", "isIn", "isNull", "ne", "notNull", "over", "roll", "where"],
+      "tuple": ["as", "cast", "cum", "distinct", "eq", "fillNull", "isIn", "isNull", "ne", "notNull", "over", "roll", "where"],
       "opaque": ["as", "cast", "cum", "distinct", "eq", "fillNull", "isIn", "isNull", "ne", "notNull", "over", "roll", "where"],
       "any": ["abs", "add", "and", "as", "between", "cast", "cum", "distinct", "div", "eq", "erf", "erfc", "exp", "fillNull", "floordiv", "ge", "gt", "isIn", "isNaN", "isNull", "le", "ln", "lt", "mod", "mul", "nanToNull", "ne", "neg", "not", "notNull", "or", "over", "pow", "roll", "round", "sqrt", "sub", "where", "widen"]
     }

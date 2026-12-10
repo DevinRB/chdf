@@ -610,3 +610,42 @@ test("§8.2, §8.3 [fixture]: allowLookahead validates column names, rejects dup
     assert.equal(code(() => loadPlan(mutated, { mode: "safe" })), "E-IR");
   }
 });
+
+test("R2, §8.1, §8.2 [fixture]: explode() propagates causal taint and checkCausal() detects lookahead windows inside filter() and sortBy() (decision 0139)", () => {
+  // 1. Causal window inside filter() (backward/running or partition rowNumber on eventTime) vs lookahead window inside filter() and sortBy().
+  const lookaheadFilter = trades.filter((r) => r.px.mean().over({ by: r.sym }).gt(100));
+  const cFilter = lookaheadFilter.checkCausal();
+  assert.equal(cFilter.ok, false, "unbounded partition window in filter() reads future rows");
+  assert.ok(cFilter.violations.length >= 1, JSON.stringify(cFilter.violations));
+
+  const lookaheadShiftFilter = trades.filter((r) => r.px.shift(-1, { by: r.sym, orderBy: ["ts", "seq"] }).gt(100));
+  const cShiftFilter = lookaheadShiftFilter.checkCausal();
+  assert.equal(cShiftFilter.ok, false, "negative shift in filter() reads future rows");
+  assert.ok(cShiftFilter.violations.length >= 1);
+
+  const causalShiftFilter = trades.filter((r) => r.px.shift(1, { by: r.sym, orderBy: ["ts", "seq"] }).gt(100));
+  assert.equal(causalShiftFilter.checkCausal().ok, true, "positive lag shift in filter() is causal");
+
+  const lookaheadSort = trades.sortBy((r) => desc(r.px.sum().over({ by: r.sym })));
+  const cSort = lookaheadSort.checkCausal();
+  assert.equal(cSort.ok, false, "unbounded partition window in sortBy() reads future rows");
+  assert.ok(cSort.violations.length >= 1);
+
+  // 2. explode() preserves causal cleanliness on non-tainted arrays, drops uniqueness roles, and propagates taint from tainted array columns.
+  const tagged = tableRef("market", "tagged_c3", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    px: t.Float64,
+    tags: t.Array(t.String),
+  }).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq" });
+
+  const explodedClean = tagged.explode("tags", { as: "tag" });
+  assert.equal(explodedClean.checkCausal().ok, true);
+  assert.equal(explodedClean.roles().roles.tieBreakSeq, undefined, "explode drops tieBreakSeq uniqueness role");
+
+  const taintedExplode = tagged
+    .assign((r) => ({ futTags: r.tags.shift(-1, { by: r.sym, orderBy: ["ts", "seq"] }) }))
+    .explode("futTags", { as: "ft" });
+  assert.equal(taintedExplode.checkCausal().ok, false, "explode of lookahead-tainted array stays non-causal");
+});

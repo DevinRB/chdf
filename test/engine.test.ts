@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { ChdfError, ago, aggFn, canonicalize, catalog, connect, count, denseRank, dictGet, expr, fn, law, lit, loadPlan, now, param, planHash, rank, rowNumber, sql, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
+import { ChdfError, ago, aggFn, asc, canonicalize, catalog, connect, count, denseRank, desc, dictGet, expr, fn, law, lit, loadPlan, now, param, planHash, rank, rowNumber, sql, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
 import { pull } from "../tools/pull.ts";
 import { corpus } from "./corpus.ts";
 import { setParams, type Row } from "../dogfood/engine.ts";
@@ -5502,6 +5502,195 @@ test("S20, S10, L3 [fixture]: asofJoin() takes native ASOF JOIN fast path automa
     { id: "1", avgPx: "101" },
     { id: "2", avgPx: "105" },
     { id: "3", avgPx: "200" },
+  ]);
+});
+
+test("§5.1, §5.2, L9, S8 [fixture]: arr.exists/all/distinct/sort/flatten and explode() (inner, as, outer under join_use_nulls=0 and 1, nested arrays) on ClickHouse (decision 0139)", () => {
+  db.exec(`CREATE TABLE market.c3_arrays (
+    id UInt8,
+    nums Array(Nullable(Int32)),
+    tags Array(String),
+    nested Array(Array(Int32))
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.c3_arrays VALUES
+    (1, [NULL, 3, 1, NULL, 3, 2], ['b', 'a', 'b'], [[1, 2], [3]]),
+    (2, [], [], []),
+    (3, [NULL, 5], ['z'], [[], [4, 5]])`);
+
+  const Arr = tableRef("market", "c3_arrays", {
+    id: t.UInt8,
+    nums: t.Array(t.Nullable(t.Int32)),
+    tags: t.Array(t.String),
+    nested: t.Array(t.Array(t.Int32)),
+  });
+
+  // 1. Higher-order array built-ins
+  const qBuiltins = Arr.select((r) => ({
+    id: r.id,
+    hasGt2: r.nums.arr.exists((n) => n.gt(2)),
+    allGt0: r.nums.arr.all((n) => n.gt(0)),
+    allTagsLen: r.tags.arr.all((s) => s.str.len().ge(1)),
+    uniqNums: r.nums.arr.distinct(),
+    sortedNums: r.nums.arr.sort(),
+    flat: r.nested.arr.flatten(),
+  })).sortBy("id");
+  assert.deepEqual(db.run(qBuiltins), [
+    { id: "1", hasGt2: "true", allGt0: "false", allTagsLen: "true", uniqNums: "[3,1,2]", sortedNums: "[1,2,3,3,NULL,NULL]", flat: "[1,2,3]" },
+    { id: "2", hasGt2: "false", allGt0: "true", allTagsLen: "true", uniqNums: "[]", sortedNums: "[]", flat: "[]" },
+    { id: "3", hasGt2: "true", allGt0: "false", allTagsLen: "true", uniqNums: "[5]", sortedNums: "[5,NULL]", flat: "[4,5]" },
+  ]);
+
+  // 2. explode() inner (drops empty row 2), with { as }, and outer: true (preserves row 2 with NULL) under BOTH join_use_nulls = 0 and 1 (L9).
+  const qInner = Arr.explode("tags", { as: "tag" }).select("id", "tag").sortBy("id", "tag");
+  const qOuter = Arr.explode("tags", { as: "tag", outer: true }).select("id", "tag").sortBy("id", "tag");
+  const qOuterNested = Arr.explode("nested", { as: "row", outer: true }).select("id", "row").sortBy("id");
+  for (const join_use_nulls of both) {
+    assert.deepEqual(db.run(qInner, { join_use_nulls }), [
+      { id: "1", tag: "a" },
+      { id: "1", tag: "b" },
+      { id: "1", tag: "b" },
+      { id: "3", tag: "z" },
+    ]);
+    assert.deepEqual(db.run(qOuter, { join_use_nulls }), [
+      { id: "1", tag: "a" },
+      { id: "1", tag: "b" },
+      { id: "1", tag: "b" },
+      { id: "2", tag: null },
+      { id: "3", tag: "z" },
+    ]);
+    assert.deepEqual(db.run(qOuterNested, { join_use_nulls }), [
+      { id: "1", row: "[1,2]" },
+      { id: "1", row: "[3]" },
+      { id: "2", row: "[]" },
+      { id: "3", row: "[]" },
+      { id: "3", row: "[4,5]" },
+    ]);
+  }
+});
+
+test("§5.1, §6.1, L8 [fixture]: t.JSON jsonPath() (native JSON and String columns) and t.Tuple tupleAt() on ClickHouse (decision 0139)", () => {
+  db.exec(`CREATE TABLE market.c3_semi (
+    id UInt8,
+    doc JSON,
+    raw String,
+    pair Tuple(String, Nullable(Int64))
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.c3_semi VALUES
+    (1, '{"user":{"name":"Ada","age":36},"tags":["a","b"]}', '{"user":{"name":"Ada","age":36}}', ('alpha', 10)),
+    (2, '{"user":{"name":"Bob","age":"not_an_int"}}', '{"user":{"name":"Bob"}}', ('beta', NULL)),
+    (3, '{}', '{}', ('gamma', 30))`);
+
+  const Semi = tableRef("market", "c3_semi", {
+    id: t.UInt8,
+    doc: t.JSON,
+    raw: t.String,
+    pair: t.Tuple(t.String, t.Nullable(t.Int64)),
+  });
+
+  const q = Semi.select((r) => ({
+    id: r.id,
+    docName: r.doc.jsonPath("user.name", t.String),
+    docAge: r.doc.jsonPath("user.age", t.Int64),
+    docMissing: r.doc.jsonPath("user.missing", t.Int64),
+    rawName: r.raw.jsonPath("user.name", t.String),
+    rawAge: r.raw.jsonPath("user.age", t.Int64),
+    k: r.pair.tupleAt(1),
+    v: r.pair.tupleAt(2),
+  })).sortBy("id");
+
+  assert.deepEqual(db.run(q), [
+    { id: "1", docName: "Ada", docAge: "36", docMissing: null, rawName: "Ada", rawAge: "36", k: "alpha", v: "10" },
+    { id: "2", docName: "Bob", docAge: null, docMissing: null, rawName: "Bob", rawAge: null, k: "beta", v: null },
+    { id: "3", docName: null, docAge: null, docMissing: null, rawName: null, rawAge: null, k: "gamma", v: "30" },
+  ]);
+});
+
+test("§5.2, S1 [fixture]: auto-staged windows in filter() and sortBy() (QUALIFY ergonomics) project only user columns on ClickHouse (decision 0139)", () => {
+  db.exec(`CREATE TABLE market.c3_win (
+    id UInt8,
+    sym String,
+    price Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.c3_win VALUES
+    (1, 'A', 10),
+    (2, 'A', 30),
+    (3, 'A', 20),
+    (4, 'B', 100),
+    (5, 'B', 50),
+    (6, 'C', 5)`);
+
+  const W = tableRef("market", "c3_win", { id: t.UInt8, sym: t.String, price: t.Float64 }).withRoles({ entityKeys: ["id"], uniqueKeys: true });
+
+  // Top-2 prices per symbol using rowNumber() directly inside filter(), sorted by partition sum directly inside sortBy().
+  const qTop2 = W
+    .filter((r) => rowNumber({ orderBy: [desc("price"), "id"] }).over({ by: r.sym }).le(2))
+    .sortBy((r) => [desc(r.price.sum().over({ by: r.sym })), "sym", desc("price")]);
+
+  const rows = db.run(qTop2);
+  // Output columns must contain ONLY id, sym, price (no leaked _chdf_w0 aliases).
+  assert.deepEqual(Object.keys(rows[0]!), ["id", "sym", "price"]);
+  assert.deepEqual(rows, [
+    { id: "4", sym: "B", price: "100" },
+    { id: "5", sym: "B", price: "50" },
+    { id: "2", sym: "A", price: "30" },
+    { id: "3", sym: "A", price: "20" },
+    { id: "6", sym: "C", price: "5" },
+  ]);
+});
+
+test("S11, S19 [fixture]: O-5 exact Decimal quantile()/median() (incl. distinct, where, NULLs, empty) and S19 sort collate on ClickHouse (decision 0139)", () => {
+  db.exec(`CREATE TABLE market.c3_dec_col (
+    id UInt8,
+    grp String,
+    word String,
+    px Nullable(Decimal(18, 2))
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.c3_dec_col VALUES
+    (1, 'A', 'b', 10.00),
+    (2, 'A', 'A', 10.00),
+    (3, 'A', 'c', 20.00),
+    (4, 'A', 'a', 40.00),
+    (5, 'A', 'B', NULL),
+    (6, 'B', 'z', NULL)`);
+
+  const T = tableRef("market", "c3_dec_col", {
+    id: t.UInt8,
+    grp: t.String,
+    word: t.String,
+    px: t.Nullable(t.Decimal(18, 2)),
+  }).withRoles({ entityKeys: ["word"], uniqueKeys: true });
+
+  // O-5: Exact Decimal quantile/median (R-7 linear interpolation):
+  // Group A non-null values: [10, 10, 20, 40] -> median = 15, distinct = [10, 20, 40] -> distinct median = 20,
+  // filtered (px > 10) = [20, 40] -> q25 = 25. Group B all NULL -> NULL.
+  const qDec = T.groupBy("grp").agg((r) => ({
+    med: r.px.median(),
+    medDistinct: r.px.median().distinct(),
+    q25Gt10: r.px.quantile(0.25).where(r.px.gt(10)),
+  })).sortBy("grp");
+  assert.deepEqual(db.run(qDec), [
+    { grp: "A", med: "15", medDistinct: "20", q25Gt10: "25" },
+    { grp: "B", med: null, medDistinct: null, q25Gt10: null },
+  ]);
+
+  // S19: Sort collate ('en' ICU locale ordering: a, A, b, B, c, z — distinct from ASCII A, B, a, b, c, z).
+  const qCollate = T.select("word").sortBy({ by: "word", dir: "asc", nulls: "last", collate: "en" }, asc("word"));
+  assert.match(qCollate.sql().sql, /ORDER BY _chdf_0\.`word` ASC NULLS LAST COLLATE 'en', _chdf_0\.`word` ASC NULLS LAST/);
+  const words = db.run(qCollate).map((r) => r["word"]);
+  assert.deepEqual(words, ["a", "A", "b", "B", "c", "z"]);
+
+  // Window ORDER BY collate also compiles and executes cleanly.
+  const qWinCollate = T
+    .filter((r) => r.grp.eq("A"))
+    .assign((r) => ({ rn: rowNumber({ orderBy: [{ by: "word", collate: "en" }, asc("word")] }).over({ by: r.grp }) }))
+    .select("word", "rn")
+    .sortBy("rn");
+  assert.deepEqual(db.run(qWinCollate), [
+    { word: "a", rn: "1" },
+    { word: "A", rn: "2" },
+    { word: "b", rn: "3" },
+    { word: "B", rn: "4" },
+    { word: "c", rn: "5" },
   ]);
 });
 

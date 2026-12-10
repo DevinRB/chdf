@@ -12,6 +12,7 @@ import { buildConnection, connectImpl as connect, connectionSnapshot } from "./c
 import { ChdfError, fail, nearest } from "./errors.ts";
 import { formatHumanCount, formatTablePreview } from "./format.ts";
 import { Fr, isFrame } from "./frame.ts";
+import "./guide-packs.ts";
 import { guide, help, searchDocs } from "./guide.ts";
 import { said } from "./info.ts";
 import { toCsv, toJson, toNdjson } from "./io.ts";

@@ -54,6 +54,7 @@ import {
   cacheOf,
   type FrameExecutor,
 } from "../../src/frame.ts";
+import "../../src/guide-packs.ts";
 import { functionDocs, guide, help, lookupDoc, searchDocs } from "../../src/guide.ts";
 import {
   aggFn,

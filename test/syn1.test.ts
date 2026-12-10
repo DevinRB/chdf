@@ -159,7 +159,8 @@ test("SYN1: asc/desc helpers, SortOps methods, and sortBy callbacks expand ident
   assert.equal(codeOf(() => (orders.c.px.sum() as unknown as { desc(): unknown }).desc()), "E-COMBO");
   assert.equal(codeOf(() => desc(orders.c.px.sum() as never)), "E-COMBO");
   assert.equal(codeOf(() => desc("px", { nulls: "middle" as never })), "E-TYPE");
-  assert.equal(codeOf(() => asc("px", { collate: "en" })), "E-CAPABILITY");
+  assert.equal(codeOf(() => asc("sym", { collate: "en" })), "no error");
+  assert.equal(codeOf(() => orders.sortBy(asc("px", { collate: "en" }))), "E-TYPE");
 });
 
 test("SYN1: leftJoin, semiJoin, antiJoin and mapped-key joins expand to core nodes, preserve S9/roles/where, and handle collisions", () => {

@@ -123,12 +123,19 @@ const ALLOWED_BUILTINS = /* @__PURE__ */ new Set([
   "arr.map",
   "arr.filter",
   "arr.sum",
+  "arr.exists",
+  "arr.all",
+  "arr.distinct",
+  "arr.sort",
+  "arr.flatten",
+  "jsonPath",
+  "tupleAt",
 ]);
 
 const unsupported = (detail: string): never =>
   fail(
     "E-UNSUPPORTED-LOCAL",
-    `${detail} Local execution covers filter, select, drop, rename, assign, distinct, sortBy, limit, head, show, pipe, tap, untyped, typed, info, describe, groupBy().agg() and partition over() (count, sum, min, max, mean, std, var, cov, corr, wavg), and join/leftJoin.`,
+    `${detail} Local execution covers filter, select, drop, rename, assign, explode, distinct, sortBy, limit, head, show, pipe, tap, untyped, typed, info, describe, groupBy().agg() and partition over() (count, sum, min, max, mean, std, var, cov, corr, wavg), and join/leftJoin.`,
     { suggestion: "Run this operation on the server instead of toLocal()." },
   );
 
@@ -213,7 +220,11 @@ function specOfDtype(d: ChDtype): TypeSpecImpl | undefined {
     }
     case "array": return of("Array", d.item);
     case "map": return of("Map", d.key, d.value);
-    case "tuple": case "opaque": return undefined;
+    case "tuple": {
+      const inner = d.elements.map((e) => specOfDtype(e.dtype));
+      return inner.length > 0 && !inner.includes(undefined) ? t.Tuple(...(inner as TypeSpecImpl[])) : undefined;
+    }
+    case "opaque": return d.text === "JSON" || d.text.startsWith("JSON(") ? t.JSON : undefined;
     default: return make[PLAIN[d.kind]];
   }
 }
@@ -908,6 +919,8 @@ function inferNodeBase(node: Node, cols: readonly LocalCol[], varTypes?: Readonl
         case "str.startsWith":
         case "str.endsWith":
         case "arr.contains":
+        case "arr.exists":
+        case "arr.all":
           return BOOL_DTYPE;
         case "ln":
         case "exp":
@@ -931,7 +944,27 @@ function inferNodeBase(node: Node, cols: readonly LocalCol[], varTypes?: Readonl
           return recvBase.kind === "array" ? unwrapDtype(recvBase.item) : FLOAT64_DTYPE;
         }
         case "arr.filter":
+        case "arr.sort":
           return inferNodeBase(node.args[0]!, cols, varTypes);
+        case "arr.distinct": {
+          const recvBase = inferNodeBase(node.args[0]!, cols, varTypes);
+          return recvBase.kind === "array" ? { kind: "array", item: unwrapDtype(recvBase.item) } : recvBase;
+        }
+        case "arr.flatten": {
+          const recvBase = inferNodeBase(node.args[0]!, cols, varTypes);
+          if (recvBase.kind === "array") {
+            const inner = unwrapDtype(recvBase.item);
+            if (inner.kind === "array") return inner;
+          }
+          return recvBase;
+        }
+        case "jsonPath":
+          return node.options.type ? unwrapDtype(parseDtype(node.options.type)) : STRING_DTYPE;
+        case "tupleAt": {
+          const recvBase = inferNodeBase(node.args[0]!, cols, varTypes);
+          const idx = (node.options.index ?? 1) - 1;
+          return recvBase.kind === "tuple" && recvBase.elements[idx] ? unwrapDtype(recvBase.elements[idx]!.dtype) : FLOAT64_DTYPE;
+        }
         case "arr.map": {
           const recvBase = inferNodeBase(node.args[0]!, cols, varTypes);
           const itemBase = recvBase.kind === "array" ? unwrapDtype(recvBase.item) : FLOAT64_DTYPE;
@@ -1731,7 +1764,107 @@ function evalRowExpr(
             }
             return { v: out, base: recv.base };
           }
+          case "arr.exists": {
+            const lam = node.args[1];
+            if (!lam || lam.kind !== "lambda") return unsupported("arr.exists() requires a lambda in toLocal().");
+            const paramName = lam.params[0]!;
+            for (let i = 0; i < arr.length; i++) {
+              const nextEnv = new Map(env);
+              nextEnv.set(paramName, { v: toInternal(arr[i], itemBase), base: itemBase });
+              if (evalRowExpr(lam.body, rowIdx, data, colIndex, nextEnv, winCache).v === true) return { v: true, base: BOOL_DTYPE };
+            }
+            return { v: false, base: BOOL_DTYPE };
+          }
+          case "arr.all": {
+            const lam = node.args[1];
+            if (!lam || lam.kind !== "lambda") return unsupported("arr.all() requires a lambda in toLocal().");
+            const paramName = lam.params[0]!;
+            for (let i = 0; i < arr.length; i++) {
+              const nextEnv = new Map(env);
+              nextEnv.set(paramName, { v: toInternal(arr[i], itemBase), base: itemBase });
+              if (evalRowExpr(lam.body, rowIdx, data, colIndex, nextEnv, winCache).v !== true) return { v: false, base: BOOL_DTYPE };
+            }
+            return { v: true, base: BOOL_DTYPE };
+          }
+          case "arr.distinct": {
+            const seen = new Set<string>();
+            const out: unknown[] = [];
+            for (const el of arr) {
+              if (el === null || el === undefined) continue;
+              const key = groupKeyIdentity(toInternal(el, itemBase), itemBase);
+              if (!seen.has(key)) {
+                seen.add(key);
+                out.push(el);
+              }
+            }
+            return { v: out, base: { kind: "array", item: itemBase } };
+          }
+          case "arr.sort": {
+            const sortSpec: SortKey = { expr: node.args[0]!, dir: "asc", nulls: "last" };
+            const copy = arr.map((el) => ({ raw: el, val: toInternal(el, itemBase) }));
+            copy.sort((a, b) => compareSortKey(a.val, b.val, itemBase, sortSpec));
+            return { v: copy.map((c) => c.raw), base: recv.base };
+          }
+          case "arr.flatten": {
+            const flatBase = itemBase.kind === "array" ? itemBase : recv.base;
+            const out: unknown[] = [];
+            for (const el of arr) {
+              if (Array.isArray(el)) for (const inner of el) out.push(inner);
+              else out.push(el);
+            }
+            return { v: out, base: flatBase };
+          }
         }
+      }
+      if (node.name === "tupleAt") {
+        const idx = (node.options.index ?? 1) - 1;
+        const elBase = recv.base.kind === "tuple" && recv.base.elements[idx] ? unwrapDtype(recv.base.elements[idx]!.dtype) : FLOAT64_DTYPE;
+        if (!Array.isArray(recv.v) || idx < 0 || idx >= recv.v.length) return { v: null, base: elBase };
+        return { v: toInternal(recv.v[idx], elBase), base: elBase };
+      }
+      if (node.name === "jsonPath") {
+        const targetDtype = parseDtype(node.options.type ?? "String");
+        const targetBase = unwrapDtype(targetDtype);
+        let cur: unknown = recv.v;
+        if (typeof cur === "string") {
+          try {
+            cur = JSON.parse(cur);
+          } catch {
+            return { v: isCompositeBase(targetBase) ? defaultValueForDtype(targetBase) : null, base: targetBase };
+          }
+        }
+        for (const seg of (node.options.path ?? "").split(".")) {
+          if (cur === null || cur === undefined || typeof cur !== "object" || Array.isArray(cur)) {
+            cur = undefined;
+            break;
+          }
+          cur = (cur as Record<string, unknown>)[seg];
+        }
+        if (cur === null || cur === undefined) {
+          return { v: isCompositeBase(targetBase) ? defaultValueForDtype(targetBase) : null, base: targetBase };
+        }
+        if (targetBase.kind === "string") return { v: typeof cur === "string" ? cur : JSON.stringify(cur), base: targetBase };
+        if (targetBase.kind === "bool") {
+          if (typeof cur === "boolean") return { v: cur, base: targetBase };
+          if (cur === 1 || cur === "true") return { v: true, base: targetBase };
+          if (cur === 0 || cur === "false") return { v: false, base: targetBase };
+          return { v: null, base: targetBase };
+        }
+        if (targetBase.kind === "int") {
+          if (typeof cur === "number" && Number.isInteger(cur)) return { v: BigInt(cur), base: targetBase };
+          if (typeof cur === "string" && /^-?\d+$/.test(cur.trim())) return { v: BigInt(cur.trim()), base: targetBase };
+          return { v: null, base: targetBase };
+        }
+        if (targetBase.kind === "float") {
+          if (typeof cur === "number") return { v: targetBase.bits === 32 ? Math.fround(cur) : cur, base: targetBase };
+          if (typeof cur === "string" && cur.trim() !== "" && Number.isFinite(Number(cur))) {
+            const n = Number(cur);
+            return { v: targetBase.bits === 32 ? Math.fround(n) : n, base: targetBase };
+          }
+          return { v: null, base: targetBase };
+        }
+        if (targetBase.kind === "array" && Array.isArray(cur)) return { v: cur, base: targetBase };
+        return { v: toInternal(cur, targetBase), base: targetBase };
       }
       const s = String(recv.v);
       switch (node.name) {
@@ -2101,6 +2234,7 @@ type LocalStep =
   | { readonly kind: "select"; readonly names: readonly string[] }
   | { readonly kind: "rename"; readonly mapping: ReadonlyMap<string, string> }
   | { readonly kind: "assign"; readonly entries: readonly (readonly [string, Node, ResultColumn])[] }
+  | { readonly kind: "explode"; readonly col: string; readonly as: string; readonly outer: boolean; readonly outCol: LocalCol }
   | { readonly kind: "distinct" }
   | { readonly kind: "sort"; readonly keys: readonly SortKey[] }
   | { readonly kind: "limit"; readonly count: number; readonly offset: number }
@@ -2307,11 +2441,12 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
 
   switch (step.kind) {
     case "filter": {
+      const caches = step.predicates.map((pred) => evalWindowsForExpr(pred, data, colIndex));
       const kept: number[] = [];
       for (let r = 0; r < data.numRows; r++) {
         let pass = true;
-        for (const pred of step.predicates) {
-          if (evalRowExpr(pred, r, data, colIndex).v !== true) {
+        for (let p = 0; p < step.predicates.length; p++) {
+          if (evalRowExpr(step.predicates[p]!, r, data, colIndex, undefined, caches[p]).v !== true) {
             pass = false;
             break;
           }
@@ -2367,6 +2502,42 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
       }
       return { cols: nextCols, colData: nextData, numRows: data.numRows, order: data.order };
     }
+    case "explode": {
+      const srcIdx = colIndex.get(step.col)!;
+      const replaceIdx = colIndex.get(step.as);
+      const nextCols = [...data.cols];
+      let targetIdx: number;
+      if (replaceIdx !== undefined) {
+        nextCols[replaceIdx] = step.outCol;
+        targetIdx = replaceIdx;
+      } else {
+        targetIdx = nextCols.length;
+        nextCols.push(step.outCol);
+      }
+      const nextData: unknown[][] = nextCols.map(() => []);
+      const elBase = step.outCol.base;
+      const emptyVal = isCompositeBase(elBase) ? defaultValueForDtype(elBase) : null;
+      for (let r = 0; r < data.numRows; r++) {
+        const rawArr = data.colData[srcIdx]![r];
+        const arr = Array.isArray(rawArr) ? rawArr : [];
+        if (arr.length === 0) {
+          if (step.outer) {
+            for (let c = 0; c < data.cols.length; c++) {
+              if (c !== targetIdx) nextData[c]!.push(data.colData[c]![r]!);
+            }
+            nextData[targetIdx]!.push(emptyVal);
+          }
+          continue;
+        }
+        for (let k = 0; k < arr.length; k++) {
+          for (let c = 0; c < data.cols.length; c++) {
+            if (c !== targetIdx) nextData[c]!.push(data.colData[c]![r]!);
+          }
+          nextData[targetIdx]!.push(toInternal(arr[k], elBase));
+        }
+      }
+      return { cols: nextCols, colData: nextData, numRows: nextData[0]?.length ?? 0, order: "arbitrary" };
+    }
     case "distinct": {
       const seen = new Set<string>();
       const kept: number[] = [];
@@ -2381,9 +2552,10 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
       return { cols: data.cols, colData, numRows: kept.length, order: data.order };
     }
     case "sort": {
+      const caches = step.keys.map((k) => evalWindowsForExpr(k.expr, data, colIndex));
       const keyed = new Array<{ readonly row: number; readonly vals: readonly TypedVal[] }>(data.numRows);
       for (let r = 0; r < data.numRows; r++) {
-        keyed[r] = { row: r, vals: step.keys.map((k) => evalRowExpr(k.expr, r, data, colIndex)) };
+        keyed[r] = { row: r, vals: step.keys.map((k, i) => evalRowExpr(k.expr, r, data, colIndex, undefined, caches[i])) };
       }
       keyed.sort((a, b) => {
         for (let i = 0; i < step.keys.length; i++) {
@@ -2663,7 +2835,7 @@ class LocalFrameImpl {
     for (const one of Array.isArray(made) ? made : [made]) {
       const ex = assertRow(resolveDeferred(one, scope), "A predicate");
       const node = closed(ex.node, "A predicate");
-      validateNode(node, false);
+      validateNode(node, false, true);
       if (ex.rt.kind !== "bool" && ex.rt.kind !== "any") {
         fail("E-TYPE", `A predicate is a boolean, not ${ex.rt.text || ex.rt.kind}.`);
       }
@@ -2684,7 +2856,7 @@ class LocalFrameImpl {
           const col = this.#ns[this.#has(name).info.name]!;
           const expr = Array.isArray(value) ? col.isIn(value) : col.eq(resolveDeferred(value, scope));
           const node = closed(expr.node, "A predicate");
-          validateNode(node, false);
+          validateNode(node, false, true);
           nodes.push(node);
         }
       } else {
@@ -2792,6 +2964,40 @@ class LocalFrameImpl {
     ) as unknown as LocalFrame;
   }
 
+  explode(column: unknown, options?: unknown): LocalFrame {
+    if (typeof column !== "string") fail("E-TYPE", `explode() takes a column name, not ${typeof column}.`);
+    const col = this.#has(column);
+    if (col.base.kind !== "array") {
+      fail("E-TYPE", `explode() requires an Array column, not ${col.info.typeText}.`);
+    }
+    let asName = col.info.name;
+    let outer = false;
+    if (options !== undefined) {
+      const opts = given(options, "explode", "as", "outer");
+      if (opts["as"] !== undefined) asName = localColName(opts["as"], "explode");
+      if (opts["outer"] !== undefined) {
+        if (typeof opts["outer"] !== "boolean") fail("E-TYPE", "explode() outer must be a boolean.");
+        outer = opts["outer"];
+      }
+    }
+    const itemDtype = col.base.item;
+    const itemBase = unwrapDtype(itemDtype);
+    const itemText = dtypeToText(itemDtype);
+    const outInfo: ResultColumn = outer && itemDtype.kind !== "nullable" && !isCompositeBase(itemBase)
+      ? makeNullableCol(asName, itemBase, itemText)
+      : Object.freeze({ name: asName, typeText: itemText, dtype: itemDtype });
+    const outCol = toLocalCol(outInfo);
+    const nextCols = [...this.#cols];
+    const replaceIdx = nextCols.findIndex((c) => c.info.name === asName);
+    if (replaceIdx >= 0) nextCols[replaceIdx] = outCol;
+    else nextCols.push(outCol);
+    return new LocalFrameImpl(
+      this.#source,
+      nextCols,
+      [...this.#steps, { kind: "explode", col: col.info.name, as: asName, outer, outCol }],
+    ) as unknown as LocalFrame;
+  }
+
   distinct(): LocalFrame {
     return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "distinct" }]) as unknown as LocalFrame;
   }
@@ -2807,7 +3013,8 @@ class LocalFrameImpl {
           ? this.#ns[this.#has(by).info.name]!.node
           : closed(assertRow(resolveDeferred(by, scope), "A sort key").node, "A sort key"),
       );
-      validateNode(k.expr, false);
+      if (k.collate !== undefined) unsupported(`Sort collation ${JSON.stringify(k.collate)} is not supported in toLocal().`);
+      validateNode(k.expr, false, true);
       return k;
     });
     if (parsed.length === 0) return this as unknown as LocalFrame;
@@ -3162,6 +3369,7 @@ class LocalFrameImpl {
         case "select": return `select(${s.names.length <= 3 ? s.names.join(", ") : `${s.names.length} cols`})`;
         case "rename": return `rename(${s.mapping.size})`;
         case "assign": return `assign(${s.entries.length <= 3 ? s.entries.map(([n]) => n).join(", ") : `${s.entries.length} cols`})`;
+        case "explode": return `explode(${s.col}${s.as !== s.col ? ` as ${s.as}` : ""}${s.outer ? ", outer" : ""})`;
         case "distinct": return "distinct";
         case "sort": return "sortBy";
         case "limit": return `limit(${s.count}${s.offset ? `, offset: ${s.offset}` : ""})`;
@@ -3206,6 +3414,7 @@ function sealLocalPrototypes(): void {
   strict(LocalFrameImpl.prototype, {
     rename: 1,
     assign: 1,
+    explode: "2 as outer",
     distinct: 0,
     limit: "2 offset",
     head: 1,

@@ -27,6 +27,7 @@ import type { CatalogSnapshot } from "../spec/contracts.ts";
 import { ChdfError, nearest } from "./errors.ts";
 import { BUILTINS } from "./expr.ts";
 import { REDUCTIONS, parseFormula, type Formula } from "./formula.ts";
+import "./guide-packs.ts";
 import { lookupDoc, type FunctionDoc } from "./guide.ts";
 
 export interface ChdfPluginConfig {

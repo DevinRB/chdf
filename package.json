@@ -7,7 +7,9 @@
   "type": "module",
   "sideEffects": [
     "./dist/arrow.js",
-    "./src/arrow.ts"
+    "./src/arrow.ts",
+    "./dist/guide/packs.js",
+    "./src/guide-packs.ts"
   ],
   "files": [
     "dist",
@@ -63,6 +65,10 @@
     "./guide": {
       "types": "./dist/guide.d.ts",
       "import": "./dist/guide.js"
+    },
+    "./guide/packs": {
+      "types": "./dist/guide/packs.d.ts",
+      "import": "./dist/guide/packs.js"
     },
     "./packs/qf": {
       "types": "./dist/packs/qf.d.ts",

@@ -388,5 +388,51 @@ test("§5.4, L11, L15 [fixture]: canonical source round-trips lit(null, type), p
   assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, trades).agg(x: aggFn.topK(symbol, params: [qty]))", safeAllow)), "E-IR");
 });
 
+test("§5.1, §5.2, §5.4, S19, L8, L15 [fixture]: canonical source round-trips Wave C3 array builtins, explode(), jsonPath(), tupleAt(), windowed filter/sortBy, and collate (decision 0139)", () => {
+  const { desc, rowNumber } = core;
+  const tbl = tableRef("market", "c3_src", {
+    sym: t.String,
+    px: t.Decimal(18, 4),
+    tags: t.Array(t.String),
+    nested: t.Array(t.Array(t.Int32)),
+    payload: t.JSON,
+    pair: t.Tuple(t.String, t.Nullable(t.Int64)),
+  });
+
+  const q = tbl
+    .assign((r) => ({
+      hasUrgent: r.tags.arr.exists((s) => s.eq("urgent")),
+      allNonEmpty: r.tags.arr.all((s) => s.str.len().gt(0)),
+      uniqTags: r.tags.arr.distinct(),
+      sortedTags: r.tags.arr.sort(),
+      flat: r.nested.arr.flatten(),
+      age: r.payload.jsonPath("user.age", t.Int64),
+      first: r.pair.tupleAt(1),
+      second: r.pair.tupleAt(2),
+    }))
+    .explode("uniqTags", { as: "tag", outer: true })
+    .filter((r) => rowNumber({ orderBy: [desc("px"), { by: "sym", collate: "en" }] }).over({ by: r.sym }).le(2))
+    .sortBy({ by: "sym", dir: "asc", nulls: "last", collate: "en" });
+
+  const src = toSource(q.toIR());
+  assert.ok(src.includes("arr.exists"), src);
+  assert.ok(src.includes("arr.all"), src);
+  assert.ok(src.includes("arr.distinct"), src);
+  assert.ok(src.includes("arr.sort"), src);
+  assert.ok(src.includes("arr.flatten"), src);
+  assert.ok(src.includes("jsonPath"), src);
+  assert.ok(src.includes("tupleAt"), src);
+  assert.ok(src.includes(".explode(uniqTags, as: 'tag', outer: true)"), src);
+  assert.ok(src.includes(".collate('en')"), src);
+  assert.ok(grammarReads(src), `spec/source.ebnf rejected:\n${src}`);
+  assert.equal(roundTrip(q.toIR(), SAFE), undefined);
+  assert.equal(toSource(parseSource(src, SAFE)), src);
+
+  // Reject hostile collation and hostile jsonPath in safe mode
+  assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, c3_src).sortBy(sym.asc().collate('en; DROP TABLE x'))", SAFE)), "E-IR");
+  assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, c3_src).select(x: payload.jsonPath(path: 'a.1bad', type: 'Int64'))", SAFE)), "E-IR");
+  assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, c3_src).select(x: pair.tupleAt(index: 0))", SAFE)), "E-IR");
+});
+
 
 

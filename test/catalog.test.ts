@@ -651,8 +651,8 @@ test("SQL payloads in snapshot strings only appear quoted, as bound parameters, 
 
 test("unmodeled server types become opaque columns that can be selected and type-checked safely", () => {
   for (const text of NO_TYPE) {
-    // Both explicit opaque dtypes and unmodeled tuple dtypes degrade to opaque columns keeping typeText.
-    for (const dtype of [{ kind: "opaque", text }, { kind: "tuple", elements: [{ dtype: { kind: "string" } }] }] as const) {
+    // Explicit opaque dtypes and Tuple dtypes containing an opaque inner element degrade to opaque columns keeping typeText.
+    for (const dtype of [{ kind: "opaque", text }, { kind: "tuple", elements: [{ dtype: { kind: "opaque", text } }] }] as const) {
       const base = table("shop", "odd", [["n", "UInt8"]]);
       const frame = load(snapshotOf([{ ...base, columns: [...base.columns, { name: "x", position: 2, typeText: text, dtype, keys: KEYS, domain: {} }] }])).db["shop"]!["odd"]!;
       assert.deepEqual(frame.cols[1]!.rt, { kind: "opaque", nullable: false, text });
@@ -668,7 +668,7 @@ test("unmodeled server types become opaque columns that can be selected and type
   const inside = table("shop", "odd", [["n", "UInt8"]]);
   const half = load(snapshotOf([{ ...inside, columns: [{ ...inside.columns[0]!, typeText: "Array(String)", dtype: { kind: "array", item: { kind: "opaque", text: "UInt8" } } }] }])).db["shop"]!["odd"]!;
   assert.deepEqual(half.cols[0]!.rt, { kind: "opaque", nullable: false, text: "Array(String)" });
-  // A valid grammar type like JSON still accepts a parameter typed as JSON.
+  // A valid grammar type like Variant(String, UInt8) still accepts a parameter typed as Variant(String, UInt8), and modeled JSON accepts JSON.
   const json = load(snapshotOf([table("shop", "docs", [["doc", "JSON"]])])).db["shop"]!["docs"]!;
   assert.match(json.filter(json.c["doc"]!.eq(param("p"))).sql().sql, /\{p:JSON\}/);
 });
@@ -681,23 +681,27 @@ test("dtypeOf parses supported server type strings round-trip and marks all othe
     ["Decimal(18, 4)", t.Decimal(18, 4)], ["FixedString(3)", t.FixedString(3)], ["DateTime", t.DateTime()], ["DateTime('UTC')", t.DateTime("UTC")], ["DateTime64(3)", t.DateTime64(3)], ["DateTime64(9, 'Europe/Paris')", t.DateTime64(9, "Europe/Paris")],
     ["Enum8('a' = 1, 'b' = 2)", t.Enum("a", "b")], ["Nullable(UInt32)", t.Nullable(t.UInt32)], ["LowCardinality(String)", t.LowCardinality(t.String)], ["LowCardinality(Nullable(String))", t.LowCardinality(t.Nullable(t.String))],
     ["Array(Nullable(Int64))", t.Array(t.Nullable(t.Int64))], ["Map(String, Array(UInt8))", t.Map(t.String, t.Array(t.UInt8))], ["Array(Enum8('it\\'s' = 1))", t.Array(t.Enum("it's"))],
+    ["Tuple(UInt8, Array(String))", t.Tuple(t.UInt8, t.Array(t.String))],
   ] as never;
   for (const [text, spec] of modelled) {
     const dtype = dtypeOf(text);
     assert.notEqual(dtype.kind, "opaque", text);
     assert.deepEqual(specOf(dtype), spec, text);
   }
+  // JSON stays opaque in snapshot ChDtype (no ChDtype kind change) while specOf() maps it to t.JSON (decision 0139).
+  assert.deepEqual(dtypeOf("JSON"), { kind: "opaque", text: "JSON" });
+  assert.deepEqual(specOf(dtypeOf("JSON")), t.JSON);
   // Unmodeled types and non-canonical spellings are returned as opaque.
-  for (const text of ["JSON", "Variant(String, UInt8)", "Time", "Nothing", "AggregateFunction(sum, UInt8)", "Decimal(18,4)", "decimal(18, 4)", "DateTime64(12)", "Enum8('a' = 1, 'a' = 2)", "Enum8('a')", "UInt8 ", "Nullable(Nullable(String))", "FixedString(0)", "Array(String", "String) --", "", "DateTime( 'UTC')", "Enum8('a' = 1 )", "`String`"]) {
+  for (const text of ["Variant(String, UInt8)", "Time", "Nothing", "AggregateFunction(sum, UInt8)", "Decimal(18,4)", "decimal(18, 4)", "DateTime64(12)", "Enum8('a' = 1, 'a' = 2)", "Enum8('a')", "UInt8 ", "Nullable(Nullable(String))", "FixedString(0)", "Array(String", "String) --", "", "DateTime( 'UTC')", "Enum8('a' = 1 )", "`String`"]) {
     assert.deepEqual(dtypeOf(text), { kind: "opaque", text }, text);
   }
-  // Tuples are parsed structurally in metadata but exposed as opaque columns on frames.
+  // Named tuples are parsed structurally and exposed as modeled tuple columns on frames while preserving original typeText (decision 0139).
   const tuple = dtypeOf("Tuple(a UInt8, `b c` Array(String))");
   assert.deepEqual(tuple, { kind: "tuple", elements: [{ name: "a", dtype: { kind: "int", bits: 8, signed: false } }, { name: "b c", dtype: { kind: "array", item: { kind: "string" } } }] });
   assert.equal(specOf(tuple), undefined);
   assert.equal(specOf({ kind: "array", item: tuple }), undefined);
   const frame = load(snapshotOf([table("shop", "pairs", [["pair", "Tuple(a UInt8, `b c` Array(String))"], ["n", "UInt8"]])])).db["shop"]!["pairs"]!;
-  assert.deepEqual(frame.cols.map((col) => [col.rt["kind"], col.rt["text"]]), [["opaque", "Tuple(a UInt8, `b c` Array(String))"], ["int", "UInt8"]]);
+  assert.deepEqual(frame.cols.map((col) => [col.rt["kind"], col.rt["text"]]), [["tuple", "Tuple(a UInt8, `b c` Array(String))"], ["int", "UInt8"]]);
 });
 
 test("typesOf generates closed unions for Enums, suggestion unions for declared lists, and base types otherwise", () => {

@@ -84,6 +84,11 @@ export function stepOrigins(
       if (next.validate) merged.set(next.validate.statusAs, undefined);
       return merged;
     }
+    case "explode": {
+      const nextMap = new Map(was);
+      nextMap.set(next.as, undefined);
+      return nextMap;
+    }
     case "filter": case "sort": case "limit": case "limitBy": case "distinct": case "latestBy": case "annotate": case "expect":
       return new Map(was);
     default:

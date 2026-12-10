@@ -26,7 +26,7 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
   assert.equal(built.sealedCompilerFree, true, "dist/sealed.js must carry zero compiler modules");
   assert.equal(built.sealedArrowFree, true, "dist/sealed.js must carry zero Arrow/Flechette modules");
   const verified = await verifyDist();
-  assert.equal(verified.subpathsChecked, 14, "verifyDist() must verify all 14 package.json subpath exports");
+  assert.equal(verified.subpathsChecked, 15, "verifyDist() must verify all 15 package.json subpath exports");
 
   const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-pack-smoke-"));
   try {
@@ -81,8 +81,8 @@ test("§3.2 packaging: npm pack tarball installs cleanly and works in Node 22 ES
     assert.equal(pkgJson.name, "@chdf/chdf");
     assert.equal(pkgJson.version, PKG_VERSION);
     assert.equal(Object.keys(pkgJson.dependencies ?? {}).length, 0, "zero runtime dependencies");
-    assert.deepEqual(pkgJson.sideEffects, ["./dist/arrow.js", "./src/arrow.ts"]);
-    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./chdb", "./guide", "./io", "./packs/analytics", "./packs/futures", "./packs/macro", "./packs/otel", "./packs/qf", "./seal", "./sealed", "./sources", "./ts-plugin"]);
+    assert.deepEqual(pkgJson.sideEffects, ["./dist/arrow.js", "./src/arrow.ts", "./dist/guide/packs.js", "./src/guide-packs.ts"]);
+    assert.deepEqual(Object.keys(pkgJson.exports ?? {}).sort(), [".", "./arrow", "./chdb", "./guide", "./guide/packs", "./io", "./packs/analytics", "./packs/futures", "./packs/macro", "./packs/otel", "./packs/qf", "./seal", "./sealed", "./sources", "./ts-plugin"]);
 
     // Verify auto-generated pack declarations preserve JSDoc, emit zero stray internal .d.ts files, and only import from ../contracts.js.
     for (const helper of ["_types.d.ts", "_cols.d.ts"]) {

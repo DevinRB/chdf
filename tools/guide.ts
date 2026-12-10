@@ -57,6 +57,7 @@ if (import.meta.main) {
     console.log(`chdf core:  ${size.core} B gzip (bundles: ${size.coreData.join(", ")}; 0 B guide overhead)`);
     console.log(`combined:   ${size.both} B gzip (+${size.both - size.core} B when importing chdf/guide alongside chdf)`);
   } else {
+    await import("../src/guide-packs.ts");
     const searchIdx = args.indexOf("--search");
     if (searchIdx >= 0) {
       const q = args[searchIdx + 1] ?? "";

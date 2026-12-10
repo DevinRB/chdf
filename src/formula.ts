@@ -355,7 +355,7 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
           return target.fillNull(fb instanceof Ex ? fb : valueOf(fb, target));
         }
         const name = node.name as keyof typeof BUILTINS;
-        if (name === "arr.map" || name === "arr.filter") return fail("E-TYPE", `${name} requires a callback function, which cannot be written inside a formula (spec §5.4).`, { suggestion: `Call it on the expression instead: expr\`xs\`.${name}((x) => ...).` });
+        if (name === "arr.map" || name === "arr.filter" || name === "arr.exists" || name === "arr.all") return fail("E-TYPE", `${name} requires a callback function, which cannot be written inside a formula (spec §5.4).`, { suggestion: `Call it on the expression instead: expr\`xs\`.${name}((x) => ...).` });
         const [receiver, ...rest] = args;
         if (receiver === undefined) return fail("E-TYPE", `${name} requires its receiver as the first argument in a formula: ${name}(x${BUILTINS[name].args.length ? ", ..." : ""}).`);
         const on = (
