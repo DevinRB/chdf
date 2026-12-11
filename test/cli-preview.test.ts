@@ -385,3 +385,141 @@ test("decision 0140 (#424) [fixture]: chdf top and chdf audit support --help, st
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("H3 P1 [fixture]: CLI coerces --bool=true/false, rejects missing flag values, supports export default frame in check/seal, honors --now on pre-attached frames, and resolves unqualified chdf top --table in default db", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "chdf-cli-h3-"));
+  try {
+    const csvPath = join(dir, "ticks.csv");
+    writeFileSync(csvPath, "sym,px\nAAPL,100\nMSFT,200\n", "utf8");
+    const indexPath = resolve(ROOT, "src/index.ts").replace(/\\/g, "/");
+    const chdbPath = resolve(ROOT, "src/chdb.ts").replace(/\\/g, "/");
+
+    // 1. Boolean flag coercion (--json=true, --json=false, --json=invalid)
+    const boolTrue = captureIo();
+    assert.equal(await runCli(["head", "--file", csvPath, "--json=true"], boolTrue.io), 0, boolTrue.err.join("\n"));
+    assert.equal((JSON.parse(boolTrue.out.join("\n")) as unknown[]).length, 2);
+
+    const boolFalse = captureIo();
+    assert.equal(await runCli(["head", "--file", csvPath, "--json=false"], boolFalse.io), 0, boolFalse.err.join("\n"));
+    assert.ok(boolFalse.out.join("\n").includes("─┼─"), "--json=false must emit pretty table, not JSON");
+
+    const boolInvalid = captureIo();
+    assert.equal(await runCli(["head", "--file", csvPath, "--json=invalid"], boolInvalid.io), 1);
+    assert.match(boolInvalid.err.join("\n"), /E-TYPE.*--json/);
+
+    // 2. Missing value on non-boolean value flags and --param (at end or followed by another --flag)
+    for (const [argv, flag] of [
+      [["head", "--file", csvPath, "--limit"], "--limit"],
+      [["head", "--file", "--json"], "--file"],
+      [["run", "q.ts", "--param"], "--param"],
+      [["run", "q.ts", "--param", "--json"], "--param"],
+    ] as const) {
+      const io = captureIo();
+      assert.equal(await runCli(argv, io.io), 1, `expected failure for ${argv.join(" ")}`);
+      assert.match(io.err.join("\n"), new RegExp(`E-TYPE.*${flag} requires a value`));
+    }
+
+    // 3. Single `export default frame` in `chdf check` and `chdf seal`
+    const defMod = join(dir, "default-frame.ts");
+    writeFileSync(
+      defMod,
+      [
+        `import { t, tableRef } from ${JSON.stringify(indexPath)};`,
+        `export default tableRef("market", "ticks", { sym: t.String, px: t.Float64 }).filter((r) => r.px.gt(0));`,
+      ].join("\n"),
+      "utf8",
+    );
+    const chk = captureIo();
+    assert.equal(await runCli(["check", defMod, "--json"], chk.io), 0, chk.err.join("\n"));
+    const chkJson = JSON.parse(chk.out.join("\n")) as { ok: number; failed: number; queries: { alias: string; ok: boolean }[] };
+    assert.equal(chkJson.ok, 1);
+    assert.equal(chkJson.failed, 0);
+    assert.equal(chkJson.queries[0]!.alias, "default");
+
+    const sealOut = join(dir, "sealed");
+    const sl = captureIo();
+    assert.equal(await runCli(["seal", defMod, "--target", "direct", "--out", sealOut], sl.io), 0, sl.err.join("\n"));
+    assert.match(sl.out.join("\n"), /Sealed 1 query\(ies\) \[direct\]/);
+
+    // 4. Honor --now <iso> on a pre-attached Frame in `chdf run` (live embedded chdb!)
+    const sourcesPath = resolve(ROOT, "src/sources.ts").replace(/\\/g, "/");
+    const tsCsv = join(dir, "events_h3.csv");
+    writeFileSync(tsCsv, "id,ts\nearly,2026-10-05 11:30:00\nlate,2026-10-05 14:00:00\n", "utf8");
+    const preAttachedMod = join(dir, "pre-attached.ts");
+    writeFileSync(
+      preAttachedMod,
+      [
+        `import { ago, asc, now, t } from ${JSON.stringify(indexPath)};`,
+        `import { connectLocal } from ${JSON.stringify(chdbPath)};`,
+        `import { fileExpr, openSource } from ${JSON.stringify(sourcesPath)};`,
+        `const conn = await connectLocal();`,
+        `const src = await openSource(conn, fileExpr(${JSON.stringify(tsCsv)}));`,
+        `export default src.assign((r) => ({ tsUtc: r.ts.cast(t.DateTime("UTC")) })).filter((r) => [r.tsUtc.ge(ago("1h")), r.tsUtc.le(now())]).sortBy(asc("id"));`,
+      ].join("\n"),
+      "utf8",
+    );
+    // Run in subprocess so chdb session is clean and isolated
+    const { spawnSync } = await import("node:child_process");
+    const cliEntry = resolve(ROOT, "src/cli.ts");
+    const runSub = (args: readonly string[]) =>
+      spawnSync(process.execPath, [cliEntry, ...args], { cwd: ROOT, encoding: "utf8" });
+
+    const rLate = runSub(["run", preAttachedMod, "--now", "2026-10-05T14:30:00Z", "--json"]);
+    assert.equal(rLate.status, 0, rLate.stderr);
+    const lateRows = JSON.parse(rLate.stdout) as { id: string }[];
+    assert.deepEqual(
+      lateRows.map((r) => r.id),
+      ["late"],
+      "pre-attached frame must honor --now 14:30Z",
+    );
+
+    const rEarly = runSub(["run", preAttachedMod, "--now", "2026-10-05T12:00:00Z", "--json"]);
+    assert.equal(rEarly.status, 0, rEarly.stderr);
+    const earlyRows = JSON.parse(rEarly.stdout) as { id: string }[];
+    assert.deepEqual(
+      earlyRows.map((r) => r.id),
+      ["early"],
+      "pre-attached frame must honor --now 12:00Z",
+    );
+
+    // 5. `chdf top --table <unqualified>` resolves table in currentDatabase() (`default`), not hardcoded `system`
+    const dbPath = join(dir, "chdb_top_default");
+    const chdbModUrl = new URL("../src/chdb.ts", import.meta.url).href;
+    const seedDefault = `
+      const { createChdbTransport } = await import(${JSON.stringify(chdbModUrl)});
+      const tr = createChdbTransport({ path: ${JSON.stringify(dbPath)} });
+      try {
+        await tr.exec(\`CREATE TABLE default.my_qlog (
+          type String,
+          event_time DateTime('UTC'),
+          query_id String,
+          normalized_query_hash UInt64,
+          query_duration_ms UInt64,
+          read_rows UInt64,
+          read_bytes UInt64,
+          result_rows UInt64,
+          memory_usage UInt64,
+          user String,
+          log_comment String,
+          exception_code Int32,
+          query String
+        ) ENGINE = MergeTree ORDER BY event_time\`);
+        await tr.exec(\`INSERT INTO default.my_qlog VALUES
+          ('QueryFinish', now() - INTERVAL 2 MINUTE, 'q1', 777, 1234, 5000, 40000, 10, 1000000, 'alice', 'chdf:cli req=9', 0, 'SELECT 1')\`);
+      } finally {
+        await tr.close();
+      }
+    `;
+    const seeded = spawnSync(process.execPath, ["--input-type=module", "-e", seedDefault], { encoding: "utf8" });
+    assert.equal(seeded.status, 0, seeded.stderr);
+
+    const topUnqual = runSub(["top", "--local", "--path", dbPath, "--table", "my_qlog", "--window", "1h", "--by", "chdf", "--json"]);
+    assert.equal(topUnqual.status, 0, topUnqual.stderr);
+    const topRows = JSON.parse(topUnqual.stdout) as { chdf_plan_hash: string; executions: number }[];
+    assert.equal(topRows.length, 1);
+    assert.equal(topRows[0]!.chdf_plan_hash, "cli");
+    assert.equal(topRows[0]!.executions, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

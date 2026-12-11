@@ -649,12 +649,16 @@ test("§5.6, L9, L11, L12 [fixture]: analytics.abTest verifies exact proportion 
   assert.ok(qProp.sql().sql.includes("erfc(") && qProp.sql().sql.includes("sqrt("), "uses core sqrt() and erfc()");
 
   const seWinner = Math.sqrt((0.4 * 0.6) / 100 + (0.2 * 0.8) / 100);
-  const zWinner = 0.2 / seWinner;
+  const pPoolWinner = (40 + 20) / (100 + 100);
+  const sePoolWinner = Math.sqrt(pPoolWinner * (1 - pPoolWinner) * (1 / 100 + 1 / 100));
+  const zWinner = 0.2 / sePoolWinner;
   const pWinner = refErfc(Math.abs(zWinner) / Math.SQRT2);
   const zCrit95 = 1.959963984540054;
 
   const seFlat = Math.sqrt((0.22 * 0.78) / 100 + (0.2 * 0.8) / 100);
-  const zFlat = 0.02 / seFlat;
+  const pPoolFlat = (22 + 20) / (100 + 100);
+  const sePoolFlat = Math.sqrt(pPoolFlat * (1 - pPoolFlat) * (1 / 100 + 1 / 100));
+  const zFlat = 0.02 / sePoolFlat;
   const pFlat = refErfc(Math.abs(zFlat) / Math.SQRT2);
 
   for (const session of RUN_SESSIONS) {
@@ -836,4 +840,305 @@ test("§5.6, L1 [fixture]: packs/analytics enforces strict takes() allowlists, f
       }
     }
   }
+});
+
+test("§5.6, L9, L11 [fixture]: H3 P0-10 analytics.{retention, dauMau, attribution} preserve NULL rows in nullable by grouping columns under join_use_nulls=0 and 1", () => {
+  db.exec(`CREATE TABLE ${DB}.null_by_events (
+    user_id String,
+    timestamp DateTime('UTC'),
+    event String,
+    grp Nullable(String)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.null_by_events VALUES
+    ('u1', '2026-01-01 09:00:00', 'signup', NULL),
+    ('u1', '2026-01-01 10:00:00', 'active', NULL),
+    ('u1', '2026-01-02 10:00:00', 'active', NULL),
+    ('u2', '2026-01-01 09:00:00', 'signup', 'pro'),
+    ('u2', '2026-01-01 10:00:00', 'active', 'pro')`);
+
+  const nullByTbl = tableRef(DB, "null_by_events", {
+    user_id: t.String,
+    timestamp: t.DateTime("UTC"),
+    event: t.String,
+    grp: t.Nullable(t.String),
+  });
+
+  db.exec(`CREATE TABLE ${DB}.null_by_touches (
+    user_id String,
+    timestamp DateTime('UTC'),
+    channel String
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.null_by_touches VALUES
+    ('u1', '2026-01-01 00:00:00', 'search'),
+    ('u2', '2026-01-01 00:00:00', 'direct')`);
+
+  db.exec(`CREATE TABLE ${DB}.null_by_convs (
+    user_id String,
+    timestamp DateTime('UTC'),
+    revenue Float64,
+    region Nullable(String)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.null_by_convs VALUES
+    ('u1', '2026-01-02 00:00:00', 100.0, NULL),
+    ('u2', '2026-01-02 00:00:00',  50.0, NULL)`);
+
+  const nbT = tableRef(DB, "null_by_touches", { user_id: t.String, timestamp: t.DateTime("UTC"), channel: t.String });
+  const nbC = tableRef(DB, "null_by_convs", {
+    user_id: t.String,
+    timestamp: t.DateTime("UTC"),
+    revenue: t.Float64,
+    region: t.Nullable(t.String),
+  });
+
+  const sessions: readonly Record<string, string | number>[] = [
+    { join_use_nulls: 0 },
+    { join_use_nulls: 1 },
+    { min_count_to_compile_expression: 0 },
+  ];
+
+  // 1. retention with nullable by
+  const qRet = nullByTbl.pipe(retention({ periods: 1, by: "grp", startEvent: "signup", returnEvent: "active" }));
+  for (const session of sessions) {
+    const rows = db.run(qRet, session);
+    const nullRow = rows.find((r) => r.grp === null);
+    assert.ok(nullRow, `retention must preserve grp=NULL cohort under ${JSON.stringify(session)}`);
+    assert.equal(num(nullRow.cohort_size), 1);
+    assert.equal(num(nullRow.p0), 1);
+    assert.equal(num(nullRow.p1), 1);
+    closeTo(nullRow.r0, 1.0);
+    closeTo(nullRow.r1, 1.0);
+  }
+
+  // 2. dauMau with nullable by
+  const qDau = nullByTbl.pipe(dauMau({ by: "grp" }));
+  for (const session of sessions) {
+    const rows = db.run(qDau, session);
+    const nullRows = rows.filter((r) => r.grp === null);
+    assert.equal(nullRows.length, 2, `dauMau must preserve grp=NULL rows under ${JSON.stringify(session)}`);
+    assert.equal(num(nullRows[0]!.dau), 1);
+    assert.equal(num(nullRows[1]!.wau), 1);
+    assert.equal(num(nullRows[1]!.mau), 1);
+  }
+
+  // 3. attribution (last_touch, first_touch, time_decay) with nullable by
+  for (const model of ["last_touch", "first_touch", "time_decay"] as const) {
+    const qAttr = attribution(nbT, nbC, { model, value: "revenue", by: "region" });
+    if (model === "last_touch") assert.equal(qAttr.checkCausal().ok, true);
+    for (const session of sessions) {
+      const rows = db.run(qAttr, session);
+      assert.equal(rows.length, 2, `attribution(${model}) must preserve region=NULL rows under ${JSON.stringify(session)}`);
+      for (const r of rows) {
+        assert.equal(r.region, null);
+        closeTo(r.conversion_share, 0.5, 1e-9, `attribution(${model}) region=NULL conversion_share`);
+      }
+    }
+  }
+});
+
+test("§5.6, L9, L11 [fixture]: H3 P1 analytics.dauMau rounds day diffs across DST spring-forward (America/New_York 2026-03-08)", () => {
+  db.exec(`CREATE TABLE ${DB}.dst_events (
+    user_id String,
+    timestamp DateTime('America/New_York')
+  ) ENGINE = Memory`);
+  // 2026-03-08 is America/New_York spring-forward (23-hour day).
+  // 2026-03-02 -> 2026-03-09 is 7 calendar days (6.95833 elapsed days) -> u1 MUST NOT be in 2026-03-09 WAU!
+  db.exec(`INSERT INTO ${DB}.dst_events VALUES
+    ('u1', '2026-03-02 10:00:00'),
+    ('u2', '2026-03-09 10:00:00')`);
+
+  const dstTbl = tableRef(DB, "dst_events", {
+    user_id: t.String,
+    timestamp: t.DateTime("America/New_York"),
+  });
+
+  const q = dstTbl.pipe(dauMau({ tz: "America/New_York" }));
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(q, session);
+    assert.equal(rows.length, 2);
+    // 2026-03-09: DAU=1 (u2), WAU=1 (u1 is 7 calendar days prior -> OUT!), MAU=2 (u1, u2)
+    assert.equal(num(rows[1]!.dau), 1);
+    assert.equal(num(rows[1]!.wau), 1, "23-hour DST spring-forward day must not stretch WAU to 8 calendar days");
+    assert.equal(num(rows[1]!.mau), 2);
+  }
+});
+
+test("§5.6, L9, L11 [fixture]: H3 P1 analytics.sessionize isolates NULL timestamps, handles duplicate timestamps deterministically, and never fabricates uniqueOrder: true", () => {
+  db.exec(`CREATE TABLE ${DB}.sess_edge (
+    user_id String,
+    timestamp Nullable(DateTime('UTC')),
+    seq Int64,
+    event String
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.sess_edge VALUES
+    ('u1', '2026-01-01 10:00:00', 1, 'a'),
+    ('u1', '2026-01-01 10:00:00', 2, 'b'),
+    ('u1', '2026-01-01 11:00:00', 3, 'c'),
+    ('u1', NULL,                  4, 'null_ts'),
+    ('u2', NULL,                  5, 'only_null')`);
+
+  const edgeTbl = tableRef(DB, "sess_edge", {
+    user_id: t.String,
+    timestamp: t.Nullable(t.DateTime("UTC")),
+    seq: t.Int64,
+    event: t.String,
+  });
+
+  const qTagged = edgeTbl.pipe(sessionize({ gap: "30m", tieBreak: "seq" }));
+  assert.equal(qTagged.checkCausal().ok, true);
+  assert.equal(qTagged.roles().roles.uniqueOrder, undefined, "sessionize must NEVER fabricate uniqueOrder: true");
+  assert.equal(qTagged.ledger().entries.length, 0, "sessionize without declared uniqueOrder must add zero assumed ledger entries");
+  assert.throws(
+    () => qTagged.assign((r) => ({ prev_ev: r.event.shift(1, { by: "user_id", orderBy: "timestamp" }) })).sql(),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-ORDER",
+    "downstream shift() must still require total order instead of trusting fabricated uniqueOrder: true",
+  );
+
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qTagged.sortBy("user_id", "timestamp", "seq"), session);
+    assert.equal(rows.length, 3, "NULL timestamp rows must be excluded");
+    assert.deepEqual(
+      rows.map((r) => ({ ev: r.event, num: num(r.session_num), id: r.session_id })),
+      [
+        { ev: "a", num: 1, id: "u1:1" },
+        { ev: "b", num: 1, id: "u1:1" },
+        { ev: "c", num: 2, id: "u1:2" },
+      ],
+    );
+  }
+
+  const qSum = edgeTbl.pipe(sessionize({ gap: "30m", summarize: true }));
+  assert.equal(qSum.checkCausal().ok, true);
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qSum, session);
+    assert.equal(rows.length, 2, "NULL timestamp user u2 must not spawn bogus session_start: null");
+    assert.equal(rows[0]!.session_id, "u1:1");
+    assert.equal(num(rows[0]!.event_count), 2);
+    assert.equal(rows[1]!.session_id, "u1:2");
+    assert.equal(num(rows[1]!.event_count), 1);
+  }
+
+  // tieBreak column validated via requireCol
+  assert.throws(
+    () => edgeTbl.pipe(sessionize({ tieBreak: "missing_seq" })),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-NAME",
+  );
+});
+
+test("§5.6, L9, L11 [fixture]: H3 P1 analytics.abTest uses pooled SE for 0% vs 100% proportion z-test and guards NULL variant significant", () => {
+  db.exec(`CREATE TABLE ${DB}.ab_edge (
+    variant Nullable(String),
+    converted UInt8,
+    spend Float64
+  ) ENGINE = Memory`);
+  const vals: string[] = [];
+  for (let i = 0; i < 100; i++) vals.push(`('control', 0, ${10 + (i % 2)})`);
+  for (let i = 0; i < 100; i++) vals.push(`('perfect', 1, ${20 + (i % 2)})`);
+  for (let i = 0; i < 100; i++) vals.push(`('zero',    0, ${10 + (i % 2)})`);
+  for (let i = 0; i < 100; i++) vals.push(`(NULL,      ${i < 50 ? 1 : 0}, ${25 + (i % 2)})`);
+  db.exec(`INSERT INTO ${DB}.ab_edge VALUES ${vals.join(",")}`);
+
+  const edgeAb = tableRef(DB, "ab_edge", {
+    variant: t.Nullable(t.String),
+    converted: t.UInt8,
+    spend: t.Float64,
+  });
+
+  // 1. Proportion mode
+  const qProp = edgeAb.pipe(abTest({ converted: "converted" }));
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qProp, session);
+    const byV = new Map(rows.map((r) => [r.variant, r]));
+
+    // 100/100 vs 0/100: p_pool = 0.5, se_pool = sqrt(0.5*0.5*(0.02)) = sqrt(0.005), z = 1 / sqrt(0.005) = 14.14213562...
+    const perf = byV.get("perfect")!;
+    closeTo(perf.se, 0.0, 1e-9, "unpooled Wald se is 0 for 0% vs 100%");
+    closeTo(perf.z_score, 1.0 / Math.sqrt(0.005), 1e-9, "pooled z_score is finite and huge for 0% vs 100%");
+    assert.ok(num(perf.p_value) < 1e-40, `expected tiny p_value, got ${perf.p_value}`);
+    assert.equal(boolVal(perf.significant), true);
+
+    // 0/100 vs 0/100: se = 0, z_score = 0, p_value = 1, significant = false
+    const zero = byV.get("zero")!;
+    closeTo(zero.se, 0.0);
+    closeTo(zero.z_score, 0.0);
+    closeTo(zero.p_value, 1.0);
+    assert.equal(boolVal(zero.significant), false);
+
+    // NULL variant (50/100 vs 0/100): significant must be non-null true (NEVER null!)
+    const nullArm = byV.get(null)!;
+    assert.notEqual(nullArm.significant, null);
+    assert.equal(boolVal(nullArm.significant), true);
+  }
+
+  // 2. Continuous mode NULL variant guard
+  const qCont = edgeAb.pipe(abTest({ metric: "spend" }));
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qCont, session);
+    const nullArm = rows.find((r) => r.variant === null)!;
+    assert.notEqual(nullArm.significant, null);
+    assert.equal(boolVal(nullArm.significant), true);
+  }
+});
+
+test("§5.6, L9, L11 [fixture]: H3 P2 retention filters NULL timestamps, attribution time_decay avoids Float64 underflow, and funnel validates temporal time dtype", () => {
+  // 1. retention filters NULL timestamps (no bogus cohort: null row)
+  db.exec(`CREATE TABLE ${DB}.ret_null_ts (
+    user_id String,
+    timestamp Nullable(DateTime('UTC')),
+    event String
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.ret_null_ts VALUES
+    ('u1', '2026-01-01 10:00:00', 'signup'),
+    ('u2', NULL,                  'signup')`);
+  const retNull = tableRef(DB, "ret_null_ts", {
+    user_id: t.String,
+    timestamp: t.Nullable(t.DateTime("UTC")),
+    event: t.String,
+  }).pipe(retention({ periods: 1 }));
+  const retRows = db.run(retNull);
+  assert.equal(retRows.length, 1);
+  assert.notEqual(retRows[0]!.cohort, null);
+  assert.equal(num(retRows[0]!.cohort_size), 1);
+
+  // 2. attribution time_decay with extreme age/halfLife (window: 365d, halfLife: 1h) never underflows to 0.0
+  db.exec(`CREATE TABLE ${DB}.decay_t (
+    user_id String,
+    timestamp DateTime('UTC'),
+    channel String
+  ) ENGINE = Memory`);
+  db.exec(`CREATE TABLE ${DB}.decay_c (
+    user_id String,
+    timestamp DateTime('UTC'),
+    revenue Float64
+  ) ENGINE = Memory`);
+  // Touches 365d (8760h) and 365d - 1h (8759h) before conversion: raw exp(-8759*ln2) underflows Float64 to 0!
+  // Max-exponent shift preserves exact 2:1 ratio -> recent=2/3, older=1/3.
+  db.exec(`INSERT INTO ${DB}.decay_t VALUES
+    ('u1', '2025-01-01 00:00:00', 'older'),
+    ('u1', '2025-01-01 01:00:00', 'recent')`);
+  db.exec(`INSERT INTO ${DB}.decay_c VALUES
+    ('u1', '2026-01-01 00:00:00', 300.0)`);
+
+  const qDecay = attribution(
+    tableRef(DB, "decay_t", { user_id: t.String, timestamp: t.DateTime("UTC"), channel: t.String }),
+    tableRef(DB, "decay_c", { user_id: t.String, timestamp: t.DateTime("UTC"), revenue: t.Float64 }),
+    { model: "time_decay", window: "365d", halfLife: "1h", value: "revenue" },
+  );
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qDecay, session);
+    const byCh = Object.fromEntries(rows.map((r) => [r.channel!, r]));
+    closeTo(byCh["recent"]!.attributed_conversions, 2 / 3, 1e-9);
+    closeTo(byCh["recent"]!.attributed_value, 200.0, 1e-9);
+    closeTo(byCh["older"]!.attributed_conversions, 1 / 3, 1e-9);
+    closeTo(byCh["older"]!.attributed_value, 100.0, 1e-9);
+  }
+
+  // 3. funnel validates temporal time dtype offline (E-TYPE on String or Float64)
+  assert.throws(
+    () => funnelEvents.pipe(funnel({ steps: ["view", "buy"], window: "1h", time: "event" })),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
+  );
+  assert.throws(
+    () => funnelEvents.pipe(funnel({ steps: ["view", "buy"], window: "1h", time: "amount" })),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
+  );
 });

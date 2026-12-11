@@ -454,11 +454,20 @@ export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLog
         .untyped();
 
       if (extractChdfHash) {
+        const WS = [" ", "\t", "\n", "\r"];
         cur = cur
           .assign((r) => {
             const cmt = r[logCommentCol]!.cast(t.String);
+            const firstChar = cmt.str.slice(6, 1);
+            const branches: [Expr<TBool, boolean>, Expr<C.TStr, boolean>][] = [
+              [cmt.isNull().or(cmt.str.startsWith("chdf:").not()), lit(null, t.String)],
+              [firstChar.eq("").or(firstChar.isIn(WS)), lit(null, t.String)],
+            ];
+            for (let k = 1; k <= 64; k++) {
+              branches.push([cmt.str.slice(6 + k, 1).isIn(WS), cmt.str.slice(6, k)]);
+            }
             return {
-              chdf_plan_hash: when([[cmt.str.startsWith("chdf:"), cmt.str.slice(6, 32)]], lit(null, t.String)),
+              chdf_plan_hash: when(branches as never, cmt.str.slice(6)),
             };
           })
           .untyped();
@@ -824,25 +833,39 @@ export const columnCompression: <S extends Schema = DynamicSchema>(opts?: Column
 
     const dbCol = ident(opts.databaseCol ?? "database");
     const tblCol = ident(opts.tableCol ?? "table");
-    const nameCol = ident(opts.nameCol ?? "name");
+    const explicitNameCol = opts.nameCol !== undefined ? ident(opts.nameCol) : undefined;
     const typeCol = ident(opts.typeCol ?? "type");
-    const compCol = ident(opts.compressedBytesCol ?? "data_compressed_bytes");
-    const uncompCol = ident(opts.uncompressedBytesCol ?? "data_uncompressed_bytes");
+    const explicitCompCol = opts.compressedBytesCol !== undefined ? ident(opts.compressedBytesCol) : undefined;
+    const explicitUncompCol = opts.uncompressedBytesCol !== undefined ? ident(opts.uncompressedBytesCol) : undefined;
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "ops.columnCompression", undefined, { serverOnly: true });
+      const colNames = new Set(frameColsOf(frame).map((c) => c.name));
+      const isPartsColumns =
+        colNames.has("column_data_compressed_bytes") &&
+        colNames.has("column") &&
+        colNames.has("active");
+
+      const nameCol = explicitNameCol ?? (isPartsColumns ? "column" : "name");
+      const compCol = explicitCompCol ?? (isPartsColumns ? "column_data_compressed_bytes" : "data_compressed_bytes");
+      const uncompCol = explicitUncompCol ?? (isPartsColumns ? "column_data_uncompressed_bytes" : "data_uncompressed_bytes");
+
       requireCol(frame, dbCol, { caller: "ops.columnCompression", label: "databaseCol" });
       requireCol(frame, tblCol, { caller: "ops.columnCompression", label: "tableCol" });
       requireCol(frame, nameCol, { caller: "ops.columnCompression", label: "nameCol" });
       requireCol(frame, typeCol, { caller: "ops.columnCompression", label: "typeCol" });
       requireCol(frame, compCol, { numeric: true, caller: "ops.columnCompression", label: "compressedBytesCol" });
       requireCol(frame, uncompCol, { numeric: true, caller: "ops.columnCompression", label: "uncompressedBytesCol" });
+      if (isPartsColumns) {
+        requireCol(frame, "active", { caller: "ops.columnCompression", label: "active" });
+      }
 
       let cur = (frame as Frame<S>).untyped();
-      if (database !== undefined || table !== undefined) {
+      if (isPartsColumns || database !== undefined || table !== undefined) {
         cur = cur
           .filter((r) => {
             const preds: Expr<TBool, boolean>[] = [];
+            if (isPartsColumns) preds.push(r["active"]!.cast(t.Int64).eq(1));
             if (database !== undefined) preds.push(r[dbCol]!.cast(t.String).eq(database));
             if (table !== undefined) preds.push(r[tblCol]!.cast(t.String).eq(table));
             return preds.reduce((acc, p) => acc.and(p));
