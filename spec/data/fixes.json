@@ -22,6 +22,7 @@
   "E-CODEC-LOSSY": "Read the column in its exact representation, or pass allowPrecisionLoss to accept rounding above 2^53.",
   "E-DETACHED": "Use the buffers returned by detach(), or run the query again.",
   "E-IR": "Load a supported plan or catalog snapshot: plans must use known nodes only and stay within size limits.",
+  "E-MANIFEST": "Re-seal with a supported manifest version (\"1.0\" or legacy \"0.5\") and supply the matching detached signature, key, and keyId.",
   "E-INTERNAL": "Report this bug with the plan from toIR(): this is a defect in chdf, not in your query.",
   "A-KEY-FILTER": "Filter on the leading sorting-key columns so the server can skip granules.",
   "A-KEY-WRAPPED": "Compare the sorting-key column directly against a range instead of wrapping it in a function.",

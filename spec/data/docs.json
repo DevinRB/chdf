@@ -782,19 +782,49 @@
       "example": "parseSource(src, { mode: \"safe\" })"
     },
     "seal": {
-      "summary": "Freeze named frames into a SHA-256 manifest and server deployment artifact (`chdf/seal`).",
-      "signature": "seal(queries, { target, snapshot?, parameterOptions? })",
-      "example": "seal({ topSales: frame }, { target: \"handlers\" })"
+      "summary": "Freeze named frames into a v1.0 SHA-256 manifest, server artifact, and optional detached HMAC signature (`chdf/seal`).",
+      "signature": "seal(queries, { target, snapshot?, parameterOptions?, signKey?, signKeyId? })",
+      "example": "seal({ topSales: frame }, { target: \"handlers\", signKey: secret, signKeyId: \"prod-1\" })"
     },
     "pruneHashes": {
       "summary": "Identify retired sealed query hashes safe to drop after a deployment (`chdf/seal`).",
-      "signature": "pruneHashes(currentManifest, deployedHashes)",
-      "example": "pruneHashes(manifest, deployed)"
+      "signature": "pruneHashes(manifests, deployedHashes)",
+      "example": "pruneHashes([manifest], deployed)"
+    },
+    "migrateManifest": {
+      "summary": "Validate and migrate a legacy `0.5` or frozen `1.0` sealed manifest to canonical v1.0 shape (`@chdf/chdf/sealed`).",
+      "signature": "migrateManifest(raw)",
+      "example": "const v1 = migrateManifest(legacyManifest)"
     },
     "verifyManifest": {
-      "summary": "Validate and freeze an untrusted `manifest.json` payload before sealed query execution (`@chdf/chdf/sealed`).",
-      "signature": "verifyManifest(manifest)",
-      "example": "const manifest = verifyManifest(rawJson)"
+      "summary": "Validate, migrate (`0.5` -> `1.0`), freeze, and optionally authenticate `manifest.json` with a detached HMAC signature (`@chdf/chdf/sealed`).",
+      "signature": "verifyManifest(manifest, { signature?, verifyKey?, keyId? }?)",
+      "example": "const manifest = verifyManifest(rawJson, { signature: sigJson, verifyKey: secret })"
+    },
+    "canonicalManifestPayload": {
+      "summary": "Build the deterministic sorted-key signing payload for a `SealManifest` or `EndpointSpec[]` (`@chdf/chdf/sealed`).",
+      "signature": "canonicalManifestPayload(manifestOrEndpoints)",
+      "example": "const payload = canonicalManifestPayload(manifest)"
+    },
+    "signManifest": {
+      "summary": "Synchronously sign a `SealManifest` or `EndpointSpec[]` using pure-TS RFC 2104 HMAC-SHA256 (`@chdf/chdf/sealed`).",
+      "signature": "signManifest(manifest, { alg?, key, keyId? })",
+      "example": "const sig = signManifest(manifest, { key: secret, keyId: \"prod-2026\" })"
+    },
+    "verifyManifestSignature": {
+      "summary": "Synchronously verify a detached HMAC-SHA256 manifest signature in constant time (`@chdf/chdf/sealed`).",
+      "signature": "verifyManifestSignature(manifest, signature, { key, keyId? })",
+      "example": "verifyManifestSignature(manifest, sigJson, { key: secret, keyId: \"prod-2026\" })"
+    },
+    "signManifestAsync": {
+      "summary": "Asynchronously sign a `SealManifest` or `EndpointSpec[]` with WebCrypto Ed25519 or HMAC-SHA256 (`@chdf/chdf/sealed`).",
+      "signature": "signManifestAsync(manifest, { alg: \"ed25519\", privateKey, keyId? } | { alg?, key, keyId? })",
+      "example": "const sig = await signManifestAsync(manifest, { alg: \"ed25519\", privateKey })"
+    },
+    "verifyManifestSignatureAsync": {
+      "summary": "Asynchronously verify a detached WebCrypto Ed25519 or HMAC-SHA256 manifest signature (`@chdf/chdf/sealed`).",
+      "signature": "verifyManifestSignatureAsync(manifest, signature, { publicKey, keyId? } | { key, keyId? })",
+      "example": "await verifyManifestSignatureAsync(manifest, sig, { publicKey })"
     },
     "bindSealedParams": {
       "summary": "Validate and serialize typed parameters for a sealed manifest entry into a `SealedCall` (`@chdf/chdf/sealed`).",
@@ -803,18 +833,18 @@
     },
     "createEndpointTransport": {
       "summary": "Create a browser-safe HTTP transport for sealed `endpoints`, `handlers`, `views`, or `direct` targets (`@chdf/chdf/sealed`).",
-      "signature": "createEndpointTransport({ url, target?, headers?, waitEndOfQuery?, timeout?, retry? })",
-      "example": "createEndpointTransport({ url: \"/api/chdf\" })"
+      "signature": "createEndpointTransport({ manifest, url, headers?, waitEndOfQuery?, timeout?, retry?, signature?, verifyKey?, keyId? })",
+      "example": "createEndpointTransport({ manifest, url: \"/api/chdf\" })"
     },
     "createSealedClient": {
       "summary": "Create a compiler-free, Arrow-free browser client to execute sealed queries by alias or hash with client caching (`@chdf/chdf/sealed`).",
-      "signature": "createSealedClient(manifest, { url, headers?, cache?, waitEndOfQuery? })",
+      "signature": "createSealedClient(manifest, { url, headers?, cache?, waitEndOfQuery?, signature?, verifyKey?, keyId? })",
       "example": "await createSealedClient(manifest, { url: \"/api/chdf\" }).run(\"topSales\", { since: \"2025-01-01\" })"
     },
     "createSealedHandler": {
       "summary": "Create a zero-dependency Web-Fetch server gateway for `chdf seal --target endpoints` with `authorize()` tenant binding, `maxBodyBytes` DoS cap, safe `Cache-Control`, and sanitized errors (`@chdf/chdf/sealed`).",
-      "signature": "createSealedHandler(endpoints, { url, auth?, basePath?, authorize?, waitEndOfQuery?, arrow?, maxBodyBytes?, exposeUpstreamErrors? })",
-      "example": "export const POST = createSealedHandler(endpoints, { url, authorize: async (req) => ({ ok: true, serverParams: { tenant: user.org } }) })"
+      "signature": "createSealedHandler(endpoints, { url, auth?, basePath?, authorize?, waitEndOfQuery?, arrow?, maxBodyBytes?, exposeUpstreamErrors?, signature?, verifyKey?, keyId? })",
+      "example": "export const POST = createSealedHandler(endpoints, { url, authorize: async (req) => ({ tenant: user.org }) })"
     },
     "connectLocal": {
       "summary": "Connect to an embedded in-process ClickHouse engine (`@chdf/chdf/chdb`, optional peer `chdb`) for zero-server local analytics.",

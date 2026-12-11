@@ -207,3 +207,39 @@ test("L1, L2, L10, L15 [fixture]: Wave C3 explode(), t.JSON/jsonPath, t.Tuple/tu
   assert.equal(planHash(q1.toIR()), planHash(q2.toIR()));
   assert.deepEqual(q1.sql(), q2.sql());
 });
+
+test("L10 [fixture]: synchronous manifest migration and HMAC-SHA256 signing/verification never touch network, clock, randomness, timers, or WebCrypto (decision 0142)", async () => {
+  const { seal } = await import("../src/seal.ts");
+  const { canonicalManifestPayload, migrateManifest, signManifest, verifyManifest, verifyManifestSignature } = await import("../src/sealed.ts");
+  const saved = {
+    fetch: globalThis.fetch,
+    now: Date.now,
+    random: Math.random,
+    setTimeout: globalThis.setTimeout,
+    setInterval: globalThis.setInterval,
+  };
+  const refuse = (name: string) => () => { throw new Error(`${name} was called`); };
+  try {
+    Object.assign(globalThis, { fetch: refuse("fetch"), setTimeout: refuse("setTimeout"), setInterval: refuse("setInterval") });
+    Date.now = refuse("Date.now");
+    Math.random = refuse("Math.random");
+    const out = seal(
+      { q: trades.filter((r) => r.symbol.eq(param("sym"))).select("symbol", "price") },
+      { target: "endpoints", signKey: "l10-secret", signKeyId: "k-pure" },
+    );
+    assert.equal(out.manifest.sealVersion, "1.0");
+    assert.ok(out.signature);
+    assert.ok(canonicalManifestPayload(out.manifest).startsWith("chdf-manifest-v1\n"));
+    const verified = verifyManifest(out.manifest, { signature: out.signature, verifyKey: "l10-secret", keyId: "k-pure" });
+    const legacy = { ...JSON.parse(JSON.stringify(verified)), sealVersion: "0.5" };
+    const migrated = migrateManifest(legacy);
+    assert.equal(migrated.sealVersion, "1.0");
+    assert.equal(migrated.migratedFrom, "0.5");
+    const sig2 = signManifest(migrated, { key: "l10-secret", keyId: "k-pure" });
+    assert.equal(verifyManifestSignature(migrated, sig2, { key: "l10-secret", keyId: "k-pure" }), true);
+  } finally {
+    Object.assign(globalThis, { fetch: saved.fetch, setTimeout: saved.setTimeout, setInterval: saved.setInterval });
+    Date.now = saved.now;
+    Math.random = saved.random;
+  }
+});

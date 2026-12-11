@@ -827,6 +827,44 @@ test("L8, L11 [fixture]: createSealedHandler rejects tampered endpoints.json (SQ
   assert.doesNotMatch(sanText, /admin_ch_user|secret_orders|SELECT/);
 });
 
+test("§12.4, L8, L11 [fixture]: Wave D1 manifest signing rejects version downgrades, cross-artifact signature replay, keyId spoofing, and future versions with E-MANIFEST (decision 0142)", async () => {
+  const { signManifest } = await import("../src/sealed.ts");
+  const orders = tableRef("shop", "orders", { id: t.UInt32, tenant: t.String });
+  const q = orders.filter((r) => r.tenant.eq(param("tenant"))).select("id");
+  const secret = "sec-test-hmac-key";
+  const sealed = seal({ q }, { target: "endpoints", signKey: secret, signKeyId: "sec-k1" });
+  assert.equal(sealed.manifest.sealVersion, "1.0");
+  assert.ok(sealed.signature);
+
+  // Version downgrade 1.0 -> 0.5 breaks the signature even though 0.5 is structurally valid.
+  const downgraded = { ...JSON.parse(JSON.stringify(sealed.manifest)), sealVersion: "0.5" };
+  assert.equal(
+    refusalSync(() => verifyManifest(downgraded, { signature: sealed.signature, verifyKey: secret, keyId: "sec-k1" })).code,
+    "E-MANIFEST",
+  );
+
+  // Cross-artifact domain separation: manifest signature cannot authenticate endpoints.json and vice versa.
+  const epSpecs = JSON.parse(sealed.serverArtifact) as readonly Record<string, unknown>[];
+  assert.equal(
+    refusalSync(() => createSealedHandler(sealed.serverArtifact, { url: "https://ch.invalid", signature: sealed.signature, verifyKey: secret, keyId: "sec-k1" })).code,
+    "E-MANIFEST",
+  );
+  const epSig = signManifest(epSpecs as never, { key: secret, keyId: "sec-k1" });
+  assert.equal(
+    refusalSync(() => verifyManifest(sealed.manifest, { signature: epSig, verifyKey: secret, keyId: "sec-k1" })).code,
+    "E-MANIFEST",
+  );
+
+  // Stripping keyId from signature fails even when verifier omits expected keyId.
+  assert.equal(
+    refusalSync(() => verifyManifest(sealed.manifest, { signature: { alg: "hmac-sha256", sig: sealed.signature!.sig }, verifyKey: secret })).code,
+    "E-MANIFEST",
+  );
+
+  // Future schema versions fail closed with E-MANIFEST.
+  assert.equal(refusalSync(() => verifyManifest({ sealVersion: "2.0", target: "endpoints", queries: [] })).code, "E-MANIFEST");
+});
+
 
 
 

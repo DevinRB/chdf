@@ -7,12 +7,13 @@ import type {
   Catalog,
   CatalogSnapshot,
   EndpointSpec,
+  ManifestSignature,
   ParameterOptions,
   SealedDirectEntry,
   SealedGovernance,
   SealedRouteEntry,
   SealedViewEntry,
-  SealManifest,
+  SealManifestInput,
   SealOutput,
   SealTarget,
 } from "../spec/contracts.ts";
@@ -21,12 +22,12 @@ import { typeText } from "./classify.ts";
 import { civilDate, instantWire } from "./dtype.ts";
 import { fail, notYet } from "./errors.ts";
 import { isFrame } from "./frame.ts";
-import { verifyManifest } from "./sealed.ts";
+import { signManifest, verifyManifest } from "./sealed.ts";
 import { sha256Hex } from "./sha256.ts";
 import type { Compiled } from "./sql.ts";
 import { takes } from "./takes.ts";
 
-export type { EndpointSpec };
+export type { EndpointSpec, ManifestSignature, SealManifestInput };
 
 export interface SealOptions {
   readonly target: SealTarget;
@@ -57,6 +58,10 @@ export interface SealOptions {
   readonly format?: "row_binary" | "arrow" | "negotiated";
   /** Omit `entry.governance` from `manifest.json` and return it on `SealOutput.governance` (sibling `governance.json`, decision 0135). */
   readonly stripGovernance?: boolean;
+  /** Optional shared HMAC-SHA256 key to emit a detached `SealOutput.signature` (sibling `manifest.sig`, decision 0142). */
+  readonly signKey?: string | Uint8Array;
+  /** Optional key identifier embedded in `SealOutput.signature.keyId` when `signKey` is set (decision 0142). */
+  readonly signKeyId?: string;
 }
 
 export type SealableQuery = AnyFrame | ((cat: Catalog) => AnyFrame);
@@ -435,9 +440,9 @@ function renderServerArtifact(records: readonly CompiledSealRecord[], options: S
 }
 
 /** Seal exported frames into a verified `SealManifest`, target server artifact, and security warnings (§12.2). */
-export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions) => SealOutput = takes(
+export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions) => SealOutput = /* @__PURE__ */ takes(
   "seal",
-  "2 target snapshot catalog parameterOptions viewDatabase viewDefiner readerRole allowRaw now publicOrigin acknowledgeCountDisclosure requireCausal noAssumptions failOnAdvisory format stripGovernance",
+  "2 target snapshot catalog parameterOptions viewDatabase viewDefiner readerRole allowRaw now publicOrigin acknowledgeCountDisclosure requireCausal noAssumptions failOnAdvisory format stripGovernance signKey signKeyId",
   (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions): SealOutput => {
     if (!options || !TARGETS.includes(options.target)) {
       fail("E-TYPE", `seal() requires target: ${TARGETS.join(" | ")}.`);
@@ -447,6 +452,9 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
     }
     if (options.stripGovernance !== undefined && typeof options.stripGovernance !== "boolean") {
       fail("E-TYPE", "seal() stripGovernance must be a boolean.");
+    }
+    if (options.signKeyId !== undefined && options.signKey === undefined) {
+      fail("E-TYPE", "seal() signKeyId requires signKey.");
     }
     if (!queries || typeof queries !== "object" || Array.isArray(queries)) {
       fail("E-TYPE", "seal() takes a record of named frames or factory functions.");
@@ -540,10 +548,18 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
     });
 
     const manifest = verifyManifest({
-      sealVersion: "0.5",
+      sealVersion: "1.0",
       target: options.target,
       queries: manifestEntries,
     });
+
+    const signature =
+      options.signKey !== undefined
+        ? signManifest(manifest, {
+            key: options.signKey,
+            ...(options.signKeyId !== undefined ? { keyId: options.signKeyId } : {}),
+          })
+        : undefined;
 
     const serverArtifact = renderServerArtifact(orderedRecords, options);
     let governance: Readonly<Record<string, SealedGovernance>> | undefined;
@@ -557,15 +573,16 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
       serverArtifact,
       warnings: Object.freeze(warnings),
       ...(governance !== undefined ? { governance } : {}),
+      ...(signature !== undefined ? { signature } : {}),
     });
   },
 );
 
 /** Return sorted hashes present in `deployedHashes` that no manifest references (`chdf seal --prune`, §12.2). */
-export const pruneHashes: (manifests: readonly SealManifest[], deployedHashes: readonly string[]) => readonly string[] = takes(
+export const pruneHashes: (manifests: readonly SealManifestInput[], deployedHashes: readonly string[]) => readonly string[] = /* @__PURE__ */ takes(
   "pruneHashes",
   2,
-  (manifests: readonly SealManifest[], deployedHashes: readonly string[]): readonly string[] => {
+  (manifests: readonly SealManifestInput[], deployedHashes: readonly string[]): readonly string[] => {
     const active = new Set<string>();
     for (const m of manifests) {
       const verified = verifyManifest(m);

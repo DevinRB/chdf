@@ -1,6 +1,6 @@
-// Pure-TS synchronous SHA-256 (FIPS 180-4, zero `node:*` imports).
-// Shared by `src/sealed.ts` (browser-safe manifest/endpoint verification) and
-// `src/seal.ts` (build-time query hashing) so neither imports `node:crypto`.
+// Pure-TS synchronous SHA-256 (FIPS 180-4) and HMAC-SHA256 (RFC 2104), zero `node:*` imports (L10).
+// Shared by `src/sealed.ts` (browser/edge manifest verification & signing) and
+// `src/seal.ts` (build-time query hashing & signing) so neither imports `node:crypto`.
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -14,9 +14,18 @@ const SHA256_K = new Uint32Array([
 ]);
 
 let shaEncoder: TextEncoder | undefined;
+const toBytes = (input: Uint8Array | string): Uint8Array =>
+  typeof input === "string" ? (shaEncoder ??= new TextEncoder()).encode(input) : input;
 
-export function sha256Hex(input: string): string {
-  const bytes = (shaEncoder ??= new TextEncoder()).encode(input);
+const bytesToHex = (bytes: Uint8Array): string => {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += bytes[i]!.toString(16).padStart(2, "0");
+  return out;
+};
+
+/** Compute the raw 32-byte FIPS 180-4 SHA-256 digest of a UTF-8 string or byte array. */
+export function sha256Bytes(input: Uint8Array | string): Uint8Array {
+  const bytes = toBytes(input);
   const bitLenHi = Math.floor((bytes.length * 8) / 0x100000000);
   const bitLenLo = (bytes.length * 8) >>> 0;
   const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
@@ -52,5 +61,57 @@ export function sha256Hex(input: string): string {
     h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
     h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
   }
-  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
+
+  const out = new Uint8Array(32);
+  const outView = new DataView(out.buffer);
+  outView.setUint32(0, h0, false);
+  outView.setUint32(4, h1, false);
+  outView.setUint32(8, h2, false);
+  outView.setUint32(12, h3, false);
+  outView.setUint32(16, h4, false);
+  outView.setUint32(20, h5, false);
+  outView.setUint32(24, h6, false);
+  outView.setUint32(28, h7, false);
+  return out;
+}
+
+/** Compute the lowercase 64-character hexadecimal SHA-256 digest of a string or byte array. */
+export function sha256Hex(input: Uint8Array | string): string {
+  return bytesToHex(sha256Bytes(input));
+}
+
+/** Compute the lowercase 64-character hexadecimal RFC 2104 HMAC-SHA256 tag. */
+export function hmacSha256Hex(key: Uint8Array | string, message: Uint8Array | string): string {
+  const rawKey = toBytes(key);
+  const k = rawKey.length > 64 ? sha256Bytes(rawKey) : rawKey;
+  const kBlock = new Uint8Array(64);
+  kBlock.set(k);
+
+  const msg = toBytes(message);
+  const inner = new Uint8Array(64 + msg.length);
+  const outer = new Uint8Array(64 + 32);
+  for (let i = 0; i < 64; i++) {
+    inner[i] = kBlock[i]! ^ 0x36;
+    outer[i] = kBlock[i]! ^ 0x5c;
+  }
+  inner.set(msg, 64);
+  outer.set(sha256Bytes(inner), 64);
+  return bytesToHex(sha256Bytes(outer));
+}
+
+/**
+ * Constant-time comparison of two hexadecimal digest strings.
+ * Loops strictly over `b.length` (the expected digest length) while folding length differences
+ * into the accumulator so execution time does not leak prefix matches or attacker input length.
+ */
+export function constantTimeEqualHex(a: string, b: string): boolean {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const aLen = a.length;
+  const bLen = b.length;
+  let diff = aLen ^ bLen;
+  for (let i = 0; i < bLen; i++) {
+    const ca = i < aLen ? a.charCodeAt(i) : 0;
+    diff |= ca ^ b.charCodeAt(i);
+  }
+  return diff === 0;
 }

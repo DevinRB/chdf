@@ -672,7 +672,7 @@ export function seal(queries: Readonly<Record<string, SealableQuery>>, options: 
   });
 
   const manifest = verifyManifest({
-    sealVersion: "0.5",
+    sealVersion: "1.0",
     target: options.target,
     queries: manifestEntries,
   }) as SealManifest;

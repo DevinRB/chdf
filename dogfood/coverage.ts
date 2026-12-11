@@ -58,7 +58,7 @@ const semanticSample = () => chdf.createModel(model);
 const sealedSample = () =>
   sealedEntry.createSealedClient(
     {
-      sealVersion: "0.5",
+      sealVersion: "1.0",
       target: "handlers",
       queries: [
         {
@@ -139,7 +139,13 @@ const elsewhere: Record<string, { readonly entry: string; readonly group: string
   lookupDoc: { entry: "chdf/guide", group: "Types and constructors", exports: guideEntry },
   searchDocs: { entry: "chdf/guide", group: "Types and constructors", exports: guideEntry },
   help: { entry: "chdf/guide", group: "Types and constructors", exports: guideEntry },
+  migrateManifest: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
   verifyManifest: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
+  canonicalManifestPayload: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
+  signManifest: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
+  verifyManifestSignature: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
+  signManifestAsync: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
+  verifyManifestSignatureAsync: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
   bindSealedParams: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
   createEndpointTransport: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
   createSealedClient: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },

@@ -3496,7 +3496,7 @@ class PlaygroundApp {
       </div>
       <div class="sub-section">
         <div class="sub-title">
-          <span>Manifest JSON (sealVersion 0.5)</span>
+          <span>Manifest JSON (sealVersion 1.0)</span>
           <button type="button" class="btn btn-sm" id="copy-manifest-btn">Copy manifest</button>
         </div>
         <pre class="code-block">${tintCodeSnippet(manifestJson, "json")}</pre>

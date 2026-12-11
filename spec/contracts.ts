@@ -3232,6 +3232,8 @@ export type ErrorCode =
   | "E-CODEC-LOSSY"
   | "E-DETACHED"
   | "E-IR"
+  /** Unsupported manifest/endpoint schema version or invalid/missing detached manifest signature (§12.4, decision 0142). */
+  | "E-MANIFEST"
   /** The kernel rejected a pass's output: a compiler defect, never a user error (§10). */
   | "E-INTERNAL";
 
@@ -3792,11 +3794,84 @@ export interface SealedDirectEntry extends SealedEntryBase {
   readonly settings: readonly (readonly [name: string, value: string])[];
 }
 
+/** Frozen v1.0 sealed query manifest (§12.2, §12.4, decision 0142). */
 export type SealManifest =
-  | { readonly sealVersion: "0.5"; readonly target: "endpoints"; readonly queries: readonly SealedRouteEntry[] }
-  | { readonly sealVersion: "0.5"; readonly target: "handlers"; readonly queries: readonly SealedRouteEntry[] }
-  | { readonly sealVersion: "0.5"; readonly target: "views"; readonly queries: readonly SealedViewEntry[] }
-  | { readonly sealVersion: "0.5"; readonly target: "direct"; readonly queries: readonly SealedDirectEntry[] };
+  | {
+      readonly sealVersion: "1.0";
+      readonly target: "endpoints";
+      readonly queries: readonly SealedRouteEntry[];
+      readonly generatedAt?: string;
+      readonly migratedFrom?: "0.5";
+    }
+  | {
+      readonly sealVersion: "1.0";
+      readonly target: "handlers";
+      readonly queries: readonly SealedRouteEntry[];
+      readonly generatedAt?: string;
+      readonly migratedFrom?: "0.5";
+    }
+  | {
+      readonly sealVersion: "1.0";
+      readonly target: "views";
+      readonly queries: readonly SealedViewEntry[];
+      readonly generatedAt?: string;
+      readonly migratedFrom?: "0.5";
+    }
+  | {
+      readonly sealVersion: "1.0";
+      readonly target: "direct";
+      readonly queries: readonly SealedDirectEntry[];
+      readonly generatedAt?: string;
+      readonly migratedFrom?: "0.5";
+    };
+
+/** Legacy v0.5 sealed manifest accepted for backward-compatible migration by `migrateManifest()` / `verifyManifest()` (decision 0142). */
+export type LegacySealManifest =
+  | { readonly sealVersion: "0.5"; readonly target: "endpoints"; readonly queries: readonly SealedRouteEntry[]; readonly generatedAt?: string }
+  | { readonly sealVersion: "0.5"; readonly target: "handlers"; readonly queries: readonly SealedRouteEntry[]; readonly generatedAt?: string }
+  | { readonly sealVersion: "0.5"; readonly target: "views"; readonly queries: readonly SealedViewEntry[]; readonly generatedAt?: string }
+  | { readonly sealVersion: "0.5"; readonly target: "direct"; readonly queries: readonly SealedDirectEntry[]; readonly generatedAt?: string };
+
+/** Either a frozen v1.0 `SealManifest` or a legacy v0.5 manifest accepted on input and normalized to v1.0. */
+export type SealManifestInput = SealManifest | LegacySealManifest;
+
+/** Detached cryptographic signature authenticating a canonical `SealManifest` or `EndpointSpec[]` (§12.4, decision 0142). */
+export interface ManifestSignature {
+  readonly alg: "hmac-sha256" | "ed25519";
+  /** Lowercase 64-char hex digest (`hmac-sha256`) or base64url-encoded 64-byte signature (`ed25519`). */
+  readonly sig: string;
+  readonly keyId?: string;
+}
+
+/** Optional detached HMAC-SHA256 verification parameters for `verifyManifest()` (§12.4, decision 0142). */
+export interface VerifyManifestOptions {
+  readonly signature?: ManifestSignature | string;
+  readonly verifyKey?: string | Uint8Array;
+  readonly keyId?: string;
+}
+
+/** Synchronous HMAC-SHA256 signing options for `signManifest()` (§12.4, decision 0142). */
+export interface SignManifestOptions {
+  readonly alg?: "hmac-sha256";
+  readonly key: string | Uint8Array;
+  readonly keyId?: string;
+}
+
+/** Synchronous HMAC-SHA256 verification options for `verifyManifestSignature()` (§12.4, decision 0142). */
+export interface VerifyManifestSignatureOptions {
+  readonly key: string | Uint8Array;
+  readonly keyId?: string;
+}
+
+/** Async WebCrypto Ed25519 or HMAC-SHA256 signing options for `signManifestAsync()` (§12.4, decision 0142). */
+export type SignManifestAsyncOptions =
+  | { readonly alg: "ed25519"; readonly privateKey: CryptoKey; readonly keyId?: string }
+  | { readonly alg?: "hmac-sha256"; readonly key: string | Uint8Array; readonly keyId?: string };
+
+/** Async WebCrypto Ed25519 or HMAC-SHA256 verification options for `verifyManifestSignatureAsync()` (§12.4, decision 0142). */
+export type VerifyManifestSignatureAsyncOptions =
+  | { readonly publicKey: CryptoKey; readonly keyId?: string }
+  | { readonly key: string | Uint8Array; readonly keyId?: string };
 
 /**
  * Names, per sealed query and parameter, the exported frame (or catalog factory)
@@ -3810,6 +3885,7 @@ export type ParameterOptions = {
 
 /** Server-side route specification emitted in `endpoints.json` by `chdf seal --target endpoints` (§12.2, decision 0135). */
 export interface EndpointSpec {
+  readonly schemaVersion?: "1.0";
   readonly hash: string;
   readonly alias: string;
   readonly route: string;
@@ -3835,12 +3911,14 @@ export interface SealOutput {
   readonly warnings: readonly string[];
   /** Per-alias governance audit map emitted when `stripGovernance: true` (sibling `governance.json`, decision 0135). */
   readonly governance?: Readonly<Record<string, SealedGovernance>>;
+  /** Detached HMAC-SHA256 signature emitted when `signKey` is provided (sibling `manifest.sig`, decision 0142). */
+  readonly signature?: ManifestSignature;
 }
 
 export type SealedEntry = SealedRouteEntry | SealedViewEntry | SealedDirectEntry;
 
 export interface EndpointTransportOptions {
-  readonly manifest: SealManifest;
+  readonly manifest: SealManifestInput;
   readonly url: string;
   readonly auth?: Auth;
   readonly fetch?: typeof globalThis.fetch;
@@ -3863,6 +3941,12 @@ export interface EndpointTransportOptions {
    * Default `true` (falls back to `RowBinaryWithNamesAndTypes` when Arrow is not imported).
    */
   readonly arrow?: boolean;
+  /** Optional detached signature checked at load time with `verifyKey` (§12.4, decision 0142). */
+  readonly signature?: ManifestSignature | string;
+  /** Shared HMAC-SHA256 key authenticating `manifest` against `signature` (§12.4, decision 0142). */
+  readonly verifyKey?: string | Uint8Array;
+  /** Optional expected `keyId` when verifying `signature` (§12.4, decision 0142). */
+  readonly keyId?: string;
 }
 
 export interface SealedClientOptions {
@@ -3879,6 +3963,12 @@ export interface SealedClientOptions {
   readonly arrow?: boolean;
   /** Bounded in-memory cache for entries carrying `cacheTtlSeconds > 0`. Default `true`; pass `false` to disable (decision 0135). */
   readonly cache?: boolean | { readonly maxEntries?: number; readonly maxBytes?: number };
+  /** Optional detached signature checked at load time with `verifyKey` (§12.4, decision 0142). */
+  readonly signature?: ManifestSignature | string;
+  /** Shared HMAC-SHA256 key authenticating `manifest` against `signature` (§12.4, decision 0142). */
+  readonly verifyKey?: string | Uint8Array;
+  /** Optional expected `keyId` when verifying `signature` (§12.4, decision 0142). */
+  readonly keyId?: string;
 }
 
 /** Options for the zero-dependency Web-Fetch server gateway `createSealedHandler()` (`chdf/sealed`, decision 0135). */
@@ -3902,6 +3992,12 @@ export interface SealedHandlerOptions {
   readonly maxBodyBytes?: number;
   /** Forward raw upstream ClickHouse error bodies and fetch errors (default `false`, returning sanitized JSON errors; decision 0141). */
   readonly exposeUpstreamErrors?: boolean;
+  /** Optional detached signature checked against `endpoints` at startup with `verifyKey` (§12.4, decision 0142). */
+  readonly signature?: ManifestSignature | string;
+  /** Shared HMAC-SHA256 key authenticating `endpoints` against `signature` (§12.4, decision 0142). */
+  readonly verifyKey?: string | Uint8Array;
+  /** Optional expected `keyId` when verifying `signature` (§12.4, decision 0142). */
+  readonly keyId?: string;
 }
 
 /** Compiler-free runtime client over a verified `SealManifest` (`chdf/sealed`, decision 0083). */
@@ -3935,12 +4031,48 @@ export interface SealOptions {
   readonly format?: "row_binary" | "arrow" | "negotiated";
   /** Omit `entry.governance` from `manifest.json` and emit it in `SealOutput.governance` / sibling `governance.json` (decision 0135). */
   readonly stripGovernance?: boolean;
+  /** Optional shared HMAC-SHA256 key to emit a detached `SealOutput.signature` (sibling `manifest.sig`, decision 0142). */
+  readonly signKey?: string | Uint8Array;
+  /** Optional key identifier embedded in `SealOutput.signature.keyId` when `signKey` is set (decision 0142). */
+  readonly signKeyId?: string;
 }
 
 export type SealableQuery = AnyFrame | ((cat: Catalog<any>) => AnyFrame);
 
-/** `chdf/sealed` (§12.2, L11, decision 0083): validate an untrusted `SealManifest`. */
-export declare function verifyManifest(raw: unknown): SealManifest;
+/** `chdf/sealed` (§12.4, L11, decision 0142): validate and migrate a legacy `"0.5"` or frozen `"1.0"` manifest to canonical v1.0 shape. */
+export declare function migrateManifest(raw: unknown): SealManifest;
+
+/** `chdf/sealed` (§12.2, §12.4, L11, decisions 0083, 0142): validate, migrate, and optionally signature-verify an untrusted `SealManifest`. */
+export declare function verifyManifest(raw: unknown, options?: VerifyManifestOptions): SealManifest;
+
+/** `chdf/sealed` (§12.4, L10, decision 0142): deterministic domain-separated canonical JSON payload for signing a `SealManifest` or `EndpointSpec[]`. */
+export declare function canonicalManifestPayload(manifest: SealManifestInput | readonly EndpointSpec[]): string;
+
+/** `chdf/sealed` (§12.4, L10, decision 0142): synchronously sign a `SealManifest` or `EndpointSpec[]` using pure-TS RFC 2104 HMAC-SHA256. */
+export declare function signManifest(
+  manifest: SealManifestInput | readonly EndpointSpec[],
+  options: SignManifestOptions,
+): ManifestSignature;
+
+/** `chdf/sealed` (§12.4, L10, decision 0142): synchronously verify a detached HMAC-SHA256 signature in constant time. */
+export declare function verifyManifestSignature(
+  manifest: SealManifestInput | readonly EndpointSpec[],
+  signature: ManifestSignature | string,
+  options: VerifyManifestSignatureOptions,
+): boolean;
+
+/** `chdf/sealed` (§12.4, L10, decision 0142): asynchronously sign a `SealManifest` or `EndpointSpec[]` using WebCrypto Ed25519 or HMAC-SHA256. */
+export declare function signManifestAsync(
+  manifest: SealManifestInput | readonly EndpointSpec[],
+  options: SignManifestAsyncOptions,
+): Promise<ManifestSignature>;
+
+/** `chdf/sealed` (§12.4, L10, decision 0142): asynchronously verify a detached WebCrypto Ed25519 or HMAC-SHA256 signature. */
+export declare function verifyManifestSignatureAsync(
+  manifest: SealManifestInput | readonly EndpointSpec[],
+  signature: ManifestSignature | string,
+  options: VerifyManifestSignatureAsyncOptions,
+): Promise<boolean>;
 
 /** `chdf/sealed` (§12.2, S23, S25, S26, decision 0083): validate and bind parameters for a sealed entry before sending. */
 export declare function bindSealedParams(entry: SealedEntry, values?: Readonly<Record<string, BindValue>>): SealedCall;
@@ -3949,7 +4081,7 @@ export declare function bindSealedParams(entry: SealedEntry, values?: Readonly<R
 export declare function createEndpointTransport(options: EndpointTransportOptions): Transport;
 
 /** `chdf/sealed` (§12.2, decision 0083): compiler-free client over a `SealManifest`. */
-export declare function createSealedClient(manifest: SealManifest, options: SealedClientOptions): SealedClient;
+export declare function createSealedClient(manifest: SealManifestInput, options: SealedClientOptions): SealedClient;
 
 /** `chdf/sealed` (§12.2, L8, L11, decision 0135): zero-dependency Web-Fetch server gateway for `endpoints.json`. */
 export declare function createSealedHandler(
@@ -3961,7 +4093,7 @@ export declare function createSealedHandler(
 export declare function seal(queries: Readonly<Record<string, SealableQuery>>, options: SealOptions): SealOutput;
 
 /** `chdf/seal` (§12.2, decision 0083): list deployed hashes not referenced by any manifest (`chdf seal --prune`). */
-export declare function pruneHashes(manifests: readonly SealManifest[], deployedHashes: readonly string[]): readonly string[];
+export declare function pruneHashes(manifests: readonly SealManifestInput[], deployedHashes: readonly string[]): readonly string[];
 
 // ============================================================================
 // 12. Packs, local execution, fixtures

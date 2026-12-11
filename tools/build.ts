@@ -342,7 +342,10 @@ export type {
   BindValue,
   EndpointSpec,
   EndpointTransportOptions,
+  LegacySealManifest,
+  ManifestSignature,
   SealManifest,
+  SealManifestInput,
   SealedCall,
   SealedClient,
   SealedClientOptions,
@@ -352,8 +355,19 @@ export type {
   SealedHandlerOptions,
   SealedRouteEntry,
   SealedViewEntry,
+  SignManifestAsyncOptions,
+  SignManifestOptions,
   Transport,
+  VerifyManifestOptions,
+  VerifyManifestSignatureAsyncOptions,
+  VerifyManifestSignatureOptions,
 } from "./contracts.js";
+export declare const migrateManifest: typeof C.migrateManifest;
+export declare const canonicalManifestPayload: typeof C.canonicalManifestPayload;
+export declare const signManifest: typeof C.signManifest;
+export declare const verifyManifestSignature: typeof C.verifyManifestSignature;
+export declare const signManifestAsync: typeof C.signManifestAsync;
+export declare const verifyManifestSignatureAsync: typeof C.verifyManifestSignatureAsync;
 export declare const verifyManifest: typeof C.verifyManifest;
 export declare const bindSealedParams: typeof C.bindSealedParams;
 export declare const createEndpointTransport: typeof C.createEndpointTransport;
@@ -370,9 +384,11 @@ export type {
   AnyFrame,
   Catalog,
   EndpointSpec,
+  ManifestSignature,
   ParameterOptions,
   SealedGovernance,
   SealManifest,
+  SealManifestInput,
   SealOptions,
   SealOutput,
   SealTarget,
@@ -986,7 +1002,16 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
       join(tmpDir, "check.ts"),
       `import { now, ChdfError } from ${JSON.stringify(indexSpecifier)};
 import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions } from ${JSON.stringify(chdbSpecifier)};
-import { createSealedHandler, type EndpointSpec, type SealedHandlerOptions } from ${JSON.stringify(sealedSpecifier)};
+import {
+  createSealedHandler,
+  migrateManifest,
+  signManifest,
+  verifyManifest,
+  verifyManifestSignature,
+  type EndpointSpec,
+  type ManifestSignature,
+  type SealedHandlerOptions,
+} from ${JSON.stringify(sealedSpecifier)};
 
 const tNow = now();
 const err = new ChdfError("E-SERVER", "boom", {
@@ -1011,7 +1036,14 @@ const cOpts: ConnectLocalOptions = { chdbModule: mod };
 const eps: readonly EndpointSpec[] = [];
 const hOpts: SealedHandlerOptions = { url: "https://ch.example.invalid", waitEndOfQuery: false, arrow: true };
 const handler: (req: Request) => Promise<Response> = createSealedHandler(eps, hOpts);
-void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler];
+const sigCheck: (m: unknown) => { readonly migrated: ReturnType<typeof migrateManifest>; readonly sig: ManifestSignature; readonly ok: boolean } = (m) => {
+  const migrated = migrateManifest(m);
+  const sig = signManifest(migrated, { key: "k", keyId: "prod" });
+  const ok = verifyManifestSignature(migrated, sig, { key: "k", keyId: "prod" });
+  verifyManifest(migrated, { signature: sig, verifyKey: "k", keyId: "prod" });
+  return { migrated, sig, ok };
+};
+void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck];
 `,
       "utf8",
     );
@@ -1131,8 +1163,28 @@ try {
   const decoded = arrow.decodeArrowStream(arrowBytes, localOut.meta);
   if (decoded.numRows !== 1) throw new Error("Arrow round-trip mismatch in edge smoke test");
 
-  const out = sealMod.seal({ ping: frame.filter((r) => r.px.ge(chdf.param("minPx", chdf.t.Float64))) }, { target: "endpoints" });
-  const verified = sealed.verifyManifest(out.manifest);
+  const out = sealMod.seal(
+    { ping: frame.filter((r) => r.px.ge(chdf.param("minPx", chdf.t.Float64))) },
+    { target: "endpoints", signKey: "edge-hmac-secret", signKeyId: "edge-k1" },
+  );
+  if (out.manifest.sealVersion !== "1.0") throw new Error("Expected sealVersion 1.0 in edge smoke test");
+  if (!out.signature || out.signature.alg !== "hmac-sha256" || out.signature.keyId !== "edge-k1") {
+    throw new Error("Expected detached HMAC signature from seal() in edge smoke test");
+  }
+  const verified = sealed.verifyManifest(out.manifest, {
+    signature: out.signature,
+    verifyKey: "edge-hmac-secret",
+    keyId: "edge-k1",
+  });
+  const legacyRaw = { ...JSON.parse(JSON.stringify(out.manifest)), sealVersion: "0.5" };
+  const migrated = sealed.migrateManifest(legacyRaw);
+  if (migrated.sealVersion !== "1.0" || migrated.migratedFrom !== "0.5") {
+    throw new Error("migrateManifest failed in edge smoke test");
+  }
+  const manualSig = sealed.signManifest(verified, { key: "edge-hmac-secret", keyId: "edge-k1" });
+  if (!sealed.verifyManifestSignature(verified, manualSig, { key: "edge-hmac-secret", keyId: "edge-k1" })) {
+    throw new Error("verifyManifestSignature failed in edge smoke test");
+  }
   const bound = sealed.bindSealedParams(verified.queries[0], { minPx: 10 });
   if (bound.params.find((p) => p.name === "minPx")?.value !== "10") throw new Error("bindSealedParams failed in edge smoke test");
   const handler = sealed.createSealedHandler(out.serverArtifact, {
