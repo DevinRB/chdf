@@ -1440,15 +1440,17 @@ test("S8, S19 [fixture]: H2 P1 Tuple/JSON composite join/resample/latestBy guard
     "E-CAPABILITY",
   );
 
-  // S8: latestBy and inner asofJoin carrying Tuple/JSON must NOT wrap them in assumeNotNull(tupleElement(...)).
+  // L9/S8: latestBy and inner asofJoin carrying Tuple/JSON MUST wrap tupleElement(...) in assumeNotNull(...)
+  // because ClickHouse 26.8+ under aggregate_functions_null_for_empty=1 returns Nullable(Tuple(..., JSON)),
+  // causing tupleElement(Nullable(JSON), 'k') to fail with Code 43 unless unwrapped.
   const lbSql = left.latestBy({ key: "sym", orderBy: ["ts", "id"] }).sql().sql;
-  assert.doesNotMatch(lbSql, /assumeNotNull\(tupleElement\([^)]+, 4\)\)/);
-  assert.doesNotMatch(lbSql, /assumeNotNull\(tupleElement\([^)]+, 5\)\)/);
+  assert.match(lbSql, /assumeNotNull\(tupleElement\([^)]+, 4\)\)/);
+  assert.match(lbSql, /assumeNotNull\(tupleElement\([^)]+, 5\)\)/);
   const innerAsofSql = left
     .select("id", "ts")
     .asofJoin(rightTup, { on: "id", time: ["ts", "ts"], how: "inner", tieBreak: "sym" })
     .sql().sql;
-  assert.doesNotMatch(innerAsofSql, /assumeNotNull\(tupleElement\(_chdf_\d+\.`_chdf_mr`\[1\], 4\)\)/);
+  assert.match(innerAsofSql, /assumeNotNull\(tupleElement\(_chdf_\d+\.`_chdf_mr`\[1\], 4\)\)/);
 
   // S19: collate in latestBy, first, last, ewm, and asofJoin(tieBreak) must reject with E-CAPABILITY (never silently drop).
   assert.equal(code(() => left.latestBy({ key: "id", orderBy: [{ by: "sym", collate: "en" }, "id"] }).sql()), "E-CAPABILITY");

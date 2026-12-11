@@ -1550,7 +1550,7 @@ class Printer {
       const elem: Frag = ["tupleElement(", oRef(mrName), `[1], ${rOffset + i})`];
       const name = rOutNames[i]!;
       if (node.how === "inner") {
-        const val: Frag = !c.rt.nullable && !/^(array|map|tuple|json|opaque)$/.test(c.rt.kind) ? ["assumeNotNull(", elem, ")"] : elem;
+        const val: Frag = !c.rt.nullable && !/^(array|map|opaque)$/.test(c.rt.kind) ? ["assumeNotNull(", elem, ")"] : elem;
         outCols.push({ name, rt: c.rt, sql: span(at, val), size: 1, named: at });
       } else {
         const rhs: Frag = c.rt.nullable ? elem : ["toNullable(", elem, ")"];
@@ -3128,7 +3128,7 @@ class Printer {
     const pickCol = inner(aggStage, 0);
     const outCols: Column[] = inCols.map((c, i) => {
       const elem: Frag = ["tupleElement(", new Ref(alias, pickCol), `, ${i + 1})`];
-      const val: Frag = !c.rt.nullable && !/^(array|map|tuple|json|opaque)$/.test(c.rt.kind) ? ["assumeNotNull(", elem, ")"] : elem;
+      const val: Frag = !c.rt.nullable && !/^(array|map|opaque)$/.test(c.rt.kind) ? ["assumeNotNull(", elem, ")"] : elem;
       return {
         name: c.name,
         rt: c.rt,
@@ -3440,7 +3440,7 @@ class Printer {
       ? `(${g}.${kAlias} = ${r}.${kAlias}) AND (tuple(${bAliases.map((a) => `${g}.${a}`).join(", ")}) = tuple(${bAliases.map((a) => `${r}.${a}`).join(", ")}))`
       : `(${g}.${kAlias} = ${r}.${kAlias})`;
     const rawM = (alias: string, rt: RType, qual: string): string =>
-      !/^(array|map|tuple|json|opaque)$/.test(rt.kind) && !rt.nullable ? `assumeNotNull(${qual}.${alias})` : `${qual}.${alias}`;
+      !/^(array|map|opaque)$/.test(rt.kind) && !rt.nullable ? `assumeNotNull(${qual}.${alias})` : `${qual}.${alias}`;
 
     const comma = (items: readonly Frag[]): Frag => items.flatMap((x, i) => (i ? [", ", x] : [x]));
     const ctePrefix: Frag = ["WITH ", cte, " AS (", this.#print(aggStage, true), ") SELECT "];
@@ -3480,7 +3480,7 @@ class Printer {
           const emit = (cur: Frag, filled: Frag, nullableZero = false): Frag =>
             !cap ? [`if(${present}, `, cur, ", ", filled, `) AS ${alias}`] : [`if(${present}, `, wrapNull(cur), ", if(", withinCap!, ", ", nullableZero ? filled : wrapNull(filled), `, NULL)) AS ${alias}`];
           if (fill.policy === "zero") return emit(ref, ["toNullable(", this.#zeroLit(m.rt), ")"], true);
-          const unwrap = (expr: string): string => (!m.rt.nullable && !/^(array|map|tuple|json|opaque)$/.test(m.rt.kind) ? `assumeNotNull(${expr})` : expr);
+          const unwrap = (expr: string): string => (!m.rt.nullable && !/^(array|map|opaque)$/.test(m.rt.kind) ? `assumeNotNull(${expr})` : expr);
           const pickEdge = (fn: "argMaxIf" | "argMinIf", w: string): string => unwrap(`tupleElement(${fn}(tuple(${ref}), ${s}.${kAlias}, ${present}) ${w}, 1)`);
           if (fill.policy === "locf") return emit(ref, pickEdge("argMaxIf", wp));
           const prevM = `toFloat64(${pickEdge("argMaxIf", wp)})`, nextM = `toFloat64(${pickEdge("argMinIf", wn)})`;
