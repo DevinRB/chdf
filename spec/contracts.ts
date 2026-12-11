@@ -3559,6 +3559,8 @@ export interface ConnectOptions {
     readonly memoryBytes?: number;
     /** Stores results at rest. Off unless set; cleared on disconnect and on identity change (§11.2). */
     readonly persistent?: boolean;
+    /** Explicit stable identity partition for persistent OPFS caching (required for `{ token }` auth to persist across reloads; decision 0141). */
+    readonly identity?: string;
   };
   readonly roles?: readonly RoleOverlay[];
   /**
@@ -3896,6 +3898,10 @@ export interface SealedHandlerOptions {
     | Readonly<Record<string, BindValue>>
     | Response
     | void;
+  /** Maximum POST request body size in bytes before returning HTTP 413 (`E-BUDGET`). Default `1_048_576` (1 MiB; decision 0141). */
+  readonly maxBodyBytes?: number;
+  /** Forward raw upstream ClickHouse error bodies and fetch errors (default `false`, returning sanitized JSON errors; decision 0141). */
+  readonly exposeUpstreamErrors?: boolean;
 }
 
 /** Compiler-free runtime client over a verified `SealManifest` (`chdf/sealed`, decision 0083). */

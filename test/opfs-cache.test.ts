@@ -5,7 +5,7 @@ import { test } from "node:test";
 import type { Transport, TransportRequest } from "../spec/contracts.ts";
 import { Engine } from "../dogfood/engine.ts";
 import { ChdfError, connect, t, tableRef } from "../src/index.ts";
-import { PersistentCache, decodeTaggedJson, encodeTaggedJson } from "../src/cache.ts";
+import { PersistentCache, decodeTaggedJson, encodeTaggedJson, identityOfAuth } from "../src/cache.ts";
 import { typesOf } from "../src/pull.ts";
 
 // ---------------------------------------------------------------------------
@@ -466,3 +466,239 @@ test("L2 [fixture]: tableRef refuses custom-prototype column spec from bare __pr
   assert.ok(dts.includes('readonly "__proto__":'), `expected quoted "__proto__" in:\n${dts}`);
   assert.ok(!dts.includes("readonly __proto__:"), "must not emit bare unquoted __proto__");
 });
+
+// ---------------------------------------------------------------------------
+// 3. Hardening Package H1 (#436, decision 0141): Cross-user OPFS isolation & race fixes
+// ---------------------------------------------------------------------------
+
+test("L11 [fixture]: H1 P0-2 token auth never collides across reloads without cache.identity, explicit cache.identity persists safely, and connection headers partition OPFS (decision 0141)", async () => {
+  // identityOfAuth({ token }) must never return predictable "token:1" and must produce distinct nonces.
+  const idA = identityOfAuth({ token: () => "jwt-A" });
+  const idB = identityOfAuth({ token: () => "jwt-B" });
+  assert.notEqual(idA, "token:1");
+  assert.notEqual(idB, "token:1");
+  assert.notEqual(idA, idB);
+
+  await withMockOpfs(async (opfs) => {
+    const engine = getOpfsEngine();
+
+    // 1. Token auth WITHOUT cache.identity: User A runs a cached query, then User B connects after reload -> NEVER hits User A's OPFS!
+    const cA = countingTransport(engine.transport());
+    const connA = await connect({
+      url: "http://opfs-test.invalid",
+      auth: { token: () => "jwt-user-A" },
+      transport: cA.transport,
+      databases: ["opfs_test"],
+      cache: { persistent: true },
+    });
+    cA.reset();
+    const resA = await connA.db["opfs_test"]!["items"]!.sortBy("id").cached("60s").collect();
+    assert.equal(resA.meta.cache, "none");
+    assert.equal(cA.count, 1);
+    assert.equal(opfs.rootNode.children.has("chdf-cache-v1"), false, "unidentified token auth must not write OPFS entries");
+
+    const cB = countingTransport(engine.transport());
+    const connB = await connect({
+      url: "http://opfs-test.invalid",
+      auth: { token: () => "jwt-user-B" },
+      transport: cB.transport,
+      databases: ["opfs_test"],
+      cache: { persistent: true },
+    });
+    cB.reset();
+    const resB = await connB.db["opfs_test"]!["items"]!.sortBy("id").cached("60s").collect();
+    assert.equal(resB.meta.cache, "none", "User B after reload must never read User A's cache");
+    assert.equal(cB.count, 1);
+
+    // 2. Token auth WITH explicit cache.identity: persists across reload for same user, wipes on user switch!
+    const cId1 = countingTransport(engine.transport());
+    const connId1 = await connect({
+      url: "http://opfs-test.invalid",
+      auth: { token: () => "jwt-user-123-v1" },
+      transport: cId1.transport,
+      databases: ["opfs_test"],
+      cache: { persistent: true, identity: "user-123" },
+    });
+    await connId1.db["opfs_test"]!["items"]!.sortBy("id").cached("60s").collect();
+    assert.ok(opfs.rootNode.children.has("chdf-cache-v1"));
+
+    const cId1Reload = countingTransport(engine.transport());
+    const connId1Reload = await connect({
+      url: "http://opfs-test.invalid",
+      auth: { token: () => "jwt-user-123-v2" },
+      transport: cId1Reload.transport,
+      databases: ["opfs_test"],
+      cache: { persistent: true, identity: "user-123" },
+    });
+    cId1Reload.reset();
+    const hitSame = await connId1Reload.db["opfs_test"]!["items"]!.sortBy("id").cached("60s").collect();
+    assert.equal(hitSame.meta.cache, "persistent");
+    assert.equal(cId1Reload.count, 0);
+
+    // Different user identity wipes prior OPFS files!
+    const cId2 = countingTransport(engine.transport());
+    const connId2 = await connect({
+      url: "http://opfs-test.invalid",
+      auth: { token: () => "jwt-user-456" },
+      transport: cId2.transport,
+      databases: ["opfs_test"],
+      cache: { persistent: true, identity: "user-456" },
+    });
+    cId2.reset();
+    const missOther = await connId2.db["opfs_test"]!["items"]!.sortBy("id").cached("60s").collect();
+    assert.equal(missOther.meta.cache, "none");
+    assert.equal(cId2.count, 1);
+
+    // 3. Connection-level headers partition OPFS identity seed and wipe on change!
+    const connHdr1 = await connect({
+      url: "http://opfs-test.invalid",
+      headers: { "X-Tenant": "acme" },
+      transport: engine.transport(),
+      databases: ["opfs_test"],
+      cache: { persistent: true },
+    });
+    await connHdr1.db["opfs_test"]!["items"]!.sortBy("id").cached("60s").collect();
+
+    const cHdr2 = countingTransport(engine.transport());
+    const connHdr2 = await connect({
+      url: "http://opfs-test.invalid",
+      headers: { "X-Tenant": "beta" },
+      transport: cHdr2.transport,
+      databases: ["opfs_test"],
+      cache: { persistent: true },
+    });
+    cHdr2.reset();
+    const missHdr = await connHdr2.db["opfs_test"]!["items"]!.sortBy("id").cached("60s").collect();
+    assert.equal(missHdr.meta.cache, "none", "different connection-level headers must wipe OPFS");
+    assert.equal(cHdr2.count, 1);
+
+    await connHdr2.disconnect();
+  });
+});
+
+test("L11 [fixture]: H1 P1 PersistentCache serializes set/clear with #epoch, calls writer.abort() on failure, wipes on missing/corrupt identity.txt, and supports iterator fallbacks (decision 0141)", async () => {
+  await withMockOpfs(async (opfs) => {
+    // 1. Missing identity.txt with pre-existing entry files MUST wipe the directory before reading!
+    const pc1 = new PersistentCache("user-alpha", 4096);
+    await pc1.set("secret-k", { v: 1 }, new Uint8Array([1, 2, 3]), 99_999);
+    const dirNode = opfs.rootNode.children.get("chdf-cache-v1");
+    assert.ok(dirNode && dirNode.kind === "directory");
+    dirNode.children.delete("identity.txt"); // Simulate missing identity marker!
+
+    const pc2 = new PersistentCache("user-alpha", 4096);
+    assert.equal(await pc2.get("secret-k", 100), undefined, "missing identity.txt must wipe stale OPFS entries");
+    const postWipeDir = opfs.rootNode.children.get("chdf-cache-v1");
+    assert.ok(postWipeDir && postWipeDir.kind === "directory");
+    assert.ok(postWipeDir.children.has("identity.txt"));
+    assert.equal([...postWipeDir.children.keys()].filter((k) => k.startsWith("e_")).length, 0);
+
+    // 2. Race between in-flight set() and clear(): clear() MUST win so set() never resurrects files!
+    const pcRace = new PersistentCache("race-user", 4096);
+    await pcRace.prepare();
+    const pSet = pcRace.set("race-k", { v: 99 }, new Uint8Array(64), 99_999);
+    const pClear = pcRace.clear();
+    await Promise.all([pSet, pClear]);
+    assert.equal(opfs.rootNode.children.has("chdf-cache-v1"), false, "in-flight set() must not resurrect directory after clear()");
+    assert.equal(await pcRace.get("race-k", 100), undefined);
+  });
+
+  // 3. writer.abort() is invoked on write failure, and directory handles without entries() work via [Symbol.asyncIterator] and values()!
+  let abortCalls = 0;
+  const customRoot = new Map<string, { data: Uint8Array; mtime: number }>();
+  let mSeq = 1;
+  let failWrite = true;
+  const makeCustomFile = (name: string) => ({
+    kind: "file" as const,
+    name,
+    async getFile() {
+      const rec = customRoot.get(name)!;
+      const copy = new Uint8Array(rec.data);
+      return {
+        size: copy.byteLength,
+        lastModified: rec.mtime,
+        async arrayBuffer() { return copy.buffer; },
+        async text() { return new TextDecoder().decode(copy); },
+      };
+    },
+    async createWritable() {
+      return {
+        async write(data: Uint8Array | string) {
+          if (failWrite && name.startsWith("e_")) throw new Error("QuotaExceededError");
+          const bytes = typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data);
+          customRoot.set(name, { data: bytes, mtime: ++mSeq });
+        },
+        async close() {},
+        async abort() { abortCalls++; },
+      };
+    },
+  });
+  let iterMode: "symbol" | "values" = "symbol";
+  const makeCustomDir = () => {
+    const base = {
+      async getDirectoryHandle(name: string, opts?: { create?: boolean }) {
+        if (name !== "chdf-cache-v1") throw new Error("NotFound");
+        if (!opts?.create && customRoot.size === 0) throw new Error("NotFound");
+        return makeCustomDir();
+      },
+      async getFileHandle(name: string, opts?: { create?: boolean }) {
+        if (!customRoot.has(name)) {
+          if (!opts?.create) throw new Error("NotFound");
+          customRoot.set(name, { data: new Uint8Array(0), mtime: ++mSeq });
+        }
+        return makeCustomFile(name);
+      },
+      async removeEntry(name: string) {
+        if (name === "chdf-cache-v1") customRoot.clear();
+        else customRoot.delete(name);
+      },
+    };
+    if (iterMode === "symbol") {
+      return {
+        ...base,
+        async *[Symbol.asyncIterator](): AsyncIterableIterator<[string, unknown]> {
+          for (const k of customRoot.keys()) yield [k, makeCustomFile(k)];
+        },
+      };
+    }
+    return {
+      ...base,
+      async *values(): AsyncIterableIterator<unknown> {
+        for (const k of customRoot.keys()) yield makeCustomFile(k);
+      },
+    };
+  };
+
+  const prevDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    writable: true,
+    value: { storage: { getDirectory: async () => makeCustomDir() } },
+  });
+  try {
+    const pc = new PersistentCache("fallback-id", 520);
+    await pc.set("fail-k", { v: 1 }, new Uint8Array(100), 99_999);
+    assert.equal(abortCalls, 1, "writer.abort() must be called on write failure");
+
+    failWrite = false;
+    await pc.set("k1", { v: 1 }, new Uint8Array(120), 99_999);
+    await pc.set("k2", { v: 2 }, new Uint8Array(120), 99_999);
+
+    // Hydrate via [Symbol.asyncIterator] (no .entries())
+    iterMode = "symbol";
+    const pcSym = new PersistentCache("fallback-id", 520);
+    await pcSym.set("k3", { v: 3 }, new Uint8Array(120), 99_999);
+    assert.equal(await pcSym.get("k1", 100), undefined, "[Symbol.asyncIterator] hydration must evict oldest entry k1");
+    assert.ok(await pcSym.get("k3", 100));
+
+    // Hydrate via .values() (no .entries() or [Symbol.asyncIterator])
+    iterMode = "values";
+    const pcVal = new PersistentCache("fallback-id", 520);
+    await pcVal.set("k4", { v: 4 }, new Uint8Array(120), 99_999);
+    assert.equal(await pcVal.get("k2", 100), undefined, ".values() hydration must evict oldest entry k2");
+    assert.ok(await pcVal.get("k4", 100));
+  } finally {
+    if (prevDesc) Object.defineProperty(globalThis, "navigator", prevDesc);
+    else delete (globalThis as unknown as { navigator?: unknown }).navigator;
+  }
+});
+

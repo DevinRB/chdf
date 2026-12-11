@@ -1331,12 +1331,12 @@ test("L8, L11 [fixture]: createSealedHandler() Web-Fetch gateway handles GET/POS
   assert.equal((await rUnknown.json() as { code: string }).code, "E-PARAM");
   assert.equal(chCalls.length, 0, "invalid params must NEVER reach ClickHouse");
 
-  // Valid GET with repeated array query params -> public Cache-Control + forwarded X-ClickHouse-Summary + headers auth.
+  // Valid GET with repeated array query params -> unbuffered default (!waitEndOfQuery) emits safe no-store + forwarded X-ClickHouse-Summary + headers auth (decision 0141).
   const rGet = await publicHandler(
     new Request(`https://app.example/api/chdf${ordersEntry.route}?tenant=acme&status=open&syms=AAPL&syms=MSFT&now=2026-12-10T12:00:00Z`),
   );
   assert.equal(rGet.status, 200);
-  assert.equal(rGet.headers.get("cache-control"), "public, max-age=120");
+  assert.equal(rGet.headers.get("cache-control"), "no-store");
   assert.equal(rGet.headers.get("content-type"), "application/octet-stream");
   assert.ok(rGet.headers.get("x-clickhouse-summary")?.includes('"read_rows":"50"'));
   assert.equal(chCalls.length, 1);
@@ -1345,7 +1345,7 @@ test("L8, L11 [fixture]: createSealedHandler() Web-Fetch gateway handles GET/POS
   assert.equal(chCalls[0]!.params["param__chdf_set_syms"], "1");
   assert.equal(chCalls[0]!.params["param_syms"], "['AAPL','MSFT']");
 
-  // Valid POST JSON { params } with Accept: ArrowStream negotiation.
+  // Valid POST JSON { params } with Accept: ArrowStream negotiation -> always no-store.
   const rPostJson = await publicHandler(
     new Request(`https://app.example/api/chdf${ordersEntry.route}`, {
       method: "POST",
@@ -1354,12 +1354,13 @@ test("L8, L11 [fixture]: createSealedHandler() Web-Fetch gateway handles GET/POS
     }),
   );
   assert.equal(rPostJson.status, 200);
+  assert.equal(rPostJson.headers.get("cache-control"), "no-store");
   assert.equal(rPostJson.headers.get("content-type"), "application/vnd.apache.arrow.stream");
   assert.equal(rPostJson.headers.get("x-clickhouse-format"), "ArrowStream");
   assert.match(chCalls[1]!.sql, /FORMAT ArrowStream$/);
   assert.equal(chCalls[1]!.params["param__chdf_set_syms"], "0");
 
-  // 2. Authorized gateway: 403 rejection + non-spoofable server-injected tenant + private Cache-Control!
+  // 2. Authorized gateway: 403 rejection + non-spoofable server-injected tenant + no-store (unbuffered) + Vary Authorization, Cookie!
   const authHandler = createSealedHandler(endpointsJson, {
     url: "https://ch.internal.invalid",
     basePath: "/api/chdf",
@@ -1380,14 +1381,15 @@ test("L8, L11 [fixture]: createSealedHandler() Web-Fetch gateway handles GET/POS
   assert.equal(rDenied.status, 403);
   assert.equal(chCalls.length, beforeAuthCalls, "denied authorize() must never touch ClickHouse");
 
-  // Client attempts to spoof tenant=evil; authorize() forces tenant=tenant_real + private Cache-Control!
+  // Client attempts to spoof tenant=evil; authorize() forces tenant=tenant_real!
   const rAuthOk = await authHandler(
     new Request(`https://app.example/api/chdf${ordersEntry.route}?tenant=evil&status=open&now=2026-12-10T12:00:00Z`, {
       headers: { authorization: "Bearer valid-jwt" },
     }),
   );
   assert.equal(rAuthOk.status, 200);
-  assert.equal(rAuthOk.headers.get("cache-control"), "private, max-age=120");
+  assert.equal(rAuthOk.headers.get("cache-control"), "no-store");
+  assert.equal(rAuthOk.headers.get("vary"), "Accept, Authorization, Cookie");
   assert.equal(chCalls[chCalls.length - 1]!.params["param_tenant"], "tenant_real");
 
   // 3. Full live round-trip: createSealedClient -> createEndpointTransport -> createSealedHandler -> mock ClickHouse!
@@ -1488,5 +1490,311 @@ test("L10 [fixture]: --strip-governance emits slim manifest.json + sibling gover
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---- Hardening Package H1 (#436, decision 0141) tests ----------------------
+
+test("L8, L11 [fixture]: H1 P0-1/P0-2/P1/P2 createSealedHandler Cache-Control/Vary, maxBodyBytes 413, sanitized upstream errors & authorize 500, Array(DateTime64) wire round-trip, unbuffered row-count, and P2 guards (decision 0141)", async () => {
+  const events = tableRef("shop", "events", {
+    id: t.UInt32,
+    tenant: t.String,
+    status: t.Enum("open", "closed"),
+    ts: t.DateTime64(3, "UTC"),
+    label: t.String,
+  });
+  const q = events
+    .filter((r) => [
+      r.tenant.eq(param("tenant")),
+      r.status.eq(param("status")),
+      r.ts.isIn(param.optional("times")),
+    ])
+    .select("id", "label")
+    .cached("2m", { quantize: "2m" });
+
+  const sealedArrowDefault = seal({ q }, { target: "endpoints", format: "arrow" });
+  const specs = JSON.parse(sealedArrowDefault.serverArtifact) as { route: string; hash: string }[];
+  const route = specs[0]!.route;
+  const rb1 = makeRowBinaryTwoCols([{ id: 1, label: "one" }]);
+  const rb2 = makeRowBinaryTwoCols([{ id: 1, label: "one" }, { id: 2, label: "two" }]);
+  const arrow1 = encodeArrowStream(fromRows([{ id: 1, label: "one" }], { columns: { id: t.UInt32, label: t.String } })) as Uint8Array<ArrayBuffer>;
+
+  // 1. P0-1: Safe Cache-Control & Vary (buffered GET public vs credentialed private vs POST no-store vs unbuffered no-store).
+  const seenSqls: string[] = [];
+  const seenParams: Record<string, string>[] = [];
+  const okFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const u = new URL(String(input));
+    const p: Record<string, string> = {};
+    for (const [k, v] of u.searchParams.entries()) p[k] = v;
+    let bodySql = "";
+    if (init?.body instanceof FormData) {
+      for (const [k, v] of init.body.entries()) {
+        if (k === "query") bodySql = String(v);
+        else p[k] = String(v);
+      }
+    } else if (typeof init?.body === "string") {
+      bodySql = init.body;
+    }
+    seenSqls.push(bodySql);
+    seenParams.push(p);
+    const isArrow = /FORMAT\s+ArrowStream\s*$/i.test(bodySql);
+    return new Response(isArrow ? arrow1 : rb1, {
+      status: 200,
+      headers: { "x-clickhouse-summary": JSON.stringify({ result_rows: "1" }) },
+    });
+  }) as typeof globalThis.fetch;
+
+  const bufferedPublic = createSealedHandler(sealedArrowDefault.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    waitEndOfQuery: true,
+    fetch: okFetch,
+  });
+
+  // Uncredentialed buffered GET -> public, max-age=120 + Vary includes Authorization, Cookie
+  const rPub = await bufferedPublic(new Request(`https://app.example${route}?tenant=acme&status=open`));
+  assert.equal(rPub.status, 200);
+  assert.equal(rPub.headers.get("cache-control"), "public, max-age=120");
+  assert.equal(rPub.headers.get("vary"), "Accept, Authorization, Cookie");
+  assert.match(seenSqls[seenSqls.length - 1]!, /\nFORMAT ArrowStream$/);
+
+  // Buffered GET with Authorization header (even with NO authorize option!) -> private, max-age=120
+  const rAuthHdr = await bufferedPublic(
+    new Request(`https://app.example${route}?tenant=acme&status=open`, { headers: { authorization: "Bearer secret" } }),
+  );
+  assert.equal(rAuthHdr.status, 200);
+  assert.equal(rAuthHdr.headers.get("cache-control"), "private, max-age=120");
+  assert.equal(rAuthHdr.headers.get("vary"), "Accept, Authorization, Cookie");
+
+  // Buffered GET with Cookie header (even with NO authorize option!) -> private, max-age=120
+  const rCookie = await bufferedPublic(
+    new Request(`https://app.example${route}?tenant=acme&status=open`, { headers: { cookie: "sid=xyz" } }),
+  );
+  assert.equal(rCookie.status, 200);
+  assert.equal(rCookie.headers.get("cache-control"), "private, max-age=120");
+  assert.equal(rCookie.headers.get("vary"), "Accept, Authorization, Cookie");
+
+  // Buffered POST -> ALWAYS no-store!
+  const rPost = await bufferedPublic(
+    new Request(`https://app.example${route}`, {
+      method: "POST",
+      headers: { "content-type": "application/json; charset=utf-8" },
+      body: JSON.stringify({ tenant: "acme", status: "open" }),
+    }),
+  );
+  assert.equal(rPost.status, 200);
+  assert.equal(rPost.headers.get("cache-control"), "no-store");
+
+  // P2: Accept: application/octet-stream without Arrow MIME negotiates RowBinaryWithNamesAndTypes even on Arrow-default endpoint!
+  const rOctet = await bufferedPublic(
+    new Request(`https://app.example${route}?tenant=acme&status=open`, {
+      headers: { accept: "application/octet-stream" },
+    }),
+  );
+  assert.equal(rOctet.status, 200);
+  assert.equal(rOctet.headers.get("x-clickhouse-format"), "RowBinaryWithNamesAndTypes");
+  assert.equal(rOctet.headers.get("content-type"), "application/octet-stream");
+  assert.match(seenSqls[seenSqls.length - 1]!, /\nFORMAT RowBinaryWithNamesAndTypes$/);
+
+  // Buffered handler WITH authorize -> private, max-age=120 even without Authorization/Cookie headers
+  const bufferedAuth = createSealedHandler(sealedArrowDefault.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    waitEndOfQuery: true,
+    authorize: () => ({ tenant: "locked" }),
+    fetch: okFetch,
+  });
+  const rAuthFn = await bufferedAuth(new Request(`https://app.example${route}?status=open`));
+  assert.equal(rAuthFn.status, 200);
+  assert.equal(rAuthFn.headers.get("cache-control"), "private, max-age=120");
+  assert.equal(rAuthFn.headers.get("vary"), "Accept, Authorization, Cookie");
+
+  // 2. P0-2: createSealedClient partitions cacheKey by canonicalized per-request execOptions.headers!
+  let clientFetches = 0;
+  const headerClient = createSealedClient(sealedArrowDefault.manifest, {
+    url: "https://sealed.example.invalid",
+    arrow: false,
+    fetch: (async (_input, init) => {
+      clientFetches++;
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      return new Response(makeRowBinaryTwoCols([{ id: clientFetches, label: hdrs["x-tenant"] ?? "none" }]), { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+  const cA1 = await headerClient.run("q", { tenant: "acme", status: "open" }, { headers: { "X-Tenant": "alpha", "X-Region": "us" } });
+  const cB1 = await headerClient.run("q", { tenant: "acme", status: "open" }, { headers: { "X-Tenant": "beta", "X-Region": "us" } });
+  assert.equal(cA1.col("label").get(0), "alpha");
+  assert.equal(cB1.col("label").get(0), "beta");
+  assert.equal(cB1.meta.cache, "none", "different per-request headers must never hit another tenant's cache");
+  assert.equal(clientFetches, 2);
+  // Same headers in different key order / casing MUST hit memory cache!
+  const cA2 = await headerClient.run("q", { tenant: "acme", status: "open" }, { headers: { "x-region": "us", "x-tenant": "alpha" } });
+  assert.equal(cA2.meta.cache, "memory");
+  assert.equal(cA2.col("label").get(0), "alpha");
+  assert.equal(clientFetches, 2);
+
+  // 3. P1: maxBodyBytes DoS cap (Content-Length pre-check + streaming chunk cap) & P2: 415 on unknown Content-Type!
+  let dosUpstreamCalls = 0;
+  const cappedHandler = createSealedHandler(sealedArrowDefault.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    maxBodyBytes: 64,
+    fetch: (async () => {
+      dosUpstreamCalls++;
+      return new Response(rb1, { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+
+  // Content-Length pre-check -> 413 E-BUDGET
+  const r413Cl = await cappedHandler(
+    new Request(`https://app.example${route}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-length": "999999" },
+      body: JSON.stringify({ tenant: "a", status: "open" }),
+    }),
+  );
+  assert.equal(r413Cl.status, 413);
+  assert.equal((await r413Cl.json() as { code: string }).code, "E-BUDGET");
+
+  // Incremental stream overflow (no Content-Length) -> 413 E-BUDGET
+  const bigStream = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      ctrl.enqueue(new TextEncoder().encode(`{"tenant":"${"x".repeat(40)}`));
+      ctrl.enqueue(new TextEncoder().encode(`${"y".repeat(40)}","status":"open"}`));
+      ctrl.close();
+    },
+  });
+  const r413Stream = await cappedHandler(
+    new Request(`https://app.example${route}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: bigStream,
+      duplex: "half",
+    } as RequestInit),
+  );
+  assert.equal(r413Stream.status, 413);
+  assert.equal((await r413Stream.json() as { code: string }).code, "E-BUDGET");
+
+  // Unknown non-empty POST Content-Type -> 415 E-TYPE
+  const r415 = await cappedHandler(
+    new Request(`https://app.example${route}`, {
+      method: "POST",
+      headers: { "content-type": "text/plain; charset=utf-8" },
+      body: "hello",
+    }),
+  );
+  assert.equal(r415.status, 415);
+  assert.equal((await r415.json() as { code: string }).code, "E-TYPE");
+  assert.equal(dosUpstreamCalls, 0);
+
+  // 4. P1: Sanitize upstream ClickHouse/network errors (default exposeUpstreamErrors: false) & isolate authorize() defects (500)!
+  const netFailHandler = createSealedHandler(sealedArrowDefault.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    fetch: (async () => { throw new Error("connect ECONNREFUSED 10.0.4.12:8123 internal-ch.corp"); }) as typeof globalThis.fetch,
+  });
+  const r502Net = await netFailHandler(new Request(`https://app.example${route}?tenant=acme&status=open`));
+  assert.equal(r502Net.status, 502);
+  const netBody = await r502Net.text();
+  assert.doesNotMatch(netBody, /10\.0\.4\.12|8123|internal-ch\.corp/);
+  assert.equal((JSON.parse(netBody) as { code: string }).code, "E-NETWORK");
+
+  // Upstream ClickHouse 401/403 mapped to 502; SQL/table/username scrubbed; numeric exception code & queryId forwarded.
+  const ch403Handler = createSealedHandler(sealedArrowDefault.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    fetch: (async () =>
+      new Response("Code: 497. DB::Exception: secret_db_user: Not enough privileges on shop.secret_table SELECT * FROM shop.secret_table", {
+        status: 403,
+        headers: { "x-clickhouse-exception-code": "497", "x-clickhouse-query-id": "qid-99" },
+      })) as typeof globalThis.fetch,
+  });
+  const r403Sanitized = await ch403Handler(new Request(`https://app.example${route}?tenant=acme&status=open`));
+  assert.equal(r403Sanitized.status, 502, "upstream 401/403 must map to 502");
+  assert.equal(r403Sanitized.headers.get("x-clickhouse-exception-code"), "497");
+  assert.equal(r403Sanitized.headers.get("x-clickhouse-query-id"), "qid-99");
+  const err403Text = await r403Sanitized.text();
+  assert.doesNotMatch(err403Text, /secret_db_user|secret_table|SELECT/);
+  assert.equal((JSON.parse(err403Text) as { serverCode: number }).serverCode, 497);
+
+  // Opt-in exposeUpstreamErrors: true forwards raw ClickHouse body.
+  const exposeHandler = createSealedHandler(sealedArrowDefault.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    exposeUpstreamErrors: true,
+    fetch: (async () => new Response("Code: 62. DB::Exception: raw detail", { status: 400 })) as typeof globalThis.fetch,
+  });
+  const rRaw = await exposeHandler(new Request(`https://app.example${route}?tenant=acme&status=open`));
+  assert.equal(rRaw.status, 400);
+  assert.match(await rRaw.text(), /raw detail/);
+
+  // authorize() defects return 500 E-INTERNAL without echoing secret server value!
+  const badServerCases: readonly Record<string, string>[] = [
+    { undeclared_secret: "TOP_SECRET_VALUE_123" },
+    { status: "SECRET_INVALID_ENUM_456" },
+  ];
+  for (const badServerParams of badServerCases) {
+    const buggyAuth = createSealedHandler(sealedArrowDefault.serverArtifact, {
+      url: "https://ch.internal.invalid",
+      authorize: () => badServerParams,
+      fetch: okFetch,
+    });
+    const r500 = await buggyAuth(new Request(`https://app.example${route}?tenant=acme&status=open`));
+    assert.equal(r500.status, 500);
+    const body500 = await r500.text();
+    assert.equal((JSON.parse(body500) as { code: string }).code, "E-INTERNAL");
+    assert.doesNotMatch(body500, /TOP_SECRET_VALUE_123|SECRET_INVALID_ENUM_456/);
+  }
+
+  // 5. P1: Array(DateTime64) wire round-trip through createSealedClient -> createEndpointTransport -> createSealedHandler!
+  const beforeRt = seenParams.length;
+  const dtClient = createSealedClient(sealedArrowDefault.manifest, {
+    url: "https://app.example",
+    fetch: (async (input, init) => bufferedPublic(new Request(input, init))) as typeof globalThis.fetch,
+  });
+  const dtRes = await dtClient.run("q", {
+    tenant: "acme",
+    status: "open",
+    times: ["2026-12-10T10:00:00.123Z", "2026-12-10T11:30:45.678Z"],
+  });
+  assert.equal(dtRes.numRows, 1);
+  assert.equal(seenParams.length, beforeRt + 1);
+  assert.equal(seenParams[seenParams.length - 1]!["param_times"], "['2026-12-10 10:00:00.123','2026-12-10 11:30:45.678']");
+
+  // 6. P1: Unbuffered multi-block streams (numRows > hdr.result_rows) do NOT false-positive E-STREAM-TRUNCATED!
+  const multiBlockClient = createSealedClient(sealedArrowDefault.manifest, {
+    url: "https://sealed.example.invalid",
+    waitEndOfQuery: true, // endpoints target must NOT assume client waitEndOfQuery implies server buffering!
+    arrow: false,
+    fetch: (async () =>
+      new Response(rb2, {
+        status: 200,
+        headers: { "x-clickhouse-summary": JSON.stringify({ result_rows: "1" }) },
+      })) as typeof globalThis.fetch,
+  });
+  const multiTbl = await multiBlockClient.run("q", { tenant: "acme", status: "open" });
+  assert.equal(multiTbl.numRows, 2, "unbuffered multi-block response with more rows than initial result_rows must succeed");
+
+  // Buffered direct target with waitEndOfQuery: true DOES enforce exact row count.
+  const directSealed = seal({ q }, { target: "direct" });
+  const bufferedDirectClient = createSealedClient(directSealed.manifest, {
+    url: "https://ch.internal.invalid",
+    waitEndOfQuery: true,
+    arrow: false,
+    retry: false,
+    fetch: (async () =>
+      new Response(rb2, {
+        status: 200,
+        headers: { "x-clickhouse-summary": JSON.stringify({ result_rows: "1" }) },
+      })) as typeof globalThis.fetch,
+  });
+  assert.equal((await refusalAsync(() => bufferedDirectClient.run("q", { tenant: "acme", status: "open" }))).code, "E-STREAM-TRUNCATED");
+
+  // 7. P2: basePath rejects // and %; mixing param_<k> with <k> returns 400 E-PARAM; verifySettingsList rejects invalid settings!
+  assert.equal(refusal(() => createSealedHandler(sealedArrowDefault.serverArtifact, { url: "https://ch.invalid", basePath: "/api//v1" })).code, "E-TYPE");
+  assert.equal(refusal(() => createSealedHandler(sealedArrowDefault.serverArtifact, { url: "https://ch.invalid", basePath: "/api/%2e%2e" })).code, "E-TYPE");
+  const rMixed = await bufferedPublic(
+    new Request(`https://app.example${route}?tenant=acme&param_tenant=evil&status=open`),
+  );
+  assert.equal(rMixed.status, 400);
+  assert.equal((await rMixed.json() as { code: string }).code, "E-PARAM");
+
+  // P2: handlers.xml strips trailing semicolon and puts FORMAT on a new line (safe with trailing -- comments).
+  const rawCommentFrame = events.select((r) => ({ id: r.id, label: sql`${r.label} -- note`.as(t.String) }));
+  const rawHandlers = seal({ raw_c: rawCommentFrame }, { target: "handlers", allowRaw: true });
+  assert.match(rawHandlers.serverArtifact, /\nFORMAT RowBinaryWithNamesAndTypes\]\]>/);
+});
+
 
 

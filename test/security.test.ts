@@ -795,7 +795,38 @@ test("L8, L11 [fixture]: createSealedHandler rejects tampered endpoints.json (SQ
     assert.equal(last.paramTenant, "locked_tenant");
     assert.doesNotMatch(last.sql, /DROP TABLE|UNION ALL|system\.users/i);
   }
+
+  // H1 (#436, decision 0141): verifySettingsList rejects forbidden/param_/CR-LF settings, POST body DoS returns 413,
+  // and upstream errors never leak SQL/table/usernames.
+  const badSettingName = structuredClone(specs);
+  badSettingName[0]!.settings.push(["param_tenant", "pwn"]);
+  assert.equal(refusalSync(() => createSealedHandler(badSettingName as never, { url: "https://ch.invalid" })).code, "E-IR");
+
+  const hardenedHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.invalid",
+    maxBodyBytes: 48,
+    fetch: (async () =>
+      new Response("Code: 497. DB::Exception: admin_ch_user cannot SELECT shop.secret_orders", {
+        status: 401,
+        headers: { "x-clickhouse-exception-code": "497", "x-clickhouse-query-id": "sec-qid" },
+      })) as typeof globalThis.fetch,
+  });
+  const rOversize = await hardenedHandler(
+    new Request(`https://app.invalid${specs[0]!.route}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tenant: "a".repeat(60), q: "x" }),
+    }),
+  );
+  assert.equal(rOversize.status, 413);
+  const rSan = await hardenedHandler(
+    new Request(`https://app.invalid${specs[0]!.route}?tenant=acme&q=x`),
+  );
+  assert.equal(rSan.status, 502);
+  const sanText = await rSan.text();
+  assert.doesNotMatch(sanText, /admin_ch_user|secret_orders|SELECT/);
 });
+
 
 
 

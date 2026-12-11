@@ -5,8 +5,16 @@ import { test } from "node:test";
 import type { QueryProgress } from "../spec/contracts.ts";
 import { encodeArrowStream } from "../src/arrow.ts";
 import { ChdfError, connect, t, tableRef } from "../src/index.ts";
+import { readChunkWithIdleTimeout } from "../src/http-wire.ts";
+import { PROBE_SQL } from "../src/probe.ts";
 import { decodeRowBinary } from "../src/rowbinary.ts";
-import { createDirectTransport, parseRetryAfterMs } from "../src/transport.ts";
+import {
+  createDirectTransport,
+  findExceptionBlock,
+  parseRetryAfterMs,
+  validateUserSettings,
+  verifyResponsePayload,
+} from "../src/transport.ts";
 
 const enc = new TextEncoder();
 
@@ -791,5 +799,292 @@ test("L8, L9 [fixture]: custom logComment, HTTP headers (with CRLF/auth guards),
 
   await conn.disconnect();
 });
+
+// ---- Hardening Package H1 (#436, decision 0141) tests ----------------------
+
+test("L8, L9 [fixture]: H1 P0-2/P1/P2 header cache/dedup partitioning, unbuffered multi-block row-count, progressTask error capture, readonly probe & compiler precedence, KILL headers, and wire guards (decision 0141)", async () => {
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const arrow5 = makeArrowBytes([1, 2, 3, 4, 5]);
+
+  // 1. P1: PROBE_SQL includes 'readonly'; unprobed per-query settings allowed when readonly=0, skipped when readonly=1;
+  //    compiler-required settings always win over user settings!
+  assert.match(PROBE_SQL, /'readonly'/);
+  const rwProbe: readonly (readonly [string, string, 0 | 1])[] = [
+    ["readonly", "0", 1],
+    ["locked_knob", "1", 1],
+    ["wait_end_of_query", "0", 0],
+    ["output_format_arrow_compression_method", "none", 0],
+    ["join_use_nulls", "0", 0],
+  ];
+  const capturedParams: URLSearchParams[] = [];
+  const capturedHeaders: Record<string, string>[] = [];
+  const rwMock = createMockClickHouseFetch(rwProbe);
+  const rwFetch: typeof globalThis.fetch = async (input, init) => {
+    const u = new URL(String(input));
+    capturedParams.push(u.searchParams);
+    capturedHeaders.push({ ...(init?.headers as Record<string, string>) });
+    return rwMock.mockFetch(input, init);
+  };
+  const rwConn = await connect({
+    url: "http://127.0.0.1:8123",
+    transport: createDirectTransport({ url: "http://127.0.0.1:8123", fetch: rwFetch }),
+  });
+  await rwConn.attach(tbl.select("n")).collect({
+    settings: { unprobed_custom_knob: 42, locked_knob: 99 },
+  });
+  const lastP = capturedParams[capturedParams.length - 1]!;
+  assert.equal(lastP.get("unprobed_custom_knob"), "42", "unprobed per-query setting must pass when readonly=0");
+  assert.equal(lastP.has("locked_knob"), false, "explicitly locked setting must stay skipped even when readonly=0");
+
+  // P0-2: Per-request headers partition memory cache AND concurrent in-flight dedup!
+  const cachedQ = rwConn.attach(tbl.select("n")).cached("60s");
+  const beforeHdrCalls = capturedHeaders.length;
+  const r1 = await cachedQ.collect({ headers: { "X-Tenant": "t1" } });
+  const r2 = await cachedQ.collect({ headers: { "X-Tenant": "t2" } });
+  const r3 = await cachedQ.collect({ headers: { "x-tenant": "t1" } });
+  assert.equal(r1.meta.cache, "none");
+  assert.equal(r2.meta.cache, "none", "different per-request headers must not hit another tenant's cache");
+  assert.equal(r3.meta.cache, "memory");
+  assert.equal(capturedHeaders.length - beforeHdrCalls, 2);
+
+  // Concurrent in-flight dedup must NOT coalesce different per-request headers!
+  let concurrentExecs = 0;
+  const slowDedupConn = await connect({
+    url: "http://127.0.0.1:8123",
+    transport: createDirectTransport({
+      url: "http://127.0.0.1:8123",
+      fetch: async (input, init) => {
+        const sql = typeof init?.body === "string" ? init.body : "";
+        if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+          return rwMock.mockFetch(input, init);
+        }
+        concurrentExecs++;
+        await new Promise((r) => setTimeout(r, 20));
+        return new Response(Buffer.from(arrow5), { status: 200 });
+      },
+    }),
+  });
+  const dq = slowDedupConn.attach(tbl.select("n")).cached("60s");
+  const [da, db] = await Promise.all([
+    dq.collect({ headers: { "X-Tenant": "A" } }),
+    dq.collect({ headers: { "X-Tenant": "B" } }),
+  ]);
+  assert.equal(concurrentExecs, 2, "concurrent requests with different headers must not deduplicate together");
+  assert.equal(da.meta.cache, "none");
+  assert.equal(db.meta.cache, "none");
+  await slowDedupConn.disconnect();
+  await rwConn.disconnect();
+
+  // readonly=1 skips unprobed per-query settings cleanly!
+  const roProbe: readonly (readonly [string, string, 0 | 1])[] = [
+    ["readonly", "1", 1],
+    ["wait_end_of_query", "0", 1],
+    ["output_format_arrow_compression_method", "none", 1],
+  ];
+  const roParams: URLSearchParams[] = [];
+  const roMock = createMockClickHouseFetch(roProbe);
+  const roConn = await connect({
+    url: "http://127.0.0.1:8123",
+    transport: createDirectTransport({
+      url: "http://127.0.0.1:8123",
+      fetch: async (input, init) => {
+        roParams.push(new URL(String(input)).searchParams);
+        return roMock.mockFetch(input, init);
+      },
+    }),
+  });
+  await roConn.attach(tbl.select("n")).collect({ settings: { unprobed_custom_knob: 42 } });
+  assert.equal(roParams[roParams.length - 1]!.has("unprobed_custom_knob"), false, "readonly=1 must skip unprobed per-query settings");
+  await roConn.disconnect();
+
+  // Compiler-required settings and budget/overflow guards always beat user settings!
+  const precProbe: readonly (readonly [string, string, 0 | 1])[] = [
+    ...rwProbe,
+    ["max_threads", "8", 0],
+    ["max_rows_to_read", "0", 0],
+    ["read_overflow_mode", "break", 0],
+  ];
+  const precMock = createMockClickHouseFetch(precProbe);
+  const precParams: URLSearchParams[] = [];
+  const precTr = createDirectTransport({
+    url: "http://127.0.0.1:8123",
+    settings: { max_threads: 16, read_overflow_mode: "break", max_rows_to_read: 999999 },
+    fetch: async (input, init) => {
+      precParams.push(new URL(String(input)).searchParams);
+      return precMock.mockFetch(input, init);
+    },
+  });
+  const precConn = await connect({
+    url: "http://127.0.0.1:8123",
+    settings: { max_threads: 16, read_overflow_mode: "break", max_rows_to_read: 999999 },
+    transport: precTr,
+  });
+  await precConn.attach(tbl.select("n")).collect({
+    budget: { maxScanRows: 100 },
+    settings: { max_rows_to_read: 999999, read_overflow_mode: "break" },
+  });
+  assert.equal(precParams[precParams.length - 1]!.get("max_rows_to_read"), "100", "budget guard must beat user settings");
+  assert.equal(precParams[precParams.length - 1]!.get("read_overflow_mode"), "throw", "overflow throw guard must beat user settings");
+  // Direct compiled.settings also wins over connect({ settings }) on the transport!
+  const compiledWithSetting = { ...tbl.select("n").sql(), settings: [["max_threads", "1"]] as const };
+  await precTr.execute({ queryId: "qid-comp-prec", query: compiledWithSetting, small: true });
+  assert.equal(precParams[precParams.length - 1]!.get("max_threads"), "1", "compiled.settings must win over user settings");
+  await precConn.disconnect();
+
+  // 2. P1: Unbuffered multi-block stream (5 rows received, initial summary result_rows=2) succeeds cleanly (no false-positive E-STREAM-TRUNCATED)!
+  const verifiedUnbuf = verifyResponsePayload({
+    status: 200,
+    exceptionCodeHeader: null,
+    exceptionTagHeader: null,
+    summaryHeader: '{"result_rows":"2"}',
+    body: arrow5,
+    codec: "arrow_uncompressed",
+    framed: false,
+    buffered: false,
+    queryId: "q-unbuf",
+  });
+  assert.equal(verifiedUnbuf.expectedRows, 2);
+  assert.equal(verifiedUnbuf.expectedRowsExact, false);
+
+  const multiConn = await connect({
+    url: "http://127.0.0.1:8123",
+    transport: createDirectTransport({
+      url: "http://127.0.0.1:8123",
+      fetch: async (input, init) => {
+        const sql = typeof init?.body === "string" ? init.body : "";
+        if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+          return rwMock.mockFetch(input, init);
+        }
+        return new Response(Buffer.from(arrow5), {
+          status: 200,
+          headers: { "x-clickhouse-summary": '{"result_rows":"2"}' },
+        });
+      },
+    }),
+  });
+  let streamedTotal = 0;
+  for await (const b of multiConn.attach(tbl.select("n")).stream()) streamedTotal += b.numRows;
+  assert.equal(streamedTotal, 5, "unbuffered multi-block stream with more rows than initial result_rows must not false-positive");
+  await multiConn.disconnect();
+
+  // 3. P1: Throwing onProgress inside progressTask NEVER produces unhandledRejection (collect, stream completion, and stream early-break)!
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const b64Arrow = Buffer.from(arrow5).toString("base64");
+    const framedProgProbe: readonly (readonly [string, string, 0 | 1])[] = [
+      ["framing_output_format", "none", 0],
+      ["output_format_arrow_compression_method", "none", 0],
+    ];
+    const progConn = await connect({
+      url: "http://127.0.0.1:8123",
+      transport: createDirectTransport({
+        url: "http://127.0.0.1:8123",
+        fetch: async (input, init) => {
+          const sql = typeof init?.body === "string" ? init.body : "";
+          if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+            return createMockClickHouseFetch(framedProgProbe).mockFetch(input, init);
+          }
+          const stream = new ReadableStream<Uint8Array>({
+            async start(ctrl) {
+              ctrl.enqueue(enc.encode(`{"packet":"progress","progress":{"read_rows":"1","result_rows":"0","elapsed_ns":"1000"}}\n`));
+              await new Promise((r) => setTimeout(r, 15));
+              ctrl.enqueue(enc.encode(`{"packet":"data","data":"${b64Arrow}"}\n`));
+              ctrl.enqueue(enc.encode(`{"packet":"progress","progress":{"read_rows":"5","result_rows":"5","elapsed_ns":"2000"}}\n`));
+              ctrl.close();
+            },
+          });
+          return new Response(stream, { status: 200 });
+        },
+      }),
+    });
+
+    // collect() rethrows callback error cleanly without unhandledRejection.
+    await assert.rejects(
+      () => progConn.attach(tbl.select("n")).collect({
+        onProgress: () => { throw new Error("boom-collect"); },
+      }),
+      /boom-collect/,
+    );
+    // stream() normal completion rethrows callback error cleanly.
+    await assert.rejects(async () => {
+      for await (const _ of progConn.attach(tbl.select("n")).stream({
+        onProgress: () => { throw new Error("boom-stream"); },
+      })) { /* drain */ }
+    }, /boom-stream/);
+    // stream() early break swallows progress error without unhandledRejection.
+    for await (const _ of progConn.attach(tbl.select("n")).stream({
+      onProgress: () => { throw new Error("boom-break"); },
+    })) {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(unhandled.length, 0, `unexpected unhandledRejection: ${String(unhandled[0])}`);
+    await progConn.disconnect();
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+
+  // 4. P2: validateUserSettings null-proto + FORBIDDEN_KEYS; KILL QUERY forwards safe per-request headers & caps query_id <= 128;
+  //    readChunkWithIdleTimeout aborts immediately; findExceptionBlock tail slice & strict tagless lengthOk!
+  const cleanSettings = validateUserSettings({ max_threads: 4 });
+  assert.equal(Object.getPrototypeOf(cleanSettings), null);
+  assert.throws(() => validateUserSettings(JSON.parse('{"__proto__":"1"}')), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => validateUserSettings({ constructor: "1" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => validateUserSettings({ prototype: "1" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  // KILL QUERY forwards safe per-request headers and ignores >128 char query IDs.
+  const killHdrs: Record<string, string>[] = [];
+  const killTr = createDirectTransport({
+    url: "http://127.0.0.1:8123",
+    retry: false,
+    fetch: async (_input, init) => {
+      const sql = typeof init?.body === "string" ? init.body : "";
+      if (sql.includes("system.settings")) {
+        return new Response(Buffer.from(encodeProbePayload([["cancel_http_readonly_queries_on_client_close", "0", 1]])), { status: 200 });
+      }
+      if (sql.startsWith("KILL QUERY")) {
+        killHdrs.push({ ...(init?.headers as Record<string, string>) });
+        return new Response("", { status: 200 });
+      }
+      return await new Promise<Response>((_res, rej) => {
+        init?.signal?.addEventListener("abort", () => rej(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+      });
+    },
+  });
+  await killTr.probe();
+  const ac1 = new AbortController();
+  setTimeout(() => ac1.abort(), 10);
+  await assert.rejects(() => killTr.execute({ queryId: "qid-hdr", query: tbl.select("n").sql(), small: true, signal: ac1.signal, headers: { "X-Routing": "shard-7" } }));
+  const ac2 = new AbortController();
+  setTimeout(() => ac2.abort(), 10);
+  await assert.rejects(() => killTr.execute({ queryId: "x".repeat(200), query: tbl.select("n").sql(), small: true, signal: ac2.signal }));
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(killHdrs.length, 1, "query IDs > 128 chars must not fire KILL QUERY");
+  assert.equal(killHdrs[0]!["x-routing"], "shard-7", "KILL QUERY must forward safe per-request headers");
+
+  // readChunkWithIdleTimeout rejects immediately on AbortController abort even when reader.read() hangs.
+  const hangReader = new ReadableStream<Uint8Array>({ start() {} }).getReader();
+  const readAc = new AbortController();
+  const t0 = Date.now();
+  setTimeout(() => readAc.abort(new Error("fast-abort")), 15);
+  await assert.rejects(
+    () => readChunkWithIdleTimeout(hangReader, 10_000, readAc),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-ABORTED",
+  );
+  assert.ok(Date.now() - t0 < 2000, "readChunkWithIdleTimeout must reject promptly on abort");
+  try { await hangReader.cancel(); } catch { /* ignore */ }
+
+  // findExceptionBlock: tagless fallback rejects wrong lengthOk (prevents data false positives), accepts exact lengthOk on >128 KiB tail.
+  const fakeTagless = enc.encode(`\r\n__exception__\r\nabcdefgh12345678\r\nCode: 1. fake\n999 abcdefgh12345678\r\n__exception__\r\n`);
+  assert.equal(findExceptionBlock(fakeTagless, null), null, "tagless fallback must require exact lengthOk");
+  const realMsg = "Code: 241. DB::Exception: OOM\n";
+  const realBlock = enc.encode(`\r\n__exception__\r\nabcdefgh12345678\r\n${realMsg}${realMsg.length} abcdefgh12345678\r\n__exception__\r\n`);
+  const huge = new Uint8Array(200_000 + realBlock.length);
+  huge.set(realBlock, 200_000);
+  assert.equal(findExceptionBlock(huge, null)?.lengthOk, true, "findExceptionBlock must detect exception in 128 KiB tail of large buffer");
+});
+
 
 

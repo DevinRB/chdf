@@ -1677,6 +1677,7 @@ const b1Connect: ConnectOptions = {
   logComment: "tenant=acme",
   headers: { "X-Tenant-Id": "acme" },
   settings: { max_threads: 4, use_query_cache: true },
+  cache: { memoryBytes: 1_000_000, persistent: true, identity: "user-123" },
 };
 const b1Exec: ExecOptions = {
   headerTimeout: "5s",
@@ -1717,6 +1718,8 @@ const b2HandlerOpts: import("./contracts").SealedHandlerOptions = {
   basePath: "/api/chdf",
   waitEndOfQuery: false,
   arrow: true,
+  maxBodyBytes: 512_000,
+  exposeUpstreamErrors: false,
   authorize: async (_req, ep) => {
     const alias: string = ep.alias;
     return alias ? { tenant: "acme" } : new Response("denied", { status: 403 });

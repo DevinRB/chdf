@@ -58,20 +58,42 @@ export function validateBudget(raw: unknown): QueryBudget {
   return Object.freeze(out) as QueryBudget;
 }
 
-/** Validate `connect({ cache })` options strictly (§11.2). */
-export function validateCacheOptions(raw: unknown): { readonly memoryBytes: number; readonly persistent: boolean } {
-  const obj = given(raw, "cache", "memoryBytes", "persistent");
+/** Validate `connect({ cache })` options strictly (§11.2, decision 0141). */
+export function validateCacheOptions(raw: unknown): {
+  readonly memoryBytes: number;
+  readonly persistent: boolean;
+  readonly identity?: string;
+} {
+  const obj = given(raw, "cache", "memoryBytes", "persistent", "identity");
   const memoryBytes = obj["memoryBytes"] === undefined ? DEFAULT_MEMORY_CACHE_BYTES : nonNegInt(obj["memoryBytes"], "cache.memoryBytes");
   if (obj["persistent"] !== undefined && typeof obj["persistent"] !== "boolean") {
     fail("E-TYPE", `cache.persistent must be a boolean, got ${typeof obj["persistent"]}.`);
   }
-  return { memoryBytes, persistent: obj["persistent"] === true };
+  let identity: string | undefined;
+  if (obj["identity"] !== undefined) {
+    if (typeof obj["identity"] !== "string" || !obj["identity"] || /[\0\r\n]/.test(obj["identity"])) {
+      fail("E-TYPE", "cache.identity must be a non-empty single-line string.");
+    }
+    identity = obj["identity"];
+  }
+  return { memoryBytes, persistent: obj["persistent"] === true, ...(identity !== undefined ? { identity } : {}) };
 }
 
-const tokenIds = new WeakMap<object, number>();
-let nextTokenId = 1;
+const tokenIds = new WeakMap<object, string>();
+let fallbackTokenSeq = 1;
 
-/** Derive an identity partition key from connection auth so two identities never share cached entries (§11.2). */
+function ephemeralTokenNonce(): string {
+  const c = (globalThis as { crypto?: { randomUUID?: () => string; getRandomValues?: (a: Uint8Array) => Uint8Array } }).crypto;
+  if (typeof c?.randomUUID === "function") return c.randomUUID();
+  if (typeof c?.getRandomValues === "function") {
+    const buf = new Uint8Array(16);
+    c.getRandomValues(buf);
+    return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${fallbackTokenSeq++}`;
+}
+
+/** Derive an identity partition key from connection auth so two identities never share cached entries (§11.2, decision 0141). */
 export function identityOfAuth(auth: Auth | undefined, explicit?: string): string {
   if (explicit !== undefined) return explicit;
   if (!auth) return "anonymous";
@@ -79,7 +101,7 @@ export function identityOfAuth(auth: Auth | undefined, explicit?: string): strin
   if ("headers" in auth) return `headers:${auth.headers.user}`;
   if ("token" in auth) {
     let id = tokenIds.get(auth.token);
-    if (id === undefined) tokenIds.set(auth.token, (id = nextTokenId++));
+    if (id === undefined) tokenIds.set(auth.token, (id = ephemeralTokenNonce()));
     return `token:${id}`;
   }
   return "anonymous";
@@ -175,10 +197,12 @@ export class MemoryCache<V> {
 interface OpfsWritable {
   write(data: Uint8Array | string): Promise<void>;
   close(): Promise<void>;
+  abort?(reason?: unknown): Promise<void>;
 }
 
 interface OpfsFileHandle {
   readonly kind?: "file";
+  readonly name?: string;
   getFile(): Promise<{
     readonly size?: number;
     readonly lastModified?: number;
@@ -193,6 +217,40 @@ interface OpfsDirectoryHandle {
   getFileHandle(name: string, options?: { readonly create?: boolean }): Promise<OpfsFileHandle>;
   removeEntry(name: string, options?: { readonly recursive?: boolean }): Promise<void>;
   entries?(): AsyncIterableIterator<[string, unknown]>;
+  values?(): AsyncIterableIterator<unknown>;
+  [Symbol.asyncIterator]?(): AsyncIterableIterator<[string, unknown]>;
+}
+
+async function writeOpfsFile(handle: OpfsFileHandle, data: Uint8Array | string): Promise<void> {
+  const writer = await handle.createWritable();
+  try {
+    await writer.write(data);
+    await writer.close();
+  } catch (err) {
+    try {
+      await writer.abort?.(err);
+    } catch {
+      // Ignore secondary abort failures.
+    }
+    throw err;
+  }
+}
+
+async function* iterOpfsDir(dir: OpfsDirectoryHandle): AsyncIterableIterator<readonly [string, unknown]> {
+  if (typeof dir.entries === "function") {
+    for await (const pair of dir.entries()) yield pair;
+    return;
+  }
+  if (typeof dir[Symbol.asyncIterator] === "function") {
+    for await (const pair of dir[Symbol.asyncIterator]!()) yield pair;
+    return;
+  }
+  if (typeof dir.values === "function") {
+    for await (const handle of dir.values()) {
+      const name = handle && typeof (handle as { name?: unknown }).name === "string" ? (handle as { name: string }).name : undefined;
+      if (name !== undefined) yield [name, handle] as const;
+    }
+  }
 }
 
 const OPFS_DIR_NAME = "chdf-cache-v1";
@@ -276,10 +334,11 @@ export interface PersistentHit<M> {
 }
 
 /**
- * Identity-partitioned, opt-in OPFS persistent cache (§11.2, L10).
+ * Identity-partitioned, opt-in OPFS persistent cache (§11.2, L10, decision 0141).
  *
  * - Never touches `navigator.storage` until `prepare()` / `get()` / `set()` / `clear()` are called.
- * - Stores only a 128-bit identity hash marker; wipes all stored entries on identity change or `clear()` (`disconnect()`).
+ * - Stores only a 128-bit identity hash marker; wipes all stored entries whenever identity is changed, missing, or corrupt, or on `clear()` (`disconnect()`).
+ * - Serializes writes, evictions, and clears with an `#epoch` counter so an in-flight `set()` can never resurrect files after `clear()`.
  * - Hydrates tracked entry sizes on startup so `maxBytes` eviction holds accurately across reloads (decision 0134).
  * - Self-heals on expired, corrupt, or truncated entries by deleting them and returning a cache miss.
  */
@@ -288,6 +347,8 @@ export class PersistentCache {
   readonly #maxBytes: number;
   readonly #trackedSizes = new Map<string, number>();
   #trackedTotal = 0;
+  #epoch = 0;
+  #opQueue: Promise<void> = Promise.resolve();
   #dirPromise: Promise<OpfsDirectoryHandle | undefined> | undefined;
 
   constructor(identitySeed: string, maxBytes: number = DEFAULT_MEMORY_CACHE_BYTES) {
@@ -295,60 +356,90 @@ export class PersistentCache {
     this.#maxBytes = Math.max(0, maxBytes);
   }
 
-  /** Initialize the OPFS cache directory and wipe prior entries if the connection identity changed (§11.2). */
-  async prepare(): Promise<void> {
-    await this.#ensureDir();
+  #enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.#opQueue.then(fn, fn);
+    this.#opQueue = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
   }
 
-  async #ensureDir(): Promise<OpfsDirectoryHandle | undefined> {
+  /** Initialize the OPFS cache directory and wipe prior entries if the connection identity changed or is missing (§11.2). */
+  async prepare(): Promise<void> {
+    const epoch = this.#epoch;
+    await this.#enqueue(async () => {
+      if (epoch !== this.#epoch) return;
+      await this.#ensureDir(epoch);
+    });
+  }
+
+  async #ensureDir(epoch: number): Promise<OpfsDirectoryHandle | undefined> {
+    if (epoch !== this.#epoch) return undefined;
     if (this.#dirPromise) return this.#dirPromise;
-    this.#dirPromise = (async () => {
+    let p: Promise<OpfsDirectoryHandle | undefined> | undefined;
+    p = (async () => {
       const root = await getOpfsRoot();
-      if (!root) return undefined;
+      if (!root || epoch !== this.#epoch) return undefined;
       try {
-        let dir = await root.getDirectoryHandle(OPFS_DIR_NAME, { create: true });
-        let storedIdentity: string | undefined;
+        let dir: OpfsDirectoryHandle | undefined;
+        let existed = false;
         try {
-          const idHandle = await dir.getFileHandle(OPFS_IDENTITY_FILE);
-          const file = await idHandle.getFile();
-          storedIdentity = (file.text ? await file.text() : utf8Dec.decode(await file.arrayBuffer())).trim();
+          dir = await root.getDirectoryHandle(OPFS_DIR_NAME, { create: false });
+          existed = true;
         } catch {
-          storedIdentity = undefined;
+          existed = false;
         }
-        if (storedIdentity !== undefined && storedIdentity !== this.#identityToken) {
-          // §11.2: identity changed — wipe all prior persistent entries before serving any reads.
+        let storedIdentity: string | undefined;
+        if (dir) {
           try {
-            await root.removeEntry(OPFS_DIR_NAME, { recursive: true });
+            const idHandle = await dir.getFileHandle(OPFS_IDENTITY_FILE);
+            const file = await idHandle.getFile();
+            storedIdentity = (file.text ? await file.text() : utf8Dec.decode(await file.arrayBuffer())).trim();
           } catch {
-            // Ignore concurrent removal.
+            storedIdentity = undefined;
           }
+        }
+        if (epoch !== this.#epoch) return undefined;
+        if (storedIdentity !== this.#identityToken) {
+          // §11.2: identity changed, missing, or corrupt — wipe all prior persistent entries before serving any reads.
+          if (existed) {
+            try {
+              await root.removeEntry(OPFS_DIR_NAME, { recursive: true });
+            } catch {
+              // Ignore concurrent removal.
+            }
+          }
+          if (epoch !== this.#epoch) return undefined;
           this.#trackedSizes.clear();
           this.#trackedTotal = 0;
           dir = await root.getDirectoryHandle(OPFS_DIR_NAME, { create: true });
-          storedIdentity = undefined;
-        }
-        if (storedIdentity !== this.#identityToken) {
           const idHandle = await dir.getFileHandle(OPFS_IDENTITY_FILE, { create: true });
-          const writer = await idHandle.createWritable();
-          await writer.write(this.#identityToken);
-          await writer.close();
-        } else {
-          await this.#hydrateTracked(dir);
+          await writeOpfsFile(idHandle, this.#identityToken);
+          if (epoch !== this.#epoch) return undefined;
+        } else if (dir) {
+          await this.#hydrateTracked(dir, epoch);
+          if (epoch !== this.#epoch) return undefined;
         }
         return dir;
       } catch {
+        if (this.#dirPromise === p) this.#dirPromise = undefined;
         return undefined;
       }
     })();
-    return this.#dirPromise;
+    this.#dirPromise = p;
+    return p;
   }
 
   /** Hydrate `#trackedSizes` and `#trackedTotal` from pre-existing OPFS entry files in oldest-first order (decision 0134). */
-  async #hydrateTracked(dir: OpfsDirectoryHandle): Promise<void> {
-    if (typeof dir.entries !== "function") return;
+  async #hydrateTracked(dir: OpfsDirectoryHandle, epoch: number): Promise<void> {
+    if (typeof dir.entries !== "function" && typeof dir[Symbol.asyncIterator] !== "function" && typeof dir.values !== "function") {
+      return;
+    }
     const found: { readonly name: string; readonly size: number; readonly mtime: number }[] = [];
     try {
-      for await (const [name, handle] of dir.entries()) {
+      for await (const [name, handle] of iterOpfsDir(dir)) {
+        if (epoch !== this.#epoch) return;
         if (!OPFS_ENTRY_RE.test(name)) continue;
         try {
           const fileHandle =
@@ -366,6 +457,7 @@ export class PersistentCache {
     } catch {
       return;
     }
+    if (epoch !== this.#epoch) return;
     found.sort((a, b) => (a.mtime !== b.mtime ? a.mtime - b.mtime : a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     this.#trackedSizes.clear();
     this.#trackedTotal = 0;
@@ -374,6 +466,7 @@ export class PersistentCache {
       this.#trackedTotal += item.size;
     }
     while (this.#trackedTotal > this.#maxBytes) {
+      if (epoch !== this.#epoch) return;
       const oldest = this.#trackedSizes.keys().next();
       if (oldest.done) break;
       await this.#removeQuiet(dir, oldest.value);
@@ -381,13 +474,17 @@ export class PersistentCache {
   }
 
   async get<M>(cacheKey: string, nowMs: number): Promise<PersistentHit<M> | undefined> {
-    const dir = await this.#ensureDir();
-    if (!dir) return undefined;
+    const epoch = this.#epoch;
+    await this.#opQueue;
+    if (epoch !== this.#epoch) return undefined;
+    const dir = await this.#ensureDir(epoch);
+    if (!dir || epoch !== this.#epoch) return undefined;
     const kHash = keyHashHex(cacheKey);
     const fileName = `e_${kHash}.bin`;
     try {
       const handle = await dir.getFileHandle(fileName);
       const buf = new Uint8Array(await (await handle.getFile()).arrayBuffer());
+      if (epoch !== this.#epoch) return undefined;
       if (buf.byteLength < 8) {
         await this.#removeQuiet(dir, fileName);
         return undefined;
@@ -415,7 +512,7 @@ export class PersistentCache {
         return undefined;
       }
       const payload = buf.slice(8 + headerLen);
-      this.#touchTracked(fileName, buf.byteLength);
+      if (epoch === this.#epoch) this.#touchTracked(fileName, buf.byteLength);
       return { meta: unpackTagged(header.meta) as M, payload };
     } catch {
       return undefined;
@@ -424,58 +521,68 @@ export class PersistentCache {
 
   async set<M>(cacheKey: string, meta: M, payload: Uint8Array, expiresAt: number): Promise<void> {
     if (this.#maxBytes <= 0 || payload.byteLength > this.#maxBytes) return;
-    const dir = await this.#ensureDir();
-    if (!dir) return;
-    const kHash = keyHashHex(cacheKey);
-    const fileName = `e_${kHash}.bin`;
-    try {
-      const headerBytes = utf8Enc.encode(JSON.stringify({ v: 1, keyHash: kHash, expiresAt, meta: packTagged(meta) }));
-      const totalLen = 8 + headerBytes.byteLength + payload.byteLength;
-      if (totalLen > this.#maxBytes) return;
+    const epoch = this.#epoch;
+    await this.#enqueue(async () => {
+      if (epoch !== this.#epoch) return;
+      const dir = await this.#ensureDir(epoch);
+      if (!dir || epoch !== this.#epoch) return;
+      const kHash = keyHashHex(cacheKey);
+      const fileName = `e_${kHash}.bin`;
+      try {
+        const headerBytes = utf8Enc.encode(JSON.stringify({ v: 1, keyHash: kHash, expiresAt, meta: packTagged(meta) }));
+        const totalLen = 8 + headerBytes.byteLength + payload.byteLength;
+        if (totalLen > this.#maxBytes) return;
 
-      const prevSize = this.#trackedSizes.get(fileName);
-      if (prevSize !== undefined) {
-        this.#trackedSizes.delete(fileName);
-        this.#trackedTotal -= prevSize;
+        const prevSize = this.#trackedSizes.get(fileName);
+        if (prevSize !== undefined) {
+          this.#trackedSizes.delete(fileName);
+          this.#trackedTotal -= prevSize;
+        }
+        while (this.#trackedTotal + totalLen > this.#maxBytes) {
+          if (epoch !== this.#epoch) return;
+          const oldest = this.#trackedSizes.keys().next();
+          if (oldest.done) break;
+          const oldName = oldest.value;
+          const oldSize = this.#trackedSizes.get(oldName)!;
+          this.#trackedSizes.delete(oldName);
+          this.#trackedTotal -= oldSize;
+          await this.#removeQuiet(dir, oldName);
+        }
+        if (epoch !== this.#epoch) return;
+
+        const out = new Uint8Array(totalLen);
+        out.set(OPFS_MAGIC, 0);
+        new DataView(out.buffer).setUint32(4, headerBytes.byteLength, false);
+        out.set(headerBytes, 8);
+        out.set(payload, 8 + headerBytes.byteLength);
+
+        const handle = await dir.getFileHandle(fileName, { create: true });
+        await writeOpfsFile(handle, out);
+        if (epoch === this.#epoch) this.#touchTracked(fileName, totalLen);
+      } catch {
+        // Storage quota or permission failures degrade cleanly without breaking queries.
       }
-      while (this.#trackedTotal + totalLen > this.#maxBytes) {
-        const oldest = this.#trackedSizes.keys().next();
-        if (oldest.done) break;
-        const oldName = oldest.value;
-        const oldSize = this.#trackedSizes.get(oldName)!;
-        this.#trackedSizes.delete(oldName);
-        this.#trackedTotal -= oldSize;
-        await this.#removeQuiet(dir, oldName);
-      }
-
-      const out = new Uint8Array(totalLen);
-      out.set(OPFS_MAGIC, 0);
-      new DataView(out.buffer).setUint32(4, headerBytes.byteLength, false);
-      out.set(headerBytes, 8);
-      out.set(payload, 8 + headerBytes.byteLength);
-
-      const handle = await dir.getFileHandle(fileName, { create: true });
-      const writer = await handle.createWritable();
-      await writer.write(out);
-      await writer.close();
-      this.#touchTracked(fileName, totalLen);
-    } catch {
-      // Storage quota or permission failures degrade cleanly without breaking queries.
-    }
+    });
   }
 
   /** Clear all persisted cache entries (§11.2: called on `disconnect()`). */
   async clear(): Promise<void> {
+    this.#epoch++;
     this.#dirPromise = undefined;
     this.#trackedSizes.clear();
     this.#trackedTotal = 0;
-    const root = await getOpfsRoot();
-    if (!root) return;
-    try {
-      await root.removeEntry(OPFS_DIR_NAME, { recursive: true });
-    } catch {
-      // Directory may not exist yet.
-    }
+    await this.#enqueue(async () => {
+      this.#dirPromise = undefined;
+      this.#trackedSizes.clear();
+      this.#trackedTotal = 0;
+      const root = await getOpfsRoot();
+      if (!root) return;
+      try {
+        await root.removeEntry(OPFS_DIR_NAME, { recursive: true });
+      } catch {
+        // Directory may not exist yet.
+      }
+    });
   }
 
   #touchTracked(fileName: string, size: number): void {

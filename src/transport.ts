@@ -67,8 +67,9 @@ export function decodeBase64Strict(b64: string): Uint8Array | null {
 
 // ---- Request option validation helpers (decision 0134) ----------------------
 
-const KILL_QUERY_ID_RE = /^[A-Za-z0-9._-]+$/;
+const KILL_QUERY_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const SETTING_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const FORBIDDEN_SETTING_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const RESERVED_SETTINGS = new Set([
   "query",
   "query_id",
@@ -98,10 +99,10 @@ export function validateUserSettings(raw: unknown, label = "settings"): Readonly
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     fail("E-TYPE", `${label} must be a plain object mapping setting names to string, number, or boolean values.`);
   }
-  const out: Record<string, string> = {};
+  const out = Object.create(null) as Record<string, string>;
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     if (v === undefined) continue;
-    if (!SETTING_NAME_RE.test(k) || k.startsWith("param_")) {
+    if (FORBIDDEN_SETTING_KEYS.has(k) || !SETTING_NAME_RE.test(k) || k.startsWith("param_")) {
       fail("E-TYPE", `Invalid ClickHouse setting name ${JSON.stringify(k)} in ${label}.`);
     }
     if (RESERVED_SETTINGS.has(k)) {
@@ -297,6 +298,7 @@ export function verifyResponsePayload(input: {
 }): {
   readonly payload: Uint8Array;
   readonly expectedRows: number | null;
+  readonly expectedRowsExact: boolean;
   readonly progress: readonly QueryProgress[];
   readonly summary?: { readonly elapsedMs?: number; readonly rowsRead?: bigint; readonly bytesRead?: bigint };
 } {
@@ -307,6 +309,7 @@ export function verifyResponsePayload(input: {
 
   let payload = input.body;
   let expectedRows: number | null = null;
+  let expectedRowsExact = false;
   let progress: readonly QueryProgress[] = [];
 
   if (input.framed) {
@@ -317,6 +320,7 @@ export function verifyResponsePayload(input: {
     if (unframed.lastPacket !== "progress" || unframed.finalResultRows === null) fail("E-STREAM-TRUNCATED", "Framed stream ended without its terminal progress packet (§9.4 rule 4).", { retryable: true });
     payload = unframed.payload;
     expectedRows = unframed.finalResultRows;
+    expectedRowsExact = true;
     progress = unframed.progress;
   } else {
     // Rule 5: Tag block scan (by header tag or structural fallback).
@@ -330,22 +334,31 @@ export function verifyResponsePayload(input: {
     if (bad) fail("E-STREAM-TRUNCATED", bad, { retryable: true });
   }
 
-  // Rule 7: Summary header row count (valid only under wait_end_of_query=1 buffering) & stats.
+  // Rule 7: Summary header row count (exact only under wait_end_of_query=1 buffering; lower-bound when unbuffered) & stats.
   let summary: { readonly elapsedMs?: number; readonly rowsRead?: bigint; readonly bytesRead?: bigint } | undefined;
   const isBuffered = input.buffered ?? (!input.framed && (input.codec === "row_binary" || input.codec === "json_compact"));
   const hdr = parseSummaryHeader(input.summaryHeader);
   if (hdr) {
-    if (!input.framed && hdr.resultRows !== undefined && (isBuffered || hdr.resultRows > 0)) expectedRows = hdr.resultRows;
+    if (!input.framed && hdr.resultRows !== undefined) {
+      if (isBuffered) {
+        expectedRows = hdr.resultRows;
+        expectedRowsExact = true;
+      } else if (hdr.resultRows > 0) {
+        expectedRows = hdr.resultRows;
+        expectedRowsExact = false;
+      }
+    }
     summary = hdr.summary;
   }
   if (!summary && progress.length) summary = summaryFromProgress(progress[progress.length - 1]!);
 
-  return { payload, expectedRows, progress, ...(summary ? { summary } : {}) };
+  return { payload, expectedRows, expectedRowsExact, progress, ...(summary ? { summary } : {}) };
 }
 
 /** Extended response metadata carried alongside TransportResponse when available. */
 export interface WireResponseMeta {
   expectedRows: number | null;
+  expectedRowsExact?: boolean;
   summary?: { readonly elapsedMs?: number; readonly rowsRead?: bigint; readonly bytesRead?: bigint };
 }
 
@@ -444,7 +457,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
   let probeSeq = 0;
   const killedIds = new Set<string>();
 
-  const fireKillQuery = (queryId: string): void => {
+  const fireKillQuery = (queryId: string, reqHeaders?: Readonly<Record<string, string>>): void => {
     if (!KILL_QUERY_ID_RE.test(queryId) || killedIds.has(queryId)) return;
     killedIds.add(queryId);
     if (killedIds.size > 256) {
@@ -453,6 +466,8 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
     }
     const killCtrl = new AbortController();
     const timer = setTimeout(() => killCtrl.abort(), KILL_QUERY_TIMEOUT_MS);
+    (timer as { unref?: () => void }).unref?.();
+    const killHeaders = reqHeaders ?? baseHeaders;
     void (async () => {
       try {
         const req = await encodeHttpRequest({
@@ -460,7 +475,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
           sql: "KILL QUERY WHERE query_id = {qid:String} ASYNC",
           params: { qid: queryId },
           auth: options.auth,
-          ...(baseHeaders ? { headers: baseHeaders } : {}),
+          ...(killHeaders ? { headers: killHeaders } : {}),
         });
         const res = await doFetch(req.url, {
           method: req.method,
@@ -494,6 +509,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
     readonly headerTimeoutMs?: number;
     readonly totalTimeoutMs?: number;
     readonly allowKillQuery: boolean;
+    readonly headers?: Readonly<Record<string, string>>;
   }): Promise<FetchAttemptResult> {
     const totalController = new AbortController();
     const onOuterAbort = () => totalController.abort(cfg.outerSignal?.reason);
@@ -539,7 +555,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         const onAttemptAbort = () => {
           if (cfg.allowKillQuery && inFlightOnServer && probedCaps?.cancel === "kill-query") {
             inFlightOnServer = false;
-            fireKillQuery(attemptQueryId);
+            fireKillQuery(attemptQueryId, cfg.headers);
           }
         };
         attemptController.signal.addEventListener("abort", onAttemptAbort, { once: true });
@@ -737,7 +753,9 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
       const totalTimeoutMs =
         request.timeout !== undefined ? parseOptionalTimeoutMs(request.timeout) : defaultTotalTimeoutMs;
 
-      const sqlWithFormat = /\bFORMAT\s+\w+\s*$/i.test(q.wireSql) ? q.wireSql : `${q.wireSql} FORMAT ${format}`;
+      const sqlWithFormat = /\bFORMAT\s+\w+\s*;?\s*$/i.test(q.wireSql)
+        ? q.wireSql.replace(/;\s*$/, "")
+        : `${q.wireSql.replace(/;\s*$/, "")}\nFORMAT ${format}`;
       const params = wireParams({ params: q.params, unbound: q.unbound });
 
       const attempt = await fetchWithRetry({
@@ -746,6 +764,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         ...(headerTimeoutMs !== undefined ? { headerTimeoutMs } : {}),
         ...(totalTimeoutMs !== undefined ? { totalTimeoutMs } : {}),
         allowKillQuery: true,
+        ...(mergedHeaders ? { headers: mergedHeaders } : {}),
         buildRequest: (attemptQueryId) =>
           encodeHttpRequest({
             baseUrl,
@@ -791,7 +810,11 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
             batches: oneBatch(),
             ...(singleProgress ? { progress: singleProgress } : {}),
           });
-          responseMeta.set(out, { expectedRows: verified.expectedRows, ...(verified.summary ? { summary: verified.summary } : {}) });
+          responseMeta.set(out, {
+            expectedRows: verified.expectedRows,
+            expectedRowsExact: verified.expectedRowsExact,
+            ...(verified.summary ? { summary: verified.summary } : {}),
+          });
           return out;
         }
 
@@ -800,6 +823,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         const initialExpectedRows = !framed && parsedSum?.resultRows !== undefined && parsedSum.resultRows > 0 ? parsedSum.resultRows : null;
         const metaBox: WireResponseMeta = {
           expectedRows: initialExpectedRows,
+          expectedRowsExact: false,
           ...(parsedSum?.summary ? { summary: parsedSum.summary } : {}),
         };
         const pQueue = framed || hdrProgress ? createProgressQueue() : undefined;
@@ -857,6 +881,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
               if (pendingText.length > 0) fail("E-STREAM-TRUNCATED", "Framed response failed verification: the last line of the framed stream has no newline.", { retryable: true });
               if (lastPacket !== "progress" || finalResultRows === null) fail("E-STREAM-TRUNCATED", "Framed stream ended without its terminal progress packet (§9.4 rule 4).", { retryable: true });
               metaBox.expectedRows = finalResultRows;
+              metaBox.expectedRowsExact = true;
             } else {
               const block = findExceptionBlock(tail, tag);
               if (block) throwServer(block.message, attemptQueryId);

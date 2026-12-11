@@ -33,19 +33,23 @@ function one(type: string, value: Canonical): unknown {
   const array = /^Array\((.*)\)$/.exec(type);
   if (typeof value !== "string") {
     const item = array ? array[1]! : type;
-    const inner = /^Nullable\((.*)\)$/.exec(item)?.[1] ?? item;
     if (/^Float/.test(item) && value.includes(null)) notYet(`NULL in a list bound as ${type}`);
-    if (/^(U?Int|Float|Decimal|Bool)/.test(inner)) return `[${value.map((v) => (v === null ? "NULL" : String(v))).join(",")}]`;
-    return value.map((v) => one(inner, v));
+    let itemD = parseDtype(item);
+    while (itemD.kind === "nullable" || itemD.kind === "lowCardinality" || itemD.kind === "simpleAggregateFunction") itemD = itemD.inner;
+    if (itemD.kind === "int" || itemD.kind === "float" || itemD.kind === "decimal" || itemD.kind === "bool") {
+      return `[${value.map((v) => (v === null ? "NULL" : String(v))).join(",")}]`;
+    }
+    return value.map((v) => one(item, v));
   }
-  const precise = /^DateTime64\((\d)/.exec(type);
-  if (precise) return instantWire(BigInt(value), Number(precise[1]));
-  if (type.startsWith("DateTime")) return instantWire(BigInt(value), 0);
-  if (type === "Date" || type === "Date32") {
+  let d = parseDtype(type);
+  while (d.kind === "nullable" || d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") d = d.inner;
+  if (d.kind === "datetime64") return instantWire(BigInt(value), d.precision);
+  if (d.kind === "datetime") return instantWire(BigInt(value), 0);
+  if (d.kind === "date") {
     const days = BigInt(value);
-    const d = civilDate(days);
-    if (daysFromCivil(d.year, d.month, d.day) !== days) fail("E-TYPE", `Bound date ${value} failed calendar round-trip.`);
-    return d.text;
+    const cd = civilDate(days);
+    if (daysFromCivil(cd.year, cd.month, cd.day) !== days) fail("E-TYPE", `Bound date ${value} failed calendar round-trip.`);
+    return cd.text;
   }
   return value;
 }
@@ -154,17 +158,30 @@ export interface EncodedHttpRequest {
   readonly multipart: boolean;
 }
 
+const FORBIDDEN_HEADER_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+const checkAuthStr = (v: unknown, label: string): string => {
+  if (typeof v !== "string" || /[\r\n\0]/.test(v)) {
+    fail("E-TYPE", `${label} must be a single-line string without CR, LF, or NUL.`);
+  }
+  return v;
+};
+
 /** Build §9.2 headers-only authentication headers (never URL credentials). */
 export async function authHeaders(auth?: Auth): Promise<Record<string, string>> {
-  const headers: Record<string, string> = {};
+  const headers = Object.create(null) as Record<string, string>;
   if (auth) {
     if ("basic" in auth) {
-      headers["authorization"] = `Basic ${base64Utf8(`${auth.basic.user}:${auth.basic.password}`)}`;
+      const user = checkAuthStr(auth.basic.user, "auth.basic.user");
+      const password = checkAuthStr(auth.basic.password, "auth.basic.password");
+      headers["authorization"] = `Basic ${base64Utf8(`${user}:${password}`)}`;
     } else if ("headers" in auth) {
-      headers["x-clickhouse-user"] = auth.headers.user;
-      headers["x-clickhouse-key"] = auth.headers.key;
+      headers["x-clickhouse-user"] = checkAuthStr(auth.headers.user, "auth.headers.user");
+      headers["x-clickhouse-key"] = checkAuthStr(auth.headers.key, "auth.headers.key");
     } else if ("token" in auth) {
-      headers["authorization"] = `Bearer ${await auth.token()}`;
+      const tok = checkAuthStr(await auth.token(), "auth.token()");
+      if (!tok) fail("E-TYPE", "auth.token() must return a non-empty string.");
+      headers["authorization"] = `Bearer ${tok}`;
     }
   }
   return headers;
@@ -189,13 +206,13 @@ export function validateHeaders(raw: unknown, label = "headers"): Readonly<Recor
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     fail("E-TYPE", `${label} must be a plain object mapping header names to strings.`);
   }
-  const out: Record<string, string> = {};
+  const out = Object.create(null) as Record<string, string>;
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     if (v === undefined) continue;
-    if (!HEADER_NAME_RE.test(k)) {
+    const lower = k.toLowerCase();
+    if (FORBIDDEN_HEADER_KEYS.has(k) || FORBIDDEN_HEADER_KEYS.has(lower) || !HEADER_NAME_RE.test(k)) {
       fail("E-TYPE", `Invalid HTTP header name ${JSON.stringify(k)} in ${label}.`);
     }
-    const lower = k.toLowerCase();
     if (RESERVED_HEADERS.has(lower)) {
       fail("E-TYPE", `Header ${JSON.stringify(k)} is managed by chdf and cannot be set in ${label}.`, {
         suggestion: "Use ConnectOptions.auth for credentials; content-type and compression headers are managed automatically.",

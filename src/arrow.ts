@@ -2287,10 +2287,38 @@ function joinParts(parts: readonly Uint8Array[]): Uint8Array {
   return out;
 }
 
+function parseDictBatchHeader(msg: Uint8Array, metaLength: number): { readonly id: bigint; readonly isDelta: boolean } | null {
+  const meta = 8;
+  const metaEnd = meta + metaLength;
+  if (metaEnd > msg.byteLength || metaLength < 4) return null;
+  const view = new DataView(msg.buffer, msg.byteOffset, msg.byteLength);
+  const table = meta + view.getUint32(meta, true);
+  if (table < meta || table + 4 > metaEnd) return null;
+  const vtable = table - view.getInt32(table, true);
+  if (vtable < meta || vtable + 4 > metaEnd) return null;
+  const vtableLen = view.getUint16(vtable, true);
+  if (vtableLen < 4 || vtable + vtableLen > metaEnd) return null;
+  // Message field 2 (`header` table offset) sits at vtable + 4 + 2 * 2 = vtable + 8.
+  const f2 = 8 < vtableLen ? view.getUint16(vtable + 8, true) : 0;
+  if (!f2 || table + f2 + 4 > metaEnd) return null;
+  const dTable = table + f2 + view.getUint32(table + f2, true);
+  if (dTable < meta || dTable + 4 > metaEnd) return null;
+  const dVtable = dTable - view.getInt32(dTable, true);
+  if (dVtable < meta || dVtable + 4 > metaEnd) return null;
+  const dVtableLen = view.getUint16(dVtable, true);
+  if (dVtableLen < 4 || dVtable + dVtableLen > metaEnd) return null;
+  const idOff = 4 < dVtableLen ? view.getUint16(dVtable + 4, true) : 0;
+  const deltaOff = 8 < dVtableLen ? view.getUint16(dVtable + 8, true) : 0;
+  const id = idOff && dTable + idOff + 8 <= metaEnd ? view.getBigInt64(dTable + idOff, true) : 0n;
+  const isDelta = deltaOff && dTable + deltaOff + 1 <= metaEnd ? view.getUint8(dTable + deltaOff) !== 0 : false;
+  return { id, isDelta };
+}
+
 export function createArrowBatchDecoder(meta: ResultMeta, expected?: readonly ResultColumn[]) {
   let buf: Uint8Array = new Uint8Array(0);
   let schemaMsg: Uint8Array | undefined;
-  const dictMsgs: Uint8Array[] = [];
+  const dictById = new Map<bigint, Uint8Array[]>();
+  const extraDicts: Uint8Array[] = [];
   let seenEos = false;
   let invalidMsg: string | undefined;
 
@@ -2310,9 +2338,25 @@ export function createArrowBatchDecoder(meta: ResultMeta, expected?: readonly Re
         if (m.kind === "schema") {
           schemaMsg = slice.slice();
         } else if (m.kind === "dictionary") {
-          dictMsgs.push(slice.slice());
+          const copy = slice.slice();
+          const info = parseDictBatchHeader(copy, m.metaLength);
+          if (info) {
+            if (info.isDelta) {
+              const prev = dictById.get(info.id);
+              if (prev) prev.push(copy);
+              else dictById.set(info.id, [copy]);
+            } else {
+              dictById.set(info.id, [copy]);
+            }
+          } else {
+            extraDicts.push(copy);
+          }
         } else if (m.kind === "batch" && schemaMsg) {
-          const single = joinParts([schemaMsg, ...dictMsgs, slice, ARROW_EOS]);
+          const parts: Uint8Array[] = [schemaMsg];
+          for (const list of dictById.values()) for (const d of list) parts.push(d);
+          for (const d of extraDicts) parts.push(d);
+          parts.push(slice, ARROW_EOS);
+          const single = joinParts(parts);
           out.push(decodeArrowStream(single, meta, expected));
         }
         consumed = m.next;
