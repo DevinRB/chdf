@@ -17,7 +17,7 @@ Typed data models and analytics over ClickHouse in TypeScript and JavaScript.
   byCounty.pipe(rollup({ by: ["type"] })); // recomputes sum(price) / count(), not avg(avgPrice)
   ```
 
-- **One query moves from exploration to a sealed production bundle.** Prototype with `db.default.uk_price_paid...collect()`, promote shared metrics with `createModel()`, and run `chdf seal` so browser apps import only `@chdf/chdf/sealed` (~19.8 kB gzipped, zero SQL or compiler in the client).
+- **One query moves from exploration to a sealed production bundle.** Prototype with `db.default.uk_price_paid...collect()`, promote shared metrics with `createModel()`, and run `chdf seal` so browser apps import only `@chdf/chdf/sealed` (~30.4 kB gzipped, zero SQL or compiler in the client).
 
 `0.2.0-beta.2` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Interactive Playground](https://devinrb.github.io/chdf/)
 
@@ -117,7 +117,7 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
 
 - **Consistent results across ClickHouse settings (L9).** Lowered `SELECT` queries normalize empty sums (`0`), floating-point division, NULL ordering, and join nullability regardless of session settings — verified nightly across 22 server/profile cells covering ClickHouse 26.8 LTS and the newest release.
 
-- **Exploration to sealed production.** Promote shared metrics with `createModel()`, freeze reviewed chains at build time with `chdf seal`, and execute content-addressed queries from `@chdf/chdf/sealed` (~19.8 kB gzipped, zero SQL or compiler in browser bundles):
+- **Exploration to sealed production.** Promote shared metrics with `createModel()`, freeze reviewed chains at build time with `chdf seal`, and execute content-addressed queries from `@chdf/chdf/sealed` (~30.4 kB gzipped, zero SQL or compiler in browser bundles):
 
   ```ts
   // chdf seal ./queries.ts --target endpoints --out ./sealed
@@ -127,15 +127,16 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
 
 ## Entry points and CLI
 
-All 337 / 337 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0133](decisions/0133-frame-tap-and-multipack-demo.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
+All 351 / 351 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0141](decisions/0141-post-wave-c-security-and-transport-hardening.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
 
 | Entry point | Purpose | Gzipped |
 | :-- | :-- | --: |
-| `@chdf/chdf` | Core typed query DSL, SQL compiler, `connect()`, `ArrowStream` + LZ4 codec, `createModel`/`summarize`/`rollup`/`fromRequest`, `toLocal`, `toSource`/`parseSource`, `ts` & `exact` packs, `dictGet`, causal checks, and query ledger | ~214 kB full (tree-shakeable) |
-| `@chdf/chdf/sealed` | Compiler-free, Arrow-free browser runtime for sealed manifests, parameter binding, and endpoint transport | ~20.3 kB |
-| `@chdf/chdf/arrow` | Standalone `ArrowStream` codec (`@uwdata/flechette`) and framing utilities for opting `@chdf/chdf/sealed` into Arrow without pulling the compiler | ~30.6 kB |
-| `@chdf/chdf/seal` | Build-time sealing (`seal`, `pruneHashes`) emitting manifests and server artifacts (`handlers`, `endpoints`, `views`, `direct`) | Node only |
-| `@chdf/chdf/guide` | Optional DSL reference & plain-English function explanations (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) covering core + all optional packs, rendered from [`spec/data/`](spec/data/) (0 B in core) | ~33.8 kB |
+| `@chdf/chdf` | Core typed query DSL, SQL compiler, `connect()`, `ArrowStream` + LZ4/Zstd codec, `createModel`/`summarize`/`rollup`/`fromRequest`, `toLocal`, `toSource`/`parseSource`, `ts` & `exact` packs, `dictGet`, causal checks, and query ledger | ~249 kB full (tree-shakeable) |
+| `@chdf/chdf/sealed` | Compiler-free, Arrow-free, Node-free runtime for sealed manifests, parameter binding, endpoint transport, and zero-dependency Web-Fetch server gateway (`createSealedHandler`) | ~30.4 kB |
+| `@chdf/chdf/arrow` | Standalone `ArrowStream` codec (`@uwdata/flechette`) with framing checks and pure-TS LZ4 & Zstd decompression for opting `@chdf/chdf/sealed` into Arrow without pulling the compiler | ~35.7 kB |
+| `@chdf/chdf/seal` | Build-time sealing (`seal`, `pruneHashes`) emitting manifests and server artifacts (`handlers`, `endpoints`, `views`, `direct`, zero `node:*`) | build-time |
+| `@chdf/chdf/guide` | Optional DSL reference & plain-English function explanations (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) covering core docs only, rendered from [`spec/data/`](spec/data/) (0 B in core) | ~30.2 kB |
+| `@chdf/chdf/guide/packs` | Optional pack documentation catalog registering all 7 domain packs (`qf`, `macro`, `futures`, `otel`, `analytics`, `genai`, `ops`) into `@chdf/chdf/guide`'s `guide()`, `help()`, and `searchDocs()` | ~7.3 kB |
 | `@chdf/chdf/packs/qf` | Quantitative finance, fixed-income, credit & portfolio analytics pack (`qf.*`: Black-Scholes, Greeks, IV/YTM/Z-spread solvers, bond duration/convexity, credit triangle/Merton PD & inversion, vol-target & risk-parity weights, portfolio returns, VaR/CVaR/CAGR, stress grids, drawdowns, Sharpe/Sortino/Calmar/IR) | optional subpath |
 | `@chdf/chdf/packs/macro` | Macro-fundamentals, regimes & debt-cycles pack (`macro.*`: point-in-time vintage alignment, vintage/balance-sheet roles, macro surprises & 4-quadrant regimes, debt dynamics & BIS DSR, maturity walls, credit fundamentals, Fisher/breakeven inflation, CME FedWatch, FX carry & conversion) | optional subpath |
 | `@chdf/chdf/packs/futures` | Multi-expiry futures curves, commodity spreads & CME rates/Treasury basis pack (`futures.*`: roll/convenience yield, causal continuous returns, Panama display shift, crack/soybean/oilshare/cattle/spark/dark spreads, SOFR futures, Treasury basis & CTD, seasonal z-score, CFTC COT index) | optional subpath |
@@ -186,7 +187,7 @@ CLI commands (`src/cli.ts`, shipped as `chdf`, or run via `npx @chdf/chdf <comma
 
 ## Interactive Playground
 
-Try the [live interactive Playground](https://devinrb.github.io/chdf/) in your browser, or run it locally with Monaco TypeScript autocomplete (backed by `chdf pull` declarations), an 11-step walkthrough (**Explore & Research → Declarative → Stamp & Publish → Domain Packs** with guided **`@chdf/chdf/packs/qf`**, **`@chdf/chdf/packs/macro`**, **`@chdf/chdf/packs/futures`**, and **`@chdf/chdf/packs/otel`** lessons plus 14 standalone recipes), and live execution against the public [ClickHouse Playground](https://clickhouse.com/docs/get-started/sample-datasets/playground) (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows):
+Try the [live interactive Playground](https://devinrb.github.io/chdf/) in your browser, or run it locally with Monaco TypeScript autocomplete (backed by `chdf pull` declarations), an 11-step walkthrough (**Explore & Research → Declarative → Stamp & Publish → Domain Packs**) plus 18 standalone recipes covering all 7 optional packs (**`@chdf/chdf/packs/qf`**, **`@chdf/chdf/packs/macro`**, **`@chdf/chdf/packs/futures`**, **`@chdf/chdf/packs/otel`**, **`@chdf/chdf/packs/analytics`**, **`@chdf/chdf/packs/genai`**, and **`@chdf/chdf/packs/ops`**), and live execution against the public [ClickHouse Playground](https://clickhouse.com/docs/get-started/sample-datasets/playground) (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows):
 
 ```bash
 npm run build
@@ -194,7 +195,7 @@ npm --prefix demo ci
 npm run demo
 ```
 
-The Playground also supports an offline snapshot mode with zero external network traffic, **client-side local file import** (drag-and-drop or **Open File…** for `.csv`, `.tsv`, `.json`, `.ndjson`, `.jsonl`, and `.arrow` files straight into `toLocal()`, plus **CSV** / **JSON** result export), a local ClickHouse mode routed through `/ch-proxy`, and a live **Browser DevTools Console REPL** (`⌥⌘J` / `F12`) with `db`, `conn`, `qf`, `macro`, `futures`, `otel`, `help("wavg")`, `searchDocs(...)`, `fromCsv`/`toCsv`, `chdf.lastTable`, and every DSL builder pre-bound on `window` and `window.chdf`. `demo/dist/` uses relative (`./`) asset paths and requires no backend, so the same static output works with `npx serve demo/dist`, on GitHub Pages ([`.github/workflows/pages.yml`](.github/workflows/pages.yml)), or as a single file via `node demo/build.ts --standalone`. See [`demo/README.md`](demo/README.md) for flags, DevTools Console examples, and Playwright end-to-end checks.
+The Playground also supports an offline snapshot mode with zero external network traffic, **client-side local file import** (drag-and-drop or **Open File…** for `.csv`, `.tsv`, `.json`, `.ndjson`, `.jsonl`, and `.arrow` files straight into `toLocal()`, plus **CSV** / **JSON** result export), a local ClickHouse mode routed through `/ch-proxy`, and a live **Browser DevTools Console REPL** (`⌥⌘J` / `F12`) with `db`, `conn`, `qf`, `macro`, `futures`, `otel`, `analytics`, `genai`, `ops`, `help("wavg")`, `searchDocs(...)`, `fromCsv`/`toCsv`, `chdf.lastTable`, and every DSL builder pre-bound on `window` and `window.chdf`. `demo/dist/` uses relative (`./`) asset paths and requires no backend, so the same static output works with `npx serve demo/dist`, on GitHub Pages ([`.github/workflows/pages.yml`](.github/workflows/pages.yml)), or as a single file via `node demo/build.ts --standalone`. See [`demo/README.md`](demo/README.md) for flags, DevTools Console examples, and Playwright end-to-end checks.
 
 ## Server compatibility
 

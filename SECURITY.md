@@ -25,7 +25,27 @@ For browser applications on public origins, seal reviewed queries at build time 
 - **`chdf seal --target endpoints`** emits route specifications (`endpoints.json`) for an application gateway or proxy.
 - **`chdf seal --target views`** emits `SQL SECURITY DEFINER` views (`views.sql`) paired with a restricted reader role.
 
-Clients then import only `@chdf/chdf/sealed` (~`19.8 kB` gzipped), which contains no SQL generator, compiler, or Arrow codec (apps can opt into Arrow via `@chdf/chdf/arrow`), executes only content-addressed SHA-256 query hashes from `manifest.json`, and requires no direct ClickHouse credentials in browser code. When `--public-origin` is enabled, sealing enforces stricter checks on raw SQL and warns on frequency-disclosure queries unless explicitly acknowledged.
+Clients then import only `@chdf/chdf/sealed` (~`30.4 kB` gzipped), which contains no SQL generator, compiler, or Arrow codec (apps can opt into Arrow via `@chdf/chdf/arrow`), executes only content-addressed SHA-256 query hashes from `manifest.json`, and requires no direct ClickHouse credentials in browser code. When `--public-origin` is enabled, sealing enforces stricter checks on raw SQL and warns on frequency-disclosure queries unless explicitly acknowledged.
+
+For `chdf seal --target endpoints`, **`createSealedHandler()`** (`@chdf/chdf/sealed`, [decision 0135](decisions/0135-sealed-parity-and-fetch-gateway.md), [decision 0141](decisions/0141-post-wave-c-security-and-transport-hardening.md)) provides a zero-dependency Web-Fetch server gateway with defense-in-depth defaults:
+
+- **Server-side tenant binding (`authorize()`):** Return `{ ok: true, serverParams }` from `authorize(request, match)` to inject non-overridable tenant/auth parameters after verifying the caller; invalid or undeclared `serverParams` fail closed with HTTP `500` (`E-INTERNAL`) without echoing secret values.
+- **Safe `Cache-Control` and `Vary` isolation:** `POST` requests and unbuffered responses (`waitEndOfQuery: false`, the default) always emit `Cache-Control: no-store` so CDNs and browsers never cache mid-stream `__exception__` responses. Buffered `GET` responses with `cacheTtlSeconds > 0` emit `Cache-Control: private, max-age=<ttl>` (never `public`) whenever `authorize` is configured or the request carries `Authorization` or `Cookie` headers, and include `Authorization, Cookie` in `Vary`.
+- **Body size DoS cap (`maxBodyBytes`):** Incoming `POST` payloads are bounded to `1 MiB` (`1_048_576` bytes) by default before parsing, returning HTTP `413` (`E-BUDGET`) on oversized bodies and HTTP `415` on unknown `Content-Type` headers.
+- **Upstream error sanitization (`exposeUpstreamErrors: false`):** Raw network failures and ClickHouse 4xx/5xx error bodies (which can reveal SQL, table names, or ClickHouse usernames) are suppressed by default in favor of sanitized JSON `E-NETWORK` / `E-SERVER` responses (mapping upstream `401`/`403` to `502` while forwarding numeric `X-ClickHouse-Exception-Code`, `X-ClickHouse-Query-Id`, and `Retry-After`).
+
+### Server-side query cancellation (`KILL QUERY`) and cache isolation
+
+- **Cancellation ([decision 0134](decisions/0134-transport-streaming-and-cache-resilience.md)):** When a server allows `cancel_http_readonly_queries_on_client_close=1`, `connect()` enables disconnect-based cancellation automatically; when that setting is unchangeable (`cancel: "kill-query"`), aborting an in-flight query (`AbortSignal`, latest-wins slot supersession, timeout, or early `stream()` `break`) dispatches a best-effort, L8-parameterized `KILL QUERY WHERE query_id = {qid:String} ASYNC` using a strictly validated `query_id`.
+- **Per-user cache and OPFS isolation ([decision 0141](decisions/0141-post-wave-c-security-and-transport-hardening.md)):** In-memory cache keys and in-flight deduplication keys partition on canonicalized per-request `headers` and `settings`. When `auth` uses a bearer `{ token }`, persistent OPFS caching requires an explicit `cache.identity` so a post-reload session for another user cannot read a previous user's cached rows.
+
+### Semantic Layer v2 multi-tenant RLS (`validateRequest()` and `fromRequest()`)
+
+When exposing `createModel()` to dashboards or untrusted AI agents ([decision 0137](decisions/0137-semantic-layer-v2-and-agentic-bi.md)), pair `validateRequest()` / `fromRequest()` with a strict `RequestPolicy`:
+
+- **Non-overridable row-level security (`requiredFilters`):** Tenant predicates declared in `policy.requiredFilters` are injected server-side before user `where` filters and cannot be bypassed, loosened, or shadowed by client input.
+- **Closed dimension & measure allow-lists:** Separate `allowFilterDimensions` from `allowGroupDimensions` (alongside `allowTables` and `allowMeasures`) so callers can filter on high-cardinality or sensitive keys without grouping or exfiltrating distinct values.
+- **Bounded time windows and complexity caps:** Enforce `requireTimeRange`, `maxWindow`, `maxGroupBy`, `maxMeasures`, `maxFilters`, `maxRelationHops`, `maxLimit`, and `allowTotals` / `allowCompare` before compiling SQL.
 
 ### Parameterization, quoting, and raw SQL (`L8`, `L11`)
 

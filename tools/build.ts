@@ -58,7 +58,7 @@ function parseNamedTypeImports(src: string): {
 }
 
 /**
- * Emit self-contained `dist/packs/{qf,otel,macro,futures}.d.ts` directly from `src/packs/*.ts`
+ * Emit self-contained `dist/packs/{qf,otel,macro,futures,analytics,genai,ops}.d.ts` directly from `src/packs/*.ts`
  * via `tsc --emitDeclarationOnly`, preserving all JSDoc comments, rewriting contracts imports
  * to `../contracts.js`, and inlining `src/packs/_types.ts` helpers with zero internal imports.
  */
@@ -383,7 +383,7 @@ export declare const pruneHashes: typeof C.pruneHashes;
 `,
   );
 
-  // 7. `chdf/packs/{qf,otel,macro,futures}` (auto-generated from src/packs/*.ts with JSDoc preserved)
+  // 7. `chdf/packs/{qf,otel,macro,futures,analytics,genai,ops}` (auto-generated from src/packs/*.ts with JSDoc preserved)
   emitPackDeclarations();
 
   // 8. `chdf/ts-plugin`

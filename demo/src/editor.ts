@@ -88,10 +88,12 @@ export const SANDBOX_ENV_DTS = `import type {
   rollup as _rollup,
   validateRequest as _validateRequest,
   fromRequest as _fromRequest,
+  semanticOverlay as _semanticOverlay,
   toSource as _toSource,
   parseSource as _parseSource,
 } from "chdf";
 import type { seal as _seal } from "chdf/seal";
+import type { createSealedHandler as _createSealedHandler } from "chdf/sealed";
 import type {
   functionDocs as _functionDocs,
   guide as _guide,
@@ -224,8 +226,12 @@ declare global {
   const validateRequest: typeof _validateRequest;
   /** Validate and expand a governed JSON AnalyticalRequest into a core chdf Frame. */
   const fromRequest: typeof _fromRequest;
+  /** Export TypeScript semantic model definitions as a portable \`core-chdf-overlay/v1\` JSON payload for \`chdf pull --overlay\`. */
+  const semanticOverlay: typeof _semanticOverlay;
   /** Seal named frames into a SHA-256 manifest and server artifact (\`chdf/seal\`). */
   const seal: typeof _seal;
+  /** Create a zero-dependency Web-Fetch server gateway for \`chdf seal --target endpoints\` (\`chdf/sealed\`). */
+  const createSealedHandler: typeof _createSealedHandler;
   const toSource: typeof _toSource;
   const parseSource: typeof _parseSource;
   /** Plain-English explanation for any chdf function (e.g. \`help("wavg")\`, \`help("asofJoin")\`), or the full guide when called with no arguments. */
@@ -514,7 +520,7 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
   if (/\b(?:CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|AggOps|TimeAccessors)\b/.test(rawDisplay)) {
     return hits.find((h) => h.category === "operator") ?? hits[0]!;
   }
-  if (/\b(?:StringAccessors|DateAccessors|ArrayAccessors|MapAccessors)\b/.test(rawDisplay) || symbolName.includes(".")) {
+  if (/\b(?:StringAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|JsonAccessors|TupleAccessors)\b/.test(rawDisplay) || symbolName.includes(".")) {
     return hits.find((h) => h.category === "builtin" || h.category === "helper" || h.category === "pack") ?? hits[0]!;
   }
   return hits.find((h) => h.category === "constructor" || h.category === "helper" || h.category === "pack") ?? hits[0]!;

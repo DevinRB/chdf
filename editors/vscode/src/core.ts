@@ -224,7 +224,7 @@ export interface RunPreviewOptions {
 }
 
 const CHDF_CHAIN_HINT =
-  /(?:\b(?:tableRef\s*\(|db\.[A-Za-z_]\w*\.[A-Za-z_]\w*|summarize\s*\(|rollup\s*\(|fromRequest\s*\(|toLocal\s*\(|from(?:Csv|Tsv|Json|Ndjson|Rows|Arrow)\s*\(|(?:openSource|file|sqlite|url|s3|postgres|mysql|iceberg|deltaLake)\s*\()|\.(?:filter|select|assign|groupBy|agg|resample|sortBy|join|leftJoin|asofJoin|latestBy|limitBy|tap|pipe|roll|cum|distinct|union)\s*\()/;
+  /(?:\b(?:tableRef\s*\(|db\.[A-Za-z_]\w*\.[A-Za-z_]\w*|summarize\s*\(|rollup\s*\(|fromRequest\s*\(|toLocal\s*\(|from(?:Csv|Tsv|Json|Ndjson|Rows|Arrow)\s*\(|(?:openSource|file|sqlite|url|s3|postgres|mysql|iceberg|deltaLake)\s*\()|\.(?:filter|select|assign|groupBy|agg|resample|sortBy|join|leftJoin|asofJoin|latestBy|limitBy|tap|pipe|roll|cum|distinct|union|final|explode)\s*\()/;
 
 /**
  * Scan a TypeScript or JavaScript source file for exported `chdf` query declarations
@@ -287,7 +287,7 @@ function escapeHtml(s: string): string {
 /** Lightweight clause line-breaker so single-line canonical SQL (`L15`) reads cleanly in the preview pane. */
 export function formatPreviewSql(sql: string): string {
   return sql
-    .replace(/\s+(FROM|WHERE|GROUP BY|HAVING|ORDER BY|LIMIT|SETTINGS|LEFT JOIN|INNER JOIN|FULL JOIN|ASOF JOIN|UNION ALL)\b/g, "\n$1")
+    .replace(/\s+(FROM|WHERE|GROUP BY|HAVING|ORDER BY|LIMIT|SETTINGS|LEFT JOIN|INNER JOIN|FULL JOIN|ASOF JOIN|(?:LEFT\s+)?ARRAY JOIN|UNION ALL)\b/g, "\n$1")
     .replace(/\s+(AND)\s+\(/g, "\n  AND (");
 }
 

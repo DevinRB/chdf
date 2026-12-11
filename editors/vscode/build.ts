@@ -5,7 +5,7 @@
 // - `editors/vscode/node_modules/chdf-ts-plugin/{package.json,index.cjs}`: bundled tsserver plugin
 //   copied from `dist/ts-plugin.cjs` so the `.vsix` activates zero-config on VS Code's bundled TS.
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { build } from "esbuild";
 import { buildDist } from "../../tools/build.ts";
@@ -15,13 +15,37 @@ const REPO_ROOT = resolve(EXT_ROOT, "../..");
 const EXT_DIST = resolve(EXT_ROOT, "dist");
 const PLUGIN_STAGE = resolve(EXT_ROOT, "node_modules/chdf-ts-plugin");
 
+const TS_PLUGIN_WATCHED_SOURCES = [
+  "src/ts-plugin.ts",
+  "src/guide.ts",
+  "src/guide-packs.ts",
+  "src/guide-registry.ts",
+  "src/formula.ts",
+  "src/expr.ts",
+  "src/errors.ts",
+  "spec/data/docs.json",
+  "spec/data/pack-docs.json",
+  "spec/data/signatures.json",
+  "spec/data/functions.json",
+  "spec/data/verbs.json",
+] as const;
+
+function tsPluginIsStale(tsPluginSrc: string): boolean {
+  if (!existsSync(tsPluginSrc)) return true;
+  const outMtime = statSync(tsPluginSrc).mtimeMs;
+  return TS_PLUGIN_WATCHED_SOURCES.some((rel) => {
+    const p = resolve(REPO_ROOT, rel);
+    return existsSync(p) && statSync(p).mtimeMs > outMtime;
+  });
+}
+
 export async function buildVscodeExtension(): Promise<{
   readonly extensionPath: string;
   readonly pluginPath: string;
   readonly version: string;
 }> {
   const tsPluginSrc = resolve(REPO_ROOT, "dist/ts-plugin.cjs");
-  if (!existsSync(tsPluginSrc)) {
+  if (tsPluginIsStale(tsPluginSrc)) {
     await buildDist();
   }
 

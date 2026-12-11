@@ -484,6 +484,14 @@ export const help: typeof C.help = (name, extra) => {
       })
       .join("\n\n");
   }
+  if (Object.keys(getPackDocs()).length === 0) {
+    const cleaned = name.trim().replace(/^\./, "").replace(/\(\)$/, "");
+    const head = cleaned.split(".")[0]?.toLowerCase() ?? "";
+    const matchedNs = PACK_NAMESPACES.find((ns) => ns === head);
+    if (matchedNs) {
+      return `Optional pack docs for "${matchedNs}.*" are not loaded. Import "@chdf/chdf/guide/packs" to register pack documentation into help() and searchDocs().`;
+    }
+  }
   const near = searchDocs(name, extra).slice(0, 5);
   if (near.length) {
     return [

@@ -14,8 +14,8 @@
       "example": "const conn = await connect({ url: \"http://localhost:8123\", snapshot })"
     },
     "lit": {
-      "summary": "Create a typed literal expression bound as a safe query parameter.",
-      "example": "lit(0, t.Float64)"
+      "summary": "Create a typed literal expression bound as a safe query parameter, or a typed scalar NULL via `lit(null, type)`.",
+      "example": "lit(0, t.Float64) // or lit(null, t.String)"
     },
     "ago": {
       "summary": "Represent a relative point in time back from query execution (`now - back`).",
@@ -90,7 +90,7 @@
       "example": "param(\"town\", t.String)"
     },
     "t.*": {
-      "summary": "Namespace of ClickHouse type constructors (`t.String`, `t.DateTime(\"UTC\")`, `t.Decimal(9, 2)`, `t.Enum(...)`).",
+      "summary": "Namespace of ClickHouse type constructors (`t.String`, `t.DateTime(\"UTC\")`, `t.Decimal(9, 2)`, `t.Enum(...)`, `t.JSON`, `t.Tuple(...)`).",
       "example": "t.DateTime64(3, \"UTC\")"
     },
     "law.*": {
@@ -102,8 +102,8 @@
       "example": "build.planOf(frame)"
     },
     "fn.* / aggFn.*": {
-      "summary": "Explicit escape hatches for calling unlisted ClickHouse scalar (`fn.*`) or aggregate (`aggFn.*`) functions.",
-      "example": "fn.cityHash64(r.id)"
+      "summary": "Explicit escape hatches for calling unlisted ClickHouse scalar (`fn.*`), aggregate (`aggFn.*`), or parametric aggregate (`aggFn.<name>.with(...params)(...args)`) functions.",
+      "example": "fn.cityHash64(r.id) // or aggFn.windowFunnel.with(3600)(r.ts, r.step1, r.step2)"
     }
   },
   "verbs": {
@@ -742,8 +742,8 @@
       "example": "defineModel(conn, overlay)"
     },
     "summarize": {
-      "summary": "Query a semantic table or frame by named dimensions and measures, automatically stamping measure additivity roles.",
-      "signature": "summarize(tableOrFrame, { by?, where?, measures, orderBy?, limit? })",
+      "summary": "Query a semantic table or frame by named dimensions and measures (with optional `having`, keyset `cursor`, `totals`, and period `compare`), automatically stamping measure additivity roles.",
+      "signature": "summarize(tableOrFrame, { by?, where?, having?, measures, orderBy?, limit?, cursor?, totals?, compare? })",
       "example": "summarize(housing.default.uk_price_paid, { by: [\"saleYear\"], measures: [\"sales\", \"avgPrice\"] })"
     },
     "rollup": {
@@ -752,12 +752,12 @@
       "example": "rollup(byYearAndType, { by: [\"type\"] })"
     },
     "validateRequest": {
-      "summary": "Validate an untrusted JSON analytical request against a semantic model and closed allow-list policy.",
+      "summary": "Validate an untrusted JSON analytical request against a semantic model and closed allow-list policy (enforcing `requiredFilters` RLS, dimension allow-lists, time windows, and complexity caps).",
       "signature": "validateRequest(model, request, policy?)",
       "example": "validateRequest(housing, req, policy)"
     },
     "fromRequest": {
-      "summary": "Validate and compile a governed JSON analytical request into a safe core chdf Frame.",
+      "summary": "Validate and compile a governed JSON analytical request into a safe core chdf Frame (injecting non-overridable `requiredFilters` RLS and enforcing policy caps).",
       "signature": "fromRequest(model, request, policy?)",
       "example": "fromRequest(housing, { table: \"default.uk_price_paid\", by: [\"type\"], measures: [\"sales\"] }, policy)"
     },
@@ -790,6 +790,31 @@
       "summary": "Identify retired sealed query hashes safe to drop after a deployment (`chdf/seal`).",
       "signature": "pruneHashes(currentManifest, deployedHashes)",
       "example": "pruneHashes(manifest, deployed)"
+    },
+    "verifyManifest": {
+      "summary": "Validate and freeze an untrusted `manifest.json` payload before sealed query execution (`@chdf/chdf/sealed`).",
+      "signature": "verifyManifest(manifest)",
+      "example": "const manifest = verifyManifest(rawJson)"
+    },
+    "bindSealedParams": {
+      "summary": "Validate and serialize typed parameters for a sealed manifest entry into a `SealedCall` (`@chdf/chdf/sealed`).",
+      "signature": "bindSealedParams(entry, values?)",
+      "example": "bindSealedParams(manifest.queries[0], { minPx: 100 })"
+    },
+    "createEndpointTransport": {
+      "summary": "Create a browser-safe HTTP transport for sealed `endpoints`, `handlers`, `views`, or `direct` targets (`@chdf/chdf/sealed`).",
+      "signature": "createEndpointTransport({ url, target?, headers?, waitEndOfQuery?, timeout?, retry? })",
+      "example": "createEndpointTransport({ url: \"/api/chdf\" })"
+    },
+    "createSealedClient": {
+      "summary": "Create a compiler-free, Arrow-free browser client to execute sealed queries by alias or hash with client caching (`@chdf/chdf/sealed`).",
+      "signature": "createSealedClient(manifest, { url, headers?, cache?, waitEndOfQuery? })",
+      "example": "await createSealedClient(manifest, { url: \"/api/chdf\" }).run(\"topSales\", { since: \"2025-01-01\" })"
+    },
+    "createSealedHandler": {
+      "summary": "Create a zero-dependency Web-Fetch server gateway for `chdf seal --target endpoints` with `authorize()` tenant binding, `maxBodyBytes` DoS cap, safe `Cache-Control`, and sanitized errors (`@chdf/chdf/sealed`).",
+      "signature": "createSealedHandler(endpoints, { url, auth?, basePath?, authorize?, waitEndOfQuery?, arrow?, maxBodyBytes?, exposeUpstreamErrors? })",
+      "example": "export const POST = createSealedHandler(endpoints, { url, authorize: async (req) => ({ ok: true, serverParams: { tenant: user.org } }) })"
     },
     "connectLocal": {
       "summary": "Connect to an embedded in-process ClickHouse engine (`@chdf/chdf/chdb`, optional peer `chdb`) for zero-server local analytics.",

@@ -802,7 +802,7 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
     const bs = interfaceSigs(buildFace, file, taken);
     constructors["build.*"] = [...bs.entries()].map(([k, v]) => `build.${k}${v[0] ?? "()"}`).join(" | ");
   }
-  constructors["fn.* / aggFn.*"] = "fn.<name>(...args) | aggFn.<name>(...args)";
+  constructors["fn.* / aggFn.*"] = "fn.<name>(...args) | aggFn.<name>(...args) | aggFn.<name>.with(...params)(...args)";
 
   // Frame verbs, options, inspection & terminals.
   const frameFace = faces.get("Frame")!;

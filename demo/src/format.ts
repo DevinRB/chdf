@@ -436,6 +436,13 @@ function cleanDTypeFragment(raw: string): string {
     return `Map(${cleanDTypeFragment(k)}, ${cleanDTypeFragment(v)})`;
   });
 
+  s = replaceGeneric(s, "TTuple", (args) => {
+    const rawItems = args.join(", ").trim();
+    if (!rawItems) return "Tuple";
+    const stripped = rawItems.replace(/^readonly\s+/, "").replace(/^\[([\s\S]*)\]$/, "$1").trim();
+    return stripped ? `Tuple(${cleanDTypeFragment(stripped)})` : "Tuple";
+  });
+
   s = replaceGeneric(s, "TInvalid", ([msg]) => (msg ? `Invalid(${msg})` : "Invalid"));
   s = replaceGeneric(s, "Suggest", ([hint]) => (hint ? `${summarizeUnion(hint)} | string` : "string"));
 
@@ -451,6 +458,8 @@ function cleanDTypeFragment(raw: string): string {
     .replace(/\bTEnum\b/g, "Enum")
     .replace(/\bTUuid\b/g, "UUID")
     .replace(/\bTIp\b/g, "IP")
+    .replace(/\bTJson\b/g, "JSON")
+    .replace(/\bTTuple\b/g, "Tuple")
     .replace(/\bTOpaque\b/g, "Opaque")
     .replace(/\bTAny\b/g, "Any")
     .replace(/\s*\|\s*\(string\s*&\s*\{\}\)/g, " | string");

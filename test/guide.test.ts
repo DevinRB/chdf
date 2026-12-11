@@ -464,3 +464,48 @@ test("O-19: guide() text and bundle sizes stay within 10% of measured baselines 
   // Core and guide bundles share virtually no code, so combined size is bounded by their sum.
   assert.ok(size.both > size.core && size.both <= size.core + size.entry);
 });
+
+test("§3.2, #439 (H4) [fixture]: help() returns unloaded-pack guidance for pack namespaces and docs.json covers Wave B/C/H1-H3 APIs", async () => {
+  setPackDocs(Object.freeze({}));
+
+  // 1. Unloaded-pack help() hints for bare namespace, wildcard, and qualified member queries
+  for (const [query, ns] of [
+    ["analytics", "analytics"],
+    ["analytics.*", "analytics"],
+    ["analytics.funnel", "analytics"],
+    ["qf.bondYtm", "qf"],
+    ["genai.costAttribution", "genai"],
+    ["ops.partHealth", "ops"],
+    ["OTEL.redMetrics", "otel"],
+  ] as const) {
+    const out = help(query);
+    assert.equal(
+      out,
+      `Optional pack docs for "${ns}.*" are not loaded. Import "@chdf/chdf/guide/packs" to register pack documentation into help() and searchDocs().`,
+      `unexpected help(${JSON.stringify(query)}) output: ${out}`,
+    );
+  }
+  // Custom extra docs still win over unloaded-pack hints
+  assert.match(help("analytics", { analytics: "Custom workspace analytics helper." }), /Custom workspace analytics helper/);
+
+  // 2. Updated docs.json & signatures.json entries for Wave B/C/H1-H3 APIs
+  const docsFile = file<DocsFile>("docs.json");
+  const sigs = file<SignaturesFile>("signatures.json");
+  assert.match(docsFile.constructors["lit"]!.summary, /lit\(null, type\)/);
+  assert.match(docsFile.constructors["t.*"]!.summary, /t\.JSON/);
+  assert.match(docsFile.constructors["t.*"]!.summary, /t\.Tuple/);
+  assert.match(docsFile.constructors["fn.* / aggFn.*"]!.summary, /aggFn\.<name>\.with\(\.\.\.params\)/);
+  assert.match(sigs.constructors["fn.* / aggFn.*"]!, /aggFn\.<name>\.with\(\.\.\.params\)\(\.\.\.args\)/);
+  assert.match(docsFile.helpers["summarize"]!.signature, /having\?.*cursor\?.*totals\?.*compare\?/);
+  assert.match(docsFile.helpers["validateRequest"]!.summary, /requiredFilters/);
+  assert.match(docsFile.helpers["fromRequest"]!.summary, /requiredFilters/);
+  for (const name of ["verifyManifest", "bindSealedParams", "createEndpointTransport", "createSealedClient", "createSealedHandler"]) {
+    const hits = lookupDoc(name);
+    assert.equal(hits.length, 1, `expected docs.json helper entry for ${name}`);
+    assert.equal(hits[0]!.category, "helper");
+    assert.ok(help(name).includes(`${name} (helper)`));
+  }
+  assert.match(help("createSealedHandler"), /authorize\(\)/);
+  assert.match(help("createSealedHandler"), /maxBodyBytes/);
+});
+

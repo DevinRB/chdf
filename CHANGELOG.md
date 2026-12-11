@@ -4,6 +4,45 @@ All notable changes to `chdf` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Transport, streaming & cache resilience** ([`decisions/0134`](decisions/0134-transport-streaming-and-cache-resilience.md)):
+  - Bounded exponential-backoff + full-jitter retries (`retry?: boolean | RetryOptions`) on transient pre-header network errors and HTTP `429`/`502`/`503`/`504` responses (respecting `Retry-After` and `AbortSignal`), plus `headerTimeout`, total `timeout`, custom `logComment`, custom `headers`, and probed `changeable` per-query `settings`.
+  - Structured `ChdfError` wrapping (`E-NETWORK`, `E-ABORTED`, `httpStatus`, `retryable`), early-`break` stream reader cancellation, row-count verification and progress forwarding in `stream()`, automatic `cancel_http_readonly_queries_on_client_close=1` when changeable, and L8-parameterized `KILL QUERY` server-side cancellation fallback (`cancel: "kill-query"`).
+  - Cross-reload OPFS cache size hydration and oldest-first `maxBytes` eviction.
+- **Sealed production parity & zero-dependency Web-Fetch gateway** ([`decisions/0135`](decisions/0135-sealed-parity-and-fetch-gateway.md)):
+  - `createSealedHandler(endpoints, options)` in `@chdf/chdf/sealed`: zero-dependency Web-Fetch gateway for `chdf seal --target endpoints` supporting GET/POST JSON/urlencoded/multipart, `basePath`, `authorize()` server-side tenant parameter binding, `ArrowStream` negotiation, `Cache-Control` / `Vary`, `maxBodyBytes` DoS cap, and sanitized upstream errors.
+  - Full transport parity across `createEndpointTransport()` / `createSealedClient()` (`waitEndOfQuery: false` default for ClickHouse Cloud / strict `readonly=1` profiles, >4 KB `multipart/form-data` fallback, mid-stream `__exception__` detection, `X-ClickHouse-Summary` stats & row-count checks, `cacheTtlSeconds` client LRU, `governance.ledger` propagation, and `ArrowStream` opt-in).
+  - `chdf seal --strip-governance` for slim browser manifests with sibling `governance.json`, and zero-`node:*` pure-TS SHA-256 in `@chdf/chdf/seal`.
+- **Core DSL, compiler idioms, Zstd ArrowStream & CLI ergonomics** ([`decisions/0136`](decisions/0136-null-literals-parametric-aggfn-final-and-cli.md), [`decisions/0139`](decisions/0139-compiler-idioms-zstd-and-guide-packs.md)):
+  - Typed scalar NULL literals (`lit(null, type)`), `null` / `isNull()` / `notNull()` / `fillNull()` in `expr`/`where` formulas, parametric `aggFn.<name>.with(...params)(...args)`, `Frame.final()` (`FINAL` on direct table scans with `A-FINAL-LARGE`), and proved-unique native ClickHouse `ASOF JOIN` fast path (`351 / 351` contract members built).
+  - Higher-order array built-ins (`arr.exists`, `arr.all`, `arr.distinct`, `arr.sort`, `arr.flatten`), `Frame.explode()` (`ARRAY JOIN` / `LEFT ARRAY JOIN`), ClickHouse `t.JSON` (`jsonPath()`) and `t.Tuple(...)` (`tupleAt()`), `QUALIFY`-style window predicates and sort keys in `filter()` / `sortBy()`, exact `Decimal` quantiles/median (O-5), and sort-key `collate` (S19).
+  - Pure-TS bounds-checked Zstd `ArrowStream` decompression in `@chdf/chdf/arrow` (alongside LZ4).
+  - Modularized `@chdf/chdf/guide/packs` subpath (~`7.3 kB` gz) keeping standalone `@chdf/chdf/guide` lean (~`30.2 kB` gz, well under the `35 kB` ceiling) while registering all 7 optional pack doc catalogs into `guide()`, `help()`, and `searchDocs()`.
+  - Strict CLI flag validation, `--version`, per-subcommand `--help`, async `run` factories, `--sql`/`--dry-run`/`--now`/`--file` on `chdf run`, `--json` on `chdf check`, and neutral edge/browser runtime verification in `tools/build.ts --verify`.
+- **Semantic Layer v2 & Safe Agentic BI** ([`decisions/0137`](decisions/0137-semantic-layer-v2-and-agentic-bi.md)):
+  - Relation-spanning measures/dimensions, post-aggregation composite measures, static output typing on `SemanticTable.summarize()`, `having`, keyset `cursor` pagination, ratio-safe `totals`, and period-over-period `compare`.
+  - Multi-tenant `RequestPolicy` hardening in `validateRequest()` / `fromRequest()`: non-overridable server-side `requiredFilters` RLS, split `allowFilterDimensions` / `allowGroupDimensions`, `requireTimeRange` / `maxWindow`, boolean `and`/`or`/`not` filter groups, `notIn` / `icontains`, and upfront filter-value / complexity-cap validation.
+- **New domain analytics packs & operational CLI** ([`decisions/0138`](decisions/0138-pack-analytics.md), [`decisions/0140`](decisions/0140-packs-genai-and-ops.md)):
+  - **`@chdf/chdf/packs/analytics`**: `eventRoles`, `windowFunnel`-backed `funnel`, N-period cohort `retention`, causal `sessionize`, `dauMau` stickiness, causal `attribution`, and two-sample proportion/Welch `abTest`.
+  - **`@chdf/chdf/packs/genai`**: `genaiRoles`, `withGenAiAttrs`, `tokenUsage`, causal `costAttribution` via `asofJoin`, `latencyMetrics` (TTFT/TPS), `evalSummary`, and `agentTraceTree`.
+  - **`@chdf/chdf/packs/ops` + `chdf top` / `chdf audit`**: `queryLogSummary`, `slowQueries`, `fullScanQueries`, `partHealth`, `columnCompression`, `stuckMutations`, and `activeMerges`, wired directly into `chdf top` and `chdf audit` CLI commands (0 B core overhead across all 3 packs; 18 Playground recipes).
+
+### Fixed
+
+- **Security, transport & gateway hardening (H1, [`decisions/0141`](decisions/0141-post-wave-c-security-and-transport-hardening.md))**:
+  - Closed cross-tenant CDN/browser cache leaks in `createSealedHandler()` (`no-store` on `POST` and unbuffered responses; `private` + `Vary: Authorization, Cookie` on credentialed/authorized `GET`s), added `maxBodyBytes` (1 MiB default, HTTP `413`), HTTP `415` on unknown `Content-Type`, default upstream error sanitization (`exposeUpstreamErrors: false`), and isolated `authorize()` `serverParams` validation.
+  - Partitioned in-memory/dedup cache keys by per-request `headers` and required explicit `cache.identity` for persistent OPFS caching with bearer `{ token }` auth; fixed `Array(DateTime)` wire decoding, unbuffered multi-block `E-STREAM-TRUNCATED` false positives, `onProgress` error propagation, `PersistentCache` `set()`/`clear()` races, `readonly` probe gating, and L9 compiler setting precedence.
+- **Semantic Layer v2, Arrow/Zstd/LZ4, compiler & `toLocal()` hardening (H2)**:
+  - Enforced non-overridable `requiredFilters` RLS across all request paths, bounded Zstd/LZ4 decompression output sizes against OOM bombs, and hardened compiler and `toLocal()` edge cases.
+- **Domain pack & CLI hardening (H3)**:
+  - Hardened edge cases across `@chdf/chdf/packs/analytics`, `@chdf/chdf/packs/genai`, and `@chdf/chdf/packs/ops` (NULL handling, division guards, role preservation, and `system.*` filters) and tightened CLI flag parsing.
+- **Guide, IDE, Playground & docs polish (H4)**:
+  - Added unloaded-pack `help()` hints in `@chdf/chdf/guide`, documented `createSealedHandler` / sealed runtime helpers / Semantic Layer v2 / `lit(null, type)` / `t.JSON` / `t.Tuple` / parametric `aggFn.*.with()` in `docs.json` & `signatures.json`.
+  - Updated `@chdf/chdf/ts-plugin`, TextMate formula grammar, VS Code extension (`CHDF_CHAIN_HINT`, `formatPreviewSql` for `ARRAY JOIN`, mtime-aware `editors/vscode/build.ts`, `chdf.nodePath` docs), and Playground (`TJson`/`TTuple` hover formatting, `BytesAccessors`/`JsonAccessors`/`TupleAccessors`, `guide/packs.d.ts`, `semanticOverlay`/`createSealedHandler` wiring).
+
 ## [0.2.0-beta.2] — 2026-12-09
 
 ### Added

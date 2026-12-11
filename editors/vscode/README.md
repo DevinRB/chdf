@@ -28,6 +28,7 @@ Zero-config IDE extension for [`@chdf/chdf`](https://github.com/DevinRB/chdf) â€
 | `chdf.previewUrl` | `""` | Optional ClickHouse URL for `Preview Result Rows` on detached frames (falls back to `CHDF_URL` or `chdb`) |
 | `chdf.previewRowsLimit` | `20` | Maximum number of rows fetched and rendered by `Preview Result Rows` |
 | `chdf.previewLocalChdb` | `true` | Allow `Preview Result Rows` to execute detached frames locally via `chdb` when no URL is configured |
+| `chdf.nodePath` | `""` | Optional path to a Node.js (`>= 22.18`) executable used by `Preview SQL` and `Preview Rows` (prefers `node` on `PATH` when empty) |
 
 ## Install from GitHub Releases
 

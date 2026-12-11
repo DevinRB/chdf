@@ -70,7 +70,7 @@
       }
     },
     "builtin-bare": {
-      "match": "\\b(ln|exp|sqrt|erf|erfc|round|keys|plus|minus)(?=\\s*\\()",
+      "match": "\\b(ln|exp|sqrt|erf|erfc|round|keys|plus|minus|isNull|notNull|fillNull|jsonPath|tupleAt)(?=\\s*\\()",
       "captures": {
         "1": { "name": "support.function.builtin.chdf" }
       }
@@ -90,6 +90,10 @@
         {
           "name": "constant.language.boolean.chdf",
           "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "constant.language.null.chdf",
+          "match": "\\bnull\\b"
         }
       ]
     },

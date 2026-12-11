@@ -107,7 +107,7 @@ import { qf } from "../../src/packs/qf.ts";
 import { defaultCapabilities } from "../../src/probe.ts";
 import type { PlanNode } from "../../src/plan.ts";
 import { unwrapDtype } from "../../src/result.ts";
-import { verifyManifest } from "../../src/sealed.ts";
+import { createSealedHandler, verifyManifest } from "../../src/sealed.ts";
 import { quote as quoteIdent, type Compiled } from "../../src/sql.ts";
 import {
   annotateCanonicalSource,
@@ -1277,7 +1277,9 @@ function buildSandboxBindings(
     ["rollup", rollup],
     ["validateRequest", validateRequest],
     ["fromRequest", fromRequest],
+    ["semanticOverlay", semanticOverlay],
     ["seal", seal],
+    ["createSealedHandler", createSealedHandler],
     ["ago", ago],
     ["now", now],
     ["rowNumber", rowNumber],
@@ -2302,6 +2304,7 @@ export function createDevToolsRepl(
     toSource,
     parseSource,
     seal,
+    createSealedHandler,
     help,
     guide,
     functionDocs,
