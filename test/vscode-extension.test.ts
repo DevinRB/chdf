@@ -615,7 +615,7 @@ test("decision 0119 (#446, Wave D3) [fixture]: Marketplace metadata, 128x128 PNG
   assert.equal(iconBytes.readUInt32BE(16), 128, "icon.png width must be 128");
   assert.equal(iconBytes.readUInt32BE(20), 128, "icon.png height must be 128");
   const extChangelog = readFileSync(resolve(EXT_ROOT, "CHANGELOG.md"), "utf8");
-  assert.ok(extChangelog.includes("## [Unreleased]") && extChangelog.includes("0.2.0-beta.0"));
+  assert.ok(/^## \[/m.test(extChangelog) && extChangelog.includes("0.2.0-beta.0"));
 
   // 3. Lexer-aware formatPreviewSql never breaks SQL keywords inside string literals or quoted identifiers
   const literalSql =

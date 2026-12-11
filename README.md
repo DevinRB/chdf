@@ -19,7 +19,7 @@ Typed data models and analytics over ClickHouse in TypeScript and JavaScript.
 
 - **One query moves from exploration to a sealed production bundle.** Prototype with `db.default.uk_price_paid...collect()`, promote shared metrics with `createModel()`, and run `chdf seal` so browser apps import only `@chdf/chdf/sealed` (~30.4 kB gzipped, zero SQL or compiler in the client).
 
-`0.2.0-beta.2` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Interactive Playground](https://devinrb.github.io/chdf/)
+`0.3.0-beta.0` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Interactive Playground](https://devinrb.github.io/chdf/)
 
 ```bash
 npm install @chdf/chdf
@@ -202,7 +202,7 @@ The Playground also supports an offline snapshot mode with zero external network
 Engine tests, dogfood queries, the type table, and differential tests comparing the compiler against a reference interpreter run on every commit using embedded ClickHouse, and nightly over HTTP against baseline LTS and latest ClickHouse server containers under each settings profile ([`nightly.yml`](.github/workflows/nightly.yml), spec §14). The table below is generated from the recorded matrix and verified by tests; cells report observed results ("not run" means that profile has not been executed yet).
 
 <!-- support: generated from test/support.json by `npm run support`. Do not edit by hand. -->
-| Settings profile | Embedded (chdb)<br>26.11.1.1 | 26.8 LTS (baseline)<br>26.8.52.10 | Newest release<br>26.11.7.10 |
+| Settings profile | Embedded (chdb)<br>26.11.1.1 | 26.8 LTS (baseline)<br>26.8.61.11 | Newest release<br>26.11.16.15 |
 | :-- | :-- | :-- | :-- |
 | server defaults | pass | pass | pass |
 | `aggregate_functions_null_for_empty=0` | not run | pass | pass |
@@ -218,8 +218,8 @@ Engine tests, dogfood queries, the type table, and differential tests comparing 
 | `compatibility=25.5` | not run | pass | pass |
 
 - **Embedded (chdb)**: run on every commit, by `npm run gates`.
-- **26.8 LTS (baseline)**: run on 2026-12-02 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/46775197963).
-- **Newest release**: run on 2026-12-02 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/46775197963).
+- **26.8 LTS (baseline)**: run on 2026-12-11 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/48721703587).
+- **Newest release**: run on 2026-12-11 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/48721703587).
 <!-- /support -->
 
 ## Development

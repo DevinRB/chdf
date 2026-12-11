@@ -2,7 +2,7 @@
   "name": "chdf-vscode",
   "displayName": "chdf — ClickHouse Typed Analytics",
   "description": "Zero-config IntelliSense for chdf: schema-card Frame hovers, expr/where syntax highlighting, completions, Go-to-Definition, Cmd+. Quick Fixes, live SQL & Result-Row Preview, and catalog status.",
-  "version": "0.2.0-beta.2",
+  "version": "0.3.0-beta.0",
   "publisher": "chdf",
   "license": "Apache-2.0",
   "icon": "icon.png",

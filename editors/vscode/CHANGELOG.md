@@ -2,7 +2,7 @@
 
 All notable changes to the **chdf — ClickHouse Typed Analytics** VS Code / OpenVSX extension are documented in this file.
 
-## [Unreleased]
+## [0.3.0-beta.0] — 2026-12-10
 
 ### Added
 
