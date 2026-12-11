@@ -1133,6 +1133,23 @@ Requirements:
 - **CORS:** Authenticated apps SHOULD restrict allowed origins to their own origin rather than `*`.
 - **Authentication:** HTTP Basic auth and `X-ClickHouse-User` / `X-ClickHouse-Key` headers are supported everywhere. Bearer tokens are opt-in via `{ auth: { token } }` for ClickHouse Cloud or JWT-configured deployments that accept them; self-managed ClickHouse refuses Bearer by default (HTTP 403 / Code 516, E10, decision 0104). Live Cloud JWT token testing continues in #264.
 
+### 12.4 Wire stability and detached manifest signing (decision 0142)
+
+Serialized wire artifacts carry explicit version markers and forward-compatibility rules ahead of `1.0.0`:
+
+| Artifact | Version field | Stability & compatibility rule |
+| :-- | :-- | :-- |
+| `CatalogSnapshot` | `snapshotVersion` (`"0.5"`) | Content-addressed by `catalogVersion`; `catalog()` rejects unrecognized versions (`E-IR`). Additive optional fields preserve snapshot compatibility. |
+| `Plan` | `irVersion` (`"0.5.0"`) | Semantic version (`N.N.N`); `loadPlan()` accepts same-major minor/patch revisions and rejects newer major versions (`E-IR`). |
+| `SealManifest` | `sealVersion` (`"1.0"`) | Frozen at `"1.0"` for `seal()`. `migrateManifest()` and `verifyManifest()` accept legacy `"0.5"` manifests seamlessly, normalizing them to frozen v1.0 shape with `migratedFrom: "0.5"`; unsupported or future versions (e.g. `"0.4"`, `"2.0"`, missing, non-string) fail with `E-MANIFEST`. |
+| `EndpointSpec` | `schemaVersion` (optional `"1.0"`) | Content-addressed per route by SHA-256 `hash`; `createSealedHandler()` accepts omitted or `"1.0"` `schemaVersion` and rejects unsupported versions with `E-MANIFEST`. |
+
+- **Detached manifest signing (`ManifestSignature`):** `chdf/sealed` exports `canonicalManifestPayload()`, `signManifest()`, `verifyManifestSignature()`, `signManifestAsync()`, and `verifyManifestSignatureAsync()` (zero `node:*` imports, compiler-free, Arrow-free, L10-pure).
+  - **Canonical payload:** `canonicalManifestPayload()` produces a deterministic domain-separated UTF-8 string (`chdf-manifest-v1\n` for `SealManifest` covering `sealVersion`, `target`, optional `generatedAt`/`migratedFrom`, and `queries` sorted by `(hash, alias)`; `chdf-endpoints-v1\n` for `EndpointSpec[]` sorted by `(hash, route)`), with all nested object keys sorted lexicographically. When `keyId` is present, it is authenticated in the signing envelope and checked on verification.
+  - **Synchronous HMAC-SHA256:** `signManifest()` and `verifyManifestSignature()` use pure-TypeScript RFC 2104 HMAC-SHA256 with constant-time digest comparison. `seal(..., { signKey, signKeyId })` emits `SealOutput.signature`, and `chdf seal --sign-key-env <VAR> [--sign-key-id <id>]` reads the secret from the environment (never argv) and writes sibling `manifest.sig`.
+  - **Asynchronous WebCrypto Ed25519:** `signManifestAsync()` and `verifyManifestSignatureAsync()` return `Promise`s supporting both WebCrypto `Ed25519` (`CryptoKey` via `crypto.subtle`) and `hmac-sha256` without violating L10 on synchronous APIs.
+  - **Load-time enforcement:** `verifyManifest(raw, { signature, verifyKey, keyId })`, `createEndpointTransport()`, `createSealedClient()`, and `createSealedHandler()` authenticate the manifest or endpoint list before accepting it, throwing `E-MANIFEST` on missing, malformed, wrong-`keyId`, or mismatched signatures.
+
 ---
 
 ## 13. Errors and result metadata
@@ -1164,6 +1181,7 @@ Requirements:
 | `E-CODEC-LOSSY` | `toFloat64Array` precision loss above 2^53 without opt-in | Read the column in its exact representation, or pass allowPrecisionLoss to accept rounding above 2^53. |
 | `E-DETACHED` | Use of a table whose buffers have been detached | Use the buffers returned by detach(), or run the query again. |
 | `E-IR` | Invalid, oversized, or unsupported plan, or a catalog snapshot this version cannot read | Load a supported plan or catalog snapshot: plans must use known nodes only and stay within size limits. |
+| `E-MANIFEST` | Unsupported manifest or endpoint schema version, or missing, malformed, or invalid detached manifest signature (§12.4) | Re-seal with a supported manifest version ("1.0" or legacy "0.5") and supply the matching detached signature, key, and keyId. |
 | `E-INTERNAL` | The kernel rejected a compiler pass's output (compiler bug) | Report this bug with the plan from toIR(): this is a defect in chdf, not in your query. |
 
 Advisories use `A-` codes and never throw.

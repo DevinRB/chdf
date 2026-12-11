@@ -16,10 +16,12 @@ import {
   asc,
   build,
   canonicalize,
+  canonicalManifestPayload,
   catalog,
   connect,
   count,
   createModel,
+  createSealedClient,
   createSealedHandler,
   desc,
   dictGet,
@@ -29,12 +31,16 @@ import {
   law,
   lit,
   loadPlan,
+  migrateManifest,
   now,
   param,
   parseSource,
   planHash,
   rollup,
+  seal,
   semanticOverlay,
+  signManifest,
+  signManifestAsync,
   sql,
   summarize,
   t,
@@ -42,6 +48,9 @@ import {
   toLocal,
   toSource,
   validateRequest,
+  verifyManifest,
+  verifyManifestSignature,
+  verifyManifestSignatureAsync,
   when,
   where,
   type Agg,
@@ -71,7 +80,9 @@ import {
   type InstantValue,
   type InvalidVal,
   type LedgerSource,
+  type LegacySealManifest,
   type Lit,
+  type ManifestSignature,
   type MeanCol,
   type ModelDescription,
   type NumericKey,
@@ -86,6 +97,7 @@ import {
   type SemanticModel,
   type TableSemanticsOverlay,
   type SealManifest,
+  type SealManifestInput,
   type Simplify,
   type SumCol,
   type Table,
@@ -593,7 +605,7 @@ assert<Equal<"comment" extends keyof EntryOf<"endpoints">["columns"][number] ? t
 
 declare const brandedParam: EntryOf<"endpoints">["parameters"][number];
 const manifest: SealManifest = {
-  sealVersion: "0.5",
+  sealVersion: "1.0",
   target: "endpoints",
   queries: [
     {
@@ -608,8 +620,33 @@ const manifest: SealManifest = {
   ],
 };
 
-// @ts-expect-error a v0.4 manifest is rejected by the v0.5 contracts
+// Legacy v0.5 manifests are accepted via LegacySealManifest / SealManifestInput and normalized to v1.0.
+const legacyManifest: LegacySealManifest = {
+  sealVersion: "0.5",
+  target: "endpoints",
+  queries: manifest.queries,
+};
+const anyManifestInput: SealManifestInput = legacyManifest;
+const migratedManifest: SealManifest = migrateManifest(anyManifestInput);
+const payloadStr: string = canonicalManifestPayload(migratedManifest);
+const hmacSig: ManifestSignature = signManifest(migratedManifest, { key: "secret", keyId: "k1" });
+const syncVerified: boolean = verifyManifestSignature(migratedManifest, hmacSig, { key: "secret", keyId: "k1" });
+const verifiedWithSig: SealManifest = verifyManifest(legacyManifest, { signature: hmacSig, verifyKey: "secret", keyId: "k1" });
+const sealedClientFromLegacy = createSealedClient(legacyManifest, { url: "https://ch.invalid", signature: hmacSig, verifyKey: "secret" });
+declare const edKey: CryptoKey;
+const asyncSig: Promise<ManifestSignature> = signManifestAsync(migratedManifest, { alg: "ed25519", privateKey: edKey, keyId: "ed1" });
+const asyncOk: Promise<boolean> = verifyManifestSignatureAsync(migratedManifest, hmacSig, { publicKey: edKey, keyId: "ed1" });
+const signedSeal = seal({ bars }, { target: "endpoints", signKey: "secret", signKeyId: "k1" });
+assert<Equal<typeof signedSeal.signature, ManifestSignature | undefined>>();
+assert<Equal<"E-MANIFEST" extends ErrorCode ? true : false, true>>();
+void [payloadStr, syncVerified, verifiedWithSig, sealedClientFromLegacy, asyncSig, asyncOk];
+
+// @ts-expect-error a v0.4 manifest is rejected by the v1.0 contracts
 const staleManifest: SealManifest = { sealVersion: "0.4", target: "endpoints", queries: [] };
+
+// @ts-expect-error a future v2.0 manifest is rejected by the v1.0 contracts
+const futureManifest: SealManifestInput = { sealVersion: "2.0", target: "endpoints", queries: [] };
+void [staleManifest, futureManifest];
 
 declare const snapshot: CatalogSnapshot;
 assert<Equal<typeof snapshot.snapshotVersion, "0.5">>();

@@ -6,12 +6,12 @@ Measured bundle-size and type-check cost budgets for chdf. This file is the sing
 
 | Budget | Pinned | Margin | What it is |
 | :-- | --: | --: | :-- |
-| `core.gzip` | 244 834 B | 10 % | Full `chdf` entry point (all core + folded exports and auto-registered `ArrowStream` + LZ4 codec), bundled and minified with esbuild, gzipped; pure folded modules (`model`, `local`, `source`, `ts`, `exact`) remain tree-shakeable when unused (decision 0097) |
+| `core.gzip` | 248 660 B | 10 % | Full `chdf` entry point (all core + folded exports and auto-registered `ArrowStream` + LZ4 codec), bundled and minified with esbuild, gzipped; pure folded modules (`model`, `local`, `source`, `ts`, `exact`) remain tree-shakeable when unused (decision 0097) |
 | `core.gzip.max` | 256 000 B | ceiling | Core bundle ceiling (spec §3.2), raised from 30 000 B via decisions 0032 (40 KB), 0043 (60 KB), 0056 (75 KB), 0074 (100 KB), 0084 (130 KB), and 0095 (256 KB), and finalized in decision 0105 (E11) |
-| `guide.gzip` | 29 364 B | 10 % | Full `chdf/guide` entry point (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs` and its seven data files including `docs.json`), bundled and gzipped; tracked separately from `core.gzip` (decisions 0022, 0100, 0112) |
+| `guide.gzip` | 30 844 B | 10 % | Full `chdf/guide` entry point (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs` and its seven data files including `docs.json`), bundled and gzipped; tracked separately from `core.gzip` (decisions 0022, 0100, 0112) |
 | `guide.gzip.max` | 35 000 B | ceiling | Hard ceiling on standalone `chdf/guide` gzip size so `chdf guide` remains complete in a single AI context read (O-19, decision 0112) |
-| `arrow.gzip` | 35 275 B | 10 % | Standalone `chdf/arrow` entry point (Flechette codec, framing checks, batched UTF-8 strings, LZ4 Frame decompression), bundled and gzipped; auto-registered by `chdf` and retained standalone so `chdf/sealed` apps can opt in without pulling the compiler (decisions 0011, 0029, 0078, 0097) |
-| `sealed.gzip` | 28 955 B | 10 % | Full `chdf/sealed` compiler-free, Arrow-free, Node-free runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`, `createSealedHandler`), bundled and gzipped; imports zero compiler, Arrow/Flechette, or `node:*` code (decisions 0083, 0097, 0135) |
+| `arrow.gzip` | 35 805 B | 10 % | Standalone `chdf/arrow` entry point (Flechette codec, framing checks, batched UTF-8 strings, LZ4 Frame decompression), bundled and gzipped; auto-registered by `chdf` and retained standalone so `chdf/sealed` apps can opt in without pulling the compiler (decisions 0011, 0029, 0078, 0097) |
+| `sealed.gzip` | 33 453 B | 10 % | Full `chdf/sealed` compiler-free, Arrow-free, Node-free runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`, `createSealedHandler`), bundled and gzipped; imports zero compiler, Arrow/Flechette, or `node:*` code (decisions 0083, 0097, 0135) |
 | `types.current.instantiations` | 332 967 | 5 % | TypeScript 7.0 type instantiations (single-threaded checker) for the wide-catalog program against the contracts |
 | `types.current.seconds.max` | 60 s | ceiling | Maximum check time for the wide-catalog program on TypeScript 7.0 (~0.6 s idle, up to 12.1 s under heavy machine load) |
 

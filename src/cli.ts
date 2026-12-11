@@ -70,7 +70,7 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   info: ["help", "snapshot", "url", "local", "path", ...SOURCE_FLAGS, "db", "databases", "table", "json", ...AUTH_FLAGS],
   describe: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "top", "exact", "scan", "window", "json", ...AUTH_FLAGS],
   pull: ["help", "url", "local", "path", ...SOURCE_FLAGS, "db", "databases", "table", "overlay", "profile", "profile-rows", "out", "types", "type-name", "contracts", "now", "no-stats", "no-docs", ...AUTH_FLAGS],
-  seal: ["help", "target", "snapshot", "out", "format", "view-db", "view-definer", "reader-role", "now", "allow-raw", "public-origin", "acknowledge-count-disclosure", "require-causal", "no-assumptions", "fail-on-advisory", "strip-governance", "prune"],
+  seal: ["help", "target", "snapshot", "out", "format", "view-db", "view-definer", "reader-role", "now", "allow-raw", "public-origin", "acknowledge-count-disclosure", "require-causal", "no-assumptions", "fail-on-advisory", "strip-governance", "prune", "sign-key-env", "sign-key-id"],
   check: ["help", "snapshot", "now", "require-causal", "no-assumptions", "fail-on-advisory", "json"],
   head: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "limit", "max-width", "json", "csv", "ndjson", ...AUTH_FLAGS],
   run: ["help", "export", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "param", "limit", "max-width", "now", "sql", "dry-run", "json", "csv", "ndjson", ...AUTH_FLAGS],
@@ -512,7 +512,7 @@ function fileSourceFromFlags(flags: ParsedFlags): {
 
 const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
   pull: "Usage: chdf pull (--url <url> | --local [--path <dir>] | --file <path> [--format <fmt>] [--compression <c>] [--sqlite-table <t>]) [--db <d1,d2>] [--table <name>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts>] [--type-name <name>] [--contracts <pkg>] [--now <iso>] [--no-stats] [--no-docs]",
-  seal: "Usage: chdf seal <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--format <row_binary|arrow|negotiated>] [--view-db <db>] [--view-definer <role>] [--reader-role <role>] [--now <iso>] [--strip-governance] [--prune <deployed.json>] [--allow-raw] [--public-origin] [--acknowledge-count-disclosure] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
+  seal: "Usage: chdf seal <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--format <row_binary|arrow|negotiated>] [--view-db <db>] [--view-definer <role>] [--reader-role <role>] [--now <iso>] [--strip-governance] [--sign-key-env <VAR>] [--sign-key-id <id>] [--prune <deployed.json>] [--allow-raw] [--public-origin] [--acknowledge-count-disclosure] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
   check: "Usage: chdf check <module> [--snapshot <catalog.json>] [--now <iso>] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
   doctor: "Usage: chdf doctor (--url <url> | --local [--path <dir>])",
   info: "Usage: chdf info [--snapshot <catalog.json> | --url <url> | --local [--path <dir>] | --file <path>] [--db <d1,d2>] [--table <db.table>] [--json]",
@@ -529,7 +529,7 @@ const USAGE = [
   "",
   "Commands:",
   "  pull     (--url <url> | --local [--path <dir>] | --file <path> [--format <fmt>]) [--db <d1,d2>] [--table <name>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts>] [--no-stats] [--no-docs]",
-  "  seal     <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--format <row_binary|arrow|negotiated>] [--strip-governance] [--prune <deployed.json>] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
+  "  seal     <module> --target <handlers|endpoints|views|direct> [--snapshot <catalog.json>] [--out <dir>] [--format <row_binary|arrow|negotiated>] [--strip-governance] [--sign-key-env <VAR>] [--sign-key-id <id>] [--prune <deployed.json>] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
   "  check    <module> [--snapshot <catalog.json>] [--now <iso>] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
   "  doctor   (--url <url> | --local [--path <dir>])",
   "  info     [--snapshot <catalog.json> | --url <url> | --local | --file <path>] [--db <d1,d2>] [--table <db.table>] [--json]",
@@ -896,6 +896,19 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       if (!entryPath) fail("E-TYPE", "chdf seal requires a query module path: chdf seal <module> --target <target>.");
       const target = strFlag(flags, "target") as SealTarget | undefined;
       if (!target) fail("E-TYPE", "chdf seal requires --target <handlers|endpoints|views|direct>.");
+      const signKeyEnv = strFlag(flags, "sign-key-env");
+      const signKeyId = strFlag(flags, "sign-key-id");
+      if (signKeyId !== undefined && signKeyEnv === undefined) {
+        fail("E-TYPE", "chdf seal --sign-key-id requires --sign-key-env <VAR>.");
+      }
+      let signKey: string | undefined;
+      if (signKeyEnv !== undefined) {
+        const val = process.env[signKeyEnv];
+        if (!val) {
+          fail("E-TYPE", `chdf seal --sign-key-env ${JSON.stringify(signKeyEnv)} is unset or empty.`);
+        }
+        signKey = val;
+      }
       const snapPath = strFlag(flags, "snapshot");
       const snapshot = snapPath ? (JSON.parse(readFileSync(resolve(snapPath), "utf8")) as CatalogSnapshot) : undefined;
       const { queries, parameterOptions } = await loadQueryModule(entryPath);
@@ -917,6 +930,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         ...(flags["fail-on-advisory"] === true ? { failOnAdvisory: true } : {}),
         ...(formatFlag ? { format: formatFlag } : {}),
         ...(stripGovernance ? { stripGovernance: true } : {}),
+        ...(signKey !== undefined ? { signKey } : {}),
+        ...(signKeyId !== undefined ? { signKeyId } : {}),
       });
       const outDir = resolve(strFlag(flags, "out") ?? "sealed");
       mkdirSync(outDir, { recursive: true });
@@ -930,6 +945,16 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         const governancePath = resolve(outDir, "governance.json");
         writeFileSync(governancePath, `${JSON.stringify(output.governance, null, 2)}\n`, "utf8");
         written.push(governancePath);
+      }
+      if (output.signature) {
+        const sigPath = resolve(outDir, "manifest.sig");
+        const canonicalSig = {
+          alg: output.signature.alg,
+          ...(output.signature.keyId !== undefined ? { keyId: output.signature.keyId } : {}),
+          sig: output.signature.sig,
+        };
+        writeFileSync(sigPath, `${JSON.stringify(canonicalSig, null, 2)}\n`, "utf8");
+        written.push(sigPath);
       }
       for (const w of output.warnings) io.stderr(`WARNING: ${w}`);
       io.stdout(`Sealed ${output.manifest.queries.length} query(ies) [${target}] -> ${written.join(", ")}`);

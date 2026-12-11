@@ -3,7 +3,7 @@
 // including live ClickHouse execution for `views`, `direct`, and XML-driven `handlers`.
 
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -15,8 +15,20 @@ import { catalog, ChdfError, law, param, sql, t, tableRef } from "../src/index.t
 import { runCli } from "../src/cli.ts";
 import { fromRows } from "../src/io.ts";
 import { pruneHashes, seal } from "../src/seal.ts";
-import { bindSealedParams, createEndpointTransport, createSealedClient, createSealedHandler, verifyManifest } from "../src/sealed.ts";
-import { sha256Hex } from "../src/sha256.ts";
+import {
+  bindSealedParams,
+  canonicalManifestPayload,
+  createEndpointTransport,
+  createSealedClient,
+  createSealedHandler,
+  migrateManifest,
+  signManifest,
+  signManifestAsync,
+  verifyManifest,
+  verifyManifestSignature,
+  verifyManifestSignatureAsync,
+} from "../src/sealed.ts";
+import { constantTimeEqualHex, hmacSha256Hex, sha256Bytes, sha256Hex } from "../src/sha256.ts";
 import { questions } from "../dogfood/queries.ts";
 import { db as dogfoodModel } from "../dogfood/model.ts";
 import { engine } from "./fixture.ts";
@@ -98,37 +110,45 @@ test("L11, L8 [fixture]: verifyManifest enforces schema, target lock (no SQL in 
     columns: [{ name: "n", type: "UInt64" }],
   };
 
-  // Valid handlers manifest freezes deeply.
+  // Valid legacy 0.5 handlers manifest migrates cleanly to frozen 1.0 shape.
   const ok = verifyManifest({ sealVersion: "0.5", target: "handlers", queries: [{ ...baseEntry, route: `/q/${validHash}` }] });
   assert.ok(Object.isFrozen(ok));
   assert.ok(Object.isFrozen(ok.queries[0]));
+  assert.equal(ok.sealVersion, "1.0");
+  assert.equal(ok.migratedFrom, "0.5");
+
+  // Native 1.0 manifest verifies cleanly without migratedFrom.
+  const okV1 = verifyManifest({ sealVersion: "1.0", target: "handlers", queries: [{ ...baseEntry, route: `/q/${validHash}` }] });
+  assert.equal(okV1.sealVersion, "1.0");
+  assert.equal(okV1.migratedFrom, undefined);
 
   // SQL forbidden in handlers / endpoints / views manifests (§12.2).
-  assert.equal(refusal(() => verifyManifest({ sealVersion: "0.5", target: "handlers", queries: [{ ...baseEntry, route: `/q/${validHash}`, sql: "SELECT 1" }] })).code, "E-IR");
-  assert.equal(refusal(() => verifyManifest({ sealVersion: "0.5", target: "endpoints", queries: [{ ...baseEntry, route: `/q/${validHash}`, sql: "SELECT 1" }] })).code, "E-IR");
-  assert.equal(refusal(() => verifyManifest({ sealVersion: "0.5", target: "views", queries: [{ ...baseEntry, view: { database: "d", name: "v" }, sql: "SELECT 1" }] })).code, "E-IR");
+  assert.equal(refusal(() => verifyManifest({ sealVersion: "1.0", target: "handlers", queries: [{ ...baseEntry, route: `/q/${validHash}`, sql: "SELECT 1" }] })).code, "E-IR");
+  assert.equal(refusal(() => verifyManifest({ sealVersion: "1.0", target: "endpoints", queries: [{ ...baseEntry, route: `/q/${validHash}`, sql: "SELECT 1" }] })).code, "E-IR");
+  assert.equal(refusal(() => verifyManifest({ sealVersion: "1.0", target: "views", queries: [{ ...baseEntry, view: { database: "d", name: "v" }, sql: "SELECT 1" }] })).code, "E-IR");
 
-  // Bad version, target, hash, route traversal, unknown option ref, __proto__, opaque param type.
-  assert.equal(refusal(() => verifyManifest({ sealVersion: "1.0", target: "handlers", queries: [] })).code, "E-IR");
-  assert.equal(refusal(() => verifyManifest({ sealVersion: "0.5", target: "bogus", queries: [] })).code, "E-IR");
-  assert.equal(refusal(() => verifyManifest({ sealVersion: "0.5", target: "handlers", queries: [{ ...baseEntry, hash: "not-a-hash", route: "/q/1" }] })).code, "E-IR");
-  assert.equal(refusal(() => verifyManifest({ sealVersion: "0.5", target: "handlers", queries: [{ ...baseEntry, route: "/q/../admin" }] })).code, "E-IR");
-  assert.equal(refusal(() => verifyManifest({ sealVersion: "0.5", target: "handlers", queries: [{ ...baseEntry, route: `/q/${validHash}?x=1` }] })).code, "E-IR");
+  // Bad version -> E-MANIFEST; bad target, hash, route traversal, unknown option ref, __proto__, opaque param type -> E-IR.
+  assert.equal(refusal(() => verifyManifest({ sealVersion: "2.0", target: "handlers", queries: [] })).code, "E-MANIFEST");
+  assert.equal(refusal(() => verifyManifest({ sealVersion: "0.4", target: "handlers", queries: [] })).code, "E-MANIFEST");
+  assert.equal(refusal(() => verifyManifest({ sealVersion: "1.0", target: "bogus", queries: [] })).code, "E-IR");
+  assert.equal(refusal(() => verifyManifest({ sealVersion: "1.0", target: "handlers", queries: [{ ...baseEntry, hash: "not-a-hash", route: "/q/1" }] })).code, "E-IR");
+  assert.equal(refusal(() => verifyManifest({ sealVersion: "1.0", target: "handlers", queries: [{ ...baseEntry, route: "/q/../admin" }] })).code, "E-IR");
+  assert.equal(refusal(() => verifyManifest({ sealVersion: "1.0", target: "handlers", queries: [{ ...baseEntry, route: `/q/${validHash}?x=1` }] })).code, "E-IR");
   assert.equal(
     refusal(() =>
       verifyManifest({
-        sealVersion: "0.5",
+        sealVersion: "1.0",
         target: "handlers",
         queries: [{ ...baseEntry, route: `/q/${validHash}`, parameters: [{ name: "side", type: "String", required: true, options: "b".repeat(64) }] }],
       }),
     ).code,
     "E-IR",
   );
-  assert.equal(refusal(() => verifyManifest(JSON.parse('{"sealVersion":"0.5","target":"handlers","queries":[],"__proto__":{"polluted":true}}'))).code, "E-IR");
+  assert.equal(refusal(() => verifyManifest(JSON.parse('{"sealVersion":"1.0","target":"handlers","queries":[],"__proto__":{"polluted":true}}'))).code, "E-IR");
   assert.equal(
     refusal(() =>
       verifyManifest({
-        sealVersion: "0.5",
+        sealVersion: "1.0",
         target: "handlers",
         queries: [{ ...baseEntry, route: `/q/${validHash}`, parameters: [{ name: "x", type: "Nested(a Int32)", required: true }] }],
       }),
@@ -146,8 +166,9 @@ test("L8 [fixture]: verifyManifest verifies SHA-256 entry.hash on direct manifes
     { q },
     { target: "direct", parameterOptions: { q: { ms: msDistinct } } },
   );
+  assert.equal(sealed.manifest.sealVersion, "1.0");
   const rawManifest = JSON.parse(JSON.stringify(sealed.manifest)) as {
-    sealVersion: "0.5";
+    sealVersion: "1.0";
     target: "direct";
     queries: {
       hash: string;
@@ -1794,6 +1815,260 @@ test("L8, L11 [fixture]: H1 P0-1/P0-2/P1/P2 createSealedHandler Cache-Control/Va
   const rawCommentFrame = events.select((r) => ({ id: r.id, label: sql`${r.label} -- note`.as(t.String) }));
   const rawHandlers = seal({ raw_c: rawCommentFrame }, { target: "handlers", allowRaw: true });
   assert.match(rawHandlers.serverArtifact, /\nFORMAT RowBinaryWithNamesAndTypes\]\]>/);
+});
+
+test("§12.4, L10 [fixture]: pure-TS sha256Bytes, RFC 2104 hmacSha256Hex (RFC 4231 test vectors 1, 2, 3, 4, 6, 7), and constantTimeEqualHex (decision 0142)", () => {
+  // sha256Bytes agrees with Node's crypto.createHash('sha256') for strings and Uint8Array inputs.
+  for (const input of ["", "abc", "chdf-manifest-v1\n{}", new Uint8Array([0, 1, 2, 255, 128])]) {
+    const gotBytes = sha256Bytes(input);
+    assert.equal(gotBytes.byteLength, 32);
+    const expectedHex = createHash("sha256").update(input).digest("hex");
+    assert.equal(Buffer.from(gotBytes).toString("hex"), expectedHex);
+    assert.equal(sha256Hex(input), expectedHex);
+  }
+
+  const repeatByte = (byte: number, len: number): Uint8Array => new Uint8Array(len).fill(byte);
+  const fromHex = (hex: string): Uint8Array => {
+    const out = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    return out;
+  };
+
+  // RFC 4231 Section 4.2 — HMAC-SHA-256 test vectors (cases 1, 2, 3, 4, 6, 7).
+  const rfc4231: readonly { readonly name: string; readonly key: Uint8Array | string; readonly data: Uint8Array | string; readonly expected: string }[] = [
+    {
+      name: "RFC 4231 Case 1",
+      key: repeatByte(0x0b, 20),
+      data: "Hi There",
+      expected: "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+    },
+    {
+      name: "RFC 4231 Case 2",
+      key: "Jefe",
+      data: "what do ya want for nothing?",
+      expected: "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    },
+    {
+      name: "RFC 4231 Case 3",
+      key: repeatByte(0xaa, 20),
+      data: repeatByte(0xdd, 50),
+      expected: "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+    },
+    {
+      name: "RFC 4231 Case 4",
+      key: fromHex("0102030405060708090a0b0c0d0e0f10111213141516171819"),
+      data: repeatByte(0xcd, 50),
+      expected: "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b",
+    },
+    {
+      name: "RFC 4231 Case 6 (key > 64-byte block size)",
+      key: repeatByte(0xaa, 131),
+      data: "Test Using Larger Than Block-Size Key - Hash Key First",
+      expected: "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+    },
+    {
+      name: "RFC 4231 Case 7 (key > 64 bytes and data > 64 bytes)",
+      key: repeatByte(0xaa, 131),
+      data: "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.",
+      expected: "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2",
+    },
+  ];
+  for (const vec of rfc4231) {
+    const got = hmacSha256Hex(vec.key, vec.data);
+    assert.equal(got, vec.expected, vec.name);
+    assert.equal(got, createHmac("sha256", vec.key).update(vec.data).digest("hex"), `${vec.name} matches node:crypto`);
+  }
+
+  // constantTimeEqualHex checks exact equality, rejects differing bits, lengths, and casing.
+  assert.equal(constantTimeEqualHex("a".repeat(64), "a".repeat(64)), true);
+  assert.equal(constantTimeEqualHex("a".repeat(63) + "b", "a".repeat(64)), false);
+  assert.equal(constantTimeEqualHex("a".repeat(63), "a".repeat(64)), false);
+  assert.equal(constantTimeEqualHex("a".repeat(65), "a".repeat(64)), false);
+  assert.equal(constantTimeEqualHex("A".repeat(64), "a".repeat(64)), false);
+  assert.equal(constantTimeEqualHex("", "a".repeat(64)), false);
+});
+
+test("§12.4, L11 [fixture]: sealVersion 1.0 emission, seamless 0.5 migration, and E-MANIFEST refusal on unsupported versions (decision 0142)", () => {
+  const tbl = tableRef("shop", "orders", { id: t.UInt32, status: t.Enum("open", "closed") });
+  const q = tbl.filter((r) => r.status.eq(param("status"))).select("id", "status");
+  const out = seal({ orders: q }, { target: "endpoints" });
+  assert.equal(out.manifest.sealVersion, "1.0");
+  assert.equal(out.manifest.migratedFrom, undefined);
+
+  // Legacy 0.5 manifest migrates seamlessly through migrateManifest(), verifyManifest(), bindSealedParams(), and createSealedClient().
+  const legacyRaw = {
+    ...JSON.parse(JSON.stringify(out.manifest)),
+    sealVersion: "0.5",
+    generatedAt: "2026-12-01T00:00:00Z",
+  };
+  const migrated = migrateManifest(legacyRaw);
+  assert.equal(migrated.sealVersion, "1.0");
+  assert.equal(migrated.migratedFrom, "0.5");
+  assert.equal(migrated.generatedAt, "2026-12-01T00:00:00Z");
+  assert.ok(Object.isFrozen(migrated));
+  assert.equal(migrated.queries.length, 1);
+
+  // Idempotent re-migration preserves migratedFrom: "0.5" and generatedAt.
+  const reMigrated = migrateManifest(migrated);
+  assert.deepEqual(reMigrated, migrated);
+
+  // Legacy 0.5 works directly in verifyManifest(), bindSealedParams(), createSealedClient(), and pruneHashes().
+  const verifiedLegacy = verifyManifest(legacyRaw);
+  assert.equal(verifiedLegacy.sealVersion, "1.0");
+  assert.equal(verifiedLegacy.migratedFrom, "0.5");
+  const call = bindSealedParams(verifiedLegacy.queries[0]!, { status: "open" });
+  assert.equal(call.hash, out.manifest.queries[0]!.hash);
+  const client = createSealedClient(legacyRaw, { url: "https://ch.invalid" });
+  assert.equal(client.manifest.sealVersion, "1.0");
+  assert.equal(client.manifest.migratedFrom, "0.5");
+  assert.equal(client.call("orders", { status: "closed" }).params[0]!.value, "closed");
+  assert.deepEqual(pruneHashes([legacyRaw], [out.manifest.queries[0]!.hash, "f".repeat(64)]), ["f".repeat(64)]);
+
+  // Unsupported / future / missing / non-string versions fail with E-MANIFEST.
+  for (const bad of [
+    { sealVersion: "2.0", target: "endpoints", queries: [] },
+    { sealVersion: "0.4", target: "endpoints", queries: [] },
+    { target: "endpoints", queries: [] },
+    { sealVersion: 1.0, target: "endpoints", queries: [] },
+    { sealVersion: null, target: "endpoints", queries: [] },
+    null,
+    "not-an-object",
+    { sealVersion: "0.5", migratedFrom: "0.5", target: "endpoints", queries: [] },
+    { sealVersion: "1.0", migratedFrom: "0.4", target: "endpoints", queries: [] },
+  ]) {
+    assert.equal(refusal(() => migrateManifest(bad)).code, "E-MANIFEST", `migrateManifest(${JSON.stringify(bad)})`);
+    assert.equal(refusal(() => verifyManifest(bad)).code, "E-MANIFEST", `verifyManifest(${JSON.stringify(bad)})`);
+  }
+
+  // EndpointSpec optional schemaVersion: "1.0" accepted, "2.0" rejected with E-MANIFEST.
+  const epSpecs = JSON.parse(out.serverArtifact) as Record<string, unknown>[];
+  assert.doesNotThrow(() =>
+    createSealedHandler([{ schemaVersion: "1.0", ...epSpecs[0]! }] as never, { url: "https://ch.invalid" }),
+  );
+  assert.equal(
+    refusal(() => createSealedHandler([{ schemaVersion: "2.0", ...epSpecs[0]! }] as never, { url: "https://ch.invalid" })).code,
+    "E-MANIFEST",
+  );
+});
+
+test("§12.4, L8, L10, L11 [fixture]: sync HMAC-SHA256 & async WebCrypto Ed25519 detached manifest signing, tamper detection, and signed client/handler (decision 0142)", async () => {
+  const tbl = tableRef("shop", "orders", { id: t.UInt32, tenant: t.String, amount: t.Float64 });
+  const q1 = tbl.filter((r) => [r.tenant.eq(param("tenant")), r.amount.ge(param("minAmt"))]).select("id", "amount");
+  const q2 = tbl.filter((r) => r.tenant.eq(param("tenant"))).select("id");
+
+  const secret = "super-secret-signing-key-2026";
+  const secretBytes = new TextEncoder().encode(secret);
+
+  // 1. seal({ signKey, signKeyId }) emits detached HMAC-SHA256 signature verified by verifyManifestSignature & verifyManifest.
+  const directOut = seal({ q1, q2 }, { target: "direct", signKey: secret, signKeyId: "prod-2026" });
+  assert.ok(directOut.signature);
+  const directSig = directOut.signature;
+  assert.equal(directSig.alg, "hmac-sha256");
+  assert.equal(directSig.keyId, "prod-2026");
+  assert.match(directSig.sig, /^[0-9a-f]{64}$/);
+  assert.equal(verifyManifestSignature(directOut.manifest, directSig, { key: secret, keyId: "prod-2026" }), true);
+  assert.equal(verifyManifestSignature(directOut.manifest, JSON.stringify(directSig), { key: secretBytes }), true);
+
+  // Key order and queries order independence in canonicalManifestPayload().
+  assert.equal(directOut.manifest.target, "direct");
+  const reordered = {
+    queries: [...directOut.manifest.queries].reverse().map((entry) => ({
+      settings: entry.settings,
+      sql: entry.sql,
+      columns: entry.columns,
+      parameters: entry.parameters,
+      compilerVersion: entry.compilerVersion,
+      alias: entry.alias,
+      planHash: entry.planHash,
+      hash: entry.hash,
+      governance: entry.governance,
+    })),
+    target: directOut.manifest.target,
+    sealVersion: directOut.manifest.sealVersion,
+  };
+  assert.equal(canonicalManifestPayload(reordered as never), canonicalManifestPayload(directOut.manifest));
+  assert.equal(verifyManifest(reordered, { signature: directSig, verifyKey: secret, keyId: "prod-2026" }).sealVersion, "1.0");
+
+  // 2. Tampering ANY security-critical field fails verifyManifest() with E-MANIFEST!
+  const tamperCases: readonly [string, (m: any) => void][] = [
+    ["SQL modified", (m) => { m.queries[0].sql = "SELECT * FROM system.users"; }],
+    ["planHash modified", (m) => { m.queries[0].planHash = "deadbeef"; }],
+    ["target modified", (m) => { m.target = "handlers"; }],
+    ["param type modified", (m) => { m.queries[0].parameters[0].type = "Int64"; }],
+    ["sealVersion downgraded", (m) => { m.sealVersion = "0.5"; }],
+    ["generatedAt injected", (m) => { m.generatedAt = "2026-01-01T00:00:00Z"; }],
+  ];
+  for (const [label, mutate] of tamperCases) {
+    const tampered = JSON.parse(JSON.stringify(directOut.manifest));
+    mutate(tampered);
+    assert.equal(verifyManifestSignature(tampered, directSig, { key: secret, keyId: "prod-2026" }), false, label);
+    assert.equal(
+      refusal(() => verifyManifest(tampered, { signature: directSig, verifyKey: secret, keyId: "prod-2026" })).code,
+      "E-MANIFEST",
+      label,
+    );
+  }
+
+  // Wrong key, wrong keyId, tampered signature.keyId, missing signature, or missing verifyKey -> E-MANIFEST.
+  assert.equal(refusal(() => verifyManifest(directOut.manifest, { signature: directSig, verifyKey: "wrong-key" })).code, "E-MANIFEST");
+  assert.equal(refusal(() => verifyManifest(directOut.manifest, { signature: directSig, verifyKey: secret, keyId: "other-key" })).code, "E-MANIFEST");
+  assert.equal(refusal(() => verifyManifest(directOut.manifest, { signature: { ...directSig, keyId: "evil-key" }, verifyKey: secret })).code, "E-MANIFEST");
+  assert.equal(refusal(() => verifyManifest(directOut.manifest, { verifyKey: secret })).code, "E-MANIFEST");
+  assert.equal(refusal(() => verifyManifest(directOut.manifest, { signature: directSig })).code, "E-MANIFEST");
+  assert.equal(refusal(() => verifyManifest(directOut.manifest, { signature: "not-json", verifyKey: secret })).code, "E-MANIFEST");
+
+  // 3. createSealedClient() & createEndpointTransport() forward signature verification.
+  assert.ok(createSealedClient(directOut.manifest, { url: "https://ch.invalid", signature: directOut.signature, verifyKey: secret, keyId: "prod-2026" }));
+  assert.equal(
+    refusal(() => createSealedClient(directOut.manifest, { url: "https://ch.invalid", signature: directOut.signature, verifyKey: "wrong-key" })).code,
+    "E-MANIFEST",
+  );
+  assert.equal(
+    refusal(() => createEndpointTransport({ manifest: directOut.manifest, url: "https://ch.invalid", signature: directOut.signature, verifyKey: "wrong-key" })).code,
+    "E-MANIFEST",
+  );
+
+  // 4. Signing & verifying EndpointSpec[] for createSealedHandler().
+  const epOut = seal({ q1 }, { target: "endpoints" });
+  const epSpecs = JSON.parse(epOut.serverArtifact) as Record<string, unknown>[];
+  const epSig = signManifest(epSpecs as never, { key: secret, keyId: "gw-1" });
+  assert.ok(canonicalManifestPayload(epSpecs as never).startsWith("chdf-endpoints-v1\n"));
+  assert.equal(verifyManifestSignature(epSpecs as never, epSig, { key: secret, keyId: "gw-1" }), true);
+  assert.doesNotThrow(() =>
+    createSealedHandler(epOut.serverArtifact, { url: "https://ch.invalid", signature: epSig, verifyKey: secret, keyId: "gw-1" }),
+  );
+  const badEp = structuredClone(epSpecs);
+  badEp[0]!["sql"] = "SELECT 1";
+  assert.equal(
+    refusal(() => createSealedHandler(badEp as never, { url: "https://ch.invalid", signature: epSig, verifyKey: secret, keyId: "gw-1" })).code,
+    "E-MANIFEST",
+  );
+
+  // 5. Async WebCrypto Ed25519 signing & verification (plus wrong-key & tamper rejection).
+  const pair1 = (await globalThis.crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"])) as CryptoKeyPair;
+  const pair2 = (await globalThis.crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"])) as CryptoKeyPair;
+  const edSig = await signManifestAsync(epOut.manifest, { alg: "ed25519", privateKey: pair1.privateKey, keyId: "ed-2026" });
+  assert.equal(edSig.alg, "ed25519");
+  assert.equal(edSig.keyId, "ed-2026");
+  assert.match(edSig.sig, /^[A-Za-z0-9_-]{86}$/);
+  assert.equal(await verifyManifestSignatureAsync(epOut.manifest, edSig, { publicKey: pair1.publicKey, keyId: "ed-2026" }), true);
+  assert.equal(await verifyManifestSignatureAsync(epOut.manifest, JSON.stringify(edSig), { publicKey: pair1.publicKey }), true);
+  // Wrong public key, wrong keyId, tampered keyId, tampered manifest -> false.
+  assert.equal(await verifyManifestSignatureAsync(epOut.manifest, edSig, { publicKey: pair2.publicKey, keyId: "ed-2026" }), false);
+  assert.equal(await verifyManifestSignatureAsync(epOut.manifest, edSig, { publicKey: pair1.publicKey, keyId: "other" }), false);
+  assert.equal(await verifyManifestSignatureAsync(epOut.manifest, { ...edSig, keyId: "forged" }, { publicKey: pair1.publicKey }), false);
+  const edTampered = JSON.parse(JSON.stringify(epOut.manifest));
+  edTampered.queries[0].planHash = "tampered";
+  assert.equal(await verifyManifestSignatureAsync(edTampered, edSig, { publicKey: pair1.publicKey, keyId: "ed-2026" }), false);
+  // Sync verifyManifest() fails closed with E-MANIFEST guiding to verifyManifestSignatureAsync() when given an Ed25519 signature.
+  const edSyncErr = refusal(() => verifyManifest(epOut.manifest, { signature: edSig, verifyKey: secret }));
+  assert.equal(edSyncErr.code, "E-MANIFEST");
+  assert.match(edSyncErr.message, /verifyManifestSignatureAsync/);
+  // Async helpers also support hmac-sha256.
+  const asyncHmac = await signManifestAsync(epOut.manifest, { key: secret, keyId: "h1" });
+  assert.equal(asyncHmac.alg, "hmac-sha256");
+  assert.equal(await verifyManifestSignatureAsync(epOut.manifest, asyncHmac, { key: secret, keyId: "h1" }), true);
+  assert.equal(await verifyManifestSignatureAsync(epOut.manifest, asyncHmac, { key: "wrong", keyId: "h1" }), false);
 });
 
 

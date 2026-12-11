@@ -22,7 +22,13 @@ compiles  sql
 compiles  catalog
 built     connect
 compiles  tableRef
+built     migrateManifest (chdf/sealed)
 built     verifyManifest (chdf/sealed)
+built     canonicalManifestPayload (chdf/sealed)
+built     signManifest (chdf/sealed)
+built     verifyManifestSignature (chdf/sealed)
+built     signManifestAsync (chdf/sealed)
+built     verifyManifestSignatureAsync (chdf/sealed)
 built     bindSealedParams (chdf/sealed)
 built     createEndpointTransport (chdf/sealed)
 built     createSealedClient (chdf/sealed)

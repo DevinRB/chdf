@@ -523,3 +523,66 @@ test("H3 P1 [fixture]: CLI coerces --bool=true/false, rejects missing flag value
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("§12.4, L10 [fixture]: chdf seal --sign-key-env and --sign-key-id write manifest.sig and verify end-to-end (decision 0142)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { verifyManifest } = await import("../src/sealed.ts");
+  const dir = mkdtempSync(join(tmpdir(), "chdf-cli-seal-sign-"));
+  const prevKey = process.env["CHDF_SIGN_KEY"];
+  try {
+    const indexPath = resolve(ROOT, "src/index.ts").replace(/\\/g, "/");
+    const modPath = join(dir, "queries.ts");
+    const outDir = join(dir, "sealed");
+    writeFileSync(
+      modPath,
+      [
+        `import { param, t, tableRef } from ${JSON.stringify(indexPath)};`,
+        `const orders = tableRef("shop", "orders", { id: t.UInt32, tenant: t.String });`,
+        `export const queries = { by_tenant: orders.filter((r) => r.tenant.eq(param("tenant"))).select("id") };`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    // 1. Missing env var fails with E-TYPE and exit code 1.
+    delete process.env["CHDF_SIGN_KEY"];
+    const missingEnv = captureIo();
+    assert.equal(await runCli(["seal", modPath, "--target", "endpoints", "--out", outDir, "--sign-key-env", "CHDF_SIGN_KEY"], missingEnv.io), 1);
+    assert.match(missingEnv.err.join("\n"), /E-TYPE.*CHDF_SIGN_KEY.*unset or empty/);
+
+    // 2. --sign-key-id without --sign-key-env fails with E-TYPE.
+    const missingFlag = captureIo();
+    assert.equal(await runCli(["seal", modPath, "--target", "endpoints", "--out", outDir, "--sign-key-id", "prod-2026"], missingFlag.io), 1);
+    assert.match(missingFlag.err.join("\n"), /E-TYPE.*--sign-key-env/);
+
+    // 3. Valid --sign-key-env + --sign-key-id emits manifest.json (sealVersion 1.0) and manifest.sig.
+    process.env["CHDF_SIGN_KEY"] = "ci-hmac-secret-2026";
+    const okRun = captureIo();
+    assert.equal(
+      await runCli(
+        ["seal", modPath, "--target", "endpoints", "--out", outDir, "--sign-key-env", "CHDF_SIGN_KEY", "--sign-key-id", "prod-2026"],
+        okRun.io,
+      ),
+      0,
+      okRun.err.join("\n"),
+    );
+    assert.match(okRun.out.join("\n"), /manifest\.sig/);
+    const manifestJson = JSON.parse(readFileSync(join(outDir, "manifest.json"), "utf8"));
+    const sigText = readFileSync(join(outDir, "manifest.sig"), "utf8");
+    const sigObj = JSON.parse(sigText) as { alg: string; keyId: string; sig: string };
+    assert.equal(manifestJson.sealVersion, "1.0");
+    assert.equal(sigObj.alg, "hmac-sha256");
+    assert.equal(sigObj.keyId, "prod-2026");
+
+    const verified = verifyManifest(manifestJson, {
+      signature: sigText,
+      verifyKey: "ci-hmac-secret-2026",
+      keyId: "prod-2026",
+    });
+    assert.equal(verified.sealVersion, "1.0");
+    assert.equal(verified.queries.length, 1);
+  } finally {
+    if (prevKey === undefined) delete process.env["CHDF_SIGN_KEY"];
+    else process.env["CHDF_SIGN_KEY"] = prevKey;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

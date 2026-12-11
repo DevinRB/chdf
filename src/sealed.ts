@@ -13,6 +13,8 @@ import type {
   EndpointSpec,
   ExecOptions,
   FixedDurationInput,
+  LegacySealManifest,
+  ManifestSignature,
   ParamInfo,
   ResultColumn,
   ResultMeta,
@@ -24,11 +26,17 @@ import type {
   SealedRouteEntry,
   SealedViewEntry,
   SealManifest,
+  SealManifestInput,
   SealTarget,
+  SignManifestAsyncOptions,
+  SignManifestOptions,
   Table,
   Transport,
   TransportRequest,
   TransportResponse,
+  VerifyManifestOptions,
+  VerifyManifestSignatureAsyncOptions,
+  VerifyManifestSignatureOptions,
 } from "../spec/contracts.ts";
 import { paramName, typeText } from "./classify.ts";
 import { getArrowCodec } from "./codec.ts";
@@ -52,7 +60,7 @@ import {
 } from "./http-wire.ts";
 import { BYTE_SIZE, IS_DETACHED, WITH_META, type TableImpl } from "./result.ts";
 import { decodeRowBinary } from "./rowbinary.ts";
-import { sha256Hex } from "./sha256.ts";
+import { constantTimeEqualHex, hmacSha256Hex, sha256Hex } from "./sha256.ts";
 import { given, takes } from "./takes.ts";
 import {
   authHeaders,
@@ -64,11 +72,22 @@ import {
   wireParams,
 } from "./wire.ts";
 
-export type { EndpointSpec, SealedHandlerOptions };
+export type {
+  EndpointSpec,
+  LegacySealManifest,
+  ManifestSignature,
+  SealedHandlerOptions,
+  SealManifestInput,
+  SignManifestAsyncOptions,
+  SignManifestOptions,
+  VerifyManifestOptions,
+  VerifyManifestSignatureAsyncOptions,
+  VerifyManifestSignatureOptions,
+};
 export type SealedEntry = SealedRouteEntry | SealedViewEntry | SealedDirectEntry;
 
 export interface EndpointTransportOptions {
-  readonly manifest: SealManifest;
+  readonly manifest: SealManifestInput;
   readonly url: string;
   readonly auth?: Auth;
   readonly fetch?: typeof globalThis.fetch;
@@ -79,6 +98,9 @@ export interface EndpointTransportOptions {
   readonly headers?: Readonly<Record<string, string>>;
   readonly waitEndOfQuery?: boolean;
   readonly arrow?: boolean;
+  readonly signature?: ManifestSignature | string;
+  readonly verifyKey?: string | Uint8Array;
+  readonly keyId?: string;
 }
 
 export interface SealedClientOptions {
@@ -94,6 +116,9 @@ export interface SealedClientOptions {
   readonly waitEndOfQuery?: boolean;
   readonly arrow?: boolean;
   readonly cache?: boolean | { readonly maxEntries?: number; readonly maxBytes?: number };
+  readonly signature?: ManifestSignature | string;
+  readonly verifyKey?: string | Uint8Array;
+  readonly keyId?: string;
 }
 
 export interface SealedClient {
@@ -110,6 +135,7 @@ export interface SealedClient {
 const TARGETS: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct"];
 const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings";
 const HASH_RE = /^[0-9a-f]{64}$/;
+const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISO_DATE_RE = /^(-?\d{4,6})-(\d{2})-(\d{2})$/;
 const ISO_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
@@ -121,8 +147,10 @@ const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 const DEFAULT_CACHE_MAX_ENTRIES = 64;
 const DEFAULT_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MANIFEST_KEYS = new Set(["sealVersion", "target", "queries", "generatedAt", "migratedFrom"]);
+const SIG_KEYS = new Set(["alg", "sig", "keyId"]);
 const BASE_KEYS = new Set(["hash", "planHash", "alias", "compilerVersion", "parameters", "columns", "cacheTtlSeconds", "searchParam", "governance"]);
-const ENDPOINT_KEYS = new Set(["hash", "alias", "route", "format", "sql", "parameters", "settings", "cacheTtlSeconds"]);
+const ENDPOINT_KEYS = new Set(["schemaVersion", "hash", "alias", "route", "format", "sql", "parameters", "settings", "cacheTtlSeconds"]);
 const PARAM_KEYS = new Set(["name", "type", "required", "many", "options"]);
 const COL_KEYS = new Set(["name", "type"]);
 const GOV_KEYS = new Set(["ledger", "causal", "advisories", "roles"]);
@@ -312,11 +340,250 @@ function verifySqlPayloadHash(
   }
 }
 
-/** Validate an untrusted `SealManifest` strictly against §12.2 and L11, returning a deeply frozen copy. */
-export const verifyManifest: (manifest: unknown) => SealManifest = takes("verifyManifest", 1, (raw: unknown): SealManifest => {
-  if (!isPlain(raw)) fail("E-IR", "Seal manifest must be a plain object.");
-  checkKeys(raw, new Set(["sealVersion", "target", "queries"]), "seal manifest");
-  if (raw["sealVersion"] !== "0.5") fail("E-IR", `Unsupported sealVersion ${JSON.stringify(raw["sealVersion"])}; expected "0.5".`);
+const B64URL_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const B64URL_REV = /* @__PURE__ */ (() => {
+  const rev = new Int8Array(128).fill(-1);
+  for (let i = 0; i < B64URL_ALPHA.length; i++) rev[B64URL_ALPHA.charCodeAt(i)] = i;
+  return rev;
+})();
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let out = "";
+  const n = bytes.length;
+  for (let i = 0; i < n; i += 3) {
+    const b0 = bytes[i]!;
+    const b1 = i + 1 < n ? bytes[i + 1]! : 0;
+    const b2 = i + 2 < n ? bytes[i + 2]! : 0;
+    out += B64URL_ALPHA[b0 >>> 2]!;
+    out += B64URL_ALPHA[((b0 & 3) << 4) | (b1 >>> 4)]!;
+    if (i + 1 < n) out += B64URL_ALPHA[((b1 & 15) << 2) | (b2 >>> 6)]!;
+    if (i + 2 < n) out += B64URL_ALPHA[b2 & 63]!;
+  }
+  return out;
+}
+
+function base64UrlToBytes(text: string): Uint8Array<ArrayBuffer> | null {
+  if (!text || !B64URL_RE.test(text) || text.length % 4 === 1) return null;
+  const outLen = Math.floor((text.length * 3) / 4);
+  const out = new Uint8Array(outLen);
+  let pos = 0;
+  for (let i = 0; i < text.length; i += 4) {
+    const c0 = B64URL_REV[text.charCodeAt(i)] ?? -1;
+    const c1 = B64URL_REV[text.charCodeAt(i + 1)] ?? -1;
+    const c2 = i + 2 < text.length ? (B64URL_REV[text.charCodeAt(i + 2)] ?? -1) : -2;
+    const c3 = i + 3 < text.length ? (B64URL_REV[text.charCodeAt(i + 3)] ?? -1) : -2;
+    if (c0 < 0 || c1 < 0 || c2 === -1 || c3 === -1) return null;
+    if (c2 < 0 && (c1 & 15) !== 0) return null;
+    if (c3 < 0 && c2 >= 0 && (c2 & 3) !== 0) return null;
+    out[pos++] = (c0 << 2) | (c1 >>> 4);
+    if (c2 >= 0) out[pos++] = ((c1 & 15) << 4) | (c2 >>> 2);
+    if (c3 >= 0) out[pos++] = ((c2 & 3) << 6) | c3;
+  }
+  return out;
+}
+
+let sigEncoder: TextEncoder | undefined;
+function encodeUtf8Buf(text: string): Uint8Array<ArrayBuffer> {
+  const encoded = (sigEncoder ??= new TextEncoder()).encode(text);
+  const out = new Uint8Array(encoded.byteLength);
+  out.set(encoded);
+  return out;
+}
+
+const cmpStr = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+/** Deterministic sorted-key JSON serializer (pure, L10). */
+function canonicalJson(value: unknown, depth = 0): string {
+  if (depth > 64) fail("E-MANIFEST", "Manifest payload exceeds maximum canonicalization nesting depth.");
+  if (value === null || typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) fail("E-MANIFEST", "Manifest payload contains a non-finite number.");
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((el) => canonicalJson(el, depth + 1)).join(",")}]`;
+  }
+  if (isPlain(value)) {
+    const keys = Object.keys(value).sort(cmpStr);
+    const parts: string[] = [];
+    for (const k of keys) {
+      if (FORBIDDEN_KEYS.has(k)) fail("E-MANIFEST", `Forbidden key ${JSON.stringify(k)} in manifest payload.`);
+      const v = value[k];
+      if (v !== undefined) parts.push(`${JSON.stringify(k)}:${canonicalJson(v, depth + 1)}`);
+    }
+    return `{${parts.join(",")}}`;
+  }
+  fail("E-MANIFEST", "Manifest payload contains an unsupported non-JSON value.");
+}
+
+function buildCanonicalPayload(target: unknown): string {
+  if (Array.isArray(target)) {
+    const items: Record<string, unknown>[] = [];
+    for (const item of target) {
+      if (!isPlain(item)) fail("E-MANIFEST", "Every EndpointSpec in signing payload must be a plain object.");
+      items.push(item);
+    }
+    const sorted = [...items].sort(
+      (a, b) => cmpStr(String(a["hash"] ?? ""), String(b["hash"] ?? "")) || cmpStr(String(a["route"] ?? ""), String(b["route"] ?? "")),
+    );
+    return `chdf-endpoints-v1\n${canonicalJson(sorted)}`;
+  }
+  if (!isPlain(target)) fail("E-MANIFEST", "Manifest signing payload requires a SealManifest or EndpointSpec[] array.");
+  const version = target["sealVersion"];
+  if (version !== "1.0" && version !== "0.5") {
+    fail("E-MANIFEST", `Unsupported sealVersion ${JSON.stringify(version)}; expected "1.0" (or legacy "0.5").`);
+  }
+  if (typeof target["target"] !== "string" || !target["target"]) {
+    fail("E-MANIFEST", `Invalid seal target ${JSON.stringify(target["target"])} in manifest payload.`);
+  }
+  if (!Array.isArray(target["queries"])) {
+    fail("E-MANIFEST", "Seal manifest queries must be an array.");
+  }
+  const queries: Record<string, unknown>[] = [];
+  for (const item of target["queries"]) {
+    if (!isPlain(item)) fail("E-MANIFEST", "Every manifest query entry must be a plain object.");
+    queries.push(item);
+  }
+  const sortedQueries = [...queries].sort(
+    (a, b) => cmpStr(String(a["hash"] ?? ""), String(b["hash"] ?? "")) || cmpStr(String(a["alias"] ?? ""), String(b["alias"] ?? "")),
+  );
+  const normalized: Record<string, unknown> = {
+    sealVersion: version,
+    target: target["target"],
+    ...(target["generatedAt"] !== undefined ? { generatedAt: target["generatedAt"] } : {}),
+    ...(target["migratedFrom"] !== undefined ? { migratedFrom: target["migratedFrom"] } : {}),
+    queries: sortedQueries,
+  };
+  return `chdf-manifest-v1\n${canonicalJson(normalized)}`;
+}
+
+function signingEnvelope(target: unknown, keyId?: string): string {
+  const base = buildCanonicalPayload(target);
+  if (keyId === undefined) return base;
+  const nl = base.indexOf("\n");
+  return `${base.slice(0, nl + 1)}keyId:${keyId}\n${base.slice(nl + 1)}`;
+}
+
+function assertKeyBytes(key: unknown, what: string, code: "E-TYPE" | "E-MANIFEST" = "E-TYPE"): string | Uint8Array {
+  if (typeof key === "string") {
+    if (!key.length) fail(code, `${what} must be a non-empty string or Uint8Array.`);
+    return key;
+  }
+  if (key instanceof Uint8Array && key.byteLength > 0) return key;
+  fail(code, `${what} must be a non-empty string or Uint8Array.`);
+}
+
+function assertKeyId(keyId: unknown, what: string, code: "E-TYPE" | "E-MANIFEST" = "E-TYPE"): string | undefined {
+  if (keyId === undefined) return undefined;
+  if (typeof keyId !== "string" || !keyId || /[\0\r\n]/.test(keyId)) {
+    fail(code, `${what} must be a non-empty single-line string.`);
+  }
+  return keyId;
+}
+
+function parseDetachedSignature(
+  raw: unknown,
+): { readonly ok: true; readonly sig: ManifestSignature } | { readonly ok: false; readonly reason: string } {
+  let obj: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return { ok: false, reason: "signature JSON is malformed." };
+    }
+  }
+  if (!isPlain(obj)) return { ok: false, reason: "signature must be a plain object or JSON string." };
+  for (const k of Object.keys(obj)) {
+    if (FORBIDDEN_KEYS.has(k) || !SIG_KEYS.has(k)) {
+      return { ok: false, reason: `unexpected key ${JSON.stringify(k)} in signature.` };
+    }
+  }
+  const alg = obj["alg"];
+  if (alg !== "hmac-sha256" && alg !== "ed25519") {
+    return { ok: false, reason: `unsupported signature algorithm ${JSON.stringify(alg)}.` };
+  }
+  const sig = obj["sig"];
+  if (typeof sig !== "string" || !sig) {
+    return { ok: false, reason: "signature.sig must be a non-empty string." };
+  }
+  if (alg === "hmac-sha256" && !HASH_RE.test(sig)) {
+    return { ok: false, reason: "hmac-sha256 signature.sig must be 64 lowercase hex characters." };
+  }
+  if (alg === "ed25519") {
+    const decoded = base64UrlToBytes(sig);
+    if (!decoded || decoded.byteLength !== 64) {
+      return { ok: false, reason: "ed25519 signature.sig must be a base64url-encoded 64-byte signature." };
+    }
+  }
+  let keyId: string | undefined;
+  if (obj["keyId"] !== undefined) {
+    const k = obj["keyId"];
+    if (typeof k !== "string" || !k || /[\0\r\n]/.test(k)) {
+      return { ok: false, reason: "signature.keyId must be a non-empty single-line string." };
+    }
+    keyId = k;
+  }
+  return {
+    ok: true,
+    sig: Object.freeze({ alg, ...(keyId !== undefined ? { keyId } : {}), sig }),
+  };
+}
+
+function verifyDetachedHmacOrThrow(
+  target: unknown,
+  options: VerifyManifestOptions,
+  label: string,
+): void {
+  const { signature, verifyKey, keyId } = options;
+  if (verifyKey === undefined && signature === undefined && keyId === undefined) return;
+  if (verifyKey === undefined) {
+    fail("E-MANIFEST", `${label} requires { verifyKey } when { signature } or { keyId } is provided.`);
+  }
+  if (signature === undefined) {
+    fail("E-MANIFEST", `${label} requires { signature } when { verifyKey } is provided.`);
+  }
+  const validKey = assertKeyBytes(verifyKey, "verifyKey", "E-MANIFEST");
+  const expectedKeyId = assertKeyId(keyId, "keyId", "E-MANIFEST");
+  const parsed = parseDetachedSignature(signature);
+  if (!parsed.ok) fail("E-MANIFEST", `Invalid detached signature: ${parsed.reason}`);
+  if (parsed.sig.alg === "ed25519") {
+    fail("E-MANIFEST", "Ed25519 signatures require async verification via verifyManifestSignatureAsync().");
+  }
+  if (expectedKeyId !== undefined && parsed.sig.keyId !== expectedKeyId) {
+    fail(
+      "E-MANIFEST",
+      `Manifest signature keyId mismatch: expected ${JSON.stringify(expectedKeyId)}, got ${JSON.stringify(parsed.sig.keyId)}.`,
+    );
+  }
+  const expected = hmacSha256Hex(validKey, signingEnvelope(target, parsed.sig.keyId));
+  if (!constantTimeEqualHex(parsed.sig.sig, expected)) {
+    fail("E-MANIFEST", `${label} signature verification failed (tampered payload or wrong key).`);
+  }
+}
+
+function validateManifestCore(raw: unknown): SealManifest {
+  if (!isPlain(raw)) fail("E-MANIFEST", "Seal manifest must be a plain object.");
+  const rawVersion = raw["sealVersion"];
+  if (rawVersion !== "1.0" && rawVersion !== "0.5") {
+    fail("E-MANIFEST", `Unsupported sealVersion ${JSON.stringify(rawVersion)}; expected "1.0" (or legacy "0.5").`);
+  }
+  checkKeys(raw, MANIFEST_KEYS, "seal manifest");
+
+  let migratedFrom: "0.5" | undefined;
+  if (rawVersion === "0.5") {
+    if (raw["migratedFrom"] !== undefined) {
+      fail("E-MANIFEST", `Legacy sealVersion "0.5" manifest must not carry migratedFrom.`);
+    }
+    migratedFrom = "0.5";
+  } else if (raw["migratedFrom"] !== undefined) {
+    if (raw["migratedFrom"] !== "0.5") {
+      fail("E-MANIFEST", `Unsupported migratedFrom ${JSON.stringify(raw["migratedFrom"])}; expected "0.5".`);
+    }
+    migratedFrom = "0.5";
+  }
+
+  const generatedAt = raw["generatedAt"] !== undefined ? nonEmptyStr(raw["generatedAt"], "manifest.generatedAt") : undefined;
+
   const target = raw["target"] as SealTarget;
   if (!TARGETS.includes(target)) fail("E-IR", `Unknown seal target ${JSON.stringify(raw["target"])}.`);
   if (!Array.isArray(raw["queries"])) fail("E-IR", "Seal manifest queries must be an array.");
@@ -411,8 +678,177 @@ export const verifyManifest: (manifest: unknown) => SealManifest = takes("verify
     if (!hashes.has(ref)) fail("E-IR", `Manifest parameter options references unknown query hash ${ref}.`);
   }
 
-  return Object.freeze({ sealVersion: "0.5" as const, target, queries: Object.freeze(entries) }) as SealManifest;
-});
+  return Object.freeze({
+    sealVersion: "1.0" as const,
+    target,
+    ...(generatedAt !== undefined ? { generatedAt } : {}),
+    ...(migratedFrom !== undefined ? { migratedFrom } : {}),
+    queries: Object.freeze(entries),
+  }) as SealManifest;
+}
+
+/** Validate and migrate a legacy `"0.5"` or frozen `"1.0"` manifest to canonical frozen v1.0 shape (§12.4, L11). */
+export const migrateManifest: (raw: unknown) => SealManifest = /* @__PURE__ */ takes(
+  "migrateManifest",
+  1,
+  (raw: unknown): SealManifest => validateManifestCore(raw),
+);
+
+/** Deterministic domain-separated canonical JSON signing payload for a `SealManifest` or `EndpointSpec[]` (§12.4, L10). */
+export const canonicalManifestPayload: (manifest: SealManifestInput | readonly EndpointSpec[]) => string = /* @__PURE__ */ takes(
+  "canonicalManifestPayload",
+  1,
+  (manifest: SealManifestInput | readonly EndpointSpec[]): string => buildCanonicalPayload(manifest),
+);
+
+/** Synchronously sign a `SealManifest` or `EndpointSpec[]` using pure-TS RFC 2104 HMAC-SHA256 (§12.4, L10). */
+export const signManifest: (
+  manifest: SealManifestInput | readonly EndpointSpec[],
+  options: SignManifestOptions,
+) => ManifestSignature = /* @__PURE__ */ takes(
+  "signManifest",
+  "2 alg key keyId",
+  (manifest: SealManifestInput | readonly EndpointSpec[], options: SignManifestOptions): ManifestSignature => {
+    if (!isPlain(options)) fail("E-TYPE", "signManifest() requires an options object with { key }.");
+    if (options.alg !== undefined && options.alg !== "hmac-sha256") {
+      fail(
+        "E-TYPE",
+        options.alg === "ed25519"
+          ? 'signManifest() supports synchronous "hmac-sha256" only; use signManifestAsync() for WebCrypto "ed25519".'
+          : `Unsupported signing algorithm ${JSON.stringify(options.alg)}; expected "hmac-sha256".`,
+      );
+    }
+    const key = assertKeyBytes(options.key, "signManifest({ key })", "E-TYPE");
+    const keyId = assertKeyId(options.keyId, "signManifest({ keyId })", "E-TYPE");
+    const sig = hmacSha256Hex(key, signingEnvelope(manifest, keyId));
+    return Object.freeze({
+      alg: "hmac-sha256" as const,
+      ...(keyId !== undefined ? { keyId } : {}),
+      sig,
+    });
+  },
+);
+
+/** Synchronously verify a detached HMAC-SHA256 signature in constant time (§12.4, L10). */
+export const verifyManifestSignature: (
+  manifest: SealManifestInput | readonly EndpointSpec[],
+  signature: ManifestSignature | string,
+  options: VerifyManifestSignatureOptions,
+) => boolean = /* @__PURE__ */ takes(
+  "verifyManifestSignature",
+  "3 key keyId",
+  (
+    manifest: SealManifestInput | readonly EndpointSpec[],
+    signature: ManifestSignature | string,
+    options: VerifyManifestSignatureOptions,
+  ): boolean => {
+    if (!isPlain(options)) fail("E-TYPE", "verifyManifestSignature() requires an options object with { key }.");
+    const key = assertKeyBytes(options.key, "verifyManifestSignature({ key })", "E-TYPE");
+    const expectedKeyId = assertKeyId(options.keyId, "verifyManifestSignature({ keyId })", "E-TYPE");
+    const parsed = parseDetachedSignature(signature);
+    if (!parsed.ok || parsed.sig.alg !== "hmac-sha256") return false;
+    if (expectedKeyId !== undefined && parsed.sig.keyId !== expectedKeyId) return false;
+    let envelope: string;
+    try {
+      envelope = signingEnvelope(manifest, parsed.sig.keyId);
+    } catch {
+      return false;
+    }
+    const expected = hmacSha256Hex(key, envelope);
+    return constantTimeEqualHex(parsed.sig.sig, expected);
+  },
+);
+
+/** Asynchronously sign a `SealManifest` or `EndpointSpec[]` using WebCrypto Ed25519 or HMAC-SHA256 (§12.4, L10). */
+export const signManifestAsync: (
+  manifest: SealManifestInput | readonly EndpointSpec[],
+  options: SignManifestAsyncOptions,
+) => Promise<ManifestSignature> = /* @__PURE__ */ takes(
+  "signManifestAsync",
+  "2 alg privateKey key keyId",
+  async (
+    manifest: SealManifestInput | readonly EndpointSpec[],
+    options: SignManifestAsyncOptions,
+  ): Promise<ManifestSignature> => {
+    if (!isPlain(options)) fail("E-TYPE", "signManifestAsync() requires an options object.");
+    if (options.alg === "ed25519") {
+      const privateKey = (options as { readonly privateKey?: unknown }).privateKey;
+      if (!privateKey || typeof privateKey !== "object") {
+        fail("E-TYPE", 'signManifestAsync({ alg: "ed25519" }) requires a WebCrypto privateKey.');
+      }
+      const keyId = assertKeyId(options.keyId, "signManifestAsync({ keyId })", "E-TYPE");
+      const subtle = globalThis.crypto?.subtle;
+      if (!subtle || typeof subtle.sign !== "function") {
+        fail("E-CAPABILITY", "WebCrypto SubtleCrypto is required for Ed25519 manifest signing.");
+      }
+      const data = encodeUtf8Buf(signingEnvelope(manifest, keyId));
+      const rawSig = await subtle.sign({ name: "Ed25519" }, privateKey as CryptoKey, data);
+      return Object.freeze({
+        alg: "ed25519" as const,
+        ...(keyId !== undefined ? { keyId } : {}),
+        sig: bytesToBase64Url(new Uint8Array(rawSig)),
+      });
+    }
+    return signManifest(manifest, options as SignManifestOptions);
+  },
+);
+
+/** Asynchronously verify a detached WebCrypto Ed25519 or HMAC-SHA256 signature (§12.4, L10). */
+export const verifyManifestSignatureAsync: (
+  manifest: SealManifestInput | readonly EndpointSpec[],
+  signature: ManifestSignature | string,
+  options: VerifyManifestSignatureAsyncOptions,
+) => Promise<boolean> = /* @__PURE__ */ takes(
+  "verifyManifestSignatureAsync",
+  "3 publicKey key keyId",
+  async (
+    manifest: SealManifestInput | readonly EndpointSpec[],
+    signature: ManifestSignature | string,
+    options: VerifyManifestSignatureAsyncOptions,
+  ): Promise<boolean> => {
+    if (!isPlain(options)) fail("E-TYPE", "verifyManifestSignatureAsync() requires an options object.");
+    if ("publicKey" in options && options.publicKey !== undefined) {
+      if (!options.publicKey || typeof options.publicKey !== "object") {
+        fail("E-TYPE", "verifyManifestSignatureAsync({ publicKey }) requires a WebCrypto CryptoKey.");
+      }
+      const expectedKeyId = assertKeyId(options.keyId, "verifyManifestSignatureAsync({ keyId })", "E-TYPE");
+      const parsed = parseDetachedSignature(signature);
+      if (!parsed.ok || parsed.sig.alg !== "ed25519") return false;
+      if (expectedKeyId !== undefined && parsed.sig.keyId !== expectedKeyId) return false;
+      const sigBytes = base64UrlToBytes(parsed.sig.sig);
+      if (!sigBytes || sigBytes.byteLength !== 64) return false;
+      const subtle = globalThis.crypto?.subtle;
+      if (!subtle || typeof subtle.verify !== "function") {
+        fail("E-CAPABILITY", "WebCrypto SubtleCrypto is required for Ed25519 manifest verification.");
+      }
+      let envelope: string;
+      try {
+        envelope = signingEnvelope(manifest, parsed.sig.keyId);
+      } catch {
+        return false;
+      }
+      try {
+        return Boolean(await subtle.verify({ name: "Ed25519" }, options.publicKey, sigBytes, encodeUtf8Buf(envelope)));
+      } catch {
+        return false;
+      }
+    }
+    return verifyManifestSignature(manifest, signature, options as VerifyManifestSignatureOptions);
+  },
+);
+
+/** Validate, migrate (from `"0.5"`), and optionally authenticate an untrusted `SealManifest` (§12.2, §12.4, L11). */
+export const verifyManifest: (manifest: unknown, options?: VerifyManifestOptions) => SealManifest = /* @__PURE__ */ takes(
+  "verifyManifest",
+  "2 signature verifyKey keyId",
+  (raw: unknown, options?: VerifyManifestOptions): SealManifest => {
+    if (options && (options.verifyKey !== undefined || options.signature !== undefined || options.keyId !== undefined)) {
+      if (!isPlain(raw)) fail("E-MANIFEST", "Seal manifest must be a plain object.");
+      verifyDetachedHmacOrThrow(raw, options, "verifyManifest()");
+    }
+    return validateManifestCore(raw);
+  },
+);
 
 const INT_BOUNDS: Readonly<Record<string, readonly [bigint, bigint]>> = {
   s8: [-128n, 127n], u8: [0n, 255n],
@@ -691,9 +1127,16 @@ function responseCodecOf(res: Response, fallback: Codec): Codec {
 /** Create a compiler-free `Transport` (`kind: "endpoint"`) that executes only manifest-approved `SealedCall`s (§12.2). */
 export const createEndpointTransport: (options: EndpointTransportOptions) => Transport = /* @__PURE__ */ takes(
   "createEndpointTransport",
-  "1 manifest url auth fetch idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow",
+  "1 manifest url auth fetch idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow signature verifyKey keyId",
   (options: EndpointTransportOptions): Transport => {
-    const manifest = verifyManifest(options.manifest);
+    const manifest =
+      options.signature !== undefined || options.verifyKey !== undefined || options.keyId !== undefined
+        ? verifyManifest(options.manifest, {
+            ...(options.signature !== undefined ? { signature: options.signature } : {}),
+            ...(options.verifyKey !== undefined ? { verifyKey: options.verifyKey } : {}),
+            ...(options.keyId !== undefined ? { keyId: options.keyId } : {}),
+          })
+        : verifyManifest(options.manifest);
     const baseUrl = validateBaseUrl(options.url);
     const doFetch = options.fetch ?? globalThis.fetch;
     if (typeof doFetch !== "function") fail("E-CAPABILITY", "No fetch implementation available.");
@@ -1011,11 +1454,18 @@ function resolveCacheConfig(raw: SealedClientOptions["cache"]): {
 }
 
 /** Create a compiler-free client over a verified `SealManifest` (§12.2). */
-export const createSealedClient: (manifest: SealManifest, options: SealedClientOptions) => SealedClient = /* @__PURE__ */ takes(
+export const createSealedClient: (manifest: SealManifestInput, options: SealedClientOptions) => SealedClient = /* @__PURE__ */ takes(
   "createSealedClient",
-  "2 transport url auth fetch idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow cache",
-  (rawManifest: SealManifest, options: SealedClientOptions): SealedClient => {
-    const manifest = verifyManifest(rawManifest);
+  "2 transport url auth fetch idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow cache signature verifyKey keyId",
+  (rawManifest: SealManifestInput, options: SealedClientOptions): SealedClient => {
+    const manifest =
+      options.signature !== undefined || options.verifyKey !== undefined || options.keyId !== undefined
+        ? verifyManifest(rawManifest, {
+            ...(options.signature !== undefined ? { signature: options.signature } : {}),
+            ...(options.verifyKey !== undefined ? { verifyKey: options.verifyKey } : {}),
+            ...(options.keyId !== undefined ? { keyId: options.keyId } : {}),
+          })
+        : verifyManifest(rawManifest);
     const cacheCfg = resolveCacheConfig(options.cache);
     const transport =
       options.transport ??
@@ -1323,7 +1773,7 @@ function coerceJsonValue(raw: unknown, dtype: ChDtype, typeStr: string, what: st
   return raw as BindValue;
 }
 
-function verifyEndpointSpecs(raw: unknown): readonly EndpointSpec[] {
+function verifyEndpointSpecs(raw: unknown, sigOptions?: VerifyManifestOptions): readonly EndpointSpec[] {
   let parsed: unknown = raw;
   if (typeof raw === "string") {
     try {
@@ -1334,12 +1784,22 @@ function verifyEndpointSpecs(raw: unknown): readonly EndpointSpec[] {
   }
   if (!Array.isArray(parsed)) fail("E-IR", "Endpoint specifications must be an array.");
 
+  if (
+    sigOptions &&
+    (sigOptions.verifyKey !== undefined || sigOptions.signature !== undefined || sigOptions.keyId !== undefined)
+  ) {
+    verifyDetachedHmacOrThrow(parsed, sigOptions, "createSealedHandler()");
+  }
+
   const hashes = new Set<string>();
   const routes = new Set<string>();
   const out: EndpointSpec[] = [];
 
   for (const item of parsed) {
     if (!isPlain(item)) fail("E-IR", "Every endpoint specification must be a plain object.");
+    if (item["schemaVersion"] !== undefined && item["schemaVersion"] !== "1.0") {
+      fail("E-MANIFEST", `Unsupported endpoint schemaVersion ${JSON.stringify(item["schemaVersion"])}; expected "1.0".`);
+    }
     checkKeys(item, ENDPOINT_KEYS, "endpoint spec");
 
     const hash = nonEmptyStr(item["hash"], "endpoint.hash");
@@ -1382,6 +1842,7 @@ function verifyEndpointSpecs(raw: unknown): readonly EndpointSpec[] {
 
     out.push(
       Object.freeze({
+        ...(item["schemaVersion"] === "1.0" ? { schemaVersion: "1.0" as const } : {}),
         hash,
         alias,
         route,
@@ -1480,9 +1941,13 @@ export const createSealedHandler: (
   options: SealedHandlerOptions,
 ) => (request: Request) => Promise<Response> = /* @__PURE__ */ takes(
   "createSealedHandler",
-  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize maxBodyBytes exposeUpstreamErrors",
+  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize maxBodyBytes exposeUpstreamErrors signature verifyKey keyId",
   (endpoints: readonly EndpointSpec[] | string, options: SealedHandlerOptions): ((request: Request) => Promise<Response>) => {
-    const specs = verifyEndpointSpecs(endpoints);
+    const specs = verifyEndpointSpecs(endpoints, {
+      ...(options.signature !== undefined ? { signature: options.signature } : {}),
+      ...(options.verifyKey !== undefined ? { verifyKey: options.verifyKey } : {}),
+      ...(options.keyId !== undefined ? { keyId: options.keyId } : {}),
+    });
     const baseUrl = validateBaseUrl(options.url);
     const doFetch = options.fetch ?? globalThis.fetch;
     if (typeof doFetch !== "function") fail("E-CAPABILITY", "No fetch implementation available.");

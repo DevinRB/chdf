@@ -94,6 +94,10 @@
       "when": "Invalid, oversized, or unsupported plan, or a catalog snapshot this version cannot read",
       "fix": "Load a supported plan or catalog snapshot: plans must use known nodes only and stay within size limits."
     },
+    "E-MANIFEST": {
+      "when": "Unsupported manifest or endpoint schema version, or missing, malformed, or invalid detached manifest signature (§12.4)",
+      "fix": "Re-seal with a supported manifest version (\"1.0\" or legacy \"0.5\") and supply the matching detached signature, key, and keyId."
+    },
     "E-INTERNAL": {
       "when": "The kernel rejected a compiler pass's output (compiler bug)",
       "fix": "Report this bug with the plan from toIR(): this is a defect in chdf, not in your query."
