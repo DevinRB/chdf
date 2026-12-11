@@ -2663,6 +2663,9 @@ class Printer {
         if (arg.rt.kind === "date" && target.text === "Date32") {
           return { sql: wrapNull(["toDate32(", arg.sql, ")"]), rt: resRt };
         }
+        if (arg.rt.kind === "time" && target.kind === "time" && arg.rt.precision === target.precision && arg.rt.text.startsWith("DateTime64") === target.text.startsWith("DateTime64") && zoneOf(target) !== undefined) {
+          return { sql: wrapNull(["toTimeZone(", arg.sql, ", ", this.#litParam("String", zoneOf(target)!), ")"]), rt: resRt };
+        }
         const escapeType = (s: string): string => s.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
         const innerType = escapeType(typeText(target.text));
         // On ClickHouse 26.8, `accurateCast(Nullable(T), 'Nullable(U)')` both reads hidden garbage stored under NULL bits

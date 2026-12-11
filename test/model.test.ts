@@ -1464,4 +1464,534 @@ test("§4.3, §8.1, §8.4, L8, L11 [fixture]: Wave C1 (#421) cross-relation & de
   assert.equal(codeOf(() => c1Model.db[DB].c1_sales.summarize({ by: ["cust_region"], measures: ["revenue_raw"], compare: { shift: "1d" } })), "E-TYPE");
 });
 
+test("§4.3, §8.1, L8, L11, S8, S15, S19 [fixture]: H2 Semantic Layer v2 RLS policy bypass closures (P0-3..6), replayNode jsonPath/tupleAt/collate, totals+compare, month-end compare fan-out, derived-on-derived, cross-relation dims, and cursor null checks on ClickHouse (#437)", () => {
+  const H2_DB = "h2_model_db";
+  eng.exec(`DROP DATABASE IF EXISTS ${H2_DB}`);
+  eng.exec(`CREATE DATABASE ${H2_DB}`);
+  eng.exec(`CREATE TABLE ${H2_DB}.orgs (
+    org_id String,
+    tier String,
+    parent_id String
+  ) ENGINE = Memory`);
+  eng.exec(`CREATE TABLE ${H2_DB}.customers (
+    cust_id String,
+    org_id String,
+    region String
+  ) ENGINE = Memory`);
+  eng.exec(`CREATE TABLE ${H2_DB}.orders (
+    id UInt32,
+    cust_id String,
+    day Date,
+    updated_at DateTime('UTC'),
+    naive_ts DateTime,
+    category String,
+    note String,
+    amount Decimal(18, 2),
+    cost Decimal(18, 2),
+    tags Array(String),
+    pair Tuple(String, Int64),
+    doc JSON,
+    __chdf_is_total UInt8
+  ) ENGINE = Memory`);
+
+  eng.load(`${H2_DB}.orgs`, [
+    { org_id: "o1", tier: "enterprise", parent_id: "o2" },
+    { org_id: "o2", tier: "holding", parent_id: "o2" },
+  ]);
+  eng.load(`${H2_DB}.customers`, [
+    { cust_id: "c1", org_id: "o1", region: "AMER" },
+    { cust_id: "c2", org_id: "o2", region: "EMEA" },
+  ]);
+  // Includes Jan 29, Jan 30, Jan 31 (all clamping to Feb 28 under +1mo!) + Feb 28 for month-end fan-out test,
+  // plus recent dates for Date+last, naive DateTime+tz+1mo, and Decimal compare tests.
+  eng.load(`${H2_DB}.orders`, [
+    { id: 1, cust_id: "c1", day: "2026-01-29", updated_at: "2026-01-29 10:00:00", naive_ts: "2026-01-29 10:00:00", category: "SaaS", note: "a", amount: "10.00", cost: "4.00", tags: ["x"], pair: ["p1", 10], doc: { k: "alpha" }, __chdf_is_total: 7 },
+    { id: 2, cust_id: "c1", day: "2026-01-30", updated_at: "2026-01-30 10:00:00", naive_ts: "2026-01-30 10:00:00", category: "SaaS", note: "b", amount: "20.00", cost: "10.00", tags: ["x"], pair: ["p2", 20], doc: { k: "beta" }, __chdf_is_total: 7 },
+    { id: 3, cust_id: "c1", day: "2026-01-31", updated_at: "2026-01-31 10:00:00", naive_ts: "2026-01-31 10:00:00", category: "SaaS", note: "c", amount: "30.00", cost: "16.00", tags: ["y"], pair: ["p3", 30], doc: { k: "gamma" }, __chdf_is_total: 8 },
+    { id: 4, cust_id: "c2", day: "2026-02-28", updated_at: "2026-02-28 10:00:00", naive_ts: "2026-02-28 10:00:00", category: "SaaS", note: "d", amount: "100.00", cost: "20.00", tags: ["y"], pair: ["p4", 40], doc: { k: "delta" }, __chdf_is_total: 8 },
+    { id: 5, cust_id: "c2", day: "2026-03-01", updated_at: "2026-03-01 10:00:00", naive_ts: "2026-03-01 10:00:00", category: "HW", note: "e", amount: "200.00", cost: "50.00", tags: ["z"], pair: ["p5", 50], doc: { k: "eps" }, __chdf_is_total: 9 },
+  ]);
+
+  const orgsF = tableRef(H2_DB, "orgs", { org_id: t.String, tier: t.String, parent_id: t.String });
+  const customersF = tableRef(H2_DB, "customers", { cust_id: t.String, org_id: t.String, region: t.String });
+  const ordersF = tableRef(H2_DB, "orders", {
+    id: t.UInt32,
+    cust_id: t.String,
+    day: t.Date,
+    updated_at: t.DateTime("UTC"),
+    naive_ts: t.DateTime(),
+    category: t.String,
+    note: t.String,
+    amount: t.Decimal(18, 2),
+    cost: t.Decimal(18, 2),
+    tags: t.Array(t.String),
+    pair: t.Tuple(t.String, t.Int64),
+    doc: t.JSON,
+    __chdf_is_total: t.UInt8,
+  });
+
+  const h2Model = createModel(
+    { [H2_DB]: { orgs: orgsF, customers: customersF, orders: ordersF } },
+    {
+      [H2_DB]: {
+        orgs: {
+          unique: [["org_id"]],
+          relations: {
+            parent: { to: "orgs", on: { parent_id: "org_id" }, expect: "m:1" },
+          },
+        },
+        customers: {
+          unique: [["cust_id"]],
+          relations: {
+            org: { to: "orgs", on: "org_id", expect: "m:1" },
+          },
+          // Cross-relation derived dimension on a related table!
+          dimensions: (r: any) => ({
+            org_tier: r["org.tier"].str.upper(),
+          }),
+        },
+        orders: {
+          roles: {
+            eventTime: "day",
+            measures: [
+              ["amount", { kind: "additive" }],
+              ["cost", { kind: "additive" }],
+            ],
+          },
+          relations: {
+            customer: { to: "customers", on: "cust_id", expect: "m:1" },
+          },
+          dimensions: (r: any) => ({
+            doc_k: r.doc.jsonPath("k", t.String),
+            pair_lbl: r.pair.tupleAt(1),
+            pair_num: r.pair.tupleAt(2),
+          }),
+          measures: (r: any) => ({
+            rev: r.amount.sum(),
+            cost_sum: r.cost.sum(),
+            orders: count(),
+            pair_total: r.pair.tupleAt(2).sum(),
+            doc_nonnull: r.doc.jsonPath("k", t.String).count(),
+            // Derived-on-derived non-float measures (declared in reverse dependency order too!):
+            tier_shout: { kind: "derived", expr: (m: any) => m.tier_label.str.upper() },
+            tier_label: { kind: "derived", expr: (m: any) => core.when([[m.is_big, "big"]], "small") },
+            is_big: { kind: "derived", expr: (m: any) => m.gross_profit.gt("50.00") },
+            is_not_big: { kind: "derived", expr: (m: any) => m.is_big.not() },
+            gross_profit: { kind: "derived", expr: (m: any) => m.rev.sub(m.cost_sum) },
+            gp_plus_one: { kind: "derived", expr: (m: any) => m.gross_profit.add("1.00") },
+            margin: { kind: "derived", expr: (m: any) => m.gross_profit.div(m.rev) },
+            // Window measure using S19 collate to verify replayNode preserves k.collate!
+            top_cat_ok: r.amount.sum(),
+          }),
+        },
+      },
+    },
+  );
+
+  // ---- P0-3: rollup: true must enforce policy.allowMeasures ----
+  const rollupPolicy: RequestPolicy = { allowMeasures: ["amount"] };
+  assert.equal(codeOf(() => validateRequest(h2Model, { from: "orders", by: ["category"], rollup: true }, rollupPolicy)), "E-IR");
+  assert.equal(codeOf(() => fromRequest(h2Model, { from: "orders", by: ["category"], rollup: true }, rollupPolicy)), "E-IR");
+  // Allowed when all rolled-up measures are permitted (or disallowed column is in `by` or excluded via explicit rollup list)
+  assert.doesNotThrow(() => validateRequest(h2Model, { from: "orders", by: ["category"], rollup: ["amount"] }, rollupPolicy));
+  assert.doesNotThrow(() => validateRequest(h2Model, { from: "orders", by: ["category"], rollup: true }, { allowMeasures: ["amount", "cost"] }));
+
+  // ---- P0-4: policy.maxWhereClauses enforced across where AND having combined ----
+  const clausePolicy: RequestPolicy = { maxWhereClauses: 3 };
+  assert.doesNotThrow(() =>
+    validateRequest(
+      h2Model,
+      {
+        from: "orders",
+        by: ["category"],
+        measures: ["rev", "orders"],
+        where: [{ col: "category", op: "eq", value: "SaaS" }, { col: "note", op: "ne", value: "z" }],
+        having: [{ col: "orders", op: "gt", value: 0 }],
+      },
+      clausePolicy,
+    ),
+  );
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        h2Model,
+        {
+          from: "orders",
+          by: ["category"],
+          measures: ["rev", "orders"],
+          where: [{ col: "category", op: "eq", value: "SaaS" }, { col: "note", op: "ne", value: "z" }],
+          having: [{ col: "orders", op: "gt", value: 0 }, { col: "rev", op: "gt", value: "1.00" }],
+        },
+        clausePolicy,
+      ),
+    ),
+    "E-BUDGET",
+  );
+  // Also caught when `where` is omitted and `having` alone exceeds maxWhereClauses!
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        h2Model,
+        {
+          from: "orders",
+          by: ["category"],
+          measures: ["orders"],
+          having: [
+            { col: "orders", op: "gt", value: 0 },
+            { col: "orders", op: "lt", value: 10 },
+            { col: "orders", op: "ne", value: 5 },
+            { col: "orders", op: "gte", value: 1 },
+          ],
+        },
+        clausePolicy,
+      ),
+    ),
+    "E-BUDGET",
+  );
+
+  // ---- P0-5: compare + having must NOT fall back to outputColRts (by / timeCol) ----
+  const cmpPolicy: RequestPolicy = { allowFilterDimensions: ["day"] };
+  // Attempting to filter on `by` column `category` or time bucket `day` via `having` when `compare` is set MUST fail E-NAME!
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        h2Model,
+        {
+          from: "orders",
+          by: ["category"],
+          every: "1d",
+          measures: ["rev"],
+          compare: { shift: "1d" },
+          having: [{ col: "category", op: "eq", value: "SaaS" }],
+        },
+        cmpPolicy,
+      ),
+    ),
+    "E-NAME",
+  );
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        h2Model,
+        {
+          from: "orders",
+          every: "1d",
+          measures: ["rev"],
+          compare: { shift: "1d" },
+          having: [{ col: "day", op: "gte", value: "2026-01-01" }],
+        },
+        cmpPolicy,
+      ),
+    ),
+    "E-NAME",
+  );
+  // Legitimate compare-derived measure columns (`rev_prev`, `rev_delta`, `rev_pct`) ARE allowed in `having`, with exact Decimal typing!
+  const decCmpReq = fromRequest(h2Model, {
+    from: "orders",
+    every: "1d",
+    measures: ["rev"],
+    compare: { shift: "1d" },
+    having: [{ col: "rev_delta", op: "gt", value: "5.00" }],
+  });
+  assert.ok(decCmpReq.sql().sql.length > 0);
+  // Decimal compare delta rejects invalid non-decimal string in validateRequest (agreement with fromRequest!)
+  assert.equal(
+    codeOf(() =>
+      validateRequest(h2Model, {
+        from: "orders",
+        every: "1d",
+        measures: ["rev"],
+        compare: { shift: "1d" },
+        having: [{ col: "rev_delta", op: "gt", value: "not-a-decimal" }],
+      }),
+    ),
+    "E-TYPE",
+  );
+
+  // ---- P0-6: req.on enforces policy, requires time/date type, and cannot bypass eventTime under requireTimeRange/maxWindow ----
+  // Arbitrary String column `note` in `on` rejected with E-TYPE
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        h2Model,
+        { from: "orders", on: "note", timeRange: { from: "2026-01-01", to: "2026-01-02" }, measures: ["orders"] },
+        { requireTimeRange: true, maxWindow: "7d" },
+      ),
+    ),
+    "E-TYPE",
+  );
+  // Unlisted time column `updated_at` cannot override `eventTime` (`day`) under requireTimeRange/maxWindow
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        h2Model,
+        { from: "orders", on: "updated_at", timeRange: { from: "2026-01-01T00:00:00Z", to: "2026-01-02T00:00:00Z" }, measures: ["orders"] },
+        { requireTimeRange: true, maxWindow: "7d" },
+      ),
+    ),
+    "E-IR",
+  );
+  // Policy allowDimensions blocks unlisted `on` even without requireTimeRange
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        h2Model,
+        { from: "orders", on: "updated_at", every: "1d", measures: ["orders"] },
+        { allowDimensions: ["category", "day"] },
+      ),
+    ),
+    "E-IR",
+  );
+  // Explicitly listing `updated_at` in allowDimensions allows using it in `on`!
+  assert.doesNotThrow(() =>
+    validateRequest(
+      h2Model,
+      { from: "orders", on: "updated_at", timeRange: { from: "2026-01-01T00:00:00Z", to: "2026-01-02T00:00:00Z" }, measures: ["orders"] },
+      { allowDimensions: ["updated_at", "category"], requireTimeRange: true, maxWindow: "7d" },
+    ),
+  );
+
+  // ---- P1: maxGroupBy counts `every` bucket column ----
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        h2Model,
+        { from: "orders", by: ["category", "note"], every: "1d", measures: ["orders"] },
+        { maxGroupBy: 2 },
+      ),
+    ),
+    "E-BUDGET",
+  );
+  assert.equal(
+    codeOf(() =>
+      validateRequest(
+        h2Model,
+        { from: "orders", every: "1d", measures: ["orders"] },
+        { maxGroupBy: 0 },
+      ),
+    ),
+    "E-BUDGET",
+  );
+  assert.doesNotThrow(() =>
+    validateRequest(
+      h2Model,
+      { from: "orders", by: ["category"], every: "1d", measures: ["orders"] },
+      { maxGroupBy: 2 },
+    ),
+  );
+
+  // ---- P1: allowRelations multi-hop must NOT authorize "parent.parent" when only "parent" is listed ----
+  const orgModel = createModel(
+    { [H2_DB]: { orgs: orgsF } },
+    {
+      [H2_DB]: {
+        orgs: {
+          unique: [["org_id"]],
+          relations: { parent: { to: "orgs", on: { parent_id: "org_id" }, expect: "m:1" } },
+          measures: () => ({ cnt: count() }),
+        },
+      },
+    },
+  );
+  assert.doesNotThrow(() => validateRequest(orgModel, { from: "orgs", by: ["parent.tier"], measures: ["cnt"] }, { allowRelations: ["parent"] }));
+  assert.equal(
+    codeOf(() => validateRequest(orgModel, { from: "orgs", by: ["parent.parent.tier"], measures: ["cnt"] }, { allowRelations: ["parent"] })),
+    "E-IR",
+  );
+  assert.doesNotThrow(() =>
+    validateRequest(orgModel, { from: "orgs", by: ["parent.parent.tier"], measures: ["cnt"] }, { allowRelations: ["parent", "parent.parent"] }),
+  );
+
+  // ---- P1: replayNode preserves k.collate in order-spec replay (and totals outerSort preserves collate) ----
+  const h2Orders = h2Model.db[H2_DB]!.orders!;
+  const collateModel = createModel(
+    { [H2_DB]: { orders: ordersF.withRoles({ entityKeys: ["id"], uniqueKeys: true }) } },
+    {
+      [H2_DB]: {
+        orders: {
+          dimensions: (r: any) => ({
+            cat_rank: core.rowNumber({ orderBy: [{ by: r.category, dir: "asc", nulls: "last", collate: "en" }, r.id] }).over({ by: [] }),
+          }),
+          measures: () => ({ cnt: count() }),
+        },
+      },
+    },
+  );
+  const collateSql = collateModel.db[H2_DB]!.orders!.summarize({ where: [{ col: "cat_rank", op: "lte", value: 3 }], measures: ["cnt"] }).sql().sql;
+  assert.match(collateSql, /COLLATE 'en'/);
+  const totalsCollateSql = h2Orders
+    .summarize({ by: ["category"], measures: ["orders"], orderBy: [{ by: "category", collate: "en" }], totals: true })
+    .sql().sql;
+  assert.match(totalsCollateSql, /COLLATE 'en'/);
+
+  // ---- P1: Cross-relation derived dimensions (orders -> customer.org_tier -> customer.org.tier) ----
+  // Policy enforces maxHops and allowRelations transitively on `customer.org_tier`!
+  assert.equal(
+    codeOf(() => validateRequest(h2Model, { from: "orders", by: ["customer.org_tier"], measures: ["orders"] }, { maxHops: 1 })),
+    "E-BUDGET",
+  );
+  assert.equal(
+    codeOf(() => validateRequest(h2Model, { from: "orders", by: ["customer.org_tier"], measures: ["orders"] }, { allowRelations: ["customer"] })),
+    "E-IR",
+  );
+  assert.doesNotThrow(() =>
+    validateRequest(h2Model, { from: "orders", by: ["customer.org_tier"], measures: ["orders"] }, { allowRelations: ["customer", "customer.org"], maxHops: 2 }),
+  );
+  // Executes cleanly on ClickHouse!
+  assert.deepEqual(
+    run(fromRequest(h2Model, { from: "orders", by: ["customer.org_tier"], measures: ["orders"], orderBy: ["customer.org_tier"] })),
+    [
+      { "customer.org_tier": "ENTERPRISE", orders: "3" },
+      { "customer.org_tier": "HOLDING", orders: "2" },
+    ],
+  );
+
+  // ---- P1: replayNode jsonPath & tupleAt in model dimensions & measures on ClickHouse (+ toOverlay round-trip) ----
+  assert.deepEqual(
+    run(h2Orders.summarize({ by: ["doc_k", "pair_lbl"], measures: ["pair_total", "doc_nonnull"], orderBy: ["pair_lbl"] })),
+    [
+      { doc_k: "alpha", pair_lbl: "p1", pair_total: "10", doc_nonnull: "1" },
+      { doc_k: "beta", pair_lbl: "p2", pair_total: "20", doc_nonnull: "1" },
+      { doc_k: "gamma", pair_lbl: "p3", pair_total: "30", doc_nonnull: "1" },
+      { doc_k: "delta", pair_lbl: "p4", pair_total: "40", doc_nonnull: "1" },
+      { doc_k: "eps", pair_lbl: "p5", pair_total: "50", doc_nonnull: "1" },
+    ],
+  );
+  // Derived-on-derived non-float measures (String, Bool, Decimal) execute cleanly on ClickHouse!
+  assert.deepEqual(
+    run(h2Orders.summarize({ by: ["category"], measures: ["gp_plus_one", "is_big", "is_not_big", "tier_shout"], orderBy: ["category"] })),
+    [
+      { category: "HW", gp_plus_one: "151", is_big: "true", is_not_big: "false", tier_shout: "BIG" },
+      { category: "SaaS", gp_plus_one: "111", is_big: "true", is_not_big: "false", tier_shout: "BIG" },
+    ],
+  );
+
+  // ---- P1: compare month-end addMonths fan-out (Jan 29/30/31 -> Feb 28) MUST NOT produce 3x duplicate rows! ----
+  const monthEndFrame = h2Orders.summarize({
+    where: { category: "SaaS" },
+    every: "1d",
+    measures: ["rev", "gross_profit", "margin"],
+    compare: { shift: "1mo" },
+  });
+  assert.equal(planHash(loadPlan(canonicalize(monthEndFrame.toIR()), { mode: "safe" })), planHash(monthEndFrame.toIR()));
+  const monthEndRows = run(monthEndFrame);
+  // 4 distinct days: Jan 29, Jan 30, Jan 31, and ONE single Feb 28 row (NOT 3!) whose _prev aggregates Jan 29+30+31 = 60 rev, 30 gp, 0.5 margin!
+  assert.equal(monthEndRows.length, 4);
+  const feb28 = monthEndRows.find((r) => r["day"] === "2026-02-28 00:00:00")!;
+  assert.deepEqual(feb28, {
+    day: "2026-02-28 00:00:00",
+    rev: "100",
+    gross_profit: "80",
+    margin: "0.8",
+    rev_prev: "60",
+    gross_profit_prev: "30",
+    margin_prev: "0.5",
+    rev_delta: "40",
+    rev_pct: "0.67",
+    gross_profit_delta: "50",
+    gross_profit_pct: "1.67",
+    margin_delta: "0.3",
+    margin_pct: "0.6",
+  });
+
+  // ---- P1: totals: true + compare computes prior-period grand totals (both windowed and unbounded) ----
+  const totCmpWindow = run(
+    h2Orders.summarize({
+      every: "1d",
+      timeRange: { from: "2026-02-28", to: "2026-03-01" },
+      measures: ["rev", "gross_profit", "margin"],
+      compare: { shift: "1d" },
+      totals: true,
+    }),
+  );
+  // Current window [Feb 28, Mar 1]: rev = 100 + 200 = 300, gp = 80 + 150 = 230
+  // Prior window [Feb 27, Feb 28]: only Feb 28 exists -> rev_prev = 100, gp_prev = 80, margin_prev = 0.8
+  // Grand total row: rev=300, rev_prev=100, rev_delta=200, rev_pct=2
+  assert.equal(totCmpWindow.length, 3);
+  const gtWin = totCmpWindow[2]!;
+  assert.equal(gtWin["day"], null);
+  assert.equal(gtWin["rev"], "300");
+  assert.equal(gtWin["rev_prev"], "100");
+  assert.equal(gtWin["rev_delta"], "200");
+  assert.equal(gtWin["rev_pct"], "2");
+  assert.equal(gtWin["gross_profit"], "230");
+  assert.equal(gtWin["gross_profit_prev"], "80");
+  assert.equal(gtWin["margin_prev"], "0.8");
+
+  // Unbounded totals + compare: only rows whose shifted bucket matches a current bucket contribute to prior grand total!
+  const totCmpUnbounded = run(
+    h2Orders.summarize({
+      where: { category: "SaaS" },
+      every: "1d",
+      measures: ["rev"],
+      compare: { shift: "1d" },
+      totals: true,
+    }),
+  );
+  // SaaS days: Jan 29 (10), Jan 30 (20, prev=10), Jan 31 (30, prev=20), Feb 28 (100, prev=null)
+  // Grand total: rev = 160, matched prior = 10 + 20 = 30, rev_delta = 130!
+  const gtUnb = totCmpUnbounded[totCmpUnbounded.length - 1]!;
+  assert.equal(gtUnb["day"], null);
+  assert.equal(gtUnb["rev"], "160");
+  assert.equal(gtUnb["rev_prev"], "30");
+  assert.equal(gtUnb["rev_delta"], "130");
+
+  // ---- P1: totals: true rejects non-scalar `by` cleanly with E-TYPE & disambiguates `__chdf_is_total` ----
+  assert.equal(codeOf(() => h2Orders.summarize({ by: ["tags"], measures: ["orders"], totals: true })), "E-TYPE");
+  assert.equal(codeOf(() => h2Orders.summarize({ by: ["pair"], measures: ["orders"], totals: true })), "E-TYPE");
+  const flagCollisionRows = run(
+    h2Orders.summarize({ by: ["__chdf_is_total"], measures: ["orders"], orderBy: ["__chdf_is_total"], totals: true }),
+  );
+  assert.deepEqual(flagCollisionRows, [
+    { __chdf_is_total: "7", orders: "2" },
+    { __chdf_is_total: "8", orders: "2" },
+    { __chdf_is_total: "9", orders: "1" },
+    { __chdf_is_total: null, orders: "5" },
+  ]);
+
+  // ---- P1: compare with Date + last AND tz-less DateTime + spec.tz + calendar shift ----
+  const dateLastCmp = h2Orders.summarize({
+    on: "day",
+    every: "1d",
+    last: "2d",
+    measures: ["orders"],
+    compare: { shift: "1d" },
+  });
+  const dateLastCompiled = dateLastCmp.sql({ now: "2026-03-02T00:00:00Z" });
+  const dateLastRows = eng.query(dateLastCompiled.sql, core.wireParams(dateLastCompiled));
+  // [2026-02-28, 2026-03-02): Feb 28 (1 order, prev=null), Mar 1 (1 order, prev=1 order on Feb 28)
+  assert.deepEqual(dateLastRows, [
+    { day: "2026-02-28 00:00:00", orders: "1", orders_prev: null, orders_delta: null, orders_pct: null },
+    { day: "2026-03-01 00:00:00", orders: "1", orders_prev: "1", orders_delta: "0", orders_pct: "0" },
+  ]);
+
+  const naiveTzCmp = h2Orders.summarize({
+    where: { category: "SaaS" },
+    on: "naive_ts",
+    every: "1d",
+    tz: "UTC",
+    measures: ["rev"],
+    compare: { shift: "1mo" },
+  });
+  assert.equal(planHash(loadPlan(canonicalize(naiveTzCmp.toIR()), { mode: "safe" })), planHash(naiveTzCmp.toIR()));
+  const naiveRows = run(naiveTzCmp);
+  assert.equal(naiveRows.length, 4);
+  assert.equal(naiveRows.find((r) => r["naive_ts"] === "2026-02-28 00:00:00")?.["rev_prev"], "60");
+
+  // ---- P2: cursor null rejected on non-nullable orderBy columns (both validateRequest & summarize), allowed on nullable ----
+  assert.equal(
+    codeOf(() => validateRequest(h2Model, { from: "orders", by: ["category"], measures: ["orders"], orderBy: ["category"], cursor: { category: null } })),
+    "E-TYPE",
+  );
+  assert.equal(
+    codeOf(() => h2Orders.summarize({ by: ["category"], measures: ["orders"], orderBy: ["category"], cursor: { category: null } })),
+    "E-TYPE",
+  );
+  // Left-joined relation column `customer.region` IS nullable, so cursor `{ "customer.region": null }` IS accepted!
+  assert.doesNotThrow(() =>
+    fromRequest(h2Model, { from: "orders", by: ["customer.region"], measures: ["orders"], orderBy: ["customer.region"], cursor: { "customer.region": null } }),
+  );
+});
+
+
 

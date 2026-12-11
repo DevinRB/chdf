@@ -5694,13 +5694,52 @@ test("S11, S19 [fixture]: O-5 exact Decimal quantile()/median() (incl. distinct,
   ]);
 });
 
+test("S8 [fixture]: H2 P1 latestBy() and inner asofJoin() carrying Tuple/JSON execute cleanly on ClickHouse (#437)", () => {
+  db.exec(`CREATE TABLE market.h2_comp (
+    id UInt8,
+    grp String,
+    ts DateTime64(3, 'UTC'),
+    pair Tuple(String, Int64),
+    doc JSON
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.h2_comp VALUES
+    (1, 'A', '2026-01-01 00:00:00.000', ('old', 1), '{"k": 1}'),
+    (2, 'A', '2026-01-02 00:00:00.000', ('new', 2), '{"k": 2}'),
+    (3, 'B', '2026-01-01 00:00:00.000', ('only', 3), '{"k": 3}')`);
 
+  const C = tableRef("market", "h2_comp", {
+    id: t.UInt8,
+    grp: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    pair: t.Tuple(t.String, t.Int64),
+    doc: t.JSON,
+  }).withRoles({ entityKeys: ["id"], uniqueKeys: true });
 
+  const lbRows = db.run(
+    C.latestBy({ key: "grp", orderBy: ["ts", "id"] })
+      .select((r) => ({ grp: r.grp, p1: r.pair.tupleAt(1), k: r.doc.jsonPath("k", t.Int64) }))
+      .sortBy("grp"),
+  );
+  assert.deepEqual(lbRows, [
+    { grp: "A", p1: "new", k: "2" },
+    { grp: "B", p1: "only", k: "3" },
+  ]);
 
-
-
-
-
-
-
-
+  db.exec(`CREATE TABLE market.h2_left (
+    grp String,
+    ts DateTime64(3, 'UTC')
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.h2_left VALUES
+    ('A', '2026-01-02 12:00:00.000'),
+    ('B', '2026-01-01 12:00:00.000')`);
+  const L = tableRef("market", "h2_left", { grp: t.String, ts: t.DateTime64(3, "UTC") });
+  const asofRows = db.run(
+    L.asofJoin(C, { on: "grp", time: ["ts", "ts"], how: "inner", tieBreak: "id" })
+      .select((r) => ({ grp: r.grp, p1: r.pair.tupleAt(1), k: r.doc.jsonPath("k", t.Int64) }))
+      .sortBy("grp"),
+  );
+  assert.deepEqual(asofRows, [
+    { grp: "A", p1: "new", k: "2" },
+    { grp: "B", p1: "only", k: "3" },
+  ]);
+});
