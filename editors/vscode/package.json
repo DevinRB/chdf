@@ -5,6 +5,16 @@
   "version": "0.2.0-beta.2",
   "publisher": "chdf",
   "license": "Apache-2.0",
+  "icon": "icon.png",
+  "homepage": "https://github.com/DevinRB/chdf#readme",
+  "bugs": {
+    "url": "https://github.com/DevinRB/chdf/issues"
+  },
+  "qna": "https://github.com/DevinRB/chdf/issues",
+  "galleryBanner": {
+    "color": "#1c2026",
+    "theme": "dark"
+  },
   "type": "module",
   "repository": {
     "type": "git",
@@ -23,8 +33,7 @@
     "chdf",
     "dataframe",
     "sql",
-    "typescript",
-    "analytics"
+    "typescript"
   ],
   "activationEvents": [
     "onLanguage:typescript",

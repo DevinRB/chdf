@@ -5,6 +5,9 @@ import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { formatSql } from "../../../src/format.ts";
+import "../../../src/guide-packs.ts";
+import { help, searchDocs } from "../../../src/guide.ts";
 
 export interface CatalogSummary {
   readonly path: string;
@@ -284,11 +287,29 @@ function escapeHtml(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
-/** Lightweight clause line-breaker so single-line canonical SQL (`L15`) reads cleanly in the preview pane. */
+/** Lexer-aware ClickHouse SQL formatter (`src/format.ts`) safe around string literals and quoted identifiers. */
 export function formatPreviewSql(sql: string): string {
-  return sql
-    .replace(/\s+(FROM|WHERE|GROUP BY|HAVING|ORDER BY|LIMIT|SETTINGS|LEFT JOIN|INNER JOIN|FULL JOIN|ASOF JOIN|(?:LEFT\s+)?ARRAY JOIN|UNION ALL)\b/g, "\n$1")
-    .replace(/\s+(AND)\s+\(/g, "\n  AND (");
+  return formatSql(sql);
+}
+
+/**
+ * Render the bundled `@chdf/chdf/guide` + `@chdf/chdf/guide/packs` reference 100% offline.
+ * - Empty topic: full DSL guide (core + all 7 domain packs)
+ * - `?query` or `/query`: keyword search across core + pack docs
+ * - Any symbol, verb, or pack wildcard (`wavg`, `asofJoin`, `analytics.*`, `qf.bsGreeks`): `help(topic)`
+ */
+export function renderOfflineGuide(topic?: string): string {
+  const trimmed = topic?.trim() ?? "";
+  if (!trimmed) return help().trimEnd();
+  if (trimmed.startsWith("?") || trimmed.startsWith("/")) {
+    const q = trimmed.slice(1).trim();
+    if (!q) return help().trimEnd();
+    const hits = searchDocs(q);
+    return hits.length
+      ? hits.map((h) => `${h.name} (${h.category}) — ${h.summary}`).join("\n")
+      : `No chdf functions matched "${q}".`;
+  }
+  return help(trimmed);
 }
 
 const PREVIEW_STYLE = `

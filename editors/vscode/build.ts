@@ -8,6 +8,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { build } from "esbuild";
+import { guideTypesTrimPlugin } from "../../tools/budgets.ts";
 import { buildDist } from "../../tools/build.ts";
 
 const EXT_ROOT = import.meta.dirname;
@@ -62,6 +63,7 @@ export async function buildVscodeExtension(): Promise<{
     target: "node20",
     platform: "node",
     external: ["vscode", "node:*"],
+    plugins: [guideTypesTrimPlugin],
     sourcemap: true,
     logLevel: "warning",
   });
