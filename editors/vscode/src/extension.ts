@@ -8,7 +8,6 @@
 // - Provides `Preview SQL` CodeLens + live side-by-side SQL Preview webview (updated on save).
 // - Provides Command Palette actions for `chdf pull`, `chdf doctor`, and `chdf guide`.
 
-import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import type { ExtensionContext, TextDocument, VscodeApi, WebviewPanel } from "./vscode.d.ts";
 import {
@@ -16,6 +15,7 @@ import {
   compileChainPreview,
   findChdfChains,
   inspectCatalogFile,
+  renderOfflineGuide,
   renderRowsPreviewHtml,
   renderSqlPreviewHtml,
   runChainPreview,
@@ -291,17 +291,13 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
   context.subscriptions.push(
     vscode.commands.registerCommand("chdf.guide", async () => {
       const topic = await vscode.window.showInputBox({
-        prompt: "chdf function or verb to explain (leave empty for full DSL guide)",
-        placeHolder: "wavg, asofJoin, fromCsv, ...",
+        prompt: "chdf function, pack wildcard, or ?search (leave empty for full offline DSL guide)",
+        placeHolder: "wavg, asofJoin, analytics.*, ?funnel, ...",
       });
       if (topic === undefined) return;
-      const args = ["chdf", "guide", ...(topic.trim() ? [topic.trim()] : [])];
-      const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-      execFile("npx", args, { cwd, timeout: 15_000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
-        outputChannel.clear();
-        outputChannel.appendLine(stdout || stderr || (err ? err.message : "No output."));
-        outputChannel.show(true);
-      });
+      outputChannel.clear();
+      outputChannel.appendLine(renderOfflineGuide(topic));
+      outputChannel.show(true);
     }),
   );
 }

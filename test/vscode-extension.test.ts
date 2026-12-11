@@ -16,6 +16,7 @@ import {
   findChdfChains,
   formatPreviewSql,
   inspectCatalogFile,
+  renderOfflineGuide,
   renderRowsPreviewHtml,
   renderSqlPreviewHtml,
   resolveNodeInvocation,
@@ -158,7 +159,7 @@ test("decision 0119 (#368) [fixture]: VS Code extension core helpers inspect cat
     const formatted = formatPreviewSql(preview.sql!);
     assert.ok(formatted.includes("\nFROM "));
     const html = renderSqlPreviewHtml(preview, { nonce: "testnonce" });
-    assert.ok(html.includes("bySymbol") && html.includes("SELECT ") && html.includes("Bound Parameters") && html.includes('data-action="previewRows"'));
+    assert.ok(html.includes("bySymbol") && /SELECT\s/.test(html) && html.includes("Bound Parameters") && html.includes('data-action="previewRows"'));
 
     const errHtml = renderSqlPreviewHtml({ ok: false, symbol: "bad", fileName: queryFile, error: "E-NAME: <oops>", suggestion: "Check column" });
     assert.ok(errHtml.includes("&lt;oops&gt;") && errHtml.includes("Check column"));
@@ -588,4 +589,145 @@ test("decision 0119, 0136, 0139 (#439, H4) [fixture]: TextMate grammar, CHDF_CHA
   const extReadme = readFileSync(resolve(EXT_ROOT, "README.md"), "utf8");
   assert.ok(extReadme.includes("`chdf.nodePath`"), "editors/vscode/README.md must document chdf.nodePath");
 });
+
+test("decision 0119 (#446, Wave D3) [fixture]: Marketplace metadata, 128x128 PNG icon, offline chdf.guide bundle, lexer-aware formatPreviewSql, and gated release.yml publish", async () => {
+  // 1. Marketplace & OpenVSX metadata in editors/vscode/package.json
+  const pkg = JSON.parse(readFileSync(resolve(EXT_ROOT, "package.json"), "utf8")) as {
+    readonly icon?: string;
+    readonly homepage?: string;
+    readonly bugs?: { readonly url?: string };
+    readonly qna?: string;
+    readonly galleryBanner?: { readonly color?: string; readonly theme?: string };
+    readonly keywords?: readonly string[];
+  };
+  assert.equal(pkg.icon, "icon.png");
+  assert.match(pkg.homepage ?? "", /^https:\/\/github\.com\/DevinRB\/chdf/);
+  assert.match(pkg.bugs?.url ?? "", /^https:\/\/github\.com\/DevinRB\/chdf\/issues/);
+  assert.match(pkg.qna ?? "", /^https:\/\/github\.com\/DevinRB\/chdf\/issues/);
+  assert.equal(pkg.galleryBanner?.color, "#1c2026");
+  assert.equal(pkg.galleryBanner?.theme, "dark");
+  assert.ok(Array.isArray(pkg.keywords) && pkg.keywords.length > 0 && pkg.keywords.length <= 5, "VS Code Marketplace allows at most 5 keywords");
+
+  // 2. Valid 128x128 PNG icon & extension CHANGELOG.md
+  const iconBytes = readFileSync(resolve(EXT_ROOT, "icon.png"));
+  assert.deepEqual([...iconBytes.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], "icon.png must have valid PNG signature");
+  assert.equal(iconBytes.subarray(12, 16).toString("ascii"), "IHDR");
+  assert.equal(iconBytes.readUInt32BE(16), 128, "icon.png width must be 128");
+  assert.equal(iconBytes.readUInt32BE(20), 128, "icon.png height must be 128");
+  const extChangelog = readFileSync(resolve(EXT_ROOT, "CHANGELOG.md"), "utf8");
+  assert.ok(extChangelog.includes("## [Unreleased]") && extChangelog.includes("0.2.0-beta.0"));
+
+  // 3. Lexer-aware formatPreviewSql never breaks SQL keywords inside string literals or quoted identifiers
+  const literalSql =
+    "SELECT 'SELECT a FROM b WHERE c ARRAY JOIN d ORDER BY e LIMIT 1' AS `FROM`, `x` FROM `db`.`tbl` WHERE `msg` != 'GROUP BY x HAVING 1' AND `x` > 0";
+  const formatted = formatPreviewSql(literalSql);
+  assert.ok(
+    formatted.includes("'SELECT a FROM b WHERE c ARRAY JOIN d ORDER BY e LIMIT 1'"),
+    `string literal must stay intact, got:\n${formatted}`,
+  );
+  assert.ok(formatted.includes("'GROUP BY x HAVING 1'"), `second string literal must stay intact, got:\n${formatted}`);
+  assert.ok(formatted.includes("AS `FROM`"), "backtick-quoted FROM identifier must stay on SELECT line");
+  assert.ok(formatted.includes("\nFROM `db`.`tbl`"), "real FROM clause must break onto new line");
+  assert.ok(formatted.includes("\nWHERE "), "real WHERE clause must break onto new line");
+
+  // 4. Pure offline renderOfflineGuide covers core + all 7 domain packs, wildcards, and ?search
+  const fullGuide = renderOfflineGuide("");
+  assert.ok(
+    fullGuide.includes("asofJoin") &&
+      fullGuide.includes("@chdf/chdf/packs/qf") &&
+      fullGuide.includes("@chdf/chdf/packs/analytics") &&
+      fullGuide.includes("@chdf/chdf/packs/genai") &&
+      fullGuide.includes("@chdf/chdf/packs/ops"),
+  );
+  assert.match(renderOfflineGuide("analytics.funnel"), /analytics\.funnel/);
+  assert.match(renderOfflineGuide("genai.tokenUsage"), /genai\.tokenUsage/);
+  assert.match(renderOfflineGuide("ops.slowQueries"), /ops\.slowQueries/);
+  assert.match(renderOfflineGuide("analytics.*"), /analytics\.retention/);
+  assert.match(renderOfflineGuide("?funnel"), /analytics\.funnel/);
+  assert.match(renderOfflineGuide("?definitely_nonexistent_chdf_symbol_xyz"), /No chdf functions matched/);
+
+  // 5. Built extension.cjs executes chdf.guide 100% offline against stub VS Code host (zero npx)
+  const built = await buildVscodeExtension();
+  const req = createRequire(import.meta.url);
+  const extMod = req(built.extensionPath) as { activate(ctx: ExtensionContext, vscodeOverride?: VscodeApi): void };
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const outputLines: string[] = [];
+  let outputCleared = false;
+  let outputShown = false;
+  const noopDisposable: Disposable = { dispose() {} };
+  const stubHost: VscodeApi = {
+    StatusBarAlignment: { Left: 1, Right: 2 },
+    ViewColumn: { Beside: 2 },
+    Range: class {
+      readonly start;
+      readonly end;
+      constructor(sl: number, sc: number, el: number, ec: number) {
+        this.start = { line: sl, character: sc };
+        this.end = { line: el, character: ec };
+      }
+    },
+    CodeLens: class {
+      readonly range;
+      readonly command;
+      constructor(range: any, command?: any) {
+        this.range = range;
+        this.command = command;
+      }
+    },
+    workspace: {
+      workspaceFolders: undefined,
+      getConfiguration: () => ({ get: <T>(_section: string, def?: T): T => def as T }),
+      onDidChangeConfiguration: () => noopDisposable,
+      onDidSaveTextDocument: () => noopDisposable,
+      createFileSystemWatcher: () => ({
+        ...noopDisposable,
+        onDidChange: () => noopDisposable,
+        onDidCreate: () => noopDisposable,
+        onDidDelete: () => noopDisposable,
+      }),
+    },
+    window: {
+      createStatusBarItem: () => ({ ...noopDisposable, text: "", show() {}, hide() {} }),
+      createOutputChannel: () => ({
+        ...noopDisposable,
+        clear() { outputCleared = true; outputLines.length = 0; },
+        appendLine(v: string) { outputLines.push(v); },
+        show() { outputShown = true; },
+      }),
+      createTerminal: () => ({ ...noopDisposable, show() {}, sendText() {} }),
+      createWebviewPanel: () => ({ ...noopDisposable, title: "", webview: { html: "" }, reveal() {}, onDidDispose: () => noopDisposable }),
+      showInputBox: async () => "qf.bsGreeks",
+      showQuickPick: async () => undefined,
+      showInformationMessage: () => {},
+      showWarningMessage: () => {},
+    },
+    commands: {
+      registerCommand: (cmd, cb) => {
+        handlers.set(cmd, cb);
+        return noopDisposable;
+      },
+    },
+    languages: { registerCodeLensProvider: () => noopDisposable },
+    extensions: { getExtension: () => undefined },
+  };
+
+  extMod.activate({ subscriptions: [] }, stubHost);
+  const guideCmd = handlers.get("chdf.guide");
+  assert.ok(guideCmd, "chdf.guide command must be registered");
+  await guideCmd();
+  assert.equal(outputCleared, true);
+  assert.equal(outputShown, true);
+  assert.match(outputLines.join("\n"), /qf\.bsGreeks/, "bundled chdf.guide must render pack docs offline");
+
+  // 6. release.yml verifies icon.png, changelog.md, & readme.md in VSIX and gates Marketplace/OpenVSX publish on secrets
+  const releaseYml = readFileSync(resolve(ROOT, ".github/workflows/release.yml"), "utf8");
+  assert.ok(releaseYml.includes('"extension/icon.png"'));
+  assert.ok(releaseYml.includes('"extension/changelog.md"'));
+  assert.ok(releaseYml.includes('"extension/readme.md"'));
+  assert.ok(releaseYml.includes("secrets.VSCE_PAT"));
+  assert.ok(releaseYml.includes("secrets.OVSX_PAT"));
+  assert.ok(releaseYml.includes("@vscode/vsce publish"));
+  assert.ok(releaseYml.includes("ovsx publish"));
+});
+
 

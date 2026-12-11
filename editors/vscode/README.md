@@ -12,9 +12,11 @@ Zero-config IDE extension for [`@chdf/chdf`](https://github.com/DevinRB/chdf) â€
   - Opt-in **schema-diff inlay hints** (`chdf.inlayHints: true`) on `.assign()`, `.agg()`, and `.select()`.
 - **TextMate injection grammar for ``expr`...` `` / ``where`...` ``**: Instant syntax highlighting for columns, `str.*`/`dt.*`/`arr.*`/`bytes.*` built-ins, reductions, operators, literals, and `${...}` interpolations â€” works under both TS 5/6 and TypeScript 7 (`tsgo`).
 - **Live SQL & Result-Row Preview + CodeLens**:
-  - Click **Preview SQL** above any exported chdf query chain (or run `chdf: Preview Compiled SQL`) for a pure offline side-by-side webview showing formatted ClickHouse SQL, bound parameters, plan hash, and advisories (auto-updated on save).
+  - Click **Preview SQL** above any exported chdf query chain (or run `chdf: Preview Compiled SQL`) for a pure offline side-by-side webview showing lexer-aware formatted ClickHouse SQL, bound/unbound parameters, plan hash, and advisories (auto-updated on save).
   - Click **Preview Rows** (or run `chdf: Preview Result Rows`) to execute `.head(N)` on an exported `Table`, `LocalFrame`, attached `Frame`, or detached `Frame` (via `chdf.previewUrl` / `CHDF_URL` or embedded `chdb`) and inspect a sticky-header HTML table with ClickHouse types, right-aligned numerics, completeness warnings, scan telemetry, and collapsible SQL details.
-- **Catalog Status Bar & CLI Commands**: Displays the detected `catalog.json` table count and pull date in the status bar (auto-updated when `catalog.json` changes), with Command Palette actions for `chdf: Pull Catalog Snapshot`, `chdf: Check ClickHouse Server`, and `chdf: Open DSL Guide / Function Help`.
+- **100% Offline DSL Guide & Catalog Status Bar**:
+  - Run `chdf: Open DSL Guide / Function Help` (`chdf.guide`) anytime offline â€” bundles the full `@chdf/chdf/guide` + `@chdf/chdf/guide/packs` reference (core DSL + all 7 domain packs: `qf`, `macro`, `futures`, `otel`, `analytics`, `genai`, `ops`), exact lookups, pack wildcards (`analytics.*`), and `?query` search with zero `npx` or network calls.
+  - Displays the detected `catalog.json` table count and pull date in the status bar (auto-updated when `catalog.json` changes), with Command Palette actions for `chdf: Pull Catalog Snapshot` and `chdf: Check ClickHouse Server`.
 
 ## Settings
 
@@ -30,9 +32,19 @@ Zero-config IDE extension for [`@chdf/chdf`](https://github.com/DevinRB/chdf) â€
 | `chdf.previewLocalChdb` | `true` | Allow `Preview Result Rows` to execute detached frames locally via `chdb` when no URL is configured |
 | `chdf.nodePath` | `""` | Optional path to a Node.js (`>= 22.18`) executable used by `Preview SQL` and `Preview Rows` (prefers `node` on `PATH` when empty) |
 
-## Install from GitHub Releases
+## Install
 
-Download `chdf-vscode-<version>.vsix` from the latest [GitHub Release](https://github.com/DevinRB/chdf/releases) and install it in VS Code, Cursor, or Windsurf:
+### VS Code Marketplace & OpenVSX
+
+Install **chdf â€” ClickHouse Typed Analytics** (`chdf.chdf-vscode`) from the VS Code Marketplace or OpenVSX Registry (for Cursor, Windsurf, VSCodium, and other compatible editors):
+
+```bash
+code --install-extension chdf.chdf-vscode
+```
+
+### GitHub Releases (`.vsix`)
+
+Download `chdf-vscode-<version>.vsix` from the latest [GitHub Release](https://github.com/DevinRB/chdf/releases) and install it directly:
 
 ```bash
 code --install-extension chdf-vscode-<version>.vsix

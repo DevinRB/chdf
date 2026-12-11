@@ -68,6 +68,9 @@ jobs:
             names = set(zf.namelist())
           required = {
             "extension/package.json",
+            "extension/icon.png",
+            "extension/changelog.md",
+            "extension/readme.md",
             "extension/dist/extension.cjs",
             "extension/node_modules/chdf-ts-plugin/index.cjs",
             "extension/node_modules/chdf-ts-plugin/package.json",
@@ -127,4 +130,34 @@ jobs:
             fi
             gh release create "${TAG}" "${VSIX_PATH}" "${ARGS[@]}"
             rm -f "${NOTES_FILE}"
+          fi
+
+      - name: Publish VS Code extension to Visual Studio Marketplace (secret-gated)
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          VSIX_PATH="editors/vscode/chdf-vscode-${VERSION}.vsix"
+          if [[ "${{ steps.version.outputs.prerelease }}" == "true" ]]; then
+            echo "Skipping Visual Studio Marketplace publish for prerelease ${VERSION} (Marketplace requires numeric X.Y.Z semver; .vsix is attached to the GitHub Release)."
+          elif [[ -z "${VSCE_PAT}" ]]; then
+            echo "VSCE_PAT secret is not configured; skipping Visual Studio Marketplace publish."
+          else
+            npx --yes @vscode/vsce publish --packagePath "${VSIX_PATH}" --pat "${VSCE_PAT}"
+          fi
+
+      - name: Publish VS Code extension to OpenVSX Registry (secret-gated)
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          VSIX_PATH="editors/vscode/chdf-vscode-${VERSION}.vsix"
+          if [[ "${{ steps.version.outputs.prerelease }}" == "true" ]]; then
+            echo "Skipping OpenVSX publish for prerelease ${VERSION} (OpenVSX requires numeric X.Y.Z semver; .vsix is attached to the GitHub Release)."
+          elif [[ -z "${OVSX_PAT}" ]]; then
+            echo "OVSX_PAT secret is not configured; skipping OpenVSX publish."
+          elif curl -sf "https://open-vsx.org/api/chdf/chdf-vscode/${VERSION}" >/dev/null 2>&1; then
+            echo "chdf.chdf-vscode@${VERSION} is already published on OpenVSX; skipping."
+          else
+            npx --yes ovsx publish "${VSIX_PATH}" -p "${OVSX_PAT}"
           fi

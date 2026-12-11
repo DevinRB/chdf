@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes to the **chdf — ClickHouse Typed Analytics** VS Code / OpenVSX extension are documented in this file.
+
+## [Unreleased]
+
+### Added
+
+- **100% offline `chdf: Open DSL Guide / Function Help`** (`chdf.guide`): Bundled `@chdf/chdf/guide` and `@chdf/chdf/guide/packs` directly into the extension host so DSL guides, exact symbol lookups, pack wildcards (`qf.*`, `macro.*`, `futures.*`, `otel.*`, `analytics.*`, `genai.*`, `ops.*`), and `?search` queries work instantly offline without spawning `npx`.
+- **Marketplace & OpenVSX metadata**: Added 128×128 extension icon (`icon.png`), dark Tufte Slate `galleryBanner`, `homepage`, `bugs`, `qna`, and extension `CHANGELOG.md`.
+- **Updated formula grammar & ts-plugin intelligence**: Added syntax highlighting, completions, hovers, and `CHDF_CHAIN_HINT` CodeLens detection for Wave B3/C3 DSL features (`null`, `isNull`, `notNull`, `fillNull`, `jsonPath`, `tupleAt`, `.final()`, `.explode()`).
+
+### Fixed
+
+- **Lexer-aware SQL Preview formatting**: Replaced the regex clause line-breaker in `formatPreviewSql` with chdf's lexer-aware `formatSql()` so SQL keywords inside string literals or quoted identifiers are never split across lines and `ARRAY JOIN` / `LEFT ARRAY JOIN` / `QUALIFY` / subqueries indent cleanly.
+- **Preview subprocess & status bar hardening**: Added `chdf.nodePath` setting, Electron `PATH` Node resolution, workspace `cwd` forwarding, Node `>= 22.18` TypeScript import guard, `BoundParam[]` / unbound parameter tables, human-readable `Date`/`Instant`/`Decimal` cells, and gated status bar display to chdf workspaces.
+
+## [0.2.0-beta.2] — 2026-12-09
+
+- Expanded bundled `@chdf/chdf/ts-plugin` hover and completion coverage across financial packs (`qf`, `macro`, `futures`, `otel`) and core scalar math built-ins (`ln`, `exp`, `sqrt`, `erf`, `erfc`).
+
+## [0.2.0-beta.1] — 2026-12-07
+
+- Added `chdf: Preview Result Rows` (`chdf.previewRows`) command, **Preview Rows** CodeLens, and interactive webview toolbar rendering sticky-header HTML tables with ClickHouse column types, completeness warnings, scan telemetry, and collapsible SQL details.
+
+## [0.2.0-beta.0] — 2026-12-07
+
+- Initial zero-config VS Code / OpenVSX companion extension bundling `chdf-ts-plugin` (`contributes.typescriptServerPlugins`), TextMate injection grammar for ``expr`...` `` / ``where`...` ``, live side-by-side **Preview Compiled SQL** webview & CodeLens, `catalog.json` status bar, and `chdf pull` / `doctor` / `guide` commands.

@@ -29,6 +29,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - **`@chdf/chdf/packs/analytics`**: `eventRoles`, `windowFunnel`-backed `funnel`, N-period cohort `retention`, causal `sessionize`, `dauMau` stickiness, causal `attribution`, and two-sample proportion/Welch `abTest`.
   - **`@chdf/chdf/packs/genai`**: `genaiRoles`, `withGenAiAttrs`, `tokenUsage`, causal `costAttribution` via `asofJoin`, `latencyMetrics` (TTFT/TPS), `evalSummary`, and `agentTraceTree`.
   - **`@chdf/chdf/packs/ops` + `chdf top` / `chdf audit`**: `queryLogSummary`, `slowQueries`, `fullScanQueries`, `partHealth`, `columnCompression`, `stuckMutations`, and `activeMerges`, wired directly into `chdf top` and `chdf audit` CLI commands (0 B core overhead across all 3 packs; 18 Playground recipes).
+- **Wire & manifest v1.0 freeze, cryptographic signing, offline MV synthesis & Marketplace readiness (Wave D, [`decisions/0142`](decisions/0142-seal-manifest-v1-and-signing.md), [`decisions/0143`](decisions/0143-offline-materialized-view-synthesis.md))**:
+  - Frozen `sealVersion: "1.0"` manifest contract with backward-compatible `migrateManifest()` (`"0.5"` → `"1.0"`), structured `E-MANIFEST` error code, zero-dependency pure-TS RFC 2104 HMAC-SHA256 & WebCrypto Ed25519 detached manifest signing (`signManifest`, `verifyManifest`, `chdf seal --sign-key-env` writing `manifest.sig`), and `verifySignature` / `publicKey` verification in `createSealedClient()` / `createSealedHandler()`.
+  - Offline ClickHouse `AggregatingMergeTree` + `MATERIALIZED VIEW` + `-Merge` query DDL synthesis via `synthesizeMv()` in `@chdf/chdf/seal`, `seal({ target: "mv" })`, and `chdf seal --target mv [--mv-db <db>]` (`358 / 358` contract members built; +0 B in core/sealed).
+  - VS Code Marketplace & OpenVSX readiness (`editors/vscode/`): 128×128 `icon.png`, `CHANGELOG.md`, complete Marketplace metadata (`galleryBanner`, `homepage`, `bugs`, `qna`), 100% offline bundled `chdf.guide` (core + all 7 domain packs without `npx`), lexer-aware `formatSql()` in SQL Preview, and secret-gated `VSCE_PAT`/`OVSX_PAT` publish steps in `.github/workflows/release.yml`.
 
 ### Fixed
 
