@@ -360,11 +360,20 @@ function canonicalTextValue(val: unknown): CanonicalText | null {
 const isOrderable = (d: ChDtype): boolean => /^(int|float|decimal|bool|string|date|datetime|datetime64|uuid|ipv4|ipv6)$/.test(unwrapDtype(d).kind);
 const isNumeric = (d: ChDtype): boolean => /^(int|float|decimal)$/.test(unwrapDtype(d).kind);
 
+function canonicalHeaders(headers?: Readonly<Record<string, string>>): string {
+  if (!headers) return "";
+  const entries = Object.entries(headers);
+  if (!entries.length) return "";
+  entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return JSON.stringify(entries);
+}
+
 function mergeSettings(
   base: readonly (readonly [string, string])[],
   extras: readonly (readonly [string, string])[],
 ): readonly (readonly [string, string])[] {
   if (!extras.length) return base;
+  if (!base.length) return Object.freeze(extras.map(([k, v]) => Object.freeze([k, v] as const)));
   const map = new Map<string, string>(base);
   for (const [k, v] of extras) map.set(k, v);
   return Object.freeze([...map.entries()].map(([k, v]) => Object.freeze([k, v] as const)));
@@ -461,7 +470,7 @@ export function buildConnection(
     readonly databases?: readonly string[];
     readonly now?: () => string;
     readonly budget?: QueryBudget;
-    readonly cache?: { readonly memoryBytes?: number; readonly persistent?: boolean };
+    readonly cache?: { readonly memoryBytes?: number; readonly persistent?: boolean; readonly identity?: string };
     readonly persistentCache?: PersistentCache;
     readonly endpoint?: string;
     readonly identity?: string;
@@ -484,7 +493,11 @@ export function buildConnection(
   const baseHeaders = options.headers !== undefined ? validateHeaders(options.headers, "connect({ headers })") : undefined;
   const baseSettings = options.settings !== undefined ? validateUserSettings(options.settings, "connect({ settings })") : undefined;
   const endpoint = options.endpoint ?? "direct";
-  const identity = identityOfAuth(options.auth, options.identity);
+  const explicitIdentity = cacheOpts.identity ?? options.identity;
+  const identity = identityOfAuth(options.auth, explicitIdentity);
+  const allowPersistent = cacheOpts.persistent && !(options.auth && "token" in options.auth && explicitIdentity === undefined);
+  const hdrSeed = canonicalHeaders(baseHeaders);
+  const opfsSeed = hdrSeed ? `${endpoint}\0${identity}\0${hdrSeed}` : `${endpoint}\0${identity}`;
   const scheduler = new Scheduler(options.concurrency ?? 4);
   const schemaCache = new Map<string, readonly ResultColumn[]>();
   const estimateCache = new Map<string, Estimate>();
@@ -493,8 +506,8 @@ export function buildConnection(
   const describeCache = new MemoryCache<Profile>(cacheOpts.memoryBytes);
   const persistentCache =
     options.persistentCache ??
-    (cacheOpts.persistent
-      ? new PersistentCache(`${endpoint}\0${identity}`, cacheOpts.memoryBytes > 0 ? cacheOpts.memoryBytes : DEFAULT_MEMORY_CACHE_BYTES)
+    (allowPersistent
+      ? new PersistentCache(opfsSeed, cacheOpts.memoryBytes > 0 ? cacheOpts.memoryBytes : DEFAULT_MEMORY_CACHE_BYTES)
       : undefined);
   const nowClock = options.now ?? (() => new Date().toISOString());
   const autoObserve = options.observe === "auto" && transport.kind !== "endpoint";
@@ -518,8 +531,11 @@ export function buildConnection(
   const mergeBudget = (execBudget?: QueryBudget): QueryBudget =>
     execBudget === undefined ? baseBudget : Object.freeze({ ...baseBudget, ...validateBudget(execBudget) });
 
-  const canChangeSetting = (name: string): boolean =>
-    capabilities.settings.some((s) => s.name === name && s.changeable);
+  const canChangeSetting = (name: string): boolean => {
+    const found = capabilities.settings.find((s) => s.name === name);
+    if (found) return found.changeable;
+    return capabilities.settings.find((s) => s.name === "readonly")?.value === "0";
+  };
 
   const gatedUserSettings = (execSettings?: Readonly<Record<string, string | number | boolean>>): [string, string][] => {
     const reqSettings = execSettings !== undefined ? validateUserSettings(execSettings) : undefined;
@@ -546,7 +562,13 @@ export function buildConnection(
     };
   };
 
-  const makeCacheKey = (compiled: Compiled, settings: readonly (readonly [string, string])[], extra = ""): string => {
+  const makeCacheKey = (
+    compiled: Compiled,
+    settings: readonly (readonly [string, string])[],
+    extra = "",
+    headers?: Readonly<Record<string, string>>,
+  ): string => {
+    const hdr = canonicalHeaders(headers);
     const key: CacheKey = {
       planHash: compiled.planHash,
       params: compiled.params as unknown as CacheKey["params"],
@@ -556,7 +578,7 @@ export function buildConnection(
       settings,
       compilerVersion: compiled.compilerVersion,
     };
-    return serializeCacheKey(key, extra);
+    return serializeCacheKey(key, hdr ? `${extra}\0h:${hdr}` : extra);
   };
 
   const canServerReadGuard = (): boolean => {
@@ -577,7 +599,8 @@ export function buildConnection(
     if (effective !== "preflight") return;
     if (budget.maxScanRows === undefined && budget.onUnknown !== "deny" && budget.onUnknown !== "confirm") return;
 
-    const estKey = `${compiled.planHash}:${JSON.stringify(compiled.params)}`;
+    const reqHdrs = transportExtras(execOptions).headers;
+    const estKey = `${compiled.planHash}:${JSON.stringify(compiled.params)}:${canonicalHeaders(reqHdrs)}`;
     let est = estimateCache.get(estKey);
     if (!est) {
       est = await executeEstimateCompiled(frame, compiled, execOptions);
@@ -629,10 +652,13 @@ export function buildConnection(
 
   const verifyRowCount = (response: Awaited<ReturnType<Transport["execute"]>>, numRows: number): void => {
     const wireInfo = responseMeta.get(response);
-    if (wireInfo?.expectedRows !== null && wireInfo?.expectedRows !== undefined && numRows !== wireInfo.expectedRows) {
-      fail("E-STREAM-TRUNCATED", `Row count mismatch: received ${numRows} rows, server reported ${wireInfo.expectedRows} (§9.4).`, {
-        retryable: true,
-      });
+    if (wireInfo?.expectedRows !== null && wireInfo?.expectedRows !== undefined) {
+      const exact = wireInfo.expectedRowsExact !== false;
+      if (exact ? numRows !== wireInfo.expectedRows : numRows < wireInfo.expectedRows) {
+        fail("E-STREAM-TRUNCATED", `Row count mismatch: received ${numRows} rows, server reported ${exact ? "" : "at least "}${wireInfo.expectedRows} (§9.4).`, {
+          retryable: true,
+        });
+      }
     }
   };
 
@@ -668,14 +694,14 @@ export function buildConnection(
     framed = false,
     execSettings?: Readonly<Record<string, string | number | boolean>>,
   ): readonly (readonly [string, string])[] => {
-    const extra: [string, string][] = [
-      ...gatedUserSettings(execSettings),
+    const user = gatedUserSettings(execSettings);
+    const guard: [string, string][] = [
       ...overflowThrowSettings(capabilities, isBounded),
       ...budgetServerSettings(budget, capabilities, isBounded),
     ];
-    if (frameCache?.ttl && capabilities.serverQueryCache) extra.push(["use_query_cache", "1"]);
-    if (framed) extra.push(["framing_output_format", "JSONEachPacketBase64"]);
-    return mergeSettings(compiled.settings, extra);
+    if (frameCache?.ttl && capabilities.serverQueryCache) guard.push(["use_query_cache", "1"]);
+    if (framed) guard.push(["framing_output_format", "JSONEachPacketBase64"]);
+    return mergeSettings(mergeSettings(user, compiled.settings), guard);
   };
 
   const execAndRead = async (
@@ -722,7 +748,7 @@ export function buildConnection(
     const frameCache = cacheOf(frame);
     const useFramed = execOptions?.onProgress !== undefined && capabilities.framedResponses;
     const effectiveSettings = buildSettings(probeCompiled, budget, false, frameCache, useFramed, execOptions?.settings);
-    const cacheKey = makeCacheKey(compiled, effectiveSettings, `collect:${codec}:${maxRows ?? "all"}`);
+    const cacheKey = makeCacheKey(compiled, effectiveSettings, `collect:${codec}:${maxRows ?? "all"}`, reqExtras.headers);
 
     if (frameCache?.ttl && !execOptions?.verify && !execOptions?.onProgress) {
       const hit = resultCache.get(cacheKey, nowMs, tableNotDetached);
@@ -799,12 +825,21 @@ export function buildConnection(
       }
 
       let serverProgressSeen = false;
+      let progressErr: unknown;
+      let hasProgressErr = false;
       const progressTask =
         execOptions?.onProgress && response.progress
           ? (async () => {
-              for await (const p of response.progress!) {
-                serverProgressSeen = true;
-                execOptions.onProgress!(p);
+              try {
+                for await (const p of response.progress!) {
+                  serverProgressSeen = true;
+                  execOptions.onProgress!(p);
+                }
+              } catch (err) {
+                if (!hasProgressErr) {
+                  hasProgressErr = true;
+                  progressErr = err;
+                }
               }
             })()
           : undefined;
@@ -813,8 +848,8 @@ export function buildConnection(
       try {
         bytes = await readAllBatches(response.batches);
         if (progressTask) await progressTask;
+        if (hasProgressErr) throw progressErr;
       } catch (err) {
-        progressTask?.catch(() => {});
         enrichBudgetError(err, frame, snapshot);
       }
 
@@ -960,12 +995,21 @@ export function buildConnection(
         const meta = makeMetaShared(queryId, frame, compiled, responseMeta.get(response));
 
         let serverProgressSeen = false;
+        let progressErr: unknown;
+        let hasProgressErr = false;
         const progressTask =
           execOptions?.onProgress && response.progress
             ? (async () => {
-                for await (const p of response.progress!) {
-                  serverProgressSeen = true;
-                  execOptions.onProgress!(p);
+                try {
+                  for await (const p of response.progress!) {
+                    serverProgressSeen = true;
+                    execOptions.onProgress!(p);
+                  }
+                } catch (err) {
+                  if (!hasProgressErr) {
+                    hasProgressErr = true;
+                    progressErr = err;
+                  }
                 }
               })()
             : undefined;
@@ -984,11 +1028,11 @@ export function buildConnection(
               }
             }
           } catch (err) {
-            progressTask?.catch(() => {});
             enrichBudgetError(err, frame, snapshot);
           }
           decoder.finish();
           if (progressTask) await progressTask;
+          if (hasProgressErr) throw progressErr;
           verifyRowCount(response, rowsReceived);
           return;
         }
@@ -997,8 +1041,8 @@ export function buildConnection(
         try {
           bytes = await readAllBatches(response.batches);
           if (progressTask) await progressTask;
+          if (hasProgressErr) throw progressErr;
         } catch (err) {
-          progressTask?.catch(() => {});
           enrichBudgetError(err, frame, snapshot);
         }
         const table = decodeVerified(response, bytes, meta, expectedCols);
@@ -1016,7 +1060,9 @@ export function buildConnection(
     checkConnected();
     const reqExtras = transportExtras(execOptions);
     const compiled = compileForExec(frame, "row_binary", nowClock());
-    const cached = schemaCache.get(compiled.planHash);
+    const hdr = canonicalHeaders(reqExtras.headers);
+    const schemaKey = hdr ? `${compiled.planHash}\0h:${hdr}` : compiled.planHash;
+    const cached = schemaCache.get(schemaKey);
     if (cached) return cached;
     const { value } = await scheduler.run(
       async (signal) => {
@@ -1029,9 +1075,9 @@ export function buildConnection(
         }
         return Object.freeze(cols);
       },
-      { key: `schema:${compiled.planHash}`, slot: execOptions?.slot, signal: execOptions?.signal },
+      { key: `schema:${schemaKey}`, slot: execOptions?.slot, signal: execOptions?.signal },
     );
-    schemaCache.set(compiled.planHash, value);
+    schemaCache.set(schemaKey, value);
     return value;
   }
 
@@ -1074,15 +1120,16 @@ export function buildConnection(
     const reqExtras = transportExtras(execOptions);
     const compiled = compileForExec(frame, "row_binary", nowClock());
     const indexes = execOptions?.indexes === true;
-    const extraSettings: [string, string][] = [...gatedUserSettings(execOptions?.settings), ...compiled.settings.map(([k, v]): [string, string] => [k, v])];
+    const indexOverrides: [string, string][] = [];
     const locked: string[] = [];
     if (indexes) {
       for (const settingName of ["use_query_condition_cache", "use_skip_indexes_on_data_read"]) {
         const st = capabilities.settings.find((s) => s.name === settingName);
-        if (st?.changeable) extraSettings.push([settingName, "0"]);
+        if (st?.changeable) indexOverrides.push([settingName, "0"]);
         else if (st && st.value !== "0") locked.push(settingName);
       }
     }
+    const extraSettings = mergeSettings(mergeSettings(gatedUserSettings(execOptions?.settings), compiled.settings), indexOverrides);
     const { value } = await scheduler.run(
       async (signal) => {
         const res = await runMetadataQuery(transport, indexes ? `EXPLAIN indexes = 1 ${compiled.sql}` : `EXPLAIN ${compiled.sql}`, compiled.params, signal, extraSettings, reqExtras);
@@ -1176,7 +1223,7 @@ export function buildConnection(
     const compiled = compileForExec(queryFrame, codec, nowIso);
     const frameCache = cacheOf(frame);
     const settings = buildSettings(compiled, budget, isBounded, frameCache, false, opts.settings);
-    const cacheKey = makeCacheKey(compiled, settings, `values:${column}:${limit}:${counts}:${scan}${labels ? `:${labels.dictionary}.${labels.attribute}` : ""}${hasWindow ? ":w" : ""}`);
+    const cacheKey = makeCacheKey(compiled, settings, `values:${column}:${limit}:${counts}:${scan}${labels ? `:${labels.dictionary}.${labels.attribute}` : ""}${hasWindow ? ":w" : ""}`, reqExtras.headers);
     const execQuery: CompiledQuery = { ...compiled, settings } as unknown as CompiledQuery;
 
     return runCachedDiscovery(
@@ -1249,7 +1296,7 @@ export function buildConnection(
     const compiled = compileForExec(base, "row_binary", nowIso);
     const frameCache = cacheOf(frame);
     const settings = buildSettings(compiled, budget, isBounded, frameCache, false, opts.settings);
-    const cacheKey = makeCacheKey(compiled, settings, `describe:${targetCols.map((c) => c.name).join(",")}:${top}:${exact}:${scan}${hasWindow ? ":w" : ""}`);
+    const cacheKey = makeCacheKey(compiled, settings, `describe:${targetCols.map((c) => c.name).join(",")}:${top}:${exact}:${scan}${hasWindow ? ":w" : ""}`, reqExtras.headers);
 
     const loadFactor = Math.max(100, Math.min(top * 10, 10_000));
     const exprs: string[] = ["count() AS `_chdf_rows`"];
@@ -1706,12 +1753,17 @@ export function connectImpl(options: unknown): Promise<Connection> {
 
   return (async () => {
     const endpoint = opts.url ?? "direct";
-    const identity = identityOfAuth(opts.auth);
+    const explicitIdentity = validatedCache?.identity;
+    const identity = identityOfAuth(opts.auth, explicitIdentity);
+    const allowPersistent =
+      validatedCache?.persistent === true && !(opts.auth && "token" in opts.auth && explicitIdentity === undefined);
+    const hdrSeed = canonicalHeaders(validatedHeaders);
+    const opfsSeed = hdrSeed ? `${endpoint}\0${identity}\0${hdrSeed}` : `${endpoint}\0${identity}`;
     let persistentCache: PersistentCache | undefined;
-    if (validatedCache?.persistent) {
+    if (allowPersistent) {
       persistentCache = new PersistentCache(
-        `${endpoint}\0${identity}`,
-        validatedCache.memoryBytes > 0 ? validatedCache.memoryBytes : DEFAULT_MEMORY_CACHE_BYTES,
+        opfsSeed,
+        validatedCache!.memoryBytes > 0 ? validatedCache!.memoryBytes : DEFAULT_MEMORY_CACHE_BYTES,
       );
       await persistentCache.prepare();
     }
@@ -1730,6 +1782,7 @@ export function connectImpl(options: unknown): Promise<Connection> {
       ...(validatedCache ? { cache: validatedCache } : {}),
       ...(persistentCache ? { persistentCache } : {}),
       ...(opts.url ? { endpoint: opts.url } : {}),
+      ...(explicitIdentity !== undefined ? { identity: explicitIdentity } : {}),
       ...(opts.auth ? { auth: opts.auth } : {}),
       ...(opts.observe ? { observe: opts.observe } : {}),
       ...(opts.headerTimeout ? { headerTimeout: opts.headerTimeout } : {}),

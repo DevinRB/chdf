@@ -179,14 +179,17 @@ export function parseServerException(text: string, headerCode?: string | null): 
   return { code, message };
 }
 
+const EXC_TAIL_BYTES = 131_072;
+
 /**
  * §9.4 Rule 5: Scan bytes for ClickHouse's mid-stream exception block:
  *   `\r\n__exception__\r\n<tag>\r\n<message>\n<length> <tag>\r\n__exception__\r\n`
- * With header tag: matches by tag. Without header tag: matches structurally at end of body.
+ * With header tag: matches by tag. Without header tag: matches structurally at end of body with exact length verification.
  */
 export function findExceptionBlock(bytes: Uint8Array, tag: string | null): { readonly message: string; readonly lengthOk: boolean } | null {
   if (bytes.length === 0) return null;
-  const text = decodeLatin1(bytes);
+  const tail = bytes.byteLength > EXC_TAIL_BYTES ? bytes.subarray(bytes.byteLength - EXC_TAIL_BYTES) : bytes;
+  const text = decodeLatin1(tail);
   if (tag) {
     const marker = `${EXC_OPEN}${tag}\r\n`;
     const at = text.indexOf(marker);
@@ -200,7 +203,8 @@ export function findExceptionBlock(bytes: Uint8Array, tag: string | null): { rea
   if (!text.endsWith(EXC_OPEN)) return null;
   const m = /\r\n__exception__\r\n([A-Za-z0-9]{8,32})\r\n([\s\S]*?\n)(\d+) \1\r\n__exception__\r\n$/.exec(text);
   if (!m) return null;
-  return { message: m[2]!, lengthOk: Number(m[3]) === m[2]!.length };
+  if (Number(m[3]) !== m[2]!.length) return null;
+  return { message: m[2]!, lengthOk: true };
 }
 
 /** Parse optional `X-ClickHouse-Summary` JSON header. */
@@ -262,26 +266,55 @@ export const throwServerError = (
 
 /**
  * §9.4 Rule 2: Read one chunk from a ReadableStreamDefaultReader with an idle timeout
- * that resets on every chunk and aborts the request on expiry.
+ * that resets on every chunk and reacts immediately to AbortController aborts.
  */
 export function readChunkWithIdleTimeout(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   idleTimeoutMs: number,
   abortController: AbortController,
 ): Promise<ReadableStreamReadResult<Uint8Array>> {
-  if (idleTimeoutMs <= 0 || !Number.isFinite(idleTimeoutMs)) return reader.read();
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const sig = abortController.signal;
+  if (sig.aborted) return Promise.reject(toAbortError(sig.reason, "Stream read was aborted."));
+  const hasTimer = idleTimeoutMs > 0 && Number.isFinite(idleTimeoutMs);
   return new Promise((resolve, reject) => {
-    timer = setTimeout(() => {
-      const err = new ChdfError("E-STREAM-TRUNCATED", `Stream stalled for ${idleTimeoutMs}ms without receiving a byte (§9.4 rule 2).`, {
-        retryable: true,
-      });
-      abortController.abort(err);
-      reject(err);
-    }, idleTimeoutMs);
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      sig.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(toAbortError(sig.reason, "Stream read was aborted."));
+    };
+    sig.addEventListener("abort", onAbort, { once: true });
+    if (hasTimer) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const err = new ChdfError("E-STREAM-TRUNCATED", `Stream stalled for ${idleTimeoutMs}ms without receiving a byte (§9.4 rule 2).`, {
+          retryable: true,
+        });
+        abortController.abort(err);
+        reject(err);
+      }, idleTimeoutMs);
+    }
     reader.read().then(
-      (res) => { clearTimeout(timer); resolve(res); },
-      (err) => { clearTimeout(timer); reject(err); },
+      (res) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
     );
   });
 }

@@ -14,6 +14,7 @@ import type {
 } from "../spec/contracts.ts";
 import {
   checkArrowFraming,
+  createArrowBatchDecoder,
   decodeArrowStream,
   decompressZstd,
   walkArrowStream,
@@ -701,4 +702,74 @@ test("L4, L10 [fixture]: decompressZstd handles skippable frames, raw/RLE blocks
     );
   }
 });
+
+test("L4, L10 [fixture]: H1 P2 createArrowBatchDecoder replaces DictionaryBatch messages by dictionary ID across multi-batch LowCardinality streams (decision 0141)", async () => {
+  // ClickHouse emits multiple DictionaryBatch messages when per-block LowCardinality dictionaries differ across blocks.
+  const arrowBytes = await runner.queryBytes(
+    "SELECT toLowCardinality(concat('b', toString(intDiv(number, 17)), '_', toString(number % 5))) AS sym, toUInt32(number) AS n FROM numbers(200)",
+    "ArrowStream",
+    {},
+    { max_block_size: "17", output_format_arrow_low_cardinality_as_dictionary: "1" },
+  );
+  const walk = walkArrowStream(arrowBytes);
+  const dictCount = walk.messages.filter((m) => m.kind === "dictionary").length;
+  const batchCount = walk.messages.filter((m) => m.kind === "batch").length;
+  assert.ok(dictCount >= 1 && batchCount >= 2, `expected multi-batch dictionary stream (dicts=${dictCount}, batches=${batchCount})`);
+
+  const decoder = createArrowBatchDecoder(META);
+  const tables: Table[] = [];
+  // Feed in small chunks to exercise streaming boundary handling + dictionary replacement!
+  for (let off = 0; off < arrowBytes.length; off += 64) {
+    tables.push(...decoder.push(arrowBytes.subarray(off, Math.min(off + 64, arrowBytes.length))));
+  }
+  decoder.finish();
+
+  const decodedRows: { sym: string; n: number }[] = [];
+  for (const tbl of tables) {
+    for (let r = 0; r < tbl.numRows; r++) {
+      decodedRows.push({ sym: String(tbl.col("sym").get(r)), n: Number(tbl.col("n").get(r)) });
+    }
+  }
+  assert.equal(decodedRows.length, 200);
+  for (let i = 0; i < 200; i++) {
+    assert.equal(decodedRows[i]!.n, i);
+    assert.equal(decodedRows[i]!.sym, `b${Math.floor(i / 17)}_${i % 5}`);
+  }
+
+  // Also test synthetic multi-batch replacement where the dictionary values completely change per batch:
+  // if replacement didn't overwrite the old dictionary for id=0, batch 2/3 would decode stale strings!
+  const mkDictBatch = (labels: readonly string[]): Promise<Uint8Array> =>
+    runner.queryBytes(
+      `SELECT toLowCardinality(arrayJoin([${labels.map((s) => `'${s}'`).join(", ")}])) AS s`,
+      "ArrowStream",
+      {},
+      { output_format_arrow_low_cardinality_as_dictionary: "1" },
+    );
+  const s1 = await mkDictBatch(["alpha", "beta"]);
+  const s2 = await mkDictBatch(["gamma", "delta"]);
+  const s3 = await mkDictBatch(["epsilon", "zeta"]);
+  const w1 = walkArrowStream(s1);
+  const w2 = walkArrowStream(s2);
+  const w3 = walkArrowStream(s3);
+  const m1Schema = s1.subarray(w1.messages[0]!.at, w1.messages[0]!.next);
+  const m1Rest = s1.subarray(w1.messages[1]!.at, w1.messages[w1.messages.length - 1]!.next);
+  const m2Rest = s2.subarray(w2.messages[1]!.at, w2.messages[w2.messages.length - 1]!.next);
+  const m3Rest = s3.subarray(w3.messages[1]!.at, w3.messages[w3.messages.length - 1]!.next);
+  const eos = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+  const combined = new Uint8Array(m1Schema.length + m1Rest.length + m2Rest.length + m3Rest.length + eos.length);
+  let off = 0;
+  for (const part of [m1Schema, m1Rest, m2Rest, m3Rest, eos]) {
+    combined.set(part, off);
+    off += part.length;
+  }
+
+  const d2 = createArrowBatchDecoder(META);
+  const out2 = d2.push(combined);
+  d2.finish();
+  assert.equal(out2.length, 3);
+  assert.deepEqual([out2[0]!.col("s").get(0), out2[0]!.col("s").get(1)], ["alpha", "beta"]);
+  assert.deepEqual([out2[1]!.col("s").get(0), out2[1]!.col("s").get(1)], ["gamma", "delta"]);
+  assert.deepEqual([out2[2]!.col("s").get(0), out2[2]!.col("s").get(1)], ["epsilon", "zeta"]);
+});
+
 

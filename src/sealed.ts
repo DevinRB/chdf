@@ -272,13 +272,23 @@ function verifyParamList(
   return { parameters: Object.freeze(parameters), names: pNames };
 }
 
+const SETTING_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SEALED_RESERVED_SETTINGS = new Set(["query", "query_id", "database", "user", "password", "readonly"]);
+
 function verifySettingsList(rawSettings: unknown, alias: string): readonly (readonly [string, string])[] {
   if (!Array.isArray(rawSettings)) fail("E-IR", `entry.settings in ${alias} must be an array.`);
   const settings = rawSettings.map((pair) => {
     if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || typeof pair[1] !== "string") {
       fail("E-IR", `Invalid setting tuple in ${alias}.`);
     }
-    return Object.freeze([pair[0], pair[1]] as const);
+    const [name, val] = pair;
+    if (FORBIDDEN_KEYS.has(name) || !SETTING_NAME_RE.test(name) || name.startsWith("param_") || SEALED_RESERVED_SETTINGS.has(name)) {
+      fail("E-IR", `Invalid setting name ${JSON.stringify(name)} in ${alias}.`);
+    }
+    if (/[\0\r\n]/.test(val)) {
+      fail("E-IR", `Invalid setting value for ${JSON.stringify(name)} in ${alias}.`);
+    }
+    return Object.freeze([name, val] as const);
   });
   return Object.freeze(settings);
 }
@@ -613,6 +623,7 @@ function buildWireParamsForTarget(entry: ParamBindTarget, call: SealedCall): Rec
 
 interface SealedResponseMeta {
   readonly expectedRows: number | null;
+  readonly expectedRowsExact: boolean;
   readonly summary?: { readonly elapsedMs?: number; readonly rowsRead?: bigint; readonly bytesRead?: bigint };
 }
 
@@ -800,9 +811,10 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
           const settings: Record<string, string> = {};
           if (waitEndOfQuery) settings["wait_end_of_query"] = "1";
           for (const [k, v] of directEntry.settings) settings[k] = v;
+          const directBaseSql = directEntry.sql.replace(/\s+FORMAT\s+[A-Za-z0-9_]+\s*;?\s*$/i, "").replace(/;\s*$/, "");
           return encodeHttpRequest({
             baseUrl,
-            sql: `${directEntry.sql} FORMAT ${requestedFormat}`,
+            sql: `${directBaseSql}\nFORMAT ${requestedFormat}`,
             params,
             ...(Object.keys(settings).length ? { settings } : {}),
             queryId: attemptQueryId,
@@ -810,6 +822,18 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             ...(mergedHeaders ? { headers: mergedHeaders } : {}),
           });
         };
+
+        const serverBuffered =
+          manifest.target === "views"
+            ? waitEndOfQuery
+            : manifest.target === "direct"
+              ? (() => {
+                  const s: Record<string, string> = {};
+                  if (waitEndOfQuery) s["wait_end_of_query"] = "1";
+                  for (const [k, v] of (entry as SealedDirectEntry).settings) s[k] = v;
+                  return s["wait_end_of_query"] === "1" || s["http_wait_end_of_query"] === "1";
+                })()
+              : false;
 
         const totalController = new AbortController();
         const onOuter = () => totalController.abort(request.signal?.reason);
@@ -935,13 +959,14 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
 
             const hdr = parseSummaryHeader(sumHdr);
             const expectedRows =
-              hdr?.resultRows !== undefined && (waitEndOfQuery || hdr.resultRows > 0) ? hdr.resultRows : null;
+              hdr?.resultRows !== undefined && (serverBuffered || hdr.resultRows > 0) ? hdr.resultRows : null;
 
             async function* oneBatch(): AsyncIterable<Uint8Array> { yield buf; }
             const out: TransportResponse = Object.freeze({ codec, batches: oneBatch() });
             if (hdr || expectedRows !== null) {
               sealedResponseMeta.set(out, {
                 expectedRows,
+                expectedRowsExact: serverBuffered,
                 ...(hdr?.summary ? { summary: hdr.summary } : {}),
               });
             }
@@ -1056,9 +1081,13 @@ export const createSealedClient: (manifest: SealManifest, options: SealedClientO
     const execSealed = async (entry: SealedEntry, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): Promise<Table> => {
       const sealedCall = bindSealedParams(entry, params);
       const queryId = nextQueryId();
+      const validatedReqHeaders = execOptions?.headers !== undefined ? validateHeaders(execOptions.headers) : undefined;
+      const hdrKey = validatedReqHeaders
+        ? JSON.stringify(Object.entries(validatedReqHeaders).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)))
+        : "";
       const ttl = entry.cacheTtlSeconds;
       const cacheKey = cacheCfg.enabled && ttl && ttl > 0
-        ? `${entry.hash}\0${entry.planHash}\0${JSON.stringify(sealedCall.params)}`
+        ? `${entry.hash}\0${entry.planHash}\0${JSON.stringify(sealedCall.params)}\0${hdrKey}`
         : undefined;
 
       if (cacheKey) {
@@ -1080,7 +1109,7 @@ export const createSealedClient: (manifest: SealManifest, options: SealedClientO
         ...(execOptions?.signal ? { signal: execOptions.signal } : {}),
         ...(execOptions?.headerTimeout !== undefined ? { headerTimeout: execOptions.headerTimeout } : {}),
         ...(execOptions?.timeout !== undefined ? { timeout: execOptions.timeout } : {}),
-        ...(execOptions?.headers !== undefined ? { headers: execOptions.headers } : {}),
+        ...(validatedReqHeaders !== undefined ? { headers: validatedReqHeaders } : {}),
       });
       const chunks: Uint8Array[] = [];
       for await (const chunk of response.batches) chunks.push(chunk);
@@ -1117,10 +1146,13 @@ export const createSealedClient: (manifest: SealManifest, options: SealedClientO
         table = decodeRowBinary(bytes, meta, expectedCols);
       }
 
-      if (wireInfo?.expectedRows !== null && wireInfo?.expectedRows !== undefined && table.numRows !== wireInfo.expectedRows) {
-        fail("E-STREAM-TRUNCATED", `Row count mismatch: received ${table.numRows} rows, server reported ${wireInfo.expectedRows} (§9.4).`, {
-          retryable: true,
-        });
+      if (wireInfo?.expectedRows !== null && wireInfo?.expectedRows !== undefined) {
+        const exact = wireInfo.expectedRowsExact !== false;
+        if (exact ? table.numRows !== wireInfo.expectedRows : table.numRows < wireInfo.expectedRows) {
+          fail("E-STREAM-TRUNCATED", `Row count mismatch: received ${table.numRows} rows, server reported ${exact ? "" : "at least "}${wireInfo.expectedRows} (§9.4).`, {
+            retryable: true,
+          });
+        }
       }
 
       if (cacheKey && ttl && WITH_META in (table as unknown as Record<symbol, unknown>)) {
@@ -1232,10 +1264,16 @@ function parseWireArray(raw: string, what: string): readonly (string | null)[] {
   return items;
 }
 
-function coerceStringScalar(raw: string | null, dtype: ChDtype, typeStr: string, what: string, isWire: boolean): BindValue {
+function coerceStringScalar(
+  raw: string | null,
+  dtype: ChDtype,
+  typeStr: string,
+  what: string,
+  opts: { readonly unescape: boolean; readonly wireUtc: boolean },
+): BindValue {
   if (raw === null) return null;
-  if (isWire && raw === "\\N") return null;
-  const text = isWire ? unescapeWireText(raw) : raw;
+  if (opts.unescape && raw === "\\N") return null;
+  const text = opts.unescape ? unescapeWireText(raw) : raw;
   let d = dtype;
   while (d.kind === "nullable" || d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") d = d.inner;
 
@@ -1260,7 +1298,7 @@ function coerceStringScalar(raw: string | null, dtype: ChDtype, typeStr: string,
     case "datetime":
     case "datetime64":
       // ClickHouse wire timestamps (`instantWire`) omit trailing Z (always UTC); restore Z for wire-encoded params.
-      if (isWire && WIRE_UTC_INSTANT_RE.test(text)) return `${text.replace(" ", "T")}Z`;
+      if (opts.wireUtc && WIRE_UTC_INSTANT_RE.test(text)) return `${text.replace(" ", "T")}Z`;
       return text;
     default:
       return text;
@@ -1376,16 +1414,73 @@ const FORWARD_CH_HEADERS = [
   "x-clickhouse-progress",
 ] as const;
 
+const DEFAULT_MAX_BODY_BYTES = 1_048_576;
+
+async function readCappedBody(request: Request, maxBytes: number): Promise<Uint8Array<ArrayBuffer>> {
+  const clHdr = request.headers.get("content-length");
+  if (clHdr !== null) {
+    const cl = Number(clHdr.trim());
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      throw new ChdfError("E-BUDGET", `Request body exceeds maximum size of ${maxBytes} bytes.`, { httpStatus: 413 });
+    }
+  }
+  if (!request.body) {
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new ChdfError("E-BUDGET", `Request body exceeds maximum size of ${maxBytes} bytes.`, { httpStatus: 413 });
+    }
+    return bytes;
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let doneRead = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        doneRead = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        throw new ChdfError("E-BUDGET", `Request body exceeds maximum size of ${maxBytes} bytes.`, { httpStatus: 413 });
+      }
+      chunks.push(value);
+    }
+    return concatBytes(chunks) as Uint8Array<ArrayBuffer>;
+  } finally {
+    if (!doneRead) {
+      try { await reader.cancel(); } catch { /* ignore */ }
+    }
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+}
+
+function validateServerParamValue(spec: SealedEntry["parameters"][number], rawVal: BindValue): void {
+  const dtype = parseDtype(spec.type);
+  const what = `Parameter ${JSON.stringify(spec.name)}`;
+  if (spec.many || dtype.kind === "array") {
+    if (!Array.isArray(rawVal)) fail("E-TYPE", `${what} (${spec.type}) expects an array.`);
+    const itemDtype = dtype.kind === "array" ? dtype.item : dtype;
+    const itemText = /^Array\((.*)\)$/.exec(spec.type)?.[1] ?? spec.type;
+    for (const el of rawVal) canonicalScalar(el, itemDtype, itemText, what);
+  } else {
+    canonicalScalar(rawVal, dtype, spec.type, what);
+  }
+}
+
 /**
  * Create a zero-dependency Web-Fetch server gateway serving `endpoints.json` over ClickHouse HTTP
- * (Next.js App Router, Hono, Cloudflare Workers, Deno, Bun, Fastify, Node; §12.2, L8, L11, decision 0135).
+ * (Next.js App Router, Hono, Cloudflare Workers, Deno, Bun, Fastify, Node; §12.2, L8, L11, decisions 0135 & 0141).
  */
 export const createSealedHandler: (
   endpoints: readonly EndpointSpec[] | string,
   options: SealedHandlerOptions,
 ) => (request: Request) => Promise<Response> = /* @__PURE__ */ takes(
   "createSealedHandler",
-  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize",
+  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize maxBodyBytes exposeUpstreamErrors",
   (endpoints: readonly EndpointSpec[] | string, options: SealedHandlerOptions): ((request: Request) => Promise<Response>) => {
     const specs = verifyEndpointSpecs(endpoints);
     const baseUrl = validateBaseUrl(options.url);
@@ -1398,12 +1493,20 @@ export const createSealedHandler: (
     if (authorize !== undefined && typeof authorize !== "function") {
       fail("E-TYPE", "createSealedHandler({ authorize }) must be a function.");
     }
+    const maxBodyBytes = options.maxBodyBytes === undefined ? DEFAULT_MAX_BODY_BYTES : options.maxBodyBytes;
+    if (typeof maxBodyBytes !== "number" || !Number.isSafeInteger(maxBodyBytes) || maxBodyBytes <= 0) {
+      fail("E-TYPE", `createSealedHandler({ maxBodyBytes }) must be a positive integer, got ${String(maxBodyBytes)}.`);
+    }
+    if (options.exposeUpstreamErrors !== undefined && typeof options.exposeUpstreamErrors !== "boolean") {
+      fail("E-TYPE", "createSealedHandler({ exposeUpstreamErrors }) must be a boolean.");
+    }
+    const exposeUpstreamErrors = options.exposeUpstreamErrors === true;
 
     let basePath: string | undefined;
     if (options.basePath !== undefined) {
       const bp = nonEmptyStr(options.basePath, "basePath");
-      if (!bp.startsWith("/") || /[?#]|\.\./.test(bp)) {
-        fail("E-TYPE", `Invalid basePath ${JSON.stringify(bp)}; expected a leading "/" path prefix.`);
+      if (!bp.startsWith("/") || /[?#%]|\.\.|\/\//.test(bp)) {
+        fail("E-TYPE", `Invalid basePath ${JSON.stringify(bp)}; expected a clean leading "/" path prefix.`);
       }
       basePath = bp === "/" ? undefined : bp.replace(/\/+$/, "");
     }
@@ -1436,8 +1539,12 @@ export const createSealedHandler: (
         return jsonResponse(404, { code: "E-NAME", message: `Unknown sealed endpoint ${JSON.stringify(pathname)}.` });
       }
 
+      const paramByName = new Map(endpoint.parameters.map((p) => [p.name as string, p]));
+
       // 1. Authorization & server-injected tenant/auth params before touching ClickHouse.
+      //    Validate serverParams separately so server defects return HTTP 500 without leaking secret values.
       let serverParams: Readonly<Record<string, BindValue>> | undefined;
+      const serverOwned = new Set<string>();
       if (authorize) {
         const authOut = await authorize(request, endpoint);
         if (authOut instanceof Response) return authOut;
@@ -1445,13 +1552,29 @@ export const createSealedHandler: (
           if (!isPlain(authOut)) {
             return jsonResponse(500, { code: "E-INTERNAL", message: "authorize() must return a plain object, Response, or void." });
           }
-          serverParams = authOut as Readonly<Record<string, BindValue>>;
+          const validatedServer: Record<string, BindValue> = Object.create(null) as Record<string, BindValue>;
+          for (const [k, v] of Object.entries(authOut)) {
+            if (v === undefined) continue;
+            if (FORBIDDEN_KEYS.has(k)) {
+              return jsonResponse(500, { code: "E-INTERNAL", message: "Server authorization returned an invalid parameter." });
+            }
+            const spec = paramByName.get(k);
+            if (!spec) {
+              return jsonResponse(500, { code: "E-INTERNAL", message: "Server authorization returned an undeclared parameter." });
+            }
+            try {
+              validateServerParamValue(spec, v as BindValue);
+            } catch {
+              return jsonResponse(500, { code: "E-INTERNAL", message: "Server authorization returned an invalid parameter value." });
+            }
+            validatedServer[k] = v as BindValue;
+            serverOwned.add(k);
+          }
+          serverParams = validatedServer;
         }
       }
 
       // 2. Parse client parameters from GET query string, POST query string, POST JSON, POST multipart, or form-urlencoded.
-      const paramByName = new Map(endpoint.parameters.map((p) => [p.name as string, p]));
-      const serverOwned = new Set(serverParams ? Object.keys(serverParams) : []);
       const wireEntries = new Map<string, { values: string[]; isWire: boolean }>();
       const omittedOptional = new Set<string>();
       const jsonValues: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
@@ -1486,8 +1609,14 @@ export const createSealedHandler: (
           return;
         }
         const existing = wireEntries.get(key);
-        if (existing) existing.values.push(val);
-        else wireEntries.set(key, { values: [val], isWire });
+        if (existing) {
+          if (existing.isWire !== isWire) {
+            fail("E-PARAM", `Cannot mix wire parameter "param_${key}" with "${key}".`);
+          }
+          existing.values.push(val);
+        } else {
+          wireEntries.set(key, { values: [val], isWire });
+        }
       };
 
       let sealedCall: SealedCall;
@@ -1495,11 +1624,13 @@ export const createSealedHandler: (
         for (const [k, v] of reqUrl.searchParams.entries()) addPair(k, v);
 
         if (method === "POST") {
-          const ct = (request.headers.get("content-type") ?? "").toLowerCase();
-          if (ct.includes("application/json")) {
+          const rawCt = request.headers.get("content-type") ?? "";
+          const mediaType = rawCt.split(";", 1)[0]!.trim().toLowerCase();
+          if (mediaType === "application/json") {
+            const bodyBytes = await readCappedBody(request, maxBodyBytes);
             let parsedBody: unknown;
             try {
-              parsedBody = await request.json();
+              parsedBody = JSON.parse(decodeUtf8(bodyBytes));
             } catch {
               fail("E-TYPE", "Malformed JSON request body.");
             }
@@ -1540,10 +1671,11 @@ export const createSealedHandler: (
                 hasJsonValues = true;
               }
             }
-          } else if (ct.includes("multipart/form-data")) {
+          } else if (mediaType === "multipart/form-data") {
+            const bodyBytes = await readCappedBody(request, maxBodyBytes);
             let form: FormData;
             try {
-              form = await request.formData();
+              form = await new Response(bodyBytes, { headers: { "content-type": rawCt } }).formData();
             } catch {
               fail("E-TYPE", "Malformed multipart/form-data request body.");
             }
@@ -1551,9 +1683,20 @@ export const createSealedHandler: (
               if (typeof v !== "string") fail("E-TYPE", `Multipart field ${JSON.stringify(k)} must be a text field.`);
               addPair(k, v);
             }
-          } else if (ct.includes("application/x-www-form-urlencoded")) {
-            const formParams = new URLSearchParams(await request.text());
+          } else if (mediaType === "application/x-www-form-urlencoded") {
+            const bodyBytes = await readCappedBody(request, maxBodyBytes);
+            const formParams = new URLSearchParams(decodeUtf8(bodyBytes));
             for (const [k, v] of formParams.entries()) addPair(k, v);
+          } else if (mediaType !== "") {
+            return jsonResponse(415, { code: "E-TYPE", message: `Unsupported Content-Type ${JSON.stringify(mediaType)}.` });
+          } else {
+            const clHdr = request.headers.get("content-length");
+            if (clHdr !== null) {
+              const cl = Number(clHdr.trim());
+              if (Number.isFinite(cl) && cl > maxBodyBytes) {
+                return jsonResponse(413, { code: "E-BUDGET", message: `Request body exceeds maximum size of ${maxBodyBytes} bytes.` });
+              }
+            }
           }
         }
 
@@ -1570,7 +1713,7 @@ export const createSealedHandler: (
             if (entry.isWire) {
               const rawSingle = entry.values[entry.values.length - 1]!;
               const elems = parseWireArray(rawSingle, what);
-              merged[k] = elems.map((el) => coerceStringScalar(el, itemDtype, itemText, what, false)) as BindValue;
+              merged[k] = elems.map((el) => coerceStringScalar(el, itemDtype, itemText, what, { unescape: false, wireUtc: true })) as BindValue;
             } else if (entry.values.length === 1 && entry.values[0]!.trim().startsWith("[")) {
               let arr: unknown;
               try {
@@ -1580,10 +1723,13 @@ export const createSealedHandler: (
               }
               merged[k] = coerceJsonValue(arr, dtype, spec.type, what, spec.many);
             } else {
-              merged[k] = entry.values.map((v) => coerceStringScalar(v, itemDtype, itemText, what, false)) as BindValue;
+              merged[k] = entry.values.map((v) => coerceStringScalar(v, itemDtype, itemText, what, { unescape: false, wireUtc: false })) as BindValue;
             }
           } else {
-            merged[k] = coerceStringScalar(entry.values[entry.values.length - 1]!, dtype, spec.type, what, entry.isWire);
+            merged[k] = coerceStringScalar(entry.values[entry.values.length - 1]!, dtype, spec.type, what, {
+              unescape: entry.isWire,
+              wireUtc: entry.isWire,
+            });
           }
         }
 
@@ -1600,19 +1746,20 @@ export const createSealedHandler: (
         // Server-bound params from authorize() always override client input.
         if (serverParams) {
           for (const [k, v] of Object.entries(serverParams)) {
-            if (v !== undefined) merged[k] = v;
+            merged[k] = v;
           }
         }
 
         sealedCall = bindParamsForTarget(endpoint, merged);
       } catch (err) {
         if (err instanceof ChdfError) {
-          return jsonResponse(400, { code: err.code, message: err.message });
+          const status = err.httpStatus === 413 ? 413 : 400;
+          return jsonResponse(status, { code: err.code, message: err.message });
         }
         return jsonResponse(400, { code: "E-TYPE", message: err instanceof Error ? err.message : String(err) });
       }
 
-      // 3. Negotiate format (ArrowStream if requested and allowed, otherwise endpoint default / RowBinary).
+      // 3. Negotiate format (ArrowStream or RowBinaryWithNamesAndTypes via format/Accept, otherwise endpoint default).
       let chosenFormat: "RowBinaryWithNamesAndTypes" | "ArrowStream" = endpoint.format;
       if (allowArrow) {
         if (explicitFormat) {
@@ -1620,13 +1767,14 @@ export const createSealedHandler: (
         } else {
           const accept = (request.headers.get("accept") ?? "").toLowerCase();
           if (accept.includes(ARROW_MIME)) chosenFormat = "ArrowStream";
+          else if (accept.includes("application/octet-stream")) chosenFormat = "RowBinaryWithNamesAndTypes";
         }
       } else {
         chosenFormat = "RowBinaryWithNamesAndTypes";
       }
 
-      const baseSql = endpoint.sql.replace(/\s+FORMAT\s+[A-Za-z0-9_]+\s*;?\s*$/i, "");
-      const execSql = `${baseSql} FORMAT ${chosenFormat}`;
+      const baseSql = endpoint.sql.replace(/\s+FORMAT\s+[A-Za-z0-9_]+\s*;?\s*$/i, "").replace(/;\s*$/, "");
+      const execSql = `${baseSql}\nFORMAT ${chosenFormat}`;
       const chParams = buildWireParamsForTarget(endpoint, sealedCall);
       const settings: Record<string, string> = {};
       if (waitEndOfQuery) settings["wait_end_of_query"] = "1";
@@ -1651,26 +1799,57 @@ export const createSealedHandler: (
           ...(request.signal ? { signal: request.signal } : {}),
         });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        return jsonResponse(502, { code: "E-NETWORK", message: `Upstream ClickHouse request failed: ${msg}` });
+        const msg = exposeUpstreamErrors
+          ? `Upstream ClickHouse request failed: ${err instanceof Error ? err.message : String(err)}`
+          : "Upstream query service unavailable.";
+        return jsonResponse(502, { code: "E-NETWORK", message: msg });
       }
 
-      // 4. Stream upstream ClickHouse response back cleanly with Cache-Control and ClickHouse headers.
+      // 4. Stream upstream ClickHouse response back cleanly with safe Cache-Control/Vary and sanitized errors.
+      const isOk = chRes.status < 400 && chRes.headers.get("x-clickhouse-exception-code") === null;
+      if (!isOk && !exposeUpstreamErrors) {
+        try { await chRes.body?.cancel(); } catch { /* ignore */ }
+        const outStatus = chRes.status === 401 || chRes.status === 403 || chRes.status < 400 ? 502 : chRes.status;
+        const safeHeaders: Record<string, string> = {};
+        const rawExcCode = chRes.headers.get("x-clickhouse-exception-code")?.trim();
+        if (rawExcCode && /^\d+$/.test(rawExcCode)) safeHeaders["x-clickhouse-exception-code"] = rawExcCode;
+        const rawQid = chRes.headers.get("x-clickhouse-query-id");
+        if (rawQid) safeHeaders["x-clickhouse-query-id"] = rawQid;
+        const retryAfter = chRes.headers.get("retry-after");
+        if (retryAfter && (outStatus === 429 || outStatus === 503)) safeHeaders["retry-after"] = retryAfter;
+        return jsonResponse(
+          outStatus,
+          {
+            code: "E-SERVER",
+            message: "Upstream query execution failed.",
+            ...(safeHeaders["x-clickhouse-exception-code"] ? { serverCode: Number(safeHeaders["x-clickhouse-exception-code"]) } : {}),
+            ...(rawQid ? { queryId: rawQid } : {}),
+          },
+          safeHeaders,
+        );
+      }
+
       const resHeaders = new Headers();
       for (const h of FORWARD_CH_HEADERS) {
         const v = chRes.headers.get(h);
         if (v !== null) resHeaders.set(h, v);
       }
-      const isOk = chRes.status < 400 && chRes.headers.get("x-clickhouse-exception-code") === null;
       if (isOk) {
         resHeaders.set("content-type", chosenFormat === "ArrowStream" ? ARROW_MIME : "application/octet-stream");
         resHeaders.set("x-clickhouse-format", chosenFormat);
-        if (endpoint.cacheTtlSeconds && endpoint.cacheTtlSeconds > 0) {
-          resHeaders.set("cache-control", `${authorize ? "private" : "public"}, max-age=${endpoint.cacheTtlSeconds}`);
+        const isCredentialed =
+          authorize !== undefined || request.headers.has("authorization") || request.headers.has("cookie");
+        const isBuffered = settings["wait_end_of_query"] === "1" || settings["http_wait_end_of_query"] === "1";
+        const canCache = method === "GET" && isBuffered && endpoint.cacheTtlSeconds !== undefined && endpoint.cacheTtlSeconds > 0;
+        if (canCache) {
+          resHeaders.set("cache-control", `${isCredentialed ? "private" : "public"}, max-age=${endpoint.cacheTtlSeconds}`);
         } else {
           resHeaders.set("cache-control", "no-store");
         }
-        if (allowArrow) resHeaders.set("vary", "Accept");
+        const varyParts: string[] = [];
+        if (allowArrow) varyParts.push("Accept");
+        if (isCredentialed || canCache) varyParts.push("Authorization", "Cookie");
+        if (varyParts.length) resHeaders.set("vary", varyParts.join(", "));
       } else {
         resHeaders.set("content-type", chRes.headers.get("content-type") ?? "text/plain; charset=utf-8");
         resHeaders.set("cache-control", "no-store");

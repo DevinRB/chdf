@@ -25,12 +25,14 @@ import {
 } from "../src/transport.ts";
 import {
   MULTIPART_THRESHOLD,
+  authHeaders,
   civilDate,
   daysFromCivil,
   encodeHttpRequest,
   instantISO,
   paramText,
   validateBaseUrl,
+  validateHeaders,
   validateParamType,
 } from "../src/wire.ts";
 import { snapshot } from "../dogfood/uses.ts";
@@ -622,3 +624,45 @@ test("W1/W2 live HTTP: probe, attach, inline, view, query, dynamic tableRef, and
 
   await conn.disconnect();
 });
+
+test("L8/wire [fixture]: H1 wireParams unwraps Nullable/LowCardinality/SimpleAggregateFunction for Date/DateTime, authHeaders rejects CR/LF/NUL, and validateHeaders uses null-proto + FORBIDDEN_KEYS (decision 0141)", async () => {
+  // 1. P1: Nullable / LowCardinality / SimpleAggregateFunction wrapping Date / Date32 / DateTime / DateTime64
+  const wp = wireParams({
+    params: [
+      { name: "d_null", type: "Nullable(Date)", value: "19723" }, // 2024-01-01
+      { name: "d32_lc", type: "LowCardinality(Nullable(Date32))", value: "19723" },
+      { name: "d_saf", type: "SimpleAggregateFunction(max, Date)", value: "19723" },
+      { name: "dt_null", type: "Nullable(DateTime('UTC'))", value: "1704067200" }, // 2024-01-01 00:00:00
+      { name: "dt64_null", type: "Nullable(DateTime64(3, 'UTC'))", value: "1704067200500" },
+      { name: "arr_d", type: "Array(Nullable(Date))", value: ["19723", null] },
+      { name: "d_is_null", type: "Nullable(Date)", value: null },
+    ] as never,
+  });
+  assert.equal(wp["d_null"], "2024-01-01");
+  assert.equal(wp["d32_lc"], "2024-01-01");
+  assert.equal(wp["d_saf"], "2024-01-01");
+  assert.equal(wp["dt_null"], "2024-01-01 00:00:00");
+  assert.equal(wp["dt64_null"], "2024-01-01 00:00:00.500");
+  assert.deepEqual(wp["arr_d"], ["2024-01-01", null]);
+  assert.equal(wp["d_is_null"], null);
+
+  // 2. P2: authHeaders() rejects CR/LF/NUL across basic, headers, and token auth!
+  await assert.rejects(() => authHeaders({ basic: { user: "u\r\n", password: "p" } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  await assert.rejects(() => authHeaders({ basic: { user: "u", password: "p\0" } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  await assert.rejects(() => authHeaders({ headers: { user: "u\n", key: "k" } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  await assert.rejects(() => authHeaders({ headers: { user: "u", key: "k\r" } }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  await assert.rejects(() => authHeaders({ token: () => "tok\r\nX-Evil: 1" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  await assert.rejects(() => authHeaders({ token: () => "" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  const okAuth = await authHeaders({ token: () => "valid-tok" });
+  assert.equal(Object.getPrototypeOf(okAuth), null);
+  assert.equal(okAuth["authorization"], "Bearer valid-tok");
+
+  // 3. P2: validateHeaders() returns null-prototype object and rejects __proto__, constructor, prototype!
+  const vh = validateHeaders({ "X-Custom": "ok" });
+  assert.equal(Object.getPrototypeOf(vh), null);
+  assert.equal(vh["x-custom"], "ok");
+  assert.throws(() => validateHeaders(JSON.parse('{"__proto__":"bad"}')), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => validateHeaders({ constructor: "bad" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => validateHeaders({ prototype: "bad" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+});
+

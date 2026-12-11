@@ -53,6 +53,7 @@ const FEATURE_SETTINGS: readonly string[] = [
   "max_memory_usage",
   "max_block_size",
   "priority",
+  "readonly",
 ];
 
 export const PROBED_SETTINGS: readonly string[] = [
