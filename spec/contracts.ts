@@ -3722,7 +3722,7 @@ export declare function tableRef(database: string, table: string): Frame<Dynamic
 // 11. Sealing
 // ============================================================================
 
-export type SealTarget = "endpoints" | "handlers" | "views" | "direct";
+export type SealTarget = "endpoints" | "handlers" | "views" | "direct" | "mv";
 
 interface SealedEntryBase {
   /**
@@ -3909,6 +3909,8 @@ export interface SealOutput {
   readonly serverArtifact: string;
   /** For example: `direct` on a public origin, or a missing server prerequisite. */
   readonly warnings: readonly string[];
+  /** Additional build-time artifact files emitted by multi-file targets such as `target: "mv"` (`mv.sql`, `mv-reads.sql`, `mv-catalog.json`, decision 0143). */
+  readonly artifacts?: Readonly<Record<string, string>>;
   /** Per-alias governance audit map emitted when `stripGovernance: true` (sibling `governance.json`, decision 0135). */
   readonly governance?: Readonly<Record<string, SealedGovernance>>;
   /** Detached HMAC-SHA256 signature emitted when `signKey` is provided (sibling `manifest.sig`, decision 0142). */
@@ -4035,6 +4037,51 @@ export interface SealOptions {
   readonly signKey?: string | Uint8Array;
   /** Optional key identifier embedded in `SealOutput.signature.keyId` when `signKey` is set (decision 0142). */
   readonly signKeyId?: string;
+  /** Target database for synthesized rollup tables and materialized views when `target === "mv"` (decision 0143). */
+  readonly mvDatabase?: string;
+}
+
+/** Options for offline `AggregatingMergeTree` and `MATERIALIZED VIEW` synthesis (`chdf/seal`, §12.5, decision 0143). */
+export interface MvSynthesisOptions {
+  /** Target database for the rollup table and materialized view (default: source table's database). */
+  readonly database?: string;
+  /** Target `AggregatingMergeTree` table name (default: `"<source>_mv_<shortHash>_target"`). */
+  readonly tableName?: string;
+  /** Materialized view name (default: `"<source>_mv_<shortHash>"`). */
+  readonly viewName?: string;
+  /** Optional `PARTITION BY` group key column name or time-partitioning expression over a group key. */
+  readonly partitionBy?: string;
+  /** Optional explicit `ORDER BY` subset/permutation of group keys (default: all group keys, or `tuple()` for keyless aggregation). */
+  readonly orderBy?: readonly string[];
+  /** Optional catalog for resolving source table schema when the frame carries an untyped `tableRef`. */
+  readonly catalog?: Catalog<any>;
+  /** Optional `ON CLUSTER` identifier (L8-quoted). */
+  readonly onCluster?: string;
+}
+
+/** Result of offline `AggregatingMergeTree` + `MATERIALIZED VIEW` synthesis (`chdf/seal`, §12.5, decision 0143). */
+export interface MvSynthesisResult {
+  readonly planHash: string;
+  readonly source: { readonly database: string; readonly table: string };
+  readonly target: { readonly database: string; readonly table: string; readonly view: string };
+  /** `CREATE TABLE IF NOT EXISTS ... ENGINE = AggregatingMergeTree() ...` DDL statement. */
+  readonly tableDdl: string;
+  /** `CREATE MATERIALIZED VIEW IF NOT EXISTS ... TO ... AS SELECT ...` DDL statement. */
+  readonly viewDdl: string;
+  /** `INSERT INTO ... SELECT ...` historical backfill template (emitted commented in `ddl`, never run by chdf). */
+  readonly backfillSql: string;
+  /** Combined administrator-applied offline DDL (`tableDdl` + `viewDdl` + commented `backfillSql`). */
+  readonly ddl: string;
+  /** L9-normalized `SELECT <keys>, <fn>Merge(...) ... FROM <target> [GROUP BY <keys>]` rollup read query. */
+  readonly rollupReadSql: string;
+  readonly columns: readonly {
+    readonly name: string;
+    readonly stateType: string;
+    readonly outputType: string;
+    readonly role: "key" | "state";
+  }[];
+  /** Catalog `TableInfo` descriptor for the synthesized `AggregatingMergeTree` rollup table. */
+  readonly tableSpec: TableInfo;
 }
 
 export type SealableQuery = AnyFrame | ((cat: Catalog<any>) => AnyFrame);
@@ -4094,6 +4141,9 @@ export declare function seal(queries: Readonly<Record<string, SealableQuery>>, o
 
 /** `chdf/seal` (§12.2, decision 0083): list deployed hashes not referenced by any manifest (`chdf seal --prune`). */
 export declare function pruneHashes(manifests: readonly SealManifestInput[], deployedHashes: readonly string[]): readonly string[];
+
+/** `chdf/seal` (§12.5, L8, L9, L10, decision 0143): synthesize offline `AggregatingMergeTree` + `MATERIALIZED VIEW` DDL and `...Merge()` rollup read SQL from an aggregation frame. */
+export declare function synthesizeMv(frame: AnyFrame, options?: MvSynthesisOptions): MvSynthesisResult;
 
 // ============================================================================
 // 12. Packs, local execution, fixtures

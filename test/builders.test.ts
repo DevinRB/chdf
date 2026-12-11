@@ -368,6 +368,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     createSealedHandler: [() => sealedLib, [], { url: "https://example.invalid" }],
     seal: [() => sealLib, { by_s: sealedQueryFrame }, { target: "handlers" }],
     pruneHashes: [() => sealLib, [sealedSample.manifest], []],
+    synthesizeMv: [() => sealLib, probe.groupBy("s").agg((r) => ({ total: r.n.sum() }))],
     "SealedClient.call": [() => sealedClientSample, "by_s", { s: "a" }],
     "SealedClient.run": [() => sealedClientSample, "by_s", { s: "a" }],
     "SealedClient.options": [() => sealedClientSample, "by_s", "s"],

@@ -110,3 +110,6 @@ concat
 # ClickHouse lowering functions cited in spec/spec.md (decision 0139).
 accurateCastOrNull
 quantileExactInclusiveOrNull
+# ClickHouse MergeTree setting cited in spec/spec.md §12.5 (decision 0143).
+allow_nullable_key
+

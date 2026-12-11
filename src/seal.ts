@@ -3,11 +3,12 @@
 
 import type {
   AnyFrame,
-  BoundParam,
   Catalog,
   CatalogSnapshot,
   EndpointSpec,
   ManifestSignature,
+  MvSynthesisOptions,
+  MvSynthesisResult,
   ParameterOptions,
   SealedDirectEntry,
   SealedGovernance,
@@ -16,18 +17,19 @@ import type {
   SealManifestInput,
   SealOutput,
   SealTarget,
+  TableInfo,
 } from "../spec/contracts.ts";
-import { catalog } from "./catalog.ts";
-import { typeText } from "./classify.ts";
-import { civilDate, instantWire } from "./dtype.ts";
+import { catalog, versionOf } from "./catalog.ts";
 import { fail, notYet } from "./errors.ts";
 import { isFrame } from "./frame.ts";
+import { bakedLiteralSql, synthesizeMv } from "./mv.ts";
 import { signManifest, verifyManifest } from "./sealed.ts";
 import { sha256Hex } from "./sha256.ts";
-import type { Compiled } from "./sql.ts";
+import { quote, type Compiled } from "./sql.ts";
 import { takes } from "./takes.ts";
 
-export type { EndpointSpec, ManifestSignature, SealManifestInput };
+export { synthesizeMv };
+export type { EndpointSpec, ManifestSignature, MvSynthesisOptions, MvSynthesisResult, SealManifestInput };
 
 export interface SealOptions {
   readonly target: SealTarget;
@@ -62,19 +64,18 @@ export interface SealOptions {
   readonly signKey?: string | Uint8Array;
   /** Optional key identifier embedded in `SealOutput.signature.keyId` when `signKey` is set (decision 0142). */
   readonly signKeyId?: string;
+  /** Target database for synthesized rollup tables and materialized views when `target === "mv"` (decision 0143). */
+  readonly mvDatabase?: string;
 }
 
 export type SealableQuery = AnyFrame | ((cat: Catalog) => AnyFrame);
 
-const TARGETS: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct"];
+const TARGETS: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct", "mv"];
 const FORMATS = new Set(["row_binary", "arrow", "negotiated"]);
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const GUARDED_OPTIONAL_RE = /\{_chdf_set_[A-Za-z0-9_]+:UInt8\}\s*=\s*1|\(\(\{_chdf_set_[A-Za-z0-9_]+:UInt8\}\s*=\s*0\s+AND\s+\{_chdf_set_/;
 
-const escapeSqlString = (s: string): string =>
-  s.replace(/[\\\t\n\r\0\b\f']/g, (c) => ({ "\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r", "\0": "\\0", "\b": "\\b", "\f": "\\f", "'": "\\'" })[c]!);
-
-const quoteIdent = (name: string): string => `\`${name.replace(/`/g, "``")}\``;
+const quoteIdent = (name: string): string => quote(name);
 const escapeRegex = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Walk a plan IR tree iteratively (L13) and return true if any `raw` or `rawQuery` node appears. */
@@ -90,39 +91,6 @@ function containsRawSql(root: unknown): boolean {
     for (const v of Array.isArray(cur) ? cur : Object.values(cur)) todo.push(v);
   }
   return false;
-}
-
-/** Convert an author-baked canonical `BoundParam` into a strict ClickHouse typed SQL literal (L5, L8). */
-function bakedLiteralSql(type: string, value: BoundParam["value"]): string {
-  const cleanType = typeText(type);
-  if (value === null) return `CAST(NULL AS ${cleanType})`;
-  if (/^Array\(Tuple\(/.test(cleanType) && typeof value === "string") {
-    return `CAST(${value} AS ${cleanType})`;
-  }
-  const arrayMatch = /^Array\((.*)\)$/.exec(cleanType);
-  if (Array.isArray(value)) {
-    const itemType = arrayMatch ? arrayMatch[1]! : cleanType;
-    const items = value.map((el) => bakedLiteralSql(itemType, el as BoundParam["value"]));
-    return `CAST([${items.join(", ")}] AS ${cleanType})`;
-  }
-  const s = String(value);
-  if (cleanType === "Bool" || cleanType === "Nullable(Bool)") {
-    return `CAST(${s === "true" ? "true" : "false"} AS ${cleanType})`;
-  }
-  const dt64 = /^(?:Nullable\()?DateTime64\((\d)/.exec(cleanType);
-  if (dt64) {
-    const formatted = instantWire(BigInt(s), Number(dt64[1]));
-    return `CAST('${escapeSqlString(formatted)}' AS ${cleanType})`;
-  }
-  if (/^(?:Nullable\()?DateTime\b/.test(cleanType)) {
-    const formatted = instantWire(BigInt(s), 0);
-    return `CAST('${escapeSqlString(formatted)}' AS ${cleanType})`;
-  }
-  if (/^(?:Nullable\()?(?:Date|Date32)\)?$/.test(cleanType)) {
-    const formatted = civilDate(BigInt(s)).text;
-    return `CAST('${escapeSqlString(formatted)}' AS ${cleanType})`;
-  }
-  return `CAST('${escapeSqlString(s)}' AS ${cleanType})`;
 }
 
 /** Inline author-baked compiler params and rewrite unresolved relative times into a single `now` param (§11.3, §12.2). */
@@ -250,6 +218,7 @@ interface CompiledSealRecord {
   readonly cacheTtlSeconds?: number;
   readonly searchParam?: string;
   readonly governance: SealedGovernance;
+  readonly mv?: MvSynthesisResult;
 }
 
 function compileOne(
@@ -317,6 +286,33 @@ function compileOne(
     }
   }
 
+  const columns = resolved.cols.map((c) => Object.freeze({
+    name: c.name,
+    type: c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text,
+  }));
+
+  if (options.target === "mv") {
+    const mv = synthesizeMv(resolved, {
+      ...(options.mvDatabase !== undefined ? { database: options.mvDatabase } : {}),
+      ...(cat ? { catalog: cat } : {}),
+    });
+    const mvSettings: readonly (readonly [string, string])[] = Object.freeze([]);
+    const mvParams: readonly { readonly name: string; readonly type: string; readonly required: boolean }[] = Object.freeze([]);
+    const hash = sealedQueryHash(mv.rollupReadSql, mvParams, mvSettings);
+    return {
+      alias,
+      hash,
+      planHash: mv.planHash,
+      compilerVersion: compiled.compilerVersion,
+      sql: mv.rollupReadSql,
+      settings: mvSettings,
+      parameters: mvParams,
+      columns: Object.freeze(columns),
+      governance,
+      mv,
+    };
+  }
+
   const { sql, parameters: baseParams } = finalizeSealedSql(compiled, options);
   const hash = sealedQueryHash(sql, baseParams, compiled.settings);
 
@@ -324,11 +320,6 @@ function compileOne(
     const optHash = paramOptionHashes?.get(p.name);
     return Object.freeze({ ...p, ...(optHash ? { options: optHash } : {}) });
   });
-
-  const columns = resolved.cols.map((c) => Object.freeze({
-    name: c.name,
-    type: c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text,
-  }));
 
   const cacheTtlSeconds = plan.quantize?.ns
     ? Math.max(1, Number(BigInt(plan.quantize.ns) / 1_000_000_000n))
@@ -351,6 +342,51 @@ function compileOne(
     ...(searchParam !== undefined ? { searchParam } : {}),
     governance,
   };
+}
+
+function renderMvArtifacts(
+  records: readonly CompiledSealRecord[],
+  options: SealOptions,
+): Readonly<Record<string, string>> {
+  const mvs = records.map((r) => ({ alias: r.alias, mv: r.mv! }));
+  const uniqueDbs = [...new Set(mvs.map((x) => x.mv.target.database))];
+  const dbStatements = uniqueDbs.map((db) => `CREATE DATABASE IF NOT EXISTS ${quoteIdent(db)};`).join("\n");
+
+  const mvSql = [
+    "-- Generated by chdf seal --target mv (spec §12.5, ADR 0143).",
+    "-- Administrator-applied offline DDL; chdf never executes DDL at runtime (SECURITY.md).",
+    dbStatements,
+    "",
+    ...mvs.map(({ alias, mv }) => `-- alias: ${alias}\n${mv.ddl}`),
+  ].join("\n");
+
+  const mvReadsSql = [
+    "-- Generated by chdf seal --target mv (spec §12.5, ADR 0143).",
+    "-- L9-normalized rollup read queries targeting the synthesized AggregatingMergeTree tables.",
+    "",
+    ...mvs.map(({ alias, mv }) => [
+      `-- alias: ${alias} | planHash: ${mv.planHash} | target: ${mv.target.database}.${mv.target.table}`,
+      `${mv.rollupReadSql};`,
+    ].join("\n")),
+    "",
+  ].join("\n\n");
+
+  const tables: readonly TableInfo[] = Object.freeze(mvs.map((x) => x.mv.tableSpec));
+  const snapshot: CatalogSnapshot = {
+    snapshotVersion: "0.5",
+    serverVersion: "chdf-mv-synthesis",
+    pulledAt: options.now ?? "1970-01-01T00:00:00Z",
+    catalogVersion: versionOf(tables),
+    tables,
+    dictionaries: [],
+  };
+  const mvCatalogJson = `${JSON.stringify(snapshot, null, 2)}\n`;
+
+  return Object.freeze({
+    "mv.sql": mvSql,
+    "mv-reads.sql": mvReadsSql,
+    "mv-catalog.json": mvCatalogJson,
+  });
 }
 
 function renderServerArtifact(records: readonly CompiledSealRecord[], options: SealOptions): string {
@@ -442,7 +478,7 @@ function renderServerArtifact(records: readonly CompiledSealRecord[], options: S
 /** Seal exported frames into a verified `SealManifest`, target server artifact, and security warnings (§12.2). */
 export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions) => SealOutput = /* @__PURE__ */ takes(
   "seal",
-  "2 target snapshot catalog parameterOptions viewDatabase viewDefiner readerRole allowRaw now publicOrigin acknowledgeCountDisclosure requireCausal noAssumptions failOnAdvisory format stripGovernance signKey signKeyId",
+  "2 target snapshot catalog parameterOptions viewDatabase viewDefiner readerRole allowRaw now publicOrigin acknowledgeCountDisclosure requireCausal noAssumptions failOnAdvisory format stripGovernance signKey signKeyId mvDatabase",
   (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions): SealOutput => {
     if (!options || !TARGETS.includes(options.target)) {
       fail("E-TYPE", `seal() requires target: ${TARGETS.join(" | ")}.`);
@@ -494,6 +530,9 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
     // Seal parameter options queries first so parent queries can reference their hashes (§12.2).
     const optionHashesByQuery = new Map<string, Map<string, string>>();
     if (options.parameterOptions) {
+      if (options.target === "mv") {
+        fail("E-CAPABILITY", 'seal({ target: "mv" }) does not support parameterOptions (ClickHouse materialized views cannot contain query parameters).');
+      }
       for (const [qAlias, paramMap] of Object.entries(options.parameterOptions)) {
         if (FORBIDDEN_KEYS.has(qAlias)) fail("E-IR", `Forbidden key ${JSON.stringify(qAlias)} in parameterOptions.`);
         if (!(qAlias in queries)) fail("E-NAME", `parameterOptions names unknown query ${JSON.stringify(qAlias)}.`);
@@ -549,7 +588,7 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
 
     const manifest = verifyManifest({
       sealVersion: "1.0",
-      target: options.target,
+      target: options.target === "mv" ? "direct" : options.target,
       queries: manifestEntries,
     });
 
@@ -561,7 +600,8 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
           })
         : undefined;
 
-    const serverArtifact = renderServerArtifact(orderedRecords, options);
+    const artifacts = options.target === "mv" ? renderMvArtifacts(orderedRecords, options) : undefined;
+    const serverArtifact = artifacts ? artifacts["mv.sql"]! : renderServerArtifact(orderedRecords, options);
     let governance: Readonly<Record<string, SealedGovernance>> | undefined;
     if (stripGov) {
       const map: Record<string, SealedGovernance> = Object.create(null) as Record<string, SealedGovernance>;
@@ -572,6 +612,7 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
       manifest,
       serverArtifact,
       warnings: Object.freeze(warnings),
+      ...(artifacts !== undefined ? { artifacts } : {}),
       ...(governance !== undefined ? { governance } : {}),
       ...(signature !== undefined ? { signature } : {}),
     });

@@ -229,6 +229,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "createSealedHandler (chdf/sealed)": "zero-dependency Web-Fetch server gateway for endpoints.json (§12.2; decision 0135): test/sealed.test.ts holds it",
   "seal (chdf/seal)": "build-time query sealer emitting manifests and server artifacts (§12.2; decision 0083): test/sealed.test.ts holds it",
   "pruneHashes (chdf/seal)": "build-time deployed hash pruner (§12.2; decision 0083): test/sealed.test.ts holds it",
+  "synthesizeMv (chdf/seal)": "offline AggregatingMergeTree and MATERIALIZED VIEW DDL synthesizer (§12.5, L8, L9, L10; decision 0143): test/mv.test.ts holds it",
   "SealedClient.manifest": "verified sealed manifest property (decision 0083): test/sealed.test.ts holds it",
   "SealedClient.queries": "indexed sealed query map property (decision 0083): test/sealed.test.ts holds it",
   "SealedClient.call": "pure sealed parameter binder returning SealedCall (L10; decision 0083): test/sealed.test.ts holds it",

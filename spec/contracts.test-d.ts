@@ -43,6 +43,7 @@ import {
   signManifestAsync,
   sql,
   summarize,
+  synthesizeMv,
   t,
   tableRef,
   toLocal,
@@ -55,6 +56,8 @@ import {
   where,
   type Agg,
   type AnalyticalRequest,
+  type MvSynthesisOptions,
+  type MvSynthesisResult,
   type Roles,
   type AnyConnection,
   type AnyFrame,
@@ -639,7 +642,11 @@ const asyncOk: Promise<boolean> = verifyManifestSignatureAsync(migratedManifest,
 const signedSeal = seal({ bars }, { target: "endpoints", signKey: "secret", signKeyId: "k1" });
 assert<Equal<typeof signedSeal.signature, ManifestSignature | undefined>>();
 assert<Equal<"E-MANIFEST" extends ErrorCode ? true : false, true>>();
-void [payloadStr, syncVerified, verifiedWithSig, sealedClientFromLegacy, asyncSig, asyncOk];
+const mvOpts: MvSynthesisOptions = { database: "rollups", partitionBy: "toYYYYMM(ts)", orderBy: ["symbol", "ts"], onCluster: "prod" };
+const mvOut: MvSynthesisResult = synthesizeMv(bars, mvOpts);
+const mvSeal = seal({ bars }, { target: "mv", mvDatabase: "rollups", signKey: "secret" });
+assert<Equal<typeof mvSeal.artifacts, Readonly<Record<string, string>> | undefined>>();
+void [payloadStr, syncVerified, verifiedWithSig, sealedClientFromLegacy, asyncSig, asyncOk, mvOut, mvSeal];
 
 // @ts-expect-error a v0.4 manifest is rejected by the v1.0 contracts
 const staleManifest: SealManifest = { sealVersion: "0.4", target: "endpoints", queries: [] };
