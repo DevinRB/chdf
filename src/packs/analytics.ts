@@ -183,6 +183,8 @@ export interface SessionizeOptions<
   readonly summarize?: Summarize;
   /** Optional additional partition key(s) alongside `entity` (e.g. `"tenant_id"`). */
   readonly by?: string | readonly string[];
+  /** Optional tie-break column(s) ordering same-timestamp events within each partition. */
+  readonly tieBreak?: string | readonly string[];
 }
 
 export interface DauMauOptions {
@@ -599,15 +601,14 @@ export const funnel: {
     return (<S extends Schema = DynamicSchema>(frame: Frame<S>) => {
       requireFrame(frame, "analytics.funnel", undefined, { serverOnly: true });
       requireCol(frame, entityCol, { caller: "analytics.funnel", label: "entity" });
-      const timeColInfo = requireCol(frame, timeCol, { caller: "analytics.funnel", label: "time" });
+      const rt = requireTemporalCol(frame, timeCol, "analytics.funnel", "time");
       if (needsEventCol) requireCol(frame, eventCol, { caller: "analytics.funnel", label: "event" });
       for (const c of byCols) requireCol(frame, c, { caller: "analytics.funnel", label: "by" });
 
-      const rt = timeColInfo?.rt;
       const isDateTime64 = rt?.kind === "time" && rt.text.startsWith("DateTime64");
       const isDate = rt?.kind === "date";
-      const isSignedInt = rt?.kind === "int" && rt.signed === true;
-      const isUnsignedInt = rt?.kind === "int" && rt.signed === false;
+      const isSignedInt = false;
+      const isUnsignedInt = false;
       const subSecondWindow = windowNs % 1_000_000_000n !== 0n;
       const useMs = isDateTime64 || (rt?.kind === "time" && subSecondWindow);
       const windowParamVal = useMs
@@ -787,7 +788,10 @@ export const retention: (opts: RetentionOptions) => <S extends Schema = DynamicS
         fail("E-TYPE", `analytics.retention({ every: ${JSON.stringify(every)} }) requires a DateTime/DateTime64 column for sub-day buckets.`);
       }
 
-      const base = (frame as Frame<S>).untyped();
+      const base = (frame as Frame<S>)
+        .untyped()
+        .filter((r) => r[timeCol]!.notNull())
+        .untyped();
       const bucketCol = "__ana_bucket";
       const entityKeys = dedupe([...byCols, entityCol]);
 
@@ -824,7 +828,7 @@ export const retention: (opts: RetentionOptions) => <S extends Schema = DynamicS
         .untyped();
 
       const joined = cohorts
-        .leftJoin(activity, { on: entityKeys as never })
+        .leftJoin(activity, { on: entityKeys as never, nullsEqual: true })
         .untyped()
         .assign((r) => {
           const diffS = elapsedSecondsExpr(r[bucketCol]!, r["cohort"]!, timeRt);
@@ -900,7 +904,7 @@ export const sessionize: <
   opts?: SessionizeOptions<SessionNumCol, SessionIdCol, Summarize>,
 ) => FrameFn<S, SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize>> = takes(
   "analytics.sessionize",
-  "1 gap entity time sessionIdCol sessionNumCol summarize by",
+  "1 gap entity time sessionIdCol sessionNumCol summarize by tieBreak",
   <
     S extends Schema = DynamicSchema,
     const SessionNumCol extends string = "session_num",
@@ -924,77 +928,115 @@ export const sessionize: <
     }
     const summarize = requireBool(opts.summarize, false, "analytics.sessionize", "summarize");
     const byCols = dedupe(strListOf(opts.by, "analytics.sessionize", "by"));
+    const tieBreakCols = dedupe(strListOf(opts.tieBreak, "analytics.sessionize", "tieBreak"));
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "analytics.sessionize", undefined, { serverOnly: true });
       requireCol(frame, entityCol, { caller: "analytics.sessionize", label: "entity" });
       const timeRt = requireTemporalCol(frame, timeCol, "analytics.sessionize", "time");
       for (const c of byCols) requireCol(frame, c, { caller: "analytics.sessionize", label: "by" });
+      for (const c of tieBreakCols) requireCol(frame, c, { caller: "analytics.sessionize", label: "tieBreak" });
 
-      let cur = (frame as Frame<S>).untyped();
-      const curRoles = cur.roles();
+      const raw = (frame as Frame<S>).untyped();
+      const curRoles = raw.roles();
       const partKeys = dedupe([...byCols, entityCol]);
       const hasAnnotatedTime =
         curRoles.roles.eventTime !== undefined && !curRoles.inferred.includes("eventTime");
-      const hasOrderUnique =
-        curRoles.roles.uniqueOrder === true ||
-        curRoles.roles.uniqueKeys === true ||
-        curRoles.roles.tieBreakSeq !== undefined;
-      if (!hasAnnotatedTime || !hasOrderUnique) {
-        cur = cur
-          .withRoles({
-            ...(!hasAnnotatedTime ? { eventTime: timeCol } : {}),
-            ...(!hasOrderUnique
-              ? {
-                  entityKeys: Object.freeze([...partKeys]),
-                  uniqueOrder: true as const,
-                }
-              : {}),
-          })
-          .untyped();
+
+      let cur = raw.filter((r) => r[timeCol]!.notNull()).untyped();
+      if (!hasAnnotatedTime) {
+        cur = cur.withRoles({ eventTime: timeCol }).untyped();
       }
 
-      const tieBreak = curRoles.roles.tieBreakSeq;
-      const orderSpec =
-        tieBreak !== undefined && tieBreak !== timeCol ? [asc(timeCol), asc(tieBreak)] : [asc(timeCol)];
-      const scope = { by: partKeys, orderBy: orderSpec };
+      const partSet = new Set(partKeys);
+      const declaredOrderCols =
+        tieBreakCols.length > 0
+          ? tieBreakCols
+          : curRoles.roles.tieBreakSeq !== undefined
+            ? [curRoles.roles.tieBreakSeq]
+            : [];
+      const orderCols = dedupe([timeCol, ...declaredOrderCols]);
+      const orderSet = new Set([...partKeys, ...orderCols]);
+      const declaredEntities = curRoles.roles.entityKeys ?? [];
+      const alreadyUniqueOrdered =
+        (curRoles.roles.uniqueOrder === true &&
+          curRoles.roles.eventTime === timeCol &&
+          declaredEntities.length > 0 &&
+          declaredEntities.every((k) => partSet.has(k))) ||
+        (curRoles.roles.uniqueKeys === true &&
+          declaredEntities.length > 0 &&
+          declaredEntities.every((k) => orderSet.has(k))) ||
+        (curRoles.roles.tieBreakSeq !== undefined &&
+          curRoles.roles.eventTime === timeCol &&
+          orderSet.has(curRoles.roles.tieBreakSeq) &&
+          declaredEntities.length > 0 &&
+          declaredEntities.every((k) => partSet.has(k)));
 
       const sPrevTs = "__ana_prev_ts";
       const sIsNew = "__ana_is_new";
 
-      const tagged = cur
-        .assign((r) => ({
-          [sPrevTs]: r[timeCol]!.shift(1, scope as never),
-        }))
-        .untyped()
-        .assign((r) => {
-          const prev = r[sPrevTs]!;
-          const gapExceeded = elapsedSecondsExpr(r[timeCol]!, prev, timeRt).gt(gapSeconds);
-          return {
-            [sIsNew]: when([[prev.isNull().or(gapExceeded), lit(1, t.UInt64)]], lit(0, t.UInt64)),
-          };
-        })
-        .untyped()
-        .assign((r) => ({
-          [sessionNumCol]: r[sIsNew]!.sum().cum(scope as never),
-        }))
-        .untyped()
-        .assign((r) => {
-          const head = r[partKeys[0]!]!.cast(t.String);
-          const rest: unknown[] = [];
-          for (let i = 1; i < partKeys.length; i++) {
-            rest.push(":", r[partKeys[i]!]!.cast(t.String));
-          }
-          rest.push(":", r[sessionNumCol]!.cast(t.String));
-          return {
-            [sessionIdCol]: (
-              head.str as unknown as { concat(...args: unknown[]): Expr<TStr, false> }
-            ).concat(...rest),
-          };
-        })
-        .untyped()
-        .drop(sPrevTs as never, sIsNew as never)
-        .untyped();
+      const assignSessionIds = (base: Frame<DynamicSchema>, scope: { readonly by: readonly string[]; readonly orderBy: readonly unknown[] }): Frame<DynamicSchema> =>
+        base
+          .assign((r) => ({
+            [sPrevTs]: r[timeCol]!.shift(1, scope as never),
+          }))
+          .untyped()
+          .assign((r) => {
+            const prev = r[sPrevTs]!;
+            const gapExceeded = elapsedSecondsExpr(r[timeCol]!, prev, timeRt).gt(gapSeconds);
+            return {
+              [sIsNew]: when([[prev.isNull().or(gapExceeded), lit(1, t.UInt64)]], lit(0, t.UInt64)),
+            };
+          })
+          .untyped()
+          .assign((r) => ({
+            [sessionNumCol]: r[sIsNew]!.sum().cum(scope as never),
+          }))
+          .untyped()
+          .assign((r) => {
+            const head = r[partKeys[0]!]!.cast(t.String).fillNull("");
+            const rest: unknown[] = [];
+            for (let i = 1; i < partKeys.length; i++) {
+              rest.push(":", r[partKeys[i]!]!.cast(t.String).fillNull(""));
+            }
+            rest.push(":", r[sessionNumCol]!.cast(t.String));
+            return {
+              [sessionIdCol]: (
+                head.str as unknown as { concat(...args: unknown[]): Expr<TStr, false> }
+              ).concat(...rest),
+            };
+          })
+          .untyped()
+          .drop(sPrevTs as never, sIsNew as never)
+          .untyped();
+
+      let tagged: Frame<DynamicSchema>;
+      if (alreadyUniqueOrdered) {
+        const scope = { by: partKeys, orderBy: orderCols.map((c) => asc(c)) };
+        tagged = assignSessionIds(cur, scope);
+      } else {
+        // Same-timestamp events within a partition have gap 0 <= gapSeconds and always share one session.
+        // Computing sessions over distinct (partKeys, timeCol) statically proves total order without fabricating uniqueOrder: true.
+        const joinKeys = dedupe([...partKeys, timeCol]);
+        const tsSessions = assignSessionIds(
+          cur
+            .select((r) => {
+              const rec: Record<string, C.RowValue> = {};
+              for (const k of joinKeys) rec[k] = r[k]!;
+              return rec;
+            })
+            .untyped()
+            .distinct()
+            .untyped()
+            .withRoles({ eventTime: timeCol })
+            .untyped(),
+          { by: partKeys, orderBy: [asc(timeCol)] },
+        );
+        const curCols = new Set(((cur as unknown as { readonly cols?: readonly { readonly name: string }[] }).cols ?? []).map((c) => c.name));
+        const toDrop = [sessionNumCol, sessionIdCol].filter((c) => curCols.has(c));
+        const left = toDrop.length > 0 ? (cur as unknown as { drop(...cols: string[]): Frame<DynamicSchema> }).drop(...toDrop).untyped() : cur;
+        tagged = left.join(tsSessions, { on: joinKeys as never, how: "inner", nullsEqual: true }).untyped();
+      }
 
       if (!summarize) {
         return tagged.typed<SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize>>();
@@ -1096,12 +1138,13 @@ export const dauMau: <S extends Schema = DynamicSchema>(opts?: DauMauOptions) =>
         .join(dailyEntities, {
           on: joinKeys as never,
           how: "inner",
-          where: (l, r) => [
-            r[evDayCol]!.le(l["day"]! as never),
-            (l["day"]! as unknown as { dt: { diff(o: unknown, u: "d"): Expr<TFloat, boolean> } }).dt
+          nullsEqual: true,
+          where: (l, r) => {
+            const diffDays = (l["day"]! as unknown as { dt: { diff(o: unknown, u: "d"): Expr<TFloat, boolean> } }).dt
               .diff(r[evDayCol]!, "d")
-              .lt(30),
-          ],
+              .round(0);
+            return [r[evDayCol]!.le(l["day"]! as never), diffDays.ge(0), diffDays.lt(30)];
+          },
         })
         .untyped();
 
@@ -1112,13 +1155,12 @@ export const dauMau: <S extends Schema = DynamicSchema>(opts?: DauMauOptions) =>
         .groupBy(groupKeys as never)
         .agg((r) => {
           const ent = r[entityCol]!;
-          const dayDiff = (r["day"]! as unknown as { dt: { diff(o: unknown, u: "d"): Expr<TFloat, boolean> } }).dt.diff(
-            r[evDayCol]!,
-            "d",
-          );
+          const dayDiff = (r["day"]! as unknown as { dt: { diff(o: unknown, u: "d"): Expr<TFloat, boolean> } }).dt
+            .diff(r[evDayCol]!, "d")
+            .round(0);
           return {
             dau: (nuniqueOpt ? ent.nunique(nuniqueOpt) : ent.nunique()).where(r[evDayCol]!.eq(r["day"]! as never)),
-            wau: (nuniqueOpt ? ent.nunique(nuniqueOpt) : ent.nunique()).where(dayDiff.lt(7)),
+            wau: (nuniqueOpt ? ent.nunique(nuniqueOpt) : ent.nunique()).where(dayDiff.ge(0).and(dayDiff.lt(7))),
             mau: nuniqueOpt ? ent.nunique(nuniqueOpt) : ent.nunique(),
           };
         })
@@ -1320,6 +1362,7 @@ export const attribution: (touches: AnyFrame, conversions: AnyFrame, opts?: Attr
           .join(minTouch, {
             on: perConvKeys as never,
             how: "inner",
+            nullsEqual: true,
             where: (l, r) => l[sTouchTs]!.eq(r[sMinTs]! as never),
           })
           .untyped()
@@ -1339,8 +1382,11 @@ export const attribution: (touches: AnyFrame, conversions: AnyFrame, opts?: Attr
           }))
           .untyped();
       } else {
-        // time_decay: exponential weight exp(-ln(2) * age / halfLife), normalized to 100% per conversion.
+        // time_decay: exponential weight exp(-ln(2) * age / halfLife), stabilized via per-conversion max-exponent shift
+        // exp(rawExp - maxExp) so large age/halfLife ratios never underflow to 0.0, then normalized to 100% per conversion.
         const decayFactor = -Math.LN2 / halfLifeSeconds;
+        const sRawExp = "__ana_attr_exp";
+        const sMaxExp = "__ana_attr_max_exp";
         const sRawW = "__ana_attr_w";
         const sTotW = "__ana_attr_tot_w";
         const sCredit = "__ana_attr_credit";
@@ -1350,9 +1396,17 @@ export const attribution: (touches: AnyFrame, conversions: AnyFrame, opts?: Attr
           .assign((r) => {
             const age = elapsedSecondsExpr(r[sConvTs]!, r[sTouchTs]!, convRt ?? touchRt);
             return {
-              [sRawW]: age.mul(decayFactor).exp(),
+              [sRawExp]: age.mul(decayFactor),
             };
           })
+          .untyped()
+          .assign((r) => ({
+            [sMaxExp]: r[sRawExp]!.max().over({ by: perConvKeys } as never),
+          }))
+          .untyped()
+          .assign((r) => ({
+            [sRawW]: r[sRawExp]!.sub(r[sMaxExp]!).exp(),
+          }))
           .untyped()
           .assign((r) => ({
             [sTotW]: r[sRawW]!.sum().over({ by: perConvKeys } as never),
@@ -1387,7 +1441,7 @@ export const attribution: (touches: AnyFrame, conversions: AnyFrame, opts?: Attr
                 .groupBy(byAliases as never)
                 .agg((r) => ({ [sTotConv]: r["attributed_conversions"]!.cast(t.Float64).sum() }))
                 .untyped(),
-              { on: byAliases as never },
+              { on: byAliases as never, nullsEqual: true },
             )
             .untyped()
             .assign((r) => {
@@ -1539,12 +1593,14 @@ export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) =>
           })
           .untyped();
 
+        const sCtrlConv = "__ana_ctrl_conv";
         const withCtrl = perVariant
           .assign((r) => {
-            const isCtrl = r[variantCol]!.cast(t.String).eq(controlLabel);
+            const isCtrl = r[variantCol]!.cast(t.String).eq(controlLabel).fillNull(false);
             return {
               control_rate: broadcast(when([[isCtrl, r["rate"]!.cast(t.Float64)]], null) as unknown as Expr<TFloat, boolean>),
               [sCtrlN]: broadcast(when([[isCtrl, r["n"]!.cast(t.Float64)]], null) as unknown as Expr<TFloat, boolean>),
+              [sCtrlConv]: broadcast(when([[isCtrl, r["conversions"]!.cast(t.Float64)]], null) as unknown as Expr<TFloat, boolean>),
             };
           })
           .untyped();
@@ -1555,6 +1611,8 @@ export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) =>
             const pc = r["control_rate"]!.cast(t.Float64);
             const nt = r["n"]!.cast(t.Float64);
             const nc = r[sCtrlN]!.cast(t.Float64);
+            const ct = r["conversions"]!.cast(t.Float64);
+            const cc = r[sCtrlConv]!.cast(t.Float64);
             const hasBoth = nt.gt(0).and(nc.gt(0)).and(pc.notNull());
             const safeNt = when([[nt.gt(0), nt]], lit(1, t.Float64));
             const safeNc = when([[nc.gt(0), nc]], lit(1, t.Float64));
@@ -1567,10 +1625,19 @@ export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) =>
             const lift = when([[hasBoth, pt.sub(pc)]], null);
             const safePc = when([[pc.ne(0), pc]], lit(1, t.Float64));
             const relativeLift = when([[hasBoth.and(pc.ne(0)), pt.sub(pc).div(safePc)]], null);
-            const safeSe = when([[se.gt(0), se]], lit(1, t.Float64));
+
+            const totalN = nt.add(nc);
+            const safeTotalN = when([[totalN.gt(0), totalN]], lit(1, t.Float64));
+            const pPool = ct.add(cc).div(safeTotalN);
+            const poolVarTerm = pPool
+              .mul(lit(1, t.Float64).sub(pPool))
+              .mul(lit(1, t.Float64).div(safeNt).add(lit(1, t.Float64).div(safeNc)));
+            const safePoolVar = when([[poolVarTerm.ge(0), poolVarTerm]], lit(0, t.Float64));
+            const sePool = when([[hasBoth, safePoolVar.sqrt()]], null);
+            const safeSePool = when([[sePool.gt(0), sePool]], lit(1, t.Float64));
             const zScore = when(
               [
-                [hasBoth.and(se.gt(0)), lift.div(safeSe)],
+                [hasBoth.and(sePool.gt(0)), lift.div(safeSePool)],
                 [hasBoth.and(lift.eq(0)), lit(0, t.Float64)],
               ],
               null,
@@ -1592,8 +1659,8 @@ export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) =>
             const halfWidth = se.mul(zCrit);
             const ciLow = when([[lift.notNull().and(se.notNull()), lift.sub(halfWidth)]], null);
             const ciHigh = when([[lift.notNull().and(se.notNull()), lift.add(halfWidth)]], null);
-            const isNotCtrl = r[variantCol]!.cast(t.String).ne(controlLabel);
-            const significant = pValue.notNull().and(pValue.lt(alpha)).and(isNotCtrl);
+            const isNotCtrl = r[variantCol]!.isNull().or(r[variantCol]!.cast(t.String).ne(controlLabel));
+            const significant = pValue.notNull().and(pValue.lt(alpha)).and(isNotCtrl).fillNull(false);
             return {
               p_value: pValue,
               ci_low: ciLow,
@@ -1602,7 +1669,7 @@ export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) =>
             };
           })
           .untyped()
-          .drop(sCtrlN as never)
+          .drop(sCtrlN as never, sCtrlConv as never)
           .untyped();
 
         const roleMeasures: readonly (readonly [string, Measure])[] = Object.freeze([
@@ -1639,7 +1706,7 @@ export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) =>
 
       const withCtrl = perVariant
         .assign((r) => {
-          const isCtrl = r[variantCol]!.cast(t.String).eq(controlLabel);
+          const isCtrl = r[variantCol]!.cast(t.String).eq(controlLabel).fillNull(false);
           return {
             control_mean: broadcast(when([[isCtrl, r["mean"]!.cast(t.Float64)]], null) as unknown as Expr<TFloat, boolean>),
             [sCtrlN]: broadcast(when([[isCtrl, r["n"]!.cast(t.Float64)]], null) as unknown as Expr<TFloat, boolean>),
@@ -1691,8 +1758,8 @@ export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) =>
           const halfWidth = se.mul(zCrit);
           const ciLow = when([[lift.notNull().and(se.notNull()), lift.sub(halfWidth)]], null);
           const ciHigh = when([[lift.notNull().and(se.notNull()), lift.add(halfWidth)]], null);
-          const isNotCtrl = r[variantCol]!.cast(t.String).ne(controlLabel);
-          const significant = pValue.notNull().and(pValue.lt(alpha)).and(isNotCtrl);
+          const isNotCtrl = r[variantCol]!.isNull().or(r[variantCol]!.cast(t.String).ne(controlLabel));
+          const significant = pValue.notNull().and(pValue.lt(alpha)).and(isNotCtrl).fillNull(false);
           return {
             p_value: pValue,
             ci_low: ciLow,

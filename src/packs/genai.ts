@@ -652,11 +652,24 @@ export const withGenAiAttrs: <S extends Schema = DynamicSchema>(opts?: WithGenAi
             if (spec.type === "string") {
               rec[spec.outCol] = raw;
             } else {
-              const nonEmpty = when([[raw.ne(""), raw]], lit(null, t.String));
+              const lower = raw.str.lower();
+              const safeStr = raw
+                .notNull()
+                .and(raw.ne(""))
+                .and(lower.str.contains("t").not())
+                .and(lower.str.contains("f").not())
+                .and(raw.str.contains("\"").not())
+                .and(raw.str.contains(",").not())
+                .and(raw.str.contains("{").not())
+                .and(raw.str.contains("}").not())
+                .and(raw.str.contains("[").not())
+                .and(raw.str.contains("]").not());
+              const wrapped = lit('{"v":', t.String).str.concat(when([[safeStr, raw]], ""), "}");
               if (spec.type === "int") {
-                rec[spec.outCol] = nonEmpty.cast(t.Int64);
+                rec[spec.outCol] = wrapped.jsonPath("v", t.Int64);
               } else {
-                const flt = nonEmpty.cast(t.Float64);
+                const fltRaw = wrapped.jsonPath("v", t.Float64);
+                const flt = when([[fltRaw.notNull().and(fltRaw.sub(fltRaw).eq(0)), fltRaw]], lit(null, t.Float64));
                 rec[spec.outCol] = spec.scale === 1 ? flt : flt.mul(spec.scale);
               }
             }
@@ -825,7 +838,8 @@ export const costAttribution: (spans: AnyFrame, pricing: AnyFrame, opts?: CostAt
     }
     const currencyColumn = opts.currencyColumn !== undefined ? ident(opts.currencyColumn) : undefined;
     const summarize = requireBool(opts.summarize, false, "genai.costAttribution", "summarize");
-    const byCols = opts.by !== undefined ? dedupe(strListOf(opts.by, "genai.costAttribution", "by")) : [modelCol];
+    const baseByCols = opts.by !== undefined ? strListOf(opts.by, "genai.costAttribution", "by") : [modelCol];
+    const byCols = dedupe(summarize && currencyColumn !== undefined ? [...baseByCols, currencyColumn] : baseByCols);
 
     requireCol(spans, modelCol, { caller: "genai.costAttribution", label: "model" });
     requireTemporalCol(spans, timeCol, "genai.costAttribution", "time");
@@ -928,7 +942,9 @@ export const costAttribution: (spans: AnyFrame, pricing: AnyFrame, opts?: CostAt
         const uncachedIn = when([[inTok.gt(cacheTok), inTok.sub(cacheTok)]], lit(0, t.Float64));
         const inRate = r[sInRate]!.cast(t.Float64);
         const outRate = r[sOutRate]!.cast(t.Float64);
-        const cacheRate = cacheRateCol ? r[sCacheRate]!.fillNull(0).cast(t.Float64) : lit(0, t.Float64);
+        const cacheRate = cacheRateCol
+          ? when([[r[sCacheRate]!.notNull(), r[sCacheRate]!.cast(t.Float64)]], inRate)
+          : inRate;
         const inCost = uncachedIn.mul(inRate).div(1_000_000);
         const outCost = outTok.mul(outRate).div(1_000_000);
         const cacheCost = when([[inRate.notNull(), cacheTok.mul(cacheRate).div(1_000_000)]], lit(null, t.Float64));
@@ -967,8 +983,10 @@ export const costAttribution: (spans: AnyFrame, pricing: AnyFrame, opts?: CostAt
         .untyped();
     }
 
+    const pricedTmp = "__genai_priced_calls";
     const aggSpec = (r: C.RowOf<DynamicSchema>) => ({
       calls: count(),
+      [pricedTmp]: count().where(r["total_cost"]!.notNull()),
       input_tokens: r[inTokCol]!.fillNull(0).cast(t.Float64).sum(),
       output_tokens: r[outTokCol]!.fillNull(0).cast(t.Float64).sum(),
       cached_tokens: cachedTokCol ? r[cachedTokCol]!.fillNull(0).cast(t.Float64).sum() : lit(0, t.Float64).sum(),
@@ -986,12 +1004,21 @@ export const costAttribution: (spans: AnyFrame, pricing: AnyFrame, opts?: CostAt
 
     const summary = grouped
       .assign((r) => {
-        const calls = r["calls"]!.cast(t.Float64);
+        const priced = r[pricedTmp]!.cast(t.Float64);
+        const hasPriced = priced.gt(0);
+        const safePriced = when([[hasPriced, priced]], lit(1, t.Float64));
         const totalCost = r["total_cost"]!.cast(t.Float64);
         return {
-          cost_per_call: when([[calls.gt(0), totalCost.div(calls)]], lit(0, t.Float64)),
+          input_cost: when([[hasPriced, r["input_cost"]!.cast(t.Float64)]], lit(null, t.Float64)),
+          output_cost: when([[hasPriced, r["output_cost"]!.cast(t.Float64)]], lit(null, t.Float64)),
+          cache_cost: when([[hasPriced, r["cache_cost"]!.cast(t.Float64)]], lit(null, t.Float64)),
+          total_cost: when([[hasPriced, totalCost]], lit(null, t.Float64)),
+          cache_savings: when([[hasPriced, r["cache_savings"]!.cast(t.Float64)]], lit(null, t.Float64)),
+          cost_per_call: when([[hasPriced, totalCost.div(safePriced)]], lit(null, t.Float64)),
         };
       })
+      .untyped()
+      .drop(pricedTmp as never)
       .untyped()
       .withRoles({
         measures: Object.freeze([
@@ -1085,7 +1112,7 @@ export const latencyMetrics: <S extends Schema = DynamicSchema>(opts?: LatencyMe
             rec[ttftTmp] = ttftMs;
             rec[decTmp] = when(
               [
-                [ttftMs.notNull().and(dMs.gt(ttftMs)), dMs.sub(ttftMs).div(1000)],
+                [ttftMs.notNull().and(ttftMs.ge(0)).and(dMs.gt(ttftMs)), dMs.sub(ttftMs).div(1000)],
                 [ttftMs.isNull().and(dMs.gt(0)), dMs.div(1000)],
               ],
               lit(0, t.Float64),
@@ -1111,7 +1138,7 @@ export const latencyMetrics: <S extends Schema = DynamicSchema>(opts?: LatencyMe
                 ttft_p95_ms: r[ttftTmp]!.cast(t.Float64).quantile(0.95),
               }
             : {}),
-          [outTmp]: r[outTokCol]!.fillNull(0).cast(t.Float64).sum(),
+          [outTmp]: r[outTokCol]!.fillNull(0).cast(t.Float64).sum().where(r[decTmp]!.gt(0)),
           [decSumTmp]: r[decTmp]!.cast(t.Float64).sum(),
         };
         return rec;

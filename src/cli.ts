@@ -11,7 +11,7 @@ import { connectLocal, createChdbTransport } from "./chdb.ts";
 import { buildConnection, connectImpl as connect, connectionSnapshot } from "./connect.ts";
 import { ChdfError, fail, nearest } from "./errors.ts";
 import { formatHumanCount, formatTablePreview } from "./format.ts";
-import { Fr, isFrame } from "./frame.ts";
+import { Fr, frameFromNode, isFrame } from "./frame.ts";
 import "./guide-packs.ts";
 import { guide, help, searchDocs } from "./guide.ts";
 import { said } from "./info.ts";
@@ -25,6 +25,8 @@ import { pruneHashes, seal, type SealableQuery } from "./seal.ts";
 import { fileExpr, openSource, snapshotFromSource, sqliteExpr, type SourceDescriptor } from "./sources.ts";
 import { COMPILER_VERSION } from "./sql.ts";
 import { concatBytes, createDirectTransport } from "./transport.ts";
+import { t } from "./types.ts";
+import { canonical } from "./value.ts";
 
 export interface CliIo {
   stdout(text: string): void;
@@ -76,16 +78,22 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   audit: ["help", "url", "local", "path", "database", "db", "warn-parts", "limit", "max-width", "json", ...AUTH_FLAGS],
 };
 
+type ParsedFlags = Record<string, string | boolean>;
+
 function parseFlags(args: readonly string[]): {
   readonly positional: string[];
-  readonly flags: Record<string, string | true>;
+  readonly flags: ParsedFlags;
   readonly params: string[];
   readonly unknownShort: string[];
+  readonly missingValues: string[];
+  readonly invalidBools: [string, string][];
 } {
   const positional: string[] = [];
-  const flags: Record<string, string | true> = {};
+  const flags: ParsedFlags = {};
   const params: string[] = [];
   const unknownShort: string[] = [];
+  const missingValues: string[] = [];
+  const invalidBools: [string, string][] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === "--") { positional.push(...args.slice(i + 1)); break; }
@@ -98,19 +106,37 @@ function parseFlags(args: readonly string[]): {
       if (eq >= 0) {
         const key = a.slice(2, eq);
         const val = a.slice(eq + 1);
-        if (key === "param") params.push(val);
-        else flags[key] = val;
+        if (key === "param") {
+          params.push(val);
+        } else if (BOOLEAN_FLAGS.has(key)) {
+          if (val === "true") flags[key] = true;
+          else if (val === "false") flags[key] = false;
+          else {
+            flags[key] = false;
+            invalidBools.push([key, val]);
+          }
+        } else {
+          flags[key] = val;
+        }
       } else {
         const key = a.slice(2);
         const next = args[i + 1];
-        if (key === "param" && next !== undefined) {
-          params.push(next);
-          i++;
-        } else if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith("--")) {
+        if (BOOLEAN_FLAGS.has(key)) {
+          flags[key] = true;
+        } else if (key === "param") {
+          if (next !== undefined && !next.startsWith("--")) {
+            params.push(next);
+            i++;
+          } else {
+            flags[key] = true;
+            missingValues.push(key);
+          }
+        } else if (next !== undefined && !next.startsWith("--")) {
           flags[key] = next;
           i++;
         } else {
           flags[key] = true;
+          missingValues.push(key);
         }
       }
     } else if (a.length > 1 && a.startsWith("-") && !/^-\d/.test(a)) {
@@ -119,37 +145,52 @@ function parseFlags(args: readonly string[]): {
       positional.push(a);
     }
   }
-  return { positional, flags, params, unknownShort };
+  return { positional, flags, params, unknownShort, missingValues, invalidBools };
 }
 
-function validateCommandFlags(cmd: string, flags: Record<string, string | true>, params: readonly string[], unknownShort: readonly string[]): void {
+function validateCommandFlags(
+  cmd: string,
+  flags: ParsedFlags,
+  params: readonly string[],
+  unknownShort: readonly string[],
+  missingValues: readonly string[],
+  invalidBools: readonly (readonly [string, string])[],
+): void {
   if (unknownShort.length > 0) {
     fail("E-TYPE", `Unknown flag ${unknownShort[0]} for chdf ${cmd}.`, {
       suggestion: `Run "chdf ${cmd} --help" to see supported options.`,
     });
   }
   const allowed = ALLOWED_FLAGS[cmd];
-  if (!allowed) return;
-  const allowedSet = new Set(allowed);
-  const checkKey = (key: string): void => {
-    if (allowedSet.has(key)) return;
-    const near = nearest(key, allowed);
-    fail("E-TYPE", `Unknown flag --${key} for chdf ${cmd}.`, {
-      suggestion: `${near ? `Did you mean --${near}? ` : ""}Run "chdf ${cmd} --help" to see supported options.`,
-    });
-  };
-  for (const key of Object.keys(flags)) checkKey(key);
-  if (params.length > 0) checkKey("param");
+  if (allowed) {
+    const allowedSet = new Set(allowed);
+    const checkKey = (key: string): void => {
+      if (allowedSet.has(key)) return;
+      const near = nearest(key, allowed);
+      fail("E-TYPE", `Unknown flag --${key} for chdf ${cmd}.`, {
+        suggestion: `${near ? `Did you mean --${near}? ` : ""}Run "chdf ${cmd} --help" to see supported options.`,
+      });
+    };
+    for (const key of Object.keys(flags)) checkKey(key);
+    if (params.length > 0) checkKey("param");
+  }
+  if (invalidBools.length > 0) {
+    const [key, val] = invalidBools[0]!;
+    fail("E-TYPE", `Flag --${key} expects "true" or "false", got ${JSON.stringify(val)}.`);
+  }
+  if (missingValues.length > 0) {
+    fail("E-TYPE", `--${missingValues[0]!} requires a value.`);
+  }
 }
 
-const strFlag = (flags: Record<string, string | true>, name: string): string | undefined => {
+const strFlag = (flags: ParsedFlags, name: string): string | undefined => {
   const v = flags[name];
   return typeof v === "string" ? v : undefined;
 };
 
 const jsonReplacer = (_key: string, value: unknown): unknown => (typeof value === "bigint" ? value.toString() : value);
 
-function parseNonNegIntFlag(flags: Record<string, string | true>, name: string, fallback: number, cmdName: string): number {
+function parseNonNegIntFlag(flags: ParsedFlags, name: string, fallback: number, cmdName: string): number {
   if (flags[name] === undefined) return fallback;
   const raw = strFlag(flags, name);
   const parsed = raw && /^\d+$/.test(raw) ? Number(raw) : NaN;
@@ -178,7 +219,7 @@ function parseParamEntries(entries: readonly string[]): Record<string, unknown> 
   return out;
 }
 
-function formatTableOutput(table: Table, flags: Record<string, string | true>, maxColWidth: number): string {
+function formatTableOutput(table: Table, flags: ParsedFlags, maxColWidth: number): string {
   if (flags["json"] === true) return toJson(table, { pretty: true });
   if (flags["csv"] === true) return toCsv(table);
   if (flags["ndjson"] === true) return toNdjson(table);
@@ -289,7 +330,7 @@ function resolveTableTarget(
   fail("E-NAME", `Table ${JSON.stringify(rawTable)} was not found in the catalog.`);
 }
 
-function authFromFlags(flags: Record<string, string | true>): Auth | undefined {
+function authFromFlags(flags: ParsedFlags): Auth | undefined {
   const user = strFlag(flags, "user") ?? process.env["CHDF_USER"];
   const password = strFlag(flags, "password") ?? process.env["CHDF_PASSWORD"];
   const key = strFlag(flags, "key") ?? process.env["CHDF_KEY"];
@@ -378,11 +419,61 @@ async function loadQueryModule(entryPath: string): Promise<{
     if (k === "parameterOptions" || k === "default") continue;
     if (isFrame(v) || typeof v === "function") queries[k] = v as SealableQuery;
   }
+  if (!Object.keys(queries).length && Object.hasOwn(mod, "default")) {
+    const def = mod["default"];
+    if (isFrame(def) || typeof def === "function") {
+      queries["default"] = def as SealableQuery;
+    }
+  }
   if (!Object.keys(queries).length) fail("E-TYPE", `Module ${entryPath} exported no Frame queries.`);
   return { queries, ...(parameterOptions ? { parameterOptions } : {}) };
 }
 
-function chdbPathFromFlags(flags: Record<string, string | true>, url?: string): string {
+function freezeRelativeTime(value: unknown, nowNs: bigint): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = value.map((item) => {
+      const next = freezeRelativeTime(item, nowNs);
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? out : value;
+  }
+  const rec = value as Record<string, unknown>;
+  if (rec["kind"] === "relativeTime" && rec["back"] && typeof rec["back"] === "object") {
+    const backNs = BigInt((rec["back"] as { readonly ns: string }).ns);
+    const ticks = nowNs - backNs;
+    if (ticks < -(1n << 63n)) {
+      fail("E-TYPE", `Relative time offset ${backNs.toString()} ns is before the range of DateTime64(9, 'UTC').`);
+    }
+    const tz = rec["date"];
+    if (typeof tz === "string") {
+      const before = ticks - 1n;
+      const beforeMs = Number(before >= 0n ? before / 1_000_000n : (before - 999_999n) / 1_000_000n);
+      const ymd = new Intl.DateTimeFormat("en-CA", {
+        timeZone: tz,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(new Date(beforeMs));
+      const [y, m, d] = ymd.split("-").map(Number);
+      const nextDay = new Date(Date.UTC(y!, m! - 1, d! + 1)).toISOString().slice(0, 10);
+      return { kind: "lit", type: "Date32", value: nextDay };
+    }
+    return { kind: "lit", type: "DateTime64(9, 'UTC')", value: ticks.toString() };
+  }
+  let changed = false;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    const next = freezeRelativeTime(v, nowNs);
+    if (next !== v) changed = true;
+    out[k] = next;
+  }
+  return changed ? out : value;
+}
+
+function chdbPathFromFlags(flags: ParsedFlags, url?: string): string {
   const explicit = strFlag(flags, "path");
   if (explicit) return explicit;
   if (url?.startsWith("chdb://")) {
@@ -392,11 +483,11 @@ function chdbPathFromFlags(flags: Record<string, string | true>, url?: string): 
   return ":memory:";
 }
 
-function isLocalTarget(flags: Record<string, string | true>, url?: string): boolean {
+function isLocalTarget(flags: ParsedFlags, url?: string): boolean {
   return flags["local"] === true || Boolean(url?.startsWith("chdb://"));
 }
 
-function fileSourceFromFlags(flags: Record<string, string | true>): {
+function fileSourceFromFlags(flags: ParsedFlags): {
   readonly descriptor: SourceDescriptor;
   readonly defaultTable: string;
   readonly label: string;
@@ -469,14 +560,14 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     return 0;
   }
 
-  const { positional, flags, params, unknownShort } = parseFlags(rest);
   try {
+    const { positional, flags, params, unknownShort, missingValues, invalidBools } = parseFlags(rest);
     if (cmd in SUBCOMMAND_USAGE) {
       if (flags["help"] === true) {
         io.stdout(SUBCOMMAND_USAGE[cmd]!);
         return 0;
       }
-      validateCommandFlags(cmd, flags, params, unknownShort);
+      validateCommandFlags(cmd, flags, params, unknownShort, missingValues, invalidBools);
     }
     if (cmd === "guide") {
       const searchQ = strFlag(flags, "search");
@@ -672,12 +763,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         }
       }
 
-      const rawProfile = flags["profile"];
-      let profile = false;
-      if (rawProfile === true || rawProfile === "true") profile = true;
-      else if (rawProfile !== undefined && rawProfile !== "false") {
-        fail("E-TYPE", `chdf pull --profile does not take a value (got ${JSON.stringify(rawProfile)}).`);
-      }
+      const profile = flags["profile"] === true;
       let profileRows: number | undefined;
       if (flags["profile-rows"] !== undefined) {
         if (!profile) fail("E-TYPE", "chdf pull --profile-rows requires --profile.");
@@ -1156,8 +1242,18 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           const attached = attachRunnable(conn);
           table = await attached.head(limit);
         } else {
+          let targetRunnable = runnable;
+          if (nowFlag) {
+            const nowNs = BigInt(canonical(nowFlag, t.DateTime64(9, "UTC").rt, "chdf run --now") as string);
+            if (targetRunnable instanceof Fr) {
+              const frozen = freezeRelativeTime(targetRunnable.node, nowNs);
+              if (frozen !== targetRunnable.node) {
+                targetRunnable = frameFromNode(frozen, targetRunnable) as unknown as typeof runnable;
+              }
+            }
+          }
           try {
-            table = await runnable.head(limit);
+            table = await targetRunnable.head(limit);
           } catch (err) {
             if (err instanceof ChdfError && (err.code === "E-OFFLINE" || err.code === "E-DETACHED")) {
               conn = await openConn();
@@ -1193,8 +1289,13 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
       const chdfOnly = flags["chdf-only"] === true;
       const maxColWidth = Math.max(4, parseNonNegIntFlag(flags, "max-width", 48, "top"));
-      const tableArg = strFlag(flags, "table") ?? "system.query_log";
-      const targetDb = tableArg.includes(".") ? tableArg.slice(0, tableArg.indexOf(".")) : "system";
+      const explicitTable = strFlag(flags, "table");
+      const tableArg = explicitTable ?? "system.query_log";
+      const targetDb = tableArg.includes(".")
+        ? tableArg.slice(0, tableArg.indexOf("."))
+        : explicitTable
+          ? undefined
+          : "system";
       const transform = queryLogSummary({
         window: windowVal as FixedDurationInput,
         by,
@@ -1203,8 +1304,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       });
       const auth = authFromFlags(flags);
       const conn = local
-        ? await connectLocal({ path: chdbPathFromFlags(flags, url), databases: [targetDb] })
-        : await connect({ url: url!, ...(auth ? { auth } : {}), databases: [targetDb] });
+        ? await connectLocal({ path: chdbPathFromFlags(flags, url), ...(targetDb ? { databases: [targetDb] } : {}) })
+        : await connect({ url: url!, ...(auth ? { auth } : {}), ...(targetDb ? { databases: [targetDb] } : {}) });
       try {
         let handle: unknown;
         try {

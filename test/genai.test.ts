@@ -617,3 +617,200 @@ test("§5.6, L1 [fixture]: packs/genai enforces strict takes() allowlists, frame
     (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
   );
 });
+
+test("§5.6, L8, L9, L11 [fixture]: H3 P0-8 genai.withGenAiAttrs safely parses malformed, spaced, float-int, and overflowing SpanAttributes without crashing ClickHouse", () => {
+  db.exec(`CREATE TABLE ${DB}.otel_dirty (
+    SpanId String,
+    SpanAttributes Map(String, String)
+  ) ENGINE = Memory`);
+
+  db.exec(`INSERT INTO ${DB}.otel_dirty VALUES
+    ('01_missing', {}),
+    ('02_empty',   {'gen_ai.usage.input_tokens': '',       'gen_ai.server.time_to_first_token': ''}),
+    ('03_int',     {'gen_ai.usage.input_tokens': '42',     'gen_ai.server.time_to_first_token': '42'}),
+    ('04_spaced',  {'gen_ai.usage.input_tokens': ' 42 ',   'gen_ai.server.time_to_first_token': ' 42 '}),
+    ('05_fltint',  {'gen_ai.usage.input_tokens': '100.0',  'gen_ai.server.time_to_first_token': '100.0'}),
+    ('06_fltfrac', {'gen_ai.usage.input_tokens': '100.5',  'gen_ai.server.time_to_first_token': '100.5'}),
+    ('07_na',      {'gen_ai.usage.input_tokens': 'N/A',    'gen_ai.server.time_to_first_token': 'N/A'}),
+    ('08_nan',     {'gen_ai.usage.input_tokens': 'NaN',    'gen_ai.server.time_to_first_token': 'NaN'}),
+    ('09_inf',     {'gen_ai.usage.input_tokens': 'Inf',    'gen_ai.server.time_to_first_token': 'Inf'}),
+    ('10_huge',    {'gen_ai.usage.input_tokens': '1e30',   'gen_ai.server.time_to_first_token': '1e30'}),
+    ('11_neg',     {'gen_ai.usage.input_tokens': '-5',     'gen_ai.server.time_to_first_token': '-5'}),
+    ('12_bool',    {'gen_ai.usage.input_tokens': 'true',   'gen_ai.server.time_to_first_token': 'false'}),
+    ('13_inject',  {'gen_ai.usage.input_tokens': '1,"v":9','gen_ai.server.time_to_first_token': '"42"'})`);
+
+  const dirty = tableRef(DB, "otel_dirty", {
+    SpanId: t.String,
+    SpanAttributes: t.Map(t.String, t.String),
+  })
+    .pipe(withGenAiAttrs())
+    .sortBy("SpanId");
+
+  verifySafePlan(dirty);
+
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(dirty, session);
+    const byId = new Map(rows.map((r) => [r["SpanId"]!, r]));
+    assert.equal(byId.get("01_missing")!["input_tokens"], null);
+    assert.equal(byId.get("01_missing")!["ttft_ms"], null);
+    assert.equal(byId.get("02_empty")!["input_tokens"], null);
+    assert.equal(byId.get("02_empty")!["ttft_ms"], null);
+    assert.equal(byId.get("03_int")!["input_tokens"], "42");
+    closeTo(byId.get("03_int")!["ttft_ms"], 42);
+    assert.equal(byId.get("04_spaced")!["input_tokens"], "42");
+    closeTo(byId.get("04_spaced")!["ttft_ms"], 42);
+    assert.equal(byId.get("05_fltint")!["input_tokens"], "100");
+    closeTo(byId.get("05_fltint")!["ttft_ms"], 100);
+    assert.equal(byId.get("06_fltfrac")!["input_tokens"], "100");
+    closeTo(byId.get("06_fltfrac")!["ttft_ms"], 100.5);
+    assert.equal(byId.get("07_na")!["input_tokens"], null);
+    assert.equal(byId.get("07_na")!["ttft_ms"], null);
+    assert.equal(byId.get("08_nan")!["input_tokens"], null);
+    assert.equal(byId.get("08_nan")!["ttft_ms"], null);
+    assert.equal(byId.get("09_inf")!["input_tokens"], null);
+    assert.equal(byId.get("09_inf")!["ttft_ms"], null);
+    assert.equal(byId.get("10_huge")!["input_tokens"], null);
+    closeTo(byId.get("10_huge")!["ttft_ms"], 1e30, 1e-6);
+    assert.equal(byId.get("11_neg")!["input_tokens"], "-5");
+    closeTo(byId.get("11_neg")!["ttft_ms"], -5);
+    assert.equal(byId.get("12_bool")!["input_tokens"], null);
+    assert.equal(byId.get("12_bool")!["ttft_ms"], null);
+    assert.equal(byId.get("13_inject")!["input_tokens"], null);
+    assert.equal(byId.get("13_inject")!["ttft_ms"], null);
+  }
+});
+
+test("§5.6, L9, L11, L12 [fixture]: H3 P1 genai.costAttribution emits NULL costs for unmatched models, auto-includes currencyColumn in summarize, and defaults NULL/missing cache rate to input rate", () => {
+  // 1. summarize: true with how: "left" -> unknown-model has priced_calls == 0 -> NULL costs (NOT 0.00!)
+  const leftSum = costAttribution(llmFrame(), pricingFrame(), {
+    how: "left",
+    summarize: true,
+    by: ["model"],
+  });
+  verifySafePlan(leftSum);
+  assert.equal(leftSum.checkCausal().ok, true);
+
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(leftSum, session);
+    const byModel = new Map(rows.map((r) => [r["model"]!, r]));
+    const unk = byModel.get("unknown-model")!;
+    assert.equal(unk["calls"], "1");
+    assert.equal(unk["input_cost"], null);
+    assert.equal(unk["output_cost"], null);
+    assert.equal(unk["cache_cost"], null);
+    assert.equal(unk["total_cost"], null);
+    assert.equal(unk["cache_savings"], null);
+    assert.equal(unk["cost_per_call"], null);
+  }
+
+  // 2. currencyColumn + summarize: true (auto-included in byCols) + partially priced model + NULL cache_read_per_1m
+  db.exec(`CREATE TABLE ${DB}.llm_curr_spans (
+    Timestamp DateTime('UTC'),
+    model String,
+    currency String,
+    input_tokens Int64,
+    output_tokens Int64,
+    cached_tokens Int64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.llm_curr_spans VALUES
+    ('2026-08-01 00:00:00', 'm1', 'USD', 1000000, 0, 500000),
+    ('2026-10-01 00:00:00', 'm1', 'USD', 1000000, 0, 500000),
+    ('2026-10-01 00:00:00', 'm2', 'EUR', 1000000, 0, 500000)`);
+
+  db.exec(`CREATE TABLE ${DB}.pricing_null_cache (
+    model String,
+    effective_at DateTime('UTC'),
+    input_per_1m Float64,
+    output_per_1m Float64,
+    cache_read_per_1m Nullable(Float64)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.pricing_null_cache VALUES
+    ('m1', '2026-09-01 00:00:00', 4.0, 12.0, NULL)`);
+
+  const currSpans = tableRef(DB, "llm_curr_spans", {
+    Timestamp: t.DateTime("UTC"),
+    model: t.String,
+    currency: t.String,
+    input_tokens: t.Int64,
+    output_tokens: t.Int64,
+    cached_tokens: t.Int64,
+  });
+  const nullCachePricing = tableRef(DB, "pricing_null_cache", {
+    model: t.String,
+    effective_at: t.DateTime("UTC"),
+    input_per_1m: t.Float64,
+    output_per_1m: t.Float64,
+    cache_read_per_1m: t.Nullable(t.Float64),
+  });
+
+  // Note: by: ["model"] omits "currency", yet currencyColumn: "currency" auto-includes it!
+  const withCurr = costAttribution(currSpans, nullCachePricing, {
+    summarize: true,
+    by: ["model"],
+    currencyColumn: "currency",
+  });
+  verifySafePlan(withCurr);
+  assert.equal(measureOf(withCurr, "total_cost")?.kind, "additive");
+
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(withCurr, session);
+    const byModel = new Map(rows.map((r) => [r["model"]!, r]));
+    // m1 has 2 calls: Aug 1 is before Sep 1 pricing (unpriced), Oct 1 is priced at in=4.0 with NULL cache rate -> cache rate = 4.0!
+    // Uncached 500k * 4/1e6 = 2.0; cached 500k * 4/1e6 = 2.0; total = 4.0; savings = 0.0; cost_per_call = 4.0 / 1 priced call = 4.0!
+    const m1 = byModel.get("m1")!;
+    assert.equal(m1["currency"], "USD");
+    assert.equal(m1["calls"], "2");
+    closeTo(m1["input_cost"], 2.0, 1e-9);
+    closeTo(m1["cache_cost"], 2.0, 1e-9);
+    closeTo(m1["total_cost"], 4.0, 1e-9);
+    closeTo(m1["cache_savings"], 0.0, 1e-9);
+    closeTo(m1["cost_per_call"], 4.0, 1e-9);
+
+    // m2 has 0 priced calls -> NULL costs!
+    const m2 = byModel.get("m2")!;
+    assert.equal(m2["currency"], "EUR");
+    assert.equal(m2["total_cost"], null);
+    assert.equal(m2["cost_per_call"], null);
+  }
+
+  // 3. Pricing table with NO cache_read_per_1m column at all -> defaults to inRate (0% discount, NOT free tokens!)
+  const noCachePricing = nullCachePricing.drop("cache_read_per_1m");
+  const perSpanNoCache = costAttribution(currSpans, noCachePricing).filter((r) => r["model"]!.eq("m1")).sortBy("Timestamp");
+  const ncRows = db.run(perSpanNoCache);
+  assert.equal(ncRows[0]!["total_cost"], null);
+  closeTo(ncRows[1]!["cache_cost"], 2.0, 1e-9);
+  closeTo(ncRows[1]!["total_cost"], 4.0, 1e-9);
+  closeTo(ncRows[1]!["cache_savings"], 0.0, 1e-9);
+});
+
+test("§5.6, L9, L11 [fixture]: H3 P1 genai.latencyMetrics guards negative TTFT and excludes ttft >= duration spans from output_tokens throughput", () => {
+  db.exec(`CREATE TABLE ${DB}.lat_edge (
+    model String,
+    Duration Int64,
+    output_tokens Int64,
+    ttft_ms Nullable(Float64)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.lat_edge VALUES
+    ('m1', 1000000000, 800,   200.0),
+    ('m1',  500000000, 5000,  600.0),
+    ('m1', 1000000000, 3000, -500.0),
+    ('m2',  500000000, 1000,  500.0)`);
+
+  const latEdge = tableRef(DB, "lat_edge", {
+    model: t.String,
+    Duration: t.Int64,
+    output_tokens: t.Int64,
+    ttft_ms: t.Nullable(t.Float64),
+  }).pipe(latencyMetrics({ by: ["model"] }));
+  verifySafePlan(latEdge);
+
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(latEdge, session);
+    const byModel = new Map(rows.map((r) => [r["model"]!, r]));
+    // m1: only the first span has valid 0 <= ttft < duration (decode = 0.8s, out = 800) -> tps = 1000!
+    // Spans with ttft=600ms >= duration=500ms (out=5000) and ttft=-500ms < 0 (out=3000) MUST NOT inflate tps!
+    closeTo(byModel.get("m1")!["tokens_per_sec"], 1000.0, 1e-6);
+    // m2: only span has ttft == duration -> decode = 0 -> zero-guarded tps = 0
+    closeTo(byModel.get("m2")!["tokens_per_sec"], 0.0, 1e-6);
+  }
+});

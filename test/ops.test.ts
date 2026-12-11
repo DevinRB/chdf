@@ -508,3 +508,120 @@ test("§5.6, L1 [fixture]: packs/ops enforces strict takes() allowlists, frame/c
     (err: unknown) => err instanceof ChdfError && err.code === "E-NAME",
   );
 });
+
+test("§5.6, L9, L11, L12 [fixture]: H3 P0-9 ops.columnCompression auto-detects real ClickHouse system.parts_columns, filters active=1, and aggregates distinct per-column bytes", () => {
+  // 1. Live query against REAL ClickHouse system.parts_columns on 2-column Wide MergeTree table (live_mt)
+  const realPartsCols = tableRef("system", "parts_columns", {
+    database: t.String,
+    table: t.String,
+    name: t.String,
+    active: t.UInt8,
+    column: t.String,
+    type: t.String,
+    column_data_compressed_bytes: t.UInt64,
+    column_data_uncompressed_bytes: t.UInt64,
+    data_compressed_bytes: t.UInt64,
+    data_uncompressed_bytes: t.UInt64,
+  }).pipe(columnCompression({ database: DB, table: "live_mt" }));
+
+  verifySafePlan(realPartsCols);
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(realPartsCols, session);
+    assert.equal(rows.length, 2, "must emit 2 distinct columns (id, payload), not part names");
+    const colSet = new Set(rows.map((r) => r["column"]));
+    assert.deepEqual(colSet, new Set(["id", "payload"]));
+    const byCol = new Map(rows.map((r) => [r["column"]!, r]));
+    const idBytes = num(byCol.get("id")!["data_compressed_bytes"]);
+    const payloadBytes = num(byCol.get("payload")!["data_compressed_bytes"]);
+    assert.ok(idBytes > 0 && payloadBytes > 0, "both columns must have positive compressed bytes");
+    assert.notEqual(idBytes, payloadBytes, "distinct columns must report distinct per-column bytes, not repeated whole-part bytes");
+    const sumPct = rows.reduce((s, r) => s + num(r["pct_of_table_bytes"]), 0);
+    closeTo(String(sumPct), 1.0, 1e-6);
+  }
+
+  // 2. Synthetic system.parts_columns verifying active = 0 parts are excluded and active parts sum cleanly
+  db.exec(`CREATE TABLE ${DB}.parts_cols_syn (
+    database String,
+    table String,
+    name String,
+    active UInt8,
+    column String,
+    type String,
+    column_data_compressed_bytes UInt64,
+    column_data_uncompressed_bytes UInt64,
+    data_compressed_bytes UInt64,
+    data_uncompressed_bytes UInt64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.parts_cols_syn VALUES
+    ('d', 't', 'all_1_1_0', 1, 'id',      'UInt64', 100, 400,  500, 2000),
+    ('d', 't', 'all_1_1_0', 1, 'payload', 'String', 400, 1600, 500, 2000),
+    ('d', 't', 'all_2_2_0', 1, 'id',      'UInt64', 100, 400,  500, 2000),
+    ('d', 't', 'all_2_2_0', 1, 'payload', 'String', 400, 1600, 500, 2000),
+    ('d', 't', 'all_0_0_0', 0, 'id',      'UInt64', 9999, 9999, 99999, 99999)`);
+
+  const synPartsCols = tableRef(DB, "parts_cols_syn", {
+    database: t.String,
+    table: t.String,
+    name: t.String,
+    active: t.UInt8,
+    column: t.String,
+    type: t.String,
+    column_data_compressed_bytes: t.UInt64,
+    column_data_uncompressed_bytes: t.UInt64,
+    data_compressed_bytes: t.UInt64,
+    data_uncompressed_bytes: t.UInt64,
+  }).pipe(columnCompression());
+  const synRows = db.run(synPartsCols);
+  assert.equal(synRows.length, 2);
+  assert.equal(synRows[0]!["column"], "payload");
+  assert.equal(synRows[0]!["data_compressed_bytes"], "800");
+  closeTo(synRows[0]!["pct_of_table_bytes"], 0.8, 1e-6);
+  assert.equal(synRows[1]!["column"], "id");
+  assert.equal(synRows[1]!["data_compressed_bytes"], "200");
+  closeTo(synRows[1]!["pct_of_table_bytes"], 0.2, 1e-6);
+});
+
+test("§5.6, L8, L9, L11 [fixture]: H3 P1 ops.queryLogSummary({ by: 'chdf' }) extracts first whitespace-delimited token after 'chdf:' without leaking user comments", () => {
+  db.exec(`CREATE TABLE ${DB}.qlog_comments (
+    type String,
+    event_time DateTime('UTC'),
+    normalized_query_hash UInt64,
+    query_duration_ms UInt64,
+    read_rows UInt64,
+    read_bytes UInt64,
+    memory_usage UInt64,
+    user String,
+    log_comment String
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.qlog_comments VALUES
+    ('QueryFinish', '2026-10-15 11:55:00', 1, 100, 10, 100, 1000, 'a', 'chdf:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa req=1'),
+    ('QueryFinish', '2026-10-15 11:55:00', 2, 200, 10, 100, 1000, 'a', 'chdf:cli req=1'),
+    ('QueryFinish', '2026-10-15 11:55:00', 2, 300, 10, 100, 1000, 'a', 'chdf:cli\treq=2'),
+    ('QueryFinish', '2026-10-15 11:55:00', 3, 50,  10, 100, 1000, 'a', 'chdf:'),
+    ('QueryFinish', '2026-10-15 11:55:00', 4, 50,  10, 100, 1000, 'a', 'chdf: tag'),
+    ('QueryFinish', '2026-10-15 11:55:00', 5, 50,  10, 100, 1000, 'a', 'adhoc')`);
+
+  const q = tableRef(DB, "qlog_comments", {
+    type: t.String,
+    event_time: t.DateTime("UTC"),
+    normalized_query_hash: t.UInt64,
+    query_duration_ms: t.UInt64,
+    read_rows: t.UInt64,
+    read_bytes: t.UInt64,
+    memory_usage: t.UInt64,
+    user: t.String,
+    log_comment: t.String,
+  }).pipe(queryLogSummary({ by: "chdf" }));
+
+  verifySafePlan(q);
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(q, session);
+    assert.equal(rows.length, 3);
+    const byHash = new Map(rows.map((r) => [r["chdf_plan_hash"], r]));
+    assert.equal(byHash.get("cli")!["executions"], "2");
+    closeTo(byHash.get("cli")!["total_duration_ms"], 500);
+    assert.equal(byHash.get("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")!["executions"], "1");
+    // 'chdf:', 'chdf: tag', and 'adhoc' all map to NULL
+    assert.equal(byHash.get(null)!["executions"], "3");
+  }
+});
