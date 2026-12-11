@@ -1834,7 +1834,7 @@ function evalRowExpr(
           }
         }
         for (const seg of (node.options.path ?? "").split(".")) {
-          if (cur === null || cur === undefined || typeof cur !== "object" || Array.isArray(cur)) {
+          if (cur === null || cur === undefined || typeof cur !== "object" || Array.isArray(cur) || !Object.hasOwn(cur, seg)) {
             cur = undefined;
             break;
           }
@@ -2987,8 +2987,11 @@ class LocalFrameImpl {
       ? makeNullableCol(asName, itemBase, itemText)
       : Object.freeze({ name: asName, typeText: itemText, dtype: itemDtype });
     const outCol = toLocalCol(outInfo);
+    const replaceIdx = this.#cols.findIndex((c) => c.info.name === asName);
+    if (asName !== col.info.name && replaceIdx >= 0) {
+      fail("E-DUPCOL", `explode() output column ${JSON.stringify(asName)} already exists.`);
+    }
     const nextCols = [...this.#cols];
-    const replaceIdx = nextCols.findIndex((c) => c.info.name === asName);
     if (replaceIdx >= 0) nextCols[replaceIdx] = outCol;
     else nextCols.push(outCol);
     return new LocalFrameImpl(

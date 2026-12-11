@@ -1031,3 +1031,57 @@ test("typed catalog() frames match contract types without casts", () => {
   assert.deepEqual([listed.database, listed.table, listed.opened], ["probe", "listed", true]);
   assert.equal(probeModel.table("probe", "listed").table, "listed");
 });
+
+test("§4.1, §5.1, L8 [fixture]: H2 P2 UnopenedTable.explode() throws E-UNOPENED and named Tuple(a Int64, b String) parses in catalog & loadPlan for tupleAt() on ClickHouse (#437)", async () => {
+  // 1. UnopenedTable.explode() throws E-UNOPENED just like other frame verbs.
+  const { UnopenedTable } = await import("../src/frame.ts");
+  const unopened = new UnopenedTable("shop", "orders", async () => {
+    throw new Error("should not open");
+  }) as unknown as { opened: boolean; explode(col: string): unknown };
+  assert.equal(unopened.opened, false);
+  assert.equal(refusal(() => unopened.explode("id"))?.code, "E-UNOPENED");
+
+  // 2. Named ClickHouse Tuple(a Int64, b String) and Array(Tuple(a Int64, b String)) parse as modeled tuples in specOf & loadPlan.
+  const namedTupDtype = dtypeOf("Tuple(a Int64, b String)");
+  const namedTupSpec = specOf(namedTupDtype);
+  assert.ok(namedTupSpec, "specOf should model plain-identifier named Tuple");
+  assert.equal(namedTupSpec.text, "Tuple(a Int64, b String)");
+  assert.equal(namedTupSpec.rt.kind, "tuple");
+  assert.equal(namedTupSpec.rt.elements?.length, 2);
+
+  const arrNamedSpec = specOf(dtypeOf("Array(Tuple(a Int64, b String))"));
+  assert.ok(arrNamedSpec, "specOf should model Array of plain-identifier named Tuple");
+  assert.equal(arrNamedSpec.text, "Array(Tuple(a Int64, b String))");
+  assert.equal(arrNamedSpec.rt.kind, "array");
+  assert.equal(arrNamedSpec.rt.item?.kind, "tuple");
+
+  // Pull a real ClickHouse table with Tuple(a Int64, b String) and Array(Tuple(a Int64, b String)) and execute tupleAt()!
+  const dbName = "h2_named_tuple_db";
+  engine.exec(`CREATE DATABASE ${dbName}`);
+  engine.exec(`CREATE TABLE ${dbName}.pairs (id UInt8, kv Tuple(a Int64, b String), items Array(Tuple(a Int64, b String))) ENGINE = Memory`);
+  engine.exec(`INSERT INTO ${dbName}.pairs VALUES (1, (10, 'ten'), [(1, 'one'), (2, 'two')]), (2, (20, 'twenty'), [(3, 'three')])`);
+  const pulled = pull(engine, [dbName], { pulledAt: "2026-12-01T00:00:00Z", stats: false });
+  const cat = load(pulled);
+  const f = cat.db[dbName]!["pairs"]! as unknown as AnyFrame;
+  const q1 = (f as any)
+    .select((r: any) => ({ id: r.id, a: r.kv.tupleAt(1), b: r.kv.tupleAt(2) }))
+    .sortBy("id");
+  assert.deepEqual(engine.run(q1), [
+    { id: "1", a: "10", b: "ten" },
+    { id: "2", a: "20", b: "twenty" },
+  ]);
+  // loadPlan round-trip of a plan using tupleAt() on a named Tuple column also succeeds cleanly!
+  const reloaded = loadPlan(canonicalize(q1.toIR()), { mode: "safe" });
+  assert.equal(planHash(reloaded), planHash(q1.toIR()));
+  // Exploding Array(Tuple(a Int64, b String)) preserves tuple elements so tupleAt() works after explode()!
+  const q2 = (f as any)
+    .explode("items", { as: "item" })
+    .select((r: any) => ({ id: r.id, k: r.item.tupleAt(1), v: r.item.tupleAt(2) }))
+    .sortBy("id", "k");
+  assert.deepEqual(engine.run(q2), [
+    { id: "1", k: "1", v: "one" },
+    { id: "1", k: "2", v: "two" },
+    { id: "2", k: "3", v: "three" },
+  ]);
+});
+

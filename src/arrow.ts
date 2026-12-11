@@ -122,6 +122,7 @@ export function checkArrowFraming(bytes: Uint8Array): string | null {
 // ---- Pure-JS bounds-checked LZ4 Frame decoder (for readonly=1 servers) ------
 
 const LZ4_MAGIC = 0x184d2204;
+const LZ4_MAX_OUT = 256 * 1024 * 1024;
 
 /** Bounds-checked LZ4 Frame decompressor supporting ClickHouse's default `lz4_frame` Arrow buffers. */
 function decodeLz4Frame(src: Uint8Array): Uint8Array {
@@ -138,20 +139,27 @@ function decodeLz4Frame(src: Uint8Array): Uint8Array {
   let contentSize = -1;
   if (hasContentSize) {
     if (p + 8 > len) fail("E-STREAM-TRUNCATED", "LZ4 frame truncated in content size.");
-    contentSize = Number(view.getBigUint64(p, true));
+    const big = view.getBigUint64(p, true);
+    if (big > BigInt(LZ4_MAX_OUT)) fail("E-STREAM-TRUNCATED", "LZ4 content size exceeds safety limit.");
+    contentSize = Number(big);
     p += 8;
   }
   if (hasDictId) p += 4;
   p += 1; // header checksum byte
   if (p > len) fail("E-STREAM-TRUNCATED", "LZ4 frame header truncated.");
 
-  let out = new Uint8Array(contentSize > 0 ? Math.min(contentSize, 64 * 1024 * 1024) : Math.max(len * 3, 256));
+  const initCap =
+    contentSize > 0
+      ? Math.min(contentSize, Math.max(len * 16, 64 * 1024), LZ4_MAX_OUT)
+      : Math.min(Math.max(len * 3, 256), LZ4_MAX_OUT);
+  let out = new Uint8Array(initCap);
   let o = 0;
   const grow = (need: number): void => {
+    if (need > LZ4_MAX_OUT) fail("E-STREAM-TRUNCATED", `LZ4 output size ${need} exceeds safety limit.`);
     if (need <= out.length) return;
     let cap = out.length || 256;
     while (cap < need) cap *= 2;
-    const next = new Uint8Array(cap);
+    const next = new Uint8Array(Math.min(cap, LZ4_MAX_OUT));
     next.set(out.subarray(0, o));
     out = next;
   };
@@ -501,7 +509,11 @@ export function decompressZstd(src: Uint8Array, expectedSize?: number): Uint8Arr
   const len = src.byteLength;
   const view = new DataView(src.buffer, src.byteOffset, len);
   let p = 0;
-  const initCap = expectedSize && expectedSize > 0 ? Math.min(expectedSize, 64 * 1024 * 1024) : Math.max(len * 3, 256);
+  const lazyCap = Math.min(Math.max(len * 16, 64 * 1024), ZSTD_MAX_OUT);
+  const initCap =
+    expectedSize && expectedSize > 0
+      ? Math.min(expectedSize, lazyCap)
+      : Math.min(Math.max(len * 3, 256), ZSTD_MAX_OUT);
   let out = new Uint8Array(initCap);
   let o = 0;
   const grow = (need: number): void => {
@@ -514,7 +526,6 @@ export function decompressZstd(src: Uint8Array, expectedSize?: number): Uint8Arr
     out = next;
   };
 
-  let sawFrame = false;
   while (p < len) {
     if (p + 4 > len) fail("E-STREAM-TRUNCATED", "Zstd frame magic truncated.");
     const magic = view.getUint32(p, true);
@@ -528,7 +539,6 @@ export function decompressZstd(src: Uint8Array, expectedSize?: number): Uint8Arr
       continue;
     }
     if (magic !== ZSTD_MAGIC) fail("E-STREAM-TRUNCATED", "Invalid Zstd frame magic.");
-    sawFrame = true;
     if (p >= len) fail("E-STREAM-TRUNCATED", "Zstd frame header descriptor truncated.");
     const fhd = src[p++]!;
     if ((fhd & 0x08) !== 0) fail("E-STREAM-TRUNCATED", "Zstd reserved header bit set.");
@@ -568,7 +578,11 @@ export function decompressZstd(src: Uint8Array, expectedSize?: number): Uint8Arr
       frameContentSize = Number(big);
       p += 8;
     }
-    if (frameContentSize > 0) grow(o + frameContentSize);
+    if (frameContentSize > 0) {
+      if (o + frameContentSize > ZSTD_MAX_OUT) fail("E-STREAM-TRUNCATED", `Zstd content size ${frameContentSize} exceeds safety limit.`);
+      const hint = Math.min(frameContentSize, expectedSize && expectedSize > 0 ? expectedSize : 64 * 1024 * 1024, lazyCap);
+      if (o + hint > out.length) grow(o + hint);
+    }
 
     const frameStart = o;
     const rep = [1, 4, 8];
@@ -602,6 +616,7 @@ export function decompressZstd(src: Uint8Array, expectedSize?: number): Uint8Arr
         o += blockSize;
       } else if (blockType === 2) {
         // Compressed block
+        const blockOutStart = o;
         const blockEnd = p + blockSize;
         if (blockEnd > len) fail("E-STREAM-TRUNCATED", "Zstd compressed block truncated.");
 
@@ -625,6 +640,7 @@ export function decompressZstd(src: Uint8Array, expectedSize?: number): Uint8Arr
             regenSize = (lh0 >>> 4) | (src[p + 1]! << 4) | (src[p + 2]! << 12);
             p += 3;
           }
+          if (regenSize > ZSTD_MAX_BLOCK) fail("E-STREAM-TRUNCATED", `Zstd literals regenerated size ${regenSize} exceeds 128 KiB.`);
           if (litType === 0) {
             if (p + regenSize > blockEnd) fail("E-STREAM-TRUNCATED", "Zstd raw literals truncated.");
             literals = src.subarray(p, p + regenSize);
@@ -786,6 +802,9 @@ export function decompressZstd(src: Uint8Array, expectedSize?: number): Uint8Arr
             }
 
             if (litOff + litLen > literals.length) fail("E-STREAM-TRUNCATED", "Zstd sequence literal length exceeds literals.");
+            if (o - blockOutStart + litLen + matchLen > ZSTD_MAX_BLOCK) {
+              fail("E-STREAM-TRUNCATED", "Zstd compressed block regenerated size exceeds 128 KiB.");
+            }
             grow(o + litLen + matchLen);
             if (litLen > 0) {
               out.set(literals.subarray(litOff, litOff + litLen), o);
@@ -806,6 +825,9 @@ export function decompressZstd(src: Uint8Array, expectedSize?: number): Uint8Arr
           if (bitPos !== 0) fail("E-STREAM-TRUNCATED", "Zstd sequence bitstream trailing bits.");
           const rem = literals.length - litOff;
           if (rem > 0) {
+            if (o - blockOutStart + rem > ZSTD_MAX_BLOCK) {
+              fail("E-STREAM-TRUNCATED", "Zstd compressed block regenerated size exceeds 128 KiB.");
+            }
             grow(o + rem);
             out.set(literals.subarray(litOff), o);
             o += rem;
@@ -826,7 +848,6 @@ export function decompressZstd(src: Uint8Array, expectedSize?: number): Uint8Arr
       p += 4;
     }
   }
-  if (!sawFrame && len > 0) return new Uint8Array(0);
   if (expectedSize !== undefined && expectedSize >= 0 && o !== expectedSize) {
     fail("E-STREAM-TRUNCATED", `Zstd decompressed ${o} bytes, expected ${expectedSize}.`);
   }

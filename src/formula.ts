@@ -358,9 +358,12 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
         if (name === "arr.map" || name === "arr.filter" || name === "arr.exists" || name === "arr.all") return fail("E-TYPE", `${name} requires a callback function, which cannot be written inside a formula (spec §5.4).`, { suggestion: `Call it on the expression instead: expr\`xs\`.${name}((x) => ...).` });
         const [receiver, ...rest] = args;
         if (receiver === undefined) return fail("E-TYPE", `${name} requires its receiver as the first argument in a formula: ${name}(x${BUILTINS[name].args.length ? ", ..." : ""}).`);
+        const recvVal = name === "str.concat" && !(receiver instanceof Ex) ? valueOf(receiver) : undefined;
         const on = (
-          name === "str.concat" && !(receiver instanceof Ex) && typeof valueOf(receiver) === "string"
-            ? new Ex(lit(valueOf(receiver), t.String.rt), "row", t.String.rt, false)
+          name === "str.concat" && !(receiver instanceof Ex) && (typeof recvVal === "string" || recvVal === null)
+            ? recvVal === null
+              ? nullLit(t.String.rt, "lit")
+              : new Ex(lit(recvVal, t.String.rt), "row", t.String.rt, false)
             : alone(receiver, `The receiver of ${name}`)
         ) as unknown as Record<string, Methods>;
         const [space, method] = name.includes(".") ? (name.split(".") as [string, string]) : [undefined, name];

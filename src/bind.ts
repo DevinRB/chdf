@@ -15,7 +15,7 @@
 import type { Advisory, Codec, ColumnOrigin, Duration, FixedDuration, TableInfo } from "../spec/contracts.ts";
 import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
-import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, count, noNaN, nodeType, ranking, rawFrom, serverCall, stepPrecision, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
+import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, count, noNaN, nodeType, ranking, rawFrom, serverCall, stepPrecision, stringTest, when, widenedType, zoneOf, type Grain, type Node } from "./expr.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { asofPicksUnique, ledgerOf, limitByTotal, limitTotal, meets, picksUnique } from "./evidence.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf } from "./frame.ts";
@@ -345,6 +345,9 @@ function castRefusal(from: RType, to: RType, rawTo: string): string | undefined 
   if (from.kind === "bool") return /^(int|float|decimal)$/.test(to.kind) ? undefined : "unsupported Bool conversion";
   if (from.kind === "date" && to.kind === "date") {
     return from.text === "Date" && to.text === "Date32" ? undefined : "ClickHouse silently wraps out-of-range Date32 values when casting to Date";
+  }
+  if (from.kind === "time" && to.kind === "time" && from.precision === to.precision && from.text.startsWith("DateTime64") === to.text.startsWith("DateTime64") && zoneOf(to) !== undefined) {
+    return undefined;
   }
   return "unsupported conversion";
 }
@@ -773,6 +776,9 @@ class Binder {
           : node.kernel === "corr" || node.kernel === "wavg" ? arg[node.kernel](other)
           : (arg as unknown as Call)[node.kernel]!();
         const restricted = where ? made.where(where) : made;
+        if ((node.kernel === "first" || node.kernel === "last" || node.kernel === "ewm") && orderBy?.some((k) => k.collate !== undefined)) {
+          notYet(`Compiling ${node.kernel}() with collate in orderBy`, "ClickHouse argMax/argMin tuple ordering does not support COLLATE (S19).");
+        }
         return node.distinct ? restricted.distinct() : restricted;
       }
       // What depends on the order of rows is rebuilt so that its order is held to the frame's evidence (S1, L7). None of it
@@ -904,8 +910,8 @@ class Binder {
           const plainKeys = node.keys.every(([name, expr]) => expr.kind === "col" && expr.name === name);
           const checkCap = (measures: readonly Col[]): void => {
             if (b.fill.stalenessCap === undefined) return;
-            const bad = measures.find((col) => /^(array|map|opaque)$/.test(col.rt.kind));
-            if (bad) notYet(`Compiling resample() with stalenessCap on non-scalar measure ${bad.rt.text || bad.rt.kind} (${JSON.stringify(bad.name)})`, "ClickHouse cannot make an Array, Map, or Tuple column Nullable.");
+            const bad = measures.find((col) => /^(array|map|tuple|json|opaque)$/.test(col.rt.kind));
+            if (bad) notYet(`Compiling resample() with stalenessCap on non-scalar measure ${bad.rt.text || bad.rt.kind} (${JSON.stringify(bad.name)})`, "ClickHouse cannot make an Array, Map, Tuple, or JSON column Nullable.");
           };
           if (plainKeys) {
             const resampled = frame.resample(stepText, {
@@ -1020,11 +1026,11 @@ class Binder {
             if (typeof merged === "string") notYet(`Compiling a full join on the key ${JSON.stringify(key)}, which is ${mine.text} on the left and ${theirs.text} on the right`, merged);
           }
         }
-        // The server makes no array, map or tuple NULL where no row met it: what S8 gives one waits for the owner (#194).
-        const heldRight = (node.how === "left" || node.how === "full") && right.cols.find((col) => !node.on.includes(col.name) && /^(array|map|opaque)$/.test(col.rt.kind));
-        if (heldRight) notYet(`Compiling a ${node.how} join that carries ${heldRight.rt.text} from its right side, as the column ${JSON.stringify(heldRight.name)}`, "Select only the right-side columns needed, or use an inner join: ClickHouse cannot make Array, Map, or Tuple columns Nullable on unmatched rows (S8, https://github.com/DevinRB/chdf/issues/194).");
-        const heldLeft = node.how === "full" && frame.cols.find((col) => !node.on.includes(col.name) && /^(array|map|opaque)$/.test(col.rt.kind));
-        if (heldLeft) notYet(`Compiling a full join that carries ${heldLeft.rt.text} from its left side, as the column ${JSON.stringify(heldLeft.name)}`, "Select only the left-side columns needed, or use an inner join: ClickHouse cannot make Array, Map, or Tuple columns Nullable on unmatched rows (S8, https://github.com/DevinRB/chdf/issues/194).");
+        // The server makes no array, map, tuple or JSON NULL where no row met it: what S8 gives one waits for the owner (#194).
+        const heldRight = (node.how === "left" || node.how === "full") && right.cols.find((col) => !node.on.includes(col.name) && /^(array|map|tuple|json|opaque)$/.test(col.rt.kind));
+        if (heldRight) notYet(`Compiling a ${node.how} join that carries ${heldRight.rt.text} from its right side, as the column ${JSON.stringify(heldRight.name)}`, "Select only the right-side columns needed, or use an inner join: ClickHouse cannot make Array, Map, Tuple, or JSON columns Nullable on unmatched rows (S8, https://github.com/DevinRB/chdf/issues/194).");
+        const heldLeft = node.how === "full" && frame.cols.find((col) => !node.on.includes(col.name) && /^(array|map|tuple|json|opaque)$/.test(col.rt.kind));
+        if (heldLeft) notYet(`Compiling a full join that carries ${heldLeft.rt.text} from its left side, as the column ${JSON.stringify(heldLeft.name)}`, "Select only the left-side columns needed, or use an inner join: ClickHouse cannot make Array, Map, Tuple, or JSON columns Nullable on unmatched rows (S8, https://github.com/DevinRB/chdf/issues/194).");
         // An inner, left or full join whose right side has no uniqueness evidence for its keys is advised so (S7): an expect of 1:1 or m:1,
         // a validation, or what the right side proves or its roles say (§8.4). A semi or an anti join repeats no row (decision 0051).
         if (this.#advice && (node.how === "inner" || node.how === "left" || node.how === "full") && node.expect !== "1:1" && node.expect !== "m:1" && !node.validate && !meets(node, proofOf(right), factsOf(right))) {
@@ -1057,9 +1063,16 @@ class Binder {
               ? []
               : node.tieBreak.map((k) => {
                   if (sidesOf(k.expr).has("left")) fail("E-NAME", "asofJoin tieBreak may only reference columns of the right side.");
-                  return { by: this.ex(k.expr, right.c, false), dir: k.dir, nulls: k.nulls };
+                  const by = this.ex(k.expr, right.c, false);
+                  if (k.collate !== undefined && by.rt.kind !== "string" && by.rt.kind !== "any") {
+                    fail("E-TYPE", `collate (${JSON.stringify(k.collate)}) requires a String sort key, not ${by.rt.text || by.rt.kind} (S19).`);
+                  }
+                  return { by, dir: k.dir, nulls: k.nulls, ...(k.collate === undefined ? {} : { collate: k.collate }) };
                 }),
           );
+          if (boundKeys.some((k) => k.collate !== undefined)) {
+            notYet("Compiling asofJoin() with collate in tieBreak", "ClickHouse argMax/argMin tuple ordering does not support COLLATE (S19).");
+          }
           for (let i = 1; i < boundKeys.length; i++) {
             const k = boundKeys[i]!;
             if (k.dir !== boundKeys[0]!.dir && !(/^(int|float|decimal|bool|date|time|enum)$/.test(k.by.rt.kind) || k.by.rt.text === "IPv4")) {
@@ -1100,8 +1113,8 @@ class Binder {
           const meanwhile = joinKeys(mine, theirs);
           if (typeof meanwhile === "string") notYet(`Compiling an as-of join on the key ${JSON.stringify(key)}, which is ${mine.text === theirs.text ? mine.text : `${mine.text} on the left and ${theirs.text} on the right`}`, meanwhile);
         }
-        const held = node.how === "left" && right.cols.find((col) => !node.on.includes(col.name) && /^(array|map|opaque)$/.test(col.rt.kind));
-        if (held) notYet(`Compiling a left as-of join that carries ${held.rt.text} from its right side, as the column ${JSON.stringify(held.name)}`, "Select only the right-side columns needed, or use an inner join: ClickHouse cannot make Array, Map, or Tuple columns Nullable on unmatched rows (S8, https://github.com/DevinRB/chdf/issues/194).");
+        const held = node.how === "left" && right.cols.find((col) => !node.on.includes(col.name) && /^(array|map|tuple|json|opaque)$/.test(col.rt.kind));
+        if (held) notYet(`Compiling a left as-of join that carries ${held.rt.text} from its right side, as the column ${JSON.stringify(held.name)}`, "Select only the right-side columns needed, or use an inner join: ClickHouse cannot make Array, Map, Tuple, or JSON columns Nullable on unmatched rows (S8, https://github.com/DevinRB/chdf/issues/194).");
         if (node.tieBreak !== "unique" && !asofPicksUnique(node, proofOf(right), factsOf(right))) {
           this.fallbackTieBreak.add(node);
           if (this.#advice) {
@@ -1145,7 +1158,11 @@ class Binder {
             );
           }
         }
-        return frame.latestBy({ key: keyNames, orderBy: orderKeys });
+        const built = frame.latestBy({ key: keyNames, orderBy: orderKeys });
+        if (orderKeys.some((k) => k.collate !== undefined)) {
+          notYet("Compiling latestBy() with collate in orderBy", "ClickHouse argMax/argMin tuple ordering does not support COLLATE (S19).");
+        }
+        return built;
       }
       case "explode":
         return frame.explode(node.column, { as: node.as, outer: node.outer });

@@ -1149,7 +1149,7 @@ export class UnopenedTable {
 }
 
 for (const name of [
-  "col", "filter", "select", "drop", "rename", "assign", "sortBy", "limit", "limitBy", "distinct", "distinctValues",
+  "col", "filter", "select", "drop", "rename", "assign", "explode", "sortBy", "limit", "limitBy", "distinct", "distinctValues",
   "valueCounts", "nanToNull", "last", "groupBy", "agg", "resample", "join", "leftJoin", "semiJoin", "antiJoin",
   "asofJoin", "union", "latestBy", "pipe", "final", "tap", "untyped", "typed", "cached", "bind", "expect", "withRoles",
   "checkCausal", "sql", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "scalar",

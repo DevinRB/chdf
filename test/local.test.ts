@@ -1404,5 +1404,41 @@ test("§5.1, §5.2, §5.7, S19 [fixture]: toLocal() supports Wave C3 explode(), 
   );
 });
 
+test("§5.7, L8 [fixture]: H2 P1 LocalFrame.explode() rejects duplicate target column with E-DUPCOL and jsonPath() guards Object.prototype keys (#437)", async () => {
+  const { fromRows } = await import("../src/io.ts");
+  const tbl = fromRows(
+    [{ id: 1, sym: "A", tags: ["x", "y"], raw: '{"name":"Ada","nested":{"v":42}}' }],
+    { columns: { id: t.Int32, sym: t.String, tags: t.Array(t.String), raw: t.String } },
+  );
+
+  // explode() with `as` matching another existing column must throw E-DUPCOL (matching Frame.explode),
+  // whereas replacing the source column in place (`as: "tags"` or omitted) succeeds.
+  assert.throws(
+    () => toLocal(tbl).explode("tags", { as: "sym" }),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-DUPCOL",
+  );
+  const inPlace = toLocal(tbl).explode("tags").select("id", "tags").collect();
+  assert.deepEqual([...inPlace.rows()].map((r) => ({ ...r })), [
+    { id: 1, tags: "x" },
+    { id: 1, tags: "y" },
+  ]);
+
+  // jsonPath() must NOT leak Object.prototype properties ("toString", "constructor", "valueOf", "hasOwnProperty").
+  const protoProbe = toLocal(tbl)
+    .assign((r) => ({
+      ts: r.raw.jsonPath("toString", t.String),
+      ctor: r.raw.jsonPath("constructor", t.String),
+      vo: r.raw.jsonPath("valueOf", t.String),
+      nestedProto: r.raw.jsonPath("nested.toString", t.String),
+      real: r.raw.jsonPath("nested.v", t.Int64),
+    }))
+    .select("ts", "ctor", "vo", "nestedProto", "real")
+    .collect();
+  assert.deepEqual([...protoProbe.rows()].map((r) => ({ ...r })), [
+    { ts: null, ctor: null, vo: null, nestedProto: null, real: 42n },
+  ]);
+});
+
+
 
 

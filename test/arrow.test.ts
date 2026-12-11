@@ -772,4 +772,124 @@ test("L4, L10 [fixture]: H1 P2 createArrowBatchDecoder replaces DictionaryBatch 
   assert.deepEqual([out2[2]!.col("s").get(0), out2[2]!.col("s").get(1)], ["epsilon", "zeta"]);
 });
 
+test("L4, L10, L13 [fixture]: H2 P0-7 Zstd/LZ4 OOM bomb guards, 128 KiB per-block regenerated limit, and skippable-only expectedSize check (#437)", async () => {
+  // 1. 9-byte truncated Zstd header claiming frameContentSize = 256 MiB (0x10000000) must fail
+  //    with E-STREAM-TRUNCATED WITHOUT eagerly allocating 256 MiB!
+  const zstdBombHeader = new Uint8Array([
+    0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
+    0xa0, // fcsFlag=2 (4-byte FCS), singleSegment=1 (no window descriptor)
+    0x00, 0x00, 0x00, 0x10, // FCS = 268,435,456 (256 MiB)
+  ]);
+  const beforeAb = process.memoryUsage().arrayBuffers;
+  for (let i = 0; i < 8; i++) {
+    assert.throws(
+      () => decompressZstd(zstdBombHeader),
+      (err: unknown) => err instanceof ChdfError && err.code === "E-STREAM-TRUNCATED",
+    );
+  }
+  const deltaAb = process.memoryUsage().arrayBuffers - beforeAb;
+  assert.ok(deltaAb < 32 * 1024 * 1024, `expected bounded lazy pre-allocation, got arrayBuffers delta ${deltaAb}`);
+
+  // 2. Zstd compressed block with 20-bit RLE literal regenSize > 128 KiB (e.g., 200,000 bytes) fails cleanly.
+  const regen = 200_000;
+  const lh0 = 0x01 | (0x03 << 2) | ((regen & 0x0f) << 4); // litType=1 (RLE), sizeFmt=3 (20-bit)
+  const lh1 = (regen >>> 4) & 0xff;
+  const lh2 = (regen >>> 12) & 0xff;
+  const compPayload = new Uint8Array([lh0, lh1, lh2, 0x41, 0x00]); // RLE 'A' + 0 sequences
+  const bh = (compPayload.length << 3) | (2 << 1) | 1; // lastBlock=1, blockType=2 (Compressed)
+  const zstdBigRleLit = new Uint8Array([
+    0x28, 0xb5, 0x2f, 0xfd,
+    0x00, 0x00, // non-single-segment, no FCS, window descriptor 0
+    bh & 0xff, (bh >>> 8) & 0xff, (bh >>> 16) & 0xff,
+    ...compPayload,
+  ]);
+  assert.throws(
+    () => decompressZstd(zstdBigRleLit),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-STREAM-TRUNCATED" && /128 KiB/.test(err.message),
+  );
+
+  // 3. Zstd compressed block whose sequence output exceeds 128 KiB (RFC 8878 §3.1.1.2) fails cleanly.
+  //    2 raw literals ('AA'), 2 sequences with RLE FSE tables: LL=1 (litLen=1, 0 bits), OF=0 (ofVal=1 -> rep[0]=1, 0 bits),
+  //    ML=52 (base 65539, 16 extra bits = 0) -> seq 1 emits 1+65539=65540 bytes, seq 2 attempts 1+65539 -> 131080 > 131072!
+  const seqBlock = new Uint8Array([
+    (2 << 3) | 0, // raw literals, sizeFmt=0, regenSize=2
+    0x41, 0x41, // "AA"
+    2, // numSeq = 2
+    (1 << 6) | (1 << 4) | (1 << 2), // LL=RLE, OF=RLE, ML=RLE
+    1, // LL RLE sym = 1 (litLen = 1, 0 bits)
+    0, // OF RLE sym = 0 (ofVal = 1 -> rep[0] = 1, 0 bits)
+    52, // ML RLE sym = 52 (base 65539, 16 extra bits)
+    0, 0, 0, 0, 1, // 32 zero bits (2 * 16 extra bits) + sentinel bit
+  ]);
+  const bhSeq = (seqBlock.length << 3) | (2 << 1) | 1;
+  const zstdBigBlock = new Uint8Array([
+    0x28, 0xb5, 0x2f, 0xfd,
+    0x00, 0x00,
+    bhSeq & 0xff, (bhSeq >>> 8) & 0xff, (bhSeq >>> 16) & 0xff,
+    ...seqBlock,
+  ]);
+  assert.throws(
+    () => decompressZstd(zstdBigBlock),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-STREAM-TRUNCATED" && /128 KiB/.test(err.message),
+  );
+
+  // 4. Skippable-only Zstd input must STILL enforce expectedSize (not return early!).
+  const skippableOnly = new Uint8Array([0x50, 0x2a, 0x4d, 0x18, 0x02, 0x00, 0x00, 0x00, 0xaa, 0xbb]);
+  assert.equal(decompressZstd(skippableOnly).length, 0);
+  assert.equal(decompressZstd(skippableOnly, 0).length, 0);
+  assert.throws(
+    () => decompressZstd(skippableOnly, 100),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-STREAM-TRUNCATED",
+  );
+
+  // 5. LZ4 Frame OOM bombs: ensure decodeLz4Frame caps output at 256 MiB (LZ4_MAX_OUT) and rejects forged headers.
+  //    Trigger codec registration first via a tiny ArrowStream call, then invoke the registered LZ4_FRAME decoder.
+  const { CompressionType, getCompressionCodec } = await import("@uwdata/flechette");
+  const lz4Codec = getCompressionCodec(CompressionType.LZ4_FRAME);
+  assert.ok(lz4Codec, "LZ4_FRAME codec should be registered");
+
+  // 5a. Forged LZ4 header claiming 512 MiB contentSize
+  const lz4HugeHdr = new Uint8Array(15);
+  const dv = new DataView(lz4HugeHdr.buffer);
+  dv.setUint32(0, 0x184d2204, true); // LZ4 magic
+  lz4HugeHdr[4] = 0x48; // FLG: version=01, B.Indep=0, C.Size=1
+  lz4HugeHdr[5] = 0x70; // BD
+  dv.setBigUint64(6, BigInt(512 * 1024 * 1024), true); // 512 MiB
+  lz4HugeHdr[14] = 0x00; // HC
+  assert.throws(
+    () => lz4Codec.decode(lz4HugeHdr, 512 * 1024 * 1024),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-STREAM-TRUNCATED",
+  );
+
+  // 5b. Real LZ4 decompression bomb (small compressed payload expanding > 256 MiB via repeat-offset match loops)
+  //     One LZ4 block: 1 literal byte ('A'), then ~4096 match-length 255-extension bytes (4096 * 255 > 1 MiB per sequence),
+  //     repeated across 260 blocks -> > 260 MiB output from ~1 MB compressed!
+  const seqBytes = new Uint8Array(1 + 1 + 2 + 4120); // token(1 lit, 15+ match) + 'A' + offset=1 + 4120 bytes of 0xFF + 0x00
+  seqBytes[0] = 0x1f; // litLen=1, matchLen=15+4
+  seqBytes[1] = 0x41; // 'A'
+  seqBytes[2] = 0x01; seqBytes[3] = 0x00; // offset = 1
+  seqBytes.fill(0xff, 4, 4 + 4119); // 4119 * 255 = 1,050,345 bytes (~1 MiB per block)
+  seqBytes[4 + 4119] = 0x00;
+  const blockCount = 260;
+  const lz4Bomb = new Uint8Array(7 + blockCount * (4 + seqBytes.length) + 4);
+  const bdv = new DataView(lz4Bomb.buffer);
+  bdv.setUint32(0, 0x184d2204, true);
+  lz4Bomb[4] = 0x40; // FLG: no content size, dependent blocks
+  lz4Bomb[5] = 0x70;
+  lz4Bomb[6] = 0x00;
+  let pos = 7;
+  for (let i = 0; i < blockCount; i++) {
+    bdv.setUint32(pos, seqBytes.length, true);
+    pos += 4;
+    lz4Bomb.set(seqBytes, pos);
+    pos += seqBytes.length;
+  }
+  bdv.setUint32(pos, 0, true); // end mark
+  assert.throws(
+    () => lz4Codec.decode(lz4Bomb, 270 * 1024 * 1024),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-STREAM-TRUNCATED" && /safety limit/.test(err.message),
+  );
+});
+
+
 

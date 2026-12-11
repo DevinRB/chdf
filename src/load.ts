@@ -106,8 +106,28 @@ function specOfText(text: string): TypeSpecImpl | undefined {
   }
   if (name === "Tuple") {
     const parts = splitTypeArgs(inside);
-    const items = parts.map(specOfText);
-    return items.length && !items.includes(undefined) ? call(...items) : undefined;
+    let named = false;
+    const canonParts: string[] = [];
+    const items: (TypeSpecImpl | undefined)[] = parts.map((part) => {
+      const fm = /^([A-Za-z_][A-Za-z0-9_]*) (.+)$/s.exec(part);
+      if (fm) {
+        const inner = specOfText(fm[2]!);
+        if (inner && inner.text === fm[2]) {
+          named = true;
+          canonParts.push(`${fm[1]!} ${inner.text}`);
+          return inner;
+        }
+      }
+      const inner = specOfText(part);
+      if (inner) canonParts.push(inner.text);
+      return inner;
+    });
+    if (!items.length || items.includes(undefined)) return undefined;
+    const made = call(...items);
+    if (!made) return undefined;
+    if (!named) return made;
+    const canon = `Tuple(${canonParts.join(", ")})`;
+    return canon === text ? Object.freeze({ text, rt: Object.freeze({ ...made.rt, text }) }) : undefined;
   }
   if (/^Enum(8|16)$/.test(name)) {
     const members: [string, number][] = [];

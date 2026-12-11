@@ -177,9 +177,13 @@ export function specOf(d: ChDtype): TypeSpecImpl | undefined {
     case "array": return of("Array", d.item);
     case "map": return of("Map", d.key, d.value);
     case "tuple": {
-      if (d.elements.length === 0 || d.elements.some((el) => el.name !== undefined)) return undefined;
+      if (d.elements.length === 0 || d.elements.some((el) => el.name !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(el.name))) return undefined;
       const inner = d.elements.map((el) => specOf(el.dtype));
-      return inner.includes(undefined) ? undefined : t.Tuple(...(inner as TypeSpecImpl[]));
+      if (inner.includes(undefined)) return undefined;
+      const base = t.Tuple(...(inner as TypeSpecImpl[]));
+      if (d.elements.every((el) => el.name === undefined)) return base;
+      const text = `Tuple(${d.elements.map((el, i) => (el.name !== undefined ? `${el.name} ${inner[i]!.text}` : inner[i]!.text)).join(", ")})`;
+      return Object.freeze({ text, rt: Object.freeze({ ...base.rt, text }) });
     }
     case "opaque":
       return d.text === "JSON" ? t.JSON : undefined;

@@ -467,6 +467,19 @@ test("§5.4, S1, S8 [fixture]: formulas support typed null literals, isNull(), n
     planHash(ev.select((r) => ({ f: lit(null, t.Float64).fillNull(r.price) })).toIR()),
   );
 
+  // str.concat(null, symbol) is symmetric with str.concat(symbol, null) (H2 P2, #437).
+  assert.equal(
+    planHash(ev.select({ s1: expr`str.concat(null, symbol)`, s2: expr`str.concat(null, null)` }).toIR()),
+    planHash(
+      ev
+        .select((r) => ({
+          s1: lit(null, t.String).str.concat(r.symbol),
+          s2: lit(null, t.String).str.concat(lit(null, t.String)),
+        }))
+        .toIR(),
+    ),
+  );
+
   // Refusals: standalone null, comparisons against null (S1), and non-scalar null (S8).
   assert.throws(() => ev.select({ bad: expr`null` }), (e: ChdfError) => e.code === "E-TYPE");
   assert.throws(() => ev.filter(where`fee = null`), (e: ChdfError) => e.code === "E-TYPE" && /isNull\(\)/.test(e.message));
@@ -476,4 +489,5 @@ test("§5.4, S1, S8 [fixture]: formulas support typed null literals, isNull(), n
   assert.throws(() => ev.select({ bad: expr`fillNull(fee)` }), (e: ChdfError) => e.code === "E-TYPE");
   assert.throws(() => ev.select({ bad: expr`fillNull(null, tags)` }), (e: ChdfError) => e.code === "E-TYPE");
 });
+
 

@@ -1399,5 +1399,77 @@ test("§5.1, §5.2, S11, S19, L8 [fixture]: Wave C3 SQL lowering, source maps, a
   assert.equal(code(() => asc("sym", { collate: "bad-name" as never })), "E-TYPE");
 });
 
+test("S8, S19 [fixture]: H2 P1 Tuple/JSON composite join/resample/latestBy guards and S19 collate E-CAPABILITY in argMax/argMin lowerings (#437)", async () => {
+  const { canonicalize, catalog, loadPlan } = await import("../src/index.ts");
+  const left = tableRef("market", "h2_l", {
+    id: t.UInt32,
+    ts: t.DateTime64(3, "UTC"),
+    sym: t.String,
+    tup: t.Tuple(t.String, t.Int64),
+    doc: t.JSON,
+  }).withRoles({ entityKeys: ["id"], uniqueKeys: true });
+  const rightTup = tableRef("market", "h2_rt", {
+    id: t.UInt32,
+    ts: t.DateTime64(3, "UTC"),
+    sym: t.String,
+    rtup: t.Tuple(t.String, t.Int64),
+  }).withRoles({ entityKeys: ["id"], uniqueKeys: true });
+  const rightJson = tableRef("market", "h2_rj", {
+    id: t.UInt32,
+    ts: t.DateTime64(3, "UTC"),
+    sym: t.String,
+    rdoc: t.JSON,
+  }).withRoles({ entityKeys: ["id"], uniqueKeys: true });
+
+  // S8: leftJoin / fullJoin / left asofJoin carrying Tuple or JSON must cleanly reject with E-CAPABILITY.
+  assert.equal(code(() => left.select("id", "ts").leftJoin(rightTup.select("id", "rtup"), { on: "id" }).sql()), "E-CAPABILITY");
+  assert.equal(code(() => left.select("id", "ts").leftJoin(rightJson.select("id", "rdoc"), { on: "id" }).sql()), "E-CAPABILITY");
+  assert.equal(code(() => left.select("id", "ts").join(rightTup.select("id", "rtup"), { on: "id", how: "full" }).sql()), "E-CAPABILITY");
+  assert.equal(code(() => left.select("id", "tup").join(rightTup.select("id", "sym"), { on: "id", how: "full" }).sql()), "E-CAPABILITY");
+  assert.equal(code(() => left.select("id", "doc").join(rightJson.select("id", "sym"), { on: "id", how: "full" }).sql()), "E-CAPABILITY");
+  assert.equal(code(() => left.select("id", "ts").asofJoin(rightTup.select("id", "ts", "rtup"), { on: "id", time: ["ts", "ts"], how: "left", tieBreak: "unique" }).sql()), "E-CAPABILITY");
+  assert.equal(code(() => left.select("id", "ts").asofJoin(rightJson.select("id", "ts", "rdoc"), { on: "id", time: ["ts", "ts"], how: "left", tieBreak: "unique" }).sql()), "E-CAPABILITY");
+
+  // S8: resample with stalenessCap on Tuple/JSON measure must reject with E-CAPABILITY.
+  assert.equal(
+    code(() => left.resample("1h", { on: "ts", fill: { policy: "locf", stalenessCap: "2h" } }).agg((r) => ({ lastTup: r.tup.last({ orderBy: ["ts", "id"] }) })).sql()),
+    "E-CAPABILITY",
+  );
+  assert.equal(
+    code(() => left.resample("1h", { on: "ts", fill: { policy: "locf", stalenessCap: "2h" } }).agg((r) => ({ lastDoc: r.doc.last({ orderBy: ["ts", "id"] }) })).sql()),
+    "E-CAPABILITY",
+  );
+
+  // S8: latestBy and inner asofJoin carrying Tuple/JSON must NOT wrap them in assumeNotNull(tupleElement(...)).
+  const lbSql = left.latestBy({ key: "sym", orderBy: ["ts", "id"] }).sql().sql;
+  assert.doesNotMatch(lbSql, /assumeNotNull\(tupleElement\([^)]+, 4\)\)/);
+  assert.doesNotMatch(lbSql, /assumeNotNull\(tupleElement\([^)]+, 5\)\)/);
+  const innerAsofSql = left
+    .select("id", "ts")
+    .asofJoin(rightTup, { on: "id", time: ["ts", "ts"], how: "inner", tieBreak: "sym" })
+    .sql().sql;
+  assert.doesNotMatch(innerAsofSql, /assumeNotNull\(tupleElement\(_chdf_\d+\.`_chdf_mr`\[1\], 4\)\)/);
+
+  // S19: collate in latestBy, first, last, ewm, and asofJoin(tieBreak) must reject with E-CAPABILITY (never silently drop).
+  assert.equal(code(() => left.latestBy({ key: "id", orderBy: [{ by: "sym", collate: "en" }, "id"] }).sql()), "E-CAPABILITY");
+  assert.equal(code(() => left.groupBy("id").agg((r) => ({ x: r.sym.first({ orderBy: [{ by: "sym", collate: "en" }, "id"] }) })).sql()), "E-CAPABILITY");
+  assert.equal(code(() => left.groupBy("id").agg((r) => ({ x: r.sym.last({ orderBy: [{ by: "sym", collate: "en" }, "id"] }) })).sql()), "E-CAPABILITY");
+  assert.equal(code(() => left.groupBy("id").agg((r) => ({ x: r.id.ewm({ halflife: { rows: 2 }, orderBy: [{ by: "sym", collate: "en" }, "id"] }) })).sql()), "E-CAPABILITY");
+  const asofBase = left.select("id", "ts").asofJoin(rightTup.select("id", "ts", "sym"), { on: "id", time: ["ts", "ts"], tieBreak: "sym" });
+  const asofCollateIr = JSON.parse(canonicalize(asofBase.toIR()));
+  asofCollateIr.root.tieBreak[0].collate = "en";
+  const { snapshotOf, table } = await import("./snapshots.ts");
+  const catAsof = catalog(
+    snapshotOf([
+      table("market", "h2_l", [["id", "UInt32"], ["ts", "DateTime64(3, 'UTC')"]]),
+      table("market", "h2_rt", [["id", "UInt32"], ["ts", "DateTime64(3, 'UTC')"], ["sym", "String"]]),
+    ]),
+  );
+  assert.equal(code(() => catAsof.frame(loadPlan(asofCollateIr, { mode: "safe" })).sql()), "E-CAPABILITY");
+  // Non-String collate in tieBreak / latestBy still fails E-TYPE.
+  assert.equal(code(() => left.latestBy({ key: "id", orderBy: [{ by: "id", collate: "en" }] }).sql()), "E-TYPE");
+});
+
+
 
 
