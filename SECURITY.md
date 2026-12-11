@@ -24,6 +24,7 @@ For browser applications on public origins, seal reviewed queries at build time 
 - **`chdf seal --target handlers`** emits ClickHouse predefined HTTP handler definitions (`handlers.xml`).
 - **`chdf seal --target endpoints`** emits route specifications (`endpoints.json`) for an application gateway or proxy.
 - **`chdf seal --target views`** emits `SQL SECURITY DEFINER` views (`views.sql`) paired with a restricted reader role.
+- **`chdf seal --target mv`** (`synthesizeMv()`, [decision 0143](decisions/0143-offline-materialized-view-synthesis.md)) synthesizes offline `AggregatingMergeTree` + `MATERIALIZED VIEW` DDL (`mv.sql`, with commented backfill SQL), L9-normalized `...Merge()` rollup read queries (`mv-reads.sql`), and a `CatalogSnapshot` (`mv-catalog.json`) for administrators to review and apply out-of-band.
 
 Clients then import only `@chdf/chdf/sealed` (~`30.4 kB` gzipped), which contains no SQL generator, compiler, or Arrow codec (apps can opt into Arrow via `@chdf/chdf/arrow`), executes only content-addressed SHA-256 query hashes from `manifest.json`, and requires no direct ClickHouse credentials in browser code. When `--public-origin` is enabled, sealing enforces stricter checks on raw SQL and warns on frequency-disclosure queries unless explicitly acknowledged.
 
@@ -70,4 +71,4 @@ When exposing `createModel()` to dashboards or untrusted AI agents ([decision 01
 
 ### Read-only runtime scope
 
-`chdf` never executes DDL or write statements at runtime. `chdf seal` writes static configuration and DDL files to disk for administrators to review and apply out-of-band.
+`chdf` never executes DDL or write statements at runtime. `chdf seal` (including `chdf seal --target mv` / `mv.sql`) writes static configuration and DDL files to disk for administrators to review and apply out-of-band.

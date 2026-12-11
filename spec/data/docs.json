@@ -782,14 +782,19 @@
       "example": "parseSource(src, { mode: \"safe\" })"
     },
     "seal": {
-      "summary": "Freeze named frames into a v1.0 SHA-256 manifest, server artifact, and optional detached HMAC signature (`chdf/seal`).",
-      "signature": "seal(queries, { target, snapshot?, parameterOptions?, signKey?, signKeyId? })",
+      "summary": "Freeze named frames into a v1.0 SHA-256 manifest, server artifact (`handlers`/`endpoints`/`views`/`direct`/`mv`), and optional detached HMAC signature (`chdf/seal`).",
+      "signature": "seal(queries, { target, snapshot?, parameterOptions?, mvDatabase?, signKey?, signKeyId? })",
       "example": "seal({ topSales: frame }, { target: \"handlers\", signKey: secret, signKeyId: \"prod-1\" })"
     },
     "pruneHashes": {
       "summary": "Identify retired sealed query hashes safe to drop after a deployment (`chdf/seal`).",
       "signature": "pruneHashes(manifests, deployedHashes)",
       "example": "pruneHashes([manifest], deployed)"
+    },
+    "synthesizeMv": {
+      "summary": "Synthesize offline ClickHouse `AggregatingMergeTree` + `MATERIALIZED VIEW` DDL and L9-normalized `...Merge()` rollup read SQL from an aggregation frame (`chdf/seal`).",
+      "signature": "synthesizeMv(frame, { database?, tableName?, viewName?, partitionBy?, orderBy?, catalog?, onCluster? }?)",
+      "example": "const mv = synthesizeMv(frame, { database: \"rollups\", partitionBy: \"toYYYYMM(ts)\" })"
     },
     "migrateManifest": {
       "summary": "Validate and migrate a legacy `0.5` or frozen `1.0` sealed manifest to canonical v1.0 shape (`@chdf/chdf/sealed`).",

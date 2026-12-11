@@ -152,6 +152,7 @@ const elsewhere: Record<string, { readonly entry: string; readonly group: string
   createSealedHandler: { entry: "chdf/sealed", group: "Catalog and connection", exports: sealedEntry },
   seal: { entry: "chdf/seal", group: "Catalog and connection", exports: sealEntry },
   pruneHashes: { entry: "chdf/seal", group: "Catalog and connection", exports: sealEntry },
+  synthesizeMv: { entry: "chdf/seal", group: "Catalog and connection", exports: sealEntry },
 };
 /** Namespaces whose members are counted one by one, so the namespace itself is not. */
 const namespaces = new Set(["t", "law", "build", "ts", "exact"]);

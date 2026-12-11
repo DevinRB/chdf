@@ -1,0 +1,1222 @@
+// Offline AggregatingMergeTree & MATERIALIZED VIEW DDL synthesis (spec §12.5, ADR 0143).
+// Imported ONLY by `src/seal.ts` (`@chdf/chdf/seal`) — never by `src/index.ts` or `src/sealed.ts`.
+// Zero `node:*` imports, 100% L10-pure, emits administrator-applied DDL text only (never executes DDL at runtime).
+
+import type {
+  AnyFrame,
+  BoundParam,
+  Catalog,
+  ColumnInfo,
+  MvSynthesisOptions,
+  MvSynthesisResult,
+  TableInfo,
+} from "../spec/contracts.ts";
+import { bind, compile } from "./bind.ts";
+import { ident, typeText } from "./classify.ts";
+import { civilDate, instantWire, parseDtype } from "./dtype.ts";
+import { fail } from "./errors.ts";
+import {
+  arithmeticType,
+  bucketRt,
+  magnitude,
+  sumType,
+  type Node,
+} from "./expr.ts";
+import { Fr, frameFromNode, isFrame } from "./frame.ts";
+import type { Bucket, Named, PlanNode } from "./plan.ts";
+import { quote, sourceKey, type Col, type Compiled } from "./sql.ts";
+import { takes } from "./takes.ts";
+import { FLOAT, UINT64, nullable, t, type RType } from "./types.ts";
+
+const escapeSqlString = (s: string): string =>
+  s.replace(/[\\\t\n\r\0\b\f']/g, (c) => ({ "\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r", "\0": "\\0", "\b": "\\b", "\f": "\\f", "'": "\\'" })[c]!);
+
+const escapeRegex = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Convert an author-baked canonical `BoundParam` into a strict ClickHouse typed SQL literal (L5, L8). */
+export function bakedLiteralSql(type: string, value: BoundParam["value"]): string {
+  const cleanType = typeText(type);
+  if (value === null) return `CAST(NULL AS ${cleanType})`;
+  if (/^Array\(Tuple\(/.test(cleanType) && typeof value === "string") {
+    return `CAST(${value} AS ${cleanType})`;
+  }
+  const arrayMatch = /^Array\((.*)\)$/.exec(cleanType);
+  if (Array.isArray(value)) {
+    const itemType = arrayMatch ? arrayMatch[1]! : cleanType;
+    const items = value.map((el) => bakedLiteralSql(itemType, el as BoundParam["value"]));
+    return `CAST([${items.join(", ")}] AS ${cleanType})`;
+  }
+  const s = String(value);
+  if (cleanType === "Bool" || cleanType === "Nullable(Bool)") {
+    return `CAST(${s === "true" ? "true" : "false"} AS ${cleanType})`;
+  }
+  const dt64 = /^(?:Nullable\()?DateTime64\((\d)/.exec(cleanType);
+  if (dt64) {
+    const formatted = instantWire(BigInt(s), Number(dt64[1]));
+    return `CAST('${escapeSqlString(formatted)}' AS ${cleanType})`;
+  }
+  if (/^(?:Nullable\()?DateTime\b/.test(cleanType)) {
+    const formatted = instantWire(BigInt(s), 0);
+    return `CAST('${escapeSqlString(formatted)}' AS ${cleanType})`;
+  }
+  if (/^(?:Nullable\()?(?:Date|Date32)\)?$/.test(cleanType)) {
+    const formatted = civilDate(BigInt(s)).text;
+    return `CAST('${escapeSqlString(formatted)}' AS ${cleanType})`;
+  }
+  return `CAST('${escapeSqlString(s)}' AS ${cleanType})`;
+}
+
+/** Inline all author-baked literal parameters in a compiled SQL query (L8). */
+function inlineBakedParams(compiled: Compiled): string {
+  let sql = compiled.sql;
+  for (const p of compiled.params) {
+    const slot = `{${p.name}:${p.type}}`;
+    const literal = bakedLiteralSql(p.type, p.value);
+    sql = sql.replace(new RegExp(escapeRegex(slot), "g"), () => literal);
+  }
+  return sql;
+}
+
+const rtSqlType = (rt: RType): string => {
+  const base = rt.text;
+  if (!base) fail("E-TYPE", "synthesizeMv() requires fully resolved column types (got unknown type).");
+  return typeText(rt.nullable ? `Nullable(${base})` : base);
+};
+
+const identitySql = (sql: string, rt: RType): string => {
+  if (rt.kind !== "float") return sql;
+  const key = `if(isNaN(${sql}), nan, ${sql} + 0)`;
+  return rt.bits === 32 ? `toFloat32(${key})` : key;
+};
+
+const floatSql = (sql: string, rt: RType): { readonly sql: string; readonly rt: RType } =>
+  rt.kind === "int" || rt.kind === "decimal"
+    ? { sql: `toFloat64(${sql})`, rt: nullable(FLOAT, rt.nullable) }
+    : { sql, rt };
+
+const exactMeanSql = (sql: string, rt: RType): { readonly sql: string; readonly rt: RType } => {
+  const bits = rt.kind === "int" ? (rt.bits ?? 64) : 0;
+  if (bits < 32) return { sql, rt };
+  if (bits === 256) return { sql: `toFloat64(${sql})`, rt: nullable(FLOAT, rt.nullable) };
+  const wBits = bits === 128 ? 256 : 128;
+  const prefix = rt.signed === false ? "UInt" : "Int";
+  const widened = t[`${prefix}${wBits}` as "Int128"].rt;
+  return { sql: `to${prefix}${wBits}(${sql})`, rt: nullable(widened, rt.nullable) };
+};
+
+const PARTITION_FN_RE = /^(toYYYYMM|toYYYYMMDD|toYear|toMonth|toDate|toStartOfMonth|toStartOfYear|toStartOfDay|toStartOfHour|toStartOfWeek)\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)$/;
+const QUANTILE_P_RE = /^(?:0(?:\.\d+)?|1(?:\.0+)?)$/;
+
+const UNSUPPORTED_PLAN_KINDS = new Set([
+  "join",
+  "asofJoin",
+  "union",
+  "explode",
+  "distinct",
+  "limitBy",
+  "latestBy",
+  "view",
+  "inline",
+  "rawQuery",
+]);
+
+const SUPPORTED_KERNELS = new Set([
+  "count",
+  "sum",
+  "min",
+  "max",
+  "mean",
+  "nunique",
+  "wavg",
+  "quantile",
+  "var",
+  "std",
+  "cov",
+  "corr",
+]);
+
+/** Walk an arbitrary plan/expression AST iteratively (L13) and reject forbidden nodes in MV definitions. */
+function validateNoForbiddenExprs(root: PlanNode): void {
+  const todo: unknown[] = [root];
+  const seen = new WeakSet<object>();
+  while (todo.length) {
+    const cur = todo.pop();
+    if (cur === null || typeof cur !== "object" || seen.has(cur)) continue;
+    seen.add(cur);
+    const kind = (cur as { kind?: unknown }).kind;
+    if (kind === "param") {
+      const name = String((cur as { name?: unknown }).name ?? "");
+      fail(
+        "E-CAPABILITY",
+        `synthesizeMv() cannot synthesize a materialized view containing query parameter ${JSON.stringify(name)}: ClickHouse MATERIALIZED VIEW definitions forbid query parameters.`,
+      );
+    }
+    if (kind === "relativeTime") {
+      fail(
+        "E-CAPABILITY",
+        "synthesizeMv() cannot synthesize a materialized view containing relative time (ago()/now()/last()): materialized views evaluate at INSERT time.",
+      );
+    }
+    if (kind === "window" || kind === "shift") {
+      fail(
+        "E-CAPABILITY",
+        `synthesizeMv() does not support window or shift expressions (${kind}) in a materialized view.`,
+      );
+    }
+    if (kind === "raw" || kind === "call" || kind === "aggCall") {
+      fail(
+        "E-CAPABILITY",
+        `synthesizeMv() does not support raw SQL or opaque server call (${kind}) in a materialized view.`,
+      );
+    }
+    if (kind === "agg") {
+      const aggExpr = cur as Extract<Node, { kind: "agg" }>;
+      if (!SUPPORTED_KERNELS.has(aggExpr.kernel)) {
+        fail(
+          "E-CAPABILITY",
+          `synthesizeMv() does not support reduction ${aggExpr.kernel}() in an AggregatingMergeTree materialized view.`,
+        );
+      }
+      if (aggExpr.distinct && aggExpr.kernel !== "count" && aggExpr.kernel !== "min" && aggExpr.kernel !== "max") {
+        fail(
+          "E-CAPABILITY",
+          `synthesizeMv() does not support ${aggExpr.kernel}({ distinct: true }) in a materialized view.`,
+        );
+      }
+    }
+    for (const v of Array.isArray(cur) ? cur : Object.values(cur)) todo.push(v);
+  }
+}
+
+interface ExtractedSpine {
+  readonly scan: Extract<PlanNode, { kind: "scan" }>;
+  readonly agg: Extract<PlanNode, { kind: "aggregate" }>;
+  /** Post-aggregation nodes in bottom-to-top application order (closest to agg first). */
+  readonly postNodes: readonly PlanNode[];
+}
+
+/** Extract the supported linear spine: scan -> [pre row ops] -> aggregate -> [post ops]. */
+function extractSpine(root: PlanNode): ExtractedSpine {
+  const postTopDown: PlanNode[] = [];
+  let agg: Extract<PlanNode, { kind: "aggregate" }> | null = null;
+  let scan: Extract<PlanNode, { kind: "scan" }> | null = null;
+
+  let cur: PlanNode | undefined = root;
+  while (cur) {
+    if (UNSUPPORTED_PLAN_KINDS.has(cur.kind)) {
+      fail("E-CAPABILITY", `synthesizeMv() does not support ${cur.kind} in a materialized view definition.`);
+    }
+    if (cur.kind === "scan") {
+      if (cur.final) {
+        fail("E-CAPABILITY", "synthesizeMv() does not support final() scans in a materialized view definition.");
+      }
+      scan = cur;
+      break;
+    }
+    if (cur.kind === "aggregate") {
+      if (agg !== null) {
+        fail("E-CAPABILITY", "synthesizeMv() supports a single aggregation stage, not nested aggregations.");
+      }
+      if (cur.bucket && cur.bucket.fill.policy !== "none") {
+        fail(
+          "E-CAPABILITY",
+          `synthesizeMv() does not support resample({ fill: ${JSON.stringify(cur.bucket.fill.policy)} }); only fill: "none" is supported in a materialized view.`,
+        );
+      }
+      agg = cur;
+      cur = cur.source;
+      continue;
+    }
+    if (agg === null) {
+      postTopDown.push(cur);
+    } else {
+      if (cur.kind === "limit" || cur.kind === "sort") {
+        fail("E-CAPABILITY", `synthesizeMv() does not support ${cur.kind}() before aggregation in a materialized view.`);
+      }
+    }
+    cur = "source" in cur ? cur.source : undefined;
+  }
+
+  if (!scan) fail("E-CAPABILITY", "synthesizeMv() requires a table scan source.");
+  if (!agg) fail("E-CAPABILITY", "synthesizeMv() requires an aggregation (groupBy().agg(), agg(), or resample({ fill: 'none' }).agg()).");
+
+  return { scan, agg, postNodes: postTopDown.reverse() };
+}
+
+interface StateSlot {
+  readonly colName: string;
+  readonly stateType: string;
+  readonly outputType: string;
+  readonly stateSql: string;
+}
+
+interface LeafSynthesis {
+  readonly slots: readonly StateSlot[];
+  /**
+   * Either a direct SQL merge expression (producing `outRt` directly in the base rollup SELECT),
+   * OR a post-merge Node (e.g., `decimalDiv`) computed over two base-rollup helper columns!
+   */
+  readonly baseCols: readonly { readonly name: string; readonly mergeSql: string; readonly rt: RType }[];
+  readonly postNode: Node;
+  readonly outRt: RType;
+}
+
+/** Rewrite an aggregate measure expression, replacing every leaf `agg` node with a column ref produced by `onLeaf`. */
+function rewriteMeasureExpr(
+  root: Node,
+  onLeaf: (leaf: Extract<Node, { kind: "agg" }>) => Node,
+): { readonly rewritten: Node; readonly isDirectLeaf: boolean; readonly leafCount: number } {
+  if (root.kind === "agg") {
+    return { rewritten: onLeaf(root), isDirectLeaf: true, leafCount: 1 };
+  }
+  let leafCount = 0;
+  const walk = (node: Node): Node => {
+    if (node.kind === "agg") {
+      leafCount++;
+      return onLeaf(node);
+    }
+    switch (node.kind) {
+      case "unary": return Object.freeze({ ...node, arg: walk(node.arg) });
+      case "cast": return Object.freeze({ ...node, arg: walk(node.arg) });
+      case "as": return Object.freeze({ ...node, arg: walk(node.arg) });
+      case "bin": return Object.freeze({ ...node, lhs: walk(node.lhs), rhs: walk(node.rhs) });
+      case "decimalDiv": return Object.freeze({ ...node, num: walk(node.num), den: walk(node.den) });
+      case "in": return Object.freeze({ ...node, arg: walk(node.arg), values: Object.freeze(node.values.map(walk)) });
+      case "case":
+        return Object.freeze({
+          ...node,
+          branches: Object.freeze(node.branches.map(([w, th]) => Object.freeze([walk(w), walk(th)] as const))),
+          otherwise: node.otherwise ? walk(node.otherwise) : null,
+        });
+      case "at": return Object.freeze({ ...node, base: walk(node.base), key: walk(node.key) });
+      case "dictGet":
+        return Object.freeze({
+          ...node,
+          keys: Object.freeze(node.keys.map(walk)),
+          ...(node.default ? { default: walk(node.default) } : {}),
+        });
+      case "builtin": return Object.freeze({ ...node, args: Object.freeze(node.args.map(walk)) });
+      case "lambda": return Object.freeze({ ...node, body: walk(node.body) });
+      default: return node;
+    }
+  };
+  return { rewritten: walk(root), isDirectLeaf: false, leafCount };
+}
+
+/** Rebuild a post-agg plan node chain on top of a new base PlanNode (skipping annotate/expect already verified on the original plan). */
+function reattachPostNodes(base: PlanNode, postNodes: readonly PlanNode[]): PlanNode {
+  let cur = base;
+  for (const node of postNodes) {
+    if (node.kind === "annotate" || node.kind === "expect") continue;
+    cur = Object.freeze({ ...node, source: cur } as PlanNode);
+  }
+  return cur;
+}
+
+/** Extract the exact ClickHouse bucket expression from chdf's own `#resample` lowering for `fill: "none"`. */
+function compileBucketExpr(bucket: Bucket, onName: string, onColRt: RType): string {
+  const nonNullOnRt = nullable(onColRt, false);
+  const probeScan: PlanNode = Object.freeze({ kind: "scan", database: "_mv_probe", table: "_mv_s", final: false });
+  const probeAgg: PlanNode = Object.freeze({
+    kind: "aggregate",
+    source: probeScan,
+    keys: Object.freeze([]),
+    bucket: Object.freeze({
+      ...bucket,
+      on: Object.freeze({ kind: "col", name: onName }),
+    }),
+    measures: Object.freeze([
+      Object.freeze([
+        "_mv_c",
+        Object.freeze({ kind: "agg", kernel: "count", args: Object.freeze([]), options: Object.freeze({}), where: null, distinct: false }),
+      ] as const),
+    ]),
+    dropNullKeys: false,
+  });
+  const sources = new Map<string, readonly Col[]>([
+    [sourceKey("_mv_probe", "_mv_s"), [Object.freeze({ name: onName, rt: nonNullOnRt })]],
+  ]);
+  const compiled = compile(probeAgg, sources, new Map(), undefined, { rewrites: false });
+  const sql = inlineBakedParams(compiled);
+  const targetAlias = ` AS ${quote(onName)}, count()`;
+  const idx = sql.indexOf(targetAlias);
+  if (!sql.startsWith("SELECT ") || idx < 0) {
+    fail("E-INTERNAL", `Could not extract resample bucket expression from compiled SQL: ${sql}`);
+  }
+  const rawExpr = sql.slice("SELECT ".length, idx);
+  return rawExpr.replace(/(?:`_chdf_0`|\b_chdf_0)\./g, "`_mv_s`.");
+}
+
+function resolveCatalogScanCols(cat: Catalog<any> | undefined, database: string, table: string): readonly Col[] | undefined {
+  if (!cat) return undefined;
+  try {
+    const tbl = (cat as unknown as { table(db: string, name: string): unknown }).table(database, table);
+    if (isFrame(tbl)) return tbl.cols;
+  } catch {
+    // Table not in provided catalog; caller handles missing schema cleanly.
+  }
+  return undefined;
+}
+
+/**
+ * Synthesize offline ClickHouse `AggregatingMergeTree` + `MATERIALIZED VIEW` DDL and L9-normalized
+ * `...Merge()` rollup read SQL from a chdf aggregation `Frame` (spec §12.5, ADR 0143).
+ *
+ * Pure and synchronous (L10): emits administrator-applied DDL text only and never runs DDL at runtime.
+ */
+export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => MvSynthesisResult = /* @__PURE__ */ takes(
+  "synthesizeMv",
+  "2 database tableName viewName partitionBy orderBy catalog onCluster",
+  (rawFrame: AnyFrame, options?: MvSynthesisOptions): MvSynthesisResult => {
+    if (!isFrame(rawFrame)) fail("E-TYPE", "synthesizeMv() requires a chdf Frame.");
+    const frame = rawFrame as Fr;
+
+    const plan = frame.toIR();
+    const { scan, agg, postNodes } = extractSpine(plan.root);
+    validateNoForbiddenExprs(plan.root);
+
+    // Resolve source table schema (preferring frame's own scan schema, falling back to options.catalog).
+    const scanFrame = frameFromNode(scan, frame);
+    const scanCols = scanFrame.cols.length > 0
+      ? scanFrame.cols
+      : resolveCatalogScanCols(options?.catalog, scan.database, scan.table) ?? [];
+    if (scanCols.length === 0) {
+      fail(
+        "E-TYPE",
+        `synthesizeMv() requires known column types for ${scan.database}.${scan.table}; pass a typed tableRef or { catalog }.`,
+      );
+    }
+
+    // Validate the original frame compiles cleanly and obtain canonical planHash.
+    const origCompiled = frame.sql();
+    const pHash = origCompiled.planHash;
+    const shortHash = pHash.slice(0, 8);
+
+    // Validate and quote target names (L8).
+    const targetDb = options?.database !== undefined ? ident(options.database) : ident(scan.database);
+    const targetTable = options?.tableName !== undefined ? ident(options.tableName) : ident(`${scan.table}_mv_${shortHash}_target`);
+    const targetView = options?.viewName !== undefined ? ident(options.viewName) : ident(`${scan.table}_mv_${shortHash}`);
+    const clusterName = options?.onCluster !== undefined ? ident(options.onCluster) : undefined;
+
+    // Bind full plan against resolved scan schema to obtain exact RTypes for every expression and stage.
+    const sources = new Map<string, readonly Col[]>([[sourceKey(scan.database, scan.table), scanCols]]);
+    const bound = bind(plan.root, sources, new Map());
+    const aggInputCols = bound.seen.frames.get(agg.source) ?? [];
+    const aggInputByName = new Map<string, Col>(aggInputCols.map((c) => [c.name, c]));
+
+    const typeOf = (node: Node): RType => {
+      const rt = bound.seen.types.get(node);
+      if (!rt || rt.kind === "any" || !rt.text) {
+        fail("E-TYPE", "synthesizeMv() requires concrete column and expression types (unknown type encountered).");
+      }
+      return rt;
+    };
+
+    // ---- 1. Collect group keys & pre-aggregate projection inputs ----
+    const preExprs: Named[] = [];
+    const preFilters: Node[] = [];
+    let preSeq = 0;
+    const addPreExpr = (prefix: string, expr: Node): string => {
+      const alias = `_mv_${prefix}${preSeq++}`;
+      preExprs.push(Object.freeze([alias, expr] as const));
+      return alias;
+    };
+
+    interface KeyInfo {
+      readonly name: string;
+      readonly rt: RType;
+      readonly typeText: string;
+      readonly mvSelectExpr: string;
+    }
+    const keyInfos: KeyInfo[] = [];
+    const keyNamesSet = new Set<string>();
+
+    if (agg.bucket) {
+      if (agg.bucket.on.kind !== "col") {
+        fail("E-CAPABILITY", "synthesizeMv() requires resample({ on }) to be a column.");
+      }
+      const onName = agg.bucket.on.name;
+      const onCol = aggInputByName.get(onName);
+      if (!onCol) fail("E-NAME", `Unknown resample time column ${JSON.stringify(onName)}.`);
+      const outRt = bucketRt(onCol.rt, agg.bucket.every, agg.bucket.tz, false);
+      if (onCol.rt.nullable) {
+        preFilters.push(Object.freeze({ kind: "unary", op: "NOT", arg: Object.freeze({ kind: "unary", op: "IS_NULL", arg: agg.bucket.on }) }));
+      }
+      const preBucketAlias = addPreExpr("b", agg.bucket.on);
+      const rawBucketExpr = compileBucketExpr(agg.bucket, preBucketAlias, onCol.rt);
+      const bucketExpr = onCol.rt.nullable
+        ? rawBucketExpr.replace(new RegExp(escapeRegex(`\`_mv_s\`.${quote(preBucketAlias)}`), "g"), `assumeNotNull(\`_mv_s\`.${quote(preBucketAlias)})`)
+        : rawBucketExpr;
+      keyInfos.push({
+        name: onName,
+        rt: outRt,
+        typeText: rtSqlType(outRt),
+        mvSelectExpr: bucketExpr,
+      });
+      keyNamesSet.add(onName);
+    }
+
+    for (const [keyName, keyExpr] of agg.keys) {
+      const rawRt = typeOf(keyExpr);
+      const outRt = agg.dropNullKeys ? nullable(rawRt, false) : rawRt;
+      if (agg.dropNullKeys && rawRt.nullable) {
+        preFilters.push(Object.freeze({ kind: "unary", op: "NOT", arg: Object.freeze({ kind: "unary", op: "IS_NULL", arg: keyExpr }) }));
+      }
+      const preKeyAlias = addPreExpr("k", keyExpr);
+      const rawRef = `\`_mv_s\`.${quote(preKeyAlias)}`;
+      const nonNullRef = agg.dropNullKeys && rawRt.nullable ? `assumeNotNull(${rawRef})` : rawRef;
+      const mvKeyExpr = identitySql(nonNullRef, outRt);
+      keyInfos.push({
+        name: keyName,
+        rt: outRt,
+        typeText: rtSqlType(outRt),
+        mvSelectExpr: mvKeyExpr,
+      });
+      keyNamesSet.add(keyName);
+    }
+
+    // ---- 2. Validate orderBy and partitionBy options against group keys ----
+    let orderByCols: string[];
+    if (options?.orderBy !== undefined) {
+      if (!Array.isArray(options.orderBy) || !options.orderBy.every((k) => typeof k === "string")) {
+        fail("E-TYPE", "synthesizeMv() orderBy must be an array of group key column names.");
+      }
+      const seenOrd = new Set<string>();
+      for (const k of options.orderBy) {
+        if (!keyNamesSet.has(k)) {
+          fail("E-TYPE", `synthesizeMv() orderBy column ${JSON.stringify(k)} is not a group key (available keys: ${keyInfos.map((x) => x.name).join(", ") || "none"}).`);
+        }
+        if (seenOrd.has(k)) {
+          fail("E-TYPE", `synthesizeMv() orderBy contains duplicate key ${JSON.stringify(k)}.`);
+        }
+        seenOrd.add(k);
+      }
+      orderByCols = [...options.orderBy];
+    } else {
+      orderByCols = keyInfos.map((k) => k.name);
+    }
+    const orderBySet = new Set(orderByCols);
+    const hasNullableOrderKey = orderByCols.some((name) => keyInfos.find((k) => k.name === name)?.rt.nullable === true);
+
+    let partitionBySql: string | undefined;
+    let partitionColName: string | undefined;
+    if (options?.partitionBy !== undefined) {
+      if (typeof options.partitionBy !== "string" || !options.partitionBy.trim()) {
+        fail("E-TYPE", "synthesizeMv() partitionBy must be a non-empty string referencing a group key.");
+      }
+      const rawPart = options.partitionBy.trim();
+      if (keyNamesSet.has(rawPart)) {
+        partitionBySql = quote(rawPart);
+        partitionColName = rawPart;
+      } else {
+        const m = PARTITION_FN_RE.exec(rawPart);
+        if (!m || !keyNamesSet.has(m[2]!)) {
+          fail(
+            "E-TYPE",
+            `synthesizeMv() partitionBy ${JSON.stringify(rawPart)} must be a group key name or a valid time-partitioning function over a group key (available keys: ${keyInfos.map((x) => x.name).join(", ") || "none"}).`,
+          );
+        }
+        partitionBySql = `${m[1]!}(${quote(m[2]!)})`;
+        partitionColName = m[2]!;
+      }
+    }
+
+    // ---- 3. Decompose every measure and leaf reduction into state slots & merge expressions ----
+    const usedStateColNames = new Set<string>(keyInfos.map((k) => k.name));
+    const allocStateCol = (hint: string): string => {
+      const clean = hint.startsWith("_chdf_") ? `mv_${hint.slice(6)}` : hint;
+      let candidate = clean;
+      let n = 1;
+      while (usedStateColNames.has(candidate)) {
+        candidate = `${clean}_${n++}`;
+      }
+      usedStateColNames.add(candidate);
+      return candidate;
+    };
+
+    const allStateSlots: StateSlot[] = [];
+    const baseMergeCols: { readonly name: string; readonly mergeSql: string; readonly rt: RType }[] = [];
+    const usedBaseNames = new Set<string>(keyInfos.map((k) => k.name));
+    const allocBaseCol = (hint: string): string => {
+      let candidate = hint;
+      let n = 1;
+      while (usedBaseNames.has(candidate)) {
+        candidate = `${hint}_${n++}`;
+      }
+      usedBaseNames.add(candidate);
+      return candidate;
+    };
+
+    const synthesizeLeaf = (
+      leaf: Extract<Node, { kind: "agg" }>,
+      namePrefix: string,
+      preferredDirectCol: string | undefined,
+    ): LeafSynthesis => {
+      if (!SUPPORTED_KERNELS.has(leaf.kernel)) {
+        fail(
+          "E-CAPABILITY",
+          `synthesizeMv() does not support reduction ${leaf.kernel}() in an AggregatingMergeTree materialized view.`,
+        );
+      }
+      if (leaf.distinct && leaf.kernel !== "count" && leaf.kernel !== "min" && leaf.kernel !== "max") {
+        fail(
+          "E-CAPABILITY",
+          `synthesizeMv() does not support ${leaf.kernel}({ distinct: true }) in a materialized view.`,
+        );
+      }
+
+      const whereAlias = leaf.where ? addPreExpr("w", leaf.where) : undefined;
+      const condU8 = whereAlias ? `toUInt8(ifNull(\`_mv_s\`.${quote(whereAlias)}, 0))` : undefined;
+
+      // 0-arg count() / count().where(cond)
+      if (leaf.kernel === "count" && leaf.args.length === 0) {
+        const colName = allocStateCol(`${namePrefix}_state`);
+        const slot: StateSlot = condU8
+          ? {
+              colName,
+              stateType: "AggregateFunction(countIf, UInt8)",
+              outputType: "UInt64",
+              stateSql: `countIfState(${condU8})`,
+            }
+          : {
+              colName,
+              stateType: "AggregateFunction(count)",
+              outputType: "UInt64",
+              stateSql: "countState()",
+            };
+        const mergeSql = condU8 ? `countIfMerge(\`_mv_t\`.${quote(colName)})` : `countMerge(\`_mv_t\`.${quote(colName)})`;
+        const baseName = preferredDirectCol ?? allocBaseCol(`_mv_m_${namePrefix}`);
+        usedBaseNames.add(baseName);
+        return {
+          slots: [slot],
+          baseCols: [{ name: baseName, mergeSql, rt: UINT64 }],
+          postNode: Object.freeze({ kind: "col", name: baseName }),
+          outRt: UINT64,
+        };
+      }
+
+      const rawArgRts = leaf.args.map((a) => typeOf(a));
+      const argAliases = leaf.args.map((a) => addPreExpr("a", a));
+      const argSqls = argAliases.map((alias) =>
+        condU8 ? `if(${condU8}, \`_mv_s\`.${quote(alias)}, NULL)` : `\`_mv_s\`.${quote(alias)}`,
+      );
+      const effRts = rawArgRts.map((rt) => nullable(rt, condU8 !== undefined || rt.nullable));
+      const arg0 = argSqls[0]!;
+      const rt0 = rawArgRts[0]!;
+      const eff0 = effRts[0]!;
+      const eff0Type = rtSqlType(eff0);
+
+      const singleResult = (slot: StateSlot, mergeSql: string, outRt: RType): LeafSynthesis => {
+        const baseName = preferredDirectCol ?? allocBaseCol(`_mv_m_${namePrefix}`);
+        usedBaseNames.add(baseName);
+        return {
+          slots: [slot],
+          baseCols: [{ name: baseName, mergeSql, rt: outRt }],
+          postNode: Object.freeze({ kind: "col", name: baseName }),
+          outRt,
+        };
+      };
+
+      const makeUniq = (approx: boolean): LeafSynthesis => {
+        const uniqFn = approx ? "uniq" : "uniqExact";
+        const keyed = identitySql(arg0, eff0);
+        const colName = allocStateCol(`${namePrefix}_state`);
+        if (eff0.nullable) {
+          return singleResult(
+            {
+              colName,
+              stateType: `AggregateFunction(${uniqFn}If, ${eff0Type}, UInt8)`,
+              outputType: "UInt64",
+              stateSql: `${uniqFn}IfState(${keyed}, isNotNull(${keyed}))`,
+            },
+            `${uniqFn}IfMerge(\`_mv_t\`.${quote(colName)})`,
+            UINT64,
+          );
+        }
+        return singleResult(
+          {
+            colName,
+            stateType: `AggregateFunction(${uniqFn}, ${eff0Type})`,
+            outputType: "UInt64",
+            stateSql: `${uniqFn}State(${keyed})`,
+          },
+          `${uniqFn}Merge(\`_mv_t\`.${quote(colName)})`,
+          UINT64,
+        );
+      };
+
+      switch (leaf.kernel) {
+        case "count": {
+          if (leaf.distinct) return makeUniq(false);
+          const colName = allocStateCol(`${namePrefix}_state`);
+          return singleResult(
+            {
+              colName,
+              stateType: `AggregateFunction(count, ${eff0Type})`,
+              outputType: "UInt64",
+              stateSql: `countState(${arg0})`,
+            },
+            `countMerge(\`_mv_t\`.${quote(colName)})`,
+            UINT64,
+          );
+        }
+        case "nunique":
+          return makeUniq(leaf.options.approx === true);
+
+        case "sum": {
+          const outSumRt = sumType(rt0);
+          const digits = eff0.kind === "decimal" ? (eff0.bits ?? 38) : 0;
+          const scale = eff0.scale ?? 0;
+          const widenDec = digits > 18 && digits <= 38;
+          const sumArg = widenDec ? `toDecimal256(${arg0}, ${scale})` : arg0;
+          const sumArgType = widenDec
+            ? typeText(eff0.nullable ? `Nullable(Decimal(76, ${scale}))` : `Decimal(76, ${scale})`)
+            : eff0Type;
+          const wrapMerge = (m: string): string => (widenDec ? `toDecimal128(${m}, ${scale})` : m);
+
+          if (leaf.options.minCount === undefined) {
+            const colName = allocStateCol(`${namePrefix}_state`);
+            return singleResult(
+              {
+                colName,
+                stateType: `AggregateFunction(sum, ${sumArgType})`,
+                outputType: rtSqlType(outSumRt),
+                stateSql: `sumState(${sumArg})`,
+              },
+              `ifNull(${wrapMerge(`sumMerge(\`_mv_t\`.${quote(colName)})`)}, 0)`,
+              outSumRt,
+            );
+          }
+
+          const nullableOut = nullable(outSumRt, true);
+          if (leaf.options.minCount === 1) {
+            const colName = allocStateCol(`${namePrefix}_state`);
+            return singleResult(
+              {
+                colName,
+                stateType: `AggregateFunction(sumOrNull, ${sumArgType})`,
+                outputType: rtSqlType(nullableOut),
+                stateSql: `sumOrNullState(${sumArg})`,
+              },
+              wrapMerge(`sumOrNullMerge(\`_mv_t\`.${quote(colName)})`),
+              nullableOut,
+            );
+          }
+
+          const sumCol = allocStateCol(`${namePrefix}_sum_state`);
+          const cntCol = allocStateCol(`${namePrefix}_count_state`);
+          const baseName = preferredDirectCol ?? allocBaseCol(`_mv_m_${namePrefix}`);
+          usedBaseNames.add(baseName);
+          return {
+            slots: [
+              {
+                colName: sumCol,
+                stateType: `AggregateFunction(sum, ${sumArgType})`,
+                outputType: rtSqlType(outSumRt),
+                stateSql: `sumState(${sumArg})`,
+              },
+              {
+                colName: cntCol,
+                stateType: `AggregateFunction(count, ${eff0Type})`,
+                outputType: "UInt64",
+                stateSql: `countState(${arg0})`,
+              },
+            ],
+            baseCols: [
+              {
+                name: baseName,
+                mergeSql: `if(countMerge(\`_mv_t\`.${quote(cntCol)}) >= ${leaf.options.minCount}, ifNull(${wrapMerge(`sumMerge(\`_mv_t\`.${quote(sumCol)})`)}, 0), NULL)`,
+                rt: nullableOut,
+              },
+            ],
+            postNode: Object.freeze({ kind: "col", name: baseName }),
+            outRt: nullableOut,
+          };
+        }
+
+        case "min":
+        case "max": {
+          const fn = leaf.kernel === "min" ? "minOrNull" : "maxOrNull";
+          const outRt = nullable(rt0, true);
+          const colName = allocStateCol(`${namePrefix}_state`);
+          return singleResult(
+            {
+              colName,
+              stateType: `AggregateFunction(${fn}, ${eff0Type})`,
+              outputType: rtSqlType(outRt),
+              stateSql: `${fn}State(${arg0})`,
+            },
+            `${fn}Merge(\`_mv_t\`.${quote(colName)})`,
+            outRt,
+          );
+        }
+
+        case "mean": {
+          if (eff0.kind !== "decimal") {
+            const { sql: mArg, rt: mRt } = exactMeanSql(arg0, eff0);
+            const outRt = nullable(FLOAT, true);
+            const colName = allocStateCol(`${namePrefix}_state`);
+            return singleResult(
+              {
+                colName,
+                stateType: `AggregateFunction(avgOrNull, ${rtSqlType(mRt)})`,
+                outputType: "Nullable(Float64)",
+                stateSql: `avgOrNullState(${mArg})`,
+              },
+              `avgOrNullMerge(\`_mv_t\`.${quote(colName)})`,
+              outRt,
+            );
+          }
+
+          // Exact decimal mean (S13): sum state + count state -> post-merge decimalDiv!
+          const decSumRt = sumType(rt0);
+          const scale = decSumRt.scale ?? 0;
+          const bits = magnitude(eff0);
+          const widen256 = bits > 64 && bits <= 127;
+          const sumInputSql = widen256 ? `toDecimal256(${arg0}, ${scale})` : arg0;
+          const sumInputType = widen256
+            ? typeText(eff0.nullable ? `Nullable(Decimal(76, ${scale}))` : `Decimal(76, ${scale})`)
+            : eff0Type;
+          const sumMergeRt = nullable(t.Decimal(bits > 64 ? 76 : 38, scale).rt, true);
+          const sumCol = allocStateCol(`${namePrefix}_sum_state`);
+          const cntCol = allocStateCol(`${namePrefix}_count_state`);
+          const numBase = allocBaseCol(`_mv_num_${namePrefix}`);
+          const denBase = allocBaseCol(`_mv_den_${namePrefix}`);
+          const outRt = nullable(decSumRt, true);
+          return {
+            slots: [
+              {
+                colName: sumCol,
+                stateType: `AggregateFunction(sum, ${sumInputType})`,
+                outputType: rtSqlType(sumMergeRt),
+                stateSql: `sumState(${sumInputSql})`,
+              },
+              {
+                colName: cntCol,
+                stateType: `AggregateFunction(count, ${eff0Type})`,
+                outputType: "UInt64",
+                stateSql: `countState(${arg0})`,
+              },
+            ],
+            baseCols: [
+              { name: numBase, mergeSql: `sumMerge(\`_mv_t\`.${quote(sumCol)})`, rt: sumMergeRt },
+              { name: denBase, mergeSql: `countMerge(\`_mv_t\`.${quote(cntCol)})`, rt: UINT64 },
+            ],
+            postNode: Object.freeze({
+              kind: "decimalDiv",
+              num: Object.freeze({ kind: "col", name: numBase }),
+              den: Object.freeze({ kind: "col", name: denBase }),
+              scale,
+              rounding: "half_away_from_zero",
+            }),
+            outRt,
+          };
+        }
+
+        case "wavg": {
+          const arg1 = argSqls[1]!;
+          const rt1 = rawArgRts[1]!;
+          const eff1 = effRts[1]!;
+          if (eff0.kind !== "decimal") {
+            const xF = floatSql(arg0, eff0);
+            const wF = floatSql(arg1, eff1);
+            const outRt = nullable(FLOAT, true);
+            const colName = allocStateCol(`${namePrefix}_state`);
+            return singleResult(
+              {
+                colName,
+                stateType: `AggregateFunction(avgWeightedOrNull, ${rtSqlType(xF.rt)}, ${rtSqlType(wF.rt)})`,
+                outputType: "Nullable(Float64)",
+                stateSql: `avgWeightedOrNullState(${xF.sql}, ${wF.sql})`,
+              },
+              `avgWeightedOrNullMerge(\`_mv_t\`.${quote(colName)})`,
+              outRt,
+            );
+          }
+
+          // Exact decimal weighted average (S13): exact sum(x*w) / sum(w where both non-null).
+          const prodNode: Node = Object.freeze({ kind: "bin", op: "MUL", lhs: leaf.args[0]!, rhs: leaf.args[1]! });
+          const prodRt = nullable(arithmeticType("MUL", rt0, rt1), false);
+          const prodAlias = addPreExpr("p", prodNode);
+          const prodSql = condU8 ? `if(${condU8}, \`_mv_s\`.${quote(prodAlias)}, NULL)` : `\`_mv_s\`.${quote(prodAlias)}`;
+          const prodEff = nullable(prodRt, condU8 !== undefined || rt0.nullable || rt1.nullable);
+          const prodBits = magnitude(prodEff);
+          const prodScale = prodEff.scale ?? 0;
+          const prodWiden256 = prodBits > 64 && prodBits <= 127;
+          const prodSumArg = prodWiden256 ? `toDecimal256(${prodSql}, ${prodScale})` : prodSql;
+          const prodSumType = prodWiden256
+            ? typeText(prodEff.nullable ? `Nullable(Decimal(76, ${prodScale}))` : `Decimal(76, ${prodScale})`)
+            : rtSqlType(prodEff);
+          const prodOutRt = nullable(t.Decimal(prodBits > 64 ? 76 : 38, prodScale).rt, true);
+
+          const nullGuards: string[] = [];
+          if (eff0.nullable) nullGuards.push(`isNull(${arg0})`);
+          if (eff1.nullable) nullGuards.push(`isNull(${arg1})`);
+          const wScale = eff1.scale ?? 0;
+          const wZero = eff1.kind === "decimal" ? `toDecimal${magnitude(eff1) <= 127 ? 128 : 256}(0, ${wScale})` : "toUInt8(0)";
+          const wBase = nullGuards.length ? `if(${nullGuards.join(" OR ")}, ${wZero}, ${arg1})` : arg1;
+          const wWideBits = magnitude(eff1) <= 127 ? 128 : 256;
+          const wDecArg = eff1.kind === "decimal"
+            ? (magnitude(eff1) > 64 && magnitude(eff1) <= 127 ? `toDecimal256(${wBase}, ${wScale})` : wBase)
+            : `toDecimal${wWideBits}(${wBase}, 0)`;
+          const wDecDigits = eff1.kind === "decimal" ? (magnitude(eff1) > 64 ? 76 : 38) : (wWideBits === 256 ? 76 : 38);
+          const wDecNullable = nullGuards.length === 0 && eff1.nullable;
+          const wDecType = typeText(wDecNullable ? `Nullable(Decimal(${wDecDigits}, ${wScale}))` : `Decimal(${wDecDigits}, ${wScale})`);
+          const wOutRt = nullable(t.Decimal(wDecDigits, wScale).rt, true);
+
+          const outDigits = Math.max(magnitude(rt0), magnitude(rt1)) > 128 ? 76 : 38;
+          const outRt = nullable(t.Decimal(outDigits, rt0.scale ?? 0).rt, true);
+          const numCol = allocStateCol(`${namePrefix}_num_state`);
+          const denCol = allocStateCol(`${namePrefix}_den_state`);
+          const numBase = allocBaseCol(`_mv_num_${namePrefix}`);
+          const denBase = allocBaseCol(`_mv_den_${namePrefix}`);
+          return {
+            slots: [
+              { colName: numCol, stateType: `AggregateFunction(sum, ${prodSumType})`, outputType: rtSqlType(prodOutRt), stateSql: `sumState(${prodSumArg})` },
+              { colName: denCol, stateType: `AggregateFunction(sum, ${wDecType})`, outputType: rtSqlType(wOutRt), stateSql: `sumState(${wDecArg})` },
+            ],
+            baseCols: [
+              { name: numBase, mergeSql: `sumMerge(\`_mv_t\`.${quote(numCol)})`, rt: prodOutRt },
+              { name: denBase, mergeSql: `sumMerge(\`_mv_t\`.${quote(denCol)})`, rt: wOutRt },
+            ],
+            postNode: Object.freeze({
+              kind: "decimalDiv",
+              num: Object.freeze({ kind: "col", name: numBase }),
+              den: Object.freeze({ kind: "col", name: denBase }),
+              scale: rt0.scale ?? 0,
+              rounding: "half_away_from_zero",
+            }),
+            outRt,
+          };
+        }
+
+        case "quantile": {
+          const p = leaf.options.p ?? "0.5";
+          if (!QUANTILE_P_RE.test(p)) fail("E-TYPE", `Invalid quantile parameter p: ${JSON.stringify(p)}.`);
+          const qfn = leaf.options.approx ? "quantileOrNull" : "quantileExactInclusiveOrNull";
+          const wideInt = eff0.kind === "int" && (eff0.bits ?? 0) >= 128;
+          const isDec = eff0.kind === "decimal";
+          const qArg = wideInt || isDec ? `toFloat64(${arg0})` : arg0;
+          const qRt = wideInt || isDec ? nullable(FLOAT, eff0.nullable) : eff0;
+          const outRt = nullable(FLOAT, true);
+          const colName = allocStateCol(`${namePrefix}_state`);
+          return singleResult(
+            {
+              colName,
+              stateType: `AggregateFunction(${qfn}(${p}), ${rtSqlType(qRt)})`,
+              outputType: "Nullable(Float64)",
+              stateSql: `${qfn}State(${p})(${qArg})`,
+            },
+            `${qfn}Merge(${p})(\`_mv_t\`.${quote(colName)})`,
+            outRt,
+          );
+        }
+
+        case "var":
+        case "std": {
+          const ddof = leaf.options.ddof ?? 1;
+          const kernel = `${leaf.kernel === "var" ? "var" : "stddev"}${ddof === 0 ? "Pop" : "Samp"}Stable`;
+          const statCol = allocStateCol(`${namePrefix}_state`);
+          const cntCol = allocStateCol(`${namePrefix}_count_state`);
+          const slots: StateSlot[] = [
+            { colName: statCol, stateType: `AggregateFunction(${kernel}, ${eff0Type})`, outputType: "Nullable(Float64)", stateSql: `${kernel}State(${arg0})` },
+            { colName: cntCol, stateType: `AggregateFunction(count, ${eff0Type})`, outputType: "UInt64", stateSql: `countState(${arg0})` },
+          ];
+          let nanTerm = "";
+          if (ddof === 0 && eff0.kind === "float") {
+            const nanCol = allocStateCol(`${namePrefix}_nan_state`);
+            const nanType = rtSqlType(nullable(FLOAT, eff0.nullable));
+            slots.push({
+              colName: nanCol,
+              stateType: `AggregateFunction(any, ${nanType})`,
+              outputType: nanType,
+              stateSql: `anyState(toFloat64(${arg0}) * 0)`,
+            });
+            nanTerm = ` + anyMerge(\`_mv_t\`.${quote(nanCol)})`;
+          }
+          const outRt = nullable(FLOAT, true);
+          const baseName = preferredDirectCol ?? allocBaseCol(`_mv_m_${namePrefix}`);
+          usedBaseNames.add(baseName);
+          return {
+            slots,
+            baseCols: [
+              {
+                name: baseName,
+                mergeSql: `if(countMerge(\`_mv_t\`.${quote(cntCol)}) >= ${ddof + 1}, ${kernel}Merge(\`_mv_t\`.${quote(statCol)})${nanTerm}, NULL)`,
+                rt: outRt,
+              },
+            ],
+            postNode: Object.freeze({ kind: "col", name: baseName }),
+            outRt,
+          };
+        }
+
+        case "cov":
+        case "corr": {
+          const arg1 = argSqls[1]!;
+          const eff1 = effRts[1]!;
+          const eff1Type = rtSqlType(eff1);
+          const ddof = leaf.kernel === "corr" ? 1 : (leaf.options.ddof ?? 1);
+          const kernel = leaf.kernel === "corr" ? "corrStable" : (ddof === 0 ? "covarPopStable" : "covarSampStable");
+          const statCol = allocStateCol(`${namePrefix}_state`);
+          const cntCol = allocStateCol(`${namePrefix}_count_state`);
+          let cntSlot: StateSlot;
+          let cntMerge: string;
+          if (eff0.nullable && eff1.nullable) {
+            cntSlot = {
+              colName: cntCol,
+              stateType: "AggregateFunction(countIf, UInt8)",
+              outputType: "UInt64",
+              stateSql: `countIfState(isNotNull(${arg0}) AND isNotNull(${arg1}))`,
+            };
+            cntMerge = `countIfMerge(\`_mv_t\`.${quote(cntCol)})`;
+          } else if (eff0.nullable) {
+            cntSlot = { colName: cntCol, stateType: `AggregateFunction(count, ${eff0Type})`, outputType: "UInt64", stateSql: `countState(${arg0})` };
+            cntMerge = `countMerge(\`_mv_t\`.${quote(cntCol)})`;
+          } else if (eff1.nullable) {
+            cntSlot = { colName: cntCol, stateType: `AggregateFunction(count, ${eff1Type})`, outputType: "UInt64", stateSql: `countState(${arg1})` };
+            cntMerge = `countMerge(\`_mv_t\`.${quote(cntCol)})`;
+          } else {
+            cntSlot = { colName: cntCol, stateType: "AggregateFunction(count)", outputType: "UInt64", stateSql: "countState()" };
+            cntMerge = `countMerge(\`_mv_t\`.${quote(cntCol)})`;
+          }
+          const slots: StateSlot[] = [
+            {
+              colName: statCol,
+              stateType: `AggregateFunction(${kernel}, ${eff0Type}, ${eff1Type})`,
+              outputType: "Nullable(Float64)",
+              stateSql: `${kernel}State(${arg0}, ${arg1})`,
+            },
+            cntSlot,
+          ];
+          let nanTerm = "";
+          if (leaf.kernel === "cov" && ddof === 0 && (eff0.kind === "float" || eff1.kind === "float")) {
+            const nanCol = allocStateCol(`${namePrefix}_nan_state`);
+            const nanType = rtSqlType(nullable(FLOAT, eff0.nullable || eff1.nullable));
+            slots.push({
+              colName: nanCol,
+              stateType: `AggregateFunction(any, ${nanType})`,
+              outputType: nanType,
+              stateSql: `anyState(toFloat64(${arg0}) * 0 + toFloat64(${arg1}) * 0)`,
+            });
+            nanTerm = ` + anyMerge(\`_mv_t\`.${quote(nanCol)})`;
+          }
+          const outRt = nullable(FLOAT, true);
+          const baseName = preferredDirectCol ?? allocBaseCol(`_mv_m_${namePrefix}`);
+          usedBaseNames.add(baseName);
+          return {
+            slots,
+            baseCols: [
+              {
+                name: baseName,
+                mergeSql: `if(${cntMerge} >= ${ddof + 1}, ${kernel}Merge(\`_mv_t\`.${quote(statCol)})${nanTerm}, NULL)`,
+                rt: outRt,
+              },
+            ],
+            postNode: Object.freeze({ kind: "col", name: baseName }),
+            outRt,
+          };
+        }
+
+        default:
+          return fail("E-CAPABILITY", `synthesizeMv() does not support reduction ${leaf.kernel}().`);
+      }
+    };
+
+    // Process each declared measure in agg.measures.
+    const measureRewrites: Named[] = [];
+    let needsPostStage = postNodes.some((n) => n.kind !== "annotate" && n.kind !== "expect");
+    for (const [mName, mExpr] of agg.measures) {
+      let leafIdx = 0;
+      const directLeaf = mExpr.kind === "agg";
+      const { rewritten } = rewriteMeasureExpr(mExpr, (leaf) => {
+        const prefix = directLeaf ? mName : `${mName}_s${leafIdx++}`;
+        const synth = synthesizeLeaf(leaf, prefix, directLeaf ? mName : undefined);
+        allStateSlots.push(...synth.slots);
+        baseMergeCols.push(...synth.baseCols);
+        if (!directLeaf || synth.postNode.kind !== "col" || synth.postNode.name !== mName) {
+          needsPostStage = true;
+        }
+        return synth.postNode;
+      });
+      if (!directLeaf) needsPostStage = true;
+      measureRewrites.push(Object.freeze([mName, rewritten] as const));
+    }
+
+    // ---- 4. Compile pre-aggregate source SQL (inlining all static literal constants L8-safely) ----
+    let preSource: PlanNode = agg.source;
+    if (preFilters.length > 0) {
+      preSource = Object.freeze({ kind: "filter", source: preSource, predicates: Object.freeze(preFilters) });
+    }
+    if (preExprs.length === 0) {
+      preExprs.push(Object.freeze(["_mv_one", Object.freeze({ kind: "lit", type: "UInt8", value: "1" })] as const));
+    }
+    const preProject: PlanNode = Object.freeze({
+      kind: "project",
+      source: preSource,
+      mode: "select",
+      exprs: Object.freeze(preExprs),
+    });
+    const preCompiled = compile(preProject, sources, new Map(), undefined, { rewrites: false });
+    const preSql = inlineBakedParams(preCompiled);
+
+    // ---- 5. Emit DDL (CREATE TABLE, CREATE MATERIALIZED VIEW, backfillSql, combined ddl) ----
+    const clusterClause = clusterName ? ` ON CLUSTER ${quote(clusterName)}` : "";
+    const fqTarget = `${quote(targetDb)}.${quote(targetTable)}`;
+    const fqView = `${quote(targetDb)}.${quote(targetView)}`;
+
+    const ddlColumns: string[] = [
+      ...keyInfos.map((k) => `  ${quote(k.name)} ${k.typeText}`),
+      ...allStateSlots.map((s) => `  ${quote(s.colName)} ${s.stateType}`),
+    ];
+    const orderByClause = orderByCols.length > 0
+      ? `(${orderByCols.map((c) => quote(c)).join(", ")})`
+      : "tuple()";
+    const tableLines = [
+      `CREATE TABLE IF NOT EXISTS ${fqTarget}${clusterClause} (`,
+      ddlColumns.join(",\n"),
+      ")",
+      "ENGINE = AggregatingMergeTree()",
+      ...(partitionBySql ? [`PARTITION BY ${partitionBySql}`] : []),
+      `ORDER BY ${orderByClause}`,
+      ...(hasNullableOrderKey ? ["SETTINGS allow_nullable_key = 1"] : []),
+    ];
+    const tableDdl = `${tableLines.join("\n")};`;
+
+    const mvSelectItems: string[] = [
+      ...keyInfos.map((k) => `  ${k.mvSelectExpr} AS ${quote(k.name)}`),
+      ...allStateSlots.map((s) => `  ${s.stateSql} AS ${quote(s.colName)}`),
+    ];
+    const mvGroupBy = keyInfos.length > 0
+      ? `\nGROUP BY ${keyInfos.map((k) => k.mvSelectExpr).join(", ")}`
+      : "";
+    const mvSelectSql = `SELECT\n${mvSelectItems.join(",\n")}\nFROM (${preSql}) AS \`_mv_s\`${mvGroupBy}`;
+
+    const viewDdl = `CREATE MATERIALIZED VIEW IF NOT EXISTS ${fqView}${clusterClause} TO ${fqTarget} AS\n${mvSelectSql};`;
+    const backfillSql = `INSERT INTO ${fqTarget}\n${mvSelectSql};`;
+    const commentedBackfill = backfillSql
+      .split("\n")
+      .map((line) => `-- ${line}`)
+      .join("\n");
+
+    const ddl = [
+      `-- Synthesized by chdf synthesizeMv (planHash: ${pHash})`,
+      "-- Administrator-applied offline DDL; chdf never executes DDL at runtime (SECURITY.md, L10).",
+      tableDdl,
+      "",
+      viewDdl,
+      "",
+      "-- Optional historical backfill (review before running against production tables):",
+      commentedBackfill,
+      "",
+    ].join("\n");
+
+    // ---- 6. Emit L9-normalized rollupReadSql (base merge + composite measures + postNodes) ----
+    const baseSelectItems: string[] = [
+      ...keyInfos.map((k) => `\`_mv_t\`.${quote(k.name)} AS ${quote(k.name)}`),
+      ...baseMergeCols.map((m) => `${m.mergeSql} AS ${quote(m.name)}`),
+    ];
+    const baseGroupBy = keyInfos.length > 0
+      ? ` GROUP BY ${keyInfos.map((k) => `\`_mv_t\`.${quote(k.name)}`).join(", ")}`
+      : "";
+    const baseRollupSql = `SELECT ${baseSelectItems.join(", ")} FROM ${fqTarget} AS \`_mv_t\`${baseGroupBy}`;
+
+    let rollupReadSql: string;
+    if (!needsPostStage) {
+      rollupReadSql = baseRollupSql;
+    } else {
+      const baseCols: Col[] = [
+        ...keyInfos.map((k) => Object.freeze({ name: k.name, rt: k.rt })),
+        ...baseMergeCols.map((m) => Object.freeze({ name: m.name, rt: m.rt })),
+      ];
+      const baseScan: PlanNode = Object.freeze({
+        kind: "scan",
+        database: "_mv_base",
+        table: "_mv_base",
+        final: false,
+      });
+      const aggOutProject: PlanNode = Object.freeze({
+        kind: "project",
+        source: baseScan,
+        mode: "select",
+        exprs: Object.freeze([
+          ...keyInfos.map((k) => Object.freeze([k.name, Object.freeze({ kind: "col", name: k.name })] as const)),
+          ...measureRewrites,
+        ]),
+      });
+      const postRoot = reattachPostNodes(aggOutProject, postNodes);
+      const postSources = new Map<string, readonly Col[]>([
+        [sourceKey("_mv_base", "_mv_base"), baseCols],
+      ]);
+      const postCompiled = compile(postRoot, postSources, new Map(), undefined, { rewrites: false });
+      const postSql = inlineBakedParams(postCompiled);
+      const placeholder = sourceKey("_mv_base", "_mv_base");
+      rollupReadSql = postSql.replace(placeholder, () => `(${baseRollupSql})`);
+    }
+
+    // ---- 7. Build result metadata & TableInfo catalog descriptor ----
+    const columns = Object.freeze([
+      ...keyInfos.map((k) =>
+        Object.freeze({
+          name: k.name,
+          stateType: k.typeText,
+          outputType: k.typeText,
+          role: "key" as const,
+        }),
+      ),
+      ...allStateSlots.map((s) =>
+        Object.freeze({
+          name: s.colName,
+          stateType: s.stateType,
+          outputType: s.outputType,
+          role: "state" as const,
+        }),
+      ),
+    ]);
+
+    const tableSpecColumns: ColumnInfo[] = columns.map((col, idx) =>
+      Object.freeze({
+        name: col.name,
+        position: idx + 1,
+        typeText: col.stateType,
+        dtype: parseDtype(col.stateType),
+        keys: Object.freeze({
+          primary: orderBySet.has(col.name),
+          sorting: orderBySet.has(col.name),
+          partition: partitionColName === col.name,
+          sampling: false,
+        }),
+        domain: Object.freeze({}),
+      }),
+    );
+
+    const tableSpec: TableInfo = Object.freeze({
+      database: targetDb,
+      table: targetTable,
+      engine: "AggregatingMergeTree",
+      comment: `Synthesized MV target for ${scan.database}.${scan.table} (planHash: ${pHash})`,
+      sortingKey: Object.freeze([...orderByCols]),
+      primaryKey: Object.freeze([...orderByCols]),
+      ...(partitionBySql ? { partitionKey: partitionBySql } : {}),
+      columns: Object.freeze(tableSpecColumns),
+      constraints: Object.freeze([]),
+      roles: Object.freeze({
+        inferred: Object.freeze(orderByCols.length ? { entityKeys: Object.freeze([...orderByCols]) } : {}),
+        annotated: Object.freeze({}),
+      }),
+    });
+
+    return Object.freeze({
+      planHash: pHash,
+      source: Object.freeze({ database: scan.database, table: scan.table }),
+      target: Object.freeze({ database: targetDb, table: targetTable, view: targetView }),
+      tableDdl,
+      viewDdl,
+      backfillSql,
+      ddl,
+      rollupReadSql,
+      columns,
+      tableSpec,
+    });
+  },
+);

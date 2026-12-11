@@ -35,6 +35,7 @@ built     createSealedClient (chdf/sealed)
 built     createSealedHandler (chdf/sealed)
 built     seal (chdf/seal)
 built     pruneHashes (chdf/seal)
+built     synthesizeMv (chdf/seal)
 built     toLocal
 built     toSource
 built     parseSource

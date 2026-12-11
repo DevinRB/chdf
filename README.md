@@ -181,7 +181,7 @@ CLI commands (`src/cli.ts`, shipped as `chdf`, or run via `npx @chdf/chdf <comma
 | `chdf top (--url <url> \| --local)` | Summarize hottest ClickHouse queries from `system.query_log` via `ops.queryLogSummary()` (`--window`, `--limit`, `--by hash\|chdf\|user`, `--chdf-only`, `--json`) |
 | `chdf audit (--url <url> \| --local)` | Audit MergeTree part health (`ops.partHealth()`) and stuck mutations (`ops.stuckMutations()`) across `system.parts` and `system.mutations` (`--database`, `--warn-parts`, `--limit`, `--json`) |
 | `chdf check <module>` | Compile every exported query offline against an optional `--snapshot`, printing plan hashes, unbound parameters, and advisories (`--require-causal`, `--no-assumptions`, `--fail-on-advisory`) |
-| `chdf seal <module> --target <target>` | Freeze queries into `manifest.json` (with `governance` metadata) and server artifacts (`handlers.xml`, `endpoints.json`, `views.sql`, or `direct.sql`), with `--prune`, `--require-causal`, `--no-assumptions`, and `--fail-on-advisory` |
+| `chdf seal <module> --target <target>` | Freeze queries into `manifest.json` (with `governance` metadata and optional `--sign-key-env` `manifest.sig`) and server artifacts (`handlers.xml`, `endpoints.json`, `views.sql`, `direct.sql`, or `--target mv` emitting `mv.sql`, `mv-reads.sql`, and `mv-catalog.json`), with `--mv-db`, `--prune`, `--require-causal`, `--no-assumptions`, and `--fail-on-advisory` |
 | `chdf doctor (--url <url> \| --local)` | Probe a ClickHouse server (or embedded `chdb`) and print its version, settings, and capability report |
 | `chdf guide [name] [--search <q>]` | Print the full DSL guide, explain a specific function (`chdf guide wavg`), or search functions in plain English |
 

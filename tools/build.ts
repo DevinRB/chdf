@@ -385,6 +385,8 @@ export type {
   Catalog,
   EndpointSpec,
   ManifestSignature,
+  MvSynthesisOptions,
+  MvSynthesisResult,
   ParameterOptions,
   SealedGovernance,
   SealManifest,
@@ -396,6 +398,7 @@ export type {
 } from "./contracts.js";
 export declare const seal: typeof C.seal;
 export declare const pruneHashes: typeof C.pruneHashes;
+export declare const synthesizeMv: typeof C.synthesizeMv;
 `,
   );
 
@@ -998,9 +1001,10 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     const indexSpecifier = resolve(DIST, "index.js").replace(/\\/g, "/");
     const chdbSpecifier = resolve(DIST, "chdb.js").replace(/\\/g, "/");
     const sealedSpecifier = resolve(DIST, "sealed.js").replace(/\\/g, "/");
+    const sealSpecifier = resolve(DIST, "seal.js").replace(/\\/g, "/");
     writeFileSync(
       join(tmpDir, "check.ts"),
-      `import { now, ChdfError } from ${JSON.stringify(indexSpecifier)};
+      `import { now, ChdfError, tableRef, t, count } from ${JSON.stringify(indexSpecifier)};
 import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions } from ${JSON.stringify(chdbSpecifier)};
 import {
   createSealedHandler,
@@ -1012,6 +1016,7 @@ import {
   type ManifestSignature,
   type SealedHandlerOptions,
 } from ${JSON.stringify(sealedSpecifier)};
+import { seal, synthesizeMv, type MvSynthesisOptions, type MvSynthesisResult } from ${JSON.stringify(sealSpecifier)};
 
 const tNow = now();
 const err = new ChdfError("E-SERVER", "boom", {
@@ -1043,7 +1048,15 @@ const sigCheck: (m: unknown) => { readonly migrated: ReturnType<typeof migrateMa
   verifyManifest(migrated, { signature: sig, verifyKey: "k", keyId: "prod" });
   return { migrated, sig, ok };
 };
-void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck];
+const mvCheck: () => MvSynthesisResult = () => {
+  const f = tableRef("d", "t", { k: t.String, x: t.Float64 }).groupBy("k").agg((r) => ({ n: count(), s: r.x.sum() }));
+  const opts: MvSynthesisOptions = { database: "rollups", orderBy: ["k"] };
+  const mv = synthesizeMv(f, opts);
+  const sealedMv = seal({ q: f }, { target: "mv", mvDatabase: "rollups" });
+  void sealedMv.artifacts;
+  return mv;
+};
+void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck];
 `,
       "utf8",
     );
@@ -1162,6 +1175,18 @@ try {
   const arrowBytes = arrow.encodeArrowStream(localOut);
   const decoded = arrow.decodeArrowStream(arrowBytes, localOut.meta);
   if (decoded.numRows !== 1) throw new Error("Arrow round-trip mismatch in edge smoke test");
+
+  const mvFrame = chdf.tableRef("edge", "metrics", { sym: chdf.t.String, px: chdf.t.Float64, qty: chdf.t.UInt32 })
+    .groupBy("sym")
+    .agg((r) => ({ n: chdf.count(), total: r.px.sum(), units: r.qty.sum() }));
+  const mv = sealMod.synthesizeMv(mvFrame);
+  if (!mv.tableDdl.includes("AggregatingMergeTree()") || !mv.viewDdl.includes("CREATE MATERIALIZED VIEW") || !mv.rollupReadSql.includes("sumMerge")) {
+    throw new Error("Unexpected synthesizeMv() output in edge smoke test");
+  }
+  const mvSealed = sealMod.seal({ by_sym: mvFrame }, { target: "mv", mvDatabase: "edge_mv" });
+  if (!mvSealed.artifacts || !mvSealed.artifacts["mv.sql"] || !mvSealed.artifacts["mv-reads.sql"] || !mvSealed.artifacts["mv-catalog.json"]) {
+    throw new Error("Missing MV artifacts in edge smoke test");
+  }
 
   const out = sealMod.seal(
     { ping: frame.filter((r) => r.px.ge(chdf.param("minPx", chdf.t.Float64))) },
