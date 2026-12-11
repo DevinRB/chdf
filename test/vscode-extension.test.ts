@@ -554,3 +554,38 @@ test("decision 0119 (#416) [fixture]: VS Code extension resolves Node cleanly un
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("decision 0119, 0136, 0139 (#439, H4) [fixture]: TextMate grammar, CHDF_CHAIN_HINT, formatPreviewSql, and README cover null/jsonPath/tupleAt/final/explode/ARRAY JOIN/nodePath", () => {
+  // 1. TextMate grammar covers null keyword and isNull/notNull/fillNull/jsonPath/tupleAt
+  const grammar = JSON.parse(readFileSync(resolve(EXT_ROOT, "syntaxes/chdf-formula.tmLanguage.json"), "utf8")) as {
+    readonly repository: Record<string, { readonly match?: string; readonly patterns?: readonly { readonly name?: string; readonly match?: string }[] }>;
+  };
+  const bareBuiltinRe = new RegExp(grammar.repository["builtin-bare"]!.match!);
+  for (const call of ["isNull(x)", "notNull(x)", "fillNull(x, 0)", "jsonPath(j, 'a', t)", "tupleAt(p, 1)"]) {
+    assert.ok(bareBuiltinRe.test(call), `expected builtin-bare to match ${call}`);
+  }
+  const nullRule = grammar.repository["keywords"]!.patterns?.find((p) => p.name === "constant.language.null.chdf");
+  assert.ok(nullRule?.match, "expected constant.language.null.chdf rule in TextMate grammar");
+  assert.ok(new RegExp(nullRule.match).test("null"));
+  assert.ok(!new RegExp(nullRule.match).test("nullable"));
+
+  // 2. CHDF_CHAIN_HINT detects .final() and .explode()
+  const chains = findChdfChains([
+    "export const deduped = base.final();",
+    'export const unnested = base.explode("tags", { as: "tag", outer: true });',
+  ].join("\n"));
+  assert.deepEqual(chains.map((c) => c.name), ["deduped", "unnested"]);
+
+  // 3. formatPreviewSql breaks ARRAY JOIN and LEFT ARRAY JOIN onto new lines
+  assert.ok(
+    formatPreviewSql("SELECT _chdf_0.`tag` FROM `analytics`.`events` AS _chdf_0 ARRAY JOIN _chdf_0.`tags` AS `tag` WHERE 1").includes("\nARRAY JOIN "),
+  );
+  assert.ok(
+    formatPreviewSql("SELECT _chdf_0.`tag` FROM `analytics`.`events` AS _chdf_0 LEFT ARRAY JOIN _chdf_0.`tags` AS `tag`").includes("\nLEFT ARRAY JOIN "),
+  );
+
+  // 4. editors/vscode/README.md documents chdf.nodePath
+  const extReadme = readFileSync(resolve(EXT_ROOT, "README.md"), "utf8");
+  assert.ok(extReadme.includes("`chdf.nodePath`"), "editors/vscode/README.md must document chdf.nodePath");
+});
+

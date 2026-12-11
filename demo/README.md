@@ -1,6 +1,6 @@
 # chdf Interactive Playground
 
-Static browser playground for `chdf`, pairing Monaco Editor (wired to generated `chdf pull` `.d.ts` declarations for TypeScript autocomplete and diagnostics) with an 11-step lifecycle walkthrough (**Explore & Research → Declarative → Stamp & Publish → Domain Packs**, covering `qf`, `otel`, `macro`, and `futures`) and 14 standalone recipes covering `@chdf/chdf/packs/qf`, `@chdf/chdf/packs/macro`, `@chdf/chdf/packs/futures`, and `@chdf/chdf/packs/otel`.
+Static browser playground for `chdf`, pairing Monaco Editor (wired to generated `chdf pull` `.d.ts` declarations for TypeScript autocomplete and diagnostics) with an 11-step lifecycle walkthrough (**Explore & Research → Declarative → Stamp & Publish → Domain Packs**, covering `qf`, `otel`, `macro`, and `futures`) and 18 standalone recipes covering all 7 optional packs (`@chdf/chdf/packs/qf`, `@chdf/chdf/packs/macro`, `@chdf/chdf/packs/futures`, `@chdf/chdf/packs/otel`, `@chdf/chdf/packs/analytics`, `@chdf/chdf/packs/genai`, and `@chdf/chdf/packs/ops`).
 
 ## Running locally
 
@@ -40,7 +40,7 @@ Initial page load makes zero external network requests. Chains compile synchrono
 
 ## Browser DevTools Console
 
-Open your browser's DevTools Console (`⌥⌘J` on Mac, `F12` / `Ctrl+Shift+J` on Windows & Linux) on the Playground page to interact with `chdf` directly. All DSL builders, `db`, `conn`, domain packs (`qf` from `@chdf/chdf/packs/qf`, `macro` from `@chdf/chdf/packs/macro`, `futures` from `@chdf/chdf/packs/futures`, and `otel` from `@chdf/chdf/packs/otel`), `@chdf/chdf/io` helpers (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`), and `@chdf/chdf/guide` helpers (`help`, `guide`, `searchDocs`, `lookupDoc`, `functionDocs`) are pre-bound on `window` and under `window.chdf` (alongside live getters `chdf.lastTable`, `chdf.lastSql`, `chdf.lastPlan`, and `chdf.code`).
+Open your browser's DevTools Console (`⌥⌘J` on Mac, `F12` / `Ctrl+Shift+J` on Windows & Linux) on the Playground page to interact with `chdf` directly. All DSL builders, `db`, `conn`, all 7 domain packs (`qf`, `macro`, `futures`, `otel`, `analytics`, `genai`, and `ops` from `@chdf/chdf/packs/*`), `@chdf/chdf/io` helpers (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`), and `@chdf/chdf/guide` helpers (`help`, `guide`, `searchDocs`, `lookupDoc`, `functionDocs`, with `@chdf/chdf/guide/packs` pre-registered) are pre-bound on `window` and under `window.chdf` (alongside live getters `chdf.lastTable`, `chdf.lastSql`, `chdf.lastPlan`, and `chdf.code`).
 
 Because `chdf` frames are lazy (`L1` — `await frame` resolves to the frame itself without hitting the server), end any live query with an awaited terminal (while the Playground target dropdown is set to **ClickHouse Playground** or **Local ClickHouse**):
 
@@ -87,7 +87,7 @@ node demo/pull-playground.ts
 
 ## End-to-end verification
 
-The Playwright test suite in [`demo/e2e.py`](e2e.py) verifies Monaco TypeScript autocomplete, zero unexpected diagnostics across all 11 lessons and 14 recipes, live ClickHouse Playground execution, offline behavior, and `/chdf` subpath hosting. Requires Python 3 and Playwright with Chromium:
+The Playwright test suite in [`demo/e2e.py`](e2e.py) verifies Monaco TypeScript autocomplete, zero unexpected diagnostics across all 11 lessons and 18 recipes, live ClickHouse Playground execution, offline behavior, and `/chdf` subpath hosting. Requires Python 3 and Playwright with Chromium:
 
 ```bash
 python3 demo/e2e.py --offline           # deterministic checks with zero external network calls

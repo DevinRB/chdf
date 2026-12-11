@@ -68,6 +68,7 @@ function generateExtraLibs(): { readonly outPath: string; readonly count: number
     ["file:///node_modules/chdf/seal.d.ts", resolve(DIST, "seal.d.ts")],
     ["file:///node_modules/chdf/sealed.d.ts", resolve(DIST, "sealed.d.ts")],
     ["file:///node_modules/chdf/guide.d.ts", resolve(DIST, "guide.d.ts")],
+    ["file:///node_modules/chdf/guide/packs.d.ts", resolve(DIST, "guide/packs.d.ts")],
     ["file:///playground.catalog.d.ts", resolve(DEMO, "catalog/playground.catalog.d.ts")],
   ];
 
@@ -82,7 +83,7 @@ function generateExtraLibs(): { readonly outPath: string; readonly count: number
 
   const pkg = JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf8")) as { readonly version?: string };
   const chdfVersion = `v${pkg.version ?? "0.0.0"}`;
-  let sealedGzipKb = "20.3 kB";
+  let sealedGzipKb = "29.0 kB";
   const budgetsPath = resolve(ROOT, "BUDGETS.md");
   if (existsSync(budgetsPath)) {
     const budgetsText = readFileSync(budgetsPath, "utf8");
@@ -206,7 +207,8 @@ export async function buildDemo(options: { readonly standalone?: boolean } = {})
     !existsSync(resolve(DIST, "packs/futures.d.ts")) ||
     !existsSync(resolve(DIST, "packs/analytics.d.ts")) ||
     !existsSync(resolve(DIST, "packs/genai.d.ts")) ||
-    !existsSync(resolve(DIST, "packs/ops.d.ts"))
+    !existsSync(resolve(DIST, "packs/ops.d.ts")) ||
+    !existsSync(resolve(DIST, "guide/packs.d.ts"))
   ) {
     console.log("dist/ declarations missing — running tools/build.ts ...");
     await buildDist();

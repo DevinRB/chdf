@@ -438,3 +438,86 @@ const rolled = trades.over({ orderBy: "price" }).assign({ x: expr\`pr\` });
   assert.ok(overComps);
   assert.ok(overComps.entries.some((e) => e.name === "price"));
 });
+
+test("decision 0119, 0136, 0139 (#439, H4) [fixture]: ts-plugin handles null & null helpers, filters arr.exists/arr.all, recognizes final/explode/last/bind/cached, and cleans TJson/TTuple + JsonAccessors/TupleAccessors", () => {
+  // 1. simplifyChdfQuickInfo cleans TJson, TTuple, and recognizes JsonAccessors & TupleAccessors
+  const jsonTupleCard = simplifyChdfQuickInfo(
+    "const row: RowExpr<TTuple<readonly [ColType<TInt<32, true>, false>, ColType<TJson, false>]>, false>",
+    "row",
+    "",
+  );
+  assert.ok(jsonTupleCard);
+  assert.match(jsonTupleCard.display, /Tuple\(Int32, JSON\)/);
+
+  const jsonPathHover = simplifyChdfQuickInfo(
+    "(method) JsonAccessors.jsonPath<T>(path: string, type: TypeSpec<T>): RowExpr<T, true>",
+    "jsonPath",
+    "",
+  );
+  assert.ok(jsonPathHover);
+  assert.match(jsonPathHover.docs, /JSON/i);
+
+  const tupleAtHover = simplifyChdfQuickInfo(
+    "(method) TupleAccessors.tupleAt(index: 1): RowExpr<TInt<32, true>, false>",
+    "tupleAt",
+    "",
+  );
+  assert.ok(tupleAtHover);
+  assert.match(tupleAtHover.docs, /Tuple/i);
+
+  // 2. Formula completions, semantic tokens, arr.exists/arr.all filtering, and final/explode verb contexts
+  const code = `
+import { expr, t, tableRef, where } from "./src/index.ts";
+
+const events = tableRef("analytics", "events", {
+  ts: t.DateTime("UTC"),
+  price: t.Nullable(t.Float64),
+  tags: t.Array(t.String),
+  payload: t.JSON,
+  pair: t.Tuple(t.Int32, t.String),
+});
+
+const qNull = events
+  .filter(where\`notNull(price) and isNull(price) = false\`)
+  .assign({ safe: expr\`fillNull(price, 0)\`, nothing: expr\`null\` });
+
+const qFinal = events.final().filter(where\`pr\`);
+const qExplode = events.explode("tags", { as: "tag" }).filter(where\`ta\`);
+`;
+  const { fileName, service } = createWrappedService(code);
+
+  const finalCursor = code.indexOf("where`pr`") + "where`pr".length;
+  const finalComps = service.getCompletionsAtPosition(fileName, finalCursor, undefined);
+  assert.ok(finalComps);
+  const finalNames = new Set(finalComps.entries.map((e) => e.name));
+  assert.ok(finalNames.has("price"), "final() chain must expose active columns");
+  assert.ok(finalNames.has("null"), "formula completions must include null keyword");
+  assert.ok(finalNames.has("isNull") && finalNames.has("notNull") && finalNames.has("fillNull"), "formula completions must include null helpers");
+  assert.ok(!finalNames.has("arr.exists") && !finalNames.has("arr.all"), "callback built-ins arr.exists/arr.all must not be suggested in formulas");
+
+  const explodeCursor = code.indexOf("where`ta`") + "where`ta".length;
+  const explodeComps = service.getCompletionsAtPosition(fileName, explodeCursor, undefined);
+  assert.ok(explodeComps);
+  assert.ok(explodeComps.entries.some((e) => e.name === "tag"), "explode() chain must expose unnested column in formula completions");
+
+  // Semantic tokens for isNull, notNull, fillNull (function) and null (keyword)
+  const sem = service.getEncodedSemanticClassifications(
+    fileName,
+    { start: 0, length: code.length },
+    ts.SemanticClassificationFormat.TwentyTwenty,
+  );
+  const SEM_TOKEN_FUNCTION = ((10 + 1) << 8) | (1 << 4);
+  const SEM_TOKEN_KEYWORD = ((8 + 1) << 8) | (1 << 3);
+  const tokenAt = (needle: string, offset = 0, len = needle.length): number | undefined => {
+    const idx = code.indexOf(needle) + offset;
+    for (let i = 0; i < sem.spans.length; i += 3) {
+      if (sem.spans[i] === idx && sem.spans[i + 1] === len) return sem.spans[i + 2];
+    }
+    return undefined;
+  };
+  assert.equal(tokenAt("notNull(price)", 0, 7), SEM_TOKEN_FUNCTION);
+  assert.equal(tokenAt("isNull(price)", 0, 6), SEM_TOKEN_FUNCTION);
+  assert.equal(tokenAt("fillNull(price, 0)", 0, 8), SEM_TOKEN_FUNCTION);
+  assert.equal(tokenAt("expr`null`", 5, 4), SEM_TOKEN_KEYWORD);
+});
+

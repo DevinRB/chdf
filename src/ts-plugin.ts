@@ -246,17 +246,22 @@ export const KNOWN_AGG_FN_DOCS: Readonly<Record<string, string>> = Object.freeze
   exponentialTimeDecayedAvg: "Time-decayed weighted average.",
 });
 
-const FORMULA_KEYWORDS = ["and", "or", "not", "true", "false"] as const;
+const FORMULA_KEYWORDS = ["and", "or", "not", "true", "false", "null"] as const;
 const FORMULA_KEYWORD_SET = new Set<string>(FORMULA_KEYWORDS);
+const FORMULA_NULL_HELPERS = ["isNull", "notNull", "fillNull"] as const;
+const FORMULA_NULL_HELPER_SET = new Set<string>(FORMULA_NULL_HELPERS);
 const REDUCTION_SET = new Set<string>(REDUCTIONS);
 const BUILTIN_NAMES = Object.freeze(Object.keys(BUILTINS));
 const BUILTIN_SET = new Set<string>(BUILTIN_NAMES);
-const FORMULA_BUILTIN_NAMES = Object.freeze(BUILTIN_NAMES.filter((b) => b !== "arr.map" && b !== "arr.filter"));
+const FORMULA_BUILTIN_NAMES = Object.freeze(
+  BUILTIN_NAMES.filter((b) => b !== "arr.map" && b !== "arr.filter" && b !== "arr.exists" && b !== "arr.all"),
+);
 const FRAME_VERB_METHODS = new Set([
   "filter", "select", "assign", "drop", "rename", "sortBy", "groupBy", "agg", "resample",
   "join", "leftJoin", "semiJoin", "antiJoin", "asofJoin", "having", "distinct",
   "distinctValues", "valueCounts", "limitBy", "latestBy", "expect", "withRoles", "window", "union",
   "tap", "pipe", "roll", "cum", "over", "limit", "nanToNull", "fillNull",
+  "final", "explode", "last", "bind", "cached",
 ]);
 
 // Semantic token encodings matching TypeScript classifier2020 (`((typeIdx + 1) << 8) | modifierSet`)
@@ -323,19 +328,40 @@ function stripMethodTypeParams(text: string): string {
   return out + text.slice(pos);
 }
 
+function splitTopLevelArgs(text: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "<" || ch === "(" || ch === "[" || ch === "{") depth++;
+    else if (ch === ">" || ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      parts.push(text.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start).trim());
+  return parts;
+}
+
 function cleanChdfTypeAtoms(raw: string): string {
   let s = raw;
-  s = replaceBalancedGeneric(s, "ColType", (inner) => inner.split(",")[0]?.trim() ?? inner.trim());
+  s = replaceBalancedGeneric(s, "ColType", (inner) => splitTopLevelArgs(inner)[0] ?? inner.trim());
   s = replaceBalancedGeneric(s, "TInt", (inner) => {
-    const parts = inner.split(",").map((p) => p.trim());
+    const parts = splitTopLevelArgs(inner);
     const bits = parts[0] ?? "64";
     const signed = parts[1] !== "false";
     return `${signed ? "Int" : "UInt"}${bits}`;
   });
   s = replaceBalancedGeneric(s, "TStr", () => "String");
   s = replaceBalancedGeneric(s, "TEnum", (inner) => `Enum(${inner.length > 36 ? `${inner.slice(0, 33)}…` : inner})`);
-  s = replaceBalancedGeneric(s, "TArray", (inner) => `Array(${inner.split(",")[0]?.trim() ?? inner.trim()})`);
+  s = replaceBalancedGeneric(s, "TArray", (inner) => `Array(${splitTopLevelArgs(inner)[0] ?? inner.trim()})`);
   s = replaceBalancedGeneric(s, "TMap", (inner) => `Map(${inner.trim()})`);
+  s = replaceBalancedGeneric(s, "TTuple", (inner) => {
+    const stripped = inner.trim().replace(/^readonly\s+/, "").replace(/^\[([\s\S]*)\]$/, "$1").trim();
+    return stripped ? `Tuple(${stripped})` : "Tuple";
+  });
   s = s
     .replace(/\bTBool\b/g, "Bool")
     .replace(/\bTFloat\b/g, "Float64")
@@ -344,6 +370,8 @@ function cleanChdfTypeAtoms(raw: string): string {
     .replace(/\bTTime\b/g, "DateTime")
     .replace(/\bTUuid\b/g, "UUID")
     .replace(/\bTIp\b/g, "IP")
+    .replace(/\bTJson\b/g, "JSON")
+    .replace(/\bTTuple\b/g, "Tuple")
     .replace(/\bTOpaque\b/g, "Opaque")
     .replace(/\bTAny\b/g, "Any");
   return s;
@@ -383,13 +411,13 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
   if (/\b(?:CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|AggOps|TimeAccessors)\b/.test(rawDisplay)) {
     return hits.find((h) => h.category === "operator") ?? hits[0]!;
   }
-  if (/\b(?:StringAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors)\b/.test(rawDisplay) || symbolName.includes(".")) {
+  if (/\b(?:StringAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|JsonAccessors|TupleAccessors)\b/.test(rawDisplay) || symbolName.includes(".")) {
     return hits.find((h) => h.category === "builtin" || h.category === "helper" || h.category === "pack") ?? hits[0]!;
   }
   return hits.find((h) => h.category === "constructor" || h.category === "helper" || h.category === "pack") ?? hits[0]!;
 }
 
-const CHDF_TYPE_SIGNAL = /\b(?:Frame|LocalFrame|CatalogTable|SemanticTable|SemanticModel|RowExpr|AggExpr|Expr|ColType|CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|AggOps|StringAccessors|TimeAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|FnNamespace|AggFnNamespace|QfNamespace|MacroNamespace|FuturesNamespace|OtelNamespace|AnalyticsNamespace|GenAiNamespace|OpsNamespace|TypeSpec|TypeSpecs|LawSpec|Val|Typed)\b/;
+const CHDF_TYPE_SIGNAL = /\b(?:Frame|LocalFrame|CatalogTable|SemanticTable|SemanticModel|RowExpr|AggExpr|Expr|ColType|CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|AggOps|StringAccessors|TimeAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|JsonAccessors|TupleAccessors|FnNamespace|AggFnNamespace|QfNamespace|MacroNamespace|FuturesNamespace|OtelNamespace|AnalyticsNamespace|GenAiNamespace|OpsNamespace|TypeSpec|TypeSpecs|LawSpec|Val|Typed)\b/;
 
 /**
  * Simplify verbose chdf TypeScript QuickInfo display text, format compact Frame/LocalFrame
@@ -771,6 +799,14 @@ export function getFormulaCompletions(
       ...(replacementSpan ? { replacementSpan } : {}),
     });
   }
+  for (const h of FORMULA_NULL_HELPERS) {
+    entries.push({
+      name: h,
+      kind: tsLib.ScriptElementKind.functionElement,
+      sortText: `1_${h}`,
+      ...(replacementSpan ? { replacementSpan } : {}),
+    });
+  }
   if (tagKind === "expr") {
     for (const r of REDUCTIONS) {
       entries.push({
@@ -1012,7 +1048,7 @@ function collectFormulaSemanticTokens(
           out.push(absStart, dot, SEM_TOKEN_NAMESPACE);
           out.push(absStart + dot + 1, word.length - dot - 1, SEM_TOKEN_FUNCTION);
         } else if (
-          (BUILTIN_SET.has(word) || REDUCTION_SET.has(word) || word === "now") &&
+          (BUILTIN_SET.has(word) || REDUCTION_SET.has(word) || FORMULA_NULL_HELPER_SET.has(word) || word === "now") &&
           (followedByParen || !colNames.has(word))
         ) {
           out.push(absStart, word.length, SEM_TOKEN_FUNCTION);
