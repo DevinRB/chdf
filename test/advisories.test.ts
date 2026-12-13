@@ -1,0 +1,391 @@
+// Comprehensive coverage of all 16 spec §13 AdvisoryCode values, including A-INT-WRAP (S14),
+// A-EXACT-LARGE, A-WIDE-STRING, and A-RIGHT-UNFILTERED positive/negative controls and invariants.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  canonicalize,
+  catalog,
+  count,
+  law,
+  lit,
+  loadPlan,
+  param,
+  planHash,
+  t,
+  tableRef,
+  type AdvisoryCode,
+  type Plan,
+} from "../src/index.ts";
+import { seal } from "../src/seal.ts";
+import { panamaAdjust } from "../src/packs/futures.ts";
+import { snapshotOf, table } from "./snapshots.ts";
+
+const ALL_ADVISORY_CODES: readonly AdvisoryCode[] = [
+  "A-KEY-FILTER",
+  "A-KEY-WRAPPED",
+  "A-WIDE-STRING",
+  "A-EXACT-LARGE",
+  "A-RIGHT-UNFILTERED",
+  "A-FINAL-LARGE",
+  "A-FANOUT",
+  "A-INT-WRAP",
+  "A-NONUNIQUE-ORDER",
+  "A-ASSUMED-LAG",
+  "A-VALUE-OUTSIDE",
+  "A-CTE-RESCAN",
+  "A-EWM-LARGE",
+  "A-LC-REDUNDANT-KEY",
+  "A-MODEL-ASSUMPTION",
+  "A-NONCAUSAL",
+];
+
+type Row = Record<string, any>;
+interface FrameLike {
+  advise(): readonly { readonly code: AdvisoryCode; readonly message: string; readonly suggestion?: string }[];
+  sql(): { readonly sql: string; readonly params: readonly unknown[]; readonly planHash: string };
+  toIR(): Plan;
+  [key: string]: any;
+}
+
+const codesOf = (f: FrameLike): AdvisoryCode[] => f.advise().map((a) => a.code);
+
+test("S14 [fixture]: advise() emits A-INT-WRAP for 64-bit integer +, -, *, and sum(), and clears with widen() or narrower/non-wrapping types (#457)", () => {
+  const nums = tableRef("mkt", "nums", {
+    a64: t.Int64,
+    b64: t.Int64,
+    u64: t.UInt64,
+    v64: t.UInt64,
+    a32: t.Int32,
+    b32: t.Int32,
+    u32: t.UInt32,
+    f64: t.Float64,
+    dec: t.Decimal(18, 4),
+    sym: t.String,
+  }) as unknown as Row;
+
+  // Positive cases: 64-bit signed/unsigned +, -, *, and integer sum (aggregate, filtered, and windowed).
+  for (const [label, q] of [
+    ["Int64 add", nums.select((r: Row) => ({ x: r.a64.add(r.b64) }))],
+    ["Int64 add literal", nums.select((r: Row) => ({ x: r.a64.add(1) }))],
+    ["Int64 sub", nums.select((r: Row) => ({ x: r.a64.sub(r.b64) }))],
+    ["Int64 mul", nums.select((r: Row) => ({ x: r.a64.mul(r.b64) }))],
+    ["UInt64 add", nums.select((r: Row) => ({ x: r.u64.add(r.v64) }))],
+    ["UInt64 sub", nums.select((r: Row) => ({ x: r.u64.sub(r.v64) }))],
+    ["UInt64 mul", nums.select((r: Row) => ({ x: r.u64.mul(r.v64) }))],
+    ["Int64 sum()", nums.agg((r: Row) => ({ s: r.a64.sum() }))],
+    ["UInt64 sum()", nums.groupBy("sym").agg((r: Row) => ({ s: r.u64.sum() }))],
+    ["Int64 sum().where()", nums.agg((r: Row) => ({ s: r.a64.sum().where(r.b64.gt(0)) }))],
+    ["Int64 sum().over()", nums.select((r: Row) => ({ s: r.a64.sum().over({ by: r.sym }) }))],
+    ["promoted Int32*Int32 + 1 (Int64 + lit)", nums.select((r: Row) => ({ x: r.a32.mul(r.b32).add(1) }))],
+  ] as const) {
+    const adv = (q as FrameLike).advise();
+    assert.ok(
+      adv.some((a) => a.code === "A-INT-WRAP" && Boolean(a.suggestion?.includes("widen"))),
+      `expected A-INT-WRAP with widen() suggestion for ${label}, got ${JSON.stringify(adv)}`,
+    );
+  }
+
+  // Negative controls: widen() on an operand, <=32-bit ops/sum, Float64/Decimal mixed ops, division/mean.
+  for (const [label, q] of [
+    ["widen() lhs Int64 add", nums.select((r: Row) => ({ x: r.a64.widen().add(r.b64) }))],
+    ["widen() rhs Int64 mul", nums.select((r: Row) => ({ x: r.a64.mul(r.b64.widen()) }))],
+    ["widen() UInt64 sub", nums.select((r: Row) => ({ x: r.u64.widen().sub(r.v64) }))],
+    ["widen() Int64 sum()", nums.agg((r: Row) => ({ s: r.a64.widen().sum() }))],
+    ["widen() UInt64 sum()", nums.agg((r: Row) => ({ s: r.u64.widen().sum() }))],
+    ["Int32 add (widens to Int64)", nums.select((r: Row) => ({ x: r.a32.add(r.b32) }))],
+    ["Int32 mul (widens to Int64)", nums.select((r: Row) => ({ x: r.a32.mul(r.b32) }))],
+    ["UInt32 sum() (widens to UInt64)", nums.agg((r: Row) => ({ s: r.u32.sum() }))],
+    ["Int64 + Float64", nums.select((r: Row) => ({ x: r.a64.add(r.f64) }))],
+    ["Int64 + Decimal", nums.select((r: Row) => ({ x: r.a64.add(r.dec) }))],
+    ["Int64 div / floordiv / mod / mean", nums.agg((r: Row) => ({ m: r.a64.mean(), n: count() }))],
+    ["Int64 floordiv & mod", nums.select((r: Row) => ({ d: r.a64.floordiv(2), m: r.a64.mod(2), q: r.a64.div(2) }))],
+  ] as const) {
+    assert.deepEqual(
+      codesOf(q as FrameLike).filter((c) => c === "A-INT-WRAP"),
+      [],
+      `unexpected A-INT-WRAP for ${label}`,
+    );
+  }
+});
+
+test("§13 [fixture]: advise() emits A-EXACT-LARGE for exact nunique(), median(), and quantile() over >100k estimated rows, and clears with approx or limit (#457)", () => {
+  const mkSnap = () =>
+    snapshotOf([
+      { ...table("mkt", "big_events", [["sym", "LowCardinality(String)"], ["px", "Float64"]]), rows: "250000" },
+      { ...table("mkt", "small_events", [["sym", "LowCardinality(String)"], ["px", "Float64"]]), rows: "5000" },
+      table("mkt", "unknown_events", [["sym", "LowCardinality(String)"], ["px", "Float64"]]),
+    ]);
+  const cat = catalog(mkSnap()) as unknown as { table(db: string, tbl: string): Row };
+  const big = cat.table("mkt", "big_events");
+  const small = cat.table("mkt", "small_events");
+  const unknown = cat.table("mkt", "unknown_events");
+
+  // Positive cases: aggregate and windowed exact nunique(), median(), quantile().
+  for (const [label, q] of [
+    ["exact nunique()", big.agg((r: Row) => ({ u: r.sym.nunique() }))],
+    ["exact median()", big.agg((r: Row) => ({ m: r.px.median() }))],
+    ["exact quantile(0.95)", big.agg((r: Row) => ({ q: r.px.quantile(0.95) }))],
+    ["windowed exact quantile()", big.select((r: Row) => ({ q: r.px.quantile(0.9).over({ by: r.sym }) }))],
+    ["windowed exact nunique()", big.select((r: Row) => ({ u: r.sym.nunique().over() }))],
+  ] as const) {
+    const adv = (q as FrameLike).advise();
+    assert.ok(
+      adv.some((a) => a.code === "A-EXACT-LARGE" && Boolean(a.suggestion?.includes("approx"))),
+      `expected A-EXACT-LARGE for ${label}, got ${JSON.stringify(adv)}`,
+    );
+  }
+
+  // Negative controls: approx: true, <= 100k limit, small table, unknown row count, non-exact reductions.
+  for (const [label, q] of [
+    ["approx nunique()", big.agg((r: Row) => ({ u: r.sym.nunique({ approx: true }) }))],
+    ["approx median()", big.agg((r: Row) => ({ m: r.px.median({ approx: true }) }))],
+    ["approx quantile()", big.agg((r: Row) => ({ q: r.px.quantile(0.95, { approx: true }) }))],
+    ["windowed approx quantile()", big.select((r: Row) => ({ q: r.px.quantile(0.5, { approx: true }).over({ by: r.sym }) }))],
+    ["limit-bounded exact nunique()", big.limit(1000).agg((r: Row) => ({ u: r.sym.nunique() }))],
+    ["small table exact nunique()", small.agg((r: Row) => ({ u: r.sym.nunique() }))],
+    ["small table exact median()", small.agg((r: Row) => ({ m: r.px.median() }))],
+    ["unknown-rows exact quantile()", unknown.agg((r: Row) => ({ q: r.px.quantile(0.5) }))],
+    ["sum/count on big table", big.agg((r: Row) => ({ s: r.px.sum(), n: count() }))],
+  ] as const) {
+    assert.deepEqual(
+      codesOf(q as FrameLike).filter((c) => c === "A-EXACT-LARGE"),
+      [],
+      `unexpected A-EXACT-LARGE for ${label}`,
+    );
+  }
+});
+
+test("§13 [fixture]: advise() emits A-WIDE-STRING on unbounded wide String scans without key pruning or scan limit (#457)", () => {
+  const keyedRaw = table("mkt", "keyed_logs", [
+    ["ts", "DateTime('UTC')"],
+    ["id", "UInt32"],
+    ["tag", "LowCardinality(String)"],
+    ["code", "FixedString(8)"],
+    ["msg", "String"],
+    ["note", "Nullable(String)"],
+  ]);
+  const keyedTbl = {
+    ...keyedRaw,
+    rows: "250000",
+    sortingKey: ["ts"],
+    primaryKey: ["ts"],
+    columns: keyedRaw.columns.map((c) => (c.name === "ts" ? { ...c, keys: { ...c.keys, sorting: true, primary: true } } : c)),
+  };
+  const unkeyedTbl = {
+    ...table("mkt", "plain_logs", [
+      ["id", "UInt32"],
+      ["tag", "LowCardinality(String)"],
+      ["msg", "String"],
+    ]),
+    rows: "250000",
+  };
+  const smallTbl = { ...keyedTbl, table: "small_logs", rows: "5000" };
+  const unknownTbl = { ...keyedRaw, table: "unknown_logs" };
+
+  const cat = catalog(snapshotOf([keyedTbl, unkeyedTbl, smallTbl, unknownTbl])) as unknown as { table(db: string, tbl: string): Row };
+  const keyed = cat.table("mkt", "keyed_logs");
+  const unkeyed = cat.table("mkt", "plain_logs");
+  const small = cat.table("mkt", "small_logs");
+  const unknown = cat.table("mkt", "unknown_logs");
+
+  // Positive cases: reading/filtering/sorting wide String (or Nullable(String)) without key filter or scan-level limit.
+  for (const [label, q] of [
+    ["bare keyed scan reading String", keyed],
+    ["select wide String without key filter", keyed.select("id", "msg")],
+    ["select Nullable(String) without key filter", keyed.select("id", "note")],
+    ["str.contains filter on keyed table without key filter", keyed.filter((r: Row) => r.msg.str.contains("err")).select("id")],
+    ["groupBy wide String without key filter on keyed table", keyed.groupBy("msg").agg(() => ({ n: count() }))],
+    ["unkeyed select wide String", unkeyed.select("id", "msg")],
+    ["unkeyed str.contains filter", unkeyed.filter((r: Row) => r.msg.str.contains("panic")).select("id")],
+    ["unkeyed sortBy wide String", unkeyed.sortBy("msg").select("id")],
+    ["unkeyed agg measure on wide String", unkeyed.agg((r: Row) => ({ u: r.msg.nunique({ approx: true }) }))],
+    ["limit AFTER string filter still scans wide String", unkeyed.filter((r: Row) => r.msg.str.contains("panic")).select("id").limit(50)],
+    ["limit AFTER sort on wide String still scans wide String", unkeyed.sortBy("msg").select("id").limit(50)],
+  ] as const) {
+    const adv = (q as FrameLike).advise();
+    assert.ok(
+      adv.some((a) => a.code === "A-WIDE-STRING" && Boolean(a.suggestion?.includes("key column"))),
+      `expected A-WIDE-STRING for ${label}, got ${JSON.stringify(adv)}`,
+    );
+  }
+
+  // Negative controls: key-pruned scan, Pass-2 pushed key filter, unused String pruned by select, LowCardinality/FixedString only, scan-level limit, small/unknown tables.
+  for (const [label, q] of [
+    ["key filter clears A-WIDE-STRING", keyed.filter((r: Row) => r.ts.ge("2026-01-01T00:00:00Z")).select("id", "msg")],
+    ["key filter + str.contains clears A-WIDE-STRING", keyed.filter((r: Row) => r.ts.ge("2026-01-01T00:00:00Z").and(r.msg.str.contains("err")))],
+    ["Pass-2 pushed key filter clears A-WIDE-STRING", keyed.assign((r: Row) => ({ next_id: r.id.add(1) })).filter((r: Row) => r.ts.ge("2026-01-01T00:00:00Z")).select("next_id", "msg")],
+    ["unused String pruned by select", keyed.select("id", "ts")],
+    ["LowCardinality & FixedString only", keyed.select("id", "tag", "code")],
+    ["scan-level limit bounds keyed select", keyed.select("id", "msg").limit(100)],
+    ["scan-level limit bounds unkeyed select", unkeyed.select("id", "msg").limit(100)],
+    ["small table (<= 8192 rows)", small.select("id", "msg")],
+    ["unknown row estimate", unknown.select("id", "msg")],
+    ["unkeyed groupBy(tag) / groupBy(msg) without filter/nonGroup usage", unkeyed.groupBy("msg").agg(() => ({ n: count() }))],
+  ] as const) {
+    assert.deepEqual(
+      codesOf(q as FrameLike).filter((c) => c === "A-WIDE-STRING"),
+      [],
+      `unexpected A-WIDE-STRING for ${label}`,
+    );
+  }
+});
+
+test("§13 [fixture]: advise() emits A-RIGHT-UNFILTERED for unfiltered multi-granule right join/asofJoin inputs and respects Pass 2 pushdown & limit (#457)", () => {
+  const mkJoinTables = () => {
+    const leftTbl = table("mkt", "orders", [["id", "UInt32"], ["sym", "LowCardinality(String)"], ["ts", "DateTime64(3, 'UTC')"], ["px", "Float64"]]);
+    const bigRightTbl = {
+      ...table("mkt", "big_quotes", [["id", "UInt32"], ["sym", "LowCardinality(String)"], ["ts", "DateTime64(3, 'UTC')"], ["bid", "Float64"], ["active", "Bool"]]),
+      rows: "250000",
+      roles: { inferred: {}, annotated: { entityKeys: ["sym"], uniqueKeys: true } },
+    };
+    const bigAsofTbl = {
+      ...table("mkt", "big_asof", [["sym", "LowCardinality(String)"], ["ts", "DateTime64(3, 'UTC')"], ["bid", "Float64"]]),
+      rows: "250000",
+      roles: { inferred: {}, annotated: { entityKeys: ["sym"], eventTime: "ts", uniqueOrder: true } },
+    };
+    const smallRightTbl = { ...bigRightTbl, table: "small_quotes", rows: "5000" };
+    const unknownRightTbl = table("mkt", "unknown_quotes", [["id", "UInt32"], ["sym", "LowCardinality(String)"], ["bid", "Float64"]]);
+    return catalog(snapshotOf([leftTbl, bigRightTbl, bigAsofTbl, smallRightTbl, unknownRightTbl])) as unknown as { table(db: string, tbl: string): Row };
+  };
+
+  const cat = mkJoinTables();
+  const orders = cat.table("mkt", "orders");
+  const bigRight = cat.table("mkt", "big_quotes");
+  const bigAsof = cat.table("mkt", "big_asof");
+  const smallRight = cat.table("mkt", "small_quotes");
+  const unknownRight = cat.table("mkt", "unknown_quotes");
+
+  // Positive cases: unfiltered multi-granule right inputs on join, leftJoin, asofJoin, projected right, and omitted/unbound optional filter.
+  const optRight = bigRight.filter((r: Row) => r.active.eq(param.optional("act")));
+  for (const [label, q] of [
+    ["inner join unfiltered big right", orders.join(bigRight, { on: "id", expect: "m:1", suffix: "_q" })],
+    ["left join unfiltered big right", orders.leftJoin(bigRight, { on: "id", expect: "m:1", suffix: "_q" })],
+    ["asofJoin unfiltered big right", orders.asofJoin(bigAsof, { on: "sym", time: ["ts", "ts"], tieBreak: "unique", suffix: "_q" })],
+    ["projected unfiltered big right", orders.leftJoin(bigRight.select("id", "bid"), { on: "id", expect: "m:1", suffix: "_q" })],
+    ["unbound optional right filter", orders.leftJoin(optRight, { on: "id", expect: "m:1", suffix: "_q" })],
+    ["omitted optional right filter", orders.leftJoin(optRight.bind({ act: undefined }), { on: "id", expect: "m:1", suffix: "_q" })],
+  ] as const) {
+    const adv = (q as FrameLike).advise();
+    assert.ok(
+      adv.some((a) => a.code === "A-RIGHT-UNFILTERED" && Boolean(a.suggestion?.includes("Filter"))),
+      `expected A-RIGHT-UNFILTERED for ${label}, got ${JSON.stringify(adv)}`,
+    );
+  }
+
+  // Negative controls: direct right filter, Pass-2 pushed right filter on inner join, bound optional filter, limit <= 8192, small/unknown right.
+  for (const [label, q] of [
+    ["filtered big right", orders.leftJoin(bigRight.filter((r: Row) => r.active.eq(true)), { on: "id", expect: "m:1", suffix: "_q" })],
+    ["filter -> project big right", orders.leftJoin(bigRight.filter((r: Row) => r.active.eq(true)).select("id", "bid"), { on: "id", expect: "m:1", suffix: "_q" })],
+    ["Pass-2 pushed right filter after inner join", orders.join(bigRight, { on: "id", expect: "m:1", suffix: "_q" }).filter((r: Row) => r.active.eq(true))],
+    ["bound optional right filter", orders.leftJoin(optRight.bind({ act: true }), { on: "id", expect: "m:1", suffix: "_q" })],
+    ["limit-bounded big right", orders.leftJoin(bigRight.limit(100), { on: "id", expect: "m:1", suffix: "_q" })],
+    ["scalar agg right (1 row)", orders.assign(() => ({ k: lit(1, t.UInt8) })).leftJoin(bigRight.agg(() => ({ n: count() })).assign(() => ({ k: lit(1, t.UInt8) })), { on: "k", expect: "m:1", suffix: "_q" })],
+    ["small table right (<= 8192 rows)", orders.leftJoin(smallRight, { on: "id", expect: "m:1", suffix: "_q" })],
+    ["unknown-rows right", orders.leftJoin(unknownRight, { on: "id", expect: "m:1", suffix: "_q" })],
+  ] as const) {
+    assert.deepEqual(
+      codesOf(q as FrameLike).filter((c) => c === "A-RIGHT-UNFILTERED"),
+      [],
+      `unexpected A-RIGHT-UNFILTERED for ${label}`,
+    );
+  }
+});
+
+test("L14, S14, §13 [fixture]: advise() never alters SQL/planHash, round-trips through loadPlan + catalog.frame(), blocks seal({ failOnAdvisory: true }), and emits all 16 AdvisoryCode values (#457)", () => {
+  const snap = snapshotOf([
+    {
+      ...table("mkt", "full_tbl", [
+        ["k_lc", "LowCardinality(String)"],
+        ["ts", "DateTime64(3, 'UTC')"],
+        ["seq", "UInt64"],
+        ["msg", "String"],
+        ["px", "Float64"],
+      ]),
+      rows: "250000",
+      sortingKey: ["k_lc", "ts"],
+      primaryKey: ["k_lc", "ts"],
+      columns: [
+        ...table("mkt", "full_tbl", [
+          ["k_lc", "LowCardinality(String)"],
+          ["ts", "DateTime64(3, 'UTC')"],
+          ["seq", "UInt64"],
+          ["msg", "String"],
+          ["px", "Float64"],
+        ]).columns.map((c, idx) => (idx <= 1 ? { ...c, keys: { ...c.keys, sorting: true, primary: true } } : c)),
+      ],
+      roles: { inferred: {}, annotated: { eventTime: "ts", assumedLag: { kind: "fixed", ns: "300000000000" } } },
+    },
+    {
+      ...table("mkt", "hint_tbl", [
+        ["tier", "String", ["gold", "silver"]],
+        ["k", "Int64"],
+        ["ts", "DateTime64(3, 'UTC')"],
+        ["px", "Float64"],
+      ]),
+      rows: "250000",
+    },
+    { ...table("mkt", "rmt_tbl", [["id", "Int64"], ["v", "Int64"]]), engine: "ReplacingMergeTree", rows: "250000" },
+  ]);
+
+  const cat = catalog(snap) as unknown as { frame(p: unknown): FrameLike; table(db: string, tbl: string): Row };
+  const full = cat.table("mkt", "full_tbl");
+  const hint = cat.table("mkt", "hint_tbl");
+  const rmt = cat.table("mkt", "rmt_tbl");
+
+  // Round-trip + immutability + seal({ failOnAdvisory: true }) for all 4 new advisories.
+  const fourQueries: readonly [AdvisoryCode, FrameLike][] = [
+    ["A-INT-WRAP", hint.select((r: Row) => ({ x: r.k.add(1) }))],
+    ["A-EXACT-LARGE", hint.agg((r: Row) => ({ u: r.tier.nunique() }))],
+    ["A-WIDE-STRING", full.select("k_lc", "msg")],
+    ["A-RIGHT-UNFILTERED", full.filter((r: Row) => r.k_lc.eq("A")).leftJoin(hint, { on: "ts", expect: "m:1", suffix: "_h" })],
+  ];
+  for (const [expected, q] of fourQueries) {
+    const before = q.sql();
+    const adv = q.advise();
+    assert.ok(adv.some((a) => a.code === expected), `expected ${expected}`);
+    assert.deepEqual(q.sql(), before, `${expected}: advise() must not alter sql/params/planHash`);
+    const reloaded = cat.frame(loadPlan(canonicalize(q.toIR()), { mode: "safe" }));
+    assert.deepEqual(codesOf(reloaded), codesOf(q), `${expected}: loaded plan preserves advisories`);
+    assert.equal(planHash(reloaded.toIR()), before.planHash);
+    assert.throws(
+      () => seal({ q: q as never }, { target: "handlers", failOnAdvisory: true }),
+      (err: unknown) => err instanceof Error && "code" in err && (err as { code: string }).code === "E-LAW",
+    );
+  }
+
+  // Trigger all 16 AdvisoryCode values across realistic frames and assert exact full coverage of spec §13.
+  const futBars = tableRef("mkt", "fut", {
+    root: t.String,
+    date: t.Date,
+    contract: t.String,
+    close: t.Float64,
+    prev_close: t.Float64,
+  }).expect(law.unique("root", "date"), { assume: true });
+
+  const observed = new Set<AdvisoryCode>();
+  const sampleQueries: readonly FrameLike[] = [
+    full.select("k_lc", "msg"), // A-KEY-FILTER, A-WIDE-STRING
+    full.filter((r: Row) => r.k_lc.str.lower().eq("a")), // A-KEY-WRAPPED
+    full.filter((r: Row) => [r.k_lc.eq("A"), r.k_lc.le("Z")]), // A-LC-REDUNDANT-KEY
+    hint.agg((r: Row) => ({ u: r.tier.nunique(), s: r.k.sum() })), // A-EXACT-LARGE, A-INT-WRAP
+    full.filter((r: Row) => r.k_lc.eq("A")).leftJoin(hint, { on: "ts", suffix: "_h" }), // A-RIGHT-UNFILTERED, A-FANOUT
+    rmt.final(), // A-FINAL-LARGE
+    full.latestBy({ key: "k_lc", orderBy: "ts" }), // A-NONUNIQUE-ORDER
+    full.expect(law.causal()), // A-ASSUMED-LAG
+    hint.filter((r: Row) => r.tier.eq("platinum")), // A-VALUE-OUTSIDE
+    hint.leftJoin(hint, { on: "k", expect: "1:1", suffix: "_r" }), // A-CTE-RESCAN
+    full.expect(law.unique("ts"), { assume: true }).agg((r: Row) => ({ e: r.px.ewm({ halflife: "1h", orderBy: "ts" }) })), // A-EWM-LARGE
+    futBars.pipe(
+      panamaAdjust({
+        close: "close",
+        contract: "contract",
+        prevContractClose: "prev_close",
+        by: "root",
+        orderBy: "date",
+      }),
+    ) as unknown as FrameLike, // A-MODEL-ASSUMPTION, A-NONCAUSAL
+  ];
+  for (const q of sampleQueries) for (const a of q.advise()) observed.add(a.code);
+  assert.deepEqual([...observed].sort(), [...ALL_ADVISORY_CODES].sort());
+});

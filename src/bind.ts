@@ -388,6 +388,8 @@ class Binder {
   readonly #vars = new Map<string, Ex>();
   /** Current expression recursion depth during binding (L13). */
   #exprDepth = 0;
+  /** Wrapping integer arithmetic/sum nodes already advised on during Pass 1 (S14, §13). */
+  readonly #seenIntWrap = new WeakSet<Node>();
   /** What pass 2 asks of the plan, as this pass bound it: columns, types, roles, and proofs of each plan node. */
   readonly seen: Seen = { frames: new WeakMap(), types: new WeakMap(), facts: new WeakMap(), proofs: new WeakMap() };
 
@@ -738,7 +740,27 @@ class Binder {
         }
         const lhs = ex(node.lhs);
         const lhsObs = eqOp ? this.#obsOf(node.lhs) : undefined;
-        const made = (lhs as unknown as Call)[METHOD[node.op]!]!(compared && untyped(node.rhs) ? this.#use(node.rhs, lhs.rt, criterion, false, lhsObs) : ex(node.rhs, lhs, lhsObs));
+        const rhs = compared && untyped(node.rhs) ? this.#use(node.rhs, lhs.rt, criterion, false, lhsObs) : ex(node.rhs, lhs, lhsObs);
+        const made = (lhs as unknown as Call)[METHOD[node.op]!]!(rhs);
+        if (
+          this.#advice &&
+          (node.op === "ADD" || node.op === "SUB" || node.op === "MUL") &&
+          lhs.rt.kind === "int" &&
+          rhs instanceof Ex &&
+          rhs.rt.kind === "int" &&
+          Math.max(lhs.rt.bits ?? 64, rhs.rt.bits ?? 64) === 64 &&
+          !this.#seenIntWrap.has(node)
+        ) {
+          this.#seenIntWrap.add(node);
+          const sym = node.op === "ADD" ? "+" : node.op === "SUB" ? "-" : "*";
+          this.#advice.push(
+            Object.freeze({
+              code: "A-INT-WRAP",
+              message: `64-bit integer ${sym} (${lhs.rt.text || lhs.rt.kind}, ${rhs.rt.text || rhs.rt.kind}) can wrap silently on overflow in ClickHouse (S14).`,
+              suggestion: fixFor("A-INT-WRAP"),
+            }),
+          );
+        }
         // `div` writes a decimal quotient as a node of its own. A plain division that turns out to have a decimal on either side
         // was written where the types were not known, or by hand: the compiler does not guess its scale (spec §6.2).
         if (made.node.kind === "decimalDiv") fail("E-TYPE", "Division involving a Decimal requires a decimalDiv node with explicit scale and rounding (S13), but this plan used plain DIV without known types.", { suggestion: "Build the division on a typed frame so the compiler can record scale and rounding." });
@@ -778,6 +800,23 @@ class Binder {
         const restricted = where ? made.where(where) : made;
         if ((node.kernel === "first" || node.kernel === "last" || node.kernel === "ewm") && orderBy?.some((k) => k.collate !== undefined)) {
           notYet(`Compiling ${node.kernel}() with collate in orderBy`, "ClickHouse argMax/argMin tuple ordering does not support COLLATE (S19).");
+        }
+        if (
+          this.#advice &&
+          node.kernel === "sum" &&
+          arg &&
+          arg.rt.kind === "int" &&
+          (arg.rt.bits ?? 64) === 64 &&
+          !this.#seenIntWrap.has(node)
+        ) {
+          this.#seenIntWrap.add(node);
+          this.#advice.push(
+            Object.freeze({
+              code: "A-INT-WRAP",
+              message: `sum() over 64-bit integer (${arg.rt.text || arg.rt.kind}) stays 64-bit and can wrap silently on overflow in ClickHouse (S14).`,
+              suggestion: fixFor("A-INT-WRAP"),
+            }),
+          );
         }
         return node.distinct ? restricted.distinct() : restricted;
       }
@@ -1286,9 +1325,25 @@ function exprHasKind(root: Node, predicate: (obj: Record<string, unknown>) => bo
 const exprHasEwm = (root: Node): boolean => exprHasKind(root, (obj) => obj["kind"] === "agg" && obj["kernel"] === "ewm");
 const exprHasWindowOrShift = (root: Node): boolean => exprHasKind(root, (obj) => obj["kind"] === "window" || obj["kind"] === "shift");
 
+function exactLargeKernel(root: Node): "nunique" | "quantile" | undefined {
+  let found: "nunique" | "quantile" | undefined;
+  exprHasKind(root, (obj) => {
+    if (
+      obj["kind"] === "agg" &&
+      (obj["kernel"] === "nunique" || obj["kernel"] === "quantile") &&
+      (obj["options"] as { approx?: boolean } | undefined)?.approx !== true
+    ) {
+      found = obj["kernel"] as "nunique" | "quantile";
+      return true;
+    }
+    return false;
+  });
+  return found;
+}
+
 type LcFilterState = { eq: number; other: number; reported: boolean };
 
-/** Plan-level cost advisories: repeated subplans / self-joins (A-CTE-RESCAN, E9, §3.1), unpartitioned or large ewm (A-EWM-LARGE, §17), redundant LowCardinality key filters (A-LC-REDUNDANT-KEY, §17), and MergeTree sorting-key pruning (A-KEY-FILTER, A-KEY-WRAPPED, §13). Strictly O(N) over the plan tree (L13). */
+/** Plan-level cost advisories: repeated subplans / self-joins (A-CTE-RESCAN, E9, §3.1), unpartitioned or large ewm (A-EWM-LARGE, §17), exact nunique/quantile over large inputs (A-EXACT-LARGE, §13), redundant LowCardinality key filters (A-LC-REDUNDANT-KEY, §17), and Pass-2 scan/join advisories (A-KEY-FILTER, A-KEY-WRAPPED, A-WIDE-STRING, A-RIGHT-UNFILTERED, A-FINAL-LARGE, §13). Strictly O(N) over the plan tree (L13). */
 function advisePlan(
   root: PlanNode,
   sources: ReadonlyMap<string, readonly Col[]>,
@@ -1454,6 +1509,7 @@ function advisePlan(
 
   const reportedRepeat = new Set<number>();
   const reportedEwm = new Set<number>();
+  const reportedExact = new Set<number>();
   const top: (readonly [PlanNode, boolean])[] = [[root, false]];
   while (top.length) {
     const [node, inRepeat] = top.pop()!;
@@ -1525,18 +1581,44 @@ function advisePlan(
         }
       }
     }
+    if (!reportedExact.has(id)) {
+      let srcRows: bigint | undefined;
+      let kernel: "nunique" | "quantile" | undefined;
+      if (node.kind === "aggregate") {
+        srcRows = maxRows.get(node.source);
+        for (const [, expr] of node.measures) {
+          kernel = exactLargeKernel(expr);
+          if (kernel) break;
+        }
+      } else if (node.kind === "project") {
+        srcRows = maxRows.get(node.source);
+        for (const [, expr] of node.exprs) {
+          if (expr.kind === "window" && (kernel = exactLargeKernel(expr.body))) break;
+        }
+      }
+      if (kernel && srcRows !== undefined && srcRows > EWM_LARGE_ROWS) {
+        reportedExact.add(id);
+        advice.push(
+          Object.freeze({
+            code: "A-EXACT-LARGE",
+            message: `Exact ${kernel}() over an input estimated at ${srcRows} rows keeps exact state in memory (§13).`,
+            suggestion: fixFor("A-EXACT-LARGE"),
+          }),
+        );
+      }
+    }
     const nextInRepeat = inRepeat || repeated;
     const kids = planChildren(node);
     for (let i = kids.length - 1; i >= 0; i--) top.push([kids[i]!, nextInRepeat]);
   }
 
-  const hasKeyedScan = order.some((node) => {
+  const needsPass2Advice = order.some((node) => {
     if (node.kind !== "scan") return false;
     const cols = sources.get(sourceKey(node.database, node.table));
     const desc = cols && described.get(cols);
-    return Boolean(desc && (desc.sortingKey.length > 0 || (node.final && desc.rows !== undefined)));
+    return Boolean(desc && (desc.sortingKey.length > 0 || desc.rows !== undefined));
   });
-  if (hasKeyedScan) adviseSortingKeys(root, sources, advice, omitted, flagged, seen);
+  if (needsPass2Advice) adviseScansAndJoins(root, sources, advice, omitted, flagged, seen);
 }
 
 const KEY_EXPAND_MAX = 64;
@@ -1621,8 +1703,105 @@ function wrapsKey(atom: Node, col: string): boolean {
   return false;
 }
 
-/** Check MergeTree sorting-key pruning (`A-KEY-FILTER`) and wrapped key predicates (`A-KEY-WRAPPED`) on the Pass-2-pushed plan (§13, #395). */
-function adviseSortingKeys(
+function exprCols(root: unknown, out: Set<string>, side?: "left" | "right"): void {
+  const stack: unknown[] = [root];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (cur === null || typeof cur !== "object") continue;
+    if (Array.isArray(cur)) {
+      for (let i = 0; i < cur.length; i++) stack.push(cur[i]);
+      continue;
+    }
+    const obj = cur as Record<string, unknown>;
+    if (obj["kind"] === "col" && (side ? obj["side"] === side : !obj["side"])) {
+      out.add(obj["name"] as string);
+      continue;
+    }
+    for (const v of Object.values(obj)) if (v !== null && typeof v === "object") stack.push(v);
+  }
+}
+
+function isWideStringCol(col: TableInfo["columns"][number]): boolean {
+  if (col.dtype.kind === "lowCardinality" || col.typeText.startsWith("LowCardinality(")) return false;
+  const inner = col.dtype.kind === "nullable" ? col.dtype.inner : col.dtype;
+  return inner.kind === "string" && inner.fixed === undefined && !/^(?:Nullable\()?FixedString\(/.test(col.typeText);
+}
+
+function activePredicates(
+  preds: readonly Node[],
+  omitted: ReadonlySet<string>,
+  flagged: ReadonlySet<string>,
+): Node[] {
+  const out: Node[] = [];
+  for (const rawPred of preds) {
+    const pred = keep(rawPred, omitted);
+    if (!pred) continue;
+    const todo: Node[] = [pred];
+    while (todo.length) {
+      const cur = todo.pop()!;
+      if (cur.kind === "bin" && cur.op === "AND") todo.push(cur.rhs, cur.lhs);
+      else if (flagged.size === 0 || mentions(cur, flagged).size === 0) out.push(cur);
+    }
+  }
+  return out;
+}
+
+function rightUnfilteredScan(
+  root: PlanNode,
+  sources: ReadonlyMap<string, readonly Col[]>,
+  omitted: ReadonlySet<string>,
+  flagged: ReadonlySet<string>,
+): TableInfo | undefined {
+  const visitedUncapped = new WeakSet<PlanNode>();
+  const todo: (readonly [PlanNode, bigint | undefined])[] = [[root, undefined]];
+  while (todo.length) {
+    const [node, limitCap] = todo.pop()!;
+    if (limitCap === undefined) {
+      if (visitedUncapped.has(node)) continue;
+      visitedUncapped.add(node);
+    }
+    if (node.kind === "filter") {
+      if (activePredicates(node.predicates, omitted, flagged).length > 0) continue;
+      todo.push([node.source, limitCap]);
+      continue;
+    }
+    if (node.kind === "limit") {
+      const lim = BigInt(node.n);
+      const nextCap = limitCap !== undefined && limitCap < lim ? limitCap : lim;
+      if (nextCap <= GRANULE_ROWS) continue;
+      todo.push([node.source, nextCap]);
+      continue;
+    }
+    if (node.kind === "aggregate") {
+      if (node.keys.length === 0 && node.bucket === null) continue;
+      todo.push([node.source, limitCap]);
+      continue;
+    }
+    if (node.kind === "scan") {
+      const cols = sources.get(sourceKey(node.database, node.table));
+      const desc = cols && described.get(cols);
+      if (desc?.rows !== undefined && /^\d+$/.test(desc.rows)) {
+        const raw = BigInt(desc.rows);
+        const eff = limitCap !== undefined && limitCap < raw ? limitCap : raw;
+        if (eff > GRANULE_ROWS) return desc;
+      }
+      continue;
+    }
+    if (node.kind === "join" || node.kind === "asofJoin") {
+      todo.push([node.right, limitCap], [node.left, limitCap]);
+      continue;
+    }
+    if (node.kind === "union") {
+      for (let i = node.inputs.length - 1; i >= 0; i--) todo.push([node.inputs[i]!, limitCap]);
+      continue;
+    }
+    if ("source" in node) todo.push([node.source, limitCap]);
+  }
+  return undefined;
+}
+
+/** Check MergeTree sorting-key pruning (`A-KEY-FILTER`, `A-KEY-WRAPPED`), `FINAL` (`A-FINAL-LARGE`), unbounded wide string scans (`A-WIDE-STRING`), and unfiltered right join inputs (`A-RIGHT-UNFILTERED`) on the Pass-2-pushed plan (§13, #395). */
+function adviseScansAndJoins(
   root: PlanNode,
   sources: ReadonlyMap<string, readonly Col[]>,
   advice: Advisory[],
@@ -1636,20 +1815,73 @@ function adviseSortingKeys(
     colKind: (node, name) => frames.get(node)?.find((c) => c.name === name)?.rt.kind,
     failable: (predicate) => failable(predicate, (part) => types.get(part)),
   });
+
+  // Compute column origins bottom-up on `rewritten.root` so top-down needed/usage sets stay exact through joins/renames.
+  const rewOrder: PlanNode[] = [];
+  const walkOrder: PlanNode[] = [rewritten.root];
+  const queued = new WeakSet<PlanNode>([rewritten.root]);
+  while (walkOrder.length) {
+    const cur = walkOrder.pop()!;
+    rewOrder.push(cur);
+    for (const child of planChildren(cur)) {
+      if (!queued.has(child)) {
+        queued.add(child);
+        walkOrder.push(child);
+      }
+    }
+  }
+  rewOrder.reverse();
+  const originsRew = new WeakMap<PlanNode, ReadonlyMap<string, ColumnOrigin | undefined>>();
+  for (const node of rewOrder) {
+    if (node.kind === "scan" || node.kind === "view" || node.kind === "rawQuery") {
+      originsRew.set(node, scanOrigins(node, sources));
+    } else if (node.kind === "inline") {
+      originsRew.set(node, new Map(node.columns.map(([n]) => [n, undefined])));
+    } else {
+      const kids = planChildren(node);
+      const map = stepOrigins(node, originsRew.get(kids[0]!)!, (sub) => originsRew.get(sub)!);
+      if (node.kind === "aggregate" && node.bucket && node.bucket.on.kind === "col" && !map.has(node.bucket.on.name)) {
+        map.set(node.bucket.on.name, undefined);
+      }
+      originsRew.set(node, map);
+    }
+  }
+
+  const rootCols = new Set(originsRew.get(rewritten.root)!.keys());
+  type WalkState = {
+    readonly node: PlanNode;
+    readonly filters: readonly Node[];
+    readonly capped: boolean;
+    readonly needed: ReadonlySet<string>;
+    readonly filterSort: ReadonlySet<string>;
+    readonly nonGroup: ReadonlySet<string>;
+  };
   const reported = new Set<string>();
-  const visitedEmpty = new WeakSet<PlanNode>();
-  const stack: (readonly [PlanNode, readonly Node[]])[] = [[rewritten.root, []]];
+  const visitedNoFilter = new WeakMap<PlanNode, Set<string>>();
+  const stack: WalkState[] = [
+    { node: rewritten.root, filters: [], capped: false, needed: rootCols, filterSort: new Set(), nonGroup: new Set(rootCols) },
+  ];
+
+  const sigOf = (s: WalkState): string =>
+    `${s.capped ? 1 : 0}|${[...s.needed].sort().join("\0")}|${[...s.filterSort].sort().join("\0")}|${[...s.nonGroup].sort().join("\0")}`;
 
   while (stack.length) {
-    const [node, filters] = stack.pop()!;
+    const st = stack.pop()!;
+    const { node, filters, capped, needed, filterSort, nonGroup } = st;
     if (filters.length === 0) {
-      if (visitedEmpty.has(node)) continue;
-      visitedEmpty.add(node);
+      let seenSet = visitedNoFilter.get(node);
+      if (!seenSet) visitedNoFilter.set(node, (seenSet = new Set()));
+      const sig = sigOf(st);
+      if (seenSet.has(sig)) continue;
+      seenSet.add(sig);
     }
     if (node.kind === "scan") {
       const cols = sources.get(sourceKey(node.database, node.table));
       const desc: TableInfo | undefined = cols && described.get(cols);
-      if (node.final && desc?.rows !== undefined && /^\d+$/.test(desc.rows) && BigInt(desc.rows) > EWM_LARGE_ROWS) {
+      if (!desc) continue;
+      const hasRows = desc.rows !== undefined && /^\d+$/.test(desc.rows);
+      const rowCount = hasRows ? BigInt(desc.rows!) : undefined;
+      if (node.final && rowCount !== undefined && rowCount > EWM_LARGE_ROWS) {
         const dedup = `${desc.database}\0${desc.table}\0FINAL`;
         if (!reported.has(dedup)) {
           reported.add(dedup);
@@ -1662,85 +1894,281 @@ function adviseSortingKeys(
           );
         }
       }
-      if (!desc || !desc.sortingKey.length) continue;
       const known = new Set(desc.columns.map((c) => c.name));
-      const leadCol = keyColOf(desc.sortingKey[0]!, known);
+      const leadCol = desc.sortingKey.length ? keyColOf(desc.sortingKey[0]!, known) : undefined;
       const keyCols: string[] = [];
       for (const entry of desc.sortingKey) {
         const col = keyColOf(entry, known);
         if (col && !keyCols.includes(col)) keyCols.push(col);
       }
-      if (!keyCols.length) continue;
       const pruned = new Set<string>();
       const wrapped = new Set<string>();
-      for (const atom of filters) {
-        for (const col of keyCols) {
-          if (prunesKey(atom, col)) pruned.add(col);
-          else if (wrapsKey(atom, col)) wrapped.add(col);
+      if (keyCols.length) {
+        for (const atom of filters) {
+          for (const col of keyCols) {
+            if (prunesKey(atom, col)) pruned.add(col);
+            else if (wrapsKey(atom, col)) wrapped.add(col);
+          }
         }
-      }
-      const isTiny = desc.rows !== undefined && /^\d+$/.test(desc.rows) && BigInt(desc.rows) <= GRANULE_ROWS;
-      for (const col of keyCols) {
-        if (wrapped.has(col) && !pruned.has(col)) {
-          const dedup = `${desc.database}\0${desc.table}\0W\0${col}`;
+        const isTiny = rowCount !== undefined && rowCount <= GRANULE_ROWS;
+        for (const col of keyCols) {
+          if (wrapped.has(col) && !pruned.has(col)) {
+            const dedup = `${desc.database}\0${desc.table}\0W\0${col}`;
+            if (!reported.has(dedup)) {
+              reported.add(dedup);
+              advice.push(
+                Object.freeze({
+                  code: "A-KEY-WRAPPED",
+                  message: `Filter wraps sorting-key column ${JSON.stringify(col)} (${desc.database}.${desc.table}) in a non-monotonic expression, preventing primary-key granule pruning (§13).`,
+                  suggestion: fixFor("A-KEY-WRAPPED"),
+                }),
+              );
+            }
+          }
+        }
+        if (leadCol && !isTiny && !pruned.has(leadCol) && !wrapped.has(leadCol)) {
+          const dedup = `${desc.database}\0${desc.table}\0F\0${leadCol}`;
           if (!reported.has(dedup)) {
             reported.add(dedup);
             advice.push(
               Object.freeze({
-                code: "A-KEY-WRAPPED",
-                message: `Filter wraps sorting-key column ${JSON.stringify(col)} (${desc.database}.${desc.table}) in a non-monotonic expression, preventing primary-key granule pruning (§13).`,
-                suggestion: fixFor("A-KEY-WRAPPED"),
+                code: "A-KEY-FILTER",
+                message: `Scan of ${desc.database}.${desc.table} does not filter on leading sorting-key column ${JSON.stringify(leadCol)} (ORDER BY ${desc.sortingKey.join(", ")}), preventing primary-key granule pruning (§13).`,
+                suggestion: fixFor("A-KEY-FILTER"),
               }),
             );
           }
         }
       }
-      if (leadCol && !isTiny && !pruned.has(leadCol) && !wrapped.has(leadCol)) {
-        const dedup = `${desc.database}\0${desc.table}\0F\0${leadCol}`;
-        if (!reported.has(dedup)) {
-          reported.add(dedup);
-          advice.push(
-            Object.freeze({
-              code: "A-KEY-FILTER",
-              message: `Scan of ${desc.database}.${desc.table} does not filter on leading sorting-key column ${JSON.stringify(leadCol)} (ORDER BY ${desc.sortingKey.join(", ")}), preventing primary-key granule pruning (§13).`,
-              suggestion: fixFor("A-KEY-FILTER"),
-            }),
-          );
+      const hasSortingKey = keyCols.length > 0 && Boolean(leadCol);
+      const keyPruned = hasSortingKey && pruned.has(leadCol!);
+      if (rowCount !== undefined && rowCount > GRANULE_ROWS && !capped && !keyPruned) {
+        const wideCols: string[] = [];
+        for (const col of desc.columns) {
+          if (!isWideStringCol(col)) continue;
+          const touched = filterSort.has(col.name) || nonGroup.has(col.name) || (hasSortingKey && needed.has(col.name));
+          if (touched) wideCols.push(col.name);
+        }
+        if (wideCols.length > 0) {
+          const dedup = `${desc.database}\0${desc.table}\0WS`;
+          if (!reported.has(dedup)) {
+            reported.add(dedup);
+            advice.push(
+              Object.freeze({
+                code: "A-WIDE-STRING",
+                message: `Scan of ${desc.database}.${desc.table} (~${desc.rows} rows) reads wide String column(s) ${listed(wideCols.slice(0, 4))} without a key-column filter or scan limit (§13).`,
+                suggestion: fixFor("A-WIDE-STRING"),
+              }),
+            );
+          }
         }
       }
       continue;
     }
     if (node.kind === "filter") {
-      const atoms: Node[] = [...filters];
-      for (const rawPred of node.predicates) {
-        const pred = keep(rawPred, omitted);
-        if (!pred) continue;
-        const todo: Node[] = [pred];
-        while (todo.length) {
-          const cur = todo.pop()!;
-          if (cur.kind === "bin" && cur.op === "AND") todo.push(cur.rhs, cur.lhs);
-          else if (flagged.size === 0 || mentions(cur, flagged).size === 0) atoms.push(cur);
-        }
+      const added = activePredicates(node.predicates, omitted, flagged);
+      const nextFilters = added.length ? [...filters, ...added] : filters;
+      const nextNeeded = new Set(needed);
+      const nextFS = new Set(filterSort);
+      const nextNG = new Set(nonGroup);
+      for (const atom of added) {
+        exprCols(atom, nextNeeded);
+        exprCols(atom, nextFS);
+        exprCols(atom, nextNG);
       }
-      stack.push([node.source, atoms]);
+      stack.push({ node: node.source, filters: nextFilters, capped: false, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
       continue;
     }
-    if (node.kind === "drop" || node.kind === "annotate" || node.kind === "expect" || node.kind === "sort") {
-      stack.push([node.source, filters]);
+    if (node.kind === "sort") {
+      const nextNeeded = new Set(needed);
+      const nextFS = new Set(filterSort);
+      const nextNG = new Set(nonGroup);
+      for (const k of node.keys) {
+        exprCols(k.expr, nextNeeded);
+        exprCols(k.expr, nextFS);
+        exprCols(k.expr, nextNG);
+      }
+      stack.push({ node: node.source, filters, capped: false, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
+      continue;
+    }
+    if (node.kind === "drop" || node.kind === "annotate" || node.kind === "expect") {
+      stack.push({ node: node.source, filters, capped, needed, filterSort, nonGroup });
+      continue;
+    }
+    if (node.kind === "limit") {
+      stack.push({ node: node.source, filters: [], capped: capped || BigInt(node.n) <= GRANULE_ROWS, needed, filterSort, nonGroup });
+      continue;
+    }
+    if (node.kind === "limitBy") {
+      const nextNeeded = new Set(needed);
+      const nextFS = new Set(filterSort);
+      const nextNG = new Set(nonGroup);
+      for (const b of node.by) {
+        nextNeeded.add(b);
+        nextFS.add(b);
+        nextNG.add(b);
+      }
+      stack.push({ node: node.source, filters: [], capped: false, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
+      continue;
+    }
+    if (node.kind === "distinct") {
+      stack.push({ node: node.source, filters: [], capped: false, needed, filterSort, nonGroup: new Set(needed) });
+      continue;
+    }
+    if (node.kind === "latestBy") {
+      const nextNeeded = new Set(needed);
+      const nextFS = new Set(filterSort);
+      const nextNG = new Set(nonGroup);
+      for (const e of node.key) { exprCols(e, nextNeeded); exprCols(e, nextFS); exprCols(e, nextNG); }
+      for (const k of node.orderBy) { exprCols(k.expr, nextNeeded); exprCols(k.expr, nextFS); exprCols(k.expr, nextNG); }
+      stack.push({ node: node.source, filters: [], capped: false, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
+      continue;
+    }
+    if (node.kind === "explode") {
+      const nextNeeded = new Set(needed);
+      const nextFS = new Set(filterSort);
+      const nextNG = new Set(nonGroup);
+      nextNeeded.delete(node.as);
+      nextFS.delete(node.as);
+      nextNG.delete(node.as);
+      nextNeeded.add(node.column);
+      if (needed.has(node.as) || nonGroup.has(node.as)) nextNG.add(node.column);
+      if (filterSort.has(node.as)) nextFS.add(node.column);
+      stack.push({ node: node.source, filters: [], capped, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
       continue;
     }
     if (node.kind === "rename") {
-      const rev = new Map<string, Node>(node.pairs.map(([from, to]) => [to, { kind: "col", name: from }]));
-      stack.push([node.source, filters.length ? filters.map((f) => substituteCols(f, rev)) : filters]);
+      const revExpr = new Map<string, Node>(node.pairs.map(([from, to]) => [to, { kind: "col", name: from }]));
+      const revName = new Map<string, string>(node.pairs.map(([from, to]) => [to, from]));
+      const mapSet = (set: ReadonlySet<string>): Set<string> => new Set([...set].map((c) => revName.get(c) ?? c));
+      stack.push({
+        node: node.source,
+        filters: filters.length ? filters.map((f) => substituteCols(f, revExpr)) : filters,
+        capped,
+        needed: mapSet(needed),
+        filterSort: mapSet(filterSort),
+        nonGroup: mapSet(nonGroup),
+      });
       continue;
     }
-    if (node.kind === "project" && !node.exprs.some(([, e]) => exprHasWindowOrShift(e))) {
-      const mapping = new Map<string, Node>(node.exprs);
-      stack.push([node.source, filters.length ? filters.map((f) => substituteCols(f, mapping)) : filters]);
+    if (node.kind === "project") {
+      const hasWin = node.exprs.some(([, e]) => exprHasWindowOrShift(e));
+      const exprMap = new Map<string, Node>(node.exprs);
+      const nextNeeded = new Set<string>();
+      const nextFS = new Set<string>();
+      const nextNG = new Set<string>();
+      if (node.mode === "assign") {
+        for (const c of needed) if (!exprMap.has(c)) nextNeeded.add(c);
+        for (const c of filterSort) if (!exprMap.has(c)) nextFS.add(c);
+        for (const c of nonGroup) if (!exprMap.has(c)) nextNG.add(c);
+      }
+      for (const [outName, expr] of node.exprs) {
+        if (!needed.has(outName) && !exprHasWindowOrShift(expr)) continue;
+        const used = new Set<string>();
+        exprCols(expr, used);
+        for (const c of used) {
+          nextNeeded.add(c);
+          if (filterSort.has(outName)) nextFS.add(c);
+          if (nonGroup.has(outName)) nextNG.add(c);
+        }
+      }
+      stack.push({
+        node: node.source,
+        filters: !hasWin && filters.length ? filters.map((f) => substituteCols(f, exprMap)) : [],
+        capped: hasWin ? false : capped,
+        needed: nextNeeded,
+        filterSort: nextFS,
+        nonGroup: nextNG,
+      });
       continue;
     }
-    const kids = planChildren(node);
-    for (let i = kids.length - 1; i >= 0; i--) stack.push([kids[i]!, []]);
+    if (node.kind === "aggregate") {
+      const nextNeeded = new Set<string>();
+      const nextFS = new Set<string>();
+      const nextNG = new Set<string>();
+      for (const [, kExpr] of node.keys) exprCols(kExpr, nextNeeded);
+      if (node.bucket) exprCols(node.bucket.on, nextNeeded);
+      for (const [, mExpr] of node.measures) {
+        exprCols(mExpr, nextNeeded);
+        exprCols(mExpr, nextNG);
+      }
+      stack.push({ node: node.source, filters: [], capped: false, needed: nextNeeded, filterSort: nextFS, nonGroup: nextNG });
+      continue;
+    }
+    if (node.kind === "join" || node.kind === "asofJoin") {
+      const hit = rightUnfilteredScan(node.right, sources, omitted, flagged);
+      if (hit) {
+        const dedup = `${hit.database}\0${hit.table}\0RIGHT`;
+        if (!reported.has(dedup)) {
+          reported.add(dedup);
+          advice.push(
+            Object.freeze({
+              code: "A-RIGHT-UNFILTERED",
+              message: `Join reads right-hand table ${hit.database}.${hit.table} (~${hit.rows} rows) without filtering it first (§13).`,
+              suggestion: fixFor("A-RIGHT-UNFILTERED"),
+            }),
+          );
+        }
+      }
+      const lMap = originsRew.get(node.left)!;
+      const rMap = originsRew.get(node.right)!;
+      const lNeeded = new Set<string>();
+      const lFS = new Set<string>();
+      const lNG = new Set<string>();
+      const rNeeded = new Set<string>();
+      const rFS = new Set<string>();
+      const rNG = new Set<string>();
+      for (const c of lMap.keys()) {
+        if (needed.has(c)) lNeeded.add(c);
+        if (filterSort.has(c)) lFS.add(c);
+        if (nonGroup.has(c)) lNG.add(c);
+      }
+      if (node.how !== "semi" && node.how !== "anti") {
+        for (const c of rMap.keys()) {
+          const outName = node.on.includes(c) ? (node.how === "full" ? c : undefined) : (lMap.has(c) ? c + node.rightSuffix : c);
+          if (outName === undefined) continue;
+          if (needed.has(outName)) rNeeded.add(c);
+          if (filterSort.has(outName)) rFS.add(c);
+          if (nonGroup.has(outName)) rNG.add(c);
+        }
+      }
+      for (const k of node.on) {
+        lNeeded.add(k);
+        lNG.add(k);
+        rNeeded.add(k);
+        rNG.add(k);
+      }
+      if (node.kind === "join") {
+        for (const w of node.where) {
+          exprCols(w, lNeeded, "left"); exprCols(w, lFS, "left"); exprCols(w, lNG, "left");
+          exprCols(w, rNeeded, "right"); exprCols(w, rFS, "right"); exprCols(w, rNG, "right");
+        }
+        if (node.knownAt) {
+          lNeeded.add(node.knownAt[0]); lNG.add(node.knownAt[0]);
+          rNeeded.add(node.knownAt[1]); rNG.add(node.knownAt[1]);
+        }
+      } else {
+        lNeeded.add(node.time[0]); lFS.add(node.time[0]); lNG.add(node.time[0]);
+        rNeeded.add(node.time[1]); rFS.add(node.time[1]); rNG.add(node.time[1]);
+        if (node.tieBreak !== "unique") {
+          for (const k of node.tieBreak) { exprCols(k.expr, rNeeded); exprCols(k.expr, rFS); exprCols(k.expr, rNG); }
+        }
+        if (node.validate) {
+          exprCols(node.validate.valid, lNeeded, "left"); exprCols(node.validate.valid, lNG, "left");
+          exprCols(node.validate.valid, rNeeded, "right"); exprCols(node.validate.valid, rNG, "right");
+        }
+      }
+      stack.push(
+        { node: node.right, filters: [], capped: false, needed: rNeeded, filterSort: rFS, nonGroup: rNG },
+        { node: node.left, filters: [], capped: false, needed: lNeeded, filterSort: lFS, nonGroup: lNG },
+      );
+      continue;
+    }
+    if (node.kind === "union") {
+      for (let i = node.inputs.length - 1; i >= 0; i--) {
+        stack.push({ node: node.inputs[i]!, filters: [], capped: false, needed, filterSort, nonGroup });
+      }
+    }
   }
 }
 
