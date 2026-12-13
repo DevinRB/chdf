@@ -1484,3 +1484,93 @@ test("§5.6 [fixture]: packs/futures validates Frame arguments on all FrameFn cl
   }
 });
 
+test("§5.6 [fixture]: treasuryBasis and cheapestToDeliver match published Hull and CME Treasury CTD worked examples (#459)", () => {
+  // 1. Hull, Options, Futures, and Other Derivatives (Ch. 6, Cheapest-to-Deliver Bond):
+  // Futures quoted at 93-08 (= 93.25). Deliverable basket clean prices & CME conversion factors:
+  // Bond 1: 99.50 / 1.0382 -> invoice 96.80715 (~96.81), delivery cost 2.69285 (~2.69)
+  // Bond 2: 143.50 / 1.5188 -> invoice 141.6281 (~141.63), delivery cost 1.87190 (~1.87)  [CTD]
+  // Bond 3: 119.75 / 1.2615 -> invoice 117.634875 (~117.63), delivery cost 2.115125 (~2.12)
+  // 2. CME 10Y Treasury Note (ZN) multi-note worked case: F = 108-08 (108.25):
+  // Note A: 98.60 / 0.9069 -> grossBasis +0.428125  [CTD]
+  // Note B: 100.00 / 0.9153 -> grossBasis +0.918775
+  // Note C: 96.06 / 0.8732 -> grossBasis +1.536100
+  db.exec(
+    `CREATE TABLE ${DB}.ctd_textbook (contract String, dt Date, bond_id String, clean Float64, fut Float64, cf Float64, days UInt16, repo Float64) ENGINE = Memory`,
+  );
+  db.exec(`INSERT INTO ${DB}.ctd_textbook VALUES
+    ('US_HULL', '2026-06-01', 'BOND_1', 99.50, 93.25, 1.0382, 30, 0.04),
+    ('US_HULL', '2026-06-01', 'BOND_2', 143.50, 93.25, 1.5188, 30, 0.04),
+    ('US_HULL', '2026-06-01', 'BOND_3', 119.75, 93.25, 1.2615, 30, 0.04),
+    ('ZN_CME',  '2026-12-01', 'NOTE_A', 98.60, 108.25, 0.9069, 30, 0.04),
+    ('ZN_CME',  '2026-12-01', 'NOTE_B', 100.00, 108.25, 0.9153, 30, 0.04),
+    ('ZN_CME',  '2026-12-01', 'NOTE_C', 96.06, 108.25, 0.8732, 30, 0.04)`);
+
+  const tbl = tableRef(DB, "ctd_textbook", {
+    contract: t.String,
+    dt: t.Date,
+    bond_id: t.String,
+    clean: t.Float64,
+    fut: t.Float64,
+    cf: t.Float64,
+    days: t.UInt16,
+    repo: t.Float64,
+  });
+
+  const basisRows = db.run(
+    tbl
+      .assign((r) => {
+        const tb = treasuryBasis({
+          cleanPrice: r.clean,
+          futuresPrice: r.fut,
+          conversionFactor: r.cf,
+          daysToDelivery: r.days,
+          repoRate: r.repo,
+        });
+        return {
+          invoice: tb.invoicePrice,
+          gross: tb.grossBasis,
+          net: tb.netBasis,
+        };
+      })
+      .sortBy("contract", "bond_id"),
+  );
+  const byId = Object.fromEntries(basisRows.map((r) => [String(r.bond_id), r]));
+
+  // Pinned Hull Ch. 6 numbers (AI = 0 at invoice = F * CF)
+  closeTo(byId["BOND_1"]!.invoice, 96.81215, 1e-12, "Hull Bond 1 invoice (~96.81)");
+  closeTo(byId["BOND_1"]!.gross, 2.68785, 1e-12, "Hull Bond 1 cost (~2.69)");
+  closeTo(byId["BOND_2"]!.invoice, 141.6281, 1e-12, "Hull Bond 2 invoice (~141.63)");
+  closeTo(byId["BOND_2"]!.gross, 1.8719, 1e-12, "Hull Bond 2 cost (~1.87)");
+  closeTo(byId["BOND_3"]!.invoice, 117.634875, 1e-12, "Hull Bond 3 invoice (~117.63)");
+  closeTo(byId["BOND_3"]!.gross, 2.115125, 1e-12, "Hull Bond 3 cost (~2.12)");
+
+  // Pinned CME ZN numbers
+  closeTo(byId["NOTE_A"]!.gross, 0.428075, 1e-12, "CME Note A gross basis");
+  closeTo(byId["NOTE_B"]!.gross, 0.918775, 1e-12, "CME Note B gross basis");
+  closeTo(byId["NOTE_C"]!.gross, 1.5361, 1e-12, "CME Note C gross basis");
+
+  const ctd = db.run(
+    tbl
+      .pipe(
+        cheapestToDeliver({
+          contract: "contract",
+          date: "dt",
+          bondId: "bond_id",
+          cleanPrice: "clean",
+          futuresPrice: "fut",
+          conversionFactor: "cf",
+          daysToDelivery: "days",
+          repoRate: "repo",
+          criterion: "min_net_basis",
+        }),
+      )
+      .sortBy("contract"),
+  );
+  assert.equal(ctd.length, 2);
+  assert.equal(ctd[0]!.contract, "US_HULL");
+  assert.equal(ctd[0]!.bond_id, "BOND_2", "Hull Ch. 6 cheapest-to-deliver is Bond 2 (143.50 / 1.5188)");
+  assert.equal(ctd[1]!.contract, "ZN_CME");
+  assert.equal(ctd[1]!.bond_id, "NOTE_A", "CME ZN cheapest-to-deliver is Note A (98.60 / 0.9069)");
+});
+
+

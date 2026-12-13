@@ -494,9 +494,13 @@ export interface RealizedVolOptions<
 }
 
 export interface SharpeOptions {
+  /** Periodic return series in decimal units (e.g. daily simple returns). */
   readonly returns: QfNumInput;
+  /** Per-period scalar risk-free rate matching `returns` frequency (e.g. `rf_annual / annualize`, default `0`). */
   readonly riskFree?: number;
+  /** Periods per year used to annualize the ratio by `sqrt(annualize)` (default `252`). */
   readonly annualize?: number;
+  /** Delta degrees of freedom for sample (`1`, default) or population (`0`) standard deviation. */
   readonly ddof?: 0 | 1;
 }
 
@@ -947,21 +951,25 @@ export interface RollingBetaOptions<
 }
 
 export interface SortinoOptions {
+  /** Periodic return series in decimal units. */
   readonly returns: QfNumInput;
-  /** Per-period risk-free rate (default `0`). */
+  /** Per-period scalar risk-free rate used in numerator excess return `mean(r) - rf` (default `0`). */
   readonly riskFree?: number;
-  /** Per-period Minimum Acceptable Return (defaults to `riskFree`). */
+  /** Per-period Minimum Acceptable Return downside threshold (defaults to `riskFree`; explicit `mar` overrides threshold independently of `riskFree`). */
   readonly mar?: number;
   /** Annualization factor (periods per year, default `252`). */
   readonly annualize?: number;
 }
 
 export interface CalmarOptions {
+  /** Periodic return series in decimal units. */
   readonly returns: QfNumInput;
   /** Drawdown percentage series (non-positive, e.g. `drawdown_pct`). */
   readonly drawdown: QfNumInput;
   /** Annualization factor (periods per year, default `252`). */
   readonly annualize?: number;
+  /** Annualized return convention: `"cagr"` (default, geometric `exp(mean(ln(1+r)) * annualize) - 1`, matching `empyrical`) or `"arithmetic"` (`mean(r) * annualize`). */
+  readonly method?: "cagr" | "arithmetic";
 }
 
 export interface InformationRatioOptions {
@@ -1006,12 +1014,20 @@ export interface CvarOptions<
 
 export interface SkewnessOptions {
   readonly returns: QfNumInput;
+  /** Report biased population skewness `g1` (`true`, default) or sample bias-corrected `G1` (`false`, matching `scipy.stats.skew(..., bias=False)` / pandas). */
+  readonly bias?: boolean;
+  /** Optional shift subtracted before computing moments (`d = returns - anchor`) to prevent catastrophic cancellation when `|mean| / std` is large. */
+  readonly anchor?: QfNumInput;
 }
 
 export interface KurtosisOptions {
   readonly returns: QfNumInput;
   /** Subtract 3 to report excess kurtosis relative to a normal distribution (default `true`). */
   readonly excess?: boolean;
+  /** Report biased population kurtosis `g2` (`true`, default) or sample bias-corrected `G2` (`false`, matching `scipy.stats.kurtosis(..., bias=False)` / pandas). */
+  readonly bias?: boolean;
+  /** Optional shift subtracted before computing moments (`d = returns - anchor`) to prevent catastrophic cancellation when `|mean| / std` is large. */
+  readonly anchor?: QfNumInput;
 }
 
 export interface CagrOptions {
@@ -2523,7 +2539,8 @@ export const realizedVol: <
 );
 
 /**
- * Annualized Sharpe ratio aggregate reduction: `((mean(r) - rf) / std(r)) * sqrt(annualize)`.
+ * Annualized Sharpe ratio aggregate reduction: `((mean(r) - riskFree) / std(r)) * sqrt(annualize)`.
+ * `riskFree` is a per-period scalar rate matching the periodicity of `returns` (for example `rf_annual / 252` for daily returns).
  * Composes directly inside `.agg(...)` or `.groupBy(...).agg(...)`.
  * Returns `NULL` (never `±Inf`/`NaN`) when `std(r)` is zero or undefined (fewer than `ddof + 1` non-null
  * observations). NaN returns are treated as missing (skipped), like `skewness`/`cagr`.
@@ -4565,14 +4582,10 @@ export const rollingBeta: <
 
     const sX = "__qf_rb_x";
     const sY = "__qf_rb_y";
-    const sXY = "__qf_rb_xy";
-    const sXX = "__qf_rb_xx";
-    const sN = "__qf_rb_n";
-    const sSumX = "__qf_rb_sx";
-    const sSumY = "__qf_rb_sy";
-    const sSumXY = "__qf_rb_sxy";
-    const sSumXX = "__qf_rb_sxx";
-    const sSumN = "__qf_rb_sn";
+    const sMeanX = "__qf_rb_mx";
+    const sMeanY = "__qf_rb_my";
+    const sCov = "__qf_rb_cov";
+    const sVarX = "__qf_rb_vx";
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "qf.rollingBeta");
@@ -4604,43 +4617,47 @@ export const rollingBeta: <
           return {
             [sX]: when([[valid, x]], null),
             [sY]: when([[valid, y]], null),
-            [sXY]: when([[valid, x.mul(y)]], null),
-            [sXX]: when([[valid, x.mul(x)]], null),
-            [sN]: when([[valid, lit(1, t.Float64)]], null),
           };
         })
         .untyped()
         .assign((r) => ({
-          [sSumX]: r[sX]!.cast(t.Float64).sum().roll(rollOpts as never),
-          [sSumY]: r[sY]!.cast(t.Float64).sum().roll(rollOpts as never),
-          [sSumXY]: r[sXY]!.cast(t.Float64).sum().roll(rollOpts as never),
-          [sSumXX]: r[sXX]!.cast(t.Float64).sum().roll(rollOpts as never),
-          [sSumN]: r[sN]!.cast(t.Float64).sum().roll(rollOpts as never),
+          [sMeanX]: r[sX]!.cast(t.Float64).mean().roll(rollOpts as never),
+          [sMeanY]: r[sY]!.cast(t.Float64).mean().roll(rollOpts as never),
+          [sCov]: r[sY]!.cast(t.Float64).cov(r[sX]!.cast(t.Float64), { ddof: 0 }).roll(rollOpts as never),
+          [sVarX]: r[sX]!.cast(t.Float64).var({ ddof: 0 }).roll(rollOpts as never),
         }))
         .untyped()
         .assign((r) => {
-          const sx = r[sSumX]!.cast(t.Float64);
-          const sy = r[sSumY]!.cast(t.Float64);
-          const sxy = r[sSumXY]!.cast(t.Float64);
-          const sxx = r[sSumXX]!.cast(t.Float64);
-          const sn = r[sSumN]!.cast(t.Float64);
-          const covNum = sxy.sub(sx.mul(sy).div(sn));
-          const varDen = sxx.sub(sx.mul(sx).div(sn));
-          const ok = sn.notNull().and(sn.ge(minPeriods)).and(varDen.gt(1e-18));
+          const mx = r[sMeanX]!.cast(t.Float64);
+          const my = r[sMeanY]!.cast(t.Float64);
+          const cov = r[sCov]!.cast(t.Float64);
+          const vx = r[sVarX]!.cast(t.Float64);
+          const rawBeta = cov.div(vx);
+          const ok = vx
+            .notNull()
+            .and(cov.notNull())
+            .and(mx.notNull())
+            .and(my.notNull())
+            .and(vx.mul(0).eq(0))
+            .and(cov.mul(0).eq(0))
+            .and(mx.mul(0).eq(0))
+            .and(my.mul(0).eq(0))
+            .and(vx.gt(0))
+            .and(vx.sqrt().gt(mx.abs().mul(1e-14)))
+            .and(rawBeta.mul(0).eq(0));
           return {
-            [betaCol]: when([[ok, covNum.div(varDen)]], null),
+            [betaCol]: when([[ok, rawBeta]], null),
           };
         })
         .untyped()
         .assign((r) => {
-          const sx = r[sSumX]!.cast(t.Float64);
-          const sy = r[sSumY]!.cast(t.Float64);
-          const sn = r[sSumN]!.cast(t.Float64);
+          const mx = r[sMeanX]!.cast(t.Float64);
+          const my = r[sMeanY]!.cast(t.Float64);
           const beta = r[betaCol]!.cast(t.Float64);
           const y = r[assetCol]!.cast(t.Float64).nanToNull();
           const x = r[factorCol]!.cast(t.Float64).nanToNull();
           return {
-            [alphaCol]: when([[beta.notNull(), sy.div(sn).sub(beta.mul(sx.div(sn)))]], null),
+            [alphaCol]: when([[beta.notNull(), my.sub(beta.mul(mx))]], null),
             [residCol]: when([[beta.notNull().and(x.notNull()).and(y.notNull()), y.sub(beta.mul(x))]], null),
           };
         })
@@ -4648,14 +4665,10 @@ export const rollingBeta: <
         .drop(
           sX as never,
           sY as never,
-          sXY as never,
-          sXX as never,
-          sN as never,
-          sSumX as never,
-          sSumY as never,
-          sSumXY as never,
-          sSumXX as never,
-          sSumN as never,
+          sMeanX as never,
+          sMeanY as never,
+          sCov as never,
+          sVarX as never,
         )
         .typed<RollingBetaSchema<S, Prefix>>();
     }) as FrameFn<S, RollingBetaSchema<S, Prefix>>;
@@ -4663,7 +4676,9 @@ export const rollingBeta: <
 );
 
 /**
- * Annualized Sortino ratio aggregate reduction: `(mean(r - rf) / sqrt(mean(min(0, r - mar)^2))) * sqrt(annualize)`.
+ * Annualized Sortino ratio aggregate reduction: `(mean(r) - rf) / sqrt(mean(min(0, r - mar)^2)) * sqrt(annualize)`.
+ * When `mar` is omitted it defaults to `riskFree`, matching standard/empyrical Sortino when only `riskFree` is given;
+ * an explicit `mar` overrides the downside threshold independently of `riskFree`. Both rates are per-period scalars.
  * Returns `NULL` (never `±Inf`/`NaN`) when downside deviation is zero or non-finite, or no non-NaN return exists.
  * NaN returns are treated as missing (skipped), like `skewness`/`cagr`.
  */
@@ -4697,24 +4712,39 @@ export const sortino: (opts: SortinoOptions) => Agg<TFloat, true> = /* @__PURE__
 );
 
 /**
- * Calmar ratio aggregate reduction: `(mean(returns) * annualize) / abs(min(drawdown))`.
- * Returns `NULL` (never `±Inf`/`NaN`) if no negative drawdown occurred (`min(drawdown) >= 0`), the result or
- * drawdown is non-finite, or no non-NaN return exists. NaN returns/drawdowns are treated as missing (skipped).
+ * Annualized Calmar ratio aggregate reduction:
+ * - `method: "cagr"` (default, matching `empyrical.calmar_ratio`): `(exp(mean(ln(1 + r)) * annualize) - 1) / abs(min(drawdown))`
+ * - `method: "arithmetic"`: `(mean(r) * annualize) / abs(min(drawdown))`
+ * Returns `NULL` (never `±Inf`/`NaN`) if no negative drawdown occurred (`min(drawdown) >= 0`), any return causes
+ * `1 + r <= 0` in `"cagr"` mode, the result or drawdown is non-finite, or no non-NaN return exists.
  */
 export const calmar: (opts: CalmarOptions) => Agg<TFloat, true> = /* @__PURE__ */ takes(
   "qf.calmar",
-  "1 returns drawdown annualize",
+  "1 returns drawdown annualize method",
   (opts: CalmarOptions): Agg<TFloat, true> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.calmar() takes an options record.");
+    const method = opts.method ?? "cagr";
+    if (method !== "cagr" && method !== "arithmetic") {
+      fail("E-TYPE", `qf.calmar({ method }) must be "cagr" or "arithmetic", got ${JSON.stringify(method)}.`);
+    }
     const ret = asFloatExpr(opts.returns, "returns").nanToNull() as unknown as QfFloatExpr;
     const dd = asFloatExpr(opts.drawdown, "drawdown").nanToNull() as unknown as QfFloatExpr;
     const annualize = opts.annualize ?? 252;
     if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
       fail("E-TYPE", "qf.calmar({ annualize }) must be a positive finite number.");
     }
-    const annReturn = ret.mean().mul(annualize);
     const maxDdMag = dd.min().where(dd.lt(0)).neg();
-    return aggGuard(maxDdMag.gt(0).and(maxDdMag.mul(0).eq(0)), annReturn.div(maxDdMag));
+    if (method === "arithmetic") {
+      const annReturn = ret.mean().mul(annualize);
+      return aggGuard(maxDdMag.gt(0).and(maxDdMag.mul(0).eq(0)), annReturn.div(maxDdMag));
+    }
+    const onePlus = ret.add(1) as unknown as QfFloatExpr;
+    const validRow = ret.notNull().and(onePlus.gt(0));
+    const safeGross = when([[validRow, onePlus]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+    const logGross = when([[validRow, safeGross.ln()]], null) as unknown as QfFloatExpr;
+    const bad = count().where(ret.notNull().and(onePlus.le(0)));
+    const annReturn = logGross.mean().mul(annualize).exp().sub(1);
+    return aggGuard(maxDdMag.gt(0).and(maxDdMag.mul(0).eq(0)).and(bad.eq(0)), annReturn.div(maxDdMag));
   },
 );
 
@@ -4746,9 +4776,9 @@ export const informationRatio: (opts: InformationRatioOptions) => Agg<TFloat, tr
 
 /** Pure core Agg guard: returns `expr` when `cond` is true and the result is finite, or SQL `NULL` (never `±Inf`/`NaN`) otherwise. */
 function aggGuard(cond: unknown, expr: unknown): Agg<TFloat, true> {
-  const c = cond as { cast(type: unknown): { sub(n: number): { sqrt(): { mul(n: number): unknown } } } };
-  const e = expr as { add(v: unknown): { add(v: unknown): { nanToNull(): Agg<TFloat, true> } }; mul(n: number): unknown };
-  return e.add(e.mul(0)).add(c.cast(t.Float64).sub(0.5).sqrt().mul(0)).nanToNull();
+  const c = cond as { cast(type: unknown): { sub(n: number): { sqrt(): { mul(n: number): { add(v: unknown): { add(v: unknown): { nanToNull(): Agg<TFloat, true> } } } } } } };
+  const e = expr as { mul(n: number): unknown };
+  return c.cast(t.Float64).sub(0.5).sqrt().mul(0).add(e).add(e.mul(0)).nanToNull();
 }
 
 function tailQuantileLevel(confidence: number, caller: string): number {
@@ -4888,57 +4918,77 @@ export const cvar: <
   },
 );
 
+function momentStats(opts: SkewnessOptions, caller: string) {
+  const x = asFloatExpr(opts.returns, "returns").nanToNull() as unknown as QfFloatExpr;
+  const anchor = opts.anchor !== undefined ? (asFloatExpr(opts.anchor, "anchor").nanToNull() as unknown as QfFloatExpr) : undefined;
+  const bias = opts.bias ?? true;
+  if (typeof bias !== "boolean") {
+    fail("E-TYPE", `${caller}({ bias }) must be a boolean, got ${String(bias)}.`);
+  }
+  const d = (anchor !== undefined ? x.sub(anchor).nanToNull() : x) as unknown as QfFloatExpr;
+  const n = count().where(d.notNull());
+  const mu1 = d.mean();
+  const v = d.var({ ddof: 0 });
+  const s = d.std({ ddof: 0 });
+  const d2 = d.mul(d) as unknown as QfFloatExpr;
+  const mu3 = d.cov(d2, { ddof: 0 }).sub(mu1.mul(v).mul(2));
+  return { bias, n, mu1, v, s, d2, mu3 };
+}
+
 /**
- * Moment skewness aggregate reduction: `mean((r - mu)^3) / std_pop(r)^3`, expanded algebraically as
- * `(m3 - 3*m2*m1 + 2*m1^3) / std_pop^3` in pure single-pass ClickHouse SQL.
- * Returns `NULL` when fewer than 3 non-null observations exist or standard deviation is zero.
+ * Moment skewness aggregate reduction in pure single-pass core ClickHouse SQL:
+ * computes centered `mu3 = cov(d, d^2) - 2*mean(d)*var(d)` (where `d = returns - anchor` when `anchor` is
+ * supplied) so raw `x^3` cancellation is avoided. Supports population `g1` (`bias: true`, default) and
+ * sample bias-corrected `G1 = sqrt(n*(n-1))/(n-2) * g1` (`bias: false`, matching `scipy.stats.skew`).
+ * Returns `NULL` when fewer than 3 non-null observations exist or relative spread is zero.
  */
 export const skewness: (opts: SkewnessOptions) => Agg<TFloat, true> = /* @__PURE__ */ takes(
   "qf.skewness",
-  "1 returns",
+  "1 returns bias anchor",
   (opts: SkewnessOptions): Agg<TFloat, true> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.skewness() takes an options record.");
-    const x = asFloatExpr(opts.returns, "returns").nanToNull() as unknown as QfFloatExpr;
-    const n = count().where(x.notNull());
-    const m1 = x.mean();
-    const x2 = x.mul(x) as unknown as QfFloatExpr;
-    const m2 = x2.mean();
-    const m3 = (x2.mul(x) as unknown as QfFloatExpr).mean();
-    const s = x.std({ ddof: 0 });
-    const mu3 = m3.sub(m2.mul(m1).mul(3)).add(m1.mul(m1).mul(m1).mul(2));
-    return aggGuard(n.ge(3).and(s.gt(0)), mu3.div(s.mul(s).mul(s)));
+    const { bias, n, mu1, s, mu3 } = momentStats(opts, "qf.skewness");
+    const g1 = mu3.div(s.mul(s).mul(s));
+    const nf = n.cast(t.Float64);
+    const expr = bias ? g1 : g1.mul(nf.mul(nf.sub(1)).sqrt().div(nf.sub(2)));
+    return aggGuard(n.ge(3).and(s.gt(0)).and(s.gt(mu1.abs().mul(1e-14))), expr);
   },
 );
 
 /**
- * Moment kurtosis aggregate reduction: `mean((r - mu)^4) / var_pop(r)^2` (minus `3` when `excess: true`, default),
- * expanded algebraically as `(m4 - 4*m3*m1 + 6*m2*m1^2 - 3*m1^4) / var_pop^2` in pure single-pass ClickHouse SQL.
- * Returns `NULL` when fewer than 4 non-null observations exist or variance is zero.
+ * Moment kurtosis aggregate reduction in pure single-pass core ClickHouse SQL:
+ * computes centered `mu4 = var(d^2) - 4*mean(d)*mu3 - 4*mean(d)^2*var(d) + var(d)^2` (where
+ * `d = returns - anchor` when `anchor` is supplied). Supports excess kurtosis (`excess: true`, default) vs
+ * Pearson raw (`excess: false`), and population (`bias: true`, default) vs sample bias-corrected `G2`
+ * (`bias: false`, matching `scipy.stats.kurtosis` / pandas).
+ * Returns `NULL` when fewer than 4 non-null observations exist or relative spread is zero.
  */
 export const kurtosis: (opts: KurtosisOptions) => Agg<TFloat, true> = /* @__PURE__ */ takes(
   "qf.kurtosis",
-  "1 returns excess",
+  "1 returns excess bias anchor",
   (opts: KurtosisOptions): Agg<TFloat, true> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.kurtosis() takes an options record.");
     const excess = opts.excess ?? true;
     if (typeof excess !== "boolean") {
       fail("E-TYPE", `qf.kurtosis({ excess }) must be a boolean, got ${String(excess)}.`);
     }
-    const x = asFloatExpr(opts.returns, "returns").nanToNull() as unknown as QfFloatExpr;
-    const n = count().where(x.notNull());
-    const m1 = x.mean();
-    const x2 = x.mul(x) as unknown as QfFloatExpr;
-    const m2 = x2.mean();
-    const m3 = (x2.mul(x) as unknown as QfFloatExpr).mean();
-    const m4 = (x2.mul(x2) as unknown as QfFloatExpr).mean();
-    const v = x.var({ ddof: 0 });
-    const m1Sq = m1.mul(m1);
-    const mu4 = m4
-      .sub(m3.mul(m1).mul(4))
-      .add(m2.mul(m1Sq).mul(6))
-      .sub(m1Sq.mul(m1Sq).mul(3));
+    const { bias, n, mu1, v, s, d2, mu3 } = momentStats(opts, "qf.kurtosis");
+    const mu4 = d2
+      .var({ ddof: 0 })
+      .sub(mu1.mul(mu3).mul(4))
+      .sub(mu1.mul(mu1).mul(v).mul(4))
+      .add(v.mul(v));
     const raw = mu4.div(v.mul(v));
-    return aggGuard(n.ge(4).and(v.gt(0)), excess ? raw.sub(3) : raw);
+    let expr: unknown;
+    if (bias) {
+      expr = excess ? raw.sub(3) : raw;
+    } else {
+      const nf = n.cast(t.Float64);
+      const nm1 = nf.sub(1);
+      const g2 = nf.mul(nf).sub(1).mul(raw).sub(nm1.mul(nm1).mul(3)).div(nf.sub(2).mul(nf.sub(3)));
+      expr = excess ? g2 : g2.add(3);
+    }
+    return aggGuard(n.ge(4).and(v.gt(0)).and(s.gt(mu1.abs().mul(1e-14))), expr);
   },
 );
 

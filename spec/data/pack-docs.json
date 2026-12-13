@@ -62,7 +62,7 @@
       "example": "bars.pipe(qf.realizedVol({ price: \"close\", by: \"sym\", orderBy: \"dt\", rows: 20 }))"
     },
     "qf.sharpe": {
-      "summary": "Annualized Sharpe ratio aggregate reduction; NULL (never Inf/NaN) when std is zero, n < ddof + 1, or non-finite, NaN returns skipped.",
+      "summary": "Annualized Sharpe ratio aggregate reduction (riskFree is a per-period scalar rate); NULL (never Inf/NaN) when std is zero, n < ddof + 1, or non-finite, NaN returns skipped.",
       "signature": "({ returns, riskFree?, annualize?, ddof? })",
       "example": "rets.groupBy(\"fund\").agg((r) => ({ sr: qf.sharpe({ returns: r.ret }) }))"
     },
@@ -207,18 +207,18 @@
       "example": "pos.pipe(qf.portfolioReturns({ returns: \"ret\", weight: \"w\", asset: \"sym\", orderBy: \"dt\" }))"
     },
     "qf.rollingBeta": {
-      "summary": "Causal rolling OLS factor beta, alpha, residual.",
+      "summary": "Causal rolling OLS factor beta, alpha, residual via centered rolling cov/var with relative variance guard.",
       "signature": "({ assetReturn, factorReturn, on?, by?, orderBy?, window?, rows?, minPeriods?, prefix? })",
       "example": "rets.pipe(qf.rollingBeta({ assetReturn: \"r\", factorReturn: \"mkt\", by: \"sym\", orderBy: \"dt\", rows: 60 }))"
     },
     "qf.sortino": {
-      "summary": "Annualized Sortino ratio using downside semideviation; NULL (never Inf/NaN) when downside deviation is zero or non-finite, NaN returns skipped.",
+      "summary": "Annualized Sortino ratio using downside semideviation (mar defaults to per-period riskFree); NULL (never Inf/NaN) when downside deviation is zero or non-finite, NaN returns skipped.",
       "signature": "({ returns, riskFree?, mar?, annualize? })",
       "example": "rets.groupBy(\"fund\").agg((r) => ({ sortino: qf.sortino({ returns: r.ret, mar: 0 }) }))"
     },
     "qf.calmar": {
-      "summary": "Annualized Calmar ratio (annualized return / max drawdown); NULL (never Inf/NaN) when no negative drawdown occurred or non-finite, NaN inputs skipped.",
-      "signature": "({ returns, drawdown, annualize? })",
+      "summary": "Annualized Calmar ratio (method \"cagr\" default or \"arithmetic\" over |max drawdown|); NULL (never Inf/NaN) when no negative drawdown occurred, wipeout (1+r <= 0 in cagr), or non-finite.",
+      "signature": "({ returns, drawdown, annualize?, method? })",
       "example": "rets.groupBy(\"fund\").agg((r) => ({ calmar: qf.calmar({ returns: r.ret, drawdown: r.dd }) }))"
     },
     "qf.informationRatio": {
@@ -237,13 +237,13 @@
       "example": "rets.pipe(qf.cvar({ returns: \"ret\", by: \"desk\", confidence: 0.95 }))"
     },
     "qf.skewness": {
-      "summary": "Single-pass moment skewness aggregate (NULL if n < 3 or std = 0).",
-      "signature": "({ returns })",
+      "summary": "Centered moment skewness aggregate (population g1 or bias:false sample G1; optional shift anchor; NULL if n < 3 or std = 0).",
+      "signature": "({ returns, bias?, anchor? })",
       "example": "rets.groupBy(\"asset\").agg((r) => ({ skew: qf.skewness({ returns: r.ret }) }))"
     },
     "qf.kurtosis": {
-      "summary": "Single-pass moment kurtosis aggregate (excess default; NULL if n < 4).",
-      "signature": "({ returns, excess? })",
+      "summary": "Centered moment kurtosis aggregate (excess default; population g2 or bias:false sample G2; optional shift anchor; NULL if n < 4 or var = 0).",
+      "signature": "({ returns, excess?, bias?, anchor? })",
       "example": "rets.groupBy(\"asset\").agg((r) => ({ ekurt: qf.kurtosis({ returns: r.ret }) }))"
     },
     "qf.cagr": {

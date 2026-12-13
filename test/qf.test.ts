@@ -1400,6 +1400,7 @@ test("L11, S1 [fixture]: volTargetWeights, rollingBeta, sortino, calmar, and inf
     .agg((r) => ({
       sr_sortino: sortino({ returns: r.ret, riskFree: 0.001, mar: 0.0, annualize: 252 }),
       sr_calmar: calmar({ returns: r.ret, drawdown: r.dd, annualize: 252 }),
+      sr_calmar_arith: calmar({ returns: r.ret, drawdown: r.dd, annualize: 252, method: "arithmetic" }),
       sr_ir: informationRatio({ returns: r.ret, benchmark: r.mkt, annualize: 252 }),
     }))
     .sortBy("sym");
@@ -1410,22 +1411,26 @@ test("L11, S1 [fixture]: volTargetWeights, rollingBeta, sortino, calmar, and inf
   const aRets = [0.016, -0.029, 0.046, -0.014, 0.031];
   const aMkt = [0.010, -0.020, 0.030, -0.010, 0.020];
   const aMean = aRets.reduce((s, x) => s + x, 0) / aRets.length;
+  const aCagr = Math.exp((aRets.reduce((s, x) => s + Math.log(1 + x), 0) / aRets.length) * 252) - 1;
   const aDownDev = Math.sqrt(aRets.reduce((s, x) => s + Math.min(0, x) ** 2, 0) / aRets.length);
   const expectedSortinoA = ((aMean - 0.001) / aDownDev) * Math.sqrt(252);
-  const expectedCalmarA = (aMean * 252) / 0.05;
+  const expectedCalmarA = aCagr / 0.05;
+  const expectedCalmarArithA = (aMean * 252) / 0.05;
   const activeA = aRets.map((r, i) => r - aMkt[i]!);
   const actMeanA = activeA.reduce((s, x) => s + x, 0) / activeA.length;
   const actStdA = Math.sqrt(activeA.reduce((s, x) => s + (x - actMeanA) ** 2, 0) / (activeA.length - 1));
   const expectedIrA = (actMeanA / actStdA) * Math.sqrt(252);
 
   closeTo(ratioRows[0]!.sr_sortino, expectedSortinoA, 1e-10, "sortino(A)");
-  closeTo(ratioRows[0]!.sr_calmar, expectedCalmarA, 1e-10, "calmar(A)");
+  closeTo(ratioRows[0]!.sr_calmar, expectedCalmarA, 1e-6, "calmar(A, cagr default)");
+  closeTo(ratioRows[0]!.sr_calmar_arith, expectedCalmarArithA, 1e-10, "calmar(A, arithmetic)");
   closeTo(ratioRows[0]!.sr_ir, expectedIrA, 1e-10, "informationRatio(A)");
 
   // Asset B has strictly positive returns and zero drawdowns -> sortino = NULL, calmar = NULL, IR finite > 0
   assert.equal(ratioRows[1]!.sym, "B");
   assert.equal(ratioRows[1]!.sr_sortino, null, "sortino returns NULL when downside deviation is 0");
   assert.equal(ratioRows[1]!.sr_calmar, null, "calmar returns NULL when min(drawdown) >= 0");
+  assert.equal(ratioRows[1]!.sr_calmar_arith, null, "calmar (arithmetic) returns NULL when min(drawdown) >= 0");
   assert.ok(num(ratioRows[1]!.sr_ir) > 0, "informationRatio(B) positive");
 
   assert.equal(qf.volTargetWeights, volTargetWeights);
@@ -3011,6 +3016,7 @@ test("S3, S14, L11 [fixture]: sharpe, informationRatio, sortino, and calmar retu
       ir: informationRatio({ returns: r.ret, benchmark: r.bench, annualize: 252 }),
       srt: sortino({ returns: r.ret, annualize: 252 }),
       cal: calmar({ returns: r.ret, drawdown: r.dd, annualize: 252 }),
+      cal_arith: calmar({ returns: r.ret, drawdown: r.dd, annualize: 252, method: "arithmetic" }),
     }))
     .sortBy("sym");
   assert.equal(planHash(loadPlan(canonicalize(ratioPlan.toIR()), { mode: "safe" })), planHash(ratioPlan.toIR()));
@@ -3018,7 +3024,7 @@ test("S3, S14, L11 [fixture]: sharpe, informationRatio, sortino, and calmar retu
   const by = Object.fromEntries(rows.map((r) => [r.sym as string, r]));
   const s252 = Math.sqrt(252);
   for (const row of rows) {
-    for (const k of ["sh", "sh0", "ir", "srt", "cal"]) {
+    for (const k of ["sh", "sh0", "ir", "srt", "cal", "cal_arith"]) {
       const v = row[k];
       assert.ok(v === null || Number.isFinite(Number(v)), `${String(row.sym)}.${k} must be NULL or finite, got ${String(v)}`);
     }
@@ -3030,10 +3036,11 @@ test("S3, S14, L11 [fixture]: sharpe, informationRatio, sortino, and calmar retu
   assert.equal(by["const"]!.ir, null, "zero tracking error informationRatio -> NULL");
   // Sortino and Calmar do not divide by std, so constant negative returns with drawdown stay well-defined.
   closeTo(by["const"]!.srt, -s252, 1e-10, "constant negative sortino = -sqrt(252)");
-  closeTo(by["const"]!.cal, (-0.01 * 252) / 0.0394, 1e-10, "constant-return calmar");
+  closeTo(by["const"]!.cal, (Math.pow(0.99, 252) - 1) / 0.0394, 1e-7, "constant-return calmar (cagr default)");
+  closeTo(by["const"]!.cal_arith, (-0.01 * 252) / 0.0394, 1e-10, "constant-return calmar (arithmetic)");
 
   // Constant positive returns with zero drawdown -> NULL everywhere.
-  for (const k of ["sh", "sh0", "ir", "srt", "cal"]) {
+  for (const k of ["sh", "sh0", "ir", "srt", "cal", "cal_arith"]) {
     assert.equal(by["constpos"]![k], null, `constant positive zero-drawdown ${k} -> NULL`);
   }
 
@@ -3042,20 +3049,23 @@ test("S3, S14, L11 [fixture]: sharpe, informationRatio, sortino, and calmar retu
   assert.equal(by["one"]!.sh0, null, "1-obs sharpe (ddof 0) -> NULL");
   assert.equal(by["one"]!.ir, null, "1-obs informationRatio -> NULL");
   assert.equal(by["one"]!.srt, null, "1-obs positive return has no downside -> NULL sortino");
-  closeTo(by["one"]!.cal, (0.02 * 252) / 0.03, 1e-10, "1-obs calmar");
+  closeTo(by["one"]!.cal, (Math.pow(1.02, 252) - 1) / 0.03, 1e-6, "1-obs calmar (cagr default)");
+  closeTo(by["one"]!.cal_arith, (0.02 * 252) / 0.03, 1e-10, "1-obs calmar (arithmetic)");
 
   // n = 1 negative return: sharpe/ir NULL, sortino well-defined (-sqrt(252)), calmar NULL (no drawdown).
   assert.equal(by["oneneg"]!.sh, null, "1-obs negative sharpe -> NULL");
   assert.equal(by["oneneg"]!.ir, null, "1-obs negative informationRatio -> NULL");
   closeTo(by["oneneg"]!.srt, -s252, 1e-10, "1-obs negative sortino = -sqrt(252)");
   assert.equal(by["oneneg"]!.cal, null, "1-obs no drawdown calmar -> NULL");
+  assert.equal(by["oneneg"]!.cal_arith, null, "1-obs no drawdown calmar (arithmetic) -> NULL");
 
   // n = 1 NaN -> NULL everywhere.
-  for (const k of ["sh", "sh0", "ir", "srt", "cal"]) assert.equal(by["onenan"]![k], null, `1-obs NaN ${k} -> NULL`);
+  for (const k of ["sh", "sh0", "ir", "srt", "cal", "cal_arith"]) assert.equal(by["onenan"]![k], null, `1-obs NaN ${k} -> NULL`);
 
   // NaN inputs are skipped (like skewness/cagr), never poisoning the group to NaN.
   const rets = [0.01, -0.02, 0.03];
   const mean = rets.reduce((s, x) => s + x, 0) / rets.length;
+  const cagrNan = Math.exp((rets.reduce((s, x) => s + Math.log(1 + x), 0) / rets.length) * 252) - 1;
   const sdSamp = Math.sqrt(rets.reduce((s, x) => s + (x - mean) ** 2, 0) / (rets.length - 1));
   const sdPop = Math.sqrt(rets.reduce((s, x) => s + (x - mean) ** 2, 0) / rets.length);
   closeTo(by["nan"]!.sh, (mean / sdSamp) * s252, 1e-10, "sharpe skips NaN returns");
@@ -3066,18 +3076,20 @@ test("S3, S14, L11 [fixture]: sharpe, informationRatio, sortino, and calmar retu
   closeTo(by["nan"]!.ir, (aMean / aSd) * s252, 1e-10, "informationRatio skips pairs containing NaN");
   const downDev = Math.sqrt(rets.reduce((s, x) => s + Math.min(0, x) ** 2, 0) / rets.length);
   closeTo(by["nan"]!.srt, (mean / downDev) * s252, 1e-10, "sortino skips NaN returns");
-  closeTo(by["nan"]!.cal, (mean * 252) / 0.04, 1e-10, "calmar skips NaN returns and drawdowns");
+  closeTo(by["nan"]!.cal, cagrNan / 0.04, 1e-7, "calmar (cagr default) skips NaN returns and drawdowns");
+  closeTo(by["nan"]!.cal_arith, (mean * 252) / 0.04, 1e-10, "calmar (arithmetic) skips NaN returns and drawdowns");
 
   // All-NaN group: every ratio is NULL.
-  for (const k of ["sh", "sh0", "ir", "srt", "cal"]) assert.equal(by["allnan"]![k], null, `all-NaN ${k} -> NULL`);
+  for (const k of ["sh", "sh0", "ir", "srt", "cal", "cal_arith"]) assert.equal(by["allnan"]![k], null, `all-NaN ${k} -> NULL`);
 
   // Underflow of downside^2 to 0 (sortino) and overflow of ratio (calmar) -> NULL (never ±Inf).
   assert.equal(by["under"]!.srt, null, "downside-variance underflow sortino -> NULL (not Inf)");
   assert.equal(by["under"]!.cal, null, "subnormal-drawdown overflow calmar -> NULL (not Inf)");
+  assert.equal(by["under"]!.cal_arith, null, "subnormal-drawdown overflow calmar (arithmetic) -> NULL (not Inf)");
 
   // ±Inf inputs never produce ±Inf/NaN results.
   for (const grp of ["inf", "ninf"] as const) {
-    for (const k of ["sh", "sh0", "ir", "srt", "cal"]) {
+    for (const k of ["sh", "sh0", "ir", "srt", "cal", "cal_arith"]) {
       assert.equal(by[grp]![k], null, `${grp}.${k} -> NULL (never Inf/NaN)`);
     }
   }
@@ -3116,3 +3128,375 @@ test("§5.6 [fixture]: qf.weightedVega dayCountBasis alias, qf.stressGrid by ali
     (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
   );
 });
+
+test("§5.6 [fixture]: independent published textbook/library oracles and numerical stability for BS, Greeks, scipy moments, empyrical ratios, bonds, and rollingBeta (#459)", () => {
+  // 1. Hull, Options, Futures, and Other Derivatives:
+  //    Ch. 15 Ex. 15.6: S0=42, K=40, r=0.10, sigma=0.20, T=0.5 -> call = 4.76 (4.7594), put = 0.81 (0.8086)
+  //    Ch. 19 Greeks:   S0=49, K=50, r=0.05, sigma=0.20, T=0.3846 -> delta=0.5216, gamma=0.0655, vega=12.1052, theta=-4.3054 (-0.0118/day), rho=8.9066
+  db.exec(
+    `CREATE TABLE ${DB}.oracle_bs (id String, spot Float64, strike Float64, rate Float64, vol Float64, tau Float64, q Float64) ENGINE = Memory`,
+  );
+  db.exec(`INSERT INTO ${DB}.oracle_bs VALUES
+    ('hull_ch15', 42, 40, 0.10, 0.20, 0.5,    0.0),
+    ('hull_ch19', 49, 50, 0.05, 0.20, 0.3846, 0.0)`);
+  const bsTbl = tableRef(DB, "oracle_bs", {
+    id: t.String,
+    spot: t.Float64,
+    strike: t.Float64,
+    rate: t.Float64,
+    vol: t.Float64,
+    tau: t.Float64,
+    q: t.Float64,
+  });
+  const bsRows = db.run(
+    bsTbl
+      .assign((r) => {
+        const gCall = bsGreeks({ spot: r.spot, strike: r.strike, rate: r.rate, vol: r.vol, time: r.tau, kind: "call", dividend: r.q });
+        const gDesk = bsGreeks({ spot: r.spot, strike: r.strike, rate: r.rate, vol: r.vol, time: r.tau, kind: "call", dividend: r.q, convention: "desk" });
+        const putPx = bsPrice({ spot: r.spot, strike: r.strike, rate: r.rate, vol: r.vol, time: r.tau, kind: "put", dividend: r.q });
+        return {
+          call_px: gCall.price,
+          put_px: putPx,
+          delta: gCall.delta,
+          gamma: gCall.gamma,
+          vega: gCall.vega,
+          theta: gCall.theta,
+          rho: gCall.rho,
+          vega_desk: gDesk.vega,
+          theta_desk: gDesk.theta,
+        };
+      })
+      .sortBy("id"),
+  );
+  const hull15 = bsRows.find((r) => r.id === "hull_ch15")!;
+  closeTo(hull15.call_px, 4.759422, 1e-5, "Hull Ch.15 call price (~4.76)");
+  closeTo(hull15.put_px, 0.808599, 1e-5, "Hull Ch.15 put price (~0.81)");
+  const hull19 = bsRows.find((r) => r.id === "hull_ch19")!;
+  closeTo(hull19.delta, 0.5216, 1e-4, "Hull Ch.19 call delta");
+  closeTo(hull19.gamma, 0.0655, 1e-4, "Hull Ch.19 call gamma");
+  closeTo(hull19.vega, 12.1052, 5e-4, "Hull Ch.19 call vega (math)");
+  closeTo(hull19.vega_desk, 0.1211, 1e-4, "Hull Ch.19 call vega (desk per 1%)");
+  closeTo(hull19.theta, -4.3054, 5e-4, "Hull Ch.19 call theta (math/year)");
+  closeTo(hull19.theta_desk, -0.0118, 1e-4, "Hull Ch.19 call theta (desk/day)");
+  closeTo(hull19.rho, 8.9066, 5e-4, "Hull Ch.19 call rho (math)");
+
+  // 2. Fixed-income textbook worked constants:
+  //    a) 10Y 5% semiannual bond at 6% yield, $1000 face: P = 925.6126, Dmac = 7.8950, Dmod = 7.6650, DV01 = 0.7095, Conv = 71.7854 (~71.79)
+  //    b) Ritchken Ch. 9 5Y 8% semiannual par bond at 8% yield, $1000 face: P = 1000, Dmac = 4.2177 (8.435/2), Dmod = 4.0554 (8.111/2), Conv = 20.1886 (80.75/4)
+  db.exec(
+    `CREATE TABLE ${DB}.oracle_bonds (id String, coupon Float64, yld Float64, mat Float64, face Float64, freq UInt8) ENGINE = Memory`,
+  );
+  db.exec(`INSERT INTO ${DB}.oracle_bonds VALUES
+    ('10y_5pct_6y', 0.05, 0.06, 10, 1000, 2),
+    ('5y_8pct_8y',  0.08, 0.08,  5, 1000, 2)`);
+  const bondTbl = tableRef(DB, "oracle_bonds", {
+    id: t.String,
+    coupon: t.Float64,
+    yld: t.Float64,
+    mat: t.Float64,
+    face: t.Float64,
+    freq: t.UInt8,
+  });
+  const bondRows = db.run(
+    bondTbl.assign((r) => {
+      const m = bondMetrics({ couponRate: r.coupon, yield: r.yld, maturity: r.mat, face: r.face, frequency: r.freq });
+      return { price: m.price, mac: m.macaulayDuration, mod: m.modifiedDuration, dv01: m.dv01, conv: m.convexity };
+    }),
+  );
+  const b10 = bondRows.find((r) => r.id === "10y_5pct_6y")!;
+  closeTo(b10.price, 925.6126256977221, 1e-8, "10Y 5%@6% price");
+  closeTo(b10.mac, 7.894997340182341, 1e-8, "10Y 5%@6% Macaulay duration");
+  closeTo(b10.mod, 7.665045961342078, 1e-8, "10Y 5%@6% Modified duration");
+  closeTo(b10.dv01, 0.7094863318371563, 1e-9, "10Y 5%@6% DV01");
+  closeTo(b10.conv, 71.78539801290003, 1e-8, "10Y 5%@6% convexity");
+  const b5 = bondRows.find((r) => r.id === "5y_8pct_8y")!;
+  closeTo(b5.price, 1000.0, 1e-8, "5Y 8%@8% par price");
+  closeTo(b5.mac, 4.217665805264614, 1e-8, "5Y 8%@8% Macaulay duration");
+  closeTo(b5.mod, 4.055447889677514, 1e-8, "5Y 8%@8% Modified duration");
+  closeTo(b5.conv, 20.188580796529337, 1e-8, "5Y 8%@8% convexity");
+
+  // 3. scipy.stats.skew / kurtosis (bias=True and bias=False, fisher=True/False) + shifted high-mean stability:
+  //    a) SciPy docstring array: [2, 8, 0, 4, 1, 9, 9, 0] -> skew(bias=True) == 0.2650554122698573
+  //    b) Shifted high-mean / tiny-spread series: [1000.0000, 1000.0001, 1000.0002, 1000.0004]
+  //    c) Large mean=1e9, std~1.3e6 series: [999e6, 1000e6, 1001e6, 1002.5e6]
+  db.exec(`CREATE TABLE ${DB}.oracle_moments (grp String, x Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.oracle_moments VALUES
+    ('scipy', 2), ('scipy', 8), ('scipy', 0), ('scipy', 4), ('scipy', 1), ('scipy', 9), ('scipy', 9), ('scipy', 0),
+    ('shifted', 1000.0000), ('shifted', 1000.0001), ('shifted', 1000.0002), ('shifted', 1000.0004),
+    ('large', 999000000), ('large', 1000000000), ('large', 1001000000), ('large', 1002500000),
+    ('const1000', 1000.0001), ('const1000', 1000.0001), ('const1000', 1000.0001), ('const1000', 1000.0001)`);
+  const momTbl = tableRef(DB, "oracle_moments", { grp: t.String, x: t.Float64 });
+  const momRows = db.run(
+    momTbl
+      .assign((r) => ({ anchor: r.x.min().over({ by: "grp" }) }))
+      .groupBy("grp")
+      .agg((r) => ({
+        sk_pop: skewness({ returns: r.x }),
+        sk_samp: skewness({ returns: r.x, bias: false }),
+        kt_pop: kurtosis({ returns: r.x }),
+        kt_samp: kurtosis({ returns: r.x, bias: false }),
+        kt_pop_p: kurtosis({ returns: r.x, excess: false }),
+        kt_samp_p: kurtosis({ returns: r.x, excess: false, bias: false }),
+        sk_anc_pop: skewness({ returns: r.x, anchor: r.anchor }),
+        sk_anc_samp: skewness({ returns: r.x, bias: false, anchor: r.anchor }),
+        kt_anc_pop: kurtosis({ returns: r.x, anchor: r.anchor }),
+        kt_anc_samp: kurtosis({ returns: r.x, bias: false, anchor: r.anchor }),
+        kt_anc_samp_p: kurtosis({ returns: r.x, excess: false, bias: false, anchor: r.anchor }),
+      }))
+      .sortBy("grp"),
+  );
+  const byMom = Object.fromEntries(momRows.map((r) => [String(r.grp), r]));
+  // Pinned scipy.stats constants for [2, 8, 0, 4, 1, 9, 9, 0]
+  closeTo(byMom["scipy"]!.sk_pop, 0.2650554122698573, 1e-12, "scipy.stats.skew(bias=True)");
+  closeTo(byMom["scipy"]!.sk_samp, 0.3305821804079746, 1e-12, "scipy.stats.skew(bias=False)");
+  closeTo(byMom["scipy"]!.kt_pop, -1.6660010752838508, 1e-12, "scipy.stats.kurtosis(fisher=True, bias=True)");
+  closeTo(byMom["scipy"]!.kt_samp, -2.098602258096087, 1e-12, "scipy.stats.kurtosis(fisher=True, bias=False)");
+  closeTo(byMom["scipy"]!.kt_pop_p, 1.3339989247161492, 1e-12, "scipy.stats.kurtosis(fisher=False, bias=True)");
+  closeTo(byMom["scipy"]!.kt_samp_p, 0.9013977419039132, 1e-12, "scipy.stats.kurtosis(fisher=False, bias=False)");
+
+  // Shifted high-mean [1000.0000..1000.0004]: Float64 representation at 1000 has ~1e-10 relative ULP error vs 1e-4 deltas; anchored hits ~1e-9 while un-anchored avoids 73691 catastrophe
+  closeTo(byMom["shifted"]!.sk_anc_pop, 0.43465075957466537, 1e-8, "shifted anchored g1");
+  closeTo(byMom["shifted"]!.sk_anc_samp, 0.7528371991317251, 1e-8, "shifted anchored G1");
+  closeTo(byMom["shifted"]!.kt_anc_pop, -1.1542857142857146, 1e-8, "shifted anchored g2");
+  closeTo(byMom["shifted"]!.kt_anc_samp, 0.3428571428571403, 1e-8, "shifted anchored G2");
+  closeTo(byMom["shifted"]!.kt_anc_samp_p, 3.3428571428571403, 1e-8, "shifted anchored Pearson G2+3");
+  closeTo(byMom["shifted"]!.sk_pop, 0.43465075957466537, 5e-4, "shifted un-anchored skewness avoids catastrophe");
+
+  // Large mean=1e9, std~1.3e6 works accurately WITHOUT explicit anchor via centered cov/var
+  closeTo(byMom["large"]!.sk_pop, 0.24394285237600866, 1e-7, "1e9 scale un-anchored g1");
+  closeTo(byMom["large"]!.sk_samp, 0.4225214144585212, 1e-7, "1e9 scale un-anchored G1");
+  closeTo(byMom["large"]!.kt_pop, -1.2554808280199146, 1e-6, "1e9 scale un-anchored g2");
+  closeTo(byMom["large"]!.kt_samp, -0.4161062101493589, 1e-6, "1e9 scale un-anchored G2");
+
+  // Constant high-mean -> NULL (never FP noise)
+  assert.equal(byMom["const1000"]!.sk_pop, null);
+  assert.equal(byMom["const1000"]!.kt_pop, null);
+  assert.equal(byMom["const1000"]!.kt_anc_pop, null);
+
+  // 4. empyrical Sharpe, Sortino (mar defaults to riskFree; explicit mar overrides), and Calmar (cagr & arithmetic)
+  db.exec(`CREATE TABLE ${DB}.oracle_ratios (grp String, ret Float64, dd Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.oracle_ratios VALUES
+    ('emp', 0.02,  0.00),
+    ('emp', -0.01, -0.01),
+    ('emp', 0.03,  0.00),
+    ('emp', -0.02, -0.02),
+    ('emp', 0.01, -0.0102),
+    ('wipeout', 0.05, -0.02),
+    ('wipeout', -1.0, -0.90)`);
+  const empTbl = tableRef(DB, "oracle_ratios", { grp: t.String, ret: t.Float64, dd: t.Float64 });
+  const empRows = db.run(
+    empTbl
+      .groupBy("grp")
+      .agg((r) => ({
+        sh: sharpe({ returns: r.ret, riskFree: 0.0001, annualize: 252 }),
+        srt_rf: sortino({ returns: r.ret, riskFree: 0.0001, annualize: 252 }),
+        srt_mar: sortino({ returns: r.ret, riskFree: 0.0001, mar: 0.005, annualize: 252 }),
+        cal_cagr: calmar({ returns: r.ret, drawdown: r.dd, annualize: 252 }),
+        cal_arith: calmar({ returns: r.ret, drawdown: r.dd, annualize: 252, method: "arithmetic" }),
+      }))
+      .sortBy("grp"),
+  );
+  const emp = empRows.find((r) => r.grp === "emp")!;
+  closeTo(emp.sh, 4.51666680969135, 1e-10, "empyrical.sharpe_ratio with per-period riskFree");
+  closeTo(emp.srt_rf, 9.310080648191137, 1e-10, "empyrical.sortino_ratio (mar defaults to riskFree)");
+  closeTo(emp.srt_mar, 7.183363131733835, 1e-10, "sortino with explicit mar override");
+  closeTo(emp.cal_cagr, 166.28183596456054, 1e-6, "empyrical.calmar_ratio (CAGR default)");
+  closeTo(emp.cal_arith, 75.6, 1e-10, "calmar with method: arithmetic");
+  const wipe = empRows.find((r) => r.grp === "wipeout")!;
+  assert.equal(wipe.cal_cagr, null, "calmar CAGR returns NULL on 1 + r <= 0 wipeout");
+
+  // 5. rollingBeta stability on shifted, 1e9-scale, 1e-11-scale, and constant 1e9 series
+  db.exec(`CREATE TABLE ${DB}.oracle_rb (sym String, d UInt8, x Float64, y Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.oracle_rb VALUES
+    ('shift', 1, 1000.0000, 5000.0000), ('shift', 2, 1000.0001, 5000.0002), ('shift', 3, 1000.0002, 5000.0004), ('shift', 4, 1000.0003, 5000.0006),
+    ('large', 1, 1000000000, -2000000000), ('large', 2, 1001000000, -1998500000), ('large', 3, 1002000000, -1997000000), ('large', 4, 1003000000, -1995500000),
+    ('tiny',  1, 1e-11, 2.5e-11), ('tiny', 2, 2e-11, 5.0e-11), ('tiny', 3, 3e-11, 7.5e-11), ('tiny', 4, 4e-11, 10.0e-11),
+    ('flat',  1, 1000000000, 10.0), ('flat', 2, 1000000000, 20.0), ('flat', 3, 1000000000, 30.0), ('flat', 4, 1000000000, 40.0)`);
+  const rbTbl = tableRef(DB, "oracle_rb", { sym: t.String, d: t.UInt8, x: t.Float64, y: t.Float64 }).expect(
+    law.unique("sym", "d"),
+    { assume: true },
+  );
+  const rbRows = db.run(
+    rbTbl
+      .pipe(rollingBeta({ assetReturn: "y", factorReturn: "x", by: "sym", orderBy: "d", rows: 3, minPeriods: 2 }))
+      .filter((r) => r.d.eq(4))
+      .sortBy("sym"),
+  );
+  const byRb = Object.fromEntries(rbRows.map((r) => [String(r.sym), r]));
+  closeTo(byRb["shift"]!.beta, 2.0, 1e-6, "rollingBeta shifted series (1000 + 1e-4*i)");
+  closeTo(byRb["large"]!.beta, 1.5, 1e-9, "rollingBeta large series (1e9)");
+  closeTo(byRb["tiny"]!.beta, 2.5, 1e-10, "rollingBeta tiny series (1e-11)");
+  assert.equal(byRb["flat"]!.beta, null, "rollingBeta constant 1e9 series -> NULL");
+  assert.equal(byRb["flat"]!.alpha, null);
+  assert.equal(byRb["flat"]!.residual, null);
+});
+
+test("§5.6 [property]: Black-Scholes put-call parity, finite-difference Greeks, impliedVol / bondYtm round-trips, and option error guards (#459)", () => {
+  // 1. Put-call parity and central finite-difference Greeks across moneyness, dividend, and maturity grid
+  db.exec(
+    `CREATE TABLE ${DB}.prop_bs_grid (id UInt16, s Float64, k Float64, r Float64, q Float64, sig Float64, tau Float64, kind String) ENGINE = Memory`,
+  );
+  const bsValues: string[] = [];
+  let id = 1;
+  for (const s of [80, 100, 125]) {
+    for (const k of [90, 100, 110]) {
+      for (const q of [0.0, 0.025]) {
+        for (const sig of [0.15, 0.35, 0.65]) {
+          for (const tau of [0.25, 1.5]) {
+            for (const kind of ["call", "put"]) {
+              bsValues.push(`(${id++}, ${s}, ${k}, 0.05, ${q}, ${sig}, ${tau}, '${kind}')`);
+            }
+          }
+        }
+      }
+    }
+  }
+  db.exec(`INSERT INTO ${DB}.prop_bs_grid VALUES ${bsValues.join(",")}`);
+  const grid = tableRef(DB, "prop_bs_grid", {
+    id: t.UInt16,
+    s: t.Float64,
+    k: t.Float64,
+    r: t.Float64,
+    q: t.Float64,
+    sig: t.Float64,
+    tau: t.Float64,
+    kind: t.String,
+  });
+
+  const hS = 1e-4;
+  const hSig = 1e-5;
+  const hR = 1e-5;
+  const hT = 1e-5;
+  const checkRows = db.run(
+    grid.assign((x) => {
+      const c = bsPrice({ spot: x.s, strike: x.k, rate: x.r, vol: x.sig, time: x.tau, kind: "call", dividend: x.q });
+      const p = bsPrice({ spot: x.s, strike: x.k, rate: x.r, vol: x.sig, time: x.tau, kind: "put", dividend: x.q });
+      const g = bsGreeks({ spot: x.s, strike: x.k, rate: x.r, vol: x.sig, time: x.tau, kind: x.kind, dividend: x.q });
+      const vpS = bsPrice({ spot: x.s.add(hS), strike: x.k, rate: x.r, vol: x.sig, time: x.tau, kind: x.kind, dividend: x.q });
+      const vmS = bsPrice({ spot: x.s.sub(hS), strike: x.k, rate: x.r, vol: x.sig, time: x.tau, kind: x.kind, dividend: x.q });
+      const vpSig = bsPrice({ spot: x.s, strike: x.k, rate: x.r, vol: x.sig.add(hSig), time: x.tau, kind: x.kind, dividend: x.q });
+      const vmSig = bsPrice({ spot: x.s, strike: x.k, rate: x.r, vol: x.sig.sub(hSig), time: x.tau, kind: x.kind, dividend: x.q });
+      const vpR = bsPrice({ spot: x.s, strike: x.k, rate: x.r.add(hR), vol: x.sig, time: x.tau, kind: x.kind, dividend: x.q });
+      const vmR = bsPrice({ spot: x.s, strike: x.k, rate: x.r.sub(hR), vol: x.sig, time: x.tau, kind: x.kind, dividend: x.q });
+      const vpT = bsPrice({ spot: x.s, strike: x.k, rate: x.r, vol: x.sig, time: x.tau.add(hT), kind: x.kind, dividend: x.q });
+      const vmT = bsPrice({ spot: x.s, strike: x.k, rate: x.r, vol: x.sig, time: x.tau.sub(hT), kind: x.kind, dividend: x.q });
+      return {
+        parity_err: c.sub(p).sub(x.s.mul(x.q.neg().mul(x.tau).exp()).sub(x.k.mul(x.r.neg().mul(x.tau).exp()))).abs(),
+        delta_err: g.delta.sub(vpS.sub(vmS).div(2 * hS)).abs(),
+        gamma_err: g.gamma.sub(vpS.sub(g.price.mul(2)).add(vmS).div(hS * hS)).abs(),
+        vega_err: g.vega.sub(vpSig.sub(vmSig).div(2 * hSig)).abs(),
+        theta_err: g.theta.sub(vpT.sub(vmT).div(2 * hT).neg()).abs(),
+        rho_err: g.rho.sub(vpR.sub(vmR).div(2 * hR)).abs(),
+      };
+    }),
+  );
+  assert.equal(checkRows.length, 216);
+  for (const row of checkRows) {
+    assert.ok(num(row.parity_err) < 1e-10, `id=${row.id} parity err ${row.parity_err}`);
+    assert.ok(num(row.delta_err) < 1e-6, `id=${row.id} delta fd err ${row.delta_err}`);
+    assert.ok(num(row.gamma_err) < 1e-4, `id=${row.id} gamma fd err ${row.gamma_err}`);
+    assert.ok(num(row.vega_err) < 1e-5, `id=${row.id} vega fd err ${row.vega_err}`);
+    assert.ok(num(row.theta_err) < 1e-5, `id=${row.id} theta fd err ${row.theta_err}`);
+    assert.ok(num(row.rho_err) < 1e-5, `id=${row.id} rho fd err ${row.rho_err}`);
+  }
+
+  // 2. Round-trip impliedVol(bsPrice(sigma)) == sigma for calls & puts
+  const ivRound = db.run(
+    grid
+      .filter((r) => r.tau.eq(1.5).and(r.q.eq(0.0)))
+      .assign((x) => ({
+        opt_px: bsPrice({
+          spot: x.s,
+          strike: x.k,
+          rate: x.r,
+          vol: x.sig,
+          time: x.tau,
+          kind: x.kind,
+          dividend: x.q,
+        }),
+      }))
+      .pipe(
+        impliedVol({
+          price: "opt_px",
+          spot: "s",
+          strike: "k",
+          rate: "r",
+          time: "tau",
+          kind: "kind",
+          dividend: "q",
+          iterations: 8,
+          tolerance: 1e-10,
+          as: "solved_iv",
+        }),
+      ),
+  );
+  for (const row of ivRound) {
+    assert.equal(Boolean(row.solved_iv_converged), true, `id=${row.id} impliedVol did not converge`);
+    closeTo(row.solved_iv, num(row.sig), 1e-7, `id=${row.id} impliedVol round-trip`);
+  }
+
+  // 3. Round-trip bondYtm(bondPrice(y)) == y across coupons, yields, maturities, and frequencies
+  db.exec(
+    `CREATE TABLE ${DB}.prop_bond_grid (id UInt16, coupon Float64, yld Float64, mat Float64, face Float64, freq UInt8) ENGINE = Memory`,
+  );
+  const bondValues: string[] = [];
+  let bid = 1;
+  for (const coupon of [0.02, 0.05, 0.09]) {
+    for (const yld of [0.015, 0.045, 0.08, 0.11]) {
+      for (const freq of [1, 2, 4]) {
+        bondValues.push(`(${bid++}, ${coupon}, ${yld}, 7, 1000, ${freq})`);
+      }
+    }
+  }
+  db.exec(`INSERT INTO ${DB}.prop_bond_grid VALUES ${bondValues.join(",")}`);
+  const bGrid = tableRef(DB, "prop_bond_grid", {
+    id: t.UInt16,
+    coupon: t.Float64,
+    yld: t.Float64,
+    mat: t.Float64,
+    face: t.Float64,
+    freq: t.UInt8,
+  });
+  const ytmRows = db.run(
+    bGrid
+      .assign((r) => ({
+        px: bondPrice({ couponRate: r.coupon, yield: r.yld, maturity: r.mat, face: r.face, frequency: r.freq }),
+      }))
+      .pipe(
+        bondYtm({
+          price: "px",
+          couponRate: "coupon",
+          maturity: "mat",
+          face: "face",
+          frequency: "freq",
+          iterations: 8,
+          tolerance: 1e-11,
+          as: "solved_y",
+        }),
+      ),
+  );
+  assert.equal(ytmRows.length, 36);
+  for (const row of ytmRows) {
+    assert.equal(Boolean(row.solved_y_converged), true, `bond id=${row.id} ytm did not converge`);
+    closeTo(row.solved_y, num(row.yld), 1e-9, `bond id=${row.id} ytm round-trip`);
+  }
+
+  // 4. New option validation guards (E-TYPE)
+  assert.throws(
+    () => grid.agg((r) => ({ x: calmar({ returns: r.s, drawdown: r.k, method: "invalid" as never }) })),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => grid.agg((r) => ({ x: skewness({ returns: r.s, bias: "no" as never }) })),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => grid.agg((r) => ({ x: kurtosis({ returns: r.s, bias: "no" as never }) })),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => grid.agg((r) => ({ x: skewness({ returns: r.s, anchor: "bad" as never }) })),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+});
+
