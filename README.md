@@ -25,6 +25,58 @@ Typed data models and analytics over ClickHouse in TypeScript and JavaScript.
 npm install @chdf/chdf
 ```
 
+## 5-minute quickstart
+
+Go from zero to typed ClickHouse query results against the public [ClickHouse Playground](https://play.clickhouse.com):
+
+1. **Pull schema metadata and static TypeScript declarations** (or run `npx chdf init` to scaffold `catalog.json`, `catalog.d.ts`, `chdf.example.ts`, and `tsconfig.chdf.json` offline — pass `--pull` to pull live):
+
+   ```bash
+   npx chdf pull --url https://play.clickhouse.com --user play --out catalog.json --types catalog.d.ts --type-name Chdf
+   ```
+
+2. **Compile offline and run a typed query (`query.ts`):**
+
+   ```ts
+   import { readFileSync } from "node:fs";
+   import { catalog, connect, count, desc, type CatalogSnapshot } from "@chdf/chdf";
+   import type { Chdf } from "./catalog.d.ts";
+
+   const snapshot = JSON.parse(readFileSync("./catalog.json", "utf8")) as CatalogSnapshot;
+
+   // Pure offline compile check (zero I/O):
+   console.log(catalog<Chdf>(snapshot).db.default.uk_price_paid.limit(1).sql().sql);
+
+   const ch = await connect<Chdf>({
+     url: "https://play.clickhouse.com",
+     auth: { basic: { user: "play", password: "" } },
+     snapshot,
+   });
+
+   try {
+     const table = await ch.db.default.uk_price_paid
+       .filter((r) => [r.date.ge("2024-01-01"), r.type.eq("detached")])
+       .groupBy("town")
+       .agg((r) => ({
+         sales: count(),
+         medianPrice: r.price.quantile(0.5),
+       }))
+       .sortBy(desc("sales"))
+       .limit(10)
+       .collect();
+
+     console.table([...table.rows()]);
+   } finally {
+     await ch.disconnect();
+   }
+   ```
+
+3. **Run with Node 22.18+** (native TypeScript execution):
+
+   ```bash
+   node query.ts
+   ```
+
 ## Example
 
 This chain compiles as written:
@@ -90,9 +142,13 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
 - **Live catalog types and pre-flight scan budgets.** `chdf pull` reads `system.tables`, `system.columns`, dictionaries, and table constraints into a verified snapshot and JSDoc-annotated `.d.ts` declarations (with optional `--profile` bounded observations); `connect()` runs `EXPLAIN ESTIMATE` before touching MergeTree data parts and stops unbounded scans with `E-BUDGET`:
 
   ```ts
-  // chdf pull --url https://play.clickhouse.com --out catalog.json --types catalog.d.ts
-  import { connect } from "@chdf/chdf";
-  const ch = await connect({ url, snapshot, budget: { maxScanRows: 50_000_000 } });
+  // chdf pull --url https://play.clickhouse.com --user play --out catalog.json --types catalog.d.ts
+  import { readFileSync } from "node:fs";
+  import { connect, type CatalogSnapshot } from "@chdf/chdf";
+  import type { Catalog } from "./catalog.d.ts";
+
+  const snapshot = JSON.parse(readFileSync("./catalog.json", "utf8")) as CatalogSnapshot;
+  const ch = await connect<Catalog>({ url: "https://play.clickhouse.com", snapshot, budget: { maxScanRows: 50_000_000 } });
   ```
 
 - **Compile-time causality, uniqueness, and role-safe roll-ups.** Provenance and static proofs propagate across joins, windows, and aggregations (L12), with explicit overrides (such as `allowLookahead` for hindsight analysis) recorded in `ledger()`:
@@ -149,7 +205,7 @@ All 358 / 358 contract members are built with zero runtime dependencies across t
 | `@chdf/chdf/sources` | L8-safe, schema-discovering local file & federated DB source builders (`file`, `url`, `s3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `snapshotFromSource`) | optional subpath |
 | `@chdf/chdf/io` | Pure client-side & browser Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`) for `toLocal()` & lossless export | optional subpath |
 
-Enable IDE IntelliSense inside ``expr`...` `` / ``where`...` ``, schema-card hovers, `Cmd+.` Quick Fixes, and optional schema-diff inlay hints via the zero-config VS Code / Cursor companion extension in [`editors/vscode/`](editors/vscode/) (bundles `@chdf/chdf/ts-plugin`, TextMate formula syntax highlighting, side-by-side **Preview SQL** & **Preview Rows** CodeLens + webview, and a `catalog.json` status bar — no `tsconfig.json` edits needed), or configure `tsconfig.json` directly for JetBrains / Neovim / Zed / Workspace-TS VS Code:
+Enable IDE IntelliSense inside ``expr`...` `` / ``where`...` ``, schema-card hovers, `Cmd+.` Quick Fixes, and optional schema-diff inlay hints via the zero-config VS Code / Cursor companion extension in [`editors/vscode/`](editors/vscode/) (bundles `@chdf/chdf/ts-plugin`, TextMate formula syntax highlighting, side-by-side **Preview SQL** & **Preview Rows** CodeLens + webview, and a `catalog.json` status bar — no `tsconfig.json` edits needed), or configure `tsconfig.json` directly for JetBrains / Neovim / Zed / Workspace-TS VS Code (see [`docs/ide.md`](docs/ide.md) for the editor & TypeScript 7 `tsgo` support matrix and troubleshooting):
 
 ```json
 {
@@ -173,6 +229,7 @@ CLI commands (`src/cli.ts`, shipped as `chdf`, or run via `npx @chdf/chdf <comma
 
 | Command | Purpose |
 | :-- | :-- |
+| `chdf init [--dir <path>] [--url <url>] [--pull] [--force] [--dry-run]` | Scaffold a starter project (`catalog.json`, `catalog.d.ts`, `chdf.example.ts`, and `tsconfig.chdf.json` with `@chdf/chdf/ts-plugin`); offline and non-destructive by default |
 | `chdf pull (--url <url> \| --local \| --file <path>)` | Pull a catalog snapshot (`catalog.json`) and JSDoc `.d.ts` declarations (`--types catalog.d.ts`) from ClickHouse, embedded `chdb`, or a local file, with optional `--overlay` and `--profile` |
 | `chdf info [--snapshot <file> \| --url <url> \| --local \| --file <path>]` | Inspect databases, tables, columns, roles, and domains from a snapshot, live server, local `chdb`, or local file (`--table`, `--json`) |
 | `chdf describe (--url <url> \| --local \| --file <path>) [--table <db.table>]` | Run bounded column profiling (nulls, distinct counts, min/max, top values) with `--columns`, `--top`, `--window`, `--scan`, and `--json` |
@@ -232,7 +289,7 @@ Developed against a locked specification (v0.5) where specification changes requ
 - [`decisions/`](decisions/) — architecture decision records.
 - [`AGENTS.md`](AGENTS.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md) — development loop, rules, and pull-request checks.
 - [`GOVERNANCE.md`](GOVERNANCE.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) — maintainer model, ADR decision process, and community code of conduct.
-- [`CHANGELOG.md`](CHANGELOG.md), [`docs/semver.md`](docs/semver.md), [Known Limitations](docs/limitations.md), and [`SECURITY.md`](SECURITY.md) — release history, SemVer & deprecation policy, compile/runtime boundaries (`notYet()` / `E-CAPABILITY`) with workarounds, and deployment security model.
+- [`CHANGELOG.md`](CHANGELOG.md), [`docs/semver.md`](docs/semver.md), [`docs/ide.md`](docs/ide.md), [Known Limitations](docs/limitations.md), and [`SECURITY.md`](SECURITY.md) — release history, SemVer & deprecation policy, IDE/`ts-plugin`/`tsgo` guide, compile/runtime boundaries (`notYet()` / `E-CAPABILITY`) with workarounds, and deployment security model.
 - [`dogfood/`](dogfood/) — project tracking tables modeled and queried in `chdf` to generate the `status` report.
 
 ```bash

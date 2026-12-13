@@ -10,7 +10,7 @@ Zero-config IDE extension for [`@chdf/chdf`](https://github.com/DevinRB/chdf) �
   - **Hover docs, Go-to-Definition, `Cmd+.` Quick Fixes** (column typos, `==` → `=`, reduction-in-`where`), and **semantic highlighting** inside formula templates.
   - Curated + live-reloading `catalog.json` **`fn.*` / `aggFn.*` IntelliSense**.
   - Opt-in **schema-diff inlay hints** (`chdf.inlayHints: true`) on `.assign()`, `.agg()`, and `.select()`.
-- **TextMate injection grammar for ``expr`...` `` / ``where`...` ``**: Instant syntax highlighting for columns, `str.*`/`dt.*`/`arr.*`/`bytes.*` built-ins, reductions, operators, literals, and `${...}` interpolations — works under both TS 5/6 and TypeScript 7 (`tsgo`).
+- **TextMate injection grammar for ``expr`...` `` / ``where`...` ``**: Instant syntax highlighting for columns, `str.*`/`dt.*`/`arr.*`/`bytes.*` built-ins, reductions, operators, literals, and `${...}` interpolations — works under both TS 5/6 and TypeScript 7 (`tsgo`). See the [IDE & TS 7 (`tsgo`) support matrix](../../docs/ide.md) for `ts-plugin` compatibility and troubleshooting.
 - **Live SQL & Result-Row Preview + CodeLens**:
   - Click **Preview SQL** above any exported chdf query chain (or run `chdf: Preview Compiled SQL`) for a pure offline side-by-side webview showing lexer-aware formatted ClickHouse SQL, bound/unbound parameters, plan hash, and advisories (auto-updated on save).
   - Click **Preview Rows** (or run `chdf: Preview Result Rows`) to execute `.head(N)` on an exported `Table`, `LocalFrame`, attached `Frame`, or detached `Frame` (via `chdf.previewUrl` / `CHDF_URL` or embedded `chdb`) and inspect a sticky-header HTML table with ClickHouse types, right-aligned numerics, completeness warnings, scan telemetry, and collapsible SQL details.

@@ -38,3 +38,51 @@ test("README: documented error examples match thrown ChdfErrors", () => {
   assert.equal(shown.length, 3);
   shown.forEach((line, i) => assert.ok(raised[i]!.startsWith(line), `${raised[i]} does not start with ${line}`));
 });
+
+test("§3.2, §4.6 [fixture]: README 5-minute quickstart compiles and type-checks against src/index.ts and generated catalog.d.ts", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join, resolve } = await import("node:path");
+  const ts = (await import("ts-floor")).default;
+  const { runCli } = await import("../src/cli.ts");
+
+  const quickstart = /(?:^|\n)## 5-minute quickstart\n([\s\S]*?)(?:\n## |$)/.exec(readme)?.[1] ?? "";
+  const snippet = /```ts\n([\s\S]*?)```/.exec(quickstart)?.[1] ?? "";
+  assert.match(snippet, /play\.clickhouse\.com/);
+  assert.match(snippet, /connect<Chdf>/);
+  assert.match(snippet, /catalog<Chdf>/);
+  assert.match(snippet, /\.collect\(\)/);
+  assert.match(snippet, /table\.rows\(\)/);
+
+  const dir = mkdtempSync(join(tmpdir(), "chdf-readme-qs-"));
+  try {
+    const ROOT = resolve(import.meta.dirname, "..");
+    assert.equal(await runCli(["init", "--dir", dir, "--now", "2026-12-13T00:00:00Z"], { stdout: () => {}, stderr: () => {} }), 0);
+    const queryFile = join(dir, "query.ts");
+    writeFileSync(queryFile, snippet, "utf8");
+    const parsed = ts.convertCompilerOptionsFromJson(
+      {
+        target: "ES2022",
+        module: "ESNext",
+        moduleResolution: "Bundler",
+        strict: true,
+        noEmit: true,
+        allowImportingTsExtensions: true,
+        skipLibCheck: true,
+        typeRoots: [resolve(ROOT, "node_modules/@types")],
+        types: ["node"],
+        baseUrl: dir,
+        paths: { "@chdf/chdf": [resolve(ROOT, "src/index.ts")] },
+      },
+      dir,
+    );
+    assert.deepEqual(parsed.errors, []);
+    const program = ts.createProgram([queryFile, join(dir, "catalog.d.ts")], parsed.options);
+    const diags = ts.getPreEmitDiagnostics(program, program.getSourceFile(queryFile)).map((d) =>
+      ts.flattenDiagnosticMessageText(d.messageText, "\n"),
+    );
+    assert.deepEqual(diags, [], `README quickstart failed type-checking:\n${diags.join("\n")}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

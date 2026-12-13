@@ -300,11 +300,15 @@ assert.equal(typeof plugin({ typescript: {} }).create, "function");
   // CLI checks via `npx --no-install chdf` from the installed package.
   const helpOut = runNpx(["--no-install", "chdf", "--help"], consumer);
   assert.match(helpOut, /chdf/i);
+  assert.match(helpOut, /\binit\b/);
   assert.match(helpOut, /\bpull\b/);
   assert.match(helpOut, /\bseal\b/);
 
   const verOut = runNpx(["--no-install", "chdf", "--version"], consumer).trim();
   assert.equal(verOut, `chdf ${rootPkg.version}`);
+
+  const initDryOut = runNpx(["--no-install", "chdf", "init", "--dir", "starter", "--dry-run"], consumer);
+  assert.match(initDryOut, /Dry run \(no files written\)/);
 
   const guideOut = runNpx(["--no-install", "chdf", "guide", "wavg"], consumer);
   assert.match(guideOut, /Weighted average/);
