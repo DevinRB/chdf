@@ -291,7 +291,7 @@ export const reached = new Set<string>();
 
 type Row = Record<string, any>;
 
-function build(x: X, row: Row, left?: Row, lam?: Ex): any {
+export function build(x: X, row: Row, left?: Row, lam?: Ex): any {
   switch (x.x) {
     case "col": {
       const found = (x.left ? left ?? {} : row)[x.name];
