@@ -157,6 +157,8 @@ async function runMetadataQuery(
   return decodeRowBinaryRaw(await readAllBatches(res.batches));
 }
 
+const autoOmitFrames = new WeakMap<Fr, Fr>();
+
 /** Compile a frame for terminal execution: reject missing required params and omit unbound optional params (S26, §10). */
 function compileForExec(frame: Fr, codec: Codec, nowIso: string, rewrites = true): Compiled {
   let compiled = frame.sql({ codec, now: nowIso, rewrites });
@@ -164,9 +166,14 @@ function compileForExec(frame: Fr, codec: Codec, nowIso: string, rewrites = true
   if (missingReq.length) fail("E-UNBOUND", `Required parameter${missingReq.length > 1 ? "s" : ""} not bound: ${missingReq.map((p) => p.name).join(", ")} (S26).`);
   const unboundOpt = compiled.unbound.filter((p) => !p.required);
   if (unboundOpt.length) {
-    const omit: Record<string, undefined> = {};
-    for (const p of unboundOpt) omit[p.name] = undefined;
-    compiled = frame.bind(omit).sql({ codec, now: nowIso, rewrites });
+    let omitted = autoOmitFrames.get(frame);
+    if (!omitted) {
+      const omit: Record<string, undefined> = {};
+      for (const p of unboundOpt) omit[p.name] = undefined;
+      omitted = frame.bind(omit);
+      autoOmitFrames.set(frame, omitted);
+    }
+    compiled = omitted.sql({ codec, now: nowIso, rewrites });
   }
   return compiled;
 }
