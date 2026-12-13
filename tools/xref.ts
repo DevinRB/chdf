@@ -6,13 +6,81 @@
 //
 // usage: node tools/xref.ts [--list]
 
-import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, relative, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import ts from "ts-floor";
 import { dataProblems } from "./data.ts";
 
 const defaultRoot = new URL("../", import.meta.url);
 const toDirUrl = (dir: string | URL): URL =>
   dir instanceof URL ? (dir.href.endsWith("/") ? dir : new URL(`${dir.href}/`)) : pathToFileURL(dir.endsWith("/") ? dir : `${dir}/`);
+
+const DOC_FILES = [
+  "README.md",
+  "CHANGELOG.md",
+  "AGENTS.md",
+  "BUDGETS.md",
+  "CONTRIBUTING.md",
+  "SECURITY.md",
+  "editors/vscode/README.md",
+  "editors/vscode/CHANGELOG.md",
+  "demo/README.md",
+  "dogfood/README.md",
+  "fixtures/README.md",
+] as const;
+
+function walkFiles(dir: string, ext: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const abs = resolve(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkFiles(abs, ext));
+    else if (entry.isFile() && entry.name.endsWith(ext)) out.push(abs);
+  }
+  return out;
+}
+
+function renderNotYetArg(expr: ts.Expression, sf: ts.SourceFile): string {
+  if (ts.isStringLiteralLike(expr)) return expr.text;
+  if (ts.isTemplateExpression(expr)) {
+    let text = expr.head.text;
+    for (const span of expr.templateSpans) {
+      const inner = sf.text.slice(span.expression.getStart(sf), span.expression.getEnd()).replace(/\s+/g, " ").trim();
+      text += `\${${inner}}${span.literal.text}`;
+    }
+    return text;
+  }
+  return sf.text.slice(expr.getStart(sf), expr.getEnd()).replace(/\s+/g, " ").trim();
+}
+
+function stripMarkdownCode(md: string): string {
+  const withoutFences = md.replace(/^( {0,3})(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n\1\2[^\n]*$|$)/gm, (m) => m.replace(/[^\n]/g, " "));
+  let out = "";
+  for (let i = 0; i < withoutFences.length;) {
+    if (withoutFences[i] !== "`") {
+      out += withoutFences[i++];
+      continue;
+    }
+    let ticks = 0;
+    while (withoutFences[i + ticks] === "`") ticks++;
+    const fence = "`".repeat(ticks);
+    let end = withoutFences.indexOf(fence, i + ticks);
+    while (end !== -1) {
+      let len = 0;
+      while (withoutFences[end + len] === "`") len++;
+      if (len === ticks) break;
+      end = withoutFences.indexOf(fence, end + len);
+    }
+    if (end === -1) {
+      out += fence;
+      i += ticks;
+    } else {
+      out += withoutFences.slice(i, end + ticks).replace(/[^\n]/g, " ");
+      i = end + ticks;
+    }
+  }
+  return out.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, " "));
+}
 
 export interface XrefCounts {
   readonly laws: number;
@@ -30,6 +98,7 @@ export interface XrefResult {
 /** Run every cross-reference check against `rootDir` (defaults to this repository root). */
 export function runXref(rootDir: string | URL = defaultRoot): XrefResult {
   const base = toDirUrl(rootDir);
+  const baseDir = fileURLToPath(base);
   const read = (path: string): string => readFileSync(new URL(path, base), "utf8");
   const spec = read("spec/spec.md");
   const contracts = read("spec/contracts.ts");
@@ -85,6 +154,91 @@ export function runXref(rootDir: string | URL = defaultRoot): XrefResult {
 
   // 5. The normative data files and the tables they mirror (spec §14).
   problems.push(...dataProblems(base));
+
+  // 6. Contract member count claims in README.md, AGENTS.md, and BUDGETS.md vs dogfood/golden/surface.txt.
+  const surfaceCount = read("dogfood/golden/surface.txt").split("\n").map((l) => l.trim()).filter(Boolean).length;
+  for (const doc of ["README.md", "AGENTS.md", "BUDGETS.md"]) {
+    const text = read(doc);
+    const lineAt = (idx: number): number => text.slice(0, idx).split("\n").length;
+    for (const m of text.matchAll(/`?(\d+)\s*\/\s*(\d+)`?\s+(?:v[\d.]+\s+)?contract members\b/gi)) {
+      const built = Number(m[1]);
+      const total = Number(m[2]);
+      if (built !== surfaceCount || total !== surfaceCount) {
+        problems.push(`${doc}:${lineAt(m.index)}: contract member count is ${m[1]} / ${m[2]}, and dogfood/golden/surface.txt has ${surfaceCount}`);
+      }
+    }
+    for (const m of text.matchAll(/\bAll\s+`?(\d+)`?\s+(?:specified\s+)?contract members\b/gi)) {
+      if (Number(m[1]) !== surfaceCount) {
+        problems.push(`${doc}:${lineAt(m.index)}: says "All ${m[1]} contract members", and dogfood/golden/surface.txt has ${surfaceCount}`);
+      }
+    }
+  }
+
+  // 7. Known Limitations (notYet() calls in src/ vs docs/limitations.md).
+  const srcSites = new Map<string, number[]>();
+  for (const abs of walkFiles(resolve(baseDir, "src"), ".ts")) {
+    const rel = relative(baseDir, abs).replaceAll("\\", "/");
+    const content = readFileSync(abs, "utf8");
+    if (!content.includes("notYet")) continue;
+    const sf = ts.createSourceFile(rel, content, ts.ScriptTarget.Latest, true);
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "notYet") {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        const arg0 = node.arguments[0];
+        const tag = `${rel} :: ${arg0 ? renderNotYetArg(arg0, sf) : ""}`;
+        const lines = srcSites.get(tag) ?? [];
+        lines.push(line);
+        srcSites.set(tag, lines);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  const unescapeHtml = (s: string): string => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+  const limitations = read("docs/limitations.md");
+  const docTags = new Set<string>();
+  for (const m of limitations.matchAll(/<code>(src\/[^<\n]+ :: [^<\n]+)<\/code>/g)) {
+    const tag = unescapeHtml(m[1]!);
+    if (docTags.has(tag)) problems.push(`docs/limitations.md: duplicate notYet() site "${tag}"`);
+    docTags.add(tag);
+  }
+  for (const [tag, lines] of srcSites) {
+    if (!docTags.has(tag)) problems.push(`docs/limitations.md: missing notYet() site "${tag}" (${lines.map((l) => `:${l}`).join(", ")})`);
+  }
+  for (const tag of docTags) {
+    if (!srcSites.has(tag)) problems.push(`docs/limitations.md: stale notYet() site "${tag}" (no longer in src/)`);
+  }
+
+  // 8. Relative markdown links across documentation files.
+  const docsDir = resolve(baseDir, "docs");
+  const docPaths = [
+    ...DOC_FILES,
+    ...readdirSync(docsDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && e.name.endsWith(".md"))
+      .map((e) => `docs/${e.name}`)
+      .sort(),
+  ];
+  for (const relDoc of docPaths) {
+    const absDoc = resolve(baseDir, relDoc);
+    const stripped = stripMarkdownCode(readFileSync(absDoc, "utf8"));
+    const checkTarget = (raw: string, index: number): void => {
+      if (/^(?:https?:|mailto:|data:|#)/i.test(raw)) return;
+      const clean = raw.replace(/#.*$/, "").replace(/^<|>$/g, "");
+      if (!clean) return;
+      const resolved = resolve(dirname(absDoc), clean);
+      if (!existsSync(resolved)) {
+        const line = stripped.slice(0, index).split("\n").length;
+        const relTarget = relative(baseDir, resolved).replaceAll("\\", "/");
+        problems.push(`${relDoc}:${line}: broken markdown link "${raw}" (missing "${relTarget}")`);
+      }
+    };
+    for (const m of stripped.matchAll(/\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]\(([^)\s]+)(?:\s+"[^"\n]*")?\)/g)) {
+      checkTarget(m[1]!, m.index);
+    }
+    for (const m of stripped.matchAll(/^\[[^\]\n]+\]:\s*(\S+)/gm)) {
+      checkTarget(m[1]!, m.index);
+    }
+  }
 
   return {
     problems,

@@ -41,7 +41,7 @@ assert.equal(report(source, verdict), "");
 | Source | Where | Cadence |
 | :-- | :-- | :-- |
 | Embedded ClickHouse (`chdb`) | `engineSource` in `test/fixtures.ts`, called by `test/fixtures.test.ts` | Every commit |
-| ClickHouse 26.8 and latest over HTTP | Same suite via the nightly matrix (`tools/conformance.ts`) | Nightly, under all profiles |
+| ClickHouse 26.8 and latest over HTTP | Same suite via the conformance matrix (`tools/conformance.ts`, [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)) | Weekly (plus on-demand branch dispatch), under all profiles |
 | Reference interpreter (issue #34, `test/reference.ts`) | `referenceSource` in `test/fixtures.ts`, called by `test/fixtures.test.ts` | Every commit |
 
 The reference interpreter receives only `inputs.tables` (column types and canonical-text rows) and the plan parsed from canonical bytes — none of the compiler.
