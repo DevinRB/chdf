@@ -582,7 +582,7 @@ function byListOf(by: string | readonly string[] | undefined): readonly string[]
  * - `calendarSpread`: `frontPrice - backPrice`.
  * - `regime`: `"backwardation"` (`front > back`), `"contango"` (`front < back`), `"flat"` (`front == back`), or `NULL`.
  */
-export const rollYield: (opts: RollYieldOptions) => RollYieldResult = takes(
+export const rollYield: (opts: RollYieldOptions) => RollYieldResult = /* @__PURE__ */ takes(
   "futures.rollYield",
   "1 frontPrice backPrice dt method",
   (opts: RollYieldOptions): RollYieldResult => {
@@ -631,7 +631,7 @@ export const rollYield: (opts: RollYieldOptions) => RollYieldResult = takes(
  * `y_c = rate + storageCost - ln(future / spot) / time` (default `storageCost = 0`).
  * Returns `NULL` when `time <= 0`, `spot <= 0`, or `future <= 0`.
  */
-export const convenienceYield: (opts: ConvenienceYieldOptions) => FuturesFloatExpr = takes(
+export const convenienceYield: (opts: ConvenienceYieldOptions) => FuturesFloatExpr = /* @__PURE__ */ takes(
   "futures.convenienceYield",
   "1 spot future rate storageCost time",
   (opts: ConvenienceYieldOptions): FuturesFloatExpr => {
@@ -660,7 +660,7 @@ export const convenienceYield: (opts: ConvenienceYieldOptions) => FuturesFloatEx
  * `nearPrice - farPrice` (default), or `(nearPrice - farPrice) / nearPrice` when `relative: true`
  * (`NULL` when `nearPrice == 0`).
  */
-export const calendarSpread: (opts: CalendarSpreadOptions) => FuturesFloatExpr = takes(
+export const calendarSpread: (opts: CalendarSpreadOptions) => FuturesFloatExpr = /* @__PURE__ */ takes(
   "futures.calendarSpread",
   "1 nearPrice farPrice relative",
   (opts: CalendarSpreadOptions): FuturesFloatExpr => {
@@ -684,7 +684,7 @@ export const calendarSpread: (opts: CalendarSpreadOptions) => FuturesFloatExpr =
  * - `convention: "wings"` (default, CME futures-desk convention): defaults to `frontWeight = 1`, `bellyWeight = -2`, `backWeight = 1` (`front - 2 * belly + back`).
  * - `convention: "belly"` (rates-desk 2s5s10s convention, matching `qf.yieldButterfly`): defaults to `frontWeight = -1`, `bellyWeight = 2`, `backWeight = -1` (`2 * belly - (front + back)`).
  */
-export const futuresButterfly: (opts: CurveButterflyOptions) => FuturesFloatExpr = takes(
+export const futuresButterfly: (opts: CurveButterflyOptions) => FuturesFloatExpr = /* @__PURE__ */ takes(
   "futures.futuresButterfly",
   "1 front belly back convention frontWeight bellyWeight backWeight",
   (opts: CurveButterflyOptions): FuturesFloatExpr => {
@@ -740,7 +740,7 @@ export const continuousReturns: <
   const Prefix extends string = "",
 >(
   opts: ContinuousReturnsOptions<S, Prefix>,
-) => FrameFn<S, ContinuousReturnsSchema<S, Prefix>> = takes(
+) => FrameFn<S, ContinuousReturnsSchema<S, Prefix>> = /* @__PURE__ */ takes(
   "futures.continuousReturns",
   "1 close contract orderBy on by prevContractClose baseLevel missingClose prefix",
   <
@@ -907,7 +907,7 @@ export const continuousReturns: <
  * - `"multiplicative"`: `excessReturn = (1 + spotReturn) * (1 + rollReturn) - 1`,
  *   `totalReturn = (1 + excessReturn) * (1 + collateralReturn) - 1`.
  */
-export const futuresReturnDecomp: (opts: FuturesReturnDecompOptions) => FuturesReturnDecompResult = takes(
+export const futuresReturnDecomp: (opts: FuturesReturnDecompOptions) => FuturesReturnDecompResult = /* @__PURE__ */ takes(
   "futures.futuresReturnDecomp",
   "1 spotReturn rollReturn collateralReturn compounding",
   (opts: FuturesReturnDecompOptions): FuturesReturnDecompResult => {
@@ -958,7 +958,7 @@ export const panamaAdjust: <
   const As extends string = "panama_close",
 >(
   opts: PanamaAdjustOptions<S, As>,
-) => FrameFn<S, PanamaAdjustSchema<S, As>> = takes(
+) => FrameFn<S, PanamaAdjustSchema<S, As>> = /* @__PURE__ */ takes(
   "futures.panamaAdjust",
   "1 close contract prevContractClose orderBy on by as",
   <
@@ -1063,7 +1063,7 @@ export const panamaAdjust: <
  * - `"1:1"`: `42 * product - crude`
  * - Custom ratios: `((gasRatio * gpb * gasoline + distRatio * gpb * distillate) / crudeRatio) - crude` (`NULL` if `crudeRatio <= 0`).
  */
-export const crackSpread: (opts: CrackSpreadOptions) => FuturesFloatExpr = takes(
+export const crackSpread: (opts: CrackSpreadOptions) => FuturesFloatExpr = /* @__PURE__ */ takes(
   "futures.crackSpread",
   "1 preset crude gasoline distillate product crudeRatio gasRatio distRatio gallonsPerBarrel",
   (opts: CrackSpreadOptions): FuturesFloatExpr => {
@@ -1129,7 +1129,7 @@ function oilFactorExpr(oilYieldLb: FuturesFloatExpr, oilUnits: "cents_per_lb" | 
  * and `oilFactor = oilYieldLb / 100` for `"cents_per_lb"` (default: `0.022 * meal + 0.11 * oil - beanCost`)
  * or `oilYieldLb` (`11`) for `"dollars_per_lb"`.
  */
-export const soybeanCrush: (opts: SoybeanCrushOptions) => FuturesFloatExpr = takes(
+export const soybeanCrush: (opts: SoybeanCrushOptions) => FuturesFloatExpr = /* @__PURE__ */ takes(
   "futures.soybeanCrush",
   "1 beans meal oil beanUnits oilUnits mealYieldLb oilYieldLb",
   (opts: SoybeanCrushOptions): FuturesFloatExpr => {
@@ -1165,7 +1165,7 @@ export const soybeanCrush: (opts: SoybeanCrushOptions) => FuturesFloatExpr = tak
  * Nonlinear soybean oilshare (oil's share of total crush product revenue):
  * `oilRev / (oilRev + mealRev)` (`NULL` when `oilRev + mealRev <= 0`).
  */
-export const oilshare: (opts: OilshareOptions) => FuturesFloatExpr = takes(
+export const oilshare: (opts: OilshareOptions) => FuturesFloatExpr = /* @__PURE__ */ takes(
   "futures.oilshare",
   "1 meal oil oilUnits mealYieldLb oilYieldLb",
   (opts: OilshareOptions): FuturesFloatExpr => {
@@ -1201,7 +1201,7 @@ export const oilshare: (opts: OilshareOptions) => FuturesFloatExpr = takes(
  * - `"dollars_per_lb"` converts with `weightLb`.
  * - `cornUnits: "dollars_per_bu"` (default) uses `corn`, while `"cents_per_bu"` divides `corn` by `100` for raw CME `ZC` quotes.
  */
-export const cattleCrush: (opts: CattleCrushOptions) => FuturesFloatExpr = takes(
+export const cattleCrush: (opts: CattleCrushOptions) => FuturesFloatExpr = /* @__PURE__ */ takes(
   "futures.cattleCrush",
   "1 liveCattle feederCattle corn liveWeightLb feederWeightLb cornBushels cattleUnits cornUnits",
   (opts: CattleCrushOptions): FuturesFloatExpr => {
@@ -1245,7 +1245,7 @@ export const cattleCrush: (opts: CattleCrushOptions) => FuturesFloatExpr = takes
 /**
  * Gas-fired power generation spark spread in $/MWh: `power - heatRate * gas` (default `heatRate = 7.0` MMBtu/MWh).
  */
-export const sparkSpread: (opts: SparkSpreadOptions) => FuturesFloatExpr = takes(
+export const sparkSpread: (opts: SparkSpreadOptions) => FuturesFloatExpr = /* @__PURE__ */ takes(
   "futures.sparkSpread",
   "1 power gas heatRate",
   (opts: SparkSpreadOptions): FuturesFloatExpr => {
@@ -1265,7 +1265,7 @@ export const sparkSpread: (opts: SparkSpreadOptions) => FuturesFloatExpr = takes
  * `power - heatRate * coal - emissionFactor * carbon`
  * (defaults: `heatRate = 9.0`, `carbon = 0`, `emissionFactor = 0`).
  */
-export const darkSpread: (opts: DarkSpreadOptions) => FuturesFloatExpr = takes(
+export const darkSpread: (opts: DarkSpreadOptions) => FuturesFloatExpr = /* @__PURE__ */ takes(
   "futures.darkSpread",
   "1 power coal heatRate carbon emissionFactor",
   (opts: DarkSpreadOptions): FuturesFloatExpr => {
@@ -1302,7 +1302,7 @@ export const darkSpread: (opts: DarkSpreadOptions) => FuturesFloatExpr = takes(
  *   - `"forward"` (forward-looking / Eurodollar): `0.5 * rateVol^2 * t1 * t2`
  * - `impliedForwardRate = impliedRate - convexityAdjustment`.
  */
-export const sofrFutures: (opts: SofrFuturesOptions) => SofrFuturesResult = takes(
+export const sofrFutures: (opts: SofrFuturesOptions) => SofrFuturesResult = /* @__PURE__ */ takes(
   "futures.sofrFutures",
   "1 price contract rateVol t1 t2 compounding",
   (opts: SofrFuturesOptions): SofrFuturesResult => {
@@ -1368,7 +1368,7 @@ export const sofrFutures: (opts: SofrFuturesOptions) => SofrFuturesResult = take
  * Returns `NULL` when `daysToDelivery <= 0`, `dirtyPrice <= 0`, `conversionFactor <= 0`, `dayCountBasis <= 0`,
  * `daysFromCouponToDelivery < 0`, `daysFromCouponToDelivery > daysToDelivery`, or the IRR denominator is `<= 0`.
  */
-export const treasuryBasis: (opts: TreasuryBasisOptions) => TreasuryBasisResult = takes(
+export const treasuryBasis: (opts: TreasuryBasisOptions) => TreasuryBasisResult = /* @__PURE__ */ takes(
   "futures.treasuryBasis",
   "1 cleanPrice futuresPrice conversionFactor accruedSettle accruedDelivery interimCoupon daysFromCouponToDelivery daysToDelivery repoRate bondDv01 dayCountBasis",
   (opts: TreasuryBasisOptions): TreasuryBasisResult => {
@@ -1475,7 +1475,7 @@ export const cheapestToDeliver: <
   const Dv01 extends FuturesNumKey<S> | undefined = undefined,
 >(
   opts: CheapestToDeliverOptions<S, Dv01>,
-) => FrameFn<S, CheapestToDeliverSchema<S, Dv01>> = takes(
+) => FrameFn<S, CheapestToDeliverSchema<S, Dv01>> = /* @__PURE__ */ takes(
   "futures.cheapestToDeliver",
   "1 contract date bondId cleanPrice futuresPrice conversionFactor accruedSettle accruedDelivery interimCoupon daysFromCouponToDelivery daysToDelivery repoRate bondDv01 dayCountBasis criterion",
   <
@@ -1600,7 +1600,7 @@ export const cheapestToDeliver: <
  * Physical / locational cash basis:
  * `spot - future` (default), or `(spot - future) / future` when `relative: true` (`NULL` when `future == 0`).
  */
-export const physicalBasis: (opts: PhysicalBasisOptions) => FuturesFloatExpr = takes(
+export const physicalBasis: (opts: PhysicalBasisOptions) => FuturesFloatExpr = /* @__PURE__ */ takes(
   "futures.physicalBasis",
   "1 spot future relative",
   (opts: PhysicalBasisOptions): FuturesFloatExpr => {
@@ -1634,7 +1634,7 @@ export const seasonalZScore: <
   const Prefix extends string = "",
 >(
   opts: SeasonalZScoreOptions<S, Prefix>,
-) => FrameFn<S, SeasonalZScoreSchema<S, Prefix>> = takes(
+) => FrameFn<S, SeasonalZScoreSchema<S, Prefix>> = /* @__PURE__ */ takes(
   "futures.seasonalZScore",
   "1 value seasonKey orderBy on by years minPeriods ddof prefix",
   <
@@ -1731,7 +1731,7 @@ export const cotIndex: <
   const Prefix extends string = "",
 >(
   opts: CotIndexOptions<S, Prefix>,
-) => FrameFn<S, CotIndexSchema<S, Prefix>> = takes(
+) => FrameFn<S, CotIndexSchema<S, Prefix>> = /* @__PURE__ */ takes(
   "futures.cotIndex",
   "1 long short openInterest orderBy on by rows minPeriods prefix",
   <
@@ -1814,7 +1814,7 @@ export const cotIndex: <
 );
 
 /** Namespace bundle mirroring `@chdf/chdf/packs/futures` named exports. */
-export const futures: FuturesNamespace = Object.freeze({
+export const futures: FuturesNamespace = /* @__PURE__ */ Object.freeze({
   rollYield,
   convenienceYield,
   calendarSpread,

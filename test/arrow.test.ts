@@ -31,7 +31,7 @@ import {
 } from "../src/index.ts";
 import { buildCapabilities } from "../src/probe.ts";
 import { decodeRowBinary } from "../src/rowbinary.ts";
-import { bundleEntry } from "../tools/budgets.ts";
+import { bundleEntry, wkGeoJsonStubPlugin } from "../tools/budgets.ts";
 import { asked, built, fixtures } from "../fixtures/index.ts";
 import { ddl } from "../fixtures/shape.ts";
 import { toEngine } from "./fixtures.ts";
@@ -1037,5 +1037,104 @@ test("L4, L10 [property]: #453 createArrowBatchDecoder scales linearly in small 
 });
 
 
+test("L4, S3 [fixture]: §3.2 bundles stub out @uwdata/wk-geojson cleanly, GeoArrow is unreachable through chdf/arrow, and Arrow IPC round-trips without wk-geojson (#455)", async () => {
+  // 1. Neither core nor standalone chdf/arrow bundles real `@uwdata/wk-geojson`.
+  const [coreBundle, arrowBundle] = await Promise.all([bundleEntry("core"), bundleEntry("arrow")]);
+  for (const [label, b] of [["core", coreBundle], ["arrow", arrowBundle]] as const) {
+    const inputs = Object.keys(b.metafile.inputs);
+    assert.equal(inputs.some((p) => p.includes("node_modules/@uwdata/wk-geojson") || p.includes("node_modules\\@uwdata\\wk-geojson")), false, `${label} pulled real @uwdata/wk-geojson: ${inputs.join(", ")}`);
+    assert.ok(inputs.some((p) => p.startsWith("chdf-wk-geojson-stub:")), `${label} should route @uwdata/wk-geojson through wkGeoJsonStubPlugin`);
+    const text = Buffer.from(b.code).toString("utf8");
+    assert.equal(/Invalid WKT:|Invalid GeoJSON:|GeometryCollection/.test(text), false, `${label} bundle must not retain wk-geojson parser code`);
+  }
 
+  // 2. Build both a stubbed `src/arrow.ts` bundle and a direct stub check in an isolated temp directory.
+  const { build } = await import("esbuild");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const { binary, tableFromArrays, tableToIPC, utf8 } = await import("@uwdata/flechette");
 
+  const dir = mkdtempSync(join(tmpdir(), "chdf-arrow-wk-stub-"));
+  try {
+    const arrowOut = join(dir, "arrow-stubbed.mjs");
+    const wkOut = join(dir, "wk-stub.mjs");
+    await Promise.all([
+      build({
+        entryPoints: ["src/arrow.ts"],
+        outfile: arrowOut,
+        bundle: true,
+        format: "esm",
+        target: "es2022",
+        platform: "neutral",
+        mainFields: ["module", "main"],
+        plugins: [wkGeoJsonStubPlugin],
+        logLevel: "silent",
+      }),
+      build({
+        stdin: {
+          contents: 'export { wkbToGeoJSON, wktToGeoJSON, geoJSONToWKB, geoJSONToWKT } from "@uwdata/wk-geojson";\n',
+          resolveDir: process.cwd(),
+          loader: "ts",
+        },
+        outfile: wkOut,
+        bundle: true,
+        format: "esm",
+        target: "es2022",
+        platform: "neutral",
+        mainFields: ["module", "main"],
+        plugins: [wkGeoJsonStubPlugin],
+        logLevel: "silent",
+      }),
+    ]);
+
+    // 3. Direct calls on the stubbed module fail cleanly with a descriptive error.
+    const stub = await import(pathToFileURL(wkOut).href) as Record<string, (...args: unknown[]) => unknown>;
+    for (const fn of ["wkbToGeoJSON", "wktToGeoJSON", "geoJSONToWKB", "geoJSONToWKT"] as const) {
+      assert.throws(() => stub[fn]!("POINT (0 0)"), /GeoArrow \(@uwdata\/wk-geojson\) is not supported/);
+    }
+
+    // 4. Stubbed chdf/arrow round-trips encodeArrowStream + decodeArrowStream + createArrowBatchDecoder.
+    const arrowMod = await import(pathToFileURL(arrowOut).href) as typeof import("../src/arrow.ts");
+    const roundCols: readonly ResultColumn[] = [
+      { name: "id", typeText: "Int64", dtype: { kind: "int", bits: 64, signed: true } },
+      { name: "tag", typeText: "String", dtype: { kind: "string" } },
+      { name: "val", typeText: "Float64", dtype: { kind: "float", bits: 64 } },
+    ];
+    const raw = tableToIPC(
+      tableFromArrays(
+        { id: new BigInt64Array([42n, -7n]), tag: ["ok", "hi"], val: new Float64Array([1.5, 0]) },
+        { types: { tag: utf8() } },
+      ),
+      {},
+    )!;
+    const decoded = arrowMod.decodeArrowStream(raw, META, roundCols);
+    assert.equal([...decoded.rows()].length, 2);
+    const reencoded = arrowMod.encodeArrowStream(decoded);
+    const decoded2 = arrowMod.decodeArrowStream(reencoded, META, roundCols);
+    assert.equal([...decoded2.rows()].length, 2);
+    assert.equal(decoded2.col("tag").get(0), decoded.col("tag").get(0));
+    const batchDec = arrowMod.createArrowBatchDecoder(META, roundCols);
+    const streamed = batchDec.push(reencoded);
+    batchDec.finish();
+    assert.equal(streamed.reduce((n, b) => n + [...b.rows()].length, 0), 2);
+
+    // 5. Payload with GeoArrow extension metadata (`geoarrow.wkb` / `geoarrow.wkt`) never reaches `@uwdata/wk-geojson` because `useGeoJSON` stays off.
+    const geoTable = tableFromArrays(
+      {
+        geom_wkb: [new Uint8Array([1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])],
+        geom_wkt: ["POINT (1 2)"],
+      },
+      { types: { geom_wkb: binary(), geom_wkt: utf8() } },
+    );
+    (geoTable.schema.fields[0] as { metadata: Map<string, string> | null }).metadata = new Map([["ARROW:extension:name", "geoarrow.wkb"]]);
+    (geoTable.schema.fields[1] as { metadata: Map<string, string> | null }).metadata = new Map([["ARROW:extension:name", "geoarrow.wkt"]]);
+    const geoIpc = tableToIPC(geoTable, {})!;
+    const geoDecoded = arrowMod.decodeArrowStream(geoIpc, META);
+    assert.equal([...geoDecoded.rows()].length, 1);
+    assert.equal(geoDecoded.col("geom_wkt").get(0), "POINT (1 2)");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -258,15 +258,15 @@ export interface GenAiNamespace {
 // Internal Validation & Pure IR Helpers
 // ---------------------------------------------------------------------------
 
-const UNIT_TO_MS_SCALE: Readonly<Record<GenAiDurationUnit, number>> = Object.freeze({
+const UNIT_TO_MS_SCALE: Readonly<Record<GenAiDurationUnit, number>> = /* @__PURE__ */ Object.freeze({
   ns: 1e-6,
   us: 1e-3,
   ms: 1,
   s: 1e3,
 });
 
-const DEFAULT_LLM_OPS = Object.freeze(["chat", "text_completion", "completion", "generate_content", "embeddings"]);
-const DEFAULT_TOOL_OPS = Object.freeze(["execute_tool", "tool", "tool_call", "function_call"]);
+const DEFAULT_LLM_OPS = /* @__PURE__ */ Object.freeze(["chat", "text_completion", "completion", "generate_content", "embeddings"]);
+const DEFAULT_TOOL_OPS = /* @__PURE__ */ Object.freeze(["execute_tool", "tool", "tool_call", "function_call"]);
 
 function unitScale(unit: GenAiDurationUnit | undefined, fallback: GenAiDurationUnit, label: string): number {
   const u = unit ?? fallback;
@@ -445,7 +445,7 @@ function additiveRole(extra?: { readonly currency?: string; readonly currencyCol
  * `dimensions` for model/system/operation/prompt_version, additive `measures` for token counts & cost with optional
  * currency, and `nonAdditive` guards for TTFT, TPS, and eval scores).
  */
-export const genaiRoles: (opts?: GenAiRolesOptions) => ScopedRoles<never> = takes(
+export const genaiRoles: (opts?: GenAiRolesOptions) => ScopedRoles<never> = /* @__PURE__ */ takes(
   "genai.genaiRoles",
   "1 time traceId spanId entity uniqueKeys model system operation promptVersion dimensions inputTokens outputTokens cachedTokens cost measures currency currencyColumn ttft tps evalScore nonAdditive",
   (opts: GenAiRolesOptions = {}): ScopedRoles<never> => {
@@ -539,7 +539,7 @@ interface ResolvedAttr {
   readonly scale: number;
 }
 
-const VALID_ATTR_TYPES = new Set(["string", "float", "int"]);
+const VALID_ATTR_TYPES = /* @__PURE__ */ new Set(["string", "float", "int"]);
 
 function parseCustomAttrs(raw: unknown, prefix: string): readonly ResolvedAttr[] {
   if (raw === undefined) return [];
@@ -581,7 +581,7 @@ function parseCustomAttrs(raw: unknown, prefix: string): readonly ResolvedAttr[]
  * plus optional `custom` keys) from a `Map(String, String)` `SpanAttributes` column into typed scalar columns
  * with safe `NULL` handling when keys are absent or empty — or pass through untouched if columns are already flattened.
  */
-export const withGenAiAttrs: <S extends Schema = DynamicSchema>(opts?: WithGenAiAttrsOptions) => FrameFn<S, DynamicSchema> = takes(
+export const withGenAiAttrs: <S extends Schema = DynamicSchema>(opts?: WithGenAiAttrsOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "genai.withGenAiAttrs",
   "1 attrs prefix ttftUnit overwrite custom",
   <S extends Schema = DynamicSchema>(opts: WithGenAiAttrsOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -690,7 +690,7 @@ export const withGenAiAttrs: <S extends Schema = DynamicSchema>(opts?: WithGenAi
  * zero-guarded `cache_hit_rate` (`cached / input`), `avg_input_tokens`, `avg_output_tokens`,
  * and `error_rate` grouped by `model` (plus optional `by` dimensions and `every` time bucket).
  */
-export const tokenUsage: <S extends Schema = DynamicSchema>(opts?: TokenUsageOptions) => FrameFn<S, DynamicSchema> = takes(
+export const tokenUsage: <S extends Schema = DynamicSchema>(opts?: TokenUsageOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "genai.tokenUsage",
   "1 model inputTokens outputTokens cachedTokens status errorCode time every tz bucketAs by",
   <S extends Schema = DynamicSchema>(opts: TokenUsageOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -812,7 +812,7 @@ export const tokenUsage: <S extends Schema = DynamicSchema>(opts?: TokenUsageOpt
  * `input_cost`, `output_cost`, `cache_cost`, `total_cost`, and `cache_savings` (or aggregated by `by` when
  * `summarize: true`) with currency and non-additive roles preserved.
  */
-export const costAttribution: (spans: AnyFrame, pricing: AnyFrame, opts?: CostAttributionOptions) => Frame<DynamicSchema> = takes(
+export const costAttribution: (spans: AnyFrame, pricing: AnyFrame, opts?: CostAttributionOptions) => Frame<DynamicSchema> = /* @__PURE__ */ takes(
   "genai.costAttribution",
   "3 model pricingModel time effectiveAt inputTokens outputTokens cachedTokens inputPer1m outputPer1m cacheReadPer1m how currency currencyColumn summarize by tieBreak",
   (spans: AnyFrame, pricing: AnyFrame, opts: CostAttributionOptions = {}): Frame<DynamicSchema> => {
@@ -1049,7 +1049,7 @@ export const costAttribution: (spans: AnyFrame, pricing: AnyFrame, opts?: CostAt
  * optional time-to-first-token percentiles (`ttft_p50_ms`, `ttft_p95_ms`), and zero-guarded
  * decode throughput `tokens_per_sec`, with all latency/throughput outputs tagged `nonAdditive`.
  */
-export const latencyMetrics: <S extends Schema = DynamicSchema>(opts?: LatencyMetricsOptions) => FrameFn<S, DynamicSchema> = takes(
+export const latencyMetrics: <S extends Schema = DynamicSchema>(opts?: LatencyMetricsOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "genai.latencyMetrics",
   "1 duration durationUnit outputTokens ttft ttftUnit by time every tz bucketAs",
   <S extends Schema = DynamicSchema>(opts: LatencyMetricsOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -1191,7 +1191,7 @@ export const latencyMetrics: <S extends Schema = DynamicSchema>(opts?: LatencyMe
  * `p90_score`, `std_score`) across `by` dimensions (default `["model"]`). Tags all score and rate metrics as
  * `nonAdditive` via `withRoles()` so `rollup()` refuses unsafe re-averaging.
  */
-export const evalSummary: <S extends Schema = DynamicSchema>(opts?: EvalSummaryOptions) => FrameFn<S, DynamicSchema> = takes(
+export const evalSummary: <S extends Schema = DynamicSchema>(opts?: EvalSummaryOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "genai.evalSummary",
   "1 score passThreshold by",
   <S extends Schema = DynamicSchema>(opts: EvalSummaryOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -1264,7 +1264,7 @@ export const evalSummary: <S extends Schema = DynamicSchema>(opts?: EvalSummaryO
  * Aggregate multi-step agent/tool-call spans by `TraceId`: `span_count`, `llm_calls`, `tool_calls`,
  * `max_depth`, `root_operation`, `total_tokens`, `total_duration_ms`, `has_error`, `first_ts`, and `last_ts`.
  */
-export const agentTraceTree: <S extends Schema = DynamicSchema>(opts?: AgentTraceTreeOptions) => FrameFn<S, DynamicSchema> = takes(
+export const agentTraceTree: <S extends Schema = DynamicSchema>(opts?: AgentTraceTreeOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "genai.agentTraceTree",
   "1 traceId spanId parentSpanId time duration durationUnit operation inputTokens outputTokens status errorCode depth llmOperations toolOperations",
   <S extends Schema = DynamicSchema>(opts: AgentTraceTreeOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -1434,7 +1434,7 @@ export const agentTraceTree: <S extends Schema = DynamicSchema>(opts?: AgentTrac
 );
 
 /** OpenTelemetry GenAI / LLM telemetry analytics pack (`@chdf/chdf/packs/genai`). */
-export const genai: GenAiNamespace = Object.freeze({
+export const genai: GenAiNamespace = /* @__PURE__ */ Object.freeze({
   genaiRoles,
   withGenAiAttrs,
   tokenUsage,
