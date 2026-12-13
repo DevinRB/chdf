@@ -2533,13 +2533,15 @@ export const realizedVol: <
 /**
  * Annualized Sharpe ratio aggregate reduction: `((mean(r) - rf) / std(r)) * sqrt(annualize)`.
  * Composes directly inside `.agg(...)` or `.groupBy(...).agg(...)`.
+ * Returns `NULL` (never `±Inf`/`NaN`) when `std(r)` is zero or undefined (fewer than `ddof + 1` non-null
+ * observations). NaN returns are treated as missing (skipped), like `skewness`/`cagr`.
  */
 export const sharpe: (opts: SharpeOptions) => Agg<TFloat, true> = takes(
   "qf.sharpe",
   "1 returns riskFree annualize ddof",
   (opts: SharpeOptions): Agg<TFloat, true> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.sharpe() takes an options record.");
-    const ret = asFloatExpr(opts.returns, "returns");
+    const ret = asFloatExpr(opts.returns, "returns").nanToNull() as unknown as QfFloatExpr;
     const rf = opts.riskFree ?? 0;
     if (typeof rf !== "number" || !Number.isFinite(rf)) fail("E-TYPE", `qf.sharpe({ riskFree }) must be a finite number.`);
     const annualize = opts.annualize ?? 252;
@@ -2549,7 +2551,7 @@ export const sharpe: (opts: SharpeOptions) => Agg<TFloat, true> = takes(
     const scale = Math.sqrt(annualize);
     const meanEx = rf === 0 ? ret.mean() : ret.mean().sub(rf);
     const stdEx = ret.std({ ddof: opts.ddof ?? 1 });
-    return meanEx.div(stdEx).mul(scale) as unknown as Agg<TFloat, true>;
+    return aggGuard(stdEx.gt(0), meanEx.div(stdEx).mul(scale));
   },
 );
 
@@ -4663,14 +4665,15 @@ export const rollingBeta: <
 
 /**
  * Annualized Sortino ratio aggregate reduction: `(mean(r - rf) / sqrt(mean(min(0, r - mar)^2))) * sqrt(annualize)`.
- * Returns `NULL` when downside deviation is zero.
+ * Returns `NULL` (never `±Inf`/`NaN`) when downside deviation is zero or non-finite, or no non-NaN return exists.
+ * NaN returns are treated as missing (skipped), like `skewness`/`cagr`.
  */
 export const sortino: (opts: SortinoOptions) => Agg<TFloat, true> = takes(
   "qf.sortino",
   "1 returns riskFree mar annualize",
   (opts: SortinoOptions): Agg<TFloat, true> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.sortino() takes an options record.");
-    const ret = asFloatExpr(opts.returns, "returns");
+    const ret = asFloatExpr(opts.returns, "returns").nanToNull() as unknown as QfFloatExpr;
     const rf = opts.riskFree ?? 0;
     if (typeof rf !== "number" || !Number.isFinite(rf)) fail("E-TYPE", "qf.sortino({ riskFree }) must be a finite number.");
     const mar = opts.mar ?? rf;
@@ -4689,50 +4692,52 @@ export const sortino: (opts: SortinoOptions) => Agg<TFloat, true> = takes(
       ],
       null,
     ) as unknown as QfFloatExpr;
-    // Pure core NULL guard when no return falls below MAR (so ClickHouse returns NULL rather than Inf).
-    const hasDownside = marDiff.min().where(marDiff.lt(0)).mul(0);
-    const downsideDev = hasDownside.add(downside.mul(downside).mean()).pow(0.5);
-    return excessMean.div(downsideDev).mul(scale) as unknown as Agg<TFloat, true>;
+    const downsideDev = downside.mul(downside).mean().pow(0.5);
+    return aggGuard(downsideDev.gt(0).and(downsideDev.mul(0).eq(0)), excessMean.div(downsideDev).mul(scale));
   },
 );
 
 /**
  * Calmar ratio aggregate reduction: `(mean(returns) * annualize) / abs(min(drawdown))`.
- * Returns `NULL` if no negative drawdown occurred (`min(drawdown) >= 0`).
+ * Returns `NULL` (never `±Inf`/`NaN`) if no negative drawdown occurred (`min(drawdown) >= 0`), the result or
+ * drawdown is non-finite, or no non-NaN return exists. NaN returns/drawdowns are treated as missing (skipped).
  */
 export const calmar: (opts: CalmarOptions) => Agg<TFloat, true> = takes(
   "qf.calmar",
   "1 returns drawdown annualize",
   (opts: CalmarOptions): Agg<TFloat, true> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.calmar() takes an options record.");
-    const ret = asFloatExpr(opts.returns, "returns");
-    const dd = asFloatExpr(opts.drawdown, "drawdown");
+    const ret = asFloatExpr(opts.returns, "returns").nanToNull() as unknown as QfFloatExpr;
+    const dd = asFloatExpr(opts.drawdown, "drawdown").nanToNull() as unknown as QfFloatExpr;
     const annualize = opts.annualize ?? 252;
     if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
       fail("E-TYPE", "qf.calmar({ annualize }) must be a positive finite number.");
     }
     const annReturn = ret.mean().mul(annualize);
     const maxDdMag = dd.min().where(dd.lt(0)).neg();
-    return annReturn.div(maxDdMag) as unknown as Agg<TFloat, true>;
+    return aggGuard(maxDdMag.gt(0).and(maxDdMag.mul(0).eq(0)), annReturn.div(maxDdMag));
   },
 );
 
 /**
  * Annualized Information Ratio aggregate reduction: `(mean(r - benchmark) / std(r - benchmark)) * sqrt(annualize)`.
+ * Returns `NULL` (never `±Inf`/`NaN`) when the tracking error `std(r - benchmark)` is zero or undefined (fewer than
+ * `ddof + 1` paired observations). NaN returns/benchmarks are treated as missing, so a pair containing NaN is skipped.
  */
 export const informationRatio: (opts: InformationRatioOptions) => Agg<TFloat, true> = takes(
   "qf.informationRatio",
   "1 returns benchmark annualize ddof",
   (opts: InformationRatioOptions): Agg<TFloat, true> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.informationRatio() takes an options record.");
-    const ret = asFloatExpr(opts.returns, "returns");
-    const bench = asFloatExpr(opts.benchmark, "benchmark");
+    const ret = asFloatExpr(opts.returns, "returns").nanToNull() as unknown as QfFloatExpr;
+    const bench = asFloatExpr(opts.benchmark, "benchmark").nanToNull() as unknown as QfFloatExpr;
     const annualize = opts.annualize ?? 252;
     if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
       fail("E-TYPE", "qf.informationRatio({ annualize }) must be a positive finite number.");
     }
     const active = ret.sub(bench) as unknown as QfFloatExpr;
-    return active.mean().div(active.std({ ddof: opts.ddof ?? 1 })).mul(Math.sqrt(annualize)) as unknown as Agg<TFloat, true>;
+    const te = active.std({ ddof: opts.ddof ?? 1 });
+    return aggGuard(te.gt(0), active.mean().div(te).mul(Math.sqrt(annualize)));
   },
 );
 
@@ -4740,11 +4745,11 @@ export const informationRatio: (opts: InformationRatioOptions) => Agg<TFloat, tr
 // 9. Tail Risk, Distribution Diagnostics, Lagged Portfolios, KMV Calibration & Stress Grid (decision 0132)
 // ---------------------------------------------------------------------------
 
-/** Pure core Agg guard: returns `expr` when `cond` is true, or SQL `NULL` (never `±Inf`/`NaN`) when false or NULL. */
+/** Pure core Agg guard: returns `expr` when `cond` is true and the result is finite, or SQL `NULL` (never `±Inf`/`NaN`) otherwise. */
 function aggGuard(cond: unknown, expr: unknown): Agg<TFloat, true> {
   const c = cond as { cast(type: unknown): { sub(n: number): { sqrt(): { mul(n: number): unknown } } } };
-  const e = expr as { add(v: unknown): { nanToNull(): Agg<TFloat, true> } };
-  return e.add(c.cast(t.Float64).sub(0.5).sqrt().mul(0)).nanToNull();
+  const e = expr as { add(v: unknown): { add(v: unknown): { nanToNull(): Agg<TFloat, true> } }; mul(n: number): unknown };
+  return e.add(e.mul(0)).add(c.cast(t.Float64).sub(0.5).sqrt().mul(0)).nanToNull();
 }
 
 function tailQuantileLevel(confidence: number, caller: string): number {

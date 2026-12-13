@@ -50,7 +50,7 @@
       "signature": "({ price, on?, by?, orderBy?, window?, rows?, annualize?, method?, as?, ... })"
     },
     "qf.sharpe": {
-      "summary": "Annualized Sharpe ratio aggregate reduction.",
+      "summary": "Annualized Sharpe ratio aggregate reduction; NULL (never Inf/NaN) when std is zero, n < ddof + 1, or non-finite, NaN returns skipped.",
       "signature": "({ returns, riskFree?, annualize?, ddof? })"
     },
     "qf.forwardVol": {
@@ -170,15 +170,15 @@
       "signature": "({ assetReturn, factorReturn, on?, by?, orderBy?, window?, rows?, minPeriods?, prefix? })"
     },
     "qf.sortino": {
-      "summary": "Annualized Sortino ratio using downside semideviation.",
+      "summary": "Annualized Sortino ratio using downside semideviation; NULL (never Inf/NaN) when downside deviation is zero or non-finite, NaN returns skipped.",
       "signature": "({ returns, riskFree?, mar?, annualize? })"
     },
     "qf.calmar": {
-      "summary": "Annualized Calmar ratio (annualized return / max drawdown).",
+      "summary": "Annualized Calmar ratio (annualized return / max drawdown); NULL (never Inf/NaN) when no negative drawdown occurred or non-finite, NaN inputs skipped.",
       "signature": "({ returns, drawdown, annualize? })"
     },
     "qf.informationRatio": {
-      "summary": "Annualized Information Ratio over active returns (returns - benchmark).",
+      "summary": "Annualized Information Ratio over active returns (returns - benchmark); NULL (never Inf/NaN) when tracking error is zero, n < ddof + 1, or non-finite, NaN pairs skipped.",
       "signature": "({ returns, benchmark, annualize?, ddof? })"
     },
     "qf.varHistorical": {

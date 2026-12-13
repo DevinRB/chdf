@@ -2978,3 +2978,117 @@ test("§5.6 [fixture]: packs/qf validates Frame arguments across direct function
 
 
 
+test("S3, S14, L11 [fixture]: sharpe, informationRatio, sortino, and calmar return NULL (never Inf/NaN) on zero variance, n < 2, NaN, underflow, and Inf inputs (#451)", () => {
+  db.exec(`CREATE TABLE ${DB}.ratio_edge (sym String, day UInt8, ret Float64, bench Float64, dd Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.ratio_edge VALUES
+    ('const',    1, -0.01, -0.015, -0.0100),
+    ('const',    2, -0.01, -0.015, -0.0199),
+    ('const',    3, -0.01, -0.015, -0.0297),
+    ('const',    4, -0.01, -0.015, -0.0394),
+    ('constpos', 1,  0.01,  0.010,  0.0000),
+    ('constpos', 2,  0.01,  0.010,  0.0000),
+    ('one',      1,  0.02,  0.010, -0.0300),
+    ('oneneg',   1, -0.01,  0.000,  0.0000),
+    ('onenan',   1,  nan,   0.000,  nan),
+    ('nan',      1,  0.01,  0.000, -0.0100),
+    ('nan',      2,  nan,   0.000,  nan),
+    ('nan',      3, -0.02,  0.010, -0.0400),
+    ('nan',      4,  0.03,  nan,   -0.0200),
+    ('allnan',   1,  nan,   0.000,  nan),
+    ('allnan',   2,  nan,   0.000,  nan),
+    ('under',    1,  1.00,  0.000,  0.0000),
+    ('under',    2, -1e-200, 0.000, -1e-320),
+    ('inf',      1,  inf,   0.000, -0.1000),
+    ('inf',      2,  0.01,  0.000, -0.1000),
+    ('ninf',     1, -inf,   0.000, -0.1000),
+    ('ninf',     2,  0.01,  0.000, -0.1000)`);
+  const edge = tableRef(DB, "ratio_edge", { sym: t.String, day: t.UInt8, ret: t.Float64, bench: t.Float64, dd: t.Float64 });
+  const ratioPlan = edge
+    .groupBy("sym")
+    .agg((r) => ({
+      sh: sharpe({ returns: r.ret, annualize: 252 }),
+      sh0: sharpe({ returns: r.ret, annualize: 252, ddof: 0 }),
+      ir: informationRatio({ returns: r.ret, benchmark: r.bench, annualize: 252 }),
+      srt: sortino({ returns: r.ret, annualize: 252 }),
+      cal: calmar({ returns: r.ret, drawdown: r.dd, annualize: 252 }),
+    }))
+    .sortBy("sym");
+  assert.equal(planHash(loadPlan(canonicalize(ratioPlan.toIR()), { mode: "safe" })), planHash(ratioPlan.toIR()));
+  const rows = db.run(ratioPlan);
+  const by = Object.fromEntries(rows.map((r) => [r.sym as string, r]));
+  const s252 = Math.sqrt(252);
+  for (const row of rows) {
+    for (const k of ["sh", "sh0", "ir", "srt", "cal"]) {
+      const v = row[k];
+      assert.ok(v === null || Number.isFinite(Number(v)), `${String(row.sym)}.${k} must be NULL or finite, got ${String(v)}`);
+    }
+  }
+
+  // Zero variance: constant returns and constant active returns -> NULL Sharpe/IR (previously ±Inf).
+  assert.equal(by["const"]!.sh, null, "zero-variance sharpe -> NULL");
+  assert.equal(by["const"]!.sh0, null, "zero-variance sharpe (ddof 0) -> NULL");
+  assert.equal(by["const"]!.ir, null, "zero tracking error informationRatio -> NULL");
+  // Sortino and Calmar do not divide by std, so constant negative returns with drawdown stay well-defined.
+  closeTo(by["const"]!.srt, -s252, 1e-10, "constant negative sortino = -sqrt(252)");
+  closeTo(by["const"]!.cal, (-0.01 * 252) / 0.0394, 1e-10, "constant-return calmar");
+
+  // Constant positive returns with zero drawdown -> NULL everywhere.
+  for (const k of ["sh", "sh0", "ir", "srt", "cal"]) {
+    assert.equal(by["constpos"]![k], null, `constant positive zero-drawdown ${k} -> NULL`);
+  }
+
+  // n < 2: sample std undefined (ddof 1), population std zero (ddof 0) -> NULL; no downside -> NULL sortino.
+  assert.equal(by["one"]!.sh, null, "1-obs sharpe -> NULL");
+  assert.equal(by["one"]!.sh0, null, "1-obs sharpe (ddof 0) -> NULL");
+  assert.equal(by["one"]!.ir, null, "1-obs informationRatio -> NULL");
+  assert.equal(by["one"]!.srt, null, "1-obs positive return has no downside -> NULL sortino");
+  closeTo(by["one"]!.cal, (0.02 * 252) / 0.03, 1e-10, "1-obs calmar");
+
+  // n = 1 negative return: sharpe/ir NULL, sortino well-defined (-sqrt(252)), calmar NULL (no drawdown).
+  assert.equal(by["oneneg"]!.sh, null, "1-obs negative sharpe -> NULL");
+  assert.equal(by["oneneg"]!.ir, null, "1-obs negative informationRatio -> NULL");
+  closeTo(by["oneneg"]!.srt, -s252, 1e-10, "1-obs negative sortino = -sqrt(252)");
+  assert.equal(by["oneneg"]!.cal, null, "1-obs no drawdown calmar -> NULL");
+
+  // n = 1 NaN -> NULL everywhere.
+  for (const k of ["sh", "sh0", "ir", "srt", "cal"]) assert.equal(by["onenan"]![k], null, `1-obs NaN ${k} -> NULL`);
+
+  // NaN inputs are skipped (like skewness/cagr), never poisoning the group to NaN.
+  const rets = [0.01, -0.02, 0.03];
+  const mean = rets.reduce((s, x) => s + x, 0) / rets.length;
+  const sdSamp = Math.sqrt(rets.reduce((s, x) => s + (x - mean) ** 2, 0) / (rets.length - 1));
+  const sdPop = Math.sqrt(rets.reduce((s, x) => s + (x - mean) ** 2, 0) / rets.length);
+  closeTo(by["nan"]!.sh, (mean / sdSamp) * s252, 1e-10, "sharpe skips NaN returns");
+  closeTo(by["nan"]!.sh0, (mean / sdPop) * s252, 1e-10, "sharpe (ddof 0) skips NaN returns");
+  const active = [0.01 - 0.0, -0.02 - 0.01];
+  const aMean = (active[0]! + active[1]!) / 2;
+  const aSd = Math.sqrt(((active[0]! - aMean) ** 2 + (active[1]! - aMean) ** 2) / 1);
+  closeTo(by["nan"]!.ir, (aMean / aSd) * s252, 1e-10, "informationRatio skips pairs containing NaN");
+  const downDev = Math.sqrt(rets.reduce((s, x) => s + Math.min(0, x) ** 2, 0) / rets.length);
+  closeTo(by["nan"]!.srt, (mean / downDev) * s252, 1e-10, "sortino skips NaN returns");
+  closeTo(by["nan"]!.cal, (mean * 252) / 0.04, 1e-10, "calmar skips NaN returns and drawdowns");
+
+  // All-NaN group: every ratio is NULL.
+  for (const k of ["sh", "sh0", "ir", "srt", "cal"]) assert.equal(by["allnan"]![k], null, `all-NaN ${k} -> NULL`);
+
+  // Underflow of downside^2 to 0 (sortino) and overflow of ratio (calmar) -> NULL (never ±Inf).
+  assert.equal(by["under"]!.srt, null, "downside-variance underflow sortino -> NULL (not Inf)");
+  assert.equal(by["under"]!.cal, null, "subnormal-drawdown overflow calmar -> NULL (not Inf)");
+
+  // ±Inf inputs never produce ±Inf/NaN results.
+  for (const grp of ["inf", "ninf"] as const) {
+    for (const k of ["sh", "sh0", "ir", "srt", "cal"]) {
+      assert.equal(by[grp]![k], null, `${grp}.${k} -> NULL (never Inf/NaN)`);
+    }
+  }
+
+  // A constant-return asset no longer tops a sortBy(sharpe) ranking.
+  const ranked = db.run(
+    edge
+      .groupBy("sym")
+      .agg((r) => ({ sh: sharpe({ returns: r.ret }) }))
+      .filter((r) => r.sh.notNull())
+      .sortBy((r) => [r.sh.desc()]),
+  );
+  assert.deepEqual(ranked.map((r) => r.sym), ["under", "nan"]);
+});
