@@ -1338,9 +1338,10 @@ test("§4.1, §4.2, §4.3, §4.4, L1, L11, S1, S17 [fixture]: Decision 0130 (#39
   assert.equal(regRows.length, 3);
   const byReg = Object.fromEntries(regRows.map((r) => [String(r["regime"]), r]));
   // goldilocks: 3 obs >= minObs -> valid cagr = exp(mean(ln(1+r))*12) - 1
+  // ClickHouse server vectorized SIMD log()/exp() has ~1e-9 relative error (decision 0127), amplified by annualize=12.
   const goldExpectedCagr = Math.exp(((Math.log(1.1) + Math.log(1.2) + Math.log(0.95)) / 3) * 12) - 1;
   assert.equal(Number(byReg["goldilocks"]!["r_obs"]), 3);
-  closeTo(byReg["goldilocks"]!["r_cagr"], goldExpectedCagr, 1e-10, "regimeAttribution geometric cagr");
+  closeTo(byReg["goldilocks"]!["r_cagr"], goldExpectedCagr, 1e-8, "regimeAttribution geometric cagr");
   assert.ok(num(byReg["goldilocks"]!["r_sharpe"]) > 0);
   // stagflation: 2 obs < minObs (3) -> obs preserved, metrics NULL
   assert.equal(Number(byReg["stagflation"]!["r_obs"]), 2);
