@@ -13,7 +13,7 @@
 // (experiments/E1).
 
 import type { Advisory, CausalCertificate, Codec, ExecOptions, FixedDuration, FrameInfo, FrameRoles, Ledger, Roles, Table as ResultTable, TableRoles } from "../spec/contracts.ts";
-import { bind, compile } from "./bind.ts";
+import { bind, compile, isDefaultCompiler } from "./bind.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { catalogDictionaries, exprDictionaries, illFormed, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
@@ -1032,8 +1032,9 @@ export class Fr {
       : choice(options.codec, "codec", "row_binary", "arrow_uncompressed", "arrow_lz4_worker", "arrow_zstd_worker", "json_compact") as Codec;
     if (codec === "json_compact") notYet('sql({ codec: "json_compact" })', "JSON is not a result codec of chdf (decision 0029); use row_binary or an Arrow codec.");
     const rewrites = options?.rewrites !== false;
+    const useCache = isDefaultCompiler();
     const key = `${codec}\0${rewrites ? 1 : 0}\0${now === undefined ? "" : now}`;
-    let cache = sqlCache.get(this);
+    let cache = useCache ? sqlCache.get(this) : undefined;
     if (cache) {
       const hit = cache.get(key);
       if (hit) {
@@ -1048,14 +1049,16 @@ export class Fr {
       codec,
       ...(this.#dicts ? { dicts: this.#dicts } : {}),
     });
-    if (!cache) {
-      cache = new Map();
-      sqlCache.set(this, cache);
+    if (useCache) {
+      if (!cache) {
+        cache = new Map();
+        sqlCache.set(this, cache);
+      }
+      if (cache.size >= SQL_CACHE_LIMIT) {
+        cache.delete(cache.keys().next().value!);
+      }
+      cache.set(key, compiled);
     }
-    if (cache.size >= SQL_CACHE_LIMIT) {
-      cache.delete(cache.keys().next().value!);
-    }
-    cache.set(key, compiled);
     return compiled;
   }
 

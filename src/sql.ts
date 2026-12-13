@@ -586,6 +586,8 @@ export function apart<T>(run: () => T): T {
   }
 }
 
+export const isApart = (): boolean => everyVerbApart;
+
 /**
  * Whether an expression could be a decimal. One is a decimal only where a decimal column, value, parameter or conversion is inside
  * it (S13), so this says yes wherever it is one, and of a node it does not know.
