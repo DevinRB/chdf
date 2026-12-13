@@ -5,7 +5,7 @@ import { test } from "node:test";
 import type { QueryProgress } from "../spec/contracts.ts";
 import { encodeArrowStream } from "../src/arrow.ts";
 import { ChdfError, connect, t, tableRef } from "../src/index.ts";
-import { readChunkWithIdleTimeout } from "../src/http-wire.ts";
+import { readChunkWithIdleTimeout, randomQueryId } from "../src/http-wire.ts";
 import { PROBE_SQL } from "../src/probe.ts";
 import { decodeRowBinary } from "../src/rowbinary.ts";
 import {
@@ -1085,6 +1085,136 @@ test("L8, L9 [fixture]: H1 P0-2/P1/P2 header cache/dedup partitioning, unbuffere
   huge.set(realBlock, 200_000);
   assert.equal(findExceptionBlock(huge, null)?.lengthOk, true, "findExceptionBlock must detect exception in 128 KiB tail of large buffer");
 });
+
+test("L8 [property]: #452 generated query_id values carry >=96 bits of crypto.getRandomValues entropy and never collide across simulated processes or same-ms calls", async () => {
+  const realDateNow = Date.now;
+  const realRandom = Math.random;
+  const cryptoObj = globalThis.crypto;
+  const uuidDesc = Object.getOwnPropertyDescriptor(cryptoObj, "randomUUID");
+  const getRandomValuesDesc = Object.getOwnPropertyDescriptor(cryptoObj, "getRandomValues");
+
+  try {
+    // Freeze clock and disable Math.random + crypto.randomUUID (non-secure browser context).
+    Date.now = () => 1_700_000_000_000;
+    Math.random = () => { throw new Error("query_id must not use Math.random"); };
+    Object.defineProperty(cryptoObj, "randomUUID", { value: undefined, configurable: true });
+
+    // 1. Direct randomQueryId entropy & uniqueness across 2,000 same-millisecond calls.
+    const seenDirect = new Set<string>();
+    for (let i = 0; i < 2000; i++) {
+      const qid = randomQueryId("chdf");
+      assert.match(qid, /^chdf-[0-9a-f]{32}$/, "query_id must carry 128 (>= 96) bits of hex randomness");
+      assert.ok(qid.length <= 128, "query_id fits KILL QUERY limit");
+      assert.equal(seenDirect.has(qid), false, `duplicate query_id generated: ${qid}`);
+      seenDirect.add(qid);
+    }
+
+    // 2. Simulated separate processes (fresh createDirectTransport + connect instances in the exact same millisecond)
+    //    produce distinct query_ids for probe(), collect(), head(), scalar(), stream(), and toArrow().
+    const tbl = tableRef("default", "nums", { n: t.UInt32 });
+    const rwProbe: readonly (readonly [string, string, 0 | 1])[] = [
+      ["readonly", "0", 1],
+      ["wait_end_of_query", "0", 0],
+      ["output_format_arrow_compression_method", "none", 0],
+      ["cancel_http_readonly_queries_on_client_close", "0", 1],
+    ];
+    const allWireQueryIds: string[] = [];
+    const probeQueryIds: string[] = [];
+    const execQueryIds: string[] = [];
+
+    for (let proc = 0; proc < 3; proc++) {
+      const mock = createMockClickHouseFetch(rwProbe);
+      const tr = createDirectTransport({
+        url: "http://127.0.0.1:8123",
+        fetch: async (input, init) => {
+          const parsed = new URL(String(input));
+          const qid = parsed.searchParams.get("query_id") ?? "";
+          const sqlText = typeof init?.body === "string" ? init.body : "";
+          allWireQueryIds.push(qid);
+          if (sqlText.includes("system.settings")) probeQueryIds.push(qid);
+          else if (!sqlText.includes("currentDatabase()") && !sqlText.includes("FROM system.") && !sqlText.startsWith("KILL QUERY")) {
+            execQueryIds.push(qid);
+          }
+          return mock.mockFetch(input, init);
+        },
+      });
+      const conn = await connect({ url: "http://127.0.0.1:8123", transport: tr });
+      const f = conn.attach(tbl.select("n"));
+      await f.collect();
+      await f.head(1);
+      await f.scalar("n");
+      for await (const _ of f.stream()) { /* drain */ }
+      await f.toArrow();
+      await conn.disconnect();
+    }
+
+    assert.equal(probeQueryIds.length, 3);
+    for (const pid of probeQueryIds) assert.match(pid, /^chdf-probe-[0-9a-f]{32}$/);
+    assert.equal(new Set(probeQueryIds).size, probeQueryIds.length, "probe() query_ids must not collide across processes");
+
+    assert.equal(execQueryIds.length, 15);
+    for (const qid of execQueryIds) assert.match(qid, /^chdf-[0-9a-f]{32}$/);
+    assert.equal(new Set(allWireQueryIds).size, allWireQueryIds.length, "every wire query_id across processes must be unique");
+
+    // 3. Retry suffix (-r1) preserves the >=96-bit random base without colliding, and abort KILL QUERY targets only that unique id.
+    const killMock = createMockClickHouseFetch(rwProbe);
+    const retryKilled: string[] = [];
+    const retrySeen: string[] = [];
+    let attempt = 0;
+    const retryKillTr = createDirectTransport({
+      url: "http://127.0.0.1:8123",
+      retry: { maxAttempts: 2, baseDelayMs: 0, maxDelayMs: 0 },
+      fetch: async (input, init) => {
+        const parsed = new URL(String(input));
+        const sqlText = typeof init?.body === "string" ? init.body : "";
+        if (sqlText.includes("system.") || sqlText.includes("currentDatabase()") || sqlText.includes("version()")) {
+          return killMock.mockFetch(input, init);
+        }
+        if (sqlText.startsWith("KILL QUERY")) {
+          retryKilled.push(parsed.searchParams.get("param_qid") ?? "");
+          return new Response("", { status: 200 });
+        }
+        retrySeen.push(parsed.searchParams.get("query_id") ?? "");
+        attempt++;
+        if (attempt === 1) throw new TypeError("transient reset");
+        return await new Promise<Response>((_res, rej) => {
+          init?.signal?.addEventListener("abort", () => rej(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+        });
+      },
+    });
+    const { versionOf } = await import("../src/catalog.ts");
+    const killConn = await connect({
+      url: "http://127.0.0.1:8123",
+      snapshot: { snapshotVersion: "0.5", serverVersion: "26.11.0.0", pulledAt: "2026-12-12T00:00:00Z", catalogVersion: versionOf([]), tables: [], dictionaries: [] },
+      transport: retryKillTr,
+    });
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 15);
+    await assert.rejects(
+      () => killConn.attach(tbl.select("n")).collect({ signal: ac.signal }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-ABORTED",
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(retrySeen.length, 2);
+    assert.match(retrySeen[0]!, /^chdf-[0-9a-f]{32}$/);
+    assert.equal(retrySeen[1], `${retrySeen[0]}-r1`);
+    assert.deepEqual(retryKilled, [retrySeen[1]!]);
+    await killConn.disconnect();
+
+    // 4. Missing crypto.getRandomValues fails cleanly with E-CAPABILITY.
+    Object.defineProperty(cryptoObj, "getRandomValues", { value: undefined, configurable: true });
+    assert.throws(
+      () => randomQueryId("chdf"),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-CAPABILITY",
+    );
+  } finally {
+    Date.now = realDateNow;
+    Math.random = realRandom;
+    if (uuidDesc) Object.defineProperty(cryptoObj, "randomUUID", uuidDesc);
+    if (getRandomValuesDesc) Object.defineProperty(cryptoObj, "getRandomValues", getRandomValuesDesc);
+  }
+});
+
 
 
 

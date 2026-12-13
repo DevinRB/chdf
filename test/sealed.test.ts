@@ -2071,5 +2071,212 @@ test("§12.4, L8, L10, L11 [fixture]: sync HMAC-SHA256 & async WebCrypto Ed25519
   assert.equal(await verifyManifestSignatureAsync(epOut.manifest, asyncHmac, { key: "wrong", keyId: "h1" }), false);
 });
 
+test("L8, L11 [fixture]: #452 sealed query_id uses >=96-bit crypto.getRandomValues entropy and createSealedHandler ignores client query_id/queryId across all encodings", async () => {
+  const orders = tableRef("shop", "orders", {
+    id: t.UInt32,
+    tenant: t.String,
+    status: t.Enum("open", "closed"),
+  });
+  const q = orders
+    .filter((r) => [r.tenant.eq(param("tenant")), r.status.eq(param("status"))])
+    .select("id", "tenant");
+  const statusOpts = orders.distinctValues("status").limit(5);
+  const sealed = seal({ q }, { target: "endpoints", parameterOptions: { q: { status: statusOpts } } });
+  const specs = JSON.parse(sealed.serverArtifact) as { alias: string; route: string }[];
+  const route = specs.find((s) => s.alias === "q")!.route;
+  const rb = makeRowBinaryTwoCols([{ id: 1, label: "acme" }]);
+  const optsRb = (() => {
+    const b = new TextEncoder().encode("open");
+    return new Uint8Array([1, 5, ...new TextEncoder().encode("value"), 6, ...new TextEncoder().encode("String"), b.length, ...b]);
+  })();
+
+  const realDateNow = Date.now;
+  const cryptoObj = globalThis.crypto;
+  const uuidDesc = Object.getOwnPropertyDescriptor(cryptoObj, "randomUUID");
+
+  try {
+    // Pin clock and remove crypto.randomUUID (non-secure context simulation).
+    Date.now = () => 1_700_000_000_000;
+    Object.defineProperty(cryptoObj, "randomUUID", { value: undefined, configurable: true });
+
+    // 1. Two separate createSealedClient instances in the same millisecond generate unique >=96-bit query_ids.
+    const clientSeenIds: string[] = [];
+    const mockEndpointFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = new URL(String(input));
+      const qid = u.searchParams.get("query_id") ?? "";
+      clientSeenIds.push(qid);
+      const isOpts = init?.body instanceof FormData || u.pathname !== route;
+      return new Response(isOpts ? optsRb : rb, { status: 200 });
+    }) as typeof globalThis.fetch;
+
+    const c1 = createSealedClient(sealed.manifest, { url: "https://sealed.example.invalid", arrow: false, fetch: mockEndpointFetch });
+    const c2 = createSealedClient(sealed.manifest, { url: "https://sealed.example.invalid", arrow: false, fetch: mockEndpointFetch });
+    const t1 = await c1.run("q", { tenant: "acme", status: "open" });
+    const t2 = await c2.run("q", { tenant: "acme", status: "open" });
+    await c1.options("q", "status");
+    await c2.options("q", "status");
+    assert.equal(clientSeenIds.length, 4);
+    for (const id of clientSeenIds) assert.match(id, /^chdf-s-[0-9a-f]{32}$/);
+    assert.equal(new Set(clientSeenIds).size, 4, "sealed client query_ids must never collide across instances or same ms");
+    // When upstream omits x-clickhouse-query-id, meta.queryId falls back to client's random chdf-s-* id.
+    assert.equal(t1.meta.queryId, clientSeenIds[0]);
+    assert.equal(t2.meta.queryId, clientSeenIds[1]);
+
+    // 2. createSealedHandler ALWAYS generates a fresh server-side query_id and NEVER forwards client-supplied query_id / queryId.
+    const upstreamQueryIds: string[] = [];
+    let failUpstream = false;
+    const chFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = new URL(String(input));
+      const qid = u.searchParams.get("query_id") ?? "";
+      upstreamQueryIds.push(qid);
+      const sqlText = init?.body instanceof FormData ? String(init.body.get("query") ?? "") : String(init?.body ?? "");
+      if (failUpstream) {
+        return new Response("Code: 241. DB::Exception: OOM", {
+          status: 500,
+          headers: { "x-clickhouse-exception-code": "241", "x-clickhouse-query-id": qid },
+        });
+      }
+      return new Response(/DISTINCT/i.test(sqlText) ? optsRb : rb, {
+        status: 200,
+        headers: { "x-clickhouse-query-id": qid },
+      });
+    }) as typeof globalThis.fetch;
+
+    const handler = createSealedHandler(sealed.serverArtifact, {
+      url: "https://ch.internal.invalid",
+      arrow: false,
+      fetch: chFetch,
+    });
+
+    // 2a. GET query string query_id (valid victim id, repeated identical id, and invalid chars) -> ignored, distinct server ids generated.
+    for (const badQid of ["victim-running-query", "victim-running-query", "bad!id/with spaces"]) {
+      const res = await handler(
+        new Request(`https://app.example${route}?tenant=acme&status=open&query_id=${encodeURIComponent(badQid)}`),
+      );
+      assert.equal(res.status, 200);
+      const gotHeaderQid = res.headers.get("x-clickhouse-query-id") ?? "";
+      assert.notEqual(gotHeaderQid, badQid);
+      assert.match(gotHeaderQid, /^chdf-s-[0-9a-f]{32}$/);
+    }
+
+    // 2b. POST JSON envelope `{ params, queryId }` + URL `?query_id=...` -> BOTH ignored; also non-string envelope queryId ignored.
+    for (const jsonBody of [
+      { params: { tenant: "acme", status: "open" }, queryId: "victim-json-body" },
+      { params: { tenant: "acme", status: "open" }, queryId: 12345 },
+    ]) {
+      const res = await handler(
+        new Request(`https://app.example${route}?query_id=victim-qs`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(jsonBody),
+        }),
+      );
+      assert.equal(res.status, 200);
+      const qid = res.headers.get("x-clickhouse-query-id") ?? "";
+      assert.notEqual(qid, "victim-json-body");
+      assert.notEqual(qid, "victim-qs");
+      assert.match(qid, /^chdf-s-[0-9a-f]{32}$/);
+    }
+
+    // 2c. POST application/x-www-form-urlencoded with query_id -> ignored.
+    const rForm = await handler(
+      new Request(`https://app.example${route}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "tenant=acme&status=open&query_id=victim-form",
+      }),
+    );
+    assert.equal(rForm.status, 200);
+    assert.notEqual(rForm.headers.get("x-clickhouse-query-id"), "victim-form");
+
+    // 2d. POST multipart/form-data with query_id -> ignored.
+    const mp = new FormData();
+    mp.append("tenant", "acme");
+    mp.append("status", "open");
+    mp.append("query_id", "victim-multipart");
+    const rMp = await handler(new Request(`https://app.example${route}`, { method: "POST", body: mp }));
+    assert.equal(rMp.status, 200);
+    assert.notEqual(rMp.headers.get("x-clickhouse-query-id"), "victim-multipart");
+
+    // 2e. Flat JSON bodies trying to smuggle `query_id` or `queryId` fail closed with 400 E-PARAM (never reaching ClickHouse).
+    const beforeFlat = upstreamQueryIds.length;
+    for (const flat of [
+      { tenant: "acme", status: "open", query_id: "victim-flat" },
+      { tenant: "acme", status: "open", queryId: "victim-flat-camel" },
+    ]) {
+      const rBad = await handler(
+        new Request(`https://app.example${route}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(flat),
+        }),
+      );
+      assert.equal(rBad.status, 400);
+      assert.equal((await rBad.json() as { code: string }).code, "E-PARAM");
+    }
+    assert.equal(upstreamQueryIds.length, beforeFlat);
+
+    // Every accepted call above received a unique server-generated query_id.
+    assert.equal(upstreamQueryIds.length, 7);
+    assert.equal(new Set(upstreamQueryIds).size, 7);
+
+    // 3. End-to-end client -> handler -> ClickHouse: client query_id differs from server query_id, and Table.meta / E-SERVER report the server query_id.
+    const clientSeenToHandler: string[] = [];
+    const gwClient = createSealedClient(sealed.manifest, {
+      url: "https://app.example",
+      arrow: false,
+      retry: false,
+      fetch: (async (input, init) => {
+        clientSeenToHandler.push(new URL(String(input)).searchParams.get("query_id") ?? "");
+        return handler(new Request(input, init));
+      }) as typeof globalThis.fetch,
+    });
+    const gwTbl = await gwClient.run("q", { tenant: "acme", status: "open" });
+    const clientQid = clientSeenToHandler[0]!;
+    const serverQid = upstreamQueryIds[upstreamQueryIds.length - 1]!;
+    assert.match(clientQid, /^chdf-s-[0-9a-f]{32}$/);
+    assert.match(serverQid, /^chdf-s-[0-9a-f]{32}$/);
+    assert.notEqual(serverQid, clientQid, "gateway must generate its own upstream query_id rather than trusting client's");
+    assert.equal(gwTbl.meta.queryId, serverQid, "ResultMeta.queryId reflects the upstream server query_id returned by the gateway");
+
+    // Upstream failure also surfaces the server-generated queryId on E-SERVER (never the client's id).
+    failUpstream = true;
+    const gwErr = await refusalAsync(() => gwClient.run("q", { tenant: "beta", status: "closed" }));
+    assert.equal(gwErr.code, "E-SERVER");
+    const errServerQid = upstreamQueryIds[upstreamQueryIds.length - 1]!;
+    assert.notEqual(errServerQid, clientSeenToHandler[1]);
+    assert.equal(gwErr.server?.queryId, errServerQid);
+
+    // 4. An endpoint declaring its own SQL parameter `query_id` still binds `{query_id:String}` via `param_query_id` without letting HTTP `query_id` set ClickHouse's query_id.
+    const logTbl = tableRef("ops", "logs", { query_id: t.String, msg: t.String });
+    const logQ = logTbl.filter((r) => r.query_id.eq(param("query_id"))).select("msg");
+    const logSealed = seal({ logQ }, { target: "endpoints" });
+    const logEpRoute = (JSON.parse(logSealed.serverArtifact) as { route: string }[])[0]!.route;
+    let seenUpstreamSqlParam: string | null = null;
+    let seenUpstreamWireQid: string | null = null;
+    const logHandler = createSealedHandler(logSealed.serverArtifact, {
+      url: "https://ch.internal.invalid",
+      arrow: false,
+      fetch: (async (input) => {
+        const u = new URL(String(input));
+        seenUpstreamWireQid = u.searchParams.get("query_id");
+        seenUpstreamSqlParam = u.searchParams.get("param_query_id");
+        return new Response(rb, { status: 200 });
+      }) as typeof globalThis.fetch,
+    });
+    const rLog = await logHandler(
+      new Request(`https://app.example${logEpRoute}?query_id=attacker-wire-id&param_query_id=trace-abc`),
+    );
+    assert.equal(rLog.status, 200);
+    assert.equal(seenUpstreamSqlParam, "trace-abc");
+    assert.notEqual(seenUpstreamWireQid, "attacker-wire-id");
+    assert.match(seenUpstreamWireQid ?? "", /^chdf-s-[0-9a-f]{32}$/);
+  } finally {
+    Date.now = realDateNow;
+    if (uuidDesc) Object.defineProperty(cryptoObj, "randomUUID", uuidDesc);
+  }
+});
+
+
 
 

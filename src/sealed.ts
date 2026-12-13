@@ -51,6 +51,7 @@ import {
   parseOptionalTimeoutMs,
   parseRetryAfterMs,
   parseSummaryHeader,
+  randomQueryId,
   readChunkWithIdleTimeout,
   RETRYABLE_HTTP_STATUS,
   sleepAbortable,
@@ -141,7 +142,6 @@ const ISO_DATE_RE = /^(-?\d{4,6})-(\d{2})-(\d{2})$/;
 const ISO_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
 const WIRE_UTC_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?$/;
 const DECIMAL_RE = /^([+-]?)(\d+)(?:\.(\d+))?$/;
-const QUERY_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const ARROW_MIME = "application/vnd.apache.arrow.stream";
 const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 const DEFAULT_CACHE_MAX_ENTRIES = 64;
@@ -1041,8 +1041,8 @@ export const bindSealedParams: (entry: SealedEntry, values?: Readonly<Record<str
   (entry: SealedEntry, values?: Readonly<Record<string, BindValue>>): SealedCall => bindParamsForTarget(entry, values),
 );
 
-let seq = 1;
-const nextQueryId = (): string => `chdf-s-${Date.now().toString(36)}-${(seq++).toString(36)}`;
+/** Fresh random sealed `query_id` (#452); called only on Promise-returning paths (L10). */
+const nextQueryId = (): string => randomQueryId("chdf-s");
 
 function buildWireParamsForTarget(entry: ParamBindTarget, call: SealedCall): Record<string, unknown> {
   const present = new Set<string>(call.params.map((p) => p.name));
@@ -1061,8 +1061,11 @@ interface SealedResponseMeta {
   readonly expectedRows: number | null;
   readonly expectedRowsExact: boolean;
   readonly summary?: { readonly elapsedMs?: number; readonly rowsRead?: bigint; readonly bytesRead?: bigint };
+  /** Upstream `X-ClickHouse-Query-Id` (#452): a `createSealedHandler()` gateway assigns its own id server-side. */
+  readonly serverQueryId?: string;
 }
 
+const SERVER_QUERY_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const sealedResponseMeta = new WeakMap<TransportResponse, SealedResponseMeta>();
 
 async function readSealedBody(
@@ -1372,15 +1375,18 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             const excCode = res.headers.get("x-clickhouse-exception-code");
             const excTag = res.headers.get("x-clickhouse-exception-tag");
             const sumHdr = res.headers.get("x-clickhouse-summary");
-            const buf = await readSealedBody(res, idleTimeoutMs, attemptQueryId, excTag, attemptController, request.signal, totalController.signal);
+            const rawServerQid = res.headers.get("x-clickhouse-query-id");
+            const serverQueryId = rawServerQid !== null && SERVER_QUERY_ID_RE.test(rawServerQid) ? rawServerQid : undefined;
+            const effectiveQueryId = serverQueryId ?? attemptQueryId;
+            const buf = await readSealedBody(res, idleTimeoutMs, effectiveQueryId, excTag, attemptController, request.signal, totalController.signal);
 
             if (res.status >= 400 || excCode !== null) {
-              throwServerError(decodeUtf8(buf), attemptQueryId, excCode, `HTTP ${res.status}`, res.status);
+              throwServerError(decodeUtf8(buf), effectiveQueryId, excCode, `HTTP ${res.status}`, res.status);
             }
 
             // §9.4 Rule 5: always scan for mid-stream ClickHouse `__exception__` blocks (essential when wait_end_of_query=0).
             const block = findExceptionBlock(buf, excTag);
-            if (block) throwServerError(block.message, attemptQueryId);
+            if (block) throwServerError(block.message, effectiveQueryId);
 
             const defaultCodec: Codec =
               manifest.target === "views" || manifest.target === "direct"
@@ -1406,11 +1412,12 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
 
             async function* oneBatch(): AsyncIterable<Uint8Array> { yield buf; }
             const out: TransportResponse = Object.freeze({ codec, batches: oneBatch() });
-            if (hdr || expectedRows !== null) {
+            if (hdr || expectedRows !== null || serverQueryId !== undefined) {
               sealedResponseMeta.set(out, {
                 expectedRows,
                 expectedRowsExact: serverBuffered,
                 ...(hdr?.summary ? { summary: hdr.summary } : {}),
+                ...(serverQueryId !== undefined ? { serverQueryId } : {}),
               });
             }
             return out;
@@ -1572,7 +1579,7 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
         dtype: parseDtype(c.type),
       }));
       const meta: ResultMeta = Object.freeze({
-        queryId,
+        queryId: wireInfo?.serverQueryId ?? queryId,
         planHash: entry.planHash,
         complete: true,
         order: "arbitrary",
@@ -2044,15 +2051,12 @@ export const createSealedHandler: (
       const omittedOptional = new Set<string>();
       const jsonValues: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
       let hasJsonValues = false;
-      let queryId: string | undefined;
       let explicitFormat: "RowBinaryWithNamesAndTypes" | "ArrowStream" | undefined;
 
       const addPair = (rawKey: string, val: string): void => {
-        if (rawKey === "query_id") {
-          if (!QUERY_ID_RE.test(val)) fail("E-TYPE", `Invalid query_id ${JSON.stringify(val)}.`);
-          queryId = val;
-          return;
-        }
+        // #452: a client-supplied query_id is accepted for wire compatibility (sealed clients send one) but never
+        // forwarded, so one tenant cannot collide with, KILL, or spoof another tenant's in-flight upstream query.
+        if (rawKey === "query_id") return;
         if (rawKey === "format") {
           if (val !== "RowBinaryWithNamesAndTypes" && val !== "ArrowStream") {
             fail("E-TYPE", `Unsupported format ${JSON.stringify(val)}.`);
@@ -2108,12 +2112,7 @@ export const createSealedHandler: (
               "params" in parsedBody &&
               keys.every((k) => k === "params" || k === "queryId" || k === "format")
             ) {
-              if (parsedBody["queryId"] !== undefined) {
-                if (typeof parsedBody["queryId"] !== "string" || !QUERY_ID_RE.test(parsedBody["queryId"])) {
-                  fail("E-TYPE", "Invalid queryId in JSON body.");
-                }
-                queryId = parsedBody["queryId"];
-              }
+              // #452: body `queryId` is ignored like the `query_id` parameter; the upstream id is generated below.
               if (parsedBody["format"] !== undefined) {
                 const f = parsedBody["format"];
                 if (f !== "RowBinaryWithNamesAndTypes" && f !== "ArrowStream") {
@@ -2252,7 +2251,7 @@ export const createSealedHandler: (
           sql: execSql,
           params: chParams,
           ...(Object.keys(settings).length ? { settings } : {}),
-          queryId: queryId ?? nextQueryId(),
+          queryId: nextQueryId(),
           auth: options.auth,
           ...(upstreamHeaders ? { headers: upstreamHeaders } : {}),
         });

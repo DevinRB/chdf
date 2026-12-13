@@ -53,6 +53,7 @@ import { getArrowCodec } from "./codec.ts";
 import { inferRoles } from "./infer.ts";
 import { ChdfError, fail, notYet } from "./errors.ts";
 import { lawText } from "./evidence.ts";
+import { randomQueryId } from "./http-wire.ts";
 import { Ex, Placeholder, dictGetImpl, lit, row, type Node } from "./expr.ts";
 import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
 import { Fr, Table, UnopenedTable, attachFrame, boundFrame, cacheOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
@@ -78,8 +79,8 @@ import { canonical } from "./value.ts";
 import { civilDate, instantWire, validateHeaders } from "./wire.ts";
 
 const F = Object.freeze;
-let nextQuerySeq = 1;
-const makeQueryId = (): string => `chdf-${Date.now().toString(36)}-${(nextQuerySeq++).toString(36)}`;
+/** Fresh random `query_id` per execution (#452); called only on Promise-returning paths (L10). */
+const makeQueryId = (): string => randomQueryId("chdf");
 
 async function readAllBatches(batches: AsyncIterable<Uint8Array>): Promise<Uint8Array> {
   const chunks: Uint8Array[] = [];
@@ -808,7 +809,6 @@ export function buildConnection(
 
     await runPreflightGuard(frame, compiled, budget, execOptions);
 
-    const queryId = makeQueryId();
     const execQuery: CompiledQuery = { ...probeCompiled, settings: effectiveSettings } as unknown as CompiledQuery;
     const dedupKey = execOptions?.onProgress || execOptions?.verify ? undefined : cacheKey;
 
@@ -816,6 +816,7 @@ export function buildConnection(
 
     const runOne = async (query: CompiledQuery, signal: AbortSignal, runCompiledChecks: boolean, small: boolean, captureRaw: boolean): Promise<ResultTable> => {
       if (runCompiledChecks) await runChecks(transport, compiled.checks, signal);
+      const queryId = makeQueryId();
       const startMs = Date.now();
       let response: Awaited<ReturnType<Transport["execute"]>>;
       try {
@@ -1392,11 +1393,12 @@ export function buildConnection(
           if (!arrow) notYet("Frame.toArrow()", 'Import "@chdf/chdf/arrow" to enable ArrowStream encoding and decoding.');
           const execOptions = a0 as ExecOptions | undefined, budget = mergeBudget(execOptions?.budget), codec = activeCodec();
           const reqExtras = transportExtras(execOptions);
-          const compiled = compileForExec(frame, codec, nowClock()), queryId = makeQueryId();
+          const compiled = compileForExec(frame, codec, nowClock());
           const execQuery: CompiledQuery = { ...compiled, settings: buildSettings(compiled, budget, false, undefined, false, execOptions?.settings) } as unknown as CompiledQuery;
           return runPreflightGuard(frame, compiled, budget, execOptions).then(() =>
             scheduler.run(async (signal) => {
               await runChecks(transport, compiled.checks, signal);
+              const queryId = makeQueryId();
               const { response, bytes } = await execAndRead(queryId, execQuery, codec === "row_binary", frame, signal, reqExtras);
               if (response.codec !== "row_binary" && response.codec !== "json_compact") {
                 const bad = arrow.checkFraming(bytes);
