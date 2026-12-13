@@ -586,6 +586,8 @@ export function apart<T>(run: () => T): T {
   }
 }
 
+export const isApart = (): boolean => everyVerbApart;
+
 /**
  * Whether an expression could be a decimal. One is a decimal only where a decimal column, value, parameter or conversion is inside
  * it (S13), so this says yes wherever it is one, and of a node it does not know.
@@ -3959,6 +3961,11 @@ export function print(
   // Ordered by name, so that the bytes depend on the plan and not on the order the printer met its parts in (L15).
   const relative = [...printer.relative.values()].sort((a, b) => (a.name < b.name ? -1 : 1));
   const asOf = now === undefined ? undefined : snapped(now, quantize);
+  const freezeVal = (v: unknown): unknown => (Array.isArray(v) ? Object.freeze(v.map(freezeVal)) : v);
+  const freezeParam = (p: BoundParam): BoundParam =>
+    Object.isFrozen(p) && (!Array.isArray(p.value) || Object.isFrozen(p.value))
+      ? p
+      : Object.freeze({ ...p, value: freezeVal(p.value) as Canonical });
   const out: Compiled = {
     // The hash of the plan as `toIR()` finishes it: a cached frame's grid is in it (spec §11.3).
     planHash: planHash(quantize ? { irVersion: IR_VERSION, root, quantize } : { irVersion: IR_VERSION, root }),
@@ -3968,8 +3975,10 @@ export function print(
     wireSql,
     codec,
     // The parameters a user named, in the order of the plan as written: pass 2 changes no more than where they stand (`confirm`).
-    params: Object.freeze([...printer.params, ...(written?.bound ?? bound).params, ...(asOf === undefined ? [] : relative.map((one) => resolved(one, asOf)))]),
-    unbound: Object.freeze((written?.bound ?? bound).unbound),
+    params: Object.freeze(
+      [...printer.params, ...(written?.bound ?? bound).params, ...(asOf === undefined ? [] : relative.map((one) => resolved(one, asOf)))].map(freezeParam),
+    ),
+    unbound: Object.freeze((written?.bound ?? bound).unbound.map((u) => (Object.isFrozen(u) ? u : Object.freeze(u)))),
     settings: Object.freeze([]),
     opaque: opaqueIn(root),
     // Made when first read: its paths are as long as the plan is deep (`sourceMap`).

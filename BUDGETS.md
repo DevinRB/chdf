@@ -114,3 +114,24 @@ The gate automatically runs every compiler that has rows in the first table. To 
 ```
 
 Until then, floor-only regressions show up indirectly if `contracts (floor)` slows down.
+
+## Performance baselines (informational)
+
+Unenforced offline micro-benchmarks measured by `npm run bench` (`tools/bench.ts`, Node v22.23.5, linux/x64) covering compile latency (cold vs memoized `Frame.sql()`), ArrowStream one-shot and 64 KiB streaming decode, RowBinary decode, and `@chdf/chdf/io` parsers. Not parsed or gated by `tools/budgets.ts`.
+
+| Benchmark | Median | P95 | Throughput |
+| :-- | --: | --: | --: |
+| Compile README chain (cold) | 30.7 ms | 54.8 ms | 32.6 /s |
+| Compile README chain (memoized) | 10.3 us | 12.5 us | 97.3 k/s |
+| Compile wide 200-column chain (cold) | 32.4 ms | 74.8 ms | 30.9 /s |
+| Compile wide 200-column chain (memoized) | 7.6 us | 10.4 us | 131.0 k/s |
+| Compile `packs/qf` chain (cold) | 28.6 ms | 56.1 ms | 34.9 /s |
+| Compile `packs/qf` chain (memoized) | 5.7 us | 7.7 us | 175.7 k/s |
+| Compile `packs/analytics` chain (cold) | 35.9 ms | 57.0 ms | 27.9 /s |
+| Compile `packs/analytics` chain (memoized) | 3.0 us | 5.7 us | 332.0 k/s |
+| Decode ArrowStream (one-shot, 40k rows / 1.4 MB) | 1.18 ms | 2.33 ms | 1198.9 MB/s · 33.9M rows/s |
+| Decode ArrowStream (64 KiB stream, 40k rows / 1.4 MB) | 6.37 ms | 22.2 ms | 222.3 MB/s · 6.3M rows/s |
+| Decode RowBinary (40k rows / 1.3 MB) | 129.7 ms | 158.6 ms | 10.0 MB/s · 308k rows/s |
+| IO `fromRows` (10k rows typed) | 260.1 ms | 297.7 ms | 38k rows/s |
+| IO `fromCsv` (10k rows typed / 480 kB) | 417.8 ms | 537.4 ms | 1.1 MB/s · 24k rows/s |
+

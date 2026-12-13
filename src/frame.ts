@@ -13,7 +13,7 @@
 // (experiments/E1).
 
 import type { Advisory, CausalCertificate, Codec, ExecOptions, FixedDuration, FrameInfo, FrameRoles, Ledger, Roles, Table as ResultTable, TableRoles } from "../spec/contracts.ts";
-import { bind, compile } from "./bind.ts";
+import { bind, compile, isDefaultCompiler } from "./bind.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { catalogDictionaries, exprDictionaries, illFormed, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
 import { ChdfError, fail, nearest, notYet } from "./errors.ts";
@@ -33,6 +33,9 @@ import { canonical, duration, fixedDuration } from "./value.ts";
 
 /** Cross-realm Frame brand guard using `Symbol.for("chdf.frame")` alongside `instanceof Fr`. */
 export const isFrame = (value: unknown): value is Fr => value instanceof Fr || isFrameBrand(value);
+
+const SQL_CACHE_LIMIT = 8;
+const sqlCache = new WeakMap<Fr, Map<string, Compiled>>();
 
 type Namespace = Readonly<Record<string, Ex>>;
 type Builder<T> = (...rows: readonly Namespace[]) => T;
@@ -1028,12 +1031,35 @@ export class Fr {
       ? "row_binary"
       : choice(options.codec, "codec", "row_binary", "arrow_uncompressed", "arrow_lz4_worker", "arrow_zstd_worker", "json_compact") as Codec;
     if (codec === "json_compact") notYet('sql({ codec: "json_compact" })', "JSON is not a result codec of chdf (decision 0029); use row_binary or an Arrow codec.");
-    return compile(this.node, this.#sources, this.#bindings, grid(this.node, this.#cache), {
-      rewrites: options?.rewrites !== false,
+    const rewrites = options?.rewrites !== false;
+    const useCache = isDefaultCompiler();
+    const key = `${codec}\0${rewrites ? 1 : 0}\0${now === undefined ? "" : now}`;
+    let cache = useCache ? sqlCache.get(this) : undefined;
+    if (cache) {
+      const hit = cache.get(key);
+      if (hit) {
+        cache.delete(key);
+        cache.set(key, hit);
+        return hit;
+      }
+    }
+    const compiled = compile(this.node, this.#sources, this.#bindings, grid(this.node, this.#cache), {
+      rewrites,
       ...(now === undefined ? {} : { now }),
       codec,
       ...(this.#dicts ? { dicts: this.#dicts } : {}),
     });
+    if (useCache) {
+      if (!cache) {
+        cache = new Map();
+        sqlCache.set(this, cache);
+      }
+      if (cache.size >= SQL_CACHE_LIMIT) {
+        cache.delete(cache.keys().next().value!);
+      }
+      cache.set(key, compiled);
+    }
+    return compiled;
   }
 
   /** Every law of the plan with its verdict, and everything it relied on without proof (spec §8.3). It refuses what compiling refuses. */

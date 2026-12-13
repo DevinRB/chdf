@@ -137,6 +137,7 @@
     "guide": "node tools/guide.ts",
     "budgets": "node tools/budgets.ts",
     "laws": "node tools/laws.ts",
+    "bench": "node tools/bench.ts",
     "status": "node dogfood/report.ts",
     "surface": "node dogfood/coverage.ts --list",
     "browsers": "node tools/browsers.ts",

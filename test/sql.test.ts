@@ -1472,6 +1472,151 @@ test("S8, S19 [fixture]: H2 P1 Tuple/JSON composite join/resample/latestBy guard
   assert.equal(code(() => left.latestBy({ key: "id", orderBy: [{ by: "id", collate: "en" }] }).sql()), "E-TYPE");
 });
 
+test("L10, L15 [property]: Frame.sql() memoizes per immutable frame across codec, rewrites, and normalized now without leaking clock or mutable state", () => {
+  const tradesTbl = tableRef("market", "memo_trades", {
+    sym: t.LowCardinality(t.String),
+    ts: t.DateTime64(3, "UTC"),
+    px: t.Float64,
+    tags: t.Array(t.String),
+  });
 
+  const makeChain = () =>
+    tradesTbl
+      .filter((r) => r.px.gt(5))
+      .expect(law.unique("sym", "ts"), { check: true })
+      .filter((r) => [
+        r.sym.isIn(["SPY", "QQQ"]),
+        r.ts.ge(ago("1h")),
+        r.ts.le(now()),
+        r.sym.isIn(param.optional("filterSyms")),
+        r.px.gt(param("minPx")),
+      ])
+      .bind({ filterSyms: ["SPY", "QQQ"], minPx: 10 });
 
+  const f1 = makeChain();
+  const f2 = makeChain(); // Distinct Fr instance (never hits f1's WeakMap cache)
 
+  // 1. Repeated calls on same Fr return identical frozen reference and match fresh Fr compilation field-for-field.
+  const q1a = f1.sql();
+  const q1b = f1.sql({ codec: "row_binary", rewrites: true });
+  const freshDefault = f2.sql();
+  assert.equal(q1a, q1b, "omitted options and explicit defaults must share memo entry");
+  assert.equal(q1a.sql, freshDefault.sql);
+  assert.deepEqual(q1a.params, freshDefault.params);
+  assert.deepEqual(q1a.unbound, freshDefault.unbound);
+  assert.deepEqual(q1a.relative, freshDefault.relative);
+  assert.equal(q1a.planHash, freshDefault.planHash);
+  assert.deepEqual(q1a.map, freshDefault.map);
+  assert.deepEqual(q1a.checks, freshDefault.checks);
+  assert.deepEqual(q1a.ledger, freshDefault.ledger);
+  assert.equal(q1a.asOf, undefined, "omitted now must keep relative times unresolved without reading clock");
+  assert.ok(q1a.relative.length > 0);
+
+  // 2. Equivalent now spellings normalize identically; distinct now values never return stale asOf or relative params.
+  const t1A = f1.sql({ now: "2026-10-05T12:00:00Z" });
+  const t1B = f1.sql({ now: "2026-10-05T12:00:00.000Z" });
+  const t1C = f1.sql({ now: new Date("2026-10-05T12:00:00Z") as unknown as string });
+  const t2 = f1.sql({ now: "2026-10-05T15:30:00Z" });
+  const uncachedT2 = f2.sql({ now: "2026-10-05T15:30:00Z" });
+  assert.equal(t1A, t1B);
+  assert.equal(t1A, t1C);
+  assert.notEqual(t1A, t2);
+  assert.equal(t1A.asOf, "2026-10-05T12:00:00Z");
+  assert.equal(t2.asOf, "2026-10-05T15:30:00Z");
+  assert.deepEqual(t2.params, uncachedT2.params);
+  assert.notDeepEqual(t1A.params, t2.params, "distinct now timestamps must resolve distinct relative params");
+  // Omitted now remains unaffected after explicit now calls.
+  assert.equal(f1.sql().asOf, undefined);
+  assert.equal(f1.sql().relative.length, freshDefault.relative.length);
+
+  // 3. Different codecs, rewrites, and derived frames never conflate cache slots.
+  for (const codec of ["row_binary", "arrow_uncompressed", "arrow_lz4_worker", "arrow_zstd_worker"] as const) {
+    for (const rewrites of [true, false]) {
+      const a = f1.sql({ codec, rewrites, now: "2026-10-05T12:00:00Z" });
+      const b = f2.sql({ codec, rewrites, now: "2026-10-05T12:00:00Z" });
+      assert.equal(a.codec, codec);
+      assert.equal(a.sql, b.sql);
+      assert.equal(a.wireSql, b.wireSql);
+      assert.deepEqual(a.params, b.params);
+    }
+  }
+  const fBound = f1.bind({ minPx: 99 });
+  assert.notDeepEqual(fBound.sql().params, f1.sql().params);
+  const fCached = f1.cached("1h");
+  assert.equal(fCached.sql({ now: "2026-10-05T12:34:56Z" }).asOf, "2026-10-05T12:00:00Z");
+
+  // 4. Deep mutation safety: callers cannot mutate any array/object inside cached CompiledQuery.
+  const qMut = f1.sql({ now: "2026-10-05T12:00:00Z" });
+  assert.ok(Object.isFrozen(qMut));
+  assert.ok(Object.isFrozen(qMut.params));
+  assert.ok(qMut.params.every((p) => Object.isFrozen(p) && (!Array.isArray(p.value) || Object.isFrozen(p.value))));
+  assert.throws(() => { (qMut.params[0] as { value: unknown }).value = "TAMPER"; }, TypeError);
+  const arrParam = qMut.params.find((p) => Array.isArray(p.value));
+  assert.ok(arrParam, "filterSyms / isIn array parameter present");
+  assert.throws(() => { (arrParam!.value as unknown[]).push("TAMPER"); }, TypeError);
+  assert.ok(qMut.checks[0]!.params.length > 0);
+  assert.throws(() => { (qMut.checks[0]!.params[0] as { value: unknown }).value = "TAMPER"; }, TypeError);
+  assert.equal(f1.sql({ now: "2026-10-05T12:00:00Z" }).params[0]!.value, qMut.params[0]!.value);
+
+  // Also check unbound param entries are frozen cleanly.
+  const fUnbound = tradesTbl.filter((r) => r.px.gt(param("need")));
+  const qUnbound = fUnbound.sql();
+  assert.ok(Object.isFrozen(qUnbound.unbound[0]));
+  assert.throws(() => { (qUnbound.unbound[0] as { required: boolean }).required = false; }, TypeError);
+
+  // 5. Bounded per-frame LRU (>8 distinct entries) evicts oldest and recomputes identical output cleanly.
+  const stamps = Array.from({ length: 12 }, (_, i) => `2026-10-05T${String(i).padStart(2, "0")}:00:00Z`);
+  const firstStamp0 = f1.sql({ now: stamps[0]! });
+  for (const s of stamps.slice(1)) {
+    const q = f1.sql({ now: s });
+    assert.equal(q.asOf, s);
+  }
+  const evictedRecompiled = f1.sql({ now: stamps[0]! });
+  assert.notEqual(evictedRecompiled, firstStamp0, "oldest entry must be evicted once >8 entries are cached");
+  assert.equal(evictedRecompiled.asOf, stamps[0]!);
+  assert.deepEqual(evictedRecompiled.params, f2.sql({ now: stamps[0]! }).params);
+
+  // 6. Errors (validation and plan compile errors) are never suppressed by memoization.
+  const badOrder = tradesTbl.assign((r) => ({ prev: r.px.shift(1, { by: "sym", orderBy: "ts" }) }));
+  assert.equal(code(() => badOrder.sql()), "E-ORDER");
+  assert.equal(code(() => badOrder.sql()), "E-ORDER");
+  assert.equal(code(() => f1.sql({ rewrites: "no" as never })), "E-TYPE");
+  assert.equal(code(() => f1.sql({ codec: "json_compact" })), "E-CAPABILITY");
+
+  // 7. L10 purity: memoized hits never consult clock or randomness even with Date.now poisoned.
+  const realNow = Date.now;
+  Date.now = () => { throw new Error("sql() must not read Date.now"); };
+  try {
+    assert.equal(f1.sql().sql, freshDefault.sql);
+    assert.equal(f1.sql({ now: stamps[11]! }).asOf, stamps[11]!);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("L10, L15 [fixture]: connect() compileForExec caches auto-omitted optional param frames across repeated collect() calls", async () => {
+  const { buildConnection } = await import("../src/connect.ts");
+  const { createMockTransport } = await import("../src/transport.ts");
+  const { snapshotOf } = await import("./snapshots.ts");
+  const tbl = tableRef("app", "items", { id: t.UInt32, sym: t.String });
+  const qOpt = tbl.filter((r) => [r.id.gt(0), r.sym.isIn(param.optional("syms"))]).select("id", "sym");
+  const enc = new TextEncoder();
+  const sp = (s: string) => { const b = enc.encode(s); return [b.length, ...b]; };
+  const rb = new Uint8Array([2, ...sp("id"), ...sp("sym"), ...sp("UInt32"), ...sp("String"), 1, 0, 0, 0, ...sp("a")]);
+  const seenSql: string[] = [];
+  const tr = createMockTransport({
+    execute: async (req) => {
+      if ("sql" in req.query) seenSql.push(req.query.sql);
+      return { codec: "row_binary", batches: (async function* () { yield rb; })() };
+    },
+  });
+  const conn = buildConnection(snapshotOf([]), (await tr.probe()).capabilities, tr, { now: () => "2026-10-05T00:00:00Z" });
+  const attached = conn.attach(qOpt);
+  const t1 = await attached.collect();
+  const t2 = await attached.collect();
+  assert.equal(t1.numRows, 1);
+  assert.equal(t2.numRows, 1);
+  assert.equal(seenSql.length, 2);
+  assert.equal(seenSql[0], seenSql[1]);
+  assert.ok(!seenSql[0]!.includes("syms"), "optional unbound param was cleanly omitted on repeated collect()");
+});
