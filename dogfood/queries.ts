@@ -757,16 +757,18 @@ export const questions: readonly Question[] = [
   },
   {
     id: "ci-event-abtest",
-    asks: "How does completed CI run duration differ by trigger event relative to pull_request runs via Welch Student-t testing?",
-    // Exercises analytics.abTest() continuous Welch Student-t mode and static AbTestSchema projection over completed runs (#459).
+    asks: "How does the share of completed CI runs over 60s differ by trigger event relative to pull_request runs?",
+    // Exercises analytics.abTest() two-proportion z-test mode and static AbTestSchema projection over completed runs (#459).
     frame: () =>
       completedRuns()
-        .pipe(analytics.abTest({ variant: "event", control: "pull_request", metric: "duration_s" }))
+        .assign((r) => ({ slow: r.duration_s.gt(60) }))
+        .pipe(analytics.abTest({ variant: "event", control: "pull_request", converted: "slow" }))
         .select((r) => ({
           event: r.event,
           n: r.n,
-          mean_s: r.mean.round(2),
-          lift_s: r.lift.round(2),
+          conversions: r.conversions,
+          rate: r.rate.round(4),
+          lift: r.lift.round(4),
           p_value: r.p_value.round(6),
           significant: r.significant,
         })),
