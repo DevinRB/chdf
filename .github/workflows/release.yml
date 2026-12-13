@@ -55,6 +55,7 @@ jobs:
       - run: npm run gates
       - run: node tools/build.ts --verify
       - run: npm pack --dry-run
+      - run: node tools/smoke-tarball.ts --skip-build
 
       - name: Build & package VS Code extension (.vsix)
         working-directory: editors/vscode
@@ -94,9 +95,17 @@ jobs:
           path: editors/vscode/chdf-vscode-${{ steps.version.outputs.version }}.vsix
           if-no-files-found: error
 
+  conformance:
+    name: conformance matrix
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/nightly.yml
+
   publish:
     name: publish
-    needs: verify
+    needs: [verify, conformance]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10

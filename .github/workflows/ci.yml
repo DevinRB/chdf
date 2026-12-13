@@ -34,9 +34,9 @@ jobs:
       - run: node tools/build.ts --verify
 
   demo:
-    name: demo build & typecheck (node 24)
+    name: demo build, typecheck & offline E2E (node 24)
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -50,6 +50,86 @@ jobs:
       - run: npm run build
       - run: npm --prefix demo ci
       - run: npm run check:demo
+      - name: Run Playground E2E (--offline)
+        run: |
+          python3 -m venv "${RUNNER_TEMP}/pw-venv"
+          "${RUNNER_TEMP}/pw-venv/bin/pip" install --quiet playwright
+          if [[ ! -x /usr/bin/google-chrome ]]; then
+            "${RUNNER_TEMP}/pw-venv/bin/playwright" install chromium --with-deps
+          fi
+          "${RUNNER_TEMP}/pw-venv/bin/python" demo/e2e.py --offline
+
+  packaging:
+    name: tarball & VSIX packaging (node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Packed-tarball smoke (17 subpaths, ts-plugin, chdb, CLI)
+        run: node tools/smoke-tarball.ts --pack-out "${RUNNER_TEMP}/smoke-pack"
+      - name: Build & verify VS Code extension (.vsix)
+        working-directory: editors/vscode
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          VSIX_NAME="chdf-vscode-${VERSION}.vsix"
+          node build.ts
+          npx --yes @vscode/vsce@4.1.1 package --out "${VSIX_NAME}"
+          python3 -c '
+          import sys, zipfile
+          vsix = sys.argv[1]
+          with zipfile.ZipFile(vsix) as zf:
+            names = set(zf.namelist())
+          required = {
+            "extension/package.json",
+            "extension/icon.png",
+            "extension/changelog.md",
+            "extension/readme.md",
+            "extension/dist/extension.cjs",
+            "extension/node_modules/chdf-ts-plugin/index.cjs",
+            "extension/node_modules/chdf-ts-plugin/package.json",
+            "extension/syntaxes/chdf-formula.tmLanguage.json",
+            "extension/LICENSE.txt",
+            "extension/NOTICE",
+          }
+          missing = sorted(required - names)
+          maps = sorted(n for n in names if n.endswith(".map"))
+          if missing or maps:
+            print("VSIX check failed:", {"missing": missing, "maps": maps}, file=sys.stderr)
+            sys.exit(1)
+          print(f"Verified {vsix}: {len(names)} files, 0 source maps.")
+          ' "${VSIX_NAME}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chdf-tarball
+          path: ${{ runner.temp }}/smoke-pack/*.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  smoke-os:
+    name: tarball & CLI smoke (${{ matrix.os }})
+    needs: packaging
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chdf-tarball
+          path: ${{ runner.temp }}/smoke-pack
+      - name: Install tarball & run CLI/import smoke
+        run: node tools/smoke-tarball.ts --tarball-dir "${{ runner.temp }}/smoke-pack"
 
   tests:
     name: tests & laws (node ${{ matrix.node }})
@@ -74,12 +154,14 @@ jobs:
   gates:
     name: gates
     if: always()
-    needs: [static, demo, tests]
+    needs: [static, demo, packaging, smoke-os, tests]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
       - run: |
-          echo "static=${{ needs.static.result }} demo=${{ needs.demo.result }} tests=${{ needs.tests.result }}"
+          echo "static=${{ needs.static.result }} demo=${{ needs.demo.result }} packaging=${{ needs.packaging.result }} smoke-os=${{ needs.smoke-os.result }} tests=${{ needs.tests.result }}"
           test "${{ needs.static.result }}" = "success"
           test "${{ needs.demo.result }}" = "success"
+          test "${{ needs.packaging.result }}" = "success"
+          test "${{ needs.smoke-os.result }}" = "success"
           test "${{ needs.tests.result }}" = "success"

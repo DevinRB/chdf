@@ -1,0 +1,317 @@
+// End-to-end smoke test for the packed `@chdf/chdf` npm release tarball.
+//
+// Verifies in an isolated temporary ESM project (with `--offline` and zero network/runtime deps):
+//   1. All 17 subpath exports in `package.json` resolve and export non-empty runtime values.
+//   2. Core DSL compile/bind (`sql()`), source round-trip (`toSource`/`parseSource`), local execution
+//      (`toLocal` + `@chdf/chdf/io`), Arrow IPC (`@chdf/chdf/arrow`), sealing + Web-Fetch handler
+//      (`@chdf/chdf/seal` + `@chdf/chdf/sealed`), docs (`@chdf/chdf/guide` + `@chdf/chdf/guide/packs`),
+//      all 7 domain packs, `@chdf/chdf/sources`, `@chdf/chdf/chdb` optional-peer guard, and
+//      `@chdf/chdf/ts-plugin` (both ESM and CJS plugin factories).
+//   3. Installed CLI (`npx --no-install chdf --help`, `--version`, `guide wavg`).
+//
+// Usage:
+//   node tools/smoke-tarball.ts [--pack-out <dir>] [--tarball-dir <dir>] [--tarball <file>] [--skip-build]
+
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+
+const ROOT = resolve(import.meta.dirname, "..");
+const IS_WIN = process.platform === "win32";
+
+function findNpmScript(binName: "npm-cli.js" | "npx-cli.js"): string | undefined {
+  const execDir = dirname(process.execPath);
+  const candidates = [
+    join(execDir, "node_modules", "npm", "bin", binName),
+    join(execDir, "..", "lib", "node_modules", "npm", "bin", binName),
+  ];
+  return candidates.find((p) => existsSync(p));
+}
+
+function runNpm(args: readonly string[], cwd: string): string {
+  const cli = findNpmScript("npm-cli.js");
+  if (cli) {
+    return execFileSync(process.execPath, [cli, ...args], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  }
+  if (IS_WIN) {
+    return execFileSync("cmd.exe", ["/d", "/c", "npm", ...args], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  }
+  return execFileSync("npm", [...args], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function runNpx(args: readonly string[], cwd: string): string {
+  const cli = findNpmScript("npx-cli.js");
+  if (cli) {
+    return execFileSync(process.execPath, [cli, ...args], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  }
+  if (IS_WIN) {
+    return execFileSync("cmd.exe", ["/d", "/c", "npx", ...args], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  }
+  return execFileSync("npx", [...args], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function parseArg(flag: string): string | undefined {
+  const idx = process.argv.indexOf(flag);
+  if (idx === -1) return undefined;
+  const val = process.argv[idx + 1];
+  if (!val || val.startsWith("--")) {
+    throw new Error(`Missing value for ${flag}`);
+  }
+  return val;
+}
+
+const packOutArg = parseArg("--pack-out");
+const tarballArg = parseArg("--tarball");
+const tarballDirArg = parseArg("--tarball-dir");
+const skipBuild = process.argv.includes("--skip-build");
+
+const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as {
+  readonly name: string;
+  readonly version: string;
+  readonly exports: Readonly<Record<string, unknown>>;
+};
+const exportKeys = Object.keys(rootPkg.exports).sort();
+assert.equal(exportKeys.length, 17, `Expected 17 exports in package.json, got ${exportKeys.length}`);
+
+const work = mkdtempSync(join(realpathSync(tmpdir()), "chdf-smoke-tarball-"));
+try {
+  let tgzPath: string;
+  if (tarballArg) {
+    tgzPath = resolve(tarballArg);
+    assert.ok(existsSync(tgzPath), `Tarball not found: ${tgzPath}`);
+  } else if (tarballDirArg) {
+    const dir = resolve(tarballDirArg);
+    const tgzFiles = readdirSync(dir).filter((f) => f.endsWith(".tgz")).sort();
+    assert.equal(tgzFiles.length, 1, `Expected 1 .tgz in ${dir}, found ${tgzFiles.length}: ${tgzFiles.join(", ")}`);
+    tgzPath = join(dir, tgzFiles[0]!);
+  } else {
+    const packDir = join(work, "pack");
+    mkdirSync(packDir, { recursive: true });
+    const packArgs = ["pack", ...(skipBuild ? ["--ignore-scripts"] : []), "--pack-destination", packDir];
+    const packStdout = runNpm(packArgs, ROOT).trim();
+    const tgzName = packStdout.split(/\r?\n/).at(-1)?.trim();
+    assert.ok(tgzName && tgzName.endsWith(".tgz"), `Unexpected npm pack output:\n${packStdout}`);
+    tgzPath = join(packDir, tgzName);
+    if (packOutArg) {
+      const outDir = resolve(packOutArg);
+      mkdirSync(outDir, { recursive: true });
+      const copied = join(outDir, tgzName);
+      copyFileSync(tgzPath, copied);
+      tgzPath = copied;
+    }
+  }
+
+  const consumer = join(work, "consumer");
+  const npmCache = join(work, "npm-cache");
+  mkdirSync(consumer, { recursive: true });
+  mkdirSync(npmCache, { recursive: true });
+
+  writeFileSync(
+    join(consumer, "package.json"),
+    `${JSON.stringify({ name: "chdf-tarball-smoke", private: true, type: "module" }, null, 2)}\n`,
+    "utf8",
+  );
+
+  runNpm(["install", "--no-audit", "--no-fund", "--offline", "--cache", npmCache, tgzPath], consumer);
+
+  const installedPkg = JSON.parse(
+    readFileSync(join(consumer, "node_modules", "@chdf", "chdf", "package.json"), "utf8"),
+  ) as {
+    readonly name: string;
+    readonly version: string;
+    readonly dependencies?: Record<string, string>;
+    readonly exports: Record<string, unknown>;
+  };
+  assert.equal(installedPkg.name, "@chdf/chdf");
+  assert.equal(installedPkg.version, rootPkg.version);
+  assert.equal(Object.keys(installedPkg.dependencies ?? {}).length, 0, "Installed package must have zero runtime dependencies");
+  assert.deepEqual(Object.keys(installedPkg.exports).sort(), exportKeys);
+
+  const subpaths = exportKeys.map((k) => (k === "." ? "@chdf/chdf" : `@chdf/chdf/${k.slice(2)}`));
+
+  writeFileSync(
+    join(consumer, "smoke.mjs"),
+    `import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+
+const subpaths = ${JSON.stringify(subpaths)};
+const loaded = new Map();
+for (const spec of subpaths) {
+  const mod = await import(spec);
+  const keys = Object.keys(mod);
+  assert.ok(keys.length > 0, \`Subpath \${spec} must have non-empty runtime exports\`);
+  loaded.set(spec, mod);
+}
+
+// 1. Core DSL compile, bind, source round-trip, and local execution
+const chdf = loaded.get("@chdf/chdf");
+const io = loaded.get("@chdf/chdf/io");
+const trades = chdf.tableRef("market", "trades", {
+  symbol: chdf.t.LowCardinality(chdf.t.String),
+  price: chdf.t.Float64,
+  qty: chdf.t.UInt32,
+});
+const frame = trades
+  .filter((r) => r.symbol.eq(chdf.param("sym")))
+  .groupBy("symbol")
+  .agg((r) => ({ n: chdf.count(), total: r.price.mul(r.qty).sum() }));
+const compiled = frame.bind({ sym: "SPY" }).sql();
+assert.ok(compiled.sql.includes("SELECT") && compiled.sql.includes("{sym:String}"), compiled.sql);
+const src = chdf.toSource(frame.toIR());
+const reparsed = chdf.parseSource(src, { mode: "safe" });
+assert.equal(chdf.planHash(reparsed), chdf.planHash(frame.toIR()));
+
+const tbl = io.fromCsv("sym,px\\nSPY,500\\nQQQ,400\\n");
+const filtered = chdf.toLocal(tbl).filter((r) => r.px.gt(450)).collect();
+assert.equal(filtered.numRows, 1);
+
+// 2. Arrow codec round-trip
+const arrow = loaded.get("@chdf/chdf/arrow");
+const ipc = arrow.encodeArrowStream(filtered);
+const decoded = arrow.decodeArrowStream(ipc, filtered.meta);
+assert.equal(decoded.numRows, 1);
+
+// 3. Seal & Sealed runtime handler
+const sealMod = loaded.get("@chdf/chdf/seal");
+const sealed = loaded.get("@chdf/chdf/sealed");
+const out = sealMod.seal(
+  { q: frame },
+  { target: "endpoints", signKey: "smoke-key", signKeyId: "k1" },
+);
+const manifest = sealed.verifyManifest(out.manifest, {
+  signature: out.signature,
+  verifyKey: "smoke-key",
+  keyId: "k1",
+});
+const handler = sealed.createSealedHandler(out.serverArtifact, {
+  url: "https://ch.example.invalid",
+  fetch: async () => new Response(new Uint8Array([0]), { status: 200 }),
+});
+const miss = await handler(new Request("https://app.example.invalid/unknown", { method: "POST" }));
+assert.equal(miss.status, 404);
+const hit = await handler(new Request("https://app.example.invalid" + manifest.queries[0].route + "?sym=SPY", { method: "GET" }));
+assert.equal(hit.status, 200);
+
+// 4. Guide & pack docs
+const guideMod = loaded.get("@chdf/chdf/guide");
+assert.ok(guideMod.guide().length > 100);
+assert.ok(guideMod.help("wavg").includes("Weighted average"));
+assert.ok(guideMod.help("qf.bsGreeks").includes("bsGreeks"));
+
+// 5. All 7 domain packs
+assert.equal(typeof loaded.get("@chdf/chdf/packs/qf").qf.bsGreeks, "function");
+assert.equal(typeof loaded.get("@chdf/chdf/packs/otel").otel.redMetrics, "function");
+assert.equal(typeof loaded.get("@chdf/chdf/packs/macro").macro.macroQuadrant, "function");
+assert.equal(typeof loaded.get("@chdf/chdf/packs/futures").futures.rollYield, "function");
+assert.equal(typeof loaded.get("@chdf/chdf/packs/analytics").analytics.funnel, "function");
+assert.equal(typeof loaded.get("@chdf/chdf/packs/genai").genai.tokenUsage, "function");
+assert.equal(typeof loaded.get("@chdf/chdf/packs/ops").ops.queryLogSummary, "function");
+
+// 6. Sources descriptor
+const sources = loaded.get("@chdf/chdf/sources");
+const desc = sources.fileExpr("events.parquet");
+assert.equal(desc.kind, "file");
+assert.equal(desc.format, "Parquet");
+
+// 7. chdb optional peer guard
+const chdbMod = loaded.get("@chdf/chdf/chdb");
+const transport = chdbMod.createChdbTransport();
+assert.equal(transport.kind, "direct");
+assert.equal(typeof transport.probe, "function");
+assert.equal(typeof transport.execute, "function");
+assert.equal(typeof transport.exec, "function");
+assert.equal(typeof transport.close, "function");
+await transport.close();
+let chdbOutcome = "absent";
+try {
+  const conn = await chdbMod.connectLocal();
+  chdbOutcome = "connected";
+  await conn.close?.();
+} catch (err) {
+  assert.ok(err instanceof chdf.ChdfError, \`Expected ChdfError when chdb peer is absent, got \${String(err)}\`);
+  assert.equal(err.code, "E-CAPABILITY");
+  assert.match(err.message, /chdb/i);
+}
+
+// 8. ts-plugin ESM & CJS factories
+const tsPluginEsm = loaded.get("@chdf/chdf/ts-plugin");
+assert.equal(typeof tsPluginEsm.default, "function");
+assert.equal(typeof tsPluginEsm.init, "function");
+assert.equal(tsPluginEsm.default, tsPluginEsm.init);
+assert.equal(typeof tsPluginEsm.default({ typescript: {} }).create, "function");
+
+const require = createRequire(import.meta.url);
+const tsPluginCjs = require("@chdf/chdf/ts-plugin");
+assert.equal(typeof tsPluginCjs, "function");
+assert.equal(typeof tsPluginCjs.init, "function");
+assert.equal(typeof tsPluginCjs({ typescript: {} }).create, "function");
+
+console.log(JSON.stringify({ subpaths: subpaths.length, chdbOutcome, sqlOk: true, tsPluginOk: true }));
+`,
+    "utf8",
+  );
+
+  const esmOut = execFileSync(process.execPath, [join(consumer, "smoke.mjs")], {
+    cwd: consumer,
+    encoding: "utf8",
+  }).trim();
+  const parsed = JSON.parse(esmOut) as { readonly subpaths: number; readonly chdbOutcome: string };
+  assert.equal(parsed.subpaths, 17);
+
+  // Also test CJS loading in a standalone `.cjs` file.
+  writeFileSync(
+    join(consumer, "smoke-plugin.cjs"),
+    `const assert = require("node:assert/strict");
+const plugin = require("@chdf/chdf/ts-plugin");
+assert.equal(typeof plugin, "function");
+assert.equal(typeof plugin.init, "function");
+assert.equal(typeof plugin({ typescript: {} }).create, "function");
+`,
+    "utf8",
+  );
+  execFileSync(process.execPath, [join(consumer, "smoke-plugin.cjs")], { cwd: consumer, encoding: "utf8" });
+
+  // CLI checks via `npx --no-install chdf` from the installed package.
+  const helpOut = runNpx(["--no-install", "chdf", "--help"], consumer);
+  assert.match(helpOut, /chdf/i);
+  assert.match(helpOut, /\bpull\b/);
+  assert.match(helpOut, /\bseal\b/);
+
+  const verOut = runNpx(["--no-install", "chdf", "--version"], consumer).trim();
+  assert.equal(verOut, `chdf ${rootPkg.version}`);
+
+  const guideOut = runNpx(["--no-install", "chdf", "guide", "wavg"], consumer);
+  assert.match(guideOut, /Weighted average/);
+
+  console.log(
+    `Tarball smoke passed on ${process.platform}/${process.arch}: ${parsed.subpaths} subpaths, ts-plugin (ESM+CJS), chdb (${parsed.chdbOutcome}), CLI (${verOut}).`,
+  );
+} finally {
+  rmSync(work, { recursive: true, force: true });
+}

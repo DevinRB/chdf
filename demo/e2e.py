@@ -7,7 +7,7 @@ Verifies:
   3. Real Monaco TypeScript autocomplete (tables, closed Enum8 values, post-agg schema narrowing,
      and declarative/stamp globals: createModel, summarize, rollup, fromRequest, law.*, planHash).
   4. Strict Monaco TypeScriptWorker validation across ALL 11 lessons (starters, solutions, quick actions)
-     and ALL 14 recipes: 0 unexpected diagnostics (only Lesson 1's invalid "condo" raises a diagnostic).
+     and ALL 18 recipes: 0 unexpected diagnostics (only Lesson 1's invalid "condo" raises a diagnostic).
   5. Live ClickHouse Playground execution across all 11 lessons:
      - Step 1: invalid "condo" triggers TS diagnostic + E-VALUE; "detached" compiles cleanly.
      - Step 2: uk_price_paid post-agg live execution.
@@ -126,7 +126,7 @@ def main() -> None:
             page.on("request", lambda req: play_requests.append(req.url) if "play.clickhouse.com" in req.url else None)
             page.on("response", lambda res: failed_local.append(f"{res.status} {res.url}") if "127.0.0.1" in res.url and res.status >= 400 else None)
 
-            # 1. Boot on root URL — 0 Playground requests on initial load + 3 phases & 8 steps visible
+            # 1. Boot on root URL — 0 Playground requests on initial load + 4 phases & 11 steps visible
             page.goto("http://127.0.0.1:4183/", wait_until="networkidle")
             wait_ts_worker(page)
             time.sleep(1.5)  # allow TS worker to warm up
@@ -295,7 +295,7 @@ def main() -> None:
                 f"Expected plain ClickHouse type 'String' in completion detail, got: {first_detail!r}"
             )
 
-            # 2e. Strict Monaco TypeScriptWorker check across ALL 8 lessons (starters, solutions, quick actions) & 6 recipes
+            # 2e. Strict Monaco TypeScriptWorker check across ALL 11 lessons (starters, solutions, quick actions) & ALL 18 recipes
             ts_report = page.evaluate("""async () => {
               const ed = window.__chdfDemo.editor;
               const results = [];

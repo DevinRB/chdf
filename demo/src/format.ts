@@ -277,6 +277,8 @@ const OPS_MIXIN_NAMES = new Set([
   "DateAccessors",
   "MapAccessors",
   "ArrayAccessors",
+  "JsonAccessors",
+  "TupleAccessors",
   "DynamicAccessors",
   "OpsFor",
   "IfRow",
