@@ -1,8 +1,8 @@
 {
   "snapshotVersion": "0.5",
   "serverVersion": "26.11.1.1",
-  "pulledAt": "2026-12-10T18:04:03Z",
-  "catalogVersion": "ba7da1bc2ac686da5b84829f49ab70a3",
+  "pulledAt": "2026-12-13T21:47:38Z",
+  "catalogVersion": "12ceeb58ff03403725f41cec7cd4ea61",
   "tables": [
     {
       "database": "chdf",
@@ -200,15 +200,15 @@
         {
           "name": "due",
           "position": 7,
-          "typeText": "Enum8('M0' = 1, 'M1A' = 2, 'M1B' = 3, 'M1C' = 4, 'M2' = 5, 'M3' = 6, 'M4' = 7, 'M5' = 8)",
-          "dtype": {"kind":"enum","bits":8,"members":[["M0",1],["M1A",2],["M1B",3],["M1C",4],["M2",5],["M3",6],["M4",7],["M5",8]]},
+          "typeText": "Enum8('M0' = 1, 'M1A' = 2, 'M1B' = 3, 'M1C' = 4, 'M2' = 5, 'M3' = 6, 'M4' = 7, 'M5' = 8, 'M6' = 9)",
+          "dtype": {"kind":"enum","bits":8,"members":[["M0",1],["M1A",2],["M1B",3],["M1C",4],["M2",5],["M3",6],["M4",7],["M5",8],["M6",9]]},
           "comment": "The milestone that cannot be closed until this row is checked. An enum, so it sorts in roadmap order.",
           "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
           "domain": {
             "list": {
               "standing": "closed",
               "sources": ["type"],
-              "values": [{"value":"M0"},{"value":"M1A"},{"value":"M1B"},{"value":"M1C"},{"value":"M2"},{"value":"M3"},{"value":"M4"},{"value":"M5"}]
+              "values": [{"value":"M0"},{"value":"M1A"},{"value":"M1B"},{"value":"M1C"},{"value":"M2"},{"value":"M3"},{"value":"M4"},{"value":"M5"},{"value":"M6"}]
             }
           }
         },

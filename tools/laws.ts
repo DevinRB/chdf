@@ -27,7 +27,7 @@ export const EVIDENCE = ["review", "fixture", "property", "proof"] as const;
 export type Evidence = (typeof EVIDENCE)[number];
 
 /** Milestones in roadmap order (spec §15). */
-export const MILESTONES = ["M0", "M1A", "M1B", "M1C", "M2", "M3", "M4", "M5"] as const;
+export const MILESTONES = ["M0", "M1A", "M1B", "M1C", "M2", "M3", "M4", "M5", "M6"] as const;
 export type Milestone = (typeof MILESTONES)[number];
 
 /** Value of "Last milestone closed" in LAWS.md. */
