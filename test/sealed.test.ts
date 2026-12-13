@@ -2441,6 +2441,79 @@ test("§11.1, §12.2, L11 [fixture]: createEndpointTransport and createSealedCli
   );
 });
 
+test("L8 [fixture]: createEndpointTransport refreshes auth.token({ forceRefresh: true }) once on 401 and createSealedClient forwards ExecOptions.queryId and traceparent (§9.2, §12.2)", async () => {
+  const tbl = tableRef("app", "events", { id: t.UInt32 });
+  const q = tbl.select("id");
+  const sealed = seal({ q }, { target: "endpoints" });
+  const rb = makeRowBinaryTwoCols([{ id: 7 } as never]).slice(0, 0);
+  const singleIntRb = new Uint8Array([
+    1,
+    1, 105, 100, // "id" (Wait: len 2 -> 2, 105, 100)
+  ]);
+  void rb;
+  void singleIntRb;
+
+  // Build valid 1-column UInt32 RowBinaryWithNamesAndTypes payload cleanly via encode/Bytes:
+  const encText = new TextEncoder();
+  const idName = encText.encode("id");
+  const idType = encText.encode("UInt32");
+  const payload = new Uint8Array(1 + 1 + idName.length + 1 + idType.length + 4);
+  let off = 0;
+  payload[off++] = 1;
+  payload[off++] = idName.length;
+  payload.set(idName, off); off += idName.length;
+  payload[off++] = idType.length;
+  payload.set(idType, off); off += idType.length;
+  new DataView(payload.buffer).setUint32(off, 7, true);
+
+  const tokenCalls: (boolean | undefined)[] = [];
+  const seenAuth: string[] = [];
+  const seenQids: string[] = [];
+  const seenTraceparents: (string | undefined)[] = [];
+  let tok = "expired-sealed-jwt";
+
+  const client = createSealedClient(sealed.manifest, {
+    url: "https://sealed.example.invalid",
+    arrow: false,
+    retry: false,
+    auth: {
+      token: (opts) => {
+        tokenCalls.push(opts?.forceRefresh);
+        if (opts?.forceRefresh) tok = "refreshed-sealed-jwt";
+        return tok;
+      },
+    },
+    fetch: (async (input, init) => {
+      const u = new URL(String(input));
+      const hdrs = init?.headers as Record<string, string>;
+      seenAuth.push(hdrs["authorization"] ?? "");
+      seenQids.push(u.searchParams.get("query_id") ?? "");
+      seenTraceparents.push(hdrs["traceparent"]);
+      if (hdrs["authorization"] === "Bearer expired-sealed-jwt") {
+        return new Response("expired", { status: 401 });
+      }
+      return new Response(payload, { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+
+  const validTp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+  const res = await client.run("q", {}, { queryId: "sealed-req-1", traceparent: validTp });
+  assert.equal(res.numRows, 1);
+  assert.deepEqual(tokenCalls, [undefined, true]);
+  assert.deepEqual(seenAuth, ["Bearer expired-sealed-jwt", "Bearer refreshed-sealed-jwt"]);
+  assert.deepEqual(seenQids, ["sealed-req-1", "sealed-req-1-r1"]);
+  assert.deepEqual(seenTraceparents, [validTp, validTp]);
+
+  await assert.rejects(
+    () => client.run("q", {}, { traceparent: "bad-tp\r\nEvil: 1" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && !e.message.includes("Evil"),
+  );
+  await assert.rejects(
+    () => client.run("q", {}, { queryId: "bad qid" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+});
+
 
 
 

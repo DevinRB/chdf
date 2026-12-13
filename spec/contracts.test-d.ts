@@ -62,6 +62,7 @@ import {
   type AnyConnection,
   type AnyFrame,
   type AnyTable,
+  type Auth,
   type CatalogSnapshot,
   type CausalCertificate,
   type ChdfError,
@@ -95,8 +96,12 @@ import {
   type Plan,
   type PlanNode,
   type PreserveCol,
+  type QueryEvent,
+  type QueryEventType,
+  type QuerySummary,
   type RequestPolicy,
   type Schema,
+  type SealedCall,
   type SemanticModel,
   type TableSemanticsOverlay,
   type SealManifest,
@@ -114,6 +119,7 @@ import {
   type TInt,
   type TimeDiffUnit,
   type TOpaque,
+  type TransportRequest,
   type TStr,
   type TTime,
   type TypeText,
@@ -1839,6 +1845,28 @@ c3Tbl.c.pair.tupleAt(3);
 const c3Collate = c3Tbl.sortBy({ by: "sym", dir: "asc", nulls: "last", collate: "en" });
 assert<Equal<typeof c3Collate, typeof c3Tbl>>();
 
+const g1ZeroArgAuth: Auth = { token: () => "tok" };
+const g1RefreshAuth: Auth = { token: async ({ forceRefresh } = {}) => (forceRefresh ? "fresh" : "cached") };
+const g1Events: QueryEvent[] = [];
+const g1ConnectOpts: ConnectOptions = {
+  url: "https://ch.example.com:8443",
+  auth: g1RefreshAuth,
+  fetch: globalThis.fetch,
+  onEvent: (ev: QueryEvent) => {
+    g1Events.push(ev);
+  },
+};
+const g1ExecOpts: ExecOptions = {
+  queryId: "req-123",
+  traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+};
+const g1Req: TransportRequest = {
+  queryId: "req-123",
+  query: null as unknown as SealedCall,
+  small: true,
+  traceparent: g1ExecOpts.traceparent,
+};
+
 export {
   b1Connect,
   b1Exec,
@@ -1867,6 +1895,11 @@ export {
   c3Tup1,
   c3Tup2,
   c3Collate,
+  g1ZeroArgAuth,
+  g1RefreshAuth,
+  g1ConnectOpts,
+  g1ExecOpts,
+  g1Req,
   forged,
   staleManifest,
   manifest,

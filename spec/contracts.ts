@@ -2692,6 +2692,10 @@ export interface ExecOptions {
   readonly headers?: Readonly<Record<string, string>>;
   /** Per-query ClickHouse settings merged over connection settings and gated by probed `changeable` permissions (§9.2, L9, decision 0134). */
   readonly settings?: Readonly<Record<string, string | number | boolean>>;
+  /** Caller-supplied ClickHouse `query_id` (`[A-Za-z0-9._-]{1,120}`; retries append `-r<n>`; decision 0146). */
+  readonly queryId?: string;
+  /** Validated lowercase W3C Trace Context `traceparent` header (`00-<32hex>-<16hex>-<2hex>`) forwarded to ClickHouse (§9.2, decision 0146). */
+  readonly traceparent?: string;
 }
 
 export interface Estimate {
@@ -3482,8 +3486,12 @@ export interface DoctorReport {
 export type Auth =
   | { readonly basic: { readonly user: string; readonly password: string } }
   | { readonly headers: { readonly user: string; readonly key: string } }
-  /** Only where the deployment accepts bearer tokens **[OPEN O-7]**. */
-  | { readonly token: () => string | Promise<string> };
+  /**
+   * Bearer token provider, only where the deployment accepts bearer tokens **[OPEN O-7]** (§9.2, §12.3).
+   * Invoked with `{ forceRefresh: true }` at most once per request after HTTP `401` (decision 0146);
+   * providers SHOULD coalesce concurrent refreshes via single-flight deduplication.
+   */
+  | { readonly token: (options?: { readonly forceRefresh?: boolean }) => string | Promise<string> };
 
 /** A sealed query invoked by its hash: parameters only, no SQL (§12.2). An optional parameter that is omitted is left out of `params` (S26). */
 export interface SealedCall {
@@ -3505,6 +3513,8 @@ export interface TransportRequest {
   readonly logComment?: string;
   /** Per-request HTTP headers merged over transport headers (§9.2, decision 0134). */
   readonly headers?: Readonly<Record<string, string>>;
+  /** Optional validated lowercase W3C Trace Context `traceparent` header forwarded on the HTTP request (§9.2, decision 0146). */
+  readonly traceparent?: string;
 }
 
 export interface TransportResponse {
@@ -3512,6 +3522,39 @@ export interface TransportResponse {
   /** Result bytes, already checked for mid-stream failure by the tiers of §9.4. */
   readonly batches: AsyncIterable<Uint8Array>;
   readonly progress?: AsyncIterable<QueryProgress>;
+}
+
+/** Lifecycle phase emitted by `ConnectOptions.onEvent` during async query execution (§9.2, decision 0146). */
+export type QueryEventType = "start" | "attempt" | "retry" | "headers" | "end" | "error";
+
+/** Parsed summary fields extracted from `X-ClickHouse-Summary` (or framed terminal progress). */
+export interface QuerySummary {
+  readonly elapsedMs?: number;
+  readonly rowsRead?: bigint;
+  readonly bytesRead?: bigint;
+}
+
+/** Structured runtime observability event emitted via `ConnectOptions.onEvent` (§9.2, decision 0146). */
+export interface QueryEvent {
+  readonly type: QueryEventType;
+  readonly queryId: string;
+  readonly planHash?: string;
+  /** 1-based attempt number when in the HTTP attempt lifecycle. */
+  readonly attempt?: number;
+  /** Wall-clock milliseconds elapsed since query execution started (`0` on `"start"`). */
+  readonly elapsedMs: number;
+  /** Encoded result wire byte count (present on `"end"`). */
+  readonly bytes?: number;
+  /** Result row count (present on `"end"`). */
+  readonly rows?: number;
+  /** Parsed server execution summary (`X-ClickHouse-Summary` or framed terminal progress). */
+  readonly summary?: QuerySummary;
+  /** HTTP status code returned by ClickHouse (when headers arrived or status error was raised). */
+  readonly httpStatus?: number;
+  /** Retry backoff delay in milliseconds (present on `"retry"`). */
+  readonly delayMs?: number;
+  /** Error instance or triggering failure (present on `"error"`, or triggering error on `"retry"`). */
+  readonly error?: unknown;
 }
 
 /**
@@ -3594,6 +3637,10 @@ export interface ConnectOptions {
   readonly headers?: Readonly<Record<string, string>>;
   /** Default ClickHouse settings applied when probed as `changeable` on the server (§9.1, §9.2, L9, decision 0134). */
   readonly settings?: Readonly<Record<string, string | number | boolean>>;
+  /** Custom Fetch implementation (e.g. `undici` agent, mTLS/CA, proxy, or instrumentation) for direct transport (§9.2, decision 0146). */
+  readonly fetch?: typeof globalThis.fetch;
+  /** Structured query execution lifecycle callback (§9.2, decision 0146). Synchronous callback exceptions are isolated and ignored. */
+  readonly onEvent?: (event: QueryEvent) => void;
 }
 
 /** One table in `chdf.info()`. */

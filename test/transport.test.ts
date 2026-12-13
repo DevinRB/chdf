@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { CatalogSnapshot, QueryProgress, Transport } from "../spec/contracts.ts";
+import type { CatalogSnapshot, QueryEvent, QueryProgress, Transport } from "../spec/contracts.ts";
 import { encodeArrowStream } from "../src/arrow.ts";
 import { versionOf } from "../src/catalog.ts";
 import { buildConnection } from "../src/connect.ts";
@@ -1449,6 +1449,538 @@ test("§11.1, L11 [fixture]: client-side maxResultBytes aborts mock and HTTP str
     { headersReadable: true, exceptionTag: true, summaryReadable: true },
   );
   assert.equal(buildDoctorReport(rwCaps).fallbacks.some((f) => f.capability === "Result budget"), false, "changeable profile has no Result budget fallback");
+});
+
+// ---- Wave G1 (decision 0146): ConnectOptions.fetch, ConnectOptions.onEvent, ExecOptions.queryId/traceparent, Cloud JWT 401 refresh ----
+
+test("L10 [fixture]: connect({ fetch }) forwards custom fetch, validates fetch/onEvent types, and preserves lazy stream purity", async () => {
+  const settings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["framing_output_format", "none", 1],
+    ["enable_http_compression", "0", 0],
+    ["wait_end_of_query", "0", 0],
+    ["log_comment", "", 0],
+  ];
+  const { mockFetch, requests } = createMockClickHouseFetch(settings);
+  let customCalls = 0;
+  const wrappedFetch: typeof globalThis.fetch = async (input, init) => {
+    customCalls++;
+    return mockFetch(input, init);
+  };
+
+  assert.throws(
+    () => connect({ url: "http://127.0.0.1:8123", fetch: "not-a-fn" as never }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => connect({ url: "http://127.0.0.1:8123", onEvent: 123 as never }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+
+  const conn = await connect({ url: "http://127.0.0.1:8123", fetch: wrappedFetch });
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const beforeCalls = customCalls;
+  const res = await conn.attach(tbl.select("n")).collect();
+  assert.equal(res.numRows, 1);
+  assert.ok(beforeCalls >= 2, "custom fetch handled probe and introspection");
+  assert.equal(customCalls, beforeCalls + 1, "custom fetch handled collect execution");
+  assert.equal(requests.length, customCalls);
+
+  // L10: stream() with queryId and traceparent does zero I/O or event dispatch until iterated.
+  const validTp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+  const events: QueryEvent[] = [];
+  const evtConn = await connect({
+    url: "http://127.0.0.1:8123",
+    fetch: wrappedFetch,
+    onEvent: (ev) => events.push(ev),
+  });
+  const countAtConnect = customCalls;
+  const iter = evtConn.attach(tbl.select("n")).stream({ queryId: "lazy-stream-1", traceparent: validTp });
+  assert.equal(customCalls, countAtConnect, "creating stream() iterator must not call fetch synchronously (L10)");
+  assert.equal(events.length, 0, "creating stream() iterator must not emit onEvent synchronously (L10)");
+  for await (const batch of iter) {
+    assert.equal(batch.numRows, 1);
+  }
+  assert.equal(customCalls, countAtConnect + 1);
+  assert.deepEqual(events.map((e) => e.type), ["start", "attempt", "headers", "end"]);
+
+  await conn.disconnect();
+  await evtConn.disconnect();
+});
+
+test("L10 [fixture]: ConnectOptions.onEvent emits start/attempt/retry/headers/end/error events across terminals and isolates observer exceptions (§9.2)", async () => {
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const rwSettings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["framing_output_format", "none", 1],
+    ["enable_http_compression", "0", 0],
+    ["wait_end_of_query", "0", 0],
+    ["log_comment", "", 0],
+    ["output_format_arrow_compression_method", "none", 1],
+  ];
+  const baseMock = createMockClickHouseFetch(rwSettings);
+
+  let mode: "ok" | "retry503" | "err500" | "network" = "ok";
+  let execCalls = 0;
+  const mockFetch: typeof globalThis.fetch = async (input, init) => {
+    const sql = typeof init?.body === "string" ? init.body : "";
+    if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+      return baseMock.mockFetch(input, init);
+    }
+    execCalls++;
+    if (mode === "network") {
+      throw new TypeError("socket hang up");
+    }
+    if (mode === "retry503" && execCalls === 1) {
+      return new Response("busy", { status: 503, headers: { "retry-after": "0" } });
+    }
+    if (mode === "err500") {
+      return new Response("Code: 62. DB::Exception: Syntax error", {
+        status: 500,
+        headers: { "x-clickhouse-exception-code": "62" },
+      });
+    }
+    if (sql.includes("DESCRIBE (")) {
+      const schemaRb = new Uint8Array([
+        2,
+        ...encodeRbString("name"),
+        ...encodeRbString("type"),
+        ...encodeRbString("String"),
+        ...encodeRbString("String"),
+        ...encodeRbString("n"),
+        ...encodeRbString("UInt32"),
+      ]);
+      return new Response(Buffer.from(schemaRb), {
+        status: 200,
+        headers: { "x-clickhouse-summary": '{"read_rows":"1","read_bytes":"4","result_rows":"1","elapsed_ns":"1000000"}' },
+      });
+    }
+    if (sql.includes("EXPLAIN ")) {
+      const expRb = encodeSingleStringPayload("explain", "Expression");
+      return new Response(Buffer.from(expRb), {
+        status: 200,
+        headers: { "x-clickhouse-summary": '{"read_rows":"0","read_bytes":"0","result_rows":"1","elapsed_ns":"500000"}' },
+      });
+    }
+    const rbPayload = encodeSingleUInt32Payload("n", 42);
+    const body = sql.includes("FORMAT ArrowStream")
+      ? encodeArrowStream(
+          decodeRowBinary(rbPayload, {
+            queryId: "mock",
+            planHash: "",
+            complete: true,
+            order: "arbitrary",
+            approximate: [],
+            cache: "none",
+            advice: [],
+            ledger: { laws: [], entries: [] },
+          }),
+        )
+      : rbPayload;
+    return new Response(Buffer.from(body), {
+      status: 200,
+      headers: {
+        "x-clickhouse-summary": '{"read_rows":"10","read_bytes":"40","result_rows":"1","elapsed_ns":"2500000"}',
+      },
+    });
+  };
+
+  const events: QueryEvent[] = [];
+  const conn = await connect({
+    url: "http://127.0.0.1:8123",
+    fetch: mockFetch,
+    retry: { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 5 },
+    onEvent: (ev) => events.push(ev),
+  });
+
+  // 0. Zero connect() probing/introspection events leaked into onEvent.
+  assert.equal(events.length, 0, "connect() probing and introspection must not emit query events");
+
+  // 1. Normal execution: start -> attempt -> headers -> end with planHash, summary, bytes, rows, elapsedMs.
+  const frame = conn.attach(tbl.select("n"));
+  const expectedHash = frame.sql().planHash;
+  const res = await frame.collect({ queryId: "obs-ok-1" });
+  assert.equal(res.numRows, 1);
+  assert.deepEqual(events.map((e) => e.type), ["start", "attempt", "headers", "end"]);
+  assert.equal(events[0]!.queryId, "obs-ok-1");
+  assert.equal(events[0]!.planHash, expectedHash);
+  assert.equal(events[0]!.elapsedMs, 0);
+  assert.equal(events[1]!.attempt, 1);
+  assert.equal(events[2]!.httpStatus, 200);
+  assert.deepEqual(events[2]!.summary, { elapsedMs: 2.5, rowsRead: 10n, bytesRead: 40n });
+  assert.equal(events[3]!.httpStatus, 200);
+  assert.equal(events[3]!.rows, 1);
+  assert.ok((events[3]!.bytes ?? 0) > 0);
+  assert.deepEqual(events[3]!.summary, { elapsedMs: 2.5, rowsRead: 10n, bytesRead: 40n });
+  assert.ok(events[3]!.elapsedMs >= 0);
+
+  // 2. Retry on HTTP 503: start -> attempt -> retry (503) -> attempt (-r1) -> headers -> end.
+  events.length = 0;
+  execCalls = 0;
+  mode = "retry503";
+  await frame.collect({ queryId: "obs-retry-1" });
+  assert.deepEqual(events.map((e) => e.type), ["start", "attempt", "retry", "attempt", "headers", "end"]);
+  assert.equal(events[1]!.queryId, "obs-retry-1");
+  assert.equal(events[1]!.attempt, 1);
+  assert.equal(events[2]!.httpStatus, 503);
+  assert.equal(events[2]!.delayMs, 0);
+  assert.equal(events[3]!.queryId, "obs-retry-1-r1");
+  assert.equal(events[3]!.attempt, 2);
+  assert.equal(events[5]!.queryId, "obs-retry-1-r1");
+  assert.equal(events[5]!.attempt, 2);
+
+  // 3. HTTP 500 server exception: start -> attempt -> headers (500) -> error (ChdfError, httpStatus: 500).
+  events.length = 0;
+  execCalls = 0;
+  mode = "err500";
+  await assert.rejects(() => frame.collect({ queryId: "obs-err-1" }), (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER");
+  assert.deepEqual(events.map((e) => e.type), ["start", "attempt", "headers", "error"]);
+  assert.equal(events[3]!.httpStatus, 500);
+  assert.ok(events[3]!.error instanceof ChdfError && events[3]!.error.code === "E-SERVER");
+
+  // 4. Network error (retry disabled): start -> attempt -> error (E-NETWORK).
+  events.length = 0;
+  execCalls = 0;
+  mode = "network";
+  const noRetryConn = await connect({
+    url: "http://127.0.0.1:8123",
+    fetch: mockFetch,
+    retry: false,
+    onEvent: (ev) => events.push(ev),
+  });
+  await assert.rejects(
+    () => noRetryConn.attach(tbl.select("n")).collect({ queryId: "obs-net-1" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-NETWORK",
+  );
+  assert.deepEqual(events.map((e) => e.type), ["start", "attempt", "error"]);
+  assert.ok(events[2]!.error instanceof ChdfError && events[2]!.error.code === "E-NETWORK");
+  await noRetryConn.disconnect();
+
+  // 5. Other terminals (scalar, schema, explain, toArrow) emit clean lifecycle events + early stream close emits error.
+  mode = "ok";
+  events.length = 0;
+  assert.equal(await frame.scalar("n", { queryId: "obs-scalar-1" }), 42);
+  assert.deepEqual(events.map((e) => e.type), ["start", "attempt", "headers", "end"]);
+  assert.equal(events[0]!.queryId, "obs-scalar-1");
+
+  events.length = 0;
+  const cols = await conn.attach(tbl.select("n")).schema({ queryId: "obs-schema-1" });
+  assert.equal(cols.length, 1);
+  assert.deepEqual(events.map((e) => e.type), ["start", "attempt", "headers", "end"]);
+  assert.equal(events[0]!.queryId, "obs-schema-1");
+
+  events.length = 0;
+  const plan = await frame.explain({ queryId: "obs-explain-1" });
+  assert.match(plan, /Expression/);
+  assert.deepEqual(events.map((e) => e.type), ["start", "attempt", "headers", "end"]);
+  assert.equal(events[0]!.queryId, "obs-explain-1");
+
+  events.length = 0;
+  const arrowBytes = await frame.toArrow({ queryId: "obs-arrow-1" });
+  assert.ok(arrowBytes.byteLength > 0);
+  assert.deepEqual(events.map((e) => e.type), ["start", "attempt", "headers", "end"]);
+
+  // Early stream break closes with E-ABORTED error event rather than dangling start.
+  events.length = 0;
+  for await (const _batch of frame.stream({ queryId: "obs-break-1" })) {
+    break;
+  }
+  assert.deepEqual(events.map((e) => e.type), ["start", "attempt", "headers", "error"]);
+  const breakEv = events.at(-1);
+  assert.ok(breakEv?.error instanceof ChdfError && breakEv.error.code === "E-ABORTED");
+
+  // 6. Observer exceptions are caught and isolated without failing execution.
+  const throwingConn = await connect({
+    url: "http://127.0.0.1:8123",
+    fetch: mockFetch,
+    onEvent: () => {
+      throw new Error("boom inside telemetry hook");
+    },
+  });
+  const okAfterThrow = await throwingConn.attach(tbl.select("n")).collect();
+  assert.equal(okAfterThrow.numRows, 1);
+  await throwingConn.disconnect();
+  await conn.disconnect();
+});
+
+test("L8 [fixture]: ExecOptions.queryId and W3C traceparent validation, retry suffixes, cache non-fragmentation, and L8 injection safety (§9.2)", async () => {
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const settings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["framing_output_format", "none", 1],
+    ["enable_http_compression", "0", 0],
+    ["wait_end_of_query", "0", 0],
+    ["log_comment", "", 0],
+  ];
+  const baseMock = createMockClickHouseFetch(settings);
+  const seenHeaders: Record<string, string>[] = [];
+  const seenQueryIds: string[] = [];
+  let failOnce503 = false;
+
+  const captureFetch: typeof globalThis.fetch = async (input, init) => {
+    const parsed = new URL(String(input));
+    const sql = typeof init?.body === "string" ? init.body : "";
+    const isMeta = sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns");
+    if (!isMeta) {
+      seenQueryIds.push(parsed.searchParams.get("query_id") ?? "");
+      seenHeaders.push({ ...(init?.headers as Record<string, string>) });
+      if (failOnce503) {
+        failOnce503 = false;
+        return new Response("try again", { status: 503, headers: { "retry-after": "0" } });
+      }
+    }
+    return baseMock.mockFetch(input, init);
+  };
+
+  const conn = await connect({
+    url: "http://127.0.0.1:8123",
+    fetch: captureFetch,
+    retry: { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 5 },
+  });
+
+  const validTp1 = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+  const validTp2 = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-00";
+  const cachedFrame = conn.attach(tbl.select("n")).cached("60s");
+
+  // Retry still appends -r1 to caller queryId and preserves traceparent header.
+  failOnce503 = true;
+  const t1 = await cachedFrame.collect({ queryId: "Trace_Req-1.0", traceparent: validTp1 });
+  assert.deepEqual(seenQueryIds, ["Trace_Req-1.0", "Trace_Req-1.0-r1"]);
+  assert.equal(seenHeaders[0]!["traceparent"], validTp1);
+  assert.equal(seenHeaders[1]!["traceparent"], validTp1);
+  assert.equal(t1.meta.queryId, "Trace_Req-1.0");
+  assert.equal(t1.meta.cache, "none");
+
+  // Varying queryId or traceparent does NOT fragment memory cache.
+  const t2 = await cachedFrame.collect({ queryId: "Trace_Req-2.0", traceparent: validTp2 });
+  assert.equal(t2.meta.cache, "memory");
+  assert.equal(seenQueryIds.length, 2, "second cached call must hit memory cache without extra HTTP call");
+
+  // Uncached scalar forwards both queryId and traceparent.
+  const scalarVal = await conn.attach(tbl.select("n")).scalar("n", { queryId: "scalar-qid-9", traceparent: validTp2 });
+  assert.equal(scalarVal, 42);
+  assert.equal(seenQueryIds[2], "scalar-qid-9");
+  assert.equal(seenHeaders[2]!["traceparent"], validTp2);
+
+  // L8: invalid/CRLF/malformed queryId and traceparent values are rejected cleanly with E-TYPE without echoing unsafe payloads.
+  const badQueryIds = ["", "has space", "id\r\nX-Evil: 1", "id?x=1", "a/b", "q".repeat(121)];
+  for (const badQid of badQueryIds) {
+    await assert.rejects(
+      () => conn.attach(tbl.select("n")).collect({ queryId: badQid }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && !e.message.includes("X-Evil"),
+    );
+  }
+  const badTraceparents = [
+    "",
+    "00-abc-def-01",
+    "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+    "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+    "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+    `${validTp1}\r\nX-Inject: 1`,
+    `${validTp1}\0`,
+  ];
+  for (const badTp of badTraceparents) {
+    await assert.rejects(
+      () => conn.attach(tbl.select("n")).collect({ traceparent: badTp }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && !e.message.includes("X-Inject"),
+    );
+  }
+  await conn.disconnect();
+});
+
+test("L8 [fixture]: Cloud JWT 401 refresh invokes token({ forceRefresh: true }) at most once and never retries static credentials (§9.2)", async () => {
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const rwSettings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["framing_output_format", "none", 1],
+    ["enable_http_compression", "0", 0],
+    ["wait_end_of_query", "0", 0],
+    ["log_comment", "", 0],
+  ];
+  const baseMock = createMockClickHouseFetch(rwSettings);
+
+  // 1. Token auth returning stale JWT on first call -> 401 triggers single token({ forceRefresh: true }) retry (even with retry: false).
+  const tokenCalls: (boolean | undefined)[] = [];
+  const authHeadersSeen: string[] = [];
+  const queryIdsSeen: string[] = [];
+  let rejectWith401 = false;
+  const jwtFetch: typeof globalThis.fetch = async (input, init) => {
+    const parsed = new URL(String(input));
+    const sql = typeof init?.body === "string" ? init.body : "";
+    const hdrs = init?.headers as Record<string, string>;
+    const authHdr = hdrs["authorization"] ?? "";
+    const isMeta = sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns");
+    if (!isMeta) {
+      authHeadersSeen.push(authHdr);
+      queryIdsSeen.push(parsed.searchParams.get("query_id") ?? "");
+      if (rejectWith401 && authHdr === "Bearer stale-jwt") {
+        return new Response("Authentication failed: JWT expired", { status: 401 });
+      }
+    }
+    return baseMock.mockFetch(input, init);
+  };
+
+  let currentToken = "stale-jwt";
+  const events: QueryEvent[] = [];
+  const jwtConn = await connect({
+    url: "https://cloud.clickhouse.invalid:8443",
+    retry: false,
+    auth: {
+      token: (opts) => {
+        tokenCalls.push(opts?.forceRefresh);
+        if (opts?.forceRefresh) currentToken = "fresh-jwt";
+        return currentToken;
+      },
+    },
+    fetch: jwtFetch,
+    onEvent: (ev) => events.push(ev),
+  });
+
+  // Initial connect probe called token() with no forceRefresh flag (undefined).
+  assert.ok(tokenCalls.every((v) => v === undefined));
+  tokenCalls.length = 0;
+
+  rejectWith401 = true;
+  const tblRes = await jwtConn.attach(tbl.select("n")).collect({ queryId: "jwt-q1" });
+  assert.equal(tblRes.numRows, 1);
+  assert.deepEqual(tokenCalls, [undefined, true], "initial attempt omits forceRefresh, 401 refresh passes { forceRefresh: true }");
+  assert.deepEqual(authHeadersSeen, ["Bearer stale-jwt", "Bearer fresh-jwt"]);
+  assert.deepEqual(queryIdsSeen, ["jwt-q1", "jwt-q1-r1"]);
+  assert.deepEqual(events.map((e) => e.type), ["start", "attempt", "retry", "attempt", "headers", "end"]);
+  assert.equal(events[2]!.httpStatus, 401);
+  assert.equal(events[2]!.delayMs, 0);
+  await jwtConn.disconnect();
+
+  // 2. Persistent 401 even after forced refresh fails after ONE retry (zero infinite loops!).
+  const permCalls: (boolean | undefined)[] = [];
+  let permHttpCount = 0;
+  const always401Fetch: typeof globalThis.fetch = async (input, init) => {
+    const sql = typeof init?.body === "string" ? init.body : "";
+    if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+      return baseMock.mockFetch(input, init);
+    }
+    permHttpCount++;
+    return new Response("Code: 516. DB::Exception: Invalid JWT token", {
+      status: 401,
+      headers: { "x-clickhouse-exception-code": "516" },
+    });
+  };
+  const permConn = await connect({
+    url: "https://cloud.clickhouse.invalid:8443",
+    auth: {
+      token: (opts) => {
+        permCalls.push(opts?.forceRefresh);
+        return opts?.forceRefresh ? "still-bad" : "initial-bad";
+      },
+    },
+    fetch: always401Fetch,
+  });
+  permCalls.length = 0;
+  permHttpCount = 0;
+  await assert.rejects(
+    () => permConn.attach(tbl.select("n")).collect({ queryId: "jwt-perm-401" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER" && e.httpStatus === 401 && e.retryable === false,
+  );
+  assert.equal(permHttpCount, 2, "must perform at most one 401 refresh retry before failing");
+  assert.deepEqual(permCalls, [undefined, true]);
+  await permConn.disconnect();
+
+  // 3. Static basic and headers auth NEVER retry on 401.
+  for (const staticAuth of [
+    { basic: { user: "alice", password: "wrong" } },
+    { headers: { user: "alice", key: "wrong" } },
+  ] as const) {
+    let staticHttpCalls = 0;
+    const static401Fetch: typeof globalThis.fetch = async (input, init) => {
+      const sql = typeof init?.body === "string" ? init.body : "";
+      if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+        return baseMock.mockFetch(input, init);
+      }
+      staticHttpCalls++;
+      return new Response("Code: 516. DB::Exception: Authentication failed", {
+        status: 401,
+        headers: { "x-clickhouse-exception-code": "516" },
+      });
+    };
+    const staticConn = await connect({
+      url: "https://cloud.clickhouse.invalid:8443",
+      auth: staticAuth,
+      retry: { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 5 },
+      fetch: static401Fetch,
+    });
+    await assert.rejects(
+      () => staticConn.attach(tbl.select("n")).collect(),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER" && e.httpStatus === 401,
+    );
+    assert.equal(staticHttpCalls, 1, "static auth credentials must never retry on 401");
+    await staticConn.disconnect();
+  }
+});
+
+test("L8 [fixture]: live ClickHouse executes ExecOptions.queryId and W3C traceparent and records system.opentelemetry_span_log (§9.2)", async () => {
+  const liveUrl = process.env["CHDF_ENGINE_URL"] ?? "http://127.0.0.1:28123";
+  let reachable = false;
+  try {
+    const ping = await fetch(`${liveUrl}/ping`);
+    reachable = ping.ok;
+  } catch {
+    reachable = false;
+  }
+  if (!reachable) return;
+
+  const events: QueryEvent[] = [];
+  let seenTraceparent: string | undefined;
+  const liveFetch: typeof globalThis.fetch = async (input, init) => {
+    const hdrs = init?.headers as Record<string, string> | undefined;
+    if (hdrs?.["traceparent"]) seenTraceparent = hdrs["traceparent"];
+    return globalThis.fetch(input, init);
+  };
+
+  const conn = await connect({
+    url: liveUrl,
+    fetch: liveFetch,
+    onEvent: (ev) => events.push(ev),
+  });
+  try {
+    const numTbl = conn.attach(tableRef("system", "numbers", { number: t.UInt64 }));
+    assert.equal(events.length, 0, "connect() must not emit events");
+    const customQid = `chdf-g1-live-${Date.now()}`;
+    const traceHex = "4bf92f3577b34da6a3ce929d0e0e4736";
+    const traceparent = `00-${traceHex}-00f067aa0ba902b7-01`;
+
+    const res = await numTbl
+      .filter((r) => r.number.lt(5))
+      .select("number")
+      .sortBy("number")
+      .collect({ queryId: customQid, traceparent });
+
+    assert.equal(res.numRows, 5);
+    assert.equal(res.meta.queryId, customQid);
+    assert.equal(seenTraceparent, traceparent);
+    assert.deepEqual(events.map((e) => e.type), ["start", "attempt", "headers", "end"]);
+    assert.equal(events[3]!.queryId, customQid);
+    assert.equal(events[3]!.rows, 5);
+    assert.ok((events[3]!.bytes ?? 0) > 0);
+    assert.equal(events[3]!.httpStatus, 200);
+
+    // Flush system logs and confirm ClickHouse recorded both query_id and W3C trace_id span.
+    const flushRes = await fetch(`${liveUrl}/`, { method: "POST", body: "SYSTEM FLUSH LOGS" });
+    assert.equal(flushRes.ok, true);
+    const spanRes = await fetch(
+      `${liveUrl}/?query=${encodeURIComponent(
+        `SELECT count() FROM system.opentelemetry_span_log WHERE attribute['clickhouse.query_id'] = '${customQid}'`,
+      )}`,
+    );
+    assert.equal(spanRes.ok, true);
+    const spanCount = Number((await spanRes.text()).trim());
+    assert.ok(spanCount >= 1, `expected ClickHouse system.opentelemetry_span_log entry for ${customQid}`);
+    const qlogRes = await fetch(
+      `${liveUrl}/?query=${encodeURIComponent(
+        `SELECT count() FROM system.query_log WHERE query_id = '${customQid}' AND type = 'QueryFinish'`,
+      )}`,
+    );
+    assert.equal(qlogRes.ok, true);
+    assert.ok(Number((await qlogRes.text()).trim()) >= 1, `expected ClickHouse system.query_log entry for ${customQid}`);
+  } finally {
+    await conn.disconnect();
+  }
 });
 
 

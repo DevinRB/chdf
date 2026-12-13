@@ -1,9 +1,43 @@
 // Shared zero-dependency HTTP wire resilience helpers (§9.4, decisions 0134 & 0135).
 // Imported by both `src/transport.ts` and `src/sealed.ts` with zero compiler, Arrow, or Node imports.
 
-import type { FixedDurationInput, GuardMode, NodePath, QueryBudget, SourceMapEntry } from "../spec/contracts.ts";
+import type { FixedDurationInput, GuardMode, NodePath, QueryBudget, QueryEvent, QuerySummary, SourceMapEntry } from "../spec/contracts.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { given } from "./takes.ts";
+
+const QUERY_ID_RE = /^[A-Za-z0-9._-]{1,120}$/;
+const TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/;
+const ZERO_TRACE_ID = "00000000000000000000000000000000";
+const ZERO_PARENT_ID = "0000000000000000";
+
+/** Validate caller-supplied `ExecOptions.queryId` cleanly (L8, leaving room for `-r<n>` retry suffixes). */
+export function validateQueryId(raw: unknown, label = "queryId"): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string" || !QUERY_ID_RE.test(raw)) {
+    fail("E-TYPE", `${label} must be 1-120 ASCII characters matching [A-Za-z0-9._-].`);
+  }
+  return raw;
+}
+
+/** Validate W3C Trace Context v00 `traceparent` strictly against CR/LF/NUL/malformed tokens (L8). */
+export function validateTraceparent(raw: unknown, label = "traceparent"): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw === "string") {
+    const m = TRACEPARENT_RE.exec(raw);
+    if (m && m[1] !== ZERO_TRACE_ID && m[2] !== ZERO_PARENT_ID) return raw;
+  }
+  fail("E-TYPE", `${label} must be a lowercase W3C traceparent header ("00-<32hex>-<16hex>-<2hex>") with non-zero trace and parent IDs.`);
+}
+
+/** Invoke an observability hook while isolating any synchronous observer exceptions. */
+export function emitEvent(onEvent: ((event: QueryEvent) => void) | undefined, event: QueryEvent): void {
+  if (!onEvent) return;
+  try {
+    onEvent(Object.freeze(event));
+  } catch {
+    // Isolate observer exceptions so telemetry hooks never disrupt query execution.
+  }
+}
 
 const BUDGET_KEYS = [
   "maxScanRows",
@@ -66,6 +100,22 @@ export function attachRequestLimits(req: object, limits: RequestResultLimits): v
 
 export function getRequestLimits(req: object): RequestResultLimits | undefined {
   return requestLimits.get(req);
+}
+
+export interface TransportRequestObserver {
+  readonly onAttempt?: (info: { readonly queryId: string; readonly attempt: number }) => void;
+  readonly onRetry?: (info: { readonly queryId: string; readonly attempt: number; readonly delayMs: number; readonly httpStatus?: number; readonly error?: unknown }) => void;
+  readonly onHeaders?: (info: { readonly queryId: string; readonly attempt: number; readonly httpStatus: number; readonly summary?: QuerySummary }) => void;
+}
+
+const requestObservers = new WeakMap<object, TransportRequestObserver>();
+
+export function attachRequestObserver(req: object, observer: TransportRequestObserver): void {
+  requestObservers.set(req, observer);
+}
+
+export function getRequestObserver(req: object): TransportRequestObserver | undefined {
+  return requestObservers.get(req);
 }
 
 export function resultBytesBudgetError(received: number, limit: number): ChdfError {

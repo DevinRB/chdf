@@ -112,4 +112,6 @@ accurateCastOrNull
 quantileExactInclusiveOrNull
 # ClickHouse MergeTree setting cited in spec/spec.md §12.5 (decision 0143).
 allow_nullable_key
+# ClickHouse telemetry table cited in spec/spec.md §9.2 (decision 0146).
+opentelemetry_span_log
 
