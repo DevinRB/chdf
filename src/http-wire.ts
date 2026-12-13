@@ -1,9 +1,88 @@
 // Shared zero-dependency HTTP wire resilience helpers (§9.4, decisions 0134 & 0135).
 // Imported by both `src/transport.ts` and `src/sealed.ts` with zero compiler, Arrow, or Node imports.
 
-import type { FixedDurationInput } from "../spec/contracts.ts";
+import type { FixedDurationInput, GuardMode, QueryBudget } from "../spec/contracts.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { given } from "./takes.ts";
+
+const BUDGET_KEYS = [
+  "maxScanRows",
+  "discoveryRows",
+  "discoveryTables",
+  "maxScanBytes",
+  "maxSeconds",
+  "maxResultRows",
+  "maxResultBytes",
+  "guardMode",
+  "onUnknown",
+] as const;
+
+const GUARD_MODES: readonly GuardMode[] = ["auto", "preflight", "server"];
+const ON_UNKNOWN = ["allow", "confirm", "deny"] as const;
+
+const posInt = (v: unknown, what: string): number =>
+  typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : fail("E-TYPE", `${what} must be a positive integer, got ${String(v)}.`);
+
+/** Validate a `QueryBudget` record strictly against spec §11.1 and issue #154. */
+export function validateBudget(raw: unknown): QueryBudget {
+  const obj = given(raw, "budget", ...BUDGET_KEYS);
+  const out: Record<string, unknown> = {};
+  if (obj["maxScanRows"] !== undefined) out["maxScanRows"] = posInt(obj["maxScanRows"], "budget.maxScanRows");
+  if (obj["discoveryRows"] !== undefined) out["discoveryRows"] = posInt(obj["discoveryRows"], "budget.discoveryRows");
+  if (obj["discoveryTables"] !== undefined) out["discoveryTables"] = posInt(obj["discoveryTables"], "budget.discoveryTables");
+  if (obj["maxScanBytes"] !== undefined) out["maxScanBytes"] = posInt(obj["maxScanBytes"], "budget.maxScanBytes");
+  if (obj["maxSeconds"] !== undefined) {
+    const s = obj["maxSeconds"];
+    if (typeof s !== "number" || !Number.isFinite(s) || s <= 0) fail("E-TYPE", `budget.maxSeconds must be a positive number, got ${String(s)}.`);
+    out["maxSeconds"] = s;
+  }
+  if (obj["maxResultRows"] !== undefined) out["maxResultRows"] = posInt(obj["maxResultRows"], "budget.maxResultRows");
+  if (obj["maxResultBytes"] !== undefined) out["maxResultBytes"] = posInt(obj["maxResultBytes"], "budget.maxResultBytes");
+  if (obj["guardMode"] !== undefined) {
+    const m = obj["guardMode"] as GuardMode;
+    if (!GUARD_MODES.includes(m)) fail("E-TYPE", `budget.guardMode must be ${GUARD_MODES.join(" | ")}, got ${String(m)}.`);
+    out["guardMode"] = m;
+  }
+  if (obj["onUnknown"] !== undefined) {
+    const u = obj["onUnknown"] as (typeof ON_UNKNOWN)[number];
+    if (!ON_UNKNOWN.includes(u)) fail("E-TYPE", `budget.onUnknown must be ${ON_UNKNOWN.join(" | ")}, got ${String(u)}.`);
+    out["onUnknown"] = u;
+  }
+  return Object.freeze(out) as QueryBudget;
+}
+
+export interface RequestResultLimits {
+  readonly maxResultBytes?: number;
+  readonly maxResultRows?: number;
+}
+
+const requestLimits = new WeakMap<object, RequestResultLimits>();
+
+export function attachRequestLimits(req: object, limits: RequestResultLimits): void {
+  if (limits.maxResultBytes !== undefined || limits.maxResultRows !== undefined) {
+    requestLimits.set(req, limits);
+  }
+}
+
+export function getRequestLimits(req: object): RequestResultLimits | undefined {
+  return requestLimits.get(req);
+}
+
+export function resultBytesBudgetError(received: number, limit: number): ChdfError {
+  return new ChdfError("E-BUDGET", `Result size (${received} bytes) exceeds budget.maxResultBytes (${limit} bytes).`, {
+    suggestion: "Add filters, select fewer columns, add a limit(), or raise budget.maxResultBytes.",
+  });
+}
+
+export function failResultBytesBudget(received: number, limit: number): never {
+  throw resultBytesBudgetError(received, limit);
+}
+
+export function failResultRowsBudget(received: number, limit: number): never {
+  fail("E-BUDGET", `Result row count (${received} rows) exceeds budget.maxResultRows (${limit} rows).`, {
+    suggestion: "Add filters, add a limit(), or raise budget.maxResultRows.",
+  });
+}
 
 let latin1Dec: TextDecoder | undefined;
 let utf8Dec: TextDecoder | undefined;

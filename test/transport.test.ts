@@ -2,11 +2,13 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { QueryProgress } from "../spec/contracts.ts";
+import type { CatalogSnapshot, QueryProgress, Transport } from "../spec/contracts.ts";
 import { encodeArrowStream } from "../src/arrow.ts";
+import { versionOf } from "../src/catalog.ts";
+import { buildConnection } from "../src/connect.ts";
 import { ChdfError, connect, t, tableRef } from "../src/index.ts";
 import { readChunkWithIdleTimeout, randomQueryId } from "../src/http-wire.ts";
-import { PROBE_SQL } from "../src/probe.ts";
+import { PROBE_SQL, buildCapabilities, buildDoctorReport, defaultCapabilities } from "../src/probe.ts";
 import { decodeRowBinary } from "../src/rowbinary.ts";
 import {
   createDirectTransport,
@@ -1211,8 +1213,242 @@ test("L8 [property]: #452 generated query_id values carry >=96 bits of crypto.ge
     Date.now = realDateNow;
     Math.random = realRandom;
     if (uuidDesc) Object.defineProperty(cryptoObj, "randomUUID", uuidDesc);
+    else delete (cryptoObj as unknown as Record<string, unknown>)["randomUUID"];
     if (getRandomValuesDesc) Object.defineProperty(cryptoObj, "getRandomValues", getRandomValuesDesc);
+    else delete (cryptoObj as unknown as Record<string, unknown>)["getRandomValues"];
   }
+});
+
+test("§11.1, L11 [fixture]: client-side maxResultBytes aborts mock and HTTP streams immediately without consuming remaining chunks, enforces budgets under readonly profiles, and reports client-enforced in doctor()", async () => {
+  const emptySnap: CatalogSnapshot = {
+    snapshotVersion: "0.5",
+    serverVersion: "26.11.7.10",
+    pulledAt: "2026-12-13T00:00:00Z",
+    catalogVersion: versionOf([]),
+    tables: [],
+    dictionaries: [],
+  };
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const arrowPayload = makeArrowBytes([1, 2, 3, 4, 5, 6, 7, 8]);
+  const rbPayload = new Uint8Array([
+    1,
+    ...encodeRbString("n"),
+    ...encodeRbString("UInt32"),
+    ...Array.from({ length: 32 }, (_, i) => (i % 4 === 0 ? (i >> 2) + 1 : 0)),
+  ]);
+
+  // 1. Mock streaming transport emitting 20 chunks: exceeds maxResultBytes on chunk 2 -> aborts immediately without consuming chunks 3..20.
+  for (const codec of ["arrow_uncompressed", "row_binary"] as const) {
+    let chunksPulled = 0;
+    let generatorClosed = false;
+    const mockTr: Transport = {
+      kind: "mock",
+      probe: async () => ({ capabilities: defaultCapabilities({ codec }) }),
+      execute: async () => ({
+        codec,
+        batches: (async function* () {
+          try {
+            for (let i = 0; i < 20; i++) {
+              chunksPulled++;
+              yield new Uint8Array(600).fill(i + 1);
+            }
+          } finally {
+            generatorClosed = true;
+          }
+        })(),
+      }),
+    };
+    const mockConn = buildConnection(emptySnap, defaultCapabilities({ codec }), mockTr);
+    const f = mockConn.attach(tbl.select("n"));
+
+    await assert.rejects(
+      () => f.collect({ budget: { maxResultBytes: 1000 } }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET" && /maxResultBytes/.test(e.message),
+    );
+    assert.equal(chunksPulled, 2, `collect(${codec}) must abort after chunk 2 (1200 > 1000), pulled ${chunksPulled}`);
+    assert.equal(generatorClosed, true, `collect(${codec}) must close batch async iterator on E-BUDGET`);
+
+    chunksPulled = 0;
+    generatorClosed = false;
+    await assert.rejects(
+      async () => {
+        for await (const _batch of f.stream({ budget: { maxResultBytes: 1000 } })) {
+          /* drain */
+        }
+      },
+      (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET" && /maxResultBytes/.test(e.message),
+    );
+    assert.equal(chunksPulled, 2, `stream(${codec}) must abort after chunk 2, pulled ${chunksPulled}`);
+    assert.equal(generatorClosed, true, `stream(${codec}) must close batch async iterator on E-BUDGET`);
+  }
+
+  // 2. Direct HTTP transport (ReadableStream) aborts & cancels reader immediately across Tier A (buffered), Tier B (framed), and Tier C (raw ArrowStream).
+  const readonlySettings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["framing_output_format", "none", 0],
+    ["enable_http_compression", "0", 0],
+    ["wait_end_of_query", "0", 1],
+    ["max_result_rows", "0", 1],
+    ["max_result_bytes", "0", 1],
+    ["result_overflow_mode", "throw", 1],
+    ["cancel_http_readonly_queries_on_client_close", "0", 1],
+    ["readonly", "1", 1],
+  ];
+  const baseMock = createMockClickHouseFetch(readonlySettings);
+
+  for (const mode of ["buffered", "streaming", "framed"] as const) {
+    let pulled = 0;
+    let cancelled = false;
+    let killQueries = 0;
+    const seenParams: URLSearchParams[] = [];
+
+    const streamFetch: typeof globalThis.fetch = async (input, init) => {
+      const parsed = new URL(String(input));
+      const sqlText = typeof init?.body === "string" ? init.body : "";
+      if (sqlText.includes("system.settings")) return baseMock.mockFetch(input, init);
+      if (sqlText.startsWith("KILL QUERY")) {
+        killQueries++;
+        return new Response("", { status: 200 });
+      }
+      seenParams.push(parsed.searchParams);
+
+      // Enforce readonly=1: server rejects any unchangeable setting with Code 164.
+      for (const [k] of parsed.searchParams.entries()) {
+        if (k === "max_result_rows" || k === "max_result_bytes" || k === "result_overflow_mode") {
+          return new Response(`Code: 164. DB::Exception: Cannot modify '${k}' setting in readonly mode.`, {
+            status: 500,
+            headers: { "x-clickhouse-exception-code": "164" },
+          });
+        }
+      }
+
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (pulled >= 50) {
+            controller.close();
+            return;
+          }
+          pulled++;
+          if (mode === "framed") {
+            const rawChunk = new Uint8Array(600).fill(pulled);
+            const line = JSON.stringify({ packet: "data", data: Buffer.from(rawChunk).toString("base64") }) + "\n";
+            controller.enqueue(enc.encode(line));
+          } else {
+            controller.enqueue(new Uint8Array(600).fill(pulled));
+          }
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, { status: 200, headers: { "x-clickhouse-query-id": parsed.searchParams.get("query_id") ?? "q" } });
+    };
+
+    const tr = createDirectTransport({ url: "https://readonly.clickhouse.invalid", retry: false, fetch: streamFetch });
+    const probed = await tr.probe();
+    const conn = buildConnection(emptySnap, probed.capabilities, tr);
+    const f = conn.attach(tbl.select("n"));
+    const opts =
+      mode === "framed"
+        ? { budget: { maxResultBytes: 1000 }, onProgress: () => {} }
+        : { budget: { maxResultBytes: 1000 } };
+
+    await assert.rejects(
+      () => (mode === "streaming" ? (async () => { for await (const _ of f.stream(opts)) {} })() : f.collect(opts)),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET",
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(cancelled, true, `${mode}: ReadableStream must be cancelled when maxResultBytes is exceeded`);
+    assert.equal(pulled, 2, `${mode}: must stop after chunk 2 (1200 > 1000), pulled ${pulled}`);
+    assert.equal(seenParams.every((p) => !p.has("max_result_bytes") && !p.has("max_result_rows")), true, `${mode}: must not send readonly settings`);
+    assert.ok(killQueries >= 1, `${mode}: aborting on E-BUDGET triggers KILL QUERY under kill-query cancel mode`);
+  }
+
+  // 3. Framed JSONEachPacketBase64 counts decoded payload bytes (900-byte payload passes maxResultBytes: 1000 even though base64 wire is ~1250 B).
+  const framedFitFetch: typeof globalThis.fetch = async (input, init) => {
+    const sqlText = typeof init?.body === "string" ? init.body : "";
+    if (sqlText.includes("system.settings")) return baseMock.mockFetch(input, init);
+    const part1 = arrowPayload.subarray(0, Math.min(400, arrowPayload.length));
+    const part2 = arrowPayload.subarray(part1.length);
+    const framedLines = [
+      ...(part1.length ? [JSON.stringify({ packet: "data", data: Buffer.from(part1).toString("base64") })] : []),
+      ...(part2.length ? [JSON.stringify({ packet: "data", data: Buffer.from(part2).toString("base64") })] : []),
+      JSON.stringify({ packet: "progress", progress: { read_rows: "8", read_bytes: "32", result_rows: "8", elapsed_ns: "1000" } }),
+    ].join("\n") + "\n";
+    return new Response(enc.encode(framedLines), { status: 200 });
+  };
+  const fitTr = createDirectTransport({ url: "https://readonly.clickhouse.invalid", retry: false, fetch: framedFitFetch });
+  const fitProbe = await fitTr.probe();
+  const fitConn = buildConnection(emptySnap, fitProbe.capabilities, fitTr);
+  const fitTbl = await fitConn.attach(tbl.select("n")).collect({
+    budget: { maxResultBytes: arrowPayload.byteLength + 10 },
+    onProgress: () => {},
+  });
+  assert.equal(fitTbl.numRows, 8);
+
+  // 4. Server error responses (HTTP >= 400) are NOT masked as E-BUDGET even under tiny maxResultBytes.
+  const errFetch: typeof globalThis.fetch = async (input, init) => {
+    const sqlText = typeof init?.body === "string" ? init.body : "";
+    if (sqlText.includes("system.settings")) return baseMock.mockFetch(input, init);
+    return new Response("Code: 62. DB::Exception: Syntax error in query: " + "x".repeat(200), {
+      status: 400,
+      headers: { "x-clickhouse-exception-code": "62", "x-clickhouse-query-id": "err-q" },
+    });
+  };
+  const errTr = createDirectTransport({ url: "https://readonly.clickhouse.invalid", retry: false, fetch: errFetch });
+  const errConn = buildConnection(emptySnap, (await errTr.probe()).capabilities, errTr);
+  await assert.rejects(
+    () => errConn.attach(tbl.select("n")).collect({ budget: { maxResultBytes: 16 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER" && e.server?.code === 62,
+  );
+
+  // 5. Profile with changeable max_result_rows but unchangeable result_overflow_mode='break' omits max_result_rows (no silent break) and enforces E-BUDGET client-side.
+  const breakProbeBytes = encodeProbePayload([
+    ["max_result_rows", "0", 0],
+    ["max_result_bytes", "0", 0],
+    ["result_overflow_mode", "break", 1],
+  ]);
+  const breakCaps = buildCapabilities(breakProbeBytes, { headersReadable: true, exceptionTag: true, summaryReadable: true });
+  const breakSeenParams: URLSearchParams[] = [];
+  const breakTr = createDirectTransport({
+    url: "https://break.clickhouse.invalid",
+    retry: false,
+    fetch: async (input) => {
+      breakSeenParams.push(new URL(String(input)).searchParams);
+      return new Response(Buffer.from(rbPayload), { status: 200 });
+    },
+  });
+  const breakConn = buildConnection(emptySnap, { ...breakCaps, codec: "row_binary" }, breakTr);
+  await assert.rejects(
+    () => breakConn.attach(tbl.select("n")).collect({ budget: { maxResultRows: 4 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET" && /maxResultRows/.test(e.message),
+  );
+  assert.equal(breakSeenParams[0]!.has("max_result_rows"), false, "must omit max_result_rows when result_overflow_mode='break' is unchangeable");
+
+  // 6. doctor() fallback diagnostics report client-enforced when max_result_rows / max_result_bytes are not changeable, and report none when changeable.
+  const roDoc = buildDoctorReport(buildCapabilities(encodeProbePayload(readonlySettings), { headersReadable: true, exceptionTag: true, summaryReadable: true }));
+  const roFallback = roDoc.fallbacks.find((f) => f.capability === "Result budget");
+  assert.ok(roFallback, "readonly profile must report Result budget fallback");
+  assert.match(roFallback.using, /client-enforced/);
+  assert.match(roFallback.using, /max_result_rows/);
+  assert.match(roFallback.using, /max_result_bytes/);
+  assert.match(roFallback.fix ?? "", /CHANGEABLE_IN_READONLY/);
+  assert.match(roDoc.text, /Result budget: using client-enforced/);
+
+  const breakDoc = buildDoctorReport(breakCaps);
+  const breakFallback = breakDoc.fallbacks.find((f) => f.capability === "Result budget");
+  assert.ok(breakFallback, "unchangeable result_overflow_mode='break' must report Result budget client-enforced fallback");
+  assert.match(breakFallback.using, /client-enforced/);
+  assert.match(breakFallback.fix ?? "", /result_overflow_mode = 'throw'/);
+
+  const rwCaps = buildCapabilities(
+    encodeProbePayload([
+      ["max_result_rows", "0", 0],
+      ["max_result_bytes", "0", 0],
+      ["result_overflow_mode", "throw", 0],
+    ]),
+    { headersReadable: true, exceptionTag: true, summaryReadable: true },
+  );
+  assert.equal(buildDoctorReport(rwCaps).fallbacks.some((f) => f.capability === "Result budget"), false, "changeable profile has no Result budget fallback");
 });
 
 

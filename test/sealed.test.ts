@@ -2277,6 +2277,170 @@ test("L8, L11 [fixture]: #452 sealed query_id uses >=96-bit crypto.getRandomValu
   }
 });
 
+test("§11.1, §12.2, L11 [fixture]: createEndpointTransport and createSealedClient enforce maxResultBytes (immediate stream cancel) and maxResultRows (ArrowStream & RowBinary, cache hits, options)", async () => {
+  const { buildDoctorReport } = await import("../src/probe.ts");
+  const tbl = tableRef("app", "items", { id: t.UInt32, label: t.String });
+  const qCached = tbl.select("id", "label").cached("60s");
+  const labelOpts = tbl.distinctValues("label").limit(20);
+  const qWithOpt = tbl.filter((r) => r.label.eq(param("label"))).select("id", "label");
+  const sealed = seal(
+    { qCached, qWithOpt },
+    { target: "endpoints", parameterOptions: { qWithOpt: { label: labelOpts } } },
+  );
+
+  const sampleRows = [
+    { id: 1, label: "a" },
+    { id: 2, label: "b" },
+    { id: 3, label: "c" },
+    { id: 4, label: "d" },
+    { id: 5, label: "e" },
+  ];
+  const arrow5 = encodeArrowStream(fromRows(sampleRows, { columns: { id: t.UInt32, label: t.String } })) as Uint8Array<ArrayBuffer>;
+  const rb5 = makeRowBinaryTwoCols(sampleRows);
+  const optsRb = (() => {
+    const enc = new TextEncoder();
+    const sp = (s: string) => { const b = enc.encode(s); return [b.length, ...b]; };
+    return new Uint8Array([1, ...sp("value"), ...sp("String"), ...sp("a"), ...sp("b"), ...sp("c")]);
+  })();
+
+  // 1. Endpoint transport capabilities report client-enforced Result budget in buildDoctorReport().
+  const epProbeTr = createEndpointTransport({ manifest: sealed.manifest, url: "https://sealed.example.invalid", fetch: (async () => new Response()) as typeof globalThis.fetch });
+  const epCaps = (await epProbeTr.probe()).capabilities;
+  const epDoc = buildDoctorReport(epCaps);
+  assert.match(epDoc.fallbacks.find((f) => f.capability === "Result budget")?.using ?? "", /client-enforced/);
+
+  // 2. Streaming ReadableStream over createEndpointTransport exceeding maxResultBytes aborts immediately on chunk 2 without pulling remaining chunks.
+  let pulled = 0;
+  let cancelled = false;
+  const streamClient = createSealedClient(sealed.manifest, {
+    url: "https://sealed.example.invalid",
+    retry: false,
+    fetch: (async () => {
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (pulled >= 20) {
+            controller.close();
+            return;
+          }
+          pulled++;
+          controller.enqueue(new Uint8Array(600).fill(pulled));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, { status: 200, headers: { "x-clickhouse-format": "RowBinaryWithNamesAndTypes" } });
+    }) as typeof globalThis.fetch,
+  });
+  await assert.rejects(
+    () => streamClient.run("qCached", {}, { budget: { maxResultBytes: 1000 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET" && /maxResultBytes/.test(e.message),
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(pulled, 2, `endpoint transport must abort on chunk 2 (1200 > 1000), pulled ${pulled}`);
+  assert.equal(cancelled, true, "endpoint ReadableStream must be cancelled on E-BUDGET");
+
+  // 3. Content-Length fast-reject cancels stream before pulling chunk 1.
+  let clPulled = 0;
+  let clCancelled = false;
+  const clClient = createSealedClient(sealed.manifest, {
+    url: "https://sealed.example.invalid",
+    retry: false,
+    fetch: (async () => {
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          clPulled++;
+          controller.enqueue(new Uint8Array(2000));
+          controller.close();
+        },
+        cancel() {
+          clCancelled = true;
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, {
+        status: 200,
+        headers: { "content-length": "2000", "x-clickhouse-format": "RowBinaryWithNamesAndTypes" },
+      });
+    }) as typeof globalThis.fetch,
+  });
+  await assert.rejects(
+    () => clClient.run("qCached", {}, { budget: { maxResultBytes: 1000 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET",
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(clPulled, 0, "Content-Length pre-check must cancel before pulling chunks");
+  assert.equal(clCancelled, true);
+
+  // 4. ArrowStream & RowBinary enforce maxResultRows and maxResultBytes (including memory cache hits & client.options()).
+  for (const useArrow of [true, false]) {
+    const client = createSealedClient(sealed.manifest, {
+      url: "https://sealed.example.invalid",
+      arrow: useArrow,
+      retry: false,
+      fetch: (async (input) => {
+        const u = new URL(String(input));
+        const qCachedEntry = sealed.manifest.queries.find((q) => q.alias === "qCached");
+        if (qCachedEntry && "route" in qCachedEntry && u.pathname.endsWith(qCachedEntry.route)) {
+          return new Response(useArrow ? arrow5 : rb5, {
+            status: 200,
+            headers: {
+              "content-type": useArrow ? "application/vnd.apache.arrow.stream" : "application/octet-stream",
+              "x-clickhouse-format": useArrow ? "ArrowStream" : "RowBinaryWithNamesAndTypes",
+            },
+          });
+        }
+        return new Response(optsRb, {
+          status: 200,
+          headers: { "x-clickhouse-format": "RowBinaryWithNamesAndTypes" },
+        });
+      }) as typeof globalThis.fetch,
+    });
+
+    // Unbudgeted run populates cache (5 rows).
+    const first = await client.run("qCached", {});
+    assert.equal(first.numRows, 5);
+    assert.equal(first.meta.cache, "none");
+
+    // Subsequent run within budget gets memory cache hit.
+    const wireLen = useArrow ? arrow5.byteLength : rb5.byteLength;
+    const hit = await client.run("qCached", {}, { budget: { maxResultRows: 5, maxResultBytes: wireLen } });
+    assert.equal(hit.meta.cache, "memory");
+
+    // Cached run exceeding maxResultRows or maxResultBytes still fails with E-BUDGET!
+    await assert.rejects(
+      () => client.run("qCached", {}, { budget: { maxResultRows: 4 } }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET" && /maxResultRows/.test(e.message),
+    );
+    await assert.rejects(
+      () => client.run("qCached", {}, { budget: { maxResultBytes: wireLen - 1 } }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET" && /maxResultBytes/.test(e.message),
+    );
+
+    // Uncached query + options() enforce maxResultRows cleanly.
+    await assert.rejects(
+      () => client.options("qWithOpt", "label", {}, { budget: { maxResultRows: 2 } }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET" && /maxResultRows/.test(e.message),
+    );
+    const optsOk = await client.options("qWithOpt", "label", {}, { budget: { maxResultRows: 3 } });
+    assert.equal(optsOk.numRows, 3);
+  }
+
+  // 5. Server HTTP error body is NOT misclassified as E-BUDGET even under tiny maxResultBytes.
+  const errClient = createSealedClient(sealed.manifest, {
+    url: "https://sealed.example.invalid",
+    retry: false,
+    fetch: (async () =>
+      new Response("Code: 62. DB::Exception: Syntax error: " + "z".repeat(200), {
+        status: 400,
+        headers: { "x-clickhouse-exception-code": "62" },
+      })) as typeof globalThis.fetch,
+  });
+  await assert.rejects(
+    () => errClient.run("qCached", {}, { budget: { maxResultBytes: 10 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER",
+  );
+});
+
 
 
 

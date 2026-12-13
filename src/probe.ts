@@ -222,6 +222,22 @@ export function buildDoctorReport(capabilities: Capabilities): DoctorReport {
       add(`Overflow mode (${ov.mode})`, `meta.complete = "unknown" (${ov.value}, limit ${ov.limit})`, `${settingName} is "${ov.value}" with finite limit ${ov.limit} and cannot be set to "throw".`, alter(`${settingName} = 'throw'`));
     }
   }
+  const canResultLimit = (name: string): boolean => capabilities.settings.some((s) => s.name === name && s.changeable);
+  const resMode = capabilities.settings.find((s) => s.name === "result_overflow_mode");
+  const resModeOk = resMode === undefined || resMode.changeable || resMode.value === "throw";
+  const clientEnforcedLimits: string[] = [];
+  if (!canResultLimit("max_result_rows") || !resModeOk) clientEnforcedLimits.push("max_result_rows");
+  if (!canResultLimit("max_result_bytes") || !resModeOk) clientEnforcedLimits.push("max_result_bytes");
+  if (clientEnforcedLimits.length) {
+    const fixParts = clientEnforcedLimits.map((s) => `${s} CHANGEABLE_IN_READONLY`);
+    if (!resModeOk) fixParts.push("result_overflow_mode = 'throw'");
+    add(
+      "Result budget",
+      `client-enforced (${clientEnforcedLimits.join(", ")})`,
+      `${clientEnforcedLimits.join(" and ")} ${clientEnforcedLimits.length > 1 ? "are" : "is"} not changeable by this identity.`,
+      alter(fixParts.join(", ")),
+    );
+  }
 
   const lines: string[] = [
     `ClickHouse ${capabilities.serverVersion} (tz: ${capabilities.serverTimeZone})`,

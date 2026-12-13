@@ -30,6 +30,7 @@ import type {
   Table as ResultTable,
   TableName,
   Transport,
+  TransportRequest,
   ValueItem,
   ValueList,
   ValuesOptions,
@@ -53,7 +54,7 @@ import { getArrowCodec } from "./codec.ts";
 import { inferRoles } from "./infer.ts";
 import { ChdfError, fail, notYet } from "./errors.ts";
 import { lawText } from "./evidence.ts";
-import { randomQueryId } from "./http-wire.ts";
+import { attachRequestLimits, failResultBytesBudget, failResultRowsBudget, randomQueryId } from "./http-wire.ts";
 import { Ex, Placeholder, dictGetImpl, lit, row, type Node } from "./expr.ts";
 import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
 import { Fr, Table, UnopenedTable, attachFrame, boundFrame, cacheOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
@@ -82,9 +83,22 @@ const F = Object.freeze;
 /** Fresh random `query_id` per execution (#452); called only on Promise-returning paths (L10). */
 const makeQueryId = (): string => randomQueryId("chdf");
 
-async function readAllBatches(batches: AsyncIterable<Uint8Array>): Promise<Uint8Array> {
+async function readAllBatches(
+  batches: AsyncIterable<Uint8Array>,
+  maxBytes?: number,
+  onChunk?: (chunk: Uint8Array) => void,
+): Promise<Uint8Array> {
   const chunks: Uint8Array[] = [];
-  for await (const chunk of batches) chunks.push(chunk);
+  let total = 0;
+  for await (const chunk of batches) {
+    if (!chunk.length) continue;
+    total += chunk.length;
+    if (maxBytes !== undefined && total > maxBytes) {
+      failResultBytesBudget(total, maxBytes);
+    }
+    onChunk?.(chunk);
+    chunks.push(chunk);
+  }
   return concatBytes(chunks);
 }
 
@@ -403,10 +417,15 @@ const BUDGET_SETTINGS: readonly (readonly [keyof QueryBudget, string, string])[]
 function budgetServerSettings(budget: QueryBudget, capabilities: Capabilities, isDiscoveryBounded: boolean): [string, string][] {
   if (isDiscoveryBounded) return [];
   const can = (name: string): boolean => capabilities.settings.some((s) => s.name === name && s.changeable);
+  const modeOk = (modeSetting: string): boolean => {
+    const st = capabilities.settings.find((s) => s.name === modeSetting);
+    return st === undefined || st.changeable || st.value === "throw";
+  };
   const out: [string, string][] = [];
   for (const [k, limitSetting, modeSetting] of BUDGET_SETTINGS) {
     if (budget[k] !== undefined) {
-      if (can(limitSetting)) out.push([limitSetting, String(budget[k])]);
+      const isResult = k === "maxResultRows" || k === "maxResultBytes";
+      if (can(limitSetting) && (!isResult || modeOk(modeSetting))) out.push([limitSetting, String(budget[k])]);
       if (can(modeSetting)) out.push([modeSetting, "throw"]);
     }
   }
@@ -663,18 +682,26 @@ export function buildConnection(
     }
   };
 
+  const tableWireStats = new WeakMap<object, { readonly wireBytes: number; readonly rawRows: number }>();
+
+  const enforceDecodedRows = (numRows: number, maxResultRows?: number): void => {
+    if (maxResultRows !== undefined && numRows > maxResultRows) failResultRowsBudget(numRows, maxResultRows);
+  };
+
   const decodeVerified = (
     response: Awaited<ReturnType<Transport["execute"]>>,
     bytes: Uint8Array,
     meta: ResultMeta,
     expectedCols?: readonly ResultColumn[],
+    maxResultRows?: number,
   ): ResultTable => {
     const arrow = getArrowCodec();
     const decoded =
       response.codec !== "row_binary" && response.codec !== "json_compact" && arrow
         ? arrow.decode(bytes, meta, expectedCols)
-        : decodeRowBinary(bytes, meta, expectedCols);
+        : decodeRowBinary(bytes, meta, expectedCols, maxResultRows);
     verifyRowCount(response, decoded.numRows);
+    enforceDecodedRows(decoded.numRows, maxResultRows);
     return decoded;
   };
 
@@ -712,10 +739,28 @@ export function buildConnection(
     frame: Fr,
     signal: AbortSignal,
     extras?: TransportRequestExtras,
+    limits?: { readonly maxResultBytes?: number; readonly maxResultRows?: number },
   ) => {
     try {
-      const response = await transport.execute({ queryId, query, small, signal, ...(extras ?? {}) });
-      return { response, bytes: await readAllBatches(response.batches) };
+      const req: TransportRequest = { queryId, query, small, signal, ...(extras ?? {}) };
+      if (limits) attachRequestLimits(req, limits);
+      const response = await transport.execute(req);
+      const arrow = getArrowCodec();
+      const rowCounter =
+        limits?.maxResultRows !== undefined && response.codec !== "row_binary" && response.codec !== "json_compact" && arrow?.createRowCounter
+          ? arrow.createRowCounter()
+          : undefined;
+      const bytes = await readAllBatches(
+        response.batches,
+        limits?.maxResultBytes,
+        rowCounter
+          ? (chunk) => {
+              const n = rowCounter.push(chunk);
+              if (n > limits!.maxResultRows!) failResultRowsBudget(n, limits!.maxResultRows!);
+            }
+          : undefined,
+      );
+      return { response, bytes };
     } catch (err) {
       enrichBudgetError(err, frame, snapshot);
     }
@@ -754,6 +799,11 @@ export function buildConnection(
     if (frameCache?.ttl && !execOptions?.verify && !execOptions?.onProgress) {
       const hit = resultCache.get(cacheKey, nowMs, tableNotDetached);
       if (hit) {
+        const stats = tableWireStats.get(hit);
+        if (budget.maxResultBytes !== undefined && stats && stats.wireBytes > budget.maxResultBytes) {
+          failResultBytesBudget(stats.wireBytes, budget.maxResultBytes);
+        }
+        enforceDecodedRows(stats ? stats.rawRows : hit.numRows, budget.maxResultRows);
         return WITH_META in (hit as unknown as Record<symbol, unknown>)
           ? ((hit as unknown as TableImpl)[WITH_META]({ cache: "memory" }) as unknown as ResultTable)
           : hit;
@@ -771,6 +821,9 @@ export function buildConnection(
         }
         const persisted = await persistentCache.get<PersistedTableMeta>(cacheKey, nowMs);
         if (persisted?.meta) {
+          if (budget.maxResultBytes !== undefined && persisted.payload.byteLength > budget.maxResultBytes) {
+            failResultBytesBudget(persisted.payload.byteLength, budget.maxResultBytes);
+          }
           try {
             const pMeta = persisted.meta;
             const meta: ResultMeta = Object.freeze({
@@ -790,7 +843,8 @@ export function buildConnection(
             const rawDecoded =
               pMeta.codec !== "row_binary" && pMeta.codec !== "json_compact" && arrow
                 ? arrow.decode(persisted.payload, meta, expectedColumnsOf(frame))
-                : decodeRowBinary(persisted.payload, meta, expectedColumnsOf(frame));
+                : decodeRowBinary(persisted.payload, meta, expectedColumnsOf(frame), budget.maxResultRows);
+            enforceDecodedRows(rawDecoded.numRows, budget.maxResultRows);
             const restored =
               maxRows !== undefined && rawDecoded.numRows > maxRows
                 ? ((rawDecoded as unknown as TableImpl)[SLICE](maxRows, {
@@ -798,9 +852,11 @@ export function buildConnection(
                     incomplete: Object.freeze({ reason: "limit" as const }),
                   }) as unknown as ResultTable)
                 : rawDecoded;
+            tableWireStats.set(restored, { wireBytes: persisted.payload.byteLength, rawRows: rawDecoded.numRows });
             storeCached(resultCache, frameCache, false, undefined, cacheKey, restored, tableBytes(restored), nowMs);
             return restored;
-          } catch {
+          } catch (err) {
+            if (err instanceof ChdfError && err.code === "E-BUDGET") throw err;
             // Corrupt cached payload: fall through to live execution.
           }
         }
@@ -818,9 +874,11 @@ export function buildConnection(
       if (runCompiledChecks) await runChecks(transport, compiled.checks, signal);
       const queryId = makeQueryId();
       const startMs = Date.now();
+      const req: TransportRequest = { queryId, query, small, signal, ...reqExtras };
+      attachRequestLimits(req, budget);
       let response: Awaited<ReturnType<Transport["execute"]>>;
       try {
-        response = await transport.execute({ queryId, query, small, signal, ...reqExtras });
+        response = await transport.execute(req);
       } catch (err) {
         enrichBudgetError(err, frame, snapshot);
       }
@@ -845,9 +903,23 @@ export function buildConnection(
             })()
           : undefined;
 
+      const arrow = getArrowCodec();
+      const rowCounter =
+        budget.maxResultRows !== undefined && response.codec !== "row_binary" && response.codec !== "json_compact" && arrow?.createRowCounter
+          ? arrow.createRowCounter()
+          : undefined;
       let bytes: Uint8Array;
       try {
-        bytes = await readAllBatches(response.batches);
+        bytes = await readAllBatches(
+          response.batches,
+          budget.maxResultBytes,
+          rowCounter
+            ? (chunk) => {
+                const n = rowCounter.push(chunk);
+                if (n > budget.maxResultRows!) failResultRowsBudget(n, budget.maxResultRows!);
+              }
+            : undefined,
+        );
         if (progressTask) await progressTask;
         if (hasProgressErr) throw progressErr;
       } catch (err) {
@@ -855,7 +927,7 @@ export function buildConnection(
       }
 
       const meta = makeMetaShared(queryId, frame, compiled, responseMeta.get(response));
-      const decoded = decodeVerified(response, bytes, meta, expectedColumnsOf(frame));
+      const decoded = decodeVerified(response, bytes, meta, expectedColumnsOf(frame), budget.maxResultRows);
 
       let result = decoded;
       if (maxRows !== undefined && decoded.numRows > maxRows) {
@@ -864,6 +936,7 @@ export function buildConnection(
           incomplete: Object.freeze({ reason: "limit" as const }),
         }) as unknown as ResultTable;
       }
+      tableWireStats.set(result, { wireBytes: bytes.byteLength, rawRows: decoded.numRows });
 
       if (captureRaw) {
         persistPayload = { bytes, codec: response.codec };
@@ -954,9 +1027,10 @@ export function buildConnection(
       async (signal) => {
         await runChecks(transport, compiled.checks, signal);
         const queryId = makeQueryId();
-        const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras);
-        const table = decodeRowBinary(bytes, makeMetaShared(queryId, frame, compiled, undefined, false), expectedColumnsOf(frame));
+        const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras, budget);
+        const table = decodeRowBinary(bytes, makeMetaShared(queryId, frame, compiled, undefined, false), expectedColumnsOf(frame), budget.maxResultRows);
         verifyRowCount(response, table.numRows);
+        enforceDecodedRows(table.numRows, budget.maxResultRows);
         if (column === undefined && table.columns.length !== 1) {
           fail("E-TYPE", `scalar() requires a single-column result or an explicit column name (result has ${table.columns.length} columns).`);
         }
@@ -987,9 +1061,11 @@ export function buildConnection(
         await runChecks(transport, compiled.checks, lease.signal);
         const queryId = makeQueryId();
         const startMs = Date.now();
+        const req: TransportRequest = { queryId, query: execQuery, small: codec === "row_binary", signal: lease.signal, ...reqExtras };
+        attachRequestLimits(req, budget);
         let response: Awaited<ReturnType<Transport["execute"]>>;
         try {
-          response = await transport.execute({ queryId, query: execQuery, small: codec === "row_binary", signal: lease.signal, ...reqExtras });
+          response = await transport.execute(req);
         } catch (err) {
           enrichBudgetError(err, frame, snapshot);
         }
@@ -1018,10 +1094,17 @@ export function buildConnection(
         if (response.codec !== "row_binary" && response.codec !== "json_compact" && arrow?.createBatchDecoder) {
           const decoder = arrow.createBatchDecoder(meta, expectedCols);
           let rowsReceived = 0;
+          let bytesReceived = 0;
           try {
             for await (const chunk of response.batches) {
+              if (!chunk.length) continue;
+              bytesReceived += chunk.byteLength;
+              if (budget.maxResultBytes !== undefined && bytesReceived > budget.maxResultBytes) {
+                failResultBytesBudget(bytesReceived, budget.maxResultBytes);
+              }
               for (const batchTable of decoder.push(chunk)) {
                 rowsReceived += batchTable.numRows;
+                enforceDecodedRows(rowsReceived, budget.maxResultRows);
                 if (!serverProgressSeen) {
                   execOptions?.onProgress?.(Object.freeze({ source: "client", elapsedMs: Date.now() - startMs, rowsReceived }));
                 }
@@ -1040,13 +1123,13 @@ export function buildConnection(
 
         let bytes: Uint8Array;
         try {
-          bytes = await readAllBatches(response.batches);
+          bytes = await readAllBatches(response.batches, budget.maxResultBytes);
           if (progressTask) await progressTask;
           if (hasProgressErr) throw progressErr;
         } catch (err) {
           enrichBudgetError(err, frame, snapshot);
         }
-        const table = decodeVerified(response, bytes, meta, expectedCols);
+        const table = decodeVerified(response, bytes, meta, expectedCols, budget.maxResultRows);
         if (!serverProgressSeen) {
           execOptions?.onProgress?.(Object.freeze({ source: "client", elapsedMs: Date.now() - startMs, rowsReceived: table.numRows }));
         }
@@ -1233,10 +1316,10 @@ export function buildConnection(
         if (!isBounded) await runPreflightGuard(queryFrame, compiled, budget, opts);
         await runChecks(transport, compiled.checks, signal);
         const queryId = makeQueryId();
-        const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras);
+        const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras, isBounded ? undefined : budget);
         const wireInfo = responseMeta.get(response);
         const baseMeta = makeMetaShared(queryId, queryFrame, compiled, wireInfo);
-        const table = decodeVerified(response, bytes, baseMeta, expectedColumnsOf(queryFrame));
+        const table = decodeVerified(response, bytes, baseMeta, expectedColumnsOf(queryFrame), isBounded ? undefined : budget.maxResultRows);
         const limitHit = table.numRows > limit;
         const valCol = table.col("value" as never);
         const cntCol = counts ? table.col("count" as never) : undefined;
@@ -1323,7 +1406,7 @@ export function buildConnection(
         if (!isBounded) await runPreflightGuard(base, compiled, budget, opts);
         await runChecks(transport, compiled.checks, signal);
         const queryId = makeQueryId();
-        const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras);
+        const { response, bytes } = await execAndRead(queryId, execQuery, true, frame, signal, reqExtras, isBounded ? undefined : budget);
         const wireInfo = responseMeta.get(response);
         const raw = decodeRowBinaryRaw(bytes);
         verifyRowCount(response, raw.rows);
@@ -1399,14 +1482,15 @@ export function buildConnection(
             scheduler.run(async (signal) => {
               await runChecks(transport, compiled.checks, signal);
               const queryId = makeQueryId();
-              const { response, bytes } = await execAndRead(queryId, execQuery, codec === "row_binary", frame, signal, reqExtras);
+              const { response, bytes } = await execAndRead(queryId, execQuery, codec === "row_binary", frame, signal, reqExtras, budget);
               if (response.codec !== "row_binary" && response.codec !== "json_compact") {
                 const bad = arrow.checkFraming(bytes);
                 if (bad) fail("E-STREAM-TRUNCATED", bad, { retryable: true });
                 return bytes;
               }
-              const tbl = decodeRowBinary(bytes, makeMetaShared(queryId, frame, compiled));
+              const tbl = decodeRowBinary(bytes, makeMetaShared(queryId, frame, compiled), undefined, budget.maxResultRows);
               verifyRowCount(response, tbl.numRows);
+              enforceDecodedRows(tbl.numRows, budget.maxResultRows);
               return arrow.encode(tbl);
             }, { slot: execOptions?.slot, signal: execOptions?.signal }).then((r) => r.value),
           );

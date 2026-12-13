@@ -64,10 +64,10 @@ function parseArrowMessageHeader(
   view: DataView,
   meta: number,
   metaLength: number,
-): { readonly kind: string; readonly bodyLengthBig: bigint } | null {
+): { readonly kind: string; readonly bodyLengthBig: bigint; readonly batchRows?: number } | null {
   const metaEnd = meta + metaLength;
   if (metaLength < 4 || metaEnd > view.byteLength) return null;
-  // FlatBuffer `Message` table: field 1 = header_type, field 3 = bodyLength.
+  // FlatBuffer `Message` table: field 1 = header_type, field 2 = header table, field 3 = bodyLength.
   const tableRel = view.getUint32(meta, true);
   const table = meta + tableRel;
   if (table < meta || table + 4 > metaEnd) return null;
@@ -79,10 +79,29 @@ function parseArrowMessageHeader(
   const f1 = fieldOff(1);
   const f3 = fieldOff(3);
   if ((f1 && table + f1 + 1 > metaEnd) || (f3 && table + f3 + 8 > metaEnd)) return null;
-  const kind = f1 ? view.getUint8(table + f1) : 0;
+  const kindCode = f1 ? view.getUint8(table + f1) : 0;
+  const kind = MSG_KINDS[kindCode] ?? String(kindCode);
   const bodyLengthBig = f3 ? view.getBigInt64(table + f3, true) : 0n;
   if (bodyLengthBig < 0n) return null;
-  return { kind: MSG_KINDS[kind] ?? String(kind), bodyLengthBig };
+  let batchRows: number | undefined;
+  if (kindCode === 3) {
+    const f2 = fieldOff(2);
+    if (f2 && table + f2 + 4 <= metaEnd) {
+      const rb = table + f2 + view.getUint32(table + f2, true);
+      if (rb >= meta && rb + 4 <= metaEnd) {
+        const rbVtable = rb - view.getInt32(rb, true);
+        if (rbVtable >= meta && rbVtable + 4 <= metaEnd) {
+          const rbVtLen = view.getUint16(rbVtable, true);
+          const rbLenOff = 4 < rbVtLen ? view.getUint16(rbVtable + 4, true) : 0;
+          if (rbLenOff && rb + rbLenOff + 8 <= metaEnd) {
+            const rowsBig = view.getBigInt64(rb + rbLenOff, true);
+            if (rowsBig >= 0n && rowsBig <= BigInt(Number.MAX_SAFE_INTEGER)) batchRows = Number(rowsBig);
+          }
+        }
+      }
+    }
+  }
+  return { kind, bodyLengthBig, ...(batchRows !== undefined ? { batchRows } : {}) };
 }
 
 /**
@@ -2877,6 +2896,79 @@ export function createArrowBatchDecoder(meta: ResultMeta, expected?: readonly Re
   };
 }
 
+/** Streaming O(1)-memory Arrow IPC RecordBatch row counter for incremental `maxResultRows` enforcement. */
+function createArrowRowCounter(): { push(chunk: Uint8Array): number } {
+  let hdrAcc = new Uint8Array(0);
+  let skipRemaining = 0;
+  let totalRows = 0;
+  let stopped = false;
+
+  const appendHdr = (slice: Uint8Array): void => {
+    const next = new Uint8Array(hdrAcc.length + slice.length);
+    next.set(hdrAcc, 0);
+    next.set(slice, hdrAcc.length);
+    hdrAcc = next;
+  };
+
+  return {
+    push(chunk: Uint8Array): number {
+      if (stopped || chunk.byteLength === 0) return totalRows;
+      let pos = 0;
+      const len = chunk.byteLength;
+      while (pos < len && !stopped) {
+        if (skipRemaining > 0) {
+          const avail = len - pos;
+          if (avail <= skipRemaining) {
+            skipRemaining -= avail;
+            return totalRows;
+          }
+          pos += skipRemaining;
+          skipRemaining = 0;
+        }
+        if (hdrAcc.length === 0 && len - pos >= 8) {
+          const dv = new DataView(chunk.buffer, chunk.byteOffset + pos, len - pos);
+          if (dv.getUint32(0, true) !== 0xffffffff) { stopped = true; break; }
+          const metaLength = dv.getInt32(4, true);
+          if (metaLength === 0) { stopped = true; break; }
+          if (metaLength < 0) { stopped = true; break; }
+          if (len - pos >= 8 + metaLength) {
+            const hdr = parseArrowMessageHeader(dv, 8, metaLength);
+            if (!hdr || hdr.bodyLengthBig > BigInt(Number.MAX_SAFE_INTEGER)) { stopped = true; break; }
+            if (hdr.batchRows !== undefined) totalRows += hdr.batchRows;
+            pos += 8 + metaLength;
+            skipRemaining = Number(hdr.bodyLengthBig);
+            continue;
+          }
+        }
+        if (hdrAcc.length < 8) {
+          const take = Math.min(8 - hdrAcc.length, len - pos);
+          appendHdr(chunk.subarray(pos, pos + take));
+          pos += take;
+          if (hdrAcc.length < 8) break;
+        }
+        const hDv = new DataView(hdrAcc.buffer, hdrAcc.byteOffset, hdrAcc.byteLength);
+        if (hDv.getUint32(0, true) !== 0xffffffff) { stopped = true; break; }
+        const metaLength = hDv.getInt32(4, true);
+        if (metaLength <= 0) { stopped = true; break; }
+        const need = 8 + metaLength;
+        if (hdrAcc.length < need) {
+          const take = Math.min(need - hdrAcc.length, len - pos);
+          appendHdr(chunk.subarray(pos, pos + take));
+          pos += take;
+          if (hdrAcc.length < need) break;
+        }
+        const mDv = new DataView(hdrAcc.buffer, hdrAcc.byteOffset, hdrAcc.byteLength);
+        const hdr = parseArrowMessageHeader(mDv, 8, metaLength);
+        hdrAcc = new Uint8Array(0);
+        if (!hdr || hdr.bodyLengthBig > BigInt(Number.MAX_SAFE_INTEGER)) { stopped = true; break; }
+        if (hdr.batchRows !== undefined) totalRows += hdr.batchRows;
+        skipRemaining = Number(hdr.bodyLengthBig);
+      }
+      return totalRows;
+    },
+  };
+}
+
 // ---- Registration with core (`src/codec.ts`) --------------------------------
 
 export const arrowCodec: ArrowCodec = Object.freeze({
@@ -2886,6 +2978,7 @@ export const arrowCodec: ArrowCodec = Object.freeze({
   checkFraming: checkArrowFraming,
   supportsCompression: (kind: "lz4" | "zstd") => kind === "lz4" || kind === "zstd",
   createBatchDecoder: createArrowBatchDecoder,
+  createRowCounter: createArrowRowCounter,
 });
 
 registerArrowCodec(arrowCodec);
