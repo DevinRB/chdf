@@ -12,6 +12,7 @@
 
 import type {
   AggRecord,
+  Builtin,
   CanonicalText,
   ChDtype,
   ColumnStorage,
@@ -32,6 +33,7 @@ import type {
   Schema,
   Table,
 } from "../spec/contracts.ts";
+import { BUILTIN_INFER, BUILTIN_LOCAL } from "./builtins.ts";
 import { daysFromCivil, parseDtype } from "./dtype.ts";
 import { fail, nearest } from "./errors.ts";
 import {
@@ -63,7 +65,21 @@ import {
 } from "./result.ts";
 import type { Col } from "./sql.ts";
 import { atMost, given, strict } from "./takes.ts";
-import { enumOf, t, type RType, type TypeSpecImpl } from "./types.ts";
+import {
+  ANY,
+  BOOL,
+  FLOAT,
+  absoluteType,
+  arithmeticType,
+  enumOf,
+  negatedType,
+  powerType,
+  quotientType,
+  quoteLabel,
+  t,
+  type RType,
+  type TypeSpecImpl,
+} from "./types.ts";
 
 export type { LocalFrame };
 
@@ -94,42 +110,6 @@ const ALLOWED_KERNELS = /* @__PURE__ */ new Set([
   "cov",
   "corr",
   "wavg",
-]);
-const ALLOWED_BUILTINS = /* @__PURE__ */ new Set([
-  "str.len",
-  "str.lower",
-  "str.upper",
-  "str.contains",
-  "str.startsWith",
-  "str.endsWith",
-  "str.slice",
-  "str.concat",
-  "ln",
-  "exp",
-  "sqrt",
-  "erf",
-  "erfc",
-  "round",
-  "dt.year",
-  "dt.month",
-  "dt.day",
-  "dt.hour",
-  "dt.minute",
-  "dt.second",
-  "dt.diff",
-  "arr.len",
-  "arr.at",
-  "arr.contains",
-  "arr.map",
-  "arr.filter",
-  "arr.sum",
-  "arr.exists",
-  "arr.all",
-  "arr.distinct",
-  "arr.sort",
-  "arr.flatten",
-  "jsonPath",
-  "tupleAt",
 ]);
 
 const unsupported = (detail: string): never =>
@@ -170,10 +150,12 @@ function validateNode(node: Node, allowAgg: boolean, allowWindow = false): void 
     case "lambda":
       validateNode(node.body, allowAgg, allowWindow);
       return;
-    case "builtin":
-      if (!ALLOWED_BUILTINS.has(node.name)) unsupported(`Built-in ${JSON.stringify(node.name)} is not supported in toLocal().`);
+    case "builtin": {
+      const entry = BUILTIN_LOCAL[node.name as Builtin];
+      if (!entry?.supported) unsupported(entry?.reason ?? `Built-in ${JSON.stringify(node.name)} is not supported in toLocal().`);
       for (const arg of node.args) validateNode(arg, allowAgg, allowWindow);
       return;
+    }
     case "window":
       if (!allowWindow) unsupported("Window expressions are only supported inside assign() in toLocal().");
       if (node.scope.kind !== "over") unsupported(`Window scope ${JSON.stringify(node.scope.kind)} is not supported in toLocal() (only partition over()).`);
@@ -825,41 +807,45 @@ function buildTable<S extends Schema>(data: LocalData, sourceMeta: ResultMeta): 
 
 const FLOAT64_DTYPE: ChDtype = { kind: "float", bits: 64 };
 const BOOL_DTYPE: ChDtype = { kind: "bool" };
-const UINT8_DTYPE: ChDtype = { kind: "int", bits: 8, signed: false };
-const UINT16_DTYPE: ChDtype = { kind: "int", bits: 16, signed: false };
 const UINT64_DTYPE: ChDtype = { kind: "int", bits: 64, signed: false };
-const STRING_DTYPE: ChDtype = { kind: "string" };
 
-const isPast128 = (d: ChDtype): boolean =>
-  (d.kind === "decimal" && d.precision > 38) || (d.kind === "int" && d.bits > 128);
+function rtToBase(rt: RType): ChDtype {
+  if (rt.kind === "any" || !rt.text) return FLOAT64_DTYPE;
+  if (rt.kind === "opaque") return { kind: "opaque", text: rt.text };
+  return unwrapDtype(parseDtype(rt.text));
+}
+
+function rtToDtype(rt: RType): ChDtype {
+  const base = rtToBase(rt);
+  return rt.nullable && !isCompositeBase(base) ? { kind: "nullable", inner: base } : base;
+}
+
+function rtOfBase(d: ChDtype): RType {
+  const spec = specOfDtype(d);
+  if (spec) return spec.rt;
+  return d.kind === "opaque" ? Object.freeze({ kind: "opaque", nullable: false, text: d.text }) : ANY;
+}
+
+function rtOfTypeText(text: string): RType {
+  const parsed = parseDtype(text);
+  const spec = specOfDtype(parsed);
+  if (spec) return spec.rt;
+  return parsed.kind === "opaque" ? Object.freeze({ kind: "opaque", nullable: false, text: parsed.text }) : ANY;
+}
 
 function binaryArithBase(
   op: "ADD" | "SUB" | "MUL" | "INT_DIV_OR_NULL" | "MOD_OR_NULL",
   l: ChDtype,
   r: ChDtype,
 ): ChDtype {
-  if (l.kind === "float" || r.kind === "float") {
-    if ((op === "INT_DIV_OR_NULL" || op === "MOD_OR_NULL") && l.kind === "float") return l;
-    return FLOAT64_DTYPE;
-  }
-  if (l.kind === "decimal" || r.kind === "decimal") {
-    if (op === "INT_DIV_OR_NULL" || op === "MOD_OR_NULL") {
+  if (op === "INT_DIV_OR_NULL" || op === "MOD_OR_NULL") {
+    if (l.kind === "decimal" || r.kind === "decimal") {
       return unsupported(`${op} on Decimal is not supported in toLocal().`);
     }
-    const ls = l.kind === "decimal" ? l.scale : 0;
-    const rs = r.kind === "decimal" ? r.scale : 0;
-    const scale = op === "MUL" ? ls + rs : Math.max(ls, rs);
-    const precision = isPast128(l) || isPast128(r) ? 76 : 38;
-    return { kind: "decimal", precision, scale };
+    return l.kind === "float" || l.kind === "int" ? l : FLOAT64_DTYPE;
   }
-  if (l.kind === "int" && r.kind === "int") {
-    if (op === "INT_DIV_OR_NULL" || op === "MOD_OR_NULL") return l;
-    const maxBits = Math.max(l.bits, r.bits);
-    const bits = (maxBits >= 64 ? maxBits : maxBits * 2) as 16 | 32 | 64 | 128 | 256;
-    const signed = op === "SUB" || l.signed || r.signed;
-    return { kind: "int", bits, signed };
-  }
-  return FLOAT64_DTYPE;
+  if (l.kind === "opaque" || r.kind === "opaque") return FLOAT64_DTYPE;
+  return rtToBase(arithmeticType(op, rtOfBase(l), rtOfBase(r)));
 }
 
 function binaryResultBase(op: Extract<Node, { kind: "bin" }>["op"], l: ChDtype, r: ChDtype): ChDtype {
@@ -870,133 +856,87 @@ function binaryResultBase(op: Extract<Node, { kind: "bin" }>["op"], l: ChDtype, 
   return binaryArithBase(op, l, r);
 }
 
-function inferNodeBase(node: Node, cols: readonly LocalCol[], varTypes?: ReadonlyMap<string, ChDtype>): ChDtype {
+function inferNodeRt(node: Node, cols: readonly LocalCol[], varRts?: ReadonlyMap<string, RType>): RType {
   switch (node.kind) {
     case "col": {
       const c = cols.find((x) => x.info.name === node.name);
-      return c ? c.base : { kind: "opaque", text: "Any" };
+      return c ? c.rt : ANY;
     }
     case "var":
-      return varTypes?.get(node.name) ?? FLOAT64_DTYPE;
+      return varRts?.get(node.name) ?? FLOAT;
     case "lit":
-      return unwrapDtype(parseDtype(node.type));
+      return rtOfTypeText(node.type);
     case "unary": {
-      if (node.op === "NOT" || node.op === "IS_NULL" || node.op === "IS_NAN") return BOOL_DTYPE;
-      const a = inferNodeBase(node.arg, cols, varTypes);
-      if (node.op === "NEG" && a.kind === "int" && !a.signed) {
-        return { kind: "int", bits: Math.min(a.bits * 2, 256) as 16 | 32 | 64 | 128 | 256, signed: true };
-      }
-      if (node.op === "ABS" && a.kind === "int") {
-        return { kind: "int", bits: a.bits, signed: false };
-      }
+      if (node.op === "NOT" || node.op === "IS_NULL" || node.op === "IS_NAN") return BOOL;
+      const a = inferNodeRt(node.arg, cols, varRts);
+      if (a.kind === "opaque" || a.kind === "any") return a;
+      if (node.op === "NEG") return negatedType(a);
+      if (node.op === "ABS") return absoluteType(a);
       return a;
     }
     case "bin": {
-      if (["EQ", "NEQ", "LT", "LTE", "GT", "GTE", "AND", "OR"].includes(node.op)) return BOOL_DTYPE;
-      if (node.op === "DIV" || node.op === "POW") return FLOAT64_DTYPE;
-      const l = inferNodeBase(node.lhs, cols, varTypes);
-      const r = inferNodeBase(node.rhs, cols, varTypes);
-      return binaryArithBase(node.op as "ADD" | "SUB" | "MUL" | "INT_DIV_OR_NULL" | "MOD_OR_NULL", l, r);
+      if (node.op === "EQ" || node.op === "NEQ" || node.op === "LT" || node.op === "LTE" || node.op === "GT" || node.op === "GTE" || node.op === "AND" || node.op === "OR") {
+        return BOOL;
+      }
+      const l = inferNodeRt(node.lhs, cols, varRts);
+      const r = inferNodeRt(node.rhs, cols, varRts);
+      if (l.kind === "opaque" || r.kind === "opaque") return FLOAT;
+      if (node.op === "DIV") return quotientType(l, r);
+      if (node.op === "POW") return powerType(l, r);
+      if (node.op === "INT_DIV_OR_NULL" || node.op === "MOD_OR_NULL") return l.kind === "float" || l.kind === "int" ? l : FLOAT;
+      return arithmeticType(node.op, l, r);
+    }
+    case "decimalDiv": {
+      const num = inferNodeRt(node.num, cols, varRts);
+      const den = inferNodeRt(node.den, cols, varRts);
+      if (num.kind === "opaque" || den.kind === "opaque") return FLOAT;
+      const digits = (num.bits ?? 38) > 38 || (den.bits ?? 38) > 38 ? 76 : 38;
+      return t.Nullable(t.Decimal(digits, node.scale)).rt;
     }
     case "in":
-      return BOOL_DTYPE;
+      return BOOL;
     case "cast":
-      return unwrapDtype(parseDtype(node.to));
+      return rtOfTypeText(node.to);
     case "as":
-      return unwrapDtype(parseDtype(node.type));
+      return rtOfTypeText(node.type);
     case "case":
       return node.branches.length
-        ? inferNodeBase(node.branches[0]![1], cols, varTypes)
+        ? inferNodeRt(node.branches[0]![1], cols, varRts)
         : node.otherwise
-          ? inferNodeBase(node.otherwise, cols, varTypes)
-          : FLOAT64_DTYPE;
+          ? inferNodeRt(node.otherwise, cols, varRts)
+          : FLOAT;
     case "builtin": {
-      switch (node.name) {
-        case "str.len":
-        case "arr.len":
-          return UINT64_DTYPE;
-        case "str.contains":
-        case "str.startsWith":
-        case "str.endsWith":
-        case "arr.contains":
-        case "arr.exists":
-        case "arr.all":
-          return BOOL_DTYPE;
-        case "ln":
-        case "exp":
-        case "sqrt":
-        case "erf":
-        case "erfc":
-        case "dt.diff":
-          return FLOAT64_DTYPE;
-        case "round":
-          return inferNodeBase(node.args[0]!, cols, varTypes);
-        case "dt.year":
-          return UINT16_DTYPE;
-        case "dt.month":
-        case "dt.day":
-        case "dt.hour":
-        case "dt.minute":
-        case "dt.second":
-          return UINT8_DTYPE;
-        case "arr.at": {
-          const recvBase = inferNodeBase(node.args[0]!, cols, varTypes);
-          return recvBase.kind === "array" ? unwrapDtype(recvBase.item) : FLOAT64_DTYPE;
-        }
-        case "arr.filter":
-        case "arr.sort":
-          return inferNodeBase(node.args[0]!, cols, varTypes);
-        case "arr.distinct": {
-          const recvBase = inferNodeBase(node.args[0]!, cols, varTypes);
-          return recvBase.kind === "array" ? { kind: "array", item: unwrapDtype(recvBase.item) } : recvBase;
-        }
-        case "arr.flatten": {
-          const recvBase = inferNodeBase(node.args[0]!, cols, varTypes);
-          if (recvBase.kind === "array") {
-            const inner = unwrapDtype(recvBase.item);
-            if (inner.kind === "array") return inner;
-          }
-          return recvBase;
-        }
-        case "jsonPath":
-          return node.options.type ? unwrapDtype(parseDtype(node.options.type)) : STRING_DTYPE;
-        case "tupleAt": {
-          const recvBase = inferNodeBase(node.args[0]!, cols, varTypes);
-          const idx = (node.options.index ?? 1) - 1;
-          return recvBase.kind === "tuple" && recvBase.elements[idx] ? unwrapDtype(recvBase.elements[idx]!.dtype) : FLOAT64_DTYPE;
-        }
-        case "arr.map": {
-          const recvBase = inferNodeBase(node.args[0]!, cols, varTypes);
-          const itemBase = recvBase.kind === "array" ? unwrapDtype(recvBase.item) : FLOAT64_DTYPE;
-          const lam = node.args[1];
-          if (lam && lam.kind === "lambda") {
-            const nextVars = new Map(varTypes);
-            if (lam.params[0]) nextVars.set(lam.params[0], itemBase);
-            return { kind: "array", item: inferNodeBase(lam.body, cols, nextVars) };
-          }
-          return recvBase;
-        }
-        case "arr.sum": {
-          const recvBase = inferNodeBase(node.args[0]!, cols, varTypes);
-          const el = recvBase.kind === "array" ? unwrapDtype(recvBase.item) : FLOAT64_DTYPE;
-          if (el.kind === "bool") return UINT64_DTYPE;
-          if (el.kind === "int") return { kind: "int", bits: (el.bits < 64 ? 64 : el.bits) as 64 | 128 | 256, signed: el.signed };
-          if (el.kind === "decimal") return { kind: "decimal", precision: el.precision > 38 ? 76 : 38, scale: el.scale };
-          return FLOAT64_DTYPE;
-        }
-        default:
-          return STRING_DTYPE;
-      }
+      const inferFn = BUILTIN_INFER[node.name as Builtin];
+      if (!inferFn) return t.String.rt;
+      const recvRt = inferNodeRt(node.args[0]!, cols, varRts);
+      if (recvRt.kind === "opaque" && node.name !== "jsonPath") return ANY;
+      return inferFn(recvRt, node, {
+        expr: (sub, extraVars) => {
+          if (!extraVars || extraVars.size === 0) return inferNodeRt(sub, cols, varRts);
+          const next = new Map(varRts);
+          for (const [k, v] of extraVars) next.set(k, v);
+          return inferNodeRt(sub, cols, next);
+        },
+      });
     }
     case "window":
-      return inferNodeBase(node.body, cols, varTypes);
+      return inferNodeRt(node.body, cols, varRts);
     case "agg": {
       const col = inferAggResultCol("__agg__", node, cols);
-      return col.dtype.kind === "nullable" ? unwrapDtype(col.dtype) : col.dtype;
+      return rtFromResultCol(col);
     }
     default:
-      return FLOAT64_DTYPE;
+      return FLOAT;
   }
+}
+
+function inferNodeBase(node: Node, cols: readonly LocalCol[], varTypes?: ReadonlyMap<string, ChDtype>): ChDtype {
+  let varRts: Map<string, RType> | undefined;
+  if (varTypes) {
+    varRts = new Map();
+    for (const [k, d] of varTypes) varRts.set(k, rtOfBase(d));
+  }
+  return rtToBase(inferNodeRt(node, cols, varRts));
 }
 
 function inferAggResultCol(name: string, node: Extract<Node, { kind: "agg" }>, cols: readonly LocalCol[]): ResultColumn {
@@ -1080,6 +1020,7 @@ function dtypeToText(d: ChDtype): string {
     case "date": return d.wide ? "Date32" : "Date";
     case "datetime": return d.timezone ? `DateTime('${d.timezone}')` : "DateTime";
     case "datetime64": return d.timezone ? `DateTime64(${d.precision}, '${d.timezone}')` : `DateTime64(${d.precision})`;
+    case "enum": return `Enum${d.bits}(${d.members.map(([l, v]) => `${quoteLabel(l)} = ${v}`).join(", ")})`;
     case "uuid": return "UUID";
     case "ipv4": return "IPv4";
     case "ipv6": return "IPv6";
@@ -1403,16 +1344,6 @@ function evalCast(inner: TypedVal, target: ChDtype): TypedVal {
   }
 }
 
-const TIME_DIFF_UNIT_NS: Readonly<Record<string, number>> = {
-  ns: 1,
-  us: 1e3,
-  ms: 1e6,
-  s: 1e9,
-  m: 6e10,
-  h: 3.6e12,
-  d: 8.64e13,
-  w: 6.048e14,
-};
 
 function roundHalfEvenBig(v: bigint, step: bigint): bigint {
   const neg = v < 0n;
@@ -1605,310 +1536,50 @@ function evalRowExpr(
       return evalCast(inner, target);
     }
     case "builtin": {
+      const handler = BUILTIN_LOCAL[node.name as Builtin];
+      if (!handler || !handler.supported) {
+        return unsupported(handler?.reason ?? `Built-in ${JSON.stringify(node.name)} is not supported in toLocal().`);
+      }
       const recv = evalRowExpr(node.args[0]!, rowIdx, data, colIndex, env, winCache);
-      if (recv.v === null) return { v: null, base: inferNodeBase(node, data.cols) };
-      if (node.name === "ln") return { v: Math.log(toFloatValue(recv.v, recv.base)), base: FLOAT64_DTYPE };
-      if (node.name === "exp") return { v: Math.exp(toFloatValue(recv.v, recv.base)), base: FLOAT64_DTYPE };
-      if (node.name === "sqrt") return { v: Math.sqrt(toFloatValue(recv.v, recv.base)), base: FLOAT64_DTYPE };
-      if (node.name === "erf") return { v: calerf(toFloatValue(recv.v, recv.base), 0), base: FLOAT64_DTYPE };
-      if (node.name === "erfc") return { v: calerf(toFloatValue(recv.v, recv.base), 1), base: FLOAT64_DTYPE };
-      if (node.name === "round") {
-        const d = node.options.decimals ?? 0;
-        if (recv.base.kind === "float") {
-          return { v: roundHalfEvenNum(recv.v as number, d, recv.base.bits), base: recv.base };
-        }
-        if (recv.base.kind === "int" || recv.base.kind === "decimal") {
-          const drop = (recv.base.kind === "decimal" ? recv.base.scale : 0) - d;
-          if (drop <= 0) return recv;
-          const rounded = roundHalfEvenBig(recv.v as bigint, 10n ** BigInt(drop));
-          return {
-            v: recv.base.kind === "int" ? wrapInt(rounded, recv.base.bits, recv.base.signed) : rounded,
-            base: recv.base,
-          };
-        }
-        return unsupported(`round() on ${recv.base.kind} is not supported in toLocal().`);
-      }
-      if (
-        node.name === "dt.year" ||
-        node.name === "dt.month" ||
-        node.name === "dt.day" ||
-        node.name === "dt.hour" ||
-        node.name === "dt.minute" ||
-        node.name === "dt.second"
-      ) {
-        const outBase = node.name === "dt.year" ? UINT16_DTYPE : UINT8_DTYPE;
-        if (recv.base.kind === "date") {
-          const { y, m, d } = ymdFromDays(Number(recv.v as bigint));
-          if (node.name === "dt.year") return { v: BigInt(y), base: outBase };
-          if (node.name === "dt.month") return { v: BigInt(m), base: outBase };
-          if (node.name === "dt.day") return { v: BigInt(d), base: outBase };
-          return unsupported(`${node.name}() on Date is not supported.`);
-        }
-        if (recv.base.kind === "datetime" || recv.base.kind === "datetime64") {
-          const per = 10n ** BigInt(instantPrecision(recv.base));
-          const secs = floorDivBig(recv.v as bigint, per);
-          const tz = node.options.tz ?? recv.base.timezone ?? "UTC";
-          const w = localWallParts(secs, tz);
-          const part =
-            node.name === "dt.year" ? w.y
-            : node.name === "dt.month" ? w.m
-            : node.name === "dt.day" ? w.d
-            : node.name === "dt.hour" ? w.h
-            : node.name === "dt.minute" ? w.mi
-            : w.s;
-          return { v: BigInt(part), base: outBase };
-        }
-        return unsupported(`${node.name}() on ${recv.base.kind} is not supported in toLocal().`);
-      }
-      if (node.name === "dt.diff") {
-        const other = evalRowExpr(node.args[1]!, rowIdx, data, colIndex, env, winCache);
-        if (other.v === null) return { v: null, base: FLOAT64_DTYPE };
-        const unit = node.options.unit ?? "s";
-        if (recv.base.kind === "date" && other.base.kind === "date") {
-          const div = unit === "w" ? 7 : 1;
-          return { v: Number((recv.v as bigint) - (other.v as bigint)) / div, base: FLOAT64_DTYPE };
-        }
-        if (
-          (recv.base.kind === "datetime" || recv.base.kind === "datetime64") &&
-          (other.base.kind === "datetime" || other.base.kind === "datetime64")
-        ) {
-          const mulA = 10n ** BigInt(9 - instantPrecision(recv.base));
-          const mulB = 10n ** BigInt(9 - instantPrecision(other.base));
-          const deltaNs = (recv.v as bigint) * mulA - (other.v as bigint) * mulB;
-          return { v: Number(deltaNs) / (TIME_DIFF_UNIT_NS[unit] ?? 1e9), base: FLOAT64_DTYPE };
-        }
-        return unsupported(`dt.diff() between ${recv.base.kind} and ${other.base.kind} is not supported in toLocal().`);
-      }
-      if (node.name.startsWith("arr.")) {
-        const arr = recv.v as readonly unknown[];
-        const itemBase = recv.base.kind === "array" ? unwrapDtype(recv.base.item) : FLOAT64_DTYPE;
-        switch (node.name) {
-          case "arr.len":
-            return { v: BigInt(arr.length), base: UINT64_DTYPE };
-          case "arr.at": {
-            const idxVal = evalRowExpr(node.args[1]!, rowIdx, data, colIndex, env, winCache);
-            if (idxVal.v === null) return { v: null, base: itemBase };
-            const rawIdx = typeof idxVal.v === "bigint" ? Number(idxVal.v) : Math.trunc(Number(idxVal.v));
-            const pos = rawIdx > 0 ? rawIdx - 1 : rawIdx < 0 ? arr.length + rawIdx : -1;
-            if (pos < 0 || pos >= arr.length) return { v: null, base: itemBase };
-            return { v: toInternal(arr[pos], itemBase), base: itemBase };
-          }
-          case "arr.contains": {
-            const needle = evalRowExpr(node.args[1]!, rowIdx, data, colIndex, env, winCache);
-            const targetKey = groupKeyIdentity(needle.v, itemBase);
-            for (const el of arr) {
-              if (groupKeyIdentity(toInternal(el, itemBase), itemBase) === targetKey) return { v: true, base: BOOL_DTYPE };
-            }
-            return { v: false, base: BOOL_DTYPE };
-          }
-          case "arr.sum": {
-            if (itemBase.kind === "bool") {
-              let total = 0n;
-              for (const el of arr) if (el === true) total++;
-              return { v: total, base: UINT64_DTYPE };
-            }
-            if (itemBase.kind === "int") {
-              const bits = (itemBase.bits < 64 ? 64 : itemBase.bits) as 64 | 128 | 256;
-              let total = 0n;
-              for (const el of arr) {
-                const v = toInternal(el, itemBase);
-                if (v !== null) total += v as bigint;
-              }
-              return { v: wrapInt(total, bits, itemBase.signed), base: { kind: "int", bits, signed: itemBase.signed } };
-            }
-            if (itemBase.kind === "decimal") {
-              const p = itemBase.precision > 38 ? 76 : 38;
-              let total = 0n;
-              for (const el of arr) {
-                const v = toInternal(el, itemBase);
-                if (v !== null) total += v as bigint;
-              }
-              return { v: total, base: { kind: "decimal", precision: p, scale: itemBase.scale } };
-            }
-            let total = 0;
-            for (const el of arr) {
-              const v = toInternal(el, itemBase);
-              if (v !== null) total += toFloatValue(v, itemBase);
-            }
-            return { v: total, base: FLOAT64_DTYPE };
-          }
-          case "arr.map": {
-            const lam = node.args[1];
-            if (!lam || lam.kind !== "lambda") return unsupported("arr.map() requires a lambda in toLocal().");
-            const paramName = lam.params[0]!;
-            const nextVars = new Map<string, ChDtype>();
-            if (env) for (const [k, tv] of env) nextVars.set(k, tv.base);
-            nextVars.set(paramName, itemBase);
-            const inferredItemBase = inferNodeBase(lam.body, data.cols, nextVars);
-            const out: unknown[] = new Array(arr.length);
-            let outItemBase: ChDtype | undefined;
-            for (let i = 0; i < arr.length; i++) {
-              const nextEnv = new Map(env);
-              nextEnv.set(paramName, { v: toInternal(arr[i], itemBase), base: itemBase });
-              const res = evalRowExpr(lam.body, rowIdx, data, colIndex, nextEnv, winCache);
-              out[i] = fromInternal(res.v, res.base);
-              if (outItemBase === undefined) outItemBase = res.base;
-            }
-            return { v: out, base: { kind: "array", item: outItemBase ?? inferredItemBase } };
-          }
-          case "arr.filter": {
-            const lam = node.args[1];
-            if (!lam || lam.kind !== "lambda") return unsupported("arr.filter() requires a lambda in toLocal().");
-            const paramName = lam.params[0]!;
-            const out: unknown[] = [];
-            for (let i = 0; i < arr.length; i++) {
-              const nextEnv = new Map(env);
-              const val = toInternal(arr[i], itemBase);
-              nextEnv.set(paramName, { v: val, base: itemBase });
-              if (evalRowExpr(lam.body, rowIdx, data, colIndex, nextEnv, winCache).v === true) out.push(fromInternal(val, itemBase));
-            }
-            return { v: out, base: recv.base };
-          }
-          case "arr.exists": {
-            const lam = node.args[1];
-            if (!lam || lam.kind !== "lambda") return unsupported("arr.exists() requires a lambda in toLocal().");
-            const paramName = lam.params[0]!;
-            for (let i = 0; i < arr.length; i++) {
-              const nextEnv = new Map(env);
-              nextEnv.set(paramName, { v: toInternal(arr[i], itemBase), base: itemBase });
-              if (evalRowExpr(lam.body, rowIdx, data, colIndex, nextEnv, winCache).v === true) return { v: true, base: BOOL_DTYPE };
-            }
-            return { v: false, base: BOOL_DTYPE };
-          }
-          case "arr.all": {
-            const lam = node.args[1];
-            if (!lam || lam.kind !== "lambda") return unsupported("arr.all() requires a lambda in toLocal().");
-            const paramName = lam.params[0]!;
-            for (let i = 0; i < arr.length; i++) {
-              const nextEnv = new Map(env);
-              nextEnv.set(paramName, { v: toInternal(arr[i], itemBase), base: itemBase });
-              if (evalRowExpr(lam.body, rowIdx, data, colIndex, nextEnv, winCache).v !== true) return { v: false, base: BOOL_DTYPE };
-            }
-            return { v: true, base: BOOL_DTYPE };
-          }
-          case "arr.distinct": {
-            const seen = new Set<string>();
-            const out: unknown[] = [];
-            for (const el of arr) {
-              if (el === null || el === undefined) continue;
-              const key = groupKeyIdentity(toInternal(el, itemBase), itemBase);
-              if (!seen.has(key)) {
-                seen.add(key);
-                out.push(el);
-              }
-            }
-            return { v: out, base: { kind: "array", item: itemBase } };
-          }
-          case "arr.sort": {
-            const sortSpec: SortKey = { expr: node.args[0]!, dir: "asc", nulls: "last" };
-            const copy = arr.map((el) => ({ raw: el, val: toInternal(el, itemBase) }));
-            copy.sort((a, b) => compareSortKey(a.val, b.val, itemBase, sortSpec));
-            return { v: copy.map((c) => c.raw), base: recv.base };
-          }
-          case "arr.flatten": {
-            const flatBase = itemBase.kind === "array" ? itemBase : recv.base;
-            const out: unknown[] = [];
-            for (const el of arr) {
-              if (Array.isArray(el)) for (const inner of el) out.push(inner);
-              else out.push(el);
-            }
-            return { v: out, base: flatBase };
-          }
-        }
-      }
-      if (node.name === "tupleAt") {
-        const idx = (node.options.index ?? 1) - 1;
-        const elBase = recv.base.kind === "tuple" && recv.base.elements[idx] ? unwrapDtype(recv.base.elements[idx]!.dtype) : FLOAT64_DTYPE;
-        if (!Array.isArray(recv.v) || idx < 0 || idx >= recv.v.length) return { v: null, base: elBase };
-        return { v: toInternal(recv.v[idx], elBase), base: elBase };
-      }
-      if (node.name === "jsonPath") {
-        const targetDtype = parseDtype(node.options.type ?? "String");
-        const targetBase = unwrapDtype(targetDtype);
-        let cur: unknown = recv.v;
-        if (typeof cur === "string") {
-          try {
-            cur = JSON.parse(cur);
-          } catch {
-            return { v: isCompositeBase(targetBase) ? defaultValueForDtype(targetBase) : null, base: targetBase };
-          }
-        }
-        for (const seg of (node.options.path ?? "").split(".")) {
-          if (cur === null || cur === undefined || typeof cur !== "object" || Array.isArray(cur) || !Object.hasOwn(cur, seg)) {
-            cur = undefined;
-            break;
-          }
-          cur = (cur as Record<string, unknown>)[seg];
-        }
-        if (cur === null || cur === undefined) {
-          return { v: isCompositeBase(targetBase) ? defaultValueForDtype(targetBase) : null, base: targetBase };
-        }
-        if (targetBase.kind === "string") return { v: typeof cur === "string" ? cur : JSON.stringify(cur), base: targetBase };
-        if (targetBase.kind === "bool") {
-          if (typeof cur === "boolean") return { v: cur, base: targetBase };
-          if (cur === 1 || cur === "true") return { v: true, base: targetBase };
-          if (cur === 0 || cur === "false") return { v: false, base: targetBase };
-          return { v: null, base: targetBase };
-        }
-        if (targetBase.kind === "int") {
-          if (typeof cur === "number" && Number.isInteger(cur)) return { v: BigInt(cur), base: targetBase };
-          if (typeof cur === "string" && /^-?\d+$/.test(cur.trim())) return { v: BigInt(cur.trim()), base: targetBase };
-          return { v: null, base: targetBase };
-        }
-        if (targetBase.kind === "float") {
-          if (typeof cur === "number") return { v: targetBase.bits === 32 ? Math.fround(cur) : cur, base: targetBase };
-          if (typeof cur === "string" && cur.trim() !== "" && Number.isFinite(Number(cur))) {
-            const n = Number(cur);
-            return { v: targetBase.bits === 32 ? Math.fround(n) : n, base: targetBase };
-          }
-          return { v: null, base: targetBase };
-        }
-        if (targetBase.kind === "array" && Array.isArray(cur)) return { v: cur, base: targetBase };
-        return { v: toInternal(cur, targetBase), base: targetBase };
-      }
-      const s = String(recv.v);
-      switch (node.name) {
-        case "str.len": return { v: BigInt([...s].length), base: UINT64_DTYPE };
-        case "str.lower": return { v: s.toLowerCase(), base: STRING_DTYPE };
-        case "str.upper": return { v: s.toUpperCase(), base: STRING_DTYPE };
-        case "str.contains": {
-          const sub = evalRowExpr(node.args[1]!, rowIdx, data, colIndex, env, winCache);
-          return { v: sub.v === null ? null : s.includes(String(sub.v)), base: BOOL_DTYPE };
-        }
-        case "str.startsWith": {
-          const sub = evalRowExpr(node.args[1]!, rowIdx, data, colIndex, env, winCache);
-          return { v: sub.v === null ? null : s.startsWith(String(sub.v)), base: BOOL_DTYPE };
-        }
-        case "str.endsWith": {
-          const sub = evalRowExpr(node.args[1]!, rowIdx, data, colIndex, env, winCache);
-          return { v: sub.v === null ? null : s.endsWith(String(sub.v)), base: BOOL_DTYPE };
-        }
-        case "str.slice": {
-          const startVal = evalRowExpr(node.args[1]!, rowIdx, data, colIndex, env, winCache);
-          if (startVal.v === null) return { v: null, base: STRING_DTYPE };
-          const chars = [...s];
-          const rawStart = Number(startVal.v as bigint);
-          const start = rawStart > 0 ? rawStart - 1 : rawStart < 0 ? Math.max(0, chars.length + rawStart) : 0;
-          if (node.args.length >= 3) {
-            const lenVal = evalRowExpr(node.args[2]!, rowIdx, data, colIndex, env, winCache);
-            if (lenVal.v === null) return { v: null, base: STRING_DTYPE };
-            const len = Math.max(0, Number(lenVal.v as bigint));
-            return { v: chars.slice(start, start + len).join(""), base: STRING_DTYPE };
-          }
-          return { v: chars.slice(start).join(""), base: STRING_DTYPE };
-        }
-        case "str.concat": {
-          let out = s;
-          for (let j = 1; j < node.args.length; j++) {
-            const part = evalRowExpr(node.args[j]!, rowIdx, data, colIndex, env, winCache);
-            if (part.v === null) return { v: null, base: STRING_DTYPE };
-            out += String(part.v);
-          }
-          return { v: out, base: STRING_DTYPE };
-        }
-        default:
-          return unsupported(`Built-in ${JSON.stringify(node.name)} is not supported in toLocal().`);
-      }
+      const envRts = (): Map<string, RType> | undefined => {
+        if (!env) return undefined;
+        const m = new Map<string, RType>();
+        for (const [k, tv] of env) m.set(k, rtOfBase(tv.base));
+        return m;
+      };
+      if (recv.v === null) return { v: null, base: rtToBase(inferNodeRt(node, data.cols, envRts())) };
+      return handler.eval(recv, node, {
+        arg: (i) => evalRowExpr(node.args[i]!, rowIdx, data, colIndex, env, winCache),
+        evalBody: (body, varName, val) => {
+          const nextEnv = new Map(env);
+          nextEnv.set(varName, val);
+          return evalRowExpr(body, rowIdx, data, colIndex, nextEnv, winCache);
+        },
+        inferBodyRt: (body, varName, itemRt) => {
+          const nextVars = envRts() ?? new Map<string, RType>();
+          nextVars.set(varName, itemRt);
+          return inferNodeRt(body, data.cols, nextVars);
+        },
+        recvRt: () => inferNodeRt(node.args[0]!, data.cols, envRts()),
+        rtToDtype,
+        unwrapDtype,
+        isCompositeBase,
+        defaultValueForDtype,
+        toInternal,
+        fromInternal,
+        toFloatValue,
+        calerf,
+        roundHalfEvenNum,
+        roundHalfEvenBig,
+        wrapInt,
+        floorDivBig,
+        ymdFromDays,
+        instantPrecision,
+        localWallParts,
+        groupKeyIdentity,
+        compareSortKey,
+        unsupported,
+      });
     }
     default:
       return unsupported(`Expression node ${JSON.stringify(node.kind)} is not supported in toLocal().`);
@@ -2942,9 +2613,10 @@ class LocalFrameImpl {
       const ex = assertRow(resolveDeferred(val, this.#ns), `The column ${name}`);
       const node = closed(ex.node, `The column ${name}`);
       validateNode(node, false, true);
-      const base = inferNodeBase(node, this.#cols);
-      const text = dtypeToText(base);
-      const info: ResultColumn = ex.rt.nullable && !isCompositeBase(base)
+      const rt = ex.rt.kind !== "any" && ex.rt.text ? ex.rt : inferNodeRt(node, this.#cols);
+      const base = rtToBase(rt);
+      const text = rt.text || dtypeToText(base);
+      const info: ResultColumn = rt.nullable && !isCompositeBase(base)
         ? makeNullableCol(name, base, text)
         : Object.freeze({ name, typeText: text, dtype: base });
       assigned.push(Object.freeze([name, node, info] as const));
@@ -3067,12 +2739,14 @@ class LocalFrameImpl {
       const ex = assertAgg(resolveDeferred(val, this.#ns), `The column ${name}`);
       const node = closed(ex.node, `The column ${name}`);
       validateNode(node, true);
-      const base = inferNodeBase(node, this.#cols);
+      const rt = ex.rt.kind !== "any" && ex.rt.text ? ex.rt : inferNodeRt(node, this.#cols);
+      const base = rtToBase(rt);
+      const text = rt.text || dtypeToText(base);
       const info = node.kind === "agg"
         ? inferAggResultCol(name, node, this.#cols)
         : isCompositeBase(base)
-          ? Object.freeze({ name, typeText: dtypeToText(base), dtype: base })
-          : makeNullableCol(name, base, dtypeToText(base));
+          ? Object.freeze({ name, typeText: text, dtype: base })
+          : makeNullableCol(name, base, text);
       measures.push(Object.freeze([name, node, info] as const));
       nextCols.push(toLocalCol(info));
     }

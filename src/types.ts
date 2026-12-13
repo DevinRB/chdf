@@ -2,6 +2,7 @@
 // the compiler share. The static types live in spec/contracts.ts; this file is
 // what they mean at run time. It is a first cut of the type table (spec §6.1).
 
+import type { Duration } from "../spec/contracts.ts";
 import { illFormed, typeText } from "./classify.ts";
 import { fail } from "./errors.ts";
 import { strict } from "./takes.ts";
@@ -351,3 +352,104 @@ export function fullKeyType(a: RType, b: RType): RType | string {
     default: return "Join on keys of one type: bring one side to the other's type before the full join.";
   }
 }
+
+export const DAY = 86_400_000_000_000n;
+export const TIME_DIFF_UNITS = ["ns", "us", "ms", "s", "m", "h", "d", "w"] as const;
+export const DATE_DIFF_UNITS = ["d", "w"] as const;
+export type TimeDiffUnit = (typeof TIME_DIFF_UNITS)[number];
+export const SCALAR_LIT = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip)$/;
+export const isBool = (rt: RType): boolean => rt.kind === "bool" || rt.kind === "any";
+
+type Arith = "ADD" | "SUB" | "MUL";
+
+const rtName = (rt: RType): string => rt.text || rt.kind;
+const intRt = (bits: number, signed: boolean): RType => t[`${signed ? "Int" : "UInt"}${bits}` as "Int8"].rt;
+const nextBits = (bits: number): number => Math.min(bits * 2, 256);
+
+export function numbers(what: string, ...operands: readonly RType[]): boolean {
+  for (const rt of operands) if (!isNumeric(rt)) fail("E-TYPE", `${what} requires numeric operands, not ${rtName(rt)}.`);
+  return operands.every((rt) => rt.kind !== "any");
+}
+
+export const magnitude = (rt: RType): number =>
+  rt.kind === "decimal" ? ((digits) => (digits <= 9 ? 31 : digits <= 18 ? 63 : digits <= 38 ? 127 : 255))(rt.bits ?? 38) : (rt.bits ?? 64) - (rt.signed === false ? 0 : 1);
+
+const past128 = (...operands: readonly RType[]): boolean => operands.some((rt) => magnitude(rt) > 128);
+
+function decimalResult(scale: number, what: string, ...operands: readonly RType[]): RType {
+  const digits = past128(...operands) ? 76 : 38;
+  if (scale > digits) {
+    fail("E-TYPE", `${what} requires scale ${scale}, which exceeds its ${digits}-digit decimal precision (S13).`, { suggestion: digits === 38 ? "Call widen() on an operand to promote the result to 76 digits (Decimal256)." : "Cast an operand to a decimal with smaller scale." });
+  }
+  return t.Decimal(digits, scale).rt;
+}
+
+export function arithmeticType(op: Arith, a: RType, b: RType): RType {
+  if (!numbers("Arithmetic", a, b)) return ANY;
+  const isNull = a.nullable || b.nullable;
+  if (a.kind === "float" || b.kind === "float") return nullable(FLOAT, isNull);
+  if (a.kind === "decimal" || b.kind === "decimal") {
+    const [x, y] = [a.scale ?? 0, b.scale ?? 0];
+    return nullable(decimalResult(op === "MUL" ? x + y : Math.max(x, y), `${rtName(a)} ${op === "ADD" ? "plus" : op === "SUB" ? "minus" : "times"} ${rtName(b)}`, a, b), isNull);
+  }
+  const [x, y] = [a.bits ?? 64, b.bits ?? 64];
+  if (a.signed !== b.signed && (a.signed === false ? x : y) >= 64) {
+    fail("E-TYPE", `Cannot combine ${rtName(a)} with ${rtName(b)}: mixing a signed integer with an unsigned integer of 64 bits or more has no valid result type (S14).`);
+  }
+  const bits = Math.max(x, y);
+  return nullable(intRt(bits >= 64 ? bits : bits * 2, op === "SUB" || a.signed !== false || b.signed !== false), isNull);
+}
+
+export function quotientType(a: RType, b: RType): RType {
+  if (!numbers("Division", a, b)) return ANY;
+  if (a.kind === "float" || b.kind === "float" || (a.kind !== "decimal" && b.kind !== "decimal")) return nullable(FLOAT, a.nullable || b.nullable);
+  return nullable(decimalResult((a.kind === "decimal" ? a : b).scale ?? 0, "The quotient", a, b));
+}
+
+export function negatedType(a: RType): RType {
+  if (!numbers("neg", a) || a.kind !== "int" || a.signed !== false) return a;
+  return nullable(intRt(nextBits(a.bits ?? 64), true), a.nullable);
+}
+
+export function absoluteType(a: RType): RType {
+  return numbers("abs", a) && a.kind === "int" ? nullable(intRt(a.bits ?? 64, false), a.nullable) : a;
+}
+
+export function widenedType(a: RType): RType {
+  if (!numbers("widen", a)) return ANY;
+  if (a.kind === "decimal") return nullable(t.Decimal(((digits) => (digits <= 9 ? 18 : digits <= 18 ? 38 : 76))(a.bits ?? 38), a.scale ?? 0).rt, a.nullable);
+  return nullable(a.kind === "float" ? FLOAT : intRt(nextBits(a.bits ?? 64), a.signed !== false), a.nullable);
+}
+
+export function powerType(a: RType, exponent: RType): RType {
+  return numbers("pow", a, exponent) ? nullable(FLOAT, a.nullable || exponent.nullable) : ANY;
+}
+
+export function sumType(a: RType): RType {
+  if (a.kind === "bool") return UINT64;
+  if (!numbers("sum", a)) return ANY;
+  if (a.kind === "int") return intRt(Math.max(a.bits ?? 64, 64), a.signed !== false);
+  return a.kind === "decimal" ? t.Decimal((a.bits ?? 38) > 38 ? 76 : 38, a.scale ?? 0).rt : FLOAT;
+}
+
+export const zoneOf = (rt: RType): string | undefined => /'([^']*)'\)$/.exec(rt.text)?.[1];
+
+export const stepPrecision = (step: Duration): number =>
+  step.kind === "fixed" ? 9 - /0*$/.exec(step.ns.slice(-9).padStart(9, "0"))![0].length : 0;
+
+export function bucketRt(inRt: RType, step: Duration, tzOpt?: string, isFloor = false): RType {
+  const digits = stepPrecision(step);
+  if (inRt.kind === "date") {
+    return nullable(t.DateTime64(digits, tzOpt ?? "UTC").rt, isFloor && inRt.nullable);
+  }
+  if (inRt.kind === "time") {
+    if (isFloor) return nullable(inRt, inRt.nullable);
+    if (digits > (inRt.precision ?? 0)) return t.DateTime64(digits, zoneOf(inRt)).rt;
+    return nullable(inRt, false);
+  }
+  return nullable(inRt, isFloor && inRt.nullable);
+}
+
+export const arrayOf = (item: RType): RType =>
+  Object.freeze({ kind: "array", nullable: false, text: item.kind === "any" || !item.text ? "" : `Array(${item.nullable ? `Nullable(${item.text})` : item.text})`, item: item.text ? item : ANY });
+
