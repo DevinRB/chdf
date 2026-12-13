@@ -16,15 +16,15 @@
 // A chain is printed in the fewest stages these allow (pass 4), and every piece of
 // the text knows the plan node that asked for it, which is the source map.
 
-import type { Codec, Duration, FixedDuration, Law, Ledger, NodePath, SourceMapEntry } from "../spec/contracts.ts";
+import type { Builtin, Codec, Duration, FixedDuration, Law, Ledger, NodePath, SourceMapEntry } from "../spec/contracts.ts";
+import { BUILTIN_SQL, isExpensiveBuiltin, rtFromTypeText } from "./builtins.ts";
 import { fnName, ident, paramName, typeText } from "./classify.ts";
 import { attachErrorLocation, fail, notYet } from "./errors.ts";
-import { INSTANT, UNKNOWN, absoluteType, arithmeticType, arrayOf, bucketRt, magnitude, negatedType, nodeType, powerType, quotientType, stepPrecision, sumType, widenedType, zoneOf, type Node, type SortKey, type TimeDiffUnit } from "./expr.ts";
+import { INSTANT, UNKNOWN, absoluteType, arithmeticType, bucketRt, magnitude, negatedType, nodeType, powerType, quotientType, stepPrecision, sumType, widenedType, zoneOf, type Node, type SortKey } from "./expr.ts";
 import { INSPECT, formatCompiledSummary } from "./format.ts";
 import { IR_VERSION, canonicalText, planHash, type PlanNode } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
-import { parseDtype } from "./dtype.ts";
 import { ledgerOf, type Proof } from "./evidence.ts";
 import { ANY, BOOL, FLOAT, UINT64, fullKeyType, joinKeys, meetsNothing, nullable, quoteLabel, t, type KeyForm, type RType } from "./types.ts";
 import type { Canonical } from "./value.ts";
@@ -311,7 +311,7 @@ const below = (parent: At, ...keys: readonly (string | number)[]): At => ({ plac
  * as it is written, so the source map is read off the text and nothing is searched for afterwards. A fragment may stand
  * in two places, which is how a column is written again where it is used.
  */
-type Frag = string | Ref | Span | Windowed | Over | Call | readonly Frag[];
+export type Frag = string | Ref | Span | Windowed | Over | Call | readonly Frag[];
 /** An input column of a stage, qualified by the stage's alias: a leaf that knows the name it reads, so what a fragment reads is read off it. */
 class Ref {
   readonly text: string;
@@ -441,11 +441,7 @@ function sourceMap(spans: readonly Spanned[]): readonly SourceMapEntry[] {
  */
 export const REWRITE_MOST = 16;
 
-/** Built-ins (transcendentals and array loops) whose computed columns are never duplicated when referenced more than once (L13). */
-const EXPENSIVE_BUILTINS = new Set([
-  "exp", "ln", "log10", "sqrt", "erf", "erfc",
-  "arr.map", "arr.filter", "arr.exists", "arr.all", "arr.distinct", "arr.sort", "arr.flatten", "arr.sum", "arr.any",
-]);
+/** Built-in size heuristic uses `isExpensiveBuiltin()` from `src/builtins.ts` (L13). */
 
 /** A column of a stage, as an expression over the stage's input. */
 interface Column {
@@ -518,32 +514,7 @@ interface Stage {
 const sortSuffix = (key: Pick<SortKey, "dir" | "nulls" | "collate">): string =>
   ` ${key.dir === "desc" ? "DESC" : "ASC"} NULLS ${key.nulls === "first" ? "FIRST" : "LAST"}${key.collate ? ` COLLATE '${key.collate}'` : ""}`;
 
-function rtFromTypeText(text: string): RType {
-  const d = parseDtype(text);
-  const conv = (dt: ReturnType<typeof parseDtype>): RType => {
-    switch (dt.kind) {
-      case "nullable": return nullable(conv(dt.inner), true);
-      case "lowCardinality": case "simpleAggregateFunction": return conv(dt.inner);
-      case "bool": return BOOL;
-      case "int": return Object.freeze({ kind: "int", nullable: false, text: `${dt.signed ? "Int" : "UInt"}${dt.bits}`, bits: dt.bits, signed: dt.signed });
-      case "float": return Object.freeze({ kind: "float", nullable: false, text: `Float${dt.bits}`, bits: dt.bits });
-      case "decimal": return Object.freeze({ kind: "decimal", nullable: false, text: `Decimal(${dt.precision}, ${dt.scale})`, bits: dt.precision, scale: dt.scale });
-      case "string": return dt.fixed !== undefined ? t.FixedString(dt.fixed).rt : t.String.rt;
-      case "date": return dt.wide ? t.Date32.rt : t.Date.rt;
-      case "datetime": return t.DateTime(dt.timezone).rt;
-      case "datetime64": return t.DateTime64(dt.precision, dt.timezone).rt;
-      case "enum": return Object.freeze({ kind: "enum", nullable: false, text, labels: Object.freeze(dt.members.map(([l]) => l)) });
-      case "uuid": return t.UUID.rt;
-      case "ipv4": return t.IPv4.rt;
-      case "ipv6": return t.IPv6.rt;
-      case "array": return arrayOf(conv(dt.item));
-      case "map": return Object.freeze({ kind: "map", nullable: false, text, key: conv(dt.key), item: conv(dt.value) });
-      case "tuple": return Object.freeze({ kind: "tuple", nullable: false, text, elements: Object.freeze(dt.elements.map((e) => conv(e.dtype))) });
-      case "opaque": return dt.text === "JSON" || dt.text.startsWith("JSON(") ? Object.freeze({ kind: "json", nullable: false, text: dt.text }) : Object.freeze({ kind: "opaque", nullable: false, text: dt.text });
-    }
-  };
-  return conv(d);
-}
+/** `rtFromTypeText` lives in `src/builtins.ts` and is imported above. */
 
 /**
  * The name of a stage's output where another stage reads it: its position, after `a` in one stage and `b` in the next, `_chdf_a1`.
@@ -2149,7 +2120,7 @@ class Printer {
       case "at": case "dictGet": case "lambda": case "shift": return inside(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "agg": return parts(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "window": return scoped(node).reduce((n, part) => n + this.#size(part, stage), 1);
-      case "builtin": return held(node).reduce((n, part) => n + this.#size(part, stage), EXPENSIVE_BUILTINS.has(node.name) ? REWRITE_MOST : 1);
+      case "builtin": return held(node).reduce((n, part) => n + this.#size(part, stage), isExpensiveBuiltin(node.name) ? REWRITE_MOST : 1);
       case "call": case "aggCall": case "raw": case "as": return held(node).reduce((n, part) => n + this.#size(part, stage), 1);
       default: return 1;
     }
@@ -2479,169 +2450,34 @@ class Printer {
         return { sql: guarded, rt: outRt };
       }
       case "builtin": {
+        const lower = BUILTIN_SQL[node.name as Builtin];
+        if (!lower) return defect(node as never);
         // UTF-8 aware (S19, §5.1): `.str` operates by character, `.bytes` by byte. FixedString keeps padding bytes via `substring(x, 1)` (#212).
         const hay = this.expr(node.args[0]!, below(at, "args", 0), stage);
-        const text = /FixedString\(/.test(hay.rt.text) ? ["substring(", hay.sql, ", 1)"] : hay.sql;
-        const argAt = (i: number): Typed => this.expr(node.args[i]!, below(at, "args", i), stage);
-        const call1 = (fn: string, a: Frag, rt: RType): Typed => ({ sql: [`${fn}(`, a, ")"], rt });
-        const call2 = (fn: string, a: Frag, rt: RType, uint8Bool?: true): Typed => ({ sql: [`${fn}(`, a, ", ", argAt(1).sql, ")"], rt, ...(uint8Bool ? { uint8Bool } : {}) });
-        const n = hay.rt.nullable;
-        switch (node.name) {
-          case "str.len": return call1("lengthUTF8", text, nullable(UINT64, n));
-          case "str.lower": return call1("lowerUTF8", text, nullable(t.String.rt, n));
-          case "str.upper": return call1("upperUTF8", text, nullable(t.String.rt, n));
-          case "bytes.len": return call1("length", hay.sql, nullable(UINT64, n));
-          case "arr.len": return call1("length", hay.sql, UINT64);
-          case "str.startsWith": return call2("startsWith", hay.sql, nullable(BOOL, n), true);
-          case "str.endsWith": return call2("endsWith", text, nullable(BOOL, n), true);
-          case "str.like": return call2("like", text, nullable(BOOL, n), true);
-          case "str.contains": return { sql: ["(position(", text, ", ", argAt(1).sql, ") > 0)"], rt: nullable(BOOL, n), uint8Bool: true };
-          case "str.slice":
-          case "bytes.slice": {
-            const len = node.args[2] ? argAt(2) : undefined;
-            const fn = node.name === "str.slice" ? "substringUTF8" : "substring";
-            return { sql: [`${fn}(`, node.name === "str.slice" ? text : hay.sql, ", ", argAt(1).sql, ...(len ? [", ", len.sql] : []), ")"], rt: nullable(t.String.rt, n) };
-          }
-          case "str.concat": {
-            const asText = (x: Typed): Frag => (/FixedString\(/.test(x.rt.text) ? ["substring(", x.sql, ", 1)"] : x.sql);
-            const rest = node.args.slice(1).map((_, i) => argAt(i + 1));
-            const nulls = n || rest.some((r) => r.rt.nullable);
-            return { sql: ["concat(", ...joined([text, ...rest.map(asText)], ", "), ")"], rt: nullable(t.String.rt, nulls) };
-          }
-          case "arr.at": return call2("arrayElementOrNull", hay.sql, nullable(hay.rt.item ?? UNKNOWN));
-          case "arr.contains": return call2("has", hay.sql, BOOL, true);
-          case "arr.sum": {
-            const item = hay.rt.item ?? UNKNOWN;
-            const outRt = item.kind === "opaque" || item.kind === "any" ? UNKNOWN : nullable(sumType(item), n);
-            if (item.nullable && item.kind !== "opaque" && item.kind !== "any") {
-              const zero = item.kind === "float" && item.bits === 64 ? "0." : this.#zeroLit(nullable(item, false));
-              return { sql: ["arraySum(_chdf_s -> ifNull(_chdf_s, ", zero, "), ", hay.sql, ")"], rt: outRt };
-            }
-            return call1("arraySum", hay.sql, outRt);
-          }
-          case "arr.map":
-          case "arr.filter":
-          case "arr.exists":
-          case "arr.all": {
-            const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;
-            const paramName = lam.params[0]!;
-            const prev = this.#vars.get(paramName);
-            this.#vars.set(paramName, hay.rt.item ?? UNKNOWN);
-            let body: Typed;
-            try { body = this.expr(lam.body, below(at, "args", 1, "body"), stage); } finally { if (prev === undefined) this.#vars.delete(paramName); else this.#vars.set(paramName, prev); }
-            const lp = `${RESERVED}${paramName}`;
-            if (node.name === "arr.map") {
-              const mapped: Frag = body.rt.kind === "bool" && body.uint8Bool ? ["toBool(", body.sql, ")"] : body.sql;
-              return { sql: ["arrayMap(", lp, " -> ", mapped, ", ", hay.sql, ")"], rt: arrayOf(body.rt) };
-            }
-            const cond: Frag = body.rt.nullable ? ["ifNull(", body.sql, ", 0)"] : body.sql;
-            if (node.name === "arr.filter") return { sql: ["arrayFilter(", lp, " -> ", cond, ", ", hay.sql, ")"], rt: hay.rt };
-            const fnName = node.name === "arr.exists" ? "arrayExists" : "arrayAll";
-            return { sql: [`${fnName}(`, lp, " -> ", cond, ", ", hay.sql, ")"], rt: BOOL, uint8Bool: true };
-          }
-          case "arr.distinct": return call1("arrayDistinct", hay.sql, hay.rt.kind === "array" ? arrayOf(nullable(hay.rt.item ?? UNKNOWN, false)) : hay.rt);
-          case "arr.sort": return call1("arraySort", hay.sql, hay.rt);
-          case "arr.flatten": return call1("arrayFlatten", hay.sql, hay.rt.item ?? UNKNOWN);
-          case "jsonPath": {
-            const targetRt = rtFromTypeText(node.options.type!);
-            const isScalar = SCALAR.test(targetRt.kind);
-            const targetText = isScalar ? `Nullable(${nullable(targetRt, false).text})` : targetRt.text;
-            const outRt = isScalar ? nullable(targetRt, true) : targetRt;
-            const segs = node.options.path!.split(".");
-            const isNativeJson = hay.rt.kind === "json" || hay.rt.text === "JSON" || hay.rt.text.startsWith("JSON(");
-            if (isNativeJson) {
-              const sub: Frag = [hay.sql, ...segs.map((seg) => `.${quote(seg)}`)];
-              return isScalar
-                ? { sql: ["accurateCastOrNull(", sub, `, ${quoteLabel(targetText)})`], rt: outRt }
-                : { sql: ["CAST(", sub, ` AS ${targetText})`], rt: outRt };
-            }
-            const pathParams = segs.map((seg) => this.#litParam("String", seg));
-            return { sql: ["JSONExtract(", hay.sql, ", ", ...joined(pathParams, ", "), `, ${quoteLabel(targetText)})`], rt: outRt };
-          }
-          case "tupleAt": {
-            const idx = node.options.index!;
-            const elRt = hay.rt.elements?.[idx - 1] ?? UNKNOWN;
-            return { sql: ["tupleElement(", hay.sql, `, ${idx})`], rt: nullable(elRt, elRt.nullable || hay.rt.nullable) };
-          }
-          case "keys": return call1("mapKeys", hay.sql, arrayOf(nullable(hay.rt.key ?? UNKNOWN, false)));
-          case "dt.year":
-          case "dt.month":
-          case "dt.day":
-          case "dt.hour":
-          case "dt.minute":
-          case "dt.second": {
-            const [fn, partRt] = TIME_PART[node.name]!;
-            if (hay.rt.kind === "date") return call1(fn, hay.sql, nullable(partRt, n));
-            const tz = node.options.tz ?? zoneOf(hay.rt) ?? "UTC";
-            return { sql: [`${fn}(`, hay.sql, ", ", this.#litParam("String", tz), ")"], rt: nullable(partRt, n) };
-          }
-          case "dt.floor":
-            return this.#floorTime(hay, node.options.every!, node.options.tz);
-          case "dt.diff": {
-            const other = argAt(1);
-            const unit = node.options.unit!;
-            const resRt = nullable(FLOAT, n || other.rt.nullable);
-            if (hay.rt.kind === "date") {
-              const deltaDays: Frag = ["(toInt64(toDate32(", hay.sql, ")) - toInt64(toDate32(", other.sql, ")))"];
-              return {
-                sql: unit === "d" ? ["toFloat64(", deltaDays, ")"] : ["(toFloat64(", deltaDays, ") / ", this.#litParam("Float64", "7"), ")"],
-                rt: resRt,
-              };
-            }
-            const isDateTime32 = (rt: RType): boolean => !rt.text.startsWith("DateTime64");
-            if (isDateTime32(hay.rt) && isDateTime32(other.rt)) {
-              const deltaSec: Frag = ["(toInt64(", hay.sql, ") - toInt64(", other.sql, "))"];
-              const SEC_DIV: Partial<Record<TimeDiffUnit, string>> = { m: "60", h: "3600", d: "86400", w: "604800" };
-              const SEC_MUL: Partial<Record<TimeDiffUnit, string>> = { ms: "1000", us: "1000000", ns: "1000000000" };
-              if (unit === "s") return { sql: ["toFloat64(", deltaSec, ")"], rt: resRt };
-              if (SEC_DIV[unit]) return { sql: ["(toFloat64(", deltaSec, ") / ", this.#litParam("Float64", SEC_DIV[unit]!), ")"], rt: resRt };
-              return { sql: ["(toFloat64(", deltaSec, ") * ", this.#litParam("Float64", SEC_MUL[unit]!), ")"], rt: resRt };
-            }
-            const toNano128 = (x: Typed): Frag => {
-              if (!x.rt.text.startsWith("DateTime64")) {
-                return ["(toInt128(toInt64(", x.sql, ")) * toInt128(1000000000))"];
-              }
-              const mult = 10n ** BigInt(9 - (x.rt.precision ?? 0));
-              const raw = (v: Frag): Frag => (mult === 1n ? ["toInt128(reinterpretAsInt64(", v, "))"] : ["(toInt128(reinterpretAsInt64(", v, `)) * toInt128(${mult}))`]);
-              return x.rt.nullable ? let1((v) => ["if(isNull(", v, "), NULL, ", raw(["assumeNotNull(", v, ")"]), ")"], x.sql) : raw(x.sql);
-            };
-            const deltaNs: Frag = ["(", toNano128(hay), " - ", toNano128(other), ")"];
-            const UNIT_NS: Record<TimeDiffUnit, string> = {
-              ns: "1",
-              us: "1000",
-              ms: "1000000",
-              s: "1000000000",
-              m: "60000000000",
-              h: "3600000000000",
-              d: "86400000000000",
-              w: "604800000000000",
-            };
-            return {
-              sql: unit === "ns" ? ["toFloat64(", deltaNs, ")"] : ["(toFloat64(", deltaNs, ") / ", this.#litParam("Float64", UNIT_NS[unit]), ")"],
-              rt: resRt,
-            };
-          }
-          case "plus":
-          case "minus":
-            return this.#shiftTime(hay, node.options.length!, node.name === "plus");
-          case "round": {
-            const d = node.options.decimals ?? 0;
-            return {
-              sql: d === 0 ? ["roundBankers(", hay.sql, ")"] : ["roundBankers(", hay.sql, ", ", this.#litParam("Int8", String(d)), ")"],
-              rt: hay.rt,
-            };
-          }
-          case "ln":
-          case "exp":
-          case "sqrt":
-          case "erf":
-          case "erfc": {
-            const fn = node.name === "ln" ? "log" : node.name;
-            const arg: Frag = (node.name === "ln" || node.name === "exp") && hay.rt.text === "Float32" ? ["toFloat64(", hay.sql, ")"] : hay.sql;
-            return { sql: [`${fn}(`, arg, ")"], rt: nullable(FLOAT, hay.rt.nullable) };
-          }
-          default: return defect(node satisfies never);
-        }
+        const text: Frag = /FixedString\(/.test(hay.rt.text) ? ["substring(", hay.sql, ", 1)"] : hay.sql;
+        return lower(node, {
+          hay,
+          text,
+          argAt: (i) => this.expr(node.args[i]!, below(at, "args", i), stage),
+          expr: (sub, ...path) => this.expr(sub, below(at, ...path), stage),
+          litParam: (type, value) => this.#litParam(type, value),
+          zeroLit: (rt) => this.#zeroLit(rt),
+          floorTime: (x, step, tz) => this.#floorTime(x, step, tz),
+          shiftTime: (x, by, forward) => this.#shiftTime(x, by, forward),
+          withVar: (name, rt, fn) => {
+            const prev = this.#vars.get(name);
+            this.#vars.set(name, rt);
+            try { return fn(); } finally { if (prev === undefined) this.#vars.delete(name); else this.#vars.set(name, prev); }
+          },
+          let1,
+          joined,
+          quoteLabel,
+          quote,
+          rtFromTypeText,
+          isScalarKind: (k) => SCALAR.test(k),
+          reserved: RESERVED,
+          unknown: UNKNOWN,
+        });
       }
       case "cast": {
         // A conversion function keeps Nullable whatever `cast_keep_nullable` says, which CAST does not.
@@ -3558,14 +3394,6 @@ class Printer {
 
 const DAY_NS = 86_400_000_000_000n;
 const INT64_MAX = 9_223_372_036_854_775_807n;
-const TIME_PART: Readonly<Record<string, readonly [fn: string, rt: RType]>> = {
-  "dt.year": ["toYear", t.UInt16.rt],
-  "dt.month": ["toMonth", t.UInt8.rt],
-  "dt.day": ["toDayOfMonth", t.UInt8.rt],
-  "dt.hour": ["toHour", t.UInt8.rt],
-  "dt.minute": ["toMinute", t.UInt8.rt],
-  "dt.second": ["toSecond", t.UInt8.rt],
-};
 
 /**
  * An instant where its type is read and not only its value: selected, assigned, passed on. Its slot is typed in UTC
@@ -3625,7 +3453,7 @@ function exactSum(sql: Frag, rt: RType, fn = "sum"): Frag {
 // So every operand is first a decimal of a width in which the operation cannot leave: 128 bits where both have at most 64, and
 // otherwise 256, from which a result of at most 38 digits is brought back by a conversion that fails where it does not fit.
 
-interface Typed { readonly sql: Frag; readonly rt: RType; readonly uint8Bool?: true }
+export interface Typed { readonly sql: Frag; readonly rt: RType; readonly uint8Bool?: true }
 type Comparison = "EQ" | "NEQ" | "LT" | "LTE" | "GT" | "GTE";
 
 /** The variables of a function the printer writes around a lowering that reads a large operand more than once: reserved names (§10). */

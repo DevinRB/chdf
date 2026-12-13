@@ -12,10 +12,11 @@
 // parameter takes (S25); where an optional one may stand, and what the
 // bindings make of each (S26).
 
-import type { Advisory, Codec, ColumnOrigin, Duration, FixedDuration, TableInfo } from "../spec/contracts.ts";
+import type { Advisory, Builtin, Codec, ColumnOrigin, Duration, FixedDuration, TableInfo } from "../spec/contracts.ts";
+import { BUILTIN_BIND, builtinKeyEffect, hasBuiltin } from "./builtins.ts";
 import { attachErrorLocation, ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
-import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, count, noNaN, nodeType, ranking, rawFrom, serverCall, stepPrecision, stringTest, when, widenedType, zoneOf, type Grain, type Node } from "./expr.ts";
+import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, count, noNaN, nodeType, ranking, rawFrom, serverCall, stringTest, when, widenedType, zoneOf, type Grain, type Node } from "./expr.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { asofPicksUnique, ledgerOf, limitByTotal, limitTotal, meets, picksUnique } from "./evidence.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf, runWithBinderLocation } from "./frame.ts";
@@ -41,8 +42,6 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 
 /** The node kinds with a lowering. */
 const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|explode|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|dictGet|lambda|var|agg|shift|call|aggCall|raw)$/;
-/** The built-ins the printer lowers (spec §5.1, A18, T5). */
-const BUILT = /^(str\.(len|lower|upper|slice|contains|startsWith|endsWith|like|concat)|bytes\.(len|slice)|dt\.(floor|year|month|day|hour|minute|second|diff)|arr\.(len|at|contains|map|filter|exists|all|distinct|sort|flatten|sum)|jsonPath|tupleAt|keys|plus|minus|round|ln|exp|sqrt|erf|erfc)$/;
 const DAY = 86_400_000_000_000n;
 const INT64_MAX = 9_223_372_036_854_775_807n;
 const INT128_MAX = (1n << 127n) - 1n;
@@ -180,7 +179,7 @@ function compiles(root: PlanNode, first = false, uniqueOrdered?: ReadonlySet<Nod
       const ordered = first && (node.kind === "shift" || node.kind === "window" || (node.kind === "agg" && ORDERED.test(node.kernel!)));
       const waits =
         node.kind === undefined || Array.isArray(value) || ordered ? undefined
-        : node.kind === "builtin" ? (BUILT.test(node.name!) ? undefined : written(node.name!))
+        : node.kind === "builtin" ? (hasBuiltin(node.name!) ? undefined : written(node.name!))
         : node.kind === "window" ? undefined
         : !LOWERED.test(node.kind) ? written(node.scope?.kind ?? node.kind)
         : node.op && Object.hasOwn(WRITTEN, node.op) ? written(node.op)
@@ -343,7 +342,7 @@ export function missingLowerings(input: PlanNode | { readonly root: PlanNode }):
       }
       if (node.kind === "shift" && !WINDOW_PLACES.has(where)) record(`Compiling a shift in ${where}`);
       let waits: string | undefined;
-      if (node.kind === "builtin") waits = BUILT.test(node.name!) ? undefined : written(node.name!);
+      if (node.kind === "builtin") waits = hasBuiltin(node.name!) ? undefined : written(node.name!);
       else if (node.kind === "window") waits = undefined;
       else if (node.kind !== undefined && !LOWERED.test(node.kind)) waits = written(node.scope?.kind ?? node.kind);
       else if (node.op && Object.hasOwn(WRITTEN, node.op)) waits = written(node.op);
@@ -765,96 +764,32 @@ class Binder {
         return checked.ex;
       }
       case "builtin": {
+        const bindFn = BUILTIN_BIND[node.name as Builtin];
+        if (!bindFn) return notYet(`Compiling ${node.name}()`);
         const hay = this.#at(["args", 0], () => ex(node.args[0]!));
-        const dyn = hay as unknown as Record<string, Call>;
-        const [ns, method] = node.name.split(".") as [string, string | undefined];
-        const litVal = (i: number) => (node.args[i] as Extract<Node, { kind: "lit" }>).value;
-        if (/^(str\.(len|lower|upper)|bytes\.len|arr\.len)$/.test(node.name)) return dyn[ns]![method!]!();
-        if (node.name === "keys") return hay.keys();
-        if (node.name === "round") return hay.round(node.options.decimals);
-        if (node.name === "ln" || node.name === "exp" || node.name === "sqrt" || node.name === "erf" || node.name === "erfc") {
-          return hay[node.name]();
-        }
-        if (node.name === "str.concat") {
-          const parts = node.args.slice(1).map((a, i) => this.#at(["args", i + 1], () => ex(a)));
-          return dyn["str"]!["concat"]!(...parts);
-        }
-        if (node.name === "str.slice" || node.name === "bytes.slice") return dyn[ns]![method!]!(BigInt(litVal(1) as string), node.args[2] ? BigInt(litVal(2) as string) : undefined);
-        if (node.name === "str.startsWith" || node.name === "str.contains" || node.name === "str.endsWith" || node.name === "str.like") {
-          let needle = node.args[1]!;
-          if (needle.kind === "param" && needle.type === undefined) { needle = Object.freeze({ ...needle, type: "String" }); nodeType.set(needle, t.String.rt); }
-          return stringTest(node.name, hay, this.#at(["args", 1], () => ex(needle)));
-        }
-        if (node.name === "arr.at") {
-          if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.at needs an array, not ${hay.rt.text || hay.rt.kind}.`);
-          if (hay.rt.kind === "array" && hay.rt.item!.kind !== "any" && !SCALAR_KIND.test(hay.rt.item!.kind)) return notYet(`Compiling arr.at() on Array of non-scalar ${hay.rt.item!.text || hay.rt.item!.kind}`);
-          const idxArg = node.args[1]!;
-          if (idxArg.kind === "lit" && idxArg.type === "Int64") return dyn["arr"]!["at"]!(BigInt(idxArg.value as string));
-          return dyn["arr"]!["at"]!(this.#at(["args", 1], () => this.ex(idxArg, c, false)));
-        }
-        if (node.name === "arr.sum" || node.name === "arr.distinct" || node.name === "arr.sort" || node.name === "arr.flatten") {
-          if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `${node.name} needs an array, not ${hay.rt.text || hay.rt.kind}.`);
-          return dyn["arr"]![method!]!();
-        }
-        if (node.name === "arr.contains") {
-          if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.contains needs an array, not ${hay.rt.text || hay.rt.kind}.`);
-          const item = hay.rt.item ?? ANY;
-          const val = this.#at(["args", 1], () => this.ex(node.args[1]!, c, false, item));
-          if (item.kind !== "any" && val.rt.text !== item.text) return fail("E-TYPE", `arr.contains value must be ${item.text}, not ${val.rt.text || val.rt.kind}.`);
-          return new Ex(node, hay.grain, t.Bool.rt, false);
-        }
-        if (node.name === "arr.map" || node.name === "arr.filter" || node.name === "arr.exists" || node.name === "arr.all") {
-          const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;
-          const paramName = lam.params[0]!;
-          return dyn["arr"]![method!]!((elem: Ex) => {
-            const prev = this.#vars.get(paramName);
-            this.#vars.set(paramName, elem);
-            try { return this.#at(["args", 1, "body"], () => this.ex(lam.body, c, false)); } finally { if (prev === undefined) this.#vars.delete(paramName); else this.#vars.set(paramName, prev); }
-          });
-        }
-        if (node.name === "jsonPath") {
-          const targetRt = typeOf(node.options.type);
-          return hay.jsonPath(node.options.path, { text: node.options.type!, rt: targetRt });
-        }
-        if (node.name === "tupleAt") {
-          return hay.tupleAt(node.options.index);
-        }
-        if (node.name === "dt.diff") {
-          if (hay.rt.kind === "any") return fail("E-TYPE", `dt.diff needs a known date or time type; call .as(...) on the expression first (§6.2).`);
-          const rhs = node.args[1]!;
-          const other = this.#at(["args", 1], () => (untyped(rhs) ? this.#use(rhs, hay.rt, criterion) : this.ex(rhs, c, false, hay.rt)));
-          return dyn["dt"]!["diff"]!(other, node.options.unit);
-        }
-        if (/^dt\.(year|month|day|hour|minute|second|floor)$/.test(node.name) || node.name === "plus" || node.name === "minus") {
-          if (hay.rt.kind === "any") return fail("E-TYPE", `${node.name} needs a known date or time type; call .as(...) on the expression first (§6.2).`);
-          if (node.name === "dt.minute" || node.name === "dt.second") return dyn["dt"]![method!]!();
-          if (/^dt\.(year|month|day|hour)$/.test(node.name)) {
-            return node.options.tz !== undefined ? dyn["dt"]![method!]!({ tz: node.options.tz }) : dyn["dt"]![method!]!();
-          }
-          if (node.name === "dt.floor") {
-            const step = node.options.every!;
-            const built = node.options.tz !== undefined ? dyn["dt"]!["floor"]!(durationText(step), { tz: node.options.tz }) : dyn["dt"]!["floor"]!(durationText(step));
-            if (step.kind === "fixed") {
-              const ns = BigInt(step.ns);
-              const prec = hay.rt.kind === "date" ? stepPrecision(step) : (hay.rt.precision ?? 0);
-              const tickNs = 10n ** BigInt(9 - prec);
-              if (hay.rt.kind === "time" && ns % DAY !== 0n && ns % tickNs !== 0n && tickNs % ns !== 0n) {
-                return notYet(`Compiling dt.floor() with step ${step.ns}ns on ${hay.rt.text}`);
-              }
-              if (ns % DAY === 0n && ns / DAY > INT64_MAX) return fail("E-TYPE", `dt.floor() step ${step.ns}ns exceeds Int64 days.`);
-              if (ns % DAY !== 0n && ns % tickNs === 0n && ns / tickNs > INT128_MAX) return fail("E-TYPE", `dt.floor() step ${step.ns}ns exceeds Int128 ticks.`);
-            }
-            return built;
-          }
-          const len = node.options.length!;
-          const text = durationText(len);
-          const built = node.name === "plus" ? hay.plus(text) : hay.minus(text);
-          if (len.kind === "fixed" && BigInt(len.ns) / 1_000_000_000n > INT64_MAX) {
-            return fail("E-TYPE", `${node.name}() length ${len.ns}ns exceeds Int64 seconds.`);
-          }
-          return built;
-        }
-        return notYet(`Compiling ${node.name}()`);
+        return bindFn(hay, node, {
+          at: (segments, fn) => this.#at(segments, fn),
+          bindExpr: (sub, expected, preserveCriterion) => this.ex(sub, c, preserveCriterion ? criterion : false, expected),
+          bindParam: (sub, expected) => this.#use(sub, expected, criterion),
+          bindUntypedStringParam: (p) => {
+            const typed = Object.freeze({ ...p, type: "String" });
+            nodeType.set(typed, t.String.rt);
+            return typed;
+          },
+          withVar: (name, val, fn) => {
+            const prev = this.#vars.get(name);
+            this.#vars.set(name, val);
+            try { return fn(); } finally { if (prev === undefined) this.#vars.delete(name); else this.#vars.set(name, prev); }
+          },
+          durationText,
+          typeOf,
+          stringTest,
+          boolEx: (n, grain) => new Ex(n, grain, t.Bool.rt, false),
+          isUntyped: (n): n is Extract<Node, { kind: "param" }> => untyped(n),
+          isScalarKind: (k) => SCALAR_KIND.test(k),
+          nonScalarArrAt: () => notYet(`Compiling arr.at() on Array of non-scalar ${hay.rt.item!.text || hay.rt.item!.kind}`),
+          indivisibleFloor: (_hay, step) => notYet(`Compiling dt.floor() with step ${step.ns}ns on ${hay.rt.text}`),
+        });
       }
       case "decimalDiv": {
         // The node states what `div` works out from the types: a quotient the builders did not write, at another scale or
@@ -1887,7 +1822,7 @@ const exprMentionsCol = (root: Node, col: string): boolean => exprHasKind(root, 
 /** True when `expr` is `col` itself or a ClickHouse primary-index-monotonic wrapper of `col` (`dt.year`, `dt.floor`). */
 function isMonotonicKey(expr: Node, col: string): boolean {
   let cur: Node = expr;
-  while (cur.kind === "builtin" && (cur.name === "dt.year" || cur.name === "dt.floor") && cur.args.length >= 1) {
+  while (cur.kind === "builtin" && builtinKeyEffect(cur.name) === "monotonic" && cur.args.length >= 1) {
     cur = cur.args[0]!;
   }
   return cur.kind === "col" && !cur.side && cur.name === col;
@@ -1911,7 +1846,7 @@ function prunesKey(atom: Node, col: string): boolean {
   if (atom.kind === "in") {
     return isMonotonicKey(atom.arg, col) && atom.values.every((v) => !exprHasAnyCol(v));
   }
-  if (atom.kind === "builtin" && atom.name === "str.startsWith" && atom.args.length === 2) {
+  if (atom.kind === "builtin" && builtinKeyEffect(atom.name) === "prefix" && atom.args.length === 2) {
     return isMonotonicKey(atom.args[0]!, col) && !exprHasAnyCol(atom.args[1]!);
   }
   return false;
@@ -1926,7 +1861,7 @@ function wrapsKey(atom: Node, col: string): boolean {
   }
   if (atom.kind === "in") return isWrappedKey(atom.arg, col);
   if (atom.kind === "unary" && atom.op === "NOT") return wrapsKey(atom.arg, col);
-  if (atom.kind === "builtin" && /^str\.(contains|endsWith|like)$/.test(atom.name) && atom.args.length >= 1) {
+  if (atom.kind === "builtin" && builtinKeyEffect(atom.name) === "wrapped" && atom.args.length >= 1) {
     return exprMentionsCol(atom.args[0]!, col);
   }
   if (atom.kind === "call" || atom.kind === "raw") return exprMentionsCol(atom, col);

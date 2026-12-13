@@ -13,6 +13,7 @@
 // that writes it; a duration is `5m`; anything else is written as the plan holds it, in records `{ k: v }` and lists `[a]`.
 
 import type * as C from "../spec/contracts.ts";
+import { hasBuiltin } from "./builtins.ts";
 import { fail } from "./errors.ts";
 import { BINARY, UNARY, KERNELS, RANKED } from "./expr.ts";
 import { MAX_DEPTH, loadPlan } from "./load.ts";
@@ -560,7 +561,7 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
         return { kind: "shift", arg: node, n, ...extra };
       }
       default: {
-        if (!/^(str|dt|arr|bytes)\.|^(jsonPath|tupleAt|keys|plus|minus|round|ln|exp|sqrt|erf|erfc)$/.test(method)) return refuse(`unknown method ${method}`);
+        if (!/^(str|dt|arr|bytes)\./.test(method) && !hasBuiltin(method)) return refuse(`unknown method ${method}`);
         const positionals = given.filter((arg) => arg.name === undefined);
         return { kind: "builtin", name: method, args: [node, ...positionals.map((arg) => json(arg.value))], options: record(given.filter((arg) => arg.name !== undefined), method) };
       }

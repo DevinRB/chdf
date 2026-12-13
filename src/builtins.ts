@@ -1,0 +1,1011 @@
+// Single source of truth for chdf's closed built-in function registry (spec §5.1).
+// Every built-in's shape, metadata, type inference rule, Pass 1 binder, SQL lowering,
+// and local-execution semantics live here and are exhaustively type-checked
+// against `Builtin` (`spec/contracts.ts`).
+//
+// Each aspect table (`BUILTINS`, `BUILTIN_INFER`, `BUILTIN_BIND`, `BUILTIN_SQL`,
+// `BUILTIN_LOCAL`) is wrapped in its own `@__PURE__` IIFE so non-local bundles and
+// compiler packs tree-shake out unused tables cleanly.
+
+import type { Builtin, ChDtype, Duration, FixedDuration, TimeDiffUnit } from "../spec/contracts.ts";
+import { parseDtype } from "./dtype.ts";
+import { fail } from "./errors.ts";
+import type { Ex, Grain, Node, Placeholder, SortKey } from "./expr.ts";
+import type { Frag, Typed } from "./sql.ts";
+import {
+  ANY,
+  BOOL,
+  DAY,
+  FLOAT,
+  SCALAR_LIT,
+  UINT64,
+  arrayOf,
+  bucketRt,
+  nullable,
+  numbers,
+  stepPrecision,
+  sumType,
+  t,
+  zoneOf,
+  type RType,
+} from "./types.ts";
+
+/** What a built-in holds in `args` after its receiver, and the options it may carry. */
+export interface BuiltinShape {
+  /**
+   * One entry each, in order, `?` marking one that may be left out: `Int64` or `String`, a literal of that type; `lit`, a
+   * literal whose type is the receiver's element type, checked at plan compile; `fn`, a lambda of one variable.
+   */
+  readonly args: readonly string[];
+  /** `!` marks one it always carries. */
+  readonly options: readonly string[];
+}
+
+export type KeyEffect = "monotonic" | "prefix" | "wrapped";
+
+export type BuiltinNode = Extract<Node, { kind: "builtin" }>;
+
+export interface BuiltinInferCtx {
+  expr(node: Node, vars?: ReadonlyMap<string, RType>): RType;
+}
+
+export type BuiltinInferFn = (recv: RType, node: BuiltinNode, ctx: BuiltinInferCtx) => RType;
+
+export interface BuiltinSpec extends BuiltinShape {
+  readonly expensive?: true;
+  readonly keyEffect?: KeyEffect;
+  readonly lowered: true;
+  readonly localSupported: boolean;
+}
+
+export interface BuiltinBindCtx {
+  at<T>(segments: readonly (string | number)[], fn: () => T): T;
+  bindExpr(node: Node, expected?: RType, preserveCriterion?: boolean): Ex;
+  bindParam(node: Extract<Node, { kind: "param" }>, expected: RType): Ex | Placeholder;
+  bindUntypedStringParam(node: Extract<Node, { kind: "param" }>): Node;
+  withVar<T>(name: string, val: Ex, fn: () => T): T;
+  durationText(d: Duration): string;
+  typeOf(text: unknown): RType;
+  stringTest(name: "str.startsWith" | "str.contains" | "str.endsWith" | "str.like", hay: Ex, needle: Ex): Ex;
+  boolEx(node: Node, grain: Grain): Ex;
+  isUntyped(node: Node): node is Extract<Node, { kind: "param" }>;
+  isScalarKind(kind: RType["kind"]): boolean;
+  nonScalarArrAt(hay: Ex): Ex;
+  indivisibleFloor(hay: Ex, step: FixedDuration): Ex;
+}
+
+export type BuiltinBindFn = (hay: Ex, node: BuiltinNode, ctx: BuiltinBindCtx) => Ex;
+
+export interface BuiltinSqlCtx {
+  readonly hay: Typed;
+  readonly text: Frag;
+  argAt(i: number): Typed;
+  expr(node: Node, ...path: readonly (string | number)[]): Typed;
+  litParam(type: string, value: string): Frag;
+  zeroLit(rt: RType): Frag;
+  floorTime(x: Typed, step: Duration, tz?: string): Typed;
+  shiftTime(x: Typed, by: Duration, forward: boolean): Typed;
+  withVar<T>(name: string, rt: RType, fn: () => T): T;
+  let1(fn: (v: Frag) => Frag, value: Frag): Frag;
+  joined(items: readonly Frag[], between: string): Frag[];
+  quoteLabel(label: string): string;
+  quote(name: string): string;
+  rtFromTypeText(text: string): RType;
+  isScalarKind(kind: RType["kind"]): boolean;
+  readonly reserved: string;
+  readonly unknown: RType;
+}
+
+export type BuiltinSqlFn = (node: BuiltinNode, ctx: BuiltinSqlCtx) => Typed;
+
+export interface LocalVal {
+  readonly v: unknown;
+  readonly base: ChDtype;
+}
+
+export interface LocalBuiltinCtx {
+  arg(i: number): LocalVal;
+  evalBody(node: Node, varName: string, val: LocalVal): LocalVal;
+  inferBodyRt(node: Node, varName: string, itemRt: RType): RType;
+  recvRt(): RType;
+  rtToDtype(rt: RType): ChDtype;
+  unwrapDtype(d: ChDtype): ChDtype;
+  isCompositeBase(d: ChDtype): boolean;
+  defaultValueForDtype(d: ChDtype): unknown;
+  toInternal(raw: unknown, base: ChDtype): unknown;
+  fromInternal(v: unknown, base: ChDtype): unknown;
+  toFloatValue(v: unknown, base: ChDtype): number;
+  calerf(x: number, mode: 0 | 1): number;
+  roundHalfEvenNum(v: number, d: number, bits: number): number;
+  roundHalfEvenBig(v: bigint, step: bigint): bigint;
+  wrapInt(v: bigint, bits: number, signed: boolean): bigint;
+  floorDivBig(a: bigint, b: bigint): bigint;
+  ymdFromDays(z: number): { readonly y: number; readonly m: number; readonly d: number };
+  instantPrecision(base: ChDtype): number;
+  localWallParts(secs: bigint, tz: string): { readonly y: number; readonly m: number; readonly d: number; readonly h: number; readonly mi: number; readonly s: number };
+  groupKeyIdentity(v: unknown, base?: ChDtype): string;
+  compareSortKey(a: unknown, b: unknown, base: ChDtype, key: SortKey): number;
+  unsupported(reason: string): never;
+}
+
+export type LocalBuiltinHandler =
+  | { readonly supported: true; readonly eval: (recv: LocalVal, node: BuiltinNode, ctx: LocalBuiltinCtx) => LocalVal }
+  | { readonly supported: false; readonly reason: string };
+
+export interface BuiltinRegistryEntry extends BuiltinSpec {
+  readonly name: Builtin;
+  readonly localUnsupportedReason?: string;
+  readonly infer: BuiltinInferFn;
+  readonly bind: BuiltinBindFn;
+  readonly lower: BuiltinSqlFn;
+  readonly local: LocalBuiltinHandler;
+}
+
+const INT64_MAX = 9_223_372_036_854_775_807n;
+const INT128_MAX = (1n << 127n) - 1n;
+
+/** Parse ClickHouse type text into `RType`. */
+export function rtFromTypeText(text: string): RType {
+  const d = parseDtype(text);
+  const conv = (dt: ReturnType<typeof parseDtype>): RType => {
+    switch (dt.kind) {
+      case "nullable": return nullable(conv(dt.inner), true);
+      case "lowCardinality": case "simpleAggregateFunction": return conv(dt.inner);
+      case "bool": return BOOL;
+      case "int": return Object.freeze({ kind: "int", nullable: false, text: `${dt.signed ? "Int" : "UInt"}${dt.bits}`, bits: dt.bits, signed: dt.signed });
+      case "float": return Object.freeze({ kind: "float", nullable: false, text: `Float${dt.bits}`, bits: dt.bits });
+      case "decimal": return Object.freeze({ kind: "decimal", nullable: false, text: `Decimal(${dt.precision}, ${dt.scale})`, bits: dt.precision, scale: dt.scale });
+      case "string": return dt.fixed !== undefined ? t.FixedString(dt.fixed).rt : t.String.rt;
+      case "date": return dt.wide ? t.Date32.rt : t.Date.rt;
+      case "datetime": return t.DateTime(dt.timezone).rt;
+      case "datetime64": return t.DateTime64(dt.precision, dt.timezone).rt;
+      case "enum": return Object.freeze({ kind: "enum", nullable: false, text, labels: Object.freeze(dt.members.map(([l]) => l)) });
+      case "uuid": return t.UUID.rt;
+      case "ipv4": return t.IPv4.rt;
+      case "ipv6": return t.IPv6.rt;
+      case "array": return arrayOf(conv(dt.item));
+      case "map": return Object.freeze({ kind: "map", nullable: false, text, key: conv(dt.key), item: conv(dt.value) });
+      case "tuple": return Object.freeze({ kind: "tuple", nullable: false, text, elements: Object.freeze(dt.elements.map((e) => conv(e.dtype))) });
+      case "opaque": return dt.text === "JSON" || dt.text.startsWith("JSON(") ? Object.freeze({ kind: "json", nullable: false, text: dt.text }) : Object.freeze({ kind: "opaque", nullable: false, text: dt.text });
+    }
+  };
+  return conv(d);
+}
+
+/**
+ * Authoritative built-in table in exact `spec/contracts.ts` (`Builtin`) and `spec/data/functions.json` key order.
+ */
+export const BUILTINS: Readonly<Record<Builtin, BuiltinSpec>> = /* @__PURE__ */ (() => {
+  const s = (
+    args: string,
+    options = "",
+    extra?: { readonly expensive?: true; readonly keyEffect?: KeyEffect; readonly localSupported?: false },
+  ): BuiltinSpec =>
+    Object.freeze({
+      args: Object.freeze(args ? args.split(" ") : []),
+      options: Object.freeze(options ? options.split(" ") : []),
+      ...(extra?.expensive ? { expensive: true as const } : {}),
+      ...(extra?.keyEffect ? { keyEffect: extra.keyEffect } : {}),
+      lowered: true as const,
+      localSupported: extra?.localSupported ?? true,
+    });
+  return Object.freeze({
+    "str.len": s(""),
+    "str.lower": s(""),
+    "str.upper": s(""),
+    "str.slice": s("Int64 Int64?"),
+    "str.contains": s("String", "", { keyEffect: "wrapped" }),
+    "str.startsWith": s("String", "", { keyEffect: "prefix" }),
+    "str.endsWith": s("String", "", { keyEffect: "wrapped" }),
+    "str.like": s("String", "", { keyEffect: "wrapped", localSupported: false }),
+    "str.concat": s("expr expr...?"),
+    "bytes.len": s("", "", { localSupported: false }),
+    "bytes.slice": s("Int64 Int64?", "", { localSupported: false }),
+    "dt.floor": s("", "every! tz", { keyEffect: "monotonic", localSupported: false }),
+    "dt.diff": s("expr", "unit!"),
+    "dt.year": s("", "tz", { keyEffect: "monotonic" }),
+    "dt.month": s("", "tz"),
+    "dt.day": s("", "tz"),
+    "dt.hour": s("", "tz"),
+    "dt.minute": s(""),
+    "dt.second": s(""),
+    "arr.len": s(""),
+    "arr.at": s("expr"),
+    "arr.contains": s("lit"),
+    "arr.map": s("fn", "", { expensive: true }),
+    "arr.filter": s("fn", "", { expensive: true }),
+    "arr.exists": s("fn", "", { expensive: true }),
+    "arr.all": s("fn", "", { expensive: true }),
+    "arr.distinct": s("", "", { expensive: true }),
+    "arr.sort": s("", "", { expensive: true }),
+    "arr.flatten": s("", "", { expensive: true }),
+    "arr.sum": s("", "", { expensive: true }),
+    jsonPath: s("", "path! type!"),
+    tupleAt: s("", "index!"),
+    keys: s("", "", { localSupported: false }),
+    plus: s("", "length!", { localSupported: false }),
+    minus: s("", "length!", { localSupported: false }),
+    round: s("", "decimals"),
+    ln: s("", "", { expensive: true }),
+    exp: s("", "", { expensive: true }),
+    sqrt: s("", "", { expensive: true }),
+    erf: s("", "", { expensive: true }),
+    erfc: s("", "", { expensive: true }),
+  } as const satisfies Record<Builtin, BuiltinSpec>);
+})();
+
+/** The built-ins that take a function of the element. */
+export const LAMBDAS: readonly string[] = /* @__PURE__ */ Object.freeze(["arr.map", "arr.filter", "arr.exists", "arr.all"]);
+
+export const hasBuiltin = (name: string): name is Builtin => Object.hasOwn(BUILTINS, name);
+
+export const builtinKeyEffect = (name: string): KeyEffect | undefined =>
+  hasBuiltin(name) ? BUILTINS[name].keyEffect : undefined;
+
+export const isExpensiveBuiltin = (name: string): boolean =>
+  hasBuiltin(name) ? Boolean(BUILTINS[name].expensive) : name === "log10" || name === "arr.any";
+
+// ---- Result type inference rules ------------------------------------------------
+
+export const BUILTIN_INFER: Readonly<Record<Builtin, BuiltinInferFn>> = /* @__PURE__ */ (() => {
+  const fixed = (rt: RType): BuiltinInferFn => (recv) => nullable(rt, recv.nullable);
+  const keepRecv: BuiltinInferFn = (recv) => recv;
+  const math = (op: string): BuiltinInferFn => (recv) => (numbers(op, recv) ? nullable(FLOAT, recv.nullable) : ANY);
+  const move: BuiltinInferFn = (recv, node) => {
+    let out = recv;
+    const by = node.options.length;
+    if (by && recv.kind === "time" && by.kind === "fixed") {
+      const digits = stepPrecision(by);
+      if (digits > (recv.precision ?? 0)) out = nullable(t.DateTime64(digits, zoneOf(recv)).rt, recv.nullable);
+    }
+    return out;
+  };
+  return Object.freeze({
+    "str.len": fixed(UINT64),
+    "str.lower": fixed(t.String.rt),
+    "str.upper": fixed(t.String.rt),
+    "str.slice": fixed(t.String.rt),
+    "str.contains": fixed(BOOL),
+    "str.startsWith": fixed(BOOL),
+    "str.endsWith": fixed(BOOL),
+    "str.like": fixed(BOOL),
+    "str.concat": (recv, node, ctx) => nullable(t.String.rt, recv.nullable || node.args.slice(1).some((a) => ctx.expr(a).nullable)),
+    "bytes.len": fixed(UINT64),
+    "bytes.slice": fixed(t.String.rt),
+    "dt.floor": (recv, node) => bucketRt(recv, node.options.every!, node.options.tz, true),
+    "dt.diff": (recv, node, ctx) => nullable(FLOAT, recv.nullable || (node.args[1] ? ctx.expr(node.args[1]).nullable : false)),
+    "dt.year": fixed(t.UInt16.rt),
+    "dt.month": fixed(t.UInt8.rt),
+    "dt.day": fixed(t.UInt8.rt),
+    "dt.hour": fixed(t.UInt8.rt),
+    "dt.minute": fixed(t.UInt8.rt),
+    "dt.second": fixed(t.UInt8.rt),
+    "arr.len": fixed(UINT64),
+    "arr.at": (recv) => nullable(recv.item ?? ANY),
+    "arr.contains": fixed(BOOL),
+    "arr.map": (recv, node, ctx) => {
+      const lam = node.args[1];
+      if (lam && lam.kind === "lambda") {
+        const vars = new Map<string, RType>();
+        if (lam.params[0]) vars.set(lam.params[0], recv.item ?? ANY);
+        return nullable(arrayOf(ctx.expr(lam.body, vars)), recv.nullable);
+      }
+      return recv;
+    },
+    "arr.filter": keepRecv,
+    "arr.exists": fixed(BOOL),
+    "arr.all": fixed(BOOL),
+    "arr.distinct": (recv) => (recv.kind === "array" ? arrayOf(nullable(recv.item ?? ANY, false)) : recv),
+    "arr.sort": keepRecv,
+    "arr.flatten": (recv) => {
+      const item = recv.item ?? ANY;
+      return nullable(item.kind === "array" ? item : ANY, recv.nullable);
+    },
+    "arr.sum": (recv) => {
+      const item = recv.item ?? ANY;
+      return nullable(item.kind === "any" ? ANY : sumType(item), recv.nullable);
+    },
+    jsonPath: (_recv, node) => {
+      const target = rtFromTypeText(node.options.type ?? "String");
+      return SCALAR_LIT.test(target.kind) ? nullable(target, true) : target;
+    },
+    tupleAt: (recv, node) => {
+      const idx = (node.options.index ?? 1) - 1;
+      const el = recv.kind === "tuple" && recv.elements?.[idx] ? recv.elements[idx]! : ANY;
+      return nullable(el, el.nullable || recv.nullable);
+    },
+    keys: (recv) => nullable(arrayOf(nullable(recv.key ?? ANY, false)), recv.nullable),
+    plus: move,
+    minus: move,
+    round: keepRecv,
+    ln: math("ln"),
+    exp: math("exp"),
+    sqrt: math("sqrt"),
+    erf: math("erf"),
+    erfc: math("erfc"),
+  } as const satisfies Record<Builtin, BuiltinInferFn>);
+})();
+
+// ---- Pass 1 binding rules (src/bind.ts) ---------------------------------------
+
+type Call = (...args: unknown[]) => Ex;
+
+export const BUILTIN_BIND: Readonly<Record<Builtin, BuiltinBindFn>> = /* @__PURE__ */ (() => {
+  const litVal = (node: BuiltinNode, i: number): unknown => (node.args[i] as Extract<Node, { kind: "lit" }>).value;
+  const callNs = (hay: Ex, ns: string, method: string, ...args: unknown[]): Ex =>
+    (hay as unknown as Record<string, Record<string, Call>>)[ns]![method]!(...args);
+  const bindMethod0 = (ns: string, method: string): BuiltinBindFn => (hay) => callNs(hay, ns, method);
+  const bindSlice = (ns: "str" | "bytes"): BuiltinBindFn => (hay, node) =>
+    callNs(hay, ns, "slice", BigInt(litVal(node, 1) as string), node.args[2] ? BigInt(litVal(node, 2) as string) : undefined);
+  const bindStrTest = (name: "str.startsWith" | "str.contains" | "str.endsWith" | "str.like"): BuiltinBindFn =>
+    (hay, node, ctx) => {
+      let needle = node.args[1]!;
+      if (needle.kind === "param" && needle.type === undefined) needle = ctx.bindUntypedStringParam(needle);
+      return ctx.stringTest(name, hay, ctx.at(["args", 1], () => ctx.bindExpr(needle, undefined, true)));
+    };
+  const bindDtPart = (method: "year" | "month" | "day" | "hour" | "minute" | "second", zoned: boolean): BuiltinBindFn =>
+    (hay, node) => {
+      if (hay.rt.kind === "any") return fail("E-TYPE", `dt.${method} needs a known date or time type; call .as(...) on the expression first (§6.2).`);
+      return zoned && node.options.tz !== undefined ? callNs(hay, "dt", method, { tz: node.options.tz }) : callNs(hay, "dt", method);
+    };
+  const bindArrNoArg = (method: "distinct" | "sort" | "flatten" | "sum"): BuiltinBindFn =>
+    (hay, node) => {
+      if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `${node.name} needs an array, not ${hay.rt.text || hay.rt.kind}.`);
+      return callNs(hay, "arr", method);
+    };
+  const bindArrLambda = (method: "map" | "filter" | "exists" | "all"): BuiltinBindFn =>
+    (hay, node, ctx) => {
+      const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;
+      const paramName = lam.params[0]!;
+      return callNs(hay, "arr", method, (elem: Ex) =>
+        ctx.withVar(paramName, elem, () => ctx.at(["args", 1, "body"], () => ctx.bindExpr(lam.body))),
+      );
+    };
+  const bindMove = (name: "plus" | "minus"): BuiltinBindFn =>
+    (hay, node, ctx) => {
+      if (hay.rt.kind === "any") return fail("E-TYPE", `${name} needs a known date or time type; call .as(...) on the expression first (§6.2).`);
+      const len = node.options.length!;
+      const text = ctx.durationText(len);
+      const built = name === "plus" ? hay.plus(text) : hay.minus(text);
+      if (len.kind === "fixed" && BigInt(len.ns) / 1_000_000_000n > INT64_MAX) {
+        return fail("E-TYPE", `${name}() length ${len.ns}ns exceeds Int64 seconds.`);
+      }
+      return built;
+    };
+  const bindMath = (name: "ln" | "exp" | "sqrt" | "erf" | "erfc"): BuiltinBindFn =>
+    (hay) => (hay as unknown as Record<string, Call>)[name]!();
+
+  return Object.freeze({
+    "str.len": bindMethod0("str", "len"),
+    "str.lower": bindMethod0("str", "lower"),
+    "str.upper": bindMethod0("str", "upper"),
+    "str.slice": bindSlice("str"),
+    "str.contains": bindStrTest("str.contains"),
+    "str.startsWith": bindStrTest("str.startsWith"),
+    "str.endsWith": bindStrTest("str.endsWith"),
+    "str.like": bindStrTest("str.like"),
+    "str.concat": (hay, node, ctx) => callNs(hay, "str", "concat", ...node.args.slice(1).map((a, i) => ctx.at(["args", i + 1], () => ctx.bindExpr(a, undefined, true)))),
+    "bytes.len": bindMethod0("bytes", "len"),
+    "bytes.slice": bindSlice("bytes"),
+    "dt.floor": (hay, node, ctx) => {
+      if (hay.rt.kind === "any") return fail("E-TYPE", `dt.floor needs a known date or time type; call .as(...) on the expression first (§6.2).`);
+      const step = node.options.every!;
+      const built = node.options.tz !== undefined
+        ? callNs(hay, "dt", "floor", ctx.durationText(step), { tz: node.options.tz })
+        : callNs(hay, "dt", "floor", ctx.durationText(step));
+      if (step.kind === "fixed") {
+        const ns = BigInt(step.ns);
+        const prec = hay.rt.kind === "date" ? stepPrecision(step) : (hay.rt.precision ?? 0);
+        const tickNs = 10n ** BigInt(9 - prec);
+        if (hay.rt.kind === "time" && ns % DAY !== 0n && ns % tickNs !== 0n && tickNs % ns !== 0n) {
+          return ctx.indivisibleFloor(hay, step);
+        }
+        if (ns % DAY === 0n && ns / DAY > INT64_MAX) return fail("E-TYPE", `dt.floor() step ${step.ns}ns exceeds Int64 days.`);
+        if (ns % DAY !== 0n && ns % tickNs === 0n && ns / tickNs > INT128_MAX) return fail("E-TYPE", `dt.floor() step ${step.ns}ns exceeds Int128 ticks.`);
+      }
+      return built;
+    },
+    "dt.diff": (hay, node, ctx) => {
+      if (hay.rt.kind === "any") return fail("E-TYPE", `dt.diff needs a known date or time type; call .as(...) on the expression first (§6.2).`);
+      const rhs = node.args[1]!;
+      const other = ctx.at(["args", 1], () => (ctx.isUntyped(rhs) ? ctx.bindParam(rhs, hay.rt) : ctx.bindExpr(rhs, hay.rt)));
+      return callNs(hay, "dt", "diff", other, node.options.unit!);
+    },
+    "dt.year": bindDtPart("year", true),
+    "dt.month": bindDtPart("month", true),
+    "dt.day": bindDtPart("day", true),
+    "dt.hour": bindDtPart("hour", true),
+    "dt.minute": bindDtPart("minute", false),
+    "dt.second": bindDtPart("second", false),
+    "arr.len": bindMethod0("arr", "len"),
+    "arr.at": (hay, node, ctx) => {
+      if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.at needs an array, not ${hay.rt.text || hay.rt.kind}.`);
+      if (hay.rt.kind === "array" && hay.rt.item!.kind !== "any" && !ctx.isScalarKind(hay.rt.item!.kind)) return ctx.nonScalarArrAt(hay);
+      const idxArg = node.args[1]!;
+      if (idxArg.kind === "lit" && idxArg.type === "Int64") return callNs(hay, "arr", "at", BigInt(idxArg.value as string));
+      return callNs(hay, "arr", "at", ctx.at(["args", 1], () => ctx.bindExpr(idxArg)));
+    },
+    "arr.contains": (hay, node, ctx) => {
+      if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.contains needs an array, not ${hay.rt.text || hay.rt.kind}.`);
+      const item = hay.rt.item ?? ANY;
+      const val = ctx.at(["args", 1], () => ctx.bindExpr(node.args[1]!, item));
+      if (item.kind !== "any" && val.rt.text !== item.text) return fail("E-TYPE", `arr.contains value must be ${item.text}, not ${val.rt.text || val.rt.kind}.`);
+      return ctx.boolEx(node, hay.grain);
+    },
+    "arr.map": bindArrLambda("map"),
+    "arr.filter": bindArrLambda("filter"),
+    "arr.exists": bindArrLambda("exists"),
+    "arr.all": bindArrLambda("all"),
+    "arr.distinct": bindArrNoArg("distinct"),
+    "arr.sort": bindArrNoArg("sort"),
+    "arr.flatten": bindArrNoArg("flatten"),
+    "arr.sum": bindArrNoArg("sum"),
+    jsonPath: (hay, node, ctx) => {
+      const targetRt = ctx.typeOf(node.options.type);
+      return hay.jsonPath(node.options.path, { text: node.options.type!, rt: targetRt } as never);
+    },
+    tupleAt: (hay, node) => hay.tupleAt(node.options.index),
+    keys: (hay) => hay.keys(),
+    plus: bindMove("plus"),
+    minus: bindMove("minus"),
+    round: (hay, node) => hay.round(node.options.decimals),
+    ln: bindMath("ln"),
+    exp: bindMath("exp"),
+    sqrt: bindMath("sqrt"),
+    erf: bindMath("erf"),
+    erfc: bindMath("erfc"),
+  } as const satisfies Record<Builtin, BuiltinBindFn>);
+})();
+
+// ---- ClickHouse SQL lowerings (src/sql.ts) ------------------------------------
+
+export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__ */ (() => {
+  const sqlCall1 = (fn: string, a: Frag, rt: RType): Typed => ({ sql: [`${fn}(`, a, ")"], rt });
+  const sqlCall2 = (fn: string, a: Frag, b: Frag, rt: RType, uint8Bool?: true): Typed => ({
+    sql: [`${fn}(`, a, ", ", b, ")"],
+    rt,
+    ...(uint8Bool ? { uint8Bool } : {}),
+  });
+  const sqlSlice = (isStr: boolean): BuiltinSqlFn => (node, ctx) => {
+    const len = node.args[2] ? ctx.argAt(2) : undefined;
+    const fn = isStr ? "substringUTF8" : "substring";
+    return {
+      sql: [`${fn}(`, isStr ? ctx.text : ctx.hay.sql, ", ", ctx.argAt(1).sql, ...(len ? [", ", len.sql] : []), ")"],
+      rt: nullable(t.String.rt, ctx.hay.rt.nullable),
+    };
+  };
+  const sqlDtPart = (fn: string, partRt: RType): BuiltinSqlFn => (node, ctx) => {
+    const { hay } = ctx;
+    const n = hay.rt.nullable;
+    if (hay.rt.kind === "date") return sqlCall1(fn, hay.sql, nullable(partRt, n));
+    const tz = node.options.tz ?? zoneOf(hay.rt) ?? "UTC";
+    return { sql: [`${fn}(`, hay.sql, ", ", ctx.litParam("String", tz), ")"], rt: nullable(partRt, n) };
+  };
+  const sqlArrBool = (fnName: "arrayExists" | "arrayAll"): BuiltinSqlFn => (node, ctx) => {
+    const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;
+    const paramName = lam.params[0]!;
+    const body = ctx.withVar(paramName, ctx.hay.rt.item ?? ctx.unknown, () => ctx.expr(lam.body, "args", 1, "body"));
+    const lp = `${ctx.reserved}${paramName}`;
+    const cond: Frag = body.rt.nullable ? ["ifNull(", body.sql, ", 0)"] : body.sql;
+    return { sql: [`${fnName}(`, lp, " -> ", cond, ", ", ctx.hay.sql, ")"], rt: BOOL, uint8Bool: true };
+  };
+  const sqlMath = (name: "ln" | "exp" | "sqrt" | "erf" | "erfc"): BuiltinSqlFn => (_node, ctx) => {
+    const fn = name === "ln" ? "log" : name;
+    const arg: Frag = (name === "ln" || name === "exp") && ctx.hay.rt.text === "Float32" ? ["toFloat64(", ctx.hay.sql, ")"] : ctx.hay.sql;
+    return { sql: [`${fn}(`, arg, ")"], rt: nullable(FLOAT, ctx.hay.rt.nullable) };
+  };
+  const UNIT_NS: Record<TimeDiffUnit, string> = {
+    ns: "1",
+    us: "1000",
+    ms: "1000000",
+    s: "1000000000",
+    m: "60000000000",
+    h: "3600000000000",
+    d: "86400000000000",
+    w: "604800000000000",
+  };
+
+  return Object.freeze({
+    "str.len": (_n, ctx) => sqlCall1("lengthUTF8", ctx.text, nullable(UINT64, ctx.hay.rt.nullable)),
+    "str.lower": (_n, ctx) => sqlCall1("lowerUTF8", ctx.text, nullable(t.String.rt, ctx.hay.rt.nullable)),
+    "str.upper": (_n, ctx) => sqlCall1("upperUTF8", ctx.text, nullable(t.String.rt, ctx.hay.rt.nullable)),
+    "str.slice": sqlSlice(true),
+    "str.contains": (_n, ctx) => ({
+      sql: ["(position(", ctx.text, ", ", ctx.argAt(1).sql, ") > 0)"],
+      rt: nullable(BOOL, ctx.hay.rt.nullable),
+      uint8Bool: true,
+    }),
+    "str.startsWith": (_n, ctx) => sqlCall2("startsWith", ctx.hay.sql, ctx.argAt(1).sql, nullable(BOOL, ctx.hay.rt.nullable), true),
+    "str.endsWith": (_n, ctx) => sqlCall2("endsWith", ctx.text, ctx.argAt(1).sql, nullable(BOOL, ctx.hay.rt.nullable), true),
+    "str.like": (_n, ctx) => sqlCall2("like", ctx.text, ctx.argAt(1).sql, nullable(BOOL, ctx.hay.rt.nullable), true),
+    "str.concat": (node, ctx) => {
+      const asText = (x: Typed): Frag => (/FixedString\(/.test(x.rt.text) ? ["substring(", x.sql, ", 1)"] : x.sql);
+      const rest = node.args.slice(1).map((_, i) => ctx.argAt(i + 1));
+      const nulls = ctx.hay.rt.nullable || rest.some((r) => r.rt.nullable);
+      return { sql: ["concat(", ...ctx.joined([ctx.text, ...rest.map(asText)], ", "), ")"], rt: nullable(t.String.rt, nulls) };
+    },
+    "bytes.len": (_n, ctx) => sqlCall1("length", ctx.hay.sql, nullable(UINT64, ctx.hay.rt.nullable)),
+    "bytes.slice": sqlSlice(false),
+    "dt.floor": (node, ctx) => ctx.floorTime(ctx.hay, node.options.every!, node.options.tz),
+    "dt.diff": (node, ctx) => {
+      const { hay } = ctx;
+      const other = ctx.argAt(1);
+      const unit = node.options.unit!;
+      const resRt = nullable(FLOAT, hay.rt.nullable || other.rt.nullable);
+      if (hay.rt.kind === "date") {
+        const deltaDays: Frag = ["(toInt64(toDate32(", hay.sql, ")) - toInt64(toDate32(", other.sql, ")))"];
+        return {
+          sql: unit === "d" ? ["toFloat64(", deltaDays, ")"] : ["(toFloat64(", deltaDays, ") / ", ctx.litParam("Float64", "7"), ")"],
+          rt: resRt,
+        };
+      }
+      const isDateTime32 = (rt: RType): boolean => !rt.text.startsWith("DateTime64");
+      if (isDateTime32(hay.rt) && isDateTime32(other.rt)) {
+        const deltaSec: Frag = ["(toInt64(", hay.sql, ") - toInt64(", other.sql, "))"];
+        const SEC_DIV: Partial<Record<TimeDiffUnit, string>> = { m: "60", h: "3600", d: "86400", w: "604800" };
+        const SEC_MUL: Partial<Record<TimeDiffUnit, string>> = { ms: "1000", us: "1000000", ns: "1000000000" };
+        if (unit === "s") return { sql: ["toFloat64(", deltaSec, ")"], rt: resRt };
+        if (SEC_DIV[unit]) return { sql: ["(toFloat64(", deltaSec, ") / ", ctx.litParam("Float64", SEC_DIV[unit]!), ")"], rt: resRt };
+        return { sql: ["(toFloat64(", deltaSec, ") * ", ctx.litParam("Float64", SEC_MUL[unit]!), ")"], rt: resRt };
+      }
+      const toNano128 = (x: Typed): Frag => {
+        if (!x.rt.text.startsWith("DateTime64")) {
+          return ["(toInt128(toInt64(", x.sql, ")) * toInt128(1000000000))"];
+        }
+        const mult = 10n ** BigInt(9 - (x.rt.precision ?? 0));
+        const raw = (v: Frag): Frag => (mult === 1n ? ["toInt128(reinterpretAsInt64(", v, "))"] : ["(toInt128(reinterpretAsInt64(", v, `)) * toInt128(${mult}))`]);
+        return x.rt.nullable ? ctx.let1((v) => ["if(isNull(", v, "), NULL, ", raw(["assumeNotNull(", v, ")"]), ")"], x.sql) : raw(x.sql);
+      };
+      const deltaNs: Frag = ["(", toNano128(hay), " - ", toNano128(other), ")"];
+      return {
+        sql: unit === "ns" ? ["toFloat64(", deltaNs, ")"] : ["(toFloat64(", deltaNs, ") / ", ctx.litParam("Float64", UNIT_NS[unit]), ")"],
+        rt: resRt,
+      };
+    },
+    "dt.year": sqlDtPart("toYear", t.UInt16.rt),
+    "dt.month": sqlDtPart("toMonth", t.UInt8.rt),
+    "dt.day": sqlDtPart("toDayOfMonth", t.UInt8.rt),
+    "dt.hour": sqlDtPart("toHour", t.UInt8.rt),
+    "dt.minute": sqlDtPart("toMinute", t.UInt8.rt),
+    "dt.second": sqlDtPart("toSecond", t.UInt8.rt),
+    "arr.len": (_n, ctx) => sqlCall1("length", ctx.hay.sql, UINT64),
+    "arr.at": (_n, ctx) => sqlCall2("arrayElementOrNull", ctx.hay.sql, ctx.argAt(1).sql, nullable(ctx.hay.rt.item ?? ctx.unknown)),
+    "arr.contains": (_n, ctx) => sqlCall2("has", ctx.hay.sql, ctx.argAt(1).sql, BOOL, true),
+    "arr.map": (node, ctx) => {
+      const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;
+      const paramName = lam.params[0]!;
+      const body = ctx.withVar(paramName, ctx.hay.rt.item ?? ctx.unknown, () => ctx.expr(lam.body, "args", 1, "body"));
+      const lp = `${ctx.reserved}${paramName}`;
+      const mapped: Frag = body.rt.kind === "bool" && body.uint8Bool ? ["toBool(", body.sql, ")"] : body.sql;
+      return { sql: ["arrayMap(", lp, " -> ", mapped, ", ", ctx.hay.sql, ")"], rt: arrayOf(body.rt) };
+    },
+    "arr.filter": (node, ctx) => {
+      const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;
+      const paramName = lam.params[0]!;
+      const body = ctx.withVar(paramName, ctx.hay.rt.item ?? ctx.unknown, () => ctx.expr(lam.body, "args", 1, "body"));
+      const lp = `${ctx.reserved}${paramName}`;
+      const cond: Frag = body.rt.nullable ? ["ifNull(", body.sql, ", 0)"] : body.sql;
+      return { sql: ["arrayFilter(", lp, " -> ", cond, ", ", ctx.hay.sql, ")"], rt: ctx.hay.rt };
+    },
+    "arr.exists": sqlArrBool("arrayExists"),
+    "arr.all": sqlArrBool("arrayAll"),
+    "arr.distinct": (_n, ctx) => sqlCall1("arrayDistinct", ctx.hay.sql, ctx.hay.rt.kind === "array" ? arrayOf(nullable(ctx.hay.rt.item ?? ctx.unknown, false)) : ctx.hay.rt),
+    "arr.sort": (_n, ctx) => sqlCall1("arraySort", ctx.hay.sql, ctx.hay.rt),
+    "arr.flatten": (_n, ctx) => sqlCall1("arrayFlatten", ctx.hay.sql, ctx.hay.rt.item ?? ctx.unknown),
+    "arr.sum": (_n, ctx) => {
+      const { hay } = ctx;
+      const item = hay.rt.item ?? ctx.unknown;
+      const outRt = item.kind === "opaque" || item.kind === "any" ? ctx.unknown : nullable(sumType(item), hay.rt.nullable);
+      if (item.nullable && item.kind !== "opaque" && item.kind !== "any") {
+        const zero = item.kind === "float" && item.bits === 64 ? "0." : ctx.zeroLit(nullable(item, false));
+        return { sql: ["arraySum(_chdf_s -> ifNull(_chdf_s, ", zero, "), ", hay.sql, ")"], rt: outRt };
+      }
+      return sqlCall1("arraySum", hay.sql, outRt);
+    },
+    jsonPath: (node, ctx) => {
+      const { hay } = ctx;
+      const targetRt = ctx.rtFromTypeText(node.options.type!);
+      const isScalar = ctx.isScalarKind(targetRt.kind);
+      const targetText = isScalar ? `Nullable(${nullable(targetRt, false).text})` : targetRt.text;
+      const outRt = isScalar ? nullable(targetRt, true) : targetRt;
+      const segs = node.options.path!.split(".");
+      const isNativeJson = hay.rt.kind === "json" || hay.rt.text === "JSON" || hay.rt.text.startsWith("JSON(");
+      if (isNativeJson) {
+        const sub: Frag = [hay.sql, ...segs.map((seg) => `.${ctx.quote(seg)}`)];
+        return isScalar
+          ? { sql: ["accurateCastOrNull(", sub, `, ${ctx.quoteLabel(targetText)})`], rt: outRt }
+          : { sql: ["CAST(", sub, ` AS ${targetText})`], rt: outRt };
+      }
+      const pathParams = segs.map((seg) => ctx.litParam("String", seg));
+      return { sql: ["JSONExtract(", hay.sql, ", ", ...ctx.joined(pathParams, ", "), `, ${ctx.quoteLabel(targetText)})`], rt: outRt };
+    },
+    tupleAt: (node, ctx) => {
+      const idx = node.options.index!;
+      const elRt = ctx.hay.rt.elements?.[idx - 1] ?? ctx.unknown;
+      return { sql: ["tupleElement(", ctx.hay.sql, `, ${idx})`], rt: nullable(elRt, elRt.nullable || ctx.hay.rt.nullable) };
+    },
+    keys: (_n, ctx) => sqlCall1("mapKeys", ctx.hay.sql, arrayOf(nullable(ctx.hay.rt.key ?? ctx.unknown, false))),
+    plus: (node, ctx) => ctx.shiftTime(ctx.hay, node.options.length!, true),
+    minus: (node, ctx) => ctx.shiftTime(ctx.hay, node.options.length!, false),
+    round: (node, ctx) => {
+      const d = node.options.decimals ?? 0;
+      return {
+        sql: d === 0 ? ["roundBankers(", ctx.hay.sql, ")"] : ["roundBankers(", ctx.hay.sql, ", ", ctx.litParam("Int8", String(d)), ")"],
+        rt: ctx.hay.rt,
+      };
+    },
+    ln: sqlMath("ln"),
+    exp: sqlMath("exp"),
+    sqrt: sqlMath("sqrt"),
+    erf: sqlMath("erf"),
+    erfc: sqlMath("erfc"),
+  } as const satisfies Record<Builtin, BuiltinSqlFn>);
+})();
+
+// ---- Local engine execution semantics (src/local.ts) ---------------------------
+
+export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* @__PURE__ */ (() => {
+  const L_BOOL: ChDtype = { kind: "bool" };
+  const L_UINT8: ChDtype = { kind: "int", bits: 8, signed: false };
+  const L_UINT16: ChDtype = { kind: "int", bits: 16, signed: false };
+  const L_UINT64: ChDtype = { kind: "int", bits: 64, signed: false };
+  const L_FLOAT64: ChDtype = { kind: "float", bits: 64 };
+  const L_STRING: ChDtype = { kind: "string" };
+
+  const TIME_DIFF_UNIT_NS: Readonly<Record<string, number>> = {
+    ns: 1,
+    us: 1e3,
+    ms: 1e6,
+    s: 1e9,
+    m: 6e10,
+    h: 3.6e12,
+    d: 8.64e13,
+    w: 6.048e14,
+  };
+
+  const localSupported = (
+    fn: (recv: LocalVal, node: BuiltinNode, ctx: LocalBuiltinCtx) => LocalVal,
+  ): LocalBuiltinHandler => Object.freeze({ supported: true as const, eval: fn });
+
+  const localUnsupported = (name: Builtin): LocalBuiltinHandler =>
+    Object.freeze({
+      supported: false as const,
+      reason: `Built-in ${JSON.stringify(name)} is not supported in toLocal().`,
+    });
+
+  const localStrPred = (op: (hay: string, needle: string) => boolean): LocalBuiltinHandler =>
+    localSupported((recv, _node, ctx) => {
+      const sub = ctx.arg(1);
+      return { v: sub.v === null ? null : op(String(recv.v), String(sub.v)), base: L_BOOL };
+    });
+
+  const localDtPart = (
+    name: "dt.year" | "dt.month" | "dt.day" | "dt.hour" | "dt.minute" | "dt.second",
+  ): LocalBuiltinHandler =>
+    localSupported((recv, node, ctx) => {
+      const outBase = name === "dt.year" ? L_UINT16 : L_UINT8;
+      if (recv.base.kind === "date") {
+        const { y, m, d } = ctx.ymdFromDays(Number(recv.v as bigint));
+        if (name === "dt.year") return { v: BigInt(y), base: outBase };
+        if (name === "dt.month") return { v: BigInt(m), base: outBase };
+        if (name === "dt.day") return { v: BigInt(d), base: outBase };
+        return ctx.unsupported(`${name}() on Date is not supported.`);
+      }
+      if (recv.base.kind === "datetime" || recv.base.kind === "datetime64") {
+        const per = 10n ** BigInt(ctx.instantPrecision(recv.base));
+        const secs = ctx.floorDivBig(recv.v as bigint, per);
+        const tz = node.options.tz ?? recv.base.timezone ?? "UTC";
+        const w = ctx.localWallParts(secs, tz);
+        const part =
+          name === "dt.year" ? w.y
+          : name === "dt.month" ? w.m
+          : name === "dt.day" ? w.d
+          : name === "dt.hour" ? w.h
+          : name === "dt.minute" ? w.mi
+          : w.s;
+        return { v: BigInt(part), base: outBase };
+      }
+      return ctx.unsupported(`${name}() on ${recv.base.kind} is not supported in toLocal().`);
+    });
+
+  return Object.freeze({
+    "str.len": localSupported((recv) => ({ v: BigInt([...String(recv.v)].length), base: L_UINT64 })),
+    "str.lower": localSupported((recv) => ({ v: String(recv.v).toLowerCase(), base: L_STRING })),
+    "str.upper": localSupported((recv) => ({ v: String(recv.v).toUpperCase(), base: L_STRING })),
+    "str.slice": localSupported((recv, node, ctx) => {
+      const startVal = ctx.arg(1);
+      if (startVal.v === null) return { v: null, base: L_STRING };
+      const chars = [...String(recv.v)];
+      const rawStart = Number(startVal.v as bigint);
+      const start = rawStart > 0 ? rawStart - 1 : rawStart < 0 ? Math.max(0, chars.length + rawStart) : 0;
+      if (node.args.length >= 3) {
+        const lenVal = ctx.arg(2);
+        if (lenVal.v === null) return { v: null, base: L_STRING };
+        const len = Math.max(0, Number(lenVal.v as bigint));
+        return { v: chars.slice(start, start + len).join(""), base: L_STRING };
+      }
+      return { v: chars.slice(start).join(""), base: L_STRING };
+    }),
+    "str.contains": localStrPred((a, b) => a.includes(b)),
+    "str.startsWith": localStrPred((a, b) => a.startsWith(b)),
+    "str.endsWith": localStrPred((a, b) => a.endsWith(b)),
+    "str.like": localUnsupported("str.like"),
+    "str.concat": localSupported((recv, node, ctx) => {
+      let out = String(recv.v);
+      for (let j = 1; j < node.args.length; j++) {
+        const part = ctx.arg(j);
+        if (part.v === null) return { v: null, base: L_STRING };
+        out += String(part.v);
+      }
+      return { v: out, base: L_STRING };
+    }),
+    "bytes.len": localUnsupported("bytes.len"),
+    "bytes.slice": localUnsupported("bytes.slice"),
+    "dt.floor": localUnsupported("dt.floor"),
+    "dt.diff": localSupported((recv, node, ctx) => {
+      const other = ctx.arg(1);
+      if (other.v === null) return { v: null, base: L_FLOAT64 };
+      const unit = node.options.unit ?? "s";
+      if (recv.base.kind === "date" && other.base.kind === "date") {
+        const div = unit === "w" ? 7 : 1;
+        return { v: Number((recv.v as bigint) - (other.v as bigint)) / div, base: L_FLOAT64 };
+      }
+      if (
+        (recv.base.kind === "datetime" || recv.base.kind === "datetime64") &&
+        (other.base.kind === "datetime" || other.base.kind === "datetime64")
+      ) {
+        const mulA = 10n ** BigInt(9 - ctx.instantPrecision(recv.base));
+        const mulB = 10n ** BigInt(9 - ctx.instantPrecision(other.base));
+        const deltaNs = (recv.v as bigint) * mulA - (other.v as bigint) * mulB;
+        return { v: Number(deltaNs) / (TIME_DIFF_UNIT_NS[unit] ?? 1e9), base: L_FLOAT64 };
+      }
+      return ctx.unsupported(`dt.diff() between ${recv.base.kind} and ${other.base.kind} is not supported in toLocal().`);
+    }),
+    "dt.year": localDtPart("dt.year"),
+    "dt.month": localDtPart("dt.month"),
+    "dt.day": localDtPart("dt.day"),
+    "dt.hour": localDtPart("dt.hour"),
+    "dt.minute": localDtPart("dt.minute"),
+    "dt.second": localDtPart("dt.second"),
+    "arr.len": localSupported((recv) => ({ v: BigInt((recv.v as readonly unknown[]).length), base: L_UINT64 })),
+    "arr.at": localSupported((recv, _node, ctx) => {
+      const arr = recv.v as readonly unknown[];
+      const itemBase = recv.base.kind === "array" ? ctx.unwrapDtype(recv.base.item) : L_FLOAT64;
+      const idxVal = ctx.arg(1);
+      if (idxVal.v === null) return { v: null, base: itemBase };
+      const rawIdx = typeof idxVal.v === "bigint" ? Number(idxVal.v) : Math.trunc(Number(idxVal.v));
+      const pos = rawIdx > 0 ? rawIdx - 1 : rawIdx < 0 ? arr.length + rawIdx : -1;
+      if (pos < 0 || pos >= arr.length) return { v: null, base: itemBase };
+      return { v: ctx.toInternal(arr[pos], itemBase), base: itemBase };
+    }),
+    "arr.contains": localSupported((recv, _node, ctx) => {
+      const arr = recv.v as readonly unknown[];
+      const itemBase = recv.base.kind === "array" ? ctx.unwrapDtype(recv.base.item) : L_FLOAT64;
+      const needle = ctx.arg(1);
+      const targetKey = ctx.groupKeyIdentity(needle.v, itemBase);
+      for (const el of arr) {
+        if (ctx.groupKeyIdentity(ctx.toInternal(el, itemBase), itemBase) === targetKey) return { v: true, base: L_BOOL };
+      }
+      return { v: false, base: L_BOOL };
+    }),
+    "arr.map": localSupported((recv, node, ctx) => {
+      const arr = recv.v as readonly unknown[];
+      const recvRt = ctx.recvRt();
+      const itemRt = recvRt.item ?? ANY;
+      const itemBase = recv.base.kind === "array" ? ctx.unwrapDtype(recv.base.item) : L_FLOAT64;
+      const lam = node.args[1];
+      if (!lam || lam.kind !== "lambda") return ctx.unsupported("arr.map() requires a lambda in toLocal().");
+      const paramName = lam.params[0]!;
+      const inferredItemRt = ctx.inferBodyRt(lam.body, paramName, itemRt);
+      const inferredItemDtype = ctx.rtToDtype(inferredItemRt);
+      const out: unknown[] = new Array(arr.length);
+      let outItemBase: ChDtype | undefined;
+      for (let i = 0; i < arr.length; i++) {
+        const res = ctx.evalBody(lam.body, paramName, { v: ctx.toInternal(arr[i], itemBase), base: itemBase });
+        out[i] = ctx.fromInternal(res.v, res.base);
+        if (outItemBase === undefined) outItemBase = res.base;
+      }
+      const finalItem = inferredItemDtype.kind === "nullable"
+        ? { kind: "nullable" as const, inner: outItemBase ?? ctx.unwrapDtype(inferredItemDtype) }
+        : (outItemBase ?? inferredItemDtype);
+      return { v: out, base: { kind: "array", item: finalItem } };
+    }),
+    "arr.filter": localSupported((recv, node, ctx) => {
+      const arr = recv.v as readonly unknown[];
+      const itemBase = recv.base.kind === "array" ? ctx.unwrapDtype(recv.base.item) : L_FLOAT64;
+      const lam = node.args[1];
+      if (!lam || lam.kind !== "lambda") return ctx.unsupported("arr.filter() requires a lambda in toLocal().");
+      const paramName = lam.params[0]!;
+      const out: unknown[] = [];
+      for (let i = 0; i < arr.length; i++) {
+        const val = ctx.toInternal(arr[i], itemBase);
+        if (ctx.evalBody(lam.body, paramName, { v: val, base: itemBase }).v === true) out.push(ctx.fromInternal(val, itemBase));
+      }
+      return { v: out, base: recv.base };
+    }),
+    "arr.exists": localSupported((recv, node, ctx) => {
+      const arr = recv.v as readonly unknown[];
+      const itemBase = recv.base.kind === "array" ? ctx.unwrapDtype(recv.base.item) : L_FLOAT64;
+      const lam = node.args[1];
+      if (!lam || lam.kind !== "lambda") return ctx.unsupported("arr.exists() requires a lambda in toLocal().");
+      const paramName = lam.params[0]!;
+      for (let i = 0; i < arr.length; i++) {
+        if (ctx.evalBody(lam.body, paramName, { v: ctx.toInternal(arr[i], itemBase), base: itemBase }).v === true) return { v: true, base: L_BOOL };
+      }
+      return { v: false, base: L_BOOL };
+    }),
+    "arr.all": localSupported((recv, node, ctx) => {
+      const arr = recv.v as readonly unknown[];
+      const itemBase = recv.base.kind === "array" ? ctx.unwrapDtype(recv.base.item) : L_FLOAT64;
+      const lam = node.args[1];
+      if (!lam || lam.kind !== "lambda") return ctx.unsupported("arr.all() requires a lambda in toLocal().");
+      const paramName = lam.params[0]!;
+      for (let i = 0; i < arr.length; i++) {
+        if (ctx.evalBody(lam.body, paramName, { v: ctx.toInternal(arr[i], itemBase), base: itemBase }).v !== true) return { v: false, base: L_BOOL };
+      }
+      return { v: true, base: L_BOOL };
+    }),
+    "arr.distinct": localSupported((recv, _node, ctx) => {
+      const arr = recv.v as readonly unknown[];
+      const itemBase = recv.base.kind === "array" ? ctx.unwrapDtype(recv.base.item) : L_FLOAT64;
+      const seen = new Set<string>();
+      const out: unknown[] = [];
+      for (const el of arr) {
+        if (el === null || el === undefined) continue;
+        const key = ctx.groupKeyIdentity(ctx.toInternal(el, itemBase), itemBase);
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(el);
+        }
+      }
+      return { v: out, base: { kind: "array", item: itemBase } };
+    }),
+    "arr.sort": localSupported((recv, node, ctx) => {
+      const arr = recv.v as readonly unknown[];
+      const itemBase = recv.base.kind === "array" ? ctx.unwrapDtype(recv.base.item) : L_FLOAT64;
+      const sortSpec: SortKey = { expr: node.args[0]!, dir: "asc", nulls: "last" };
+      const copy = arr.map((el) => ({ raw: el, val: ctx.toInternal(el, itemBase) }));
+      copy.sort((a, b) => ctx.compareSortKey(a.val, b.val, itemBase, sortSpec));
+      return { v: copy.map((c) => c.raw), base: recv.base };
+    }),
+    "arr.flatten": localSupported((recv, _node, ctx) => {
+      const arr = recv.v as readonly unknown[];
+      const itemBase = recv.base.kind === "array" ? ctx.unwrapDtype(recv.base.item) : L_FLOAT64;
+      const flatBase = itemBase.kind === "array" ? itemBase : recv.base;
+      const out: unknown[] = [];
+      for (const el of arr) {
+        if (Array.isArray(el)) for (const inner of el) out.push(inner);
+        else out.push(el);
+      }
+      return { v: out, base: flatBase };
+    }),
+    "arr.sum": localSupported((recv, _node, ctx) => {
+      const arr = recv.v as readonly unknown[];
+      const itemBase = recv.base.kind === "array" ? ctx.unwrapDtype(recv.base.item) : L_FLOAT64;
+      if (itemBase.kind === "bool") {
+        let total = 0n;
+        for (const el of arr) if (el === true) total++;
+        return { v: total, base: L_UINT64 };
+      }
+      if (itemBase.kind === "int") {
+        const bits = (itemBase.bits < 64 ? 64 : itemBase.bits) as 64 | 128 | 256;
+        let total = 0n;
+        for (const el of arr) {
+          const v = ctx.toInternal(el, itemBase);
+          if (v !== null) total += v as bigint;
+        }
+        return { v: ctx.wrapInt(total, bits, itemBase.signed), base: { kind: "int", bits, signed: itemBase.signed } };
+      }
+      if (itemBase.kind === "decimal") {
+        const p = itemBase.precision > 38 ? 76 : 38;
+        let total = 0n;
+        for (const el of arr) {
+          const v = ctx.toInternal(el, itemBase);
+          if (v !== null) total += v as bigint;
+        }
+        return { v: total, base: { kind: "decimal", precision: p, scale: itemBase.scale } };
+      }
+      let total = 0;
+      for (const el of arr) {
+        const v = ctx.toInternal(el, itemBase);
+        if (v !== null) total += ctx.toFloatValue(v, itemBase);
+      }
+      return { v: total, base: L_FLOAT64 };
+    }),
+    jsonPath: localSupported((recv, node, ctx) => {
+      const targetDtype = parseDtype(node.options.type ?? "String");
+      const targetBase = ctx.unwrapDtype(targetDtype);
+      let cur: unknown = recv.v;
+      if (typeof cur === "string") {
+        try {
+          cur = JSON.parse(cur);
+        } catch {
+          return { v: ctx.isCompositeBase(targetBase) ? ctx.defaultValueForDtype(targetBase) : null, base: targetBase };
+        }
+      }
+      for (const seg of (node.options.path ?? "").split(".")) {
+        if (cur === null || cur === undefined || typeof cur !== "object" || Array.isArray(cur) || !Object.hasOwn(cur, seg)) {
+          cur = undefined;
+          break;
+        }
+        cur = (cur as Record<string, unknown>)[seg];
+      }
+      if (cur === null || cur === undefined) {
+        return { v: ctx.isCompositeBase(targetBase) ? ctx.defaultValueForDtype(targetBase) : null, base: targetBase };
+      }
+      if (targetBase.kind === "string") return { v: typeof cur === "string" ? cur : JSON.stringify(cur), base: targetBase };
+      if (targetBase.kind === "bool") {
+        if (typeof cur === "boolean") return { v: cur, base: targetBase };
+        if (cur === 1 || cur === "true") return { v: true, base: targetBase };
+        if (cur === 0 || cur === "false") return { v: false, base: targetBase };
+        return { v: null, base: targetBase };
+      }
+      if (targetBase.kind === "int") {
+        if (typeof cur === "number" && Number.isInteger(cur)) return { v: BigInt(cur), base: targetBase };
+        if (typeof cur === "string" && /^-?\d+$/.test(cur.trim())) return { v: BigInt(cur.trim()), base: targetBase };
+        return { v: null, base: targetBase };
+      }
+      if (targetBase.kind === "float") {
+        if (typeof cur === "number") return { v: targetBase.bits === 32 ? Math.fround(cur) : cur, base: targetBase };
+        if (typeof cur === "string" && cur.trim() !== "" && Number.isFinite(Number(cur))) {
+          const n = Number(cur);
+          return { v: targetBase.bits === 32 ? Math.fround(n) : n, base: targetBase };
+        }
+        return { v: null, base: targetBase };
+      }
+      if (targetBase.kind === "array" && Array.isArray(cur)) return { v: cur, base: targetBase };
+      return { v: ctx.toInternal(cur, targetBase), base: targetBase };
+    }),
+    tupleAt: localSupported((recv, node, ctx) => {
+      const idx = (node.options.index ?? 1) - 1;
+      const elBase = recv.base.kind === "tuple" && recv.base.elements[idx] ? ctx.unwrapDtype(recv.base.elements[idx]!.dtype) : L_FLOAT64;
+      if (!Array.isArray(recv.v) || idx < 0 || idx >= recv.v.length) return { v: null, base: elBase };
+      return { v: ctx.toInternal(recv.v[idx], elBase), base: elBase };
+    }),
+    keys: localUnsupported("keys"),
+    plus: localUnsupported("plus"),
+    minus: localUnsupported("minus"),
+    round: localSupported((recv, node, ctx) => {
+      const d = node.options.decimals ?? 0;
+      if (recv.base.kind === "float") {
+        return { v: ctx.roundHalfEvenNum(recv.v as number, d, recv.base.bits), base: recv.base };
+      }
+      if (recv.base.kind === "int" || recv.base.kind === "decimal") {
+        const drop = (recv.base.kind === "decimal" ? recv.base.scale : 0) - d;
+        if (drop <= 0) return recv;
+        const rounded = ctx.roundHalfEvenBig(recv.v as bigint, 10n ** BigInt(drop));
+        return {
+          v: recv.base.kind === "int" ? ctx.wrapInt(rounded, recv.base.bits, recv.base.signed) : rounded,
+          base: recv.base,
+        };
+      }
+      return ctx.unsupported(`round() on ${recv.base.kind} is not supported in toLocal().`);
+    }),
+    ln: localSupported((recv, _n, ctx) => ({ v: Math.log(ctx.toFloatValue(recv.v, recv.base)), base: L_FLOAT64 })),
+    exp: localSupported((recv, _n, ctx) => ({ v: Math.exp(ctx.toFloatValue(recv.v, recv.base)), base: L_FLOAT64 })),
+    sqrt: localSupported((recv, _n, ctx) => ({ v: Math.sqrt(ctx.toFloatValue(recv.v, recv.base)), base: L_FLOAT64 })),
+    erf: localSupported((recv, _n, ctx) => ({ v: ctx.calerf(ctx.toFloatValue(recv.v, recv.base), 0), base: L_FLOAT64 })),
+    erfc: localSupported((recv, _n, ctx) => ({ v: ctx.calerf(ctx.toFloatValue(recv.v, recv.base), 1), base: L_FLOAT64 })),
+  } as const satisfies Record<Builtin, LocalBuiltinHandler>);
+})();
+
+/**
+ * Unified read-only view combining every aspect of the built-in registry for introspection and completeness verification.
+ * Kept pure so tree-shaken builds only retain the aspects they import.
+ */
+export function buildBuiltinRegistry(): Readonly<Record<Builtin, BuiltinRegistryEntry>> {
+  const out = {} as Record<Builtin, BuiltinRegistryEntry>;
+  for (const name of Object.keys(BUILTINS) as Builtin[]) {
+    const local = BUILTIN_LOCAL[name];
+    out[name] = Object.freeze({
+      name,
+      ...BUILTINS[name],
+      ...(local.supported ? {} : { localUnsupportedReason: local.reason }),
+      infer: BUILTIN_INFER[name],
+      bind: BUILTIN_BIND[name],
+      lower: BUILTIN_SQL[name],
+      local,
+    });
+  }
+  return Object.freeze(out);
+}
