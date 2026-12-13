@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ENTRY_POINTS, bundleEntry, gzipBytes, heldCompilers, measureSize, parseBudgets, parseDiagnostics, pin, verdict, type Budget } from "../tools/budgets.ts";
+import { ENTRY_POINTS, bundleCoreTypical, bundleEntry, gzipBytes, heldCompilers, measureSize, parseBudgets, parseDiagnostics, pin, verdict, type Budget } from "../tools/budgets.ts";
 import { CASES, wideTable } from "../tools/widecatalog.ts";
 
 const stated = parseBudgets(readFileSync("BUDGETS.md", "utf8"));
@@ -22,6 +22,7 @@ test("budgets §3.2: BUDGETS.md contains all required budget rows and passes at 
       "arrow.gzip",
       "core.gzip",
       "core.gzip.max",
+      "core.typical.gzip",
       "guide.gzip",
       "guide.gzip.max",
       "packs.analytics.gzip",
@@ -38,7 +39,8 @@ test("budgets §3.2: BUDGETS.md contains all required budget rows and passes at 
       "types.current.seconds.max",
     ],
   );
-  // Pinned core, guide, and tree-shaken single-fn pack bundle sizes must remain below their ceilings.
+  // Pinned core, typical core, guide, and tree-shaken single-fn pack bundle sizes must remain below their ceilings.
+  assert.ok(at("core.typical.gzip").pinned < at("core.gzip").pinned);
   assert.ok(at("core.gzip").pinned < at("core.gzip.max").pinned);
   assert.ok(at("guide.gzip").pinned < at("guide.gzip.max").pinned);
   assert.ok(at("packs.qf.single.gzip").pinned < at("packs.qf.single.gzip.max").pinned);
@@ -67,8 +69,9 @@ test("budgets §3.2: core bundle growth fails past its margin and passes within 
   assert.equal(verdict(roomy, { ...asPinned(), "core.gzip": inside, "core.gzip.max": inside }).ok, true);
 });
 
-test("budgets §3.2: all subpath entry points enforce ±10% size margins independently of core", () => {
+test("budgets §3.2: typical core and all subpath entry points enforce ±10% size margins independently of full core", () => {
   for (const id of [
+    "core.typical.gzip",
     "guide.gzip",
     "arrow.gzip",
     "sealed.gzip",
@@ -95,8 +98,8 @@ test("budgets §3.2: all subpath entry points enforce ±10% size margins indepen
     delete unmeasured[id];
     assert.match(verdict(stated, unmeasured).problems.join("\n"), new RegExp(`^${esc}: listed in BUDGETS\\.md but not measured by any gate`));
   }
-  // Core, guide, and pack single-fn ceilings change only via explicit decision records (decisions 0032, 0043, 0056, 0074, 0084, 0095, 0112, 0144).
-  assert.deepEqual(at("core.gzip.max"), { id: "core.gzip.max", pinned: 256_000, margin: "ceiling" });
+  // Core, guide, and pack single-fn ceilings change only via explicit decision records (decisions 0032, 0043, 0056, 0074, 0084, 0095, 0112, 0144, 0145).
+  assert.deepEqual(at("core.gzip.max"), { id: "core.gzip.max", pinned: 512_000, margin: "ceiling" });
   assert.deepEqual(at("guide.gzip.max"), { id: "guide.gzip.max", pinned: 35_000, margin: "ceiling" });
   assert.deepEqual(at("packs.qf.single.gzip.max"), { id: "packs.qf.single.gzip.max", pinned: 25_000, margin: "ceiling" });
 });
@@ -115,11 +118,12 @@ test("budgets §3.2: measureSize() bundles every entry point uniformly and sets 
     "packs.genai": "src/packs/genai.ts",
     "packs.ops": "src/packs/ops.ts",
   });
-  const [measured, guideBundle, sealedBundle, arrowBundle] = await Promise.all([measureSize(), bundleEntry("guide"), bundleEntry("sealed"), bundleEntry("arrow")]);
+  const [measured, typicalBundle, guideBundle, sealedBundle, arrowBundle] = await Promise.all([measureSize(), bundleCoreTypical(), bundleEntry("guide"), bundleEntry("sealed"), bundleEntry("arrow")]);
   assert.deepEqual(Object.keys(measured).sort(), [
     "arrow.gzip",
     "core.gzip",
     "core.gzip.max",
+    "core.typical.gzip",
     "guide.gzip",
     "guide.gzip.max",
     "packs.analytics.gzip",
@@ -139,6 +143,8 @@ test("budgets §3.2: measureSize() bundles every entry point uniformly and sets 
   for (const entry of Object.keys(ENTRY_POINTS)) {
     assert.ok(Number.isInteger(measured[`${entry}.gzip`]) && measured[`${entry}.gzip`]! > 0, `${entry}.gzip must be a positive integer`);
   }
+  assert.equal(measured["core.typical.gzip"], gzipBytes(typicalBundle.code));
+  assert.ok(measured["core.typical.gzip"]! < measured["core.gzip"]!, "typical core import must tree-shake smaller than full core");
   assert.ok(measured["packs.qf.single.gzip"]! < measured["packs.qf.gzip"]! * 0.6, "single-function qf import must tree-shake significantly smaller than full qf pack");
   assert.equal(measured["guide.gzip"], gzipBytes(guideBundle.code));
   assert.equal(measured["sealed.gzip"], gzipBytes(sealedBundle.code));
