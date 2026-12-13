@@ -586,3 +586,101 @@ test("§12.4, L10 [fixture]: chdf seal --sign-key-env and --sign-key-id write ma
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("L8 [fixture]: Wave G2 CLI supports --password-stdin, --token-stdin, and env vars while warning on argv credentials (§12.6)", async () => {
+  const { createServer } = await import("node:http");
+
+  const enc = new TextEncoder();
+  const rbStr = (s: string): number[] => {
+    const b = [...enc.encode(s)];
+    return [b.length, ...b];
+  };
+  const probePayload = new Uint8Array([
+    3,
+    ...rbStr("server_version"), ...rbStr("server_timezone"), ...rbStr("settings_list"),
+    ...rbStr("String"), ...rbStr("String"), ...rbStr("Array(Tuple(String, String, UInt8))"),
+    ...rbStr("26.8.1.1"), ...rbStr("UTC"), 0,
+  ]);
+
+  const seenAuthHeaders: string[] = [];
+  const server = createServer((req, res) => {
+    seenAuthHeaders.push(req.headers["authorization"] ?? "");
+    res.writeHead(200, { "content-type": "application/octet-stream" });
+    res.end(Buffer.from(probePayload));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  const url = `http://127.0.0.1:${addr.port}`;
+
+  const prevUser = process.env["CHDF_USER"];
+  const prevPass = process.env["CHDF_PASSWORD"];
+  const prevTok = process.env["CHDF_TOKEN"];
+  try {
+    delete process.env["CHDF_USER"];
+    delete process.env["CHDF_PASSWORD"];
+    delete process.env["CHDF_TOKEN"];
+
+    // 1. --password-stdin reads secret cleanly with zero argv stderr warning.
+    const pwStdin = captureIo();
+    pwStdin.io.readStdin = async () => "p@ss-from-stdin\n";
+    assert.equal(await runCli(["doctor", "--url", url, "--user", "alice", "--password-stdin"], pwStdin.io), 0, pwStdin.err.join("\n"));
+    assert.equal(pwStdin.err.length, 0);
+    assert.equal(seenAuthHeaders.at(-1), `Basic ${Buffer.from("alice:p@ss-from-stdin").toString("base64")}`);
+
+    // 2. --token-stdin sends Bearer token cleanly with zero stderr warning.
+    const tokStdin = captureIo();
+    tokStdin.io.readStdin = () => "jwt-token-stdin\r\n";
+    assert.equal(await runCli(["doctor", "--url", url, "--token-stdin"], tokStdin.io), 0, tokStdin.err.join("\n"));
+    assert.equal(tokStdin.err.length, 0);
+    assert.equal(seenAuthHeaders.at(-1), "Bearer jwt-token-stdin");
+
+    // 3. CHDF_PASSWORD and CHDF_TOKEN env vars work without argv warnings.
+    process.env["CHDF_USER"] = "env_user";
+    process.env["CHDF_PASSWORD"] = "env_pass";
+    const envPw = captureIo();
+    assert.equal(await runCli(["doctor", "--url", url], envPw.io), 0, envPw.err.join("\n"));
+    assert.equal(envPw.err.length, 0);
+    assert.equal(seenAuthHeaders.at(-1), `Basic ${Buffer.from("env_user:env_pass").toString("base64")}`);
+
+    process.env["CHDF_TOKEN"] = "env_bearer";
+    const envTok = captureIo();
+    assert.equal(await runCli(["doctor", "--url", url], envTok.io), 0, envTok.err.join("\n"));
+    assert.equal(envTok.err.length, 0);
+    assert.equal(seenAuthHeaders.at(-1), "Bearer env_bearer");
+    delete process.env["CHDF_USER"];
+    delete process.env["CHDF_PASSWORD"];
+    delete process.env["CHDF_TOKEN"];
+
+    // 4. --password / --token on argv emit stderr warning while still functioning.
+    const warnPw = captureIo();
+    assert.equal(await runCli(["doctor", "--url", url, "--user", "bob", "--password", "argv_pw"], warnPw.io), 0);
+    assert.match(warnPw.err.join("\n"), /--password.*--password-stdin.*CHDF_PASSWORD/);
+
+    const warnTok = captureIo();
+    assert.equal(await runCli(["doctor", "--url", url, "--token", "argv_tok"], warnTok.io), 0);
+    assert.match(warnTok.err.join("\n"), /--token.*--token-stdin.*CHDF_TOKEN/);
+
+    // 5. Invalid combinations & empty --token-stdin reject with E-TYPE.
+    const conflictPw = captureIo();
+    conflictPw.io.readStdin = () => "x";
+    assert.equal(await runCli(["doctor", "--url", url, "--user", "u", "--password", "a", "--password-stdin"], conflictPw.io), 1);
+    assert.match(conflictPw.err.join("\n"), /E-TYPE.*Cannot combine --password and --password-stdin/);
+
+    const emptyTok = captureIo();
+    emptyTok.io.readStdin = () => "\n";
+    assert.equal(await runCli(["doctor", "--url", url, "--token-stdin"], emptyTok.io), 1);
+    assert.match(emptyTok.err.join("\n"), /E-TYPE.*empty token/);
+
+    const missingUser = captureIo();
+    missingUser.io.readStdin = () => "pw";
+    assert.equal(await runCli(["doctor", "--url", url, "--password-stdin"], missingUser.io), 1);
+    assert.match(missingUser.err.join("\n"), /E-TYPE.*--user/);
+  } finally {
+    if (prevUser === undefined) delete process.env["CHDF_USER"]; else process.env["CHDF_USER"] = prevUser;
+    if (prevPass === undefined) delete process.env["CHDF_PASSWORD"]; else process.env["CHDF_PASSWORD"] = prevPass;
+    if (prevTok === undefined) delete process.env["CHDF_TOKEN"]; else process.env["CHDF_TOKEN"] = prevTok;
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+

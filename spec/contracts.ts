@@ -3231,6 +3231,8 @@ export type ErrorCode =
   | "E-STREAM-TRUNCATED"
   /** Network failure or pre-header/total request timeout (§9.4, decision 0134). */
   | "E-NETWORK"
+  /** Gateway or upstream timeout exceeded configured limit (§9.4, §12.2, decision 0147). */
+  | "E-TIMEOUT"
   /** Query cancelled via AbortSignal or superseded by a newer slot request (§9.6, §9.7, decision 0134). */
   | "E-ABORTED"
   | "E-CODEC-LOSSY"
@@ -3641,6 +3643,8 @@ export interface ConnectOptions {
   readonly fetch?: typeof globalThis.fetch;
   /** Structured query execution lifecycle callback (§9.2, decision 0146). Synchronous callback exceptions are isolated and ignored. */
   readonly onEvent?: (event: QueryEvent) => void;
+  /** Transmit `param_*` values in a `multipart/form-data` body instead of URL query parameters (§12.6, decision 0147). */
+  readonly paramsInBody?: boolean;
 }
 
 /** One table in `chdf.info()`. */
@@ -3996,6 +4000,8 @@ export interface EndpointTransportOptions {
   readonly verifyKey?: string | Uint8Array;
   /** Optional expected `keyId` when verifying `signature` (§12.4, decision 0142). */
   readonly keyId?: string;
+  /** Transmit `param_*` values in a `multipart/form-data` body instead of URL query strings (§12.6, decision 0147). */
+  readonly paramsInBody?: boolean;
 }
 
 export interface SealedClientOptions {
@@ -4018,6 +4024,20 @@ export interface SealedClientOptions {
   readonly verifyKey?: string | Uint8Array;
   /** Optional expected `keyId` when verifying `signature` (§12.4, decision 0142). */
   readonly keyId?: string;
+  /** Transmit `param_*` values in a `multipart/form-data` body instead of URL query strings (§12.6, decision 0147). */
+  readonly paramsInBody?: boolean;
+}
+
+/** Structured audit event emitted by `createSealedHandler()` request/response/error hooks (§12.2, decision 0147). */
+export interface SealedHandlerAuditEvent {
+  readonly endpoint: string;
+  readonly hash: string;
+  readonly serverQueryId?: string;
+  readonly method: string;
+  readonly status?: number;
+  readonly durationMs: number;
+  readonly bytes?: number;
+  readonly error?: unknown;
 }
 
 /** Options for the zero-dependency Web-Fetch server gateway `createSealedHandler()` (`chdf/sealed`, decision 0135). */
@@ -4047,6 +4067,26 @@ export interface SealedHandlerOptions {
   readonly verifyKey?: string | Uint8Array;
   /** Optional expected `keyId` when verifying `signature` (§12.4, decision 0142). */
   readonly keyId?: string;
+  /** Total upstream execution deadline in milliseconds before aborting with HTTP 504 (`E-TIMEOUT`, decision 0147). */
+  readonly timeoutMs?: number;
+  /** Maximum time in milliseconds waiting for upstream ClickHouse response headers before HTTP 504 (`E-TIMEOUT`, decision 0147). */
+  readonly headerTimeoutMs?: number;
+  /** Maximum idle gap in milliseconds between upstream response body chunks (decision 0147). */
+  readonly idleTimeoutMs?: number;
+  /** Custom non-secret `log_comment` text or builder merged into structured gateway attribution JSON (decision 0147). */
+  readonly logComment?:
+    | string
+    | ((
+        request: Request,
+        endpoint: EndpointSpec,
+        serverParams?: Readonly<Record<string, BindValue>>,
+      ) => string | Readonly<Record<string, unknown>> | undefined);
+  /** Audit callback invoked when an authenticated sealed route begins processing (decision 0147). Exceptions are ignored. */
+  readonly onRequest?: (event: SealedHandlerAuditEvent) => void;
+  /** Audit callback invoked when a response finishes streaming to the client (decision 0147). Exceptions are ignored. */
+  readonly onResponse?: (event: SealedHandlerAuditEvent) => void;
+  /** Audit callback invoked on upstream timeout, network error, upstream failure, or aborted stream (decision 0147). Exceptions are ignored. */
+  readonly onError?: (event: SealedHandlerAuditEvent) => void;
 }
 
 /** Compiler-free runtime client over a verified `SealManifest` (`chdf/sealed`, decision 0083). */

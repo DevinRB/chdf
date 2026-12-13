@@ -30,6 +30,9 @@ import { enumOf, t, type RType, type TypeSpecImpl } from "./types.ts";
 
 export type SourceKind = "file" | "url" | "s3" | "sqlite" | "postgres" | "mysql" | "iceberg" | "deltaLake";
 
+const INLINE_CREDENTIAL_ADVISORY =
+  "Inline credentials embedded in SQL; pass { namedCollection } so ClickHouse keeps credentials out of query text and logs (§12.6).";
+
 export interface SourceDescriptor {
   readonly kind: SourceKind;
   /** ClickHouse table function expression (e.g. `file('trades.parquet', 'Parquet')`). */
@@ -40,6 +43,8 @@ export interface SourceDescriptor {
   readonly format?: string;
   /** Resolved compression method when inferred or supplied. */
   readonly compression?: string;
+  /** Security advisory emitted when inline credentials are used instead of a ClickHouse `namedCollection`. */
+  readonly advisory?: string;
 }
 
 export interface OpenSourceOptions<Spec extends SchemaSpec | undefined = undefined> {
@@ -303,6 +308,7 @@ export function urlExpr(url: string, options: UrlSourceOptions<SchemaSpec | unde
     displaySql: redactSourceSql(sql, secretVals),
     ...(format ? { format } : {}),
     ...(compression ? { compression } : {}),
+    ...(secretVals.length > 0 ? { advisory: INLINE_CREDENTIAL_ADVISORY } : {}),
   });
 }
 
@@ -341,12 +347,17 @@ export function s3Expr(options: S3SourceOptions<SchemaSpec | undefined>): Source
     appendFormatArgs(args, format, options.structure, compression);
   }
   const sql = `s3(${args.join(", ")})`;
+  const hasInlineSecret =
+    options.namedCollection === undefined &&
+    !options.nosign &&
+    (options.accessKeyId !== undefined || options.secretAccessKey !== undefined);
   return Object.freeze({
     kind: "s3",
     sql,
     displaySql: redactSourceSql(sql, [options.accessKeyId, options.secretAccessKey]),
     ...(format ? { format } : {}),
     ...(compression ? { compression } : {}),
+    ...(hasInlineSecret ? { advisory: INLINE_CREDENTIAL_ADVISORY } : {}),
   });
 }
 
@@ -378,10 +389,12 @@ export function postgresExpr(options: PostgresSourceOptions<SchemaSpec | undefin
     if (options.schema !== undefined) args.push(sqlQuote(options.schema, "schema"));
   }
   const sql = `postgresql(${args.join(", ")})`;
+  const hasInlineSecret = options.namedCollection === undefined;
   return Object.freeze({
     kind: "postgres",
     sql,
     displaySql: redactSourceSql(sql, [options.password]),
+    ...(hasInlineSecret ? { advisory: INLINE_CREDENTIAL_ADVISORY } : {}),
   });
 }
 
@@ -405,10 +418,12 @@ export function mysqlExpr(options: MysqlSourceOptions<SchemaSpec | undefined>): 
     );
   }
   const sql = `mysql(${args.join(", ")})`;
+  const hasInlineSecret = options.namedCollection === undefined;
   return Object.freeze({
     kind: "mysql",
     sql,
     displaySql: redactSourceSql(sql, [options.password]),
+    ...(hasInlineSecret ? { advisory: INLINE_CREDENTIAL_ADVISORY } : {}),
   });
 }
 
@@ -437,11 +452,15 @@ function buildLakeExpr(kind: "iceberg" | "deltaLake", options: LakeSourceOptions
     }
   }
   const sql = `${kind}(${args.join(", ")})`;
+  const hasInlineSecret =
+    options.namedCollection === undefined &&
+    (options.accessKeyId !== undefined || options.secretAccessKey !== undefined);
   return Object.freeze({
     kind,
     sql,
     displaySql: redactSourceSql(sql, [options.accessKeyId, options.secretAccessKey]),
     ...(format ? { format } : {}),
+    ...(hasInlineSecret ? { advisory: INLINE_CREDENTIAL_ADVISORY } : {}),
   });
 }
 

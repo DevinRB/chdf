@@ -78,6 +78,10 @@
       "when": "Network request failed or timed out before a complete response arrived (§9.4)",
       "fix": "Check connectivity and retry; transient network and timeout errors carry retryable = true."
     },
+    "E-TIMEOUT": {
+      "when": "Gateway or upstream timeout exceeded configured limit (§9.4, §12.2)",
+      "fix": "Retry the query or raise timeoutMs, headerTimeoutMs, or idleTimeoutMs on the transport or sealed handler."
+    },
     "E-ABORTED": {
       "when": "Query was cancelled via AbortSignal or superseded by a newer slot request (§9.6, §9.7)",
       "fix": "Ignore expected cancellations or pass a fresh AbortSignal to run the query again."

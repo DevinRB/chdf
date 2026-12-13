@@ -102,6 +102,10 @@ import {
   type RequestPolicy,
   type Schema,
   type SealedCall,
+  type SealedClientOptions,
+  type SealedHandlerAuditEvent,
+  type SealedHandlerOptions,
+  type EndpointTransportOptions,
   type SemanticModel,
   type TableSemanticsOverlay,
   type SealManifest,
@@ -1867,6 +1871,33 @@ const g1Req: TransportRequest = {
   traceparent: g1ExecOpts.traceparent,
 };
 
+// Wave G2: E-TIMEOUT, paramsInBody, and createSealedHandler hardening hooks
+assert<Equal<"E-TIMEOUT" extends ErrorCode ? true : false, true>>();
+const g2AuditEvents: SealedHandlerAuditEvent[] = [];
+const g2ConnectOpts: ConnectOptions = {
+  url: "https://ch.example.com:8443",
+  paramsInBody: true,
+};
+const g2EndpointOpts: EndpointTransportOptions = {
+  manifest: null as unknown as SealManifestInput,
+  url: "https://sealed.example.com",
+  paramsInBody: true,
+};
+const g2ClientOpts: SealedClientOptions = {
+  url: "https://sealed.example.com",
+  paramsInBody: true,
+};
+const g2HandlerOpts: SealedHandlerOptions = {
+  url: "https://ch.example.com:8443",
+  timeoutMs: 10_000,
+  headerTimeoutMs: 2_000,
+  idleTimeoutMs: 5_000,
+  logComment: (_req, ep, sp) => ({ tenant: sp?.["tenant"] ?? "anon", route: ep.route }),
+  onRequest: (ev) => { g2AuditEvents.push(ev); },
+  onResponse: (ev) => { g2AuditEvents.push(ev); },
+  onError: (ev) => { g2AuditEvents.push(ev); },
+};
+
 export {
   b1Connect,
   b1Exec,
@@ -1900,6 +1931,10 @@ export {
   g1ConnectOpts,
   g1ExecOpts,
   g1Req,
+  g2ConnectOpts,
+  g2EndpointOpts,
+  g2ClientOpts,
+  g2HandlerOpts,
   forged,
   staleManifest,
   manifest,

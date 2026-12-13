@@ -22,9 +22,19 @@ import { PROBE_SQL, buildCapabilities } from "./probe.ts";
 import { mapServerErrorLocation, parseServerException, responseMeta } from "./transport.ts";
 import { paramText as wireParamText, wireParams } from "./wire.ts";
 
+export interface ChdbStreamChunkLike {
+  raw(): Uint8Array;
+}
+
+export interface ChdbQueryStreamLike extends AsyncIterable<ChdbStreamChunkLike> {
+  readonly closed: boolean;
+  cancel(): void;
+}
+
 /** Minimal structural shape of a `chdb` Session (loaded dynamically from optional peer `chdb`). */
 export interface ChdbSessionLike {
   query(sql: string, format?: string): string;
+  queryBind?(sql: string, params: Record<string, unknown>, format?: string): string;
   queryAsync(sql: string, opts?: { readonly format?: string; readonly signal?: AbortSignal }): Promise<{
     bytes(): Uint8Array;
     readonly elapsed: number;
@@ -41,6 +51,12 @@ export interface ChdbSessionLike {
     readonly rowsRead: number;
     readonly bytesRead: number;
   }>;
+  queryStream?(sql: string, opts?: { readonly format?: string; readonly signal?: AbortSignal }): ChdbQueryStreamLike;
+  queryStreamBind?(
+    sql: string,
+    params: Record<string, unknown>,
+    opts?: { readonly format?: string; readonly signal?: AbortSignal },
+  ): ChdbQueryStreamLike;
   cleanup?(): void;
 }
 
@@ -62,10 +78,60 @@ export interface ChdbTransportOptions {
 }
 
 export interface ChdbTransport extends Transport {
-  /** Execute a DDL/DML statement (such as `CREATE TABLE` or `INSERT INTO`) directly on the embedded session. */
-  exec(statement: string): Promise<void>;
+  /** Execute an async (optionally `{name:Type}` parameterized, L8-safe) DDL/DML statement on the embedded session. */
+  exec(statement: string, params?: Readonly<Record<string, unknown>>): Promise<void>;
   /** Release the underlying session if owned exclusively by this transport. */
   close(): Promise<void>;
+}
+
+const ARROW_EOS_BYTES = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+const EXEC_PARAM_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const FORBIDDEN_PARAM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function stripTrailingArrowEos(chunk: Uint8Array): Uint8Array {
+  const n = chunk.byteLength;
+  if (
+    n >= 8 &&
+    chunk[n - 8] === 0xff &&
+    chunk[n - 7] === 0xff &&
+    chunk[n - 6] === 0xff &&
+    chunk[n - 5] === 0xff &&
+    chunk[n - 4] === 0 &&
+    chunk[n - 3] === 0 &&
+    chunk[n - 2] === 0 &&
+    chunk[n - 1] === 0
+  ) {
+    return chunk.subarray(0, n - 8);
+  }
+  return chunk;
+}
+
+function normalizeExecValue(value: unknown): unknown {
+  if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "bigint") return value.toString();
+  if (Array.isArray(value)) return value.map((item) => normalizeExecValue(item));
+  if (typeof value === "object") return wireParamText(value as never);
+  fail("E-TYPE", `Unsupported exec() parameter value of type ${typeof value}.`);
+}
+
+function normalizeExecParams(raw: unknown): Record<string, unknown> | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    fail("E-TYPE", "exec() params must be a plain record mapping parameter names to values.");
+  }
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (FORBIDDEN_PARAM_KEYS.has(k) || !EXEC_PARAM_KEY_RE.test(k)) {
+      fail("E-PARAM", `Invalid exec() parameter name ${JSON.stringify(k)}.`);
+    }
+    if (v === undefined) continue;
+    out[k] = normalizeExecValue(v);
+    count++;
+  }
+  return count > 0 ? out : undefined;
 }
 
 export interface ConnectLocalOptions extends Omit<ConnectOptions, "url" | "transport" | "auth"> {
@@ -247,6 +313,94 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
       for (const [k, v] of Object.entries(rawParams)) {
         params[k] = typeof v === "object" && v !== null && !Array.isArray(v) ? wireParamText(v) : v;
       }
+      const hasParams = Object.keys(params).length > 0;
+
+      if (!request.small && format === "ArrowStream") {
+        // Defer lock acquisition until batches are consumed so abandoned TransportResponse
+        // objects do not stall the session queue, while still serializing active streams (node/chdb constraint).
+        const batches = (async function* (): AsyncIterable<Uint8Array> {
+          let releaseLock!: () => void;
+          const gate = new Promise<void>((resolve) => {
+            releaseLock = resolve;
+          });
+          // Wait until it is this query's turn on the session queue; hold the slot until iteration finishes.
+          await new Promise<void>((resolveTurn, rejectTurn) => {
+            void enqueue(async () => {
+              resolveTurn();
+              await gate;
+            }).catch(rejectTurn);
+          });
+          try {
+            if (request.signal?.aborted) {
+              throw request.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
+            }
+            const session = await getSession();
+            const canStream =
+              typeof session.queryStream === "function" && (!hasParams || typeof session.queryStreamBind === "function");
+            if (!canStream) {
+              const opts = request.signal ? { format, signal: request.signal } : { format };
+              const applied = Object.keys(perQuery);
+              for (const name of applied) session.query(`SET ${name} = ${formatSettingLiteral(perQuery[name]!)}`, "Null");
+              try {
+                const res = hasParams
+                  ? await session.queryBindAsync(query.sql, params, opts)
+                  : await session.queryAsync(query.sql, opts);
+                yield res.bytes();
+              } finally {
+                for (const name of applied) {
+                  const prev = baseSettings[name];
+                  session.query(`SET ${name} = ${prev === undefined ? "DEFAULT" : formatSettingLiteral(prev)}`, "Null");
+                }
+              }
+              return;
+            }
+
+            const applied = Object.keys(perQuery);
+            for (const name of applied) session.query(`SET ${name} = ${formatSettingLiteral(perQuery[name]!)}`, "Null");
+            let stream: ChdbQueryStreamLike | undefined;
+            let completed = false;
+            try {
+              const streamOpts = request.signal ? { format, signal: request.signal } : { format };
+              stream = hasParams
+                ? session.queryStreamBind!(query.sql, params, streamOpts)
+                : session.queryStream!(query.sql, streamOpts);
+              for await (const chunk of stream) {
+                if (request.signal?.aborted) {
+                  throw request.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
+                }
+                const raw = chunk.raw();
+                const stripped = stripTrailingArrowEos(raw);
+                if (stripped.byteLength > 0) yield stripped;
+              }
+              completed = true;
+            } catch (error) {
+              if (error instanceof ChdfError) throw error;
+              if (request.signal?.aborted) throw request.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
+              const exc = parseServerException(error instanceof Error ? error.message : String(error));
+              const loc = mapServerErrorLocation(exc.message, query, query.sql);
+              throw new ChdfError("E-SERVER", exc.message, {
+                server: { code: exc.code, message: exc.message, queryId: request.queryId },
+                ...(loc?.verb !== undefined ? { verb: loc.verb } : {}),
+                ...(loc?.path !== undefined ? { path: loc.path } : {}),
+              });
+            } finally {
+              if (stream && !stream.closed) {
+                try { stream.cancel(); } catch { /* ignore */ }
+              }
+              for (const name of applied) {
+                const prev = baseSettings[name];
+                session.query(`SET ${name} = ${prev === undefined ? "DEFAULT" : formatSettingLiteral(prev)}`, "Null");
+              }
+            }
+            if (completed) {
+              yield ARROW_EOS_BYTES;
+            }
+          } finally {
+            releaseLock();
+          }
+        })();
+        return Object.freeze({ codec, batches });
+      }
 
       let reply: { readonly bytes: Uint8Array; readonly elapsed: number; readonly rowsRead: number; readonly bytesRead: number };
       try {
@@ -279,14 +433,27 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
       return out;
     },
 
-    async exec(statement: string): Promise<void> {
+    async exec(statement: string, rawParams?: Readonly<Record<string, unknown>>): Promise<void> {
       if (typeof statement !== "string" || !statement.trim()) {
         fail("E-TYPE", "exec() requires a non-empty SQL statement string.");
       }
+      const boundParams = normalizeExecParams(rawParams);
       await enqueue(async () => {
         const session = await getSession();
         try {
-          session.query(statement, "Null");
+          if (boundParams) {
+            if (typeof session.queryBindAsync === "function") {
+              await session.queryBindAsync(statement, boundParams, { format: "Null" });
+            } else if (typeof session.queryBind === "function") {
+              session.queryBind(statement, boundParams, "Null");
+            } else {
+              fail("E-CAPABILITY", "This chdb session does not support parameterized exec().");
+            }
+          } else if (typeof session.queryAsync === "function") {
+            await session.queryAsync(statement, { format: "Null" });
+          } else {
+            session.query(statement, "Null");
+          }
         } catch (error) {
           if (error instanceof ChdfError) throw error;
           const exc = parseServerException(error instanceof Error ? error.message : String(error));

@@ -5,7 +5,7 @@
 import type { Auth } from "../spec/contracts.ts";
 import { typeText } from "./classify.ts";
 import { civilDate, daysFromCivil, instantISO, instantWire as rawInstantWire, parseDtype } from "./dtype.ts";
-import { fail, notYet } from "./errors.ts";
+import { ChdfError, fail, notYet } from "./errors.ts";
 import { validateTraceparent } from "./http-wire.ts";
 import type { BoundParam, ParamInfo } from "./sql.ts";
 import type { Canonical } from "./value.ts";
@@ -228,7 +228,7 @@ export function validateHeaders(raw: unknown, label = "headers"): Readonly<Recor
   return Object.freeze(out);
 }
 
-/** Build a §9.2 HTTP request: POST with SQL in body (or multipart when URL exceeds threshold), headers-only auth, redirect: "error". */
+/** Build a §9.2 HTTP request: POST with SQL in body (or multipart when URL exceeds threshold or paramsInBody), headers-only auth, redirect: "error". */
 export async function encodeHttpRequest(options: {
   readonly baseUrl: URL;
   readonly sql: string;
@@ -239,6 +239,7 @@ export async function encodeHttpRequest(options: {
   readonly headers?: Readonly<Record<string, string>>;
   readonly traceparent?: string;
   readonly forceRefresh?: boolean;
+  readonly paramsInBody?: boolean;
   readonly multipartThreshold?: number;
 }): Promise<EncodedHttpRequest> {
   const custom = options.headers ? validateHeaders(options.headers) : undefined;
@@ -253,17 +254,17 @@ export async function encodeHttpRequest(options: {
   if (options.settings) {
     for (const [k, v] of Object.entries(options.settings)) pairs.push([k, v]);
   }
-  if (options.params) {
-    for (const [k, v] of Object.entries(options.params)) pairs.push([`param_${k}`, paramText(v)]);
-  }
+  const paramEntries = options.params ? Object.entries(options.params) : [];
+  for (const [k, v] of paramEntries) pairs.push([`param_${k}`, paramText(v)]);
 
   const path = options.baseUrl.pathname.endsWith("/") ? options.baseUrl.pathname : `${options.baseUrl.pathname}/`;
   const originPath = `${options.baseUrl.protocol}//${options.baseUrl.host}${path}`;
   const queryString = pairs.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&");
   const fullUrl = queryString ? `${originPath}?${queryString}` : originPath;
   const threshold = options.multipartThreshold ?? MULTIPART_THRESHOLD;
+  const forceMultipart = options.paramsInBody === true && paramEntries.length > 0;
 
-  if (fullUrl.length > threshold) {
+  if (forceMultipart || fullUrl.length > threshold) {
     // Switch to multipart/form-data: query + settings + params in form fields (ClickHouse HTTP multipart protocol).
     // Keep one lightweight parameter on the URL so servers with a `/play` redirect on bare `POST /` do not 302.
     let multipartUrl = originPath;
@@ -290,4 +291,33 @@ export async function encodeHttpRequest(options: {
 
   headers["content-type"] = "text/plain; charset=utf-8";
   return { url: fullUrl, method: "POST", headers, body: options.sql, redirect: "error", multipart: false };
+}
+
+/**
+ * Execute `fetch()` enforcing `redirect: "error"` across standard runtimes and Edge Workers.
+ * Some `workerd` versions throw `TypeError` on `redirect: "error"`; fall back to `redirect: "manual"`
+ * and explicitly reject any `3xx` or `"opaqueredirect"` response with `E-NETWORK` (§9.2, decision 0147).
+ */
+export async function fetchWithRedirectBlock(
+  doFetch: typeof globalThis.fetch,
+  input: RequestInfo | URL,
+  init: RequestInit,
+): Promise<Response> {
+  let res: Response;
+  try {
+    res = await doFetch(input, { ...init, redirect: "error" });
+  } catch (err) {
+    if (err instanceof TypeError && /redirect/i.test(err.message)) {
+      res = await doFetch(input, { ...init, redirect: "manual" });
+    } else {
+      throw err;
+    }
+  }
+  if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+    try { await res.body?.cancel(); } catch { /* ignore */ }
+    throw new ChdfError("E-NETWORK", `Unexpected HTTP redirect (${res.status || "opaque"}) blocked (§9.2).`, {
+      retryable: false,
+    });
+  }
+  return res;
 }

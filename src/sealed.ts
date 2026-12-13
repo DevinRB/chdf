@@ -22,6 +22,7 @@ import type {
   SealedCall,
   SealedDirectEntry,
   SealedGovernance,
+  SealedHandlerAuditEvent,
   SealedHandlerOptions,
   SealedRouteEntry,
   SealedViewEntry,
@@ -74,6 +75,7 @@ import { given, takes } from "./takes.ts";
 import {
   authHeaders,
   encodeHttpRequest,
+  fetchWithRedirectBlock,
   MULTIPART_THRESHOLD,
   paramText,
   validateBaseUrl,
@@ -85,6 +87,7 @@ export type {
   EndpointSpec,
   LegacySealManifest,
   ManifestSignature,
+  SealedHandlerAuditEvent,
   SealedHandlerOptions,
   SealManifestInput,
   SignManifestAsyncOptions,
@@ -110,6 +113,7 @@ export interface EndpointTransportOptions {
   readonly signature?: ManifestSignature | string;
   readonly verifyKey?: string | Uint8Array;
   readonly keyId?: string;
+  readonly paramsInBody?: boolean;
 }
 
 export interface SealedClientOptions {
@@ -128,6 +132,7 @@ export interface SealedClientOptions {
   readonly signature?: ManifestSignature | string;
   readonly verifyKey?: string | Uint8Array;
   readonly keyId?: string;
+  readonly paramsInBody?: boolean;
 }
 
 export interface SealedClient {
@@ -1161,7 +1166,7 @@ function responseCodecOf(res: Response, fallback: Codec): Codec {
 /** Create a compiler-free `Transport` (`kind: "endpoint"`) that executes only manifest-approved `SealedCall`s (§12.2). */
 export const createEndpointTransport: (options: EndpointTransportOptions) => Transport = /* @__PURE__ */ takes(
   "createEndpointTransport",
-  "1 manifest url auth fetch idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow signature verifyKey keyId",
+  "1 manifest url auth fetch idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow signature verifyKey keyId paramsInBody",
   (options: EndpointTransportOptions): Transport => {
     const manifest =
       options.signature !== undefined || options.verifyKey !== undefined || options.keyId !== undefined
@@ -1174,6 +1179,10 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
     const baseUrl = validateBaseUrl(options.url);
     const doFetch = options.fetch ?? globalThis.fetch;
     if (typeof doFetch !== "function") fail("E-CAPABILITY", "No fetch implementation available.");
+    if (options.paramsInBody !== undefined && typeof options.paramsInBody !== "boolean") {
+      fail("E-TYPE", "paramsInBody must be a boolean.");
+    }
+    const paramsInBody = options.paramsInBody === true;
     if (options.idleTimeoutMs !== undefined && (typeof options.idleTimeoutMs !== "number" || !Number.isFinite(options.idleTimeoutMs) || options.idleTimeoutMs < 0)) {
       fail("E-TYPE", `idleTimeoutMs must be a non-negative finite number, got ${String(options.idleTimeoutMs)}.`);
     }
@@ -1253,7 +1262,8 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             const originRoute = `${baseUrl.protocol}//${baseUrl.host}${basePath}${routeEntry.route}`;
             const qs = pairs.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&");
             const targetUrl = qs ? `${originRoute}?${qs}` : originRoute;
-            if (targetUrl.length > MULTIPART_THRESHOLD) {
+            const paramKeysCount = Object.keys(params).length;
+            if ((paramsInBody && paramKeysCount > 0) || targetUrl.length > MULTIPART_THRESHOLD) {
               const form = new FormData();
               for (const [k, v] of pairs) {
                 if (k === "query_id") continue;
@@ -1285,6 +1295,7 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
               queryId: attemptQueryId,
               auth: options.auth,
               ...(forceRefresh ? { forceRefresh: true } : {}),
+              ...(paramsInBody ? { paramsInBody: true } : {}),
               ...(mergedHeaders ? { headers: mergedHeaders } : {}),
               ...(reqTraceparent !== undefined ? { traceparent: reqTraceparent } : {}),
             });
@@ -1302,6 +1313,7 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             queryId: attemptQueryId,
             auth: options.auth,
             ...(forceRefresh ? { forceRefresh: true } : {}),
+            ...(paramsInBody ? { paramsInBody: true } : {}),
             ...(mergedHeaders ? { headers: mergedHeaders } : {}),
             ...(reqTraceparent !== undefined ? { traceparent: reqTraceparent } : {}),
           });
@@ -1373,11 +1385,10 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
               const init: RequestInit = {
                 method: req.method,
                 headers: req.headers,
-                redirect: req.redirect,
                 signal: curCtrl.signal,
                 ...(req.body !== undefined ? { body: req.body } : {}),
               };
-              res = await doFetch(req.url, init);
+              res = await fetchWithRedirectBlock(doFetch, req.url, init);
             } catch (err) {
               if (headerTimer !== undefined) clearTimeout(headerTimer);
               totalController.signal.removeEventListener("abort", onTotalAbort);
@@ -1529,7 +1540,7 @@ function resolveCacheConfig(raw: SealedClientOptions["cache"]): {
 /** Create a compiler-free client over a verified `SealManifest` (§12.2). */
 export const createSealedClient: (manifest: SealManifestInput, options: SealedClientOptions) => SealedClient = /* @__PURE__ */ takes(
   "createSealedClient",
-  "2 transport url auth fetch idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow cache signature verifyKey keyId",
+  "2 transport url auth fetch idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow cache signature verifyKey keyId paramsInBody",
   (rawManifest: SealManifestInput, options: SealedClientOptions): SealedClient => {
     const manifest =
       options.signature !== undefined || options.verifyKey !== undefined || options.keyId !== undefined
@@ -1555,6 +1566,7 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
             ...(options.headers !== undefined ? { headers: options.headers } : {}),
             ...(options.waitEndOfQuery !== undefined ? { waitEndOfQuery: options.waitEndOfQuery } : {}),
             ...(options.arrow !== undefined ? { arrow: options.arrow } : {}),
+            ...(options.paramsInBody !== undefined ? { paramsInBody: options.paramsInBody } : {}),
           })
         : fail("E-TYPE", "createSealedClient() requires { transport } or { url }."));
 
@@ -2045,7 +2057,7 @@ export const createSealedHandler: (
   options: SealedHandlerOptions,
 ) => (request: Request) => Promise<Response> = /* @__PURE__ */ takes(
   "createSealedHandler",
-  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize maxBodyBytes exposeUpstreamErrors signature verifyKey keyId",
+  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize maxBodyBytes exposeUpstreamErrors signature verifyKey keyId timeoutMs headerTimeoutMs idleTimeoutMs logComment onRequest onResponse onError",
   (endpoints: readonly EndpointSpec[] | string, options: SealedHandlerOptions): ((request: Request) => Promise<Response>) => {
     const specs = verifyEndpointSpecs(endpoints, {
       ...(options.signature !== undefined ? { signature: options.signature } : {}),
@@ -2069,7 +2081,37 @@ export const createSealedHandler: (
     if (options.exposeUpstreamErrors !== undefined && typeof options.exposeUpstreamErrors !== "boolean") {
       fail("E-TYPE", "createSealedHandler({ exposeUpstreamErrors }) must be a boolean.");
     }
+    const checkPosMs = (val: unknown, name: string): number | undefined => {
+      if (val === undefined) return undefined;
+      if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) {
+        fail("E-TYPE", `createSealedHandler({ ${name} }) must be a positive finite number, got ${String(val)}.`);
+      }
+      return val;
+    };
+    const timeoutMs = checkPosMs(options.timeoutMs, "timeoutMs");
+    const headerTimeoutMs = checkPosMs(options.headerTimeoutMs, "headerTimeoutMs");
+    const idleTimeoutMs = checkPosMs(options.idleTimeoutMs, "idleTimeoutMs");
+    if (options.logComment !== undefined && typeof options.logComment !== "string" && typeof options.logComment !== "function") {
+      fail("E-TYPE", "createSealedHandler({ logComment }) must be a string or function.");
+    }
+    const checkAuditCb = <T>(val: T | undefined, name: string): T | undefined => {
+      if (val !== undefined && typeof val !== "function") {
+        fail("E-TYPE", `createSealedHandler({ ${name} }) must be a function.`);
+      }
+      return val;
+    };
+    const onRequest = checkAuditCb(options.onRequest, "onRequest");
+    const onResponse = checkAuditCb(options.onResponse, "onResponse");
+    const onError = checkAuditCb(options.onError, "onError");
     const exposeUpstreamErrors = options.exposeUpstreamErrors === true;
+    const emitAudit = (cb: ((ev: SealedHandlerAuditEvent) => void) | undefined, ev: SealedHandlerAuditEvent): void => {
+      if (!cb) return;
+      try {
+        cb(Object.freeze(ev));
+      } catch {
+        // Isolate audit callback exceptions cleanly.
+      }
+    };
 
     let basePath: string | undefined;
     if (options.basePath !== undefined) {
@@ -2108,6 +2150,10 @@ export const createSealedHandler: (
         return jsonResponse(404, { code: "E-NAME", message: `Unknown sealed endpoint ${JSON.stringify(pathname)}.` });
       }
 
+      const startMs = Date.now();
+      const serverQueryId = nextQueryId();
+      emitAudit(onRequest, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, durationMs: 0 });
+
       const paramByName = new Map(endpoint.parameters.map((p) => [p.name as string, p]));
 
       // 1. Authorization & server-injected tenant/auth params before touching ClickHouse.
@@ -2116,24 +2162,38 @@ export const createSealedHandler: (
       const serverOwned = new Set<string>();
       if (authorize) {
         const authOut = await authorize(request, endpoint);
-        if (authOut instanceof Response) return authOut;
+        if (authOut instanceof Response) {
+          emitAudit(onResponse, {
+            endpoint: endpoint.alias,
+            hash: endpoint.hash,
+            serverQueryId,
+            method,
+            status: authOut.status,
+            durationMs: Date.now() - startMs,
+          });
+          return authOut;
+        }
         if (authOut !== undefined) {
           if (!isPlain(authOut)) {
+            emitAudit(onResponse, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 500, durationMs: Date.now() - startMs });
             return jsonResponse(500, { code: "E-INTERNAL", message: "authorize() must return a plain object, Response, or void." });
           }
           const validatedServer: Record<string, BindValue> = Object.create(null) as Record<string, BindValue>;
           for (const [k, v] of Object.entries(authOut)) {
             if (v === undefined) continue;
             if (FORBIDDEN_KEYS.has(k)) {
+              emitAudit(onResponse, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 500, durationMs: Date.now() - startMs });
               return jsonResponse(500, { code: "E-INTERNAL", message: "Server authorization returned an invalid parameter." });
             }
             const spec = paramByName.get(k);
             if (!spec) {
+              emitAudit(onResponse, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 500, durationMs: Date.now() - startMs });
               return jsonResponse(500, { code: "E-INTERNAL", message: "Server authorization returned an undeclared parameter." });
             }
             try {
               validateServerParamValue(spec, v as BindValue);
             } catch {
+              emitAudit(onResponse, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 500, durationMs: Date.now() - startMs });
               return jsonResponse(500, { code: "E-INTERNAL", message: "Server authorization returned an invalid parameter value." });
             }
             validatedServer[k] = v as BindValue;
@@ -2249,12 +2309,14 @@ export const createSealedHandler: (
             const formParams = new URLSearchParams(decodeUtf8(bodyBytes));
             for (const [k, v] of formParams.entries()) addPair(k, v);
           } else if (mediaType !== "") {
+            emitAudit(onResponse, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 415, durationMs: Date.now() - startMs });
             return jsonResponse(415, { code: "E-TYPE", message: `Unsupported Content-Type ${JSON.stringify(mediaType)}.` });
           } else {
             const clHdr = request.headers.get("content-length");
             if (clHdr !== null) {
               const cl = Number(clHdr.trim());
               if (Number.isFinite(cl) && cl > maxBodyBytes) {
+                emitAudit(onResponse, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 413, durationMs: Date.now() - startMs });
                 return jsonResponse(413, { code: "E-BUDGET", message: `Request body exceeds maximum size of ${maxBodyBytes} bytes.` });
               }
             }
@@ -2315,8 +2377,10 @@ export const createSealedHandler: (
       } catch (err) {
         if (err instanceof ChdfError) {
           const status = err.httpStatus === 413 ? 413 : 400;
+          emitAudit(onResponse, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status, durationMs: Date.now() - startMs });
           return jsonResponse(status, { code: err.code, message: err.message });
         }
+        emitAudit(onResponse, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 400, durationMs: Date.now() - startMs });
         return jsonResponse(400, { code: "E-TYPE", message: err instanceof Error ? err.message : String(err) });
       }
 
@@ -2339,7 +2403,103 @@ export const createSealedHandler: (
       const chParams = buildWireParamsForTarget(endpoint, sealedCall);
       const settings: Record<string, string> = {};
       if (waitEndOfQuery) settings["wait_end_of_query"] = "1";
+      settings["cancel_http_readonly_queries_on_client_close"] = "1";
+      const rawTenant = serverParams?.["tenant"] ?? serverParams?.["tenantId"] ?? serverParams?.["orgId"];
+      const safeTenant =
+        typeof rawTenant === "string" || typeof rawTenant === "number" || typeof rawTenant === "boolean"
+          ? rawTenant
+          : undefined;
+      const commentObj: Record<string, unknown> = {
+        chdf: "sealed",
+        endpoint: endpoint.alias,
+        hash: endpoint.hash,
+        ...(safeTenant !== undefined ? { tenant: safeTenant } : {}),
+      };
+      if (options.logComment !== undefined) {
+        const custom =
+          typeof options.logComment === "function" ? options.logComment(request, endpoint, serverParams) : options.logComment;
+        if (typeof custom === "string") {
+          const cleaned = custom.replace(/[\r\n\0]+/g, " ").trim().slice(0, 512);
+          if (cleaned) commentObj["comment"] = cleaned;
+        } else if (custom !== null && typeof custom === "object" && !Array.isArray(custom)) {
+          for (const [ck, cv] of Object.entries(custom)) {
+            if (FORBIDDEN_KEYS.has(ck) || /pass|secret|token|auth|cookie|key/i.test(ck)) continue;
+            if (typeof cv === "string" || typeof cv === "number" || typeof cv === "boolean") {
+              commentObj[ck] = typeof cv === "string" ? cv.replace(/[\r\n\0]+/g, " ").slice(0, 256) : cv;
+            }
+          }
+        }
+      }
+      settings["log_comment"] = JSON.stringify(commentObj);
       for (const [k, v] of endpoint.settings) settings[k] = v;
+
+      let killed = false;
+      let upstreamStarted = false;
+      const fireKillQuery = (): void => {
+        if (killed || !upstreamStarted) return;
+        killed = true;
+        const killCtrl = new AbortController();
+        const killTimer = setTimeout(() => killCtrl.abort(), 5_000);
+        (killTimer as { unref?: () => void }).unref?.();
+        void (async () => {
+          try {
+            const killReq = await encodeHttpRequest({
+              baseUrl,
+              sql: "KILL QUERY WHERE query_id = {qid:String} ASYNC",
+              params: { qid: serverQueryId },
+              auth: options.auth,
+              ...(upstreamHeaders ? { headers: upstreamHeaders } : {}),
+            });
+            const killRes = await fetchWithRedirectBlock(doFetch, killReq.url, {
+              method: killReq.method,
+              headers: killReq.headers,
+              body: killReq.body,
+              signal: killCtrl.signal,
+            });
+            await killRes.body?.cancel().catch(() => {});
+          } catch {
+            // Best-effort cancellation: ignore errors if query finished or KILL QUERY is denied.
+          } finally {
+            clearTimeout(killTimer);
+          }
+        })();
+      };
+
+      const upstreamCtrl = new AbortController();
+      let timedOutMsg: string | undefined;
+      let abortedByClient = false;
+      const onClientAbort = (): void => {
+        abortedByClient = true;
+        fireKillQuery();
+        upstreamCtrl.abort(request.signal?.reason);
+      };
+      if (request.signal?.aborted) {
+        const abortErr = new ChdfError("E-ABORTED", "Client request aborted.");
+        emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 499, durationMs: Date.now() - startMs, error: abortErr });
+        return jsonResponse(499, { code: "E-ABORTED", message: "Client request aborted." });
+      }
+      request.signal?.addEventListener("abort", onClientAbort, { once: true });
+      const detachAbort = (): void => {
+        request.signal?.removeEventListener("abort", onClientAbort);
+      };
+
+      const totalTimer =
+        timeoutMs !== undefined
+          ? setTimeout(() => {
+              timedOutMsg ??= `Upstream query timed out after ${timeoutMs}ms.`;
+              fireKillQuery();
+              upstreamCtrl.abort(new ChdfError("E-TIMEOUT", timedOutMsg));
+            }, timeoutMs)
+          : undefined;
+
+      const headerTimer =
+        headerTimeoutMs !== undefined
+          ? setTimeout(() => {
+              timedOutMsg ??= `Timed out waiting ${headerTimeoutMs}ms for upstream response headers.`;
+              fireKillQuery();
+              upstreamCtrl.abort(new ChdfError("E-TIMEOUT", timedOutMsg));
+            }, headerTimeoutMs)
+          : undefined;
 
       let chRes: Response;
       try {
@@ -2348,18 +2508,33 @@ export const createSealedHandler: (
           sql: execSql,
           params: chParams,
           ...(Object.keys(settings).length ? { settings } : {}),
-          queryId: nextQueryId(),
+          queryId: serverQueryId,
           auth: options.auth,
           ...(upstreamHeaders ? { headers: upstreamHeaders } : {}),
         });
-        chRes = await doFetch(encoded.url, {
+        upstreamStarted = true;
+        chRes = await fetchWithRedirectBlock(doFetch, encoded.url, {
           method: encoded.method,
           headers: encoded.headers,
           body: encoded.body,
-          redirect: encoded.redirect,
-          ...(request.signal ? { signal: request.signal } : {}),
+          signal: upstreamCtrl.signal,
         });
+        if (headerTimer !== undefined) clearTimeout(headerTimer);
       } catch (err) {
+        if (headerTimer !== undefined) clearTimeout(headerTimer);
+        if (totalTimer !== undefined) clearTimeout(totalTimer);
+        detachAbort();
+        if (timedOutMsg || (err instanceof ChdfError && err.code === "E-TIMEOUT")) {
+          const timeoutErr = new ChdfError("E-TIMEOUT", timedOutMsg ?? (err as ChdfError).message);
+          emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 504, durationMs: Date.now() - startMs, error: timeoutErr });
+          return jsonResponse(504, { code: "E-TIMEOUT", message: timeoutErr.message });
+        }
+        if (abortedByClient) {
+          const abortErr = new ChdfError("E-ABORTED", "Client request aborted.");
+          emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 499, durationMs: Date.now() - startMs, error: abortErr });
+          return jsonResponse(499, { code: "E-ABORTED", message: abortErr.message });
+        }
+        emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 502, durationMs: Date.now() - startMs, error: err });
         const msg = exposeUpstreamErrors
           ? `Upstream ClickHouse request failed: ${err instanceof Error ? err.message : String(err)}`
           : "Upstream query service unavailable.";
@@ -2369,6 +2544,8 @@ export const createSealedHandler: (
       // 4. Stream upstream ClickHouse response back cleanly with safe Cache-Control/Vary and sanitized errors.
       const isOk = chRes.status < 400 && chRes.headers.get("x-clickhouse-exception-code") === null;
       if (!isOk && !exposeUpstreamErrors) {
+        if (totalTimer !== undefined) clearTimeout(totalTimer);
+        detachAbort();
         try { await chRes.body?.cancel(); } catch { /* ignore */ }
         const outStatus = chRes.status === 401 || chRes.status === 403 || chRes.status < 400 ? 502 : chRes.status;
         const safeHeaders: Record<string, string> = {};
@@ -2378,6 +2555,8 @@ export const createSealedHandler: (
         if (rawQid) safeHeaders["x-clickhouse-query-id"] = rawQid;
         const retryAfter = chRes.headers.get("retry-after");
         if (retryAfter && (outStatus === 429 || outStatus === 503)) safeHeaders["retry-after"] = retryAfter;
+        const errPayload = new ChdfError("E-SERVER", "Upstream query execution failed.", { httpStatus: outStatus });
+        emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: outStatus, durationMs: Date.now() - startMs, error: errPayload });
         return jsonResponse(
           outStatus,
           {
@@ -2416,8 +2595,122 @@ export const createSealedHandler: (
         resHeaders.set("cache-control", "no-store");
       }
 
-      const body = chRes.body ?? (await chRes.arrayBuffer());
-      return new Response(body, { status: chRes.status, headers: resHeaders });
+      const emitDone = (bytesCount: number, streamErr?: unknown): void => {
+        if (!isOk || streamErr !== undefined) {
+          const errObj =
+            streamErr ?? new ChdfError("E-SERVER", "Upstream query failed.", { httpStatus: chRes.status });
+          emitAudit(onError, {
+            endpoint: endpoint.alias,
+            hash: endpoint.hash,
+            serverQueryId,
+            method,
+            status: chRes.status,
+            durationMs: Date.now() - startMs,
+            bytes: bytesCount,
+            error: errObj,
+          });
+        } else {
+          emitAudit(onResponse, {
+            endpoint: endpoint.alias,
+            hash: endpoint.hash,
+            serverQueryId,
+            method,
+            status: chRes.status,
+            durationMs: Date.now() - startMs,
+            bytes: bytesCount,
+          });
+        }
+      };
+
+      const rawBody = chRes.body;
+      if (!rawBody) {
+        const buf = await chRes.arrayBuffer();
+        if (totalTimer !== undefined) clearTimeout(totalTimer);
+        detachAbort();
+        emitDone(buf.byteLength);
+        return new Response(buf, { status: chRes.status, headers: resHeaders });
+      }
+
+      const reader = rawBody.getReader();
+      let totalBytes = 0;
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      const clearIdle = (): void => {
+        if (idleTimer !== undefined) {
+          clearTimeout(idleTimer);
+          idleTimer = undefined;
+        }
+      };
+      const cleanupAll = (): void => {
+        clearIdle();
+        if (totalTimer !== undefined) clearTimeout(totalTimer);
+        detachAbort();
+      };
+      const onStreamTimeout = (msg: string): void => {
+        timedOutMsg ??= msg;
+        fireKillQuery();
+        const err = new ChdfError("E-TIMEOUT", timedOutMsg);
+        upstreamCtrl.abort(err);
+        void reader.cancel(err).catch(() => {});
+      };
+
+      const wrappedStream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (upstreamCtrl.signal.aborted || timedOutMsg !== undefined) {
+            cleanupAll();
+            const reason = timedOutMsg
+              ? new ChdfError("E-TIMEOUT", timedOutMsg)
+              : new ChdfError("E-ABORTED", "Client request aborted.");
+            emitDone(totalBytes, reason);
+            try { await reader.cancel(reason); } catch { /* ignore */ }
+            controller.error(reason);
+            return;
+          }
+          let idleTimedOut = false;
+          if (idleTimeoutMs !== undefined) {
+            clearIdle();
+            idleTimer = setTimeout(() => {
+              idleTimedOut = true;
+              onStreamTimeout(`Upstream response body stalled for ${idleTimeoutMs}ms.`);
+            }, idleTimeoutMs);
+          }
+          try {
+            const { done, value } = await reader.read();
+            clearIdle();
+            if (idleTimedOut || timedOutMsg !== undefined || upstreamCtrl.signal.aborted) {
+              cleanupAll();
+              const finalErr = timedOutMsg !== undefined
+                ? new ChdfError("E-TIMEOUT", timedOutMsg)
+                : new ChdfError("E-ABORTED", "Client request aborted.");
+              emitDone(totalBytes, finalErr);
+              try { await reader.cancel(finalErr); } catch { /* ignore */ }
+              controller.error(finalErr);
+              return;
+            }
+            if (done) {
+              cleanupAll();
+              emitDone(totalBytes);
+              controller.close();
+              return;
+            }
+            totalBytes += value.byteLength;
+            controller.enqueue(value);
+          } catch (err) {
+            cleanupAll();
+            const finalErr =
+              idleTimedOut || timedOutMsg !== undefined
+                ? new ChdfError("E-TIMEOUT", timedOutMsg ?? "Upstream stream timed out.")
+                : err;
+            emitDone(totalBytes, finalErr);
+            controller.error(finalErr);
+          }
+        },
+        async cancel(reason) {
+          cleanupAll();
+          fireKillQuery();
+          try { await reader.cancel(reason); } catch { /* ignore */ }
+        },
+      });
+      return new Response(wrappedStream, { status: chRes.status, headers: resHeaders });
     };
   },
 );
