@@ -891,5 +891,151 @@ test("L4, L10, L13 [fixture]: H2 P0-7 Zstd/LZ4 OOM bomb guards, 128 KiB per-bloc
   );
 });
 
+test("L4, L10 [property]: #453 createArrowBatchDecoder scales linearly in small chunks and preserves multi-batch delta/nested dictionary and §9.4 framing semantics", async () => {
+  // Warm up JIT before timing.
+  const warmBytes = await runner.queryBytes(
+    "SELECT toUInt32(number) AS a FROM numbers(100)",
+    "ArrowStream",
+    {},
+    { output_format_arrow_compression_method: "none" },
+  );
+  decodeArrowStream(warmBytes, META);
+  {
+    const d = createArrowBatchDecoder(META);
+    d.push(warmBytes);
+    d.finish();
+  }
+
+  // 1. Large single-batch (1M rows x 3 cols, ~20 MB) fed in 16 KiB chunks must decode in linear time (was ~9-18s O(N^2)).
+  const largeBytes = await runner.queryBytes(
+    "SELECT toUInt32(number) AS a, toFloat64(number * 0.5) AS b, toInt64(number * 7) AS c FROM numbers(1000000)",
+    "ArrowStream",
+    {},
+    { max_block_size: "1000000", output_format_arrow_compression_method: "none" },
+  );
+  const t16Start = performance.now();
+  const dec16 = createArrowBatchDecoder(META);
+  const largeTables: Table[] = [];
+  for (let off = 0; off < largeBytes.byteLength; off += 16 * 1024) {
+    largeTables.push(...dec16.push(largeBytes.subarray(off, Math.min(off + 16 * 1024, largeBytes.byteLength))));
+  }
+  dec16.finish();
+  const ms16 = performance.now() - t16Start;
+  assert.ok(ms16 < 2500, `16 KiB streaming of 1M rows took ${ms16.toFixed(1)} ms (expected linear < 2500 ms)`);
+  const largeTotalRows = largeTables.reduce((s, tb) => s + tb.numRows, 0);
+  assert.equal(largeTotalRows, 1_000_000);
+  assert.equal(largeTables[0]!.col("a").get(0), 0);
+  assert.equal(largeTables[0]!.col("c").get(999_999), 6_999_993n);
+
+  // 2. Multi-batch LowCardinality(String) dictionary stream (50 batches, 10k distinct entries) in 16 KiB chunks.
+  const dictStream = await runner.queryBytes(
+    "SELECT toUInt32(number) AS a, toLowCardinality(concat('dict_prefix_', toString(number % 10000))) AS k, toInt64(number) AS v FROM numbers(100000)",
+    "ArrowStream",
+    {},
+    {
+      max_block_size: "2000",
+      output_format_arrow_compression_method: "none",
+      output_format_arrow_low_cardinality_as_dictionary: "1",
+    },
+  );
+  const tDictStart = performance.now();
+  const decDict = createArrowBatchDecoder(META);
+  const dictTables: Table[] = [];
+  for (let off = 0; off < dictStream.byteLength; off += 16 * 1024) {
+    dictTables.push(...decDict.push(dictStream.subarray(off, Math.min(off + 16 * 1024, dictStream.byteLength))));
+  }
+  decDict.finish();
+  const msDict = performance.now() - tDictStart;
+  assert.ok(msDict < 2000, `16 KiB streaming of 50-batch dictionary stream took ${msDict.toFixed(1)} ms (expected < 2000 ms)`);
+  assert.equal(dictTables.reduce((s, tb) => s + tb.numRows, 0), 100_000);
+  assert.equal(dictTables[dictTables.length - 1]!.col("k").get(dictTables[dictTables.length - 1]!.numRows - 1), "dict_prefix_9999");
+
+  // 3. Delta dictionaries + nested Array/Tuple(LowCardinality(String)) + tiny 7-byte splits + zero-length chunks.
+  const deltaBytes = await runner.queryBytes(
+    "SELECT toLowCardinality(concat('k', toString(number))) AS s, [toLowCardinality(concat('a', toString(number % 7)))] AS arr, tuple(toLowCardinality(concat('t', toString(number % 5))), toUInt32(number)) AS tup FROM numbers(120)",
+    "ArrowStream",
+    {},
+    {
+      max_block_size: "30",
+      output_format_arrow_compression_method: "none",
+      output_format_arrow_low_cardinality_as_dictionary: "1",
+    },
+  );
+  const deltaWalk = walkArrowStream(deltaBytes);
+  assert.ok(deltaWalk.messages.filter((m) => m.kind === "dictionary").length >= 2, "expected multiple delta dictionary batches");
+  const expectedDelta = decodeArrowStream(deltaBytes, META);
+  const decDelta = createArrowBatchDecoder(META);
+  const deltaOut: Table[] = [];
+  for (let off = 0; off < deltaBytes.byteLength; off += 7) {
+    assert.deepEqual(decDelta.push(new Uint8Array(0)), []);
+    deltaOut.push(...decDelta.push(deltaBytes.subarray(off, Math.min(off + 7, deltaBytes.byteLength))));
+  }
+  decDelta.finish();
+  let rowIdx = 0;
+  for (const batch of deltaOut) {
+    for (let r = 0; r < batch.numRows; r++, rowIdx++) {
+      assert.equal(batch.col("s").get(r), expectedDelta.col("s").get(rowIdx));
+      assert.deepEqual(batch.col("arr").get(r), expectedDelta.col("arr").get(rowIdx));
+      assert.deepEqual(batch.col("tup").get(r), expectedDelta.col("tup").get(rowIdx));
+    }
+    const round = decodeArrowStream(batch.toArrow(), META);
+    assert.equal(round.numRows, batch.numRows);
+    assert.equal(round.col("s").get(0), batch.col("s").get(0));
+  }
+  assert.equal(rowIdx, 120);
+
+  // 4. §9.4 rule 6 framing errors preserved cleanly in streaming mode (deferred until finish()).
+  // 4a. Missing schema (bare EOS split across chunks).
+  const bareEos = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+  const dNoSchema = createArrowBatchDecoder(META);
+  assert.deepEqual(dNoSchema.push(bareEos.subarray(0, 3)), []);
+  assert.deepEqual(dNoSchema.push(bareEos.subarray(3)), []);
+  assert.throws(() => dNoSchema.finish(), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED" && /schema/.test(e.message));
+
+  // 4b. Missing EOS marker.
+  const withoutEos = warmBytes.subarray(0, warmBytes.byteLength - 8);
+  const dNoEos = createArrowBatchDecoder(META);
+  let noEosRows = 0;
+  for (let off = 0; off < withoutEos.byteLength; off += 17) {
+    for (const tb of dNoEos.push(withoutEos.subarray(off, Math.min(off + 17, withoutEos.byteLength)))) noEosRows += tb.numRows;
+  }
+  assert.equal(noEosRows, 100);
+  assert.throws(() => dNoEos.finish(), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED" && /end-of-stream/.test(e.message));
+
+  // 4c. Truncated inside batch body.
+  const cutMid = warmBytes.subarray(0, warmBytes.byteLength - 40);
+  const dMid = createArrowBatchDecoder(META);
+  assert.deepEqual(dMid.push(cutMid.subarray(0, 50)), []);
+  assert.deepEqual(dMid.push(cutMid.subarray(50)), []);
+  assert.throws(() => dMid.finish(), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED");
+
+  // 4d. Trailing bytes in same chunk after EOS AND in subsequent push after EOS.
+  const trailingSame = new Uint8Array(warmBytes.byteLength + 1);
+  trailingSame.set(warmBytes);
+  trailingSame[warmBytes.byteLength] = 0x20;
+  const dTrailSame = createArrowBatchDecoder(META);
+  assert.equal(dTrailSame.push(trailingSame).reduce((s, tb) => s + tb.numRows, 0), 100);
+  assert.throws(() => dTrailSame.finish(), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED");
+
+  const dTrailNext = createArrowBatchDecoder(META);
+  assert.equal(dTrailNext.push(warmBytes).reduce((s, tb) => s + tb.numRows, 0), 100);
+  assert.deepEqual(dTrailNext.push(new Uint8Array([0x20])), []);
+  assert.throws(() => dTrailNext.finish(), (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED" && /trailing bytes/.test(e.message));
+
+  // 4e. Invalid continuation at stream byte offset after valid schema message.
+  const schemaSpan = walkArrowStream(warmBytes).messages[0]!;
+  const badAfterSchema = new Uint8Array(schemaSpan.next + 12);
+  badAfterSchema.set(warmBytes.subarray(0, schemaSpan.next), 0);
+  badAfterSchema[schemaSpan.next] = 0x12;
+  const dBad = createArrowBatchDecoder(META);
+  assert.deepEqual(dBad.push(badAfterSchema.subarray(0, schemaSpan.next)), []);
+  assert.deepEqual(dBad.push(badAfterSchema.subarray(schemaSpan.next)), []);
+  assert.throws(
+    () => dBad.finish(),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED" && e.message.includes(`byte ${schemaSpan.next}`),
+  );
+});
+
+
 
 

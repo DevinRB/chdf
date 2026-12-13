@@ -60,6 +60,31 @@ export interface ArrowWalkResult {
   readonly at: number;
 }
 
+function parseArrowMessageHeader(
+  view: DataView,
+  meta: number,
+  metaLength: number,
+): { readonly kind: string; readonly bodyLengthBig: bigint } | null {
+  const metaEnd = meta + metaLength;
+  if (metaLength < 4 || metaEnd > view.byteLength) return null;
+  // FlatBuffer `Message` table: field 1 = header_type, field 3 = bodyLength.
+  const tableRel = view.getUint32(meta, true);
+  const table = meta + tableRel;
+  if (table < meta || table + 4 > metaEnd) return null;
+  const vtable = table - view.getInt32(table, true);
+  if (vtable < meta || vtable + 4 > metaEnd) return null;
+  const vtableLen = view.getUint16(vtable, true);
+  if (vtableLen < 4 || vtable + vtableLen > metaEnd) return null;
+  const fieldOff = (idx: number): number => (4 + 2 * idx < vtableLen ? view.getUint16(vtable + 4 + 2 * idx, true) : 0);
+  const f1 = fieldOff(1);
+  const f3 = fieldOff(3);
+  if ((f1 && table + f1 + 1 > metaEnd) || (f3 && table + f3 + 8 > metaEnd)) return null;
+  const kind = f1 ? view.getUint8(table + f1) : 0;
+  const bodyLengthBig = f3 ? view.getBigInt64(table + f3, true) : 0n;
+  if (bodyLengthBig < 0n) return null;
+  return { kind: MSG_KINDS[kind] ?? String(kind), bodyLengthBig };
+}
+
 /**
  * Walk Arrow IPC stream message framing without decoding payloads (§9.4 rule 6; O-10).
  * A stream is complete only when every message is intact and followed by the 8-byte EOS
@@ -80,29 +105,12 @@ export function walkArrowStream(bytes: Uint8Array): ArrowWalkResult {
     const meta = p + 8;
     const metaEnd = meta + metaLength;
     if (metaEnd > size) return { messages, end: "partial", at: p };
-    if (metaLength < 4) return { messages, end: "invalid", at: p };
-    // FlatBuffer `Message` table: field 1 = header_type, field 3 = bodyLength.
-    const tableRel = view.getUint32(meta, true);
-    const table = meta + tableRel;
-    if (table < meta || table + 4 > metaEnd) return { messages, end: "invalid", at: p };
-    const vtable = table - view.getInt32(table, true);
-    if (vtable < meta || vtable + 4 > metaEnd) return { messages, end: "invalid", at: p };
-    const vtableLen = view.getUint16(vtable, true);
-    if (vtableLen < 4 || vtable + vtableLen > metaEnd) return { messages, end: "invalid", at: p };
-    const fieldOff = (idx: number): number => (4 + 2 * idx < vtableLen ? view.getUint16(vtable + 4 + 2 * idx, true) : 0);
-    const f1 = fieldOff(1);
-    const f3 = fieldOff(3);
-    if ((f1 && table + f1 + 1 > metaEnd) || (f3 && table + f3 + 8 > metaEnd)) {
-      return { messages, end: "invalid", at: p };
-    }
-    const kind = f1 ? view.getUint8(table + f1) : 0;
-    const bodyLengthBig = f3 ? view.getBigInt64(table + f3, true) : 0n;
-    if (bodyLengthBig < 0n || bodyLengthBig > BigInt(size - metaEnd)) {
-      return { messages, end: bodyLengthBig < 0n ? "invalid" : "partial", at: p };
-    }
-    const bodyLength = Number(bodyLengthBig);
+    const hdr = parseArrowMessageHeader(view, meta, metaLength);
+    if (!hdr) return { messages, end: "invalid", at: p };
+    if (hdr.bodyLengthBig > BigInt(size - metaEnd)) return { messages, end: "partial", at: p };
+    const bodyLength = Number(hdr.bodyLengthBig);
     const next = metaEnd + bodyLength;
-    messages.push({ at: p, kind: MSG_KINDS[kind] ?? String(kind), metaLength, bodyLength, next });
+    messages.push({ at: p, kind: hdr.kind, metaLength, bodyLength, next });
     p = next;
   }
 }
@@ -1232,11 +1240,35 @@ function mergeValidity(batches: readonly FlBatch[], totalLen: number): { validit
   };
 }
 
+interface DictSegment {
+  readonly start: number;
+  readonly end: number;
+  readonly dec: DecodedArrowColumn;
+}
+
+interface CachedDictDec {
+  readonly storage: ColumnStorage;
+  readonly extraBuffers?: readonly ArrayBuffer[];
+  readonly segments: readonly DictSegment[];
+}
+
+function findDictSegment(segments: readonly DictSegment[], code: number): number {
+  let lo = 0;
+  let hi = segments.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (segments[mid]!.start <= code) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
 function decodeArrowBatches(
   arrowType: any,
   batches: readonly FlBatch[],
   totalLen: number,
   dtype: ChDtype,
+  dictCache?: ReadonlyMap<bigint, CachedDictDec>,
 ): DecodedArrowColumn {
   const { validity, nullCount } = mergeValidity(batches, totalLen);
   const base = unwrapDtype(dtype);
@@ -1247,26 +1279,63 @@ function decodeArrowBatches(
     const idxType = arrowType.indices;
     const idxBits = idxType.bitWidth as 8 | 16 | 32;
     const idxCtor = idxBits === 8 ? Int8Array : idxBits === 16 ? Int16Array : Int32Array;
+    const cachedDict = dictCache?.get(BigInt(arrowType.id ?? 0));
     if (batches.length === 0 || totalLen === 0) {
-      const emptyDict = decodeArrowBatches(arrowType.dictionary, [], 0, base);
+      const emptyStorage = cachedDict ? cachedDict.storage : decodeArrowBatches(arrowType.dictionary, [], 0, base).storage;
       return {
-        storage: { kind: "dictionary", codes: new idxCtor(0), dictionary: emptyDict.storage },
+        storage: { kind: "dictionary", codes: new idxCtor(0), dictionary: emptyStorage },
         nullCount: 0,
         readValue: () => null,
+      };
+    }
+
+    const codes =
+      cachedDict || batches.every((b) => b.dictionary && b.dictionary.data[0] === batches[batches.length - 1]!.dictionary!.data[0])
+        ? (idxBits === 8 ? concatTyped(batches, totalLen, Int8Array) : idxBits === 16 ? concatTyped(batches, totalLen, Int16Array) : concatTyped(batches, totalLen, Int32Array))
+        : null;
+
+    if (cachedDict && codes) {
+      const segs = cachedDict.segments;
+      if (segs.length === 1) {
+        const dec = segs[0]!.dec;
+        return {
+          storage: { kind: "dictionary", codes, dictionary: dec.storage },
+          ...(validity ? { validity } : {}),
+          nullCount,
+          ...(cachedDict.extraBuffers?.length ? { extraBuffers: cachedDict.extraBuffers } : {}),
+          readValue: (row) => {
+            const code = codes[row]!;
+            if (dec.validity && !isValidBit(dec.validity, code)) return null;
+            return dec.readValue(code);
+          },
+        };
+      }
+      const seg0End = segs[0]!.end;
+      return {
+        storage: { kind: "dictionary", codes, dictionary: cachedDict.storage },
+        ...(validity ? { validity } : {}),
+        nullCount,
+        ...(cachedDict.extraBuffers?.length ? { extraBuffers: cachedDict.extraBuffers } : {}),
+        readValue: (row) => {
+          const code = codes[row]!;
+          const seg = segs[code < seg0End ? 0 : findDictSegment(segs, code)]!;
+          const local = code - seg.start;
+          if (seg.dec.validity && !isValidBit(seg.dec.validity, local)) return null;
+          return seg.dec.readValue(local);
+        },
       };
     }
 
     // ClickHouse sends delta dictionaries: the last batch's dictionary holds all entries in order.
     // If a producer sends independent replacement dictionaries, merge them and offset each batch's codes.
     const lastDict = batches[batches.length - 1]!.dictionary!;
-    const isDeltaOrShared = batches.every((b) => b.dictionary && b.dictionary.data[0] === lastDict.data[0]);
 
-    let codes: Int8Array | Int16Array | Int32Array;
+    let finalCodes: Int8Array | Int16Array | Int32Array;
     let dictBatches: readonly FlBatch[];
     let dictLen: number;
 
-    if (isDeltaOrShared) {
-      codes = idxBits === 8 ? concatTyped(batches, totalLen, Int8Array) : idxBits === 16 ? concatTyped(batches, totalLen, Int16Array) : concatTyped(batches, totalLen, Int32Array);
+    if (codes) {
+      finalCodes = codes;
       dictBatches = lastDict.data;
       dictLen = lastDict.length;
     } else {
@@ -1282,7 +1351,7 @@ function decodeArrowBatches(
         rowOff += b.length;
         dictOff += d.length;
       }
-      codes = wideCodes;
+      finalCodes = wideCodes;
       dictBatches = allDictBatches;
       dictLen = dictOff;
     }
@@ -1293,12 +1362,12 @@ function decodeArrowBatches(
     if (dictDec.extraBuffers) for (const buf of dictDec.extraBuffers) extra.add(buf);
 
     return {
-      storage: { kind: "dictionary", codes, dictionary: dictDec.storage },
+      storage: { kind: "dictionary", codes: finalCodes, dictionary: dictDec.storage },
       ...(validity ? { validity } : {}),
       nullCount,
       ...(extra.size ? { extraBuffers: [...extra] } : {}),
       readValue: (row) => {
-        const code = codes[row]!;
+        const code = finalCodes[row]!;
         if (dictDec.validity && !isValidBit(dictDec.validity, code)) return null;
         return dictDec.readValue(code);
       },
@@ -1568,7 +1637,7 @@ function decodeArrowBatches(
       rowPos += b.length;
       elemPos += child.length;
     }
-    const childDec = decodeArrowBatches(itemField.type, childBatches, elemPos, itemDtype);
+    const childDec = decodeArrowBatches(itemField.type, childBatches, elemPos, itemDtype, dictCache);
     const extra = new Set<ArrayBuffer>([mergedOffsets.buffer as ArrayBuffer]);
     buffersOfStorage(childDec.storage, extra);
     if (childDec.validity) extra.add(childDec.validity.buffer as ArrayBuffer);
@@ -1615,8 +1684,8 @@ function decodeArrowBatches(
       rowPos += b.length;
       entryPos += entriesBatch.length;
     }
-    const keyDec = decodeArrowBatches(keyField.type, keyBatches, entryPos, keyDtype);
-    const valDec = decodeArrowBatches(valField.type, valBatches, entryPos, valDtype);
+    const keyDec = decodeArrowBatches(keyField.type, keyBatches, entryPos, keyDtype, dictCache);
+    const valDec = decodeArrowBatches(valField.type, valBatches, entryPos, valDtype, dictCache);
     const extra = new Set<ArrayBuffer>([mergedOffsets.buffer as ArrayBuffer]);
     for (const dec of [keyDec, valDec]) {
       buffersOfStorage(dec.storage, extra);
@@ -1649,7 +1718,7 @@ function decodeArrowBatches(
     const childDecs = fields.map((f, idx) => {
       const elDtype = base.kind === "tuple" && base.elements[idx] ? base.elements[idx]!.dtype : resolveField(f).dtype;
       const childBatches = batches.map((b) => b.children![idx]!);
-      return decodeArrowBatches(f.type, childBatches, totalLen, elDtype);
+      return decodeArrowBatches(f.type, childBatches, totalLen, elDtype, dictCache);
     });
     const extra = new Set<ArrayBuffer>();
     for (const dec of childDecs) {
@@ -1708,17 +1777,25 @@ function checkArrowFileFraming(bytes: Uint8Array): string | null {
   return null;
 }
 
-function decodeArrowIpc(
-  bytes: Uint8Array,
-  meta: ResultMeta,
-  expected: readonly ResultColumn[] | undefined,
-  label: string,
-): Table {
-  ensureCodecs();
+interface ArrowSchemaCache {
+  readonly cols: readonly ResultColumn[];
+  readonly finalMeta: ResultMeta;
+  readonly hasDicts: boolean;
+}
 
-  let flTable: ReturnType<typeof tableFromIPC>;
+function typeHasDictionary(arrowType: any): boolean {
+  if (!arrowType) return false;
+  if (arrowType.typeId === Type.Dictionary) return true;
+  if (Array.isArray(arrowType.children)) {
+    for (const c of arrowType.children) if (typeHasDictionary(c?.type)) return true;
+  }
+  return false;
+}
+
+function parseArrowParts(data: Uint8Array | Uint8Array[], label: string): ReturnType<typeof tableFromIPC> {
+  ensureCodecs();
   try {
-    flTable = tableFromIPC(bytes, { useBigInt: true, useDecimalInt: true, useDate: false });
+    return tableFromIPC(data, { useBigInt: true, useDecimalInt: true, useDate: false });
   } catch (err) {
     if (err instanceof ChdfError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
@@ -1727,21 +1804,56 @@ function decodeArrowIpc(
     }
     fail("E-STREAM-TRUNCATED", `${label} decode failed: ${msg}`);
   }
+}
 
+function resolveArrowSchema(
+  schemaMsg: Uint8Array,
+  meta: ResultMeta,
+  expected: readonly ResultColumn[] | undefined,
+): ArrowSchemaCache {
+  const flTable = parseArrowParts([schemaMsg], "ArrowStream");
   const expectedByName = expected ? new Map(expected.map((c) => [c.name, c])) : undefined;
+  const fields = flTable.schema.fields as unknown as readonly FlField[];
+  const cols: ResultColumn[] = [];
+  let hasDicts = false;
+  for (let i = 0; i < fields.length; i++) {
+    const f = fields[i]!;
+    if (!hasDicts && typeHasDictionary(f.type)) hasDicts = true;
+    const exp = expectedByName?.get(f.name);
+    const resolved = resolveField(f, exp?.dtype);
+    cols.push({ name: f.name, typeText: resolved.typeText, dtype: resolved.dtype });
+  }
+  const drift = computeSchemaDrift(expected, cols);
+  const finalMeta: ResultMeta = drift ? { ...meta, schemaDrift: drift } : meta;
+  return { cols, finalMeta, hasDicts };
+}
+
+function buildArrowTable(
+  flTable: ReturnType<typeof tableFromIPC>,
+  schemaCache: ArrowSchemaCache | undefined,
+  meta: ResultMeta,
+  expected: readonly ResultColumn[] | undefined,
+  dictCache?: ReadonlyMap<bigint, CachedDictDec>,
+): Table {
   const numRows = flTable.numRows;
   const fields = flTable.schema.fields as unknown as readonly FlField[];
+  const expectedByName = !schemaCache && expected ? new Map(expected.map((c) => [c.name, c])) : undefined;
   const colInits: ColumnInit[] = [];
-  const actualCols: ResultColumn[] = [];
+  const actualCols: ResultColumn[] | undefined = schemaCache ? undefined : [];
 
   for (let i = 0; i < fields.length; i++) {
     const f = fields[i]!;
     const flCol = flTable.getChildAt(i) as unknown as { readonly data: readonly FlBatch[] };
-    const exp = expectedByName?.get(f.name);
-    const resolved = resolveField(f, exp?.dtype);
-    const decoded = decodeArrowBatches(f.type, flCol.data, numRows, resolved.dtype);
-    const info: ResultColumn = { name: f.name, typeText: resolved.typeText, dtype: resolved.dtype };
-    actualCols.push(info);
+    let info: ResultColumn;
+    if (schemaCache && i < schemaCache.cols.length) {
+      info = schemaCache.cols[i]!;
+    } else {
+      const exp = expectedByName?.get(f.name);
+      const resolved = resolveField(f, exp?.dtype);
+      info = { name: f.name, typeText: resolved.typeText, dtype: resolved.dtype };
+      actualCols!.push(info);
+    }
+    const decoded = decodeArrowBatches(f.type, flCol.data, numRows, info.dtype, dictCache);
     colInits.push({
       info,
       length: numRows,
@@ -1753,9 +1865,24 @@ function decodeArrowIpc(
     });
   }
 
-  const drift = computeSchemaDrift(expected, actualCols);
-  const finalMeta: ResultMeta = drift ? { ...meta, schemaDrift: drift } : meta;
+  let finalMeta: ResultMeta;
+  if (schemaCache) {
+    finalMeta = schemaCache.finalMeta;
+  } else {
+    const drift = computeSchemaDrift(expected, actualCols!);
+    finalMeta = drift ? { ...meta, schemaDrift: drift } : meta;
+  }
   return new TableImpl(numRows, colInits, finalMeta) as unknown as Table;
+}
+
+function decodeArrowIpc(
+  bytes: Uint8Array,
+  meta: ResultMeta,
+  expected: readonly ResultColumn[] | undefined,
+  label: string,
+): Table {
+  const flTable = parseArrowParts(bytes, label);
+  return buildArrowTable(flTable, undefined, meta, expected);
 }
 
 /**
@@ -2294,21 +2421,16 @@ export function encodeArrowStream(table: Table): Uint8Array {
 
 // ---- Streaming Arrow IPC batch decoder (§9.4 rule 6) ------------------------
 
-const ARROW_EOS = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
-
-function joinParts(parts: readonly Uint8Array[]): Uint8Array {
-  let len = 0;
-  for (const p of parts) len += p.length;
-  const out = new Uint8Array(len);
-  let off = 0;
-  for (const p of parts) {
-    out.set(p, off);
-    off += p.length;
-  }
-  return out;
+interface DictBatchMeta {
+  readonly id: bigint;
+  readonly isDelta: boolean;
+  readonly version: number;
+  readonly bodyLenPos: number;
+  readonly deltaPos: number;
+  readonly rbMetaPos: number;
 }
 
-function parseDictBatchHeader(msg: Uint8Array, metaLength: number): { readonly id: bigint; readonly isDelta: boolean } | null {
+function parseDictBatchMeta(msg: Uint8Array, metaLength: number): DictBatchMeta | null {
   const meta = 8;
   const metaEnd = meta + metaLength;
   if (metaEnd > msg.byteLength || metaLength < 4) return null;
@@ -2319,9 +2441,13 @@ function parseDictBatchHeader(msg: Uint8Array, metaLength: number): { readonly i
   if (vtable < meta || vtable + 4 > metaEnd) return null;
   const vtableLen = view.getUint16(vtable, true);
   if (vtableLen < 4 || vtable + vtableLen > metaEnd) return null;
+  const verOff = 4 < vtableLen ? view.getUint16(vtable + 4, true) : 0;
+  const version = verOff && table + verOff + 2 <= metaEnd ? view.getInt16(table + verOff, true) : 0;
   // Message field 2 (`header` table offset) sits at vtable + 4 + 2 * 2 = vtable + 8.
   const f2 = 8 < vtableLen ? view.getUint16(vtable + 8, true) : 0;
   if (!f2 || table + f2 + 4 > metaEnd) return null;
+  const bodyLenOff = 10 < vtableLen ? view.getUint16(vtable + 10, true) : 0;
+  const bodyLenPos = bodyLenOff && table + bodyLenOff + 8 <= metaEnd ? table + bodyLenOff : 0;
   const dTable = table + f2 + view.getUint32(table + f2, true);
   if (dTable < meta || dTable + 4 > metaEnd) return null;
   const dVtable = dTable - view.getInt32(dTable, true);
@@ -2329,19 +2455,270 @@ function parseDictBatchHeader(msg: Uint8Array, metaLength: number): { readonly i
   const dVtableLen = view.getUint16(dVtable, true);
   if (dVtableLen < 4 || dVtable + dVtableLen > metaEnd) return null;
   const idOff = 4 < dVtableLen ? view.getUint16(dVtable + 4, true) : 0;
+  const dataOff = 6 < dVtableLen ? view.getUint16(dVtable + 6, true) : 0;
   const deltaOff = 8 < dVtableLen ? view.getUint16(dVtable + 8, true) : 0;
   const id = idOff && dTable + idOff + 8 <= metaEnd ? view.getBigInt64(dTable + idOff, true) : 0n;
-  const isDelta = deltaOff && dTable + deltaOff + 1 <= metaEnd ? view.getUint8(dTable + deltaOff) !== 0 : false;
-  return { id, isDelta };
+  const deltaPos = deltaOff && dTable + deltaOff + 1 <= metaEnd ? dTable + deltaOff : 0;
+  const isDelta = deltaPos ? view.getUint8(deltaPos) !== 0 : false;
+  if (!dataOff || dTable + dataOff + 4 > metaEnd) return null;
+  const rbMetaPos = dTable + dataOff + view.getUint32(dTable + dataOff, true);
+  if (rbMetaPos < meta || rbMetaPos + 4 > metaEnd) return null;
+  return { id, isDelta, version, bodyLenPos, deltaPos, rbMetaPos };
+}
+
+function makeZeroDictStub(msg: Uint8Array, metaLength: number, info: DictBatchMeta): Uint8Array | null {
+  const meta = 8;
+  const metaEnd = meta + metaLength;
+  const stub = msg.slice(0, metaEnd);
+  const view = new DataView(stub.buffer, stub.byteOffset, stub.byteLength);
+  if (info.bodyLenPos) view.setBigInt64(info.bodyLenPos, 0n, true);
+  if (info.deltaPos) stub[info.deltaPos] = 0;
+
+  const rb = info.rbMetaPos;
+  const rbVtable = rb - view.getInt32(rb, true);
+  if (rbVtable < meta || rbVtable + 4 > metaEnd) return null;
+  const rbVtableLen = view.getUint16(rbVtable, true);
+  if (rbVtableLen < 4 || rbVtable + rbVtableLen > metaEnd) return null;
+  const fieldOff = (idx: number): number => (4 + 2 * idx < rbVtableLen ? view.getUint16(rbVtable + 4 + 2 * idx, true) : 0);
+
+  const fLen = fieldOff(0);
+  if (fLen) {
+    if (rb + fLen + 8 > metaEnd) return null;
+    view.setBigInt64(rb + fLen, 0n, true);
+  }
+
+  const zeroVec = (fIdx: number, elemSize: number): boolean => {
+    const f = fieldOff(fIdx);
+    if (!f) return true;
+    if (rb + f + 4 > metaEnd) return false;
+    const vec = rb + f + view.getUint32(rb + f, true);
+    if (vec < meta || vec + 4 > metaEnd) return false;
+    const count = view.getInt32(vec, true);
+    if (count < 0 || vec + 4 + count * elemSize > metaEnd) return false;
+    stub.fill(0, vec + 4, vec + 4 + count * elemSize);
+    return true;
+  };
+
+  if (!zeroVec(1, 16)) return null;
+  if (!zeroVec(2, info.version < 3 ? 24 : 16)) return null;
+  if (!zeroVec(4, 8)) return null;
+
+  // Clear RecordBatch compression field (index 3 -> vtable + 10) if set.
+  if (10 < rbVtableLen && view.getUint16(rbVtable + 10, true) !== 0) {
+    view.setUint16(rbVtable + 10, 0, true);
+  }
+  return stub;
+}
+
+function clearDeltaFlagOnMsg(msg: Uint8Array, owned: boolean, info: DictBatchMeta): Uint8Array {
+  if (!info.deltaPos || !info.isDelta) return msg;
+  const out = owned ? msg : msg.slice();
+  out[info.deltaPos] = 0;
+  return out;
+}
+
+interface DictDecodeState {
+  zeroStub: Uint8Array | null;
+  pending: Uint8Array[];
+  pendingHasBase: boolean;
+  pendingOwned: boolean;
+  pendingDeltaMeta: DictBatchMeta | undefined;
+  fallbackMsgs: Uint8Array[] | undefined;
+  hasCached: boolean;
+  allFlBatches: FlBatch[];
+  totalLen: number;
+  segments: DictSegment[];
+  decoded: CachedDictDec | undefined;
+}
+
+function syncDictField(
+  arrowType: any,
+  flBatch: FlBatch | undefined,
+  dtype: ChDtype,
+  dictStates: Map<bigint, DictDecodeState>,
+  dictCacheMap: Map<bigint, CachedDictDec>,
+  consumedIds: Set<bigint>,
+): void {
+  if (!arrowType || !flBatch) return;
+  const tid = arrowType.typeId as number;
+  const base = unwrapDtype(dtype);
+  if (tid === Type.Dictionary) {
+    const id = BigInt(arrowType.id ?? 0);
+    const state = dictStates.get(id);
+    if (state && state.pending.length > 0 && !consumedIds.has(id)) {
+      consumedIds.add(id);
+      const flDict = flBatch.dictionary;
+      if (flDict) {
+        const newBatches = flDict.data;
+        const newLen = flDict.length;
+        const newDec = decodeArrowBatches(arrowType.dictionary, newBatches, newLen, base);
+        const extra = new Set<ArrayBuffer>();
+        if (newDec.validity) extra.add(newDec.validity.buffer as ArrayBuffer);
+        if (newDec.extraBuffers) for (const buf of newDec.extraBuffers) extra.add(buf);
+        if (!state.hasCached || state.pendingHasBase) {
+          state.allFlBatches = [...newBatches];
+          state.totalLen = newLen;
+          state.segments = [{ start: 0, end: newLen, dec: newDec }];
+          state.decoded = {
+            storage: newDec.storage,
+            ...(extra.size ? { extraBuffers: [...extra] } : {}),
+            segments: state.segments,
+          };
+          state.hasCached = true;
+        } else {
+          const start = state.totalLen;
+          state.allFlBatches.push(...newBatches);
+          state.totalLen += newLen;
+          state.segments.push({ start, end: state.totalLen, dec: newDec });
+          const merged = decodeArrowBatches(arrowType.dictionary, state.allFlBatches, state.totalLen, base);
+          const mergedExtra = new Set<ArrayBuffer>(state.decoded?.extraBuffers ?? []);
+          for (const buf of extra) mergedExtra.add(buf);
+          buffersOfStorage(merged.storage, mergedExtra);
+          if (merged.validity) mergedExtra.add(merged.validity.buffer as ArrayBuffer);
+          if (merged.extraBuffers) for (const buf of merged.extraBuffers) mergedExtra.add(buf);
+          state.decoded = {
+            storage: merged.storage,
+            ...(mergedExtra.size ? { extraBuffers: [...mergedExtra] } : {}),
+            segments: state.segments,
+          };
+        }
+        dictCacheMap.set(id, state.decoded);
+      }
+      if (!state.zeroStub) {
+        state.fallbackMsgs = state.pendingHasBase ? [...state.pending] : [...(state.fallbackMsgs ?? []), ...state.pending];
+      }
+      state.pending.length = 0;
+      state.pendingHasBase = false;
+      state.pendingOwned = false;
+      state.pendingDeltaMeta = undefined;
+    }
+    return;
+  }
+  if (tid === Type.List || tid === Type.LargeList || tid === Type.FixedSizeList) {
+    const itemField = arrowType.children?.[0] as FlField | undefined;
+    if (!itemField) return;
+    const itemDtype = base.kind === "array" ? base.item : resolveField(itemField).dtype;
+    syncDictField(itemField.type, flBatch.children?.[0], itemDtype, dictStates, dictCacheMap, consumedIds);
+    return;
+  }
+  if (tid === Type.Map) {
+    const entriesField = arrowType.children?.[0] as FlField | undefined;
+    const entriesBatch = flBatch.children?.[0];
+    if (!entriesField || !entriesBatch) return;
+    const [keyField, valField] = entriesField.type.children as [FlField, FlField];
+    const keyDtype = base.kind === "map" ? base.key : resolveField(keyField).dtype;
+    const valDtype = base.kind === "map" ? base.value : resolveField(valField).dtype;
+    syncDictField(keyField.type, entriesBatch.children?.[0], keyDtype, dictStates, dictCacheMap, consumedIds);
+    syncDictField(valField.type, entriesBatch.children?.[1], valDtype, dictStates, dictCacheMap, consumedIds);
+    return;
+  }
+  if (tid === Type.Struct) {
+    const fields = arrowType.children as readonly FlField[] | undefined;
+    if (!fields) return;
+    for (let idx = 0; idx < fields.length; idx++) {
+      const f = fields[idx]!;
+      const elDtype = base.kind === "tuple" && base.elements[idx] ? base.elements[idx]!.dtype : resolveField(f).dtype;
+      syncDictField(f.type, flBatch.children?.[idx], elDtype, dictStates, dictCacheMap, consumedIds);
+    }
+  }
 }
 
 export function createArrowBatchDecoder(meta: ResultMeta, expected?: readonly ResultColumn[]) {
-  let buf: Uint8Array = new Uint8Array(0);
+  const chunks: Uint8Array[] = [];
+  let head = 0;
+  let headOff = 0;
+  let totalBytes = 0;
+  let streamPos = 0;
+  const hdr8 = new Uint8Array(8);
+  const hdr8Dv = new DataView(hdr8.buffer);
+  let pendingMetaLen = 0;
+  let pendingHdr: { readonly kind: string; readonly metaLength: number; readonly total: number } | null = null;
+
   let schemaMsg: Uint8Array | undefined;
-  const dictById = new Map<bigint, Uint8Array[]>();
+  let schemaCache: ArrowSchemaCache | undefined;
+  const dictStates = new Map<bigint, DictDecodeState>();
+  const dictCacheMap = new Map<bigint, CachedDictDec>();
   const extraDicts: Uint8Array[] = [];
   let seenEos = false;
   let invalidMsg: string | undefined;
+
+  const compactChunks = (): void => {
+    if (head > 64 && head * 2 >= chunks.length) {
+      chunks.splice(0, head);
+      head = 0;
+    }
+  };
+
+  const peekSpan = (n: number): { readonly buf: Uint8Array; readonly off: number } => {
+    const first = chunks[head]!;
+    if (first.byteLength - headOff >= n) {
+      return { buf: first, off: headOff };
+    }
+    const out = n <= 8 ? hdr8 : new Uint8Array(n);
+    let copied = 0;
+    let ci = head;
+    let co = headOff;
+    while (copied < n) {
+      const c = chunks[ci]!;
+      const take = Math.min(n - copied, c.byteLength - co);
+      out.set(c.subarray(co, co + take), copied);
+      copied += take;
+      ci++;
+      co = 0;
+    }
+    return { buf: out, off: 0 };
+  };
+
+  const skipBytes = (n: number): void => {
+    totalBytes -= n;
+    let rem = n;
+    while (rem > 0) {
+      const c = chunks[head]!;
+      const avail = c.byteLength - headOff;
+      if (avail > rem) {
+        headOff += rem;
+        break;
+      }
+      rem -= avail;
+      head++;
+      headOff = 0;
+    }
+    compactChunks();
+  };
+
+  const takeBytes = (n: number): { readonly bytes: Uint8Array; readonly owned: boolean } => {
+    const first = chunks[head]!;
+    const avail = first.byteLength - headOff;
+    if (avail >= n) {
+      const slice = first.subarray(headOff, headOff + n);
+      totalBytes -= n;
+      if (avail > n) {
+        headOff += n;
+      } else {
+        head++;
+        headOff = 0;
+        compactChunks();
+      }
+      return { bytes: slice, owned: false };
+    }
+    const out = new Uint8Array(n);
+    let copied = 0;
+    while (copied < n) {
+      const c = chunks[head]!;
+      const take = Math.min(n - copied, c.byteLength - headOff);
+      out.set(c.subarray(headOff, headOff + take), copied);
+      copied += take;
+      if (take < c.byteLength - headOff) {
+        headOff += take;
+      } else {
+        head++;
+        headOff = 0;
+      }
+    }
+    totalBytes -= n;
+    compactChunks();
+    return { bytes: out, owned: true };
+  };
 
   return {
     push(chunk: Uint8Array): readonly Table[] {
@@ -2350,47 +2727,145 @@ export function createArrowBatchDecoder(meta: ResultMeta, expected?: readonly Re
         invalidMsg ??= "ArrowStream has trailing bytes after end-of-stream marker (§9.4 rule 6).";
         return [];
       }
-      buf = buf.length ? joinParts([buf, chunk]) : chunk;
-      const walk = walkArrowStream(buf);
+      if (invalidMsg) return [];
+
+      chunks.push(chunk);
+      totalBytes += chunk.byteLength;
       const out: Table[] = [];
-      let consumed = 0;
-      for (const m of walk.messages) {
-        const slice = buf.subarray(m.at, m.next);
-        if (m.kind === "schema") {
-          schemaMsg = slice.slice();
-        } else if (m.kind === "dictionary") {
-          const copy = slice.slice();
-          const info = parseDictBatchHeader(copy, m.metaLength);
-          if (info) {
-            if (info.isDelta) {
-              const prev = dictById.get(info.id);
-              if (prev) prev.push(copy);
-              else dictById.set(info.id, [copy]);
+
+      for (;;) {
+        if (pendingMetaLen === 0) {
+          if (totalBytes < 8) break;
+          const { buf: pBuf, off: pOff } = peekSpan(8);
+          const dv = pBuf === hdr8 ? hdr8Dv : new DataView(pBuf.buffer, pBuf.byteOffset, pBuf.byteLength);
+          if (dv.getUint32(pOff, true) !== 0xffffffff) {
+            invalidMsg ??= `ArrowStream has invalid IPC framing at byte ${streamPos} (§9.4 rule 6).`;
+            break;
+          }
+          const metaLength = dv.getInt32(pOff + 4, true);
+          if (metaLength === 0) {
+            const eosAt = streamPos;
+            skipBytes(8);
+            streamPos += 8;
+            seenEos = true;
+            if (totalBytes > 0) {
+              invalidMsg ??= `ArrowStream has invalid IPC framing at byte ${eosAt} (§9.4 rule 6).`;
+            }
+            break;
+          }
+          if (metaLength < 0) {
+            invalidMsg ??= `ArrowStream has invalid IPC framing at byte ${streamPos} (§9.4 rule 6).`;
+            break;
+          }
+          pendingMetaLen = metaLength;
+        }
+
+        if (!pendingHdr) {
+          const hdrTotal = 8 + pendingMetaLen;
+          if (totalBytes < hdrTotal) break;
+          const { buf: hBuf, off: hOff } = peekSpan(hdrTotal);
+          const dv = new DataView(hBuf.buffer, hBuf.byteOffset, hBuf.byteLength);
+          const hdr = parseArrowMessageHeader(dv, hOff + 8, pendingMetaLen);
+          if (!hdr || hdr.bodyLengthBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+            invalidMsg ??= `ArrowStream has invalid IPC framing at byte ${streamPos} (§9.4 rule 6).`;
+            break;
+          }
+          const bodyLength = Number(hdr.bodyLengthBig);
+          pendingHdr = { kind: hdr.kind, metaLength: pendingMetaLen, total: hdrTotal + bodyLength };
+        }
+
+        if (totalBytes < pendingHdr.total) break;
+
+        const msgMetaLen = pendingHdr.metaLength;
+        const msgKind = pendingHdr.kind;
+        const msgTotal = pendingHdr.total;
+        const { bytes: msg, owned } = takeBytes(msgTotal);
+        streamPos += msgTotal;
+        pendingMetaLen = 0;
+        pendingHdr = null;
+
+        if (msgKind === "schema") {
+          schemaMsg = owned ? msg : msg.slice();
+          schemaCache = undefined;
+          dictStates.clear();
+          dictCacheMap.clear();
+          extraDicts.length = 0;
+        } else if (msgKind === "dictionary") {
+          const metaInfo = parseDictBatchMeta(msg, msgMetaLen);
+          if (metaInfo) {
+            let state = dictStates.get(metaInfo.id);
+            if (!state) {
+              state = {
+                zeroStub: null,
+                pending: [],
+                pendingHasBase: false,
+                pendingOwned: false,
+                pendingDeltaMeta: undefined,
+                fallbackMsgs: undefined,
+                hasCached: false,
+                allFlBatches: [],
+                totalLen: 0,
+                segments: [],
+                decoded: undefined,
+              };
+              dictStates.set(metaInfo.id, state);
+            }
+            const kept = owned ? msg : msg.slice();
+            const keptOwned = true;
+            if (!metaInfo.isDelta) {
+              state.pending = [kept];
+              state.pendingHasBase = true;
+              state.pendingOwned = keptOwned;
+              state.pendingDeltaMeta = undefined;
+              state.zeroStub ??= makeZeroDictStub(kept, msgMetaLen, metaInfo);
+            } else if (state.pending.length > 0 && state.pendingHasBase) {
+              state.pending.push(kept);
             } else {
-              dictById.set(info.id, [copy]);
+              if (state.pending.length === 0) {
+                state.pendingDeltaMeta = metaInfo;
+                state.pendingOwned = keptOwned;
+              }
+              state.pending.push(kept);
+              state.pendingHasBase = false;
             }
           } else {
-            extraDicts.push(copy);
+            extraDicts.push(owned ? msg : msg.slice());
           }
-        } else if (m.kind === "batch" && schemaMsg) {
-          const parts: Uint8Array[] = [schemaMsg];
-          for (const list of dictById.values()) for (const d of list) parts.push(d);
-          for (const d of extraDicts) parts.push(d);
-          parts.push(slice, ARROW_EOS);
-          const single = joinParts(parts);
-          out.push(decodeArrowStream(single, meta, expected));
+        } else if (msgKind === "batch" && schemaMsg) {
+          schemaCache ??= resolveArrowSchema(schemaMsg, meta, expected);
+          if (!schemaCache.hasDicts) {
+            const flTable = parseArrowParts([schemaMsg, msg], "ArrowStream");
+            out.push(buildArrowTable(flTable, schemaCache, meta, expected));
+          } else {
+            const ipcParts: Uint8Array[] = [schemaMsg];
+            for (const state of dictStates.values()) {
+              if (state.pending.length > 0) {
+                if (!state.pendingHasBase && state.hasCached && state.pendingDeltaMeta) {
+                  state.pending[0] = clearDeltaFlagOnMsg(state.pending[0]!, state.pendingOwned, state.pendingDeltaMeta);
+                  state.pendingDeltaMeta = undefined;
+                }
+                for (const d of state.pending) ipcParts.push(d);
+              } else if (state.zeroStub) {
+                ipcParts.push(state.zeroStub);
+              } else if (state.fallbackMsgs) {
+                for (const d of state.fallbackMsgs) ipcParts.push(d);
+              }
+            }
+            for (const d of extraDicts) ipcParts.push(d);
+            ipcParts.push(msg);
+
+            const flTable = parseArrowParts(ipcParts, "ArrowStream");
+            const fields = flTable.schema.fields as unknown as readonly FlField[];
+            const consumedIds = new Set<bigint>();
+            for (let i = 0; i < fields.length; i++) {
+              const f = fields[i]!;
+              const flCol = flTable.getChildAt(i) as unknown as { readonly data: readonly FlBatch[] };
+              const dtype = i < schemaCache.cols.length ? schemaCache.cols[i]!.dtype : resolveField(f).dtype;
+              syncDictField(f.type, flCol.data[0], dtype, dictStates, dictCacheMap, consumedIds);
+            }
+            out.push(buildArrowTable(flTable, schemaCache, meta, expected, dictCacheMap));
+          }
         }
-        consumed = m.next;
-      }
-      if (walk.end === "eos") {
-        seenEos = true;
-        buf = new Uint8Array(0);
-      } else if (walk.end === "invalid") {
-        // Defer throwing until finish() so transport can detect §9.4 rule 5 exception blocks first.
-        invalidMsg ??= `ArrowStream has invalid IPC framing at byte ${walk.at} (§9.4 rule 6).`;
-        buf = consumed > 0 ? buf.slice(consumed) : buf;
-      } else {
-        buf = consumed > 0 ? buf.slice(consumed) : buf;
       }
       return out;
     },
