@@ -22,6 +22,9 @@ import type { Named, PlanNode, SortKey } from "./plan.ts";
 import type { Facts } from "./roles.ts";
 import type { Col } from "./sql.ts";
 
+/** Plan node that first originated a deferred `E-ORDER` or `E-LAW` refusal (used to resolve exact `NodePath` at compile/throw time). */
+export const refusedNode = new WeakMap<ChdfError, PlanNode>();
+
 type Strength = "proved" | "checked" | "assumed";
 /** A set of columns no two rows share, and how strongly that holds. */
 interface Unique {
@@ -333,6 +336,7 @@ function hold(
         "E-LAW",
         `Law ${text} is not proved: ${why}`,
         {
+          verb,
           suggestion:
             atLeast === "checked"
               ? "Causality is checked statically against declared roles and has no runtime query check (§8.2, §8.3); fix the findings, exempt hindsight columns with allowLookahead, or pass { assume: true }."
@@ -356,7 +360,7 @@ function hold(
   if (atLeast === "proved") {
     return {
       result: { law, verdict: "assumed", verb },
-      refused: new ChdfError("E-LAW", `Law ${text} is not proved: ${why}.`, { suggestion: "Pass { check: true } to verify it at runtime, or { assume: true } to rely on it unverified (recorded in the ledger)." }),
+      refused: new ChdfError("E-LAW", `Law ${text} is not proved: ${why}.`, { verb, suggestion: "Pass { check: true } to verify it at runtime, or { assume: true } to rely on it unverified (recorded in the ledger)." }),
     };
   }
   if (atLeast === "checked") return { result: { law, verdict: "checked", pending: true, verb }, ...(set ? { set } : {}) };
@@ -411,7 +415,7 @@ export function prove(
             continue;
           }
         }
-        refused ??= new ChdfError("E-ORDER", `${capital(site.what)} requires an explicit row order, but no orderBy was given and the frame has no eventTime role (S1).`, { suggestion: "Pass orderBy, or declare eventTime and tieBreakSeq roles." });
+        refused ??= new ChdfError("E-ORDER", `${capital(site.what)} requires an explicit row order, but no orderBy was given and the frame has no eventTime role (S1).`, { verb, suggestion: "Pass orderBy, or declare eventTime and tieBreakSeq roles." });
         continue;
       }
       if (site.partial) continue;
@@ -435,6 +439,7 @@ export function prove(
         // The key set it comes nearest to, and what it lacks of it: that is what would make it total.
         const near = evidence.map((one) => one.keys.filter((key) => !columns.has(key))).sort((a, b) => a.length - b.length)[0];
         refused ??= new ChdfError("E-ORDER", `${capital(site.what)} requires a total row order, but ${within} do${site.partition.length ? "" : "es"} not cover any unique key set, so ties are non-deterministic (S1).`, {
+          verb,
           suggestion: near
             ? `Add ${listed(near)} to the partition or orderBy to cover a unique key set.`
             : "Order by columns that uniquely identify rows within each partition, declare eventTime with tieBreakSeq, or add expect(law.unique(...)) before this step.",
@@ -533,6 +538,7 @@ export function prove(
       }
     }
   }
+  if (refused && !refusedNode.has(refused)) refusedNode.set(refused, node);
   return Object.freeze({ unique: Object.freeze(set), laws: Object.freeze(laws), entries: Object.freeze([...entries, ...others]), refused, ...(before ? { before } : {}), totalOrder, ...(orderCols !== undefined ? { orderCols } : {}), ...(uniqueOrdered.size ? { uniqueOrdered } : {}) });
 }
 

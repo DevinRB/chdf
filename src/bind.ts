@@ -13,19 +13,19 @@
 // bindings make of each (S26).
 
 import type { Advisory, Codec, ColumnOrigin, Duration, FixedDuration, TableInfo } from "../spec/contracts.ts";
-import { ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
+import { attachErrorLocation, ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, count, noNaN, nodeType, ranking, rawFrom, serverCall, stepPrecision, stringTest, when, widenedType, zoneOf, type Grain, type Node } from "./expr.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { asofPicksUnique, ledgerOf, limitByTotal, limitTotal, meets, picksUnique } from "./evidence.ts";
-import { DECLARED, Fr, after, factsOf, listed, proofOf } from "./frame.ts";
+import { DECLARED, Fr, after, factsOf, listed, proofOf, runWithBinderLocation } from "./frame.ts";
 import { bareKeyCol, extractRefs } from "./infer.ts";
 import { described, observed, scanOrigins, stepOrigins } from "./info.ts";
 import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { report } from "./roles.ts";
-import { isApart, keep, mentions, print, quote, rawQuerySourceKey, sidesOf, slotType, sourceKey, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
+import { ROOT_PLACE, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, sidesOf, slotType, sourceKey, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
 import { ANY, fullKeyType, joinKeys, nullable, t, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
@@ -95,17 +95,66 @@ function reduction(node: { kernel?: string; where?: unknown; distinct?: boolean;
 const WRITTEN: Readonly<Record<string, string>> = { annotate: "withRoles" };
 const written = (name: string): string => `${Object.hasOwn(WRITTEN, name) ? WRITTEN[name] : name}()`;
 
+const chainLengths = new WeakMap<PlanNode, number>();
+/** Length of a chain down its source/left/inputs[0] spine, memoized for O(1) amortized reuse across shared DAGs. */
+function chainLength(root: PlanNode): number {
+  const cached = chainLengths.get(root);
+  if (cached !== undefined) return cached;
+  const nodes: PlanNode[] = [];
+  let cur: PlanNode | undefined = root;
+  let base = 0;
+  while (cur) {
+    const known = chainLengths.get(cur);
+    if (known !== undefined) { base = known; break; }
+    nodes.push(cur);
+    cur = "source" in cur ? cur.source : cur.kind === "join" || cur.kind === "asofJoin" ? cur.left : cur.kind === "union" ? cur.inputs[0] : undefined;
+  }
+  for (let i = nodes.length - 1, n = base + 1; i >= 0; i--, n++) chainLengths.set(nodes[i]!, n);
+  return base + nodes.length;
+}
+
+type Tracked = { readonly val: unknown; readonly verb: number; readonly place: Place };
+
+function pushTrackedExpr(node: Node, verb: number, place: Place, todo: Tracked[]): void {
+  const keys = (sort: readonly SortKey[] | undefined, base: Place): void => {
+    if (!sort) return;
+    for (let i = 0; i < sort.length; i++) todo.push({ val: sort[i]!.expr, verb, place: stepPlace(stepPlace(base, i), "expr") });
+  };
+  if (node.kind === "shift") {
+    todo.push({ val: node.arg, verb, place: stepPlace(place, "arg") });
+    const byPlace = stepPlace(place, "by");
+    for (let i = 0; i < node.by.length; i++) todo.push({ val: node.by[i]!, verb, place: stepPlace(byPlace, i) });
+    keys(node.orderBy, stepPlace(place, "orderBy"));
+  } else if (node.kind === "window") {
+    todo.push({ val: node.body, verb, place: stepPlace(place, "body") });
+    const scopePlace = stepPlace(place, "scope");
+    const byPlace = stepPlace(scopePlace, "by");
+    for (let i = 0; i < node.scope.by.length; i++) todo.push({ val: node.scope.by[i]!, verb, place: stepPlace(byPlace, i) });
+    if (node.scope.kind === "cum") keys(node.scope.orderBy, stepPlace(scopePlace, "orderBy"));
+    else if (node.scope.kind === "roll") {
+      const framePlace = stepPlace(scopePlace, "frame");
+      if (node.scope.frame.kind === "rows") keys(node.scope.frame.orderBy, stepPlace(framePlace, "orderBy"));
+      else todo.push({ val: node.scope.frame.on, verb, place: stepPlace(framePlace, "on") });
+    }
+  } else if (node.kind === "agg") {
+    const argsPlace = stepPlace(place, "args");
+    for (let i = 0; i < node.args.length; i++) todo.push({ val: node.args[i]!, verb, place: stepPlace(argsPlace, i) });
+    todo.push({ val: node.where, verb, place: stepPlace(place, "where") });
+    keys(node.options.orderBy, stepPlace(stepPlace(place, "options"), "orderBy"));
+  }
+}
+
 /**
  * A loop over an explicit stack, so a deep plan costs no stack (L13). `first` passes over what depends on the order of
  * rows: pass 1 holds its order to the frame's evidence (S1) before anything that has no lowering refuses by name.
  */
 function compiles(root: PlanNode, first = false, uniqueOrdered?: ReadonlySet<Node>): void {
-  const todo: unknown[] = [root];
+  const todo: Tracked[] = [{ val: root, verb: chainLength(root) - 1, place: ROOT_PLACE }];
   // The ranks that stand alone under over, where alone they mean something (decision 0073).
   const ranks = new WeakSet<object>();
   const seen = new WeakSet<object>();
   while (todo.length) {
-    const value = todo.pop();
+    const { val: value, verb, place } = todo.pop()!;
     if (value === null || typeof value !== "object") continue;
     const at = value as { kind?: string; kernel?: string; body?: { kind?: string; kernel?: string }; scope?: { kind: string }; where?: unknown; distinct?: boolean; options?: { orderBy?: readonly SortKey[] } };
     if (at.kind === "window" && at.scope?.kind === "over" && at.body?.kind === "agg" && RANKED.test(at.body.kernel!)) ranks.add(at.body);
@@ -113,48 +162,85 @@ function compiles(root: PlanNode, first = false, uniqueOrdered?: ReadonlySet<Nod
       if (seen.has(value)) continue;
       seen.add(value);
     }
-    if (at.kind === "agg" && RANKED.test(at.kernel!)) {
-      if (!ranks.has(value) || at.where || at.distinct) fail("E-COMBO", `${at.kernel}() is a ranking function and must be used directly inside over() without where() or distinct() (spec §5.3).`);
-      if (!first && !at.options?.orderBy?.length) fail("E-ORDER", `${at.kernel}() in this plan has no orderBy (builders materialize eventTime and tieBreakSeq into the plan; S1, spec §8.5).`, { suggestion: "Pass orderBy explicitly, or rebuild the plan using frame builders." });
-      todo.push(...expressionsOf(value as Node));
-      continue;
-    }
-    if (at.kind === "shift") {
-      if (!first && !(value as Extract<Node, { kind: "shift" }>).orderBy.length) {
-        fail("E-ORDER", "shift() in this plan has no orderBy (builders materialize eventTime and tieBreakSeq into the plan; S1, spec §8.5).", { suggestion: "Pass orderBy explicitly, or rebuild the plan using frame builders." });
+    try {
+      if (at.kind === "agg" && RANKED.test(at.kernel!)) {
+        if (!ranks.has(value) || at.where || at.distinct) fail("E-COMBO", `${at.kernel}() is a ranking function and must be used directly inside over() without where() or distinct() (spec §5.3).`);
+        if (!first && !at.options?.orderBy?.length) fail("E-ORDER", `${at.kernel}() in this plan has no orderBy (builders materialize eventTime and tieBreakSeq into the plan; S1, spec §8.5).`, { suggestion: "Pass orderBy explicitly, or rebuild the plan using frame builders." });
+        pushTrackedExpr(value as Node, verb, place, todo);
+        continue;
       }
-      todo.push(...expressionsOf(value as Node));
-      continue;
+      if (at.kind === "shift") {
+        if (!first && !(value as Extract<Node, { kind: "shift" }>).orderBy.length) {
+          fail("E-ORDER", "shift() in this plan has no orderBy (builders materialize eventTime and tieBreakSeq into the plan; S1, spec §8.5).", { suggestion: "Pass orderBy explicitly, or rebuild the plan using frame builders." });
+        }
+        pushTrackedExpr(value as Node, verb, place, todo);
+        continue;
+      }
+      const node = value as { kind?: string; name?: string; op?: string; kernel?: string; side?: string; bucket?: unknown; scope?: { kind: string }; options?: object; distinct?: boolean; how?: string; where?: readonly Node[] };
+      const ordered = first && (node.kind === "shift" || node.kind === "window" || (node.kind === "agg" && ORDERED.test(node.kernel!)));
+      const waits =
+        node.kind === undefined || Array.isArray(value) || ordered ? undefined
+        : node.kind === "builtin" ? (BUILT.test(node.name!) ? undefined : written(node.name!))
+        : node.kind === "window" ? undefined
+        : !LOWERED.test(node.kind) ? written(node.scope?.kind ?? node.kind)
+        : node.op && Object.hasOwn(WRITTEN, node.op) ? written(node.op)
+        : node.kind !== "agg" ? undefined
+        : reduction(node as Parameters<typeof reduction>[0], uniqueOrdered);
+      if (waits) notYet(`Compiling ${waits}`);
+    } catch (err) {
+      attachErrorLocation(err, verb, placePath(place));
+      throw err;
     }
-    const node = value as { kind?: string; name?: string; op?: string; kernel?: string; side?: string; bucket?: unknown; scope?: { kind: string }; options?: object; distinct?: boolean; how?: string; where?: readonly Node[] };
-    const ordered = first && (node.kind === "shift" || node.kind === "window" || (node.kind === "agg" && ORDERED.test(node.kernel!)));
-    const waits =
-      node.kind === undefined || Array.isArray(value) || ordered ? undefined
-      : node.kind === "builtin" ? (BUILT.test(node.name!) ? undefined : written(node.name!))
-      : node.kind === "window" ? undefined
-      : !LOWERED.test(node.kind) ? written(node.scope?.kind ?? node.kind)
-      : node.op && Object.hasOwn(WRITTEN, node.op) ? written(node.op)
-      : node.kind !== "agg" ? undefined
-      : reduction(node as Parameters<typeof reduction>[0], uniqueOrdered);
-    if (waits) notYet(`Compiling ${waits}`);
+    const node = value as { kind?: string };
+    const ordered = first && (node.kind === "shift" || node.kind === "window" || (node.kind === "agg" && ORDERED.test((node as { kernel?: string }).kernel!)));
     // How far back a relative time is, is a length and not a node.
     if (node.kind === "relativeTime") continue;
     // The roles a declaration holds and the laws an `expect` states are data: a measure has a kind and so has a law, and neither is a node.
-    if (node.kind === "annotate" || node.kind === "expect") todo.push((value as { source: unknown }).source);
+    if (node.kind === "annotate" || node.kind === "expect") todo.push({ val: (value as { source: unknown }).source, verb: verb - 1, place: stepPlace(place, "source") });
     // An aggregation's bucket holds Duration/Fill data beside its `on` expression: traverse only its AST children.
     else if (node.kind === "aggregate") {
       const a = value as Extract<PlanNode, { kind: "aggregate" }>;
-      todo.push(a.source, a.keys, a.measures, ...(a.bucket ? [a.bucket.on] : []));
+      todo.push(
+        { val: a.source, verb: verb - 1, place: stepPlace(place, "source") },
+        { val: a.keys, verb, place: stepPlace(place, "keys") },
+        { val: a.measures, verb, place: stepPlace(place, "measures") },
+        ...(a.bucket ? [{ val: a.bucket.on, verb, place: stepPlace(stepPlace(place, "bucket"), "on") }] : []),
+      );
     } else if (node.kind === "asofJoin") {
       const a = value as Extract<PlanNode, { kind: "asofJoin" }>;
-      todo.push(a.left, a.right, ...(a.tieBreak === "unique" ? [] : a.tieBreak), ...(a.validate ? [a.validate.valid] : []));
+      todo.push(
+        { val: a.left, verb: verb - 1, place: stepPlace(place, "left") },
+        { val: a.right, verb: chainLength(a.right) - 1, place: stepPlace(place, "right") },
+      );
+      if (a.tieBreak !== "unique") {
+        const tbPlace = stepPlace(place, "tieBreak");
+        for (let i = 0; i < a.tieBreak.length; i++) todo.push({ val: a.tieBreak[i], verb, place: stepPlace(tbPlace, i) });
+      }
+      if (a.validate) todo.push({ val: a.validate.valid, verb, place: stepPlace(stepPlace(place, "validate"), "valid") });
+    } else if (node.kind === "union") {
+      const u = value as Extract<PlanNode, { kind: "union" }>;
+      const inputsPlace = stepPlace(place, "inputs");
+      for (let i = 0; i < u.inputs.length; i++) {
+        const inp = u.inputs[i]!;
+        todo.push({ val: inp, verb: i === 0 ? verb - 1 : chainLength(inp) - 1, place: stepPlace(inputsPlace, i) });
+      }
     }
     // What depends on the order of rows, passed over now, and every reduction have their expressions looked into, and not their scope
     // or their options, which are data. A built-in's options (durations, zones) are data too.
-    else if (node.kind === "builtin") todo.push(...(value as Extract<Node, { kind: "builtin" }>).args);
-    else if (ordered || node.kind === "agg" || node.kind === "window") todo.push(...expressionsOf(value as Node));
-    // Pushed one by one: a list may be longer than a call takes arguments.
-    else for (const part of Object.values(value)) todo.push(part);
+    else if (node.kind === "builtin") {
+      const args = (value as Extract<Node, { kind: "builtin" }>).args;
+      const argsPlace = stepPlace(place, "args");
+      for (let i = 0; i < args.length; i++) todo.push({ val: args[i]!, verb, place: stepPlace(argsPlace, i) });
+    } else if (ordered || node.kind === "agg" || node.kind === "window") {
+      pushTrackedExpr(value as Node, verb, place, todo);
+    } else if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) todo.push({ val: value[i], verb, place: stepPlace(place, i) });
+    } else {
+      for (const [key, part] of Object.entries(value)) {
+        const childVerb = key === "source" || key === "left" ? verb - 1 : key === "right" ? chainLength(part as PlanNode) - 1 : verb;
+        todo.push({ val: part, verb: childVerb, place: stepPlace(place, key) });
+      }
+    }
   }
 }
 
@@ -172,31 +258,48 @@ const WINDOW_PLACES = new Set(["a projection", "a filter", "a sort key"]);
  * refuses by name. A server aggregate cannot share a joint sample, so beside another reduction under one it refuses too. A loop (L13).
  */
 function placesWindows(root: PlanNode): void {
-  const todo: (readonly [unknown, string])[] = [[root, "a plan"]];
+  const todo: { readonly val: unknown; readonly where: string; readonly verb: number; readonly place: Place }[] = [
+    { val: root, where: "a plan", verb: chainLength(root) - 1, place: ROOT_PLACE },
+  ];
   const seen = new WeakMap<object, string>();
   while (todo.length) {
-    const [value, where] = todo.pop()!;
+    const { val: value, where, verb, place } = todo.pop()!;
     if (value === null || typeof value !== "object") continue;
     if (seen.get(value) === where) continue;
     seen.set(value, where);
     if (Array.isArray(value)) {
-      for (const part of value) todo.push([part, where]);
+      for (let i = 0; i < value.length; i++) todo.push({ val: value[i], where, verb, place: stepPlace(place, i) });
       continue;
     }
     const node = value as { kind?: unknown; body?: Node; scope?: { kind: string; support?: string } };
     const plan = typeof node.kind === "string" && Object.hasOwn(PLAN_KINDS, node.kind) ? node.kind : undefined;
-    if (node.kind === "window") {
-      if (!WINDOW_PLACES.has(where)) notYet(`Compiling a window in ${where}`);
-      const made = leavesOf(node.body!);
-      if (node.scope!.support === "joint" && made.length > 1 && made.some((leaf) => leaf.kind === "aggCall")) notYet("Compiling a server aggregate alongside another reduction in the same window");
+    try {
+      if (node.kind === "window") {
+        if (!WINDOW_PLACES.has(where)) notYet(`Compiling a window in ${where}`);
+        const made = leavesOf(node.body!);
+        if (node.scope!.support === "joint" && made.length > 1 && made.some((leaf) => leaf.kind === "aggCall")) notYet("Compiling a server aggregate alongside another reduction in the same window");
+      }
+      if (node.kind === "shift" && !WINDOW_PLACES.has(where)) notYet(`Compiling a shift in ${where}`);
+    } catch (err) {
+      attachErrorLocation(err, verb, placePath(place));
+      throw err;
     }
-    if (node.kind === "shift" && !WINDOW_PLACES.has(where)) notYet(`Compiling a shift in ${where}`);
+    if (node.kind === "union") {
+      const inputs = (value as Extract<PlanNode, { kind: "union" }>).inputs;
+      const inputsPlace = stepPlace(place, "inputs");
+      for (let i = 0; i < inputs.length; i++) {
+        const inp = inputs[i]!;
+        todo.push({ val: inp, where: "a plan", verb: i === 0 ? verb - 1 : chainLength(inp) - 1, place: stepPlace(inputsPlace, i) });
+      }
+      continue;
+    }
     for (const [key, part] of Object.entries(value)) {
       const here = plan === undefined ? (node.kind === "window" || node.kind === "shift" || node.kind === "agg" ? "a reduction over a window" : where)
         : key === "source" || key === "left" || key === "right" || key === "inputs" ? "a plan"
         : PLAN_KINDS[plan]!;
+      const childVerb = key === "source" || key === "left" ? verb - 1 : key === "right" ? chainLength(part as PlanNode) - 1 : verb;
       // What a reduction is over, outside a window, is the aggregation's: a window there is a reduction over a window.
-      todo.push([part, plan === undefined && node.kind === "agg" && where !== "a projection" ? where : here]);
+      todo.push({ val: part, where: plan === undefined && node.kind === "agg" && where !== "a projection" ? where : here, verb: childVerb, place: stepPlace(place, key) });
     }
   }
 }
@@ -384,12 +487,17 @@ class Binder {
   #sideOrigins: { readonly left: ReadonlyMap<string, ColumnOrigin | undefined>; readonly right: ReadonlyMap<string, ColumnOrigin | undefined> } | undefined;
   /** Complete observed lists for parameters standing beside observed columns (S25, L14/observed). */
   readonly paramObs = new Map<string, readonly string[]>();
+  /** First AST verb and Place where each user parameter was bound, for bind()-time validation errors. */
+  readonly paramAt = new Map<string, { readonly verb?: number; readonly place: Place }>();
   /** Bound lambda element variables currently in scope during arr.map/arr.filter binding. */
   readonly #vars = new Map<string, Ex>();
   /** Current expression recursion depth during binding (L13). */
   #exprDepth = 0;
   /** Wrapping integer arithmetic/sum nodes already advised on during Pass 1 (S14, §13). */
   readonly #seenIntWrap = new WeakSet<Node>();
+  /** Active plan verb index and linked AST Place during binding for compile-time error attribution. */
+  #verb: number | undefined;
+  #place: Place = ROOT_PLACE;
   /** What pass 2 asks of the plan, as this pass bound it: columns, types, roles, and proofs of each plan node. */
   readonly seen: Seen = { frames: new WeakMap(), types: new WeakMap(), facts: new WeakMap(), proofs: new WeakMap() };
 
@@ -406,6 +514,21 @@ class Binder {
     const dicts = [...sources.values()].map((cols) => catalogDictionaries.get(cols)).filter((d): d is readonly ResolvedDictionary[] => Boolean(d?.length));
     if (extraDicts?.length) dicts.push(extraDicts);
     this.#dictionaries = [...new Set(dicts)];
+  }
+
+  #at<T>(segments: readonly (string | number)[], fn: () => T): T {
+    const prev = this.#place;
+    let cur = prev;
+    for (let i = 0; i < segments.length; i++) cur = stepPlace(cur, segments[i]!);
+    this.#place = cur;
+    try {
+      return fn();
+    } catch (err) {
+      attachErrorLocation(err, this.#verb, placePath(cur));
+      throw err;
+    } finally {
+      this.#place = prev;
+    }
   }
 
   /** Complete observed value list for a column reference, when collecting advisories; undefined for incomplete/unknown observations (L14/observed). */
@@ -456,7 +579,10 @@ class Binder {
     // The type it is sent as: the column's, and for an instant its precision in UTC, whatever zone the column has (S15, S25).
     const next: UserParam = { type: slotType(many ? `Array(${base.text})` : base.text), rt: base, many, optional: node.optional === true };
     const seen = this.user.get(node.name);
-    if (!seen) this.user.set(node.name, next);
+    if (!seen) {
+      this.user.set(node.name, next);
+      this.paramAt.set(node.name, { verb: this.#verb, place: this.#place });
+    }
     else if (seen.many !== many) fail("E-PARAM", `${what} is used as both a single value and a list (S26).`);
     else if (seen.optional !== next.optional) fail("E-PARAM", `${what} is used as both required and optional (S26).`);
     // Two instants of one precision are one type to send, whatever zones their columns have: the types named are the columns'.
@@ -471,9 +597,14 @@ class Binder {
   ex(node: Node, c: Fr["c"], criterion: boolean, peer?: RType, grain: Grain = "row", peerObs?: readonly string[]): Ex {
     if (++this.#exprDepth > MAX_EXPR_DEPTH) {
       this.#exprDepth--;
-      fail("E-IR", `Expression nesting exceeds the compiler's maximum depth of ${MAX_EXPR_DEPTH} (L13).`, {
-        suggestion: "Break deep expression chains across intermediate .assign() stages so compilation stays bounded.",
-      });
+      try {
+        fail("E-IR", `Expression nesting exceeds the compiler's maximum depth of ${MAX_EXPR_DEPTH} (L13).`, {
+          suggestion: "Break deep expression chains across intermediate .assign() stages so compilation stays bounded.",
+        });
+      } catch (err) {
+        attachErrorLocation(err, this.#verb, placePath(this.#place));
+        throw err;
+      }
     }
     try {
       const made = this.#ex(node, c, criterion, peer, grain, peerObs);
@@ -482,6 +613,9 @@ class Binder {
       if (!types.has(node)) types.set(node, made.rt);
       else if (types.get(node)?.text !== made.rt?.text) types.set(node, null);
       return made;
+    } catch (err) {
+      attachErrorLocation(err, this.#verb, placePath(this.#place));
+      throw err;
     } finally {
       this.#exprDepth--;
     }
@@ -489,6 +623,13 @@ class Binder {
 
   #ex(node: Node, c: Fr["c"], criterion: boolean, peer?: RType, grain: Grain = "row", peerObs?: readonly string[]): Ex {
     const ex = (part: Node, beside?: Ex, obs?: readonly string[]): Ex => this.ex(part, c, criterion, beside?.rt, beside?.grain, obs);
+    const sorted = (keys: readonly SortKey[], base: readonly (string | number)[]): unknown[] =>
+      keys.map((key, i) => ({
+        by: this.#at([...base, i, "expr"], () => ex(key.expr)),
+        dir: key.dir,
+        nulls: key.nulls,
+        ...(key.collate === undefined ? {} : { collate: key.collate }),
+      }));
     switch (node.kind) {
       case "col": {
         // A reference taken from one side of a join reads that side, and stands only in that join's condition (spec §5.1).
@@ -525,9 +666,9 @@ class Binder {
       case "relativeTime":
         return new Ex(node, "row", node.date === undefined ? INSTANT : t.Date32.rt, false);
       case "unary":
-        return (ex(node.arg) as unknown as Call)[METHOD[node.op]!]!();
+        return (this.#at(["arg"], () => ex(node.arg)) as unknown as Call)[METHOD[node.op]!]!();
       case "cast": {
-        const arg = ex(node.arg);
+        const arg = this.#at(["arg"], () => ex(node.arg));
         const target = typeOf(node.to);
         nodeType.set(node, target);
         if (arg.rt.kind === "enum" && node.to === "String") return arg.cast(t.String);
@@ -538,7 +679,7 @@ class Binder {
       }
       case "as": {
         // A type stated, not converted: the argument as it is, typed as the plan says (§5.5). A ledger entry.
-        const arg = ex(node.arg);
+        const arg = this.#at(["arg"], () => ex(node.arg));
         return new Ex(node, arg.grain, nodeType.get(node)!, false);
       }
       case "call":
@@ -546,9 +687,14 @@ class Binder {
         // A server function, held to the server's list that the catalog of the plan's tables has, or to the allow-list it was read
         // under (§3.1 rule 8, §5.5).
         checkFunction(node.fn, node.kind === "aggCall", this.#functions, allowedCalls.has(node));
-        return serverCall(node.fn, node.args.map((arg) => ex(arg)), node.kind === "aggCall", node.params.map((p) => ex(p)));
+        return serverCall(
+          node.fn,
+          node.args.map((arg, i) => this.#at(["args", i], () => ex(arg))),
+          node.kind === "aggCall",
+          node.params.map((p, i) => this.#at(["params", i], () => ex(p))),
+        );
       case "raw":
-        return rawFrom(node.parts.map((part) => (typeof part === "string" ? part : ex(part))));
+        return rawFrom(node.parts.map((part, i) => (typeof part === "string" ? part : this.#at(["parts", i], () => ex(part)))));
       case "case": {
         // Recognise `fillNull` (`when([[x.isNull(), fill]], x)`) so non-nullable `fill` yields a non-nullable result.
         if (
@@ -558,11 +704,15 @@ class Binder {
           node.branches[0]![0].op === "IS_NULL" &&
           (node.branches[0]![0].arg === node.otherwise || canonicalText(node.branches[0]![0].arg) === canonicalText(node.otherwise))
         ) {
-          const base = ex(node.otherwise);
-          return base.fillNull(ex(node.branches[0]![1], base));
+          const base = this.#at(["otherwise"], () => ex(node.otherwise!));
+          const fill = this.#at(["branches", 0, 1], () => ex(node.branches[0]![1], base));
+          return base.fillNull(fill);
         }
-        const branches = node.branches.map(([cond, val]) => [this.ex(cond, c, false), ex(val)] as const);
-        const otherwise = node.otherwise !== null ? ex(node.otherwise) : undefined;
+        const branches = node.branches.map(([cond, val], i) => [
+          this.#at(["branches", i, 0], () => this.ex(cond, c, false)),
+          this.#at(["branches", i, 1], () => ex(val)),
+        ] as const);
+        const otherwise = node.otherwise !== null ? this.#at(["otherwise"], () => ex(node.otherwise!)) : undefined;
         const made = when(branches, otherwise);
         if (node.otherwise === null && !SCALAR_KIND.test(made.rt.kind)) {
           return notYet(`Compiling when() without otherwise for ${made.rt.text || made.rt.kind}`);
@@ -570,15 +720,15 @@ class Binder {
         return made;
       }
       case "at": {
-        const base = ex(node.base);
+        const base = this.#at(["base"], () => ex(node.base));
         if (base.rt.kind === "any") {
-          this.ex(node.key, c, false);
+          this.#at(["key"], () => this.ex(node.key, c, false));
           return new Ex(node, base.grain, ANY, false);
         }
         if (base.rt.kind !== "map") return fail("E-TYPE", `at needs a Map, not ${base.rt.text || base.rt.kind}.`);
         const item = base.rt.item!;
         if (!SCALAR_KIND.test(item.kind)) return notYet(`Compiling at() on Map with non-scalar value ${item.text || item.kind}`);
-        const key = this.ex(node.key, c, false, base.rt.key);
+        const key = this.#at(["key"], () => this.ex(node.key, c, false, base.rt.key));
         if (base.rt.key!.kind !== "any" && key.rt.text !== base.rt.key!.text) {
           return fail("E-TYPE", `at key must be ${base.rt.key!.text}, not ${key.rt.text || key.rt.kind}.`);
         }
@@ -608,14 +758,14 @@ class Binder {
           }
           return this.ex(part, c, criterion, target);
         };
-        const keyExs = node.keys.map((k, i) => bindArg(k, dict.keys[i]!.rt));
-        const defEx = node.default ? bindArg(node.default, attr.rt) : undefined;
+        const keyExs = node.keys.map((k, i) => this.#at(["keys", i], () => bindArg(k, dict.keys[i]!.rt)));
+        const defEx = node.default ? this.#at(["default"], () => bindArg(node.default!, attr.rt)) : undefined;
         const checked = checkDictLookup(node.dictionary, node.attribute, keyExs, defEx, node.orNull === true, [[dict]]);
         this.dicts.set(node, { fullName: checked.fullName, attrRt: checked.attrRt, keyRts: checked.keyRts });
         return checked.ex;
       }
       case "builtin": {
-        const hay = ex(node.args[0]!);
+        const hay = this.#at(["args", 0], () => ex(node.args[0]!));
         const dyn = hay as unknown as Record<string, Call>;
         const [ns, method] = node.name.split(".") as [string, string | undefined];
         const litVal = (i: number) => (node.args[i] as Extract<Node, { kind: "lit" }>).value;
@@ -626,21 +776,21 @@ class Binder {
           return hay[node.name]();
         }
         if (node.name === "str.concat") {
-          const parts = node.args.slice(1).map((a) => ex(a));
+          const parts = node.args.slice(1).map((a, i) => this.#at(["args", i + 1], () => ex(a)));
           return dyn["str"]!["concat"]!(...parts);
         }
         if (node.name === "str.slice" || node.name === "bytes.slice") return dyn[ns]![method!]!(BigInt(litVal(1) as string), node.args[2] ? BigInt(litVal(2) as string) : undefined);
         if (node.name === "str.startsWith" || node.name === "str.contains" || node.name === "str.endsWith" || node.name === "str.like") {
           let needle = node.args[1]!;
           if (needle.kind === "param" && needle.type === undefined) { needle = Object.freeze({ ...needle, type: "String" }); nodeType.set(needle, t.String.rt); }
-          return stringTest(node.name, hay, ex(needle));
+          return stringTest(node.name, hay, this.#at(["args", 1], () => ex(needle)));
         }
         if (node.name === "arr.at") {
           if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.at needs an array, not ${hay.rt.text || hay.rt.kind}.`);
           if (hay.rt.kind === "array" && hay.rt.item!.kind !== "any" && !SCALAR_KIND.test(hay.rt.item!.kind)) return notYet(`Compiling arr.at() on Array of non-scalar ${hay.rt.item!.text || hay.rt.item!.kind}`);
           const idxArg = node.args[1]!;
           if (idxArg.kind === "lit" && idxArg.type === "Int64") return dyn["arr"]!["at"]!(BigInt(idxArg.value as string));
-          return dyn["arr"]!["at"]!(this.ex(idxArg, c, false));
+          return dyn["arr"]!["at"]!(this.#at(["args", 1], () => this.ex(idxArg, c, false)));
         }
         if (node.name === "arr.sum" || node.name === "arr.distinct" || node.name === "arr.sort" || node.name === "arr.flatten") {
           if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `${node.name} needs an array, not ${hay.rt.text || hay.rt.kind}.`);
@@ -649,7 +799,7 @@ class Binder {
         if (node.name === "arr.contains") {
           if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.contains needs an array, not ${hay.rt.text || hay.rt.kind}.`);
           const item = hay.rt.item ?? ANY;
-          const val = this.ex(node.args[1]!, c, false, item);
+          const val = this.#at(["args", 1], () => this.ex(node.args[1]!, c, false, item));
           if (item.kind !== "any" && val.rt.text !== item.text) return fail("E-TYPE", `arr.contains value must be ${item.text}, not ${val.rt.text || val.rt.kind}.`);
           return new Ex(node, hay.grain, t.Bool.rt, false);
         }
@@ -659,7 +809,7 @@ class Binder {
           return dyn["arr"]![method!]!((elem: Ex) => {
             const prev = this.#vars.get(paramName);
             this.#vars.set(paramName, elem);
-            try { return this.ex(lam.body, c, false); } finally { if (prev === undefined) this.#vars.delete(paramName); else this.#vars.set(paramName, prev); }
+            try { return this.#at(["args", 1, "body"], () => this.ex(lam.body, c, false)); } finally { if (prev === undefined) this.#vars.delete(paramName); else this.#vars.set(paramName, prev); }
           });
         }
         if (node.name === "jsonPath") {
@@ -672,7 +822,7 @@ class Binder {
         if (node.name === "dt.diff") {
           if (hay.rt.kind === "any") return fail("E-TYPE", `dt.diff needs a known date or time type; call .as(...) on the expression first (§6.2).`);
           const rhs = node.args[1]!;
-          const other = untyped(rhs) ? this.#use(rhs, hay.rt, criterion) : this.ex(rhs, c, false, hay.rt);
+          const other = this.#at(["args", 1], () => (untyped(rhs) ? this.#use(rhs, hay.rt, criterion) : this.ex(rhs, c, false, hay.rt)));
           return dyn["dt"]!["diff"]!(other, node.options.unit);
         }
         if (/^dt\.(year|month|day|hour|minute|second|floor)$/.test(node.name) || node.name === "plus" || node.name === "minus") {
@@ -709,8 +859,8 @@ class Binder {
       case "decimalDiv": {
         // The node states what `div` works out from the types: a quotient the builders did not write, at another scale or
         // of no decimal at all, is not one this version compiles. Either rounding is: the contracts name two (S13).
-        const num = ex(node.num);
-        const made = num.div(ex(node.den, num));
+        const num = this.#at(["num"], () => ex(node.num));
+        const made = num.div(this.#at(["den"], () => ex(node.den, num)));
         if (made.node.kind !== "decimalDiv") return fail("E-TYPE", `decimalDiv requires at least one Decimal operand and no Float operands (got ${num.rt.text || num.rt.kind}, whose quotient is Float64; S13, S14).`);
         if (made.node.scale !== node.scale) return notYet(`Compiling decimalDiv with scale ${node.scale} (operands imply scale ${made.node.scale})`);
         return made;
@@ -723,24 +873,31 @@ class Binder {
           node.lhs.op === "GTE" && (node.rhs.op === "LTE" || node.rhs.op === "LT") &&
           node.lhs.lhs === node.rhs.lhs && !untyped(node.lhs.lhs)
         ) {
-          const a = ex(node.lhs.lhs);
-          const side = (half: Extract<Node, { kind: "bin" }>): Ex => {
+          const lhsBin = node.lhs;
+          const rhsBin = node.rhs;
+          const a = this.#at(["lhs", "lhs"], () => ex(lhsBin.lhs));
+          const side = (half: Extract<Node, { kind: "bin" }>, key: "lhs" | "rhs"): Ex => {
             for (const part of [half.lhs, half.rhs]) if (part.kind === "param") this.compared.add(part.name);
-            return (a as unknown as Call)[METHOD[half.op]!]!(untyped(half.rhs) ? this.#use(half.rhs, a.rt, criterion) : ex(half.rhs, a));
+            const rhs = this.#at([key, "rhs"], () => (untyped(half.rhs) ? this.#use(half.rhs, a.rt, criterion) : ex(half.rhs, a)));
+            return this.#at([key], () => (a as unknown as Call)[METHOD[half.op]!]!(rhs));
           };
-          return side(node.lhs).and(side(node.rhs));
+          return side(lhsBin, "lhs").and(side(rhsBin, "rhs"));
         }
         // An untyped parameter takes the type of what it is compared with (S25). Only a plan that arrived as data has one on the left.
         const compared = /^(EQ|NEQ|[LG]TE?)$/.test(node.op);
         const eqOp = node.op === "EQ" || node.op === "NEQ";
         if (compared) for (const side of [node.lhs, node.rhs]) if (side.kind === "param") this.compared.add(side.name);
         if (compared && untyped(node.lhs)) {
-          const rhs = ex(node.rhs);
-          return (rhs as unknown as Call)[METHOD[TURNED[node.op] ?? node.op]!]!(this.#use(node.lhs, rhs.rt, criterion, false, eqOp ? this.#obsOf(node.rhs) : undefined));
+          const lhsParam = node.lhs;
+          const rhs = this.#at(["rhs"], () => ex(node.rhs));
+          const lhs = this.#at(["lhs"], () => this.#use(lhsParam, rhs.rt, criterion, false, eqOp ? this.#obsOf(node.rhs) : undefined));
+          return (rhs as unknown as Call)[METHOD[TURNED[node.op] ?? node.op]!]!(lhs);
         }
-        const lhs = ex(node.lhs);
+        const lhs = this.#at(["lhs"], () => ex(node.lhs));
         const lhsObs = eqOp ? this.#obsOf(node.lhs) : undefined;
-        const rhs = compared && untyped(node.rhs) ? this.#use(node.rhs, lhs.rt, criterion, false, lhsObs) : ex(node.rhs, lhs, lhsObs);
+        const rhs = this.#at(["rhs"], () =>
+          compared && untyped(node.rhs) ? this.#use(node.rhs, lhs.rt, criterion, false, lhsObs) : ex(node.rhs, lhs, lhsObs),
+        );
         const made = (lhs as unknown as Call)[METHOD[node.op]!]!(rhs);
         if (
           this.#advice &&
@@ -770,21 +927,27 @@ class Binder {
       }
       case "in": {
         for (const value of node.values) if (value.kind === "param") this.compared.add(value.name);
-        const arg = ex(node.arg);
+        const arg = this.#at(["arg"], () => ex(node.arg));
         const argObs = this.#obsOf(node.arg);
         const [first] = node.values;
-        if (first && untyped(first) && first.many && node.values.length === 1) return arg.isIn(this.#use(first, arg.rt, criterion, true, argObs));
+        if (first && untyped(first) && first.many && node.values.length === 1) return arg.isIn(this.#at(["values", 0], () => this.#use(first, arg.rt, criterion, true, argObs)));
         // Each value is compared with the argument, so it meets what a comparison meets.
-        for (const value of node.values) if (untyped(value)) this.#use(value, arg.rt, criterion, false, argObs); else arg.eq(ex(value, arg, argObs));
+        for (let i = 0; i < node.values.length; i++) {
+          const value = node.values[i]!;
+          this.#at(["values", i], () => {
+            if (untyped(value)) this.#use(value, arg.rt, criterion, false, argObs);
+            else arg.eq(ex(value, arg, argObs));
+          });
+        }
         return arg.isIn([]);
       }
       case "agg": {
         // The condition first: it is written first.
-        const where = node.where && this.ex(node.where, c, true);
-        const [arg, other] = node.args.map((part) => ex(part));
+        const where = node.where && this.#at(["where"], () => this.ex(node.where!, c, true));
+        const [arg, other] = node.args.map((part, i) => this.#at(["args", i], () => ex(part)));
         const { p, ddof, minCount, orderBy, halflife, approx } = node.options;
         // An order, where one was written: it is held to the frame's uniqueness evidence before any lowering is (S1).
-        const order = orderBy && { orderBy: orderBy.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls, ...(key.collate === undefined ? {} : { collate: key.collate }) })) };
+        const order = orderBy && { orderBy: orderBy.map((key, i) => ({ by: this.#at(["options", "orderBy", i, "expr"], () => ex(key.expr)), dir: key.dir, nulls: key.nulls, ...(key.collate === undefined ? {} : { collate: key.collate }) })) };
         const made =
           RANKED.test(node.kernel) ? ranking(node.kernel as "rank", order)
           : !arg ? count()
@@ -823,21 +986,24 @@ class Binder {
       // What depends on the order of rows is rebuilt so that its order is held to the frame's evidence (S1, L7). None of it
       // has a lowering yet: the check of lowerings that follows refuses it by name.
       case "shift": {
-        const arg = ex(node.arg);
+        const arg = this.#at(["arg"], () => ex(node.arg));
         if (arg.rt.kind !== "any" && !SCALAR_KIND.test(arg.rt.kind)) {
           return notYet(`Compiling shift() on ${arg.rt.text || arg.rt.kind}`, "ClickHouse cannot make an array, map or tuple NULL past the edge of a partition.");
         }
-        return arg.shift(node.n, { by: node.by.map((key) => ex(key)), orderBy: sorted(node.orderBy) });
+        return arg.shift(node.n, {
+          by: node.by.map((key, i) => this.#at(["by", i], () => ex(key))),
+          orderBy: sorted(node.orderBy, ["orderBy"]),
+        });
       }
       case "window": {
         const { scope } = node;
-        const body = ex(node.body) as unknown as Scoped;
-        const by = scope.by.map((key) => ex(key));
+        const body = this.#at(["body"], () => ex(node.body)) as unknown as Scoped;
+        const by = scope.by.map((key, i) => this.#at(["scope", "by", i], () => ex(key)));
         if (scope.kind === "over") return body.over({ by, support: scope.support });
-        if (scope.kind === "cum") return body.cum({ by, orderBy: sorted(scope.orderBy), support: scope.support });
+        if (scope.kind === "cum") return body.cum({ by, orderBy: sorted(scope.orderBy, ["scope", "orderBy"]), support: scope.support });
         const { frame } = scope;
         if (frame.kind === "time") {
-          const on = ex(frame.on);
+          const on = this.#at(["scope", "frame", "on"], () => ex(frame.on));
           if (on.rt.kind !== "time" && on.rt.kind !== "date" && on.rt.kind !== "any") {
             fail("E-TYPE", `Time-based roll() requires a date or time column for 'on', not ${on.rt.text || on.rt.kind}.`);
           }
@@ -854,77 +1020,117 @@ class Binder {
           }
           return body.roll({ window: `${frame.length.ns}ns`, on, closed: frame.closed, by, minPeriods: scope.minPeriods, support: scope.support });
         }
-        return body.roll({ rows: frame.n, orderBy: sorted(frame.orderBy), by, minPeriods: scope.minPeriods, support: scope.support });
+        return body.roll({ rows: frame.n, orderBy: sorted(frame.orderBy, ["scope", "frame", "orderBy"]), by, minPeriods: scope.minPeriods, support: scope.support });
       }
       default:
         return notYet(`Compiling ${node.kind}`);
     }
-    function sorted(keys: readonly SortKey[]): unknown[] {
-      return keys.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls, ...(key.collate === undefined ? {} : { collate: key.collate }) }));
-    }
   }
 
   /** The frame a plan comes to. A loop down to the table and back up, so a long chain costs no stack (L13). */
-  frame(root: PlanNode): Fr {
+  frame(root: PlanNode, basePlace: Place = ROOT_PLACE): Fr {
     const chain: PlanNode[] = [];
+    const places: Place[] = [];
     let node = root;
+    let curPlace = basePlace;
     // A join or as-of join is on the chain of its left side and a union on its first input, as the printer reads it; other branches are chains of their own.
-    for (; "source" in node || node.kind === "join" || node.kind === "asofJoin" || node.kind === "union"; node = "source" in node ? node.source : node.kind === "join" || node.kind === "asofJoin" ? node.left : node.inputs[0]!) chain.push(node);
-    let cols: readonly Col[];
-    const emptyNs = Object.freeze(Object.create(null)) as Fr["c"];
-    if (node.kind === "scan") {
-      const found = this.#sources.get(sourceKey(node.database, node.table));
-      if (!found) return fail("E-NAME", `No schema found for table ${node.database}.${node.table}.`);
-      cols = found;
-    } else if (node.kind === "view") {
-      for (const [, expr] of node.args) this.ex(expr, emptyNs, false);
-      cols = Object.freeze([]);
-    } else if (node.kind === "inline") {
-      cols = Object.freeze(node.columns.map(([colName, typeStr]) => Object.freeze({ name: colName, rt: typeOf(typeStr) })));
-      const tupleType = `Array(Tuple(${node.columns.map(([, typeStr]) => typeStr).join(", ")}))`;
-      this.inlineParams.set(node.param, tupleType);
-    } else if (node.kind === "rawQuery") {
-      for (const part of node.parts) if (typeof part !== "string") this.ex(part, emptyNs, false);
-      cols = this.#sources.get(rawQuerySourceKey(node.parts)) ?? Object.freeze([]);
-    } else {
-      return notYet(`Compiling ${(node as { kind: string }).kind}()`);
+    for (; "source" in node || node.kind === "join" || node.kind === "asofJoin" || node.kind === "union";) {
+      chain.push(node);
+      places.push(curPlace);
+      if ("source" in node) {
+        node = node.source;
+        curPlace = stepPlace(curPlace, "source");
+      } else if (node.kind === "join" || node.kind === "asofJoin") {
+        node = node.left;
+        curPlace = stepPlace(curPlace, "left");
+      } else {
+        node = node.inputs[0]!;
+        curPlace = stepPlace(stepPlace(curPlace, "inputs"), 0);
+      }
     }
-    let frame = new Fr(node, cols, this.#sources, NONE);
-    const recordSeen = (at: PlanNode, fr: Fr): void => {
-      const proof = proofOf(fr);
-      this.seen.frames.set(at, fr.cols);
-      this.seen.facts.set(at, factsOf(fr));
-      this.seen.proofs.set(at, proof);
-      if (proof.uniqueOrdered) for (const n of proof.uniqueOrdered) this.uniqueOrdered.add(n);
-    };
-    recordSeen(node, frame);
+    const prevVerb = this.#verb;
+    const prevPlace = this.#place;
     const savedOrigins = this.#curOrigins;
-    let atOrigins = this.#advice ? scanOrigins(node, this.#sources) : undefined;
-    if (atOrigins) this.#origins.set(node, atOrigins);
     try {
-      for (let next = chain.pop(); next; next = chain.pop()) {
+      this.#verb = 0;
+      this.#place = curPlace;
+      let cols: readonly Col[];
+      const emptyNs = Object.freeze(Object.create(null)) as Fr["c"];
+      try {
+        if (node.kind === "scan") {
+          const found = this.#sources.get(sourceKey(node.database, node.table));
+          if (!found) return fail("E-NAME", `No schema found for table ${node.database}.${node.table}.`);
+          cols = found;
+        } else if (node.kind === "view") {
+          for (let i = 0; i < node.args.length; i++) {
+            this.#at(["args", i], () => this.ex(node.args[i]![1], emptyNs, false));
+          }
+          cols = Object.freeze([]);
+        } else if (node.kind === "inline") {
+          cols = Object.freeze(node.columns.map(([colName, typeStr]) => Object.freeze({ name: colName, rt: typeOf(typeStr) })));
+          const tupleType = `Array(Tuple(${node.columns.map(([, typeStr]) => typeStr).join(", ")}))`;
+          this.inlineParams.set(node.param, tupleType);
+        } else if (node.kind === "rawQuery") {
+          for (let i = 0; i < node.parts.length; i++) {
+            const part = node.parts[i]!;
+            if (typeof part !== "string") this.#at(["parts", i], () => this.ex(part, emptyNs, false));
+          }
+          cols = this.#sources.get(rawQuerySourceKey(node.parts)) ?? Object.freeze([]);
+        } else {
+          return notYet(`Compiling ${(node as { kind: string }).kind}()`);
+        }
+      } catch (err) {
+        attachErrorLocation(err, 0, placePath(this.#place));
+        throw err;
+      }
+      let frame = new Fr(node, cols, this.#sources, NONE);
+      const recordSeen = (at: PlanNode, fr: Fr): void => {
+        const proof = proofOf(fr);
+        this.seen.frames.set(at, fr.cols);
+        this.seen.facts.set(at, factsOf(fr));
+        this.seen.proofs.set(at, proof);
+        if (proof.uniqueOrdered) for (const n of proof.uniqueOrdered) this.uniqueOrdered.add(n);
+      };
+      recordSeen(node, frame);
+      let atOrigins = this.#advice ? scanOrigins(node, this.#sources) : undefined;
+      if (atOrigins) this.#origins.set(node, atOrigins);
+      for (let stepVerb = 1; chain.length > 0; stepVerb++) {
+        const next = chain.pop()!;
+        const nextPlace = places.pop()!;
         this.#curOrigins = atOrigins;
-        frame = this.#step(frame, next);
+        this.#verb = stepVerb;
+        this.#place = nextPlace;
+        try {
+          frame = this.#step(frame, next, nextPlace);
+        } catch (err) {
+          attachErrorLocation(err, stepVerb, placePath(this.#place));
+          throw err;
+        }
+        const stepProof = proofOf(frame);
+        if (stepProof.refused) attachErrorLocation(stepProof.refused, stepVerb, placePath(nextPlace));
         recordSeen(next, frame);
         if (atOrigins) {
           atOrigins = stepOrigins(next, atOrigins, (sub) => this.#origins.get(sub) ?? new Map());
           this.#origins.set(next, atOrigins);
         }
       }
+      return frame;
     } finally {
       this.#curOrigins = savedOrigins;
+      this.#verb = prevVerb;
+      this.#place = prevPlace;
     }
-    return frame;
   }
 
-  #step(frame: Fr, node: PlanNode): Fr {
+  #step(frame: Fr, node: PlanNode, nodePlace: Place): Fr {
     const ex = (part: Node, criterion = false): Ex => this.ex(part, frame.c, criterion);
-    const record = (named: readonly Named[]) => () => listed(named.map(([name, part]) => [name, ex(part)]));
+    const record = (named: readonly Named[], field: "exprs" | "keys" | "measures") => () =>
+      listed(named.map(([name, part], i) => [name, this.#at([field, i, 1], () => ex(part))]));
     switch (node.kind) {
       case "filter":
-        return frame.filter(...node.predicates.map((predicate) => ex(predicate, true)));
+        return frame.filter(...node.predicates.map((predicate, i) => this.#at(["predicates", i], () => ex(predicate, true))));
       case "project": {
-        const made = node.mode === "select" ? frame.select(record(node.exprs)) : frame.assign(record(node.exprs));
+        const made = node.mode === "select" ? frame.select(record(node.exprs, "exprs")) : frame.assign(record(node.exprs, "exprs"));
         return after(frame, node, made.cols);
       }
       case "drop": return frame.drop(...node.names);
@@ -932,8 +1138,8 @@ class Binder {
       case "aggregate": {
         if (node.bucket) {
           const b = node.bucket;
-          if (b.on.kind !== "col") fail("E-TYPE", "resample needs a column for on.");
-          const onCol = ex(b.on);
+          if (b.on.kind !== "col") return this.#at(["bucket", "on"], () => fail("E-TYPE", "resample needs a column for on."));
+          const onCol = this.#at(["bucket", "on"], () => ex(b.on));
           const fillOpt = b.fill.stalenessCap ? { policy: b.fill.policy, stalenessCap: durationText(b.fill.stalenessCap) } : b.fill.policy;
           const stepText = durationText(b.every);
           if (b.every.kind === "fixed") {
@@ -959,26 +1165,32 @@ class Binder {
               ...(b.tz !== undefined ? { tz: b.tz } : {}),
               label: b.label,
               fill: fillOpt,
-            }).agg(record(node.measures));
+            }).agg(record(node.measures, "measures"));
             checkCap(resampled.cols.slice(1 + node.keys.length));
             return after(frame, node, resampled.cols);
           }
-          const bucketOnly = frame.resample(stepText, { on: b.on.name, ...(b.tz !== undefined ? { tz: b.tz } : {}), label: b.label, fill: fillOpt }).agg(record(node.measures));
-          const keys = frame.select(record(node.keys)).cols;
+          const bucketOnly = frame.resample(stepText, { on: b.on.name, ...(b.tz !== undefined ? { tz: b.tz } : {}), label: b.label, fill: fillOpt }).agg(record(node.measures, "measures"));
+          const keys = frame.select(record(node.keys, "keys")).cols;
           const measures = bucketOnly.cols.slice(1);
           checkCap(measures);
           return after(frame, node, [bucketOnly.cols[0]!, ...keys, ...measures]);
         }
         // The keys are row expressions and the measures reductions, each named once among them all.
-        const keys = node.keys.length ? frame.select(record(node.keys)).cols : [];
+        const keys = node.keys.length ? frame.select(record(node.keys, "keys")).cols : [];
         // Typed in their groups where there is no bucket: what a measure may be rests on the keys, a level
         // summed at one instant among them (decision 0057). The roles of the result are `after`'s.
         const grouped = node.keys.length > 0;
-        const measures = !node.measures.length && keys.length ? [] : grouped ? frame.groupBy(record(node.keys)).agg(record(node.measures)).cols.slice(node.keys.length) : frame.agg(record(node.measures)).cols;
+        const measures = !node.measures.length && keys.length ? [] : grouped ? frame.groupBy(record(node.keys, "keys")).agg(record(node.measures, "measures")).cols.slice(node.keys.length) : frame.agg(record(node.measures, "measures")).cols;
         return after(frame, node, [...keys, ...measures]);
       }
       case "distinct": return frame.distinct();
-      case "sort": return frame.sortBy(...node.keys.map((key) => ({ by: ex(key.expr), dir: key.dir, nulls: key.nulls, ...(key.collate === undefined ? {} : { collate: key.collate }) })));
+      case "sort":
+        return frame.sortBy(...node.keys.map((key, i) => ({
+          by: this.#at(["keys", i, "expr"], () => ex(key.expr)),
+          dir: key.dir,
+          nulls: key.nulls,
+          ...(key.collate === undefined ? {} : { collate: key.collate }),
+        })));
       case "limit": {
         if (this.#advice && !limitTotal(proofOf(frame), factsOf(frame))) {
           this.#advice.push(Object.freeze({
@@ -1037,7 +1249,7 @@ class Binder {
         return made;
       }
       case "join": {
-        const right = this.frame(node.right);
+        const right = this.frame(node.right, stepPlace(nodePlace, "right"));
         const where = (leftNs: Fr["c"], rightNs: Fr["c"]): Ex[] => {
           this.#sides = { left: leftNs, right: rightNs };
           const prevSideOrigins = this.#sideOrigins;
@@ -1045,7 +1257,7 @@ class Binder {
             this.#sideOrigins = { left: this.#curOrigins, right: this.#origins.get(node.right) ?? new Map() };
           }
           try {
-            return node.where.map((one) => this.ex(one, leftNs, true));
+            return node.where.map((one, i) => this.#at(["where", i], () => this.ex(one, leftNs, true)));
           } finally {
             this.#sides = undefined;
             this.#sideOrigins = prevSideOrigins;
@@ -1085,7 +1297,7 @@ class Binder {
         return joined;
       }
       case "asofJoin": {
-        const right = this.frame(node.right);
+        const right = this.frame(node.right, stepPlace(nodePlace, "right"));
         const rightOnly = <T>(fn: () => T): T => {
           this.#sides = { left: frame.c, right: right.c };
           try {
@@ -1100,14 +1312,16 @@ class Binder {
           const boundKeys = rightOnly(() =>
             node.tieBreak === "unique"
               ? []
-              : node.tieBreak.map((k) => {
-                  if (sidesOf(k.expr).has("left")) fail("E-NAME", "asofJoin tieBreak may only reference columns of the right side.");
-                  const by = this.ex(k.expr, right.c, false);
-                  if (k.collate !== undefined && by.rt.kind !== "string" && by.rt.kind !== "any") {
-                    fail("E-TYPE", `collate (${JSON.stringify(k.collate)}) requires a String sort key, not ${by.rt.text || by.rt.kind} (S19).`);
-                  }
-                  return { by, dir: k.dir, nulls: k.nulls, ...(k.collate === undefined ? {} : { collate: k.collate }) };
-                }),
+              : node.tieBreak.map((k, i) =>
+                  this.#at(["tieBreak", i], () => {
+                    if (sidesOf(k.expr).has("left")) fail("E-NAME", "asofJoin tieBreak may only reference columns of the right side.");
+                    const by = this.#at(["expr"], () => this.ex(k.expr, right.c, false));
+                    if (k.collate !== undefined && by.rt.kind !== "string" && by.rt.kind !== "any") {
+                      fail("E-TYPE", `collate (${JSON.stringify(k.collate)}) requires a String sort key, not ${by.rt.text || by.rt.kind} (S19).`);
+                    }
+                    return { by, dir: k.dir, nulls: k.nulls, ...(k.collate === undefined ? {} : { collate: k.collate }) };
+                  }),
+                ),
           );
           if (boundKeys.some((k) => k.collate !== undefined)) {
             notYet("Compiling asofJoin() with collate in tieBreak", "ClickHouse argMax/argMin tuple ordering does not support COLLATE (S19).");
@@ -1129,10 +1343,12 @@ class Binder {
           ? {
               as: node.validate.statusAs,
               valid: () =>
-                rightOnly(() => {
-                  if (sidesOf(node.validate!.valid).has("left")) fail("E-NAME", "asofJoin validateMatch may only reference columns of the right side.");
-                  return this.ex(node.validate!.valid, right.c, true);
-                }),
+                rightOnly(() =>
+                  this.#at(["validate", "valid"], () => {
+                    if (sidesOf(node.validate!.valid).has("left")) fail("E-NAME", "asofJoin validateMatch may only reference columns of the right side.");
+                    return this.ex(node.validate!.valid, right.c, true);
+                  }),
+                ),
             }
           : undefined;
         const builtAsof = frame.asofJoin(right, {
@@ -1169,12 +1385,19 @@ class Binder {
         return joined;
       }
       case "latestBy": {
-        const keyNames = node.key.map((k) => {
-          if (k.kind !== "col") fail("E-TYPE", "latestBy key must be a column name.");
-          this.ex(k, frame.c, false);
-          return k.name;
-        });
-        const orderKeys = node.orderBy.map((k) => ({ by: this.ex(k.expr, frame.c, false), dir: k.dir, nulls: k.nulls, ...(k.collate === undefined ? {} : { collate: k.collate }) }));
+        const keyNames = node.key.map((k, i) =>
+          this.#at(["key", i], () => {
+            if (k.kind !== "col") fail("E-TYPE", "latestBy key must be a column name.");
+            this.ex(k, frame.c, false);
+            return k.name;
+          }),
+        );
+        const orderKeys = node.orderBy.map((k, i) => ({
+          by: this.#at(["orderBy", i, "expr"], () => this.ex(k.expr, frame.c, false)),
+          dir: k.dir,
+          nulls: k.nulls,
+          ...(k.collate === undefined ? {} : { collate: k.collate }),
+        }));
         if (!orderKeys.length) fail("E-TYPE", "latestBy() requires at least one orderBy key.");
         for (let i = 1; i < orderKeys.length; i++) {
           const k = orderKeys[i]!;
@@ -1206,7 +1429,8 @@ class Binder {
       case "explode":
         return frame.explode(node.column, { as: node.as, outer: node.outer });
       case "union": {
-        const others = node.inputs.slice(1).map((inp) => this.frame(inp));
+        const inputsPlace = stepPlace(nodePlace, "inputs");
+        const others = node.inputs.slice(1).map((inp, i) => this.frame(inp, stepPlace(inputsPlace, i + 1)));
         return frame.union(...others);
       }
       default: return notYet(`Compiling ${node.kind}()`);
@@ -1223,7 +1447,7 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
   compiles(root, true);
   placesWindows(root);
   const binder = new Binder(sources, advice, extraDicts);
-  const frame = binder.frame(root);
+  const frame = runWithBinderLocation(() => binder.frame(root));
   // An order that is not total, a law that is not proved (spec §8.3, §8.4); then what has no lowering yet, by name.
   const proof = proofOf(frame);
   if (proof.refused) throw proof.refused;
@@ -1250,24 +1474,30 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
   for (const [name, info] of user) {
     const value = bindings.get(name);
     const what = `Parameter ${JSON.stringify(name)}`;
-    if (value === null) fail("E-TYPE", `Cannot bind null to parameter ${JSON.stringify(name)}; test for NULL with isNull() instead (S26).`);
-    if (value === undefined) {
-      // Bound to `undefined`, an optional parameter is omitted here. Left unbound, it is omitted or not by whoever runs the query.
-      if (info.optional && bindings.has(name)) omitted.add(name);
-      else {
-        if (info.optional) flagged.add(name);
-        unbound.push({ name, type: info.type, required: !info.optional, many: info.many });
+    const loc = binder.paramAt.get(name);
+    try {
+      if (value === null) fail("E-TYPE", `Cannot bind null to parameter ${JSON.stringify(name)}; test for NULL with isNull() instead (S26).`);
+      if (value === undefined) {
+        // Bound to `undefined`, an optional parameter is omitted here. Left unbound, it is omitted or not by whoever runs the query.
+        if (info.optional && bindings.has(name)) omitted.add(name);
+        else {
+          if (info.optional) flagged.add(name);
+          unbound.push({ name, type: info.type, required: !info.optional, many: info.many });
+        }
+      } else if (info.many) {
+        if (!Array.isArray(value)) fail("E-TYPE", `${what} expects an array of values.`);
+        const items = (value as unknown[]).map((item) => canonical(item, info.rt, what));
+        for (const item of items) noNaN(item, info.rt, `Element of parameter ${JSON.stringify(name)}`);
+        params.push({ name, type: info.type, value: info.rt.kind === "float" ? bothZeros(items as string[]) : items });
+      } else {
+        params.push({ name, type: info.type, value: canonical(value, info.rt, what) });
+        if (binder.compared.has(name)) noNaN(params.at(-1)!.value, info.rt, what);
       }
-    } else if (info.many) {
-      if (!Array.isArray(value)) fail("E-TYPE", `${what} expects an array of values.`);
-      const items = (value as unknown[]).map((item) => canonical(item, info.rt, what));
-      for (const item of items) noNaN(item, info.rt, `Element of parameter ${JSON.stringify(name)}`);
-      params.push({ name, type: info.type, value: info.rt.kind === "float" ? bothZeros(items as string[]) : items });
-    } else {
-      params.push({ name, type: info.type, value: canonical(value, info.rt, what) });
-      if (binder.compared.has(name)) noNaN(params.at(-1)!.value, info.rt, what);
+      if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value, binder.paramObs.get(name));
+    } catch (err) {
+      attachErrorLocation(err, loc?.verb, loc && placePath(loc.place));
+      throw err;
     }
-    if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value, binder.paramObs.get(name));
   }
   if (advice) {
     for (const entry of proof.entries) {

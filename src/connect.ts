@@ -27,6 +27,7 @@ import type {
   ResultColumn,
   ResultMeta,
   RoleOverlay,
+  SourceMapEntry,
   Table as ResultTable,
   TableName,
   Transport,
@@ -52,9 +53,9 @@ import { buildResolvedDictionaries, catalog as buildCatalog, specOf, versionOf }
 import { paramName } from "./classify.ts";
 import { getArrowCodec } from "./codec.ts";
 import { inferRoles } from "./infer.ts";
-import { ChdfError, fail, notYet } from "./errors.ts";
+import { ChdfError, attachErrorLocation, fail, notYet } from "./errors.ts";
 import { lawText } from "./evidence.ts";
-import { attachRequestLimits, failResultBytesBudget, failResultRowsBudget, randomQueryId } from "./http-wire.ts";
+import { attachRequestLimits, failResultBytesBudget, failResultRowsBudget, mapServerErrorLocation, randomQueryId } from "./http-wire.ts";
 import { Ex, Placeholder, dictGetImpl, lit, row, type Node } from "./expr.ts";
 import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
 import { Fr, Table, UnopenedTable, attachFrame, boundFrame, cacheOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
@@ -458,16 +459,51 @@ function sortingKeyHint(frame: Fr, snapshot: CatalogSnapshot): string {
 
 const SERVER_BUDGET_CODES = new Set([158, 159, 307, 396]);
 
-function enrichBudgetError(err: unknown, frame: Fr, snapshot: CatalogSnapshot): never {
-  if (err instanceof ChdfError && err.code === "E-SERVER" && err.server && SERVER_BUDGET_CODES.has(err.server.code)) {
-    throw new ChdfError("E-SERVER", err.message, {
-      server: err.server,
-      ...(err.httpStatus !== undefined ? { httpStatus: err.httpStatus } : {}),
-      retryable: false,
-      suggestion: sortingKeyHint(frame, snapshot),
-    });
+function enrichBudgetError(err: unknown, frame: Fr, snapshot: CatalogSnapshot, query?: CompiledQuery): never {
+  if (err instanceof ChdfError && err.code === "E-SERVER") {
+    if (err.verb === undefined && query) {
+      const loc = mapServerErrorLocation(err.message, query);
+      if (loc) attachErrorLocation(err, loc.verb, loc.path);
+    }
+    if (err.server && SERVER_BUDGET_CODES.has(err.server.code)) {
+      throw new ChdfError("E-SERVER", err.message, {
+        server: err.server,
+        ...(err.verb !== undefined ? { verb: err.verb } : {}),
+        ...(err.path !== undefined ? { path: err.path } : {}),
+        ...(err.httpStatus !== undefined ? { httpStatus: err.httpStatus } : {}),
+        retryable: false,
+        suggestion: sortingKeyHint(frame, snapshot),
+      });
+    }
   }
   throw err;
+}
+
+function wrappedCompiledQuery(
+  compiled: Compiled,
+  prefix: string,
+  suffix: string,
+  settings: readonly (readonly [string, string])[],
+): CompiledQuery {
+  const sqlText = `${prefix}${compiled.sql}${suffix}`;
+  let shifted: readonly SourceMapEntry[] | undefined;
+  return {
+    ...compiled,
+    sql: sqlText,
+    wireSql: `${sqlText} FORMAT RowBinaryWithNamesAndTypes`,
+    codec: "row_binary",
+    settings,
+    get map(): readonly SourceMapEntry[] {
+      return (shifted ??= Object.freeze(
+        compiled.map.map((entry) =>
+          Object.freeze({
+            ...entry,
+            range: Object.freeze([entry.range[0] + prefix.length, entry.range[1] + prefix.length] as const),
+          }),
+        ),
+      ));
+    },
+  } as unknown as CompiledQuery;
 }
 
 function allLeafTablesKnownUnder(root: PlanNode, snapshot: CatalogSnapshot, bound: number): boolean {
@@ -769,7 +805,7 @@ export function buildConnection(
       );
       return { response, bytes };
     } catch (err) {
-      enrichBudgetError(err, frame, snapshot);
+      enrichBudgetError(err, frame, snapshot, query);
     }
   };
 
@@ -887,7 +923,7 @@ export function buildConnection(
       try {
         response = await transport.execute(req);
       } catch (err) {
-        enrichBudgetError(err, frame, snapshot);
+        enrichBudgetError(err, frame, snapshot, query);
       }
 
       let serverProgressSeen = false;
@@ -930,7 +966,7 @@ export function buildConnection(
         if (progressTask) await progressTask;
         if (hasProgressErr) throw progressErr;
       } catch (err) {
-        enrichBudgetError(err, frame, snapshot);
+        enrichBudgetError(err, frame, snapshot, query);
       }
 
       const meta = makeMetaShared(queryId, frame, compiled, responseMeta.get(response));
@@ -1074,7 +1110,7 @@ export function buildConnection(
         try {
           response = await transport.execute(req);
         } catch (err) {
-          enrichBudgetError(err, frame, snapshot);
+          enrichBudgetError(err, frame, snapshot, execQuery);
         }
         const meta = makeMetaShared(queryId, frame, compiled, responseMeta.get(response));
 
@@ -1119,7 +1155,7 @@ export function buildConnection(
               }
             }
           } catch (err) {
-            enrichBudgetError(err, frame, snapshot);
+            enrichBudgetError(err, frame, snapshot, execQuery);
           }
           decoder.finish();
           if (progressTask) await progressTask;
@@ -1134,7 +1170,7 @@ export function buildConnection(
           if (progressTask) await progressTask;
           if (hasProgressErr) throw progressErr;
         } catch (err) {
-          enrichBudgetError(err, frame, snapshot);
+          enrichBudgetError(err, frame, snapshot, execQuery);
         }
         const table = decodeVerified(response, bytes, meta, expectedCols, budget.maxResultRows);
         if (!serverProgressSeen) {
@@ -1404,8 +1440,7 @@ export function buildConnection(
       if (top > 0 && core.kind !== "opaque") exprs.push(`topK(${top}, ${loadFactor}, 'counts')(${ref}) AS \`_chdf_top_${i}\``);
     });
 
-    const sqlText = `SELECT ${exprs.join(", ")} FROM (${compiled.sql}) AS _chdf_d`;
-    const execQuery: CompiledQuery = { ...compiled, sql: sqlText, wireSql: `${sqlText} FORMAT RowBinaryWithNamesAndTypes`, codec: "row_binary", settings } as unknown as CompiledQuery;
+    const execQuery = wrappedCompiledQuery(compiled, `SELECT ${exprs.join(", ")} FROM (`, ") AS _chdf_d", settings);
 
     return runCachedDiscovery(
       describeCache, frameCache, cacheKey, Date.parse(nowIso), opts,
@@ -1557,8 +1592,7 @@ export function buildConnection(
       }
     });
 
-    const sqlText = `SELECT ${exprs.join(", ")} FROM (${compiled.sql}) AS _chdf_o`;
-    const execQuery: CompiledQuery = { ...compiled, sql: sqlText, wireSql: `${sqlText} FORMAT RowBinaryWithNamesAndTypes`, codec: "row_binary", settings } as unknown as CompiledQuery;
+    const execQuery = wrappedCompiledQuery(compiled, `SELECT ${exprs.join(", ")} FROM (`, ") AS _chdf_o", settings);
 
     const { value } = await scheduler.run(
       async (signal) => {

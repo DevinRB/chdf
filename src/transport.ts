@@ -25,6 +25,7 @@ import {
   findExceptionBlock,
   getRequestLimits,
   isAbortErr,
+  mapServerErrorLocation,
   parseOptionalTimeoutMs,
   parseRetryAfterMs,
   parseServerException,
@@ -38,6 +39,7 @@ import {
   toAbortError,
   validateRetryOptions,
   type ResolvedRetryOptions,
+  type ServerErrorMapTarget,
   type ServerExceptionInfo,
 } from "./http-wire.ts";
 import { buildCapabilities, buildProbeSql, defaultCapabilities, inspectProbeHeaders } from "./probe.ts";
@@ -47,6 +49,7 @@ import { encodeHttpRequest, validateBaseUrl, validateHeaders, wireParams } from 
 export {
   concatBytes,
   findExceptionBlock,
+  mapServerErrorLocation,
   parseOptionalTimeoutMs,
   parseRetryAfterMs,
   parseServerException,
@@ -227,18 +230,19 @@ function throwReadFailure(
   framed: boolean,
   outerSignal?: AbortSignal,
   totalSignal?: AbortSignal,
+  mapTarget?: ServerErrorMapTarget,
 ): never {
   if (err instanceof ChdfError) throw err;
   if (outerSignal?.aborted) throw toAbortError(outerSignal.reason, "Query was cancelled by AbortSignal.");
   if (totalSignal?.aborted && totalSignal.reason instanceof ChdfError) throw totalSignal.reason;
   if (framed) {
     const u = unframeJsonPackets(partial);
-    if (u.exception !== null) throwServer(u.exception, queryId);
+    if (u.exception !== null) throwServer(u.exception, queryId, undefined, undefined, undefined, mapTarget);
   }
   const block = findExceptionBlock(partial, tag);
-  if (block) throwServer(block.message, queryId);
+  if (block) throwServer(block.message, queryId, undefined, undefined, undefined, mapTarget);
   const text = decodeUtf8(partial);
-  if (/Code:\s*\d+\.\s*DB::Exception:/.test(text)) throwServer(text, queryId);
+  if (/Code:\s*\d+\.\s*DB::Exception:/.test(text)) throwServer(text, queryId, undefined, undefined, undefined, mapTarget);
   if (isAbortErr(err)) throw toAbortError(err, "Stream read was aborted.");
   fail("E-STREAM-TRUNCATED", `Response body read failed: ${err instanceof Error ? err.message : String(err)}`, {
     retryable: true,
@@ -260,6 +264,7 @@ async function readBodyWithIdleTimeout(
   outerSignal?: AbortSignal,
   totalSignal?: AbortSignal,
   maxBytes?: number,
+  mapTarget?: ServerErrorMapTarget,
 ): Promise<Uint8Array> {
   if (!response.body) return new Uint8Array(0);
   const reader = response.body.getReader();
@@ -295,7 +300,7 @@ async function readBodyWithIdleTimeout(
       }
     }
   } catch (err) {
-    throwReadFailure(err, concatBytes(chunks), queryId, tag, framed, outerSignal, totalSignal);
+    throwReadFailure(err, concatBytes(chunks), queryId, tag, framed, outerSignal, totalSignal, mapTarget);
   } finally {
     if (!doneRead) {
       try { await reader.cancel(); } catch { /* ignore */ }
@@ -319,6 +324,7 @@ export function verifyResponsePayload(input: {
   readonly framed: boolean;
   readonly buffered?: boolean;
   readonly queryId: string;
+  readonly mapTarget?: ServerErrorMapTarget;
 }): {
   readonly payload: Uint8Array;
   readonly expectedRows: number | null;
@@ -328,7 +334,7 @@ export function verifyResponsePayload(input: {
 } {
   // Rule 3: status >= 400 or X-ClickHouse-Exception-Code header on any status (including HTTP 200).
   if (input.status >= 400 || input.exceptionCodeHeader !== null) {
-    throwServer(decodeUtf8(input.body), input.queryId, input.exceptionCodeHeader, `HTTP ${input.status}`, input.status);
+    throwServer(decodeUtf8(input.body), input.queryId, input.exceptionCodeHeader, `HTTP ${input.status}`, input.status, input.mapTarget);
   }
 
   let payload = input.body;
@@ -339,7 +345,7 @@ export function verifyResponsePayload(input: {
   if (input.framed) {
     // Rule 4: Framed tier (JSONEachPacketBase64).
     const unframed = unframeJsonPackets(input.body);
-    if (unframed.exception !== null) throwServer(unframed.exception, input.queryId);
+    if (unframed.exception !== null) throwServer(unframed.exception, input.queryId, undefined, undefined, undefined, input.mapTarget);
     if (unframed.bad !== null) fail("E-STREAM-TRUNCATED", `Framed response failed verification: ${unframed.bad}.`, { retryable: true });
     if (unframed.lastPacket !== "progress" || unframed.finalResultRows === null) fail("E-STREAM-TRUNCATED", "Framed stream ended without its terminal progress packet (§9.4 rule 4).", { retryable: true });
     payload = unframed.payload;
@@ -349,7 +355,7 @@ export function verifyResponsePayload(input: {
   } else {
     // Rule 5: Tag block scan (by header tag or structural fallback).
     const block = findExceptionBlock(input.body, input.exceptionTagHeader);
-    if (block) throwServer(block.message, input.queryId);
+    if (block) throwServer(block.message, input.queryId, undefined, undefined, undefined, input.mapTarget);
   }
 
   // Rule 6: Format structural check for ArrowStream.
@@ -779,6 +785,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
       const sqlWithFormat = /\bFORMAT\s+\w+\s*;?\s*$/i.test(q.wireSql)
         ? q.wireSql.replace(/;\s*$/, "")
         : `${q.wireSql.replace(/;\s*$/, "")}\nFORMAT ${format}`;
+      const mapTarget: ServerErrorMapTarget = { query: q, executedSql: sqlWithFormat };
       const params = wireParams({ params: q.params, unbound: q.unbound });
 
       const attempt = await fetchWithRetry({
@@ -808,12 +815,12 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         const sumHdr = res.headers.get("x-clickhouse-summary");
         const hdrProgress = parseProgressHeader(res.headers.get("x-clickhouse-progress"));
         const verify = (body: Uint8Array, isFramed: boolean, isBuffered: boolean) =>
-          verifyResponsePayload({ status: res.status, exceptionCodeHeader: excCode, exceptionTagHeader: tag, summaryHeader: sumHdr, body, codec, framed: isFramed, buffered: isBuffered, queryId: attemptQueryId });
+          verifyResponsePayload({ status: res.status, exceptionCodeHeader: excCode, exceptionTagHeader: tag, summaryHeader: sumHdr, body, codec, framed: isFramed, buffered: isBuffered, queryId: attemptQueryId, mapTarget });
 
         // Rule 3: immediate HTTP >= 400 or X-ClickHouse-Exception-Code failure on any tier.
         if (res.status >= 400 || excCode !== null) {
           attempt.markCompleted();
-          verify(await readBodyWithIdleTimeout(res, idleTimeoutMs, attemptQueryId, tag, controller, framed, request.signal, totalSignal), framed, buffered);
+          verify(await readBodyWithIdleTimeout(res, idleTimeoutMs, attemptQueryId, tag, controller, framed, request.signal, totalSignal, undefined, mapTarget), framed, buffered);
         }
 
         // Tier A: Buffered (wait_end_of_query=1 when changeable) — RowBinary fallback & small interactive queries.
@@ -822,7 +829,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
             settings["wait_end_of_query"] === "1" ||
             settings["http_wait_end_of_query"] === "1" ||
             waitSetting?.value === "1";
-          const body = await readBodyWithIdleTimeout(res, idleTimeoutMs, attemptQueryId, tag, controller, false, request.signal, totalSignal, maxResultBytes);
+          const body = await readBodyWithIdleTimeout(res, idleTimeoutMs, attemptQueryId, tag, controller, false, request.signal, totalSignal, maxResultBytes, mapTarget);
           attempt.markCompleted();
           const verified = verify(body, false, serverBuffered);
           async function* oneBatch(): AsyncIterable<Uint8Array> { yield verified.payload; }
@@ -874,7 +881,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
                 try {
                   readRes = await readChunkWithIdleTimeout(reader, idleTimeoutMs, controller);
                 } catch (err) {
-                  throwReadFailure(err, tail, attemptQueryId, tag, framed, request.signal, totalSignal);
+                  throwReadFailure(err, tail, attemptQueryId, tag, framed, request.signal, totalSignal, mapTarget);
                 }
                 if (readRes.done) {
                   streamDone = true;
@@ -906,7 +913,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
                   lastPacket = parsed.kind === "other" ? parsed.packet : parsed.kind;
                   if (parsed.kind === "exception") {
                     attempt.markCompleted();
-                    throwServer(parsed.message, attemptQueryId);
+                    throwServer(parsed.message, attemptQueryId, undefined, undefined, undefined, mapTarget);
                   }
                   if (parsed.kind === "progress" && parsed.progress) {
                     finalResultRows = parsed.resultRows!;
@@ -927,7 +934,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
               metaBox.expectedRowsExact = true;
             } else {
               const block = findExceptionBlock(tail, tag);
-              if (block) throwServer(block.message, attemptQueryId);
+              if (block) throwServer(block.message, attemptQueryId, undefined, undefined, undefined, mapTarget);
             }
           } finally {
             pQueue?.end();
