@@ -10,22 +10,24 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
-  publish:
-    name: verify & publish
+  verify:
+    name: verify
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-          registry-url: "https://registry.npmjs.org"
           cache: npm
 
       - name: Check version matches tag
@@ -60,7 +62,7 @@ jobs:
           VERSION="${{ steps.version.outputs.version }}"
           VSIX_NAME="chdf-vscode-${VERSION}.vsix"
           node build.ts
-          npx --yes @vscode/vsce package --out "${VSIX_NAME}"
+          npx --yes @vscode/vsce@4.1.1 package --out "${VSIX_NAME}"
           python3 -c '
           import sys, zipfile
           vsix = sys.argv[1]
@@ -86,13 +88,43 @@ jobs:
           print(f"Verified {vsix}: {len(names)} files, 0 source maps.")
           ' "${VSIX_NAME}"
 
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vsix
+          path: editors/vscode/chdf-vscode-${{ steps.version.outputs.version }}.vsix
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm-release
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+          cache: npm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vsix
+          path: editors/vscode
+
+      - run: npm ci
+
       - name: Publish to npm with OIDC provenance
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
+          VERSION="${{ needs.verify.outputs.version }}"
           CURRENT_LATEST=$(npm view @chdf/chdf dist-tags.latest 2>/dev/null || true)
           if npm view "@chdf/chdf@${VERSION}" version >/dev/null 2>&1; then
             echo "@chdf/chdf@${VERSION} is already published on npm; skipping npm publish."
-          elif [[ "${{ steps.version.outputs.prerelease }}" == "true" ]]; then
+          elif [[ "${{ needs.verify.outputs.prerelease }}" == "true" ]]; then
             # Advance `latest` for pre-1.0 betas until a stable release (no `-` in dist-tags.latest) exists.
             if [[ -z "${CURRENT_LATEST}" || "${CURRENT_LATEST}" == *-* ]]; then
               npm publish --provenance --access public --tag latest
@@ -107,8 +139,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          TAG="${{ steps.version.outputs.tag }}"
+          VERSION="${{ needs.verify.outputs.version }}"
+          TAG="${{ needs.verify.outputs.tag }}"
           VSIX_PATH="editors/vscode/chdf-vscode-${VERSION}.vsix"
           if gh release view "${TAG}" >/dev/null 2>&1; then
             echo "GitHub Release ${TAG} already exists; uploading ${VSIX_PATH}."
@@ -125,7 +157,7 @@ jobs:
               fs.writeFileSync(process.argv[2], (m ? m[1].trim() : md.trim()) + "\n");
             ' "${VERSION}" "${NOTES_FILE}"
             ARGS=(--title "chdf ${TAG}" --notes-file "${NOTES_FILE}")
-            if [[ "${{ steps.version.outputs.prerelease }}" == "true" ]]; then
+            if [[ "${{ needs.verify.outputs.prerelease }}" == "true" ]]; then
               ARGS+=(--prerelease)
             fi
             gh release create "${TAG}" "${VSIX_PATH}" "${ARGS[@]}"
@@ -136,28 +168,28 @@ jobs:
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
+          VERSION="${{ needs.verify.outputs.version }}"
           VSIX_PATH="editors/vscode/chdf-vscode-${VERSION}.vsix"
-          if [[ "${{ steps.version.outputs.prerelease }}" == "true" ]]; then
+          if [[ "${{ needs.verify.outputs.prerelease }}" == "true" ]]; then
             echo "Skipping Visual Studio Marketplace publish for prerelease ${VERSION} (Marketplace requires numeric X.Y.Z semver; .vsix is attached to the GitHub Release)."
           elif [[ -z "${VSCE_PAT}" ]]; then
             echo "VSCE_PAT secret is not configured; skipping Visual Studio Marketplace publish."
           else
-            npx --yes @vscode/vsce publish --packagePath "${VSIX_PATH}" --pat "${VSCE_PAT}"
+            npx --yes @vscode/vsce@4.1.1 publish --packagePath "${VSIX_PATH}" --pat "${VSCE_PAT}"
           fi
 
       - name: Publish VS Code extension to OpenVSX Registry (secret-gated)
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
+          VERSION="${{ needs.verify.outputs.version }}"
           VSIX_PATH="editors/vscode/chdf-vscode-${VERSION}.vsix"
-          if [[ "${{ steps.version.outputs.prerelease }}" == "true" ]]; then
+          if [[ "${{ needs.verify.outputs.prerelease }}" == "true" ]]; then
             echo "Skipping OpenVSX publish for prerelease ${VERSION} (OpenVSX requires numeric X.Y.Z semver; .vsix is attached to the GitHub Release)."
           elif [[ -z "${OVSX_PAT}" ]]; then
             echo "OVSX_PAT secret is not configured; skipping OpenVSX publish."
           elif curl -sf "https://open-vsx.org/api/chdf/chdf-vscode/${VERSION}" >/dev/null 2>&1; then
             echo "chdf.chdf-vscode@${VERSION} is already published on OpenVSX; skipping."
           else
-            npx --yes ovsx publish "${VSIX_PATH}" -p "${OVSX_PAT}"
+            npx --yes ovsx@1.5.0 publish "${VSIX_PATH}" -p "${OVSX_PAT}"
           fi

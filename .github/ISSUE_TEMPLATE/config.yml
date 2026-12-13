@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions & community discussions
+    url: https://github.com/DevinRB/chdf/discussions
+    about: Ask questions, share examples, and discuss ideas in GitHub Discussions.
+  - name: Report a security vulnerability
+    url: https://github.com/DevinRB/chdf/security/advisories/new
+    about: Privately report security vulnerabilities via GitHub Security Advisories instead of opening a public issue.

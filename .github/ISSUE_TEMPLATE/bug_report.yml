@@ -1,0 +1,74 @@
+name: Bug report
+description: Report unexpected behavior, wrong SQL, type errors, or runtime failures
+title: "[bug]: "
+labels: ["kind:bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For questions or usage help, try [GitHub Discussions](https://github.com/DevinRB/chdf/discussions).
+        If you believe you found a security vulnerability, please report it privately via [GitHub Security Advisories](https://github.com/DevinRB/chdf/security/advisories/new).
+  - type: input
+    id: chdf_version
+    attributes:
+      label: "`@chdf/chdf` version"
+      description: Version of `@chdf/chdf` (or the CLI / VS Code extension) you are using.
+      placeholder: "e.g. 0.3.0-beta.0"
+    validations:
+      required: true
+  - type: input
+    id: runtime_versions
+    attributes:
+      label: Node.js & ClickHouse versions
+      description: Include Node.js version, ClickHouse server version (or `chdb` version), and TypeScript version if relevant.
+      placeholder: "e.g. Node 22.18.0, ClickHouse 26.8.1, TypeScript 5.8"
+    validations:
+      required: true
+  - type: dropdown
+    id: entry_point
+    attributes:
+      label: Entry point / surface
+      description: Which part of `chdf` was involved?
+      options:
+        - "@chdf/chdf (core DSL & compiler)"
+        - "@chdf/chdf/sealed"
+        - "@chdf/chdf/seal"
+        - "@chdf/chdf/arrow"
+        - "@chdf/chdf/chdb"
+        - "@chdf/chdf/sources"
+        - "@chdf/chdf/io"
+        - "@chdf/chdf/packs/*"
+        - "@chdf/chdf/ts-plugin"
+        - "@chdf/chdf/guide"
+        - "CLI (`chdf`)"
+        - "VS Code extension"
+        - "Interactive Playground"
+        - "Other"
+    validations:
+      required: false
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Minimal TypeScript/JavaScript snippet, CLI command, or schema that reproduces the problem (include `.sql()` output or error code if applicable).
+      placeholder: |
+        ```ts
+        import { t, tableRef } from "@chdf/chdf";
+        // ...
+        ```
+    validations:
+      required: true
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs actual behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Optional ClickHouse server settings, `chdf doctor` output, or OS/browser details.
+    validations:
+      required: false

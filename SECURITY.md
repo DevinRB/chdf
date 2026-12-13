@@ -1,13 +1,28 @@
 # Security Policy
 
+## Supported versions
+
+During the pre-1.0 beta period, security fixes are delivered on the latest `0.x` beta release and `main`:
+
+| Version | Supported |
+| :-- | :-- |
+| Latest `0.x` beta (`0.3.0-beta.0`+) & `main` | Yes |
+| Older `0.x` beta releases | No — upgrade to the latest release |
+
 ## Reporting a vulnerability
 
-Report suspected security vulnerabilities privately rather than opening a public issue:
+Private vulnerability reporting is enabled on this repository. Report suspected security vulnerabilities privately rather than opening a public issue:
 
-- Use **GitHub Security Advisories** ("Report a vulnerability" in the repository Security tab) when available, or contact the repository owner (`@DevinRB`) directly.
+- Submit a private report via **[GitHub Security Advisories](https://github.com/DevinRB/chdf/security/advisories/new)** ("Report a vulnerability" in the repository **Security** tab), or contact the repository maintainer (`@DevinRB`) directly if GitHub Security Advisories cannot be used.
 - Never post ClickHouse credentials, access tokens, internal hostnames, connection strings, or sensitive query payloads in public issues, discussions, or pull requests.
 
-When reporting an issue, include the affected entry point or CLI command, minimal reproduction steps, the compiled SQL or wire payload if relevant, and the observed versus expected behavior.
+When reporting an issue, include the `@chdf/chdf` version, affected entry point or CLI command, minimal reproduction steps, the compiled SQL or wire payload if relevant, and the observed versus expected behavior.
+
+## Response SLA
+
+- **Acknowledgment:** within **72 hours** of report receipt.
+- **Triage & assessment:** within **7 days**, confirming whether the issue reproduces on `main` or the latest release and assigning severity.
+- **Remediation & disclosure:** critical and high-severity issues are prioritized for an expedited patch release and coordinated GitHub Security Advisory (crediting the reporter unless anonymity is requested); medium and low-severity issues follow the regular release cadence.
 
 ## Security model and deployment guidance
 

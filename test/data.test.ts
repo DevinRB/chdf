@@ -252,6 +252,8 @@ test("§14: xref gate fails when spec tables and spec/data/ JSON files disagree"
       "AGENTS.md",
       "BUDGETS.md",
       "CONTRIBUTING.md",
+      "CODE_OF_CONDUCT.md",
+      "GOVERNANCE.md",
       "SECURITY.md",
       "LICENSE",
       "NOTICE",

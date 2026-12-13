@@ -231,6 +231,7 @@ Developed against a locked specification (v0.5) where specification changes requ
 - [`BUDGETS.md`](BUDGETS.md) — enforced gzipped bundle sizes and wide-catalog type-check budgets.
 - [`decisions/`](decisions/) — architecture decision records.
 - [`AGENTS.md`](AGENTS.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md) — development loop, rules, and pull-request checks.
+- [`GOVERNANCE.md`](GOVERNANCE.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) — maintainer model, ADR decision process, and community code of conduct.
 - [`CHANGELOG.md`](CHANGELOG.md), [Known Limitations](docs/limitations.md), and [`SECURITY.md`](SECURITY.md) — release history, compile/runtime boundaries (`notYet()` / `E-CAPABILITY`) with workarounds, and deployment security model.
 - [`dogfood/`](dogfood/) — project tracking tables modeled and queried in `chdf` to generate the `status` report.
 

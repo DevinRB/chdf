@@ -47,6 +47,14 @@ npm run check:demo
 
 If golden outputs or bundle measurements changed intentionally, regenerate them (`npm run golden`, `npm run budgets -- --pin`), inspect the diff carefully, and explain the reason in the pull request description.
 
+## Community and governance
+
+- **Code of Conduct:** Participation in this project is governed by [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
+- **Governance:** See [`GOVERNANCE.md`](GOVERNANCE.md) for maintainer stewardship, spec-lock ADR rules, and the `kind:decision` process.
+- **Questions & ideas:** Use [GitHub Discussions](https://github.com/DevinRB/chdf/discussions) for questions and usage help.
+- **Security issues:** Report vulnerabilities privately via [GitHub Security Advisories](https://github.com/DevinRB/chdf/security/advisories/new); see [`SECURITY.md`](SECURITY.md).
+
 ## License
 
 All contributions are licensed under the Apache License, Version 2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+
