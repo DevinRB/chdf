@@ -24,6 +24,7 @@ import {
   decodeUtf8,
   findExceptionBlock,
   getRequestLimits,
+  getRequestObserver,
   isAbortErr,
   mapServerErrorLocation,
   parseOptionalTimeoutMs,
@@ -38,9 +39,11 @@ import {
   throwServerError as throwServer,
   toAbortError,
   validateRetryOptions,
+  validateTraceparent,
   type ResolvedRetryOptions,
   type ServerErrorMapTarget,
   type ServerExceptionInfo,
+  type TransportRequestObserver,
 } from "./http-wire.ts";
 import { buildCapabilities, buildProbeSql, defaultCapabilities, inspectProbeHeaders } from "./probe.ts";
 import { fixedDuration } from "./value.ts";
@@ -390,6 +393,9 @@ export interface WireResponseMeta {
   expectedRows: number | null;
   expectedRowsExact?: boolean;
   summary?: { readonly elapsedMs?: number; readonly rowsRead?: bigint; readonly bytesRead?: bigint };
+  httpStatus?: number;
+  attempt?: number;
+  serverQueryId?: string;
 }
 
 export const responseMeta = new WeakMap<TransportResponse, WireResponseMeta>();
@@ -474,6 +480,9 @@ function formatNameForCodec(codec: Codec): string {
 /** Direct HTTP transport to a ClickHouse server (§9). */
 export function createDirectTransport(options: DirectTransportOptions): Transport {
   const baseUrl = validateBaseUrl(options.url);
+  if (options.fetch !== undefined && typeof options.fetch !== "function") {
+    fail("E-TYPE", "connect({ fetch }) must be a function.");
+  }
   const idleTimeoutMs = parseIdleTimeoutMs(options.idleTimeout);
   const defaultHeaderTimeoutMs = parseOptionalTimeoutMs(options.headerTimeout);
   const defaultTotalTimeoutMs = parseOptionalTimeoutMs(options.timeout);
@@ -483,6 +492,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
   const baseSettings = options.settings !== undefined ? validateUserSettings(options.settings, "connect({ settings })") : undefined;
   const probeSql = baseSettings ? buildProbeSql(Object.keys(baseSettings)) : buildProbeSql();
   const doFetch = options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));
+  const isTokenAuth = Boolean(options.auth && "token" in options.auth);
   let probedCaps: Capabilities | undefined;
   const killedIds = new Set<string>();
 
@@ -527,18 +537,20 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
     readonly controller: AbortController;
     readonly totalSignal: AbortSignal;
     readonly attemptQueryId: string;
+    readonly attemptNumber: number;
     readonly markCompleted: () => void;
     readonly cleanup: () => void;
   }
 
   async function fetchWithRetry(cfg: {
-    readonly buildRequest: (attemptQueryId: string) => Promise<ReturnType<typeof encodeHttpRequest> extends Promise<infer R> ? R : never>;
+    readonly buildRequest: (attemptQueryId: string, forceRefresh: boolean) => Promise<ReturnType<typeof encodeHttpRequest> extends Promise<infer R> ? R : never>;
     readonly baseQueryId: string;
     readonly outerSignal?: AbortSignal;
     readonly headerTimeoutMs?: number;
     readonly totalTimeoutMs?: number;
     readonly allowKillQuery: boolean;
     readonly headers?: Readonly<Record<string, string>>;
+    readonly observer?: TransportRequestObserver;
   }): Promise<FetchAttemptResult> {
     const totalController = new AbortController();
     const onOuterAbort = () => totalController.abort(cfg.outerSignal?.reason);
@@ -563,8 +575,13 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
       if (cfg.outerSignal) cfg.outerSignal.removeEventListener("abort", onOuterAbort);
     };
 
+    let transientAttempt = 0;
+    let reqIndex = 0;
+    let tokenRefreshed = false;
+    let nextForceRefresh = false;
+
     try {
-      for (let attempt = 0; attempt < retryOpts.maxAttempts; attempt++) {
+      for (;;) {
         if (cfg.outerSignal?.aborted) {
           throw toAbortError(cfg.outerSignal.reason, "Query was cancelled by AbortSignal.");
         }
@@ -572,8 +589,12 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
           throw classifyFetchError(totalController.signal.reason, cfg.outerSignal, undefined, totalController.signal);
         }
 
-        const attemptQueryId = attempt === 0 ? cfg.baseQueryId : `${cfg.baseQueryId}-r${attempt}`;
-        const req = await cfg.buildRequest(attemptQueryId);
+        const attemptNumber = reqIndex + 1;
+        const attemptQueryId = reqIndex === 0 ? cfg.baseQueryId : `${cfg.baseQueryId}-r${reqIndex}`;
+        const forceRefresh = nextForceRefresh;
+        nextForceRefresh = false;
+        const req = await cfg.buildRequest(attemptQueryId, forceRefresh);
+        cfg.observer?.onAttempt?.({ queryId: attemptQueryId, attempt: attemptNumber });
 
         const attemptController = new AbortController();
         const onTotalAbort = () => attemptController.abort(totalController.signal.reason);
@@ -624,23 +645,43 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
             classified.code !== "E-ABORTED" &&
             !cfg.outerSignal?.aborted &&
             !totalController.signal.aborted &&
-            attempt + 1 < retryOpts.maxAttempts;
+            transientAttempt + 1 < retryOpts.maxAttempts;
           if (!canRetry) {
             if (!wasAborted && cfg.outerSignal?.aborted) {
               throw toAbortError(cfg.outerSignal.reason, "Query was cancelled by AbortSignal.");
             }
             throw classified;
           }
-          const exp = Math.min(retryOpts.maxDelayMs, retryOpts.baseDelayMs * 2 ** attempt);
+          const exp = Math.min(retryOpts.maxDelayMs, retryOpts.baseDelayMs * 2 ** transientAttempt);
           const delay = exp > 0 ? Math.floor(Math.random() * (exp + 1)) : 0;
+          cfg.observer?.onRetry?.({ queryId: attemptQueryId, attempt: attemptNumber, delayMs: delay, error: classified });
           await sleepAbortable(delay, totalController.signal, cfg.outerSignal);
+          transientAttempt++;
+          reqIndex++;
           continue;
         }
         if (headerTimer !== undefined) clearTimeout(headerTimer);
 
         if (
+          res.status === 401 &&
+          isTokenAuth &&
+          !tokenRefreshed &&
+          !cfg.outerSignal?.aborted &&
+          !totalController.signal.aborted
+        ) {
+          inFlightOnServer = false;
+          tokenRefreshed = true;
+          nextForceRefresh = true;
+          try { await res.body?.cancel(); } catch { /* ignore */ }
+          cleanupAttempt();
+          cfg.observer?.onRetry?.({ queryId: attemptQueryId, attempt: attemptNumber, delayMs: 0, httpStatus: 401 });
+          reqIndex++;
+          continue;
+        }
+
+        if (
           RETRYABLE_HTTP_STATUS.has(res.status) &&
-          attempt + 1 < retryOpts.maxAttempts &&
+          transientAttempt + 1 < retryOpts.maxAttempts &&
           !cfg.outerSignal?.aborted &&
           !totalController.signal.aborted
         ) {
@@ -648,9 +689,12 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
           const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"), retryOpts.maxDelayMs);
           try { await res.body?.cancel(); } catch { /* ignore */ }
           cleanupAttempt();
-          const exp = Math.min(retryOpts.maxDelayMs, retryOpts.baseDelayMs * 2 ** attempt);
+          const exp = Math.min(retryOpts.maxDelayMs, retryOpts.baseDelayMs * 2 ** transientAttempt);
           const delay = retryAfterMs !== undefined ? retryAfterMs : exp > 0 ? Math.floor(Math.random() * (exp + 1)) : 0;
+          cfg.observer?.onRetry?.({ queryId: attemptQueryId, attempt: attemptNumber, delayMs: delay, httpStatus: res.status });
           await sleepAbortable(delay, totalController.signal, cfg.outerSignal);
+          transientAttempt++;
+          reqIndex++;
           continue;
         }
 
@@ -659,6 +703,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
           controller: attemptController,
           totalSignal: totalController.signal,
           attemptQueryId,
+          attemptNumber,
           markCompleted: () => {
             inFlightOnServer = false;
           },
@@ -669,8 +714,6 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
           },
         };
       }
-      // Unreachable because loop returns or throws on final attempt.
-      fail("E-NETWORK", "Request failed after exhausting retry attempts.", { retryable: true });
     } catch (err) {
       cleanupTotal();
       throw err;
@@ -691,12 +734,13 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         ...(defaultHeaderTimeoutMs !== undefined ? { headerTimeoutMs: defaultHeaderTimeoutMs } : {}),
         ...(defaultTotalTimeoutMs !== undefined ? { totalTimeoutMs: defaultTotalTimeoutMs } : {}),
         allowKillQuery: false,
-        buildRequest: (attemptQueryId) =>
+        buildRequest: (attemptQueryId, forceRefresh) =>
           encodeHttpRequest({
             baseUrl,
             sql: probeSql,
             queryId: attemptQueryId,
             auth: options.auth,
+            ...(forceRefresh ? { forceRefresh: true } : {}),
             ...(baseHeaders ? { headers: baseHeaders } : {}),
           }),
       });
@@ -777,6 +821,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         request.headers !== undefined
           ? Object.freeze({ ...(baseHeaders ?? {}), ...validateHeaders(request.headers) })
           : baseHeaders;
+      const reqTraceparent = request.traceparent !== undefined ? validateTraceparent(request.traceparent) : undefined;
       const headerTimeoutMs =
         request.headerTimeout !== undefined ? parseOptionalTimeoutMs(request.headerTimeout) : defaultHeaderTimeoutMs;
       const totalTimeoutMs =
@@ -787,6 +832,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         : `${q.wireSql.replace(/;\s*$/, "")}\nFORMAT ${format}`;
       const mapTarget: ServerErrorMapTarget = { query: q, executedSql: sqlWithFormat };
       const params = wireParams({ params: q.params, unbound: q.unbound });
+      const observer = getRequestObserver(request);
 
       const attempt = await fetchWithRetry({
         baseQueryId: request.queryId,
@@ -795,7 +841,8 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         ...(totalTimeoutMs !== undefined ? { totalTimeoutMs } : {}),
         allowKillQuery: true,
         ...(mergedHeaders ? { headers: mergedHeaders } : {}),
-        buildRequest: (attemptQueryId) =>
+        ...(observer ? { observer } : {}),
+        buildRequest: (attemptQueryId, forceRefresh) =>
           encodeHttpRequest({
             baseUrl,
             sql: sqlWithFormat,
@@ -803,17 +850,26 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
             settings,
             queryId: attemptQueryId,
             auth: options.auth,
+            ...(forceRefresh ? { forceRefresh: true } : {}),
             ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+            ...(reqTraceparent !== undefined ? { traceparent: reqTraceparent } : {}),
           }),
       });
       const maxResultBytes = getRequestLimits(request)?.maxResultBytes;
       let keepCleanup = false;
       try {
-        const { res, controller, totalSignal, attemptQueryId } = attempt;
+        const { res, controller, totalSignal, attemptQueryId, attemptNumber } = attempt;
         const tag = res.headers.get("x-clickhouse-exception-tag");
         const excCode = res.headers.get("x-clickhouse-exception-code");
         const sumHdr = res.headers.get("x-clickhouse-summary");
+        const parsedSum = parseSummaryHeader(sumHdr);
         const hdrProgress = parseProgressHeader(res.headers.get("x-clickhouse-progress"));
+        observer?.onHeaders?.({
+          queryId: attemptQueryId,
+          attempt: attemptNumber,
+          httpStatus: res.status,
+          ...(parsedSum?.summary ? { summary: parsedSum.summary } : {}),
+        });
         const verify = (body: Uint8Array, isFramed: boolean, isBuffered: boolean) =>
           verifyResponsePayload({ status: res.status, exceptionCodeHeader: excCode, exceptionTagHeader: tag, summaryHeader: sumHdr, body, codec, framed: isFramed, buffered: isBuffered, queryId: attemptQueryId, mapTarget });
 
@@ -845,17 +901,22 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
             expectedRows: verified.expectedRows,
             expectedRowsExact: verified.expectedRowsExact,
             ...(verified.summary ? { summary: verified.summary } : {}),
+            httpStatus: res.status,
+            attempt: attemptNumber,
+            serverQueryId: attemptQueryId,
           });
           return out;
         }
 
         // Tier B (Framed JSONEachPacketBase64) & Tier C (Raw streaming ArrowStream).
-        const parsedSum = parseSummaryHeader(sumHdr);
         const initialExpectedRows = !framed && parsedSum?.resultRows !== undefined && parsedSum.resultRows > 0 ? parsedSum.resultRows : null;
         const metaBox: WireResponseMeta = {
           expectedRows: initialExpectedRows,
           expectedRowsExact: false,
           ...(parsedSum?.summary ? { summary: parsedSum.summary } : {}),
+          httpStatus: res.status,
+          attempt: attemptNumber,
+          serverQueryId: attemptQueryId,
         };
         const pQueue = framed || hdrProgress ? createProgressQueue() : undefined;
         if (!framed && hdrProgress && pQueue) pQueue.push(hdrProgress);

@@ -63,7 +63,9 @@ import {
   throwServerError,
   toAbortError,
   validateBudget,
+  validateQueryId,
   validateRetryOptions,
+  validateTraceparent,
 } from "./http-wire.ts";
 import { BYTE_SIZE, IS_DETACHED, WITH_META, type TableImpl } from "./result.ts";
 import { decodeRowBinary } from "./rowbinary.ts";
@@ -140,7 +142,7 @@ export interface SealedClient {
 }
 
 const TARGETS: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct"];
-const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings";
+const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent";
 const HASH_RE = /^[0-9a-f]{64}$/;
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1223,12 +1225,14 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
           request.headers !== undefined
             ? Object.freeze({ ...(baseHeaders ?? {}), ...validateHeaders(request.headers) })
             : baseHeaders;
+        const reqTraceparent = request.traceparent !== undefined ? validateTraceparent(request.traceparent) : undefined;
         const headerTimeoutMs =
           request.headerTimeout !== undefined ? parseOptionalTimeoutMs(request.headerTimeout) : defaultHeaderTimeoutMs;
         const totalTimeoutMs =
           request.timeout !== undefined ? parseOptionalTimeoutMs(request.timeout) : defaultTotalTimeoutMs;
+        const isTokenAuth = Boolean(options.auth && "token" in options.auth);
 
-        const buildAttemptRequest = async (attemptQueryId: string): Promise<{
+        const buildAttemptRequest = async (attemptQueryId: string, forceRefresh = false): Promise<{
           readonly url: string;
           readonly method: "POST";
           readonly headers: Readonly<Record<string, string>>;
@@ -1237,8 +1241,9 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
         }> => {
           if (manifest.target === "handlers" || manifest.target === "endpoints") {
             const routeEntry = entry as SealedRouteEntry;
-            const authHdrs = await authHeaders(options.auth);
+            const authHdrs = await authHeaders(options.auth, forceRefresh);
             const headers: Record<string, string> = { ...(mergedHeaders ?? {}), ...authHdrs };
+            if (reqTraceparent !== undefined) headers["traceparent"] = reqTraceparent;
             if (manifest.target === "endpoints" && wantArrow && !headers["accept"]) {
               headers["accept"] = `${ARROW_MIME}, application/octet-stream`;
             }
@@ -1279,7 +1284,9 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
               ...(waitEndOfQuery ? { settings: { wait_end_of_query: "1" } } : {}),
               queryId: attemptQueryId,
               auth: options.auth,
+              ...(forceRefresh ? { forceRefresh: true } : {}),
               ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+              ...(reqTraceparent !== undefined ? { traceparent: reqTraceparent } : {}),
             });
           }
           const directEntry = entry as SealedDirectEntry;
@@ -1294,7 +1301,9 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             ...(Object.keys(settings).length ? { settings } : {}),
             queryId: attemptQueryId,
             auth: options.auth,
+            ...(forceRefresh ? { forceRefresh: true } : {}),
             ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+            ...(reqTraceparent !== undefined ? { traceparent: reqTraceparent } : {}),
           });
         };
 
@@ -1330,14 +1339,20 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
           let attemptController!: AbortController;
           let attemptQueryId = request.queryId;
           let onTotalAbort: (() => void) | undefined;
+          let transientAttempt = 0;
+          let reqIndex = 0;
+          let tokenRefreshed = false;
+          let nextForceRefresh = false;
 
-          for (let attempt = 0; attempt < retryOpts.maxAttempts; attempt++) {
+          for (;;) {
             if (request.signal?.aborted) throw toAbortError(request.signal.reason, "Query was cancelled by AbortSignal.");
             if (totalController.signal.aborted) {
               throw classifyFetchError(totalController.signal.reason, request.signal, undefined, totalController.signal);
             }
-            attemptQueryId = attempt === 0 ? request.queryId : `${request.queryId}-r${attempt}`;
-            const req = await buildAttemptRequest(attemptQueryId);
+            attemptQueryId = reqIndex === 0 ? request.queryId : `${request.queryId}-r${reqIndex}`;
+            const forceRefresh = nextForceRefresh;
+            nextForceRefresh = false;
+            const req = await buildAttemptRequest(attemptQueryId, forceRefresh);
 
             attemptController = new AbortController();
             const curCtrl = attemptController;
@@ -1372,27 +1387,46 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
                 classified.code !== "E-ABORTED" &&
                 !request.signal?.aborted &&
                 !totalController.signal.aborted &&
-                attempt + 1 < retryOpts.maxAttempts;
+                transientAttempt + 1 < retryOpts.maxAttempts;
               if (!canRetry) throw classified;
-              const exp = Math.min(retryOpts.maxDelayMs, retryOpts.baseDelayMs * 2 ** attempt);
+              const exp = Math.min(retryOpts.maxDelayMs, retryOpts.baseDelayMs * 2 ** transientAttempt);
               const delay = exp > 0 ? Math.floor(Math.random() * (exp + 1)) : 0;
               await sleepAbortable(delay, totalController.signal, request.signal);
+              transientAttempt++;
+              reqIndex++;
               continue;
             }
             if (headerTimer !== undefined) clearTimeout(headerTimer);
 
             if (
+              res.status === 401 &&
+              isTokenAuth &&
+              !tokenRefreshed &&
+              !request.signal?.aborted &&
+              !totalController.signal.aborted
+            ) {
+              tokenRefreshed = true;
+              nextForceRefresh = true;
+              try { await res.body?.cancel(); } catch { /* ignore */ }
+              totalController.signal.removeEventListener("abort", onTotalAbort);
+              reqIndex++;
+              continue;
+            }
+
+            if (
               RETRYABLE_HTTP_STATUS.has(res.status) &&
-              attempt + 1 < retryOpts.maxAttempts &&
+              transientAttempt + 1 < retryOpts.maxAttempts &&
               !request.signal?.aborted &&
               !totalController.signal.aborted
             ) {
               const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"), retryOpts.maxDelayMs);
               try { await res.body?.cancel(); } catch { /* ignore */ }
               totalController.signal.removeEventListener("abort", onTotalAbort);
-              const exp = Math.min(retryOpts.maxDelayMs, retryOpts.baseDelayMs * 2 ** attempt);
+              const exp = Math.min(retryOpts.maxDelayMs, retryOpts.baseDelayMs * 2 ** transientAttempt);
               const delay = retryAfterMs !== undefined ? retryAfterMs : exp > 0 ? Math.floor(Math.random() * (exp + 1)) : 0;
               await sleepAbortable(delay, totalController.signal, request.signal);
+              transientAttempt++;
+              reqIndex++;
               continue;
             }
             break;
@@ -1570,7 +1604,9 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
     const execSealed = async (entry: SealedEntry, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): Promise<Table> => {
       const budget = execOptions?.budget !== undefined ? validateBudget(execOptions.budget) : undefined;
       const sealedCall = bindSealedParams(entry, params);
-      const queryId = nextQueryId();
+      const customQueryId = validateQueryId(execOptions?.queryId);
+      const queryId = customQueryId ?? nextQueryId();
+      const validatedTraceparent = validateTraceparent(execOptions?.traceparent);
       const validatedReqHeaders = execOptions?.headers !== undefined ? validateHeaders(execOptions.headers) : undefined;
       const hdrKey = validatedReqHeaders
         ? JSON.stringify(Object.entries(validatedReqHeaders).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)))
@@ -1606,6 +1642,7 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
         ...(execOptions?.headerTimeout !== undefined ? { headerTimeout: execOptions.headerTimeout } : {}),
         ...(execOptions?.timeout !== undefined ? { timeout: execOptions.timeout } : {}),
         ...(validatedReqHeaders !== undefined ? { headers: validatedReqHeaders } : {}),
+        ...(validatedTraceparent !== undefined ? { traceparent: validatedTraceparent } : {}),
       };
       if (budget) attachRequestLimits(req, budget);
       const response = await transport.execute(req);

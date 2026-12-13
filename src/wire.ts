@@ -6,6 +6,7 @@ import type { Auth } from "../spec/contracts.ts";
 import { typeText } from "./classify.ts";
 import { civilDate, daysFromCivil, instantISO, instantWire as rawInstantWire, parseDtype } from "./dtype.ts";
 import { fail, notYet } from "./errors.ts";
+import { validateTraceparent } from "./http-wire.ts";
 import type { BoundParam, ParamInfo } from "./sql.ts";
 import type { Canonical } from "./value.ts";
 
@@ -168,7 +169,7 @@ const checkAuthStr = (v: unknown, label: string): string => {
 };
 
 /** Build §9.2 headers-only authentication headers (never URL credentials). */
-export async function authHeaders(auth?: Auth): Promise<Record<string, string>> {
+export async function authHeaders(auth?: Auth, forceRefresh = false): Promise<Record<string, string>> {
   const headers = Object.create(null) as Record<string, string>;
   if (auth) {
     if ("basic" in auth) {
@@ -179,7 +180,8 @@ export async function authHeaders(auth?: Auth): Promise<Record<string, string>> 
       headers["x-clickhouse-user"] = checkAuthStr(auth.headers.user, "auth.headers.user");
       headers["x-clickhouse-key"] = checkAuthStr(auth.headers.key, "auth.headers.key");
     } else if ("token" in auth) {
-      const tok = checkAuthStr(await auth.token(), "auth.token()");
+      const rawTok = forceRefresh ? await auth.token({ forceRefresh: true }) : await auth.token();
+      const tok = checkAuthStr(rawTok, "auth.token()");
       if (!tok) fail("E-TYPE", "auth.token() must return a non-empty string.");
       headers["authorization"] = `Bearer ${tok}`;
     }
@@ -235,11 +237,16 @@ export async function encodeHttpRequest(options: {
   readonly queryId?: string;
   readonly auth?: Auth;
   readonly headers?: Readonly<Record<string, string>>;
+  readonly traceparent?: string;
+  readonly forceRefresh?: boolean;
   readonly multipartThreshold?: number;
 }): Promise<EncodedHttpRequest> {
   const custom = options.headers ? validateHeaders(options.headers) : undefined;
-  const authHdrs = await authHeaders(options.auth);
+  const authHdrs = await authHeaders(options.auth, options.forceRefresh);
   const headers: Record<string, string> = { ...(custom ?? {}), ...authHdrs };
+  if (options.traceparent !== undefined) {
+    headers["traceparent"] = validateTraceparent(options.traceparent)!;
+  }
 
   const pairs: [string, string][] = [];
   if (options.queryId) pairs.push(["query_id", options.queryId]);
