@@ -173,7 +173,7 @@ export interface OtelNamespace {
   readonly correlateLogs: typeof correlateLogs;
 }
 
-const UNIT_TO_MS_SCALE: Readonly<Record<OtelDurationUnit, number>> = Object.freeze({
+const UNIT_TO_MS_SCALE: Readonly<Record<OtelDurationUnit, number>> = /* @__PURE__ */ Object.freeze({
   ns: 1e-6,
   us: 1e-3,
   ms: 1,
@@ -219,7 +219,7 @@ function errorPred(r: Readonly<Record<string, unknown>>, statusCol: string, erro
 // ---------------------------------------------------------------------------
 
 /** Standard OpenTelemetry trace table role overlay (`eventTime`, unique `(TraceId, SpanId)` `entityKeys`, non-additive `Duration`). */
-export const traceRoles: (opts?: OtelTraceColumns) => ScopedRoles<never> = takes(
+export const traceRoles: (opts?: OtelTraceColumns) => ScopedRoles<never> = /* @__PURE__ */ takes(
   "otel.traceRoles",
   `1 ${TRACE_COLS}`,
   (opts: OtelTraceColumns = {}): ScopedRoles<never> => {
@@ -248,7 +248,7 @@ export const traceRoles: (opts?: OtelTraceColumns) => ScopedRoles<never> = takes
 );
 
 /** Standard OpenTelemetry log table role overlay (`eventTime`, `entityKeys`). */
-export const logRoles: (opts?: OtelLogColumns) => ScopedRoles<never> = takes(
+export const logRoles: (opts?: OtelLogColumns) => ScopedRoles<never> = /* @__PURE__ */ takes(
   "otel.logRoles",
   `1 ${LOG_COLS}`,
   (opts: OtelLogColumns = {}): ScopedRoles<never> => {
@@ -262,7 +262,7 @@ export const logRoles: (opts?: OtelLogColumns) => ScopedRoles<never> = takes(
 );
 
 /** Assign a `Float64` millisecond duration column (`duration_ms` by default) from raw span `Duration` (default `ns`). */
-export const withDurationMs: <S extends Schema = DynamicSchema>(opts?: WithDurationMsOptions) => FrameFn<S, DynamicSchema> = takes(
+export const withDurationMs: <S extends Schema = DynamicSchema>(opts?: WithDurationMsOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "otel.withDurationMs",
   "1 duration unit as",
   <S extends Schema = DynamicSchema>(opts: WithDurationMsOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -285,7 +285,7 @@ export const withDurationMs: <S extends Schema = DynamicSchema>(opts?: WithDurat
 // ---------------------------------------------------------------------------
 
 /** Filter to root spans (`ParentSpanId == ''` or `NULL`). */
-export const rootSpans: <S extends Schema = DynamicSchema>(opts?: RootSpansOptions) => FrameFn<S, S> = takes(
+export const rootSpans: <S extends Schema = DynamicSchema>(opts?: RootSpansOptions) => FrameFn<S, S> = /* @__PURE__ */ takes(
   "otel.rootSpans",
   "1 parentSpanId",
   <S extends Schema = DynamicSchema>(opts: RootSpansOptions = {}): FrameFn<S, S> => {
@@ -302,7 +302,7 @@ export const rootSpans: <S extends Schema = DynamicSchema>(opts?: RootSpansOptio
 );
 
 /** Filter to error spans (`StatusCode == 'STATUS_CODE_ERROR'`). */
-export const errorSpans: <S extends Schema = DynamicSchema>(opts?: ErrorSpansOptions) => FrameFn<S, S> = takes(
+export const errorSpans: <S extends Schema = DynamicSchema>(opts?: ErrorSpansOptions) => FrameFn<S, S> = /* @__PURE__ */ takes(
   "otel.errorSpans",
   "1 status errorCode",
   <S extends Schema = DynamicSchema>(opts: ErrorSpansOptions = {}): FrameFn<S, S> => {
@@ -320,7 +320,7 @@ export const errorSpans: <S extends Schema = DynamicSchema>(opts?: ErrorSpansOpt
  * Filter spans with `duration_ms >= thresholdMs`, attach `duration_ms`, sort slowest-first,
  * and optionally keep top-K per service (`perService`) or overall (`limit`).
  */
-export const slowSpans: <S extends Schema = DynamicSchema>(opts: SlowSpansOptions) => FrameFn<S, DynamicSchema> = takes(
+export const slowSpans: <S extends Schema = DynamicSchema>(opts: SlowSpansOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "otel.slowSpans",
   `1 ${TRACE_COLS} thresholdMs limit perService`,
   <S extends Schema = DynamicSchema>(opts: SlowSpansOptions): FrameFn<S, DynamicSchema> => {
@@ -381,7 +381,7 @@ export const slowSpans: <S extends Schema = DynamicSchema>(opts: SlowSpansOption
  * Compute time-bucketed RED metrics (`requests`, `rps`, `errors`, `error_rate`, `avg_ms`, `p50_ms`, `p95_ms`, `p99_ms`)
  * grouped by `[bucket, ...by]` (default `every: "1m"`, `by: ["ServiceName"]`).
  */
-export const redMetrics: <S extends Schema = DynamicSchema>(opts?: RedMetricsOptions) => FrameFn<S, DynamicSchema> = takes(
+export const redMetrics: <S extends Schema = DynamicSchema>(opts?: RedMetricsOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "otel.redMetrics",
   `1 ${TRACE_COLS} every tz bucketAs by`,
   <S extends Schema = DynamicSchema>(opts: RedMetricsOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -444,7 +444,7 @@ export const redMetrics: <S extends Schema = DynamicSchema>(opts?: RedMetricsOpt
  * `satisfied` is non-error and `duration_ms <= targetMs`, and `tolerated` is non-error and `targetMs < duration_ms <= 4 * targetMs`.
  * Composes directly inside `.agg(...)` or `.groupBy(...).agg(...)`.
  */
-export const apdex: (opts: ApdexOptions) => Agg<TFloat, true> = takes(
+export const apdex: (opts: ApdexOptions) => Agg<TFloat, true> = /* @__PURE__ */ takes(
   "otel.apdex",
   "1 duration targetMs unit status errorCode",
   (opts: ApdexOptions): Agg<TFloat, true> => {
@@ -483,7 +483,7 @@ export const apdex: (opts: ApdexOptions) => Agg<TFloat, true> = takes(
  * Compute SLO compliance & error budget burn (`total`, `good`, `bad`, `sli`, `error_budget_remaining`, `burn_rate`)
  * per group (default `by: ["ServiceName"]`, `objective: 0.99`).
  */
-export const sloSummary: <S extends Schema = DynamicSchema>(opts?: SloSummaryOptions) => FrameFn<S, DynamicSchema> = takes(
+export const sloSummary: <S extends Schema = DynamicSchema>(opts?: SloSummaryOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "otel.sloSummary",
   `1 ${TRACE_COLS} by objective maxLatencyMs`,
   <S extends Schema = DynamicSchema>(opts: SloSummaryOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -556,7 +556,7 @@ export const sloSummary: <S extends Schema = DynamicSchema>(opts?: SloSummaryOpt
  * Summarize spans per `TraceId`: `span_count`, `error_spans`, `services`, `trace_start`, `trace_end`,
  * `max_span_ms`, `total_span_ms`, and `has_error`.
  */
-export const traceSummary: <S extends Schema = DynamicSchema>(opts?: TraceSummaryOptions) => FrameFn<S, DynamicSchema> = takes(
+export const traceSummary: <S extends Schema = DynamicSchema>(opts?: TraceSummaryOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "otel.traceSummary",
   `1 ${TRACE_COLS}`,
   <S extends Schema = DynamicSchema>(opts: TraceSummaryOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -601,7 +601,7 @@ export const traceSummary: <S extends Schema = DynamicSchema>(opts?: TraceSummar
  * Derive a service-to-service dependency graph (`caller`, `callee`, `calls`, `errors`, `error_rate`, `avg_ms`, `p95_ms`)
  * by joining child spans (`ParentSpanId != ''`) to parent spans on `(TraceId, ParentSpanId == SpanId)`.
  */
-export const serviceDependencies: (spans: AnyFrame, opts?: ServiceDependenciesOptions) => Frame<DynamicSchema> = takes(
+export const serviceDependencies: (spans: AnyFrame, opts?: ServiceDependenciesOptions) => Frame<DynamicSchema> = /* @__PURE__ */ takes(
   "otel.serviceDependencies",
   `2 ${TRACE_COLS} includeSelfCalls`,
   (spans: AnyFrame, opts: ServiceDependenciesOptions = {}): Frame<DynamicSchema> => {
@@ -694,7 +694,7 @@ function logSeverityPreds(r: Readonly<Record<string, unknown>>, sevNumCol?: stri
  * Bucket OpenTelemetry logs over time (`every`, default `"1m"`) and `by` (default `["ServiceName"]`)
  * computing `total_logs`, `error_logs`, `warn_logs`, and `error_rate`.
  */
-export const logSummary: <S extends Schema = DynamicSchema>(opts?: LogSummaryOptions) => FrameFn<S, DynamicSchema> = takes(
+export const logSummary: <S extends Schema = DynamicSchema>(opts?: LogSummaryOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "otel.logSummary",
   `1 ${LOG_COLS} every tz bucketAs by`,
   <S extends Schema = DynamicSchema>(opts: LogSummaryOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -742,7 +742,7 @@ export const logSummary: <S extends Schema = DynamicSchema>(opts?: LogSummaryOpt
  * Correlate OpenTelemetry `spans` with `logs` by aggregating log counts per `TraceId` (or `(TraceId, SpanId)` when `bySpan: true`)
  * and left-joining `log_count`, `error_log_count`, and `warn_log_count` onto `spans` with `0` defaults.
  */
-export const correlateLogs: (spans: AnyFrame, logs: AnyFrame, opts?: CorrelateLogsOptions) => Frame<DynamicSchema> = takes(
+export const correlateLogs: (spans: AnyFrame, logs: AnyFrame, opts?: CorrelateLogsOptions) => Frame<DynamicSchema> = /* @__PURE__ */ takes(
   "otel.correlateLogs",
   "3 bySpan traceId spanId severityNumber severityText logTraceId logSpanId",
   (spans: AnyFrame, logs: AnyFrame, opts: CorrelateLogsOptions = {}): Frame<DynamicSchema> => {
@@ -802,7 +802,7 @@ export const correlateLogs: (spans: AnyFrame, logs: AnyFrame, opts?: CorrelateLo
 );
 
 /** Namespace bundle mirroring `@chdf/chdf/packs/otel` named exports. */
-export const otel: OtelNamespace = Object.freeze({
+export const otel: OtelNamespace = /* @__PURE__ */ Object.freeze({
   traceRoles,
   logRoles,
   withDurationMs,

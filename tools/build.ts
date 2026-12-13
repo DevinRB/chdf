@@ -23,7 +23,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { build, type Plugin } from "esbuild";
 import ts from "ts-floor";
-import { guideTypesTrimPlugin } from "./budgets.ts";
+import { guideTypesTrimPlugin, wkGeoJsonStubPlugin } from "./budgets.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const DIST = resolve(ROOT, "dist");
@@ -802,7 +802,7 @@ export async function buildDist(): Promise<{
     platform: "neutral",
     mainFields: ["module", "main"],
     external: ["node:*", "chdb"],
-    plugins: [preserveArrowSideEffectPlugin, guideTypesTrimPlugin],
+    plugins: [preserveArrowSideEffectPlugin, guideTypesTrimPlugin, wkGeoJsonStubPlugin],
     sourcemap: true,
     metafile: true,
     logLevel: "warning",

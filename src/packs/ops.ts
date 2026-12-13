@@ -234,7 +234,7 @@ export interface OpsNamespace {
 // Internal Validation & Pure IR Helpers
 // ---------------------------------------------------------------------------
 
-const VALID_SORT_METRICS = new Set<QueryLogSortMetric>([
+const VALID_SORT_METRICS = /* @__PURE__ */ new Set<QueryLogSortMetric>([
   "total_duration_ms",
   "total_read_bytes",
   "total_read_rows",
@@ -243,7 +243,7 @@ const VALID_SORT_METRICS = new Set<QueryLogSortMetric>([
   "peak_memory_bytes",
 ]);
 
-const COMPLETED_QUERY_TYPES = Object.freeze(["QueryFinish", "ExceptionBeforeStart", "ExceptionWhileProcessing"]);
+const COMPLETED_QUERY_TYPES = /* @__PURE__ */ Object.freeze(["QueryFinish", "ExceptionBeforeStart", "ExceptionWhileProcessing"]);
 
 function frameColsOf(frame: AnyFrame): readonly Col[] {
   return ((frame as unknown as { readonly cols?: readonly Col[] }).cols ?? []);
@@ -368,7 +368,7 @@ function chdfCommentPred(col: { cast(ty: unknown): Expr<C.TStr, boolean> }): Exp
  * Computes `executions`, `total_duration_ms`, `p50_ms`, `p95_ms`, `p99_ms`, `total_read_rows`, `total_read_bytes`,
  * `peak_memory_bytes`, `avg_read_rows`, `error_count`, and `error_rate`, sorted descending by `sortBy`.
  */
-export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLogSummaryOptions) => FrameFn<S, DynamicSchema> = takes(
+export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLogSummaryOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "ops.queryLogSummary",
   "1 window chdfOnly by sortBy limit includeErrors type time hash durationMs readRows readBytes memoryUsage user logComment exceptionCode",
   <S extends Schema = DynamicSchema>(opts: QueryLogSummaryOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -539,7 +539,7 @@ export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLog
  * Filter `system.query_log` for queries exceeding `thresholdMs` (default `1000`), `minReadRows`, or
  * `minMemoryBytes`, returning a clean diagnostic projection sorted slowest-first.
  */
-export const slowQueries: <S extends Schema = DynamicSchema>(opts?: SlowQueriesOptions) => FrameFn<S, DynamicSchema> = takes(
+export const slowQueries: <S extends Schema = DynamicSchema>(opts?: SlowQueriesOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "ops.slowQueries",
   "1 thresholdMs minReadRows minMemoryBytes window chdfOnly includeErrors limit type time queryId user durationMs readRows readBytes memoryUsage logComment query",
   <S extends Schema = DynamicSchema>(opts: SlowQueriesOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -625,7 +625,7 @@ export const slowQueries: <S extends Schema = DynamicSchema>(opts?: SlowQueriesO
  * read-to-result efficiency (`result_rows / read_rows <= maxSelectivity`, default `0.01`).
  * Emits zero-guarded `selectivity` and `scan_ratio` tagged `nonAdditive`, sorted by `read_rows` descending.
  */
-export const fullScanQueries: <S extends Schema = DynamicSchema>(opts?: FullScanQueriesOptions) => FrameFn<S, DynamicSchema> = takes(
+export const fullScanQueries: <S extends Schema = DynamicSchema>(opts?: FullScanQueriesOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "ops.fullScanQueries",
   "1 minReadRows maxSelectivity window chdfOnly includeErrors limit type time queryId user durationMs readRows readBytes resultRows logComment query",
   <S extends Schema = DynamicSchema>(opts: FullScanQueriesOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -723,7 +723,7 @@ export const fullScanQueries: <S extends Schema = DynamicSchema>(opts?: FullScan
  * `wide_parts`, `avg_rows_per_part`, and `part_explosion_warning` (`active_parts >= warnParts`, default `300`),
  * sorted by `active_parts` descending.
  */
-export const partHealth: <S extends Schema = DynamicSchema>(opts?: PartHealthOptions) => FrameFn<S, DynamicSchema> = takes(
+export const partHealth: <S extends Schema = DynamicSchema>(opts?: PartHealthOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "ops.partHealth",
   "1 database warnParts onlyWarnings limit databaseCol tableCol activeCol rowsCol bytesOnDiskCol uncompressedBytesCol partTypeCol",
   <S extends Schema = DynamicSchema>(opts: PartHealthOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -822,7 +822,7 @@ export const partHealth: <S extends Schema = DynamicSchema>(opts?: PartHealthOpt
  * and `pct_of_table_bytes` via `.over({ by: ["database", "table"] })` (`nonAdditive`), sorted by
  * `data_compressed_bytes` descending.
  */
-export const columnCompression: <S extends Schema = DynamicSchema>(opts?: ColumnCompressionOptions) => FrameFn<S, DynamicSchema> = takes(
+export const columnCompression: <S extends Schema = DynamicSchema>(opts?: ColumnCompressionOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "ops.columnCompression",
   "1 database table minBytes limit databaseCol tableCol nameCol typeCol compressedBytesCol uncompressedBytesCol",
   <S extends Schema = DynamicSchema>(opts: ColumnCompressionOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -928,7 +928,7 @@ export const columnCompression: <S extends Schema = DynamicSchema>(opts?: Column
  * Filter `system.mutations` (`is_done = 0`) for active, failing, or long-running mutations, computing
  * `age_seconds` via `now().dt.diff(create_time, "s")`, sorted by `parts_to_do` descending.
  */
-export const stuckMutations: <S extends Schema = DynamicSchema>(opts?: StuckMutationsOptions) => FrameFn<S, DynamicSchema> = takes(
+export const stuckMutations: <S extends Schema = DynamicSchema>(opts?: StuckMutationsOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "ops.stuckMutations",
   "1 database onlyFailed minAgeSeconds limit databaseCol tableCol mutationIdCol commandCol createTimeCol partsToDoCol isDoneCol latestFailReasonCol",
   <S extends Schema = DynamicSchema>(opts: StuckMutationsOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -1006,7 +1006,7 @@ export const stuckMutations: <S extends Schema = DynamicSchema>(opts?: StuckMuta
  * Inspect `system.merges` (`database`, `table`, `elapsed`, `progress`, `num_parts`,
  * `total_size_bytes_compressed`, `memory_usage`, `is_mutation`), sorted by `elapsed` descending.
  */
-export const activeMerges: <S extends Schema = DynamicSchema>(opts?: ActiveMergesOptions) => FrameFn<S, DynamicSchema> = takes(
+export const activeMerges: <S extends Schema = DynamicSchema>(opts?: ActiveMergesOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "ops.activeMerges",
   "1 database table onlyMutations minElapsed limit databaseCol tableCol elapsedCol progressCol numPartsCol totalSizeBytesCol memoryUsageCol isMutationCol",
   <S extends Schema = DynamicSchema>(opts: ActiveMergesOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -1079,7 +1079,7 @@ export const activeMerges: <S extends Schema = DynamicSchema>(opts?: ActiveMerge
 );
 
 /** ClickHouse `system.*` operational diagnostics pack (`@chdf/chdf/packs/ops`). */
-export const ops: OpsNamespace = Object.freeze({
+export const ops: OpsNamespace = /* @__PURE__ */ Object.freeze({
   queryLogSummary,
   slowQueries,
   fullScanQueries,

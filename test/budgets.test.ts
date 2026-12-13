@@ -16,14 +16,34 @@ const asPinned = (): Record<string, number> =>
 test("budgets §3.2: BUDGETS.md contains all required budget rows and passes at pinned values", () => {
   // Removing a row must fail the test. Floor-compiler rows are optional (BUDGETS.md).
   const optional = ["types.floor.instantiations", "types.floor.seconds.max"];
-  assert.deepEqual(stated.map(({ id }) => id).filter((id) => !optional.includes(id)).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "guide.gzip.max", "sealed.gzip", "types.current.instantiations", "types.current.seconds.max"]);
-  for (const { id, pinned, margin } of stated) {
-    assert.ok(Number.isFinite(pinned) && pinned > 0, `${id} must be a positive number`);
-    assert.ok(margin === "ceiling" || (margin > 0 && margin <= 0.1), `${id} margin must be at most 10%`);
-  }
-  // Pinned core and guide bundle sizes must remain below their ceilings.
+  assert.deepEqual(
+    stated.map(({ id }) => id).filter((id) => !optional.includes(id)).sort(),
+    [
+      "arrow.gzip",
+      "core.gzip",
+      "core.gzip.max",
+      "guide.gzip",
+      "guide.gzip.max",
+      "packs.analytics.gzip",
+      "packs.futures.gzip",
+      "packs.genai.gzip",
+      "packs.macro.gzip",
+      "packs.ops.gzip",
+      "packs.otel.gzip",
+      "packs.qf.gzip",
+      "packs.qf.single.gzip",
+      "packs.qf.single.gzip.max",
+      "sealed.gzip",
+      "types.current.instantiations",
+      "types.current.seconds.max",
+    ],
+  );
+  // Pinned core, guide, and tree-shaken single-fn pack bundle sizes must remain below their ceilings.
   assert.ok(at("core.gzip").pinned < at("core.gzip.max").pinned);
   assert.ok(at("guide.gzip").pinned < at("guide.gzip.max").pinned);
+  assert.ok(at("packs.qf.single.gzip").pinned < at("packs.qf.single.gzip.max").pinned);
+  // Synthesize measurements equal to every pinned value: the full stated table must pass.
+  const asPinned = (): Record<string, number> => Object.fromEntries(stated.map(({ id, pinned }) => [id, pinned]));
   assert.deepEqual(verdict(stated, asPinned()).problems, []);
 });
 
@@ -48,7 +68,19 @@ test("budgets §3.2: core bundle growth fails past its margin and passes within 
 });
 
 test("budgets §3.2: all subpath entry points enforce ±10% size margins independently of core", () => {
-  for (const id of ["guide.gzip", "arrow.gzip", "sealed.gzip"] as const) {
+  for (const id of [
+    "guide.gzip",
+    "arrow.gzip",
+    "sealed.gzip",
+    "packs.qf.gzip",
+    "packs.qf.single.gzip",
+    "packs.macro.gzip",
+    "packs.futures.gzip",
+    "packs.otel.gzip",
+    "packs.analytics.gzip",
+    "packs.genai.gzip",
+    "packs.ops.gzip",
+  ] as const) {
     const { pinned, margin } = at(id);
     assert.equal(margin, 0.1);
     const grown = Math.ceil(pinned * (1 + margin)) + 1;
@@ -63,20 +95,51 @@ test("budgets §3.2: all subpath entry points enforce ±10% size margins indepen
     delete unmeasured[id];
     assert.match(verdict(stated, unmeasured).problems.join("\n"), new RegExp(`^${esc}: listed in BUDGETS\\.md but not measured by any gate`));
   }
-  // Core and guide ceilings change only via explicit decision records (decisions 0032, 0043, 0056, 0074, 0084, 0095, 0112).
+  // Core, guide, and pack single-fn ceilings change only via explicit decision records (decisions 0032, 0043, 0056, 0074, 0084, 0095, 0112, 0144).
   assert.deepEqual(at("core.gzip.max"), { id: "core.gzip.max", pinned: 256_000, margin: "ceiling" });
   assert.deepEqual(at("guide.gzip.max"), { id: "guide.gzip.max", pinned: 35_000, margin: "ceiling" });
+  assert.deepEqual(at("packs.qf.single.gzip.max"), { id: "packs.qf.single.gzip.max", pinned: 25_000, margin: "ceiling" });
 });
 
-test("budgets §3.2: measureSize() bundles every entry point uniformly and sets core.gzip.max and guide.gzip.max", async () => {
-  assert.deepEqual(ENTRY_POINTS, { core: "src/index.ts", guide: "src/guide.ts", arrow: "src/arrow.ts", sealed: "src/sealed.ts" });
+test("budgets §3.2: measureSize() bundles every entry point uniformly and sets ceiling keys", async () => {
+  assert.deepEqual(ENTRY_POINTS, {
+    core: "src/index.ts",
+    guide: "src/guide.ts",
+    arrow: "src/arrow.ts",
+    sealed: "src/sealed.ts",
+    "packs.qf": "src/packs/qf.ts",
+    "packs.macro": "src/packs/macro.ts",
+    "packs.futures": "src/packs/futures.ts",
+    "packs.otel": "src/packs/otel.ts",
+    "packs.analytics": "src/packs/analytics.ts",
+    "packs.genai": "src/packs/genai.ts",
+    "packs.ops": "src/packs/ops.ts",
+  });
   const [measured, guideBundle, sealedBundle, arrowBundle] = await Promise.all([measureSize(), bundleEntry("guide"), bundleEntry("sealed"), bundleEntry("arrow")]);
-  assert.deepEqual(Object.keys(measured).sort(), ["arrow.gzip", "core.gzip", "core.gzip.max", "guide.gzip", "guide.gzip.max", "sealed.gzip"]);
+  assert.deepEqual(Object.keys(measured).sort(), [
+    "arrow.gzip",
+    "core.gzip",
+    "core.gzip.max",
+    "guide.gzip",
+    "guide.gzip.max",
+    "packs.analytics.gzip",
+    "packs.futures.gzip",
+    "packs.genai.gzip",
+    "packs.macro.gzip",
+    "packs.ops.gzip",
+    "packs.otel.gzip",
+    "packs.qf.gzip",
+    "packs.qf.single.gzip",
+    "packs.qf.single.gzip.max",
+    "sealed.gzip",
+  ]);
   assert.equal(measured["core.gzip.max"], measured["core.gzip"]);
   assert.equal(measured["guide.gzip.max"], measured["guide.gzip"]);
-  for (const entry of ["core", "guide", "arrow", "sealed"] as const) {
+  assert.equal(measured["packs.qf.single.gzip.max"], measured["packs.qf.single.gzip"]);
+  for (const entry of Object.keys(ENTRY_POINTS)) {
     assert.ok(Number.isInteger(measured[`${entry}.gzip`]) && measured[`${entry}.gzip`]! > 0, `${entry}.gzip must be a positive integer`);
   }
+  assert.ok(measured["packs.qf.single.gzip"]! < measured["packs.qf.gzip"]! * 0.6, "single-function qf import must tree-shake significantly smaller than full qf pack");
   assert.equal(measured["guide.gzip"], gzipBytes(guideBundle.code));
   assert.equal(measured["sealed.gzip"], gzipBytes(sealedBundle.code));
   assert.equal(measured["arrow.gzip"], gzipBytes(arrowBundle.code));

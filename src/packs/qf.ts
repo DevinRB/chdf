@@ -1207,10 +1207,10 @@ export interface QfNamespace {
   readonly stressGrid: typeof stressGrid;
 }
 
-const INV_SQRT_2PI = 1 / Math.sqrt(2 * Math.PI);
+const INV_SQRT_2PI = 1 / /* @__PURE__ */ Math.sqrt(2 * Math.PI);
 const INV_SQRT_2 = 1 / Math.SQRT2;
-const TWO_OVER_SQRT_PI = 2 / Math.sqrt(Math.PI);
-const SQRT_2_OVER_PI = Math.sqrt(2 / Math.PI);
+const TWO_OVER_SQRT_PI = 2 / /* @__PURE__ */ Math.sqrt(Math.PI);
+const SQRT_2_OVER_PI = /* @__PURE__ */ Math.sqrt(2 / Math.PI);
 const PARKINSON_DENOM = 4 * Math.LN2;
 
 function f64Lit(n: number): ExprNode {
@@ -1249,9 +1249,9 @@ function constOf(node: ExprNode): number | undefined {
   return undefined;
 }
 
-const ZERO = f64Lit(0);
-const ONE = f64Lit(1);
-const TWO = f64Lit(2);
+const ZERO = /* @__PURE__ */ f64Lit(0);
+const ONE = /* @__PURE__ */ f64Lit(1);
+const TWO = /* @__PURE__ */ f64Lit(2);
 
 function mkNeg(a: ExprNode): ExprNode {
   const c = constOf(a);
@@ -1477,7 +1477,7 @@ function wrtName(wrt: string | QfNumExpr): string {
 }
 
 /** Symbolically differentiate a numeric core `Expr` with respect to column `wrt` (§3.2, §5.6; decision 0113). */
-export const diff: (expr: QfNumExpr, wrt: string | QfNumExpr) => QfFloatExpr = takes(
+export const diff: (expr: QfNumExpr, wrt: string | QfNumExpr) => QfFloatExpr = /* @__PURE__ */ takes(
   "qf.diff",
   2,
   (expr: QfNumExpr, wrt: string | QfNumExpr): QfFloatExpr => {
@@ -1492,7 +1492,7 @@ export const diff: (expr: QfNumExpr, wrt: string | QfNumExpr) => QfFloatExpr = t
 export const grad: <const K extends readonly string[]>(
   expr: QfNumExpr,
   wrt: K,
-) => { readonly [P in K[number]]: QfFloatExpr } = takes(
+) => { readonly [P in K[number]]: QfFloatExpr } = /* @__PURE__ */ takes(
   "qf.grad",
   2,
   <const K extends readonly string[]>(expr: QfNumExpr, wrt: K): { readonly [P in K[number]]: QfFloatExpr } => {
@@ -1512,14 +1512,14 @@ export const grad: <const K extends readonly string[]>(
 // ---------------------------------------------------------------------------
 
 /** Standard normal PDF: `exp(-0.5 * x^2) / sqrt(2 * pi)` as a core Float64 `Expr`. */
-export const normPdf: (x: QfNumInput) => QfFloatExpr = takes("qf.normPdf", 1, (x: QfNumInput): QfFloatExpr => {
+export const normPdf: (x: QfNumInput) => QfFloatExpr = /* @__PURE__ */ takes("qf.normPdf", 1, (x: QfNumInput): QfFloatExpr => {
   const xf = asFloatExpr(x, "normPdf(x)");
   const expTerm = xf.mul(xf).mul(-0.5).exp();
   return expTerm.mul(INV_SQRT_2PI) as unknown as QfFloatExpr;
 });
 
 /** Standard normal CDF: `0.5 * erfc(-x / sqrt(2))` as a core Float64 `Expr`. */
-export const normCdf: (x: QfNumInput) => QfFloatExpr = takes("qf.normCdf", 1, (x: QfNumInput): QfFloatExpr => {
+export const normCdf: (x: QfNumInput) => QfFloatExpr = /* @__PURE__ */ takes("qf.normCdf", 1, (x: QfNumInput): QfFloatExpr => {
   const xf = asFloatExpr(x, "normCdf(x)");
   const erfcTerm = xf.mul(-INV_SQRT_2).erfc();
   return erfcTerm.mul(0.5) as unknown as QfFloatExpr;
@@ -1575,7 +1575,7 @@ function bsParts(opts: BsOptions) {
  * Black-Scholes-Merton European option price as a pure core Float64 `Expr` (§5.6, decision 0113).
  * Returns `NULL` when `spot <= 0`, `strike <= 0`, `vol <= 0`, or `time <= 0`.
  */
-export const bsPrice: (opts: BsOptions) => QfFloatExpr = takes(
+export const bsPrice: (opts: BsOptions) => QfFloatExpr = /* @__PURE__ */ takes(
   "qf.bsPrice",
   "1 spot strike rate vol time kind dividend",
   (opts: BsOptions): QfFloatExpr => {
@@ -1589,7 +1589,7 @@ export const bsPrice: (opts: BsOptions) => QfFloatExpr = takes(
  * Returns `NULL` when `spot <= 0`, `strike <= 0`, `vol <= 0`, or `time <= 0`.
  * Supports `convention: "math"` (default raw partial derivatives) or `"desk"` (vega/rho/vanna per +1%, volga per 1%^2, theta/charm per calendar day `/ 365`).
  */
-export const bsGreeks: (opts: BsGreeksOptions) => BsGreeks = takes(
+export const bsGreeks: (opts: BsGreeksOptions) => BsGreeks = /* @__PURE__ */ takes(
   "qf.bsGreeks",
   "1 spot strike rate vol time kind dividend convention",
   (opts: BsGreeksOptions): BsGreeks => {
@@ -1659,7 +1659,7 @@ export const withBsGreeks: <
   const Prefix extends string = "",
 >(
   opts: WithBsGreeksOptions<Prefix>,
-) => FrameFn<S, WithBsGreeksSchema<S, Prefix>> = takes(
+) => FrameFn<S, WithBsGreeksSchema<S, Prefix>> = /* @__PURE__ */ takes(
   "qf.withBsGreeks",
   "1 spot strike rate vol time kind dividend convention prefix",
   <
@@ -1914,7 +1914,7 @@ export const solveRoot: <
   const As extends string = "",
 >(
   opts: SolveRootOptions<S, As>,
-) => FrameFn<S, SolveRootSchema<S, As>> = takes(
+) => FrameFn<S, SolveRootSchema<S, As>> = /* @__PURE__ */ takes(
   "qf.solveRoot",
   "1 as f df initial target iterations tolerance min max nullOnNonConverged",
   <
@@ -2034,7 +2034,7 @@ export const impliedVol: <
   const As extends string = "iv",
 >(
   opts: ImpliedVolOptions<As>,
-) => FrameFn<S, ImpliedVolSchema<S, As>> = takes(
+) => FrameFn<S, ImpliedVolSchema<S, As>> = /* @__PURE__ */ takes(
   "qf.impliedVol",
   "1 price spot strike rate time kind dividend as initial min max iterations tolerance nullOnNonConverged",
   <
@@ -2239,7 +2239,7 @@ export const executionVsMid: <
   trades: L,
   quotes: R,
   opts?: ExecutionVsMidOptions<On, RS, P, B, A>,
-) => Frame<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>> = takes(
+) => Frame<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>> = /* @__PURE__ */ takes(
   "qf.executionVsMid",
   "3 on time side price bid ask tolerance tieBreak suffix",
   <
@@ -2359,7 +2359,7 @@ export const drawdown: <
   const Prefix extends string = "",
 >(
   opts: DrawdownOptions<S, K, Prefix>,
-) => FrameFn<S, DrawdownSchema<S, K, Prefix>> = takes(
+) => FrameFn<S, DrawdownSchema<S, K, Prefix>> = /* @__PURE__ */ takes(
   "qf.drawdown",
   "1 value on by orderBy prefix",
   <
@@ -2429,7 +2429,7 @@ export const realizedVol: <
   const As extends string = "realized_vol",
 >(
   opts: RealizedVolOptions<S, K, As>,
-) => FrameFn<S, RealizedVolSchema<S, As>> = takes(
+) => FrameFn<S, RealizedVolSchema<S, As>> = /* @__PURE__ */ takes(
   "qf.realizedVol",
   "1 price on by orderBy window rows minPeriods annualize ddof method zeroMean as",
   <
@@ -2536,7 +2536,7 @@ export const realizedVol: <
  * Returns `NULL` (never `±Inf`/`NaN`) when `std(r)` is zero or undefined (fewer than `ddof + 1` non-null
  * observations). NaN returns are treated as missing (skipped), like `skewness`/`cagr`.
  */
-export const sharpe: (opts: SharpeOptions) => Agg<TFloat, true> = takes(
+export const sharpe: (opts: SharpeOptions) => Agg<TFloat, true> = /* @__PURE__ */ takes(
   "qf.sharpe",
   "1 returns riskFree annualize ddof",
   (opts: SharpeOptions): Agg<TFloat, true> => {
@@ -2564,7 +2564,7 @@ export const sharpe: (opts: SharpeOptions) => Agg<TFloat, true> = takes(
  * `sqrt((farVol^2 * farTime - nearVol^2 * nearTime) / (farTime - nearTime))`.
  * Returns `NULL` when `farTime <= nearTime` or calendar variance is negative.
  */
-export const forwardVol: (opts: ForwardVolOptions) => QfFloatExpr = takes(
+export const forwardVol: (opts: ForwardVolOptions) => QfFloatExpr = /* @__PURE__ */ takes(
   "qf.forwardVol",
   "1 nearVol farVol nearTime farTime",
   (opts: ForwardVolOptions): QfFloatExpr => {
@@ -2584,7 +2584,7 @@ export const forwardVol: (opts: ForwardVolOptions) => QfFloatExpr = takes(
  * Extract implied event volatility, 1-SD event move, ATM straddle/MAD move (`sqrt(2/pi) * eventMoveStd`),
  * and event share of total term variance from a term volatility and clean non-event base volatility.
  */
-export const eventVol: (opts: EventVolOptions) => EventVolResult = takes(
+export const eventVol: (opts: EventVolOptions) => EventVolResult = /* @__PURE__ */ takes(
   "qf.eventVol",
   "1 termVol baseVol termDays eventDays annualize",
   (opts: EventVolOptions): EventVolResult => {
@@ -2624,7 +2624,7 @@ export const eventVol: (opts: EventVolOptions) => EventVolResult = takes(
  * Inverse of `eventVol()`: strip an implied/assumed event move out of a dirty term volatility
  * to recover the clean (ex-event) annualized base volatility.
  */
-export const cleanVol: (opts: CleanVolOptions) => QfFloatExpr = takes(
+export const cleanVol: (opts: CleanVolOptions) => QfFloatExpr = /* @__PURE__ */ takes(
   "qf.cleanVol",
   "1 termVol eventMovePct termDays eventDays annualize moveIsStd",
   (opts: CleanVolOptions): QfFloatExpr => {
@@ -2655,7 +2655,7 @@ export const cleanVol: (opts: CleanVolOptions) => QfFloatExpr = takes(
  * Term-structure-normalized weighted vega: `vega * sqrt((fulcrumDays / annualize) / time)`.
  * Normalizes vega exposures across maturities to a common fulcrum tenor (default 30d / 365).
  */
-export const weightedVega: (opts: WeightedVegaOptions) => QfFloatExpr = takes(
+export const weightedVega: (opts: WeightedVegaOptions) => QfFloatExpr = /* @__PURE__ */ takes(
   "qf.weightedVega",
   "1 vega time fulcrumDays annualize",
   (opts: WeightedVegaOptions): QfFloatExpr => {
@@ -2678,7 +2678,7 @@ export const weightedVega: (opts: WeightedVegaOptions) => QfFloatExpr = takes(
 /**
  * ATM straddle price approximation: `sqrt(2 / pi) * spot * vol * sqrt(time)` (~`0.7979 * S * sigma * sqrt(T)`).
  */
-export const straddleApprox: (opts: StraddleApproxOptions) => QfFloatExpr = takes(
+export const straddleApprox: (opts: StraddleApproxOptions) => QfFloatExpr = /* @__PURE__ */ takes(
   "qf.straddleApprox",
   "1 spot vol time",
   (opts: StraddleApproxOptions): QfFloatExpr => {
@@ -2695,7 +2695,7 @@ export const straddleApprox: (opts: StraddleApproxOptions) => QfFloatExpr = take
  * Implied 1-day standard deviation (`vol / sqrt(annualize)`) and 1-day ATM straddle/MAD breakeven
  * (`sqrt(2 / pi) * dailyStd`). Pass `annualize: 256` for the exact Rule-of-16 (`vol / 16`).
  */
-export const impliedDailyMove: (opts: ImpliedDailyMoveOptions) => ImpliedDailyMoveResult = takes(
+export const impliedDailyMove: (opts: ImpliedDailyMoveOptions) => ImpliedDailyMoveResult = /* @__PURE__ */ takes(
   "qf.impliedDailyMove",
   "1 vol annualize",
   (opts: ImpliedDailyMoveOptions): ImpliedDailyMoveResult => {
@@ -2717,7 +2717,7 @@ export const impliedDailyMove: (opts: ImpliedDailyMoveOptions) => ImpliedDailyMo
  * When `spot`, `strike`, and `time` are all supplied, also computes standardized moneyness
  * `ln(strike / spot) / (atmVol * sqrt(time))`.
  */
-export const normalizedSkew: (opts: NormalizedSkewOptions) => NormalizedSkewResult = takes(
+export const normalizedSkew: (opts: NormalizedSkewOptions) => NormalizedSkewResult = /* @__PURE__ */ takes(
   "qf.normalizedSkew",
   "1 wingVol atmVol spot strike time",
   (opts: NormalizedSkewOptions): NormalizedSkewResult => {
@@ -2753,7 +2753,7 @@ export const normalizedSkew: (opts: NormalizedSkewOptions) => NormalizedSkewResu
  * Variance Risk Premium (VRP) metrics comparing implied vs. realized volatility:
  * `volSpread = iv - rv`, `volRatio = iv / rv`, and `varSpread = iv^2 - rv^2`.
  */
-export const vrp: (opts: VrpOptions) => VrpResult = takes(
+export const vrp: (opts: VrpOptions) => VrpResult = /* @__PURE__ */ takes(
   "qf.vrp",
   "1 impliedVol realizedVol",
   (opts: VrpOptions): VrpResult => {
@@ -2772,7 +2772,7 @@ export const vrp: (opts: VrpOptions) => VrpResult = takes(
  * theoretical delta-hedged variance P&L (`0.5 * gamma * (dSpot^2 - (spot * vol)^2 * dt)`),
  * optional `vannaPnl`, `volgaPnl`, and `unexplainedPnl`.
  */
-export const optionPnlDecomp: (opts: OptionPnlDecompOptions) => OptionPnlDecompResult = takes(
+export const optionPnlDecomp: (opts: OptionPnlDecompOptions) => OptionPnlDecompResult = /* @__PURE__ */ takes(
   "qf.optionPnlDecomp",
   "1 spot dSpot vol dVol dt delta gamma vega theta vanna volga actualPnl contracts multiplier",
   (opts: OptionPnlDecompOptions): OptionPnlDecompResult => {
@@ -2851,7 +2851,7 @@ export const volRegime: <
   const Prefix extends string = "",
 >(
   opts: VolRegimeOptions<S, K, Prefix>,
-) => FrameFn<S, VolRegimeSchema<S, Prefix>> = takes(
+) => FrameFn<S, VolRegimeSchema<S, Prefix>> = /* @__PURE__ */ takes(
   "qf.volRegime",
   "1 price on by orderBy rows step minPeriods annualize prefix",
   <
@@ -2994,7 +2994,7 @@ export const parkinsonVol: <
   const As extends string = "parkinson_vol",
 >(
   opts: ParkinsonVolOptions<S, H, L, As>,
-) => FrameFn<S, ParkinsonVolSchema<S, As>> = takes(
+) => FrameFn<S, ParkinsonVolSchema<S, As>> = /* @__PURE__ */ takes(
   "qf.parkinsonVol",
   "1 high low on by orderBy window rows minPeriods annualize as",
   <
@@ -3076,7 +3076,7 @@ export const parkinsonVol: <
 /**
  * Volatility / variance drag (`0.5 * vol^2`) and continuous-time geometric compound return (`meanReturn - 0.5 * vol^2`).
  */
-export const volDrag: (opts: VolDragOptions) => VolDragResult = takes(
+export const volDrag: (opts: VolDragOptions) => VolDragResult = /* @__PURE__ */ takes(
   "qf.volDrag",
   "1 meanReturn vol",
   (opts: VolDragOptions): VolDragResult => {
@@ -3093,7 +3093,7 @@ export const volDrag: (opts: VolDragOptions) => VolDragResult = takes(
  * Continuous-time Kelly sizing (`fullKelly = (expectedReturn - riskFree) / vol^2`), fractional/capped position
  * size (`fraction`), and expected geometric log-wealth growth rate (`rf + f * (mu - rf) - 0.5 * f^2 * vol^2`).
  */
-export const kellyFraction: (opts: KellyOptions) => KellyResult = takes(
+export const kellyFraction: (opts: KellyOptions) => KellyResult = /* @__PURE__ */ takes(
   "qf.kellyFraction",
   "1 expectedReturn vol riskFree fraction maxLeverage",
   (opts: KellyOptions): KellyResult => {
@@ -3205,7 +3205,7 @@ function bondParts(opts: BondPriceOptions) {
  * dates, discount explicit cash flows via `zSpread({ cashFlows })`.
  * Uses smooth limit `F * (1 + c * T)` when `|y| < 1e-10`; returns `NULL` if `T <= 0`, `face <= 0`, `frequency <= 0`, or `1 + y/m <= 0`.
  */
-export const bondPrice: (opts: BondPriceOptions) => QfFloatExpr = takes(
+export const bondPrice: (opts: BondPriceOptions) => QfFloatExpr = /* @__PURE__ */ takes(
   "qf.bondPrice",
   "1 couponRate yield maturity face frequency",
   (opts: BondPriceOptions): QfFloatExpr => {
@@ -3218,7 +3218,7 @@ export const bondPrice: (opts: BondPriceOptions) => QfFloatExpr = takes(
  * `modifiedDuration`, `dv01`, `convexity`) consistent with `bondPrice()` and `qf.diff()`.
  * Assumes on-coupon-date settlement (`N = frequency * maturity` periods, zero accrued interest).
  */
-export const bondMetrics: (opts: BondPriceOptions) => BondMetrics = takes(
+export const bondMetrics: (opts: BondPriceOptions) => BondMetrics = /* @__PURE__ */ takes(
   "qf.bondMetrics",
   "1 couponRate yield maturity face frequency",
   (opts: BondPriceOptions): BondMetrics => {
@@ -3538,7 +3538,7 @@ export const bondYtm: <
   const As extends string = "ytm",
 >(
   opts: BondYtmOptions<As>,
-) => FrameFn<S, BondYtmSchema<S, As>> = takes(
+) => FrameFn<S, BondYtmSchema<S, As>> = /* @__PURE__ */ takes(
   "qf.bondYtm",
   "1 price couponRate maturity face frequency as initial min max iterations tolerance nullOnNonConverged",
   <
@@ -3569,7 +3569,7 @@ export const bondYtm: <
  * Supports `"continuous"` (default, alias `"linear"`) and `"annual"` (alias `"compound"`) compounding;
  * returns `NULL` when `farTime <= nearTime`, `nearTime < 0`, or (under `"annual"`/`"compound"`) `1 + rate <= 0`.
  */
-export const forwardRate: (opts: ForwardRateOptions) => QfFloatExpr = takes(
+export const forwardRate: (opts: ForwardRateOptions) => QfFloatExpr = /* @__PURE__ */ takes(
   "qf.forwardRate",
   "1 nearRate farRate nearTime farTime compounding",
   (opts: ForwardRateOptions): QfFloatExpr => {
@@ -3612,7 +3612,7 @@ export const forwardRate: (opts: ForwardRateOptions) => QfFloatExpr = takes(
  * - `convention: "belly"` (default, rates-desk 2s5s10s convention): `(shortWeight + longWeight) * belly - (shortWeight * short + longWeight * long)` (`2 * belly - (short + long)` for default weights `1, 1`).
  * - `convention: "wings"` (futures-curve convention): `(shortWeight * short + longWeight * long) - (shortWeight + longWeight) * belly` (`short - 2 * belly + long` for default weights `1, 1`).
  */
-export const yieldButterfly: (opts: CurveButterflyOptions) => CurveButterflyResult = takes(
+export const yieldButterfly: (opts: CurveButterflyOptions) => CurveButterflyResult = /* @__PURE__ */ takes(
   "qf.yieldButterfly",
   "1 short belly long shortWeight longWeight convention",
   (opts: CurveButterflyOptions): CurveButterflyResult => {
@@ -3644,7 +3644,7 @@ export const curveButterfly: (opts: CurveButterflyOptions) => CurveButterflyResu
  * Single-horizon fixed-income carry & rolldown return decomposition assuming an unchanged yield curve over `dt`:
  * `carry = (yield - financingRate) * dt`, `rolldown = -modifiedDuration * (rolledYield - yield)`, `total = carry + rolldown`.
  */
-export const carryRolldown: (opts: CarryRolldownOptions) => CarryRolldownResult = takes(
+export const carryRolldown: (opts: CarryRolldownOptions) => CarryRolldownResult = /* @__PURE__ */ takes(
   "qf.carryRolldown",
   "1 yield financingRate modifiedDuration rolledYield dt",
   (opts: CarryRolldownOptions): CarryRolldownResult => {
@@ -3671,7 +3671,7 @@ export const carryRolldown: (opts: CarryRolldownOptions) => CarryRolldownResult 
  * `riskNeutralPd = 1 - survivalProb` (with backward-compatible alias `defaultProb` pointing to the same risk-neutral PD).
  * Returns `NULL` when `recovery < 0 || recovery >= 1 || spread < 0 || horizon < 0`.
  */
-export const creditTriangle: (opts: CreditTriangleOptions) => CreditTriangleResult = takes(
+export const creditTriangle: (opts: CreditTriangleOptions) => CreditTriangleResult = /* @__PURE__ */ takes(
   "qf.creditTriangle",
   "1 spread recovery horizon",
   (opts: CreditTriangleOptions): CreditTriangleResult => {
@@ -3695,7 +3695,7 @@ export const creditTriangle: (opts: CreditTriangleOptions) => CreditTriangleResu
 );
 
 /** Cash-bond vs. CDS basis: `cdsSpread - bondSpread`. */
-export const cdsBasis: (opts: CdsBasisOptions) => QfFloatExpr = takes(
+export const cdsBasis: (opts: CdsBasisOptions) => QfFloatExpr = /* @__PURE__ */ takes(
   "qf.cdsBasis",
   "1 cdsSpread bondSpread",
   (opts: CdsBasisOptions): QfFloatExpr => {
@@ -3705,7 +3705,7 @@ export const cdsBasis: (opts: CdsBasisOptions) => QfFloatExpr = takes(
 );
 
 /** Ben Dor et al. (2007) Duration Times Spread: `spreadDuration * spread`. */
-export const dts: (opts: DtsOptions) => QfFloatExpr = takes(
+export const dts: (opts: DtsOptions) => QfFloatExpr = /* @__PURE__ */ takes(
   "qf.dts",
   "1 spreadDuration spread",
   (opts: DtsOptions): QfFloatExpr => {
@@ -3732,7 +3732,7 @@ export const zSpread: <
   const As extends string = "z_spread",
 >(
   opts: ZSpreadOptions<As>,
-) => FrameFn<S, ZSpreadSchema<S, As>> = takes(
+) => FrameFn<S, ZSpreadSchema<S, As>> = /* @__PURE__ */ takes(
   "qf.zSpread",
   "1 price as initial min max iterations tolerance nullOnNonConverged couponRate maturity zeroRate face frequency cashFlows compounding",
   <
@@ -4201,7 +4201,7 @@ export const zSpread: <
  * on low-leverage firms (`debtValue > 0` and `impliedSpread >= 0`).
  * Returns `NULL` when `assetValue <= 0 || debt <= 0 || assetVol <= 0 || time <= 0`.
  */
-export const mertonCredit: (opts: MertonCreditOptions) => MertonCreditResult = takes(
+export const mertonCredit: (opts: MertonCreditOptions) => MertonCreditResult = /* @__PURE__ */ takes(
   "qf.mertonCredit",
   "1 assetValue debt rate assetVol time drift",
   (opts: MertonCreditOptions): MertonCreditResult => {
@@ -4272,7 +4272,7 @@ export const volTargetWeights: <
   const TargetVol extends number | undefined = undefined,
 >(
   opts: VolTargetWeightsOptions<S, K, Prefix, TargetVol>,
-) => FrameFn<S, VolTargetWeightsSchema<S, Prefix, TargetVol>> = takes(
+) => FrameFn<S, VolTargetWeightsSchema<S, Prefix, TargetVol>> = /* @__PURE__ */ takes(
   "qf.volTargetWeights",
   "1 price returns by on orderBy window rows minPeriods annualize ddof method zeroMean budget targetVol maxLeverage lagWeights prefix",
   <
@@ -4539,7 +4539,7 @@ export const rollingBeta: <
   const Prefix extends string = "",
 >(
   opts: RollingBetaOptions<S, A, F, Prefix>,
-) => FrameFn<S, RollingBetaSchema<S, Prefix>> = takes(
+) => FrameFn<S, RollingBetaSchema<S, Prefix>> = /* @__PURE__ */ takes(
   "qf.rollingBeta",
   "1 assetReturn factorReturn on by orderBy window rows minPeriods prefix",
   <
@@ -4668,7 +4668,7 @@ export const rollingBeta: <
  * Returns `NULL` (never `±Inf`/`NaN`) when downside deviation is zero or non-finite, or no non-NaN return exists.
  * NaN returns are treated as missing (skipped), like `skewness`/`cagr`.
  */
-export const sortino: (opts: SortinoOptions) => Agg<TFloat, true> = takes(
+export const sortino: (opts: SortinoOptions) => Agg<TFloat, true> = /* @__PURE__ */ takes(
   "qf.sortino",
   "1 returns riskFree mar annualize",
   (opts: SortinoOptions): Agg<TFloat, true> => {
@@ -4702,7 +4702,7 @@ export const sortino: (opts: SortinoOptions) => Agg<TFloat, true> = takes(
  * Returns `NULL` (never `±Inf`/`NaN`) if no negative drawdown occurred (`min(drawdown) >= 0`), the result or
  * drawdown is non-finite, or no non-NaN return exists. NaN returns/drawdowns are treated as missing (skipped).
  */
-export const calmar: (opts: CalmarOptions) => Agg<TFloat, true> = takes(
+export const calmar: (opts: CalmarOptions) => Agg<TFloat, true> = /* @__PURE__ */ takes(
   "qf.calmar",
   "1 returns drawdown annualize",
   (opts: CalmarOptions): Agg<TFloat, true> => {
@@ -4724,7 +4724,7 @@ export const calmar: (opts: CalmarOptions) => Agg<TFloat, true> = takes(
  * Returns `NULL` (never `±Inf`/`NaN`) when the tracking error `std(r - benchmark)` is zero or undefined (fewer than
  * `ddof + 1` paired observations). NaN returns/benchmarks are treated as missing, so a pair containing NaN is skipped.
  */
-export const informationRatio: (opts: InformationRatioOptions) => Agg<TFloat, true> = takes(
+export const informationRatio: (opts: InformationRatioOptions) => Agg<TFloat, true> = /* @__PURE__ */ takes(
   "qf.informationRatio",
   "1 returns benchmark annualize ddof",
   (opts: InformationRatioOptions): Agg<TFloat, true> => {
@@ -4765,7 +4765,7 @@ function tailQuantileLevel(confidence: number, caller: string): number {
  * - `sign: "loss"` (default): positive loss magnitude `-quantile(1 - confidence)`
  * - `sign: "return"`: signed return `quantile(1 - confidence)`.
  */
-export const varHistorical: (opts: VarHistoricalOptions) => Agg<TFloat, true> = takes(
+export const varHistorical: (opts: VarHistoricalOptions) => Agg<TFloat, true> = /* @__PURE__ */ takes(
   "qf.varHistorical",
   "1 returns confidence sign approx",
   (opts: VarHistoricalOptions): Agg<TFloat, true> => {
@@ -4797,7 +4797,7 @@ export const cvar: <
   const Prefix extends string = "",
 >(
   opts: CvarOptions<S, K, By, Prefix>,
-) => FrameFn<S, CvarSchema<S, By, Prefix>> = takes(
+) => FrameFn<S, CvarSchema<S, By, Prefix>> = /* @__PURE__ */ takes(
   "qf.cvar",
   "1 returns confidence sign by threshold approx prefix",
   <
@@ -4894,7 +4894,7 @@ export const cvar: <
  * `(m3 - 3*m2*m1 + 2*m1^3) / std_pop^3` in pure single-pass ClickHouse SQL.
  * Returns `NULL` when fewer than 3 non-null observations exist or standard deviation is zero.
  */
-export const skewness: (opts: SkewnessOptions) => Agg<TFloat, true> = takes(
+export const skewness: (opts: SkewnessOptions) => Agg<TFloat, true> = /* @__PURE__ */ takes(
   "qf.skewness",
   "1 returns",
   (opts: SkewnessOptions): Agg<TFloat, true> => {
@@ -4916,7 +4916,7 @@ export const skewness: (opts: SkewnessOptions) => Agg<TFloat, true> = takes(
  * expanded algebraically as `(m4 - 4*m3*m1 + 6*m2*m1^2 - 3*m1^4) / var_pop^2` in pure single-pass ClickHouse SQL.
  * Returns `NULL` when fewer than 4 non-null observations exist or variance is zero.
  */
-export const kurtosis: (opts: KurtosisOptions) => Agg<TFloat, true> = takes(
+export const kurtosis: (opts: KurtosisOptions) => Agg<TFloat, true> = /* @__PURE__ */ takes(
   "qf.kurtosis",
   "1 returns excess",
   (opts: KurtosisOptions): Agg<TFloat, true> => {
@@ -4948,7 +4948,7 @@ export const kurtosis: (opts: KurtosisOptions) => Agg<TFloat, true> = takes(
  * `exp(mean(ln(1 + r)) * annualize) - 1` (default `annualize = 252`).
  * Returns `NULL` if any non-null observation satisfies `1 + r <= 0` or if all observations are `NULL`.
  */
-export const cagr: (opts: CagrOptions) => Agg<TFloat, true> = takes(
+export const cagr: (opts: CagrOptions) => Agg<TFloat, true> = /* @__PURE__ */ takes(
   "qf.cagr",
   "1 returns annualize",
   (opts: CagrOptions): Agg<TFloat, true> => {
@@ -4979,7 +4979,7 @@ export const maxDrawdownDuration: <
   const Prefix extends string = "",
 >(
   opts: MaxDrawdownDurationOptions<S, K, Prefix>,
-) => FrameFn<S, MaxDrawdownDurationSchema<S, Prefix>> = takes(
+) => FrameFn<S, MaxDrawdownDurationSchema<S, Prefix>> = /* @__PURE__ */ takes(
   "qf.maxDrawdownDuration",
   "1 value on by orderBy prefix",
   <
@@ -5075,7 +5075,7 @@ export const portfolioReturns: <
 ) => FrameFn<
   S,
   PortfolioReturnsSchema<S, PortfolioReturnsTimeCol<S, On, Order>, By, Prefix, [VolRows] extends [number] ? true : false>
-> = takes(
+> = /* @__PURE__ */ takes(
   "qf.portfolioReturns",
   "1 returns weight asset on by orderBy lagWeights costBps baseNav volRows minPeriods ddof annualize prefix",
   <
@@ -5350,7 +5350,7 @@ export const mertonInvert: <
   const Prefix extends string = "",
 >(
   opts: MertonInvertOptions<Prefix>,
-) => FrameFn<S, MertonInvertSchema<S, Prefix>> = takes(
+) => FrameFn<S, MertonInvertSchema<S, Prefix>> = /* @__PURE__ */ takes(
   "qf.mertonInvert",
   "1 equityValue equityVol debt rate time drift iterations tolerance minVol maxVol nullOnNonConverged prefix",
   <
@@ -5625,7 +5625,7 @@ export const stressGrid: <
   holdings: L,
   scenarios: R,
   opts?: StressGridOptions<GroupBy, Prefix, RS>,
-) => Frame<StressGridSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, GroupBy, Prefix, RS>> = takes(
+) => Frame<StressGridSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, GroupBy, Prefix, RS>> = /* @__PURE__ */ takes(
   "qf.stressGrid",
   "3 scenario marketValue notional dv01 convexity cs01 spreadDuration delta gamma vega fxExposure rateShockBps spreadShockBps equityShockPct volShockPts fxShockPct groupBy prefix suffix",
   <
@@ -5843,7 +5843,7 @@ export const stressGrid: <
 );
 
 /** Namespace bundle mirroring `@chdf/chdf/packs/qf` named exports. */
-export const qf: QfNamespace = Object.freeze({
+export const qf: QfNamespace = /* @__PURE__ */ Object.freeze({
   diff,
   grad,
   normPdf,

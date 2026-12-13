@@ -639,7 +639,7 @@ export const vintageAsOf: <
   base: L,
   macroSeries: R,
   opts?: VintageAsOfOptions<By, How, RS>,
-) => Frame<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>> = takes(
+) => Frame<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>> = /* @__PURE__ */ takes(
   "macro.vintageAsOf",
   "3 asOf publishedAt periodDate latestPeriod by tolerance allowExact strictBefore how tieBreak suffix",
   <
@@ -814,7 +814,7 @@ export const vintageAsOf: <
  * Role preset for FRED/ALFRED-style bitemporal vintage tables: sets `eventTime` and `knownAt` to `publishedAt`
  * (default `"published_at"`), `entityKeys` (default `["series_id"]`), and `uniqueOrder` (default `true`).
  */
-export const vintageRoles: (opts?: VintageRolesOptions) => ScopedRoles<never> = takes(
+export const vintageRoles: (opts?: VintageRolesOptions) => ScopedRoles<never> = /* @__PURE__ */ takes(
   "macro.vintageRoles",
   "1 publishedAt entityKeys uniqueOrder value unit",
   (opts: VintageRolesOptions = {}): ScopedRoles<never> => {
@@ -853,7 +853,7 @@ export const vintageRoles: (opts?: VintageRolesOptions) => ScopedRoles<never> = 
  * - `nonAdditive` -> `nonAdditive`
  * - `currencyColumn` -> enforces `L12` currency safety on every declared measure.
  */
-export const balanceSheetRoles: (opts: BalanceSheetRolesOptions) => ScopedRoles<never> = takes(
+export const balanceSheetRoles: (opts: BalanceSheetRolesOptions) => ScopedRoles<never> = /* @__PURE__ */ takes(
   "macro.balanceSheetRoles",
   "1 eventTime entityKeys uniqueOrder stocks flows ratios nonAdditive currencyColumn currency unit",
   (opts: BalanceSheetRolesOptions): ScopedRoles<never> => {
@@ -962,7 +962,7 @@ export const macroSurprise: <
   const Prefix extends string = "",
 >(
   opts: MacroSurpriseOptions<S, A, E, Prefix>,
-) => FrameFn<S, MacroSurpriseSchema<S, Prefix>> = takes(
+) => FrameFn<S, MacroSurpriseSchema<S, Prefix>> = /* @__PURE__ */ takes(
   "macro.macroSurprise",
   "1 actual expected on by orderBy rows minPeriods ddof prefix",
   <
@@ -1080,7 +1080,7 @@ export const macroSurprise: <
  * - `"deflation"`: `growth < growthThreshold && inflation < inflationThreshold`
  * - `NULL` if either signal (or threshold) is `NULL` or `NaN`.
  */
-export const macroQuadrant: (opts: MacroQuadrantOptions) => Expr<TStr, true> = takes(
+export const macroQuadrant: (opts: MacroQuadrantOptions) => Expr<TStr, true> = /* @__PURE__ */ takes(
   "macro.macroQuadrant",
   "1 growth inflation growthThreshold inflationThreshold",
   (opts: MacroQuadrantOptions): Expr<TStr, true> => {
@@ -1122,7 +1122,7 @@ export const regimeAttribution: <
   const Prefix extends string = "",
 >(
   opts: RegimeAttributionOptions<S, Regime, By, Prefix>,
-) => FrameFn<S, RegimeAttributionSchema<S, Regime, By, Prefix>> = takes(
+) => FrameFn<S, RegimeAttributionSchema<S, Regime, By, Prefix>> = /* @__PURE__ */ takes(
   "macro.regimeAttribution",
   "1 regime returns by annualize riskFree ddof dropNull minObs prefix",
   <
@@ -1251,7 +1251,7 @@ export const regimeAttribution: <
  * - `stabilizingPrimaryBalance = snowball`
  * - `projectedDebtChange = snowball - primaryBalance` (default `primaryBalance = 0`).
  */
-export const debtDynamics: (opts: DebtDynamicsOptions) => DebtDynamicsResult = takes(
+export const debtDynamics: (opts: DebtDynamicsOptions) => DebtDynamicsResult = /* @__PURE__ */ takes(
   "macro.debtDynamics",
   "1 debtToGdp nominalRate nominalGrowth primaryBalance",
   (opts: DebtDynamicsOptions): DebtDynamicsResult => {
@@ -1291,7 +1291,7 @@ export const debtDynamics: (opts: DebtDynamicsOptions) => DebtDynamicsResult = t
  * (when `maturityYears` is supplied) `s = maturityYears * periodsPerYear`.
  * Returns `NULL` when maturity `<= 0`, `1 + i_p <= 0`, or `debtToIncome < 0`.
  */
-export const debtServiceRatio: (opts: DebtServiceRatioOptions) => MacroFloatExpr = takes(
+export const debtServiceRatio: (opts: DebtServiceRatioOptions) => MacroFloatExpr = /* @__PURE__ */ takes(
   "macro.debtServiceRatio",
   "1 debtToIncome rate maturityPeriods maturityYears periodsPerYear",
   (opts: DebtServiceRatioOptions): MacroFloatExpr => {
@@ -1350,7 +1350,7 @@ export const maturityWall: <
   const RefiRate extends number | (keyof S & string) | undefined = undefined,
 >(
   opts: MaturityWallOptions<S, Bucket, P, By, RefiRate>,
-) => FrameFn<S, MaturityWallSchema<S, Bucket, P, By, RefiRate>> = takes(
+) => FrameFn<S, MaturityWallSchema<S, Bucket, P, By, RefiRate>> = /* @__PURE__ */ takes(
   "macro.maturityWall",
   "1 bucket principal coupon by refiRate",
   <
@@ -1464,7 +1464,7 @@ export const maturityWall: <
  * - `fixedChargeCoverage = ebitda / fixedCharges` (defaults to `interestExpense`; `NULL` when `<= 0`)
  * - `debtToCapital = totalDebt / (totalDebt + equity)` (`NULL` when `equity` omitted or `totalDebt + equity <= 0`).
  */
-export const creditFundamentals: (opts: CreditFundamentalsOptions) => CreditFundamentalsResult = takes(
+export const creditFundamentals: (opts: CreditFundamentalsOptions) => CreditFundamentalsResult = /* @__PURE__ */ takes(
   "macro.creditFundamentals",
   "1 ebitda interestExpense totalDebt cash fixedCharges equity",
   (opts: CreditFundamentalsOptions): CreditFundamentalsResult => {
@@ -1511,7 +1511,7 @@ export const creditFundamentals: (opts: CreditFundamentalsOptions) => CreditFund
  * - `exact: false`: `nominal - inflation`.
  * (Contrast `breakevenInflation`, which defaults `exact: false` per street TIPS/Treasury breakeven convention.)
  */
-export const fisherRealRate: (opts: FisherRealRateOptions) => MacroFloatExpr = takes(
+export const fisherRealRate: (opts: FisherRealRateOptions) => MacroFloatExpr = /* @__PURE__ */ takes(
   "macro.fisherRealRate",
   "1 nominal inflation exact",
   (opts: FisherRealRateOptions): MacroFloatExpr => {
@@ -1533,7 +1533,7 @@ export const fisherRealRate: (opts: FisherRealRateOptions) => MacroFloatExpr = t
  * - `exact: true`: `(1 + nominalYield) / (1 + realYield) - 1` (`NULL` when `1 + realYield <= 0`).
  * (Contrast `fisherRealRate`, which defaults `exact: true`.)
  */
-export const breakevenInflation: (opts: BreakevenInflationOptions) => MacroFloatExpr = takes(
+export const breakevenInflation: (opts: BreakevenInflationOptions) => MacroFloatExpr = /* @__PURE__ */ takes(
   "macro.breakevenInflation",
   "1 nominalYield realYield exact",
   (opts: BreakevenInflationOptions): MacroFloatExpr => {
@@ -1555,7 +1555,7 @@ export const breakevenInflation: (opts: BreakevenInflationOptions) => MacroFloat
  * - `"compound"` or `"annual"` (alias): `((1 + farRate)^farTime / (1 + nearRate)^nearTime)^(1 / (farTime - nearTime)) - 1`
  * Returns `NULL` when `farTime <= nearTime`, `nearTime < 0`, or (under `"compound"`/`"annual"`) `1 + rate <= 0`.
  */
-export const forwardInflation: (opts: ForwardInflationOptions) => MacroFloatExpr = takes(
+export const forwardInflation: (opts: ForwardInflationOptions) => MacroFloatExpr = /* @__PURE__ */ takes(
   "macro.forwardInflation",
   "1 nearRate nearTime farRate farTime compounding",
   (opts: ForwardInflationOptions): MacroFloatExpr => {
@@ -1606,7 +1606,7 @@ export const forwardInflation: (opts: ForwardInflationOptions) => MacroFloatExpr
  * - `impliedCutProb = clamp(-expectedSteps, 0, 1)` (single-step clamped probability)
  * Returns `NULL` when `meetingDay < 0 || meetingDay >= daysInMonth || daysInMonth <= 0` (and `NULL` steps/probabilities if `step <= 0`).
  */
-export const fedFundsImpliedMove: (opts: FedFundsImpliedMoveOptions) => FedFundsImpliedMoveResult = takes(
+export const fedFundsImpliedMove: (opts: FedFundsImpliedMoveOptions) => FedFundsImpliedMoveResult = /* @__PURE__ */ takes(
   "macro.fedFundsImpliedMove",
   "1 futuresPrice preMeetingRate meetingDay daysInMonth step",
   (opts: FedFundsImpliedMoveOptions): FedFundsImpliedMoveResult => {
@@ -1649,7 +1649,7 @@ export const fedFundsImpliedMove: (opts: FedFundsImpliedMoveOptions) => FedFunds
  * Real exchange rate `realFx = nominalFx * (foreignPrice / domesticPrice)` and optional PPP valuation gap
  * `pppDeviation = realFx / pppBaseline - 1` when `pppBaseline` is supplied.
  */
-export const realExchangeRate: (opts: RealExchangeRateOptions) => RealExchangeRateResult = takes(
+export const realExchangeRate: (opts: RealExchangeRateOptions) => RealExchangeRateResult = /* @__PURE__ */ takes(
   "macro.realExchangeRate",
   "1 nominalFx foreignPrice domesticPrice pppBaseline",
   (opts: RealExchangeRateOptions): RealExchangeRateResult => {
@@ -1681,7 +1681,7 @@ export const realExchangeRate: (opts: RealExchangeRateOptions) => RealExchangeRa
  *   `rateDiffCarry = foreignRate - domesticRate`, `forwardImpliedCarry = (spot / forward - 1) / time`.
  * `forwardImpliedCarry` is emitted when both `spot` and `forward` are supplied (`time` defaults to `1`).
  */
-export const fxCarry: (opts: FxCarryOptions) => FxCarryResult = takes(
+export const fxCarry: (opts: FxCarryOptions) => FxCarryResult = /* @__PURE__ */ takes(
   "macro.fxCarry",
   "1 domesticRate foreignRate spot forward time quoteConvention",
   (opts: FxCarryOptions): FxCarryResult => {
@@ -1760,7 +1760,7 @@ export const convertCurrency: <
     LocalReturn,
     [CarryCol] extends [string] ? true : [FwdCol] extends [string] ? true : false
   >
-> = takes(
+> = /* @__PURE__ */ takes(
   "macro.convertCurrency",
   "3 value baseCurrency currency fxCurrency asOf time spot forward carryRate localReturn by direction tolerance allowExact tieBreak as fxCol prefix",
   <
@@ -2056,7 +2056,7 @@ export const convertCurrency: <
 );
 
 /** Namespace bundle mirroring `@chdf/chdf/packs/macro` named exports. */
-export const macro: MacroNamespace = Object.freeze({
+export const macro: MacroNamespace = /* @__PURE__ */ Object.freeze({
   vintageAsOf,
   vintageRoles,
   balanceSheetRoles,

@@ -121,8 +121,50 @@ export function verdict(budgets: readonly Budget[], measured: Readonly<Record<st
 // ---------------------------------------------------------------------------
 
 /** Published browser/isomorphic entry points mapped to their source files (spec §3.2; package.json `exports`, decision 0097). */
-export const ENTRY_POINTS = { core: "src/index.ts", guide: "src/guide.ts", arrow: "src/arrow.ts", sealed: "src/sealed.ts" } as const;
+export const ENTRY_POINTS = {
+  core: "src/index.ts",
+  guide: "src/guide.ts",
+  arrow: "src/arrow.ts",
+  sealed: "src/sealed.ts",
+  "packs.qf": "src/packs/qf.ts",
+  "packs.macro": "src/packs/macro.ts",
+  "packs.futures": "src/packs/futures.ts",
+  "packs.otel": "src/packs/otel.ts",
+  "packs.analytics": "src/packs/analytics.ts",
+  "packs.genai": "src/packs/genai.ts",
+  "packs.ops": "src/packs/ops.ts",
+} as const;
 export type EntryPoint = keyof typeof ENTRY_POINTS;
+
+const WK_GEOJSON_STUB = [
+  "const unsupported = () => {",
+  '  throw new Error("GeoArrow (@uwdata/wk-geojson) is not supported in chdf builds.");',
+  "};",
+  "export const wkbToGeoJSON = unsupported;",
+  "export const wktToGeoJSON = unsupported;",
+  "export const geoJSONToWKB = unsupported;",
+  "export const geoJSONToWKT = unsupported;",
+  "",
+].join("\n");
+
+/**
+ * Replaces `@uwdata/wk-geojson` with a minimal throwing stub when bundling.
+ * `src/arrow.ts` never sets Flechette's `useGeoJSON` option, so WKB/WKT GeoArrow decoders
+ * are unreachable; stubbing drops ~1.7 kB gzip from `chdf` core and `chdf/arrow` (issue #455).
+ */
+export const wkGeoJsonStubPlugin: Plugin = {
+  name: "chdf-wk-geojson-stub",
+  setup(b) {
+    b.onResolve({ filter: /^@uwdata\/wk-geojson(?:\/.*)?$/ }, (args) => ({
+      path: args.path,
+      namespace: "chdf-wk-geojson-stub",
+    }));
+    b.onLoad({ filter: /.*/, namespace: "chdf-wk-geojson-stub" }, () => ({
+      contents: WK_GEOJSON_STUB,
+      loader: "js",
+    }));
+  },
+};
 
 /**
  * `src/guide.ts` uses only `types` and `operators` from `spec/data/types.json`, not the large
@@ -150,7 +192,25 @@ export async function bundleEntry(entry: EntryPoint): Promise<{ readonly code: U
     target: "es2022",
     platform: "neutral",
     mainFields: ["module", "main"],
-    plugins: entry === "guide" ? [guideTypesTrimPlugin] : [],
+    plugins: entry === "guide" ? [wkGeoJsonStubPlugin, guideTypesTrimPlugin] : [wkGeoJsonStubPlugin],
+    write: false,
+    metafile: true,
+    logLevel: "silent",
+  });
+  return { code: bundle.outputFiles[0]!.contents, metafile: bundle.metafile };
+}
+
+/** Bundles a single named export (`sharpe`) from `packs/qf` to guard pack tree-shaking (`@__PURE__`, issue #455). */
+export async function bundlePackSingle(): Promise<{ readonly code: Uint8Array; readonly metafile: Metafile }> {
+  const bundle = await build({
+    stdin: { contents: 'export { sharpe } from "./src/packs/qf.ts";\n', resolveDir: process.cwd(), loader: "ts" },
+    bundle: true,
+    minify: true,
+    format: "esm",
+    target: "es2022",
+    platform: "neutral",
+    mainFields: ["module", "main"],
+    plugins: [wkGeoJsonStubPlugin],
     write: false,
     metafile: true,
     logLevel: "silent",
@@ -164,12 +224,22 @@ export const bundleCore = (): ReturnType<typeof bundleEntry> => bundleEntry("cor
 /** Returns gzipped byte length at default zlib compression level. */
 export const gzipBytes = (code: Uint8Array): number => gzipSync(code).length;
 
-/** Measures gzip bytes for every entry point plus `core.gzip.max` and `guide.gzip.max`. */
+/** Measures gzip bytes for every entry point plus `core.gzip.max`, `guide.gzip.max`, `packs.qf.single.gzip`, and `packs.qf.single.gzip.max`. */
 export async function measureSize(): Promise<Record<string, number>> {
   const names = Object.keys(ENTRY_POINTS) as EntryPoint[];
-  const bytes = await Promise.all(names.map(async (entry) => gzipBytes((await bundleEntry(entry)).code)));
+  const [bytes, singleBundle] = await Promise.all([
+    Promise.all(names.map(async (entry) => gzipBytes((await bundleEntry(entry)).code))),
+    bundlePackSingle(),
+  ]);
   const measured: Record<string, number> = Object.fromEntries(names.map((entry, i) => [`${entry}.gzip`, bytes[i]!]));
-  return { ...measured, "core.gzip.max": measured["core.gzip"]!, "guide.gzip.max": measured["guide.gzip"]! };
+  const singleGzip = gzipBytes(singleBundle.code);
+  return {
+    ...measured,
+    "core.gzip.max": measured["core.gzip"]!,
+    "guide.gzip.max": measured["guide.gzip"]!,
+    "packs.qf.single.gzip": singleGzip,
+    "packs.qf.single.gzip.max": singleGzip,
+  };
 }
 
 // ---------------------------------------------------------------------------

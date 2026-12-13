@@ -6,12 +6,21 @@ Measured bundle-size and type-check cost budgets for chdf. This file is the sing
 
 | Budget | Pinned | Margin | What it is |
 | :-- | --: | --: | :-- |
-| `core.gzip` | 248 660 B | 10 % | Full `chdf` entry point (all core + folded exports and auto-registered `ArrowStream` + LZ4 codec), bundled and minified with esbuild, gzipped; pure folded modules (`model`, `local`, `source`, `ts`, `exact`) remain tree-shakeable when unused (decision 0097) |
+| `core.gzip` | 249 392 B | 10 % | Full `chdf` entry point (all core + folded exports and auto-registered `ArrowStream` + LZ4 codec), bundled and minified with esbuild, gzipped; pure folded modules (`model`, `local`, `source`, `ts`, `exact`) remain tree-shakeable when unused (decision 0097) |
 | `core.gzip.max` | 256 000 B | ceiling | Core bundle ceiling (spec §3.2), raised from 30 000 B via decisions 0032 (40 KB), 0043 (60 KB), 0056 (75 KB), 0074 (100 KB), 0084 (130 KB), and 0095 (256 KB), and finalized in decision 0105 (E11) |
-| `guide.gzip` | 30 844 B | 10 % | Full `chdf/guide` entry point (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs` and its seven data files including `docs.json`), bundled and gzipped; tracked separately from `core.gzip` (decisions 0022, 0100, 0112) |
+| `guide.gzip` | 31 036 B | 10 % | Full `chdf/guide` entry point (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs` and its seven data files including `docs.json`), bundled and gzipped; tracked separately from `core.gzip` (decisions 0022, 0100, 0112) |
 | `guide.gzip.max` | 35 000 B | ceiling | Hard ceiling on standalone `chdf/guide` gzip size so `chdf guide` remains complete in a single AI context read (O-19, decision 0112) |
-| `arrow.gzip` | 35 805 B | 10 % | Standalone `chdf/arrow` entry point (Flechette codec, framing checks, batched UTF-8 strings, LZ4 Frame decompression), bundled and gzipped; auto-registered by `chdf` and retained standalone so `chdf/sealed` apps can opt in without pulling the compiler (decisions 0011, 0029, 0078, 0097) |
-| `sealed.gzip` | 33 453 B | 10 % | Full `chdf/sealed` compiler-free, Arrow-free, Node-free runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`, `createSealedHandler`), bundled and gzipped; imports zero compiler, Arrow/Flechette, or `node:*` code (decisions 0083, 0097, 0135) |
+| `arrow.gzip` | 36 362 B | 10 % | Standalone `chdf/arrow` entry point (Flechette codec, framing checks, batched UTF-8 strings, LZ4 Frame decompression), bundled and gzipped; auto-registered by `chdf` and retained standalone so `chdf/sealed` apps can opt in without pulling the compiler (decisions 0011, 0029, 0078, 0097) |
+| `sealed.gzip` | 33 607 B | 10 % | Full `chdf/sealed` compiler-free, Arrow-free, Node-free runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`, `createSealedHandler`), bundled and gzipped; imports zero compiler, Arrow/Flechette, or `node:*` code (decisions 0083, 0097, 0135) |
+| `packs.qf.gzip` | 52 833 B | 10 % | Full `@chdf/chdf/packs/qf` quantitative finance domain pack, bundled and gzipped (`/* @__PURE__ */`-annotated for subpath tree-shaking, decision 0144) |
+| `packs.qf.single.gzip` | 21 402 B | 10 % | Single-function tree-shaken import (`export { sharpe } from "./src/packs/qf.ts"`), bundled and gzipped to guard pack `@__PURE__` annotations against tree-shaking regressions (decision 0144) |
+| `packs.qf.single.gzip.max` | 25 000 B | ceiling | Hard ceiling on single-function `packs/qf` (`sharpe`) tree-shaken gzip size (decision 0144) |
+| `packs.macro.gzip` | 30 088 B | 10 % | Full `@chdf/chdf/packs/macro` macroeconomic & sovereign rates pack, bundled and gzipped (decision 0144) |
+| `packs.futures.gzip` | 28 920 B | 10 % | Full `@chdf/chdf/packs/futures` futures & commodities curve pack, bundled and gzipped (decision 0144) |
+| `packs.otel.gzip` | 25 317 B | 10 % | Full `@chdf/chdf/packs/otel` OpenTelemetry traces & logs pack, bundled and gzipped (decision 0144) |
+| `packs.analytics.gzip` | 30 959 B | 10 % | Full `@chdf/chdf/packs/analytics` product analytics & experimentation pack, bundled and gzipped (decision 0144) |
+| `packs.genai.gzip` | 29 113 B | 10 % | Full `@chdf/chdf/packs/genai` GenAI telemetry & cost attribution pack, bundled and gzipped (decision 0144) |
+| `packs.ops.gzip` | 27 392 B | 10 % | Full `@chdf/chdf/packs/ops` ClickHouse observability & operations pack, bundled and gzipped (decision 0144) |
 | `types.current.instantiations` | 332 967 | 5 % | TypeScript 7.0 type instantiations (single-threaded checker) for the wide-catalog program against the contracts |
 | `types.current.seconds.max` | 60 s | ceiling | Maximum check time for the wide-catalog program on TypeScript 7.0 (~0.6 s idle, up to 12.1 s under heavy machine load) |
 

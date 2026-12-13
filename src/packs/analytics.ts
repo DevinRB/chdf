@@ -428,7 +428,7 @@ function normalQuantile(p: number): number {
  * optional `dimensions` for event/channel/variant, and `measures` for additive revenue/value or non-additive metrics).
  * Pass to `frame.withRoles(analytics.eventRoles(...))` or `createModel(..., { roles: analytics.eventRoles(...) })`.
  */
-export const eventRoles: (opts?: EventRolesOptions) => ScopedRoles<never> = takes(
+export const eventRoles: (opts?: EventRolesOptions) => ScopedRoles<never> = /* @__PURE__ */ takes(
   "analytics.eventRoles",
   "1 time entity tieBreakSeq uniqueOrder event channel variant dimensions measure measures nonAdditive currency currencyColumn unit",
   (opts: EventRolesOptions = {}): ScopedRoles<never> => {
@@ -520,7 +520,7 @@ interface NormalizedStep {
   readonly usesEventCol: boolean;
 }
 
-const VALID_FUNNEL_MODES = new Set<FunnelMode>(["default", "strict_deduplication", "strict_order", "strict_increase"]);
+const VALID_FUNNEL_MODES = /* @__PURE__ */ new Set<FunnelMode>(["default", "strict_deduplication", "strict_order", "strict_increase"]);
 
 function normalizeFunnelSteps(rawSteps: unknown): readonly NormalizedStep[] {
   if (!Array.isArray(rawSteps) || rawSteps.length < 2) {
@@ -575,7 +575,7 @@ function normalizeFunnelSteps(rawSteps: unknown): readonly NormalizedStep[] {
 export const funnel: {
   (opts: FunnelOptions<NamedFunnelStep>): <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<DynamicSchema>;
   (opts: FunnelOptions<FunnelStep>): <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<DynamicSchema>;
-} = takes(
+} = /* @__PURE__ */ takes(
   "analytics.funnel",
   "1 steps window entity time event by mode",
   (opts: FunnelOptions): (<S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<DynamicSchema>) => {
@@ -744,7 +744,7 @@ export const funnel: {
  * are counted once; users who never return remain in `cohort_size` and yield `0`, never `NULL`), and tags
  * retention rates `r0..rN` via `withRoles()` as `ratio` measures so `rollup()` recomputes `sum(pK) / sum(cohort_size)`.
  */
-export const retention: (opts: RetentionOptions) => <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<DynamicSchema> = takes(
+export const retention: (opts: RetentionOptions) => <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<DynamicSchema> = /* @__PURE__ */ takes(
   "analytics.retention",
   "1 periods every tz entity time event startEvent returnEvent by",
   (opts: RetentionOptions): (<S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<DynamicSchema>) => {
@@ -902,7 +902,7 @@ export const sessionize: <
   const Summarize extends boolean = false,
 >(
   opts?: SessionizeOptions<SessionNumCol, SessionIdCol, Summarize>,
-) => FrameFn<S, SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize>> = takes(
+) => FrameFn<S, SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize>> = /* @__PURE__ */ takes(
   "analytics.sessionize",
   "1 gap entity time sessionIdCol sessionNumCol summarize by tieBreak",
   <
@@ -1088,7 +1088,7 @@ export const sessionize: <
  * (or approximate HLL distinct counts when `approx: true`), zero-guards ratios, and tags all outputs
  * as `nonAdditive` via `withRoles()` so `rollup()` never sums distinct active-user counts or averages ratios across days.
  */
-export const dauMau: <S extends Schema = DynamicSchema>(opts?: DauMauOptions) => FrameFn<S, DynamicSchema> = takes(
+export const dauMau: <S extends Schema = DynamicSchema>(opts?: DauMauOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "analytics.dauMau",
   "1 entity time by approx tz",
   <S extends Schema = DynamicSchema>(opts: DauMauOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -1213,7 +1213,7 @@ export const dauMau: <S extends Schema = DynamicSchema>(opts?: DauMauOptions) =>
 // 6. Causal Multi-Touch Marketing Attribution (`attribution`)
 // ---------------------------------------------------------------------------
 
-const VALID_ATTR_MODELS = new Set<AttributionModel>(["last_touch", "first_touch", "time_decay"]);
+const VALID_ATTR_MODELS = /* @__PURE__ */ new Set<AttributionModel>(["last_touch", "first_touch", "time_decay"]);
 
 /**
  * Causal marketing attribution joining `touches` to `conversions` within `window` (default `"30d"`):
@@ -1225,7 +1225,7 @@ const VALID_ATTR_MODELS = new Set<AttributionModel>(["last_touch", "first_touch"
  * Returns `[...by, channel, attributed_conversions, attributed_value, conversion_share]` with `conversion_share`
  * tagged `nonAdditive` via `withRoles()`.
  */
-export const attribution: (touches: AnyFrame, conversions: AnyFrame, opts?: AttributionOptions) => Frame<DynamicSchema> = takes(
+export const attribution: (touches: AnyFrame, conversions: AnyFrame, opts?: AttributionOptions) => Frame<DynamicSchema> = /* @__PURE__ */ takes(
   "analytics.attribution",
   "3 model window halfLife entity touchTime convTime channel value by",
   (touches: AnyFrame, conversions: AnyFrame, opts: AttributionOptions = {}): Frame<DynamicSchema> => {
@@ -1526,7 +1526,7 @@ export const attribution: (touches: AnyFrame, conversions: AnyFrame, opts?: Attr
  *
  * Tags all statistical outputs via `withRoles()` (`ratio` / `nonAdditive`) so `rollup()` never averages rates or p-values.
  */
-export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) => FrameFn<S, DynamicSchema> = takes(
+export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "analytics.abTest",
   "1 variant control converted metric by alpha",
   <S extends Schema = DynamicSchema>(opts: AbTestOptions = {}): FrameFn<S, DynamicSchema> => {
@@ -1795,7 +1795,7 @@ export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) =>
 // ---------------------------------------------------------------------------
 
 /** Product, web & event analytics pack (`@chdf/chdf/packs/analytics`). */
-export const analytics: AnalyticsNamespace = Object.freeze({
+export const analytics: AnalyticsNamespace = /* @__PURE__ */ Object.freeze({
   eventRoles,
   funnel,
   retention,
