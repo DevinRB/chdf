@@ -5,6 +5,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  BUILTIN_LOCAL,
+} from "../src/builtins.ts";
+import { nodeType } from "../src/expr.ts";
+import {
   ChdfError,
   asc,
   connect,
@@ -19,9 +23,37 @@ import {
   tableRef,
   toLocal,
   where,
+  type DateValue,
+  type DecimalValue,
+  type InstantValue,
   type Table,
 } from "../src/index.ts";
+import { type Row as DiffRow } from "../dogfood/engine.ts";
+import {
+  Lab,
+  accepts,
+  compare,
+  exprSample,
+  numericSample,
+  reductionSample,
+  reference,
+  sample,
+  serverText,
+  temporalSample,
+} from "./differential.ts";
 import { engine } from "./fixture.ts";
+import {
+  build,
+  frameOf,
+  generateCase,
+  joinCase,
+  show,
+  tableOf,
+  type Case,
+  type Step,
+  type X,
+} from "./generate.ts";
+import { parseType as refTypeOf, type Ty, type Value as RefValue } from "./reference.ts";
 
 const db = engine();
 
@@ -1159,8 +1191,10 @@ test("§5.7, L5 [fixture]: toLocal() arr.map() and arr.filter() convert elements
 });
 
 test("§5.7, S6 [fixture]: toLocal() leftJoin() preserves non-nullable right Array/Map/Tuple columns with ClickHouse empty defaults (#415)", async () => {
-  db.exec("DROP TABLE IF EXISTS default.local_lj_l; DROP TABLE IF EXISTS default.local_lj_r;");
-  db.exec("CREATE TABLE default.local_lj_l (k Int32) ENGINE = Memory; INSERT INTO default.local_lj_l VALUES (1), (2);");
+  db.exec("DROP TABLE IF EXISTS default.local_lj_l");
+  db.exec("DROP TABLE IF EXISTS default.local_lj_r");
+  db.exec("CREATE TABLE default.local_lj_l (k Int32) ENGINE = Memory");
+  db.exec("INSERT INTO default.local_lj_l VALUES (1), (2)");
   db.exec(`
     CREATE TABLE default.local_lj_r (
       k Int32,
@@ -1168,15 +1202,15 @@ test("§5.7, S6 [fixture]: toLocal() leftJoin() preserves non-nullable right Arr
       m Map(String, Int32),
       tp Tuple(Int64, String),
       s Int32
-    ) ENGINE = Memory;
-    INSERT INTO default.local_lj_r VALUES (1, [10, 20], map('x', 5), (99, 'hi'), 7);
+    ) ENGINE = Memory
   `);
+  db.exec("INSERT INTO default.local_lj_r VALUES (1, [10, 20], map('x', 5), (99, 'hi'), 7)");
   const lRef = tableRef("default", "local_lj_l", { k: t.Int32 });
   const rRef = tableRef("default", "local_lj_r", {
     k: t.Int32,
     a: t.Array(t.Int32),
     m: t.Map(t.String, t.Int32),
-    tp: t.opaque("Tuple(Int64, String)"),
+    tp: t.Tuple(t.Int64, t.String),
     s: t.Int32,
   });
   const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
@@ -1195,6 +1229,66 @@ test("§5.7, S6 [fixture]: toLocal() leftJoin() preserves non-nullable right Arr
   assert.equal((joined.col("m").get(1) as Map<string, number>).size, 0);
   assert.deepEqual(joined.col("tp").get(1), [0n, ""]);
   assert.equal(joined.col("s").get(1), null);
+
+  // Also preserve empty-default check for explicit opaque("Tuple(...)") local tables
+  const { fromRows } = await import("../src/io.ts");
+  const lOpaque = fromRows([{ k: 1 }, { k: 2 }], { columns: { k: t.Int32 } });
+  const rOpaque = fromRows([{ k: 1, tp: [99n, "hi"] }], { columns: { k: t.Int32, tp: t.opaque("Tuple(Int64, String)") } });
+  const jOpaque = toLocal(lOpaque).leftJoin(rOpaque, { on: "k" }).sortBy("k").collect();
+  assert.deepEqual(jOpaque.col("tp").get(0), [99n, "hi"]);
+  assert.deepEqual(jOpaque.col("tp").get(1), [0n, ""]);
+});
+
+test("S2, S6, S13, L5, L11 [fixture]: toLocal() handles FixedString cross-type join/compare, IPv4/IPv6/UUID sort/join order, and checked 128-bit Decimal overflow", async () => {
+  const { fromRows } = await import("../src/io.ts");
+
+  // 1. FixedString trailing-NUL normalization on cross-type compare and join (#457)
+  const fsLeft = fromRows(
+    [{ k: "ab\0", v: 1 }, { k: "xyz", v: 2 }],
+    { columns: { k: t.FixedString(3), v: t.Int32 } },
+  );
+  const strRight = fromRows(
+    [{ k: "ab", rv: 10 }, { k: "xy", rv: 20 }],
+    { columns: { k: t.String, rv: t.Int32 } },
+  );
+  const fsJoined = toLocal(fsLeft).join(strRight, { on: "k" }).collect();
+  assert.equal(fsJoined.numRows, 1);
+  assert.equal(fsJoined.col("v").get(0), 1);
+  assert.equal(fsJoined.col("rv").get(0), 10);
+  const fsCmp = toLocal(fsLeft).assign((r) => ({ eq: r.k.eq("ab"), lt: r.k.lt("ac") })).sortBy("v").collect();
+  assert.equal(fsCmp.col("eq").get(0), true);
+  assert.equal(fsCmp.col("lt").get(0), true);
+  assert.equal(fsCmp.col("eq").get(1), false);
+
+  // 2. IPv4 numeric order, IPv6 128-bit byte order, UUID ClickHouse word order & canonical join keys
+  const netRows = fromRows([
+    { id: 1, v4: "10.0.0.10", v6: "::ffff:192.0.2.1", u: "01000000-0000-0000-0000-000000000002" },
+    { id: 2, v4: "10.0.0.2",  v6: "2001:db8::1",       u: "02000000-0000-0000-0000-000000000001" },
+  ], { columns: { id: t.Int32, v4: t.IPv4, v6: t.IPv6, u: t.UUID } });
+  assert.deepEqual([...toLocal(netRows).sortBy("v4").collect().rows()].map((r) => r["v4"]), ["10.0.0.2", "10.0.0.10"]);
+  assert.deepEqual([...toLocal(netRows).sortBy("v6").collect().rows()].map((r) => r["v6"]), ["::ffff:192.0.2.1", "2001:db8::1"]);
+  // ClickHouse UUID orders by low 64 bits before high 64 bits.
+  assert.deepEqual([...toLocal(netRows).sortBy("u").collect().rows()].map((r) => r["u"]), [
+    "02000000-0000-0000-0000-000000000001",
+    "01000000-0000-0000-0000-000000000002",
+  ]);
+  const v6Long = fromRows([{ k: "2001:0db8:0000:0000:0000:0000:0000:0001", tag: "long" }], { columns: { k: t.IPv6, tag: t.String } });
+  const v6Short = fromRows([{ k: "2001:db8::1", hit: 1 }], { columns: { k: t.IPv6, hit: t.Int32 } });
+  const netJoined = toLocal(v6Long).join(v6Short, { on: "k" }).collect();
+  assert.equal(netJoined.numRows, 1);
+  assert.equal(netJoined.col("hit").get(0), 1);
+
+  // 3. Checked 128-bit Decimal overflow throws E-TYPE instead of wrapping modulo 2^128
+  const nearMax = "900000000000000000.00000000000000000000";
+  const decOver = fromRows([
+    { g: "a", d: nearMax, w: "2" },
+    { g: "a", d: nearMax, w: "2" },
+  ], { columns: { g: t.String, d: t.Decimal(38, 20), w: t.Decimal(38, 0) } });
+  assert.equal(codeOf(() => toLocal(decOver).assign((r) => ({ x: r.d.add(r.d) })).collect()), "E-TYPE");
+  assert.equal(codeOf(() => toLocal(decOver).assign((r) => ({ x: r.d.neg().sub(r.d) })).collect()), "E-TYPE");
+  assert.equal(codeOf(() => toLocal(decOver).assign((r) => ({ x: r.d.mul(r.d) })).collect()), "E-TYPE");
+  assert.equal(codeOf(() => toLocal(decOver).groupBy("g").agg((r) => ({ x: r.d.sum() })).collect()), "E-TYPE");
+  assert.equal(codeOf(() => toLocal(decOver).groupBy("g").agg((r) => ({ x: r.d.wavg(r.w) })).collect()), "E-TYPE");
 });
 
 test("§5.7, S21 [fixture]: toLocal() .over() enforces default support: 'joint' vs 'perLeaf' matching ClickHouse (#415)", async () => {
@@ -1438,6 +1532,637 @@ test("§5.7, L8 [fixture]: H2 P1 LocalFrame.explode() rejects duplicate target c
     { ts: null, ctor: null, vo: null, nestedProto: null, real: 42n },
   ]);
 });
+
+// ---- differential testing against reference interpreter and ClickHouse --------------------------
+
+const DIFF_CASES = Number(process.env["CHDF_REFERENCE_CASES"] ?? 250);
+const DIFF_DB = "ref_local";
+const LOCAL_KERNELS = new Set(["count", "sum", "min", "max", "mean", "std", "var", "cov", "corr", "wavg"]);
+
+function inferLocalKind(node: unknown, colRts: ReadonlyMap<string, string>): string | undefined {
+  if (!node || typeof node !== "object") return undefined;
+  const n = node as { kind?: string; name?: string; type?: string; to?: string; op?: string; lhs?: unknown; rhs?: unknown; arg?: unknown; branches?: readonly (readonly [unknown, unknown])[]; otherwise?: unknown; kernel?: string; args?: readonly unknown[]; body?: unknown };
+  const mapped = nodeType.get(node as never);
+  if (mapped) return mapped.kind;
+  switch (n.kind) {
+    case "col":
+      return colRts.get(n.name ?? "");
+    case "lit": {
+      const text = (n.type ?? "").replace(/^Nullable\((.*)\)$/, "$1");
+      if (/^Decimal/.test(text)) return "decimal";
+      if (/^Float/.test(text)) return "float";
+      if (/^U?Int/.test(text)) return "int";
+      return undefined;
+    }
+    case "as":
+    case "cast": {
+      const t = ((n.kind === "as" ? n.type : n.to) ?? "").replace(/^Nullable\((.*)\)$/, "$1");
+      if (/^Decimal/.test(t)) return "decimal";
+      if (/^Float/.test(t)) return "float";
+      if (/^U?Int/.test(t)) return "int";
+      return inferLocalKind(n.arg, colRts);
+    }
+    case "unary":
+      return inferLocalKind(n.arg, colRts);
+    case "bin": {
+      const l = inferLocalKind(n.lhs, colRts);
+      const r = inferLocalKind(n.rhs, colRts);
+      if (l === "float" || r === "float") return "float";
+      if (l === "decimal" || r === "decimal") return "decimal";
+      return l ?? r;
+    }
+    case "case": {
+      for (const [, th] of n.branches ?? []) {
+        const k = inferLocalKind(th, colRts);
+        if (k) return k;
+      }
+      return n.otherwise ? inferLocalKind(n.otherwise, colRts) : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+function isLocalNode(node: unknown, colRts: ReadonlyMap<string, string>, allowAgg = false, allowWindow = false): boolean {
+  if (!node || typeof node !== "object") return false;
+  const n = node as {
+    kind?: string;
+    op?: string;
+    name?: string;
+    kernel?: string;
+    distinct?: boolean;
+    scope?: { kind?: string; by?: readonly unknown[] };
+    arg?: unknown;
+    lhs?: unknown;
+    rhs?: unknown;
+    values?: readonly unknown[];
+    branches?: readonly (readonly [unknown, unknown])[];
+    otherwise?: unknown;
+    body?: unknown;
+    args?: readonly unknown[];
+    where?: unknown;
+  };
+  switch (n.kind) {
+    case "col":
+    case "lit":
+    case "var":
+      return true;
+    case "unary":
+    case "as":
+    case "cast":
+      return isLocalNode(n.arg, colRts, allowAgg, allowWindow);
+    case "in":
+      return isLocalNode(n.arg, colRts, allowAgg, allowWindow) && (n.values ?? []).every((v) => isLocalNode(v, colRts, allowAgg, allowWindow));
+    case "case":
+      return (
+        (n.branches ?? []).every(([w, th]) => isLocalNode(w, colRts, allowAgg, allowWindow) && isLocalNode(th, colRts, allowAgg, allowWindow)) &&
+        (!n.otherwise || isLocalNode(n.otherwise, colRts, allowAgg, allowWindow))
+      );
+    case "bin": {
+      if (!isLocalNode(n.lhs, colRts, allowAgg, allowWindow) || !isLocalNode(n.rhs, colRts, allowAgg, allowWindow)) return false;
+      if (n.op === "INT_DIV_OR_NULL" || n.op === "MOD_OR_NULL") {
+        const lkind = inferLocalKind(n.lhs, colRts);
+        const rkind = inferLocalKind(n.rhs, colRts);
+        if (lkind === "decimal" || rkind === "decimal") return false;
+      }
+      return true;
+    }
+    case "lambda":
+      return isLocalNode(n.body, colRts, allowAgg, allowWindow);
+    case "builtin":
+      return (
+        Boolean(BUILTIN_LOCAL[n.name as keyof typeof BUILTIN_LOCAL]?.supported) &&
+        (n.args ?? []).every((a) => isLocalNode(a, colRts, allowAgg, allowWindow))
+      );
+    case "window":
+      return (
+        allowWindow &&
+        n.scope?.kind === "over" &&
+        (n.scope.by ?? []).every((b) => isLocalNode(b, colRts, false, false)) &&
+        isLocalNode(n.body, colRts, true, false)
+      );
+    case "agg": {
+      if (!allowAgg || !n.kernel || !LOCAL_KERNELS.has(n.kernel) || n.distinct) return false;
+      if (!(n.args ?? []).every((a) => isLocalNode(a, colRts, false, false))) return false;
+      if (n.where && !isLocalNode(n.where, colRts, false, false)) return false;
+      if (n.kernel === "wavg") {
+        const argKind = inferLocalKind((n.args ?? [])[0], colRts);
+        const wtKind = inferLocalKind((n.args ?? [])[1], colRts);
+        if (argKind === "decimal" && wtKind === "float") return false;
+      }
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+function isLocalJoinKeyType(rt: { kind: string; item?: unknown }): boolean {
+  return rt.kind !== "array" && rt.kind !== "map" && rt.kind !== "tuple";
+}
+
+function colRtsOf(frame: ReturnType<typeof tableOf>): Map<string, string> {
+  return new Map(frame.cols.map((c) => [c.name, c.rt.kind]));
+}
+
+function isLocalChain(base: ReturnType<typeof tableOf>, steps: readonly Step[], allowSelectAs = false): boolean {
+  let frame = base;
+  for (const step of steps) {
+    const rts = colRtsOf(frame);
+    try {
+      switch (step.verb) {
+        case "filter":
+          if (!step.predicates.every((p) => isLocalNode(build(p, frame.c).node, rts, false, true))) return false;
+          frame = frame.filter(...step.predicates.map((p) => (r: Record<string, unknown>) => build(p, r)));
+          break;
+        case "select":
+          frame = frame.select(...step.names);
+          break;
+        case "selectAs":
+          if (!allowSelectAs) return false;
+          if (!step.exprs.every(([, x]) => isLocalNode(build(x, frame.c).node, rts, false, true))) return false;
+          frame = frame.select((r: Record<string, unknown>) => Object.fromEntries(step.exprs.map(([n, x]) => [n, build(x, r)])));
+          break;
+        case "assign":
+          if (!step.exprs.every(([, x]) => isLocalNode(build(x, frame.c).node, rts, false, true))) return false;
+          frame = frame.assign((r: Record<string, unknown>) => Object.fromEntries(step.exprs.map(([n, x]) => [n, build(x, r)])));
+          break;
+        case "drop":
+          frame = frame.drop(...step.names);
+          break;
+        case "rename":
+          frame = frame.rename(Object.fromEntries(step.pairs));
+          break;
+        case "sortBy":
+          for (const k of step.keys) {
+            if (typeof k.by !== "string" && !isLocalNode(build(k.by, frame.c).node, rts, false, true)) return false;
+          }
+          frame = frame.sortBy(
+            ...step.keys.map((k) =>
+              typeof k.by === "string"
+                ? { by: frame.col(k.by), ...(k.dir ? { dir: k.dir } : {}), ...(k.nulls ? { nulls: k.nulls } : {}) }
+                : { by: build(k.by, frame.c), ...(k.dir ? { dir: k.dir } : {}), ...(k.nulls ? { nulls: k.nulls } : {}) },
+            ),
+          );
+          break;
+        case "limit":
+          frame = frame.limit(step.n, { offset: step.offset });
+          break;
+        case "distinct":
+          frame = frame.distinct();
+          break;
+        case "agg": {
+          if (step.dropNull) return false;
+          if (!step.measures.every(([, x]) => isLocalNode(build(x, frame.c).node, rts, true, false))) return false;
+          const mk = (r: Record<string, unknown>) => Object.fromEntries(step.measures.map(([n, x]) => [n, build(x, r)]));
+          frame = step.keys === null ? frame.agg(mk) : frame.groupBy(step.keys).agg(mk);
+          break;
+        }
+        case "join": {
+          if (step.how === "full" || step.where.length > 0 || step.expect !== "m:m") return false;
+          if (!isLocalChain(base, step.right, allowSelectAs)) return false;
+          const rightFrame = step.right.length ? applyLocalFrameSteps(base, step.right) : base;
+          for (const key of step.on) {
+            const lc = frame.cols.find((c) => c.name === key);
+            const rc = rightFrame.cols.find((c) => c.name === key);
+            if (!lc || !rc || !isLocalJoinKeyType(lc.rt) || !isLocalJoinKeyType(rc.rt)) return false;
+          }
+          const on = step.on.length === 1 ? step.on[0]! : [...step.on];
+          frame = frame.join(rightFrame, {
+            how: step.how,
+            on,
+            ...(step.nullsEqual ? { nullsEqual: true } : {}),
+            ...(step.suffix !== "_right" ? { suffix: step.suffix } : {}),
+          });
+          break;
+        }
+        case "pipe":
+          frame = frame.pipe((f) => f);
+          break;
+        default:
+          return false;
+      }
+    } catch (error) {
+      if (error instanceof ChdfError) return false;
+      throw error;
+    }
+  }
+  return true;
+}
+
+function applyLocalFrameSteps(base: ReturnType<typeof tableOf>, steps: readonly Step[]): ReturnType<typeof tableOf> {
+  let frame = base;
+  for (const step of steps) {
+    if (step.verb === "filter") frame = frame.filter(...step.predicates.map((p) => (r: Record<string, unknown>) => build(p, r)));
+    else if (step.verb === "select") frame = frame.select(...step.names);
+    else if (step.verb === "assign") frame = frame.assign((r: Record<string, unknown>) => Object.fromEntries(step.exprs.map(([n, x]) => [n, build(x, r)])));
+    else if (step.verb === "drop") frame = frame.drop(...step.names);
+    else if (step.verb === "rename") frame = frame.rename(Object.fromEntries(step.pairs));
+    else if (step.verb === "sortBy") {
+      frame = frame.sortBy(
+        ...step.keys.map((k) =>
+          typeof k.by === "string"
+            ? { by: frame.col(k.by), ...(k.dir ? { dir: k.dir } : {}), ...(k.nulls ? { nulls: k.nulls } : {}) }
+            : { by: build(k.by, frame.c), ...(k.dir ? { dir: k.dir } : {}), ...(k.nulls ? { nulls: k.nulls } : {}) },
+        ),
+      );
+    } else if (step.verb === "limit") frame = frame.limit(step.n, { offset: step.offset });
+    else if (step.verb === "distinct") frame = frame.distinct();
+    else if (step.verb === "agg") {
+      const mk = (r: Record<string, unknown>) => Object.fromEntries(step.measures.map(([n, x]) => [n, build(x, r)]));
+      frame = step.keys === null ? frame.agg(mk) : frame.groupBy(step.keys).agg(mk);
+    } else if (step.verb === "join") {
+      const rightFrame = applyLocalFrameSteps(base, step.right);
+      const on = step.on.length === 1 ? step.on[0]! : [...step.on];
+      frame = frame.join(rightFrame, {
+        how: step.how as "inner" | "left" | "semi" | "anti",
+        on,
+        ...(step.nullsEqual ? { nullsEqual: true } : {}),
+        ...(step.suffix !== "_right" ? { suffix: step.suffix } : {}),
+      });
+    } else if (step.verb === "pipe") frame = frame.pipe((f) => f);
+  }
+  return frame;
+}
+
+function applyStepsToLocal(baseTable: Table, steps: readonly Step[]) {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let lf: any = toLocal(baseTable).untyped();
+  for (const step of steps) {
+    switch (step.verb) {
+      case "filter":
+        lf = lf.filter(...step.predicates.map((p) => (r: Record<string, unknown>) => build(p, r)));
+        break;
+      case "select":
+        lf = lf.select(...step.names);
+        break;
+      case "drop":
+        lf = lf.drop(...step.names);
+        break;
+      case "rename":
+        lf = lf.rename(Object.fromEntries(step.pairs));
+        break;
+      case "assign":
+        lf = lf.assign((r: Record<string, unknown>) => Object.fromEntries(step.exprs.map(([n, x]) => [n, build(x, r)])));
+        break;
+      case "distinct":
+        lf = lf.distinct();
+        break;
+      case "sortBy":
+        lf = lf.sortBy(
+          ...step.keys.map((k) => {
+            const opts = { ...(k.nulls ? { nulls: k.nulls } : {}) };
+            if (typeof k.by === "string") return (k.dir === "desc" ? desc : asc)(k.by, opts);
+            return (r: Record<string, unknown>) => ({
+              by: build(k.by as X, r),
+              ...(k.dir ? { dir: k.dir } : {}),
+              ...opts,
+            });
+          }),
+        );
+        break;
+      case "limit":
+        lf = lf.limit(step.n, step.offset ? { offset: step.offset } : undefined);
+        break;
+      case "agg": {
+        const mkAgg = (r: Record<string, unknown>) => Object.fromEntries(step.measures.map(([n, x]) => [n, build(x, r)]));
+        lf = lf.groupBy(step.keys ?? []).agg(mkAgg);
+        break;
+      }
+      case "join": {
+        const rightLf = applyStepsToLocal(baseTable, step.right);
+        const on = step.on.length === 1 ? step.on[0]! : step.on;
+        lf = lf.join(rightLf, {
+          how: step.how as "inner" | "left" | "semi" | "anti",
+          on,
+          ...(step.nullsEqual ? { nullsEqual: true } : {}),
+          ...(step.suffix !== "_right" ? { suffix: step.suffix } : {}),
+        });
+        break;
+      }
+      case "pipe":
+        lf = lf.pipe((f: unknown) => f);
+        break;
+      default:
+        throw new Error(`Unsupported step in local test runner: ${step.verb}`);
+    }
+  }
+  return lf as ReturnType<typeof toLocal>;
+}
+
+function adaptCaseSteps(c: Case): Case | undefined {
+  const base = tableOf(c, DIFF_DB);
+  let frame = base;
+  const out: Step[] = [];
+  for (const step of c.steps) {
+    try {
+      if (step.verb === "selectAs") {
+        const existing = new Set(frame.cols.map((col) => col.name));
+        const rts = colRtsOf(frame);
+        const kept = step.exprs.filter(([name, x]) => !existing.has(name) && isLocalNode(build(x, frame.c).node, rts, false, true));
+        if (!kept.length) return undefined;
+        const assignStep: Step = { verb: "assign", exprs: kept };
+        const selectStep: Step = { verb: "select", names: kept.map(([name]) => name) };
+        out.push(assignStep, selectStep);
+        frame = frame.assign((r: Record<string, unknown>) => Object.fromEntries(kept.map(([n, x]) => [n, build(x, r)]))).select(...selectStep.names);
+      } else {
+        if (!isLocalChain(frame, [step], false)) return undefined;
+        out.push(step);
+        frame = applyLocalFrameSteps(frame, [step]);
+      }
+    } catch (error) {
+      if (error instanceof ChdfError) return undefined;
+      throw error;
+    }
+  }
+  const adapted = { ...c, steps: out };
+  try {
+    frameOf(adapted, DIFF_DB).sql();
+  } catch (error) {
+    if (error instanceof ChdfError) return undefined;
+    throw error;
+  }
+  return adapted;
+}
+
+function toRefValue(v: unknown, ty: Ty): RefValue {
+  if (v === null || v === undefined) return null;
+  if (ty.kind === "int") return typeof v === "bigint" ? v : BigInt(v as number);
+  if (ty.kind === "decimal") return (v as DecimalValue).unscaled;
+  if (ty.kind === "date") return BigInt((v as DateValue).days);
+  if (ty.kind === "time") return (v as InstantValue).ticks;
+  if (ty.kind === "array") return (v as readonly unknown[]).map((el) => toRefValue(el, ty.item!));
+  if (ty.kind === "map") {
+    return [...(v as ReadonlyMap<unknown, unknown>).entries()].map(
+      ([k, val]) => [toRefValue(k, ty.key!), toRefValue(val, ty.item!)] as const,
+    );
+  }
+  return v as RefValue;
+}
+
+function cellToDiffText(v: unknown, ty: Ty): string | null {
+  if (v === null || v === undefined) return null;
+  if (ty.kind === "float") {
+    const n = v as number;
+    return Number.isNaN(n) ? "nan" : n === Infinity ? "inf" : n === -Infinity ? "-inf" : Object.is(n, -0) ? "-0" : String(n);
+  }
+  return serverText(toRefValue(v, ty) as Exclude<RefValue, null>, ty);
+}
+
+function tableToDiffRows(table: Table, refCols: readonly { readonly name: string; readonly type: string | Ty }[]): DiffRow[] {
+  const tys = refCols.map((col) => (typeof col.type === "string" ? refTypeOf(col.type) : col.type));
+  const cols = refCols.map((col) => table.col(col.name));
+  const out: DiffRow[] = [];
+  for (let r = 0; r < table.numRows; r++) {
+    const row: DiffRow = {};
+    for (let i = 0; i < refCols.length; i++) {
+      Object.defineProperty(row, refCols[i]!.name, {
+        value: cellToDiffText(cols[i]!.get(r), tys[i]!),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+    out.push(row);
+  }
+  return out;
+}
+
+const diffLab = new Lab(db, { database: DIFF_DB });
+let diffConnPromise: Promise<Awaited<ReturnType<typeof connect>>> | undefined;
+function getDiffConn() {
+  return (diffConnPromise ??= connect({ url: "http://127.0.0.1:8123", transport: db.transport() }));
+}
+
+async function verifyLocalCase(
+  label: string | number,
+  c: Case,
+  stats?: { compared: number; verbs: Set<string>; builtins: Set<string> },
+): Promise<void> {
+  diffLab.load(c);
+  const conn = await getDiffConn();
+  const baseTable = await conn.attach(tableOf(c, DIFF_DB) as never).collect();
+  const answer = reference(c);
+  const exact = reference(c, undefined, true);
+  const targetAnswer = exact.failure ? answer : exact;
+
+  let localTable: Table;
+  try {
+    localTable = applyStepsToLocal(baseTable, c.steps).collect();
+  } catch (err) {
+    if (answer.failure && err instanceof ChdfError) return;
+    assert.fail(`toLocal() threw unexpectedly on ${label} (${err}):\n${show(c)}`);
+  }
+  if (answer.failure && !exact.failure) {
+    // Under S13, exact answer is also acceptable when overflow only occurs in fixed-width CH intermediate types.
+  } else if (answer.failure) {
+    assert.fail(`toLocal() succeeded on failing reference case ${label} (${answer.failure.why}):\n${show(c)}`);
+  }
+
+  assert.deepEqual(
+    localTable.columns.map((col) => col.name),
+    targetAnswer.columns.map((col) => col.name),
+    `column mismatch on ${label}:\n${show(c)}`,
+  );
+
+  const localDiff = compare(tableToDiffRows(localTable, targetAnswer.columns), targetAnswer);
+  if (localDiff !== undefined) {
+    assert.fail(`toLocal() disagreed with reference on ${label}:\n${show(c)}\n${localDiff}`);
+  }
+
+  // Also execute directly via conn.attach(...).collect() on ClickHouse (chdb / HTTP server) and compare row-for-row!
+  let serverTable: Table | undefined;
+  try {
+    serverTable = await conn.attach(frameOf(c, DIFF_DB) as never).collect();
+  } catch (err) {
+    if (answer.failure) return;
+    assert.fail(`ClickHouse .collect() failed on ${label} (${err}):\n${show(c)}`);
+  }
+  assert.deepEqual(
+    serverTable.columns.map((col) => col.name),
+    localTable.columns.map((col) => col.name),
+    `toLocal vs ClickHouse column mismatch on ${label}:\n${show(c)}`,
+  );
+  const serverDiff = compare(tableToDiffRows(serverTable, targetAnswer.columns), targetAnswer);
+  if (serverDiff !== undefined) {
+    assert.fail(`ClickHouse .collect() disagreed with reference on ${label}:\n${show(c)}\n${serverDiff}`);
+  }
+
+  if (stats) {
+    stats.compared++;
+    const walkX = (x: X) => {
+      if (x.x === "call") {
+        if (x.method in BUILTIN_LOCAL) stats.builtins.add(x.method);
+        if (x.method === "over") stats.verbs.add("over");
+        walkX(x.on);
+        for (const a of x.args) if ("x" in a) walkX(a);
+      } else if (x.x === "lambda") {
+        stats.builtins.add(`arr.${x.op}`);
+        walkX(x.on);
+        walkX(x.body);
+      } else if (x.x === "when") {
+        for (const [w, th] of x.branches) {
+          walkX(w);
+          walkX(th);
+        }
+        if (x.otherwise) walkX(x.otherwise);
+      } else if (x.x === "is") {
+        walkX(x.on);
+      }
+    };
+    const recordSteps = (steps: readonly Step[]) => {
+      for (const s of steps) {
+        stats.verbs.add(s.verb);
+        if (s.verb === "agg") {
+          if (s.keys !== null) stats.verbs.add("groupBy");
+          for (const [, x] of s.measures) walkX(x);
+        } else if (s.verb === "assign" || s.verb === "selectAs") {
+          for (const [, x] of s.exprs) walkX(x);
+        } else if (s.verb === "filter") {
+          for (const p of s.predicates) walkX(p);
+        } else if (s.verb === "sortBy") {
+          for (const k of s.keys) if (typeof k.by !== "string") walkX(k.by);
+        } else if (s.verb === "join") {
+          stats.verbs.add(`join:${s.how}`);
+          recordSteps(s.right);
+        }
+      }
+    };
+    recordSteps(c.steps);
+  }
+}
+
+const UNSUPPORTED_LOCAL_VERBS = new Set(["selectAs", "distinctValues", "valueCounts", "expect", "last", "resample", "union", "asofJoin", "limitBy", "latestBy", "bind"]);
+function isLocalXQuick(x: X): boolean {
+  if (x.x === "param" || x.x === "ago" || x.x === "now") return false;
+  if (x.x === "when") return x.branches.every(([w, th]) => isLocalXQuick(w) && isLocalXQuick(th)) && (!x.otherwise || isLocalXQuick(x.otherwise));
+  if (x.x === "lambda") return isLocalXQuick(x.on) && isLocalXQuick(x.body);
+  if (x.x === "is") return isLocalXQuick(x.on);
+  if (x.x !== "call") return true;
+  if (x.method === "cum" || x.method === "roll" || x.method === "rank" || x.method === "distinct" || x.method === "first" || x.method === "last" || x.method === "ewm" || x.method === "quantile" || x.method === "median" || x.method === "nunique" || x.method === "at") {
+    return false;
+  }
+  if (x.method in BUILTIN_LOCAL && !BUILTIN_LOCAL[x.method as keyof typeof BUILTIN_LOCAL]?.supported) return false;
+  return isLocalXQuick(x.on) && x.args.every((a) => !("x" in a) || isLocalXQuick(a));
+}
+function isLocalStepQuick(step: Step): boolean {
+  if (UNSUPPORTED_LOCAL_VERBS.has(step.verb)) return false;
+  if (step.verb === "filter") return step.predicates.every(isLocalXQuick);
+  if (step.verb === "assign") return step.exprs.every(([, x]) => isLocalXQuick(x));
+  if (step.verb === "sortBy") return step.keys.every((k) => typeof k.by === "string" || isLocalXQuick(k.by));
+  if (step.verb === "agg") return !step.dropNull && step.measures.every(([, x]) => isLocalXQuick(x));
+  return true;
+}
+
+test("S2, S3, S4, S5, S12, S13, S14, S19, S21, S27, L11 [property]: toLocal executes generated multi-verb chains identically to the reference interpreter and ClickHouse", async () => {
+  const stats = { compared: 0, verbs: new Set<string>(), builtins: new Set<string>() };
+  const target = Math.max(100, Math.round(DIFF_CASES * 0.45));
+  for (let seed = 1; stats.compared < target && seed <= DIFF_CASES * 3; seed++) {
+    const c = generateCase(
+      seed,
+      { params: false, orders: false, relatives: false },
+      (cand) => cand.steps.length > 0 && cand.steps.every(isLocalStepQuick),
+    );
+    if (!c.steps.length || !isLocalChain(tableOf(c, DIFF_DB), c.steps) || !accepts(c)) continue;
+    await verifyLocalCase(`chain#${seed}`, c, stats);
+  }
+  // Also verify untouched general generated cases whenever their steps land inside toLocal's subset.
+  let filteredGeneral = 0;
+  for (let seed = 1; seed <= DIFF_CASES; seed++) {
+    const c = sample(seed);
+    if (!c.steps.length || !isLocalChain(tableOf(c, DIFF_DB), c.steps)) continue;
+    filteredGeneral++;
+    await verifyLocalCase(`general#${seed}`, c, stats);
+  }
+  assert.ok(stats.compared >= target, `expected >= ${target} multi-verb chains, ran ${stats.compared}`);
+  for (const v of ["filter", "select", "drop", "rename", "assign", "sortBy", "limit", "distinct", "agg", "groupBy", "over"]) {
+    assert.ok(stats.verbs.has(v), `missing generated coverage for local verb ${v}: ${[...stats.verbs].join(", ")}`);
+  }
+  console.log(`toLocal chains compared: ${stats.compared} (${filteredGeneral} untouched general); verbs=${[...stats.verbs].sort().join(",")}`);
+});
+
+test("S6, S9, S27, L11 [property]: toLocal executes generated joins (inner, left, semi, anti, multi-key, right sub-chains) identically to the reference interpreter and ClickHouse", async () => {
+  const stats = { compared: 0, verbs: new Set<string>(), builtins: new Set<string>() };
+  const target = Math.max(45, Math.round(DIFF_CASES * 0.2));
+  for (let seed = 1; stats.compared < target && seed <= DIFF_CASES * 8; seed++) {
+    const raw = joinCase(seed, { params: false, orders: false, relatives: false });
+    if (!raw.steps.length) continue;
+    // Normalize non-cardinal expect/where on join steps to match LocalJoinOptions if sub-chains are local.
+    const normalizedSteps = raw.steps.map((step) =>
+      step.verb === "join"
+        ? {
+            ...step,
+            how: step.how === "full" ? ("left" as const) : step.how,
+            where: [],
+            expect: "m:m" as const,
+            right: step.right.map((rs) =>
+              rs.verb === "join" ? { ...rs, how: rs.how === "full" ? ("left" as const) : rs.how, where: [], expect: "m:m" as const } : rs,
+            ),
+          }
+        : step,
+    );
+    const adapted = adaptCaseSteps({ ...raw, steps: normalizedSteps });
+    if (!adapted || !adapted.steps.some((s) => s.verb === "join")) continue;
+    if (!accepts(adapted)) continue;
+    await verifyLocalCase(`join#${seed}`, adapted, stats);
+  }
+  assert.ok(stats.compared >= target, `expected >= ${target} local join cases, ran ${stats.compared}`);
+  for (const kind of ["join:inner", "join:left", "join:semi", "join:anti"]) {
+    assert.ok(stats.verbs.has(kind), `missing join kind ${kind}: ${[...stats.verbs].join(", ")}`);
+  }
+  console.log(`toLocal joins compared: ${stats.compared}; verbs=${[...stats.verbs].sort().join(",")}`);
+});
+
+test("S11, S13, S14, S15, S19, L5, L11 [property]: toLocal executes generated A18 expressions, temporals, Decimals, and statistical reductions identically to the reference interpreter and ClickHouse", async () => {
+  const stats = { compared: 0, verbs: new Set<string>(), builtins: new Set<string>() };
+  const sources: readonly [string, (seed: number) => Case | undefined][] = [
+    ["expr", exprSample],
+    ["temporal", temporalSample],
+    ["numeric", numericSample],
+    ["reduction", reductionSample],
+  ];
+  const perKindTarget = Math.max(30, Math.round(DIFF_CASES * 0.16));
+  const counts: Record<string, number> = { expr: 0, temporal: 0, numeric: 0, reduction: 0 };
+  for (const [kind, make] of sources) {
+    for (let seed = 1; counts[kind]! < perKindTarget && seed <= DIFF_CASES * 2; seed++) {
+      const raw = make(seed);
+      if (!raw || !raw.steps.length) continue;
+      const adapted = adaptCaseSteps(raw);
+      if (!adapted || !adapted.steps.length || !accepts(adapted)) continue;
+      counts[kind]!++;
+      await verifyLocalCase(`${kind}#${seed}`, adapted, stats);
+    }
+  }
+  assert.ok(counts.expr! >= perKindTarget, `too few expr cases: ${counts.expr}`);
+  assert.ok(counts.temporal! >= perKindTarget, `too few temporal cases: ${counts.temporal}`);
+  assert.ok(counts.numeric! >= perKindTarget, `too few numeric cases: ${counts.numeric}`);
+  assert.ok(counts.reduction! >= perKindTarget, `too few reduction cases: ${counts.reduction}`);
+  console.log(`toLocal feature suites compared: ${JSON.stringify(counts)}; builtins=${[...stats.builtins].sort().join(",")}`);
+});
+
+test("L11 [property]: toLocal rejects generated plans using operations outside its subset with E-UNSUPPORTED-LOCAL", async () => {
+  let rejected = 0;
+  for (let seed = 1; rejected < 40 && seed <= DIFF_CASES * 2; seed++) {
+    const raw = exprSample(seed);
+    if (!raw || raw.steps.length !== 1 || raw.steps[0]!.verb !== "selectAs") continue;
+    const step = raw.steps[0]!;
+    const frame = tableOf(raw, DIFF_DB);
+    const rts = colRtsOf(frame);
+    const unsupported = step.exprs.filter(([, x]) => !isLocalNode(build(x, frame.c).node, rts, false, true));
+    if (!unsupported.length) continue;
+    diffLab.load(raw);
+    const conn = await getDiffConn();
+    const baseTable = await conn.attach(frame as never).collect();
+    assert.throws(
+      () => toLocal(baseTable).assign((r) => Object.fromEntries(unsupported.map(([n, x]) => [n, build(x, r)]))).collect(),
+      (err: unknown) => err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL",
+      `expected E-UNSUPPORTED-LOCAL on expr seed ${seed}`,
+    );
+    rejected++;
+  }
+  assert.ok(rejected >= 20, `expected >= 20 rejected cases, saw ${rejected}`);
+});
+
 
 
 

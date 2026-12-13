@@ -518,13 +518,47 @@ function compareNonNull(a: unknown, ab: ChDtype, b: unknown, bb: ChDtype, forOrd
     else if (py < px) y *= 10n ** BigInt(px - py);
     return x < y ? -1 : x > y ? 1 : 0;
   }
+  if ((ab.kind === "ipv4" || ab.kind === "ipv6") && (bb.kind === "ipv4" || bb.kind === "ipv6")) {
+    const asNum = (v: string, kind: "ipv4" | "ipv6") => (kind === "ipv4" && ab.kind !== bb.kind ? (0xffffn << 32n) | ipNumber(v) : ipNumber(v));
+    const x = asNum(a as string, ab.kind);
+    const y = asNum(b as string, bb.kind);
+    return x < y ? -1 : x > y ? 1 : 0;
+  }
+  if (forOrder && ab.kind === "uuid" && bb.kind === "uuid") {
+    return compareUtf8(uuidOrderKey(a as string), uuidOrderKey(b as string));
+  }
   if (forOrder && ab.kind === "enum" && bb.kind === "enum") {
     const rx = enumRank(ab, a as string);
     const ry = enumRank(bb, b as string);
     return rx < ry ? -1 : rx > ry ? 1 : 0;
   }
-  if (typeof a === "string" && typeof b === "string") return compareUtf8(a, b);
+  if (typeof a === "string" && typeof b === "string") {
+    const aFixed = ab.kind === "string" && ab.fixed !== undefined;
+    const bFixed = bb.kind === "string" && bb.fixed !== undefined;
+    if ((aFixed || bFixed) && (ab.kind !== bb.kind || (ab.kind === "string" && bb.kind === "string" && ab.fixed !== bb.fixed))) {
+      return compareUtf8(a.replace(/\0+$/, ""), b.replace(/\0+$/, ""));
+    }
+    return compareUtf8(a, b);
+  }
   return unsupported(`Comparison between ${ab.kind} and ${bb.kind} is not supported in toLocal().`);
+}
+
+function uuidOrderKey(text: string): string {
+  return (text.slice(19) + text.slice(0, 18)).replaceAll("-", "").toLowerCase();
+}
+
+function ipNumber(text: string): bigint {
+  if (!text.includes(":")) return text.split(".").reduce((n, octet) => (n << 8n) | BigInt(octet), 0n);
+  const dotted = /^(.*:)(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(text);
+  const source = dotted
+    ? `${dotted[1]}${((+dotted[2]! << 8) | +dotted[3]!).toString(16)}:${((+dotted[4]! << 8) | +dotted[5]!).toString(16)}`
+    : text;
+  const [head = "", tail] = source.split("::");
+  const part = (half: string): string[] => (half ? half.split(":") : []);
+  const groups = tail === undefined
+    ? part(head)
+    : [...part(head), ...new Array<string>(8 - part(head).length - part(tail).length).fill("0"), ...part(tail)];
+  return groups.reduce((n, group) => (n << 16n) | BigInt(parseInt(group, 16)), 0n);
 }
 
 /**
@@ -623,6 +657,17 @@ function readTableData(table: Table): LocalData {
   return { cols, colData, numRows: n, order: table.meta.order };
 }
 
+function fitsSignedBits(v: bigint, bits: number): boolean {
+  const half = 1n << BigInt(bits - 1);
+  return v >= -half && v <= half - 1n;
+}
+
+function checkDecimalBits(v: bigint, base: Extract<ChDtype, { kind: "decimal" }>, what: string): bigint {
+  const bits = base.precision <= 9 ? 32 : base.precision <= 18 ? 64 : base.precision <= 38 ? 128 : 256;
+  if (!fitsSignedBits(v, bits)) fail("E-TYPE", `${what} overflows ${bits}-bit ${dtypeToText(base)} (S13).`);
+  return v;
+}
+
 function writeWide(limbs: BigUint64Array, row: number, limbsPerValue: 2 | 4, value: bigint): void {
   const base = row * limbsPerValue;
   const mask = (1n << 64n) - 1n;
@@ -700,18 +745,18 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
       const { precision, scale } = base;
       if (precision <= 9) {
         const arr = new Int32Array(n);
-        for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = Number(values[i] as bigint);
+        for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = Number(checkDecimalBits(values[i] as bigint, base, "Decimal value"));
         storage = { kind: "int32", values: arr };
         readValue = (r) => new DecimalValueImpl(BigInt(arr[r]!), scale);
       } else if (precision <= 18) {
         const arr = new BigInt64Array(n);
-        for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = values[i] as bigint;
+        for (let i = 0; i < n; i++) if (values[i] !== null) arr[i] = checkDecimalBits(values[i] as bigint, base, "Decimal value");
         storage = { kind: "int64", values: arr };
         readValue = (r) => new DecimalValueImpl(arr[r]!, scale);
       } else {
         const limbsPerValue = precision <= 38 ? 2 : 4;
         const limbs = new BigUint64Array(n * limbsPerValue);
-        for (let i = 0; i < n; i++) if (values[i] !== null) writeWide(limbs, i, limbsPerValue, values[i] as bigint);
+        for (let i = 0; i < n; i++) if (values[i] !== null) writeWide(limbs, i, limbsPerValue, checkDecimalBits(values[i] as bigint, base, "Decimal value"));
         storage = { kind: "wide", limbs, limbsPerValue, signed: true };
         readValue = (r) => new DecimalValueImpl(readWide(limbs, r, limbsPerValue, true), scale);
       }
@@ -1473,7 +1518,7 @@ function evalRowExpr(
           node.op === "MUL"
             ? a * b
             : a * 10n ** BigInt(outBase.scale - ls) + (node.op === "ADD" ? b : -b) * 10n ** BigInt(outBase.scale - rs);
-        return { v: units, base: outBase };
+        return { v: outBase.precision <= 38 ? checkDecimalBits(units, outBase, `Decimal ${node.op}`) : units, base: outBase };
       }
       if (l.base.kind === "int" && r.base.kind === "int") {
         const a = l.v as bigint;
@@ -1667,7 +1712,8 @@ function evalAggNode(
               total += v as bigint;
             }
           }
-          return { v: minCount !== undefined && countNonNull < minCount ? null : total, base: outBase };
+          if (minCount !== undefined && countNonNull < minCount) return { v: null, base: outBase };
+          return { v: p <= 38 ? checkDecimalBits(total, outBase, "sum()") : total, base: outBase };
         }
         return unsupported(`sum() on ${argBase.kind} is not supported in toLocal().`);
       }
@@ -1816,12 +1862,15 @@ function evalAggNode(
             const wv = evalRowExpr(node.args[1]!, r, data, colIndex).v;
             if (wv === null) continue;
             const wb = typeof wv === "boolean" ? (wv ? 1n : 0n) : (wv as bigint);
-            top += (xv as bigint) * wb;
+            const prod = (xv as bigint) * wb;
+            if (p <= 38) checkDecimalBits(prod, outBase, "wavg() product");
+            top += prod;
             bottom += wb;
             cnt++;
           }
           if (cnt === 0 || bottom === 0n) return { v: null, base: outBase };
-          return { v: divRoundHalfAway(top, bottom), base: outBase };
+          const q = divRoundHalfAway(top, bottom);
+          return { v: p <= 38 ? checkDecimalBits(q, outBase, "wavg()") : q, base: outBase };
         }
         let top = 0;
         let bottom = 0;
@@ -1913,7 +1962,7 @@ type LocalStep =
   | LocalJoinStep;
 
 /** Hash key for a single scalar join value; returns `null` when the value cannot match (NULL unless `nullsEqual`, or NaN). */
-function joinScalarKey(v: unknown, base: ChDtype, nullsEqual: boolean): string | null {
+function joinScalarKey(v: unknown, base: ChDtype, nullsEqual: boolean, fixedNormalized = false): string | null {
   if (v === null || v === undefined) return nullsEqual ? "\u0001N" : null;
   if (typeof v === "number") {
     if (Number.isNaN(v)) return null;
@@ -1942,7 +1991,12 @@ function joinScalarKey(v: unknown, base: ChDtype, nullsEqual: boolean): string |
     return `n:${v.toString()}`;
   }
   if (typeof v === "boolean") return `b:${v ? "1" : "0"}`;
-  if (typeof v === "string") return `s:${v.length}:${v}`;
+  if (typeof v === "string") {
+    if (base.kind === "ipv4" || base.kind === "ipv6") return `ip:${ipNumber(v).toString()}`;
+    if (base.kind === "uuid") return `u:${v.toLowerCase()}`;
+    const s = fixedNormalized ? v.replace(/\0+$/, "") : v;
+    return `s:${s.length}:${s}`;
+  }
   return null;
 }
 
@@ -2283,12 +2337,17 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
       const rColIndex = new Map(rData.cols.map((c, i) => [c.info.name, i]));
       const lKeyIdxs = step.pairs.map(([l]) => colIndex.get(l)!);
       const rKeyIdxs = step.pairs.map(([, r]) => rColIndex.get(r)!);
+      const fixedPairs = lKeyIdxs.map((li, i) => {
+        const lb = data.cols[li]!.base;
+        const rb = rData.cols[rKeyIdxs[i]!]!.base;
+        return (lb.kind === "string" && lb.fixed !== undefined) || (rb.kind === "string" && rb.fixed !== undefined);
+      });
 
       const compositeKey = (d: LocalData, idxs: readonly number[], row: number): string | null => {
         let out = "";
         for (let i = 0; i < idxs.length; i++) {
           const idx = idxs[i]!;
-          const part = joinScalarKey(d.colData[idx]![row]!, d.cols[idx]!.base, step.nullsEqual);
+          const part = joinScalarKey(d.colData[idx]![row]!, d.cols[idx]!.base, step.nullsEqual, fixedPairs[i]!);
           if (part === null) return null;
           out += i === 0 ? part : `\u0000${part}`;
         }
