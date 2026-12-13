@@ -407,3 +407,117 @@ test("§5.6, L1 [fixture]: packs/otel rejects unknown/null options (#413), non-F
   assert.equal(localSlo.col("sli").get(0), 0.5);
 });
 
+test("§5.6, L8, L9, L11, L12 [fixture]: otel matches Error and STATUS_CODE_ERROR, filters SpanKind entry spans by default, exposes quantiles/approx, resolves roles, and attaches measure roles", () => {
+  db.exec(`CREATE TABLE ${DB}.otel_rich_spans (
+    ts DateTime64(9, 'UTC'),
+    tid String,
+    sid String,
+    psid String,
+    svc LowCardinality(String),
+    SpanKind LowCardinality(String),
+    dur Int64,
+    StatusCode LowCardinality(String)
+  ) ENGINE = Memory`);
+
+  db.exec(`INSERT INTO ${DB}.otel_rich_spans VALUES
+    ('2026-10-05 10:00:00.000000000', 't1', 's1', '',   'api', 'Server',             100000000, 'STATUS_CODE_OK'),
+    ('2026-10-05 10:00:10.000000000', 't2', 's2', '',   'api', 'SPAN_KIND_SERVER',   200000000, 'Error'),
+    ('2026-10-05 10:00:20.000000000', 't3', 's3', '',   'api', 'SPAN_KIND_CONSUMER', 300000000, 'STATUS_CODE_ERROR'),
+    ('2026-10-05 10:00:30.000000000', 't1', 's4', 's1', 'api', 'Client',             900000000, 'Error'),
+    ('2026-10-05 10:00:40.000000000', 't5', 's5', '',   'api', 'Internal',           800000000, 'STATUS_CODE_OK')`);
+
+  const richSpans = tableRef(DB, "otel_rich_spans", {
+    ts: t.DateTime64(9, "UTC"),
+    tid: t.String,
+    sid: t.String,
+    psid: t.String,
+    svc: t.String,
+    SpanKind: t.String,
+    dur: t.Int64,
+    StatusCode: t.String,
+  }).withRoles(traceRoles({ time: "ts", traceId: "tid", spanId: "sid", duration: "dur" }));
+
+  // 1. Default errorCode matches BOTH "STATUS_CODE_ERROR" and "Error"
+  const errs = db.run(richSpans.pipe(errorSpans()).sortBy("sid"));
+  assert.deepEqual(errs.map((r) => r.sid), ["s2", "s3", "s4"]);
+
+  const apdexRows = db.run(
+    richSpans
+      .filter((r) => r.SpanKind.isIn(["Server", "SPAN_KIND_SERVER", "SPAN_KIND_CONSUMER"]))
+      .agg((r) => ({ score: apdex({ duration: r.dur, targetMs: 150, status: r.StatusCode }) })),
+  );
+  // s1=100ms OK (satisfied=1), s2=Error (frustrated=0), s3=STATUS_CODE_ERROR (frustrated=0) -> 1/3
+  closeTo(apdexRows[0]!.score, 1 / 3, 1e-6);
+
+  // 2. redMetrics defaults SpanKind to entry spans (s1, s2, s3), skips Client/Internal, uses custom quantiles/approx + role time
+  const qRedDefault = richSpans.pipe(
+    redMetrics({
+      by: ["svc"],
+      duration: "dur",
+      spanKindCol: "SpanKind",
+      quantiles: [0.5, 0.9, 0.999],
+      approx: true,
+    }),
+  );
+  const compiledRed = qRedDefault.sql().sql;
+  assert.match(compiledRed, /quantileOrNull\(/);
+  assert.doesNotMatch(compiledRed, /quantileExactOrNull\(/);
+  const loadedRed = loadPlan(canonicalize(qRedDefault.toIR()), { mode: "safe" });
+  assert.equal(planHash(loadedRed), planHash(qRedDefault.toIR()));
+  const redRows = db.run(qRedDefault);
+  assert.equal(redRows.length, 1);
+  assert.equal(num(redRows[0]!.requests), 3);
+  assert.equal(num(redRows[0]!.errors), 2);
+  closeTo(redRows[0]!.error_rate, 2 / 3);
+  assert.ok("p50_ms" in redRows[0]! && "p90_ms" in redRows[0]! && "p99_9_ms" in redRows[0]!);
+
+  // SpanKind: "all" includes Client and Internal
+  const redAllRows = db.run(richSpans.pipe(redMetrics({ by: ["svc"], duration: "dur", spanKind: "all" })));
+  assert.equal(num(redAllRows[0]!.requests), 5);
+  assert.equal(num(redAllRows[0]!.errors), 3);
+
+  // 3. sloSummary respects entry SpanKind default, multi-errorCode, optional quantiles, and spanKind: "all"
+  const qSloEntry = richSpans.pipe(
+    sloSummary({ by: ["svc"], duration: "dur", objective: 0.99, quantiles: [0.5, 0.95], approx: true }),
+  );
+  const sloEntry = db.run(qSloEntry);
+  assert.equal(num(sloEntry[0]!.total), 3);
+  assert.equal(num(sloEntry[0]!.good), 1);
+  assert.equal(num(sloEntry[0]!.bad), 2);
+  closeTo(sloEntry[0]!.sli, 1 / 3);
+  assert.ok("p50_ms" in sloEntry[0]! && "p95_ms" in sloEntry[0]!);
+
+  const sloAll = db.run(richSpans.pipe(sloSummary({ by: ["svc"], duration: "dur", spanKind: "all" })));
+  assert.equal(num(sloAll[0]!.total), 5);
+  assert.equal(num(sloAll[0]!.good), 2);
+
+  // 4. Role-defaulted traceId/spanId/time on traceSummary + serviceDependencies quantiles/approx
+  const trRows = db.run(richSpans.pipe(traceSummary({ service: "svc", duration: "dur" })).sortBy("tid"));
+  assert.equal(trRows.length, 4);
+  const t2 = trRows.find((r) => r.tid === "t2")!;
+  assert.equal(boolVal(t2.has_error), true);
+  assert.equal(num(t2.error_spans), 1);
+
+  const depRows = db.run(
+    serviceDependencies(richSpans, { parentSpanId: "psid", service: "svc", duration: "dur", includeSelfCalls: true, quantiles: [0.5, 0.95], approx: true }),
+  );
+  assert.equal(depRows.length, 1);
+  assert.equal(num(depRows[0]!.errors), 1);
+  assert.ok("p50_ms" in depRows[0]! && "p95_ms" in depRows[0]!);
+
+  // 5. Measure roles prevent summing/averaging percentiles, ratios, rates, and burn_rate (L12)
+  assert.throws(() => qRedDefault.agg((r) => ({ bad: r.p90_ms!.sum() })).sql(), /E-ROLE/);
+  assert.throws(() => qRedDefault.agg((r) => ({ bad: r.error_rate!.mean() })).sql(), /E-ROLE/);
+  assert.throws(() => qRedDefault.agg((r) => ({ bad: r.rps!.sum() })).sql(), /E-ROLE/);
+  assert.throws(() => qSloEntry.agg((r) => ({ bad: r.sli!.mean() })).sql(), /E-ROLE/);
+  assert.throws(() => qSloEntry.agg((r) => ({ bad: r.burn_rate!.sum() })).sql(), /E-ROLE/);
+  assert.throws(() => qSloEntry.agg((r) => ({ bad: r.p95_ms!.mean() })).sql(), /E-ROLE/);
+  assert.throws(() => richSpans.pipe(withDurationMs({ duration: "dur" })).agg((r) => ({ bad: r.duration_ms!.sum() })).sql(), /E-ROLE/);
+
+  // 6. Invalid options fail cleanly with E-TYPE / E-NAME
+  assert.throws(() => richSpans.pipe(redMetrics({ by: ["svc"], duration: "dur", quantiles: [] })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => richSpans.pipe(redMetrics({ by: ["svc"], duration: "dur", spanKind: [] })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => richSpans.pipe(redMetrics({ by: ["svc"], duration: "dur", spanKindCol: "MissingKind" })), (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+});
+
+

@@ -16,6 +16,7 @@ import {
   tokenUsage,
   withGenAiAttrs,
 } from "../src/packs/genai.ts";
+import { abTest, sessionize } from "../src/packs/analytics.ts";
 
 const DB = "genai_pack_test";
 let db: Engine;
@@ -814,3 +815,155 @@ test("§5.6, L9, L11 [fixture]: H3 P1 genai.latencyMetrics guards negative TTFT 
     closeTo(byModel.get("m2")!["tokens_per_sec"], 0.0, 1e-6);
   }
 });
+
+test("§5.6, L8, L9, L11, L12 [fixture]: genai supports Anthropic disjoint cacheSemantics, cacheWriteTokens/cacheWritePer1m, Error status, and latency quantiles/approx", () => {
+  db.exec(`CREATE TABLE ${DB}.anth_spans (
+    ts DateTime64(3, 'UTC'),
+    trace_id String,
+    span_id String,
+    parent_id String,
+    model String,
+    operation String,
+    Duration Int64,
+    ttft_ms Float64,
+    input_tokens Int64,
+    output_tokens Int64,
+    cached_tokens Int64,
+    cache_write_tokens Int64,
+    StatusCode String
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.anth_spans VALUES
+    ('2026-10-05 12:00:00.000', 'at1', 'as1', '',    'claude-sonnet-4', 'chat', 1000000000, 100.0, 1000, 500, 2000, 1000, 'STATUS_CODE_OK'),
+    ('2026-10-05 12:01:00.000', 'at2', 'as2', '',    'claude-sonnet-4', 'chat', 2000000000, 250.0,  500, 200,    0,    0, 'Error'),
+    ('2026-10-05 12:01:05.000', 'at2', 'as3', 'as2', 'claude-sonnet-4', 'tool',  300000000,   0.0,    0,   0,    0,    0, 'STATUS_CODE_ERROR')`);
+
+  db.exec(`CREATE TABLE ${DB}.anth_pricing (
+    model String,
+    effective_at DateTime64(3, 'UTC'),
+    input_per_1m Float64,
+    output_per_1m Float64,
+    cache_read_per_1m Float64,
+    cache_write_per_1m Float64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.anth_pricing VALUES
+    ('claude-sonnet-4', '2026-10-01 00:00:00.000', 3.0, 15.0, 0.30, 3.75)`);
+
+  const anthSpans = tableRef(DB, "anth_spans", {
+    ts: t.DateTime64(3, "UTC"),
+    trace_id: t.String,
+    span_id: t.String,
+    parent_id: t.String,
+    model: t.String,
+    operation: t.String,
+    Duration: t.Int64,
+    ttft_ms: t.Float64,
+    input_tokens: t.Int64,
+    output_tokens: t.Int64,
+    cached_tokens: t.Int64,
+    cache_write_tokens: t.Int64,
+    StatusCode: t.String,
+  }).withRoles(genaiRoles({ time: "ts", traceId: "trace_id", spanId: "span_id" }));
+
+  const anthPricing = tableRef(DB, "anth_pricing", {
+    model: t.String,
+    effective_at: t.DateTime64(3, "UTC"),
+    input_per_1m: t.Float64,
+    output_per_1m: t.Float64,
+    cache_read_per_1m: t.Float64,
+    cache_write_per_1m: t.Float64,
+  });
+
+  // 1. Disjoint cacheSemantics: uncached input = 1000 (NOT clamped to 0!), write = 1000 * 3.75/1e6, read = 2000 * 0.30/1e6
+  const qDisjoint = costAttribution(anthSpans, anthPricing, { cacheSemantics: "disjoint", how: "inner" })
+    .filter((r) => r["span_id"]!.eq("as1"));
+  assert.equal(qDisjoint.checkCausal().ok, true);
+  verifySafePlan(qDisjoint);
+  const dRows = db.run(qDisjoint);
+  closeTo(dRows[0]!["input_cost"], 0.003, 1e-9);
+  closeTo(dRows[0]!["output_cost"], 0.0075, 1e-9);
+  closeTo(dRows[0]!["cache_cost"], 0.0006 + 0.00375, 1e-9);
+  closeTo(dRows[0]!["total_cost"], 0.003 + 0.0075 + 0.00435, 1e-9);
+
+  // Also test literal numeric cacheWritePer1m when pricing lacks cache_write_per_1m
+  const noWritePricing = anthPricing.drop("cache_write_per_1m");
+  const litWriteRows = db.run(
+    costAttribution(anthSpans, noWritePricing, { cacheSemantics: "disjoint", cacheWritePer1m: 3.75, summarize: true }),
+  );
+  // Sum across spans: in=(1000+500)*3/1e6=0.0045, out=(500+200)*15/1e6=0.0105, cache=0.00435
+  closeTo(litWriteRows[0]!["input_cost"], 0.0045, 1e-9);
+  closeTo(litWriteRows[0]!["cache_cost"], 0.00435, 1e-9);
+  assert.equal(litWriteRows[0]!["cache_write_tokens"], "1000");
+
+  // 2. tokenUsage & agentTraceTree match both "Error" and "STATUS_CODE_ERROR" + role-defaulted traceId/spanId/ts
+  const tokRows = db.run(anthSpans.pipe(tokenUsage()));
+  // 3 spans, 2 errors ('Error' and 'STATUS_CODE_ERROR') -> error_rate = 2/3
+  closeTo(tokRows[0]!["error_rate"], 2 / 3, 1e-9);
+
+  const treeRows = db.run(anthSpans.pipe(agentTraceTree({ parentSpanId: "parent_id" })).sortBy("trace_id"));
+  assert.equal(treeRows.length, 2);
+  assert.equal(boolVal(treeRows[0]!["has_error"]), false);
+  assert.equal(boolVal(treeRows[1]!["has_error"]), true);
+
+  // 3. latencyMetrics custom quantiles + approx
+  const qLat = anthSpans.pipe(latencyMetrics({ quantiles: [0.5, 0.99], approx: true }));
+  const compiledLat = qLat.sql().sql;
+  assert.match(compiledLat, /quantileOrNull\(/);
+  assert.doesNotMatch(compiledLat, /quantileExactOrNull\(/);
+  verifySafePlan(qLat);
+  const latRows = db.run(qLat);
+  assert.ok("duration_p50_ms" in latRows[0]! && "duration_p99_ms" in latRows[0]!);
+  assert.ok("ttft_p50_ms" in latRows[0]! && "ttft_p99_ms" in latRows[0]!);
+});
+
+test("§5.6, L9, L11, L12 [fixture]: genai spans with genaiRoles compose into analytics.sessionize and analytics.abTest without restating timestamp or entity columns", () => {
+  db.exec(`CREATE TABLE ${DB}.genai_eval_conv (
+    created_at DateTime('UTC'),
+    end_user String,
+    prompt_arm String,
+    eval_score Float64
+  ) ENGINE = Memory`);
+  // Two sessions per user (gap=30m), comparing control vs treatment eval_score
+  db.exec(`INSERT INTO ${DB}.genai_eval_conv VALUES
+    ('2026-10-05 10:00:00', 'u1', 'baseline', 0.40),
+    ('2026-10-05 10:05:00', 'u1', 'baseline', 0.42),
+    ('2026-10-05 12:00:00', 'u2', 'baseline', 0.38),
+    ('2026-10-05 12:05:00', 'u2', 'baseline', 0.40),
+    ('2026-10-05 10:00:00', 'u3', 'prompt_v2', 0.88),
+    ('2026-10-05 10:05:00', 'u3', 'prompt_v2', 0.90),
+    ('2026-10-05 12:00:00', 'u4', 'prompt_v2', 0.86),
+    ('2026-10-05 12:05:00', 'u4', 'prompt_v2', 0.92)`);
+
+  const convTbl = tableRef(DB, "genai_eval_conv", {
+    created_at: t.DateTime("UTC"),
+    end_user: t.String,
+    prompt_arm: t.String,
+    eval_score: t.Float64,
+  }).withRoles(genaiRoles({ time: "created_at", entity: "end_user", evalScore: "eval_score" }));
+
+  // Omit time and entity in analytics.sessionize -> resolved automatically from genaiRoles!
+  const qCross = convTbl
+    .pipe(sessionize({ gap: "30m" }))
+    .pipe(abTest({ variant: "prompt_arm", control: "baseline", metric: "eval_score" }));
+  verifySafePlan(qCross);
+
+  for (const session of RUN_SESSIONS) {
+    const abRows = db.run(qCross, session);
+    const v2 = abRows.find((r) => r["prompt_arm"] === "prompt_v2")!;
+    closeTo(v2["control_mean"], 0.40, 1e-9);
+    closeTo(v2["mean"], 0.89, 1e-9);
+    closeTo(v2["lift"], 0.49, 1e-9);
+    assert.equal(boolVal(v2["significant"]), true);
+  }
+
+  // Also check summarized sessionize uses created_at + end_user automatically
+  const sessSum = db.run(convTbl.pipe(sessionize({ gap: "30m", summarize: true })));
+  assert.equal(sessSum.length, 4);
+  assert.equal(sessSum[0]!["end_user"], "u1");
+  assert.equal(sessSum[0]!["event_count"], "2");
+
+  // And evalSummary works cleanly on a frame tagged with genaiRoles({ evalScore })
+  const evRows = db.run(convTbl.pipe(evalSummary({ score: "eval_score", by: ["prompt_arm"] })));
+  assert.equal(evRows.length, 2);
+  closeTo(evRows.find((r) => r["prompt_arm"] === "prompt_v2")!["mean_score"], 0.89, 1e-9);
+});
+

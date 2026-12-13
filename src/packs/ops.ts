@@ -11,6 +11,10 @@
 // - Active / failing / stuck mutations (`stuckMutations`)
 // - Active background merges & mutation merges (`activeMerges`)
 //
+// For multi-node / ClickHouse Cloud deployments, wrap `system.query_log` with `clusterAllReplicas`:
+//   `conn.query(sql\`SELECT * FROM clusterAllReplicas('default', system.query_log)\`).pipe(ops.queryLogSummary({ window: "1h" }))`
+// (`initialOnly` defaults to `true` when `is_initial_query` is present so distributed queries aren't double-counted).
+//
 // Zero runtime dependencies, zero prototype patching, zero custom IR nodes, and zero `fn.*` escape hatches:
 // every plan produced by `@chdf/chdf/packs/ops` round-trips through `loadPlan(..., { mode: "safe" })`.
 
@@ -22,6 +26,7 @@ import type {
   FixedDurationInput,
   Frame,
   FrameFn,
+  FrameRoles,
   Measure,
   Schema,
   TBool,
@@ -29,10 +34,11 @@ import type {
 } from "../../spec/contracts.ts";
 import { ident } from "../classify.ts";
 import { fail } from "../errors.ts";
-import { ago as agoImpl, ascSpec, count as countImpl, descSpec, literal, now as nowImpl, when as whenImpl } from "../expr.ts";
+import { ago as agoImpl, ascSpec, count as countImpl, descSpec, literal, now as nowImpl, relativeDate, when as whenImpl, zoneOf } from "../expr.ts";
 import type { Col } from "../sql.ts";
 import { takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
+import type { RType } from "../types.ts";
 import { fixedDuration } from "../value.ts";
 import { requireCol, requireFrame } from "./_cols.ts";
 
@@ -44,6 +50,8 @@ const asc = ascSpec as unknown as typeof C.asc;
 const desc = descSpec as unknown as typeof C.desc;
 const ago = agoImpl as unknown as typeof C.ago;
 const now = nowImpl as unknown as typeof C.now;
+const DAY_NS = 86_400_000_000_000n;
+const HOUR_NS = 3_600_000_000_000n;
 
 // ---------------------------------------------------------------------------
 // Public Types & Options Interfaces
@@ -59,7 +67,7 @@ export type QueryLogSortMetric =
   | "peak_memory_bytes";
 
 export interface QueryLogSummaryOptions {
-  /** Optional relative lookback window (e.g. `"1h"`, `"24h"`, `"7d"`) applied to `event_time >= ago(window)`. */
+  /** Optional relative lookback window (e.g. `"1h"`, `"24h"`, `"7d"`) applied to `event_time >= ago(window)` (and `event_date` primary-key pruning when present). */
   readonly window?: FixedDurationInput;
   /** Restrict to chdf-issued queries whose `log_comment` starts with `"chdf:"` (default `false`). */
   readonly chdfOnly?: boolean;
@@ -71,9 +79,19 @@ export interface QueryLogSummaryOptions {
   readonly limit?: number;
   /** Include ClickHouse exception rows (`ExceptionBeforeStart`, `ExceptionWhileProcessing`) alongside `QueryFinish` (default `false`). */
   readonly includeErrors?: boolean;
+  /** Filter `is_initial_query = 1` when `is_initial_query` is present on schema (default `true`) so distributed/replicated queries aren't double-counted. */
+  readonly initialOnly?: boolean;
+  /** Boolean/UInt8 column indicating initial coordinator query (defaults to `"is_initial_query"` when present on schema). */
+  readonly initialQuery?: string;
+  /** Date column used for primary-key pruning alongside `window` (defaults to `"event_date"` when present on schema). */
+  readonly eventDate?: string;
+  /** Duration quantiles in `[0, 1]` to compute (default `[0.5, 0.95, 0.99]`). */
+  readonly quantiles?: readonly number[];
+  /** When `true`, uses ClickHouse approximate quantiles (`quantile(..., { approx: true })`). */
+  readonly approx?: boolean;
   /** Query log event type column name (default `"type"`). */
   readonly type?: string;
-  /** Query timestamp column name (default `"event_time"`). */
+  /** Query timestamp column name (default `"event_time"`, or annotated `eventTime` role). */
   readonly time?: string;
   /** Normalized query hash column name (default `"normalized_query_hash"`). */
   readonly hash?: string;
@@ -106,6 +124,12 @@ export interface SlowQueriesOptions {
   readonly chdfOnly?: boolean;
   /** Include exception rows alongside `QueryFinish` (default `false`). */
   readonly includeErrors?: boolean;
+  /** Filter `is_initial_query = 1` when `is_initial_query` is present on schema (default `true`). */
+  readonly initialOnly?: boolean;
+  /** Boolean/UInt8 column indicating initial coordinator query (defaults to `"is_initial_query"` when present). */
+  readonly initialQuery?: string;
+  /** Date column used for primary-key pruning alongside `window` (defaults to `"event_date"` when present). */
+  readonly eventDate?: string;
   /** Optional positive integer row limit. */
   readonly limit?: number;
   readonly type?: string;
@@ -131,6 +155,12 @@ export interface FullScanQueriesOptions {
   readonly chdfOnly?: boolean;
   /** Include exception rows alongside `QueryFinish` (default `false`). */
   readonly includeErrors?: boolean;
+  /** Filter `is_initial_query = 1` when `is_initial_query` is present on schema (default `true`). */
+  readonly initialOnly?: boolean;
+  /** Boolean/UInt8 column indicating initial coordinator query (defaults to `"is_initial_query"` when present). */
+  readonly initialQuery?: string;
+  /** Date column used for primary-key pruning alongside `window` (defaults to `"event_date"` when present). */
+  readonly eventDate?: string;
   /** Optional positive integer row limit. */
   readonly limit?: number;
   readonly type?: string;
@@ -308,7 +338,7 @@ function requirePositiveWindow(val: unknown, caller: string): FixedDurationInput
   return val as FixedDurationInput;
 }
 
-function requireTemporalCol(frame: AnyFrame, colName: string, caller: string, label: string): void {
+function requireTemporalCol(frame: AnyFrame, colName: string, caller: string, label: string): RType | undefined {
   const col = requireCol(frame, colName, { caller, label });
   if (col && col.rt.kind !== "time" && col.rt.kind !== "date" && col.rt.kind !== "any") {
     fail(
@@ -316,6 +346,123 @@ function requireTemporalCol(frame: AnyFrame, colName: string, caller: string, la
       `${caller}({ ${label}: ${JSON.stringify(colName)} }) requires a Date, DateTime, or DateTime64 column, got ${col.rt.text || col.rt.kind}.`,
     );
   }
+  return col?.rt;
+}
+
+function safeRoles(frame: AnyFrame): FrameRoles | undefined {
+  const fn = (frame as unknown as { readonly roles?: () => FrameRoles }).roles;
+  return typeof fn === "function" ? fn.call(frame) : undefined;
+}
+
+function hasColNamed(frame: AnyFrame, name: string): boolean {
+  return frameColsOf(frame).some((c) => c.name === name);
+}
+
+function resolveTimeCol(frame: AnyFrame, explicit: string | undefined, fallback: string): string {
+  if (explicit !== undefined) return ident(explicit);
+  const r = safeRoles(frame);
+  if (r?.roles.eventTime !== undefined && (!r.inferred.includes("eventTime") || !hasColNamed(frame, fallback))) {
+    return r.roles.eventTime;
+  }
+  return fallback;
+}
+
+function resolveUserCol(frame: AnyFrame, explicit: string | undefined, fallback: string): string {
+  if (explicit !== undefined) return ident(explicit);
+  const r = safeRoles(frame);
+  if (
+    r?.roles.entityKeys?.length === 1 &&
+    (!r.inferred.includes("entityKeys") || !hasColNamed(frame, fallback))
+  ) {
+    return r.roles.entityKeys[0]!;
+  }
+  return fallback;
+}
+
+function resolveInitialQueryCol(
+  frame: AnyFrame,
+  initialOnly: boolean,
+  explicitCol: string | undefined,
+  explicitInitialOnly: unknown,
+  caller: string,
+): string | undefined {
+  if (!initialOnly) return undefined;
+  const colName = explicitCol ?? "is_initial_query";
+  if (explicitCol !== undefined) {
+    requireCol(frame, colName, { caller, label: "initialQuery" });
+    return colName;
+  }
+  const cols = frameColsOf(frame);
+  if (cols.some((c) => c.name === colName)) return colName;
+  if (cols.length === 0 && explicitInitialOnly === true) return colName;
+  return undefined;
+}
+
+function resolveEventDateCol(
+  frame: AnyFrame,
+  windowDur: FixedDurationInput | undefined,
+  explicitCol: string | undefined,
+  caller: string,
+): string | undefined {
+  if (windowDur === undefined) return undefined;
+  if (explicitCol !== undefined) {
+    requireTemporalCol(frame, explicitCol, caller, "eventDate");
+    return explicitCol;
+  }
+  const cols = frameColsOf(frame);
+  const found = cols.find((c) => c.name === "event_date");
+  if (!found) return undefined;
+  requireTemporalCol(frame, "event_date", caller, "eventDate");
+  return "event_date";
+}
+
+function eventDatePrunePred(
+  dateColExpr: Expr<C.ValidType, boolean>,
+  windowDur: FixedDurationInput,
+  timeRt: RType | undefined,
+): Expr<TBool, boolean> {
+  const windowNs = BigInt(fixedDuration(windowDur).ns);
+  const zone = timeRt ? zoneOf(timeRt) : undefined;
+  const backNs = zone ? windowNs + 25n * HOUR_NS : windowNs + 2n * DAY_NS;
+  const refDate = relativeDate({ kind: "fixed", ns: backNs.toString() }, zone ?? "UTC");
+  return (dateColExpr as unknown as { ge(v: unknown): Expr<TBool, boolean> }).ge(refDate);
+}
+
+interface QuantileCol {
+  readonly q: number;
+  readonly name: string;
+}
+
+function formatQuantileName(q: number): string {
+  const pct = Math.round(q * 1e6) / 1e4;
+  return `p${String(pct).replace(".", "_")}_ms`;
+}
+
+function resolveQuantiles(
+  rawQuantiles: unknown,
+  rawApprox: unknown,
+  defaultQs: readonly number[],
+  caller: string,
+): { readonly quantiles: readonly QuantileCol[]; readonly approx: boolean } {
+  const approx = requireBool(rawApprox, false, caller, "approx");
+  const qs = rawQuantiles === undefined ? defaultQs : rawQuantiles;
+  if (!Array.isArray(qs) || qs.length === 0) {
+    fail("E-TYPE", `${caller}({ quantiles }) must be a non-empty array of numbers in [0, 1].`);
+  }
+  const seen = new Set<string>();
+  const out: QuantileCol[] = [];
+  for (const q of qs) {
+    if (typeof q !== "number" || !Number.isFinite(q) || q < 0 || q > 1) {
+      fail("E-TYPE", `${caller}({ quantiles }) entries must be finite numbers in [0, 1], got ${String(q)}.`);
+    }
+    const name = formatQuantileName(q);
+    if (seen.has(name)) {
+      fail("E-TYPE", `${caller}({ quantiles }) produced duplicate output column ${JSON.stringify(name)}.`);
+    }
+    seen.add(name);
+    out.push({ q, name });
+  }
+  return { quantiles: out, approx };
 }
 
 function dedupe(items: readonly string[]): readonly string[] {
@@ -361,20 +508,25 @@ function chdfCommentPred(col: { cast(ty: unknown): Expr<C.TStr, boolean> }): Exp
 // ---------------------------------------------------------------------------
 
 /**
- * Group `system.query_log` (filtering `type = 'QueryFinish'` by default, with optional `window` lookback and
- * `chdfOnly: true` matching `log_comment` starting with `'chdf:'`) by `normalized_query_hash` (preset `"hash"`),
+ * Group `system.query_log` (filtering `type = 'QueryFinish'` and `is_initial_query = 1` when present, with optional
+ * `window` lookback + `event_date` PK pruning and `chdfOnly: true`) by `normalized_query_hash` (preset `"hash"`),
  * extracted `chdf_plan_hash` (preset `"chdf"`), `user` (preset `"user"`), or custom `by` column(s).
  *
- * Computes `executions`, `total_duration_ms`, `p50_ms`, `p95_ms`, `p99_ms`, `total_read_rows`, `total_read_bytes`,
- * `peak_memory_bytes`, `avg_read_rows`, `error_count`, and `error_rate`, sorted descending by `sortBy`.
+ * For clusters / ClickHouse Cloud replicas, query `clusterAllReplicas('default', system.query_log)`:
+ * `conn.query(sql\`SELECT * FROM clusterAllReplicas('default', system.query_log)\`).pipe(ops.queryLogSummary({ window: "1h", initialOnly: true }))`
+ *
+ * Computes `executions`, `total_duration_ms`, latency quantiles (`p50_ms`, `p95_ms`, `p99_ms` by default),
+ * `total_read_rows`, `total_read_bytes`, `peak_memory_bytes`, `avg_read_rows`, `error_count`, and `error_rate`,
+ * sorted descending by `sortBy`.
  */
 export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLogSummaryOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "ops.queryLogSummary",
-  "1 window chdfOnly by sortBy limit includeErrors type time hash durationMs readRows readBytes memoryUsage user logComment exceptionCode",
+  "1 window chdfOnly by sortBy limit includeErrors initialOnly initialQuery eventDate quantiles approx type time hash durationMs readRows readBytes memoryUsage user logComment exceptionCode",
   <S extends Schema = DynamicSchema>(opts: QueryLogSummaryOptions = {}): FrameFn<S, DynamicSchema> => {
     const windowDur = requirePositiveWindow(opts.window, "ops.queryLogSummary");
     const chdfOnly = requireBool(opts.chdfOnly, false, "ops.queryLogSummary", "chdfOnly");
     const includeErrors = requireBool(opts.includeErrors, false, "ops.queryLogSummary", "includeErrors");
+    const initialOnly = requireBool(opts.initialOnly, true, "ops.queryLogSummary", "initialOnly");
     const sortMetric = opts.sortBy ?? "total_duration_ms";
     if (!VALID_SORT_METRICS.has(sortMetric)) {
       fail(
@@ -382,31 +534,39 @@ export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLog
         `ops.queryLogSummary({ sortBy }) must be one of ${[...VALID_SORT_METRICS].join(", ")}, got ${JSON.stringify(sortMetric)}.`,
       );
     }
+    const { quantiles, approx } = resolveQuantiles(opts.quantiles, opts.approx, [0.5, 0.95, 0.99], "ops.queryLogSummary");
+    if (sortMetric === "p95_ms" && !quantiles.some((qc) => qc.name === "p95_ms")) {
+      fail("E-TYPE", 'ops.queryLogSummary({ sortBy: "p95_ms" }) requires 0.95 in quantiles.');
+    }
     const limit = requirePositiveInt(opts.limit, "ops.queryLogSummary", "limit");
 
     const typeCol = ident(opts.type ?? "type");
-    const timeCol = ident(opts.time ?? "event_time");
     const hashCol = ident(opts.hash ?? "normalized_query_hash");
     const durCol = ident(opts.durationMs ?? "query_duration_ms");
     const readRowsCol = ident(opts.readRows ?? "read_rows");
     const readBytesCol = ident(opts.readBytes ?? "read_bytes");
     const memCol = ident(opts.memoryUsage ?? "memory_usage");
-    const userCol = ident(opts.user ?? "user");
     const logCommentCol = ident(opts.logComment ?? "log_comment");
     const explicitExcCol = opts.exceptionCode !== undefined ? ident(opts.exceptionCode) : undefined;
+    const explicitInitialCol = opts.initialQuery !== undefined ? ident(opts.initialQuery) : undefined;
+    const explicitDateCol = opts.eventDate !== undefined ? ident(opts.eventDate) : undefined;
 
     let extractChdfHash = false;
-    let groupCols: readonly string[];
+    let groupColsKind: "hash" | "chdf" | "user" | "custom" = "hash";
+    let customGroupCols: readonly string[] = [];
     const rawBy = opts.by;
     if (rawBy === undefined || rawBy === "hash") {
-      groupCols = [hashCol];
+      groupColsKind = "hash";
+      customGroupCols = [hashCol];
     } else if (rawBy === "chdf") {
+      groupColsKind = "chdf";
       extractChdfHash = true;
-      groupCols = ["chdf_plan_hash"];
+      customGroupCols = ["chdf_plan_hash"];
     } else if (rawBy === "user") {
-      groupCols = [userCol];
+      groupColsKind = "user";
     } else if (typeof rawBy === "string") {
-      groupCols = [ident(rawBy)];
+      groupColsKind = "custom";
+      customGroupCols = [ident(rawBy)];
     } else if (Array.isArray(rawBy)) {
       if (rawBy.length === 0) fail("E-TYPE", "ops.queryLogSummary({ by }) must contain at least one column.");
       const list: string[] = [];
@@ -417,15 +577,20 @@ export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLog
         if (item === "chdf_plan_hash") extractChdfHash = true;
         list.push(ident(item));
       }
-      groupCols = dedupe(list);
+      groupColsKind = "custom";
+      customGroupCols = dedupe(list);
     } else {
       fail("E-TYPE", `ops.queryLogSummary({ by }) must be "hash", "chdf", "user", a column name, or array of column names.`);
     }
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "ops.queryLogSummary", undefined, { serverOnly: true });
+      const timeCol = resolveTimeCol(frame, opts.time, "event_time");
+      const userCol = resolveUserCol(frame, opts.user, "user");
+      const groupCols = groupColsKind === "user" ? [userCol] : customGroupCols;
+
       requireCol(frame, typeCol, { caller: "ops.queryLogSummary", label: "type" });
-      if (windowDur !== undefined) requireTemporalCol(frame, timeCol, "ops.queryLogSummary", "time");
+      const timeRt = windowDur !== undefined ? requireTemporalCol(frame, timeCol, "ops.queryLogSummary", "time") : undefined;
       requireCol(frame, durCol, { numeric: true, caller: "ops.queryLogSummary", label: "durationMs" });
       requireCol(frame, readRowsCol, { numeric: true, caller: "ops.queryLogSummary", label: "readRows" });
       requireCol(frame, readBytesCol, { numeric: true, caller: "ops.queryLogSummary", label: "readBytes" });
@@ -442,12 +607,18 @@ export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLog
         caller: "ops.queryLogSummary",
         label: "exceptionCode",
       });
+      const initialCol = resolveInitialQueryCol(frame, initialOnly, explicitInitialCol, opts.initialOnly, "ops.queryLogSummary");
+      const dateCol = resolveEventDateCol(frame, windowDur, explicitDateCol, "ops.queryLogSummary");
 
       let cur = (frame as Frame<S>)
         .untyped()
         .filter((r) => {
           const preds: Expr<TBool, boolean>[] = [queryTypePred(r[typeCol]!, includeErrors)];
-          if (windowDur !== undefined) preds.push(r[timeCol]!.ge(ago(windowDur) as never));
+          if (initialCol !== undefined) preds.push(r[initialCol]!.cast(t.Int64).eq(1));
+          if (windowDur !== undefined) {
+            if (dateCol !== undefined) preds.push(eventDatePrunePred(r[dateCol]!, windowDur, timeRt));
+            preds.push(r[timeCol]!.ge(ago(windowDur) as never));
+          }
           if (chdfOnly) preds.push(chdfCommentPred(r[logCommentCol]!));
           return preds.reduce((acc, p) => acc.and(p));
         })
@@ -482,12 +653,14 @@ export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLog
           const mem = r[memCol]!.cast(t.Float64);
           const typeNotFinish = r[typeCol]!.cast(t.String).ne("QueryFinish");
           const isErr = excCol ? typeNotFinish.or(r[excCol]!.cast(t.Int64).ne(0)) : typeNotFinish;
+          const qObj: Record<string, unknown> = {};
+          for (const qc of quantiles) {
+            qObj[qc.name] = approx ? d.quantile(qc.q, { approx: true }) : d.quantile(qc.q);
+          }
           return {
             executions: count(),
             total_duration_ms: d.sum(),
-            p50_ms: d.quantile(0.5),
-            p95_ms: d.quantile(0.95),
-            p99_ms: d.quantile(0.99),
+            ...qObj,
             total_read_rows: rr.sum(),
             total_read_bytes: rb.sum(),
             peak_memory_bytes: mem.max(),
@@ -511,9 +684,9 @@ export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLog
           measures: Object.freeze([
             Object.freeze(["executions", additiveRole()] as const),
             Object.freeze(["total_duration_ms", additiveRole()] as const),
-            Object.freeze(["p50_ms", nonAdditiveRole("Duration quantile cannot be summed or averaged.")] as const),
-            Object.freeze(["p95_ms", nonAdditiveRole("Duration quantile cannot be summed or averaged.")] as const),
-            Object.freeze(["p99_ms", nonAdditiveRole("Duration quantile cannot be summed or averaged.")] as const),
+            ...quantiles.map((qc) =>
+              Object.freeze([qc.name, nonAdditiveRole("Duration quantile cannot be summed or averaged.")] as const),
+            ),
             Object.freeze(["total_read_rows", additiveRole()] as const),
             Object.freeze(["total_read_bytes", additiveRole()] as const),
             Object.freeze(["peak_memory_bytes", nonAdditiveRole("Peak memory is a maximum and cannot be summed.")] as const),
@@ -541,7 +714,7 @@ export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLog
  */
 export const slowQueries: <S extends Schema = DynamicSchema>(opts?: SlowQueriesOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "ops.slowQueries",
-  "1 thresholdMs minReadRows minMemoryBytes window chdfOnly includeErrors limit type time queryId user durationMs readRows readBytes memoryUsage logComment query",
+  "1 thresholdMs minReadRows minMemoryBytes window chdfOnly includeErrors initialOnly initialQuery eventDate limit type time queryId user durationMs readRows readBytes memoryUsage logComment query",
   <S extends Schema = DynamicSchema>(opts: SlowQueriesOptions = {}): FrameFn<S, DynamicSchema> => {
     const hasExplicitThreshold = opts.thresholdMs !== undefined;
     const hasMinRows = opts.minReadRows !== undefined;
@@ -556,23 +729,27 @@ export const slowQueries: <S extends Schema = DynamicSchema>(opts?: SlowQueriesO
     const windowDur = requirePositiveWindow(opts.window, "ops.slowQueries");
     const chdfOnly = requireBool(opts.chdfOnly, false, "ops.slowQueries", "chdfOnly");
     const includeErrors = requireBool(opts.includeErrors, false, "ops.slowQueries", "includeErrors");
+    const initialOnly = requireBool(opts.initialOnly, true, "ops.slowQueries", "initialOnly");
     const limit = requirePositiveInt(opts.limit, "ops.slowQueries", "limit");
 
     const typeCol = ident(opts.type ?? "type");
-    const timeCol = ident(opts.time ?? "event_time");
     const queryIdCol = ident(opts.queryId ?? "query_id");
-    const userCol = ident(opts.user ?? "user");
     const durCol = ident(opts.durationMs ?? "query_duration_ms");
     const readRowsCol = ident(opts.readRows ?? "read_rows");
     const readBytesCol = ident(opts.readBytes ?? "read_bytes");
     const memCol = ident(opts.memoryUsage ?? "memory_usage");
     const logCommentCol = ident(opts.logComment ?? "log_comment");
     const queryCol = ident(opts.query ?? "query");
+    const explicitInitialCol = opts.initialQuery !== undefined ? ident(opts.initialQuery) : undefined;
+    const explicitDateCol = opts.eventDate !== undefined ? ident(opts.eventDate) : undefined;
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "ops.slowQueries", undefined, { serverOnly: true });
+      const timeCol = resolveTimeCol(frame, opts.time, "event_time");
+      const userCol = resolveUserCol(frame, opts.user, "user");
+
       requireCol(frame, typeCol, { caller: "ops.slowQueries", label: "type" });
-      requireTemporalCol(frame, timeCol, "ops.slowQueries", "time");
+      const timeRt = requireTemporalCol(frame, timeCol, "ops.slowQueries", "time");
       requireCol(frame, queryIdCol, { caller: "ops.slowQueries", label: "queryId" });
       requireCol(frame, userCol, { caller: "ops.slowQueries", label: "user" });
       requireCol(frame, durCol, { numeric: true, caller: "ops.slowQueries", label: "durationMs" });
@@ -582,11 +759,18 @@ export const slowQueries: <S extends Schema = DynamicSchema>(opts?: SlowQueriesO
       requireCol(frame, logCommentCol, { caller: "ops.slowQueries", label: "logComment" });
       requireCol(frame, queryCol, { caller: "ops.slowQueries", label: "query" });
 
+      const initialCol = resolveInitialQueryCol(frame, initialOnly, explicitInitialCol, opts.initialOnly, "ops.slowQueries");
+      const dateCol = resolveEventDateCol(frame, windowDur, explicitDateCol, "ops.slowQueries");
+
       let out = (frame as Frame<S>)
         .untyped()
         .filter((r) => {
           const preds: Expr<TBool, boolean>[] = [queryTypePred(r[typeCol]!, includeErrors)];
-          if (windowDur !== undefined) preds.push(r[timeCol]!.ge(ago(windowDur) as never));
+          if (initialCol !== undefined) preds.push(r[initialCol]!.cast(t.Int64).eq(1));
+          if (windowDur !== undefined) {
+            if (dateCol !== undefined) preds.push(eventDatePrunePred(r[dateCol]!, windowDur, timeRt));
+            preds.push(r[timeCol]!.ge(ago(windowDur) as never));
+          }
           if (chdfOnly) preds.push(chdfCommentPred(r[logCommentCol]!));
           const triggers: Expr<TBool, boolean>[] = [];
           if (thresholdMs !== undefined) triggers.push(r[durCol]!.cast(t.Float64).ge(thresholdMs));
@@ -627,7 +811,7 @@ export const slowQueries: <S extends Schema = DynamicSchema>(opts?: SlowQueriesO
  */
 export const fullScanQueries: <S extends Schema = DynamicSchema>(opts?: FullScanQueriesOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
   "ops.fullScanQueries",
-  "1 minReadRows maxSelectivity window chdfOnly includeErrors limit type time queryId user durationMs readRows readBytes resultRows logComment query",
+  "1 minReadRows maxSelectivity window chdfOnly includeErrors initialOnly initialQuery eventDate limit type time queryId user durationMs readRows readBytes resultRows logComment query",
   <S extends Schema = DynamicSchema>(opts: FullScanQueriesOptions = {}): FrameFn<S, DynamicSchema> => {
     const minReadRows = opts.minReadRows ?? 100_000;
     if (typeof minReadRows !== "number" || !Number.isFinite(minReadRows) || minReadRows <= 0) {
@@ -640,23 +824,27 @@ export const fullScanQueries: <S extends Schema = DynamicSchema>(opts?: FullScan
     const windowDur = requirePositiveWindow(opts.window, "ops.fullScanQueries");
     const chdfOnly = requireBool(opts.chdfOnly, false, "ops.fullScanQueries", "chdfOnly");
     const includeErrors = requireBool(opts.includeErrors, false, "ops.fullScanQueries", "includeErrors");
+    const initialOnly = requireBool(opts.initialOnly, true, "ops.fullScanQueries", "initialOnly");
     const limit = requirePositiveInt(opts.limit, "ops.fullScanQueries", "limit");
 
     const typeCol = ident(opts.type ?? "type");
-    const timeCol = ident(opts.time ?? "event_time");
     const queryIdCol = ident(opts.queryId ?? "query_id");
-    const userCol = ident(opts.user ?? "user");
     const durCol = ident(opts.durationMs ?? "query_duration_ms");
     const readRowsCol = ident(opts.readRows ?? "read_rows");
     const readBytesCol = ident(opts.readBytes ?? "read_bytes");
     const resultRowsCol = ident(opts.resultRows ?? "result_rows");
     const logCommentCol = ident(opts.logComment ?? "log_comment");
     const queryCol = ident(opts.query ?? "query");
+    const explicitInitialCol = opts.initialQuery !== undefined ? ident(opts.initialQuery) : undefined;
+    const explicitDateCol = opts.eventDate !== undefined ? ident(opts.eventDate) : undefined;
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "ops.fullScanQueries", undefined, { serverOnly: true });
+      const timeCol = resolveTimeCol(frame, opts.time, "event_time");
+      const userCol = resolveUserCol(frame, opts.user, "user");
+
       requireCol(frame, typeCol, { caller: "ops.fullScanQueries", label: "type" });
-      requireTemporalCol(frame, timeCol, "ops.fullScanQueries", "time");
+      const timeRt = requireTemporalCol(frame, timeCol, "ops.fullScanQueries", "time");
       requireCol(frame, queryIdCol, { caller: "ops.fullScanQueries", label: "queryId" });
       requireCol(frame, userCol, { caller: "ops.fullScanQueries", label: "user" });
       requireCol(frame, durCol, { numeric: true, caller: "ops.fullScanQueries", label: "durationMs" });
@@ -666,6 +854,9 @@ export const fullScanQueries: <S extends Schema = DynamicSchema>(opts?: FullScan
       requireCol(frame, logCommentCol, { caller: "ops.fullScanQueries", label: "logComment" });
       requireCol(frame, queryCol, { caller: "ops.fullScanQueries", label: "query" });
 
+      const initialCol = resolveInitialQueryCol(frame, initialOnly, explicitInitialCol, opts.initialOnly, "ops.fullScanQueries");
+      const dateCol = resolveEventDateCol(frame, windowDur, explicitDateCol, "ops.fullScanQueries");
+
       let out = (frame as Frame<S>)
         .untyped()
         .filter((r) => {
@@ -673,7 +864,11 @@ export const fullScanQueries: <S extends Schema = DynamicSchema>(opts?: FullScan
             queryTypePred(r[typeCol]!, includeErrors),
             r[readRowsCol]!.cast(t.Float64).ge(minReadRows),
           ];
-          if (windowDur !== undefined) preds.push(r[timeCol]!.ge(ago(windowDur) as never));
+          if (initialCol !== undefined) preds.push(r[initialCol]!.cast(t.Int64).eq(1));
+          if (windowDur !== undefined) {
+            if (dateCol !== undefined) preds.push(eventDatePrunePred(r[dateCol]!, windowDur, timeRt));
+            preds.push(r[timeCol]!.ge(ago(windowDur) as never));
+          }
           if (chdfOnly) preds.push(chdfCommentPred(r[logCommentCol]!));
           return preds.reduce((acc, p) => acc.and(p));
         })
@@ -942,13 +1137,13 @@ export const stuckMutations: <S extends Schema = DynamicSchema>(opts?: StuckMuta
     const tblCol = ident(opts.tableCol ?? "table");
     const mutIdCol = ident(opts.mutationIdCol ?? "mutation_id");
     const cmdCol = ident(opts.commandCol ?? "command");
-    const createCol = ident(opts.createTimeCol ?? "create_time");
     const partsCol = ident(opts.partsToDoCol ?? "parts_to_do");
     const doneCol = ident(opts.isDoneCol ?? "is_done");
     const failCol = ident(opts.latestFailReasonCol ?? "latest_fail_reason");
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "ops.stuckMutations", undefined, { serverOnly: true });
+      const createCol = resolveTimeCol(frame, opts.createTimeCol, "create_time");
       requireCol(frame, dbCol, { caller: "ops.stuckMutations", label: "databaseCol" });
       requireCol(frame, tblCol, { caller: "ops.stuckMutations", label: "tableCol" });
       requireCol(frame, mutIdCol, { caller: "ops.stuckMutations", label: "mutationIdCol" });

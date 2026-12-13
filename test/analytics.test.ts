@@ -1142,3 +1142,126 @@ test("§5.6, L9, L11 [fixture]: H3 P2 retention filters NULL timestamps, attribu
     (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
   );
 });
+
+test("§5.6, L9, L11, L12 [fixture]: analytics.retention supports calendar durations (1mo, 1q), weekStart alignment across DST, and role-defaulted entity/time", () => {
+  // 1. Calendar "1mo" and "1q" cohorts across variable-length months (Dec 31d, Jan 31d, Feb 28d)
+  db.exec(`CREATE TABLE ${DB}.ret_cal (
+    account_id String,
+    occurred_at DateTime('America/New_York'),
+    event String
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.ret_cal VALUES
+    ('a1', '2025-12-31 10:00:00', 'signup'),
+    ('a1', '2026-01-31 10:00:00', 'active'),
+    ('a1', '2026-02-28 10:00:00', 'active'),
+    ('a2', '2025-12-05 10:00:00', 'signup'),
+    ('a2', '2026-02-01 10:00:00', 'active'),
+    ('a3', '2026-01-15 10:00:00', 'signup'),
+    ('a3', '2026-04-02 10:00:00', 'active')`);
+
+  const calTbl = tableRef(DB, "ret_cal", {
+    account_id: t.String,
+    occurred_at: t.DateTime("America/New_York"),
+    event: t.String,
+  }).withRoles(eventRoles({ time: "occurred_at", entity: "account_id", event: "event" }));
+
+  // Role defaults time="occurred_at", entity="account_id" automatically!
+  const qMonthly = calTbl.pipe(retention({ periods: 2, every: "1mo", startEvent: "signup", returnEvent: "active" }));
+  assert.equal(planHash(loadPlan(canonicalize(qMonthly.toIR()), { mode: "safe" })), planHash(qMonthly.toIR()));
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qMonthly, session);
+    assert.equal(rows.length, 2);
+    // Dec cohort (a1, a2): size=2, p0=0, p1=1 (a1 in Jan), p2=2 (a1 & a2 in Feb)
+    assert.equal(num(rows[0]!.cohort_size), 2);
+    assert.equal(num(rows[0]!.p0), 0);
+    assert.equal(num(rows[0]!.p1), 1);
+    assert.equal(num(rows[0]!.p2), 2);
+    // Jan cohort (a3): size=1, p1=0, p2=0
+    assert.equal(num(rows[1]!.cohort_size), 1);
+    assert.equal(num(rows[1]!.p2), 0);
+  }
+
+  const qQuarter = db.run(calTbl.pipe(retention({ periods: 1, every: "1q", startEvent: "signup", returnEvent: "active" })));
+  // Q1-2026 (a3): returned in Q2-2026 -> p1 = 1
+  const q1Row = qQuarter[1]!;
+  assert.equal(num(q1Row.cohort_size), 1);
+  assert.equal(num(q1Row.p1), 1);
+
+  // 2. Week-aligned "1w" retention across 2026-03-08 America/New_York spring-forward DST
+  db.exec(`CREATE TABLE ${DB}.ret_dst_week (
+    user_id String,
+    timestamp DateTime('America/New_York'),
+    event String
+  ) ENGINE = Memory`);
+  // 2026-03-02 = Mon (before DST), 2026-03-08 = Sun (DST spring-forward 2am->3am), 2026-03-09 = Mon (after DST)
+  db.exec(`INSERT INTO ${DB}.ret_dst_week VALUES
+    ('u1', '2026-03-02 09:00:00', 'signup'),
+    ('u1', '2026-03-08 23:00:00', 'active'),
+    ('u1', '2026-03-09 00:30:00', 'active')`);
+
+  const weekTbl = tableRef(DB, "ret_dst_week", {
+    user_id: t.String,
+    timestamp: t.DateTime("America/New_York"),
+    event: t.String,
+  });
+
+  // Default weekStart: "monday": Mon Mar 2 + Sun Mar 8 share week cohort 2026-03-02 (p0=1), Mon Mar 9 is p1=1!
+  const monRows = db.run(weekTbl.pipe(retention({ periods: 1, every: "1w", tz: "America/New_York", startEvent: "signup", returnEvent: "active" })));
+  assert.equal(monRows.length, 1);
+  assert.match(monRows[0]!.cohort!, /^2026-03-02/);
+  assert.equal(num(monRows[0]!.p0), 1);
+  assert.equal(num(monRows[0]!.p1), 1);
+
+  // weekStart: "sunday": Mon Mar 2 is in Sun Mar 1 week, while Sun Mar 8 & Mon Mar 9 are in Sun Mar 8 week (p1=1, p0=0)!
+  const sunRows = db.run(weekTbl.pipe(retention({ periods: 1, every: "1w", weekStart: "sunday", tz: "America/New_York", startEvent: "signup", returnEvent: "active" })));
+  assert.equal(sunRows.length, 1);
+  assert.match(sunRows[0]!.cohort!, /^2026-03-01/);
+  assert.equal(num(sunRows[0]!.p0), 0);
+  assert.equal(num(sunRows[0]!.p1), 1);
+
+  // weekStart: "epoch": Thursday alignment -> 2026-02-26 (Mon Mar 2), 2026-03-05 (Sun Mar 8 & Mon Mar 9)
+  const epRows = db.run(weekTbl.pipe(retention({ periods: 1, every: "1w", weekStart: "epoch", tz: "America/New_York", startEvent: "signup", returnEvent: "active" })));
+  assert.match(epRows[0]!.cohort!, /^2026-02-26/);
+  assert.equal(num(epRows[0]!.p1), 1);
+});
+
+test("§5.6, L9, L11, L12 [fixture]: analytics.abTest Welch continuous mode uses Student-t critical value and p-value for small-n", () => {
+  db.exec(`CREATE TABLE ${DB}.ab_small (
+    variant String,
+    metric Float64
+  ) ENGINE = Memory`);
+  // control:    [10, 12, 14, 16] -> n=4, mean=13, var=20/3
+  // borderline: [14, 16, 18, 20] -> n=4, mean=17, var=20/3 -> lift=4, se=sqrt(10/3)=1.825742, t=2.19089, df=6
+  //   Normal zCrit(0.975)=1.96 would flag p=0.0285 < 0.05 (false positive!), while exact Student-t df=6 has tCrit=2.4469, p=0.0710 > 0.05!
+  // clear_win:  [20, 22, 24, 26] -> n=4, mean=23, var=20/3 -> lift=10, t=5.4772, df=6 -> p < 0.002 (significant!)
+  db.exec(`INSERT INTO ${DB}.ab_small VALUES
+    ('control', 10), ('control', 12), ('control', 14), ('control', 16),
+    ('borderline', 14), ('borderline', 16), ('borderline', 18), ('borderline', 20),
+    ('clear_win', 20), ('clear_win', 22), ('clear_win', 24), ('clear_win', 26)`);
+
+  const smallTbl = tableRef(DB, "ab_small", { variant: t.String, metric: t.Float64 });
+  const qSmall = smallTbl.pipe(abTest({ metric: "metric", alpha: 0.05 }));
+  assert.equal(planHash(loadPlan(canonicalize(qSmall.toIR()), { mode: "safe" })), planHash(qSmall.toIR()));
+
+  const se = Math.sqrt(10 / 3);
+  const tCritDf6 = 2.4469118511449692;
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qSmall, session);
+    const byV = Object.fromEntries(rows.map((r) => [r.variant!, r]));
+
+    const b = byV["borderline"]!;
+    closeTo(b.lift, 4.0);
+    closeTo(b.se, se, 1e-6);
+    closeTo(b.z_score, 4.0 / se, 1e-6);
+    closeTo(b.ci_low, 4.0 - se * tCritDf6, 1e-4, "df=6 Student-t CI lower bound spans zero");
+    closeTo(b.ci_high, 4.0 + se * tCritDf6, 1e-4, "df=6 Student-t CI upper bound");
+    closeTo(b.p_value, 0.07102, 5e-4, "df=6 Student-t two-sided p-value");
+    assert.equal(boolVal(b.significant), false, "small-n t=2.19 at df=6 must NOT reject at alpha=0.05");
+
+    const w = byV["clear_win"]!;
+    closeTo(w.p_value, 0.00155, 5e-4, "df=6 significant Student-t p-value");
+    assert.equal(boolVal(w.significant), true);
+    assert.ok(num(w.ci_low) > 0);
+  }
+});
+

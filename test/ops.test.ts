@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, ChdfError, loadPlan, planHash, rollup, t, tableRef, toLocal } from "../src/index.ts";
+import { canonicalize, ChdfError, loadPlan, planHash, rollup, t, tableRef, toLocal, wireParams } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import {
   activeMerges,
@@ -625,3 +625,103 @@ test("§5.6, L8, L9, L11 [fixture]: H3 P1 ops.queryLogSummary({ by: 'chdf' }) ex
     assert.equal(byHash.get(null)!["executions"], "3");
   }
 });
+
+test("§5.6, L8, L9, L11, L12 [fixture]: ops filters is_initial_query=1 by default, prunes event_date PK with window, supports quantiles/approx, and resolves roles", () => {
+  db.exec(`CREATE TABLE ${DB}.qlog_pk (
+    type Enum8('QueryStart' = 1, 'QueryFinish' = 2, 'ExceptionBeforeStart' = 3, 'ExceptionWhileProcessing' = 4),
+    event_date Date,
+    event_time DateTime('UTC'),
+    is_initial_query UInt8,
+    query_id String,
+    normalized_query_hash UInt64,
+    query_duration_ms UInt64,
+    read_rows UInt64,
+    result_rows UInt64,
+    read_bytes UInt64,
+    memory_usage UInt64,
+    user String,
+    log_comment String,
+    query String
+  ) ENGINE = MergeTree() ORDER BY (type, event_date, event_time)`);
+
+  db.exec(`INSERT INTO ${DB}.qlog_pk VALUES
+    ('QueryFinish', '2026-10-01', '2026-10-01 10:00:00', 1, 'old1', 700, 9999, 500000, 1, 5000000, 1024, 'alice', '', 'SELECT old'),
+    ('QueryFinish', '2026-10-15', '2026-10-15 11:30:00', 1, 'cur_init', 700, 1200, 200000, 10, 2000000, 2048, 'alice', '', 'SELECT cur'),
+    ('QueryFinish', '2026-10-15', '2026-10-15 11:35:00', 0, 'cur_shard', 700, 5000, 900000, 1, 9000000, 4096, 'alice', '', 'SELECT cur shard')`);
+
+  const qlogPk = tableRef(DB, "qlog_pk", {
+    type: t.String,
+    event_date: t.Date,
+    event_time: t.DateTime("UTC"),
+    is_initial_query: t.UInt8,
+    query_id: t.String,
+    normalized_query_hash: t.UInt64,
+    query_duration_ms: t.UInt64,
+    read_rows: t.UInt64,
+    result_rows: t.UInt64,
+    read_bytes: t.UInt64,
+    memory_usage: t.UInt64,
+    user: t.String,
+    log_comment: t.String,
+    query: t.String,
+  });
+
+  // 1. Default initialOnly: true filters out is_initial_query=0, and window emits event_date PK pruning
+  const qSummary = qlogPk.pipe(queryLogSummary({ window: "2h", quantiles: [0.5, 0.99], approx: true }));
+  verifySafePlan(qSummary);
+  const compiledRes = qSummary.sql({ now: FIXED_NOW });
+  const compiled = compiledRes.sql;
+  assert.match(compiled, /`event_date` >= /);
+  assert.match(compiled, /`event_time` >= /);
+  assert.match(compiled, /`is_initial_query`, 'Int64'\) = /);
+  assert.match(compiled, /quantileOrNull\(/);
+  assert.doesNotMatch(compiled, /quantileExactOrNull\(/);
+
+  for (const session of RUN_SESSIONS) {
+    const rows = db.run(qSummary, session, {}, {}, FIXED_NOW);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!["executions"], "1");
+    closeTo(rows[0]!["total_duration_ms"], 1200);
+    assert.ok("p50_ms" in rows[0]! && "p99_ms" in rows[0]!);
+  }
+  // Measure role attached to custom quantile column
+  assert.throws(() => qSummary.agg((r) => ({ bad: r.p99_ms!.mean() })).sql(), /E-ROLE/);
+
+  // EXPLAIN indexes=1 verifies MergeTree primary key pruning activates on event_date + event_time
+  const explainRows = db.query(`EXPLAIN indexes = 1 ${compiled}`, wireParams(compiledRes as never));
+  const explainText = JSON.stringify(explainRows);
+  assert.match(explainText, /PrimaryKey/i);
+
+  // initialOnly: false includes shard query (executions=2, total_duration_ms=6200)
+  const qAll = db.run(qlogPk.pipe(queryLogSummary({ window: "2h", initialOnly: false })), {}, {}, {}, FIXED_NOW);
+  assert.equal(qAll[0]!["executions"], "2");
+  closeTo(qAll[0]!["total_duration_ms"], 6200);
+
+  // 2. slowQueries & fullScanQueries apply initialOnly and event_date PK pruning
+  const slowRows = db.run(qlogPk.pipe(slowQueries({ window: "2h", thresholdMs: 1000 })), {}, {}, {}, FIXED_NOW);
+  assert.deepEqual(slowRows.map((r) => r.query_id), ["cur_init"]);
+  const scanRows = db.run(qlogPk.pipe(fullScanQueries({ window: "2h", minReadRows: 100_000, maxSelectivity: 0.01 })), {}, {}, {}, FIXED_NOW);
+  assert.deepEqual(scanRows.map((r) => r.query_id), ["cur_init"]);
+
+  // 3. Role-defaulted time/user + sortBy/quantiles validation
+  const roled = qlogPk
+    .select((r) => ({
+      type: r.type,
+      logged_at: r.event_time,
+      actor: r.user,
+      normalized_query_hash: r.normalized_query_hash,
+      query_duration_ms: r.query_duration_ms,
+      read_rows: r.read_rows,
+      read_bytes: r.read_bytes,
+      memory_usage: r.memory_usage,
+      log_comment: r.log_comment,
+    }))
+    .withRoles({ eventTime: "logged_at", entityKeys: ["actor"] });
+  const byActor = db.run(roled.pipe(queryLogSummary({ window: "2h", by: "user" })), {}, {}, {}, FIXED_NOW);
+  assert.equal(byActor[0]!["actor"], "alice");
+  assert.throws(
+    () => qlogPk.pipe(queryLogSummary({ sortBy: "p95_ms", quantiles: [0.5, 0.99] })),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
+  );
+});
+
