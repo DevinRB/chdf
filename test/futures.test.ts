@@ -987,13 +987,14 @@ test("L11, S1, S3 [fixture]: continuousReturns carries across NULL/NaN settlemen
   assert.equal(planHash(loadPlan(canonicalize(carryPlan.toIR()), { mode: "safe" })), planHash(carryPlan.toIR()));
 
   const carryRows = db.run(carryPlan);
+  // ClickHouse server vectorized SIMD log()/exp() has ~1e-9 relative error (decision 0127); index_level uses 1e-8 throughout.
   const nullGap = carryRows.filter((r) => r.root === "NULL_GAP");
   assert.equal(nullGap[0]!.return, null);
-  closeTo(nullGap[0]!.index_level, 100.0, 1e-10, "NULL_GAP d1 idx");
+  closeTo(nullGap[0]!.index_level, 100.0, 1e-8, "NULL_GAP d1 idx");
   closeTo(nullGap[1]!.return, 0.1, 1e-12, "NULL_GAP d2 ret");
-  closeTo(nullGap[1]!.index_level, 110.0, 1e-10, "NULL_GAP d2 idx");
+  closeTo(nullGap[1]!.index_level, 110.0, 1e-8, "NULL_GAP d2 idx");
   assert.equal(nullGap[2]!.return, null, "NULL_GAP d3 NULL bar -> NULL return");
-  closeTo(nullGap[2]!.index_level, 110.0, 1e-10, "NULL_GAP d3 idx holds at 110.0");
+  closeTo(nullGap[2]!.index_level, 110.0, 1e-8, "NULL_GAP d3 idx holds at 110.0");
   closeTo(nullGap[3]!.return, 0.2, 1e-12, "NULL_GAP d4 computes 132/110 - 1 = +20%");
   closeTo(nullGap[3]!.index_level, 132.0, 1e-8, "NULL_GAP d4 idx = 132.0 (zero PnL erasure!)");
   closeTo(nullGap[4]!.return, 0.0, 1e-12, "NULL_GAP d5 ret = 0");
@@ -1001,14 +1002,14 @@ test("L11, S1, S3 [fixture]: continuousReturns carries across NULL/NaN settlemen
 
   const nanGap = carryRows.filter((r) => r.root === "NAN_GAP");
   assert.equal(nanGap[2]!.return, null, "NAN_GAP d3 NaN bar -> NULL return");
-  closeTo(nanGap[2]!.index_level, 110.0, 1e-10, "NAN_GAP d3 idx holds at 110.0");
+  closeTo(nanGap[2]!.index_level, 110.0, 1e-8, "NAN_GAP d3 idx holds at 110.0");
   closeTo(nanGap[3]!.return, 0.2, 1e-12, "NAN_GAP d4 computes 132/110 - 1 = +20%");
   closeTo(nanGap[3]!.index_level, 132.0, 1e-8, "NAN_GAP d4 idx = 132.0");
 
   // Roll bar immediately after a NULL bar computes prevContractClose (121) / last valid close of outgoing CLM5 (110) - 1 = +10%!
   const rollGap = carryRows.filter((r) => r.root === "ROLL_GAP");
   assert.equal(rollGap[2]!.return, null);
-  closeTo(rollGap[2]!.index_level, 110.0, 1e-10);
+  closeTo(rollGap[2]!.index_level, 110.0, 1e-8);
   assert.equal(rollGap[3]!.roll_flag, "true");
   closeTo(rollGap[3]!.return, 121.0 / 110.0 - 1, 1e-12, "roll bar after NULL uses last valid close of outgoing contract");
   closeTo(rollGap[3]!.index_level, 121.0, 1e-8, "ROLL_GAP d4 idx = 121.0");
@@ -1025,7 +1026,7 @@ test("L11, S1, S3 [fixture]: continuousReturns carries across NULL/NaN settlemen
   const skipRows = db.run(skipPlan);
   assert.equal(skipRows[2]!.return, null, "skip d3 NULL");
   assert.equal(skipRows[3]!.return, null, "skip d4 post-NULL is also NULL");
-  closeTo(skipRows[3]!.index_level, 110.0, 1e-10, "skip d4 holds at 110.0");
+  closeTo(skipRows[3]!.index_level, 110.0, 1e-8, "skip d4 holds at 110.0");
   closeTo(skipRows[4]!.return, 0.0, 1e-12);
   assert.equal(codeOf(() => continuousReturns({ close: "close", contract: "contract", missingClose: "bad" as never })), "E-TYPE");
 

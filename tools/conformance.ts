@@ -1,6 +1,6 @@
 // Conformance matrix runner (spec §14, law L9): runs the engine, dogfood,
-// type-table, fixture, reduction, and differential tests across each server
-// and settings profile.
+// type-table, fixture, reduction, differential, and domain pack tests across
+// each server and settings profile.
 //
 //   node tools/conformance.ts run --server baseline --out cells/
 //       run one matrix cell using CHDF_ENGINE_URL and CHDF_ENGINE_PROFILE; exits 1 on failure
@@ -50,7 +50,23 @@ export const PROFILES = [
 ] as const;
 
 /** Test files executed for each matrix cell. */
-export const FILES = ["test/engine.test.ts", "test/dogfood.test.ts", "test/types.test.ts", "test/fixtures.test.ts", "test/reference.test.ts", "test/reference-m2.test.ts", "test/reference-mutants.test.ts", "test/reductions.test.ts"] as const;
+export const FILES = [
+  "test/engine.test.ts",
+  "test/dogfood.test.ts",
+  "test/types.test.ts",
+  "test/fixtures.test.ts",
+  "test/reference.test.ts",
+  "test/reference-m2.test.ts",
+  "test/reference-mutants.test.ts",
+  "test/reductions.test.ts",
+  "test/qf.test.ts",
+  "test/macro.test.ts",
+  "test/futures.test.ts",
+  "test/otel.test.ts",
+  "test/analytics.test.ts",
+  "test/genai.test.ts",
+  "test/ops.test.ts",
+] as const;
 
 /** `absent` means the server does not support one or more settings in the profile (spec §14). */
 export type Status = "pass" | "fail" | "absent";

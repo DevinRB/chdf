@@ -2321,9 +2321,10 @@ test("§5.6, L1, L11, S1 [fixture]: Decision 0130 (#394) BS domain NULL guards &
       .sortBy("id"),
   );
   // Low-leverage V=1e16, D=100: direct formula gives exact risk-free PV D*exp(-r*T) instead of catastrophic 0
-  closeTo(mRows[0]!["debt"], 100 * Math.exp(-0.04), 1e-10, "low-leverage Merton debtValue equals D*exp(-r*T)");
+  // ClickHouse server vectorized SIMD log()/exp() has ~1e-9 relative error (decision 0127), so use 1e-8 tolerance.
+  closeTo(mRows[0]!["debt"], 100 * Math.exp(-0.04), 1e-8, "low-leverage Merton debtValue equals D*exp(-r*T)");
   assert.ok(num(mRows[0]!["debt"]) > 0, "low-leverage Merton debtValue > 0");
-  assert.ok(num(mRows[0]!["spread"]) >= -1e-12 && num(mRows[0]!["spread"]) < 1e-10, "low-leverage Merton impliedSpread ~ 0");
+  assert.ok(num(mRows[0]!["spread"]) >= -1e-8 && num(mRows[0]!["spread"]) < 1e-8, "low-leverage Merton impliedSpread ~ 0");
   closeTo(String(num(mRows[1]!["eq"]) + num(mRows[1]!["debt"])), 150.0, 1e-11, "moderate-leverage Merton E + D = V");
 
   // 3. zSpread periodic schedule negative-base guard (no NaN, clean non-convergence)
@@ -2529,7 +2530,8 @@ test("S1, S17, L11 [fixture]: Decision 0132 (#397) qf tail risk & distribution h
   closeTo(byGrp["sym"]!["sk"], 0.0, 1e-12, "symmetric skewness == 0");
   closeTo(byGrp["sym"]!["kurt_raw"], 1.0, 1e-12, "symmetric raw kurtosis == 1");
   closeTo(byGrp["sym"]!["kurt_ex"], -2.0, 1e-12, "symmetric excess kurtosis == -2");
-  closeTo(byGrp["sym"]!["cagr12"], Math.exp((Math.log(0.9) + Math.log(1.1)) * 6) - 1, 1e-10, "sym geometric CAGR");
+  // ClickHouse server vectorized SIMD log()/exp() has ~1e-9 relative error (decision 0127), amplified by annualize=12.
+  closeTo(byGrp["sym"]!["cagr12"], Math.exp((Math.log(0.9) + Math.log(1.1)) * 6) - 1, 1e-8, "sym geometric CAGR");
 
   // Right-skewed [0.01, 0.02, 0.02, 0.10]
   const xs = [0.01, 0.02, 0.02, 0.1];

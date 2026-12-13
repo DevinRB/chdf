@@ -181,6 +181,9 @@ test("nightly: .github/workflows/nightly.yml matrix matches SERVERS, PROFILES, a
   assert.deepEqual(list("profile"), [...PROFILES]);
   const servers = SERVERS.filter((s) => s.id !== "embedded");
   assert.deepEqual(list("server"), servers.map((s) => `{ id: ${s.id}, image: "${s.image}" }`));
+  for (const pack of ["qf", "macro", "futures", "otel", "analytics", "genai", "ops"]) {
+    assert.ok((FILES as readonly string[]).includes(`test/${pack}.test.ts`), `FILES must include test/${pack}.test.ts`);
+  }
   for (const file of FILES) assert.ok(readFileSync(new URL(`../${file}`, import.meta.url), "utf8").length > 0, file);
   for (const profile of PROFILES) assert.doesNotThrow(() => parseProfile(profile));
 });
