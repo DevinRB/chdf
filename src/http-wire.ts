@@ -24,6 +24,26 @@ export function concatBytes(chunks: readonly Uint8Array[]): Uint8Array {
   return out;
 }
 
+/**
+ * A fresh ClickHouse `query_id`: `prefix` plus 128 bits of `crypto.getRandomValues` randomness as 32 hex digits
+ * (#452). Ids stay unique across processes, tabs and workers, so concurrent instances never collide (server code 216)
+ * and abort-driven `KILL QUERY WHERE query_id = …` only ever targets this process's own query. Uses randomness, so
+ * (L10) call it only on execution paths that return a `Promise`. `crypto.getRandomValues` needs no secure context.
+ */
+export function randomQueryId(prefix: string): string {
+  const c = (globalThis as { crypto?: { getRandomValues?: (a: Uint8Array) => Uint8Array } }).crypto;
+  if (typeof c?.getRandomValues !== "function") {
+    fail("E-CAPABILITY", "crypto.getRandomValues is unavailable, so a unique query_id cannot be generated.", {
+      suggestion: "Run on a runtime with Web Crypto (Node 19+, Deno, Bun, Workers, or any modern browser).",
+    });
+  }
+  const bytes = new Uint8Array(16);
+  c.getRandomValues(bytes);
+  let hex = "";
+  for (const b of bytes) hex += (b < 16 ? "0" : "") + b.toString(16);
+  return `${prefix}-${hex}`;
+}
+
 export interface ResolvedRetryOptions {
   readonly maxAttempts: number;
   readonly baseDelayMs: number;

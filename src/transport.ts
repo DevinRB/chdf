@@ -28,6 +28,7 @@ import {
   parseRetryAfterMs,
   parseServerException,
   parseSummaryHeader,
+  randomQueryId,
   readChunkWithIdleTimeout,
   RETRYABLE_HTTP_STATUS,
   sleepAbortable,
@@ -454,7 +455,6 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
   const probeSql = baseSettings ? buildProbeSql(Object.keys(baseSettings)) : buildProbeSql();
   const doFetch = options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));
   let probedCaps: Capabilities | undefined;
-  let probeSeq = 0;
   const killedIds = new Set<string>();
 
   const fireKillQuery = (queryId: string, reqHeaders?: Readonly<Record<string, string>>): void => {
@@ -655,7 +655,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
       // Keep query_id on the probe URL (an HTTP protocol parameter allowed under readonly=1, never a
       // ClickHouse setting) so endpoints redirecting bare `/` to `/play` (e.g. play.clickhouse.com)
       // never return 302 on CORS preflights or POSTs with redirect: "error".
-      const queryId = `chdf-probe-${Date.now().toString(36)}-${(probeSeq++).toString(36)}`;
+      const queryId = randomQueryId("chdf-probe");
       const attempt = await fetchWithRetry({
         baseQueryId: queryId,
         ...(signal ? { outerSignal: signal } : {}),

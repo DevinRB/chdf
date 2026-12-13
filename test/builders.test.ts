@@ -16,6 +16,7 @@ import { ChdfError, ago, count, law, lit, loadPlan, now, param, sql, t, tableRef
 import * as sealedEntry from "../src/sealed.ts";
 import * as sealEntry from "../src/seal.ts";
 import { syncMockConnection } from "../src/connect.ts";
+import { createDirectTransport } from "../src/transport.ts";
 import { DateValueImpl, DecimalValueImpl, InstantValueImpl, TableImpl } from "../src/result.ts";
 import { BINARY, BUILTINS, KERNELS, NOW, UNARY, closed } from "../src/expr.ts";
 import { TABLES } from "../src/load.ts";
@@ -24,7 +25,7 @@ import { sourceKey, type Col } from "../src/sql.ts";
 import { coverage, isBuilt } from "../dogfood/coverage.ts";
 import { model, other, probe, snapshot, uses } from "../dogfood/uses.ts";
 import { surface, takes as takesOf } from "../tools/surface.ts";
-import { checkL1, checkL2, checkL10, controls, frames, more, odd } from "./builders.ts";
+import { checkL1, checkL2, checkL10, controls, frames, more, odd, withoutEffects } from "./builders.ts";
 
 const canonicalize = chdf.canonicalize as unknown as (plan: unknown) => string;
 const planHash = chdf.planHash as unknown as (plan: unknown) => string;
@@ -103,6 +104,33 @@ test("L10 [fixture]: builder surface succeeds in a process with ambient IO, cloc
   assert.equal(control.status, 1);
   assert.deepEqual(control.out.wrong, ["the control: ReferenceError: setTimeout is not defined"]);
 });
+
+test("L10 [fixture]: #452 synchronous transport, connection, sealed, and stream() creation paths do not touch crypto.getRandomValues, clocks, RNG, or network", () => {
+  const { touched, unguarded } = withoutEffects(() => {
+    const tbl = tableRef("shop", "orders", { id: t.UInt32, tenant: t.String });
+    const q = tbl.filter((r) => r.tenant.eq(param("tenant"))).select("id");
+    const sealed = sealEntry.seal({ q }, { target: "endpoints" });
+    const verified = sealedEntry.verifyManifest(sealed.manifest);
+    sealedEntry.bindSealedParams(verified.queries[0]!, { tenant: "acme" });
+    sealedEntry.createEndpointTransport({ manifest: verified, url: "https://sealed.example.invalid" });
+    const client = sealedEntry.createSealedClient(verified, { url: "https://sealed.example.invalid" });
+    client.call("q", { tenant: "acme" });
+    sealedEntry.createSealedHandler(sealed.serverArtifact, { url: "https://ch.internal.invalid" });
+    createDirectTransport({ url: "http://127.0.0.1:8123" });
+
+    const conn = syncMockConnection(snapshot);
+    const attached = conn.attach(probe.select("n"));
+    attached.sql();
+    conn.inline([{ a: 1 }], { a: t.UInt32 }).sql();
+    conn.view("probe.v", { k: 1 }).sql();
+    conn.query(sql`SELECT 1`).sql();
+    // Creating a stream iterator is synchronous; query_id randomness happens only when iterating (Promise).
+    attached.stream();
+  });
+  assert.deepEqual(unguarded, []);
+  assert.deepEqual(touched, []);
+});
+
 
 // ---- builder and loader agreement ----------------------------------------------------
 
