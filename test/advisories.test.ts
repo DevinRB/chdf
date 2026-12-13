@@ -292,7 +292,7 @@ test("§13 [fixture]: advise() emits A-RIGHT-UNFILTERED for unfiltered multi-gra
   }
 });
 
-test("L14, S14, §13 [fixture]: advise() never alters SQL/planHash, round-trips through loadPlan + catalog.frame(), blocks seal({ failOnAdvisory: true }), and emits all 16 AdvisoryCode values (#457)", () => {
+test("L14, S14 [fixture]: §13 advise() never alters SQL/planHash, round-trips through loadPlan + catalog.frame(), blocks seal({ failOnAdvisory: true }), and emits all 16 AdvisoryCode values (#457)", () => {
   const snap = snapshotOf([
     {
       ...table("mkt", "full_tbl", [
