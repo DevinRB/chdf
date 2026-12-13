@@ -22,6 +22,8 @@ const DOC_FILES = [
   "AGENTS.md",
   "BUDGETS.md",
   "CONTRIBUTING.md",
+  "CODE_OF_CONDUCT.md",
+  "GOVERNANCE.md",
   "SECURITY.md",
   "editors/vscode/README.md",
   "editors/vscode/CHANGELOG.md",

@@ -726,8 +726,10 @@ test("decision 0119 (#446, Wave D3) [fixture]: Marketplace metadata, 128x128 PNG
   assert.ok(releaseYml.includes('"extension/readme.md"'));
   assert.ok(releaseYml.includes("secrets.VSCE_PAT"));
   assert.ok(releaseYml.includes("secrets.OVSX_PAT"));
-  assert.ok(releaseYml.includes("@vscode/vsce publish"));
-  assert.ok(releaseYml.includes("ovsx publish"));
+  assert.ok(releaseYml.includes("environment: npm-release"));
+  assert.match(releaseYml, /@vscode\/vsce@\d+\.\d+\.\d+\s+package/);
+  assert.match(releaseYml, /@vscode\/vsce@\d+\.\d+\.\d+\s+publish/);
+  assert.match(releaseYml, /\bovsx@\d+\.\d+\.\d+\s+publish/);
 });
 
 

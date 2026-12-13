@@ -1,0 +1,30 @@
+name: Feature request
+description: Propose a new capability, operator, pack helper, or ergonomic improvement
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Want to brainstorm an idea or ask how to express a query first? Start a thread in [GitHub Discussions](https://github.com/DevinRB/chdf/discussions).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What ClickHouse query, data workflow, or ergonomic problem are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API or behavior
+      description: Sketch how you would like to write or use this in `chdf` (TypeScript chain, CLI command, or pack helper).
+    validations:
+      required: false
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds
+      description: Are you currently working around this (for example via `expr`, `fn`, or raw `sql`)?
+    validations:
+      required: false
