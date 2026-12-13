@@ -23,6 +23,7 @@ import {
   decodeLatin1,
   decodeUtf8,
   findExceptionBlock,
+  getRequestLimits,
   isAbortErr,
   parseOptionalTimeoutMs,
   parseRetryAfterMs,
@@ -30,6 +31,7 @@ import {
   parseSummaryHeader,
   randomQueryId,
   readChunkWithIdleTimeout,
+  resultBytesBudgetError,
   RETRYABLE_HTTP_STATUS,
   sleepAbortable,
   throwServerError as throwServer,
@@ -257,19 +259,40 @@ async function readBodyWithIdleTimeout(
   framed = false,
   outerSignal?: AbortSignal,
   totalSignal?: AbortSignal,
+  maxBytes?: number,
 ): Promise<Uint8Array> {
   if (!response.body) return new Uint8Array(0);
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
+  let receivedBytes = 0;
   let doneRead = false;
   try {
+    if (maxBytes !== undefined && !response.headers.get("content-encoding")) {
+      const clHdr = response.headers.get("content-length");
+      if (clHdr !== null) {
+        const cl = Number(clHdr.trim());
+        if (Number.isFinite(cl) && cl > maxBytes) {
+          const err = resultBytesBudgetError(cl, maxBytes);
+          if (!abortController.signal.aborted) abortController.abort(err);
+          throw err;
+        }
+      }
+    }
     for (;;) {
       const { done, value } = await readChunkWithIdleTimeout(reader, idleTimeoutMs, abortController);
       if (done) {
         doneRead = true;
         break;
       }
-      if (value && value.length) chunks.push(value);
+      if (value && value.length) {
+        receivedBytes += value.length;
+        if (maxBytes !== undefined && receivedBytes > maxBytes) {
+          const err = resultBytesBudgetError(receivedBytes, maxBytes);
+          if (!abortController.signal.aborted) abortController.abort(err);
+          throw err;
+        }
+        chunks.push(value);
+      }
     }
   } catch (err) {
     throwReadFailure(err, concatBytes(chunks), queryId, tag, framed, outerSignal, totalSignal);
@@ -776,6 +799,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
             ...(mergedHeaders ? { headers: mergedHeaders } : {}),
           }),
       });
+      const maxResultBytes = getRequestLimits(request)?.maxResultBytes;
       let keepCleanup = false;
       try {
         const { res, controller, totalSignal, attemptQueryId } = attempt;
@@ -798,7 +822,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
             settings["wait_end_of_query"] === "1" ||
             settings["http_wait_end_of_query"] === "1" ||
             waitSetting?.value === "1";
-          const body = await readBodyWithIdleTimeout(res, idleTimeoutMs, attemptQueryId, tag, controller, false, request.signal, totalSignal);
+          const body = await readBodyWithIdleTimeout(res, idleTimeoutMs, attemptQueryId, tag, controller, false, request.signal, totalSignal, maxResultBytes);
           attempt.markCompleted();
           const verified = verify(body, false, serverBuffered);
           async function* oneBatch(): AsyncIterable<Uint8Array> { yield verified.payload; }
@@ -835,7 +859,14 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
           let pendingText = "";
           let lastPacket: string | null = null;
           let finalResultRows: number | null = null;
+          let receivedBytes = 0;
+          let wireBytes = 0;
           let streamDone = !reader;
+          const abortBudget = (seen: number): never => {
+            const err = resultBytesBudgetError(seen, maxResultBytes!);
+            if (!controller.signal.aborted) controller.abort(err);
+            throw err;
+          };
           try {
             if (reader) {
               for (;;) {
@@ -852,8 +883,18 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
                 }
                 const chunk = readRes.value;
                 if (!chunk || !chunk.length) continue;
+                if (!framed) {
+                  receivedBytes += chunk.length;
+                  if (maxResultBytes !== undefined && receivedBytes > maxResultBytes) abortBudget(receivedBytes);
+                  tail = appendTail(tail, chunk);
+                  yield chunk;
+                  continue;
+                }
+                wireBytes += chunk.length;
+                if (maxResultBytes !== undefined && pendingText.length + chunk.length > maxResultBytes * 2 + 65_536) {
+                  abortBudget(wireBytes);
+                }
                 tail = appendTail(tail, chunk);
-                if (!framed) { yield chunk; continue; }
                 pendingText += decodeLatin1(chunk);
                 let nl: number;
                 while ((nl = pendingText.indexOf("\n")) >= 0) {
@@ -872,6 +913,8 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
                     pQueue!.push(parsed.progress);
                     metaBox.summary = summaryFromProgress(parsed.progress);
                   } else if (parsed.kind === "data" && parsed.bytes.length) {
+                    receivedBytes += parsed.bytes.length;
+                    if (maxResultBytes !== undefined && receivedBytes > maxResultBytes) abortBudget(receivedBytes);
                     yield parsed.bytes;
                   }
                 }

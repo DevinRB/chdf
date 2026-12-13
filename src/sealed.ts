@@ -43,20 +43,26 @@ import { getArrowCodec } from "./codec.ts";
 import { civilDate, daysFromCivil, parseDtype } from "./dtype.ts";
 import { ChdfError, fail } from "./errors.ts";
 import {
+  attachRequestLimits,
   classifyFetchError,
   concatBytes,
   decodeUtf8,
+  failResultBytesBudget,
+  failResultRowsBudget,
   findExceptionBlock,
+  getRequestLimits,
   isAbortErr,
   parseOptionalTimeoutMs,
   parseRetryAfterMs,
   parseSummaryHeader,
   randomQueryId,
   readChunkWithIdleTimeout,
+  resultBytesBudgetError,
   RETRYABLE_HTTP_STATUS,
   sleepAbortable,
   throwServerError,
   toAbortError,
+  validateBudget,
   validateRetryOptions,
 } from "./http-wire.ts";
 import { BYTE_SIZE, IS_DETACHED, WITH_META, type TableImpl } from "./result.ts";
@@ -1076,19 +1082,40 @@ async function readSealedBody(
   attemptController: AbortController,
   outerSignal?: AbortSignal,
   totalSignal?: AbortSignal,
+  maxBytes?: number,
 ): Promise<Uint8Array> {
   if (res.body && typeof res.body.getReader === "function") {
     const reader = res.body.getReader();
     const chunks: Uint8Array[] = [];
+    let receivedBytes = 0;
     let doneRead = false;
     try {
+      if (maxBytes !== undefined && !res.headers.get("content-encoding")) {
+        const clHdr = res.headers.get("content-length");
+        if (clHdr !== null) {
+          const cl = Number(clHdr.trim());
+          if (Number.isFinite(cl) && cl > maxBytes) {
+            const err = resultBytesBudgetError(cl, maxBytes);
+            if (!attemptController.signal.aborted) attemptController.abort(err);
+            throw err;
+          }
+        }
+      }
       for (;;) {
         const { done, value } = await readChunkWithIdleTimeout(reader, idleTimeoutMs, attemptController);
         if (done) {
           doneRead = true;
           break;
         }
-        if (value && value.length) chunks.push(value);
+        if (value && value.length) {
+          receivedBytes += value.length;
+          if (maxBytes !== undefined && receivedBytes > maxBytes) {
+            const err = resultBytesBudgetError(receivedBytes, maxBytes);
+            if (!attemptController.signal.aborted) attemptController.abort(err);
+            throw err;
+          }
+          chunks.push(value);
+        }
       }
       return concatBytes(chunks);
     } catch (err) {
@@ -1113,7 +1140,9 @@ async function readSealedBody(
     }
   }
   try {
-    return new Uint8Array(await res.arrayBuffer());
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (maxBytes !== undefined && buf.byteLength > maxBytes) failResultBytesBudget(buf.byteLength, maxBytes);
+    return buf;
   } catch (err) {
     throw classifyFetchError(err, outerSignal, attemptController.signal, totalSignal);
   }
@@ -1378,9 +1407,11 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             const rawServerQid = res.headers.get("x-clickhouse-query-id");
             const serverQueryId = rawServerQid !== null && SERVER_QUERY_ID_RE.test(rawServerQid) ? rawServerQid : undefined;
             const effectiveQueryId = serverQueryId ?? attemptQueryId;
-            const buf = await readSealedBody(res, idleTimeoutMs, effectiveQueryId, excTag, attemptController, request.signal, totalController.signal);
+            const isErr = res.status >= 400 || excCode !== null;
+            const maxResultBytes = isErr ? undefined : getRequestLimits(request)?.maxResultBytes;
+            const buf = await readSealedBody(res, idleTimeoutMs, effectiveQueryId, excTag, attemptController, request.signal, totalController.signal, maxResultBytes);
 
-            if (res.status >= 400 || excCode !== null) {
+            if (isErr) {
               throwServerError(decodeUtf8(buf), effectiveQueryId, excCode, `HTTP ${res.status}`, res.status);
             }
 
@@ -1437,6 +1468,7 @@ interface SealedCacheEntry {
   readonly table: TableImpl;
   readonly expiresAt: number;
   readonly bytes: number;
+  readonly wireBytes: number;
 }
 
 function resolveCacheConfig(raw: SealedClientOptions["cache"]): {
@@ -1511,12 +1543,12 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
       }
     };
 
-    const putCache = (key: string, table: TableImpl, ttlSeconds: number, fallbackBytes: number): void => {
+    const putCache = (key: string, table: TableImpl, ttlSeconds: number, fallbackBytes: number, wireBytes: number): void => {
       if (!cacheCfg.enabled || ttlSeconds <= 0) return;
       const bytes = BYTE_SIZE in table ? table[BYTE_SIZE]() : fallbackBytes;
       if (bytes > cacheCfg.maxBytes) return;
       evictCacheKey(key);
-      memCache.set(key, { table, expiresAt: Date.now() + ttlSeconds * 1000, bytes });
+      memCache.set(key, { table, expiresAt: Date.now() + ttlSeconds * 1000, bytes, wireBytes });
       cachedBytes += bytes;
       while (memCache.size > cacheCfg.maxEntries || cachedBytes > cacheCfg.maxBytes) {
         const oldest = memCache.keys().next().value;
@@ -1536,6 +1568,7 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
     );
 
     const execSealed = async (entry: SealedEntry, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): Promise<Table> => {
+      const budget = execOptions?.budget !== undefined ? validateBudget(execOptions.budget) : undefined;
       const sealedCall = bindSealedParams(entry, params);
       const queryId = nextQueryId();
       const validatedReqHeaders = execOptions?.headers !== undefined ? validateHeaders(execOptions.headers) : undefined;
@@ -1551,6 +1584,12 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
         const hit = memCache.get(cacheKey);
         if (hit) {
           if (Date.now() < hit.expiresAt && !hit.table[IS_DETACHED]()) {
+            if (budget?.maxResultBytes !== undefined && hit.wireBytes > budget.maxResultBytes) {
+              failResultBytesBudget(hit.wireBytes, budget.maxResultBytes);
+            }
+            if (budget?.maxResultRows !== undefined && hit.table.numRows > budget.maxResultRows) {
+              failResultRowsBudget(hit.table.numRows, budget.maxResultRows);
+            }
             memCache.delete(cacheKey);
             memCache.set(cacheKey, hit);
             return hit.table[WITH_META]({ queryId, cache: "memory" }) as unknown as Table;
@@ -1559,7 +1598,7 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
         }
       }
 
-      const response = await transport.execute({
+      const req: TransportRequest = {
         queryId,
         query: sealedCall,
         small: true,
@@ -1567,9 +1606,28 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
         ...(execOptions?.headerTimeout !== undefined ? { headerTimeout: execOptions.headerTimeout } : {}),
         ...(execOptions?.timeout !== undefined ? { timeout: execOptions.timeout } : {}),
         ...(validatedReqHeaders !== undefined ? { headers: validatedReqHeaders } : {}),
-      });
+      };
+      if (budget) attachRequestLimits(req, budget);
+      const response = await transport.execute(req);
+      const arrow = getArrowCodec();
+      const rowCounter =
+        budget?.maxResultRows !== undefined && response.codec !== "row_binary" && response.codec !== "json_compact" && arrow?.createRowCounter
+          ? arrow.createRowCounter()
+          : undefined;
       const chunks: Uint8Array[] = [];
-      for await (const chunk of response.batches) chunks.push(chunk);
+      let totalBytes = 0;
+      for await (const chunk of response.batches) {
+        if (!chunk.length) continue;
+        totalBytes += chunk.length;
+        if (budget?.maxResultBytes !== undefined && totalBytes > budget.maxResultBytes) {
+          failResultBytesBudget(totalBytes, budget.maxResultBytes);
+        }
+        if (rowCounter) {
+          const seenRows = rowCounter.push(chunk);
+          if (seenRows > budget!.maxResultRows!) failResultRowsBudget(seenRows, budget!.maxResultRows!);
+        }
+        chunks.push(chunk);
+      }
       const bytes = concatBytes(chunks);
       const wireInfo = sealedResponseMeta.get(response);
 
@@ -1592,7 +1650,6 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
 
       let table: Table;
       if (response.codec !== "row_binary" && response.codec !== "json_compact") {
-        const arrow = getArrowCodec();
         if (!arrow) {
           fail("E-CAPABILITY", "Response used ArrowStream, but @chdf/chdf/arrow is not imported.", {
             suggestion: 'Import "@chdf/chdf/arrow" to decode ArrowStream responses.',
@@ -1600,7 +1657,7 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
         }
         table = arrow.decode(bytes, meta, expectedCols);
       } else {
-        table = decodeRowBinary(bytes, meta, expectedCols);
+        table = decodeRowBinary(bytes, meta, expectedCols, budget?.maxResultRows);
       }
 
       if (wireInfo?.expectedRows !== null && wireInfo?.expectedRows !== undefined) {
@@ -1611,9 +1668,12 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
           });
         }
       }
+      if (budget?.maxResultRows !== undefined && table.numRows > budget.maxResultRows) {
+        failResultRowsBudget(table.numRows, budget.maxResultRows);
+      }
 
       if (cacheKey && ttl && WITH_META in (table as unknown as Record<symbol, unknown>)) {
-        putCache(cacheKey, table as unknown as TableImpl, ttl, bytes.byteLength);
+        putCache(cacheKey, table as unknown as TableImpl, ttl, bytes.byteLength, bytes.byteLength);
       }
       return table;
     };

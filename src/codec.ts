@@ -9,6 +9,10 @@ export interface ArrowBatchDecoder {
   finish(): void;
 }
 
+export interface ArrowRowCounter {
+  push(chunk: Uint8Array): number;
+}
+
 export interface ArrowCodec {
   readonly decode: (bytes: Uint8Array, meta: ResultMeta, expected?: readonly ResultColumn[]) => Table;
   readonly decodeFile?: (bytes: Uint8Array, meta: ResultMeta, expected?: readonly ResultColumn[]) => Table;
@@ -16,6 +20,7 @@ export interface ArrowCodec {
   readonly checkFraming: (bytes: Uint8Array) => string | null;
   readonly supportsCompression?: (kind: "lz4" | "zstd") => boolean;
   readonly createBatchDecoder?: (meta: ResultMeta, expected?: readonly ResultColumn[]) => ArrowBatchDecoder;
+  readonly createRowCounter?: () => ArrowRowCounter;
 }
 
 let arrowCodec: ArrowCodec | undefined;

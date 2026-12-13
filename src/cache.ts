@@ -1,62 +1,19 @@
 // Identity-partitioned in-memory LRU and opt-in OPFS persistent cache (§11.2) plus cost-guard option validation (§11.1).
 
-import type { Auth, CacheKey, GuardMode, QueryBudget } from "../spec/contracts.ts";
+import type { Auth, CacheKey } from "../spec/contracts.ts";
 import { fail } from "./errors.ts";
+import { validateBudget } from "./http-wire.ts";
 import { hash128 } from "./plan.ts";
 import { given } from "./takes.ts";
+
+export { validateBudget };
 
 export const DEFAULT_MEMORY_CACHE_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_DISCOVERY_ROWS = 10_000_000;
 export const DEFAULT_DISCOVERY_TABLES = 20;
 
-const BUDGET_KEYS = [
-  "maxScanRows",
-  "discoveryRows",
-  "discoveryTables",
-  "maxScanBytes",
-  "maxSeconds",
-  "maxResultRows",
-  "maxResultBytes",
-  "guardMode",
-  "onUnknown",
-] as const;
-
-const GUARD_MODES: readonly GuardMode[] = ["auto", "preflight", "server"];
-const ON_UNKNOWN = ["allow", "confirm", "deny"] as const;
-
-const posInt = (v: unknown, what: string): number =>
-  typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : fail("E-TYPE", `${what} must be a positive integer, got ${String(v)}.`);
-
 const nonNegInt = (v: unknown, what: string): number =>
   typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : fail("E-TYPE", `${what} must be a non-negative integer, got ${String(v)}.`);
-
-/** Validate a `QueryBudget` record strictly against spec §11.1 and issue #154. */
-export function validateBudget(raw: unknown): QueryBudget {
-  const obj = given(raw, "budget", ...BUDGET_KEYS);
-  const out: Record<string, unknown> = {};
-  if (obj["maxScanRows"] !== undefined) out["maxScanRows"] = posInt(obj["maxScanRows"], "budget.maxScanRows");
-  if (obj["discoveryRows"] !== undefined) out["discoveryRows"] = posInt(obj["discoveryRows"], "budget.discoveryRows");
-  if (obj["discoveryTables"] !== undefined) out["discoveryTables"] = posInt(obj["discoveryTables"], "budget.discoveryTables");
-  if (obj["maxScanBytes"] !== undefined) out["maxScanBytes"] = posInt(obj["maxScanBytes"], "budget.maxScanBytes");
-  if (obj["maxSeconds"] !== undefined) {
-    const s = obj["maxSeconds"];
-    if (typeof s !== "number" || !Number.isFinite(s) || s <= 0) fail("E-TYPE", `budget.maxSeconds must be a positive number, got ${String(s)}.`);
-    out["maxSeconds"] = s;
-  }
-  if (obj["maxResultRows"] !== undefined) out["maxResultRows"] = posInt(obj["maxResultRows"], "budget.maxResultRows");
-  if (obj["maxResultBytes"] !== undefined) out["maxResultBytes"] = posInt(obj["maxResultBytes"], "budget.maxResultBytes");
-  if (obj["guardMode"] !== undefined) {
-    const m = obj["guardMode"] as GuardMode;
-    if (!GUARD_MODES.includes(m)) fail("E-TYPE", `budget.guardMode must be ${GUARD_MODES.join(" | ")}, got ${String(m)}.`);
-    out["guardMode"] = m;
-  }
-  if (obj["onUnknown"] !== undefined) {
-    const u = obj["onUnknown"] as (typeof ON_UNKNOWN)[number];
-    if (!ON_UNKNOWN.includes(u)) fail("E-TYPE", `budget.onUnknown must be ${ON_UNKNOWN.join(" | ")}, got ${String(u)}.`);
-    out["onUnknown"] = u;
-  }
-  return Object.freeze(out) as QueryBudget;
-}
 
 /** Validate `connect({ cache })` options strictly (§11.2, decision 0141). */
 export function validateCacheOptions(raw: unknown): {

@@ -17,9 +17,10 @@ import type {
   TransportRequest,
 } from "../spec/contracts.ts";
 import "../src/arrow.ts";
-import { checkArrowFraming } from "../src/arrow.ts";
+import { checkArrowFraming, encodeArrowStream } from "../src/arrow.ts";
 import { versionOf } from "../src/catalog.ts";
 import { buildConnection } from "../src/connect.ts";
+import { decodeRowBinary } from "../src/rowbinary.ts";
 import {
   ChdfError,
   connect,
@@ -862,4 +863,202 @@ test("W4 live HTTP: framed progress, Arrow stream(), head(), scalar(), schema(),
     await conn.disconnect();
     await execHttp("DROP DATABASE IF EXISTS w4_live SYNC");
   }
+});
+
+test("§11.1, L6, L11 [fixture]: client-side maxResultRows enforces limits across collect(), stream(), head(), toArrow(), scalar(), and cache hits for ArrowStream and RowBinary", async () => {
+  // Build 5 ArrowStream batches of 4 rows each (20 rows total) over a single schema + EOS.
+  const arrowBatchChunks = Array.from({ length: 5 }, (_, b) => {
+    const buf = new Uint8Array(4 * 4);
+    const dv = new DataView(buf.buffer);
+    for (let i = 0; i < 4; i++) dv.setUint32(i * 4, b * 4 + i + 1, true);
+    const rb = new Uint8Array([
+      1,
+      2, 0x69, 0x64, // "id"
+      6, 0x55, 0x49, 0x6e, 0x74, 0x33, 0x32, // "UInt32"
+      ...buf,
+    ]);
+    const fullIpc = encodeArrowStream(
+      decodeRowBinary(rb, {
+        queryId: "b",
+        planHash: "",
+        complete: true,
+        order: "arbitrary",
+        approximate: [],
+        cache: "none",
+        advice: [],
+        ledger: { laws: [], entries: [] },
+      }),
+    );
+    // Strip trailing 8-byte EOS from each intermediate IPC stream, and keep only Schema from batch 0.
+    // Find second message (RecordBatch) offset using a quick walk:
+    let p = 0;
+    const view = new DataView(fullIpc.buffer, fullIpc.byteOffset, fullIpc.byteLength);
+    const msgs: { start: number; end: number; isEos: boolean }[] = [];
+    while (p + 8 <= fullIpc.byteLength) {
+      const metaLen = view.getInt32(p + 4, true);
+      if (metaLen === 0) {
+        msgs.push({ start: p, end: p + 8, isEos: true });
+        break;
+      }
+      const meta = p + 8;
+      const tbl = meta + view.getUint32(meta, true);
+      const vtbl = tbl - view.getInt32(tbl, true);
+      const vtLen = view.getUint16(vtbl, true);
+      const f3 = 10 < vtLen ? view.getUint16(vtbl + 10, true) : 0;
+      const bodyLen = f3 ? Number(view.getBigInt64(tbl + f3, true)) : 0;
+      const end = meta + metaLen + bodyLen;
+      msgs.push({ start: p, end, isEos: false });
+      p = end;
+    }
+    if (b === 0) return fullIpc.subarray(0, msgs[msgs.length - 1]!.start); // Schema + Batch 0 (no EOS)
+    const batchMsg = msgs.find((m, idx) => idx > 0 && !m.isEos)!;
+    if (b === 4) return fullIpc.subarray(batchMsg.start); // Batch 4 + EOS
+    return fullIpc.subarray(batchMsg.start, batchMsg.end);
+  });
+
+  // RowBinary 20-row payload.
+  const rb20 = (() => {
+    const buf = new Uint8Array(20 * 4);
+    const dv = new DataView(buf.buffer);
+    for (let i = 0; i < 20; i++) dv.setUint32(i * 4, i + 1, true);
+    return new Uint8Array([
+      1,
+      2, 0x69, 0x64,
+      6, 0x55, 0x49, 0x6e, 0x74, 0x33, 0x32,
+      ...buf,
+    ]);
+  })();
+
+  const lockedSettings = [
+    { name: "max_result_rows", value: "0", changeable: false },
+    { name: "max_result_bytes", value: "0", changeable: false },
+    { name: "result_overflow_mode", value: "throw", changeable: false },
+  ];
+
+  // 1. Multi-batch ArrowStream with unchangeable settings: collect() and stream() abort on chunk 3 (12 > 10) without consuming chunks 4..5.
+  let chunksPulled = 0;
+  let streamClosed = false;
+  const arrowTr: Transport = {
+    kind: "mock",
+    probe: async () => ({ capabilities: defaultCapabilities({ codec: "arrow_uncompressed", settings: lockedSettings }) }),
+    execute: async () => ({
+      codec: "arrow_uncompressed",
+      batches: (async function* () {
+        try {
+          for (const c of arrowBatchChunks) {
+            chunksPulled++;
+            yield c;
+          }
+        } finally {
+          streamClosed = true;
+        }
+      })(),
+    }),
+  };
+  const arrowConn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: "arrow_uncompressed", settings: lockedSettings }), arrowTr);
+  const arrowFrame = arrowConn.attach(tableRef("w4_test", "items", { id: t.UInt32 }).select("id"));
+
+  // doctor() reports client-enforced fallback on locked profile.
+  const doc = arrowConn.doctor();
+  assert.match(doc.fallbacks.find((f) => f.capability === "Result budget")?.using ?? "", /client-enforced/);
+
+  // collect() aborts at batch 3 (12 rows > 10) without consuming chunks 4 or 5.
+  chunksPulled = 0;
+  streamClosed = false;
+  await assert.rejects(
+    () => arrowFrame.collect({ budget: { maxResultRows: 10 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET" && /maxResultRows/.test(e.message),
+  );
+  assert.equal(chunksPulled, 3, `collect() must abort on batch 3 (12 > 10), pulled ${chunksPulled}`);
+  assert.equal(streamClosed, true);
+
+  // stream() yields batch 1 (4 rows) and batch 2 (4 rows -> total 8), then throws E-BUDGET on batch 3 (12 > 10) without pulling chunks 4..5!
+  chunksPulled = 0;
+  streamClosed = false;
+  const yieldedBatches: number[] = [];
+  await assert.rejects(
+    async () => {
+      for await (const b of arrowFrame.stream({ budget: { maxResultRows: 10 } })) {
+        yieldedBatches.push(b.numRows);
+      }
+    },
+    (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET" && /maxResultRows/.test(e.message),
+  );
+  assert.deepEqual(yieldedBatches, [4, 4]);
+  assert.equal(chunksPulled, 3, `stream() must abort on batch 3 without reading chunks 4..5, pulled ${chunksPulled}`);
+  assert.equal(streamClosed, true);
+
+  // Exact boundary (maxResultRows: 20) succeeds for both collect() and stream().
+  const okCollect = await arrowFrame.collect({ budget: { maxResultRows: 20 } });
+  assert.equal(okCollect.numRows, 20);
+  let okStreamRows = 0;
+  for await (const b of arrowFrame.stream({ budget: { maxResultRows: 20 } })) okStreamRows += b.numRows;
+  assert.equal(okStreamRows, 20);
+
+  // toArrow() also enforces maxResultRows client-side.
+  await assert.rejects(
+    () => arrowFrame.toArrow({ budget: { maxResultRows: 10 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET",
+  );
+
+  // 2. RowBinary codec with unchangeable settings enforces maxResultRows in collect(), stream(), toArrow(), and scalar() + cache hits!
+  const rbTr: Transport = {
+    kind: "mock",
+    probe: async () => ({ capabilities: defaultCapabilities({ codec: "row_binary", settings: lockedSettings }) }),
+    execute: async () => ({
+      codec: "row_binary",
+      batches: (async function* () { yield rb20; })(),
+    }),
+  };
+  const rbConn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: "row_binary", settings: lockedSettings }), rbTr);
+  const rbFrame = rbConn.attach(tableRef("w4_test", "items", { id: t.UInt32 }).select("id"));
+
+  await assert.rejects(
+    () => rbFrame.collect({ budget: { maxResultRows: 10 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET" && /maxResultRows/.test(e.message),
+  );
+  const rbStreamYielded: number[] = [];
+  await assert.rejects(
+    async () => {
+      for await (const b of rbFrame.stream({ budget: { maxResultRows: 10 } })) rbStreamYielded.push(b.numRows);
+    },
+    (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET" && /maxResultRows/.test(e.message),
+  );
+  assert.deepEqual(rbStreamYielded, []);
+  await assert.rejects(
+    () => rbFrame.toArrow({ budget: { maxResultRows: 10 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET",
+  );
+  await assert.rejects(
+    () => rbFrame.scalar("id", { budget: { maxResultBytes: 12 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET",
+  );
+
+  // Cached frame populated without budget still enforces maxResultRows and maxResultBytes on cache hits!
+  const cachedRb = rbFrame.cached("60s");
+  const unbudgeted = await cachedRb.collect();
+  assert.equal(unbudgeted.numRows, 20);
+  assert.equal(unbudgeted.meta.cache, "none");
+  const okCached = await cachedRb.collect({ budget: { maxResultRows: 20, maxResultBytes: rb20.byteLength } });
+  assert.equal(okCached.meta.cache, "memory");
+  await assert.rejects(
+    () => cachedRb.collect({ budget: { maxResultRows: 10 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET" && /maxResultRows/.test(e.message),
+  );
+  await assert.rejects(
+    () => cachedRb.collect({ budget: { maxResultBytes: rb20.byteLength - 1 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET" && /maxResultBytes/.test(e.message),
+  );
+
+  // 3. chdb-backed transport with unchangeable capability flags: head(5) with maxResultRows=5 sees 6 sentinel rows -> E-BUDGET; maxResultRows=6 succeeds.
+  const { transport: chdbTr } = createChdbTransport("row_binary", { settings: lockedSettings });
+  const chdbConn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: "row_binary", settings: lockedSettings }), chdbTr);
+  const chdbItems = chdbConn.attach(itemsRef.sortBy("id"));
+  await assert.rejects(
+    () => chdbItems.head(5, { budget: { maxResultRows: 5 } }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-BUDGET",
+  );
+  const h5 = await chdbItems.head(5, { budget: { maxResultRows: 6 } });
+  assert.equal(h5.numRows, 5);
+  assert.equal(h5.meta.complete, false);
 });

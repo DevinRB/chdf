@@ -12,6 +12,7 @@ import type {
 } from "../spec/contracts.ts";
 import { formatIpv4, formatIpv6Bytes, formatUuidBytes, parseDtype } from "./dtype.ts";
 import { fail } from "./errors.ts";
+import { failResultRowsBudget } from "./http-wire.ts";
 import {
   DateValueImpl,
   DecimalValueImpl,
@@ -78,7 +79,7 @@ export interface DecodedRowBinary {
  * Decode a complete `RowBinaryWithNamesAndTypes` payload into lossless column initializers.
  * Throws `E-STREAM-TRUNCATED` on any truncated header, string, fixed value, or mid-row EOF.
  */
-export function decodeRowBinaryRaw(bytes: Uint8Array): DecodedRowBinary {
+export function decodeRowBinaryRaw(bytes: Uint8Array, maxRows?: number): DecodedRowBinary {
   const end = bytes.length;
   let p = 0;
 
@@ -327,6 +328,7 @@ export function decodeRowBinaryRaw(bytes: Uint8Array): DecodedRowBinary {
   while (p < end) {
     for (let i = 0; i < colCount; i++) readers[i]!.r();
     rows++;
+    if (maxRows !== undefined && rows > maxRows) failResultRowsBudget(rows, maxRows);
   }
   if (p !== end) truncated("payload ends inside a row");
 
@@ -356,8 +358,9 @@ export function decodeRowBinary(
   bytes: Uint8Array,
   meta: ResultMeta,
   expected?: readonly ResultColumn[],
+  maxRows?: number,
 ): Table {
-  const decoded = decodeRowBinaryRaw(bytes);
+  const decoded = decodeRowBinaryRaw(bytes, maxRows);
   const actualCols = decoded.columns.map((c) => c.info);
   const drift = computeSchemaDrift(expected, actualCols);
   const finalMeta: ResultMeta = drift ? { ...meta, schemaDrift: drift } : meta;
