@@ -19,7 +19,7 @@ import type {
 import { connectImpl } from "./connect.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { PROBE_SQL, buildCapabilities } from "./probe.ts";
-import { parseServerException, responseMeta } from "./transport.ts";
+import { mapServerErrorLocation, parseServerException, responseMeta } from "./transport.ts";
 import { paramText as wireParamText, wireParams } from "./wire.ts";
 
 /** Minimal structural shape of a `chdb` Session (loaded dynamically from optional peer `chdb`). */
@@ -255,8 +255,11 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
         if (error instanceof ChdfError) throw error;
         if (request.signal?.aborted) throw request.signal.reason ?? new DOMException("Query was aborted.", "AbortError");
         const exc = parseServerException(error instanceof Error ? error.message : String(error));
+        const loc = mapServerErrorLocation(exc.message, query, query.sql);
         throw new ChdfError("E-SERVER", exc.message, {
           server: { code: exc.code, message: exc.message, queryId: request.queryId },
+          ...(loc?.verb !== undefined ? { verb: loc.verb } : {}),
+          ...(loc?.path !== undefined ? { path: loc.path } : {}),
         });
       }
 

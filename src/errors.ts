@@ -80,6 +80,14 @@ export function notYet(what: string, meanwhile?: string): never {
   });
 }
 
+/** Attach verb index and/or NodePath onto a ChdfError if not already populated (innermost wins). */
+export function attachErrorLocation(err: unknown, verb?: number, path?: NodePath): void {
+  if (!isChdfError(err)) return;
+  const target = err as { verb?: number; path?: NodePath };
+  if (target.verb === undefined && verb !== undefined) target.verb = verb;
+  if (target.path === undefined && path !== undefined) target.path = Object.freeze([...path]);
+}
+
 /** The closest of `candidates` to `word`, for a suggestion; undefined when nothing is near. */
 export function nearest(word: string, candidates: readonly string[]): string | undefined {
   let best: string | undefined;

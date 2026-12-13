@@ -16,9 +16,9 @@
 // A chain is printed in the fewest stages these allow (pass 4), and every piece of
 // the text knows the plan node that asked for it, which is the source map.
 
-import type { Codec, Duration, FixedDuration, Law, Ledger, SourceMapEntry } from "../spec/contracts.ts";
+import type { Codec, Duration, FixedDuration, Law, Ledger, NodePath, SourceMapEntry } from "../spec/contracts.ts";
 import { fnName, ident, paramName, typeText } from "./classify.ts";
-import { fail, notYet } from "./errors.ts";
+import { attachErrorLocation, fail, notYet } from "./errors.ts";
 import { INSTANT, UNKNOWN, absoluteType, arithmeticType, arrayOf, bucketRt, magnitude, negatedType, nodeType, powerType, quotientType, stepPrecision, sumType, widenedType, zoneOf, type Node, type SortKey, type TimeDiffUnit } from "./expr.ts";
 import { INSPECT, formatCompiledSummary } from "./format.ts";
 import { IR_VERSION, canonicalText, planHash, type PlanNode } from "./plan.ts";
@@ -294,7 +294,14 @@ const asFloat = (x: { sql: Frag; rt: RType }): Frag => (x.rt.kind === "int" && (
 // ---- fragments and the source map (spec §10) -------------------------------------
 
 /** Where a node sits in the plan: a key below the place of its parent. Linked, so that each place costs one cell however deep. */
-interface Place { readonly up: Place | null; readonly key: string | number }
+export interface Place { readonly up: Place | null; readonly key: string | number }
+export const ROOT_PLACE: Place = Object.freeze({ up: null, key: "root" });
+export const stepPlace = (up: Place, key: string | number): Place => ({ up, key });
+export function placePath(place: Place): NodePath {
+  const keys: (string | number)[] = [];
+  for (let at: Place | null = place; at; at = at.up) keys.push(at.key);
+  return Object.freeze(keys.reverse());
+}
 /** A plan node, or an expression node inside one, with the position on the chain of the plan node it belongs to. */
 interface At { readonly place: Place; readonly verb: number }
 const below = (parent: At, ...keys: readonly (string | number)[]): At => ({ place: keys.reduce<Place>((up, key) => ({ up, key }), parent.place), verb: parent.verb });
@@ -829,8 +836,15 @@ class Printer {
     }
     let stage: Stage | undefined;
     for (let i = chain.length - 1; i >= 0; i--) {
-      stage = this.#verb(chain[i]!, ats[i]!, stage);
-      this.#prune(stage, chain[i]!);
+      const node = chain[i]!;
+      const at = ats[i]!;
+      try {
+        stage = this.#verb(node, at, stage);
+      } catch (err) {
+        attachErrorLocation(err, at.verb, placePath(at.place));
+        throw err;
+      }
+      this.#prune(stage, node);
     }
     return stage!;
   }

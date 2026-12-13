@@ -1,7 +1,7 @@
 // Shared zero-dependency HTTP wire resilience helpers (§9.4, decisions 0134 & 0135).
 // Imported by both `src/transport.ts` and `src/sealed.ts` with zero compiler, Arrow, or Node imports.
 
-import type { FixedDurationInput, GuardMode, QueryBudget } from "../spec/contracts.ts";
+import type { FixedDurationInput, GuardMode, NodePath, QueryBudget, SourceMapEntry } from "../spec/contracts.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { given } from "./takes.ts";
 
@@ -344,22 +344,177 @@ export const serverSuggestion = (code: number, httpStatus?: number, retryable?: 
   return undefined;
 };
 
+export interface ServerErrorMapQuery {
+  readonly sql: string;
+  readonly wireSql?: string;
+  readonly map: readonly SourceMapEntry[];
+}
+
+export interface ServerErrorMapTarget {
+  readonly query: ServerErrorMapQuery;
+  readonly executedSql?: string;
+}
+
+const backtick = (s: string): string => `\`${s.replace(/`/g, "``")}\``;
+
+const uniqueOffset = (haystack: string, needle: string): number => {
+  if (!needle) return -1;
+  const at = haystack.indexOf(needle);
+  if (at < 0) return -1;
+  return haystack.indexOf(needle, at + 1) < 0 ? at : -1;
+};
+
+const lineColOffset = (text: string, line1: number, col1: number): number => {
+  if (line1 < 1 || col1 < 1) return -1;
+  let pos = 0;
+  for (let line = 1; line < line1; line++) {
+    const nl = text.indexOf("\n", pos);
+    if (nl < 0) return -1;
+    pos = nl + 1;
+  }
+  const offset = pos + col1 - 1;
+  return offset >= 0 && offset <= text.length ? offset : -1;
+};
+
+export function mapServerErrorLocation(
+  message: string,
+  query: ServerErrorMapQuery,
+  executedSql?: string,
+): { readonly verb?: number; readonly path?: NodePath } | undefined {
+  const { map, sql } = query;
+  if (!map.length || !sql) return undefined;
+
+  const lookupOffset = (offset: number): { readonly verb: number; readonly path: NodePath } | undefined => {
+    if (offset < 0 || offset >= sql.length) return undefined;
+    let best: SourceMapEntry | undefined;
+    let bestLen = Infinity;
+    for (let i = 0; i < map.length; i++) {
+      const entry = map[i]!;
+      const [start, end] = entry.range;
+      if (start <= offset && offset < end) {
+        const len = end - start;
+        if (len < bestLen) {
+          best = entry;
+          bestLen = len;
+        }
+      }
+    }
+    return best ? { verb: best.verb, path: Object.freeze([...best.path]) } : undefined;
+  };
+
+  const fullSql = executedSql ?? query.wireSql ?? sql;
+  const foundAt = fullSql === sql ? 0 : fullSql.indexOf(sql);
+  const shift = foundAt > 0 ? foundAt : 0;
+
+  const positions: number[] = [];
+  for (const m of message.matchAll(/\b(?:at\s+)?position\s+(\d+)\b/gi)) {
+    const pos1 = Number(m[1]);
+    if (Number.isFinite(pos1) && pos1 >= 1) positions.push(pos1 - 1 - shift);
+  }
+  for (const rel of positions) {
+    const clamped = rel === sql.length ? sql.length - 1 : rel;
+    const hit = lookupOffset(clamped);
+    if (hit) return hit;
+  }
+  for (const rel of positions) {
+    if (rel >= sql.length && rel <= sql.length + 16) {
+      const hit = lookupOffset(sql.length - 1);
+      if (hit) return hit;
+    } else if (rel >= -2 && rel < 0) {
+      const hit = lookupOffset(0);
+      if (hit) return hit;
+    }
+  }
+
+  const lineCol = /\bline\s+(\d+)\s*,\s*col(?:umn)?\s+(\d+)\b/i.exec(message);
+  if (lineCol) {
+    const raw = lineColOffset(fullSql, Number(lineCol[1]), Number(lineCol[2]));
+    if (raw >= 0) {
+      const rel = raw - shift;
+      const clamped = rel === sql.length ? sql.length - 1 : rel;
+      const hit = lookupOffset(clamped);
+      if (hit) return hit;
+    }
+  }
+
+  const fnMatch = /Function with name `([^`]+)` does not exist/i.exec(message);
+  if (fnMatch) {
+    const name = fnMatch[1]!;
+    const off = uniqueOffset(sql, `${name}(`) >= 0 ? uniqueOffset(sql, `${name}(`) : uniqueOffset(sql, name);
+    const hit = lookupOffset(off);
+    if (hit) return hit;
+  }
+
+  const identMatch =
+    /Unknown (?:expression (?:or function )?)?identifier [`']([^`']+)[`']/i.exec(message) ??
+    /Identifier [`']([^`']+)[`'] cannot be resolved/i.exec(message) ??
+    /Missing columns:\s*[`']([^`']+)[`']/i.exec(message);
+  if (identMatch) {
+    const rawIdent = identMatch[1]!;
+    const dot = rawIdent.indexOf(".");
+    const candidates = dot >= 0
+      ? [rawIdent, `${rawIdent.slice(0, dot)}.${backtick(rawIdent.slice(dot + 1))}`, backtick(rawIdent.slice(dot + 1)), rawIdent.slice(dot + 1)]
+      : [backtick(rawIdent), rawIdent];
+    for (const c of candidates) {
+      const off = uniqueOffset(sql, c);
+      if (off >= 0) {
+        const hit = lookupOffset(off);
+        if (hit) return hit;
+      }
+    }
+  }
+
+  const tableMatch = /Table\s+([^\s]+)\s+(?:doesn't|does not)\s+exist/i.exec(message);
+  if (tableMatch) {
+    const rawTable = tableMatch[1]!.replace(/^['"`]|['"`]$/g, "");
+    const dot = rawTable.indexOf(".");
+    const candidates = dot >= 0
+      ? [`${backtick(rawTable.slice(0, dot))}.${backtick(rawTable.slice(dot + 1))}`, rawTable, backtick(rawTable.slice(dot + 1))]
+      : [backtick(rawTable), rawTable];
+    for (const c of candidates) {
+      const off = uniqueOffset(sql, c);
+      if (off >= 0) {
+        const hit = lookupOffset(off);
+        if (hit) return hit;
+      }
+    }
+  }
+
+  const dbMatch = /Database\s+([^\s]+)\s+(?:doesn't|does not)\s+exist/i.exec(message);
+  if (dbMatch) {
+    const rawDb = dbMatch[1]!.replace(/^['"`]|['"`]$/g, "");
+    for (const c of [backtick(rawDb), rawDb]) {
+      const off = uniqueOffset(sql, c);
+      if (off >= 0) {
+        const hit = lookupOffset(off);
+        if (hit) return hit;
+      }
+    }
+  }
+
+  return undefined;
+}
+
 export const throwServerError = (
   text: string,
   queryId: string,
   headerCode?: string | null,
   fallback?: string,
   httpStatus?: number,
+  mapTarget?: ServerErrorMapTarget,
 ): never => {
   const exc = parseServerException(text, headerCode);
   const message = exc.message || fallback || text || "ClickHouse server error";
   const retryable = httpStatus !== undefined && RETRYABLE_HTTP_STATUS.has(httpStatus);
   const suggestion = serverSuggestion(exc.code, httpStatus, retryable);
+  const loc = mapTarget ? mapServerErrorLocation(message, mapTarget.query, mapTarget.executedSql) : undefined;
   fail("E-SERVER", message, {
     server: { code: exc.code, message, queryId },
     ...(httpStatus !== undefined && httpStatus >= 400 ? { httpStatus } : {}),
     retryable,
     ...(suggestion ? { suggestion } : {}),
+    ...(loc?.verb !== undefined ? { verb: loc.verb } : {}),
+    ...(loc?.path !== undefined ? { path: loc.path } : {}),
   });
 };
 
