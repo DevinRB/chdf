@@ -144,7 +144,7 @@ For sealing, `seal` addresses queries using SHA-256 over the exact query payload
 
 | Tier | Entry point | Contents | Budget (gzip) |
 | :-- | :-- | :-- | :-- |
-| Core | `@chdf/chdf` | Full everyday toolkit: builders, `tableRef`, `expr` parser, types, `Plan`, compiler, static advisor (`advise()`), cost guards, catalog, probe, `fetch` transport, RowBinary fallback codec, automatic `ArrowStream` + LZ4 codec registration (`@chdf/chdf/arrow`), declarative semantic model (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`), local execution (`toLocal`), canonical source (`toSource`, `parseSource`), time-series helpers (`ts`), and exact integer statistics (`exact`). Zero runtime dependencies; pure folded modules remain tree-shakeable when unused (decisions 0097, 0112). | 256 KB ceiling (finalized in decision 0105 after E11, raised from 30 KB with owner approval across decisions 0032, 0043, 0056, 0074, 0084, and 0095; consolidated under decision 0097). Tracked with a ±10% pin in `BUDGETS.md` by the `size` gate. |
+| Core | `@chdf/chdf` | Full everyday toolkit: builders, `tableRef`, `expr` parser, types, `Plan`, compiler, static advisor (`advise()`), cost guards, catalog, probe, `fetch` transport, RowBinary fallback codec, automatic `ArrowStream` + LZ4 codec registration (`@chdf/chdf/arrow`), declarative semantic model (`createModel`, `summarize`, `rollup`, `validateRequest`, `fromRequest`, `semanticOverlay`), local execution (`toLocal`), canonical source (`toSource`, `parseSource`), time-series helpers (`ts`), and exact integer statistics (`exact`). Zero runtime dependencies; pure folded modules remain tree-shakeable when unused (decisions 0097, 0112). | 512 KB ceiling (`core.gzip.max`, raised from 256 KB by owner ruling in decision 0145 to retain `toLocal`/`model`/`source` in core without breaking subpath splits; previously raised from 30 KB across decisions 0032, 0043, 0056, 0074, 0084, 0095, and 0105, and consolidated under decision 0097). Both full `core.gzip` and realistic tree-shaken `core.typical.gzip` are tracked with ±10% pins in `BUDGETS.md` by the `size` gate. |
 | Core | `@chdf/chdf/sealed` | Compiler-free, Arrow-free browser runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`). Not imported by `@chdf/chdf`, and imports zero compiler or Arrow/Flechette code (decisions 0083, 0097). | Measured standalone (decision 0083). Tracked in `BUDGETS.md` by the `size` gate. |
 | Core | `@chdf/chdf/arrow` | Standalone `ArrowStream` codec and framing utilities: IPC framing verification (§9.4), Flechette decode and encode (`Table.toArrow`, `Frame.toArrow`), per-batch UTF-8 string decoding (§9.3), and built-in LZ4 Frame decompression. Auto-registered by `@chdf/chdf`; retained as a standalone entry point so `@chdf/chdf/sealed` apps can opt into `ArrowStream` without pulling the compiler (decisions 0011, 0029, 0078, 0097). | Measured standalone (initially 26.9 kB in decision 0078). Tracked in `BUDGETS.md` by the `size` gate. |
 | Core | `@chdf/chdf/seal` and the `chdf` CLI | Build-time sealer (`seal`, `pruneHashes`, `synthesizeMv`; zero `node:*` in `@chdf/chdf/seal`) and CLI tool (`pull`, `info`, `describe`, `seal`, `check`, `doctor`, `guide`). Not imported by `@chdf/chdf` or `@chdf/chdf/sealed` (decisions 0083, 0112, 0143). | Build-time tooling (+0 B in core/sealed). |
@@ -645,9 +645,9 @@ Exact representations do not automatically satisfy charting libraries that requi
 
 ## 7. Semantics contract
 
-Every semantic rule is verified by fixtures, and a CI pandas parity script checks the third column against live pandas behavior.
+Every semantic rule is verified by owner-reviewed fixtures, the TypeScript reference interpreter (`test/reference.ts`), and the 24-cell ClickHouse server conformance matrix (`tools/conformance.ts`, §14; decision 0145).
 
-**Pandas-inspired, not pandas-compatible.** `chdf` borrows pandas' verb names and chaining ergonomics. Whenever pandas conventions conflict with exactness or ClickHouse execution semantics, `chdf` preserves exactness and documents the difference in the third column.
+**Pandas-inspired, not pandas-compatible.** `chdf` borrows pandas' verb names and chaining ergonomics. Whenever pandas conventions conflict with exactness or ClickHouse execution semantics, `chdf` preserves exactness and documents conceptual differences from pandas in the third column (no live pandas CI parity script is run).
 
 | | Rule | pandas |
 | :-- | :-- | :-- |
@@ -1228,12 +1228,11 @@ Every requirement in this specification is backed by executable test suites.
 | :-- | :-- |
 | Golden SQL | Every verb compiles to reviewed, deterministic SQL, parameters, and settings |
 | Determinism | Equivalent plans built through different code paths and compiled in separate processes yield byte-identical output (L15) |
-| Semantics | Every semantic rule (S1–S27) checked against pinned expected values across the settings matrix (L9) |
-| pandas parity | Verifies the pandas comparison column in §7 against live pandas |
+| Semantics | Every semantic rule (S1–S27) checked against pinned expected values across the 24-cell server conformance matrix (`tools/conformance.ts`, L9) |
 | Differential | Optimized vs. unoptimized SQL (L3); codec vs. codec (L4) |
 | Types | Compares client-inferred expression types against ClickHouse `DESCRIBE` |
 | Plan-compile negatives | Tests every offline check that TypeScript cannot enforce statically, asserting exact error codes: literal ranges/precision, timestamp/decimal strings, duplicate/unknown names, cross-frame references, parameter conflicts, reduction matrix errors, and order/role violations (§6.1) |
-| Property-based | Compares random generated pipelines against a small reference interpreter, shrinking failures to minimal plans |
+| Property-based | Compares random generated pipelines against the TypeScript reference interpreter (`test/reference.ts`), shrinking failures to minimal plans |
 | Source round trip | Verifies `parseSource(toSource(plan))` equals `plan` across generated plans |
 | TypeScript | Positive and negative type assertions (including `withRoles` hint narrowing and `inRange` placeholders) on both oldest (5.0) and newest (7.0) supported TypeScript versions; rejection audit verifying each `@ts-expect-error` fails for its intended reason; pack schema checks; wide-catalog type-check cost |
 | Oracles | Pure-`BigInt` reference implementations for decimal and ASOF fixtures (test-only, never shipped) |

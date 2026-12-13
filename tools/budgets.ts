@@ -218,23 +218,44 @@ export async function bundlePackSingle(): Promise<{ readonly code: Uint8Array; r
   return { code: bundle.outputFiles[0]!.contents, metafile: bundle.metafile };
 }
 
+/** Bundles a realistic tree-shaken app import (`tableRef`, `connect`, `t`, `fn`, `aggFn`, `count`) from `chdf` core (decision 0145). */
+export async function bundleCoreTypical(): Promise<{ readonly code: Uint8Array; readonly metafile: Metafile }> {
+  const bundle = await build({
+    stdin: { contents: 'export { tableRef, connect, t, fn, aggFn, count } from "./src/index.ts";\n', resolveDir: process.cwd(), loader: "ts" },
+    bundle: true,
+    minify: true,
+    format: "esm",
+    target: "es2022",
+    platform: "neutral",
+    mainFields: ["module", "main"],
+    plugins: [wkGeoJsonStubPlugin],
+    write: false,
+    metafile: true,
+    logLevel: "silent",
+  });
+  return { code: bundle.outputFiles[0]!.contents, metafile: bundle.metafile };
+}
+
 /** Bundles the core `chdf` entry point. */
 export const bundleCore = (): ReturnType<typeof bundleEntry> => bundleEntry("core");
 
 /** Returns gzipped byte length at default zlib compression level. */
 export const gzipBytes = (code: Uint8Array): number => gzipSync(code).length;
 
-/** Measures gzip bytes for every entry point plus `core.gzip.max`, `guide.gzip.max`, `packs.qf.single.gzip`, and `packs.qf.single.gzip.max`. */
+/** Measures gzip bytes for every entry point plus `core.typical.gzip`, `core.gzip.max`, `guide.gzip.max`, `packs.qf.single.gzip`, and `packs.qf.single.gzip.max`. */
 export async function measureSize(): Promise<Record<string, number>> {
   const names = Object.keys(ENTRY_POINTS) as EntryPoint[];
-  const [bytes, singleBundle] = await Promise.all([
+  const [bytes, typicalBundle, singleBundle] = await Promise.all([
     Promise.all(names.map(async (entry) => gzipBytes((await bundleEntry(entry)).code))),
+    bundleCoreTypical(),
     bundlePackSingle(),
   ]);
   const measured: Record<string, number> = Object.fromEntries(names.map((entry, i) => [`${entry}.gzip`, bytes[i]!]));
+  const typicalGzip = gzipBytes(typicalBundle.code);
   const singleGzip = gzipBytes(singleBundle.code);
   return {
     ...measured,
+    "core.typical.gzip": typicalGzip,
     "core.gzip.max": measured["core.gzip"]!,
     "guide.gzip.max": measured["guide.gzip"]!,
     "packs.qf.single.gzip": singleGzip,
@@ -345,7 +366,7 @@ export async function sizeGate(): Promise<GateResult> {
   const measured = await measureSize();
   const result = verdict(budgets, measured);
   const kB = (bytes: number): string => (bytes / 1000).toFixed(1);
-  const note = `core ${kB(measured["core.gzip"]!)} kB gzip (pinned ${kB(pinnedAt(budgets, "core.gzip"))}, ceiling ${kB(pinnedAt(budgets, "core.gzip.max"))}); chdf/guide ${kB(measured["guide.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "guide.gzip"))}); chdf/arrow ${kB(measured["arrow.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "arrow.gzip"))}); chdf/sealed ${kB(measured["sealed.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "sealed.gzip"))})`;
+  const note = `core ${kB(measured["core.gzip"]!)} kB gzip (typical ${kB(measured["core.typical.gzip"]!)}, pinned ${kB(pinnedAt(budgets, "core.gzip"))}, ceiling ${kB(pinnedAt(budgets, "core.gzip.max"))}); chdf/guide ${kB(measured["guide.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "guide.gzip"))}); chdf/arrow ${kB(measured["arrow.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "arrow.gzip"))}); chdf/sealed ${kB(measured["sealed.gzip"]!)} (pinned ${kB(pinnedAt(budgets, "sealed.gzip"))})`;
   return { ok: result.ok, note, output: [note, ...result.problems].join("\n") };
 }
 
