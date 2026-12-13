@@ -1010,23 +1010,23 @@ export const panamaAdjust: <
           const missingRoll = isRoll.and(curClose.isNull().or(outClose.isNull()));
           return {
             [sRollGap]: when([[validRoll, curClose.sub(outClose)]], lit(0, t.Float64)),
-            [sMissingRoll]: when([[missingRoll, lit(1, t.Int64)]], lit(0, t.Int64)),
+            [sMissingRoll]: when([[missingRoll, lit(1, t.Int32)]], lit(0, t.Int32)),
           };
         })
         .untyped()
         .assign((r) => ({
           [sCumGap]: r[sRollGap]!.cast(t.Float64).sum().cum(scope as never),
           [sTotalGap]: r[sRollGap]!.cast(t.Float64).sum().over(overOpts as never),
-          [sCumMissing]: r[sMissingRoll]!.cast(t.Int64).sum().cum(scope as never),
-          [sTotalMissing]: r[sMissingRoll]!.cast(t.Int64).sum().over(overOpts as never),
+          [sCumMissing]: r[sMissingRoll]!.cast(t.Int32).sum().cum(scope as never),
+          [sTotalMissing]: r[sMissingRoll]!.cast(t.Int32).sum().over(overOpts as never),
         }))
         .untyped()
         .assign((r) => {
           const curClose = r[closeCol]!.cast(t.Float64).nanToNull();
           const futureGap = r[sTotalGap]!.cast(t.Float64).sub(r[sCumGap]!.cast(t.Float64));
-          const futureMissing = r[sTotalMissing]!.cast(t.Int64).sub(r[sCumMissing]!.cast(t.Int64));
+          const noFutureMissing = r[sTotalMissing]!.cast(t.Int64).eq(r[sCumMissing]!.cast(t.Int64));
           return {
-            [outCol]: when([[curClose.notNull().and(futureMissing.eq(0)), curClose.add(futureGap)]], null),
+            [outCol]: when([[curClose.notNull().and(noFutureMissing), curClose.add(futureGap)]], null),
           };
         })
         .untyped()
