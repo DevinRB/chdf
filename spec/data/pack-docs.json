@@ -382,24 +382,24 @@
       "signature": "({ thresholdMs, limit?, perService?, ... })"
     },
     "otel.redMetrics": {
-      "summary": "Time-bucketed RED metrics: rate/rps, errors, avg/p50/p95/p99 latency ms.",
-      "signature": "({ every?, tz?, bucketAs?, by?, ... }?)"
+      "summary": "Time-bucketed RED metrics: rate/rps, errors, avg and configurable quantiles (p50/p95/p99 ms, approx), defaulting to entry SpanKind spans when present.",
+      "signature": "({ every?, tz?, bucketAs?, by?, spanKind?, quantiles?, approx?, ... }?)"
     },
     "otel.apdex": {
       "summary": "Apdex user-satisfaction aggregate score from span duration and targetMs.",
       "signature": "({ duration, targetMs, unit?, status?, errorCode? })"
     },
     "otel.sloSummary": {
-      "summary": "Service SLO attainment, error budget remaining, and burn rate.",
-      "signature": "({ by?, objective?, maxLatencyMs?, ... }?)"
+      "summary": "Service SLO attainment, error budget remaining, burn rate, and optional latency quantiles (entry SpanKind spans by default).",
+      "signature": "({ by?, objective?, maxLatencyMs?, spanKind?, quantiles?, approx?, ... }?)"
     },
     "otel.traceSummary": {
       "summary": "Roll up spans by TraceId into span/error/service counts and duration ms.",
       "signature": "({ time?, traceId?, service?, duration?, status?, ... }?)"
     },
     "otel.serviceDependencies": {
-      "summary": "Build caller-to-callee service call graph via parent span self-join.",
-      "signature": "(spans, { includeSelfCalls?, ... }?)"
+      "summary": "Build caller-to-callee service call graph via parent span self-join with error_rate and latency quantiles.",
+      "signature": "(spans, { includeSelfCalls?, quantiles?, approx?, ... }?)"
     },
     "otel.logSummary": {
       "summary": "Time-bucketed OpenTelemetry log severity counts (warn/error/fatal) per service.",
@@ -418,8 +418,8 @@
       "signature": "({ steps, window, entity?, time?, event?, by?, mode? })"
     },
     "analytics.retention": {
-      "summary": "N-period cohort retention matrix with unique entity counts and guarded rates.",
-      "signature": "({ periods, every?, tz?, entity?, time?, event?, startEvent?, returnEvent?, by? })"
+      "summary": "N-period cohort retention matrix (fixed, week-aligned, or calendar 1mo/1q/1y buckets) with unique entity counts and guarded rates.",
+      "signature": "({ periods, every?, weekStart?, tz?, entity?, time?, event?, startEvent?, returnEvent?, by? })"
     },
     "analytics.sessionize": {
       "summary": "Causal inactivity-gap sessionization via shift() and cum() with optional summaries.",
@@ -434,7 +434,7 @@
       "signature": "(touches, conversions, { model?, window?, halfLife?, entity?, channel?, value?, by? }?)"
     },
     "analytics.abTest": {
-      "summary": "Two-sample proportion or Welch continuous A/B test with lift, z-score, p-value, and CI.",
+      "summary": "Two-sample proportion or Welch continuous Student-t A/B test with lift, se, test score, p-value, and CI.",
       "signature": "({ variant?, control?, converted?, metric?, by?, alpha? }?)"
     },
     "genai.genaiRoles": {
@@ -447,15 +447,15 @@
     },
     "genai.tokenUsage": {
       "summary": "Aggregate LLM calls, input/output/cached/total tokens, cache_hit_rate, avg tokens, and error_rate by model or bucket.",
-      "signature": "({ model?, inputTokens?, outputTokens?, cachedTokens?, status?, every?, tz?, by?, ... }?)"
+      "signature": "({ model?, inputTokens?, outputTokens?, cachedTokens?, status?, errorCode?, every?, tz?, by?, ... }?)"
     },
     "genai.costAttribution": {
-      "summary": "Causal backward asofJoin linking LLM spans to versioned model pricing tables for input/output/cache cost and savings.",
-      "signature": "(spans, pricing, { model?, time?, effectiveAt?, inputPer1m?, outputPer1m?, cacheReadPer1m?, currency?, summarize?, by?, ... }?)"
+      "summary": "Causal backward asofJoin linking LLM spans to versioned pricing (subset or Anthropic disjoint cache semantics, cache writes) for cost and savings.",
+      "signature": "(spans, pricing, { model?, time?, effectiveAt?, cacheSemantics?, cacheWriteTokens?, cacheWritePer1m?, currency?, summarize?, by?, ... }?)"
     },
     "genai.latencyMetrics": {
-      "summary": "Compute LLM duration p50/p95/p99, optional TTFT p50/p95, and zero-guarded tokens_per_sec throughput.",
-      "signature": "({ duration?, durationUnit?, outputTokens?, ttft?, ttftUnit?, by?, every?, tz?, ... }?)"
+      "summary": "Compute LLM duration quantiles, optional TTFT quantiles (exact or approx), and zero-guarded tokens_per_sec throughput.",
+      "signature": "({ duration?, durationUnit?, outputTokens?, ttft?, ttftUnit?, quantiles?, approx?, by?, every?, tz?, ... }?)"
     },
     "genai.evalSummary": {
       "summary": "Summarize LLM judge/eval scores (count, mean, pass_rate, p10/p50/p90, std) guarded as nonAdditive.",
@@ -466,16 +466,16 @@
       "signature": "({ traceId?, spanId?, parentSpanId?, time?, duration?, operation?, depth?, llmOperations?, toolOperations?, ... }?)"
     },
     "ops.queryLogSummary": {
-      "summary": "Group system.query_log by normalized_query_hash, chdf_plan_hash, or user with latency quantiles, read cost, peak memory, and error rate.",
-      "signature": "({ window?, chdfOnly?, by?, sortBy?, limit?, includeErrors?, ... }?)"
+      "summary": "Group system.query_log (or clusterAllReplicas('default', system.query_log) with initialOnly: true) with event_date PK pruning, configurable quantiles/approx, and error rate.",
+      "signature": "({ window?, chdfOnly?, by?, sortBy?, limit?, includeErrors?, initialOnly?, eventDate?, quantiles?, approx?, ... }?)"
     },
     "ops.slowQueries": {
-      "summary": "Filter system.query_log for slow or heavy queries exceeding thresholdMs, minReadRows, or minMemoryBytes.",
-      "signature": "({ thresholdMs?, minReadRows?, minMemoryBytes?, window?, chdfOnly?, limit?, ... }?)"
+      "summary": "Filter system.query_log for slow or heavy queries (with initialOnly deduplication and event_date PK pruning) sorted slowest-first.",
+      "signature": "({ thresholdMs?, minReadRows?, minMemoryBytes?, window?, chdfOnly?, initialOnly?, eventDate?, limit?, ... }?)"
     },
     "ops.fullScanQueries": {
-      "summary": "Detect low-selectivity system.query_log scans with zero-guarded selectivity and scan_ratio sorted by read_rows.",
-      "signature": "({ minReadRows?, maxSelectivity?, window?, chdfOnly?, limit?, ... }?)"
+      "summary": "Detect low-selectivity system.query_log scans (with initialOnly deduplication and event_date PK pruning) sorted by read_rows.",
+      "signature": "({ minReadRows?, maxSelectivity?, window?, chdfOnly?, initialOnly?, eventDate?, limit?, ... }?)"
     },
     "ops.partHealth": {
       "summary": "Analyze active system.parts by (database, table) with compression ratio, compact/wide counts, and part-explosion warnings.",

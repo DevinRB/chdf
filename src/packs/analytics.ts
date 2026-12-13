@@ -20,11 +20,13 @@ import type {
   BoolValue,
   ColType,
   Dimension,
+  DurationInput,
   DynamicSchema,
   Expr,
   FixedDurationInput,
   Frame,
   FrameFn,
+  FrameRoles,
   Measure,
   RowOf,
   Schema,
@@ -38,9 +40,10 @@ import type {
 import { allowedCalls, ident } from "../classify.ts";
 import { fail } from "../errors.ts";
 import { ascSpec, count as countImpl, literal, serverCall, when as whenImpl, zoneOf } from "../expr.ts";
+import type { Col } from "../sql.ts";
 import { takes } from "../takes.ts";
 import { t as tImpl, tzName, type RType } from "../types.ts";
-import { fixedDuration } from "../value.ts";
+import { duration, fixedDuration } from "../value.ts";
 import { requireCol, requireFrame } from "./_cols.ts";
 import type { PackAssign } from "./_types.ts";
 
@@ -51,6 +54,7 @@ const when = whenImpl as unknown as typeof C.when;
 const asc = ascSpec as unknown as typeof C.asc;
 
 const DAY_NS = 86_400_000_000_000n;
+const WEEK_NS = 7n * DAY_NS;
 const INV_SQRT_2 = 1 / Math.SQRT2;
 const MAX_FUNNEL_STEPS = 32;
 const MAX_RETENTION_PERIODS = 60;
@@ -123,16 +127,20 @@ export interface FunnelOptions<Step = FunnelStep> {
   readonly mode?: FunnelMode;
 }
 
+export type WeekStart = "monday" | "sunday" | "epoch";
+
 export interface RetentionOptions {
   /** Number of post-cohort periods to compute (`1..60`), emitting `p0..pN` and `r0..rN`. */
   readonly periods: number;
-  /** Cohort & retention bucket width (default `"1d"`, e.g. `"1d"`, `"7d"`, `"1h"`). */
-  readonly every?: FixedDurationInput;
+  /** Cohort & retention bucket width (default `"1d"`, e.g. `"1d"`, `"1w"`, `"7d"`, `"1mo"`, `"1q"`, `"1y"`, `"1h"`). */
+  readonly every?: DurationInput;
+  /** First day of week for `"1w"` / week-multiple buckets (default `"monday"`; pass `"epoch"` for ClickHouse's Thursday epoch alignment). */
+  readonly weekStart?: WeekStart;
   /** Optional time zone for day-or-wider timestamp bucketing (defaults to the column's zone or `"UTC"`). */
   readonly tz?: string;
-  /** Entity / user key column name (default `"user_id"`). */
+  /** Entity / user key column name (default annotated `entityKeys` or `"user_id"`). */
   readonly entity?: string;
-  /** Event timestamp column name (default `"timestamp"`). */
+  /** Event timestamp column name (default annotated `eventTime` or `"timestamp"`). */
   readonly time?: string;
   /** Event name column used when `startEvent` or `returnEvent` is a string (default `"event"`). */
   readonly event?: string;
@@ -310,6 +318,52 @@ function requireTemporalCol(frame: AnyFrame, colName: string, caller: string, la
   return col?.rt;
 }
 
+function frameColsOf(frame: AnyFrame): readonly Col[] {
+  return ((frame as unknown as { readonly cols?: readonly Col[] }).cols ?? []);
+}
+
+function hasColNamed(frame: AnyFrame, name: string): boolean {
+  return frameColsOf(frame).some((c) => c.name === name);
+}
+
+function safeRoles(frame: AnyFrame): FrameRoles | undefined {
+  const fn = (frame as unknown as { readonly roles?: () => FrameRoles }).roles;
+  return typeof fn === "function" ? fn.call(frame) : undefined;
+}
+
+function resolveTimeCol(frame: AnyFrame, explicit: string | undefined, fallback: string): string {
+  if (explicit !== undefined) return ident(explicit);
+  const r = safeRoles(frame);
+  if (r?.roles.eventTime !== undefined && (!r.inferred.includes("eventTime") || !hasColNamed(frame, fallback))) {
+    return r.roles.eventTime;
+  }
+  return fallback;
+}
+
+function resolveSingleEntityCol(frame: AnyFrame, explicit: string | undefined, fallback: string): string {
+  if (explicit !== undefined) return ident(explicit);
+  const r = safeRoles(frame);
+  if (
+    r?.roles.entityKeys?.length === 1 &&
+    (!r.inferred.includes("entityKeys") || !hasColNamed(frame, fallback))
+  ) {
+    return r.roles.entityKeys[0]!;
+  }
+  return fallback;
+}
+
+function resolveEntityCols(frame: AnyFrame, explicit: string | undefined, fallback: string): readonly string[] {
+  if (explicit !== undefined) return [ident(explicit)];
+  const r = safeRoles(frame);
+  if (
+    r?.roles.entityKeys?.length &&
+    (!r.inferred.includes("entityKeys") || !hasColNamed(frame, fallback))
+  ) {
+    return r.roles.entityKeys;
+  }
+  return [fallback];
+}
+
 function floorExpr(
   colExpr: Expr<C.ValidType, boolean>,
   every: FixedDurationInput,
@@ -327,6 +381,85 @@ function floorExpr(
     dt: { floor(e: FixedDurationInput, o?: { readonly tz?: string }): Expr<C.ValidType, boolean> };
   }).dt;
   return resolvedTz !== undefined ? dtAcc.floor(every, { tz: resolvedTz }) : dtAcc.floor(every);
+}
+
+function effectiveBucketTz(
+  colRt: RType | undefined,
+  durKind: "fixed" | "calendar",
+  durNs: bigint,
+  tz: string | undefined,
+): string | undefined {
+  if (colRt?.kind === "date") return undefined;
+  return tz ?? (colRt?.kind === "time" && (durKind === "calendar" || durNs >= DAY_NS) && zoneOf(colRt) === undefined ? "UTC" : undefined);
+}
+
+function retentionBucketExpr(
+  colExpr: Expr<C.ValidType, boolean>,
+  every: DurationInput,
+  dur: ReturnType<typeof duration>,
+  colRt: RType | undefined,
+  tz: string | undefined,
+  weekStart: WeekStart,
+): Expr<C.ValidType, boolean> {
+  if (dur.kind === "calendar") {
+    const resolvedTz = effectiveBucketTz(colRt, "calendar", 0n, tz);
+    const dtAcc = (colExpr as unknown as {
+      dt: { floor(e: DurationInput, o?: { readonly tz?: string }): Expr<C.ValidType, boolean> };
+    }).dt;
+    return resolvedTz !== undefined ? dtAcc.floor(every, { tz: resolvedTz }) : dtAcc.floor(every);
+  }
+  const durNs = BigInt(dur.ns);
+  if (weekStart !== "epoch" && durNs >= WEEK_NS && durNs % WEEK_NS === 0n) {
+    const shiftDur: FixedDurationInput = weekStart === "monday" ? "4d" : "3d";
+    const resolvedTz = effectiveBucketTz(colRt, "fixed", durNs, tz);
+    const dtFloor = (expr: Expr<C.ValidType, boolean>, step: FixedDurationInput): Expr<C.ValidType, boolean> => {
+      const dtAcc = (expr as unknown as {
+        dt: { floor(e: FixedDurationInput, o?: { readonly tz?: string }): Expr<C.ValidType, boolean> };
+      }).dt;
+      return resolvedTz !== undefined ? dtAcc.floor(step, { tz: resolvedTz }) : dtAcc.floor(step);
+    };
+    if (colRt?.kind === "date") {
+      const shifted = (colExpr as unknown as { minus(d: FixedDurationInput): Expr<C.ValidType, boolean> }).minus(shiftDur);
+      const floored = dtFloor(shifted, every as FixedDurationInput);
+      return (floored as unknown as { plus(d: FixedDurationInput): Expr<C.ValidType, boolean> }).plus(shiftDur);
+    }
+    const dayStart = floorExpr(colExpr, "1d", DAY_NS, colRt, tz);
+    const noon = (dayStart as unknown as { plus(d: FixedDurationInput): Expr<C.ValidType, boolean> }).plus("12h");
+    const shifted = (noon as unknown as { minus(d: FixedDurationInput): Expr<C.ValidType, boolean> }).minus(shiftDur);
+    const floored = dtFloor(shifted, every as FixedDurationInput);
+    const unshifted = (floored as unknown as {
+      plus(d: FixedDurationInput): { plus(d: FixedDurationInput): Expr<C.ValidType, boolean> };
+    })
+      .plus("12h")
+      .plus(shiftDur);
+    return dtFloor(unshifted, "1d");
+  }
+  return floorExpr(colExpr, every as FixedDurationInput, durNs, colRt, tz);
+}
+
+function calendarOffsetExpr(
+  later: Expr<C.ValidType, boolean>,
+  earlier: Expr<C.ValidType, boolean>,
+  months: number,
+  colRt: RType | undefined,
+  tz: string | undefined,
+): Expr<TFloat, boolean> {
+  const effectiveTz = effectiveBucketTz(colRt, "calendar", 0n, tz);
+  const bucketTz = effectiveTz ?? (colRt?.kind === "date" ? "UTC" : undefined);
+  const tzOpt = bucketTz !== undefined ? { tz: bucketTz } : undefined;
+  const dtYM = (e: Expr<C.ValidType, boolean>) => {
+    const acc = (e as unknown as {
+      dt: {
+        year(o?: { readonly tz?: string }): Expr<TInt, boolean>;
+        month(o?: { readonly tz?: string }): Expr<TInt, boolean>;
+      };
+    }).dt;
+    const y = tzOpt ? acc.year(tzOpt) : acc.year();
+    const m = tzOpt ? acc.month(tzOpt) : acc.month();
+    return y.cast(t.Float64).mul(12).add(m.cast(t.Float64));
+  };
+  const diffMonths = dtYM(later).sub(dtYM(earlier));
+  return months === 1 ? (diffMonths as unknown as Expr<TFloat, boolean>) : (diffMonths.div(months).round(0) as unknown as Expr<TFloat, boolean>);
 }
 
 function elapsedSecondsExpr(
@@ -585,8 +718,6 @@ export const funnel: {
     const dur = fixedDuration(opts.window);
     const windowNs = BigInt(dur.ns);
     if (windowNs <= 0n) fail("E-TYPE", "analytics.funnel({ window }) must be a positive duration.");
-    const entityCol = ident(opts.entity ?? "user_id");
-    const timeCol = ident(opts.time ?? "timestamp");
     const eventCol = ident(opts.event ?? "event");
     const byCols = dedupe(strListOf(opts.by, "analytics.funnel", "by"));
     const mode = opts.mode ?? "default";
@@ -600,6 +731,8 @@ export const funnel: {
 
     return (<S extends Schema = DynamicSchema>(frame: Frame<S>) => {
       requireFrame(frame, "analytics.funnel", undefined, { serverOnly: true });
+      const entityCol = resolveSingleEntityCol(frame, opts.entity, "user_id");
+      const timeCol = resolveTimeCol(frame, opts.time, "timestamp");
       requireCol(frame, entityCol, { caller: "analytics.funnel", label: "entity" });
       const rt = requireTemporalCol(frame, timeCol, "analytics.funnel", "time");
       if (needsEventCol) requireCol(frame, eventCol, { caller: "analytics.funnel", label: "event" });
@@ -746,7 +879,7 @@ export const funnel: {
  */
 export const retention: (opts: RetentionOptions) => <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<DynamicSchema> = /* @__PURE__ */ takes(
   "analytics.retention",
-  "1 periods every tz entity time event startEvent returnEvent by",
+  "1 periods every weekStart tz entity time event startEvent returnEvent by",
   (opts: RetentionOptions): (<S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<DynamicSchema>) => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "analytics.retention() takes an options record.");
     if (
@@ -761,13 +894,19 @@ export const retention: (opts: RetentionOptions) => <S extends Schema = DynamicS
       );
     }
     const every = opts.every ?? "1d";
-    const dur = fixedDuration(every);
-    const durNs = BigInt(dur.ns);
-    if (durNs <= 0n) fail("E-TYPE", "analytics.retention({ every }) must be a positive duration.");
+    const dur = duration(every);
+    const calMonths = dur.kind === "calendar" ? BigInt(dur.months) : 0n;
+    const durNs = dur.kind === "fixed" ? BigInt(dur.ns) : 0n;
+    if ((dur.kind === "calendar" && calMonths <= 0n) || (dur.kind === "fixed" && durNs <= 0n)) {
+      fail("E-TYPE", "analytics.retention({ every }) must be a positive duration.");
+    }
+    const weekStart: WeekStart = opts.weekStart ?? "monday";
+    if (weekStart !== "monday" && weekStart !== "sunday" && weekStart !== "epoch") {
+      fail("E-TYPE", `analytics.retention({ weekStart }) must be "monday", "sunday", or "epoch", got ${JSON.stringify(weekStart)}.`);
+    }
     const stepSeconds = Number(durNs) / 1e9;
+    const calMonthsNum = Number(calMonths);
     const tz = requireTz(opts.tz, "analytics.retention");
-    const entityCol = ident(opts.entity ?? "user_id");
-    const timeCol = ident(opts.time ?? "timestamp");
     const eventCol = ident(opts.event ?? "event");
     const byCols = dedupe(strListOf(opts.by, "analytics.retention", "by"));
     const startEvent =
@@ -780,11 +919,13 @@ export const retention: (opts: RetentionOptions) => <S extends Schema = DynamicS
 
     return (<S extends Schema = DynamicSchema>(frame: Frame<S>) => {
       requireFrame(frame, "analytics.retention", undefined, { serverOnly: true });
+      const entityCol = resolveSingleEntityCol(frame, opts.entity, "user_id");
+      const timeCol = resolveTimeCol(frame, opts.time, "timestamp");
       requireCol(frame, entityCol, { caller: "analytics.retention", label: "entity" });
       const timeRt = requireTemporalCol(frame, timeCol, "analytics.retention", "time");
       if (needsEventCol) requireCol(frame, eventCol, { caller: "analytics.retention", label: "event" });
       for (const c of byCols) requireCol(frame, c, { caller: "analytics.retention", label: "by" });
-      if (timeRt?.kind === "date" && durNs < DAY_NS) {
+      if (timeRt?.kind === "date" && dur.kind === "fixed" && durNs < DAY_NS) {
         fail("E-TYPE", `analytics.retention({ every: ${JSON.stringify(every)} }) requires a DateTime/DateTime64 column for sub-day buckets.`);
       }
 
@@ -802,7 +943,7 @@ export const retention: (opts: RetentionOptions) => <S extends Schema = DynamicS
 
       const cohorts = startSource
         .assign((r) => ({
-          [bucketCol]: floorExpr(r[timeCol]!, every, durNs, timeRt, tz),
+          [bucketCol]: retentionBucketExpr(r[timeCol]!, every, dur, timeRt, tz, weekStart),
         }))
         .untyped()
         .groupBy(entityKeys as never)
@@ -820,7 +961,7 @@ export const retention: (opts: RetentionOptions) => <S extends Schema = DynamicS
         .select((r) => {
           const rec: Record<string, C.RowValue> = {};
           for (const k of entityKeys) rec[k] = r[k]!;
-          rec[bucketCol] = floorExpr(r[timeCol]!, every, durNs, timeRt, tz);
+          rec[bucketCol] = retentionBucketExpr(r[timeCol]!, every, dur, timeRt, tz, weekStart);
           return rec;
         })
         .untyped()
@@ -830,12 +971,12 @@ export const retention: (opts: RetentionOptions) => <S extends Schema = DynamicS
       const joined = cohorts
         .leftJoin(activity, { on: entityKeys as never, nullsEqual: true })
         .untyped()
-        .assign((r) => {
-          const diffS = elapsedSecondsExpr(r[bucketCol]!, r["cohort"]!, timeRt);
-          return {
-            __ana_offset: diffS.div(stepSeconds).round(0),
-          };
-        })
+        .assign((r) => ({
+          __ana_offset:
+            dur.kind === "calendar"
+              ? calendarOffsetExpr(r[bucketCol]!, r["cohort"]!, calMonthsNum, timeRt, tz)
+              : elapsedSecondsExpr(r[bucketCol]!, r["cohort"]!, timeRt).div(stepSeconds).round(0),
+        }))
         .untyped();
 
       const groupKeys = [...byCols, "cohort"];
@@ -919,8 +1060,6 @@ export const sessionize: <
     if (gapNs <= 0n) fail("E-TYPE", "analytics.sessionize({ gap }) must be a positive duration.");
     const gapSeconds = Number(gapNs) / 1e9;
 
-    const entityCol = ident(opts.entity ?? "user_id");
-    const timeCol = ident(opts.time ?? "timestamp");
     const sessionIdCol = ident(opts.sessionIdCol ?? "session_id");
     const sessionNumCol = ident(opts.sessionNumCol ?? "session_num");
     if (sessionIdCol === sessionNumCol) {
@@ -932,16 +1071,18 @@ export const sessionize: <
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "analytics.sessionize", undefined, { serverOnly: true });
-      requireCol(frame, entityCol, { caller: "analytics.sessionize", label: "entity" });
+      const entityCols = resolveEntityCols(frame, opts.entity, "user_id");
+      const timeCol = resolveTimeCol(frame, opts.time, "timestamp");
+      for (const c of entityCols) requireCol(frame, c, { caller: "analytics.sessionize", label: "entity" });
       const timeRt = requireTemporalCol(frame, timeCol, "analytics.sessionize", "time");
       for (const c of byCols) requireCol(frame, c, { caller: "analytics.sessionize", label: "by" });
       for (const c of tieBreakCols) requireCol(frame, c, { caller: "analytics.sessionize", label: "tieBreak" });
 
       const raw = (frame as Frame<S>).untyped();
       const curRoles = raw.roles();
-      const partKeys = dedupe([...byCols, entityCol]);
+      const partKeys = dedupe([...byCols, ...entityCols]);
       const hasAnnotatedTime =
-        curRoles.roles.eventTime !== undefined && !curRoles.inferred.includes("eventTime");
+        curRoles.roles.eventTime === timeCol && !curRoles.inferred.includes("eventTime");
 
       let cur = raw.filter((r) => r[timeCol]!.notNull()).untyped();
       if (!hasAnnotatedTime) {
@@ -1092,14 +1233,14 @@ export const dauMau: <S extends Schema = DynamicSchema>(opts?: DauMauOptions) =>
   "analytics.dauMau",
   "1 entity time by approx tz",
   <S extends Schema = DynamicSchema>(opts: DauMauOptions = {}): FrameFn<S, DynamicSchema> => {
-    const entityCol = ident(opts.entity ?? "user_id");
-    const timeCol = ident(opts.time ?? "timestamp");
     const byCols = dedupe(strListOf(opts.by, "analytics.dauMau", "by"));
     const approx = requireBool(opts.approx, false, "analytics.dauMau", "approx");
     const tz = requireTz(opts.tz, "analytics.dauMau");
 
     return ((frame: Frame<S>) => {
       requireFrame(frame, "analytics.dauMau", undefined, { serverOnly: true });
+      const entityCol = resolveSingleEntityCol(frame, opts.entity, "user_id");
+      const timeCol = resolveTimeCol(frame, opts.time, "timestamp");
       requireCol(frame, entityCol, { caller: "analytics.dauMau", label: "entity" });
       const timeRt = requireTemporalCol(frame, timeCol, "analytics.dauMau", "time");
       for (const c of byCols) requireCol(frame, c, { caller: "analytics.dauMau", label: "by" });
@@ -1252,9 +1393,9 @@ export const attribution: (touches: AnyFrame, conversions: AnyFrame, opts?: Attr
     if (hlNs <= 0n) fail("E-TYPE", "analytics.attribution({ halfLife }) must be a positive duration.");
     const halfLifeSeconds = Number(hlNs) / 1e9;
 
-    const entityCol = ident(opts.entity ?? "user_id");
-    const touchTimeCol = ident(opts.touchTime ?? "timestamp");
-    const convTimeCol = ident(opts.convTime ?? "timestamp");
+    const entityCol = resolveSingleEntityCol(touches, opts.entity, resolveSingleEntityCol(conversions, opts.entity, "user_id"));
+    const touchTimeCol = resolveTimeCol(touches, opts.touchTime, "timestamp");
+    const convTimeCol = resolveTimeCol(conversions, opts.convTime, "timestamp");
     const channelCol = ident(opts.channel ?? "channel");
     const valueCol = opts.value !== undefined ? ident(opts.value) : undefined;
     const byCols = dedupe(strListOf(opts.by, "analytics.attribution", "by"));
@@ -1689,15 +1830,42 @@ export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) =>
         return sortByAsc(withStats.withRoles({ measures: roleMeasures }).untyped(), groupKeys);
       }
 
-      // Continuous metric Welch's two-sample z-test
+      // Continuous metric Welch's two-sample t-test
       const sCtrlVar = "__ana_ctrl_var";
-      const perVariant = (frame as Frame<S>)
-        .untyped()
+      const sDf = "__ana_df";
+      const z1 = zCrit;
+      const z2 = z1 * z1;
+      const z3 = z2 * z1;
+      const z5 = z3 * z2;
+      const z7 = z5 * z2;
+      const z9 = z7 * z2;
+      const z11 = z9 * z2;
+      const g1 = (z3 + z1) / 4;
+      const g2 = (5 * z5 + 16 * z3 + 3 * z1) / 96;
+      const g3 = (3 * z7 + 19 * z5 + 17 * z3 - 15 * z1) / 384;
+      const g4 = (79 * z9 + 776 * z7 + 1482 * z5 - 1920 * z3 - 945 * z1) / 92160;
+      const g5 = (27 * z11 + 339 * z9 + 930 * z7 - 1782 * z5 - 765 * z3 + 17955 * z1) / 368640;
+      const df1Crit = 1 / Math.tan((Math.PI * alpha) / 2);
+
+      const outcomeMeasure = safeRoles(frame)?.roles.measures?.find(([c]) => c === outcomeCol)?.[1];
+      const perRowGenAiObs =
+        outcomeMeasure?.kind === "nonAdditive" &&
+        (outcomeMeasure.reason === "Evaluation scores are non-additive across rows." ||
+          outcomeMeasure.reason === "Time-to-first-token is a per-call latency and cannot be summed.");
+      const obsCol = perRowGenAiObs ? "__ana_obs" : outcomeCol;
+      const obsInput = perRowGenAiObs
+        ? (frame as Frame<S>)
+            .untyped()
+            .assign((r) => ({ [obsCol]: r[outcomeCol]!.cast(t.Float64).add(0) }))
+            .untyped()
+        : (frame as Frame<S>).untyped();
+
+      const perVariant = obsInput
         .groupBy(groupKeys as never)
         .agg((r) => {
-          const x = r[outcomeCol]!.cast(t.Float64);
+          const x = r[obsCol]!.cast(t.Float64);
           return {
-            n: r[outcomeCol]!.count(),
+            n: r[obsCol]!.count(),
             mean: x.mean(),
             variance: x.var({ ddof: 1 }),
           };
@@ -1727,9 +1895,22 @@ export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) =>
           const hasVars = nt.ge(2).and(nc.ge(2)).and(vt.notNull()).and(vc.notNull());
           const safeNt = when([[nt.gt(0), nt]], lit(1, t.Float64));
           const safeNc = when([[nc.gt(0), nc]], lit(1, t.Float64));
-          const varTerm = vt.div(safeNt).add(vc.div(safeNc));
+          const st = vt.div(safeNt);
+          const sc = vc.div(safeNc);
+          const varTerm = st.add(sc);
           const safeVar = when([[varTerm.ge(0), varTerm]], lit(0, t.Float64));
           const se = when([[hasVars, safeVar.sqrt()]], null);
+          const safeNtM1 = when([[nt.gt(1), nt.sub(1)]], lit(1, t.Float64));
+          const safeNcM1 = when([[nc.gt(1), nc.sub(1)]], lit(1, t.Float64));
+          const dfDen = st.mul(st).div(safeNtM1).add(sc.mul(sc).div(safeNcM1));
+          const safeDfDen = when([[dfDen.gt(0), dfDen]], lit(1, t.Float64));
+          const df = when(
+            [
+              [hasVars.and(dfDen.gt(0)), varTerm.mul(varTerm).div(safeDfDen)],
+              [hasVars, nt.add(nc).sub(2)],
+            ],
+            null,
+          );
           const lift = when([[hasMeans, mt.sub(mc)]], null);
           const safeMc = when([[mc.ne(0), mc]], lit(1, t.Float64));
           const relativeLift = when([[hasMeans.and(mc.ne(0)), mt.sub(mc).div(safeMc)]], null);
@@ -1746,20 +1927,49 @@ export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) =>
             relative_lift: relativeLift,
             se,
             z_score: zScore,
+            [sDf]: df,
           };
         })
         .untyped()
         .assign((r) => {
           const z = r["z_score"]!.cast(t.Float64);
           const absZ = when([[z.lt(0), z.neg()]], z);
-          const pValue = when([[z.notNull(), absZ.mul(INV_SQRT_2).erfc()]], null);
+          const df = r[sDf]!.cast(t.Float64);
+          const hasDf = z.notNull().and(df.notNull()).and(df.ge(1));
+          const safeDf = when([[df.ge(1), df]], lit(1, t.Float64));
+          const invDf = lit(1, t.Float64).div(safeDf);
+          const cfCrit = invDf
+            .mul(g5)
+            .add(g4)
+            .mul(invDf)
+            .add(g3)
+            .mul(invDf)
+            .add(g2)
+            .mul(invDf)
+            .add(g1)
+            .mul(invDf)
+            .add(z1);
+          const tCrit = when([[df.le(1), lit(df1Crit, t.Float64)]], cfCrit);
+          const u = lit(1, t.Float64).add(absZ.mul(absZ).div(safeDf)).ln();
+          const w = safeDf.mul(u).sqrt();
+          const factor = safeDf
+            .mul(8)
+            .add(1)
+            .div(safeDf.mul(8).add(3))
+            .add(w.mul(w).sub(3).div(safeDf.mul(safeDf).mul(48)));
+          const pValue = when([[hasDf, w.mul(factor).mul(INV_SQRT_2).erfc()]], null);
           const lift = r["lift"]!.cast(t.Float64);
           const se = r["se"]!.cast(t.Float64);
-          const halfWidth = se.mul(zCrit);
-          const ciLow = when([[lift.notNull().and(se.notNull()), lift.sub(halfWidth)]], null);
-          const ciHigh = when([[lift.notNull().and(se.notNull()), lift.add(halfWidth)]], null);
+          const halfWidth = se.mul(tCrit);
+          const ciLow = when([[lift.notNull().and(se.notNull()).and(hasDf), lift.sub(halfWidth)]], null);
+          const ciHigh = when([[lift.notNull().and(se.notNull()).and(hasDf), lift.add(halfWidth)]], null);
           const isNotCtrl = r[variantCol]!.isNull().or(r[variantCol]!.cast(t.String).ne(controlLabel));
-          const significant = pValue.notNull().and(pValue.lt(alpha)).and(isNotCtrl).fillNull(false);
+          const significant = ciLow
+            .notNull()
+            .and(ciHigh.notNull())
+            .and(ciLow.gt(0).or(ciHigh.lt(0)))
+            .and(isNotCtrl)
+            .fillNull(false);
           return {
             p_value: pValue,
             ci_low: ciLow,
@@ -1768,7 +1978,7 @@ export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) =>
           };
         })
         .untyped()
-        .drop(sCtrlN as never, sCtrlVar as never)
+        .drop(sCtrlN as never, sCtrlVar as never, sDf as never)
         .untyped();
 
       const roleMeasures: readonly (readonly [string, Measure])[] = Object.freeze([
