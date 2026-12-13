@@ -20,7 +20,7 @@ queries.ts ──chdf, over db.chdf.*──▶ sql() + params                   
 | `queries.ts` | Dogfood queries written in chdf against `db.chdf.*`. Add new queries here. |
 | `export.ts` | Read-only exporter that turns GitHub REST data (raw issues, dependency edges, PRs, workflow runs), `LAWS.md` gate results, and contract coverage into table rows. Relations (`issues.status`, `issues.blocked_by`, `issues.pull`, `issues.active_at`, `pulls.ci`) are computed via chdf joins in `queries.ts`. |
 | `fixture.ts` | Static repository snapshot used by deterministic tests. |
-| `engine.ts` | ClickHouse runner using in-process `chdb`, or an HTTP server when `CHDF_ENGINE_URL` is set (used by the nightly matrix and `test/` engine tests). |
+| `engine.ts` | ClickHouse runner using in-process `chdb`, or an HTTP server when `CHDF_ENGINE_URL` is set (used by the weekly conformance matrix in [`nightly.yml`](../.github/workflows/nightly.yml) and `test/` engine tests). |
 | `coverage.ts` | Probes the library for every member in `spec/contracts.ts` (`compiles`, `built`, `specified`, or `missing`). Any unbuilt member must be mapped to its tracking issue in `WAITS`, or the probe fails. |
 | `uses.ts` | Exercises every built verb, operator, and reduction with a real, contract-typed call, verifies that its plan round-trips through canonical bytes, and probes whether `sql()` lowers it. |
 | `report.ts` | Executes all queries and renders the status issue Markdown. |

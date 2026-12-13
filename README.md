@@ -115,7 +115,7 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
     .groupBy("type").agg((r) => ({ n: count(), total: r.sales.sum() })).collect();
   ```
 
-- **Consistent results across ClickHouse settings (L9).** Lowered `SELECT` queries normalize empty sums (`0`), floating-point division, NULL ordering, and join nullability regardless of session settings — verified nightly across 22 server/profile cells covering ClickHouse 26.8 LTS and the newest release.
+- **Consistent results across ClickHouse settings (L9).** Lowered `SELECT` queries normalize empty sums (`0`), floating-point division, NULL ordering, and join nullability regardless of session settings — verified weekly (and on demand for SQL-changing branches) across the 22 active server/profile cells covering ClickHouse 26.8 LTS and the newest release.
 
 - **Exploration to sealed production.** Promote shared metrics with `createModel()`, freeze reviewed chains at build time with `chdf seal`, and execute content-addressed queries from `@chdf/chdf/sealed` (~30.4 kB gzipped, zero SQL or compiler in browser bundles):
 
@@ -127,7 +127,7 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
 
 ## Entry points and CLI
 
-All 351 / 351 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0141](decisions/0141-post-wave-c-security-and-transport-hardening.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
+All 358 / 358 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0141](decisions/0141-post-wave-c-security-and-transport-hardening.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
 
 | Entry point | Purpose | Gzipped |
 | :-- | :-- | --: |
@@ -140,7 +140,7 @@ All 351 / 351 contract members are built with zero runtime dependencies across t
 | `@chdf/chdf/packs/qf` | Quantitative finance, fixed-income, credit & portfolio analytics pack (`qf.*`: Black-Scholes, Greeks, IV/YTM/Z-spread solvers, bond duration/convexity, credit triangle/Merton PD & inversion, vol-target & risk-parity weights, portfolio returns, VaR/CVaR/CAGR, stress grids, drawdowns, Sharpe/Sortino/Calmar/IR) | optional subpath |
 | `@chdf/chdf/packs/macro` | Macro-fundamentals, regimes & debt-cycles pack (`macro.*`: point-in-time vintage alignment, vintage/balance-sheet roles, macro surprises & 4-quadrant regimes, debt dynamics & BIS DSR, maturity walls, credit fundamentals, Fisher/breakeven inflation, CME FedWatch, FX carry & conversion) | optional subpath |
 | `@chdf/chdf/packs/futures` | Multi-expiry futures curves, commodity spreads & CME rates/Treasury basis pack (`futures.*`: roll/convenience yield, causal continuous returns, Panama display shift, crack/soybean/oilshare/cattle/spark/dark spreads, SOFR futures, Treasury basis & CTD, seasonal z-score, CFTC COT index) | optional subpath |
-| `@chdf/chdf/packs/otel` | OpenTelemetry traces, logs, and metrics analytics pack (`otel.*`: RED metrics, latency percentiles, slow/error spans, trace trees, service map) | optional subpath |
+| `@chdf/chdf/packs/otel` | OpenTelemetry traces and logs analytics pack (`otel.*` over `otel_traces`/`otel_logs`: RED metrics from spans, latency percentiles, slow/error spans, flat trace summaries, service map, log correlation) | optional subpath |
 | `@chdf/chdf/packs/analytics` | Product, web & event analytics pack (`analytics.*`: `eventRoles`, `windowFunnel` conversion funnels, N-period cohort retention, causal `sessionize`, `dauMau` stickiness, causal `attribution`, and two-sample proportion/Welch `abTest`) | optional subpath |
 | `@chdf/chdf/packs/genai` | OpenTelemetry GenAI / LLM telemetry analytics pack (`genai.*`: `genaiRoles`, `withGenAiAttrs`, `tokenUsage`, causal `costAttribution` via `asofJoin`, `latencyMetrics` TTFT/TPS, `evalSummary`, and `agentTraceTree`) | optional subpath |
 | `@chdf/chdf/packs/ops` | ClickHouse `system.*` operational diagnostics pack (`ops.*`: `queryLogSummary`, `slowQueries`, `fullScanQueries`, `partHealth`, `columnCompression`, `stuckMutations`, and `activeMerges`) | optional subpath |
@@ -199,7 +199,7 @@ The Playground also supports an offline snapshot mode with zero external network
 
 ## Server compatibility
 
-Engine tests, dogfood queries, the type table, and differential tests comparing the compiler against a reference interpreter run on every commit using embedded ClickHouse, and nightly over HTTP against baseline LTS and latest ClickHouse server containers under each settings profile ([`nightly.yml`](.github/workflows/nightly.yml), spec §14). The table below is generated from the recorded matrix and verified by tests; cells report observed results ("not run" means that profile has not been executed yet).
+Engine tests, dogfood queries, the type table, and differential tests comparing the compiler against a reference interpreter run on every commit using embedded ClickHouse, and weekly (plus on-demand branch dispatch) over HTTP against baseline LTS and latest ClickHouse server containers under each settings profile ([`nightly.yml`](.github/workflows/nightly.yml), spec §14). The table below is generated from the recorded matrix and verified by tests; cells report observed results ("not run" means that profile has not been executed yet).
 
 <!-- support: generated from test/support.json by `npm run support`. Do not edit by hand. -->
 | Settings profile | Embedded (chdb)<br>26.11.1.1 | 26.8 LTS (baseline)<br>26.8.61.11 | Newest release<br>26.11.16.15 |
@@ -231,7 +231,7 @@ Developed against a locked specification (v0.5) where specification changes requ
 - [`BUDGETS.md`](BUDGETS.md) — enforced gzipped bundle sizes and wide-catalog type-check budgets.
 - [`decisions/`](decisions/) — architecture decision records.
 - [`AGENTS.md`](AGENTS.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md) — development loop, rules, and pull-request checks.
-- [`CHANGELOG.md`](CHANGELOG.md) and [`SECURITY.md`](SECURITY.md) — release history, known boundaries, and deployment security model.
+- [`CHANGELOG.md`](CHANGELOG.md), [Known Limitations](docs/limitations.md), and [`SECURITY.md`](SECURITY.md) — release history, compile/runtime boundaries (`notYet()` / `E-CAPABILITY`) with workarounds, and deployment security model.
 - [`dogfood/`](dogfood/) — project tracking tables modeled and queried in `chdf` to generate the `status` report.
 
 ```bash

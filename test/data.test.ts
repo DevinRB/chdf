@@ -234,7 +234,28 @@ test("§14: xref gate fails when spec tables and spec/data/ JSON files disagree"
   try {
     mkdirSync(copy, { recursive: true });
     mkdirSync(bad, { recursive: true });
-    for (const path of ["spec", "tools/xref.ts", "tools/data.ts", "tools/surface.ts", "LAWS.md", "package.json", "dogfood/golden/surface.txt"]) {
+    for (const path of [
+      "spec",
+      "src",
+      "tools",
+      "docs",
+      "decisions",
+      "demo",
+      "dogfood",
+      "editors",
+      "fixtures",
+      ".github",
+      "LAWS.md",
+      "package.json",
+      "README.md",
+      "CHANGELOG.md",
+      "AGENTS.md",
+      "BUDGETS.md",
+      "CONTRIBUTING.md",
+      "SECURITY.md",
+      "LICENSE",
+      "NOTICE",
+    ]) {
       cpSync(new URL(path, root), new URL(path, copy), { recursive: true });
       cpSync(new URL(path, root), new URL(path, bad), { recursive: true });
     }
@@ -276,6 +297,47 @@ test("§14: xref gate fails when spec tables and spec/data/ JSON files disagree"
     // Also disagrees with spec §13's Fix column (decision 0027).
     assert.match(moved.join("\n"), /errors\.json: the fix of E-DUPCOL is "Rename one\.", and spec §13 says "Give each output column a unique name/);
     writeFileSync(source, sourceWas);
+
+    // Contract-member count drift, notYet()/limitations drift, and broken markdown links trigger xref failures.
+    const readmeUrl = new URL("README.md", copy);
+    const readmeWas = readFileSync(readmeUrl, "utf8");
+    writeFileSync(readmeUrl, readmeWas.replace("All 358 / 358 contract members", "All 351 / 351 contract members"));
+    assert.match(xrefProblems(copy).join("\n"), /README\.md:\d+: contract member count is 351 \/ 351, and dogfood\/golden\/surface\.txt has \d+/);
+    writeFileSync(readmeUrl, `${readmeWas}\n[broken](decisions/does-not-exist.md)\n`);
+    assert.match(xrefProblems(copy).join("\n"), /README\.md:\d+: broken markdown link "decisions\/does-not-exist\.md"/);
+    writeFileSync(readmeUrl, readmeWas);
+
+    const readmeCodeOnly = `${readmeWas}\n\`[ignored](missing-in-code.md)\`\n`;
+    writeFileSync(readmeUrl, readmeCodeOnly);
+    assert.deepEqual(xrefProblems(copy), [], "code spans in markdown do not trigger broken link failures");
+    writeFileSync(readmeUrl, readmeWas);
+
+    const agentsUrl = new URL("AGENTS.md", copy);
+    const agentsWas = readFileSync(agentsUrl, "utf8");
+    writeFileSync(agentsUrl, agentsWas.replace("All `358 / 358` contract members", "All `351 / 351` contract members"));
+    assert.match(xrefProblems(copy).join("\n"), /AGENTS\.md:\d+: contract member count is 351 \/ 351/);
+    writeFileSync(agentsUrl, agentsWas);
+
+    const budgetsUrl = new URL("BUDGETS.md", copy);
+    const budgetsWas = readFileSync(budgetsUrl, "utf8");
+    writeFileSync(budgetsUrl, budgetsWas.replace("All 358 specified contract members", "All 351 specified contract members"));
+    assert.match(xrefProblems(copy).join("\n"), /BUDGETS\.md:\d+: says "All 351 contract members"/);
+    writeFileSync(budgetsUrl, budgetsWas);
+
+    const limUrl = new URL("docs/limitations.md", copy);
+    const limWas = readFileSync(limUrl, "utf8");
+    writeFileSync(limUrl, limWas.replace("<code>src/io.ts :: fromArrow()</code>", "<code>src/io.ts :: removedCall()</code>"));
+    const limOut = xrefProblems(copy).join("\n");
+    assert.match(limOut, /docs\/limitations\.md: missing notYet\(\) site "src\/io\.ts :: fromArrow\(\)"/);
+    assert.match(limOut, /docs\/limitations\.md: stale notYet\(\) site "src\/io\.ts :: removedCall\(\)"/);
+    writeFileSync(limUrl, limWas);
+
+    const ioUrl = new URL("src/io.ts", copy);
+    const ioWas = readFileSync(ioUrl, "utf8");
+    writeFileSync(ioUrl, `${ioWas}\nexport function _probe(): never { return notYet("undocumentedProbe()"); }\n`);
+    assert.match(xrefProblems(copy).join("\n"), /docs\/limitations\.md: missing notYet\(\) site "src\/io\.ts :: undocumentedProbe\(\)"/);
+    writeFileSync(ioUrl, ioWas);
+
     assert.deepEqual(xrefProblems(copy), [], "restored copy passes xref");
   } finally {
     rmSync(copy, { recursive: true, force: true });

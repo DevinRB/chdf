@@ -34,14 +34,6 @@ Zero-config IDE extension for [`@chdf/chdf`](https://github.com/DevinRB/chdf) â€
 
 ## Install
 
-### VS Code Marketplace & OpenVSX
-
-Install **chdf â€” ClickHouse Typed Analytics** (`chdf.chdf-vscode`) from the VS Code Marketplace or OpenVSX Registry (for Cursor, Windsurf, VSCodium, and other compatible editors):
-
-```bash
-code --install-extension chdf.chdf-vscode
-```
-
 ### GitHub Releases (`.vsix`)
 
 Download `chdf-vscode-<version>.vsix` from the latest [GitHub Release](https://github.com/DevinRB/chdf/releases) and install it directly:
@@ -49,6 +41,10 @@ Download `chdf-vscode-<version>.vsix` from the latest [GitHub Release](https://g
 ```bash
 code --install-extension chdf-vscode-<version>.vsix
 ```
+
+### VS Code Marketplace & OpenVSX
+
+Not yet published to the VS Code Marketplace or OpenVSX Registry (for Cursor, Windsurf, VSCodium, and other compatible editors). Until publishing is enabled, install the `.vsix` attached to [GitHub Releases](https://github.com/DevinRB/chdf/releases) above.
 
 ## Build & Package Locally
 
