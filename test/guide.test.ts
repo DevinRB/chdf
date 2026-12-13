@@ -89,7 +89,7 @@ test("§3.2: guide() lists every law and semantic rule verbatim from LAWS.md", (
   assert.deepEqual(parsed.problems, []);
   // Split-milestone rows (e.g. `L8/wire`) repeat the base statement and are not distinct entries in rules.json.
   const own = parsed.laws.filter((law) => !law.part);
-  assert.equal(own.length, 15 + 27);
+  assert.equal(own.length, 20 + 27);
   const rules = file<RulesFile>("rules.json");
   // Law and rule IDs in rules.json match LAWS.md in exact order.
   assert.deepEqual([...rules.laws, ...rules.rules].map((row) => row.id), own.map((law) => law.id));

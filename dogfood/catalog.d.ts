@@ -1,4 +1,4 @@
-// Written by chdf pull: the static types of a catalog snapshot (catalogVersion ba7da1bc2ac686da5b84829f49ab70a3). Do not edit: pull again.
+// Written by chdf pull: the static types of a catalog snapshot (catalogVersion 12ceeb58ff03403725f41cec7cd4ea61). Do not edit: pull again.
 
 import type { ColType, TArray, TBool, TEnum, TInt, TStr, TTime } from "../src/index.ts";
 
@@ -76,10 +76,10 @@ export type Chdf = {
       /** `String` */
       readonly check: ColType<TStr, false>;
       /**
-       * `Enum8('M0' = 1, 'M1A' = 2, 'M1B' = 3, 'M1C' = 4, 'M2' = 5, 'M3' = 6, 'M4' = 7, 'M5' = 8)` · closed: 'M0' | 'M1A' | 'M1B' | 'M1C' | 'M2' | 'M3' | 'M4' | 'M5'
+       * `Enum8('M0' = 1, 'M1A' = 2, 'M1B' = 3, 'M1C' = 4, 'M2' = 5, 'M3' = 6, 'M4' = 7, 'M5' = 8, 'M6' = 9)` · closed: 'M0' | 'M1A' | 'M1B' | 'M1C' | 'M2' | 'M3' | 'M4' | 'M5' | ... (+1 more)
        * The milestone that cannot be closed until this row is checked. An enum, so it sorts in roadmap order.
        */
-      readonly due: ColType<TEnum<"M0" | "M1A" | "M1B" | "M1C" | "M2" | "M3" | "M4" | "M5">, false>;
+      readonly due: ColType<TEnum<"M0" | "M1A" | "M1B" | "M1C" | "M2" | "M3" | "M4" | "M5" | "M6">, false>;
       /**
        * `Bool`
        * A test that names it ran and passed, at no lower an evidence level than recorded.

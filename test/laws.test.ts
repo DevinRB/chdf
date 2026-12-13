@@ -26,14 +26,16 @@ const closing = (text: string, milestone: string): string => text.replace(/\*\*L
 test("§14 law suite: parses all rows, evidence levels, check IDs, and due milestones from LAWS.md", () => {
   const { laws, problems, closed } = parseLaws(readLaws());
   assert.deepEqual(problems, []);
-  assert.equal(closed, "M5", "M0–M5 closed in decision 0114");
+  assert.equal(closed, "M5", "M0–M5 closed in decision 0114; M6 defined in decision 0149");
   const own = laws.filter((law) => !law.part);
-  assert.equal(own.filter((law) => law.kind === "law").length, 15);
+  assert.equal(own.filter((law) => law.kind === "law").length, 20);
   assert.equal(own.filter((law) => law.kind === "rule").length, 27);
   const by = Object.fromEntries(laws.map((law) => [law.id, law]));
   assert.deepEqual(by["L13"]!.evidence, ["property", "fixture"]);
   assert.equal(by["S10"]!.due, "M2");
   assert.equal(by["S22"]!.target, "L6", "S22 delegates to L6's check");
+  assert.ok(MILESTONES.includes("M6"), "M6 is in roadmap order");
+  assert.equal(by["L16"]!.due, "M6");
   assert.ok(laws.every((law) => MILESTONES.indexOf(law.due) > MILESTONES.indexOf("M0")), "no law is due at M0");
 });
 
