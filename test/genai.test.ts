@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, ChdfError, loadPlan, planHash, rollup, t, tableRef, toLocal } from "../src/index.ts";
+import { canonicalize, ChdfError, loadPlan, planHash, rollup, t, tableRef, toLocal, type ColType, type CountCol, type Frame, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import {
   agentTraceTree,
@@ -501,7 +501,7 @@ test("§5.6, L9, L11, L12 [fixture]: genai.evalSummary computes exact score stat
     closeTo(rows[1]!["pass_rate"], 1 / 3, 1e-6);
   }
 
-  for (const m of ["mean_score", "pass_rate", "p10_score", "p50_score", "p90_score", "std_score"]) {
+  for (const m of ["mean_score", "pass_rate", "p10_score", "p50_score", "p90_score", "std_score"] as const) {
     assert.equal(measureOf(ev, m)?.kind, "nonAdditive", `${m} must be nonAdditive`);
     assert.throws(
       () => ev.pipe(rollup({ by: ["model"], columns: [m] })),
@@ -965,5 +965,101 @@ test("§5.6, L9, L11, L12 [fixture]: genai spans with genaiRoles compose into an
   const evRows = db.run(convTbl.pipe(evalSummary({ score: "eval_score", by: ["prompt_arm"] })));
   assert.equal(evRows.length, 2);
   closeTo(evRows.find((r) => r["prompt_arm"] === "prompt_v2")!["mean_score"], 0.89, 1e-9);
+});
+
+test("§5.6 [fixture]: packs/genai static output schemas preserve custom attrs, quantiles, cache_write_tokens, and enforce compile-time E-NAME (#459)", () => {
+  type Exact<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+  type SchemaOf<F> = F extends Frame<infer S> ? S : never;
+  const assertType = <_T extends true>(): void => {};
+
+  const rawSpans = tableRef(DB, "genai_static_raw", {
+    Timestamp: t.DateTime64(9, "UTC"),
+    SpanAttributes: t.Map(t.String, t.String),
+  });
+  const flatSpans = tableRef(DB, "genai_static_flat", {
+    Timestamp: t.DateTime64(9, "UTC"),
+    TraceId: t.String,
+    SpanId: t.String,
+    ParentSpanId: t.String,
+    Duration: t.Int64,
+    model: t.String,
+    operation: t.String,
+    user: t.String,
+    input_tokens: t.UInt64,
+    output_tokens: t.UInt64,
+    cached_tokens: t.UInt64,
+    cache_write_tokens: t.UInt64,
+    ttft_ms: t.Float64,
+    StatusCode: t.String,
+    curr: t.String,
+  });
+  const pricingTbl = tableRef(DB, "genai_static_pricing", {
+    model: t.String,
+    effective_at: t.DateTime("UTC"),
+    input_per_1m: t.Float64,
+    output_per_1m: t.Float64,
+  });
+  const evalTbl = tableRef(DB, "genai_static_eval", {
+    model: t.String,
+    score: t.Float64,
+  });
+
+  const attrF = rawSpans.pipe(
+    withGenAiAttrs({
+      custom: { prompt_ver: "gen_ai.prompt.version", temp: { key: "gen_ai.request.temperature", type: "float" } },
+    }),
+  );
+  type AttrS = SchemaOf<typeof attrF>;
+  assertType<Exact<AttrS["Timestamp"], ColType<TTime, false>>>();
+  assertType<Exact<AttrS["model"], ColType<TStr, true>>>();
+  assertType<Exact<AttrS["prompt_ver"], ColType<TStr, true>>>();
+  assertType<Exact<AttrS["temp"], ColType<TFloat, true>>>();
+  // @ts-expect-error unrequested custom attr does not exist
+  const _badAttr = (): unknown => attrF.c.missing_attr;
+  assert.equal(typeof _badAttr, "function");
+
+  const tokF = flatSpans.pipe(tokenUsage({ every: "1h", bucketAs: "hr", by: "user" }));
+  type TokS = SchemaOf<typeof tokF>;
+  assertType<Exact<TokS["hr"], ColType<TTime, false>>>();
+  assertType<Exact<TokS["model"], ColType<TStr, false>>>();
+  assertType<Exact<TokS["user"], ColType<TStr, false>>>();
+  assertType<Exact<TokS["cache_hit_rate"], ColType<TFloat, false>>>();
+
+  const costF = costAttribution(flatSpans, pricingTbl, { summarize: true, by: ["model"], currencyColumn: "curr" });
+  type CostS = SchemaOf<typeof costF>;
+  assertType<Exact<CostS["model"], ColType<TStr, false>>>();
+  assertType<Exact<CostS["curr"], ColType<TStr, false>>>();
+  assertType<Exact<CostS["cache_write_tokens"], ColType<TFloat, false>>>();
+  assertType<Exact<CostS["cost_per_call"], ColType<TFloat, true>>>();
+
+  const latF = flatSpans.pipe(latencyMetrics({ every: "5m", quantiles: [0.5, 0.99] }));
+  type LatS = SchemaOf<typeof latF>;
+  assertType<Exact<LatS["bucket"], ColType<TTime, false>>>();
+  assertType<Exact<LatS["duration_p50_ms"], ColType<TFloat, true>>>();
+  assertType<Exact<LatS["duration_p99_ms"], ColType<TFloat, true>>>();
+  assertType<Exact<LatS["ttft_p99_ms"], ColType<TFloat, true>>>();
+  assertType<Exact<LatS["tokens_per_sec"], ColType<TFloat, false>>>();
+  // @ts-expect-error duration_p95_ms was excluded by quantiles: [0.5, 0.99]
+  const _badLat = (): unknown => latF.c.duration_p95_ms;
+  assert.equal(typeof _badLat, "function");
+
+  const evalF = evalTbl.pipe(evalSummary({ by: ["model"] }));
+  type EvalS = SchemaOf<typeof evalF>;
+  assertType<Exact<EvalS["eval_count"], CountCol>>();
+  assertType<Exact<EvalS["mean_score"], ColType<TFloat, true>>>();
+  assertType<Exact<EvalS["pass_rate"], ColType<TFloat, false>>>();
+  // @ts-expect-error raw score column is aggregated out by evalSummary
+  const _badEval = (): unknown => evalF.c.score;
+  assert.equal(typeof _badEval, "function");
+
+  const treeF = flatSpans.pipe(agentTraceTree());
+  type TreeS = SchemaOf<typeof treeF>;
+  assertType<Exact<TreeS["TraceId"], ColType<TStr, false>>>();
+  assertType<Exact<TreeS["span_count"], CountCol>>();
+  assertType<Exact<TreeS["max_depth"], ColType<TInt<64, true>, true>>>();
+  assertType<Exact<TreeS["root_operation"], ColType<TStr, true>>>();
+  // @ts-expect-error SpanId is grouped away in agentTraceTree
+  const _badTree = (): unknown => treeF.c.SpanId;
+  assert.equal(typeof _badTree, "function");
 });
 

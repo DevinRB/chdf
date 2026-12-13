@@ -29,14 +29,15 @@ const ROOT = resolve(import.meta.dirname, "..");
 const DIST = resolve(ROOT, "dist");
 
 const PACK_NAMES = ["qf", "otel", "macro", "futures", "analytics", "genai", "ops"] as const;
+const INTERNAL_PACK_HELPERS = ["_types", "_cols", "_shared"] as const;
 
 function parseNamedTypeImports(src: string): {
   readonly contracts: Set<string>;
-  readonly usesInternalTypes: boolean;
+  readonly usedInternals: Set<string>;
   readonly body: string;
 } {
   const contracts = new Set<string>();
-  let usesInternalTypes = false;
+  const usedInternals = new Set<string>();
   const body = src.replace(
     /^import\s+type\s+\{([\s\S]*?)\}\s+from\s+["']([^"']+)["'];?\r?\n?/gm,
     (full, names: string, spec: string) => {
@@ -47,20 +48,21 @@ function parseNamedTypeImports(src: string): {
         }
         return "";
       }
-      if (spec === "./_types.ts" || spec === "./_types.js") {
-        usesInternalTypes = true;
+      const internalMatch = /^\.\/(_(?:types|cols|shared))\.(?:ts|js)$/.exec(spec);
+      if (internalMatch) {
+        usedInternals.add(internalMatch[1]!);
         return "";
       }
       return full;
     },
   );
-  return { contracts, usesInternalTypes, body };
+  return { contracts, usedInternals, body };
 }
 
 /**
  * Emit self-contained `dist/packs/{qf,otel,macro,futures,analytics,genai,ops}.d.ts` directly from `src/packs/*.ts`
  * via `tsc --emitDeclarationOnly`, preserving all JSDoc comments, rewriting contracts imports
- * to `../contracts.js`, and inlining `src/packs/_types.ts` helpers with zero internal imports.
+ * to `../contracts.js`, and inlining any referenced `src/packs/_*.ts` helpers with zero internal imports.
  */
 function emitPackDeclarations(): void {
   mkdirSync(resolve(DIST, "packs"), { recursive: true });
@@ -86,7 +88,7 @@ function emitPackDeclarations(): void {
           "--allowImportingTsExtensions",
           "--outDir",
           tmpDir,
-          resolve(ROOT, "src/packs/_types.ts"),
+          ...INTERNAL_PACK_HELPERS.map((name) => resolve(ROOT, `src/packs/${name}.ts`)),
           ...PACK_NAMES.map((name) => resolve(ROOT, `src/packs/${name}.ts`)),
         ],
         { cwd: ROOT, encoding: "utf8", stdio: "pipe" },
@@ -96,16 +98,42 @@ function emitPackDeclarations(): void {
       throw new Error(`Failed to emit pack declarations via tsc:\n${e.stdout ?? ""}\n${e.stderr ?? ""}`);
     }
 
-    const rawInternal = readFileSync(join(tmpDir, "src/packs/_types.d.ts"), "utf8");
-    const internalParsed = parseNamedTypeImports(rawInternal);
-    const internalBody = internalParsed.body.trim().replace(/^export\s+type\s+/gm, "type ");
+    const parsedInternals = new Map<
+      string,
+      { readonly contracts: Set<string>; readonly usedInternals: Set<string>; readonly body: string }
+    >();
+    for (const helper of INTERNAL_PACK_HELPERS) {
+      const rawHelper = readFileSync(join(tmpDir, `src/packs/${helper}.d.ts`), "utf8");
+      const parsed = parseNamedTypeImports(rawHelper);
+      parsedInternals.set(helper, {
+        contracts: parsed.contracts,
+        usedInternals: parsed.usedInternals,
+        body: parsed.body.trim().replace(/^export\s+(?=(?:type|interface|declare)\s+)/gm, ""),
+      });
+    }
+
+    const collectInternalClosure = (roots: Set<string>): readonly string[] => {
+      const visited = new Set<string>();
+      const order: string[] = [];
+      const visit = (name: string): void => {
+        if (visited.has(name)) return;
+        visited.add(name);
+        const entry = parsedInternals.get(name);
+        if (!entry) return;
+        for (const dep of entry.usedInternals) visit(dep);
+        order.push(name);
+      };
+      for (const root of roots) visit(root);
+      return order;
+    };
 
     for (const name of PACK_NAMES) {
       const raw = readFileSync(join(tmpDir, `src/packs/${name}.d.ts`), "utf8");
       const parsed = parseNamedTypeImports(raw);
       const mergedContracts = new Set(parsed.contracts);
-      if (parsed.usesInternalTypes) {
-        for (const item of internalParsed.contracts) mergedContracts.add(item);
+      const closure = collectInternalClosure(parsed.usedInternals);
+      for (const helper of closure) {
+        for (const item of parsedInternals.get(helper)!.contracts) mergedContracts.add(item);
       }
 
       const sortedContracts = [...mergedContracts].sort();
@@ -115,8 +143,9 @@ function emitPackDeclarations(): void {
           : "";
 
       const sections = [importHeader.trimEnd()];
-      if (parsed.usesInternalTypes && internalBody.length > 0) {
-        sections.push(internalBody);
+      for (const helper of closure) {
+        const helperBody = parsedInternals.get(helper)!.body;
+        if (helperBody.length > 0) sections.push(helperBody);
       }
       const rewrittenBody = parsed.body
         .replace(/(from\s+["'])\.\.\/\.\.\/spec\/contracts\.ts(["'])/g, "$1../contracts.js$2")

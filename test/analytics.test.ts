@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, ChdfError, loadPlan, planHash, rollup, t, tableRef, toLocal } from "../src/index.ts";
+import { canonicalize, ChdfError, loadPlan, planHash, rollup, t, tableRef, toLocal, type ColType, type CountCol, type Frame, type TBool, type TFloat, type TStr, type TTime } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import {
   abTest,
@@ -1263,5 +1263,95 @@ test("§5.6, L9, L11, L12 [fixture]: analytics.abTest Welch continuous mode uses
     assert.equal(boolVal(w.significant), true);
     assert.ok(num(w.ci_low) > 0);
   }
+});
+
+test("§5.6 [fixture]: packs/analytics static output schemas for funnel, retention, dauMau, attribution, and abTest enforce compile-time E-NAME (#459)", () => {
+  type Exact<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+  type SchemaOf<F> = F extends Frame<infer S> ? S : never;
+  const assertType = <_T extends true>(): void => {};
+
+  const evTbl = tableRef(DB, "ana_static_ev", {
+    user_id: t.String,
+    timestamp: t.DateTime("UTC"),
+    event: t.String,
+    country: t.String,
+  });
+  const touchesTbl = tableRef(DB, "ana_static_touches", {
+    user_id: t.String,
+    timestamp: t.DateTime("UTC"),
+    channel: t.String,
+  });
+  const convsTbl = tableRef(DB, "ana_static_convs", {
+    user_id: t.String,
+    timestamp: t.DateTime("UTC"),
+    region: t.String,
+    rev: t.Float64,
+  });
+  const abTbl = tableRef(DB, "ana_static_ab", {
+    arm: t.String,
+    converted: t.UInt8,
+    rev: t.Float64,
+  });
+
+  const fnlF = evTbl.pipe(
+    funnel({
+      steps: [
+        { name: "view", match: "view" },
+        { name: "buy", match: "buy" },
+      ],
+      window: "1h",
+      by: "country",
+    }),
+  );
+  type FnlS = SchemaOf<typeof fnlF>;
+  assertType<Exact<FnlS["country"], ColType<TStr, false>>>();
+  assertType<Exact<FnlS["view_users"], CountCol>>();
+  assertType<Exact<FnlS["buy_conv"], ColType<TFloat, false>>>();
+  // @ts-expect-error named steps emit view_users, not step_1_users
+  const _badFnl = (): unknown => fnlF.c.step_1_users;
+  assert.equal(typeof _badFnl, "function");
+
+  const retF = evTbl.pipe(retention({ periods: 2, by: "country" }));
+  type RetS = SchemaOf<typeof retF>;
+  assertType<Exact<RetS["cohort"], ColType<TTime, true>>>();
+  assertType<Exact<RetS["cohort_size"], CountCol>>();
+  assertType<Exact<RetS["p2"], CountCol>>();
+  assertType<Exact<RetS["r2"], ColType<TFloat, false>>>();
+  // @ts-expect-error periods: 2 emits p0..p2 only (not p3)
+  const _badRet = (): unknown => retF.c.p3;
+  assert.equal(typeof _badRet, "function");
+
+  const dmF = evTbl.pipe(dauMau({ by: ["country"] }));
+  type DmS = SchemaOf<typeof dmF>;
+  assertType<Exact<DmS["country"], ColType<TStr, false>>>();
+  assertType<Exact<DmS["day"], ColType<TTime, false>>>();
+  assertType<Exact<DmS["dau"], CountCol>>();
+  assertType<Exact<DmS["dau_mau_ratio"], ColType<TFloat, false>>>();
+
+  const attrF = attribution(touchesTbl, convsTbl, { by: "region", value: "rev" });
+  type AttrS = SchemaOf<typeof attrF>;
+  assertType<Exact<AttrS["region"], ColType<TStr, false>>>();
+  assertType<Exact<AttrS["channel"], ColType<TStr, false>>>();
+  assertType<Exact<AttrS["attributed_conversions"], ColType<TFloat, false>>>();
+  assertType<Exact<AttrS["conversion_share"], ColType<TFloat, true>>>();
+
+  const abProp = abTbl.pipe(abTest({ variant: "arm" }));
+  type AbPropS = SchemaOf<typeof abProp>;
+  assertType<Exact<AbPropS["arm"], ColType<TStr, false>>>();
+  assertType<Exact<AbPropS["conversions"], CountCol>>();
+  assertType<Exact<AbPropS["rate"], ColType<TFloat, false>>>();
+  assertType<Exact<AbPropS["significant"], ColType<TBool, false>>>();
+  // @ts-expect-error proportion mode has no continuous mean column
+  const _badAbProp = (): unknown => abProp.c.mean;
+  assert.equal(typeof _badAbProp, "function");
+
+  const abCont = abTbl.pipe(abTest({ variant: "arm", metric: "rev" }));
+  type AbContS = SchemaOf<typeof abCont>;
+  assertType<Exact<AbContS["mean"], ColType<TFloat, true>>>();
+  assertType<Exact<AbContS["variance"], ColType<TFloat, true>>>();
+  assertType<Exact<AbContS["control_mean"], ColType<TFloat, true>>>();
+  // @ts-expect-error continuous mode has no conversions column
+  const _badAbCont = (): unknown => abCont.c.conversions;
+  assert.equal(typeof _badAbCont, "function");
 });
 

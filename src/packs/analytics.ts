@@ -17,8 +17,10 @@
 import type * as C from "../../spec/contracts.ts";
 import type {
   AnyFrame,
+  AsSchema,
   BoolValue,
   ColType,
+  CountCol,
   Dimension,
   DurationInput,
   DynamicSchema,
@@ -26,26 +28,41 @@ import type {
   FixedDurationInput,
   Frame,
   FrameFn,
-  FrameRoles,
   Measure,
   RowOf,
   Schema,
   ScopedRoles,
+  Simplify,
   TBool,
+  TDate,
   TFloat,
   TInt,
   TStr,
+  TTime,
   TypeSpecs,
 } from "../../spec/contracts.ts";
 import { allowedCalls, ident } from "../classify.ts";
 import { fail } from "../errors.ts";
 import { ascSpec, count as countImpl, literal, serverCall, when as whenImpl, zoneOf } from "../expr.ts";
-import type { Col } from "../sql.ts";
 import { takes } from "../takes.ts";
-import { t as tImpl, tzName, type RType } from "../types.ts";
+import { t as tImpl, type RType } from "../types.ts";
 import { duration, fixedDuration } from "../value.ts";
 import { requireCol, requireFrame } from "./_cols.ts";
-import type { PackAssign } from "./_types.ts";
+import {
+  DAY_NS,
+  INV_SQRT_2,
+  dedupeCols as dedupe,
+  floorExpr,
+  requireBool,
+  requireTemporalCol,
+  requireTz,
+  resolveSingleEntityCol,
+  resolveTimeCol,
+  safeRoles,
+  sortBySpecs,
+  strListOf,
+} from "./_shared.ts";
+import type { KeysOf, PackAggSchema, PackAssign, SchemaOfFrame } from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const count = countImpl as unknown as typeof C.count;
@@ -53,9 +70,7 @@ const lit = literal as unknown as typeof C.lit;
 const when = whenImpl as unknown as typeof C.when;
 const asc = ascSpec as unknown as typeof C.asc;
 
-const DAY_NS = 86_400_000_000_000n;
 const WEEK_NS = 7n * DAY_NS;
-const INV_SQRT_2 = 1 / Math.SQRT2;
 const MAX_FUNNEL_STEPS = 32;
 const MAX_RETENTION_PERIODS = 60;
 
@@ -110,9 +125,12 @@ export interface EventRolesOptions {
   readonly unit?: string;
 }
 
-export interface FunnelOptions<Step = FunnelStep> {
+export interface FunnelOptions<
+  Steps extends readonly FunnelStep[] = readonly FunnelStep[],
+  By extends string | readonly string[] | undefined = undefined,
+> {
   /** Ordered conversion steps (2..32): event name strings, custom predicates `(r) => BoolValue`, or `{ name, match }`. */
-  readonly steps: readonly Step[];
+  readonly steps: Steps;
   /** Maximum elapsed time window from step 1 through the final step (e.g. `"1h"`, `"24h"`, `"7d"`). */
   readonly window: FixedDurationInput;
   /** Entity / user key column name (default `"user_id"`). */
@@ -122,16 +140,20 @@ export interface FunnelOptions<Step = FunnelStep> {
   /** Event name column matched by string steps (default `"event"`). */
   readonly event?: string;
   /** Optional grouping dimension(s) (e.g. `"channel"` or `["channel", "country"]`). */
-  readonly by?: string | readonly string[];
+  readonly by?: By;
   /** ClickHouse `windowFunnel` matching mode (default `"default"`). */
   readonly mode?: FunnelMode;
 }
 
 export type WeekStart = "monday" | "sunday" | "epoch";
 
-export interface RetentionOptions {
+export interface RetentionOptions<
+  Periods extends number = number,
+  By extends string | readonly string[] | undefined = undefined,
+  Time extends string | undefined = undefined,
+> {
   /** Number of post-cohort periods to compute (`1..60`), emitting `p0..pN` and `r0..rN`. */
-  readonly periods: number;
+  readonly periods: Periods;
   /** Cohort & retention bucket width (default `"1d"`, e.g. `"1d"`, `"1w"`, `"7d"`, `"1mo"`, `"1q"`, `"1y"`, `"1h"`). */
   readonly every?: DurationInput;
   /** First day of week for `"1w"` / week-multiple buckets (default `"monday"`; pass `"epoch"` for ClickHouse's Thursday epoch alignment). */
@@ -141,7 +163,7 @@ export interface RetentionOptions {
   /** Entity / user key column name (default annotated `entityKeys` or `"user_id"`). */
   readonly entity?: string;
   /** Event timestamp column name (default annotated `eventTime` or `"timestamp"`). */
-  readonly time?: string;
+  readonly time?: Time;
   /** Event name column used when `startEvent` or `returnEvent` is a string (default `"event"`). */
   readonly event?: string;
   /** Qualifying cohort-entry event name or predicate (default: every event). */
@@ -149,7 +171,7 @@ export interface RetentionOptions {
   /** Qualifying return-activity event name or predicate (default: every event). */
   readonly returnEvent?: string | EventPredicate;
   /** Optional grouping dimension(s) alongside `cohort` (e.g. `"channel"` or `["country", "plan"]`). */
-  readonly by?: string | readonly string[];
+  readonly by?: By;
 }
 
 export type SessionizeSchema<
@@ -195,13 +217,16 @@ export interface SessionizeOptions<
   readonly tieBreak?: string | readonly string[];
 }
 
-export interface DauMauOptions {
+export interface DauMauOptions<
+  By extends string | readonly string[] | undefined = undefined,
+  Time extends string | undefined = undefined,
+> {
   /** Entity / user key column name (default `"user_id"`). */
   readonly entity?: string;
   /** Event timestamp column name (default `"timestamp"`). */
-  readonly time?: string;
+  readonly time?: Time;
   /** Optional grouping dimension(s) alongside `day` (e.g. `"platform"` or `["country", "platform"]`). */
-  readonly by?: string | readonly string[];
+  readonly by?: By;
   /** Use ClickHouse approximate HyperLogLog distinct counts (`uniq`) instead of exact (`uniqExact`) (default `false`). */
   readonly approx?: boolean;
   /** Optional time zone for daily timestamp bucketing (defaults to the column's zone or `"UTC"`). */
@@ -210,7 +235,10 @@ export interface DauMauOptions {
 
 export type AttributionModel = "last_touch" | "first_touch" | "time_decay";
 
-export interface AttributionOptions {
+export interface AttributionOptions<
+  Channel extends string = "channel",
+  By extends string | readonly string[] | undefined = undefined,
+> {
   /** Attribution model: `"last_touch"` (default, causal `asofJoin`), `"first_touch"`, or `"time_decay"`. */
   readonly model?: AttributionModel;
   /** Maximum lookback attribution window before conversion (default `"30d"`). */
@@ -224,27 +252,193 @@ export interface AttributionOptions {
   /** Conversion timestamp column on `conversions` (default `"timestamp"`). */
   readonly convTime?: string;
   /** Marketing channel column on `touches` (default `"channel"`). */
-  readonly channel?: string;
+  readonly channel?: Channel;
   /** Optional numeric conversion value / revenue column on `conversions` (defaults to unit value `1.0` per conversion). */
   readonly value?: string;
   /** Optional grouping dimension(s) on `conversions` alongside `channel`. */
-  readonly by?: string | readonly string[];
+  readonly by?: By;
 }
 
-export interface AbTestOptions {
+export interface AbTestOptions<
+  Variant extends string = "variant",
+  By extends string | readonly string[] | undefined = undefined,
+  Metric extends string | undefined = undefined,
+> {
   /** Experiment variant / arm column name (default `"variant"`). */
-  readonly variant?: string;
+  readonly variant?: Variant;
   /** Control arm label inside `variant` (default `"control"`). */
   readonly control?: string;
   /** Conversion indicator column (Bool or 0/1 numeric) for a two-sample proportion z-test (default `"converted"` when `metric` is omitted). */
   readonly converted?: string;
-  /** Continuous numeric outcome column for a two-sample Welch z-test (mutually exclusive with `converted`). */
-  readonly metric?: string;
+  /** Continuous numeric outcome column for a two-sample Welch t-test (mutually exclusive with `converted`). */
+  readonly metric?: Metric;
   /** Optional stratification dimension(s) (each stratum compares its variants against its own `control` arm). */
-  readonly by?: string | readonly string[];
+  readonly by?: By;
   /** Two-sided significance level strictly in `(0, 1)` (default `0.05`). */
   readonly alpha?: number;
 }
+
+type FunnelStepPrefix<Item, Idx extends number> =
+  Item extends { readonly name: infer N extends string }
+    ? string extends N ? string : N
+    : Idx extends 0 ? "step_1" : Idx extends 1 ? "step_2" : Idx extends 2 ? "step_3" :
+      Idx extends 3 ? "step_4" : Idx extends 4 ? "step_5" : Idx extends 5 ? "step_6" :
+      Idx extends 6 ? "step_7" : Idx extends 7 ? "step_8" : Idx extends 8 ? "step_9" :
+      Idx extends 9 ? "step_10" : Idx extends 10 ? "step_11" : Idx extends 11 ? "step_12" :
+      string;
+
+type FunnelStepFields<P extends string, Idx extends number> =
+  string extends P
+    ? { readonly [k: string]: ColType<TFloat, false> }
+    : Idx extends 0
+      ? { readonly [K in `${P}_users`]: CountCol } & { readonly [K in `${P}_rate`]: ColType<TFloat, false> }
+      : { readonly [K in `${P}_users`]: CountCol } & {
+          readonly [K in `${P}_rate` | `${P}_conv` | `${P}_dropoff`]: ColType<TFloat, false>;
+        };
+
+type FunnelStepsCols<Steps extends readonly FunnelStep[], Acc extends readonly 1[] = []> =
+  number extends Steps["length"]
+    ? { readonly [k: string]: ColType<TFloat, false> }
+    : Steps extends readonly [infer Head, ...infer Tail extends readonly FunnelStep[]]
+      ? Acc["length"] extends 12
+        ? { readonly [k: string]: ColType<TFloat, false> }
+        : FunnelStepFields<FunnelStepPrefix<Head, Acc["length"]>, Acc["length"]> &
+            FunnelStepsCols<Tail, readonly [...Acc, 1]>
+      : {};
+
+export type FunnelSchema<
+  S extends Schema,
+  Steps extends readonly FunnelStep[] = readonly FunnelStep[],
+  By extends string | readonly string[] | undefined = undefined,
+> = PackAggSchema<S, KeysOf<By>, FunnelStepsCols<Steps>>;
+
+type SmallRetentionPeriod =
+  | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12
+  | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24;
+
+type RetentionIdxTuple<N extends number, Acc extends readonly 1[] = []> =
+  Acc["length"] extends N
+    ? Acc["length"]
+    : Acc["length"] | RetentionIdxTuple<N, readonly [...Acc, 1]>;
+
+type RetentionIdx<N extends number> = N extends SmallRetentionPeriod ? RetentionIdxTuple<N> : number;
+
+type RetentionCohortCol<S extends Schema, Time extends string | undefined> =
+  string extends keyof S
+    ? ColType<TTime, true>
+    : ([Time] extends [undefined] ? ("timestamp" extends keyof S ? S["timestamp"] : never) : Time extends keyof S ? S[Time] : never) extends ColType<infer B, boolean>
+      ? B extends TDate
+        ? ColType<TDate, true>
+        : ColType<TTime, true>
+      : ColType<TTime, true>;
+
+export type RetentionSchema<
+  S extends Schema,
+  Periods extends number = number,
+  By extends string | readonly string[] | undefined = undefined,
+  Time extends string | undefined = undefined,
+> = number extends RetentionIdx<Periods>
+  ? DynamicSchema
+  : PackAggSchema<
+      S,
+      KeysOf<By>,
+      {
+        readonly cohort: RetentionCohortCol<S, Time>;
+        readonly cohort_size: CountCol;
+      } & {
+        readonly [I in RetentionIdx<Periods> as `p${I}`]: CountCol;
+      } & {
+        readonly [I in RetentionIdx<Periods> as `r${I}`]: ColType<TFloat, false>;
+      }
+    >;
+
+type DauMauDayCol<S extends Schema, Time extends string | undefined> =
+  string extends keyof S
+    ? ColType<TTime, false>
+    : ([Time] extends [undefined] ? ("timestamp" extends keyof S ? S["timestamp"] : never) : Time extends keyof S ? S[Time] : never) extends ColType<infer B, infer N>
+      ? B extends TDate
+        ? ColType<TDate, N>
+        : ColType<TTime, N>
+      : ColType<TTime, false>;
+
+export type DauMauSchema<
+  S extends Schema,
+  By extends string | readonly string[] | undefined = undefined,
+  Time extends string | undefined = undefined,
+> = PackAggSchema<
+  S,
+  KeysOf<By>,
+  {
+    readonly day: DauMauDayCol<S, Time>;
+    readonly dau: CountCol;
+    readonly wau: CountCol;
+    readonly mau: CountCol;
+    readonly dau_wau_ratio: ColType<TFloat, false>;
+    readonly dau_mau_ratio: ColType<TFloat, false>;
+  }
+>;
+
+export type AttributionSchema<
+  TouchesS extends Schema,
+  ConversionsS extends Schema,
+  Channel extends string = "channel",
+  By extends string | readonly string[] | undefined = undefined,
+> = string extends Channel
+  ? DynamicSchema
+  : string extends keyof TouchesS
+    ? DynamicSchema
+    : string extends keyof ConversionsS
+      ? DynamicSchema
+      : string extends KeysOf<By>
+        ? DynamicSchema
+        : AsSchema<
+            Simplify<
+              {
+                readonly [K in KeysOf<By>]: K extends keyof ConversionsS ? ConversionsS[K] : ColType<TStr, false>;
+              } & {
+                readonly [K in Channel]: K extends keyof TouchesS ? TouchesS[K] : ColType<TStr, false>;
+              } & {
+                readonly attributed_conversions: ColType<TFloat, false>;
+                readonly attributed_value: ColType<TFloat, false>;
+                readonly conversion_share: ColType<TFloat, true>;
+              }
+            >
+          >;
+
+export type AbTestSchema<
+  S extends Schema,
+  Variant extends string = "variant",
+  By extends string | readonly string[] | undefined = undefined,
+  Metric extends string | undefined = undefined,
+> = PackAggSchema<
+  S,
+  KeysOf<By> | Variant,
+  ([Metric] extends [string]
+    ? {
+        readonly n: CountCol;
+        readonly mean: ColType<TFloat, true>;
+        readonly variance: ColType<TFloat, true>;
+        readonly control_mean: ColType<TFloat, true>;
+      }
+    : [Metric] extends [undefined]
+      ? {
+          readonly n: CountCol;
+          readonly conversions: CountCol;
+          readonly rate: ColType<TFloat, false>;
+          readonly control_rate: ColType<TFloat, true>;
+        }
+      : { readonly [k: string]: ColType<TFloat, true> }) & {
+    readonly lift: ColType<TFloat, true>;
+    readonly relative_lift: ColType<TFloat, true>;
+    readonly se: ColType<TFloat, true>;
+    readonly z_score: ColType<TFloat, true>;
+    readonly p_value: ColType<TFloat, true>;
+    readonly ci_low: ColType<TFloat, true>;
+    readonly ci_high: ColType<TFloat, true>;
+    readonly significant: ColType<TBool, false>;
+  },
+  ColType<TStr, false>
+>;
 
 export interface AnalyticsNamespace {
   readonly eventRoles: typeof eventRoles;
@@ -260,96 +454,8 @@ export interface AnalyticsNamespace {
 // Internal Validation & Pure IR Helpers
 // ---------------------------------------------------------------------------
 
-function strListOf(val: unknown, caller: string, field: string): readonly string[] {
-  if (val === undefined) return [];
-  if (typeof val === "string") return [ident(val)];
-  if (Array.isArray(val)) {
-    const out: string[] = [];
-    for (const item of val) {
-      if (typeof item !== "string") {
-        fail("E-TYPE", `${caller}({ ${field} }) entries must be column name strings, got ${item === null ? "null" : typeof item}.`);
-      }
-      out.push(ident(item));
-    }
-    return out;
-  }
-  return fail("E-TYPE", `${caller}({ ${field} }) must be a column name string or array of strings, got ${val === null ? "null" : typeof val}.`);
-}
-
-function dedupe(items: readonly string[]): readonly string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const x of items) {
-    if (!seen.has(x)) {
-      seen.add(x);
-      out.push(x);
-    }
-  }
-  return out;
-}
-
 function sortByAsc(frame: Frame<DynamicSchema>, cols: readonly string[]): Frame<DynamicSchema> {
-  if (cols.length === 0) return frame;
-  const specs = cols.map((c) => asc(c));
-  return (frame as unknown as { sortBy(...s: unknown[]): Frame<DynamicSchema> }).sortBy(...specs).untyped();
-}
-
-function requireBool(val: unknown, fallback: boolean, caller: string, field: string): boolean {
-  if (val === undefined) return fallback;
-  if (typeof val !== "boolean") {
-    fail("E-TYPE", `${caller}({ ${field} }) must be a boolean, got ${val === null ? "null" : typeof val}.`);
-  }
-  return val;
-}
-
-function requireTz(val: unknown, caller: string): string | undefined {
-  if (val === undefined) return undefined;
-  if (typeof val !== "string" || !val.trim()) {
-    fail("E-TYPE", `${caller}({ tz }) must be a non-empty IANA time zone string, got ${String(val)}.`);
-  }
-  return tzName(val);
-}
-
-function requireTemporalCol(frame: AnyFrame, colName: string, caller: string, label: string): RType | undefined {
-  const col = requireCol(frame, colName, { caller, label });
-  if (col && col.rt.kind !== "time" && col.rt.kind !== "date" && col.rt.kind !== "any") {
-    fail("E-TYPE", `${caller}({ ${label}: ${JSON.stringify(colName)} }) requires a Date, DateTime, or DateTime64 column, got ${col.rt.text || col.rt.kind}.`);
-  }
-  return col?.rt;
-}
-
-function frameColsOf(frame: AnyFrame): readonly Col[] {
-  return ((frame as unknown as { readonly cols?: readonly Col[] }).cols ?? []);
-}
-
-function hasColNamed(frame: AnyFrame, name: string): boolean {
-  return frameColsOf(frame).some((c) => c.name === name);
-}
-
-function safeRoles(frame: AnyFrame): FrameRoles | undefined {
-  const fn = (frame as unknown as { readonly roles?: () => FrameRoles }).roles;
-  return typeof fn === "function" ? fn.call(frame) : undefined;
-}
-
-function resolveTimeCol(frame: AnyFrame, explicit: string | undefined, fallback: string): string {
-  if (explicit !== undefined) return ident(explicit);
-  const r = safeRoles(frame);
-  if (r?.roles.eventTime !== undefined && (!r.inferred.includes("eventTime") || !hasColNamed(frame, fallback))) {
-    return r.roles.eventTime;
-  }
-  return fallback;
-}
-
-function resolveSingleEntityCol(frame: AnyFrame, explicit: string | undefined, fallback: string): string {
-  if (explicit !== undefined) return ident(explicit);
-  const r = safeRoles(frame);
-  if (
-    r?.roles.entityKeys?.length === 1 &&
-    (!r.inferred.includes("entityKeys") || !hasColNamed(frame, fallback))
-  ) {
-    return r.roles.entityKeys[0]!;
-  }
-  return fallback;
+  return sortBySpecs(frame, cols.map((c) => asc(c)));
 }
 
 function resolveEntityCols(frame: AnyFrame, explicit: string | undefined, fallback: string): readonly string[] {
@@ -357,30 +463,11 @@ function resolveEntityCols(frame: AnyFrame, explicit: string | undefined, fallba
   const r = safeRoles(frame);
   if (
     r?.roles.entityKeys?.length &&
-    (!r.inferred.includes("entityKeys") || !hasColNamed(frame, fallback))
+    (!r.inferred.includes("entityKeys") || !((frame as unknown as { readonly cols?: readonly { readonly name: string }[] }).cols ?? []).some((c) => c.name === fallback))
   ) {
     return r.roles.entityKeys;
   }
   return [fallback];
-}
-
-function floorExpr(
-  colExpr: Expr<C.ValidType, boolean>,
-  every: FixedDurationInput,
-  durNs: bigint,
-  colRt: RType | undefined,
-  tz: string | undefined,
-): Expr<C.ValidType, boolean> {
-  if (colRt?.kind === "date") {
-    if (durNs === DAY_NS) return colExpr;
-    return (colExpr as unknown as { dt: { floor(e: FixedDurationInput): Expr<C.ValidType, boolean> } }).dt.floor(every);
-  }
-  const resolvedTz =
-    tz ?? (colRt?.kind === "time" && durNs >= DAY_NS && zoneOf(colRt) === undefined ? "UTC" : undefined);
-  const dtAcc = (colExpr as unknown as {
-    dt: { floor(e: FixedDurationInput, o?: { readonly tz?: string }): Expr<C.ValidType, boolean> };
-  }).dt;
-  return resolvedTz !== undefined ? dtAcc.floor(every, { tz: resolvedTz }) : dtAcc.floor(every);
 }
 
 function effectiveBucketTz(
@@ -706,12 +793,18 @@ function normalizeFunnelSteps(rawSteps: unknown): readonly NormalizedStep[] {
  * - `<step>_dropoff` (`k >= 2`): step drop-off `1 - <step>_conv` (`nonAdditive`, zero-guarded)
  */
 export const funnel: {
-  (opts: FunnelOptions<NamedFunnelStep>): <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<DynamicSchema>;
-  (opts: FunnelOptions<FunnelStep>): <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<DynamicSchema>;
+  <const Steps extends readonly NamedFunnelStep[], const By extends string | readonly string[] | undefined = undefined>(
+    opts: FunnelOptions<Steps, By>,
+  ): <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<FunnelSchema<S, Steps, By>>;
+  <const Steps extends readonly FunnelStep[], const By extends string | readonly string[] | undefined = undefined>(
+    opts: FunnelOptions<Steps, By>,
+  ): <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<FunnelSchema<S, Steps, By>>;
 } = /* @__PURE__ */ takes(
   "analytics.funnel",
   "1 steps window entity time event by mode",
-  (opts: FunnelOptions): (<S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<DynamicSchema>) => {
+  <const Steps extends readonly FunnelStep[], const By extends string | readonly string[] | undefined = undefined>(
+    opts: FunnelOptions<Steps, By>,
+  ): (<S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<FunnelSchema<S, Steps, By>>) => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "analytics.funnel() takes an options record.");
     const steps = normalizeFunnelSteps(opts.steps);
     if (opts.window === undefined) fail("E-TYPE", "analytics.funnel({ window }) is required (e.g. \"1h\", \"24h\", \"7d\").");
@@ -861,7 +954,7 @@ export const funnel: {
 
       const out = withRates.withRoles({ measures: Object.freeze(roleMeasures) }).untyped();
       return byCols.length > 0 ? sortByAsc(out, byCols) : out;
-    }) as <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<DynamicSchema>;
+    }) as unknown as <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<FunnelSchema<S, Steps, By>>;
   },
 );
 
@@ -877,10 +970,22 @@ export const funnel: {
  * are counted once; users who never return remain in `cohort_size` and yield `0`, never `NULL`), and tags
  * retention rates `r0..rN` via `withRoles()` as `ratio` measures so `rollup()` recomputes `sum(pK) / sum(cohort_size)`.
  */
-export const retention: (opts: RetentionOptions) => <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<DynamicSchema> = /* @__PURE__ */ takes(
+export const retention: <
+  const Periods extends number = number,
+  const By extends string | readonly string[] | undefined = undefined,
+  const Time extends string | undefined = undefined,
+>(
+  opts: RetentionOptions<Periods, By, Time>,
+) => <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<RetentionSchema<S, Periods, By, Time>> = /* @__PURE__ */ takes(
   "analytics.retention",
   "1 periods every weekStart tz entity time event startEvent returnEvent by",
-  (opts: RetentionOptions): (<S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<DynamicSchema>) => {
+  <
+    const Periods extends number = number,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Time extends string | undefined = undefined,
+  >(
+    opts: RetentionOptions<Periods, By, Time>,
+  ): (<S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<RetentionSchema<S, Periods, By, Time>>) => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "analytics.retention() takes an options record.");
     if (
       typeof opts.periods !== "number" ||
@@ -1021,7 +1126,7 @@ export const retention: (opts: RetentionOptions) => <S extends Schema = DynamicS
       }
 
       return sortByAsc(withRates.withRoles({ measures: Object.freeze(roleMeasures) }).untyped(), groupKeys);
-    }) as <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<DynamicSchema>;
+    }) as unknown as <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<RetentionSchema<S, Periods, By, Time>>;
   },
 );
 
@@ -1229,10 +1334,22 @@ export const sessionize: <
  * (or approximate HLL distinct counts when `approx: true`), zero-guards ratios, and tags all outputs
  * as `nonAdditive` via `withRoles()` so `rollup()` never sums distinct active-user counts or averages ratios across days.
  */
-export const dauMau: <S extends Schema = DynamicSchema>(opts?: DauMauOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const dauMau: <
+  S extends Schema = DynamicSchema,
+  const By extends string | readonly string[] | undefined = undefined,
+  const Time extends string | undefined = undefined,
+>(
+  opts?: DauMauOptions<By, Time>,
+) => FrameFn<S, DauMauSchema<S, By, Time>> = /* @__PURE__ */ takes(
   "analytics.dauMau",
   "1 entity time by approx tz",
-  <S extends Schema = DynamicSchema>(opts: DauMauOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Time extends string | undefined = undefined,
+  >(
+    opts: DauMauOptions<By, Time> = {},
+  ): FrameFn<S, DauMauSchema<S, By, Time>> => {
     const byCols = dedupe(strListOf(opts.by, "analytics.dauMau", "by"));
     const approx = requireBool(opts.approx, false, "analytics.dauMau", "approx");
     const tz = requireTz(opts.tz, "analytics.dauMau");
@@ -1346,7 +1463,7 @@ export const dauMau: <S extends Schema = DynamicSchema>(opts?: DauMauOptions) =>
           .untyped(),
         groupKeys,
       );
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, DauMauSchema<S, By, Time>>;
   },
 );
 
@@ -1366,10 +1483,28 @@ const VALID_ATTR_MODELS = /* @__PURE__ */ new Set<AttributionModel>(["last_touch
  * Returns `[...by, channel, attributed_conversions, attributed_value, conversion_share]` with `conversion_share`
  * tagged `nonAdditive` via `withRoles()`.
  */
-export const attribution: (touches: AnyFrame, conversions: AnyFrame, opts?: AttributionOptions) => Frame<DynamicSchema> = /* @__PURE__ */ takes(
+export const attribution: <
+  L extends AnyFrame,
+  R extends AnyFrame,
+  const Channel extends string = "channel",
+  const By extends string | readonly string[] | undefined = undefined,
+>(
+  touches: L,
+  conversions: R,
+  opts?: AttributionOptions<Channel, By>,
+) => Frame<AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>> = /* @__PURE__ */ takes(
   "analytics.attribution",
   "3 model window halfLife entity touchTime convTime channel value by",
-  (touches: AnyFrame, conversions: AnyFrame, opts: AttributionOptions = {}): Frame<DynamicSchema> => {
+  <
+    L extends AnyFrame,
+    R extends AnyFrame,
+    const Channel extends string = "channel",
+    const By extends string | readonly string[] | undefined = undefined,
+  >(
+    touches: L,
+    conversions: R,
+    opts: AttributionOptions<Channel, By> = {},
+  ): Frame<AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>> => {
     requireFrame(touches, "analytics.attribution", "touches", { serverOnly: true });
     requireFrame(conversions, "analytics.attribution", "conversions", { serverOnly: true });
 
@@ -1419,7 +1554,7 @@ export const attribution: (touches: AnyFrame, conversions: AnyFrame, opts?: Attr
     const sConvCnt = "__ana_attr_conv_cnt";
     const byAliases = byCols.map((_, i) => `__ana_attr_by_${i}`);
 
-    const tClean = (touches as Frame<DynamicSchema>)
+    const tClean = (touches as unknown as Frame<DynamicSchema>)
       .untyped()
       .select((r) => ({
         [sEntity]: r[entityCol]!,
@@ -1428,7 +1563,7 @@ export const attribution: (touches: AnyFrame, conversions: AnyFrame, opts?: Attr
       }))
       .untyped();
 
-    const cClean = (conversions as Frame<DynamicSchema>)
+    const cClean = (conversions as unknown as Frame<DynamicSchema>)
       .untyped()
       .select((r) => {
         const rec: Record<string, C.RowValue> = {
@@ -1649,7 +1784,7 @@ export const attribution: (touches: AnyFrame, conversions: AnyFrame, opts?: Attr
         })
         .untyped(),
       sortKeys,
-    );
+    ) as unknown as Frame<AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>>;
   },
 );
 
@@ -1662,15 +1797,39 @@ export const attribution: (touches: AnyFrame, conversions: AnyFrame, opts?: Attr
  * - Conversion mode (`converted`, default `"converted"`): proportion z-test emitting `n`, `conversions`, `rate`,
  *   `control_rate`, `lift`, `relative_lift`, `se`, `z_score`, two-sided `p_value = erfc(|z| / sqrt(2))`,
  *   `ci_low`, `ci_high`, and `significant`.
- * - Continuous mode (`metric`): Welch's two-sample z-test emitting `n`, `mean`, `variance`, `control_mean`,
+ * - Continuous mode (`metric`): Welch's two-sample t-test emitting `n`, `mean`, `variance`, `control_mean`,
  *   `lift`, `relative_lift`, `se`, `z_score`, `p_value`, `ci_low`, `ci_high`, and `significant`.
  *
  * Tags all statistical outputs via `withRoles()` (`ratio` / `nonAdditive`) so `rollup()` never averages rates or p-values.
  */
-export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const abTest: {
+  <
+    S extends Schema = DynamicSchema,
+    const Variant extends string = "variant",
+    const By extends string | readonly string[] | undefined = undefined,
+    const Metric extends string = string,
+  >(
+    opts: AbTestOptions<Variant, By, Metric> & { readonly metric: Metric },
+  ): FrameFn<S, AbTestSchema<S, Variant, By, Metric>>;
+  <
+    S extends Schema = DynamicSchema,
+    const Variant extends string = "variant",
+    const By extends string | readonly string[] | undefined = undefined,
+  >(
+    opts?: AbTestOptions<Variant, By, undefined> & { readonly metric?: undefined },
+  ): FrameFn<S, AbTestSchema<S, Variant, By, undefined>>;
+  <S extends Schema = DynamicSchema>(opts?: AbTestOptions): FrameFn<S, DynamicSchema>;
+} = /* @__PURE__ */ takes(
   "analytics.abTest",
   "1 variant control converted metric by alpha",
-  <S extends Schema = DynamicSchema>(opts: AbTestOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const Variant extends string = "variant",
+    const By extends string | readonly string[] | undefined = undefined,
+    const Metric extends string | undefined = undefined,
+  >(
+    opts: AbTestOptions<Variant, By, Metric> = {},
+  ): FrameFn<S, AbTestSchema<S, Variant, By, Metric>> => {
     const variantCol = ident(opts.variant ?? "variant");
     const controlLabel = opts.control ?? "control";
     if (typeof controlLabel !== "string" || controlLabel.length === 0) {
@@ -1827,7 +1986,9 @@ export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) =>
           Object.freeze(["ci_high", Object.freeze({ kind: "nonAdditive" as const, reason: "Confidence interval bound cannot be summed or averaged across groups." })] as const),
         ]);
 
-        return sortByAsc(withStats.withRoles({ measures: roleMeasures }).untyped(), groupKeys);
+        return sortByAsc(withStats.withRoles({ measures: roleMeasures }).untyped(), groupKeys) as unknown as Frame<
+          AbTestSchema<S, Variant, By, Metric>
+        >;
       }
 
       // Continuous metric Welch's two-sample t-test
@@ -1996,7 +2157,7 @@ export const abTest: <S extends Schema = DynamicSchema>(opts?: AbTestOptions) =>
       ]);
 
       return sortByAsc(withStats.withRoles({ measures: roleMeasures }).untyped(), groupKeys);
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, AbTestSchema<S, Variant, By, Metric>>;
   },
 );
 

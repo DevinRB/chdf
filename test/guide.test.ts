@@ -405,6 +405,14 @@ test("§3.2, #393, #422, #423, #424 (decisions 0129, 0138, 0139, 0140): standalo
     ];
     assert.deepEqual(packDocs.map((d) => d.name).sort(), expectedNames.sort(), "every export across all 7 packs must be indexed in pack-docs.json");
     assert.equal(Object.keys(packGuideMod.packDocs).length, expectedNames.length);
+    for (const [name, entryDoc] of Object.entries(packGuideMod.packDocs)) {
+      assert.ok(typeof entryDoc.example === "string" && entryDoc.example.trim().length > 0, `pack-docs.json ${name} must define a runnable example`);
+    }
+    assert.ok(help("qf.bsGreeks").includes("qf.bsGreeks({"));
+    assert.ok(help("qf.weightedVega").includes("dayCountBasis"));
+    assert.ok(help("qf.stressGrid").includes("by?"));
+    assert.ok(help("macro.regimeAttribution").includes("minPeriods?"));
+    assert.ok(help("otel.apdex").includes("durationUnit?"));
 
     // Qualified, bare-name, and wildcard lookups
     assert.ok(help("qf.bsGreeks").includes("qf.bsGreeks (pack)") && help("qf.bsGreeks").includes("@chdf/chdf/packs/qf"));

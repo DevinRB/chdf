@@ -16,31 +16,62 @@ import type * as C from "../../spec/contracts.ts";
 import type {
   Agg,
   AnyFrame,
+  AsSchema,
+  ColType,
+  CountCol,
   DynamicSchema,
   Expr,
   FixedDurationInput,
   Frame,
   FrameFn,
-  FrameRoles,
   Measure,
-  Roles,
   Schema,
   ScopedRoles,
+  Simplify,
   TBool,
   TFloat,
   TInt,
   TStr,
+  TTime,
   TypeSpecs,
 } from "../../spec/contracts.ts";
 import { ident } from "../classify.ts";
 import { fail } from "../errors.ts";
 import { ascSpec, count as countImpl, descSpec, literal, ranking, when as whenImpl } from "../expr.ts";
-import type { Col } from "../sql.ts";
 import { takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { fixedDuration } from "../value.ts";
 import { checkNumericExpr, requireCol, requireFrame } from "./_cols.ts";
-import type { PackNumExpr, PackStrExpr } from "./_types.ts";
+import {
+  additiveRole,
+  byListOf,
+  errorStatusPred,
+  frameColsOf,
+  nonAdditiveRole,
+  nonInferredEntityKeys,
+  ratioRole,
+  requireBool,
+  requireErrorCode,
+  requireStringList,
+  resolveApproxQuantiles,
+  resolveTimeCol,
+  scaledMsExpr,
+  unitScale,
+  withOptionalRoles,
+  type PackQuantileSpec,
+} from "./_shared.ts";
+import type {
+  KeysOf,
+  PackAggSchema,
+  PackAssign,
+  PackDurationUnit,
+  PackNumExpr,
+  PackSingleFloat,
+  PackStrExpr,
+  QuantileCols,
+  QuantilePctName,
+  SchemaOfFrame,
+} from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const count = countImpl as unknown as typeof C.count;
@@ -50,7 +81,7 @@ const asc = ascSpec as unknown as typeof C.asc;
 const desc = descSpec as unknown as typeof C.desc;
 const rowNumber = (options?: unknown) => ranking("rowNumber", options);
 
-export type OtelDurationUnit = "ns" | "us" | "ms" | "s";
+export type OtelDurationUnit = PackDurationUnit;
 export type OtelNumExpr = PackNumExpr;
 
 export interface OtelTraceColumns {
@@ -75,10 +106,13 @@ export interface OtelLogColumns {
   readonly severityNumber?: string;
 }
 
-export interface WithDurationMsOptions {
+export interface WithDurationMsOptions<As extends string = "duration_ms"> {
   readonly duration?: string;
+  /** Unit of `duration` column (default `"ns"`). */
+  readonly durationUnit?: OtelDurationUnit;
+  /** @deprecated Prefer `durationUnit`. Unit of `duration` column (default `"ns"`). */
   readonly unit?: OtelDurationUnit;
-  readonly as?: string;
+  readonly as?: As;
 }
 
 export interface RootSpansOptions {
@@ -99,15 +133,21 @@ export interface SlowSpansOptions extends OtelTraceColumns {
   readonly perService?: number;
 }
 
-export interface RedMetricsOptions extends OtelTraceColumns {
+export interface RedMetricsOptions<
+  By extends string | readonly string[] | undefined = undefined,
+  BucketAs extends string = "bucket",
+  Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+  Service extends string | undefined = undefined,
+> extends Omit<OtelTraceColumns, "service"> {
+  readonly service?: Service;
   /** Time bucket width (default `"1m"`). */
   readonly every?: FixedDurationInput;
   /** Time zone for calendar/sub-day bucketing when needed. */
   readonly tz?: string;
   /** Output bucket column name (default `"bucket"`). */
-  readonly bucketAs?: string;
+  readonly bucketAs?: BucketAs;
   /** Grouping columns alongside the time bucket (default `["ServiceName"]`). */
-  readonly by?: string | readonly string[];
+  readonly by?: By;
   /**
    * Filter by OpenTelemetry `SpanKind` before computing RED metrics.
    * Defaults to entry spans (`["SPAN_KIND_SERVER", "Server", "SPAN_KIND_CONSUMER", "Consumer"]`)
@@ -117,17 +157,19 @@ export interface RedMetricsOptions extends OtelTraceColumns {
   /** Custom `SpanKind` column name (default `"SpanKind"`). */
   readonly spanKindCol?: string;
   /** Latency quantiles in `[0, 1]` to compute (default `[0.5, 0.95, 0.99]`). */
-  readonly quantiles?: readonly number[];
+  readonly quantiles?: Quantiles;
   /** When `true`, uses ClickHouse approximate quantiles (`quantileTDigest` / `quantile(..., { approx: true })`). */
   readonly approx?: boolean;
 }
 
 export interface ApdexOptions {
-  /** Span duration expression (in `unit`, default `"ns"`). */
+  /** Span duration expression (in `durationUnit`, default `"ns"`). */
   readonly duration: OtelNumExpr;
   /** Satisfied threshold in milliseconds (`T`). Tolerated is `(T, 4*T]`. */
   readonly targetMs: number;
   /** Unit of `duration` expression (default `"ns"`). */
+  readonly durationUnit?: OtelDurationUnit;
+  /** @deprecated Prefer `durationUnit`. Unit of `duration` expression (default `"ns"`). */
   readonly unit?: OtelDurationUnit;
   /** Optional status expression; rows matching `errorCode` (default `["STATUS_CODE_ERROR", "Error"]`) count as frustrated. */
   readonly status?: PackStrExpr;
@@ -135,9 +177,15 @@ export interface ApdexOptions {
   readonly errorCode?: string | readonly string[];
 }
 
-export interface SloSummaryOptions extends OtelTraceColumns {
+export interface SloSummaryOptions<
+  By extends string | readonly string[] | undefined = undefined,
+  Quantiles extends readonly number[] | undefined = undefined,
+  Service extends string | undefined = undefined,
+  Approx extends boolean | undefined = undefined,
+> extends Omit<OtelTraceColumns, "service"> {
+  readonly service?: Service;
   /** Grouping columns (default `["ServiceName"]`). Pass `[]` for a whole-table summary. */
-  readonly by?: string | readonly string[];
+  readonly by?: By;
   /** Target SLO ratio in `(0, 1)`, e.g. `0.999` for 99.9% (default `0.99`). */
   readonly objective?: number;
   /** Optional maximum latency in milliseconds for a span to count as a good event. */
@@ -151,31 +199,38 @@ export interface SloSummaryOptions extends OtelTraceColumns {
   /** Custom `SpanKind` column name (default `"SpanKind"`). */
   readonly spanKindCol?: string;
   /** Optional latency quantiles in `[0, 1]` (e.g. `[0.95, 0.99]`) to emit alongside SLO metrics. */
-  readonly quantiles?: readonly number[];
+  readonly quantiles?: Quantiles;
   /** When `true`, uses ClickHouse approximate quantiles (`quantile(..., { approx: true })`). Defaults `quantiles` to `[0.95, 0.99]` if omitted. */
-  readonly approx?: boolean;
+  readonly approx?: Approx;
 }
 
-export interface TraceSummaryOptions extends OtelTraceColumns {}
+export interface TraceSummaryOptions<TraceId extends string | undefined = undefined> extends Omit<OtelTraceColumns, "traceId"> {
+  readonly traceId?: TraceId;
+}
 
-export interface ServiceDependenciesOptions extends OtelTraceColumns {
+export interface ServiceDependenciesOptions<Quantiles extends readonly number[] = readonly [0.95]> extends OtelTraceColumns {
   /** Include self-calls where `caller == callee` (default `false`). */
   readonly includeSelfCalls?: boolean;
   /** Latency quantiles in `[0, 1]` to compute (default `[0.95]`). */
-  readonly quantiles?: readonly number[];
+  readonly quantiles?: Quantiles;
   /** When `true`, uses ClickHouse approximate quantiles (`quantile(..., { approx: true })`). */
   readonly approx?: boolean;
 }
 
-export interface LogSummaryOptions extends OtelLogColumns {
+export interface LogSummaryOptions<
+  By extends string | readonly string[] | undefined = undefined,
+  BucketAs extends string = "bucket",
+  Service extends string | undefined = undefined,
+> extends Omit<OtelLogColumns, "service"> {
+  readonly service?: Service;
   /** Time bucket width (default `"1m"`). */
   readonly every?: FixedDurationInput;
   /** Time zone for bucketing when needed. */
   readonly tz?: string;
   /** Output bucket column name (default `"bucket"`). */
-  readonly bucketAs?: string;
+  readonly bucketAs?: BucketAs;
   /** Grouping columns alongside the time bucket (default `["ServiceName"]`). */
-  readonly by?: string | readonly string[];
+  readonly by?: By;
 }
 
 export interface CorrelateLogsOptions {
@@ -188,6 +243,134 @@ export interface CorrelateLogsOptions {
   readonly logTraceId?: string;
   readonly logSpanId?: string;
 }
+
+type OtelServiceGroupKeys<
+  S extends Schema,
+  By extends string | readonly string[] | undefined,
+  Service extends string | undefined,
+> = [By] extends [undefined]
+  ? [Service] extends [undefined]
+    ? "ServiceName" extends keyof S
+      ? "ServiceName"
+      : string
+    : [Service] extends [string]
+      ? Service
+      : string
+  : KeysOf<By>;
+
+type SloQuantiles<
+  Quantiles extends readonly number[] | undefined,
+  Approx extends boolean | undefined,
+> = Quantiles extends readonly number[]
+  ? Quantiles
+  : [Approx] extends [true]
+    ? readonly [0.95, 0.99]
+    : readonly [];
+
+export type RedMetricsSchema<
+  S extends Schema,
+  By extends string | readonly string[] | undefined = undefined,
+  BucketAs extends string = "bucket",
+  Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+  Service extends string | undefined = undefined,
+> = string extends BucketAs
+  ? DynamicSchema
+  : PackAggSchema<
+      S,
+      OtelServiceGroupKeys<S, By, Service>,
+      {
+        readonly [K in BucketAs]: ColType<TTime, false>;
+      } & {
+        readonly requests: CountCol;
+        readonly rps: ColType<TFloat, false>;
+        readonly errors: CountCol;
+        readonly error_rate: ColType<TFloat, false>;
+        readonly avg_ms: ColType<TFloat, true>;
+      } & QuantileCols<Quantiles, "p", "_ms">,
+      ColType<TStr, false>
+    >;
+
+export type SloSummarySchema<
+  S extends Schema,
+  By extends string | readonly string[] | undefined = undefined,
+  Quantiles extends readonly number[] | undefined = undefined,
+  Service extends string | undefined = undefined,
+  Approx extends boolean | undefined = undefined,
+> = PackAggSchema<
+  S,
+  OtelServiceGroupKeys<S, By, Service>,
+  {
+    readonly total: CountCol;
+    readonly good: CountCol;
+    readonly bad: ColType<TInt<64, true>, false>;
+    readonly sli: ColType<TFloat, false>;
+    readonly burn_rate: ColType<TFloat, false>;
+    readonly error_budget_remaining: ColType<TFloat, false>;
+  } & QuantileCols<SloQuantiles<Quantiles, Approx>, "p", "_ms">,
+  ColType<TStr, false>
+>;
+
+export type TraceSummarySchema<S extends Schema, TraceId extends string | undefined = undefined> = PackAggSchema<
+  S,
+  [TraceId] extends [undefined] ? ("TraceId" extends keyof S ? "TraceId" : string) : [TraceId] extends [string] ? TraceId : string,
+  {
+    readonly span_count: CountCol;
+    readonly error_spans: CountCol;
+    readonly services: CountCol;
+    readonly trace_start: ColType<TTime, true>;
+    readonly trace_end: ColType<TTime, true>;
+    readonly max_span_ms: ColType<TFloat, true>;
+    readonly total_span_ms: ColType<TFloat, false>;
+    readonly has_error: ColType<TBool, false>;
+  },
+  ColType<TStr, false>
+>;
+
+export type ServiceDependenciesSchema<Quantiles extends readonly number[] = readonly [0.95]> =
+  string extends QuantilePctName<Quantiles[number]>
+    ? DynamicSchema
+    : AsSchema<
+        Simplify<
+          {
+            readonly caller: ColType<TStr, false>;
+            readonly callee: ColType<TStr, false>;
+            readonly calls: CountCol;
+            readonly errors: CountCol;
+            readonly error_rate: ColType<TFloat, false>;
+            readonly avg_ms: ColType<TFloat, true>;
+          } & QuantileCols<Quantiles, "p", "_ms">
+        >
+      >;
+
+export type LogSummarySchema<
+  S extends Schema,
+  By extends string | readonly string[] | undefined = undefined,
+  BucketAs extends string = "bucket",
+  Service extends string | undefined = undefined,
+> = string extends BucketAs
+  ? DynamicSchema
+  : PackAggSchema<
+      S,
+      OtelServiceGroupKeys<S, By, Service>,
+      {
+        readonly [K in BucketAs]: ColType<TTime, false>;
+      } & {
+        readonly total_logs: CountCol;
+        readonly error_logs: CountCol;
+        readonly warn_logs: CountCol;
+        readonly error_rate: ColType<TFloat, false>;
+      },
+      ColType<TStr, false>
+    >;
+
+export type CorrelateLogsSchema<S extends Schema> = PackAssign<
+  S,
+  {
+    readonly log_count: CountCol;
+    readonly error_log_count: CountCol;
+    readonly warn_log_count: CountCol;
+  }
+>;
 
 export interface OtelNamespace {
   readonly traceRoles: typeof traceRoles;
@@ -205,14 +388,6 @@ export interface OtelNamespace {
   readonly correlateLogs: typeof correlateLogs;
 }
 
-const UNIT_TO_MS_SCALE: Readonly<Record<OtelDurationUnit, number>> = /* @__PURE__ */ Object.freeze({
-  ns: 1e-6,
-  us: 1e-3,
-  ms: 1,
-  s: 1e3,
-});
-
-const DEFAULT_ERROR_CODES: readonly string[] = /* @__PURE__ */ Object.freeze(["STATUS_CODE_ERROR", "Error"]);
 const DEFAULT_ENTRY_SPAN_KINDS: readonly string[] = /* @__PURE__ */ Object.freeze([
   "SPAN_KIND_SERVER",
   "Server",
@@ -220,55 +395,16 @@ const DEFAULT_ENTRY_SPAN_KINDS: readonly string[] = /* @__PURE__ */ Object.freez
   "Consumer",
 ]);
 
-function unitScale(unit: OtelDurationUnit | undefined, label: string): number {
-  const u = unit ?? "ns";
-  const scale = UNIT_TO_MS_SCALE[u];
-  if (scale === undefined) fail("E-TYPE", `${label} unit must be "ns", "us", "ms", or "s", got ${JSON.stringify(u)}.`);
-  return scale;
-}
-
-function durationMsExpr(col: { cast(type: unknown): Expr<TFloat, boolean> }, unit: OtelDurationUnit | undefined, label: string): Expr<TFloat, boolean> {
-  const scale = unitScale(unit, label);
-  const f = col.cast(t.Float64);
-  return scale === 1 ? f : (f.mul(scale) as unknown as Expr<TFloat, boolean>);
-}
-
-function byListOf(by: string | readonly string[] | undefined, fallback: readonly string[]): readonly string[] {
-  if (by === undefined) return fallback;
-  return Array.isArray(by) ? by.map(ident) : [ident(by as string)];
+function durationMsExpr(
+  col: { cast(type: unknown): Expr<TFloat, boolean> },
+  unit: OtelDurationUnit | undefined,
+  label: string,
+): Expr<TFloat, boolean> {
+  return scaledMsExpr(col, unit, "ns", label);
 }
 
 const TRACE_COLS = "time traceId spanId parentSpanId service spanName duration durationUnit status errorCode";
 const LOG_COLS = "time traceId spanId service severityText severityNumber";
-
-function frameColsOf(frame: AnyFrame): readonly Col[] {
-  return ((frame as unknown as { readonly cols?: readonly Col[] }).cols ?? []);
-}
-
-function hasColNamed(frame: AnyFrame, name: string): boolean {
-  return frameColsOf(frame).some((c) => c.name === name);
-}
-
-function safeRoles(frame: AnyFrame): FrameRoles | undefined {
-  const fn = (frame as unknown as { readonly roles?: () => FrameRoles }).roles;
-  return typeof fn === "function" ? fn.call(frame) : undefined;
-}
-
-function resolveTimeCol(frame: AnyFrame, explicit: string | undefined, fallback: string): string {
-  if (explicit !== undefined) return ident(explicit);
-  const r = safeRoles(frame);
-  if (r?.roles.eventTime !== undefined && (!r.inferred.includes("eventTime") || !hasColNamed(frame, fallback))) {
-    return r.roles.eventTime;
-  }
-  return fallback;
-}
-
-function nonInferredEntityKeys(frame: AnyFrame): readonly string[] | undefined {
-  const r = safeRoles(frame);
-  if (!r?.roles.entityKeys?.length) return undefined;
-  if (r.inferred.includes("entityKeys")) return undefined;
-  return r.roles.entityKeys;
-}
 
 function resolveTraceEntityCols(
   frame: AnyFrame,
@@ -289,124 +425,9 @@ function resolveServiceCol(frame: AnyFrame, explicit: string | undefined, fallba
   return fallback;
 }
 
-function additiveRole(extra?: { readonly unit?: string }): Measure {
-  return Object.freeze({
-    kind: "additive" as const,
-    ...(extra?.unit ? { unit: extra.unit } : {}),
-  });
-}
-
-function nonAdditiveRole(reason: string, unit?: string): Measure {
-  return Object.freeze({
-    kind: "nonAdditive" as const,
-    ...(unit ? { unit } : {}),
-    reason,
-  });
-}
-
-function ratioRole(numerator: string, denominator: string): Measure {
-  return Object.freeze({
-    kind: "ratio" as const,
-    numerator,
-    denominator,
-  });
-}
-
-function withOptionalRoles(frame: Frame<DynamicSchema>, roles: Partial<Roles>): Frame<DynamicSchema> {
-  const fn = (frame as unknown as { withRoles?: (r: unknown) => Frame<DynamicSchema> }).withRoles;
-  return typeof fn === "function" ? fn.call(frame, roles).untyped() : frame;
-}
-
-function requireBool(val: unknown, fallback: boolean, caller: string, field: string): boolean {
-  if (val === undefined) return fallback;
-  if (typeof val !== "boolean") fail("E-TYPE", `${caller}({ ${field} }) must be a boolean, got ${String(val)}.`);
-  return val;
-}
-
-function requireStringList(
-  val: unknown,
-  fallback: readonly string[],
-  caller: string,
-  field: string,
-): readonly string[] {
-  if (val === undefined) return fallback;
-  if (typeof val === "string") {
-    if (!val.length) fail("E-TYPE", `${caller}({ ${field} }) must be a non-empty string.`);
-    return [val];
-  }
-  if (Array.isArray(val)) {
-    if (val.length === 0) fail("E-TYPE", `${caller}({ ${field} }) must be a non-empty array of strings.`);
-    const out: string[] = [];
-    const seen = new Set<string>();
-    for (const item of val) {
-      if (typeof item !== "string" || !item.length) {
-        fail("E-TYPE", `${caller}({ ${field} }) entries must be non-empty strings.`);
-      }
-      if (!seen.has(item)) {
-        seen.add(item);
-        out.push(item);
-      }
-    }
-    return out;
-  }
-  fail("E-TYPE", `${caller}({ ${field} }) must be a string or non-empty array of strings.`);
-}
-
-function requireErrorCode(val: unknown, caller: string): readonly string[] {
-  return requireStringList(val, DEFAULT_ERROR_CODES, caller, "errorCode");
-}
-
 function resolveSpanKinds(val: unknown, caller: string): readonly string[] | "all" {
   if (val === "all") return "all";
   return requireStringList(val, DEFAULT_ENTRY_SPAN_KINDS, caller, "spanKind");
-}
-
-interface QuantileCol {
-  readonly q: number;
-  readonly name: string;
-}
-
-function formatQuantileName(q: number): string {
-  const pct = Math.round(q * 1e6) / 1e4;
-  return `p${String(pct).replace(".", "_")}_ms`;
-}
-
-function resolveQuantiles(
-  rawQuantiles: unknown,
-  rawApprox: unknown,
-  defaultQs: readonly number[],
-  caller: string,
-): { readonly quantiles: readonly QuantileCol[]; readonly approx: boolean } {
-  const approx = requireBool(rawApprox, false, caller, "approx");
-  const qs = rawQuantiles === undefined ? defaultQs : rawQuantiles;
-  if (!Array.isArray(qs) || qs.length === 0) {
-    fail("E-TYPE", `${caller}({ quantiles }) must be a non-empty array of numbers in [0, 1].`);
-  }
-  const seen = new Set<string>();
-  const out: QuantileCol[] = [];
-  for (const q of qs) {
-    if (typeof q !== "number" || !Number.isFinite(q) || q < 0 || q > 1) {
-      fail("E-TYPE", `${caller}({ quantiles }) entries must be finite numbers in [0, 1], got ${String(q)}.`);
-    }
-    const name = formatQuantileName(q);
-    if (seen.has(name)) {
-      fail("E-TYPE", `${caller}({ quantiles }) produced duplicate output column ${JSON.stringify(name)}.`);
-    }
-    seen.add(name);
-    out.push({ q, name });
-  }
-  return { quantiles: out, approx };
-}
-
-function errorPred(
-  r: Readonly<Record<string, unknown>>,
-  statusCol: string,
-  errorCodes: readonly string[],
-): Expr<TBool, boolean> {
-  const col = (r[statusCol] as {
-    cast(type: unknown): { eq(v: string): Expr<TBool, boolean>; isIn(v: readonly string[]): Expr<TBool, boolean> };
-  }).cast(t.String);
-  return errorCodes.length === 1 ? col.eq(errorCodes[0]!) : col.isIn([...errorCodes]);
 }
 
 function notErrorPred(
@@ -470,7 +491,7 @@ export const traceRoles: (opts?: OtelTraceColumns) => ScopedRoles<never> = /* @_
     const spanIdCol = ident(opts.spanId ?? "SpanId");
     const durationCol = ident(opts.duration ?? "Duration");
     const unit = opts.durationUnit ?? "ns";
-    unitScale(unit, "otel.traceRoles");
+    unitScale(unit, "ns", "otel.traceRoles");
     return Object.freeze({
       eventTime: timeCol,
       entityKeys: Object.freeze([traceIdCol, spanIdCol]),
@@ -504,14 +525,24 @@ export const logRoles: (opts?: OtelLogColumns) => ScopedRoles<never> = /* @__PUR
 );
 
 /** Assign a `Float64` millisecond duration column (`duration_ms` by default) from raw span `Duration` (default `ns`). */
-export const withDurationMs: <S extends Schema = DynamicSchema>(opts?: WithDurationMsOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const withDurationMs: <
+  S extends Schema = DynamicSchema,
+  const As extends string = "duration_ms",
+>(
+  opts?: WithDurationMsOptions<As>,
+) => FrameFn<S, PackSingleFloat<S, As>> = /* @__PURE__ */ takes(
   "otel.withDurationMs",
-  "1 duration unit as",
-  <S extends Schema = DynamicSchema>(opts: WithDurationMsOptions = {}): FrameFn<S, DynamicSchema> => {
+  "1 duration durationUnit unit as",
+  <S extends Schema = DynamicSchema, const As extends string = "duration_ms">(
+    opts: WithDurationMsOptions<As> = {},
+  ): FrameFn<S, PackSingleFloat<S, As>> => {
+    if (opts.durationUnit !== undefined && opts.unit !== undefined) {
+      fail("E-TYPE", "otel.withDurationMs() accepts at most one of `durationUnit` or `unit`.");
+    }
     const durationCol = ident(opts.duration ?? "Duration");
     const outCol = ident(opts.as ?? "duration_ms");
-    const unit = opts.unit ?? "ns";
-    unitScale(unit, "otel.withDurationMs");
+    const unit = opts.durationUnit ?? opts.unit ?? "ns";
+    unitScale(unit, "ns", "otel.withDurationMs");
     return ((frame: Frame<S>) => {
       const assigned = (requireFrame(frame, "otel.withDurationMs") as Frame<S>)
         .untyped()
@@ -527,7 +558,7 @@ export const withDurationMs: <S extends Schema = DynamicSchema>(opts?: WithDurat
           ] as const),
         ]),
       });
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, PackSingleFloat<S, As>>;
   },
 );
 
@@ -562,7 +593,7 @@ export const errorSpans: <S extends Schema = DynamicSchema>(opts?: ErrorSpansOpt
     return ((frame: Frame<S>) =>
       (requireFrame(frame, "otel.errorSpans") as Frame<S>)
         .untyped()
-        .filter((r) => errorPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCodes))
+        .filter((r) => errorStatusPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCodes))
         .typed<S>()) as FrameFn<S, S>;
   },
 );
@@ -571,10 +602,12 @@ export const errorSpans: <S extends Schema = DynamicSchema>(opts?: ErrorSpansOpt
  * Filter spans with `duration_ms >= thresholdMs`, attach `duration_ms`, sort slowest-first,
  * and optionally keep top-K per service (`perService`) or overall (`limit`).
  */
-export const slowSpans: <S extends Schema = DynamicSchema>(opts: SlowSpansOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const slowSpans: <S extends Schema = DynamicSchema>(
+  opts: SlowSpansOptions,
+) => FrameFn<S, PackSingleFloat<S, "duration_ms">> = /* @__PURE__ */ takes(
   "otel.slowSpans",
   `1 ${TRACE_COLS} thresholdMs limit perService`,
-  <S extends Schema = DynamicSchema>(opts: SlowSpansOptions): FrameFn<S, DynamicSchema> => {
+  <S extends Schema = DynamicSchema>(opts: SlowSpansOptions): FrameFn<S, PackSingleFloat<S, "duration_ms">> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "otel.slowSpans() takes an options record.");
     if (typeof opts.thresholdMs !== "number" || !Number.isFinite(opts.thresholdMs) || opts.thresholdMs < 0) {
       fail("E-TYPE", `otel.slowSpans({ thresholdMs }) must be a non-negative finite number, got ${String(opts.thresholdMs)}.`);
@@ -587,7 +620,7 @@ export const slowSpans: <S extends Schema = DynamicSchema>(opts: SlowSpansOption
     }
     const durationCol = ident(opts.duration ?? "Duration");
     const unit = opts.durationUnit ?? "ns";
-    unitScale(unit, "otel.slowSpans");
+    unitScale(unit, "ns", "otel.slowSpans");
 
     return ((frame: Frame<S>) => {
       const raw = requireFrame(frame, "otel.slowSpans") as Frame<S>;
@@ -628,7 +661,7 @@ export const slowSpans: <S extends Schema = DynamicSchema>(opts: SlowSpansOption
           ] as const),
         ]),
       });
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, PackSingleFloat<S, "duration_ms">>;
   },
 );
 
@@ -640,15 +673,31 @@ export const slowSpans: <S extends Schema = DynamicSchema>(opts: SlowSpansOption
  * Compute time-bucketed RED metrics (`requests`, `rps`, `errors`, `error_rate`, `avg_ms`, `p50_ms`, `p95_ms`, `p99_ms`)
  * grouped by `[bucket, ...by]` (default `every: "1m"`, `by: ["ServiceName"]`, filtering entry `SpanKind` spans when present).
  */
-export const redMetrics: <S extends Schema = DynamicSchema>(opts?: RedMetricsOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const redMetrics: <
+  S extends Schema = DynamicSchema,
+  const By extends string | readonly string[] | undefined = undefined,
+  const BucketAs extends string = "bucket",
+  const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+  const Service extends string | undefined = undefined,
+>(
+  opts?: RedMetricsOptions<By, BucketAs, Quantiles, Service>,
+) => FrameFn<S, RedMetricsSchema<S, By, BucketAs, Quantiles, Service>> = /* @__PURE__ */ takes(
   "otel.redMetrics",
   `1 ${TRACE_COLS} every tz bucketAs by spanKind spanKindCol quantiles approx`,
-  <S extends Schema = DynamicSchema>(opts: RedMetricsOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const By extends string | readonly string[] | undefined = undefined,
+    const BucketAs extends string = "bucket",
+    const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+    const Service extends string | undefined = undefined,
+  >(
+    opts: RedMetricsOptions<By, BucketAs, Quantiles, Service> = {},
+  ): FrameFn<S, RedMetricsSchema<S, By, BucketAs, Quantiles, Service>> => {
     const durationCol = ident(opts.duration ?? "Duration");
     const statusCol = ident(opts.status ?? "StatusCode");
     const errorCodes = requireErrorCode(opts.errorCode, "otel.redMetrics");
     const unit = opts.durationUnit ?? "ns";
-    unitScale(unit, "otel.redMetrics");
+    unitScale(unit, "ns", "otel.redMetrics");
     const every = opts.every ?? "1m";
     const dur = fixedDuration(every);
     const bucketSeconds = Number(BigInt(dur.ns)) / 1e9;
@@ -657,7 +706,7 @@ export const redMetrics: <S extends Schema = DynamicSchema>(opts?: RedMetricsOpt
     const floorOpts = opts.tz ? { tz: opts.tz } : undefined;
     const explicitKindCol = opts.spanKindCol !== undefined ? ident(opts.spanKindCol) : undefined;
     const spanKinds = resolveSpanKinds(opts.spanKind, "otel.redMetrics");
-    const { quantiles, approx } = resolveQuantiles(opts.quantiles, opts.approx, [0.5, 0.95, 0.99], "otel.redMetrics");
+    const { quantiles, approx } = resolveApproxQuantiles(opts.quantiles, opts.approx, [0.5, 0.95, 0.99], "otel.redMetrics", "_ms");
 
     return ((frame: Frame<S>) => {
       const raw = requireFrame(frame, "otel.redMetrics") as Frame<S>;
@@ -679,13 +728,13 @@ export const redMetrics: <S extends Schema = DynamicSchema>(opts?: RedMetricsOpt
       const out = prepared
         .groupBy(groupKeys as never)
         .agg((r) => {
-          const isErr = errorPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCodes);
+          const isErr = errorStatusPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCodes);
           const d = r[durCol]!.cast(t.Float64);
           const reqs = count();
           const errs = count().where(isErr);
           const qObj: Record<string, unknown> = {};
           for (const qc of quantiles) {
-            qObj[qc.name] = approx ? d.quantile(qc.q, { approx: true }) : d.quantile(qc.q);
+            qObj[qc.label] = approx ? d.quantile(qc.q, { approx: true }) : d.quantile(qc.q);
           }
           return {
             requests: reqs,
@@ -705,11 +754,11 @@ export const redMetrics: <S extends Schema = DynamicSchema>(opts?: RedMetricsOpt
         ["error_rate", ratioRole("errors", "requests")],
         ["avg_ms", nonAdditiveRole("Average span latency cannot be summed or averaged unweighted across buckets.", "ms")],
         ...quantiles.map((qc) =>
-          [qc.name, nonAdditiveRole(`Latency quantile ${qc.name} cannot be summed or averaged across groups.`, "ms")] as const,
+          [qc.label, nonAdditiveRole(`Latency quantile ${qc.label} cannot be summed or averaged across groups.`, "ms")] as const,
         ),
       ];
       return withOptionalRoles(out, { measures: Object.freeze(measures) });
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, RedMetricsSchema<S, By, BucketAs, Quantiles, Service>>;
   },
 );
 
@@ -724,9 +773,12 @@ export const redMetrics: <S extends Schema = DynamicSchema>(opts?: RedMetricsOpt
  */
 export const apdex: (opts: ApdexOptions) => Agg<TFloat, true> = /* @__PURE__ */ takes(
   "otel.apdex",
-  "1 duration targetMs unit status errorCode",
+  "1 duration targetMs durationUnit unit status errorCode",
   (opts: ApdexOptions): Agg<TFloat, true> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "otel.apdex() takes an options record.");
+    if (opts.durationUnit !== undefined && opts.unit !== undefined) {
+      fail("E-TYPE", "otel.apdex() accepts at most one of `durationUnit` or `unit`.");
+    }
     if (typeof opts.targetMs !== "number" || !Number.isFinite(opts.targetMs) || opts.targetMs <= 0) {
       fail("E-TYPE", `otel.apdex({ targetMs }) must be a positive finite number, got ${String(opts.targetMs)}.`);
     }
@@ -740,7 +792,11 @@ export const apdex: (opts: ApdexOptions) => Agg<TFloat, true> = /* @__PURE__ */ 
     ) {
       fail("E-TYPE", "otel.apdex({ status }) must be a bound expression (e.g. r.StatusCode).");
     }
-    const dMs = durationMsExpr(opts.duration as unknown as { cast(type: unknown): Expr<TFloat, boolean> }, opts.unit, "otel.apdex");
+    const dMs = durationMsExpr(
+      opts.duration as unknown as { cast(type: unknown): Expr<TFloat, boolean> },
+      opts.durationUnit ?? opts.unit,
+      "otel.apdex",
+    );
     const errorCodes = requireErrorCode(opts.errorCode, "otel.apdex");
     const okPred = opts.status
       ? notErrorPred({ s: opts.status }, "s", errorCodes)
@@ -761,10 +817,26 @@ export const apdex: (opts: ApdexOptions) => Agg<TFloat, true> = /* @__PURE__ */ 
  * Compute SLO compliance & error budget burn (`total`, `good`, `bad`, `sli`, `error_budget_remaining`, `burn_rate`,
  * plus optional latency `quantiles`) per group (default `by: ["ServiceName"]`, `objective: 0.99`, filtering entry `SpanKind` spans when present).
  */
-export const sloSummary: <S extends Schema = DynamicSchema>(opts?: SloSummaryOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const sloSummary: <
+  S extends Schema = DynamicSchema,
+  const By extends string | readonly string[] | undefined = undefined,
+  const Quantiles extends readonly number[] | undefined = undefined,
+  const Service extends string | undefined = undefined,
+  const Approx extends boolean | undefined = undefined,
+>(
+  opts?: SloSummaryOptions<By, Quantiles, Service, Approx>,
+) => FrameFn<S, SloSummarySchema<S, By, Quantiles, Service, Approx>> = /* @__PURE__ */ takes(
   "otel.sloSummary",
   `1 ${TRACE_COLS} by objective maxLatencyMs spanKind spanKindCol quantiles approx`,
-  <S extends Schema = DynamicSchema>(opts: SloSummaryOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const By extends string | readonly string[] | undefined = undefined,
+    const Quantiles extends readonly number[] | undefined = undefined,
+    const Service extends string | undefined = undefined,
+    const Approx extends boolean | undefined = undefined,
+  >(
+    opts: SloSummaryOptions<By, Quantiles, Service, Approx> = {},
+  ): FrameFn<S, SloSummarySchema<S, By, Quantiles, Service, Approx>> => {
     const objective = opts.objective ?? 0.99;
     if (typeof objective !== "number" || !Number.isFinite(objective) || objective <= 0 || objective >= 1) {
       fail("E-TYPE", `otel.sloSummary({ objective }) must be strictly between 0 and 1, got ${String(objective)}.`);
@@ -776,14 +848,14 @@ export const sloSummary: <S extends Schema = DynamicSchema>(opts?: SloSummaryOpt
     const durationCol = ident(opts.duration ?? "Duration");
     const errorCodes = requireErrorCode(opts.errorCode, "otel.sloSummary");
     const unit = opts.durationUnit ?? "ns";
-    unitScale(unit, "otel.sloSummary");
+    unitScale(unit, "ns", "otel.sloSummary");
     const budget = 1 - objective;
     const explicitKindCol = opts.spanKindCol !== undefined ? ident(opts.spanKindCol) : undefined;
     const spanKinds = resolveSpanKinds(opts.spanKind, "otel.sloSummary");
     const wantQuantiles = opts.quantiles !== undefined || opts.approx !== undefined;
     const { quantiles, approx } = wantQuantiles
-      ? resolveQuantiles(opts.quantiles, opts.approx, [0.95, 0.99], "otel.sloSummary")
-      : { quantiles: [] as readonly QuantileCol[], approx: false };
+      ? resolveApproxQuantiles(opts.quantiles, opts.approx, [0.95, 0.99], "otel.sloSummary", "_ms")
+      : { quantiles: [] as readonly PackQuantileSpec[], approx: false };
 
     return ((frame: Frame<S>) => {
       const raw = requireFrame(frame, "otel.sloSummary") as Frame<S>;
@@ -808,7 +880,7 @@ export const sloSummary: <S extends Schema = DynamicSchema>(opts?: SloSummaryOpt
         if (quantiles.length > 0) {
           const d = durExpr!.cast(t.Float64);
           for (const qc of quantiles) {
-            qObj[qc.name] = approx ? d.quantile(qc.q, { approx: true }) : d.quantile(qc.q);
+            qObj[qc.label] = approx ? d.quantile(qc.q, { approx: true }) : d.quantile(qc.q);
           }
         }
         return { total, good, bad, ...qObj };
@@ -844,11 +916,11 @@ export const sloSummary: <S extends Schema = DynamicSchema>(opts?: SloSummaryOpt
         ["burn_rate", nonAdditiveRole("SLO burn rate is a normalized error ratio and cannot be summed across groups.")],
         ["error_budget_remaining", nonAdditiveRole("Remaining error budget ratio cannot be summed across groups.")],
         ...quantiles.map((qc) =>
-          [qc.name, nonAdditiveRole(`Latency quantile ${qc.name} cannot be summed or averaged across groups.`, "ms")] as const,
+          [qc.label, nonAdditiveRole(`Latency quantile ${qc.label} cannot be summed or averaged across groups.`, "ms")] as const,
         ),
       ];
       return withOptionalRoles(out, { measures: Object.freeze(measures) });
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, SloSummarySchema<S, By, Quantiles, Service, Approx>>;
   },
 );
 
@@ -860,15 +932,22 @@ export const sloSummary: <S extends Schema = DynamicSchema>(opts?: SloSummaryOpt
  * Summarize spans per `TraceId`: `span_count`, `error_spans`, `services`, `trace_start`, `trace_end`,
  * `max_span_ms`, `total_span_ms`, and `has_error`.
  */
-export const traceSummary: <S extends Schema = DynamicSchema>(opts?: TraceSummaryOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const traceSummary: <
+  S extends Schema = DynamicSchema,
+  const TraceId extends string | undefined = undefined,
+>(
+  opts?: TraceSummaryOptions<TraceId>,
+) => FrameFn<S, TraceSummarySchema<S, TraceId>> = /* @__PURE__ */ takes(
   "otel.traceSummary",
   `1 ${TRACE_COLS}`,
-  <S extends Schema = DynamicSchema>(opts: TraceSummaryOptions = {}): FrameFn<S, DynamicSchema> => {
+  <S extends Schema = DynamicSchema, const TraceId extends string | undefined = undefined>(
+    opts: TraceSummaryOptions<TraceId> = {},
+  ): FrameFn<S, TraceSummarySchema<S, TraceId>> => {
     const durationCol = ident(opts.duration ?? "Duration");
     const statusCol = ident(opts.status ?? "StatusCode");
     const errorCodes = requireErrorCode(opts.errorCode, "otel.traceSummary");
     const unit = opts.durationUnit ?? "ns";
-    unitScale(unit, "otel.traceSummary");
+    unitScale(unit, "ns", "otel.traceSummary");
     const durCol = "__otel_dur_ms";
 
     return ((frame: Frame<S>) => {
@@ -885,7 +964,7 @@ export const traceSummary: <S extends Schema = DynamicSchema>(opts?: TraceSummar
         .untyped()
         .groupBy(traceIdCol as never)
         .agg((r) => {
-          const isErr = errorPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCodes);
+          const isErr = errorStatusPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCodes);
           const d = r[durCol]!.cast(t.Float64);
           const errs = count().where(isErr);
           return {
@@ -910,7 +989,7 @@ export const traceSummary: <S extends Schema = DynamicSchema>(opts?: TraceSummar
           ["total_span_ms", additiveRole({ unit: "ms" })],
         ] as const),
       });
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, TraceSummarySchema<S, TraceId>>;
   },
 );
 
@@ -918,10 +997,16 @@ export const traceSummary: <S extends Schema = DynamicSchema>(opts?: TraceSummar
  * Derive a service-to-service dependency graph (`caller`, `callee`, `calls`, `errors`, `error_rate`, `avg_ms`, `p95_ms`)
  * by joining child spans (`ParentSpanId != ''`) to parent spans on `(TraceId, ParentSpanId == SpanId)`.
  */
-export const serviceDependencies: (spans: AnyFrame, opts?: ServiceDependenciesOptions) => Frame<DynamicSchema> = /* @__PURE__ */ takes(
+export const serviceDependencies: <const Quantiles extends readonly number[] = readonly [0.95]>(
+  spans: AnyFrame,
+  opts?: ServiceDependenciesOptions<Quantiles>,
+) => Frame<ServiceDependenciesSchema<Quantiles>> = /* @__PURE__ */ takes(
   "otel.serviceDependencies",
   `2 ${TRACE_COLS} includeSelfCalls quantiles approx`,
-  (spans: AnyFrame, opts: ServiceDependenciesOptions = {}): Frame<DynamicSchema> => {
+  <const Quantiles extends readonly number[] = readonly [0.95]>(
+    spans: AnyFrame,
+    opts: ServiceDependenciesOptions<Quantiles> = {},
+  ): Frame<ServiceDependenciesSchema<Quantiles>> => {
     requireFrame(spans, "otel.serviceDependencies", "spans");
     const { traceIdCol, spanIdCol } = resolveTraceEntityCols(spans, opts.traceId, opts.spanId);
     const parentSpanIdCol = ident(opts.parentSpanId ?? "ParentSpanId");
@@ -930,12 +1015,9 @@ export const serviceDependencies: (spans: AnyFrame, opts?: ServiceDependenciesOp
     const statusCol = ident(opts.status ?? "StatusCode");
     const errorCodes = requireErrorCode(opts.errorCode, "otel.serviceDependencies");
     const unit = opts.durationUnit ?? "ns";
-    unitScale(unit, "otel.serviceDependencies");
-    const includeSelfCalls = opts.includeSelfCalls ?? false;
-    if (typeof includeSelfCalls !== "boolean") {
-      fail("E-TYPE", `otel.serviceDependencies({ includeSelfCalls }) must be a boolean, got ${String(includeSelfCalls)}.`);
-    }
-    const { quantiles, approx } = resolveQuantiles(opts.quantiles, opts.approx, [0.95], "otel.serviceDependencies");
+    unitScale(unit, "ns", "otel.serviceDependencies");
+    const includeSelfCalls = requireBool(opts.includeSelfCalls, false, "otel.serviceDependencies", "includeSelfCalls");
+    const { quantiles, approx } = resolveApproxQuantiles(opts.quantiles, opts.approx, [0.95], "otel.serviceDependencies", "_ms");
 
     const base = (spans as Frame<DynamicSchema>).untyped();
     const children = base
@@ -972,13 +1054,13 @@ export const serviceDependencies: (spans: AnyFrame, opts?: ServiceDependenciesOp
     const out = edges
       .groupBy(["caller", "callee"] as never)
       .agg((r) => {
-        const isErr = errorPred(r as unknown as Readonly<Record<string, unknown>>, "__status", errorCodes);
+        const isErr = errorStatusPred(r as unknown as Readonly<Record<string, unknown>>, "__status", errorCodes);
         const calls = count();
         const errs = count().where(isErr);
         const d = r["__dur_ms"]!.cast(t.Float64);
         const qObj: Record<string, unknown> = {};
         for (const qc of quantiles) {
-          qObj[qc.name] = approx ? d.quantile(qc.q, { approx: true }) : d.quantile(qc.q);
+          qObj[qc.label] = approx ? d.quantile(qc.q, { approx: true }) : d.quantile(qc.q);
         }
         return {
           calls,
@@ -996,10 +1078,10 @@ export const serviceDependencies: (spans: AnyFrame, opts?: ServiceDependenciesOp
       ["error_rate", ratioRole("errors", "calls")],
       ["avg_ms", nonAdditiveRole("Average edge latency cannot be summed or averaged unweighted across edges.", "ms")],
       ...quantiles.map((qc) =>
-        [qc.name, nonAdditiveRole(`Edge latency quantile ${qc.name} cannot be summed or averaged across groups.`, "ms")] as const,
+        [qc.label, nonAdditiveRole(`Edge latency quantile ${qc.label} cannot be summed or averaged across groups.`, "ms")] as const,
       ),
     ];
-    return withOptionalRoles(out, { measures: Object.freeze(measures) });
+    return withOptionalRoles(out, { measures: Object.freeze(measures) }) as unknown as Frame<ServiceDependenciesSchema<Quantiles>>;
   },
 );
 
@@ -1026,10 +1108,24 @@ function logSeverityPreds(r: Readonly<Record<string, unknown>>, sevNumCol?: stri
  * Bucket OpenTelemetry logs over time (`every`, default `"1m"`) and `by` (default `["ServiceName"]`)
  * computing `total_logs`, `error_logs`, `warn_logs`, and `error_rate`.
  */
-export const logSummary: <S extends Schema = DynamicSchema>(opts?: LogSummaryOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const logSummary: <
+  S extends Schema = DynamicSchema,
+  const By extends string | readonly string[] | undefined = undefined,
+  const BucketAs extends string = "bucket",
+  const Service extends string | undefined = undefined,
+>(
+  opts?: LogSummaryOptions<By, BucketAs, Service>,
+) => FrameFn<S, LogSummarySchema<S, By, BucketAs, Service>> = /* @__PURE__ */ takes(
   "otel.logSummary",
   `1 ${LOG_COLS} every tz bucketAs by`,
-  <S extends Schema = DynamicSchema>(opts: LogSummaryOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const By extends string | readonly string[] | undefined = undefined,
+    const BucketAs extends string = "bucket",
+    const Service extends string | undefined = undefined,
+  >(
+    opts: LogSummaryOptions<By, BucketAs, Service> = {},
+  ): FrameFn<S, LogSummarySchema<S, By, BucketAs, Service>> => {
     const sevNumCol = opts.severityText && !opts.severityNumber ? undefined : ident(opts.severityNumber ?? "SeverityNumber");
     const sevTextCol = opts.severityText ? ident(opts.severityText) : undefined;
     const every = opts.every ?? "1m";
@@ -1077,7 +1173,7 @@ export const logSummary: <S extends Schema = DynamicSchema>(opts?: LogSummaryOpt
           ["error_rate", ratioRole("error_logs", "total_logs")],
         ] as const),
       });
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, LogSummarySchema<S, By, BucketAs, Service>>;
   },
 );
 
@@ -1085,16 +1181,21 @@ export const logSummary: <S extends Schema = DynamicSchema>(opts?: LogSummaryOpt
  * Correlate OpenTelemetry `spans` with `logs` by aggregating log counts per `TraceId` (or `(TraceId, SpanId)` when `bySpan: true`)
  * and left-joining `log_count`, `error_log_count`, and `warn_log_count` onto `spans` with `0` defaults.
  */
-export const correlateLogs: (spans: AnyFrame, logs: AnyFrame, opts?: CorrelateLogsOptions) => Frame<DynamicSchema> = /* @__PURE__ */ takes(
+export const correlateLogs: <F extends AnyFrame>(
+  spans: F,
+  logs: AnyFrame,
+  opts?: CorrelateLogsOptions,
+) => Frame<CorrelateLogsSchema<SchemaOfFrame<F>>> = /* @__PURE__ */ takes(
   "otel.correlateLogs",
   "3 bySpan traceId spanId severityNumber severityText logTraceId logSpanId",
-  (spans: AnyFrame, logs: AnyFrame, opts: CorrelateLogsOptions = {}): Frame<DynamicSchema> => {
+  <F extends AnyFrame>(
+    spans: F,
+    logs: AnyFrame,
+    opts: CorrelateLogsOptions = {},
+  ): Frame<CorrelateLogsSchema<SchemaOfFrame<F>>> => {
     requireFrame(spans, "otel.correlateLogs", "spans");
     requireFrame(logs, "otel.correlateLogs", "logs");
-    const bySpan = opts.bySpan ?? false;
-    if (typeof bySpan !== "boolean") {
-      fail("E-TYPE", `otel.correlateLogs({ bySpan }) must be a boolean, got ${String(bySpan)}.`);
-    }
+    const bySpan = requireBool(opts.bySpan, false, "otel.correlateLogs", "bySpan");
     const { traceIdCol: spanTraceCol, spanIdCol } = resolveTraceEntityCols(spans, opts.traceId, opts.spanId);
     const logTraceCol = opts.logTraceId !== undefined ? ident(opts.logTraceId) : spanTraceCol;
     const logSpanCol = opts.logSpanId !== undefined ? ident(opts.logSpanId) : spanIdCol;
@@ -1128,7 +1229,7 @@ export const correlateLogs: (spans: AnyFrame, logs: AnyFrame, opts?: CorrelateLo
       })
       .untyped();
 
-    const joined = (spans as Frame<DynamicSchema>)
+    const joined = (spans as unknown as Frame<DynamicSchema>)
       .untyped()
       .join(logAgg, { on: joinKeys as never, how: "left" })
       .untyped()
@@ -1150,7 +1251,7 @@ export const correlateLogs: (spans: AnyFrame, logs: AnyFrame, opts?: CorrelateLo
         ["error_log_count", logCountMeasure],
         ["warn_log_count", logCountMeasure],
       ] as const),
-    });
+    }) as unknown as Frame<CorrelateLogsSchema<SchemaOfFrame<F>>>;
   },
 );
 

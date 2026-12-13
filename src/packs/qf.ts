@@ -51,7 +51,8 @@ import { Ex, ascSpec, count as countImpl, isDeferred, literal, typeSpec, when as
 import { loadExpr } from "../load.ts";
 import { given, takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
-import { checkNumericExpr, isDecimalCol, requireCol, requireColOrConst, requireFrame, requirePrefix } from "./_cols.ts";
+import { isDecimalCol, requireCol, requireColOrConst, requireFrame, requirePrefix } from "./_cols.ts";
+import { INV_SQRT_2, asFloatExpr, byListOf } from "./_shared.ts";
 import type {
   PackAsofSchema,
   PackAssign,
@@ -543,11 +544,13 @@ export interface CleanVolOptions {
 
 export interface WeightedVegaOptions {
   readonly vega: QfNumInput;
-  /** Option time to expiry in years (or same unit as `fulcrumDays / annualize`). */
+  /** Option time to expiry in years (or same unit as `fulcrumDays / dayCountBasis`). */
   readonly time: QfNumInput;
   /** Fulcrum tenor in days (default `30` days). */
   readonly fulcrumDays?: number;
   /** Days per year matching `time` (default `365`). */
+  readonly dayCountBasis?: number;
+  /** @deprecated Prefer `dayCountBasis`. Days per year matching `time` (default `365`). */
   readonly annualize?: number;
 }
 
@@ -1145,6 +1148,8 @@ export interface StressGridOptions<
   /** FX shock column on `scenarios` as decimal return (e.g. `-0.10`). */
   readonly fxShockPct?: string;
   /** Optional grouping column(s) (e.g. `["scenario"]` or `["scenario", "book"]`) to roll up scenario P&L in one ClickHouse pass. */
+  readonly by?: GroupBy | readonly GroupBy[];
+  /** @deprecated Prefer `by`. Optional grouping column(s) to roll up scenario P&L. */
   readonly groupBy?: GroupBy | readonly GroupBy[];
   /** Output P&L column prefix (default `""`). */
   readonly prefix?: Prefix;
@@ -1208,7 +1213,6 @@ export interface QfNamespace {
 }
 
 const INV_SQRT_2PI = 1 / /* @__PURE__ */ Math.sqrt(2 * Math.PI);
-const INV_SQRT_2 = 1 / Math.SQRT2;
 const TWO_OVER_SQRT_PI = 2 / /* @__PURE__ */ Math.sqrt(Math.PI);
 const SQRT_2_OVER_PI = /* @__PURE__ */ Math.sqrt(2 / Math.PI);
 const PARKINSON_DENOM = 4 * Math.LN2;
@@ -1216,18 +1220,6 @@ const PARKINSON_DENOM = 4 * Math.LN2;
 function f64Lit(n: number): ExprNode {
   if (!Number.isFinite(n)) fail("E-TYPE", `Expected finite numeric constant, got ${String(n)}.`);
   return literal(n, t.Float64).node as unknown as ExprNode;
-}
-
-function asFloatExpr(v: QfNumInput, label: string): QfFloatExpr {
-  if (typeof v === "number") {
-    if (!Number.isFinite(v)) fail("E-TYPE", `${label} must be a finite number, got ${String(v)}.`);
-    return lit(v, t.Float64) as unknown as QfFloatExpr;
-  }
-  if (!v || typeof v !== "object") fail("E-TYPE", `${label} must be a numeric expression or finite number.`);
-  const anyEx = v as unknown as { cast(type: unknown): QfFloatExpr };
-  if (typeof anyEx.cast !== "function") fail("E-TYPE", `${label} must be a numeric expression or finite number.`);
-  checkNumericExpr(v, label);
-  return anyEx.cast(t.Float64);
 }
 
 // ---------------------------------------------------------------------------
@@ -2652,25 +2644,29 @@ export const cleanVol: (opts: CleanVolOptions) => QfFloatExpr = /* @__PURE__ */ 
 );
 
 /**
- * Term-structure-normalized weighted vega: `vega * sqrt((fulcrumDays / annualize) / time)`.
+ * Term-structure-normalized weighted vega: `vega * sqrt((fulcrumDays / dayCountBasis) / time)`.
  * Normalizes vega exposures across maturities to a common fulcrum tenor (default 30d / 365).
  */
 export const weightedVega: (opts: WeightedVegaOptions) => QfFloatExpr = /* @__PURE__ */ takes(
   "qf.weightedVega",
-  "1 vega time fulcrumDays annualize",
+  "1 vega time fulcrumDays dayCountBasis annualize",
   (opts: WeightedVegaOptions): QfFloatExpr => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.weightedVega() takes an options record.");
+    if (opts.dayCountBasis !== undefined && opts.annualize !== undefined) {
+      fail("E-TYPE", "qf.weightedVega() accepts at most one of `dayCountBasis` or `annualize`.");
+    }
     const vega = asFloatExpr(opts.vega, "vega");
     const T = asFloatExpr(opts.time, "time");
     const fulcrumDays = opts.fulcrumDays ?? 30;
     if (typeof fulcrumDays !== "number" || !Number.isFinite(fulcrumDays) || fulcrumDays <= 0) {
       fail("E-TYPE", `qf.weightedVega({ fulcrumDays }) must be a positive finite number, got ${String(fulcrumDays)}.`);
     }
-    const annualize = opts.annualize ?? 365;
-    if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
-      fail("E-TYPE", `qf.weightedVega({ annualize }) must be a positive finite number, got ${String(annualize)}.`);
+    const basis = opts.dayCountBasis ?? opts.annualize ?? 365;
+    if (typeof basis !== "number" || !Number.isFinite(basis) || basis <= 0) {
+      const optName = opts.dayCountBasis !== undefined ? "dayCountBasis" : "annualize";
+      fail("E-TYPE", `qf.weightedVega({ ${optName} }) must be a positive finite number, got ${String(basis)}.`);
     }
-    const fulcrumT = fulcrumDays / annualize;
+    const fulcrumT = fulcrumDays / basis;
     return when([[T.gt(0), vega.mul(lit(fulcrumT, t.Float64).div(T).sqrt())]], null) as unknown as QfFloatExpr;
   },
 );
@@ -3635,8 +3631,11 @@ export const yieldButterfly: (opts: CurveButterflyOptions) => CurveButterflyResu
 );
 
 /**
- * Alias for `yieldButterfly()` retained for backward compatibility: computes yield-curve `{ slope, butterfly }`
- * defaulting to rates-desk `convention: "belly"` (`2 * belly - (short + long)`), or `convention: "wings"` (`short - 2 * belly + long`).
+ * Rates-desk yield-curve butterfly spread (preferred domain-qualified alias: `yieldButterfly()`):
+ * computes `{ slope, butterfly }` from `{ short, belly, long }` defaulting to `convention: "belly"`
+ * (`2 * belly - (short + long)`), or `convention: "wings"` (`short - 2 * belly + long`).
+ * Note: `@chdf/chdf/packs/futures` also exports a futures-curve `curveButterfly` (alias of
+ * `futures.futuresButterfly`) taking `{ front, belly, back }` and defaulting to `"wings"`.
  */
 export const curveButterfly: (opts: CurveButterflyOptions) => CurveButterflyResult = yieldButterfly;
 
@@ -5607,7 +5606,7 @@ export const mertonInvert: <
 /**
  * Declarative multi-asset scenario stress harness (`spec/financial-packs.md §3.3`, decision 0132):
  * cross-joins a `holdings` frame against a `scenarios` frame in one ClickHouse pass and computes per-holding
- * (or `groupBy`-aggregated) Taylor P&L decomposition:
+ * (or `by`-aggregated, deprecated alias `groupBy`) Taylor P&L decomposition:
  * - `<prefix>rate_pnl = -dv01 * rateShockBps + 0.5 * convexity * marketValue * (rateShockBps / 10000)^2`
  * - `<prefix>credit_pnl = -cs01 * spreadShockBps` (or `-spreadDuration * marketValue * (spreadShockBps / 10000)`)
  * - `<prefix>equity_pnl = delta * marketValue * equityShockPct + 0.5 * gamma * marketValue * equityShockPct^2`
@@ -5627,7 +5626,7 @@ export const stressGrid: <
   opts?: StressGridOptions<GroupBy, Prefix, RS>,
 ) => Frame<StressGridSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, GroupBy, Prefix, RS>> = /* @__PURE__ */ takes(
   "qf.stressGrid",
-  "3 scenario marketValue notional dv01 convexity cs01 spreadDuration delta gamma vega fxExposure rateShockBps spreadShockBps equityShockPct volShockPts fxShockPct groupBy prefix suffix",
+  "3 scenario marketValue notional dv01 convexity cs01 spreadDuration delta gamma vega fxExposure rateShockBps spreadShockBps equityShockPct volShockPts fxShockPct by groupBy prefix suffix",
   <
     L extends AnyFrame,
     R extends AnyFrame,
@@ -5642,6 +5641,9 @@ export const stressGrid: <
     requireFrame(holdings, "qf.stressGrid", "holdings");
     requireFrame(scenarios, "qf.stressGrid", "scenarios");
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.stressGrid() takes an options record.");
+    if (opts.by !== undefined && opts.groupBy !== undefined) {
+      fail("E-TYPE", "qf.stressGrid() accepts at most one of `by` or `groupBy`.");
+    }
     if (opts.marketValue !== undefined && opts.notional !== undefined) {
       fail("E-TYPE", "qf.stressGrid() accepts at most one of `marketValue` or `notional`.");
     }
@@ -5672,12 +5674,7 @@ export const stressGrid: <
       );
     }
 
-    const groupByList =
-      opts.groupBy === undefined
-        ? []
-        : Array.isArray(opts.groupBy)
-          ? opts.groupBy.map(ident)
-          : [ident(opts.groupBy as string)];
+    const groupByList = byListOf((opts.by ?? opts.groupBy) as string | readonly string[] | undefined);
     const prefix = requirePrefix(opts.prefix, "qf.stressGrid");
     const suffix = opts.suffix ?? "_scenario";
 
@@ -5824,7 +5821,8 @@ export const stressGrid: <
       .untyped();
 
     if (groupByList.length > 0) {
-      for (const c of groupByList) requireCol(grid, c, { caller: "qf.stressGrid", label: "groupBy" });
+      const grpLabel = opts.by !== undefined ? "by" : "groupBy";
+      for (const c of groupByList) requireCol(grid, c, { caller: "qf.stressGrid", label: grpLabel });
       grid = grid
         .groupBy(groupByList as never)
         .agg((r) => ({
