@@ -10,12 +10,14 @@ import type {
   Frame,
   Joined,
   Schema,
+  Simplify,
   TAny,
   TBool,
   TDecimal,
   TFloat,
   TInt,
   TStr,
+  TTime,
   Typed,
 } from "../../spec/contracts.ts";
 
@@ -34,8 +36,19 @@ export type PackFloatExpr = Expr<TFloat, boolean>;
 /** Any row string expression (including hinted strings) or `TAny`. */
 export type PackStrExpr = Typed<"row", TStr | TAny, boolean>;
 
+/** Supported telemetry/duration counter units (`"ns" | "us" | "ms" | "s"`). */
+export type PackDurationUnit = "ns" | "us" | "ms" | "s";
+
 /** Extracts the static schema `S` from a `Frame<S>`, degrading to `DynamicSchema` for `AnyFrame`. */
 export type SchemaOfFrame<F> = F extends Frame<infer S> ? S : DynamicSchema;
+
+/** Unpacks a single string or readonly string array option into a union of column name keys. */
+export type KeysOf<K extends string | readonly string[] | undefined> =
+  K extends readonly (infer E extends string)[]
+    ? E
+    : K extends string
+      ? K
+      : never;
 
 /** Preserves static schema `S` while adding/replacing `Added`; degrades to `DynamicSchema` only when `S` is dynamic. */
 export type PackAssign<S extends Schema, Added extends Schema> =
@@ -86,3 +99,68 @@ export type PackAsofSchema<
       : string extends RS
         ? DynamicSchema
         : AsSchema<Joined<L, R, On, How, RS>>;
+
+/** Maps common numeric quantile literals (`0.5`, `0.95`, `0.99`, etc.) to their ClickHouse column suffix cleanly. */
+export type QuantilePctName<Q extends number> =
+  Q extends 0 ? "0" :
+  Q extends 1 ? "100" :
+  Q extends 0.01 ? "1" :
+  Q extends 0.05 ? "5" :
+  Q extends 0.1 ? "10" :
+  Q extends 0.25 ? "25" :
+  Q extends 0.5 ? "50" :
+  Q extends 0.75 ? "75" :
+  Q extends 0.9 ? "90" :
+  Q extends 0.95 ? "95" :
+  Q extends 0.99 ? "99" :
+  Q extends 0.999 ? "99_9" :
+  string;
+
+/** Builds nullable `Float64` quantile column entries for literal quantile arrays, or `Record<string, ColType<TFloat, true>>` if dynamic. */
+export type QuantileCols<
+  Qs extends readonly number[],
+  Prefix extends string = "p",
+  Suffix extends string = "",
+> = [Qs[number]] extends [never]
+  ? {}
+  : string extends QuantilePctName<Qs[number]>
+    ? { readonly [k: string]: ColType<TFloat, true> }
+    : string extends Prefix
+      ? { readonly [k: string]: ColType<TFloat, true> }
+      : string extends Suffix
+        ? { readonly [k: string]: ColType<TFloat, true> }
+        : { readonly [K in `${Prefix}${QuantilePctName<Qs[number]>}${Suffix}`]: ColType<TFloat, true> };
+
+/** Resolves a grouped aggregate output schema from `Keys` picked from `S` (with `FallbackCol` when missing) plus `Added`. */
+export type PackAggSchema<
+  S extends Schema,
+  Keys extends string,
+  Added extends Schema,
+  FallbackCol extends ColType = ColType<TAny, true>,
+> = string extends keyof S
+  ? DynamicSchema
+  : string extends Keys
+    ? DynamicSchema
+    : string extends keyof Added
+      ? DynamicSchema
+      : AsSchema<
+          Simplify<
+            {
+              readonly [K in Keys | keyof Added]: K extends keyof Added
+                ? Added[K]
+                : K extends keyof S
+                  ? S[K]
+                  : FallbackCol;
+            }
+          >
+        >;
+
+/** Helper type preserving `ColType<TTime, false>` bucket column when `Every` is definitely provided. */
+export type OptionalBucketCol<Every, BucketAs extends string = "bucket"> =
+  [Every] extends [undefined]
+    ? {}
+    : undefined extends Every
+      ? { readonly [k: string]: ColType<TTime, false> }
+      : string extends BucketAs
+        ? { readonly [k: string]: ColType<TTime, false> }
+        : { readonly [K in BucketAs]: ColType<TTime, false> };

@@ -45,7 +45,8 @@ import { fail } from "../errors.ts";
 import { ascSpec, descSpec, literal, ranking, when as whenImpl } from "../expr.ts";
 import { takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
-import { checkNumericExpr, requireCol, requireFrame, requirePrefix } from "./_cols.ts";
+import { requireCol, requireFrame, requirePrefix } from "./_cols.ts";
+import { INV_SQRT_2, asFloatExpr, byListOf } from "./_shared.ts";
 import type {
   PackAssign,
   PackFloatExpr,
@@ -62,7 +63,6 @@ const when = whenImpl as unknown as typeof C.when;
 const asc = ascSpec as unknown as typeof C.asc;
 const desc = descSpec as unknown as typeof C.desc;
 const rowNumber = (options?: unknown) => ranking("rowNumber", options);
-const INV_SQRT_2 = 1 / Math.SQRT2;
 
 export type FuturesIntExpr = PackIntExpr;
 export type FuturesNumExpr = PackNumExpr;
@@ -551,27 +551,6 @@ export interface FuturesNamespace {
 }
 
 // ---------------------------------------------------------------------------
-// Pure Core IR Internal Helpers (zero `fn.*` escape hatches)
-// ---------------------------------------------------------------------------
-
-function asFloatExpr(v: FuturesNumInput, label: string): FuturesFloatExpr {
-  if (typeof v === "number") {
-    if (!Number.isFinite(v)) fail("E-TYPE", `${label} must be a finite number, got ${String(v)}.`);
-    return lit(v, t.Float64) as unknown as FuturesFloatExpr;
-  }
-  if (!v || typeof v !== "object") fail("E-TYPE", `${label} must be a numeric expression or finite number.`);
-  const anyEx = v as unknown as { cast(type: unknown): FuturesFloatExpr };
-  if (typeof anyEx.cast !== "function") fail("E-TYPE", `${label} must be a numeric expression or finite number.`);
-  checkNumericExpr(v, label);
-  return anyEx.cast(t.Float64);
-}
-
-function byListOf(by: string | readonly string[] | undefined): readonly string[] {
-  if (by === undefined) return [];
-  return Array.isArray(by) ? by.map(ident) : [ident(by as string)];
-}
-
-// ---------------------------------------------------------------------------
 // 1. Curve Economics & Storage (spec/financial-packs.md §5.1)
 // ---------------------------------------------------------------------------
 
@@ -715,8 +694,10 @@ export const futuresButterfly: (opts: CurveButterflyOptions) => FuturesFloatExpr
 );
 
 /**
- * Alias for `futuresButterfly()` retained for backward compatibility: computes 3-leg futures curve butterfly
- * defaulting to `convention: "wings"` (`front - 2 * belly + back`), or `convention: "belly"` (`2 * belly - (front + back)`).
+ * Futures-curve butterfly spread (preferred domain-qualified alias: `futuresButterfly()`):
+ * computes 3-leg `{ front, belly, back }` defaulting to `convention: "wings"` (`front - 2 * belly + back`),
+ * or `convention: "belly"` (`2 * belly - (front + back)`). Note: `@chdf/chdf/packs/qf` also exports a rates-desk
+ * `curveButterfly` (alias of `qf.yieldButterfly`) taking `{ short, belly, long }` and defaulting to `"belly"`.
  */
 export const curveButterfly: (opts: CurveButterflyOptions) => FuturesFloatExpr = futuresButterfly;
 

@@ -21,26 +21,50 @@
 import type * as C from "../../spec/contracts.ts";
 import type {
   AnyFrame,
+  AsSchema,
+  ColType,
+  CountCol,
   DynamicSchema,
   Expr,
   FixedDurationInput,
   Frame,
   FrameFn,
-  FrameRoles,
-  Measure,
   Schema,
+  Simplify,
+  SumCol,
   TBool,
+  TFloat,
+  TInt,
+  TStr,
   TypeSpecs,
 } from "../../spec/contracts.ts";
 import { ident } from "../classify.ts";
 import { fail } from "../errors.ts";
 import { ago as agoImpl, ascSpec, count as countImpl, descSpec, literal, now as nowImpl, relativeDate, when as whenImpl, zoneOf } from "../expr.ts";
-import type { Col } from "../sql.ts";
 import { takes } from "../takes.ts";
-import { t as tImpl } from "../types.ts";
-import type { RType } from "../types.ts";
+import { t as tImpl, type RType } from "../types.ts";
 import { fixedDuration } from "../value.ts";
 import { requireCol, requireFrame } from "./_cols.ts";
+import {
+  DAY_NS,
+  additiveRole,
+  dedupeCols,
+  frameColsOf,
+  nonAdditiveRole,
+  optionalCol,
+  ratioRole,
+  requireBool,
+  requireNonNegNumber,
+  requireOptionalString,
+  requirePositiveInt,
+  requirePositiveWindow,
+  requireTemporalCol,
+  resolveApproxQuantiles,
+  resolveSingleEntityCol,
+  resolveTimeCol,
+  sortBySpecs,
+} from "./_shared.ts";
+import type { KeysOf, PackAggSchema, QuantileCols } from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const count = countImpl as unknown as typeof C.count;
@@ -50,7 +74,6 @@ const asc = ascSpec as unknown as typeof C.asc;
 const desc = descSpec as unknown as typeof C.desc;
 const ago = agoImpl as unknown as typeof C.ago;
 const now = nowImpl as unknown as typeof C.now;
-const DAY_NS = 86_400_000_000_000n;
 const HOUR_NS = 3_600_000_000_000n;
 
 // ---------------------------------------------------------------------------
@@ -66,13 +89,18 @@ export type QueryLogSortMetric =
   | "p95_ms"
   | "peak_memory_bytes";
 
-export interface QueryLogSummaryOptions {
+export interface QueryLogSummaryOptions<
+  By extends "hash" | "chdf" | "user" | string | readonly string[] = "hash",
+  Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+  Hash extends string = "normalized_query_hash",
+  User extends string | undefined = undefined,
+> {
   /** Optional relative lookback window (e.g. `"1h"`, `"24h"`, `"7d"`) applied to `event_time >= ago(window)` (and `event_date` primary-key pruning when present). */
   readonly window?: FixedDurationInput;
   /** Restrict to chdf-issued queries whose `log_comment` starts with `"chdf:"` (default `false`). */
   readonly chdfOnly?: boolean;
   /** Grouping preset (`"hash"` -> `normalized_query_hash`, `"chdf"` -> extracted `chdf_plan_hash`, `"user"` -> `user`) or custom column(s). Default `"hash"`. */
-  readonly by?: "hash" | "chdf" | "user" | string | readonly string[];
+  readonly by?: By;
   /** Ranking metric sorted descending (default `"total_duration_ms"`). */
   readonly sortBy?: QueryLogSortMetric;
   /** Optional positive integer row limit. */
@@ -86,7 +114,7 @@ export interface QueryLogSummaryOptions {
   /** Date column used for primary-key pruning alongside `window` (defaults to `"event_date"` when present on schema). */
   readonly eventDate?: string;
   /** Duration quantiles in `[0, 1]` to compute (default `[0.5, 0.95, 0.99]`). */
-  readonly quantiles?: readonly number[];
+  readonly quantiles?: Quantiles;
   /** When `true`, uses ClickHouse approximate quantiles (`quantile(..., { approx: true })`). */
   readonly approx?: boolean;
   /** Query log event type column name (default `"type"`). */
@@ -94,7 +122,7 @@ export interface QueryLogSummaryOptions {
   /** Query timestamp column name (default `"event_time"`, or annotated `eventTime` role). */
   readonly time?: string;
   /** Normalized query hash column name (default `"normalized_query_hash"`). */
-  readonly hash?: string;
+  readonly hash?: Hash;
   /** Query duration in milliseconds column name (default `"query_duration_ms"`). */
   readonly durationMs?: string;
   /** Rows read column name (default `"read_rows"`). */
@@ -104,14 +132,24 @@ export interface QueryLogSummaryOptions {
   /** Memory usage bytes column name (default `"memory_usage"`). */
   readonly memoryUsage?: string;
   /** Query user column name (default `"user"`). */
-  readonly user?: string;
+  readonly user?: User;
   /** Query `log_comment` column name (default `"log_comment"`). */
   readonly logComment?: string;
   /** Exception code column name (defaults to `"exception_code"` when present on schema). */
   readonly exceptionCode?: string;
 }
 
-export interface SlowQueriesOptions {
+export interface SlowQueriesOptions<
+  Time extends string | undefined = undefined,
+  QueryId extends string = "query_id",
+  User extends string | undefined = undefined,
+  DurationMs extends string = "query_duration_ms",
+  ReadRows extends string = "read_rows",
+  ReadBytes extends string = "read_bytes",
+  MemoryUsage extends string = "memory_usage",
+  LogComment extends string = "log_comment",
+  Query extends string = "query",
+> {
   /** Minimum `query_duration_ms` threshold (defaults to `1000` when neither `minReadRows` nor `minMemoryBytes` is set). */
   readonly thresholdMs?: number;
   /** Optional minimum `read_rows` threshold (OR-combined with any other explicit threshold). */
@@ -133,18 +171,28 @@ export interface SlowQueriesOptions {
   /** Optional positive integer row limit. */
   readonly limit?: number;
   readonly type?: string;
-  readonly time?: string;
-  readonly queryId?: string;
-  readonly user?: string;
-  readonly durationMs?: string;
-  readonly readRows?: string;
-  readonly readBytes?: string;
-  readonly memoryUsage?: string;
-  readonly logComment?: string;
-  readonly query?: string;
+  readonly time?: Time;
+  readonly queryId?: QueryId;
+  readonly user?: User;
+  readonly durationMs?: DurationMs;
+  readonly readRows?: ReadRows;
+  readonly readBytes?: ReadBytes;
+  readonly memoryUsage?: MemoryUsage;
+  readonly logComment?: LogComment;
+  readonly query?: Query;
 }
 
-export interface FullScanQueriesOptions {
+export interface FullScanQueriesOptions<
+  Time extends string | undefined = undefined,
+  QueryId extends string = "query_id",
+  User extends string | undefined = undefined,
+  DurationMs extends string = "query_duration_ms",
+  ReadRows extends string = "read_rows",
+  ResultRows extends string = "result_rows",
+  ReadBytes extends string = "read_bytes",
+  LogComment extends string = "log_comment",
+  Query extends string = "query",
+> {
   /** Minimum `read_rows` to flag as a large scan (default `100000`). */
   readonly minReadRows?: number;
   /** Maximum `result_rows / read_rows` selectivity ratio in `(0, 1]` (default `0.01`). */
@@ -164,18 +212,21 @@ export interface FullScanQueriesOptions {
   /** Optional positive integer row limit. */
   readonly limit?: number;
   readonly type?: string;
-  readonly time?: string;
-  readonly queryId?: string;
-  readonly user?: string;
-  readonly durationMs?: string;
-  readonly readRows?: string;
-  readonly readBytes?: string;
-  readonly resultRows?: string;
-  readonly logComment?: string;
-  readonly query?: string;
+  readonly time?: Time;
+  readonly queryId?: QueryId;
+  readonly user?: User;
+  readonly durationMs?: DurationMs;
+  readonly readRows?: ReadRows;
+  readonly readBytes?: ReadBytes;
+  readonly resultRows?: ResultRows;
+  readonly logComment?: LogComment;
+  readonly query?: Query;
 }
 
-export interface PartHealthOptions {
+export interface PartHealthOptions<
+  Db extends string = "database",
+  Tbl extends string = "table",
+> {
   /** Optional database name filter (e.g. `"default"`). */
   readonly database?: string;
   /** Active-part threshold flagging `part_explosion_warning` (default `300`). */
@@ -184,8 +235,8 @@ export interface PartHealthOptions {
   readonly onlyWarnings?: boolean;
   /** Optional positive integer row limit. */
   readonly limit?: number;
-  readonly databaseCol?: string;
-  readonly tableCol?: string;
+  readonly databaseCol?: Db;
+  readonly tableCol?: Tbl;
   readonly activeCol?: string;
   readonly rowsCol?: string;
   readonly bytesOnDiskCol?: string;
@@ -193,7 +244,12 @@ export interface PartHealthOptions {
   readonly partTypeCol?: string;
 }
 
-export interface ColumnCompressionOptions {
+export interface ColumnCompressionOptions<
+  Db extends string = "database",
+  Tbl extends string = "table",
+  Name extends string | undefined = undefined,
+  Type extends string = "type",
+> {
   /** Optional database name filter. */
   readonly database?: string;
   /** Optional table name filter. */
@@ -202,15 +258,23 @@ export interface ColumnCompressionOptions {
   readonly minBytes?: number;
   /** Optional positive integer row limit. */
   readonly limit?: number;
-  readonly databaseCol?: string;
-  readonly tableCol?: string;
-  readonly nameCol?: string;
-  readonly typeCol?: string;
+  readonly databaseCol?: Db;
+  readonly tableCol?: Tbl;
+  readonly nameCol?: Name;
+  readonly typeCol?: Type;
   readonly compressedBytesCol?: string;
   readonly uncompressedBytesCol?: string;
 }
 
-export interface StuckMutationsOptions {
+export interface StuckMutationsOptions<
+  Db extends string = "database",
+  Tbl extends string = "table",
+  MutId extends string = "mutation_id",
+  CreateTime extends string | undefined = undefined,
+  PartsToDo extends string = "parts_to_do",
+  FailReason extends string = "latest_fail_reason",
+  Cmd extends string = "command",
+> {
   /** Optional database name filter. */
   readonly database?: string;
   /** Return only mutations with a non-empty `latest_fail_reason` (default `false`). */
@@ -219,17 +283,26 @@ export interface StuckMutationsOptions {
   readonly minAgeSeconds?: number;
   /** Optional positive integer row limit. */
   readonly limit?: number;
-  readonly databaseCol?: string;
-  readonly tableCol?: string;
-  readonly mutationIdCol?: string;
-  readonly commandCol?: string;
-  readonly createTimeCol?: string;
-  readonly partsToDoCol?: string;
+  readonly databaseCol?: Db;
+  readonly tableCol?: Tbl;
+  readonly mutationIdCol?: MutId;
+  readonly commandCol?: Cmd;
+  readonly createTimeCol?: CreateTime;
+  readonly partsToDoCol?: PartsToDo;
   readonly isDoneCol?: string;
-  readonly latestFailReasonCol?: string;
+  readonly latestFailReasonCol?: FailReason;
 }
 
-export interface ActiveMergesOptions {
+export interface ActiveMergesOptions<
+  Db extends string = "database",
+  Tbl extends string = "table",
+  Elapsed extends string = "elapsed",
+  Progress extends string = "progress",
+  NumParts extends string = "num_parts",
+  CompBytes extends string = "total_size_bytes_compressed",
+  Mem extends string = "memory_usage",
+  IsMut extends string = "is_mutation",
+> {
   /** Optional database name filter. */
   readonly database?: string;
   /** Optional table name filter. */
@@ -240,15 +313,242 @@ export interface ActiveMergesOptions {
   readonly minElapsed?: number;
   /** Optional positive integer row limit. */
   readonly limit?: number;
-  readonly databaseCol?: string;
-  readonly tableCol?: string;
-  readonly elapsedCol?: string;
-  readonly progressCol?: string;
-  readonly numPartsCol?: string;
-  readonly totalSizeBytesCol?: string;
-  readonly memoryUsageCol?: string;
-  readonly isMutationCol?: string;
+  readonly databaseCol?: Db;
+  readonly tableCol?: Tbl;
+  readonly elapsedCol?: Elapsed;
+  readonly progressCol?: Progress;
+  readonly numPartsCol?: NumParts;
+  readonly totalSizeBytesCol?: CompBytes;
+  readonly memoryUsageCol?: Mem;
+  readonly isMutationCol?: IsMut;
 }
+
+type OpsOptionalDefaultKey<S extends Schema, Explicit extends string | undefined, Fallback extends string> =
+  [Explicit] extends [undefined]
+    ? Fallback extends keyof S
+      ? Fallback
+      : string
+    : [Explicit] extends [string]
+      ? Explicit
+      : string;
+
+type OpsColStatus<S extends Schema, K extends string> =
+  string extends K ? "ERR" : K extends keyof S ? "OK" : "ERR";
+
+type OpsSelectSchema<S extends Schema, Map extends Record<string, string>> =
+  string extends keyof S
+    ? DynamicSchema
+    : "ERR" extends OpsColStatus<S, Map[keyof Map]>
+      ? DynamicSchema
+      : AsSchema<Simplify<{ readonly [Out in keyof Map]: S[Extract<Map[Out], keyof S>] }>>;
+
+type ColumnCompressionNameKey<S extends Schema, Name extends string | undefined> =
+  [Name] extends [undefined]
+    ? ("column_data_compressed_bytes" | "column" | "active") extends keyof S
+      ? "column"
+      : "name"
+    : [Name] extends [string]
+      ? Name
+      : string;
+
+type QueryLogMetrics<Quantiles extends readonly number[]> = {
+  readonly executions: CountCol;
+  readonly total_duration_ms: ColType<TFloat, false>;
+} & QuantileCols<Quantiles, "p", "_ms"> & {
+  readonly total_read_rows: ColType<TFloat, false>;
+  readonly total_read_bytes: ColType<TFloat, false>;
+  readonly peak_memory_bytes: ColType<TFloat, true>;
+  readonly error_count: CountCol;
+  readonly avg_read_rows: ColType<TFloat, false>;
+  readonly error_rate: ColType<TFloat, false>;
+};
+
+export type QueryLogSummarySchema<
+  S extends Schema,
+  By extends "hash" | "chdf" | "user" | string | readonly string[] = "hash",
+  Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+  Hash extends string = "normalized_query_hash",
+  User extends string | undefined = undefined,
+> = [By] extends ["chdf"]
+  ? PackAggSchema<
+      S,
+      never,
+      { readonly chdf_plan_hash: ColType<TStr, true> } & QueryLogMetrics<Quantiles>
+    >
+  : [By] extends ["hash"]
+    ? PackAggSchema<S, Hash, QueryLogMetrics<Quantiles>, ColType<TInt<64, false>, false>>
+    : [By] extends ["user"]
+      ? PackAggSchema<
+          S,
+          OpsOptionalDefaultKey<S, User, "user">,
+          QueryLogMetrics<Quantiles>,
+          ColType<TStr, false>
+        >
+      : PackAggSchema<S, KeysOf<By>, QueryLogMetrics<Quantiles>, ColType<TStr, false>>;
+
+export type SlowQueriesSchema<
+  S extends Schema,
+  Time extends string | undefined = undefined,
+  QueryId extends string = "query_id",
+  User extends string | undefined = undefined,
+  DurationMs extends string = "query_duration_ms",
+  ReadRows extends string = "read_rows",
+  ReadBytes extends string = "read_bytes",
+  MemoryUsage extends string = "memory_usage",
+  LogComment extends string = "log_comment",
+  Query extends string = "query",
+> = OpsSelectSchema<
+  S,
+  {
+    readonly event_time: OpsOptionalDefaultKey<S, Time, "event_time">;
+    readonly query_id: QueryId;
+    readonly user: OpsOptionalDefaultKey<S, User, "user">;
+    readonly query_duration_ms: DurationMs;
+    readonly read_rows: ReadRows;
+    readonly read_bytes: ReadBytes;
+    readonly memory_usage: MemoryUsage;
+    readonly log_comment: LogComment;
+    readonly query: Query;
+  }
+>;
+
+export type FullScanQueriesSchema<
+  S extends Schema,
+  Time extends string | undefined = undefined,
+  QueryId extends string = "query_id",
+  User extends string | undefined = undefined,
+  DurationMs extends string = "query_duration_ms",
+  ReadRows extends string = "read_rows",
+  ResultRows extends string = "result_rows",
+  ReadBytes extends string = "read_bytes",
+  LogComment extends string = "log_comment",
+  Query extends string = "query",
+> = OpsSelectSchema<
+  S,
+  {
+    readonly event_time: OpsOptionalDefaultKey<S, Time, "event_time">;
+    readonly query_id: QueryId;
+    readonly user: OpsOptionalDefaultKey<S, User, "user">;
+    readonly query_duration_ms: DurationMs;
+    readonly read_rows: ReadRows;
+    readonly result_rows: ResultRows;
+    readonly read_bytes: ReadBytes;
+    readonly log_comment: LogComment;
+    readonly query: Query;
+  }
+> extends infer P extends Schema
+  ? string extends keyof P
+    ? DynamicSchema
+    : AsSchema<
+        Simplify<
+          P & {
+            readonly selectivity: ColType<TFloat, false>;
+            readonly scan_ratio: ColType<TFloat, false>;
+          }
+        >
+      >
+  : DynamicSchema;
+
+type OpsSumCol<S extends Schema, K extends string> = K extends keyof S ? SumCol<S, K> : ColType<TInt<64, false>, false>;
+
+type ColumnCompressionCompKey<S extends Schema> =
+  ("column_data_compressed_bytes" | "column" | "active") extends keyof S
+    ? "column_data_compressed_bytes"
+    : "data_compressed_bytes";
+
+type ColumnCompressionUncompKey<S extends Schema> =
+  ("column_data_compressed_bytes" | "column" | "active") extends keyof S
+    ? "column_data_uncompressed_bytes"
+    : "data_uncompressed_bytes";
+
+export type PartHealthSchema<
+  S extends Schema,
+  Db extends string = "database",
+  Tbl extends string = "table",
+> = PackAggSchema<
+  S,
+  Db | Tbl,
+  {
+    readonly active_parts: CountCol;
+    readonly total_rows: OpsSumCol<S, "rows">;
+    readonly bytes_on_disk: OpsSumCol<S, "bytes_on_disk">;
+    readonly uncompressed_bytes: OpsSumCol<S, "data_uncompressed_bytes">;
+    readonly compact_parts: CountCol;
+    readonly wide_parts: CountCol;
+    readonly compression_ratio: ColType<TFloat, false>;
+    readonly avg_rows_per_part: ColType<TFloat, false>;
+    readonly part_explosion_warning: ColType<TBool, false>;
+  },
+  ColType<TStr, false>
+>;
+
+export type ColumnCompressionSchema<
+  S extends Schema,
+  Db extends string = "database",
+  Tbl extends string = "table",
+  Name extends string | undefined = undefined,
+  Type extends string = "type",
+> = PackAggSchema<
+  S,
+  Db | Tbl | ColumnCompressionNameKey<S, Name> | Type,
+  {
+    readonly data_compressed_bytes: OpsSumCol<S, ColumnCompressionCompKey<S>>;
+    readonly data_uncompressed_bytes: OpsSumCol<S, ColumnCompressionUncompKey<S>>;
+    readonly compression_ratio: ColType<TFloat, false>;
+    readonly pct_of_table_bytes: ColType<TFloat, false>;
+  },
+  ColType<TStr, false>
+>;
+
+export type StuckMutationsSchema<
+  S extends Schema,
+  Db extends string = "database",
+  Tbl extends string = "table",
+  MutId extends string = "mutation_id",
+  CreateTime extends string | undefined = undefined,
+  PartsToDo extends string = "parts_to_do",
+  FailReason extends string = "latest_fail_reason",
+  Cmd extends string = "command",
+> = OpsSelectSchema<
+  S,
+  {
+    readonly database: Db;
+    readonly table: Tbl;
+    readonly mutation_id: MutId;
+    readonly create_time: OpsOptionalDefaultKey<S, CreateTime, "create_time">;
+    readonly parts_to_do: PartsToDo;
+    readonly latest_fail_reason: FailReason;
+    readonly command: Cmd;
+  }
+> extends infer P extends Schema
+  ? string extends keyof P
+    ? DynamicSchema
+    : AsSchema<Simplify<P & { readonly age_seconds: ColType<TFloat, false> }>>
+  : DynamicSchema;
+
+export type ActiveMergesSchema<
+  S extends Schema,
+  Db extends string = "database",
+  Tbl extends string = "table",
+  Elapsed extends string = "elapsed",
+  Progress extends string = "progress",
+  NumParts extends string = "num_parts",
+  CompBytes extends string = "total_size_bytes_compressed",
+  Mem extends string = "memory_usage",
+  IsMut extends string = "is_mutation",
+> = OpsSelectSchema<
+  S,
+  {
+    readonly database: Db;
+    readonly table: Tbl;
+    readonly elapsed: Elapsed;
+    readonly progress: Progress;
+    readonly num_parts: NumParts;
+    readonly total_size_bytes_compressed: CompBytes;
+    readonly memory_usage: Mem;
+    readonly is_mutation: IsMut;
+  }
+>;
 
 export interface OpsNamespace {
   readonly queryLogSummary: typeof queryLogSummary;
@@ -274,110 +574,6 @@ const VALID_SORT_METRICS = /* @__PURE__ */ new Set<QueryLogSortMetric>([
 ]);
 
 const COMPLETED_QUERY_TYPES = /* @__PURE__ */ Object.freeze(["QueryFinish", "ExceptionBeforeStart", "ExceptionWhileProcessing"]);
-
-function frameColsOf(frame: AnyFrame): readonly Col[] {
-  return ((frame as unknown as { readonly cols?: readonly Col[] }).cols ?? []);
-}
-
-function optionalCol(
-  frame: AnyFrame,
-  explicit: string | undefined,
-  defaultName: string,
-  opts: { readonly numeric?: boolean; readonly caller: string; readonly label: string },
-): string | undefined {
-  if (explicit !== undefined) {
-    const colName = ident(explicit);
-    requireCol(frame, colName, opts);
-    return colName;
-  }
-  const cols = frameColsOf(frame);
-  if (cols.length === 0) return undefined;
-  const found = cols.find((c) => c.name === defaultName);
-  if (!found) return undefined;
-  requireCol(frame, defaultName, opts);
-  return defaultName;
-}
-
-function requireBool(val: unknown, fallback: boolean, caller: string, field: string): boolean {
-  if (val === undefined) return fallback;
-  if (typeof val !== "boolean") {
-    fail("E-TYPE", `${caller}({ ${field} }) must be a boolean, got ${val === null ? "null" : typeof val}.`);
-  }
-  return val;
-}
-
-function requireOptionalString(val: unknown, caller: string, field: string): string | undefined {
-  if (val === undefined) return undefined;
-  if (typeof val !== "string" || !val.length) {
-    fail("E-TYPE", `${caller}({ ${field} }) must be a non-empty string, got ${String(val)}.`);
-  }
-  return val;
-}
-
-function requirePositiveInt(val: unknown, caller: string, field: string): number | undefined {
-  if (val === undefined) return undefined;
-  if (typeof val !== "number" || !Number.isSafeInteger(val) || val < 1) {
-    fail("E-TYPE", `${caller}({ ${field} }) must be a positive integer, got ${String(val)}.`);
-  }
-  return val;
-}
-
-function requireNonNegNumber(val: unknown, caller: string, field: string): number {
-  if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
-    fail("E-TYPE", `${caller}({ ${field} }) must be a non-negative finite number, got ${String(val)}.`);
-  }
-  return val;
-}
-
-function requirePositiveWindow(val: unknown, caller: string): FixedDurationInput | undefined {
-  if (val === undefined) return undefined;
-  const dur = fixedDuration(val as FixedDurationInput);
-  if (BigInt(dur.ns) <= 0n) {
-    fail("E-TYPE", `${caller}({ window }) must be a positive duration.`);
-  }
-  return val as FixedDurationInput;
-}
-
-function requireTemporalCol(frame: AnyFrame, colName: string, caller: string, label: string): RType | undefined {
-  const col = requireCol(frame, colName, { caller, label });
-  if (col && col.rt.kind !== "time" && col.rt.kind !== "date" && col.rt.kind !== "any") {
-    fail(
-      "E-TYPE",
-      `${caller}({ ${label}: ${JSON.stringify(colName)} }) requires a Date, DateTime, or DateTime64 column, got ${col.rt.text || col.rt.kind}.`,
-    );
-  }
-  return col?.rt;
-}
-
-function safeRoles(frame: AnyFrame): FrameRoles | undefined {
-  const fn = (frame as unknown as { readonly roles?: () => FrameRoles }).roles;
-  return typeof fn === "function" ? fn.call(frame) : undefined;
-}
-
-function hasColNamed(frame: AnyFrame, name: string): boolean {
-  return frameColsOf(frame).some((c) => c.name === name);
-}
-
-function resolveTimeCol(frame: AnyFrame, explicit: string | undefined, fallback: string): string {
-  if (explicit !== undefined) return ident(explicit);
-  const r = safeRoles(frame);
-  if (r?.roles.eventTime !== undefined && (!r.inferred.includes("eventTime") || !hasColNamed(frame, fallback))) {
-    return r.roles.eventTime;
-  }
-  return fallback;
-}
-
-function resolveUserCol(frame: AnyFrame, explicit: string | undefined, fallback: string): string {
-  if (explicit !== undefined) return ident(explicit);
-  const r = safeRoles(frame);
-  if (
-    r?.roles.entityKeys?.length === 1 &&
-    (!r.inferred.includes("entityKeys") || !hasColNamed(frame, fallback))
-  ) {
-    return r.roles.entityKeys[0]!;
-  }
-  return fallback;
-}
 
 function resolveInitialQueryCol(
   frame: AnyFrame,
@@ -428,71 +624,6 @@ function eventDatePrunePred(
   return (dateColExpr as unknown as { ge(v: unknown): Expr<TBool, boolean> }).ge(refDate);
 }
 
-interface QuantileCol {
-  readonly q: number;
-  readonly name: string;
-}
-
-function formatQuantileName(q: number): string {
-  const pct = Math.round(q * 1e6) / 1e4;
-  return `p${String(pct).replace(".", "_")}_ms`;
-}
-
-function resolveQuantiles(
-  rawQuantiles: unknown,
-  rawApprox: unknown,
-  defaultQs: readonly number[],
-  caller: string,
-): { readonly quantiles: readonly QuantileCol[]; readonly approx: boolean } {
-  const approx = requireBool(rawApprox, false, caller, "approx");
-  const qs = rawQuantiles === undefined ? defaultQs : rawQuantiles;
-  if (!Array.isArray(qs) || qs.length === 0) {
-    fail("E-TYPE", `${caller}({ quantiles }) must be a non-empty array of numbers in [0, 1].`);
-  }
-  const seen = new Set<string>();
-  const out: QuantileCol[] = [];
-  for (const q of qs) {
-    if (typeof q !== "number" || !Number.isFinite(q) || q < 0 || q > 1) {
-      fail("E-TYPE", `${caller}({ quantiles }) entries must be finite numbers in [0, 1], got ${String(q)}.`);
-    }
-    const name = formatQuantileName(q);
-    if (seen.has(name)) {
-      fail("E-TYPE", `${caller}({ quantiles }) produced duplicate output column ${JSON.stringify(name)}.`);
-    }
-    seen.add(name);
-    out.push({ q, name });
-  }
-  return { quantiles: out, approx };
-}
-
-function dedupe(items: readonly string[]): readonly string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const x of items) {
-    if (!seen.has(x)) {
-      seen.add(x);
-      out.push(x);
-    }
-  }
-  return out;
-}
-
-function sortBySpecs(frame: Frame<DynamicSchema>, specs: readonly unknown[]): Frame<DynamicSchema> {
-  if (specs.length === 0) return frame;
-  return (frame as unknown as { sortBy(...s: unknown[]): Frame<DynamicSchema> }).sortBy(...specs).untyped();
-}
-
-function additiveRole(): Measure {
-  return Object.freeze({ kind: "additive" as const });
-}
-
-function nonAdditiveRole(reason: string): Measure {
-  return Object.freeze({ kind: "nonAdditive" as const, reason });
-}
-
-function ratioRole(numerator: string, denominator: string): Measure {
-  return Object.freeze({ kind: "ratio" as const, numerator, denominator });
-}
 
 function queryTypePred(col: { cast(ty: unknown): Expr<C.TStr, boolean> }, includeErrors: boolean): Expr<TBool, boolean> {
   const s = col.cast(t.String);
@@ -519,10 +650,26 @@ function chdfCommentPred(col: { cast(ty: unknown): Expr<C.TStr, boolean> }): Exp
  * `total_read_rows`, `total_read_bytes`, `peak_memory_bytes`, `avg_read_rows`, `error_count`, and `error_rate`,
  * sorted descending by `sortBy`.
  */
-export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLogSummaryOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const queryLogSummary: <
+  S extends Schema = DynamicSchema,
+  const By extends "hash" | "chdf" | "user" | string | readonly string[] = "hash",
+  const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+  const Hash extends string = "normalized_query_hash",
+  const User extends string | undefined = undefined,
+>(
+  opts?: QueryLogSummaryOptions<By, Quantiles, Hash, User>,
+) => FrameFn<S, QueryLogSummarySchema<S, By, Quantiles, Hash, User>> = /* @__PURE__ */ takes(
   "ops.queryLogSummary",
   "1 window chdfOnly by sortBy limit includeErrors initialOnly initialQuery eventDate quantiles approx type time hash durationMs readRows readBytes memoryUsage user logComment exceptionCode",
-  <S extends Schema = DynamicSchema>(opts: QueryLogSummaryOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const By extends "hash" | "chdf" | "user" | string | readonly string[] = "hash",
+    const Quantiles extends readonly number[] = readonly [0.5, 0.95, 0.99],
+    const Hash extends string = "normalized_query_hash",
+    const User extends string | undefined = undefined,
+  >(
+    opts: QueryLogSummaryOptions<By, Quantiles, Hash, User> = {},
+  ): FrameFn<S, QueryLogSummarySchema<S, By, Quantiles, Hash, User>> => {
     const windowDur = requirePositiveWindow(opts.window, "ops.queryLogSummary");
     const chdfOnly = requireBool(opts.chdfOnly, false, "ops.queryLogSummary", "chdfOnly");
     const includeErrors = requireBool(opts.includeErrors, false, "ops.queryLogSummary", "includeErrors");
@@ -534,8 +681,8 @@ export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLog
         `ops.queryLogSummary({ sortBy }) must be one of ${[...VALID_SORT_METRICS].join(", ")}, got ${JSON.stringify(sortMetric)}.`,
       );
     }
-    const { quantiles, approx } = resolveQuantiles(opts.quantiles, opts.approx, [0.5, 0.95, 0.99], "ops.queryLogSummary");
-    if (sortMetric === "p95_ms" && !quantiles.some((qc) => qc.name === "p95_ms")) {
+    const { quantiles, approx } = resolveApproxQuantiles(opts.quantiles, opts.approx, [0.5, 0.95, 0.99], "ops.queryLogSummary", "_ms");
+    if (sortMetric === "p95_ms" && !quantiles.some((qc) => qc.label === "p95_ms")) {
       fail("E-TYPE", 'ops.queryLogSummary({ sortBy: "p95_ms" }) requires 0.95 in quantiles.');
     }
     const limit = requirePositiveInt(opts.limit, "ops.queryLogSummary", "limit");
@@ -578,7 +725,7 @@ export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLog
         list.push(ident(item));
       }
       groupColsKind = "custom";
-      customGroupCols = dedupe(list);
+      customGroupCols = dedupeCols(list);
     } else {
       fail("E-TYPE", `ops.queryLogSummary({ by }) must be "hash", "chdf", "user", a column name, or array of column names.`);
     }
@@ -586,7 +733,7 @@ export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLog
     return ((frame: Frame<S>) => {
       requireFrame(frame, "ops.queryLogSummary", undefined, { serverOnly: true });
       const timeCol = resolveTimeCol(frame, opts.time, "event_time");
-      const userCol = resolveUserCol(frame, opts.user, "user");
+      const userCol = resolveSingleEntityCol(frame, opts.user, "user");
       const groupCols = groupColsKind === "user" ? [userCol] : customGroupCols;
 
       requireCol(frame, typeCol, { caller: "ops.queryLogSummary", label: "type" });
@@ -655,7 +802,7 @@ export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLog
           const isErr = excCol ? typeNotFinish.or(r[excCol]!.cast(t.Int64).ne(0)) : typeNotFinish;
           const qObj: Record<string, unknown> = {};
           for (const qc of quantiles) {
-            qObj[qc.name] = approx ? d.quantile(qc.q, { approx: true }) : d.quantile(qc.q);
+            qObj[qc.label] = approx ? d.quantile(qc.q, { approx: true }) : d.quantile(qc.q);
           }
           return {
             executions: count(),
@@ -685,7 +832,7 @@ export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLog
             Object.freeze(["executions", additiveRole()] as const),
             Object.freeze(["total_duration_ms", additiveRole()] as const),
             ...quantiles.map((qc) =>
-              Object.freeze([qc.name, nonAdditiveRole("Duration quantile cannot be summed or averaged.")] as const),
+              Object.freeze([qc.label, nonAdditiveRole("Duration quantile cannot be summed or averaged.")] as const),
             ),
             Object.freeze(["total_read_rows", additiveRole()] as const),
             Object.freeze(["total_read_bytes", additiveRole()] as const),
@@ -700,7 +847,7 @@ export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLog
       out = sortBySpecs(out, [desc(sortMetric), ...groupCols.map((c) => asc(c))]);
       if (limit !== undefined) out = out.limit(limit).untyped();
       return out;
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, QueryLogSummarySchema<S, By, Quantiles, Hash, User>>;
   },
 );
 
@@ -712,10 +859,36 @@ export const queryLogSummary: <S extends Schema = DynamicSchema>(opts?: QueryLog
  * Filter `system.query_log` for queries exceeding `thresholdMs` (default `1000`), `minReadRows`, or
  * `minMemoryBytes`, returning a clean diagnostic projection sorted slowest-first.
  */
-export const slowQueries: <S extends Schema = DynamicSchema>(opts?: SlowQueriesOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const slowQueries: <
+  S extends Schema = DynamicSchema,
+  const Time extends string | undefined = undefined,
+  const QueryId extends string = "query_id",
+  const User extends string | undefined = undefined,
+  const DurationMs extends string = "query_duration_ms",
+  const ReadRows extends string = "read_rows",
+  const ReadBytes extends string = "read_bytes",
+  const MemoryUsage extends string = "memory_usage",
+  const LogComment extends string = "log_comment",
+  const Query extends string = "query",
+>(
+  opts?: SlowQueriesOptions<Time, QueryId, User, DurationMs, ReadRows, ReadBytes, MemoryUsage, LogComment, Query>,
+) => FrameFn<S, SlowQueriesSchema<S, Time, QueryId, User, DurationMs, ReadRows, ReadBytes, MemoryUsage, LogComment, Query>> = /* @__PURE__ */ takes(
   "ops.slowQueries",
   "1 thresholdMs minReadRows minMemoryBytes window chdfOnly includeErrors initialOnly initialQuery eventDate limit type time queryId user durationMs readRows readBytes memoryUsage logComment query",
-  <S extends Schema = DynamicSchema>(opts: SlowQueriesOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const Time extends string | undefined = undefined,
+    const QueryId extends string = "query_id",
+    const User extends string | undefined = undefined,
+    const DurationMs extends string = "query_duration_ms",
+    const ReadRows extends string = "read_rows",
+    const ReadBytes extends string = "read_bytes",
+    const MemoryUsage extends string = "memory_usage",
+    const LogComment extends string = "log_comment",
+    const Query extends string = "query",
+  >(
+    opts: SlowQueriesOptions<Time, QueryId, User, DurationMs, ReadRows, ReadBytes, MemoryUsage, LogComment, Query> = {},
+  ): FrameFn<S, SlowQueriesSchema<S, Time, QueryId, User, DurationMs, ReadRows, ReadBytes, MemoryUsage, LogComment, Query>> => {
     const hasExplicitThreshold = opts.thresholdMs !== undefined;
     const hasMinRows = opts.minReadRows !== undefined;
     const hasMinMem = opts.minMemoryBytes !== undefined;
@@ -746,7 +919,7 @@ export const slowQueries: <S extends Schema = DynamicSchema>(opts?: SlowQueriesO
     return ((frame: Frame<S>) => {
       requireFrame(frame, "ops.slowQueries", undefined, { serverOnly: true });
       const timeCol = resolveTimeCol(frame, opts.time, "event_time");
-      const userCol = resolveUserCol(frame, opts.user, "user");
+      const userCol = resolveSingleEntityCol(frame, opts.user, "user");
 
       requireCol(frame, typeCol, { caller: "ops.slowQueries", label: "type" });
       const timeRt = requireTemporalCol(frame, timeCol, "ops.slowQueries", "time");
@@ -796,7 +969,7 @@ export const slowQueries: <S extends Schema = DynamicSchema>(opts?: SlowQueriesO
       out = sortBySpecs(out, [desc("query_duration_ms"), desc("event_time"), asc("query_id")]);
       if (limit !== undefined) out = out.limit(limit).untyped();
       return out;
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, SlowQueriesSchema<S, Time, QueryId, User, DurationMs, ReadRows, ReadBytes, MemoryUsage, LogComment, Query>>;
   },
 );
 
@@ -809,10 +982,36 @@ export const slowQueries: <S extends Schema = DynamicSchema>(opts?: SlowQueriesO
  * read-to-result efficiency (`result_rows / read_rows <= maxSelectivity`, default `0.01`).
  * Emits zero-guarded `selectivity` and `scan_ratio` tagged `nonAdditive`, sorted by `read_rows` descending.
  */
-export const fullScanQueries: <S extends Schema = DynamicSchema>(opts?: FullScanQueriesOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const fullScanQueries: <
+  S extends Schema = DynamicSchema,
+  const Time extends string | undefined = undefined,
+  const QueryId extends string = "query_id",
+  const User extends string | undefined = undefined,
+  const DurationMs extends string = "query_duration_ms",
+  const ReadRows extends string = "read_rows",
+  const ResultRows extends string = "result_rows",
+  const ReadBytes extends string = "read_bytes",
+  const LogComment extends string = "log_comment",
+  const Query extends string = "query",
+>(
+  opts?: FullScanQueriesOptions<Time, QueryId, User, DurationMs, ReadRows, ResultRows, ReadBytes, LogComment, Query>,
+) => FrameFn<S, FullScanQueriesSchema<S, Time, QueryId, User, DurationMs, ReadRows, ResultRows, ReadBytes, LogComment, Query>> = /* @__PURE__ */ takes(
   "ops.fullScanQueries",
   "1 minReadRows maxSelectivity window chdfOnly includeErrors initialOnly initialQuery eventDate limit type time queryId user durationMs readRows readBytes resultRows logComment query",
-  <S extends Schema = DynamicSchema>(opts: FullScanQueriesOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const Time extends string | undefined = undefined,
+    const QueryId extends string = "query_id",
+    const User extends string | undefined = undefined,
+    const DurationMs extends string = "query_duration_ms",
+    const ReadRows extends string = "read_rows",
+    const ResultRows extends string = "result_rows",
+    const ReadBytes extends string = "read_bytes",
+    const LogComment extends string = "log_comment",
+    const Query extends string = "query",
+  >(
+    opts: FullScanQueriesOptions<Time, QueryId, User, DurationMs, ReadRows, ResultRows, ReadBytes, LogComment, Query> = {},
+  ): FrameFn<S, FullScanQueriesSchema<S, Time, QueryId, User, DurationMs, ReadRows, ResultRows, ReadBytes, LogComment, Query>> => {
     const minReadRows = opts.minReadRows ?? 100_000;
     if (typeof minReadRows !== "number" || !Number.isFinite(minReadRows) || minReadRows <= 0) {
       fail("E-TYPE", `ops.fullScanQueries({ minReadRows }) must be a positive finite number, got ${String(minReadRows)}.`);
@@ -841,7 +1040,7 @@ export const fullScanQueries: <S extends Schema = DynamicSchema>(opts?: FullScan
     return ((frame: Frame<S>) => {
       requireFrame(frame, "ops.fullScanQueries", undefined, { serverOnly: true });
       const timeCol = resolveTimeCol(frame, opts.time, "event_time");
-      const userCol = resolveUserCol(frame, opts.user, "user");
+      const userCol = resolveSingleEntityCol(frame, opts.user, "user");
 
       requireCol(frame, typeCol, { caller: "ops.fullScanQueries", label: "type" });
       const timeRt = requireTemporalCol(frame, timeCol, "ops.fullScanQueries", "time");
@@ -904,7 +1103,7 @@ export const fullScanQueries: <S extends Schema = DynamicSchema>(opts?: FullScan
       out = sortBySpecs(out, [desc("read_rows"), desc("query_duration_ms"), asc("query_id")]);
       if (limit !== undefined) out = out.limit(limit).untyped();
       return out;
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, FullScanQueriesSchema<S, Time, QueryId, User, DurationMs, ReadRows, ResultRows, ReadBytes, LogComment, Query>>;
   },
 );
 
@@ -918,10 +1117,22 @@ export const fullScanQueries: <S extends Schema = DynamicSchema>(opts?: FullScan
  * `wide_parts`, `avg_rows_per_part`, and `part_explosion_warning` (`active_parts >= warnParts`, default `300`),
  * sorted by `active_parts` descending.
  */
-export const partHealth: <S extends Schema = DynamicSchema>(opts?: PartHealthOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const partHealth: <
+  S extends Schema = DynamicSchema,
+  const Db extends string = "database",
+  const Tbl extends string = "table",
+>(
+  opts?: PartHealthOptions<Db, Tbl>,
+) => FrameFn<S, PartHealthSchema<S, Db, Tbl>> = /* @__PURE__ */ takes(
   "ops.partHealth",
   "1 database warnParts onlyWarnings limit databaseCol tableCol activeCol rowsCol bytesOnDiskCol uncompressedBytesCol partTypeCol",
-  <S extends Schema = DynamicSchema>(opts: PartHealthOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const Db extends string = "database",
+    const Tbl extends string = "table",
+  >(
+    opts: PartHealthOptions<Db, Tbl> = {},
+  ): FrameFn<S, PartHealthSchema<S, Db, Tbl>> => {
     const database = requireOptionalString(opts.database, "ops.partHealth", "database");
     const warnParts = opts.warnParts ?? 300;
     if (typeof warnParts !== "number" || !Number.isSafeInteger(warnParts) || warnParts < 1) {
@@ -1003,7 +1214,7 @@ export const partHealth: <S extends Schema = DynamicSchema>(opts?: PartHealthOpt
       out = sortBySpecs(out, [desc("active_parts"), desc("bytes_on_disk"), asc(dbCol), asc(tblCol)]);
       if (limit !== undefined) out = out.limit(limit).untyped();
       return out;
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, PartHealthSchema<S, Db, Tbl>>;
   },
 );
 
@@ -1017,10 +1228,26 @@ export const partHealth: <S extends Schema = DynamicSchema>(opts?: PartHealthOpt
  * and `pct_of_table_bytes` via `.over({ by: ["database", "table"] })` (`nonAdditive`), sorted by
  * `data_compressed_bytes` descending.
  */
-export const columnCompression: <S extends Schema = DynamicSchema>(opts?: ColumnCompressionOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const columnCompression: <
+  S extends Schema = DynamicSchema,
+  const Db extends string = "database",
+  const Tbl extends string = "table",
+  const Name extends string | undefined = undefined,
+  const Type extends string = "type",
+>(
+  opts?: ColumnCompressionOptions<Db, Tbl, Name, Type>,
+) => FrameFn<S, ColumnCompressionSchema<S, Db, Tbl, Name, Type>> = /* @__PURE__ */ takes(
   "ops.columnCompression",
   "1 database table minBytes limit databaseCol tableCol nameCol typeCol compressedBytesCol uncompressedBytesCol",
-  <S extends Schema = DynamicSchema>(opts: ColumnCompressionOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const Db extends string = "database",
+    const Tbl extends string = "table",
+    const Name extends string | undefined = undefined,
+    const Type extends string = "type",
+  >(
+    opts: ColumnCompressionOptions<Db, Tbl, Name, Type> = {},
+  ): FrameFn<S, ColumnCompressionSchema<S, Db, Tbl, Name, Type>> => {
     const database = requireOptionalString(opts.database, "ops.columnCompression", "database");
     const table = requireOptionalString(opts.table, "ops.columnCompression", "table");
     const minBytes = opts.minBytes !== undefined ? requireNonNegNumber(opts.minBytes, "ops.columnCompression", "minBytes") : 0;
@@ -1111,7 +1338,7 @@ export const columnCompression: <S extends Schema = DynamicSchema>(opts?: Column
       out = sortBySpecs(out, [desc("data_compressed_bytes"), asc(dbCol), asc(tblCol), asc(nameCol)]);
       if (limit !== undefined) out = out.limit(limit).untyped();
       return out;
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, ColumnCompressionSchema<S, Db, Tbl, Name, Type>>;
   },
 );
 
@@ -1123,10 +1350,32 @@ export const columnCompression: <S extends Schema = DynamicSchema>(opts?: Column
  * Filter `system.mutations` (`is_done = 0`) for active, failing, or long-running mutations, computing
  * `age_seconds` via `now().dt.diff(create_time, "s")`, sorted by `parts_to_do` descending.
  */
-export const stuckMutations: <S extends Schema = DynamicSchema>(opts?: StuckMutationsOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const stuckMutations: <
+  S extends Schema = DynamicSchema,
+  const Db extends string = "database",
+  const Tbl extends string = "table",
+  const MutId extends string = "mutation_id",
+  const CreateTime extends string | undefined = undefined,
+  const PartsToDo extends string = "parts_to_do",
+  const FailReason extends string = "latest_fail_reason",
+  const Cmd extends string = "command",
+>(
+  opts?: StuckMutationsOptions<Db, Tbl, MutId, CreateTime, PartsToDo, FailReason, Cmd>,
+) => FrameFn<S, StuckMutationsSchema<S, Db, Tbl, MutId, CreateTime, PartsToDo, FailReason, Cmd>> = /* @__PURE__ */ takes(
   "ops.stuckMutations",
   "1 database onlyFailed minAgeSeconds limit databaseCol tableCol mutationIdCol commandCol createTimeCol partsToDoCol isDoneCol latestFailReasonCol",
-  <S extends Schema = DynamicSchema>(opts: StuckMutationsOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const Db extends string = "database",
+    const Tbl extends string = "table",
+    const MutId extends string = "mutation_id",
+    const CreateTime extends string | undefined = undefined,
+    const PartsToDo extends string = "parts_to_do",
+    const FailReason extends string = "latest_fail_reason",
+    const Cmd extends string = "command",
+  >(
+    opts: StuckMutationsOptions<Db, Tbl, MutId, CreateTime, PartsToDo, FailReason, Cmd> = {},
+  ): FrameFn<S, StuckMutationsSchema<S, Db, Tbl, MutId, CreateTime, PartsToDo, FailReason, Cmd>> => {
     const database = requireOptionalString(opts.database, "ops.stuckMutations", "database");
     const onlyFailed = requireBool(opts.onlyFailed, false, "ops.stuckMutations", "onlyFailed");
     const minAgeSeconds =
@@ -1189,7 +1438,7 @@ export const stuckMutations: <S extends Schema = DynamicSchema>(opts?: StuckMuta
       out = sortBySpecs(out, [desc("parts_to_do"), desc("age_seconds"), asc("database"), asc("table"), asc("mutation_id")]);
       if (limit !== undefined) out = out.limit(limit).untyped();
       return out;
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, StuckMutationsSchema<S, Db, Tbl, MutId, CreateTime, PartsToDo, FailReason, Cmd>>;
   },
 );
 
@@ -1201,10 +1450,34 @@ export const stuckMutations: <S extends Schema = DynamicSchema>(opts?: StuckMuta
  * Inspect `system.merges` (`database`, `table`, `elapsed`, `progress`, `num_parts`,
  * `total_size_bytes_compressed`, `memory_usage`, `is_mutation`), sorted by `elapsed` descending.
  */
-export const activeMerges: <S extends Schema = DynamicSchema>(opts?: ActiveMergesOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const activeMerges: <
+  S extends Schema = DynamicSchema,
+  const Db extends string = "database",
+  const Tbl extends string = "table",
+  const Elapsed extends string = "elapsed",
+  const Progress extends string = "progress",
+  const NumParts extends string = "num_parts",
+  const CompBytes extends string = "total_size_bytes_compressed",
+  const Mem extends string = "memory_usage",
+  const IsMut extends string = "is_mutation",
+>(
+  opts?: ActiveMergesOptions<Db, Tbl, Elapsed, Progress, NumParts, CompBytes, Mem, IsMut>,
+) => FrameFn<S, ActiveMergesSchema<S, Db, Tbl, Elapsed, Progress, NumParts, CompBytes, Mem, IsMut>> = /* @__PURE__ */ takes(
   "ops.activeMerges",
   "1 database table onlyMutations minElapsed limit databaseCol tableCol elapsedCol progressCol numPartsCol totalSizeBytesCol memoryUsageCol isMutationCol",
-  <S extends Schema = DynamicSchema>(opts: ActiveMergesOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const Db extends string = "database",
+    const Tbl extends string = "table",
+    const Elapsed extends string = "elapsed",
+    const Progress extends string = "progress",
+    const NumParts extends string = "num_parts",
+    const CompBytes extends string = "total_size_bytes_compressed",
+    const Mem extends string = "memory_usage",
+    const IsMut extends string = "is_mutation",
+  >(
+    opts: ActiveMergesOptions<Db, Tbl, Elapsed, Progress, NumParts, CompBytes, Mem, IsMut> = {},
+  ): FrameFn<S, ActiveMergesSchema<S, Db, Tbl, Elapsed, Progress, NumParts, CompBytes, Mem, IsMut>> => {
     const database = requireOptionalString(opts.database, "ops.activeMerges", "database");
     const table = requireOptionalString(opts.table, "ops.activeMerges", "table");
     const onlyMutations = requireBool(opts.onlyMutations, false, "ops.activeMerges", "onlyMutations");
@@ -1269,7 +1542,7 @@ export const activeMerges: <S extends Schema = DynamicSchema>(opts?: ActiveMerge
       out = sortBySpecs(out, [desc("elapsed"), desc("total_size_bytes_compressed"), asc("database"), asc("table")]);
       if (limit !== undefined) out = out.limit(limit).untyped();
       return out;
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, ActiveMergesSchema<S, Db, Tbl, Elapsed, Progress, NumParts, CompBytes, Mem, IsMut>>;
   },
 );
 

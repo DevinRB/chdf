@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, ChdfError, loadPlan, planHash, rollup, t, tableRef, toLocal, wireParams } from "../src/index.ts";
+import { canonicalize, ChdfError, loadPlan, planHash, rollup, t, tableRef, toLocal, wireParams, type ColType, type CountCol, type Frame, type TBool, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import {
   activeMerges,
@@ -723,5 +723,132 @@ test("§5.6, L8, L9, L11, L12 [fixture]: ops filters is_initial_query=1 by defau
     () => qlogPk.pipe(queryLogSummary({ sortBy: "p95_ms", quantiles: [0.5, 0.99] })),
     (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
   );
+});
+
+test("§5.6 [fixture]: packs/ops static output schemas resolve queryLogSummary, slowQueries, fullScanQueries, partHealth, columnCompression, stuckMutations, and activeMerges with compile-time E-NAME (#459)", () => {
+  type Exact<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+  type SchemaOf<F> = F extends Frame<infer S> ? S : never;
+  const assertType = <_T extends true>(): void => {};
+
+  const qlogTbl = tableRef(DB, "ops_static_qlog", {
+    type: t.String,
+    ts: t.DateTime("UTC"),
+    event_time: t.DateTime("UTC"),
+    query_id: t.String,
+    user: t.String,
+    normalized_query_hash: t.UInt64,
+    query_duration_ms: t.Float64,
+    read_rows: t.UInt64,
+    result_rows: t.UInt64,
+    read_bytes: t.UInt64,
+    memory_usage: t.UInt64,
+    log_comment: t.String,
+    query: t.String,
+  });
+  const partsTbl = tableRef(DB, "ops_static_parts", {
+    database: t.String,
+    table: t.String,
+    active: t.UInt8,
+    rows: t.UInt64,
+    bytes_on_disk: t.UInt64,
+    data_uncompressed_bytes: t.UInt64,
+    part_type: t.String,
+  });
+  const colsTbl = tableRef(DB, "ops_static_cols", {
+    database: t.String,
+    table: t.String,
+    name: t.String,
+    type: t.String,
+    data_compressed_bytes: t.UInt64,
+    data_uncompressed_bytes: t.UInt64,
+  });
+  const partsColsTbl = tableRef(DB, "ops_static_pcols", {
+    database: t.String,
+    table: t.String,
+    column: t.String,
+    type: t.String,
+    active: t.UInt8,
+    column_data_compressed_bytes: t.UInt64,
+    column_data_uncompressed_bytes: t.UInt64,
+  });
+  const mutsTbl = tableRef(DB, "ops_static_muts", {
+    database: t.String,
+    table: t.String,
+    mutation_id: t.String,
+    command: t.String,
+    create_time: t.DateTime("UTC"),
+    parts_to_do: t.Int64,
+    is_done: t.UInt8,
+    latest_fail_reason: t.String,
+  });
+  const mergesTbl = tableRef(DB, "ops_static_merges", {
+    database: t.String,
+    table: t.String,
+    elapsed: t.Float64,
+    progress: t.Float64,
+    num_parts: t.UInt64,
+    total_size_bytes_compressed: t.UInt64,
+    memory_usage: t.UInt64,
+    is_mutation: t.UInt8,
+  });
+
+  const qlF = qlogTbl.pipe(queryLogSummary({ quantiles: [0.5, 0.99] }));
+  type QlS = SchemaOf<typeof qlF>;
+  assertType<Exact<QlS["normalized_query_hash"], ColType<TInt<64, false>, false>>>();
+  assertType<Exact<QlS["executions"], CountCol>>();
+  assertType<Exact<QlS["p50_ms"], ColType<TFloat, true>>>();
+  assertType<Exact<QlS["p99_ms"], ColType<TFloat, true>>>();
+  assertType<Exact<QlS["error_rate"], ColType<TFloat, false>>>();
+  // @ts-expect-error p95_ms was omitted from quantiles: [0.5, 0.99]
+  const _badQl = (): unknown => qlF.c.p95_ms;
+  assert.equal(typeof _badQl, "function");
+
+  const chdfF = qlogTbl.pipe(queryLogSummary({ by: "chdf" }));
+  type ChdfS = SchemaOf<typeof chdfF>;
+  assertType<Exact<ChdfS["chdf_plan_hash"], ColType<TStr, true>>>();
+  // @ts-expect-error normalized_query_hash is absent when grouping by "chdf"
+  const _badChdf = (): unknown => chdfF.c.normalized_query_hash;
+  assert.equal(typeof _badChdf, "function");
+
+  const slowF = qlogTbl.pipe(slowQueries({ time: "ts" }));
+  type SlowS = SchemaOf<typeof slowF>;
+  assertType<Exact<SlowS["event_time"], ColType<TTime, false>>>();
+  assertType<Exact<SlowS["query_duration_ms"], ColType<TFloat, false>>>();
+  // @ts-expect-error selectivity only belongs to fullScanQueries
+  const _badSlow = (): unknown => slowF.c.selectivity;
+  assert.equal(typeof _badSlow, "function");
+
+  const scanF = qlogTbl.pipe(fullScanQueries({ time: "ts" }));
+  type ScanS = SchemaOf<typeof scanF>;
+  assertType<Exact<ScanS["selectivity"], ColType<TFloat, false>>>();
+  assertType<Exact<ScanS["scan_ratio"], ColType<TFloat, false>>>();
+
+  const phF = partsTbl.pipe(partHealth());
+  type PhS = SchemaOf<typeof phF>;
+  assertType<Exact<PhS["active_parts"], CountCol>>();
+  assertType<Exact<PhS["total_rows"], ColType<TInt<64, false>, false>>>();
+  assertType<Exact<PhS["part_explosion_warning"], ColType<TBool, false>>>();
+
+  const ccColsF = colsTbl.pipe(columnCompression());
+  type CcColsS = SchemaOf<typeof ccColsF>;
+  assertType<Exact<CcColsS["name"], ColType<TStr, false>>>();
+  // @ts-expect-error system.columns emits name, not column
+  const _badCc1 = (): unknown => ccColsF.c.column;
+  assert.equal(typeof _badCc1, "function");
+
+  const ccPartsF = partsColsTbl.pipe(columnCompression());
+  type CcPartsS = SchemaOf<typeof ccPartsF>;
+  assertType<Exact<CcPartsS["column"], ColType<TStr, false>>>();
+  // @ts-expect-error system.parts_columns auto-detects column instead of name
+  const _badCc2 = (): unknown => ccPartsF.c.name;
+  assert.equal(typeof _badCc2, "function");
+
+  const mutF = mutsTbl.pipe(stuckMutations());
+  type MutS = SchemaOf<typeof mutF>;
+  assertType<Exact<MutS["age_seconds"], ColType<TFloat, false>>>();
+
+  const mrgF = mergesTbl.pipe(activeMerges());
+  type MrgS = SchemaOf<typeof mrgF>;
+  assertType<Exact<MrgS["elapsed"], ColType<TFloat, false>>>();
 });
 

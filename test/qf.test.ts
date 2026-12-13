@@ -3092,3 +3092,27 @@ test("S3, S14, L11 [fixture]: sharpe, informationRatio, sortino, and calmar retu
   );
   assert.deepEqual(ranked.map((r) => r.sym), ["under", "nan"]);
 });
+
+test("§5.6 [fixture]: qf.weightedVega dayCountBasis alias, qf.stressGrid by alias, and conflict E-TYPE guards (#459)", () => {
+  const hold = tableRef(DB, "alias_hold", { book: t.String, mv: t.Float64, dv01: t.Float64 });
+  const scen = tableRef(DB, "alias_scen", { scenario: t.String, r_bps: t.Float64 });
+  const opt = tableRef(DB, "alias_opt", { vega: t.Float64, tau: t.Float64 });
+
+  // weightedVega dayCountBasis produces identical IR SQL to deprecated annualize
+  const sqlBasis = opt.assign((r) => ({ w: weightedVega({ vega: r.vega, time: r.tau, fulcrumDays: 30, dayCountBasis: 252 }) })).sql().sql;
+  const sqlAnn = opt.assign((r) => ({ w: weightedVega({ vega: r.vega, time: r.tau, fulcrumDays: 30, annualize: 252 }) })).sql().sql;
+  assert.equal(sqlBasis, sqlAnn);
+  assert.throws(
+    () => opt.assign((r) => ({ w: weightedVega({ vega: r.vega, time: r.tau, dayCountBasis: 365, annualize: 365 } as never) })),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+
+  // stressGrid by produces identical planHash to deprecated groupBy
+  const pBy = stressGrid(hold, scen, { marketValue: "mv", dv01: "dv01", rateShockBps: "r_bps", by: "book" });
+  const pGrp = stressGrid(hold, scen, { marketValue: "mv", dv01: "dv01", rateShockBps: "r_bps", groupBy: "book" });
+  assert.equal(planHash(pBy.toIR()), planHash(pGrp.toIR()));
+  assert.throws(
+    () => stressGrid(hold, scen, { marketValue: "mv", dv01: "dv01", rateShockBps: "r_bps", by: "book", groupBy: "book" } as never),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+});

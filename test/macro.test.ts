@@ -1571,3 +1571,14 @@ test("§5.6 [fixture]: packs/macro validates Frame arguments (#412), balanceShee
     expectTypeErr(() => convertCurrency(base, base, { value: "value", baseCurrency: "USD", prefix: badPrefix as never }), /prefix/);
   }
 });
+
+test("§5.6 [fixture]: macro.regimeAttribution minPeriods alias matches minObs and rejects passing both (#459)", () => {
+  const reg = tableRef(DB, "reg_alias", { regime: t.String, ret: t.Float64 });
+  const pMinPeriods = reg.pipe(regimeAttribution({ regime: "regime", returns: "ret", annualize: 12, minPeriods: 3 }));
+  const pMinObs = reg.pipe(regimeAttribution({ regime: "regime", returns: "ret", annualize: 12, minObs: 3 }));
+  assert.equal(planHash(pMinPeriods.toIR()), planHash(pMinObs.toIR()));
+  assert.throws(
+    () => reg.pipe(regimeAttribution({ regime: "regime", returns: "ret", minPeriods: 3, minObs: 3 } as never)),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+});

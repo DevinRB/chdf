@@ -48,7 +48,8 @@ import { fail } from "../errors.ts";
 import { ascSpec, count as countImpl, descSpec, law as lawImpl, literal, when as whenImpl } from "../expr.ts";
 import { given, takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
-import { checkNumericExpr, requireCol, requireFrame, requirePrefix } from "./_cols.ts";
+import { requireCol, requireFrame, requirePrefix } from "./_cols.ts";
+import { asFloatExpr, byListOf } from "./_shared.ts";
 import type { PackAsofSchema, PackAssign, PackFloatExpr, PackFloatFields, PackNumExpr, PackNumInput, SchemaOfFrame } from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
@@ -318,6 +319,8 @@ export interface RegimeAttributionOptions<
   /** Filter out rows with `NULL` `regime` or `returns` before grouping (default `true`). */
   readonly dropNull?: boolean;
   /** Minimum observations required per regime group before emitting return/vol/Sharpe/CAGR/hit-rate metrics (default `1`, must be integer `>= 1`). */
+  readonly minPeriods?: number;
+  /** @deprecated Prefer `minPeriods`. Minimum observations required per regime group before emitting metrics (default `1`). */
   readonly minObs?: number;
   /** Output metric column prefix (default `""`), emitting `<prefix>obs`, `<prefix>hit_rate`, `<prefix>ann_return`, `<prefix>cagr`, `<prefix>ann_vol`, `<prefix>sharpe`. */
   readonly prefix?: Prefix;
@@ -577,23 +580,6 @@ export interface MacroNamespace {
   readonly realExchangeRate: typeof realExchangeRate;
   readonly fxCarry: typeof fxCarry;
   readonly convertCurrency: typeof convertCurrency;
-}
-
-function asFloatExpr(v: MacroNumInput, label: string): MacroFloatExpr {
-  if (typeof v === "number") {
-    if (!Number.isFinite(v)) fail("E-TYPE", `${label} must be a finite number, got ${String(v)}.`);
-    return lit(v, t.Float64) as unknown as MacroFloatExpr;
-  }
-  if (!v || typeof v !== "object") fail("E-TYPE", `${label} must be a numeric expression or finite number.`);
-  const anyEx = v as unknown as { cast(type: unknown): MacroFloatExpr };
-  if (typeof anyEx.cast !== "function") fail("E-TYPE", `${label} must be a numeric expression or finite number.`);
-  checkNumericExpr(v, label);
-  return anyEx.cast(t.Float64);
-}
-
-function byListOf(by: string | readonly string[] | undefined): readonly string[] {
-  if (by === undefined) return [];
-  return Array.isArray(by) ? by.map(ident) : [ident(by as string)];
 }
 
 function clamp01(x: MacroFloatExpr): MacroFloatExpr {
@@ -1113,7 +1099,7 @@ export const macroQuadrant: (opts: MacroQuadrantOptions) => Expr<TStr, true> = /
  * Group a return panel by `regime` (and optional `by` keys) and compute per-regime performance attribution:
  * `<prefix>obs`, `<prefix>hit_rate`, `<prefix>ann_return`, `<prefix>cagr` (geometric `exp(mean(ln(1 + r)) * annualize) - 1`,
  * guarded for `1 + r > 0`), `<prefix>ann_vol`, and `<prefix>sharpe`.
- * When `minObs > 1`, metrics (except `<prefix>obs`) emit `NULL` for regime groups with fewer than `minObs` observations.
+ * When `minPeriods > 1` (alias `minObs`), metrics (except `<prefix>obs`) emit `NULL` for regime groups with fewer observations.
  */
 export const regimeAttribution: <
   S extends Schema = DynamicSchema,
@@ -1124,7 +1110,7 @@ export const regimeAttribution: <
   opts: RegimeAttributionOptions<S, Regime, By, Prefix>,
 ) => FrameFn<S, RegimeAttributionSchema<S, Regime, By, Prefix>> = /* @__PURE__ */ takes(
   "macro.regimeAttribution",
-  "1 regime returns by annualize riskFree ddof dropNull minObs prefix",
+  "1 regime returns by annualize riskFree ddof dropNull minPeriods minObs prefix",
   <
     S extends Schema = DynamicSchema,
     const Regime extends keyof S & string = keyof S & string,
@@ -1134,6 +1120,9 @@ export const regimeAttribution: <
     opts: RegimeAttributionOptions<S, Regime, By, Prefix>,
   ): FrameFn<S, RegimeAttributionSchema<S, Regime, By, Prefix>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.regimeAttribution() takes an options record.");
+    if (opts.minPeriods !== undefined && opts.minObs !== undefined) {
+      fail("E-TYPE", "macro.regimeAttribution() accepts at most one of `minPeriods` or `minObs`.");
+    }
     const regimeCol = ident(opts.regime);
     const retCol = ident(opts.returns);
     const byList = byListOf(opts.by).filter((c) => c !== regimeCol);
@@ -1150,9 +1139,10 @@ export const regimeAttribution: <
       fail("E-TYPE", `macro.regimeAttribution({ ddof }) must be 0 or 1, got ${String(ddof)}.`);
     }
     const dropNull = opts.dropNull ?? true;
-    const minObs = opts.minObs ?? 1;
-    if (!Number.isSafeInteger(minObs) || minObs < 1) {
-      fail("E-TYPE", `macro.regimeAttribution({ minObs }) must be an integer >= 1, got ${String(minObs)}.`);
+    const minPeriods = opts.minPeriods ?? opts.minObs ?? 1;
+    if (!Number.isSafeInteger(minPeriods) || minPeriods < 1) {
+      const optName = opts.minPeriods !== undefined ? "minPeriods" : "minObs";
+      fail("E-TYPE", `macro.regimeAttribution({ ${optName} }) must be an integer >= 1, got ${String(minPeriods)}.`);
     }
     const prefix = requirePrefix(opts.prefix, "macro.regimeAttribution");
     const obsCol = ident(`${prefix}obs`);
@@ -1215,7 +1205,7 @@ export const regimeAttribution: <
           const excess = rf === 0 ? mean : mean.sub(rf);
           const cagrBase = bad.eq(0).and(logMean.notNull());
           const sharpeBase = mean.notNull().and(std.notNull()).and(std.gt(0));
-          if (minObs <= 1) {
+          if (minPeriods <= 1) {
             return {
               [hitCol]: hit,
               [annRetCol]: mean.mul(annualize),
@@ -1224,7 +1214,7 @@ export const regimeAttribution: <
               [sharpeCol]: when([[sharpeBase, excess.div(std).mul(sqrtAnn)]], null),
             };
           }
-          const hasMin = obs.ge(minObs);
+          const hasMin = obs.ge(minPeriods);
           return {
             [hitCol]: when([[hasMin, hit]], null),
             [annRetCol]: when([[hasMin, mean.mul(annualize)]], null),

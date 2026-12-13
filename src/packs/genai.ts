@@ -16,29 +16,59 @@
 import type * as C from "../../spec/contracts.ts";
 import type {
   AnyFrame,
+  AsSchema,
+  ColType,
+  CountCol,
   Dimension,
   DynamicSchema,
   Expr,
   FixedDurationInput,
   Frame,
   FrameFn,
-  FrameRoles,
   Measure,
   Schema,
   ScopedRoles,
+  Simplify,
   TBool,
   TFloat,
+  TInt,
   TStr,
+  TTime,
   TypeSpecs,
+  ValidType,
 } from "../../spec/contracts.ts";
 import { ident } from "../classify.ts";
 import { fail } from "../errors.ts";
-import { ascSpec, count as countImpl, descSpec, literal, when as whenImpl, zoneOf } from "../expr.ts";
-import type { Col } from "../sql.ts";
+import { ascSpec, count as countImpl, descSpec, literal, when as whenImpl } from "../expr.ts";
 import { takes } from "../takes.ts";
-import { t as tImpl, tzName, type RType } from "../types.ts";
+import { t as tImpl, type RType } from "../types.ts";
 import { fixedDuration } from "../value.ts";
 import { requireCol, requireFrame, requirePrefix } from "./_cols.ts";
+import {
+  DAY_NS,
+  additiveRole,
+  dedupeCols as dedupe,
+  errorStatusPred as errorPred,
+  floorExpr,
+  frameColsOf,
+  nonAdditiveRole,
+  nonInferredEntityKeys,
+  optionalCol,
+  ratioRole,
+  requireBool,
+  requireErrorCode,
+  requireTemporalCol,
+  requireTz,
+  resolveQuantileSpecs,
+  resolveTimeCol,
+  safeRoles,
+  scaledMsExpr,
+  sortBySpecs,
+  strArrayOf,
+  strListOf,
+  unitScale,
+} from "./_shared.ts";
+import type { KeysOf, OptionalBucketCol, PackAggSchema, PackAssign, PackDurationUnit, QuantileCols, SchemaOfFrame } from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
 const count = countImpl as unknown as typeof C.count;
@@ -47,14 +77,12 @@ const when = whenImpl as unknown as typeof C.when;
 const asc = ascSpec as unknown as typeof C.asc;
 const desc = descSpec as unknown as typeof C.desc;
 
-const DAY_NS = 86_400_000_000_000n;
-
 // ---------------------------------------------------------------------------
 // Public Types & Options Interfaces
 // ---------------------------------------------------------------------------
 
 /** Duration unit for span duration or TTFT conversion. */
-export type GenAiDurationUnit = "ns" | "us" | "ms" | "s";
+export type GenAiDurationUnit = PackDurationUnit;
 
 /** Custom attribute extraction spec for `withGenAiAttrs({ custom })`. */
 export interface GenAiAttrSpec {
@@ -109,22 +137,31 @@ export interface GenAiRolesOptions {
   readonly nonAdditive?: string | readonly string[];
 }
 
-export interface WithGenAiAttrsOptions {
+export interface WithGenAiAttrsOptions<
+  Prefix extends string = "",
+  Overwrite extends boolean = false,
+  Custom extends Readonly<Record<string, string | GenAiAttrSpec>> | undefined = undefined,
+> {
   /** OTel span attributes `Map(String, String)` column name (default `"SpanAttributes"`). */
   readonly attrs?: string;
   /** Optional prefix prepended to extracted column names (default `""`). */
-  readonly prefix?: string;
+  readonly prefix?: Prefix;
   /** Unit of `gen_ai.server.time_to_first_token` values in `attrs` (default `"ms"`, scaled to `ttft_ms`). */
   readonly ttftUnit?: GenAiDurationUnit;
   /** Overwrite existing flat columns when present on the input frame (default `false`). */
-  readonly overwrite?: boolean;
+  readonly overwrite?: Overwrite;
   /** Additional attribute keys to extract into typed scalar columns (`{ outCol: "attr.key" | { key, type? } }`). */
-  readonly custom?: Readonly<Record<string, string | GenAiAttrSpec>>;
+  readonly custom?: Custom;
 }
 
-export interface TokenUsageOptions {
+export interface TokenUsageOptions<
+  Model extends string = "model",
+  BucketAs extends string = "bucket",
+  Every extends FixedDurationInput | undefined = undefined,
+  By extends string | readonly string[] | undefined = undefined,
+> {
   /** Model column name (default `"model"`). */
-  readonly model?: string;
+  readonly model?: Model;
   /** Input token count column name (default `"input_tokens"`). */
   readonly inputTokens?: string;
   /** Output token count column name (default `"output_tokens"`). */
@@ -138,20 +175,26 @@ export interface TokenUsageOptions {
   /** Timestamp column name used when `every` time bucketing is set (default annotated `eventTime` or `"Timestamp"`). */
   readonly time?: string;
   /** Optional fixed time bucket width (e.g. `"5m"`, `"1h"`, `"1d"`). */
-  readonly every?: FixedDurationInput;
+  readonly every?: Every;
   /** Optional IANA time zone for time bucketing. */
   readonly tz?: string;
   /** Output time bucket column name (default `"bucket"`). */
-  readonly bucketAs?: string;
+  readonly bucketAs?: BucketAs;
   /** Optional additional grouping column(s) alongside `model`. */
-  readonly by?: string | readonly string[];
+  readonly by?: By;
 }
 
 export type GenAiCacheSemantics = "subset" | "disjoint";
 
-export interface CostAttributionOptions {
+export interface CostAttributionOptions<
+  Model extends string = "model",
+  Summarize extends boolean = false,
+  By extends string | readonly string[] | undefined = undefined,
+  CacheWriteTok extends string | undefined = undefined,
+  CurrencyCol extends string | undefined = undefined,
+> {
   /** Model column name on `spans` (default `"model"`). */
-  readonly model?: string;
+  readonly model?: Model;
   /** Model column name on `pricing` (defaults to `model`, i.e. `"model"`). */
   readonly pricingModel?: string;
   /** Event timestamp column name on `spans` (default annotated `eventTime` or `"Timestamp"`). */
@@ -165,7 +208,7 @@ export interface CostAttributionOptions {
   /** Cached input read token count column name on `spans` (defaults to `"cached_tokens"` when present, else `0`). */
   readonly cachedTokens?: string;
   /** Cached input write/creation token count column name on `spans` (defaults to `"cache_write_tokens"` when present, else `0`). */
-  readonly cacheWriteTokens?: string;
+  readonly cacheWriteTokens?: CacheWriteTok;
   /**
    * Relationship between `inputTokens` and cached token counts:
    * - `"subset"` (default, OpenAI/OTel): `inputTokens` already includes cached tokens, so uncached input = `max(0, input - cachedRead - cacheWrite)`.
@@ -185,16 +228,22 @@ export interface CostAttributionOptions {
   /** Optional fixed currency code attached to emitted cost measures via `withRoles()` (e.g. `"USD"`). */
   readonly currency?: string;
   /** Optional currency column name attached to emitted cost measures via `withRoles()`. */
-  readonly currencyColumn?: string;
+  readonly currencyColumn?: CurrencyCol;
   /** When `true`, aggregates span costs by `by` (default `[model]`) into `calls`, tokens, costs, and `cost_per_call`. */
-  readonly summarize?: boolean;
+  readonly summarize?: Summarize;
   /** Grouping column(s) when `summarize: true` (default `[model]`; pass `[]` for whole-table summary). */
-  readonly by?: string | readonly string[];
+  readonly by?: By;
   /** Tie-break strategy on `pricing` for equal `(pricingModel, effectiveAt)` timestamps. */
   readonly tieBreak?: "unique" | string | readonly string[];
 }
 
-export interface LatencyMetricsOptions {
+export interface LatencyMetricsOptions<
+  By extends string | readonly string[] | undefined = undefined,
+  BucketAs extends string = "bucket",
+  Every extends FixedDurationInput | undefined = undefined,
+  Quantiles extends readonly number[] | undefined = undefined,
+  Ttft extends string | undefined = undefined,
+> {
   /** Span duration column name (default `"Duration"`). */
   readonly duration?: string;
   /** Unit of `duration` column (default `"ns"`). */
@@ -202,37 +251,37 @@ export interface LatencyMetricsOptions {
   /** Output token count column name used for `tokens_per_sec` (default `"output_tokens"`). */
   readonly outputTokens?: string;
   /** Time-to-first-token column name (defaults to `"ttft_ms"` when present on schema; omit if unavailable). */
-  readonly ttft?: string;
+  readonly ttft?: Ttft;
   /** Unit of `ttft` column (default `"ms"`). */
   readonly ttftUnit?: GenAiDurationUnit;
   /** Grouping column(s) (default `["model"]`; pass `[]` for whole-table summary). */
-  readonly by?: string | readonly string[];
+  readonly by?: By;
   /** Timestamp column name used when `every` time bucketing is set (default annotated `eventTime` or `"Timestamp"`). */
   readonly time?: string;
   /** Optional fixed time bucket width (e.g. `"5m"`, `"1h"`). */
-  readonly every?: FixedDurationInput;
+  readonly every?: Every;
   /** Optional IANA time zone for time bucketing. */
   readonly tz?: string;
   /** Output time bucket column name (default `"bucket"`). */
-  readonly bucketAs?: string;
+  readonly bucketAs?: BucketAs;
   /** Latency quantiles in `[0, 1]` to compute (defaults to `[0.5, 0.95, 0.99]` for duration and `[0.5, 0.95]` for TTFT). */
-  readonly quantiles?: readonly number[];
+  readonly quantiles?: Quantiles;
   /** When `true`, uses ClickHouse approximate quantiles (`quantile(..., { approx: true })`). */
   readonly approx?: boolean;
 }
 
-export interface EvalSummaryOptions {
+export interface EvalSummaryOptions<By extends string | readonly string[] | undefined = undefined> {
   /** Numeric evaluation/judge score column name (default `"score"`). */
   readonly score?: string;
   /** Minimum score threshold for a passing evaluation (`score >= passThreshold`, default `0.5`). */
   readonly passThreshold?: number;
   /** Grouping column(s) (default `["model"]`; pass `[]` for overall summary). */
-  readonly by?: string | readonly string[];
+  readonly by?: By;
 }
 
-export interface AgentTraceTreeOptions {
+export interface AgentTraceTreeOptions<TraceId extends string | undefined = undefined> {
   /** Trace identifier column name (default annotated `(TraceId, SpanId)` entity keys or `"TraceId"`). */
-  readonly traceId?: string;
+  readonly traceId?: TraceId;
   /** Span identifier column name (default annotated `(TraceId, SpanId)` entity keys or `"SpanId"`). */
   readonly spanId?: string;
   /** Parent span identifier column name (default `"ParentSpanId"`). */
@@ -261,6 +310,225 @@ export interface AgentTraceTreeOptions {
   readonly toolOperations?: readonly string[];
 }
 
+type GenAiBaseAttrs<Prefix extends string> = {
+  readonly [K in `${Prefix}model` | `${Prefix}system` | `${Prefix}operation` | `${Prefix}finish_reasons`]: ColType<TStr, true>;
+} & {
+  readonly [K in `${Prefix}input_tokens` | `${Prefix}output_tokens` | `${Prefix}cached_tokens`]: ColType<TInt<64, true>, true>;
+} & {
+  readonly [K in `${Prefix}ttft_ms`]: ColType<TFloat, true>;
+};
+
+type CustomAttrCol<V> =
+  V extends { readonly type: "float" }
+    ? ColType<TFloat, true>
+    : V extends { readonly type: "int" }
+      ? ColType<TInt<64, true>, true>
+      : ColType<TStr, true>;
+
+type SchemaVal<T> = T extends ColType<ValidType, boolean>
+  ? T
+  : ColType<ValidType, boolean>;
+
+type GenAiCustomAttrs<
+  Prefix extends string,
+  Custom extends Readonly<Record<string, string | GenAiAttrSpec>>,
+> = {
+  readonly [K in keyof Custom & string as `${Prefix}${K}`]: CustomAttrCol<Custom[K]>;
+};
+
+type GenAiMerge<Base extends Schema, Cust extends Schema> = {
+  readonly [K in keyof Base | keyof Cust]: K extends keyof Cust
+    ? SchemaVal<Cust[K]>
+    : K extends keyof Base
+      ? SchemaVal<Base[K]>
+      : never;
+};
+
+type GenAiPreserveExisting<S extends Schema, Added extends Schema> =
+  string extends keyof S
+    ? DynamicSchema
+    : string extends keyof Added
+      ? DynamicSchema
+      : AsSchema<
+          Simplify<{
+            readonly [K in keyof S | keyof Added]: K extends keyof S
+              ? SchemaVal<S[K]>
+              : SchemaVal<Added[Extract<K, keyof Added>]>;
+          }>
+        >;
+
+export type WithGenAiAttrsSchema<
+  S extends Schema,
+  Prefix extends string = "",
+  Overwrite extends boolean = false,
+  Custom extends Readonly<Record<string, string | GenAiAttrSpec>> | undefined = undefined,
+> = string extends Prefix
+  ? DynamicSchema
+  : [Custom] extends [undefined]
+    ? [Overwrite] extends [true]
+      ? PackAssign<S, GenAiBaseAttrs<Prefix>>
+      : GenAiPreserveExisting<S, GenAiBaseAttrs<Prefix>>
+    : [Custom] extends [Readonly<Record<string, string | GenAiAttrSpec>>]
+      ? string extends keyof Custom
+        ? DynamicSchema
+        : [Overwrite] extends [true]
+          ? PackAssign<S, GenAiMerge<GenAiBaseAttrs<Prefix>, GenAiCustomAttrs<Prefix, Custom>>>
+          : GenAiPreserveExisting<S, GenAiMerge<GenAiBaseAttrs<Prefix>, GenAiCustomAttrs<Prefix, Custom>>>
+      : DynamicSchema;
+
+export type TokenUsageSchema<
+  S extends Schema,
+  Model extends string = "model",
+  BucketAs extends string = "bucket",
+  Every extends FixedDurationInput | undefined = undefined,
+  By extends string | readonly string[] | undefined = undefined,
+> = PackAggSchema<
+  S,
+  Model | KeysOf<By>,
+  OptionalBucketCol<Every, BucketAs> & {
+    readonly calls: CountCol;
+    readonly input_tokens: ColType<TFloat, false>;
+    readonly output_tokens: ColType<TFloat, false>;
+    readonly cached_tokens: ColType<TFloat, false>;
+    readonly total_tokens: ColType<TFloat, false>;
+    readonly cache_hit_rate: ColType<TFloat, false>;
+    readonly avg_input_tokens: ColType<TFloat, false>;
+    readonly avg_output_tokens: ColType<TFloat, false>;
+    readonly error_rate: ColType<TFloat, false>;
+  },
+  ColType<TStr, false>
+>;
+
+type CostAttrSummaryKeys<
+  Model extends string,
+  By extends string | readonly string[] | undefined,
+  CurrencyCol extends string | undefined,
+> = ([By] extends [undefined] ? Model : KeysOf<By>) | ([CurrencyCol] extends [string] ? CurrencyCol : never);
+
+type CostAttrHasCacheWrite<L extends Schema, CacheWriteTok extends string | undefined> =
+  [CacheWriteTok] extends [string]
+    ? true
+    : "cache_write_tokens" extends keyof L
+      ? true
+      : false;
+
+export type CostAttributionSchema<
+  L extends Schema,
+  Model extends string = "model",
+  Summarize extends boolean = false,
+  By extends string | readonly string[] | undefined = undefined,
+  CacheWriteTok extends string | undefined = undefined,
+  CurrencyCol extends string | undefined = undefined,
+> = [Summarize] extends [true]
+  ? PackAggSchema<
+      L,
+      CostAttrSummaryKeys<Model, By, CurrencyCol>,
+      {
+        readonly calls: CountCol;
+        readonly input_tokens: ColType<TFloat, false>;
+        readonly output_tokens: ColType<TFloat, false>;
+        readonly cached_tokens: ColType<TFloat, false>;
+      } & (CostAttrHasCacheWrite<L, CacheWriteTok> extends true
+        ? { readonly cache_write_tokens: ColType<TFloat, false> }
+        : {}) & {
+          readonly input_cost: ColType<TFloat, true>;
+          readonly output_cost: ColType<TFloat, true>;
+          readonly cache_cost: ColType<TFloat, true>;
+          readonly total_cost: ColType<TFloat, true>;
+          readonly cache_savings: ColType<TFloat, true>;
+          readonly cost_per_call: ColType<TFloat, true>;
+        },
+      ColType<TStr, false>
+    >
+  : [Summarize] extends [false]
+    ? PackAssign<
+        L,
+        {
+          readonly input_cost: ColType<TFloat, true>;
+          readonly output_cost: ColType<TFloat, true>;
+          readonly cache_cost: ColType<TFloat, true>;
+          readonly total_cost: ColType<TFloat, true>;
+          readonly cache_savings: ColType<TFloat, true>;
+        }
+      >
+    : DynamicSchema;
+
+type LatencyHasTtft<S extends Schema, Ttft extends string | undefined> =
+  [Ttft] extends [string] ? true : "ttft_ms" extends keyof S ? true : false;
+
+export type LatencyMetricsSchema<
+  S extends Schema,
+  By extends string | readonly string[] | undefined = undefined,
+  BucketAs extends string = "bucket",
+  Every extends FixedDurationInput | undefined = undefined,
+  Quantiles extends readonly number[] | undefined = undefined,
+  Ttft extends string | undefined = undefined,
+> = PackAggSchema<
+  S,
+  [By] extends [undefined] ? "model" : KeysOf<By>,
+  OptionalBucketCol<Every, BucketAs> & {
+    readonly calls: CountCol;
+  } & QuantileCols<
+      Quantiles extends readonly number[] ? Quantiles : readonly [0.5, 0.95, 0.99],
+      "duration_p",
+      "_ms"
+    > &
+    (LatencyHasTtft<S, Ttft> extends true
+      ? QuantileCols<Quantiles extends readonly number[] ? Quantiles : readonly [0.5, 0.95], "ttft_p", "_ms">
+      : {}) & {
+      readonly tokens_per_sec: ColType<TFloat, false>;
+    },
+  ColType<TStr, false>
+>;
+
+export type EvalSummarySchema<
+  S extends Schema,
+  By extends string | readonly string[] | undefined = undefined,
+> = PackAggSchema<
+  S,
+  [By] extends [undefined] ? "model" : KeysOf<By>,
+  {
+    readonly eval_count: CountCol;
+    readonly mean_score: ColType<TFloat, true>;
+    readonly p10_score: ColType<TFloat, true>;
+    readonly p50_score: ColType<TFloat, true>;
+    readonly p90_score: ColType<TFloat, true>;
+    readonly std_score: ColType<TFloat, true>;
+    readonly pass_rate: ColType<TFloat, false>;
+  },
+  ColType<TStr, false>
+>;
+
+type GenAiTraceKey<S extends Schema, TraceId extends string | undefined> =
+  [TraceId] extends [undefined]
+    ? "TraceId" extends keyof S
+      ? "TraceId"
+      : string
+    : [TraceId] extends [string]
+      ? TraceId
+      : string;
+
+export type AgentTraceTreeSchema<
+  S extends Schema,
+  TraceId extends string | undefined = undefined,
+> = PackAggSchema<
+  S,
+  GenAiTraceKey<S, TraceId>,
+  {
+    readonly span_count: CountCol;
+    readonly llm_calls: CountCol;
+    readonly tool_calls: CountCol;
+    readonly max_depth: ColType<TInt<64, true>, true>;
+    readonly total_tokens: ColType<TFloat, false>;
+    readonly total_duration_ms: ColType<TFloat, false>;
+    readonly has_error: ColType<TBool, false>;
+    readonly first_ts: ColType<TTime, true>;
+    readonly last_ts: ColType<TTime, true>;
+    readonly root_operation: ColType<TStr, true>;
+  },
+  ColType<TStr, false>
+>;
+
 export interface GenAiNamespace {
   readonly genaiRoles: typeof genaiRoles;
   readonly withGenAiAttrs: typeof withGenAiAttrs;
@@ -275,278 +543,19 @@ export interface GenAiNamespace {
 // Internal Validation & Pure IR Helpers
 // ---------------------------------------------------------------------------
 
-const UNIT_TO_MS_SCALE: Readonly<Record<GenAiDurationUnit, number>> = /* @__PURE__ */ Object.freeze({
-  ns: 1e-6,
-  us: 1e-3,
-  ms: 1,
-  s: 1e3,
-});
-
 const DEFAULT_LLM_OPS = /* @__PURE__ */ Object.freeze(["chat", "text_completion", "completion", "generate_content", "embeddings"]);
 const DEFAULT_TOOL_OPS = /* @__PURE__ */ Object.freeze(["execute_tool", "tool", "tool_call", "function_call"]);
-
-function unitScale(unit: GenAiDurationUnit | undefined, fallback: GenAiDurationUnit, label: string): number {
-  const u = unit ?? fallback;
-  const scale = UNIT_TO_MS_SCALE[u];
-  if (scale === undefined) fail("E-TYPE", `${label} unit must be "ns", "us", "ms", or "s", got ${JSON.stringify(u)}.`);
-  return scale;
-}
-
-function scaledMsExpr(
-  col: { cast(type: unknown): Expr<TFloat, boolean> },
-  unit: GenAiDurationUnit | undefined,
-  fallback: GenAiDurationUnit,
-  label: string,
-): Expr<TFloat, boolean> {
-  const scale = unitScale(unit, fallback, label);
-  const f = col.cast(t.Float64);
-  return scale === 1 ? f : (f.mul(scale) as unknown as Expr<TFloat, boolean>);
-}
-
-function frameColsOf(frame: AnyFrame): readonly Col[] {
-  return ((frame as unknown as { readonly cols?: readonly Col[] }).cols ?? []);
-}
-
-function strListOf(val: unknown, caller: string, field: string): readonly string[] {
-  if (val === undefined) return [];
-  if (typeof val === "string") return [ident(val)];
-  if (Array.isArray(val)) {
-    const out: string[] = [];
-    for (const item of val) {
-      if (typeof item !== "string") {
-        fail("E-TYPE", `${caller}({ ${field} }) entries must be column name strings, got ${item === null ? "null" : typeof item}.`);
-      }
-      out.push(ident(item));
-    }
-    return out;
-  }
-  return fail("E-TYPE", `${caller}({ ${field} }) must be a column name string or array of strings, got ${val === null ? "null" : typeof val}.`);
-}
-
-function strArrayOf(val: unknown, fallback: readonly string[], caller: string, field: string): readonly string[] {
-  if (val === undefined) return fallback;
-  if (!Array.isArray(val) || val.length === 0) {
-    fail("E-TYPE", `${caller}({ ${field} }) must be a non-empty array of strings.`);
-  }
-  const out: string[] = [];
-  for (const item of val) {
-    if (typeof item !== "string" || item.length === 0) {
-      fail("E-TYPE", `${caller}({ ${field} }) entries must be non-empty strings.`);
-    }
-    out.push(item.toLowerCase());
-  }
-  return out;
-}
-
-function dedupe(items: readonly string[]): readonly string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const x of items) {
-    if (!seen.has(x)) {
-      seen.add(x);
-      out.push(x);
-    }
-  }
-  return out;
-}
-
-function requireBool(val: unknown, fallback: boolean, caller: string, field: string): boolean {
-  if (val === undefined) return fallback;
-  if (typeof val !== "boolean") {
-    fail("E-TYPE", `${caller}({ ${field} }) must be a boolean, got ${val === null ? "null" : typeof val}.`);
-  }
-  return val;
-}
-
-const DEFAULT_ERROR_CODES: readonly string[] = /* @__PURE__ */ Object.freeze(["STATUS_CODE_ERROR", "Error"]);
-
-function requireErrorCode(val: unknown, caller: string): readonly string[] {
-  const codes = val ?? DEFAULT_ERROR_CODES;
-  if (typeof codes === "string") {
-    if (!codes.length) fail("E-TYPE", `${caller}({ errorCode }) must be a non-empty string.`);
-    return [codes];
-  }
-  if (Array.isArray(codes)) {
-    if (codes.length === 0) fail("E-TYPE", `${caller}({ errorCode }) must be a non-empty array of strings.`);
-    const out: string[] = [];
-    const seen = new Set<string>();
-    for (const item of codes) {
-      if (typeof item !== "string" || !item.length) {
-        fail("E-TYPE", `${caller}({ errorCode }) entries must be non-empty strings.`);
-      }
-      if (!seen.has(item)) {
-        seen.add(item);
-        out.push(item);
-      }
-    }
-    return out;
-  }
-  return fail("E-TYPE", `${caller}({ errorCode }) must be a string or non-empty array of strings, got ${codes === null ? "null" : typeof codes}.`);
-}
-
-function errorPred(
-  r: Readonly<Record<string, unknown>>,
-  statusCol: string,
-  errorCodes: readonly string[],
-): Expr<TBool, boolean> {
-  const col = (r[statusCol] as unknown as {
-    cast(ty: unknown): { eq(v: string): Expr<TBool, boolean>; isIn(v: readonly string[]): Expr<TBool, boolean> };
-  }).cast(t.String);
-  return errorCodes.length === 1 ? col.eq(errorCodes[0]!) : col.isIn([...errorCodes]);
-}
-
-function hasColNamed(frame: AnyFrame, name: string): boolean {
-  return frameColsOf(frame).some((c) => c.name === name);
-}
-
-function safeRoles(frame: AnyFrame): FrameRoles | undefined {
-  const fn = (frame as unknown as { readonly roles?: () => FrameRoles }).roles;
-  return typeof fn === "function" ? fn.call(frame) : undefined;
-}
-
-function resolveTimeCol(frame: AnyFrame, explicit: string | undefined, fallback: string): string {
-  if (explicit !== undefined) return ident(explicit);
-  const r = safeRoles(frame);
-  if (r?.roles.eventTime !== undefined && (!r.inferred.includes("eventTime") || !hasColNamed(frame, fallback))) {
-    return r.roles.eventTime;
-  }
-  return fallback;
-}
 
 function resolveTraceEntityCols(
   frame: AnyFrame,
   explicitTraceId: string | undefined,
   explicitSpanId: string | undefined,
 ): { readonly traceIdCol: string; readonly spanIdCol: string } {
-  const r = safeRoles(frame);
-  const keys = r && !r.inferred.includes("entityKeys") && r.roles.entityKeys && r.roles.entityKeys.length >= 2
-    ? r.roles.entityKeys
-    : undefined;
-  const traceIdCol = explicitTraceId !== undefined ? ident(explicitTraceId) : (keys?.[0] ?? "TraceId");
-  const spanIdCol = explicitSpanId !== undefined ? ident(explicitSpanId) : (keys?.[1] ?? "SpanId");
+  const keys = nonInferredEntityKeys(frame);
+  const pair = keys && keys.length >= 2 ? keys : undefined;
+  const traceIdCol = explicitTraceId !== undefined ? ident(explicitTraceId) : (pair?.[0] ?? "TraceId");
+  const spanIdCol = explicitSpanId !== undefined ? ident(explicitSpanId) : (pair?.[1] ?? "SpanId");
   return { traceIdCol, spanIdCol };
-}
-
-interface QuantileSpec {
-  readonly q: number;
-  readonly label: string;
-}
-
-function formatPctLabel(q: number): string {
-  const pct = Math.round(q * 1e6) / 1e4;
-  return `p${String(pct).replace(".", "_")}`;
-}
-
-function resolveQuantileSpecs(
-  rawQuantiles: unknown,
-  defaultQs: readonly number[],
-  caller: string,
-): readonly QuantileSpec[] {
-  const qs = rawQuantiles === undefined ? defaultQs : rawQuantiles;
-  if (!Array.isArray(qs) || qs.length === 0) {
-    fail("E-TYPE", `${caller}({ quantiles }) must be a non-empty array of numbers in [0, 1].`);
-  }
-  const seen = new Set<string>();
-  const out: QuantileSpec[] = [];
-  for (const q of qs) {
-    if (typeof q !== "number" || !Number.isFinite(q) || q < 0 || q > 1) {
-      fail("E-TYPE", `${caller}({ quantiles }) entries must be finite numbers in [0, 1], got ${String(q)}.`);
-    }
-    const label = formatPctLabel(q);
-    if (seen.has(label)) {
-      fail("E-TYPE", `${caller}({ quantiles }) produced duplicate quantile ${JSON.stringify(label)}.`);
-    }
-    seen.add(label);
-    out.push({ q, label });
-  }
-  return out;
-}
-
-function requireTz(val: unknown, caller: string): string | undefined {
-  if (val === undefined) return undefined;
-  if (typeof val !== "string" || !val.trim()) {
-    fail("E-TYPE", `${caller}({ tz }) must be a non-empty IANA time zone string, got ${String(val)}.`);
-  }
-  return tzName(val);
-}
-
-function requireTemporalCol(frame: AnyFrame, colName: string, caller: string, label: string): RType | undefined {
-  const col = requireCol(frame, colName, { caller, label });
-  if (col && col.rt.kind !== "time" && col.rt.kind !== "date" && col.rt.kind !== "any") {
-    fail(
-      "E-TYPE",
-      `${caller}({ ${label}: ${JSON.stringify(colName)} }) requires a Date, DateTime, or DateTime64 column, got ${col.rt.text || col.rt.kind}.`,
-    );
-  }
-  return col?.rt;
-}
-
-function floorExpr(
-  colExpr: Expr<C.ValidType, boolean>,
-  every: FixedDurationInput,
-  durNs: bigint,
-  colRt: RType | undefined,
-  tz: string | undefined,
-): Expr<C.ValidType, boolean> {
-  if (colRt?.kind === "date") {
-    if (durNs === DAY_NS) return colExpr;
-    return (colExpr as unknown as { dt: { floor(e: FixedDurationInput): Expr<C.ValidType, boolean> } }).dt.floor(every);
-  }
-  const resolvedTz =
-    tz ?? (colRt?.kind === "time" && durNs >= DAY_NS && zoneOf(colRt) === undefined ? "UTC" : undefined);
-  const dtAcc = (colExpr as unknown as {
-    dt: { floor(e: FixedDurationInput, o?: { readonly tz?: string }): Expr<C.ValidType, boolean> };
-  }).dt;
-  return resolvedTz !== undefined ? dtAcc.floor(every, { tz: resolvedTz }) : dtAcc.floor(every);
-}
-
-function sortBySpecs(frame: Frame<DynamicSchema>, specs: readonly unknown[]): Frame<DynamicSchema> {
-  if (specs.length === 0) return frame;
-  return (frame as unknown as { sortBy(...s: unknown[]): Frame<DynamicSchema> }).sortBy(...specs).untyped();
-}
-
-function optionalCol(
-  frame: AnyFrame,
-  explicit: string | undefined,
-  defaultName: string,
-  opts: { readonly numeric?: boolean; readonly caller: string; readonly label: string },
-): string | undefined {
-  if (explicit !== undefined) {
-    const colName = ident(explicit);
-    requireCol(frame, colName, opts);
-    return colName;
-  }
-  const cols = frameColsOf(frame);
-  if (cols.length === 0) return undefined;
-  const found = cols.find((c) => c.name === defaultName);
-  if (!found) return undefined;
-  requireCol(frame, defaultName, opts);
-  return defaultName;
-}
-
-function nonAdditiveRole(reason: string, unit?: string): Measure {
-  return Object.freeze({
-    kind: "nonAdditive" as const,
-    ...(unit ? { unit } : {}),
-    reason,
-  });
-}
-
-function ratioRole(numerator: string, denominator: string): Measure {
-  return Object.freeze({
-    kind: "ratio" as const,
-    numerator,
-    denominator,
-  });
-}
-
-function additiveRole(extra?: { readonly currency?: string; readonly currencyColumn?: string; readonly unit?: string }): Measure {
-  return Object.freeze({
-    kind: "additive" as const,
-    ...(extra?.currency !== undefined ? { currency: extra.currency } : {}),
-    ...(extra?.currencyColumn !== undefined ? { currencyColumn: extra.currencyColumn } : {}),
-    ...(extra?.unit !== undefined ? { unit: extra.unit } : {}),
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -694,10 +703,24 @@ function parseCustomAttrs(raw: unknown, prefix: string): readonly ResolvedAttr[]
  * plus optional `custom` keys) from a `Map(String, String)` `SpanAttributes` column into typed scalar columns
  * with safe `NULL` handling when keys are absent or empty — or pass through untouched if columns are already flattened.
  */
-export const withGenAiAttrs: <S extends Schema = DynamicSchema>(opts?: WithGenAiAttrsOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const withGenAiAttrs: <
+  S extends Schema = DynamicSchema,
+  const Prefix extends string = "",
+  const Overwrite extends boolean = false,
+  const Custom extends Readonly<Record<string, string | GenAiAttrSpec>> | undefined = undefined,
+>(
+  opts?: WithGenAiAttrsOptions<Prefix, Overwrite, Custom>,
+) => FrameFn<S, WithGenAiAttrsSchema<S, Prefix, Overwrite, Custom>> = /* @__PURE__ */ takes(
   "genai.withGenAiAttrs",
   "1 attrs prefix ttftUnit overwrite custom",
-  <S extends Schema = DynamicSchema>(opts: WithGenAiAttrsOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const Prefix extends string = "",
+    const Overwrite extends boolean = false,
+    const Custom extends Readonly<Record<string, string | GenAiAttrSpec>> | undefined = undefined,
+  >(
+    opts: WithGenAiAttrsOptions<Prefix, Overwrite, Custom> = {},
+  ): FrameFn<S, WithGenAiAttrsSchema<S, Prefix, Overwrite, Custom>> => {
     const explicitAttrs = opts.attrs !== undefined;
     const attrsCol = ident(opts.attrs ?? "SpanAttributes");
     const prefix = requirePrefix(opts.prefix, "genai.withGenAiAttrs");
@@ -790,7 +813,7 @@ export const withGenAiAttrs: <S extends Schema = DynamicSchema>(opts?: WithGenAi
           return rec;
         })
         .untyped();
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, WithGenAiAttrsSchema<S, Prefix, Overwrite, Custom>>;
   },
 );
 
@@ -803,10 +826,26 @@ export const withGenAiAttrs: <S extends Schema = DynamicSchema>(opts?: WithGenAi
  * zero-guarded `cache_hit_rate` (`cached / input`), `avg_input_tokens`, `avg_output_tokens`,
  * and `error_rate` grouped by `model` (plus optional `by` dimensions and `every` time bucket).
  */
-export const tokenUsage: <S extends Schema = DynamicSchema>(opts?: TokenUsageOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const tokenUsage: <
+  S extends Schema = DynamicSchema,
+  const Model extends string = "model",
+  const BucketAs extends string = "bucket",
+  const Every extends FixedDurationInput | undefined = undefined,
+  const By extends string | readonly string[] | undefined = undefined,
+>(
+  opts?: TokenUsageOptions<Model, BucketAs, Every, By>,
+) => FrameFn<S, TokenUsageSchema<S, Model, BucketAs, Every, By>> = /* @__PURE__ */ takes(
   "genai.tokenUsage",
   "1 model inputTokens outputTokens cachedTokens status errorCode time every tz bucketAs by",
-  <S extends Schema = DynamicSchema>(opts: TokenUsageOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const Model extends string = "model",
+    const BucketAs extends string = "bucket",
+    const Every extends FixedDurationInput | undefined = undefined,
+    const By extends string | readonly string[] | undefined = undefined,
+  >(
+    opts: TokenUsageOptions<Model, BucketAs, Every, By> = {},
+  ): FrameFn<S, TokenUsageSchema<S, Model, BucketAs, Every, By>> => {
     const modelCol = ident(opts.model ?? "model");
     const inCol = ident(opts.inputTokens ?? "input_tokens");
     const outCol = ident(opts.outputTokens ?? "output_tokens");
@@ -911,7 +950,7 @@ export const tokenUsage: <S extends Schema = DynamicSchema>(opts?: TokenUsageOpt
         .untyped();
 
       return sortBySpecs(withDerived, groupKeys.map((k) => asc(k)));
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, TokenUsageSchema<S, Model, BucketAs, Every, By>>;
   },
 );
 
@@ -925,10 +964,32 @@ export const tokenUsage: <S extends Schema = DynamicSchema>(opts?: TokenUsageOpt
  * `input_cost`, `output_cost`, `cache_cost`, `total_cost`, and `cache_savings` (or aggregated by `by` when
  * `summarize: true`) with currency and non-additive roles preserved.
  */
-export const costAttribution: (spans: AnyFrame, pricing: AnyFrame, opts?: CostAttributionOptions) => Frame<DynamicSchema> = /* @__PURE__ */ takes(
+export const costAttribution: <
+  L extends AnyFrame,
+  const Model extends string = "model",
+  const Summarize extends boolean = false,
+  const By extends string | readonly string[] | undefined = undefined,
+  const CacheWriteTok extends string | undefined = undefined,
+  const CurrencyCol extends string | undefined = undefined,
+>(
+  spans: L,
+  pricing: AnyFrame,
+  opts?: CostAttributionOptions<Model, Summarize, By, CacheWriteTok, CurrencyCol>,
+) => Frame<CostAttributionSchema<SchemaOfFrame<L>, Model, Summarize, By, CacheWriteTok, CurrencyCol>> = /* @__PURE__ */ takes(
   "genai.costAttribution",
   "3 model pricingModel time effectiveAt inputTokens outputTokens cachedTokens cacheWriteTokens cacheSemantics inputPer1m outputPer1m cacheReadPer1m cacheWritePer1m how currency currencyColumn summarize by tieBreak",
-  (spans: AnyFrame, pricing: AnyFrame, opts: CostAttributionOptions = {}): Frame<DynamicSchema> => {
+  <
+    L extends AnyFrame,
+    const Model extends string = "model",
+    const Summarize extends boolean = false,
+    const By extends string | readonly string[] | undefined = undefined,
+    const CacheWriteTok extends string | undefined = undefined,
+    const CurrencyCol extends string | undefined = undefined,
+  >(
+    spans: L,
+    pricing: AnyFrame,
+    opts: CostAttributionOptions<Model, Summarize, By, CacheWriteTok, CurrencyCol> = {},
+  ): Frame<CostAttributionSchema<SchemaOfFrame<L>, Model, Summarize, By, CacheWriteTok, CurrencyCol>> => {
     requireFrame(spans, "genai.costAttribution", "spans", { serverOnly: true });
     requireFrame(pricing, "genai.costAttribution", "pricing", { serverOnly: true });
 
@@ -1068,7 +1129,7 @@ export const costAttribution: (spans: AnyFrame, pricing: AnyFrame, opts?: CostAt
       })
       .untyped();
 
-    const spansPrepared = (spans as Frame<DynamicSchema>)
+    const spansPrepared = (spans as unknown as Frame<DynamicSchema>)
       .untyped()
       .withRoles({ eventTime: timeCol })
       .untyped();
@@ -1157,7 +1218,7 @@ export const costAttribution: (spans: AnyFrame, pricing: AnyFrame, opts?: CostAt
             Object.freeze(["cache_savings", additiveRole(costExtra)] as const),
           ]),
         })
-        .untyped();
+        .untyped() as unknown as Frame<CostAttributionSchema<SchemaOfFrame<L>, Model, Summarize, By, CacheWriteTok, CurrencyCol>>;
     }
 
     const pricedTmp = "__genai_priced_calls";
@@ -1219,7 +1280,9 @@ export const costAttribution: (spans: AnyFrame, pricing: AnyFrame, opts?: CostAt
       })
       .untyped();
 
-    return byCols.length > 0 ? sortBySpecs(summary, [desc("total_cost"), ...byCols.map((c) => asc(c))]) : summary;
+    return (byCols.length > 0
+      ? sortBySpecs(summary, [desc("total_cost"), ...byCols.map((c) => asc(c))])
+      : summary) as unknown as Frame<CostAttributionSchema<SchemaOfFrame<L>, Model, Summarize, By, CacheWriteTok, CurrencyCol>>;
   },
 );
 
@@ -1232,10 +1295,28 @@ export const costAttribution: (spans: AnyFrame, pricing: AnyFrame, opts?: CostAt
  * optional time-to-first-token percentiles (`ttft_p50_ms`, `ttft_p95_ms`), and zero-guarded
  * decode throughput `tokens_per_sec`, with all latency/throughput outputs tagged `nonAdditive`.
  */
-export const latencyMetrics: <S extends Schema = DynamicSchema>(opts?: LatencyMetricsOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const latencyMetrics: <
+  S extends Schema = DynamicSchema,
+  const By extends string | readonly string[] | undefined = undefined,
+  const BucketAs extends string = "bucket",
+  const Every extends FixedDurationInput | undefined = undefined,
+  const Quantiles extends readonly number[] | undefined = undefined,
+  const Ttft extends string | undefined = undefined,
+>(
+  opts?: LatencyMetricsOptions<By, BucketAs, Every, Quantiles, Ttft>,
+) => FrameFn<S, LatencyMetricsSchema<S, By, BucketAs, Every, Quantiles, Ttft>> = /* @__PURE__ */ takes(
   "genai.latencyMetrics",
   "1 duration durationUnit outputTokens ttft ttftUnit by time every tz bucketAs quantiles approx",
-  <S extends Schema = DynamicSchema>(opts: LatencyMetricsOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const By extends string | readonly string[] | undefined = undefined,
+    const BucketAs extends string = "bucket",
+    const Every extends FixedDurationInput | undefined = undefined,
+    const Quantiles extends readonly number[] | undefined = undefined,
+    const Ttft extends string | undefined = undefined,
+  >(
+    opts: LatencyMetricsOptions<By, BucketAs, Every, Quantiles, Ttft> = {},
+  ): FrameFn<S, LatencyMetricsSchema<S, By, BucketAs, Every, Quantiles, Ttft>> => {
     const durationCol = ident(opts.duration ?? "Duration");
     const durationUnit = opts.durationUnit ?? "ns";
     unitScale(durationUnit, "ns", "genai.latencyMetrics");
@@ -1367,7 +1448,7 @@ export const latencyMetrics: <S extends Schema = DynamicSchema>(opts?: LatencyMe
         .untyped();
 
       return groupKeys.length > 0 ? sortBySpecs(out, groupKeys.map((k) => asc(k))) : out;
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, LatencyMetricsSchema<S, By, BucketAs, Every, Quantiles, Ttft>>;
   },
 );
 
@@ -1380,10 +1461,20 @@ export const latencyMetrics: <S extends Schema = DynamicSchema>(opts?: LatencyMe
  * `p90_score`, `std_score`) across `by` dimensions (default `["model"]`). Tags all score and rate metrics as
  * `nonAdditive` via `withRoles()` so `rollup()` refuses unsafe re-averaging.
  */
-export const evalSummary: <S extends Schema = DynamicSchema>(opts?: EvalSummaryOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const evalSummary: <
+  S extends Schema = DynamicSchema,
+  const By extends string | readonly string[] | undefined = undefined,
+>(
+  opts?: EvalSummaryOptions<By>,
+) => FrameFn<S, EvalSummarySchema<S, By>> = /* @__PURE__ */ takes(
   "genai.evalSummary",
   "1 score passThreshold by",
-  <S extends Schema = DynamicSchema>(opts: EvalSummaryOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const By extends string | readonly string[] | undefined = undefined,
+  >(
+    opts: EvalSummaryOptions<By> = {},
+  ): FrameFn<S, EvalSummarySchema<S, By>> => {
     const scoreCol = ident(opts.score ?? "score");
     const passThreshold = opts.passThreshold ?? 0.5;
     if (typeof passThreshold !== "number" || !Number.isFinite(passThreshold)) {
@@ -1449,7 +1540,7 @@ export const evalSummary: <S extends Schema = DynamicSchema>(opts?: EvalSummaryO
         .untyped();
 
       return byCols.length > 0 ? sortBySpecs(out, byCols.map((c) => asc(c))) : out;
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, EvalSummarySchema<S, By>>;
   },
 );
 
@@ -1461,10 +1552,20 @@ export const evalSummary: <S extends Schema = DynamicSchema>(opts?: EvalSummaryO
  * Aggregate multi-step agent/tool-call spans by `TraceId`: `span_count`, `llm_calls`, `tool_calls`,
  * `max_depth`, `root_operation`, `total_tokens`, `total_duration_ms`, `has_error`, `first_ts`, and `last_ts`.
  */
-export const agentTraceTree: <S extends Schema = DynamicSchema>(opts?: AgentTraceTreeOptions) => FrameFn<S, DynamicSchema> = /* @__PURE__ */ takes(
+export const agentTraceTree: <
+  S extends Schema = DynamicSchema,
+  const TraceId extends string | undefined = undefined,
+>(
+  opts?: AgentTraceTreeOptions<TraceId>,
+) => FrameFn<S, AgentTraceTreeSchema<S, TraceId>> = /* @__PURE__ */ takes(
   "genai.agentTraceTree",
   "1 traceId spanId parentSpanId time duration durationUnit operation inputTokens outputTokens status errorCode depth llmOperations toolOperations",
-  <S extends Schema = DynamicSchema>(opts: AgentTraceTreeOptions = {}): FrameFn<S, DynamicSchema> => {
+  <
+    S extends Schema = DynamicSchema,
+    const TraceId extends string | undefined = undefined,
+  >(
+    opts: AgentTraceTreeOptions<TraceId> = {},
+  ): FrameFn<S, AgentTraceTreeSchema<S, TraceId>> => {
     const parentCol = ident(opts.parentSpanId ?? "ParentSpanId");
     const durationCol = ident(opts.duration ?? "Duration");
     const durationUnit = opts.durationUnit ?? "ns";
@@ -1625,7 +1726,7 @@ export const agentTraceTree: <S extends Schema = DynamicSchema>(opts?: AgentTrac
         .untyped();
 
       return sortBySpecs(aggregated, [asc(traceIdCol)]);
-    }) as FrameFn<S, DynamicSchema>;
+    }) as unknown as FrameFn<S, AgentTraceTreeSchema<S, TraceId>>;
   },
 );
 

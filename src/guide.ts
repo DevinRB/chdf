@@ -141,7 +141,8 @@ function buildCatalog(extra?: CustomDocs): readonly FunctionDoc[] {
 
   for (const [name, info] of Object.entries(getPackDocs())) {
     const ns = name.slice(0, name.indexOf("."));
-    const example = info.example ?? (ns ? `import { ${ns} } from "@chdf/chdf/packs/${ns}";` : undefined);
+    const imp = ns ? `import { ${ns} } from "@chdf/chdf/packs/${ns}";` : undefined;
+    const example = info.example ? (imp ? `${imp} ${info.example}` : info.example) : imp;
     const signature = info.signature.startsWith(name) ? info.signature : `${name}${info.signature}`;
     entries.push(
       Object.freeze({

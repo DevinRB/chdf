@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, ChdfError, loadPlan, planHash, t, tableRef, toLocal } from "../src/index.ts";
+import { canonicalize, ChdfError, loadPlan, planHash, t, tableRef, toLocal, type ColType, type CountCol, type Frame, type TBool, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import {
   apdex,
@@ -518,6 +518,98 @@ test("§5.6, L8, L9, L11, L12 [fixture]: otel matches Error and STATUS_CODE_ERRO
   assert.throws(() => richSpans.pipe(redMetrics({ by: ["svc"], duration: "dur", quantiles: [] })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
   assert.throws(() => richSpans.pipe(redMetrics({ by: ["svc"], duration: "dur", spanKind: [] })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
   assert.throws(() => richSpans.pipe(redMetrics({ by: ["svc"], duration: "dur", spanKindCol: "MissingKind" })), (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+});
+
+test("§5.6 [fixture]: otel durationUnit aliases, conflict E-TYPE, and static output schemas enforce compile-time E-NAME (#459)", () => {
+  type Exact<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+  type SchemaOf<F> = F extends Frame<infer S> ? S : never;
+  const assertType = <_T extends true>(): void => {};
+
+  const spansTbl = tableRef(DB, "otel_static_spans", {
+    Timestamp: t.DateTime64(9, "UTC"),
+    TraceId: t.String,
+    SpanId: t.String,
+    ParentSpanId: t.String,
+    ServiceName: t.String,
+    SpanKind: t.String,
+    Duration: t.Int64,
+    StatusCode: t.String,
+  });
+  const logsTbl = tableRef(DB, "otel_static_logs", {
+    Timestamp: t.DateTime64(9, "UTC"),
+    TraceId: t.String,
+    SpanId: t.String,
+    ServiceName: t.String,
+    SeverityText: t.String,
+    SeverityNumber: t.Int32,
+  });
+
+  // durationUnit alias matches unit across withDurationMs and apdex, and passing both fails with E-TYPE
+  assert.equal(
+    planHash(spansTbl.pipe(withDurationMs({ durationUnit: "us" })).toIR()),
+    planHash(spansTbl.pipe(withDurationMs({ unit: "us" })).toIR()),
+  );
+  assert.throws(
+    () => spansTbl.pipe(withDurationMs({ durationUnit: "us", unit: "us" } as never)),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  const apdexCanon = spansTbl.groupBy("ServiceName").agg((r) => ({ s: apdex({ duration: r.Duration, targetMs: 100, durationUnit: "us" }) })).sql().sql;
+  const apdexAlias = spansTbl.groupBy("ServiceName").agg((r) => ({ s: apdex({ duration: r.Duration, targetMs: 100, unit: "us" }) })).sql().sql;
+  assert.equal(apdexCanon, apdexAlias);
+  assert.throws(
+    () => spansTbl.groupBy("ServiceName").agg((r) => ({ s: apdex({ duration: r.Duration, targetMs: 100, durationUnit: "ns", unit: "ns" } as never) })),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+
+  // Static output schemas preserve types and fail compile-time E-NAME on absent columns
+  const durF = spansTbl.pipe(withDurationMs());
+  type DurS = SchemaOf<typeof durF>;
+  assertType<Exact<DurS["ServiceName"], ColType<TStr, false>>>();
+  assertType<Exact<DurS["duration_ms"], ColType<TFloat, true>>>();
+
+  const redF = spansTbl.pipe(redMetrics({ every: "5m", quantiles: [0.5, 0.99] }));
+  type RedS = SchemaOf<typeof redF>;
+  assertType<Exact<RedS["bucket"], ColType<TTime, false>>>();
+  assertType<Exact<RedS["ServiceName"], ColType<TStr, false>>>();
+  assertType<Exact<RedS["requests"], CountCol>>();
+  assertType<Exact<RedS["rps"], ColType<TFloat, false>>>();
+  assertType<Exact<RedS["p50_ms"], ColType<TFloat, true>>>();
+  assertType<Exact<RedS["p99_ms"], ColType<TFloat, true>>>();
+  // @ts-expect-error p95_ms was not requested in quantiles: [0.5, 0.99]
+  const _badRed = (): unknown => redF.c.p95_ms;
+  assert.equal(typeof _badRed, "function");
+
+  const sloF = spansTbl.pipe(sloSummary({ maxLatencyMs: 100, quantiles: [0.95] }));
+  type SloS = SchemaOf<typeof sloF>;
+  assertType<Exact<SloS["sli"], ColType<TFloat, false>>>();
+  assertType<Exact<SloS["burn_rate"], ColType<TFloat, false>>>();
+  assertType<Exact<SloS["p95_ms"], ColType<TFloat, true>>>();
+
+  const trF = spansTbl.pipe(traceSummary());
+  type TrS = SchemaOf<typeof trF>;
+  assertType<Exact<TrS["TraceId"], ColType<TStr, false>>>();
+  assertType<Exact<TrS["span_count"], CountCol>>();
+  assertType<Exact<TrS["services"], CountCol>>();
+  assertType<Exact<TrS["has_error"], ColType<TBool, false>>>();
+
+  const depF = serviceDependencies(spansTbl, { quantiles: [0.5, 0.99] });
+  type DepS = SchemaOf<typeof depF>;
+  assertType<Exact<DepS["caller"], ColType<TStr, false>>>();
+  assertType<Exact<DepS["callee"], ColType<TStr, false>>>();
+  assertType<Exact<DepS["p99_ms"], ColType<TFloat, true>>>();
+
+  const logF = logsTbl.pipe(logSummary({ bucketAs: "minute" }));
+  type LogS = SchemaOf<typeof logF>;
+  assertType<Exact<LogS["minute"], ColType<TTime, false>>>();
+  assertType<Exact<LogS["total_logs"], CountCol>>();
+
+  const corrF = correlateLogs(spansTbl, logsTbl);
+  type CorrS = SchemaOf<typeof corrF>;
+  assertType<Exact<CorrS["ServiceName"], ColType<TStr, false>>>();
+  assertType<Exact<CorrS["log_count"], ColType<TInt<64, false>, false>>>();
+  // @ts-expect-error absent column rejected on CorrelateLogsSchema
+  const _badCorr = (): unknown => corrF.c.missing_log_col;
+  assert.equal(typeof _badCorr, "function");
 });
 
 

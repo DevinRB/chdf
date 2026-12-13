@@ -9,6 +9,8 @@
 // (either the fixture timestamp or the live run's timestamp).
 
 import { aggFn, ago, count, desc, dictGet, expr, fromRequest, law, lit, now, param, rank, rollup, rowNumber, t, validateRequest, when, where, type AnyFrame } from "../src/index.ts";
+import { analytics } from "../src/packs/analytics.ts";
+import { qf } from "../src/packs/qf.ts";
 import { ts } from "../src/packs/ts.ts";
 import { db, sdb, semantic } from "./model.ts";
 
@@ -746,5 +748,41 @@ export const questions: readonly Question[] = [
         .agg(() => ({ issues: count() }))
         .filter((r) => rowNumber({ orderBy: [desc("issues"), "label"] }).over({ by: r.state }).le(2))
         .sortBy("state", desc("issues"), "label"),
+  },
+  {
+    id: "ci-workflow-retention",
+    asks: "For completed CI runs, what share of daily workflow cohorts run again on days 1..3 (role-defaulted eventTime + entityKeys)?",
+    // Exercises analytics.retention() with role-defaulted eventTime (`created_at`) and entityKeys (`workflow`) (#459).
+    frame: () => completedRuns().pipe(analytics.retention({ every: "1d", periods: 3 })),
+  },
+  {
+    id: "ci-event-abtest",
+    asks: "How does completed CI run duration differ by trigger event relative to pull_request runs via Welch Student-t testing?",
+    // Exercises analytics.abTest() continuous Welch Student-t mode and static AbTestSchema projection over completed runs (#459).
+    frame: () =>
+      completedRuns()
+        .pipe(analytics.abTest({ variant: "event", control: "pull_request", metric: "duration_s" }))
+        .select((r) => ({
+          event: r.event,
+          n: r.n,
+          mean_s: r.mean.round(2),
+          lift_s: r.lift.round(2),
+          p_value: r.p_value.round(6),
+          significant: r.significant,
+        })),
+  },
+  {
+    id: "ci-duration-moments",
+    asks: "Per workflow, what are completed run counts plus single-pass skewness and excess kurtosis of run duration?",
+    // Exercises qf.skewness() and qf.kurtosis() domain statistical aggregates (#459).
+    frame: () =>
+      completedRuns()
+        .groupBy("workflow")
+        .agg((r) => ({
+          runs: count(),
+          skewness: qf.skewness({ returns: r.duration_s }),
+          kurtosis: qf.kurtosis({ returns: r.duration_s }),
+        }))
+        .sortBy("workflow"),
   },
 ];
