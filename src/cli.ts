@@ -31,11 +31,19 @@ import { canonical } from "./value.ts";
 export interface CliIo {
   stdout(text: string): void;
   stderr(text: string): void;
+  readStdin?: () => Promise<string> | string;
 }
 
 const DEFAULT_IO: CliIo = {
   stdout: (t) => process.stdout.write(`${t}\n`),
   stderr: (t) => process.stderr.write(`${t}\n`),
+  readStdin: async () => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of process.stdin) {
+      chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  },
 };
 
 const BOOLEAN_FLAGS = new Set([
@@ -44,6 +52,8 @@ const BOOLEAN_FLAGS = new Set([
   "ndjson",
   "exact",
   "local",
+  "password-stdin",
+  "token-stdin",
   "require-causal",
   "no-assumptions",
   "fail-on-advisory",
@@ -61,7 +71,7 @@ const BOOLEAN_FLAGS = new Set([
   "chdf-only",
 ]);
 
-const AUTH_FLAGS = ["user", "password", "key", "token"] as const;
+const AUTH_FLAGS = ["user", "password", "password-stdin", "key", "token", "token-stdin"] as const;
 const SOURCE_FLAGS = ["file", "sqlite-table", "format", "compression"] as const;
 
 const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
@@ -330,11 +340,46 @@ function resolveTableTarget(
   fail("E-NAME", `Table ${JSON.stringify(rawTable)} was not found in the catalog.`);
 }
 
-function authFromFlags(flags: ParsedFlags): Auth | undefined {
+async function readCliStdin(io: CliIo): Promise<string> {
+  const raw = io.readStdin ? await io.readStdin() : await DEFAULT_IO.readStdin!();
+  return raw.replace(/(?:\r?\n)+$/, "");
+}
+
+async function authFromFlags(flags: ParsedFlags, io: CliIo): Promise<Auth | undefined> {
   const user = strFlag(flags, "user") ?? process.env["CHDF_USER"];
-  const password = strFlag(flags, "password") ?? process.env["CHDF_PASSWORD"];
+  const argvPassword = strFlag(flags, "password");
+  const argvToken = strFlag(flags, "token");
+  const passwordStdin = flags["password-stdin"] === true;
+  const tokenStdin = flags["token-stdin"] === true;
+
+  if (argvPassword !== undefined && passwordStdin) {
+    fail("E-TYPE", "Cannot combine --password and --password-stdin.");
+  }
+  if (argvToken !== undefined && tokenStdin) {
+    fail("E-TYPE", "Cannot combine --token and --token-stdin.");
+  }
+  if (passwordStdin && tokenStdin) {
+    fail("E-TYPE", "Cannot read both --password-stdin and --token-stdin from stdin.");
+  }
+  if (argvPassword !== undefined) {
+    io.stderr("Warning: --password on the command line exposes secrets in process listings; use --password-stdin or CHDF_PASSWORD instead.");
+  }
+  if (argvToken !== undefined) {
+    io.stderr("Warning: --token on the command line exposes secrets in process listings; use --token-stdin or CHDF_TOKEN instead.");
+  }
+
+  let token = argvToken ?? process.env["CHDF_TOKEN"];
+  if (tokenStdin) {
+    token = await readCliStdin(io);
+    if (!token) fail("E-TYPE", "--token-stdin received an empty token on stdin.");
+  }
+  let password = argvPassword ?? process.env["CHDF_PASSWORD"];
+  if (passwordStdin) {
+    if (!user) fail("E-TYPE", "--password-stdin requires --user or CHDF_USER.");
+    password = await readCliStdin(io);
+  }
+
   const key = strFlag(flags, "key") ?? process.env["CHDF_KEY"];
-  const token = strFlag(flags, "token") ?? process.env["CHDF_TOKEN"];
   if (token) return { token: async () => token };
   if (user && key !== undefined) return { headers: { user, key } };
   if (user) return { basic: { user, password: password ?? "" } };
@@ -545,7 +590,7 @@ const USAGE = [
   "  --version, -v    Print chdf version",
   "",
   "Auth flags (or CHDF_USER / CHDF_PASSWORD / CHDF_KEY / CHDF_TOKEN env):",
-  "  --user <u> --password <p> | --user <u> --key <k> | --token <t>",
+  "  --user <u> (--password-stdin | --password <p>) | --user <u> --key <k> | --token-stdin | --token <t>",
 ].join("\n");
 
 /** Programmatic entry point for the `chdf` CLI. Returns process exit code (`0` on success). */
@@ -589,7 +634,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const url = strFlag(flags, "url") ?? process.env["CHDF_URL"];
       const local = isLocalTarget(flags, url);
       if (!local && !url) fail("E-TYPE", "chdf doctor requires --url <url> (or CHDF_URL) or --local.");
-      const auth = authFromFlags(flags);
+      const auth = await authFromFlags(flags, io);
       const transport = local
         ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
         : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
@@ -625,7 +670,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         }
         return 0;
       }
-      const auth = authFromFlags(flags);
+      const auth = await authFromFlags(flags, io);
       const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
       const databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
       const conn = local
@@ -675,7 +720,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         fail("E-TYPE", `chdf describe --scan must be "bounded" or "full", got ${JSON.stringify(scanFlag)}.`);
       }
       const windowFlag = strFlag(flags, "window") as FixedDurationInput | undefined;
-      const auth = authFromFlags(flags);
+      const auth = await authFromFlags(flags, io);
       const snapPath = strFlag(flags, "snapshot");
       const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
       const inferredDb = tableArg?.includes(".") ? [tableArg.slice(0, tableArg.indexOf("."))] : undefined;
@@ -730,7 +775,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
 
       if (fileFlag) {
         const { descriptor, defaultTable } = fileSourceFromFlags(flags);
-        const auth = authFromFlags(flags);
+        const auth = await authFromFlags(flags, io);
         const pulledAt = strFlag(flags, "now") ?? new Date().toISOString().replace(/\.\d+Z$/, "Z");
         const dbName = strFlag(flags, "db") ?? strFlag(flags, "databases") ?? "local";
         const tableName = strFlag(flags, "table") ?? defaultTable;
@@ -778,7 +823,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const overlayPath = strFlag(flags, "overlay");
       const overlay = overlayPath ? parseOverlay(readFileSync(resolve(overlayPath), "utf8")) : undefined;
 
-      const auth = authFromFlags(flags);
+      const auth = await authFromFlags(flags, io);
       const transport = local
         ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
         : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
@@ -1071,7 +1116,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const maxColWidth = Math.max(4, parseNonNegIntFlag(flags, "max-width", 48, "head"));
       const colsFlag = strFlag(flags, "columns");
       const columns = colsFlag ? colsFlag.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
-      const auth = authFromFlags(flags);
+      const auth = await authFromFlags(flags, io);
       const snapPath = strFlag(flags, "snapshot");
       const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
       const inferredDb = tableArg?.includes(".") ? [tableArg.slice(0, tableArg.indexOf("."))] : undefined;
@@ -1166,7 +1211,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       const url = explicitUrl ?? envUrl;
       const explicitLocal = isLocalTarget(flags, explicitUrl) || (Boolean(fileFlag) && !explicitUrl);
       const snapPath = strFlag(flags, "snapshot");
-      const auth = authFromFlags(flags);
+      const auth = await authFromFlags(flags, io);
       const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
       const databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
       const nowClock = nowFlag ? { now: () => nowFlag } : {};
@@ -1337,7 +1382,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         chdfOnly,
         limit,
       });
-      const auth = authFromFlags(flags);
+      const auth = await authFromFlags(flags, io);
       const conn = local
         ? await connectLocal({ path: chdbPathFromFlags(flags, url), ...(targetDb ? { databases: [targetDb] } : {}) })
         : await connect({ url: url!, ...(auth ? { auth } : {}), ...(targetDb ? { databases: [targetDb] } : {}) });
@@ -1391,7 +1436,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         ...(database ? { database } : {}),
         limit,
       });
-      const auth = authFromFlags(flags);
+      const auth = await authFromFlags(flags, io);
       const conn = local
         ? await connectLocal({ path: chdbPathFromFlags(flags, url), databases: ["system"] })
         : await connect({ url: url!, ...(auth ? { auth } : {}), databases: ["system"] });

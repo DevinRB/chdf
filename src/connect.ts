@@ -2155,6 +2155,9 @@ export function connectImpl(options: unknown): Promise<Connection> {
   if (opts.onEvent !== undefined && typeof opts.onEvent !== "function") {
     fail("E-TYPE", "connect({ onEvent }) must be a function.");
   }
+  if (opts.paramsInBody !== undefined && typeof opts.paramsInBody !== "boolean") {
+    fail("E-TYPE", "connect({ paramsInBody }) must be a boolean.");
+  }
   const validatedBudget = opts.budget !== undefined ? validateBudget(opts.budget) : undefined;
   const validatedCache = opts.cache !== undefined ? validateCacheOptions(opts.cache) : undefined;
   if (opts.retry !== undefined) validateRetryOptions(opts.retry);
@@ -2176,6 +2179,7 @@ export function connectImpl(options: unknown): Promise<Connection> {
       ...(validatedLogComment ? { logComment: validatedLogComment } : {}),
       ...(validatedSettings ? { settings: validatedSettings } : {}),
       ...(opts.fetch ? { fetch: opts.fetch } : {}),
+      ...(opts.paramsInBody ? { paramsInBody: true } : {}),
     });
 
   return (async () => {

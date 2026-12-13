@@ -341,3 +341,96 @@ test("decision 0120, L8 (#417) [fixture]: urlExpr/s3Expr preserve structure & co
     Object.defineProperty(process, "versions", origDesc);
   }
 });
+
+test("L8 [fixture]: Wave G2 chDB async parameterized exec(), multi-chunk Arrow streaming, and sources namedCollection advisories (§12.6)", async () => {
+  // 1. Sources emit clear namedCollection advisories when inline credentials are used, and omit them for namedCollection / nosign / non-secret headers.
+  assert.match(
+    s3Expr({ url: "https://s3.example/a.parquet", accessKeyId: "AK", secretAccessKey: "SK" }).advisory ?? "",
+    /namedCollection/,
+  );
+  assert.equal(
+    s3Expr({ namedCollection: "lake_creds", url: "https://s3.example/a.parquet" }).advisory,
+    undefined,
+  );
+  assert.equal(
+    s3Expr({ url: "https://s3.example/pub.parquet", nosign: true }).advisory,
+    undefined,
+  );
+  assert.match(
+    postgresExpr({ host: "127.0.0.1:5432", database: "app", table: "t", user: "u", password: "pw" }).advisory ?? "",
+    /namedCollection/,
+  );
+  assert.equal(postgresExpr({ namedCollection: "pg_prod", table: "t" }).advisory, undefined);
+  assert.match(
+    mysqlExpr({ host: "127.0.0.1:3306", database: "app", table: "t", user: "u", password: "pw" }).advisory ?? "",
+    /namedCollection/,
+  );
+  assert.equal(mysqlExpr({ namedCollection: "my_prod", table: "t" }).advisory, undefined);
+  assert.match(
+    icebergExpr({ url: "https://s3.example/ice", accessKeyId: "AK", secretAccessKey: "SK" }).advisory ?? "",
+    /namedCollection/,
+  );
+  assert.match(
+    deltaLakeExpr({ url: "https://s3.example/delta", accessKeyId: "AK", secretAccessKey: "SK" }).advisory ?? "",
+    /namedCollection/,
+  );
+  assert.match(
+    urlExpr("https://example.com/a.parquet", { headers: { Authorization: "Bearer sec" } }).advisory ?? "",
+    /namedCollection/,
+  );
+  assert.equal(urlExpr("https://example.com/a.parquet", { headers: { Accept: "application/octet-stream" } }).advisory, undefined);
+
+  // 2. Embedded chDB async parameterized exec() binds hostile strings/bigints/arrays without interpolation, and rejects invalid param keys.
+  const tr = createChdbTransport();
+  try {
+    await tr.exec("CREATE DATABASE IF NOT EXISTS g2_db");
+    await tr.exec("DROP TABLE IF EXISTS g2_db.items");
+    await tr.exec(
+      "CREATE TABLE g2_db.items (id UInt64, label String, tags Array(String)) ENGINE = MergeTree ORDER BY id",
+    );
+    const hostile = "o'hare'); DROP TABLE g2_db.items; --";
+    await tr.exec(
+      "INSERT INTO g2_db.items VALUES ({id:UInt64}, {label:String}, {tags:Array(String)})",
+      { id: 9007199254740995n, label: hostile, tags: ["alpha", "o'beta"] },
+    );
+    await assert.rejects(
+      () => tr.exec("SELECT 1", { "bad;name": "x" }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-PARAM",
+    );
+
+    // Verify parameterized insert + incremental multi-chunk Arrow streaming (150k rows) & early break cancellation.
+    const conn = await connectLocal({ databases: ["g2_db", "system"] });
+    try {
+      const readBack = await conn.db.g2_db!.items!.collect();
+      assert.equal(readBack.numRows, 1);
+      assert.equal(readBack.col("id").get(0), 9007199254740995n);
+      assert.equal(readBack.col("label").get(0), "o'hare'); DROP TABLE g2_db.items; --");
+
+      const nums = conn.db.system!.numbers!.limit(150_000).select("number");
+      let batches = 0;
+      let totalRows = 0;
+      for await (const batch of nums.stream()) {
+        batches++;
+        totalRows += batch.numRows;
+      }
+      assert.ok(batches >= 2, `expected multi-chunk chdb streaming (>=2 batches), got ${batches}`);
+      assert.equal(totalRows, 150_000);
+
+      // Early break cancels stream cleanly and releases session lock for subsequent queries.
+      let earlyBatches = 0;
+      for await (const _batch of nums.stream()) {
+        earlyBatches++;
+        break;
+      }
+      assert.equal(earlyBatches, 1);
+      const after = await conn.db.system!.numbers!.limit(3).collect();
+      assert.equal(after.numRows, 3);
+    } finally {
+      await conn.disconnect();
+    }
+    await tr.exec("DROP DATABASE IF EXISTS g2_db");
+  } finally {
+    await tr.close();
+  }
+});
+

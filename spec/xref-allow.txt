@@ -114,4 +114,18 @@ quantileExactInclusiveOrNull
 allow_nullable_key
 # ClickHouse telemetry table cited in spec/spec.md §9.2 (decision 0146).
 opentelemetry_span_log
+# Secrets hygiene & embedded chdb/sources identifiers cited in spec/spec.md §12.6 (decision 0147).
+CHDF_PASSWORD
+CHDF_TOKEN
+namedCollection
+accessKeyId
+secretAccessKey
+displaySql
+SourceDescriptor
+queryAsync
+queryBindAsync
+queryStream
+queryStreamBind
+TypeError
+createChdbTransport
 

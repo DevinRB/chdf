@@ -47,7 +47,7 @@ import {
 } from "./http-wire.ts";
 import { buildCapabilities, buildProbeSql, defaultCapabilities, inspectProbeHeaders } from "./probe.ts";
 import { fixedDuration } from "./value.ts";
-import { encodeHttpRequest, validateBaseUrl, validateHeaders, wireParams } from "./wire.ts";
+import { encodeHttpRequest, fetchWithRedirectBlock, validateBaseUrl, validateHeaders, wireParams } from "./wire.ts";
 
 export {
   concatBytes,
@@ -462,6 +462,7 @@ export interface DirectTransportOptions {
   readonly logComment?: string;
   readonly settings?: Readonly<Record<string, string | number | boolean>>;
   readonly fetch?: typeof globalThis.fetch;
+  readonly paramsInBody?: boolean;
 }
 
 const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
@@ -483,6 +484,10 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
   if (options.fetch !== undefined && typeof options.fetch !== "function") {
     fail("E-TYPE", "connect({ fetch }) must be a function.");
   }
+  if (options.paramsInBody !== undefined && typeof options.paramsInBody !== "boolean") {
+    fail("E-TYPE", "connect({ paramsInBody }) must be a boolean.");
+  }
+  const paramsInBody = options.paramsInBody === true;
   const idleTimeoutMs = parseIdleTimeoutMs(options.idleTimeout);
   const defaultHeaderTimeoutMs = parseOptionalTimeoutMs(options.headerTimeout);
   const defaultTotalTimeoutMs = parseOptionalTimeoutMs(options.timeout);
@@ -516,11 +521,10 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
           auth: options.auth,
           ...(killHeaders ? { headers: killHeaders } : {}),
         });
-        const res = await doFetch(req.url, {
+        const res = await fetchWithRedirectBlock(doFetch, req.url, {
           method: req.method,
           headers: req.headers,
           body: req.body,
-          redirect: req.redirect,
           signal: killCtrl.signal,
         });
         await res.body?.cancel().catch(() => {});
@@ -627,11 +631,10 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         let res: Response;
         try {
           inFlightOnServer = true;
-          res = await doFetch(req.url, {
+          res = await fetchWithRedirectBlock(doFetch, req.url, {
             method: req.method,
             headers: req.headers,
             body: req.body,
-            redirect: req.redirect,
             signal: attemptController.signal,
           });
         } catch (err) {
@@ -851,6 +854,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
             queryId: attemptQueryId,
             auth: options.auth,
             ...(forceRefresh ? { forceRefresh: true } : {}),
+            ...(paramsInBody ? { paramsInBody: true } : {}),
             ...(mergedHeaders ? { headers: mergedHeaders } : {}),
             ...(reqTraceparent !== undefined ? { traceparent: reqTraceparent } : {}),
           }),

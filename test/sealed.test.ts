@@ -2514,6 +2514,213 @@ test("L8 [fixture]: createEndpointTransport refreshes auth.token({ forceRefresh:
   );
 });
 
+test("L8 [fixture]: Wave G2 createSealedHandler enforces KILL QUERY on abort, timeouts (504 E-TIMEOUT), JSON log_comment, audit hooks, Workers redirect guard, and paramsInBody (§12.2, §12.6)", async () => {
+  const tbl = tableRef("app", "orders", { id: t.UInt32, tenant: t.String });
+  const q = tbl.filter((r) => r.tenant.eq(param("tenant"))).select("id");
+  const sealed = seal({ q }, { target: "endpoints" });
+  const route = (sealed.manifest.queries[0] as { readonly route: string }).route;
+  const hash = sealed.manifest.queries[0]!.hash;
+
+  // Build valid 1-column UInt32 RowBinaryWithNamesAndTypes response bytes.
+  const enc = new TextEncoder();
+  const colName = enc.encode("id");
+  const colType = enc.encode("UInt32");
+  const rb1 = new Uint8Array(1 + 1 + colName.length + 1 + colType.length + 4);
+  let off = 0;
+  rb1[off++] = 1;
+  rb1[off++] = colName.length; rb1.set(colName, off); off += colName.length;
+  rb1[off++] = colType.length; rb1.set(colType, off); off += colType.length;
+  new DataView(rb1.buffer).setUint32(off, 42, true);
+
+  // 1. paramsInBody: true on createSealedClient / createEndpointTransport sends multipart body with ZERO param_* in URL.
+  const capturedUrls: string[] = [];
+  const capturedContentTypes: (string | null)[] = [];
+  const paramsBodyClient = createSealedClient(sealed.manifest, {
+    url: "https://sealed.example.invalid",
+    arrow: false,
+    retry: false,
+    paramsInBody: true,
+    fetch: (async (input, init) => {
+      capturedUrls.push(String(input));
+      capturedContentTypes.push(new Request(input, init).headers.get("content-type"));
+      return new Response(rb1, { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+  const bodyRes = await paramsBodyClient.run("q", { tenant: "secret-tenant-token" });
+  assert.equal(bodyRes.numRows, 1);
+  assert.equal(capturedUrls.length, 1);
+  assert.ok(!capturedUrls[0]!.includes("param_tenant"), "paramsInBody must keep param_* out of URL query string");
+  assert.ok(!capturedUrls[0]!.includes("secret-tenant-token"));
+  assert.match(capturedContentTypes[0] ?? "", /multipart\/form-data/i);
+
+  // 2. createSealedHandler emits cancel_http_readonly_queries_on_client_close=1, structured JSON log_comment (filtering secret keys), and isolated audit hooks.
+  const upstreamCalls: { url: string; body: string; killParam?: string; logComment?: string; cancelClose?: string }[] = [];
+  const reqEvents: unknown[] = [];
+  const resEvents: unknown[] = [];
+  const errEvents: unknown[] = [];
+
+  const auditHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    auth: { headers: { user: "svc", key: "svc-key" } },
+    authorize: () => ({ tenant: "acme" }),
+    logComment: () => ({
+      trace: "gw-1\nline",
+      token: "SHOULD_NEVER_LEAK",
+      secretKey: "NO_LEAK",
+    }),
+    onRequest: (ev) => {
+      reqEvents.push(ev);
+      throw new Error("boom in onRequest must be isolated");
+    },
+    onResponse: (ev) => {
+      resEvents.push(ev);
+      throw new Error("boom in onResponse must be isolated");
+    },
+    onError: (ev) => {
+      errEvents.push(ev);
+      throw new Error("boom in onError must be isolated");
+    },
+    fetch: (async (input, init) => {
+      const u = new URL(String(input));
+      const bodyStr = typeof init?.body === "string" ? init.body : "";
+      upstreamCalls.push({
+        url: u.toString(),
+        body: bodyStr,
+        logComment: u.searchParams.get("log_comment") ?? undefined,
+        cancelClose: u.searchParams.get("cancel_http_readonly_queries_on_client_close") ?? undefined,
+      });
+      return new Response(rb1, { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+
+  const okResp = await auditHandler(new Request(`https://app.example${route}`));
+  assert.equal(okResp.status, 200);
+  const okBytes = new Uint8Array(await okResp.arrayBuffer());
+  assert.equal(okBytes.byteLength, rb1.byteLength);
+  assert.equal(upstreamCalls.length, 1);
+  assert.equal(upstreamCalls[0]!.cancelClose, "1");
+  const parsedComment = JSON.parse(upstreamCalls[0]!.logComment!) as Record<string, unknown>;
+  assert.equal(parsedComment["chdf"], "sealed");
+  assert.equal(parsedComment["endpoint"], "q");
+  assert.equal(parsedComment["hash"], hash);
+  assert.equal(parsedComment["tenant"], "acme");
+  assert.equal(parsedComment["trace"], "gw-1 line");
+  assert.equal(parsedComment["token"], undefined);
+  assert.equal(parsedComment["secretKey"], undefined);
+  assert.equal(reqEvents.length, 1);
+  assert.equal(resEvents.length, 1);
+  assert.equal(errEvents.length, 0);
+  const rEv = resEvents[0] as { endpoint: string; hash: string; serverQueryId: string; status: number; bytes: number };
+  assert.equal(rEv.endpoint, "q");
+  assert.equal(rEv.hash, hash);
+  assert.ok(rEv.serverQueryId.length >= 16);
+  assert.equal(rEv.status, 200);
+  assert.equal(rEv.bytes, rb1.byteLength);
+
+  // 3. Client abort triggers best-effort parameterized KILL QUERY WHERE query_id = {qid:String} ASYNC & onError audit.
+  const killCalls: { body: string; qidParam: string | null }[] = [];
+  let inFlightServerQid = "";
+  const abortCtrl = new AbortController();
+  const abortHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    onError: (ev) => errEvents.push(ev),
+    fetch: (async (input, init) => {
+      const u = new URL(String(input));
+      const bodyStr = typeof init?.body === "string" ? init.body : "";
+      if (bodyStr.startsWith("KILL QUERY")) {
+        killCalls.push({ body: bodyStr, qidParam: u.searchParams.get("param_qid") });
+        return new Response("", { status: 200 });
+      }
+      inFlightServerQid = u.searchParams.get("query_id") ?? "";
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        setTimeout(() => abortCtrl.abort(), 15);
+      });
+    }) as typeof globalThis.fetch,
+  });
+  const abortRes = await abortHandler(new Request(`https://app.example${route}?tenant=acme`, { signal: abortCtrl.signal }));
+  assert.equal(abortRes.status, 499);
+  assert.equal((await abortRes.json() as { code: string }).code, "E-ABORTED");
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(killCalls.length, 1);
+  assert.match(killCalls[0]!.body, /^KILL QUERY WHERE query_id = \{qid:String\} ASYNC/);
+  assert.equal(killCalls[0]!.qidParam, inFlightServerQid);
+
+  // 4. headerTimeoutMs & timeoutMs return HTTP 504 E-TIMEOUT and trigger KILL QUERY + onError; idleTimeoutMs aborts stalled body stream.
+  const timeoutErrEvents: unknown[] = [];
+  const hdrTimeoutKills: string[] = [];
+  const timeoutHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    headerTimeoutMs: 20,
+    onError: (ev) => timeoutErrEvents.push(ev),
+    fetch: (async (input, init) => {
+      const u = new URL(String(input));
+      const bodyStr = typeof init?.body === "string" ? init.body : "";
+      if (bodyStr.startsWith("KILL QUERY")) {
+        hdrTimeoutKills.push(u.searchParams.get("param_qid") ?? "");
+        return new Response("", { status: 200 });
+      }
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+      });
+    }) as typeof globalThis.fetch,
+  });
+  const r504 = await timeoutHandler(new Request(`https://app.example${route}?tenant=acme`));
+  assert.equal(r504.status, 504);
+  assert.equal((await r504.json() as { code: string }).code, "E-TIMEOUT");
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(hdrTimeoutKills.length, 1);
+  assert.equal(timeoutErrEvents.length, 1);
+  assert.equal((timeoutErrEvents[0] as { status: number }).status, 504);
+
+  const idleErrors: unknown[] = [];
+  const idleHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    idleTimeoutMs: 20,
+    onError: (ev) => idleErrors.push(ev),
+    fetch: (async (_input, init) => {
+      const bodyStr = typeof init?.body === "string" ? init.body : "";
+      if (bodyStr.startsWith("KILL QUERY")) return new Response("", { status: 200 });
+      const stalledStream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(rb1.subarray(0, 4));
+        },
+      });
+      return new Response(stalledStream, { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+  const stalledResp = await idleHandler(new Request(`https://app.example${route}?tenant=acme`));
+  assert.equal(stalledResp.status, 200);
+  await assert.rejects(
+    async () => { await stalledResp.arrayBuffer(); },
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TIMEOUT",
+  );
+  assert.equal(idleErrors.length, 1);
+
+  // 5. Edge / Cloudflare Workers `redirect: "error"` TypeError fallback uses `redirect: "manual"` and blocks 302 / opaqueredirect.
+  const redirectModes: (RequestRedirect | undefined)[] = [];
+  const workersRedirectHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    fetch: (async (_input, init) => {
+      redirectModes.push(init?.redirect);
+      if (init?.redirect === "error") {
+        throw new TypeError("Invalid redirect mode: error is unsupported in workerd");
+      }
+      return new Response("", { status: 302, headers: { location: "http://169.254.169.254/latest/meta-data" } });
+    }) as typeof globalThis.fetch,
+  });
+  const r302 = await workersRedirectHandler(new Request(`https://app.example${route}?tenant=acme`));
+  assert.equal(r302.status, 502);
+  assert.equal((await r302.json() as { code: string }).code, "E-NETWORK");
+  assert.deepEqual(redirectModes, ["error", "manual"]);
+
+  // Invalid handler timeout options fail synchronously with E-TYPE (L10).
+  assert.throws(
+    () => createSealedHandler(sealed.serverArtifact, { url: "https://ch.internal.invalid", timeoutMs: -1 }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+});
+
 
 
 

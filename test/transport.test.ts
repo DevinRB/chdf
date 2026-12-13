@@ -6,7 +6,7 @@ import type { CatalogSnapshot, QueryEvent, QueryProgress, Transport } from "../s
 import { encodeArrowStream } from "../src/arrow.ts";
 import { versionOf } from "../src/catalog.ts";
 import { buildConnection } from "../src/connect.ts";
-import { ChdfError, connect, t, tableRef } from "../src/index.ts";
+import { ChdfError, connect, param, t, tableRef } from "../src/index.ts";
 import { readChunkWithIdleTimeout, randomQueryId } from "../src/http-wire.ts";
 import { PROBE_SQL, buildCapabilities, buildDoctorReport, defaultCapabilities } from "../src/probe.ts";
 import { decodeRowBinary } from "../src/rowbinary.ts";
@@ -1981,6 +1981,86 @@ test("L8 [fixture]: live ClickHouse executes ExecOptions.queryId and W3C tracepa
   } finally {
     await conn.disconnect();
   }
+});
+
+test("L8 [fixture]: Wave G2 ConnectOptions.paramsInBody keeps param_* out of URLs and Workers redirect fallback blocks 302 (§9.2, §12.6)", async () => {
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const settings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["framing_output_format", "none", 1],
+    ["enable_http_compression", "0", 0],
+    ["http_wait_end_of_query", "1", 0],
+  ];
+
+  // 1. paramsInBody: true transmits bound parameters inside multipart/form-data body with zero param_* in URL.
+  const baseMock = createMockClickHouseFetch(settings);
+  const seenUrls: string[] = [];
+  const seenBodies: (string | FormData | null | undefined)[] = [];
+  let queryCount = 0;
+  const conn = await connect({
+    url: "https://ch.example.invalid:8443",
+    retry: false,
+    paramsInBody: true,
+    fetch: (async (input, init) => {
+      const urlStr = String(input);
+      const bodyText =
+        typeof init?.body === "string"
+          ? init.body
+          : init?.body instanceof FormData
+            ? String(init.body.get("query") ?? "")
+            : "";
+      if (
+        bodyText.includes("system.settings") ||
+        bodyText.includes("currentDatabase()") ||
+        bodyText.includes("FROM system.tables") ||
+        bodyText.includes("FROM system.columns") ||
+        bodyText.includes("FROM system.dictionaries") ||
+        bodyText.includes("FROM system.functions")
+      ) {
+        return baseMock.mockFetch(input, { ...init, body: bodyText });
+      }
+      queryCount++;
+      seenUrls.push(urlStr);
+      seenBodies.push(init?.body as string | FormData | undefined);
+      return baseMock.mockFetch(input, { ...init, body: bodyText });
+    }) as typeof globalThis.fetch,
+  });
+  try {
+    const p = param("minN", t.UInt32);
+    const rows = await conn.attach(tbl).filter((r) => r.n.ge(p)).bind({ minN: 70 }).collect();
+    assert.equal(rows.numRows, 1);
+    assert.equal(rows.col("n").get(0), 42);
+    assert.equal(queryCount, 1);
+    assert.ok(!seenUrls[0]!.includes("param_minN"), "paramsInBody must keep param_minN out of URL query string");
+    assert.ok(seenBodies[0] instanceof FormData, "paramsInBody must transmit parameters via FormData body");
+    assert.equal(seenBodies[0].get("param_minN"), "70");
+  } finally {
+    await conn.disconnect();
+  }
+
+  // 2. Non-boolean paramsInBody fails synchronously with E-TYPE (L10).
+  assert.throws(
+    () => connect({ url: "https://ch.example.invalid:8443", paramsInBody: "yes" as never }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+
+  // 3. Workers / Edge Runtime fallback: TypeError on redirect: "error" falls back to redirect: "manual" and rejects 302 with E-NETWORK (retryable: false).
+  const modes: (RequestRedirect | undefined)[] = [];
+  await assert.rejects(
+    () =>
+      connect({
+        url: "https://ch.example.invalid:8443",
+        retry: false,
+        fetch: (async (_input, init) => {
+          modes.push(init?.redirect);
+          if (init?.redirect === "error") {
+            throw new TypeError("redirect error mode unsupported on runtime");
+          }
+          return new Response("", { status: 302, headers: { location: "https://evil.invalid/" } });
+        }) as typeof globalThis.fetch,
+      }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-NETWORK" && e.retryable === false && /redirect/i.test(e.message),
+  );
+  assert.deepEqual(modes, ["error", "manual"]);
 });
 
 
