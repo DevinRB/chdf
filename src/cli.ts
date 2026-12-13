@@ -2,8 +2,8 @@
 // The `chdf` command-line tool: `pull`, `seal`, `check`, and `doctor` (spec §3.2, §4.6, §12.2).
 
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Auth, Capabilities, Catalog, CatalogInfo, CatalogSnapshot, CompiledQuery, FixedDurationInput, FrameInfo, ParameterOptions, Profile, SealTarget, Table, Transport } from "../spec/contracts.ts";
 import { catalog } from "./catalog.ts";
@@ -69,12 +69,15 @@ const BOOLEAN_FLAGS = new Set([
   "sql",
   "dry-run",
   "chdf-only",
+  "force",
+  "pull",
 ]);
 
 const AUTH_FLAGS = ["user", "password", "password-stdin", "key", "token", "token-stdin"] as const;
 const SOURCE_FLAGS = ["file", "sqlite-table", "format", "compression"] as const;
 
 const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
+  init: ["help", "dir", "url", "db", "databases", "type-name", "pull", "force", "dry-run", "now", ...AUTH_FLAGS],
   guide: ["help", "search"],
   doctor: ["help", "url", "local", "path", ...AUTH_FLAGS],
   info: ["help", "snapshot", "url", "local", "path", ...SOURCE_FLAGS, "db", "databases", "table", "json", ...AUTH_FLAGS],
@@ -555,24 +558,408 @@ function fileSourceFromFlags(flags: ParsedFlags): {
   return { descriptor, defaultTable, label: sqliteTable ? `${basename(absPath)}:${sqliteTable}` : basename(absPath) };
 }
 
+function starterPlaySnapshot(pulledAt: string): CatalogSnapshot {
+  const columns: Row[] = [
+    { database: "default", table: "uk_price_paid", name: "price", ordinal: "1", type: "UInt32", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0" },
+    { database: "default", table: "uk_price_paid", name: "date", ordinal: "2", type: "Date", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0" },
+    { database: "default", table: "uk_price_paid", name: "postcode1", ordinal: "3", type: "LowCardinality(String)", default_kind: "", sorting: "1", primary: "1", partition: "0", sampling: "0" },
+    { database: "default", table: "uk_price_paid", name: "postcode2", ordinal: "4", type: "LowCardinality(String)", default_kind: "", sorting: "1", primary: "1", partition: "0", sampling: "0" },
+    { database: "default", table: "uk_price_paid", name: "type", ordinal: "5", type: "Enum8('other' = 0, 'terraced' = 1, 'semi-detached' = 2, 'detached' = 3, 'flat' = 4)", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0" },
+    { database: "default", table: "uk_price_paid", name: "is_new", ordinal: "6", type: "UInt8", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0" },
+    { database: "default", table: "uk_price_paid", name: "duration", ordinal: "7", type: "Enum8('unknown' = 0, 'freehold' = 1, 'leasehold' = 2)", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0" },
+    { database: "default", table: "uk_price_paid", name: "addr1", ordinal: "8", type: "String", default_kind: "", sorting: "1", primary: "1", partition: "0", sampling: "0" },
+    { database: "default", table: "uk_price_paid", name: "addr2", ordinal: "9", type: "String", default_kind: "", sorting: "1", primary: "1", partition: "0", sampling: "0" },
+    { database: "default", table: "uk_price_paid", name: "street", ordinal: "10", type: "LowCardinality(String)", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0" },
+    { database: "default", table: "uk_price_paid", name: "locality", ordinal: "11", type: "LowCardinality(String)", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0" },
+    { database: "default", table: "uk_price_paid", name: "town", ordinal: "12", type: "LowCardinality(String)", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0" },
+    { database: "default", table: "uk_price_paid", name: "district", ordinal: "13", type: "LowCardinality(String)", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0" },
+    { database: "default", table: "uk_price_paid", name: "county", ordinal: "14", type: "LowCardinality(String)", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0" },
+  ];
+  return snapshotOf({
+    serverVersion: "26.8.1",
+    pulledAt,
+    tables: [
+      {
+        database: "default",
+        name: "uk_price_paid",
+        engine: "MergeTree",
+        sorting_key: "postcode1, postcode2, addr1, addr2",
+        primary_key: "postcode1, postcode2, addr1, addr2",
+        partition_key: "",
+        sampling_key: "",
+        definition: "",
+      },
+    ],
+    columns,
+    annotations: [{ database: "default", table: "uk_price_paid", roles: { eventTime: "date" } }],
+    stats: false,
+  });
+}
+
+const STARTER_TSCONFIG = `${JSON.stringify(
+  {
+    compilerOptions: {
+      target: "ES2022",
+      module: "ESNext",
+      moduleResolution: "Bundler",
+      types: ["node"],
+      strict: true,
+      noEmit: true,
+      allowImportingTsExtensions: true,
+      plugins: [
+        {
+          name: "@chdf/chdf/ts-plugin",
+          catalog: "./catalog.json",
+          inlayHints: false,
+        },
+      ],
+    },
+    include: ["./chdf.example.ts", "./catalog.d.ts"],
+  },
+  null,
+  2,
+)}\n`;
+
+function buildStarterExampleTs(options: {
+  readonly url: string;
+  readonly isPlay: boolean;
+  readonly snapshot: CatalogSnapshot;
+  readonly typeName: string;
+  readonly user?: string;
+}): string {
+  const { url, isPlay, snapshot, typeName, user } = options;
+  const authLine = isPlay
+    ? `  auth: { basic: { user: "play", password: "" } },`
+    : user
+      ? `  auth: { basic: { user: ${JSON.stringify(user)}, password: process.env["CHDF_PASSWORD"] ?? "" } },`
+      : `  // auth: { basic: { user: process.env["CHDF_USER"] ?? "default", password: process.env["CHDF_PASSWORD"] ?? "" } },`;
+
+  const hasUkPricePaid = snapshot.tables.some((tb) => tb.database === "default" && tb.table === "uk_price_paid");
+  if (hasUkPricePaid) {
+    return [
+      `import { readFileSync } from "node:fs";`,
+      `import { resolve } from "node:path";`,
+      `import { pathToFileURL } from "node:url";`,
+      `import { catalog, connect, count, desc } from "@chdf/chdf";`,
+      `import type { CatalogSnapshot } from "@chdf/chdf";`,
+      `import type { ${typeName} } from "./catalog.d.ts";`,
+      ``,
+      `const snapshot = JSON.parse(readFileSync(new URL("./catalog.json", import.meta.url), "utf8")) as CatalogSnapshot;`,
+      ``,
+      `export const topTowns = catalog<${typeName}>(snapshot)`,
+      `  .db.default.uk_price_paid`,
+      `  .filter((r) => [r.date.ge("2024-01-01"), r.type.eq("detached")])`,
+      `  .groupBy("town")`,
+      `  .agg((r) => ({`,
+      `    sales: count(),`,
+      `    medianPrice: r.price.quantile(0.5),`,
+      `  }))`,
+      `  .sortBy(desc("sales"))`,
+      `  .limit(10);`,
+      ``,
+      `if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {`,
+      `  const ch = await connect<${typeName}>({`,
+      `    url: ${JSON.stringify(url)},`,
+      authLine,
+      `    snapshot,`,
+      `  });`,
+      `  try {`,
+      `    const table = await ch.attach(topTowns).collect();`,
+      `    console.table([...table.rows()]);`,
+      `  } finally {`,
+      `    await ch.disconnect();`,
+      `  }`,
+      `}`,
+      ``,
+    ].join("\n");
+  }
+
+  const first = snapshot.tables[0];
+  const dbProp = first?.database ?? "default";
+  const tableProp = first?.table ?? "table";
+  return [
+    `import { readFileSync } from "node:fs";`,
+    `import { resolve } from "node:path";`,
+    `import { pathToFileURL } from "node:url";`,
+    `import { catalog, connect } from "@chdf/chdf";`,
+    `import type { CatalogSnapshot } from "@chdf/chdf";`,
+    `import type { ${typeName} } from "./catalog.d.ts";`,
+    ``,
+    `const snapshot = JSON.parse(readFileSync(new URL("./catalog.json", import.meta.url), "utf8")) as CatalogSnapshot;`,
+    ``,
+    `export const sampleRows = catalog<${typeName}>(snapshot)`,
+    `  .db[${JSON.stringify(dbProp)}][${JSON.stringify(tableProp)}]`,
+    `  .limit(10);`,
+    ``,
+    `if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {`,
+    `  const ch = await connect<${typeName}>({`,
+    `    url: ${JSON.stringify(url)},`,
+    authLine,
+    `    snapshot,`,
+    `  });`,
+    `  try {`,
+    `    const table = await ch.attach(sampleRows).collect();`,
+    `    console.table([...table.rows()]);`,
+    `  } finally {`,
+    `    await ch.disconnect();`,
+    `  }`,
+    `}`,
+    ``,
+  ].join("\n");
+}
+
+async function pullServerSnapshot(options: {
+  readonly flags: ParsedFlags;
+  readonly url?: string;
+  readonly local: boolean;
+  readonly auth?: Auth;
+}): Promise<{ readonly snapshot: CatalogSnapshot; readonly warnings: readonly string[] }> {
+  const { flags, url, local, auth } = options;
+  const profile = flags["profile"] === true;
+  let profileRows: number | undefined;
+  if (flags["profile-rows"] !== undefined) {
+    if (!profile) fail("E-TYPE", "chdf pull --profile-rows requires --profile.");
+    const rawRows = strFlag(flags, "profile-rows");
+    const parsedRows = rawRows && /^[1-9]\d*$/.test(rawRows) ? Number(rawRows) : NaN;
+    if (!Number.isSafeInteger(parsedRows) || parsedRows <= 0) {
+      fail("E-TYPE", "chdf pull --profile-rows must be a positive integer.");
+    }
+    profileRows = parsedRows;
+  }
+  if (flags["overlay"] === true) fail("E-TYPE", "chdf pull --overlay requires a file path.");
+  const overlayPath = strFlag(flags, "overlay");
+  const overlay = overlayPath ? parseOverlay(readFileSync(resolve(overlayPath), "utf8")) : undefined;
+
+  const transport = local
+    ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
+    : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
+  try {
+    const warnings: string[] = [];
+    const isDenied = (err: unknown): boolean =>
+      err instanceof ChdfError && err.code === "E-SERVER" && (err.server?.code === 497 || /ACCESS_DENIED|Not enough privileges/i.test(err.message));
+    let serverVersion: string;
+    let capabilities: Capabilities;
+    try {
+      capabilities = (await transport.probe()).capabilities;
+      serverVersion = capabilities.serverVersion;
+    } catch (err) {
+      if (!isDenied(err)) throw err;
+      warnings.push("Warning: could not read server settings (ACCESS_DENIED 497); fell back to SELECT version().");
+      const vRows = await queryTextRows(transport, "SELECT version() AS v");
+      serverVersion = vRows[0]?.["v"] ?? "unknown";
+      const baseCaps = defaultCapabilities({
+        serverVersion,
+        codec: "row_binary",
+        headersReadable: false,
+        framedResponses: false,
+        exceptionTag: false,
+        serverQueryCache: false,
+      });
+      capabilities = Object.freeze({
+        ...baseCaps,
+        overflow: Object.freeze(
+          baseCaps.overflow.map((o) => Object.freeze({ ...o, value: "unknown", limit: null, changeable: false, canTruncate: true })),
+        ),
+      });
+    }
+    const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
+    let databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : [];
+    if (!databases.length) {
+      const cur = await queryTextRows(transport, "SELECT currentDatabase() AS db");
+      databases = [cur[0]?.["db"] ?? "default"];
+    }
+    const dbsParam = [{ name: "databases", type: "Array(String)", value: databases }];
+    const optionalRows = async (sqlText: string, label: string): Promise<readonly Row[] | undefined> => {
+      try {
+        return await queryTextRows(transport, sqlText);
+      } catch (err) {
+        if (!isDenied(err)) throw err;
+        warnings.push(`Warning: could not read ${label} (ACCESS_DENIED 497); omitted from snapshot.`);
+        return undefined;
+      }
+    };
+    const [tables, columns, functions, combinators] = await Promise.all([
+      queryTextRows(transport, STATEMENTS.tables, dbsParam),
+      queryTextRows(transport, STATEMENTS.columns, dbsParam),
+      optionalRows(STATEMENTS.functions, "system.functions (fn.*/aggFn.* calls will not compile against this snapshot)"),
+      optionalRows(STATEMENTS.combinators, "system.aggregate_function_combinators"),
+    ]);
+    const withheld = tables.filter((row) => row["engine"] !== "Dictionary" && !row["definition"]).length;
+    if (withheld > 0) {
+      warnings.push(`Note: server withheld CREATE TABLE definitions for ${withheld} table(s); constraints were not read for those tables.`);
+    }
+    const pulledAt = strFlag(flags, "now") ?? new Date().toISOString().replace(/\.\d+Z$/, "Z");
+    let snapshot = snapshotOf({
+      serverVersion,
+      pulledAt,
+      tables,
+      columns,
+      ...(functions ? { functions, ...(combinators ? { combinators } : {}) } : {}),
+      ...(overlay?.annotations ? { annotations: overlay.annotations } : {}),
+      ...(overlay?.semantics ? { semantics: overlay.semantics } : {}),
+      stats: flags["no-stats"] !== true,
+    });
+    if (profile && snapshot.tables.length > 0) {
+      let conn = buildConnection(snapshot, capabilities, transport, {
+        now: () => pulledAt,
+        endpoint: url ?? "chdb://memory",
+        ...(auth ? { auth } : {}),
+        ...(profileRows !== undefined ? { budget: { discoveryRows: profileRows } } : {}),
+      });
+      try {
+        for (const tb of snapshot.tables) {
+          try {
+            conn = await conn.observe([{ database: tb.database, table: tb.table }]);
+          } catch (err) {
+            if (!isDenied(err)) throw err;
+            warnings.push(`Warning: could not profile ${tb.database}.${tb.table} (ACCESS_DENIED 497); omitted from observations.`);
+          }
+        }
+        snapshot = connectionSnapshot(conn) ?? snapshot;
+      } finally {
+        await conn.disconnect();
+      }
+    }
+    return { snapshot, warnings };
+  } finally {
+    if ("close" in transport && typeof transport.close === "function") await transport.close();
+  }
+}
+
 const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
-  pull: "Usage: chdf pull (--url <url> | --local [--path <dir>] | --file <path> [--format <fmt>] [--compression <c>] [--sqlite-table <t>]) [--db <d1,d2>] [--table <name>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts>] [--type-name <name>] [--contracts <pkg>] [--now <iso>] [--no-stats] [--no-docs]",
-  seal: "Usage: chdf seal <module> --target <handlers|endpoints|views|direct|mv> [--snapshot <catalog.json>] [--out <dir>] [--format <row_binary|arrow|negotiated>] [--view-db <db>] [--view-definer <role>] [--reader-role <role>] [--mv-db <db>] [--now <iso>] [--strip-governance] [--sign-key-env <VAR>] [--sign-key-id <id>] [--prune <deployed.json>] [--allow-raw] [--public-origin] [--acknowledge-count-disclosure] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
-  check: "Usage: chdf check <module> [--snapshot <catalog.json>] [--now <iso>] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
-  doctor: "Usage: chdf doctor (--url <url> | --local [--path <dir>])",
-  info: "Usage: chdf info [--snapshot <catalog.json> | --url <url> | --local [--path <dir>] | --file <path>] [--db <d1,d2>] [--table <db.table>] [--json]",
-  describe: "Usage: chdf describe (--url <url> | --local [--path <dir>] | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--top <n>] [--exact] [--scan <bounded|full>] [--window <dur>] [--json]",
-  head: "Usage: chdf head (--url <url> | --local [--path <dir>] | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
-  run: "Usage: chdf run <module> [export] [--export <name>] [--url <url> | --local [--path <dir>] | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--sql | --dry-run] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
-  top: "Usage: chdf top (--url <url> | --local [--path <dir>]) [--window 1h] [--limit 20] [--by hash|chdf|user] [--chdf-only] [--table <db.table>] [--max-width <n>] [--json]",
-  audit: "Usage: chdf audit (--url <url> | --local [--path <dir>]) [--database <db>] [--warn-parts 300] [--limit 20] [--max-width <n>] [--json]",
-  guide: "Usage: chdf guide [name] [--search <query>]",
+  init: [
+    "Usage: chdf init [--dir <path>] [--url <url>] [--pull] [--type-name <name>] [--force] [--dry-run]",
+    "",
+    "Scaffold a starter chdf project (`catalog.json`, `catalog.d.ts`, `chdf.example.ts`,",
+    "and `tsconfig.chdf.json` configured with `@chdf/chdf/ts-plugin`). Offline and",
+    "non-destructive by default; refuses to overwrite existing files unless `--force`.",
+    "",
+    "Examples:",
+    "  chdf init",
+    "  chdf init --dir ./analytics --url https://play.clickhouse.com",
+    "  chdf init --url https://play.clickhouse.com --user play --pull",
+    "  chdf init --dry-run",
+  ].join("\n"),
+  pull: [
+    "Usage: chdf pull (--url <url> | --local [--path <dir>] | --file <path> [--format <fmt>] [--compression <c>] [--sqlite-table <t>]) [--db <d1,d2>] [--table <name>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts>] [--type-name <name>] [--contracts <pkg>] [--now <iso>] [--no-stats] [--no-docs]",
+    "",
+    "Pull table schemas, domains, constraints, dictionaries, and optional bounded column",
+    "observations into a `CatalogSnapshot` (`catalog.json`) and static `.d.ts` declarations.",
+    "",
+    "Examples:",
+    "  chdf pull --url https://play.clickhouse.com --user play --out catalog.json --types catalog.d.ts --type-name Chdf",
+    "  chdf pull --local --db analytics --profile --out catalog.json --types catalog.d.ts",
+    "  chdf pull --file ./trades.parquet --out catalog.json --types catalog.d.ts",
+  ].join("\n"),
+  seal: [
+    "Usage: chdf seal <module> --target <handlers|endpoints|views|direct|mv> [--snapshot <catalog.json>] [--out <dir>] [--format <row_binary|arrow|negotiated>] [--view-db <db>] [--view-definer <role>] [--reader-role <role>] [--mv-db <db>] [--now <iso>] [--strip-governance] [--sign-key-env <VAR>] [--sign-key-id <id>] [--prune <deployed.json>] [--allow-raw] [--public-origin] [--acknowledge-count-disclosure] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
+    "",
+    "Freeze exported query frames into a content-addressed `manifest.json` (plus optional",
+    "HMAC signature `manifest.sig` via `--sign-key-env`) and server execution artifacts.",
+    "",
+    "Examples:",
+    "  chdf seal ./queries.ts --target endpoints --snapshot ./catalog.json --out ./sealed",
+    "  chdf seal ./queries.ts --target views --view-db chdf_views --reader-role analytics_reader --out ./sealed",
+    "  chdf seal ./queries.ts --target mv --mv-db chdf_mv --out ./sealed",
+  ].join("\n"),
+  check: [
+    "Usage: chdf check <module> [--snapshot <catalog.json>] [--now <iso>] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
+    "",
+    "Compile and audit every exported query offline, reporting plan hashes, unbound",
+    "parameters, causality checks, assumptions, and compiler advisories.",
+    "",
+    "Examples:",
+    "  chdf check ./queries.ts --snapshot ./catalog.json",
+    "  chdf check ./queries.ts --require-causal --fail-on-advisory --json",
+  ].join("\n"),
+  doctor: [
+    "Usage: chdf doctor (--url <url> | --local [--path <dir>])",
+    "",
+    "Probe a ClickHouse server (or embedded chDB) and report version, time zone,",
+    "negotiated codec, overflow behavior, and session settings.",
+    "",
+    "Examples:",
+    "  chdf doctor --url http://127.0.0.1:8123",
+    "  chdf doctor --local",
+  ].join("\n"),
+  info: [
+    "Usage: chdf info [--snapshot <catalog.json> | --url <url> | --local [--path <dir>] | --file <path>] [--db <d1,d2>] [--table <db.table>] [--json]",
+    "",
+    "Inspect databases, tables, columns, inferred roles, and declared domains from a",
+    "snapshot, live server, local chDB directory, or local data file.",
+    "",
+    "Examples:",
+    "  chdf info --snapshot ./catalog.json",
+    "  chdf info --snapshot ./catalog.json --table default.uk_price_paid --json",
+  ].join("\n"),
+  describe: [
+    "Usage: chdf describe (--url <url> | --local [--path <dir>] | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--top <n>] [--exact] [--scan <bounded|full>] [--window <dur>] [--json]",
+    "",
+    "Profile columns with bounded row sampling or a time window (nulls, distincts,",
+    "min/max, and top observed values).",
+    "",
+    "Examples:",
+    "  chdf describe --url https://play.clickhouse.com --user play --table default.uk_price_paid --columns type,town",
+    "  chdf describe --file ./trades.parquet --json",
+  ].join("\n"),
+  head: [
+    "Usage: chdf head (--url <url> | --local [--path <dir>] | --file <path>) [--table <db.table>] [--snapshot <catalog.json>] [--db <d1,d2>] [--columns <c1,c2>] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
+    "",
+    "Preview sample rows from a ClickHouse table, local chDB, or local Parquet/CSV/JSON file.",
+    "",
+    "Examples:",
+    "  chdf head --file ./trades.parquet --limit 10",
+    "  chdf head --url https://play.clickhouse.com --user play --table default.uk_price_paid --limit 5 --json",
+  ].join("\n"),
+  run: [
+    "Usage: chdf run <module> [export] [--export <name>] [--url <url> | --local [--path <dir>] | --file <path>] [--snapshot <catalog.json>] [--param <k=v> ...] [--now <iso>] [--sql | --dry-run] [--limit <n>] [--max-width <n>] [--json | --csv | --ndjson]",
+    "",
+    "Execute (or inspect with `--sql` / `--dry-run`) an exported `Frame`, `LocalFrame`,",
+    "or `Table` from a TypeScript or JavaScript module.",
+    "",
+    "Examples:",
+    "  chdf run ./chdf.example.ts topTowns --sql",
+    "  chdf run ./chdf.example.ts topTowns --url https://play.clickhouse.com --user play --limit 5",
+    "  chdf run ./queries.ts filtered --param minPrice=100 --json",
+  ].join("\n"),
+  top: [
+    "Usage: chdf top (--url <url> | --local [--path <dir>]) [--window 1h] [--limit 20] [--by hash|chdf|user] [--chdf-only] [--table <db.table>] [--max-width <n>] [--json]",
+    "",
+    "Summarize the heaviest ClickHouse queries from `system.query_log` by duration,",
+    "bytes read, and query frequency via `@chdf/chdf/packs/ops`.",
+    "",
+    "Examples:",
+    "  chdf top --url http://127.0.0.1:8123 --window 1h --limit 10",
+    "  chdf top --url http://127.0.0.1:8123 --chdf-only --by chdf --json",
+  ].join("\n"),
+  audit: [
+    "Usage: chdf audit (--url <url> | --local [--path <dir>]) [--database <db>] [--warn-parts 300] [--limit 20] [--max-width <n>] [--json]",
+    "",
+    "Inspect active MergeTree part counts (`system.parts`) and stuck mutations",
+    "(`system.mutations`) for operational health warnings.",
+    "",
+    "Examples:",
+    "  chdf audit --url http://127.0.0.1:8123 --warn-parts 200",
+    "  chdf audit --url http://127.0.0.1:8123 --database default --json",
+  ].join("\n"),
+  guide: [
+    "Usage: chdf guide [name] [--search <query>]",
+    "",
+    "Print the offline DSL guide, explain a function or pack helper (`qf.*`, `ops.*`,",
+    "etc.), or search functions by plain-English keyword.",
+    "",
+    "Examples:",
+    "  chdf guide wavg",
+    "  chdf guide ops.partHealth",
+    "  chdf guide --search \"rolling quantile\"",
+  ].join("\n"),
 };
 
 const USAGE = [
   "Usage: chdf <command> [options]",
   "",
   "Commands:",
+  "  init     [--dir <path>] [--url <url>] [--pull] [--type-name <name>] [--force] [--dry-run]",
   "  pull     (--url <url> | --local [--path <dir>] | --file <path> [--format <fmt>]) [--db <d1,d2>] [--table <name>] [--overlay <overlay.json>] [--profile] [--profile-rows <n>] [--out <catalog.json>] [--types <catalog.d.ts>] [--no-stats] [--no-docs]",
   "  seal     <module> --target <handlers|endpoints|views|direct|mv> [--snapshot <catalog.json>] [--out <dir>] [--format <row_binary|arrow|negotiated>] [--mv-db <db>] [--strip-governance] [--sign-key-env <VAR>] [--sign-key-id <id>] [--prune <deployed.json>] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
   "  check    <module> [--snapshot <catalog.json>] [--now <iso>] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
@@ -613,6 +1000,92 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         return 0;
       }
       validateCommandFlags(cmd, flags, params, unknownShort, missingValues, invalidBools);
+    }
+    if (cmd === "init") {
+      if (positional.length > 1) {
+        fail("E-TYPE", `chdf init accepts at most one directory argument (got ${positional.length}).`, {
+          suggestion: `Run "chdf init --help" to see supported options.`,
+        });
+      }
+      const targetDir = resolve(strFlag(flags, "dir") ?? positional[0] ?? ".");
+      const rawUrl = strFlag(flags, "url") ?? process.env["CHDF_URL"] ?? "https://play.clickhouse.com";
+      const url = rawUrl.replace(/\/+$/, "") || rawUrl;
+      const isPlay = url === "https://play.clickhouse.com";
+      const typeName = strFlag(flags, "type-name") ?? "Chdf";
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(typeName)) {
+        fail("E-TYPE", `chdf init --type-name must be a valid TypeScript identifier (got ${JSON.stringify(typeName)}).`);
+      }
+      const pulledAt = strFlag(flags, "now") ?? new Date().toISOString().replace(/\.\d+Z$/, "Z");
+      const force = flags["force"] === true;
+      const dryRun = flags["dry-run"] === true;
+      const doPull = flags["pull"] === true;
+
+      const paths = [
+        { rel: "catalog.json", path: join(targetDir, "catalog.json") },
+        { rel: "catalog.d.ts", path: join(targetDir, "catalog.d.ts") },
+        { rel: "chdf.example.ts", path: join(targetDir, "chdf.example.ts") },
+        { rel: "tsconfig.chdf.json", path: join(targetDir, "tsconfig.chdf.json") },
+      ] as const;
+
+      const existing = paths.filter((entry) => existsSync(entry.path));
+      if (existing.length > 0 && !force) {
+        fail("E-TYPE", `Refusing to overwrite existing file(s) in ${targetDir}: ${existing.map((e) => e.rel).join(", ")}.`, {
+          suggestion: "Pass --force to overwrite existing files or --dir <path> to scaffold in a separate directory.",
+        });
+      }
+
+      if (dryRun) {
+        const lines = [
+          `Dry run (no files written) in ${targetDir}:`,
+          ...paths.map((entry) => `  ${existsSync(entry.path) ? "overwrite" : "create"}  ${entry.path}`),
+          `Source: ${doPull ? `live pull from ${url}` : "offline starter snapshot (default.uk_price_paid)"}`,
+        ];
+        io.stdout(lines.join("\n"));
+        return 0;
+      }
+
+      let snapshot: CatalogSnapshot;
+      if (doPull) {
+        const explicitAuth = await authFromFlags(flags, io);
+        const pullAuth = explicitAuth ?? (isPlay ? { basic: { user: "play", password: "" } } : undefined);
+        const pulled = await pullServerSnapshot({ flags, url, local: false, auth: pullAuth });
+        for (const w of pulled.warnings) io.stderr(w);
+        snapshot = pulled.snapshot;
+      } else {
+        snapshot = starterPlaySnapshot(pulledAt);
+      }
+
+      const contents: Record<(typeof paths)[number]["rel"], string> = {
+        "catalog.json": `${JSON.stringify(snapshot, null, 2)}\n`,
+        "catalog.d.ts": typesOf(snapshot, typeName, "@chdf/chdf", { docs: true }),
+        "chdf.example.ts": buildStarterExampleTs({
+          url,
+          isPlay,
+          snapshot,
+          typeName,
+          user: strFlag(flags, "user") ?? process.env["CHDF_USER"],
+        }),
+        "tsconfig.chdf.json": STARTER_TSCONFIG,
+      };
+
+      mkdirSync(targetDir, { recursive: true });
+      for (const entry of paths) {
+        writeFileSync(entry.path, contents[entry.rel], "utf8");
+      }
+
+      const nextSteps = [
+        `Initialized chdf starter project in ${targetDir} (${doPull ? `pulled ${snapshot.tables.length} table(s) from ${url}` : "offline starter schema"}):`,
+        ...paths.map((entry) => `  wrote ${entry.rel}`),
+        "",
+        "Next steps:",
+        ...(doPull || isPlay
+          ? []
+          : [`  npx chdf pull --url ${url} --out catalog.json --types catalog.d.ts --type-name ${typeName}`]),
+        `  npx chdf check ${join(targetDir === resolve(".") ? "." : targetDir, "chdf.example.ts")}`,
+        `  node ${join(targetDir === resolve(".") ? "." : targetDir, "chdf.example.ts")}`,
+      ];
+      io.stdout(nextSteps.join("\n"));
+      return 0;
     }
     if (cmd === "guide") {
       const searchQ = strFlag(flags, "search");
@@ -809,131 +1282,25 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
 
       const profile = flags["profile"] === true;
-      let profileRows: number | undefined;
-      if (flags["profile-rows"] !== undefined) {
-        if (!profile) fail("E-TYPE", "chdf pull --profile-rows requires --profile.");
-        const rawRows = strFlag(flags, "profile-rows");
-        const parsedRows = rawRows && /^[1-9]\d*$/.test(rawRows) ? Number(rawRows) : NaN;
-        if (!Number.isSafeInteger(parsedRows) || parsedRows <= 0) {
-          fail("E-TYPE", "chdf pull --profile-rows must be a positive integer.");
-        }
-        profileRows = parsedRows;
-      }
-      if (flags["overlay"] === true) fail("E-TYPE", "chdf pull --overlay requires a file path.");
-      const overlayPath = strFlag(flags, "overlay");
-      const overlay = overlayPath ? parseOverlay(readFileSync(resolve(overlayPath), "utf8")) : undefined;
-
       const auth = await authFromFlags(flags, io);
-      const transport = local
-        ? createChdbTransport({ path: chdbPathFromFlags(flags, url) })
-        : createDirectTransport({ url: url!, ...(auth ? { auth } : {}) });
-      try {
-        const warnings: string[] = [];
-        const isDenied = (err: unknown): boolean =>
-          err instanceof ChdfError && err.code === "E-SERVER" && (err.server?.code === 497 || /ACCESS_DENIED|Not enough privileges/i.test(err.message));
-        let serverVersion: string;
-        let capabilities: Capabilities;
-        try {
-          capabilities = (await transport.probe()).capabilities;
-          serverVersion = capabilities.serverVersion;
-        } catch (err) {
-          if (!isDenied(err)) throw err;
-          warnings.push("Warning: could not read server settings (ACCESS_DENIED 497); fell back to SELECT version().");
-          const vRows = await queryTextRows(transport, "SELECT version() AS v");
-          serverVersion = vRows[0]?.["v"] ?? "unknown";
-          const baseCaps = defaultCapabilities({
-            serverVersion,
-            codec: "row_binary",
-            headersReadable: false,
-            framedResponses: false,
-            exceptionTag: false,
-            serverQueryCache: false,
-          });
-          capabilities = Object.freeze({
-            ...baseCaps,
-            overflow: Object.freeze(
-              baseCaps.overflow.map((o) => Object.freeze({ ...o, value: "unknown", limit: null, changeable: false, canTruncate: true })),
-            ),
-          });
-        }
-        const dbFlag = strFlag(flags, "db") ?? strFlag(flags, "databases");
-        let databases = dbFlag ? dbFlag.split(",").map((s) => s.trim()).filter(Boolean) : [];
-        if (!databases.length) {
-          const cur = await queryTextRows(transport, "SELECT currentDatabase() AS db");
-          databases = [cur[0]?.["db"] ?? "default"];
-        }
-        const dbsParam = [{ name: "databases", type: "Array(String)", value: databases }];
-        const optionalRows = async (sqlText: string, label: string): Promise<readonly Row[] | undefined> => {
-          try {
-            return await queryTextRows(transport, sqlText);
-          } catch (err) {
-            if (!isDenied(err)) throw err;
-            warnings.push(`Warning: could not read ${label} (ACCESS_DENIED 497); omitted from snapshot.`);
-            return undefined;
-          }
-        };
-        const [tables, columns, functions, combinators] = await Promise.all([
-          queryTextRows(transport, STATEMENTS.tables, dbsParam),
-          queryTextRows(transport, STATEMENTS.columns, dbsParam),
-          optionalRows(STATEMENTS.functions, "system.functions (fn.*/aggFn.* calls will not compile against this snapshot)"),
-          optionalRows(STATEMENTS.combinators, "system.aggregate_function_combinators"),
-        ]);
-        const withheld = tables.filter((row) => row["engine"] !== "Dictionary" && !row["definition"]).length;
-        if (withheld > 0) {
-          warnings.push(`Note: server withheld CREATE TABLE definitions for ${withheld} table(s); constraints were not read for those tables.`);
-        }
-        const pulledAt = strFlag(flags, "now") ?? new Date().toISOString().replace(/\.\d+Z$/, "Z");
-        let snapshot = snapshotOf({
-          serverVersion,
-          pulledAt,
-          tables,
-          columns,
-          ...(functions ? { functions, ...(combinators ? { combinators } : {}) } : {}),
-          ...(overlay?.annotations ? { annotations: overlay.annotations } : {}),
-          ...(overlay?.semantics ? { semantics: overlay.semantics } : {}),
-          stats: flags["no-stats"] !== true,
-        });
-        if (profile && snapshot.tables.length > 0) {
-          let conn = buildConnection(snapshot, capabilities, transport, {
-            now: () => pulledAt,
-            endpoint: url ?? "chdb://memory",
-            ...(auth ? { auth } : {}),
-            ...(profileRows !== undefined ? { budget: { discoveryRows: profileRows } } : {}),
-          });
-          try {
-            for (const tb of snapshot.tables) {
-              try {
-                conn = await conn.observe([{ database: tb.database, table: tb.table }]);
-              } catch (err) {
-                if (!isDenied(err)) throw err;
-                warnings.push(`Warning: could not profile ${tb.database}.${tb.table} (ACCESS_DENIED 497); omitted from observations.`);
-              }
-            }
-            snapshot = connectionSnapshot(conn) ?? snapshot;
-          } finally {
-            await conn.disconnect();
-          }
-        }
-        const outPath = resolve(strFlag(flags, "out") ?? "catalog.json");
-        mkdirSync(dirname(outPath), { recursive: true });
-        writeFileSync(outPath, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
-        const typesPath = strFlag(flags, "types");
-        if (typesPath) {
-          const resolvedTypes = resolve(typesPath);
-          mkdirSync(dirname(resolvedTypes), { recursive: true });
-          writeFileSync(
-            resolvedTypes,
-            typesOf(snapshot, strFlag(flags, "type-name") ?? "Catalog", strFlag(flags, "contracts") ?? "@chdf/chdf", { docs: flags["no-docs"] !== true }),
-            "utf8",
-          );
-        }
-        for (const w of warnings) io.stderr(w);
-        const profiledNote = profile ? `, profiled ${snapshot.observations?.length ?? 0} column(s)` : "";
-        io.stdout(`Pulled ${snapshot.tables.length} table(s) and ${snapshot.dictionaries.length} dictionary(ies)${profiledNote} -> ${outPath} (version ${snapshot.catalogVersion})`);
-        return 0;
-      } finally {
-        if ("close" in transport && typeof transport.close === "function") await transport.close();
+      const { snapshot, warnings } = await pullServerSnapshot({ flags, url, local, auth });
+      const outPath = resolve(strFlag(flags, "out") ?? "catalog.json");
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeFileSync(outPath, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
+      const typesPath = strFlag(flags, "types");
+      if (typesPath) {
+        const resolvedTypes = resolve(typesPath);
+        mkdirSync(dirname(resolvedTypes), { recursive: true });
+        writeFileSync(
+          resolvedTypes,
+          typesOf(snapshot, strFlag(flags, "type-name") ?? "Catalog", strFlag(flags, "contracts") ?? "@chdf/chdf", { docs: flags["no-docs"] !== true }),
+          "utf8",
+        );
       }
+      for (const w of warnings) io.stderr(w);
+      const profiledNote = profile ? `, profiled ${snapshot.observations?.length ?? 0} column(s)` : "";
+      io.stdout(`Pulled ${snapshot.tables.length} table(s) and ${snapshot.dictionaries.length} dictionary(ies)${profiledNote} -> ${outPath} (version ${snapshot.catalogVersion})`);
+      return 0;
     }
 
     if (cmd === "seal") {
