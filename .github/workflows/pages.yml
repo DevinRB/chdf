@@ -8,6 +8,7 @@ on:
     paths:
       - "site/**"
       - "docs/**"
+      - "examples/**"
       - "spec/data/**"
       - "demo/**"
       - "src/**"

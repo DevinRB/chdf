@@ -1,0 +1,27 @@
+{
+  "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "chdf-grafana-adapter"
+  },
+  "type": "json",
+  "source": "url",
+  "format": "table",
+  "url": "https://analytics.example.com/api/grafana/daily-revenue",
+  "url_options": {
+    "method": "POST",
+    "body_type": "raw",
+    "body_content_type": "application/json",
+    "data": "{\n  \"fromTs\": \"${__from:date:iso}\",\n  \"toTs\": \"${__to:date:iso}\",\n  \"country\": \"US\"\n}",
+    "headers": [
+      {
+        "key": "Accept",
+        "value": "application/json"
+      },
+      {
+        "key": "Authorization",
+        "value": "Bearer ${CHDF_GATEWAY_TOKEN}"
+      }
+    ]
+  },
+  "root_selector": "rows"
+}

@@ -42,6 +42,7 @@ export default defineConfig({
       { text: "Guide", link: "/guide/quickstart", activeMatch: "^/guide/" },
       { text: "Packs", link: "/packs/", activeMatch: "^/packs/" },
       { text: "API", link: "/api/", activeMatch: "^/api/" },
+      { text: "Examples", link: "/examples/", activeMatch: "^/examples/" },
       { text: "Errors", link: "/errors/", activeMatch: "^/errors/" },
       { text: "Playground", link: "/play/", target: "_self" },
     ],

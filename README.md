@@ -77,6 +77,8 @@ Go from zero to typed ClickHouse query results against the public [ClickHouse Pl
    node query.ts
    ```
 
+   See [`examples/`](examples/) for complete integrations (Node.js, Next.js sealed gateway, Cloudflare Workers, `chdb` Parquet, Arrow IPC to Python, Grafana, and `dbt`).
+
 ## Example
 
 This chain compiles as written:
@@ -291,6 +293,7 @@ Developed against a locked specification (v0.5) where specification changes requ
 - [`GOVERNANCE.md`](GOVERNANCE.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) — maintainer model, ADR decision process, and community code of conduct.
 - [`CHANGELOG.md`](CHANGELOG.md), [`docs/semver.md`](docs/semver.md), [`docs/ide.md`](docs/ide.md), [Known Limitations](docs/limitations.md), and [`SECURITY.md`](SECURITY.md) — release history, SemVer & deprecation policy, IDE/`ts-plugin`/`tsgo` guide, compile/runtime boundaries (`notYet()` / `E-CAPABILITY`) with workarounds, and deployment security model.
 - `site/` — VitePress documentation site generator (`npm run docs:build`, live at [devinrb.github.io/chdf](https://devinrb.github.io/chdf/)).
+- [`examples/`](examples/) — CI-typechecked integration examples (Node.js, Next.js sealed gateway, Cloudflare Workers, embedded `chdb` Parquet, Arrow IPC to Python, Grafana Infinity, and `dbt`).
 - [`dogfood/`](dogfood/) — project tracking tables modeled and queried in `chdf` to generate the `status` report.
 
 ```bash

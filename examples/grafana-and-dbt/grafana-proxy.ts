@@ -1,0 +1,52 @@
+import { createSealedClient } from "@chdf/chdf/sealed";
+import type { SealManifestInput } from "@chdf/chdf/sealed";
+
+export interface GrafanaAdapterConfig {
+  readonly manifest: SealManifestInput;
+  readonly gatewayUrl: string;
+}
+
+/**
+ * Thin Web-Fetch JSON adapter exposing a sealed query to Grafana Infinity JSON dashboards.
+ *
+ * `@chdf/chdf/sealed` speaks compact `RowBinaryWithNamesAndTypes` / `ArrowStream` between
+ * `createSealedClient` and `createSealedHandler`. Wrapping `createSealedClient.run()` in a
+ * JSON endpoint lets Grafana consume `[...table.rows()]` while preserving sealed SQL hashes,
+ * typed parameter validation, and server-enforced RLS inside `createSealedHandler`.
+ */
+export function createGrafanaJsonRoute(config: GrafanaAdapterConfig) {
+  return async (request: Request): Promise<Response> => {
+    const authHeader = request.headers.get("authorization");
+    if (!authHeader) {
+      return Response.json({ error: "Missing Authorization header" }, { status: 401 });
+    }
+
+    const body = (await request.json()) as {
+      readonly fromTs?: string;
+      readonly toTs?: string;
+      readonly country?: string;
+    };
+
+    if (!body.fromTs || !body.toTs) {
+      return Response.json({ error: "fromTs and toTs are required" }, { status: 400 });
+    }
+
+    const client = createSealedClient(config.manifest, {
+      url: config.gatewayUrl,
+      headers: { authorization: authHeader },
+      timeout: "10s",
+    });
+
+    const table = await client.run("dailyRevenue", {
+      tenant_id: "resolved-server-side",
+      fromTs: body.fromTs,
+      toTs: body.toTs,
+      ...(body.country ? { country: body.country } : {}),
+    });
+
+    return Response.json({
+      columns: table.columns,
+      rows: [...table.rows()],
+    });
+  };
+}

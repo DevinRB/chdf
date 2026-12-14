@@ -241,6 +241,7 @@ test("§14: xref gate fails when spec tables and spec/data/ JSON files disagree"
       "docs",
       "decisions",
       "demo",
+      "examples",
       "dogfood",
       "editors",
       "fixtures",
