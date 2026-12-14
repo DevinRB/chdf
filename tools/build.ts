@@ -17,7 +17,7 @@
 //   node tools/build.ts --verify   build dist/ and verify sealed isolation + runtime-to-.d.ts export parity
 
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -31,42 +31,73 @@ const DIST = resolve(ROOT, "dist");
 const PACK_NAMES = ["qf", "otel", "macro", "futures", "analytics", "genai", "ops"] as const;
 const INTERNAL_PACK_HELPERS = ["_types", "_cols", "_shared"] as const;
 
-function parseNamedTypeImports(src: string): {
+interface ParsedPackDts {
   readonly contracts: Set<string>;
   readonly usedInternals: Set<string>;
+  readonly usedSubmodules: Set<string>;
   readonly body: string;
-} {
+}
+
+function parseNamedTypeImports(src: string, packContext?: { readonly pack: string; readonly insideSubdir: boolean }): ParsedPackDts {
   const contracts = new Set<string>();
   const usedInternals = new Set<string>();
+  const usedSubmodules = new Set<string>();
+  const subRe = packContext
+    ? packContext.insideSubdir
+      ? /^\.\/([A-Za-z0-9_-]+)\.(?:ts|js)$/
+      : new RegExp(`^\\.\\/${packContext.pack}\\/([A-Za-z0-9_-]+)\\.(?:ts|js)$`)
+    : null;
   const body = src.replace(
-    /^import\s+type\s+\{([\s\S]*?)\}\s+from\s+["']([^"']+)["'];?\r?\n?/gm,
-    (full, names: string, spec: string) => {
-      if (spec === "../../spec/contracts.ts" || spec === "../../spec/contracts.js" || spec === "../contracts.js") {
-        for (const raw of names.split(",")) {
-          const item = raw.trim();
-          if (item) contracts.add(item);
+    /^(?:import(?:\s+type)?|export(?:\s+type)?)\s+(?:\*|\{([\s\S]*?)\})\s+from\s+["']([^"']+)["'];?\r?\n?/gm,
+    (full, names: string | undefined, spec: string) => {
+      if (/^(?:\.\.\/)+spec\/contracts\.(?:ts|js)$/.test(spec) || /^\.\.?\/contracts\.js$/.test(spec)) {
+        if (full.startsWith("import") && names) {
+          for (const raw of names.split(",")) {
+            const item = raw.trim();
+            if (item) contracts.add(item);
+          }
         }
         return "";
       }
-      const internalMatch = /^\.\/(_(?:types|cols|shared))\.(?:ts|js)$/.exec(spec);
+      const internalMatch = /^(?:\.\.?\/)+(_(?:types|cols|shared))\.(?:ts|js)$/.exec(spec);
       if (internalMatch) {
         usedInternals.add(internalMatch[1]!);
+        return "";
+      }
+      const subMatch = subRe?.exec(spec);
+      if (subMatch && packContext) {
+        usedSubmodules.add(`${packContext.pack}/${subMatch[1]!}`);
         return "";
       }
       return full;
     },
   );
-  return { contracts, usedInternals, body };
+  return { contracts, usedInternals, usedSubmodules, body };
 }
 
 /**
  * Emit self-contained `dist/packs/{qf,otel,macro,futures,analytics,genai,ops}.d.ts` directly from `src/packs/*.ts`
- * via `tsc --emitDeclarationOnly`, preserving all JSDoc comments, rewriting contracts imports
- * to `../contracts.js`, and inlining any referenced `src/packs/_*.ts` helpers with zero internal imports.
+ * (and any internal `src/packs/<name>/*.ts` submodules) via `tsc --emitDeclarationOnly`, preserving all JSDoc comments,
+ * rewriting contracts imports to `../contracts.js`, and inlining any referenced `src/packs/_*.ts` helpers and
+ * submodules with zero internal imports.
  */
 function emitPackDeclarations(): void {
   mkdirSync(resolve(DIST, "packs"), { recursive: true });
   const tmpDir = mkdtempSync(join(tmpdir(), "chdf-pack-dts-"));
+  const subModuleFiles: string[] = [];
+  const subModulesByPack = new Map<string, readonly string[]>();
+  for (const name of PACK_NAMES) {
+    const subDir = resolve(ROOT, "src/packs", name);
+    if (!existsSync(subDir)) continue;
+    const mods = readdirSync(subDir)
+      .filter((file) => file.endsWith(".ts"))
+      .sort()
+      .map((file) => `${name}/${file.slice(0, -3)}`);
+    if (mods.length > 0) {
+      subModulesByPack.set(name, mods);
+      for (const mod of mods) subModuleFiles.push(resolve(ROOT, `src/packs/${mod}.ts`));
+    }
+  }
   try {
     const tscBin = resolve(ROOT, "node_modules/typescript/bin/tsc");
     try {
@@ -89,6 +120,7 @@ function emitPackDeclarations(): void {
           "--outDir",
           tmpDir,
           ...INTERNAL_PACK_HELPERS.map((name) => resolve(ROOT, `src/packs/${name}.ts`)),
+          ...subModuleFiles,
           ...PACK_NAMES.map((name) => resolve(ROOT, `src/packs/${name}.ts`)),
         ],
         { cwd: ROOT, encoding: "utf8", stdio: "pipe" },
@@ -98,29 +130,37 @@ function emitPackDeclarations(): void {
       throw new Error(`Failed to emit pack declarations via tsc:\n${e.stdout ?? ""}\n${e.stderr ?? ""}`);
     }
 
-    const parsedInternals = new Map<
-      string,
-      { readonly contracts: Set<string>; readonly usedInternals: Set<string>; readonly body: string }
-    >();
+    const parsedInternals = new Map<string, ParsedPackDts>();
     for (const helper of INTERNAL_PACK_HELPERS) {
       const rawHelper = readFileSync(join(tmpDir, `src/packs/${helper}.d.ts`), "utf8");
       const parsed = parseNamedTypeImports(rawHelper);
       parsedInternals.set(helper, {
-        contracts: parsed.contracts,
-        usedInternals: parsed.usedInternals,
+        ...parsed,
         body: parsed.body.trim().replace(/^export\s+(?=(?:type|interface|declare)\s+)/gm, ""),
       });
     }
 
-    const collectInternalClosure = (roots: Set<string>): readonly string[] => {
+    const parsedSubmodules = new Map<string, ParsedPackDts>();
+    for (const [packName, mods] of subModulesByPack) {
+      for (const mod of mods) {
+        const rawSub = readFileSync(join(tmpDir, `src/packs/${mod}.d.ts`), "utf8");
+        const parsed = parseNamedTypeImports(rawSub, { pack: packName, insideSubdir: true });
+        parsedSubmodules.set(mod, {
+          ...parsed,
+          body: parsed.body.replace(/(?:^|\n)export\s*\{\s*\};\s*$/g, "").trim(),
+        });
+      }
+    }
+
+    const collectClosure = (roots: Set<string>, map: ReadonlyMap<string, ParsedPackDts>, next: (entry: ParsedPackDts) => Set<string>): readonly string[] => {
       const visited = new Set<string>();
       const order: string[] = [];
       const visit = (name: string): void => {
         if (visited.has(name)) return;
         visited.add(name);
-        const entry = parsedInternals.get(name);
+        const entry = map.get(name);
         if (!entry) return;
-        for (const dep of entry.usedInternals) visit(dep);
+        for (const dep of next(entry)) visit(dep);
         order.push(name);
       };
       for (const root of roots) visit(root);
@@ -129,9 +169,16 @@ function emitPackDeclarations(): void {
 
     for (const name of PACK_NAMES) {
       const raw = readFileSync(join(tmpDir, `src/packs/${name}.d.ts`), "utf8");
-      const parsed = parseNamedTypeImports(raw);
+      const parsed = parseNamedTypeImports(raw, { pack: name, insideSubdir: false });
       const mergedContracts = new Set(parsed.contracts);
-      const closure = collectInternalClosure(parsed.usedInternals);
+      const subClosure = collectClosure(parsed.usedSubmodules, parsedSubmodules, (e) => e.usedSubmodules);
+      const rootInternals = new Set(parsed.usedInternals);
+      for (const mod of subClosure) {
+        const sub = parsedSubmodules.get(mod)!;
+        for (const item of sub.contracts) mergedContracts.add(item);
+        for (const helper of sub.usedInternals) rootInternals.add(helper);
+      }
+      const closure = collectClosure(rootInternals, parsedInternals, (e) => e.usedInternals);
       for (const helper of closure) {
         for (const item of parsedInternals.get(helper)!.contracts) mergedContracts.add(item);
       }
@@ -147,8 +194,12 @@ function emitPackDeclarations(): void {
         const helperBody = parsedInternals.get(helper)!.body;
         if (helperBody.length > 0) sections.push(helperBody);
       }
+      for (const mod of subClosure) {
+        const subBody = parsedSubmodules.get(mod)!.body;
+        if (subBody.length > 0) sections.push(subBody);
+      }
       const rewrittenBody = parsed.body
-        .replace(/(from\s+["'])\.\.\/\.\.\/spec\/contracts\.ts(["'])/g, "$1../contracts.js$2")
+        .replace(/(from\s+["'])(?:\.\.\/)+spec\/contracts\.(?:ts|js)(["'])/g, "$1../contracts.js$2")
         .trim();
       sections.push(rewrittenBody);
 
@@ -1031,6 +1082,7 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     const chdbSpecifier = resolve(DIST, "chdb.js").replace(/\\/g, "/");
     const sealedSpecifier = resolve(DIST, "sealed.js").replace(/\\/g, "/");
     const sealSpecifier = resolve(DIST, "seal.js").replace(/\\/g, "/");
+    const qfSpecifier = resolve(DIST, "packs/qf.js").replace(/\\/g, "/");
     writeFileSync(
       join(tmpDir, "check.ts"),
       `import { now, ChdfError, tableRef, t, count } from ${JSON.stringify(indexSpecifier)};
@@ -1046,6 +1098,7 @@ import {
   type SealedHandlerOptions,
 } from ${JSON.stringify(sealedSpecifier)};
 import { seal, synthesizeMv, type MvSynthesisOptions, type MvSynthesisResult } from ${JSON.stringify(sealSpecifier)};
+import { sharpe, calmar, bsGreeks, skewness, kurtosis, diff, impliedVol, portfolioReturns, stressGrid, qf, type SharpeOptions, type CalmarOptions, type QfNamespace } from ${JSON.stringify(qfSpecifier)};
 
 const tNow = now();
 const err = new ChdfError("E-SERVER", "boom", {
@@ -1085,7 +1138,14 @@ const mvCheck: () => MvSynthesisResult = () => {
   void sealedMv.artifacts;
   return mv;
 };
-void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck];
+const qfCheck = () => {
+  const s = sharpe({ returns: 1 as never });
+  const c = calmar({ returns: 1 as never, drawdown: 1 as never, method: "cagr" });
+  const ns: QfNamespace = qf;
+  const opts: SharpeOptions & CalmarOptions = { returns: 1 as never, drawdown: 1 as never, riskFree: 0, method: "cagr" };
+  return [s, c, ns, opts, bsGreeks, skewness, kurtosis, diff, impliedVol, portfolioReturns, stressGrid];
+};
+void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck];
 `,
       "utf8",
     );

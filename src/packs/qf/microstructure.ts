@@ -1,0 +1,363 @@
+import type {
+  Agg,
+  AnyFrame,
+  Frame,
+  FrameFn,
+  NumericKey,
+  Schema,
+  TFloat,
+} from "../../../spec/contracts.ts";
+import type {
+  SchemaOfFrame,
+} from "../_types.ts";
+import type {
+  QfFloatExpr,
+  ExecutionVsMidSchema,
+  DrawdownSchema,
+  RealizedVolSchema,
+  ExecutionVsMidOptions,
+  DrawdownOptions,
+  RealizedVolOptions,
+  SharpeOptions,
+} from "./types.ts";
+import { ident } from "../../classify.ts";
+import { fail } from "../../errors.ts";
+import { takes } from "../../takes.ts";
+import { isDecimalCol, requireCol, requireFrame, requirePrefix } from "../_cols.ts";
+import { asFloatExpr } from "../_shared.ts";
+import { aggGuard, asc, lit, t, when } from "./helpers.ts";
+
+// Microstructure & portfolio return transforms.
+
+/**
+ * Join `trades` to `quotes` with a causal backward `asofJoin` and compute quote `mid`, `spread`,
+ * signed `slippage` (`+1` for buy, `-1` for sell), and `slippage_bps` (`spec/contracts.ts` §12).
+ */
+export const executionVsMid: <
+  L extends AnyFrame,
+  R extends AnyFrame,
+  const On extends string = "sym",
+  const RS extends string = "_right",
+  const P extends string = "px",
+  const B extends string = "bid",
+  const A extends string = "ask",
+>(
+  trades: L,
+  quotes: R,
+  opts?: ExecutionVsMidOptions<On, RS, P, B, A>,
+) => Frame<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>> = /* @__PURE__ */ takes(
+  "qf.executionVsMid",
+  "3 on time side price bid ask tolerance tieBreak suffix",
+  <
+    L extends AnyFrame,
+    R extends AnyFrame,
+    const On extends string = "sym",
+    const RS extends string = "_right",
+    const P extends string = "px",
+    const B extends string = "bid",
+    const A extends string = "ask",
+  >(
+    trades: L,
+    quotes: R,
+    opts: ExecutionVsMidOptions<On, RS, P, B, A> = {},
+  ): Frame<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>> => {
+    requireFrame(trades, "qf.executionVsMid", "trades", { serverOnly: true });
+    requireFrame(quotes, "qf.executionVsMid", "quotes", { serverOnly: true });
+    const on = opts.on ?? "sym";
+    const time = opts.time ?? ["ts", "ts"];
+    const priceCol = ident(opts.price ?? "px");
+    const bidCol = ident(opts.bid ?? "bid");
+    const askCol = ident(opts.ask ?? "ask");
+    const sideCol = opts.side ? ident(opts.side) : undefined;
+    const tieBreak = opts.tieBreak ?? "unique";
+
+    const onList = Array.isArray(on) ? on.map(ident) : [ident(on as string)];
+    const [leftTime, rightTime] =
+      typeof time === "string"
+        ? [ident(time), ident(time)]
+        : Array.isArray(time) && time.length === 2
+          ? [ident(time[0]), ident(time[1])]
+          : fail("E-TYPE", "qf.executionVsMid({ time }) must be a column name or [leftTime, rightTime] pair.");
+    for (const c of onList) {
+      requireCol(trades, c, { caller: "qf.executionVsMid", label: "on" });
+      requireCol(quotes, c, { caller: "qf.executionVsMid", label: "on" });
+    }
+    requireCol(trades, leftTime, { caller: "qf.executionVsMid", label: "time" });
+    requireCol(quotes, rightTime, { caller: "qf.executionVsMid", label: "time" });
+    const pxMeta = requireCol(trades, priceCol, { numeric: true, caller: "qf.executionVsMid", label: "price" });
+    if (sideCol) requireCol(trades, sideCol, { caller: "qf.executionVsMid", label: "side" });
+    const bidMeta = requireCol(quotes, bidCol, { numeric: true, caller: "qf.executionVsMid", label: "bid" });
+    const askMeta = requireCol(quotes, askCol, { numeric: true, caller: "qf.executionVsMid", label: "ask" });
+    if (tieBreak !== "unique") {
+      const tbList = Array.isArray(tieBreak) ? tieBreak : [tieBreak];
+      for (const c of tbList) requireCol(quotes, c, { caller: "qf.executionVsMid", label: "tieBreak" });
+    }
+
+    const priceInputs = [pxMeta, bidMeta, askMeta];
+    const useDecimal =
+      priceInputs.some(isDecimalCol) &&
+      priceInputs.every((c) => c !== undefined && (c.rt.kind === "decimal" || c.rt.kind === "int")) &&
+      Math.max(...priceInputs.map((c) => c?.rt.scale ?? 0)) <= 36;
+
+    const joined = trades
+      .untyped()
+      .asofJoin(quotes.untyped(), {
+        on: on as never,
+        time: (typeof time === "string" ? [time, time] : time) as never,
+        direction: "backward",
+        how: "left",
+        tieBreak: tieBreak as never,
+        ...(opts.tolerance !== undefined ? { tolerance: opts.tolerance } : {}),
+        ...(opts.suffix !== undefined ? { suffix: opts.suffix } : {}),
+      })
+      .untyped();
+
+    return joined
+      .assign((r) => {
+        if (useDecimal) {
+          const bid = r[bidCol]!;
+          const ask = r[askCol]!;
+          const px = r[priceCol]!;
+          const mid = bid.add(ask).mul(lit("0.5", t.Decimal(2, 1)));
+          const spread = ask.sub(bid);
+          const rawSlip = px.sub(mid);
+          const slippage = sideCol
+            ? when([[r[sideCol]!.cast(t.String).str.lower().eq("sell"), rawSlip.neg()]], rawSlip)
+            : rawSlip;
+          const midF = mid.cast(t.Float64);
+          const slipF = slippage.cast(t.Float64);
+          const slippageBps = when([[midF.notNull().and(midF.gt(0)).and(slipF.notNull()), slipF.div(midF).mul(10_000)]], null);
+          return {
+            mid,
+            spread,
+            slippage,
+            slippage_bps: slippageBps,
+          };
+        }
+        const bid = r[bidCol]!.cast(t.Float64).nanToNull();
+        const ask = r[askCol]!.cast(t.Float64).nanToNull();
+        const px = r[priceCol]!.cast(t.Float64).nanToNull();
+        const mid = bid.add(ask).mul(0.5);
+        const spread = ask.sub(bid);
+        const rawSlip = px.sub(mid);
+        const slippage = sideCol
+          ? when([[r[sideCol]!.cast(t.String).str.lower().eq("sell"), rawSlip.neg()]], rawSlip)
+          : rawSlip;
+        const slippageBps = when([[mid.notNull().and(mid.gt(0)).and(slippage.notNull()), slippage.div(mid).mul(10_000)]], null);
+        return {
+          mid,
+          spread,
+          slippage,
+          slippage_bps: slippageBps,
+        };
+      })
+      .typed<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>>();
+  },
+);
+
+/**
+ * Causal running peak and drawdown (`<prefix>peak`, `<prefix>drawdown`, `<prefix>drawdown_pct`).
+ * Certified causal by `checkCausal()`.
+ */
+export const drawdown: <
+  S extends Schema,
+  const K extends NumericKey<S>,
+  const Prefix extends string = "",
+>(
+  opts: DrawdownOptions<S, K, Prefix>,
+) => FrameFn<S, DrawdownSchema<S, K, Prefix>> = /* @__PURE__ */ takes(
+  "qf.drawdown",
+  "1 value on by orderBy prefix",
+  <
+    S extends Schema,
+    const K extends NumericKey<S>,
+    const Prefix extends string = "",
+  >(opts: DrawdownOptions<S, K, Prefix>): FrameFn<S, DrawdownSchema<S, K, Prefix>> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.drawdown() takes an options record.");
+    const valCol = ident(opts.value);
+    const prefix = requirePrefix(opts.prefix, "qf.drawdown");
+    const peakName = ident(`${prefix}peak`);
+    const ddName = ident(`${prefix}drawdown`);
+    const ddPctName = ident(`${prefix}drawdown_pct`);
+    const byList = opts.by === undefined ? undefined : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
+    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.drawdown");
+      const valMeta = requireCol(frame, valCol, { numeric: true, caller: "qf.drawdown", label: "value" });
+      if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.drawdown", label: "by" });
+      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.drawdown", label: "on" });
+      const keepDecimal = isDecimalCol(valMeta);
+      const u = frame.untyped();
+      const cumOpts = {
+        ...(byList ? { by: byList } : {}),
+        ...(orderSpec ? { orderBy: orderSpec } : {}),
+      };
+      return u
+        .assign((r) => ({
+          [peakName]: (keepDecimal ? r[valCol]! : r[valCol]!.cast(t.Float64).nanToNull()).max().cum(cumOpts),
+        }))
+        .untyped()
+        .assign((r) => {
+          if (keepDecimal) {
+            const v = r[valCol]!;
+            const pk = r[peakName]!;
+            const dd = v.sub(pk);
+            const pkF = pk.cast(t.Float64);
+            const ddF = dd.cast(t.Float64);
+            const ddPct = when([[v.notNull().and(pkF.notNull()).and(pkF.gt(0)), ddF.div(pkF)]], null);
+            return {
+              [ddName]: dd,
+              [ddPctName]: ddPct,
+            };
+          }
+          const v = r[valCol]!.cast(t.Float64).nanToNull();
+          const pk = r[peakName]!.cast(t.Float64);
+          const dd = v.sub(pk);
+          const ddPct = when([[v.notNull().and(pk.notNull()).and(pk.gt(0)), dd.div(pk)]], null);
+          return {
+            [ddName]: dd,
+            [ddPctName]: ddPct,
+          };
+        })
+        .typed<DrawdownSchema<S, K, Prefix>>();
+    }) as FrameFn<S, DrawdownSchema<S, K, Prefix>>;
+  },
+);
+
+/**
+ * Causal trailing realized volatility over log-returns (`ln(p_t / p_{t-1})`), annualized by `sqrt(annualize)`
+ * (default `252`). Certified causal by `checkCausal()`.
+ */
+export const realizedVol: <
+  S extends Schema,
+  const K extends NumericKey<S>,
+  const As extends string = "realized_vol",
+>(
+  opts: RealizedVolOptions<S, K, As>,
+) => FrameFn<S, RealizedVolSchema<S, As>> = /* @__PURE__ */ takes(
+  "qf.realizedVol",
+  "1 price on by orderBy window rows minPeriods annualize ddof method zeroMean as",
+  <
+    S extends Schema,
+    const K extends NumericKey<S>,
+    const As extends string = "realized_vol",
+  >(opts: RealizedVolOptions<S, K, As>): FrameFn<S, RealizedVolSchema<S, As>> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.realizedVol() takes an options record.");
+    const priceCol = ident(opts.price);
+    const outCol = ident(opts.as ?? "realized_vol");
+    const annualize = opts.annualize ?? 252;
+    if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+      fail("E-TYPE", `qf.realizedVol({ annualize }) must be a positive finite number, got ${String(annualize)}.`);
+    }
+    const method = opts.method ?? "log";
+    if (method !== "log" && method !== "simple") {
+      fail("E-TYPE", `qf.realizedVol({ method }) must be "log" or "simple", got ${JSON.stringify(method)}.`);
+    }
+    const zeroMean = opts.zeroMean ?? false;
+    if (typeof zeroMean !== "boolean") {
+      fail("E-TYPE", `qf.realizedVol({ zeroMean }) must be a boolean, got ${typeof zeroMean}.`);
+    }
+    const scale = Math.sqrt(annualize);
+    const byList = opts.by === undefined ? undefined : Array.isArray(opts.by) ? opts.by.map(ident) : [ident(opts.by as string)];
+    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+    const scratchRet = "__qf_log_ret";
+    const scratchRetSq = "__qf_log_ret_sq";
+    const scratchMeanSq = "__qf_mean_ret_sq";
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.realizedVol");
+      requireCol(frame, priceCol, { numeric: true, caller: "qf.realizedVol", label: "price" });
+      if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.realizedVol", label: "by" });
+      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.realizedVol", label: "on" });
+      const u = frame.untyped();
+      const shiftOpts = {
+        ...(byList ? { by: byList } : {}),
+        ...(orderSpec ? { orderBy: orderSpec } : {}),
+      };
+      const rows = opts.window === undefined ? (opts.rows ?? 20) : undefined;
+      const minPeriods = opts.minPeriods ?? (rows !== undefined && rows < 2 ? 1 : 2);
+      const rollOpts =
+        opts.window !== undefined
+          ? {
+              window: opts.window,
+              ...(opts.on ? { on: ident(opts.on as string) } : {}),
+              ...(byList ? { by: byList } : {}),
+              minPeriods,
+            }
+          : {
+              rows: rows!,
+              ...(byList ? { by: byList } : {}),
+              ...(orderSpec ? { orderBy: orderSpec } : {}),
+              minPeriods,
+            };
+      const withRet = u
+        .assign((r) => {
+          const px = r[priceCol]!.cast(t.Float64).nanToNull();
+          const prev = px.shift(1, shiftOpts);
+          const retExpr =
+            method === "simple"
+              ? when([[prev.notNull().and(prev.gt(0)).and(px.notNull()), px.sub(prev).div(prev)]], null)
+              : when([[prev.notNull().and(prev.gt(0)).and(px.notNull()).and(px.gt(0)), px.div(prev).ln()]], null);
+          return { [scratchRet]: retExpr };
+        })
+        .untyped();
+
+      if (zeroMean) {
+        return withRet
+          .assign((r) => {
+            const ret = r[scratchRet]!.cast(t.Float64);
+            return { [scratchRetSq]: ret.mul(ret) };
+          })
+          .untyped()
+          .assign((r) => ({
+            [scratchMeanSq]: r[scratchRetSq]!.cast(t.Float64).mean().roll(rollOpts as never),
+          }))
+          .untyped()
+          .assign((r) => {
+            const m = r[scratchMeanSq]!.cast(t.Float64);
+            return {
+              [outCol]: when([[m.notNull().and(m.ge(0)), m.sqrt().mul(scale)]], null),
+            };
+          })
+          .untyped()
+          .drop(scratchRet as never, scratchRetSq as never, scratchMeanSq as never)
+          .typed<RealizedVolSchema<S, As>>();
+      }
+
+      return withRet
+        .assign((r) => ({
+          [outCol]: r[scratchRet]!.cast(t.Float64).std({ ddof: opts.ddof ?? 1 }).roll(rollOpts as never).mul(scale),
+        }))
+        .untyped()
+        .drop(scratchRet as never)
+        .typed<RealizedVolSchema<S, As>>();
+    }) as FrameFn<S, RealizedVolSchema<S, As>>;
+  },
+);
+
+/**
+ * Annualized Sharpe ratio aggregate reduction: `((mean(r) - riskFree) / std(r)) * sqrt(annualize)`.
+ * `riskFree` is a per-period scalar rate matching the periodicity of `returns` (for example `rf_annual / 252` for daily returns).
+ * Composes directly inside `.agg(...)` or `.groupBy(...).agg(...)`.
+ * Returns `NULL` (never `±Inf`/`NaN`) when `std(r)` is zero or undefined (fewer than `ddof + 1` non-null
+ * observations). NaN returns are treated as missing (skipped), like `skewness`/`cagr`.
+ */
+export const sharpe: (opts: SharpeOptions) => Agg<TFloat, true> = /* @__PURE__ */ takes(
+  "qf.sharpe",
+  "1 returns riskFree annualize ddof",
+  (opts: SharpeOptions): Agg<TFloat, true> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.sharpe() takes an options record.");
+    const ret = asFloatExpr(opts.returns, "returns").nanToNull() as unknown as QfFloatExpr;
+    const rf = opts.riskFree ?? 0;
+    if (typeof rf !== "number" || !Number.isFinite(rf)) fail("E-TYPE", `qf.sharpe({ riskFree }) must be a finite number.`);
+    const annualize = opts.annualize ?? 252;
+    if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+      fail("E-TYPE", `qf.sharpe({ annualize }) must be a positive finite number.`);
+    }
+    const scale = Math.sqrt(annualize);
+    const meanEx = rf === 0 ? ret.mean() : ret.mean().sub(rf);
+    const stdEx = ret.std({ ddof: opts.ddof ?? 1 });
+    return aggGuard(stdEx.gt(0), meanEx.div(stdEx).mul(scale));
+  },
+);
