@@ -59,6 +59,26 @@ jobs:
           fi
           "${RUNNER_TEMP}/pw-venv/bin/python" demo/e2e.py --offline
 
+  docs:
+    name: docs generate & vitepress build (node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            site/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm --prefix site ci
+      - run: npm run docs:build
+      - name: Verify L19 docs site outputs
+        run: CHDF_VERIFY_DOCS_DIST=1 node --test test/m6.test.ts
+
   packaging:
     name: tarball & VSIX packaging (node 24)
     runs-on: ubuntu-latest
@@ -154,14 +174,15 @@ jobs:
   gates:
     name: gates
     if: always()
-    needs: [static, demo, packaging, smoke-os, tests]
+    needs: [static, demo, docs, packaging, smoke-os, tests]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
       - run: |
-          echo "static=${{ needs.static.result }} demo=${{ needs.demo.result }} packaging=${{ needs.packaging.result }} smoke-os=${{ needs.smoke-os.result }} tests=${{ needs.tests.result }}"
+          echo "static=${{ needs.static.result }} demo=${{ needs.demo.result }} docs=${{ needs.docs.result }} packaging=${{ needs.packaging.result }} smoke-os=${{ needs.smoke-os.result }} tests=${{ needs.tests.result }}"
           test "${{ needs.static.result }}" = "success"
           test "${{ needs.demo.result }}" = "success"
+          test "${{ needs.docs.result }}" = "success"
           test "${{ needs.packaging.result }}" = "success"
           test "${{ needs.smoke-os.result }}" = "success"
           test "${{ needs.tests.result }}" = "success"

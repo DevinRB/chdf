@@ -77,7 +77,7 @@ node demo/build.ts --standalone  # also emit self-contained demo/dist/standalone
 npm run check:demo               # build demo/dist/ and type-check demo/tsconfig.json
 ```
 
-`demo/dist/` uses relative (`./`) asset paths and requires no backend, so the same static directory runs locally (`npx serve demo/dist`), under a subpath (`/chdf/`), or on GitHub Pages via [`.github/workflows/pages.yml`](../.github/workflows/pages.yml).
+`demo/dist/` uses relative (`./`) asset paths and requires no backend, so the same static directory runs locally (`npx serve demo/dist`), under a subpath (`/chdf/play/` or `/chdf/`), or on GitHub Pages at [`https://devinrb.github.io/chdf/play/`](https://devinrb.github.io/chdf/play/) alongside the [documentation site](https://devinrb.github.io/chdf/) via [`.github/workflows/pages.yml`](../.github/workflows/pages.yml).
 
 To refresh the committed Playground catalog snapshot (`demo/catalog/playground.catalog.json`), generated declarations (`demo/catalog/playground.catalog.d.ts`), and offline samples (`demo/catalog/samples.json`) from `https://play.clickhouse.com`:
 
