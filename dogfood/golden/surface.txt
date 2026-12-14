@@ -365,11 +365,15 @@ built     LocalFrame.distinct
 built     LocalFrame.explode
 built     LocalFrame.sortBy
 built     LocalFrame.limit
+built     LocalFrame.limitBy
 built     LocalFrame.head
 built     LocalFrame.show
 built     LocalFrame.groupBy
+built     LocalFrame.agg
 built     LocalFrame.join
 built     LocalFrame.leftJoin
+built     LocalFrame.union
+built     LocalFrame.latestBy
 built     LocalFrame.pipe
 built     LocalFrame.tap
 built     LocalFrame.untyped

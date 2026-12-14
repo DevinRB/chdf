@@ -1667,6 +1667,24 @@ assert<Equal<LocalExpS["score"], ColType<TInt<32, true>, true>>>();
 // @ts-expect-error LocalFrame.drop rejects unknown column name
 toLocal(localTblA).drop("nope");
 
+const localWaveH = toLocal(localTblA)
+  .union(localTblA)
+  .limitBy(2, { by: "tag", offset: 0 })
+  .latestBy({ key: "tag", orderBy: ["id"] })
+  .join(localTblB, { on: { id: "bid" }, how: "full", suffix: "_b" })
+  .agg((r) => ({ n: count(), med: r.px.median(), uniqTag: r.tag.nunique() }))
+  .collect();
+type LocalWaveHS = typeof localWaveH extends Table<infer S> ? S : never;
+assert<Equal<LocalWaveHS["n"], ColType<TInt<64, false>, false>>>();
+assert<Equal<LocalWaveHS["med"], ColType<TFloat, true>>>();
+assert<Equal<LocalWaveHS["uniqTag"], ColType<TInt<64, false>, false>>>();
+const localFullCols = toLocal(localTblA).join(localTblB, { on: { id: "bid" }, how: "full" }).collect();
+type LocalFullS = typeof localFullCols extends Table<infer S> ? S : never;
+assert<Equal<LocalFullS["px"], ColType<TFloat, true>>>();
+assert<Equal<LocalFullS["score"], ColType<TInt<32, true>, true>>>();
+// @ts-expect-error LocalFrame.limitBy rejects unknown by column
+toLocal(localTblA).limitBy(1, { by: "nope" });
+
 // Decision 0119 (#358): TInt numeric suggestions (SuggestNum) + curated fn/aggFn autocomplete.
 declare const httpFrame: Frame<{
   readonly status: ColType<TInt<16, false, 200 | 404 | 500>, false>;

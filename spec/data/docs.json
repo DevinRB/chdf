@@ -927,7 +927,7 @@
       "example": "semanticOverlay(conn, overlay)"
     },
     "toLocal": {
-      "summary": "Wrap a materialized `Table` for zero-network client-side `filter`, `select`, `assign`, `drop`, `rename`, `distinct`, `sortBy`, `limit`, `head`, `show`, `groupBy().agg()`, and `join`/`leftJoin`.",
+      "summary": "Wrap a materialized `Table` for zero-network client-side verbs (`filter`, `select`, `assign`, `agg`, `groupBy`, windows/`shift`/`cum`/`roll`, `limitBy`, `latestBy`, `union`, and `inner`/`left`/`full`/`semi`/`anti` joins).",
       "signature": "toLocal(table)",
       "example": "toLocal(tbl).filter((r) => r.price.gt(500000)).show(5)"
     },

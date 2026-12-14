@@ -584,7 +584,7 @@ Iterative pack algorithms MUST return structured diagnostics (for example, `{ va
 
 ### 5.7 Local execution
 
-`toLocal(table)` (exported from `chdf`, §3.2, decisions 0097, 0118, 0122, 0129, 0133, 0139) executes a fixed, parity-tested subset of verbs in memory over an already fetched `Table`: `filter`, `select`, `drop`, `rename`, `assign`, `explode`, `distinct`, `sortBy`, `limit` (with optional `offset`), `head`, `show`, `pipe`, `tap`, `untyped`, `typed`, `info`, `describe`, `groupBy().agg()` and partition `.over()` windows with `count`, `sum`, `min`, `max`, `mean`, `std`, `var`, `cov`, `corr`, and `wavg`, built-ins (`str.*`, `ln`, `exp`, `sqrt`, `erf`, `erfc`, `round`, `dt.year`, `dt.month`, `dt.day`, `dt.hour`, `dt.minute`, `dt.second`, `dt.diff`, `arr.*`, `jsonPath`, `tupleAt`), and `join`/`leftJoin` (`inner`, `left`, `semi`, `anti` over scalar equi-join keys). Every supported operation is parity-tested against ClickHouse on the fixture suite. Unsupported verbs or kernels fail with `E-UNSUPPORTED-LOCAL`. `toLocal()` is not intended as a general local SQL engine.
+`toLocal(table)` (exported from `chdf`, §3.2, decisions 0097, 0118, 0122, 0129, 0133, 0139, 0151) executes a fixed, parity-tested subset of verbs in memory over an already fetched `Table`: `filter`, `select`, `drop`, `rename`, `assign`, `explode`, `distinct`, `sortBy`, `limit` (with optional `offset`), `limitBy`, `head`, `show`, `union`, `latestBy`, `pipe`, `tap`, `untyped`, `typed`, `info`, `describe`, whole-frame `agg()` and `groupBy().agg()`, `.over()` (including `rowNumber`, `rank`, `denseRank`, `ntile`, `percentRank`, `cumeDist`, `nthValue`), `shift`/`diff`/`pctChange`, `.cum()`, and `.roll()` (`rows` and `time` frames) with `count`, `sum`, `min`, `max`, `mean`, `nunique`, `median`, `quantile`, `first`, `last`, `std`, `var`, `cov`, `corr`, `wavg`, and `.distinct()`/`.where()`, all `65` core catalog built-ins (including `str.*`, `bytes.*`, `dt.*`, `arr.*`, `jsonPath`, `tupleAt`, `keys`, `plus`/`minus`, numeric rounding/sign/logs, `coalesce`, `greatest`, `least`), `Map` indexing (`at`), and `join`/`leftJoin` (`inner`, `left`, `full`, `semi`, `anti` over single or composite scalar equi-join keys). `ewm`, `resample`, `asofJoin`, `final`, `last()`, `valueCounts()`, `distinctValues()`, `nanToNull()`, and custom server `fn`/`aggFn`/`dictGet` remain server-only and throw `E-UNSUPPORTED-LOCAL`. Every supported operation is parity-tested against ClickHouse on the fixture suite. `toLocal()` is not intended as a general local SQL engine.
 
 ---
 
@@ -1439,7 +1439,7 @@ A consolidated checklist of limitations to review before relying on query result
 - Fallback RowBinary responses are always buffered by the server and do not stream incrementally (§9.4).
 - In-transit corruption preserving framing and row counts is not detected at the codec layer and relies on TLS (§9.4).
 - Node's built-in `fetch` (undici) can crash with an uncaught internal error on mid-stream truncated 4–5 MB gzip responses (§9.4).
-- `toLocal()` supports only a listed subset of operations (no rolling/ranking windows, resamples, or ASOF joins offline), and `chdf` executes no runtime writes (compile-only `frame.insertInto()` returns a parameterized `CompiledQuery` without executing I/O).
+- `toLocal()` supports only a listed subset of operations (no `ewm`, `resample`, `asofJoin`, or server-only functions/expressions offline), and `chdf` executes no runtime writes (compile-only `frame.insertInto()` returns a parameterized `CompiledQuery` without executing I/O).
 
 ---
 
