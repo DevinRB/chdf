@@ -7,8 +7,8 @@
 // `BUILTIN_LOCAL`) is wrapped in its own `@__PURE__` IIFE so non-local bundles and
 // compiler packs tree-shake out unused tables cleanly.
 
-import type { Builtin, ChDtype, Duration, FixedDuration, TimeDiffUnit } from "../spec/contracts.ts";
-import { parseDtype } from "./dtype.ts";
+import type { Builtin, ChDtype, DateTimePrecision, Duration, FixedDuration, TimeDiffUnit } from "../spec/contracts.ts";
+import { daysFromCivil, parseDtype } from "./dtype.ts";
 import { fail } from "./errors.ts";
 import type { Ex, Grain, Node, Placeholder, SortKey } from "./expr.ts";
 import type { Frag, Typed } from "./sql.ts";
@@ -108,6 +108,7 @@ export interface LocalVal {
 
 export interface LocalBuiltinCtx {
   arg(i: number): LocalVal;
+  argRt(i: number): RType;
   evalBody(node: Node, varName: string, val: LocalVal): LocalVal;
   inferBodyRt(node: Node, varName: string, itemRt: RType): RType;
   recvRt(): RType;
@@ -118,6 +119,8 @@ export interface LocalBuiltinCtx {
   toInternal(raw: unknown, base: ChDtype): unknown;
   fromInternal(v: unknown, base: ChDtype): unknown;
   toFloatValue(v: unknown, base: ChDtype): number;
+  evalCast(val: LocalVal, target: ChDtype): LocalVal;
+  compareNonNull(a: unknown, ab: ChDtype, b: unknown, bb: ChDtype, forOrder: boolean): number;
   calerf(x: number, mode: 0 | 1): number;
   roundHalfEvenNum(v: number, d: number, bits: number): number;
   roundHalfEvenBig(v: bigint, step: bigint): bigint;
@@ -126,6 +129,7 @@ export interface LocalBuiltinCtx {
   ymdFromDays(z: number): { readonly y: number; readonly m: number; readonly d: number };
   instantPrecision(base: ChDtype): number;
   localWallParts(secs: bigint, tz: string): { readonly y: number; readonly m: number; readonly d: number; readonly h: number; readonly mi: number; readonly s: number };
+  wallToUtc(w: { readonly y: number; readonly m: number; readonly d: number; readonly h: number; readonly mi: number; readonly s: number }, tz: string, mode: "midnight" | "shift"): bigint;
   groupKeyIdentity(v: unknown, base?: ChDtype): string;
   compareSortKey(a: unknown, b: unknown, base: ChDtype, key: SortKey): number;
   unsupported(reason: string): never;
@@ -247,22 +251,22 @@ export const BUILTINS: Readonly<Record<Builtin, BuiltinSpec>> = /* @__PURE__ */ 
     "str.contains": s("String", "", { keyEffect: "wrapped" }),
     "str.startsWith": s("String", "", { keyEffect: "prefix" }),
     "str.endsWith": s("String", "", { keyEffect: "wrapped" }),
-    "str.like": s("String", "", { keyEffect: "wrapped", localSupported: false }),
+    "str.like": s("String", "", { keyEffect: "wrapped" }),
     "str.concat": s("expr expr...?"),
-    "str.replace": s("expr expr", "", { localSupported: false }),
-    "str.trim": s("", "", { localSupported: false }),
-    "str.trimLeft": s("", "", { localSupported: false }),
-    "str.trimRight": s("", "", { localSupported: false }),
-    "str.split": s("String", "", { localSupported: false }),
-    "str.match": s("String", "", { keyEffect: "wrapped", localSupported: false }),
-    "str.extract": s("String", "", { localSupported: false }),
-    "str.padLeft": s("Int64 String?", "", { localSupported: false }),
-    "str.padRight": s("Int64 String?", "", { localSupported: false }),
-    "str.position": s("expr", "", { localSupported: false }),
-    "bytes.len": s("", "", { localSupported: false }),
-    "bytes.slice": s("Int64 Int64?", "", { localSupported: false }),
-    "dt.floor": s("", "every! tz", { keyEffect: "monotonic", localSupported: false }),
-    "dt.floorDate": s("", "every!", { keyEffect: "monotonic", localSupported: false }),
+    "str.replace": s("expr expr"),
+    "str.trim": s(""),
+    "str.trimLeft": s(""),
+    "str.trimRight": s(""),
+    "str.split": s("String"),
+    "str.match": s("String", "", { keyEffect: "wrapped" }),
+    "str.extract": s("String"),
+    "str.padLeft": s("Int64 String?"),
+    "str.padRight": s("Int64 String?"),
+    "str.position": s("expr"),
+    "bytes.len": s(""),
+    "bytes.slice": s("Int64 Int64?"),
+    "dt.floor": s("", "every! tz", { keyEffect: "monotonic" }),
+    "dt.floorDate": s("", "every!", { keyEffect: "monotonic" }),
     "dt.diff": s("expr", "unit!"),
     "dt.year": s("", "tz", { keyEffect: "monotonic" }),
     "dt.month": s("", "tz"),
@@ -270,11 +274,11 @@ export const BUILTINS: Readonly<Record<Builtin, BuiltinSpec>> = /* @__PURE__ */ 
     "dt.hour": s("", "tz"),
     "dt.minute": s(""),
     "dt.second": s(""),
-    "dt.dayOfWeek": s("", "tz", { localSupported: false }),
-    "dt.week": s("", "tz", { localSupported: false }),
-    "dt.quarter": s("", "tz", { localSupported: false }),
-    "dt.format": s("String", "tz", { localSupported: false }),
-    "dt.parse": s("", "tz format type", { localSupported: false }),
+    "dt.dayOfWeek": s("", "tz"),
+    "dt.week": s("", "tz"),
+    "dt.quarter": s("", "tz"),
+    "dt.format": s("String", "tz"),
+    "dt.parse": s("", "tz format type"),
     "arr.len": s(""),
     "arr.at": s("expr"),
     "arr.contains": s("lit"),
@@ -288,23 +292,23 @@ export const BUILTINS: Readonly<Record<Builtin, BuiltinSpec>> = /* @__PURE__ */ 
     "arr.sum": s("", "", { expensive: true }),
     jsonPath: s("", "path! type!"),
     tupleAt: s("", "index!"),
-    keys: s("", "", { localSupported: false }),
-    plus: s("", "length!", { localSupported: false }),
-    minus: s("", "length!", { localSupported: false }),
+    keys: s(""),
+    plus: s("", "length!"),
+    minus: s("", "length!"),
     round: s("", "decimals"),
-    floor: s("", "", { localSupported: false }),
-    ceil: s("", "", { localSupported: false }),
-    sign: s("", "", { localSupported: false }),
+    floor: s(""),
+    ceil: s(""),
+    sign: s(""),
     ln: s("", "", { expensive: true }),
-    log2: s("", "", { expensive: true, localSupported: false }),
-    log10: s("", "", { expensive: true, localSupported: false }),
+    log2: s("", "", { expensive: true }),
+    log10: s("", "", { expensive: true }),
     exp: s("", "", { expensive: true }),
     sqrt: s("", "", { expensive: true }),
     erf: s("", "", { expensive: true }),
     erfc: s("", "", { expensive: true }),
-    coalesce: s("expr expr...?", "", { localSupported: false }),
-    greatest: s("expr expr...?", "", { localSupported: false }),
-    least: s("expr expr...?", "", { localSupported: false }),
+    coalesce: s("expr expr...?"),
+    greatest: s("expr expr...?"),
+    least: s("expr expr...?"),
   } as const satisfies Record<Builtin, BuiltinSpec>);
 })();
 
@@ -957,11 +961,25 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
 
 export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* @__PURE__ */ (() => {
   const L_BOOL: ChDtype = { kind: "bool" };
+  const L_INT8: ChDtype = { kind: "int", bits: 8, signed: true };
   const L_UINT8: ChDtype = { kind: "int", bits: 8, signed: false };
   const L_UINT16: ChDtype = { kind: "int", bits: 16, signed: false };
   const L_UINT64: ChDtype = { kind: "int", bits: 64, signed: false };
   const L_FLOAT64: ChDtype = { kind: "float", bits: 64 };
   const L_STRING: ChDtype = { kind: "string" };
+  const L_DAY_NS = 86_400_000_000_000n;
+  const daysYMD = (y: number, m: number, d: number): number => Number(daysFromCivil(BigInt(y), BigInt(m), BigInt(d)));
+  const DATE32_MIN = daysFromCivil(1900n, 1n, 1n);
+  const DATE32_MAX = daysFromCivil(2299n, 12n, 31n);
+  const DT64_9_MAX = 9_223_372_036_854_775_807n;
+  const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"] as const;
+  const MONTH_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
+  const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"] as const;
+  const DAY_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+  let utf8Enc: TextEncoder | undefined;
+  let utf8Dec: TextDecoder | undefined;
+  const encUtf8 = (): TextEncoder => (utf8Enc ??= new TextEncoder());
+  const decUtf8 = (): TextDecoder => (utf8Dec ??= new TextDecoder());
 
   const TIME_DIFF_UNIT_NS: Readonly<Record<string, number>> = {
     ns: 1,
@@ -978,28 +996,232 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
     fn: (recv: LocalVal, node: BuiltinNode, ctx: LocalBuiltinCtx) => LocalVal,
   ): LocalBuiltinHandler => Object.freeze({ supported: true as const, eval: fn });
 
-  const localUnsupported = (name: Builtin): LocalBuiltinHandler =>
-    Object.freeze({
-      supported: false as const,
-      reason: `Built-in ${JSON.stringify(name)} is not supported in toLocal().`,
-    });
-
   const localStrPred = (op: (hay: string, needle: string) => boolean): LocalBuiltinHandler =>
     localSupported((recv, _node, ctx) => {
       const sub = ctx.arg(1);
       return { v: sub.v === null ? null : op(String(recv.v), String(sub.v)), base: L_BOOL };
     });
 
+  const likeRegex = (pattern: string): RegExp => {
+    let out = "^";
+    for (let i = 0; i < pattern.length; i++) {
+      const ch = pattern[i]!;
+      if (ch === "\\") {
+        const next = pattern[++i];
+        out += next === undefined ? "\\\\" : next.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      } else if (ch === "%") out += ".*";
+      else if (ch === "_") out += ".";
+      else out += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+    return new RegExp(`${out}$`, "su");
+  };
+
+  const compileRe = (pattern: string, what: string): RegExp => {
+    try {
+      return new RegExp(pattern, "su");
+    } catch (err) {
+      return fail("E-TYPE", `Invalid regular expression in ${what}: ${JSON.stringify(pattern)}.`, { cause: err });
+    }
+  };
+
+  const sliceSeq = <T>(items: readonly T[], start: number, len?: number): T[] => {
+    if (start === 0) return [];
+    const from = start > 0 ? start - 1 : items.length + start;
+    if (from < 0 || from >= items.length) return [];
+    if (len === undefined) return items.slice(from);
+    if (len <= 0) return [];
+    return items.slice(from, from + len);
+  };
+
+  const daysInMonth = (y: number, m: number): number => {
+    if (m === 2) return (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0 ? 29 : 28;
+    return m === 4 || m === 6 || m === 9 || m === 11 ? 30 : 31;
+  };
+
+  const addMonthsYMD = (y: number, m: number, d: number, delta: number): { readonly y: number; readonly m: number; readonly d: number } => {
+    const total = (y - 1970) * 12 + (m - 1) + delta;
+    const ny = 1970 + Math.floor(total / 12);
+    const nm = ((total % 12) + 12) % 12 + 1;
+    return { y: ny, m: nm, d: Math.min(d, daysInMonth(ny, nm)) };
+  };
+
+  const isoWeekExact = (
+    y: number,
+    m: number,
+    d: number,
+    ymdFromDays: (days: number) => { readonly y: number; readonly m: number; readonly d: number },
+  ): { readonly isoYear: number; readonly isoWeek: number; readonly isoDow: number } => {
+    const days = daysYMD(y, m, d);
+    const isoDow = (((days + 3) % 7) + 7) % 7 + 1;
+    const thuDays = days + (4 - isoDow);
+    const isoYear = ymdFromDays(thuDays).y;
+    const jan1 = daysYMD(isoYear, 1, 1);
+    return { isoYear, isoWeek: Math.floor((thuDays - jan1) / 7) + 1, isoDow };
+  };
+
+  const formatDateTimeLocal = (
+    pattern: string,
+    w: { readonly y: number; readonly m: number; readonly d: number; readonly h: number; readonly mi: number; readonly s: number },
+    subNs: bigint,
+    tz: string,
+    ymdFromDays: (days: number) => { readonly y: number; readonly m: number; readonly d: number },
+  ): string => {
+    const { isoYear, isoWeek, isoDow } = isoWeekExact(w.y, w.m, w.d, ymdFromDays);
+    const days = daysYMD(w.y, w.m, w.d);
+    const dow0 = (((days + 4) % 7) + 7) % 7;
+    const doy = days - daysYMD(w.y, 1, 1) + 1;
+    const h12 = w.h % 12 === 0 ? 12 : w.h % 12;
+    const p2 = (n: number): string => String(n).padStart(2, "0");
+    let out = "";
+    for (let i = 0; i < pattern.length; i++) {
+      const ch = pattern[i]!;
+      if (ch !== "%" || i + 1 >= pattern.length) { out += ch; continue; }
+      const spec = pattern[++i]!;
+      switch (spec) {
+        case "%": out += "%"; break;
+        case "Y": out += w.y < 0 ? `-${String(-w.y).padStart(4, "0")}` : String(w.y).padStart(4, "0"); break;
+        case "y": out += p2(Math.abs(w.y) % 100); break;
+        case "m": out += p2(w.m); break;
+        case "M": out += MONTH_NAMES[w.m - 1]!; break;
+        case "b": case "h": out += MONTH_SHORT[w.m - 1]!; break;
+        case "d": out += p2(w.d); break;
+        case "e": out += String(w.d); break;
+        case "H": out += p2(w.h); break;
+        case "k": out += String(w.h).padStart(2, " "); break;
+        case "I": out += p2(h12); break;
+        case "l": out += String(h12).padStart(2, " "); break;
+        case "p": out += w.h < 12 ? "AM" : "PM"; break;
+        case "i": out += p2(w.mi); break;
+        case "S": case "s": out += p2(w.s); break;
+        case "f": out += String(subNs / 1000n).padStart(6, "0"); break;
+        case "Q": out += String(Math.floor((w.m - 1) / 3) + 1); break;
+        case "u": out += String(isoDow); break;
+        case "w": out += String(dow0); break;
+        case "V": out += p2(isoWeek); break;
+        case "G": out += String(isoYear).padStart(4, "0"); break;
+        case "a": out += DAY_SHORT[dow0]!; break;
+        case "W": out += DAY_NAMES[dow0]!; break;
+        case "j": out += String(doy).padStart(3, "0"); break;
+        case "F": out += `${w.y < 0 ? `-${String(-w.y).padStart(4, "0")}` : String(w.y).padStart(4, "0")}-${p2(w.m)}-${p2(w.d)}`; break;
+        case "T": out += `${p2(w.h)}:${p2(w.mi)}:${p2(w.s)}`; break;
+        case "R": out += `${p2(w.h)}:${p2(w.mi)}`; break;
+        case "Z": out += tz === "UTC" ? "UTC" : tz; break;
+        default: out += `%${spec}`; break;
+      }
+    }
+    return out;
+  };
+
+  const inTimeRangeLocal = (val: bigint, target: ChDtype): boolean => {
+    if (target.kind === "date") return target.wide ? val >= DATE32_MIN && val <= DATE32_MAX : val >= 0n && val <= 65535n;
+    if (target.kind === "datetime") return val >= 0n && val <= 4_294_967_295n;
+    if (target.kind === "datetime64") {
+      const per = 10n ** BigInt(target.precision);
+      const lo = DATE32_MIN * 86_400n * per;
+      const hi = target.precision === 9 ? DT64_9_MAX : (DATE32_MAX + 1n) * 86_400n * per - 1n;
+      return val >= lo && val <= hi;
+    }
+    return false;
+  };
+
+  const parseDateTimeLocal = (
+    text: string,
+    target: ChDtype,
+    tz: string,
+    format: string | undefined,
+    ctx: LocalBuiltinCtx,
+  ): bigint | null => {
+    let y = 1970, m = 1, d = 1, h = 0, mi = 0, s = 0, frac = "";
+    let explicitOffset: bigint | null = null;
+    if (format !== undefined) {
+      let pos = 0;
+      const readInt = (minD: number, maxD: number): number | null => {
+        const match = new RegExp(`^\\d{${minD},${maxD}}`).exec(text.slice(pos));
+        if (!match) return null;
+        pos += match[0].length;
+        return Number(match[0]);
+      };
+      for (let i = 0; i < format.length; i++) {
+        const ch = format[i]!;
+        if (ch !== "%" || i + 1 >= format.length) {
+          if (text[pos] !== ch) return null;
+          pos++;
+          continue;
+        }
+        const spec = format[++i]!;
+        if (spec === "%") { if (text[pos] !== "%") return null; pos++; continue; }
+        if (spec === "Y") { const v = readInt(4, 4); if (v === null) return null; y = v; }
+        else if (spec === "y") { const v = readInt(2, 2); if (v === null) return null; y = v >= 70 ? 1900 + v : 2000 + v; }
+        else if (spec === "m") { const v = readInt(1, 2); if (v === null) return null; m = v; }
+        else if (spec === "d" || spec === "e") { const v = readInt(1, 2); if (v === null) return null; d = v; }
+        else if (spec === "H") { const v = readInt(1, 2); if (v === null) return null; h = v; }
+        else if (spec === "i") { const v = readInt(1, 2); if (v === null) return null; mi = v; }
+        else if (spec === "S" || spec === "s") { const v = readInt(1, 2); if (v === null) return null; s = v; }
+        else if (spec === "f") {
+          const fm = /^\d{1,9}/.exec(text.slice(pos));
+          if (!fm) return null;
+          frac = fm[0];
+          pos += fm[0].length;
+        } else {
+          return ctx.unsupported(`dt.parse() format specifier %${spec} is not supported in toLocal().`);
+        }
+      }
+      if (pos !== text.length) return null;
+    } else {
+      const dm = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T ](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}(?::?\d{2})?)?)?$/.exec(text.trim());
+      if (!dm) return null;
+      y = Number(dm[1]); m = Number(dm[2]); d = Number(dm[3]);
+      h = dm[4] !== undefined ? Number(dm[4]) : 0;
+      mi = dm[5] !== undefined ? Number(dm[5]) : 0;
+      s = dm[6] !== undefined ? Number(dm[6]) : 0;
+      frac = dm[7] ?? "";
+      if (dm[8]) {
+        if (dm[8] === "Z") explicitOffset = 0n;
+        else {
+          const sign = dm[8].startsWith("-") ? -1n : 1n;
+          const clean = dm[8].slice(1).replace(":", "");
+          const oh = BigInt(clean.slice(0, 2));
+          const om = BigInt(clean.slice(2, 4) || "0");
+          if (oh > 23n || om > 59n) return null;
+          explicitOffset = sign * (oh * 3600n + om * 60n);
+        }
+      }
+    }
+    if (m < 1 || m > 12 || d < 1 || d > daysInMonth(y, m) || h > 23 || mi > 59 || s > 59) return null;
+    const wallSec = daysFromCivil(BigInt(y), BigInt(m), BigInt(d)) * 86_400n + BigInt(h * 3600 + mi * 60 + s);
+    const utcSecs = explicitOffset !== null
+      ? wallSec - explicitOffset
+      : ctx.wallToUtc({ y, m, d, h, mi, s }, tz, "shift");
+    if (target.kind === "date") {
+      const wp = ctx.localWallParts(utcSecs, tz);
+      const days = daysFromCivil(BigInt(wp.y), BigInt(wp.m), BigInt(wp.d));
+      return inTimeRangeLocal(days, target) ? days : null;
+    }
+    const scale = target.kind === "datetime64" ? target.precision : 0;
+    const per = 10n ** BigInt(scale);
+    const sub = scale === 0 ? 0n : BigInt(frac.padEnd(scale, "0").slice(0, scale));
+    const ticks = utcSecs * per + sub;
+    return inTimeRangeLocal(ticks, target) ? ticks : null;
+  };
+
   const localDtPart = (
-    name: "dt.year" | "dt.month" | "dt.day" | "dt.hour" | "dt.minute" | "dt.second",
+    name: "dt.year" | "dt.month" | "dt.day" | "dt.hour" | "dt.minute" | "dt.second" | "dt.dayOfWeek" | "dt.week" | "dt.quarter",
   ): LocalBuiltinHandler =>
     localSupported((recv, node, ctx) => {
       const outBase = name === "dt.year" ? L_UINT16 : L_UINT8;
       if (recv.base.kind === "date") {
+        if (node.options.tz !== undefined && (name === "dt.dayOfWeek" || name === "dt.week" || name === "dt.quarter")) {
+          fail("E-TYPE", `${name}() on Date cannot take tz.`);
+        }
         const { y, m, d } = ctx.ymdFromDays(Number(recv.v as bigint));
         if (name === "dt.year") return { v: BigInt(y), base: outBase };
         if (name === "dt.month") return { v: BigInt(m), base: outBase };
         if (name === "dt.day") return { v: BigInt(d), base: outBase };
+        if (name === "dt.quarter") return { v: BigInt(Math.floor((m - 1) / 3) + 1), base: outBase };
+        if (name === "dt.dayOfWeek" || name === "dt.week") {
+          const info = isoWeekExact(y, m, d, ctx.ymdFromDays);
+          return { v: BigInt(name === "dt.dayOfWeek" ? info.isoDow : info.isoWeek), base: outBase };
+        }
         return ctx.unsupported(`${name}() on Date is not supported.`);
       }
       if (recv.base.kind === "datetime" || recv.base.kind === "datetime64") {
@@ -1007,17 +1229,82 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
         const secs = ctx.floorDivBig(recv.v as bigint, per);
         const tz = node.options.tz ?? recv.base.timezone ?? "UTC";
         const w = ctx.localWallParts(secs, tz);
-        const part =
-          name === "dt.year" ? w.y
-          : name === "dt.month" ? w.m
-          : name === "dt.day" ? w.d
-          : name === "dt.hour" ? w.h
-          : name === "dt.minute" ? w.mi
-          : w.s;
+        let part: number;
+        if (name === "dt.year") part = w.y;
+        else if (name === "dt.month") part = w.m;
+        else if (name === "dt.day") part = w.d;
+        else if (name === "dt.hour") part = w.h;
+        else if (name === "dt.minute") part = w.mi;
+        else if (name === "dt.second") part = w.s;
+        else if (name === "dt.quarter") part = Math.floor((w.m - 1) / 3) + 1;
+        else {
+          const info = isoWeekExact(w.y, w.m, w.d, ctx.ymdFromDays);
+          part = name === "dt.dayOfWeek" ? info.isoDow : info.isoWeek;
+        }
         return { v: BigInt(part), base: outBase };
       }
       return ctx.unsupported(`${name}() on ${recv.base.kind} is not supported in toLocal().`);
     });
+
+  const localMoveTime = (dir: 1n | -1n): LocalBuiltinHandler =>
+    localSupported((recv, node, ctx) => {
+      const len = node.options.length!;
+      if (recv.base.kind === "date") {
+        let out: bigint;
+        if (len.kind === "fixed") {
+          const ns = BigInt(len.ns);
+          if (ns % L_DAY_NS !== 0n) fail("E-TYPE", `${dir > 0n ? "plus" : "minus"}() on Date requires a whole-day duration.`);
+          out = (recv.v as bigint) + dir * (ns / L_DAY_NS);
+        } else {
+          const { y, m, d } = ctx.ymdFromDays(Number(recv.v as bigint));
+          const moved = addMonthsYMD(y, m, d, Number(dir) * len.months);
+          out = daysFromCivil(BigInt(moved.y), BigInt(moved.m), BigInt(moved.d));
+        }
+        return { v: out, base: recv.base };
+      }
+      if (recv.base.kind === "datetime" || recv.base.kind === "datetime64") {
+        const colTz = recv.base.timezone;
+        const inPrec = ctx.instantPrecision(recv.base);
+        if (len.kind === "calendar") {
+          if (colTz === undefined) return fail("E-TYPE", `${dir > 0n ? "plus" : "minus"}() calendar duration requires a time zone.`);
+          const per = 10n ** BigInt(inPrec);
+          const ticks = recv.v as bigint;
+          const secs = ctx.floorDivBig(ticks, per);
+          const sub = ticks - secs * per;
+          const w = ctx.localWallParts(secs, colTz);
+          const moved = addMonthsYMD(w.y, w.m, w.d, Number(dir) * len.months);
+          const out = ctx.wallToUtc({ ...moved, h: w.h, mi: w.mi, s: w.s }, colTz, "shift") * per + sub;
+          return { v: out, base: recv.base };
+        }
+        const digits = stepPrecision(len);
+        const outPrec = Math.max(inPrec, digits) as DateTimePrecision;
+        const outBase: ChDtype = outPrec > inPrec
+          ? { kind: "datetime64", precision: outPrec, ...(colTz ? { timezone: colTz } : {}) }
+          : recv.base;
+        const up = 10n ** BigInt(outPrec - inPrec);
+        const deltaTicks = dir * (BigInt(len.ns) / 10n ** BigInt(9 - outPrec));
+        return { v: (recv.v as bigint) * up + deltaTicks, base: outBase };
+      }
+      return ctx.unsupported(`${dir > 0n ? "plus" : "minus"}() on ${recv.base.kind} is not supported in toLocal().`);
+    });
+
+  const sameScalarBase = (a: ChDtype, b: ChDtype): boolean =>
+    a.kind === b.kind &&
+    (a.kind !== "int" || (a.bits === (b as typeof a).bits && a.signed === (b as typeof a).signed)) &&
+    (a.kind !== "float" || a.bits === (b as typeof a).bits) &&
+    (a.kind !== "decimal" || (a.precision === (b as typeof a).precision && a.scale === (b as typeof a).scale)) &&
+    (a.kind !== "string" || a.fixed === (b as typeof a).fixed) &&
+    (a.kind !== "date" || a.wide === (b as typeof a).wide) &&
+    (a.kind !== "datetime" || a.timezone === (b as typeof a).timezone) &&
+    (a.kind !== "datetime64" || (a.precision === (b as typeof a).precision && a.timezone === (b as typeof a).timezone));
+
+  const commonMultiBase = (recv: LocalVal, node: BuiltinNode, ctx: LocalBuiltinCtx): ChDtype => {
+    const rts = [ctx.recvRt(), ...node.args.slice(1).map((_, i) => ctx.argRt(i + 1))].filter(
+      (r) => r.kind !== "any" && r.text !== "" && r.text !== "Nothing",
+    );
+    const common = commonBuiltInType(rts, ANY);
+    return common.kind === "any" || common.text === "" ? recv.base : ctx.unwrapDtype(ctx.rtToDtype(common));
+  };
 
   return Object.freeze({
     "str.len": localSupported((recv) => ({ v: BigInt([...String(recv.v)].length), base: L_UINT64 })),
@@ -1040,7 +1327,7 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
     "str.contains": localStrPred((a, b) => a.includes(b)),
     "str.startsWith": localStrPred((a, b) => a.startsWith(b)),
     "str.endsWith": localStrPred((a, b) => a.endsWith(b)),
-    "str.like": localUnsupported("str.like"),
+    "str.like": localStrPred((a, b) => likeRegex(b).test(a)),
     "str.concat": localSupported((recv, node, ctx) => {
       let out = String(recv.v);
       for (let j = 1; j < node.args.length; j++) {
@@ -1050,20 +1337,163 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
       }
       return { v: out, base: L_STRING };
     }),
-    "str.replace": localUnsupported("str.replace"),
-    "str.trim": localUnsupported("str.trim"),
-    "str.trimLeft": localUnsupported("str.trimLeft"),
-    "str.trimRight": localUnsupported("str.trimRight"),
-    "str.split": localUnsupported("str.split"),
-    "str.match": localUnsupported("str.match"),
-    "str.extract": localUnsupported("str.extract"),
-    "str.padLeft": localUnsupported("str.padLeft"),
-    "str.padRight": localUnsupported("str.padRight"),
-    "str.position": localUnsupported("str.position"),
-    "bytes.len": localUnsupported("bytes.len"),
-    "bytes.slice": localUnsupported("bytes.slice"),
-    "dt.floor": localUnsupported("dt.floor"),
-    "dt.floorDate": localUnsupported("dt.floorDate"),
+    "str.replace": localSupported((recv, _node, ctx) => {
+      const find = ctx.arg(1);
+      const rep = ctx.arg(2);
+      if (find.v === null || rep.v === null) return { v: null, base: L_STRING };
+      const needle = String(find.v);
+      const text = String(recv.v);
+      return { v: needle === "" ? text : text.replaceAll(needle, () => String(rep.v)), base: L_STRING };
+    }),
+    "str.trim": localSupported((recv) => ({ v: String(recv.v).replace(/^ +| +$/g, ""), base: L_STRING })),
+    "str.trimLeft": localSupported((recv) => ({ v: String(recv.v).replace(/^ +/g, ""), base: L_STRING })),
+    "str.trimRight": localSupported((recv) => ({ v: String(recv.v).replace(/ +$/g, ""), base: L_STRING })),
+    "str.split": localSupported((recv, _node, ctx) => {
+      const outBase: ChDtype = { kind: "array", item: L_STRING };
+      if (recv.v === null) return { v: [], base: outBase };
+      const sep = ctx.arg(1);
+      if (sep.v === null) return { v: [], base: outBase };
+      const delim = String(sep.v);
+      const s = String(recv.v);
+      if (delim === "") {
+        return {
+          v: Array.from(encUtf8().encode(s), (b) => (b < 128 ? String.fromCharCode(b) : "\ufffd")),
+          base: outBase,
+        };
+      }
+      return { v: s.split(delim), base: outBase };
+    }),
+    "str.match": localSupported((recv, _node, ctx) => {
+      const pat = ctx.arg(1);
+      if (pat.v === null) return { v: null, base: L_BOOL };
+      return { v: compileRe(String(pat.v), "str.match").test(String(recv.v)), base: L_BOOL };
+    }),
+    "str.extract": localSupported((recv, _node, ctx) => {
+      const pat = ctx.arg(1);
+      if (pat.v === null) return { v: null, base: L_STRING };
+      const m = compileRe(String(pat.v), "str.extract").exec(String(recv.v));
+      return { v: !m ? "" : m.length > 1 ? (m[1] ?? "") : m[0]!, base: L_STRING };
+    }),
+    "str.padLeft": localSupported((recv, node, ctx) => {
+      const lenVal = ctx.arg(1);
+      if (lenVal.v === null) return { v: null, base: L_STRING };
+      const padVal = node.args.length >= 3 ? ctx.arg(2) : null;
+      if (padVal && padVal.v === null) return { v: null, base: L_STRING };
+      const len = Math.max(0, Number(lenVal.v as bigint));
+      const text = String(recv.v);
+      const chars = [...text];
+      if (chars.length >= len) return { v: chars.slice(0, len).join(""), base: L_STRING };
+      const padChars = [...(padVal ? String(padVal.v) : " ")];
+      if (padChars.length === 0) return { v: text, base: L_STRING };
+      const need = len - chars.length;
+      let fill = "";
+      for (let k = 0; k < need; k++) fill += padChars[k % padChars.length]!;
+      return { v: `${fill}${text}`, base: L_STRING };
+    }),
+    "str.padRight": localSupported((recv, node, ctx) => {
+      const lenVal = ctx.arg(1);
+      if (lenVal.v === null) return { v: null, base: L_STRING };
+      const padVal = node.args.length >= 3 ? ctx.arg(2) : null;
+      if (padVal && padVal.v === null) return { v: null, base: L_STRING };
+      const len = Math.max(0, Number(lenVal.v as bigint));
+      const text = String(recv.v);
+      const chars = [...text];
+      if (chars.length >= len) return { v: chars.slice(0, len).join(""), base: L_STRING };
+      const padChars = [...(padVal ? String(padVal.v) : " ")];
+      if (padChars.length === 0) return { v: text, base: L_STRING };
+      const need = len - chars.length;
+      let fill = "";
+      for (let k = 0; k < need; k++) fill += padChars[k % padChars.length]!;
+      return { v: `${text}${fill}`, base: L_STRING };
+    }),
+    "str.position": localSupported((recv, _node, ctx) => {
+      const needle = ctx.arg(1);
+      if (needle.v === null) return { v: null, base: L_UINT64 };
+      const text = String(recv.v);
+      const sub = String(needle.v);
+      if (sub === "") return { v: 1n, base: L_UINT64 };
+      const idx = text.indexOf(sub);
+      return { v: idx === -1 ? 0n : BigInt([...text.slice(0, idx)].length + 1), base: L_UINT64 };
+    }),
+    "bytes.len": localSupported((recv) => ({ v: BigInt(encUtf8().encode(String(recv.v)).length), base: L_UINT64 })),
+    "bytes.slice": localSupported((recv, node, ctx) => {
+      const startVal = ctx.arg(1);
+      if (startVal.v === null) return { v: null, base: L_STRING };
+      const lenVal = node.args.length >= 3 ? ctx.arg(2) : null;
+      if (lenVal && lenVal.v === null) return { v: null, base: L_STRING };
+      const bytes = Array.from(encUtf8().encode(String(recv.v)));
+      const sliced = sliceSeq(bytes, Number(startVal.v as bigint), lenVal ? Number(lenVal.v as bigint) : undefined);
+      return { v: decUtf8().decode(new Uint8Array(sliced)), base: L_STRING };
+    }),
+    "dt.floor": localSupported((recv, node, ctx) => {
+      if (recv.base.kind !== "date" && recv.base.kind !== "datetime" && recv.base.kind !== "datetime64") {
+        return ctx.unsupported(`dt.floor() on ${recv.base.kind} is not supported in toLocal().`);
+      }
+      const step = node.options.every!;
+      const outRt = bucketRt(ctx.recvRt(), step, node.options.tz, true);
+      const outBase = ctx.unwrapDtype(ctx.rtToDtype(outRt));
+      const tz = recv.base.kind === "date"
+        ? (node.options.tz ?? "UTC")
+        : (node.options.tz ?? recv.base.timezone ?? (step.kind === "calendar" || BigInt(step.ns) >= L_DAY_NS
+            ? fail("E-TYPE", `dt.floor(${step.kind}) requires a time zone on ${recv.base.kind}.`)
+            : "UTC"));
+      const inPer = recv.base.kind === "date" ? 1n : 10n ** BigInt(ctx.instantPrecision(recv.base));
+      const outScale = outBase.kind === "datetime64" ? outBase.precision : 0;
+      const outPer = 10n ** BigInt(outScale);
+      const outTickNs = 10n ** BigInt(9 - outScale);
+      const v = recv.v as bigint;
+      if (step.kind === "calendar") {
+        const M = BigInt(step.months);
+        const { y, m } = recv.base.kind === "date" ? ctx.ymdFromDays(Number(v)) : ctx.localWallParts(ctx.floorDivBig(v, inPer), tz);
+        const k = ctx.floorDivBig(BigInt((y - 1970) * 12 + (m - 1)), M);
+        const q = Number(k * M);
+        const ny = 1970 + Math.floor(q / 12);
+        const nm = ((q % 12) + 12) % 12 + 1;
+        return { v: ctx.wallToUtc({ y: ny, m: nm, d: 1, h: 0, mi: 0, s: 0 }, tz, "midnight") * outPer, base: outBase };
+      }
+      const ns = BigInt(step.ns);
+      if (ns % L_DAY_NS === 0n) {
+        const D = ns / L_DAY_NS;
+        const dayIdx = recv.base.kind === "date"
+          ? v
+          : (() => {
+              const w = ctx.localWallParts(ctx.floorDivBig(v, inPer), tz);
+              return daysFromCivil(BigInt(w.y), BigInt(w.m), BigInt(w.d));
+            })();
+        const k = ctx.floorDivBig(dayIdx, D);
+        const { y, m, d } = ctx.ymdFromDays(Number(k * D));
+        return { v: ctx.wallToUtc({ y, m, d, h: 0, mi: 0, s: 0 }, tz, "midnight") * outPer, base: outBase };
+      }
+      if (recv.base.kind !== "date" && ns % outTickNs !== 0n && outTickNs % ns !== 0n) {
+        fail("E-CAPABILITY", `dt.floor() step ${step.ns}ns does not divide ${recv.base.kind}.`);
+      }
+      const toOutTicks = (val: bigint): bigint => {
+        if (recv.base.kind === "date") {
+          const { y, m, d } = ctx.ymdFromDays(Number(val));
+          return ctx.wallToUtc({ y, m, d, h: 0, mi: 0, s: 0 }, tz, "midnight") * outPer;
+        }
+        return val * 10n ** BigInt(outScale - ctx.instantPrecision(recv.base));
+      };
+      if (outTickNs % ns === 0n) return { v: toOutTicks(v), base: outBase };
+      const stepTicks = ns / outTickNs;
+      const originTicks = ctx.wallToUtc({ y: 1970, m: 1, d: 1, h: 0, mi: 0, s: 0 }, tz, "midnight") * outPer;
+      const k = ctx.floorDivBig(toOutTicks(v) - originTicks, stepTicks);
+      return { v: originTicks + k * stepTicks, base: outBase };
+    }),
+    "dt.floorDate": localSupported((recv, node, ctx) => {
+      if (recv.base.kind !== "date") return ctx.unsupported(`dt.floorDate() on ${recv.base.kind} is not supported in toLocal().`);
+      const step = node.options.every!;
+      const v = recv.v as bigint;
+      if (step.kind === "fixed") {
+        const stepDays = BigInt(step.ns) / L_DAY_NS;
+        return { v: ctx.floorDivBig(v, stepDays) * stepDays, base: recv.base };
+      }
+      const { y, m } = ctx.ymdFromDays(Number(v));
+      const months = (y - 1970) * 12 + (m - 1);
+      const snapped = months - (((months % step.months) + step.months) % step.months);
+      const target = addMonthsYMD(1970, 1, 1, snapped);
+      return { v: daysFromCivil(BigInt(target.y), BigInt(target.m), 1n), base: recv.base };
+    }),
     "dt.diff": localSupported((recv, node, ctx) => {
       const other = ctx.arg(1);
       if (other.v === null) return { v: null, base: L_FLOAT64 };
@@ -1089,11 +1519,35 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
     "dt.hour": localDtPart("dt.hour"),
     "dt.minute": localDtPart("dt.minute"),
     "dt.second": localDtPart("dt.second"),
-    "dt.dayOfWeek": localUnsupported("dt.dayOfWeek"),
-    "dt.week": localUnsupported("dt.week"),
-    "dt.quarter": localUnsupported("dt.quarter"),
-    "dt.format": localUnsupported("dt.format"),
-    "dt.parse": localUnsupported("dt.parse"),
+    "dt.dayOfWeek": localDtPart("dt.dayOfWeek"),
+    "dt.week": localDtPart("dt.week"),
+    "dt.quarter": localDtPart("dt.quarter"),
+    "dt.format": localSupported((recv, node, ctx) => {
+      const pat = ctx.arg(1);
+      if (pat.v === null) return { v: null, base: L_STRING };
+      const pattern = String(pat.v);
+      if (recv.base.kind === "date") {
+        if (node.options.tz !== undefined) fail("E-TYPE", "dt.format() on Date cannot take tz.");
+        const { y, m, d } = ctx.ymdFromDays(Number(recv.v as bigint));
+        return { v: formatDateTimeLocal(pattern, { y, m, d, h: 0, mi: 0, s: 0 }, 0n, "UTC", ctx.ymdFromDays), base: L_STRING };
+      }
+      if (recv.base.kind === "datetime" || recv.base.kind === "datetime64") {
+        const tz = node.options.tz ?? recv.base.timezone ?? "UTC";
+        const prec = ctx.instantPrecision(recv.base);
+        const per = 10n ** BigInt(prec);
+        const nsMul = 10n ** BigInt(9 - prec);
+        const ticks = recv.v as bigint;
+        const secs = ctx.floorDivBig(ticks, per);
+        const subNs = (ticks - secs * per) * nsMul;
+        return { v: formatDateTimeLocal(pattern, ctx.localWallParts(secs, tz), subNs, tz, ctx.ymdFromDays), base: L_STRING };
+      }
+      return ctx.unsupported(`dt.format() on ${recv.base.kind} is not supported in toLocal().`);
+    }),
+    "dt.parse": localSupported((recv, node, ctx) => {
+      const resolved = resolveDtParseTarget(node.options.type, node.options.tz);
+      const targetBase = ctx.unwrapDtype(ctx.rtToDtype(resolved.rt));
+      return { v: parseDateTimeLocal(String(recv.v), targetBase, resolved.tz, node.options.format, ctx), base: targetBase };
+    }),
     "arr.len": localSupported((recv) => ({ v: BigInt((recv.v as readonly unknown[]).length), base: L_UINT64 })),
     "arr.at": localSupported((recv, _node, ctx) => {
       const arr = recv.v as readonly unknown[];
@@ -1289,9 +1743,13 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
       if (!Array.isArray(recv.v) || idx < 0 || idx >= recv.v.length) return { v: null, base: elBase };
       return { v: ctx.toInternal(recv.v[idx], elBase), base: elBase };
     }),
-    keys: localUnsupported("keys"),
-    plus: localUnsupported("plus"),
-    minus: localUnsupported("minus"),
+    keys: localSupported((recv, _node, ctx) => {
+      const keyBase = recv.base.kind === "map" ? ctx.unwrapDtype(recv.base.key) : L_STRING;
+      const listKeys = recv.v instanceof Map ? [...recv.v.keys()] : Array.isArray(recv.v) ? recv.v.map((p) => (Array.isArray(p) ? p[0] : p)) : [];
+      return { v: listKeys, base: { kind: "array", item: keyBase } };
+    }),
+    plus: localMoveTime(1n),
+    minus: localMoveTime(-1n),
     round: localSupported((recv, node, ctx) => {
       const d = node.options.decimals ?? 0;
       if (recv.base.kind === "float") {
@@ -1308,19 +1766,94 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
       }
       return ctx.unsupported(`round() on ${recv.base.kind} is not supported in toLocal().`);
     }),
-    floor: localUnsupported("floor"),
-    ceil: localUnsupported("ceil"),
-    sign: localUnsupported("sign"),
+    floor: localSupported((recv) => {
+      if (recv.base.kind === "int") return recv;
+      if (recv.base.kind === "float") {
+        const fl = Math.floor(recv.v as number);
+        return { v: recv.base.bits === 32 ? Math.fround(fl) : fl, base: recv.base };
+      }
+      if (recv.base.kind === "decimal") {
+        if (recv.base.scale === 0) return recv;
+        const unit = 10n ** BigInt(recv.base.scale);
+        const x = recv.v as bigint;
+        const q = x / unit;
+        const r = x % unit;
+        return { v: r < 0n ? (q - 1n) * unit : q * unit, base: recv.base };
+      }
+      return recv;
+    }),
+    ceil: localSupported((recv) => {
+      if (recv.base.kind === "int") return recv;
+      if (recv.base.kind === "float") {
+        const cl = Math.ceil(recv.v as number);
+        return { v: recv.base.bits === 32 ? Math.fround(cl) : cl, base: recv.base };
+      }
+      if (recv.base.kind === "decimal") {
+        if (recv.base.scale === 0) return recv;
+        const unit = 10n ** BigInt(recv.base.scale);
+        const x = recv.v as bigint;
+        const q = x / unit;
+        const r = x % unit;
+        return { v: r > 0n ? (q + 1n) * unit : q * unit, base: recv.base };
+      }
+      return recv;
+    }),
+    sign: localSupported((recv) => {
+      if (typeof recv.v === "bigint") return { v: recv.v > 0n ? 1n : recv.v < 0n ? -1n : 0n, base: L_INT8 };
+      const x = recv.v as number;
+      return { v: Number.isNaN(x) || x > 0 ? 1n : x < 0 ? -1n : 0n, base: L_INT8 };
+    }),
     ln: localSupported((recv, _n, ctx) => ({ v: Math.log(ctx.toFloatValue(recv.v, recv.base)), base: L_FLOAT64 })),
-    log2: localUnsupported("log2"),
-    log10: localUnsupported("log10"),
+    log2: localSupported((recv, _n, ctx) => ({ v: Math.log2(ctx.toFloatValue(recv.v, recv.base)), base: L_FLOAT64 })),
+    log10: localSupported((recv, _n, ctx) => ({ v: Math.log10(ctx.toFloatValue(recv.v, recv.base)), base: L_FLOAT64 })),
     exp: localSupported((recv, _n, ctx) => ({ v: Math.exp(ctx.toFloatValue(recv.v, recv.base)), base: L_FLOAT64 })),
     sqrt: localSupported((recv, _n, ctx) => ({ v: Math.sqrt(ctx.toFloatValue(recv.v, recv.base)), base: L_FLOAT64 })),
     erf: localSupported((recv, _n, ctx) => ({ v: ctx.calerf(ctx.toFloatValue(recv.v, recv.base), 0), base: L_FLOAT64 })),
     erfc: localSupported((recv, _n, ctx) => ({ v: ctx.calerf(ctx.toFloatValue(recv.v, recv.base), 1), base: L_FLOAT64 })),
-    coalesce: localUnsupported("coalesce"),
-    greatest: localUnsupported("greatest"),
-    least: localUnsupported("least"),
+    coalesce: localSupported((recv, node, ctx) => {
+      const commonBase = commonMultiBase(recv, node, ctx);
+      for (let i = 0; i < node.args.length; i++) {
+        const val = i === 0 ? recv : ctx.arg(i);
+        if (val.v !== null) {
+          return sameScalarBase(val.base, commonBase) ? val : ctx.evalCast(val, commonBase);
+        }
+      }
+      return { v: null, base: commonBase };
+    }),
+    greatest: localSupported((recv, node, ctx) => {
+      const commonBase = commonMultiBase(recv, node, ctx);
+      const vals: LocalVal[] = [];
+      for (let i = 0; i < node.args.length; i++) {
+        const raw = i === 0 ? recv : ctx.arg(i);
+        if (raw.v === null) return { v: null, base: commonBase };
+        vals.push(sameScalarBase(raw.base, commonBase) ? raw : ctx.evalCast(raw, commonBase));
+      }
+      if (commonBase.kind === "float" && vals.some((x) => typeof x.v === "number" && Number.isNaN(x.v))) {
+        return { v: Number.NaN, base: commonBase };
+      }
+      let best = vals[0]!;
+      for (let i = 1; i < vals.length; i++) {
+        if (ctx.compareNonNull(vals[i]!.v, commonBase, best.v, commonBase, true) > 0) best = vals[i]!;
+      }
+      return best;
+    }),
+    least: localSupported((recv, node, ctx) => {
+      const commonBase = commonMultiBase(recv, node, ctx);
+      const vals: LocalVal[] = [];
+      for (let i = 0; i < node.args.length; i++) {
+        const raw = i === 0 ? recv : ctx.arg(i);
+        if (raw.v === null) return { v: null, base: commonBase };
+        vals.push(sameScalarBase(raw.base, commonBase) ? raw : ctx.evalCast(raw, commonBase));
+      }
+      if (commonBase.kind === "float" && vals.some((x) => typeof x.v === "number" && Number.isNaN(x.v))) {
+        return { v: Number.NaN, base: commonBase };
+      }
+      let best = vals[0]!;
+      for (let i = 1; i < vals.length; i++) {
+        if (ctx.compareNonNull(vals[i]!.v, commonBase, best.v, commonBase, true) < 0) best = vals[i]!;
+      }
+      return best;
+    }),
   } as const satisfies Record<Builtin, LocalBuiltinHandler>);
 })();
 

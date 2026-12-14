@@ -10,14 +10,27 @@ import {
 import { nodeType } from "../src/expr.ts";
 import {
   ChdfError,
+  aggFn,
   asc,
+  coalesce,
   connect,
   count,
+  cumeDist,
+  denseRank,
   desc,
+  dictGet,
   expr,
   fn,
+  greatest,
+  law,
+  least,
   lit,
+  nthValue,
+  ntile,
   param,
+  percentRank,
+  rank,
+  rowNumber,
   sql,
   t,
   tableRef,
@@ -32,14 +45,20 @@ import { type Row as DiffRow } from "../dogfood/engine.ts";
 import {
   Lab,
   accepts,
+  asofSample,
   compare,
   exprSample,
+  limitBySample,
   numericSample,
+  orderedRowSample,
   reductionSample,
   reference,
+  resampleSample,
+  rollTimeSample,
   sample,
   serverText,
   temporalSample,
+  unionSample,
 } from "./differential.ts";
 import { engine } from "./fixture.ts";
 import {
@@ -250,13 +269,11 @@ test("M5 (#49) §5.7 [fixture]: operations outside the listed subset throw E-UNS
   assert.equal(out.col("id").toFloat64Array()[0], 1);
   assert.ok(out.toArrow().byteLength > 0);
 
-  // E-UNSUPPORTED-LOCAL on every non-listed reduction kernel, distinct(), rolling windows, computed select, raw/fn/param.
-  assert.equal(codeOf(() => lf.groupBy("grp").agg((r) => ({ m: r.val.median() }))), "E-UNSUPPORTED-LOCAL");
-  assert.equal(codeOf(() => lf.groupBy("grp").agg((r) => ({ q: r.val.quantile(0.9) }))), "E-UNSUPPORTED-LOCAL");
-  assert.equal(codeOf(() => lf.groupBy("grp").agg((r) => ({ f: r.val.first({ orderBy: "id" }) }))), "E-UNSUPPORTED-LOCAL");
-  assert.equal(codeOf(() => lf.assign((r) => ({ rm: r.val.mean().roll({ rows: 2, orderBy: "id" }) }))), "E-UNSUPPORTED-LOCAL");
-  assert.equal(codeOf(() => lf.groupBy("grp").agg((r) => ({ u: r.label.nunique() }))), "E-UNSUPPORTED-LOCAL");
-  assert.equal(codeOf(() => lf.groupBy("grp").agg((r) => ({ s: r.qty.sum().distinct() }))), "E-UNSUPPORTED-LOCAL");
+  // E-UNSUPPORTED-LOCAL on operations remaining outside the local subset (ewm, aggFn, dictGet, collate, computed select, param, sql, fn).
+  assert.equal(codeOf(() => lf.groupBy("grp").agg((r) => ({ e: r.val.ewm({ halflife: { rows: 2 }, orderBy: "id" }) }))), "E-UNSUPPORTED-LOCAL");
+  assert.equal(codeOf(() => lf.groupBy("grp").agg((r) => ({ u: aggFn.uniqExact(r.label) }))), "E-UNSUPPORTED-LOCAL");
+  assert.equal(codeOf(() => lf.assign((r) => ({ d: dictGet("d", "a", r.id) }))), "E-UNSUPPORTED-LOCAL");
+  assert.equal(codeOf(() => lf.sortBy({ by: "label", collate: "en" } as never)), "E-UNSUPPORTED-LOCAL");
   assert.equal(codeOf(() => lf.select(((r: any) => ({ x: r.id })) as never)), "E-UNSUPPORTED-LOCAL");
   assert.equal(codeOf(() => lf.filter((r) => r.id.eq(param("p", t.Int32)))), "E-UNSUPPORTED-LOCAL");
   assert.equal(codeOf(() => lf.filter(() => sql`1 = 1` as never)), "E-UNSUPPORTED-LOCAL");
@@ -381,10 +398,10 @@ test("§5.7, S5, S6, S9 [fixture]: toLocal assign, drop, rename, distinct, limit
     .sortBy("id", "score");
   assert.deepEqual(canonicalRows(localLeft.collect()), canonicalRows(await remoteLeft.collect()), "leftJoin with LocalFrame");
 
-  // 5. Validation errors: drop all columns, duplicate rename, unsupported full join
+  // 5. Validation errors: drop all columns, duplicate rename, unsupported server fn()
   assert.equal(codeOf(() => toLocal(fetched).select("id").drop("id")), "E-TYPE");
   assert.equal(codeOf(() => toLocal(fetched).rename({ id: "grp" })), "E-DUPCOL");
-  assert.equal(codeOf(() => toLocal(fetched).join(rightFetched, { on: { grp: "rkey" }, how: "full" as never })), "E-UNSUPPORTED-LOCAL");
+  assert.equal(codeOf(() => toLocal(fetched).assign((r) => ({ bad: fn.abs(r.id) }))), "E-UNSUPPORTED-LOCAL");
 });
 
 test("decision 0122 [fixture]: LocalFrame inspect/toString summarizes pipeline lazily and show() prints an aligned table", async () => {
@@ -824,9 +841,18 @@ test("§5.7, S13, L5 [fixture]: toLocal() exact BigInt Decimal arithmetic (Decim
   assert.equal(castOut.col("prod").get(0)?.toString(), "10050.0625");
   assert.equal(castOut.col("neg").get(0)?.toString(), "-100.25");
   assert.equal(castOut.col("ab").get(0)?.toString(), "100.25");
-  // decimalDiv stays cleanly rejected with E-UNSUPPORTED-LOCAL.
+  // decimalDiv evaluates in toLocal() (parity with ClickHouse), while decimal idiv/mod stay E-UNSUPPORTED-LOCAL.
+  const divOut = toLocal(castOut)
+    .assign((r) => ({ q: (r as any).d.div((r as any).d), z: (r as any).d.div(0) }))
+    .collect();
+  assert.equal(divOut.col("q").get(0)?.toString(), "1.00");
+  assert.equal(divOut.col("z").get(0), null);
   assert.equal(
-    codeOf(() => toLocal(castOut).assign((r) => ({ q: (r as any).d.div((r as any).d) })).collect()),
+    codeOf(() => toLocal(castOut).assign((r) => ({ q: (r as any).d.floordiv((r as any).d) })).collect()),
+    "E-UNSUPPORTED-LOCAL",
+  );
+  assert.equal(
+    codeOf(() => toLocal(castOut).assign((r) => ({ m: (r as any).d.mod((r as any).d) })).collect()),
     "E-UNSUPPORTED-LOCAL",
   );
 
@@ -1537,7 +1563,12 @@ test("§5.7, L8 [fixture]: H2 P1 LocalFrame.explode() rejects duplicate target c
 
 const DIFF_CASES = Number(process.env["CHDF_REFERENCE_CASES"] ?? 250);
 const DIFF_DB = "ref_local";
-const LOCAL_KERNELS = new Set(["count", "sum", "min", "max", "mean", "std", "var", "cov", "corr", "wavg"]);
+const LOCAL_KERNELS = new Set([
+  "count", "sum", "min", "max", "mean", "nunique", "quantile", "first", "last",
+  "std", "var", "cov", "corr", "wavg",
+  "rowNumber", "rank", "denseRank", "ntile", "percentRank", "cumeDist", "nthValue",
+]);
+const RANKED_LOCAL_KERNELS = new Set(["rowNumber", "rank", "denseRank", "ntile", "percentRank", "cumeDist", "nthValue"]);
 
 function inferLocalKind(node: unknown, colRts: ReadonlyMap<string, string>): string | undefined {
   if (!node || typeof node !== "object") return undefined;
@@ -1562,6 +1593,8 @@ function inferLocalKind(node: unknown, colRts: ReadonlyMap<string, string>): str
       if (/^U?Int/.test(t)) return "int";
       return inferLocalKind(n.arg, colRts);
     }
+    case "decimalDiv":
+      return "decimal";
     case "unary":
       return inferLocalKind(n.arg, colRts);
     case "bin": {
@@ -1591,10 +1624,26 @@ function isLocalNode(node: unknown, colRts: ReadonlyMap<string, string>, allowAg
     name?: string;
     kernel?: string;
     distinct?: boolean;
-    scope?: { kind?: string; by?: readonly unknown[] };
+    scope?: {
+      kind?: string;
+      by?: readonly unknown[];
+      orderBy?: readonly { expr?: unknown; collate?: unknown }[];
+      frame?: {
+        kind?: string;
+        on?: { kind?: string; name?: string };
+        orderBy?: readonly { expr?: unknown; collate?: unknown }[];
+      };
+    };
+    options?: { orderBy?: readonly { expr?: unknown; collate?: unknown }[] };
+    by?: readonly unknown[];
+    orderBy?: readonly { expr?: unknown; collate?: unknown }[];
     arg?: unknown;
     lhs?: unknown;
     rhs?: unknown;
+    num?: unknown;
+    den?: unknown;
+    base?: unknown;
+    key?: unknown;
     values?: readonly unknown[];
     branches?: readonly (readonly [unknown, unknown])[];
     otherwise?: unknown;
@@ -1611,6 +1660,10 @@ function isLocalNode(node: unknown, colRts: ReadonlyMap<string, string>, allowAg
     case "as":
     case "cast":
       return isLocalNode(n.arg, colRts, allowAgg, allowWindow);
+    case "decimalDiv":
+      return isLocalNode(n.num, colRts, allowAgg, allowWindow) && isLocalNode(n.den, colRts, allowAgg, allowWindow);
+    case "at":
+      return isLocalNode(n.base, colRts, allowAgg, allowWindow) && isLocalNode(n.key, colRts, allowAgg, allowWindow);
     case "in":
       return isLocalNode(n.arg, colRts, allowAgg, allowWindow) && (n.values ?? []).every((v) => isLocalNode(v, colRts, allowAgg, allowWindow));
     case "case":
@@ -1634,15 +1687,42 @@ function isLocalNode(node: unknown, colRts: ReadonlyMap<string, string>, allowAg
         Boolean(BUILTIN_LOCAL[n.name as keyof typeof BUILTIN_LOCAL]?.supported) &&
         (n.args ?? []).every((a) => isLocalNode(a, colRts, allowAgg, allowWindow))
       );
-    case "window":
+    case "shift":
       return (
         allowWindow &&
-        n.scope?.kind === "over" &&
-        (n.scope.by ?? []).every((b) => isLocalNode(b, colRts, false, false)) &&
-        isLocalNode(n.body, colRts, true, false)
+        (n.orderBy ?? []).length > 0 &&
+        (n.orderBy ?? []).every((k) => k.collate === undefined && isLocalNode(k.expr, colRts, false, false)) &&
+        (n.by ?? []).every((b) => isLocalNode(b, colRts, false, false)) &&
+        isLocalNode(n.arg, colRts, false, true)
       );
+    case "window": {
+      const sc = n.scope;
+      if (!allowWindow || !sc || !(sc.by ?? []).every((b) => isLocalNode(b, colRts, false, false))) return false;
+      if (sc.kind === "cum") {
+        if (!(sc.orderBy ?? []).length || !(sc.orderBy ?? []).every((k) => k.collate === undefined && isLocalNode(k.expr, colRts, false, false))) return false;
+      } else if (sc.kind === "roll") {
+        if (sc.frame?.kind === "rows") {
+          if (!(sc.frame.orderBy ?? []).length || !(sc.frame.orderBy ?? []).every((k) => k.collate === undefined && isLocalNode(k.expr, colRts, false, false))) return false;
+        } else if (sc.frame?.kind === "time") {
+          if (!sc.frame.on || (sc.frame.on.kind === "col" && sc.frame.on.name === "") || !isLocalNode(sc.frame.on, colRts, false, false)) return false;
+        } else {
+          return false;
+        }
+      } else if (sc.kind !== "over") {
+        return false;
+      }
+      return isLocalNode(n.body, colRts, true, false);
+    }
     case "agg": {
-      if (!allowAgg || !n.kernel || !LOCAL_KERNELS.has(n.kernel) || n.distinct) return false;
+      if (!allowAgg || !n.kernel || !LOCAL_KERNELS.has(n.kernel)) return false;
+      if (RANKED_LOCAL_KERNELS.has(n.kernel)) {
+        if (n.distinct || n.where) return false;
+        const ord = n.options?.orderBy ?? [];
+        if (!ord.length || !ord.every((k) => k.collate === undefined && isLocalNode(k.expr, colRts, false, false))) return false;
+      } else if (n.kernel === "first" || n.kernel === "last") {
+        const ord = n.options?.orderBy ?? [];
+        if (!ord.length || !ord.every((k) => k.collate === undefined && isLocalNode(k.expr, colRts, false, false))) return false;
+      }
       if (!(n.args ?? []).every((a) => isLocalNode(a, colRts, false, false))) return false;
       if (n.where && !isLocalNode(n.where, colRts, false, false)) return false;
       if (n.kernel === "wavg") {
@@ -1708,9 +1788,32 @@ function isLocalChain(base: ReturnType<typeof tableOf>, steps: readonly Step[], 
         case "limit":
           frame = frame.limit(step.n, { offset: step.offset });
           break;
+        case "limitBy":
+          frame = frame.limitBy(step.n, { by: step.by, offset: step.offset });
+          break;
         case "distinct":
           frame = frame.distinct();
           break;
+        case "union": {
+          if (!step.others.every((sub) => isLocalChain(base, sub, allowSelectAs))) return false;
+          const rest = step.others.map((sub) => applyLocalFrameSteps(base, sub));
+          frame = frame.union(...rest);
+          break;
+        }
+        case "latestBy": {
+          for (const k of step.orderBy) {
+            if (typeof k.by !== "string" && !isLocalNode(build(k.by, frame.c).node, rts, false, false)) return false;
+          }
+          frame = frame.latestBy({
+            key: step.key,
+            orderBy: step.orderBy.map((k) =>
+              typeof k.by === "string"
+                ? { by: frame.col(k.by), ...(k.dir ? { dir: k.dir } : {}), ...(k.nulls ? { nulls: k.nulls } : {}) }
+                : { by: build(k.by, frame.c), ...(k.dir ? { dir: k.dir } : {}), ...(k.nulls ? { nulls: k.nulls } : {}) },
+            ),
+          });
+          break;
+        }
         case "agg": {
           if (step.dropNull) return false;
           if (!step.measures.every(([, x]) => isLocalNode(build(x, frame.c).node, rts, true, false))) return false;
@@ -1719,7 +1822,7 @@ function isLocalChain(base: ReturnType<typeof tableOf>, steps: readonly Step[], 
           break;
         }
         case "join": {
-          if (step.how === "full" || step.where.length > 0 || step.expect !== "m:m") return false;
+          if (step.where.length > 0 || step.expect !== "m:m") return false;
           if (!isLocalChain(base, step.right, allowSelectAs)) return false;
           const rightFrame = step.right.length ? applyLocalFrameSteps(base, step.right) : base;
           for (const key of step.on) {
@@ -1767,15 +1870,26 @@ function applyLocalFrameSteps(base: ReturnType<typeof tableOf>, steps: readonly 
         ),
       );
     } else if (step.verb === "limit") frame = frame.limit(step.n, { offset: step.offset });
+    else if (step.verb === "limitBy") frame = frame.limitBy(step.n, { by: step.by, offset: step.offset });
     else if (step.verb === "distinct") frame = frame.distinct();
-    else if (step.verb === "agg") {
+    else if (step.verb === "union") frame = frame.union(...step.others.map((sub) => applyLocalFrameSteps(base, sub)));
+    else if (step.verb === "latestBy") {
+      frame = frame.latestBy({
+        key: step.key,
+        orderBy: step.orderBy.map((k) =>
+          typeof k.by === "string"
+            ? { by: frame.col(k.by), ...(k.dir ? { dir: k.dir } : {}), ...(k.nulls ? { nulls: k.nulls } : {}) }
+            : { by: build(k.by, frame.c), ...(k.dir ? { dir: k.dir } : {}), ...(k.nulls ? { nulls: k.nulls } : {}) },
+        ),
+      });
+    } else if (step.verb === "agg") {
       const mk = (r: Record<string, unknown>) => Object.fromEntries(step.measures.map(([n, x]) => [n, build(x, r)]));
       frame = step.keys === null ? frame.agg(mk) : frame.groupBy(step.keys).agg(mk);
     } else if (step.verb === "join") {
       const rightFrame = applyLocalFrameSteps(base, step.right);
       const on = step.on.length === 1 ? step.on[0]! : [...step.on];
       frame = frame.join(rightFrame, {
-        how: step.how as "inner" | "left" | "semi" | "anti",
+        how: step.how,
         on,
         ...(step.nullsEqual ? { nullsEqual: true } : {}),
         ...(step.suffix !== "_right" ? { suffix: step.suffix } : {}),
@@ -1824,16 +1938,36 @@ function applyStepsToLocal(baseTable: Table, steps: readonly Step[]) {
       case "limit":
         lf = lf.limit(step.n, step.offset ? { offset: step.offset } : undefined);
         break;
+      case "limitBy":
+        lf = lf.limitBy(step.n, { by: step.by, ...(step.offset ? { offset: step.offset } : {}) });
+        break;
+      case "union":
+        lf = lf.union(...step.others.map((sub) => applyStepsToLocal(baseTable, sub)));
+        break;
+      case "latestBy":
+        lf = lf.latestBy({
+          key: step.key,
+          orderBy: step.orderBy.map((k) => {
+            const opts = { ...(k.nulls ? { nulls: k.nulls } : {}) };
+            if (typeof k.by === "string") return (k.dir === "desc" ? desc : asc)(k.by, opts);
+            return (r: Record<string, unknown>) => ({
+              by: build(k.by as X, r),
+              ...(k.dir ? { dir: k.dir } : {}),
+              ...opts,
+            });
+          }),
+        });
+        break;
       case "agg": {
         const mkAgg = (r: Record<string, unknown>) => Object.fromEntries(step.measures.map(([n, x]) => [n, build(x, r)]));
-        lf = lf.groupBy(step.keys ?? []).agg(mkAgg);
+        lf = step.keys === null ? lf.agg(mkAgg) : lf.groupBy(step.keys).agg(mkAgg);
         break;
       }
       case "join": {
         const rightLf = applyStepsToLocal(baseTable, step.right);
         const on = step.on.length === 1 ? step.on[0]! : step.on;
         lf = lf.join(rightLf, {
-          how: step.how as "inner" | "left" | "semi" | "anti",
+          how: step.how,
           on,
           ...(step.nullsEqual ? { nullsEqual: true } : {}),
           ...(step.suffix !== "_right" ? { suffix: step.suffix } : {}),
@@ -1993,7 +2127,7 @@ async function verifyLocalCase(
     const walkX = (x: X) => {
       if (x.x === "call") {
         if (x.method in BUILTIN_LOCAL) stats.builtins.add(x.method);
-        if (x.method === "over") stats.verbs.add("over");
+        if (x.method === "over" || x.method === "cum" || x.method === "roll" || x.method === "shift") stats.verbs.add(x.method);
         walkX(x.on);
         for (const a of x.args) if ("x" in a) walkX(a);
       } else if (x.x === "lambda") {
@@ -2025,6 +2159,8 @@ async function verifyLocalCase(
         } else if (s.verb === "join") {
           stats.verbs.add(`join:${s.how}`);
           recordSteps(s.right);
+        } else if (s.verb === "union") {
+          for (const sub of s.others) recordSteps(sub);
         }
       }
     };
@@ -2032,16 +2168,14 @@ async function verifyLocalCase(
   }
 }
 
-const UNSUPPORTED_LOCAL_VERBS = new Set(["selectAs", "distinctValues", "valueCounts", "expect", "last", "resample", "union", "asofJoin", "limitBy", "latestBy", "bind"]);
+const UNSUPPORTED_LOCAL_VERBS = new Set(["selectAs", "distinctValues", "valueCounts", "expect", "last", "resample", "asofJoin", "bind", "setRoles"]);
 function isLocalXQuick(x: X): boolean {
   if (x.x === "param" || x.x === "ago" || x.x === "now") return false;
   if (x.x === "when") return x.branches.every(([w, th]) => isLocalXQuick(w) && isLocalXQuick(th)) && (!x.otherwise || isLocalXQuick(x.otherwise));
   if (x.x === "lambda") return isLocalXQuick(x.on) && isLocalXQuick(x.body);
   if (x.x === "is") return isLocalXQuick(x.on);
   if (x.x !== "call") return true;
-  if (x.method === "cum" || x.method === "roll" || x.method === "rank" || x.method === "distinct" || x.method === "first" || x.method === "last" || x.method === "ewm" || x.method === "quantile" || x.method === "median" || x.method === "nunique" || x.method === "at") {
-    return false;
-  }
+  if (x.method === "ewm") return false;
   if (x.method in BUILTIN_LOCAL && !BUILTIN_LOCAL[x.method as keyof typeof BUILTIN_LOCAL]?.supported) return false;
   return isLocalXQuick(x.on) && x.args.every((a) => !("x" in a) || isLocalXQuick(a));
 }
@@ -2051,6 +2185,8 @@ function isLocalStepQuick(step: Step): boolean {
   if (step.verb === "assign") return step.exprs.every(([, x]) => isLocalXQuick(x));
   if (step.verb === "sortBy") return step.keys.every((k) => typeof k.by === "string" || isLocalXQuick(k.by));
   if (step.verb === "agg") return !step.dropNull && step.measures.every(([, x]) => isLocalXQuick(x));
+  if (step.verb === "latestBy") return step.orderBy.every((k) => typeof k.by === "string" || isLocalXQuick(k.by));
+  if (step.verb === "union") return step.others.every((sub) => sub.every(isLocalStepQuick));
   return true;
 }
 
@@ -2081,7 +2217,7 @@ test("S2, S3, S4, S5, S12, S13, S14, S19, S21, S27, L11 [property]: toLocal exec
   console.log(`toLocal chains compared: ${stats.compared} (${filteredGeneral} untouched general); verbs=${[...stats.verbs].sort().join(",")}`);
 });
 
-test("S6, S9, S27, L11 [property]: toLocal executes generated joins (inner, left, semi, anti, multi-key, right sub-chains) identically to the reference interpreter and ClickHouse", async () => {
+test("S6, S9, S27, L11 [property]: toLocal executes generated joins (inner, left, full, semi, anti, multi-key, right sub-chains) identically to the reference interpreter and ClickHouse", async () => {
   const stats = { compared: 0, verbs: new Set<string>(), builtins: new Set<string>() };
   const target = Math.max(45, Math.round(DIFF_CASES * 0.2));
   for (let seed = 1; stats.compared < target && seed <= DIFF_CASES * 8; seed++) {
@@ -2092,11 +2228,10 @@ test("S6, S9, S27, L11 [property]: toLocal executes generated joins (inner, left
       step.verb === "join"
         ? {
             ...step,
-            how: step.how === "full" ? ("left" as const) : step.how,
             where: [],
             expect: "m:m" as const,
             right: step.right.map((rs) =>
-              rs.verb === "join" ? { ...rs, how: rs.how === "full" ? ("left" as const) : rs.how, where: [], expect: "m:m" as const } : rs,
+              rs.verb === "join" ? { ...rs, where: [], expect: "m:m" as const } : rs,
             ),
           }
         : step,
@@ -2107,24 +2242,31 @@ test("S6, S9, S27, L11 [property]: toLocal executes generated joins (inner, left
     await verifyLocalCase(`join#${seed}`, adapted, stats);
   }
   assert.ok(stats.compared >= target, `expected >= ${target} local join cases, ran ${stats.compared}`);
-  for (const kind of ["join:inner", "join:left", "join:semi", "join:anti"]) {
+  for (const kind of ["join:inner", "join:left", "join:full", "join:semi", "join:anti"]) {
     assert.ok(stats.verbs.has(kind), `missing join kind ${kind}: ${[...stats.verbs].join(", ")}`);
   }
   console.log(`toLocal joins compared: ${stats.compared}; verbs=${[...stats.verbs].sort().join(",")}`);
 });
 
-test("S11, S13, S14, S15, S19, L5, L11 [property]: toLocal executes generated A18 expressions, temporals, Decimals, and statistical reductions identically to the reference interpreter and ClickHouse", async () => {
+test("S11, S13, S14, S15, S19, L5, L11 [property]: toLocal executes generated Wave H expressions, temporals, windows, shifts, roll/cum, limitBy, union, and latestBy identically to the reference interpreter and ClickHouse", async () => {
   const stats = { compared: 0, verbs: new Set<string>(), builtins: new Set<string>() };
   const sources: readonly [string, (seed: number) => Case | undefined][] = [
     ["expr", exprSample],
     ["temporal", temporalSample],
     ["numeric", numericSample],
     ["reduction", reductionSample],
+    ["orderedRow", orderedRowSample],
+    ["rollTime", rollTimeSample],
+    ["union", unionSample],
+    ["limitBy", limitBySample],
   ];
-  const perKindTarget = Math.max(30, Math.round(DIFF_CASES * 0.16));
-  const counts: Record<string, number> = { expr: 0, temporal: 0, numeric: 0, reduction: 0 };
+  const perKindTarget = Math.max(15, Math.round(DIFF_CASES * 0.08));
+  const counts: Record<string, number> = {
+    expr: 0, temporal: 0, numeric: 0, reduction: 0,
+    orderedRow: 0, rollTime: 0, union: 0, limitBy: 0,
+  };
   for (const [kind, make] of sources) {
-    for (let seed = 1; counts[kind]! < perKindTarget && seed <= DIFF_CASES * 2; seed++) {
+    for (let seed = 1; counts[kind]! < perKindTarget && seed <= DIFF_CASES * 3; seed++) {
       const raw = make(seed);
       if (!raw || !raw.steps.length) continue;
       const adapted = adaptCaseSteps(raw);
@@ -2133,34 +2275,256 @@ test("S11, S13, S14, S15, S19, L5, L11 [property]: toLocal executes generated A1
       await verifyLocalCase(`${kind}#${seed}`, adapted, stats);
     }
   }
-  assert.ok(counts.expr! >= perKindTarget, `too few expr cases: ${counts.expr}`);
-  assert.ok(counts.temporal! >= perKindTarget, `too few temporal cases: ${counts.temporal}`);
-  assert.ok(counts.numeric! >= perKindTarget, `too few numeric cases: ${counts.numeric}`);
-  assert.ok(counts.reduction! >= perKindTarget, `too few reduction cases: ${counts.reduction}`);
+  for (const [kind] of sources) {
+    assert.ok(counts[kind]! >= perKindTarget, `too few ${kind} cases: ${counts[kind]}`);
+  }
   console.log(`toLocal feature suites compared: ${JSON.stringify(counts)}; builtins=${[...stats.builtins].sort().join(",")}`);
 });
 
-test("L11 [property]: toLocal rejects generated plans using operations outside its subset with E-UNSUPPORTED-LOCAL", async () => {
+test("L11 [property]: toLocal rejects operations outside its subset (ewm, fn, aggFn, dictGet, computed select) with E-UNSUPPORTED-LOCAL", async () => {
   let rejected = 0;
-  for (let seed = 1; rejected < 40 && seed <= DIFF_CASES * 2; seed++) {
-    const raw = exprSample(seed);
-    if (!raw || raw.steps.length !== 1 || raw.steps[0]!.verb !== "selectAs") continue;
-    const step = raw.steps[0]!;
-    const frame = tableOf(raw, DIFF_DB);
-    const rts = colRtsOf(frame);
-    const unsupported = step.exprs.filter(([, x]) => !isLocalNode(build(x, frame.c).node, rts, false, true));
-    if (!unsupported.length) continue;
+  for (let seed = 1; rejected < 20 && seed <= DIFF_CASES * 2; seed++) {
+    const raw = resampleSample(seed);
+    if (!raw || !raw.steps.length) continue;
     diffLab.load(raw);
     const conn = await getDiffConn();
-    const baseTable = await conn.attach(frame as never).collect();
+    const baseTable = await conn.attach(tableOf(raw, DIFF_DB) as never).collect();
+    const col0 = raw.columns[0]![0];
     assert.throws(
-      () => toLocal(baseTable).assign((r) => Object.fromEntries(unsupported.map(([n, x]) => [n, build(x, r)]))).collect(),
+      () => toLocal(baseTable).assign((r) => ({ bad: fn.abs((r as Record<string, any>)[col0]) })),
       (err: unknown) => err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL",
-      `expected E-UNSUPPORTED-LOCAL on expr seed ${seed}`,
+      `expected E-UNSUPPORTED-LOCAL on fn.abs seed ${seed}`,
+    );
+    assert.throws(
+      () => toLocal(baseTable).select(((r: any) => ({ bad: r[col0] })) as never),
+      (err: unknown) => err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL",
+      `expected E-UNSUPPORTED-LOCAL on computed select seed ${seed}`,
     );
     rejected++;
   }
-  assert.ok(rejected >= 20, `expected >= 20 rejected cases, saw ${rejected}`);
+  for (let seed = 1; rejected < 40 && seed <= DIFF_CASES * 2; seed++) {
+    const raw = asofSample(seed);
+    if (!raw || !raw.steps.length) continue;
+    diffLab.load(raw);
+    const conn = await getDiffConn();
+    const baseTable = await conn.attach(tableOf(raw, DIFF_DB) as never).collect();
+    const col0 = raw.columns[0]![0];
+    const numCol = raw.columns.find(([, ty]) => ty.includes("Float") || ty.includes("Int") || ty.includes("Decimal"))?.[0];
+    assert.throws(
+      () => toLocal(baseTable).agg((r) => ({ bad: aggFn.uniqExact((r as Record<string, any>)[col0]) })),
+      (err: unknown) => err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL",
+      `expected E-UNSUPPORTED-LOCAL on aggFn seed ${seed}`,
+    );
+    assert.throws(
+      () => toLocal(baseTable).assign((r) => ({ bad: dictGet("d", "a", (r as Record<string, any>)[col0]) })),
+      (err: unknown) => err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL",
+      `expected E-UNSUPPORTED-LOCAL on dictGet seed ${seed}`,
+    );
+    if (numCol) {
+      assert.throws(
+        () => toLocal(baseTable).agg((r) => ({ e: (r as Record<string, any>)[numCol].ewm({ halflife: { rows: 2 }, orderBy: col0 }) })),
+        (err: unknown) => err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL",
+        `expected E-UNSUPPORTED-LOCAL on ewm seed ${seed}`,
+      );
+    }
+    rejected++;
+  }
+  assert.ok(rejected >= 30, `expected >= 30 rejected cases, saw ${rejected}`);
+});
+
+test("S2, S3, S4, S5, S8, S10, S11, S15 [fixture]: toLocal expanded built-ins, map.at, reductions, windows, verbs, full joins, and composite keys match ClickHouse (O-5)", async () => {
+  db.exec("DROP TABLE IF EXISTS local_wh_left");
+  db.exec("DROP TABLE IF EXISTS local_wh_right");
+  db.exec(`
+    CREATE TABLE local_wh_left (
+      id UInt8,
+      grp String,
+      sub String,
+      ts DateTime64(3, 'UTC'),
+      d Date,
+      s Nullable(String),
+      fs FixedString(4),
+      ip IPv4,
+      dec Decimal(9, 2),
+      x Nullable(Float64),
+      y Nullable(Float64),
+      mp Map(String, Int32)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    CREATE TABLE local_wh_right (
+      r_grp String,
+      r_sub String,
+      big_id UInt128,
+      fs2 String,
+      ip6 IPv6,
+      r_label String
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO local_wh_left VALUES
+      (1, 'A', 'x', '2025-03-14 01:15:30.250', '2025-03-14', '  alpha:1  ', 'ab', '192.0.2.1', 10.25, 10.0, 2.0, {'k1': 10, 'k2': 20}),
+      (2, 'A', 'x', '2025-03-14 02:30:00.000', '2025-03-15', 'beta:22', 'cd', '192.0.2.2', 20.50, 10.0, NULL, {'k1': 30}),
+      (3, 'A', 'y', '2025-03-14 04:00:00.500', '2025-04-02', NULL, 'ef', '192.0.2.3', 40.75, 25.5, 5.0, {}),
+      (4, 'B', 'z', '2025-06-01 23:59:59.900', '2025-06-01', 'gamma_3', 'gh', '192.0.2.4', 15.00, 30.0, 6.0, {'k2': 99})
+  `);
+  db.exec(`
+    INSERT INTO local_wh_right VALUES
+      ('A', 'x', 20.50, 'ab', '::ffff:192.0.2.1', 'hit_ax'),
+      ('C', 'q', 99.00, 'zz', '::1', 'only_right')
+  `);
+
+  const conn = await getDiffConn();
+  const L = tableRef("default", "local_wh_left", {
+    id: t.UInt8, grp: t.String, sub: t.String,
+    ts: t.DateTime64(3, "UTC"), d: t.Date,
+    s: t.Nullable(t.String), fs: t.FixedString(4), ip: t.IPv4,
+    dec: t.Decimal(9, 2), x: t.Nullable(t.Float64), y: t.Nullable(t.Float64),
+    mp: t.Map(t.String, t.Int32),
+  });
+  const R = tableRef("default", "local_wh_right", {
+    r_grp: t.String, r_sub: t.String, big_id: t.UInt128,
+    fs2: t.String, ip6: t.IPv6, r_label: t.String,
+  });
+
+  const leftTbl = await conn.attach(L).collect();
+  const rightTbl = await conn.attach(R).collect();
+
+  // 1. All newly supported built-ins + map.at parity against ClickHouse
+  const qBuiltins = (f: any) =>
+    f
+      .assign((r: any) => ({
+        liked: r.s.fillNull("").str.like("%:1%"),
+        rep: r.s.str.replace(":", "/"),
+        tr: r.s.str.trim(),
+        trl: r.s.str.trimLeft(),
+        trr: r.s.str.trimRight(),
+        sp: r.s.str.split(":").arr.len(),
+        mt: r.s.str.match("\\d+"),
+        ex: r.s.str.extract("([a-z]+)"),
+        pl: r.s.str.padLeft(8, "."),
+        pr: r.s.str.padRight(8, "."),
+        pos: r.s.str.position(":"),
+        bl: r.s.bytes.len(),
+        bs: r.s.bytes.slice(1, 3),
+        flrT: r.ts.dt.floor("1h"),
+        flrD: r.d.dt.floorDate("1mo"),
+        dow: r.ts.dt.dayOfWeek({ tz: "UTC" }),
+        wk: r.ts.dt.week({ tz: "UTC" }),
+        qtr: r.ts.dt.quarter({ tz: "UTC" }),
+        fmt: r.ts.dt.format("%Y-%m-%d %H:%i", { tz: "UTC" }),
+        prs: r.ts.dt.format("%Y-%m-%d %H:%i:%S", { tz: "UTC" }).dt.parse({ tz: "UTC" }),
+        mk: r.mp.keys().arr.len(),
+        mv: r.mp.at("k1"),
+        tPlus: r.ts.plus("2h"),
+        tMinus: r.d.minus("1d"),
+        numFlr: r.x.floor(),
+        numCeil: r.x.ceil(),
+        numSign: r.x.sign(),
+        numLog2: r.x.log2().round(6),
+        numLog10: r.x.log10().round(6),
+        coa: coalesce(r.y, r.x, 0),
+        gr: greatest(r.x, r.y, 12),
+        ls: least(r.x, r.y, 12),
+      }))
+      .select("id", "liked", "rep", "tr", "trl", "trr", "sp", "mt", "ex", "pl", "pr", "pos", "bl", "bs", "flrT", "flrD", "dow", "wk", "qtr", "fmt", "prs", "mk", "mv", "tPlus", "tMinus", "numFlr", "numCeil", "numSign", "numLog2", "numLog10", "coa", "gr", "ls")
+      .sortBy("id");
+  const serverBuiltins = await conn.attach(qBuiltins(L)).collect();
+  const localBuiltins = qBuiltins(toLocal(leftTbl)).collect();
+  assert.deepEqual([...localBuiltins.rows()].map((r) => ({ ...r })), [...serverBuiltins.rows()].map((r) => ({ ...r })));
+
+  const LOrd = L.expect(law.unique("id"), { assume: true });
+
+  // 2. Window ranking kernels, shift/diff/pctChange, cum, roll(rows), roll(time) parity
+  const qWindows = (f: any) =>
+    f
+      .assign((r: any) => ({
+        rn: rowNumber({ orderBy: ["ts", "id"] }).over({ by: "grp" }),
+        rk: rank({ orderBy: ["x", "id"] }).over({ by: "grp" }),
+        drk: denseRank({ orderBy: ["x", "id"] }).over({ by: "grp" }),
+        nt: ntile(2, { orderBy: ["ts", "id"] }).over({ by: "grp" }),
+        pr: percentRank({ orderBy: ["ts", "id"] }).over({ by: "grp" }).round(4),
+        cd: cumeDist({ orderBy: ["ts", "id"] }).over({ by: "grp" }).round(4),
+        nv2: nthValue(r.x, 2, { orderBy: ["ts", "id"] }).over({ by: "grp" }),
+        sh1: r.x.shift(1, { by: "grp", orderBy: ["ts", "id"] }),
+        shNeg: r.id.shift(-1, { by: "grp", orderBy: ["ts", "id"] }),
+        df: r.x.diff(1, { by: "grp", orderBy: ["ts", "id"] }),
+        pc: r.x.pctChange(1, { by: "grp", orderBy: ["ts", "id"] }).round(4),
+        cm: r.x.sum().cum({ by: "grp", orderBy: ["ts", "id"] }),
+        rlRows: r.x.mean().roll({ rows: 2, orderBy: ["ts", "id"], by: "grp", minPeriods: 2 }),
+        rlTime: r.x.sum().roll({ window: "2h", on: "ts", closed: "both", by: "grp", minPeriods: 1 }),
+      }))
+      .select("id", "rn", "rk", "drk", "nt", "pr", "cd", "nv2", "sh1", "shNeg", "df", "pc", "cm", "rlRows", "rlTime")
+      .sortBy("id");
+  const serverWin = await conn.attach(qWindows(LOrd)).collect();
+  const localWin = qWindows(toLocal(leftTbl)).collect();
+  assert.deepEqual([...localWin.rows()].map((r) => ({ ...r })), [...serverWin.rows()].map((r) => ({ ...r })));
+
+  // 3. Whole-frame agg(), groupBy().agg() with nunique, median, quantile, first, last, distinct() parity
+  const qWhole = (f: any) =>
+    f.agg((r: any) => ({
+      n: count(),
+      uqX: r.x.nunique(),
+      sumD: r.x.sum().distinct(),
+      med: r.x.median(),
+      q75: r.x.quantile(0.75),
+      fst: r.s.first({ orderBy: ["ts", "id"] }),
+      lst: r.s.last({ orderBy: ["ts", "id"] }),
+    }));
+  const serverWhole = await conn.attach(qWhole(LOrd)).collect();
+  const localWhole = qWhole(toLocal(leftTbl)).collect();
+  assert.deepEqual([...localWhole.rows()].map((r) => ({ ...r })), [...serverWhole.rows()].map((r) => ({ ...r })));
+
+  // 4. limitBy, latestBy, union, composite join, full join (incl. #485 Decimal+UInt128, IPv4+IPv6, FixedString+String)
+  const qLimitBy = (f: any) => f.sortBy("ts", "id").limitBy(1, { by: "grp", offset: 1 }).select("id", "grp");
+  assert.deepEqual(
+    [...qLimitBy(toLocal(leftTbl)).collect().rows()].map((r) => ({ ...r })),
+    [...(await conn.attach(qLimitBy(LOrd)).collect()).rows()].map((r) => ({ ...r })),
+  );
+
+  const qLatest = (f: any) => f.latestBy({ key: "grp", orderBy: ["ts", "id"] }).select("id", "grp").sortBy("grp");
+  assert.deepEqual(
+    [...qLatest(toLocal(leftTbl)).collect().rows()].map((r) => ({ ...r })),
+    [...(await conn.attach(qLatest(LOrd)).collect()).rows()].map((r) => ({ ...r })),
+  );
+
+  const qUnion = (f: any) => f.select("id", "grp").union(f.select("id", "grp").filter((r: any) => r.grp.eq("A"))).sortBy("id", "grp");
+  assert.deepEqual(
+    [...qUnion(toLocal(leftTbl)).collect().rows()].map((r) => ({ ...r })),
+    [...(await conn.attach(qUnion(L)).collect()).rows()].map((r) => ({ ...r })),
+  );
+
+  const qFullComposite = (fl: any, fr: any) =>
+    fl.select("id", "grp", "sub").join(fr, { on: { grp: "r_grp", sub: "r_sub" }, how: "full" }).sortBy("id", "grp", "sub");
+  assert.deepEqual(
+    [...qFullComposite(toLocal(leftTbl), rightTbl).collect().rows()].map((r) => ({ ...r })),
+    [...(await conn.attach(qFullComposite(L, R)).collect()).rows()].map((r) => ({ ...r })),
+  );
+
+  const qFullMixedTypes = (fl: any, fr: any) =>
+    fl.select("id", "dec", "fs", "ip").join(fr.select("big_id", "fs2", "ip6", "r_label"), { on: { fs: "fs2", ip: "ip6" }, how: "full" }).sortBy("id", "r_label");
+  assert.deepEqual(
+    [...qFullMixedTypes(toLocal(leftTbl), toLocal(rightTbl)).collect().rows()].map((r) => ({ ...r })),
+    [...(await conn.attach(qFullMixedTypes(L, R)).collect()).rows()].map((r) => ({ ...r })),
+  );
+
+  const qFullDecBig = (fl: any, fr: any) =>
+    fl.select("id", "dec").join(fr.select("big_id", "r_label"), { on: { dec: "big_id" }, how: "full" }).sortBy("id", "r_label");
+  assert.deepEqual(
+    [...qFullDecBig(toLocal(leftTbl), toLocal(rightTbl)).collect().rows()].map((r) => ({ ...r })),
+    [...(await conn.attach(qFullDecBig(L, R)).collect()).rows()].map((r) => ({ ...r })),
+  );
+
+  // 5. Strict E-ORDER / E-CAPABILITY / E-TYPE / E-UNSUPPORTED-LOCAL rejections
+  assert.equal(codeOf(() => toLocal(leftTbl).assign((r) => ({ bad: r.x.shift(1) }))), "E-ORDER");
+  assert.equal(codeOf(() => toLocal(leftTbl).assign((r) => ({ bad: r.x.sum().cum() }))), "E-ORDER");
+  assert.equal(codeOf(() => toLocal(leftTbl).assign((r) => ({ bad: r.x.sum().roll({ rows: 2 }) }))), "E-ORDER");
+  assert.equal(codeOf(() => toLocal(leftTbl).agg((r) => ({ bad: r.s.first() }))), "E-ORDER");
+  assert.equal(codeOf(() => toLocal(leftTbl).assign((r) => ({ bad: rowNumber().over() }))), "E-ORDER");
+  assert.equal(codeOf(() => toLocal(leftTbl).join(rightTbl, { on: { id: "r_label" } as never })), "E-TYPE");
+  assert.equal(codeOf(() => toLocal(leftTbl).agg((r) => ({ bad: aggFn.uniqExact(r.s) }))), "E-UNSUPPORTED-LOCAL");
+  assert.equal(codeOf(() => toLocal(leftTbl).assign((r) => ({ bad: dictGet("d", "a", r.id) }))), "E-UNSUPPORTED-LOCAL");
+  assert.equal(codeOf(() => toLocal(leftTbl).agg((r) => ({ bad: r.x.ewm({ halflife: { rows: 2 }, orderBy: "ts" }) }))), "E-UNSUPPORTED-LOCAL");
 });
 
 

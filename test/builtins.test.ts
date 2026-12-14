@@ -238,7 +238,7 @@ test("L8, L11, L13, L15 [fixture]: every built-in compiles through expr, canonic
   }
 });
 
-test("L5, S19 [fixture]: every built-in matches its registry local support in toLocal() (34 supported, 31 explicitly refused)", () => {
+test("L5, S19 [fixture]: every built-in matches its registry local support in toLocal() (all 65 supported)", () => {
   const registry = buildBuiltinRegistry();
   const tbl = fromRows(
     [
@@ -307,8 +307,8 @@ test("L5, S19 [fixture]: every built-in matches its registry local support in to
       );
     }
   }
-  assert.equal(supportedCount, 34);
-  assert.equal(unsupportedCount, 31);
+  assert.equal(supportedCount, 65);
+  assert.equal(unsupportedCount, 0);
 });
 
 test("L3, S3 [fixture]: reference interpreter handles all 63 modeled built-ins and cleanly refuses jsonPath/tupleAt", () => {

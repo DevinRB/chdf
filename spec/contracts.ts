@@ -4777,22 +4777,21 @@ export interface LocalLeftJoinOptions<
   readonly suffix?: RS;
 }
 
-/** Join options for `LocalFrame.join` (decision 0118). */
+/** Join options for `LocalFrame.join` (decisions 0118, 0151). */
 export interface LocalJoinOptions<
   L extends Schema,
   R extends Schema,
   On extends JoinOn<L, R>,
-  How extends "inner" | "left" | "semi" | "anti" = "inner",
+  How extends "inner" | "left" | "full" | "semi" | "anti" = "inner",
   RS extends string = "_right",
 > extends LocalLeftJoinOptions<L, R, On, RS> {
   readonly how?: How;
 }
 
 /**
- * Local execution (§3.2, §5.7; exported from `chdf`, decisions 0097, 0118, 0122, 0129): a listed
- * subset over a fetched table, each verb parity-tested against the server. In `agg` and partition
- * `over()`, `count`, `sum`, `min`, `max`, `mean`, `std`, `var`, `cov`, `corr`, and `wavg` run;
- * anything outside the listed subset throws `E-UNSUPPORTED-LOCAL`.
+ * Local execution (§3.2, §5.7; exported from `chdf`, decisions 0097, 0118, 0122, 0129, 0133, 0139, 0151): a listed
+ * subset over a fetched table, each verb parity-tested against the server. Anything outside the listed subset
+ * throws `E-UNSUPPORTED-LOCAL`.
  */
 export interface LocalFrame<S extends Schema = DynamicSchema> {
   filter(...predicates: readonly Predicate<S>[]): LocalFrame<S>;
@@ -4807,15 +4806,17 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   ): LocalFrame<Exploded<S, K, As, Outer>>;
   sortBy(...keys: readonly SortSpec<S>[]): LocalFrame<S>;
   limit(n: number, options?: { readonly offset?: number }): LocalFrame<S>;
+  limitBy<const K extends keyof S & string>(n: number, options: { readonly by: K | readonly K[]; readonly offset?: number }): LocalFrame<S>;
   head(n?: number): Table<S>;
   show(n?: number): Table<S>;
   groupBy<const K extends keyof S & string>(keys: K | readonly K[]): {
-    agg<R extends AggRecord>(build: (r: RowOf<S>) => R): LocalFrame<Simplify<Pick<S, K> & SchemaOf<R>>>;
+    agg<R extends AggRecord>(build: ((r: RowOf<S>) => R) | R): LocalFrame<Simplify<Pick<S, K> & SchemaOf<R>>>;
   };
+  agg<R extends AggRecord>(build: ((r: RowOf<S>) => R) | R): LocalFrame<Simplify<SchemaOf<R>>>;
   join<
     S2 extends Schema,
     const On extends JoinOn<S, S2>,
-    How extends "inner" | "left" | "semi" | "anti" = "inner",
+    How extends "inner" | "left" | "full" | "semi" | "anti" = "inner",
     RS extends string = "_right",
   >(
     right: LocalFrame<S2> | Table<S2>,
@@ -4829,6 +4830,8 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
     right: LocalFrame<S2> | Table<S2>,
     options: LocalLeftJoinOptions<S, S2, On, RS>,
   ): LocalFrame<Joined<S, S2, On, "left", RS>>;
+  union(...others: readonly (LocalFrame<S> | Table<S>)[]): LocalFrame<S>;
+  latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): LocalFrame<S>;
   /** Pipe through a local transform or a compatible `FrameFn` pack transform (decision 0129). */
   pipe<Out>(fn: (frame: LocalFrame<S>) => Out): Out;
   pipe<Out extends Schema>(fn: FrameFn<S, Out>): LocalFrame<Out>;
