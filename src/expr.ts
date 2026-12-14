@@ -3,7 +3,7 @@
 // `Expr` / `Agg` in spec/contracts.ts; this is the part of it that is built.
 
 import type { Duration, FixedDuration } from "../spec/contracts.ts";
-import { BUILTINS, LAMBDAS } from "./builtins.ts";
+import { BUILTINS, LAMBDAS, commonBuiltInType, resolveDtParseTargetRt } from "./builtins.ts";
 import { collationName, dictName, exprDictionaries, fnName, ident, illFormed, jsonPathName, paramName, resolveDictionary, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
 import { fail, nearest, notYet } from "./errors.ts";
 import { INSPECT, formatExprSummary } from "./format.ts";
@@ -29,6 +29,7 @@ export const KERNELS = {
   count: "1", sum: "1 minCount", mean: "1", min: "1", max: "1", nunique: "1 approx", quantile: "1 p! approx",
   std: "1 ddof!", var: "1 ddof!", cov: "2 ddof!", corr: "2", wavg: "2", first: "1 orderBy", last: "1 orderBy", ewm: "1 halflife! orderBy",
   rowNumber: "0 orderBy", rank: "0 orderBy", denseRank: "0 orderBy",
+  ntile: "0 n! orderBy", percentRank: "0 orderBy", cumeDist: "0 orderBy", nthValue: "1 n! orderBy",
 } as const;
 
 export {
@@ -88,6 +89,7 @@ export interface BuiltinOptions {
   readonly decimals?: number;
   readonly path?: string;
   readonly type?: string;
+  readonly format?: string;
   readonly index?: number;
 }
 
@@ -96,6 +98,7 @@ export interface Options {
   readonly ddof?: 0 | 1;
   readonly p?: string;
   readonly minCount?: number;
+  readonly n?: number;
   readonly halflife?: FixedDuration | { readonly rows: number };
   readonly orderBy?: readonly SortKey[];
 }
@@ -281,7 +284,7 @@ const TURNS = /^(int|float|decimal|bool|date|time|enum)$/;
 /** The kernels whose answer depends on the order of rows (S1). */
 export const ORDERED = /^(first|last|ewm)$/;
 /** The ranks: a row's place in the order of its partition, kernels only under `over` (decision 0065, decision 0073). */
-export const RANKED = /^(rowNumber|rank|denseRank)$/;
+export const RANKED = /^(rowNumber|rank|denseRank|ntile|percentRank|cumeDist|nthValue)$/;
 
 /** Shift nodes and ordered window scopes (`cum`, `roll`) built with `by` omitted so the projection verb can fill `entityKeys` without overwriting explicit `by: []` (§8.5, decision 0090). */
 const OMITTED_BY = new WeakSet<object>();
@@ -665,6 +668,8 @@ export class Ex {
   le(other: unknown): Ex { return this.#ordered("LTE", other); }
   gt(other: unknown): Ex { return this.#ordered("GT", other); }
   ge(other: unknown): Ex { return this.#ordered("GTE", other); }
+  greatest(...others: readonly unknown[]): Ex { return multiBuiltin("greatest", [this, ...others]); }
+  least(...others: readonly unknown[]): Ex { return multiBuiltin("least", [this, ...others]); }
 
   /** Closed at both ends. Two criteria joined by `and` (S26). */
   between(low: unknown, high: unknown): Ex {
@@ -701,6 +706,7 @@ export class Ex {
     const isNull: Node = freeze({ kind: "unary", op: "IS_NULL", arg: this.node });
     return this.#derive(freeze({ kind: "case", branches: freeze([freeze([isNull, rhs.node] as const)]), otherwise: this.node }), nullable(this.rt, rhs.rt.nullable));
   }
+  coalesce(...others: readonly unknown[]): Ex { return multiBuiltin("coalesce", [this, ...others]); }
 
   /** Converts on the server. */
   cast(to: unknown): Ex {
@@ -791,14 +797,39 @@ export class Ex {
     return this.#derive(freeze({ kind: "builtin", name: "round", args: freeze([this.node]), options: freeze(d === 0 ? {} : { decimals: d }) }), this.rt);
   }
 
-  #math(op: "ln" | "exp" | "sqrt" | "erf" | "erfc"): Ex {
+  #math(op: "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc"): Ex {
     return this.#derive(
       freeze({ kind: "builtin", name: op, args: freeze([this.node]), options: freeze({}) }),
       numbers(op, this.rt) ? nullable(FLOAT, this.rt.nullable) : ANY,
     );
   }
+  /** Largest integer <= x, preserving numeric type and nullability. */
+  floor(): Ex {
+    return this.#derive(
+      freeze({ kind: "builtin", name: "floor", args: freeze([this.node]), options: freeze({}) }),
+      numbers("floor", this.rt) ? this.rt : ANY,
+    );
+  }
+  /** Smallest integer >= x, preserving numeric type and nullability. */
+  ceil(): Ex {
+    return this.#derive(
+      freeze({ kind: "builtin", name: "ceil", args: freeze([this.node]), options: freeze({}) }),
+      numbers("ceil", this.rt) ? this.rt : ANY,
+    );
+  }
+  /** Sign of x (`-1`, `0`, or `1` as `Int8`; preserves nullability). */
+  sign(): Ex {
+    return this.#derive(
+      freeze({ kind: "builtin", name: "sign", args: freeze([this.node]), options: freeze({}) }),
+      numbers("sign", this.rt) ? nullable(t.Int8.rt, this.rt.nullable) : ANY,
+    );
+  }
   /** Natural logarithm (`ln(x)` -> `Float64`, decision 0127). */
   ln(): Ex { return this.#math("ln"); }
+  /** Base-2 logarithm (`log2(x)` -> `Float64`). */
+  log2(): Ex { return this.#math("log2"); }
+  /** Base-10 logarithm (`log10(x)` -> `Float64`). */
+  log10(): Ex { return this.#math("log10"); }
   /** Natural exponential (`e^x` -> `Float64`, decision 0127). */
   exp(): Ex { return this.#math("exp"); }
   /** Square root (`√x` -> `Float64`, decision 0127). */
@@ -829,15 +860,15 @@ export class Ex {
   /** UTF-8 aware (S19): by character. */
   get str(): Readonly<Record<string, (...args: never[]) => Ex>> {
     const of = (name: Builtin, rt: RType, ...args: readonly Node[]): Ex => this.#builtin(name, "string", "a string", rt, args);
-    const text = (name: Builtin, value: unknown): Ex => {
+    const paramOrLit = (name: Builtin, value: unknown): Node => {
       if (value instanceof Placeholder) {
         const node: Node = freeze({ kind: "param", name: value.name, type: "String", ...(value.required ? {} : { optional: true as const }) });
         nodeType.set(node, t.String.rt);
-        return of(name, BOOL, node);
+        return node;
       }
       if (value instanceof Ex) {
         if (value.node.kind === "param") {
-          if (value.rt.text === "String" && !value.rt.nullable) return of(name, BOOL, value.node);
+          if (value.rt.text === "String" && !value.rt.nullable) return value.node;
           const got = value.rt.nullable ? `Nullable(${value.rt.text})` : value.rt.text || value.rt.kind;
           return fail("E-TYPE", `${name} expects a string or String parameter, not param(${JSON.stringify(value.node.name)}, ${got}).`, {
             suggestion: `Pass a string literal or an untyped param(${JSON.stringify(value.node.name)}) (S25).`,
@@ -847,8 +878,33 @@ export class Ex {
           suggestion: "Pass a plain JavaScript string, param(name), or param.optional(name) (spec §5.1).",
         });
       }
-      return of(name, BOOL, argument(name, 1, value));
+      return argument(name, 1, value);
     };
+    const text = (name: Builtin, value: unknown): Ex => of(name, BOOL, paramOrLit(name, value));
+    const strExpr = (fnName: Builtin, value: unknown): { node: Node; nullable: boolean } => {
+      if (typeof value === "string") return { node: lit(value, t.String.rt), nullable: false };
+      if (value instanceof Placeholder) {
+        const node: Node = freeze({ kind: "param", name: value.name, type: "String", ...(value.required ? {} : { optional: true as const }) });
+        nodeType.set(node, t.String.rt);
+        return { node, nullable: false };
+      }
+      if (value instanceof Ex) {
+        checkBound(value);
+        if (value.grain !== "row") fail("E-COMBO", `${fnName}() applies to row expressions.`);
+        if (value.rt.kind !== "string" && value.rt.kind !== "any") fail("E-TYPE", `${fnName}() expects string arguments, not ${name(value.rt)}.`);
+        return { node: value.node, nullable: value.rt.nullable };
+      }
+      return fail("E-TYPE", `${fnName}() expects a string literal, String parameter, or string expression, not ${typeof value}.`);
+    };
+    const padFn = (name: "str.padLeft" | "str.padRight") => takes(name, 2, (length: unknown, pad?: unknown): Ex => {
+      if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0) {
+        fail("E-TYPE", `${name}() length must be a non-negative integer, got ${String(length)}.`);
+      }
+      if (pad !== undefined && (typeof pad !== "string" || illFormed(pad))) {
+        fail("E-TYPE", `${name}() pad must be a valid UTF-8 string.`);
+      }
+      return of(name, t.String.rt, argument(name, 1, length), ...(pad !== undefined ? [argument(name, 2, pad)] : []));
+    });
     return freeze({
       len: takes("str.len", 0, () => of("str.len", UINT64)),
       lower: takes("str.lower", 0, () => of("str.lower", t.String.rt)),
@@ -876,6 +932,27 @@ export class Ex {
         }
         return this.#builtin("str.concat", "string", "a string", nullable(t.String.rt, nulls), nodes);
       },
+      replace: takes("str.replace", 2, (find: unknown, replacement: unknown): Ex => {
+        const a = strExpr("str.replace", find);
+        const b = strExpr("str.replace", replacement);
+        return this.#builtin("str.replace", "string", "a string", nullable(t.String.rt, a.nullable || b.nullable), [a.node, b.node]);
+      }),
+      trim: takes("str.trim", 0, () => of("str.trim", t.String.rt)),
+      trimLeft: takes("str.trimLeft", 0, () => of("str.trimLeft", t.String.rt)),
+      trimRight: takes("str.trimRight", 0, () => of("str.trimRight", t.String.rt)),
+      split: takes("str.split", 1, (separator: unknown): Ex => {
+        if (this.grain !== "row") fail("E-COMBO", "str.split applies to a row expression.");
+        if (this.rt.kind !== "string" && this.rt.kind !== "any") fail("E-TYPE", `str.split needs a string, not ${this.rt.text || this.rt.kind}.`);
+        return this.#derive(freeze({ kind: "builtin", name: "str.split", args: freeze([this.node, paramOrLit("str.split", separator)]), options: freeze({}) }), arrayOf(t.String.rt));
+      }),
+      match: takes("str.match", 1, (pattern: unknown) => text("str.match", pattern)),
+      extract: takes("str.extract", 1, (pattern: unknown) => of("str.extract", t.String.rt, paramOrLit("str.extract", pattern))),
+      padLeft: padFn("str.padLeft"),
+      padRight: padFn("str.padRight"),
+      position: takes("str.position", 1, (needle: unknown): Ex => {
+        const a = strExpr("str.position", needle);
+        return this.#builtin("str.position", "string", "a string", nullable(UINT64, a.nullable), [a.node]);
+      }),
     });
   }
 
@@ -890,7 +967,7 @@ export class Ex {
   /**
    * The parts of a time, read in a zone, and the start of its bucket (S15). On a `Date`, `year`, `month` and `day`
    * read the calendar date and take no zone; a date has no time of day; and `floor` waits for the instant a date
-   * begins at, as `resample` on a `Date` does.
+   * begins at, as `resample` on a `Date` does. On a `String`, `parse` parses date/time strings safely.
    */
   get dt(): Readonly<Record<string, (...args: never[]) => Ex>> {
     const part = (name: Builtin, rt: RType, zoned: boolean) => takes(name, zoned && this.rt.kind !== "date" ? 1 : 0, (options?: unknown): Ex => {
@@ -908,6 +985,22 @@ export class Ex {
       }
       return this.#builtin(name, "time", "a date or a time", rt, [], tz !== undefined ? { tz: tzName(tz) } : {});
     });
+    const patArg = (name: Builtin, value: unknown): Node => {
+      if (value instanceof Placeholder) {
+        const node: Node = freeze({ kind: "param", name: value.name, type: "String", ...(value.required ? {} : { optional: true as const }) });
+        nodeType.set(node, t.String.rt);
+        return node;
+      }
+      if (value instanceof Ex) {
+        if (value.node.kind === "param") {
+          if (value.rt.text === "String" && !value.rt.nullable) return value.node;
+          const got = value.rt.nullable ? `Nullable(${value.rt.text})` : value.rt.text || value.rt.kind;
+          return fail("E-TYPE", `${name} expects a string or String parameter, not param(${JSON.stringify(value.node.name)}, ${got}).`);
+        }
+        return fail("E-TYPE", `${name} requires a string literal or String parameter pattern here, not an expression.`);
+      }
+      return argument(name, 1, value);
+    };
     return freeze({
       floor: takes("dt.floor", 2, (every: unknown, options?: unknown): Ex => {
         const step = duration(every);
@@ -917,6 +1010,18 @@ export class Ex {
           fail("E-TYPE", `dt.floor() with a step of 1 day or longer requires a time zone, but ${this.rt.text} has none (S15).`, { suggestion: 'Pass a time zone, such as { tz: "UTC" }.' });
         }
         return this.#builtin("dt.floor", "time", "a date or a time", bucketRt(this.rt, step, zone, true), [], { every: step, ...(zone === undefined ? {} : { tz: zone }) });
+      }),
+      floorDate: takes("dt.floorDate", 1, (every: unknown): Ex => {
+        if (this.rt.kind !== "date" && this.rt.kind !== "any") {
+          fail("E-TYPE", `dt.floorDate() requires a Date or Date32 column, not ${this.rt.text || this.rt.kind}.`, {
+            suggestion: "Use dt.floor() on DateTime or DateTime64 columns.",
+          });
+        }
+        const step = duration(every);
+        if (step.kind === "fixed" && (BigInt(step.ns) < DAY || BigInt(step.ns) % DAY !== 0n)) {
+          fail("E-TYPE", "dt.floorDate() requires whole-day or calendar durations ('1d', '1w', '1mo', '1q', '1y').");
+        }
+        return this.#builtin("dt.floorDate", "time", "a date", this.rt, [], { every: step });
       }),
       diff: takes("dt.diff", 2, (other: unknown, unit: unknown): Ex => {
         if (typeof unit !== "string" || !(TIME_DIFF_UNITS as readonly string[]).includes(unit)) {
@@ -951,6 +1056,40 @@ export class Ex {
       hour: part("dt.hour", t.UInt8.rt, true),
       minute: part("dt.minute", t.UInt8.rt, false),
       second: part("dt.second", t.UInt8.rt, false),
+      dayOfWeek: part("dt.dayOfWeek", t.UInt8.rt, true),
+      week: part("dt.week", t.UInt8.rt, true),
+      quarter: part("dt.quarter", t.UInt8.rt, true),
+      format: takes("dt.format", this.rt.kind === "date" ? 1 : 2, (pattern: unknown, options?: unknown): Ex => {
+        if (this.grain !== "row") fail("E-COMBO", "dt.format applies to a row expression.");
+        if (this.rt.kind !== "time" && this.rt.kind !== "date" && this.rt.kind !== "any") {
+          fail("E-TYPE", `dt.format needs a date or a time, not ${this.rt.text || this.rt.kind}.`);
+        }
+        const pat = patArg("dt.format", pattern);
+        const { tz } = given(options, "dt.format", ...(this.rt.kind === "date" ? [] : ["tz"]));
+        if (tz === undefined && this.rt.kind === "time" && zoneOf(this.rt) === undefined) {
+          fail("E-TYPE", `dt.format() requires a time zone, but ${this.rt.text} has none (S15).`, { suggestion: 'Pass a time zone, such as { tz: "UTC" }.' });
+        }
+        return this.#builtin("dt.format", "time", "a date or a time", t.String.rt, [pat], tz !== undefined ? { tz: tzName(tz) } : {});
+      }),
+      parse: takes("dt.parse", 1, (options?: unknown): Ex => {
+        if (this.grain !== "row") fail("E-COMBO", "dt.parse applies to a row expression.");
+        if (this.rt.kind !== "string" && this.rt.kind !== "any") {
+          fail("E-TYPE", `dt.parse() requires a String expression, not ${this.rt.text || this.rt.kind}.`);
+        }
+        const opts = given(options, "dt.parse", "tz", "format", "type") as { tz?: unknown; format?: unknown; type?: unknown };
+        const parsedType = opts.type === undefined ? undefined : typeSpec(opts.type, "dt.parse");
+        const tzOpt = opts.tz === undefined ? undefined : tzName(opts.tz);
+        if (opts.format !== undefined && (typeof opts.format !== "string" || illFormed(opts.format))) {
+          fail("E-TYPE", "dt.parse() format must be a valid UTF-8 string.");
+        }
+        const target = resolveDtParseTargetRt(parsedType?.rt, tzOpt);
+        const nodeOpts: BuiltinOptions = freeze({
+          ...(parsedType === undefined ? {} : { type: parsedType.text }),
+          ...(tzOpt === undefined ? {} : { tz: tzOpt }),
+          ...(opts.format === undefined ? {} : { format: opts.format as string }),
+        });
+        return this.#derive(freeze({ kind: "builtin", name: "dt.parse", args: freeze([this.node]), options: nodeOpts }), nullable(target.rt, true));
+      }),
     });
   }
 
@@ -1874,15 +2013,140 @@ export function count(): Ex {
 }
 
 /**
- * `rowNumber`, `rank` and `denseRank` (decision 0073): with no order given, the verb writes the frame's event time and tie-break into
- * the plan (`withOrder`, spec §8.5), as for first.
+ * `rowNumber`, `rank`, `denseRank`, `ntile`, `percentRank`, and `cumeDist` (decisions 0073, 0150): with no order given,
+ * the verb writes the frame's event time and tie-break into the plan (`withOrder`, spec §8.5), as for first.
  */
-export function ranking(kernel: "rowNumber" | "rank" | "denseRank", options?: unknown): Ex {
+export function ranking(
+  kernel: "rowNumber" | "rank" | "denseRank" | "ntile" | "percentRank" | "cumeDist",
+  options?: unknown,
+  n?: unknown,
+): Ex {
+  let buckets: number | undefined;
+  if (kernel === "ntile") {
+    if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) {
+      fail("E-TYPE", `ntile() requires a positive integer >= 1, got ${String(n)}.`);
+    }
+    buckets = n + 0;
+  }
   const spec = (options === undefined ? {} : given(options, kernel, "orderBy")) as { orderBy?: unknown };
   // Written as a sort writes its keys, each in its own direction: no key need be turned over, as one of first's is (#210).
   const keys = spec.orderBy === undefined ? [] : order(spec.orderBy);
-  return new Ex(freeze({ kind: "agg", kernel, args: freeze([]), options: freeze(keys.length ? { orderBy: keys } : {}), where: null, distinct: false }), "agg", UINT64, false);
+  const rt = kernel === "percentRank" || kernel === "cumeDist" ? FLOAT : UINT64;
+  return new Ex(
+    freeze({
+      kind: "agg",
+      kernel,
+      args: freeze([]),
+      options: freeze({ ...(buckets === undefined ? {} : { n: buckets }), ...(keys.length ? { orderBy: keys } : {}) }),
+      where: null,
+      distinct: false,
+    }),
+    "agg",
+    rt,
+    false,
+  );
 }
+
+/** `nthValue(expr, n, options?)`: the 1-based `n`-th value in the partition window frame (decision 0150). */
+export function nthValue(expr: unknown, n: unknown, options?: unknown): Ex {
+  if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) {
+    fail("E-TYPE", `nthValue() requires a positive integer position >= 1, got ${String(n)}.`);
+  }
+  if (isDeferred(expr)) return defer((scope) => nthValue(resolveDeferred(expr, scope), n, options), "agg", ANY);
+  const target = row(expr, "The expression of nthValue");
+  const spec = (options === undefined ? {} : given(options, "nthValue", "orderBy")) as { orderBy?: unknown };
+  const ord = ordered(spec, "nthValue");
+  return new Ex(
+    freeze({
+      kind: "agg",
+      kernel: "nthValue",
+      args: freeze([target.node]),
+      options: freeze({ n: n + 0, ...ord }),
+      where: null,
+      distinct: false,
+    }),
+    "agg",
+    nullable(target.rt, true),
+    false,
+  );
+}
+
+/** Shared builder for `coalesce`, `greatest`, and `least` (decision 0150). */
+export function multiBuiltin(op: "coalesce" | "greatest" | "least", rawArgs: readonly unknown[]): Ex {
+  if (rawArgs.length < 2) fail("E-TYPE", `${op}() requires at least 2 arguments.`);
+  if (rawArgs.some((a) => isDeferred(a))) {
+    const frozen = freeze([...rawArgs]);
+    return defer((scope) => multiBuiltin(op, frozen.map((a) => resolveDeferred(a, scope))), "row", ANY);
+  }
+  const exs: Ex[] = [];
+  for (const a of rawArgs) {
+    if (a instanceof Ex) {
+      checkBound(a);
+      if (a.rt === UNKNOWN) {
+        fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", {
+          suggestion: "Declare its return type with .as(type).",
+        });
+      }
+      exs.push(a);
+    } else if (a instanceof Placeholder) {
+      fail("E-PARAM", `Parameter ${JSON.stringify(a.name)} requires an explicit type outside comparisons: param(name, type).`);
+    } else if (a === undefined || (op !== "coalesce" && a === null)) {
+      fail("E-TYPE", op === "coalesce" ? "coalesce() arguments cannot be undefined." : `${op}() cannot take null or undefined directly (use nullable expressions instead).`);
+    }
+  }
+  if (exs.length === 0) fail("E-TYPE", `${op}() requires at least one column or expression argument.`);
+  const grain = exs[0]!.grain;
+  for (const e of exs) {
+    if (e.grain !== grain) fail("E-COMBO", `Cannot mix an aggregate reduction with a row expression in ${op}().`);
+    if (op !== "coalesce" && /^(bool|array|map|json|tuple|opaque|uuid|ip|enum)$/.test(e.rt.kind)) {
+      fail("E-TYPE", `${op}() requires an orderable expression, not ${name(e.rt)}.`);
+    }
+  }
+  const common = commonBuiltInType(exs.map((e) => e.rt), ANY);
+  if (common.kind === "any" && exs.some((e) => e.rt.kind !== "any")) {
+    fail("E-TYPE", `${op}() arguments have incompatible types: ${exs.filter((e) => e.rt.kind !== "any").map((e) => name(e.rt)).join(", ")}.`);
+  }
+  const nodes: Node[] = [];
+  let outNullable = op === "coalesce";
+  if (op === "coalesce") {
+    outNullable = true;
+    for (const a of rawArgs) {
+      if (a instanceof Ex) {
+        nodes.push(a.node);
+        if (!a.rt.nullable && a.rt.kind !== "any") outNullable = false;
+        else if (a.rt.kind === "any" && !a.rt.nullable) outNullable = false;
+      } else if (a === null) {
+        if (!common.text) {
+          fail("E-TYPE", "Cannot type NULL literal beside column of type unknown (S23).", {
+            suggestion: "Pass lit(null, t.<Type>) with an explicit type.",
+          });
+        }
+        nodes.push(SCALAR_LIT.test(common.kind) ? nullLit(common, op).node : freeze({ kind: "lit", type: `Nullable(${common.text})`, value: null }));
+      } else {
+        nodes.push(lit(a, common));
+        outNullable = false;
+      }
+    }
+  } else {
+    outNullable = exs.some((e) => e.rt.nullable);
+    for (const a of rawArgs) {
+      nodes.push(a instanceof Ex ? a.node : lit(a, common));
+    }
+  }
+  const made = new Ex(freeze({ kind: "builtin", name: op, args: freeze(nodes), options: freeze({}) }), grain, nullable(common, outNullable), false);
+  for (const e of exs) {
+    const dicts = exprDictionaries.get(e);
+    if (dicts) {
+      exprDictionaries.set(made, dicts);
+      break;
+    }
+  }
+  return made;
+}
+
+export function coalesce(...args: readonly unknown[]): Ex { return multiBuiltin("coalesce", args); }
+export function greatest(...args: readonly unknown[]): Ex { return multiBuiltin("greatest", args); }
+export function least(...args: readonly unknown[]): Ex { return multiBuiltin("least", args); }
 
 /** The first rank in an expression, or nothing. A loop, so depth costs no stack (L13). */
 export function rankIn(root: Node): string | undefined {
@@ -1935,7 +2199,7 @@ strict(Ex.prototype, {
   eq: 1, ne: 1, lt: 1, le: 1, gt: 1, ge: 1, between: 2, inRange: 2, isIn: 1, isNull: 0, notNull: 0, fillNull: 1, cast: 1, as: 1,
   asc: "1 nulls collate", desc: "1 nulls collate",
   and: 1, or: 1, not: 0, add: 1, sub: 1, mul: 1, div: 1, pow: 1, floordiv: 1, mod: 1, neg: 0, abs: 0, widen: 0, round: 1,
-  ln: 0, exp: 0, sqrt: 0, erf: 0, erfc: 0, isNaN: 0, nanToNull: 0,
+  floor: 0, ceil: 0, sign: 0, ln: 0, log2: 0, log10: 0, exp: 0, sqrt: 0, erf: 0, erfc: 0, isNaN: 0, nanToNull: 0,
   at: 1, keys: 0, jsonPath: 2, tupleAt: 1, plus: 1, minus: 1,
   count: 0, nunique: "1 approx", sum: 1, sumOrNull: 0, first: "1 orderBy", last: "1 orderBy", shift: "2 by orderBy", diff: "2 by orderBy",
   pctChange: "2 by orderBy", mean: 0, min: 0, max: 0, quantile: "2 approx", median: "1 approx", std: "1 ddof", var: "1 ddof", cov: "2 ddof", corr: 1,

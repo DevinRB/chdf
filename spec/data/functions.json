@@ -26,6 +26,32 @@
         "nullable": "receiver"
       }
     ],
+    "str.replace": [{"receivers": ["string"], "args": [{"name": "find", "type": "Find"}, {"name": "replacement", "type": "Rep"}], "options": [], "result": "TStr", "nullable": "receiver"}],
+    "str.trim": [{"receivers": ["string"], "args": [], "options": [], "result": "TStr", "nullable": "receiver"}],
+    "str.trimLeft": [{"receivers": ["string"], "args": [], "options": [], "result": "TStr", "nullable": "receiver"}],
+    "str.trimRight": [{"receivers": ["string"], "args": [], "options": [], "result": "TStr", "nullable": "receiver"}],
+    "str.split": [{"receivers": ["string"], "args": [{"name": "separator", "type": "string | Placeholder<string>"}], "options": [], "result": "TArray<TStr, false>", "nullable": "receiver"}],
+    "str.match": [{"receivers": ["string"], "args": [{"name": "pattern", "type": "string | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "str.extract": [{"receivers": ["string"], "args": [{"name": "pattern", "type": "string | Placeholder<string>"}], "options": [], "result": "TStr", "nullable": "receiver"}],
+    "str.padLeft": [
+      {
+        "receivers": ["string"],
+        "args": [{"name": "length", "type": "number"}, {"name": "pad", "type": "string", "optional": true}],
+        "options": [],
+        "result": "TStr",
+        "nullable": "receiver"
+      }
+    ],
+    "str.padRight": [
+      {
+        "receivers": ["string"],
+        "args": [{"name": "length", "type": "number"}, {"name": "pad", "type": "string", "optional": true}],
+        "options": [],
+        "result": "TStr",
+        "nullable": "receiver"
+      }
+    ],
+    "str.position": [{"receivers": ["string"], "args": [{"name": "needle", "type": "Needle"}], "options": [], "result": "TInt<64, false>", "nullable": "receiver"}],
     "bytes.len": [{"receivers": ["string"], "args": [], "options": [], "result": "TInt<64, false>", "nullable": "receiver"}],
     "bytes.slice": [
       {
@@ -52,6 +78,7 @@
         "nullable": "receiver"
       }
     ],
+    "dt.floorDate": [{"receivers": ["date"], "args": [], "options": [{"name": "every", "type": "DurationInput"}], "result": "TDate", "nullable": "receiver"}],
     "dt.diff": [
       {
         "receivers": ["date"],
@@ -83,6 +110,37 @@
     "dt.hour": [{"receivers": ["time"], "args": [], "options": [{"name": "tz", "type": "string", "optional": true}], "result": "TInt<8, false>", "nullable": "receiver"}],
     "dt.minute": [{"receivers": ["time"], "args": [], "options": [], "result": "TInt<8, false>", "nullable": "receiver"}],
     "dt.second": [{"receivers": ["time"], "args": [], "options": [], "result": "TInt<8, false>", "nullable": "receiver"}],
+    "dt.dayOfWeek": [
+      {"receivers": ["date"], "args": [], "options": [], "result": "TInt<8, false>", "nullable": "receiver"},
+      {"receivers": ["time"], "args": [], "options": [{"name": "tz", "type": "string", "optional": true}], "result": "TInt<8, false>", "nullable": "receiver"}
+    ],
+    "dt.week": [
+      {"receivers": ["date"], "args": [], "options": [], "result": "TInt<8, false>", "nullable": "receiver"},
+      {"receivers": ["time"], "args": [], "options": [{"name": "tz", "type": "string", "optional": true}], "result": "TInt<8, false>", "nullable": "receiver"}
+    ],
+    "dt.quarter": [
+      {"receivers": ["date"], "args": [], "options": [], "result": "TInt<8, false>", "nullable": "receiver"},
+      {"receivers": ["time"], "args": [], "options": [{"name": "tz", "type": "string", "optional": true}], "result": "TInt<8, false>", "nullable": "receiver"}
+    ],
+    "dt.format": [
+      {"receivers": ["date"], "args": [{"name": "pattern", "type": "string | Placeholder<string>"}], "options": [], "result": "TStr", "nullable": "receiver"},
+      {
+        "receivers": ["time"],
+        "args": [{"name": "pattern", "type": "string | Placeholder<string>"}],
+        "options": [{"name": "tz", "type": "string", "optional": true}],
+        "result": "TStr",
+        "nullable": "receiver"
+      }
+    ],
+    "dt.parse": [
+      {
+        "receivers": ["string"],
+        "args": [],
+        "options": [{"name": "tz", "type": "string", "optional": true}, {"name": "format", "type": "string", "optional": true}, {"name": "type", "type": "TypeSpec<U, boolean>", "optional": true}],
+        "result": "U",
+        "nullable": "always"
+      }
+    ],
     "arr.len": [{"receivers": ["array"], "args": [], "options": [], "result": "TInt<64, false>", "nullable": "receiver"}],
     "arr.at": [{"receivers": ["array"], "args": [{"name": "index", "type": "number | bigint | Expr<TInt | TAny, boolean>"}], "options": [], "result": "E", "nullable": "always"}],
     "arr.contains": [{"receivers": ["array"], "args": [{"name": "value", "type": "Lit<E>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
@@ -116,10 +174,42 @@
       {"receivers": ["time"], "args": [], "options": [{"name": "length", "type": "DurationInput"}], "result": "TTime", "nullable": "receiver"}
     ],
     "round": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [{"name": "decimals", "type": "number", "optional": true}], "result": "T", "nullable": "receiver"}],
+    "floor": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "T", "nullable": "receiver"}],
+    "ceil": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "T", "nullable": "receiver"}],
+    "sign": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "TInt<8, true>", "nullable": "receiver"}],
     "ln": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "FloatOf<T>", "nullable": "receiver"}],
+    "log2": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "FloatOf<T>", "nullable": "receiver"}],
+    "log10": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "FloatOf<T>", "nullable": "receiver"}],
     "exp": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "FloatOf<T>", "nullable": "receiver"}],
     "sqrt": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "FloatOf<T>", "nullable": "receiver"}],
     "erf": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "FloatOf<T>", "nullable": "receiver"}],
-    "erfc": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "FloatOf<T>", "nullable": "receiver"}]
+    "erfc": [{"receivers": ["int", "float", "decimal"], "args": [], "options": [], "result": "FloatOf<T>", "nullable": "receiver"}],
+    "coalesce": [
+      {
+        "receivers": ["bool", "int", "float", "decimal", "string", "enum", "date", "time", "uuid", "ip", "array", "map", "json", "tuple", "opaque"],
+        "args": [{"name": "first", "type": "First"}, {"name": "rest", "type": "Rest", "optional": true}],
+        "options": [],
+        "result": "T",
+        "nullable": "receiver"
+      }
+    ],
+    "greatest": [
+      {
+        "receivers": ["int", "float", "decimal", "string", "date", "time"],
+        "args": [{"name": "first", "type": "First"}, {"name": "rest", "type": "Rest", "optional": true}],
+        "options": [],
+        "result": "T",
+        "nullable": "receiver"
+      }
+    ],
+    "least": [
+      {
+        "receivers": ["int", "float", "decimal", "string", "date", "time"],
+        "args": [{"name": "first", "type": "First"}, {"name": "rest", "type": "Rest", "optional": true}],
+        "options": [],
+        "result": "T",
+        "nullable": "receiver"
+      }
+    ]
   }
 }

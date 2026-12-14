@@ -382,6 +382,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
             decimals: (value) => (typeof value === "number" && Number.isInteger(value) && value >= -30 && value <= 30 && value !== 0 ? value : wrong(value, "a non-zero integer between -30 and 30")),
             path: (value) => jsonPathName(string(value)),
             type: (value) => { typeOf(string(value)); return value; },
+            format: string,
             index: (value) => (typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : wrong(value, "a positive 1-based integer")),
           },
         ),
@@ -395,8 +396,9 @@ export const TABLES: readonly Record<string, Shape>[] = [
         // also be a `String` parameter, or the `str.lower` of one or of a literal (decision 0110).
         const { args, options } = BUILTINS[made.name];
         const given = made.args.slice(1);
-        const text = (arg: Written): boolean => (arg.kind === "lit" || arg.kind === "param") && arg.type === "String";
+        const text = (arg: Written): boolean => (arg.kind === "lit" || arg.kind === "param") && (arg.type === "String" || arg.type === undefined);
         const sought = made.name === "str.startsWith" || made.name === "str.contains" || made.name === "str.endsWith" || made.name === "str.like";
+        const strParam = sought || made.name === "str.split" || made.name === "str.match" || made.name === "str.extract" || made.name === "dt.format";
         const variadic = args.length >= 1 && args[args.length - 1]!.startsWith("expr...");
         const fits = (arg: Written, token: string): boolean =>
           token === "expr"
@@ -404,6 +406,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
             : token === "fn"
               ? arg.kind === "lambda" && arg.params?.length === 1
               : (arg.kind === "lit" && (token === "lit" || arg.type === token)) ||
+                (strParam && (arg.kind === "param" && (arg.type === undefined || arg.type === "String"))) ||
                 (sought && (text(arg) || (arg.kind === "builtin" && arg.name === "str.lower" && arg.args?.length === 1 && text(arg.args[0]!))));
         const argsOk = variadic
           ? given.length >= 1
@@ -438,7 +441,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
     lambda: shape({ params: { l: (value) => checkParamName(string(value)) }, body: 1 }, undefined, (made: { params: unknown[] }) => void (some(made.params, "lambda params"), (scoped = true))),
     var: shape({ name: (value) => checkParamName(string(value)) }, undefined, () => void (scoped = true)),
     agg: shape(
-      { kernel: among(...Object.keys(KERNELS)), args: { l: 1 }, options: shape({}, { approx: among(true), ddof: among(0, 1), p: string, minCount: natural, halflife: length("kind,ns", "rows"), orderBy: order }), where: orNull(1), distinct: flag },
+      { kernel: among(...Object.keys(KERNELS)), args: { l: 1 }, options: shape({}, { approx: among(true), ddof: among(0, 1), p: string, minCount: natural, n: positive, halflife: length("kind,ns", "rows"), orderBy: order }), where: orNull(1), distinct: flag },
       undefined,
       (made: { kernel: keyof typeof KERNELS; args: unknown[]; options: { p?: string } }) => {
         // What the builder's table says of this kernel: how many arguments, the options it may carry, and those it always does.

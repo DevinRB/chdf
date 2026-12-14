@@ -1,0 +1,28 @@
+-- ci-duration-percentiles: Per completed CI run, what workflow quartile, percentile rank, cumulative distribution, second-fastest duration, and bounded log2 bucket does it fall in?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .select(id: id, workflow: workflow, duration_s: duration_s, quartile: ntile(n: 4, orderBy: [duration_s.asc(), id.asc()]).window({ by: [workflow], kind: 'over', support: 'joint' }), pct_rank: percentRank(orderBy: [duration_s.asc(), id.asc()]).window({ by: [workflow], kind: 'over', support: 'joint' }).round(decimals: 4), cum_dist: cumeDist(orderBy: [duration_s.asc(), id.asc()]).window({ by: [workflow], kind: 'over', support: 'joint' }).round(decimals: 4), second_fastest: nthValue(duration_s, n: 2, orderBy: [duration_s.asc(), id.asc()]).window({ by: [workflow], kind: 'over', support: 'joint' }), log2_ceil: duration_s.greatest(1:UInt32).least(4096:UInt32).log2().ceil(), log2_floor: duration_s.greatest(1:UInt32).log2().floor(), has_duration: duration_s.sign())
+--     .sortBy(workflow.asc(), id.asc())
+-- plan 42ecd529fea1a410b3f6c8178f9fae6e
+SELECT _chdf_1.`_chdf_a0` AS `id`, _chdf_1.`_chdf_a1` AS `workflow`, _chdf_1.`_chdf_a2` AS `duration_s`, _chdf_1.`_chdf_a3` AS `quartile`, _chdf_1.`_chdf_a4` AS `pct_rank`, _chdf_1.`_chdf_a5` AS `cum_dist`, _chdf_1.`_chdf_a6` AS `second_fastest`, _chdf_1.`_chdf_a7` AS `log2_ceil`, _chdf_1.`_chdf_a8` AS `log2_floor`, _chdf_1.`_chdf_a9` AS `has_duration` FROM (SELECT _chdf_0.`id` AS `_chdf_a0`, _chdf_0.`workflow` AS `_chdf_a1`, _chdf_0.`duration_s` AS `_chdf_a2`, ntile({_chdf_p1:UInt64}) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`duration_s` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST) AS `_chdf_a3`, roundBankers(percent_rank() OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`duration_s` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST), {_chdf_p2:Int8}) AS `_chdf_a4`, roundBankers(cume_dist() OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`duration_s` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST), {_chdf_p2:Int8}) AS `_chdf_a5`, nth_value(toNullable(_chdf_0.`duration_s`), {_chdf_p3:UInt64}) OVER (PARTITION BY _chdf_0.`workflow` ORDER BY _chdf_0.`duration_s` ASC NULLS LAST, _chdf_0.`id` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS `_chdf_a6`, ceil(log2(least(greatest(_chdf_0.`duration_s`, {_chdf_p4:UInt32}), {_chdf_p5:UInt32}))) AS `_chdf_a7`, floor(log2(greatest(_chdf_0.`duration_s`, {_chdf_p4:UInt32}))) AS `_chdf_a8`, sign(_chdf_0.`duration_s`) AS `_chdf_a9` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String})) AS _chdf_1 ORDER BY _chdf_1.`_chdf_a1` ASC NULLS LAST, _chdf_1.`_chdf_a0` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 UInt64 = "4"
+-- _chdf_p2 Int8 = "4"
+-- _chdf_p3 UInt64 = "2"
+-- _chdf_p4 UInt32 = "1"
+-- _chdf_p5 UInt32 = "4096"
+-- on the fixture:
+--   id	workflow	duration_s	quartile	pct_rank	cum_dist	second_fastest	log2_ceil	log2_floor	has_duration
+--   101	ci	48	1	0	0.1667	49	6	5	1
+--   102	ci	52	2	0.6	0.6667	49	6	5	1
+--   103	ci	70	4	1	1	49	7	6	1
+--   104	ci	50	2	0.4	0.5	49	6	5	1
+--   110	ci	62	3	0.8	0.8333	49	6	5	1
+--   111	ci	49	1	0.2	0.3333	49	6	5	1
+--   108	dependabot-updates	55	2	1	1	55	6	5	1
+--   109	dependabot-updates	53	1	0	0.5	55	6	5	1
+--   105	dogfood	30	1	0	0.5	34	5	4	1
+--   106	dogfood	34	2	1	1	34	6	5	1

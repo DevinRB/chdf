@@ -46,7 +46,7 @@ values         = "(", ws, [ value, { ws, ",", ws, value } ], ws, ")" ;
 named          = "(", ws, [ option, { ws, ",", ws, option } ], ws, ")" ;
 arguments      = "(", ws, [ ( option | value ), { ws, ",", ws, ( option | value ) } ], ws, ")" ;
 option         = key, ws, ":", ws, value ;
-key            = word | backquoted ;
+key            = word - reserved | backquoted ;
 
 (* ---- a value: a plan, or an operand and the methods called on it, left to right, and an order where it is a sort key *)
 
@@ -69,7 +69,8 @@ keyword        = "true" | "false" | "null" ;
 parameter      = "$", ws, word, [ "[]" ], [ "?" ], [ ":", ws, type ] ;
 lambda         = "(", ws, [ word, { ws, ",", ws, word } ], ws, ")", ws, "=>", ws, value ;
 
-call           = ( "count(" | "rowNumber(" | "rank(" | "denseRank(" ), ws, [ option, { ws, ",", ws, option } ], ws, ")", reduced
+call           = ( "count(" | "rowNumber(" | "rank(" | "denseRank(" | "ntile(" | "percentRank(" | "cumeDist(" ), ws, [ option, { ws, ",", ws, option } ], ws, ")", reduced
+               | "nthValue(", ws, value, { ws, ",", ws, option }, ws, ")", reduced
                | "ago(", ws, value, [ ws, ",", ws, "date", ws, ":", ws, string ], ws, ")"
                | "now(", ws, [ "date", ws, ":", ws, string, ws ], ")"
                | "case(", ws, [ value, { ws, ",", ws, value }, [ ws, ",", ws, otherwise ] | otherwise ], ws, ")"
@@ -101,7 +102,7 @@ reduction      = "count" | "sum" | "mean" | "min" | "max" | "nunique" | "quantil
                | "wavg" | "first" | "last" | "ewm" ;
 (* A reduction, and only a reduction, takes the rows it reads and whether it reads each value once. *)
 reduced        = { ws, ".", ws, ( "where", ws, one | "distinct", ws, none ) } ;
-builtin        = ( "str" | "dt" | "arr" | "bytes" ), ws, ".", ws, word | "jsonPath" | "tupleAt" | "keys" | "plus" | "minus" | "round" | "ln" | "exp" | "sqrt" | "erf" | "erfc" ;
+builtin        = ( "str" | "dt" | "arr" | "bytes" ), ws, ".", ws, word | "jsonPath" | "tupleAt" | "keys" | "plus" | "minus" | "round" | "floor" | "ceil" | "sign" | "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc" | "coalesce" | "greatest" | "least" ;
 one            = "(", ws, value, ws, ")" ;
 none           = "(", ws, ")" ;
 

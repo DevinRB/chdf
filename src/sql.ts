@@ -337,8 +337,11 @@ const span = (at: At, ...body: Frag[]): Span => new Span(at, body);
 class Over {
   /** A rank's own order, written after the window's partition (decision 0073). */
   readonly order: Frag | undefined;
-  constructor(order?: Frag) {
+  /** Optional window frame specification (e.g. ROWS BETWEEN ... for nth_value). */
+  readonly frame: string | undefined;
+  constructor(order?: Frag, frame?: string) {
     this.order = order;
+    this.frame = frame;
   }
 }
 const OVER = new Over();
@@ -356,7 +359,15 @@ class Windowed {
 }
 const EMPTY: ReadonlySet<string> = new Set();
 /** The server's window functions for the ranks. */
-const RANK_FUNCTIONS: Readonly<Record<string, string>> = { rowNumber: "row_number", rank: "rank", denseRank: "dense_rank" };
+const RANK_FUNCTIONS: Readonly<Record<string, string>> = {
+  rowNumber: "row_number",
+  rank: "rank",
+  denseRank: "dense_rank",
+  ntile: "ntile",
+  percentRank: "percent_rank",
+  cumeDist: "cume_dist",
+  nthValue: "nth_value",
+};
 const joined = (items: readonly Frag[], between: string): Frag[] => items.flatMap((item, i) => (i ? [between, item] : [item]));
 
 interface Spanned { readonly start: number; end: number; readonly at: At }
@@ -385,7 +396,7 @@ function render(root: Frag): { sql: string; spans: readonly Spanned[] } {
       calls--;
       const clause = windows[windows.length - 1];
       const bare = clause === undefined || clause === "" || (Array.isArray(clause) && clause.length === 0);
-      if (windows.length) todo.push([" OVER (", clause!, next.order ? [bare ? "" : " ", "ORDER BY ", next.order] : "", ")"]);
+      if (windows.length) todo.push([" OVER (", clause!, next.order ? [bare ? "" : " ", "ORDER BY ", next.order] : "", next.frame ? [bare && !next.order ? "" : " ", next.frame] : "", ")"]);
     } else if (typeof next === "string" || next instanceof Ref) {
       const text = typeof next === "string" ? (next.includes(U8) ? next.replace(U8_MARKS, windows.length && calls === 0 ? "$1" : "toUInt8($1)") : next) : next.text;
       out.push(text);
@@ -1800,9 +1811,16 @@ class Printer {
   #castFullKey(val: Frag, from: RType, to: RType, u8b?: true): Frag {
     const base = from.kind === "bool" && u8b ? ["toBool(", val, ")"] : val;
     const baseTo = nullable(to, false);
-    const out: Frag = nullable(from, false).text === baseTo.text
-      ? (to.nullable && !from.nullable ? ["toNullable(", base, ")"] : base)
-      : ["CAST(", base, " AS ", typeText(to.nullable ? `Nullable(${baseTo.text})` : baseTo.text), ")"];
+    let out: Frag;
+    if (nullable(from, false).text === baseTo.text) {
+      out = to.nullable && !from.nullable ? ["toNullable(", base, ")"] : base;
+    } else if (baseTo.kind === "decimal") {
+      // ClickHouse CAST/accurateCast refuses Int128/UInt128 -> Decimal(76, s) (Code 70, #485); toDecimalN works cleanly.
+      const dec: Frag = [`toDecimal${magnitude(baseTo) + 1}(`, base, `, ${u8(baseTo.scale ?? 0)})`];
+      out = to.nullable && !from.nullable ? ["toNullable(", dec, ")"] : dec;
+    } else {
+      out = ["CAST(", base, " AS ", typeText(to.nullable ? `Nullable(${baseTo.text})` : baseTo.text), ")"];
+    }
     return hasFloat(to) ? ["materialize(", out, ")"] : out;
   }
 
@@ -2470,6 +2488,8 @@ class Printer {
             try { return fn(); } finally { if (prev === undefined) this.#vars.delete(name); else this.#vars.set(name, prev); }
           },
           let1,
+          letMany: (values, fn) => letN(values, fn),
+          castFullKey: (val, from, to, u8b) => this.#castFullKey(val, from, to, u8b),
           joined,
           quoteLabel,
           quote,
@@ -2778,7 +2798,25 @@ class Printer {
     // sort writes them, so that NULL and NaN stand where S2 puts them and keys tie where they compare equal (decision 0073).
     if (RANK_FUNCTIONS[node.kernel]) {
       const order = joined((node.options.orderBy ?? []).map((key, i): Frag => [this.expr(key.expr, below(at, "options", "orderBy", i, "expr"), stage).sql, sortSuffix(key)]), ", ");
-      return { sql: [CALL, `${RANK_FUNCTIONS[node.kernel]}()`, new Over(order)], rt: UINT64 };
+      if (node.kernel === "ntile") {
+        if (node.options.n === undefined) return defect(node as never);
+        return { sql: [CALL, "ntile(", this.#litParam("UInt64", String(node.options.n)), ")", new Over(order)], rt: UINT64 };
+      }
+      if (node.kernel === "nthValue") {
+        if (!first || node.options.n === undefined) return defect(node as never);
+        const input = this.expr(first, below(at, "args", 0), stage);
+        if (input.rt.kind !== "any" && !SCALAR.test(input.rt.kind)) {
+          return notYet(`Compiling nthValue() on non-scalar ${input.rt.text || input.rt.kind}`);
+        }
+        const val = input.rt.nullable ? input.sql : ["toNullable(", input.sql, ")"];
+        return {
+          sql: [CALL, "nth_value(", val, ", ", this.#litParam("UInt64", String(node.options.n)), ")", new Over(order, "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING")],
+          rt: nullable(input.rt, true),
+          ...(input.uint8Bool ? { uint8Bool: true as const } : {}),
+        };
+      }
+      const rt = node.kernel === "percentRank" || node.kernel === "cumeDist" ? FLOAT : UINT64;
+      return { sql: [CALL, `${RANK_FUNCTIONS[node.kernel]}()`, new Over(order)], rt };
     }
     if (!first) return defect(node.kernel);
     const inputs = node.args.map((part, i) => this.expr(part, below(at, "args", i), stage));
@@ -3527,6 +3565,20 @@ function let2(body: (x: Frag, y: Frag) => Frag, x: Frag, y: Frag): Frag {
 function let1(body: (x: Frag) => Frag, x: Frag): Frag {
   if (canInline(x)) return body(atom(x));
   return [`arrayMap(${X} -> `, body(X), ", [", x, "])[1]"];
+}
+function letN(xs: readonly Frag[], body: (args: readonly Frag[]) => Frag): Frag {
+  const complex: number[] = [];
+  const slots: Frag[] = xs.map((x, i) => {
+    if (canInline(x)) return atom(x);
+    const v = `${RESERVED}l${i}`;
+    complex.push(i);
+    return v;
+  });
+  if (complex.length === 0) return body(slots);
+  const vars = complex.map((i) => slots[i] as string);
+  const inputs = complex.map((i) => ["[", xs[i]!, "]"] as Frag);
+  const head = vars.length === 1 ? vars[0]! : `(${vars.join(", ")})`;
+  return [`arrayMap(${head} -> `, body(slots), ", ", ...joined(inputs, ", "), ")[1]"];
 }
 /**
  * Whether any of `tests` holds, written as the function `or`: the operators ` OR ` and ` AND ` in the SQL are the plan's own

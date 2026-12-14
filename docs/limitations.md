@@ -81,6 +81,10 @@ For architectural rationale and milestone decisions, see [`decisions/`](../decis
 - **`shift()` on non-scalar columns** — Shifting past the edge of a partition emits `NULL`, which ClickHouse cannot represent for `Array`, `Map`, `Tuple`, or `JSON`.
   - **Workaround:** Extract scalar fields with `.map()` / `tupleAt()` / `jsonPath()` before shifting.
   - **Site:** <code>src/bind.ts :: Compiling shift() on ${arg.rt.text || arg.rt.kind}</code>
+- **`nthValue()` on non-scalar columns** — Out-of-bounds `nthValue()` positions return `NULL`, which ClickHouse cannot wrap around `Array`, `Map`, `Tuple`, or `JSON`.
+  - **Workaround:** Extract scalar fields before calling `nthValue()`, or aggregate/index scalar elements after extracting.
+  - **Site:** <code>src/bind.ts :: Compiling nthValue() on non-scalar ${arg.rt.text || arg.rt.kind}</code>
+  - **Site:** <code>src/sql.ts :: Compiling nthValue() on non-scalar ${input.rt.text || input.rt.kind}</code>
 - **`roll()` over time wider than `2,147,483,646` ticks** — ClickHouse `RANGE` window frame offsets are bounded by signed 32-bit integer limits (`INT32_MAX - 1`).
   - **Workaround:** Use a shorter rolling window, or coarsen timestamp resolution (`DateTime` / `DateTime64(3)` instead of `DateTime64(9)`) so the window spans fewer ticks.
   - **Site:** <code>src/bind.ts :: Compiling roll() over time with a window wider than 2,147,483,646 ticks of ${on.rt.text || on.rt.kind}</code>

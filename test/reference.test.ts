@@ -81,7 +81,7 @@ const OFFERED: Readonly<Record<string, { readonly grain: "row" | "agg"; readonly
   BoolKernels: { grain: "row", kinds: /^bool$/ },
   AggOps: { grain: "agg", kinds: /./ },
 };
-const CONSTRUCTORS: Readonly<Record<string, string>> = { count: "count", rowNumber: "rowNumber", rank: "rank", denseRank: "denseRank", ago: "ago", now: "now", lit: "lit", expr: "expr", when: "when", param: "param", "ParamBuilder.optional": "param.optional", "law.unique": "law.unique", "law.notNull": "law.notNull", "law.causal": "law.causal" };
+const CONSTRUCTORS: Readonly<Record<string, string>> = { count: "count", rowNumber: "rowNumber", rank: "rank", denseRank: "denseRank", ntile: "ntile", percentRank: "percentRank", cumeDist: "cumeDist", nthValue: "nthValue", coalesce: "coalesce", greatest: "greatest", least: "least", ago: "ago", now: "now", lit: "lit", expr: "expr", when: "when", param: "param", "ParamBuilder.optional": "param.optional", "law.unique": "law.unique", "law.notNull": "law.notNull", "law.causal": "law.causal" };
 
 /**
  * Built, and not something a generated plan can reach. Closed both ways: a name here that the generator
@@ -265,6 +265,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "JsonAccessors.jsonPath": "L8-validated JSON subcolumn path extractor (decision 0139): test/engine.test.ts and test/local.test.ts hold it",
   "TupleAccessors.tupleAt": "1-based Tuple positional extractor (decision 0139): test/engine.test.ts and test/local.test.ts hold it",
   "DynamicAccessors.tupleAt": "untyped dynamic frame accessor; generator draws typed tables",
+  "Frame.insertInto": "compiles a pure parameterized INSERT INTO ... SELECT query without executing writes (§5.2, #464, decision 0150): test/engine.test.ts holds it",
 };
 
 /**

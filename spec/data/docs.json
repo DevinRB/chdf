@@ -41,6 +41,34 @@
       "summary": "Assign a 1-based rank without gaps after ties (1, 1, 2).",
       "example": "denseRank({ orderBy: desc(\"score\") })"
     },
+    "ntile": {
+      "summary": "Divide ordered partition rows into `n` roughly equal 1-based buckets (`1..n`).",
+      "example": "ntile(4, { orderBy: desc(\"score\") }).over({ by: \"team\" })"
+    },
+    "percentRank": {
+      "summary": "Compute relative partition rank `(rank - 1) / (N - 1)` in `[0, 1]`.",
+      "example": "percentRank({ orderBy: \"score\" }).over({ by: \"team\" })"
+    },
+    "cumeDist": {
+      "summary": "Compute cumulative distribution `(# rows <= current) / N` in `(0, 1]`.",
+      "example": "cumeDist({ orderBy: \"score\" }).over({ by: \"team\" })"
+    },
+    "nthValue": {
+      "summary": "Return the 1-based `n`-th value in the partition frame (`NULL` if out of range).",
+      "example": "nthValue(r.price, 2, { orderBy: \"ts\" }).over({ by: \"sym\" })"
+    },
+    "coalesce": {
+      "summary": "Return the first non-NULL expression or literal across two or more operands.",
+      "example": "coalesce(r.nickname, r.name, \"anon\")"
+    },
+    "greatest": {
+      "summary": "Return the maximum across two or more ordered operands (NULL/NaN propagate).",
+      "example": "greatest(r.bid, r.floor_price, 0)"
+    },
+    "least": {
+      "summary": "Return the minimum across two or more ordered operands (NULL/NaN propagate).",
+      "example": "least(r.ask, r.cap_price)"
+    },
     "asc": {
       "summary": "Build an ascending sort specification (defaulting to NULLs last).",
       "example": ".sortBy(asc(\"date\"))"
@@ -245,6 +273,10 @@
       "summary": "Compile the frame into pure parameterized ClickHouse SQL, wire bindings, and compiler advisories (no I/O).",
       "example": "frame.sql()"
     },
+    "insertInto": {
+      "summary": "Compile a pure parameterized `INSERT INTO <target> (<cols>) SELECT ...` query without executing writes (L10).",
+      "example": "frame.insertInto(targetTable)"
+    },
     "toIR": {
       "summary": "Return the frozen canonical chdf Plan IR object for hashing, serialization, or inspection (no I/O).",
       "example": "frame.toIR()"
@@ -339,6 +371,10 @@
       "summary": "Replace `NULL` values with a fallback literal or expression of matching type.",
       "example": "r.town.fillNull(\"UNKNOWN\")"
     },
+    "coalesce": {
+      "summary": "Return the first non-`NULL` value across this expression and fallback arguments.",
+      "example": "r.nick.coalesce(r.name, \"UNKNOWN\")"
+    },
     "cast": {
       "summary": "Explicitly convert the expression to another ClickHouse type on the server.",
       "example": "r.price.cast(t.Float64)"
@@ -366,6 +402,14 @@
     "between": {
       "summary": "Test inclusive range membership (`low <= x <= high`).",
       "example": "r.price.between(100000, 500000)"
+    },
+    "greatest": {
+      "summary": "Return the maximum across this expression and one or more peers/literals.",
+      "example": "r.a.greatest(r.b, 0)"
+    },
+    "least": {
+      "summary": "Return the minimum across this expression and one or more peers/literals.",
+      "example": "r.a.least(r.b, 100)"
     },
     "asc": {
       "summary": "Turn this expression into an ascending sort key (NULLs last by default).",
@@ -438,6 +482,26 @@
     "erfc": {
       "summary": "Complementary error function (`1 - erf(x)`) as IEEE 754 `Float64`, propagating `NULL`.",
       "example": "r.z.mul(-Math.SQRT1_2).erfc().mul(0.5)"
+    },
+    "floor": {
+      "summary": "Round numeric values down toward negative infinity (`floor`).",
+      "example": "r.price.floor()"
+    },
+    "ceil": {
+      "summary": "Round numeric values up toward positive infinity (`ceil`).",
+      "example": "r.price.ceil()"
+    },
+    "sign": {
+      "summary": "Return the sign (`-1`, `0`, or `1`) as `Int8`.",
+      "example": "r.delta.sign()"
+    },
+    "log2": {
+      "summary": "Base-2 logarithm as IEEE 754 `Float64`, propagating `NULL`.",
+      "example": "r.count.log2()"
+    },
+    "log10": {
+      "summary": "Base-10 logarithm as IEEE 754 `Float64`, propagating `NULL`.",
+      "example": "r.volume.log10()"
     },
     "isNaN": {
       "summary": "Return true when a floating-point value is IEEE `NaN`.",
@@ -601,6 +665,46 @@
       "summary": "Concatenate the string with one or more string literals or string expressions, returning NULL if any operand is NULL.",
       "example": "lit(\"#\", t.String).str.concat(r.number.cast(t.String))"
     },
+    "str.replace": {
+      "summary": "Replace all occurrences of `find` with `replacement` (`replaceAll`).",
+      "example": "r.path.str.replace(\"/\", \"_\")"
+    },
+    "str.trim": {
+      "summary": "Trim leading and trailing ASCII whitespace (`trimBoth`).",
+      "example": "r.name.str.trim()"
+    },
+    "str.trimLeft": {
+      "summary": "Trim leading ASCII whitespace (`trimLeft`).",
+      "example": "r.name.str.trimLeft()"
+    },
+    "str.trimRight": {
+      "summary": "Trim trailing ASCII whitespace (`trimRight`).",
+      "example": "r.name.str.trimRight()"
+    },
+    "str.split": {
+      "summary": "Split a string into `Array(String)` on `separator` (`splitByString`).",
+      "example": "r.tags_csv.str.split(\",\")"
+    },
+    "str.match": {
+      "summary": "Test whether the string matches an RE2 regular expression (`match`).",
+      "example": "r.code.str.match(\"^[A-Z]{2}[0-9]+$\")"
+    },
+    "str.extract": {
+      "summary": "Extract the first capture group (or full match) matching an RE2 pattern (`extract`).",
+      "example": "r.url.str.extract(\"id=([0-9]+)\")"
+    },
+    "str.padLeft": {
+      "summary": "Left-pad a string to `length` UTF-8 characters using `pad` (`leftPadUTF8`).",
+      "example": "r.code.str.padLeft(5, \"0\")"
+    },
+    "str.padRight": {
+      "summary": "Right-pad a string to `length` UTF-8 characters using `pad` (`rightPadUTF8`).",
+      "example": "r.code.str.padRight(5, \" \")"
+    },
+    "str.position": {
+      "summary": "Return the 1-based UTF-8 character index of `needle`, or `0` if absent (`positionUTF8`).",
+      "example": "r.email.str.position(\"@\")"
+    },
     "bytes.len": {
       "summary": "Return the raw byte length of a string (faster than UTF-8 character length).",
       "example": "r.body.bytes.len()"
@@ -612,6 +716,10 @@
     "dt.floor": {
       "summary": "Truncate a date or timestamp down to the start of a fixed or calendar bucket.",
       "example": "r.created_at.dt.floor(\"1mo\", { tz: \"UTC\" })"
+    },
+    "dt.floorDate": {
+      "summary": "Truncate a `Date` or `Date32` column to `1d`, `1w`, `1mo`, `1q`, or `1y` while preserving its `Date` type.",
+      "example": "r.date.dt.floorDate(\"1mo\")"
     },
     "dt.diff": {
       "summary": "Return the signed elapsed time `this - other` as a `Float64` in the chosen fixed unit (`\"ns\"` to `\"w\"`, or `\"d\"`/`\"w\"` on dates).",
@@ -640,6 +748,26 @@
     "dt.second": {
       "summary": "Extract the second of the minute (`0–59`) from a timestamp.",
       "example": "r.created_at.dt.second()"
+    },
+    "dt.dayOfWeek": {
+      "summary": "Extract ISO day of week (`1` = Monday to `7` = Sunday) as `UInt8`.",
+      "example": "r.date.dt.dayOfWeek()"
+    },
+    "dt.week": {
+      "summary": "Extract ISO week number (`1–53`) as `UInt8`.",
+      "example": "r.date.dt.week()"
+    },
+    "dt.quarter": {
+      "summary": "Extract calendar quarter (`1–4`) as `UInt8`.",
+      "example": "r.date.dt.quarter()"
+    },
+    "dt.format": {
+      "summary": "Format a date or timestamp using ClickHouse `formatDateTime` specifiers.",
+      "example": "r.created_at.dt.format(\"%Y-%m-%d\", { tz: \"UTC\" })"
+    },
+    "dt.parse": {
+      "summary": "Parse strings safely into `Nullable(DateTime64(3, tz))` (`NULL` on malformed input).",
+      "example": "r.ts_str.dt.parse({ format: \"%Y-%m-%d %H:%M:%S\", tz: \"UTC\" })"
     },
     "arr.len": {
       "summary": "Return the number of elements in an array.",
@@ -700,6 +828,38 @@
     "erfc": {
       "summary": "Complementary error function (`1 - erf(x)`) as IEEE 754 `Float64`, propagating `NULL`.",
       "example": "r.z.erfc()"
+    },
+    "floor": {
+      "summary": "Round numeric values down toward negative infinity (`floor`).",
+      "example": "r.price.floor()"
+    },
+    "ceil": {
+      "summary": "Round numeric values up toward positive infinity (`ceil`).",
+      "example": "r.price.ceil()"
+    },
+    "sign": {
+      "summary": "Return the sign (`-1`, `0`, or `1`) as `Int8`.",
+      "example": "r.delta.sign()"
+    },
+    "log2": {
+      "summary": "Base-2 logarithm as IEEE 754 `Float64`, propagating `NULL`.",
+      "example": "r.count.log2()"
+    },
+    "log10": {
+      "summary": "Base-10 logarithm as IEEE 754 `Float64`, propagating `NULL`.",
+      "example": "r.volume.log10()"
+    },
+    "coalesce": {
+      "summary": "Return the first non-`NULL` value across arguments.",
+      "example": "coalesce(r.nick, r.name, \"unknown\")"
+    },
+    "greatest": {
+      "summary": "Return the maximum value across arguments (`NULL` if any input is `NULL`).",
+      "example": "greatest(r.a, r.b, 0)"
+    },
+    "least": {
+      "summary": "Return the minimum value across arguments (`NULL` if any input is `NULL`).",
+      "example": "least(r.a, r.b, 100)"
     },
     "arr.exists": {
       "summary": "Return true when at least one element of the array satisfies the boolean callback (`arrayExists`).",

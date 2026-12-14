@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { ChdfError, ago, aggFn, asc, canonicalize, catalog, connect, count, denseRank, desc, dictGet, expr, fn, law, lit, loadPlan, now, param, planHash, rank, rowNumber, sql, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
+import { ChdfError, ago, aggFn, asc, canonicalize, catalog, coalesce, connect, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, loadPlan, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, sql, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
 import { pull } from "../tools/pull.ts";
 import { corpus } from "./corpus.ts";
 import { setParams, type Row } from "../dogfood/engine.ts";
@@ -4262,6 +4262,40 @@ test("J4, S6, S8, S9 [fixture]: how: 'full' outer join agrees across every join_
   }
 });
 
+test("S9, L12 [fixture]: full outer join merges Decimal with 128-bit integers via toDecimal256 without Code 70 (#485)", () => {
+  db.exec("CREATE TABLE market.j485_dec (k Decimal(9, 2), lv String) ENGINE = Memory");
+  db.exec("CREATE TABLE market.j485_u128 (k UInt128, rv String) ENGINE = Memory");
+  db.exec("CREATE TABLE market.j485_ni128 (k Nullable(Int128), rv Nullable(String)) ENGINE = Memory");
+  db.exec("INSERT INTO market.j485_dec VALUES (1.00, 'd1'), (2.50, 'd2'), (5.00, 'd5')");
+  db.exec("INSERT INTO market.j485_u128 VALUES (1, 'u1'), (340282366920938463463374607431768211455, 'umax')");
+  db.exec("INSERT INTO market.j485_ni128 VALUES (-2, 'neg'), (1, 'i1'), (NULL, 'inull')");
+
+  const dec = tableRef("market", "j485_dec", { k: t.Decimal(9, 2), lv: t.String });
+  const u128 = tableRef("market", "j485_u128", { k: t.UInt128, rv: t.String });
+  const ni128 = tableRef("market", "j485_ni128", { k: t.Nullable(t.Int128), rv: t.Nullable(t.String) });
+
+  const qU = dec.join(u128, { on: "k", how: "full" }).sortBy("k", "lv", "rv");
+  const expectedU = [
+    { k: "1", lv: "d1", rv: "u1" },
+    { k: "2.5", lv: "d2", rv: null },
+    { k: "5", lv: "d5", rv: null },
+    { k: "340282366920938463463374607431768211455", lv: null, rv: "umax" },
+  ];
+  const qI = dec.join(ni128, { on: "k", how: "full" }).sortBy("k", "lv", "rv");
+  const expectedI = [
+    { k: "-2", lv: null, rv: "neg" },
+    { k: "1", lv: "d1", rv: "i1" },
+    { k: "2.5", lv: "d2", rv: null },
+    { k: "5", lv: "d5", rv: null },
+    { k: null, lv: null, rv: "inull" },
+  ];
+
+  for (const settings of JOIN_SETTINGS) {
+    assert.deepEqual(db.run(qU, settings), expectedU, `Decimal+UInt128 full ${JSON.stringify(settings)}`);
+    assert.deepEqual(db.run(qI, settings), expectedI, `Decimal+Nullable(Int128) full ${JSON.stringify(settings)}`);
+  }
+});
+
 test("S13, S14, S24, L9 [fixture]: NumericOps.round() performs exact half-to-even (roundBankers) across Float, Int, Decimal32..256, Nullable, scalar/agg/window, and special floats (#60, decision 0107)", () => {
   db.exec("DROP TABLE IF EXISTS market.m2_round");
   db.exec(`CREATE TABLE market.m2_round (
@@ -5741,5 +5775,370 @@ test("S8 [fixture]: H2 P1 latestBy() and inner asofJoin() carrying Tuple/JSON ex
   assert.deepEqual(asofRows, [
     { grp: "A", p1: "new", k: "2" },
     { grp: "B", p1: "only", k: "3" },
+  ]);
+});
+
+test("S19, S25, L8 [fixture]: Wave H string built-ins (replace, trim*, split, match, extract, pad*, position) execute accurately on ClickHouse (#459)", () => {
+  db.exec(`CREATE TABLE market.h5_str (
+    id UInt8,
+    s String,
+    ns Nullable(String),
+    pat Nullable(String)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.h5_str VALUES
+    (1, '  a-bb-é  ', 'k=42,v=7', 'bb'),
+    (2, 'alpha', NULL, NULL),
+    (3, 'éé', 'one', 'missing')`);
+
+  const S = tableRef("market", "h5_str", {
+    id: t.UInt8,
+    s: t.String,
+    ns: t.Nullable(t.String),
+    pat: t.Nullable(t.String),
+  });
+
+  const rows = db.run(
+    S.select((r) => ({
+      id: r.id,
+      rep: r.s.str.trim().str.replace("-", "_"),
+      repEmpty: r.s.str.trim().str.replace("", "X"),
+      repNull: r.s.str.trim().str.replace("a", r.pat),
+      tl: r.s.str.trimLeft(),
+      tr: r.s.str.trimRight(),
+      sp: r.ns.str.split(","),
+      spParam: r.ns.str.split(param("sep")),
+      mt: r.s.str.match(param("rx")),
+      exGrp: r.ns.str.extract("k=([0-9]+)"),
+      exFull: r.s.str.extract("a-[a-z]+"),
+      pl: r.s.str.trim().str.padLeft(4, "0"),
+      pr: r.s.str.trim().str.padRight(3, "_"),
+      pos: r.s.str.trim().str.position("é"),
+      posNull: r.s.str.trim().str.position(r.pat),
+    }))
+      .bind({ sep: "=", rx: "^\\s*a" })
+      .sortBy("id"),
+  );
+
+  assert.deepEqual(rows, [
+    {
+      id: "1",
+      rep: "a_bb_é",
+      repEmpty: "a-bb-é",
+      repNull: "bb-bb-é",
+      tl: "a-bb-é  ",
+      tr: "  a-bb-é",
+      sp: "['k=42','v=7']",
+      spParam: "['k','42,v','7']",
+      mt: "true",
+      exGrp: "42",
+      exFull: "a-bb",
+      pl: "a-bb",
+      pr: "a-b",
+      pos: "6",
+      posNull: "3",
+    },
+    {
+      id: "2",
+      rep: "alpha",
+      repEmpty: "alpha",
+      repNull: null,
+      tl: "alpha",
+      tr: "alpha",
+      sp: "[]",
+      spParam: "[]",
+      mt: "true",
+      exGrp: null,
+      exFull: "",
+      pl: "alph",
+      pr: "alp",
+      pos: "0",
+      posNull: null,
+    },
+    {
+      id: "3",
+      rep: "éé",
+      repEmpty: "éé",
+      repNull: "éé",
+      tl: "éé",
+      tr: "éé",
+      sp: "['one']",
+      spParam: "['one']",
+      mt: "false",
+      exGrp: "",
+      exFull: "",
+      pl: "00éé",
+      pr: "éé_",
+      pos: "1",
+      posNull: "0",
+    },
+  ]);
+});
+
+test("S15, S16, S27 [fixture]: Wave H temporal built-ins (dayOfWeek, week, quarter, floorDate, format, parse) execute accurately on ClickHouse (#459)", () => {
+  db.exec(`CREATE TABLE market.h5_dt (
+    id UInt8,
+    d Date,
+    d32 Date32,
+    ts DateTime64(3, 'UTC'),
+    raw_dt String
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.h5_dt VALUES
+    (1, '2025-12-29', '1965-05-18', '2026-12-31 23:30:00.000', '2026-07-04 08:09:10'),
+    (2, '2026-07-05', '1970-01-01', '2026-01-01 02:00:00.000', 'not-a-date')`);
+
+  const D = tableRef("market", "h5_dt", {
+    id: t.UInt8,
+    d: t.Date,
+    d32: t.Date32,
+    ts: t.DateTime64(3, "UTC"),
+    raw_dt: t.String,
+  });
+
+  const rows = db.run(
+    D.select((r) => ({
+      id: r.id,
+      dowD: r.d.dt.dayOfWeek(),
+      wkD: r.d.dt.week(),
+      qD: r.d.dt.quarter(),
+      dowNy: r.ts.dt.dayOfWeek({ tz: "America/New_York" }),
+      wkNy: r.ts.dt.week({ tz: "America/New_York" }),
+      qParis: r.ts.dt.quarter({ tz: "Europe/Paris" }),
+      fdW: r.d.dt.floorDate("1w"),
+      fdMo: r.d.dt.floorDate("1mo"),
+      fdPre: r.d32.dt.floorDate("1q"),
+      fdYr: r.d32.dt.floorDate("1y"),
+      fmtD: r.d.dt.format("%Y/%m/%e"),
+      fmtTs: r.ts.dt.format("%Y-%m-%d %H:%i", { tz: "America/New_York" }),
+      pBest: r.raw_dt.dt.parse({ tz: "UTC" }),
+      pFmt: r.raw_dt.dt.parse({ format: "%Y-%m-%d %H:%i:%S", type: t.Date }),
+    })).sortBy("id"),
+  );
+
+  assert.deepEqual(rows, [
+    {
+      id: "1",
+      dowD: "1",
+      wkD: "1",
+      qD: "4",
+      dowNy: "4",
+      wkNy: "53",
+      qParis: "1",
+      fdW: "2025-12-25",
+      fdMo: "2025-12-01",
+      fdPre: "1965-04-01",
+      fdYr: "1965-01-01",
+      fmtD: "2025/12/29",
+      fmtTs: "2026-12-31 18:30",
+      pBest: "2026-07-04 08:09:10.000",
+      pFmt: "2026-07-04",
+    },
+    {
+      id: "2",
+      dowD: "7",
+      wkD: "27",
+      qD: "3",
+      dowNy: "3",
+      wkNy: "1",
+      qParis: "1",
+      fdW: "2026-07-02",
+      fdMo: "2026-07-01",
+      fdPre: "1970-01-01",
+      fdYr: "1970-01-01",
+      fmtD: "2026/07/5",
+      fmtTs: "2025-12-31 21:00",
+      pBest: null,
+      pFmt: null,
+    },
+  ]);
+
+  assert.throws(() => (D.c.ts as any).dt.floorDate("1d"), ChdfError);
+  assert.throws(() => (D.c.d as any).dt.floorDate("1h"), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => D.c.raw_dt.dt.parse({ tz: "UTC", type: t.Date }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+});
+
+test("S3, S11, S13, S14 [fixture]: Wave H numeric and general built-ins (floor, ceil, sign, log2, log10, coalesce, greatest, least) handle NULL/NaN/Decimals on ClickHouse (#459)", () => {
+  db.exec(`CREATE TABLE market.h5_num (
+    id UInt8,
+    f Float64,
+    nf Nullable(Float64),
+    i Int32,
+    dec Decimal(18, 2)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.h5_num VALUES
+    (1, -2.25, NULL, -3, 12.34),
+    (2, 8.75, 4.0, 10, -5.67),
+    (3, nan, NULL, 0, 0.00)`);
+
+  const N = tableRef("market", "h5_num", {
+    id: t.UInt8,
+    f: t.Float64,
+    nf: t.Nullable(t.Float64),
+    i: t.Int32,
+    dec: t.Decimal(18, 2),
+  });
+
+  const q = N.select((r) => ({
+    id: r.id,
+    fl: r.f.floor(),
+    cl: r.f.ceil(),
+    flDec: r.dec.floor(),
+    clDec: r.dec.ceil(),
+    sgF: r.f.sign(),
+    sgI: r.i.sign(),
+    sgDec: r.dec.sign(),
+    l2: r.nf.log2(),
+    l10: r.i.cast(t.Float64).greatest(1).log10(),
+    co: coalesce(null, r.nf, r.i.cast(t.Float64)),
+    coAllNull: coalesce(r.nf, r.nf),
+    gr: greatest(r.f, r.i, 0),
+    le: least(r.f, r.nf, 5),
+    grDec: r.dec.greatest(r.i),
+  })).sortBy("id");
+  const typed = db.typed(q.sql().sql, wireParams(q.sql()));
+  assert.equal(typed.types["flDec"], "Decimal(18, 2)");
+  assert.equal(typed.types["clDec"], "Decimal(18, 2)");
+
+  assert.deepEqual(typed.rows, [
+    {
+      id: "1",
+      fl: "-3",
+      cl: "-2",
+      flDec: "12",
+      clDec: "13",
+      sgF: "-1",
+      sgI: "-1",
+      sgDec: "1",
+      l2: null,
+      l10: "0",
+      co: "-3",
+      coAllNull: null,
+      gr: "0",
+      le: null,
+      grDec: "12.34",
+    },
+    {
+      id: "2",
+      fl: "8",
+      cl: "9",
+      flDec: "-6",
+      clDec: "-5",
+      sgF: "1",
+      sgI: "1",
+      sgDec: "-1",
+      l2: "2",
+      l10: "1",
+      co: "4",
+      coAllNull: "4",
+      gr: "10",
+      le: "4",
+      grDec: "10",
+    },
+    {
+      id: "3",
+      fl: "nan",
+      cl: "nan",
+      flDec: "0",
+      clDec: "0",
+      sgF: "1",
+      sgI: "0",
+      sgDec: "0",
+      l2: null,
+      l10: "0",
+      co: "0",
+      coAllNull: null,
+      gr: "nan",
+      le: null,
+      grDec: "0",
+    },
+  ]);
+});
+
+test("S1, S2, S4, S21 [fixture]: Wave H window kernels (ntile, percentRank, cumeDist, nthValue) handle ties, 1-row, NULL, and empty partitions on ClickHouse (#459)", () => {
+  db.exec(`CREATE TABLE market.h5_win (
+    id UInt8,
+    grp String,
+    score UInt8,
+    label Nullable(String)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.h5_win VALUES
+    (1, 'A', 10, 'first'),
+    (2, 'A', 10, NULL),
+    (3, 'A', 20, 'third'),
+    (4, 'A', 30, 'fourth'),
+    (5, 'B', 50, 'solo')`);
+
+  const W = tableRef("market", "h5_win", {
+    id: t.UInt8,
+    grp: t.String,
+    score: t.UInt8,
+    label: t.Nullable(t.String),
+  }).expect(law.unique("id"), { assume: true });
+
+  const rows = db.run(
+    W.select((r) => ({
+      id: r.id,
+      grp: r.grp,
+      q3: ntile(3, { orderBy: ["score", "id"] }).over({ by: r.grp }),
+      pr: percentRank({ orderBy: ["score"] }).over({ by: r.grp }).round(4),
+      cd: cumeDist({ orderBy: ["score"] }).over({ by: r.grp }).round(4),
+      secondLbl: nthValue(r.label, 2, { orderBy: ["score", "id"] }).over({ by: r.grp }),
+      thirdLbl: nthValue(r.label, 3, { orderBy: ["score", "id"] }).over({ by: r.grp }),
+      oobLbl: nthValue(r.label, 5, { orderBy: ["score", "id"] }).over({ by: r.grp }),
+    })).sortBy("id"),
+  );
+
+  assert.deepEqual(rows, [
+    { id: "1", grp: "A", q3: "1", pr: "0", cd: "0.5", secondLbl: null, thirdLbl: "third", oobLbl: null },
+    { id: "2", grp: "A", q3: "1", pr: "0", cd: "0.5", secondLbl: null, thirdLbl: "third", oobLbl: null },
+    { id: "3", grp: "A", q3: "2", pr: "0.6667", cd: "0.75", secondLbl: null, thirdLbl: "third", oobLbl: null },
+    { id: "4", grp: "A", q3: "3", pr: "1", cd: "1", secondLbl: null, thirdLbl: "third", oobLbl: null },
+    { id: "5", grp: "B", q3: "1", pr: "0", cd: "1", secondLbl: null, thirdLbl: null, oobLbl: null },
+  ]);
+
+  const empty = db.run(
+    W.filter((r) => r.grp.eq("NONE")).select((r) => ({
+      q3: ntile(2, { orderBy: ["id"] }).over(),
+      pr: percentRank({ orderBy: ["score"] }).over(),
+      cd: cumeDist({ orderBy: ["score"] }).over(),
+      nv: nthValue(r.label, 1, { orderBy: ["id"] }).over(),
+    })),
+  );
+  assert.deepEqual(empty, []);
+});
+
+test("L8, L10 [fixture]: frame.insertInto() compiles L8-quoted, schema-validated INSERT INTO ... SELECT queries and executes cleanly on ClickHouse (#464)", () => {
+  db.exec(`CREATE TABLE market.h5_src (id UInt32, label String, note Nullable(String)) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.h5_src VALUES (1, 'alpha', 'ok'), (2, 'beta', NULL)`);
+  db.exec(`CREATE TABLE market.h5_dst (id UInt32, label String, note Nullable(String)) ENGINE = Memory`);
+
+  const src = tableRef("market", "h5_src", { id: t.UInt32, label: t.String, note: t.Nullable(t.String) });
+  const dst = tableRef("market", "h5_dst", { id: t.UInt32, label: t.String, note: t.Nullable(t.String) });
+  const dstNonNullNote = tableRef("market", "h5_dst_nn", { id: t.UInt32, label: t.String, note: t.String });
+
+  // Pure compile-only: parameterized values, L8 identifier escaping, settings, and target validation.
+  const hostile = src.select("id", "label").insertInto({ database: "bad`db", table: "evil`; DROP TABLE x" }, { settings: { max_execution_time: 10 } });
+  assert.match(hostile.sql, /^INSERT INTO `bad\\`db`\.`evil\\`; DROP TABLE x` \(`id`, `label`\) SELECT .* FROM `market`\.`h5_src`/);
+  assert.deepEqual(hostile.settings, [["max_execution_time", "10"]]);
+
+  const tableOnly = src.select("id", "label").insertInto({ table: "bare_target" });
+  assert.match(tableOnly.sql, /^INSERT INTO `bare_target` \(`id`, `label`\) SELECT /);
+
+  assert.throws(() => src.select("id").insertInto(dst, { columns: ["missing_col"] }), (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+  assert.throws(() => src.select("id", "label", "note").insertInto(dstNonNullNote), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => src.select("id", "label").insertInto(dst, { columns: ["id"] }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  const compiled = src
+    .filter((r) => r.id.ge(param("minId")))
+    .bind({ minId: 1 })
+    .select("label", "id", "note")
+    .insertInto(dst, { columns: ["label", "id", "note"] });
+  assert.match(compiled.sql, /^INSERT INTO `market`\.`h5_dst` \(`label`, `id`, `note`\) SELECT /);
+  assert.equal(compiled.params.length, 1);
+
+  // Execute the compiled INSERT INTO ... SELECT on live ClickHouse and verify written rows.
+  db.query(compiled.sql, wireParams(compiled));
+  assert.deepEqual(db.run(dst.sortBy("id")), [
+    { id: "1", label: "alpha", note: "ok" },
+    { id: "2", label: "beta", note: null },
   ]);
 });

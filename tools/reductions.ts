@@ -18,7 +18,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { Engine } from "../dogfood/engine.ts";
 import { establish } from "../src/bind.ts";
-import { ChdfError, count, denseRank, law, rank, rowNumber, t, tableRef } from "../src/index.ts";
+import { ChdfError, count, cumeDist, denseRank, law, nthValue, ntile, percentRank, rank, rowNumber, t, tableRef } from "../src/index.ts";
 import { canonicalize, type Plan } from "../src/plan.ts";
 import { wireParams } from "../src/wire.ts";
 import { cellSql, compare, tableData } from "../test/differential.ts";
@@ -72,6 +72,10 @@ const MEASURES: Readonly<Record<string, (r: Row) => readonly any[]>> = {
   rowNumber: () => [rowNumber({ orderBy: "n" }), rowNumber({ orderBy: [{ by: "ts", nulls: "first" }, { by: "n", dir: "desc" }] })],
   rank: () => [rank({ orderBy: "x" }), rank({ orderBy: [{ by: "ts", dir: "desc", nulls: "first" }] })],
   denseRank: () => [denseRank({ orderBy: "x" }), denseRank({ orderBy: [{ by: "ts", dir: "desc", nulls: "first" }] })],
+  ntile: () => [ntile(3, { orderBy: "n" }), ntile(2, { orderBy: [{ by: "ts", nulls: "first" }, { by: "n", dir: "desc" }] })],
+  percentRank: () => [percentRank({ orderBy: "x" }), percentRank({ orderBy: [{ by: "ts", dir: "desc", nulls: "first" }] })],
+  cumeDist: () => [cumeDist({ orderBy: "x" }), cumeDist({ orderBy: [{ by: "ts", dir: "desc", nulls: "first" }] })],
+  nthValue: (r) => [nthValue(r.x, 2, { orderBy: "n" }), nthValue(r.i, 4, { orderBy: [{ by: "n", dir: "desc" }] })],
 };
 
 const label = (db: Engine): string => `${db.target.url ? "ClickHouse" : "embedded"} ${db.version()}`;

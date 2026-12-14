@@ -106,5 +106,53 @@
   },
   "denseRank [where, distinct]": {
     "error": "E-COMBO"
+  },
+  "ntile []": {
+    "error": "E-COMBO"
+  },
+  "ntile [where]": {
+    "error": "E-COMBO"
+  },
+  "ntile [distinct]": {
+    "error": "E-COMBO"
+  },
+  "ntile [where, distinct]": {
+    "error": "E-COMBO"
+  },
+  "percentRank []": {
+    "error": "E-COMBO"
+  },
+  "percentRank [where]": {
+    "error": "E-COMBO"
+  },
+  "percentRank [distinct]": {
+    "error": "E-COMBO"
+  },
+  "percentRank [where, distinct]": {
+    "error": "E-COMBO"
+  },
+  "cumeDist []": {
+    "error": "E-COMBO"
+  },
+  "cumeDist [where]": {
+    "error": "E-COMBO"
+  },
+  "cumeDist [distinct]": {
+    "error": "E-COMBO"
+  },
+  "cumeDist [where, distinct]": {
+    "error": "E-COMBO"
+  },
+  "nthValue []": {
+    "error": "E-COMBO"
+  },
+  "nthValue [where]": {
+    "error": "E-COMBO"
+  },
+  "nthValue [distinct]": {
+    "error": "E-COMBO"
+  },
+  "nthValue [where, distinct]": {
+    "error": "E-COMBO"
   }
 }

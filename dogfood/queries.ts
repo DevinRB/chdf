@@ -8,7 +8,7 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { aggFn, ago, count, desc, dictGet, expr, fromRequest, law, lit, now, param, rank, rollup, rowNumber, t, validateRequest, when, where, type AnyFrame } from "../src/index.ts";
+import { aggFn, ago, coalesce, count, cumeDist, desc, dictGet, expr, fromRequest, law, lit, now, nthValue, ntile, param, percentRank, rank, rollup, rowNumber, t, validateRequest, when, where, type AnyFrame } from "../src/index.ts";
 import { analytics } from "../src/packs/analytics.ts";
 import { qf } from "../src/packs/qf.ts";
 import { ts } from "../src/packs/ts.ts";
@@ -786,5 +786,46 @@ export const questions: readonly Question[] = [
           kurtosis: qf.kurtosis({ returns: r.duration_s }),
         }))
         .sortBy("workflow"),
+  },
+  {
+    id: "issue-triage-extract",
+    asks: "For open issues, what cleaned title tag, word count, creation quarter/week/day, formatted close date, and coalesced timestamp do they have?",
+    // Exercises str.* (trim, replace, split, extract, position, padLeft), dt.* (quarter, week, dayOfWeek, format), and coalesce (#459).
+    frame: () =>
+      issues
+        .filter((r) => r.state.is.open)
+        .select((r) => ({
+          issue_code: r.number.cast(t.String).str.padLeft(4, "0"),
+          tag: r.title.str.trim().str.extract("^([A-Za-z0-9_-]+):"),
+          clean_title: r.title.str.trim().str.replace(":", " -"),
+          words: r.title.str.trim().str.split(" ").arr.len(),
+          colon_pos: r.title.str.position(":"),
+          quarter: r.created_at.dt.quarter({ tz: "UTC" }),
+          iso_week: r.created_at.dt.week({ tz: "UTC" }),
+          dow: r.created_at.dt.dayOfWeek({ tz: "UTC" }),
+          created_day: r.created_at.dt.format("%Y-%m-%d", { tz: "UTC" }),
+          resolved_at: coalesce(r.closed_at, r.updated_at),
+        }))
+        .sortBy("issue_code"),
+  },
+  {
+    id: "ci-duration-percentiles",
+    asks: "Per completed CI run, what workflow quartile, percentile rank, cumulative distribution, second-fastest duration, and bounded log2 bucket does it fall in?",
+    // Exercises ntile, percentRank, cumeDist, nthValue, greatest, least, floor, ceil, sign, log2 (#459).
+    frame: () =>
+      completedRuns()
+        .select((r) => ({
+          id: r.id,
+          workflow: r.workflow,
+          duration_s: r.duration_s,
+          quartile: ntile(4, { orderBy: ["duration_s", "id"] }).over({ by: "workflow" }),
+          pct_rank: percentRank({ orderBy: ["duration_s", "id"] }).over({ by: "workflow" }).round(4),
+          cum_dist: cumeDist({ orderBy: ["duration_s", "id"] }).over({ by: "workflow" }).round(4),
+          second_fastest: nthValue(r.duration_s, 2, { orderBy: ["duration_s", "id"] }).over({ by: "workflow" }),
+          log2_ceil: r.duration_s.greatest(1).least(4096).log2().ceil(),
+          log2_floor: r.duration_s.greatest(1).log2().floor(),
+          has_duration: r.duration_s.sign(),
+        }))
+        .sortBy("workflow", "id"),
   },
 ];

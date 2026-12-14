@@ -18,23 +18,30 @@ import {
   canonicalize,
   canonicalManifestPayload,
   catalog,
+  coalesce,
   connect,
   count,
   createModel,
   createSealedClient,
   createSealedHandler,
+  cumeDist,
   desc,
   dictGet,
   expr,
   fn,
   fromRequest,
+  greatest,
   law,
+  least,
   lit,
   loadPlan,
   migrateManifest,
   now,
+  nthValue,
+  ntile,
   param,
   parseSource,
+  percentRank,
   planHash,
   rollup,
   seal,
@@ -81,6 +88,8 @@ import {
   type Frame,
   type FrameFn,
   type GuardMode,
+  type InsertIntoOptions,
+  type InsertIntoTarget,
   type InstantValue,
   type InvalidVal,
   type LedgerSource,
@@ -1898,6 +1907,114 @@ const g2HandlerOpts: SealedHandlerOptions = {
   onError: (ev) => { g2AuditEvents.push(ev); },
 };
 
+// ---- Wave H: built-ins, window kernels, compile-only insertInto (#459, #464) ----
+
+const hTbl = tableRef("market", "h_events", {
+  s: t.String,
+  ns: t.Nullable(t.String),
+  i: t.Int32,
+  ni: t.Nullable(t.Int32),
+  f: t.Float64,
+  nf: t.Nullable(t.Float64),
+  dec: t.Decimal(18, 2),
+  d: t.Date,
+  ts: t.DateTime64(3, "UTC"),
+  b: t.Bool,
+});
+const hOutTbl = tableRef("market", "h_out", { s: t.String, i: t.Int32 });
+
+const hWaveBuiltins = hTbl.select((r) => ({
+  rep: r.s.str.replace("a", "b"),
+  repNull: r.s.str.replace(r.ns, "b"),
+  tr: r.s.str.trim(),
+  trl: r.s.str.trimLeft(),
+  trr: r.s.str.trimRight(),
+  sp: r.ns.str.split(","),
+  mt: r.s.str.match("^a"),
+  ex: r.s.str.extract("(a+)"),
+  pl: r.s.str.padLeft(5, "0"),
+  pr: r.s.str.padRight(5),
+  pos: r.s.str.position("a"),
+  posNull: r.s.str.position(r.ns),
+  fl: r.f.floor(),
+  flDec: r.dec.floor(),
+  cl: r.i.ceil(),
+  sg: r.f.sign(),
+  l2: r.i.log2(),
+  l10: r.f.log10(),
+  c1: coalesce(r.nf, r.f, 0),
+  c2: coalesce(r.nf, r.nf),
+  c3: r.ni.coalesce(r.i, 0),
+  g1: greatest(r.f, r.i, 1),
+  l1: r.f.least(r.nf, 0),
+  dowDate: r.d.dt.dayOfWeek(),
+  wkDate: r.d.dt.week(),
+  qDate: r.d.dt.quarter(),
+  fdDate: r.d.dt.floorDate("1mo"),
+  fmtDate: r.d.dt.format("%Y-%m-%d"),
+  dowTs: r.ts.dt.dayOfWeek({ tz: "UTC" }),
+  wkTs: r.ts.dt.week(),
+  qTs: r.ts.dt.quarter(),
+  fmtTs: r.ts.dt.format("%Y-%m-%d", { tz: "UTC" }),
+  pDefault: r.s.dt.parse({ tz: "UTC" }),
+  pDate: r.s.dt.parse({ format: "%Y-%m-%d", type: t.Date }),
+}));
+assert<Equal<typeof hWaveBuiltins.c.rep, Expr<TStr, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.repNull, Expr<TStr, true>>>();
+assert<Equal<typeof hWaveBuiltins.c.sp, Expr<TArray<TStr, false>, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.mt, Expr<TBool, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.pos, Expr<TInt<64, false>, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.posNull, Expr<TInt<64, false>, true>>>();
+assert<Equal<typeof hWaveBuiltins.c.fl, Expr<TFloat, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.flDec, Expr<TDecimal, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.cl, Expr<TInt<32, true>, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.sg, Expr<TInt<8, true>, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.l2, Expr<TFloat, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.c1, Expr<TFloat, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.c2, Expr<TFloat, true>>>();
+assert<Equal<typeof hWaveBuiltins.c.c3, Expr<TInt<32, true>, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.g1, Expr<TFloat, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.l1, Expr<TFloat, true>>>();
+assert<Equal<typeof hWaveBuiltins.c.dowDate, Expr<TInt<8, false>, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.fdDate, Expr<TDate, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.pDefault, Expr<TTime, true>>>();
+assert<Equal<typeof hWaveBuiltins.c.pDate, Expr<TDate, true>>>();
+
+// @ts-expect-error floorDate is only defined on Date/Date32 columns
+hTbl.c.ts.dt.floorDate("1d");
+// @ts-expect-error Date.dt.dayOfWeek rejects tz option
+hTbl.c.d.dt.dayOfWeek({ tz: "UTC" });
+// @ts-expect-error Date.dt.format rejects tz option
+hTbl.c.d.dt.format("%Y-%m-%d", { tz: "UTC" });
+// @ts-expect-error String does not offer numeric floor()
+hTbl.c.s.floor();
+// @ts-expect-error coalesce rejects incompatible fallback type
+hTbl.c.i.coalesce("wrong");
+
+const hWaveWindows = hTbl.select((r) => ({
+  q4: ntile(4, { orderBy: "f" }).over({ by: r.s }),
+  pr: percentRank({ orderBy: "f" }).over({ by: r.s }),
+  cd: cumeDist({ orderBy: "f" }).over({ by: r.s }),
+  nv: nthValue(r.s, 2, { orderBy: "ts" }).over({ by: r.s }),
+}));
+assert<Equal<typeof hWaveWindows.c.q4, Expr<TInt<64, false>, false>>>();
+assert<Equal<typeof hWaveWindows.c.pr, Expr<TFloat, false>>>();
+assert<Equal<typeof hWaveWindows.c.cd, Expr<TFloat, false>>>();
+assert<Equal<typeof hWaveWindows.c.nv, Expr<TStr, true>>>();
+
+// @ts-expect-error ntile must be scoped with .over() before projection
+hTbl.select(() => ({ bad: ntile(4) }));
+// @ts-expect-error nthValue must be scoped with .over() before projection
+hTbl.select((r) => ({ bad: nthValue(r.s, 2) }));
+
+const hInsertTarget1: InsertIntoTarget = hOutTbl;
+const hInsertTarget2: InsertIntoTarget = { database: "market", table: "h_out" };
+const hInsertOpts: InsertIntoOptions = { columns: ["s", "i"], settings: { max_execution_time: 10 } };
+const hWaveInsertInto: CompiledQuery = hTbl.select("s", "i").insertInto(hInsertTarget1, hInsertOpts);
+const hWaveInsertInto2: CompiledQuery = hTbl.select("s", "i").insertInto(hInsertTarget2);
+// @ts-expect-error insertInto requires a TableRef/Frame or { database?, table }, never a raw string
+hTbl.select("s", "i").insertInto("market.h_out");
+
 export {
   b1Connect,
   b1Exec,
@@ -1979,4 +2096,8 @@ export {
   m2Ergonomics,
   tappedFrame,
   tappedLocal,
+  hWaveBuiltins,
+  hWaveWindows,
+  hWaveInsertInto,
+  hWaveInsertInto2,
 };

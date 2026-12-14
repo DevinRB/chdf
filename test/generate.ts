@@ -7,7 +7,7 @@
 // it in a child process. What it draws is decided by the seed alone.
 
 import { ChdfError } from "../src/errors.ts";
-import { Ex, ago, count, law, literal, now, param, ranking, when } from "../src/expr.ts";
+import { Ex, ago, coalesce, count, greatest, law, least, literal, now, nthValue, param, ranking, when } from "../src/expr.ts";
 import { formula, within } from "../src/formula.ts";
 import { proofOf, tableRef, type Fr } from "../src/frame.ts";
 import { canonicalize } from "../src/plan.ts";
@@ -42,8 +42,10 @@ export type X =
   | { readonly x: "param"; readonly name: string; readonly type: string; readonly optional: boolean }
   /** The free `count()`. */
   | { readonly x: "count" }
-  /** `rowNumber`, `rank` or `denseRank` in an order (decision 0073). */
-  | { readonly x: "rank"; readonly kernel: "rowNumber" | "rank" | "denseRank"; readonly orderBy: readonly SortSpec[] }
+  /** Ranking or positional window kernel under `over` (decisions 0073, 0150). */
+  | { readonly x: "rank"; readonly kernel: "rowNumber" | "rank" | "denseRank" | "ntile" | "percentRank" | "cumeDist" | "nthValue"; readonly orderBy: readonly SortSpec[]; readonly n?: number; readonly arg?: X }
+  /** Free-function multi-argument built-ins (`coalesce`, `greatest`, `least`). */
+  | { readonly x: "multi"; readonly op: "coalesce" | "greatest" | "least"; readonly args: readonly Arg[] }
   /** `ago(back)`: now minus a length, measured from `REFERENCE_NOW` (§11.3). */
   | { readonly x: "ago"; readonly back: string }
   /** `now()`: current instant measured from `REFERENCE_NOW` (§11.3, decision 0107). */
@@ -310,9 +312,16 @@ export function build(x: X, row: Row, left?: Row, lam?: Ex): any {
     case "count":
       reached.add("count");
       return count();
-    case "rank":
+    case "rank": {
       reached.add(x.kernel);
-      return ranking(x.kernel, { orderBy: x.orderBy.map((key) => ({ ...key, by: typeof key.by === "string" ? key.by : build(key.by, row, left, lam) })) });
+      const ord = { orderBy: x.orderBy.map((key) => ({ ...key, by: typeof key.by === "string" ? key.by : build(key.by, row, left, lam) })) };
+      if (x.kernel === "ntile") return ranking("ntile", ord, x.n ?? 2);
+      if (x.kernel === "nthValue") return nthValue(build(x.arg!, row, left, lam), x.n ?? 1, ord);
+      return ranking(x.kernel, ord);
+    }
+    case "multi":
+      reached.add(x.op);
+      return (x.op === "coalesce" ? coalesce : x.op === "greatest" ? greatest : least)(...(x.args.map((arg) => argument(arg, row, left, lam)) as [never, never]));
     case "ago":
       reached.add("ago");
       return ago(x.back);
@@ -364,7 +373,7 @@ function argument(arg: Arg, row: Row, left?: Row, lam?: Ex): unknown {
 /** The methods a formula writes as operators (spec §5.4). */
 const OPERATORS: Readonly<Record<string, string>> = { add: "+", sub: "-", mul: "*", div: "/", mod: "%", pow: "^", eq: "=", ne: "!=", lt: "<", le: "<=", gt: ">", ge: ">=", and: "and", or: "or" };
 /** The built-ins a formula calls with their receiver first, where their arguments are values. */
-const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "str.concat", "bytes.len", "bytes.slice", "arr.len", "arr.at", "arr.contains", "arr.distinct", "arr.sort", "arr.sum", "keys", "plus", "minus", "round", "ln", "exp", "sqrt", "erf", "erfc"]);
+const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "str.concat", "str.replace", "str.trim", "str.trimLeft", "str.trimRight", "str.split", "str.match", "str.extract", "str.padLeft", "str.padRight", "str.position", "bytes.len", "bytes.slice", "dt.floorDate", "dt.dayOfWeek", "dt.week", "dt.quarter", "dt.format", "dt.parse", "arr.len", "arr.at", "arr.contains", "arr.distinct", "arr.sort", "arr.sum", "keys", "plus", "minus", "round", "floor", "ceil", "sign", "ln", "log2", "log10", "exp", "sqrt", "erf", "erfc", "coalesce", "greatest", "least"]);
 
 /**
  * `x` written as a formula and read by `expr` (spec §5.4, decision 0059), held to the tree its fluent form builds: an operator
@@ -1084,10 +1093,15 @@ class Drawing {
         // Now and then a rank: rank and denseRank in the order of a column or two, any, and rowNumber in the order of a key set (#256).
         const sortable = this.frame.cols.filter((c) => /^(int|float|decimal|string|date|time|bool|enum|uuid|ipv4|ipv6)$/.test(c.rt.kind)).map((c) => c.name);
         if (sortable.length && this.windows() < 0.25) {
-          const kernel = sets.length && this.windows() < 0.4 ? "rowNumber" : draw(["rank", "denseRank"] as const);
-          const keys = kernel === "rowNumber" ? draw(sets).keys : [...new Set(Array.from({ length: 1 + Math.floor(this.windows() * 2) }, () => draw(sortable)))];
+          const kernel = sets.length && this.windows() < 0.4
+            ? (this.options.numerics === false ? "rowNumber" : draw(["rowNumber", "ntile", "nthValue"] as const))
+            : (this.options.numerics === false ? draw(["rank", "denseRank"] as const) : draw(["rank", "denseRank", "percentRank", "cumeDist"] as const));
+          const needTotal = kernel === "rowNumber" || kernel === "ntile" || kernel === "nthValue";
+          const keys = needTotal ? draw(sets).keys : [...new Set(Array.from({ length: 1 + Math.floor(this.windows() * 2) }, () => draw(sortable)))];
           const orderBy = keys.map((key) => ({ by: key, dir: draw(["asc", "desc"] as const), nulls: draw(["first", "last"] as const) }));
-          return call("over", { x: "rank", kernel, orderBy }, { o: by.length ? { by } : {} });
+          const n = kernel === "ntile" ? 1 + Math.floor(this.windows() * 4) : kernel === "nthValue" ? 1 + Math.floor(this.windows() * 3) : undefined;
+          const arg = kernel === "nthValue" ? { x: "col" as const, name: draw(sortable) } : undefined;
+          return call("over", { x: "rank", kernel, orderBy, ...(n === undefined ? {} : { n }), ...(arg === undefined ? {} : { arg }) }, { o: by.length ? { by } : {} });
         }
         if (sets.length && this.windows() < 0.6) {
           const orderBy = draw(sets).keys.map((key) => ({ by: key, dir: draw(["asc", "desc"] as const), nulls: draw(["first", "last"] as const) }));
@@ -1379,7 +1393,7 @@ export function exprCase(seed: number, options: Omit<Options, "accept" | "types"
   const xRt = frame.cols.find((c) => c.name === "x")!.rt;
 
   const strExpr = (): X | undefined => {
-    const k = Math.floor(next() * 8);
+    const k = Math.floor(next() * 19);
     if (k === 0) return valid(call("str.len", col("s")));
     if (k === 1) return valid(call("str.upper", col("s")));
     if (k === 2) {
@@ -1390,6 +1404,17 @@ export function exprCase(seed: number, options: Omit<Options, "accept" | "types"
     if (k === 4) return valid(call("str.like", col("s"), { v: pick(["a%", "%a", "_a%", "S_Y", "a\\_%", "a\\%%", "%"]) }));
     if (k === 5) return valid(call("bytes.len", col("s")));
     if (k === 6) return valid(next() < 0.5 ? call("str.concat", col("s"), { v: "-" }, { v: pick(["ok", "日本", ""]) }) : call("str.concat", col("s"), col("s")));
+    if (k === 7) return valid(call("str.replace", col("s"), { v: pick(["a", "A", ""]) }, { v: pick(["z", "_"]) }));
+    if (k === 8) return valid(call("str.trim", col("s")));
+    if (k === 9) return valid(call("str.trimLeft", col("s")));
+    if (k === 10) return valid(call("str.trimRight", col("s")));
+    if (k === 11) return valid(call("str.split", col("s"), { v: pick([",", "-", ""]) }));
+    if (k === 12) return valid(call("str.match", col("s"), { v: pick(["^[a-z]", "a+", "NOMATCH"]) }));
+    if (k === 13) return valid(call("str.extract", col("s"), { v: pick(["([a-z])", "a+"]) }));
+    if (k === 14) return valid(call("str.padLeft", col("s"), { v: pick([0, 3, 6]) }, { v: pick(["0", " "]) }));
+    if (k === 15) return valid(call("str.padRight", col("s"), { v: pick([0, 3, 6]) }, { v: "_" }));
+    if (k === 16) return valid(call("str.position", col("s"), { v: pick(["a", "b", "日本", ""]) }));
+    if (k === 17) return valid(call("dt.parse", col("s"), { o: { tz: "UTC" } }));
     // Keep bytes.slice on valid UTF-8 boundaries (ASCII strings or FixedString).
     if (strings === ascii || sRt.text.startsWith("FixedString")) {
       const start = pick([1, 2, -1, 0]);
@@ -1432,8 +1457,9 @@ export function exprCase(seed: number, options: Omit<Options, "accept" | "types"
     return valid(call("at", col("m"), { v: pick(["a", "b", "SPY", "été", "missing", ""]) }));
   };
 
+  let mathCursor = 0;
   const condNanExpr = (): X | undefined => {
-    const k = Math.floor(next() * 6);
+    const k = Math.floor(next() * 11);
     if (k === 0) return valid(call("isNaN", col("f")));
     if (k === 1) return valid(call("nanToNull", col("f")));
     if (k === 2) {
@@ -1446,10 +1472,33 @@ export function exprCase(seed: number, options: Omit<Options, "accept" | "types"
       if (next() < 0.35) return valid(call("round", col("n"), { v: 0 }));
       return valid(next() < 0.5 ? call("round", col("f")) : call("round", col("f"), { v: pick([0, -1, -2]) }));
     }
-    if (k === 4) {
-      const op = pick(["ln", "exp", "sqrt", "erf", "erfc"] as const);
+    if (k === 4 || k === 10 && next() < 0.5) {
+      const ops = ["ln", "log2", "log10", "exp", "sqrt", "erf", "erfc"] as const;
+      const op = ops[(seed + mathCursor++) % ops.length]!;
       const target = next() < 0.5 ? col("f") : col("n");
       return valid(call(op, target));
+    }
+    if (k === 5) {
+      const op = pick(["floor", "ceil", "sign"] as const);
+      const target = xRt.kind === "decimal" ? col("x") : next() < 0.5 ? col("f") : col("n");
+      return valid(call(op, target));
+    }
+    if (k === 6) {
+      const fill = next() < 0.5 ? { v: 1.5 } : { v: 0 };
+      return valid(call("coalesce", col("f"), fill, { v: -1 }));
+    }
+    if (k === 7) {
+      const op = next() < 0.5 ? "greatest" : "least";
+      return valid(call(op, col("f"), { v: 0.5 }, { v: -2 }));
+    }
+    if (k === 8) {
+      const op = pick(["coalesce", "greatest", "least"] as const);
+      const args: Arg[] = op === "coalesce" ? [col("s"), { v: "fb" }] : [col("s"), { v: "m" }, { v: "z" }];
+      return valid({ x: "multi", op, args });
+    }
+    if (k === 9) {
+      const op = pick(["coalesce", "greatest", "least"] as const);
+      return valid({ x: "multi", op, args: [col("f"), { v: 1.25 }, { v: -0.5 }] });
     }
     const c1 = call("gt", col("n"), { v: 2 });
     const c2 = call("eq", col("n"), { v: 0 });
@@ -1564,20 +1613,29 @@ export function temporalCase(seed: number): Case {
   const zones = ["UTC", "America/New_York", "Asia/Kolkata", "Europe/Paris"] as const;
 
   const datePartExpr = (): X | undefined => {
-    const k = Math.floor(next() * 7);
+    const k = Math.floor(next() * 12);
     if (k === 0) return valid(call("dt.year", col("d")));
     if (k === 1) return valid(call("dt.month", col("d")));
     if (k === 2) return valid(call("dt.day", col("d")));
     if (k === 3) return valid(call("plus", col("d"), { v: pick(["1d", "7d", "1mo", "1q", "1y"]) }));
     if (k === 4) return valid(call("minus", col("d"), { v: pick(["1d", "7d", "1mo", "1q", "1y"]) }));
     if (k === 5) return valid(call("dt.diff", col("d"), { v: "2026-01-01" }, { v: pick(["d", "w"]) }));
+    if (k === 6) return valid(call("dt.dayOfWeek", col("d")));
+    if (k === 7) return valid(call("dt.week", col("d")));
+    if (k === 8) return valid(call("dt.quarter", col("d")));
+    if (k === 9) return valid(call("dt.format", col("d"), { v: pick(["%Y-%m-%d", "%Y/%m/%e"]) }));
+    if (k === 10) return valid(call("dt.floorDate", col("d"), { v: pick(["1d", "1w", "1mo", "1q", "1y"] as const) }));
     const step = pick(["1d", "1w", "1mo", "1q", "1y", "1h"] as const);
     return valid(next() < 0.5 ? call("dt.floor", col("d"), { v: step }) : call("dt.floor", col("d"), { v: step }, { o: { tz: pick(zones) } }));
   };
 
   const timePartExpr = (): X | undefined => {
     const target = next() < 0.5 ? col("ts") : col("ts64");
-    const method = pick(["dt.year", "dt.month", "dt.day", "dt.hour", "dt.minute", "dt.second"] as const);
+    const method = pick(["dt.year", "dt.month", "dt.day", "dt.dayOfWeek", "dt.week", "dt.quarter", "dt.hour", "dt.minute", "dt.second", "dt.format"] as const);
+    if (method === "dt.format") {
+      const fmt = pick(["%Y-%m-%d %H:%i:%S", "%Y/%m/%e"]);
+      return valid(next() < 0.5 ? call("dt.format", target, { v: fmt }) : call("dt.format", target, { v: fmt }, { o: { tz: pick(zones) } }));
+    }
     if (method === "dt.minute" || method === "dt.second") return valid(call(method, target));
     return valid(next() < 0.5 ? call(method, target) : call(method, target, { o: { tz: pick(zones) } }));
   };
@@ -2985,12 +3043,58 @@ function leftIn(x: X): boolean {
   return x.x === "call" && (leftIn(x.on) || x.args.some((arg) => "x" in arg && leftIn(arg)));
 }
 
+function remapCols(step: Step, tableCols: readonly string[]): Step {
+  const known = new Set(tableCols);
+  const keep = (name: string): string => (known.has(name) ? name : tableCols[0]!);
+  const remapOrder = (keys: readonly SortSpec[]): SortSpec[] => keys.map((k) => ({ ...k, by: typeof k.by === "string" ? keep(k.by) : remapX(k.by) }));
+  const remapX = (x: X): X => {
+    if (x.x === "col") return { ...x, name: keep(x.name) };
+    if (x.x === "is") return { ...x, on: remapX(x.on) };
+    if (x.x === "when") return { ...x, branches: x.branches.map(([c, v]) => [remapX(c), remapX(v)] as const), ...(x.otherwise ? { otherwise: remapX(x.otherwise) } : {}) };
+    if (x.x === "lambda") return { ...x, on: remapX(x.on), body: remapX(x.body) };
+    if (x.x === "multi") return { ...x, args: x.args.map((a) => ("x" in a ? remapX(a) : a)) };
+    if (x.x === "rank") return { ...x, orderBy: remapOrder(x.orderBy), ...(x.arg ? { arg: remapX(x.arg) } : {}) };
+    if (x.x !== "call") return x;
+    return {
+      ...x,
+      on: remapX(x.on),
+      args: x.args.map((arg) => {
+        if ("x" in arg) return remapX(arg);
+        if ("o" in arg) {
+          const o = { ...arg.o } as Record<string, OptionValue>;
+          if (Array.isArray(o["by"])) o["by"] = [...new Set((o["by"] as readonly string[]).map(keep))];
+          if (Array.isArray(o["orderBy"])) o["orderBy"] = remapOrder(o["orderBy"] as readonly SortSpec[]) as unknown as OptionValue;
+          if (typeof o["on"] === "string") o["on"] = keep(o["on"]);
+          return { o };
+        }
+        return arg;
+      }),
+    };
+  };
+  switch (step.verb) {
+    case "filter": return { ...step, predicates: step.predicates.map(remapX) };
+    case "select": return { ...step, names: [...new Set(step.names.map(keep))] };
+    case "selectAs": return { ...step, exprs: step.exprs.map(([n, x]) => [n, remapX(x)] as const) };
+    case "assign": return { ...step, exprs: step.exprs.map(([n, x]) => [n, remapX(x)] as const) };
+    case "agg": return { ...step, keys: step.keys ? [...new Set(step.keys.map(keep))] : null, measures: step.measures.map(([n, x]) => [n, remapX(x)] as const) };
+    case "sortBy": return { ...step, keys: remapOrder(step.keys) };
+    case "limitBy": return { ...step, by: [...new Set(step.by.map(keep))] };
+    case "valueCounts": case "distinctValues": return { ...step, column: keep(step.column) };
+    case "latestBy": return { ...step, key: [...new Set(step.key.map(keep))], orderBy: remapOrder(step.orderBy) };
+    default: return step;
+  }
+}
+
 /** Every case one step smaller than `c`: fewer verbs first, then smaller verbs, then fewer rows, then fewer columns, then plainer types. */
 export function* smaller(c: Case): Generator<Case> {
   for (let i = c.steps.length - 1; i >= 0; i--) {
     // A bind goes with the step it follows.
     const takes = c.steps[i + 1]?.verb === "bind" && c.steps[i]!.verb !== "bind" ? 2 : 1;
     yield { ...c, steps: [...c.steps.slice(0, i), ...c.steps.slice(i + takes)] };
+  }
+  if (c.steps.length > 1) {
+    const names = c.columns.map(([name]) => name);
+    for (let i = c.steps.length - 1; i >= 0; i--) if (c.steps[i]!.verb !== "bind") yield { ...c, steps: [remapCols(c.steps[i]!, names)] };
   }
   for (let i = c.steps.length - 1; i >= 0; i--) for (const less of smallerStep(c.steps[i]!)) yield { ...c, steps: replaced(c.steps, i, less) };
   for (let i = c.rows.length - 1; i >= 0; i--) yield { ...c, rows: without(c.rows, i) };
