@@ -12,21 +12,21 @@
 // columns, and `Object.keys(c)` is not when a column is named like an integer
 // (experiments/E1).
 
-import type { Advisory, CausalCertificate, Codec, ExecOptions, FixedDuration, FrameInfo, FrameRoles, Ledger, NodePath, Roles, Table as ResultTable, TableRoles } from "../spec/contracts.ts";
+import type { Advisory, CausalCertificate, Codec, ExecOptions, FixedDuration, FrameInfo, FrameRoles, Ledger, NodePath, Roles, SourceMapEntry, Table as ResultTable, TableRoles } from "../spec/contracts.ts";
 import { bind, compile, isDefaultCompiler } from "./bind.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { catalogDictionaries, exprDictionaries, illFormed, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
 import { ChdfError, attachErrorLocation, fail, nearest, notYet } from "./errors.ts";
 import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, SCALAR_LIT, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, list, natural, nodeType, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
 import { JOINED, within } from "./formula.ts";
-import { FRAME_META, INSPECT, formatFrameSummary } from "./format.ts";
+import { FRAME_META, INSPECT, formatCompiledSummary, formatFrameSummary } from "./format.ts";
 import { frameInfo } from "./info.ts";
 import { known, loadPlan, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { NONE, finalized, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
 import { NO_PROOF, ledgerOf, meets, prove, refusedNode, type Proof } from "./evidence.ts";
 import { FRAME_BRAND, isFrame as isFrameBrand, registerFramePinned } from "./semantics.ts";
-import { ROOT_PLACE, placePath, rawQuerySourceKey, sourceKey, stepPlace, userName, type Col, type Compiled, type Place } from "./sql.ts";
+import { ROOT_PLACE, placePath, quote, rawQuerySourceKey, sourceKey, stepPlace, userName, type Col, type Compiled, type Place } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
 import { ANY, castOneSide, comparable, fullKeyType, isNumeric, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration } from "./value.ts";
@@ -36,6 +36,14 @@ export const isFrame = (value: unknown): value is Fr => value instanceof Fr || i
 
 const SQL_CACHE_LIMIT = 8;
 const sqlCache = new WeakMap<Fr, Map<string, Compiled>>();
+const SETTING_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const FORBIDDEN_SETTING_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const RESERVED_SETTINGS = new Set([
+  "query", "query_id", "database", "user", "password", "readonly",
+  "framing_output_format", "output_format_arrow_compression_method",
+  "output_format_arrow_low_cardinality_as_dictionary",
+  "http_wait_end_of_query", "wait_end_of_query",
+]);
 
 type Namespace = Readonly<Record<string, Ex>>;
 type Builder<T> = (...rows: readonly Namespace[]) => T;
@@ -1144,6 +1152,153 @@ export class Fr {
     return compiled;
   }
 
+  /**
+   * Compile-only `INSERT INTO <target> (<columns>) SELECT ...` (§5.2, #464, decision 0150).
+   * Pure and L10-compliant: validates target schema & L8 identifiers/settings without executing any write.
+   */
+  insertInto(target: unknown, options?: unknown): Compiled {
+    if (target instanceof UnopenedTable) {
+      throw new ChdfError("E-UNOPENED", `${target.database}.${target.table} is outside the eager scope; call await open() before insertInto().`);
+    }
+    const opts = (options === undefined ? {} : given(options, "insertInto", "columns", "codec", "now", "rewrites", "settings")) as {
+      columns?: unknown;
+      codec?: unknown;
+      now?: unknown;
+      rewrites?: unknown;
+      settings?: unknown;
+    };
+    let targetSql: string;
+    let targetLabel: string;
+    let targetCols: readonly Col[] | undefined;
+    if (isFrame(target)) {
+      const targetNode = (target as Fr).node;
+      if (!targetNode || targetNode.kind !== "scan" || targetNode.final) {
+        fail("E-TYPE", "insertInto() frame target must be a base table reference from tableRef() or catalog().");
+      }
+      targetLabel = `${targetNode.database}.${targetNode.table}`;
+      targetSql = `${quote(targetNode.database)}.${quote(targetNode.table)}`;
+      targetCols = (target as Fr).cols;
+    } else {
+      if (target === null || typeof target !== "object" || Array.isArray(target)) {
+        fail("E-TYPE", "insertInto() target must be a base table Frame or { database?, table } object.");
+      }
+      const proto: unknown = Object.getPrototypeOf(target);
+      if (proto !== Object.prototype && proto !== null) {
+        fail("E-TYPE", "insertInto() target must be a base table Frame or plain { database?, table } object.");
+      }
+      const spec = given(target, "insertInto target", "database", "table") as { database?: unknown; table?: unknown };
+      if (spec.table === undefined) fail("E-TYPE", "insertInto() target requires a 'table' name.");
+      const tbl = userName(spec.table, "insertInto target table");
+      const db = spec.database === undefined ? undefined : userName(spec.database, "insertInto target database");
+      targetLabel = db === undefined ? tbl : `${db}.${tbl}`;
+      targetSql = db === undefined ? quote(tbl) : `${quote(db)}.${quote(tbl)}`;
+    }
+    let insertCols: readonly string[];
+    if (opts.columns !== undefined) {
+      if (!Array.isArray(opts.columns)) fail("E-TYPE", "insertInto({ columns }) expects an array of column names.");
+      if (this.cols.length > 0 && opts.columns.length !== this.cols.length) {
+        fail("E-TYPE", `insertInto({ columns }) specifies ${opts.columns.length} columns, expected ${this.cols.length} matching the frame output.`);
+      }
+      if (this.cols.length === 0 && opts.columns.length === 0) {
+        fail("E-TYPE", "insertInto({ columns }) must specify at least one target column.");
+      }
+      const seen = new Set<string>();
+      const colsOut: string[] = [];
+      for (const col of opts.columns) {
+        const name = userName(col, "insertInto column");
+        if (seen.has(name)) fail("E-DUPCOL", `insertInto({ columns }) specifies duplicate column ${JSON.stringify(name)}.`);
+        seen.add(name);
+        colsOut.push(name);
+      }
+      insertCols = colsOut;
+    } else {
+      if (this.cols.length === 0) {
+        fail("E-TYPE", "insertInto() requires known output columns; project columns with .select() or pass { columns }.");
+      }
+      insertCols = this.cols.map((c) => c.name);
+    }
+    if (targetCols && targetCols.length > 0) {
+      const targetMap = new Map(targetCols.map((c) => [c.name, c]));
+      const targetNames = targetCols.map((c) => c.name);
+      for (let i = 0; i < insertCols.length; i++) {
+        const targetName = insertCols[i]!;
+        const tCol = targetMap.get(targetName);
+        if (!tCol) {
+          const near = nearest(targetName, targetNames);
+          fail("E-NAME", `Target table ${targetLabel} has no column ${JSON.stringify(targetName)}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
+        }
+        const fCol = this.cols[i];
+        if (!fCol) continue;
+        if (fCol.rt.kind === "opaque" && !fCol.rt.text) {
+          fail("E-TYPE", `Column ${JSON.stringify(fCol.name)} has unknown server type; call .as(type) before insertInto().`);
+        }
+        if (fCol.rt.kind !== "any" && tCol.rt.kind !== "any") {
+          if (fCol.rt.nullable && !tCol.rt.nullable) {
+            fail("E-TYPE", `Column ${JSON.stringify(fCol.name)} (Nullable(${fCol.rt.text})) cannot be inserted into non-nullable target column ${JSON.stringify(targetName)} (${tCol.rt.text}).`, {
+              suggestion: "Filter NULLs with notNull() or replace them with fillNull()/coalesce() first.",
+            });
+          }
+          if (fCol.rt.text !== tCol.rt.text) {
+            const fLabel = fCol.rt.nullable ? `Nullable(${fCol.rt.text})` : fCol.rt.text;
+            const tLabel = tCol.rt.nullable ? `Nullable(${tCol.rt.text})` : tCol.rt.text;
+            fail("E-TYPE", `Column ${JSON.stringify(fCol.name)} (${fLabel}) does not match target column ${JSON.stringify(targetName)} (${tLabel}).`, {
+              suggestion: `Cast column ${JSON.stringify(fCol.name)} to ${tCol.rt.text} first.`,
+            });
+          }
+        }
+      }
+    }
+    const settingsPairs: [string, string][] = [];
+    if (opts.settings !== undefined) {
+      for (const [k, v] of entries(opts.settings, "insertInto({ settings })")) {
+        if (v === undefined) continue;
+        if (FORBIDDEN_SETTING_KEYS.has(k) || !SETTING_NAME_RE.test(k) || k.startsWith("param_") || RESERVED_SETTINGS.has(k)) {
+          fail("E-TYPE", `Invalid or reserved ClickHouse setting name ${JSON.stringify(k)} in insertInto({ settings }).`);
+        }
+        if (typeof v === "boolean") {
+          settingsPairs.push(Object.freeze([k, v ? "1" : "0"] as const) as [string, string]);
+        } else if (typeof v === "number") {
+          if (!Number.isFinite(v)) fail("E-TYPE", `Setting ${JSON.stringify(k)} in insertInto({ settings }) must be a finite number.`);
+          settingsPairs.push(Object.freeze([k, String(v)] as const) as [string, string]);
+        } else if (typeof v === "string") {
+          if (/[\0\r\n]/.test(v) || illFormed(v)) fail("E-TYPE", `Setting ${JSON.stringify(k)} in insertInto({ settings }) must be a valid single-line UTF-8 string.`);
+          settingsPairs.push(Object.freeze([k, v] as const) as [string, string]);
+        } else {
+          fail("E-TYPE", `Setting ${JSON.stringify(k)} in insertInto({ settings }) must be a string, number, or boolean.`);
+        }
+      }
+    }
+    const compiled = this.sql({
+      ...(opts.codec === undefined ? {} : { codec: opts.codec }),
+      ...(opts.now === undefined ? {} : { now: opts.now }),
+      ...(opts.rewrites === undefined ? {} : { rewrites: opts.rewrites as boolean }),
+    });
+    const prefix = `INSERT INTO ${targetSql} (${insertCols.map(quote).join(", ")}) `;
+    const insertSql = `${prefix}${compiled.sql}`;
+    let shiftedMap: readonly SourceMapEntry[] | undefined;
+    const out: Compiled = {
+      planHash: compiled.planHash,
+      irVersion: compiled.irVersion,
+      compilerVersion: compiled.compilerVersion,
+      sql: insertSql,
+      wireSql: insertSql,
+      codec: compiled.codec,
+      params: compiled.params,
+      unbound: compiled.unbound,
+      settings: Object.freeze(settingsPairs),
+      opaque: compiled.opaque,
+      get map(): readonly SourceMapEntry[] {
+        return (shiftedMap ??= Object.freeze(compiled.map.map((e) => Object.freeze({ ...e, range: Object.freeze([e.range[0] + prefix.length, e.range[1] + prefix.length] as const) }))));
+      },
+      ...(compiled.asOf === undefined ? {} : { asOf: compiled.asOf }),
+      relative: compiled.relative,
+      checks: compiled.checks,
+      ledger: compiled.ledger,
+    };
+    Object.defineProperty(out, INSPECT, { value: () => formatCompiledSummary(out) });
+    return Object.freeze(out);
+  }
+
   /** Every law of the plan with its verdict, and everything it relied on without proof (spec §8.3). It refuses what compiling refuses. */
   ledger(): Ledger {
     if (this.#proof.refused) {
@@ -1263,7 +1418,7 @@ for (const name of [
   "col", "filter", "select", "drop", "rename", "assign", "explode", "sortBy", "limit", "limitBy", "distinct", "distinctValues",
   "valueCounts", "nanToNull", "last", "groupBy", "agg", "resample", "join", "leftJoin", "semiJoin", "antiJoin",
   "asofJoin", "union", "latestBy", "pipe", "final", "tap", "untyped", "typed", "cached", "bind", "expect", "withRoles",
-  "checkCausal", "sql", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "scalar",
+  "checkCausal", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "scalar",
   "stream", "toArrow", "schema", "estimate", "explain", "values", "describe",
 ]) {
   Object.defineProperty(UnopenedTable.prototype, name, {
@@ -1328,7 +1483,7 @@ strict(Fr.prototype, {
   semiJoin: "2 on where nullsEqual expect validate",
   antiJoin: "2 on where nullsEqual expect validate",
   asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", explode: "2 as outer", pipe: 1, final: 0, tap: 1,
-  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, checkCausal: "1 asOf granularity allowLookahead", sql: "1 codec now rewrites", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
+  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, checkCausal: "1 asOf granularity allowLookahead", sql: "1 codec now rewrites", insertInto: "2 columns codec now rewrites settings", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
   collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS}`,
   stream: `1 ${EXEC_OPTS}`, toArrow: `1 ${EXEC_OPTS}`, schema: `1 ${EXEC_OPTS}`, estimate: `1 ${EXEC_OPTS}`,
   explain: `1 ${EXEC_OPTS} indexes`,

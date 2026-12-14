@@ -734,6 +734,55 @@ class Machine {
   }
 
   #builtin(node: Extract<Node, { kind: "builtin" }>, cols: readonly Col[]): Prepared {
+    if (node.name === "coalesce" || node.name === "greatest" || node.name === "least") {
+      const isUntyped = (n: Node): boolean => (n.kind === "param" && n.type === undefined) || (n.kind === "lit" && n.value === null && !n.type);
+      const typed = node.args.filter((a) => !isUntyped(a)).map((a) => this.prepare(a, cols));
+      if (typed.length === 0) return refuse(`${node.name} without any typed argument`);
+      const baseTy = commonBuiltInTyRef(typed.map((p) => p.ty));
+      const parts = node.args.map((a) => {
+        if (a.kind === "lit" && a.value === null && !a.type) return { ty: orNull(baseTy, true), at: () => null } as Prepared;
+        return this.prepare(a, cols, isUntyped(a) ? baseTy : undefined);
+      });
+      const reduced = parts.some((p) => p.reduced === true);
+      const approx = parts.some((p) => p.approx === true);
+      if (node.name === "coalesce") {
+        const outTy = orNull(baseTy, parts.every((p) => p.ty.nullable));
+        return {
+          ty: outTy,
+          reduced,
+          approx,
+          at: (row, group) => {
+            for (const p of parts) {
+              const v = p.at(row, group);
+              if (v !== null) return p.ty.text === baseTy.text ? v : castValue(v, p.ty, baseTy);
+            }
+            return null;
+          },
+        };
+      }
+      const outTy = orNull(baseTy, parts.some((p) => p.ty.nullable));
+      const wantMin = node.name === "least";
+      return {
+        ty: outTy,
+        reduced,
+        approx,
+        at: (row, group) => {
+          const vals: Exclude<Value, null>[] = [];
+          for (const p of parts) {
+            const raw = p.at(row, group);
+            if (raw === null) return null;
+            vals.push((p.ty.text === baseTy.text ? raw : castValue(raw, p.ty, baseTy)) as Exclude<Value, null>);
+          }
+          if (baseTy.kind === "float" && vals.some((v) => typeof v === "number" && Number.isNaN(v))) return NaN;
+          let best = vals[0]!;
+          for (let i = 1; i < vals.length; i++) {
+            const c = this.#compare(vals[i]!, baseTy, best, baseTy, true);
+            if (wantMin ? c < 0 : c > 0) best = vals[i]!;
+          }
+          return best;
+        },
+      };
+    }
     const hay = this.prepare(node.args[0]!, cols);
     switch (node.name) {
       case "str.len":
@@ -1193,7 +1242,263 @@ class Machine {
           },
         };
       }
+      case "str.replace": {
+        if (hay.ty.kind !== "string") return refuse(`str.replace of ${hay.ty.text}`);
+        const find = this.prepare(node.args[1]!, cols);
+        const rep = this.prepare(node.args[2]!, cols);
+        if (find.ty.kind !== "string" || rep.ty.kind !== "string") return refuse("str.replace with non-string");
+        return {
+          ty: orNull(STRING, hay.ty.nullable || find.ty.nullable || rep.ty.nullable),
+          reduced: hay.reduced === true || find.reduced === true || rep.reduced === true,
+          at: (row, group) => {
+            const [s, f, r] = [hay.at(row, group), find.at(row, group), rep.at(row, group)];
+            if (s === null || f === null || r === null) return null;
+            return (f as string) === "" ? s : (s as string).replaceAll(f as string, () => r as string);
+          },
+        };
+      }
+      case "str.trim":
+      case "str.trimLeft":
+      case "str.trimRight": {
+        if (hay.ty.kind !== "string") return refuse(`${node.name} of ${hay.ty.text}`);
+        const re = node.name === "str.trim" ? /^ +| +$/g : node.name === "str.trimLeft" ? /^ +/g : / +$/g;
+        return {
+          ty: orNull(STRING, hay.ty.nullable),
+          reduced: hay.reduced === true,
+          at: (row, group) => ((v) => (v === null ? null : (v as string).replace(re, "")))(hay.at(row, group)),
+        };
+      }
+      case "str.split": {
+        if (hay.ty.kind !== "string") return refuse(`str.split of ${hay.ty.text}`);
+        const sep = this.prepare(node.args[1]!, cols);
+        if (sep.ty.kind !== "string") return refuse(`str.split with ${sep.ty.text}`);
+        return {
+          ty: arrayTy(STRING),
+          reduced: hay.reduced === true || sep.reduced === true,
+          at: (row, group) => {
+            const [s, d] = [hay.at(row, group), sep.at(row, group)];
+            if (s === null || d === null) return [];
+            const delim = d as string;
+            if (delim === "") {
+              return Array.from(new TextEncoder().encode(s as string), (b) => (b < 128 ? String.fromCharCode(b) : "\ufffd"));
+            }
+            return (s as string).split(delim);
+          },
+        };
+      }
+      case "str.match":
+      case "str.extract": {
+        if (hay.ty.kind !== "string") return refuse(`${node.name} of ${hay.ty.text}`);
+        const pat = this.prepare(node.args[1]!, cols);
+        if (pat.ty.kind !== "string") return refuse(`${node.name} with ${pat.ty.text}`);
+        const isMatch = node.name === "str.match";
+        return {
+          ty: orNull(isMatch ? BOOL : STRING, hay.ty.nullable || pat.ty.nullable),
+          reduced: hay.reduced === true || pat.reduced === true,
+          at: (row, group) => {
+            const [s, p] = [hay.at(row, group), pat.at(row, group)];
+            if (s === null || p === null) return null;
+            const re = new RegExp(p as string, "su");
+            if (isMatch) return re.test(s as string);
+            const m = re.exec(s as string);
+            if (!m) return "";
+            return m.length > 1 ? (m[1] ?? "") : m[0]!;
+          },
+        };
+      }
+      case "str.padLeft":
+      case "str.padRight": {
+        if (hay.ty.kind !== "string") return refuse(`${node.name} of ${hay.ty.text}`);
+        const lenP = this.prepare(node.args[1]!, cols);
+        const padP = node.args[2] ? this.prepare(node.args[2]!, cols) : null;
+        const left = node.name === "str.padLeft";
+        return {
+          ty: orNull(STRING, hay.ty.nullable),
+          reduced: hay.reduced === true,
+          at: (row, group) => {
+            const s = hay.at(row, group);
+            if (s === null) return null;
+            const len = Number(lenP.at(row, group) as bigint);
+            const padStr = padP ? (padP.at(row, group) as string) : " ";
+            const chars = [...(s as string)];
+            if (chars.length >= len) return chars.slice(0, len).join("");
+            const padChars = [...padStr];
+            if (padChars.length === 0) return s;
+            const need = len - chars.length;
+            let fill = "";
+            for (let k = 0; k < need; k++) fill += padChars[k % padChars.length]!;
+            return left ? `${fill}${s}` : `${s}${fill}`;
+          },
+        };
+      }
+      case "str.position": {
+        if (hay.ty.kind !== "string") return refuse(`str.position of ${hay.ty.text}`);
+        const needle = this.prepare(node.args[1]!, cols);
+        if (needle.ty.kind !== "string") return refuse(`str.position with ${needle.ty.text}`);
+        return {
+          ty: orNull(UINT64, hay.ty.nullable || needle.ty.nullable),
+          reduced: hay.reduced === true || needle.reduced === true,
+          at: (row, group) => {
+            const [s, n] = [hay.at(row, group), needle.at(row, group)];
+            if (s === null || n === null) return null;
+            const text = s as string;
+            const sub = n as string;
+            if (sub === "") return 1n;
+            const idx = text.indexOf(sub);
+            return idx === -1 ? 0n : BigInt([...text.slice(0, idx)].length + 1);
+          },
+        };
+      }
+      case "dt.floorDate": {
+        if (hay.ty.kind !== "date") return refuse(`dt.floorDate of ${hay.ty.text}`);
+        const step = node.options.every!;
+        return {
+          ty: hay.ty,
+          reduced: hay.reduced === true,
+          at: (row, group) => {
+            const v = hay.at(row, group);
+            if (v === null) return null;
+            let out: bigint;
+            if (step.kind === "fixed") {
+              const stepDays = BigInt(step.ns) / 86_400_000_000_000n;
+              out = floorDiv(v as bigint, stepDays) * stepDays;
+            } else {
+              const { y, m } = ymdFromDays(Number(v as bigint));
+              const months = (y - 1970) * 12 + (m - 1);
+              const snapped = months - (((months % step.months) + step.months) % step.months);
+              const target = addMonthsYMD(1970, 1, 1, snapped);
+              out = BigInt(daysFromYMD(target.y, target.m, 1));
+            }
+            if (!inTimeRange(out, hay.ty)) this.indeterminate.add("time-out-of-range");
+            return out;
+          },
+        };
+      }
+      case "dt.dayOfWeek":
+      case "dt.week":
+      case "dt.quarter": {
+        const partTy = orNull(INT(8, false), hay.ty.nullable);
+        if (hay.ty.kind === "date") {
+          if (node.options.tz !== undefined) return refuse(`${node.name} of ${hay.ty.text} with tz`);
+          return {
+            ty: partTy,
+            reduced: hay.reduced === true,
+            at: (row, group) => {
+              const v = hay.at(row, group);
+              if (v === null) return null;
+              const { y, m, d } = ymdFromDays(Number(v as bigint));
+              if (node.name === "dt.quarter") return BigInt(Math.floor((m - 1) / 3) + 1);
+              const info = isoWeekInfo(y, m, d);
+              return BigInt(node.name === "dt.dayOfWeek" ? info.isoDow : info.isoWeek);
+            },
+          };
+        }
+        if (hay.ty.kind !== "time") return refuse(`${node.name} of ${hay.ty.text}`);
+        const colTz = /\((?:'([^']*)'|\d+, '([^']*)')\)$/.exec(hay.ty.text);
+        const tz = node.options.tz ?? colTz?.[1] ?? colTz?.[2] ?? refuse(`${node.name} of ${hay.ty.text} without a zone`);
+        const per = 10n ** BigInt(hay.ty.scale);
+        return {
+          ty: partTy,
+          reduced: hay.reduced === true,
+          at: (row, group) => {
+            const v = hay.at(row, group);
+            if (v === null) return null;
+            const { y, m, d } = wallParts(floorDiv(v as bigint, per), tz);
+            if (node.name === "dt.quarter") return BigInt(Math.floor((m - 1) / 3) + 1);
+            const info = isoWeekInfo(y, m, d);
+            return BigInt(node.name === "dt.dayOfWeek" ? info.isoDow : info.isoWeek);
+          },
+        };
+      }
+      case "dt.format": {
+        const pat = this.prepare(node.args[1]!, cols);
+        if (pat.ty.kind !== "string") return refuse(`dt.format pattern of ${pat.ty.text}`);
+        if (hay.ty.kind === "date") {
+          if (node.options.tz !== undefined) return refuse(`dt.format of ${hay.ty.text} with tz`);
+          return {
+            ty: orNull(STRING, hay.ty.nullable || pat.ty.nullable),
+            reduced: hay.reduced === true || pat.reduced === true,
+            at: (row, group) => {
+              const [v, p] = [hay.at(row, group), pat.at(row, group)];
+              if (v === null || p === null) return null;
+              const { y, m, d } = ymdFromDays(Number(v as bigint));
+              return formatDateTimeRef(p as string, { y, m, d, h: 0, mi: 0, s: 0 }, 0n, "UTC");
+            },
+          };
+        }
+        if (hay.ty.kind !== "time") return refuse(`dt.format of ${hay.ty.text}`);
+        const colTz = /\((?:'([^']*)'|\d+, '([^']*)')\)$/.exec(hay.ty.text);
+        const tz = node.options.tz ?? colTz?.[1] ?? colTz?.[2] ?? refuse(`dt.format of ${hay.ty.text} without a zone`);
+        const per = 10n ** BigInt(hay.ty.scale);
+        const nsMul = 10n ** BigInt(9 - hay.ty.scale);
+        return {
+          ty: orNull(STRING, hay.ty.nullable || pat.ty.nullable),
+          reduced: hay.reduced === true || pat.reduced === true,
+          at: (row, group) => {
+            const [v, p] = [hay.at(row, group), pat.at(row, group)];
+            if (v === null || p === null) return null;
+            const ticks = v as bigint;
+            const secs = floorDiv(ticks, per);
+            const subNs = (ticks - secs * per) * nsMul;
+            return formatDateTimeRef(p as string, wallParts(secs, tz), subNs, tz);
+          },
+        };
+      }
+      case "dt.parse": {
+        if (hay.ty.kind !== "string") return refuse(`dt.parse of ${hay.ty.text}`);
+        const target = parseType(node.options.type ?? "DateTime64(3, 'UTC')");
+        const colTz = /\((?:'([^']*)'|\d+, '([^']*)')\)$/.exec(target.text);
+        const tz = node.options.tz ?? colTz?.[1] ?? colTz?.[2] ?? "UTC";
+        return {
+          ty: orNull(target, true),
+          reduced: hay.reduced === true,
+          at: (row, group) => {
+            const s = hay.at(row, group);
+            if (s === null) return null;
+            return parseDateTimeRef(s as string, target, tz, node.options.format);
+          },
+        };
+      }
+      case "floor":
+      case "ceil": {
+        if (!numeric(hay.ty)) return refuse(`${node.name} of ${hay.ty.text}`);
+        const isFloor = node.name === "floor";
+        const unit = hay.ty.kind === "decimal" ? 10n ** BigInt(hay.ty.scale) : 1n;
+        return {
+          ty: hay.ty,
+          reduced: hay.reduced === true,
+          approx: hay.approx === true,
+          at: (row, group) => {
+            const v = hay.at(row, group);
+            if (v === null) return null;
+            if (hay.ty.kind === "int") return v;
+            if (hay.ty.kind === "float") return isFloor ? Math.floor(v as number) : Math.ceil(v as number);
+            if (unit === 1n) return v;
+            const x = v as bigint;
+            const q = x / unit;
+            const r = x % unit;
+            return isFloor ? (r < 0n ? (q - 1n) * unit : q * unit) : (r > 0n ? (q + 1n) * unit : q * unit);
+          },
+        };
+      }
+      case "sign": {
+        if (!numeric(hay.ty)) return refuse(`sign of ${hay.ty.text}`);
+        return {
+          ty: orNull(INT(8, true), hay.ty.nullable),
+          reduced: hay.reduced === true,
+          approx: hay.approx === true,
+          at: (row, group) => {
+            const v = hay.at(row, group);
+            if (v === null) return null;
+            if (typeof v === "bigint") return v > 0n ? 1n : v < 0n ? -1n : 0n;
+            const x = v as number;
+            return Number.isNaN(x) || x > 0 ? 1n : x < 0 ? -1n : 0n;
+          },
+        };
+      }
       case "ln":
+      case "log2":
+      case "log10":
       case "exp":
       case "sqrt":
       case "erf":
@@ -1201,6 +1506,8 @@ class Machine {
         if (!numeric(hay.ty)) return refuse(`${node.name} of ${hay.ty.text}`);
         const fn =
           node.name === "ln" ? Math.log
+          : node.name === "log2" ? Math.log2
+          : node.name === "log10" ? Math.log10
           : node.name === "exp" ? Math.exp
           : node.name === "sqrt" ? Math.sqrt
           : node.name === "erf" ? (x: number) => calerf(x, 0)
@@ -1535,7 +1842,7 @@ class Machine {
     const id = (row: Row): string => by.map((key) => this.#identity(key.at(row, null))).join("\u0000");
     const values = new Map<string, Value>();
     // A rank has a value of each row: its partition is looked up for every row, and nothing is kept between them.
-    const ranked = leaves.some((leaf) => /^(rowNumber|rank|denseRank)$/.test(leaf.kernel));
+    const ranked = leaves.some((leaf) => /^(rowNumber|rank|denseRank|ntile|percentRank|cumeDist|nthValue)$/.test(leaf.kernel));
     if (scope.kind === "roll" && scope.frame.kind === "time") {
       const { frame } = scope;
       const on = this.prepare(frame.on, cols);
@@ -1652,7 +1959,10 @@ class Machine {
     // A rank (decision 0073): the row's place among the rows of its partition, in the order a sort gives them (S2), keys tied where
     // they compare equal. rank counts the rows before it, denseRank the distinct places before it; rowNumber is either where the order
     // is total, and among rows that tie the server numbers them in any order.
-    if (node.kernel === "rowNumber" || node.kernel === "rank" || node.kernel === "denseRank") {
+    if (
+      node.kernel === "rowNumber" || node.kernel === "rank" || node.kernel === "denseRank" ||
+      node.kernel === "ntile" || node.kernel === "percentRank" || node.kernel === "cumeDist" || node.kernel === "nthValue"
+    ) {
       const order = (node.options.orderBy ?? refuse(`${node.kernel} with no order, which does not compile (spec §5.3)`)).map((key) => ({ key, by: this.prepare(key.expr, cols) }));
       const compare = (a: readonly Value[], b: readonly Value[]): number => {
         for (let i = 0; i < order.length; i++) {
@@ -1661,15 +1971,48 @@ class Machine {
         }
         return 0;
       };
+      const arg = node.kernel === "nthValue" ? this.prepare(first ?? refuse("nthValue without an argument"), cols) : null;
+      const ty = node.kernel === "percentRank" || node.kernel === "cumeDist" ? FLOAT64 : node.kernel === "nthValue" ? orNull(arg!.ty, true) : UINT64;
       return {
-        ty: UINT64,
+        ty,
         at: (row, group) => {
           if (!row || !group) return refuse("a rank stands outside a window");
           const mine = order.map(({ by }) => by.at(row, null));
-          const before = group.map((other) => order.map(({ by }) => by.at(other, null))).filter((keys) => compare(keys, mine) < 0).sort(compare);
-          if (node.kernel === "denseRank") return BigInt(1 + before.filter((keys, i) => i === 0 || compare(before[i - 1]!, keys) !== 0).length);
-          if (node.kernel === "rowNumber" && group.filter((other) => compare(order.map(({ by }) => by.at(other, null)), mine) === 0).length > 1) this.indeterminate.add("order-ties");
-          return BigInt(1 + before.length);
+          const allKeys = group.map((other) => ({ other, keys: order.map(({ by }) => by.at(other, null)) }));
+          const before = allKeys.filter(({ keys }) => compare(keys, mine) < 0).sort((a, b) => compare(a.keys, b.keys));
+          const equal = allKeys.filter(({ keys }) => compare(keys, mine) === 0);
+          if (node.kernel === "denseRank") return BigInt(1 + before.filter(({ keys }, i) => i === 0 || compare(before[i - 1]!.keys, keys) !== 0).length);
+          if (node.kernel === "rank") return BigInt(1 + before.length);
+          if (node.kernel === "rowNumber") {
+            if (equal.length > 1) this.indeterminate.add("order-ties");
+            return BigInt(1 + before.length);
+          }
+          if (node.kernel === "percentRank") return group.length <= 1 ? 0 : before.length / (group.length - 1);
+          if (node.kernel === "cumeDist") return (before.length + equal.length) / group.length;
+          if (node.kernel === "ntile") {
+            const k = node.options.n!;
+            const N = group.length;
+            const q = Math.floor(N / k);
+            const r = N % k;
+            const cutoff = r * (q + 1);
+            const bucketAt = (idx: number): number => (idx < cutoff ? Math.floor(idx / (q + 1)) + 1 : r + Math.floor((idx - cutoff) / q) + 1);
+            const lo = before.length;
+            const hi = lo + equal.length - 1;
+            if (equal.length > 1 && bucketAt(lo) !== bucketAt(hi)) this.indeterminate.add("order-ties");
+            return BigInt(bucketAt(lo));
+          }
+          const idx = node.options.n! - 1;
+          if (idx >= allKeys.length) return null;
+          const sorted = [...allKeys].sort((a, b) => compare(a.keys, b.keys));
+          const chosenKeys = sorted[idx]!.keys;
+          const tiedAtTarget = sorted.filter((entry) => compare(entry.keys, chosenKeys) === 0);
+          if (tiedAtTarget.length > 1) {
+            const firstId = this.#identity(arg!.at(tiedAtTarget[0]!.other, null));
+            if (tiedAtTarget.some((entry) => this.#identity(arg!.at(entry.other, null)) !== firstId)) {
+              this.indeterminate.add("order-ties");
+            }
+          }
+          return arg!.at(sorted[idx]!.other, null);
         },
       };
     }
@@ -3065,6 +3408,182 @@ function inTimeRange(val: bigint, ty: Ty): boolean {
   const lo = DATE32_MIN * 86400n * per;
   const hi = ty.scale === 9 ? DT64_9_MAX : (DATE32_MAX + 1n) * 86400n * per - 1n;
   return val >= lo && val <= hi;
+}
+
+const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"] as const;
+const MONTH_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
+const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"] as const;
+const DAY_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+
+function isoWeekInfo(y: number, m: number, d: number): { readonly isoYear: number; readonly isoWeek: number; readonly isoDow: number } {
+  const days = daysFromYMD(y, m, d);
+  const isoDow = (((days + 3) % 7) + 7) % 7 + 1;
+  const thuDays = days + (4 - isoDow);
+  const isoYear = ymdFromDays(thuDays).y;
+  const jan1 = daysFromYMD(isoYear, 1, 1);
+  return { isoYear, isoWeek: Math.floor((thuDays - jan1) / 7) + 1, isoDow };
+}
+
+function formatDateTimeRef(pattern: string, w: Wall, subNs: bigint, tz: string): string {
+  const { isoYear, isoWeek, isoDow } = isoWeekInfo(w.y, w.m, w.d);
+  const days = daysFromYMD(w.y, w.m, w.d);
+  const dow0 = (((days + 4) % 7) + 7) % 7;
+  const doy = days - daysFromYMD(w.y, 1, 1) + 1;
+  const h12 = w.h % 12 === 0 ? 12 : w.h % 12;
+  const p2 = (n: number): string => String(n).padStart(2, "0");
+  let out = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch !== "%" || i + 1 >= pattern.length) { out += ch; continue; }
+    const spec = pattern[++i]!;
+    switch (spec) {
+      case "%": out += "%"; break;
+      case "Y": out += w.y < 0 ? `-${String(-w.y).padStart(4, "0")}` : String(w.y).padStart(4, "0"); break;
+      case "y": out += p2(Math.abs(w.y) % 100); break;
+      case "m": out += p2(w.m); break;
+      case "M": out += MONTH_NAMES[w.m - 1]!; break;
+      case "b": case "h": out += MONTH_SHORT[w.m - 1]!; break;
+      case "d": out += p2(w.d); break;
+      case "e": out += String(w.d); break;
+      case "H": out += p2(w.h); break;
+      case "k": out += String(w.h).padStart(2, " "); break;
+      case "I": out += p2(h12); break;
+      case "l": out += String(h12).padStart(2, " "); break;
+      case "p": out += w.h < 12 ? "AM" : "PM"; break;
+      case "i": out += p2(w.mi); break;
+      case "S": case "s": out += p2(w.s); break;
+      case "f": out += String(subNs / 1000n).padStart(6, "0"); break;
+      case "Q": out += String(Math.floor((w.m - 1) / 3) + 1); break;
+      case "u": out += String(isoDow); break;
+      case "w": out += String(dow0); break;
+      case "V": out += p2(isoWeek); break;
+      case "G": out += String(isoYear).padStart(4, "0"); break;
+      case "a": out += DAY_SHORT[dow0]!; break;
+      case "W": out += DAY_NAMES[dow0]!; break;
+      case "j": out += String(doy).padStart(3, "0"); break;
+      case "F": out += `${w.y < 0 ? `-${String(-w.y).padStart(4, "0")}` : String(w.y).padStart(4, "0")}-${p2(w.m)}-${p2(w.d)}`; break;
+      case "T": out += `${p2(w.h)}:${p2(w.mi)}:${p2(w.s)}`; break;
+      case "R": out += `${p2(w.h)}:${p2(w.mi)}`; break;
+      case "Z": out += tz === "UTC" ? "UTC" : tz; break;
+      default: out += `%${spec}`; break;
+    }
+  }
+  return out;
+}
+
+function parseDateTimeRef(text: string, target: Ty, tz: string, format?: string): bigint | null {
+  let y = 1970, m = 1, d = 1, h = 0, mi = 0, s = 0, frac = "";
+  let explicitOffset: bigint | null = null;
+  if (format !== undefined) {
+    let pos = 0;
+    const readInt = (minD: number, maxD: number): number | null => {
+      const slice = text.slice(pos);
+      const m = new RegExp(`^\\d{${minD},${maxD}}`).exec(slice);
+      if (!m) return null;
+      pos += m[0].length;
+      return Number(m[0]);
+    };
+    for (let i = 0; i < format.length; i++) {
+      const ch = format[i]!;
+      if (ch !== "%" || i + 1 >= format.length) {
+        if (text[pos] !== ch) return null;
+        pos++;
+        continue;
+      }
+      const spec = format[++i]!;
+      if (spec === "%") { if (text[pos] !== "%") return null; pos++; continue; }
+      if (spec === "Y") { const v = readInt(4, 4); if (v === null) return null; y = v; }
+      else if (spec === "y") { const v = readInt(2, 2); if (v === null) return null; y = v >= 70 ? 1900 + v : 2000 + v; }
+      else if (spec === "m") { const v = readInt(1, 2); if (v === null) return null; m = v; }
+      else if (spec === "d" || spec === "e") { const v = readInt(1, 2); if (v === null) return null; d = v; }
+      else if (spec === "H") { const v = readInt(1, 2); if (v === null) return null; h = v; }
+      else if (spec === "i") { const v = readInt(1, 2); if (v === null) return null; mi = v; }
+      else if (spec === "S" || spec === "s") { const v = readInt(1, 2); if (v === null) return null; s = v; }
+      else if (spec === "f") {
+        const fm = /^\d{1,9}/.exec(text.slice(pos));
+        if (!fm) return null;
+        frac = fm[0];
+        pos += fm[0].length;
+      } else {
+        return refuse(`unsupported format specifier %${spec} in dt.parse reference`);
+      }
+    }
+    if (pos !== text.length) return null;
+  } else {
+    const trimmed = text.trim();
+    const dm = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T ](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}(?::?\d{2})?)?)?$/.exec(trimmed);
+    if (!dm) return null;
+    y = Number(dm[1]); m = Number(dm[2]); d = Number(dm[3]);
+    h = dm[4] !== undefined ? Number(dm[4]) : 0;
+    mi = dm[5] !== undefined ? Number(dm[5]) : 0;
+    s = dm[6] !== undefined ? Number(dm[6]) : 0;
+    frac = dm[7] ?? "";
+    if (dm[8]) {
+      if (dm[8] === "Z") explicitOffset = 0n;
+      else {
+        const sign = dm[8].startsWith("-") ? -1n : 1n;
+        const clean = dm[8].slice(1).replace(":", "");
+        const oh = BigInt(clean.slice(0, 2));
+        const om = BigInt(clean.slice(2, 4) || "0");
+        if (oh > 23n || om > 59n) return null;
+        explicitOffset = sign * (oh * 3600n + om * 60n);
+      }
+    }
+  }
+  if (m < 1 || m > 12 || d < 1 || d > daysInMonth(y, m) || h > 23 || mi > 59 || s > 59) return null;
+  const utcSecs = explicitOffset !== null ? wallSecs({ y, m, d, h, mi, s }) - explicitOffset : wallToUtc({ y, m, d, h, mi, s }, tz, "shift");
+  if (target.kind === "date") {
+    const wp = wallParts(utcSecs, tz);
+    const days = BigInt(daysFromYMD(wp.y, wp.m, wp.d));
+    return inTimeRange(days, target) ? days : null;
+  }
+  const per = 10n ** BigInt(target.scale);
+  const sub = target.scale === 0 ? 0n : BigInt(frac.padEnd(target.scale, "0").slice(0, target.scale));
+  const ticks = utcSecs * per + sub;
+  return inTimeRange(ticks, target) ? ticks : null;
+}
+
+function commonBuiltInTyRef(tys: readonly Ty[]): Ty {
+  const uniqueTexts = new Set(tys.map((t) => t.text));
+  if (uniqueTexts.size === 1) return orNull(tys[0]!, false);
+  const first = tys[0]!;
+  if (tys.every((t) => t.kind === "date")) {
+    return tys.some((t) => t.text === "Date32") ? parseType("Date32") : parseType("Date");
+  }
+  if (tys.every((t) => t.kind === "time")) {
+    const scale = Math.max(...tys.map((t) => t.scale));
+    let tz: string | undefined;
+    for (const t of tys) {
+      const m = /\((?:'([^']*)'|\d+, '([^']*)')\)$/.exec(t.text);
+      if (m) { tz = m[1] ?? m[2]; break; }
+    }
+    return scale === 0 && !tys.some((t) => t.text.startsWith("DateTime64"))
+      ? parseType(tz ? `DateTime('${tz}')` : "DateTime")
+      : parseType(`DateTime64(${scale}${tz ? `, '${tz}'` : ""})`);
+  }
+  if (tys.every((t) => t.kind === "string")) return STRING;
+  if (tys.some((t) => t.kind === "float") && tys.every((t) => t.kind === "float" || t.kind === "int")) {
+    const f64 = tys.some((t) => (t.kind === "float" && t.bits === 64) || (t.kind === "int" && t.bits >= 32));
+    return parseType(f64 ? "Float64" : "Float32");
+  }
+  if (tys.some((t) => t.kind === "decimal") && tys.every((t) => t.kind === "decimal" || t.kind === "int")) {
+    const scale = Math.max(...tys.map((t) => t.scale));
+    const hasWide = tys.some((t) => t.bits > 38 || (t.kind === "int" && t.bits >= 64));
+    const prec = Math.max(...tys.map((t) => (t.kind === "decimal" ? t.bits : 0)), hasWide ? 38 : 18);
+    return parseType(`Decimal(${prec > 38 ? 76 : prec > 18 ? 38 : 18}, ${scale})`);
+  }
+  if (tys.every((t) => t.kind === "int")) {
+    const signed = tys.some((t) => t.signed);
+    let maxS = 0, maxU = 0;
+    for (const t of tys) {
+      if (t.signed) maxS = Math.max(maxS, t.bits);
+      else maxU = Math.max(maxU, t.bits);
+    }
+    if (!signed) return INT(maxU, false);
+    const bits = maxU >= maxS ? Math.min(256, maxU * 2) : maxS;
+    return INT(Math.max(maxS, bits), true);
+  }
+  return refuse(`cannot unify types ${tys.map((t) => t.text).join(", ")} in reference interpreter (${first.text})`);
 }
 
 function bucketMapper(

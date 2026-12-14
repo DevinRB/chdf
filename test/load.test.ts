@@ -500,7 +500,12 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   // A type has a widest size: each widen is cast back, so the depth is not bounded by the sizes.
   widen: [{ from: "i", nest: (e) => e.widen().cast(t.Int32) }],
   round: [{ from: "f", nest: (e) => e.round(2) }, { from: "d", nest: (e) => e.round(2) }, { from: "i", nest: (e) => e.round(-1) }],
+  floor: [{ from: "f", nest: (e) => e.floor() }, { from: "d", nest: (e) => e.floor() }],
+  ceil: [{ from: "f", nest: (e) => e.ceil() }, { from: "d", nest: (e) => e.ceil() }],
+  sign: [{ from: "f", nest: (e) => e.sign() }, { from: "d", nest: (e) => e.sign() }],
   ln: [{ from: "f", nest: (e) => e.ln() }],
+  log2: [{ from: "f", nest: (e) => e.log2() }],
+  log10: [{ from: "f", nest: (e) => e.log10() }],
   exp: [{ from: "f", nest: (e) => e.exp() }],
   sqrt: [{ from: "f", nest: (e) => e.sqrt() }],
   erf: [{ from: "f", nest: (e) => e.erf() }],
@@ -524,6 +529,7 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   isNull: [{ from: "nb", nest: (e) => e.isNull() }, { from: "nb", nest: (e) => e.isNull().isIn([]) }],
   notNull: [{ from: "nb", nest: (e) => e.notNull() }],
   fillNull: [{ from: "nf", nest: (e, r) => e.fillNull(r.nf) }, { from: "nf", nest: (e) => e.fillNull(0).nanToNull() }, argument("nf", (e, r) => r.nf.fillNull(e))],
+  coalesce: [{ from: "nf", nest: (e, r) => e.coalesce(r.nf, 0).nanToNull() }, argument("nf", (e, r) => r.nf.coalesce(e, r.nf))],
   nanToNull: [{ from: "nf", nest: (e) => e.nanToNull().fillNull(0) }],
   // A test of a number is a Bool, which a cast brings back to a number.
   isNaN: [{ from: "f", nest: (e) => e.isNaN().cast(t.Float64) }],
@@ -532,10 +538,34 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   le: [{ from: "f", nest: (e, r) => e.le(r.f).cast(t.Float64) }, argument("f", (e, r) => r.f.le(e).cast(t.Float64))],
   lt: [{ from: "f", nest: (e, r) => e.lt(r.f).cast(t.Float64) }, argument("f", (e, r) => r.f.lt(e).cast(t.Float64))],
   between: [{ from: "f", nest: (e) => e.between(0, 1).cast(t.Float64) }],
+  greatest: [
+    { from: "f", nest: (e, r) => e.greatest(r.f) },
+    { from: "nf", nest: (e, r) => e.greatest(r.nf) },
+    { from: "d", nest: (e, r) => e.greatest(r.d) },
+    argument("f", (e, r) => r.f.greatest(e)),
+    argument("nf", (e, r) => r.nf.greatest(e)),
+    argument("d", (e, r) => r.d.greatest(e)),
+  ],
+  least: [
+    { from: "f", nest: (e, r) => e.least(r.f) },
+    { from: "nf", nest: (e, r) => e.least(r.nf) },
+    { from: "d", nest: (e, r) => e.least(r.d) },
+    argument("f", (e, r) => r.f.least(e)),
+    argument("nf", (e, r) => r.nf.least(e)),
+    argument("d", (e, r) => r.d.least(e)),
+  ],
   plus: [{ from: "day", nest: (e) => e.plus("1d") }, { from: "at", nest: (e) => e.plus("1h") }],
   minus: [{ from: "day", nest: (e) => e.minus("1d") }, { from: "at", nest: (e) => e.minus("1h") }],
-  dt: [{ from: "at", nest: (e) => e.dt.floor("1h") }],
-  str: [{ from: "s", nest: (e) => e.str.lower() }, { from: "s", nest: (e) => e.str.slice(1, 3) }, { from: "s", nest: (e) => e.str.concat("-") }],
+  dt: [
+    { from: "at", nest: (e) => e.dt.floor("1h") },
+    { from: "at", nest: (e, r) => e.dt.format("%Y-%m-%dT%H:%M:%SZ", { tz: "UTC" }).dt.parse({ format: "%Y-%m-%dT%H:%M:%SZ", type: t.DateTime("UTC"), tz: "UTC" }).fillNull(r.at) },
+  ],
+  str: [
+    { from: "s", nest: (e) => e.str.lower() },
+    { from: "s", nest: (e) => e.str.slice(1, 3) },
+    { from: "s", nest: (e) => e.str.concat("-") },
+    { from: "s", nest: (e) => e.str.replace("a", "b").str.trim().str.padLeft(5, "0") },
+  ],
   bytes: [{ from: "s", nest: (e) => e.bytes.slice(1, 3) }],
   arr: [{ from: "a", nest: (e) => e.arr.map((x: any) => x.add(1)) }, { from: "a", nest: (e) => e.arr.filter((x: any) => x.gt(1)) }, { from: "a", nest: (e) => e.arr.distinct() }, { from: "a", nest: (e) => e.arr.sort() }],
   jsonPath: [{ from: "s", nest: (e) => e.jsonPath("a", t.String) }],
@@ -549,7 +579,7 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
  * masked, a fallback guarded): each has a recipe on the argument side as well, or the reason it cannot. The guide's data does not say
  * which operators these are, so they are named here, and checked against its names.
  */
-const TAKES_EXPRESSION = ["add", "sub", "mul", "div", "mod", "floordiv", "pow", "and", "or", "eq", "ne", "ge", "gt", "le", "lt", "fillNull", "between", "inRange"] as const;
+const TAKES_EXPRESSION = ["add", "sub", "mul", "div", "mod", "floordiv", "pow", "and", "or", "eq", "ne", "ge", "gt", "le", "lt", "fillNull", "coalesce", "between", "greatest", "least", "inRange"] as const;
 const ARGUMENT_NOT_NESTED: Readonly<Record<string, string>> = {
   between: "its bounds are literals or parameters, never an expression",
   inRange: "an expression bound is a date or a time, and the result is a Bool, which no operator turns back into either",

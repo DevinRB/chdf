@@ -1,0 +1,32 @@
+-- issue-triage-extract: For open issues, what cleaned title tag, word count, creation quarter/week/day, formatted close date, and coalesced timestamp do they have?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(state.eq('open':Enum8('open' = 1, 'closed' = 2)))
+--     .select(issue_code: number.cast(String).str.padLeft(4:Int64, 0:String), tag: title.str.trim().str.extract('^([A-Za-z0-9_-]+):':String), clean_title: title.str.trim().str.replace(':':String, ' -':String), words: title.str.trim().str.split(' ':String).arr.len(), colon_pos: title.str.position(':':String), quarter: created_at.dt.quarter(tz: 'UTC'), iso_week: created_at.dt.week(tz: 'UTC'), dow: created_at.dt.dayOfWeek(tz: 'UTC'), created_day: created_at.dt.format('%Y-%m-%d':String, tz: 'UTC'), resolved_at: closed_at.coalesce(updated_at))
+--     .sortBy(issue_code.asc())
+-- plan 318f466320818c329a3f4fe255ff647c
+SELECT leftPadUTF8(toString(_chdf_0.`number`), {_chdf_p1:Int64}, {_chdf_p2:String}) AS `issue_code`, extract(trimBoth(_chdf_0.`title`), {_chdf_p3:String}) AS `tag`, replaceAll(trimBoth(_chdf_0.`title`), {_chdf_p4:String}, {_chdf_p5:String}) AS `clean_title`, length(splitByString({_chdf_p6:String}, trimBoth(_chdf_0.`title`))) AS `words`, positionUTF8(_chdf_0.`title`, {_chdf_p4:String}) AS `colon_pos`, toQuarter(_chdf_0.`created_at`, {_chdf_p7:String}) AS `quarter`, toISOWeek(_chdf_0.`created_at`, {_chdf_p7:String}) AS `iso_week`, toDayOfWeek(_chdf_0.`created_at`, 0, {_chdf_p7:String}) AS `dow`, formatDateTime(_chdf_0.`created_at`, {_chdf_p8:String}, {_chdf_p7:String}) AS `created_day`, coalesce(_chdf_0.`closed_at`, _chdf_0.`updated_at`) AS `resolved_at` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) ORDER BY leftPadUTF8(toString(_chdf_0.`number`), {_chdf_p1:Int64}, {_chdf_p2:String}) ASC NULLS LAST
+-- _chdf_p0 String = "open"
+-- _chdf_p1 Int64 = "4"
+-- _chdf_p2 String = "0"
+-- _chdf_p3 String = "^([A-Za-z0-9_-]+):"
+-- _chdf_p4 String = ":"
+-- _chdf_p5 String = " -"
+-- _chdf_p6 String = " "
+-- _chdf_p7 String = "UTC"
+-- _chdf_p8 String = "%Y-%m-%d"
+-- on the fixture:
+--   issue_code	tag	clean_title	words	colon_pos	quarter	iso_week	dow	created_day	resolved_at
+--   0003	E1	E1 - Namespaces and completion	4	3	4	47	5	2026-11-20	2026-11-21 12:00:00
+--   0004	E2	E2 - Codecs	2	3	4	47	5	2026-11-20	2026-11-20 12:00:00
+--   0005	E7	E7 - Plan hash	3	3	4	47	5	2026-11-20	2026-11-20 12:00:00
+--   0006	A1	A1 - Canonical values	3	3	4	47	5	2026-11-20	2026-11-20 12:00:00
+--   0007	A2	A2 - Plan nodes and loadPlan	5	3	4	47	5	2026-11-20	2026-11-20 12:00:00
+--   0008	A6	A6 - Pass 1, bind and type	6	3	4	47	5	2026-11-20	2026-11-20 12:00:00
+--   0009		No verb for the time between two instants	8	0	4	47	5	2026-11-20	2026-11-20 12:00:00
+--   0011		Choose a licence	3	0	4	47	5	2026-11-20	2026-11-20 12:00:00
+--   0017	E3	E3 - The type table	4	3	4	47	5	2026-11-20	2026-11-21 12:00:00
+--   0019	E4	E4 - Wire formats	3	3	4	47	5	2026-11-20	2026-11-20 12:00:00
+--   0021	A7	A7 - Pass 2, lower	4	3	4	47	5	2026-11-20	2026-11-20 12:00:00

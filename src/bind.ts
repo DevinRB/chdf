@@ -16,7 +16,7 @@ import type { Advisory, Builtin, Codec, ColumnOrigin, Duration, FixedDuration, T
 import { BUILTIN_BIND, builtinKeyEffect, hasBuiltin } from "./builtins.ts";
 import { attachErrorLocation, ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
-import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, count, noNaN, nodeType, ranking, rawFrom, serverCall, stringTest, when, widenedType, zoneOf, type Grain, type Node } from "./expr.ts";
+import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, count, noNaN, nodeType, nthValue, ranking, rawFrom, serverCall, stringTest, when, widenedType, zoneOf, type Grain, type Node } from "./expr.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { asofPicksUnique, ledgerOf, limitByTotal, limitTotal, meets, picksUnique } from "./evidence.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf, runWithBinderLocation } from "./frame.ts";
@@ -47,9 +47,9 @@ const INT64_MAX = 9_223_372_036_854_775_807n;
 const INT128_MAX = (1n << 127n) - 1n;
 const durationText = (d: Duration): string => (d.kind === "calendar" ? `${d.months}mo` : `${d.ns}ns`);
 /** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
-const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg|first|last|ewm|rowNumber|rank|denseRank)$/;
+const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg|first|last|ewm|rowNumber|rank|denseRank|ntile|percentRank|cumeDist|nthValue)$/;
 /** The options a lowered kernel may carry (including `approx` on nunique and quantile, S11). */
-const OPTIONS = /^(p|ddof|minCount|orderBy|halflife|approx)$/;
+const OPTIONS = /^(p|ddof|minCount|n|orderBy|halflife|approx)$/;
 /**
  * The established cells of scope `none` (spec §5.3): `ok`, or an error with its code, from spec/data/cells.json, which is generated
  * from reductions.json. A reduction whose cell is not established refuses by name, whatever the printer could write, until a run of
@@ -880,11 +880,19 @@ class Binder {
         // The condition first: it is written first.
         const where = node.where && this.#at(["where"], () => this.ex(node.where!, c, true));
         const [arg, other] = node.args.map((part, i) => this.#at(["args", i], () => ex(part)));
-        const { p, ddof, minCount, orderBy, halflife, approx } = node.options;
+        const { p, ddof, minCount, n, orderBy, halflife, approx } = node.options;
         // An order, where one was written: it is held to the frame's uniqueness evidence before any lowering is (S1).
         const order = orderBy && { orderBy: orderBy.map((key, i) => ({ by: this.#at(["options", "orderBy", i, "expr"], () => ex(key.expr)), dir: key.dir, nulls: key.nulls, ...(key.collate === undefined ? {} : { collate: key.collate }) })) };
         const made =
-          RANKED.test(node.kernel) ? ranking(node.kernel as "rank", order)
+          node.kernel === "ntile" ? ranking("ntile", order, n)
+          : node.kernel === "nthValue" ? (() => {
+            if (!arg) return fail("E-TYPE", "nthValue() requires an expression argument.");
+            if (arg.rt.kind !== "any" && !SCALAR_KIND.test(arg.rt.kind)) {
+              return notYet(`Compiling nthValue() on non-scalar ${arg.rt.text || arg.rt.kind}`);
+            }
+            return nthValue(arg, n, order);
+          })()
+          : RANKED.test(node.kernel) ? ranking(node.kernel as "rank", order)
           : !arg ? count()
           : node.kernel === "first" || node.kernel === "last" ? arg[node.kernel](order)
           : node.kernel === "ewm" ? arg.ewm({ halflife: halflife && "rows" in halflife ? { rows: halflife.rows } : `${halflife!.ns}ns`, ...order })

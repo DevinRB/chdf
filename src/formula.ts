@@ -12,7 +12,7 @@
 
 import { ident } from "./classify.ts";
 import { ChdfError, fail, nearest } from "./errors.ts";
-import { BUILTINS, Ex, NOW, Placeholder, attachDeferred, count, defer, interpolated, isBool, isDeferred, lit, nullLit, resolveDeferred, serverCall, type FormulaScope, type Grain } from "./expr.ts";
+import { BUILTINS, Ex, NOW, Placeholder, attachDeferred, count, defer, interpolated, isBool, isDeferred, lit, multiBuiltin, nullLit, resolveDeferred, serverCall, type FormulaScope, type Grain } from "./expr.ts";
 import { MAX_DEPTH } from "./load.ts";
 import { ANY, BOOL, nullable, t } from "./types.ts";
 
@@ -336,11 +336,12 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
           if (args.length !== 1) return fail("E-TYPE", `${node.name} takes one expression in a formula (spec §5.4).`);
           return (alone(args[0]!, `The argument of ${node.name}`) as unknown as Methods)[node.name]!();
         }
+        const isNullPart = (p: Part): boolean => !(p instanceof Ex) && p.text === undefined && p.value === null;
         if (node.name === "fillNull") {
           if (args.length !== 2) return fail("E-TYPE", "fillNull takes an expression and a fallback value in a formula: fillNull(x, 0) (spec §5.4).");
           const a0 = args[0]!, fb = args[1]!;
-          const a0Null = !(a0 instanceof Ex) && a0.text === undefined && a0.value === null;
-          const fbNull = !(fb instanceof Ex) && fb.text === undefined && fb.value === null;
+          const a0Null = isNullPart(a0);
+          const fbNull = isNullPart(fb);
           if (a0Null && fbNull) return fail("E-TYPE", "NULL in fillNull requires an explicit type (S23). Write lit(null, type).");
           if (a0Null) {
             const right = alone(fb, "The second argument of fillNull");
@@ -353,6 +354,12 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
             return target.fillNull(nullLit(target.rt, "lit"));
           }
           return target.fillNull(fb instanceof Ex ? fb : valueOf(fb, target));
+        }
+        if (node.name === "coalesce" || node.name === "greatest" || node.name === "least") {
+          const firstEx = args.find((a): a is Ex => a instanceof Ex);
+          if (!firstEx) return fail("E-TYPE", `${node.name}() requires at least one column or expression argument.`);
+          const mapped = args.map((arg) => (arg instanceof Ex ? arg : isNullPart(arg) ? null : valueOf(arg, firstEx)));
+          return multiBuiltin(node.name, mapped);
         }
         const name = node.name as keyof typeof BUILTINS;
         if (name === "arr.map" || name === "arr.filter" || name === "arr.exists" || name === "arr.all") return fail("E-TYPE", `${name} requires a callback function, which cannot be written inside a formula (spec §5.4).`, { suggestion: `Call it on the expression instead: expr\`xs\`.${name}((x) => ...).` });
@@ -373,8 +380,16 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
           if (name === "str.concat" && v === null) return nullLit(t.String.rt, "lit");
           return v;
         });
-        // A built-in's zone is its last argument, where it takes one: dt.floor(ts, '1h', 'UTC'), dt.year(ts, 'UTC').
-        const before = name === "dt.floor" ? 1 : 0;
+        if (name === "dt.parse") {
+          const [tzArg, formatArg] = given;
+          const opts = {
+            ...(tzArg !== undefined ? { tz: tzArg } : {}),
+            ...(formatArg !== undefined ? { format: formatArg } : {}),
+          };
+          return Object.keys(opts).length ? (on[space!]![method!]!(opts)) : (on[space!]![method!]!());
+        }
+        // A built-in's zone is its last argument, where it takes one: dt.floor(ts, '1h', 'UTC'), dt.year(ts, 'UTC'), dt.format(ts, fmt, 'UTC').
+        const before = name === "dt.floor" || name === "dt.format" ? 1 : 0;
         const call = BUILTINS[name].options.includes("tz") && given.length > before ? [...given.slice(0, before), { tz: given[before] }, ...given.slice(before + 1)] : given;
         return (space ? on[space]! : (on as unknown as Methods))[method]!(...call);
       }

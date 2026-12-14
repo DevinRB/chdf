@@ -11,7 +11,7 @@
 // (tools/browsers.ts) and with the network, the clock, randomness, timers and
 // storage taken away (test/builders.ts, L10).
 
-import { aggFn, ago, asc, build, catalog, count, denseRank, desc, dictGet, expr, fn, law, lit, now, param, rank, rolesOf, rowNumber, sql, t, tableRef, when, where, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
+import { aggFn, ago, asc, build, catalog, coalesce, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, now, nthValue, ntile, param, percentRank, rank, rolesOf, rowNumber, sql, t, tableRef, when, where, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
 
 export const probe = tableRef("probe", "probe", {
   n: t.UInt32,
@@ -95,6 +95,10 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   rowNumber: inOrder(() => rowNumber().over({ by: "s" })),
   rank: column(() => rank({ orderBy: [{ by: "x", dir: "desc", nulls: "first" }] }).over()),
   denseRank: column(() => denseRank({ orderBy: ["s", "n"] }).over({ by: "e" })),
+  ntile: column(() => ntile(4, { orderBy: ["s", "n"] }).over({ by: "e" })),
+  percentRank: column(() => percentRank({ orderBy: "x" }).over({ by: "e" })),
+  cumeDist: column(() => cumeDist({ orderBy: "x" }).over({ by: "e" })),
+  nthValue: column((r) => nthValue(r.n, 2, { orderBy: "ts" }).over({ by: "e" })),
   asc: () => probe.sortBy(asc("n")),
   desc: () => probe.sortBy(desc("n", { nulls: "first" })),
   catalog: () => catalog<Listed>(snapshot).db.probe.listed.filter((r) => [r.e.is.up, r.s.is.a]),
@@ -122,6 +126,9 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   now: criterion((r) => r.ts.lt(now())),
   when: column((r) => when([[r.n.gt(1), r.s]], "few")),
   dictGet: () => model.db.probe.listed.select((r) => ({ label: dictGet("probe.labels", "label", r.n, { orNull: true }) })),
+  coalesce: column((r) => coalesce(r.q, r.x, 0)),
+  greatest: column((r) => greatest(r.x, r.n, 0)),
+  least: column((r) => least(r.x, r.n, 100)),
   // Formula surface (spec §5.4, decisions 0059, 0081): reductions inside expr and predicate-typed where.
   expr: () => probe.groupBy("s").agg({ v: expr`sum(n) / count()` }),
   where: () => probe.filter(where`n > 1 and str.lower(s) = 'a'`),
@@ -198,6 +205,11 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
     frame.sql();
     return frame;
   },
+  "Frame.insertInto": () => {
+    const frame = probe.select("n", "s");
+    frame.insertInto({ database: "probe", table: "target" });
+    return frame;
+  },
   // A value outside a declared list compiles, and is advised (S25).
   "Frame.advise": () => {
     const frame = model.db.probe.listed.filter((r) => r.s.eq("c"));
@@ -220,6 +232,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "CoreOps.isNull": criterion((r) => r.q.isNull()),
   "CoreOps.notNull": criterion((r) => r.q.notNull()),
   "CoreOps.fillNull": column((r) => r.q.fillNull(0)),
+  "CoreOps.coalesce": column((r) => r.q.coalesce(r.x, 0)),
   "CoreOps.cast": column((r) => r.n.cast(t.Nullable(t.Float64))),
   "CoreOps.as": column((r) => r.s.as(t.UUID)),
   "OrderOps.lt": criterion((r) => r.n.lt(1)),
@@ -227,6 +240,8 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "OrderOps.gt": criterion((r) => r.n.gt(1)),
   "OrderOps.ge": criterion((r) => r.n.ge(1)),
   "OrderOps.between": criterion((r) => r.n.between(1, 9)),
+  "OrderOps.greatest": column((r) => r.x.greatest(0, r.n)),
+  "OrderOps.least": column((r) => r.x.least(100, r.n)),
   "SortOps.asc": () => probe.sortBy((r) => r.n.asc()),
   "SortOps.desc": () => probe.sortBy((r) => r.n.desc({ nulls: "first" })),
   "NumericOps.add": column((r) => r.n.add(1)),
@@ -240,7 +255,12 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "NumericOps.abs": column((r) => r.x.abs()),
   "NumericOps.widen": column((r) => r.n.widen()),
   "NumericOps.round": column((r) => r.x.round(2)),
+  "NumericOps.floor": column((r) => r.x.floor()),
+  "NumericOps.ceil": column((r) => r.x.ceil()),
+  "NumericOps.sign": column((r) => r.x.sign()),
   "NumericOps.ln": column((r) => r.x.ln()),
+  "NumericOps.log2": column((r) => r.x.log2()),
+  "NumericOps.log10": column((r) => r.x.log10()),
   "NumericOps.exp": column((r) => r.x.exp()),
   "NumericOps.sqrt": column((r) => r.x.sqrt()),
   "NumericOps.erf": column((r) => r.x.erf()),
@@ -262,8 +282,19 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "StringAccessors.str.endsWith": criterion((r) => r.s.str.endsWith("z")),
   "StringAccessors.str.like": criterion((r) => r.s.str.like("a_%")),
   "StringAccessors.str.concat": () => probe.select((r) => ({ a: lit("#", t.String).str.concat(r.s), b: r.s.str.concat("-", "ok") })),
+  "StringAccessors.str.replace": column((r) => r.s.str.replace("a", "b")),
+  "StringAccessors.str.trim": column((r) => r.s.str.trim()),
+  "StringAccessors.str.trimLeft": column((r) => r.s.str.trimLeft()),
+  "StringAccessors.str.trimRight": column((r) => r.s.str.trimRight()),
+  "StringAccessors.str.split": column((r) => r.s.str.split(",")),
+  "StringAccessors.str.match": criterion((r) => r.s.str.match("^a")),
+  "StringAccessors.str.extract": column((r) => r.s.str.extract("(a+)")),
+  "StringAccessors.str.padLeft": column((r) => r.s.str.padLeft(5, "0")),
+  "StringAccessors.str.padRight": column((r) => r.s.str.padRight(5, " ")),
+  "StringAccessors.str.position": column((r) => r.s.str.position("a")),
   "StringAccessors.bytes.len": column((r) => r.s.bytes.len()),
   "StringAccessors.bytes.slice": column((r) => r.s.bytes.slice(1)),
+  "StringAccessors.dt.parse": column((r) => r.s.dt.parse({ tz: "UTC" })),
   "TimeAccessors.plus": column((r) => r.ts.plus("5ms")),
   "TimeAccessors.minus": column((r) => r.ts.minus("1mo")),
   "TimeAccessors.dt.floor": column((r) => r.ts.dt.floor("1d", { tz: "Europe/Paris" })),
@@ -271,17 +302,26 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "TimeAccessors.dt.year": column((r) => r.ts.dt.year({ tz: "Europe/Paris" })),
   "TimeAccessors.dt.month": column((r) => r.ts.dt.month({ tz: "UTC" })),
   "TimeAccessors.dt.day": column((r) => r.ts.dt.day()),
+  "TimeAccessors.dt.dayOfWeek": column((r) => r.ts.dt.dayOfWeek({ tz: "UTC" })),
+  "TimeAccessors.dt.week": column((r) => r.ts.dt.week({ tz: "UTC" })),
+  "TimeAccessors.dt.quarter": column((r) => r.ts.dt.quarter({ tz: "UTC" })),
   "TimeAccessors.dt.hour": column((r) => r.ts.dt.hour()),
   "TimeAccessors.dt.minute": column((r) => r.ts.dt.minute()),
   "TimeAccessors.dt.second": column((r) => r.ts.dt.second()),
+  "TimeAccessors.dt.format": column((r) => r.ts.dt.format("%Y-%m-%d", { tz: "UTC" })),
   // A Date's own (decisions/0037, 0069, 0085): no time of day, and dt.floor over calendar dates from 1970-01-01.
   "DateAccessors.plus": column((r) => r.d.plus("3d")),
   "DateAccessors.minus": column((r) => r.d.minus("1mo")),
   "DateAccessors.dt.floor": column((r) => r.d.dt.floor("1w")),
+  "DateAccessors.dt.floorDate": column((r) => r.d.dt.floorDate("1mo")),
   "DateAccessors.dt.diff": column((r) => r.d.dt.diff("2026-01-01", "d")),
   "DateAccessors.dt.year": column((r) => r.d.dt.year()),
   "DateAccessors.dt.month": column((r) => r.d.dt.month()),
   "DateAccessors.dt.day": column((r) => r.d.dt.day()),
+  "DateAccessors.dt.dayOfWeek": column((r) => r.d.dt.dayOfWeek()),
+  "DateAccessors.dt.week": column((r) => r.d.dt.week()),
+  "DateAccessors.dt.quarter": column((r) => r.d.dt.quarter()),
+  "DateAccessors.dt.format": column((r) => r.d.dt.format("%Y-%m-%d")),
   "ArrayAccessors.arr.len": column((r) => r.a.arr.len()),
   "ArrayAccessors.arr.at": column((r) => r.a.arr.at(-1)),
   "ArrayAccessors.arr.contains": criterion((r) => r.a.arr.contains(3)),

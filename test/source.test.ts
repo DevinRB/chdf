@@ -209,7 +209,7 @@ test("§5.4 [fixture]: spec/source.ebnf and parseSource agree on every corpus ca
   assert.deepEqual([listed("binary").length, listed("unary").length], [BINARY.length, UNARY.length]);
   // A rank is a call, as count() is (decision 0073), and every other kernel a method.
   assert.deepEqual(listed("reduction"), Object.keys(KERNELS).filter((kernel) => !RANKED.test(kernel)));
-  assert.deepEqual(listed("call").filter((name) => name.endsWith("(")).slice(0, 4), ["count(", ...Object.keys(KERNELS).filter((kernel) => RANKED.test(kernel)).map((kernel) => `${kernel}(`)]);
+  assert.deepEqual(listed("call").filter((name) => name.endsWith("(")).slice(0, 8), ["count(", ...Object.keys(KERNELS).filter((kernel) => RANKED.test(kernel)).map((kernel) => `${kernel}(`)]);
   for (const [rule, read] of [["binary", "bin"], ["unary", "unary"]] as const) {
     for (const op of listed(rule)) {
       const plan = parseSource(`chdf 0.5.0\nscan(a, b).select(v: x.${op}(${rule === "binary" ? "y" : ""}))`, TRUSTED) as unknown as { root: { exprs: [string, { kind: string }][] } };

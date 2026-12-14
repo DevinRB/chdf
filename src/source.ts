@@ -201,7 +201,12 @@ function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set())
     }
     case "agg": {
       const [receiver, ...rest] = node["args"] as Json[];
-      const made = receiver === undefined ? `${node["kernel"]}(${options(node["options"] as Obj, d)})` : `${ex(receiver)}.${node["kernel"]}(${args(...rest.map((part) => ex(part)), options(node["options"] as Obj, d))})`;
+      const made =
+        node["kernel"] === "nthValue"
+          ? `nthValue(${args(...(node["args"] as Json[]).map((part) => ex(part)), options(node["options"] as Obj, d))})`
+          : receiver === undefined
+            ? `${node["kernel"]}(${options(node["options"] as Obj, d)})`
+            : `${ex(receiver)}.${node["kernel"]}(${args(...rest.map((part) => ex(part)), options(node["options"] as Obj, d))})`;
       return `${made}${node["where"] !== null ? `.where(${ex(node["where"]!)})` : ""}${node["distinct"] ? ".distinct()" : ""}`;
     }
     case "window": return `${ex(node["body"]!)}.window(${ex(node["scope"]!)})`;
@@ -289,9 +294,10 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
     do {
       space();
       const from = i;
-      // A name then a colon is a named argument; anything else is a value.
+      const unquoted = source[i] !== "`" && source[i] !== "'";
+      // A non-reserved name then a colon is a named argument; unquoted `null:Type` is a typed NULL value.
       const key = source[i] === "`" ? quoted("`") : source[i] === "'" && close === "}" ? quoted("'") : word();
-      if (key !== undefined && eat(":")) out.push({ name: key, value: value() });
+      if (key !== undefined && !(unquoted && close !== "}" && RESERVED.has(key)) && eat(":")) out.push({ name: key, value: value() });
       else {
         i = from;
         out.push({ value: value() });
@@ -424,7 +430,15 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
         }
         case "rawQuery":
           return { kind: "rawQuery", parts: positional(given, "rawQuery").map(json) };
-        case "count": case "rowNumber": case "rank": case "denseRank": return { kind: "agg", kernel: text, args: [], options: record(given, text), where: null, distinct: false };
+        case "count": case "rowNumber": case "rank": case "denseRank": case "ntile": case "percentRank": case "cumeDist":
+          return { kind: "agg", kernel: text, args: [], options: record(given, text), where: null, distinct: false };
+        case "nthValue": {
+          const [target, ...rest] = given;
+          if (!target || target.name !== undefined || rest.some((arg) => arg.name === undefined)) {
+            return refuse("nthValue() requires a positional expression followed by named options");
+          }
+          return { kind: "agg", kernel: "nthValue", args: [json(target.value)], options: record(rest, text), where: null, distinct: false };
+        }
         case "ago": {
           // A date in a zone, where it says: the first that begins at or after the instant (decision 0069).
           const date = given[given.length - 1]?.name === "date" ? given[given.length - 1] : undefined;

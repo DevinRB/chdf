@@ -45,9 +45,20 @@ const CASES: Record<Builtin, BuiltinCase> = {
   "str.endsWith": { build: (r) => r.s.str.endsWith("a"), keyCol: "s", expectedKeyEffect: "wrapped", refSupported: true },
   "str.like": { build: (r) => r.s.str.like("a%"), keyCol: "s", expectedKeyEffect: "wrapped", refSupported: true },
   "str.concat": { build: (r) => r.s.str.concat("-", r.s2), refSupported: true },
+  "str.replace": { build: (r) => r.s.str.replace("a", "z"), refSupported: true },
+  "str.trim": { build: (r) => r.s.str.trim(), refSupported: true },
+  "str.trimLeft": { build: (r) => r.s.str.trimLeft(), refSupported: true },
+  "str.trimRight": { build: (r) => r.s.str.trimRight(), refSupported: true },
+  "str.split": { build: (r) => r.s.str.split(","), refSupported: true },
+  "str.match": { build: (r) => r.s.str.match("^a"), keyCol: "s", expectedKeyEffect: "wrapped", refSupported: true },
+  "str.extract": { build: (r) => r.s.str.extract("(a)"), refSupported: true },
+  "str.padLeft": { build: (r) => r.s.str.padLeft(4, "0"), refSupported: true },
+  "str.padRight": { build: (r) => r.s.str.padRight(4, "_"), refSupported: true },
+  "str.position": { build: (r) => r.s.str.position("b"), refSupported: true },
   "bytes.len": { build: (r) => r.s.bytes.len(), refSupported: true },
   "bytes.slice": { build: (r) => r.s.bytes.slice(1, 2), refSupported: true },
   "dt.floor": { build: (r) => r.ts.dt.floor("1h"), keyCol: "ts", expectedKeyEffect: "monotonic", refSupported: true },
+  "dt.floorDate": { build: (r) => r.d.dt.floorDate("1mo"), refSupported: true },
   "dt.diff": { build: (r) => r.ts.dt.diff(r.ts2, "s"), refSupported: true },
   "dt.year": { build: (r) => r.ts.dt.year(), keyCol: "ts", expectedKeyEffect: "monotonic", refSupported: true },
   "dt.month": { build: (r) => r.ts.dt.month(), refSupported: true },
@@ -55,6 +66,11 @@ const CASES: Record<Builtin, BuiltinCase> = {
   "dt.hour": { build: (r) => r.ts.dt.hour(), refSupported: true },
   "dt.minute": { build: (r) => r.ts.dt.minute(), refSupported: true },
   "dt.second": { build: (r) => r.ts.dt.second(), refSupported: true },
+  "dt.dayOfWeek": { build: (r) => r.ts.dt.dayOfWeek(), refSupported: true },
+  "dt.week": { build: (r) => r.ts.dt.week(), refSupported: true },
+  "dt.quarter": { build: (r) => r.ts.dt.quarter(), refSupported: true },
+  "dt.format": { build: (r) => r.ts.dt.format("%Y-%m-%d"), refSupported: true },
+  "dt.parse": { build: (r) => r.s.dt.parse({ tz: "UTC" }), refSupported: true },
   "arr.len": { build: (r) => r.arr.arr.len(), refSupported: true },
   "arr.at": { build: (r) => r.arr.arr.at(1), refSupported: true },
   "arr.contains": { build: (r) => r.arr.arr.contains(2), refSupported: true },
@@ -72,11 +88,19 @@ const CASES: Record<Builtin, BuiltinCase> = {
   plus: { build: (r) => r.ts.plus("1h"), refSupported: true },
   minus: { build: (r) => r.ts.minus("1h"), refSupported: true },
   round: { build: (r) => r.x.round(2), refSupported: true },
+  floor: { build: (r) => r.x.floor(), refSupported: true },
+  ceil: { build: (r) => r.x.ceil(), refSupported: true },
+  sign: { build: (r) => r.x.sign(), refSupported: true },
   ln: { build: (r) => r.x.ln(), refSupported: true },
+  log2: { build: (r) => r.x.log2(), refSupported: true },
+  log10: { build: (r) => r.x.log10(), refSupported: true },
   exp: { build: (r) => r.x.exp(), refSupported: true },
   sqrt: { build: (r) => r.x.sqrt(), refSupported: true },
   erf: { build: (r) => r.x.erf(), refSupported: true },
   erfc: { build: (r) => r.x.erfc(), refSupported: true },
+  coalesce: { build: (r) => r.x.coalesce(1.5, 0), refSupported: true },
+  greatest: { build: (r) => r.x.greatest(1.5, 0), refSupported: true },
+  least: { build: (r) => r.x.least(1.5, 0), refSupported: true },
 };
 
 function contractBuiltins(): string[] {
@@ -214,7 +238,7 @@ test("L8, L11, L13, L15 [fixture]: every built-in compiles through expr, canonic
   }
 });
 
-test("L5, S19 [fixture]: every built-in matches its registry local support in toLocal() (34 supported, 7 explicitly refused)", () => {
+test("L5, S19 [fixture]: every built-in matches its registry local support in toLocal() (34 supported, 31 explicitly refused)", () => {
   const registry = buildBuiltinRegistry();
   const tbl = fromRows(
     [
@@ -284,10 +308,10 @@ test("L5, S19 [fixture]: every built-in matches its registry local support in to
     }
   }
   assert.equal(supportedCount, 34);
-  assert.equal(unsupportedCount, 7);
+  assert.equal(unsupportedCount, 31);
 });
 
-test("L3, S3 [fixture]: reference interpreter handles all 39 modeled built-ins and cleanly refuses jsonPath/tupleAt", () => {
+test("L3, S3 [fixture]: reference interpreter handles all 63 modeled built-ins and cleanly refuses jsonPath/tupleAt", () => {
   const registry = buildBuiltinRegistry();
   const modeledCols = [
     { name: "s", type: "String" },
@@ -350,6 +374,6 @@ test("L3, S3 [fixture]: reference interpreter handles all 39 modeled built-ins a
       assert.throws(() => interpret(plan, tables), /does not (?:know|model)/, `${name} expected reference interpreter refusal`);
     }
   }
-  assert.equal(refSupported, 39);
+  assert.equal(refSupported, 63);
   assert.equal(refUnsupported, 2);
 });

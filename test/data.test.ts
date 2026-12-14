@@ -115,19 +115,19 @@ test("§14: verbs.json matches spec §5.2 verbs and §8.1 role effects (L12)", (
   assert.match(verbsProblems(spec, edit("filter", { staging: "none" })).join("\n"), /filter has a staging effect, and no table of the spec states one yet/);
 });
 
-test("§5.3: reductions.json covers all 360 contract cells across all five scopes with zero unknown", () => {
+test("§5.3: reductions.json covers all 440 contract cells across all five scopes with zero unknown", () => {
   assert.deepEqual(reductionsProblems(spec, contracts, reductions), []);
-  assert.equal(reductionCells(contracts).length, 18 * 4 * 5);
-  // Derived by tools/reductions.ts against reference servers (decisions 0041, 0070-0073, 0087) and verified in test/reductions.test.ts.
-  assert.equal(reductions.cells.length, 360);
+  assert.equal(reductionCells(contracts).length, 22 * 4 * 5);
+  // Derived by tools/reductions.ts against reference servers (decisions 0041, 0070-0073, 0087, 0150) and verified in test/reductions.test.ts.
+  assert.equal(reductions.cells.length, 440);
   assert.equal(reductions.unknown.length, 0);
   // Every cell across none/over/cum/roll.rows/roll.time is verified:
-  // first/last/ewm + distinct -> E-COMBO (decision 0058); rank/denseRank/rowNumber only valid plain under over (decision 0073); all others ok.
+  // first/last/ewm + distinct -> E-COMBO (decision 0058); ranking/value kernels only valid plain under over (decisions 0073, 0150); all others ok.
   const scopes = ["none", "over", "cum", "roll.rows", "roll.time"];
   const combinations = [[], ["where"], ["distinct"], ["where", "distinct"]];
   const refused = [
     ...scopes.flatMap((scope) => ["first", "last", "ewm"].flatMap((kernel) => [`${kernel} [distinct] ${scope}`, `${kernel} [where, distinct] ${scope}`])),
-    ...scopes.flatMap((scope) => ["rowNumber", "rank", "denseRank"].flatMap((kernel) => combinations.filter((c) => scope !== "over" || c.length).map((c) => `${kernel} [${c.join(", ")}] ${scope}`))),
+    ...scopes.flatMap((scope) => ["rowNumber", "rank", "denseRank", "ntile", "percentRank", "cumeDist", "nthValue"].flatMap((kernel) => combinations.filter((c) => scope !== "over" || c.length).map((c) => `${kernel} [${c.join(", ")}] ${scope}`))),
   ];
   assert.deepEqual(reductions.cells.filter((cell) => cell.result !== "ok").map((cell) => `${cell.kernel} [${cell.combinators.join(", ")}] ${cell.scope} ${JSON.stringify(cell.result)}`).sort(), refused.map((cell) => `${cell} {"error":"E-COMBO"}`).sort());
 
@@ -164,7 +164,7 @@ test("§6.1: types.json matches contract-generated operator/promotion tables (S1
 
   // Verify spec §6.1 opaque-column operator list matches contracts (decision 0027).
   assert.deepEqual(opaqueProblems(spec, generated), []);
-  assert.match(opaqueProblems(spec.replace("`notNull`, `fillNull`", "`fillNull`"), generated).join("\n"), /spec §6\.1 gives an opaque column the operators as, asc, cast, count, desc, eq, fillNull, first, isIn, isNull, jsonPath, last, ne, nunique, shift, and the contracts as, asc, cast, count, desc, eq, fillNull, first, isIn, isNull, jsonPath, last, ne, notNull, nunique, shift/);
+  assert.match(opaqueProblems(spec.replace("`notNull`, `fillNull`", "`fillNull`"), generated).join("\n"), /spec §6\.1 gives an opaque column the operators as, asc, cast, coalesce, count, desc, eq, fillNull, first, isIn, isNull, jsonPath, last, ne, nunique, shift, and the contracts as, asc, cast, coalesce, count, desc, eq, fillNull, first, isIn, isNull, jsonPath, last, ne, notNull, nunique, shift/);
   assert.match(opaqueProblems(spec.replace(/ Its client-side operators are those every type has:.*/, " It has no client-side operators."), generated).join("\n"), /gives an opaque column the operators \(none\), and the contracts as, asc, cast/);
 });
 
@@ -304,7 +304,7 @@ test("§14: xref gate fails when spec tables and spec/data/ JSON files disagree"
     // Contract-member count drift, notYet()/limitations drift, and broken markdown links trigger xref failures.
     const readmeUrl = new URL("README.md", copy);
     const readmeWas = readFileSync(readmeUrl, "utf8");
-    writeFileSync(readmeUrl, readmeWas.replace("All 358 / 358 contract members", "All 351 / 351 contract members"));
+    writeFileSync(readmeUrl, readmeWas.replace("All 394 / 394 contract members", "All 351 / 351 contract members"));
     assert.match(xrefProblems(copy).join("\n"), /README\.md:\d+: contract member count is 351 \/ 351, and dogfood\/golden\/surface\.txt has \d+/);
     writeFileSync(readmeUrl, `${readmeWas}\n[broken](decisions/does-not-exist.md)\n`);
     assert.match(xrefProblems(copy).join("\n"), /README\.md:\d+: broken markdown link "decisions\/does-not-exist\.md"/);
@@ -317,13 +317,13 @@ test("§14: xref gate fails when spec tables and spec/data/ JSON files disagree"
 
     const agentsUrl = new URL("AGENTS.md", copy);
     const agentsWas = readFileSync(agentsUrl, "utf8");
-    writeFileSync(agentsUrl, agentsWas.replace("All `358 / 358` contract members", "All `351 / 351` contract members"));
+    writeFileSync(agentsUrl, agentsWas.replace("All `394 / 394` contract members", "All `351 / 351` contract members"));
     assert.match(xrefProblems(copy).join("\n"), /AGENTS\.md:\d+: contract member count is 351 \/ 351/);
     writeFileSync(agentsUrl, agentsWas);
 
     const budgetsUrl = new URL("BUDGETS.md", copy);
     const budgetsWas = readFileSync(budgetsUrl, "utf8");
-    writeFileSync(budgetsUrl, budgetsWas.replace("All 358 specified contract members", "All 351 specified contract members"));
+    writeFileSync(budgetsUrl, budgetsWas.replace("All 394 specified contract members", "All 351 specified contract members"));
     assert.match(xrefProblems(copy).join("\n"), /BUDGETS\.md:\d+: says "All 351 contract members"/);
     writeFileSync(budgetsUrl, budgetsWas);
 

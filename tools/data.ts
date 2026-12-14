@@ -764,7 +764,7 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
 
   // Top-level constructors & namespaces.
   const constructors: Record<string, string> = {};
-  const ctorNames = ["tableRef", "catalog", "connect", "lit", "ago", "now", "count", "rowNumber", "rank", "denseRank", "asc", "desc", "when", "dictGet", "expr", "where", "sql", "loadPlan", "canonicalize", "planHash", "rolesOf"];
+  const ctorNames = ["tableRef", "catalog", "connect", "lit", "ago", "now", "count", "rowNumber", "rank", "denseRank", "ntile", "percentRank", "cumeDist", "nthValue", "asc", "desc", "when", "dictGet", "coalesce", "greatest", "least", "expr", "where", "sql", "loadPlan", "canonicalize", "planHash", "rolesOf"];
   for (const name of ctorNames) {
     const decls = funcs.get(name);
     if (!decls?.length) continue;
@@ -825,7 +825,7 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
     verbs[key] = list.map((s) => `${name}${s}${suffix}`).join(" | ");
   }
 
-  const terminalNames = ["sql", "toIR", "advise", "checkCausal", "roles", "ledger", "info", "schema", "estimate", "explain", "values", "describe", "collect", "head", "show", "scalar", "stream", "toArrow"];
+  const terminalNames = ["sql", "insertInto", "toIR", "advise", "checkCausal", "roles", "ledger", "info", "schema", "estimate", "explain", "values", "describe", "collect", "head", "show", "scalar", "stream", "toArrow"];
   const terminals: Record<string, string> = {};
   for (const name of terminalNames) {
     const list = frameSigs.get(name);

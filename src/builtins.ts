@@ -21,6 +21,7 @@ import {
   UINT64,
   arrayOf,
   bucketRt,
+  fullKeyType,
   nullable,
   numbers,
   stepPrecision,
@@ -87,6 +88,8 @@ export interface BuiltinSqlCtx {
   shiftTime(x: Typed, by: Duration, forward: boolean): Typed;
   withVar<T>(name: string, rt: RType, fn: () => T): T;
   let1(fn: (v: Frag) => Frag, value: Frag): Frag;
+  letMany(values: readonly Frag[], fn: (refs: readonly Frag[]) => Frag): Frag;
+  castFullKey(val: Frag, from: RType, to: RType, u8b?: true): Frag;
   joined(items: readonly Frag[], between: string): Frag[];
   quoteLabel(label: string): string;
   quote(name: string): string;
@@ -172,6 +175,53 @@ export function rtFromTypeText(text: string): RType {
   return conv(d);
 }
 
+/** Resolve target `Date`/`Date32`/`DateTime`/`DateTime64` type + parse timezone for `dt.parse` without pulling `parseDtype`. */
+export function resolveDtParseTargetRt(
+  targetRt: RType | undefined,
+  tzOpt: string | undefined,
+): { readonly rt: RType; readonly tz: string } {
+  const tz = tzOpt ?? "UTC";
+  if (targetRt === undefined) return { rt: t.DateTime64(3, tz).rt, tz };
+  const target = nullable(targetRt, false);
+  if (target.kind === "date") {
+    if (tzOpt !== undefined) fail("E-TYPE", `dt.parse() with Date target ${target.text} cannot take tz (Dates have no time zone; S15).`);
+    return { rt: target, tz: "UTC" };
+  }
+  if (target.kind !== "time") fail("E-TYPE", `dt.parse() target type must be Date, Date32, DateTime, or DateTime64, not ${target.text || target.kind}.`);
+  const colTz = zoneOf(target);
+  if (colTz !== undefined && tzOpt !== undefined && colTz !== tzOpt) {
+    fail("E-TYPE", `dt.parse() tz ${JSON.stringify(tzOpt)} conflicts with type ${target.text}.`);
+  }
+  const resolvedTz = colTz ?? tzOpt;
+  if (target.text.startsWith("DateTime64")) {
+    return { rt: t.DateTime64(target.precision ?? 3, resolvedTz).rt, tz: resolvedTz ?? "UTC" };
+  }
+  return { rt: t.DateTime(resolvedTz).rt, tz: resolvedTz ?? "UTC" };
+}
+
+/** Resolve target `Date`/`Date32`/`DateTime`/`DateTime64` type + parse timezone from type text for `dt.parse`. */
+export function resolveDtParseTarget(
+  typeTextOpt: string | undefined,
+  tzOpt: string | undefined,
+  resolveType: (text: string) => RType = rtFromTypeText,
+): { readonly rt: RType; readonly tz: string } {
+  return resolveDtParseTargetRt(typeTextOpt === undefined ? undefined : resolveType(typeTextOpt), tzOpt);
+}
+
+export function commonBuiltInType(rts: readonly RType[], unknown: RType): RType {
+  let out = unknown;
+  for (const rt of rts) {
+    if (rt.kind === "any" || rt.text === "") continue;
+    const base = nullable(rt, false);
+    if (out.kind === "any" || out.text === "") { out = base; continue; }
+    if (out.text === base.text) continue;
+    const merged = fullKeyType(out, base);
+    if (typeof merged === "string") return unknown;
+    out = nullable(merged, false);
+  }
+  return out;
+}
+
 /**
  * Authoritative built-in table in exact `spec/contracts.ts` (`Builtin`) and `spec/data/functions.json` key order.
  */
@@ -199,9 +249,20 @@ export const BUILTINS: Readonly<Record<Builtin, BuiltinSpec>> = /* @__PURE__ */ 
     "str.endsWith": s("String", "", { keyEffect: "wrapped" }),
     "str.like": s("String", "", { keyEffect: "wrapped", localSupported: false }),
     "str.concat": s("expr expr...?"),
+    "str.replace": s("expr expr", "", { localSupported: false }),
+    "str.trim": s("", "", { localSupported: false }),
+    "str.trimLeft": s("", "", { localSupported: false }),
+    "str.trimRight": s("", "", { localSupported: false }),
+    "str.split": s("String", "", { localSupported: false }),
+    "str.match": s("String", "", { keyEffect: "wrapped", localSupported: false }),
+    "str.extract": s("String", "", { localSupported: false }),
+    "str.padLeft": s("Int64 String?", "", { localSupported: false }),
+    "str.padRight": s("Int64 String?", "", { localSupported: false }),
+    "str.position": s("expr", "", { localSupported: false }),
     "bytes.len": s("", "", { localSupported: false }),
     "bytes.slice": s("Int64 Int64?", "", { localSupported: false }),
     "dt.floor": s("", "every! tz", { keyEffect: "monotonic", localSupported: false }),
+    "dt.floorDate": s("", "every!", { keyEffect: "monotonic", localSupported: false }),
     "dt.diff": s("expr", "unit!"),
     "dt.year": s("", "tz", { keyEffect: "monotonic" }),
     "dt.month": s("", "tz"),
@@ -209,6 +270,11 @@ export const BUILTINS: Readonly<Record<Builtin, BuiltinSpec>> = /* @__PURE__ */ 
     "dt.hour": s("", "tz"),
     "dt.minute": s(""),
     "dt.second": s(""),
+    "dt.dayOfWeek": s("", "tz", { localSupported: false }),
+    "dt.week": s("", "tz", { localSupported: false }),
+    "dt.quarter": s("", "tz", { localSupported: false }),
+    "dt.format": s("String", "tz", { localSupported: false }),
+    "dt.parse": s("", "tz format type", { localSupported: false }),
     "arr.len": s(""),
     "arr.at": s("expr"),
     "arr.contains": s("lit"),
@@ -226,11 +292,19 @@ export const BUILTINS: Readonly<Record<Builtin, BuiltinSpec>> = /* @__PURE__ */ 
     plus: s("", "length!", { localSupported: false }),
     minus: s("", "length!", { localSupported: false }),
     round: s("", "decimals"),
+    floor: s("", "", { localSupported: false }),
+    ceil: s("", "", { localSupported: false }),
+    sign: s("", "", { localSupported: false }),
     ln: s("", "", { expensive: true }),
+    log2: s("", "", { expensive: true, localSupported: false }),
+    log10: s("", "", { expensive: true, localSupported: false }),
     exp: s("", "", { expensive: true }),
     sqrt: s("", "", { expensive: true }),
     erf: s("", "", { expensive: true }),
     erfc: s("", "", { expensive: true }),
+    coalesce: s("expr expr...?", "", { localSupported: false }),
+    greatest: s("expr expr...?", "", { localSupported: false }),
+    least: s("expr expr...?", "", { localSupported: false }),
   } as const satisfies Record<Builtin, BuiltinSpec>);
 })();
 
@@ -270,9 +344,20 @@ export const BUILTIN_INFER: Readonly<Record<Builtin, BuiltinInferFn>> = /* @__PU
     "str.endsWith": fixed(BOOL),
     "str.like": fixed(BOOL),
     "str.concat": (recv, node, ctx) => nullable(t.String.rt, recv.nullable || node.args.slice(1).some((a) => ctx.expr(a).nullable)),
+    "str.replace": (recv, node, ctx) => nullable(t.String.rt, recv.nullable || node.args.slice(1).some((a) => ctx.expr(a).nullable)),
+    "str.trim": fixed(t.String.rt),
+    "str.trimLeft": fixed(t.String.rt),
+    "str.trimRight": fixed(t.String.rt),
+    "str.split": () => arrayOf(t.String.rt),
+    "str.match": fixed(BOOL),
+    "str.extract": fixed(t.String.rt),
+    "str.padLeft": fixed(t.String.rt),
+    "str.padRight": fixed(t.String.rt),
+    "str.position": (recv, node, ctx) => nullable(UINT64, recv.nullable || (node.args[1] ? ctx.expr(node.args[1]).nullable : false)),
     "bytes.len": fixed(UINT64),
     "bytes.slice": fixed(t.String.rt),
     "dt.floor": (recv, node) => bucketRt(recv, node.options.every!, node.options.tz, true),
+    "dt.floorDate": keepRecv,
     "dt.diff": (recv, node, ctx) => nullable(FLOAT, recv.nullable || (node.args[1] ? ctx.expr(node.args[1]).nullable : false)),
     "dt.year": fixed(t.UInt16.rt),
     "dt.month": fixed(t.UInt8.rt),
@@ -280,6 +365,11 @@ export const BUILTIN_INFER: Readonly<Record<Builtin, BuiltinInferFn>> = /* @__PU
     "dt.hour": fixed(t.UInt8.rt),
     "dt.minute": fixed(t.UInt8.rt),
     "dt.second": fixed(t.UInt8.rt),
+    "dt.dayOfWeek": fixed(t.UInt8.rt),
+    "dt.week": fixed(t.UInt8.rt),
+    "dt.quarter": fixed(t.UInt8.rt),
+    "dt.format": fixed(t.String.rt),
+    "dt.parse": (_recv, node) => nullable(resolveDtParseTarget(node.options.type, node.options.tz).rt, true),
     "arr.len": fixed(UINT64),
     "arr.at": (recv) => nullable(recv.item ?? ANY),
     "arr.contains": fixed(BOOL),
@@ -318,11 +408,28 @@ export const BUILTIN_INFER: Readonly<Record<Builtin, BuiltinInferFn>> = /* @__PU
     plus: move,
     minus: move,
     round: keepRecv,
+    floor: keepRecv,
+    ceil: keepRecv,
+    sign: fixed(t.Int8.rt),
     ln: math("ln"),
+    log2: math("log2"),
+    log10: math("log10"),
     exp: math("exp"),
     sqrt: math("sqrt"),
     erf: math("erf"),
     erfc: math("erfc"),
+    coalesce: (recv, node, ctx) => {
+      const all = [recv, ...node.args.slice(1).map((a) => ctx.expr(a))];
+      return nullable(commonBuiltInType(all, ANY), all.every((r) => r.nullable));
+    },
+    greatest: (recv, node, ctx) => {
+      const all = [recv, ...node.args.slice(1).map((a) => ctx.expr(a))];
+      return nullable(commonBuiltInType(all, ANY), all.some((r) => r.nullable));
+    },
+    least: (recv, node, ctx) => {
+      const all = [recv, ...node.args.slice(1).map((a) => ctx.expr(a))];
+      return nullable(commonBuiltInType(all, ANY), all.some((r) => r.nullable));
+    },
   } as const satisfies Record<Builtin, BuiltinInferFn>);
 })();
 
@@ -337,13 +444,19 @@ export const BUILTIN_BIND: Readonly<Record<Builtin, BuiltinBindFn>> = /* @__PURE
   const bindMethod0 = (ns: string, method: string): BuiltinBindFn => (hay) => callNs(hay, ns, method);
   const bindSlice = (ns: "str" | "bytes"): BuiltinBindFn => (hay, node) =>
     callNs(hay, ns, "slice", BigInt(litVal(node, 1) as string), node.args[2] ? BigInt(litVal(node, 2) as string) : undefined);
+  const bindStrArg1 = (ctx: BuiltinBindCtx, node: BuiltinNode, i: number): unknown => {
+    let part = node.args[i]!;
+    if (part.kind === "lit" && part.type === "String") return part.value;
+    if (part.kind === "param" && part.type === undefined) part = ctx.bindUntypedStringParam(part);
+    return ctx.at(["args", i], () => ctx.bindExpr(part, undefined, true));
+  };
   const bindStrTest = (name: "str.startsWith" | "str.contains" | "str.endsWith" | "str.like"): BuiltinBindFn =>
     (hay, node, ctx) => {
       let needle = node.args[1]!;
       if (needle.kind === "param" && needle.type === undefined) needle = ctx.bindUntypedStringParam(needle);
       return ctx.stringTest(name, hay, ctx.at(["args", 1], () => ctx.bindExpr(needle, undefined, true)));
     };
-  const bindDtPart = (method: "year" | "month" | "day" | "hour" | "minute" | "second", zoned: boolean): BuiltinBindFn =>
+  const bindDtPart = (method: "year" | "month" | "day" | "hour" | "minute" | "second" | "dayOfWeek" | "week" | "quarter", zoned: boolean): BuiltinBindFn =>
     (hay, node) => {
       if (hay.rt.kind === "any") return fail("E-TYPE", `dt.${method} needs a known date or time type; call .as(...) on the expression first (§6.2).`);
       return zoned && node.options.tz !== undefined ? callNs(hay, "dt", method, { tz: node.options.tz }) : callNs(hay, "dt", method);
@@ -372,8 +485,13 @@ export const BUILTIN_BIND: Readonly<Record<Builtin, BuiltinBindFn>> = /* @__PURE
       }
       return built;
     };
-  const bindMath = (name: "ln" | "exp" | "sqrt" | "erf" | "erfc"): BuiltinBindFn =>
+  const bindMath = (name: "floor" | "ceil" | "sign" | "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc"): BuiltinBindFn =>
     (hay) => (hay as unknown as Record<string, Call>)[name]!();
+  const bindMulti = (name: "coalesce" | "greatest" | "least"): BuiltinBindFn =>
+    (hay, node, ctx) => {
+      const rest = node.args.slice(1).map((a, i) => ctx.at(["args", i + 1], () => ctx.bindExpr(a, ctx.isUntyped(a) ? hay.rt : undefined)));
+      return (hay as unknown as Record<string, Call>)[name]!(...rest);
+    };
 
   return Object.freeze({
     "str.len": bindMethod0("str", "len"),
@@ -385,6 +503,16 @@ export const BUILTIN_BIND: Readonly<Record<Builtin, BuiltinBindFn>> = /* @__PURE
     "str.endsWith": bindStrTest("str.endsWith"),
     "str.like": bindStrTest("str.like"),
     "str.concat": (hay, node, ctx) => callNs(hay, "str", "concat", ...node.args.slice(1).map((a, i) => ctx.at(["args", i + 1], () => ctx.bindExpr(a, undefined, true)))),
+    "str.replace": (hay, node, ctx) => callNs(hay, "str", "replace", bindStrArg1(ctx, node, 1), bindStrArg1(ctx, node, 2)),
+    "str.trim": bindMethod0("str", "trim"),
+    "str.trimLeft": bindMethod0("str", "trimLeft"),
+    "str.trimRight": bindMethod0("str", "trimRight"),
+    "str.split": (hay, node, ctx) => callNs(hay, "str", "split", bindStrArg1(ctx, node, 1)),
+    "str.match": (hay, node, ctx) => callNs(hay, "str", "match", bindStrArg1(ctx, node, 1)),
+    "str.extract": (hay, node, ctx) => callNs(hay, "str", "extract", bindStrArg1(ctx, node, 1)),
+    "str.padLeft": (hay, node) => callNs(hay, "str", "padLeft", Number(litVal(node, 1) as string), node.args[2] ? litVal(node, 2) : undefined),
+    "str.padRight": (hay, node) => callNs(hay, "str", "padRight", Number(litVal(node, 1) as string), node.args[2] ? litVal(node, 2) : undefined),
+    "str.position": (hay, node, ctx) => callNs(hay, "str", "position", bindStrArg1(ctx, node, 1)),
     "bytes.len": bindMethod0("bytes", "len"),
     "bytes.slice": bindSlice("bytes"),
     "dt.floor": (hay, node, ctx) => {
@@ -405,6 +533,15 @@ export const BUILTIN_BIND: Readonly<Record<Builtin, BuiltinBindFn>> = /* @__PURE
       }
       return built;
     },
+    "dt.floorDate": (hay, node, ctx) => {
+      if (hay.rt.kind === "any") return fail("E-TYPE", `dt.floorDate needs a known Date or Date32 type; call .as(...) on the expression first (§6.2).`);
+      const step = node.options.every!;
+      const built = callNs(hay, "dt", "floorDate", ctx.durationText(step));
+      if (step.kind === "fixed" && BigInt(step.ns) / DAY > INT64_MAX) {
+        return fail("E-TYPE", `dt.floorDate() step ${step.ns}ns exceeds Int64 days.`);
+      }
+      return built;
+    },
     "dt.diff": (hay, node, ctx) => {
       if (hay.rt.kind === "any") return fail("E-TYPE", `dt.diff needs a known date or time type; call .as(...) on the expression first (§6.2).`);
       const rhs = node.args[1]!;
@@ -417,6 +554,24 @@ export const BUILTIN_BIND: Readonly<Record<Builtin, BuiltinBindFn>> = /* @__PURE
     "dt.hour": bindDtPart("hour", true),
     "dt.minute": bindDtPart("minute", false),
     "dt.second": bindDtPart("second", false),
+    "dt.dayOfWeek": bindDtPart("dayOfWeek", true),
+    "dt.week": bindDtPart("week", true),
+    "dt.quarter": bindDtPart("quarter", true),
+    "dt.format": (hay, node, ctx) => {
+      if (hay.rt.kind === "any") return fail("E-TYPE", `dt.format needs a known date or time type; call .as(...) on the expression first (§6.2).`);
+      const pat = bindStrArg1(ctx, node, 1);
+      return node.options.tz !== undefined ? callNs(hay, "dt", "format", pat, { tz: node.options.tz }) : callNs(hay, "dt", "format", pat);
+    },
+    "dt.parse": (hay, node, ctx) => {
+      if (hay.rt.kind !== "string" && hay.rt.kind !== "any") fail("E-TYPE", `dt.parse() requires a string expression, not ${hay.rt.text || hay.rt.kind}.`);
+      const targetType = node.options.type === undefined ? undefined : ({ text: node.options.type, rt: ctx.typeOf(node.options.type) } as never);
+      const opts = {
+        ...(node.options.tz === undefined ? {} : { tz: node.options.tz }),
+        ...(node.options.format === undefined ? {} : { format: node.options.format }),
+        ...(targetType === undefined ? {} : { type: targetType }),
+      };
+      return Object.keys(opts).length ? callNs(hay, "dt", "parse", opts) : callNs(hay, "dt", "parse");
+    },
     "arr.len": bindMethod0("arr", "len"),
     "arr.at": (hay, node, ctx) => {
       if (hay.rt.kind !== "array" && hay.rt.kind !== "any") return fail("E-TYPE", `arr.at needs an array, not ${hay.rt.text || hay.rt.kind}.`);
@@ -449,11 +604,19 @@ export const BUILTIN_BIND: Readonly<Record<Builtin, BuiltinBindFn>> = /* @__PURE
     plus: bindMove("plus"),
     minus: bindMove("minus"),
     round: (hay, node) => hay.round(node.options.decimals),
+    floor: bindMath("floor"),
+    ceil: bindMath("ceil"),
+    sign: bindMath("sign"),
     ln: bindMath("ln"),
+    log2: bindMath("log2"),
+    log10: bindMath("log10"),
     exp: bindMath("exp"),
     sqrt: bindMath("sqrt"),
     erf: bindMath("erf"),
     erfc: bindMath("erfc"),
+    coalesce: bindMulti("coalesce"),
+    greatest: bindMulti("greatest"),
+    least: bindMulti("least"),
   } as const satisfies Record<Builtin, BuiltinBindFn>);
 })();
 
@@ -474,12 +637,20 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
       rt: nullable(t.String.rt, ctx.hay.rt.nullable),
     };
   };
-  const sqlDtPart = (fn: string, partRt: RType): BuiltinSqlFn => (node, ctx) => {
+  const sqlPad = (fn: "leftPadUTF8" | "rightPadUTF8"): BuiltinSqlFn => (node, ctx) => {
+    const len = ctx.argAt(1);
+    const pad = node.args[2] ? ctx.argAt(2) : undefined;
+    return {
+      sql: [`${fn}(`, ctx.text, ", ", len.sql, ...(pad ? [", ", pad.sql] : []), ")"],
+      rt: nullable(t.String.rt, ctx.hay.rt.nullable),
+    };
+  };
+  const sqlDtPart = (fn: string, partRt: RType, mode?: string): BuiltinSqlFn => (node, ctx) => {
     const { hay } = ctx;
     const n = hay.rt.nullable;
     if (hay.rt.kind === "date") return sqlCall1(fn, hay.sql, nullable(partRt, n));
     const tz = node.options.tz ?? zoneOf(hay.rt) ?? "UTC";
-    return { sql: [`${fn}(`, hay.sql, ", ", ctx.litParam("String", tz), ")"], rt: nullable(partRt, n) };
+    return { sql: [`${fn}(`, hay.sql, ...(mode ? [`, ${mode}`] : []), ", ", ctx.litParam("String", tz), ")"], rt: nullable(partRt, n) };
   };
   const sqlArrBool = (fnName: "arrayExists" | "arrayAll"): BuiltinSqlFn => (node, ctx) => {
     const lam = node.args[1] as Extract<Node, { kind: "lambda" }>;
@@ -489,10 +660,36 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
     const cond: Frag = body.rt.nullable ? ["ifNull(", body.sql, ", 0)"] : body.sql;
     return { sql: [`${fnName}(`, lp, " -> ", cond, ", ", ctx.hay.sql, ")"], rt: BOOL, uint8Bool: true };
   };
-  const sqlMath = (name: "ln" | "exp" | "sqrt" | "erf" | "erfc"): BuiltinSqlFn => (_node, ctx) => {
+  const sqlMath = (name: "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc"): BuiltinSqlFn => (_node, ctx) => {
     const fn = name === "ln" ? "log" : name;
-    const arg: Frag = (name === "ln" || name === "exp") && ctx.hay.rt.text === "Float32" ? ["toFloat64(", ctx.hay.sql, ")"] : ctx.hay.sql;
+    const widen = name === "ln" || name === "log2" || name === "log10" || name === "exp";
+    const arg: Frag = widen && ctx.hay.rt.text === "Float32" ? ["toFloat64(", ctx.hay.sql, ")"] : ctx.hay.sql;
     return { sql: [`${fn}(`, arg, ")"], rt: nullable(FLOAT, ctx.hay.rt.nullable) };
+  };
+  const sqlExtreme = (fn: "greatest" | "least"): BuiltinSqlFn => (node, ctx) => {
+    const inputs = [ctx.hay, ...node.args.slice(1).map((_, i) => ctx.argAt(i + 1))];
+    const common = commonBuiltInType(inputs.map((x) => x.rt), ctx.unknown);
+    const unknownCommon = common.kind === "any" || common.text === "";
+    const castArgs = inputs.map((x) => {
+      if (x.rt.kind === "any" || x.rt.text === "" || unknownCommon) return x.rt.kind === "bool" && x.uint8Bool ? ["toBool(", x.sql, ")"] : x.sql;
+      return ctx.castFullKey(x.sql, x.rt, nullable(common, x.rt.nullable), x.uint8Bool);
+    });
+    const anyNull = inputs.some((x) => x.rt.nullable);
+    const isFloat = common.kind === "float";
+    const outRt = unknownCommon ? ctx.unknown : nullable(common, anyNull);
+    if (!anyNull && !isFloat) return { sql: [`${fn}(`, ...ctx.joined(castArgs, ", "), ")"], rt: outRt };
+    const nanLit = common.text === "Float32" ? "CAST(nan AS Float32)" : "CAST(nan AS Float64)";
+    const anyOfFrag = (tests: readonly Frag[]): Frag => (tests.length === 1 ? tests[0]! : ["or(", ...ctx.joined(tests, ", "), ")"]);
+    const sql = ctx.letMany(castArgs, (refs) => {
+      const call: Frag = [`${fn}(`, ...ctx.joined(refs, ", "), ")"];
+      const withNan: Frag = isFloat
+        ? ["if(", anyOfFrag(refs.map((r): Frag => ["isNaN(", r, ")"])), `, ${nanLit}, `, call, ")"]
+        : call;
+      if (!anyNull) return withNan;
+      const nullTests = refs.flatMap((r, i): Frag[] => (inputs[i]!.rt.nullable ? [["isNull(", r, ")"]] : []));
+      return ["if(", anyOfFrag(nullTests), ", NULL, ", withNan, ")"];
+    });
+    return { sql, rt: outRt };
   };
   const UNIT_NS: Record<TimeDiffUnit, string> = {
     ns: "1",
@@ -524,9 +721,62 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
       const nulls = ctx.hay.rt.nullable || rest.some((r) => r.rt.nullable);
       return { sql: ["concat(", ...ctx.joined([ctx.text, ...rest.map(asText)], ", "), ")"], rt: nullable(t.String.rt, nulls) };
     },
+    "str.replace": (_n, ctx) => {
+      const find = ctx.argAt(1);
+      const rep = ctx.argAt(2);
+      return {
+        sql: ["replaceAll(", ctx.text, ", ", find.sql, ", ", rep.sql, ")"],
+        rt: nullable(t.String.rt, ctx.hay.rt.nullable || find.rt.nullable || rep.rt.nullable),
+      };
+    },
+    "str.trim": (_n, ctx) => sqlCall1("trimBoth", ctx.text, nullable(t.String.rt, ctx.hay.rt.nullable)),
+    "str.trimLeft": (_n, ctx) => sqlCall1("trimLeft", ctx.text, nullable(t.String.rt, ctx.hay.rt.nullable)),
+    "str.trimRight": (_n, ctx) => sqlCall1("trimRight", ctx.text, nullable(t.String.rt, ctx.hay.rt.nullable)),
+    "str.split": (_n, ctx) => {
+      const sep = ctx.argAt(1);
+      const out: Frag = ctx.hay.rt.nullable
+        ? ctx.let1((x) => ["if(isNull(", x, "), CAST([] AS Array(String)), splitByString(", sep.sql, ", assumeNotNull(", x, ")))"], ctx.text)
+        : ["splitByString(", sep.sql, ", ", ctx.text, ")"];
+      return { sql: out, rt: arrayOf(t.String.rt) };
+    },
+    "str.match": (_n, ctx) => sqlCall2("match", ctx.text, ctx.argAt(1).sql, nullable(BOOL, ctx.hay.rt.nullable), true),
+    "str.extract": (_n, ctx) => sqlCall2("extract", ctx.text, ctx.argAt(1).sql, nullable(t.String.rt, ctx.hay.rt.nullable)),
+    "str.padLeft": sqlPad("leftPadUTF8"),
+    "str.padRight": sqlPad("rightPadUTF8"),
+    "str.position": (_n, ctx) => {
+      const needle = ctx.argAt(1);
+      return {
+        sql: ["positionUTF8(", ctx.text, ", ", needle.sql, ")"],
+        rt: nullable(UINT64, ctx.hay.rt.nullable || needle.rt.nullable),
+      };
+    },
     "bytes.len": (_n, ctx) => sqlCall1("length", ctx.hay.sql, nullable(UINT64, ctx.hay.rt.nullable)),
     "bytes.slice": sqlSlice(false),
     "dt.floor": (node, ctx) => ctx.floorTime(ctx.hay, node.options.every!, node.options.tz),
+    "dt.floorDate": (node, ctx) => {
+      const { hay } = ctx;
+      const step = node.options.every!;
+      const toOut = (d32Expr: Frag): Frag => (hay.rt.text === "Date32" ? d32Expr : ["toDate(", d32Expr, ")"]);
+      const d32: Frag = hay.rt.text === "Date32" ? hay.sql : ["toDate32(", hay.sql, ")"];
+      if (step.kind === "calendar") {
+        const m = BigInt(step.months);
+        const idx = (x: Frag): Frag => ["((toInt64(toYear(", x, ")) - 1970) * 12 + (toInt64(toMonth(", x, ")) - 1))"];
+        const floored = m === 1n
+          ? ctx.let1(idx, d32)
+          : (() => {
+              const mSlot = ctx.litParam("Int64", m.toString());
+              return ctx.let1((k) => [k, " - toInt64(positiveModulo(", k, ", ", mSlot, "))"], ctx.let1(idx, d32));
+            })();
+        return { sql: toOut(["addMonths(toDate32(toInt32(0)), ", floored, ")"]), rt: hay.rt };
+      }
+      const days = BigInt(step.ns) / DAY;
+      if (days === 1n) return { sql: hay.sql, rt: hay.rt };
+      const dSlot = ctx.litParam("Int64", days.toString());
+      return {
+        sql: toOut(ctx.let1((x) => ["toDate32(toInt32(", x, " - toInt64(positiveModulo(", x, ", ", dSlot, "))))"], ["toInt64(", d32, ")"])),
+        rt: hay.rt,
+      };
+    },
     "dt.diff": (node, ctx) => {
       const { hay } = ctx;
       const other = ctx.argAt(1);
@@ -568,6 +818,49 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
     "dt.hour": sqlDtPart("toHour", t.UInt8.rt),
     "dt.minute": sqlDtPart("toMinute", t.UInt8.rt),
     "dt.second": sqlDtPart("toSecond", t.UInt8.rt),
+    "dt.dayOfWeek": sqlDtPart("toDayOfWeek", t.UInt8.rt, "0"),
+    "dt.week": sqlDtPart("toISOWeek", t.UInt8.rt),
+    "dt.quarter": sqlDtPart("toQuarter", t.UInt8.rt),
+    "dt.format": (node, ctx) => {
+      const { hay } = ctx;
+      const pat = ctx.argAt(1);
+      const n = hay.rt.nullable;
+      if (hay.rt.kind === "date") return { sql: ["formatDateTime(", hay.sql, ", ", pat.sql, ")"], rt: nullable(t.String.rt, n) };
+      const tz = node.options.tz ?? zoneOf(hay.rt) ?? "UTC";
+      return { sql: ["formatDateTime(", hay.sql, ", ", pat.sql, ", ", ctx.litParam("String", tz), ")"], rt: nullable(t.String.rt, n) };
+    },
+    "dt.parse": (node, ctx) => {
+      const { rt: target, tz } = resolveDtParseTarget(node.options.type, node.options.tz, ctx.rtFromTypeText);
+      const hasFmt = node.options.format !== undefined;
+      const tzSlot = ctx.litParam("String", tz);
+      const colTz = zoneOf(target);
+      let parsed: Frag;
+      if (target.kind === "date") {
+        const base: Frag = hasFmt
+          ? ["parseDateTimeOrNull(", ctx.text, ", ", ctx.litParam("String", node.options.format!), ", ", tzSlot, ")"]
+          : ["parseDateTime64BestEffortOrNull(", ctx.text, ", 3, ", tzSlot, ")"];
+        parsed = [target.text === "Date32" ? "toDate32(" : "toDate(", base, ")"];
+      } else if (target.text.startsWith("DateTime64")) {
+        const p = target.precision ?? 3;
+        if (hasFmt) {
+          const raw: Frag = ["parseDateTime64OrNull(", ctx.text, ", ", ctx.litParam("String", node.options.format!), ", ", tzSlot, ")"];
+          parsed = p === 6 && colTz !== undefined
+            ? raw
+            : colTz !== undefined
+              ? ["toDateTime64(", raw, `, ${p}, `, tzSlot, ")"]
+              : ["toDateTime64(", raw, `, ${p})`];
+        } else {
+          const raw: Frag = ["parseDateTime64BestEffortOrNull(", ctx.text, `, ${p}, `, tzSlot, ")"];
+          parsed = colTz !== undefined ? raw : ["toDateTime64(", raw, `, ${p})`];
+        }
+      } else {
+        const raw: Frag = hasFmt
+          ? ["parseDateTimeOrNull(", ctx.text, ", ", ctx.litParam("String", node.options.format!), ", ", tzSlot, ")"]
+          : ["parseDateTimeBestEffortOrNull(", ctx.text, ", ", tzSlot, ")"];
+        parsed = colTz !== undefined ? raw : ["toDateTime(", raw, ")"];
+      }
+      return { sql: parsed, rt: nullable(target, true) };
+    },
     "arr.len": (_n, ctx) => sqlCall1("length", ctx.hay.sql, UINT64),
     "arr.at": (_n, ctx) => sqlCall2("arrayElementOrNull", ctx.hay.sql, ctx.argAt(1).sql, nullable(ctx.hay.rt.item ?? ctx.unknown)),
     "arr.contains": (_n, ctx) => sqlCall2("has", ctx.hay.sql, ctx.argAt(1).sql, BOOL, true),
@@ -634,11 +927,29 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
         rt: ctx.hay.rt,
       };
     },
+    floor: (_n, ctx) => sqlCall1("floor", ctx.hay.sql, ctx.hay.rt),
+    ceil: (_n, ctx) => sqlCall1("ceil", ctx.hay.sql, ctx.hay.rt),
+    sign: (_n, ctx) => sqlCall1("sign", ctx.hay.sql, nullable(t.Int8.rt, ctx.hay.rt.nullable)),
     ln: sqlMath("ln"),
+    log2: sqlMath("log2"),
+    log10: sqlMath("log10"),
     exp: sqlMath("exp"),
     sqrt: sqlMath("sqrt"),
     erf: sqlMath("erf"),
     erfc: sqlMath("erfc"),
+    coalesce: (node, ctx) => {
+      const inputs = [ctx.hay, ...node.args.slice(1).map((_, i) => ctx.argAt(i + 1))];
+      const common = commonBuiltInType(inputs.map((x) => x.rt), ctx.unknown);
+      const unknownCommon = common.kind === "any" || common.text === "";
+      const args = inputs.map((x) => {
+        if (x.rt.kind === "any" || x.rt.text === "" || unknownCommon) return x.rt.kind === "bool" && x.uint8Bool ? ["toBool(", x.sql, ")"] : x.sql;
+        return ctx.castFullKey(x.sql, x.rt, nullable(common, x.rt.nullable), x.uint8Bool);
+      });
+      const outRt = unknownCommon ? ctx.unknown : nullable(common, inputs.every((x) => x.rt.nullable));
+      return { sql: ["coalesce(", ...ctx.joined(args, ", "), ")"], rt: outRt };
+    },
+    greatest: sqlExtreme("greatest"),
+    least: sqlExtreme("least"),
   } as const satisfies Record<Builtin, BuiltinSqlFn>);
 })();
 
@@ -739,9 +1050,20 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
       }
       return { v: out, base: L_STRING };
     }),
+    "str.replace": localUnsupported("str.replace"),
+    "str.trim": localUnsupported("str.trim"),
+    "str.trimLeft": localUnsupported("str.trimLeft"),
+    "str.trimRight": localUnsupported("str.trimRight"),
+    "str.split": localUnsupported("str.split"),
+    "str.match": localUnsupported("str.match"),
+    "str.extract": localUnsupported("str.extract"),
+    "str.padLeft": localUnsupported("str.padLeft"),
+    "str.padRight": localUnsupported("str.padRight"),
+    "str.position": localUnsupported("str.position"),
     "bytes.len": localUnsupported("bytes.len"),
     "bytes.slice": localUnsupported("bytes.slice"),
     "dt.floor": localUnsupported("dt.floor"),
+    "dt.floorDate": localUnsupported("dt.floorDate"),
     "dt.diff": localSupported((recv, node, ctx) => {
       const other = ctx.arg(1);
       if (other.v === null) return { v: null, base: L_FLOAT64 };
@@ -767,6 +1089,11 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
     "dt.hour": localDtPart("dt.hour"),
     "dt.minute": localDtPart("dt.minute"),
     "dt.second": localDtPart("dt.second"),
+    "dt.dayOfWeek": localUnsupported("dt.dayOfWeek"),
+    "dt.week": localUnsupported("dt.week"),
+    "dt.quarter": localUnsupported("dt.quarter"),
+    "dt.format": localUnsupported("dt.format"),
+    "dt.parse": localUnsupported("dt.parse"),
     "arr.len": localSupported((recv) => ({ v: BigInt((recv.v as readonly unknown[]).length), base: L_UINT64 })),
     "arr.at": localSupported((recv, _node, ctx) => {
       const arr = recv.v as readonly unknown[];
@@ -981,11 +1308,19 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
       }
       return ctx.unsupported(`round() on ${recv.base.kind} is not supported in toLocal().`);
     }),
+    floor: localUnsupported("floor"),
+    ceil: localUnsupported("ceil"),
+    sign: localUnsupported("sign"),
     ln: localSupported((recv, _n, ctx) => ({ v: Math.log(ctx.toFloatValue(recv.v, recv.base)), base: L_FLOAT64 })),
+    log2: localUnsupported("log2"),
+    log10: localUnsupported("log10"),
     exp: localSupported((recv, _n, ctx) => ({ v: Math.exp(ctx.toFloatValue(recv.v, recv.base)), base: L_FLOAT64 })),
     sqrt: localSupported((recv, _n, ctx) => ({ v: Math.sqrt(ctx.toFloatValue(recv.v, recv.base)), base: L_FLOAT64 })),
     erf: localSupported((recv, _n, ctx) => ({ v: ctx.calerf(ctx.toFloatValue(recv.v, recv.base), 0), base: L_FLOAT64 })),
     erfc: localSupported((recv, _n, ctx) => ({ v: ctx.calerf(ctx.toFloatValue(recv.v, recv.base), 1), base: L_FLOAT64 })),
+    coalesce: localUnsupported("coalesce"),
+    greatest: localUnsupported("greatest"),
+    least: localUnsupported("least"),
   } as const satisfies Record<Builtin, LocalBuiltinHandler>);
 })();
 

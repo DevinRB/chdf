@@ -116,6 +116,12 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
   "built-ins with every option": () =>
     probe.select((r) => ({
       a: r.s.str.slice(1),
+      padL1: r.s.str.padLeft(4),
+      padR1: r.s.str.padRight(4),
+      parseFmt: r.s.dt.parse({ format: "%Y-%m-%d %H:%M:%S", type: t.DateTime64(3, "UTC"), tz: "UTC" }),
+      co1: r.q.coalesce(0),
+      gr1: r.x.greatest(0),
+      le1: r.x.least(0),
       k: r.s.bytes.slice(3, 0),
       b: r.ts.dt.floor("1mo", { tz: "UTC" }),
       c: r.ts.dt.floor([15, "minute"]),

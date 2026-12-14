@@ -35,7 +35,7 @@ const under = (heading: string): string[] => {
  * Tracks both the standalone `chdf/guide` bundle and its incremental cost when imported alongside core `chdf`.
  * Re-measure with `npm run guide -- --size` when intentional DSL growth exceeds TOLERANCE.
  */
-const MEASURED = { chars: 63_969, gzip: 21_351, entry: 29_354, besideCore: 29_137 };
+const MEASURED = { chars: 75_420, gzip: 24_579, entry: 33_661, besideCore: 33_443 };
 const TOLERANCE = 0.1;
 
 test("§3.2: guide() documents every verb in verbs.json with schema, order, explanation, and role effects", () => {
@@ -61,7 +61,7 @@ test("§3.2: guide() documents every verb in verbs.json with schema, order, expl
 test("§3.2: guide() documents every built-in signature in functions.json by receiver type with explanation (decisions/0037, 0100)", () => {
   const { functions } = file<FunctionsFile>("functions.json");
   const docsFile = file<DocsFile>("docs.json");
-  assert.equal(Object.keys(functions).length, 41);
+  assert.equal(Object.keys(functions).length, 65);
   const section = under("Built-ins");
   const signatures = Object.values(functions).flat();
   assert.equal(section.filter((line) => line && !line.startsWith("name(")).length, signatures.length);

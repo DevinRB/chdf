@@ -32,11 +32,15 @@ primary        = number | string | boolean | "null" | interpolation | call | ide
 call           = function, ws, "(", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], ")" ;
 function       = builtin | reduction | "now" | "isNull" | "notNull" | "fillNull" | "fn.", name ;
 builtin        = "str.len" | "str.lower" | "str.upper" | "str.slice" | "str.contains" | "str.startsWith"
-               | "str.endsWith" | "str.like" | "str.concat" | "bytes.len" | "bytes.slice" | "dt.floor" | "dt.diff"
-               | "dt.year" | "dt.month" | "dt.day" | "dt.hour" | "dt.minute" | "dt.second" | "arr.len" | "arr.at"
+               | "str.endsWith" | "str.like" | "str.concat" | "str.replace" | "str.trim" | "str.trimLeft"
+               | "str.trimRight" | "str.split" | "str.match" | "str.extract" | "str.padLeft" | "str.padRight"
+               | "str.position" | "bytes.len" | "bytes.slice" | "dt.floor" | "dt.floorDate" | "dt.diff"
+               | "dt.year" | "dt.month" | "dt.day" | "dt.hour" | "dt.minute" | "dt.second" | "dt.dayOfWeek"
+               | "dt.week" | "dt.quarter" | "dt.format" | "dt.parse" | "arr.len" | "arr.at"
                | "arr.contains" | "arr.map" | "arr.filter" | "arr.exists" | "arr.all" | "arr.distinct" | "arr.sort"
                | "arr.flatten" | "arr.sum" | "jsonPath" | "tupleAt" | "keys" | "plus" | "minus" | "round"
-               | "ln" | "exp" | "sqrt" | "erf" | "erfc" ;
+               | "floor" | "ceil" | "sign" | "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc"
+               | "coalesce" | "greatest" | "least" ;
 reduction      = "count" | "sum" | "sumOrNull" | "mean" | "min" | "max" | "nunique" | "quantile" | "median"
                | "std" | "var" | "cov" | "corr" | "wavg" | "first" | "last" ;
 
