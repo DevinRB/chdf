@@ -1,0 +1,390 @@
+{
+  "snapshotVersion": "0.5",
+  "serverVersion": "26.8.1",
+  "pulledAt": "2026-12-14T00:53:30Z",
+  "catalogVersion": "16fbd1de07fb0d70f52c3b79beebbfec",
+  "tables": [
+    {
+      "database": "default",
+      "table": "uk_price_paid",
+      "engine": "MergeTree",
+      "sortingKey": [
+        "postcode1",
+        "postcode2",
+        "addr1",
+        "addr2"
+      ],
+      "primaryKey": [
+        "postcode1",
+        "postcode2",
+        "addr1",
+        "addr2"
+      ],
+      "columns": [
+        {
+          "name": "price",
+          "position": 1,
+          "typeText": "UInt32",
+          "dtype": {
+            "kind": "int",
+            "bits": 32,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "domain": {}
+        },
+        {
+          "name": "date",
+          "position": 2,
+          "typeText": "Date",
+          "dtype": {
+            "kind": "date",
+            "wide": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "domain": {}
+        },
+        {
+          "name": "postcode1",
+          "position": 3,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": true,
+            "primary": true,
+            "partition": false,
+            "sampling": false
+          },
+          "domain": {}
+        },
+        {
+          "name": "postcode2",
+          "position": 4,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": true,
+            "primary": true,
+            "partition": false,
+            "sampling": false
+          },
+          "domain": {}
+        },
+        {
+          "name": "type",
+          "position": 5,
+          "typeText": "Enum8('other' = 0, 'terraced' = 1, 'semi-detached' = 2, 'detached' = 3, 'flat' = 4)",
+          "dtype": {
+            "kind": "enum",
+            "bits": 8,
+            "members": [
+              [
+                "other",
+                0
+              ],
+              [
+                "terraced",
+                1
+              ],
+              [
+                "semi-detached",
+                2
+              ],
+              [
+                "detached",
+                3
+              ],
+              [
+                "flat",
+                4
+              ]
+            ]
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "domain": {
+            "list": {
+              "standing": "closed",
+              "sources": [
+                "type"
+              ],
+              "values": [
+                {
+                  "value": "other"
+                },
+                {
+                  "value": "terraced"
+                },
+                {
+                  "value": "semi-detached"
+                },
+                {
+                  "value": "detached"
+                },
+                {
+                  "value": "flat"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "is_new",
+          "position": 6,
+          "typeText": "UInt8",
+          "dtype": {
+            "kind": "int",
+            "bits": 8,
+            "signed": false
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "domain": {}
+        },
+        {
+          "name": "duration",
+          "position": 7,
+          "typeText": "Enum8('unknown' = 0, 'freehold' = 1, 'leasehold' = 2)",
+          "dtype": {
+            "kind": "enum",
+            "bits": 8,
+            "members": [
+              [
+                "unknown",
+                0
+              ],
+              [
+                "freehold",
+                1
+              ],
+              [
+                "leasehold",
+                2
+              ]
+            ]
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "domain": {
+            "list": {
+              "standing": "closed",
+              "sources": [
+                "type"
+              ],
+              "values": [
+                {
+                  "value": "unknown"
+                },
+                {
+                  "value": "freehold"
+                },
+                {
+                  "value": "leasehold"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "addr1",
+          "position": 8,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": true,
+            "primary": true,
+            "partition": false,
+            "sampling": false
+          },
+          "domain": {}
+        },
+        {
+          "name": "addr2",
+          "position": 9,
+          "typeText": "String",
+          "dtype": {
+            "kind": "string"
+          },
+          "keys": {
+            "sorting": true,
+            "primary": true,
+            "partition": false,
+            "sampling": false
+          },
+          "domain": {}
+        },
+        {
+          "name": "street",
+          "position": 10,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "domain": {}
+        },
+        {
+          "name": "locality",
+          "position": 11,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "domain": {}
+        },
+        {
+          "name": "town",
+          "position": 12,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "domain": {}
+        },
+        {
+          "name": "district",
+          "position": 13,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "domain": {}
+        },
+        {
+          "name": "county",
+          "position": 14,
+          "typeText": "LowCardinality(String)",
+          "dtype": {
+            "kind": "lowCardinality",
+            "inner": {
+              "kind": "string"
+            }
+          },
+          "keys": {
+            "sorting": false,
+            "primary": false,
+            "partition": false,
+            "sampling": false
+          },
+          "domain": {}
+        }
+      ],
+      "constraints": [],
+      "roles": {
+        "inferred": {
+          "dimensions": [
+            [
+              "postcode1",
+              {}
+            ],
+            [
+              "postcode2",
+              {}
+            ],
+            [
+              "type",
+              {}
+            ],
+            [
+              "duration",
+              {}
+            ],
+            [
+              "street",
+              {}
+            ],
+            [
+              "locality",
+              {}
+            ],
+            [
+              "town",
+              {}
+            ],
+            [
+              "district",
+              {}
+            ],
+            [
+              "county",
+              {}
+            ]
+          ]
+        },
+        "annotated": {
+          "eventTime": "date"
+        }
+      }
+    }
+  ],
+  "dictionaries": []
+}

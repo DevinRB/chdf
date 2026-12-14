@@ -1,0 +1,13 @@
+name = "chdf-sealed-gateway"
+main = "worker.ts"
+compatibility_date = "2026-12-01"
+
+[vars]
+CLICKHOUSE_URL = "https://your-clickhouse-host.example:8443"
+CLICKHOUSE_USER = "chdf_readonly"
+
+# Configure secrets with `wrangler secret put`:
+# - CLICKHOUSE_PASSWORD
+# - CHDF_SEAL_VERIFY_KEY
+# - SEALED_ENDPOINTS_JSON
+# - SEALED_MANIFEST_SIG

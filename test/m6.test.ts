@@ -133,11 +133,32 @@ test("L19 [fixture]: VitePress docs generator and build cover all 17 subpaths, 7
     assert.ok(codeMd.replaceAll("\\_", "_").includes(fixesFile[code]!), `errors/${code}.md missing fix guidance`);
   }
 
+  const exampleSlugs = [
+    "node-quickstart",
+    "nextjs-sealed-gateway",
+    "cloudflare-worker",
+    "chdb-parquet",
+    "arrow-python",
+    "grafana-and-dbt",
+  ];
+  const examplesIndexMd = read("site/generated/examples/index.md");
+  for (const slug of exampleSlugs) {
+    assert.ok(examplesIndexMd.includes(`(/examples/${slug})`), `examples/index.md missing link for ${slug}`);
+    assert.ok(existsSync(resolve(rootDir, `site/generated/examples/${slug}.md`)), `missing examples/${slug}.md`);
+  }
+
   const verifyDist = process.env["CHDF_VERIFY_DOCS_DIST"] === "1" || existsSync(resolve(rootDir, "site/dist/index.html"));
   if (verifyDist) {
     assert.ok(existsSync(resolve(rootDir, "site/dist/index.html")), "site/dist/index.html missing");
     assert.ok(existsSync(resolve(rootDir, "site/dist/errors/index.html")), "site/dist/errors/index.html missing");
     assert.ok(existsSync(resolve(rootDir, "site/dist/api/index.html")), "site/dist/api/index.html missing");
+    assert.ok(existsSync(resolve(rootDir, "site/dist/examples/index.html")), "site/dist/examples/index.html missing");
+    for (const slug of exampleSlugs) {
+      assert.ok(
+        existsSync(resolve(rootDir, `site/dist/examples/${slug}.html`)),
+        `built HTML missing for example ${slug}: site/dist/examples/${slug}.html`,
+      );
+    }
     for (const sp of res.subpaths) {
       assert.ok(
         existsSync(resolve(rootDir, `site/dist/api/${sp.slug}.html`)),
@@ -165,6 +186,7 @@ test("L20 [fixture]: CI workflows enforce Playground E2E, docs build, VSIX packa
 
   assert.match(ci, /demo\/e2e\.py --offline/);
   assert.match(ci, /npm run docs:build/);
+  assert.match(ci, /npm run check:examples/);
   assert.match(ci, /tools\/smoke-tarball\.ts/);
   assert.match(ci, /vsce@[\d.]+ package/);
   assert.match(ci, /macos-latest/);

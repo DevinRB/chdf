@@ -32,6 +32,7 @@ jobs:
       - run: npm ci
       - run: npm run gates -- "spec lock" typecheck "contracts (floor)" "contracts (current)" rejections xref size "type cost"
       - run: node tools/build.ts --verify
+      - run: npm run check:examples
 
   demo:
     name: demo build, typecheck & offline E2E (node 24)

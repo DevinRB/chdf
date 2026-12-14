@@ -315,6 +315,15 @@ const SITE_DOC_ROUTE: Readonly<Record<string, string>> = {
   "LAWS.md": "/guide/laws",
   "spec/data/errors.json": "/errors/",
   "README.md": "/",
+  "examples/README.md": "/examples/",
+  "examples": "/examples/",
+  "examples/node-quickstart": "/examples/node-quickstart",
+  "examples/nextjs-sealed-gateway": "/examples/nextjs-sealed-gateway",
+  "examples/cloudflare-worker": "/examples/cloudflare-worker",
+  "examples/chdb-parquet": "/examples/chdb-parquet",
+  "examples/arrow-python": "/examples/arrow-python",
+  "examples/grafana-and-dbt": "/examples/grafana-and-dbt",
+  "examples/grafana-and-dbt/README.md": "/examples/grafana-and-dbt",
 };
 
 function mapRepoTarget(rawTarget: string, repoSourceFile: string): string {
@@ -737,6 +746,7 @@ npx chdf init --url https://play.clickhouse.com --user play --pull
 ${readmeQuickstart}
 
 - Browse all [17 subpath API references](/api/) generated from \`dist/*.d.ts\`
+- Explore runnable [Examples & Integration Guides](/examples/) (Node.js, Next.js, Cloudflare Workers, \`chdb\`, Arrow + Python, Grafana, \`dbt\`)
 - Explore all [${Object.keys(errorsFile.codes).length} error & advisory codes](/errors/) with stable per-code URLs
 - Launch the [Interactive Playground](https://devinrb.github.io/chdf/play/) directly in your browser (zero install)
 `,
@@ -802,6 +812,7 @@ try {
 
 ## Next Steps
 
+- Browse CI-typechecked [Examples & Integration Guides](/examples/) (Next.js App Router, Cloudflare Workers, \`chdb\` Parquet, Arrow + Python, Grafana, \`dbt\`)
 - Understand [Core Concepts](/guide/concepts) (Frames, Semantic Layer v2, Causal Checks, Sealed Queries, MV Synthesis)
 - Explore the [CLI Reference](/guide/cli) (\`init\`, \`pull\`, \`check\`, \`seal\`, \`top\`, \`audit\`, \`run\`, \`head\`, \`describe\`)
 - Configure IDE IntelliSense via [IDE & TypeScript 7 Support](/guide/ide)
@@ -1240,7 +1251,143 @@ ${advisoryEntries.map(([code, e]) => `| [\`${code}\`](/errors/${code}) | ${escap
 `,
   );
 
-  // ---- 7. Sidebar JSON ----------------------------------------------------
+  // ---- 7. Examples & Integrations -----------------------------------------
+  const readExample = (rel: string): string => readFileSync(resolve(ROOT, "examples", rel), "utf8").trimEnd();
+  write(
+    "examples/index.md",
+    adaptRepoMarkdown(readExample("README.md"), "examples/README.md"),
+  );
+
+  write(
+    "examples/node-quickstart.md",
+    `# Node.js Quickstart (\`play.clickhouse.com\`)
+
+Typed query compilation against offline \`catalog.json\` + \`catalog.d.ts\` and live execution against [ClickHouse Playground](https://play.clickhouse.com).
+
+## \`examples/node-quickstart/index.ts\`
+
+\`\`\`ts
+${readExample("node-quickstart/index.ts")}
+\`\`\`
+
+- Generate \`catalog.json\` and \`catalog.d.ts\` for your own server via \`npx chdf init\` or \`npx chdf pull --types catalog.d.ts\`.
+- Source directory: [\`examples/node-quickstart/\`](https://github.com/DevinRB/chdf/tree/main/examples/node-quickstart).
+`,
+  );
+
+  write(
+    "examples/nextjs-sealed-gateway.md",
+    `# Next.js App Router Sealed Gateway
+
+Deploy a compiler-free, non-spoofable multi-tenant ClickHouse gateway in Next.js App Router (\`@chdf/chdf/seal\` at build time, \`@chdf/chdf/sealed\` at runtime).
+
+## 1. Build-Time Seal Script (\`seal.ts\`)
+
+\`\`\`ts
+${readExample("nextjs-sealed-gateway/seal.ts")}
+\`\`\`
+
+## 2. Next.js Route Handler (\`route.ts\`)
+
+\`\`\`ts
+${readExample("nextjs-sealed-gateway/route.ts")}
+\`\`\`
+
+## 3. Browser / Client Caller (\`client.ts\`)
+
+\`\`\`ts
+${readExample("nextjs-sealed-gateway/client.ts")}
+\`\`\`
+
+- Source directory: [\`examples/nextjs-sealed-gateway/\`](https://github.com/DevinRB/chdf/tree/main/examples/nextjs-sealed-gateway).
+`,
+  );
+
+  write(
+    "examples/cloudflare-worker.md",
+    `# Cloudflare Worker Sealed Gateway
+
+Host \`createSealedHandler()\` on Cloudflare Workers using only \`@chdf/chdf/sealed\` — zero SQL compiler, zero Arrow codec, zero Node.js polyfills.
+
+## \`examples/cloudflare-worker/worker.ts\`
+
+\`\`\`ts
+${readExample("cloudflare-worker/worker.ts")}
+\`\`\`
+
+## \`examples/cloudflare-worker/wrangler.toml\`
+
+\`\`\`toml
+${readExample("cloudflare-worker/wrangler.toml")}
+\`\`\`
+
+- Source directory: [\`examples/cloudflare-worker/\`](https://github.com/DevinRB/chdf/tree/main/examples/cloudflare-worker).
+`,
+  );
+
+  write(
+    "examples/chdb-parquet.md",
+    `# Embedded \`chdb\` over Local Parquet
+
+Run ClickHouse queries in-process over local Parquet files with \`@chdf/chdf/chdb\` and \`@chdf/chdf/sources\`.
+
+## \`examples/chdb-parquet/index.ts\`
+
+\`\`\`ts
+${readExample("chdb-parquet/index.ts")}
+\`\`\`
+
+- Source directory: [\`examples/chdb-parquet/\`](https://github.com/DevinRB/chdf/tree/main/examples/chdb-parquet).
+`,
+  );
+
+  write(
+    "examples/arrow-python.md",
+    `# Apache Arrow IPC to Python (\`pyarrow\` / \`polars\` / \`pandas\`)
+
+Export any materialized \`chdf\` \`Table\` via \`table.toArrow()\` (Arrow IPC Stream) and load it zero-copy in Python.
+
+## 1. TypeScript Arrow Export (\`export-arrow.ts\`)
+
+\`\`\`ts
+${readExample("arrow-python/export-arrow.ts")}
+\`\`\`
+
+## 2. Python Consumer (\`analyze.py\`)
+
+\`\`\`python
+${readExample("arrow-python/analyze.py")}
+\`\`\`
+
+- Source directory: [\`examples/arrow-python/\`](https://github.com/DevinRB/chdf/tree/main/examples/arrow-python).
+`,
+  );
+
+  write(
+    "examples/grafana-and-dbt.md",
+    `${adaptRepoMarkdown(readExample("grafana-and-dbt/README.md"), "examples/grafana-and-dbt/README.md")}
+
+## Grafana JSON Route Adapter (\`grafana-proxy.ts\`)
+
+\`\`\`ts
+${readExample("grafana-and-dbt/grafana-proxy.ts")}
+\`\`\`
+
+## Grafana Infinity Query Template (\`grafana-infinity-query.json\`)
+
+\`\`\`json
+${readExample("grafana-and-dbt/grafana-infinity-query.json")}
+\`\`\`
+
+## \`dbt\` Materialized View Synthesis & Ratio-Safe Rollup (\`mv-synthesis.ts\`)
+
+\`\`\`ts
+${readExample("grafana-and-dbt/mv-synthesis.ts")}
+\`\`\`
+`,
+  );
+
+  // ---- 8. Sidebar JSON ----------------------------------------------------
   const sidebar = [
     {
       text: "Guide",
@@ -1255,6 +1402,19 @@ ${advisoryEntries.map(([code, e]) => `| [\`${code}\`](/errors/${code}) | ${escap
         { text: "Security Policy", link: "/guide/security" },
         { text: "Governance", link: "/guide/governance" },
         { text: "Changelog", link: "/guide/changelog" },
+      ],
+    },
+    {
+      text: "Examples & Integrations",
+      collapsed: false,
+      items: [
+        { text: "Overview", link: "/examples/" },
+        { text: "Node.js Quickstart", link: "/examples/node-quickstart" },
+        { text: "Next.js Sealed Gateway", link: "/examples/nextjs-sealed-gateway" },
+        { text: "Cloudflare Worker", link: "/examples/cloudflare-worker" },
+        { text: "Embedded chDB & Parquet", link: "/examples/chdb-parquet" },
+        { text: "Arrow IPC to Python", link: "/examples/arrow-python" },
+        { text: "Grafana & dbt", link: "/examples/grafana-and-dbt" },
       ],
     },
     {
