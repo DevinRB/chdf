@@ -144,7 +144,9 @@
     "support": "node tools/conformance.ts readme",
     "demo:build": "node demo/build.ts",
     "demo": "node demo/server.ts",
-    "check:demo": "node demo/build.ts && node node_modules/typescript/bin/tsc -p demo/tsconfig.json --pretty false"
+    "check:demo": "node demo/build.ts && node node_modules/typescript/bin/tsc -p demo/tsconfig.json --pretty false",
+    "docs:generate": "node site/generate.ts",
+    "docs:build": "node site/generate.ts && npm --prefix site run build"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

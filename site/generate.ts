@@ -1,0 +1,1311 @@
+// Deterministic VitePress documentation generator (`L19`).
+//
+// Reads live repository sources (`package.json`, `spec/data/*.json`, `dist/*.d.ts`,
+// `LAWS.md`, `src/cli.ts`, `docs/*.md`, `SECURITY.md`, `GOVERNANCE.md`, `CHANGELOG.md`)
+// and emits Markdown pages + `sidebar.json` into `site/generated/`.
+//
+// Usage:
+//   node site/generate.ts
+
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, relative, resolve } from "node:path";
+import ts from "ts-floor";
+import { runCli } from "../src/cli.ts";
+import { buildDist } from "../tools/build.ts";
+
+const SITE_DIR = import.meta.dirname;
+const ROOT = resolve(SITE_DIR, "..");
+const GENERATED = resolve(SITE_DIR, "generated");
+
+interface PackageJson {
+  readonly version: string;
+  readonly exports: Readonly<Record<string, { readonly types: string; readonly import: string; readonly require?: string }>>;
+}
+
+interface ErrorsFile {
+  readonly source?: string;
+  readonly codes: Readonly<Record<string, { readonly when: string; readonly fix: string }>>;
+}
+
+interface RulesFile {
+  readonly laws: readonly { readonly id: string; readonly forAll: string; readonly holds: string }[];
+  readonly rules: readonly { readonly id: string; readonly rule: string }[];
+}
+
+interface DocEntry {
+  readonly summary: string;
+  readonly signature?: string;
+  readonly example?: string;
+}
+
+interface DocsFile {
+  readonly constructors: Readonly<Record<string, DocEntry>>;
+  readonly verbs: Readonly<Record<string, DocEntry>>;
+  readonly terminals: Readonly<Record<string, DocEntry>>;
+  readonly operators: Readonly<Record<string, DocEntry>>;
+  readonly builtins: Readonly<Record<string, DocEntry>>;
+  readonly helpers: Readonly<Record<string, DocEntry>>;
+}
+
+interface PackDocsFile {
+  readonly packs: Readonly<Record<string, { readonly summary: string; readonly signature: string; readonly example?: string }>>;
+}
+
+interface SignaturesFile {
+  readonly version: string;
+  readonly constructors: Readonly<Record<string, string>>;
+  readonly verbs: Readonly<Record<string, string>>;
+  readonly terminals: Readonly<Record<string, string>>;
+  readonly operators: Readonly<Record<string, string>>;
+  readonly example: readonly string[];
+}
+
+interface VerbsFile {
+  readonly verbs: readonly {
+    readonly name: string;
+    readonly schema: string;
+    readonly order: string;
+    readonly notes: string;
+    readonly clocks: string;
+    readonly measures: string;
+  }[];
+  readonly propagation: readonly {
+    readonly name: string;
+    readonly clocks: string;
+    readonly measures: string;
+  }[];
+}
+
+export interface SubpathSpec {
+  readonly exportKey: string;
+  readonly importPath: string;
+  readonly slug: string;
+  readonly dtsPath: string;
+  readonly stability: "Stable" | "Experimental";
+  readonly runtime: string;
+  readonly summary: string;
+}
+
+const PACK_META: Readonly<
+  Record<
+    string,
+    {
+      readonly title: string;
+      readonly subtitle: string;
+      readonly intro: string;
+    }
+  >
+> = {
+  qf: {
+    title: "Quantitative Finance (qf)",
+    subtitle: "@chdf/chdf/packs/qf",
+    intro:
+      "Closed-form Black-Scholes pricing & 1st/2nd/3rd-order Greeks, safeguarded Newton-Raphson solvers (IV, YTM, Z-spread, Merton KMV), volatility & drawdown analytics, credit models, risk-parity portfolio construction, and scenario stress grids.",
+  },
+  macro: {
+    title: "Macro-Fundamentals & Regimes (macro)",
+    subtitle: "@chdf/chdf/packs/macro",
+    intro:
+      "Bitemporal point-in-time vintage alignment, macro surprise z-scores, 4-quadrant growth/inflation regime attribution, sovereign debt dynamics, BIS debt-service ratios, breakeven inflation, FedWatch probabilities, and FX carry/translation.",
+  },
+  futures: {
+    title: "Futures Curves & Spreads (futures)",
+    subtitle: "@chdf/chdf/packs/futures",
+    intro:
+      "Term structure, roll & convenience yield, causal continuous returns, Panama display shifts, CME commodity spreads (crack, crush, oilshare, cattle, spark, dark), SOFR & Treasury basis/CTD analytics, seasonal z-scores, and CFTC COT positioning.",
+  },
+  otel: {
+    title: "OpenTelemetry Traces & Logs (otel)",
+    subtitle: "@chdf/chdf/packs/otel",
+    intro:
+      "RED metrics, latency quantiles, slow/error span queries, SLO error budgets & Apdex, trace summaries, service dependency call graphs, and trace-correlated log diagnostics over ClickHouse OpenTelemetry schemas.",
+  },
+  analytics: {
+    title: "Product & Event Analytics (analytics)",
+    subtitle: "@chdf/chdf/packs/analytics",
+    intro:
+      "Multi-step windowFunnel conversion funnels, N-period cohort retention matrices, causal inactivity-gap sessionization, DAU/WAU/MAU stickiness ratios, marketing attribution, and two-sample proportion / Welch t-test A/B analysis.",
+  },
+  genai: {
+    title: "GenAI & LLM Telemetry (genai)",
+    subtitle: "@chdf/chdf/packs/genai",
+    intro:
+      "OTel GenAI SpanAttributes extraction, token usage & cache-hit ratios, causal backward-asofJoin pricing/cost attribution, TTFT/TPS latency metrics, evaluation score summaries, and agent trace tree rollups.",
+  },
+  ops: {
+    title: "ClickHouse Operational Diagnostics (ops)",
+    subtitle: "@chdf/chdf/packs/ops",
+    intro:
+      "Operational health and query diagnostics over system.query_log, system.parts, system.columns, system.mutations, and system.merges — also powering `chdf top` and `chdf audit`.",
+  },
+};
+
+const SUBPATH_META: Readonly<Record<string, { readonly stability: "Stable" | "Experimental"; readonly runtime: string; readonly summary: string }>> = {
+  ".": {
+    stability: "Stable",
+    runtime: "Node 22.18+, Browsers, Edge",
+    summary:
+      "Core typed query DSL (`Frame`, `Expr`, `Agg`), SQL compiler, `connect()`, `ArrowStream` + LZ4/Zstd codec, Semantic Layer v2 (`createModel`, `summarize`, `rollup`, `fromRequest`), `toLocal`, `toSource`/`parseSource`, `ts`, `exact`, and causal/role verification.",
+  },
+  "./sealed": {
+    stability: "Stable",
+    runtime: "Browsers, Edge, Node 22.18+",
+    summary:
+      "Compiler-free, Arrow-free, Node-free runtime for verified `1.0` / migrated `0.5` manifests, HMAC/Ed25519 manifest signature checks, parameter binding, sealed client, and zero-dependency Web-Fetch server gateway (`createSealedHandler`).",
+  },
+  "./arrow": {
+    stability: "Stable",
+    runtime: "Browsers, Edge, Node 22.18+",
+    summary:
+      "Standalone `ArrowStream` codec (`@uwdata/flechette`) with framing checks and pure-TS LZ4 & Zstd decompression for opting `@chdf/chdf/sealed` into Arrow without pulling the compiler.",
+  },
+  "./seal": {
+    stability: "Stable",
+    runtime: "Node 22.18+, Edge, Browsers",
+    summary:
+      "Build-time sealing (`seal`, `pruneHashes`) emitting `1.0` manifests and target artifacts (`handlers`, `endpoints`, `views`, `direct`, `mv`), plus offline `AggregatingMergeTree` + `MATERIALIZED VIEW` synthesis (`synthesizeMv`).",
+  },
+  "./guide": {
+    stability: "Stable",
+    runtime: "Node 22.18+, Browsers, Edge",
+    summary: "Programmatic DSL reference (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) rendered from `spec/data/` with zero bytes in core `@chdf/chdf`.",
+  },
+  "./guide/packs": {
+    stability: "Stable",
+    runtime: "Node 22.18+, Browsers, Edge",
+    summary: "Optional pack documentation catalog registering all 7 domain packs (`qf`, `macro`, `futures`, `otel`, `analytics`, `genai`, `ops`) into `@chdf/chdf/guide`.",
+  },
+  "./packs/qf": {
+    stability: "Experimental",
+    runtime: "Node 22.18+, Browsers, Edge",
+    summary: PACK_META.qf!.intro,
+  },
+  "./packs/macro": {
+    stability: "Experimental",
+    runtime: "Node 22.18+, Browsers, Edge",
+    summary: PACK_META.macro!.intro,
+  },
+  "./packs/futures": {
+    stability: "Experimental",
+    runtime: "Node 22.18+, Browsers, Edge",
+    summary: PACK_META.futures!.intro,
+  },
+  "./packs/otel": {
+    stability: "Experimental",
+    runtime: "Node 22.18+, Browsers, Edge",
+    summary: PACK_META.otel!.intro,
+  },
+  "./packs/analytics": {
+    stability: "Experimental",
+    runtime: "Node 22.18+, Browsers, Edge",
+    summary: PACK_META.analytics!.intro,
+  },
+  "./packs/genai": {
+    stability: "Experimental",
+    runtime: "Node 22.18+, Browsers, Edge",
+    summary: PACK_META.genai!.intro,
+  },
+  "./packs/ops": {
+    stability: "Experimental",
+    runtime: "Node 22.18+, Browsers, Edge",
+    summary: PACK_META.ops!.intro,
+  },
+  "./ts-plugin": {
+    stability: "Experimental",
+    runtime: "Node 22.18+ (`tsserver` 5.x/6.x)",
+    summary:
+      "TypeScript Language Service plugin (ESM & CJS) providing schema-card hovers, `expr`/`where` completions, diagnostics, `Cmd+.` Quick Fixes, semantic tokens, inlay hints, and live-reloading `catalog.json` function docs.",
+  },
+  "./chdb": {
+    stability: "Experimental",
+    runtime: "Node 22.18+ (optional peer `chdb`)",
+    summary: "Embedded in-process ClickHouse transport (`createChdbTransport`, `connectLocal`) via optional peer dependency `chdb` for zero-server local analytics.",
+  },
+  "./sources": {
+    stability: "Experimental",
+    runtime: "Node 22.18+, Browsers, Edge",
+    summary: "L8-safe, schema-discovering external file and federated database builders (`file`, `url`, `s3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `snapshotFromSource`).",
+  },
+  "./io": {
+    stability: "Experimental",
+    runtime: "Browsers, Edge, Node 22.18+",
+    summary: "Pure synchronous (`L10`) client-side Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`) for `toLocal()` and lossless export.",
+  },
+};
+
+function readJson<T>(relPath: string): T {
+  return JSON.parse(readFileSync(resolve(ROOT, relPath), "utf8")) as T;
+}
+
+function writePage(relPath: string, content: string): void {
+  const full = resolve(GENERATED, relPath);
+  mkdirSync(dirname(full), { recursive: true });
+  writeFileSync(full, content.endsWith("\n") ? content : `${content}\n`, "utf8");
+}
+
+/** Escape Vue template characters outside backtick inline code spans (for raw prose / JSDoc). */
+function escapeVueProse(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      let ticks = 0;
+      while (text[i + ticks] === "`") ticks++;
+      const fence = "`".repeat(ticks);
+      const end = text.indexOf(fence, i + ticks);
+      if (end !== -1) {
+        out += text.slice(i, end + ticks);
+        i = end + ticks;
+        continue;
+      }
+      out += fence;
+      i += ticks;
+      continue;
+    }
+    if (text[i] === "{" && text[i + 1] === "{") {
+      out += "&#123;&#123;";
+      i += 2;
+      continue;
+    }
+    if (text[i] === "}" && text[i + 1] === "}") {
+      out += "&#125;&#125;";
+      i += 2;
+      continue;
+    }
+    if (text[i] === "<") {
+      out += "&lt;";
+      i++;
+      continue;
+    }
+    if (text[i] === ">") {
+      out += "&gt;";
+      i++;
+      continue;
+    }
+    if (text.startsWith("_chdf_", i)) {
+      out += "\\_chdf\\_";
+      i += 6;
+      continue;
+    }
+    out += text[i++];
+  }
+  return out;
+}
+
+function escapeTableCell(text: string): string {
+  return escapeVueProse(text).replaceAll("|", "\\|").replace(/\r?\n+/g, " ");
+}
+
+function slugForExport(exportKey: string): string {
+  if (exportKey === ".") return "chdf";
+  return exportKey.slice(2).replaceAll("/", "-");
+}
+
+function importNameForExport(exportKey: string): string {
+  return exportKey === "." ? "@chdf/chdf" : `@chdf/chdf/${exportKey.slice(2)}`;
+}
+
+const SITE_DOC_ROUTE: Readonly<Record<string, string>> = {
+  "docs/ide.md": "/guide/ide",
+  "docs/semver.md": "/guide/semver",
+  "docs/limitations.md": "/guide/limitations",
+  "SECURITY.md": "/guide/security",
+  "GOVERNANCE.md": "/guide/governance",
+  "CHANGELOG.md": "/guide/changelog",
+  "LAWS.md": "/guide/laws",
+  "spec/data/errors.json": "/errors/",
+  "README.md": "/",
+};
+
+function mapRepoTarget(rawTarget: string, repoSourceFile: string): string {
+  if (/^(?:https?:|mailto:|data:|#)/i.test(rawTarget)) {
+    return rawTarget;
+  }
+  const hashIdx = rawTarget.indexOf("#");
+  const pathPart = hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget;
+  const hashPart = hashIdx >= 0 ? rawTarget.slice(hashIdx) : "";
+  if (!pathPart) return rawTarget;
+
+  const absTarget = resolve(dirname(resolve(ROOT, repoSourceFile)), pathPart);
+  const relFromRoot = relative(ROOT, absTarget).replaceAll("\\", "/");
+
+  if (relFromRoot === "README.md" && hashPart === "#entry-points-and-cli") {
+    return "/api/";
+  }
+  if (relFromRoot in SITE_DOC_ROUTE) {
+    return `${SITE_DOC_ROUTE[relFromRoot]}${hashPart}`;
+  }
+
+  const isDir = existsSync(absTarget) && statSync(absTarget).isDirectory();
+  const kind = isDir ? "tree" : "blob";
+  const cleanRel = relFromRoot.replace(/\/+$/, "");
+  return `https://github.com/DevinRB/chdf/${kind}/main/${cleanRel}${hashPart}`;
+}
+
+function consumeInlineCode(line: string, start: number): number {
+  let ticks = 0;
+  while (line[start + ticks] === "`") ticks++;
+  const fence = "`".repeat(ticks);
+  const end = line.indexOf(fence, start + ticks);
+  return end !== -1 ? end + ticks : start + ticks;
+}
+
+/**
+ * Rewrite relative markdown links in copied repository Markdown files and
+ * harden HTML `<code>` tags & `{{ }}` against Vue SFC template parsing.
+ */
+function adaptRepoMarkdown(rawMd: string, repoSourceFile: string): string {
+  const lines = rawMd.split("\n");
+  const out: string[] = [];
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker[0]!;
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen && /^ {0,3}[`~]+\s*$/.test(line)) {
+        inFence = false;
+      }
+      out.push(line);
+      continue;
+    }
+
+    if (inFence) {
+      out.push(line);
+      continue;
+    }
+
+    let rebuilt = "";
+    let i = 0;
+    while (i < line.length) {
+      if (line[i] === "`") {
+        const next = consumeInlineCode(line, i);
+        rebuilt += line.slice(i, next);
+        i = next;
+        continue;
+      }
+      if (line[i] === "[" && (i === 0 || line[i - 1] !== "\\")) {
+        // Scan ahead to find matching `]` (skipping inline code spans inside label).
+        let j = i + 1;
+        let depth = 1;
+        while (j < line.length && depth > 0) {
+          if (line[j] === "`") {
+            j = consumeInlineCode(line, j);
+          } else if (line[j] === "\\" && j + 1 < line.length) {
+            j += 2;
+          } else if (line[j] === "[") {
+            depth++;
+            j++;
+          } else if (line[j] === "]") {
+            depth--;
+            j++;
+          } else {
+            j++;
+          }
+        }
+        if (depth === 0 && line[j] === "(") {
+          const closeParen = line.indexOf(")", j + 1);
+          if (closeParen !== -1) {
+            const inner = line.slice(j + 1, closeParen);
+            const targetMatch = /^([^\s]+)(\s+"[^"]*")?$/.exec(inner.trim());
+            if (targetMatch) {
+              const label = line.slice(i + 1, j - 1);
+              const mapped = mapRepoTarget(targetMatch[1]!, repoSourceFile);
+              const title = targetMatch[2] ?? "";
+              rebuilt += `[${label}](${mapped}${title})`;
+              i = closeParen + 1;
+              continue;
+            }
+          }
+        }
+      }
+      if (line[i] === "{" && line[i + 1] === "{") {
+        rebuilt += "&#123;&#123;";
+        i += 2;
+        continue;
+      }
+      if (line[i] === "}" && line[i + 1] === "}") {
+        rebuilt += "&#125;&#125;";
+        i += 2;
+        continue;
+      }
+      if (line.startsWith("<code>", i)) {
+        rebuilt += "<code v-pre>";
+        i += 6;
+        continue;
+      }
+      rebuilt += line[i++];
+    }
+    out.push(rebuilt);
+  }
+  return out.join("\n");
+}
+
+function getCliHelp(args: readonly string[]): string {
+  const lines: string[] = [];
+  void runCli(args, {
+    stdout: (t) => lines.push(t),
+    stderr: (t) => lines.push(t),
+  });
+  return lines.join("\n").trimEnd();
+}
+
+interface ExtractedSymbol {
+  readonly name: string;
+  readonly kind: "value" | "interface" | "type";
+  readonly jsdoc: string;
+  readonly code: string;
+}
+
+function stripLeadingComments(raw: string): string {
+  return raw.replace(/^\s*(?:\/\*[\s\S]*?\*\/\s*|\/\/.*\r?\n\s*)*/, "").trim();
+}
+
+function extractDeclarationText(node: ts.Node, sf: ts.SourceFile): string {
+  const raw = sf.text.slice(node.getStart(sf, false), node.getEnd());
+  return stripLeadingComments(raw);
+}
+
+function jsdocForSymbol(sym: ts.Symbol, checker: ts.TypeChecker): string {
+  const parts: string[] = [];
+  const doc = ts.displayPartsToString(sym.getDocumentationComment(checker)).trim();
+  if (doc) parts.push(doc);
+  const tags = sym.getJsDocTags(checker);
+  for (const tag of tags) {
+    if (tag.name === "deprecated") {
+      const txt = ts.displayPartsToString(tag.text).trim();
+      parts.push(`**Deprecated:** ${txt || "Deprecated."}`);
+    }
+  }
+  return parts.join("\n\n");
+}
+
+function extractModuleApi(
+  dtsAbsPath: string,
+  program: ts.Program,
+  checker: ts.TypeChecker,
+  contractsExports: ReadonlyMap<string, ts.Symbol>,
+  contractsSf: ts.SourceFile,
+): {
+  readonly values: readonly ExtractedSymbol[];
+  readonly interfaces: readonly ExtractedSymbol[];
+  readonly types: readonly ExtractedSymbol[];
+} {
+  const sf = program.getSourceFile(dtsAbsPath);
+  if (!sf) throw new Error(`TypeScript program failed to load ${dtsAbsPath}`);
+  const modSym = checker.getSymbolAtLocation(sf);
+  if (!modSym) throw new Error(`Missing module symbol for ${dtsAbsPath}`);
+
+  const isIndex = dtsAbsPath.endsWith("/dist/index.d.ts") || dtsAbsPath.endsWith("\\dist\\index.d.ts");
+  const exports = checker.getExportsOfModule(modSym);
+
+  const values: ExtractedSymbol[] = [];
+  const interfaces: ExtractedSymbol[] = [];
+  const types: ExtractedSymbol[] = [];
+  const seen = new Set<string>();
+
+  for (const exp of exports) {
+    if (exp.name === "brand") continue;
+    if (seen.has(exp.name)) continue;
+    seen.add(exp.name);
+
+    const target = exp.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exp) : exp;
+    const decls = target.getDeclarations() ?? [];
+
+    // Check if declared in this file as a runtime value (e.g. `export declare const foo: typeof C.foo`).
+    const localDecls = decls.filter((d) => d.getSourceFile() === sf);
+    const localValueDecl = localDecls.find(
+      (d) =>
+        ts.isVariableDeclaration(d) ||
+        ts.isFunctionDeclaration(d) ||
+        ts.isClassDeclaration(d) ||
+        ts.isEnumDeclaration(d),
+    );
+
+    if (localValueDecl) {
+      let jsdoc = jsdocForSymbol(target, checker);
+      let code = "";
+
+      if (ts.isVariableDeclaration(localValueDecl)) {
+        const stmt = localValueDecl.parent.parent;
+        code = extractDeclarationText(stmt, sf);
+        // Resolve `typeof C.foo` against contracts.d.ts to pick up rich JSDoc + full signature.
+        if (localValueDecl.type && ts.isTypeQueryNode(localValueDecl.type)) {
+          const exprName = localValueDecl.type.exprName;
+          const refName = ts.isQualifiedName(exprName) ? exprName.right.text : exprName.text;
+          const cSym = contractsExports.get(refName);
+          if (cSym) {
+            const cDoc = jsdocForSymbol(cSym, checker);
+            if (!jsdoc && cDoc) jsdoc = cDoc;
+            const cDecls = (cSym.getDeclarations() ?? []).filter((d) => d.getSourceFile() === contractsSf);
+            if (cDecls.length > 0) {
+              code = cDecls
+                .map((d) => {
+                  if (ts.isVariableDeclaration(d)) return extractDeclarationText(d.parent.parent, contractsSf);
+                  return extractDeclarationText(d, contractsSf);
+                })
+                .join("\n");
+            }
+          }
+        } else if (localValueDecl.type && ts.isTypeReferenceNode(localValueDecl.type)) {
+          const tName = localValueDecl.type.typeName;
+          const refName = ts.isQualifiedName(tName) ? tName.right.text : tName.text;
+          const cSym = contractsExports.get(refName);
+          if (cSym) {
+            const cDoc = jsdocForSymbol(cSym, checker);
+            if (!jsdoc && cDoc) jsdoc = cDoc;
+          }
+        }
+      } else {
+        // Function overloads may have multiple declarations in the same file.
+        const fnDecls = localDecls.filter((d) => ts.isFunctionDeclaration(d) || ts.isClassDeclaration(d));
+        code = fnDecls.map((d) => extractDeclarationText(d, sf)).join("\n");
+      }
+
+      if (!code) code = `export declare const ${exp.name}: ${checker.typeToString(checker.getTypeOfSymbolAtLocation(target, sf))};`;
+      values.push({ name: exp.name, kind: "value", jsdoc, code });
+      continue;
+    }
+
+    // For `dist/index.d.ts`, `export type * from "./contracts.js"` re-exports contracts value declarations
+    // (such as `declare function ...`) as type-only exports if not bound to a runtime export in `index.d.ts`.
+    const primaryDecl = decls[0];
+    if (!primaryDecl) continue;
+    const declSf = primaryDecl.getSourceFile();
+    const isIface = decls.some((d) => ts.isInterfaceDeclaration(d));
+    const isTypeAlias = decls.some((d) => ts.isTypeAliasDeclaration(d));
+    const isFnOrVar = decls.some((d) => ts.isFunctionDeclaration(d) || ts.isVariableDeclaration(d));
+
+    // Skip non-exported type-re-exported functions from contracts on index.d.ts unless actually exported as values.
+    if (isIndex && isFnOrVar && !isIface && !isTypeAlias) {
+      continue;
+    }
+
+    const jsdoc = jsdocForSymbol(target, checker);
+    const code = decls
+      .map((d) => {
+        if (ts.isVariableDeclaration(d)) return extractDeclarationText(d.parent.parent, d.getSourceFile());
+        return extractDeclarationText(d, d.getSourceFile());
+      })
+      .join("\n");
+
+    if (isIface) {
+      interfaces.push({ name: exp.name, kind: "interface", jsdoc, code: code || `export interface ${exp.name} {}` });
+    } else if (isTypeAlias) {
+      types.push({ name: exp.name, kind: "type", jsdoc, code: code || `export type ${exp.name} = unknown;` });
+    } else if (declSf === sf) {
+      values.push({ name: exp.name, kind: "value", jsdoc, code });
+    }
+  }
+
+  values.sort((a, b) => a.name.localeCompare(b.name));
+  interfaces.sort((a, b) => a.name.localeCompare(b.name));
+  types.sort((a, b) => a.name.localeCompare(b.name));
+  return { values, interfaces, types };
+}
+
+function renderSymbolSection(sym: ExtractedSymbol, extraDoc?: DocEntry): string {
+  const lines: string[] = [`### \`${sym.name}\``, ""];
+  if (extraDoc?.summary) {
+    lines.push(escapeVueProse(extraDoc.summary), "");
+  }
+  if (sym.jsdoc && (!extraDoc?.summary || !sym.jsdoc.includes(extraDoc.summary))) {
+    lines.push(escapeVueProse(sym.jsdoc), "");
+  }
+  lines.push("```ts", sym.code, "```", "");
+  if (extraDoc?.example) {
+    lines.push("**Example:**", "", "```ts", extraDoc.example, "```", "");
+  }
+  return lines.join("\n");
+}
+
+function renderDocTable(entries: Readonly<Record<string, DocEntry>>, sigs?: Readonly<Record<string, string>>): string {
+  const lines = ["| Symbol | Signature | Summary |", "| :-- | :-- | :-- |"];
+  for (const [name, entry] of Object.entries(entries)) {
+    const sig = sigs?.[name] ?? entry.signature ?? name;
+    lines.push(`| \`${name}\` | \`${sig.replaceAll("`", "\\`").replaceAll("|", "\\|")}\` | ${escapeTableCell(entry.summary)} |`);
+  }
+  return lines.join("\n");
+}
+
+export async function generateDocs(): Promise<{
+  readonly subpaths: readonly SubpathSpec[];
+  readonly errorCodes: readonly string[];
+  readonly packNames: readonly string[];
+  readonly filesWritten: number;
+}> {
+  const pkg = readJson<PackageJson>("package.json");
+  const exportEntries = Object.entries(pkg.exports);
+
+  // Ensure built dist/*.d.ts files exist before generating API reference.
+  const missingDts = exportEntries.some(([, target]) => !existsSync(resolve(ROOT, target.types))) || !existsSync(resolve(ROOT, "dist/contracts.d.ts"));
+  if (missingDts) {
+    await buildDist();
+  }
+
+  const subpaths: SubpathSpec[] = exportEntries.map(([exportKey, target]) => {
+    const meta = SUBPATH_META[exportKey];
+    if (!meta) {
+      throw new Error(`site/generate.ts: unmapped package.json export ${JSON.stringify(exportKey)}. Add it to SUBPATH_META.`);
+    }
+    return {
+      exportKey,
+      importPath: importNameForExport(exportKey),
+      slug: slugForExport(exportKey),
+      dtsPath: target.types,
+      stability: meta.stability,
+      runtime: meta.runtime,
+      summary: meta.summary,
+    };
+  });
+
+  const errorsFile = readJson<ErrorsFile>("spec/data/errors.json");
+  const fixesFile = readJson<Readonly<Record<string, string>>>("spec/data/fixes.json");
+  const rulesFile = readJson<RulesFile>("spec/data/rules.json");
+  const docsFile = readJson<DocsFile>("spec/data/docs.json");
+  const packDocsFile = readJson<PackDocsFile>("spec/data/pack-docs.json");
+  const signaturesFile = readJson<SignaturesFile>("spec/data/signatures.json");
+  const verbsFile = readJson<VerbsFile>("spec/data/verbs.json");
+  const lawsMd = readFileSync(resolve(ROOT, "LAWS.md"), "utf8");
+
+  // Reset generated directory cleanly for determinism.
+  rmSync(GENERATED, { recursive: true, force: true });
+  mkdirSync(GENERATED, { recursive: true });
+  let filesWritten = 0;
+  const write = (relPath: string, content: string): void => {
+    writePage(relPath, content);
+    filesWritten++;
+  };
+
+  // Build flat docs lookup for enriching runtime exports on API pages.
+  const flatDocs = new Map<string, DocEntry>();
+  for (const group of [docsFile.constructors, docsFile.verbs, docsFile.terminals, docsFile.operators, docsFile.builtins, docsFile.helpers]) {
+    for (const [k, v] of Object.entries(group)) {
+      flatDocs.set(k, v);
+    }
+  }
+  for (const [k, v] of Object.entries(packDocsFile.packs)) {
+    flatDocs.set(k, v);
+  }
+
+  // ---- 1. Home (`index.md`) -------------------------------------------------
+  const readmeQuickstart = /## 5-minute quickstart[\s\S]*?(```ts\n[\s\S]*?```)/.exec(readFileSync(resolve(ROOT, "README.md"), "utf8"))?.[1] ?? "";
+  write(
+    "index.md",
+    `---
+layout: home
+title: chdf — Typed analytics over ClickHouse
+hero:
+  name: chdf
+  text: Typed analytics over ClickHouse
+  tagline: One fluent TypeScript chain compiles to one deterministic ClickHouse SELECT — with static catalog types, causal checks, Arrow streaming, and sealed browser bundles.
+  actions:
+    - theme: brand
+      text: 5-Minute Quickstart
+      link: /guide/quickstart
+    - theme: alt
+      text: Interactive Playground
+      link: /play/
+      target: _self
+    - theme: alt
+      text: API Reference
+      link: /api/
+features:
+  - title: Static Catalog Types & Scan Budgets
+    details: chdf pull generates .d.ts declarations directly from ClickHouse catalogs, while EXPLAIN ESTIMATE stops unindexed scans (E-BUDGET) before reading data parts.
+  - title: Compile-Time Causality & Role Algebra
+    details: Catch look-ahead leakage (checkCausal), unproved join fan-out (A-FANOUT), and ratio-averaging bugs (rollup) at compile time instead of shipping plausible wrong numbers.
+  - title: Exploration to Sealed Production
+    details: Prototype with connect() and ArrowStream + LZ4/Zstd, then run chdf seal so browser apps import only @chdf/chdf/sealed (~37 kB gzipped, zero SQL or compiler).
+  - title: 7 Domain Packs, Embedded chDB & MV Synthesis
+    details: Optional subpaths for qf, macro, futures, otel, analytics, genai, and ops, local analytics via @chdf/chdf/chdb and @chdf/chdf/io, and offline AggregatingMergeTree MV synthesis.
+---
+
+## Install & Run in Seconds
+
+\`\`\`bash
+npm install @chdf/chdf
+npx chdf init --url https://play.clickhouse.com --user play --pull
+\`\`\`
+
+${readmeQuickstart}
+
+- Browse all [17 subpath API references](/api/) generated from \`dist/*.d.ts\`
+- Explore all [${Object.keys(errorsFile.codes).length} error & advisory codes](/errors/) with stable per-code URLs
+- Launch the [Interactive Playground](https://devinrb.github.io/chdf/play/) directly in your browser (zero install)
+`,
+  );
+
+  // ---- 2. Guides ------------------------------------------------------------
+  write(
+    "guide/quickstart.md",
+    `# 5-Minute Quickstart
+
+Go from zero to typed ClickHouse query results against the public [ClickHouse Playground](https://play.clickhouse.com) or embedded [chDB](/api/chdb).
+
+## 1. Install \`@chdf/chdf\`
+
+Requires **Node.js 22.18+** (native TypeScript execution supported out of the box) or any modern TypeScript toolchain (\`>= 5.0\` through TypeScript 7 \`tsgo\`).
+
+\`\`\`bash
+npm install @chdf/chdf
+\`\`\`
+
+## 2. Scaffold or Pull Your Catalog
+
+Use \`chdf init\` to scaffold \`catalog.json\`, \`catalog.d.ts\`, \`chdf.example.ts\`, and \`tsconfig.chdf.json\` (pass \`--pull\` to pull live, or run \`chdf pull\` directly):
+
+\`\`\`bash
+npx chdf init
+# Or pull a fresh snapshot + declarations directly:
+npx chdf pull --url https://play.clickhouse.com --user play \\
+  --out catalog.json --types catalog.d.ts --type-name Chdf
+\`\`\`
+
+## 3. Compile Offline & Execute Typed Queries (\`query.ts\`)
+
+${readmeQuickstart}
+
+Run directly with Node 22.18+:
+
+\`\`\`bash
+node query.ts
+\`\`\`
+
+## 4. Try Local Embedded Analytics (Zero Server)
+
+Install the optional \`chdb\` peer dependency to run ClickHouse queries in-process over local Parquet, CSV, JSON, Arrow, or SQLite files:
+
+\`\`\`bash
+npm install chdb
+\`\`\`
+
+\`\`\`ts
+import { connectLocal } from "@chdf/chdf/chdb";
+import { file } from "@chdf/chdf/sources";
+
+const ch = await connectLocal();
+try {
+  const trades = await file(ch, "./trades.parquet");
+  const summary = await trades.groupBy("symbol").agg((r) => ({ n: r.symbol.count() })).collect();
+  console.table([...summary.rows()]);
+} finally {
+  await ch.disconnect();
+}
+\`\`\`
+
+## Next Steps
+
+- Understand [Core Concepts](/guide/concepts) (Frames, Semantic Layer v2, Causal Checks, Sealed Queries, MV Synthesis)
+- Explore the [CLI Reference](/guide/cli) (\`init\`, \`pull\`, \`check\`, \`seal\`, \`top\`, \`audit\`, \`run\`, \`head\`, \`describe\`)
+- Configure IDE IntelliSense via [IDE & TypeScript 7 Support](/guide/ide)
+- Try chains live in the [Interactive Playground](https://devinrb.github.io/chdf/play/)
+`,
+  );
+
+  write(
+    "guide/concepts.md",
+    `# Core Concepts
+
+## 1. Frames & Explicit Execution (\`L1\`)
+
+Every \`Frame\` is immutable and lazy: calling \`.filter()\`, \`.assign()\`, \`.groupBy()\`, or even \`await frame\` performs **zero network requests** (\`L1\`). Execution happens only when you invoke an async terminal (\`.collect()\`, \`.head()\`, \`.show()\`, \`.scalar()\`, \`.stream()\`, \`.toArrow()\`).
+
+- **Offline SQL inspection:** \`.sql()\` is a pure function (\`L15\`) of the plan, catalog snapshot, parameter bindings, capability set, codec, \`now\` timestamp, and compiler version — returning a single deterministic line of ClickHouse SQL alongside typed parameters (\`L8\`).
+- **In-memory local execution:** Wrap any materialized \`Table\` (from ClickHouse or \`@chdf/chdf/io\`) with \`toLocal(table)\` to run \`filter\`, \`select\`, \`assign\`, \`drop\`, \`rename\`, \`distinct\`, \`sortBy\`, \`limit\`, \`groupBy().agg()\`, and \`join\` / \`leftJoin\` with zero network traffic.
+
+## 2. Expressions, Formulas & Parameters
+
+- **Typed accessors:** Column references on \`r\` expose ClickHouse-type-checked methods (\`r.price.mul(r.qty)\`, \`r.date.dt.year()\`, \`r.tags.arr.exists(...)\`, \`r.payload.jsonPath(...)\`).
+- **Formula templates:** Use \`expr\\\`sum(price) / count()\\\`\` and \`where\\\`type = 'detached' and price >= \${minPrice}\\\`\` for concise SQL-like expressions validated by \`@chdf/chdf/ts-plugin\`.
+- **Typed & optional parameters (\`S25\`, \`S26\`):** \`param("name")\` inherits the type and closed enum domain of the column it meets. \`param.optional("name")\` drops its enclosing predicate cleanly when omitted (\`undefined\`), while \`null\` is never treated as omission.
+
+## 3. Semantic Layer v2 & Multi-Tenant RLS
+
+Promote shared dimensions, measures, and relations with \`createModel()\`, then query safely with \`summarize()\`, \`rollup()\`, \`validateRequest()\`, and \`fromRequest()\`:
+
+- **Ratio-safe \`rollup()\`:** \`ratio\` measures store numerator and denominator roles so re-aggregating computes \`sum(num) / sum(den)\` rather than averaging averages.
+- **Row-Level Security (\`requiredFilters\`):** \`RequestPolicy\` enforces non-overridable server-side \`requiredFilters\`, separate \`allowFilterDimensions\` / \`allowGroupDimensions\`, \`requireTimeRange\` / \`maxWindow\`, and complexity caps before compiling SQL.
+
+## 4. Roles, Laws & Proof Ledger (\`L12\`, \`checkCausal\`)
+
+\`chdf\` tracks clock roles (\`eventTime\`, \`knownAt\`, \`entityKeys\`, \`tieBreakSeq\`) and measure additivity (\`additive\`, \`nonAdditive\`, \`ratio\`, \`snapshot\`, \`none\`) through every verb (\`L12\`):
+
+- **Look-ahead detection:** \`checkCausal()\` and \`.expect(law.causal())\` reject forward shifts (\`shift(-1)\`), forward \`asofJoin\`, and post-event \`knownAt\` leakage unless explicitly overridden with \`allowLookahead\`.
+- **Proof & assumption ledger:** \`.expect(law.unique(...))\` and \`.ledger()\` record static proofs, runtime checks, and explicit modeling assumptions (\`A-MODEL-ASSUMPTION\`, \`A-NONCAUSAL\`), enforceable via \`chdf check --require-causal --no-assumptions\`.
+
+## 5. Sealed Queries (\`@chdf/chdf/seal\` & \`@chdf/chdf/sealed\`)
+
+Freeze reviewed queries at build time with \`chdf seal\` (targeting \`endpoints\`, \`handlers\`, \`views\`, or \`direct\`):
+
+- Browser bundles import only [\`@chdf/chdf/sealed\`](/api/sealed) (~37.5 kB gzipped, zero SQL generator, zero compiler, zero Arrow codec by default).
+- \`createSealedHandler()\` provides a zero-dependency Web-Fetch gateway with \`authorize()\` tenant parameter injection, \`Cache-Control\` / \`Vary\` isolation, \`maxBodyBytes\` limits, sanitized errors, and HMAC-SHA256 / Ed25519 manifest signature verification (\`sealVersion: "1.0"\`).
+
+## 6. Offline Materialized View Synthesis (\`synthesizeMv\`)
+
+\`synthesizeMv()\` in [\`@chdf/chdf/seal\`](/api/seal) (and \`chdf seal --target mv\`) converts aggregation queries and \`createModel().summarize()\` frames into offline ClickHouse DDL:
+
+- \`mv.sql\`: \`CREATE TABLE ... ENGINE = AggregatingMergeTree()\`, \`CREATE MATERIALIZED VIEW ... TO ...\`, and commented backfill \`INSERT INTO ... SELECT\`.
+- \`mv-reads.sql\`: L9-normalized \`...Merge()\` queries matching \`Frame.sql()\` semantics (empty \`sum = 0\`, ratio division post-merge, \`ddof\` guards).
+- \`mv-catalog.json\`: ready-to-load \`CatalogSnapshot\` for querying the synthesized rollup table in \`chdf\`.
+`,
+  );
+
+  // CLI Reference extracted live from `src/cli.ts`
+  const cliCommands = ["init", "pull", "info", "describe", "head", "run", "top", "audit", "check", "seal", "doctor", "guide"] as const;
+  const globalHelp = getCliHelp(["--help"]);
+  const cmdSections = cliCommands.map((cmd) => {
+    const usage = getCliHelp([cmd, "--help"]);
+    return `## \`chdf ${cmd}\`\n\n\`\`\`text\n${usage}\n\`\`\`\n`;
+  });
+  write(
+    "guide/cli.md",
+    `# CLI Reference
+
+Run via installed binary \`chdf <command>\` or \`npx @chdf/chdf <command>\`. Output captured directly from \`src/cli.ts\`.
+
+## Global Usage
+
+\`\`\`text
+${globalHelp}
+\`\`\`
+
+${cmdSections.join("\n")}
+`,
+  );
+
+  // Laws & Semantic Rules page
+  const parsedLawsRows = lawsMd
+    .split("\n")
+    .filter((l) => /^\| L\d+/.test(l))
+    .map((line) => {
+      const cells = line.replace(/^\|\s*/, "").replace(/\s*\|\s*$/, "").split(/\s+\|\s+/);
+      return { id: cells[0]!, evidence: cells[3]!, check: cells[4]!, due: cells[5]! };
+    });
+  const lawMetaMap = new Map(parsedLawsRows.map((r) => [r.id, r]));
+  const lawRowsMd = rulesFile.laws
+    .map((l) => {
+      const meta = lawMetaMap.get(l.id);
+      return `| \`${l.id}\` | ${escapeTableCell(l.forAll)} | ${escapeTableCell(l.holds)} | ${meta ? escapeTableCell(meta.evidence) : ""} | ${meta ? escapeTableCell(meta.due) : ""} |`;
+    })
+    .join("\n");
+  const ruleRowsMd = rulesFile.rules.map((r) => `| \`${r.id}\` | ${escapeTableCell(r.rule)} |`).join("\n");
+
+  write(
+    "guide/laws.md",
+    `# Laws & Semantic Rules
+
+Authoritative invariants from [\`LAWS.md\`](https://github.com/DevinRB/chdf/blob/main/LAWS.md) and \`spec/data/rules.json\`.
+
+## Project Laws (\`L1\`–\`L20\`)
+
+| ID | For all … | … it holds that | Evidence | Due |
+| :-- | :-- | :-- | :-- | :-- |
+${lawRowsMd}
+
+## Semantic Rules (\`S1\`–\`S27\`)
+
+| ID | Rule |
+| :-- | :-- |
+${ruleRowsMd}
+`,
+  );
+
+  // Wrapped repository markdown docs
+  write("guide/ide.md", adaptRepoMarkdown(readFileSync(resolve(ROOT, "docs/ide.md"), "utf8"), "docs/ide.md"));
+  write("guide/semver.md", adaptRepoMarkdown(readFileSync(resolve(ROOT, "docs/semver.md"), "utf8"), "docs/semver.md"));
+  write("guide/limitations.md", adaptRepoMarkdown(readFileSync(resolve(ROOT, "docs/limitations.md"), "utf8"), "docs/limitations.md"));
+  write("guide/security.md", adaptRepoMarkdown(readFileSync(resolve(ROOT, "SECURITY.md"), "utf8"), "SECURITY.md"));
+  write("guide/governance.md", adaptRepoMarkdown(readFileSync(resolve(ROOT, "GOVERNANCE.md"), "utf8"), "GOVERNANCE.md"));
+  write("guide/changelog.md", adaptRepoMarkdown(readFileSync(resolve(ROOT, "CHANGELOG.md"), "utf8"), "CHANGELOG.md"));
+
+  // ---- 3. TypeScript Program for dist/*.d.ts --------------------------------
+  const dtsFiles = [resolve(ROOT, "dist/contracts.d.ts"), ...subpaths.map((s) => resolve(ROOT, s.dtsPath))];
+  const program = ts.createProgram(dtsFiles, {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    strict: true,
+    skipLibCheck: true,
+    noEmit: true,
+  });
+  const checker = program.getTypeChecker();
+  const contractsSf = program.getSourceFile(resolve(ROOT, "dist/contracts.d.ts"))!;
+  const contractsSym = checker.getSymbolAtLocation(contractsSf)!;
+  const contractsExports = new Map<string, ts.Symbol>(checker.getExportsOfModule(contractsSym).map((s) => [s.name, s]));
+
+  const extractedBySlug = new Map<string, ReturnType<typeof extractModuleApi>>();
+  for (const sp of subpaths) {
+    extractedBySlug.set(
+      sp.slug,
+      extractModuleApi(resolve(ROOT, sp.dtsPath), program, checker, contractsExports, contractsSf),
+    );
+  }
+
+  // ---- 4. Domain Packs (`/packs/`) ------------------------------------------
+  const packNames = Object.keys(PACK_META);
+  const packCountByNs = new Map<string, number>();
+
+  for (const ns of packNames) {
+    const meta = PACK_META[ns]!;
+    const entries = Object.entries(packDocsFile.packs).filter(([k]) => k.startsWith(`${ns}.`));
+    packCountByNs.set(ns, entries.length);
+
+    const apiExtracted = extractedBySlug.get(`packs-${ns}`);
+    const apiByMember = new Map<string, ExtractedSymbol>();
+    if (apiExtracted) {
+      for (const sym of apiExtracted.values) {
+        apiByMember.set(sym.name, sym);
+      }
+    }
+
+    const helperSections = entries
+      .map(([qualifiedName, entry]) => {
+        const bareName = qualifiedName.slice(ns.length + 1);
+        const apiSym = apiByMember.get(bareName);
+        const lines: string[] = [`## \`${qualifiedName}\``, ""];
+        lines.push(escapeVueProse(entry.summary), "");
+        if (apiSym?.jsdoc && !apiSym.jsdoc.includes(entry.summary)) {
+          lines.push(escapeVueProse(apiSym.jsdoc), "");
+        }
+        lines.push(`- **Signature:** \`${qualifiedName}${entry.signature}\``);
+        if (apiSym) {
+          lines.push("", "```ts", apiSym.code, "```");
+        }
+        if (entry.example) {
+          lines.push("", "**Example:**", "", "```ts", entry.example, "```");
+        }
+        lines.push("");
+        return lines.join("\n");
+      })
+      .join("\n");
+
+    write(
+      `packs/${ns}.md`,
+      `# ${meta.title}
+
+\`import { ${ns} } from "${meta.subtitle}";\`
+
+> **Stability:** \`0.x\`-style experimental at \`1.0.0\` (see [SemVer Policy](/guide/semver)).
+
+${meta.intro}
+
+- **Exported helpers (${entries.length}):** ${entries.map(([k]) => `\`${k}\``).join(", ")}
+- **Type declarations:** [${meta.subtitle} API Reference](/api/packs-${ns})
+
+\`\`\`ts
+import { ${ns} } from "${meta.subtitle}";
+import "@chdf/chdf/guide/packs"; // optional: registers ${ns}.* in help() / searchDocs()
+\`\`\`
+
+---
+
+${helperSections}
+`,
+    );
+  }
+
+  const packIndexRows = packNames
+    .map((ns) => {
+      const meta = PACK_META[ns]!;
+      const count = packCountByNs.get(ns) ?? 0;
+      return `| [\`${meta.subtitle}\`](/packs/${ns}) | ${count} | ${escapeTableCell(meta.intro)} |`;
+    })
+    .join("\n");
+
+  write(
+    "packs/index.md",
+    `# Domain Packs
+
+All 7 optional domain analytics packs live under dedicated \`@chdf/chdf/packs/*\` subpaths, adding **0 B** to core \`@chdf/chdf\`.
+
+> **Stability:** Domain packs are classified as \`0.x\`-style experimental at \`1.0.0\` in [SemVer Policy](/guide/semver).
+
+| Package | Helpers | Scope |
+| :-- | --: | :-- |
+${packIndexRows}
+
+## Loading Pack Docs in REPL / CLI
+
+Import [\`@chdf/chdf/guide/packs\`](/api/guide-packs) (or run \`chdf guide\`) to register all ${Object.keys(packDocsFile.packs).length} pack helpers into \`help()\` and \`searchDocs()\`:
+
+\`\`\`ts
+import "@chdf/chdf/guide/packs";
+import { help, searchDocs } from "@chdf/chdf/guide";
+
+console.log(help("qf.bsGreeks"));
+console.log(searchDocs("windowFunnel"));
+\`\`\`
+`,
+  );
+
+  // ---- 5. Generated API Reference (`/api/`) ---------------------------------
+  write(
+    "api/dsl.md",
+    `# Core DSL Quick Reference
+
+Generated from \`spec/data/docs.json\`, \`spec/data/signatures.json\`, and \`spec/data/verbs.json\` (\`v${signaturesFile.version}\`).
+
+## Constructors & Builders
+
+${renderDocTable(docsFile.constructors, signaturesFile.constructors)}
+
+## Frame Verbs
+
+${renderDocTable(docsFile.verbs, signaturesFile.verbs)}
+
+### Role Propagation (\`L12\`)
+
+| Verb | Schema | Order | Clocks | Measures |
+| :-- | :-- | :-- | :-- | :-- |
+${verbsFile.verbs.map((v) => `| \`${v.name}\` | ${escapeTableCell(v.schema)} | ${escapeTableCell(v.order)} | ${escapeTableCell(v.clocks)} | ${escapeTableCell(v.measures)} |`).join("\n")}
+
+## Execution & Inspection Terminals
+
+${renderDocTable(docsFile.terminals, signaturesFile.terminals)}
+
+## Column & Aggregate Operators
+
+${renderDocTable(docsFile.operators, signaturesFile.operators)}
+
+## Built-in Column Accessors
+
+${renderDocTable(docsFile.builtins)}
+
+## Folded & Subpath Toolkit Helpers
+
+${renderDocTable(docsFile.helpers)}
+`,
+  );
+
+  for (const sp of subpaths) {
+    const api = extractedBySlug.get(sp.slug)!;
+    const isPack = sp.exportKey.startsWith("./packs/");
+    const packNs = isPack ? sp.exportKey.slice("./packs/".length) : undefined;
+
+    const NAMESPACE_DOC_KEY: Readonly<Record<string, string>> = {
+      t: "t.*",
+      law: "law.*",
+      build: "build.*",
+      fn: "fn.* / aggFn.*",
+      aggFn: "fn.* / aggFn.*",
+    };
+
+    const lookupDocForSymbol = (symName: string): DocEntry | undefined => {
+      if (packNs) {
+        return flatDocs.get(`${packNs}.${symName}`) ?? flatDocs.get(symName);
+      }
+      if (sp.slug === "chdf") {
+        return flatDocs.get(symName) ?? (NAMESPACE_DOC_KEY[symName] ? flatDocs.get(NAMESPACE_DOC_KEY[symName]!) : undefined);
+      }
+      return flatDocs.get(symName);
+    };
+
+    const parts: string[] = [
+      `# \`${sp.importPath}\``,
+      "",
+      `> **Stability:** ${sp.stability} ([SemVer Policy](/guide/semver)) · **Runtime:** ${sp.runtime} · **Source:** \`${sp.dtsPath}\``,
+      "",
+      escapeVueProse(sp.summary),
+      "",
+    ];
+
+    if (packNs) {
+      parts.push(`See also the [\`${PACK_META[packNs]!.title}\` Guide](/packs/${packNs}) with domain examples.`, "");
+    }
+
+    parts.push(
+      `Summary: **${api.values.length}** runtime exports · **${api.interfaces.length}** interfaces · **${api.types.length}** type aliases.`,
+      "",
+    );
+
+    if (api.values.length > 0) {
+      parts.push("## Runtime Exports", "");
+      for (const sym of api.values) {
+        parts.push(renderSymbolSection(sym, lookupDocForSymbol(sym.name)));
+      }
+    }
+    if (api.interfaces.length > 0) {
+      parts.push("## Interfaces", "");
+      for (const sym of api.interfaces) {
+        parts.push(renderSymbolSection(sym));
+      }
+    }
+    if (api.types.length > 0) {
+      parts.push("## Type Aliases", "");
+      for (const sym of api.types) {
+        parts.push(renderSymbolSection(sym));
+      }
+    }
+
+    write(`api/${sp.slug}.md`, parts.join("\n"));
+  }
+
+  const subpathTableRows = subpaths
+    .map((sp) => {
+      const api = extractedBySlug.get(sp.slug)!;
+      const total = api.values.length + api.interfaces.length + api.types.length;
+      return `| [\`${sp.importPath}\`](/api/${sp.slug}) | ${sp.stability} | ${sp.runtime} | ${total} | \`${sp.dtsPath}\` |`;
+    })
+    .join("\n");
+
+  write(
+    "api/index.md",
+    `# API Reference
+
+Generated directly from built TypeScript declarations (\`dist/*.d.ts\`) and \`package.json\` exports (**${subpaths.length}** entry points, \`@chdf/chdf@${pkg.version}\`).
+
+- Also browse the [Core DSL Quick Reference](/api/dsl) (every verb, operator, built-in, and terminal with plain-English summaries).
+
+| Entry Point | Stability (1.0) | Runtime | Exported Symbols | Declarations |
+| :-- | :-- | :-- | --: | :-- |
+${subpathTableRows}
+`,
+  );
+
+  // ---- 6. Stable Per-Error-Code Pages (`/errors/` + `/errors/<CODE>`) -------
+  const allCodes = Object.entries(errorsFile.codes);
+  for (const [code, entry] of allCodes) {
+    if (fixesFile[code] !== entry.fix) {
+      throw new Error(`fixes.json mismatch for ${code}`);
+    }
+  }
+  const errorEntries = allCodes.filter(([c]) => c.startsWith("E-"));
+  const advisoryEntries = allCodes.filter(([c]) => c.startsWith("A-"));
+
+  for (const [code, entry] of allCodes) {
+    const isError = code.startsWith("E-");
+    const kindLabel = isError ? "Error Code" : "Advisory Code";
+    const behaviorNote = isError
+      ? `Throws \`ChdfError\` with \`err.code === "${code}"\`, \`err.message\`, \`err.suggestion\`, and optional structured metadata (\`verb\`, \`path\`, \`expression\`, \`server\`, \`httpStatus\`, \`retryable\`, \`estimate\`).`
+      : `Non-fatal diagnostic emitted in \`frame.advise()\`, \`CompiledQuery.checks\`, \`chdf check\`, and \`chdf seal\`. Pass \`--fail-on-advisory\` in CI to promote advisories to failures.`;
+
+    const relatedRules = [...new Set([...(entry.when.match(/\b(?:[LS]\d+)\b/g) ?? [])])];
+    const relatedSection =
+      relatedRules.length > 0
+        ? `\n## Related Laws & Rules\n\n${relatedRules.map((id) => `- [\`${id}\`](/guide/laws)`).join("\n")}\n`
+        : "";
+
+    write(
+      `errors/${code}.md`,
+      `# \`${code}\`
+
+> **Kind:** ${kindLabel} · **Stable URL:** \`https://devinrb.github.io/chdf/errors/${code}\`
+
+## Trigger Condition
+
+${escapeVueProse(entry.when)}
+
+## Recommended Fix
+
+${escapeVueProse(fixesFile[code]!)}
+
+## Diagnostics & Handling
+
+${behaviorNote}
+${relatedSection}
+---
+
+- [All Error & Advisory Codes](/errors/)
+`,
+    );
+  }
+
+  write(
+    "errors/index.md",
+    `# Error & Advisory Codes
+
+Every \`ErrorCode\` (\`E-*\`) and \`AdvisoryCode\` (\`A-*\`) in \`spec/data/errors.json\` has a dedicated, stable documentation URL at \`https://devinrb.github.io/chdf/errors/<CODE>\`.
+
+- **Error codes (\`${errorEntries.length}\`):** Stop compilation or execution by raising \`ChdfError\`.
+- **Advisory codes (\`${advisoryEntries.length}\`):** Non-fatal warnings surfaced via \`frame.advise()\`, \`sql().checks\`, \`chdf check\`, and \`chdf seal\`.
+
+## Errors (\`E-*\`)
+
+| Code | Triggered When | Recommended Fix |
+| :-- | :-- | :-- |
+${errorEntries.map(([code, e]) => `| [\`${code}\`](/errors/${code}) | ${escapeTableCell(e.when)} | ${escapeTableCell(e.fix)} |`).join("\n")}
+
+## Advisories (\`A-*\`)
+
+| Code | Triggered When | Recommended Fix |
+| :-- | :-- | :-- |
+${advisoryEntries.map(([code, e]) => `| [\`${code}\`](/errors/${code}) | ${escapeTableCell(e.when)} | ${escapeTableCell(e.fix)} |`).join("\n")}
+`,
+  );
+
+  // ---- 7. Sidebar JSON ----------------------------------------------------
+  const sidebar = [
+    {
+      text: "Guide",
+      items: [
+        { text: "5-Minute Quickstart", link: "/guide/quickstart" },
+        { text: "Core Concepts", link: "/guide/concepts" },
+        { text: "CLI Reference", link: "/guide/cli" },
+        { text: "Laws & Semantic Rules", link: "/guide/laws" },
+        { text: "IDE & TypeScript 7", link: "/guide/ide" },
+        { text: "SemVer & Deprecation", link: "/guide/semver" },
+        { text: "Known Limitations", link: "/guide/limitations" },
+        { text: "Security Policy", link: "/guide/security" },
+        { text: "Governance", link: "/guide/governance" },
+        { text: "Changelog", link: "/guide/changelog" },
+      ],
+    },
+    {
+      text: "Domain Packs",
+      collapsed: false,
+      items: [
+        { text: "Overview", link: "/packs/" },
+        ...packNames.map((ns) => ({ text: PACK_META[ns]!.title, link: `/packs/${ns}` })),
+      ],
+    },
+    {
+      text: "API Reference",
+      collapsed: false,
+      items: [
+        { text: "Overview (17 Subpaths)", link: "/api/" },
+        { text: "Core DSL Quick Reference", link: "/api/dsl" },
+        ...subpaths.map((sp) => ({ text: sp.importPath, link: `/api/${sp.slug}` })),
+      ],
+    },
+    {
+      text: "Error & Advisory Codes",
+      collapsed: true,
+      items: [
+        { text: "All Codes", link: "/errors/" },
+        {
+          text: `Errors (${errorEntries.length})`,
+          collapsed: true,
+          items: errorEntries.map(([code]) => ({ text: code, link: `/errors/${code}` })),
+        },
+        {
+          text: `Advisories (${advisoryEntries.length})`,
+          collapsed: true,
+          items: advisoryEntries.map(([code]) => ({ text: code, link: `/errors/${code}` })),
+        },
+      ],
+    },
+  ];
+  writePage("sidebar.json", JSON.stringify(sidebar, null, 2));
+
+  return {
+    subpaths,
+    errorCodes: allCodes.map(([code]) => code),
+    packNames,
+    filesWritten,
+  };
+}
+
+if (import.meta.main) {
+  const t0 = performance.now();
+  const res = await generateDocs();
+  console.log(
+    `Generated ${res.filesWritten} docs files (${res.subpaths.length} API subpaths, ${res.packNames.length} packs, ${res.errorCodes.length} error/advisory pages) in ${Math.round(performance.now() - t0)} ms.`,
+  );
+}

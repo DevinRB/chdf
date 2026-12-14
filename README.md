@@ -19,7 +19,7 @@ Typed data models and analytics over ClickHouse in TypeScript and JavaScript.
 
 - **One query moves from exploration to a sealed production bundle.** Prototype with `db.default.uk_price_paid...collect()`, promote shared metrics with `createModel()`, and run `chdf seal` so browser apps import only `@chdf/chdf/sealed` (~30.4 kB gzipped, zero SQL or compiler in the client).
 
-`0.3.0-beta.0` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Interactive Playground](https://devinrb.github.io/chdf/)
+`0.3.0-beta.0` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Documentation](https://devinrb.github.io/chdf/) · [Interactive Playground](https://devinrb.github.io/chdf/play/)
 
 ```bash
 npm install @chdf/chdf
@@ -244,7 +244,7 @@ CLI commands (`src/cli.ts`, shipped as `chdf`, or run via `npx @chdf/chdf <comma
 
 ## Interactive Playground
 
-Try the [live interactive Playground](https://devinrb.github.io/chdf/) in your browser, or run it locally with Monaco TypeScript autocomplete (backed by `chdf pull` declarations), an 11-step walkthrough (**Explore & Research → Declarative → Stamp & Publish → Domain Packs**) plus 18 standalone recipes covering all 7 optional packs (**`@chdf/chdf/packs/qf`**, **`@chdf/chdf/packs/macro`**, **`@chdf/chdf/packs/futures`**, **`@chdf/chdf/packs/otel`**, **`@chdf/chdf/packs/analytics`**, **`@chdf/chdf/packs/genai`**, and **`@chdf/chdf/packs/ops`**), and live execution against the public [ClickHouse Playground](https://clickhouse.com/docs/get-started/sample-datasets/playground) (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows):
+Try the [live interactive Playground](https://devinrb.github.io/chdf/play/) in your browser, or run it locally with Monaco TypeScript autocomplete (backed by `chdf pull` declarations), an 11-step walkthrough (**Explore & Research → Declarative → Stamp & Publish → Domain Packs**) plus 18 standalone recipes covering all 7 optional packs (**`@chdf/chdf/packs/qf`**, **`@chdf/chdf/packs/macro`**, **`@chdf/chdf/packs/futures`**, **`@chdf/chdf/packs/otel`**, **`@chdf/chdf/packs/analytics`**, **`@chdf/chdf/packs/genai`**, and **`@chdf/chdf/packs/ops`**), and live execution against the public [ClickHouse Playground](https://clickhouse.com/docs/get-started/sample-datasets/playground) (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows):
 
 ```bash
 npm run build
@@ -290,6 +290,7 @@ Developed against a locked specification (v0.5) where specification changes requ
 - [`AGENTS.md`](AGENTS.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md) — development loop, rules, and pull-request checks.
 - [`GOVERNANCE.md`](GOVERNANCE.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) — maintainer model, ADR decision process, and community code of conduct.
 - [`CHANGELOG.md`](CHANGELOG.md), [`docs/semver.md`](docs/semver.md), [`docs/ide.md`](docs/ide.md), [Known Limitations](docs/limitations.md), and [`SECURITY.md`](SECURITY.md) — release history, SemVer & deprecation policy, IDE/`ts-plugin`/`tsgo` guide, compile/runtime boundaries (`notYet()` / `E-CAPABILITY`) with workarounds, and deployment security model.
+- `site/` — VitePress documentation site generator (`npm run docs:build`, live at [devinrb.github.io/chdf](https://devinrb.github.io/chdf/)).
 - [`dogfood/`](dogfood/) — project tracking tables modeled and queried in `chdf` to generate the `status` report.
 
 ```bash

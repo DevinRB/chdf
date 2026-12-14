@@ -6,3 +6,8 @@ dist/
 demo/node_modules/
 demo/dist/
 demo/src/generated-libs.ts
+site/node_modules/
+site/dist/
+site/.vitepress/cache/
+site/generated/
+

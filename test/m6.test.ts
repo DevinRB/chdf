@@ -1,13 +1,17 @@
 // Milestone M6 (1.0) readiness tests (decision 0149, #462):
 // verifies L17 (SemVer & deprecation policy), L18 (SECURITY.md policy),
-// L20 (release CI E2E/packaging/conformance gates), and --at M6 readiness audit.
+// L19 (VitePress docs site & per-error-code URLs), L20 (release CI E2E/packaging/conformance gates),
+// and --at M6 readiness audit.
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { test } from "node:test";
+import { generateDocs } from "../site/generate.ts";
 import { parseLaws, readLaws, suite } from "../tools/laws.ts";
 
 const root = new URL("../", import.meta.url);
+const rootDir = resolve(import.meta.dirname, "..");
 const read = (path: string): string => readFileSync(new URL(path, root), "utf8");
 
 test("L17 [fixture]: docs/semver.md is published, linked from README/CHANGELOG/spec, and classifies every package.json export", () => {
@@ -68,16 +72,104 @@ test("L18 [fixture]: SECURITY.md defines active supported versions, reporting SL
   }
 });
 
-test("L20 [fixture]: CI workflows enforce Playground E2E, VSIX packaging, cross-OS tarball smoke, and release conformance", () => {
+test("L19 [fixture]: VitePress docs generator and build cover all 17 subpaths, 7 packs, and every code in spec/data/errors.json", async () => {
+  const pkg = JSON.parse(read("package.json")) as { exports: Record<string, { types: string }> };
+  const errorsFile = JSON.parse(read("spec/data/errors.json")) as {
+    codes: Record<string, { when: string; fix: string }>;
+  };
+  const fixesFile = JSON.parse(read("spec/data/fixes.json")) as Record<string, string>;
+  const packDocsFile = JSON.parse(read("spec/data/pack-docs.json")) as {
+    packs: Record<string, { summary: string; signature: string }>;
+  };
+  const vpConfig = read("site/.vitepress/config.mts");
+  const pagesYml = read(".github/workflows/pages.yml");
+  const ciYml = read(".github/workflows/ci.yml");
+
+  assert.match(vpConfig, /base:\s*"\/chdf\/"/);
+  assert.match(vpConfig, /srcDir:\s*"\.\/generated"/);
+  assert.match(vpConfig, /outDir:\s*"\.\/dist"/);
+  assert.match(vpConfig, /provider:\s*"local"/);
+  assert.match(vpConfig, /link:\s*"\/play\/",\s*target:\s*"_self"/);
+  assert.match(pagesYml, /npm run docs:build/);
+  assert.match(pagesYml, /cp -R demo\/dist\/\. site\/dist\/play\//);
+  assert.match(ciYml, /npm run docs:build/);
+
+  const res = await generateDocs();
+  assert.equal(res.subpaths.length, Object.keys(pkg.exports).length);
+  assert.equal(res.subpaths.length, 17);
+  assert.deepEqual(res.packNames, ["qf", "macro", "futures", "otel", "analytics", "genai", "ops"]);
+
+  const allCodes = Object.keys(errorsFile.codes);
+  assert.equal(allCodes.length, 42);
+  assert.deepEqual(res.errorCodes, allCodes);
+
+  const indexMd = read("site/generated/index.md");
+  assert.match(indexMd, /\/guide\/quickstart/);
+  assert.match(indexMd, /\/play\//);
+  assert.match(indexMd, /\/api\//);
+  assert.match(indexMd, /\/errors\//);
+
+  const apiIndexMd = read("site/generated/api/index.md");
+  for (const sp of res.subpaths) {
+    assert.ok(apiIndexMd.includes(`(/api/${sp.slug})`), `api/index.md missing link for ${sp.importPath}`);
+    const apiPage = read(`site/generated/api/${sp.slug}.md`);
+    assert.ok(apiPage.includes(sp.importPath), `api/${sp.slug}.md missing subpath heading`);
+  }
+
+  for (const ns of res.packNames) {
+    const packMd = read(`site/generated/packs/${ns}.md`);
+    const members = Object.keys(packDocsFile.packs).filter((k) => k.startsWith(`${ns}.`));
+    assert.ok(members.length > 0, `expected pack-docs entries for ${ns}`);
+    for (const member of members) {
+      assert.ok(packMd.includes(`\`${member}\``), `packs/${ns}.md missing helper ${member}`);
+    }
+  }
+
+  const errorsIndexMd = read("site/generated/errors/index.md");
+  for (const code of allCodes) {
+    assert.ok(errorsIndexMd.includes(`(/errors/${code})`), `errors/index.md missing link for ${code}`);
+    const codeMd = read(`site/generated/errors/${code}.md`);
+    assert.ok(codeMd.includes(`# \`${code}\``), `errors/${code}.md missing heading`);
+    assert.ok(codeMd.replaceAll("\\_", "_").includes(fixesFile[code]!), `errors/${code}.md missing fix guidance`);
+  }
+
+  const verifyDist = process.env["CHDF_VERIFY_DOCS_DIST"] === "1" || existsSync(resolve(rootDir, "site/dist/index.html"));
+  if (verifyDist) {
+    assert.ok(existsSync(resolve(rootDir, "site/dist/index.html")), "site/dist/index.html missing");
+    assert.ok(existsSync(resolve(rootDir, "site/dist/errors/index.html")), "site/dist/errors/index.html missing");
+    assert.ok(existsSync(resolve(rootDir, "site/dist/api/index.html")), "site/dist/api/index.html missing");
+    for (const sp of res.subpaths) {
+      assert.ok(
+        existsSync(resolve(rootDir, `site/dist/api/${sp.slug}.html`)),
+        `built HTML missing for subpath ${sp.importPath}: site/dist/api/${sp.slug}.html`,
+      );
+    }
+    for (const ns of res.packNames) {
+      assert.ok(
+        existsSync(resolve(rootDir, `site/dist/packs/${ns}.html`)),
+        `built HTML missing for pack ${ns}: site/dist/packs/${ns}.html`,
+      );
+    }
+    for (const code of allCodes) {
+      assert.ok(
+        existsSync(resolve(rootDir, `site/dist/errors/${code}.html`)),
+        `built HTML missing for error/advisory code ${code}: site/dist/errors/${code}.html`,
+      );
+    }
+  }
+});
+
+test("L20 [fixture]: CI workflows enforce Playground E2E, docs build, VSIX packaging, cross-OS tarball smoke, and release conformance", () => {
   const ci = read(".github/workflows/ci.yml");
   const release = read(".github/workflows/release.yml");
 
   assert.match(ci, /demo\/e2e\.py --offline/);
+  assert.match(ci, /npm run docs:build/);
   assert.match(ci, /tools\/smoke-tarball\.ts/);
   assert.match(ci, /vsce@[\d.]+ package/);
   assert.match(ci, /macos-latest/);
   assert.match(ci, /windows-latest/);
-  assert.match(ci, /needs:\s*\[static,\s*demo,\s*packaging,\s*smoke-os,\s*tests\]/);
+  assert.match(ci, /needs:\s*\[static,\s*demo,\s*docs,\s*packaging,\s*smoke-os,\s*tests\]/);
 
   assert.match(release, /npm run gates/);
   assert.match(release, /tools\/build\.ts --verify/);
@@ -94,18 +186,18 @@ test("§14, §15 [fixture]: LAWS.md enforces M5 currently while --at M6 flags on
   const m6Rows = parsed.laws.filter((law) => law.due === "M6");
   assert.deepEqual(m6Rows.map((law) => law.id), ["L16", "L17", "L18", "L19", "L20"]);
 
-  const passingAllThroughM5PlusL17L18L20 = parsed.laws
-    .filter((law) => law.id === law.target && law.id !== "L16" && law.id !== "L19")
+  const passingAllThroughM5PlusL17ToL20 = parsed.laws
+    .filter((law) => law.id === law.target && law.id !== "L16")
     .flatMap((law) => law.evidence.map((level, i) => `✔ ${law.id} [${level}]: check ${i} (1.0ms)`))
     .join("\n");
 
-  const atM5 = suite(lawsText, passingAllThroughM5PlusL17L18L20);
+  const atM5 = suite(lawsText, passingAllThroughM5PlusL17ToL20);
   assert.equal(atM5.ok, true, atM5.report);
 
-  const atM6 = suite(lawsText, passingAllThroughM5PlusL17L18L20, { at: "M6" });
+  const atM6 = suite(lawsText, passingAllThroughM5PlusL17ToL20, { at: "M6" });
   assert.equal(atM6.ok, false);
   assert.deepEqual(
     atM6.verdicts.filter((v) => v.dueNow && !v.checked).map((v) => v.id),
-    ["L16", "L19"],
+    ["L16"],
   );
 });

@@ -1,5 +1,4 @@
-# Build and deploy the interactive chdf playground SPA to GitHub Pages.
-# Uses relative `./` asset URLs so the same bundle runs at `/` locally and `/chdf/` on Pages.
+# Build and deploy the VitePress documentation site (`/chdf/`) and interactive Playground SPA (`/chdf/play/`) to GitHub Pages.
 name: pages
 
 on:
@@ -7,10 +6,18 @@ on:
   push:
     branches: [main]
     paths:
+      - "site/**"
+      - "docs/**"
+      - "spec/data/**"
       - "demo/**"
       - "src/**"
       - "spec/contracts.ts"
       - "package.json"
+      - "README.md"
+      - "SECURITY.md"
+      - "GOVERNANCE.md"
+      - "CHANGELOG.md"
+      - "LAWS.md"
       - ".github/workflows/pages.yml"
 
 concurrency:
@@ -25,21 +32,36 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            demo/package-lock.json
+            site/package-lock.json
       - run: npm ci
       - run: npm run build
       - run: npm --prefix demo ci
       - run: npm run demo:build
+      - run: npm --prefix site ci
+      - run: npm run docs:build
+      - name: Assemble combined site/dist/ (docs at root, Playground at /play/)
+        run: |
+          rm -rf site/dist/play
+          mkdir -p site/dist/play
+          cp -R demo/dist/. site/dist/play/
+          touch site/dist/.nojekyll
+          test -f site/dist/index.html
+          test -f site/dist/play/index.html
+          test -f site/dist/errors/E-NAME.html
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:
-          path: demo/dist
+          path: site/dist
 
   deploy:
     needs: build
