@@ -231,7 +231,7 @@ const SUBPATH_META: Readonly<Record<string, { readonly stability: "Stable" | "Ex
   "./io": {
     stability: "Experimental",
     runtime: "Browsers, Edge, Node 22.18+",
-    summary: "Pure synchronous (`L10`) client-side Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`) for `toLocal()` and lossless export.",
+    summary: "Pure synchronous (`L10`) client-side Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`, `toJsonSchema`) for `toLocal()`, lossless export, and JSON Schema emission.",
   },
 };
 

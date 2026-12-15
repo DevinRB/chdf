@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { count, desc, t, toLocal } from "../src/index.ts";
+import type { CompiledQuery, EndpointSpec, ResultColumn } from "../spec/contracts.ts";
+import { parseDtype } from "../src/dtype.ts";
+import { ChdfError } from "../src/errors.ts";
+import { count, desc, param, t, tableRef, toLocal } from "../src/index.ts";
 import {
   fromArrow,
   fromCsv,
@@ -10,10 +13,13 @@ import {
   fromTsv,
   toCsv,
   toJson,
+  toJsonSchema,
   toNdjson,
   toTsv,
+  type JsonSchema,
 } from "../src/io.ts";
-import { DateValueImpl, DecimalValueImpl, InstantValueImpl } from "../src/result.ts";
+import { DateValueImpl, DecimalValueImpl, InstantValueImpl, TableImpl } from "../src/result.ts";
+import { seal } from "../src/seal.ts";
 
 test("decision 0121, L5, L10 [fixture]: fromCsv/toCsv and fromTsv/toTsv handle RFC-4180 quoting, BOM, NULL vs empty string, leading-zero codes, and exact round-trips (#362)", () => {
   const csv = [
@@ -331,3 +337,479 @@ test("decision 0121, L5, L10 (#417) [fixture]: io infers Array(T), JSON-serializ
     /E-STREAM-TRUNCATED|Arrow IPC file/i,
   );
 });
+
+function validateSchemaValue(schema: JsonSchema, value: unknown, draft: "2020-12" | "draft-07", path = "$"): string | undefined {
+  if (schema.anyOf !== undefined) {
+    for (const branch of schema.anyOf) {
+      if (validateSchemaValue(branch, value, draft, path) === undefined) return undefined;
+    }
+    return `${path}: value did not match anyOf`;
+  }
+  if (schema.enum !== undefined && !schema.enum.includes(value)) {
+    return `${path}: value ${JSON.stringify(value)} not in enum ${JSON.stringify(schema.enum)}`;
+  }
+  if (schema.type !== undefined) {
+    const allowed = Array.isArray(schema.type) ? schema.type : [schema.type];
+    const matchesType = allowed.some((kind) => {
+      if (kind === "null") return value === null;
+      if (kind === "boolean") return typeof value === "boolean";
+      if (kind === "string") return typeof value === "string";
+      if (kind === "number") return typeof value === "number" && Number.isFinite(value);
+      if (kind === "integer") return typeof value === "number" && Number.isInteger(value);
+      if (kind === "array") return Array.isArray(value);
+      if (kind === "object") return value !== null && typeof value === "object" && !Array.isArray(value);
+      return false;
+    });
+    if (!matchesType) return `${path}: expected type ${JSON.stringify(schema.type)}, got ${value === null ? "null" : Array.isArray(value) ? "array" : typeof value}`;
+  }
+  if (typeof value === "number") {
+    if (schema.minimum !== undefined && value < schema.minimum) return `${path}: ${value} < minimum ${schema.minimum}`;
+    if (schema.maximum !== undefined && value > schema.maximum) return `${path}: ${value} > maximum ${schema.maximum}`;
+  }
+  if (typeof value === "string") {
+    if (schema.pattern !== undefined && !new RegExp(schema.pattern).test(value)) {
+      return `${path}: string ${JSON.stringify(value)} failed pattern ${schema.pattern}`;
+    }
+    if (schema.format === "date" && !/^-?\d{4,6}-\d{2}-\d{2}$/.test(value)) {
+      return `${path}: invalid date format ${JSON.stringify(value)}`;
+    }
+    if (schema.format === "date-time" && !/^-?\d{4,6}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value)) {
+      return `${path}: invalid date-time format ${JSON.stringify(value)}`;
+    }
+    if (schema.format === "uuid" && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) {
+      return `${path}: invalid uuid format ${JSON.stringify(value)}`;
+    }
+    if (schema.format === "ipv4" && !/^(?:25[0-5]|2[0-4]\d|1?\d\d?)(?:\.(?:25[0-5]|2[0-4]\d|1?\d\d?)){3}$/.test(value)) {
+      return `${path}: invalid ipv4 format ${JSON.stringify(value)}`;
+    }
+    if (schema.format === "ipv6" && !value.includes(":")) {
+      return `${path}: invalid ipv6 format ${JSON.stringify(value)}`;
+    }
+  }
+  if (Array.isArray(value)) {
+    if (schema.minItems !== undefined && value.length < schema.minItems) return `${path}: length ${value.length} < minItems ${schema.minItems}`;
+    if (schema.maxItems !== undefined && value.length > schema.maxItems) return `${path}: length ${value.length} > maxItems ${schema.maxItems}`;
+    if (draft === "2020-12" && schema.prefixItems) {
+      for (let i = 0; i < schema.prefixItems.length; i++) {
+        const err = validateSchemaValue(schema.prefixItems[i]!, value[i], draft, `${path}[${i}]`);
+        if (err) return err;
+      }
+      if (schema.items === false && value.length > schema.prefixItems.length) {
+        return `${path}: extra tuple items disallowed`;
+      }
+    } else if (draft === "draft-07" && Array.isArray(schema.items)) {
+      for (let i = 0; i < schema.items.length; i++) {
+        const err = validateSchemaValue(schema.items[i]!, value[i], draft, `${path}[${i}]`);
+        if (err) return err;
+      }
+      if (schema.additionalItems === false && value.length > schema.items.length) {
+        return `${path}: extra tuple items disallowed`;
+      }
+    } else if (schema.items && typeof schema.items === "object" && !Array.isArray(schema.items)) {
+      const itemSchema = schema.items as JsonSchema;
+      for (let i = 0; i < value.length; i++) {
+        const err = validateSchemaValue(itemSchema, value[i], draft, `${path}[${i}]`);
+        if (err) return err;
+      }
+    }
+  }
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    if (schema.required) {
+      for (const req of schema.required) {
+        if (!Object.prototype.hasOwnProperty.call(obj, req)) return `${path}: missing required key ${req}`;
+      }
+    }
+    for (const [k, v] of Object.entries(obj)) {
+      const propSchema = schema.properties && Object.prototype.hasOwnProperty.call(schema.properties, k) ? schema.properties[k] : undefined;
+      if (propSchema) {
+        const err = validateSchemaValue(propSchema, v, draft, `${path}.${k}`);
+        if (err) return err;
+      } else if (schema.additionalProperties === false) {
+        return `${path}: unexpected additional property ${k}`;
+      } else if (schema.additionalProperties && typeof schema.additionalProperties === "object") {
+        const err = validateSchemaValue(schema.additionalProperties, v, draft, `${path}.${k}`);
+        if (err) return err;
+      }
+    }
+  }
+  return undefined;
+}
+
+function assertDeepFrozen(value: unknown, path = "$"): void {
+  if (value !== null && typeof value === "object") {
+    assert.ok(Object.isFrozen(value), `Expected frozen object/array at ${path}`);
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) assertDeepFrozen(value[i], `${path}[${i}]`);
+    } else {
+      for (const [k, v] of Object.entries(value)) assertDeepFrozen(v, `${path}.${k}`);
+    }
+  }
+}
+
+test("L5, L10 [fixture]: toJsonSchema supports CompiledQuery, SealedEntry, EndpointSpec, domains, drafts, and rejects bad inputs (#498)", () => {
+  const orders = tableRef("shop", "orders", {
+    order_id: t.UInt64,
+    side: t.Enum("BUY", "SELL"),
+    active: t.Bool,
+    symbol: t.LowCardinality(t.String),
+    qty: t.UInt32,
+    total: t.Decimal(18, 4),
+    note: t.Nullable(t.String),
+    placed_at: t.DateTime64(3, "UTC"),
+  });
+  const q = orders
+    .filter((r) => [
+      r.side.eq(param("side")),
+      r.active.eq(param("active")),
+      r.symbol.isIn(param("symbols")),
+      r.qty.ge(param.optional("minQty")),
+      r.total.ge(param("minTotal")),
+    ])
+    .select("order_id", "side", "symbol", "qty", "total", "note", "placed_at");
+
+  // 1. Untyped CompiledQuery from .sql()
+  const compiled = q.sql();
+  const fromCompiled = toJsonSchema(compiled);
+  assert.equal(fromCompiled.$schema, "https://json-schema.org/draft/2020-12/schema");
+  assert.deepEqual(Object.keys(fromCompiled.parameters.properties!), ["side", "active", "symbols", "minQty", "minTotal"]);
+  assert.deepEqual(fromCompiled.parameters.required, ["side", "active", "symbols", "minTotal"]);
+  assert.equal(fromCompiled.parameters.additionalProperties, false);
+  assert.deepEqual(fromCompiled.parameters.properties!["side"], { type: "string", enum: ["BUY", "SELL"] });
+  assert.deepEqual(fromCompiled.parameters.properties!["active"], { type: "boolean", enum: [true, false] });
+  assert.deepEqual(fromCompiled.parameters.properties!["symbols"], { type: "array", items: { type: "string" } });
+  assert.deepEqual(fromCompiled.parameters.properties!["minQty"], { type: "integer", minimum: 0, maximum: 4294967295 });
+  assert.deepEqual(fromCompiled.parameters.properties!["minTotal"], { type: "string", pattern: "^-?\\d+(?:\\.\\d{1,4})?$" });
+  assert.deepEqual(fromCompiled.row, { type: "object", additionalProperties: true });
+
+  // 2. SealedEntry across targets (endpoints, views, direct) & EndpointSpec
+  const sealedEndpoints = seal({ q }, { target: "endpoints" });
+  const sealedViews = seal({ q }, { target: "views" });
+  const sealedDirect = seal({ q }, { target: "direct" });
+  const fromRoute = toJsonSchema(sealedEndpoints.manifest.queries[0]!);
+  const fromView = toJsonSchema(sealedViews.manifest.queries[0]!);
+  const fromDirect = toJsonSchema(sealedDirect.manifest.queries[0]!);
+  assert.equal(JSON.stringify(fromRoute), JSON.stringify(fromView));
+  assert.equal(JSON.stringify(fromRoute), JSON.stringify(fromDirect));
+  assert.deepEqual(fromRoute.row.required, ["order_id", "side", "symbol", "qty", "total", "note", "placed_at"]);
+  assert.deepEqual(fromRoute.row.properties!["order_id"], {
+    anyOf: [
+      { type: "integer", minimum: 0, maximum: 9007199254740991 },
+      { type: "string", pattern: "^\\d+$" },
+    ],
+  });
+  assert.deepEqual(fromRoute.row.properties!["note"], {
+    anyOf: [{ type: "string" }, { type: "null" }],
+  });
+  assert.equal(fromRoute.row.additionalProperties, false);
+
+  const parsedArtifact = JSON.parse(sealedEndpoints.serverArtifact) as readonly EndpointSpec[];
+  const fromEndpointSpec = toJsonSchema(parsedArtifact[0]!, { additionalProperties: true });
+  assert.equal(fromEndpointSpec.parameters.additionalProperties, true);
+  assert.deepEqual(fromEndpointSpec.row, { type: "object", additionalProperties: true });
+
+  // 3. CompiledQuery with explicit schema and ParamInfo domains (closed -> enum, declared -> examples never enum, observed -> omitted)
+  const enrichedCompiled: CompiledQuery = {
+    ...compiled,
+    unbound: [
+      {
+        name: "venue",
+        type: "String",
+        required: true,
+        many: false,
+        domain: {
+          list: {
+            standing: "closed",
+            sources: ["constraint"],
+            values: [{ value: "NYSE" }, { value: "NASDAQ" }],
+          },
+        },
+      },
+      {
+        name: "sector",
+        type: "Array(String)",
+        required: false,
+        many: true,
+        domain: {
+          list: {
+            standing: "declared",
+            sources: ["annotation"],
+            values: [{ value: "TECH" }, { value: "FIN" }],
+          },
+        },
+      },
+      {
+        name: "bucket",
+        type: "UInt16",
+        required: true,
+        many: false,
+        domain: {
+          range: {
+            standing: "declared",
+            min: "1",
+            max: "100",
+          },
+        },
+      },
+      {
+        name: "observedOnly",
+        type: "String",
+        required: false,
+        many: false,
+        domain: {
+          list: {
+            standing: "observed",
+            sources: ["observation"],
+            values: [{ value: "SECRET_VAL" }],
+          },
+        },
+      },
+    ] as unknown as CompiledQuery["unbound"],
+    schema: [
+      { name: "order_id", typeText: "UInt64", dtype: parseDtype("UInt64") },
+      { name: "extra_note", typeText: "String", nullable: true },
+      { name: "opaque_expr" },
+    ] as unknown as readonly ResultColumn[],
+  };
+  const enriched = toJsonSchema(enrichedCompiled, { bigintAsString: "always" });
+  assert.deepEqual(enriched.parameters.properties!["venue"], { type: "string", enum: ["NYSE", "NASDAQ"] });
+  assert.deepEqual(enriched.parameters.properties!["sector"], {
+    type: "array",
+    items: { type: "string", examples: ["TECH", "FIN"] },
+  });
+  assert.equal("enum" in (enriched.parameters.properties!["sector"]!.items as JsonSchema), false);
+  assert.deepEqual(enriched.parameters.properties!["bucket"], {
+    type: "integer",
+    minimum: 0,
+    maximum: 65535,
+    examples: [1, 100],
+  });
+  assert.deepEqual(enriched.parameters.properties!["observedOnly"], { type: "string" });
+  assert.deepEqual(enriched.row.properties!["order_id"], { type: "string", pattern: "^\\d+$" });
+  assert.deepEqual(enriched.row.properties!["extra_note"], { anyOf: [{ type: "string" }, { type: "null" }] });
+  assert.deepEqual(enriched.row.properties!["opaque_expr"], {});
+
+  // 4. Rejections
+  assert.throws(() => toJsonSchema(null as never), (e) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => toJsonSchema([] as never), (e) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => toJsonSchema({} as never), (e) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => toJsonSchema(compiled, { draft: "draft-04" as never }), (e) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => toJsonSchema(compiled, { bigintAsString: "never" as never }), (e) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => toJsonSchema(compiled, { additionalProperties: "no" as never }), (e) => e instanceof ChdfError && e.code === "E-TYPE");
+});
+
+test("L5, L10 [fixture]: toJsonSchema maps every ClickHouse type and draft-07 vs 2020-12 tuples accurately (#498)", () => {
+  const col = (name: string, typeText: string): ResultColumn => ({ name, typeText, dtype: parseDtype(typeText) });
+  const columns: readonly ResultColumn[] = [
+    col("i8", "Int8"),
+    col("u8", "UInt8"),
+    col("i16", "Int16"),
+    col("u16", "UInt16"),
+    col("i32", "Int32"),
+    col("u32", "UInt32"),
+    col("i64", "Int64"),
+    col("u128", "UInt128"),
+    col("i256", "Int256"),
+    col("f32", "Float32"),
+    col("dec0", "Decimal(10, 0)"),
+    col("dec4", "Decimal64(4)"),
+    col("d16", "Date"),
+    col("d32", "Date32"),
+    col("dt", "DateTime('UTC')"),
+    col("uid", "UUID"),
+    col("v4", "IPv4"),
+    col("v6", "IPv6"),
+    col("fs", "FixedString(8)"),
+    col("saf", "SimpleAggregateFunction(max, Nullable(UInt64))"),
+    col("arr", "Array(Int16)"),
+    col("kv", "Map(String, Float64)"),
+    col("posTuple", "Tuple(UInt32, String)"),
+    col("namedTuple", "Tuple(id UInt16, tag Nullable(String))"),
+    col("doc", "JSON"),
+  ];
+  const baseQuery: CompiledQuery = {
+    ...tableRef("demo", "t", { k: t.String }).select("k").sql(),
+    unbound: [
+      { name: "p64", type: "Int64", required: true, many: false },
+      { name: "pu256", type: "UInt256", required: true, many: false },
+      { name: "pDay", type: "Date32", required: false, many: false },
+      { name: "pUuid", type: "UUID", required: true, many: false },
+      { name: "pIp4", type: "IPv4", required: false, many: false },
+      { name: "pIp6", type: "IPv6", required: false, many: false },
+    ] as unknown as CompiledQuery["unbound"],
+    schema: columns,
+  };
+
+  const s2020 = toJsonSchema(baseQuery, { draft: "2020-12", bigintAsString: "unsafe" });
+  const s07 = toJsonSchema(baseQuery, { draft: "draft-07", bigintAsString: "always" });
+
+  assert.equal(s2020.$schema, "https://json-schema.org/draft/2020-12/schema");
+  assert.equal(s07.$schema, "http://json-schema.org/draft-07/schema#");
+
+  assert.deepEqual(s2020.parameters.properties!["p64"], { type: "string", pattern: "^-?\\d+$" });
+  assert.deepEqual(s2020.parameters.properties!["pu256"], { type: "string", pattern: "^\\d+$" });
+  assert.deepEqual(s2020.parameters.properties!["pDay"], { type: "string", pattern: "^-?\\d{4,6}-\\d{2}-\\d{2}$", format: "date" });
+  assert.deepEqual(s2020.parameters.properties!["pUuid"], { type: "string", format: "uuid" });
+  assert.deepEqual(s2020.parameters.properties!["pIp4"], { type: "string", format: "ipv4" });
+  assert.deepEqual(s2020.parameters.properties!["pIp6"], { type: "string", format: "ipv6" });
+
+  assert.deepEqual(s2020.row.properties!["i8"], { type: "integer", minimum: -128, maximum: 127 });
+  assert.deepEqual(s2020.row.properties!["u8"], { type: "integer", minimum: 0, maximum: 255 });
+  assert.deepEqual(s2020.row.properties!["i16"], { type: "integer", minimum: -32768, maximum: 32767 });
+  assert.deepEqual(s2020.row.properties!["u16"], { type: "integer", minimum: 0, maximum: 65535 });
+  assert.deepEqual(s2020.row.properties!["i32"], { type: "integer", minimum: -2147483648, maximum: 2147483647 });
+  assert.deepEqual(s2020.row.properties!["u32"], { type: "integer", minimum: 0, maximum: 4294967295 });
+  assert.deepEqual(s2020.row.properties!["dec0"], { type: "string", pattern: "^-?\\d+$" });
+  assert.deepEqual(s2020.row.properties!["dec4"], { type: "string", pattern: "^-?\\d+(?:\\.\\d{1,4})?$" });
+  assert.deepEqual(s2020.row.properties!["d16"], { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$", format: "date" });
+  assert.deepEqual(s2020.row.properties!["dt"], { type: "string", format: "date-time" });
+  assert.deepEqual(s2020.row.properties!["fs"], { type: "string" });
+  assert.deepEqual(s2020.row.properties!["arr"], { type: "array", items: { type: "integer", minimum: -32768, maximum: 32767 } });
+  assert.deepEqual(s2020.row.properties!["kv"], { type: "object", additionalProperties: { type: "number" } });
+  assert.deepEqual(s2020.row.properties!["doc"], {});
+
+  // Named Tuple produces fixed-length tuple schema matching toJsonFriendly array serialization
+  assert.deepEqual(s2020.row.properties!["namedTuple"], {
+    type: "array",
+    prefixItems: [
+      { type: "integer", minimum: 0, maximum: 65535 },
+      { anyOf: [{ type: "string" }, { type: "null" }] },
+    ],
+    items: false,
+    minItems: 2,
+    maxItems: 2,
+  });
+  assert.deepEqual(s07.row.properties!["namedTuple"], {
+    type: "array",
+    items: [
+      { type: "integer", minimum: 0, maximum: 65535 },
+      { anyOf: [{ type: "string" }, { type: "null" }] },
+    ],
+    additionalItems: false,
+    minItems: 2,
+    maxItems: 2,
+  });
+  assert.deepEqual(s07.row.properties!["saf"], {
+    anyOf: [{ type: "string", pattern: "^\\d+$" }, { type: "null" }],
+  });
+  assert.deepEqual(s2020.row.properties!["saf"], {
+    anyOf: [
+      { type: "integer", minimum: 0, maximum: 9007199254740991 },
+      { type: "string", pattern: "^\\d+$" },
+      { type: "null" },
+    ],
+  });
+});
+
+test("L5, L10 [property]: toJsonSchema outputs are deeply frozen, byte-deterministic, and validate real toJson(table) rows (#498)", () => {
+  const colSpecs = {
+    i32: t.Int32,
+    i64: t.Int64,
+    u64: t.UInt64,
+    dec: t.Decimal(18, 4),
+    flag: t.Bool,
+    label: t.LowCardinality(t.String),
+    side: t.Enum("BUY", "SELL"),
+    day: t.Date,
+    ts: t.DateTime64(3, "UTC"),
+    id: t.UUID,
+    ip4: t.IPv4,
+    ip6: t.IPv6,
+    note: t.Nullable(t.String),
+    tags: t.Array(t.UInt16),
+    kv: t.Map(t.String, t.Int64),
+    pair: t.Tuple(t.UInt32, t.Nullable(t.String)),
+    namedPair: t.Tuple(t.UInt16, t.String),
+  } as const;
+
+  const baseFrame = tableRef("demo", "events", colSpecs);
+  const query = baseFrame.filter((r) => [
+    r.side.eq(param("side")),
+    r.i64.ge(param("minId")),
+    r.label.isIn(param.optional("labels")),
+  ]);
+  const sealed = seal({ query }, { target: "endpoints" }).manifest.queries[0]!;
+  // Inject a named Tuple column alongside sealed output to exercise exact named-Tuple JSON output.
+  const entryWithNamedTuple = {
+    ...sealed,
+    columns: sealed.columns.map((c) => (c.name === "namedPair" ? { name: "namedPair", type: "Tuple(code UInt16, tag String)" } : c)),
+  };
+
+  const rowsInput = [
+    {
+      i32: -42,
+      i64: 123n,
+      u64: 9_007_199_254_740_993n,
+      dec: new DecimalValueImpl(123450n, 4),
+      flag: true,
+      label: "alpha",
+      side: "BUY",
+      day: new DateValueImpl(20454),
+      ts: new InstantValueImpl(1_767_225_600_125n, 3),
+      id: "550e8400-e29b-41d4-a716-446655440000",
+      ip4: "192.0.2.1",
+      ip6: "2001:db8::1",
+      note: null,
+      tags: [1, 200],
+      kv: new Map<string, bigint>([["safe", 42n], ["wide", 9_007_199_254_740_999n]]),
+      pair: [7, "ok"],
+      namedPair: [99, "tag-a"],
+    },
+    {
+      i32: 2_147_483_647,
+      i64: -9_007_199_254_740_999n,
+      u64: 0n,
+      dec: new DecimalValueImpl(-50000n, 4),
+      flag: false,
+      label: "beta",
+      side: "SELL",
+      day: new DateValueImpl(20455),
+      ts: new InstantValueImpl(1_767_225_601_000n, 3),
+      id: "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+      ip4: "10.0.0.1",
+      ip6: "::1",
+      note: "memo",
+      tags: [],
+      kv: new Map<string, bigint>(),
+      pair: [0, null],
+      namedPair: [1, "tag-b"],
+    },
+  ];
+  const table = fromRows(rowsInput, { columns: colSpecs });
+  assert.ok(table instanceof TableImpl);
+
+  for (const draft of ["2020-12", "draft-07"] as const) {
+    for (const bigintAsString of ["unsafe", "always"] as const) {
+      const a = toJsonSchema(entryWithNamedTuple, { draft, bigintAsString });
+      const b = toJsonSchema(entryWithNamedTuple, { draft, bigintAsString });
+      assertDeepFrozen(a);
+      assert.equal(JSON.stringify(a), JSON.stringify(b), `byte determinism failed for ${draft}/${bigintAsString}`);
+
+      const jsonRows = JSON.parse(toJson(table, { bigintAsString })) as Record<string, unknown>[];
+      assert.equal(jsonRows.length, 2);
+      for (let i = 0; i < jsonRows.length; i++) {
+        const err = validateSchemaValue(a.row, jsonRows[i], draft, `row[${i}]`);
+        assert.equal(err, undefined, `${draft}/${bigintAsString}: ${err}`);
+      }
+
+      // Valid parameters validate cleanly against parameters schema
+      const validParams = { side: "BUY", minId: "9007199254740993" };
+      assert.equal(validateSchemaValue(a.parameters, validParams, draft, "params"), undefined);
+      assert.ok(validateSchemaValue(a.parameters, { side: "HOLD", minId: "1" }, draft) !== undefined);
+      assert.ok(validateSchemaValue(a.parameters, { side: "BUY", minId: 1 }, draft) !== undefined);
+      assert.ok(validateSchemaValue(a.parameters, { side: "BUY", minId: "1", extra: true }, draft) !== undefined);
+
+      // Invalid rows must be rejected
+      const missingCol = { ...jsonRows[0] };
+      delete missingCol["label"];
+      assert.ok(validateSchemaValue(a.row, missingCol, draft) !== undefined);
+      assert.ok(validateSchemaValue(a.row, { ...jsonRows[0], extraCol: 1 }, draft) !== undefined);
+      assert.ok(validateSchemaValue(a.row, { ...jsonRows[0], namedPair: [1] }, draft) !== undefined);
+      assert.ok(validateSchemaValue(a.row, { ...jsonRows[0], namedPair: { code: 1, tag: "a" } }, draft) !== undefined);
+      if (bigintAsString === "always") {
+        assert.ok(validateSchemaValue(a.row, { ...jsonRows[0], i64: 123 }, draft) !== undefined);
+      }
+    }
+  }
+});
+
