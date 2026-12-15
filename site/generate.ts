@@ -19,7 +19,9 @@ const GENERATED = resolve(SITE_DIR, "generated");
 
 interface PackageJson {
   readonly version: string;
-  readonly exports: Readonly<Record<string, { readonly types: string; readonly import: string; readonly require?: string }>>;
+  readonly exports: Readonly<
+    Record<string, { readonly types: string; readonly import: string; readonly default?: string; readonly require?: string }>
+  >;
 }
 
 interface ErrorsFile {
@@ -810,6 +812,13 @@ try {
 }
 \`\`\`
 
+## CommonJS & ESM
+
+All \`@chdf/chdf\` subpath entry points are shipped as pure ESM modules with zero top-level \`await\` and expose a \`"default"\` export condition alongside \`"import"\` and \`"types"\`.
+
+- **Node.js \`>= 22.18\` CommonJS:** Direct \`require("@chdf/chdf")\`, \`require("@chdf/chdf/sealed")\`, and all other subpath \`require()\` calls work out of the box without \`ERR_REQUIRE_ESM\`.
+- **TypeScript CommonJS consumers:** Static \`import\` / \`require("@chdf/chdf")\` typechecks in CJS under TypeScript \`>= 5.8\` (and TypeScript 7.0) with \`moduleResolution: "nodenext"\`. Under TypeScript \`< 5.8\` with \`moduleResolution: "node16"\` / \`"nodenext"\`, or for universal compatibility across all CJS tooling, load entry points dynamically with \`await import("@chdf/chdf")\`.
+
 ## Next Steps
 
 - Browse CI-typechecked [Examples & Integration Guides](/examples/) (Next.js App Router, Cloudflare Workers, \`chdb\` Parquet, Arrow + Python, Grafana, \`dbt\`)
@@ -1177,6 +1186,10 @@ Generated directly from built TypeScript declarations (\`dist/*.d.ts\`) and \`pa
 | Entry Point | Stability (1.0) | Runtime | Exported Symbols | Declarations |
 | :-- | :-- | :-- | --: | :-- |
 ${subpathTableRows}
+
+## Loading in CommonJS
+
+On Node.js \`>= 22.18\`, every subpath entry point can be loaded directly via \`require("@chdf/chdf")\` / \`require("@chdf/chdf/sealed")\` (all ESM bundles contain zero top-level \`await\` and export a \`"default"\` condition). For TypeScript \`< 5.8\` with \`moduleResolution: "node16"\` / \`"nodenext"\` or older runtimes, use \`await import("@chdf/chdf")\`.
 `,
   );
 

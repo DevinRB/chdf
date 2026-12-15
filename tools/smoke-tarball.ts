@@ -284,7 +284,7 @@ console.log(JSON.stringify({ subpaths: subpaths.length, chdbOutcome, sqlOk: true
   const parsed = JSON.parse(esmOut) as { readonly subpaths: number; readonly chdbOutcome: string };
   assert.equal(parsed.subpaths, 17);
 
-  // Also test CJS loading in a standalone `.cjs` file.
+  // Also test CJS loading (`require()` and `await import()`) across all 17 subpaths in standalone `.cjs` files.
   writeFileSync(
     join(consumer, "smoke-plugin.cjs"),
     `const assert = require("node:assert/strict");
@@ -296,6 +296,124 @@ assert.equal(typeof plugin({ typescript: {} }).create, "function");
     "utf8",
   );
   execFileSync(process.execPath, [join(consumer, "smoke-plugin.cjs")], { cwd: consumer, encoding: "utf8" });
+
+  writeFileSync(
+    join(consumer, "smoke-cjs.cjs"),
+    `const assert = require("node:assert/strict");
+
+const subpaths = ${JSON.stringify(subpaths)};
+const requiredMods = new Map();
+for (const spec of subpaths) {
+  const mod = require(spec);
+  const keys = Object.keys(mod);
+  assert.ok(keys.length > 0 || typeof mod === "function", \`CJS require(\${spec}) must have non-empty exports\`);
+  requiredMods.set(spec, mod);
+}
+
+// Real API calls via require("@chdf/chdf"), require("@chdf/chdf/sealed"), and every subpath
+const chdf = require("@chdf/chdf");
+const io = require("@chdf/chdf/io");
+const arrow = require("@chdf/chdf/arrow");
+const sealMod = require("@chdf/chdf/seal");
+const sealed = require("@chdf/chdf/sealed");
+const guideMod = require("@chdf/chdf/guide");
+require("@chdf/chdf/guide/packs");
+const sources = require("@chdf/chdf/sources");
+const chdbMod = require("@chdf/chdf/chdb");
+const tsPlugin = require("@chdf/chdf/ts-plugin");
+
+const trades = chdf.tableRef("market", "trades", {
+  symbol: chdf.t.LowCardinality(chdf.t.String),
+  price: chdf.t.Float64,
+  qty: chdf.t.UInt32,
+});
+const frame = trades
+  .filter((r) => r.symbol.eq(chdf.param("sym")))
+  .groupBy("symbol")
+  .agg((r) => ({ n: chdf.count(), total: r.price.mul(r.qty).sum() }));
+const compiled = frame.bind({ sym: "SPY" }).sql();
+assert.ok(compiled.sql.includes("SELECT") && compiled.sql.includes("{sym:String}"), compiled.sql);
+const reparsed = chdf.parseSource(chdf.toSource(frame.toIR()), { mode: "safe" });
+assert.equal(chdf.planHash(reparsed), chdf.planHash(frame.toIR()));
+
+const tbl = io.fromCsv("sym,px\\nSPY,500\\nQQQ,400\\n");
+const filtered = chdf.toLocal(tbl).filter((r) => r.px.gt(450)).collect();
+assert.equal(filtered.numRows, 1);
+const ipc = arrow.encodeArrowStream(filtered);
+const decoded = arrow.decodeArrowStream(ipc, filtered.meta);
+assert.equal(decoded.numRows, 1);
+
+const out = sealMod.seal(
+  { q: frame },
+  { target: "endpoints", signKey: "cjs-smoke-key", signKeyId: "k1" },
+);
+const manifest = sealed.verifyManifest(out.manifest, {
+  signature: out.signature,
+  verifyKey: "cjs-smoke-key",
+  keyId: "k1",
+});
+const client = sealed.createSealedClient(manifest, { url: "https://ch.example.invalid" });
+const sealedCall = client.call("q", { sym: "SPY" });
+assert.equal(sealedCall.hash, manifest.queries[0].hash);
+const handler = sealed.createSealedHandler(out.serverArtifact, {
+  url: "https://ch.example.invalid",
+  fetch: async () => new Response(new Uint8Array([0]), { status: 200 }),
+});
+
+assert.ok(guideMod.guide().length > 100);
+assert.ok(guideMod.help("wavg").includes("Weighted average"));
+assert.ok(guideMod.help("qf.bsGreeks").includes("bsGreeks"));
+assert.equal(typeof require("@chdf/chdf/packs/qf").qf.bsGreeks, "function");
+assert.equal(typeof require("@chdf/chdf/packs/otel").otel.redMetrics, "function");
+assert.equal(typeof require("@chdf/chdf/packs/macro").macro.macroQuadrant, "function");
+assert.equal(typeof require("@chdf/chdf/packs/futures").futures.rollYield, "function");
+assert.equal(typeof require("@chdf/chdf/packs/analytics").analytics.funnel, "function");
+assert.equal(typeof require("@chdf/chdf/packs/genai").genai.tokenUsage, "function");
+assert.equal(typeof require("@chdf/chdf/packs/ops").ops.queryLogSummary, "function");
+assert.equal(sources.fileExpr("events.parquet").format, "Parquet");
+assert.equal(typeof tsPlugin, "function");
+assert.equal(typeof tsPlugin({ typescript: {} }).create, "function");
+
+async function main() {
+  const miss = await handler(new Request("https://app.example.invalid/unknown", { method: "POST" }));
+  assert.equal(miss.status, 404);
+  const hit = await handler(new Request("https://app.example.invalid" + manifest.queries[0].route + "?sym=SPY", { method: "GET" }));
+  assert.equal(hit.status, 200);
+
+  const transport = chdbMod.createChdbTransport();
+  await transport.close();
+  try {
+    const conn = await chdbMod.connectLocal();
+    await conn.close?.();
+  } catch (err) {
+    assert.ok(err instanceof chdf.ChdfError, \`Expected ChdfError in CJS, got \${String(err)}\`);
+    assert.equal(err.code, "E-CAPABILITY");
+  }
+
+  // Dynamic await import(...) from CJS across all 17 subpaths shares the same runtime module graph
+  for (const spec of subpaths) {
+    const esmMod = await import(spec);
+    assert.ok(Object.keys(esmMod).length > 0, \`CJS await import(\${spec}) must be non-empty\`);
+  }
+  const esmChdf = await import("@chdf/chdf");
+  const esmSealed = await import("@chdf/chdf/sealed");
+  assert.equal(esmChdf.tableRef, chdf.tableRef);
+  assert.equal(esmChdf.ChdfError, chdf.ChdfError);
+  assert.equal(esmSealed.createSealedClient, sealed.createSealedClient);
+
+  console.log(JSON.stringify({ cjsSubpaths: requiredMods.size, cjsRequireOk: true, cjsImportOk: true }));
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`,
+    "utf8",
+  );
+  const cjsOut = execFileSync(process.execPath, [join(consumer, "smoke-cjs.cjs")], { cwd: consumer, encoding: "utf8" }).trim();
+  const cjsParsed = JSON.parse(cjsOut) as { readonly cjsSubpaths: number };
+  assert.equal(cjsParsed.cjsSubpaths, 17);
 
   // CLI checks via `npx --no-install chdf` from the installed package.
   const helpOut = runNpx(["--no-install", "chdf", "--help"], consumer);
@@ -314,7 +432,7 @@ assert.equal(typeof plugin({ typescript: {} }).create, "function");
   assert.match(guideOut, /Weighted average/);
 
   console.log(
-    `Tarball smoke passed on ${process.platform}/${process.arch}: ${parsed.subpaths} subpaths, ts-plugin (ESM+CJS), chdb (${parsed.chdbOutcome}), CLI (${verOut}).`,
+    `Tarball smoke passed on ${process.platform}/${process.arch}: ${parsed.subpaths} subpaths (ESM + CJS require/import), ts-plugin (ESM+CJS), chdb (${parsed.chdbOutcome}), CLI (${verOut}).`,
   );
 } finally {
   rmSync(work, { recursive: true, force: true });

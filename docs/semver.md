@@ -73,6 +73,12 @@ Because sealed hashes intentionally track exact server SQL (`spec/spec.md` §12.
 | **ClickHouse** | `26.8 LTS` through latest release (plus embedded `chdb`) | Targets the default (new) analyzer only (`enable_analyzer=0` dropped per [decision 0075](../decisions/0075-drop-old-analyzer-and-orchestration.md)); verified across the 22-cell conformance matrix ([`nightly.yml`](../.github/workflows/nightly.yml), `test/support.json`). |
 | **Browsers** | Modern evergreen Chromium, Firefox, and Safari | ESM + Web Fetch + WebCrypto (`Ed25519` / `SubtleCrypto`) + optional OPFS; browser bundles verified via Playwright E2E and `npm run browsers`. |
 
+### Module formats (ESM & CommonJS)
+
+- **ESM (`import`):** All 17 entry points in [`package.json`](../package.json) expose `"types"` and `"import"` conditions (`"type": "module"`).
+- **CommonJS (`require()` on Node `>= 22.18`):** All 16 ESM entry points have zero top-level `await` and expose a `"default"` condition beside `"import"` (and `@chdf/chdf/ts-plugin` also ships `"require": "./dist/ts-plugin.cjs"`), so `require("@chdf/chdf")`, `require("@chdf/chdf/sealed")`, and all subpath exports load synchronously in CommonJS on Node `>= 22.18` (checked with TypeScript `>= 5.8` `"module": "NodeNext"` and TypeScript 7 `"module": "NodeNext"` or `"CommonJS"`).
+- **Universal fallback (`await import(...)`):** Dynamic `await import("@chdf/chdf")` / `await import("@chdf/chdf/sealed")` works across all CommonJS Node environments and older TypeScript configurations (`< 5.8` or `"moduleResolution": "node16"`).
+
 ---
 
 ## Deprecation policy

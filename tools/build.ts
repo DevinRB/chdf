@@ -17,7 +17,7 @@
 //   node tools/build.ts --verify   build dist/ and verify sealed isolation + runtime-to-.d.ts export parity
 
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1023,20 +1023,57 @@ function collectDtsValueExports(dtsPath: string, seen = new Set<string>()): Set<
   return names;
 }
 
+function hasTopLevelAwait(node: ts.Node): boolean {
+  if (ts.isAwaitExpression(node) || (ts.isForOfStatement(node) && Boolean(node.awaitModifier))) {
+    return true;
+  }
+  if (ts.isFunctionLike(node) || ts.isClassLike(node)) {
+    return false;
+  }
+  let found = false;
+  ts.forEachChild(node, (child) => {
+    if (!found && hasTopLevelAwait(child)) found = true;
+  });
+  return found;
+}
+
+function collectJsFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const abs = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...collectJsFiles(abs));
+    else if (entry.isFile() && entry.name.endsWith(".js")) out.push(abs);
+  }
+  return out;
+}
+
 /**
- * Verify built `dist/` artifacts (#376, #414):
- * 1. Exact runtime-to-`.d.ts` export parity across every `package.json` subpath export.
- * 2. Module scoping (`export {};`) on `dist/contracts.d.ts` and `dist/packs/*.d.ts`.
- * 3. `dist/cli.js` executable shebang, permissions, and shared chunks with `dist/index.js`.
- * 4. Type-check `{ now, ChdfError }` from `dist/index.js` and `ChdbModuleLike`/`ChdbSessionLike` from `dist/chdb.js` on TS 5.0 and TS 7.0.
+ * Verify built `dist/` artifacts (#376, #414, #499):
+ * 1. Exact runtime-to-`.d.ts` export parity across every `package.json` subpath export, plus `default`/`require` export validity.
+ * 2. Zero top-level `await` across all built `dist/` `.js` modules so Node >= 22.18 `require(esm)` succeeds.
+ * 3. Module scoping (`export {};`) on `dist/contracts.d.ts` and `dist/packs/*.d.ts`.
+ * 4. `dist/cli.js` executable shebang, permissions, and shared chunks with `dist/index.js`.
+ * 5. Type-check ESM and CommonJS consumers (`module: "NodeNext"` and `module: "CommonJS"`) on both TS 5.0 and TS 7.0.
  */
 export async function verifyDist(): Promise<{ readonly subpathsChecked: number }> {
   const pkg = JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf8")) as {
-    readonly exports: Readonly<Record<string, { readonly types: string; readonly import: string }>>;
+    readonly exports: Readonly<
+      Record<string, { readonly types: string; readonly import: string; readonly default?: string; readonly require?: string }>
+    >;
   };
 
   let subpathsChecked = 0;
   for (const [subpath, target] of Object.entries(pkg.exports)) {
+    if (subpath === "./ts-plugin") {
+      if (!target.require || !existsSync(resolve(ROOT, target.require))) {
+        throw new Error(`Export ${subpath} must provide an existing "require" target (got ${JSON.stringify(target.require)}).`);
+      }
+    } else if (target.default !== target.import) {
+      throw new Error(
+        `Export ${subpath} must set "default" equal to "import" (${JSON.stringify(target.import)}), got ${JSON.stringify(target.default)}.`,
+      );
+    }
+
     const jsPath = resolve(ROOT, target.import);
     const dtsPath = resolve(ROOT, target.types);
     const mod = (await import(`${pathToFileURL(jsPath).href}?verify=${Date.now()}`)) as Record<string, unknown>;
@@ -1053,6 +1090,14 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
       );
     }
     subpathsChecked++;
+  }
+
+  for (const jsFile of collectJsFiles(DIST)) {
+    const srcText = readFileSync(jsFile, "utf8");
+    const sf = ts.createSourceFile(jsFile, srcText, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+    if (hasTopLevelAwait(sf)) {
+      throw new Error(`Built module ${jsFile} contains top-level await, which breaks Node CJS require().`);
+    }
   }
 
   for (const rel of ["contracts.d.ts", ...PACK_NAMES.map((n) => `packs/${n}.d.ts`)]) {
@@ -1172,9 +1217,11 @@ void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOp
       }),
       "utf8",
     );
+    const ts5Bin = resolve(ROOT, "node_modules/ts-floor/bin/tsc");
+    const ts7Bin = resolve(ROOT, "node_modules/typescript/bin/tsc");
     for (const [label, tscBin] of [
-      ["TS 5.0 (floor)", resolve(ROOT, "node_modules/ts-floor/bin/tsc")],
-      ["TS 7.0 (current)", resolve(ROOT, "node_modules/typescript/bin/tsc")],
+      ["TS 5.0 (floor)", ts5Bin],
+      ["TS 7.0 (current)", ts7Bin],
     ] as const) {
       try {
         execFileSync(process.execPath, [tscBin, "-p", join(tmpDir, "tsconfig.json"), "--pretty", "false"], {
@@ -1185,6 +1232,154 @@ void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOp
       } catch (err: unknown) {
         const e = err as { stdout?: string; stderr?: string };
         throw new Error(`dist declaration verify failed on ${label}:\n${e.stdout ?? ""}\n${e.stderr ?? ""}`);
+      }
+    }
+
+    // Verify CommonJS consumer declaration resolution across TS 7.0 (`module: "NodeNext"` and `module: "CommonJS"`)
+    // and TS 5.0 floor (`module: "NodeNext"` and `module: "CommonJS"` with `moduleResolution: "NodeNext"` via `await import()`).
+    const cjsDir = join(tmpDir, "cjs-consumer");
+    const cjsPkgDir = join(cjsDir, "node_modules", "@chdf", "chdf");
+    mkdirSync(cjsPkgDir, { recursive: true });
+    copyFileSync(resolve(ROOT, "package.json"), join(cjsPkgDir, "package.json"));
+    cpSync(DIST, join(cjsPkgDir, "dist"), { recursive: true });
+    writeFileSync(join(cjsDir, "package.json"), JSON.stringify({ name: "verify-cjs", type: "commonjs" }), "utf8");
+
+    writeFileSync(
+      join(cjsDir, "cjs-static.ts"),
+      `import { tableRef, t, count, type CompiledQuery } from "@chdf/chdf";
+import { createSealedClient, createSealedHandler, type SealedClient } from "@chdf/chdf/sealed";
+import { seal, type SealOutput } from "@chdf/chdf/seal";
+import { encodeArrowStream } from "@chdf/chdf/arrow";
+import { fromCsv, toJson } from "@chdf/chdf/io";
+import { help } from "@chdf/chdf/guide";
+import "@chdf/chdf/guide/packs";
+import { sharpe } from "@chdf/chdf/packs/qf";
+import { fileExpr } from "@chdf/chdf/sources";
+import type { ChdbModuleLike } from "@chdf/chdf/chdb";
+
+const f = tableRef("d", "t", { k: t.String, x: t.Float64 }).groupBy("k").agg((r) => ({ n: count(), s: r.x.sum() }));
+const compiled: CompiledQuery = f.sql();
+const out: SealOutput = seal({ q: f }, { target: "endpoints" });
+const client: SealedClient = createSealedClient(out.manifest, { url: "https://example.invalid" });
+const handler = createSealedHandler(out.serverArtifact, { url: "https://example.invalid" });
+const tbl = fromCsv("k,x\\na,1\\n");
+const json = toJson(tbl);
+const ipc = encodeArrowStream(tbl);
+const doc = help("wavg");
+const expr = fileExpr("a.parquet");
+const mod: ChdbModuleLike | undefined = undefined;
+void [compiled, client, handler, json, ipc, doc, sharpe, expr, mod];
+`,
+      "utf8",
+    );
+
+    writeFileSync(
+      join(cjsDir, "cjs-req.ts"),
+      `import chdf = require("@chdf/chdf");
+import sealed = require("@chdf/chdf/sealed");
+import sealMod = require("@chdf/chdf/seal");
+import io = require("@chdf/chdf/io");
+import arrow = require("@chdf/chdf/arrow");
+import guide = require("@chdf/chdf/guide");
+import qfMod = require("@chdf/chdf/packs/qf");
+import sources = require("@chdf/chdf/sources");
+import chdb = require("@chdf/chdf/chdb");
+
+const f = chdf.tableRef("d", "t", { k: chdf.t.String });
+const q: chdf.CompiledQuery = f.sql();
+const tbl = io.fromCsv("k\\na\\n");
+const ipc = arrow.encodeArrowStream(tbl);
+const out = sealMod.seal({ q: f }, { target: "endpoints" });
+const client: sealed.SealedClient = sealed.createSealedClient(out.manifest, { url: "https://example.invalid" });
+void [q, ipc, client, guide.help, qfMod.sharpe, sources.fileExpr, chdb.createChdbTransport];
+`,
+      "utf8",
+    );
+
+    writeFileSync(
+      join(cjsDir, "cjs-dyn.ts"),
+      `export async function verifyCjsDyn() {
+  const chdf = await import("@chdf/chdf");
+  const sealed = await import("@chdf/chdf/sealed");
+  const sealMod = await import("@chdf/chdf/seal");
+  const io = await import("@chdf/chdf/io");
+  const arrow = await import("@chdf/chdf/arrow");
+  const guide = await import("@chdf/chdf/guide");
+  await import("@chdf/chdf/guide/packs");
+  const qfMod = await import("@chdf/chdf/packs/qf");
+  const sources = await import("@chdf/chdf/sources");
+  const chdb = await import("@chdf/chdf/chdb");
+
+  const f = chdf.tableRef("d", "t", { k: chdf.t.String });
+  const compiled = f.sql();
+  const out = sealMod.seal({ q: f }, { target: "endpoints" });
+  const client = sealed.createSealedClient(out.manifest, { url: "https://example.invalid" });
+  const tbl = io.fromCsv("k\\na\\n");
+  const ipc = arrow.encodeArrowStream(tbl);
+  const tr = chdb.createChdbTransport({} as Parameters<typeof chdb.createChdbTransport>[0]);
+  return [compiled, client, ipc, guide.help("wavg"), qfMod.sharpe, sources.fileExpr("a.parquet"), tr];
+}
+`,
+      "utf8",
+    );
+
+    const cjsChecks: readonly {
+      readonly label: string;
+      readonly tscBin: string;
+      readonly compilerOptions: Record<string, unknown>;
+      readonly files: readonly string[];
+    }[] = [
+      {
+        label: "TS 7.0 CJS (module: NodeNext)",
+        tscBin: ts7Bin,
+        compilerOptions: { module: "nodenext", moduleResolution: "nodenext" },
+        files: ["cjs-static.ts", "cjs-req.ts", "cjs-dyn.ts"],
+      },
+      {
+        label: "TS 7.0 CJS (module: CommonJS)",
+        tscBin: ts7Bin,
+        compilerOptions: { module: "commonjs" },
+        files: ["cjs-static.ts", "cjs-req.ts", "cjs-dyn.ts"],
+      },
+      {
+        label: "TS 5.0 CJS (module: NodeNext, dynamic import)",
+        tscBin: ts5Bin,
+        compilerOptions: { module: "nodenext", moduleResolution: "nodenext" },
+        files: ["cjs-dyn.ts"],
+      },
+      {
+        label: "TS 5.0 CJS (module: CommonJS, moduleResolution: NodeNext, dynamic import)",
+        tscBin: ts5Bin,
+        compilerOptions: { module: "commonjs", moduleResolution: "nodenext" },
+        files: ["cjs-dyn.ts"],
+      },
+    ];
+
+    for (const check of cjsChecks) {
+      writeFileSync(
+        join(cjsDir, "tsconfig.json"),
+        JSON.stringify({
+          compilerOptions: {
+            noEmit: true,
+            strict: true,
+            target: "es2022",
+            lib: ["es2022", "dom"],
+            skipLibCheck: false,
+            ...check.compilerOptions,
+          },
+          files: check.files,
+        }),
+        "utf8",
+      );
+      try {
+        execFileSync(process.execPath, [check.tscBin, "-p", join(cjsDir, "tsconfig.json"), "--pretty", "false"], {
+          cwd: cjsDir,
+          encoding: "utf8",
+          stdio: "pipe",
+        });
+      } catch (err: unknown) {
+        const e = err as { stdout?: string; stderr?: string };
+        throw new Error(`dist CommonJS declaration verify failed on ${check.label}:\n${e.stdout ?? ""}\n${e.stderr ?? ""}`);
       }
     }
   } finally {

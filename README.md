@@ -207,6 +207,15 @@ All 398 / 398 contract members are built with zero runtime dependencies across t
 | `@chdf/chdf/sources` | L8-safe, schema-discovering local file & federated DB source builders (`file`, `url`, `s3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `snapshotFromSource`) | optional subpath |
 | `@chdf/chdf/io` | Pure client-side & browser Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`) for `toLocal()` & lossless export | optional subpath |
 
+**CommonJS:** All 17 entry points ship without top-level `await` and expose a `"default"` condition alongside `"import"` (plus `"require"` on `@chdf/chdf/ts-plugin`), so `require("@chdf/chdf")` and `require("@chdf/chdf/sealed")` work directly from CommonJS modules on Node `>= 22.18`:
+
+```js
+const { tableRef, t } = require("@chdf/chdf");
+const { createSealedClient } = require("@chdf/chdf/sealed");
+```
+
+For TypeScript `< 5.8`, `"moduleResolution": "node16"`, or older CommonJS loaders, `await import("@chdf/chdf")` / `await import("@chdf/chdf/sealed")` works universally.
+
 Enable IDE IntelliSense inside ``expr`...` `` / ``where`...` ``, schema-card hovers, `Cmd+.` Quick Fixes, and optional schema-diff inlay hints via the zero-config VS Code / Cursor companion extension in [`editors/vscode/`](editors/vscode/) (bundles `@chdf/chdf/ts-plugin`, TextMate formula syntax highlighting, side-by-side **Preview SQL** & **Preview Rows** CodeLens + webview, and a `catalog.json` status bar — no `tsconfig.json` edits needed), or configure `tsconfig.json` directly for JetBrains / Neovim / Zed / Workspace-TS VS Code (see [`docs/ide.md`](docs/ide.md) for the editor & TypeScript 7 `tsgo` support matrix and troubleshooting):
 
 ```json
