@@ -11,6 +11,7 @@ compiles  percentRank
 compiles  cumeDist
 compiles  nthValue
 compiles  coalesce
+compiles  subquery
 compiles  greatest
 compiles  least
 compiles  asc

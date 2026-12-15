@@ -12,6 +12,7 @@ import {
   loadPlan,
   param,
   planHash,
+  subquery,
   t,
   tableRef,
   type AdvisoryCode,
@@ -516,3 +517,50 @@ test("§8.1, §13, L11, L12 [fixture]: advise() emits A-SCHEME-MISMATCH on confl
   ]);
 });
 
+test("§8.4, §13 [fixture]: scalar subquery() preserves MergeTree key pruning (no A-KEY-FILTER) while walking subplans for advisories (#495)", () => {
+  const snap = snapshotOf([
+    {
+      ...table("mkt", "acct_adv", [["account_no", "String"], ["period", "UInt32"], ["balance", "Int64"]]),
+      engine: "MergeTree",
+      sortingKey: ["period", "account_no"],
+      primaryKey: ["period", "account_no"],
+      rows: "250000",
+    },
+    {
+      ...table("mkt", "periods_ref", [["period", "UInt32"]]),
+      engine: "MergeTree",
+      sortingKey: ["period"],
+      primaryKey: ["period"],
+      rows: "100",
+    },
+  ]);
+  const cat = catalog(snap) as unknown as { table(db: string, t: string): any };
+  const tbl = cat.table("mkt", "acct_adv");
+  const periodsRef = cat.table("mkt", "periods_ref");
+  const qRef = tbl
+    .filter((r: any) => [
+      r.period.eq(subquery(periodsRef.agg((x: any) => ({ m: x.period.max() })))),
+      r.account_no.eq(param("n")),
+    ])
+    .select("account_no", "period", "balance");
+  assert.deepEqual(
+    codesOf(qRef as FrameLike).filter((c) => c === "A-KEY-FILTER"),
+    [],
+  );
+
+  const qSelfFiltered = tbl
+    .filter((r: any) => [
+      r.period.eq(subquery(tbl.filter((x: any) => x.period.ge(202001)).agg((x: any) => ({ m: x.period.max() })))),
+      r.account_no.eq(param("n")),
+    ])
+    .select("account_no", "period", "balance");
+  assert.deepEqual(
+    codesOf(qSelfFiltered as FrameLike).filter((c) => c === "A-KEY-FILTER"),
+    [],
+  );
+
+  // Advisories inside the subquery's own plan still surface on the enclosing frame.
+  const badSub = tbl.filter((r: any) => r.balance.gt(0)).agg((r: any) => ({ u: r.account_no.nunique() }));
+  const withInnerAdv = tbl.filter((r: any) => r.period.eq(subquery(badSub)));
+  assert.ok(codesOf(withInnerAdv as FrameLike).includes("A-EXACT-LARGE"));
+});

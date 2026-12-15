@@ -32,6 +32,7 @@ import {
   rank,
   rowNumber,
   sql,
+  subquery,
   t,
   tableRef,
   toLocal,
@@ -2528,6 +2529,79 @@ test("S2, S3, S4, S5, S8, S10, S11, S15 [fixture]: toLocal expanded built-ins, m
   assert.equal(codeOf(() => toLocal(leftTbl).agg((r) => ({ bad: aggFn.uniqExact(r.s) }))), "E-UNSUPPORTED-LOCAL");
   assert.equal(codeOf(() => toLocal(leftTbl).assign((r) => ({ bad: dictGet("d", "a", r.id) }))), "E-UNSUPPORTED-LOCAL");
   assert.equal(codeOf(() => toLocal(leftTbl).agg((r) => ({ bad: r.x.ewm({ halflife: { rows: 2 }, orderBy: "ts" }) }))), "E-UNSUPPORTED-LOCAL");
+});
+
+test("§5.1, §8.4 [fixture]: toLocal() executes scalar subquery() with server parity and enforces cardinality, mixing, and type bounds (#495)", async () => {
+  db.exec("DROP TABLE IF EXISTS local_sub_acct");
+  db.exec("DROP TABLE IF EXISTS local_sub_empty");
+  db.exec("CREATE TABLE local_sub_acct (account_no String, period UInt32, balance Int64, tags Array(String)) ENGINE = Memory");
+  db.exec("CREATE TABLE local_sub_empty (account_no LowCardinality(String), period UInt32, balance Int64) ENGINE = Memory");
+  db.exec(`
+    INSERT INTO local_sub_acct VALUES
+      ('A1', 202501, 100, ['x']),
+      ('A1', 202502, 250, ['y']),
+      ('A2', 202502, 400, ['z']),
+      ('A3', 202501, 150, ['w'])
+  `);
+
+  const conn = await getDiffConn();
+  const S = tableRef("default", "local_sub_acct", { account_no: t.String, period: t.UInt32, balance: t.Int64, tags: t.Array(t.String) });
+  const E = tableRef("default", "local_sub_empty", { account_no: t.LowCardinality(t.String), period: t.UInt32, balance: t.Int64 });
+  const localAcct = toLocal(await conn.attach(S).collect());
+  const localEmpty = toLocal(await conn.attach(E).collect());
+
+  const runBoth = async (buildQ: (acct: any, empty: any) => any) => {
+    const serverRows = [...(await conn.attach(buildQ(S, E)).collect()).rows()].map((r) => ({ ...r }));
+    const localRows = [...buildQ(localAcct, localEmpty).collect().rows()].map((r) => ({ ...r }));
+    assert.deepEqual(localRows, serverRows);
+  };
+
+  // Ungrouped agg(), limit(1) with sortBy, limit(0), and empty-table subquery (NULL).
+  await runBoth((acct) =>
+    acct
+      .filter((r: any) => r.period.eq(subquery(acct.agg((x: any) => ({ m: x.period.max() })))))
+      .select("account_no", "period", "balance")
+      .sortBy("account_no"),
+  );
+  await runBoth((acct) =>
+    acct
+      .filter((r: any) => r.account_no.eq(subquery(acct.sortBy("balance", "account_no").select("account_no").limit(1))))
+      .assign((r: any) => ({ top_bal: subquery(acct.sortBy((x: any) => [x.balance.desc(), x.account_no.asc()]).select("balance").limit(1)) }))
+      .select("account_no", "balance", "top_bal")
+      .sortBy("account_no", "balance"),
+  );
+  await runBoth((acct, empty) =>
+    acct
+      .assign(() => ({
+        empty_agg: subquery(empty.agg((x: any) => ({ m: x.period.max() }))),
+        empty_lc_lim: subquery(empty.select("account_no").limit(1)),
+        lim_zero: subquery(acct.select("balance").limit(0)),
+      }))
+      .select("account_no", "empty_agg", "empty_lc_lim", "lim_zero")
+      .sortBy("account_no"),
+  );
+  await runBoth((acct) =>
+    acct
+      .assign((r: any) => ({
+        above_max_minus: r.balance.sub(subquery(acct.agg((x: any) => ({ m: x.balance.mean() })))),
+        win_delta: r.balance.sub(subquery(acct.agg((x: any) => ({ m: x.balance.mean() })))).sum().over({ by: r.period }),
+      }))
+      .select("account_no", "above_max_minus", "win_delta")
+      .sortBy("account_no", "above_max_minus"),
+  );
+  await runBoth((acct) =>
+    acct.agg((r: any) => ({
+      gap: r.balance.sub(subquery(acct.agg((x: any) => ({ m: x.balance.min() })))).max(),
+    })),
+  );
+
+  // Rejections: >1 row / limit(2) (E-LAW), 2-col (E-TYPE), mixed Frame/LocalFrame, non-scalar Array (E-CAPABILITY).
+  assert.equal(codeOf(() => localAcct.filter((r: any) => r.period.eq(subquery(localAcct.select("period"))))), "E-LAW");
+  assert.equal(codeOf(() => localAcct.filter((r: any) => r.period.eq(subquery(localAcct.sortBy("period").select("period").limit(2))))), "E-LAW");
+  assert.equal(codeOf(() => subquery(localAcct.select("account_no", "period") as never)), "E-TYPE");
+  assert.equal(codeOf(() => S.filter((r) => r.period.eq(subquery(localAcct.agg((x) => ({ m: x.period.max() })) as any) as any))), "E-TYPE");
+  assert.equal(codeOf(() => localAcct.filter((r: any) => r.period.eq(subquery(S.agg((x) => ({ m: x.period.max() })) as never)))), "E-UNSUPPORTED-LOCAL");
+  assert.equal(codeOf(() => localAcct.assign(() => ({ arr: subquery(localAcct.select("tags").limit(1)) }))), "E-CAPABILITY");
 });
 
 

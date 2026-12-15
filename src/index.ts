@@ -22,7 +22,7 @@ import { catalog as catalogImpl } from "./catalog.ts";
 import { fnName, ident } from "./classify.ts";
 import { connectImpl } from "./connect.ts";
 import { ChdfError, fail } from "./errors.ts";
-import { Ex, ago as agoImpl, ascSpec, coalesce as coalesceImpl, count as countImpl, descSpec, dictGetImpl, greatest as greatestImpl, isDeferred, law as lawImpl, least as leastImpl, literal, now as nowImpl, nthValue as nthValueImpl, param as paramImpl, ranking, rawSql, serverCall, typeSpec, when as whenImpl } from "./expr.ts";
+import { Ex, ago as agoImpl, ascSpec, coalesce as coalesceImpl, count as countImpl, descSpec, dictGetImpl, greatest as greatestImpl, isDeferred, law as lawImpl, least as leastImpl, literal, now as nowImpl, nthValue as nthValueImpl, param as paramImpl, ranking, rawSql, serverCall, subqueryImpl, typeSpec, when as whenImpl } from "./expr.ts";
 import { formula, whereFormula } from "./formula.ts";
 import { Fr, frameFromNode, tableRef as tableRefImpl } from "./frame.ts";
 import { loadExpr, loadPlan as loadPlanImpl } from "./load.ts";
@@ -49,6 +49,7 @@ export const nthValue = /* @__PURE__ */ takes("nthValue", "3 orderBy", nthValueI
 export const coalesce = coalesceImpl as unknown as typeof C.coalesce;
 export const greatest = greatestImpl as unknown as typeof C.greatest;
 export const least = leastImpl as unknown as typeof C.least;
+export const subquery = /* @__PURE__ */ takes("subquery", 1, subqueryImpl) as unknown as typeof C.subquery;
 export const asc = /* @__PURE__ */ takes("asc", "2 nulls collate", ascSpec) as unknown as typeof C.asc;
 export const desc = /* @__PURE__ */ takes("desc", "2 nulls collate", descSpec) as unknown as typeof C.desc;
 export const param = paramImpl as unknown as C.ParamBuilder;

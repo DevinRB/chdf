@@ -16,7 +16,7 @@ import { fixture, NOW } from "../dogfood/fixture.ts";
 import { questions } from "../dogfood/queries.ts";
 import { DATABASE as DOGFOOD, spec as dogfoodSpec } from "../dogfood/tables.ts";
 import { uses } from "../dogfood/uses.ts";
-import { ChdfError, count, lit, loadPlan, param, t, wireParams, type BindValue } from "../src/index.ts";
+import { ChdfError, canonicalize, count, lit, loadPlan, param, subquery, t, tableRef, wireParams, type BindValue } from "../src/index.ts";
 import type { Plan } from "../src/plan.ts";
 import { testing } from "../src/rewrite.ts";
 import { corpus } from "./corpus.ts";
@@ -270,6 +270,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "TupleAccessors.tupleAt": "1-based Tuple positional extractor (decision 0139): test/engine.test.ts and test/local.test.ts hold it",
   "DynamicAccessors.tupleAt": "untyped dynamic frame accessor; generator draws typed tables",
   "Frame.insertInto": "compiles a pure parameterized INSERT INTO ... SELECT query without executing writes (§5.2, #464, decision 0150): test/engine.test.ts holds it",
+  subquery: "uncorrelated single-column scalar subquery (§5.1, §8.4, #495, decision 0155): test/engine.test.ts, test/local.test.ts, and test/reference.test.ts hold it to ClickHouse and reference parity",
 };
 
 /**
@@ -1332,4 +1333,102 @@ test("S11 [fixture]: boundary comparisons/sorts over rounded statistics are mark
     steps: [],
   };
   assert.equal(lab.check(allNulls).kind, "agree");
+});
+
+test("S25, L13 [fixture]: uncorrelated scalar subquery() matches reference() across 0/1/>1 rows, parameters, windows, and join predicates (§5.1, §8.4, #495)", () => {
+  db.exec(`CREATE TABLE ${FIXTURE}.h5_ref_acct (account_no String, period UInt32, balance Int64) ENGINE = Memory`);
+  db.exec(`CREATE TABLE ${FIXTURE}.h5_ref_empty (account_no String, period UInt32, balance Int64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${FIXTURE}.h5_ref_acct VALUES ('A1', 202501, 100), ('A1', 202502, 250), ('A2', 202502, 400), ('A3', 202501, 150)`);
+
+  const acct = tableRef(FIXTURE, "h5_ref_acct", { account_no: t.String, period: t.UInt32, balance: t.Int64 });
+  const empty = tableRef(FIXTURE, "h5_ref_empty", { account_no: t.String, period: t.UInt32, balance: t.Int64 });
+  const refTables = new Map<string, Table>([
+    [
+      `${FIXTURE}.h5_ref_acct`,
+      {
+        columns: [{ name: "account_no", type: "String" }, { name: "period", type: "UInt32" }, { name: "balance", type: "Int64" }],
+        rows: [["A1", "202501", "100"], ["A1", "202502", "250"], ["A2", "202502", "400"], ["A3", "202501", "150"]],
+      },
+    ],
+    [
+      `${FIXTURE}.h5_ref_empty`,
+      {
+        columns: [{ name: "account_no", type: "String" }, { name: "period", type: "UInt32" }, { name: "balance", type: "Int64" }],
+        rows: [],
+      },
+    ],
+  ]);
+
+  const checkParity = (label: string, frame: { sql(): any; toIR(): any }, bindings: Record<string, unknown> = {}) => {
+    const serverRows = db.run(frame as never);
+    const ans = interpret(frame.toIR() as Plan, refTables, new Map(Object.entries(bindings)));
+    const diff = compare(serverRows, ans);
+    assert.equal(diff, undefined, `${label}: server vs reference mismatch: ${diff}`);
+  };
+
+  // 1. Exact #495 pattern with bound parameter + global max subquery.
+  checkParity(
+    "exact #495",
+    acct
+      .filter((r) => [r.period.eq(subquery(acct.agg((x) => ({ m: x.period.max() })))), r.account_no.eq(param("n"))])
+      .select("account_no", "period", "balance")
+      .bind({ n: "A1" }),
+    { n: "A1" },
+  );
+
+  // 2. Empty table scalar subquery returns NULL; parameter + param.optional inside subquery.
+  checkParity(
+    "empty subquery + optional param inside",
+    acct
+      .assign((r) => ({
+        empty_max: subquery(empty.agg((x) => ({ m: x.period.max() }))),
+        empty_lim1: subquery(empty.select("account_no").limit(1)),
+        inner_bound: subquery(acct.filter((x) => x.account_no.eq(param("sub_a"))).agg((x) => ({ m: x.balance.max() }))),
+        inner_opt_omitted: subquery(acct.filter((x) => x.account_no.eq(param.optional("sub_opt"))).agg((x) => ({ m: x.balance.max() }))),
+        same_rank_sub: r.balance.add(subquery(acct.agg((x) => ({ m: x.balance.min() }))).fillNull(0)),
+      }))
+      .bind({ sub_a: "A2" })
+      .sortBy("account_no", "period"),
+    { sub_a: "A2" },
+  );
+
+  // 3. Subquery inside window body, sortBy, and join.where.
+  checkParity(
+    "window + sortBy + join.where",
+    acct
+      .select((r) => ({
+        account_no: r.account_no,
+        period: r.period,
+        adj_sum: r.balance.sub(subquery(acct.agg((x) => ({ m: x.balance.min() })))).sum().over({ by: r.account_no }),
+      }))
+      .sortBy((r) => [r.adj_sum.sub(subquery(acct.agg((x) => ({ m: x.balance.max() })))).desc(), r.account_no.asc(), r.period.asc()]),
+  );
+  checkParity(
+    "join.where with subquery",
+    acct
+      .select("account_no", "period", "balance")
+      .join(acct.select({ r_acct: "account_no", r_period: "period" }), {
+        on: { account_no: "r_acct" },
+        expect: "m:m",
+        where: (_l, r) => r.r_period.eq(subquery(acct.agg((x) => ({ m: x.period.max() })))),
+      })
+      .sortBy("account_no", "period", "r_period"),
+  );
+
+  // 4. Runtime >1 row scalar subquery fails with Code 125 on BOTH ClickHouse and reference(), even on 0 outer rows!
+  const oneRowStub = acct.filter((r) => r.period.eq(subquery(acct.sortBy("balance").select("period").limit(1))));
+  const multiRowRaw = JSON.parse(canonicalize(oneRowStub.toIR()));
+  multiRowRaw.root.predicates[0].rhs.plan.n = 2;
+  const loadedMulti = loadPlan(multiRowRaw, { mode: "safe" });
+  const refMulti = interpret(loadedMulti, refTables);
+  assert.equal(refMulti.failure?.code, 125);
+  // Empty outer frame + >1 row scalar subquery also raises Code 125 on ClickHouse and reference().
+  const emptyOuterMulti = JSON.parse(canonicalize(empty.filter((r) => r.period.eq(subquery(acct.sortBy("balance").select("period").limit(1)))).toIR()));
+  emptyOuterMulti.root.predicates[0].rhs.plan.n = 2;
+  const refEmptyOuterMulti = interpret(loadPlan(emptyOuterMulti, { mode: "safe" }), refTables);
+  assert.equal(refEmptyOuterMulti.failure?.code, 125);
+  assert.throws(
+    () => db.query(`SELECT period FROM ${FIXTURE}.h5_ref_empty WHERE period = (SELECT period FROM ${FIXTURE}.h5_ref_acct ORDER BY balance LIMIT 2)`),
+    /Code: 125\b/,
+  );
 });

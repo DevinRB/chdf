@@ -49,6 +49,7 @@ import {
   signManifest,
   signManifestAsync,
   sql,
+  subquery,
   summarize,
   synthesizeMv,
   t,
@@ -2060,6 +2061,16 @@ assert<Equal<typeof tblMeta.skipIndexes, readonly SkipIndexInfo[] | undefined>>(
 assert<Equal<typeof projMeta.orderBy, readonly string[]>>();
 assert<Equal<typeof skipMeta.granularity, number | undefined>>();
 
+declare const hSubLocalTable: Table<{ readonly s: ColType<TStr, false> }>;
+const hSubMax = subquery(hTbl.agg((r) => ({ s: r.s.max() })));
+const hSubLim = subquery(hTbl.select("s").limit(1));
+const hSubLocal = subquery(toLocal(hSubLocalTable).select("s").limit(1));
+assert<Equal<typeof hSubMax, Expr<TStr, true>>>();
+assert<Equal<typeof hSubLim, Expr<TStr, true>>>();
+assert<Equal<typeof hSubLocal, Expr<TStr, true>>>();
+// @ts-expect-error subquery requires a single-column frame
+subquery(hTbl.select("s", "f"));
+
 export {
   b1Connect,
   b1Exec,
@@ -2145,4 +2156,7 @@ export {
   hWaveWindows,
   hWaveInsertInto,
   hWaveInsertInto2,
+  hSubMax,
+  hSubLim,
+  hSubLocal,
 };

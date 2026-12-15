@@ -43,6 +43,7 @@ function columnsIn(root: Node): { readonly name: string; readonly side?: string 
     if (value === null || typeof value !== "object") return;
     if (Array.isArray(value)) return value.forEach(visit);
     const node = value as { kind?: string; name?: string; side?: string };
+    if (node.kind === "subquery") return;
     if (node.kind === "col" && typeof node.name === "string") found.push({ name: node.name, ...(node.side ? { side: node.side } : {}) });
     for (const part of Object.values(value)) visit(part);
   };
@@ -727,6 +728,38 @@ class Machine {
         const ty = parseType(node.type);
         if (ty.kind !== arg.ty.kind || ty.text !== arg.ty.text) return refuse(`${node.type} stated of ${arg.ty.text}, which only the server could say what it means`);
         return { ...arg, ty };
+      }
+      case "subquery": {
+        const prevSides = this.#sides;
+        const prevRelation = this.#relation;
+        const savedVars = [...this.#vars.entries()];
+        this.#sides = undefined;
+        this.#relation = null;
+        this.#vars.clear();
+        let rel: Rel;
+        try {
+          rel = this.run(node.plan);
+        } finally {
+          this.#sides = prevSides;
+          this.#relation = prevRelation;
+          this.#vars.clear();
+          for (const [k, v] of savedVars) this.#vars.set(k, v);
+        }
+        if (rel.cols.length !== 1) return refuse(`scalar subquery with ${rel.cols.length} columns`);
+        const col = rel.cols[0]!;
+        if (col.ty.kind === "array" || col.ty.kind === "map") {
+          return refuse(`scalar subquery returning ${col.ty.text}`);
+        }
+        if (rel.rows.length > 1) {
+          throw new Failure(125, "Scalar subquery returned more than one row.");
+        }
+        const value = rel.rows.length === 0 ? null : rel.rows[0]![0]!;
+        return {
+          ty: orNull(col.ty, true),
+          reduced: col.reduced === true,
+          approx: col.approx === true,
+          at: () => value,
+        };
       }
       case "builtin": return this.#builtin(node, cols);
       default: return refuse(`the reference interpreter does not know the expression ${(node as { kind: string }).kind}`);
@@ -1890,6 +1923,7 @@ class Machine {
     while (todo.length) {
       const value = todo.pop();
       if (value === null || typeof value !== "object") continue;
+      if ((value as Node).kind === "subquery") continue;
       if ((value as Node).kind === "agg") leaves.push(value as Extract<Node, { kind: "agg" }>);
       else todo.push(...Object.values(value));
     }

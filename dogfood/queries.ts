@@ -8,7 +8,7 @@
 // clock. The report passes one fixed timestamp to every query via `sql({ now })`
 // (either the fixture timestamp or the live run's timestamp).
 
-import { aggFn, ago, coalesce, count, cumeDist, desc, dictGet, expr, fromRequest, law, lit, now, nthValue, ntile, param, percentRank, rank, rollup, rowNumber, t, validateRequest, when, where, type AnyFrame } from "../src/index.ts";
+import { aggFn, ago, coalesce, count, cumeDist, desc, dictGet, expr, fromRequest, law, lit, now, nthValue, ntile, param, percentRank, rank, rollup, rowNumber, subquery, t, validateRequest, when, where, type AnyFrame } from "../src/index.ts";
 import { analytics } from "../src/packs/analytics.ts";
 import { qf } from "../src/packs/qf.ts";
 import { ts } from "../src/packs/ts.ts";
@@ -844,5 +844,15 @@ export const questions: readonly Question[] = [
         .groupBy(["number", "head_sha"])
         .agg(() => ({ runs: count() }))
         .sortBy("number"),
+  },
+  {
+    id: "above-mean-ci-runs",
+    asks: "Which completed CI runs lasted longer than the overall mean completed run duration?",
+    // Exercises uncorrelated scalar subquery() in filter() (#495).
+    frame: () =>
+      completedRuns()
+        .filter((r) => r.duration_s.gt(subquery(completedRuns().agg((c) => ({ avg_s: c.duration_s.mean() })))))
+        .select("id", "workflow", "event", "duration_s")
+        .sortBy(desc("duration_s"), "id"),
   },
 ];

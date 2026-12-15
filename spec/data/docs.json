@@ -69,6 +69,10 @@
       "summary": "Return the minimum across two or more ordered operands (NULL/NaN propagate).",
       "example": "least(r.ask, r.cap_price)"
     },
+    "subquery": {
+      "summary": "Embed an uncorrelated single-column subquery proved to return at most one row (NULL if empty).",
+      "example": ".filter((r) => r.period.eq(subquery(db.t.agg((s) => ({ p: s.period.max() })))))"
+    },
     "asc": {
       "summary": "Build an ascending sort specification (defaulting to NULLs last).",
       "example": ".sortBy(asc(\"date\"))"
@@ -208,8 +212,8 @@
       "example": ".leftJoin(dim, { on: \"symbol\", expect: \"m:1\" })"
     },
     "semiJoin": {
-      "summary": "Keep left rows that have at least one matching row in the right frame without adding right columns.",
-      "example": ".semiJoin(activeUsers, { on: \"user_id\" })"
+      "summary": "Keep left rows matching at least one right row (including multi-column key filters) without adding right columns.",
+      "example": ".semiJoin(activeUsers, { on: [\"year\", \"quarter\"] })"
     },
     "antiJoin": {
       "summary": "Keep left rows that have no matching row in the right frame (find unmatched or missing records).",

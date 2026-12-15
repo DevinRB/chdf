@@ -651,6 +651,7 @@ function nodeCols(root: Node): Set<string> {
       continue;
     }
     const n = cur as Node;
+    if (n.kind === "subquery") continue;
     if (n.kind === "col") out.add(n.name);
     else for (const v of Object.values(n)) stack.push(v);
   }

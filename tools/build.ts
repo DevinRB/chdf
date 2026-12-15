@@ -332,6 +332,7 @@ export declare const rolesOf: typeof C.rolesOf;
 export declare const expr: typeof C.expr;
 export declare const where: typeof C.where;
 export declare const sql: typeof C.sql;
+export declare const subquery: typeof C.subquery;
 export declare const connect: typeof C.connect;
 export declare const fn: C.FnNamespace;
 export declare const aggFn: C.AggFnNamespace;
