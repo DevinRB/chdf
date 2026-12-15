@@ -526,6 +526,11 @@ export interface Dimension {
   readonly enabled?: boolean;
 }
 
+/** Declares the numbering system an identifier column holds (§8.1). */
+export type IdentifierRole =
+  | { readonly scheme: string }
+  | { readonly enabled: false };
+
 export interface Roles {
   /** Columns identifying a series. */
   readonly entityKeys?: readonly string[];
@@ -549,6 +554,8 @@ export interface Roles {
   readonly measures?: readonly (readonly [column: string, measure: Measure])[];
   /** Columns people filter and group by. Inferred from Enum, Bool and LowCardinality types (§4.3). */
   readonly dimensions?: readonly (readonly [column: string, dimension: Dimension])[];
+  /** Numbering schemes declared per identifier column (§8.1). Never inferred. */
+  readonly identifiers?: readonly (readonly [column: string, identifier: IdentifierRole])[];
   readonly lateness?: FixedDuration;
   readonly appendOnly?: boolean;
   /**
@@ -570,8 +577,9 @@ export interface Roles {
 }
 
 /** Roles constrained to the columns of a known schema `S`, for `frame.withRoles`. */
-export interface ScopedRoles<Col extends string = string> extends Omit<Roles, "dimensions"> {
+export interface ScopedRoles<Col extends string = string> extends Omit<Roles, "dimensions" | "identifiers"> {
   readonly dimensions?: readonly (readonly [column: Col, dimension: Dimension])[];
+  readonly identifiers?: readonly (readonly [column: Col, identifier: IdentifierRole])[];
 }
 
 /** Roles of a catalog table. Only `annotated` roles count as assumptions in `checkCausal`. */
@@ -3516,7 +3524,8 @@ export type AdvisoryCode =
   | "A-EWM-LARGE"        // ewm over an unpartitioned or large group where memory scales with group size (§17)
   | "A-LC-REDUNDANT-KEY" // eq combined with another comparison on the same LowCardinality key column (§17)
   | "A-MODEL-ASSUMPTION" // financial pack or plan annotation recorded a modeling assumption (§8.3, decision 0131)
-  | "A-NONCAUSAL";       // explicit non-causal display adjustment or assumed causality violation (§8.2, decision 0131)
+  | "A-NONCAUSAL"        // explicit non-causal display adjustment or assumed causality violation (§8.2, decision 0131)
+  | "A-SCHEME-MISMATCH"; // join key, equality comparison, or union lines up columns of differing identifier schemes (§8.1)
 
 /** Advisories never throw. */
 export interface Advisory {

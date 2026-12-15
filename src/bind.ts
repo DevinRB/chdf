@@ -25,7 +25,7 @@ import { described, observed, scanOrigins, stepOrigins } from "./info.ts";
 import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
-import { report } from "./roles.ts";
+import { report, type Facts } from "./roles.ts";
 import { ROOT_PLACE, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, sidesOf, slotType, sourceKey, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
 import { ANY, fullKeyType, joinKeys, nullable, t, type RType } from "./types.ts";
 import { canonical, type Canonical } from "./value.ts";
@@ -484,6 +484,9 @@ class Binder {
   readonly #origins = new WeakMap<PlanNode, ReadonlyMap<string, ColumnOrigin | undefined>>();
   #curOrigins: ReadonlyMap<string, ColumnOrigin | undefined> | undefined;
   #sideOrigins: { readonly left: ReadonlyMap<string, ColumnOrigin | undefined>; readonly right: ReadonlyMap<string, ColumnOrigin | undefined> } | undefined;
+  /** Active frame role facts traced when collecting A-SCHEME-MISMATCH advisories (§8.1). */
+  #curFacts: Facts | undefined;
+  #sideFacts: { readonly left: Facts; readonly right: Facts } | undefined;
   /** Complete observed lists for parameters standing beside observed columns (S25, L14/observed). */
   readonly paramObs = new Map<string, readonly string[]>();
   /** First AST verb and Place where each user parameter was bound, for bind()-time validation errors. */
@@ -494,6 +497,8 @@ class Binder {
   #exprDepth = 0;
   /** Wrapping integer arithmetic/sum nodes already advised on during Pass 1 (S14, §13). */
   readonly #seenIntWrap = new WeakSet<Node>();
+  /** Comparison nodes already checked for A-SCHEME-MISMATCH during Pass 1 (§8.1, §13). */
+  readonly #seenSchemeMismatch = new WeakSet<Node>();
   /** Active plan verb index and linked AST Place during binding for compile-time error attribution. */
   #verb: number | undefined;
   #place: Place = ROOT_PLACE;
@@ -527,6 +532,46 @@ class Binder {
       throw err;
     } finally {
       this.#place = prev;
+    }
+  }
+
+  /** Declared identifier scheme for a column reference, unwrapping `cast` and `NAN_TO_NULL` (§8.1). */
+  #schemeOf(expr: Node): string | undefined {
+    if (!this.#advice) return undefined;
+    let cur: Node | undefined = expr;
+    while (cur) {
+      if (cur.kind === "unary" && cur.op === "NAN_TO_NULL") cur = cur.arg;
+      else if (cur.kind === "cast") cur = cur.arg;
+      else break;
+    }
+    if (cur?.kind !== "col") return undefined;
+    const facts = cur.side ? this.#sideFacts?.[cur.side] : this.#curFacts;
+    const id = facts?.roles.identifiers?.find(([col]) => col === cur.name)?.[1];
+    return id && "scheme" in id ? id.scheme : undefined;
+  }
+
+  /** Emit A-SCHEME-MISMATCH when equi-join keys pair differing declared identifier schemes (§8.1, §13). */
+  #checkKeySchemes(left: Facts, right: Facts, keys: readonly string[], verb: string): void {
+    if (!this.#advice || !keys.length) return;
+    const lIds = left.roles.identifiers;
+    const rIds = right.roles.identifiers;
+    if (!lIds?.length || !rIds?.length) return;
+    const lMap = new Map(lIds);
+    const rMap = new Map(rIds);
+    for (const key of keys) {
+      const l = lMap.get(key);
+      const r = rMap.get(key);
+      const ls = l && "scheme" in l ? l.scheme : undefined;
+      const rs = r && "scheme" in r ? r.scheme : undefined;
+      if (ls !== undefined && rs !== undefined && ls !== rs) {
+        this.#advice.push(
+          Object.freeze({
+            code: "A-SCHEME-MISMATCH",
+            message: `${verb} key ${JSON.stringify(key)} pairs differing identifier schemes (${JSON.stringify(ls)} vs ${JSON.stringify(rs)}) (§8.1).`,
+            suggestion: fixFor("A-SCHEME-MISMATCH"),
+          }),
+        );
+      }
     }
   }
 
@@ -834,6 +879,20 @@ class Binder {
           compared && untyped(node.rhs) ? this.#use(node.rhs, lhs.rt, criterion, false, lhsObs) : ex(node.rhs, lhs, lhsObs),
         );
         const made = (lhs as unknown as Call)[METHOD[node.op]!]!(rhs);
+        if (this.#advice && eqOp && !this.#seenSchemeMismatch.has(node)) {
+          const ls = this.#schemeOf(node.lhs);
+          const rs = this.#schemeOf(node.rhs);
+          if (ls !== undefined && rs !== undefined && ls !== rs) {
+            this.#seenSchemeMismatch.add(node);
+            this.#advice.push(
+              Object.freeze({
+                code: "A-SCHEME-MISMATCH",
+                message: `Comparison (${node.op === "EQ" ? "eq" : "ne"}) pairs differing identifier schemes (${JSON.stringify(ls)} vs ${JSON.stringify(rs)}) (§8.1).`,
+                suggestion: fixFor("A-SCHEME-MISMATCH"),
+              }),
+            );
+          }
+        }
         if (
           this.#advice &&
           (node.op === "ADD" || node.op === "SUB" || node.op === "MUL") &&
@@ -994,6 +1053,7 @@ class Binder {
     const prevVerb = this.#verb;
     const prevPlace = this.#place;
     const savedOrigins = this.#curOrigins;
+    const savedFacts = this.#curFacts;
     try {
       this.#verb = 0;
       this.#place = curPlace;
@@ -1041,6 +1101,7 @@ class Binder {
         const next = chain.pop()!;
         const nextPlace = places.pop()!;
         this.#curOrigins = atOrigins;
+        this.#curFacts = this.#advice ? factsOf(frame) : undefined;
         this.#verb = stepVerb;
         this.#place = nextPlace;
         try {
@@ -1059,6 +1120,7 @@ class Binder {
       }
       return frame;
     } finally {
+      this.#curFacts = savedFacts;
       this.#curOrigins = savedOrigins;
       this.#verb = prevVerb;
       this.#place = prevPlace;
@@ -1196,14 +1258,19 @@ class Binder {
         const where = (leftNs: Fr["c"], rightNs: Fr["c"]): Ex[] => {
           this.#sides = { left: leftNs, right: rightNs };
           const prevSideOrigins = this.#sideOrigins;
+          const prevSideFacts = this.#sideFacts;
           if (this.#advice && this.#curOrigins) {
             this.#sideOrigins = { left: this.#curOrigins, right: this.#origins.get(node.right) ?? new Map() };
+          }
+          if (this.#advice) {
+            this.#sideFacts = { left: factsOf(frame), right: factsOf(right) };
           }
           try {
             return node.where.map((one, i) => this.#at(["where", i], () => this.ex(one, leftNs, true)));
           } finally {
             this.#sides = undefined;
             this.#sideOrigins = prevSideOrigins;
+            this.#sideFacts = prevSideFacts;
           }
         };
         const joined = frame.join(right, { on: node.on, how: node.how, where, suffix: node.rightSuffix, nullsEqual: node.nullsEqual, expect: node.expect, validate: node.validate, ...(node.knownAt ? { knownAt: "later" } : {}) });
@@ -1220,6 +1287,7 @@ class Binder {
             if (typeof merged === "string") notYet(`Compiling a full join on the key ${JSON.stringify(key)}, which is ${mine.text} on the left and ${theirs.text} on the right`, merged);
           }
         }
+        this.#checkKeySchemes(factsOf(frame), factsOf(right), node.on, "Join");
         // The server makes no array, map, tuple or JSON NULL where no row met it: what S8 gives one waits for the owner (#194).
         const heldRight = (node.how === "left" || node.how === "full") && right.cols.find((col) => !node.on.includes(col.name) && /^(array|map|tuple|json|opaque)$/.test(col.rt.kind));
         if (heldRight) notYet(`Compiling a ${node.how} join that carries ${heldRight.rt.text} from its right side, as the column ${JSON.stringify(heldRight.name)}`, "Select only the right-side columns needed, or use an inner join: ClickHouse cannot make Array, Map, Tuple, or JSON columns Nullable on unmatched rows (S8, https://github.com/DevinRB/chdf/issues/194).");
@@ -1243,10 +1311,13 @@ class Binder {
         const right = this.frame(node.right, stepPlace(nodePlace, "right"));
         const rightOnly = <T>(fn: () => T): T => {
           this.#sides = { left: frame.c, right: right.c };
+          const prevSideFacts = this.#sideFacts;
+          if (this.#advice) this.#sideFacts = { left: factsOf(frame), right: factsOf(right) };
           try {
             return fn();
           } finally {
             this.#sides = undefined;
+            this.#sideFacts = prevSideFacts;
           }
         };
         let tieBreakCols: string[] | undefined;
@@ -1311,6 +1382,7 @@ class Binder {
           const meanwhile = joinKeys(mine, theirs);
           if (typeof meanwhile === "string") notYet(`Compiling an as-of join on the key ${JSON.stringify(key)}, which is ${mine.text === theirs.text ? mine.text : `${mine.text} on the left and ${theirs.text} on the right`}`, meanwhile);
         }
+        this.#checkKeySchemes(factsOf(frame), factsOf(right), node.on, "Asof join");
         const held = node.how === "left" && right.cols.find((col) => !node.on.includes(col.name) && /^(array|map|tuple|json|opaque)$/.test(col.rt.kind));
         if (held) notYet(`Compiling a left as-of join that carries ${held.rt.text} from its right side, as the column ${JSON.stringify(held.name)}`, "Select only the right-side columns needed, or use an inner join: ClickHouse cannot make Array, Map, Tuple, or JSON columns Nullable on unmatched rows (S8, https://github.com/DevinRB/chdf/issues/194).");
         if (node.tieBreak !== "unique" && !asofPicksUnique(node, proofOf(right), factsOf(right))) {
@@ -1374,7 +1446,27 @@ class Binder {
       case "union": {
         const inputsPlace = stepPlace(nodePlace, "inputs");
         const others = node.inputs.slice(1).map((inp, i) => this.frame(inp, stepPlace(inputsPlace, i + 1)));
-        return frame.union(...others);
+        const made = frame.union(...others);
+        if (this.#advice) {
+          const branches = [frame, ...others];
+          for (const col of frame.cols) {
+            const schemes = new Set<string>();
+            for (const branch of branches) {
+              const id = factsOf(branch).roles.identifiers?.find(([c]) => c === col.name)?.[1];
+              if (id && "scheme" in id) schemes.add(id.scheme);
+            }
+            if (schemes.size > 1) {
+              this.#advice.push(
+                Object.freeze({
+                  code: "A-SCHEME-MISMATCH",
+                  message: `Union column ${JSON.stringify(col.name)} aligns branches with differing identifier schemes (${[...schemes].map((s) => JSON.stringify(s)).join(" vs ")}) (§8.1).`,
+                  suggestion: fixFor("A-SCHEME-MISMATCH"),
+                }),
+              );
+            }
+          }
+        }
+        return made;
       }
       default: return notYet(`Compiling ${node.kind}()`);
     }
@@ -2481,8 +2573,8 @@ export function compile(
       const lp = proofs.get(join.left);
       const rp = proofs.get(join.right);
       if (!lf || !rf || !lp || !rp) return false;
-      // Right-side measures/dimensions have different drop reasons in `inner` vs `semi` (roles.ts).
-      if (rf.roles.measures?.length || rf.roles.dimensions?.length) return false;
+      // Right-side measures/dimensions/identifiers have different drop reasons in `inner` vs `semi` (roles.ts).
+      if (rf.roles.measures?.length || rf.roles.dimensions?.length || rf.roles.identifiers?.length) return false;
       const found = meets(join, rp, rf);
       if (found?.verdict === "proved") return true;
       if (join.validate) {

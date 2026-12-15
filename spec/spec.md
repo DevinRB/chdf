@@ -700,6 +700,7 @@ Roles describe what a column *means*—which clock it represents or what kind of
 | `knownAt` | Timestamp when the row became observable. |
 | `measure` | Quantity kind: `additive`, `ratio(numerator, denominator)`, `snapshot`, or `nonAdditive`, with optional `unit`, `currency`, `currencyColumn`, `unitColumn`, `qualifiedBy`, and `unitMultiplier`. |
 | `dimension` | Categorical column used for filtering and grouping, optionally carrying declared values and a dictionary label source (§4.3). |
+| `identifiers` | Numbering `scheme` per identifier column; warns with `A-SCHEME-MISMATCH` on conflicting joins, equality checks, or unions (§8.1). |
 | `unit`, `currency` | Scale and currency metadata. |
 | `assumedLag` | Fixed publication delay substituting for a missing `knownAt`. Always recorded as an assumption. |
 | `lateness`, `appendOnly` | Bounds on how long after `eventTime` rows may still arrive or mutate (used by §11 caching). |
@@ -773,6 +774,8 @@ This table summarizes `spec/data/verbs.json`, which is the normative table teste
   - Downstream verbs (`select`, `rename`, `drop`, `assign`, `groupBy`, `union`, `withRoles`) propagate `validInterval.column` and `knownAt.offset` alongside `knownAt.column`. A `filter` or `last` bounds `knownAt` only when `offset` is absent, and `join({ knownAt: "later" })` fails with `E-ROLE` if either side's `knownAt` has an `offset`.
 
 - **Dimensions and domains.** Columns passed through unchanged preserve their `dimension` role, domain, comment, and catalog origin (`rename` keeps them under the new name; `distinctValues`/`valueCounts` keep them on `value`; `groupBy` keeps them on bare group keys). Overwriting a column in `assign` resets its domain to its output type and clears its origin. `union` preserves closed domains (guaranteed by type) and preserves declared/observed domains only when both inputs share the same catalog origin. Outer joins add NULL to the domains of newly nullable columns. Outputs of `fn.*` and `sql` have open domains.
+
+- **Identifier schemes (`identifiers`).** Declaring `[col, { scheme }]` names the numbering system a column holds (or `{ enabled: false }` in `withRoles` to retract an earlier declaration). An identifier scheme passes through `select`, unchanged `assign`, `rename`, `drop` (for retained columns), `nanToNull`, `cast`, and pass-through `groupBy` group keys, and drops with a `RoleDrop` when dropped, excluded by aggregation, or overwritten by arithmetic, string, or other computed transforms. `join` and `asofJoin` carry left and right schemes under output names, dropping a join key's scheme with a `RoleDrop` when both sides declare differing schemes (`full` join requires both sides to match on join keys); `union` retains a scheme only when all inputs declare the same scheme on that column. Comparing two column expressions with `eq` or `ne` (unwrapping `cast` and `nanToNull`), joining or asof-joining on keys, or unioning columns whose declared identifier schemes differ raises `A-SCHEME-MISMATCH` in `advise()` (silent whenever either side has no declared scheme).
 
 ### 8.2 `checkCausal`
 
@@ -852,7 +855,7 @@ The catalog populates initial data-model facts via a closed set of deterministic
 | `eventTime` | The sole `Date`, `Date32`, `DateTime`, or `DateTime64` column referenced by the sorting key (bare or inside an expression); if none, the sole one referenced by the partition key. If two or more candidates exist, nothing is inferred. | Default `on` for `last` and `roll`; default `orderBy` |
 | `entityKeys` | All sorting-key columns strictly preceding the first sorting-key entry that references `eventTime`, provided the list is non-empty and every entry is a plain column name | Default `by` for ordered windows (`cum`, `roll`) and `shift`/`diff`/`pctChange` (decision 0090) |
 | `measure: additive` | Columns summed by `SummingMergeTree` (its explicit column list, or all non-key numeric columns if unspecified); `SimpleAggregateFunction(sum, T)` columns | `E-ROLE` checks, UI controls |
-| `tieBreakSeq`, `uniqueOrder`, `uniqueKeys`, `knownAt`, `validInterval`, `assumedLag`, `lateness`, `appendOnly`, `ratio`, `snapshot` | Never inferred. Each is a semantic claim about the data that only a human author can make. | — |
+| `tieBreakSeq`, `uniqueOrder`, `uniqueKeys`, `knownAt`, `validInterval`, `assumedLag`, `lateness`, `appendOnly`, `ratio`, `snapshot`, `identifiers` | Never inferred. Each is a semantic claim about the data that only a human author can make. | — |
 | labels | Never inferred (ClickHouse has no foreign keys, §4.3) | — |
 
 Any rule with multiple ambiguous candidates infers nothing. Whenever a verb fills a default option from an inferred role, the chosen column is written explicitly into the plan node. `info()` lists every inferred fact with its source (`FrameInfo.inferred` and `text`), and explicit annotations override inferred facts of the same kind.
@@ -1235,6 +1238,7 @@ Advisories use `A-` codes and never throw.
 | `A-LC-REDUNDANT-KEY` | `eq` combined with another comparison on the same `LowCardinality` primary or sorting-key column (§17) | Remove the redundant comparison or keep only the equality; ClickHouse wraps the equality in a CAST that bypasses primary-key index pruning. |
 | `A-MODEL-ASSUMPTION` | A financial pack or plan annotation recorded an explicit modeling assumption (`withRoles({ assumptions })`, §8.3) | Review the modeling assumption in ledger() / advise(), or switch to an exact method before production deployment. |
 | `A-NONCAUSAL` | A plan carries an explicit non-causal display adjustment or an assumed causality override with look-ahead violations (§8.2) | Use a causal transform for backtests or trading signals, or inspect checkCausal() for look-ahead violations. |
+| `A-SCHEME-MISMATCH` | A join key, equality comparison, or union lines up columns of differing identifier schemes (§8.1) | Join or compare matching identifier schemes, or convert intentionally and re-declare with withRoles(). |
 
 **`Table.meta` fields:** `queryId`, `planHash`, `complete`, `incomplete`, `order`, `approximate`, `asOf`, `cache` (which cache tier answered), `schemaDrift`, `ledger`, `advice`, `cancelled`, and `stats` (when provided by the server). Read row and byte counts are optional because browsers may not have CORS access to summary headers.
 

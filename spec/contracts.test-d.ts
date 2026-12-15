@@ -1710,6 +1710,12 @@ assert<Equal<typeof httpFiltered, typeof httpFrame>>();
 // Decision 0131 (#396): governance provenance, SealedGovernance, strict seal flags, model roles & asof relations.
 assert<"A-MODEL-ASSUMPTION" extends import("./contracts").AdvisoryCode ? true : false>();
 assert<"A-NONCAUSAL" extends import("./contracts").AdvisoryCode ? true : false>();
+assert<"A-SCHEME-MISMATCH" extends import("./contracts").AdvisoryCode ? true : false>();
+const idRoleScheme: import("./contracts").IdentifierRole = { scheme: "account" };
+const idRoleOff: import("./contracts").IdentifierRole = { enabled: false };
+const rolesWithIds: import("./contracts").Roles = { identifiers: [["account_no", idRoleScheme], ["legacy_id", idRoleOff]] };
+const idFramed = httpFrame.withRoles({ identifiers: [["path", { scheme: "route" }]] });
+assert<Equal<typeof idFramed, typeof httpFrame>>();
 const govSealOpts: import("./contracts").SealOptions = {
   target: "handlers",
   requireCausal: true,
@@ -1727,7 +1733,7 @@ const asofRel: import("./contracts").AsofRelationDef = {
   tolerance: "7d",
   allowExact: true,
 };
-const m2Ergonomics = [m2Now, m2Rounded, m2RoundedAgg, m2Concat, m2Diff, keyedTbl, m3StrParams, m3SafDtype, m3DictFrame, m3WindowDiscovery, whenBare, localExpanded, httpFiltered, fnCurated, aggCurated, govSealOpts, asofRel];
+const m2Ergonomics = [m2Now, m2Rounded, m2RoundedAgg, m2Concat, m2Diff, keyedTbl, m3StrParams, m3SafDtype, m3DictFrame, m3WindowDiscovery, whenBare, localExpanded, httpFiltered, fnCurated, aggCurated, rolesWithIds, idFramed, govSealOpts, asofRel];
 
 // Frame.tap / LocalFrame.tap preserve receiver type and receive exact frame type (decision 0133)
 const tappedFrame = trades.tap((f) => {

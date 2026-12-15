@@ -1,0 +1,18 @@
+-- open-pull-head-runs: For open pull requests, how many completed CI runs match each PR head SHA (using identifier numbering schemes)?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, pulls)
+--     .filter(state.eq('open':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)))
+--     .withRoles({ identifiers: [['number', { scheme: 'github_pr_number' }], ['head_sha', { scheme: 'git_sha' }]] })
+--     .join(scan(chdf, runs).filter(status.eq('completed':String)).withRoles({ identifiers: [['id', { scheme: 'github_run_id' }], ['head_sha', { scheme: 'git_sha' }]] }), on: ['head_sha'], expect: '1:m')
+--     .groupBy(number: number, head_sha: head_sha).agg(runs: count())
+--     .sortBy(number.asc())
+-- plan 3d230f7ff0b062b6dee0080a63f46e4e
+SELECT _chdf_2.`_chdf_l0` AS `number`, _chdf_2.`_chdf_l1` AS `head_sha`, count() AS `runs` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`head_sha` AS `_chdf_l1` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String})) AS _chdf_2 ALL INNER JOIN (SELECT _chdf_1.`head_sha` AS `_chdf_r0` FROM `chdf`.`runs` AS _chdf_1 WHERE (_chdf_1.`status` = {_chdf_p1:String})) AS _chdf_3 ON (_chdf_2.`_chdf_l1` = _chdf_3.`_chdf_r0`) GROUP BY _chdf_2.`_chdf_l0`, _chdf_2.`_chdf_l1` ORDER BY _chdf_2.`_chdf_l0` ASC NULLS LAST
+-- _chdf_p0 String = "open"
+-- _chdf_p1 String = "completed"
+-- on the fixture:
+--   number	head_sha	runs
+--   22	c22	1
+--   23	c23	1

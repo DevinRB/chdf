@@ -169,6 +169,10 @@
     "A-NONCAUSAL": {
       "when": "A plan carries an explicit non-causal display adjustment or an assumed causality override with look-ahead violations (§8.2)",
       "fix": "Use a causal transform for backtests or trading signals, or inspect checkCausal() for look-ahead violations."
+    },
+    "A-SCHEME-MISMATCH": {
+      "when": "A join key, equality comparison, or union lines up columns of differing identifier schemes (§8.1)",
+      "fix": "Join or compare matching identifier schemes, or convert intentionally and re-declare with withRoles()."
     }
   }
 }

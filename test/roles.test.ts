@@ -12,10 +12,12 @@ import { test } from "node:test";
 import verbs from "../spec/data/verbs.json" with { type: "json" };
 import type { CatalogSnapshot, FrameRoles, Roles, TableRoles } from "../spec/contracts.ts";
 import { ChdfError, canonicalize, catalog, count, loadPlan, param, rolesOf, t, tableRef } from "../src/index.ts";
+import { parseOverlay } from "../src/pull.ts";
 import type { Fr } from "../src/frame.ts";
 import { hashOf } from "../src/plan.ts";
 import { applySteps, generateCase, rng, tableOf } from "./generate.ts";
 import { ROW_OF, QUOTES, TRADES, drawCase, shrink, snapshot, tablesOf, violates } from "./roles.ts";
+import { snapshotOf, table } from "./snapshots.ts";
 
 /**
  * Every mutant of experiments/A7 is found within 700 of these cases. `CHDF_ROLES_CASES` asks for more, never for fewer:
@@ -929,4 +931,173 @@ test("L12 [fixture]: §8.1 columnOf unwraps cast() so casting cannot bypass E-RO
   const groupedAmt = guarded.groupBy(["ccy", "uom"]).agg((r) => ({ total: r.amt.cast(t.Float64).sum() }));
   assert.deepEqual(groupedAmt.roles().roles.measures, [["total", { kind: "additive", currencyColumn: "ccy", unitColumn: "uom" }]]);
 });
+
+test("L12, L8, L11 [fixture]: identifier schemes validate inputs, load via catalog overlays and parseOverlay, propagate through cast/rename/nanToNull/groupBy/join/union, and drop on transforms or conflicts (#496)", () => {
+  const mkSnap = (leftRoles: TableRoles, rightRoles: TableRoles) =>
+    snapshotOf([
+      {
+        ...table("erp", "orders", [
+          ["account_no", "String"],
+          ["order_id", "UInt64"],
+          ["legacy_id", "Float64"],
+          ["ts", "DateTime64(3, 'UTC')"],
+        ]),
+        roles: leftRoles,
+      },
+      {
+        ...table("erp", "invoices", [
+          ["account_no", "String"],
+          ["supplier_ref", "String"],
+          ["invoice_id", "UInt64"],
+          ["ts", "DateTime64(3, 'UTC')"],
+        ]),
+        roles: rightRoles,
+      },
+    ]);
+
+  // 1. Validation across withRoles, catalog(), parseOverlay(), and loadPlan:
+  const baseFrame = catalog(mkSnap(NONE, NONE)).db["erp"]!["orders"]! as any;
+  for (const [label, bad] of [
+    ["empty scheme", { identifiers: [["account_no", { scheme: "" }]] }],
+    ["whitespace scheme", { identifiers: [["account_no", { scheme: "   " }]] }],
+    ["empty role object", { identifiers: [["account_no", {}]] }],
+    ["both scheme and enabled: false", { identifiers: [["account_no", { scheme: "acct", enabled: false }]] }],
+    ["enabled: true", { identifiers: [["account_no", { enabled: true }]] }],
+    ["duplicate column", { identifiers: [["account_no", { scheme: "a" }], ["account_no", { scheme: "b" }]] }],
+  ] as const) {
+    assert.equal(refusal(() => baseFrame.withRoles(bad))?.code, "E-TYPE", label);
+  }
+  assert.equal(refusal(() => baseFrame.withRoles({ identifiers: [["no_such_col", { scheme: "acct" }]] }))?.code, "E-NAME");
+  const dupRoles: Roles = { identifiers: [["account_no", { scheme: "a" }], ["account_no", { scheme: "b" }]] };
+  assert.equal(refusal(() => catalog(mkSnap({ inferred: {}, annotated: dupRoles }, NONE)))?.code, "E-IR");
+  assert.equal(refusal(() => catalog(mkSnap(NONE, NONE), { roles: [{ database: "erp", table: "orders", roles: dupRoles }] }))?.code, "E-TYPE");
+  assert.equal(refusal(() => catalog(mkSnap({ inferred: { identifiers: [["account_no", { scheme: "acct" }]] }, annotated: {} }, NONE)))?.code, "E-IR");
+
+  // 2. parseOverlay (`chdf pull --overlay`) + catalog({ roles }) + retraction `{ enabled: false }`:
+  const parsedOverlay = parseOverlay({
+    schema_version: "core-chdf-overlay/v1",
+    annotations: [
+      {
+        database: "erp",
+        table: "orders",
+        roles: { identifiers: [["account_no", { scheme: "account" }], ["order_id", { scheme: "order" }]] },
+      },
+    ],
+  });
+  assert.deepEqual(parsedOverlay.annotations?.[0]?.roles.identifiers, [
+    ["account_no", { scheme: "account" }],
+    ["order_id", { scheme: "order" }],
+  ]);
+  const catWithOverlay = catalog(mkSnap(NONE, NONE), {
+    roles: [
+      ...(parsedOverlay.annotations ?? []),
+      {
+        database: "erp",
+        table: "invoices",
+        roles: { identifiers: [["account_no", { scheme: "supplier" }], ["invoice_id", { scheme: "invoice" }]] },
+      },
+    ],
+  });
+  const orders = catWithOverlay.db["erp"]!["orders"]! as any;
+  const invoices = catWithOverlay.db["erp"]!["invoices"]! as any;
+  assert.deepEqual(orders.roles().roles.identifiers, [
+    ["account_no", { scheme: "account" }],
+    ["order_id", { scheme: "order" }],
+  ]);
+  assert.deepEqual(
+    orders.withRoles({ identifiers: [["order_id", { enabled: false }]] }).roles().roles.identifiers,
+    [["account_no", { scheme: "account" }]],
+  );
+
+  // 3. Project (cast, rename, nanToNull, select, drop), arithmetic/string transforms, and groupBy:
+  const viaCast = orders
+    .withRoles({ identifiers: [["legacy_id", { scheme: "legacy" }]] })
+    .select((r: any) => ({
+      acct_str: r.account_no.cast(t.String),
+      ord_str: r.order_id.cast(t.String),
+      leg_clean: r.legacy_id.nanToNull().cast(t.String),
+      ts: r.ts,
+    }))
+    .rename({ acct_str: "acct_key" });
+  assert.deepEqual(viaCast.roles().roles.identifiers, [
+    ["acct_key", { scheme: "account" }],
+    ["ord_str", { scheme: "order" }],
+    ["leg_clean", { scheme: "legacy" }],
+  ]);
+
+  const castedInAssign = orders.assign((r: any) => ({ order_id: r.order_id.cast(t.String) }));
+  assert.deepEqual(castedInAssign.roles().roles.identifiers, [
+    ["account_no", { scheme: "account" }],
+    ["order_id", { scheme: "order" }],
+  ]);
+
+  const mutated = orders.assign((r: any) => ({
+    account_no: r.account_no.str.concat("-x"),
+    order_id: r.order_id.add(1),
+  }));
+  assert.equal(mutated.roles().roles.identifiers, undefined);
+  assert.deepEqual(
+    mutated.roles().dropped.filter((d: { role: string }) => d.role === "identifiers").map((d: { column?: string }) => d.column),
+    ["account_no", "order_id"],
+  );
+
+  const grouped = orders.groupBy("account_no").agg(() => ({ n: count() }));
+  assert.deepEqual(grouped.roles().roles.identifiers, [["account_no", { scheme: "account" }]]);
+  assert.deepEqual(
+    grouped.roles().dropped.filter((d: { role: string }) => d.role === "identifiers").map((d: { column?: string }) => d.column),
+    ["order_id"],
+  );
+
+  // 4. Join, asofJoin, Pass 2 canSemi safety, and union propagation:
+  const diffJoined = orders.join(invoices, { on: "account_no", suffix: "_inv" });
+  assert.deepEqual(diffJoined.roles().roles.identifiers, [
+    ["order_id", { scheme: "order" }],
+    ["invoice_id", { scheme: "invoice" }],
+  ]);
+  assert.ok(
+    diffJoined.roles().dropped.some((d: { role: string; column?: string; reason: string }) => d.role === "identifiers" && d.column === "account_no" && /differing identifier schemes/.test(d.reason)),
+  );
+  // Inner join with identifiers on right must compile cleanly with Pass 2 (canSemi guarded so confirm() matches):
+  assert.doesNotThrow(() => diffJoined.select("order_id", "invoice_id").sql());
+
+  const sameJoined = orders.join(
+    invoices.withRoles({ identifiers: [["account_no", { scheme: "account" }]] }),
+    { on: "account_no", expect: "1:1", suffix: "_inv" },
+  );
+  assert.deepEqual(sameJoined.roles().roles.identifiers, [
+    ["account_no", { scheme: "account" }],
+    ["order_id", { scheme: "order" }],
+    ["invoice_id", { scheme: "invoice" }],
+  ]);
+
+  const fullConflict = orders.join(invoices, { on: "account_no", how: "full", suffix: "_inv" });
+  assert.deepEqual(fullConflict.roles().roles.identifiers, [
+    ["order_id", { scheme: "order" }],
+    ["invoice_id", { scheme: "invoice" }],
+  ]);
+  assert.ok(fullConflict.roles().dropped.some((d: { role: string; column?: string }) => d.role === "identifiers" && d.column === "account_no"));
+
+  const asofConflict = orders.asofJoin(invoices, { on: "account_no", time: ["ts", "ts"], tieBreak: "unique", suffix: "_inv" });
+  assert.deepEqual(asofConflict.roles().roles.identifiers, [
+    ["order_id", { scheme: "order" }],
+    ["invoice_id", { scheme: "invoice" }],
+  ]);
+
+  const leftBranch = orders.select("account_no", "ts");
+  const sameRightBranch = invoices.withRoles({ identifiers: [["account_no", { scheme: "account" }]] }).select("account_no", "ts");
+  const diffRightBranch = invoices.select("account_no", "ts");
+  assert.deepEqual(leftBranch.union(sameRightBranch).roles().roles.identifiers, [["account_no", { scheme: "account" }]]);
+  const unionDiff = leftBranch.union(diffRightBranch);
+  assert.equal(unionDiff.roles().roles.identifiers, undefined);
+  assert.ok(unionDiff.roles().dropped.some((d: { role: string; column?: string }) => d.role === "identifiers" && d.column === "account_no"));
+
+  // IR round-trip via loadPlan preserves identifiers roles & drops:
+  const roundTripSnap = mkSnap(
+    { inferred: {}, annotated: parsedOverlay.annotations![0]!.roles },
+    { inferred: {}, annotated: { identifiers: [["account_no", { scheme: "supplier" }], ["invoice_id", { scheme: "invoice" }]] } },
+  );
+  const reloaded = rolesOf(read(bytes(diffJoined)), roundTripSnap);
+  assert.deepEqual(reloaded.roles.identifiers, diffJoined.roles().roles.identifiers);
+});
+
 
