@@ -176,7 +176,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "Frame.typed": () => probe.typed<{ n: { dtype: { t: "any" }; nullable: boolean } }>(),
   "Frame.bind": () => probe.filter((r) => r.n.gt(param("least"))).bind({ least: 1 }),
   "Frame.expect": () => probe.groupBy("s").agg(() => ({ rows: count() })).expect(law.unique("s")),
-  "Frame.withRoles": () => probe.withRoles({ entityKeys: ["s"], eventTime: "ts", dimensions: [["s", { values: ["a", "b"] }]] }),
+  "Frame.withRoles": () => probe.withRoles({ entityKeys: ["s"], eventTime: "ts", dimensions: [["s", { values: ["a", "b"] }]], identifiers: [["s", { scheme: "sample" }]] }),
   // What a frame says its columns mean, and what a verb on the way could not keep (L12).
   // A law the grouping proves, and one taken on trust: the ledger has both, the second as an assumption.
   "Frame.ledger": () => {

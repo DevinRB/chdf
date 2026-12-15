@@ -1,5 +1,5 @@
-// Comprehensive coverage of all 16 spec §13 AdvisoryCode values, including A-INT-WRAP (S14),
-// A-EXACT-LARGE, A-WIDE-STRING, and A-RIGHT-UNFILTERED positive/negative controls and invariants.
+// Comprehensive coverage of all 17 spec §13 AdvisoryCode values, including A-INT-WRAP (S14),
+// A-EXACT-LARGE, A-WIDE-STRING, A-RIGHT-UNFILTERED, and A-SCHEME-MISMATCH positive/negative controls and invariants.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -38,6 +38,7 @@ const ALL_ADVISORY_CODES: readonly AdvisoryCode[] = [
   "A-LC-REDUNDANT-KEY",
   "A-MODEL-ASSUMPTION",
   "A-NONCAUSAL",
+  "A-SCHEME-MISMATCH",
 ];
 
 type Row = Record<string, any>;
@@ -354,7 +355,7 @@ test("L14, S14 [fixture]: §13 advise() never alters SQL/planHash, round-trips t
     );
   }
 
-  // Trigger all 16 AdvisoryCode values across realistic frames and assert exact full coverage of spec §13.
+  // Trigger all 17 AdvisoryCode values across realistic frames and assert exact full coverage of spec §13.
   const futBars = tableRef("mkt", "fut", {
     root: t.String,
     date: t.Date,
@@ -385,7 +386,133 @@ test("L14, S14 [fixture]: §13 advise() never alters SQL/planHash, round-trips t
         orderBy: "date",
       }),
     ) as unknown as FrameLike, // A-MODEL-ASSUMPTION, A-NONCAUSAL
+    full
+      .withRoles({ identifiers: [["k_lc", { scheme: "acct" }], ["msg", { scheme: "order" }]] })
+      .filter((r: Row) => r.k_lc.cast(t.String).eq(r.msg)), // A-SCHEME-MISMATCH
   ];
   for (const q of sampleQueries) for (const a of q.advise()) observed.add(a.code);
   assert.deepEqual([...observed].sort(), [...ALL_ADVISORY_CODES].sort());
 });
+
+test("§8.1, §13, L11, L12 [fixture]: advise() emits A-SCHEME-MISMATCH on conflicting join/asofJoin keys, eq/ne comparisons (unwrapping cast/nanToNull), and union columns, stays silent otherwise, and surfaces in seal governance (#496)", () => {
+  const cat = catalog(
+    snapshotOf([
+      {
+        ...table("erp", "orders", [
+          ["account_no", "String"],
+          ["legacy_ref", "String"],
+          ["num_id", "UInt64"],
+          ["f_id", "Float64"],
+          ["ts", "DateTime64(3, 'UTC')"],
+        ]),
+        roles: {
+          inferred: {},
+          annotated: { identifiers: [["account_no", { scheme: "account" }]] },
+        },
+      },
+      {
+        ...table("erp", "invoices", [
+          ["account_no", "String"],
+          ["supplier_ref", "String"],
+          ["num_str", "String"],
+          ["ts", "DateTime64(3, 'UTC')"],
+        ]),
+        roles: {
+          inferred: {},
+          annotated: { identifiers: [["supplier_ref", { scheme: "supplier" }]] },
+        },
+      },
+    ]),
+  );
+
+  const ordersBase = cat.db["erp"]!["orders"]!;
+  const invoicesBase = cat.db["erp"]!["invoices"]!;
+  const orders = ordersBase.withRoles({
+    identifiers: [
+      ["legacy_ref", { scheme: "legacy" }],
+      ["num_id", { scheme: "account" }],
+      ["f_id", { scheme: "legacy" }],
+    ],
+  });
+  const invoices = invoicesBase.withRoles({
+    identifiers: [
+      ["account_no", { scheme: "supplier" }],
+      ["num_str", { scheme: "supplier" }],
+    ],
+  });
+
+  const mismatches = (f: FrameLike) => f.advise().filter((a) => a.code === "A-SCHEME-MISMATCH");
+
+  // 1. Join & asofJoin equi-keys (same column name and mapped-key sugar `{ left: "right" }`):
+  assert.equal(mismatches(orders.join(invoices, { on: "account_no", expect: "1:1" })).length, 1);
+  assert.equal(mismatches(orders.leftJoin(invoices, { on: { account_no: "supplier_ref" }, expect: "1:1" })).length, 1);
+  assert.equal(mismatches(orders.semiJoin(invoices, { on: "account_no" })).length, 1);
+  assert.equal(mismatches(orders.antiJoin(invoices, { on: "account_no" })).length, 1);
+  assert.equal(mismatches(orders.join(invoices, { on: "account_no", how: "full", expect: "1:1" })).length, 1);
+  assert.equal(
+    mismatches(orders.asofJoin(invoices, { on: "account_no", time: ["ts", "ts"], tieBreak: "unique" })).length,
+    1,
+  );
+
+  // Matching schemes or undeclared side stay silent:
+  const invoicesSame = invoicesBase.withRoles({ identifiers: [["supplier_ref", { scheme: "account" }]] });
+  assert.equal(mismatches(orders.join(invoicesSame, { on: { account_no: "supplier_ref" }, expect: "1:1" })).length, 0);
+  assert.equal(mismatches(orders.join(invoicesBase, { on: "account_no", expect: "1:1" })).length, 0);
+
+  // 2. EQ / NEQ binary comparisons (filter, select/assign, and cross-side join.where), unwrapping cast & nanToNull:
+  assert.equal(mismatches(orders.filter((r: Row) => r.account_no.eq(r.legacy_ref))).length, 1);
+  assert.equal(mismatches(orders.assign((r: Row) => ({ diff: r.num_id.cast(t.String).ne(r.legacy_ref) }))).length, 1);
+  assert.equal(mismatches(orders.filter((r: Row) => r.f_id.nanToNull().cast(t.String).eq(r.account_no))).length, 1);
+  assert.equal(
+    mismatches(orders.join(invoices, { on: { account_no: "account_no" }, where: (l: Row, r: Row) => l.num_id.cast(t.String).eq(r.num_str), expect: "1:1" })).length,
+    2, // once for join key account_no, once for where l.num_id.cast(String) == r.num_str
+  );
+
+  // Same scheme, retracted scheme, dropped-by-transform scheme, or undeclared side stay silent:
+  assert.equal(mismatches(orders.filter((r: Row) => r.num_id.cast(t.String).eq(r.account_no))).length, 0);
+  assert.equal(
+    mismatches(orders.withRoles({ identifiers: [["legacy_ref", { enabled: false }]] }).filter((r: Row) => r.account_no.eq(r.legacy_ref))).length,
+    0,
+  );
+  assert.equal(
+    mismatches(orders.assign((r: Row) => ({ legacy_ref: r.legacy_ref.str.concat("-v2") })).filter((r: Row) => r.account_no.eq(r.legacy_ref))).length,
+    0,
+  );
+
+  // 3. Union across branches (including reordered columns) with differing schemes:
+  const b1 = orders.select("account_no", "ts");
+  const b2 = invoices.select("supplier_ref", "ts").rename({ supplier_ref: "account_no" });
+  const b2Reordered = invoices.select("ts", "supplier_ref").rename({ supplier_ref: "account_no" });
+  assert.equal(mismatches(b1.union(b2)).length, 1);
+  assert.equal(mismatches(b1.union(b2Reordered)).length, 1);
+  assert.equal(mismatches(b1.union(invoicesBase.select("account_no", "ts"))).length, 0);
+
+  // 4. Advisories never alter SQL/params/planHash, round-trip via loadPlan, and populate seal governance:
+  const sample = orders.join(invoices, { on: { account_no: "supplier_ref" }, expect: "1:1" });
+  const unannotated = ordersBase.join(invoicesBase, { on: { account_no: "supplier_ref" }, expect: "1:1" });
+  const beforeAdvice = sample.sql();
+  assert.ok(sample.advise().some((a) => a.code === "A-SCHEME-MISMATCH"));
+  assert.deepEqual(sample.sql(), beforeAdvice);
+  assert.deepEqual(
+    { sql: beforeAdvice.sql, params: beforeAdvice.params, settings: beforeAdvice.settings },
+    { sql: unannotated.sql().sql, params: unannotated.sql().params, settings: unannotated.sql().settings },
+  );
+  const reloaded = cat.frame(loadPlan(canonicalize(sample.toIR()), { mode: "safe" }));
+  assert.deepEqual(codesOf(reloaded), codesOf(sample));
+  assert.throws(
+    () => seal({ q: sample as never }, { target: "handlers", failOnAdvisory: true }),
+    (err: unknown) => err instanceof Error && "code" in err && (err as { code: string }).code === "E-LAW",
+  );
+  const sealed = seal({ q: sample as never }, { target: "handlers", catalog: cat as never });
+  const gov = sealed.manifest.queries[0]!.governance!;
+  assert.ok(gov.advisories.some((a) => a.code === "A-SCHEME-MISMATCH"));
+  assert.deepEqual(gov.roles.identifiers, sample.roles().roles.identifiers);
+  assert.deepEqual(gov.roles.identifiers, [
+    ["legacy_ref", { scheme: "legacy" }],
+    ["num_id", { scheme: "account" }],
+    ["f_id", { scheme: "legacy" }],
+    ["account_no_right", { scheme: "supplier" }],
+    ["num_str", { scheme: "supplier" }],
+  ]);
+});
+

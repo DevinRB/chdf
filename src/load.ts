@@ -228,6 +228,19 @@ const BUCKET = shape(
   { tz: (value) => tzName(string(value)) },
 );
 const positiveNumber = (value: unknown): unknown => ((number(value) as number) > 0 ? value : wrong(value, "a positive number"));
+const schemeText: Leaf = (value) => {
+  const s = text(value) as string;
+  return s.trim().length > 0 ? s : refuse("identifier scheme must be a non-empty string");
+};
+const IDENTIFIER = shape(
+  {},
+  { scheme: schemeText, enabled: among(false) },
+  (made: { scheme?: string; enabled?: false }) => {
+    if ((made.scheme === undefined) === (made.enabled === undefined)) {
+      refuse("identifier role must specify either a non-empty scheme or { enabled: false }");
+    }
+  },
+);
 const MEASURE_COMMON = {
   unit: text,
   currency: text,
@@ -246,15 +259,16 @@ const ROLE: Record<string, Type> = {
   assumedLag: FIXED,
   measures: { l: { p: [id, 2] } },
   dimensions: { l: { p: [id, shape({}, { values: { l: text, c: true }, labels: shape({ dictionary: text, attribute: text }), enabled: flag })] } },
+  identifiers: { l: { p: [id, IDENTIFIER] } },
   lateness: FIXED,
   appendOnly: flag,
   uniqueOrder: flag,
   uniqueKeys: flag,
   assumptions: { l: text, c: true },
 };
-/** A column has one measure and one dimension: of two said of it, neither is the one meant. */
+/** A column has one measure, one dimension, and one identifier scheme: of two said of it, neither is the one meant. */
 const apart = (made: Roles): void => {
-  for (const key of ["measures", "dimensions"] as const) {
+  for (const key of ["measures", "dimensions", "identifiers"] as const) {
     const seen = new Set<string>();
     for (const [column] of made[key] ?? []) {
       if (seen.has(column)) refuse(`duplicate column ${JSON.stringify(column)} in ${key}`);

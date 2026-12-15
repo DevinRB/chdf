@@ -829,4 +829,20 @@ export const questions: readonly Question[] = [
         }))
         .sortBy("workflow", "id"),
   },
+  {
+    id: "open-pull-head-runs",
+    asks: "For open pull requests, how many completed CI runs match each PR head SHA (using identifier numbering schemes)?",
+    // Exercises identifier numbering schemes (#496): matching `git_sha` keys pass cleanly with zero A-SCHEME-MISMATCH while distinct `github_pr_number` and `github_run_id` schemes stay tracked.
+    frame: () =>
+      pulls
+        .filter((r) => r.state.is.open)
+        .withRoles({ identifiers: [["number", { scheme: "github_pr_number" }], ["head_sha", { scheme: "git_sha" }]] })
+        .join(
+          completedRuns().withRoles({ identifiers: [["id", { scheme: "github_run_id" }], ["head_sha", { scheme: "git_sha" }]] }),
+          { on: "head_sha", expect: "1:m" },
+        )
+        .groupBy(["number", "head_sha"])
+        .agg(() => ({ runs: count() }))
+        .sortBy("number"),
+  },
 ];

@@ -5,14 +5,14 @@
 // Pure. A frame carries what `step` makes of its node, and pass 1 comes to the same by giving a plan to the verbs
 // again (bind.ts), so a plan that arrived as data has the roles the chain that wrote it had.
 
-import type { Dimension, FrameRoles, Measure, RoleDrop, Roles, TableRoles } from "../spec/contracts.ts";
+import type { Dimension, FrameRoles, IdentifierRole, Measure, RoleDrop, Roles, TableRoles } from "../spec/contracts.ts";
 import { fail } from "./errors.ts";
 import type { Node } from "./expr.ts";
 import { canonicalText, type Named, type PlanNode } from "./plan.ts";
 
 type Key = keyof Roles;
 type Out = { -readonly [K in Key]?: Roles[K] };
-type Listed = "measures" | "dimensions";
+type Listed = "measures" | "dimensions" | "identifiers";
 /** What was dropped, newest first: a chain, so that a verb adds to it without copying it. */
 interface Drops {
   readonly before: Drops | null;
@@ -41,7 +41,7 @@ const NO_ROLES: Roles = Object.freeze({});
 export const NONE: Facts = Object.freeze({ roles: NO_ROLES, inferred: new Set<string>(), bounded: false, folded: false, pinned: new Set<string>(), dropped: null, verb: 0 });
 
 /** The order a frame's roles are written in: the contracts'. */
-const ORDER: readonly Key[] = ["entityKeys", "eventTime", "tieBreakSeq", "validInterval", "knownAt", "assumedLag", "measures", "dimensions", "lateness", "appendOnly", "uniqueOrder", "uniqueKeys"];
+const ORDER: readonly Key[] = ["entityKeys", "eventTime", "tieBreakSeq", "validInterval", "knownAt", "assumedLag", "measures", "dimensions", "identifiers", "lateness", "appendOnly", "uniqueOrder", "uniqueKeys"];
 /** The roles that are about the event time: each goes when it goes. */
 const TIMED: readonly Key[] = ["tieBreakSeq", "assumedLag", "lateness", "uniqueOrder"];
 /**
@@ -150,6 +150,7 @@ export function named(roles: Roles): string[] {
   for (const one of [roles.eventTime, roles.tieBreakSeq, roles.knownAt?.column]) if (one !== undefined) names.push(one);
   for (const [column, measure] of roles.measures ?? []) names.push(column, ...beside(measure));
   for (const [column] of roles.dimensions ?? []) names.push(column);
+  for (const [column] of roles.identifiers ?? []) names.push(column);
   return names;
 }
 
@@ -166,7 +167,7 @@ function settle(out: Out, folded: boolean): Roles {
   const roles: Record<string, unknown> = {};
   for (const key of ORDER) {
     const value = out[key];
-    if (value === undefined || value === false || ((key === "measures" || key === "dimensions") && !(value as readonly unknown[]).length)) continue;
+    if (value === undefined || value === false || ((key === "measures" || key === "dimensions" || key === "identifiers") && !(value as readonly unknown[]).length)) continue;
     const known = key === "knownAt" ? (value as NonNullable<Roles["knownAt"]>) : undefined;
     roles[key] = !known || !!known.collapsed === folded
       ? value
@@ -203,11 +204,15 @@ function declare(base: Facts, roles: Roles, verb: number): Facts {
   for (const key of ORDER) {
     const value = roles[key];
     if (value === undefined) continue;
-    if (key === "measures" || key === "dimensions") {
-      const list = new Map<string, Measure | Dimension>(before[key] ?? []);
-      for (const [column, one] of value as readonly (readonly [string, Measure | Dimension])[]) {
+    if (key === "measures" || key === "dimensions" || key === "identifiers") {
+      const list = new Map<string, Measure | Dimension | IdentifierRole>(before[key] ?? []);
+      for (const [column, one] of value as readonly (readonly [string, Measure | Dimension | IdentifierRole])[]) {
         inferred.delete(mark(key, column));
-        if ((key === "dimensions" && (one as Dimension).enabled === false) || (key === "measures" && (one as Measure).kind === "none")) list.delete(column);
+        if (
+          (key === "dimensions" && (one as Dimension).enabled === false) ||
+          (key === "identifiers" && !("scheme" in (one as IdentifierRole))) ||
+          (key === "measures" && (one as Measure).kind === "none")
+        ) list.delete(column);
         else list.set(column, one);
       }
       (out as Record<string, unknown>)[key] = listOf(list);
@@ -231,7 +236,7 @@ export function scanned(table: TableRoles, overlays: readonly Roles[] = []): Fac
   const inferred = declare(NONE, table.inferred, 0);
   const all = new Set<string>();
   for (const key of ORDER) {
-    if (key === "measures" || key === "dimensions") for (const [column] of inferred.roles[key] ?? []) all.add(mark(key, column));
+    if (key === "measures" || key === "dimensions" || key === "identifiers") for (const [column] of inferred.roles[key] ?? []) all.add(mark(key, column));
     else if (inferred.roles[key] !== undefined) all.add(key);
   }
   return Object.freeze([table.annotated, ...overlays].reduce<Facts>((facts, roles) => declare(facts, roles, 0), { ...inferred, inferred: all }));
@@ -283,10 +288,10 @@ function carry(from: Facts, verb: number, to: (column: string, role: Key) => str
   );
   one("knownAt", roles.knownAt && [roles.knownAt.column], ([made]) => Object.freeze({ ...roles.knownAt!, column: made! }));
   for (const key of ["assumedLag", "lateness", "appendOnly", "uniqueOrder", "uniqueKeys"] as const) if (roles[key] !== undefined && !skip.includes(key)) (out as Record<string, unknown>)[key] = roles[key];
-  for (const key of ["measures", "dimensions"] as const) {
+  for (const key of ["measures", "dimensions", "identifiers"] as const) {
     if (skip.includes(key) || !roles[key]) continue;
-    const list: (readonly [string, Measure | Dimension])[] = [];
-    for (const [column, value] of roles[key] as readonly (readonly [string, Measure | Dimension])[]) {
+    const list: (readonly [string, Measure | Dimension | IdentifierRole])[] = [];
+    for (const [column, value] of roles[key] as readonly (readonly [string, Measure | Dimension | IdentifierRole])[]) {
       const made = names(key, [column, ...(key === "measures" ? beside(value as Measure) : [])], column);
       if (!made) continue;
       list.push(Object.freeze([made[0]!, key === "measures" ? moved(value as Measure, made.slice(1)) : value] as const));
@@ -544,22 +549,27 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
   const select = node.mode === "select";
   // In `select`, a column remains where an output is that column and nothing else: under its own name if one is, and else the
   // first. In `assign`, unless it is given a value that is not its own. Pure numeric casts preserve measure roles so casting
-  // a measure cannot bypass downstream `E-ROLE` checks.
+  // a measure cannot bypass downstream `E-ROLE` checks; any cast preserves identifier scheme roles.
   const kept = new Map<string, string>();
   const keptMeasure = new Map<string, string>();
+  const keptId = new Map<string, string>();
   const assigned = new Set<string>();
   const assignedMeasure = new Set<string>();
+  const assignedId = new Set<string>();
   const before = new Map(from.roles.measures ?? []);
   for (const [name, value] of node.exprs) {
     checkWindowRoles(name, value, before, from.roles.eventTime, from.pinned);
     const column = columnOf(value);
     const measureCol = columnOf(value, "numeric");
+    const idCol = columnOf(value, "any");
     if (!select) {
       if (column !== name) assigned.add(name);
       if (measureCol !== name) assignedMeasure.add(name);
+      if (idCol !== name) assignedId.add(name);
     } else {
       if (column !== undefined && (!kept.has(column) || name === column)) kept.set(column, name);
       if (measureCol !== undefined && (!keptMeasure.has(measureCol) || name === measureCol)) keptMeasure.set(measureCol, name);
+      if (idCol !== undefined && (!keptId.has(idCol) || name === idCol)) keptId.set(idCol, name);
     }
   }
   const { out, inferred, drops } = carry(
@@ -568,7 +578,9 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
     (column, role) =>
       role === "measures"
         ? select ? keptMeasure.get(column) : assignedMeasure.has(column) ? undefined : column
-        : select ? kept.get(column) : assigned.has(column) ? undefined : column,
+        : role === "identifiers"
+          ? select ? keptId.get(column) : assignedId.has(column) ? undefined : column
+          : select ? kept.get(column) : assigned.has(column) ? undefined : column,
     (column) => (select ? `${quote(column)} is not selected.` : `${quote(column)} is assigned a new value.`),
   );
   // A new column that is a sum or a difference of additive measures is one (§8.1). Everything else new has no role.
@@ -631,7 +643,7 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
     const fDrops: RoleDrop[] = [];
     const rTo = (c: string): string => (onSet.has(c) ? c : taken(c) ? c + node.rightSuffix : c);
     for (const k of ORDER) {
-      if (k === "measures" || k === "dimensions") continue;
+      if (k === "measures" || k === "dimensions" || k === "identifiers") continue;
       const [lv, rv] = [left.roles[k], right.roles[k]];
       if (lv === undefined && rv === undefined) continue;
       const agree = k === "knownAt" ? sameVal(knownKey(left.roles.knownAt), knownKey(right.roles.knownAt)) : sameVal(lv, rv);
@@ -642,9 +654,9 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
         fDrops.push(lost(k, verb, "Full join keeps clock roles only when both sides declare the same role on join keys, and drops tieBreakSeq, uniqueOrder, uniqueKeys, appendOnly, and lateness.", clockCol(k, left.roles) ?? clockCol(k, right.roles)));
       }
     }
-    for (const kind of ["measures", "dimensions"] as const) {
-      const [lm, rm] = [new Map<string, Measure | Dimension>(left.roles[kind] ?? []), new Map<string, Measure | Dimension>(right.roles[kind] ?? [])];
-      const kept = new Map<string, Measure | Dimension>();
+    for (const kind of ["measures", "dimensions", "identifiers"] as const) {
+      const [lm, rm] = [new Map<string, Measure | Dimension | IdentifierRole>(left.roles[kind] ?? []), new Map<string, Measure | Dimension | IdentifierRole>(right.roles[kind] ?? [])];
+      const kept = new Map<string, Measure | Dimension | IdentifierRole>();
       for (const [src, side, facts] of [[lm, "left", left], [rm, "right", right]] as const) {
         for (const [col, val] of src) {
           if (onSet.has(col)) continue;
@@ -684,6 +696,20 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
       return false;
     });
   out.measures = counted("left", out.measures);
+  if (!none && out.identifiers?.length && right.roles.identifiers?.length) {
+    const onSet = new Set(node.on);
+    const rightIds = new Map(right.roles.identifiers);
+    const keptIds: (readonly [string, IdentifierRole])[] = [];
+    for (const [col, id] of out.identifiers) {
+      const rid = onSet.has(col) ? rightIds.get(col) : undefined;
+      if (rid !== undefined && !sameVal(id, rid)) {
+        drops.push(lost("identifiers", verb, `Join key ${quote(col)} pairs differing identifier schemes.`, col));
+        continue;
+      }
+      keptIds.push(Object.freeze([col, id] as const));
+    }
+    out.identifiers = Object.freeze(keptIds);
+  }
   const append = !asof && (node.how === "inner" || node.how === "semi") && left.roles.appendOnly === true && right.roles.appendOnly === true;
   if (!append && (left.roles.appendOnly || right.roles.appendOnly)) {
     delete out.appendOnly;
@@ -695,13 +721,13 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
   const mine = carry(
     none ? right : { ...right, roles: { ...right.roles, measures: counted("right", right.roles.measures) } },
     verb,
-    (column, role) => (role === "measures" || role === "dimensions" ? there(column) : undefined),
-    (column, role) => (role !== "measures" && role !== "dimensions" ? clocks : none ? `Right-side columns are not included in ${node.how === "anti" ? "an anti" : "a semi"} join.` : `Right-side join key ${quote(column)} is replaced by the left-side column.`),
+    (column, role) => (role === "measures" || role === "dimensions" || role === "identifiers" ? there(column) : undefined),
+    (column, role) => (role !== "measures" && role !== "dimensions" && role !== "identifiers" ? clocks : none ? `Right-side columns are not included in ${node.how === "anti" ? "an anti" : "a semi"} join.` : `Right-side join key ${quote(column)} is replaced by the left-side column.`),
   );
   for (const drop of mine.drops) drops.push(TIMED.includes(drop.role) || drop.role === "uniqueKeys" ? lost(drop.role, verb, clocks, drop.column) : drop);
-  for (const key of ["measures", "dimensions"] as const) {
-    const list = new Map<string, Measure | Dimension>(out[key] ?? []);
-    for (const [column, value] of (mine.out[key] ?? []) as readonly (readonly [string, Measure | Dimension])[]) {
+  for (const key of ["measures", "dimensions", "identifiers"] as const) {
+    const list = new Map<string, Measure | Dimension | IdentifierRole>(out[key] ?? []);
+    for (const [column, value] of (mine.out[key] ?? []) as readonly (readonly [string, Measure | Dimension | IdentifierRole])[]) {
       list.set(column, value);
       if (mine.inferred.has(mark(key, column))) inferred.add(mark(key, column));
     }
@@ -725,9 +751,9 @@ function union(inputs: readonly Facts[], verb: number): Facts {
   const drops: RoleDrop[] = [];
   const differ = "Union inputs do not declare the same role.";
   for (const key of ORDER) {
-    if (key === "measures" || key === "dimensions") {
-      const lists = inputs.map((input) => new Map<string, Measure | Dimension>(input.roles[key] ?? []));
-      const list: (readonly [string, Measure | Dimension])[] = [];
+    if (key === "measures" || key === "dimensions" || key === "identifiers") {
+      const lists = inputs.map((input) => new Map<string, Measure | Dimension | IdentifierRole>(input.roles[key] ?? []));
+      const list: (readonly [string, Measure | Dimension | IdentifierRole])[] = [];
       for (const column of new Set(lists.flatMap((one) => [...one.keys()]))) {
         if (!lists.every((one) => one.has(column) && sameVal(one.get(column), lists[0]!.get(column)))) drops.push(lost(key, verb, differ, column));
         else {
@@ -860,7 +886,7 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
 /** What `roles()` returns (contracts: `FrameRoles`): the roles, which of them rest on inference alone, and every drop on the way, oldest first. */
 export function report(facts: Facts): FrameRoles {
   const { roles } = facts;
-  const inferred = ORDER.filter((key) => (key === "measures" || key === "dimensions" ? roles[key]?.every(([column]) => facts.inferred.has(mark(key, column))) : roles[key] !== undefined && facts.inferred.has(key)));
+  const inferred = ORDER.filter((key) => (key === "measures" || key === "dimensions" || key === "identifiers" ? roles[key]?.every(([column]) => facts.inferred.has(mark(key, column))) : roles[key] !== undefined && facts.inferred.has(key)));
   const dropped: RoleDrop[] = [];
   for (let at = facts.dropped; at; at = at.before) for (let i = at.here.length - 1; i >= 0; i--) dropped.push(at.here[i]!);
   return Object.freeze({ roles, inferred: Object.freeze(inferred), dropped: Object.freeze(dropped.reverse()) });
