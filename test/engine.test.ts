@@ -354,6 +354,95 @@ test("§10 staging [fixture]: projecting derived columns after whole-table agg s
   assert.deepEqual(db.run(trades.agg((r) => ({ s: r.qty.sum() })).select((r) => ({ t: r.s.gt(100).and(r.s.lt(5)) }))), [{ t: "false" }]);
 });
 
+test("S4, S14 [fixture]: keyless agg() with foldable compound reduction comparisons returns 1 row on populated and empty tables (#159)", () => {
+  // Without compiler isolation, ClickHouse < 26.11.1.1609 optimize_redundant_comparisons folds unsatisfiable comparisons over
+  // reductions (e.g. sum(qty) > 7 AND sum(qty) < 0) to constant false, dropping all aggregates so the query returns N rows (or 0 on empty).
+  for (const frame of [
+    trades.agg((r) => ({ b: r.qty.sum().gt(7).and(r.qty.sum().lt(0)) })),
+    trades.agg((r) => ({ b: r.qty.sum().eq(7).and(r.qty.sum().eq(0)) })),
+    trades.agg((r) => ({ b: r.qty.sum().between(7, 0) })),
+  ]) {
+    assert.equal(frame.sql().sql.split("SELECT ").length - 1, 2, frame.sql().sql);
+    assert.deepEqual(db.run(frame), [{ b: "false" }], frame.sql().sql);
+  }
+  assert.deepEqual(db.run(trades.agg((r) => ({ b: r.qty.sum().gt(7).and(r.qty.sum().lt(0)).not() }))), [{ b: "true" }]);
+
+  // Bare aggregate measure alongside a compound measure stays single-stage and still returns 1 row.
+  const bareSibling = trades.agg((r) => ({ n: count(), b: r.qty.sum().gt(7).and(r.qty.sum().lt(0)) }));
+  assert.equal(bareSibling.sql().sql.split("SELECT ").length - 1, 1, bareSibling.sql().sql);
+  assert.deepEqual(db.run(bareSibling), [{ n: "4", b: "false" }]);
+
+  // Populated and empty tables across arithmetic, casts, fillNull, coalesce, greatest, least, decimal div, ln, round, and aggFn.
+  db.exec("DROP TABLE IF EXISTS market.agg159_pop");
+  db.exec("DROP TABLE IF EXISTS market.agg159_empty");
+  db.exec("CREATE TABLE market.agg159_pop (qty Int32, price Nullable(Float64), dec Decimal(18, 2)) ENGINE = Memory");
+  db.exec("CREATE TABLE market.agg159_empty (qty Int32, price Nullable(Float64), dec Decimal(18, 2)) ENGINE = Memory");
+  db.exec("INSERT INTO market.agg159_pop VALUES (1, 10, 1.50), (2, 20, 2.50), (3, NULL, 3.00), (4, 30, 4.00)");
+
+  try {
+    const cat = catalog(pull(db, ["market"], { pulledAt: "2026-12-15T00:00:00Z", stats: false })) as any;
+    const runAll = (tblName: "agg159_pop" | "agg159_empty") => {
+      const tbl = tableRef("market", tblName, { qty: t.Int32, price: t.Nullable(t.Float64), dec: t.Decimal(18, 2) });
+      const q = tbl.agg((r) => ({
+        gtLt: r.qty.sum().gt(7).and(r.qty.sum().lt(0)),
+        eqEq: r.qty.sum().eq(7).and(r.qty.sum().eq(0)),
+        btw: r.qty.sum().between(7, 0),
+        coal: coalesce(r.price.mean(), r.qty.sum().cast(t.Float64)),
+        gr: greatest(r.qty.sum(), count().cast(t.Int64).add(5n)),
+        ls: least(r.qty.sum(), count().cast(t.Int64).add(5n)),
+        fn: r.price.mean().fillNull(99.5),
+        dv: r.qty.sum().div(2),
+        dd: r.dec.sum().div(2),
+        cs: r.qty.sum().cast(t.Float64).add(0.5),
+        asF: r.qty.sum().add(1).as(t.Int64),
+        rnd: r.price.mean().fillNull(1.234).round(1),
+        lnv: r.qty.sum().add(1).ln(),
+      }));
+      const qAggFn = cat.db.market[tblName].agg((r: any) => ({
+        af: aggFn.sum(r.qty).as(t.Int64).gt(7).and(aggFn.sum(r.qty).as(t.Int64).lt(0)),
+      }));
+      return { row: db.run(q), aggFnRow: db.run(qAggFn) };
+    };
+
+    const pop = runAll("agg159_pop");
+    assert.equal(pop.row.length, 1);
+    assert.equal(pop.row[0]!["gtLt"], "false");
+    assert.equal(pop.row[0]!["eqEq"], "false");
+    assert.equal(pop.row[0]!["btw"], "false");
+    assert.equal(pop.row[0]!["coal"], "20");
+    assert.equal(pop.row[0]!["gr"], "10");
+    assert.equal(pop.row[0]!["ls"], "9");
+    assert.equal(pop.row[0]!["fn"], "20");
+    assert.equal(pop.row[0]!["dv"], "5");
+    assert.equal(pop.row[0]!["dd"], "5.5");
+    assert.equal(pop.row[0]!["cs"], "10.5");
+    assert.equal(pop.row[0]!["asF"], "11");
+    assert.equal(pop.row[0]!["rnd"], "20");
+    assert.ok(Math.abs(Number(pop.row[0]!["lnv"]) - Math.log(11)) < 1e-6);
+    assert.deepEqual(pop.aggFnRow, [{ af: "false" }]);
+
+    const emp = runAll("agg159_empty");
+    assert.equal(emp.row.length, 1);
+    assert.equal(emp.row[0]!["gtLt"], "false");
+    assert.equal(emp.row[0]!["eqEq"], "false");
+    assert.equal(emp.row[0]!["btw"], "false");
+    assert.equal(emp.row[0]!["coal"], "0");
+    assert.equal(emp.row[0]!["gr"], "5");
+    assert.equal(emp.row[0]!["ls"], "0");
+    assert.equal(emp.row[0]!["fn"], "99.5");
+    assert.equal(emp.row[0]!["dv"], "0");
+    assert.equal(emp.row[0]!["dd"], "0");
+    assert.equal(emp.row[0]!["cs"], "0.5");
+    assert.equal(emp.row[0]!["asF"], "1");
+    assert.equal(emp.row[0]!["rnd"], "1.2");
+    assert.equal(emp.row[0]!["lnv"], "0");
+    assert.deepEqual(emp.aggFnRow, [{ af: "false" }]);
+  } finally {
+    db.exec("DROP TABLE IF EXISTS market.agg159_pop");
+    db.exec("DROP TABLE IF EXISTS market.agg159_empty");
+  }
+});
+
 /**
  * Two tables whose columns have names an expression could have: `0`, which is what 26.8 without the analyzer names a filter that
  * folds to false, and `false`, the literal the empty isIn is written as. Three rows each, b never NULL.

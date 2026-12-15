@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChdfError, aggFn, ago, asc, build, catalog, count, desc, law, lit, loadPlan, now, param, planHash, rowNumber, t, tableRef, wireParams, type CompiledQuery as Compiled, type Plan } from "../src/index.ts";
+import { ChdfError, aggFn, ago, asc, build, catalog, count, desc, law, lit, loadPlan, now, param, planHash, rowNumber, subquery, t, tableRef, wireParams, type CompiledQuery as Compiled, type Plan } from "../src/index.ts";
 import { parseSource } from "../src/source.ts";
 import { compile } from "../src/bind.ts";
 import { REWRITE_MOST, slotType, sourceKey, type Col } from "../src/sql.ts";
@@ -482,6 +482,48 @@ test("golden: projections after keyless agg() fuse only when at least one raw ag
   }
   // A measure moved and renamed is still the measure.
   assert.equal(trades.agg((r) => ({ s: r.qty.sum() })).rename({ s: "total" }).select("total").sql().sql.split("SELECT ").length - 1, 1);
+});
+
+test("S4, S14, S26 [fixture]: compound-only keyless agg() isolates reductions, deduplicates leaves, keeps flags out of NOT, and isolates subqueries (§10, #159)", () => {
+  const cmp = trades.agg((r) => ({
+    gtLt: r.qty.sum().gt(7).and(r.qty.sum().lt(0)),
+    eqEq: r.qty.sum().eq(7).and(r.qty.sum().eq(0)),
+    btw: r.qty.sum().between(7, 0),
+  }));
+  const q = cmp.sql();
+  assert.equal(q.sql.split("SELECT ").length - 1, 2, q.sql);
+  // Identical sum(qty) leaves across measures are deduplicated into one inner aggregate column.
+  assert.equal((q.sql.match(/ifNull\(sum\(/g) ?? []).length, 1, q.sql);
+  assert.deepEqual(mapFaults(q, cmp.toIR()), []);
+
+  // A bare measure sibling keeps the aggregate single-stage.
+  const bareSibling = trades.agg((r) => ({ n: count(), b: r.qty.sum().gt(7).and(r.qty.sum().lt(0)) }));
+  assert.equal(bareSibling.sql().sql.split("SELECT ").length - 1, 1, bareSibling.sql().sql);
+  assert.deepEqual(mapFaults(bareSibling.sql(), bareSibling.toIR()), []);
+
+  // Unbound optional parameter in reduction .where() stays inside inner aggIf and never lands inside outer (NOT ...).
+  const flaggedNot = trades.agg((r) => ({ b: r.price.mean().where(r.qty.gt(param.optional("a"))).le(25).not() }));
+  const qFlag = flaggedNot.sql();
+  assert.equal(qFlag.sql.split("SELECT ").length - 1, 2, qFlag.sql);
+  assert.ok(qFlag.sql.includes("_chdf_set_a"), qFlag.sql);
+  for (let at = qFlag.sql.indexOf("(NOT "); at >= 0; at = qFlag.sql.indexOf("(NOT ", at + 1)) {
+    let [depth, to] = [0, at];
+    do depth += qFlag.sql[to] === "(" ? 1 : qFlag.sql[to] === ")" ? -1 : 0; while (depth > 0 && ++to < qFlag.sql.length);
+    assert.ok(!qFlag.sql.slice(at, to).includes("_chdf_set_"), qFlag.sql);
+  }
+  assert.deepEqual(mapFaults(qFlag, flaggedNot.toIR()), []);
+
+  // A scalar subquery nested inside or wrapping a compound keyless aggregate preserves independent stage/extracted isolation.
+  const subInner = trades.agg((r) => ({ m: r.qty.max().add(1) }));
+  const subInWhere = trades.agg((r) => ({ b: r.qty.sum().where(r.qty.lt(subquery(subInner).coalesce(0n))).gt(0n) }));
+  const qSubInWhere = subInWhere.sql();
+  assert.equal(qSubInWhere.sql.split("SELECT ").length - 1, 4, qSubInWhere.sql);
+  assert.ok(qSubInWhere.map.length > 0);
+
+  const wrapSub = trades.select((r) => ({ r: r.symbol, ok: subquery(cmp.select("gtLt")) }));
+  const qWrap = wrapSub.sql();
+  assert.equal(qWrap.sql.split("SELECT ").length - 1, 3, qWrap.sql);
+  assert.ok(qWrap.map.length > 0);
 });
 
 test("golden: columns containing presence flags or large computed floats open a new stage before expression reuse or S5 wrapping (decision 0039, points 3 and 5)", () => {
@@ -1016,13 +1058,25 @@ test("L13 [fixture]: let1/let2 inline short pure scalar operands without arrayMa
   assert.deepEqual(mapFaults(qDeep, deep.toIR()), []);
 
   // 3. Aggregates and windows are never duplicated by let1/let2 (still wrapped in arrayMap).
-  const aggInLet = tbl.agg((r) => ({
+  const groupedInLet = tbl.groupBy("a").agg((r) => ({
     fn: r.f.mean().nanToNull(),
   }));
-  const qAgg = aggInLet.sql();
-  assert.equal((qAgg.sql.match(/\bavgOrNull\(/g) ?? []).length, 1, `aggregate call must appear once: ${qAgg.sql}`);
-  assert.ok(qAgg.sql.includes("arrayMap("), `aggregate inside let1 should use arrayMap: ${qAgg.sql}`);
-  assert.deepEqual(mapFaults(qAgg, aggInLet.toIR()), []);
+  const multiInLet = tbl.agg((r) => ({
+    n: count(),
+    fn: r.f.mean().nanToNull(),
+  }));
+  for (const frame of [groupedInLet, multiInLet]) {
+    const qAgg = frame.sql();
+    assert.equal((qAgg.sql.match(/\bavgOrNull\(/g) ?? []).length, 1, `aggregate call must appear once: ${qAgg.sql}`);
+    assert.ok(qAgg.sql.includes("arrayMap("), `aggregate inside let1 should use arrayMap: ${qAgg.sql}`);
+    assert.deepEqual(mapFaults(qAgg, frame.toIR()), []);
+  }
+  // Compound-only keyless agg() isolates the reduction into an inner stage (#159), so let1 sees a column ref instead.
+  const keylessLet = tbl.agg((r) => ({ fn: r.f.mean().nanToNull() }));
+  const qKeyless = keylessLet.sql();
+  assert.equal((qKeyless.sql.match(/\bavgOrNull\(/g) ?? []).length, 1, qKeyless.sql);
+  assert.equal(qKeyless.sql.split("SELECT ").length - 1, 2, qKeyless.sql);
+  assert.deepEqual(mapFaults(qKeyless, keylessLet.toIR()), []);
 });
 
 test("L8, L10, L15, S15, S25, S27 [fixture]: now(), dt.diff(), round(), and str.concat() SQL shapes, parameter binding, source maps, and refusals (decision 0107)", () => {

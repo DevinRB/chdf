@@ -2891,8 +2891,21 @@ export function tailSteps(seed: number, frame: Fr, options: Omit<Options, "accep
   if (roll < 0.75) {
     // A reduction of every row whose only measure is a null test or an empty list of a reduction: what a lowering to a constant
     // would leave with no reduction in its stage (decision 0040).
-    if (next() < 0.3) return [{ verb: "agg", keys: null, dropNull: false, measures: [[a, next() < 0.5 ? call(next() < 0.5 ? "isNull" : "notNull", call("sum", x)) : call("isIn", call("sum", x), { v: [] })]] }];
+    const r2 = next();
+    if (r2 < 0.25) return [{ verb: "agg", keys: null, dropNull: false, measures: [[a, next() < 0.5 ? call(next() < 0.5 ? "isNull" : "notNull", call("sum", x)) : call("isIn", call("sum", x), { v: [] })]] }];
     const [lo, hi] = next() < 0.5 ? [7, 0] : [0, 7];
+    // A keyless agg() with only compound comparison measures directly over reductions: prevents ClickHouse optimize_redundant_comparisons
+    // from folding away all aggregates and returning N rows instead of 1 (#159).
+    if (r2 < 0.55) {
+      const s = call("sum", x);
+      const compound = pick<X>([
+        call("and", call("gt", s, { v: 7 }), call("lt", s, { v: 0 })),
+        call("and", call("eq", s, { v: 7 }), call("eq", s, { v: 0 })),
+        call("between", s, { v: lo }, { v: hi }),
+        call("not", call("and", call("gt", s, { v: 7 }), call("lt", s, { v: 0 }))),
+      ]);
+      return [{ verb: "agg", keys: null, dropNull: false, measures: [[a, compound]] }];
+    }
     const test = next() < 0.7 ? call("between", { x: "col", name: a }, { v: lo }, { v: hi }) : call("and", call("gt", { x: "col", name: a }, { v: 100 }), call("lt", { x: "col", name: a }, { v: 5 }));
     const then = pick<Step[]>([[{ verb: "select", names: [b] }], [{ verb: "drop", names: [a] }], [{ verb: "drop", names: [a] }, { verb: "rename", pairs: [[b, c]] }], []]);
     return [{ verb: "agg", keys: null, dropNull: false, measures: [[a, call("sum", x)]] }, { verb: "assign", exprs: [[b, test]] }, ...then];

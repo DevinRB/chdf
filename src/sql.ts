@@ -757,6 +757,10 @@ class Printer {
   readonly #apart = everyVerbApart;
   /** For an `and`, `or` or `not` rebuilt without what is omitted, where each operand it holds sits in the plan. */
   readonly #moved = new WeakMap<Node, Readonly<Record<string, At>>>();
+  /** Extracted `agg`/`aggCall` leaves evaluated in an inner keyless aggregate stage, mapped to the outer stage's input columns (#159). */
+  #extracted: ReadonlyMap<Node, Column> | undefined;
+  /** Plan `At` of the enclosing keyless `aggregate` node when `#extracted` is active, for qualified column source-map spans. */
+  #aggPlanAt: At | undefined;
 
   /** The plan as written, and where each node pass 2 made stands in it: the source map speaks of that plan (spec §10). */
   readonly #written: PlanNode;
@@ -1068,6 +1072,96 @@ class Printer {
         uses(keptMeasures.map(([, expr]) => expr), 1, used, (name) => this.#col(s1, name).rt.kind === "decimal");
         const mark = { verbs: stage.verbs, last: stage.last };
         const joined = this.#join(stage, at, !stage.group && !stage.distinct && !stage.order && !stage.limit && !stage.limitBy, used, () => false);
+        // Keyless agg() with no bare agg/aggCall measure: isolate the underlying reductions in an inner stage so ClickHouse's
+        // optimize_redundant_comparisons cannot fold an unsatisfiable compound expression to a constant, drop every aggregate
+        // from the SELECT list, and stop aggregating into one row (#159).
+        if (node.keys.length === 0 && keptMeasures.length > 0 && !keptMeasures.some(([, expr]) => expr.kind === "agg" || expr.kind === "aggCall")) {
+          const slots: { readonly name: string; readonly expr: Node; readonly at: At }[] = [];
+          const byText = new Map<string, { readonly name: string; readonly expr: Node; readonly at: At }>();
+          const leafSlot = new Map<Node, string>();
+          const collect = (expr: Node, curAt: At): void => {
+            if (expr.kind === "agg" || expr.kind === "aggCall") {
+              const key = canonicalText(expr);
+              let entry = byText.get(key);
+              if (!entry) {
+                entry = { name: `${RESERVED}m${slots.length}`, expr, at: curAt };
+                byText.set(key, entry);
+                slots.push(entry);
+              }
+              leafSlot.set(expr, entry.name);
+              return;
+            }
+            switch (expr.kind) {
+              case "unary": case "cast": case "as":
+                collect(expr.arg, this.#child(expr, curAt, "arg")); break;
+              case "bin":
+                collect(expr.lhs, this.#child(expr, curAt, "lhs"));
+                collect(expr.rhs, this.#child(expr, curAt, "rhs"));
+                break;
+              case "decimalDiv":
+                collect(expr.num, this.#child(expr, curAt, "num"));
+                collect(expr.den, this.#child(expr, curAt, "den"));
+                break;
+              case "in":
+                collect(expr.arg, below(curAt, "arg"));
+                expr.values.forEach((v, j) => collect(v, below(curAt, "values", j)));
+                break;
+              case "case":
+                if (isFillNull(expr)) {
+                  collect(expr.otherwise!, below(curAt, "otherwise"));
+                  collect(expr.branches[0]![1], below(curAt, "branches", 0, 1));
+                } else {
+                  expr.branches.forEach(([c, v], j) => {
+                    collect(c, below(curAt, "branches", j, 0));
+                    collect(v, below(curAt, "branches", j, 1));
+                  });
+                  if (expr.otherwise !== null) collect(expr.otherwise, below(curAt, "otherwise"));
+                }
+                break;
+              case "at":
+                collect(expr.base, below(curAt, "base"));
+                collect(expr.key, below(curAt, "key"));
+                break;
+              case "dictGet":
+                expr.keys.forEach((k, j) => collect(k, below(curAt, "keys", j)));
+                if (expr.default) collect(expr.default, below(curAt, "default"));
+                break;
+              case "lambda":
+                collect(expr.body, below(curAt, "body"));
+                break;
+              case "builtin": case "call":
+                if (expr.kind === "call") expr.params.forEach((p, j) => collect(p, below(curAt, "params", j)));
+                expr.args.forEach((a, j) => collect(a, below(curAt, "args", j)));
+                break;
+              case "raw":
+                expr.parts.forEach((p, j) => { if (typeof p !== "string") collect(p, below(curAt, "parts", j)); });
+                break;
+              default: break;
+            }
+          };
+          keptMeasures.forEach(([, expr, i]) => collect(expr, below(at, "measures", i, 1)));
+          if (slots.length) {
+            const innerAgg = this.#naming(joined, s1, mark, at, (s) => {
+              s.group = { at, keys: [] };
+              s.cols = slots.map((one) => ({ ...this.#column(one.name, one.expr, one.at, at, s), measure: true as const }));
+              delete s.dynamic;
+            });
+            const outer = this.#close(innerAgg, at);
+            const colMap = new Map<Node, Column>();
+            for (const [leaf, slotName] of leafSlot) colMap.set(leaf, this.#col(outer, slotName));
+            const prevExtracted = this.#extracted;
+            const prevAggPlanAt = this.#aggPlanAt;
+            this.#extracted = colMap;
+            this.#aggPlanAt = at;
+            try {
+              outer.cols = keptMeasures.map(([name, expr, i]) => this.#column(name, expr, below(at, "measures", i, 1), at, outer));
+              return outer;
+            } finally {
+              this.#extracted = prevExtracted;
+              this.#aggPlanAt = prevAggPlanAt;
+            }
+          }
+        }
         return this.#naming(joined, s1, mark, at, (s) => {
           const keys = node.keys.map(([name, expr], i) => this.#column(name, expr, below(at, "keys", i, 1), at, s));
           if (node.dropNullKeys) for (const key of keys) if (key.rt.nullable) s.where.push({ at, sql: span(at, "(", this.#value(key, s), " IS NOT NULL)") });
@@ -2077,7 +2171,7 @@ class Printer {
 
   /** Whether an expression is a simple leaf or uncomputed stage column (writing it twice never grows exponentially). */
   #isSimple(node: Node, stage: Stage): boolean {
-    if (isLeaf(node)) return true;
+    if (isLeaf(node) || this.#extracted?.has(node)) return true;
     if (node.kind !== "col") return false;
     const c = this.#col(stage, node.name, node.side);
     return c.sql === undefined || c.sql instanceof Ref;
@@ -2091,6 +2185,7 @@ class Printer {
       const next = todo.pop()!;
       if (seen.has(next)) continue;
       seen.add(next);
+      if (this.#extracted?.has(next)) continue;
       if (next.kind === "window" || next.kind === "shift" || (next.kind === "col" && this.#col(stage, next.name, next.side).windowed)) return true;
       todo.push(...inside(next));
     }
@@ -2099,6 +2194,7 @@ class Printer {
 
   /** Whether an expression mentions an optional parameter still unbound, itself or in a column it uses. */
   #flags(node: Node, stage: Stage): boolean {
+    if (this.#extracted?.has(node)) return false;
     switch (node.kind) {
       case "param": return this.bound.flagged.has(node.name);
       case "col": return this.#col(stage, node.name, node.side).flagged === true;
@@ -2143,6 +2239,7 @@ class Printer {
 
   /** Expression nodes with every column written out. */
   #size(node: Node, stage: Stage): number {
+    if (this.#extracted?.has(node)) return 1;
     switch (node.kind) {
       case "col": return this.#col(stage, node.name, node.side).size;
       case "param": return 1;
@@ -2301,6 +2398,14 @@ class Printer {
       const c = this.#col(stage, node.name, node.side);
       // A column a join moved is read by its side's name: the reference is this node's text, as an input column's is.
       return { sql: c.sql === undefined ? span(at, new Ref(stage.alias, c.input!)) : c.sql instanceof Ref ? span(at, c.sql) : c.sql, rt: c.rt, ...(c.uint8Bool ? { uint8Bool: true as const } : {}) };
+    }
+    const extracted = this.#extracted?.get(node);
+    if (extracted) {
+      return {
+        sql: span(at, span(this.#aggPlanAt!, new Ref(stage.alias, extracted.input!))),
+        rt: extracted.rt,
+        ...(extracted.uint8Bool ? { uint8Bool: true as const } : {}),
+      };
     }
     const out = this.#node(node, at, stage, compared, enumAsString);
     return { ...out, sql: span(at, out.sql) };
@@ -2755,10 +2860,14 @@ class Printer {
         const prevOrigin = this.#origin;
         const prevLive = this.#live;
         const prevJoint = this.#joint;
+        const prevExtracted = this.#extracted;
+        const prevAggPlanAt = this.#aggPlanAt;
         const prevVars = [...this.#vars];
         this.#origin = new Map();
         this.#live = undefined;
         this.#joint = undefined;
+        this.#extracted = undefined;
+        this.#aggPlanAt = undefined;
         this.#vars.clear();
         try {
           let subStage = this.#stage(node.plan, { place: subAt.place, verb: lengthOf(node.plan) - 1 });
@@ -2784,6 +2893,8 @@ class Printer {
           this.#origin = prevOrigin;
           this.#live = prevLive;
           this.#joint = prevJoint;
+          this.#extracted = prevExtracted;
+          this.#aggPlanAt = prevAggPlanAt;
           this.#vars.clear();
           for (const [k, v] of prevVars) this.#vars.set(k, v);
         }
