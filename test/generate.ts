@@ -373,7 +373,7 @@ function argument(arg: Arg, row: Row, left?: Row, lam?: Ex): unknown {
 /** The methods a formula writes as operators (spec §5.4). */
 const OPERATORS: Readonly<Record<string, string>> = { add: "+", sub: "-", mul: "*", div: "/", mod: "%", pow: "^", eq: "=", ne: "!=", lt: "<", le: "<=", gt: ">", ge: ">=", and: "and", or: "or" };
 /** The built-ins a formula calls with their receiver first, where their arguments are values. */
-const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "str.concat", "str.replace", "str.trim", "str.trimLeft", "str.trimRight", "str.split", "str.match", "str.extract", "str.padLeft", "str.padRight", "str.position", "bytes.len", "bytes.slice", "dt.floorDate", "dt.dayOfWeek", "dt.week", "dt.quarter", "dt.format", "dt.parse", "arr.len", "arr.at", "arr.contains", "arr.distinct", "arr.sort", "arr.sum", "keys", "plus", "minus", "round", "floor", "ceil", "sign", "ln", "log2", "log10", "exp", "sqrt", "erf", "erfc", "coalesce", "greatest", "least"]);
+const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "str.concat", "str.replace", "str.trim", "str.trimLeft", "str.trimRight", "str.split", "str.match", "str.extract", "str.replaceRegex", "str.padLeft", "str.padRight", "str.position", "bytes.len", "bytes.slice", "dt.floorDate", "dt.dayOfWeek", "dt.week", "dt.quarter", "dt.format", "dt.parse", "arr.len", "arr.at", "arr.contains", "arr.distinct", "arr.sort", "arr.sum", "keys", "plus", "minus", "round", "floor", "ceil", "sign", "ln", "log2", "log10", "exp", "sqrt", "erf", "erfc", "coalesce", "greatest", "least"]);
 
 /**
  * `x` written as a formula and read by `expr` (spec §5.4, decision 0059), held to the tree its fluent form builds: an operator
@@ -1393,7 +1393,7 @@ export function exprCase(seed: number, options: Omit<Options, "accept" | "types"
   const xRt = frame.cols.find((c) => c.name === "x")!.rt;
 
   const strExpr = (): X | undefined => {
-    const k = Math.floor(next() * 19);
+    const k = Math.floor(next() * 20);
     if (k === 0) return valid(call("str.len", col("s")));
     if (k === 1) return valid(call("str.upper", col("s")));
     if (k === 2) {
@@ -1415,6 +1415,7 @@ export function exprCase(seed: number, options: Omit<Options, "accept" | "types"
     if (k === 15) return valid(call("str.padRight", col("s"), { v: pick([0, 3, 6]) }, { v: "_" }));
     if (k === 16) return valid(call("str.position", col("s"), { v: pick(["a", "b", "日本", ""]) }));
     if (k === 17) return valid(call("dt.parse", col("s"), { o: { tz: "UTC" } }));
+    if (k === 18) return valid(call("str.replaceRegex", col("s"), { v: pick(["([a-z])", "[^A-Za-z0-9]", "a+", ""]) }, { v: pick(["[\\1]", "", "$1"]) }));
     // Keep bytes.slice on valid UTF-8 boundaries (ASCII strings or FixedString).
     if (strings === ascii || sRt.text.startsWith("FixedString")) {
       const start = pick([1, 2, -1, 0]);

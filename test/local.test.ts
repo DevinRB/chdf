@@ -2402,6 +2402,9 @@ test("S2, S3, S4, S5, S8, S10, S11, S15 [fixture]: toLocal expanded built-ins, m
         sp: r.s.str.split(":").arr.len(),
         mt: r.s.str.match("\\d+"),
         ex: r.s.str.extract("([a-z]+)"),
+        rr: r.s.str.replaceRegex("[^a-z]", ""),
+        rrGrp: r.s.str.replaceRegex("([a-z]+):([0-9]+)", "$1-\\2:\\1"),
+        rrFs: r.fs.str.replaceRegex("a", "Z"),
         pl: r.s.str.padLeft(8, "."),
         pr: r.s.str.padRight(8, "."),
         pos: r.s.str.position(":"),
@@ -2427,7 +2430,7 @@ test("S2, S3, S4, S5, S8, S10, S11, S15 [fixture]: toLocal expanded built-ins, m
         gr: greatest(r.x, r.y, 12),
         ls: least(r.x, r.y, 12),
       }))
-      .select("id", "liked", "rep", "tr", "trl", "trr", "sp", "mt", "ex", "pl", "pr", "pos", "bl", "bs", "flrT", "flrD", "dow", "wk", "qtr", "fmt", "prs", "mk", "mv", "tPlus", "tMinus", "numFlr", "numCeil", "numSign", "numLog2", "numLog10", "coa", "gr", "ls")
+      .select("id", "liked", "rep", "tr", "trl", "trr", "sp", "mt", "ex", "rr", "rrGrp", "rrFs", "pl", "pr", "pos", "bl", "bs", "flrT", "flrD", "dow", "wk", "qtr", "fmt", "prs", "mk", "mv", "tPlus", "tMinus", "numFlr", "numCeil", "numSign", "numLog2", "numLog10", "coa", "gr", "ls")
       .sortBy("id");
   const serverBuiltins = await conn.attach(qBuiltins(L)).collect();
   const localBuiltins = qBuiltins(toLocal(leftTbl)).collect();

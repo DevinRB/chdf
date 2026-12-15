@@ -33,7 +33,7 @@ call           = function, ws, "(", ws, [ disjunction, { ws, ",", ws, disjunctio
 function       = builtin | reduction | "now" | "isNull" | "notNull" | "fillNull" | "fn.", name ;
 builtin        = "str.len" | "str.lower" | "str.upper" | "str.slice" | "str.contains" | "str.startsWith"
                | "str.endsWith" | "str.like" | "str.concat" | "str.replace" | "str.trim" | "str.trimLeft"
-               | "str.trimRight" | "str.split" | "str.match" | "str.extract" | "str.padLeft" | "str.padRight"
+               | "str.trimRight" | "str.split" | "str.match" | "str.extract" | "str.replaceRegex" | "str.padLeft" | "str.padRight"
                | "str.position" | "bytes.len" | "bytes.slice" | "dt.floor" | "dt.floorDate" | "dt.diff"
                | "dt.year" | "dt.month" | "dt.day" | "dt.hour" | "dt.minute" | "dt.second" | "dt.dayOfWeek"
                | "dt.week" | "dt.quarter" | "dt.format" | "dt.parse" | "arr.len" | "arr.at"

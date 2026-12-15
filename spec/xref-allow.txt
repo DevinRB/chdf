@@ -130,3 +130,4 @@ TypeError
 createChdbTransport
 # ClickHouse lowering functions cited in spec/spec.md §5.1 (decision 0150).
 parseDateTime64OrNull
+replaceRegexpAll

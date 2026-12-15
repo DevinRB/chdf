@@ -1953,6 +1953,9 @@ const hWaveBuiltins = hTbl.select((r) => ({
   sp: r.ns.str.split(","),
   mt: r.s.str.match("^a"),
   ex: r.s.str.extract("(a+)"),
+  rr: r.s.str.replaceRegex("[^A-Z0-9]", ""),
+  rrParam: r.s.str.replaceRegex(param("pat"), param("rep")),
+  rrNull: r.ns.str.replaceRegex("a+", "b"),
   pl: r.s.str.padLeft(5, "0"),
   pr: r.s.str.padRight(5),
   pos: r.s.str.position("a"),
@@ -1982,6 +1985,9 @@ const hWaveBuiltins = hTbl.select((r) => ({
 }));
 assert<Equal<typeof hWaveBuiltins.c.rep, Expr<TStr, false>>>();
 assert<Equal<typeof hWaveBuiltins.c.repNull, Expr<TStr, true>>>();
+assert<Equal<typeof hWaveBuiltins.c.rr, Expr<TStr, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.rrParam, Expr<TStr, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.rrNull, Expr<TStr, true>>>();
 assert<Equal<typeof hWaveBuiltins.c.sp, Expr<TArray<TStr, false>, false>>>();
 assert<Equal<typeof hWaveBuiltins.c.mt, Expr<TBool, false>>>();
 assert<Equal<typeof hWaveBuiltins.c.pos, Expr<TInt<64, false>, false>>>();
@@ -2011,6 +2017,10 @@ hTbl.c.d.dt.format("%Y-%m-%d", { tz: "UTC" });
 hTbl.c.s.floor();
 // @ts-expect-error coalesce rejects incompatible fallback type
 hTbl.c.i.coalesce("wrong");
+// @ts-expect-error replaceRegex rejects column expression as pattern
+hTbl.c.s.str.replaceRegex(hTbl.c.s, "");
+// @ts-expect-error replaceRegex rejects numeric replacement
+hTbl.c.s.str.replaceRegex("a", 1);
 
 const hWaveWindows = hTbl.select((r) => ({
   q4: ntile(4, { orderBy: "f" }).over({ by: r.s }),

@@ -693,6 +693,10 @@
       "summary": "Extract the first capture group (or full match) matching an RE2 pattern (`extract`).",
       "example": "r.url.str.extract(\"id=([0-9]+)\")"
     },
+    "str.replaceRegex": {
+      "summary": "Replace every RE2 regex match with `replacement` (`replaceRegexpAll`).",
+      "example": "r.name.str.replaceRegex(\"[^A-Z0-9]\", \"\")"
+    },
     "str.padLeft": {
       "summary": "Left-pad a string to `length` UTF-8 characters using `pad` (`leftPadUTF8`).",
       "example": "r.code.str.padLeft(5, \"0\")"

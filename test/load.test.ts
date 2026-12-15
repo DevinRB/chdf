@@ -860,3 +860,23 @@ test("L13, L11 [fixture]: compiler bounds deep built expressions, rejects unknow
     (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
   );
 });
+
+test("L11, S25 [fixture]: loadPlan safe mode accepts str.replaceRegex with String literals or String params and rejects expression arguments (#459)", () => {
+  const litPlan = JSON.parse(canonicalize(trades.select((r) => ({ s: r.symbol.str.upper().str.replaceRegex("[^A-Z0-9]", "") })).toIR()));
+  const paramPlan = JSON.parse(canonicalize(trades.select((r) => ({ s: r.symbol.str.replaceRegex(param("pat"), param("rep")) })).toIR()));
+  assert.equal(outcome(litPlan, SAFE), "loaded");
+  assert.equal(outcome(paramPlan, SAFE), "loaded");
+
+  const badColArg = JSON.parse(JSON.stringify(litPlan));
+  badColArg.root.exprs[0][1].args[1] = { kind: "col", name: "symbol" };
+  assert.equal(outcome(badColArg, SAFE), "E-IR");
+
+  const badRepColArg = JSON.parse(JSON.stringify(litPlan));
+  badRepColArg.root.exprs[0][1].args[2] = { kind: "col", name: "symbol" };
+  assert.equal(outcome(badRepColArg, SAFE), "E-IR");
+
+  const badIntParam = JSON.parse(JSON.stringify(litPlan));
+  badIntParam.root.exprs[0][1].args[1] = { kind: "param", name: "p", type: "Int64" };
+  assert.equal(outcome(badIntParam, SAFE), "E-IR");
+});
+
