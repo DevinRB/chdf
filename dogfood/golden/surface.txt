@@ -187,6 +187,7 @@ compiles  StringAccessors.str.trimRight
 compiles  StringAccessors.str.split
 compiles  StringAccessors.str.match
 compiles  StringAccessors.str.extract
+compiles  StringAccessors.str.replaceRegex
 compiles  StringAccessors.str.padLeft
 compiles  StringAccessors.str.padRight
 compiles  StringAccessors.str.position

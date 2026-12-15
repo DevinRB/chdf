@@ -488,6 +488,12 @@ test("§5.4, S1, S8 [fixture]: formulas support typed null literals, isNull(), n
   assert.throws(() => ev.select({ bad: expr`isNull(fee, 1)` }), (e: ChdfError) => e.code === "E-TYPE");
   assert.throws(() => ev.select({ bad: expr`fillNull(fee)` }), (e: ChdfError) => e.code === "E-TYPE");
   assert.throws(() => ev.select({ bad: expr`fillNull(null, tags)` }), (e: ChdfError) => e.code === "E-TYPE");
+
+  // str.replaceRegex in formulas matches fluent .str.replaceRegex() identically (#459).
+  assert.equal(
+    planHash(ev.select({ rr: expr`str.replaceRegex(str.upper(symbol), '[^A-Z0-9]', '')` }).toIR()),
+    planHash(ev.select((r) => ({ rr: r.symbol.str.upper().str.replaceRegex("[^A-Z0-9]", "") })).toIR()),
+  );
 });
 
 

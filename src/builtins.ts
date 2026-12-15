@@ -260,6 +260,7 @@ export const BUILTINS: Readonly<Record<Builtin, BuiltinSpec>> = /* @__PURE__ */ 
     "str.split": s("String"),
     "str.match": s("String", "", { keyEffect: "wrapped" }),
     "str.extract": s("String"),
+    "str.replaceRegex": s("String String"),
     "str.padLeft": s("Int64 String?"),
     "str.padRight": s("Int64 String?"),
     "str.position": s("expr"),
@@ -355,6 +356,7 @@ export const BUILTIN_INFER: Readonly<Record<Builtin, BuiltinInferFn>> = /* @__PU
     "str.split": () => arrayOf(t.String.rt),
     "str.match": fixed(BOOL),
     "str.extract": fixed(t.String.rt),
+    "str.replaceRegex": (recv, node, ctx) => nullable(t.String.rt, recv.nullable || node.args.slice(1).some((a) => ctx.expr(a).nullable)),
     "str.padLeft": fixed(t.String.rt),
     "str.padRight": fixed(t.String.rt),
     "str.position": (recv, node, ctx) => nullable(UINT64, recv.nullable || (node.args[1] ? ctx.expr(node.args[1]).nullable : false)),
@@ -514,6 +516,7 @@ export const BUILTIN_BIND: Readonly<Record<Builtin, BuiltinBindFn>> = /* @__PURE
     "str.split": (hay, node, ctx) => callNs(hay, "str", "split", bindStrArg1(ctx, node, 1)),
     "str.match": (hay, node, ctx) => callNs(hay, "str", "match", bindStrArg1(ctx, node, 1)),
     "str.extract": (hay, node, ctx) => callNs(hay, "str", "extract", bindStrArg1(ctx, node, 1)),
+    "str.replaceRegex": (hay, node, ctx) => callNs(hay, "str", "replaceRegex", bindStrArg1(ctx, node, 1), bindStrArg1(ctx, node, 2)),
     "str.padLeft": (hay, node) => callNs(hay, "str", "padLeft", Number(litVal(node, 1) as string), node.args[2] ? litVal(node, 2) : undefined),
     "str.padRight": (hay, node) => callNs(hay, "str", "padRight", Number(litVal(node, 1) as string), node.args[2] ? litVal(node, 2) : undefined),
     "str.position": (hay, node, ctx) => callNs(hay, "str", "position", bindStrArg1(ctx, node, 1)),
@@ -745,6 +748,14 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
     },
     "str.match": (_n, ctx) => sqlCall2("match", ctx.text, ctx.argAt(1).sql, nullable(BOOL, ctx.hay.rt.nullable), true),
     "str.extract": (_n, ctx) => sqlCall2("extract", ctx.text, ctx.argAt(1).sql, nullable(t.String.rt, ctx.hay.rt.nullable)),
+    "str.replaceRegex": (_n, ctx) => {
+      const pat = ctx.argAt(1);
+      const rep = ctx.argAt(2);
+      return {
+        sql: ["replaceRegexpAll(", ctx.text, ", ", pat.sql, ", ", rep.sql, ")"],
+        rt: nullable(t.String.rt, ctx.hay.rt.nullable || pat.rt.nullable || rep.rt.nullable),
+      };
+    },
     "str.padLeft": sqlPad("leftPadUTF8"),
     "str.padRight": sqlPad("rightPadUTF8"),
     "str.position": (_n, ctx) => {
@@ -1016,12 +1027,47 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
     return new RegExp(`${out}$`, "su");
   };
 
-  const compileRe = (pattern: string, what: string): RegExp => {
+  const compileRe = (pattern: string, what: string, flags = "su"): RegExp => {
     try {
-      return new RegExp(pattern, "su");
+      return new RegExp(pattern, flags);
     } catch (err) {
       return fail("E-TYPE", `Invalid regular expression in ${what}: ${JSON.stringify(pattern)}.`, { cause: err });
     }
+  };
+  const applyRegexReplace = (text: string, re: RegExp, groups: number, rep: string): string => {
+    const parts: Array<string | number> = [];
+    let buf = "";
+    for (let i = 0; i < rep.length; i++) {
+      const ch = rep[i]!;
+      if (ch !== "\\") {
+        buf += ch;
+        continue;
+      }
+      if (i + 1 >= rep.length) {
+        buf += "\\";
+        break;
+      }
+      const next = rep[++i]!;
+      if (next >= "0" && next <= "9") {
+        const idx = next.charCodeAt(0) - 48;
+        if (idx > groups) {
+          fail("E-TYPE", `Invalid substitution '\\${idx}' in str.replaceRegex(): pattern has only ${groups} capturing group(s).`);
+        }
+        if (buf) {
+          parts.push(buf);
+          buf = "";
+        }
+        parts.push(idx);
+      } else {
+        buf += next;
+      }
+    }
+    if (buf) parts.push(buf);
+    return text.replace(re, (...args) => {
+      let out = "";
+      for (const part of parts) out += typeof part === "number" ? String(args[part] ?? "") : part;
+      return out;
+    });
   };
 
   const sliceSeq = <T>(items: readonly T[], start: number, len?: number): T[] => {
@@ -1373,6 +1419,17 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
       if (pat.v === null) return { v: null, base: L_STRING };
       const m = compileRe(String(pat.v), "str.extract").exec(String(recv.v));
       return { v: !m ? "" : m.length > 1 ? (m[1] ?? "") : m[0]!, base: L_STRING };
+    }),
+    "str.replaceRegex": localSupported((recv, _node, ctx) => {
+      const pat = ctx.arg(1);
+      const rep = ctx.arg(2);
+      if (pat.v === null || rep.v === null) return { v: null, base: L_STRING };
+      const pattern = String(pat.v);
+      const text = String(recv.v);
+      if (pattern === "") return { v: text, base: L_STRING };
+      const re = compileRe(pattern, "str.replaceRegex", "gsu");
+      const groups = new RegExp(`(?:${pattern})|`, "su").exec("")!.length - 1;
+      return { v: applyRegexReplace(text, re, groups, String(rep.v)), base: L_STRING };
     }),
     "str.padLeft": localSupported((recv, node, ctx) => {
       const lenVal = ctx.arg(1);

@@ -33,6 +33,15 @@
     "str.split": [{"receivers": ["string"], "args": [{"name": "separator", "type": "string | Placeholder<string>"}], "options": [], "result": "TArray<TStr, false>", "nullable": "receiver"}],
     "str.match": [{"receivers": ["string"], "args": [{"name": "pattern", "type": "string | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
     "str.extract": [{"receivers": ["string"], "args": [{"name": "pattern", "type": "string | Placeholder<string>"}], "options": [], "result": "TStr", "nullable": "receiver"}],
+    "str.replaceRegex": [
+      {
+        "receivers": ["string"],
+        "args": [{"name": "pattern", "type": "string | Placeholder<string>"}, {"name": "replacement", "type": "string | Placeholder<string>"}],
+        "options": [],
+        "result": "TStr",
+        "nullable": "receiver"
+      }
+    ],
     "str.padLeft": [
       {
         "receivers": ["string"],

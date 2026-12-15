@@ -289,6 +289,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "StringAccessors.str.split": column((r) => r.s.str.split(",")),
   "StringAccessors.str.match": criterion((r) => r.s.str.match("^a")),
   "StringAccessors.str.extract": column((r) => r.s.str.extract("(a+)")),
+  "StringAccessors.str.replaceRegex": column((r) => r.s.str.replaceRegex("[^a-z]", "")),
   "StringAccessors.str.padLeft": column((r) => r.s.str.padLeft(5, "0")),
   "StringAccessors.str.padRight": column((r) => r.s.str.padRight(5, " ")),
   "StringAccessors.str.position": column((r) => r.s.str.position("a")),

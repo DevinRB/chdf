@@ -522,6 +522,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "StringAccessors.str.split": [() => r.s, ","],
     "StringAccessors.str.match": [() => r.s, "^a"],
     "StringAccessors.str.extract": [() => r.s, "(\\w+)"],
+    "StringAccessors.str.replaceRegex": [() => r.s, "[^a-z]", ""],
     "StringAccessors.str.padLeft": [() => r.s, 4, "0"],
     "StringAccessors.str.padRight": [() => r.s, 4, " "],
     "StringAccessors.str.position": [() => r.s, "a"],

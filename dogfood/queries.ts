@@ -790,7 +790,7 @@ export const questions: readonly Question[] = [
   {
     id: "issue-triage-extract",
     asks: "For open issues, what cleaned title tag, word count, creation quarter/week/day, formatted close date, and coalesced timestamp do they have?",
-    // Exercises str.* (trim, replace, split, extract, position, padLeft), dt.* (quarter, week, dayOfWeek, format), and coalesce (#459).
+    // Exercises str.* (trim, replace, replaceRegex, split, extract, position, padLeft), dt.* (quarter, week, dayOfWeek, format), and coalesce (#459).
     frame: () =>
       issues
         .filter((r) => r.state.is.open)
@@ -798,6 +798,7 @@ export const questions: readonly Question[] = [
           issue_code: r.number.cast(t.String).str.padLeft(4, "0"),
           tag: r.title.str.trim().str.extract("^([A-Za-z0-9_-]+):"),
           clean_title: r.title.str.trim().str.replace(":", " -"),
+          norm_title: r.title.str.upper().str.replaceRegex("[^A-Z0-9]", ""),
           words: r.title.str.trim().str.split(" ").arr.len(),
           colon_pos: r.title.str.position(":"),
           quarter: r.created_at.dt.quarter({ tz: "UTC" }),

@@ -1306,6 +1306,63 @@ class Machine {
           },
         };
       }
+      case "str.replaceRegex": {
+        if (hay.ty.kind !== "string") return refuse(`str.replaceRegex of ${hay.ty.text}`);
+        const pat = this.prepare(node.args[1]!, cols);
+        const rep = this.prepare(node.args[2]!, cols);
+        if (pat.ty.kind !== "string" || rep.ty.kind !== "string") return refuse("str.replaceRegex with non-string");
+        return {
+          ty: orNull(STRING, hay.ty.nullable || pat.ty.nullable || rep.ty.nullable),
+          reduced: hay.reduced === true || pat.reduced === true || rep.reduced === true,
+          at: (row, group) => {
+            const [s, p, r] = [hay.at(row, group), pat.at(row, group), rep.at(row, group)];
+            if (s === null || p === null || r === null) return null;
+            const pattern = p as string;
+            if (pattern === "") return s as string;
+            let re: RegExp;
+            try {
+              re = new RegExp(pattern, "gsu");
+            } catch {
+              throw new Failure(36, `Invalid regular expression in str.replaceRegex: ${JSON.stringify(pattern)}`);
+            }
+            const groups = new RegExp(`(?:${pattern})|`, "su").exec("")!.length - 1;
+            const repText = r as string;
+            const parts: Array<string | number> = [];
+            let buf = "";
+            for (let i = 0; i < repText.length; i++) {
+              const ch = repText[i]!;
+              if (ch !== "\\") {
+                buf += ch;
+                continue;
+              }
+              if (i + 1 >= repText.length) {
+                buf += "\\";
+                break;
+              }
+              const next = repText[++i]!;
+              if (next >= "0" && next <= "9") {
+                const idx = next.charCodeAt(0) - 48;
+                if (idx > groups) {
+                  throw new Failure(36, `Substitution '\\${idx}' in replacement argument is invalid, regexp has only ${groups} capturing groups`);
+                }
+                if (buf) {
+                  parts.push(buf);
+                  buf = "";
+                }
+                parts.push(idx);
+              } else {
+                buf += next;
+              }
+            }
+            if (buf) parts.push(buf);
+            return (s as string).replace(re, (...args) => {
+              let out = "";
+              for (const part of parts) out += typeof part === "number" ? String(args[part] ?? "") : part;
+              return out;
+            });
+          },
+        };
+      }
       case "str.padLeft":
       case "str.padRight": {
         if (hay.ty.kind !== "string") return refuse(`${node.name} of ${hay.ty.text}`);

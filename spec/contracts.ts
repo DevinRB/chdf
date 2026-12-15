@@ -785,6 +785,7 @@ export type Builtin =
   | "str.split"
   | "str.match"
   | "str.extract"
+  | "str.replaceRegex"
   | "str.padLeft"
   | "str.padRight"
   | "str.position"
@@ -1921,6 +1922,8 @@ export interface StringAccessors<N extends boolean> {
     match(pattern: string | Placeholder<string>): Expr<TBool, N>;
     /** Extracts first RE2 regex match or capture group `pattern` (`""` when unmatched). */
     extract(pattern: string | Placeholder<string>): Expr<TStr, N>;
+    /** Replaces every RE2 regex match of `pattern` with `replacement` (`replaceRegexpAll`). */
+    replaceRegex(pattern: string | Placeholder<string>, replacement: string | Placeholder<string>): Expr<TStr, N>;
     /** Pads left with `pad` (default `" "`) to UTF-8 length `length`, truncating if longer (`leftPadUTF8`). */
     padLeft(length: number, pad?: string): Expr<TStr, N>;
     /** Pads right with `pad` (default `" "`) to UTF-8 length `length`, truncating if longer (`rightPadUTF8`). */

@@ -19,7 +19,7 @@ import {
   isExpensiveBuiltin,
 } from "../src/builtins.ts";
 import { fromRows } from "../src/io.ts";
-import { ChdfError, canonicalize, catalog, lit, loadPlan, parseSource, t, tableRef, toLocal, toSource } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, lit, loadPlan, param, parseSource, t, tableRef, toLocal, toSource } from "../src/index.ts";
 import type { Plan } from "../src/plan.ts";
 import { t as tImpl, type RType } from "../src/types.ts";
 import { interpret } from "./reference.ts";
@@ -52,6 +52,7 @@ const CASES: Record<Builtin, BuiltinCase> = {
   "str.split": { build: (r) => r.s.str.split(","), refSupported: true },
   "str.match": { build: (r) => r.s.str.match("^a"), keyCol: "s", expectedKeyEffect: "wrapped", refSupported: true },
   "str.extract": { build: (r) => r.s.str.extract("(a)"), refSupported: true },
+  "str.replaceRegex": { build: (r) => r.s.str.replaceRegex("[^a-z]", ""), refSupported: true },
   "str.padLeft": { build: (r) => r.s.str.padLeft(4, "0"), refSupported: true },
   "str.padRight": { build: (r) => r.s.str.padRight(4, "_"), refSupported: true },
   "str.position": { build: (r) => r.s.str.position("b"), refSupported: true },
@@ -238,7 +239,7 @@ test("L8, L11, L13, L15 [fixture]: every built-in compiles through expr, canonic
   }
 });
 
-test("L5, S19 [fixture]: every built-in matches its registry local support in toLocal() (all 65 supported)", () => {
+test("L5, S19 [fixture]: every built-in matches its registry local support in toLocal() (all 66 supported)", () => {
   const registry = buildBuiltinRegistry();
   const tbl = fromRows(
     [
@@ -307,11 +308,11 @@ test("L5, S19 [fixture]: every built-in matches its registry local support in to
       );
     }
   }
-  assert.equal(supportedCount, 65);
+  assert.equal(supportedCount, 66);
   assert.equal(unsupportedCount, 0);
 });
 
-test("L3, S3 [fixture]: reference interpreter handles all 63 modeled built-ins and cleanly refuses jsonPath/tupleAt", () => {
+test("L3, S3 [fixture]: reference interpreter handles all 64 modeled built-ins and cleanly refuses jsonPath/tupleAt", () => {
   const registry = buildBuiltinRegistry();
   const modeledCols = [
     { name: "s", type: "String" },
@@ -374,6 +375,141 @@ test("L3, S3 [fixture]: reference interpreter handles all 63 modeled built-ins a
       assert.throws(() => interpret(plan, tables), /does not (?:know|model)/, `${name} expected reference interpreter refusal`);
     }
   }
-  assert.equal(refSupported, 63);
+  assert.equal(refSupported, 64);
   assert.equal(refUnsupported, 2);
 });
+
+test("S19, S25, L3 [fixture]: str.replaceRegex matches ClickHouse across backreferences, escapes, empty patterns, UTF-8, FixedString, and refusals in toLocal() and reference", () => {
+  const cols = { id: t.UInt8, s: t.String, ns: t.Nullable(t.String), fs: t.FixedString(4) };
+  const frame = tableRef("db", "rx_tbl", cols);
+  const tbl = fromRows(
+    [
+      { id: 1, s: "Acme Corp #1!", ns: "k=42, v=7", fs: "ab\0\0" },
+      { id: 2, s: "a\nb  éé 😀a😀", ns: null, fs: "xy\0\0" },
+      { id: 3, s: "foo bar baz", ns: "x=1", fs: "ab\0\0" },
+    ],
+    { columns: cols },
+  );
+  const refTables = new Map([
+    ["db.rx_tbl", {
+      columns: [
+        { name: "id", type: "UInt8" },
+        { name: "s", type: "String" },
+        { name: "ns", type: "Nullable(String)" },
+        { name: "fs", type: "FixedString(4)" },
+      ],
+      rows: [
+        ["1", "Acme Corp #1!", "k=42, v=7", "ab\0\0"],
+        ["2", "a\nb  éé 😀a😀", null, "xy\0\0"],
+        ["3", "foo bar baz", "x=1", "ab\0\0"],
+      ],
+    }],
+  ]);
+  const runBoth = (build: (f: any) => any) => {
+    const built = build(frame);
+    const localRows = [...build(toLocal(tbl)).collect().rows()].map((r: any) => ({ ...r }));
+    const refAns = interpret(JSON.parse(canonicalize(built.toIR())), refTables);
+    assert.equal(refAns.failure, undefined);
+    const refRows = refAns.rows.map((r) => ({
+      id: Number(r[0]),
+      norm: r[1],
+      groups: r[2],
+      optGroup: r[3],
+      escapes: r[4],
+      dollarLit: r[5],
+      emptyPat: r[6],
+      dotNl: r[7],
+      emojiDot: r[8],
+      fsNul: r[9],
+    }));
+    assert.deepEqual(localRows, refRows);
+    return localRows;
+  };
+
+  const rows = runBoth((f) =>
+    f
+      .assign((r: any) => ({
+        norm: r.s.str.upper().str.replaceRegex("[^A-Z0-9]", ""),
+        groups: r.ns.str.replaceRegex("([a-z])=([0-9]+)", "[\\2:\\1:\\0:\\10]"),
+        optGroup: r.s.str.replaceRegex("(foo)|(bar)", "<\\1:\\2>"),
+        escapes: r.s.str.replaceRegex("(foo)", "\\\\1-\\x-\\"),
+        dollarLit: r.s.str.replaceRegex("foo", "$& $1 $$"),
+        emptyPat: r.s.str.replaceRegex("", "\\2"),
+        dotNl: r.s.str.replaceRegex("a.b", "X"),
+        emojiDot: r.s.str.replaceRegex(".", "x"),
+        fsNul: r.fs.str.replaceRegex("\\x00", "_"),
+      }))
+      .select("id", "norm", "groups", "optGroup", "escapes", "dollarLit", "emptyPat", "dotNl", "emojiDot", "fsNul")
+      .sortBy("id"),
+  );
+  assert.deepEqual(rows, [
+    {
+      id: 1,
+      norm: "ACMECORP1",
+      groups: "[42:k:k=42:k0], [7:v:v=7:v0]",
+      optGroup: "Acme Corp #1!",
+      escapes: "Acme Corp #1!",
+      dollarLit: "Acme Corp #1!",
+      emptyPat: "Acme Corp #1!",
+      dotNl: "Acme Corp #1!",
+      emojiDot: "xxxxxxxxxxxxx",
+      fsNul: "ab__",
+    },
+    {
+      id: 2,
+      norm: "ABA",
+      groups: null,
+      optGroup: "a\nb  éé 😀a😀",
+      escapes: "a\nb  éé 😀a😀",
+      dollarLit: "a\nb  éé 😀a😀",
+      emptyPat: "a\nb  éé 😀a😀",
+      dotNl: "X  éé 😀a😀",
+      emojiDot: "xxxxxxxxxxx",
+      fsNul: "xy__",
+    },
+    {
+      id: 3,
+      norm: "FOOBARBAZ",
+      groups: "[1:x:x=1:x0]",
+      optGroup: "<foo:> <:bar> baz",
+      escapes: "\\1-x-\\ bar baz",
+      dollarLit: "$& $1 $$ bar baz",
+      emptyPat: "foo bar baz",
+      dotNl: "foo bar baz",
+      emojiDot: "xxxxxxxxxxx",
+      fsNul: "ab__",
+    },
+  ]);
+
+  // Parameterized str.replaceRegex compiles and matches reference interpreter when bound.
+  const paramPlan = JSON.parse(
+    canonicalize(
+      frame
+        .select((r) => ({ id: r.id, norm: r.s.str.upper().str.replaceRegex(param("pat"), param("rep")) }))
+        .sortBy("id")
+        .toIR(),
+    ),
+  );
+  const paramRef = interpret(paramPlan, refTables, new Map([["pat", "[^A-Z0-9]"], ["rep", ""]]));
+  assert.equal(paramRef.failure, undefined);
+  assert.deepEqual(paramRef.rows, [[1n, "ACMECORP1"], [2n, "ABA"], [3n, "FOOBARBAZ"]]);
+
+  // Refusals: invalid regex and out-of-range substitution (even when non-matching) fail in both toLocal() and reference.
+  const zzzTables = new Map([["db.rx_tbl", { columns: [{ name: "id", type: "UInt8" }, { name: "s", type: "String" }, { name: "ns", type: "Nullable(String)" }, { name: "fs", type: "FixedString(4)" }], rows: [["1", "zzz", "zzz", "abcd"]] }]]);
+  for (const [pat, rep] of [["[", "x"], ["(a)", "\\2"]] as const) {
+    assert.throws(
+      () => toLocal(tbl).assign((r) => ({ bad: r.s.str.replaceRegex(pat, rep) })).select("bad").collect(),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+    const badPlan = JSON.parse(canonicalize(frame.select((r) => ({ bad: r.s.str.replaceRegex(pat, rep) })).toIR()));
+    const badRef = interpret(badPlan, zzzTables);
+    assert.equal(badRef.failure?.code, 36);
+  }
+
+  // Builder-time type refusals: expression or non-String parameter arguments fail with E-TYPE.
+  assert.throws(() => frame.select((r) => ({ bad: r.s.str.replaceRegex(r.s as never, "") })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => frame.select((r) => ({ bad: r.s.str.replaceRegex("a", r.s as never) })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => frame.select((r) => ({ bad: r.s.str.replaceRegex(param("n", t.Int64) as never, "") })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => frame.select((r) => ({ bad: r.s.str.replaceRegex("a", param("n", t.Nullable(t.String)) as never) })), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+});
+

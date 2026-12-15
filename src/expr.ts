@@ -860,7 +860,7 @@ export class Ex {
   /** UTF-8 aware (S19): by character. */
   get str(): Readonly<Record<string, (...args: never[]) => Ex>> {
     const of = (name: Builtin, rt: RType, ...args: readonly Node[]): Ex => this.#builtin(name, "string", "a string", rt, args);
-    const paramOrLit = (name: Builtin, value: unknown): Node => {
+    const paramOrLit = (name: Builtin, value: unknown, index = 1): Node => {
       if (value instanceof Placeholder) {
         const node: Node = freeze({ kind: "param", name: value.name, type: "String", ...(value.required ? {} : { optional: true as const }) });
         nodeType.set(node, t.String.rt);
@@ -878,7 +878,7 @@ export class Ex {
           suggestion: "Pass a plain JavaScript string, param(name), or param.optional(name) (spec §5.1).",
         });
       }
-      return argument(name, 1, value);
+      return argument(name, index, value);
     };
     const text = (name: Builtin, value: unknown): Ex => of(name, BOOL, paramOrLit(name, value));
     const strExpr = (fnName: Builtin, value: unknown): { node: Node; nullable: boolean } => {
@@ -947,6 +947,9 @@ export class Ex {
       }),
       match: takes("str.match", 1, (pattern: unknown) => text("str.match", pattern)),
       extract: takes("str.extract", 1, (pattern: unknown) => of("str.extract", t.String.rt, paramOrLit("str.extract", pattern))),
+      replaceRegex: takes("str.replaceRegex", 2, (pattern: unknown, replacement: unknown) =>
+        of("str.replaceRegex", t.String.rt, paramOrLit("str.replaceRegex", pattern, 1), paramOrLit("str.replaceRegex", replacement, 2)),
+      ),
       padLeft: padFn("str.padLeft"),
       padRight: padFn("str.padRight"),
       position: takes("str.position", 1, (needle: unknown): Ex => {

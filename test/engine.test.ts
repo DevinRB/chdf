@@ -6142,3 +6142,99 @@ test("L8, L10 [fixture]: frame.insertInto() compiles L8-quoted, schema-validated
     { id: "2", label: "beta", note: null },
   ]);
 });
+
+test("S19, S25, L8 [fixture]: str.replaceRegex executes ClickHouse replaceRegexpAll semantics (#459)", () => {
+  db.exec(`CREATE TABLE market.h5_regex_rep (
+    id UInt8,
+    display_name String,
+    ns Nullable(String),
+    fs FixedString(4)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.h5_regex_rep VALUES
+    (1, 'Acme Corp #1!', 'k=42, v=7', 'ab'),
+    (2, 'a\nb  éé 😀a😀', NULL, 'xy'),
+    (3, 'foo bar baz', 'x=1', 'ab')`);
+
+  const R = tableRef("market", "h5_regex_rep", {
+    id: t.UInt8,
+    display_name: t.String,
+    ns: t.Nullable(t.String),
+    fs: t.FixedString(4),
+  });
+
+  const q = R.select((r) => ({
+    id: r.id,
+    // Exact #459 motivating query + parameterized pattern/replacement + backreferences + literal $ + empty/UTF-8/NULL/FixedString
+    norm: r.display_name.str.upper().str.replaceRegex("[^A-Z0-9]", ""),
+    normParam: r.display_name.str.upper().str.replaceRegex(param("pat"), param("rep")),
+    hostileParam: r.display_name.str.replaceRegex("foo", param("hostile")),
+    groups: r.ns.str.replaceRegex("([a-z])=([0-9]+)", "[\\2:\\1:\\0:\\10]"),
+    optGroup: r.display_name.str.replaceRegex("(foo)|(bar)", "<\\1:\\2>"),
+    escapes: r.display_name.str.replaceRegex("(foo)", "\\\\1-\\x-\\"),
+    dollarLit: r.display_name.str.replaceRegex("foo", "$& $1 $$"),
+    emptyPat: r.display_name.str.replaceRegex("", "\\2"),
+    dotNl: r.display_name.str.replaceRegex("a.b", "X"),
+    emojiDot: r.display_name.str.replaceRegex(".", "x"),
+    fsNul: r.fs.str.replaceRegex("\\x00", "_"),
+  }))
+    .bind({ pat: "[^A-Z0-9]", rep: "", hostile: "'; DROP TABLE market.h5_regex_rep; --" })
+    .sortBy("id");
+
+  const typed = db.typed(q.sql().sql, wireParams(q.sql()));
+  assert.equal(typed.types["norm"], "String");
+  assert.equal(typed.types["groups"], "Nullable(String)");
+  assert.equal(typed.types["fsNul"], "String");
+  assert.deepEqual(typed.rows, [
+    {
+      id: "1",
+      norm: "ACMECORP1",
+      normParam: "ACMECORP1",
+      hostileParam: "Acme Corp #1!",
+      groups: "[42:k:k=42:k0], [7:v:v=7:v0]",
+      optGroup: "Acme Corp #1!",
+      escapes: "Acme Corp #1!",
+      dollarLit: "Acme Corp #1!",
+      emptyPat: "Acme Corp #1!",
+      dotNl: "Acme Corp #1!",
+      emojiDot: "xxxxxxxxxxxxx",
+      fsNul: "ab__",
+    },
+    {
+      id: "2",
+      norm: "ABA",
+      normParam: "ABA",
+      hostileParam: "a\nb  éé 😀a😀",
+      groups: null,
+      optGroup: "a\nb  éé 😀a😀",
+      escapes: "a\nb  éé 😀a😀",
+      dollarLit: "a\nb  éé 😀a😀",
+      emptyPat: "a\nb  éé 😀a😀",
+      dotNl: "X  éé 😀a😀",
+      emojiDot: "xxxxxxxxxxx",
+      fsNul: "xy__",
+    },
+    {
+      id: "3",
+      norm: "FOOBARBAZ",
+      normParam: "FOOBARBAZ",
+      hostileParam: "'; DROP TABLE market.h5_regex_rep; -- bar baz",
+      groups: "[1:x:x=1:x0]",
+      optGroup: "<foo:> <:bar> baz",
+      escapes: "\\1-x-\\ bar baz",
+      dollarLit: "$& $1 $$ bar baz",
+      emptyPat: "foo bar baz",
+      dotNl: "foo bar baz",
+      emojiDot: "xxxxxxxxxxx",
+      fsNul: "ab__",
+    },
+  ]);
+
+  // Verify parameter safety (L8) when hostile string is matched in replacement.
+  const hostileMatched = db.run(
+    R.filter((r) => r.id.eq(3))
+      .select((r) => ({ out: r.display_name.str.replaceRegex("foo", param("rep")) }))
+      .bind({ rep: "'; DROP TABLE market.h5_regex_rep; --" }),
+  );
+  assert.deepEqual(hostileMatched, [{ out: "'; DROP TABLE market.h5_regex_rep; -- bar baz" }]);
+});
+

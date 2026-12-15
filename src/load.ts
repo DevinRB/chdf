@@ -398,7 +398,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
         const given = made.args.slice(1);
         const text = (arg: Written): boolean => (arg.kind === "lit" || arg.kind === "param") && (arg.type === "String" || arg.type === undefined);
         const sought = made.name === "str.startsWith" || made.name === "str.contains" || made.name === "str.endsWith" || made.name === "str.like";
-        const strParam = sought || made.name === "str.split" || made.name === "str.match" || made.name === "str.extract" || made.name === "dt.format";
+        const strParam = sought || made.name === "str.split" || made.name === "str.match" || made.name === "str.extract" || made.name === "str.replaceRegex" || made.name === "dt.format";
         const variadic = args.length >= 1 && args[args.length - 1]!.startsWith("expr...");
         const fits = (arg: Written, token: string): boolean =>
           token === "expr"

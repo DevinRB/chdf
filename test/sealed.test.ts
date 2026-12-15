@@ -848,7 +848,11 @@ test("§8.2, §8.3, §12.2, L11 [fixture]: Decision 0131 (#396) SealManifest gov
   assert.equal(refusal(() => verifyManifest(protoGov)).code, "E-IR");
 
   // 2. Programmatic seal() strict governance flags
-  assert.doesNotThrow(() => seal({ clean: cleanQ }, { target: "handlers", requireCausal: true, noAssumptions: true, failOnAdvisory: true }));
+  const cleanRegexQ = tableRef("mkt", "clean", { id: t.UInt32, display_name: t.String }).select((r) => ({
+    id: r.id,
+    norm: r.display_name.str.upper().str.replaceRegex("[^A-Z0-9]", ""),
+  }));
+  assert.doesNotThrow(() => seal({ clean: cleanQ, clean_regex: cleanRegexQ }, { target: "handlers", requireCausal: true, noAssumptions: true, failOnAdvisory: true }));
   assert.equal(refusal(() => seal({ non_causal: nonCausalQ }, { target: "handlers", requireCausal: true })).code, "E-LAW");
   assert.doesNotThrow(() => seal({ exempted: exemptedNonCausalQ }, { target: "handlers", requireCausal: true }));
   assert.equal(refusal(() => seal({ assumed: assumedQ }, { target: "handlers", noAssumptions: true })).code, "E-LAW");

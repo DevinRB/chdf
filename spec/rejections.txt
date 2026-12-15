@@ -123,6 +123,8 @@ TS2554  Date.dt.dayOfWeek rejects tz option
 TS2554  Date.dt.format rejects tz option
 TS2339  String does not offer numeric floor()
 TS2345  coalesce rejects incompatible fallback type
+TS2345  replaceRegex rejects column expression as pattern
+TS2345  replaceRegex rejects numeric replacement
 TS2769  ntile must be scoped with .over() before projection
 TS2769  nthValue must be scoped with .over() before projection
 TS2345  insertInto requires a TableRef/Frame or { database?, table }, never a raw string
