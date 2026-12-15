@@ -345,6 +345,21 @@ export interface TableSemanticsOverlay {
   readonly roles?: Roles;
 }
 
+/** A MergeTree projection extracted from table DDL (§4.1). */
+export interface ProjectionInfo {
+  readonly name: string;
+  readonly orderBy: readonly string[];
+  readonly groupBy?: readonly string[];
+}
+
+/** A data-skipping index extracted from table DDL (§4.1). */
+export interface SkipIndexInfo {
+  readonly name: string;
+  readonly expression: string;
+  readonly type: string;
+  readonly granularity?: number;
+}
+
 export interface TableInfo {
   readonly database: string;
   readonly table: string;
@@ -361,6 +376,9 @@ export interface TableInfo {
   readonly columns: readonly ColumnInfo[];
   readonly constraints: readonly ConstraintInfo[];
   readonly roles: TableRoles;
+  /** Optional MergeTree projections and data-skipping indexes extracted from table DDL (§4.1). */
+  readonly projections?: readonly ProjectionInfo[];
+  readonly skipIndexes?: readonly SkipIndexInfo[];
   /** Optional declarative model entries stored as validated IR trees / relation specs (§4.3, decisions 0082, 0137). */
   readonly measures?: readonly NamedMeasure[];
   readonly dimensions?: readonly NamedDimension[];

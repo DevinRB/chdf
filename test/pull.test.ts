@@ -18,8 +18,9 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { catalog } from "../src/index.ts";
-import { STATEMENTS, constraintsOf, dictionaryOf, shownConstraints, snapshotOf, typesOf, type Pulled, type Row } from "../src/pull.ts";
+import { Engine } from "../dogfood/engine.ts";
+import { ChdfError, catalog } from "../src/index.ts";
+import { STATEMENTS, constraintsOf, dictionaryOf, projectionsOf, shownConstraints, shownProjections, shownSkipIndexes, skipIndexesOf, snapshotOf, typesOf, type Pulled, type Row } from "../src/pull.ts";
 
 const column = (name: string, ordinal: number, type: string, key: boolean): Row => ({
   database: "r8", table: "accounts", name, ordinal: String(ordinal), type, comment: "", default_kind: "", sorting: key ? "1" : "0", primary: key ? "1" : "0", partition: "0", sampling: "0", compressed: "0",
@@ -470,6 +471,173 @@ test("R1, §8.5 [fixture]: model inference derives eventTime, entityKeys and add
   const q9 = f9.filter((r: any) => [r.total_bytes.gt(10), r.last_note.str.contains("ok")]).groupBy("service").agg((r: any) => ({ bytes: r.total_bytes.sum(), peak: r.max_ms.max(), scaled: r.total_bytes.add(1).sum() })).sql();
   assert.match(q9.sql, /ifNull\(sum\(_chdf_0\.`total_bytes`\), 0\) AS `bytes`/);
   assert.equal(f9.info().fields.find((f: any) => f.name === "total_bytes")!.typeText, "SimpleAggregateFunction(sum, UInt64)");
+});
+
+test("§4.1 [fixture]: projectionsOf() and skipIndexesOf() parse PROJECTION (ORDER BY, GROUP BY, WITH, WHERE) and INDEX clauses from DDL", () => {
+  const ddl =
+    "CREATE TABLE shop.orders (" +
+    "`order_id` UInt64, `account_no` String, `region` LowCardinality(String), `placed_at` DateTime('UTC'), `amount` Float64, `type` String, `granularity` UInt32, " +
+    "INDEX idx_amount amount TYPE minmax GRANULARITY 4, " +
+    "INDEX idx_no_gran placed_at TYPE minmax, " +
+    "INDEX idx_bloom account_no TYPE bloom_filter(0.01) GRANULARITY 1, " +
+    "INDEX idx_type type TYPE set(100) GRANULARITY 2, " +
+    "INDEX idx_gran granularity TYPE minmax GRANULARITY 1, " +
+    "INDEX `idx ngram` lower(account_no) TYPE ngrambf_v1(3, 256, 2, 0) GRANULARITY 1, " +
+    "PROJECTION by_account (SELECT * ORDER BY account_no), " +
+    "PROJECTION by_region_paren (SELECT region, placed_at, amount ORDER BY (region, placed_at)), " +
+    "PROJECTION by_region_bare (SELECT region, placed_at, amount WHERE amount > 0 ORDER BY toDate(placed_at), region), " +
+    "PROJECTION agg_region (WITH toDate(placed_at) AS d SELECT region, d, sum(amount) GROUP BY region, d), " +
+    "PROJECTION agg_only (SELECT count())" +
+    ") ENGINE = MergeTree ORDER BY order_id";
+
+  assert.deepEqual(projectionsOf(ddl), [
+    { name: "by_account", orderBy: ["account_no"] },
+    { name: "by_region_paren", orderBy: ["region", "placed_at"] },
+    { name: "by_region_bare", orderBy: ["toDate(placed_at)", "region"] },
+    { name: "agg_region", orderBy: [], groupBy: ["region", "d"] },
+    { name: "agg_only", orderBy: [] },
+  ]);
+
+  assert.deepEqual(skipIndexesOf(ddl), [
+    { name: "idx_amount", expression: "amount", type: "minmax", granularity: 4 },
+    { name: "idx_no_gran", expression: "placed_at", type: "minmax" },
+    { name: "idx_bloom", expression: "account_no", type: "bloom_filter(0.01)", granularity: 1 },
+    { name: "idx_type", expression: "type", type: "set(100)", granularity: 2 },
+    { name: "idx_gran", expression: "granularity", type: "minmax", granularity: 1 },
+    { name: "idx ngram", expression: "lower(account_no)", type: "ngrambf_v1(3, 256, 2, 0)", granularity: 1 },
+  ]);
+
+  // Malformed PROJECTION or INDEX clauses throw rather than guessing.
+  for (const broken of [
+    "CREATE TABLE d.t (`a` UInt8, INDEX bad a) ENGINE = MergeTree ORDER BY a",
+    "CREATE TABLE d.t (`a` UInt8, INDEX bad a TYPE minmax GRANULARITY 0) ENGINE = MergeTree ORDER BY a",
+    "CREATE TABLE d.t (`a` UInt8, INDEX bad TYPE minmax) ENGINE = MergeTree ORDER BY a",
+    "CREATE TABLE d.t (`a` UInt8, PROJECTION bad) ENGINE = MergeTree ORDER BY a",
+    "CREATE TABLE d.t (`a` UInt8, PROJECTION bad (ORDER BY a)) ENGINE = MergeTree ORDER BY a",
+    "CREATE TABLE d.t (`a` UInt8, PROJECTION bad (SELECT * ORDER BY)) ENGINE = MergeTree ORDER BY a",
+    "CREATE TABLE d.t (`a` UInt8, PROJECTION bad (SELECT a GROUP BY)) ENGINE = MergeTree ORDER BY a",
+  ]) {
+    assert.throws(() => projectionsOf(broken), Error, broken);
+  }
+});
+
+test("L14 [fixture]: hiddenChecker drops projections and skip indexes referencing unreadable columns and omits empty metadata (§4.1, §4.2)", () => {
+  const ddl =
+    "CREATE TABLE r8.orders (`order_id` UInt64, `account_no` String, `secret` String, `SELECT` UInt8, " +
+    "INDEX idx_acc account_no TYPE bloom_filter(0.01) GRANULARITY 1, " +
+    "INDEX idx_sec secret TYPE minmax GRANULARITY 1, " +
+    "PROJECTION p_acc (SELECT * ORDER BY account_no), " +
+    "PROJECTION p_where (SELECT order_id, account_no WHERE secret != '' ORDER BY account_no), " +
+    "PROJECTION p_order_sec (SELECT * ORDER BY secret), " +
+    "PROJECTION p_agg_sec (SELECT account_no, sum(length(secret)) GROUP BY account_no), " +
+    "PROJECTION p_kw_col (SELECT order_id, `SELECT` ORDER BY order_id)" +
+    ") ENGINE = MergeTree ORDER BY order_id";
+
+  const readable = new Set(["order_id", "account_no"]);
+  assert.deepEqual(shownProjections(ddl, readable), [{ name: "p_acc", orderBy: ["account_no"] }]);
+  assert.deepEqual(shownSkipIndexes(ddl, readable), [{ name: "idx_acc", expression: "account_no", type: "bloom_filter(0.01)", granularity: 1 }]);
+  assert.deepEqual(shownProjections("", readable), []);
+  assert.deepEqual(shownSkipIndexes("", readable), []);
+
+  const colRow = (name: string, ordinal: number, type: string, key = false, table = "orders"): Row => ({
+    database: "r8", table, name, ordinal: String(ordinal), type, comment: "", default_kind: "",
+    sorting: key ? "1" : "0", primary: key ? "1" : "0", partition: "0", sampling: "0", compressed: "0",
+  });
+  const snap = snapshotOf({
+    serverVersion: "26.8.51.4",
+    pulledAt: "2026-12-01T00:00:00Z",
+    tables: [{ database: "r8", name: "orders", engine: "MergeTree", comment: "", sorting_key: "order_id", primary_key: "order_id", partition_key: "", sampling_key: "", rows: "50000", bytes: "100000", definition: ddl }],
+    columns: [colRow("order_id", 1, "UInt64", true), colRow("account_no", 2, "String")],
+    stats: true,
+  });
+  const tbl = snap.tables[0]!;
+  assert.deepEqual(tbl.projections, [{ name: "p_acc", orderBy: ["account_no"] }]);
+  assert.deepEqual(tbl.skipIndexes, [{ name: "idx_acc", expression: "account_no", type: "bloom_filter(0.01)", granularity: 1 }]);
+  assert.equal(JSON.stringify(snap).includes("secret"), false);
+  assert.equal(JSON.stringify(snap).includes("SELECT"), false);
+
+  // Tables without projections/skipIndexes omit both optional fields so snapshot shape stays byte-identical.
+  const plain = snapshotOf({
+    serverVersion: "26.8.51.4",
+    pulledAt: "2026-12-01T00:00:00Z",
+    tables: [{ database: "r8", name: "plain", engine: "MergeTree", comment: "", sorting_key: "order_id", primary_key: "order_id", partition_key: "", sampling_key: "", rows: "0", bytes: "0", definition: "CREATE TABLE r8.plain (`order_id` UInt64) ENGINE = MergeTree ORDER BY order_id" }],
+    columns: [colRow("order_id", 1, "UInt64", true, "plain")],
+    stats: false,
+  });
+  assert.equal(plain.tables.length, 1);
+  assert.equal("projections" in plain.tables[0]!, false);
+  assert.equal("skipIndexes" in plain.tables[0]!, false);
+
+  // typesOf({ docs: true }) surfaces projections and skip indexes in table JSDoc.
+  const docs = typesOf(snap, "R8", "../src/index.ts", { docs: true });
+  assert.match(docs, /Projections: p_acc \(ORDER BY account_no\)/);
+  assert.match(docs, /Skip indexes: idx_acc \(account_no: bloom_filter\(0\.01\)\)/);
+
+  // catalog() loads valid projection/skipIndex metadata and rejects malformed hostile entries with E-IR.
+  catalog(snap);
+  const badGran = JSON.parse(JSON.stringify(snap));
+  badGran.tables[0].skipIndexes[0].granularity = 0;
+  assert.throws(() => catalog(badGran), (e) => e instanceof ChdfError && e.code === "E-IR");
+  const badProj = JSON.parse(JSON.stringify(snap));
+  badProj.tables[0].projections[0].extra = true;
+  assert.throws(() => catalog(badProj), (e) => e instanceof ChdfError && e.code === "E-IR");
+});
+
+test("§4.1, §13 [fixture]: live ClickHouse pull extracts PROJECTION and INDEX metadata and suppresses A-KEY-FILTER when filtered", () => {
+  const engine = new Engine();
+  const dbName = "pull_proj_idx_test";
+  engine.create(dbName);
+  engine.exec(
+    `CREATE TABLE ${dbName}.orders (` +
+      `order_id UInt64, account_no String, region LowCardinality(String), amount Float64, notes String, ` +
+      `PROJECTION by_account (SELECT * ORDER BY account_no), ` +
+      `PROJECTION agg_region (SELECT region, count(), sum(amount) GROUP BY region), ` +
+      `INDEX idx_amount amount TYPE minmax GRANULARITY 4, ` +
+      `INDEX idx_notes_ngram notes TYPE ngrambf_v1(3, 256, 2, 0) GRANULARITY 1` +
+      `) ENGINE = MergeTree ORDER BY order_id`,
+  );
+  engine.exec(`INSERT INTO ${dbName}.orders SELECT number, concat('acc_', toString(number % 50)), if(number % 2 = 0, 'US', 'EU'), toFloat64(number), concat('note_', toString(number)) FROM numbers(10000)`);
+
+  const tables = engine.query(STATEMENTS.tables, { databases: [dbName] });
+  const columns = engine.query(STATEMENTS.columns, { databases: [dbName] });
+  const snap = snapshotOf({
+    serverVersion: engine.version(),
+    pulledAt: "2026-12-15T00:00:00Z",
+    tables,
+    columns,
+    stats: true,
+  });
+
+  const tbl = snap.tables.find((t) => t.table === "orders")!;
+  assert.deepEqual(tbl.projections, [
+    { name: "by_account", orderBy: ["account_no"] },
+    { name: "agg_region", orderBy: [], groupBy: ["region"] },
+  ]);
+  assert.deepEqual(tbl.skipIndexes, [
+    { name: "idx_amount", expression: "amount", type: "minmax", granularity: 4 },
+    { name: "idx_notes_ngram", expression: "notes", type: "ngrambf_v1(3, 256, 2, 0)", granularity: 1 },
+  ]);
+
+  const cat = catalog(snap) as unknown as { db: Record<string, Record<string, any>> };
+  const orders = cat.db[dbName]!["orders"]!;
+  const codes = (f: any): string[] => (f.advise() as { code: string }[]).map((a) => a.code);
+
+  // Unfiltered scan emits A-KEY-FILTER and A-WIDE-STRING.
+  assert.ok(codes(orders).includes("A-KEY-FILTER"));
+  assert.ok(codes(orders).includes("A-WIDE-STRING"));
+
+  // Projection leading ORDER BY column suppresses both A-KEY-FILTER and A-WIDE-STRING.
+  assert.deepEqual(codes(orders.filter((r: any) => r.account_no.eq("acc_1"))).filter((c) => c === "A-KEY-FILTER" || c === "A-WIDE-STRING"), []);
+
+  // Aggregate projection (GROUP BY region) does NOT suppress A-KEY-FILTER on non-aggregate scan.
+  assert.ok(codes(orders.filter((r: any) => r.region.eq("US"))).includes("A-KEY-FILTER"));
+
+  // Skip indexes (minmax on amount, ngrambf_v1 on notes) suppress A-KEY-FILTER for eligible predicates.
+  assert.equal(codes(orders.filter((r: any) => r.amount.gt(5000))).includes("A-KEY-FILTER"), false);
+  assert.equal(codes(orders.filter((r: any) => r.notes.str.contains("note_99"))).includes("A-KEY-FILTER"), false);
+
+  // Unindexed non-key filter still emits A-KEY-FILTER.
+  assert.ok(codes(orders.filter((r: any) => r.region.ne("EU"))).includes("A-KEY-FILTER"));
 });
 
 

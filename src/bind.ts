@@ -1860,6 +1860,36 @@ function prunesKey(atom: Node, col: string): boolean {
   return false;
 }
 
+/** True when scan-level predicate `atom` can use a data-skipping index of `indexType` on `col` (§4.1, §13). */
+function skipIndexPrunes(atom: Node, indexType: string, col: string, bareOnly: boolean): boolean {
+  const base = /^([A-Za-z0-9_]+)/.exec(indexType.trim())?.[1]?.toLowerCase() ?? "";
+  if (base === "minmax" || base === "set") return prunesKey(atom, col);
+  const isBloom = base === "bloom_filter";
+  const isStringBf = base === "ngrambf_v1" || base === "tokenbf_v1";
+  if (!isBloom && !isStringBf) return false;
+  const isTarget = (expr: Node): boolean => {
+    let cur: Node = expr;
+    while (!bareOnly && cur.kind === "builtin" && (cur.name === "str.lower" || cur.name === "str.upper" || builtinKeyEffect(cur.name) === "monotonic") && cur.args.length >= 1) {
+      cur = cur.args[0]!;
+    }
+    return cur.kind === "col" && !cur.side && cur.name === col;
+  };
+  const check = (n: Node): boolean => {
+    if (n.kind === "bin") {
+      if (n.op === "AND") return check(n.lhs) || check(n.rhs);
+      if (n.op === "OR") return check(n.lhs) && check(n.rhs);
+      if (n.op === "EQ") return (isTarget(n.lhs) && !exprHasAnyCol(n.rhs)) || (isTarget(n.rhs) && !exprHasAnyCol(n.lhs));
+      return false;
+    }
+    if (n.kind === "in") return isTarget(n.arg) && n.values.every((v) => !exprHasAnyCol(v));
+    if (isStringBf && n.kind === "builtin" && (n.name === "str.contains" || n.name === "str.startsWith" || n.name === "str.endsWith" || n.name === "str.like") && n.args.length === 2) {
+      return isTarget(n.args[0]!) && !exprHasAnyCol(n.args[1]!);
+    }
+    return false;
+  };
+  return check(atom);
+}
+
 /** True when scan-level predicate `atom` compares or tests `col` wrapped in a non-monotonic expression (`A-KEY-WRAPPED`). */
 function wrapsKey(atom: Node, col: string): boolean {
   if (atom.kind === "bin") {
@@ -2076,6 +2106,13 @@ function adviseScansAndJoins(
       }
       const pruned = new Set<string>();
       const wrapped = new Set<string>();
+      const servedByProjection =
+        filters.length > 0 &&
+        (desc.projections ?? []).some((p) => {
+          if (p.groupBy?.length || !p.orderBy.length) return false;
+          const projLead = keyColOf(p.orderBy[0]!, known);
+          return projLead !== undefined && filters.some((atom) => prunesKey(atom, projLead));
+        });
       if (keyCols.length) {
         for (const atom of filters) {
           for (const col of keyCols) {
@@ -2099,22 +2136,32 @@ function adviseScansAndJoins(
             }
           }
         }
-        if (leadCol && !isTiny && !pruned.has(leadCol) && !wrapped.has(leadCol)) {
-          const dedup = `${desc.database}\0${desc.table}\0F\0${leadCol}`;
-          if (!reported.has(dedup)) {
-            reported.add(dedup);
-            advice.push(
-              Object.freeze({
-                code: "A-KEY-FILTER",
-                message: `Scan of ${desc.database}.${desc.table} does not filter on leading sorting-key column ${JSON.stringify(leadCol)} (ORDER BY ${desc.sortingKey.join(", ")}), preventing primary-key granule pruning (§13).`,
-                suggestion: fixFor("A-KEY-FILTER"),
-              }),
-            );
+        if (leadCol && !isTiny && !pruned.has(leadCol) && !wrapped.has(leadCol) && !servedByProjection) {
+          const servedBySkipIndex =
+            filters.length > 0 &&
+            (desc.skipIndexes ?? []).some((idx) => {
+              const idxCol = keyColOf(idx.expression, known);
+              if (!idxCol) return false;
+              const bare = bareKeyCol(idx.expression.trim(), known) !== null;
+              return filters.some((atom) => skipIndexPrunes(atom, idx.type, idxCol, bare));
+            });
+          if (!servedBySkipIndex) {
+            const dedup = `${desc.database}\0${desc.table}\0F\0${leadCol}`;
+            if (!reported.has(dedup)) {
+              reported.add(dedup);
+              advice.push(
+                Object.freeze({
+                  code: "A-KEY-FILTER",
+                  message: `Scan of ${desc.database}.${desc.table} does not filter on leading sorting-key column ${JSON.stringify(leadCol)} (ORDER BY ${desc.sortingKey.join(", ")}), preventing primary-key granule pruning (§13).`,
+                  suggestion: fixFor("A-KEY-FILTER"),
+                }),
+              );
+            }
           }
         }
       }
       const hasSortingKey = keyCols.length > 0 && Boolean(leadCol);
-      const keyPruned = hasSortingKey && pruned.has(leadCol!);
+      const keyPruned = (hasSortingKey && pruned.has(leadCol!)) || servedByProjection;
       if (rowCount !== undefined && rowCount > GRANULE_ROWS && !capped && !keyPruned) {
         const wideCols: string[] = [];
         for (const col of desc.columns) {

@@ -105,10 +105,13 @@ import {
   type Plan,
   type PlanNode,
   type PreserveCol,
+  type ProjectionInfo,
   type QueryEvent,
   type QueryEventType,
   type QuerySummary,
   type RequestPolicy,
+  type SkipIndexInfo,
+  type TableInfo,
   type Schema,
   type SealedCall,
   type SealedClientOptions,
@@ -2032,6 +2035,14 @@ const hWaveInsertInto: CompiledQuery = hTbl.select("s", "i").insertInto(hInsertT
 const hWaveInsertInto2: CompiledQuery = hTbl.select("s", "i").insertInto(hInsertTarget2);
 // @ts-expect-error insertInto requires a TableRef/Frame or { database?, table }, never a raw string
 hTbl.select("s", "i").insertInto("market.h_out");
+
+declare const projMeta: ProjectionInfo;
+declare const skipMeta: SkipIndexInfo;
+declare const tblMeta: TableInfo;
+assert<Equal<typeof tblMeta.projections, readonly ProjectionInfo[] | undefined>>();
+assert<Equal<typeof tblMeta.skipIndexes, readonly SkipIndexInfo[] | undefined>>();
+assert<Equal<typeof projMeta.orderBy, readonly string[]>>();
+assert<Equal<typeof skipMeta.granularity, number | undefined>>();
 
 export {
   b1Connect,
