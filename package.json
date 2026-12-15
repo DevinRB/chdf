@@ -48,55 +48,68 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     },
     "./sealed": {
       "types": "./dist/sealed.d.ts",
-      "import": "./dist/sealed.js"
+      "import": "./dist/sealed.js",
+      "default": "./dist/sealed.js"
     },
     "./arrow": {
       "types": "./dist/arrow.d.ts",
-      "import": "./dist/arrow.js"
+      "import": "./dist/arrow.js",
+      "default": "./dist/arrow.js"
     },
     "./seal": {
       "types": "./dist/seal.d.ts",
-      "import": "./dist/seal.js"
+      "import": "./dist/seal.js",
+      "default": "./dist/seal.js"
     },
     "./guide": {
       "types": "./dist/guide.d.ts",
-      "import": "./dist/guide.js"
+      "import": "./dist/guide.js",
+      "default": "./dist/guide.js"
     },
     "./guide/packs": {
       "types": "./dist/guide/packs.d.ts",
-      "import": "./dist/guide/packs.js"
+      "import": "./dist/guide/packs.js",
+      "default": "./dist/guide/packs.js"
     },
     "./packs/qf": {
       "types": "./dist/packs/qf.d.ts",
-      "import": "./dist/packs/qf.js"
+      "import": "./dist/packs/qf.js",
+      "default": "./dist/packs/qf.js"
     },
     "./packs/otel": {
       "types": "./dist/packs/otel.d.ts",
-      "import": "./dist/packs/otel.js"
+      "import": "./dist/packs/otel.js",
+      "default": "./dist/packs/otel.js"
     },
     "./packs/macro": {
       "types": "./dist/packs/macro.d.ts",
-      "import": "./dist/packs/macro.js"
+      "import": "./dist/packs/macro.js",
+      "default": "./dist/packs/macro.js"
     },
     "./packs/futures": {
       "types": "./dist/packs/futures.d.ts",
-      "import": "./dist/packs/futures.js"
+      "import": "./dist/packs/futures.js",
+      "default": "./dist/packs/futures.js"
     },
     "./packs/analytics": {
       "types": "./dist/packs/analytics.d.ts",
-      "import": "./dist/packs/analytics.js"
+      "import": "./dist/packs/analytics.js",
+      "default": "./dist/packs/analytics.js"
     },
     "./packs/genai": {
       "types": "./dist/packs/genai.d.ts",
-      "import": "./dist/packs/genai.js"
+      "import": "./dist/packs/genai.js",
+      "default": "./dist/packs/genai.js"
     },
     "./packs/ops": {
       "types": "./dist/packs/ops.d.ts",
-      "import": "./dist/packs/ops.js"
+      "import": "./dist/packs/ops.js",
+      "default": "./dist/packs/ops.js"
     },
     "./ts-plugin": {
       "types": "./dist/ts-plugin.d.ts",
@@ -105,15 +118,18 @@
     },
     "./chdb": {
       "types": "./dist/chdb.d.ts",
-      "import": "./dist/chdb.js"
+      "import": "./dist/chdb.js",
+      "default": "./dist/chdb.js"
     },
     "./sources": {
       "types": "./dist/sources.d.ts",
-      "import": "./dist/sources.js"
+      "import": "./dist/sources.js",
+      "default": "./dist/sources.js"
     },
     "./io": {
       "types": "./dist/io.d.ts",
-      "import": "./dist/io.js"
+      "import": "./dist/io.js",
+      "default": "./dist/io.js"
     }
   },
   "peerDependencies": {

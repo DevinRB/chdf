@@ -306,25 +306,25 @@ test("§3.2: chdf guide CLI prints full guide, function help, and --search match
 });
 
 test("§3.2: chdf/guide exports are isolated from core chdf", () => {
-  const exports = (JSON.parse(read("package.json")) as { exports: Record<string, { types: string; import: string; require?: string }> }).exports;
+  const exports = (JSON.parse(read("package.json")) as { exports: Record<string, { types: string; import: string; default?: string; require?: string }> }).exports;
   assert.deepEqual(exports, {
-    ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
-    "./sealed": { types: "./dist/sealed.d.ts", import: "./dist/sealed.js" },
-    "./arrow": { types: "./dist/arrow.d.ts", import: "./dist/arrow.js" },
-    "./seal": { types: "./dist/seal.d.ts", import: "./dist/seal.js" },
-    "./guide": { types: "./dist/guide.d.ts", import: "./dist/guide.js" },
-    "./guide/packs": { types: "./dist/guide/packs.d.ts", import: "./dist/guide/packs.js" },
-    "./packs/qf": { types: "./dist/packs/qf.d.ts", import: "./dist/packs/qf.js" },
-    "./packs/otel": { types: "./dist/packs/otel.d.ts", import: "./dist/packs/otel.js" },
-    "./packs/macro": { types: "./dist/packs/macro.d.ts", import: "./dist/packs/macro.js" },
-    "./packs/futures": { types: "./dist/packs/futures.d.ts", import: "./dist/packs/futures.js" },
-    "./packs/analytics": { types: "./dist/packs/analytics.d.ts", import: "./dist/packs/analytics.js" },
-    "./packs/genai": { types: "./dist/packs/genai.d.ts", import: "./dist/packs/genai.js" },
-    "./packs/ops": { types: "./dist/packs/ops.d.ts", import: "./dist/packs/ops.js" },
+    ".": { types: "./dist/index.d.ts", import: "./dist/index.js", default: "./dist/index.js" },
+    "./sealed": { types: "./dist/sealed.d.ts", import: "./dist/sealed.js", default: "./dist/sealed.js" },
+    "./arrow": { types: "./dist/arrow.d.ts", import: "./dist/arrow.js", default: "./dist/arrow.js" },
+    "./seal": { types: "./dist/seal.d.ts", import: "./dist/seal.js", default: "./dist/seal.js" },
+    "./guide": { types: "./dist/guide.d.ts", import: "./dist/guide.js", default: "./dist/guide.js" },
+    "./guide/packs": { types: "./dist/guide/packs.d.ts", import: "./dist/guide/packs.js", default: "./dist/guide/packs.js" },
+    "./packs/qf": { types: "./dist/packs/qf.d.ts", import: "./dist/packs/qf.js", default: "./dist/packs/qf.js" },
+    "./packs/otel": { types: "./dist/packs/otel.d.ts", import: "./dist/packs/otel.js", default: "./dist/packs/otel.js" },
+    "./packs/macro": { types: "./dist/packs/macro.d.ts", import: "./dist/packs/macro.js", default: "./dist/packs/macro.js" },
+    "./packs/futures": { types: "./dist/packs/futures.d.ts", import: "./dist/packs/futures.js", default: "./dist/packs/futures.js" },
+    "./packs/analytics": { types: "./dist/packs/analytics.d.ts", import: "./dist/packs/analytics.js", default: "./dist/packs/analytics.js" },
+    "./packs/genai": { types: "./dist/packs/genai.d.ts", import: "./dist/packs/genai.js", default: "./dist/packs/genai.js" },
+    "./packs/ops": { types: "./dist/packs/ops.d.ts", import: "./dist/packs/ops.js", default: "./dist/packs/ops.js" },
     "./ts-plugin": { types: "./dist/ts-plugin.d.ts", import: "./dist/ts-plugin.js", require: "./dist/ts-plugin.cjs" },
-    "./chdb": { types: "./dist/chdb.d.ts", import: "./dist/chdb.js" },
-    "./sources": { types: "./dist/sources.d.ts", import: "./dist/sources.js" },
-    "./io": { types: "./dist/io.d.ts", import: "./dist/io.js" },
+    "./chdb": { types: "./dist/chdb.d.ts", import: "./dist/chdb.js", default: "./dist/chdb.js" },
+    "./sources": { types: "./dist/sources.d.ts", import: "./dist/sources.js", default: "./dist/sources.js" },
+    "./io": { types: "./dist/io.d.ts", import: "./dist/io.js", default: "./dist/io.js" },
   });
   assert.deepEqual(Object.keys(entry).sort(), ["functionDocs", "guide", "help", "lookupDoc", "searchDocs"]);
   for (const name of ["guide", "functionDocs", "lookupDoc", "searchDocs", "help"]) {
