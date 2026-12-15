@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { dirname, relative, resolve } from "node:path";
 import ts from "ts-floor";
 import { runCli } from "../src/cli.ts";
+import { count, desc, param, t, tableRef } from "../src/index.ts";
 import { buildDist } from "../tools/build.ts";
 
 const SITE_DIR = import.meta.dirname;
@@ -19,6 +20,7 @@ const GENERATED = resolve(SITE_DIR, "generated");
 
 interface PackageJson {
   readonly version: string;
+  readonly dependencies?: Readonly<Record<string, string>>;
   readonly exports: Readonly<
     Record<string, { readonly types: string; readonly import: string; readonly default?: string; readonly require?: string }>
   >;
@@ -85,6 +87,8 @@ export interface SubpathSpec {
   readonly dtsPath: string;
   readonly stability: "Stable" | "Experimental";
   readonly runtime: string;
+  readonly role: string;
+  readonly budgetLabel: string;
   readonly summary: string;
 }
 
@@ -142,98 +146,350 @@ const PACK_META: Readonly<
   },
 };
 
-const SUBPATH_META: Readonly<Record<string, { readonly stability: "Stable" | "Experimental"; readonly runtime: string; readonly summary: string }>> = {
+const SUBPATH_META: Readonly<
+  Record<
+    string,
+    {
+      readonly stability: "Stable" | "Experimental";
+      readonly runtime: string;
+      readonly role: string;
+      readonly budgetKey?: string;
+      readonly defaultSize?: string;
+      readonly summary: string;
+    }
+  >
+> = {
   ".": {
     stability: "Stable",
     runtime: "Node 22.18+, Browsers, Edge",
+    role: "Core DSL, SQL compiler, Arrow/LZ4, Semantic Layer v2, toLocal",
+    budgetKey: "core.typical.gzip",
     summary:
       "Core typed query DSL (`Frame`, `Expr`, `Agg`), SQL compiler, `connect()`, `ArrowStream` + LZ4/Zstd codec, Semantic Layer v2 (`createModel`, `summarize`, `rollup`, `fromRequest`), `toLocal`, `toSource`/`parseSource`, `ts`, `exact`, and causal/role verification.",
   },
   "./sealed": {
     stability: "Stable",
     runtime: "Browsers, Edge, Node 22.18+",
+    role: "Compiler-free sealed client & Web-Fetch gateway",
+    budgetKey: "sealed.gzip",
     summary:
       "Compiler-free, Arrow-free, Node-free runtime for verified `1.0` / migrated `0.5` manifests, HMAC/Ed25519 manifest signature checks, parameter binding, sealed client, and zero-dependency Web-Fetch server gateway (`createSealedHandler`).",
   },
   "./arrow": {
     stability: "Stable",
     runtime: "Browsers, Edge, Node 22.18+",
+    role: "Standalone ArrowStream codec + LZ4/Zstd for sealed",
+    budgetKey: "arrow.gzip",
     summary:
       "Standalone `ArrowStream` codec (`@uwdata/flechette`) with framing checks and pure-TS LZ4 & Zstd decompression for opting `@chdf/chdf/sealed` into Arrow without pulling the compiler.",
   },
   "./seal": {
     stability: "Stable",
     runtime: "Node 22.18+, Edge, Browsers",
+    role: "Build-time sealing & AggregatingMergeTree MV synthesis",
+    defaultSize: "build-time",
     summary:
       "Build-time sealing (`seal`, `pruneHashes`) emitting `1.0` manifests and target artifacts (`handlers`, `endpoints`, `views`, `direct`, `mv`), plus offline `AggregatingMergeTree` + `MATERIALIZED VIEW` synthesis (`synthesizeMv`).",
   },
   "./guide": {
     stability: "Stable",
     runtime: "Node 22.18+, Browsers, Edge",
+    role: "Programmatic DSL reference (guide, help, searchDocs)",
+    budgetKey: "guide.gzip",
     summary: "Programmatic DSL reference (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) rendered from `spec/data/` with zero bytes in core `@chdf/chdf`.",
   },
   "./guide/packs": {
     stability: "Stable",
     runtime: "Node 22.18+, Browsers, Edge",
+    role: "Registers all 7 domain packs into guide() & help()",
+    defaultSize: "optional catalog",
     summary: "Optional pack documentation catalog registering all 7 domain packs (`qf`, `macro`, `futures`, `otel`, `analytics`, `genai`, `ops`) into `@chdf/chdf/guide`.",
   },
   "./packs/qf": {
     stability: "Experimental",
     runtime: "Node 22.18+, Browsers, Edge",
+    role: "Black-Scholes Greeks, IV/YTM solvers, vol, credit, portfolio",
+    budgetKey: "packs.qf.gzip",
     summary: PACK_META.qf!.intro,
   },
   "./packs/macro": {
     stability: "Experimental",
     runtime: "Node 22.18+, Browsers, Edge",
+    role: "Bitemporal vintages, macro regimes, debt dynamics, FedWatch, FX",
+    budgetKey: "packs.macro.gzip",
     summary: PACK_META.macro!.intro,
   },
   "./packs/futures": {
     stability: "Experimental",
     runtime: "Node 22.18+, Browsers, Edge",
+    role: "Term structure, roll yield, CME spreads, SOFR/CTD basis, COT",
+    budgetKey: "packs.futures.gzip",
     summary: PACK_META.futures!.intro,
   },
   "./packs/otel": {
     stability: "Experimental",
     runtime: "Node 22.18+, Browsers, Edge",
+    role: "RED metrics, latency quantiles, SLO budgets, dependency maps",
+    budgetKey: "packs.otel.gzip",
     summary: PACK_META.otel!.intro,
   },
   "./packs/analytics": {
     stability: "Experimental",
     runtime: "Node 22.18+, Browsers, Edge",
+    role: "windowFunnel, cohort retention, sessionize, DAU/MAU, A/B tests",
+    budgetKey: "packs.analytics.gzip",
     summary: PACK_META.analytics!.intro,
   },
   "./packs/genai": {
     stability: "Experimental",
     runtime: "Node 22.18+, Browsers, Edge",
+    role: "GenAI span attrs, token usage, asofJoin cost, TTFT/TPS, traces",
+    budgetKey: "packs.genai.gzip",
     summary: PACK_META.genai!.intro,
   },
   "./packs/ops": {
     stability: "Experimental",
     runtime: "Node 22.18+, Browsers, Edge",
+    role: "Diagnostics over system.query_log, parts, mutations & merges",
+    budgetKey: "packs.ops.gzip",
     summary: PACK_META.ops!.intro,
   },
   "./ts-plugin": {
     stability: "Experimental",
     runtime: "Node 22.18+ (`tsserver` 5.x/6.x)",
+    role: "TypeScript LS plugin for schema cards, completions & Quick Fixes",
+    defaultSize: "IDE plugin",
     summary:
       "TypeScript Language Service plugin (ESM & CJS) providing schema-card hovers, `expr`/`where` completions, diagnostics, `Cmd+.` Quick Fixes, semantic tokens, inlay hints, and live-reloading `catalog.json` function docs.",
   },
   "./chdb": {
     stability: "Experimental",
     runtime: "Node 22.18+ (optional peer `chdb`)",
+    role: "Embedded in-process ClickHouse transport via optional peer chdb",
+    defaultSize: "optional peer",
     summary: "Embedded in-process ClickHouse transport (`createChdbTransport`, `connectLocal`) via optional peer dependency `chdb` for zero-server local analytics.",
   },
   "./sources": {
     stability: "Experimental",
     runtime: "Node 22.18+, Browsers, Edge",
+    role: "L8-safe file, url, s3, sqlite, postgres, iceberg & delta builders",
+    defaultSize: "optional subpath",
     summary: "L8-safe, schema-discovering external file and federated database builders (`file`, `url`, `s3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `snapshotFromSource`).",
   },
   "./io": {
     stability: "Experimental",
     runtime: "Browsers, Edge, Node 22.18+",
+    role: "Pure synchronous CSV, TSV, JSON, NDJSON, Arrow & JSON Schema I/O",
+    defaultSize: "optional subpath",
     summary: "Pure synchronous (`L10`) client-side Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`, `toJsonSchema`) for `toLocal()`, lossless export, and JSON Schema emission.",
   },
 };
+
+function parseBudgetBytes(budgetsMd: string): ReadonlyMap<string, number> {
+  const out = new Map<string, number>();
+  for (const line of budgetsMd.split("\n")) {
+    const m = /^\|\s*`([^`]+)`\s*\|\s*([\d\s]+)\s*B\s*\|/.exec(line);
+    if (!m) continue;
+    const bytes = Number(m[2]!.replace(/\s+/g, ""));
+    if (Number.isFinite(bytes) && bytes > 0) {
+      out.set(m[1]!, bytes);
+    }
+  }
+  return out;
+}
+
+function formatKb(bytes: number | undefined, fallback = "—"): string {
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) return fallback;
+  return `${(bytes / 1000).toFixed(1)} kB`;
+}
+
+function readServerVersionsLabel(): string {
+  try {
+    const support = readJson<{
+      readonly servers?: readonly { readonly id: string; readonly versions?: readonly string[] }[];
+    }>("test/support.json");
+    const shortVer = (v: string | undefined): string | undefined => {
+      if (!v) return undefined;
+      const m = /^(\d+\.\d+)/.exec(v);
+      return m?.[1];
+    };
+    const baseline = shortVer(support.servers?.find((s) => s.id === "baseline")?.versions?.[0]);
+    const newest = shortVer(support.servers?.find((s) => s.id === "newest")?.versions?.[0]);
+    if (baseline && newest) return `${baseline} & ${newest}`;
+    return baseline ?? newest ?? "26.8+";
+  } catch {
+    return "26.8+";
+  }
+}
+
+function escHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function formatSpecimenSql(rawSql: string): string {
+  return rawSql
+    .replace(/^SELECT /, "SELECT ")
+    .replace(/, (count\(\)|\(toFloat64\()/g, ",\n       $1")
+    .replace(/ FROM /g, "\nFROM ")
+    .replace(/ WHERE /g, "\nWHERE ")
+    .replace(/ AND \(/g, "\n  AND (")
+    .replace(/ GROUP BY /g, "\nGROUP BY ")
+    .replace(/ ORDER BY /g, "\nORDER BY ")
+    .replace(/ LIMIT /g, "\nLIMIT ");
+}
+
+const SPECIMEN_SQL_KEYWORDS = new Set([
+  "SELECT", "FROM", "WHERE", "GROUP", "BY", "ORDER", "LIMIT",
+  "AS", "AND", "OR", "NOT", "IN", "ASC", "DESC", "NULLS", "FIRST", "LAST",
+]);
+
+function tintSpecimenSql(sqlText: string): string {
+  let out = "";
+  let i = 0;
+  const n = sqlText.length;
+  while (i < n) {
+    const ch = sqlText[i]!;
+    if (ch === "{") {
+      let depth = 1;
+      let j = i + 1;
+      let quote: string | null = null;
+      while (j < n && depth > 0) {
+        const c = sqlText[j]!;
+        if (quote !== null) {
+          if (c === "\\") j++;
+          else if (c === quote) quote = null;
+        } else if (c === "'") {
+          quote = "'";
+        } else if (c === "{") {
+          depth++;
+        } else if (c === "}") {
+          depth--;
+        }
+        j++;
+      }
+      const raw = sqlText.slice(i, j);
+      out += depth === 0 && raw.includes(":") ? `<span class="sql-param">${escHtml(raw)}</span>` : escHtml(raw);
+      i = j;
+      continue;
+    }
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < n) {
+        if (sqlText[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (sqlText[j] === "'") {
+          j++;
+          if (sqlText[j] === "'") {
+            j++;
+            continue;
+          }
+          break;
+        }
+        j++;
+      }
+      out += `<span class="sql-str">${escHtml(sqlText.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+    if (ch === "`") {
+      let j = i + 1;
+      while (j < n) {
+        if (sqlText[j] === "`") {
+          j++;
+          if (sqlText[j] === "`") {
+            j++;
+            continue;
+          }
+          break;
+        }
+        j++;
+      }
+      out += `<span class="sql-ident">${escHtml(sqlText.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_]/.test(sqlText[j]!)) j++;
+      const word = sqlText.slice(i, j);
+      out += SPECIMEN_SQL_KEYWORDS.has(word) ? `<span class="sql-kw">${escHtml(word)}</span>` : escHtml(word);
+      i = j;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[0-9.]/.test(sqlText[j]!)) j++;
+      out += `<span class="sql-num">${escHtml(sqlText.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+    out += escHtml(ch);
+    i++;
+  }
+  return out;
+}
+
+const SPECIMEN_TS_KEYWORDS = new Set([
+  "import", "from", "const", "let", "await", "async", "return", "true", "false", "undefined",
+]);
+
+function tintSpecimenTs(tsText: string): string {
+  let out = "";
+  let i = 0;
+  const n = tsText.length;
+  while (i < n) {
+    const ch = tsText[i]!;
+    if (ch === "/" && tsText[i + 1] === "/") {
+      let j = i + 2;
+      while (j < n && tsText[j] !== "\n") j++;
+      out += `<span class="code-comment">${escHtml(tsText.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      let j = i + 1;
+      while (j < n) {
+        if (tsText[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (tsText[j] === ch) {
+          j++;
+          break;
+        }
+        j++;
+      }
+      out += `<span class="sql-str">${escHtml(tsText.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_]/.test(tsText[j]!)) j++;
+      const word = tsText.slice(i, j);
+      out += SPECIMEN_TS_KEYWORDS.has(word) ? `<span class="sql-kw">${escHtml(word)}</span>` : escHtml(word);
+      i = j;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[0-9.]/.test(tsText[j]!)) j++;
+      out += `<span class="sql-num">${escHtml(tsText.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+    out += escHtml(ch);
+    i++;
+  }
+  return out;
+}
 
 function readJson<T>(relPath: string): T {
   return JSON.parse(readFileSync(resolve(ROOT, relPath), "utf8")) as T;
@@ -660,11 +916,29 @@ export async function generateDocs(): Promise<{
     await buildDist();
   }
 
+  const budgetsMd = readFileSync(resolve(ROOT, "BUDGETS.md"), "utf8");
+  const budgetBytes = parseBudgetBytes(budgetsMd);
+  const coreTypicalKb = formatKb(budgetBytes.get("core.typical.gzip"), "211.5 kB");
+  const coreFullKb = formatKb(budgetBytes.get("core.gzip"), "277.2 kB");
+  const sealedKb = formatKb(budgetBytes.get("sealed.gzip"), "37.5 kB");
+  const serverVersionsLabel = readServerVersionsLabel();
+  const surfaceMembers = readFileSync(resolve(ROOT, "dogfood/golden/surface.txt"), "utf8")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean).length;
+  const runtimeDeps = Object.keys(pkg.dependencies ?? {}).length;
+
   const subpaths: SubpathSpec[] = exportEntries.map(([exportKey, target]) => {
     const meta = SUBPATH_META[exportKey];
     if (!meta) {
       throw new Error(`site/generate.ts: unmapped package.json export ${JSON.stringify(exportKey)}. Add it to SUBPATH_META.`);
     }
+    const budgetLabel =
+      exportKey === "."
+        ? `${coreTypicalKb} typical / ${coreFullKb} full`
+        : meta.budgetKey
+          ? formatKb(budgetBytes.get(meta.budgetKey), meta.defaultSize ?? "optional")
+          : meta.defaultSize ?? "optional";
     return {
       exportKey,
       importPath: importNameForExport(exportKey),
@@ -672,6 +946,8 @@ export async function generateDocs(): Promise<{
       dtsPath: target.types,
       stability: meta.stability,
       runtime: meta.runtime,
+      role: meta.role,
+      budgetLabel,
       summary: meta.summary,
     };
   });
@@ -707,6 +983,77 @@ export async function generateDocs(): Promise<{
 
   // ---- 1. Home (`index.md`) -------------------------------------------------
   const readmeQuickstart = /## 5-minute quickstart[\s\S]*?(```ts\n[\s\S]*?```)/.exec(readFileSync(resolve(ROOT, "README.md"), "utf8"))?.[1] ?? "";
+
+  const specimenTrades = tableRef("market", "trades", {
+    symbol: t.LowCardinality(t.String),
+    side: t.Enum("BUY", "SELL"),
+    ts: t.DateTime64(3, "UTC"),
+    price: t.Float64,
+    qty: t.UInt32,
+  });
+  const specimenChain = specimenTrades
+    .filter((r) => [r.side.eq("BUY"), r.ts.ge(param("since")), r.symbol.isIn(param.optional("symbols"))])
+    .groupBy("symbol")
+    .agg((r) => ({ trades: count(), vwap: r.price.mul(r.qty).sum().div(r.qty.sum()) }))
+    .sortBy(desc("vwap"))
+    .limit(10);
+  const specimenCompiled = specimenChain.bind({ since: "2026-01-01T00:00:00Z", symbols: undefined }).sql();
+  const specimenCausal = specimenChain.checkCausal();
+
+  const specimenTs = [
+    `const trades = tableRef("market", "trades", {`,
+    `  symbol: t.LowCardinality(t.String),`,
+    `  side: t.Enum("BUY", "SELL"),`,
+    `  ts: t.DateTime64(3, "UTC"),`,
+    `  price: t.Float64, qty: t.UInt32,`,
+    `});`,
+    ``,
+    `const compiled = trades`,
+    `  .filter((r) => [`,
+    `    r.side.eq("BUY"),`,
+    `    r.ts.ge(param("since")),         // DateTime64(3, 'UTC')`,
+    `    r.symbol.isIn(param.optional("symbols")),`,
+    `  ])`,
+    `  .groupBy("symbol")`,
+    `  .agg((r) => ({`,
+    `    trades: count(),`,
+    `    vwap: r.price.mul(r.qty).sum().div(r.qty.sum()),`,
+    `  }))`,
+    `  .sortBy(desc("vwap"))`,
+    `  .limit(10)`,
+    `  .bind({ since: "2026-01-01T00:00:00Z", symbols: undefined })`,
+    `  .sql();`,
+  ].join("\n");
+
+  const specimenTelemetry = [
+    `${surfaceMembers} / ${surfaceMembers} contract members`,
+    `${runtimeDeps} runtime deps`,
+    `${coreTypicalKb} typical · ${sealedKb} sealed`,
+    `${Object.keys(errorsFile.codes).length} error & advisory codes`,
+    `ClickHouse ${serverVersionsLabel}`,
+  ];
+
+  const specimenPayload = {
+    eyebrow: "One chain → One deterministic SELECT",
+    tryLabel: "Open Playground →",
+    tryHref: "/play/",
+    leftLabel: "TypeScript chain",
+    rightLabel: "Compiled ClickHouse SQL",
+    tsHtml: tintSpecimenTs(specimenTs),
+    sqlHtml: tintSpecimenSql(formatSpecimenSql(specimenCompiled.sql)),
+    guarantees: [
+      "L8 parameterized",
+      "S25/S26 typed & optional params",
+      "EXPLAIN ESTIMATE guarded",
+      `checkCausal() ${specimenCausal.ok ? "✓" : "⚠"}`,
+      `sealed ${sealedKb}`,
+    ],
+  };
+
+  const homeEntryRows = subpaths
+    .map((sp) => `| [\`${sp.importPath}\`](/api/${sp.slug}) | ${escapeTableCell(sp.role)} | ${sp.runtime} | ${sp.budgetLabel} |`)
+    .join("\n");
+
   write(
     "index.md",
     `---
@@ -721,22 +1068,32 @@ hero:
       text: 5-Minute Quickstart
       link: /guide/quickstart
     - theme: alt
-      text: Interactive Playground
+      text: Open Playground →
       link: /play/
       target: _self
     - theme: alt
       text: API Reference
       link: /api/
+telemetry: ${JSON.stringify(specimenTelemetry)}
+specimen: ${JSON.stringify(specimenPayload)}
 features:
   - title: Static Catalog Types & Scan Budgets
     details: chdf pull generates .d.ts declarations directly from ClickHouse catalogs, while EXPLAIN ESTIMATE stops unindexed scans (E-BUDGET) before reading data parts.
   - title: Compile-Time Causality & Role Algebra
     details: Catch look-ahead leakage (checkCausal), unproved join fan-out (A-FANOUT), and ratio-averaging bugs (rollup) at compile time instead of shipping plausible wrong numbers.
   - title: Exploration to Sealed Production
-    details: Prototype with connect() and ArrowStream + LZ4/Zstd, then run chdf seal so browser apps import only @chdf/chdf/sealed (~37 kB gzipped, zero SQL or compiler).
+    details: Prototype with connect() and ArrowStream + LZ4/Zstd, then run chdf seal so browser apps import only @chdf/chdf/sealed (~${sealedKb} gzipped, zero SQL or compiler).
   - title: 7 Domain Packs, Embedded chDB & MV Synthesis
     details: Optional subpaths for qf, macro, futures, otel, analytics, genai, and ops, local analytics via @chdf/chdf/chdb and @chdf/chdf/io, and offline AggregatingMergeTree MV synthesis.
 ---
+
+## Entry Points & Bundle Footprint
+
+All \`${surfaceMembers} / ${surfaceMembers}\` contract members ship with zero runtime dependencies across \`${subpaths.length}\` entry points (gzipped sizes pinned in \`BUDGETS.md\`).
+
+| Entry Point | Role | Runtime | Gzipped |
+| :-- | :-- | :-- | --: |
+${homeEntryRows}
 
 ## Install & Run in Seconds
 
@@ -750,7 +1107,7 @@ ${readmeQuickstart}
 - Browse all [17 subpath API references](/api/) generated from \`dist/*.d.ts\`
 - Explore runnable [Examples & Integration Guides](/examples/) (Node.js, Next.js, Cloudflare Workers, \`chdb\`, Arrow + Python, Grafana, \`dbt\`)
 - Explore all [${Object.keys(errorsFile.codes).length} error & advisory codes](/errors/) with stable per-code URLs
-- Launch the [Interactive Playground](https://devinrb.github.io/chdf/play/) directly in your browser (zero install)
+- Launch the [Interactive Playground](/play/){target=_self} directly in your browser (zero install)
 `,
   );
 
@@ -825,7 +1182,7 @@ All \`@chdf/chdf\` subpath entry points are shipped as pure ESM modules with zer
 - Understand [Core Concepts](/guide/concepts) (Frames, Semantic Layer v2, Causal Checks, Sealed Queries, MV Synthesis)
 - Explore the [CLI Reference](/guide/cli) (\`init\`, \`pull\`, \`check\`, \`seal\`, \`top\`, \`audit\`, \`run\`, \`head\`, \`describe\`)
 - Configure IDE IntelliSense via [IDE & TypeScript 7 Support](/guide/ide)
-- Try chains live in the [Interactive Playground](https://devinrb.github.io/chdf/play/)
+- Try chains live in the [Interactive Playground](/play/){target=_self}
 `,
   );
 
