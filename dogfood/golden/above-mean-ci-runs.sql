@@ -1,0 +1,19 @@
+-- above-mean-ci-runs: Which completed CI runs lasted longer than the overall mean completed run duration?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .filter(duration_s.gt(subquery(scan(chdf, runs).filter(status.eq('completed':String)).agg(avg_s: duration_s.mean()))))
+--     .select(id: id, workflow: workflow, event: event, duration_s: duration_s)
+--     .sortBy(duration_s.desc(), id.asc())
+-- plan 13e7159c22aee9bc8c2144c8865bc20e
+SELECT _chdf_0.`id` AS `id`, _chdf_0.`workflow` AS `workflow`, _chdf_0.`event` AS `event`, _chdf_0.`duration_s` AS `duration_s` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) AND (_chdf_0.`duration_s` > (SELECT avgOrNull(toUInt128(_chdf_1.`duration_s`)) AS `_chdf_b0` FROM `chdf`.`runs` AS _chdf_1 WHERE (_chdf_1.`status` = {_chdf_p0:String}))) ORDER BY _chdf_0.`duration_s` DESC NULLS LAST, _chdf_0.`id` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- on the fixture:
+--   id	workflow	event	duration_s
+--   103	ci	pull_request	70
+--   110	ci	pull_request	62
+--   108	dependabot-updates	dynamic	55
+--   109	dependabot-updates	dynamic	53
+--   102	ci	push	52

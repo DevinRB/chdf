@@ -169,6 +169,12 @@ function validateNoForbiddenExprs(root: PlanNode): void {
         `synthesizeMv() does not support raw SQL or opaque server call (${kind}) in a materialized view.`,
       );
     }
+    if (kind === "subquery") {
+      fail(
+        "E-CAPABILITY",
+        "synthesizeMv() does not support scalar subquery() expressions in a materialized view.",
+      );
+    }
     if (kind === "agg") {
       const aggExpr = cur as Extract<Node, { kind: "agg" }>;
       if (!SUPPORTED_KERNELS.has(aggExpr.kernel)) {

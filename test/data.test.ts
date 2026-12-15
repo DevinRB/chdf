@@ -304,7 +304,7 @@ test("§14: xref gate fails when spec tables and spec/data/ JSON files disagree"
     // Contract-member count drift, notYet()/limitations drift, and broken markdown links trigger xref failures.
     const readmeUrl = new URL("README.md", copy);
     const readmeWas = readFileSync(readmeUrl, "utf8");
-    writeFileSync(readmeUrl, readmeWas.replace("All 399 / 399 contract members", "All 351 / 351 contract members"));
+    writeFileSync(readmeUrl, readmeWas.replace("All 400 / 400 contract members", "All 351 / 351 contract members"));
     assert.match(xrefProblems(copy).join("\n"), /README\.md:\d+: contract member count is 351 \/ 351, and dogfood\/golden\/surface\.txt has \d+/);
     writeFileSync(readmeUrl, `${readmeWas}\n[broken](decisions/does-not-exist.md)\n`);
     assert.match(xrefProblems(copy).join("\n"), /README\.md:\d+: broken markdown link "decisions\/does-not-exist\.md"/);
@@ -317,13 +317,13 @@ test("§14: xref gate fails when spec tables and spec/data/ JSON files disagree"
 
     const agentsUrl = new URL("AGENTS.md", copy);
     const agentsWas = readFileSync(agentsUrl, "utf8");
-    writeFileSync(agentsUrl, agentsWas.replace("All `399 / 399` contract members", "All `351 / 351` contract members"));
+    writeFileSync(agentsUrl, agentsWas.replace("All `400 / 400` contract members", "All `351 / 351` contract members"));
     assert.match(xrefProblems(copy).join("\n"), /AGENTS\.md:\d+: contract member count is 351 \/ 351/);
     writeFileSync(agentsUrl, agentsWas);
 
     const budgetsUrl = new URL("BUDGETS.md", copy);
     const budgetsWas = readFileSync(budgetsUrl, "utf8");
-    writeFileSync(budgetsUrl, budgetsWas.replace("All 399 specified contract members", "All 351 specified contract members"));
+    writeFileSync(budgetsUrl, budgetsWas.replace("All 400 specified contract members", "All 351 specified contract members"));
     assert.match(xrefProblems(copy).join("\n"), /BUDGETS\.md:\d+: says "All 351 contract members"/);
     writeFileSync(budgetsUrl, budgetsWas);
 

@@ -381,6 +381,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
     case: shape({ branches: { l: { p: [1, 1] } }, otherwise: orNull(1) }, undefined, (made: { branches: unknown[] }) => void some(made.branches, "case branches")),
     in: shape({ arg: 1, values: { l: 1 } }),
     at: shape({ base: 1, key: 1 }),
+    subquery: shape({ plan: 0 }),
     // chdf's own functions, from a closed list, in safe mode too (L11): what the builder's table says of each (expr.ts).
     builtin: shape(
       {

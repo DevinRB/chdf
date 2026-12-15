@@ -11,7 +11,7 @@
 // (tools/browsers.ts) and with the network, the clock, randomness, timers and
 // storage taken away (test/builders.ts, L10).
 
-import { aggFn, ago, asc, build, catalog, coalesce, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, now, nthValue, ntile, param, percentRank, rank, rolesOf, rowNumber, sql, t, tableRef, when, where, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
+import { aggFn, ago, asc, build, catalog, coalesce, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, now, nthValue, ntile, param, percentRank, rank, rolesOf, rowNumber, sql, subquery, t, tableRef, when, where, type AnyFrame, type CatalogSnapshot, type ColType, type TEnum, type TInt, type TStr, type Typed } from "../src/index.ts";
 
 export const probe = tableRef("probe", "probe", {
   n: t.UInt32,
@@ -129,6 +129,7 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   coalesce: column((r) => coalesce(r.q, r.x, 0)),
   greatest: column((r) => greatest(r.x, r.n, 0)),
   least: column((r) => least(r.x, r.n, 100)),
+  subquery: criterion((r) => r.n.eq(subquery(probe.agg((p) => ({ m: p.n.max() }))))),
   // Formula surface (spec §5.4, decisions 0059, 0081): reductions inside expr and predicate-typed where.
   expr: () => probe.groupBy("s").agg({ v: expr`sum(n) / count()` }),
   where: () => probe.filter(where`n > 1 and str.lower(s) = 'a'`),

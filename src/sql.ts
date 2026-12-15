@@ -213,6 +213,7 @@ const placed = (node: Node): { readonly leaf: Node; readonly keys: readonly (str
     const [value, keys] = todo.pop()!;
     if (value === null || typeof value !== "object") continue;
     const kind = (value as { kind?: unknown }).kind;
+    if (kind === "subquery") continue;
     if (kind === "agg" || kind === "aggCall") found.push({ leaf: value as Node, keys });
     else if (Array.isArray(value)) value.forEach((part, i) => todo.push([part, [...keys, i]]));
     // By key, so that the leaves come in one order however the plan was read (L15).
@@ -311,7 +312,7 @@ const below = (parent: At, ...keys: readonly (string | number)[]): At => ({ plac
  * as it is written, so the source map is read off the text and nothing is searched for afterwards. A fragment may stand
  * in two places, which is how a column is written again where it is used.
  */
-export type Frag = string | Ref | Span | Windowed | Over | Call | readonly Frag[];
+export type Frag = string | Ref | Span | Windowed | Isolated | Over | Call | readonly Frag[];
 /** An input column of a stage, qualified by the stage's alias: a leaf that knows the name it reads, so what a fragment reads is read off it. */
 class Ref {
   readonly text: string;
@@ -348,6 +349,13 @@ const OVER = new Over();
 /** Where an aggregate function's call opens: what `u8` writes inside it, under a window, is written as it is outside one. */
 class Call {}
 const CALL = new Call();
+/** Isolates an uncorrelated scalar subquery from enclosing window/call state during rendering. */
+class Isolated {
+  readonly body: Frag;
+  constructor(body: Frag) {
+    this.body = body;
+  }
+}
 /** A reduction, or a composite of them, under a window: each call in `body` is closed by `clause` (decision 0070). */
 class Windowed {
   readonly body: Frag;
@@ -374,21 +382,33 @@ interface Spanned { readonly start: number; end: number; readonly at: At }
 
 /** The text of a fragment, and the range of every span in it, outer ones first. A loop over an explicit stack, so depth costs no stack. */
 const LEAVE = Symbol("the end of a window");
+const UNISOLATE = Symbol("the end of an isolated subquery");
 function render(root: Frag): { sql: string; spans: readonly Spanned[] } {
   const out: string[] = [];
   const spans: Spanned[] = [];
   let length = 0;
   // A number on the stack is a span to close: the index of its entry. The clauses of the windows a call is inside, the innermost
   // last, and `LEAVE` where one ends.
-  const todo: (Frag | number | typeof LEAVE)[] = [root];
-  const windows: Frag[] = [];
+  const todo: (Frag | number | typeof LEAVE | typeof UNISOLATE)[] = [root];
+  let windows: Frag[] = [];
+  const savedWindows: Frag[][] = [];
   // How many aggregate calls are open: none in a window, and in an aggregation as many as nest.
   let calls = 0;
+  const savedCalls: number[] = [];
   while (todo.length) {
     const next = todo.pop()!;
     if (typeof next === "number") spans[next]!.end = length;
     else if (next === LEAVE) windows.pop();
-    else if (next instanceof Windowed) {
+    else if (next === UNISOLATE) {
+      windows = savedWindows.pop()!;
+      calls = savedCalls.pop()!;
+    } else if (next instanceof Isolated) {
+      savedWindows.push(windows);
+      windows = [];
+      savedCalls.push(calls);
+      calls = 0;
+      todo.push(UNISOLATE, next.body);
+    } else if (next instanceof Windowed) {
       windows.push(next.clause);
       todo.push(LEAVE, next.body);
     } else if (next instanceof Call) calls++;
@@ -740,9 +760,9 @@ class Printer {
 
   /** The plan as written, and where each node pass 2 made stands in it: the source map speaks of that plan (spec §10). */
   readonly #written: PlanNode;
-  readonly #origin: ReadonlyMap<object, Origin>;
+  #origin: ReadonlyMap<object, Origin>;
   /** Per-node live output columns from pass 2 projection pushdown; absent when rewrites are off or no column is pruned. */
-  readonly #live: ReadonlyMap<PlanNode, ReadonlySet<string>> | undefined;
+  #live: ReadonlyMap<PlanNode, ReadonlySet<string>> | undefined;
   /** Whether compiler-synthesized scan bound pushdowns (e.g. ASOF tolerance bounds) are enabled (true unless `rewrites: false`). */
   readonly #pushBounds: boolean;
 
@@ -945,7 +965,7 @@ class Printer {
     let found: ReadonlySet<string>;
     if (frag instanceof Ref) found = new Set([frag.input]);
     else {
-      const parts = frag instanceof Span ? [frag.body] : frag instanceof Windowed ? [frag.body, frag.clause] : (frag as readonly Frag[]);
+      const parts = frag instanceof Span || frag instanceof Isolated ? [frag.body] : frag instanceof Windowed ? [frag.body, frag.clause] : (frag as readonly Frag[]);
       const union = new Set<string>();
       for (const part of parts) for (const name of this.#reads(part)) union.add(name);
       found = union;
@@ -2140,6 +2160,7 @@ class Printer {
       case "window": return scoped(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "builtin": return held(node).reduce((n, part) => n + this.#size(part, stage), isExpensiveBuiltin(node.name) ? REWRITE_MOST : 1);
       case "call": case "aggCall": case "raw": case "as": return held(node).reduce((n, part) => n + this.#size(part, stage), 1);
+      case "subquery": return REWRITE_MOST + 1;
       default: return 1;
     }
   }
@@ -2729,6 +2750,44 @@ class Printer {
       // The program's own text as written, each interpolation in parentheses, and the whole in parentheses: a fragment is one operand.
       case "raw":
         return { sql: ["(", ...node.parts.map((part, i) => (typeof part === "string" ? part : ["(", this.expr(part, below(at, "parts", i), stage).sql, ")"])), ")"], rt: UNKNOWN };
+      case "subquery": {
+        const subAt = below(at, "plan");
+        const prevOrigin = this.#origin;
+        const prevLive = this.#live;
+        const prevJoint = this.#joint;
+        const prevVars = [...this.#vars];
+        this.#origin = new Map();
+        this.#live = undefined;
+        this.#joint = undefined;
+        this.#vars.clear();
+        try {
+          let subStage = this.#stage(node.plan, { place: subAt.place, verb: lengthOf(node.plan) - 1 });
+          const col = subStage.cols[0]!;
+          if (
+            !col.measure &&
+            (col.rt.kind === "string" || col.rt.kind === "date" || col.rt.kind === "time" || col.rt.kind === "int" || col.rt.kind === "float") &&
+            col.rt.text
+          ) {
+            if (subStage.sealed) subStage = this.#close(subStage, subAt);
+            subStage.cols = [{
+              ...col,
+              sql: ["CAST(", this.#value(col, subStage), `, 'Nullable(${col.rt.text})')`],
+              size: col.size + 1,
+            }];
+          }
+          return {
+            sql: new Isolated(["(", this.#print(subStage, true), ")"]),
+            rt: nullable(col.rt, true),
+            ...(col.uint8Bool ? { uint8Bool: true as const } : {}),
+          };
+        } finally {
+          this.#origin = prevOrigin;
+          this.#live = prevLive;
+          this.#joint = prevJoint;
+          this.#vars.clear();
+          for (const [k, v] of prevVars) this.#vars.set(k, v);
+        }
+      }
       default:
         return defect(node.kind);
     }

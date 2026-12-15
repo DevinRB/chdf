@@ -89,6 +89,12 @@ For architectural rationale and milestone decisions, see [`decisions/`](../decis
   - **Workaround:** Use a shorter rolling window, or coarsen timestamp resolution (`DateTime` / `DateTime64(3)` instead of `DateTime64(9)`) so the window spans fewer ticks.
   - **Site:** <code>src/bind.ts :: Compiling roll() over time with a window wider than 2,147,483,646 ticks of ${on.rt.text || on.rt.kind}</code>
 
+### Scalar subqueries (`subquery()`)
+- **Non-scalar (`Array`, `Map`, `Tuple`, `JSON`, `opaque`) scalar subqueries** — Empty ClickHouse scalar subqueries wrap their result in `Nullable(...)`, which ClickHouse rejects (`Code: 125` / `Code: 44`) for non-scalar composite and opaque types. Only single scalar column subplans proved to yield at most one row are supported.
+  - **Workaround:** For multi-column equality filtering (such as matching `(year, quarter)` against a reference frame), use `.semiJoin(other, { on: ["year", "quarter"] })` instead of a composite tuple scalar subquery.
+  - **Site:** <code>src/bind.ts :: Compiling subquery() returning non-scalar ${col.rt.text || col.rt.kind}</code>
+  - **Site:** <code>src/local.ts :: Compiling subquery() returning non-scalar ${rt.text || rt.kind}</code>
+
 ---
 
 ## Joins and Resampling (`S8`)

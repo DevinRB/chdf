@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { types } from "node:util";
 import * as chdf from "../src/index.ts";
-import { ChdfError, count, loadPlan, param, t, type LoadOptions, type Plan } from "../src/index.ts";
+import { ChdfError, count, loadPlan, param, subquery, t, type LoadOptions, type Plan } from "../src/index.ts";
 import { parseSource, toSource } from "../src/source.ts";
 import { MAX_DEPTH, MAX_NODES } from "../src/load.ts";
 import { MAX_EXPR_DEPTH, compile } from "../src/bind.ts";
@@ -878,5 +878,31 @@ test("L11, S25 [fixture]: loadPlan safe mode accepts str.replaceRegex with Strin
   const badIntParam = JSON.parse(JSON.stringify(litPlan));
   badIntParam.root.exprs[0][1].args[1] = { kind: "param", name: "p", type: "Int64" };
   assert.equal(outcome(badIntParam, SAFE), "E-IR");
+});
+
+test("L11, L13 [fixture]: loadPlan validates subquery() in safe mode and enforces MAX_NODES/MAX_DEPTH across nested subplans (#495)", () => {
+  const acct = chdf.tableRef("market", "acct_load", { account_no: t.String, period: t.UInt32, balance: t.Int64 });
+  const valid = JSON.parse(canonicalize(acct.filter((r) => r.period.eq(subquery(acct.agg((x) => ({ m: x.period.max() }))))).toIR()));
+  assert.equal(outcome(valid, SAFE), "loaded");
+
+  // Unsafe raw node inside a subquery subplan is rejected in safe mode (L11).
+  const withRaw = JSON.parse(JSON.stringify(valid));
+  withRaw.root.predicates[0].rhs.plan.measures[0][1] = { kind: "raw", sql: "1" };
+  assert.equal(outcome(withRaw, SAFE), "E-IR");
+
+  // Nested subqueries exceeding MAX_DEPTH fail with E-IR (L13).
+  let subRoot: unknown = valid.root.predicates[0].rhs.plan;
+  for (let i = 0; i < MAX_DEPTH; i++) {
+    subRoot = {
+      kind: "filter",
+      source: { kind: "scan", database: "market", table: "acct_load" },
+      predicates: [{ kind: "bin", op: "EQ", lhs: { kind: "col", name: "period" }, rhs: { kind: "subquery", plan: subRoot } }],
+    };
+  }
+  assert.equal(outcome({ v: "0.5", root: subRoot }, { mode: "safe", maxNodes: 1e9 }), "E-IR");
+
+  // Subquery node budget counts toward MAX_NODES (L13).
+  const many = { ...valid, root: { ...valid.root, predicates: Array.from({ length: 12 }, () => valid.root.predicates[0]) } };
+  assert.equal(outcome(many, { mode: "safe", maxNodes: 20, maxDepth: 1e9 }), "E-IR");
 });
 

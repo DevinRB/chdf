@@ -35,7 +35,7 @@ import type {
 } from "../spec/contracts.ts";
 import { BUILTIN_INFER, BUILTIN_LOCAL } from "./builtins.ts";
 import { daysFromCivil, parseDtype } from "./dtype.ts";
-import { fail, nearest } from "./errors.ts";
+import { fail, nearest, notYet } from "./errors.ts";
 import {
   Ex,
   Placeholder,
@@ -63,6 +63,7 @@ import {
   unwrapDtype,
   type ColumnInit,
 } from "./result.ts";
+import { localFrameData, localSubquery, registerLocalFrameData, subqueryFrame } from "./semantics.ts";
 import type { Col } from "./sql.ts";
 import { atMost, given, strict } from "./takes.ts";
 import {
@@ -254,6 +255,28 @@ function validateNode(
       for (const arg of node.args) validateNode(arg, false, false);
       if (node.where) validateNode(node.where, false, false);
       return;
+    case "subquery": {
+      if (subqueryFrame(node)) {
+        unsupported("Server Frame subquery() cannot be mixed with toLocal().");
+      }
+      const subFrame = localSubquery(node);
+      const ld = localFrameData(subFrame);
+      if (!ld) fail("E-TYPE", "subquery() requires a single-column Frame or LocalFrame.");
+      if (ld.cols.length !== 1) {
+        fail("E-TYPE", `subquery() requires a single-column frame, got ${ld.cols.length} columns.`);
+      }
+      if (!ld.atMostOneRow) {
+        fail(
+          "E-LAW",
+          "Scalar subquery() must be statically proved to return at most one row (e.g. ungrouped agg(), limit(1), or unique key equality).",
+        );
+      }
+      const rt = ld.cols[0]!.rt as RType;
+      if (rt.kind === "array" || rt.kind === "map" || rt.kind === "tuple" || rt.kind === "json" || rt.kind === "opaque") {
+        notYet(`Compiling subquery() returning non-scalar ${rt.text || rt.kind}`);
+      }
+      return;
+    }
     default:
       unsupported(`Expression node ${JSON.stringify(node.kind)} is not supported in toLocal().`);
   }
@@ -1064,6 +1087,10 @@ function inferNodeRt(node: Node, cols: readonly LocalCol[], varRts?: ReadonlyMap
       const col = inferAggResultCol("__agg__", node, cols);
       return rtFromResultCol(col);
     }
+    case "subquery": {
+      const ld = localFrameData(localSubquery(node));
+      return ld && ld.cols.length === 1 ? nullable(ld.cols[0]!.rt as RType, true) : ANY;
+    }
     default:
       return FLOAT;
   }
@@ -1555,6 +1582,39 @@ function roundHalfEvenNum(v: number, d: number, bits: number): number {
 
 type WindowCache = ReadonlyMap<Node, readonly TypedVal[]>;
 
+let activeSubCache: Map<Node, TypedVal> | undefined;
+
+function evalSubquery(node: Extract<Node, { kind: "subquery" }>): TypedVal {
+  const cached = activeSubCache?.get(node);
+  if (cached) return cached;
+  if (subqueryFrame(node)) unsupported("Server Frame subquery() cannot be mixed with toLocal().");
+  const subFrame = localSubquery(node);
+  const ld = localFrameData(subFrame);
+  if (!ld) fail("E-TYPE", "subquery() requires a single-column Frame or LocalFrame.");
+  if (ld.cols.length !== 1) fail("E-TYPE", `subquery() requires a single-column frame, got ${ld.cols.length} columns.`);
+  if (!ld.atMostOneRow) {
+    fail(
+      "E-LAW",
+      "Scalar subquery() must be statically proved to return at most one row (e.g. ungrouped agg(), limit(1), or unique key equality).",
+    );
+  }
+  const subData = ld.run() as LocalData;
+  if (subData.numRows > 1) {
+    fail("E-LAW", `Scalar subquery returned ${subData.numRows} rows; expected at most 1.`);
+  }
+  const col = subData.cols[0]!;
+  const rt = col.rt as RType;
+  if (isCompositeBase(col.base) || col.base.kind === "opaque") {
+    notYet(`Compiling subquery() returning non-scalar ${rt.text || rt.kind}`);
+  }
+  const out: TypedVal = {
+    v: subData.numRows === 0 ? null : subData.colData[0]![0]!,
+    base: col.base,
+  };
+  activeSubCache?.set(node, out);
+  return out;
+}
+
 function evalRowExpr(
   node: Node,
   rowIdx: number,
@@ -1564,6 +1624,8 @@ function evalRowExpr(
   winCache?: WindowCache,
 ): TypedVal {
   switch (node.kind) {
+    case "subquery":
+      return evalSubquery(node);
     case "col": {
       const idx = colIndex.get(node.name);
       if (idx === undefined) fail("E-NAME", `There is no column ${JSON.stringify(node.name)}.`);
@@ -2151,6 +2213,7 @@ function evalAggNode(
 
   // Post-agg scalar composition (e.g. `r.x.sum().div(count())`, `qf.sharpe(...).round(2)`, `count().isIn([1, 2])`).
   if (node.kind === "lit") return fromLiteral(node.type, node.value);
+  if (node.kind === "subquery") return evalSubquery(node);
   if (
     node.kind === "unary" ||
     node.kind === "bin" ||
@@ -3182,15 +3245,18 @@ class LocalFrameImpl {
   readonly #cols: readonly LocalCol[];
   readonly #ns: Namespace;
   readonly #steps: readonly LocalStep[];
+  readonly #atMostOneRow: boolean;
   /** Schema columns matching `Frame.cols` so pack validators (`src/packs/_cols.ts`) work on `LocalFrame`. */
   readonly cols: readonly Col[];
 
-  constructor(source: Table, cols: readonly LocalCol[], steps: readonly LocalStep[]) {
+  constructor(source: Table, cols: readonly LocalCol[], steps: readonly LocalStep[], atMostOneRow = false) {
     this.#source = source;
     this.#cols = Object.freeze(cols);
     this.#ns = makeNamespace(this.#cols);
     this.#steps = Object.freeze(steps);
+    this.#atMostOneRow = atMostOneRow;
     this.cols = Object.freeze(this.#cols.map((c) => Object.freeze({ name: c.info.name, rt: c.rt })));
+    registerLocalFrameData(this, { cols: this.cols, atMostOneRow, run: () => this._run() });
     Object.freeze(this);
   }
 
@@ -3201,9 +3267,15 @@ class LocalFrameImpl {
 
   /** @internal */
   _run(): LocalData {
-    let data = readTableData(this.#source);
-    for (const step of this.#steps) data = runStep(data, step);
-    return data;
+    const prev = activeSubCache;
+    activeSubCache = new Map();
+    try {
+      let data = readTableData(this.#source);
+      for (const step of this.#steps) data = runStep(data, step);
+      return data;
+    } finally {
+      activeSubCache = prev;
+    }
   }
 
   #has(name: unknown): LocalCol {
@@ -3249,7 +3321,7 @@ class LocalFrameImpl {
       }
     }
     if (nodes.length === 0) return this as unknown as LocalFrame;
-    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "filter", predicates: Object.freeze(nodes) }]) as unknown as LocalFrame;
+    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "filter", predicates: Object.freeze(nodes) }], this.#atMostOneRow) as unknown as LocalFrame;
   }
 
   select(...names: readonly unknown[]): LocalFrame {
@@ -3268,7 +3340,7 @@ class LocalFrameImpl {
       nextCols.push(col);
       nextNames.push(col.info.name);
     }
-    return new LocalFrameImpl(this.#source, nextCols, [...this.#steps, { kind: "select", names: Object.freeze(nextNames) }]) as unknown as LocalFrame;
+    return new LocalFrameImpl(this.#source, nextCols, [...this.#steps, { kind: "select", names: Object.freeze(nextNames) }], this.#atMostOneRow) as unknown as LocalFrame;
   }
 
   drop(...names: readonly unknown[]): LocalFrame {
@@ -3286,6 +3358,7 @@ class LocalFrameImpl {
       this.#source,
       nextCols,
       [...this.#steps, { kind: "select", names: Object.freeze(nextCols.map((c) => c.info.name)) }],
+      this.#atMostOneRow,
     ) as unknown as LocalFrame;
   }
 
@@ -3307,7 +3380,7 @@ class LocalFrameImpl {
       seen.add(target);
       nextCols.push(target === col.info.name ? col : toLocalCol(Object.freeze({ ...col.info, name: target })));
     }
-    return new LocalFrameImpl(this.#source, nextCols, [...this.#steps, { kind: "rename", mapping }]) as unknown as LocalFrame;
+    return new LocalFrameImpl(this.#source, nextCols, [...this.#steps, { kind: "rename", mapping }], this.#atMostOneRow) as unknown as LocalFrame;
   }
 
   assign(build: unknown): LocalFrame {
@@ -3347,6 +3420,7 @@ class LocalFrameImpl {
       this.#source,
       nextCols,
       [...this.#steps, { kind: "assign", entries: Object.freeze(assigned) }],
+      this.#atMostOneRow,
     ) as unknown as LocalFrame;
   }
 
@@ -3388,15 +3462,22 @@ class LocalFrameImpl {
   }
 
   distinct(): LocalFrame {
-    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "distinct" }]) as unknown as LocalFrame;
+    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "distinct" }], this.#atMostOneRow) as unknown as LocalFrame;
   }
 
   sortBy(...keys: readonly unknown[]): LocalFrame {
     const scope: FormulaScope = this.#ns;
-    const parsed: SortKey[] = keys.map((rawKey) => {
-      const key = typeof rawKey === "function"
-        ? within([this.#ns], () => (rawKey as (r: Namespace) => unknown)(this.#ns))
-        : rawKey;
+    const flat: unknown[] = [];
+    for (const rawKey of keys) {
+      if (typeof rawKey === "function") {
+        const made = within([this.#ns], () => (rawKey as (r: Namespace) => unknown)(this.#ns));
+        if (Array.isArray(made)) flat.push(...made);
+        else flat.push(made);
+      } else {
+        flat.push(rawKey);
+      }
+    }
+    const parsed: SortKey[] = flat.map((key) => {
       const k = sortKey(key, (by) =>
         typeof by === "string"
           ? this.#ns[this.#has(by).info.name]!.node
@@ -3407,7 +3488,7 @@ class LocalFrameImpl {
       return k;
     });
     if (parsed.length === 0) return this as unknown as LocalFrame;
-    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "sort", keys: Object.freeze(parsed) }]) as unknown as LocalFrame;
+    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "sort", keys: Object.freeze(parsed) }], this.#atMostOneRow) as unknown as LocalFrame;
   }
 
   limit(n: unknown, options?: unknown): LocalFrame {
@@ -3417,7 +3498,7 @@ class LocalFrameImpl {
       const opts = given(options, "limit", "offset");
       if (opts["offset"] !== undefined) offset = natural(opts["offset"], "limit() offset", 0);
     }
-    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "limit", count, offset }]) as unknown as LocalFrame;
+    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "limit", count, offset }], this.#atMostOneRow || count <= 1) as unknown as LocalFrame;
   }
 
   limitBy(n: unknown, options: unknown): LocalFrame {
@@ -3439,6 +3520,7 @@ class LocalFrameImpl {
       this.#source,
       this.#cols,
       [...this.#steps, { kind: "limitBy", by: Object.freeze(by), count, offset }],
+      this.#atMostOneRow,
     ) as unknown as LocalFrame;
   }
 
@@ -3496,6 +3578,7 @@ class LocalFrameImpl {
       this.#source,
       nextCols,
       [...this.#steps, { kind: "agg", keys, measures: Object.freeze(measures) }],
+      keys.length === 0 ? true : this.#atMostOneRow,
     ) as unknown as LocalFrame;
   }
 
@@ -3594,7 +3677,12 @@ class LocalFrameImpl {
       leftOutCols: Object.freeze(leftOutCols),
       rightKeep: Object.freeze(rightKeep),
     });
-    return new LocalFrameImpl(this.#source, nextCols, [...this.#steps, step]) as unknown as LocalFrame;
+    return new LocalFrameImpl(
+      this.#source,
+      nextCols,
+      [...this.#steps, step],
+      how === "semi" || how === "anti" ? this.#atMostOneRow : false,
+    ) as unknown as LocalFrame;
   }
 
   join(right: unknown, options: unknown): LocalFrame {
@@ -3661,6 +3749,7 @@ class LocalFrameImpl {
       this.#source,
       this.#cols,
       [...this.#steps, { kind: "latestBy", key: Object.freeze(keys), orderBy: Object.freeze(parsed) }],
+      this.#atMostOneRow,
     ) as unknown as LocalFrame;
   }
 

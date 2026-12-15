@@ -421,6 +421,13 @@ export function checkCausalPlan(
         }
         return;
       }
+      if (node.kind === "subquery") {
+        const sub = analyze(node.plan, [...at, "plan"]);
+        if (!inputState.wholeSample && sub.wholeSample) {
+          report(at, verb, "subquery() embeds a whole-sample aggregate in a row-level frame, leaking future rows.");
+        }
+        return;
+      }
       walkChildren(node, at, visit);
     };
     visit(expr, path);

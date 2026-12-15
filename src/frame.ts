@@ -25,7 +25,7 @@ import { known, loadPlan, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { NONE, finalized, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
 import { NO_PROOF, ledgerOf, meets, prove, refusedNode, type Proof } from "./evidence.ts";
-import { FRAME_BRAND, isFrame as isFrameBrand, registerFramePinned } from "./semantics.ts";
+import { FRAME_BRAND, isFrame as isFrameBrand, localSubquery, registerFrameData, registerFramePinned, subqueryFrame } from "./semantics.ts";
 import { ROOT_PLACE, placePath, quote, rawQuerySourceKey, sourceKey, stepPlace, userName, type Col, type Compiled, type Place } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
 import { ANY, castOneSide, comparable, fullKeyType, isNumeric, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
@@ -353,6 +353,7 @@ export class Fr {
     this.#exec = exec;
     this.#dicts = resolvedDicts;
     registerFramePinned(this, this.#facts.pinned);
+    registerFrameData(this, this.node, this.cols);
     // A table of a catalog has more to say of itself before it is frozen.
     if (new.target === Fr) Object.freeze(this);
   }
@@ -364,6 +365,35 @@ export class Fr {
       if (binderActive === 0) attachErrorLocation(err, verb, ["root"]);
       throw err;
     }
+  }
+
+  /** Collect every `Frame` referenced via `subquery()` directly inside expressions of `node`. */
+  #subqueryFrames(node: PlanNode): Fr[] {
+    const out: Fr[] = [];
+    const seen = new WeakSet<object>();
+    const todo: unknown[] = [];
+    for (const [k, v] of Object.entries(node)) {
+      if (k !== "kind" && k !== "source" && k !== "left" && k !== "right" && k !== "inputs") todo.push(v);
+    }
+    while (todo.length) {
+      const cur = todo.pop();
+      if (cur === null || typeof cur !== "object" || seen.has(cur)) continue;
+      seen.add(cur);
+      if ((cur as { kind?: unknown }).kind === "subquery") {
+        if (localSubquery(cur)) {
+          fail("E-TYPE", "Cannot embed a LocalFrame subquery inside a server Frame; pass a Frame to subquery().");
+        }
+        const sub = subqueryFrame(cur);
+        if (sub instanceof Fr) out.push(sub);
+        continue;
+      }
+      if (Array.isArray(cur)) {
+        for (let i = 0; i < cur.length; i++) todo.push(cur[i]);
+      } else {
+        for (const v of Object.values(cur)) todo.push(v);
+      }
+    }
+    return out;
   }
 
   /**
@@ -379,7 +409,9 @@ export class Fr {
     let cache = this.#cache;
     let exec = this.#exec;
     let extraDicts = this.#dicts;
-    for (const other of others) {
+    const subFrames = this.#subqueryFrames(node);
+    const contextOthers = subFrames.length ? [...others, ...subFrames] : others;
+    for (const other of contextOthers) {
       cache ??= other.#cache;
       exec ??= other.#exec;
       if (other.#dicts && other.#dicts !== extraDicts) extraDicts = dictsOfSources(sources, extraDicts, other.#dicts);
@@ -400,8 +432,10 @@ export class Fr {
         ? (granularity: "time" | "sequence", allowLookahead?: readonly string[]) =>
             checkCausalPlan(node.source, scanInfoFrom(sources, DECLARED), { granularity, ...(allowLookahead ? { allowLookahead } : {}) }).certificate
         : undefined;
-    const proof = prove(node, proofs ?? [this.#proof, ...others.map((other) => other.#proof)], [this.#facts, ...others.map((other) => other.#facts)], cols, facts.verb, causalCheck);
-    const nextDicts = others.length ? dictsOfSources(sources, extraDicts) : this.#dicts;
+    const baseProofs = proofs ?? [this.#proof, ...others.map((other) => other.#proof)];
+    const allProofs = subFrames.length ? [...baseProofs, ...subFrames.map((sub) => sub.#proof)] : baseProofs;
+    const proof = prove(node, allProofs, [this.#facts, ...others.map((other) => other.#facts)], cols, facts.verb, causalCheck);
+    const nextDicts = contextOthers.length ? dictsOfSources(sources, extraDicts) : this.#dicts;
     const nextC = same && nextDicts === scopeDictionaries.get(this.c) ? this.c : namespace(cols, this.c, undefined, nextDicts);
     return new Fr(Object.freeze(node), same ? cols : Object.freeze(cols), sources, bindings, nextC, cache, facts, proof, exec, nextDicts);
   }

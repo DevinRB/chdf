@@ -130,6 +130,7 @@ function sites(root: Node, partition: readonly string[], out: Site[]): void {
       todo.push([node.body, by]);
       continue;
     }
+    if (node.kind === "subquery") continue;
     if (node.kind === "agg" && KERNEL[node.kernel] !== undefined) out.push({ what: `${node.kernel}(${node.args[0] ? describe(node.args[0]) : ""})`, partition: within, orderBy: node.options.orderBy ?? [], ...(node.kernel === "rank" || node.kernel === "denseRank" ? { partial: true as const } : {}), kernel: node.kernel, node });
     for (const inner of Object.values(node)) todo.push([inner, within]);
   }
@@ -229,6 +230,11 @@ export function limitTotal(input: Proof, facts: Facts): boolean {
   return cover([...input.unique, ...roles], facts.pinned) !== undefined;
 }
 
+/** Whether `proof` and constant-pinned `facts` statically guarantee at most one output row (spec §8.4). */
+export function atMostOneRow(proof: Proof, facts: Facts): boolean {
+  return proof.unique.some((u) => u.verdict === "proved" && u.keys.every((k) => facts.pinned.has(k)));
+}
+
 /**
  * How surely a join repeats no row of its left side: what its `expect` says, what a validation checks of the right side's keys
  * (§8.4, whatever it expects), or what those keys are, the strongest.
@@ -242,17 +248,23 @@ function once(node: Extract<PlanNode, { kind: "join" }>, inputs: readonly Proof[
 /** What the algebra proves of a node's output, before laws: the key sets that tell its rows apart (§8.4). */
 function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], facts: readonly Facts[]): readonly Unique[] {
   const from = inputs[0]?.unique ?? [];
+  const oneRow = Boolean(inputs[0] && facts[0] && atMostOneRow(inputs[0], facts[0]));
+  const keepOne = (out: readonly Unique[]): readonly Unique[] =>
+    oneRow && !out.some((u) => u.verdict === "proved" && u.keys.length === 0)
+      ? [...out, { keys: [], verdict: "proved" }]
+      : out;
   switch (node.kind) {
-    case "filter": case "sort": case "limit": case "annotate": case "expect": return from;
-    case "limitBy": return node.n <= 1 ? [...from, { keys: [...node.by], verdict: "proved" }] : from;
-    case "project": return projected(node, from);
+    case "filter": case "sort": case "annotate": case "expect": return keepOne(from);
+    case "limit": return keepOne(node.n <= 1 ? [...from, { keys: [], verdict: "proved" }] : from);
+    case "limitBy": return keepOne(node.n <= 1 ? [...from, { keys: [...node.by], verdict: "proved" }] : from);
+    case "project": return keepOne(projected(node, from));
     case "drop": {
       const gone = new Set(node.names);
-      return through(from, (column) => (gone.has(column) ? undefined : column));
+      return keepOne(through(from, (column) => (gone.has(column) ? undefined : column)));
     }
     case "rename": {
       const to = new Map(node.pairs);
-      return through(from, (column) => to.get(column) ?? column);
+      return keepOne(through(from, (column) => to.get(column) ?? column));
     }
     // A group is one row: its keys, and its bucket, tell the rows apart. With no key there is one row.
     // Non-bucketed groupBy also preserves upstream unique sets whose columns remain as bare group keys.
@@ -267,19 +279,19 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], 
       }
       const groupSet = new Set(groupKeys);
       const kept = through(from, (col) => to.get(col)).filter((one) => !(one.keys.length === groupSet.size && one.keys.every((k) => groupSet.has(k))));
-      return [base, ...kept];
+      return keepOne([base, ...kept]);
     }
-    case "distinct": return [...from, { keys: cols.map((col) => col.name), verdict: "proved" }];
+    case "distinct": return keepOne([...from, { keys: cols.map((col) => col.name), verdict: "proved" }]);
     case "latestBy": {
       const keys = node.key.map(columnOf);
-      return keys.every((key) => key !== undefined) ? [...from, { keys: keys as string[], verdict: "proved" }] : from;
+      return keepOne(keys.every((key) => key !== undefined) ? [...from, { keys: keys as string[], verdict: "proved" }] : from);
     }
     // A left row that a join cannot repeat is there once still, under its own names: a semi or an anti join and an as-of join
     // give each left row once by what they are. A join that expects 1:1 or m:1 says so, and so do keys that tell the rows of
     // the right side apart; a row is once only as surely as the stronger of the two is (§8.4).
     // A full join keeps uniqueness only on its join keys when both sides are unique on them (and unmatched NULLs cannot collide).
     case "join": {
-      if (node.how === "semi" || node.how === "anti") return from;
+      if (node.how === "semi" || node.how === "anti") return keepOne(from);
       if (node.how === "full") {
         const rVerdict = once(node, inputs, facts);
         const lStated: Strength | undefined = node.expect === "1:1" || node.expect === "1:m" ? "assumed" : undefined;
@@ -290,9 +302,13 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], 
         return noNullDup ? [{ keys: [...node.on], verdict: weakest(lVerdict, rVerdict) }] : [];
       }
       const verdict = once(node, inputs, facts);
-      return verdict ? from.map((one) => ({ keys: one.keys, verdict: weakest(one.verdict, verdict) })) : [];
+      const out = verdict ? from.map((one) => ({ keys: one.keys, verdict: weakest(one.verdict, verdict) })) : [];
+      const rightOne = Boolean(inputs[1] && facts[1] && atMostOneRow(inputs[1], facts[1]));
+      return oneRow && (verdict === "proved" || rightOne) && !out.some((u) => u.verdict === "proved" && u.keys.length === 0)
+        ? [...out, { keys: [], verdict: "proved" }]
+        : out;
     }
-    case "asofJoin": return from;
+    case "asofJoin": return keepOne(from);
     default: return [];
   }
 }

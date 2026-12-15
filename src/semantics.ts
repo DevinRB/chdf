@@ -29,3 +29,51 @@ export function framePinned(frame: unknown): ReadonlySet<string> {
 export function isFrame(value: unknown): boolean {
   return value !== null && typeof value === "object" && (value as Record<symbol, unknown>)[FRAME_BRAND] === true;
 }
+
+export interface FrameSnapshot {
+  readonly node: unknown;
+  readonly cols: readonly { readonly name: string; readonly rt: unknown }[];
+}
+
+export interface LocalFrameSnapshot {
+  readonly cols: readonly { readonly name: string; readonly rt: unknown }[];
+  readonly atMostOneRow: boolean;
+  readonly run: () => unknown;
+}
+
+const FRAME_DATA = new WeakMap<object, FrameSnapshot>();
+const SUBQUERY_FRAME = new WeakMap<object, unknown>();
+const LOCAL_FRAME_DATA = new WeakMap<object, LocalFrameSnapshot>();
+const LOCAL_SUBQUERY = new WeakMap<object, object>();
+
+export function registerFrameData(frame: object, node: unknown, cols: readonly { readonly name: string; readonly rt: unknown }[]): void {
+  FRAME_DATA.set(frame, { node, cols });
+}
+
+export function frameData(frame: unknown): FrameSnapshot | undefined {
+  return frame !== null && typeof frame === "object" ? FRAME_DATA.get(frame) : undefined;
+}
+
+export function registerSubqueryFrame(node: object, frame: unknown): void {
+  SUBQUERY_FRAME.set(node, frame);
+}
+
+export function subqueryFrame(node: unknown): unknown {
+  return node !== null && typeof node === "object" ? SUBQUERY_FRAME.get(node) : undefined;
+}
+
+export function registerLocalFrameData(frame: object, data: LocalFrameSnapshot): void {
+  LOCAL_FRAME_DATA.set(frame, data);
+}
+
+export function localFrameData(frame: unknown): LocalFrameSnapshot | undefined {
+  return frame !== null && typeof frame === "object" ? LOCAL_FRAME_DATA.get(frame) : undefined;
+}
+
+export function registerLocalSubquery(node: object, frame: object): void {
+  LOCAL_SUBQUERY.set(node, frame);
+}
+
+export function localSubquery(node: unknown): object | undefined {
+  return node !== null && typeof node === "object" ? LOCAL_SUBQUERY.get(node) : undefined;
+}

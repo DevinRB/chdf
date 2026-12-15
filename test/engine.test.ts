@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { ChdfError, ago, aggFn, asc, canonicalize, catalog, coalesce, connect, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, loadPlan, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, sql, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
+import { ChdfError, ago, aggFn, asc, canonicalize, catalog, coalesce, connect, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, loadPlan, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, sql, subquery, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
 import { pull } from "../tools/pull.ts";
 import { corpus } from "./corpus.ts";
 import { setParams, type Row } from "../dogfood/engine.ts";
@@ -6236,5 +6236,180 @@ test("S19, S25, L8 [fixture]: str.replaceRegex executes ClickHouse replaceRegexp
       .bind({ rep: "'; DROP TABLE market.h5_regex_rep; --" }),
   );
   assert.deepEqual(hostileMatched, [{ out: "'; DROP TABLE market.h5_regex_rep; -- bar baz" }]);
+});
+
+test("L7, L8, L9, S25 [fixture]: scalar subquery() executes #495 queries, preserves MergeTree key pruning, prevents LowCardinality empty Code 125, and checks semiJoin multi-column parity (§5.1, §8.4, #495)", async () => {
+  db.exec(`CREATE TABLE market.h5_sub_acct (
+    account_no String,
+    period UInt32,
+    balance Int64,
+    lc_tag LowCardinality(String),
+    arr Array(UInt8),
+    mp Map(String, UInt8),
+    tup Tuple(UInt32, UInt32),
+    js JSON
+  ) ENGINE = MergeTree ORDER BY (period, account_no) SETTINGS index_granularity = 2`);
+  db.exec(`INSERT INTO market.h5_sub_acct VALUES
+    ('A1', 202501, 100, 'alpha', [1], {'k': 1}, (2025, 1), '{"a":1}'),
+    ('A2', 202501, 200, 'beta', [2], {'k': 2}, (2025, 1), '{"a":2}'),
+    ('A1', 202502, 250, 'gamma', [3], {'k': 3}, (2025, 2), '{"a":3}'),
+    ('A2', 202502, 400, 'delta', [4], {'k': 4}, (2025, 2), '{"a":4}'),
+    ('A1', 202503, 550, 'eps', [5], {'k': 5}, (2025, 3), '{"a":5}'),
+    ('A3', 202503, 700, 'zeta', [6], {'k': 6}, (2025, 3), '{"a":6}')`);
+  db.exec("CREATE TABLE market.h5_sub_empty (lc LowCardinality(String), period UInt32, n Nullable(UInt32), d Date) ENGINE = Memory");
+  db.exec(`CREATE TABLE market.h5_sub_multi (
+    account_no String,
+    year UInt16,
+    quarter UInt8,
+    amount Int64
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.h5_sub_multi VALUES
+    ('A1', 2025, 3, 100),
+    ('A1', 2025, 4, 250),
+    ('A2', 2025, 4, 400),
+    ('A2', 2025, 3, 50)`);
+
+  const acct = tableRef("market", "h5_sub_acct", {
+    account_no: t.String,
+    period: t.UInt32,
+    balance: t.Int64,
+    lc_tag: t.LowCardinality(t.String),
+    arr: t.Array(t.UInt8),
+    mp: t.Map(t.String, t.UInt8),
+    tup: t.Tuple(t.UInt32, t.UInt32),
+    js: t.JSON,
+  });
+  const empty = tableRef("market", "h5_sub_empty", {
+    lc: t.LowCardinality(t.String),
+    period: t.UInt32,
+    n: t.Nullable(t.UInt32),
+    d: t.Date,
+  });
+  const multi = tableRef("market", "h5_sub_multi", {
+    account_no: t.String,
+    year: t.UInt16,
+    quarter: t.UInt8,
+    amount: t.Int64,
+  });
+
+  // 1. Exact #495 query + MergeTree PrimaryKey granule pruning via Frame.explain({ indexes: true }).
+  const q495 = acct
+    .filter((r) => [
+      r.period.eq(subquery(acct.agg((x) => ({ m: x.period.max() })))),
+      r.account_no.eq(param("n")),
+    ])
+    .select("account_no", "period", "balance")
+    .bind({ n: "A1" });
+  assert.deepEqual(db.run(q495), [{ account_no: "A1", period: "202503", balance: "550" }]);
+
+  const snap = snapshotOf([
+    {
+      ...table("market", "h5_sub_acct", [
+        ["account_no", "String"],
+        ["period", "UInt32"],
+        ["balance", "Int64"],
+        ["lc_tag", "LowCardinality(String)"],
+        ["arr", "Array(UInt8)"],
+        ["mp", "Map(String, UInt8)"],
+        ["tup", "Tuple(UInt32, UInt32)"],
+        ["js", "JSON"],
+      ]),
+      engine: "MergeTree",
+      sortingKey: ["period", "account_no"],
+      primaryKey: ["period", "account_no"],
+    },
+  ]);
+  const conn = await connect({ url: "http://engine.invalid", transport: db.transport(), snapshot: snap });
+  try {
+    const idxPlan = await conn.attach(q495).explain({ indexes: true });
+    const gMatch = /Granules:\s*(\d+)\/(\d+)/.exec(idxPlan);
+    assert.ok(gMatch && Number(gMatch[1]) < Number(gMatch[2]), `expected MergeTree PrimaryKey granule pruning in EXPLAIN:\n${idxPlan}`);
+  } finally {
+    await conn.disconnect();
+  }
+
+  // 2. Empty table 0-row subqueries (including LowCardinality(String) limit(1), agg, Nullable, Date) yield NULL cleanly without Code 125.
+  const qEmpty = acct
+    .filter((r) => r.account_no.eq("A1").and(r.period.eq(202503)))
+    .select((r) => ({
+      account_no: r.account_no,
+      empty_lc: subquery(empty.select("lc").limit(1)),
+      empty_u32: subquery(empty.agg((x) => ({ m: x.period.max() }))),
+      empty_nu32: subquery(empty.select("n").limit(1)),
+      empty_date: subquery(empty.select("d").limit(1)),
+    }));
+  assert.deepEqual(db.run(qEmpty), [
+    { account_no: "A1", empty_lc: null, empty_u32: null, empty_nu32: null, empty_date: null },
+  ]);
+
+  // 3. Populated LowCardinality limit(1) with total order, parameter/param.optional inside subquery, unique-key filter, and assign/window/sortBy/join.where.
+  const provedKeySub = acct
+    .groupBy(["period", "account_no"])
+    .agg((x) => ({ bal: x.balance.sum() }))
+    .filter((x) => [x.period.eq(202501), x.account_no.eq("A2")])
+    .select("bal");
+  const qRich = acct
+    .filter((r) => r.period.eq(202503))
+    .select((r) => ({
+      account_no: r.account_no,
+      top_lc: subquery(acct.sortBy("period", "account_no").select("lc_tag").limit(1)),
+      bound_inner: subquery(acct.filter((x) => x.account_no.eq(param("inner_n"))).agg((x) => ({ m: x.balance.max() }))),
+      opt_inner_on: subquery(acct.filter((x) => x.account_no.eq(param.optional("opt_n"))).agg((x) => ({ m: x.balance.min() }))),
+      unique_pinned: subquery(provedKeySub),
+      win_gap: r.balance.sub(subquery(acct.agg((x) => ({ m: x.balance.min() })))).sum().over({ by: r.period }),
+    }))
+    .bind({ inner_n: "A3", opt_n: "A1" })
+    .sortBy((r) => [r.account_no.asc(), r.bound_inner.desc()]);
+  assert.deepEqual(db.run(qRich), [
+    { account_no: "A1", top_lc: "alpha", bound_inner: "700", opt_inner_on: "100", unique_pinned: "200", win_gap: "1050" },
+    { account_no: "A3", top_lc: "alpha", bound_inner: "700", opt_inner_on: "100", unique_pinned: "200", win_gap: "1050" },
+  ]);
+
+  // Omitted param.optional inside subquery compiles and runs without error.
+  const qOptOff = acct
+    .filter((r) => r.period.eq(202501).and(r.account_no.eq("A1")))
+    .select(() => ({
+      m: subquery(acct.filter((x) => x.account_no.eq(param.optional("opt_n"))).agg((x) => ({ m: x.balance.min() }))),
+    }));
+  assert.deepEqual(db.run(qOptOff), [{ m: "100" }]);
+
+  // 4. Multi-column equality workaround: semiJoin on (year, quarter).
+  const latestYrQtr = multi.sortBy(desc("year"), desc("quarter")).select("year", "quarter").limit(1);
+  const latestMultiRows = db.run(
+    multi.semiJoin(latestYrQtr, { on: ["year", "quarter"] }).select("account_no", "year", "quarter", "amount").sortBy("account_no"),
+  );
+  assert.deepEqual(latestMultiRows, [
+    { account_no: "A1", year: "2025", quarter: "4", amount: "250" },
+    { account_no: "A2", year: "2025", quarter: "4", amount: "400" },
+  ]);
+
+  // 5. Refusals: E-LAW (>1 row / limit(2) / assumed-only unique), E-TYPE (2-col), E-CAPABILITY (Array, Map, Tuple, JSON, opaque).
+  const refusal = (run: () => unknown): ChdfError => {
+    try {
+      run();
+      assert.fail("expected ChdfError");
+    } catch (e) {
+      assert.ok(e instanceof ChdfError, String(e));
+      return e;
+    }
+  };
+  assert.equal(refusal(() => acct.filter((r) => r.period.eq(subquery(acct.select("period")))).sql()).code, "E-LAW");
+  assert.equal(refusal(() => acct.filter((r) => r.period.eq(subquery(acct.sortBy("period", "account_no").select("period").limit(2)))).sql()).code, "E-LAW");
+  assert.equal(
+    refusal(() =>
+      acct
+        .filter((r) =>
+          r.balance.eq(subquery(acct.expect(law.unique("period", "account_no"), { assume: true }).filter((x) => [x.period.eq(202501), x.account_no.eq("A2")]).select("balance"))),
+        )
+        .sql(),
+    ).code,
+    "E-LAW",
+  );
+  assert.equal(refusal(() => subquery(acct.select("account_no", "period") as never)).code, "E-TYPE");
+  for (const colName of ["arr", "mp", "tup", "js"] as const) {
+    assert.equal(refusal(() => acct.assign(() => ({ x: subquery(acct.select(colName).limit(1) as never) })).sql()).code, "E-CAPABILITY", colName);
+  }
+  const opq = tableRef("market", "h5_sub_opq", { pt: t.opaque("Point") });
+  assert.equal(refusal(() => acct.assign(() => ({ x: subquery(opq.select("pt").limit(1)) })).sql()).code, "E-CAPABILITY");
 });
 

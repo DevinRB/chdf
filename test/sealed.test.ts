@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { encodeArrowStream } from "../src/arrow.ts";
-import { catalog, ChdfError, law, param, sql, t, tableRef } from "../src/index.ts";
+import { catalog, ChdfError, law, param, sql, subquery, t, tableRef } from "../src/index.ts";
 import { runCli } from "../src/cli.ts";
 import { fromRows } from "../src/io.ts";
 import { pruneHashes, seal } from "../src/seal.ts";
@@ -579,9 +579,12 @@ test("§4.1 [fixture]: chdf pull degrades cleanly when ClickHouse denies system.
   }
 });
 
+let sharedSealDb: ReturnType<typeof engine> | undefined;
+const getSealDb = () => (sharedSealDb ??= engine("seal_emb"));
+
 test("§12.2 [fixture]: live ClickHouse execution of sealed queries (views DDL, direct, XML handlers gateway, options, relative time, and CLI pull/doctor)", async () => {
   // Always test baked-literal + relative-time + optional-param execution on embedded/configured engine.
-  const db = engine("seal_emb");
+  const db = getSealDb();
   db.exec(`CREATE TABLE seal_emb.items (
     id UInt32, status Enum8('open' = 1, 'closed' = 2), kind Enum8('bug' = 1, 'feature' = 2),
     ts DateTime64(3, 'UTC'), label String
@@ -2723,6 +2726,66 @@ test("L8 [fixture]: Wave G2 createSealedHandler enforces KILL QUERY on abort, ti
     () => createSealedHandler(sealed.serverArtifact, { url: "https://ch.internal.invalid", timeoutMs: -1 }),
     (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
   );
+});
+
+test("L8, L10 [fixture]: seal() targets handlers and endpoints cleanly with scalar subquery() and outer/inner parameters (§12.2, #495)", async () => {
+  const acct = tableRef("market", "seal_sub_acct", { account_no: t.String, period: t.UInt32, balance: t.Int64 });
+  const latest = acct
+    .filter((r) => r.account_no.eq(param("sub_acct")))
+    .agg((r) => ({ max_p: r.period.max() }));
+  const query = acct
+    .filter((r) => [r.period.eq(subquery(latest)), r.account_no.eq(param("acct"))])
+    .select("account_no", "period", "balance");
+
+  const handlersOut = seal({ latest_bal: query }, { target: "handlers", noAssumptions: true });
+  assert.match(handlersOut.serverArtifact, /SELECT maxOrNull\(/);
+  assert.match(handlersOut.serverArtifact, /sub_acct/);
+  assert.match(handlersOut.serverArtifact, /acct/);
+
+  const endpointsOut = seal({ latest_bal: query }, { target: "endpoints", noAssumptions: true });
+  const entry = endpointsOut.manifest.queries.find((q) => q.alias === "latest_bal")! as { readonly route?: string };
+  const route = entry.route!;
+
+  const db = getSealDb();
+  db.exec(`CREATE TABLE IF NOT EXISTS seal_emb.sub_acct (account_no String, period UInt32, balance Int64) ENGINE = Memory`);
+  db.exec("TRUNCATE TABLE seal_emb.sub_acct");
+  db.exec("INSERT INTO seal_emb.sub_acct VALUES ('A1', 202501, 100), ('A1', 202502, 250), ('A2', 202502, 400)");
+  const acctLive = tableRef("seal_emb", "sub_acct", { account_no: t.String, period: t.UInt32, balance: t.Int64 });
+  const liveQ = acctLive
+    .filter((r) => [
+      r.period.eq(subquery(acctLive.filter((x) => x.account_no.eq(param("sub_acct"))).agg((x) => ({ m: x.period.max() })))),
+      r.account_no.eq(param("acct")),
+    ])
+    .select("account_no", "period", "balance");
+  const liveEndpoints = seal({ latest_bal: liveQ }, { target: "endpoints", noAssumptions: true });
+  const liveHash = liveEndpoints.manifest.queries[0]!.hash;
+  const liveRoute = (liveEndpoints.manifest.queries[0]! as { readonly route: string }).route;
+
+  const capturedParams: Record<string, string>[] = [];
+  const handler = createSealedHandler(liveEndpoints.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    fetch: (async (input, init) => {
+      const u = new URL(String(input));
+      const bodyStr = typeof init?.body === "string" ? init.body : "";
+      const p: Record<string, string> = {};
+      for (const [k, v] of u.searchParams.entries()) {
+        if (k.startsWith("param_")) p[k.slice(6)] = v;
+      }
+      capturedParams.push(p);
+      const sqlNoFmt = bodyStr.replace(/\s+FORMAT\s+\S+\s*$/i, "");
+      const rows = db.query(sqlNoFmt, p);
+      return new Response(
+        JSON.stringify({ rows: rows.map((r) => [r["account_no"], Number(r["period"]), Number(r["balance"])]) }),
+        { status: 200 },
+      );
+    }) as typeof globalThis.fetch,
+  });
+
+  const resp = await handler(new Request(`https://app.example${liveRoute}?sub_acct=A1&acct=A2`));
+  assert.equal(resp.status, 200);
+  assert.deepEqual(capturedParams, [{ sub_acct: "A1", acct: "A2" }]);
+  assert.deepEqual(await resp.json(), { rows: [["A2", 202502, 400]] });
+  assert.ok(route.length > 0 && liveHash.length > 0);
 });
 
 

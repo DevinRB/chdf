@@ -195,6 +195,7 @@ function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set())
       return `${kind === "call" ? "fn" : "aggFn"}.${node["fn"]}(${args(...(node["args"] as Json[]).map((part) => ex(part)), params.length ? `params: ${ex(params)}` : undefined)})`;
     }
     case "raw": return `sql(${(node["parts"] as Json[]).map((part) => (typeof part === "string" ? quote(part) : ex(part))).join(", ")})`;
+    case "subquery": return `subquery(${chain(node["plan"] as Obj, false, d)})`;
     case "lambda": {
       const params = node["params"] as string[];
       return `(${params.join(", ")}) => ${ex(node["body"]!, new Set([...scope, ...params]))}`;
@@ -472,6 +473,11 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
           return { kind: "dictGet", dictionary: given[0]!.value, attribute: given[1]!.value, keys, ...opts };
         }
         case "sql": return { kind: "raw", parts: positional(given, "sql").map(json) };
+        case "subquery": {
+          const args = positional(given, "subquery");
+          if (args.length !== 1) return refuse("subquery() requires a single plan argument");
+          return { kind: "subquery", plan: plan(args[0]!) };
+        }
         default: return refuse(`unknown function ${text}`);
       }
     }

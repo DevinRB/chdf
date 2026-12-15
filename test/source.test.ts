@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as core from "../src/index.ts";
-import { ChdfError, canonicalize, lit, loadPlan, now, planHash, t, tableRef } from "../src/index.ts";
+import { ChdfError, canonicalize, lit, loadPlan, now, param, planHash, subquery, t, tableRef } from "../src/index.ts";
 import * as sourceEntry from "../src/source.ts";
 import { parseSource, toSource } from "../src/source.ts";
 import { bundleEntry } from "../tools/budgets.ts";
@@ -432,6 +432,25 @@ test("§5.1, §5.2, §5.4, S19, L8, L15 [fixture]: canonical source round-trips 
   assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, c3_src).sortBy(sym.asc().collate('en; DROP TABLE x'))", SAFE)), "E-IR");
   assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, c3_src).select(x: payload.jsonPath(path: 'a.1bad', type: 'Int64'))", SAFE)), "E-IR");
   assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, c3_src).select(x: pair.tupleAt(index: 0))", SAFE)), "E-IR");
+});
+
+test("§5.1, §5.4 [fixture]: toSource/parseSource and spec/source.ebnf round-trip scalar subquery() (#495)", () => {
+  const acct = tableRef("market", "acct_src", { account_no: t.String, period: t.UInt32, balance: t.Int64 });
+  const q = acct
+    .filter((r) => [r.period.eq(subquery(acct.agg((x) => ({ m: x.period.max() })))), r.account_no.eq(param("n"))])
+    .select("account_no", "period", "balance");
+  const src = toSource(q.toIR());
+  assert.ok(src.includes("subquery("), src);
+  assert.ok(grammarReads(src), `spec/source.ebnf rejected:\n${src}`);
+  assert.equal(roundTrip(q.toIR(), SAFE), undefined);
+  assert.equal(toSource(parseSource(src, SAFE)), src);
+
+  const qLimit = acct
+    .assign((r) => ({ top_bal: subquery(acct.sortBy("balance").select("balance").limit(1)) }))
+    .select("account_no", "top_bal");
+  const srcLimit = toSource(qLimit.toIR());
+  assert.ok(grammarReads(srcLimit), `spec/source.ebnf rejected:\n${srcLimit}`);
+  assert.equal(roundTrip(qLimit.toIR(), SAFE), undefined);
 });
 
 

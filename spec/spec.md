@@ -401,6 +401,8 @@ Semantics of each built-in group:
 
 To call a ClickHouse function outside this built-in list, use `fn.<name>` (§5.5), which emits a `call` node.
 
+**Scalar subqueries.** `subquery(frame)` embeds an uncorrelated single-column subplan (`Expr<T, true>`) wherever a scalar row expression is accepted (e.g., `r.period.eq(subquery(latest))`), preserving primary-key pruning on the outer scan. The subplan must project a single scalar column (`E-TYPE` otherwise; non-scalar `Array`/`Map`/`Tuple`/`JSON`/`opaque` outputs fail with `E-CAPABILITY`) and must be statically proved to return at most one row (`agg()` without group keys, `limit(0|1)`, or proved unique keys pinned by constant `eq` filters; otherwise `E-LAW`). Empty subqueries evaluate to `NULL`; multi-row equality filters should use `semiJoin(right, { on: [...] })`.
+
 ```ts
 import { connect, tableRef, ts } from "@chdf/chdf";
 
@@ -828,7 +830,7 @@ Four semantic rules (S1, S7, S10, S20) and law L7 share one definition of unique
 
 | Verdict | Source |
 | :-- | :-- |
-| proved | Keys cover the group keys of an underlying aggregation, `distinctValues`, `valueCounts`, `latestBy`, `limitBy(1, ...)`, or `distinct`, and no later verb can duplicate rows (same proof rule as `law.unique`, §8.3). |
+| proved | Keys cover the group keys of an underlying aggregation, `distinctValues`, `valueCounts`, `latestBy`, `limitBy(1, ...)`, or `distinct` (and ungrouped `agg()` or `limit(0|1)` proves the empty key set `[]`, backing scalar `subquery()`), and no later verb can duplicate rows (same proof rule as `law.unique`, §8.3). |
 | checked | `expect(law.unique(...), { check: true })`; or join `validate: true` (for the right side's keys). |
 | assumed | `expect(law.unique(...), { assume: true })`; annotated `tieBreakSeq` (for `(entityKeys, eventTime, tieBreakSeq)`); annotated `uniqueOrder` (for `(entityKeys, eventTime)`); annotated `uniqueKeys` (for `entityKeys`); `tieBreak: "unique"` on `asofJoin` (for join keys and time); or join `expect` of `1:1` or `m:1` (for the right side's keys). |
 

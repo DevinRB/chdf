@@ -1030,7 +1030,9 @@ export type ExprNode =
   /** `n` rows back when positive; forward when negative, which `checkCausal` reports. */
   | { readonly kind: "shift"; readonly arg: ExprNode; readonly n: number; readonly by: readonly ExprNode[]; readonly orderBy: readonly SortKey[] }
   /** The `sql` template: raw text interleaved with expressions. Always opaque. */
-  | { readonly kind: "raw"; readonly parts: readonly (RawSql | ExprNode)[] };
+  | { readonly kind: "raw"; readonly parts: readonly (RawSql | ExprNode)[] }
+  /** An uncorrelated scalar subquery proved to return at most one row (§5.1). */
+  | { readonly kind: "subquery"; readonly plan: PlanNode };
 
 export interface Bucket {
   readonly on: ExprNode;
@@ -2294,6 +2296,23 @@ export declare function coalesce<
   N2 extends boolean,
   const Rest extends readonly (Lit<NoInfer<T>> | Typed<K, Peer<NoInfer<T>>, boolean> | null)[],
 >(first: Lit<NoInfer<T>> | null, second: Typed<K, T, N2>, ...rest: Rest): Val<K, T, AndBool<N2, AllNull<Rest>>>;
+
+type IsSingleCol<S extends Schema> =
+  [keyof S & string] extends [never]
+    ? false
+    : true extends { readonly [P in keyof S & string]: [Exclude<keyof S & string, P>] extends [never] ? false : true }[keyof S & string]
+      ? false
+      : true;
+
+/** A frame whose static schema has a single column (or dynamic schema), accepted by `subquery()`. */
+export type SingleColFrame<S extends Schema = Schema> =
+  (Frame<S> | LocalFrame<S>) & (IsSingleCol<S> extends true ? unknown : never);
+
+/** Value type of a single-column frame's column. */
+export type SingleColType<S extends Schema> = S[keyof S & string]["dtype"];
+
+/** Embed an uncorrelated single-column scalar subquery proved to return at most one row (NULL when empty). */
+export declare function subquery<S extends Schema>(frame: SingleColFrame<S>): Expr<SingleColType<S>, true>;
 
 /** Maximum value across two or more ordered expressions or literals; propagates NULL and float NaN. */
 export declare function greatest<

@@ -21,6 +21,7 @@ import {
   rank,
   rowNumber,
   sql,
+  subquery,
   t,
   tableRef,
   toSource,
@@ -648,4 +649,12 @@ test("R2, §8.1, §8.2 [fixture]: explode() propagates causal taint and checkCau
     .assign((r) => ({ futTags: r.tags.shift(-1, { by: r.sym, orderBy: ["ts", "seq"] }) }))
     .explode("futTags", { as: "ft" });
   assert.equal(taintedExplode.checkCausal().ok, false, "explode of lookahead-tainted array stays non-causal");
+});
+
+test("R2, §8.2 [fixture]: checkCausal inspects subquery() subplans and flags whole-sample leakage (#495)", () => {
+  const tCausal = tradesBase.withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", knownAt: { column: "known_at" } });
+  const leakFilter = tCausal.filter((r) => r.px.gt(subquery(tCausal.agg((x) => ({ m: x.px.mean() })))));
+  const res = leakFilter.checkCausal();
+  assert.equal(res.ok, false);
+  assert.ok(res.violations.length >= 1, JSON.stringify(res.violations));
 });

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Ledger, Roles, TableRoles } from "../spec/contracts.ts";
-import { ChdfError, canonicalize, catalog, denseRank, law, loadPlan, rank, rowNumber, t } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, denseRank, law, loadPlan, rank, rowNumber, subquery, t } from "../src/index.ts";
 import { snapshot, tablesOf } from "./roles.ts";
 
 const NONE: TableRoles = { inferred: {}, annotated: {} };
@@ -425,5 +425,48 @@ test("§8.4 [fixture]: groupBy() preserves upstream unique key subsets and pinne
   // Pinned column on right side of join eliminates A-FANOUT when join key + pinned column cover unique key.
   const pinnedRight = quotes.expect(law.unique("sym", "ts"), { assume: true }).filter((r: any) => r.ts.eq("2026-01-01T00:00:00Z"));
   assert.deepEqual(trades.leftJoin(pinnedRight, { on: "sym", suffix: "_q" }).advise().filter((a: { code: string }) => a.code === "A-FANOUT"), []);
+});
+
+test("L7 [fixture]: subquery() accepts ungrouped agg(), limit(0|1), and pinned unique keys while refusing multi-row subplans with E-LAW (§8.4, #495)", () => {
+  const { trades } = tables(SEQUENCED);
+  assert.equal(compiled(trades.filter((r: any) => r.px.eq(subquery(trades.agg((x: any) => ({ m: x.px.max() })))))), "SQL");
+  assert.equal(compiled(trades.filter((r: any) => r.sym.eq(subquery(trades.sortBy("ts", "seq").select("sym").limit(1))))), "SQL");
+  assert.equal(compiled(trades.filter((r: any) => r.sym.eq(subquery(trades.select("sym").limit(0))))), "SQL");
+  assert.equal(
+    compiled(
+      trades.filter((r: any) =>
+        r.px.eq(
+          subquery(
+            trades
+              .groupBy(["sym", "ts"])
+              .agg((x: any) => ({ m: x.px.max() }))
+              .filter((x: any) => [x.sym.eq("AAPL"), x.ts.eq("2026-01-01T00:00:00Z")])
+              .select("m"),
+          ),
+        ),
+      ),
+    ),
+    "SQL",
+  );
+  assert.equal(
+    compiled(trades.filter((r: any) => r.sym.eq(subquery(trades.select("sym").distinct().filter((x: any) => x.sym.eq("AAPL")))))),
+    "SQL",
+  );
+
+  // Unproved multi-row, limit(2), grouped agg, partially pinned, or assumed-only unique key subplans fail with E-LAW.
+  assert.equal(compiled(trades.filter((r: any) => r.px.eq(subquery(trades.select("px"))))), "E-LAW");
+  assert.equal(compiled(trades.filter((r: any) => r.px.eq(subquery(trades.sortBy("ts", "seq").select("px").limit(2))))), "E-LAW");
+  assert.equal(compiled(trades.filter((r: any) => r.px.eq(subquery(trades.groupBy("sym").agg((x: any) => ({ m: x.px.max() })).select("m"))))), "E-LAW");
+  assert.equal(compiled(trades.filter((r: any) => r.px.eq(subquery(trades.groupBy(["sym", "ts"]).agg((x: any) => ({ m: x.px.max() })).filter((x: any) => x.sym.eq("AAPL")).select("m"))))), "E-LAW");
+  assert.equal(compiled(trades.filter((r: any) => r.px.eq(subquery(trades.expect(law.unique("sym"), { assume: true }).filter((x: any) => x.sym.eq("AAPL")).select("px"))))), "E-LAW");
+
+  // 2-column frames fail with E-TYPE.
+  assert.equal(refusal(() => subquery(trades.select("sym", "px") as never))?.code, "E-TYPE");
+
+  // Unproved assumption inside an otherwise valid subquery propagates into the outer ledger.
+  const assumed = trades.filter((r: any) =>
+    r.px.eq(subquery(trades.expect(law.unique("sym"), { assume: true }).agg((x: any) => ({ m: x.px.max() })))),
+  );
+  assert.ok(assumed.ledger().entries.some((e: { verdict: string }) => e.verdict === "assumed"));
 });
 

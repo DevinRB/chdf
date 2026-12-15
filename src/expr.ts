@@ -7,8 +7,10 @@ import { BUILTINS, LAMBDAS, commonBuiltInType, resolveDtParseTargetRt } from "./
 import { collationName, dictName, exprDictionaries, fnName, ident, illFormed, jsonPathName, paramName, resolveDictionary, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
 import { fail, nearest, notYet } from "./errors.ts";
 import { INSPECT, formatExprSummary } from "./format.ts";
+import type { PlanNode } from "./plan.ts";
+import { frameData, localFrameData, registerLocalSubquery, registerSubqueryFrame } from "./semantics.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
-import { ANY, BOOL, DATE_DIFF_UNITS, DAY, FLOAT, SCALAR_LIT, TIME_DIFF_UNITS, UINT64, absoluteType, arithmeticType, arrayOf, bucketRt, castOneSide, comparable, isBool, isNumeric, magnitude, negatedType, nullable, numbers, powerType, quotientType, sumType, t, tzName, widenedType, zoneOf, type RType, type TimeDiffUnit, type TypeSpecImpl } from "./types.ts";
+import { ANY, BOOL, DATE_DIFF_UNITS, DAY, FLOAT, SCALAR_LIT, TIME_DIFF_UNITS, UINT64, absoluteType, arithmeticType, arrayOf, bucketRt, castOneSide, comparable, isBool, isNumeric, magnitude, negatedType, nullable, numbers, powerType, quotientType, sumType, t, tzName, zoneOf, widenedType, type RType, type TimeDiffUnit, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration, type Canonical } from "./value.ts";
 
 export type Grain = "row" | "agg";
@@ -142,7 +144,9 @@ export type Node =
   /** A server function chdf does not list (§5.5): `fn.<name>`, and `aggFn.<name>` as `aggCall`. No builder writes `params`. */
   | { readonly kind: "call" | "aggCall"; readonly fn: string; readonly params: readonly Node[]; readonly args: readonly Node[] }
   /** The `sql` template: the program's own text, and an expression wherever it interpolated one (§5.5). */
-  | { readonly kind: "raw"; readonly parts: readonly (string | Node)[] };
+  | { readonly kind: "raw"; readonly parts: readonly (string | Node)[] }
+  /** An uncorrelated scalar subquery proved to return at most one row (§5.1). */
+  | { readonly kind: "subquery"; readonly plan: PlanNode };
 
 /** `param("side")`: a parameter that takes its type from the column beside it (S25). */
 export class Placeholder {
@@ -312,7 +316,7 @@ export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: reado
   const enter = (value: unknown, set: (made: unknown) => void): void => {
     if (value === null || typeof value !== "object") return set(value);
     const node = value as { kind?: string; kernel?: string; options?: Options };
-    if (node.kind === "lambda") return set(value);
+    if (node.kind === "lambda" || node.kind === "subquery") return set(value);
     if (node.kind === "agg") return set(keys.length && (ORDERED.test(node.kernel!) || RANKED.test(node.kernel!)) && node.options!.orderBy === undefined ? freeze({ ...node, options: freeze({ ...node.options, orderBy: keys }) }) : value);
     // Ordered windows (`cum`, `roll`) take default orderBy/on from eventTime/tieBreakSeq and default by from entityKeys when omitted (§8.5, decision 0090).
     const scope = (node as { scope?: Scope }).scope;
@@ -535,6 +539,7 @@ function rename(root: unknown, level: number, names: ReadonlyMap<object, Node>, 
   const enter = (value: unknown, at: number, scope: ReadonlyMap<object, Node>, set: (made: unknown) => void): void => {
     if (value === null || typeof value !== "object" || CLOSED.has(value)) return set(value);
     const node = value as Record<string, unknown>;
+    if (node["kind"] === "subquery") return set(value);
     if (node["kind"] === "var") return set(scope.get(value) ?? fail("E-TYPE", `${what} references ${outside}.`, { suggestion: "Use the element parameter only inside the callback that defines it." }));
     if (node["kind"] === "lambda") {
       const vars = BINDS.get(value) ?? [];
@@ -616,6 +621,10 @@ export function misplaced(root: unknown, level = 0): string | undefined {
       continue;
     }
     if (at > level && OVER_ROWS.includes(value["kind"] as string)) return "reduction, window scope, or shift cannot appear inside an arr.map or arr.filter callback";
+    if (value["kind"] === "subquery") {
+      todo.push(value["plan"], 0, false);
+      continue;
+    }
     // The function of `arr.map` and `arr.filter` is the second of its `args`, and the one place a lambda stands.
     const takes = value["kind"] === "builtin" && LAMBDAS.includes(value["name"] as string);
     const entries = takes ? (value["args"] as unknown[]) : Array.isArray(value) ? value : Object.values(value);
@@ -2151,6 +2160,36 @@ export function coalesce(...args: readonly unknown[]): Ex { return multiBuiltin(
 export function greatest(...args: readonly unknown[]): Ex { return multiBuiltin("greatest", args); }
 export function least(...args: readonly unknown[]): Ex { return multiBuiltin("least", args); }
 
+const LOCAL_SUBQUERY_PLAN = freeze({ kind: "inline", param: "_chdf_local_subquery", columns: freeze([]) }) as unknown as PlanNode;
+
+/** Build an uncorrelated scalar subquery node from a single-column Frame or LocalFrame. */
+export function subqueryImpl(frame: unknown): Ex {
+  const fd = frameData(frame);
+  if (fd) {
+    if (fd.cols.length !== 0 && fd.cols.length !== 1) {
+      fail("E-TYPE", `subquery() requires a single-column frame, got ${fd.cols.length} columns.`, {
+        suggestion: "Select a single column or single aggregate measure before calling subquery(); for multi-column key filters use semiJoin().",
+      });
+    }
+    const rt = fd.cols.length === 1 ? nullable(fd.cols[0]!.rt as RType, true) : ANY;
+    const node: Node = freeze({ kind: "subquery", plan: fd.node as PlanNode });
+    registerSubqueryFrame(node, frame);
+    return new Ex(node, "row", rt, false);
+  }
+  const ld = localFrameData(frame);
+  if (ld) {
+    if (ld.cols.length !== 1) {
+      fail("E-TYPE", `subquery() requires a single-column frame, got ${ld.cols.length} columns.`, {
+        suggestion: "Select a single column or single aggregate measure before calling subquery(); for multi-column key filters use semiJoin().",
+      });
+    }
+    const node: Node = freeze({ kind: "subquery", plan: LOCAL_SUBQUERY_PLAN });
+    registerLocalSubquery(node, frame as object);
+    return new Ex(node, "row", nullable(ld.cols[0]!.rt as RType, true), false);
+  }
+  return fail("E-TYPE", "subquery() requires a single-column Frame or LocalFrame.");
+}
+
 /** The first rank in an expression, or nothing. A loop, so depth costs no stack (L13). */
 export function rankIn(root: Node): string | undefined {
   const todo: unknown[] = [root];
@@ -2158,6 +2197,7 @@ export function rankIn(root: Node): string | undefined {
     const value = todo.pop();
     if (value === null || typeof value !== "object") continue;
     const node = value as { kind?: string; kernel?: string };
+    if (node.kind === "subquery") continue;
     if (node.kind === "agg" && RANKED.test(node.kernel!)) return node.kernel;
     todo.push(...Object.values(value));
   }

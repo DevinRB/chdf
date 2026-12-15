@@ -18,7 +18,7 @@ import { attachErrorLocation, ChdfError, fail, fixFor, nearest, notYet } from ".
 import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, count, noNaN, nodeType, nthValue, ranking, rawFrom, serverCall, stringTest, when, widenedType, zoneOf, type Grain, type Node } from "./expr.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
-import { asofPicksUnique, ledgerOf, limitByTotal, limitTotal, meets, picksUnique } from "./evidence.ts";
+import { asofPicksUnique, atMostOneRow, ledgerOf, limitByTotal, limitTotal, meets, picksUnique, type Proof } from "./evidence.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf, runWithBinderLocation } from "./frame.ts";
 import { bareKeyCol, extractRefs } from "./infer.ts";
 import { described, observed, scanOrigins, stepOrigins } from "./info.ts";
@@ -41,7 +41,7 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|explode|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|dictGet|lambda|var|agg|shift|call|aggCall|raw)$/;
+const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|explode|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|dictGet|subquery|lambda|var|agg|shift|call|aggCall|raw)$/;
 const DAY = 86_400_000_000_000n;
 const INT64_MAX = 9_223_372_036_854_775_807n;
 const INT128_MAX = (1n << 127n) - 1n;
@@ -230,6 +230,9 @@ function compiles(root: PlanNode, first = false, uniqueOrdered?: ReadonlySet<Nod
       const args = (value as Extract<Node, { kind: "builtin" }>).args;
       const argsPlace = stepPlace(place, "args");
       for (let i = 0; i < args.length; i++) todo.push({ val: args[i]!, verb, place: stepPlace(argsPlace, i) });
+    } else if (node.kind === "subquery") {
+      const sq = value as Extract<Node, { kind: "subquery" }>;
+      todo.push({ val: sq.plan, verb: chainLength(sq.plan) - 1, place: stepPlace(place, "plan") });
     } else if (ordered || node.kind === "agg" || node.kind === "window") {
       pushTrackedExpr(value as Node, verb, place, todo);
     } else if (Array.isArray(value)) {
@@ -283,6 +286,11 @@ function placesWindows(root: PlanNode): void {
       attachErrorLocation(err, verb, placePath(place));
       throw err;
     }
+    if (node.kind === "subquery") {
+      const sq = value as Extract<Node, { kind: "subquery" }>;
+      todo.push({ val: sq.plan, where: "a plan", verb: chainLength(sq.plan) - 1, place: stepPlace(place, "plan") });
+      continue;
+    }
     if (node.kind === "union") {
       const inputs = (value as Extract<PlanNode, { kind: "union" }>).inputs;
       const inputsPlace = stepPlace(place, "inputs");
@@ -332,6 +340,10 @@ export function missingLowerings(input: PlanNode | { readonly root: PlanNode }):
       if (node.kind !== "agg") {
         if (seen.get(value) === where) continue;
         seen.set(value, where);
+      }
+      if (node.kind === "subquery") {
+        for (const reason of missingLowerings((value as Extract<Node, { kind: "subquery" }>).plan)) record(reason);
+        continue;
       }
       if (node.kind === "window") {
         if (!WINDOW_PLACES.has(where)) record(`Compiling a window in ${where}`);
@@ -414,6 +426,7 @@ function leavesOf(node: Node, found: Node[] = []): Node[] {
     const value = todo.pop();
     if (value === null || typeof value !== "object") continue;
     const one = value as { kind?: string };
+    if (one.kind === "subquery") continue;
     if (one.kind === "agg" || one.kind === "aggCall") found.push(one as Node);
     else for (const part of Object.values(value)) todo.push(part);
   }
@@ -476,6 +489,8 @@ class Binder {
   readonly fallbackTieBreak = new Set<PlanNode>();
   /** Order-dependent agg nodes whose empty orderBy was proved total by partition uniqueness alone (S1, §8.4). */
   readonly uniqueOrdered = new Set<Node>();
+  /** Subquery frame proofs captured during Pass 1 binding so loaded plans retain subquery ledger/laws. */
+  readonly subProofs: Proof[] = [];
   readonly #sources: ReadonlyMap<string, readonly Col[]>;
   readonly #advice: Advisory[] | undefined;
   /** The columns of each side of the join whose condition is being bound (spec §5.1). */
@@ -807,6 +822,32 @@ class Binder {
         const checked = checkDictLookup(node.dictionary, node.attribute, keyExs, defEx, node.orNull === true, [[dict]]);
         this.dicts.set(node, { fullName: checked.fullName, attrRt: checked.attrRt, keyRts: checked.keyRts });
         return checked.ex;
+      }
+      case "subquery": {
+        const savedSides = this.#sides;
+        this.#sides = undefined;
+        let sub: Fr;
+        try {
+          sub = this.#at(["plan"], () => this.frame(node.plan, this.#place));
+        } finally {
+          this.#sides = savedSides;
+        }
+        if (sub.cols.length !== 1) {
+          fail("E-TYPE", `subquery() requires a single-column frame, got ${sub.cols.length} columns.`, {
+            suggestion: "Select a single column or single aggregate measure before calling subquery(); for multi-column key filters use semiJoin().",
+          });
+        }
+        const subProof = proofOf(sub);
+        if (subProof.refused) throw subProof.refused;
+        if (!atMostOneRow(subProof, factsOf(sub))) {
+          fail("E-LAW", "subquery() requires a frame proved to return at most one row (ungrouped agg(), limit(1), or unique key pinned by constant equality).");
+        }
+        this.subProofs.push(subProof);
+        const col = sub.cols[0]!;
+        if (col.rt.kind !== "any" && !/^(bool|int|float|decimal|string|enum|date|time|uuid|ip)$/.test(col.rt.kind)) {
+          return notYet(`Compiling subquery() returning non-scalar ${col.rt.text || col.rt.kind}`, "ClickHouse scalar subqueries wrap empty results in Nullable(), which is unsupported for Array, Map, Tuple, JSON, and opaque types; use semiJoin() for multi-column filtering.");
+        }
+        return new Ex(node, "row", nullable(col.rt, true), false);
       }
       case "builtin": {
         const bindFn = BUILTIN_BIND[node.name as Builtin];
@@ -1484,8 +1525,29 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
   const binder = new Binder(sources, advice, extraDicts);
   const frame = runWithBinderLocation(() => binder.frame(root));
   // An order that is not total, a law that is not proved (spec §8.3, §8.4); then what has no lowering yet, by name.
-  const proof = proofOf(frame);
-  if (proof.refused) throw proof.refused;
+  const rawProof = proofOf(frame);
+  if (rawProof.refused) throw rawProof.refused;
+  let proof = rawProof;
+  if (binder.subProofs.length) {
+    const laws = [...rawProof.laws];
+    const entries = [...rawProof.entries];
+    const seenLaws = new Set(laws.map((l) => `${canonicalText(l.law)}\0${l.verdict}`));
+    for (const sp of binder.subProofs) {
+      for (const { verb: _verb, ...law } of sp.laws) {
+        const k = `${canonicalText(law.law)}\0${law.verdict}`;
+        if (!seenLaws.has(k)) {
+          seenLaws.add(k);
+          laws.push(law);
+        }
+      }
+      for (const { verb: _verb, ...entry } of sp.entries) {
+        if (!entries.some((one) => one.verdict === entry.verdict && one.source === entry.source && one.what === entry.what)) {
+          entries.push(entry);
+        }
+      }
+    }
+    proof = Object.freeze({ ...rawProof, laws: Object.freeze(laws), entries: Object.freeze(entries) });
+  }
   compiles(root, false, binder.uniqueOrdered);
   const { cols } = frame;
   const { user } = binder;
@@ -1582,6 +1644,7 @@ function exprHasKind(root: Node, predicate: (obj: Record<string, unknown>) => bo
     }
     const obj = cur as Record<string, unknown>;
     if (predicate(obj)) return true;
+    if (obj["kind"] === "subquery") continue;
     for (const v of Object.values(obj)) if (v !== null && typeof v === "object") stack.push(v);
   }
   return false;
@@ -1616,7 +1679,9 @@ function advisePlan(
   omitted: ReadonlySet<string>,
   flagged: ReadonlySet<string>,
   seen: Seen,
+  visitedSub: WeakSet<PlanNode> = new WeakSet(),
 ): void {
+  visitedSub.add(root);
   const order: PlanNode[] = [];
   const stack: PlanNode[] = [root];
   while (stack.length) {
@@ -1884,6 +1949,56 @@ function advisePlan(
     return Boolean(desc && (desc.sortingKey.length > 0 || desc.rows !== undefined));
   });
   if (needsPass2Advice) adviseScansAndJoins(root, sources, advice, omitted, flagged, seen);
+
+  const subplans: PlanNode[] = [];
+  for (const node of order) exprSubplans(node, subplans);
+  for (const sp of subplans) {
+    if (!visitedSub.has(sp)) advisePlan(sp, sources, advice, omitted, flagged, seen, visitedSub);
+  }
+}
+
+function exprSubplans(node: PlanNode, out: PlanNode[]): void {
+  const roots: unknown[] = [];
+  switch (node.kind) {
+    case "filter":
+      for (const p of node.predicates) roots.push(p);
+      break;
+    case "project":
+      for (const [, e] of node.exprs) roots.push(e);
+      break;
+    case "aggregate":
+      for (const [, k] of node.keys) roots.push(k);
+      for (const [, m] of node.measures) roots.push(m);
+      break;
+    case "sort":
+      for (const k of node.keys) roots.push(k.expr);
+      break;
+    case "latestBy":
+      for (const k of node.key) roots.push(k);
+      for (const k of node.orderBy) roots.push(k.expr);
+      break;
+    case "join":
+      for (const w of node.where) roots.push(w);
+      break;
+    case "asofJoin":
+      if (node.validate) roots.push(node.validate.valid);
+      for (const k of node.tieBreak) if (typeof k !== "string") roots.push(k.expr);
+      break;
+  }
+  while (roots.length) {
+    const cur = roots.pop();
+    if (cur === null || typeof cur !== "object") continue;
+    if (Array.isArray(cur)) {
+      for (let i = 0; i < cur.length; i++) roots.push(cur[i]);
+      continue;
+    }
+    const obj = cur as Record<string, unknown>;
+    if (obj["kind"] === "subquery") {
+      out.push(obj["plan"] as PlanNode);
+      continue;
+    }
+    for (const v of Object.values(obj)) if (v !== null && typeof v === "object") roots.push(v);
+  }
 }
 
 const KEY_EXPAND_MAX = 64;
@@ -1904,6 +2019,7 @@ function substituteCols(root: Node, mapping: ReadonlyMap<string, Node>): Node {
     if (value === null || typeof value !== "object" || budget <= 0) return value;
     if (Array.isArray(value)) return value.map(copy);
     const obj = value as Record<string, unknown>;
+    if (obj["kind"] === "subquery") return value;
     if (obj["kind"] === "col" && !obj["side"] && mapping.has(obj["name"] as string)) {
       budget--;
       return mapping.get(obj["name"] as string)!;
@@ -2008,6 +2124,7 @@ function exprCols(root: unknown, out: Set<string>, side?: "left" | "right"): voi
       continue;
     }
     const obj = cur as Record<string, unknown>;
+    if (obj["kind"] === "subquery") continue;
     if (obj["kind"] === "col" && (side ? obj["side"] === side : !obj["side"])) {
       out.add(obj["name"] as string);
       continue;
@@ -2619,6 +2736,7 @@ function failable(root: Node, typeOf: (part: Node) => RType | null | undefined):
     if (value === null || typeof value !== "object" || seen.has(value)) continue;
     seen.add(value);
     const node = value as Node & { kind: string; op?: string; lhs?: Node; rhs?: Node; arg?: Node; to?: string; kernel?: string; args?: readonly Node[] };
+    if (node.kind === "subquery") return true;
     if (node.kind === "decimalDiv") return true;
     // A sum, a difference or a product with a decimal on either side and no float is a decimal (S13).
     if (node.kind === "bin" && /^(ADD|SUB|MUL)$/.test(node.op!) && (typeOf(node)?.kind ?? "decimal") === "decimal") return true;

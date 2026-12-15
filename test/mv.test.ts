@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { build } from "esbuild";
 import { Engine } from "../dogfood/engine.ts";
 import { runCli } from "../src/cli.ts";
-import { ago, catalog, ChdfError, count, createModel, param, sql, t, tableRef } from "../src/index.ts";
+import { ago, catalog, ChdfError, count, createModel, param, sql, subquery, t, tableRef } from "../src/index.ts";
 import { seal, synthesizeMv } from "../src/seal.ts";
 import { verifyManifest, verifyManifestSignature } from "../src/sealed.ts";
 
@@ -569,4 +569,13 @@ test("§3.2, L10 [fixture]: src/mv.ts is isolated to chdf/seal (+0 B in core and
   const sealOut = sealRes.metafile.outputs[Object.keys(sealRes.metafile.outputs)[0]!]!;
   const nodeImports = sealOut.imports.filter((i) => i.path.startsWith("node:"));
   assert.equal(nodeImports.length, 0, `src/seal.ts must not import node:*: ${nodeImports.map((i) => i.path).join(", ")}`);
+});
+
+test("§5.1, §12.5 [fixture]: synthesizeMv rejects scalar subquery() with E-CAPABILITY (#495)", () => {
+  const tbl = tableRef("mkt", "mv_sub_t", { k: t.String, p: t.UInt32, v: t.Int64 });
+  const q = tbl
+    .filter((r) => r.p.eq(subquery(tbl.agg((x) => ({ m: x.p.max() })))))
+    .groupBy("k", { dropNull: true })
+    .agg((r) => ({ s: r.v.sum() }));
+  assert.equal(refusal(() => synthesizeMv(q)).code, "E-CAPABILITY");
 });
