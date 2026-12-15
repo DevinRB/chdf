@@ -399,7 +399,7 @@ test("S4, S14 [fixture]: keyless agg() with foldable compound reduction comparis
         lnv: r.qty.sum().add(1).ln(),
       }));
       const qAggFn = cat.db.market[tblName].agg((r: any) => ({
-        af: aggFn.sumOrNull(r.qty).as(t.Nullable(t.Int64)).fillNull(0n).gt(7).and(aggFn.sumOrNull(r.qty).as(t.Nullable(t.Int64)).fillNull(0n).lt(0)),
+        af: aggFn.sumOrNull!(r.qty).as(t.Nullable(t.Int64)).fillNull(0n).gt(7).and(aggFn.sumOrNull!(r.qty).as(t.Nullable(t.Int64)).fillNull(0n).lt(0)),
         cnt: aggFn.count(r.qty).as(t.UInt64).gt(7).and(aggFn.count(r.qty).as(t.UInt64).lt(0)),
       }));
       return { row: db.run(q), aggFnRow: db.run(qAggFn) };
