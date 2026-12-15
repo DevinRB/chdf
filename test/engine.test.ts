@@ -399,7 +399,8 @@ test("S4, S14 [fixture]: keyless agg() with foldable compound reduction comparis
         lnv: r.qty.sum().add(1).ln(),
       }));
       const qAggFn = cat.db.market[tblName].agg((r: any) => ({
-        af: aggFn.sum(r.qty).as(t.Int64).gt(7).and(aggFn.sum(r.qty).as(t.Int64).lt(0)),
+        af: aggFn.sumOrNull(r.qty).as(t.Nullable(t.Int64)).fillNull(0n).gt(7).and(aggFn.sumOrNull(r.qty).as(t.Nullable(t.Int64)).fillNull(0n).lt(0)),
+        cnt: aggFn.count(r.qty).as(t.UInt64).gt(7).and(aggFn.count(r.qty).as(t.UInt64).lt(0)),
       }));
       return { row: db.run(q), aggFnRow: db.run(qAggFn) };
     };
@@ -419,7 +420,7 @@ test("S4, S14 [fixture]: keyless agg() with foldable compound reduction comparis
     assert.equal(pop.row[0]!["asF"], "11");
     assert.equal(pop.row[0]!["rnd"], "20");
     assert.ok(Math.abs(Number(pop.row[0]!["lnv"]) - Math.log(11)) < 1e-6);
-    assert.deepEqual(pop.aggFnRow, [{ af: "false" }]);
+    assert.deepEqual(pop.aggFnRow, [{ af: "false", cnt: "false" }]);
 
     const emp = runAll("agg159_empty");
     assert.equal(emp.row.length, 1);
@@ -436,7 +437,7 @@ test("S4, S14 [fixture]: keyless agg() with foldable compound reduction comparis
     assert.equal(emp.row[0]!["asF"], "1");
     assert.equal(emp.row[0]!["rnd"], "1.2");
     assert.equal(emp.row[0]!["lnv"], "0");
-    assert.deepEqual(emp.aggFnRow, [{ af: "false" }]);
+    assert.deepEqual(emp.aggFnRow, [{ af: "false", cnt: "false" }]);
   } finally {
     db.exec("DROP TABLE IF EXISTS market.agg159_pop");
     db.exec("DROP TABLE IF EXISTS market.agg159_empty");
