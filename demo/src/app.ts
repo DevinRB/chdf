@@ -103,6 +103,7 @@ const SHORTCUT_AVAILABLE = IS_MAC ? "⌘K" : "Ctrl+K";
 const SHORTCUT_RUN = IS_MAC ? "⌘↵" : "Ctrl+↵";
 
 const STORAGE_THEME_KEY = "chdf.playground.theme";
+const STORAGE_VP_THEME_KEY = "vitepress-theme-appearance";
 const STORAGE_DONE_KEY = "chdf.playground.completedLessons";
 
 const playgroundSnapshot = playgroundSnapshotRaw as unknown as CatalogSnapshot;
@@ -179,6 +180,26 @@ function writeStorage(key: string, value: string): void {
   } catch {
     // Ignore storage quota or private-mode restrictions
   }
+}
+
+function readInitialTheme(): "light" | "dark" {
+  const pg = readStorage(STORAGE_THEME_KEY);
+  if (pg === "dark" || pg === "light") return pg;
+  const vp = readStorage(STORAGE_VP_THEME_KEY);
+  if (vp === "dark") return "dark";
+  if (vp === "light") return "light";
+  if (vp === "auto" && typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches) {
+    return "dark";
+  }
+  return "light";
+}
+
+function resolveDocsHref(): string {
+  if (typeof window === "undefined") return "https://devinrb.github.io/chdf/";
+  const path = window.location.pathname;
+  if (/\/play\/(?:index\.html)?$/.test(path)) return "../";
+  if (/\/play$/.test(path)) return "./";
+  return "https://devinrb.github.io/chdf/";
 }
 
 function isLocalHttpOrigin(): boolean {
@@ -715,7 +736,7 @@ class PlaygroundApp {
   #editor!: PlaygroundEditor;
 
   // UI state
-  #theme: "light" | "dark" = readStorage(STORAGE_THEME_KEY) === "dark" ? "dark" : "light";
+  #theme: "light" | "dark" = readInitialTheme();
   #mode: AppMode = "walkthrough";
   #railSubTab: RailSubTab = "guide";
   #railCollapsed = false;
@@ -813,6 +834,21 @@ class PlaygroundApp {
     window.addEventListener("hashchange", () => {
       this.#loadFromLocationHash();
     });
+    const syncExternalTheme = (): void => {
+      const next = readInitialTheme();
+      if (next !== this.#theme) {
+        this.#theme = next;
+        const themeBtn = this.#elTopbar?.querySelector<HTMLButtonElement>("#theme-toggle");
+        if (themeBtn) themeBtn.textContent = this.#theme === "dark" ? "Light" : "Dark";
+        this.#applyTheme();
+      }
+    };
+    window.addEventListener("pageshow", syncExternalTheme);
+    window.addEventListener("storage", (ev) => {
+      if (ev.key === STORAGE_THEME_KEY || ev.key === STORAGE_VP_THEME_KEY) {
+        syncExternalTheme();
+      }
+    });
     this.#exposeDebugHook();
     this.#exposeDevToolsConsole();
   }
@@ -908,13 +944,17 @@ class PlaygroundApp {
 
   #buildShell(): void {
     const canProxy = isLocalHttpOrigin();
+    const docsHref = resolveDocsHref();
+    const docsExternal = docsHref.startsWith("https://") ? ' target="_blank" rel="noopener noreferrer"' : "";
     this.#root.innerHTML = `
       <header class="topbar" id="topbar">
         <button class="btn btn-ghost icon-btn" id="rail-toggle-btn" title="Toggle sidebar" aria-label="Toggle sidebar">☰</button>
-        <div class="brand">
+        <a class="brand" href="${escHtml(docsHref)}"${docsExternal} title="chdf documentation">
           <span class="brand-name">chdf</span>
           <span class="brand-version">${CHDF_VERSION}</span>
-        </div>
+        </a>
+        <span class="topbar-dot" aria-hidden="true">·</span>
+        <a class="link-btn" data-testid="docs-link" href="${escHtml(docsHref)}"${docsExternal} title="chdf Guide &amp; API Reference">Docs</a>
         <span class="topbar-dot" aria-hidden="true">·</span>
         <div class="inline-switch" role="group" aria-label="Workspace mode">
           <button type="button" data-testid="mode-walkthrough" id="mode-walkthrough" aria-pressed="true">Walkthrough</button>
@@ -1194,6 +1234,7 @@ class PlaygroundApp {
     themeBtn.addEventListener("click", () => {
       this.#theme = this.#theme === "light" ? "dark" : "light";
       writeStorage(STORAGE_THEME_KEY, this.#theme);
+      writeStorage(STORAGE_VP_THEME_KEY, this.#theme);
       themeBtn.textContent = this.#theme === "dark" ? "Light" : "Dark";
       this.#applyTheme();
     });

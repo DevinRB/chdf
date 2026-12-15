@@ -1,0 +1,123 @@
+/* chdf Unified Design System Tokens
+ * Shared single source of truth for the VitePress documentation site (`site/`)
+ * and the ClickHouse Playground SPA (`demo/`).
+ *
+ * Clean Gallery Paper (light) & Slate-Obsidian (dark) with Prussian Slate Blue
+ * accent, mineral semantic inks, and Newsreader / Inter / JetBrains Mono.
+ */
+
+:root {
+  /* Surfaces */
+  --bg-canvas: #faf9f5;
+  --bg-surface: #fdfcf9;
+  --bg-inset: #f4f2ec;
+  --bg-subtle: #f4f2ec;
+  --bg-hover: #edeae1;
+  --bg-active: #e5e1d6;
+
+  /* Inks */
+  --ink-primary: #1a1916;
+  --ink-secondary: #3c3a34;
+  --ink-muted: #666259;
+  --ink-faint: #8e897f;
+
+  /* Rules & Borders */
+  --border: #e6e2d9;
+  --border-strong: #cec8bc;
+  --rule-book: #2a2823;
+
+  /* Prussian Slate Blue Accent */
+  --accent: #24527a;
+  --accent-hover: #1b3f5e;
+  --accent-fg: #fdfcf9;
+  --accent-tint: #eef3f7;
+  --accent-border: #bfd0df;
+
+  /* Mineral Semantic Inks */
+  --ok: #246144;
+  --ok-bg: #eef5f0;
+  --ok-border: #c4dccb;
+
+  --warn: #915714;
+  --warn-bg: #faf4e8;
+  --warn-border: #e3cfa8;
+
+  --err: #9c3333;
+  --err-bg: #f9eeee;
+  --err-border: #e2c0c0;
+
+  /* Active Highlight */
+  --hl-bg: #f6ecc9;
+  --hl-border: #c9a63b;
+
+  /* Syntax & SQL Tinting */
+  --sql-kw: #1d4466;
+  --sql-param: #5e3b8c;
+  --sql-param-bg: #f2edf8;
+  --sql-str: #22665b;
+  --sql-num: #8f451d;
+  --sql-ident: #3c3a34;
+
+  /* Typography */
+  --font-serif: "Newsreader", "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+
+  /* Geometry */
+  --radius: 2px;
+  --radius-sm: 2px;
+}
+
+:root[data-theme="dark"],
+html.dark {
+  /* Surfaces */
+  --bg-canvas: #101216;
+  --bg-surface: #14171d;
+  --bg-inset: #1a1e26;
+  --bg-subtle: #1a1e26;
+  --bg-hover: #212630;
+  --bg-active: #282e3a;
+
+  /* Inks */
+  --ink-primary: #e6e3db;
+  --ink-secondary: #c6c2b7;
+  --ink-muted: #928e84;
+  --ink-faint: #67645d;
+
+  /* Rules & Borders */
+  --border: #252a33;
+  --border-strong: #383f4d;
+  --rule-book: #9b968c;
+
+  /* Prussian Slate Blue Accent */
+  --accent: #7cb0de;
+  --accent-hover: #9bc5e9;
+  --accent-fg: #0e1116;
+  --accent-tint: #172330;
+  --accent-border: #2c4359;
+
+  /* Mineral Semantic Inks */
+  --ok: #65b88b;
+  --ok-bg: #11241b;
+  --ok-border: #234a36;
+
+  --warn: #d69f4c;
+  --warn-bg: #261e10;
+  --warn-border: #523d1b;
+
+  --err: #de7373;
+  --err-bg: #291515;
+  --err-border: #572929;
+
+  /* Active Highlight */
+  --hl-bg: #362d14;
+  --hl-border: #9c7f28;
+
+  /* Syntax & SQL Tinting */
+  --sql-kw: #8bbbe6;
+  --sql-param: #b79ee6;
+  --sql-param-bg: #211b33;
+  --sql-str: #6ec4b4;
+  --sql-num: #dfa072;
+  --sql-ident: #c6c2b7;
+}
