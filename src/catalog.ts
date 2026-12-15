@@ -23,7 +23,7 @@ import { fail, nearest } from "./errors.ts";
 import { INSPECT } from "./format.ts";
 import { bind } from "./bind.ts";
 import { Fr, Table, declareRoles } from "./frame.ts";
-import { ANY_ROLES, FIXED, MAX_DEPTH, TABLES, among, flag, integer, known, name, natural, nodes, orNull, readOverlays, reason, shape, text, typeOf, walk, type Type } from "./load.ts";
+import { ANY_ROLES, FIXED, MAX_DEPTH, TABLES, among, flag, integer, known, name, natural, nodes, orNull, positive, readOverlays, reason, shape, text, typeOf, walk, type Type } from "./load.ts";
 import { catalogInfo, described, observed } from "./info.ts";
 import { hashOf, type Plan } from "./plan.ts";
 import { registerCatalogSemantics } from "./semantics.ts";
@@ -110,6 +110,8 @@ const RELATION = shape(
     }
   },
 );
+const PROJECTION = shape({ name: text, orderBy: many(text) }, { groupBy: many(text) });
+const SKIP_INDEX = shape({ name: text, expression: text, type: text }, { granularity: positive });
 const TABLE = shape(
   {
     database: name,
@@ -121,7 +123,7 @@ const TABLE = shape(
     constraints: many(shape({ name: text, kind: among("check", "assume"), expression: text, recognised: flag })),
     roles: shape({ inferred: ANY_ROLES, annotated: ANY_ROLES }),
   },
-  { comment: text, partitionKey: text, samplingKey: text, rows: text, bytes: text, measures: many(NAMED_MEASURE), dimensions: many(NAMED_DIMENSION), relations: many(RELATION), unique: many(many(name)) },
+  { comment: text, partitionKey: text, samplingKey: text, rows: text, bytes: text, projections: many(PROJECTION), skipIndexes: many(SKIP_INDEX), measures: many(NAMED_MEASURE), dimensions: many(NAMED_DIMENSION), relations: many(RELATION), unique: many(many(name)) },
 );
 const STAMP = shape({ at: text, identity: text, complete: among(true, false, "unknown") });
 const SNAPSHOT = shape(

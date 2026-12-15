@@ -16,7 +16,7 @@
 // constraint that names a column the pulling identity cannot read is dropped,
 // and so is the domain it would declare: `shownConstraints`.
 
-import type { CatalogSnapshot, ChDtype, ColumnInfo, ConstraintInfo, DictionaryInfo, Domain, DomainSource, RoleOverlay, Roles, TableInfo, TableSemanticsOverlay } from "../spec/contracts.ts";
+import type { CatalogSnapshot, ChDtype, ColumnInfo, ConstraintInfo, DictionaryInfo, Domain, DomainSource, ProjectionInfo, RoleOverlay, Roles, SkipIndexInfo, TableInfo, TableSemanticsOverlay } from "../spec/contracts.ts";
 import { specOf, versionOf } from "./catalog.ts";
 import { typeText } from "./classify.ts";
 import { ChdfError, fail } from "./errors.ts";
@@ -200,11 +200,21 @@ export interface Constraint {
   readonly expression: string;
 }
 
+interface ParsedProjection extends ProjectionInfo {
+  readonly tokens: readonly Token[];
+}
+
+interface ParsedSkipIndex extends SkipIndexInfo {
+  readonly tokens: readonly Token[];
+}
+
 /** What the column list of a `CREATE TABLE` statement holds, as far as a pull reads it. */
 interface Declaration {
   /** The name of every column the statement declares, whether the identity reads it or not. */
   readonly columns: readonly string[];
   readonly constraints: readonly (Constraint & { readonly tokens: readonly Token[] })[];
+  readonly projections: readonly ParsedProjection[];
+  readonly skipIndexes: readonly ParsedSkipIndex[];
 }
 
 function declarationOf(definition: string): Declaration {
@@ -224,25 +234,144 @@ function declarationOf(definition: string): Declaration {
   }
   const columns: string[] = [];
   const constraints: (Constraint & { readonly tokens: readonly Token[] })[] = [];
-  if (open < 0) return { columns, constraints };
+  const projections: ParsedProjection[] = [];
+  const skipIndexes: ParsedSkipIndex[] = [];
+  if (open < 0) return { columns, constraints, projections, skipIndexes };
   for (const element of parts(list, open + 1, closing(list, open))) {
-    if (!isWord(element[0], "CONSTRAINT")) {
-      // An index and a projection are named, and are not columns. Anything else in the list is taken for a column
-      // by its first token: a name that is not a column hides nothing, and a column missed could be shown.
-      const first = element[0];
-      if (first && (first.kind === "word" || first.kind === "quoted") && !isWord(first, "INDEX") && !isWord(first, "PROJECTION")) columns.push(first.value);
+    if (isWord(element[0], "CONSTRAINT")) {
+      const [, name, type] = element;
+      if (!name || (name.kind !== "word" && name.kind !== "quoted")) throw new Error(`CONSTRAINT with no name at ${element[0]!.from}`);
+      if (!(isWord(type, "CHECK") || isWord(type, "ASSUME"))) throw new Error(`CONSTRAINT ${name.text} is neither CHECK nor ASSUME`);
+      if (element.length < 4) throw new Error(`CONSTRAINT ${name.text} has no expression`);
+      constraints.push({ name: name.value, kind: isWord(type, "CHECK") ? "check" : "assume", expression: definition.slice(element[3]!.from, element.at(-1)!.to), tokens: element.slice(3) });
       continue;
     }
-    const [, name, type] = element;
-    if (!name || (name.kind !== "word" && name.kind !== "quoted")) throw new Error(`CONSTRAINT with no name at ${element[0]!.from}`);
-    if (!(isWord(type, "CHECK") || isWord(type, "ASSUME"))) throw new Error(`CONSTRAINT ${name.text} is neither CHECK nor ASSUME`);
-    if (element.length < 4) throw new Error(`CONSTRAINT ${name.text} has no expression`);
-    constraints.push({ name: name.value, kind: isWord(type, "CHECK") ? "check" : "assume", expression: definition.slice(element[3]!.from, element.at(-1)!.to), tokens: element.slice(3) });
+    if (isWord(element[0], "INDEX")) {
+      const idxName = element[1];
+      if (!idxName || (idxName.kind !== "word" && idxName.kind !== "quoted")) throw new Error(`INDEX with no name at ${element[0]!.from}`);
+      let end = element.length;
+      let granularity: number | undefined;
+      if (end >= 7 && isWord(element[end - 2], "GRANULARITY")) {
+        const granTok = element[end - 1]!;
+        if (granTok.kind !== "number" || !/^\d+$/.test(granTok.text) || Number(granTok.text) < 1) {
+          throw new Error(`INDEX ${idxName.text} has invalid GRANULARITY at ${granTok.from}`);
+        }
+        granularity = Number(granTok.text);
+        end -= 2;
+      }
+      let typeAt = -1;
+      let typeEnd = -1;
+      for (let i = 2; i < end; i = after(element, i)) {
+        if (!isWord(element[i], "TYPE")) continue;
+        const tName = element[i + 1];
+        if (!tName || tName.kind !== "word") continue;
+        const tStop = isPunct(element[i + 2], "(") ? closing(element, i + 2) + 1 : i + 2;
+        if (tStop === end && i > 2) {
+          typeAt = i;
+          typeEnd = tStop;
+          break;
+        }
+      }
+      if (typeAt < 0) throw new Error(`INDEX ${idxName.text} has no expression or TYPE at ${element[0]!.from}`);
+      const exprTokens = element.slice(2, typeAt);
+      skipIndexes.push({
+        name: idxName.value,
+        expression: definition.slice(exprTokens[0]!.from, exprTokens.at(-1)!.to),
+        type: definition.slice(element[typeAt + 1]!.from, element[typeEnd - 1]!.to),
+        ...(granularity !== undefined ? { granularity } : {}),
+        tokens: exprTokens,
+      });
+      continue;
+    }
+    if (isWord(element[0], "PROJECTION")) {
+      const projName = element[1];
+      if (!projName || (projName.kind !== "word" && projName.kind !== "quoted")) throw new Error(`PROJECTION with no name at ${element[0]!.from}`);
+      if (element.length < 4 || !isPunct(element[2], "(") || closing(element, 2) !== element.length - 1) {
+        throw new Error(`PROJECTION ${projName.text} must have a parenthesized query at ${element[0]!.from}`);
+      }
+      const body = element.slice(3, element.length - 1);
+      let selectAt = -1;
+      for (let i = 0; i < body.length; i = after(body, i)) {
+        if (isWord(body[i], "SELECT")) {
+          selectAt = i;
+          break;
+        }
+      }
+      if (selectAt < 0) throw new Error(`PROJECTION ${projName.text} is missing SELECT at ${element[0]!.from}`);
+      const projTokens: Token[] = [];
+      for (let i = isWord(body[0], "WITH") ? 1 : 0; i < selectAt; i++) projTokens.push(body[i]!);
+      const clauseSlice = (from: number): Token[] => {
+        let stop = from;
+        while (stop < body.length) {
+          if ((isWord(body[stop], "ORDER") || isWord(body[stop], "GROUP")) && isWord(body[stop + 1], "BY")) break;
+          stop = after(body, stop);
+        }
+        return body.slice(from, stop);
+      };
+      const clauseExprs = (slice: readonly Token[], kind: string): string[] => {
+        if (!slice.length) throw new Error(`PROJECTION ${projName.text} has empty ${kind} clause at ${element[0]!.from}`);
+        const inner = slice.length >= 2 && isPunct(slice[0], "(") && closing(slice, 0) === slice.length - 1
+          ? slice.slice(1, slice.length - 1)
+          : slice;
+        const items = parts(inner);
+        if (!items.length || items.some((p) => p.length === 0)) {
+          throw new Error(`PROJECTION ${projName.text} has invalid ${kind} clause at ${element[0]!.from}`);
+        }
+        return items.map((p) => definition.slice(p[0]!.from, p.at(-1)!.to));
+      };
+      let groupBy: string[] | undefined;
+      let orderBy: string[] = [];
+      for (let i = selectAt + 1; i < body.length; ) {
+        if (isWord(body[i], "WHERE")) {
+          i++;
+          continue;
+        }
+        if (isWord(body[i], "GROUP") && isWord(body[i + 1], "BY")) {
+          const slice = clauseSlice(i + 2);
+          groupBy = clauseExprs(slice, "GROUP BY");
+          projTokens.push(...slice);
+          i += 2 + slice.length;
+          continue;
+        }
+        if (isWord(body[i], "ORDER") && isWord(body[i + 1], "BY")) {
+          const slice = clauseSlice(i + 2);
+          orderBy = clauseExprs(slice, "ORDER BY");
+          projTokens.push(...slice);
+          i += 2 + slice.length;
+          continue;
+        }
+        const next = after(body, i);
+        projTokens.push(...body.slice(i, next));
+        i = next;
+      }
+      projections.push({
+        name: projName.value,
+        orderBy,
+        ...(groupBy !== undefined ? { groupBy } : {}),
+        tokens: projTokens,
+      });
+      continue;
+    }
+    // Anything else in the list is taken for a column by its first token: a name that is not a column hides nothing,
+    // and a column missed could be shown.
+    const first = element[0];
+    if (first && (first.kind === "word" || first.kind === "quoted")) columns.push(first.value);
   }
-  return { columns, constraints };
+  return { columns, constraints, projections, skipIndexes };
 }
 
 const plain = ({ name, kind, expression }: Constraint): Constraint => ({ name, kind, expression });
+const plainProjection = ({ name, orderBy, groupBy }: ProjectionInfo): ProjectionInfo => ({
+  name,
+  orderBy,
+  ...(groupBy !== undefined ? { groupBy } : {}),
+});
+const plainSkipIndex = ({ name, expression, type, granularity }: SkipIndexInfo): SkipIndexInfo => ({
+  name,
+  expression,
+  type,
+  ...(granularity !== undefined ? { granularity } : {}),
+});
 
 /**
  * The constraints of a `CREATE TABLE` statement as `system.tables.create_table_query` or `SHOW CREATE TABLE`
@@ -252,6 +381,16 @@ const plain = ({ name, kind, expression }: Constraint): Constraint => ({ name, k
  */
 export function constraintsOf(definition: string): Constraint[] {
   return declarationOf(definition).constraints.map(plain);
+}
+
+/** The `PROJECTION` clauses of a `CREATE TABLE` statement. */
+export function projectionsOf(definition: string): ProjectionInfo[] {
+  return declarationOf(definition).projections.map(plainProjection);
+}
+
+/** The `INDEX` data-skipping clauses of a `CREATE TABLE` statement. */
+export function skipIndexesOf(definition: string): SkipIndexInfo[] {
+  return declarationOf(definition).skipIndexes.map(plainSkipIndex);
 }
 
 /**
@@ -347,6 +486,20 @@ export function shownConstraints(definition: string | null | undefined, readable
   const { constraints } = declarationOf(definition);
   const namesHidden = hiddenChecker(definition, readable);
   return constraints.filter((constraint) => !namesHidden(constraint.tokens)).map(plain);
+}
+
+export function shownProjections(definition: string | null | undefined, readable: ReadonlySet<string>): ProjectionInfo[] {
+  if (!definition) return [];
+  const { projections } = declarationOf(definition);
+  const namesHidden = hiddenChecker(definition, readable);
+  return projections.filter((projection) => !namesHidden(projection.tokens)).map(plainProjection);
+}
+
+export function shownSkipIndexes(definition: string | null | undefined, readable: ReadonlySet<string>): SkipIndexInfo[] {
+  if (!definition) return [];
+  const { skipIndexes } = declarationOf(definition);
+  const namesHidden = hiddenChecker(definition, readable);
+  return skipIndexes.filter((index) => !namesHidden(index.tokens)).map(plainSkipIndex);
 }
 
 // ---- a dictionary out of its definition ----------------------------------------------
@@ -917,6 +1070,8 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
     // Only what names no column this identity cannot read (spec §4.2, #123): a server may hand over the whole definition or keys.
     const namesHidden = hiddenChecker(row["definition"], names);
     const written = shownConstraints(row["definition"], names);
+    const projections = shownProjections(row["definition"], names);
+    const skipIndexes = shownSkipIndexes(row["definition"], names);
     const shapes = written.map((constraint) => (constraint.kind === "check" ? recognise(constraint.expression) : null));
     // What a constraint declares is relied on only when it is a CHECK of one of the four shapes; an ASSUME is shown (spec §4.2).
     const constraints = written.map((constraint, i): ConstraintInfo => ({ ...constraint, recognised: shapes[i] !== null }));
@@ -957,6 +1112,8 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
       columns,
       constraints,
       roles: { inferred, annotated },
+      ...(projections.length ? { projections } : {}),
+      ...(skipIndexes.length ? { skipIndexes } : {}),
       ...(sem?.measures?.length ? { measures: sem.measures } : {}),
       ...(sem?.dimensions?.length ? { dimensions: sem.dimensions } : {}),
       ...(sem?.relations?.length ? { relations: sem.relations } : {}),
@@ -1094,6 +1251,16 @@ function tableJsDoc(table: TableInfo): string {
   const lines = [header.join(" · ")];
   if (table.sortingKey.length) lines.push(`Sorting key: (${table.sortingKey.map(escapeJsDocInline).join(", ")})`);
   if (table.partitionKey) lines.push(`Partition key: ${escapeJsDocInline(table.partitionKey)}`);
+  if (table.projections?.length) {
+    const desc = table.projections.map((p) => {
+      const clauses = [p.groupBy?.length ? `GROUP BY ${p.groupBy.join(", ")}` : "", p.orderBy.length ? `ORDER BY ${p.orderBy.join(", ")}` : ""].filter(Boolean).join(" ");
+      return escapeJsDocInline(clauses ? `${p.name} (${clauses})` : p.name);
+    });
+    lines.push(`Projections: ${desc.join(", ")}`);
+  }
+  if (table.skipIndexes?.length) {
+    lines.push(`Skip indexes: ${table.skipIndexes.map((idx) => escapeJsDocInline(`${idx.name} (${idx.expression}: ${idx.type})`)).join(", ")}`);
+  }
   lines.push(...splitCommentLines(table.comment));
   return formatJsDocBlock(lines, "    ");
 }

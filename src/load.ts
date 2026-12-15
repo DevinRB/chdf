@@ -202,7 +202,7 @@ const id: Leaf = (value) => ident(string(value));
 export const name: Leaf = (value) => userName(id(value), "A name");
 export const integer: Leaf = (value) => (Number.isSafeInteger(value) ? (value as number) + 0 : wrong(value, "an integer"));
 export const natural: Leaf = (value) => ((integer(value) as number) >= 0 ? integer(value) : wrong(value, "a non-negative integer"));
-const positive: Leaf = (value) => (natural(value) ? value : wrong(value, "a positive integer"));
+export const positive: Leaf = (value) => (natural(value) ? value : wrong(value, "a positive integer"));
 const number: Leaf = (value) => (Number.isFinite(value) ? value : wrong(value, "a finite number"));
 export const flag = among(...FLAGS);
 const named: Tuple = { p: [name, 1] };

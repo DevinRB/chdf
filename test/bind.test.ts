@@ -969,3 +969,98 @@ test("§13 (#395) [fixture]: advise() emits A-KEY-FILTER for unpruned leading so
   assert.deepEqual(big.filter((r: Row) => r.px.gt(10)).sql(), before);
 });
 
+test("§4.1, §13 [fixture]: advise() suppresses A-KEY-FILTER for non-aggregate projections and eligible skip indexes, and treats projection reads as key-pruned for A-WIDE-STRING", () => {
+  const baseTbl = table("market", "orders_idx", [
+    ["order_id", "UInt64"],
+    ["account_no", "String"],
+    ["region", "LowCardinality(String)"],
+    ["placed_at", "DateTime('UTC')"],
+    ["amount", "Float64"],
+    ["tier", "String"],
+    ["trace_id", "String"],
+    ["note", "String"],
+    ["search_tag", "String"],
+    ["unindexed", "String"],
+  ]);
+  const indexedTbl = {
+    ...baseTbl,
+    rows: "500000",
+    sortingKey: ["order_id"],
+    primaryKey: ["order_id"],
+    columns: baseTbl.columns.map((c) =>
+      c.name === "order_id" ? { ...c, keys: { ...c.keys, sorting: true, primary: true } } : c,
+    ),
+    projections: [
+      { name: "by_account", orderBy: ["account_no"] },
+      { name: "by_day_region", orderBy: ["toDate(placed_at)", "region"] },
+      { name: "agg_region", orderBy: [], groupBy: ["region"] },
+    ],
+    skipIndexes: [
+      { name: "idx_amount", expression: "amount", type: "minmax", granularity: 4 },
+      { name: "idx_tier", expression: "tier", type: "set(100)", granularity: 2 },
+      { name: "idx_trace", expression: "trace_id", type: "bloom_filter(0.01)", granularity: 1 },
+      { name: "idx_note", expression: "note", type: "ngrambf_v1(3, 256, 2, 0)", granularity: 1 },
+      { name: "idx_tag_low", expression: "lower(search_tag)", type: "tokenbf_v1(256, 2, 0)", granularity: 1 },
+      { name: "idx_multi", expression: "(account_no, region)", type: "set(0)", granularity: 1 },
+    ],
+  };
+  const cat = catalog(snapshotOf([indexedTbl])) as unknown as { table(d: string, t: string): Row };
+  const orders = cat.table("market", "orders_idx");
+  const codes = (f: Row): string[] =>
+    (f.advise() as { code: string }[]).map((a) => a.code).filter((c) => c === "A-KEY-FILTER" || c === "A-WIDE-STRING");
+
+  // Baseline: unfiltered or non-indexed filter emits both A-KEY-FILTER and A-WIDE-STRING.
+  assert.deepEqual(codes(orders), ["A-KEY-FILTER", "A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.unindexed.eq("x"))), ["A-KEY-FILTER", "A-WIDE-STRING"]);
+
+  // Non-aggregate projection (leading bare column or expression): clears both A-KEY-FILTER and A-WIDE-STRING.
+  assert.deepEqual(codes(orders.filter((r: Row) => r.account_no.eq("acc_1"))), []);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.account_no.isIn(["acc_1", "acc_2"]))), []);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.account_no.str.startsWith("acc_"))), []);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.account_no.eq(param("acct")))), []);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.placed_at.ge("2026-01-01T00:00:00Z")).select("order_id", "unindexed")), []);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.placed_at.dt.year().eq(2026))), []);
+
+  // Optional param on projection: unbound/omitted emits A-KEY-FILTER; bound suppresses both.
+  const optProj = orders.filter((r: Row) => r.account_no.eq(param.optional("a")));
+  assert.deepEqual(codes(optProj), ["A-KEY-FILTER", "A-WIDE-STRING"]);
+  assert.deepEqual(codes(optProj.bind({ a: undefined })), ["A-KEY-FILTER", "A-WIDE-STRING"]);
+  assert.deepEqual(codes(optProj.bind({ a: "acc_1" })), []);
+
+  // Non-leading projection column, ne, OR with unindexed column, and GROUP BY aggregate projection still emit A-KEY-FILTER.
+  assert.deepEqual(codes(orders.filter((r: Row) => r.region.eq("US")).select("order_id")), ["A-KEY-FILTER"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.account_no.ne("acc_1"))), ["A-KEY-FILTER", "A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.account_no.eq("acc_1").or(r.unindexed.eq("y")))), ["A-KEY-FILTER", "A-WIDE-STRING"]);
+
+  // Pass 2 pushdown past assign/drop reaches projection check.
+  assert.deepEqual(codes(orders.assign((r: Row) => ({ tmp: r.amount.add(1) })).drop("tmp").filter((r: Row) => r.account_no.eq("acc_1"))), []);
+
+  // Skip index minmax & set: eq, isIn, and range suppress A-KEY-FILTER (but not A-WIDE-STRING when filtering/reading wide strings).
+  assert.deepEqual(codes(orders.filter((r: Row) => r.amount.gt(100)).select("order_id")), []);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.amount.between(10, 50)).select("order_id")), []);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.amount.eq(10)).select("order_id", "unindexed")), ["A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.amount.ne(10)).select("order_id")), ["A-KEY-FILTER"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.tier.isIn(["gold", "silver"])).select("order_id")), ["A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.tier.ge("g")).select("order_id")), ["A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.tier.ne("gold")).select("order_id")), ["A-KEY-FILTER", "A-WIDE-STRING"]);
+
+  // Skip index bloom_filter: equality and isIn suppress A-KEY-FILTER; range and non-bare wrappers do not.
+  assert.deepEqual(codes(orders.filter((r: Row) => r.trace_id.eq("t1")).select("order_id")), ["A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.trace_id.isIn(["t1", "t2"])).select("order_id")), ["A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.trace_id.gt("t0")).select("order_id")), ["A-KEY-FILTER", "A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.trace_id.str.lower().eq("t1")).select("order_id")), ["A-KEY-FILTER", "A-WIDE-STRING"]);
+
+  // Skip index ngrambf_v1 & tokenbf_v1: contains, startsWith, endsWith, like, eq suppress A-KEY-FILTER; non-constant needle or bare lower mismatch does not.
+  assert.deepEqual(codes(orders.filter((r: Row) => r.note.str.contains("err")).select("order_id")), ["A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.note.str.startsWith("err")).select("order_id")), ["A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.note.str.endsWith("err")).select("order_id")), ["A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.note.str.like("%err%")).select("order_id")), ["A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.note.eq("exact")).select("order_id")), ["A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.note.str.lower().str.contains("err")).select("order_id")), ["A-KEY-FILTER", "A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.note.eq(r.unindexed)).select("order_id")), ["A-KEY-FILTER", "A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.note.str.contains(param("needle"))).select("order_id")), ["A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.search_tag.str.lower().str.contains("tag")).select("order_id")), ["A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.search_tag.str.lower().eq("tag")).select("order_id")), ["A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.search_tag.str.like("%tag%")).select("order_id")), ["A-WIDE-STRING"]);
+  assert.deepEqual(codes(orders.filter((r: Row) => r.region.eq("US")).select("order_id")), ["A-KEY-FILTER"]);
+});

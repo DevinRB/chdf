@@ -142,6 +142,14 @@ For architectural rationale and milestone decisions, see [`decisions/`](../decis
 
 ---
 
+## Offline Catalog Advisories (`advise()`)
+
+- **Static projection and data-skipping index checks (`A-KEY-FILTER`, `A-WIDE-STRING`)** — `chdf pull` extracts `ProjectionInfo` and `SkipIndexInfo` from `CREATE TABLE` DDL (`system.tables.create_table_query`), and offline `advise()` checks that DDL metadata to suppress `A-KEY-FILTER` (and treat non-aggregate projection reads as key-pruned for `A-WIDE-STRING`) when a filter matches a non-aggregate projection's leading `ORDER BY` column or an eligible skip index (`minmax`, `set`, `bloom_filter`, `ngrambf_v1`, `tokenbf_v1`).
+  - **Limitation:** Offline checks inspect DDL metadata only and cannot guarantee that ClickHouse selects a projection or skips granules at execution time; runtime selection depends on ClickHouse server version, part counts, settings (`optimize_use_projections`, `use_skip_indexes`), and predicate selectivity.
+  - **Workaround:** On a live connection, call `frame.explain({ indexes: true })` to verify actual server-side primary-key, projection, and skip-index pruning.
+
+---
+
 ## Internal Compiler Completeness Guards
 
 The remaining `notYet()` branches are defensive completeness guards in the pass-1 readiness checker and IR switches. In normal usage on documented DSL APIs, all specified contract members are lowerable; hitting these indicates a custom/unrecognized AST/plan node or future IR extension:
