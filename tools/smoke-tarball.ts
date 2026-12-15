@@ -213,6 +213,10 @@ const handler = sealed.createSealedHandler(out.serverArtifact, {
   url: "https://ch.example.invalid",
   fetch: async () => new Response(new Uint8Array([0]), { status: 200 }),
 });
+const compiledSchema = io.toJsonSchema(frame.sql());
+const sealedSchema = io.toJsonSchema(manifest.queries[0]);
+assert.equal(compiledSchema.parameters.properties.sym.type, "string");
+assert.deepEqual(sealedSchema.row.required, ["symbol", "n", "total"]);
 const miss = await handler(new Request("https://app.example.invalid/unknown", { method: "POST" }));
 assert.equal(miss.status, 404);
 const hit = await handler(new Request("https://app.example.invalid" + manifest.queries[0].route + "?sym=SPY", { method: "GET" }));
@@ -359,6 +363,10 @@ const handler = sealed.createSealedHandler(out.serverArtifact, {
   url: "https://ch.example.invalid",
   fetch: async () => new Response(new Uint8Array([0]), { status: 200 }),
 });
+const compiledSchema = io.toJsonSchema(frame.sql());
+const sealedSchema = io.toJsonSchema(manifest.queries[0]);
+assert.equal(compiledSchema.parameters.properties.sym.type, "string");
+assert.deepEqual(sealedSchema.row.required, ["symbol", "n", "total"]);
 
 assert.ok(guideMod.guide().length > 100);
 assert.ok(guideMod.help("wavg").includes("Weighted average"));

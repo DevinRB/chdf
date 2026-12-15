@@ -755,7 +755,16 @@ export declare function snapshotFromSource(
   // 12. `chdf/io`
   writeFileSync(
     resolve(DIST, "io.d.ts"),
-    `import type { DynamicSchema, Schema, SchemaOfSpec, SchemaSpec, Table } from "./contracts.js";
+    `import type {
+  CompiledQuery,
+  DynamicSchema,
+  EndpointSpec,
+  Schema,
+  SchemaOfSpec,
+  SchemaSpec,
+  SealedEntry,
+  Table,
+} from "./contracts.js";
 
 export interface DelimitedReadOptions<Spec extends SchemaSpec | undefined = undefined> {
   readonly delimiter?: string;
@@ -780,6 +789,47 @@ export interface DelimitedWriteOptions {
 export interface JsonWriteOptions {
   readonly pretty?: boolean | number;
   readonly bigintAsString?: "unsafe" | "always";
+}
+
+/** A single JSON Schema object node emitted by \`toJsonSchema()\`. */
+export interface JsonSchemaObject {
+  readonly $schema?: string;
+  readonly type?: string | readonly string[];
+  readonly properties?: Readonly<Record<string, JsonSchema>>;
+  readonly required?: readonly string[];
+  readonly additionalProperties?: boolean | JsonSchema;
+  readonly items?: boolean | JsonSchema | readonly JsonSchema[];
+  readonly prefixItems?: readonly JsonSchema[];
+  readonly additionalItems?: boolean | JsonSchema;
+  readonly minItems?: number;
+  readonly maxItems?: number;
+  readonly minimum?: number;
+  readonly maximum?: number;
+  readonly pattern?: string;
+  readonly format?: string;
+  readonly enum?: readonly unknown[];
+  readonly examples?: readonly unknown[];
+  readonly anyOf?: readonly JsonSchema[];
+}
+
+/** JSON Schema node returned for query parameters and result row columns. */
+export type JsonSchema = JsonSchemaObject;
+
+/** Query compilation or sealing descriptor accepted by \`toJsonSchema()\`. */
+export type JsonSchemaInput = CompiledQuery | SealedEntry | EndpointSpec;
+
+/** Options controlling JSON Schema draft, 64-bit integer row encoding, and strictness. */
+export interface JsonSchemaOptions {
+  readonly draft?: "2020-12" | "draft-07";
+  readonly bigintAsString?: "unsafe" | "always";
+  readonly additionalProperties?: boolean;
+}
+
+/** Deterministic, deeply frozen JSON Schema pair for a query's parameters and result rows. */
+export interface QueryJsonSchema {
+  readonly $schema: string;
+  readonly parameters: JsonSchemaObject;
+  readonly row: JsonSchemaObject;
 }
 
 export declare function fromArrow<S extends Schema = DynamicSchema>(bytes: Uint8Array | ArrayBuffer): Table<S>;
@@ -833,6 +883,9 @@ export declare function toCsv(table: Table<Schema>, options?: DelimitedWriteOpti
 export declare function toTsv(table: Table<Schema>, options?: DelimitedWriteOptions): string;
 export declare function toJson(table: Table<Schema>, options?: JsonWriteOptions): string;
 export declare function toNdjson(table: Table<Schema>, options?: Omit<JsonWriteOptions, "pretty">): string;
+
+/** Derive deterministic, deeply frozen JSON Schemas for a query's parameters and result rows (L5, L10). */
+export declare function toJsonSchema(input: JsonSchemaInput, options?: JsonSchemaOptions): QueryJsonSchema;
 `,
   );
 }
@@ -1134,6 +1187,7 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     const chdbSpecifier = resolve(DIST, "chdb.js").replace(/\\/g, "/");
     const sealedSpecifier = resolve(DIST, "sealed.js").replace(/\\/g, "/");
     const sealSpecifier = resolve(DIST, "seal.js").replace(/\\/g, "/");
+    const ioSpecifier = resolve(DIST, "io.js").replace(/\\/g, "/");
     const qfSpecifier = resolve(DIST, "packs/qf.js").replace(/\\/g, "/");
     writeFileSync(
       join(tmpDir, "check.ts"),
@@ -1150,6 +1204,14 @@ import {
   type SealedHandlerOptions,
 } from ${JSON.stringify(sealedSpecifier)};
 import { seal, synthesizeMv, type MvSynthesisOptions, type MvSynthesisResult } from ${JSON.stringify(sealSpecifier)};
+import {
+  toJsonSchema,
+  type JsonSchema,
+  type JsonSchemaInput,
+  type JsonSchemaObject,
+  type JsonSchemaOptions,
+  type QueryJsonSchema,
+} from ${JSON.stringify(ioSpecifier)};
 import { sharpe, calmar, bsGreeks, skewness, kurtosis, diff, impliedVol, portfolioReturns, stressGrid, qf, type SharpeOptions, type CalmarOptions, type QfNamespace } from ${JSON.stringify(qfSpecifier)};
 
 const tNow = now();
@@ -1197,7 +1259,16 @@ const qfCheck = () => {
   const opts: SharpeOptions & CalmarOptions = { returns: 1 as never, drawdown: 1 as never, riskFree: 0, method: "cagr" };
   return [s, c, ns, opts, bsGreeks, skewness, kurtosis, diff, impliedVol, portfolioReturns, stressGrid];
 };
-void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck];
+const jsonSchemaCheck = (): readonly [QueryJsonSchema, JsonSchemaObject, JsonSchema, JsonSchemaInput, JsonSchemaOptions] => {
+  const f = tableRef("d", "t", { k: t.String, x: t.Float64 }).select("k", "x");
+  const compiled: JsonSchemaInput = f.sql();
+  const sOpts: JsonSchemaOptions = { draft: "2020-12", bigintAsString: "unsafe", additionalProperties: false };
+  const qSchema: QueryJsonSchema = toJsonSchema(compiled, sOpts);
+  const obj: JsonSchemaObject = qSchema.parameters;
+  const node: JsonSchema = qSchema.row;
+  return [qSchema, obj, node, compiled, sOpts];
+};
+void [tNow, suggestion, verb, exprText, srv, est, path, badFix, sess, tOpts, cOpts, handler, sigCheck, mvCheck, qfCheck, jsonSchemaCheck];
 `,
       "utf8",
     );

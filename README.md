@@ -205,7 +205,7 @@ All 398 / 398 contract members are built with zero runtime dependencies across t
 | `@chdf/chdf/ts-plugin` | TypeScript Language Service plugin for VS Code / JetBrains / Neovim / Zed: schema-card `Frame` hovers + `chdf/guide` summaries, ``expr``/``where`` completions, hovers, Go-to-Definition, `Cmd+.` Quick Fixes, semantic highlighting, opt-in inlay hints, and reloading `catalog.json` `fn.*`/`aggFn.*` IntelliSense | IDE plugin |
 | `@chdf/chdf/chdb` | Embedded in-process ClickHouse transport (`createChdbTransport`, `connectLocal`) via optional peer `chdb` for zero-server local analytics in Node & CLI | Node (optional `chdb`) |
 | `@chdf/chdf/sources` | L8-safe, schema-discovering local file & federated DB source builders (`file`, `url`, `s3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `snapshotFromSource`) | optional subpath |
-| `@chdf/chdf/io` | Pure client-side & browser Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`) for `toLocal()` & lossless export | optional subpath |
+| `@chdf/chdf/io` | Pure client-side & browser Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`, `toJsonSchema`) for `toLocal()`, lossless export, and JSON Schema generation | optional subpath |
 
 **CommonJS:** All 17 entry points ship without top-level `await` and expose a `"default"` condition alongside `"import"` (plus `"require"` on `@chdf/chdf/ts-plugin`), so `require("@chdf/chdf")` and `require("@chdf/chdf/sealed")` work directly from CommonJS modules on Node `>= 22.18`:
 

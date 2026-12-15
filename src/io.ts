@@ -4,6 +4,7 @@
 // for immutable `chdf` `Table` values:
 // - Readers -> `Table`: `fromArrow`, `fromRows`, `fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`
 // - Writers <- `Table`: `toCsv`, `toTsv`, `toJson`, `toNdjson`
+// - Schema <- Query: `toJsonSchema`
 //
 // Preserves exact `DecimalValue`, `InstantValue`, `DateValue`, and wide `bigint` values without
 // IEEE-754 float precision loss (L5). Every returned `Table` works directly with `toLocal()`,
@@ -11,16 +12,21 @@
 
 import type {
   ChDtype,
+  CompiledQuery,
   DateTimePrecision,
   DateValue,
   DecimalValue,
+  Domain,
   DynamicSchema,
+  EndpointSpec,
   InstantValue,
+  ParamInfo,
   ResultColumn,
   ResultMeta,
   Schema,
   SchemaOfSpec,
   SchemaSpec,
+  SealedEntry,
   Table,
 } from "../spec/contracts.ts";
 import "./arrow.ts";
@@ -87,6 +93,50 @@ export interface JsonWriteOptions {
    * - `"always"`: all `bigint` values serialize as exact decimal strings.
    */
   readonly bigintAsString?: "unsafe" | "always";
+}
+
+/** A single JSON Schema object node emitted by `toJsonSchema()`. */
+export interface JsonSchemaObject {
+  readonly $schema?: string;
+  readonly type?: string | readonly string[];
+  readonly properties?: Readonly<Record<string, JsonSchema>>;
+  readonly required?: readonly string[];
+  readonly additionalProperties?: boolean | JsonSchema;
+  readonly items?: boolean | JsonSchema | readonly JsonSchema[];
+  readonly prefixItems?: readonly JsonSchema[];
+  readonly additionalItems?: boolean | JsonSchema;
+  readonly minItems?: number;
+  readonly maxItems?: number;
+  readonly minimum?: number;
+  readonly maximum?: number;
+  readonly pattern?: string;
+  readonly format?: string;
+  readonly enum?: readonly unknown[];
+  readonly examples?: readonly unknown[];
+  readonly anyOf?: readonly JsonSchema[];
+}
+
+/** JSON Schema node returned for query parameters and result row columns. */
+export type JsonSchema = JsonSchemaObject;
+
+/** Query compilation or sealing descriptor accepted by `toJsonSchema()`. */
+export type JsonSchemaInput = CompiledQuery | SealedEntry | EndpointSpec;
+
+/** Options controlling JSON Schema draft, 64-bit integer row encoding, and strictness. */
+export interface JsonSchemaOptions {
+  /** Target JSON Schema dialect (`"2020-12"` default, or `"draft-07"`). */
+  readonly draft?: "2020-12" | "draft-07";
+  /** Match `toJson(..., { bigintAsString })` for 64/128/256-bit integer row columns (default `"unsafe"`). */
+  readonly bigintAsString?: "unsafe" | "always";
+  /** Whether object schemas for known parameter/column shapes allow extra properties (default `false`). */
+  readonly additionalProperties?: boolean;
+}
+
+/** Deterministic, deeply frozen JSON Schema pair for a query's parameters and result rows. */
+export interface QueryJsonSchema {
+  readonly $schema: string;
+  readonly parameters: JsonSchemaObject;
+  readonly row: JsonSchemaObject;
 }
 
 // ---- Constants & exact parsers ----------------------------------------------
@@ -1134,3 +1184,340 @@ export function toNdjson(table: Table<Schema>, options: Omit<JsonWriteOptions, "
   }
   return lines.join("\n");
 }
+
+// ---- JSON Schema emission (L5, L10) ----------------------------------------
+
+const SCHEMA_2020_12 = "https://json-schema.org/draft/2020-12/schema";
+const SCHEMA_DRAFT_07 = "http://json-schema.org/draft-07/schema#";
+const SAFE_MIN_NUM = -9_007_199_254_740_991;
+const SAFE_MAX_NUM = 9_007_199_254_740_991;
+
+function deepFreezeSchema<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    if (Array.isArray(value)) {
+      for (const item of value) deepFreezeSchema(item);
+    } else {
+      for (const key of Object.keys(value)) {
+        deepFreezeSchema((value as Record<string, unknown>)[key]);
+      }
+    }
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function setProp(target: Record<string, JsonSchema>, key: string, schema: JsonSchema): void {
+  Object.defineProperty(target, key, { value: schema, enumerable: true, configurable: true, writable: true });
+}
+
+function unwrapSchemaWrappers(dtype: ChDtype): ChDtype {
+  let cur = dtype;
+  while (cur.kind === "lowCardinality" || cur.kind === "simpleAggregateFunction") {
+    cur = cur.inner;
+  }
+  return cur;
+}
+
+function dtypeToJsonSchema(
+  dtype: ChDtype,
+  mode: "param" | "row",
+  bigintAsString: "unsafe" | "always",
+  draft: "2020-12" | "draft-07",
+): JsonSchema {
+  const cur = unwrapSchemaWrappers(dtype);
+  switch (cur.kind) {
+    case "lowCardinality":
+    case "simpleAggregateFunction":
+      return dtypeToJsonSchema(cur.inner, mode, bigintAsString, draft);
+    case "nullable": {
+      const inner = dtypeToJsonSchema(cur.inner, mode, bigintAsString, draft);
+      if (Object.keys(inner).length === 0) return {};
+      if (inner.anyOf) {
+        if (inner.anyOf.some((branch) => branch.type === "null")) return inner;
+        return { anyOf: [...inner.anyOf, { type: "null" }] };
+      }
+      return { anyOf: [inner, { type: "null" }] };
+    }
+    case "bool":
+      return mode === "param" ? { type: "boolean", enum: [true, false] } : { type: "boolean" };
+    case "int": {
+      if (cur.bits === 8) return { type: "integer", minimum: cur.signed ? -128 : 0, maximum: cur.signed ? 127 : 255 };
+      if (cur.bits === 16) return { type: "integer", minimum: cur.signed ? -32768 : 0, maximum: cur.signed ? 32767 : 65535 };
+      if (cur.bits === 32) {
+        return { type: "integer", minimum: cur.signed ? -2147483648 : 0, maximum: cur.signed ? 2147483647 : 4294967295 };
+      }
+      const pattern = cur.signed ? "^-?\\d+$" : "^\\d+$";
+      if (mode === "param" || bigintAsString === "always") {
+        return { type: "string", pattern };
+      }
+      return {
+        anyOf: [
+          { type: "integer", minimum: cur.signed ? SAFE_MIN_NUM : 0, maximum: SAFE_MAX_NUM },
+          { type: "string", pattern },
+        ],
+      };
+    }
+    case "decimal":
+      return {
+        type: "string",
+        pattern: cur.scale === 0 ? "^-?\\d+$" : `^-?\\d+(?:\\.\\d{1,${cur.scale}})?$`,
+      };
+    case "float":
+      return { type: "number" };
+    case "string":
+      return { type: "string" };
+    case "date":
+      return {
+        type: "string",
+        pattern: cur.wide ? "^-?\\d{4,6}-\\d{2}-\\d{2}$" : "^\\d{4}-\\d{2}-\\d{2}$",
+        format: "date",
+      };
+    case "datetime":
+    case "datetime64":
+      return { type: "string", format: "date-time" };
+    case "enum":
+      return { type: "string", enum: cur.members.map(([label]) => label) };
+    case "uuid":
+      return { type: "string", format: "uuid" };
+    case "ipv4":
+      return { type: "string", format: "ipv4" };
+    case "ipv6":
+      return { type: "string", format: "ipv6" };
+    case "array":
+      return { type: "array", items: dtypeToJsonSchema(cur.item, mode, bigintAsString, draft) };
+    case "map":
+      return { type: "object", additionalProperties: dtypeToJsonSchema(cur.value, mode, bigintAsString, draft) };
+    case "tuple": {
+      const elements = cur.elements.map((el) => dtypeToJsonSchema(el.dtype, mode, bigintAsString, draft));
+      if (elements.length === 0) return { type: "array", minItems: 0, maxItems: 0 };
+      if (draft === "2020-12") {
+        return { type: "array", prefixItems: elements, items: false, minItems: elements.length, maxItems: elements.length };
+      }
+      return { type: "array", items: elements, additionalItems: false, minItems: elements.length, maxItems: elements.length };
+    }
+    case "opaque":
+      return {};
+  }
+}
+
+function coerceDomainValue(raw: string | null, dtype: ChDtype): unknown {
+  if (raw === null) return null;
+  const cur = unwrapSchemaWrappers(dtype);
+  if (cur.kind === "bool") {
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+    return raw;
+  }
+  if (cur.kind === "int" && cur.bits <= 32 && INT_RE.test(raw)) {
+    const n = Number(raw);
+    if (Number.isSafeInteger(n)) return n;
+  }
+  if (cur.kind === "float" && raw.trim().length > 0) {
+    const n = Number(raw);
+    if (Number.isFinite(n)) return n;
+  }
+  return raw;
+}
+
+function dedupePreserveOrder(values: readonly unknown[]): unknown[] {
+  const seen = new Set<unknown>();
+  const out: unknown[] = [];
+  for (const v of values) {
+    if (!seen.has(v)) {
+      seen.add(v);
+      out.push(v);
+    }
+  }
+  return out;
+}
+
+function applyParamDomain(itemDtype: ChDtype, baseSchema: JsonSchema, domain: Domain | undefined): JsonSchema {
+  if (!domain) return baseSchema;
+  const unwrapped = unwrapSchemaWrappers(itemDtype);
+  const isNullable = unwrapped.kind === "nullable";
+  const scalarDtype = isNullable ? unwrapSchemaWrappers(unwrapped.inner) : unwrapped;
+
+  if (domain.list) {
+    const coerced = dedupePreserveOrder(domain.list.values.map((v) => coerceDomainValue(v.value, scalarDtype)));
+    if (domain.list.standing === "closed") {
+      if (scalarDtype.kind === "enum" || scalarDtype.kind === "bool") return baseSchema;
+      const nonNull = coerced.filter((v) => v !== null);
+      const hasNull = coerced.some((v) => v === null);
+      if (isNullable && baseSchema.anyOf && baseSchema.anyOf.length >= 2) {
+        const inner = baseSchema.anyOf[0]!;
+        const nextInner: JsonSchema = nonNull.length > 0 ? { ...inner, enum: nonNull } : inner;
+        return { anyOf: [nextInner, ...baseSchema.anyOf.slice(1)] };
+      }
+      if (hasNull) {
+        return nonNull.length > 0
+          ? { anyOf: [{ ...baseSchema, enum: nonNull }, { type: "null" }] }
+          : { type: "null" };
+      }
+      if (nonNull.length > 0) return { ...baseSchema, enum: nonNull };
+      return baseSchema;
+    }
+    // Spec §4.2: declared domains suggest values via `examples` (never closed-domain `enum`); observed values never enter schemas (L14).
+    if (domain.list.standing === "declared" && coerced.length > 0) {
+      return { ...baseSchema, examples: coerced };
+    }
+    return baseSchema;
+  }
+
+  if (domain.range?.standing === "declared") {
+    const rawBounds = [domain.range.min, domain.range.max].filter((v): v is string => v !== undefined);
+    const bounds = dedupePreserveOrder(rawBounds.map((v) => coerceDomainValue(v, scalarDtype)));
+    if (bounds.length > 0) {
+      return { ...baseSchema, examples: bounds };
+    }
+  }
+
+  return baseSchema;
+}
+
+function buildParametersSchema(
+  params: readonly {
+    readonly name: string;
+    readonly type: string;
+    readonly required: boolean;
+    readonly many?: boolean;
+    readonly domain?: Domain;
+  }[],
+  bigintAsString: "unsafe" | "always",
+  draft: "2020-12" | "draft-07",
+  additionalProperties: boolean,
+): JsonSchemaObject {
+  const properties: Record<string, JsonSchema> = {};
+  const required: string[] = [];
+  const seenRequired = new Set<string>();
+
+  for (const p of params) {
+    if (!p || typeof p.name !== "string" || typeof p.type !== "string") {
+      fail("E-TYPE", "toJsonSchema() parameter entries require string name and type.");
+    }
+    const parsed = parseDtype(p.type);
+    const many = p.many === true;
+    const itemDtype = many && parsed.kind === "array" ? parsed.item : parsed;
+    const baseItem = dtypeToJsonSchema(itemDtype, "param", bigintAsString, draft);
+    const itemSchema = applyParamDomain(itemDtype, baseItem, p.domain);
+    const propSchema: JsonSchema = many ? { type: "array", items: itemSchema } : itemSchema;
+    setProp(properties, p.name, propSchema);
+    if (p.required && !seenRequired.has(p.name)) {
+      seenRequired.add(p.name);
+      required.push(p.name);
+    }
+  }
+
+  return {
+    type: "object",
+    properties,
+    ...(required.length > 0 ? { required } : {}),
+    additionalProperties,
+  };
+}
+
+function buildRowSchema(
+  columns: readonly ResultColumn[] | readonly { readonly name: string; readonly type: string }[] | undefined,
+  bigintAsString: "unsafe" | "always",
+  draft: "2020-12" | "draft-07",
+  additionalProperties: boolean,
+): JsonSchemaObject {
+  if (columns === undefined) {
+    return { type: "object", additionalProperties: true };
+  }
+  const properties: Record<string, JsonSchema> = {};
+  const required: string[] = [];
+  for (const col of columns) {
+    if (!col || typeof col.name !== "string") {
+      fail("E-TYPE", "toJsonSchema() column entries require a string name.");
+    }
+    let dtype: ChDtype;
+    if ("type" in col && typeof col.type === "string") {
+      dtype = parseDtype(col.type);
+    } else {
+      const rc = col as {
+        readonly name: string;
+        readonly typeText?: string;
+        readonly dtype?: ChDtype;
+        readonly nullable?: boolean;
+      };
+      dtype =
+        rc.dtype !== undefined
+          ? rc.dtype
+          : rc.typeText !== undefined
+            ? parseDtype(rc.typeText)
+            : { kind: "opaque", text: "" };
+      const unwrapped = unwrapSchemaWrappers(dtype);
+      if (rc.nullable && unwrapped.kind !== "nullable" && unwrapped.kind !== "opaque") {
+        dtype = { kind: "nullable", inner: dtype };
+      }
+    }
+    setProp(properties, col.name, dtypeToJsonSchema(dtype, "row", bigintAsString, draft));
+    required.push(col.name);
+  }
+  return {
+    type: "object",
+    properties,
+    ...(required.length > 0 ? { required } : {}),
+    additionalProperties,
+  };
+}
+
+/**
+ * Derive deterministic, deeply frozen JSON Schemas for a query's parameters and result rows (L5, L10).
+ * Accepts a `CompiledQuery`, a `SealedEntry`, or an `EndpointSpec`.
+ */
+export function toJsonSchema(input: JsonSchemaInput, options: JsonSchemaOptions = {}): QueryJsonSchema {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    fail("E-TYPE", "toJsonSchema() expects a CompiledQuery, SealedEntry, or EndpointSpec.");
+  }
+  if (options === null || typeof options !== "object" || Array.isArray(options)) {
+    fail("E-TYPE", "toJsonSchema() options must be a plain object.");
+  }
+  const draft = options.draft ?? "2020-12";
+  if (draft !== "2020-12" && draft !== "draft-07") {
+    fail("E-TYPE", `toJsonSchema() unsupported draft ${JSON.stringify(draft)}; expected "2020-12" or "draft-07".`);
+  }
+  const bigintAsString = options.bigintAsString ?? "unsafe";
+  if (bigintAsString !== "unsafe" && bigintAsString !== "always") {
+    fail("E-TYPE", `toJsonSchema() unsupported bigintAsString ${JSON.stringify(bigintAsString)}; expected "unsafe" or "always".`);
+  }
+  const additionalProperties = options.additionalProperties ?? false;
+  if (typeof additionalProperties !== "boolean") {
+    fail("E-TYPE", "toJsonSchema() additionalProperties must be a boolean.");
+  }
+
+  let params: readonly ParamInfo[] | readonly { readonly name: string; readonly type: string; readonly required: boolean; readonly many?: true }[];
+  let columns: readonly ResultColumn[] | readonly { readonly name: string; readonly type: string }[] | undefined;
+
+  const rec = input as unknown as Record<string, unknown>;
+  if ("unbound" in rec && rec["unbound"] !== undefined) {
+    if (!Array.isArray(rec["unbound"])) {
+      fail("E-TYPE", "toJsonSchema() expects CompiledQuery.unbound to be an array.");
+    }
+    if ("schema" in rec && rec["schema"] !== undefined && !Array.isArray(rec["schema"])) {
+      fail("E-TYPE", "toJsonSchema() expects CompiledQuery.schema to be an array when provided.");
+    }
+    params = rec["unbound"] as readonly ParamInfo[];
+    columns = rec["schema"] as readonly ResultColumn[] | undefined;
+  } else if ("parameters" in rec && rec["parameters"] !== undefined) {
+    if (!Array.isArray(rec["parameters"])) {
+      fail("E-TYPE", "toJsonSchema() expects SealedEntry/EndpointSpec parameters to be an array.");
+    }
+    if ("columns" in rec && rec["columns"] !== undefined && !Array.isArray(rec["columns"])) {
+      fail("E-TYPE", "toJsonSchema() expects SealedEntry.columns to be an array when provided.");
+    }
+    params = rec["parameters"] as readonly { readonly name: string; readonly type: string; readonly required: boolean; readonly many?: true }[];
+    columns = rec["columns"] as readonly { readonly name: string; readonly type: string }[] | undefined;
+  } else {
+    fail("E-TYPE", "toJsonSchema() expects a CompiledQuery, SealedEntry, or EndpointSpec.");
+  }
+
+  const $schema = draft === "2020-12" ? SCHEMA_2020_12 : SCHEMA_DRAFT_07;
+  const out: QueryJsonSchema = {
+    $schema,
+    parameters: buildParametersSchema(params, bigintAsString, draft, additionalProperties),
+    row: buildRowSchema(columns, bigintAsString, draft, additionalProperties),
+  };
+  return deepFreezeSchema(out);
+}
+
