@@ -1,0 +1,28 @@
+-- issue-calendar-hygiene: Per open issue, what are the month-end close date, quarter start, month-end flag, and prior-month / 35-day lookback windows?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(state.eq('open':Enum8('open' = 1, 'closed' = 2)))
+--     .select(number: number, created_month_end: created_at.lastDayOfMonth(tz: 'UTC'), created_is_eom: created_at.isEndOfMonth(tz: 'UTC'), created_quarter_start: created_at.startOfQuarter(tz: 'UTC'), prev_month_at: created_at.addMonths(-1:Int64), lookback_35d_date: created_at.lastDayOfMonth(tz: 'UTC').addDays(-35:Int64), next_quarter_end: created_at.startOfQuarter(tz: 'UTC').addMonths(3:Int64).addDays(-1:Int64), date_is_eom: created_at.lastDayOfMonth(tz: 'UTC').isEndOfMonth(), date_soq: created_at.lastDayOfMonth(tz: 'UTC').startOfQuarter())
+--     .sortBy(number.asc())
+-- plan 59fa9edec0c4afafce13a94cac8bc46c
+SELECT _chdf_0.`number` AS `number`, addDays(addMonths(toDate32(toInt32(0)), (toInt64(toYear((toDate32(_chdf_0.`created_at`, {_chdf_p1:String})))) - 1970) * 12 + toInt64(toMonth((toDate32(_chdf_0.`created_at`, {_chdf_p1:String}))))), -1) AS `created_month_end`, toBool((toDayOfMonth(addDays(toDate32(_chdf_0.`created_at`, {_chdf_p1:String}), 1)) = 1)) AS `created_is_eom`, addMonths(toDate32(toInt32(0)), (toInt64(toYear((toDate32(_chdf_0.`created_at`, {_chdf_p1:String})))) - 1970) * 12 + intDiv(toInt64(toMonth((toDate32(_chdf_0.`created_at`, {_chdf_p1:String})))) - 1, 3) * 3) AS `created_quarter_start`, addMonths(_chdf_0.`created_at`, {_chdf_p2:Int64}) AS `prev_month_at`, addDays(addDays(addMonths(toDate32(toInt32(0)), (toInt64(toYear((toDate32(_chdf_0.`created_at`, {_chdf_p1:String})))) - 1970) * 12 + toInt64(toMonth((toDate32(_chdf_0.`created_at`, {_chdf_p1:String}))))), -1), {_chdf_p3:Int64}) AS `lookback_35d_date`, addDays(addMonths(addMonths(toDate32(toInt32(0)), (toInt64(toYear((toDate32(_chdf_0.`created_at`, {_chdf_p1:String})))) - 1970) * 12 + intDiv(toInt64(toMonth((toDate32(_chdf_0.`created_at`, {_chdf_p1:String})))) - 1, 3) * 3), {_chdf_p4:Int64}), {_chdf_p2:Int64}) AS `next_quarter_end`, toBool((toDayOfMonth(addDays(addDays(addMonths(toDate32(toInt32(0)), (toInt64(toYear((toDate32(_chdf_0.`created_at`, {_chdf_p1:String})))) - 1970) * 12 + toInt64(toMonth((toDate32(_chdf_0.`created_at`, {_chdf_p1:String}))))), -1), 1)) = 1)) AS `date_is_eom`, arrayMap(_chdf_x -> addMonths(toDate32(toInt32(0)), (toInt64(toYear(_chdf_x)) - 1970) * 12 + intDiv(toInt64(toMonth(_chdf_x)) - 1, 3) * 3), [addDays(addMonths(toDate32(toInt32(0)), (toInt64(toYear((toDate32(_chdf_0.`created_at`, {_chdf_p1:String})))) - 1970) * 12 + toInt64(toMonth((toDate32(_chdf_0.`created_at`, {_chdf_p1:String}))))), -1)])[1] AS `date_soq` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) ORDER BY _chdf_0.`number` ASC NULLS LAST
+-- _chdf_p0 String = "open"
+-- _chdf_p1 String = "UTC"
+-- _chdf_p2 Int64 = "-1"
+-- _chdf_p3 Int64 = "-35"
+-- _chdf_p4 Int64 = "3"
+-- on the fixture:
+--   number	created_month_end	created_is_eom	created_quarter_start	prev_month_at	lookback_35d_date	next_quarter_end	date_is_eom	date_soq
+--   3	2026-11-30	false	2026-10-01	2026-10-20 12:00:00	2026-10-26	2026-12-31	true	2026-10-01
+--   4	2026-11-30	false	2026-10-01	2026-10-20 12:00:00	2026-10-26	2026-12-31	true	2026-10-01
+--   5	2026-11-30	false	2026-10-01	2026-10-20 12:00:00	2026-10-26	2026-12-31	true	2026-10-01
+--   6	2026-11-30	false	2026-10-01	2026-10-20 12:00:00	2026-10-26	2026-12-31	true	2026-10-01
+--   7	2026-11-30	false	2026-10-01	2026-10-20 12:00:00	2026-10-26	2026-12-31	true	2026-10-01
+--   8	2026-11-30	false	2026-10-01	2026-10-20 12:00:00	2026-10-26	2026-12-31	true	2026-10-01
+--   9	2026-11-30	false	2026-10-01	2026-10-20 12:00:00	2026-10-26	2026-12-31	true	2026-10-01
+--   11	2026-11-30	false	2026-10-01	2026-10-20 12:00:00	2026-10-26	2026-12-31	true	2026-10-01
+--   17	2026-11-30	false	2026-10-01	2026-10-20 12:00:00	2026-10-26	2026-12-31	true	2026-10-01
+--   19	2026-11-30	false	2026-10-01	2026-10-20 12:00:00	2026-10-26	2026-12-31	true	2026-10-01
+--   21	2026-11-30	false	2026-10-01	2026-10-20 12:00:00	2026-10-26	2026-12-31	true	2026-10-01

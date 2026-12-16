@@ -813,6 +813,26 @@
       "summary": "Shift a date or timestamp backward by a fixed or calendar duration.",
       "example": "r.date.minus(\"30d\")"
     },
+    "lastDayOfMonth": {
+      "summary": "Last calendar day of the month.",
+      "example": "r.date.lastDayOfMonth()"
+    },
+    "isEndOfMonth": {
+      "summary": "True when the calendar date is month-end.",
+      "example": "r.date.isEndOfMonth()"
+    },
+    "addMonths": {
+      "summary": "Shift by N calendar months.",
+      "example": "r.date.addMonths(-1)"
+    },
+    "addDays": {
+      "summary": "Shift by N calendar days.",
+      "example": "r.date.addDays(-35)"
+    },
+    "startOfQuarter": {
+      "summary": "First calendar day of the quarter.",
+      "example": "r.date.startOfQuarter()"
+    },
     "round": {
       "summary": "Round a numeric expression to `decimals` places (default 0) using half-to-even tie breaking.",
       "example": "r.price.round(2)"

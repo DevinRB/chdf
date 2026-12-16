@@ -1064,3 +1064,40 @@ test("§4.1, §13 [fixture]: advise() suppresses A-KEY-FILTER for non-aggregate 
   assert.deepEqual(codes(orders.filter((r: Row) => r.search_tag.str.like("%tag%")).select("order_id")), ["A-WIDE-STRING"]);
   assert.deepEqual(codes(orders.filter((r: Row) => r.region.eq("US")).select("order_id")), ["A-KEY-FILTER"]);
 });
+
+test("§13 (#510) [fixture]: advise() / prunesKey recognizes constant RHS bounds using addMonths, addDays, startOfQuarter, and lastDayOfMonth without false A-KEY-FILTER", () => {
+  const base = table("market", "cal_keyed_510", [
+    ["as_of_date", "Date32"],
+    ["id", "UInt64"],
+    ["px", "Float64"],
+  ]);
+  const big = {
+    ...base,
+    rows: "500000",
+    sortingKey: ["as_of_date", "id"],
+    primaryKey: ["as_of_date", "id"],
+    columns: base.columns.map((c) =>
+      c.name === "as_of_date" || c.name === "id" ? { ...c, keys: { ...c.keys, sorting: true, primary: true } } : c,
+    ),
+  };
+  const cat = catalog(snapshotOf([big])) as unknown as { table(d: string, t: string): Row };
+  const keyed = cat.table("market", "cal_keyed_510");
+  const keyCodes = (f: Row): string[] =>
+    (f.advise() as { code: string }[]).map((a) => a.code).filter((c) => c === "A-KEY-FILTER" || c === "A-KEY-WRAPPED");
+
+  // Unfiltered or non-key filter triggers A-KEY-FILTER.
+  assert.deepEqual(keyCodes(keyed), ["A-KEY-FILTER"]);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.px.gt(0))), ["A-KEY-FILTER"]);
+
+  // Constant RHS bounds using addMonths, addDays, startOfQuarter, lastDayOfMonth prune without A-KEY-FILTER or A-KEY-WRAPPED.
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.ge(lit("2026-03-31", t.Date32).addMonths(-1)))), []);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.ge(lit("2026-04-01", t.Date32).addDays(-35)))), []);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.ge(lit("2026-04-15", t.Date32).startOfQuarter()))), []);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.le(lit("2026-03-15", t.Date32).lastDayOfMonth()))), []);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.ge(lit("2026-03-31", t.Date32).addMonths(param("m"))))), []);
+
+  // Wrapping the sorting key itself on LHS in a non-monotonic calendar helper emits A-KEY-WRAPPED.
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.isEndOfMonth().eq(true))), ["A-KEY-WRAPPED"]);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.addMonths(-1).ge(lit("2026-02-01", t.Date32)))), ["A-KEY-WRAPPED"]);
+});
+

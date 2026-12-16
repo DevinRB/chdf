@@ -2723,6 +2723,118 @@ test("O-5 [fixture]: exact quantile/median on Decimal(18, 2), Decimal(18, 8), an
   );
 });
 
+test("S15, S16, S25 [fixture]: toLocal() matches ClickHouse for lastDayOfMonth, isEndOfMonth, addMonths, addDays, startOfQuarter (#510)", async () => {
+  db.exec("DROP TABLE IF EXISTS local_cal_510");
+  db.exec(`CREATE TABLE local_cal_510 (
+    id UInt8,
+    d Date,
+    d32 Date32,
+    nd32 Nullable(Date32),
+    ts DateTime('UTC'),
+    ts_ny DateTime64(3, 'America/New_York'),
+    nts64 Nullable(DateTime64(3, 'UTC')),
+    n Int32,
+    nn Nullable(Int32)
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO local_cal_510 VALUES
+    (1, '2024-02-29', '1950-02-28', '1950-02-15', '2026-02-28 23:30:00', '2026-03-07 02:30:00.123', '2026-03-01 04:59:59.999', -1, -35),
+    (2, '2026-03-31', '2024-03-31', NULL,         '2026-03-01 00:15:00', '2026-10-31 01:30:00.456', NULL,                     0,  1),
+    (3, '2149-06-06', '2026-04-30', '2299-12-31', '2026-12-31 12:00:00', '2024-02-28 18:00:00.000', '2024-02-29 23:59:59.000', 3,  NULL)`);
+
+  const conn = await getDiffConn();
+  const T = tableRef("default", "local_cal_510", {
+    id: t.UInt8,
+    d: t.Date,
+    d32: t.Date32,
+    nd32: t.Nullable(t.Date32),
+    ts: t.DateTime("UTC"),
+    ts_ny: t.DateTime64(3, "America/New_York"),
+    nts64: t.Nullable(t.DateTime64(3, "UTC")),
+    n: t.Int32,
+    nn: t.Nullable(t.Int32),
+  });
+  const localT = toLocal(await conn.attach(T).collect());
+
+  const runBoth = async (buildQ: (f: any) => any) => {
+    const serverTbl = await conn.attach(buildQ(T)).collect();
+    assert.equal(serverTbl.meta.schemaDrift, undefined);
+    const localTbl = buildQ(localT).collect();
+    assert.deepEqual(canonicalRows(localTbl), canonicalRows(serverTbl));
+  };
+
+  await runBoth((f) =>
+    f
+      .assign((r: any) => ({
+        eom_d: r.d.isEndOfMonth(),
+        soq_d: r.d.startOfQuarter(),
+        ldm_d32: r.d32.lastDayOfMonth(),
+        eom_d32: r.d32.isEndOfMonth(),
+        soq_d32: r.d32.startOfQuarter(),
+        ldm_nd32: r.nd32.lastDayOfMonth(),
+        eom_nd32: r.nd32.isEndOfMonth(),
+        soq_nd32: r.nd32.startOfQuarter(),
+        ldm_ts_ny: r.ts.lastDayOfMonth({ tz: "America/New_York" }),
+        eom_ts_ny: r.ts.isEndOfMonth({ tz: "America/New_York" }),
+        ldm_nts_ny: r.nts64.lastDayOfMonth({ tz: "America/New_York" }),
+        eom_nts_ny: r.nts64.isEndOfMonth({ tz: "America/New_York" }),
+        soq_nts_ny: r.nts64.startOfQuarter({ tz: "America/New_York" }),
+        am_d32_lit: r.d32.addMonths(-1),
+        ad_d32_lit: r.d32.addDays(-35),
+        am_d32_col: r.d32.addMonths(r.n),
+        ad_d32_null: r.d32.addDays(r.nn),
+        am_ny: r.ts_ny.addMonths(r.n),
+        ad_ny: r.ts_ny.addDays(1),
+        ad_nts: r.nts64.addDays(r.nn),
+      }))
+      .select(
+        "id",
+        "eom_d",
+        "soq_d",
+        "ldm_d32",
+        "eom_d32",
+        "soq_d32",
+        "ldm_nd32",
+        "eom_nd32",
+        "soq_nd32",
+        "ldm_ts_ny",
+        "eom_ts_ny",
+        "ldm_nts_ny",
+        "eom_nts_ny",
+        "soq_nts_ny",
+        "am_d32_lit",
+        "ad_d32_lit",
+        "am_d32_col",
+        "ad_d32_null",
+        "am_ny",
+        "ad_ny",
+        "ad_nts",
+      )
+      .sortBy("id"),
+  );
+
+  // Filter using isEndOfMonth and addMonths/addDays in toLocal().
+  await runBoth((f) =>
+    f
+      .filter((r: any) => r.d32.isEndOfMonth().and(r.d32.addMonths(-1).ge(lit("1950-01-01", t.Date32))))
+      .select("id", "d32")
+      .sortBy("id"),
+  );
+  assert.equal(codeOf(() => localT.filter((r: any) => r.d32.addMonths(param("m")).ge(lit("1950-01-01", t.Date32)))), "E-UNSUPPORTED-LOCAL");
+
+  // Row 3 has Date('2149-06-06'); check valid-range Date projections match without overflow.
+  await runBoth((f) =>
+    f
+      .filter((r: any) => r.id.le(2))
+      .assign((r: any) => ({
+        ldm_d: r.d.lastDayOfMonth(),
+        am_d: r.d.addMonths(-1),
+        ad_d: r.d.addDays(-10),
+      }))
+      .select("id", "ldm_d", "am_d", "ad_d")
+      .sortBy("id"),
+  );
+});
+
 
 
 

@@ -373,7 +373,7 @@ function argument(arg: Arg, row: Row, left?: Row, lam?: Ex): unknown {
 /** The methods a formula writes as operators (spec §5.4). */
 const OPERATORS: Readonly<Record<string, string>> = { add: "+", sub: "-", mul: "*", div: "/", mod: "%", pow: "^", eq: "=", ne: "!=", lt: "<", le: "<=", gt: ">", ge: ">=", and: "and", or: "or" };
 /** The built-ins a formula calls with their receiver first, where their arguments are values. */
-const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "str.concat", "str.replace", "str.trim", "str.trimLeft", "str.trimRight", "str.split", "str.match", "str.extract", "str.replaceRegex", "str.padLeft", "str.padRight", "str.position", "bytes.len", "bytes.slice", "dt.floorDate", "dt.dayOfWeek", "dt.week", "dt.quarter", "dt.format", "dt.parse", "arr.len", "arr.at", "arr.contains", "arr.distinct", "arr.sort", "arr.sum", "keys", "plus", "minus", "round", "floor", "ceil", "sign", "ln", "log2", "log10", "exp", "sqrt", "erf", "erfc", "coalesce", "greatest", "least"]);
+const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "str.concat", "str.replace", "str.trim", "str.trimLeft", "str.trimRight", "str.split", "str.match", "str.extract", "str.replaceRegex", "str.padLeft", "str.padRight", "str.position", "bytes.len", "bytes.slice", "dt.floorDate", "dt.dayOfWeek", "dt.week", "dt.quarter", "dt.format", "dt.parse", "arr.len", "arr.at", "arr.contains", "arr.distinct", "arr.sort", "arr.sum", "keys", "plus", "minus", "lastDayOfMonth", "isEndOfMonth", "addMonths", "addDays", "startOfQuarter", "round", "floor", "ceil", "sign", "ln", "log2", "log10", "exp", "sqrt", "erf", "erfc", "coalesce", "greatest", "least"]);
 
 /**
  * `x` written as a formula and read by `expr` (spec §5.4, decision 0059), held to the tree its fluent form builds: an operator
@@ -1614,7 +1614,7 @@ export function temporalCase(seed: number): Case {
   const zones = ["UTC", "America/New_York", "Asia/Kolkata", "Europe/Paris"] as const;
 
   const datePartExpr = (): X | undefined => {
-    const k = Math.floor(next() * 12);
+    const k = Math.floor(next() * 17);
     if (k === 0) return valid(call("dt.year", col("d")));
     if (k === 1) return valid(call("dt.month", col("d")));
     if (k === 2) return valid(call("dt.day", col("d")));
@@ -1626,13 +1626,21 @@ export function temporalCase(seed: number): Case {
     if (k === 8) return valid(call("dt.quarter", col("d")));
     if (k === 9) return valid(call("dt.format", col("d"), { v: pick(["%Y-%m-%d", "%Y/%m/%e"]) }));
     if (k === 10) return valid(call("dt.floorDate", col("d"), { v: pick(["1d", "1w", "1mo", "1q", "1y"] as const) }));
+    if (k === 11) return valid(call("lastDayOfMonth", col("d")));
+    if (k === 12) return valid(call("isEndOfMonth", col("d")));
+    if (k === 13) return valid(call("startOfQuarter", col("d")));
+    if (k === 14) return valid(call("addMonths", col("d"), { v: pick([-12, -1, 0, 1, 3, 12] as const) }));
+    if (k === 15) return valid(call("addDays", col("d"), { v: pick([-35, -1, 0, 1, 35] as const) }));
     const step = pick(["1d", "1w", "1mo", "1q", "1y", "1h"] as const);
     return valid(next() < 0.5 ? call("dt.floor", col("d"), { v: step }) : call("dt.floor", col("d"), { v: step }, { o: { tz: pick(zones) } }));
   };
 
   const timePartExpr = (): X | undefined => {
     const target = next() < 0.5 ? col("ts") : col("ts64");
-    const method = pick(["dt.year", "dt.month", "dt.day", "dt.dayOfWeek", "dt.week", "dt.quarter", "dt.hour", "dt.minute", "dt.second", "dt.format"] as const);
+    const method = pick(["dt.year", "dt.month", "dt.day", "dt.dayOfWeek", "dt.week", "dt.quarter", "dt.hour", "dt.minute", "dt.second", "dt.format", "lastDayOfMonth", "isEndOfMonth", "startOfQuarter", "addMonths", "addDays"] as const);
+    if (method === "addMonths" || method === "addDays") {
+      return valid(call(method, target, next() < 0.35 ? col("n") : { v: pick([-35, -1, 0, 1, 12] as const) }));
+    }
     if (method === "dt.format") {
       const fmt = pick(["%Y-%m-%d %H:%i:%S", "%Y/%m/%e"]);
       return valid(next() < 0.5 ? call("dt.format", target, { v: fmt }) : call("dt.format", target, { v: fmt }, { o: { tz: pick(zones) } }));

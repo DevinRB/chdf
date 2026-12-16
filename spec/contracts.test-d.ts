@@ -1997,6 +1997,17 @@ const hWaveBuiltins = hTbl.select((r) => ({
   fmtTs: r.ts.dt.format("%Y-%m-%d", { tz: "UTC" }),
   pDefault: r.s.dt.parse({ tz: "UTC" }),
   pDate: r.s.dt.parse({ format: "%Y-%m-%d", type: t.Date }),
+  ldmDate: r.d.lastDayOfMonth(),
+  eomDate: r.d.isEndOfMonth(),
+  amDate: r.d.addMonths(-1),
+  adDate: r.d.addDays(r.i),
+  amNull: r.d.addMonths(r.ni),
+  soqDate: r.d.startOfQuarter(),
+  ldmTs: r.ts.lastDayOfMonth({ tz: "UTC" }),
+  eomTs: r.ts.isEndOfMonth(),
+  amTs: r.ts.addMonths(param("m")),
+  adTs: r.ts.addDays(param("d", t.Int64)),
+  soqTs: r.ts.startOfQuarter({ tz: "America/New_York" }),
 }));
 assert<Equal<typeof hWaveBuiltins.c.rep, Expr<TStr, false>>>();
 assert<Equal<typeof hWaveBuiltins.c.repNull, Expr<TStr, true>>>();
@@ -2021,6 +2032,17 @@ assert<Equal<typeof hWaveBuiltins.c.dowDate, Expr<TInt<8, false>, false>>>();
 assert<Equal<typeof hWaveBuiltins.c.fdDate, Expr<TDate, false>>>();
 assert<Equal<typeof hWaveBuiltins.c.pDefault, Expr<TTime, true>>>();
 assert<Equal<typeof hWaveBuiltins.c.pDate, Expr<TDate, true>>>();
+assert<Equal<typeof hWaveBuiltins.c.ldmDate, Expr<TDate, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.eomDate, Expr<TBool, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.amDate, Expr<TDate, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.adDate, Expr<TDate, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.amNull, Expr<TDate, true>>>();
+assert<Equal<typeof hWaveBuiltins.c.soqDate, Expr<TDate, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.ldmTs, Expr<TDate, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.eomTs, Expr<TBool, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.amTs, Expr<TTime, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.adTs, Expr<TTime, false>>>();
+assert<Equal<typeof hWaveBuiltins.c.soqTs, Expr<TDate, false>>>();
 
 // @ts-expect-error floorDate is only defined on Date/Date32 columns
 hTbl.c.ts.dt.floorDate("1d");
@@ -2028,6 +2050,16 @@ hTbl.c.ts.dt.floorDate("1d");
 hTbl.c.d.dt.dayOfWeek({ tz: "UTC" });
 // @ts-expect-error Date.dt.format rejects tz option
 hTbl.c.d.dt.format("%Y-%m-%d", { tz: "UTC" });
+// @ts-expect-error Date.lastDayOfMonth rejects tz option
+hTbl.c.d.lastDayOfMonth({ tz: "UTC" });
+// @ts-expect-error Date.isEndOfMonth rejects tz option
+hTbl.c.d.isEndOfMonth({ tz: "UTC" });
+// @ts-expect-error Date.startOfQuarter rejects tz option
+hTbl.c.d.startOfQuarter({ tz: "UTC" });
+// @ts-expect-error addMonths rejects string offset
+hTbl.c.d.addMonths("1");
+// @ts-expect-error addDays rejects Float64 expression offset
+hTbl.c.d.addDays(hTbl.c.f);
 // @ts-expect-error String does not offer numeric floor()
 hTbl.c.s.floor();
 // @ts-expect-error coalesce rejects incompatible fallback type

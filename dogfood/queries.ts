@@ -855,4 +855,24 @@ export const questions: readonly Question[] = [
         .select("id", "workflow", "event", "duration_s")
         .sortBy(desc("duration_s"), "id"),
   },
+  {
+    id: "issue-calendar-hygiene",
+    asks: "Per open issue, what are the month-end close date, quarter start, month-end flag, and prior-month / 35-day lookback windows?",
+    // Exercises lastDayOfMonth, isEndOfMonth, addMonths, addDays, startOfQuarter on timestamps and dates (#510).
+    frame: () =>
+      issues
+        .filter((r) => r.state.is.open)
+        .select((r) => ({
+          number: r.number,
+          created_month_end: r.created_at.lastDayOfMonth({ tz: "UTC" }),
+          created_is_eom: r.created_at.isEndOfMonth({ tz: "UTC" }),
+          created_quarter_start: r.created_at.startOfQuarter({ tz: "UTC" }),
+          prev_month_at: r.created_at.addMonths(-1),
+          lookback_35d_date: r.created_at.lastDayOfMonth({ tz: "UTC" }).addDays(-35),
+          next_quarter_end: r.created_at.startOfQuarter({ tz: "UTC" }).addMonths(3).addDays(-1),
+          date_is_eom: r.created_at.lastDayOfMonth({ tz: "UTC" }).isEndOfMonth(),
+          date_soq: r.created_at.lastDayOfMonth({ tz: "UTC" }).startOfQuarter(),
+        }))
+        .sortBy("number"),
+  },
 ];

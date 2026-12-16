@@ -269,6 +269,11 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "JsonAccessors.jsonPath": "L8-validated JSON subcolumn path extractor (decision 0139): test/engine.test.ts and test/local.test.ts hold it",
   "TupleAccessors.tupleAt": "1-based Tuple positional extractor (decision 0139): test/engine.test.ts and test/local.test.ts hold it",
   "DynamicAccessors.tupleAt": "untyped dynamic frame accessor; generator draws typed tables",
+  "DynamicAccessors.lastDayOfMonth": "untyped dynamic frame accessor; generator draws typed tables",
+  "DynamicAccessors.isEndOfMonth": "untyped dynamic frame accessor; generator draws typed tables",
+  "DynamicAccessors.addMonths": "untyped dynamic frame accessor; generator draws typed tables",
+  "DynamicAccessors.addDays": "untyped dynamic frame accessor; generator draws typed tables",
+  "DynamicAccessors.startOfQuarter": "untyped dynamic frame accessor; generator draws typed tables",
   "Frame.insertInto": "compiles a pure parameterized INSERT INTO ... SELECT query without executing writes (§5.2, #464, decision 0150): test/engine.test.ts holds it",
   subquery: "uncorrelated single-column scalar subquery (§5.1, §8.4, #495, decision 0155): test/engine.test.ts, test/local.test.ts, and test/reference.test.ts hold it to ClickHouse and reference parity",
 };

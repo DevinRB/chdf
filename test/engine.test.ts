@@ -6711,4 +6711,202 @@ test("§4.1, §4.4, L10 [fixture]: live connect(), lazy open(), and pull discove
   }
 });
 
+test("S15, S16, S25, L8 [fixture]: calendar and period-end primitives handle pre-1970 Date32, leap years, DST tz, Nullable, params, zero schemaDrift, and MergeTree EXPLAIN ESTIMATE pruning (#510)", async () => {
+  db.exec("DROP TABLE IF EXISTS market.h5_cal_vals");
+  db.exec(`CREATE TABLE market.h5_cal_vals (
+    id UInt8,
+    d Date,
+    d32 Date32,
+    nd Nullable(Date),
+    nd32 Nullable(Date32),
+    ts DateTime('UTC'),
+    ts_ny DateTime64(3, 'America/New_York'),
+    nts Nullable(DateTime64(3, 'UTC')),
+    n Int32,
+    nn Nullable(Int32),
+    u8 UInt8
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.h5_cal_vals VALUES
+    (1, '2024-02-29', '1950-02-28', '2024-02-28', '1950-02-15', '2026-02-28 23:30:00', '2026-03-07 02:30:00.123', '2026-03-01 04:59:59.999', -1, -35, 1),
+    (2, '2026-02-28', '2000-02-29', NULL,         NULL,         '2026-03-01 05:00:00', '2026-10-31 01:30:00.456', '2026-03-01 05:00:00.000',  0,  NULL, 0),
+    (3, '2149-06-06', '2026-03-31', '2149-05-31', '2299-12-31', '2026-06-30 12:00:00', '2026-02-08 02:30:00.789', NULL,                       3,   1,  35)`);
 
+  const snap = pull(db, ["market"], { pulledAt: "2026-12-16T00:00:00Z", stats: false });
+  const V = tableRef("market", "h5_cal_vals", {
+    id: t.UInt8,
+    d: t.Date,
+    d32: t.Date32,
+    nd: t.Nullable(t.Date),
+    nd32: t.Nullable(t.Date32),
+    ts: t.DateTime("UTC"),
+    ts_ny: t.DateTime64(3, "America/New_York"),
+    nts: t.Nullable(t.DateTime64(3, "UTC")),
+    n: t.Int32,
+    nn: t.Nullable(t.Int32),
+    u8: t.UInt8,
+  });
+
+  const rows = db.run(
+    V.select((r) => ({
+      id: r.id,
+      eom_d: r.d.isEndOfMonth(),
+      eom_d32: r.d32.isEndOfMonth(),
+      eom_nd: r.nd.isEndOfMonth(),
+      eom_nd32: r.nd32.isEndOfMonth(),
+      eom_ts_ny: r.ts.isEndOfMonth({ tz: "America/New_York" }),
+      eom_nts_ny: r.nts.isEndOfMonth({ tz: "America/New_York" }),
+      ldm_d32: r.d32.lastDayOfMonth(),
+      soq_d32: r.d32.startOfQuarter(),
+      ldm_nd32: r.nd32.lastDayOfMonth(),
+      soq_nd32: r.nd32.startOfQuarter(),
+      ldm_nts_ny: r.nts.lastDayOfMonth({ tz: "America/New_York" }),
+      soq_nts_ny: r.nts.startOfQuarter({ tz: "America/New_York" }),
+      am_d32: r.d32.addMonths(r.n),
+      ad_d32_nn: r.d32.addDays(r.nn),
+      ad_d32_u8: r.d32.addDays(r.u8),
+      am_param: r.d32.addMonths(param("m")),
+      ad_param: r.d32.addDays(param("d", t.Int64)),
+      ad_ny: r.ts_ny.addDays(1),
+      am_ny: r.ts_ny.addMonths(1),
+    }))
+      .bind({ m: -1, d: -35 })
+      .sortBy("id"),
+  );
+
+  assert.deepEqual(rows, [
+    {
+      id: "1",
+      eom_d: "true",
+      eom_d32: "true",
+      eom_nd: "false",
+      eom_nd32: "false",
+      eom_ts_ny: "true",
+      eom_nts_ny: "true",
+      ldm_d32: "1950-02-28",
+      soq_d32: "1950-01-01",
+      ldm_nd32: "1950-02-28",
+      soq_nd32: "1950-01-01",
+      ldm_nts_ny: "2026-02-28",
+      soq_nts_ny: "2026-01-01",
+      am_d32: "1950-01-28",
+      ad_d32_nn: "1950-01-24",
+      ad_d32_u8: "1950-03-01",
+      am_param: "1950-01-28",
+      ad_param: "1950-01-24",
+      ad_ny: "2026-03-08 01:30:00.123",
+      am_ny: "2026-04-07 02:30:00.123",
+    },
+    {
+      id: "2",
+      eom_d: "true",
+      eom_d32: "true",
+      eom_nd: null,
+      eom_nd32: null,
+      eom_ts_ny: "false",
+      eom_nts_ny: "false",
+      ldm_d32: "2000-02-29",
+      soq_d32: "2000-01-01",
+      ldm_nd32: null,
+      soq_nd32: null,
+      ldm_nts_ny: "2026-03-31",
+      soq_nts_ny: "2026-01-01",
+      am_d32: "2000-02-29",
+      ad_d32_nn: null,
+      ad_d32_u8: "2000-02-29",
+      am_param: "2000-01-29",
+      ad_param: "2000-01-25",
+      ad_ny: "2026-11-01 01:30:00.456",
+      am_ny: "2026-11-30 01:30:00.456",
+    },
+    {
+      id: "3",
+      eom_d: "false",
+      eom_d32: "true",
+      eom_nd: "true",
+      eom_nd32: "true",
+      eom_ts_ny: "true",
+      eom_nts_ny: null,
+      ldm_d32: "2026-03-31",
+      soq_d32: "2026-01-01",
+      ldm_nd32: "2299-12-31",
+      soq_nd32: "2299-10-01",
+      ldm_nts_ny: null,
+      soq_nts_ny: null,
+      am_d32: "2026-06-30",
+      ad_d32_nn: "2026-04-01",
+      ad_d32_u8: "2026-05-05",
+      am_param: "2026-02-28",
+      ad_param: "2026-02-24",
+      ad_ny: "2026-02-09 02:30:00.789",
+      am_ny: "2026-03-08 01:30:00.789",
+    },
+  ]);
+
+  // Verify zero schemaDrift over both RowBinary and ArrowStream across Date, Date32, Nullable, DateTime64.
+  for (const codec of ["row_binary", "arrow_uncompressed"] as const) {
+    const conn = buildConnection(snap, defaultCapabilities({ codec }), db.transport());
+    const tbl = conn.attach(
+      V.filter((r) => r.id.le(2)).select((r) => ({
+        id: r.id,
+        ldm_d: r.d.lastDayOfMonth(),
+        soq_d: r.d.startOfQuarter(),
+        eom_d: r.d.isEndOfMonth(),
+        ldm_d32: r.d32.lastDayOfMonth(),
+        soq_d32: r.d32.startOfQuarter(),
+        ldm_nd: r.nd.lastDayOfMonth(),
+        soq_nd: r.nd.startOfQuarter(),
+        eom_nd: r.nd.isEndOfMonth(),
+        ldm_nts: r.nts.lastDayOfMonth({ tz: "America/New_York" }),
+        am_d: r.d.addMonths(-1),
+        ad_d: r.d.addDays(-10),
+        am_d32: r.d32.addMonths(r.n),
+        ad_ny: r.ts_ny.addDays(1),
+        ad_nn: r.d32.addDays(r.nn),
+      })),
+    );
+    const collected = await tbl.sortBy("id").collect();
+    assert.equal(collected.meta.schemaDrift, undefined, `${codec} calendar primitives must have zero schemaDrift`);
+    assert.equal(collected.numRows, 2);
+  }
+
+  // MergeTree partition + sorting-key pruning with EXPLAIN ESTIMATE and EXPLAIN indexes = 1.
+  db.exec("DROP TABLE IF EXISTS market.h5_cal_mt");
+  db.exec(`CREATE TABLE market.h5_cal_mt (
+    id UInt32,
+    as_of_date Date32,
+    d Date
+  ) ENGINE = MergeTree()
+  PARTITION BY toYYYYMM(as_of_date)
+  ORDER BY (as_of_date, id)
+  SETTINGS index_granularity = 4`);
+  db.exec(`INSERT INTO market.h5_cal_mt
+    SELECT number,
+           addDays(toDate32('2026-01-01'), number),
+           addDays(toDate('2026-01-01'), number)
+    FROM numbers(120)`);
+
+  const Mt = tableRef("market", "h5_cal_mt", { id: t.UInt32, as_of_date: t.Date32, d: t.Date });
+  const snapMt = pull(db, ["market"], { pulledAt: "2026-12-16T00:00:00Z", stats: false });
+  const connMt = buildConnection(snapMt, defaultCapabilities(), db.transport());
+
+  const estAll = await connMt.attach(Mt).estimate();
+  const qAddMonths = Mt.filter((r) => r.as_of_date.ge(lit("2026-03-31", t.Date32).addMonths(-1)));
+  const qAddDays = Mt.filter((r) => r.as_of_date.ge(lit("2026-04-01", t.Date32).addDays(-35)));
+  const qStartQ = Mt.filter((r) => r.as_of_date.le(lit("2026-01-15", t.Date32).startOfQuarter()));
+  const qLastDay = Mt.filter((r) => r.as_of_date.ge(lit("2026-02-15", t.Date32).lastDayOfMonth()));
+  const estMonths = await connMt.attach(qAddMonths).estimate();
+  const estDays = await connMt.attach(qAddDays).estimate();
+  const estStartQ = await connMt.attach(qStartQ).estimate();
+  const estLastDay = await connMt.attach(qLastDay).estimate();
+
+  assert.equal(estAll.rows, 120n);
+  assert.ok(estMonths.rows < 120n && estMonths.parts < estAll.parts, `addMonths RHS filter should prune parts/rows: rows=${estMonths.rows}, parts=${estMonths.parts}/${estAll.parts}`);
+  assert.ok(estDays.rows < 120n && estDays.parts < estAll.parts, `addDays RHS filter should prune parts/rows: rows=${estDays.rows}, parts=${estDays.parts}/${estAll.parts}`);
+  assert.ok(estStartQ.rows < 120n && estStartQ.parts < estAll.parts, `startOfQuarter RHS filter should prune parts/rows: rows=${estStartQ.rows}, parts=${estStartQ.parts}/${estAll.parts}`);
+  assert.ok(estLastDay.rows < 120n && estLastDay.parts < estAll.parts, `lastDayOfMonth RHS filter should prune parts/rows: rows=${estLastDay.rows}, parts=${estLastDay.parts}/${estAll.parts}`);
+  for (const [label, q] of [["addMonths", qAddMonths], ["addDays", qAddDays], ["startOfQuarter", qStartQ], ["lastDayOfMonth", qLastDay]] as const) {
+    const g = granules(q, {}, "", "none");
+    assert.notEqual(g, "none", `${label} must report primary-key granules`);
+    assert.ok(Number(g.split("/")[0]) < Number(g.split("/")[1]), `expected ${label} granule pruning, got ${g}`);
+  }
+});
