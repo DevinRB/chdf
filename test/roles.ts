@@ -48,8 +48,9 @@ export function snapshot(trades: TableRoles, quotes: TableRoles): CatalogSnapsho
 export type Value = { readonly c: string } | { readonly sum: readonly [string, string] } | { readonly diff: readonly [string, string] } | { readonly nan: string } | { readonly twice: string } | { readonly fn: string } | { readonly raw: string };
 export interface Reduction {
   readonly name: string;
-  readonly kernel: "sum" | "mean" | "first" | "last" | "min" | "max" | "count" | "quantile" | "std" | "wavg" | "ewm";
+  readonly kernel: "sum" | "mean" | "first" | "last" | "argMax" | "argMin" | "min" | "max" | "count" | "quantile" | "std" | "wavg" | "ewm";
   readonly of: Value;
+  readonly by?: string;
   readonly weight?: string;
   /** The weight with NaN made NULL: the column still, to every role. */
   readonly weightNan?: true;
@@ -108,7 +109,7 @@ const value = (r: Row, v: Value): any =>
 const record = (r: Row, exprs: readonly (readonly [string, Value])[]): Row => Object.fromEntries(exprs.map(([name, v]) => [name, value(r, v)]));
 function reduction(r: Row, m: Reduction): any {
   const of = value(r, m.of);
-  let made = m.kernel === "count" ? count() : m.kernel === "quantile" ? of.quantile(0.5) : m.kernel === "wavg" ? of.wavg(m.weightNan ? r[m.weight!].nanToNull() : r[m.weight!]) : m.kernel === "ewm" ? of.ewm({ halflife: "1h" }) : of[m.kernel]();
+  let made = m.kernel === "count" ? count() : m.kernel === "quantile" ? of.quantile(0.5) : m.kernel === "wavg" ? of.wavg(m.weightNan ? r[m.weight!].nanToNull() : r[m.weight!]) : m.kernel === "ewm" ? of.ewm({ halflife: "1h" }) : m.kernel === "argMax" || m.kernel === "argMin" ? of[m.kernel](r[m.by!]) : of[m.kernel]();
   if (m.where) made = made.where(r[Object.keys(r)[0]!].notNull());
   return m.distinct ? made.distinct() : made;
 }
@@ -407,7 +408,7 @@ function aggregated(m: Model, keys: readonly string[], measures: readonly Reduct
     const first = columns[0] === undefined ? undefined : measureOf(m, columns[0]);
     let made: Claim | undefined;
     if (r.kernel === "sum") made = columns.length === 2 ? summed(m, r.name, columns as [string, string]) : first?.m.kind === "additive" ? measureClaim(r.name, first.m, first.inferred) : undefined;
-    else if (/^(mean|first|last)$/.test(r.kernel) && columns.length === 1 && first?.m.kind === "snapshot" && first.m.entityKey.every(key)) made = measureClaim(r.name, first.m, first.inferred);
+    else if (/^(mean|first|last|argMax|argMin)$/.test(r.kernel) && columns.length === 1 && first?.m.kind === "snapshot" && first.m.entityKey.every(key)) made = measureClaim(r.name, first.m, first.inferred);
     if (!made) continue;
     carried.push(made);
     for (const column of columns) carriers.add(column);
@@ -915,7 +916,11 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
         return kernel === "wavg" ? { name, kernel, of: { c: ratio.column! }, weight, ...(floats.includes(weight) && next() < 0.5 ? { weightNan: true as const } : {}) } : { name, kernel, of: { c: ratio.column! } };
       }
       // A level under each reduction that keeps it one, and under those that do not: its sum, its max, and its distinct values.
-      if (levels.length && steer < 0.4) return { name, kernel: pick(["sum", "mean", "last", "first", "max"] as const), of: { c: pick(levels).column! }, ...(next() < 0.2 ? { distinct: true as const } : {}) };
+      if (levels.length && steer < 0.4) {
+        const lk = pick(scalars.length ? (["sum", "mean", "last", "first", "argMax", "argMin", "max"] as const) : (["sum", "mean", "last", "first", "max"] as const));
+        if (lk === "argMax" || lk === "argMin") return { name, kernel: lk, of: { c: pick(levels).column! }, by: column(scalars) };
+        return { name, kernel: lk, of: { c: pick(levels).column! }, ...(next() < 0.2 ? { distinct: true as const } : {}) };
+      }
       if (guesses.length && steer < 0.55) return { name, kernel: "sum", of: guessed() };
       // A clock under what carries it, the max of every row of a group, and under what does not: its min, and its max over some.
       if (clocks.length && steer < 0.68) return { name, kernel: pick(["max", "max", "min"] as const), of: { c: pick(clocks) }, ...(next() < 0.3 ? { where: true as const } : {}) };
@@ -929,7 +934,9 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       }
       // A float with NaN made NULL is the column still, to every role: one that is a measure, more often than not.
       const of: Value = measured.length && next() < 0.3 ? { nan: pick(measured) } : floats.length && next() < 0.15 ? { nan: pick(floats) } : { c: column(numbers) };
-      return { name, kernel: pick(["sum", "sum", "sum", "mean", "mean", "first", "last", "min", "max", "quantile", "std", "ewm"] as const), of, ...extra };
+      const gk = pick(scalars.length ? (["sum", "sum", "sum", "mean", "mean", "first", "last", "argMax", "argMin", "min", "max", "quantile", "std", "ewm"] as const) : (["sum", "sum", "sum", "mean", "mean", "first", "last", "min", "max", "quantile", "std", "ewm"] as const));
+      if (gk === "argMax" || gk === "argMin") return { name, kernel: gk, of, by: column(scalars), ...(next() < 0.15 ? { where: true as const } : {}) };
+      return { name, kernel: gk, of, ...extra };
     });
   const verbs: Step["verb"][] = ["select", "selectAs", "assign", "drop", "rename", "sortBy", "limit", "limitBy", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union", "tap"];
   if (scalars.length) verbs.push("filter");

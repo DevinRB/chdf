@@ -29,7 +29,7 @@ export const ROUNDINGS = ["half_away_from_zero", "truncate"] as const;
 /** Each kernel: how many arguments it takes, then the options it may carry. `!` marks an option it always carries. */
 export const KERNELS = {
   count: "1", sum: "1 minCount", mean: "1", min: "1", max: "1", nunique: "1 approx", quantile: "1 p! approx",
-  std: "1 ddof!", var: "1 ddof!", cov: "2 ddof!", corr: "2", wavg: "2", first: "1 orderBy", last: "1 orderBy", ewm: "1 halflife! orderBy",
+  std: "1 ddof!", var: "1 ddof!", cov: "2 ddof!", corr: "2", wavg: "2", first: "1 orderBy", last: "1 orderBy", argMax: "2+", argMin: "2+", ewm: "1 halflife! orderBy",
   rowNumber: "0 orderBy", rank: "0 orderBy", denseRank: "0 orderBy",
   ntile: "0 n! orderBy", percentRank: "0 orderBy", cumeDist: "0 orderBy", nthValue: "1 n! orderBy",
 } as const;
@@ -1245,6 +1245,10 @@ export class Ex {
   /** The first and the last value in the order given, or in the frame's own (S1). */
   first(options?: { orderBy?: unknown }): Ex { return this.#reduce("first", nullable(this.rt), ordered(options, "first")); }
   last(options?: { orderBy?: unknown }): Ex { return this.#reduce("last", nullable(this.rt), ordered(options, "last")); }
+  /** Value at the row maximizing `by` (single comparable key or non-empty priority tuple). */
+  argMax(by: unknown): Ex { return this.#argBy("argMax", by); }
+  /** Value at the row minimizing `by` (single comparable key or non-empty priority tuple). */
+  argMin(by: unknown): Ex { return this.#argBy("argMin", by); }
   /** The value `n` rows earlier in the partition's order; a negative `n` looks ahead. */
   shift(n: unknown = 1, options?: { by?: unknown; orderBy?: unknown }): Ex {
     if (this.grain !== "row") fail("E-COMBO", "shift() can only be called on a row expression.");
@@ -1335,7 +1339,7 @@ export class Ex {
     // The reduction over the distinct values of its argument, or the distinct tuples of its arguments, under S5's equality (decision 0041).
     if (this.node.args.length === 0) return fail("E-COMBO", "count() with no argument counts rows and cannot use distinct().", { suggestion: "Count distinct values of a column with r.x.nunique() or r.x.count().distinct()." });
     // A distinct value stands in many rows, so it has no one place in an order (decision 0058).
-    if (ORDERED.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel}() depends on row order and cannot be combined with distinct() (spec §5.3).`, { suggestion: `Call ${this.node.kernel}() without distinct(), or deduplicate rows with frame.distinct() before aggregating.` });
+    if (ORDERED.test(this.node.kernel) || /^(argMax|argMin)$/.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel}() depends on row order and cannot be combined with distinct() (spec §5.3).`, { suggestion: `Call ${this.node.kernel}() without distinct(), or deduplicate rows with frame.distinct() before aggregating.` });
     // Over distinct pairs the exact sums have no lowering yet: the server's sums take distinct values, not distinct pairs.
     if (this.node.kernel === "wavg" && this.rt.kind === "decimal") notYet("wavg of a Decimal under distinct (S13)");
     return this.#derive(freeze({ ...this.node, distinct: true }), this.rt);
@@ -1447,6 +1451,20 @@ export class Ex {
   #reduce(kernel: Kernel, rt: RType, options: Options = {}, ...more: readonly Node[]): Ex {
     if (this.grain !== "row") fail("E-COMBO", `Cannot call ${kernel}() on an aggregate reduction (nested aggregations are not allowed).`);
     return this.#derive(freeze({ kind: "agg", kernel, args: freeze([this.node, ...more]), options: freeze(options), where: null, distinct: false }), rt, "agg");
+  }
+
+  #argBy(kernel: "argMax" | "argMin", by: unknown): Ex {
+    const arr = Array.isArray(by);
+    const items = arr ? by : [by];
+    if (by === undefined || (arr && !items.length)) fail("E-TYPE", `${kernel}() needs a key.`);
+    if (isDeferred(this) || items.some(isDeferred)) {
+      return defer((s) => (resolveDeferred(this, s) as Ex)[kernel](arr ? items.map((x) => resolveDeferred(x, s)) : resolveDeferred(by, s)), "agg", nullable(this.rt));
+    }
+    return this.#reduce(kernel, nullable(this.rt), {}, ...items.map((x) => {
+      const ex = row(x, `${kernel} key`);
+      if (/^(array|map|json|tuple|opaque)$/.test(ex.rt.kind)) fail("E-TYPE", `${kernel}() key: ${name(ex.rt)}.`);
+      return ex.node;
+    }));
   }
 
   /** A statistical kernel: numbers in, `Float64` out, NULL over no rows. */
@@ -2374,7 +2392,7 @@ strict(Ex.prototype, {
   and: 1, or: 1, not: 0, add: 1, sub: 1, mul: 1, div: 1, pow: 1, floordiv: 1, mod: 1, neg: 0, abs: 0, widen: 0, round: 1,
   floor: 0, ceil: 0, sign: 0, ln: 0, log2: 0, log10: 0, exp: 0, sqrt: 0, erf: 0, erfc: 0, isNaN: 0, nanToNull: 0,
   at: 1, keys: 0, jsonPath: 2, tupleAt: 1, plus: 1, minus: 1, addMonths: 1, addDays: 1, matches: 1,
-  count: 0, nunique: "1 approx", sum: 1, sumOrNull: 0, first: "1 orderBy", last: "1 orderBy", shift: "2 by orderBy", diff: "2 by orderBy",
+  count: 0, nunique: "1 approx", sum: 1, sumOrNull: 0, first: "1 orderBy", last: "1 orderBy", argMax: 1, argMin: 1, shift: "2 by orderBy", diff: "2 by orderBy",
   pctChange: "2 by orderBy", mean: 0, min: 0, max: 0, quantile: "2 approx", median: "1 approx", std: "1 ddof", var: "1 ddof", cov: "2 ddof", corr: 1,
   wavg: 1, ewm: "1 halflife orderBy", where: 1, distinct: 0,
   roll: "1 window on closed rows orderBy by minPeriods support", cum: "1 by orderBy support", over: "1 by support",

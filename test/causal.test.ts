@@ -862,3 +862,26 @@ test("L11, L15 [fixture]: (§8.2, §8.3, decision 0159) dual-clock checkCausal()
   assert.ok(taintedAsOf.violations.some((v) => /recordedAsOf column "futRec"/.test(v.reason)));
 });
 
+test("R2, §8.2 [fixture]: argMax/argMin are causally transparent in groupBy, roll/cum, and unbounded over() (#511)", () => {
+  const tCausal = tradesBase.withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", knownAt: { column: "known_at" } });
+
+  // Group aggregation, cum(), and backward roll() are causal and non-opaque.
+  const grp = tCausal.groupBy(["sym", "ts"]).agg((r) => ({ mx: r.px.argMax(r.seq), mn: r.px.argMin([r.ts, r.seq]) }));
+  assert.equal(grp.checkCausal().ok, true);
+  assert.equal(grp.checkCausal().opaque.length, 0);
+
+  const running = tCausal.assign((r) => ({
+    mx: r.px.argMax(r.seq).cum({ by: r.sym, orderBy: ["ts", "seq"] }),
+    mn: r.px.argMin([r.ts, r.seq]).roll({ by: r.sym, on: r.ts, window: "1h" }),
+  }));
+  assert.equal(running.checkCausal().ok, true);
+  assert.equal(running.checkCausal().opaque.length, 0);
+
+  // Unbounded partition .over() leaks future observations even through argMax/argMin.
+  const lookahead = tCausal.assign((r) => ({ mx: r.px.argMax(r.seq).over({ by: r.sym }) }));
+  const leakRes = lookahead.checkCausal();
+  assert.equal(leakRes.ok, false);
+  assert.equal(leakRes.opaque.length, 0);
+  assert.ok(leakRes.violations.length >= 1);
+});
+

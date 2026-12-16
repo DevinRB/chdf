@@ -2402,6 +2402,141 @@ test("S11, S14 [fixture]: wavg() converts integer arguments to Float64 while dis
   for (const settings of REDUCTION_SETTINGS) near(db.run(frame, settings), due, JSON.stringify(settings));
 });
 
+test("S2, S3, S4, L9 [fixture]: (§5.3) argMax()/argMin() cover LTV, priority tuples, .where(), NULL/NaN/empty, Bool/Decimal/Enum/UUID/IP/Array/Map/Tuple, keyless #159, and windows (#511)", () => {
+  db.exec(`
+    CREATE TABLE market.argmax_loans_511 (
+      loan_id LowCardinality(String),
+      as_of Nullable(Date32),
+      ingested DateTime64(3, 'UTC'),
+      series Nullable(String),
+      curr_ltv Nullable(Float64),
+      orig_ltv Nullable(Float64),
+      treasury Nullable(Decimal(18, 4)),
+      wt Nullable(Float64),
+      active Bool,
+      tier Enum8('A' = 1, 'B' = 2, 'C' = 3),
+      uid UUID,
+      addr IPv4,
+      tags Array(Int32),
+      meta Map(String, Int32),
+      pair Tuple(Int32, String)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO market.argmax_loans_511 VALUES
+      ('L1', '2026-01-01', '2026-01-01 00:00:00.000', 'DGS5',  65.5, 80.0, '4.1000', 2.0,  true,  'B', '00000000-0000-0000-0000-000000000002', '10.0.0.2', [1, 2], map('a', 1), (1, 'b')),
+      ('L1', '2026-01-02', '2026-01-01 01:00:00.000', 'DGS10', 70.0, NULL, '4.2500', nan,  false, 'A', '00000000-0000-0000-0000-000000000001', '10.0.0.1', [3],    map('b', 2), (2, 'a')),
+      ('L1', '2026-01-03', '2026-01-01 02:00:00.000', 'DGS10', -1.0, 75.0, '4.3500', 1.0,  true,  'B', '00000000-0000-0000-0000-000000000003', '10.0.0.3', [4],    map('c', 3), (3, 'c')),
+      ('L1', NULL,         '2026-01-01 05:00:00.000', 'DGS10', 99.0, 99.0, '9.9900', 0.5,  false, 'C', '00000000-0000-0000-0000-000000000004', '10.0.0.4', [9],    map('z', 9), (9, 'z')),
+      ('L2', NULL,         '2026-01-01 00:00:00.000', 'DGS5',  NULL, 50.0, NULL,     nan,  false, 'A', '00000000-0000-0000-0000-000000000005', '10.0.0.5', [],     map(),       (0, 'x'))
+  `);
+
+  const tbl = tableRef("market", "argmax_loans_511", {
+    loan_id: t.LowCardinality(t.String),
+    as_of: t.Nullable(t.Date32),
+    ingested: t.DateTime64(3, "UTC"),
+    series: t.Nullable(t.String),
+    curr_ltv: t.Nullable(t.Float64),
+    orig_ltv: t.Nullable(t.Float64),
+    treasury: t.Nullable(t.Decimal(18, 4)),
+    wt: t.Nullable(t.Float64),
+    active: t.Bool,
+    tier: t.Enum("A", "B", "C"),
+    uid: t.UUID,
+    addr: t.IPv4,
+    tags: t.Array(t.Int32),
+    meta: t.Map(t.String, t.Int32),
+    pair: t.Tuple(t.Int32, t.String),
+  });
+
+  const q = tbl
+    .groupBy("loan_id")
+    .agg((r) => ({
+      curr_ltv: r.curr_ltv.argMax(r.as_of).where(r.curr_ltv.notNull().and(r.curr_ltv.gt(0))),
+      orig_ltv: r.orig_ltv.argMax(r.as_of),
+      earliest_ltv: r.curr_ltv.argMin(r.as_of).where(r.curr_ltv.gt(0)),
+      treasury_pref: r.treasury.argMax([r.series.eq("DGS10"), r.ingested]),
+      tuple_skip_null: r.treasury.argMin([r.as_of, r.ingested]),
+      by_enum: r.treasury.argMax(r.tier),
+      by_uuid: r.treasury.argMax(r.uid),
+      by_ip: r.treasury.argMin(r.addr),
+      by_float_nan_mx: r.treasury.argMax([r.wt, r.ingested]),
+      by_float_nan_mn: r.treasury.argMin([r.wt, r.ingested]),
+      active_latest: r.active.argMax(r.ingested),
+      tags_latest: r.tags.argMax(r.ingested),
+      meta_empty: r.meta.argMin(r.ingested).where(r.curr_ltv.gt(999)),
+      pair_empty: r.pair.argMax(r.ingested).where(r.curr_ltv.gt(999)),
+    }))
+    .sortBy("loan_id");
+
+  const expected = [
+    {
+      loan_id: "L1",
+      curr_ltv: "70",
+      orig_ltv: "75",
+      earliest_ltv: "65.5",
+      treasury_pref: "9.99",
+      tuple_skip_null: "4.1",
+      by_enum: "9.99",
+      by_uuid: "9.99",
+      by_ip: "4.25",
+      by_float_nan_mx: "4.1",
+      by_float_nan_mn: "9.99",
+      active_latest: "false",
+      tags_latest: "[9]",
+      meta_empty: "{}",
+      pair_empty: null,
+    },
+    {
+      loan_id: "L2",
+      curr_ltv: null,
+      orig_ltv: null,
+      earliest_ltv: null,
+      treasury_pref: null,
+      tuple_skip_null: null,
+      by_enum: null,
+      by_uuid: null,
+      by_ip: null,
+      by_float_nan_mx: null,
+      by_float_nan_mn: null,
+      active_latest: "false",
+      tags_latest: "[]",
+      meta_empty: "{}",
+      pair_empty: null,
+    },
+  ];
+  for (const settings of REDUCTION_SETTINGS) assert.deepEqual(db.run(q, settings), expected, JSON.stringify(settings));
+
+  // Keyless compound expression (#159) + L9 uint8Bool check, empty-frame S4 check, and windows.
+  const keyless = tbl.agg((r) => ({
+    gt5: r.treasury.argMax([r.series.eq("DGS10"), r.ingested]).gt(5),
+    eq_active: r.active.argMax(r.ingested).eq(false),
+    empty_mx: r.treasury.argMax(r.ingested).where(r.curr_ltv.gt(999)),
+  }));
+  for (const settings of REDUCTION_SETTINGS) {
+    assert.deepEqual(db.run(keyless, settings), [{ gt5: "true", eq_active: "true", empty_mx: null }], JSON.stringify(settings));
+  }
+
+  const windowed = tbl
+    .expect(law.unique("loan_id", "ingested"), { assume: true })
+    .assign((r) => ({
+      w_over: r.treasury.argMax([r.as_of, r.ingested]).over({ by: r.loan_id }),
+      w_cum: r.curr_ltv.argMin(r.ingested).where(r.curr_ltv.gt(0)).cum({ by: r.loan_id, orderBy: ["ingested"] }),
+      w_roll: r.curr_ltv.argMax(r.ingested).roll({ by: r.loan_id, on: r.ingested, window: "2h" }),
+    }))
+    .filter((r) => r.loan_id.eq("L1"))
+    .select("ingested", "w_over", "w_cum", "w_roll")
+    .sortBy("ingested");
+  for (const settings of REDUCTION_SETTINGS) {
+    assert.deepEqual(db.run(windowed, settings), [
+      { ingested: "2026-01-01 00:00:00.000", w_over: "4.35", w_cum: "65.5", w_roll: "65.5" },
+      { ingested: "2026-01-01 01:00:00.000", w_over: "4.35", w_cum: "65.5", w_roll: "70" },
+      { ingested: "2026-01-01 02:00:00.000", w_over: "4.35", w_cum: "65.5", w_roll: "-1" },
+      { ingested: "2026-01-01 05:00:00.000", w_over: "4.35", w_cum: "65.5", w_roll: "99" },
+    ], JSON.stringify(settings));
+  }
+});
+
 test("S12, S11 [fixture]: var(), std(), cov(), and corr() evaluate Decimal(18) and Decimal(38) inputs as Float64 (decision 0041)", () => {
   db.exec("CREATE TABLE market.decimals (x Decimal(18, 4), y Nullable(Decimal(38, 10))) ENGINE = Memory");
   db.exec("INSERT INTO market.decimals VALUES (1.5, 2), (2.5, 3), (4, 7), (100, NULL)");

@@ -2347,6 +2347,53 @@ law.between(123, 0, 1);
 // @ts-expect-error law.matches requires a string regex pattern
 law.matches("fund_pretium_id", 123);
 
+const argMaxTbl = tableRef("market", "arg_max_t", {
+  id: t.UInt64,
+  series: t.String,
+  b: t.Bool,
+  dt: t.DateTime64(3, "UTC"),
+  d: t.Date32,
+  en: t.Enum("A", "B"),
+  uid: t.UUID,
+  ip: t.IPv4,
+  rate: t.Decimal(18, 4),
+  arr: t.Array(t.Int32),
+  mp: t.Map(t.String, t.Int32),
+  js: t.JSON,
+  tup: t.Tuple(t.Int32, t.String),
+});
+const argMaxAgg = argMaxTbl.groupBy("id").agg((r) => ({
+  latestRate: r.rate.argMax(r.dt),
+  filteredRate: r.rate.argMax(r.d).where(r.rate.gt(0)),
+  priorityRate: r.rate.argMax([r.series.eq("DGS10"), r.dt]),
+  minByUuid: r.b.argMin([r.en, r.uid, r.ip]),
+}));
+const argMaxWin = argMaxTbl.assign((r) => ({
+  winRate: r.rate.argMax(r.dt).over({ by: "series" }),
+}));
+assert<Equal<typeof argMaxAgg.c.latestRate, Expr<TDecimal, true>>>();
+assert<Equal<typeof argMaxAgg.c.filteredRate, Expr<TDecimal, true>>>();
+assert<Equal<typeof argMaxAgg.c.priorityRate, Expr<TDecimal, true>>>();
+assert<Equal<typeof argMaxAgg.c.minByUuid, Expr<TBool, true>>>();
+assert<Equal<typeof argMaxWin.c.winRate, Expr<TDecimal, true>>>();
+
+const argMaxDyn = argMaxTbl.untyped().agg((r) => ({ v: r.rate.argMax([r.series.eq("DGS10"), r.dt]) }));
+const argMaxDynOut = argMaxDyn.select((r) => ({ ok: r.v.gt(0) }));
+void argMaxDynOut;
+
+// @ts-expect-error argMax requires at least one key
+argMaxTbl.c.rate.argMax([]);
+// @ts-expect-error argMax rejects Array expression as `by` key
+argMaxTbl.c.rate.argMax(argMaxTbl.c.arr);
+// @ts-expect-error argMax rejects Map expression as `by` key in tuple
+argMaxTbl.c.rate.argMax([argMaxTbl.c.dt, argMaxTbl.c.mp]);
+// @ts-expect-error argMax rejects JSON expression as `by` key
+argMaxTbl.c.rate.argMax(argMaxTbl.c.js);
+// @ts-expect-error argMin rejects Tuple column expression as `by` key
+argMaxTbl.c.rate.argMin(argMaxTbl.c.tup);
+// @ts-expect-error argMax rejects agg expression as `by` key
+argMaxTbl.c.rate.argMax(argMaxTbl.c.dt.max());
+
 export {
   b1Connect,
   b1Exec,
@@ -2445,4 +2492,6 @@ export {
   bJoinConc,
   bLawFrame,
   bLawLocal,
+  argMaxAgg,
+  argMaxDyn,
 };

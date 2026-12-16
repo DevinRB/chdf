@@ -296,11 +296,11 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
 const NOT_COMPILED: readonly string[] = [];
 
 /** Expression nodes of a generated expression. */
-const nodesOf = (x: X): number => (x.x === "call" ? 1 + nodesOf(x.on) + x.args.reduce((n, arg) => n + ("x" in arg ? nodesOf(arg) : 1), 0) : x.x === "is" ? 1 + nodesOf(x.on) : 1);
+const nodesOf = (x: X): number => (x.x === "call" ? 1 + nodesOf(x.on) + x.args.reduce((n, arg) => n + ("x" in arg ? nodesOf(arg) : "tuple" in arg ? arg.tuple.reduce((s, el) => s + nodesOf(el), 0) : 1), 0) : x.x === "is" ? 1 + nodesOf(x.on) : 1);
 /** Every parameter an expression names. */
-const paramsOf = (x: X): string[] => (x.x === "param" ? [x.name] : x.x === "is" ? paramsOf(x.on) : x.x === "call" ? [...paramsOf(x.on), ...x.args.flatMap((arg) => ("x" in arg ? paramsOf(arg) : "p" in arg ? [arg.p] : []))] : []);
+const paramsOf = (x: X): string[] => (x.x === "param" ? [x.name] : x.x === "is" ? paramsOf(x.on) : x.x === "call" ? [...paramsOf(x.on), ...x.args.flatMap((arg) => ("x" in arg ? paramsOf(arg) : "tuple" in arg ? arg.tuple.flatMap(paramsOf) : "p" in arg ? [arg.p] : []))] : []);
 /** Every column an expression names. */
-const namesOf = (x: X): string[] => (x.x === "col" ? [x.name] : x.x === "is" ? namesOf(x.on) : x.x === "call" ? [...namesOf(x.on), ...x.args.flatMap((arg) => ("x" in arg ? namesOf(arg) : []))] : []);
+const namesOf = (x: X): string[] => (x.x === "col" ? [x.name] : x.x === "is" ? namesOf(x.on) : x.x === "call" ? [...namesOf(x.on), ...x.args.flatMap((arg) => ("x" in arg ? namesOf(arg) : "tuple" in arg ? arg.tuple.flatMap(namesOf) : []))] : []);
 /** Whether a case assigns a column larger than the bound on what a stage writes again, and a later verb filters, sorts or groups on it. */
 function usesLarge(c: Case): boolean {
   const large = new Set<string>();
@@ -422,7 +422,10 @@ test("plan generator reaches every built verb, expression, reduction, constructo
       if (x.x === "call") {
         out.push(x);
         walk(x.on);
-        for (const arg of x.args) if ("x" in arg) walk(arg);
+        for (const arg of x.args) {
+          if ("x" in arg) walk(arg);
+          else if ("tuple" in arg) for (const el of arg.tuple) walk(el);
+        }
       } else if (x.x === "is") walk(x.on);
     };
     for (const step of c.steps) if (step.verb === "agg") for (const [, x] of step.measures) walk(x);

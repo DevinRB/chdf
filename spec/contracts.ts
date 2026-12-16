@@ -836,6 +836,8 @@ export type Kernel =
   | "wavg"
   | "first"
   | "last"
+  | "argMax"
+  | "argMin"
   | "ewm"
   | "rowNumber"
   | "rank"
@@ -1912,6 +1914,13 @@ export interface BoolOps<K extends Kind, N extends boolean> {
 
 // ---- Reductions: kernels are offered on row expressions ---------------------
 
+/** Comparable scalar types accepted as keys in `argMax`/`argMin` (single expression or priority tuple). */
+export type ArgByType = TBool | TInt | TFloat | TDecimal | TStr | TEnum | TDate | TTime | TUuid | TIp | TAny;
+/** Single comparable key expression or non-empty priority tuple of comparable key expressions. */
+export type ArgByExpr =
+  | Typed<"row", ArgByType, boolean>
+  | readonly [Typed<"row", ArgByType, boolean>, ...Typed<"row", ArgByType, boolean>[]];
+
 export interface CommonKernels<T extends ValidType, N extends boolean> {
   /** Counts non-NULL values. The free function `count()` counts rows (S3). */
   count(): Agg<TInt<64, false>, false>;
@@ -1921,6 +1930,10 @@ export interface CommonKernels<T extends ValidType, N extends boolean> {
   first(options?: { readonly orderBy?: OrderSpec }): Agg<T, true>;
   /** Last non-NULL value in the group or window by an explicit total `orderBy` (S1). */
   last(options?: { readonly orderBy?: OrderSpec }): Agg<T, true>;
+  /** Value of this expression at the row maximizing `by` (single comparable expression or priority tuple). */
+  argMax(by: ArgByExpr): Agg<T, true>;
+  /** Value of this expression at the row minimizing `by` (single comparable expression or priority tuple). */
+  argMin(by: ArgByExpr): Agg<T, true>;
   /** The value `n` rows earlier in the partition's order. A negative `n` looks ahead. */
   shift(n?: number, options?: PartitionOrder): Expr<T, true>;
 }

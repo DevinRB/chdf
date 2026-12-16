@@ -81,7 +81,7 @@
 + chdf 0.5.0\nscan(market, trades).select(f: price.floor(), c: price.ceil(), sg: price.sign(), l2: price.log2(), l10: price.log10(), co: price.coalesce(null:Nullable(Float64), 0:Float64), gr: price.greatest(1:Float64), le: price.least(10:Float64), rs: name.str.replace('a':String, 'b':String), df: ts.dt.format('%Y-%m-%d':String, tz: 'UTC'), dp: name.dt.parse(type: 'Date32', tz: 'UTC'))
 + chdf 0.5.0\nscan(market, trades).select(q: a.decimalDiv(b, rounding: 'truncate', scale: 4), r: a.decimalDiv(b))
 + chdf 0.5.0\nscan(market, trades).agg(a: price.quantile(0.5:Float64, interpolation: 'linear'), b: qty.count().where(qty.gt(100:UInt32)).distinct(), c: count().where(x), d: count(skipNull: true), e: x.sum().where(a).where(b))
-+ chdf 0.5.0\nscan(market, trades).agg(f: price.last(orderBy: [ts.asc(), seq.asc()]), g: price.ewm(halflife: { rows: 5 }, orderBy: [ts.asc()]), h: x.cov(y, ddof: 1))
++ chdf 0.5.0\nscan(market, trades).agg(f: price.last(orderBy: [ts.asc(), seq.asc()]), g: price.ewm(halflife: { rows: 5 }, orderBy: [ts.asc()]), h: x.cov(y, ddof: 1), i: price.argMax(ts), j: price.argMin([side.eq('BUY':String), ts]))
 + chdf 0.5.0\nscan(market, trades).select(n: x.neg().abs().isNaN().not(), m: x.nanToNull(), o: a.and(b).or(c.not()))
 + chdf 0.5.0\nscan(market, trades).select(s: x.sum().sum(), t: x.eq(scan(market, trades)), u: 5m.eq(1), v: 'a'.add(1))
 + chdf 0.5.0\nscan(market, trades).sortBy(x.sum().asc())

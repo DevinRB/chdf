@@ -155,3 +155,9 @@ TS2345  cannot antiJoin branded entity ID to unbranded String column without con
 TS2353  cannot asofJoin differing nominal entity-ID brands
 TS2345  law.between requires a string column name
 TS2345  law.matches requires a string regex pattern
+TS2345  argMax requires at least one key
+TS2345  argMax rejects Array expression as `by` key
+TS2322  argMax rejects Map expression as `by` key in tuple
+TS2345  argMax rejects JSON expression as `by` key
+TS2345  argMin rejects Tuple column expression as `by` key
+TS2345  argMax rejects agg expression as `by` key

@@ -61,7 +61,7 @@ export type X =
 /** An argument: an expression, a plain value or list of values, `param(name)` with no type, or an options object (`{ ddof: 0 }`). */
 /** An option's value: a value, or a record of them, as a halflife in rows is, or a list of records, as an order is. */
 export type OptionValue = V | readonly string[] | Readonly<Record<string, V>> | readonly Readonly<Record<string, V>>[];
-export type Arg = X | { readonly v: V | readonly V[] } | { readonly p: string; readonly optional: boolean } | { readonly o: Readonly<Record<string, OptionValue>> } | { readonly t: string };
+export type Arg = X | { readonly tuple: readonly X[] } | { readonly v: V | readonly V[] } | { readonly p: string; readonly optional: boolean } | { readonly o: Readonly<Record<string, OptionValue>> } | { readonly t: string };
 
 export interface SortSpec { readonly by: string | X; readonly dir?: "asc" | "desc"; readonly nulls?: "first" | "last" }
 type NamedX = readonly [name: string, value: X];
@@ -363,6 +363,7 @@ export function build(x: X, row: Row, left?: Row, lam?: Ex): any {
 /** What an argument is given to its method as. */
 function argument(arg: Arg, row: Row, left?: Row, lam?: Ex): unknown {
   if ("x" in arg) return build(arg, row, left, lam);
+  if ("tuple" in arg) return arg.tuple.map((item) => build(item, row, left, lam));
   if ("v" in arg) return arg.v;
   if ("o" in arg) return arg.o;
   if ("t" in arg) return spec(arg.t);
@@ -1927,43 +1928,75 @@ export function orderedRowCase(seed: number): Case {
     if (clearBy) {
       steps.push({ verb: "expect", law: "unique", columns: ["seq"], assume: true });
     }
-    const mode = Math.floor(next() * 4);
-    const exprs: NamedX[] = [];
-    const optFor = (): Readonly<Record<string, OptionValue>> => {
-      if (useRoles) {
-        // Exercise §8.5 default by/orderBy AND explicit by: [] override.
-        return clearBy ? { by: [] } : {};
+    const mode = Math.floor(next() * 5);
+    if (mode === 4) {
+      const gCondVal = keyType === "Int32" ? 1 : keyType === "Nullable(Float64)" ? 1.5 : "a";
+      const allFilteredOut = next() < 0.25;
+      const wPred = call("gt", col("seq"), { v: allFilteredOut ? 100 : 1 });
+      const am = call("argMax", col("v"), col("seq"));
+      const an = call("argMin", col("x"), col("seq"));
+      const amTup = call("where", call("argMax", col("v"), { tuple: [call("eq", col("g"), { v: gCondVal }), col("ts"), col("seq")] }), wPred);
+      const anTup = call("where", call("argMin", col("x"), { tuple: [col("ts"), col("seq")] }), call("notNull", col("v")));
+      if (next() < 0.6) {
+        steps.push({
+          verb: "agg",
+          keys: next() < 0.5 ? ["g"] : null,
+          dropNull: false,
+          measures: [["am", am], ["an", an], ["am_tup", amTup], ["an_tup", anTup]],
+        });
+      } else {
+        const scope = pick(["over", "cum", "roll"] as const);
+        const scopeOpt: Readonly<Record<string, OptionValue>> =
+          scope === "over" ? { by: ["g"] }
+          : scope === "cum" ? { by: ["g"], orderBy: orderSpec }
+          : { rows: 2, by: ["g"], orderBy: orderSpec };
+        steps.push({
+          verb: "assign",
+          exprs: [
+            ["wam", call(scope, am, { o: scopeOpt })],
+            ["wan", call(scope, amTup, { o: scopeOpt })],
+            ["wmin", call(scope, anTup, { o: scopeOpt })],
+          ],
+        });
       }
-      return next() < 0.65 ? { by: ["g"], orderBy: orderSpec } : { orderBy: orderSpec };
-    };
-    if (mode === 0) {
-      const n = pick([-2, -1, 0, 1, 2, 10]);
-      const opt = optFor();
-      exprs.push(["sv", Object.keys(opt).length ? call("shift", col("v"), { v: n }, { o: opt }) : call("shift", col("v"), { v: n })]);
-      exprs.push(["sx", Object.keys(opt).length ? call("shift", col("x"), { v: pick([-1, 1]) }, { o: opt }) : call("shift", col("x"), { v: pick([-1, 1]) })]);
-    } else if (mode === 1) {
-      const n = pick([1, 2, -1]);
-      const opt = optFor();
-      exprs.push(["dv", Object.keys(opt).length ? call("diff", col("v"), { v: n }, { o: opt }) : call("diff", col("v"))]);
-    } else if (mode === 2) {
-      const n = pick([1, 2, -1]);
-      const opt = optFor();
-      exprs.push(["pv", Object.keys(opt).length ? call("pctChange", col("v"), { v: n }, { o: opt }) : call("pctChange", col("v"))]);
     } else {
-      const opt = optFor();
-      exprs.push(["sv", Object.keys(opt).length ? call("shift", col("v"), { v: 1 }, { o: opt }) : call("shift", col("v"), { v: 1 })]);
-      exprs.push(["dv", Object.keys(opt).length ? call("diff", col("v"), { v: 1 }, { o: opt }) : call("diff", col("v"))]);
-      exprs.push(["pv", Object.keys(opt).length ? call("pctChange", col("v"), { v: 1 }, { o: opt }) : call("pctChange", col("v"))]);
-    }
-    steps.push({ verb: "assign", exprs });
-    if (next() < 0.3 && exprs[0]![0] === "sv") {
-      // Sequential shift over shifted column (exercises stage split).
-      const opt = optFor();
-      steps.push({ verb: "assign", exprs: [["sv2", Object.keys(opt).length ? call("shift", col("sv"), { v: 1 }, { o: opt }) : call("shift", col("sv"), { v: 1 })]] });
-    }
-    if (next() < 0.35) {
-      // Filter after shift (S18 staging).
-      steps.push({ verb: "filter", predicates: [call("notNull", col(exprs[0]![0]))] });
+      const exprs: NamedX[] = [];
+      const optFor = (): Readonly<Record<string, OptionValue>> => {
+        if (useRoles) {
+          // Exercise §8.5 default by/orderBy AND explicit by: [] override.
+          return clearBy ? { by: [] } : {};
+        }
+        return next() < 0.65 ? { by: ["g"], orderBy: orderSpec } : { orderBy: orderSpec };
+      };
+      if (mode === 0) {
+        const n = pick([-2, -1, 0, 1, 2, 10]);
+        const opt = optFor();
+        exprs.push(["sv", Object.keys(opt).length ? call("shift", col("v"), { v: n }, { o: opt }) : call("shift", col("v"), { v: n })]);
+        exprs.push(["sx", Object.keys(opt).length ? call("shift", col("x"), { v: pick([-1, 1]) }, { o: opt }) : call("shift", col("x"), { v: pick([-1, 1]) })]);
+      } else if (mode === 1) {
+        const n = pick([1, 2, -1]);
+        const opt = optFor();
+        exprs.push(["dv", Object.keys(opt).length ? call("diff", col("v"), { v: n }, { o: opt }) : call("diff", col("v"))]);
+      } else if (mode === 2) {
+        const n = pick([1, 2, -1]);
+        const opt = optFor();
+        exprs.push(["pv", Object.keys(opt).length ? call("pctChange", col("v"), { v: n }, { o: opt }) : call("pctChange", col("v"))]);
+      } else {
+        const opt = optFor();
+        exprs.push(["sv", Object.keys(opt).length ? call("shift", col("v"), { v: 1 }, { o: opt }) : call("shift", col("v"), { v: 1 })]);
+        exprs.push(["dv", Object.keys(opt).length ? call("diff", col("v"), { v: 1 }, { o: opt }) : call("diff", col("v"))]);
+        exprs.push(["pv", Object.keys(opt).length ? call("pctChange", col("v"), { v: 1 }, { o: opt }) : call("pctChange", col("v"))]);
+      }
+      steps.push({ verb: "assign", exprs });
+      if (next() < 0.3 && exprs[0]![0] === "sv") {
+        // Sequential shift over shifted column (exercises stage split).
+        const opt = optFor();
+        steps.push({ verb: "assign", exprs: [["sv2", Object.keys(opt).length ? call("shift", col("sv"), { v: 1 }, { o: opt }) : call("shift", col("sv"), { v: 1 })]] });
+      }
+      if (next() < 0.35) {
+        // Filter after shift (S18 staging).
+        steps.push({ verb: "filter", predicates: [call("notNull", col(exprs[0]![0]))] });
+      }
     }
   }
 
@@ -2943,11 +2976,13 @@ function smallerX(x: X): X[] {
   }
   if (x.x === "lambda") return [x.on];
   if (x.x !== "call") return [];
-  const out: X[] = [x.on, ...x.args.filter((arg): arg is X => "x" in arg)];
+  const out: X[] = [x.on, ...x.args.flatMap((arg) => ("x" in arg ? [arg] : "tuple" in arg ? arg.tuple : []))];
   for (const on of smallerX(x.on)) out.push({ ...x, on });
   x.args.forEach((arg, i) => {
     if ("x" in arg) for (const less of smallerX(arg)) out.push({ ...x, args: x.args.map((a, j) => (j === i ? less : a)) });
-    else if ("v" in arg && Array.isArray(arg.v) && arg.v.length) out.push({ ...x, args: x.args.map((a, j) => (j === i ? { v: (arg.v as readonly V[]).slice(1) } : a)) });
+    else if ("tuple" in arg) {
+      if (arg.tuple.length > 1) arg.tuple.forEach((_, k) => out.push({ ...x, args: x.args.map((a, j) => (j === i ? { tuple: without(arg.tuple, k) } : a)) }));
+    } else if ("v" in arg && Array.isArray(arg.v) && arg.v.length) out.push({ ...x, args: x.args.map((a, j) => (j === i ? { v: (arg.v as readonly V[]).slice(1) } : a)) });
   });
   return out;
 }
@@ -3062,7 +3097,7 @@ function leftIn(x: X): boolean {
   if (x.x === "is") return leftIn(x.on);
   if (x.x === "when") return x.branches.some(([c, v]) => leftIn(c) || leftIn(v)) || (x.otherwise !== undefined && leftIn(x.otherwise));
   if (x.x === "lambda") return leftIn(x.on) || leftIn(x.body);
-  return x.x === "call" && (leftIn(x.on) || x.args.some((arg) => "x" in arg && leftIn(arg)));
+  return x.x === "call" && (leftIn(x.on) || x.args.some((arg) => ("x" in arg && leftIn(arg)) || ("tuple" in arg && arg.tuple.some(leftIn))));
 }
 
 function remapCols(step: Step, tableCols: readonly string[]): Step {
@@ -3082,6 +3117,7 @@ function remapCols(step: Step, tableCols: readonly string[]): Step {
       on: remapX(x.on),
       args: x.args.map((arg) => {
         if ("x" in arg) return remapX(arg);
+        if ("tuple" in arg) return { tuple: arg.tuple.map(remapX) };
         if ("o" in arg) {
           const o = { ...arg.o } as Record<string, OptionValue>;
           if (Array.isArray(o["by"])) o["by"] = [...new Set((o["by"] as readonly string[]).map(keep))];

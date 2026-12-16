@@ -559,3 +559,30 @@ test("§5.1, §5.4, §8.3 [fixture]: toSource/parseSource and spec/source.ebnf r
   assert.equal(toSource(parseSource(src, SAFE)), src);
 });
 
+test("§5.1, §5.3 [fixture]: toSource/parseSource and spec/source.ebnf round-trip single and tuple argMax/argMin with .where() (#511)", () => {
+  const quotes = tableRef("market", "quotes_src_511", {
+    loan_id: t.String,
+    series_id: t.String,
+    as_of_date: t.Date32,
+    ingested_at: t.DateTime64(3, "UTC"),
+    ltv: t.Nullable(t.Float64),
+    rate: t.Nullable(t.Decimal(18, 4)),
+  });
+  const q = quotes.groupBy("loan_id").agg((r) => ({
+    latest_ltv: r.ltv.argMax(r.as_of_date).where(r.ltv.gt(0)),
+    earliest_ltv: r.ltv.argMin(r.as_of_date),
+    best_rate: r.rate.argMax([r.series_id.eq("DGS10"), r.ingested_at]),
+    worst_rate: r.rate.argMin([r.series_id.eq("DGS10"), r.ingested_at]).where(r.rate.notNull()),
+  }));
+  const src = toSource(q.toIR());
+  assert.ok(src.includes(".argMax(as_of_date)"), src);
+  assert.ok(src.includes(".argMax([series_id.eq('DGS10':String), ingested_at])"), src);
+  assert.ok(src.includes(".argMin([series_id.eq('DGS10':String), ingested_at]).where(rate.isNull().not())"), src);
+  assert.ok(grammarReads(src), `spec/source.ebnf rejected:\n${src}`);
+  assert.equal(roundTrip(q.toIR(), SAFE), undefined);
+  assert.equal(toSource(parseSource(src, SAFE)), src);
+
+  // Empty tuple or missing arg fails parseSource with E-IR / E-TYPE.
+  assert.notEqual(code(() => parseSource("chdf 0.5.0\nscan(market, quotes_src_511).groupBy(loan_id).agg(x: ltv.argMax([]))", SAFE)), "ok");
+  assert.notEqual(code(() => parseSource("chdf 0.5.0\nscan(market, quotes_src_511).groupBy(loan_id).agg(x: ltv.argMax())", SAFE)), "ok");
+});

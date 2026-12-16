@@ -366,6 +366,8 @@ export const uses: Readonly<Record<string, () => AnyFrame>> = {
   "CommonKernels.nunique": measure((r) => r.s.nunique({ approx: true })),
   "CommonKernels.first": inOrderMeasure((r) => r.s.first({ orderBy: "ts" })),
   "CommonKernels.last": inOrderMeasure((r) => r.s.last()),
+  "CommonKernels.argMax": measure((r) => r.x.argMax(r.ts)),
+  "CommonKernels.argMin": measure((r) => r.s.argMin([r.b, r.ts])),
   "CommonKernels.shift": inOrder((r) => r.n.shift(1, { by: "s", orderBy: ["ts", { by: r.n, dir: "desc" }] })),
   "OrderKernels.min": measure((r) => r.ts.min()),
   "OrderKernels.max": measure((r) => r.s.max()),

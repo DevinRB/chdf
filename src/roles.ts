@@ -565,7 +565,7 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
     const of = column === undefined ? undefined : before.get(column);
     const leaves: string[] = [];
     const sum = m.kernel === "sum" && !m.distinct && arg ? additive(arg, before, leaves) : undefined;
-    const level = of?.kind === "snapshot" && /^(mean|first|last)$/.test(m.kernel) && !m.distinct && of.entityKey.every((key) => kept.has(key)) ? of : undefined;
+    const level = of?.kind === "snapshot" && /^(mean|first|last|argMax|argMin)$/.test(m.kernel) && !m.distinct && of.entityKey.every((key) => kept.has(key)) ? of : undefined;
     if (level) leaves.push(column!);
     const keptMeasure = sum ?? level;
     if (!keptMeasure) continue;
@@ -574,7 +574,7 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
     if (leaves.every((leaf) => from.inferred.has(mark("measures", leaf)))) inferred.add(mark("measures", name));
     for (const leaf of leaves) carried.add(leaf);
   }
-  for (const [column] of roles.measures ?? []) if (!carried.has(column)) drops.push(lost("measures", verb, "Not preserved by any output measure (additive measures require sum(); snapshots require mean(), first(), or last() grouped by their entityKey).", column));
+  for (const [column] of roles.measures ?? []) if (!carried.has(column)) drops.push(lost("measures", verb, "Not preserved by any output measure (additive measures require sum(); snapshots require mean(), first(), last(), argMax(), or argMin() grouped by their entityKey).", column));
   out.measures = Object.freeze(measures);
   const nextPinned = new Set<string>();
   for (const c of from.pinned) {

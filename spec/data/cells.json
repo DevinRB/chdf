@@ -63,6 +63,22 @@
   "last [where, distinct]": {
     "error": "E-COMBO"
   },
+  "argMax []": "ok",
+  "argMax [where]": "ok",
+  "argMax [distinct]": {
+    "error": "E-COMBO"
+  },
+  "argMax [where, distinct]": {
+    "error": "E-COMBO"
+  },
+  "argMin []": "ok",
+  "argMin [where]": "ok",
+  "argMin [distinct]": {
+    "error": "E-COMBO"
+  },
+  "argMin [where, distinct]": {
+    "error": "E-COMBO"
+  },
   "ewm []": "ok",
   "ewm [where]": "ok",
   "ewm [distinct]": {

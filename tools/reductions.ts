@@ -66,6 +66,8 @@ const MEASURES: Readonly<Record<string, (r: Row) => readonly any[]>> = {
   // Ordered by n, which tells the rows apart, in each direction, and by the time with n to break its ties, its NULLs first.
   first: (r) => [r.x.first({ orderBy: "n" }), r.w.first({ orderBy: { by: "n", dir: "desc" } }), r.i.first({ orderBy: [{ by: "ts", nulls: "first" }, "n"] })],
   last: (r) => [r.x.last({ orderBy: "n" }), r.w.last({ orderBy: { by: "n", dir: "desc" } }), r.i.last({ orderBy: [{ by: "ts", nulls: "first" }, "n"] })],
+  argMax: (r) => [r.x.argMax(r.n), r.w.argMax([r.g.eq("a"), r.n]), r.i.argMax([r.ts, r.n])],
+  argMin: (r) => [r.x.argMin(r.n), r.w.argMin([r.g.eq("a"), r.n]), r.i.argMin([r.ts, r.n])],
   ewm: (r) => [r.x.ewm({ halflife: { rows: 2 }, orderBy: "n" }), r.i.ewm({ halflife: { rows: 1 }, orderBy: { by: "n", dir: "desc" } }), r.w.ewm({ halflife: "1h", orderBy: ["ts", "n"] })],
   // rowNumber in an order n makes total; rank and denseRank by x, whose NaN, NULLs and two zeros tie where S2 and S5 say, and by the
   // time, descending, which ties too, with NULLs first (decision 0073).

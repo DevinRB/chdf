@@ -154,6 +154,11 @@ test("S1, S10 [property]: on generated tables, shift(), diff(), pctChange(), and
     "latestBy argMax": /\bargMax\(tuple\(/,
     "latestBy argMin": /\bargMin\(tuple\(/,
     "latestBy tupleElement": /\btupleElement\(/,
+    "argMaxOrNull": /\bargMaxOrNull\(/,
+    "argMinOrNull": /\bargMinOrNull\(/,
+    "argMaxOrNullIf": /\bargMaxOrNullIf\(/,
+    "argMinOrNullIf": /\bargMinOrNullIf\(/,
+    "argMax tuple": /\bargMaxOrNull(?:If)?\([^,]+, tuple\(/,
   };
   const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
   let advised = 0;

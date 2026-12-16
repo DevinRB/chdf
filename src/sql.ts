@@ -3281,6 +3281,24 @@ class Printer {
         const least = (node.kernel === "first") !== reversed;
         return { sql: [CALL, least ? "argMinOrNull(" : "argMaxOrNull(", arg, ", ", tuple, ")", OVER], rt: nullable(input.rt), ...(input.uint8Bool ? { uint8Bool: true as const } : {}) };
       }
+      case "argMax": case "argMin": {
+        const keys = inputs.slice(1);
+        const conds: Frag[] = condition ? [condition] : [];
+        if (keys.length > 1) for (const k of keys) if (k.rt.nullable) conds.push(["isNotNull(", k.sql, ")"]);
+        const cond = conds.length > 1 ? ["(", ...joined(conds.map((c): Frag => ["(", c, ")"]), " AND "), ")"] : conds[0];
+        const by: Frag = keys.length > 1
+          ? ["tuple(", ...joined(keys.flatMap((k): Frag[] => {
+              if (k.rt.kind !== "float") return [k.sql];
+              const g: Frag = [node.kernel === "argMax" ? "NOT isNaN(" : "isNaN(", k.sql, ")"];
+              return [k.rt.nullable ? ["ifNull(", g, ", 0)"] : g, k.sql];
+            }), ", "), ")"]
+          : keys[0]!.sql;
+        return {
+          sql: [CALL, `${node.kernel}OrNull${cond ? "If" : ""}(`, inputs[0]!.sql, ", ", by, ...(cond ? [", ", cond] : []), ")", OVER],
+          rt: nullable(input.rt),
+          ...(input.uint8Bool ? { uint8Bool: true as const } : {}),
+        };
+      }
       case "ewm": return { sql: this.#ewm(node, at, stage, arg, input.rt, canBeNull[0]!), rt: nullable(FLOAT) };
       default:
         return defect(node.kernel);

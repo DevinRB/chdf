@@ -220,9 +220,19 @@ test("loadPlan schema tables match the exact node kinds, fields, operators, kern
   assert.deepEqual(sorted(seen.ops), sorted([...UNARY, ...BINARY]));
   for (const [kernel, row] of Object.entries(KERNELS)) {
     const [args, ...options] = row.split(" ");
-    const expected = new Set([args!, ...options.map((option) => option.replace("!", ""))]);
-    if (kernel === "count") expected.add("0");
-    assert.deepEqual(sorted(seen.kernels.get(kernel) ?? []), sorted(expected), `kernel ${kernel} args and options`);
+    const seenSet = seen.kernels.get(kernel) ?? new Set<string>();
+    const optNames = options.map((option) => option.replace("!", ""));
+    if (args!.endsWith("+")) {
+      const minArgs = Number(args!.slice(0, -1));
+      const counts = [...seenSet].filter((entry) => /^\d+$/.test(entry)).map(Number);
+      assert.ok(counts.some((n) => n === minArgs) && counts.some((n) => n > minArgs), `kernel ${kernel} exercises both single and tuple keys`);
+      for (const n of counts) assert.ok(n >= minArgs, `kernel ${kernel} arg count ${n} < ${minArgs}`);
+      assert.deepEqual(sorted([...seenSet].filter((entry) => !/^\d+$/.test(entry))), sorted(optNames), `kernel ${kernel} options`);
+    } else {
+      const expected = new Set([args!, ...optNames]);
+      if (kernel === "count") expected.add("0");
+      assert.deepEqual(sorted(seenSet), sorted(expected), `kernel ${kernel} args and options`);
+    }
   }
   assert.deepEqual(sorted(seen.kernels.keys()), sorted(Object.keys(KERNELS)));
   // Built-ins match expr.ts BUILTINS definitions (decisions/0037, 0107).
@@ -485,6 +495,8 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "CommonKernels.nunique": [() => r.s, { approx: true }],
     "CommonKernels.first": [() => r.s, { orderBy: "ts" }],
     "CommonKernels.last": [() => r.s, { orderBy: ["ts", { by: "n", dir: "desc", nulls: "first" }] }],
+    "CommonKernels.argMax": [() => r.s, r.n],
+    "CommonKernels.argMin": [() => r.s, [r.b, r.n]],
     "CommonKernels.shift": [() => r.n, 1, { by: "s", orderBy: "ts" }],
     "OrderKernels.min": [() => r.ts],
     "OrderKernels.max": [() => r.s],
@@ -2101,6 +2113,73 @@ test("S15, S25, S26, L8, L11 [fixture]: calendar and period-end date primitives 
   assert.equal(optFilter.bind({ m: -1 }).sql().params.find((p) => p.name === "m")?.value, "-1");
   assert.equal(optFilter.bind({ m: undefined }).sql().sql.includes("_chdf_p"), false);
 });
+
+test("§5.3, L11, L15 [fixture]: argMax/argMin builders validate keys, normalize single-item tuples, reject distinct(), and compose with .where() and windows (#511)", () => {
+  const quotes = tableRef("market", "quotes_builders_511", {
+    sym: t.String,
+    series_id: t.String,
+    as_of_date: t.Date32,
+    ingested_at: t.DateTime64(3, "UTC"),
+    ltv: t.Float64,
+    rate: t.Decimal(18, 4),
+    tags: t.Array(t.String),
+    meta: t.Map(t.String, t.Int32),
+    pair: t.Tuple(t.Int32, t.String),
+    payload: t.JSON,
+  });
+
+  // Single-element [k] tuple normalizes identically to scalar argMax(k) (L15).
+  assert.equal(
+    planHash(quotes.groupBy("sym").agg((r) => ({ x: r.ltv.argMax(r.as_of_date) })).toIR()),
+    planHash(quotes.groupBy("sym").agg((r) => ({ x: r.ltv.argMax([r.as_of_date]) })).toIR()),
+  );
+
+  // Output type: scalars become Nullable; Array/Map remain non-nullable; Decimal keeps precision/scale.
+  const built = quotes.groupBy("sym").agg((r) => ({
+    s_ltv: r.ltv.argMax(r.as_of_date).where(r.ltv.gt(0)),
+    s_rate: r.rate.argMin([r.series_id.eq("DGS10"), r.ingested_at]),
+    s_tags: r.tags.argMax(r.ingested_at),
+    s_meta: r.meta.argMin(r.ingested_at),
+  }));
+  const cols = new Map(
+    (built as unknown as { cols: readonly { name: string; rt: { text: string; nullable: boolean } }[] }).cols.map((c) => [c.name, c.rt]),
+  );
+  assert.deepEqual([cols.get("s_ltv")?.text, cols.get("s_ltv")?.nullable], ["Float64", true]);
+  assert.deepEqual([cols.get("s_rate")?.text, cols.get("s_rate")?.nullable], ["Decimal(18, 4)", true]);
+  assert.equal(cols.get("s_tags")?.text, "Array(String)");
+  assert.equal(cols.get("s_meta")?.text, "Map(String, Int32)");
+
+  // Dynamic untyped accessors work cleanly.
+  const dyn = tableRef("market", "dyn_511");
+  const dynPlan = dyn.groupBy("sym").agg(() => ({
+    mx: dyn.col("val").argMax([dyn.col("flag"), dyn.col("ts")]).where(dyn.col("flag")),
+  }));
+  assert.equal((dynPlan.toIR().root as unknown as { measures: unknown[] }).measures.length, 1);
+
+  // Window composability (.over, .cum, .roll) succeeds at build.
+  assert.doesNotThrow(() =>
+    quotes.assign((r) => ({
+      o: r.ltv.argMax(r.ingested_at).over({ by: r.sym }),
+      c: r.ltv.argMin([r.as_of_date, r.ingested_at]).cum({ by: r.sym, orderBy: ["ingested_at"] }),
+      rl: r.ltv.argMax(r.ingested_at).roll({ by: r.sym, on: r.ingested_at, window: "1d" }),
+    })),
+  );
+
+  // Validation failures: missing by, extra arg, empty array, non-expr, agg key, non-comparable keys, distinct().
+  assert.equal(code(() => quotes.agg((r) => ({ x: (r.ltv as any).argMax() }))), "E-TYPE");
+  assert.equal(code(() => quotes.agg((r) => ({ x: (r.ltv as any).argMax(r.as_of_date, r.ingested_at) }))), "E-TYPE");
+  assert.equal(code(() => quotes.agg((r) => ({ x: (r.ltv as any).argMax([]) }))), "E-TYPE");
+  assert.equal(code(() => quotes.agg((r) => ({ x: (r.ltv as any).argMin("as_of_date") }))), "E-TYPE");
+  assert.equal(code(() => quotes.agg((r) => ({ x: r.ltv.argMax(r.as_of_date.max() as any) }))), "E-COMBO");
+  assert.equal(code(() => quotes.agg((r) => ({ x: r.ltv.argMax([r.as_of_date, r.ingested_at.max() as any]) }))), "E-COMBO");
+  assert.equal(code(() => quotes.agg((r) => ({ x: r.ltv.argMax(r.tags as any) }))), "E-TYPE");
+  assert.equal(code(() => quotes.agg((r) => ({ x: r.ltv.argMin(r.meta as any) }))), "E-TYPE");
+  assert.equal(code(() => quotes.agg((r) => ({ x: r.ltv.argMax(r.pair as any) }))), "E-TYPE");
+  assert.equal(code(() => quotes.agg((r) => ({ x: r.ltv.argMin([r.as_of_date, r.payload as any]) }))), "E-TYPE");
+  assert.equal(code(() => quotes.agg((r) => ({ x: r.ltv.argMax(r.as_of_date).distinct() }))), "E-COMBO");
+  assert.equal(code(() => quotes.agg((r) => ({ x: r.ltv.argMin(r.as_of_date).distinct() }))), "E-COMBO");
+});
+
 
 
 

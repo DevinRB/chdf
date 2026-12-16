@@ -911,4 +911,19 @@ export const questions: readonly Question[] = [
         .select("id", "number", "workflow", "head_sha", "duration_s")
         .sortBy("id"),
   },
+  {
+    id: "workflow-latest-outcome",
+    asks: "Per workflow, what are its latest conclusion, latest non-zero duration, earliest successful duration, and preferred push run ID in one scan?",
+    // Exercises typed argMax/argMin with .where() and priority-tuple tie-breaking (#511).
+    frame: () =>
+      completedRuns()
+        .groupBy("workflow")
+        .agg((r) => ({
+          latest_conclusion: r.conclusion.argMax([r.created_at, r.id]),
+          latest_nonzero_s: r.duration_s.argMax([r.created_at, r.id]).where(r.duration_s.gt(0)),
+          preferred_run_id: r.id.argMax([r.event.eq("push"), r.created_at, r.id]),
+          earliest_success_s: r.duration_s.argMin(r.id).where(r.conclusion.eq("success")),
+        }))
+        .sortBy("workflow"),
+  },
 ];

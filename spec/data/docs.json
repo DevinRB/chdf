@@ -543,6 +543,14 @@
       "summary": "Return the last non-NULL value in the group or window according to an explicit total `orderBy`.",
       "example": "r.close.last({ orderBy: asc(\"ts\") })"
     },
+    "argMax": {
+      "summary": "Value at row maximizing `by`.",
+      "example": "r.px.argMax([r.b, r.ts])"
+    },
+    "argMin": {
+      "summary": "Value at row minimizing `by`.",
+      "example": "r.px.argMin(r.ts)"
+    },
     "shift": {
       "summary": "Read the value `n` rows earlier in the partition (`shift(1)` is previous row; `shift(-1)` looks ahead).",
       "example": "r.close.shift(1, { by: \"symbol\", orderBy: asc(\"date\") })"

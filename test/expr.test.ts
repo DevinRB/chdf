@@ -550,5 +550,43 @@ test("S15, S25 [fixture]: calendar and period-end date primitives in expr formul
   assert.throws(() => cal.select({ bad: expr`addMonths(d, 1.5)` }), (e: ChdfError) => e.code === "E-TYPE");
 });
 
+test("§5.3, §5.4 [fixture]: argMax/argMin in expr formulas match fluent single-key and priority-tuple builders (#511)", () => {
+  const quotes = tableRef("market", "quotes_argmax", {
+    sym: t.String,
+    series_id: t.String,
+    ingested_at: t.DateTime64(3, "UTC"),
+    val: t.Nullable(t.Decimal(18, 4)),
+    tags: t.Array(t.String),
+  });
+
+  assert.equal(
+    planHash(
+      quotes
+        .groupBy("sym")
+        .agg((r) => ({
+          one: expr`argMax(val, ingested_at)`,
+          two: expr`argMin(val, series_id = 'DGS10', ingested_at)`,
+          filtered: expr`argMax(val, ingested_at)`.where(r.val.gt(0)),
+        }))
+        .toIR(),
+    ),
+    planHash(
+      quotes
+        .groupBy("sym")
+        .agg((r) => ({
+          one: r.val.argMax(r.ingested_at),
+          two: r.val.argMin([r.series_id.eq("DGS10"), r.ingested_at]),
+          filtered: r.val.argMax(r.ingested_at).where(r.val.gt(0)),
+        }))
+        .toIR(),
+    ),
+  );
+
+  // Missing by key or non-comparable key throws E-TYPE.
+  assert.throws(() => quotes.agg({ bad: expr`argMax(val)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => quotes.agg({ bad: expr`argMin(val, tags)` }), (e: ChdfError) => e.code === "E-TYPE");
+});
+
+
 
 
