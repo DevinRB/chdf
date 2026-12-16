@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { catalog, count, t, tableRef } from "../src/index.ts";
+import { versionOf } from "../src/catalog.ts";
 import { snapshot } from "../fixtures/discovery.ts";
 
 type Any = any;
@@ -321,4 +322,28 @@ test("L12 [fixture]: (§8.1) frame.info() reports FieldRole 'recordedAt' and upd
   assert.equal(fields(left.drop("ingested_at")).ingested_at, undefined);
 });
 
+test("§4.2, §4.4, §8.5 [fixture]: frame.info() formats exclusive range bounds, Domain.pattern, and inferred prefix identifiers (#513)", () => {
+  const tables = [
+    {
+      database: "fin",
+      table: "loans",
+      engine: "MergeTree",
+      sortingKey: ["fund_id"],
+      primaryKey: ["fund_id"],
+      constraints: [],
+      columns: [
+        { name: "fund_id", position: 1, typeText: "String", dtype: { kind: "string" as const }, keys: { sorting: true, primary: true, partition: false, sampling: false }, domain: { pattern: { standing: "declared" as const, regex: "^fund:[a-z0-9_.-]+$", sources: ["constraint" as const] } } },
+        { name: "rate", position: 2, typeText: "Float64", dtype: { kind: "float" as const, bits: 64 as const }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: { range: { standing: "declared" as const, min: "0", max: "0.25", minExclusive: true } } },
+      ],
+      roles: { inferred: { identifiers: [["fund_id", { scheme: "fund" }]] as const }, annotated: {} },
+    },
+  ];
+  const snap = { ...snapshot, tables, catalogVersion: versionOf(tables) };
+  const cat = catalog(snap as never) as Any;
+  const info = cat.db.fin.loans.info();
+  assert.match(info.text, /\(0\.\.0\.25\]/);
+  assert.match(info.text, /\/\^fund:/);
+  assert.equal(info.inferred.length, 1);
+  assert.deepEqual(info.inferred[0], { fact: "identifier", columns: ["fund_id"], source: "CHECK match constraint" });
+});
 

@@ -147,7 +147,7 @@
       "fix": "Annotate a knownAt column instead of relying on an assumed lag, or accept the listed assumption."
     },
     "A-VALUE-OUTSIDE": {
-      "when": "A literal outside a declared list, or outside an observed list that was complete (S25)",
+      "when": "A literal or bound parameter outside a declared domain (list, range, or pattern) or complete observed list (S25)",
       "fix": "Check the value against the column's known values, or refresh the list if the data has changed."
     },
     "A-CTE-RESCAN": {
@@ -171,8 +171,8 @@
       "fix": "Use a causal transform for backtests or trading signals, or inspect checkCausal() for look-ahead violations."
     },
     "A-SCHEME-MISMATCH": {
-      "when": "A join key, equality comparison, or union lines up columns of differing identifier schemes (§8.1)",
-      "fix": "Join or compare matching identifier schemes, or convert intentionally and re-declare with withRoles()."
+      "when": "A join key, equality comparison, or union pairs differing identifier schemes or a branded column with an unbranded column outside a concordance (§8.1)",
+      "fix": "Join or compare matching identifier schemes, bridge through a concordance table (concordance: true), or convert intentionally and re-declare with withRoles()."
     }
   }
 }

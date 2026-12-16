@@ -147,11 +147,20 @@ export function inferRoles(
     }
   }
 
+  const identifiers: [string, { readonly scheme: string }][] = [];
+  for (const c of columns) {
+    if (bareDtype(c.dtype).kind !== "string") continue;
+    const regex = c.domain?.pattern?.regex;
+    const m = regex ? /^\^([A-Za-z][A-Za-z0-9_-]*):/.exec(regex) : null;
+    if (m) identifiers.push([c.name, { scheme: m[1]! }]);
+  }
+
   return {
     ...(entityKeys?.length ? { entityKeys } : {}),
     ...(eventTime !== undefined ? { eventTime } : {}),
     ...(additive.length ? { measures: additive } : {}),
     ...(dimensions.length ? { dimensions } : {}),
+    ...(identifiers.length ? { identifiers } : {}),
   };
 }
 
@@ -200,6 +209,10 @@ export function describeInferred(
       else source = "observation";
     }
     out.push(Object.freeze({ fact: "dimension", columns: Object.freeze([col]), source }));
+  }
+  for (const [col] of roles.identifiers ?? []) {
+    if (!inferred.has(`identifiers\0${col}`)) continue;
+    out.push(Object.freeze({ fact: "identifier", columns: Object.freeze([col]), source: "CHECK match constraint" }));
   }
   return Object.freeze(out);
 }

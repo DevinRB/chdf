@@ -1,0 +1,20 @@
+-- bounded-ci-workflows: Which completed CI runs satisfy bounded duration and valid SHA format, joined with pull requests via concordance?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .withRoles({ identifiers: [['head_sha', { scheme: 'git_sha' }]] })
+--     .filter(duration_s.ge(0:UInt32).and(duration_s.le(86400:UInt32)).and(head_sha.str.match('^[0-9a-f]{7,40}$':String)))
+--     .expect([{ atLeast: 'proved', law: { column: 'duration_s', kind: 'between', max: 86400, min: 0 } }, { atLeast: 'proved', law: { column: 'head_sha', kind: 'matches', pattern: '^[0-9a-f]{7,40}$' } }])
+--     .join(scan(chdf, pulls).withRoles({ concordance: true }).select(number: number, head_sha: head_sha), on: ['head_sha'], expect: 'm:1')
+--     .select(id: id, number: number, workflow: workflow, head_sha: head_sha, duration_s: duration_s)
+--     .sortBy(id.asc())
+-- plan 2f08cd5aa406832fa897baafe3af6a0c
+SELECT _chdf_2.`_chdf_l0` AS `id`, _chdf_3.`_chdf_r0` AS `number`, _chdf_2.`_chdf_l1` AS `workflow`, _chdf_2.`_chdf_l3` AS `head_sha`, _chdf_2.`_chdf_l2` AS `duration_s` FROM (SELECT _chdf_0.`id` AS `_chdf_l0`, _chdf_0.`workflow` AS `_chdf_l1`, _chdf_0.`duration_s` AS `_chdf_l2`, _chdf_0.`head_sha` AS `_chdf_l3` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) AND (((_chdf_0.`duration_s` >= {_chdf_p1:UInt32}) AND (_chdf_0.`duration_s` <= {_chdf_p2:UInt32})) AND match(_chdf_0.`head_sha`, {_chdf_p3:String}))) AS _chdf_2 ALL INNER JOIN (SELECT _chdf_1.`number` AS `_chdf_r0`, _chdf_1.`head_sha` AS `_chdf_r1` FROM `chdf`.`pulls` AS _chdf_1) AS _chdf_3 ON (_chdf_2.`_chdf_l3` = _chdf_3.`_chdf_r1`) ORDER BY _chdf_2.`_chdf_l0` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 UInt32 = "0"
+-- _chdf_p2 UInt32 = "86400"
+-- _chdf_p3 String = "^[0-9a-f]{7,40}$"
+-- on the fixture:
+--   (no rows)

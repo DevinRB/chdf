@@ -542,3 +542,20 @@ test("§5.4, §8.1, §8.2, L11, L15 [fixture]: toSource/parseSource and spec/sou
   assert.match(toSource(asofCutoffChain.toIR()), /recordedAt: \{ allowExact: true, cutoff: \$rec_cutoff, right: 'r_rec' \}/);
 });
 
+test("§5.1, §5.4, §8.3 [fixture]: toSource/parseSource and spec/source.ebnf round-trip matches(), concordance: true, law.between, and law.matches (#513)", () => {
+  const pos = tableRef("fin", "positions", { fund_id: t.Brand("fund"), rate: t.Float64 });
+  const q = pos
+    .withRoles({ concordance: true })
+    .filter((r) => r.fund_id.matches("^fund:[a-z0-9_.-]+$").and(r.rate.gt(0)).and(r.rate.le(0.25)))
+    .expect(core.law.between("rate", 0, 0.25, { minExclusive: true }))
+    .expect(core.law.matches("fund_id", "^fund:[a-z0-9_.-]+$"));
+  const src = toSource(q.toIR());
+  assert.ok(src.includes("str.match"), src);
+  assert.ok(src.includes("concordance: true"), src);
+  assert.ok(src.includes("kind: 'between'"), src);
+  assert.ok(src.includes("kind: 'matches'"), src);
+  assert.ok(grammarReads(src), `spec/source.ebnf rejected:\n${src}`);
+  assert.equal(roundTrip(q.toIR(), SAFE), undefined);
+  assert.equal(toSource(parseSource(src, SAFE)), src);
+});
+

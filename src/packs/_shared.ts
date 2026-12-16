@@ -220,7 +220,7 @@ export function requireErrorCode(val: unknown, caller: string): readonly string[
 }
 
 /** Build equality or `isIn` predicate matching any error status code in `codes`. */
-export function errorPred(col: Expr<TStr, boolean>, codes: readonly string[]): Expr<TBool, boolean> {
+export function errorPred(col: Expr<TStr<string, string>, boolean>, codes: readonly string[]): Expr<TBool, boolean> {
   return codes.length === 1 ? col.eq(codes[0]!) : col.isIn(codes);
 }
 

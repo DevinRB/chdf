@@ -592,6 +592,7 @@ const ARGUMENT_NOT_NESTED: Readonly<Record<string, string>> = {
 const NOT_NESTED: Readonly<Record<string, string>> = {
   inRange: "a Bool, which no operator turns back into a date or a time",
   isEndOfMonth: "a Bool, which no operator turns back into a date or a time",
+  matches: "a Bool, which no operator turns back into a String (delegates to str.match())",
   is: "a Bool, which no operator turns back into an Enum",
   values: "the labels of an Enum, constants that take no argument",
   at: "a map's value, and a value of a map is no map: `map.at(k).at(k)` needs a map of maps, which no operator builds",
@@ -1040,6 +1041,37 @@ test("L11, L15 [fixture]: (§8.1, §8.2, §8.3) loadPlan, parseOverlay, and cata
     () => (chdf.catalog(snapshotOf([snapshotTable("m", "tbl", [["ts", "DateTime64(3, 'UTC')"], ["x", "Int64"]])])) as any).annotate([{ database: "m", table: "tbl", roles: { recordedAt: { column: "rec" } } }]),
     /E-NAME/,
   );
+});
+
+test("§8.1, §8.3, L11 [fixture]: loadPlan validates Roles.concordance, law.between, and law.matches cleanly and rejects invalid shapes in safe mode (#513)", () => {
+  const f = chdf
+    .tableRef("fin", "positions", { fund_id: t.String, rate: t.Float64 })
+    .withRoles({ concordance: true, identifiers: [["fund_id", { scheme: "fund" }]] })
+    .expect(chdf.law.between("rate", 0, 0.25, { minExclusive: true }), { check: true })
+    .expect(chdf.law.matches("fund_id", "^fund:[a-z0-9_.-]+$"), { assume: true });
+  const raw = JSON.parse(canonicalize(f.toIR()));
+  assert.equal(outcome(raw, SAFE), "loaded");
+
+  // Reject reversed bounds, non-boolean concordance, and missing matches pattern:
+  const betweenIdx = raw.root.laws.findIndex((entry: { law: { kind: string } }) => entry.law.kind === "between");
+  const matchesIdx = raw.root.laws.findIndex((entry: { law: { kind: string } }) => entry.law.kind === "matches");
+  assert.ok(betweenIdx >= 0 && matchesIdx >= 0);
+
+  const badBounds = JSON.parse(JSON.stringify(raw));
+  badBounds.root.laws[betweenIdx].law.min = 1;
+  assert.equal(outcome(badBounds, SAFE), "E-IR");
+
+  const emptyExclusive = JSON.parse(JSON.stringify(raw));
+  emptyExclusive.root.laws[betweenIdx].law.max = 0;
+  assert.equal(outcome(emptyExclusive, SAFE), "E-IR");
+
+  const badConcordance = JSON.parse(JSON.stringify(raw));
+  badConcordance.root.source.roles.concordance = "yes";
+  assert.equal(outcome(badConcordance, SAFE), "E-IR");
+
+  const missingMatchPattern = JSON.parse(JSON.stringify(raw));
+  delete missingMatchPattern.root.laws[matchesIdx].law.pattern;
+  assert.equal(outcome(missingMatchPattern, SAFE), "E-IR");
 });
 
 

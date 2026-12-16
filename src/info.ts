@@ -138,6 +138,7 @@ function mergeObservedDomain(base: Domain, obs: Observations | undefined): Domai
   return Object.freeze({
     ...(list ? { list } : {}),
     ...(range ? { range } : {}),
+    ...(base.pattern ? { pattern: base.pattern } : {}),
     ...(base.labels ? { labels: base.labels } : {}),
   });
 }
@@ -156,11 +157,14 @@ function rolesOf(roles: Roles, name: string, observedDim = false): FieldRole[] {
   return has.filter(([, yes]) => yes).map(([role]) => role);
 }
 
-/** A domain in a few words: its standing, and its values or its bounds. */
+/** A domain in a few words: its standing, and its values, bounds, or pattern. */
 export function said(domain: Domain): string {
   const list = domain.list ? `${domain.list.standing}: ${domain.list.values.map((one) => one.value ?? "NULL").join(", ")}` : "";
-  const range = domain.range ? `${domain.range.standing}: ${domain.range.min ?? ""}..${domain.range.max ?? ""}` : "";
-  return [list, range].filter(Boolean).join("; ");
+  const range = domain.range
+    ? `${domain.range.standing}: ${domain.range.minExclusive || domain.range.maxExclusive ? `${domain.range.minExclusive ? "(" : "["}${domain.range.min ?? ""}..${domain.range.max ?? ""}${domain.range.maxExclusive ? ")" : "]"}` : `${domain.range.min ?? ""}..${domain.range.max ?? ""}`}`
+    : "";
+  const pattern = domain.pattern ? `${domain.pattern.standing}: /${domain.pattern.regex}/` : "";
+  return [list, range, pattern].filter(Boolean).join("; ");
 }
 
 /** Rows as a table of columns padded to their widest cell, for a console. */

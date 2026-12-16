@@ -2737,9 +2737,33 @@ class Machine {
         const source = this.run(node.source);
         for (const { law, atLeast } of node.laws) {
           if (atLeast !== "proved" || law.kind === "causal") continue;
-          const at = (law.kind === "unique" ? law.keys : law.columns).map((name) => source.cols.findIndex((col) => col.name === name));
-          const ids = source.rows.map((row) => at.map((i) => this.#identity(row[i]!)).join("\u0000"));
-          const broken = law.kind === "unique" ? new Set(ids).size !== ids.length : source.rows.some((row) => at.some((i) => row[i] === null));
+          let broken = false;
+          if (law.kind === "unique" || law.kind === "notNull") {
+            const at = (law.kind === "unique" ? law.keys : law.columns).map((name) => source.cols.findIndex((col) => col.name === name));
+            const ids = source.rows.map((row) => at.map((i) => this.#identity(row[i]!)).join("\u0000"));
+            broken = law.kind === "unique" ? new Set(ids).size !== ids.length : source.rows.some((row) => at.some((i) => row[i] === null));
+          } else if (law.kind === "between") {
+            const i = source.cols.findIndex((col) => col.name === law.column);
+            const ty = source.cols[i]!.ty;
+            broken = source.rows.some((row) => {
+              const v = row[i]!;
+              if (v === null) return false;
+              if (typeof v === "number" && Number.isNaN(v)) return true;
+              if (v === Infinity || v === -Infinity) return true;
+              const [nv, dv] = fraction(v as bigint | number, ty);
+              const [nMin, dMin] = fraction(law.min, FLOAT64);
+              const [nMax, dMax] = fraction(law.max, FLOAT64);
+              const cmpMin = nv * dMin - nMin * dv;
+              const cmpMax = nv * dMax - nMax * dv;
+              const loOk = law.minExclusive ? cmpMin > 0n : cmpMin >= 0n;
+              const hiOk = law.maxExclusive ? cmpMax < 0n : cmpMax <= 0n;
+              return !(loOk && hiOk);
+            });
+          } else {
+            const i = source.cols.findIndex((col) => col.name === law.column);
+            const re = new RegExp(law.pattern, "su");
+            broken = source.rows.some((row) => row[i] !== null && !re.test(String(row[i])));
+          }
           if (broken) throw new Error(`The law ${JSON.stringify(law)} was proved, and these rows break it.`);
         }
         return source;

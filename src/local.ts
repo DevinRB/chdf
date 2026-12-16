@@ -24,7 +24,12 @@ import type {
   DynamicSchema,
   Field,
   FrameInfo,
+  Ident,
   InstantValue,
+  Law,
+  LawResult,
+  Ledger,
+  LedgerEntry,
   LocalFrame,
   Profile,
   ResultColumn,
@@ -34,9 +39,16 @@ import type {
   Table,
 } from "../spec/contracts.ts";
 import { BUILTIN_INFER, BUILTIN_LOCAL } from "./builtins.ts";
-import { userName } from "./classify.ts";
+import { ident, userName } from "./classify.ts";
 import { daysFromCivil, parseDtype } from "./dtype.ts";
 import { fail, nearest, notYet } from "./errors.ts";
+import {
+  boundsSatisfy,
+  collectPredicateDomainProofs,
+  lawText,
+  unionDomainProof,
+  type ColumnDomainProof,
+} from "./evidence.ts";
 import {
   ASOF_JOINS,
   DIRECTIONS,
@@ -546,6 +558,21 @@ function compareBigIntFloat(bi: bigint, fl: number): number {
   return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
 }
 
+/** Exact comparison of a scaled Decimal bigint against a finite Float64 without float rounding. */
+function compareDecimalFloat(bi: bigint, scale: number, fl: number): number {
+  if (!Number.isFinite(fl)) return fl > 0 ? -1 : 1;
+  if (fl === 0) return bi < 0n ? -1 : bi > 0n ? 1 : 0;
+  const { sign, mant, shift } = floatParts(fl);
+  const p = 10n ** BigInt(scale);
+  if (shift >= 0) {
+    const rhs = sign * (mant << BigInt(shift)) * p;
+    return bi < rhs ? -1 : bi > rhs ? 1 : 0;
+  }
+  const lhs = bi << BigInt(-shift);
+  const rhs = sign * mant * p;
+  return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+}
+
 /** Exact rational BigInt / BigInt -> nearest IEEE 754 Float64 (ties to even), matching S14. */
 function exactRatioToFloat64(num: bigint, den: bigint): number {
   if (den === 0n) return num === 0n ? Number.NaN : num > 0n ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY;
@@ -949,7 +976,7 @@ export function buildColumn(info: ResultColumn, values: readonly unknown[]): Col
   };
 }
 
-function buildTable<S extends Schema>(data: LocalData, sourceMeta: ResultMeta): Table<S> {
+function buildTable<S extends Schema>(data: LocalData, sourceMeta: ResultMeta, ledger: Ledger = EMPTY_LEDGER): Table<S> {
   const inits = data.cols.map((c, i) => buildColumn(c.info, data.colData[i]!));
   const meta: ResultMeta = {
     queryId: "local",
@@ -959,7 +986,7 @@ function buildTable<S extends Schema>(data: LocalData, sourceMeta: ResultMeta): 
     approximate: [],
     cache: "none",
     advice: [],
-    ledger: { laws: [], entries: [] },
+    ledger,
   };
   return new TableImpl(data.numRows, inits, meta) as unknown as Table<S>;
 }
@@ -2301,6 +2328,21 @@ interface LocalAsofStep {
   readonly statusCol: LocalCol | null;
 }
 
+interface LocalProof {
+  readonly unique: readonly (readonly string[])[];
+  readonly domainProofs: ReadonlyMap<string, ColumnDomainProof>;
+  readonly laws: readonly LawResult[];
+  readonly entries: readonly LedgerEntry[];
+}
+
+const EMPTY_LEDGER: Ledger = /* @__PURE__ */ Object.freeze({ laws: /* @__PURE__ */ Object.freeze([]), entries: /* @__PURE__ */ Object.freeze([]) });
+const EMPTY_LOCAL_PROOF: LocalProof = /* @__PURE__ */ Object.freeze({
+  unique: /* @__PURE__ */ Object.freeze([]),
+  domainProofs: /* @__PURE__ */ new Map(),
+  laws: /* @__PURE__ */ Object.freeze([]),
+  entries: /* @__PURE__ */ Object.freeze([]),
+});
+
 type LocalStep =
   | { readonly kind: "filter"; readonly predicates: readonly Node[] }
   | { readonly kind: "select"; readonly names: readonly string[] }
@@ -2314,6 +2356,7 @@ type LocalStep =
   | { readonly kind: "union"; readonly others: readonly LocalFrameImpl[] }
   | { readonly kind: "latestBy"; readonly key: readonly string[]; readonly orderBy: readonly SortKey[] }
   | { readonly kind: "agg"; readonly keys: readonly string[]; readonly measures: readonly (readonly [string, Node, ResultColumn])[] }
+  | { readonly kind: "expect"; readonly laws: readonly Law[] }
   | LocalJoinStep
   | LocalAsofStep;
 
@@ -3312,6 +3355,74 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
       }
       return { cols: outCols, colData: outData, numRows: outData[0]?.length ?? 0, order: "arbitrary" };
     }
+    case "expect": {
+      for (const law of step.laws) {
+        if (law.kind === "unique") {
+          const idxs = law.keys.map((k) => colIndex.get(k)!);
+          const seen = new Set<string>();
+          for (let r = 0; r < data.numRows; r++) {
+            const key = idxs.map((i) => groupKeyIdentity(data.colData[i]![r]!, data.cols[i]!.base)).join("\u0000");
+            if (seen.has(key)) fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
+            seen.add(key);
+          }
+        } else if (law.kind === "notNull") {
+          const idxs = law.columns.map((c) => colIndex.get(c)!);
+          for (const idx of idxs) {
+            const col = data.colData[idx]!;
+            for (let r = 0; r < data.numRows; r++) {
+              if (col[r] === null) fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
+            }
+          }
+        } else if (law.kind === "between") {
+          const idx = colIndex.get(law.column)!;
+          const col = data.cols[idx]!;
+          const dataCol = data.colData[idx]!;
+          const base = col.base;
+          for (let r = 0; r < data.numRows; r++) {
+            const v = dataCol[r];
+            if (v === null) continue;
+            let bad = false;
+            if (base.kind === "float") {
+              const n = v as number;
+              if (Number.isNaN(n)) bad = true;
+              else {
+                const loOk = law.minExclusive ? n > law.min : n >= law.min;
+                const hiOk = law.maxExclusive ? n < law.max : n <= law.max;
+                bad = !(loOk && hiOk);
+              }
+            } else if (base.kind === "int") {
+              const cLo = compareBigIntFloat(v as bigint, law.min);
+              const cHi = compareBigIntFloat(v as bigint, law.max);
+              const loOk = law.minExclusive ? cLo > 0 : cLo >= 0;
+              const hiOk = law.maxExclusive ? cHi < 0 : cHi <= 0;
+              bad = !(loOk && hiOk);
+            } else if (base.kind === "decimal") {
+              const cLo = compareDecimalFloat(v as bigint, base.scale, law.min);
+              const cHi = compareDecimalFloat(v as bigint, base.scale, law.max);
+              const loOk = law.minExclusive ? cLo > 0 : cLo >= 0;
+              const hiOk = law.maxExclusive ? cHi < 0 : cHi <= 0;
+              bad = !(loOk && hiOk);
+            }
+            if (bad) fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
+          }
+        } else if (law.kind === "matches") {
+          const idx = colIndex.get(law.column)!;
+          const dataCol = data.colData[idx]!;
+          let re: RegExp;
+          try {
+            re = new RegExp(law.pattern, "su");
+          } catch (err) {
+            return fail("E-TYPE", `Invalid regular expression in law.matches: ${JSON.stringify(law.pattern)}.`, { cause: err });
+          }
+          for (let r = 0; r < data.numRows; r++) {
+            const v = dataCol[r];
+            if (v === null) continue;
+            if (!re.test(String(v))) fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
+          }
+        }
+      }
+      return data;
+    }
   }
 }
 
@@ -3433,15 +3544,17 @@ class LocalFrameImpl {
   readonly #ns: Namespace;
   readonly #steps: readonly LocalStep[];
   readonly #atMostOneRow: boolean;
+  readonly #proof: LocalProof;
   /** Schema columns matching `Frame.cols` so pack validators (`src/packs/_cols.ts`) work on `LocalFrame`. */
   readonly cols: readonly Col[];
 
-  constructor(source: Table, cols: readonly LocalCol[], steps: readonly LocalStep[], atMostOneRow = false) {
+  constructor(source: Table, cols: readonly LocalCol[], steps: readonly LocalStep[], atMostOneRow = false, proof: LocalProof = EMPTY_LOCAL_PROOF) {
     this.#source = source;
     this.#cols = Object.freeze(cols);
     this.#ns = makeNamespace(this.#cols);
     this.#steps = Object.freeze(steps);
     this.#atMostOneRow = atMostOneRow;
+    this.#proof = proof;
     this.cols = Object.freeze(this.#cols.map((c) => Object.freeze({ name: c.info.name, rt: c.rt })));
     registerLocalFrameData(this, { cols: this.cols, atMostOneRow, run: () => this._run() });
     Object.freeze(this);
@@ -3450,6 +3563,11 @@ class LocalFrameImpl {
   /** @internal */
   get _cols(): readonly LocalCol[] {
     return this.#cols;
+  }
+
+  /** @internal */
+  get _proof(): LocalProof {
+    return this.#proof;
   }
 
   /** @internal */
@@ -3508,7 +3626,10 @@ class LocalFrameImpl {
       }
     }
     if (nodes.length === 0) return this as unknown as LocalFrame;
-    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "filter", predicates: Object.freeze(nodes) }], this.#atMostOneRow) as unknown as LocalFrame;
+    const domainProofs = new Map(this.#proof.domainProofs);
+    collectPredicateDomainProofs(nodes, domainProofs);
+    const nextProof: LocalProof = { ...this.#proof, domainProofs };
+    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "filter", predicates: Object.freeze(nodes) }], this.#atMostOneRow, nextProof) as unknown as LocalFrame;
   }
 
   select(...names: readonly unknown[]): LocalFrame {
@@ -3527,7 +3648,10 @@ class LocalFrameImpl {
       nextCols.push(col);
       nextNames.push(col.info.name);
     }
-    return new LocalFrameImpl(this.#source, nextCols, [...this.#steps, { kind: "select", names: Object.freeze(nextNames) }], this.#atMostOneRow) as unknown as LocalFrame;
+    const domainProofs = new Map([...this.#proof.domainProofs].filter(([k]) => seen.has(k)));
+    const unique = Object.freeze(this.#proof.unique.filter((u) => u.every((k) => seen.has(k))));
+    const nextProof: LocalProof = { ...this.#proof, domainProofs, unique };
+    return new LocalFrameImpl(this.#source, nextCols, [...this.#steps, { kind: "select", names: Object.freeze(nextNames) }], this.#atMostOneRow, nextProof) as unknown as LocalFrame;
   }
 
   drop(...names: readonly unknown[]): LocalFrame {
@@ -3541,11 +3665,16 @@ class LocalFrameImpl {
     }
     const nextCols = this.#cols.filter((c) => !dropped.has(c.info.name));
     if (nextCols.length === 0) fail("E-TYPE", "drop() cannot remove every column.");
+    const kept = new Set(nextCols.map((c) => c.info.name));
+    const domainProofs = new Map([...this.#proof.domainProofs].filter(([k]) => kept.has(k)));
+    const unique = Object.freeze(this.#proof.unique.filter((u) => u.every((k) => kept.has(k))));
+    const nextProof: LocalProof = { ...this.#proof, domainProofs, unique };
     return new LocalFrameImpl(
       this.#source,
       nextCols,
       [...this.#steps, { kind: "select", names: Object.freeze(nextCols.map((c) => c.info.name)) }],
       this.#atMostOneRow,
+      nextProof,
     ) as unknown as LocalFrame;
   }
 
@@ -3567,7 +3696,10 @@ class LocalFrameImpl {
       seen.add(target);
       nextCols.push(target === col.info.name ? col : toLocalCol(Object.freeze({ ...col.info, name: target })));
     }
-    return new LocalFrameImpl(this.#source, nextCols, [...this.#steps, { kind: "rename", mapping }], this.#atMostOneRow) as unknown as LocalFrame;
+    const domainProofs = new Map([...this.#proof.domainProofs].map(([k, v]) => [mapping.get(k) ?? k, v]));
+    const unique = Object.freeze(this.#proof.unique.map((u) => Object.freeze(u.map((k) => mapping.get(k) ?? k))));
+    const nextProof: LocalProof = { ...this.#proof, domainProofs, unique };
+    return new LocalFrameImpl(this.#source, nextCols, [...this.#steps, { kind: "rename", mapping }], this.#atMostOneRow, nextProof) as unknown as LocalFrame;
   }
 
   assign(build: unknown): LocalFrame {
@@ -3603,11 +3735,17 @@ class LocalFrameImpl {
       }
     }
 
+    const replaced = new Set(assigned.map(([n]) => n));
+    const domainProofs = new Map(this.#proof.domainProofs);
+    for (const n of replaced) domainProofs.delete(n);
+    const unique = Object.freeze(this.#proof.unique.filter((u) => u.every((k) => !replaced.has(k))));
+    const nextProof: LocalProof = { ...this.#proof, domainProofs, unique };
     return new LocalFrameImpl(
       this.#source,
       nextCols,
       [...this.#steps, { kind: "assign", entries: Object.freeze(assigned) }],
       this.#atMostOneRow,
+      nextProof,
     ) as unknown as LocalFrame;
   }
 
@@ -3641,15 +3779,25 @@ class LocalFrameImpl {
     const nextCols = [...this.#cols];
     if (replaceIdx >= 0) nextCols[replaceIdx] = outCol;
     else nextCols.push(outCol);
+    const domainProofs = new Map(this.#proof.domainProofs);
+    domainProofs.delete(col.info.name);
+    domainProofs.delete(asName);
+    const nextProof: LocalProof = { ...this.#proof, domainProofs, unique: Object.freeze([]) };
     return new LocalFrameImpl(
       this.#source,
       nextCols,
       [...this.#steps, { kind: "explode", col: col.info.name, as: asName, outer, outCol }],
+      false,
+      nextProof,
     ) as unknown as LocalFrame;
   }
 
   distinct(): LocalFrame {
-    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "distinct" }], this.#atMostOneRow) as unknown as LocalFrame;
+    const nextProof: LocalProof = {
+      ...this.#proof,
+      unique: Object.freeze([...this.#proof.unique, Object.freeze(this.#cols.map((c) => c.info.name))]),
+    };
+    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "distinct" }], this.#atMostOneRow, nextProof) as unknown as LocalFrame;
   }
 
   sortBy(...keys: readonly unknown[]): LocalFrame {
@@ -3675,7 +3823,7 @@ class LocalFrameImpl {
       return k;
     });
     if (parsed.length === 0) return this as unknown as LocalFrame;
-    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "sort", keys: Object.freeze(parsed) }], this.#atMostOneRow) as unknown as LocalFrame;
+    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "sort", keys: Object.freeze(parsed) }], this.#atMostOneRow, this.#proof) as unknown as LocalFrame;
   }
 
   limit(n: unknown, options?: unknown): LocalFrame {
@@ -3685,7 +3833,7 @@ class LocalFrameImpl {
       const opts = given(options, "limit", "offset");
       if (opts["offset"] !== undefined) offset = natural(opts["offset"], "limit() offset", 0);
     }
-    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "limit", count, offset }], this.#atMostOneRow || count <= 1) as unknown as LocalFrame;
+    return new LocalFrameImpl(this.#source, this.#cols, [...this.#steps, { kind: "limit", count, offset }], this.#atMostOneRow || count <= 1, this.#proof) as unknown as LocalFrame;
   }
 
   limitBy(n: unknown, options: unknown): LocalFrame {
@@ -3708,6 +3856,7 @@ class LocalFrameImpl {
       this.#cols,
       [...this.#steps, { kind: "limitBy", by: Object.freeze(by), count, offset }],
       this.#atMostOneRow,
+      this.#proof,
     ) as unknown as LocalFrame;
   }
 
@@ -3761,11 +3910,18 @@ class LocalFrameImpl {
       nextCols.push(toLocalCol(info));
     }
 
+    const aggDomains = new Map([...this.#proof.domainProofs].filter(([k]) => keys.includes(k)));
+    const nextProof: LocalProof = {
+      ...this.#proof,
+      domainProofs: aggDomains,
+      unique: Object.freeze([Object.freeze(keys)]),
+    };
     return new LocalFrameImpl(
       this.#source,
       nextCols,
       [...this.#steps, { kind: "agg", keys, measures: Object.freeze(measures) }],
       keys.length === 0 ? true : this.#atMostOneRow,
+      nextProof,
     ) as unknown as LocalFrame;
   }
 
@@ -3864,11 +4020,23 @@ class LocalFrameImpl {
       leftOutCols: Object.freeze(leftOutCols),
       rightKeep: Object.freeze(rightKeep),
     });
+    const joinDomainProofs =
+      how === "semi" || how === "anti"
+        ? this.#proof.domainProofs
+        : how === "full"
+          ? new Map<string, ColumnDomainProof>()
+          : this.#proof.domainProofs;
+    const joinProof: LocalProof = {
+      ...this.#proof,
+      unique: how === "semi" || how === "anti" ? this.#proof.unique : Object.freeze([]),
+      domainProofs: joinDomainProofs,
+    };
     return new LocalFrameImpl(
       this.#source,
       nextCols,
       [...this.#steps, step],
       how === "semi" || how === "anti" ? this.#atMostOneRow : false,
+      joinProof,
     ) as unknown as LocalFrame;
   }
 
@@ -4070,7 +4238,7 @@ class LocalFrameImpl {
       rightKeep: Object.freeze(rightKeep),
       statusCol,
     });
-    return new LocalFrameImpl(this.#source, nextCols, [...this.#steps, step], this.#atMostOneRow) as unknown as LocalFrame;
+    return new LocalFrameImpl(this.#source, nextCols, [...this.#steps, step], this.#atMostOneRow, this.#proof) as unknown as LocalFrame;
   }
 
   union(...others: readonly unknown[]): LocalFrame {
@@ -4089,10 +4257,27 @@ class LocalFrameImpl {
       }
       frames.push(f);
     }
+    const unionDomains = new Map<string, ColumnDomainProof>();
+    for (const [col, p] of this.#proof.domainProofs) {
+      let merged: ColumnDomainProof | undefined = p;
+      for (const f of frames) {
+        merged = unionDomainProof(merged, f._proof.domainProofs.get(col));
+        if (!merged) break;
+      }
+      if (merged) unionDomains.set(col, merged);
+    }
+    const unionProof: LocalProof = {
+      unique: Object.freeze([]),
+      domainProofs: unionDomains,
+      laws: this.#proof.laws,
+      entries: this.#proof.entries,
+    };
     return new LocalFrameImpl(
       this.#source,
       this.#cols,
       [...this.#steps, { kind: "union", others: Object.freeze(frames) }],
+      false,
+      unionProof,
     ) as unknown as LocalFrame;
   }
 
@@ -4125,11 +4310,126 @@ class LocalFrameImpl {
       return k;
     });
     if (parsed.length === 0) fail("E-TYPE", "latestBy() requires at least one orderBy key.");
+    const nextProof: LocalProof = {
+      ...this.#proof,
+      unique: Object.freeze([...this.#proof.unique, Object.freeze(keys)]),
+    };
     return new LocalFrameImpl(
       this.#source,
       this.#cols,
       [...this.#steps, { kind: "latestBy", key: Object.freeze(keys), orderBy: Object.freeze(parsed) }],
       this.#atMostOneRow,
+      nextProof,
+    ) as unknown as LocalFrame;
+  }
+
+  expect(spec: unknown, options?: { check?: unknown; assume?: unknown }): LocalFrame {
+    const givenLaw = (spec as { law?: Record<string, unknown> } | null | undefined)?.law;
+    const kind = choice(givenLaw?.["kind"], "Law kind in expect()", "unique", "notNull", "causal", "between", "matches");
+    if (kind === "causal") {
+      return unsupported("law.causal() is not supported on LocalFrame (use a catalog-attached Frame).");
+    }
+    const colNames = (raw: unknown, what: string): readonly Ident[] => {
+      const items = list(raw);
+      if (items.length === 0) fail("E-TYPE", `${what} needs at least one column.`);
+      const seen = new Set<string>();
+      const out: Ident[] = [];
+      for (const item of items) {
+        if (typeof item !== "string") fail("E-TYPE", `${what} takes column names, not ${typeof item}.`);
+        const col = this.#has(item);
+        if (seen.has(col.info.name)) fail("E-DUPCOL", `${what} names ${JSON.stringify(col.info.name)} twice.`);
+        seen.add(col.info.name);
+        out.push(ident(col.info.name));
+      }
+      return Object.freeze(out);
+    };
+    let law: Law;
+    if (kind === "unique") {
+      law = Object.freeze({ kind, keys: colNames(givenLaw!["keys"], "law.unique") });
+    } else if (kind === "notNull") {
+      law = Object.freeze({ kind, columns: colNames(givenLaw!["columns"], "law.notNull") });
+    } else if (kind === "between") {
+      const col = this.#has(typeof givenLaw?.["column"] === "string" ? givenLaw["column"] : "");
+      if (col.rt.kind !== "any" && !/^(int|float|decimal)$/.test(col.rt.kind)) {
+        fail("E-TYPE", `law.between(${JSON.stringify(col.info.name)}) requires a numeric column (Int, Float, or Decimal), not ${col.rt.text || col.rt.kind}.`);
+      }
+      const min = givenLaw!["min"];
+      const max = givenLaw!["max"];
+      if (typeof min !== "number" || !Number.isFinite(min) || typeof max !== "number" || !Number.isFinite(max)) {
+        fail("E-TYPE", "law.between bounds must be finite numbers.");
+      }
+      const minExclusive = givenLaw!["minExclusive"] === true;
+      const maxExclusive = givenLaw!["maxExclusive"] === true;
+      if (min > max || (min === max && (minExclusive || maxExclusive))) {
+        fail("E-TYPE", `law.between lower bound (${min}) must not exceed upper bound (${max}).`);
+      }
+      law = Object.freeze({ kind, column: ident(col.info.name), min: min + 0, max: max + 0, ...(minExclusive ? { minExclusive: true } : {}), ...(maxExclusive ? { maxExclusive: true } : {}) });
+    } else {
+      const col = this.#has(typeof givenLaw?.["column"] === "string" ? givenLaw["column"] : "");
+      if (col.rt.kind !== "any" && col.rt.kind !== "string") {
+        fail("E-TYPE", `law.matches(${JSON.stringify(col.info.name)}) requires a String column, not ${col.rt.text || col.rt.kind}.`);
+      }
+      const pattern = givenLaw!["pattern"];
+      if (typeof pattern !== "string") fail("E-TYPE", "law.matches pattern must be a string.");
+      law = Object.freeze({ kind, column: ident(col.info.name), pattern });
+    }
+    if (options?.check && options.assume) fail("E-TYPE", "expect takes check or assume, not both.");
+
+    let proved = false;
+    let why = "";
+    if (law.kind === "unique") {
+      proved = this.#atMostOneRow || this.#proof.unique.some((uk) => uk.every((k) => (law.keys as readonly string[]).includes(k)));
+      why = "no uniqueness proof covers these keys (aggregation, distinct(), or latestBy() establish uniqueness; joins or unions that can duplicate rows lose it)";
+    } else if (law.kind === "notNull") {
+      const nullCols = law.columns.filter((n) => this.#cols.find((c) => c.info.name === n)?.rt.nullable !== false);
+      proved = nullCols.length === 0;
+      why = `${nullCols.map((n) => JSON.stringify(n)).join(", ")} can be NULL`;
+    } else if (law.kind === "between") {
+      proved = boundsSatisfy(this.#proof.domainProofs.get(law.column)?.bounds, law);
+      why = `no filter enforces bounds ${law.minExclusive ? "(" : "["}${law.min}, ${law.max}${law.maxExclusive ? ")" : "]"} on ${JSON.stringify(law.column)}`;
+    } else if (law.kind === "matches") {
+      proved = this.#proof.domainProofs.get(law.column)?.patterns?.has(law.pattern) === true;
+      why = `no filter enforces pattern ${JSON.stringify(law.pattern)} on ${JSON.stringify(law.column)}`;
+    }
+
+    const verb = this.#steps.length + 1;
+    const text = lawText(law);
+    if (proved) {
+      const unique = law.kind === "unique" ? Object.freeze([...this.#proof.unique, law.keys]) : this.#proof.unique;
+      const nextProof: LocalProof = {
+        ...this.#proof,
+        unique,
+        laws: Object.freeze([...this.#proof.laws, Object.freeze({ law, verdict: "proved" as const, verb })]),
+      };
+      return new LocalFrameImpl(this.#source, this.#cols, this.#steps, this.#atMostOneRow, nextProof) as unknown as LocalFrame;
+    }
+    if (!options?.check && !options?.assume) {
+      return fail("E-LAW", `Law ${text} is not proved: ${why}.`, {
+        suggestion: "Pass { check: true } to verify it at runtime, or { assume: true } to rely on it unverified (recorded in the ledger).",
+      });
+    }
+    if (options.assume) {
+      const unique = law.kind === "unique" ? Object.freeze([...this.#proof.unique, law.keys]) : this.#proof.unique;
+      const nextProof: LocalProof = {
+        ...this.#proof,
+        unique,
+        laws: Object.freeze([...this.#proof.laws, Object.freeze({ law, verdict: "assumed" as const, verb })]),
+        entries: Object.freeze([...this.#proof.entries, Object.freeze({ verdict: "assumed" as const, source: "law" as const, what: text, verb })]),
+      };
+      return new LocalFrameImpl(this.#source, this.#cols, this.#steps, this.#atMostOneRow, nextProof) as unknown as LocalFrame;
+    }
+    const unique = law.kind === "unique" ? Object.freeze([...this.#proof.unique, law.keys]) : this.#proof.unique;
+    const nextProof: LocalProof = {
+      ...this.#proof,
+      unique,
+      laws: Object.freeze([...this.#proof.laws, Object.freeze({ law, verdict: "checked" as const, pending: true, verb })]),
+    };
+    return new LocalFrameImpl(
+      this.#source,
+      this.#cols,
+      [...this.#steps, { kind: "expect", laws: Object.freeze([law]) }],
+      this.#atMostOneRow,
+      nextProof,
     ) as unknown as LocalFrame;
   }
 
@@ -4288,7 +4588,7 @@ class LocalFrameImpl {
       approximate: Object.freeze([]),
       cache: "none" as const,
       advice: Object.freeze([]),
-      ledger: Object.freeze({ laws: Object.freeze([]), entries: Object.freeze([]) }),
+      ledger: this.#resolvedLedger(),
     });
     const profile: Profile = {
       rows: BigInt(data.numRows),
@@ -4302,9 +4602,19 @@ class LocalFrameImpl {
     return Object.freeze(profile);
   }
 
+  #resolvedLedger(): Ledger {
+    if (!this.#proof.laws.length && !this.#proof.entries.length) return EMPTY_LEDGER;
+    return Object.freeze({
+      laws: Object.freeze(
+        this.#proof.laws.map((l) => (l.pending ? (() => { const { pending: _p, ...rest } = l; return Object.freeze(rest); })() : l)),
+      ),
+      entries: this.#proof.entries,
+    });
+  }
+
   collect(): Table {
     const data = this._run();
-    return buildTable(data, this.#source.meta);
+    return buildTable(data, this.#source.meta, this.#resolvedLedger());
   }
 
   head(n?: number): Table {
@@ -4317,7 +4627,7 @@ class LocalFrameImpl {
       numRows: cut,
       order: data.order,
     };
-    return buildTable(sliced, this.#source.meta);
+    return buildTable(sliced, this.#source.meta, this.#resolvedLedger());
   }
 
   show(n?: number): Table {
@@ -4343,6 +4653,7 @@ class LocalFrameImpl {
         case "agg": return s.keys.length ? `groupBy(${s.keys.join(", ")}) -> agg` : "agg";
         case "join": return s.how === "left" ? "leftJoin" : `join(${s.how})`;
         case "asofJoin": return `asofJoin(${s.how})`;
+        case "expect": return "expect";
       }
     });
     const c = this.#cols.length;
@@ -4394,6 +4705,7 @@ function sealLocalPrototypes(): void {
     leftJoin: "2 on nullsEqual suffix",
     asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix",
     latestBy: "1 key orderBy",
+    expect: "2 check assume",
     pipe: 1,
     tap: 1,
     untyped: 0,

@@ -12,7 +12,7 @@
 // parameter takes (S25); where an optional one may stand, and what the
 // bindings make of each (S26).
 
-import type { Advisory, Builtin, Codec, ColumnOrigin, Duration, FixedDuration, TableInfo } from "../spec/contracts.ts";
+import type { Advisory, Builtin, Codec, ColumnOrigin, Domain, Duration, FixedDuration, TableInfo } from "../spec/contracts.ts";
 import { BUILTIN_BIND, builtinKeyEffect, hasBuiltin } from "./builtins.ts";
 import { attachErrorLocation, ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
@@ -28,7 +28,7 @@ import { RULES, rewrite, testing } from "./rewrite.ts";
 import { report, type Facts } from "./roles.ts";
 import { ROOT_PLACE, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, sidesOf, slotType, sourceKey, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
 import { ANY, fullKeyType, joinKeys, nullable, t, type RType } from "./types.ts";
-import { canonical, type Canonical } from "./value.ts";
+import { canonical, compareCanonical, compileSafeRegex, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
 
 // ---- what is built and not compiled yet ------------------------------------------
@@ -508,6 +508,8 @@ class Binder {
   #sideFacts: { readonly left: Facts; readonly right: Facts } | undefined;
   /** Complete observed lists for parameters standing beside observed columns (S25, L14/observed). */
   readonly paramObs = new Map<string, readonly string[]>();
+  /** Declared column domains paired with comparison operators for bound parameters (S25, ADR 0161). */
+  readonly paramDomains = new Map<string, { readonly domain: Domain; readonly op?: string }[]>();
   /** First AST verb and Place where each user parameter was bound, for bind()-time validation errors. */
   readonly paramAt = new Map<string, { readonly verb?: number; readonly place: Place }>();
   /** Bound lambda element variables currently in scope during arr.map/arr.filter binding. */
@@ -554,8 +556,8 @@ class Binder {
     }
   }
 
-  /** Declared identifier scheme for a column reference, unwrapping `cast` and `NAN_TO_NULL` (§8.1). */
-  #schemeOf(expr: Node): string | undefined {
+  /** Declared identifier scheme for a column reference, unwrapping `cast` and `NAN_TO_NULL`, plus concordance awareness (§8.1, ADR 0161). */
+  #schemeTarget(expr: Node): { readonly scheme: string | undefined; readonly concordance: boolean } | undefined {
     if (!this.#advice) return undefined;
     let cur: Node | undefined = expr;
     while (cur) {
@@ -565,28 +567,31 @@ class Binder {
     }
     if (cur?.kind !== "col") return undefined;
     const facts = cur.side ? this.#sideFacts?.[cur.side] : this.#curFacts;
+    if (facts?.roles.concordance) return { scheme: undefined, concordance: true };
     const id = facts?.roles.identifiers?.find(([col]) => col === cur.name)?.[1];
-    return id && "scheme" in id ? id.scheme : undefined;
+    return { scheme: id && "scheme" in id ? id.scheme : undefined, concordance: false };
   }
 
-  /** Emit A-SCHEME-MISMATCH when equi-join keys pair differing declared identifier schemes (§8.1, §13). */
+  /** Emit A-SCHEME-MISMATCH when equi-join keys pair differing declared schemes or a branded column meets an unbranded column outside a concordance (§8.1, §13, ADR 0161). */
   #checkKeySchemes(left: Facts, right: Facts, keys: readonly string[], verb: string): void {
     if (!this.#advice || !keys.length) return;
-    const lIds = left.roles.identifiers;
-    const rIds = right.roles.identifiers;
-    if (!lIds?.length || !rIds?.length) return;
-    const lMap = new Map(lIds);
-    const rMap = new Map(rIds);
+    if (left.roles.concordance || right.roles.concordance) return;
+    const lMap = new Map(left.roles.identifiers ?? []);
+    const rMap = new Map(right.roles.identifiers ?? []);
     for (const key of keys) {
       const l = lMap.get(key);
       const r = rMap.get(key);
       const ls = l && "scheme" in l ? l.scheme : undefined;
       const rs = r && "scheme" in r ? r.scheme : undefined;
-      if (ls !== undefined && rs !== undefined && ls !== rs) {
+      if ((ls !== undefined || rs !== undefined) && ls !== rs) {
+        const detail =
+          ls !== undefined && rs !== undefined
+            ? `differing identifier schemes (${JSON.stringify(ls)} vs ${JSON.stringify(rs)})`
+            : `identifier scheme ${JSON.stringify((ls ?? rs)!)} with an unbranded column`;
         this.#advice.push(
           Object.freeze({
             code: "A-SCHEME-MISMATCH",
-            message: `${verb} key ${JSON.stringify(key)} pairs differing identifier schemes (${JSON.stringify(ls)} vs ${JSON.stringify(rs)}) (§8.1).`,
+            message: `${verb} key ${JSON.stringify(key)} pairs ${detail} (§8.1).`,
             suggestion: fixFor("A-SCHEME-MISMATCH"),
           }),
         );
@@ -606,20 +611,98 @@ class Binder {
     return obs.values.map((v) => v.value).filter((v): v is string => v !== null);
   }
 
+  /** Declared column domain for a column reference, unwrapping `NAN_TO_NULL`, when collecting advisories (S25, ADR 0161). */
+  #domainOf(expr: Node): Domain | undefined {
+    if (!this.#advice) return undefined;
+    let cur: Node | undefined = expr;
+    while (cur?.kind === "unary" && cur.op === "NAN_TO_NULL") cur = cur.arg;
+    if (cur?.kind !== "col") return undefined;
+    const map = cur.side ? this.#sideOrigins?.[cur.side] : this.#curOrigins;
+    const origin = map?.get(cur.name);
+    if (!origin) return undefined;
+    const cols = this.#sources.get(sourceKey(origin.database, origin.table));
+    return cols && described.get(cols)?.columns.find((c) => c.name === origin.column)?.domain;
+  }
+
   /**
-   * A value beside a column with a declared list or a complete observed list (spec §4.2, §4.5). Outside the list
-   * it still compiles, and `advise()` says so: only a type closes a domain (S25, L14).
+   * A value beside a column with a declared domain or complete observed list (spec §4.2, §4.5). Outside the list,
+   * range, or pattern it still compiles, and `advise()` says so: only a type closes a domain (S25, L14).
    */
-  declared(rt: RType | undefined, value: Canonical, obsList?: readonly string[]): void {
+  declared(
+    rt: RType | undefined,
+    value: Canonical,
+    obsList?: readonly string[],
+    domain?: Domain,
+    op?: string,
+    domainOnly = false,
+  ): void {
     if (!this.#advice) return;
-    const isDeclared = Boolean(rt?.hint);
-    const list = rt?.hint ?? (rt && (rt.kind === "enum" || rt.kind === "bool") ? undefined : obsList);
-    if (!list) return;
-    const kind = isDeclared ? "declared" : "observed";
-    for (const one of typeof value === "string" ? [value] : (value ?? [])) {
-      if (typeof one !== "string" || list.includes(one)) continue;
-      const near = nearest(one, list);
-      this.#advice.push(Object.freeze({ code: "A-VALUE-OUTSIDE", message: `${JSON.stringify(one)} is not in the column's ${kind} value list (S25).`, suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : fixFor("A-VALUE-OUTSIDE") }));
+    const eqOrIn = op === undefined || op === "EQ" || op === "NEQ" || op === "IN";
+    const items = typeof value === "string" ? [value] : (value ?? []);
+    if (!domainOnly && eqOrIn) {
+      const isDeclared = Boolean(rt?.hint);
+      const list = rt?.hint ?? (rt && (rt.kind === "enum" || rt.kind === "bool") ? undefined : obsList);
+      if (list) {
+        const kind = isDeclared ? "declared" : "observed";
+        for (const one of items) {
+          if (typeof one !== "string" || list.includes(one)) continue;
+          const near = nearest(one, list);
+          this.#advice.push(Object.freeze({ code: "A-VALUE-OUTSIDE", message: `${JSON.stringify(one)} is not in the column's ${kind} value list (S25).`, suggestion: near ? `Did you mean ${JSON.stringify(near)}?` : fixFor("A-VALUE-OUTSIDE") }));
+        }
+      }
+    }
+    const baseRt = rt ? nullable(rt, false) : undefined;
+    if (domain?.range && baseRt) {
+      const r = domain.range;
+      const bounds = `${r.minExclusive ? "(" : "["}${r.min ?? ""}, ${r.max ?? ""}${r.maxExclusive ? ")" : "]"}`;
+      for (const one of items) {
+        if (typeof one !== "string") continue;
+        let bad = false;
+        if (eqOrIn) {
+          if (r.min !== undefined) {
+            const cmp = compareCanonical(one, r.min, baseRt);
+            if (cmp !== null && (cmp < 0 || (cmp === 0 && r.minExclusive))) bad = true;
+          }
+          if (!bad && r.max !== undefined) {
+            const cmp = compareCanonical(one, r.max, baseRt);
+            if (cmp !== null && (cmp > 0 || (cmp === 0 && r.maxExclusive))) bad = true;
+          }
+        } else if (op === "LT" || op === "LTE") {
+          if (r.min !== undefined) {
+            const cmp = compareCanonical(one, r.min, baseRt);
+            if (cmp !== null && (cmp < 0 || (cmp === 0 && (op === "LT" || r.minExclusive)))) bad = true;
+          }
+        } else if (op === "GT" || op === "GTE") {
+          if (r.max !== undefined) {
+            const cmp = compareCanonical(one, r.max, baseRt);
+            if (cmp !== null && (cmp > 0 || (cmp === 0 && (op === "GT" || r.maxExclusive)))) bad = true;
+          }
+        }
+        if (bad) {
+          this.#advice.push(
+            Object.freeze({
+              code: "A-VALUE-OUTSIDE",
+              message: `${JSON.stringify(one)} is outside the column's declared range ${bounds} (S25).`,
+              suggestion: "Check the value against the column's declared range, or refresh the snapshot if the data has changed.",
+            }),
+          );
+        }
+      }
+    }
+    if (domain?.pattern && eqOrIn && baseRt?.kind === "string") {
+      const re = compileSafeRegex(domain.pattern.regex);
+      if (re) {
+        for (const one of items) {
+          if (typeof one !== "string" || re.test(one)) continue;
+          this.#advice.push(
+            Object.freeze({
+              code: "A-VALUE-OUTSIDE",
+              message: `${JSON.stringify(one)} does not match the column's declared pattern /${domain.pattern.regex}/ (S25).`,
+              suggestion: "Check the value against the column's declared pattern, or refresh the snapshot if the data has changed.",
+            }),
+          );
+        }
+      }
     }
   }
 
@@ -628,7 +711,15 @@ class Binder {
    * whether this is a place for it. `criterion` is whether a predicate holds it, which is where an optional
    * one may stand; `list` is whether it stands alone in `isIn`, which is where a list may (S26).
    */
-  #use(node: Param, peer: RType | undefined, criterion: boolean, list = false, peerObs?: readonly string[]): Placeholder {
+  #use(
+    node: Param,
+    peer: RType | undefined,
+    criterion: boolean,
+    list = false,
+    peerObs?: readonly string[],
+    peerDomain?: Domain,
+    peerOp?: string,
+  ): Placeholder {
     const what = `Parameter ${JSON.stringify(node.name)}`;
     const rt = nodeType.get(node) ?? peer;
     if (!rt || rt.kind === "any" || rt.text === "") return fail("E-PARAM", `${what} has no inferred or declared type.`, { suggestion: "Compare it against a typed column, or pass an explicit type: param(name, type)." });
@@ -638,6 +729,11 @@ class Binder {
     const base = nullable(rt, false);
     if (peerObs && !base.hint && base.kind !== "enum" && base.kind !== "bool" && !this.paramObs.has(node.name)) {
       this.paramObs.set(node.name, peerObs);
+    }
+    if (peerDomain && (peerDomain.range || peerDomain.pattern)) {
+      let checks = this.paramDomains.get(node.name);
+      if (!checks) this.paramDomains.set(node.name, (checks = []));
+      if (!checks.some((c) => c.domain === peerDomain && c.op === peerOp)) checks.push({ domain: peerDomain, ...(peerOp ? { op: peerOp } : {}) });
     }
     // The type it is sent as: the column's, and for an instant its precision in UTC, whatever zone the column has (S15, S25).
     const next: UserParam = { type: slotType(many ? `Array(${base.text})` : base.text), rt: base, many, optional: node.optional === true };
@@ -657,7 +753,7 @@ class Binder {
    * An expression on the frame whose columns are `c`. `peer` is the type beside a literal, for what a declared
    * list says of it; `grain` is the grain of the expression a literal stands beside, which a literal takes.
    */
-  ex(node: Node, c: Fr["c"], criterion: boolean, peer?: RType, grain: Grain = "row", peerObs?: readonly string[]): Ex {
+  ex(node: Node, c: Fr["c"], criterion: boolean, peer?: RType, grain: Grain = "row", peerObs?: readonly string[], peerDomain?: Domain, peerOp?: string): Ex {
     if (++this.#exprDepth > MAX_EXPR_DEPTH) {
       this.#exprDepth--;
       try {
@@ -670,7 +766,7 @@ class Binder {
       }
     }
     try {
-      const made = this.#ex(node, c, criterion, peer, grain, peerObs);
+      const made = this.#ex(node, c, criterion, peer, grain, peerObs, peerDomain, peerOp);
       // A node met twice with two types, which a shared node could be, has none that pass 2 may rely on.
       const { types } = this.seen;
       if (!types.has(node)) types.set(node, made.rt);
@@ -684,8 +780,9 @@ class Binder {
     }
   }
 
-  #ex(node: Node, c: Fr["c"], criterion: boolean, peer?: RType, grain: Grain = "row", peerObs?: readonly string[]): Ex {
-    const ex = (part: Node, beside?: Ex, obs?: readonly string[]): Ex => this.ex(part, c, criterion, beside?.rt, beside?.grain, obs);
+  #ex(node: Node, c: Fr["c"], criterion: boolean, peer?: RType, grain: Grain = "row", peerObs?: readonly string[], peerDomain?: Domain, peerOp?: string): Ex {
+    const ex = (part: Node, beside?: Ex, obs?: readonly string[], domain?: Domain, op?: string): Ex =>
+      this.ex(part, c, criterion, beside?.rt, beside?.grain, obs, domain, op);
     const sorted = (keys: readonly SortKey[], base: readonly (string | number)[]): unknown[] =>
       keys.map((key, i) => ({
         by: this.#at([...base, i, "expr"], () => ex(key.expr)),
@@ -719,11 +816,11 @@ class Binder {
       }
       case "lit": {
         const rt = nodeType.get(node) ?? ANY;
-        if (node.value !== null) this.declared(rt.hint ? rt : peer, node.value, peerObs);
+        if (node.value !== null) this.declared(rt.hint ? rt : peer, node.value, peerObs, peerDomain, peerOp);
         return new Ex(node, grain, rt, false);
       }
       case "param":
-        this.#use(node, undefined, criterion, false, peerObs);
+        this.#use(node, undefined, criterion, false, peerObs, peerDomain, peerOp);
         return new Ex(node, "row", nodeType.get(node)!, false);
       // A parameter of the printer's own, bound where the plan runs (§11.3): the plan says only how far back it is.
       case "relativeTime":
@@ -901,9 +998,10 @@ class Binder {
           const lhsBin = node.lhs;
           const rhsBin = node.rhs;
           const a = this.#at(["lhs", "lhs"], () => ex(lhsBin.lhs));
+          const aDomain = this.#domainOf(lhsBin.lhs);
           const side = (half: Extract<Node, { kind: "bin" }>, key: "lhs" | "rhs"): Ex => {
             for (const part of [half.lhs, half.rhs]) if (part.kind === "param") this.compared.add(part.name);
-            const rhs = this.#at([key, "rhs"], () => (untyped(half.rhs) ? this.#use(half.rhs, a.rt, criterion) : ex(half.rhs, a)));
+            const rhs = this.#at([key, "rhs"], () => (untyped(half.rhs) ? this.#use(half.rhs, a.rt, criterion, false, undefined, aDomain, half.op) : ex(half.rhs, a, undefined, aDomain, half.op)));
             return this.#at([key], () => (a as unknown as Call)[METHOD[half.op]!]!(rhs));
           };
           return side(lhsBin, "lhs").and(side(rhsBin, "rhs"));
@@ -915,24 +1013,33 @@ class Binder {
         if (compared && untyped(node.lhs)) {
           const lhsParam = node.lhs;
           const rhs = this.#at(["rhs"], () => ex(node.rhs));
-          const lhs = this.#at(["lhs"], () => this.#use(lhsParam, rhs.rt, criterion, false, eqOp ? this.#obsOf(node.rhs) : undefined));
-          return (rhs as unknown as Call)[METHOD[TURNED[node.op] ?? node.op]!]!(lhs);
+          const rhsOp = TURNED[node.op] ?? node.op;
+          const lhs = this.#at(["lhs"], () => this.#use(lhsParam, rhs.rt, criterion, false, eqOp ? this.#obsOf(node.rhs) : undefined, this.#domainOf(node.rhs), rhsOp));
+          return (rhs as unknown as Call)[METHOD[rhsOp]!]!(lhs);
         }
         const lhs = this.#at(["lhs"], () => ex(node.lhs));
         const lhsObs = eqOp ? this.#obsOf(node.lhs) : undefined;
+        const lhsDomain = compared ? this.#domainOf(node.lhs) : undefined;
         const rhs = this.#at(["rhs"], () =>
-          compared && untyped(node.rhs) ? this.#use(node.rhs, lhs.rt, criterion, false, lhsObs) : ex(node.rhs, lhs, lhsObs),
+          compared && untyped(node.rhs) ? this.#use(node.rhs, lhs.rt, criterion, false, lhsObs, lhsDomain, node.op) : ex(node.rhs, lhs, lhsObs, lhsDomain, compared ? node.op : undefined),
         );
+        if (this.#advice && compared && node.lhs.kind === "lit" && node.lhs.value !== null && node.rhs.kind === "col" && rhs instanceof Ex) {
+          this.declared(rhs.rt, node.lhs.value, eqOp ? this.#obsOf(node.rhs) : undefined, this.#domainOf(node.rhs), TURNED[node.op] ?? node.op);
+        }
         const made = (lhs as unknown as Call)[METHOD[node.op]!]!(rhs);
         if (this.#advice && eqOp && !this.#seenSchemeMismatch.has(node)) {
-          const ls = this.#schemeOf(node.lhs);
-          const rs = this.#schemeOf(node.rhs);
-          if (ls !== undefined && rs !== undefined && ls !== rs) {
+          const lt = this.#schemeTarget(node.lhs);
+          const rt = this.#schemeTarget(node.rhs);
+          if (lt && rt && !lt.concordance && !rt.concordance && (lt.scheme !== undefined || rt.scheme !== undefined) && lt.scheme !== rt.scheme) {
             this.#seenSchemeMismatch.add(node);
+            const detail =
+              lt.scheme !== undefined && rt.scheme !== undefined
+                ? `differing identifier schemes (${JSON.stringify(lt.scheme)} vs ${JSON.stringify(rt.scheme)})`
+                : `identifier scheme ${JSON.stringify((lt.scheme ?? rt.scheme)!)} with an unbranded column`;
             this.#advice.push(
               Object.freeze({
                 code: "A-SCHEME-MISMATCH",
-                message: `Comparison (${node.op === "EQ" ? "eq" : "ne"}) pairs differing identifier schemes (${JSON.stringify(ls)} vs ${JSON.stringify(rs)}) (§8.1).`,
+                message: `Comparison (${node.op === "EQ" ? "eq" : "ne"}) pairs ${detail} (§8.1).`,
                 suggestion: fixFor("A-SCHEME-MISMATCH"),
               }),
             );
@@ -968,14 +1075,15 @@ class Binder {
         for (const value of node.values) if (value.kind === "param") this.compared.add(value.name);
         const arg = this.#at(["arg"], () => ex(node.arg));
         const argObs = this.#obsOf(node.arg);
+        const argDomain = this.#domainOf(node.arg);
         const [first] = node.values;
-        if (first && untyped(first) && first.many && node.values.length === 1) return arg.isIn(this.#at(["values", 0], () => this.#use(first, arg.rt, criterion, true, argObs)));
+        if (first && untyped(first) && first.many && node.values.length === 1) return arg.isIn(this.#at(["values", 0], () => this.#use(first, arg.rt, criterion, true, argObs, argDomain, "IN")));
         // Each value is compared with the argument, so it meets what a comparison meets.
         for (let i = 0; i < node.values.length; i++) {
           const value = node.values[i]!;
           this.#at(["values", i], () => {
-            if (untyped(value)) this.#use(value, arg.rt, criterion, false, argObs);
-            else arg.eq(ex(value, arg, argObs));
+            if (untyped(value)) this.#use(value, arg.rt, criterion, false, argObs, argDomain, "IN");
+            else arg.eq(ex(value, arg, argObs, argDomain, "IN"));
           });
         }
         return arg.isIn([]);
@@ -1267,7 +1375,7 @@ class Binder {
         const beforeCount = proofOf(frame).laws.length;
         const made = node.laws.reduce((m, { law, atLeast }) => m.expect({ law }, atLeast === "checked" ? { check: true } : atLeast === "assumed" ? { assume: true } : undefined), frame);
         const pending = proofOf(made).laws.slice(beforeCount).filter((entry) => entry.pending).map((entry) => entry.law);
-        if (pending.length) this.pendingChecks.push({ source: node.source, laws: pending });
+        if (pending.length) this.pendingChecks.push({ source: node.source, laws: pending, cols: frame.cols });
         if (this.#advice) {
           for (const { law, atLeast } of node.laws) {
             if (law.kind !== "causal") continue;
@@ -1632,7 +1740,13 @@ export function bind(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]
         params.push({ name, type: info.type, value: canonical(value, info.rt, what) });
         if (binder.compared.has(name)) noNaN(params.at(-1)!.value, info.rt, what);
       }
-      if (value !== undefined) binder.declared(info.rt, params.at(-1)!.value, binder.paramObs.get(name));
+      if (value !== undefined) {
+        const val = params.at(-1)!.value;
+        binder.declared(info.rt, val, binder.paramObs.get(name));
+        for (const check of binder.paramDomains.get(name) ?? []) {
+          binder.declared(info.rt, val, undefined, check.domain, check.op, true);
+        }
+      }
     } catch (err) {
       attachErrorLocation(err, loc?.verb, loc && placePath(loc.place));
       throw err;
@@ -2697,6 +2811,67 @@ function compileChecks(
         const pred = law.columns.map((c) => `(_chdf_chk.${quote(c)} IS NULL)`).join(" OR ");
         const sql = `SELECT toUInt64(count()) AS _chdf_bad FROM (SELECT 1 FROM (${sub.sql}) AS _chdf_chk WHERE ${pred} LIMIT 1) AS _chdf_nul`;
         checks.push(Object.freeze({ law, sql, params: sub.params }));
+      } else if (law.kind === "between") {
+        const usedNames = new Set(sub.params.map((p) => p.name));
+        let seq = 0;
+        const nextName = (): string => {
+          while (usedNames.has(`_chdf_chk${seq}`)) seq++;
+          const n = `_chdf_chk${seq++}`;
+          usedNames.add(n);
+          return n;
+        };
+        const colRef = `_chdf_chk.${quote(law.column)}`;
+        const colRt = spec.cols?.find((c) => c.name === law.column)?.rt;
+        const baseRt = colRt ? nullable(colRt, false) : undefined;
+        const boundSlot = (value: number): { readonly type: string; readonly canonical: string; readonly widen: boolean } => {
+          if (baseRt && baseRt.kind !== "any") {
+            try {
+              return { type: slotType(baseRt.text), canonical: canonical(value, baseRt) as string, widen: false };
+            } catch {
+              // Bound falls outside column type (e.g. fractional/negative bound on Int/UInt); widen comparison to Float64.
+            }
+          }
+          return { type: "Float64", canonical: String(value), widen: true };
+        };
+        const loSpec = boundSlot(law.min);
+        const hiSpec = boundSlot(law.max);
+        const pLo = nextName();
+        const pHi = nextName();
+        const loCol = loSpec.widen ? `toFloat64(${colRef})` : colRef;
+        const hiCol = hiSpec.widen ? `toFloat64(${colRef})` : colRef;
+        const loOp = law.minExclusive ? ">" : ">=";
+        const hiOp = law.maxExclusive ? "<" : "<=";
+        const pred = `(${colRef} IS NOT NULL) AND NOT coalesce((${loCol} ${loOp} {${pLo}:${loSpec.type}} AND ${hiCol} ${hiOp} {${pHi}:${hiSpec.type}}), 0)`;
+        const sql = `SELECT toUInt64(count()) AS _chdf_bad FROM (SELECT 1 FROM (${sub.sql}) AS _chdf_chk WHERE ${pred} LIMIT 1) AS _chdf_rng`;
+        checks.push(
+          Object.freeze({
+            law,
+            sql,
+            params: Object.freeze([
+              ...sub.params,
+              Object.freeze({ name: pLo, type: loSpec.type, value: loSpec.canonical }),
+              Object.freeze({ name: pHi, type: hiSpec.type, value: hiSpec.canonical }),
+            ]),
+          }),
+        );
+      } else if (law.kind === "matches") {
+        const usedNames = new Set(sub.params.map((p) => p.name));
+        let seq = 0;
+        while (usedNames.has(`_chdf_chk${seq}`)) seq++;
+        const pPat = `_chdf_chk${seq}`;
+        const colRef = `_chdf_chk.${quote(law.column)}`;
+        const colRt = spec.cols?.find((c) => c.name === law.column)?.rt;
+        const baseText = colRt ? nullable(colRt, false).text : "";
+        const textRef = baseText.includes("FixedString(") ? `toString(${colRef})` : colRef;
+        const pred = `(${colRef} IS NOT NULL) AND NOT coalesce(match(${textRef}, {${pPat}:String}), 0)`;
+        const sql = `SELECT toUInt64(count()) AS _chdf_bad FROM (SELECT 1 FROM (${sub.sql}) AS _chdf_chk WHERE ${pred} LIMIT 1) AS _chdf_rx`;
+        checks.push(
+          Object.freeze({
+            law,
+            sql,
+            params: Object.freeze([...sub.params, Object.freeze({ name: pPat, type: "String", value: law.pattern })]),
+          }),
+        );
       }
     }
   }

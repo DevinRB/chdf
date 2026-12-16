@@ -6,6 +6,7 @@ import { test } from "node:test";
 import type { Ledger, Roles, TableRoles } from "../spec/contracts.ts";
 import { ChdfError, canonicalize, catalog, denseRank, law, loadPlan, rank, rowNumber, subquery, t } from "../src/index.ts";
 import { snapshot, tablesOf } from "./roles.ts";
+import { snapshotOf } from "./snapshots.ts";
 
 const NONE: TableRoles = { inferred: {}, annotated: {} };
 /** Returns catalog-backed trades and quotes frames with the given roles. */
@@ -469,4 +470,63 @@ test("L7 [fixture]: subquery() accepts ungrouped agg(), limit(0|1), and pinned u
   );
   assert.ok(assumed.ledger().entries.some((e: { verdict: string }) => e.verdict === "assumed"));
 });
+
+test("§4.2, §8.3, L7 [fixture]: law.between() and law.matches() prove only via upstream filters (never CHECKs), enforce { check: true }, and record { assume: true } (#513)", () => {
+  const snap = snapshotOf([
+    {
+      database: "fin",
+      table: "positions",
+      engine: "MergeTree",
+      sortingKey: ["fund_id"],
+      primaryKey: ["fund_id"],
+      constraints: [],
+      columns: [
+        { name: "fund_id", position: 1, typeText: "String", dtype: { kind: "string" }, keys: { sorting: true, primary: true, partition: false, sampling: false }, domain: { pattern: { standing: "declared", regex: "^fund:[a-z0-9_.-]+$", sources: ["constraint"] } } },
+        { name: "rate", position: 2, typeText: "Float64", dtype: { kind: "float", bits: 64 }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: { range: { standing: "declared", min: "0", max: "0.25", minExclusive: true } } },
+      ],
+      roles: { inferred: { identifiers: [["fund_id", { scheme: "fund" }]] }, annotated: {} },
+    },
+  ]);
+  const pos = (catalog(snap).db as any).fin.positions;
+
+  // Declared CHECK domain does NOT prove law.between / law.matches without an upstream filter (§4.2):
+  assert.equal(compiled(pos.expect(law.between("rate", 0, 0.25, { minExclusive: true }))), "E-LAW");
+  assert.equal(compiled(pos.expect(law.matches("fund_id", "^fund:[a-z0-9_.-]+$"))), "E-LAW");
+
+  // Filter strictly inside or equal to required bounds proves law.between statically:
+  const provedBounds = pos
+    .filter((r: any) => r.rate.gt(0).and(r.rate.le(0.25)))
+    .expect(law.between("rate", 0, 0.25, { minExclusive: true }));
+  assert.equal(compiled(provedBounds), "SQL");
+  assert.deepEqual(provedBounds.ledger().laws.map((l: { verdict: string }) => l.verdict), ["proved"]);
+  assert.deepEqual(provedBounds.ledger().entries, []);
+
+  // Inclusive filter >= 0 does NOT prove strict > 0 (minExclusive: true):
+  assert.equal(compiled(pos.filter((r: any) => r.rate.ge(0).and(r.rate.le(0.25))).expect(law.between("rate", 0, 0.25, { minExclusive: true }))), "E-LAW");
+  // Tighter lower bound (0.01 >= 0.01) DOES prove > 0:
+  assert.equal(compiled(pos.filter((r: any) => r.rate.ge(0.01).and(r.rate.lt(0.2))).expect(law.between("rate", 0, 0.25, { minExclusive: true }))), "SQL");
+
+  // col.matches(pat) filter proves matching law.matches(col, pat), preserved across rename/select, cleared on overwrite assign:
+  const provedMatch = pos.filter((r: any) => r.fund_id.matches("^fund:[a-z0-9_.-]+$")).select("fund_id", "rate").rename({ fund_id: "fid" }).expect(law.matches("fid", "^fund:[a-z0-9_.-]+$"));
+  assert.equal(compiled(provedMatch), "SQL");
+  assert.equal(compiled(pos.filter((r: any) => r.fund_id.matches("^fund:[a-z0-9_.-]+$")).assign((r: any) => ({ fund_id: r.fund_id.str.lower() })).expect(law.matches("fund_id", "^fund:[a-z0-9_.-]+$"))), "E-LAW");
+
+  // { check: true } compiles parameterized check query; { assume: true } records ledger assumption:
+  const checked = pos
+    .expect(law.between("rate", 0, 0.25, { minExclusive: true }), { check: true })
+    .expect(law.matches("fund_id", "^fund:[a-z0-9_.-]+$"), { check: true });
+  const sqlRes = checked.sql();
+  assert.equal(sqlRes.checks.length, 2);
+  assert.ok(sqlRes.checks[0]!.sql.includes("match(_chdf_chk.`fund_id`") && !sqlRes.checks[0]!.sql.includes("^fund:"));
+  assert.ok(sqlRes.checks[1]!.sql.includes("_chdf_chk.`rate` >") && !sqlRes.checks[1]!.sql.includes("0.25"));
+  assert.deepEqual(checked.ledger().laws.map((l: { verdict: string }) => l.verdict), ["checked", "checked"]);
+
+  const assumed = pos
+    .expect(law.between("rate", 0, 0.25, { minExclusive: true }), { assume: true })
+    .expect(law.matches("fund_id", "^fund:[a-z0-9_.-]+$"), { assume: true });
+  assert.equal(compiled(assumed), "SQL");
+  assert.equal(assumed.ledger().entries.length, 2);
+  assert.ok(assumed.ledger().entries.every((e: { verdict: string; source: string }) => e.verdict === "assumed" && e.source === "law"));
+});
+
 

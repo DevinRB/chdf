@@ -96,6 +96,7 @@ built     TypeSpecs.Enum
 built     TypeSpecs.Enum8
 built     TypeSpecs.Enum16
 built     TypeSpecs.Hint
+built     TypeSpecs.Brand
 built     TypeSpecs.Nullable
 built     TypeSpecs.LowCardinality
 built     TypeSpecs.Array
@@ -172,6 +173,7 @@ compiles  AggOps.distinct
 compiles  AggOps.roll
 compiles  AggOps.cum
 compiles  AggOps.over
+compiles  StringAccessors.matches
 compiles  StringAccessors.str.len
 compiles  StringAccessors.str.lower
 compiles  StringAccessors.str.upper
@@ -262,6 +264,8 @@ compiles  SortOps.desc
 compiles  law.unique
 compiles  law.notNull
 compiles  law.causal
+compiles  law.between
+compiles  law.matches
 compiles  ParamBuilder.optional
 compiles  Grouped.agg
 compiles  Resampled.agg
@@ -392,6 +396,7 @@ built     LocalFrame.leftJoin
 built     LocalFrame.asofJoin
 built     LocalFrame.union
 built     LocalFrame.latestBy
+built     LocalFrame.expect
 built     LocalFrame.pipe
 built     LocalFrame.tap
 built     LocalFrame.untyped

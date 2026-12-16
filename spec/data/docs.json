@@ -126,7 +126,7 @@
       "example": "t.DateTime64(3, \"UTC\")"
     },
     "law.*": {
-      "summary": "Declarative frame laws (`law.unique`, `law.notNull`, `law.causal`) proved or checked via `.expect()`.",
+      "summary": "Declarative frame laws (`law.unique`, `law.notNull`, `law.between`, `law.matches`, `law.causal`) proved or checked via `.expect()`.",
       "example": ".expect(law.unique(\"id\"))"
     },
     "build.*": {

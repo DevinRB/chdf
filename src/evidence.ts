@@ -34,6 +34,18 @@ interface Unique {
 /** A law as the ledger reports it, with the verb that stated it where it is on this frame's own chain. */
 type Stated = LawResult & { readonly verb?: number };
 
+export interface BoundProof {
+  readonly min?: number;
+  readonly minExclusive?: boolean;
+  readonly max?: number;
+  readonly maxExclusive?: boolean;
+}
+
+export interface ColumnDomainProof {
+  readonly bounds?: BoundProof;
+  readonly patterns?: ReadonlySet<string>;
+}
+
 export interface Proof {
   /** What the algebra proves and what laws say. What roles say is read from the frame's roles when it is needed. */
   readonly unique: readonly Unique[];
@@ -49,6 +61,8 @@ export interface Proof {
   readonly orderCols?: readonly string[];
   /** Order-dependent agg nodes whose empty orderBy is proved total by partition uniqueness alone (S1, §8.4). */
   readonly uniqueOrdered?: ReadonlySet<Node>;
+  /** Static non-NULL column bounds and regex matches established by upstream filters (§8.3). */
+  readonly domainProofs?: ReadonlyMap<string, ColumnDomainProof>;
 }
 
 export const NO_PROOF: Proof = Object.freeze({ unique: Object.freeze([]), laws: Object.freeze([]), entries: Object.freeze([]), refused: undefined, totalOrder: false });
@@ -59,13 +73,23 @@ const quote = (name: string): string => JSON.stringify(name);
 const listed = (names: readonly string[]): string => names.map(quote).join(", ");
 /** A law as its author wrote it. */
 export const lawText = (law: Law): string => {
-  if (law.kind === "unique") return `unique(${listed(law.keys)})`;
-  if (law.kind === "notNull") return `notNull(${listed(law.columns)})`;
-  const opts: string[] = [quote(law.granularity)];
-  if (law.allowLookahead?.length) opts.push(`allowLookahead: [${listed(law.allowLookahead)}]`);
-  if (law.recordedAsOf !== undefined) opts.push(`recordedAsOf: ${quote(law.recordedAsOf)}`);
-  if (law.vintagePolicy !== undefined && law.vintagePolicy !== "strict") opts.push(`vintagePolicy: ${quote(law.vintagePolicy)}`);
-  return `causal(${opts.join(", ")})`;
+  switch (law.kind) {
+    case "unique":
+      return `unique(${listed(law.keys)})`;
+    case "notNull":
+      return `notNull(${listed(law.columns)})`;
+    case "causal": {
+      const opts: string[] = [quote(law.granularity)];
+      if (law.allowLookahead?.length) opts.push(`allowLookahead: [${listed(law.allowLookahead)}]`);
+      if (law.recordedAsOf !== undefined) opts.push(`recordedAsOf: ${quote(law.recordedAsOf)}`);
+      if (law.vintagePolicy !== undefined && law.vintagePolicy !== "strict") opts.push(`vintagePolicy: ${quote(law.vintagePolicy)}`);
+      return `causal(${opts.join(", ")})`;
+    }
+    case "between":
+      return `between(${quote(law.column)}, ${law.minExclusive ? "(" : "["}${law.min}, ${law.max}${law.maxExclusive ? ")" : "]"})`;
+    case "matches":
+      return `matches(${quote(law.column)}, ${quote(law.pattern)})`;
+  }
 };
 
 /** A column a value is, for what tells rows apart: the column itself and nothing else. NaN made NULL is not: two NaNs and a NULL become equal. */
@@ -314,6 +338,268 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], 
   }
 }
 
+function tighterMin(a: BoundProof | undefined, b: BoundProof | undefined): { min?: number; minExclusive?: boolean } {
+  if (a?.min === undefined) return b?.min === undefined ? {} : { min: b.min, ...(b.minExclusive ? { minExclusive: true } : {}) };
+  if (b?.min === undefined) return { min: a.min, ...(a.minExclusive ? { minExclusive: true } : {}) };
+  if (b.min > a.min) return { min: b.min, ...(b.minExclusive ? { minExclusive: true } : {}) };
+  if (a.min > b.min) return { min: a.min, ...(a.minExclusive ? { minExclusive: true } : {}) };
+  return { min: a.min, ...(a.minExclusive || b.minExclusive ? { minExclusive: true } : {}) };
+}
+
+function tighterMax(a: BoundProof | undefined, b: BoundProof | undefined): { max?: number; maxExclusive?: boolean } {
+  if (a?.max === undefined) return b?.max === undefined ? {} : { max: b.max, ...(b.maxExclusive ? { maxExclusive: true } : {}) };
+  if (b?.max === undefined) return { max: a.max, ...(a.maxExclusive ? { maxExclusive: true } : {}) };
+  if (b.max < a.max) return { max: b.max, ...(b.maxExclusive ? { maxExclusive: true } : {}) };
+  if (a.max < b.max) return { max: a.max, ...(a.maxExclusive ? { maxExclusive: true } : {}) };
+  return { max: a.max, ...(a.maxExclusive || b.maxExclusive ? { maxExclusive: true } : {}) };
+}
+
+function intersectBounds(a: BoundProof | undefined, b: BoundProof | undefined): BoundProof | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  const out: BoundProof = { ...tighterMin(a, b), ...tighterMax(a, b) };
+  return out.min === undefined && out.max === undefined ? undefined : out;
+}
+
+function unionBounds(a: BoundProof | undefined, b: BoundProof | undefined): BoundProof | undefined {
+  if (!a || !b) return undefined;
+  const minPart =
+    a.min !== undefined && b.min !== undefined
+      ? a.min < b.min
+        ? { min: a.min, ...(a.minExclusive ? { minExclusive: true } : {}) }
+        : b.min < a.min
+          ? { min: b.min, ...(b.minExclusive ? { minExclusive: true } : {}) }
+          : { min: a.min, ...(a.minExclusive && b.minExclusive ? { minExclusive: true } : {}) }
+      : {};
+  const maxPart =
+    a.max !== undefined && b.max !== undefined
+      ? a.max > b.max
+        ? { max: a.max, ...(a.maxExclusive ? { maxExclusive: true } : {}) }
+        : b.max > a.max
+          ? { max: b.max, ...(b.maxExclusive ? { maxExclusive: true } : {}) }
+          : { max: a.max, ...(a.maxExclusive && b.maxExclusive ? { maxExclusive: true } : {}) }
+      : {};
+  const out: BoundProof = { ...minPart, ...maxPart };
+  return out.min === undefined && out.max === undefined ? undefined : out;
+}
+
+export function mergeDomainProof(a: ColumnDomainProof | undefined, b: ColumnDomainProof): ColumnDomainProof {
+  if (!a) return b;
+  const bounds = intersectBounds(a.bounds, b.bounds);
+  const patterns =
+    a.patterns && b.patterns
+      ? new Set([...a.patterns, ...b.patterns])
+      : a.patterns ?? b.patterns;
+  return { ...(bounds ? { bounds } : {}), ...(patterns?.size ? { patterns } : {}) };
+}
+
+export function unionDomainProof(a: ColumnDomainProof | undefined, b: ColumnDomainProof | undefined): ColumnDomainProof | undefined {
+  if (!a || !b) return undefined;
+  const bounds = unionBounds(a.bounds, b.bounds);
+  const patterns =
+    a.patterns && b.patterns
+      ? new Set([...a.patterns].filter((p) => b.patterns!.has(p)))
+      : undefined;
+  if (!bounds && !patterns?.size) return undefined;
+  return { ...(bounds ? { bounds } : {}), ...(patterns?.size ? { patterns } : {}) };
+}
+
+const FLIP_CMP: Readonly<Record<string, "LT" | "LTE" | "GT" | "GTE" | "EQ">> = { LT: "GT", LTE: "GTE", GT: "LT", GTE: "LTE", EQ: "EQ" };
+
+function numericBoundLit(node: Node): number | undefined {
+  if (node.kind !== "lit") return undefined;
+  if (typeof node.value === "number" && Number.isFinite(node.value)) return node.value + 0;
+  if (typeof node.value === "string" && /^-?\d+(?:\.\d+)?$/.test(node.value)) {
+    const n = Number(node.value);
+    return Number.isFinite(n) ? n + 0 : undefined;
+  }
+  return undefined;
+}
+
+export function collectPredicateDomainProofs(predicates: readonly Node[], out: Map<string, ColumnDomainProof>): void {
+  const addBound = (col: string, bounds: BoundProof) => {
+    out.set(col, mergeDomainProof(out.get(col), { bounds }));
+  };
+  const addPattern = (col: string, pat: string) => {
+    out.set(col, mergeDomainProof(out.get(col), { patterns: new Set([pat]) }));
+  };
+  const isNullCol = (n: Node): string | undefined => (n.kind === "unary" && n.op === "IS_NULL" ? columnOf(n.arg) : undefined);
+
+  const stack: Node[] = [...predicates];
+  while (stack.length) {
+    const cur = stack.pop()!;
+    if (cur.kind === "bin" && cur.op === "AND") {
+      stack.push(cur.rhs, cur.lhs);
+      continue;
+    }
+    if (cur.kind === "bin" && cur.op === "OR") {
+      const nullA = isNullCol(cur.lhs);
+      const nullB = isNullCol(cur.rhs);
+      const branch = nullA !== undefined ? [nullA, cur.rhs] as const : nullB !== undefined ? [nullB, cur.lhs] as const : undefined;
+      if (branch) {
+        const sub = new Map<string, ColumnDomainProof>();
+        collectPredicateDomainProofs([branch[1]], sub);
+        const proved = sub.get(branch[0]);
+        if (proved) out.set(branch[0], mergeDomainProof(out.get(branch[0]), proved));
+      }
+      continue;
+    }
+    if (cur.kind === "builtin" && cur.name === "str.match") {
+      const col = columnOf(cur.args[0]);
+      const pat = cur.args[1];
+      if (col !== undefined && pat?.kind === "lit" && typeof pat.value === "string") addPattern(col, pat.value);
+      continue;
+    }
+    if (cur.kind === "bin" && (cur.op === "EQ" || cur.op === "LT" || cur.op === "LTE" || cur.op === "GT" || cur.op === "GTE")) {
+      let col = columnOf(cur.lhs);
+      let num = numericBoundLit(cur.rhs);
+      let op = cur.op;
+      if (col === undefined || num === undefined) {
+        col = columnOf(cur.rhs);
+        num = numericBoundLit(cur.lhs);
+        op = FLIP_CMP[cur.op]!;
+      }
+      if (col !== undefined && num !== undefined) {
+        if (op === "EQ") addBound(col, { min: num, max: num });
+        else if (op === "GT") addBound(col, { min: num, minExclusive: true });
+        else if (op === "GTE") addBound(col, { min: num });
+        else if (op === "LT") addBound(col, { max: num, maxExclusive: true });
+        else if (op === "LTE") addBound(col, { max: num });
+      }
+    }
+  }
+}
+
+export function boundsSatisfy(proved: BoundProof | undefined, req: { readonly min: number; readonly max: number; readonly minExclusive?: boolean; readonly maxExclusive?: boolean }): boolean {
+  if (proved?.min === undefined || proved?.max === undefined) return false;
+  const loOk = proved.min > req.min || (proved.min === req.min && (!req.minExclusive || proved.minExclusive === true));
+  const hiOk = proved.max < req.max || (proved.max === req.max && (!req.maxExclusive || proved.maxExclusive === true));
+  return loOk && hiOk;
+}
+
+function nextDomainProofs(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[]): ReadonlyMap<string, ColumnDomainProof> | undefined {
+  const from = inputs[0]?.domainProofs;
+  const copy = (m?: ReadonlyMap<string, ColumnDomainProof>) => (m ? new Map(m) : new Map<string, ColumnDomainProof>());
+  switch (node.kind) {
+    case "filter": {
+      const next = copy(from);
+      collectPredicateDomainProofs(node.predicates, next);
+      return next.size ? next : undefined;
+    }
+    case "project": {
+      const next = new Map<string, ColumnDomainProof>();
+      if (node.mode === "assign") {
+        const assigned = new Map<string, Node>(node.exprs);
+        if (from) for (const [name, p] of from) if (!assigned.has(name)) next.set(name, p);
+        for (const [name, expr] of node.exprs) {
+          const src = columnOf(expr);
+          const p = src !== undefined ? from?.get(src) : undefined;
+          if (p) next.set(name, p);
+        }
+      } else {
+        for (const [name, expr] of node.exprs) {
+          const src = columnOf(expr);
+          const p = src !== undefined ? from?.get(src) : undefined;
+          if (p) next.set(name, p);
+        }
+      }
+      return next.size ? next : undefined;
+    }
+    case "rename": {
+      if (!from?.size) return undefined;
+      const to = new Map(node.pairs);
+      const next = new Map<string, ColumnDomainProof>();
+      for (const [col, p] of from) next.set(to.get(col) ?? col, p);
+      return next.size ? next : undefined;
+    }
+    case "drop": {
+      if (!from?.size) return undefined;
+      const gone = new Set(node.names);
+      const next = new Map<string, ColumnDomainProof>();
+      for (const [col, p] of from) if (!gone.has(col)) next.set(col, p);
+      return next.size ? next : undefined;
+    }
+    case "aggregate": {
+      if (!from?.size) return undefined;
+      const next = new Map<string, ColumnDomainProof>();
+      for (const [name, key] of node.keys) {
+        const src = columnOf(key);
+        const p = src !== undefined ? from.get(src) : undefined;
+        if (p) next.set(name, p);
+      }
+      return next.size ? next : undefined;
+    }
+    case "explode": {
+      if (!from?.size) return undefined;
+      const next = copy(from);
+      next.delete(node.as);
+      return next.size ? next : undefined;
+    }
+    case "distinct": case "sort": case "limit": case "limitBy": case "latestBy": case "annotate": case "expect":
+      return from;
+    case "join": {
+      if (node.how === "semi" || node.how === "anti") return from;
+      const right = inputs[1]?.domainProofs;
+      if (!from?.size && !right?.size) return undefined;
+      const next = new Map<string, ColumnDomainProof>();
+      const onSet = new Set(node.on);
+      if (from) for (const [col, p] of from) if (!onSet.has(col)) next.set(col, p);
+      if (right) {
+        for (const [col, p] of right) {
+          if (onSet.has(col)) continue;
+          const idxBase = cols.findIndex((c) => c.name === col);
+          const idxSuf = cols.findIndex((c) => c.name === col + node.rightSuffix);
+          const outName = idxBase >= 0 && idxSuf > idxBase ? col + node.rightSuffix : col;
+          next.set(outName, p);
+        }
+      }
+      for (const key of node.on) {
+        const lp = from?.get(key);
+        const rp = right?.get(key);
+        const combined =
+          node.how === "inner"
+            ? (lp && rp ? mergeDomainProof(lp, rp) : lp ?? rp)
+            : node.how === "left"
+              ? lp
+              : unionDomainProof(lp, rp);
+        if (combined) next.set(key, combined);
+      }
+      return next.size ? next : undefined;
+    }
+    case "asofJoin": {
+      const right = inputs[1]?.domainProofs;
+      if (!from?.size && !right?.size) return undefined;
+      const next = copy(from);
+      const onSet = new Set(node.on);
+      if (right) {
+        for (const [col, p] of right) {
+          if (onSet.has(col)) continue;
+          const idxBase = cols.findIndex((c) => c.name === col);
+          const idxSuf = cols.findIndex((c) => c.name === col + node.rightSuffix);
+          const outName = idxBase >= 0 && idxSuf > idxBase ? col + node.rightSuffix : col;
+          next.set(outName, p);
+        }
+      }
+      return next.size ? next : undefined;
+    }
+    case "union": {
+      if (!from?.size) return undefined;
+      const next = new Map<string, ColumnDomainProof>();
+      for (const [col, p] of from) {
+        let merged: ColumnDomainProof | undefined = p;
+        for (const inp of inputs.slice(1)) {
+          merged = unionDomainProof(merged, inp.domainProofs?.get(col));
+          if (!merged) break;
+        }
+        if (merged) next.set(col, merged);
+      }
+      return next.size ? next : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
 /** A law, held to what the frame it is stated on proves: proved, or else what its author accepts, or `E-LAW`. */
 function hold(
   requirement: LawRequirement,
@@ -321,6 +607,7 @@ function hold(
   cols: readonly Col[],
   verb: number,
   causal?: (law: Extract<Law, { kind: "causal" }>) => CausalCertificate,
+  domainProofs?: ReadonlyMap<string, ColumnDomainProof>,
 ): { result: Stated; refused?: ChdfError; set?: Unique; entries?: readonly LedgerEntry[] } {
   const { law, atLeast } = requirement;
   const text = lawText(law);
@@ -381,10 +668,16 @@ function hold(
   if (law.kind === "unique") {
     proved = unique.some((one) => one.verdict === "proved" && one.keys.every((key) => (law.keys as readonly string[]).includes(key)));
     why = "no uniqueness proof covers these keys (aggregation, distinct(), or latestBy() establish uniqueness; joins or unions that can duplicate rows lose it)";
-  } else {
+  } else if (law.kind === "notNull") {
     const nullable = law.columns.filter((name) => cols.find((col) => col.name === name)?.rt.nullable !== false);
     proved = !nullable.length;
     why = `${listed(nullable)} can be NULL`;
+  } else if (law.kind === "between") {
+    proved = boundsSatisfy(domainProofs?.get(law.column)?.bounds, law);
+    why = `no filter enforces bounds ${law.minExclusive ? "(" : "["}${law.min}, ${law.max}${law.maxExclusive ? ")" : "]"} on ${quote(law.column)} (ClickHouse CHECK constraints are not verified on pre-existing rows)`;
+  } else {
+    proved = domainProofs?.get(law.column)?.patterns?.has(law.pattern) === true;
+    why = `no filter enforces pattern ${quote(law.pattern)} on ${quote(law.column)} (ClickHouse CHECK constraints are not verified on pre-existing rows)`;
   }
   const set = law.kind === "unique" ? { keys: law.keys, verdict: (proved ? "proved" : atLeast) as Strength } : undefined;
   if (proved) return { result: { law, verdict: "proved", verb }, ...(set ? { set } : {}) };
@@ -479,6 +772,7 @@ export function prove(
     }
   }
 
+  const domainProofs = nextDomainProofs(node, inputs, cols);
   let set = unique(node, inputs, cols, facts);
   let before: Proof | undefined;
   switch (node.kind) {
@@ -486,7 +780,7 @@ export function prove(
       before = from;
       const more: Unique[] = [];
       for (const requirement of node.laws) {
-        const held = hold(requirement, set, cols, verb, causal);
+        const held = hold(requirement, set, cols, verb, causal, domainProofs);
         laws.push(held.result);
         if (held.refused) refused ??= held.refused;
         if (held.set) more.push(held.set);
@@ -570,7 +864,7 @@ export function prove(
     }
   }
   if (refused && !refusedNode.has(refused)) refusedNode.set(refused, node);
-  return Object.freeze({ unique: Object.freeze(set), laws: Object.freeze(laws), entries: Object.freeze([...entries, ...others]), refused, ...(before ? { before } : {}), totalOrder, ...(orderCols !== undefined ? { orderCols } : {}), ...(uniqueOrdered.size ? { uniqueOrdered } : {}) });
+  return Object.freeze({ unique: Object.freeze(set), laws: Object.freeze(laws), entries: Object.freeze([...entries, ...others]), refused, ...(before ? { before } : {}), totalOrder, ...(orderCols !== undefined ? { orderCols } : {}), ...(uniqueOrdered.size ? { uniqueOrdered } : {}), ...(domainProofs?.size ? { domainProofs } : {}) });
 }
 
 const capital = (text: string): string => (/^[a-zA-Z]+\(/.test(text) ? text : text[0]!.toUpperCase() + text.slice(1));

@@ -7183,3 +7183,108 @@ test("S20, S8, L9, L12 [fixture]: (decision 0159) join({ recordedAt: 'later' }) 
     redSettings,
   );
 });
+
+test("§4.2, §4.6, §8.1, §8.3, §8.5, S25, L8, L9 [fixture]: live pull, nominal entity-ID branding, concordance suppression, col.matches(), and runtime expect(law.between/matches) (#513)", async () => {
+  const dbName = "domain_live_513";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  db.exec(`
+    CREATE TABLE ${dbName}.facilities (
+      fund_pretium_id String,
+      entity_pretium_id String,
+      raw_code String,
+      all_in_rate_decimal Decimal(18, 4),
+      spread_float Nullable(Float64)
+    ) ENGINE = MergeTree ORDER BY fund_pretium_id
+  `);
+  // Pre-existing violating rows exist prior to ALTER TABLE ADD CONSTRAINT (ClickHouse CHECK applies on insert only, §4.2):
+  db.exec(`
+    INSERT INTO ${dbName}.facilities VALUES
+      ('fund:alpha_1', 'entity:e1', 'raw_a', 0.0850, 0.05),
+      ('fund:beta-2', 'entity:e2', 'raw_b', 103801.6800, NULL),
+      ('bad_id', 'bad_ent', 'raw_c', 0.1200, nan)
+  `);
+  db.exec(`ALTER TABLE ${dbName}.facilities ADD CONSTRAINT fund_pat CHECK match(fund_pretium_id, '^fund:[a-z0-9_.-]+$')`);
+  db.exec(`ALTER TABLE ${dbName}.facilities ADD CONSTRAINT ent_pat CHECK match(entity_pretium_id, '^entity:[a-z0-9_.-]+$')`);
+  db.exec(`ALTER TABLE ${dbName}.facilities ADD CONSTRAINT rate_rng CHECK all_in_rate_decimal > 0 AND all_in_rate_decimal <= 0.25`);
+  db.exec(`ALTER TABLE ${dbName}.facilities ADD CONSTRAINT spread_rng CHECK spread_float > 0 AND spread_float <= 0.25`);
+
+  const tables = db.query(STATEMENTS.tables, { databases: [dbName] });
+  const columns = db.query(STATEMENTS.columns, { databases: [dbName] });
+  const snap = pullSnapshotOf({ serverVersion: db.version(), pulledAt: "2026-12-16T00:00:00Z", tables, columns });
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), snapshot: snap });
+  try {
+    const facTbl = snap.tables.find((tb) => tb.table === "facilities")!;
+    assert.deepEqual(facTbl.roles.inferred.identifiers, [
+      ["fund_pretium_id", { scheme: "fund" }],
+      ["entity_pretium_id", { scheme: "entity" }],
+    ]);
+    assert.deepEqual(facTbl.columns.find((c) => c.name === "all_in_rate_decimal")!.domain.range, {
+      standing: "declared",
+      min: "0.0000",
+      max: "0.2500",
+      minExclusive: true,
+    });
+    assert.deepEqual(facTbl.columns.find((c) => c.name === "spread_float")!.domain.range, {
+      standing: "declared",
+      min: "0",
+      max: "0.25",
+      minExclusive: true,
+    });
+    const dts = pullTypesOf(snap, "Live513", "../src/index.ts", { docs: true });
+    assert.match(dts, /readonly fund_pretium_id: ColType<TStr<string, "fund">, false>;/);
+    assert.match(dts, /readonly entity_pretium_id: ColType<TStr<string, "entity">, false>;/);
+    assert.match(dts, /readonly raw_code: ColType<TStr, false>;/);
+
+    const fac = (conn.db as unknown as Record<string, Record<string, any>>)[dbName]!["facilities"]!;
+    // Offline advise() catches out-of-range rates, non-matching string literals/params, and branded-vs-raw comparisons:
+    assert.ok(fac.filter((r: any) => r.all_in_rate_decimal.eq("103801.68")).advise().some((a: { code: string }) => a.code === "A-VALUE-OUTSIDE"));
+    assert.ok(fac.filter((r: any) => r.all_in_rate_decimal.eq(0)).advise().some((a: { code: string }) => a.code === "A-VALUE-OUTSIDE"));
+    assert.ok(fac.filter((r: any) => r.fund_pretium_id.eq("raw_code")).advise().some((a: { code: string }) => a.code === "A-VALUE-OUTSIDE"));
+    assert.ok(fac.filter((r: any) => r.fund_pretium_id.eq(r.raw_code)).advise().some((a: { code: string }) => a.code === "A-SCHEME-MISMATCH"));
+    assert.equal(fac.withRoles({ concordance: true }).filter((r: any) => r.fund_pretium_id.eq(r.raw_code)).advise().filter((a: { code: string }) => a.code === "A-SCHEME-MISMATCH").length, 0);
+
+    // Pre-existing bad rows fail { check: true } runtime checks with E-LAW:
+    await assert.rejects(
+      () => fac.expect(law.between("all_in_rate_decimal", 0, 0.25, { minExclusive: true }), { check: true }).collect(),
+      (err: unknown) => err instanceof ChdfError && err.code === "E-LAW",
+    );
+    // Nullable spread_float: NULL on fund:beta-2 passes check, while NaN on bad_id fails with E-LAW:
+    const nonNullOnly = await fac
+      .filter((r: any) => r.fund_pretium_id.matches("^fund:[a-z0-9_.-]+$"))
+      .expect(law.between("spread_float", 0, 0.25, { minExclusive: true }), { check: true })
+      .collect();
+    assert.equal(nonNullOnly.numRows, 2);
+    await assert.rejects(
+      () => fac.expect(law.between("spread_float", 0, 0.25, { minExclusive: true }), { check: true }).collect(),
+      (err: unknown) => err instanceof ChdfError && err.code === "E-LAW",
+    );
+    await assert.rejects(
+      () => fac.expect(law.matches("fund_pretium_id", "^fund:[a-z0-9_.-]+$"), { check: true }).collect(),
+      (err: unknown) => err instanceof ChdfError && err.code === "E-LAW",
+    );
+
+    // Filtered clean subset passes BOTH static filter proof and live { check: true } verification (including NULL row):
+    const cleaned = await fac
+      .filter((r: any) =>
+        r.fund_pretium_id
+          .matches("^fund:[a-z0-9_.-]+$")
+          .and(r.all_in_rate_decimal.gt(0))
+          .and(r.all_in_rate_decimal.le("0.25"))
+          .and(r.spread_float.isNull().or(r.spread_float.gt(0).and(r.spread_float.le(0.25)))),
+      )
+      .expect(law.between("all_in_rate_decimal", 0, 0.25, { minExclusive: true }), { check: true })
+      .expect(law.between("spread_float", 0, 0.25, { minExclusive: true }), { check: true })
+      .expect(law.matches("fund_pretium_id", "^fund:[a-z0-9_.-]+$"), { check: true })
+      .select("fund_pretium_id", "all_in_rate_decimal", "spread_float")
+      .sortBy("fund_pretium_id")
+      .collect();
+    assert.equal(cleaned.numRows, 1);
+    assert.equal(cleaned.col("fund_pretium_id").get(0), "fund:alpha_1");
+    assert.equal(cleaned.col("all_in_rate_decimal").get(0)?.toString(), "0.0850");
+    assert.ok(cleaned.meta.ledger.laws.every((l: { verdict: string; pending?: boolean }) => (l.verdict === "proved" || l.verdict === "checked") && !l.pending));
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});

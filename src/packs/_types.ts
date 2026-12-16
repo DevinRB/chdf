@@ -33,8 +33,8 @@ export type PackNumInput = PackNumExpr | number;
 /** Row `Float64` expression emitted by pack helpers. */
 export type PackFloatExpr = Expr<TFloat, boolean>;
 
-/** Any row string expression (including hinted strings) or `TAny`. */
-export type PackStrExpr = Typed<"row", TStr | TAny, boolean>;
+/** Any row string expression (including hinted or branded strings) or `TAny`. */
+export type PackStrExpr = Typed<"row", TStr<string, string> | TAny, boolean>;
 
 /** Supported telemetry/duration counter units (`"ns" | "us" | "ms" | "s"`). */
 export type PackDurationUnit = "ns" | "us" | "ms" | "s";

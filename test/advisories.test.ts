@@ -455,10 +455,11 @@ test("§8.1, §13, L11, L12 [fixture]: advise() emits A-SCHEME-MISMATCH on confl
     1,
   );
 
-  // Matching schemes or undeclared side stay silent:
+  // Matching schemes or concordance stay silent; branded vs unbranded raises A-SCHEME-MISMATCH (ADR 0161):
   const invoicesSame = invoicesBase.withRoles({ identifiers: [["supplier_ref", { scheme: "account" }]] });
   assert.equal(mismatches(orders.join(invoicesSame, { on: { account_no: "supplier_ref" }, expect: "1:1" })).length, 0);
-  assert.equal(mismatches(orders.join(invoicesBase, { on: "account_no", expect: "1:1" })).length, 0);
+  assert.equal(mismatches(orders.join(invoicesBase, { on: "account_no", expect: "1:1" })).length, 1);
+  assert.equal(mismatches(orders.join(invoicesBase.withRoles({ concordance: true }), { on: "account_no", expect: "1:1" })).length, 0);
 
   // 2. EQ / NEQ binary comparisons (filter, select/assign, and cross-side join.where), unwrapping cast & nanToNull:
   assert.equal(mismatches(orders.filter((r: Row) => r.account_no.eq(r.legacy_ref))).length, 1);
@@ -469,16 +470,29 @@ test("§8.1, §13, L11, L12 [fixture]: advise() emits A-SCHEME-MISMATCH on confl
     2, // once for join key account_no, once for where l.num_id.cast(String) == r.num_str
   );
 
-  // Same scheme, retracted scheme, dropped-by-transform scheme, or undeclared side stay silent:
+  // Same scheme, both retracted, concordance, or non-column comparisons stay silent; branded vs unbranded column warns (ADR 0161):
   assert.equal(mismatches(orders.filter((r: Row) => r.num_id.cast(t.String).eq(r.account_no))).length, 0);
   assert.equal(
     mismatches(orders.withRoles({ identifiers: [["legacy_ref", { enabled: false }]] }).filter((r: Row) => r.account_no.eq(r.legacy_ref))).length,
+    1,
+  );
+  assert.equal(
+    mismatches(orders.withRoles({ identifiers: [["account_no", { enabled: false }], ["legacy_ref", { enabled: false }]] }).filter((r: Row) => r.account_no.eq(r.legacy_ref))).length,
+    0,
+  );
+  assert.equal(
+    mismatches(orders.withRoles({ concordance: true }).filter((r: Row) => r.account_no.eq(r.legacy_ref))).length,
     0,
   );
   assert.equal(
     mismatches(orders.assign((r: Row) => ({ legacy_ref: r.legacy_ref.str.concat("-v2") })).filter((r: Row) => r.account_no.eq(r.legacy_ref))).length,
+    1,
+  );
+  assert.equal(
+    mismatches(orders.filter((r: Row) => r.account_no.eq(r.legacy_ref.str.concat("-v2")))).length,
     0,
   );
+  assert.equal(mismatches(orders.filter((r: Row) => r.account_no.eq("acct:123"))).length, 0);
 
   // 3. Union across branches (including reordered columns) with differing schemes:
   const b1 = orders.select("account_no", "ts");
@@ -564,3 +578,93 @@ test("§8.4, §13 [fixture]: scalar subquery() preserves MergeTree key pruning (
   const withInnerAdv = tbl.filter((r: any) => r.period.eq(subquery(badSub)));
   assert.ok(codesOf(withInnerAdv as FrameLike).includes("A-EXACT-LARGE"));
 });
+
+test("§4.2, S25, L14 [fixture]: advise() emits A-VALUE-OUTSIDE on exclusive numeric/decimal range bounds and regex patterns for literals and bound parameters without altering SQL (#513)", () => {
+  const snap = snapshotOf([
+    {
+      ...table("fin", "loans", [
+        ["fund_pretium_id", "String"],
+        ["rate_f", "Float64"],
+        ["rate_d", "Decimal(10, 4)"],
+        ["term_d", "Int32"],
+      ]),
+      columns: [
+        {
+          name: "fund_pretium_id",
+          position: 1,
+          typeText: "String",
+          dtype: { kind: "string" },
+          keys: { sorting: true, primary: true, partition: false, sampling: false },
+          domain: { pattern: { standing: "declared", regex: "^fund:[a-z0-9_.-]+$", sources: ["constraint"] } },
+        },
+        {
+          name: "rate_f",
+          position: 2,
+          typeText: "Float64",
+          dtype: { kind: "float", bits: 64 },
+          keys: { sorting: false, primary: false, partition: false, sampling: false },
+          domain: { range: { standing: "declared", min: "0", max: "0.25", minExclusive: true } },
+        },
+        {
+          name: "rate_d",
+          position: 3,
+          typeText: "Decimal(10, 4)",
+          dtype: { kind: "decimal", precision: 10, scale: 4 },
+          keys: { sorting: false, primary: false, partition: false, sampling: false },
+          domain: { range: { standing: "declared", min: "0", max: "0.25", minExclusive: true } },
+        },
+        {
+          name: "term_d",
+          position: 4,
+          typeText: "Int32",
+          dtype: { kind: "int", bits: 32, signed: true },
+          keys: { sorting: false, primary: false, partition: false, sampling: false },
+          domain: { range: { standing: "declared", min: "1", max: "360" } },
+        },
+        {
+          name: "re2_only",
+          position: 5,
+          typeText: "String",
+          dtype: { kind: "string" },
+          keys: { sorting: false, primary: false, partition: false, sampling: false },
+          domain: { pattern: { standing: "declared", regex: "(?P<prefix>a+)[", sources: ["constraint"] } },
+        },
+      ],
+    },
+  ]);
+  const loans = (catalog(snap).db["fin"]!["loans"]! as unknown) as {
+    filter(fn: (r: any) => unknown): any;
+  };
+  const outside = (f: any) => f.advise().filter((a: { code: string }) => a.code === "A-VALUE-OUTSIDE");
+
+  // Exclusive lower bound 0 rejects eq(0), eq(-1), lte(0), lt(0), and huge out-of-range rate 103801.68; accepts 0.25 and gt(0):
+  assert.equal(outside(loans.filter((r) => r.rate_f.eq(0))).length, 1);
+  assert.equal(outside(loans.filter((r) => r.rate_f.eq(103801.68))).length, 1);
+  assert.equal(outside(loans.filter((r) => r.rate_f.le(0))).length, 1);
+  assert.equal(outside(loans.filter((r) => r.rate_f.gt(0.25))).length, 1);
+  assert.equal(outside(loans.filter((r) => r.rate_f.gt(0).and(r.rate_f.le(0.25)))).length, 0);
+  assert.equal(outside(loans.filter((r) => r.rate_f.eq(0.25))).length, 0);
+
+  // Decimal(10, 4) checks exact decimal range bounds on literals and bound parameters:
+  assert.equal(outside(loans.filter((r) => r.rate_d.eq(0))).length, 1);
+  assert.equal(outside(loans.filter((r) => r.rate_d.eq("103801.68"))).length, 1);
+  assert.equal(outside(loans.filter((r) => r.rate_d.eq("0.125"))).length, 0);
+  const pRate = loans.filter((r) => r.rate_d.eq(param("p")));
+  assert.equal(outside(pRate.bind({ p: "0" })).length, 1);
+  assert.equal(outside(pRate.bind({ p: "103801.68" })).length, 1);
+  assert.equal(outside(pRate.bind({ p: "0.25" })).length, 0);
+  // Arithmetic scaling factor (e.g. mul(100)) is NOT compared against domain range:
+  assert.equal(outside(loans.filter((r) => r.rate_f.mul(100).gt(1))).length, 0);
+
+  // Integer inclusive range & isIn() list checks:
+  assert.equal(outside(loans.filter((r) => r.term_d.isIn([12, 500]))).length, 1);
+  assert.equal(outside(loans.filter((r) => r.term_d.eq(1))).length, 0);
+
+  // Pattern domain checks literals, isIn, and bound parameters, and skips unsupported RE2 syntax safely:
+  assert.equal(outside(loans.filter((r) => r.fund_pretium_id.eq("raw_code"))).length, 1);
+  assert.equal(outside(loans.filter((r) => r.fund_pretium_id.eq("fund:alpha-1"))).length, 0);
+  assert.equal(outside(loans.filter((r) => r.fund_pretium_id.eq(param("id"))).bind({ id: "bad" })).length, 1);
+  assert.equal(outside(loans.filter((r) => r.fund_pretium_id.eq(param("id"))).bind({ id: "fund:alpha_2" })).length, 0);
+  assert.equal(outside(loans.filter((r) => r.re2_only.eq("anything"))).length, 0);
+});
+

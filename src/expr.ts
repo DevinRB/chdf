@@ -866,6 +866,11 @@ export class Ex {
   }
 
   // ---- built-ins: one node each, named by chdf's name (spec §5.1) --------------
+  /** Shorthand for `str.match(pattern)` on string expressions (contracts: `StringAccessors.matches`). */
+  matches(pattern: unknown): Ex {
+    return (this.str["match"] as (p: unknown) => Ex)(pattern);
+  }
+
   /** UTF-8 aware (S19): by character. */
   get str(): Readonly<Record<string, (...args: never[]) => Ex>> {
     const of = (name: Builtin, rt: RType, ...args: readonly Node[]): Ex => this.#builtin(name, "string", "a string", rt, args);
@@ -2104,6 +2109,44 @@ export const law = /* @__PURE__ */ freeze({
       }),
     });
   }),
+  between: /* @__PURE__ */ takes("law.between", "4 minExclusive maxExclusive", (column: unknown, lo: unknown, hi: unknown, options?: unknown) => {
+    const col = ident(column);
+    if (typeof lo !== "number" || !Number.isFinite(lo)) fail("E-TYPE", `law.between lower bound must be a finite number, not ${String(lo)}.`);
+    if (typeof hi !== "number" || !Number.isFinite(hi)) fail("E-TYPE", `law.between upper bound must be a finite number, not ${String(hi)}.`);
+    const min = lo + 0;
+    const max = hi + 0;
+    let minExclusive = false;
+    let maxExclusive = false;
+    if (options !== undefined) {
+      const opts = given(options, "law.between", "minExclusive", "maxExclusive");
+      if (opts["minExclusive"] !== undefined) {
+        if (typeof opts["minExclusive"] !== "boolean") fail("E-TYPE", "law.between minExclusive must be a boolean.");
+        minExclusive = opts["minExclusive"];
+      }
+      if (opts["maxExclusive"] !== undefined) {
+        if (typeof opts["maxExclusive"] !== "boolean") fail("E-TYPE", "law.between maxExclusive must be a boolean.");
+        maxExclusive = opts["maxExclusive"];
+      }
+    }
+    if (min > max || (min === max && (minExclusive || maxExclusive))) {
+      fail("E-TYPE", `law.between lower bound (${min}) must not exceed upper bound (${max}).`);
+    }
+    return freeze({
+      law: freeze({
+        kind: "between",
+        column: col,
+        min,
+        max,
+        ...(minExclusive ? { minExclusive: true } : {}),
+        ...(maxExclusive ? { maxExclusive: true } : {}),
+      }),
+    });
+  }),
+  matches: /* @__PURE__ */ takes("law.matches", 2, (column: unknown, pattern: unknown) => {
+    const col = ident(column);
+    if (typeof pattern !== "string" || illFormed(pattern)) fail("E-TYPE", "law.matches pattern must be a valid UTF-8 string.");
+    return freeze({ law: freeze({ kind: "matches", column: col, pattern }) });
+  }),
 });
 
 /** The number of rows, as a reduction (S3). */
@@ -2330,7 +2373,7 @@ strict(Ex.prototype, {
   asc: "1 nulls collate", desc: "1 nulls collate",
   and: 1, or: 1, not: 0, add: 1, sub: 1, mul: 1, div: 1, pow: 1, floordiv: 1, mod: 1, neg: 0, abs: 0, widen: 0, round: 1,
   floor: 0, ceil: 0, sign: 0, ln: 0, log2: 0, log10: 0, exp: 0, sqrt: 0, erf: 0, erfc: 0, isNaN: 0, nanToNull: 0,
-  at: 1, keys: 0, jsonPath: 2, tupleAt: 1, plus: 1, minus: 1, addMonths: 1, addDays: 1,
+  at: 1, keys: 0, jsonPath: 2, tupleAt: 1, plus: 1, minus: 1, addMonths: 1, addDays: 1, matches: 1,
   count: 0, nunique: "1 approx", sum: 1, sumOrNull: 0, first: "1 orderBy", last: "1 orderBy", shift: "2 by orderBy", diff: "2 by orderBy",
   pctChange: "2 by orderBy", mean: 0, min: 0, max: 0, quantile: "2 approx", median: "1 approx", std: "1 ddof", var: "1 ddof", cov: "2 ddof", corr: 1,
   wavg: 1, ewm: "1 halflife orderBy", where: 1, distinct: 0,
