@@ -726,6 +726,11 @@ function buildSealedClientSnippet(alias: string, target: SealTarget, paramNames:
 function formatLawText(lawSpec: Law): string {
   if (lawSpec.kind === "unique") return `law.unique(${lawSpec.keys.map((k) => JSON.stringify(k)).join(", ")})`;
   if (lawSpec.kind === "notNull") return `law.notNull(${lawSpec.columns.map((c) => JSON.stringify(c)).join(", ")})`;
+  if (lawSpec.kind === "between") {
+    const opts = [lawSpec.minExclusive ? "minExclusive: true" : "", lawSpec.maxExclusive ? "maxExclusive: true" : ""].filter(Boolean);
+    return `law.between(${JSON.stringify(lawSpec.column)}, ${lawSpec.min}, ${lawSpec.max}${opts.length ? `, { ${opts.join(", ")} }` : ""})`;
+  }
+  if (lawSpec.kind === "matches") return `law.matches(${JSON.stringify(lawSpec.column)}, ${JSON.stringify(lawSpec.pattern)})`;
   return `law.causal(${JSON.stringify(lawSpec.granularity)})`;
 }
 

@@ -971,7 +971,12 @@ test("L12, L8, L11 [fixture]: identifier schemes validate inputs, load via catal
   const dupRoles: Roles = { identifiers: [["account_no", { scheme: "a" }], ["account_no", { scheme: "b" }]] };
   assert.equal(refusal(() => catalog(mkSnap({ inferred: {}, annotated: dupRoles }, NONE)))?.code, "E-IR");
   assert.equal(refusal(() => catalog(mkSnap(NONE, NONE), { roles: [{ database: "erp", table: "orders", roles: dupRoles }] }))?.code, "E-TYPE");
-  assert.equal(refusal(() => catalog(mkSnap({ inferred: { identifiers: [["account_no", { scheme: "acct" }]] }, annotated: {} }, NONE)))?.code, "E-IR");
+  assert.equal(refusal(() => catalog(mkSnap({ inferred: { concordance: true }, annotated: {} }, NONE)))?.code, "E-IR");
+  assert.equal(refusal(() => catalog(mkSnap({ inferred: { identifiers: [["account_no", { enabled: false }]] }, annotated: {} }, NONE)))?.code, "E-IR");
+  assert.deepEqual(
+    (catalog(mkSnap({ inferred: { identifiers: [["account_no", { scheme: "acct" }]] }, annotated: {} }, NONE)).db["erp"]!["orders"]! as any).roles().roles.identifiers,
+    [["account_no", { scheme: "acct" }]],
+  );
 
   // 2. parseOverlay (`chdf pull --overlay`) + catalog({ roles }) + retraction `{ enabled: false }`:
   const parsedOverlay = parseOverlay({
@@ -1164,6 +1169,41 @@ test("L12 [fixture]: (§8.1) Roles.recordedAt propagates through verbs, folds on
   const built = l.join(q, { on: "sym", how: "left", recordedAt: "later", suffix: "_q" });
   const snap = snapshot({ inferred: {}, annotated: { ...DECLARED, recordedAt: { column: "t3" } } }, { inferred: {}, annotated: { eventTime: "ts", knownAt: { column: "t2" }, recordedAt: { column: "t2" } } });
   assert.deepEqual((catalog(snap) as any).frame(read(bytes(built))).roles(), built.roles());
+});
+
+test("§8.1, L12 [fixture]: Roles.concordance survives row-preserving transforms and semi/anti joins, clears on duplicating joins and aggregations, and survives matching union (#513)", () => {
+  const mkConcSnap = () =>
+    snapshotOf([
+      { ...table("fin", "bridge", [["fund_id", "String"], ["entity_id", "String"], ["raw_code", "String"]]), roles: { inferred: {}, annotated: { concordance: true, identifiers: [["fund_id", { scheme: "fund" }]] } } },
+      { ...table("fin", "funds", [["fund_id", "String"], ["nav", "Float64"]]), roles: { inferred: {}, annotated: { identifiers: [["fund_id", { scheme: "fund" }]] } } },
+    ]);
+  const cat = catalog(mkConcSnap());
+  const bridge = cat.db["fin"]!["bridge"]! as unknown as Fr;
+  const funds = cat.db["fin"]!["funds"]! as unknown as Fr;
+
+  assert.equal(bridge.roles().roles.concordance, true);
+  assert.equal(bridge.filter((r: any) => r.fund_id.ne("")).select("fund_id", "raw_code").rename({ raw_code: "code" }).assign((r: any) => ({ k: r.code })).roles().roles.concordance, true);
+  assert.equal(bridge.semiJoin(funds, { on: "fund_id" }).roles().roles.concordance, true);
+  assert.equal(bridge.antiJoin(funds, { on: "fund_id" }).roles().roles.concordance, true);
+
+  // Inner/left join with a non-concordance table clears concordance; union keeps only when all branches carry it; agg drops it:
+  const inner = bridge.join(funds, { on: "fund_id", expect: "m:1" });
+  assert.equal(inner.roles().roles.concordance, undefined);
+  assert.ok(inner.roles().dropped.some((d: { role: string }) => d.role === "concordance"));
+
+  const agg = bridge.groupBy("fund_id").agg(() => ({ rows: count() }));
+  assert.equal(agg.roles().roles.concordance, undefined);
+  assert.ok(agg.roles().dropped.some((d: { role: string }) => d.role === "concordance"));
+
+  const fConc = funds.withRoles({ concordance: true });
+  assert.equal(funds.select("fund_id").union(fConc.select("fund_id")).roles().roles.concordance, undefined);
+  assert.equal(fConc.select("fund_id").union(bridge.select("fund_id")).roles().roles.concordance, true);
+
+  // Round-trip overlay & IR loadPlan preserve concordance: true:
+  const overlay = parseOverlay(JSON.stringify({ annotations: [{ database: "fin", table: "funds", roles: { concordance: true } }] }));
+  assert.equal(overlay.annotations![0]!.roles.concordance, true);
+  const loaded = rolesOf(read(bytes(fConc)), mkConcSnap());
+  assert.equal(loaded.roles.concordance, true);
 });
 
 

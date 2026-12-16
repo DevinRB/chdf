@@ -68,7 +68,7 @@ const DTYPES = nodes({
 });
 
 const VALUE = shape({ value: orNull(text) }, { label: text, count: text });
-const BOUNDS = { min: text, max: text };
+const BOUNDS = { min: text, max: text, minExclusive: flag, maxExclusive: flag };
 const PAIRS = many({ p: [text, text] });
 /** The closed and the declared part. What was observed is not a column's domain, and has no place here (L14). */
 const DOMAIN = shape(
@@ -76,6 +76,7 @@ const DOMAIN = shape(
   {
     list: shape({ standing: among("closed", "declared"), sources: many(among("type", "constraint", "annotation", "dictionary")), values: many(VALUE) }),
     range: shape({ standing: among("declared") }, BOUNDS),
+    pattern: shape({ standing: among("declared"), regex: text, sources: many(among("type", "constraint", "annotation", "dictionary")) }),
     labels: shape({ dictionary: text, attribute: text }),
   },
 );
@@ -320,7 +321,8 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
       // Its roles are read here too: one that names a column the table does not have describes another table, and one
       // that only a person can say was not inferred (spec §8.5).
       const badMeasure = table.roles.inferred.measures?.find(([, measure]) => measure.kind !== "additive")?.[1];
-      const said = Object.keys(table.roles.inferred).find((key) => !/^(eventTime|entityKeys|measures|dimensions)$/.test(key)) ?? (badMeasure ? (badMeasure.kind === "nonAdditive" ? "non-additive measure" : badMeasure.kind === "none" ? "cleared measure" : "ratio or snapshot measure") : undefined);
+      const badId = table.roles.inferred.identifiers?.find(([, id]) => !("scheme" in id));
+      const said = Object.keys(table.roles.inferred).find((key) => !/^(eventTime|entityKeys|measures|dimensions|identifiers)$/.test(key)) ?? (badMeasure ? (badMeasure.kind === "nonAdditive" ? "non-additive measure" : badMeasure.kind === "none" ? "cleared measure" : "ratio or snapshot measure") : badId ? "retracted identifier" : undefined);
       if (said) refuse(`table ${JSON.stringify(table.table)} has inferred role ${said}, which cannot be inferred`);
       const why = declareRoles(cols, names, table.roles);
       if (why) refuse(`table ${JSON.stringify(table.table)}: ${why}`);

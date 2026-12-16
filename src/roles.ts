@@ -45,7 +45,7 @@ const NO_ROLES: Roles = Object.freeze({});
 export const NONE: Facts = Object.freeze({ roles: NO_ROLES, inferred: new Set<string>(), bounded: false, folded: false, boundedRecorded: false, foldedRecorded: false, pinned: new Set<string>(), dropped: null, verb: 0 });
 
 /** The order a frame's roles are written in: the contracts'. */
-const ORDER: readonly Key[] = ["entityKeys", "eventTime", "tieBreakSeq", "validInterval", "knownAt", "recordedAt", "assumedLag", "measures", "dimensions", "identifiers", "lateness", "appendOnly", "uniqueOrder", "uniqueKeys"];
+const ORDER: readonly Key[] = ["entityKeys", "eventTime", "tieBreakSeq", "validInterval", "knownAt", "recordedAt", "assumedLag", "measures", "dimensions", "identifiers", "lateness", "appendOnly", "uniqueOrder", "uniqueKeys", "concordance"];
 /** The roles that are about the event time: each goes when it goes. */
 const TIMED: readonly Key[] = ["tieBreakSeq", "assumedLag", "lateness", "uniqueOrder"];
 /**
@@ -239,6 +239,10 @@ function declare(base: Facts, roles: Roles, verb: number): Facts {
       inferred.delete(key);
     }
   }
+  if (roles.concordance !== undefined) {
+    if (roles.concordance) out.concordance = true;
+    else delete out.concordance;
+  }
   const again = (key: Key, what: string): void => {
     if (roles[key] !== undefined || out[key] === undefined) return;
     drops.push(lost(key, verb, `Declared for the previous ${what}, which was replaced.`, key === "tieBreakSeq" ? out.tieBreakSeq : undefined));
@@ -318,6 +322,7 @@ function carry(from: Facts, verb: number, to: (column: string, role: Key) => str
   one("knownAt", roles.knownAt && [roles.knownAt.column], ([made]) => Object.freeze({ ...roles.knownAt!, column: made! }));
   one("recordedAt", roles.recordedAt && [roles.recordedAt.column], ([made]) => Object.freeze({ ...roles.recordedAt!, column: made! }));
   for (const key of ["assumedLag", "lateness", "appendOnly", "uniqueOrder", "uniqueKeys"] as const) if (roles[key] !== undefined && !skip.includes(key)) (out as Record<string, unknown>)[key] = roles[key];
+  if (roles.concordance === true) out.concordance = true;
   for (const key of ["measures", "dimensions", "identifiers"] as const) {
     if (skip.includes(key) || !roles[key]) continue;
     const list: (readonly [string, Measure | Dimension | IdentifierRole])[] = [];
@@ -544,6 +549,10 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
     delete out.appendOnly;
     drops.push(lost("appendOnly", verb, "Aggregated groups can change as new rows arrive."));
   }
+  if (out.concordance) {
+    delete out.concordance;
+    drops.push(lost("concordance", verb, "Aggregated rows do not preserve table-level concordance."));
+  }
   const before = new Map(roles.measures ?? []);
   const allowedCols = new Set<string>([...kept.keys(), ...from.pinned]);
   const carried = new Set<string>();
@@ -766,6 +775,10 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
     const why = asof ? "Late-arriving right-side rows can change which row matches in an asofJoin." : node.how === "left" || node.how === "anti" ? `Late-arriving right-side rows can modify or remove rows in ${node.how === "anti" ? "an anti" : "a left"} join.` : "Both sides of the join must be append-only.";
     drops.push(lost("appendOnly", verb, why));
   }
+  if (!none && out.concordance) {
+    delete out.concordance;
+    drops.push(lost("concordance", verb, "Non-semi/anti joins do not preserve table-level concordance."));
+  }
   const there = (column: string): string | undefined => (none || node.on.includes(column) ? undefined : taken(column) ? column + node.rightSuffix : column);
   const clocks = "Right-side clock roles are not carried across a join (only left-side clocks are kept).";
   const mine = carry(
@@ -837,6 +850,7 @@ function union(inputs: readonly Facts[], verb: number): Facts {
       if (inputs.every((input) => input.inferred.has(key))) inferred.add(key);
     }
   }
+  if (inputs.every((input) => input.roles.concordance === true)) out.concordance = true;
   for (const key of TIMED) {
     if (out[key] === undefined || out.eventTime !== undefined) continue;
     drops.push(lost(key, verb, "Requires eventTime, which is not present in the union result.", key === "tieBreakSeq" ? out.tieBreakSeq : undefined));

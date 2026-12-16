@@ -2276,6 +2276,77 @@ function dualClockContracts() {
   return { jRec, ljRec, asofPair, asofPairObj, asofCutoffLit, asofCutoffParam };
 }
 
+// ---- #513: Nominal entity-ID branding, concordance bridging, col.matches(), and domain/regex laws ----
+const brandFundTbl = tableRef("fin", "funds", {
+  fund_pretium_id: t.Brand("fund_pretium_id"),
+  rate: t.Float64,
+  ts: t.DateTime("UTC"),
+});
+const brandOtherFundTbl = tableRef("fin", "fund_metrics", {
+  fund_pretium_id: t.Brand("fund_pretium_id"),
+  nav: t.Float64,
+});
+const brandEntityTbl = tableRef("fin", "entities", {
+  entity_pretium_id: t.Brand("entity_pretium_id"),
+  ts: t.DateTime("UTC"),
+});
+const brandRawTbl = tableRef("fin", "raw_funds", {
+  fund_code: t.String,
+  ts: t.DateTime("UTC"),
+});
+declare const brandBridgeTbl: Frame<{
+  readonly canonical_id: ColType<TStr<string, "*">, false>;
+  readonly fund_pretium_id: ColType<TStr<string, "fund_pretium_id">, false>;
+}>;
+declare const brandLocalTbl: Table<{
+  readonly fund_pretium_id: ColType<TStr<string, "fund_pretium_id">, false>;
+  readonly rate: ColType<TFloat, false>;
+}>;
+
+const bSameEq = brandFundTbl.c.fund_pretium_id.eq(brandOtherFundTbl.c.fund_pretium_id);
+const bSameIn = brandFundTbl.c.fund_pretium_id.isIn(["fund:alpha_1", "fund:beta_2"]);
+const bJoinSame = brandFundTbl.join(brandOtherFundTbl, { on: "fund_pretium_id" });
+const bJoinStar = brandFundTbl.leftJoin(brandBridgeTbl, { on: { fund_pretium_id: "canonical_id" } });
+const bJoinConc = brandFundTbl.join(brandRawTbl.withRoles({ concordance: true }), { on: { fund_pretium_id: "fund_code" } });
+const bCastEq = brandFundTbl.c.fund_pretium_id.cast(t.String).eq(brandRawTbl.c.fund_code);
+const bMatchExpr = brandFundTbl.c.fund_pretium_id.matches("^fund:[a-z0-9_.-]+$");
+const bLawFrame = brandFundTbl
+  .expect(law.between("rate", 0, 0.25, { minExclusive: true }), { check: true })
+  .expect(law.matches("fund_pretium_id", "^fund:[a-z0-9_.-]+$"), { assume: true });
+const bLawLocal = toLocal(brandLocalTbl)
+  .expect(law.between("rate", 0, 0.25, { minExclusive: true }), { check: true })
+  .expect(law.matches("fund_pretium_id", "^fund:[a-z0-9_.-]+$"), { assume: true });
+
+assert<Equal<typeof bMatchExpr, Expr<TBool, false>>>();
+assert<Equal<typeof bSameEq, Expr<TBool, false>>>();
+assert<Equal<typeof bSameIn, Expr<TBool, false>>>();
+assert<Equal<typeof bCastEq, Expr<TBool, false>>>();
+
+// @ts-expect-error cannot compare differing nominal entity-ID brands
+brandFundTbl.c.fund_pretium_id.eq(brandEntityTbl.c.entity_pretium_id);
+// @ts-expect-error cannot test inequality across differing nominal entity-ID brands
+brandFundTbl.c.fund_pretium_id.ne(brandEntityTbl.c.entity_pretium_id);
+// @ts-expect-error cannot compare branded entity ID directly with unbranded String column
+brandFundTbl.c.fund_pretium_id.eq(brandRawTbl.c.fund_code);
+// @ts-expect-error cannot test inequality between branded entity ID and unbranded String column
+brandFundTbl.c.fund_pretium_id.ne(brandRawTbl.c.fund_code);
+// @ts-expect-error isIn on branded String rejects non-string values
+brandFundTbl.c.fund_pretium_id.isIn([123]);
+// @ts-expect-error cannot join differing nominal entity-ID brands
+brandFundTbl.join(brandEntityTbl, { on: { fund_pretium_id: "entity_pretium_id" } });
+// @ts-expect-error cannot semiJoin differing nominal entity-ID brands
+brandFundTbl.semiJoin(brandEntityTbl, { on: { fund_pretium_id: "entity_pretium_id" } });
+// @ts-expect-error cannot join branded entity ID directly to unbranded String column without concordance
+brandFundTbl.join(brandRawTbl, { on: { fund_pretium_id: "fund_code" } });
+// @ts-expect-error cannot antiJoin branded entity ID to unbranded String column without concordance
+brandFundTbl.antiJoin(brandRawTbl, { on: { fund_pretium_id: "fund_code" } });
+// @ts-expect-error cannot asofJoin differing nominal entity-ID brands
+brandFundTbl.asofJoin(brandEntityTbl, { on: { fund_pretium_id: "entity_pretium_id" }, time: ["ts", "ts"], tieBreak: "unique" });
+// @ts-expect-error law.between requires a string column name
+law.between(123, 0, 1);
+// @ts-expect-error law.matches requires a string regex pattern
+law.matches("fund_pretium_id", 123);
+
 export {
   b1Connect,
   b1Exec,
@@ -2369,4 +2440,9 @@ export {
   hDecQDist,
   hDecAgg,
   dualClockContracts,
+  bJoinSame,
+  bJoinStar,
+  bJoinConc,
+  bLawFrame,
+  bLawLocal,
 };

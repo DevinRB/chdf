@@ -41,5 +41,5 @@
   "A-LC-REDUNDANT-KEY": "Remove the redundant comparison or keep only the equality; ClickHouse wraps the equality in a CAST that bypasses primary-key index pruning.",
   "A-MODEL-ASSUMPTION": "Review the modeling assumption in ledger() / advise(), or switch to an exact method before production deployment.",
   "A-NONCAUSAL": "Use a causal transform for backtests or trading signals, or inspect checkCausal() for look-ahead violations.",
-  "A-SCHEME-MISMATCH": "Join or compare matching identifier schemes, or convert intentionally and re-declare with withRoles()."
+  "A-SCHEME-MISMATCH": "Join or compare matching identifier schemes, bridge through a concordance table (concordance: true), or convert intentionally and re-declare with withRoles()."
 }

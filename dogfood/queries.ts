@@ -897,4 +897,18 @@ export const questions: readonly Question[] = [
         .select("number", "state", "created_at", "updated_at", "id", "workflow", "conclusion")
         .sortBy("number"),
   },
+  {
+    id: "bounded-ci-workflows",
+    asks: "Which completed CI runs satisfy bounded duration and valid SHA format, joined with pull requests via concordance?",
+    // Exercises col.matches(), law.between() and law.matches() proved statically by filter(), and Roles.concordance (#513).
+    frame: () =>
+      completedRuns()
+        .withRoles({ identifiers: [["head_sha", { scheme: "git_sha" }]] })
+        .filter((r) => r.duration_s.ge(0).and(r.duration_s.le(86_400)).and(r.head_sha.matches("^[0-9a-f]{7,40}$")))
+        .expect(law.between("duration_s", 0, 86_400))
+        .expect(law.matches("head_sha", "^[0-9a-f]{7,40}$"))
+        .join(pulls.withRoles({ concordance: true }).select("number", "head_sha"), { on: "head_sha", expect: "m:1" })
+        .select("id", "number", "workflow", "head_sha", "duration_s")
+        .sortBy("id"),
+  },
 ];

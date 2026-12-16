@@ -216,12 +216,20 @@ export interface Domain {
     /** Present when `standing` is "observed". */
     readonly observed?: ObservedStamp;
   };
-  /** Inclusive bounds in canonical text. Never closed: the width of a type is not repeated here. */
+  /** Bounds in canonical text (inclusive unless `minExclusive` / `maxExclusive` is true). Never closed. */
   readonly range?: {
     readonly standing: "declared" | "observed";
     readonly min?: CanonicalText;
     readonly max?: CanonicalText;
+    readonly minExclusive?: boolean;
+    readonly maxExclusive?: boolean;
     readonly observed?: ObservedStamp;
+  };
+  /** Regex pattern constraint (RE2 syntax, e.g. from `CHECK match(col, ...)`). */
+  readonly pattern?: {
+    readonly standing: "declared";
+    readonly regex: string;
+    readonly sources: readonly DomainSource[];
   };
   readonly labels?: LabelSource;
 }
@@ -592,8 +600,10 @@ export interface Roles {
   readonly measures?: readonly (readonly [column: string, measure: Measure])[];
   /** Columns people filter and group by. Inferred from Enum, Bool and LowCardinality types (§4.3). */
   readonly dimensions?: readonly (readonly [column: string, dimension: Dimension])[];
-  /** Numbering schemes declared per identifier column (§8.1). Never inferred. */
+  /** Numbering schemes declared per identifier column (§8.1). Never inferred unless extracted from prefix constraints. */
   readonly identifiers?: readonly (readonly [column: string, identifier: IdentifierRole])[];
+  /** Marks a declared identity concordance/bridge table, suppressing A-SCHEME-MISMATCH on joins and comparisons (§8.1). */
+  readonly concordance?: boolean;
   readonly lateness?: FixedDuration;
   readonly appendOnly?: boolean;
   /**
@@ -708,6 +718,19 @@ export type Law =
       readonly recordedAsOf?: Ident;
       /** Dual-clock vintage policy: omitted when `"strict"` (default), or `"allowBackfill"` (decision 0159). */
       readonly vintagePolicy?: "strict" | "allowBackfill";
+    }
+  | {
+      readonly kind: "between";
+      readonly column: Ident;
+      readonly min: number;
+      readonly max: number;
+      readonly minExclusive?: boolean;
+      readonly maxExclusive?: boolean;
+    }
+  | {
+      readonly kind: "matches";
+      readonly column: Ident;
+      readonly pattern: string;
     };
 
 /**
@@ -1250,12 +1273,14 @@ export interface TDecimal { readonly t: "decimal" }
 
 /**
  * `Hint` lists suggested values, from a declared or observed list (§4.2). An
- * editor completes them and every string is still accepted. A hint never
- * restricts, and an operator that builds a new string drops it.
+ * editor completes them and every string is still accepted. `Brand` carries a
+ * nominal identifier scheme (`""` when unbranded, `"*"` for concordance bridge
+ * columns) so mismatched ID columns fail at TypeScript compile time (§8.1).
  */
-export interface TStr<Hint extends string = string> {
+export interface TStr<Hint extends string = string, Brand extends string = ""> {
   readonly t: "string";
   readonly hint?: Hint;
+  readonly brand: Brand;
 }
 
 /** A server Enum. Always closed: a label outside `L` does not compile (S25). */
@@ -1307,7 +1332,7 @@ export type ValidType =
   | TInt
   | TFloat
   | TDecimal
-  | TStr
+  | TStr<string, string>
   | TEnum
   | TDate
   | TTime
@@ -1461,7 +1486,7 @@ export type Js<T extends ValidType> =
   T extends TInt<infer W, boolean, infer H> ? (W extends 8 | 16 | 32 ? SuggestNum<H> : bigint) :
   T extends TFloat ? number :
   T extends TDecimal ? DecimalValue :
-  T extends TStr<infer H> ? Suggest<H> :
+  T extends TStr<infer H, string> ? Suggest<H> :
   T extends TEnum<infer L> ? L :
   T extends TDate ? DateValue :
   T extends TTime ? InstantValue :
@@ -1496,28 +1521,39 @@ export type Lit<T extends ValidType> =
   T extends TFloat ? number :
   T extends TDecimal ? number | bigint | string :
   T extends TBool ? boolean :
-  T extends TStr<infer H> ? Suggest<H> :
+  T extends TStr<infer H, string> ? Suggest<H> :
   T extends TEnum<infer L> ? L :
   T extends TDate | TTime ? string | Date :
   T extends TUuid | TIp ? string :
   T extends TArray<infer E, infer EN> ? readonly (EN extends true ? Lit<E> | null : Lit<E>)[] :
   never;
 
+type BrandPeer<B extends string, WithEnum extends ValidType> =
+  string extends B
+    ? TStr<string, string> | WithEnum | TAny
+    : "" extends B
+      ? TStr | TStr<string, "*"> | WithEnum | TAny
+      : "*" extends B
+        ? TStr<string, string> | WithEnum | TAny
+        : TStr<string, B> | TStr<string, "*"> | TAny;
+
 /**
  * Types that may be compared with `T`. An integer compares with every number; a decimal compares with integers and
  * decimals, and a float with integers and floats: a decimal and a float do not compare, and one side is cast (S27).
  * A `Date` and a `DateTime` do not compare either: which instant a date begins at needs a zone (S27).
+ * Branded `TStr` columns only compare with the exact same brand or concordance `"*"` columns (§8.1).
  */
 export type Peer<T extends ValidType> =
   [T] extends [TAny] ? ValidType :
   T extends TInt ? NumLike :
   T extends TFloat ? TInt | TFloat | TAny :
   T extends TDecimal ? TInt | TDecimal | TAny :
-  T extends TStr | TEnum ? TStr | TEnum | TAny :
+  T extends TStr<string, infer B> ? BrandPeer<B, TEnum> :
+  T extends TEnum ? TStr | TStr<string, "*"> | TEnum | TAny :
   T | TAny;
 
 /** What `lt`, `le`, `gt` and `ge` take beside `T`: its peers, less an Enum, which has no order to compare by (S2). */
-type OrderPeer<T extends ValidType> = T extends TStr ? TStr | TAny : Peer<T>;
+type OrderPeer<T extends ValidType> = T extends TStr<string, infer B> ? BrandPeer<B, never> : Peer<T>;
 
 // ---- Type descriptors with a run-time form ----------------------------------
 
@@ -1530,6 +1566,8 @@ export interface TypeSpec<T extends ValidType = ValidType, N extends boolean = f
   readonly text: TypeText;
   /** Suggested values, from `t.Hint`. They become a declared list on the column (§4.2). */
   readonly suggested?: readonly string[];
+  /** Nominal identifier scheme, from `t.Brand` (§8.1). */
+  readonly brand?: string;
   readonly [dtypeTag]: T;
   readonly [nullTag]: N;
 }
@@ -1571,6 +1609,8 @@ export interface TypeSpecs {
   Enum16<const M extends Readonly<Record<string, number>>>(members: M): TypeSpec<TEnum<Extract<keyof M, string>>, false>;
   /** A `String` with suggested values, for a hand-written schema. The server type is still `String`. */
   Hint<const H extends string>(...values: readonly H[]): TypeSpec<TStr<H>, false>;
+  /** A `String` carrying a nominal identifier brand (`scheme`). The server type is still `String` (§8.1). */
+  Brand<const B extends string>(scheme: B): TypeSpec<TStr<string, B>, false>;
   /** The server has no `Nullable(Nullable(T))`, so the inner type is not nullable. */
   Nullable<T extends ValidType>(inner: TypeSpec<T, false>): TypeSpec<T, true>;
   LowCardinality<T extends ValidType, N extends boolean>(inner: TypeSpec<T, N>): TypeSpec<T, N>;
@@ -1957,6 +1997,8 @@ export interface AggOps<T extends ValidType, N extends boolean> {
 // ---- Accessors: hang off expressions, never off column namespaces (L2) ------
 
 export interface StringAccessors<N extends boolean> {
+  /** True when string matches RE2 regex `pattern` (`match`, alias of `str.match`). */
+  matches(pattern: string | Placeholder<string>): Expr<TBool, N>;
   /** UTF-8 aware (S19). */
   readonly str: {
     /** UTF-8 character count. */
@@ -1977,13 +2019,13 @@ export interface StringAccessors<N extends boolean> {
     like(pattern: string | Placeholder<string>): Expr<TBool, N>;
     /** Concatenates this string with one or more string literals or string expressions. NULL if any operand is NULL (decision 0107). */
     concat<
-      const First extends string | Typed<"row", TStr | TAny, boolean>,
-      const Rest extends readonly (string | Typed<"row", TStr | TAny, boolean>)[],
+      const First extends string | Typed<"row", TStr<string, string> | TAny, boolean>,
+      const Rest extends readonly (string | Typed<"row", TStr<string, string> | TAny, boolean>)[],
     >(first: First, ...rest: Rest): Expr<TStr, Or<N, AnyPartNull<readonly [First, ...Rest]>>>;
     /** Replaces every occurrence of `find` with `replacement` (`replaceAll`). */
     replace<
-      const Find extends string | Placeholder<string> | Typed<"row", TStr | TAny, boolean>,
-      const Rep extends string | Placeholder<string> | Typed<"row", TStr | TAny, boolean>,
+      const Find extends string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>,
+      const Rep extends string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>,
     >(find: Find, replacement: Rep): Expr<TStr, Or<N, AnyPartNull<readonly [Find, Rep]>>>;
     /** Strips leading and trailing ASCII space (`trimBoth`). */
     trim(): Expr<TStr, N>;
@@ -2004,7 +2046,7 @@ export interface StringAccessors<N extends boolean> {
     /** Pads right with `pad` (default `" "`) to UTF-8 length `length`, truncating if longer (`rightPadUTF8`). */
     padRight(length: number, pad?: string): Expr<TStr, N>;
     /** 1-based UTF-8 character index of `needle`, or `0` when absent (`positionUTF8`). */
-    position<const Needle extends string | Placeholder<string> | Typed<"row", TStr | TAny, boolean>>(
+    position<const Needle extends string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>>(
       needle: Needle,
     ): Expr<TInt<64, false>, Or<N, AnyPartNull<readonly [Needle]>>>;
   };
@@ -2282,8 +2324,8 @@ type OpsFor<K extends Kind, T extends ValidType, N extends boolean> =
     ? NumericOps<K, T, N> & OrderOps<K, T, N> & IfRow<K, NumericKernels<T> & OrderKernels<T>>
   : T extends TBool
     ? BoolOps<K, N> & IfRow<K, BoolKernels>
-  : T extends TStr<infer H>
-    ? OrderOps<K, TStr<H>, N> & IfRow<K, OrderKernels<TStr<H>> & StringAccessors<N> & JsonAccessors<N> & (string extends H ? unknown : EnumAccessors<H, N>)>
+  : T extends TStr<infer H, infer B>
+    ? OrderOps<K, TStr<H, B>, N> & IfRow<K, OrderKernels<TStr<H, B>> & StringAccessors<N> & JsonAccessors<N> & (string extends H ? unknown : EnumAccessors<H, N>)>
   : T extends TEnum<infer L>
     ? IfRow<K, EnumAccessors<L, N>>
   : T extends TDate
@@ -2343,6 +2385,15 @@ export declare const law: {
     readonly recordedAsOf?: K;
     readonly vintagePolicy?: "strict" | "allowBackfill";
   }): LawSpec<K>;
+  /** Every non-NULL value of `column` lies within `[lo, hi]` (inclusive unless `minExclusive`/`maxExclusive` is true). */
+  between<const K extends string>(
+    column: K,
+    lo: number,
+    hi: number,
+    options?: { readonly minExclusive?: boolean; readonly maxExclusive?: boolean },
+  ): LawSpec<K>;
+  /** Every non-NULL value of `column` matches RE2 regex `pattern`. */
+  matches<const K extends string>(column: K, pattern: string): LawSpec<K>;
 };
 
 /**
@@ -2376,7 +2427,7 @@ export declare function nthValue<T extends ValidType>(
 ): Agg<T, true>;
 
 /** Types that support inequality ordering (`greatest` / `least`). */
-export type OrderableType = TInt | TFloat | TDecimal | TStr | TDate | TTime | TAny;
+export type OrderableType = TInt | TFloat | TDecimal | TStr<string, string> | TDate | TTime | TAny;
 
 /** First non-NULL value across two or more expressions or literals (`coalesce`). Nullable only when every argument can be NULL. */
 export declare function coalesce<
@@ -2703,20 +2754,19 @@ type ExtractDimValues<
   : never;
 
 /**
- * Reflects inline declared dimension values from `withRoles({ dimensions })`
- * into `TStr<Hint>` statically, so `.is.<LABEL>` and editor completion work
- * offline without losing string operators (§4.3).
+ * Reflects inline declared dimension values and `concordance: true` bridge
+ * mode from `withRoles(...)` into `TStr<Hint, Brand>` statically (§4.3, §8.1).
  */
 export type WithRoleHints<
   S extends Schema,
   R extends ScopedRoles<keyof S & string>,
 > = Simplify<{
   readonly [K in keyof S]: K extends string
-    ? [ExtractDimValues<R["dimensions"], K>] extends [never]
-      ? S[K]
-      : S[K] extends ColType<TStr<string>, infer N>
-        ? ColType<TStr<ExtractDimValues<R["dimensions"], K>>, N>
-        : S[K]
+    ? S[K] extends ColType<TStr<infer H, infer B>, infer N>
+      ? [ExtractDimValues<R["dimensions"], K>] extends [never]
+        ? (R["concordance"] extends true ? ("" extends B ? ColType<TStr<H, "*">, N> : S[K]) : S[K])
+        : ColType<TStr<ExtractDimValues<R["dimensions"], K>, R["concordance"] extends true ? ("" extends B ? "*" : B) : B>, N>
+      : S[K]
     : S[K];
 }>;
 
@@ -2789,6 +2839,27 @@ export type JoinOn<L extends Schema, R extends Schema> =
   | readonly (keyof L & keyof R & string)[]
   | JoinOnMap<L, R>;
 
+type PairBrandOk<A extends ValidType, B extends ValidType> =
+  A extends TStr<string, infer BA>
+    ? B extends TStr<string, infer BB>
+      ? ("*" extends BA ? true : "*" extends BB ? true : [BA] extends [BB] ? ([BB] extends [BA] ? true : false) : false)
+      : true
+    : true;
+
+type MismatchedJoinKey<L extends Schema, R extends Schema, On> =
+  On extends string
+    ? (On extends keyof L & keyof R ? (PairBrandOk<L[On]["dtype"], R[On]["dtype"]> extends true ? never : On) : never)
+    : On extends readonly (infer K extends string)[]
+      ? { [P in K]: P extends keyof L & keyof R ? (PairBrandOk<L[P]["dtype"], R[P]["dtype"]> extends true ? never : P) : never }[K]
+      : On extends Record<string, unknown>
+        ? { [K in keyof On & keyof L & string]: Exclude<On[K], undefined> extends keyof R ? (PairBrandOk<L[K]["dtype"], R[Exclude<On[K], undefined>]["dtype"]> extends true ? never : K) : never }[keyof On & keyof L & string]
+        : never;
+
+type CheckJoinBrands<L extends Schema, R extends Schema, On> =
+  [MismatchedJoinKey<L, R, NoInfer<On>>] extends [never]
+    ? unknown
+    : { readonly [dtypeTag]: `Identifier brand mismatch on join key: ${MismatchedJoinKey<L, R, NoInfer<On>> & string}` };
+
 type LeftKeys<On> =
   On extends string ? On :
   On extends readonly (infer K extends string)[] ? K :
@@ -2832,8 +2903,8 @@ type FullKeyDType<A extends ValidType, B extends ValidType> =
   A extends TInt ? (B extends TInt ? FullInt<A, B> : B extends TFloat ? TFloat : B extends TDecimal ? TDecimal : A) :
   A extends TFloat ? (B extends TInt ? TFloat : A) :
   A extends TDecimal ? (B extends TInt ? TDecimal : A) :
-  A extends TEnum ? (B extends TStr ? TStr : A) :
-  A extends TStr ? (B extends TEnum ? TStr : A) :
+  A extends TEnum ? (B extends TStr<string, string> ? TStr : A) :
+  A extends TStr<string, string> ? (B extends TEnum ? TStr : A) :
   A;
 
 /** Options shared by filtering joins (`semiJoin`, `antiJoin`) and full joins. */
@@ -3090,7 +3161,7 @@ export interface Field {
 
 /** One inferred role currently in effect on a frame, with the catalog rule that produced it (§8.5, decisions/0092). */
 export interface InferredFact {
-  readonly fact: "eventTime" | "entityKeys" | "measure" | "dimension";
+  readonly fact: "eventTime" | "entityKeys" | "measure" | "dimension" | "identifier";
   readonly columns: readonly string[];
   readonly source: string;
 }
@@ -3366,7 +3437,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
     RS extends string = "_right",
   >(
     right: Frame<S2>,
-    options: JoinOptions<S, S2, On, How, RS>,
+    options: JoinOptions<S, S2, On, How, RS> & CheckJoinBrands<S, S2, On>,
   ): Frame<Joined<S, S2, On, How, RS>>;
   /** Sugar for `join(right, { ...options, how: "left" })` (§3.1 rule 7, decision 0080). */
   leftJoin<
@@ -3375,7 +3446,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
     RS extends string = "_right",
   >(
     right: Frame<S2>,
-    options: LeftJoinOptions<S, S2, On, RS>,
+    options: LeftJoinOptions<S, S2, On, RS> & CheckJoinBrands<S, S2, On>,
   ): Frame<Joined<S, S2, On, "left", RS>>;
   /** Sugar for `join(right, { ...options, how: "semi" })` (§3.1 rule 7, decision 0080). */
   semiJoin<
@@ -3383,7 +3454,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
     const On extends JoinOn<S, S2>,
   >(
     right: Frame<S2>,
-    options: FilterJoinOptions<S, S2, On>,
+    options: FilterJoinOptions<S, S2, On> & CheckJoinBrands<S, S2, On>,
   ): Frame<S>;
   /** Sugar for `join(right, { ...options, how: "anti" })` (§3.1 rule 7, decision 0080). */
   antiJoin<
@@ -3391,7 +3462,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
     const On extends JoinOn<S, S2>,
   >(
     right: Frame<S2>,
-    options: FilterJoinOptions<S, S2, On>,
+    options: FilterJoinOptions<S, S2, On> & CheckJoinBrands<S, S2, On>,
   ): Frame<S>;
   /** Join each left row to the nearest right row in time (backward by default to prevent look-ahead, S20). */
   asofJoin<
@@ -3402,7 +3473,7 @@ export interface Frame<S extends Schema = DynamicSchema> {
     Status extends string = never,
   >(
     right: Frame<S2>,
-    options: AsofOptions<S, S2, On, How, RS, Status>,
+    options: AsofOptions<S, S2, On, How, RS, Status> & CheckJoinBrands<S, S2, On>,
   ): Frame<Simplify<Joined<S, S2, On, How, RS> & { readonly [P in Status]: ColType<MatchStatus, false> }>>;
   /** Vertically concatenate frames with matching column names and types (`UNION ALL`). */
   union(...others: readonly Frame<S>[]): Frame<S>;
@@ -3662,13 +3733,13 @@ export type AdvisoryCode =
   | "A-INT-WRAP"         // 64-bit arithmetic or integer sum that can wrap (S14)
   | "A-NONUNIQUE-ORDER"  // a pick made deterministic by a fallback tie-break (S10)
   | "A-ASSUMED-LAG"      // a causal result that rests on an assumed publication lag
-  | "A-VALUE-OUTSIDE"    // a literal outside a declared list, or an observed list that was complete (S25)
+  | "A-VALUE-OUTSIDE"    // a literal outside a declared list/range/pattern, or complete observed list (S25)
   | "A-CTE-RESCAN"       // a repeated subplan or self-join ClickHouse executes more than once (E9, §3.1)
   | "A-EWM-LARGE"        // ewm over an unpartitioned or large group where memory scales with group size (§17)
   | "A-LC-REDUNDANT-KEY" // eq combined with another comparison on the same LowCardinality key column (§17)
   | "A-MODEL-ASSUMPTION" // financial pack or plan annotation recorded a modeling assumption (§8.3, decision 0131)
   | "A-NONCAUSAL"        // explicit non-causal display adjustment or assumed causality violation (§8.2, decision 0131)
-  | "A-SCHEME-MISMATCH"; // join key, equality comparison, or union lines up columns of differing identifier schemes (§8.1)
+  | "A-SCHEME-MISMATCH"; // join key, equality comparison, or union lines up conflicting or branded/unbranded columns (§8.1)
 
 /** Advisories never throw. */
 export interface Advisory {
@@ -4999,7 +5070,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
     RS extends string = "_right",
   >(
     right: LocalFrame<S2> | Table<S2>,
-    options: LocalJoinOptions<S, S2, On, How, RS>,
+    options: LocalJoinOptions<S, S2, On, How, RS> & CheckJoinBrands<S, S2, On>,
   ): LocalFrame<Joined<S, S2, On, How, RS>>;
   leftJoin<
     S2 extends Schema,
@@ -5007,7 +5078,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
     RS extends string = "_right",
   >(
     right: LocalFrame<S2> | Table<S2>,
-    options: LocalLeftJoinOptions<S, S2, On, RS>,
+    options: LocalLeftJoinOptions<S, S2, On, RS> & CheckJoinBrands<S, S2, On>,
   ): LocalFrame<Joined<S, S2, On, "left", RS>>;
   asofJoin<
     S2 extends Schema,
@@ -5021,6 +5092,8 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   ): LocalFrame<Simplify<Joined<S, S2, On, How, RS> & { readonly [P in Status]: ColType<MatchStatus, false> }>>;
   union(...others: readonly (LocalFrame<S> | Table<S>)[]): LocalFrame<S>;
   latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): LocalFrame<S>;
+  /** Assert a structural or column domain law (`law.between`, `law.matches`, `law.unique`, `law.notNull`) on the local frame (§8.3). */
+  expect(law: LawSpec<keyof S & string>, options?: ExpectOptions): LocalFrame<S>;
   /** Pipe through a local transform or a compatible `FrameFn` pack transform (decision 0129). */
   pipe<Out>(fn: (frame: LocalFrame<S>) => Out): Out;
   pipe<Out extends Schema>(fn: FrameFn<S, Out>): LocalFrame<Out>;

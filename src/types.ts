@@ -41,11 +41,12 @@ export interface RType {
 export interface TypeSpecImpl {
   readonly text: string;
   readonly suggested?: readonly string[];
+  readonly brand?: string;
   readonly rt: RType;
 }
 
-const spec = (text: string, rt: Omit<RType, "nullable" | "text">, suggested?: readonly string[]): TypeSpecImpl =>
-  Object.freeze({ text, ...(suggested ? { suggested } : {}), rt: Object.freeze({ nullable: false, text, ...rt }) });
+const spec = (text: string, rt: Omit<RType, "nullable" | "text">, suggested?: readonly string[], brand?: string): TypeSpecImpl =>
+  Object.freeze({ text, ...(suggested ? { suggested } : {}), ...(brand ? { brand } : {}), rt: Object.freeze({ nullable: false, text, ...rt }) });
 
 const int = (bits: number, signed: boolean) => spec(`${signed ? "Int" : "UInt"}${bits}`, { kind: "int", bits, signed });
 
@@ -153,6 +154,13 @@ const specs = {
   Hint(...values: readonly string[]): TypeSpecImpl {
     return spec("String", { kind: "string", hint: Object.freeze([...values]) }, Object.freeze([...values]));
   },
+  /** A `String` carrying a nominal identifier brand (`scheme`). The server type is still `String`. */
+  Brand(scheme: unknown): TypeSpecImpl {
+    if (typeof scheme !== "string" || !scheme.trim() || illFormed(scheme)) {
+      fail("E-TYPE", `t.Brand() requires a non-empty identifier scheme string, got ${JSON.stringify(scheme)}.`);
+    }
+    return spec("String", { kind: "string" }, undefined, scheme);
+  },
   Nullable(inner: TypeSpecImpl): TypeSpecImpl {
     if (inner.rt.nullable) fail("E-TYPE", "The server has no Nullable(Nullable(T)).");
     if (inner.rt.kind === "array" || inner.rt.kind === "map" || inner.rt.kind === "tuple" || inner.rt.kind === "json") fail("E-TYPE", `The server has no Nullable(${inner.text}).`);
@@ -184,7 +192,7 @@ const specs = {
   },
 };
 // What each constructor takes, as the contracts give it. `Enum`, `Hint`, and `Tuple` take many.
-strict(specs, { Decimal: 2, FixedString: 1, DateTime: 1, DateTime64: 2, Nullable: 1, LowCardinality: 1, Array: 1, Map: 2, opaque: 1 });
+strict(specs, { Decimal: 2, FixedString: 1, DateTime: 1, DateTime64: 2, Brand: 1, Nullable: 1, LowCardinality: 1, Array: 1, Map: 2, opaque: 1 });
 export const t = Object.freeze(specs);
 
 export const ANY: RType = Object.freeze({ kind: "any", nullable: true, text: "" });

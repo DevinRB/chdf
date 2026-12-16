@@ -23,7 +23,7 @@ import { ChdfError, fail } from "./errors.ts";
 import { inferRoles } from "./infer.ts";
 import { ANY_ROLES, FIXED, MAX_DEPTH, MAX_NODES, TABLES, among, flag, name, readOverlays, readRoles, shape, text, walk, type Type } from "./load.ts";
 import type { RType } from "./types.ts";
-import { canonical } from "./value.ts";
+import { canonical, compareCanonical } from "./value.ts";
 import { OPEN, after, closing, collectRmvTargets, isPunct, isViewEngine, isWord, parseViewMeta, parts, tokens, viewKindOf, type Token } from "./viewmeta.ts";
 
 // ---- the statements ------------------------------------------------------------
@@ -474,13 +474,14 @@ export type Shape =
   | { readonly shape: "in"; readonly column: string; readonly values: readonly Literal[] }
   | { readonly shape: "compare"; readonly column: string; readonly op: Comparison; readonly value: Literal }
   | { readonly shape: "between"; readonly column: string; readonly low: Literal; readonly high: Literal }
+  | { readonly shape: "match"; readonly column: string; readonly pattern: string }
   | { readonly shape: "and"; readonly parts: readonly Exclude<Shape, { shape: "and" }>[] };
 
 const KEYWORDS = new Set(["AND", "OR", "NOT", "IN", "BETWEEN", "IS", "NULL", "LIKE", "ILIKE", "GLOBAL", "AS", "CASE", "WHEN", "THEN", "ELSE", "END", "TRUE", "FALSE", "DIV", "MOD", "INTERVAL", "SELECT"]);
 const COMPARE: Readonly<Record<string, Comparison>> = { "=": "=", "==": "=", "!=": "!=", "<>": "!=", "<": "<", "<=": "<=", ">": ">", ">=": ">=" };
 const FLIP: Readonly<Record<Comparison, Comparison>> = { "=": "=", "!=": "!=", "<": ">", "<=": ">=", ">": "<", ">=": "<=" };
 
-/** A constraint's expression as one of the four shapes, or null: anything else is kept as text. Never throws. */
+/** A constraint's expression as one of the recognised shapes, or null: anything else is kept as text. Never throws. */
 export function recognise(expression: string): Shape | null {
   let list: Token[];
   try {
@@ -522,6 +523,24 @@ export function recognise(expression: string): Shape | null {
   const comparison = (): Comparison | undefined => (peek()?.kind === "punct" ? COMPARE[peek()!.text] : undefined);
   const atom = (): Exclude<Shape, { shape: "and" }> | null => {
     const mark = at;
+    const fnTok = peek();
+    if (fnTok?.kind === "word" && fnTok.text === "match" && isPunct(list[at + 1], "(")) {
+      at += 2;
+      const name = column();
+      if (name !== null && isPunct(peek(), ",")) {
+        at++;
+        const pat = peek();
+        if (pat?.kind === "string") {
+          at++;
+          if (isPunct(peek(), ")")) {
+            at++;
+            return { shape: "match", column: name, pattern: pat.value };
+          }
+        }
+      }
+      at = mark;
+      return null;
+    }
     const left = literal();
     if (left) {
       const op = comparison();
@@ -726,11 +745,14 @@ function bare(d: ChDtype): ChDtype {
 
 // ---- domains (spec §4.2) -----------------------------------------------------------------
 
-/** What an atom of a recognised CHECK says of its column, in canonical text: a list, a lower bound, an upper bound. */
+/** What an atom of a recognised CHECK says of its column, in canonical text: a list, bounds, or regex pattern. */
 interface Declared {
   list?: string[];
   min?: string;
   max?: string;
+  minExclusive?: boolean;
+  maxExclusive?: boolean;
+  pattern?: string;
   readonly sources: Set<DomainSource>;
 }
 
@@ -766,10 +788,20 @@ function beside(text: string, rt: RType, step: 1 | -1): string | null {
 }
 
 function narrow(into: Declared, atom: Exclude<Shape, { shape: "and" }>, rt: RType): void {
-  const tighten = (side: "min" | "max", bound: string | null): void => {
+  const tighten = (side: "min" | "max", bound: string | null, exclusive = false): void => {
     if (bound === null || ordered(bound, rt) === null) return;
     const now = into[side];
-    if (now === undefined || (side === "min" ? ordered(bound, rt)! > ordered(now, rt)! : ordered(bound, rt)! < ordered(now, rt)!)) into[side] = bound;
+    const nowEx = side === "min" ? Boolean(into.minExclusive) : Boolean(into.maxExclusive);
+    const cmp = now === undefined ? 0 : compareCanonical(bound, now, rt);
+    if (now !== undefined && cmp === null) return;
+    const tighter =
+      now === undefined ||
+      (side === "min" ? cmp! > 0 || (cmp === 0 && exclusive && !nowEx) : cmp! < 0 || (cmp === 0 && exclusive && !nowEx));
+    if (tighter) {
+      into[side] = bound;
+      if (side === "min") into.minExclusive = exclusive;
+      else into.maxExclusive = exclusive;
+    }
     into.sources.add("constraint");
   };
   const listed = (values: readonly Literal[]): void => {
@@ -780,6 +812,13 @@ function narrow(into: Declared, atom: Exclude<Shape, { shape: "and" }>, rt: RTyp
     into.list = into.list ? into.list.filter((value) => unique.includes(value)) : unique;
     into.sources.add("constraint");
   };
+  if (atom.shape === "match") {
+    if (rt.kind === "string" && atom.pattern.length > 0 && into.pattern === undefined) {
+      into.pattern = atom.pattern;
+      into.sources.add("constraint");
+    }
+    return;
+  }
   if (atom.shape === "in") return listed(atom.values);
   if (atom.shape === "between") {
     tighten("min", canonicalLiteral(atom.low, rt));
@@ -788,10 +827,13 @@ function narrow(into: Declared, atom: Exclude<Shape, { shape: "and" }>, rt: RTyp
   const value = canonicalLiteral(atom.value, rt);
   if (atom.op === "=") return listed([atom.value]);
   if (value === null || atom.op === "!=") return;
-  // Bounds are inclusive (contracts: `Domain.range`), so a strict one is stated only where the type has a next value.
   if (atom.op === ">=") tighten("min", value);
   else if (atom.op === "<=") tighten("max", value);
-  else tighten(atom.op === ">" ? "min" : "max", beside(value, rt, atom.op === ">" ? 1 : -1));
+  else {
+    const stepped = beside(value, rt, atom.op === ">" ? 1 : -1);
+    if (stepped !== null) tighten(atom.op === ">" ? "min" : "max", stepped);
+    else tighten(atom.op === ">" ? "min" : "max", value, true);
+  }
 }
 
 /** The domain of a column: closed by its type, or declared by the recognised CHECKs on it and by annotation. */
@@ -807,9 +849,19 @@ export function domainOf(name: string, dtype: ChDtype, shapes: readonly Shape[] 
     found.sources.add("annotation");
   }
   const sources = (["constraint", "annotation"] as const).filter((source) => found.sources.has(source));
+  const range = found.min !== undefined || found.max !== undefined
+    ? {
+        standing: "declared" as const,
+        ...(found.min === undefined ? {} : { min: found.min }),
+        ...(found.max === undefined ? {} : { max: found.max }),
+        ...(found.min !== undefined && found.minExclusive ? { minExclusive: true } : {}),
+        ...(found.max !== undefined && found.maxExclusive ? { maxExclusive: true } : {}),
+      }
+    : undefined;
   return {
     ...(found.list ? { list: { standing: "declared", sources, values: found.list.map((value) => ({ value })) } } : {}),
-    ...(found.min !== undefined || found.max !== undefined ? { range: { standing: "declared", ...(found.min === undefined ? {} : { min: found.min }), ...(found.max === undefined ? {} : { max: found.max }) } } : {}),
+    ...(range ? { range } : {}),
+    ...(found.pattern !== undefined ? { pattern: { standing: "declared", regex: found.pattern, sources } } : {}),
   };
 }
 
@@ -1055,6 +1107,7 @@ function staticType(
   domain: Domain | undefined,
   used: Set<string>,
   observedValues?: readonly string[],
+  idBrand?: string,
 ): string {
   const hintStrings = (): readonly string[] => {
     const declared = domain?.list?.standing === "declared"
@@ -1080,7 +1133,10 @@ function staticType(
       case "decimal": return name("TDecimal");
       case "string": {
         const values = d === bare(dtype) ? hintStrings() : [];
-        return name(values.length && values.length <= MAX_SUGGESTIONS ? `TStr<${union(values)}>` : "TStr");
+        const brand = d === bare(dtype) ? idBrand : undefined;
+        const hintType = values.length && values.length <= MAX_SUGGESTIONS ? union(values) : undefined;
+        if (brand !== undefined) return name(`TStr<${hintType ?? "string"}, ${JSON.stringify(brand)}>`);
+        return name(hintType ? `TStr<${hintType}>` : "TStr");
       }
       case "date": return name("TDate");
       case "datetime": case "datetime64": return name("TTime");
@@ -1200,6 +1256,7 @@ function tableJsDoc(table: TableInfo): string {
 function domainPreview(column: ColumnInfo, observedValues?: readonly string[]): string | undefined {
   const base = bare(column.dtype);
   if (base.kind === "bool") return undefined;
+  const parts: string[] = [];
   const list = column.domain.list;
   let label: "closed" | "suggested" | "observed" | undefined;
   let rawValues: readonly (string | null)[] | undefined;
@@ -1213,17 +1270,31 @@ function domainPreview(column: ColumnInfo, observedValues?: readonly string[]): 
     label = "observed";
     rawValues = observedValues;
   }
-  if (!label || !rawValues?.length) return undefined;
-  const shown = rawValues
-    .slice(0, MAX_DOC_VALUES)
-    .map((v) => (v === null ? "NULL" : `'${escapeJsDocInline(v).replace(/'/g, "\\'")}'`))
-    .join(" | ");
-  const extra = rawValues.length - MAX_DOC_VALUES;
-  return extra > 0 ? `${label}: ${shown} | ... (+${extra} more)` : `${label}: ${shown}`;
+  if (label && rawValues?.length) {
+    const shown = rawValues
+      .slice(0, MAX_DOC_VALUES)
+      .map((v) => (v === null ? "NULL" : `'${escapeJsDocInline(v).replace(/'/g, "\\'")}'`))
+      .join(" | ");
+    const extra = rawValues.length - MAX_DOC_VALUES;
+    parts.push(extra > 0 ? `${label}: ${shown} | ... (+${extra} more)` : `${label}: ${shown}`);
+  }
+  if (column.domain.range) {
+    const r = column.domain.range;
+    const rText = r.minExclusive || r.maxExclusive
+      ? `${r.minExclusive ? "(" : "["}${r.min ?? ""}..${r.max ?? ""}${r.maxExclusive ? ")" : "]"}`
+      : `${r.min ?? ""}..${r.max ?? ""}`;
+    parts.push(`range: ${rText}`);
+  }
+  if (column.domain.pattern) {
+    parts.push(`pattern: /${escapeJsDocInline(column.domain.pattern.regex)}/`);
+  }
+  return parts.length ? parts.join(" · ") : undefined;
 }
 
-function columnJsDoc(column: ColumnInfo, observedValues?: readonly string[]): string {
+function columnJsDoc(column: ColumnInfo, observedValues?: readonly string[], idBrand?: string): string {
   const parts = [`\`${escapeJsDocInline(column.typeText)}\``];
+  if (idBrand && idBrand !== "*") parts.push(`scheme: ${escapeJsDocInline(idBrand)}`);
+  else if (idBrand === "*") parts.push("concordance bridge");
   const keyTags: string[] = [];
   if (column.keys.sorting) keyTags.push("sorting key");
   if (column.keys.primary) keyTags.push("primary key");
@@ -1235,6 +1306,17 @@ function columnJsDoc(column: ColumnInfo, observedValues?: readonly string[]): st
   if (preview) parts.push(preview);
   const lines = [parts.join(" · "), ...splitCommentLines(column.comment)];
   return formatJsDocBlock(lines, "      ");
+}
+
+function effectiveIdBrands(table: TableInfo): ReadonlyMap<string, string> {
+  const out = new Map<string, string>();
+  for (const roleSource of [table.roles.inferred, table.roles.annotated]) {
+    for (const [col, id] of roleSource.identifiers ?? []) {
+      if ("scheme" in id) out.set(col, id.scheme);
+      else out.delete(col);
+    }
+  }
+  return out;
 }
 
 /**
@@ -1264,10 +1346,13 @@ export function typesOf(
   }
   let hasSemantics = false;
   for (const table of snapshot.tables) {
+    const idBrands = effectiveIdBrands(table);
+    const isConcordance = table.roles.annotated.concordance === true;
     const columns = table.columns.map((column) => {
       const observed = obsByCol.get(`${table.database}\0${table.table}\0${column.name}`);
-      const line = `      readonly ${property(column.name)}: ${staticType(column.dtype, column.domain, used, observed)};`;
-      return docs ? `${columnJsDoc(column, observed)}\n${line}` : line;
+      const brand = idBrands.get(column.name) ?? (isConcordance ? "*" : undefined);
+      const line = `      readonly ${property(column.name)}: ${staticType(column.dtype, column.domain, used, observed, brand)};`;
+      return docs ? `${columnJsDoc(column, observed, brand)}\n${line}` : line;
     });
     const lines = databases.get(table.database) ?? [];
     databases.set(table.database, lines);

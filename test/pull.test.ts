@@ -20,7 +20,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
 import { ChdfError, catalog } from "../src/index.ts";
-import { STATEMENTS, constraintsOf, dictionaryOf, projectionsOf, shownConstraints, shownProjections, shownSkipIndexes, skipIndexesOf, snapshotOf, typesOf, viewMetaOf, type Pulled, type Row } from "../src/pull.ts";
+import { STATEMENTS, constraintsOf, dictionaryOf, domainOf, projectionsOf, recognise, shownConstraints, shownProjections, shownSkipIndexes, skipIndexesOf, snapshotOf, typesOf, viewMetaOf, type Pulled, type Row } from "../src/pull.ts";
 
 const column = (name: string, ordinal: number, type: string, key: boolean): Row => ({
   database: "r8", table: "accounts", name, ordinal: String(ordinal), type, comment: "", default_kind: "", sorting: key ? "1" : "0", primary: key ? "1" : "0", partition: "0", sampling: "0", compressed: "0",
@@ -918,6 +918,98 @@ test("§4.1, §4.4, §13 [fixture]: live ClickHouse pull extracts real View, inc
   assert.match(dts, /Refreshable Materialized View \(EVERY 1 HOUR, APPEND -> pull_view_rmv_live\.rmv_dst\)/);
   assert.match(dts, /Populated by RMV pull_view_rmv_live\.rmv_hourly \(EVERY 1 HOUR, APPEND\)/);
 });
+
+test("§4.2, §4.6, §8.5 [fixture]: pull extracts CHECK match() patterns, strict Float/Decimal bounds, inferred prefix identifiers, and nominal TStr/concordance types (#513)", () => {
+  const mkCol = (name: string, ordinal: number, type: string): Row => ({
+    database: "fin",
+    table: "loans",
+    name,
+    ordinal: String(ordinal),
+    type,
+    comment: "",
+    default_kind: "",
+    sorting: ordinal === 1 ? "1" : "0",
+    primary: ordinal === 1 ? "1" : "0",
+    partition: "0",
+    sampling: "0",
+    compressed: "0",
+  });
+  const ddl =
+    "CREATE TABLE fin.loans (fund_pretium_id String, raw_code String, rate_f Float64, rate_d Decimal(10, 4), CONSTRAINT fund_pat CHECK match(fund_pretium_id, '^fund:[a-z0-9_.-]+$'), CONSTRAINT rate_f_rng CHECK (rate_f > 0) AND (rate_f <= 0.25), CONSTRAINT rate_d_rng CHECK (rate_d > 0) AND (rate_d < 1)) ENGINE = MergeTree ORDER BY fund_pretium_id";
+  const parsed = [
+    recognise("match(fund_pretium_id, '^fund:[a-z0-9_.-]+$')"),
+    recognise("(rate_f > 0) AND (rate_f <= 0.25)"),
+    recognise("(rate_d > 0) AND (rate_d < 1)"),
+  ];
+  assert.ok(parsed.every((c) => c !== null), "every CHECK shape should be recognised");
+  assert.deepEqual(domainOf("fund_pretium_id", { kind: "string" }, [parsed[0]!]), {
+    pattern: { standing: "declared", regex: "^fund:[a-z0-9_.-]+$", sources: ["constraint"] },
+  });
+  assert.deepEqual(domainOf("rate_f", { kind: "float", bits: 64 }, [parsed[1]!]), {
+    range: { standing: "declared", min: "0", max: "0.25", minExclusive: true },
+  });
+  assert.deepEqual(domainOf("rate_d", { kind: "decimal", precision: 10, scale: 4 }, [parsed[2]!]), {
+    range: { standing: "declared", min: "0.0000", max: "1.0000", minExclusive: true, maxExclusive: true },
+  });
+
+  const snap = snapshotOf({
+    serverVersion: "26.8.47.5",
+    pulledAt: "2026-12-16T00:00:00Z",
+    tables: [
+      { database: "fin", name: "loans", engine: "MergeTree", sorting_key: "fund_pretium_id", primary_key: "fund_pretium_id", partition_key: "", sampling_key: "", comment: "", rows: "0", bytes: "0", definition: ddl },
+      {
+        database: "fin",
+        name: "identity_concordance",
+        engine: "MergeTree",
+        sorting_key: "canonical_id",
+        primary_key: "canonical_id",
+        partition_key: "",
+        sampling_key: "",
+        comment: "",
+        rows: "0",
+        bytes: "0",
+        definition: "CREATE TABLE fin.identity_concordance (canonical_id String, fund_pretium_id String) ENGINE = MergeTree ORDER BY canonical_id",
+      },
+    ],
+    columns: [
+      mkCol("fund_pretium_id", 1, "String"),
+      mkCol("raw_code", 2, "String"),
+      mkCol("rate_f", 3, "Float64"),
+      mkCol("rate_d", 4, "Decimal(10, 4)"),
+      { ...mkCol("canonical_id", 1, "String"), table: "identity_concordance" },
+      { ...mkCol("fund_pretium_id", 2, "String"), table: "identity_concordance", sorting: "0", primary: "0" },
+    ],
+    annotations: [
+      { database: "fin", table: "identity_concordance", roles: { concordance: true, identifiers: [["fund_pretium_id", { scheme: "fund" }]] } },
+    ],
+  });
+
+  const loansTbl = snap.tables.find((t) => t.table === "loans")!;
+  // Prefix regex ^fund:... infers identifier scheme "fund" cleanly into roles.inferred.identifiers:
+  assert.deepEqual(loansTbl.roles.inferred.identifiers, [["fund_pretium_id", { scheme: "fund" }]]);
+  const pulledCat = catalog(snap) as unknown as { db: Record<string, Record<string, { info(): { inferred: readonly { fact: string; columns: readonly string[] }[] } }>> };
+  assert.ok(pulledCat.db["fin"]!["loans"]!.info().inferred.some((f) => f.fact === "identifier" && f.columns[0] === "fund_pretium_id"));
+  assert.deepEqual(loansTbl.columns.find((c) => c.name === "rate_f")!.domain.range, { standing: "declared", min: "0", max: "0.25", minExclusive: true });
+  assert.deepEqual(loansTbl.columns.find((c) => c.name === "fund_pretium_id")!.domain.pattern, { standing: "declared", regex: "^fund:[a-z0-9_.-]+$", sources: ["constraint"] });
+
+  const dts = typesOf(snap, "FinCatalog", "../src/index.ts", { docs: true });
+  assert.match(dts, /readonly fund_pretium_id: ColType<TStr<string, "fund">, false>;/);
+  assert.match(dts, /readonly raw_code: ColType<TStr, false>;/);
+  assert.match(dts, /readonly canonical_id: ColType<TStr<string, "\*">, false>;/);
+  assert.match(dts, /\(0\.\.0\.25\]/);
+  assert.match(dts, /pattern: \/\^fund:/);
+
+  // Column-grant restriction still hides CHECK match() when the referenced column is unreadable (ruling 8a):
+  const hiddenSnap = snapshotOf({
+    serverVersion: "26.8.47.5",
+    pulledAt: "2026-12-16T00:00:00Z",
+    tables: [{ database: "fin", name: "loans", engine: "MergeTree", sorting_key: "raw_code", primary_key: "raw_code", partition_key: "", sampling_key: "", comment: "", rows: "0", bytes: "0", definition: ddl }],
+    columns: [mkCol("raw_code", 1, "String")],
+  });
+  assert.equal(hiddenSnap.tables[0]!.constraints.length, 0);
+  assert.equal(hiddenSnap.tables[0]!.roles.inferred.identifiers, undefined);
+});
+
 
 
 

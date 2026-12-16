@@ -265,6 +265,7 @@ const ROLE: Record<string, Type> = {
   appendOnly: flag,
   uniqueOrder: flag,
   uniqueKeys: flag,
+  concordance: flag,
   assumptions: { l: text, c: true },
 };
 /** A column has one measure, one dimension, and one identifier scheme: of two said of it, neither is the one meant. */
@@ -509,6 +510,12 @@ export const TABLES: readonly Record<string, Shape>[] = [
         }
       },
     ),
+    between: shape({ column: id, min: number, max: number }, { minExclusive: flag, maxExclusive: flag }, (made: { min: number; max: number; minExclusive?: boolean; maxExclusive?: boolean }) => {
+      if (made.min > made.max || (made.min === made.max && (made.minExclusive || made.maxExclusive))) {
+        refuse("between law bounds are empty or inverted");
+      }
+    }),
+    matches: shape({ column: id, pattern: text }),
   }),
   nodes({
     // A window over elapsed time on one column, or over a count of rows: the fields of the one, or of the other.

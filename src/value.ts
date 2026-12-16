@@ -243,6 +243,70 @@ export function canonical(value: unknown, rt: RType, what = "The column"): Canon
   }
 }
 
+function parseDecParts(text: string): { neg: boolean; whole: string; frac: string } | null {
+  const m = /^(-)?(\d+)(?:\.(\d+))?$/.exec(text.trim());
+  if (!m) return null;
+  const whole = m[2]!.replace(/^0+(?=\d)/, "");
+  const frac = (m[3] ?? "").replace(/0+$/, "");
+  const zero = whole === "0" && frac === "";
+  return { neg: !zero && Boolean(m[1]), whole, frac };
+}
+
+/** Exact order comparison of two canonical values of `rt`, or null if unordered / NaN. */
+export function compareCanonical(a: string, b: string, rt: RType): number | null {
+  try {
+    if (rt.kind === "int" || rt.kind === "date" || rt.kind === "time") {
+      const ba = BigInt(a);
+      const bb = BigInt(b);
+      return ba < bb ? -1 : ba > bb ? 1 : 0;
+    }
+    if (rt.kind === "decimal") {
+      const pa = parseDecParts(a);
+      const pb = parseDecParts(b);
+      if (!pa || !pb) return null;
+      if (pa.neg !== pb.neg) return pa.neg ? -1 : 1;
+      const sign = pa.neg ? -1 : 1;
+      if (pa.whole.length !== pb.whole.length) return (pa.whole.length < pb.whole.length ? -1 : 1) * sign;
+      if (pa.whole !== pb.whole) return (pa.whole < pb.whole ? -1 : 1) * sign;
+      const len = Math.max(pa.frac.length, pb.frac.length);
+      const fa = pa.frac.padEnd(len, "0");
+      const fb = pb.frac.padEnd(len, "0");
+      return fa === fb ? 0 : (fa < fb ? -1 : 1) * sign;
+    }
+    if (rt.kind === "float") {
+      const na = Number(a);
+      const nb = Number(b);
+      if (Number.isNaN(na) || Number.isNaN(nb)) return null;
+      return na < nb ? -1 : na > nb ? 1 : 0;
+    }
+    if (rt.kind === "string" || rt.kind === "uuid" || rt.kind === "ip") {
+      return a < b ? -1 : a > b ? 1 : 0;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Safely compile an RE2 pattern to a JS RegExp when syntax is compatible, returning undefined otherwise. */
+export function compileSafeRegex(pattern: string): RegExp | undefined {
+  let pat = pattern;
+  let flags = "";
+  const m = /^\(\?([ims-]+)\)/.exec(pat);
+  if (m) {
+    pat = pat.slice(m[0].length);
+    for (const ch of m[1]!) {
+      if (ch === "-") break;
+      if (ch === "i" || ch === "m" || ch === "s") flags += ch;
+    }
+  }
+  try {
+    return new RegExp(pat, flags);
+  } catch {
+    return undefined;
+  }
+}
+
 // ---- durations (spec §3.1 rule 4) ---------------------------------------------
 
 const SECOND = 10n ** 9n;

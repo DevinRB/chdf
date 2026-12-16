@@ -2991,6 +2991,89 @@ test("S20, S10, L8 [fixture]: (§5.7, decision 0159) toLocal().asofJoin() matche
   assert.equal(codeOf(() => loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: ["missing" as never, "r_rec"] })), "E-NAME");
 });
 
+test("§5.7, §8.3, L7 [fixture]: LocalFrame.expect proves filtered domain/regex laws, checks violations at runtime (Float/NaN/Decimal/Int/RE2), ignores NULLs, and tracks ledger (#513)", async () => {
+  const tblName = "local_expect_513";
+  db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  db.exec(`
+    CREATE TABLE default.${tblName} (
+      id Int64,
+      fund_id String,
+      opt_id Nullable(String),
+      rate_d Decimal(18, 4),
+      spread Nullable(Float64)
+    ) ENGINE = MergeTree ORDER BY id
+  `);
+  db.exec(`
+    INSERT INTO default.${tblName} VALUES
+      (1, 'fund:alpha-1', 'fund:ok', 0.0850, 0.05),
+      (2, 'fund:beta_2', NULL, 103801.6800, NULL),
+      (3, 'bad_code', 'bad_opt', 0.2500, nan),
+      (4, 'fund:zero', NULL, 0.0000, 0.25)
+  `);
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: ["default"] });
+  try {
+    const rawTbl = await (conn.db as any).default[tblName].collect();
+    const lf = toLocal(rawTbl) as any;
+
+    // Causal fails E-UNSUPPORTED-LOCAL; unproved without check/assume fails E-LAW; check+assume fails E-TYPE:
+    assert.equal(codeOf(() => lf.expect(law.causal())), "E-UNSUPPORTED-LOCAL");
+    assert.equal(codeOf(() => lf.expect(law.between("rate_d", 0, 0.25, { minExclusive: true }))), "E-LAW");
+    assert.equal(codeOf(() => lf.expect(law.matches("fund_id", "^fund:[a-z0-9_.-]+$"))), "E-LAW");
+    assert.equal(codeOf(() => lf.expect(law.between("rate_d", 0, 0.25), { check: true, assume: true })), "E-TYPE");
+
+    // Static proofs via upstream filter / distinct / non-nullable columns pass cleanly without runtime check:
+    const proved = lf
+      .filter((r: any) => r.id.ge(1).and(r.id.le(10)).and(r.fund_id.matches("^fund:[a-z0-9_.-]+$")))
+      .distinct()
+      .expect(law.between("id", 1, 10))
+      .expect(law.matches("fund_id", "^fund:[a-z0-9_.-]+$"))
+      .expect(law.notNull("fund_id"))
+      .expect(law.unique("id", "fund_id", "opt_id", "rate_d", "spread"))
+      .collect();
+    assert.equal(proved.meta.ledger.laws.length, 4);
+    assert.ok(proved.meta.ledger.laws.every((l: { verdict: string }) => l.verdict === "proved"));
+    assert.deepEqual(proved.meta.ledger.entries, []);
+
+    // { check: true } rejects out-of-range Decimal (103801.6800), inclusive-0 when minExclusive, NaN Float64, and non-matching String:
+    assert.equal(codeOf(() => lf.expect(law.between("rate_d", 0, 0.25, { minExclusive: true }), { check: true }).collect()), "E-LAW");
+    assert.equal(codeOf(() => lf.filter((r: any) => r.id.ne(2)).expect(law.between("rate_d", 0, 0.25, { minExclusive: true }), { check: true }).collect()), "E-LAW"); // id=4 has 0.0000
+    assert.equal(codeOf(() => lf.expect(law.between("spread", 0, 0.25, { minExclusive: true }), { check: true }).collect()), "E-LAW"); // id=3 has NaN
+    assert.equal(codeOf(() => lf.expect(law.matches("fund_id", "^fund:[a-z0-9_.-]+$"), { check: true }).collect()), "E-LAW"); // id=3 has bad_code
+    assert.equal(codeOf(() => lf.expect(law.notNull("spread"), { check: true }).collect()), "E-LAW"); // id=2 has NULL
+
+    // Filtering out bad rows lets checked laws pass even when Nullable columns hold NULL (NULL is allowed by between/matches!):
+    const clean = lf
+      .filter((r: any) => r.id.isIn([1, 4]).and(r.fund_id.matches("^fund:[a-z0-9_.-]+$")))
+      .filter((r: any) => r.id.eq(1))
+      .expect(law.between("rate_d", 0, 0.25, { minExclusive: true }), { check: true })
+      .expect(law.between("spread", 0, 0.25, { minExclusive: true }), { check: true })
+      .expect(law.matches("opt_id", "^fund:[a-z]+$"), { check: true })
+      .expect(law.matches("fund_id", "^fund:[a-z0-9_.-]+$"), { check: true })
+      .collect();
+    assert.equal(clean.numRows, 1);
+    assert.ok(clean.meta.ledger.laws.every((l: { pending?: boolean }) => !l.pending));
+    assert.deepEqual(clean.meta.ledger.laws.map((l: { verdict: string }) => l.verdict), ["checked", "checked", "checked", "proved"]);
+
+    // NULL row on Nullable column passes both law.between and law.matches under { check: true }:
+    const nullPasses = lf
+      .filter((r: any) => r.id.eq(4))
+      .assign((r: any) => ({ opt_null: r.opt_id }))
+      .expect(law.matches("opt_null", "^never-matches$"), { check: true })
+      .expect(law.between("spread", 0, 0.25, { minExclusive: true }), { check: true })
+      .collect();
+    assert.equal(nullPasses.numRows, 1);
+
+    // { assume: true } records assumed ledger entries without executing row checks:
+    const assumed = lf.expect(law.between("rate_d", 0, 0.25, { minExclusive: true }), { assume: true }).collect();
+    assert.equal(assumed.numRows, 4);
+    assert.equal(assumed.meta.ledger.entries.length, 1);
+    assert.equal(assumed.meta.ledger.entries[0]!.verdict, "assumed");
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  }
+});
+
 
 
 

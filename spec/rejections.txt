@@ -143,3 +143,15 @@ TS2353  semiJoin does not accept recordedAt: "later"
 TS2322  invalid left recordedAt column in asofJoin tuple
 TS2322  invalid right recordedAt column in asofJoin cutoff
 TS2322  invalid cutoff expression type in asofJoin recordedAt
+TS2769  cannot compare differing nominal entity-ID brands
+TS2769  cannot test inequality across differing nominal entity-ID brands
+TS2769  cannot compare branded entity ID directly with unbranded String column
+TS2769  cannot test inequality between branded entity ID and unbranded String column
+TS2322  isIn on branded String rejects non-string values
+TS2345  cannot join differing nominal entity-ID brands
+TS2345  cannot semiJoin differing nominal entity-ID brands
+TS2345  cannot join branded entity ID directly to unbranded String column without concordance
+TS2345  cannot antiJoin branded entity ID to unbranded String column without concordance
+TS2353  cannot asofJoin differing nominal entity-ID brands
+TS2345  law.between requires a string column name
+TS2345  law.matches requires a string regex pattern

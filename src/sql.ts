@@ -45,6 +45,7 @@ export interface PendingCheckSpec {
   readonly source: PlanNode;
   readonly laws: readonly Law[];
   readonly ignoreNullKeys?: boolean;
+  readonly cols?: readonly Col[];
 }
 
 /** One compiled runtime check query (`sql().checks`). */
