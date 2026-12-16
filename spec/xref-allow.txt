@@ -139,3 +139,9 @@ toYear
 toMonth
 intDiv
 session_timezone
+# ClickHouse lowering functions cited in spec/spec.md §5.3 (decision 0158).
+argMaxOrNull
+argMinOrNull
+argMaxOrNullIf
+argMinOrNullIf
+

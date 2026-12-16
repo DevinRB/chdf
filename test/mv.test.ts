@@ -579,3 +579,11 @@ test("§5.1, §12.5 [fixture]: synthesizeMv rejects scalar subquery() with E-CAP
     .agg((r) => ({ s: r.v.sum() }));
   assert.equal(refusal(() => synthesizeMv(q)).code, "E-CAPABILITY");
 });
+
+test("§5.3, §12.5 [fixture]: synthesizeMv rejects argMax/argMin with E-CAPABILITY (#511)", () => {
+  const tbl = tableRef("mkt", "mv_arg_t", { k: t.String, ts: t.UInt32, v: t.Int64 });
+  const qMax = tbl.groupBy("k", { dropNull: true }).agg((r) => ({ m: r.v.argMax(r.ts) }));
+  const qMin = tbl.groupBy("k", { dropNull: true }).agg((r) => ({ m: r.v.argMin([r.k, r.ts]) }));
+  assert.equal(refusal(() => synthesizeMv(qMax)).code, "E-CAPABILITY");
+  assert.equal(refusal(() => synthesizeMv(qMin)).code, "E-CAPABILITY");
+});

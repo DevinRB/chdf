@@ -2425,6 +2425,68 @@ class Machine {
           },
         };
       }
+      case "argMax": case "argMin": {
+        if (node.distinct) return refuse(`${node.kernel} with distinct, which does not compile (spec §5.3)`);
+        const keys = node.args.slice(1).map((k) => this.prepare(k, cols));
+        if (!keys.length) return refuse(`${node.kernel} without key arguments`);
+        for (const k of keys) {
+          if (/^(array|map|tuple|json|opaque)$/.test(k.ty.kind)) return refuse(`${node.kernel} by ${k.ty.text}`);
+        }
+        const singleKey = keys.length === 1;
+        const maximize = node.kernel === "argMax";
+        const cmpKey = (a: Value, b: Value, kty: Ty): number => {
+          if (a === null || b === null) {
+            if (a === null && b === null) return 0;
+            return a !== null ? 1 : -1;
+          }
+          if (kty.kind === "float") {
+            const an = Number.isNaN(a as number);
+            const bn = Number.isNaN(b as number);
+            if (an || bn) {
+              if (an && bn) return 0;
+              return !an ? 1 : -1;
+            }
+          }
+          const c = this.#order(a, b, kty);
+          return maximize ? c : -c;
+        };
+        const compare = (a: readonly Value[], b: readonly Value[]): number => {
+          for (let i = 0; i < keys.length; i++) {
+            const c = cmpKey(a[i]!, b[i]!, keys[i]!.ty);
+            if (c !== 0) return c;
+          }
+          return 0;
+        };
+        return {
+          ty: ty.kind === "array" || ty.kind === "map" ? ty : orNull(ty),
+          at: (_, group) => {
+            const rows = matching(group);
+            let best: { readonly val: Exclude<Value, null>; readonly ks: readonly Value[] } | undefined;
+            let tiedDiff = false;
+            for (const row of rows) {
+              const val = arg.at(row, null);
+              if (val === null) continue;
+              const ks = keys.map((k) => k.at(row, null));
+              if (ks.some((k) => k === null)) continue;
+              if (singleKey && ks[0] === null) continue;
+              if (!best) {
+                best = { val, ks };
+                continue;
+              }
+              const c = compare(ks, best.ks);
+              if (c > 0) {
+                best = { val, ks };
+                tiedDiff = false;
+              } else if (c === 0 && this.#identity(val) !== this.#identity(best.val)) {
+                tiedDiff = true;
+              }
+            }
+            if (!best) return ty.kind === "array" || ty.kind === "map" ? [] : null;
+            if (tiedDiff) this.indeterminate.add("order-ties");
+            return best.val;
+          },
+        };
+      }
       default: return refuse(`the reference interpreter does not know the kernel ${String(node.kernel)}`);
     }
   }

@@ -259,6 +259,8 @@
 + wavg(price, qty)
 + first(price)
 + last(price)
++ argMax(price, ts)
++ argMin(price, series_id = 'DGS10', ts)
 + count + sum
 - abs(x)
 - lower(name)

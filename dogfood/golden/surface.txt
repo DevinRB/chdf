@@ -150,6 +150,8 @@ compiles  CommonKernels.count
 compiles  CommonKernels.nunique
 compiles  CommonKernels.first
 compiles  CommonKernels.last
+compiles  CommonKernels.argMax
+compiles  CommonKernels.argMin
 compiles  CommonKernels.shift
 compiles  OrderKernels.min
 compiles  OrderKernels.max

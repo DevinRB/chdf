@@ -178,7 +178,7 @@ test("§14: guide() dynamically reflects changes to every spec/data/ JSON file",
       { name: "verbs.json", from: '"name": "distinct"', to: '"name": "unique"', gone: "distinct: same; order none.", there: "unique: same; order none." },
       { name: "errors.json", from: "Use one of the values allowed by the column's type.", to: "Pick a listed value.", gone: "Fix: Use one of the values allowed by the column's type.", there: "E-VALUE. A literal or bound parameter outside a closed domain (S25). Fix: Pick a listed value." },
       { name: "rules.json", from: "NULL is a group key and forms a group", to: "NULL is a group key", gone: "S5. NULL is a group key and forms a group", there: "S5. NULL is a group key, unless" },
-      { name: "types.json", from: '"uuid": ["as", ', to: '"uuid": ["as", "between", ', gone: "uuid, ip: nothing more", there: "uuid: between" },
+      { name: "types.json", from: '"uuid": ["argMax", ', to: '"uuid": ["argMax", "between", ', gone: "uuid, ip: nothing more", there: "uuid: between" },
       { name: "signatures.json", from: `"version": "${(JSON.parse(read("package.json")) as { version: string }).version}"`, to: '"version": "9.9.9"', gone: `chdf v${(JSON.parse(read("package.json")) as { version: string }).version}`, there: "chdf v9.9.9" },
       { name: "docs.json", from: "Weighted average `sum(x * w) / sum(w)` over rows where both value and weight are non-NULL.", to: "Custom weighted mean test.", gone: "Weighted average `sum(x * w) / sum(w)`", there: "Custom weighted mean test." },
     ];

@@ -108,6 +108,79 @@ function canonicalRows(table: Table): string[][] {
   return out;
 }
 
+test("S2, S3, S4, L9 [fixture]: (§5.3, §5.7) toLocal() executes argMax/argMin (single, priority tuple, .where(), NULL/NaN/empty, Array/Map/Decimal/Bool, windows) identically to ClickHouse (#511)", async () => {
+  db.exec("DROP TABLE IF EXISTS default.local_argmax_t");
+  db.exec(`
+    CREATE TABLE default.local_argmax_t (
+      grp String,
+      series Nullable(String),
+      as_of Nullable(Date32),
+      ingested DateTime64(3, 'UTC'),
+      seq Int32,
+      wt Nullable(Float64),
+      amt Nullable(Decimal(18, 4)),
+      flag Bool,
+      tags Array(Int32),
+      meta Map(String, Int32)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.local_argmax_t VALUES
+      ('g1', 'DGS5',  '2026-01-01', '2026-01-01 00:00:00.000', 1, 1.0,  '4.1000', true,  [1, 2], map('a', 1)),
+      ('g1', 'DGS10', '2026-01-02', '2026-01-01 01:00:00.000', 2, 3.0,  '4.2500', false, [3],    map('b', 2)),
+      ('g1', 'DGS10', NULL,         '2026-01-01 02:00:00.000', 3, nan,  '4.3500', true,  [4],    map('c', 3)),
+      ('g1', NULL,    '2026-01-04', '2026-01-01 03:00:00.000', 4, 2.0,  NULL,     false, [],     map()),
+      ('g2', 'DGS10', NULL,         '2026-01-01 00:00:00.000', 5, nan,  '5.0000', true,  [9],    map('z', 9)),
+      ('g3', 'DGS5',  NULL,         '2026-01-01 00:00:00.000', 6, NULL, NULL,     false, [],     map())
+  `);
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  const ref = tableRef("default", "local_argmax_t", {
+    grp: t.String,
+    series: t.Nullable(t.String),
+    as_of: t.Nullable(t.Date32),
+    ingested: t.DateTime64(3, "UTC"),
+    seq: t.Int32,
+    wt: t.Nullable(t.Float64),
+    amt: t.Nullable(t.Decimal(18, 4)),
+    flag: t.Bool,
+    tags: t.Array(t.Int32),
+    meta: t.Map(t.String, t.Int32),
+  });
+  const remote = conn.attach(ref);
+  const local = toLocal(await remote.collect());
+
+  const runAgg = (f: typeof remote | typeof local) =>
+    (f as typeof remote)
+      .groupBy("grp")
+      .agg((r) => ({
+        by_date: r.amt.argMax(r.as_of),
+        min_by_date: r.amt.argMin(r.as_of),
+        where_mx: r.amt.argMax(r.ingested).where(r.flag),
+        prio_mx: r.amt.argMax([r.series.eq("DGS10"), r.ingested]),
+        prio_null_mx: r.amt.argMax([r.as_of, r.seq]),
+        prio_null_mn: r.amt.argMin([r.as_of, r.seq]),
+        prio_nan_mx: r.amt.argMax([r.wt, r.seq]),
+        prio_nan_mn: r.amt.argMin([r.wt, r.seq]),
+        all_null_mn: r.amt.argMin([r.as_of, r.seq]).where(r.seq.eq(3)),
+        flag_mx: r.flag.argMax(r.ingested),
+        tags_empty: r.tags.argMax(r.seq).where(r.seq.gt(99)),
+        meta_empty: r.meta.argMin(r.seq).where(r.seq.gt(99)),
+      }))
+      .sortBy("grp");
+
+  const sqlAgg = await runAgg(remote).collect();
+  const locAgg = await runAgg(local).collect();
+  assert.deepEqual(canonicalRows(locAgg), canonicalRows(sqlAgg));
+
+  const addWin = <R extends { amt: typeof remote.c.amt; as_of: typeof remote.c.as_of; seq: typeof remote.c.seq; grp: typeof remote.c.grp }>(r: R) => ({
+    w_mx: r.amt.argMax([r.as_of, r.seq]).over({ by: r.grp }),
+    w_cum: r.amt.argMin(r.seq).cum({ by: r.grp, orderBy: ["seq"] }),
+  });
+  const winLocal = local.assign(addWin).select("seq", "w_mx", "w_cum").sortBy("seq");
+  const winRemote = remote.expect(law.unique("grp", "seq"), { assume: true }).assign(addWin).select("seq", "w_mx", "w_cum").sortBy("seq");
+  assert.deepEqual(canonicalRows(await winLocal.collect()), canonicalRows(await winRemote.collect()));
+});
+
 const tableName = "local_parity_t";
 db.exec(`DROP TABLE IF EXISTS default.${tableName}`);
 db.exec(`

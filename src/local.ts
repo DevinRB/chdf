@@ -135,6 +135,8 @@ const ALLOWED_KERNELS = /* @__PURE__ */ new Set([
   "quantile",
   "first",
   "last",
+  "argMax",
+  "argMin",
   "std",
   "var",
   "cov",
@@ -1162,6 +1164,15 @@ function inferAggResultCol(name: string, node: Extract<Node, { kind: "agg" }>, c
       const argText = argCol ? argCol.info.typeText : dtypeToText(argBase);
       return isCompositeBase(argBase) ? Object.freeze({ name, typeText: argText, dtype: argBase }) : makeNullableCol(name, argBase, argText);
     }
+    case "argMax":
+    case "argMin": {
+      const argCol = node.args[0]?.kind === "col" ? cols.find((c) => c.info.name === (node.args[0] as { name: string }).name) : undefined;
+      const argBase = argCol ? argCol.base : inferNodeBase(node.args[0]!, cols);
+      const argText = argCol ? argCol.info.typeText : dtypeToText(argBase);
+      return argBase.kind === "array" || argBase.kind === "map"
+        ? Object.freeze({ name, typeText: argText, dtype: argBase })
+        : makeNullableCol(name, argBase, argText);
+    }
     case "sum": {
       const argBase = inferNodeBase(node.args[0]!, cols);
       let sumDtype: ChDtype;
@@ -2086,6 +2097,47 @@ function evalAggNode(
           return 0;
         });
         return node.kernel === "first" ? seen[0]!.val : seen[seen.length - 1]!.val;
+      }
+      case "argMax":
+      case "argMin": {
+        const argBase = inferNodeBase(node.args[0]!, data.cols);
+        const keyExprs = node.args.slice(1);
+        const singleKey = keyExprs.length === 1;
+        const maximize = node.kernel === "argMax";
+        let best: { readonly val: TypedVal; readonly keys: readonly TypedVal[] } | undefined;
+        const beats = (a: readonly TypedVal[], b: readonly TypedVal[]): boolean => {
+          for (let i = 0; i < a.length; i++) {
+            const av = a[i]!.v;
+            const bv = b[i]!.v;
+            const base = a[i]!.base;
+            if (av === null || bv === null) {
+              if (av === null && bv === null) continue;
+              return av !== null;
+            }
+            if (base.kind === "float") {
+              const an = Number.isNaN(av as number);
+              const bn = Number.isNaN(bv as number);
+              if (an || bn) {
+                if (an && bn) continue;
+                return !an;
+              }
+            }
+            const c = compareNonNull(av, base, bv, base, true);
+            if (c !== 0) return maximize ? c > 0 : c < 0;
+          }
+          return false;
+        };
+        for (const r of matching) {
+          const val = evalRowExpr(node.args[0]!, r, data, colIndex, undefined, winCache);
+          if (val.v === null) continue;
+          const ks = keyExprs.map((kExpr) => evalRowExpr(kExpr, r, data, colIndex, undefined, winCache));
+          if (singleKey ? ks[0]!.v === null : ks.some((k) => k.v === null)) continue;
+          if (!best || beats(ks, best.keys)) best = { val, keys: ks };
+        }
+        if (!best) {
+          return { v: argBase.kind === "array" || argBase.kind === "map" ? defaultValueForDtype(argBase) : null, base: argBase };
+        }
+        return best.val;
       }
       case "mean": {
         const argBase = inferNodeBase(node.args[0]!, data.cols);

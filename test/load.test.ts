@@ -600,7 +600,7 @@ const NOT_NESTED: Readonly<Record<string, string>> = {
   keys: "an array of a map's keys, and an array has no keys",
   asc: "a sort key spec for sortBy/orderBy, not an expression",
   desc: "a sort key spec for sortBy/orderBy, not an expression",
-  ...Object.fromEntries(["corr", "count", "cov", "ewm", "first", "last", "max", "mean", "median", "min", "nunique", "quantile", "std", "sum", "sumOrNull", "var", "wavg"].map((name) => [name, "a reduction, whose argument is a row expression and not a reduction (S4)"])),
+  ...Object.fromEntries(["argMax", "argMin", "corr", "count", "cov", "ewm", "first", "last", "max", "mean", "median", "min", "nunique", "quantile", "std", "sum", "sumOrNull", "var", "wavg"].map((name) => [name, "a reduction, whose argument is a row expression and not a reduction (S4)"])),
 };
 
 test("L13 [fixture]: nested row operators grow generated SQL linearly in nesting depth", async () => {
@@ -1074,4 +1074,40 @@ test("§8.1, §8.3, L11 [fixture]: loadPlan validates Roles.concordance, law.bet
   assert.equal(outcome(missingMatchPattern, SAFE), "E-IR");
 });
 
+test("L11 [fixture]: loadPlan validates argMax/argMin arity, rejects distinct and non-comparable keys, and round-trips canonical IR (#511)", () => {
+  const quotes = chdf.tableRef("market", "quotes_load_511", {
+    sym: t.String,
+    series: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    val: t.Nullable(t.Decimal(18, 4)),
+    tags: t.Array(t.String),
+  });
+  const q = quotes.groupBy("sym").agg((r) => ({
+    one: r.val.argMax(r.ts).where(r.val.gt(0)),
+    two: r.val.argMin([r.series.eq("DGS10"), r.ts]),
+  }));
+  const bytes = canonicalize(q.toIR());
+  const loaded = loadPlan(bytes, SAFE);
+  assert.equal(canonicalize(loaded), bytes);
+  assert.equal(planHash(loaded), planHash(q.toIR()));
+  const srcMap = new Map([[sourceKey("market", "quotes_load_511"), (quotes as unknown as { cols: readonly Col[] }).cols]]);
+  assert.deepEqual(compile(loaded.root as never, srcMap, new Map()), q.sql() as unknown);
+
+  // < 2 args in agg node fails loadPlan with E-IR.
+  const tooFew = JSON.parse(bytes);
+  tooFew.root.measures[0][1].args = [{ kind: "col", name: "val" }];
+  assert.equal(outcome(tooFew, SAFE), "E-IR");
+
+  // distinct: true on argMax/argMin compiles to E-COMBO (rejected by pass 1 even on raw IR).
+  const badDistinct = JSON.parse(bytes);
+  badDistinct.root.measures[0][1].distinct = true;
+  const loadedDist = loadPlan(badDistinct, SAFE);
+  assert.throws(() => compile(loadedDist.root as never, srcMap, new Map()), (e: ChdfError) => e.code === "E-COMBO");
+
+  // Non-comparable key in IR fails compile with E-TYPE.
+  const badKey = JSON.parse(bytes);
+  badKey.root.measures[0][1].args[1] = { kind: "col", name: "tags" };
+  const loadedKey = loadPlan(badKey, SAFE);
+  assert.throws(() => compile(loadedKey.root as never, srcMap, new Map()), (e: ChdfError) => e.code === "E-TYPE");
+});
 

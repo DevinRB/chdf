@@ -54,7 +54,7 @@ const NOT_BUILT: Readonly<Record<string, () => unknown>> = {};
 test("L12, L12/time [property]: generated role propagations match spec/data/verbs.json and report every dropped role once at the dropping verb", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
   // The oracle was written against these words. When a cell of the table changes, update test/roles.ts first, then re-pin this hash.
-  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "4739e04b68170bfaf8acdbf72c23b8fc", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
+  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "31172f09f1f0f918221328be986aaa53", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
 
   const reached: Record<string, number> = {};
   // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.
@@ -1204,6 +1204,35 @@ test("§8.1, L12 [fixture]: Roles.concordance survives row-preserving transforms
   assert.equal(overlay.annotations![0]!.roles.concordance, true);
   const loaded = rolesOf(read(bytes(fConc)), mkConcSnap());
   assert.equal(loaded.roles.concordance, true);
+});
+
+test("§8.1, L12 [fixture]: argMax/argMin admit additive, ratio, snapshot, and nonAdditive measures without E-ROLE and preserve snapshot roles on entityKey groups (#511)", () => {
+  const frame = trades({
+    entityKeys: ["sym", "acct"],
+    eventTime: "ts",
+    tieBreakSeq: "seq",
+    measures: [
+      ["qty", { kind: "additive", unit: "shares" }],
+      ["fee", { kind: "additive", unit: "usd" }],
+      ["bal", { kind: "snapshot", entityKey: ["acct"] }],
+      ["px", { kind: "ratio", numerator: "fee", denominator: "qty" }],
+      ["tags", { kind: "nonAdditive" }],
+    ],
+  });
+
+  // All 4 measure kinds admit argMax/argMin without E-ROLE; snapshot preserves role when grouped by entityKey.
+  const keptSnap = (frame as any).groupBy("acct").agg((r: any) => ({
+    q: r.qty.argMax(r.ts),
+    b: r.bal.argMax([r.ts, r.seq]).where(r.bal.gt(0)),
+    p: r.px.argMin(r.ts),
+    rt: r.tags.argMax(r.ts),
+  }));
+  assert.deepEqual(keptSnap.roles().roles.measures, [["b", { kind: "snapshot", entityKey: ["acct"] }]]);
+
+  // Without entityKey in group keys, snapshot measure is dropped cleanly with reason rather than throwing E-ROLE.
+  const droppedSnap = (frame as any).groupBy("sym").agg((r: any) => ({ b: r.bal.argMax(r.ts) }));
+  assert.equal(droppedSnap.roles().roles.measures, undefined);
+  assert.ok(droppedSnap.roles().dropped.some((d: { role: string; column?: string }) => d.role === "measures" && d.column === "bal"));
 });
 
 

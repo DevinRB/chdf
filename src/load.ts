@@ -473,8 +473,9 @@ export const TABLES: readonly Record<string, Shape>[] = [
         const [args, ...options] = KERNELS[made.kernel].split(" ");
         const p = made.options.p;
         const level = Number(p);
+        const minArgs = args!.endsWith("+") ? Number(args!.slice(0, -1)) : undefined;
         if (
-          (made.args.length !== Number(args) && (made.kernel !== "count" || made.args.length)) ||
+          (minArgs !== undefined ? made.args.length < minArgs : made.args.length !== Number(args) && (made.kernel !== "count" || made.args.length)) ||
           Object.keys(made.options).some((option) => !options.includes(option) && !options.includes(`${option}!`)) ||
           options.some((option) => option.endsWith("!") && !Object.hasOwn(made.options, option.slice(0, -1))) ||
           (p !== undefined && !(String(level) === p && level >= 0 && level <= 1))

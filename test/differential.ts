@@ -636,7 +636,10 @@ function expressions(c: Case): X[] {
     if (x.x === "lambda") walk(x.on), walk(x.body);
     if (x.x === "call") {
       walk(x.on);
-      for (const arg of x.args) if ("x" in arg) walk(arg);
+      for (const arg of x.args) {
+        if ("x" in arg) walk(arg);
+        else if ("tuple" in arg) for (const el of arg.tuple) walk(el);
+      }
     }
   };
   // Down the right side of each join too, which is a chain of its own and can be a join.

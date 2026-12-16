@@ -1,0 +1,19 @@
+-- workflow-latest-outcome: Per workflow, what are its latest conclusion, latest non-zero duration, earliest successful duration, and preferred push run ID in one scan?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .groupBy(workflow: workflow).agg(latest_conclusion: conclusion.argMax([created_at, id]), latest_nonzero_s: duration_s.argMax([created_at, id]).where(duration_s.gt(0:UInt32)), preferred_run_id: id.argMax([event.eq('push':String), created_at, id]), earliest_success_s: duration_s.argMin(id).where(conclusion.eq('success':String)))
+--     .sortBy(workflow.asc())
+-- plan d607202c724e0f90c0000abf10edaac5
+SELECT _chdf_0.`workflow` AS `workflow`, argMaxOrNull(_chdf_0.`conclusion`, tuple(_chdf_0.`created_at`, _chdf_0.`id`)) AS `latest_conclusion`, argMaxOrNullIf(_chdf_0.`duration_s`, tuple(_chdf_0.`created_at`, _chdf_0.`id`), (_chdf_0.`duration_s` > {_chdf_p1:UInt32})) AS `latest_nonzero_s`, argMaxOrNull(_chdf_0.`id`, tuple((_chdf_0.`event` = {_chdf_p2:String}), _chdf_0.`created_at`, _chdf_0.`id`)) AS `preferred_run_id`, argMinOrNullIf(_chdf_0.`duration_s`, _chdf_0.`id`, (_chdf_0.`conclusion` = {_chdf_p3:String})) AS `earliest_success_s` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 UInt32 = "0"
+-- _chdf_p2 String = "push"
+-- _chdf_p3 String = "success"
+-- on the fixture:
+--   workflow	latest_conclusion	latest_nonzero_s	preferred_run_id	earliest_success_s
+--   ci	success	49	102	48
+--   dependabot-updates	success	53	109	55
+--   dogfood	success	34	106	30

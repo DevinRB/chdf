@@ -202,12 +202,13 @@ function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set())
     }
     case "agg": {
       const [receiver, ...rest] = node["args"] as Json[];
+      const tupleBy = (node["kernel"] === "argMax" || node["kernel"] === "argMin") && rest.length > 1;
       const made =
         node["kernel"] === "nthValue"
           ? `nthValue(${args(...(node["args"] as Json[]).map((part) => ex(part)), options(node["options"] as Obj, d))})`
           : receiver === undefined
             ? `${node["kernel"]}(${options(node["options"] as Obj, d)})`
-            : `${ex(receiver)}.${node["kernel"]}(${args(...rest.map((part) => ex(part)), options(node["options"] as Obj, d))})`;
+            : `${ex(receiver)}.${node["kernel"]}(${args(...(tupleBy ? [`[${rest.map((part) => ex(part)).join(", ")}]`] : rest.map((part) => ex(part))), options(node["options"] as Obj, d))})`;
       return `${made}${node["where"] !== null ? `.where(${ex(node["where"]!)})` : ""}${node["distinct"] ? ".distinct()" : ""}`;
     }
     case "window": return `${ex(node["body"]!)}.window(${ex(node["scope"]!)})`;
@@ -561,7 +562,12 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
     // A rank is a call of its own, not a method (decision 0073).
     if (Object.hasOwn(KERNELS, method) && !RANKED.test(method)) {
       const positionals = given.filter((arg) => arg.name === undefined);
-      return { kind: "agg", kernel: method, args: [node, ...positionals.map((arg) => json(arg.value))], options: record(given.filter((arg) => arg.name !== undefined), method), where: null, distinct: false };
+      const rawArgs = positionals.map((arg) => json(arg.value));
+      const parsedArgs =
+        (method === "argMax" || method === "argMin") && rawArgs.length === 1 && Array.isArray(rawArgs[0])
+          ? rawArgs[0]
+          : rawArgs;
+      return { kind: "agg", kernel: method, args: [node, ...parsedArgs], options: record(given.filter((arg) => arg.name !== undefined), method), where: null, distinct: false };
     }
     switch (method) {
       case "where": return isObj(node) && node["kind"] === "agg" ? { ...node, where: one() } : refuse("where() can only be applied to an aggregate reduction");

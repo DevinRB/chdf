@@ -47,7 +47,7 @@ const INT64_MAX = 9_223_372_036_854_775_807n;
 const INT128_MAX = (1n << 127n) - 1n;
 const durationText = (d: Duration): string => (d.kind === "calendar" ? `${d.months}mo` : `${d.ns}ns`);
 /** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
-const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg|first|last|ewm|rowNumber|rank|denseRank|ntile|percentRank|cumeDist|nthValue)$/;
+const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg|first|last|argMax|argMin|ewm|rowNumber|rank|denseRank|ntile|percentRank|cumeDist|nthValue)$/;
 /** The options a lowered kernel may carry (including `approx` on nunique and quantile, S11). */
 const OPTIONS = /^(p|ddof|minCount|n|orderBy|halflife|approx)$/;
 /**
@@ -1091,7 +1091,8 @@ class Binder {
       case "agg": {
         // The condition first: it is written first.
         const where = node.where && this.#at(["where"], () => this.ex(node.where!, c, true));
-        const [arg, other] = node.args.map((part, i) => this.#at(["args", i], () => ex(part)));
+        const boundArgs = node.args.map((part, i) => this.#at(["args", i], () => ex(part)));
+        const [arg, other] = boundArgs;
         const { p, ddof, minCount, n, orderBy, halflife, approx } = node.options;
         // An order, where one was written: it is held to the frame's uniqueness evidence before any lowering is (S1).
         const order = orderBy && { orderBy: orderBy.map((key, i) => ({ by: this.#at(["options", "orderBy", i, "expr"], () => ex(key.expr)), dir: key.dir, nulls: key.nulls, ...(key.collate === undefined ? {} : { collate: key.collate }) })) };
@@ -1107,6 +1108,7 @@ class Binder {
           : RANKED.test(node.kernel) ? ranking(node.kernel as "rank", order)
           : !arg ? count()
           : node.kernel === "first" || node.kernel === "last" ? arg[node.kernel](order)
+          : node.kernel === "argMax" || node.kernel === "argMin" ? arg[node.kernel](boundArgs.length === 2 ? boundArgs[1]! : boundArgs.slice(1))
           : node.kernel === "ewm" ? arg.ewm({ halflife: halflife && "rows" in halflife ? { rows: halflife.rows } : `${halflife!.ns}ns`, ...order })
           : node.kernel === "quantile" ? arg.quantile(Number(p), approx ? { approx } : undefined)
           : node.kernel === "nunique" ? arg.nunique(approx ? { approx } : undefined)

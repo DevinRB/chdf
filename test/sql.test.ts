@@ -50,6 +50,60 @@ test("golden: sort is explicit about NULLs, last by default in both directions (
   assert.match(q.sql, /ORDER BY _chdf_0\.`fee` DESC NULLS LAST, _chdf_0\.`symbol` ASC NULLS LAST LIMIT 3 OFFSET 1$/);
 });
 
+test("S3, S4, S21, L8, L9 [fixture]: argMax/argMin compile to argMaxOrNull[If]/argMinOrNull[If] with tuple keys, NULL/NaN guards, and window scopes (#511)", () => {
+  const quotes = tableRef("market", "quotes_sql_511", {
+    loan_id: t.String,
+    series_id: t.String,
+    as_of_date: t.Nullable(t.Date32),
+    ingested_at: t.DateTime64(3, "UTC"),
+    ltv: t.Nullable(t.Float64),
+    rate: t.Nullable(t.Decimal(18, 4)),
+    weight: t.Nullable(t.Float64),
+    flag: t.Bool,
+    tags: t.Array(t.String),
+  });
+
+  // Single key + .where(), multi-key priority tuple with Nullable key and Float key.
+  const q1 = quotes
+    .groupBy("loan_id")
+    .agg((r) => ({
+      curr_ltv: r.ltv.argMax(r.as_of_date).where(r.ltv.notNull().and(r.ltv.gt(0))),
+      first_ltv: r.ltv.argMin(r.as_of_date),
+      best_rate: r.rate.argMax([r.series_id.eq("DGS10"), r.ingested_at]),
+      min_with_null_key: r.rate.argMin([r.as_of_date, r.ingested_at]),
+      by_float: r.rate.argMax([r.weight, r.ingested_at]),
+      min_by_float: r.rate.argMin([r.weight, r.ingested_at]).where(r.flag),
+      arr_val: r.tags.argMax(r.ingested_at).where(r.flag),
+    }))
+    .sql();
+
+  assert.match(q1.sql, /argMaxOrNullIf\(_chdf_0\.`ltv`, _chdf_0\.`as_of_date`, \(\(NOT \(_chdf_0\.`ltv` IS NULL\)\) AND \(_chdf_0\.`ltv` > \{_chdf_p0:Float64\}\)\)\) AS `curr_ltv`/);
+  assert.match(q1.sql, /argMinOrNull\(_chdf_0\.`ltv`, _chdf_0\.`as_of_date`\) AS `first_ltv`/);
+  assert.match(q1.sql, /argMaxOrNull\(_chdf_0\.`rate`, tuple\(\(_chdf_0\.`series_id` = \{_chdf_p1:String\}\), _chdf_0\.`ingested_at`\)\) AS `best_rate`/);
+  assert.match(q1.sql, /argMinOrNullIf\(_chdf_0\.`rate`, tuple\(_chdf_0\.`as_of_date`, _chdf_0\.`ingested_at`\), isNotNull\(_chdf_0\.`as_of_date`\)\) AS `min_with_null_key`/);
+  assert.match(q1.sql, /argMaxOrNullIf\(_chdf_0\.`rate`, tuple\(ifNull\(NOT isNaN\(_chdf_0\.`weight`\), 0\), _chdf_0\.`weight`, _chdf_0\.`ingested_at`\), isNotNull\(_chdf_0\.`weight`\)\) AS `by_float`/);
+  assert.match(q1.sql, /argMinOrNullIf\(_chdf_0\.`rate`, tuple\(ifNull\(isNaN\(_chdf_0\.`weight`\), 0\), _chdf_0\.`weight`, _chdf_0\.`ingested_at`\), \(\(_chdf_0\.`flag`\) AND \(isNotNull\(_chdf_0\.`weight`\)\)\)\) AS `min_by_float`/);
+  assert.match(q1.sql, /argMaxOrNullIf\(_chdf_0\.`tags`, _chdf_0\.`ingested_at`, _chdf_0\.`flag`\) AS `arr_val`/);
+  assert.deepEqual(q1.params, [
+    { name: "_chdf_p0", type: "Float64", value: "0" },
+    { name: "_chdf_p1", type: "String", value: "DGS10" },
+  ]);
+
+  // Keyless compound reduction isolation (#159), L9 Bool, and window scopes.
+  const qCompound = quotes.agg((r) => ({ ok: r.flag.argMax(r.ingested_at).eq(true) })).sql();
+  assert.match(qCompound.sql, /argMaxOrNull\(_chdf_0\.`flag`, _chdf_0\.`ingested_at`\)/);
+
+  const qWin = quotes
+    .expect(law.unique("loan_id", "ingested_at"), { assume: true })
+    .assign((r) => ({
+      overMx: r.ltv.argMax(r.ingested_at).over({ by: r.loan_id }),
+      cumMn: r.ltv.argMin([r.as_of_date, r.ingested_at]).cum({ by: r.loan_id, orderBy: ["ingested_at"] }),
+    }))
+    .sql();
+  assert.match(qWin.sql, /argMaxOrNull\(_chdf_0\.`ltv`, _chdf_0\.`ingested_at`\) OVER \(PARTITION BY _chdf_0\.`loan_id`\) AS `overMx`/);
+  assert.match(qWin.sql, /argMinOrNullIf\(_chdf_0\.`ltv`, tuple\(_chdf_0\.`as_of_date`, _chdf_0\.`ingested_at`\), isNotNull\(_chdf_0\.`as_of_date`\)\) OVER \(PARTITION BY _chdf_0\.`loan_id` ORDER BY _chdf_0\.`ingested_at` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\) AS `cumMn`/);
+});
+
 test("L8 [fixture]: every value is a parameter and every identifier is quoted", () => {
   const hostile = "x'; DROP TABLE market.trades; --";
   const odd = tableRef("we`ird", "ta\\ble", { "co`l": t.String, n: t.UInt8 });

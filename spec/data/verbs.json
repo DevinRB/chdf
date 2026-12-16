@@ -134,7 +134,7 @@
       "order": "none",
       "notes": "S4, S5",
       "clocks": "Kept when every column the role names is a group key. `eventTime`, `knownAt`, and `recordedAt` are also preserved on an output computed as the `max` of that column. Roles tied to `eventTime` are kept only when `eventTime` is a group key; `appendOnly` is always dropped. All other clocks are dropped.",
-      "measures": "`sum` of an additive measure stays additive. A snapshot allows `first`, `last`, and `mean` (remaining a snapshot when its entity key is in the group keys) and allows `sum` only at a single instant when `eventTime` is a group key (producing an unroled output); summing a snapshot otherwise fails with `E-ROLE`. A ratio must aggregate its numerator and denominator separately: `sum`, `mean`, and `ewm` fail with `E-ROLE`, as does `wavg` unless weighted by its denominator.",
+      "measures": "`sum` of an additive measure stays additive. A snapshot allows `first`, `last`, `argMax`, `argMin`, and `mean` (remaining a snapshot when its entity key is in the group keys) and allows `sum` only at a single instant when `eventTime` is a group key (producing an unroled output); summing a snapshot otherwise fails with `E-ROLE`. A ratio must aggregate its numerator and denominator separately: `sum`, `mean`, and `ewm` fail with `E-ROLE`, as does `wavg` unless weighted by its denominator.",
       "staging": null
     },
     {
@@ -143,7 +143,7 @@
       "order": "one row",
       "notes": "Treats the whole frame as one group, equivalent to `groupBy` with no keys (S4).",
       "clocks": "Kept when every column the role names is a group key. `eventTime`, `knownAt`, and `recordedAt` are also preserved on an output computed as the `max` of that column. Roles tied to `eventTime` are kept only when `eventTime` is a group key; `appendOnly` is always dropped. All other clocks are dropped.",
-      "measures": "`sum` of an additive measure stays additive. A snapshot allows `first`, `last`, and `mean` (remaining a snapshot when its entity key is in the group keys) and allows `sum` only at a single instant when `eventTime` is a group key (producing an unroled output); summing a snapshot otherwise fails with `E-ROLE`. A ratio must aggregate its numerator and denominator separately: `sum`, `mean`, and `ewm` fail with `E-ROLE`, as does `wavg` unless weighted by its denominator.",
+      "measures": "`sum` of an additive measure stays additive. A snapshot allows `first`, `last`, `argMax`, `argMin`, and `mean` (remaining a snapshot when its entity key is in the group keys) and allows `sum` only at a single instant when `eventTime` is a group key (producing an unroled output); summing a snapshot otherwise fails with `E-ROLE`. A ratio must aggregate its numerator and denominator separately: `sum`, `mean`, and `ewm` fail with `E-ROLE`, as does `wavg` unless weighted by its denominator.",
       "staging": null
     },
     {
