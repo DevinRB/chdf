@@ -149,6 +149,7 @@ function rolesOf(roles: Roles, name: string, observedDim = false): FieldRole[] {
     ["eventTime", roles.eventTime === name],
     ["tieBreakSeq", roles.tieBreakSeq === name],
     ["knownAt", roles.knownAt?.column === name],
+    ["recordedAt", roles.recordedAt?.column === name],
     ["dimension", roles.dimensions?.some(([column]) => column === name) === true || observedDim],
     ["measure", roles.measures?.some(([column]) => column === name) === true],
   ];

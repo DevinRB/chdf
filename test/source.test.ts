@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as core from "../src/index.ts";
-import { ChdfError, canonicalize, lit, loadPlan, now, param, planHash, subquery, t, tableRef } from "../src/index.ts";
+import { ChdfError, canonicalize, law, lit, loadPlan, now, param, planHash, subquery, t, tableRef } from "../src/index.ts";
 import * as sourceEntry from "../src/source.ts";
 import { parseSource, toSource } from "../src/source.ts";
 import { bundleEntry } from "../tools/budgets.ts";
@@ -491,5 +491,54 @@ test("§5.1, §5.4 [fixture]: toSource/parseSource and spec/source.ebnf round-tr
   // Unknown option or malformed tz fails cleanly with E-IR.
   assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, cal_src_510).select(x: d.lastDayOfMonth(foo: 'bar'))", SAFE)), "E-IR");
   assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, cal_src_510).select(x: ts.isEndOfMonth(tz: 'Not A Zone'))", SAFE)), "E-IR");
+});
+
+test("§5.4, §8.1, §8.2, L11, L15 [fixture]: toSource/parseSource and spec/source.ebnf round-trip dual-clock recordedAt, recordedAsOf, vintagePolicy, and asofJoin options", () => {
+  const left = tableRef("market", "dc_l_src", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    rec_at: t.DateTime64(3, "UTC"),
+    decision_rec: t.DateTime64(3, "UTC"),
+    px: t.Float64,
+  }).withRoles({ eventTime: "ts", knownAt: { column: "ts" }, recordedAt: { column: "rec_at", collapsed: true } });
+
+  const right = tableRef("market", "dc_r_src", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    r_rec: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    bid: t.Float64,
+  }).withRoles({ eventTime: "ts", knownAt: { column: "ts" }, recordedAt: { column: "r_rec" } });
+
+  const causalChain = left
+    .expect(law.causal({ granularity: "time", recordedAsOf: "decision_rec", vintagePolicy: "allowBackfill" }), { assume: true });
+  const joinChain = left.leftJoin(right, { on: "sym", knownAt: "later", recordedAt: "later", suffix: "_r" });
+  const asofPairChain = left.asofJoin(right, {
+    on: "sym",
+    time: ["ts", "ts"],
+    tieBreak: "seq",
+    recordedAt: { left: "rec_at", right: "r_rec", allowExact: false },
+    suffix: "_r",
+  });
+  const asofCutoffChain = left.asofJoin(right, {
+    on: "sym",
+    time: ["ts", "ts"],
+    tieBreak: "unique",
+    recordedAt: { right: "r_rec", cutoff: param("rec_cutoff"), allowExact: true },
+    suffix: "_r",
+  });
+
+  for (const frame of [causalChain, joinChain, asofPairChain, asofCutoffChain]) {
+    const src = toSource(frame.toIR());
+    assert.ok(grammarReads(src), `spec/source.ebnf rejected:\n${src}`);
+    assert.equal(roundTrip(frame.toIR(), SAFE), undefined);
+    assert.equal(toSource(parseSource(src, SAFE)), src);
+  }
+
+  assert.match(toSource(causalChain.toIR()), /recordedAt: \{ collapsed: true, column: 'rec_at' \}/);
+  assert.match(toSource(causalChain.toIR()), /vintagePolicy: 'allowBackfill'/);
+  assert.match(toSource(joinChain.toIR()), /recordedAt: \['rec_at', 'r_rec'\]/);
+  assert.match(toSource(asofPairChain.toIR()), /recordedAt: \{ allowExact: false, left: 'rec_at', right: 'r_rec' \}/);
+  assert.match(toSource(asofCutoffChain.toIR()), /recordedAt: \{ allowExact: true, cutoff: \$rec_cutoff, right: 'r_rec' \}/);
 });
 

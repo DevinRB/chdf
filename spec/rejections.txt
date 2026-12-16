@@ -134,3 +134,12 @@ TS2769  ntile must be scoped with .over() before projection
 TS2769  nthValue must be scoped with .over() before projection
 TS2345  insertInto requires a TableRef/Frame or { database?, table }, never a raw string
 TS2345  subquery requires a single-column frame
+TS2322  unknown recordedAsOf column
+TS2322  invalid vintagePolicy value
+TS2322  invalid law.causal vintagePolicy
+TS2322  recordedAt column must be a string
+TS2322  recordedAt join option only accepts "later"
+TS2353  semiJoin does not accept recordedAt: "later"
+TS2322  invalid left recordedAt column in asofJoin tuple
+TS2322  invalid right recordedAt column in asofJoin cutoff
+TS2322  invalid cutoff expression type in asofJoin recordedAt

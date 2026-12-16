@@ -204,7 +204,7 @@
       "example": ".resample(\"1y\", { on: \"created_at\", tz: \"UTC\" }).agg(() => ({ n: count() }))"
     },
     "join": {
-      "summary": "Combine two frames on matching keys with cardinality validation and optional point-in-time `knownAt` rules.",
+      "summary": "Combine two frames on matching keys with cardinality validation and optional `knownAt`/`recordedAt` point-in-time rules.",
       "example": ".join(right, { on: \"id\", expect: \"m:1\" })"
     },
     "leftJoin": {
@@ -220,7 +220,7 @@
       "example": ".antiJoin(exclusions, { on: \"symbol\" })"
     },
     "asofJoin": {
-      "summary": "Join each left row to the nearest right row in time (backward by default to prevent look-ahead).",
+      "summary": "Join each left row to the nearest right row in time (backward by default; optional `recordedAt` guard).",
       "example": ".asofJoin(quotes, { on: \"symbol\", time: \"ts\", direction: \"backward\" })"
     },
     "union": {
@@ -290,7 +290,7 @@
       "example": "frame.advise()"
     },
     "checkCausal": {
-      "summary": "Audit the plan for look-ahead leakage and return a causal certificate with any violations (supports `allowLookahead`).",
+      "summary": "Audit look-ahead leakage across event/knowable/recording clocks (supports `vintagePolicy`, `recordedAsOf`, `allowLookahead`).",
       "example": "frame.checkCausal({ allowLookahead: [\"nextClose\"] })"
     },
     "roles": {

@@ -46,10 +46,11 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
       },
     }),
   "a join that keeps the later knownAt": () => probe.withRoles({ knownAt: { column: "ts" } }).join(other.withRoles({ knownAt: { column: "ts" } }), { on: "n", how: "left", knownAt: "later" }),
+  "a join that keeps the later recordedAt": () => probe.withRoles({ recordedAt: { column: "ts" } }).join(other.withRoles({ recordedAt: { column: "ts" } }), { on: "n", how: "left", recordedAt: "later" }),
   "a semi join": () => probe.join(other, { on: "n", how: "semi" }),
   "an anti join": () => probe.join(other, { on: "n", how: "anti" }),
   "an as-of join with everything said": () =>
-    probe.asofJoin(other, { time: ["ts", "ts"], how: "inner", direction: "forward", allowExact: false, tolerance: "5m", tieBreak: "unique", validateMatch: { valid: (r) => r.x.gt(0), as: "status" }, suffix: "_o" }),
+    probe.asofJoin(other, { time: ["ts", "ts"], how: "inner", direction: "forward", allowExact: false, tolerance: "5m", tieBreak: "unique", validateMatch: { valid: (r) => r.x.gt(0), as: "status" }, recordedAt: { right: "ts", cutoff: lit("2026-01-01T00:00:00Z", t.DateTime64(3, "UTC")), allowExact: true }, suffix: "_o" }),
   "an as-of join broken by two columns": () => probe.asofJoin(other, { on: ["n"], time: ["ts", "ts"], tieBreak: ["seq", "y"] }),
   "a join of joins": () => probe.join(other.join(other.select("n", "seq").rename({ seq: "again" }), { on: "n" }), { on: "n" }),
   "a union of a union": () => probe.union(probe.union(probe.distinct())).limit(3),
@@ -58,6 +59,8 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
   "buckets filled forward with no cap": () => probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" }).resample([15, "second"], { on: "ts", fill: { policy: "locf" } }).agg((r) => ({ last: r.x.last() })),
   "three laws on one node": () =>
     probe.groupBy("n").agg((r) => ({ s: r.s.min() })).expect(law.unique("n")).expect(law.notNull("s", "n"), { check: true }).expect(law.causal({ granularity: "sequence", allowLookahead: ["s"] }), { assume: true }).expect(law.unique("n")),
+  "dual-clock causal law": () =>
+    probe.expect(law.causal({ granularity: "time", recordedAsOf: "ts", vintagePolicy: "allowBackfill" }), { assume: true }),
   "every role": () =>
     probe.withRoles({
       entityKeys: ["s", "e"],
@@ -65,6 +68,7 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
       tieBreakSeq: "n",
       validInterval: ["ts", "ts"],
       knownAt: { column: "ts", collapsed: true },
+      recordedAt: { column: "ts", collapsed: true },
       assumedLag: { kind: "fixed", ns: "1000000000" },
       measures: [
         ["x", { kind: "additive", unit: "shares", currency: "USD", currencyColumn: "s", unitColumn: "s", qualifiedBy: ["e"], unitMultiplier: 100 }],

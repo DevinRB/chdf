@@ -12,7 +12,7 @@
 // columns, and `Object.keys(c)` is not when a column is named like an integer
 // (experiments/E1).
 
-import type { Advisory, CausalCertificate, Codec, ExecOptions, FixedDuration, FrameInfo, FrameRoles, Ledger, NodePath, Roles, SourceMapEntry, Table as ResultTable, TableRoles } from "../spec/contracts.ts";
+import type { Advisory, CausalCertificate, Codec, ExecOptions, FixedDuration, FrameInfo, FrameRoles, Law, Ledger, NodePath, Roles, SourceMapEntry, Table as ResultTable, TableRoles } from "../spec/contracts.ts";
 import { bind, compile, isDefaultCompiler } from "./bind.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { catalogDictionaries, exprDictionaries, illFormed, scopeDictionaries, type ResolvedDictionary } from "./classify.ts";
@@ -429,8 +429,13 @@ export class Fr {
     // What the frames it reads prove, and what their roles say, is what the node is held to (spec §8.3, §8.4).
     const causalCheck =
       node.kind === "expect" && node.laws.some((r) => r.law.kind === "causal")
-        ? (granularity: "time" | "sequence", allowLookahead?: readonly string[]) =>
-            checkCausalPlan(node.source, scanInfoFrom(sources, DECLARED), { granularity, ...(allowLookahead ? { allowLookahead } : {}) }).certificate
+        ? (law: Extract<Law, { kind: "causal" }>) =>
+            checkCausalPlan(node.source, scanInfoFrom(sources, DECLARED), {
+              granularity: law.granularity,
+              ...(law.allowLookahead ? { allowLookahead: law.allowLookahead } : {}),
+              ...(law.recordedAsOf !== undefined ? { recordedAsOf: law.recordedAsOf } : {}),
+              ...(law.vintagePolicy !== undefined ? { vintagePolicy: law.vintagePolicy } : {}),
+            }).certificate
         : undefined;
     const baseProofs = proofs ?? [this.#proof, ...others.map((other) => other.#proof)];
     const allProofs = subFrames.length ? [...baseProofs, ...subFrames.map((sub) => sub.#proof)] : baseProofs;
@@ -833,9 +838,10 @@ export class Fr {
     return { other: right, on: Object.freeze(on), how, rightSuffix, cols: how === "full" || added.length ? [...leftCols, ...added] : this.cols };
   }
 
-  join(right: unknown, options: { on?: unknown; how?: unknown; where?: unknown; suffix?: unknown; nullsEqual?: unknown; expect?: unknown; validate?: unknown; knownAt?: unknown }): Fr {
+  join(right: unknown, options: { on?: unknown; how?: unknown; where?: unknown; suffix?: unknown; nullsEqual?: unknown; expect?: unknown; validate?: unknown; knownAt?: unknown; recordedAt?: unknown }): Fr {
     return this.#atVerb(() => {
       if (options?.knownAt !== undefined && options.knownAt !== "later") fail("E-TYPE", 'join({ knownAt }) only accepts "later".');
+      if (options?.recordedAt !== undefined && options.recordedAt !== "later") fail("E-TYPE", 'join({ recordedAt }) only accepts "later".');
       // Mapped-key join sugar: `{ leftKey: "rightKey" }` expands to right.rename(...) + core join (§3.1 rule 7, decision 0080).
       if (options && typeof options === "object" && options.on !== null && typeof options.on === "object" && !Array.isArray(options.on)) {
         if (!(right instanceof Fr)) return fail("E-TYPE", "join takes a frame.");
@@ -898,7 +904,8 @@ export class Fr {
         return this.join(renamedRight, { ...options, on: mapped.map(([lk]) => lk), where: wrappedWhere });
       }
       const { other, on, how, rightSuffix, cols } = this.#pair(right, options, "join", 1, ...JOINS);
-      const knownAt = options.knownAt === "later" ? this.#later(other, how) : undefined;
+      const knownAt = options.knownAt === "later" ? this.#later(other, how, "knownAt") : undefined;
+      const recordedAt = options.recordedAt === "later" ? this.#later(other, how, "recordedAt") : undefined;
       const where: Node[] = [];
       if (options.where !== undefined) {
         const joinSources = new Map(this.#sources);
@@ -918,6 +925,7 @@ export class Fr {
         validate: choice(options.validate ?? false, "validate", ...FLAGS),
         rightSuffix,
         ...(knownAt ? { knownAt } : {}),
+        ...(recordedAt ? { recordedAt } : {}),
       };
       return this.#make(node, cols, [other]);
     });
@@ -925,7 +933,7 @@ export class Fr {
 
   /** Sugar for `join(right, { ...options, how: "left" })` (§3.1 rule 7, decision 0080). */
   leftJoin(right: unknown, options: Record<string, unknown>): Fr {
-    return this.#atVerb(() => this.join(right, { ...given(options, "leftJoin", "on", "where", "suffix", "nullsEqual", "expect", "validate", "knownAt"), how: "left" }));
+    return this.#atVerb(() => this.join(right, { ...given(options, "leftJoin", "on", "where", "suffix", "nullsEqual", "expect", "validate", "knownAt", "recordedAt"), how: "left" }));
   }
 
   /** Sugar for `join(right, { ...options, how: "semi" })` (§3.1 rule 7, decision 0080). */
@@ -939,29 +947,40 @@ export class Fr {
   }
 
   /**
-   * `join({ knownAt: "later" })` (§8.1, decisions 0057 and 0062): the `knownAt` columns of the two sides, which must both be there
-   * and of one type, NULL or not alike. A semi join's row is known at its earliest match, and an anti join's row has nothing beside
-   * it: neither takes it.
+   * `join({ knownAt: "later" })` / `join({ recordedAt: "later" })` (§8.1, decisions 0057, 0062, and 0159):
+   * the declared timestamp columns of the two sides, which must both be there and of one type, NULL or not alike.
+   * A semi join's row is available at its earliest/aggregable match, and an anti join's row has nothing beside it: neither takes it.
    */
-  #later(other: Fr, how: string): readonly [string, string] {
-    const meanwhile = "Omit knownAt to drop the role on join (reported in roles().dropped) and re-declare it afterward with withRoles().";
-    if (how !== "inner" && how !== "left") fail("E-ROLE", `join({ knownAt: "later" }) only supports inner and left joins. ${how === "semi" ? "A semi join row's availability is the earliest matching right row (requires aggregation)" : how === "full" ? "An unmatched right row in a full join has no left knownAt timestamp" : "An anti join carries no right-side row, so left-side knownAt is already unchanged"}.`, { suggestion: meanwhile });
+  #later(other: Fr, how: string, role: "knownAt" | "recordedAt" = "knownAt"): readonly [string, string] {
+    const meanwhile = `Omit ${role} to drop the role on join (reported in roles().dropped) and re-declare it afterward with withRoles().`;
+    if (how !== "inner" && how !== "left") {
+      const why =
+        how === "semi"
+          ? role === "knownAt"
+            ? "A semi join row's availability is the earliest matching right row (requires aggregation)"
+            : "A semi join row's recording time depends on the matching right rows (requires aggregation)"
+          : how === "full"
+            ? `An unmatched right row in a full join has no left ${role} timestamp`
+            : `An anti join carries no right-side row, so left-side ${role} is already unchanged`;
+      fail("E-ROLE", `join({ ${role}: "later" }) only supports inner and left joins. ${why}.`, { suggestion: meanwhile });
+    }
     const [mine, theirs] = [this.#facts.roles, other.#facts.roles];
     for (const [side, roles] of [["left", mine], ["right", theirs]] as const) {
-      if (!roles.knownAt) fail("E-ROLE", `join({ knownAt: "later" }) requires a knownAt column on both sides, but the ${side} side has ${roles.assumedLag ? "only an assumedLag (no timestamp column)" : "no knownAt role"}.`, { suggestion: `Declare one on the ${side} side with withRoles({ knownAt: { column } }). ${meanwhile}` });
-      if (roles.knownAt.offset) fail("E-ROLE", `join({ knownAt: "later" }) requires a direct timestamp column on each side, but the ${side} side's knownAt is ${JSON.stringify(roles.knownAt.column)} plus a bucket offset.`, { suggestion: `Resample with label: "right", or assign the bucket end timestamp and declare it with withRoles({ knownAt: { column } }). ${meanwhile}` });
+      const r = roles[role];
+      if (!r) fail("E-ROLE", `join({ ${role}: "later" }) requires a ${role} column on both sides, but the ${side} side has ${role === "knownAt" && roles.assumedLag ? "only an assumedLag (no timestamp column)" : `no ${role} role`}.`, { suggestion: `Declare one on the ${side} side with withRoles({ ${role}: { column } }). ${meanwhile}` });
+      if (r.offset) fail("E-ROLE", `join({ ${role}: "later" }) requires a direct timestamp column on each side, but the ${side} side's ${role} is ${JSON.stringify(r.column)} plus a bucket offset.`, { suggestion: `Resample with label: "right", or assign the bucket end timestamp and declare it with withRoles({ ${role}: { column } }). ${meanwhile}` });
     }
-    const pair = Object.freeze([mine.knownAt!.column, theirs.knownAt!.column] as const);
+    const pair = Object.freeze([mine[role]!.column, theirs[role]!.column] as const);
     // Of one type, NULL or not alike: the left side's column keeps its type, which can be NULL where the right side's can.
     const [a, b] = [this.#has(pair[0]).rt, other.#has(pair[1]).rt];
     const text = (rt: typeof a): string => (rt.nullable ? `Nullable(${rt.text})` : rt.text);
-    if (text(a) !== text(b)) fail("E-TYPE", `join({ knownAt: "later" }) requires both knownAt columns to have the same type and nullability, but left ${JSON.stringify(pair[0])} is ${text(a)} and right ${JSON.stringify(pair[1])} is ${text(b)}.`, { suggestion: "Cast one side's knownAt column to match the other's type and nullability before joining." });
+    if (text(a) !== text(b)) fail("E-TYPE", `join({ ${role}: "later" }) requires both ${role} columns to have the same type and nullability, but left ${JSON.stringify(pair[0])} is ${text(a)} and right ${JSON.stringify(pair[1])} is ${text(b)}.`, { suggestion: `Cast one side's ${role} column to match the other's type and nullability before joining.` });
     return pair;
   }
 
   asofJoin(
     right: unknown,
-    options: { on?: unknown; time?: unknown; how?: unknown; direction?: unknown; allowExact?: unknown; tolerance?: unknown; tieBreak?: unknown; validateMatch?: { valid?: unknown; as?: unknown }; suffix?: unknown },
+    options: { on?: unknown; time?: unknown; how?: unknown; direction?: unknown; allowExact?: unknown; tolerance?: unknown; tieBreak?: unknown; validateMatch?: { valid?: unknown; as?: unknown }; recordedAt?: unknown; suffix?: unknown },
   ): Fr {
     return this.#atVerb(() => {
       const { other, on, how, rightSuffix, cols } = this.#pair(right, options, "asofJoin", 0, ...ASOF_JOINS);
@@ -982,6 +1001,74 @@ export class Fr {
         validate = Object.freeze({ valid: valid[0]!, statusAs: userName(options.validateMatch?.as, "validateMatch") });
         status.push({ name: validate.statusAs, rt: STATUS });
       }
+      let recordedAt: PlanNode extends infer _P ? Extract<PlanNode, { kind: "asofJoin" }>["recordedAt"] : never;
+      if (options.recordedAt !== undefined) {
+        if (Array.isArray(options.recordedAt)) {
+          if (options.recordedAt.length !== 2) fail("E-TYPE", "asofJoin() recordedAt tuple must be [leftCol, rightCol].");
+          const [lRec, rRec] = [this.#has(options.recordedAt[0]), other.#has(options.recordedAt[1])];
+          if (!/time|date|any/.test(lRec.rt.kind) || !comparable(lRec.rt, rRec.rt)) {
+            return fail("E-TYPE", "asofJoin() recordedAt requires comparable date or time columns.");
+          }
+          recordedAt = Object.freeze({ left: lRec.name, right: rRec.name, allowExact: true });
+        } else if (typeof options.recordedAt === "object" && options.recordedAt !== null) {
+          const spec = given(options.recordedAt, "asofJoin recordedAt", "left", "right", "cutoff", "allowExact") as {
+            left?: unknown;
+            right?: unknown;
+            cutoff?: unknown;
+            allowExact?: unknown;
+          };
+          const allowExactRec = choice(spec.allowExact ?? true, "recordedAt.allowExact", ...FLAGS);
+          const hasLeft = spec.left !== undefined;
+          const hasCutoff = spec.cutoff !== undefined;
+          if (hasLeft === hasCutoff) fail("E-TYPE", "asofJoin() recordedAt must specify either left or cutoff, not both.");
+          const rRec = other.#has(spec.right);
+          if (!/time|date|any/.test(rRec.rt.kind)) {
+            fail("E-TYPE", `asofJoin() recordedAt column ${JSON.stringify(rRec.name)} must be a date or time column, not ${rRec.rt.text || rRec.rt.kind}.`);
+          }
+          if (hasLeft) {
+            const lRec = this.#has(spec.left);
+            if (!/time|date|any/.test(lRec.rt.kind) || !comparable(lRec.rt, rRec.rt)) {
+              return fail("E-TYPE", "asofJoin() recordedAt requires comparable date or time columns.");
+            }
+            recordedAt = Object.freeze({ left: lRec.name, right: rRec.name, allowExact: allowExactRec });
+          } else {
+            if (spec.cutoff === null || spec.cutoff === undefined) {
+              fail("E-TYPE", "asofJoin() recordedAt cutoff cannot be null or undefined.");
+            }
+            if (spec.cutoff instanceof Placeholder && !spec.cutoff.required) {
+              fail("E-PARAM", `Optional parameter ${JSON.stringify(spec.cutoff.name)} can only be used inside a filter predicate that can be omitted (S26).`);
+            }
+            const cutoffTarget =
+              spec.cutoff instanceof Ex || spec.cutoff instanceof Placeholder || rRec.rt.kind !== "any"
+                ? spec.cutoff
+                : typeof spec.cutoff === "string" && /^\d{4}-\d{2}-\d{2}$/.test(spec.cutoff)
+                  ? new Ex(lit(spec.cutoff, t.Date.rt), "row", t.Date.rt)
+                  : new Ex(lit(spec.cutoff, INSTANT), "row", INSTANT);
+            const rRecExpr = sided[rRec.name] ?? new Ex(Object.freeze({ kind: "col", name: rRec.name, side: "right" }), "row", rRec.rt);
+            const cmp = allowExactRec ? rRecExpr.le(cutoffTarget) : rRecExpr.lt(cutoffTarget);
+            const cutoffNode = closed((cmp.node as Extract<Node, { kind: "bin" }>).rhs, "asofJoin recordedAt.cutoff");
+            const todo: unknown[] = [cutoffNode];
+            while (todo.length) {
+              const part = todo.pop();
+              if (part === null || typeof part !== "object") continue;
+              const k = (part as { kind?: unknown }).kind;
+              if (k === "lit" && (part as { value?: unknown }).value === null) {
+                fail("E-TYPE", "asofJoin() recordedAt cutoff cannot be null.");
+              }
+              if (k === "param" && (part as { optional?: unknown }).optional) {
+                fail("E-PARAM", `Optional parameter ${JSON.stringify((part as { name?: string }).name)} can only be used inside a filter predicate that can be omitted (S26).`);
+              }
+              if (k === "col" || k === "agg" || k === "window" || k === "shift" || k === "aggCall" || k === "subquery" || k === "var" || k === "lambda") {
+                fail("E-TYPE", "asofJoin() recordedAt cutoff must be a constant temporal literal, relative time, or parameter (not a column, aggregate, window, or subquery).");
+              }
+              for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
+            }
+            recordedAt = Object.freeze({ right: rRec.name, cutoff: cutoffNode, allowExact: allowExactRec });
+          }
+        } else {
+          fail("E-TYPE", "asofJoin() recordedAt must be [leftCol, rightCol], { left, right, allowExact? }, or { right, cutoff, allowExact? }.");
+        }
+      }
       const node: PlanNode = {
         kind: "asofJoin",
         how,
@@ -994,6 +1081,7 @@ export class Fr {
         tolerance: options.tolerance === undefined ? null : fixedDuration(options.tolerance),
         tieBreak,
         validate,
+        ...(recordedAt ? { recordedAt } : {}),
         rightSuffix,
       };
       return this.#make(node, status.length ? [...cols, ...status] : cols, [other]);
@@ -1081,18 +1169,49 @@ export class Fr {
    */
   expect(spec: unknown, options?: { check?: unknown; assume?: unknown }): Fr {
     return this.#atVerb(() => {
-      const given = (spec as { law?: { kind?: unknown; keys?: unknown; columns?: unknown; granularity?: unknown; allowLookahead?: unknown } } | null | undefined)?.law;
+      const given = (
+        spec as {
+          law?: {
+            kind?: unknown;
+            keys?: unknown;
+            columns?: unknown;
+            granularity?: unknown;
+            allowLookahead?: unknown;
+            recordedAsOf?: unknown;
+            vintagePolicy?: unknown;
+          };
+        } | null | undefined
+      )?.law;
       const kind = choice(given?.kind, "Law kind in expect()", "unique", "notNull", "causal");
       const columns = (value: unknown): readonly string[] => Object.freeze(this.#names(value, `law.${kind}`));
       let allowLookahead: readonly string[] | undefined;
-      if (kind === "causal" && given?.allowLookahead !== undefined) {
-        if (!Array.isArray(given.allowLookahead)) fail("E-TYPE", "law.causal allowLookahead must be an array of column names.");
-        const cols = this.#names(given.allowLookahead, "law.causal allowLookahead", 0);
-        if (cols.length) allowLookahead = Object.freeze([...cols].sort());
+      let recordedAsOf: string | undefined;
+      let vintagePolicy: "allowBackfill" | undefined;
+      if (kind === "causal") {
+        if (given?.allowLookahead !== undefined) {
+          if (!Array.isArray(given.allowLookahead)) fail("E-TYPE", "law.causal allowLookahead must be an array of column names.");
+          const cols = this.#names(given.allowLookahead, "law.causal allowLookahead", 0);
+          if (cols.length) allowLookahead = Object.freeze([...cols].sort());
+        }
+        if (given?.recordedAsOf !== undefined) {
+          const recCol = this.#has(given.recordedAsOf);
+          if (!/time|date|any/.test(recCol.rt.kind)) fail("E-TYPE", `law.causal recordedAsOf column ${JSON.stringify(recCol.name)} must be a date or time column, not ${recCol.rt.text || recCol.rt.kind}.`);
+          recordedAsOf = recCol.name;
+        }
+        if (given?.vintagePolicy !== undefined) {
+          const vp = choice(given.vintagePolicy, "law.causal vintagePolicy", "strict", "allowBackfill");
+          if (vp === "allowBackfill") vintagePolicy = vp;
+        }
       }
       const law = Object.freeze(
         kind === "causal"
-          ? { kind, granularity: choice(given!.granularity, "granularity", ...GRANULARITIES), ...(allowLookahead ? { allowLookahead } : {}) }
+          ? {
+              kind,
+              granularity: choice(given!.granularity, "granularity", ...GRANULARITIES),
+              ...(allowLookahead ? { allowLookahead } : {}),
+              ...(recordedAsOf !== undefined ? { recordedAsOf } : {}),
+              ...(vintagePolicy !== undefined ? { vintagePolicy } : {}),
+            }
           : kind === "unique"
             ? { kind, keys: columns(given!.keys) }
             : { kind, columns: columns(given!.columns) },
@@ -1368,9 +1487,13 @@ export class Fr {
   }
 
   /** Causal check against declared roles across the full plan tree (spec §8.2; R2 #236; decision 0099). Pure, no network (L10). */
-  checkCausal(options?: { readonly asOf?: unknown; readonly granularity?: unknown; readonly allowLookahead?: unknown }): CausalCertificate {
+  checkCausal(options?: { readonly asOf?: unknown; readonly recordedAsOf?: unknown; readonly granularity?: unknown; readonly vintagePolicy?: unknown; readonly allowLookahead?: unknown }): CausalCertificate {
     const asOf = options?.asOf === undefined ? undefined : this.#has(options.asOf).name;
+    const recCol = options?.recordedAsOf === undefined ? undefined : this.#has(options.recordedAsOf);
+    if (recCol && !/time|date|any/.test(recCol.rt.kind)) fail("E-TYPE", `checkCausal recordedAsOf column ${JSON.stringify(recCol.name)} must be a date or time column, not ${recCol.rt.text || recCol.rt.kind}.`);
+    const recordedAsOf = recCol?.name;
     const granularity = choice(options?.granularity ?? "time", "granularity", ...GRANULARITIES) as "time" | "sequence";
+    const vintagePolicy = options?.vintagePolicy === undefined ? undefined : (choice(options.vintagePolicy, "vintagePolicy", "strict", "allowBackfill") as "strict" | "allowBackfill");
     let allowLookahead: readonly string[] | undefined;
     if (options?.allowLookahead !== undefined) {
       if (!Array.isArray(options.allowLookahead)) fail("E-TYPE", "checkCausal allowLookahead must be an array of column names.");
@@ -1379,7 +1502,9 @@ export class Fr {
     }
     return checkCausalPlan(this.node, scanInfoFrom(this.#sources, DECLARED), {
       ...(asOf === undefined ? {} : { asOf }),
+      ...(recordedAsOf === undefined ? {} : { recordedAsOf }),
       granularity,
+      ...(vintagePolicy === undefined ? {} : { vintagePolicy }),
       ...(allowLookahead ? { allowLookahead } : {}),
     }).certificate;
   }
@@ -1512,12 +1637,12 @@ const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeo
 strict(Fr.prototype, {
   col: 1, rename: 1, assign: 1, limit: "2 offset", limitBy: "2 by offset", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
   valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on tz", groupBy: "2 dropNull", agg: 1,
-  resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate knownAt",
-  leftJoin: "2 on where suffix nullsEqual expect validate knownAt",
+  resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate knownAt recordedAt",
+  leftJoin: "2 on where suffix nullsEqual expect validate knownAt recordedAt",
   semiJoin: "2 on where nullsEqual expect validate",
   antiJoin: "2 on where nullsEqual expect validate",
-  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch suffix", latestBy: "1 key orderBy", explode: "2 as outer", pipe: 1, final: 0, tap: 1,
-  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, checkCausal: "1 asOf granularity allowLookahead", sql: "1 codec now rewrites", insertInto: "2 columns codec now rewrites settings", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
+  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix", latestBy: "1 key orderBy", explode: "2 as outer", pipe: 1, final: 0, tap: 1,
+  untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, checkCausal: "1 asOf recordedAsOf granularity vintagePolicy allowLookahead", sql: "1 codec now rewrites", insertInto: "2 columns codec now rewrites settings", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
   collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS}`,
   stream: `1 ${EXEC_OPTS}`, toArrow: `1 ${EXEC_OPTS}`, schema: `1 ${EXEC_OPTS}`, estimate: `1 ${EXEC_OPTS}`,
   explain: `1 ${EXEC_OPTS} indexes`,

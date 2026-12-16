@@ -960,4 +960,86 @@ test("L11, S15, S25 [fixture]: loadPlan safe mode round-trips calendar primitive
   assert.throws(() => compile(loadedDateTz.root as never, calSources, new Map([["m", -1]])), /E-TYPE/);
 });
 
+test("L11, L15 [fixture]: (§8.1, §8.2, §8.3) loadPlan, parseOverlay, and catalog() validate dual-clock recordedAt, vintagePolicy, recordedAsOf, and asofJoin options", async () => {
+  const { parseOverlay } = await import("../src/pull.ts");
+  const left = chdf.tableRef("market", "dc_load_l", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    rec_at: t.DateTime64(3, "UTC"),
+    decision_rec: t.DateTime64(3, "UTC"),
+    px: t.Float64,
+  }).withRoles({ entityKeys: ["sym"], eventTime: "ts", knownAt: { column: "ts" }, recordedAt: { column: "rec_at", collapsed: true } });
+  const right = chdf.tableRef("market", "dc_load_r", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    r_rec: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    bid: t.Float64,
+  }).withRoles({ entityKeys: ["sym"], eventTime: "ts", knownAt: { column: "ts" }, recordedAt: { column: "r_rec" } });
+
+  const localSources = new Map([
+    [sourceKey("market", "dc_load_l"), (left as unknown as { cols: readonly Col[] }).cols],
+    [sourceKey("market", "dc_load_r"), (right as unknown as { cols: readonly Col[] }).cols],
+  ]);
+
+  const plans = [
+    left.expect(chdf.law.causal({ recordedAsOf: "decision_rec", vintagePolicy: "allowBackfill" }), { assume: true }),
+    left.join(right, { on: "sym", how: "left", knownAt: "later", recordedAt: "later", suffix: "_r" }),
+    left.asofJoin(right, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: { left: "rec_at", right: "r_rec", allowExact: false }, suffix: "_r" }),
+    left.asofJoin(right, { on: "sym", time: ["ts", "ts"], tieBreak: "unique", recordedAt: { right: "r_rec", cutoff: param("rec_cutoff"), allowExact: true }, suffix: "_r" }),
+  ];
+
+  for (const [i, frame] of plans.entries()) {
+    const plan = frame.toIR();
+    const bytes = canonicalize(plan);
+    const loaded = loadPlan(bytes, SAFE);
+    assert.equal(canonicalize(loaded), bytes);
+    assert.equal(planHash(loaded), planHash(plan));
+    const binds = i === 3 ? new Map([["rec_cutoff", "2026-10-05T14:00:00Z"]]) : new Map();
+    const bound = i === 3 ? frame.bind({ rec_cutoff: "2026-10-05T14:00:00Z" }) : frame;
+    assert.deepEqual(compile(loaded.root as never, localSources, binds), bound.sql() as unknown);
+  }
+
+  // Invalid vintagePolicy (including non-canonical "strict" which must be omitted) & invalid recordedAt specs fail E-IR.
+  const expIr = JSON.parse(canonicalize(plans[0]!.toIR()));
+  for (const badPolicy of ["strict", "lax", 123]) {
+    const mutated = JSON.parse(JSON.stringify(expIr));
+    mutated.root.laws[0].law.vintagePolicy = badPolicy;
+    assert.equal(outcome(mutated, SAFE), "E-IR", String(badPolicy));
+  }
+  const badRecordedAnnotate = JSON.parse(canonicalize(left.toIR()));
+  badRecordedAnnotate.root.roles.recordedAt = { column: "rec_at", collapsed: false };
+  assert.equal(outcome(badRecordedAnnotate, SAFE), "E-IR");
+
+  const badAsofPair = JSON.parse(canonicalize(plans[2]!.toIR()));
+  const bothFields = JSON.parse(JSON.stringify(badAsofPair));
+  bothFields.root.recordedAt.cutoff = { kind: "lit", type: "DateTime64(3, 'UTC')", value: "1791208800000" };
+  assert.equal(outcome(bothFields, SAFE), "E-IR");
+  const missingAllowExact = JSON.parse(JSON.stringify(badAsofPair));
+  delete missingAllowExact.root.recordedAt.allowExact;
+  assert.equal(outcome(missingAllowExact, SAFE), "E-IR");
+  const rawCutoff = JSON.parse(canonicalize(plans[3]!.toIR()));
+  rawCutoff.root.recordedAt.cutoff = { kind: "raw", parts: [{ text: "now64()" }] };
+  assert.equal(outcome(rawCutoff, SAFE), "E-IR");
+
+  // parseOverlay + catalog({ roles }) validate Roles.recordedAt
+  const validOverlay = parseOverlay({
+    schema_version: "core-chdf-overlay/v1",
+    annotations: [{ database: "market", table: "dc_load_l", roles: { recordedAt: { column: "rec_at", collapsed: true } } }],
+  });
+  assert.deepEqual(validOverlay.annotations![0]!.roles.recordedAt, { column: "rec_at", collapsed: true });
+  assert.throws(() => parseOverlay({ schema_version: "core-chdf-overlay/v1", annotations: [{ database: "market", table: "dc_load_l", roles: { recordedAt: { column: "rec_at", collapsed: false } } }] }), /E-TYPE/);
+
+  const goodSnap = snapshotOf([{ ...snapshotTable("m", "tbl", [["ts", "DateTime64(3, 'UTC')"], ["rec", "DateTime64(3, 'UTC')"], ["x", "Int64"]]), roles: { inferred: {}, annotated: { eventTime: "ts", recordedAt: { column: "rec" } } } }]);
+  assert.deepEqual((chdf.catalog(goodSnap) as any).db.m.tbl.roles().roles.recordedAt, { column: "rec" });
+  const badMissingCol = snapshotOf([{ ...snapshotTable("m", "tbl", [["ts", "DateTime64(3, 'UTC')"], ["x", "Int64"]]), roles: { inferred: {}, annotated: { recordedAt: { column: "rec" } } } }]);
+  assert.throws(() => chdf.catalog(badMissingCol), /E-IR/);
+  const badInferredRec = snapshotOf([{ ...snapshotTable("m", "tbl", [["ts", "DateTime64(3, 'UTC')"], ["rec", "DateTime64(3, 'UTC')"], ["x", "Int64"]]), roles: { inferred: { recordedAt: { column: "rec" } }, annotated: {} } }]);
+  assert.throws(() => chdf.catalog(badInferredRec), /E-IR/);
+  assert.throws(
+    () => (chdf.catalog(snapshotOf([snapshotTable("m", "tbl", [["ts", "DateTime64(3, 'UTC')"], ["x", "Int64"]])])) as any).annotate([{ database: "m", table: "tbl", roles: { recordedAt: { column: "rec" } } }]),
+    /E-NAME/,
+  );
+});
+
 

@@ -163,7 +163,7 @@ export function mapFaults(compiled: { readonly sql: string; readonly map: readon
   scan(/\bFROM\b/, (r) => r.isPlan, "FROM");
   scan(/\bDISTINCT\b/, planKind("distinct", "join"), "DISTINCT");
   scan(/\bWHERE\b/, planKind("filter", "aggregate", "join", "asofJoin"), "WHERE");
-  scan(/\bALL (?:INNER|LEFT) JOIN\b/, planKind("join"), "the words of a join");
+  scan(/\bALL (?:INNER|LEFT) JOIN\b/, planKind("join", "asofJoin"), "the words of a join");
   scan(/\bASOF (?:INNER|LEFT) JOIN\b/, planKind("asofJoin"), "the words of an as-of join");
   scan(/\bUNION ALL\b/, planKind("union", "asofJoin", "join"), "UNION ALL");
   scan(/ ON \(/, planKind("join", "asofJoin", "aggregate"), "the keys of a join");

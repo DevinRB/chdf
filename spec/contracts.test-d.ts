@@ -73,6 +73,7 @@ import {
   type Auth,
   type CatalogSnapshot,
   type CausalCertificate,
+  type CausalCheckOptions,
   type ChdfError,
   type ChDtype,
   type ColType,
@@ -83,6 +84,7 @@ import {
   type ErrorCode,
   type ExecOptions,
   type Expr,
+  type FieldRole,
   type RetryOptions,
   type ExprNode,
   type FloatCol,
@@ -98,6 +100,7 @@ import {
   type LedgerSource,
   type LegacySealManifest,
   type Lit,
+  type LocalFrame,
   type ManifestSignature,
   type MeanCol,
   type ModelDescription,
@@ -2156,6 +2159,123 @@ assert<Equal<typeof hSubLocal, Expr<TStr, true>>>();
 // @ts-expect-error subquery requires a single-column frame
 subquery(hTbl.select("s", "f"));
 
+// ---------------------------------------------------------------------------
+// v0.5: Dual-clock bitemporal (recordedAt / vintagePolicy / recordedAsOf)
+// ---------------------------------------------------------------------------
+
+assert<Equal<"recordedAt" extends FieldRole ? true : false, true>>();
+assert<Equal<"vintagePolicy" extends LedgerSource ? true : false, true>>();
+assert<Equal<NonNullable<Roles["recordedAt"]>, { readonly column: string; readonly offset?: import("./contracts").Duration; readonly collapsed?: true }>>();
+assert<Equal<NonNullable<CausalCheckOptions<"ts" | "rec_at">["vintagePolicy"]>, "strict" | "allowBackfill">>();
+assert<Equal<NonNullable<CausalCheckOptions<"ts" | "rec_at">["recordedAsOf"]>, "ts" | "rec_at">>();
+
+function dualClockContracts() {
+  const obs = tableRef("market", "dc_obs", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    rec: t.DateTime64(3, "UTC"),
+    decision_rec: t.DateTime64(3, "UTC"),
+    px: t.Float64,
+  }).withRoles({
+    entityKeys: ["sym"],
+    eventTime: "ts",
+    knownAt: { column: "ts" },
+    recordedAt: { column: "rec" },
+  });
+
+  const rev = tableRef("market", "dc_rev", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    rrec: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    bid: t.Float64,
+  }).withRoles({
+    entityKeys: ["sym"],
+    eventTime: "ts",
+    tieBreakSeq: "seq",
+    knownAt: { column: "ts" },
+    recordedAt: { column: "rrec" },
+  });
+
+  const cStrict = obs.checkCausal({ asOf: "ts", recordedAsOf: "decision_rec", vintagePolicy: "strict" });
+  const cBackfill = obs.checkCausal({ asOf: "ts", vintagePolicy: "allowBackfill" });
+  const cLaw = obs
+    .expect(law.causal({ granularity: "time", recordedAsOf: "decision_rec", vintagePolicy: "allowBackfill" }))
+    .ledger().laws[0]!;
+  assert<Equal<typeof cStrict, CausalCertificate>>();
+  assert<Equal<typeof cBackfill, CausalCertificate>>();
+  void cLaw;
+
+  // @ts-expect-error unknown recordedAsOf column
+  obs.checkCausal({ recordedAsOf: "no_such_col" });
+  // @ts-expect-error invalid vintagePolicy value
+  obs.checkCausal({ vintagePolicy: "lax" });
+  // @ts-expect-error invalid law.causal vintagePolicy
+  law.causal({ vintagePolicy: "lax" });
+  // @ts-expect-error recordedAt column must be a string
+  obs.withRoles({ recordedAt: { column: 123 } });
+
+  const jRec = obs.join(rev, { on: ["sym", "ts"], knownAt: "later", recordedAt: "later", suffix: "_r" });
+  const ljRec = obs.leftJoin(rev, { on: "sym", knownAt: "later", recordedAt: "later", suffix: "_r" });
+  // @ts-expect-error recordedAt join option only accepts "later"
+  obs.join(rev, { on: "sym", recordedAt: "earlier" });
+  // @ts-expect-error semiJoin does not accept recordedAt: "later"
+  obs.semiJoin(rev, { on: "sym", recordedAt: "later" });
+
+  const asofPair = obs.asofJoin(rev, {
+    on: "sym",
+    time: ["ts", "ts"],
+    tieBreak: "seq",
+    recordedAt: ["rec", "rrec"],
+    suffix: "_r",
+  });
+  const asofPairObj = obs.asofJoin(rev, {
+    on: "sym",
+    time: ["ts", "ts"],
+    tieBreak: "seq",
+    recordedAt: { left: "rec", right: "rrec", allowExact: false },
+    suffix: "_r",
+  });
+  const asofCutoffLit = obs.asofJoin(rev, {
+    on: "sym",
+    time: ["ts", "ts"],
+    tieBreak: "seq",
+    recordedAt: { right: "rrec", cutoff: lit("2026-10-05T14:00:00Z", t.DateTime64(3, "UTC")), allowExact: true },
+    suffix: "_r",
+  });
+  const asofCutoffParam = obs.asofJoin(rev, {
+    on: "sym",
+    time: ["ts", "ts"],
+    tieBreak: "seq",
+    recordedAt: { right: "rrec", cutoff: param("rec_cutoff"), allowExact: false },
+    suffix: "_r",
+  });
+
+  // @ts-expect-error invalid left recordedAt column in asofJoin tuple
+  obs.asofJoin(rev, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: ["missing_rec", "rrec"] });
+  // @ts-expect-error invalid right recordedAt column in asofJoin cutoff
+  obs.asofJoin(rev, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: { right: "missing_rec", cutoff: ago("1h") } });
+  // @ts-expect-error invalid cutoff expression type in asofJoin recordedAt
+  obs.asofJoin(rev, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: { right: "rrec", cutoff: 123 } });
+
+  // LocalFrame.asofJoin carries schema & MatchStatus column statically
+  type ObsRow = { readonly sym: ColType<TStr, false>; readonly ts: ColType<TTime, false>; readonly rec: ColType<TTime, false>; readonly px: ColType<TFloat, false> };
+  type RevRow = { readonly sym: ColType<TStr, false>; readonly ts: ColType<TTime, false>; readonly rrec: ColType<TTime, false>; readonly bid: ColType<TFloat, false> };
+  const locAsof = (null as unknown as LocalFrame<ObsRow>).asofJoin(null as unknown as Table<RevRow>, {
+    on: "sym",
+    time: ["ts", "ts"],
+    tieBreak: "unique",
+    recordedAt: ["rec", "rrec"],
+    validateMatch: { valid: (r) => r.bid.gt(0), as: "match_status" },
+    suffix: "_r",
+  });
+  type LocAsofSchema = typeof locAsof extends LocalFrame<infer S> ? S : never;
+  assert<Equal<LocAsofSchema["match_status"]["nullable"], false>>();
+  assert<Equal<LocAsofSchema["bid"]["nullable"], true>>();
+
+  return { jRec, ljRec, asofPair, asofPairObj, asofCutoffLit, asofCutoffParam };
+}
+
 export {
   b1Connect,
   b1Exec,
@@ -2248,4 +2368,5 @@ export {
   hDecQ,
   hDecQDist,
   hDecAgg,
+  dualClockContracts,
 };

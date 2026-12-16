@@ -172,13 +172,15 @@ export interface CausalResult {
 
 export interface CausalOptions {
   readonly asOf?: string;
+  readonly recordedAsOf?: string;
   readonly granularity?: "time" | "sequence";
+  readonly vintagePolicy?: "strict" | "allowBackfill";
   readonly allowLookahead?: readonly string[];
 }
 
 /**
  * Run all six causal checks of spec §8.2 over `root`, with optional column-scoped
- * `allowLookahead` overrides and forward taint propagation (decision 0099).
+ * `allowLookahead` overrides and dual-clock `recordedAt` enforcement (decisions 0099, 0159).
  * `scanInfo(database, table)` supplies the initial columns and declared roles of each scan leaf.
  */
 export function checkCausalPlan(
@@ -188,6 +190,8 @@ export function checkCausalPlan(
 ): CausalResult {
   const granularity: "time" | "sequence" = options?.granularity ?? "time";
   const explicitAsOf = options?.asOf;
+  const explicitRecordedAsOf = options?.recordedAsOf;
+  const vintagePolicy: "strict" | "allowBackfill" = options?.vintagePolicy ?? "strict";
   const allowedList = options?.allowLookahead?.length ? [...new Set(options.allowLookahead)].sort() : [];
   const allowed = new Set<string>(allowedList);
 
@@ -225,6 +229,10 @@ export function checkCausalPlan(
   };
 
   if (explicitAsOf !== undefined) assume(`asOf: ${quote(explicitAsOf)}`);
+  if (explicitRecordedAsOf !== undefined) assume(`recordedAsOf: ${quote(explicitRecordedAsOf)}`);
+  if (vintagePolicy === "allowBackfill") {
+    assume('vintagePolicy: "allowBackfill" (permits recordedAt after asOf; enforces knownAt <= asOf)');
+  }
   if (allowedList.length > 0) assume(`allowLookahead: [${allowedList.map(quote).join(", ")}]`);
 
   /** Timeline columns on a frame (explicit asOf if present, plus annotated eventTime & knownAt). */
@@ -254,6 +262,18 @@ export function checkCausalPlan(
       return et;
     }
     return undefined;
+  };
+
+  /** Effective left system-recording cutoff column: explicit recordedAsOf, else left's annotated recordedAt, else leftAsOf. */
+  const leftRecordedAsOfOf = (state: NodeState, lAsOf: string | undefined): string | undefined => {
+    const colNames = new Set(state.cols.map((c) => c.name));
+    if (explicitRecordedAsOf !== undefined && colNames.has(explicitRecordedAsOf)) return explicitRecordedAsOf;
+    const rec = annotated(state.facts, "recordedAt");
+    if (rec !== undefined && rec.offset === undefined) {
+      assume(`recordedAt: ${quote(rec.column)}`);
+      return rec.column;
+    }
+    return lAsOf;
   };
 
   /** Visit every direct child expression of `n` with its NodePath. */
@@ -522,6 +542,20 @@ export function checkCausalPlan(
               : `Table ${node.database}.${node.table} declares knownAt ${quote(ka.column)} as collapsed; revisions were already folded without an asOf bound.`,
           );
         }
+        const rec = annotated(facts, "recordedAt");
+        if (rec?.collapsed) {
+          if (vintagePolicy === "allowBackfill") {
+            assume(`recordedAt: ${quote(rec.column)} (collapsed snapshot permitted by vintagePolicy "allowBackfill")`);
+          } else {
+            violate(
+              path,
+              0,
+              node.final && !annotated(info.facts, "recordedAt")?.collapsed
+                ? `Table ${node.database}.${node.table} scanned with FINAL collapses revisions on recordedAt ${quote(rec.column)} without a recordedAsOf bound (or pass { vintagePolicy: "allowBackfill" }).`
+                : `Table ${node.database}.${node.table} declares recordedAt ${quote(rec.column)} as collapsed under vintagePolicy "strict" (bound recordedAt before deduplication or pass { vintagePolicy: "allowBackfill" }).`,
+            );
+          }
+        }
         const lag = annotated(facts, "assumedLag");
         if (lag) recordLag(lag);
         return { facts, proof: NO_PROOF, cols: info.cols, boundedCols: new Set(), wholeSample: false, colTaint: EMPTY_TAINT, sortTaint: NO_SORT_TAINT };
@@ -718,9 +752,10 @@ export function checkCausalPlan(
             }
           }
         });
-        // Check 3: every de-duplication must be bounded by asOf / knownAt.
+        // Check 3: every de-duplication must be bounded by asOf / knownAt (and recordedAt under vintagePolicy "strict").
         const ka = annotated(src.facts, "knownAt");
         const et = annotated(src.facts, "eventTime");
+        const rec = annotated(src.facts, "recordedAt");
         const colNames = new Set(src.cols.map((c) => c.name));
         let isBounded = false;
         if (ka !== undefined && ka.offset === undefined && src.facts.bounded) {
@@ -738,6 +773,22 @@ export function checkCausalPlan(
             facts.verb,
             "latestBy() deduplicates rows without an asOf or knownAt upper bound; future revisions can fold into earlier rows.",
           );
+        }
+        if (rec !== undefined) {
+          const recBounded =
+            (rec.offset === undefined && src.facts.boundedRecorded) ||
+            (explicitRecordedAsOf !== undefined && colNames.has(explicitRecordedAsOf) && src.boundedCols.has(explicitRecordedAsOf));
+          if (vintagePolicy === "allowBackfill") {
+            assume(`recordedAt: ${quote(rec.column)} (backfill permitted by vintagePolicy "allowBackfill")`);
+          } else if (recBounded) {
+            assume(`recordedAt: ${quote(rec.column)} (bounded before latestBy)`);
+          } else {
+            violate(
+              path,
+              facts.verb,
+              `latestBy() deduplicates rows with unbounded recordedAt ${quote(rec.column)} under vintagePolicy "strict"; add an upper-bound filter on ${quote(rec.column)} before latestBy() or pass { vintagePolicy: "allowBackfill" }.`,
+            );
+          }
         }
         return { facts, proof, cols: src.cols, boundedCols: src.boundedCols, wholeSample: src.wholeSample, colTaint: src.colTaint, sortTaint: NO_SORT_TAINT };
       }
@@ -826,6 +877,19 @@ export function checkCausalPlan(
           if (lt) reportTaintedJoinKey(path, node.time[0], lt, `left time column ${quote(node.time[0])}`);
           const rt = right.colTaint.get(node.time[1]);
           if (rt) reportTaintedJoinKey(path, node.time[1], rt, `right time column ${quote(node.time[1])}`);
+          if (node.recordedAt) {
+            if ("left" in node.recordedAt) {
+              const lRecT = left.colTaint.get(node.recordedAt.left);
+              if (lRecT) reportTaintedJoinKey(path, node.recordedAt.left, lRecT, `left recordedAt column ${quote(node.recordedAt.left)}`);
+              const rRecT = right.colTaint.get(node.recordedAt.right);
+              if (rRecT) reportTaintedJoinKey(path, node.recordedAt.right, rRecT, `right recordedAt column ${quote(node.recordedAt.right)}`);
+            } else {
+              const cPath = [...path, "recordedAt", "cutoff"];
+              walkExpr(node.recordedAt.cutoff, cPath, facts.verb, right);
+              const rRecT = right.colTaint.get(node.recordedAt.right);
+              if (rRecT) reportTaintedJoinKey(cPath, node.recordedAt.right, rRecT, `right recordedAt column ${quote(node.recordedAt.right)}`);
+            }
+          }
           if (node.tieBreak !== "unique") {
             node.tieBreak.forEach((k, i) => {
               const tPath = [...path, "tieBreak", i, "expr"];
@@ -876,6 +940,7 @@ export function checkCausalPlan(
         const rKnownAt = annotated(right.facts, "knownAt");
         const rLag = annotated(right.facts, "assumedLag");
         const rEventTime = annotated(right.facts, "eventTime");
+        const rRecordedAt = annotated(right.facts, "recordedAt");
         const lAsOf = leftAsOfOf(left);
 
         if (rKnownAt) {
@@ -947,6 +1012,83 @@ export function checkCausalPlan(
           }
         }
 
+        // Dual-clock system-recording check (decision 0159): under vintagePolicy "strict", joined right input
+        // carrying annotated recordedAt must satisfy right.recordedAt <= left.recordedAsOf (or static cutoff).
+        if (rRecordedAt) {
+          if (vintagePolicy === "allowBackfill") {
+            assume(`recordedAt: ${quote(rRecordedAt.column)} (backfill permitted by vintagePolicy "allowBackfill")`);
+          } else {
+            assume(`recordedAt: ${quote(rRecordedAt.column)}${rRecordedAt.offset ? ` (+${durationText(rRecordedAt.offset)})` : ""}`);
+            if (rRecordedAt.collapsed) {
+              joinReport(
+                path,
+                facts.verb,
+                `Joined right input's recordedAt ${quote(rRecordedAt.column)} has collapsed revisions (unbounded deduplication) under vintagePolicy "strict"; bound ${quote(rRecordedAt.column)} before deduplication or pass { vintagePolicy: "allowBackfill" }.`,
+                true,
+              );
+            }
+            const lRecAsOf = leftRecordedAsOfOf(left, lAsOf);
+            const staticRightBound = rRecordedAt.offset === undefined && right.boundedCols.has(rRecordedAt.column);
+            if (staticRightBound) {
+              assume(`recordedAt: ${quote(rRecordedAt.column)} (bounded on right input)`);
+            } else if (node.kind === "asofJoin") {
+              const offsetFree = rRecordedAt.offset === undefined;
+              const cutoffGuard =
+                offsetFree &&
+                node.recordedAt !== undefined &&
+                "cutoff" in node.recordedAt &&
+                node.recordedAt.right === rRecordedAt.column &&
+                !(node.recordedAt.cutoff.kind === "param" && node.recordedAt.cutoff.optional);
+              const pairGuard =
+                offsetFree &&
+                lRecAsOf !== undefined &&
+                ((node.recordedAt !== undefined &&
+                  "left" in node.recordedAt &&
+                  node.recordedAt.left === lRecAsOf &&
+                  node.recordedAt.right === rRecordedAt.column) ||
+                  (node.direction === "backward" && node.time[0] === lRecAsOf && node.time[1] === rRecordedAt.column));
+              if (cutoffGuard) {
+                assume(`recordedAt: ${quote(rRecordedAt.column)} (bounded by asofJoin cutoff)`);
+              } else if (pairGuard) {
+                assume(`recordedAt: ${quote(rRecordedAt.column)} <= ${quote(lRecAsOf!)} (guarded by asofJoin)`);
+              } else if (!lRecAsOf) {
+                joinReport(
+                  path,
+                  facts.verb,
+                  `Joined right input declares recordedAt ${quote(rRecordedAt.column)}, but left input has no annotated recordedAt, eventTime/knownAt, or recordedAsOf/asOf column to bound it against under vintagePolicy "strict" (pass asofJoin({ recordedAt }), filter ${quote(rRecordedAt.column)}, or pass { vintagePolicy: "allowBackfill" }).`,
+                  true,
+                );
+              } else {
+                joinReport(
+                  path,
+                  facts.verb,
+                  `asofJoin() does not enforce right.recordedAt (${quote(rRecordedAt.column)}${rRecordedAt.offset ? ` + ${durationText(rRecordedAt.offset)}` : ""}) <= left.recordedAsOf (${quote(lRecAsOf)}) under vintagePolicy "strict"; pass asofJoin({ recordedAt: [${quote(lRecAsOf)}, ${quote(rRecordedAt.column)}] }), bound ${quote(rRecordedAt.column)} in filter(), or pass { vintagePolicy: "allowBackfill" }.`,
+                  true,
+                );
+              }
+            } else if (!lRecAsOf) {
+              joinReport(
+                path,
+                facts.verb,
+                `Joined right input declares recordedAt ${quote(rRecordedAt.column)}, but left input has no annotated recordedAt, eventTime/knownAt, or recordedAsOf/asOf column to bound it against under vintagePolicy "strict" (bound ${quote(rRecordedAt.column)} or pass { vintagePolicy: "allowBackfill" }).`,
+                true,
+              );
+            } else {
+              const recOffsetNs = rRecordedAt.offset === undefined ? 0n : fixedNs(rRecordedAt.offset);
+              if (!provesJoinBound(node, rRecordedAt.column, recOffsetNs, lRecAsOf)) {
+                joinReport(
+                  path,
+                  facts.verb,
+                  `join() with right input carrying recordedAt ${quote(rRecordedAt.column)} does not enforce right.recordedAt (${quote(rRecordedAt.column)}) <= left.recordedAsOf (${quote(lRecAsOf)}) under vintagePolicy "strict"; bound ${quote(rRecordedAt.column)} in join({ where }) or filter(), or pass { vintagePolicy: "allowBackfill" }.`,
+                  true,
+                );
+              } else {
+                assume(`recordedAt: ${quote(rRecordedAt.column)} <= ${quote(lRecAsOf)}`);
+              }
+            }
+          }
+        }
+
         const boundedCols = new Set(left.boundedCols);
         return { facts, proof, cols: outCols, boundedCols, wholeSample: left.wholeSample && right.wholeSample, colTaint, sortTaint: NO_SORT_TAINT };
       }
@@ -986,6 +1128,18 @@ export function checkCausalPlan(
         const ka = annotated(facts, "knownAt");
         if (ka?.collapsed && !src.facts.folded) {
           violate(path, facts.verb, `withRoles() declares knownAt ${quote(ka.column)} as collapsed; revisions were already folded without an asOf bound.`);
+        }
+        const rec = annotated(facts, "recordedAt");
+        if (rec?.collapsed && !src.facts.foldedRecorded) {
+          if (vintagePolicy === "allowBackfill") {
+            assume(`recordedAt: ${quote(rec.column)} (collapsed snapshot permitted by vintagePolicy "allowBackfill")`);
+          } else {
+            violate(
+              path,
+              facts.verb,
+              `withRoles() declares recordedAt ${quote(rec.column)} as collapsed under vintagePolicy "strict"; revisions were already folded without a recordedAsOf bound (or pass { vintagePolicy: "allowBackfill" }).`,
+            );
+          }
         }
         const lag = annotated(facts, "assumedLag");
         if (lag) recordLag(lag);
@@ -1107,6 +1261,13 @@ export function checkCausalPlan(
     } else {
       for (const f of s.origins) pushFinding(f);
     }
+  }
+  if (explicitRecordedAsOf !== undefined && rootState.colTaint.has(explicitRecordedAsOf)) {
+    violate(
+      [],
+      rootState.facts.verb,
+      `recordedAsOf column ${quote(explicitRecordedAsOf)} carries look-ahead taint and cannot certify system-recording time causality.`,
+    );
   }
 
   const certificate: CausalCertificate = Object.freeze({

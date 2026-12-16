@@ -2959,37 +2959,56 @@ class Machine {
       this.#sides = undefined;
     }
 
+    const recSpec = node.recordedAt;
+    const hasCutoff = recSpec !== undefined && "cutoff" in recSpec;
+    const hasLeftPair = recSpec !== undefined && "left" in recSpec;
+    const cutoffPrep = hasCutoff
+      ? this.prepare({ kind: "bin", op: recSpec.allowExact ? "LTE" : "LT", lhs: { kind: "col", name: recSpec.right }, rhs: recSpec.cutoff } as Node, right.cols)
+      : null;
+    const lRecIdx = hasLeftPair ? at(left.cols, recSpec.left) : -1;
+    const rRecIdx = hasLeftPair ? at(right.cols, recSpec.right) : -1;
+    const lRecTy = hasLeftPair ? left.cols[lRecIdx]!.ty : undefined;
+    const rRecTy = hasLeftPair ? right.cols[rRecIdx]!.ty : undefined;
+
     const lKeyIdxs = node.on.map((key) => at(left.cols, key));
     const rKeyIdxs = node.on.map((key) => at(right.cols, key));
     const leftFill = left.cols.map((): Value => null);
 
-    // Filter eligible right rows (non-null time and non-null, non-NaN join keys) and apply S10 dedup when tieBreak != "unique".
-    const eligibleRight: { readonly row: Row; readonly ns: bigint }[] = [];
+    // Filter eligible right rows (non-null time/keys/recordedAt and cutoff) and apply S10 dedup when not deferred to per-left-row recordedAt evaluation.
+    const eligibleRight: { readonly row: Row; readonly ns: bigint; readonly recNs?: bigint }[] = [];
     for (const r of right.rows) {
       const rNs = timeNs(r[rTimeIdx]!, rTimeTy);
       if (rNs === null) continue;
       if (rKeyIdxs.some((i) => r[i] === null || (typeof r[i] === "number" && Number.isNaN(r[i])))) continue;
-      eligibleRight.push({ row: r, ns: rNs });
+      if (cutoffPrep && cutoffPrep.at(r, null) !== true) continue;
+      let recNs: bigint | undefined;
+      if (hasLeftPair) {
+        const parsed = timeNs(r[rRecIdx]!, rRecTy!);
+        if (parsed === null) continue;
+        recNs = parsed;
+      }
+      eligibleRight.push({ row: r, ns: rNs, ...(recNs === undefined ? {} : { recNs }) });
     }
 
-    let candidates: { readonly row: Row; readonly ns: bigint }[];
-    if (node.tieBreak === "unique") {
+    const reversed = node.tieBreak !== "unique" && node.tieBreak[0]!.dir === "desc";
+    const beats = (cand: Row, best: Row): boolean => {
+      const candPair = [...leftFill, ...cand];
+      const bestPair = [...leftFill, ...best];
+      for (const { key, at: evalOrd, ty } of ordPreps) {
+        const c = this.#sortKey(evalOrd(candPair, null), evalOrd(bestPair, null), key, ty);
+        if (c !== 0) return c > 0;
+      }
+      for (let i = 0; i < right.cols.length; i++) {
+        const c = this.#beatsVal(cand[i]!, best[i]!, right.cols[i]!.ty, reversed);
+        if (c !== 0) return c > 0;
+      }
+      return false;
+    };
+
+    let candidates: { readonly row: Row; readonly ns: bigint; readonly recNs?: bigint }[];
+    if (node.tieBreak === "unique" || hasLeftPair) {
       candidates = eligibleRight;
     } else {
-      const reversed = node.tieBreak[0]!.dir === "desc";
-      const beats = (cand: Row, best: Row): boolean => {
-        const candPair = [...leftFill, ...cand];
-        const bestPair = [...leftFill, ...best];
-        for (const { key, at: evalOrd, ty } of ordPreps) {
-          const c = this.#sortKey(evalOrd(candPair, null), evalOrd(bestPair, null), key, ty);
-          if (c !== 0) return c > 0;
-        }
-        for (let i = 0; i < right.cols.length; i++) {
-          const c = this.#beatsVal(cand[i]!, best[i]!, right.cols[i]!.ty, reversed);
-          if (c !== 0) return c > 0;
-        }
-        return false;
-      };
       const winners = new Map<string, { readonly row: Row; readonly ns: bigint }>();
       for (const entry of eligibleRight) {
         const gid = [...rKeyIdxs.map((i) => this.#identity(entry.row[i]!)), entry.ns.toString()].join("\u0000");
@@ -3017,8 +3036,12 @@ class Machine {
     const rows: Row[] = [];
     for (const l of left.rows) {
       const lNs = timeNs(l[lTimeIdx]!, lTimeTy);
-      const lOk = lNs !== null && lKeyIdxs.every((i) => l[i] !== null && !(typeof l[i] === "number" && Number.isNaN(l[i])));
-      let best: { readonly row: Row; readonly ns: bigint } | undefined;
+      const lRecNs = hasLeftPair ? timeNs(l[lRecIdx]!, lRecTy!) : null;
+      const lOk =
+        lNs !== null &&
+        (!hasLeftPair || lRecNs !== null) &&
+        lKeyIdxs.every((i) => l[i] !== null && !(typeof l[i] === "number" && Number.isNaN(l[i])));
+      let best: { readonly row: Row; readonly ns: bigint; readonly recNs?: bigint } | undefined;
       let tied = false;
       if (lOk) {
         for (const cand of candidates) {
@@ -3027,13 +3050,18 @@ class Machine {
               ? node.allowExact ? cand.ns <= lNs! : cand.ns < lNs!
               : node.allowExact ? cand.ns >= lNs! : cand.ns > lNs!;
           if (!inDir) continue;
+          if (hasLeftPair && !(recSpec.allowExact ? cand.recNs! <= lRecNs! : cand.recNs! < lRecNs!)) continue;
           const pair = [...l, ...cand.row];
           if (!keyTests.every((test) => test.at(pair, null) === true)) continue;
           if (!best) {
             best = cand;
             tied = false;
           } else if (cand.ns === best.ns) {
-            tied = true;
+            if (hasLeftPair && node.tieBreak !== "unique") {
+              if (beats(cand.row, best.row)) best = cand;
+            } else {
+              tied = true;
+            }
           } else if (node.direction === "backward" ? cand.ns > best.ns : cand.ns < best.ns) {
             best = cand;
             tied = false;
@@ -3083,8 +3111,9 @@ class Machine {
       return tests.every((test, i) => test.at(pair, null) === true || (i < nulls.length && node.nullsEqual && l[nulls[i]![0]] === null && r[nulls[i]![1]] === null));
     };
     const added = node.how === "semi" || node.how === "anti" ? [] : right.cols.map((col, i) => ({ col, i })).filter(({ col }) => !node.on.includes(col.name));
-    // knownAt: "later": the left side's knownAt column is the later of the two, NULL where either is (§8.1, decision 0062).
+    // knownAt/recordedAt: "later": the left side's timestamp column is the later of the two, NULL where either is (§8.1, decisions 0062, 0159).
     const later = node.knownAt ? ([at(left.cols, node.knownAt[0]), at(right.cols, node.knownAt[1])] as const) : undefined;
+    const recLater = node.recordedAt ? ([at(left.cols, node.recordedAt[0]), at(right.cols, node.recordedAt[1])] as const) : undefined;
     const onSet = new Set(node.on);
     const fullKeyTy = (a: Ty, b: Ty): Ty => {
       const nulls = a.nullable || b.nullable;
@@ -3148,10 +3177,16 @@ class Machine {
         ? l.map((v, i) => (onSet.has(left.cols[i]!.name) ? castKey(v, left.cols[i]!.ty, leftColsOut[i]!.ty) : v))
         : l;
     const joinedLeft = (l: Row, r: Row): Row => {
-      if (!later) return leftRowOut(l);
-      const [a, b] = [l[later[0]]!, r[later[1]]!];
+      if (!later && !recLater) return leftRowOut(l);
       const out = [...l];
-      out[later[0]] = a === null || b === null ? null : this.#order(a, b, left.cols[later[0]]!.ty) >= 0 ? a : b;
+      if (later) {
+        const [a, b] = [l[later[0]]!, r[later[1]]!];
+        out[later[0]] = a === null || b === null ? null : this.#order(a, b, left.cols[later[0]]!.ty) >= 0 ? a : b;
+      }
+      if (recLater) {
+        const [a, b] = [out[recLater[0]]!, r[recLater[1]]!];
+        out[recLater[0]] = a === null || b === null ? null : this.#order(a, b, left.cols[recLater[0]]!.ty) >= 0 ? a : b;
+      }
       return out;
     };
     const rows: Row[] = [];

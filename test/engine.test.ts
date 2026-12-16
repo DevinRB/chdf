@@ -6910,3 +6910,276 @@ test("S15, S16, S25, L8 [fixture]: calendar and period-end primitives handle pre
     assert.ok(Number(g.split("/")[0]) < Number(g.split("/")[1]), `expected ${label} granule pruning, got ${g}`);
   }
 });
+
+test("S20, S8, L9, L12 [fixture]: (decision 0159) join({ recordedAt: 'later' }) and dual-clock asofJoin({ recordedAt }) SCD-2 cutoff & pair guards match ClickHouse and reference interpreter across join_use_nulls, aggregate_functions_null_for_empty, and join_algorithm", async () => {
+  type RefTable = import("./reference.ts").Table;
+  const { interpret } = await import("./reference.ts");
+  const { compare } = await import("./differential.ts");
+
+  // Part A: join({ recordedAt: "later" }) & same-column { knownAt: "later", recordedAt: "later" } chaining
+  db.exec("CREATE TABLE market.dcl_j (id UInt8, k Int32, at Nullable(DateTime('UTC')), rec Nullable(DateTime('UTC'))) ENGINE = Memory");
+  db.exec("INSERT INTO market.dcl_j VALUES (1, 1, '2026-01-01 10:00:00', '2026-01-01 10:05:00'), (2, 2, '2026-01-01 10:00:00', '2026-01-01 10:20:00'), (3, 3, '2026-01-01 12:00:00', '2026-01-01 12:05:00'), (4, 4, '2026-01-01 09:00:00', NULL)");
+  db.exec("CREATE TABLE market.dcr_j (k Int32, at Nullable(DateTime('UTC')), rec Nullable(DateTime('UTC')), v String) ENGINE = Memory");
+  db.exec("INSERT INTO market.dcr_j VALUES (1, '2026-01-01 11:00:00', '2026-01-01 11:05:00', 'a'), (2, '2026-01-01 09:00:00', '2026-01-01 10:15:00', 'b'), (4, '2026-01-01 08:00:00', '2026-01-01 09:30:00', 'd')");
+
+  const jl = tableRef("market", "dcl_j", {
+    id: t.UInt8,
+    k: t.Int32,
+    at: t.Nullable(t.DateTime("UTC")),
+    rec: t.Nullable(t.DateTime("UTC")),
+  }).withRoles({ knownAt: { column: "at" }, recordedAt: { column: "rec" } });
+  const jr = tableRef("market", "dcr_j", {
+    k: t.Int32,
+    at: t.Nullable(t.DateTime("UTC")),
+    rec: t.Nullable(t.DateTime("UTC")),
+    v: t.String,
+  }).withRoles({ knownAt: { column: "at" }, recordedAt: { column: "rec" } });
+
+  const sec = (iso: string): string => String(Math.floor(Date.parse(iso) / 1000));
+  const jlRef: RefTable = {
+    columns: [
+      { name: "id", type: "UInt8" },
+      { name: "k", type: "Int32" },
+      { name: "at", type: "Nullable(DateTime('UTC'))" },
+      { name: "rec", type: "Nullable(DateTime('UTC'))" },
+    ],
+    rows: [
+      ["1", "1", sec("2026-01-01T10:00:00Z"), sec("2026-01-01T10:05:00Z")],
+      ["2", "2", sec("2026-01-01T10:00:00Z"), sec("2026-01-01T10:20:00Z")],
+      ["3", "3", sec("2026-01-01T12:00:00Z"), sec("2026-01-01T12:05:00Z")],
+      ["4", "4", sec("2026-01-01T09:00:00Z"), null],
+    ],
+  };
+  const jrRef: RefTable = {
+    columns: [
+      { name: "k", type: "Int32" },
+      { name: "at", type: "Nullable(DateTime('UTC'))" },
+      { name: "rec", type: "Nullable(DateTime('UTC'))" },
+      { name: "v", type: "String" },
+    ],
+    rows: [
+      ["1", sec("2026-01-01T11:00:00Z"), sec("2026-01-01T11:05:00Z"), "a"],
+      ["2", sec("2026-01-01T09:00:00Z"), sec("2026-01-01T10:15:00Z"), "b"],
+      ["4", sec("2026-01-01T08:00:00Z"), sec("2026-01-01T09:30:00Z"), "d"],
+    ],
+  };
+
+  for (const how of ["inner", "left"] as const) {
+    const joined = jl.join(jr, { on: "k", how, knownAt: "later", recordedAt: "later", suffix: "_r" }).select("id", "at", "rec").sortBy("id");
+    assert.deepEqual(joined.roles().roles.recordedAt, { column: "rec" });
+    for (const join_use_nulls of both) {
+      const rows = db.run(joined, { join_use_nulls });
+      assert.deepEqual(
+        rows.map((r) => `${r["id"]} ${r["at"]} ${r["rec"]}`),
+        [
+          "1 2026-01-01 11:00:00 2026-01-01 11:05:00",
+          "2 2026-01-01 10:00:00 2026-01-01 10:20:00",
+          ...(how === "left" ? ["3 2026-01-01 12:00:00 2026-01-01 12:05:00"] : []),
+          "4 2026-01-01 09:00:00 null",
+        ],
+        `${how} join_use_nulls=${join_use_nulls}`,
+      );
+      const ans = interpret(JSON.parse(canonicalize(joined.toIR())), new Map([["market.dcl_j", jlRef], ["market.dcr_j", jrRef]]));
+      assert.equal(compare(rows, ans), undefined, `${how} join reference mismatch`);
+    }
+  }
+
+  // Same left column carrying both knownAt and recordedAt with { knownAt: "later", recordedAt: "later" } chains both maxes (incl. reference.ts fix!).
+  const sameL = jl.withRoles({ knownAt: { column: "at" }, recordedAt: { column: "at" } });
+  const sameJoined = sameL.leftJoin(jr, { on: "k", knownAt: "later", recordedAt: "later", suffix: "_r" }).select("id", "at").sortBy("id");
+  for (const rewrites of [true, false]) {
+    const compiled = sameJoined.sql({ rewrites });
+    const rows = db.query(compiled.sql, wireParams(compiled));
+    assert.deepEqual(
+      rows,
+      [
+        { id: "1", at: "2026-01-01 11:05:00" }, // max(max(10:00, 11:00), 11:05) = 11:05
+        { id: "2", at: "2026-01-01 10:15:00" }, // max(max(10:00, 09:00), 10:15) = 10:15
+        { id: "3", at: "2026-01-01 12:00:00" }, // unmatched -> left at
+        { id: "4", at: "2026-01-01 09:30:00" }, // max(max(09:00, 08:00), 09:30) = 09:30
+      ],
+      `same-col rewrites=${rewrites}`,
+    );
+    const ans = interpret(JSON.parse(canonicalize(sameJoined.toIR())), new Map([["market.dcl_j", jlRef], ["market.dcr_j", jrRef]]));
+    assert.equal(compare(rows, ans), undefined, `same-col reference mismatch rewrites=${rewrites}`);
+  }
+
+  // Part B: asofJoin({ recordedAt }) SCD-2 revisions sharing identical (sym, ts) at distinct r_rec vintages + NULLs + tieBreak + tolerance + validateMatch + cutoff
+  db.exec("CREATE TABLE market.dc_asof_l (id UInt8, sym Nullable(String), ts Nullable(DateTime64(3, 'UTC')), l_rec Nullable(DateTime64(3, 'UTC'))) ENGINE = Memory");
+  db.exec(`INSERT INTO market.dc_asof_l VALUES
+    (1, 'SPY', '2026-01-01 10:00:00.000', '2026-01-01 10:05:00.000'),
+    (2, 'SPY', '2026-01-01 10:00:00.000', '2026-01-01 10:15:00.000'),
+    (3, 'SPY', '2026-01-01 10:02:00.000', '2026-01-01 10:25:00.000'),
+    (4, 'SPY', '2026-01-01 10:02:00.000', '2026-01-01 10:00:00.000'),
+    (5, 'SPY', '2026-01-01 10:02:00.000', NULL),
+    (6, NULL,  '2026-01-01 10:00:00.000', '2026-01-01 10:25:00.000')`);
+
+  db.exec("CREATE TABLE market.dc_asof_r (sym Nullable(String), ts DateTime64(3, 'UTC'), r_rec Nullable(DateTime64(3, 'UTC')), seq UInt32, ver UInt8, px Float64, ok Nullable(UInt8)) ENGINE = Memory");
+  db.exec(`INSERT INTO market.dc_asof_r VALUES
+    ('SPY', '2026-01-01 10:00:00.000', '2026-01-01 10:05:00.000', 1, 1, 100.0, 1),
+    ('SPY', '2026-01-01 10:00:00.000', '2026-01-01 10:15:00.000', 1, 2, 101.0, 0),
+    ('SPY', '2026-01-01 10:00:00.000', '2026-01-01 10:15:00.000', 2, 3, 102.0, 1),
+    ('SPY', '2026-01-01 10:00:00.000', '2026-01-01 10:25:00.000', 1, 4, 103.0, 1),
+    ('SPY', '2026-01-01 10:01:00.000', '2026-01-01 10:20:00.000', 1, 5, 104.0, NULL),
+    ('SPY', '2026-01-01 10:01:00.000', NULL,                      2, 6, 105.0, 1)`);
+
+  const AL = tableRef("market", "dc_asof_l", {
+    id: t.UInt8,
+    sym: t.Nullable(t.String),
+    ts: t.Nullable(t.DateTime64(3, "UTC")),
+    l_rec: t.Nullable(t.DateTime64(3, "UTC")),
+  });
+  const AR = tableRef("market", "dc_asof_r", {
+    sym: t.Nullable(t.String),
+    ts: t.DateTime64(3, "UTC"),
+    r_rec: t.Nullable(t.DateTime64(3, "UTC")),
+    seq: t.UInt32,
+    ver: t.UInt8,
+    px: t.Float64,
+    ok: t.Nullable(t.UInt8),
+  });
+
+  const ms = (iso: string): string => String(Date.parse(iso));
+  const alRef: RefTable = {
+    columns: [
+      { name: "id", type: "UInt8" },
+      { name: "sym", type: "Nullable(String)" },
+      { name: "ts", type: "Nullable(DateTime64(3, 'UTC'))" },
+      { name: "l_rec", type: "Nullable(DateTime64(3, 'UTC'))" },
+    ],
+    rows: [
+      ["1", "SPY", ms("2026-01-01T10:00:00.000Z"), ms("2026-01-01T10:05:00.000Z")],
+      ["2", "SPY", ms("2026-01-01T10:00:00.000Z"), ms("2026-01-01T10:15:00.000Z")],
+      ["3", "SPY", ms("2026-01-01T10:02:00.000Z"), ms("2026-01-01T10:25:00.000Z")],
+      ["4", "SPY", ms("2026-01-01T10:02:00.000Z"), ms("2026-01-01T10:00:00.000Z")],
+      ["5", "SPY", ms("2026-01-01T10:02:00.000Z"), null],
+      ["6", null, ms("2026-01-01T10:00:00.000Z"), ms("2026-01-01T10:25:00.000Z")],
+    ],
+  };
+  const arRef: RefTable = {
+    columns: [
+      { name: "sym", type: "Nullable(String)" },
+      { name: "ts", type: "DateTime64(3, 'UTC')" },
+      { name: "r_rec", type: "Nullable(DateTime64(3, 'UTC'))" },
+      { name: "seq", type: "UInt32" },
+      { name: "ver", type: "UInt8" },
+      { name: "px", type: "Float64" },
+      { name: "ok", type: "Nullable(UInt8)" },
+    ],
+    rows: [
+      ["SPY", ms("2026-01-01T10:00:00.000Z"), ms("2026-01-01T10:05:00.000Z"), "1", "1", "100", "1"],
+      ["SPY", ms("2026-01-01T10:00:00.000Z"), ms("2026-01-01T10:15:00.000Z"), "1", "2", "101", "0"],
+      ["SPY", ms("2026-01-01T10:00:00.000Z"), ms("2026-01-01T10:15:00.000Z"), "2", "3", "102", "1"],
+      ["SPY", ms("2026-01-01T10:00:00.000Z"), ms("2026-01-01T10:25:00.000Z"), "1", "4", "103", "1"],
+      ["SPY", ms("2026-01-01T10:01:00.000Z"), ms("2026-01-01T10:20:00.000Z"), "1", "5", "104", null],
+      ["SPY", ms("2026-01-01T10:01:00.000Z"), null, "2", "6", "105", "1"],
+    ],
+  };
+  const asofTables = new Map<string, RefTable>([["market.dc_asof_l", alRef], ["market.dc_asof_r", arRef]]);
+  const allSettings: readonly Record<string, string | number>[] = [...JOIN_SETTINGS, ...REDUCTION_SETTINGS];
+  const redSettings: readonly Record<string, string | number>[] = [...REDUCTION_SETTINGS];
+
+  const verifyDualAsof = (label: string, frame: any, due: Record<string, string | null>[], bind?: Record<string, BindValue>, settingsList: readonly Record<string, string | number>[] = allSettings) => {
+    for (const settings of settingsList) {
+      assert.deepEqual(db.run(frame, settings), due, `${label} (${JSON.stringify(settings)})`);
+    }
+    const ans = interpret(JSON.parse(canonicalize(frame.toIR())), asofTables, new Map(Object.entries(bind ?? {})));
+    assert.equal(compare(due, ans), undefined, `${label}: reference interpreter mismatch`);
+  };
+
+  // 1. Pair mode allowExact=true with tieBreak=["seq", "ver"] + tolerance + validateMatch (picks ver=1 for 10:05, ver=3 for 10:15 since seq=2>seq=1, ver=5 for 10:02@10:25)
+  verifyDualAsof(
+    "pair allowExact=true left + validateMatch",
+    AL.asofJoin(AR, {
+      on: "sym",
+      time: ["ts", "ts"],
+      tolerance: "2m",
+      tieBreak: ["seq", "ver"],
+      recordedAt: ["l_rec", "r_rec"],
+      validateMatch: { valid: (x) => x.ok.gt(0), as: "status" },
+      suffix: "_r",
+    }).select("id", "ver", "px", "status").sortBy("id"),
+    [
+      { id: "1", ver: "1", px: "100", status: "valid" },
+      { id: "2", ver: "3", px: "102", status: "valid" },
+      { id: "3", ver: "5", px: "104", status: "invalid" },
+      { id: "4", ver: null, px: null, status: "unmatched" },
+      { id: "5", ver: null, px: null, status: "unmatched" },
+      { id: "6", ver: null, px: null, status: "unmatched" },
+    ],
+  );
+
+  // 2. Pair mode allowExact=false + inner + tieBreak="seq": row 1 @10:05 strictly > 10:05 unmatched; row 2 @10:15 only sees r_rec<10:15 -> ver=1 (10:05); row 3 @10:25 sees 10:01@10:20 -> ver=5
+  verifyDualAsof(
+    "pair allowExact=false inner tieBreak=seq",
+    AL.asofJoin(AR, {
+      on: "sym",
+      time: ["ts", "ts"],
+      how: "inner",
+      tieBreak: "seq",
+      recordedAt: { left: "l_rec", right: "r_rec", allowExact: false },
+      suffix: "_r",
+    }).select("id", "ver", "px").sortBy("id"),
+    [
+      { id: "2", ver: "1", px: "100" },
+      { id: "3", ver: "5", px: "104" },
+    ],
+  );
+
+  // 3. Pair mode allowExact=true with tieBreak=["ver"] on row 2 @10:15 selects ver=3 (highest ver among r_rec <= 10:15)
+  verifyDualAsof(
+    "pair allowExact=true tieBreak=[ver]",
+    AL.filter((r) => r.id.eq(2)).asofJoin(AR, {
+      on: "sym",
+      time: ["ts", "ts"],
+      tieBreak: ["ver"],
+      recordedAt: { left: "l_rec", right: "r_rec", allowExact: true },
+      suffix: "_r",
+    }).select("id", "ver", "px").sortBy("id"),
+    [{ id: "2", ver: "3", px: "102" }],
+    undefined,
+    redSettings,
+  );
+
+  // 4. Static lit cutoff & parameterized param("rec_cut") cutoff (allowExact true & false) including native ASOF JOIN fast path ("unique" / filtered)
+  const cutBind = { rec_cut: "2026-01-01T10:15:00.000Z" };
+  verifyDualAsof(
+    "param cutoff allowExact=true",
+    AL.asofJoin(AR, {
+      on: "sym",
+      time: ["ts", "ts"],
+      tieBreak: "seq",
+      recordedAt: { right: "r_rec", cutoff: param("rec_cut"), allowExact: true },
+      suffix: "_r",
+    }).bind(cutBind).select("id", "ver").sortBy("id"),
+    [
+      { id: "1", ver: "3" },
+      { id: "2", ver: "3" },
+      { id: "3", ver: "3" },
+      { id: "4", ver: "3" },
+      { id: "5", ver: "3" },
+      { id: "6", ver: null },
+    ],
+    cutBind,
+    redSettings,
+  );
+
+  // Cutoff allowExact=false with unique filtered right (exercises native ASOF LEFT JOIN fast path)
+  const arUnique = AR.filter((r) => r.ver.isIn([1, 4, 5]));
+  verifyDualAsof(
+    "lit cutoff allowExact=false native ASOF fast path",
+    AL.filter((r) => r.id.isIn([1, 3]).and(r.ts.notNull())).asofJoin(arUnique, {
+      on: "sym",
+      time: ["ts", "ts"],
+      tieBreak: "unique",
+      recordedAt: { right: "r_rec", cutoff: lit("2026-01-01T10:20:00.000Z", t.DateTime64(3, "UTC")), allowExact: false },
+      suffix: "_r",
+    }).select("id", "ver").sortBy("id"),
+    [
+      { id: "1", ver: "1" },
+      { id: "3", ver: "1" }, // 10:01 recorded at 10:20 is excluded when allowExact=false, so falls back to 10:00 ver=1!
+    ],
+    undefined,
+    redSettings,
+  );
+});

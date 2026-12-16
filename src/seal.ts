@@ -254,6 +254,8 @@ function compileOne(
   const causalCert = resolved.checkCausal({
     granularity: causalLaw?.kind === "causal" ? causalLaw.granularity : "time",
     ...(allowLookahead.length ? { allowLookahead } : {}),
+    ...(causalLaw?.kind === "causal" && causalLaw.recordedAsOf !== undefined ? { recordedAsOf: causalLaw.recordedAsOf } : {}),
+    ...(causalLaw?.kind === "causal" && causalLaw.vintagePolicy !== undefined ? { vintagePolicy: causalLaw.vintagePolicy } : {}),
   });
   const roles = resolved.roles().roles;
   // L14: observed values are advisory only and never enter types, plans, versions, or manifests.

@@ -875,4 +875,26 @@ export const questions: readonly Question[] = [
         }))
         .sortBy("number"),
   },
+  {
+    id: "pr-ci-point-in-time",
+    asks: "For each pull request, what was its latest CI run recorded by the pull request's updated timestamp (bitemporal audit)?",
+    // Exercises dual-clock bitemporal support (#512): Roles.recordedAt, asofJoin({ recordedAt }), and verified law.causal().
+    frame: () =>
+      pulls
+        .withRoles({ eventTime: "updated_at", knownAt: { column: "updated_at" }, recordedAt: { column: "updated_at" } })
+        .asofJoin(
+          completedRuns().withRoles({ eventTime: "created_at", knownAt: { column: "created_at" }, recordedAt: { column: "created_at" } }),
+          {
+            on: "head_sha",
+            time: ["updated_at", "created_at"],
+            tieBreak: "id",
+            recordedAt: { left: "updated_at", right: "created_at", allowExact: true },
+            how: "left",
+            suffix: "_run",
+          },
+        )
+        .expect(law.causal())
+        .select("number", "state", "created_at", "updated_at", "id", "workflow", "conclusion")
+        .sortBy("number"),
+  },
 ];

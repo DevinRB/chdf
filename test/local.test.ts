@@ -2835,6 +2835,162 @@ test("S15, S16, S25 [fixture]: toLocal() matches ClickHouse for lastDayOfMonth, 
   );
 });
 
+test("S20, S10, L8 [fixture]: (§5.7, decision 0159) toLocal().asofJoin() matches ClickHouse and reference interpreter across backward/forward, tolerance, tieBreak, validateMatch, and dual-clock recordedAt pair & cutoff", async () => {
+  type RefTable = import("./reference.ts").Table;
+  const { interpret } = await import("./reference.ts");
+  const { canonicalize, wireParams } = await import("../src/index.ts");
+
+  db.exec("DROP TABLE IF EXISTS local_asof_l");
+  db.exec("DROP TABLE IF EXISTS local_asof_r");
+  db.exec("CREATE TABLE local_asof_l (id UInt32, sym Nullable(String), ts Nullable(DateTime64(3, 'UTC')), l_rec Nullable(DateTime64(3, 'UTC')), px Float64) ENGINE = Memory");
+  db.exec("CREATE TABLE local_asof_r (sym Nullable(String), ts DateTime64(6, 'America/New_York'), r_rec Nullable(DateTime64(3, 'UTC')), seq UInt32, ver UInt8, bid Float64, ok Nullable(Int32)) ENGINE = Memory");
+  db.exec(`
+    INSERT INTO local_asof_l VALUES
+      (1, 'SPY', '2026-01-01 00:00:00.000', '2026-01-01 00:05:00.000', 100.0),
+      (2, 'SPY', '2026-01-01 00:00:01.000', '2026-01-01 00:10:00.000', 101.0),
+      (3, 'SPY', '2026-01-01 00:00:05.000', '2026-01-01 00:20:00.000', 102.0),
+      (4, 'SPY', '2026-01-01 00:00:05.000', '2026-01-01 00:00:00.000', 103.0),
+      (5, 'SPY', '2026-01-01 00:00:05.000', NULL,                      104.0),
+      (6, NULL,  '2026-01-01 00:00:02.000', '2026-01-01 00:20:00.000', 105.0),
+      (7, 'SPY', NULL,                      '2026-01-01 00:20:00.000', 106.0)
+  `);
+  // America/New_York is UTC-5 in Jan: 2025-12-31 19:00:01.000000 NY == 2026-01-01 00:00:01.000000 UTC
+  // Same (SPY, 00:00:01) has multiple revisions recorded at 00:05 (ver=1), 00:10 (ver=2), 00:15 (ver=3).
+  db.exec(`
+    INSERT INTO local_asof_r VALUES
+      ('SPY', '2025-12-31 19:00:01.000000', '2026-01-01 00:05:00.000', 1, 1, 200.0, 1),
+      ('SPY', '2025-12-31 19:00:01.000000', '2026-01-01 00:10:00.000', 1, 2, 201.0, 0),
+      ('SPY', '2025-12-31 19:00:01.000000', '2026-01-01 00:10:00.000', 2, 3, 202.0, 1),
+      ('SPY', '2025-12-31 19:00:01.000000', '2026-01-01 00:15:00.000', 3, 4, 203.0, 1),
+      ('SPY', '2025-12-31 19:00:03.000000', '2026-01-01 00:15:00.000', 1, 5, 204.0, NULL),
+      ('SPY', '2025-12-31 19:00:04.000000', NULL,                      1, 6, 205.0, 1)
+  `);
+
+  const conn = await getDiffConn();
+  const L = tableRef("default", "local_asof_l", {
+    id: t.UInt32,
+    sym: t.Nullable(t.String),
+    ts: t.Nullable(t.DateTime64(3, "UTC")),
+    l_rec: t.Nullable(t.DateTime64(3, "UTC")),
+    px: t.Float64,
+  });
+  const R = tableRef("default", "local_asof_r", {
+    sym: t.Nullable(t.String),
+    ts: t.DateTime64(6, "America/New_York"),
+    r_rec: t.Nullable(t.DateTime64(3, "UTC")),
+    seq: t.UInt32,
+    ver: t.UInt8,
+    bid: t.Float64,
+    ok: t.Nullable(t.Int32),
+  });
+  const lTbl = await conn.attach(L).collect();
+  const rTbl = await conn.attach(R).collect();
+
+  const toRefTable = (tbl: Table<any>): RefTable => ({
+    columns: tbl.columns.map((c) => ({ name: c.name, type: c.typeText })),
+    rows: [...tbl.rows()].map((row) =>
+      tbl.columns.map((c) => {
+        const v = (row as Record<string, unknown>)[c.name];
+        if (v === null) return null;
+        if (typeof v === "object" && v !== null && "ticks" in v) return String((v as { ticks: bigint }).ticks);
+        return String(v);
+      }),
+    ),
+  });
+  const refTables = new Map<string, RefTable>([
+    ["default.local_asof_l", toRefTable(lTbl)],
+    ["default.local_asof_r", toRefTable(rTbl)],
+  ]);
+
+  const checkParity = async (label: string, build: (l: any, r: any) => any) => {
+    const serverPlan = build(L, R);
+    const serverTbl = await conn.attach(serverPlan).collect();
+    const localTbl = build(toLocal(lTbl), rTbl).collect();
+    const serverRows = [...serverTbl.rows()].map((row) => ({ ...row }));
+    const localRows = [...localTbl.rows()].map((row) => ({ ...row }));
+    assert.deepEqual(localRows, serverRows, `${label}: toLocal vs ClickHouse`);
+    const compiled = serverPlan.sql();
+    const textRows = db.query(compiled.sql, wireParams(compiled));
+    const ans = interpret(JSON.parse(canonicalize(serverPlan.toIR())), refTables);
+    assert.equal(compare(textRows, ans), undefined, `${label}: ClickHouse vs reference interpreter`);
+  };
+
+  // 1. Standard backward + tolerance + multi-col tieBreak + validateMatch (left)
+  await checkParity("backward tieBreak + validateMatch", (l, r) =>
+    l.asofJoin(r, {
+      on: "sym",
+      time: ["ts", "ts"],
+      tolerance: "4s",
+      tieBreak: ["seq", "ver"],
+      validateMatch: { valid: (x: any) => x.ok.gt(0), as: "match_status" },
+      suffix: "_r",
+    }).select("id", "ver", "bid", "match_status").sortBy("id"),
+  );
+
+  // 2. Forward + allowExact: false + inner + tolerance
+  await checkParity("forward allowExact=false inner", (l, r) =>
+    l.asofJoin(r, {
+      on: "sym",
+      time: ["ts", "ts"],
+      how: "inner",
+      direction: "forward",
+      allowExact: false,
+      tolerance: "3s",
+      tieBreak: ["ver"],
+      suffix: "_r",
+    }).select("id", "ver", "bid").sortBy("id"),
+  );
+
+  // 3. Dual-clock pair recordedAt (left, right, allowExact: true & false, NULL recordedAt handling)
+  await checkParity("pair allowExact=true", (l, r) =>
+    l.asofJoin(r, {
+      on: "sym",
+      time: ["ts", "ts"],
+      tieBreak: "seq",
+      recordedAt: ["l_rec", "r_rec"],
+      validateMatch: { valid: (x: any) => x.ok.gt(0), as: "st" },
+      suffix: "_r",
+    }).select("id", "ver", "bid", "st").sortBy("id"),
+  );
+
+  await checkParity("pair allowExact=false inner", (l, r) =>
+    l.asofJoin(r, {
+      on: "sym",
+      time: ["ts", "ts"],
+      how: "inner",
+      tieBreak: "seq",
+      recordedAt: { left: "l_rec", right: "r_rec", allowExact: false },
+      suffix: "_r",
+    }).select("id", "ver", "bid").sortBy("id"),
+  );
+
+  // 4. Dual-clock cutoff literal with allowExact: true & false
+  await checkParity("cutoff allowExact=true", (l, r) =>
+    l.asofJoin(r, {
+      on: "sym",
+      time: ["ts", "ts"],
+      tieBreak: "seq",
+      recordedAt: { right: "r_rec", cutoff: lit("2026-01-01T00:10:00Z", t.DateTime64(3, "UTC")), allowExact: true },
+      suffix: "_r",
+    }).select("id", "ver", "bid").sortBy("id"),
+  );
+
+  await checkParity("cutoff allowExact=false", (l, r) =>
+    l.asofJoin(r, {
+      on: "sym",
+      time: ["ts", "ts"],
+      tieBreak: "seq",
+      recordedAt: { right: "r_rec", cutoff: lit("2026-01-01T00:10:00Z", t.DateTime64(3, "UTC")), allowExact: false },
+      suffix: "_r",
+    }).select("id", "ver", "bid").sortBy("id"),
+  );
+
+  // 5. Rejections in LocalFrame.asofJoin(): param/relativeTime in cutoff -> E-UNSUPPORTED-LOCAL; missing column -> E-NAME
+  const loc = toLocal(lTbl);
+  assert.equal(codeOf(() => loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: { right: "r_rec", cutoff: param("c") } })), "E-UNSUPPORTED-LOCAL");
+  assert.equal(codeOf(() => loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: ["missing" as never, "r_rec"] })), "E-NAME");
+});
+
 
 
 

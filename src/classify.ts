@@ -176,3 +176,12 @@ export function typeText(text: unknown): TypeText {
   if (depth !== 0 || previous === "") return bad();
   return text as TypeText;
 }
+
+const RESERVED = "_chdf_";
+
+/** A name a user writes: an alias, a renamed column, a key. */
+export function userName(name: unknown, what: string): string {
+  if (typeof name !== "string" || name.length === 0) return fail("E-NAME", `${what} needs a name.`);
+  if (name.startsWith(RESERVED)) fail("E-NAME", `Names that begin with ${RESERVED} are reserved (§10): ${name}.`);
+  return name;
+}

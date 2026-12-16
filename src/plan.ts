@@ -51,6 +51,8 @@ export type PlanNode =
       readonly rightSuffix: string;
       /** `knownAt: "later"`: the two sides' `knownAt` columns, the later of which the left side's column holds (decision 0062). */
       readonly knownAt?: readonly [left: string, right: string];
+      /** `recordedAt: "later"`: the two sides' `recordedAt` columns, the later of which the left side's column holds (decision 0159). */
+      readonly recordedAt?: readonly [left: string, right: string];
     }
   | {
       readonly kind: "asofJoin";
@@ -64,6 +66,9 @@ export type PlanNode =
       readonly tolerance: FixedDuration | null;
       readonly tieBreak: readonly SortKey[] | "unique";
       readonly validate: { readonly valid: Node; readonly statusAs: string } | null;
+      readonly recordedAt?:
+        | { readonly left: string; readonly right: string; readonly allowExact: boolean }
+        | { readonly right: string; readonly cutoff: Node; readonly allowExact: boolean };
       readonly rightSuffix: string;
     }
   | { readonly kind: "union"; readonly inputs: readonly PlanNode[] }

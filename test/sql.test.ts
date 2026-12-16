@@ -1674,3 +1674,76 @@ test("L10, L15 [fixture]: connect() compileForExec caches auto-omitted optional 
   assert.equal(seenSql[0], seenSql[1]);
   assert.ok(!seenSql[0]!.includes("syms"), "optional unbound param was cleanly omitted on repeated collect()");
 });
+
+test("S20, L8, L12, L15 [fixture]: join({ recordedAt: 'later' }) and asofJoin({ recordedAt }) emit deterministic SQL, keep cutoff native fast path, lower pair mode cleanly, and enforce guards", () => {
+  const l = tableRef("market", "dc_l", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    rec: t.Nullable(t.DateTime64(3, "UTC")),
+    at: t.Nullable(t.DateTime64(3, "UTC")),
+    px: t.Float64,
+  }).withRoles({ eventTime: "ts", knownAt: { column: "at" }, recordedAt: { column: "rec" } });
+  const r = tableRef("market", "dc_r", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    r_rec: t.Nullable(t.DateTime64(3, "UTC")),
+    r_at: t.Nullable(t.DateTime64(3, "UTC")),
+    seq: t.UInt64,
+    bid: t.Float64,
+  }).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", uniqueOrder: true, knownAt: { column: "r_at" }, recordedAt: { column: "r_rec" } });
+
+  // 1. join / leftJoin({ recordedAt: "later" }), including same-column knownAt + recordedAt chaining & two-sided where stage.
+  const sameColL = tableRef("market", "dc_l_same", { sym: t.String, ts: t.DateTime64(3, "UTC"), clk: t.Nullable(t.DateTime64(3, "UTC")), px: t.Float64 }).withRoles({ knownAt: { column: "clk" }, recordedAt: { column: "clk" } });
+  const sameColR = tableRef("market", "dc_r_same", { sym: t.String, ts: t.DateTime64(3, "UTC"), r_rec: t.Nullable(t.DateTime64(3, "UTC")), r_at: t.Nullable(t.DateTime64(3, "UTC")), bid: t.Float64 }).withRoles({ knownAt: { column: "r_at" }, recordedAt: { column: "r_rec" } });
+  const sameQ = sameColL.leftJoin(sameColR, { on: "sym", knownAt: "later", recordedAt: "later", where: (a, b) => b.bid.gt(a.px), suffix: "_r" }).select("sym", "clk").sql();
+  assert.match(sameQ.sql, /greatest\(.*`_chdf_r2`\).*greatest\(.*`_chdf_r1`\)/s);
+
+  const recJoin = l.leftJoin(r, { on: "sym", recordedAt: "later", suffix: "_r" }).select("sym", "rec", "bid").sql();
+  assert.match(recJoin.sql, /greatest\(/);
+  assert.match(recJoin.sql, /ALL LEFT JOIN .*FROM `market`.`dc_r`/s);
+
+  // 2. asofJoin({ recordedAt: { right, cutoff } }) keeps native ASOF JOIN fast path when tieBreak is "unique" / proved unique.
+  const rUnique = tableRef("market", "dc_r_uq", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    r_rec: t.DateTime64(3, "UTC"),
+    bid: t.Float64,
+  });
+  const cutoffFrame = l.asofJoin(rUnique, {
+    on: "sym",
+    time: ["ts", "ts"],
+    tieBreak: "unique",
+    recordedAt: { right: "r_rec", cutoff: param("rec_cut"), allowExact: false },
+    suffix: "_r",
+  }).bind({ rec_cut: "2026-01-01T12:00:00Z" });
+  const cutoffNative = cutoffFrame.sql();
+  assert.match(cutoffNative.sql, /ASOF LEFT JOIN/);
+  assert.match(cutoffNative.sql, /`r_rec` < \{rec_cut:DateTime64\(3, 'UTC'\)\}/);
+  assert.deepEqual(mapFaults(cutoffNative, cutoffFrame.toIR()), []);
+
+  // 3. asofJoin({ recordedAt: [left, right] }) lowers via ALL LEFT/INNER JOIN + row_number() OVER () + GROUP BY + argMaxIf/argMinIf
+  const lStrict = tableRef("market", "dc_l_nn", { sym: t.String, ts: t.DateTime64(3, "UTC"), "rec`at": t.DateTime64(3, "UTC"), px: t.Float64 });
+  const rStrict = tableRef("market", "dc_r_nn", { sym: t.String, ts: t.DateTime64(3, "UTC"), r_rec: t.DateTime64(3, "UTC"), seq: t.UInt64, bid: t.Float64 });
+  const pairFrame = lStrict.asofJoin(rStrict, {
+    on: "sym",
+    time: ["ts", "ts"],
+    tieBreak: "seq",
+    recordedAt: { left: "rec`at", right: "r_rec", allowExact: false },
+    suffix: "_r",
+  });
+  const pairSql = pairFrame.sql();
+  assert.match(pairSql.sql, /row_number\(\) OVER \(\)/);
+  assert.match(pairSql.sql, /ALL LEFT JOIN/);
+  assert.match(pairSql.sql, /GROUP BY _chdf_\d+\.`_chdf_lk\d+`/);
+  assert.match(pairSql.sql, /argMaxIf\(/);
+  assert.match(pairSql.sql, /_chdf_\d+\.`rec\\`at`/);
+  assert.deepEqual(mapFaults(pairSql, pairFrame.toIR()), []);
+
+  // 4. Guards: missing recordedAt columns -> E-NAME; mismatched / non-time types -> E-TYPE; invalid cutoff -> E-TYPE.
+  assert.equal(code(() => lStrict.asofJoin(rStrict, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: ["missing" as never, "r_rec"] })), "E-NAME");
+  assert.equal(code(() => lStrict.asofJoin(rStrict, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: ["rec`at", "missing" as never] })), "E-NAME");
+  assert.equal(code(() => lStrict.asofJoin(rStrict, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: ["px", "r_rec"] as never })), "E-TYPE");
+  assert.equal(code(() => lStrict.asofJoin(rStrict, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: { right: "r_rec", cutoff: lit(123, t.Int64) as never } })), "E-TYPE");
+  assert.equal(code(() => l.join(r, { on: "sym", how: "semi", recordedAt: "later" })), "E-ROLE");
+});
+
