@@ -556,6 +556,10 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   ],
   plus: [{ from: "day", nest: (e) => e.plus("1d") }, { from: "at", nest: (e) => e.plus("1h") }],
   minus: [{ from: "day", nest: (e) => e.minus("1d") }, { from: "at", nest: (e) => e.minus("1h") }],
+  lastDayOfMonth: [{ from: "day", nest: (e) => e.lastDayOfMonth() }, { from: "d32", nest: (e) => e.lastDayOfMonth() }],
+  addMonths: [{ from: "day", nest: (e, r) => e.addMonths(r.i) }, { from: "at", nest: (e, r) => e.addMonths(r.i) }, argument("i", (e, r) => r.day.addMonths(e).dt.diff(r.day, "d").cast(t.Int64))],
+  addDays: [{ from: "day", nest: (e, r) => e.addDays(r.i) }, { from: "at", nest: (e, r) => e.addDays(r.i) }, argument("i", (e, r) => r.day.addDays(e).dt.diff(r.day, "d").cast(t.Int64))],
+  startOfQuarter: [{ from: "day", nest: (e) => e.startOfQuarter() }, { from: "d32", nest: (e) => e.startOfQuarter() }],
   dt: [
     { from: "at", nest: (e) => e.dt.floor("1h") },
     { from: "at", nest: (e, r) => e.dt.format("%Y-%m-%dT%H:%M:%SZ", { tz: "UTC" }).dt.parse({ format: "%Y-%m-%dT%H:%M:%SZ", type: t.DateTime("UTC"), tz: "UTC" }).fillNull(r.at) },
@@ -579,7 +583,7 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
  * masked, a fallback guarded): each has a recipe on the argument side as well, or the reason it cannot. The guide's data does not say
  * which operators these are, so they are named here, and checked against its names.
  */
-const TAKES_EXPRESSION = ["add", "sub", "mul", "div", "mod", "floordiv", "pow", "and", "or", "eq", "ne", "ge", "gt", "le", "lt", "fillNull", "coalesce", "between", "greatest", "least", "inRange"] as const;
+const TAKES_EXPRESSION = ["add", "sub", "mul", "div", "mod", "floordiv", "pow", "and", "or", "eq", "ne", "ge", "gt", "le", "lt", "fillNull", "coalesce", "between", "greatest", "least", "inRange", "addMonths", "addDays"] as const;
 const ARGUMENT_NOT_NESTED: Readonly<Record<string, string>> = {
   between: "its bounds are literals or parameters, never an expression",
   inRange: "an expression bound is a date or a time, and the result is a Bool, which no operator turns back into either",
@@ -587,6 +591,7 @@ const ARGUMENT_NOT_NESTED: Readonly<Record<string, string>> = {
 /** Operators that cannot take their own result, or reach it through another operator that compiles or is specified, and why. */
 const NOT_NESTED: Readonly<Record<string, string>> = {
   inRange: "a Bool, which no operator turns back into a date or a time",
+  isEndOfMonth: "a Bool, which no operator turns back into a date or a time",
   is: "a Bool, which no operator turns back into an Enum",
   values: "the labels of an Enum, constants that take no argument",
   at: "a map's value, and a value of a map is no map: `map.at(k).at(k)` needs a map of maps, which no operator builds",
@@ -605,8 +610,8 @@ test("L13 [fixture]: nested row operators grow generated SQL linearly in nesting
   for (const name of TAKES_EXPRESSION) assert.ok((NESTED[name] ?? []).some((recipe) => recipe.side === "argument") || name in ARGUMENT_NOT_NESTED, `${name}() accepts an expression argument: add an argument-side recipe or explain why in ARGUMENT_NOT_NESTED`);
   for (const name of Object.keys(ARGUMENT_NOT_NESTED)) assert.ok((TAKES_EXPRESSION as readonly string[]).includes(name), `${name} is not in TAKES_EXPRESSION`);
   // Include eventTime and tieBreakSeq so order-dependent operations have a total order (S1).
-  const table: any = chdf.tableRef("x", "y", { n: t.Nullable(t.Int32), i: t.Int32, f: t.Float64, nf: t.Nullable(t.Float64), d: t.Decimal(18, 4), z: t.Decimal(18, 0), w: t.Decimal(76, 4), b: t.Bool, nb: t.Nullable(t.Bool), s: t.String, day: t.Date, at: t.DateTime("UTC"), a: t.Array(t.Int32) }).withRoles({ eventTime: "at", tieBreakSeq: "i" });
-  const model = chdf.catalog(snapshotOf([snapshotTable("x", "y", [["n", "Nullable(Int32)"], ["i", "Int32"], ["f", "Float64"], ["nf", "Nullable(Float64)"], ["d", "Decimal(18, 4)"], ["z", "Decimal(18, 0)"], ["w", "Decimal(76, 4)"], ["b", "Bool"], ["nb", "Nullable(Bool)"], ["s", "String"], ["day", "Date"], ["at", "DateTime('UTC')"], ["a", "Array(Int32)"]])]));
+  const table: any = chdf.tableRef("x", "y", { n: t.Nullable(t.Int32), i: t.Int32, f: t.Float64, nf: t.Nullable(t.Float64), d: t.Decimal(18, 4), z: t.Decimal(18, 0), w: t.Decimal(76, 4), b: t.Bool, nb: t.Nullable(t.Bool), s: t.String, day: t.Date, d32: t.Date32, at: t.DateTime("UTC"), a: t.Array(t.Int32) }).withRoles({ eventTime: "at", tieBreakSeq: "i" });
+  const model = chdf.catalog(snapshotOf([snapshotTable("x", "y", [["n", "Nullable(Int32)"], ["i", "Int32"], ["f", "Float64"], ["nf", "Nullable(Float64)"], ["d", "Decimal(18, 4)"], ["z", "Decimal(18, 0)"], ["w", "Decimal(76, 4)"], ["b", "Bool"], ["nb", "Nullable(Bool)"], ["s", "String"], ["day", "Date"], ["d32", "Date32"], ["at", "DateTime('UTC')"], ["a", "Array(Int32)"]])]));
   const nested = (recipe: Nest, depth: number): { sql(): { sql: string } } => {
     if (recipe.asData) {
       let node: object = { kind: "col", name: recipe.from };
@@ -905,4 +910,54 @@ test("L11, L13 [fixture]: loadPlan validates subquery() in safe mode and enforce
   const many = { ...valid, root: { ...valid.root, predicates: Array.from({ length: 12 }, () => valid.root.predicates[0]) } };
   assert.equal(outcome(many, { mode: "safe", maxNodes: 20, maxDepth: 1e9 }), "E-IR");
 });
+
+test("L11, S15, S25 [fixture]: loadPlan safe mode round-trips calendar primitives and enforces schema/compile checks (#510)", () => {
+  const cal = chdf.tableRef("market", "cal_load_510", {
+    d: t.Date,
+    d32: t.Date32,
+    ts: t.DateTime64(3, "America/New_York"),
+    unzoned: t.DateTime(),
+    n: t.Int32,
+  });
+  const q = cal
+    .filter((r) => r.d32.ge(chdf.lit("2026-03-31", t.Date32).addMonths(-1)))
+    .select((r) => ({
+      ldm_d: r.d.lastDayOfMonth(),
+      eom_d32: r.d32.isEndOfMonth(),
+      soq_ts: r.ts.startOfQuarter({ tz: "UTC" }),
+      am_param: r.d32.addMonths(param("m")),
+      ad_col: r.ts.addDays(r.n),
+    }));
+  const bytes = canonicalize(q.toIR());
+  const loaded = loadPlan(bytes, SAFE);
+  assert.equal(canonicalize(loaded), bytes);
+  assert.equal(planHash(loaded), planHash(q.toIR()));
+  const calSources = new Map([[sourceKey("market", "cal_load_510"), (cal as unknown as { cols: readonly Col[] }).cols]]);
+  assert.deepEqual(compile(loaded.root as never, calSources, new Map([["m", -1]])), q.bind({ m: -1 }).sql() as unknown);
+
+  // Invalid builtin options fail loadPlan with E-IR.
+  const badOpt = JSON.parse(bytes);
+  badOpt.root.exprs[0][1].options = { bogus: "x" };
+  assert.equal(outcome(badOpt, SAFE), "E-IR");
+
+  const badTz = JSON.parse(bytes);
+  badTz.root.exprs[2][1].options = { tz: "Invalid Zone" };
+  assert.equal(outcome(badTz, SAFE), "E-IR");
+
+  // Extra positional arg to lastDayOfMonth or missing offset arg to addMonths fails loadPlan with E-IR.
+  const extraArg = JSON.parse(bytes);
+  extraArg.root.exprs[0][1].args.push({ kind: "lit", type: "Int64", value: "1" });
+  assert.equal(outcome(extraArg, SAFE), "E-IR");
+
+  const missingArg = JSON.parse(bytes);
+  missingArg.root.exprs[3][1].args = [{ kind: "col", name: "d32" }];
+  assert.equal(outcome(missingArg, SAFE), "E-IR");
+
+  // S15: tz on Date or unzoned DateTime loaded via IR still compiles with E-TYPE.
+  const dateWithTz = JSON.parse(bytes);
+  dateWithTz.root.exprs[0][1].options = { tz: "UTC" };
+  const loadedDateTz = loadPlan(dateWithTz, SAFE);
+  assert.throws(() => compile(loadedDateTz.root as never, calSources, new Map([["m", -1]])), /E-TYPE/);
+});
+
 

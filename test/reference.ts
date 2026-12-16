@@ -1179,6 +1179,99 @@ class Machine {
           },
         };
       }
+      case "lastDayOfMonth":
+      case "isEndOfMonth":
+      case "startOfQuarter": {
+        const isBool = node.name === "isEndOfMonth";
+        const dateOutTy = hay.ty.kind === "date" && hay.ty.text === "Date" ? parseType("Date") : parseType("Date32");
+        const outTy = orNull(isBool ? BOOL : dateOutTy, hay.ty.nullable);
+        const daysInMonthRef = (y: number, m: number): number =>
+          m === 2 ? ((y % 4 === 0 && y % 100 !== 0) || y % 400 === 0 ? 29 : 28) : (m === 4 || m === 6 || m === 9 || m === 11 ? 30 : 31);
+        const evalYmd = (ymd: { readonly y: number; readonly m: number; readonly d: number }): boolean | bigint => {
+          if (isBool) return ymd.d === daysInMonthRef(ymd.y, ymd.m);
+          const targetDay = node.name === "lastDayOfMonth" ? daysInMonthRef(ymd.y, ymd.m) : 1;
+          const targetMonth = node.name === "lastDayOfMonth" ? ymd.m : Math.floor((ymd.m - 1) / 3) * 3 + 1;
+          const out = BigInt(daysFromYMD(ymd.y, targetMonth, targetDay));
+          if (!inTimeRange(out, dateOutTy)) this.indeterminate.add("time-out-of-range");
+          return out;
+        };
+        if (hay.ty.kind === "date") {
+          if (node.options.tz !== undefined) return refuse(`${node.name} of ${hay.ty.text} with tz`);
+          return {
+            ty: outTy,
+            reduced: hay.reduced === true,
+            at: (row, group) => {
+              const v = hay.at(row, group);
+              if (v === null) return null;
+              return evalYmd(ymdFromDays(Number(v as bigint)));
+            },
+          };
+        }
+        if (hay.ty.kind !== "time") return refuse(`${node.name} of ${hay.ty.text}`);
+        const colTz = zoneOfTy(hay.ty);
+        const tz = node.options.tz ?? colTz ?? refuse(`${node.name} of ${hay.ty.text} without a zone`);
+        const per = 10n ** BigInt(hay.ty.scale);
+        return {
+          ty: outTy,
+          reduced: hay.reduced === true,
+          at: (row, group) => {
+            const v = hay.at(row, group);
+            if (v === null) return null;
+            return evalYmd(wallParts(floorDiv(v as bigint, per), tz));
+          },
+        };
+      }
+      case "addMonths":
+      case "addDays": {
+        const months = node.name === "addMonths";
+        const offset = this.prepare(node.args[1]!, cols, INT(64, true));
+        if (offset.ty.kind !== "int" || offset.ty.bits > 64) return refuse(`${node.name} offset of ${offset.ty.text}`);
+        const outTy = orNull(hay.ty, hay.ty.nullable || offset.ty.nullable);
+        const reduced = hay.reduced === true || offset.reduced === true;
+        if (hay.ty.kind === "date") {
+          return {
+            ty: outTy,
+            reduced,
+            at: (row, group) => {
+              const [v, nVal] = [hay.at(row, group), offset.at(row, group)];
+              if (v === null || nVal === null) return null;
+              const delta = nVal as bigint;
+              let out: bigint;
+              if (!months) {
+                out = (v as bigint) + delta;
+              } else {
+                const { y, m, d } = ymdFromDays(Number(v as bigint));
+                const moved = addMonthsYMD(y, m, d, Number(delta));
+                out = BigInt(daysFromYMD(moved.y, moved.m, moved.d));
+              }
+              if (!inTimeRange(out, hay.ty)) this.indeterminate.add("time-out-of-range");
+              return out;
+            },
+          };
+        }
+        if (hay.ty.kind !== "time") return refuse(`${node.name} of ${hay.ty.text}`);
+        const colTz = zoneOfTy(hay.ty);
+        if (colTz === undefined) return refuse(`${node.name} on unzoned ${hay.ty.text}`);
+        const per = 10n ** BigInt(hay.ty.scale);
+        return {
+          ty: outTy,
+          reduced,
+          at: (row, group) => {
+            const [v, nVal] = [hay.at(row, group), offset.at(row, group)];
+            if (v === null || nVal === null) return null;
+            const ticks = v as bigint;
+            const secs = floorDiv(ticks, per);
+            const sub = ticks - secs * per;
+            const w = wallParts(secs, colTz);
+            const moved = months
+              ? addMonthsYMD(w.y, w.m, w.d, Number(nVal as bigint))
+              : ymdFromDays(daysFromYMD(w.y, w.m, w.d) + Number(nVal as bigint));
+            const out = wallToUtc({ ...moved, h: w.h, mi: w.mi, s: w.s }, colTz, "shift") * per + sub;
+            if (!inTimeRange(out, hay.ty)) this.indeterminate.add("time-out-of-range");
+            return out;
+          },
+        };
+      }
       case "str.concat": {
         if (hay.ty.kind !== "string") return refuse(`str.concat of ${hay.ty.text}`);
         const rest = node.args.slice(1).map((a) => this.prepare(a, cols));

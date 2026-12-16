@@ -1200,6 +1200,22 @@ export class Ex {
   /** A time moved by a length: a fixed length, or a calendar length counted in the column's zone (S15). */
   plus(length: unknown): Ex { return this.#moved("plus", length); }
   minus(length: unknown): Ex { return this.#moved("minus", length); }
+  /** Last day of the calendar month (`Date` for `Date`, `Date32` for `Date32` or zoned timestamp). */
+  lastDayOfMonth(options?: unknown): Ex {
+    return takes("lastDayOfMonth", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("lastDayOfMonth", false, o))(...(arguments as unknown as never[]));
+  }
+  /** True when the calendar date is the last day of its month (`toDayOfMonth(addDays(toDate32(...), 1)) = 1`). */
+  isEndOfMonth(options?: unknown): Ex {
+    return takes("isEndOfMonth", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("isEndOfMonth", true, o))(...(arguments as unknown as never[]));
+  }
+  /** Shifts forward or backward by `n` calendar months (`addMonths`, S15). */
+  addMonths(n: unknown): Ex { return this.#shiftCalendar("addMonths", n); }
+  /** Shifts forward or backward by `n` calendar days (`addDays`, S15). */
+  addDays(n: unknown): Ex { return this.#shiftCalendar("addDays", n); }
+  /** First day of the calendar quarter (`Date` for `Date`, `Date32` for `Date32` or zoned timestamp). */
+  startOfQuarter(options?: unknown): Ex {
+    return takes("startOfQuarter", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("startOfQuarter", false, o))(...(arguments as unknown as never[]));
+  }
 
   // ---- reductions: offered on row expressions --------------------------------
   /** Counts non-NULL values. The free function `count()` counts rows (S3). */
@@ -1506,6 +1522,67 @@ export class Ex {
       if (digits > (rt.precision ?? 0)) rt = nullable(t.DateTime64(digits, zone).rt, rt.nullable);
     }
     return this.#builtin(name, "time", "a date or a time", rt, [], { length: by });
+  }
+
+  /** Calendar month-end (`lastDayOfMonth`, `isEndOfMonth`) and quarter-start (`startOfQuarter`) helpers. */
+  #calendar(name: "lastDayOfMonth" | "isEndOfMonth" | "startOfQuarter", isBool: boolean, options?: unknown): Ex {
+    if (this.grain !== "row") fail("E-COMBO", `${name} applies to a row expression.`);
+    if (this.rt.kind !== "date" && this.rt.kind !== "time" && this.rt.kind !== "any") {
+      fail("E-TYPE", `${name} needs a date or a time, not ${this.rt.text || this.rt.kind}.`);
+    }
+    if (this.rt.kind === "date") {
+      if (options !== undefined) {
+        const opts = given(options, name, "tz");
+        if (opts.tz !== undefined) {
+          fail("E-TYPE", `${name}() on ${this.rt.text} cannot take tz: dates have no time zone.`, {
+            suggestion: `Call ${name}() with no arguments on a Date or Date32.`,
+          });
+        }
+        fail("E-TYPE", `${name}() on ${this.rt.text} takes no options.`);
+      }
+      const outRt = isBool ? BOOL : this.rt.text === "Date" ? t.Date.rt : t.Date32.rt;
+      return this.#builtin(name, "time", "a date or a time", outRt);
+    }
+    const { tz } = given(options, name, "tz");
+    if (tz === undefined && this.rt.kind === "time" && zoneOf(this.rt) === undefined) {
+      fail("E-TYPE", `${name}() requires a time zone, but ${this.rt.text} has none (S15).`, { suggestion: 'Pass a time zone, such as { tz: "UTC" }.' });
+    }
+    const outRt = isBool ? BOOL : t.Date32.rt;
+    return this.#builtin(name, "time", "a date or a time", outRt, [], tz !== undefined ? { tz: tzName(tz) } : {});
+  }
+
+  /** Integer calendar shifts (`addMonths`, `addDays`) accepting literals, parameters, or <=64-bit integer row expressions. */
+  #shiftCalendar(method: "addMonths" | "addDays", offset: unknown): Ex {
+    if (this.grain !== "row") fail("E-COMBO", `${method} applies to a row expression.`);
+    if (this.rt.kind !== "date" && this.rt.kind !== "time" && this.rt.kind !== "any") {
+      fail("E-TYPE", `${method} needs a date or a time, not ${this.rt.text || this.rt.kind}.`);
+    }
+    if (this.rt.kind === "time" && zoneOf(this.rt) === undefined) {
+      fail("E-TYPE", `${method}() requires a time zone, but ${this.rt.text} has none (S15).`);
+    }
+    let argNode: Node;
+    let argNull = false;
+    if (typeof offset === "number" || typeof offset === "bigint") {
+      argNode = lit(offset, t.Int64.rt);
+    } else if (offset instanceof Placeholder) {
+      const node: Node = freeze({ kind: "param", name: offset.name, type: "Int64", ...(offset.required ? {} : { optional: true as const }) });
+      nodeType.set(node, t.Int64.rt);
+      argNode = node;
+    } else if (offset instanceof Ex) {
+      checkBound(offset);
+      if (offset.grain !== "row") fail("E-COMBO", `${method}() offset must be a row expression.`);
+      if (offset.rt.kind !== "int" && offset.rt.kind !== "any") {
+        fail("E-TYPE", `${method}() expects an integer literal, integer parameter, or integer expression, not ${name(offset.rt)}.`);
+      }
+      if (offset.rt.kind === "int" && (offset.rt.bits ?? 64) > 64) {
+        fail("E-TYPE", `${method}() does not support ${name(offset.rt)} offsets wider than 64 bits.`);
+      }
+      argNode = offset.node;
+      argNull = offset.rt.nullable;
+    } else {
+      return fail("E-TYPE", `${method}() expects an integer literal, integer parameter, or integer expression, not ${typeof offset}.`);
+    }
+    return this.#builtin(method, "time", "a date or a time", nullable(this.rt, this.rt.nullable || argNull), [argNode]);
   }
 
   /** Ascending sort key for `sortBy` and `orderBy` (§5.2, decision 0080). */
@@ -2243,7 +2320,7 @@ strict(Ex.prototype, {
   asc: "1 nulls collate", desc: "1 nulls collate",
   and: 1, or: 1, not: 0, add: 1, sub: 1, mul: 1, div: 1, pow: 1, floordiv: 1, mod: 1, neg: 0, abs: 0, widen: 0, round: 1,
   floor: 0, ceil: 0, sign: 0, ln: 0, log2: 0, log10: 0, exp: 0, sqrt: 0, erf: 0, erfc: 0, isNaN: 0, nanToNull: 0,
-  at: 1, keys: 0, jsonPath: 2, tupleAt: 1, plus: 1, minus: 1,
+  at: 1, keys: 0, jsonPath: 2, tupleAt: 1, plus: 1, minus: 1, addMonths: 1, addDays: 1,
   count: 0, nunique: "1 approx", sum: 1, sumOrNull: 0, first: "1 orderBy", last: "1 orderBy", shift: "2 by orderBy", diff: "2 by orderBy",
   pctChange: "2 by orderBy", mean: 0, min: 0, max: 0, quantile: "2 approx", median: "1 approx", std: "1 ddof", var: "1 ddof", cov: "2 ddof", corr: 1,
   wavg: 1, ewm: "1 halflife orderBy", where: 1, distinct: 0,

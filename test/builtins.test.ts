@@ -88,6 +88,11 @@ const CASES: Record<Builtin, BuiltinCase> = {
   keys: { build: (r) => r.mp.keys(), refSupported: true },
   plus: { build: (r) => r.ts.plus("1h"), refSupported: true },
   minus: { build: (r) => r.ts.minus("1h"), refSupported: true },
+  lastDayOfMonth: { build: (r) => r.ts.lastDayOfMonth({ tz: "UTC" }), refSupported: true },
+  isEndOfMonth: { build: (r) => r.ts.isEndOfMonth({ tz: "UTC" }), refSupported: true },
+  addMonths: { build: (r) => r.ts.addMonths(-1), refSupported: true },
+  addDays: { build: (r) => r.ts.addDays(7), refSupported: true },
+  startOfQuarter: { build: (r) => r.ts.startOfQuarter({ tz: "UTC" }), refSupported: true },
   round: { build: (r) => r.x.round(2), refSupported: true },
   floor: { build: (r) => r.x.floor(), refSupported: true },
   ceil: { build: (r) => r.x.ceil(), refSupported: true },
@@ -239,7 +244,7 @@ test("L8, L11, L13, L15 [fixture]: every built-in compiles through expr, canonic
   }
 });
 
-test("L5, S19 [fixture]: every built-in matches its registry local support in toLocal() (all 66 supported)", () => {
+test("L5, S19 [fixture]: every built-in matches its registry local support in toLocal() (all 71 supported)", () => {
   const registry = buildBuiltinRegistry();
   const tbl = fromRows(
     [
@@ -308,11 +313,11 @@ test("L5, S19 [fixture]: every built-in matches its registry local support in to
       );
     }
   }
-  assert.equal(supportedCount, 66);
+  assert.equal(supportedCount, 71);
   assert.equal(unsupportedCount, 0);
 });
 
-test("L3, S3 [fixture]: reference interpreter handles all 64 modeled built-ins and cleanly refuses jsonPath/tupleAt", () => {
+test("L3, S3 [fixture]: reference interpreter handles all 69 modeled built-ins and cleanly refuses jsonPath/tupleAt", () => {
   const registry = buildBuiltinRegistry();
   const modeledCols = [
     { name: "s", type: "String" },
@@ -375,7 +380,7 @@ test("L3, S3 [fixture]: reference interpreter handles all 64 modeled built-ins a
       assert.throws(() => interpret(plan, tables), /does not (?:know|model)/, `${name} expected reference interpreter refusal`);
     }
   }
-  assert.equal(refSupported, 64);
+  assert.equal(refSupported, 69);
   assert.equal(refUnsupported, 2);
 });
 

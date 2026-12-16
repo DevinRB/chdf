@@ -865,6 +865,11 @@ export type Builtin =
   | "keys"
   | "plus"
   | "minus"
+  | "lastDayOfMonth"
+  | "isEndOfMonth"
+  | "addMonths"
+  | "addDays"
+  | "startOfQuarter"
   | "round"
   | "floor"
   | "ceil"
@@ -887,7 +892,7 @@ export type TimeDiffUnit = "ns" | "us" | "ms" | "s" | "m" | "h" | "d" | "w";
 export interface BuiltinOptions {
   /** `dt.floor`, `dt.floorDate`: the step. */
   readonly every?: Duration;
-  /** `dt.floor`, `dt.parse`, `dt.format`, and zoned date/time part extractors. */
+  /** `dt.floor`, `dt.parse`, `dt.format`, zoned date/time part extractors, and timestamp calendar helpers. */
   readonly tz?: TzName;
   /** `plus` and `minus`. */
   readonly length?: Duration;
@@ -2017,6 +2022,13 @@ export interface EnumAccessors<L extends string, N extends boolean> {
  */
 export type TimeBoundExpr<NBound extends boolean = boolean, T extends TDate | TTime = TDate | TTime> = Typed<"row", T | TAny, NBound>;
 
+/** Integer offset accepted by `addMonths` and `addDays` (literal, parameter, or integer row expression). */
+export type IntOffset<N extends boolean = false> =
+  | number
+  | bigint
+  | Placeholder<string>
+  | Typed<"row", TInt | TAny, N>;
+
 export interface TimeAccessors<T extends TDate | TTime, N extends boolean> {
   /**
    * Half-open: from ≤ t < to. Accepts UTC strings, Dates, untyped parameters
@@ -2032,6 +2044,18 @@ export interface TimeAccessors<T extends TDate | TTime, N extends boolean> {
   plus(length: DurationInput): Expr<TTime, N>;
   /** Shifts backward by a fixed length, or a calendar length counted in the column's zone (decisions/0037). */
   minus(length: DurationInput): Expr<TTime, N>;
+  /** Last day of the calendar month in `tz` or the column's zone (`Date32`; requires a zone per S15). */
+  lastDayOfMonth(options?: { readonly tz?: string }): Expr<TDate, N>;
+  /** True when the calendar date in `tz` or the column's zone is the last day of its month (S15). */
+  isEndOfMonth(options?: { readonly tz?: string }): Expr<TBool, N>;
+  /** Shifts by `n` calendar months in the column's zone (`addMonths`, S15). */
+  addMonths(n: IntOffset): Expr<TTime, N>;
+  addMonths<N2 extends boolean>(n: IntOffset<N2>): Expr<TTime, Or<N, N2>>;
+  /** Shifts by `n` calendar days in the column's zone (`addDays`, S15). */
+  addDays(n: IntOffset): Expr<TTime, N>;
+  addDays<N2 extends boolean>(n: IntOffset<N2>): Expr<TTime, Or<N, N2>>;
+  /** First day of the calendar quarter in `tz` or the column's zone (`Date32`; requires a zone per S15). */
+  startOfQuarter(options?: { readonly tz?: string }): Expr<TDate, N>;
   readonly dt: {
     /** Truncates down to the start of a bucket. Day-or-coarser steps need `tz` unless the column has a zone (S15). */
     floor(every: DurationInput, options?: { readonly tz?: string }): Expr<TTime, N>;
@@ -2078,6 +2102,18 @@ export interface DateAccessors<N extends boolean> extends Pick<TimeAccessors<TDa
   plus(length: DurationInput): Expr<TDate, N>;
   /** Shifts backward by whole days or a calendar length; any other length is `E-TYPE`. */
   minus(length: DurationInput): Expr<TDate, N>;
+  /** Last day of the calendar month (`Date` for `Date`, `Date32` for `Date32`). */
+  lastDayOfMonth(): Expr<TDate, N>;
+  /** True when the date is the last day of its calendar month. */
+  isEndOfMonth(): Expr<TBool, N>;
+  /** Shifts by `n` calendar months (`addMonths`). */
+  addMonths(n: IntOffset): Expr<TDate, N>;
+  addMonths<N2 extends boolean>(n: IntOffset<N2>): Expr<TDate, Or<N, N2>>;
+  /** Shifts by `n` calendar days (`addDays`). */
+  addDays(n: IntOffset): Expr<TDate, N>;
+  addDays<N2 extends boolean>(n: IntOffset<N2>): Expr<TDate, Or<N, N2>>;
+  /** First day of the calendar quarter (`Date` for `Date`, `Date32` for `Date32`). */
+  startOfQuarter(): Expr<TDate, N>;
   readonly dt: {
     /** Floors over calendar dates from 1970-01-01 to the instant that date begins at in `tz` (UTC by default, decisions 0069 and 0085). */
     floor(every: DurationInput, options?: { readonly tz?: string }): Expr<TTime, N>;
@@ -2199,6 +2235,11 @@ export interface DynamicAccessors extends Omit<StringAccessors<boolean>, "dt">, 
   ): Expr<TBool, boolean>;
   at(key: string | number): Expr<TAny, true>;
   tupleAt(index: number): Expr<TAny, boolean>;
+  lastDayOfMonth(options?: { readonly tz?: string }): Expr<TDate, boolean>;
+  isEndOfMonth(options?: { readonly tz?: string }): Expr<TBool, boolean>;
+  addMonths(n: IntOffset<boolean>): Expr<TAny, boolean>;
+  addDays(n: IntOffset<boolean>): Expr<TAny, boolean>;
+  startOfQuarter(options?: { readonly tz?: string }): Expr<TDate, boolean>;
   readonly dt: TimeAccessors<TTime, boolean>["dt"] & Pick<DateAccessors<boolean>["dt"], "floorDate"> & StringAccessors<boolean>["dt"];
 }
 

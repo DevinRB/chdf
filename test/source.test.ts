@@ -453,5 +453,43 @@ test("§5.1, §5.4 [fixture]: toSource/parseSource and spec/source.ebnf round-tr
   assert.equal(roundTrip(qLimit.toIR(), SAFE), undefined);
 });
 
+test("§5.1, §5.4 [fixture]: toSource/parseSource and spec/source.ebnf round-trip calendar and period-end date primitives (#510)", () => {
+  const cal = tableRef("market", "cal_src_510", {
+    d: t.Date,
+    d32: t.Date32,
+    ts: t.DateTime64(3, "America/New_York"),
+    n: t.Int32,
+  });
+  const q = cal
+    .filter((r) => [
+      r.d32.ge(lit("2026-03-31", t.Date32).addMonths(-1)),
+      r.d.isEndOfMonth(),
+    ])
+    .select((r) => ({
+      ldm_d: r.d.lastDayOfMonth(),
+      soq_d: r.d.startOfQuarter(),
+      ldm_d32: r.d32.lastDayOfMonth(),
+      eom_d32: r.d32.isEndOfMonth(),
+      soq_d32: r.d32.startOfQuarter(),
+      ldm_ts: r.ts.lastDayOfMonth(),
+      ldm_utc: r.ts.lastDayOfMonth({ tz: "UTC" }),
+      eom_utc: r.ts.isEndOfMonth({ tz: "UTC" }),
+      soq_utc: r.ts.startOfQuarter({ tz: "UTC" }),
+      am_param: r.d32.addMonths(param("m")),
+      ad_col: r.ts.addDays(r.n),
+    }));
+  const src = toSource(q.toIR());
+  assert.ok(src.includes("lastDayOfMonth("), src);
+  assert.ok(src.includes("isEndOfMonth("), src);
+  assert.ok(src.includes("addMonths("), src);
+  assert.ok(src.includes("addDays("), src);
+  assert.ok(src.includes("startOfQuarter("), src);
+  assert.ok(grammarReads(src), `spec/source.ebnf rejected:\n${src}`);
+  assert.equal(roundTrip(q.toIR(), SAFE), undefined);
+  assert.equal(toSource(parseSource(src, SAFE)), src);
 
+  // Unknown option or malformed tz fails cleanly with E-IR.
+  assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, cal_src_510).select(x: d.lastDayOfMonth(foo: 'bar'))", SAFE)), "E-IR");
+  assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, cal_src_510).select(x: ts.isEndOfMonth(tz: 'Not A Zone'))", SAFE)), "E-IR");
+});
 

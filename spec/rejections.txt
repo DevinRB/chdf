@@ -121,6 +121,11 @@ TS2345  tupleAt rejects index past tuple length
 TS2339  floorDate is only defined on Date/Date32 columns
 TS2554  Date.dt.dayOfWeek rejects tz option
 TS2554  Date.dt.format rejects tz option
+TS2554  Date.lastDayOfMonth rejects tz option
+TS2554  Date.isEndOfMonth rejects tz option
+TS2554  Date.startOfQuarter rejects tz option
+TS2769  addMonths rejects string offset
+TS2769  addDays rejects Float64 expression offset
 TS2339  String does not offer numeric floor()
 TS2345  coalesce rejects incompatible fallback type
 TS2345  replaceRegex rejects column expression as pattern

@@ -496,4 +496,59 @@ test("§5.4, S1, S8 [fixture]: formulas support typed null literals, isNull(), n
   );
 });
 
+test("S15, S25 [fixture]: calendar and period-end date primitives in expr formulas match fluent builders and enforce S15 (#510)", () => {
+  const cal = tableRef("market", "cal_formula", {
+    d: t.Date,
+    d32: t.Date32,
+    ts: t.DateTime64(3, "UTC"),
+    unzoned: t.DateTime(),
+    n: t.Int32,
+  });
+
+  assert.equal(
+    planHash(
+      cal
+        .select({
+          ldmD: expr`lastDayOfMonth(d)`,
+          eomD: expr`isEndOfMonth(d)`,
+          soqD: expr`startOfQuarter(d)`,
+          amD: expr`addMonths(d32, -1)`,
+          adD: expr`addDays(d32, n)`,
+          ldmTz: expr`lastDayOfMonth(ts, 'America/New_York')`,
+          eomTz: expr`isEndOfMonth(ts, 'America/New_York')`,
+          soqTz: expr`startOfQuarter(ts)`,
+          amTs: expr`addMonths(ts, 3)`,
+          adTs: expr`addDays(ts, -35)`,
+        })
+        .toIR(),
+    ),
+    planHash(
+      cal
+        .select((r) => ({
+          ldmD: r.d.lastDayOfMonth(),
+          eomD: r.d.isEndOfMonth(),
+          soqD: r.d.startOfQuarter(),
+          amD: r.d32.addMonths(-1),
+          adD: r.d32.addDays(r.n),
+          ldmTz: r.ts.lastDayOfMonth({ tz: "America/New_York" }),
+          eomTz: r.ts.isEndOfMonth({ tz: "America/New_York" }),
+          soqTz: r.ts.startOfQuarter(),
+          amTs: r.ts.addMonths(3),
+          adTs: r.ts.addDays(-35),
+        }))
+        .toIR(),
+    ),
+  );
+
+  // Refusals: S15 unzoned timestamps, tz on Date, non-integer offset.
+  assert.throws(() => cal.select({ bad: expr`lastDayOfMonth(unzoned)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => cal.select({ bad: expr`isEndOfMonth(unzoned)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => cal.select({ bad: expr`startOfQuarter(unzoned)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => cal.select({ bad: expr`addMonths(unzoned, 1)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => cal.select({ bad: expr`addDays(unzoned, 1)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => cal.select({ bad: expr`lastDayOfMonth(d, 'UTC')` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => cal.select({ bad: expr`addMonths(d, 1.5)` }), (e: ChdfError) => e.code === "E-TYPE");
+});
+
+
 

@@ -198,6 +198,11 @@ compiles  StringAccessors.dt.parse
 compiles  TimeAccessors.inRange
 compiles  TimeAccessors.plus
 compiles  TimeAccessors.minus
+compiles  TimeAccessors.lastDayOfMonth
+compiles  TimeAccessors.isEndOfMonth
+compiles  TimeAccessors.addMonths
+compiles  TimeAccessors.addDays
+compiles  TimeAccessors.startOfQuarter
 compiles  TimeAccessors.dt.floor
 compiles  TimeAccessors.dt.diff
 compiles  TimeAccessors.dt.year
@@ -212,6 +217,11 @@ compiles  TimeAccessors.dt.second
 compiles  TimeAccessors.dt.format
 compiles  DateAccessors.plus
 compiles  DateAccessors.minus
+compiles  DateAccessors.lastDayOfMonth
+compiles  DateAccessors.isEndOfMonth
+compiles  DateAccessors.addMonths
+compiles  DateAccessors.addDays
+compiles  DateAccessors.startOfQuarter
 compiles  DateAccessors.dt.floor
 compiles  DateAccessors.dt.floorDate
 compiles  DateAccessors.dt.diff
@@ -241,6 +251,11 @@ compiles  DynamicAccessors.is
 compiles  DynamicAccessors.inRange
 compiles  DynamicAccessors.at
 compiles  DynamicAccessors.tupleAt
+compiles  DynamicAccessors.lastDayOfMonth
+compiles  DynamicAccessors.isEndOfMonth
+compiles  DynamicAccessors.addMonths
+compiles  DynamicAccessors.addDays
+compiles  DynamicAccessors.startOfQuarter
 compiles  DynamicAccessors.dt
 compiles  SortOps.asc
 compiles  SortOps.desc

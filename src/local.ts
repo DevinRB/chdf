@@ -3,7 +3,7 @@
 // Runs `filter`, `select`, `drop`, `rename`, `assign`, `explode`, `distinct`, `sortBy`, `limit`, `limitBy`,
 // `head`, `show`, `union`, `latestBy`, `pipe`, `tap`, `untyped`, `typed`, `info`, `describe`, whole-frame `agg()`,
 // `groupBy().agg()`, `.over()` (including `rowNumber`, `rank`, `denseRank`, `ntile`, `percentRank`, `cumeDist`,
-// `nthValue`), `shift`/`diff`/`pctChange`, `.cum()`, `.roll()`, all 66 core built-ins, `map.at()`, and
+// `nthValue`), `shift`/`diff`/`pctChange`, `.cum()`, `.roll()`, all 71 core built-ins, `map.at()`, and
 // `join`/`leftJoin` (`inner`, `left`, `full`, `semi`, `anti`) in memory over a `Table`, parity-tested against
 // ClickHouse on the fixtures. Anything outside the listed subset throws `ChdfError("E-UNSUPPORTED-LOCAL", ...)`.
 //

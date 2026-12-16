@@ -533,6 +533,11 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "TimeAccessors.inRange": [() => r.ts, "2026-01-01T00:00:00Z", ago("1h")],
     "TimeAccessors.plus": [() => r.ts, "5ms"],
     "TimeAccessors.minus": [() => r.ts, "1mo"],
+    "TimeAccessors.lastDayOfMonth": [() => r.ts, { tz: "UTC" }],
+    "TimeAccessors.isEndOfMonth": [() => r.ts, { tz: "UTC" }],
+    "TimeAccessors.addMonths": [() => r.ts, -1],
+    "TimeAccessors.addDays": [() => r.ts, 7],
+    "TimeAccessors.startOfQuarter": [() => r.ts, { tz: "UTC" }],
     "TimeAccessors.dt.floor": [() => r.ts, "1d", { tz: "Europe/Paris" }],
     "TimeAccessors.dt.diff": [() => r.ts, now(), "h"],
     "TimeAccessors.dt.year": [() => r.ts, { tz: "Europe/Paris" }],
@@ -547,6 +552,11 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "TimeAccessors.dt.format": [() => r.ts, "%Y-%m-%d", { tz: "UTC" }],
     "DateAccessors.plus": [() => r.d, "3d"],
     "DateAccessors.minus": [() => r.d, "1mo"],
+    "DateAccessors.lastDayOfMonth": [() => r.d],
+    "DateAccessors.isEndOfMonth": [() => r.d],
+    "DateAccessors.addMonths": [() => r.d, -1],
+    "DateAccessors.addDays": [() => r.d, -35],
+    "DateAccessors.startOfQuarter": [() => r.d],
     "DateAccessors.dt.year": [() => r.d],
     "DateAccessors.dt.month": [() => r.d],
     "DateAccessors.dt.day": [() => r.d],
@@ -656,6 +666,11 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "DynamicAccessors.inRange": [() => tableRef("probe", "dynamic").col("ts"), "2026-01-01T00:00:00Z", ago("1h")],
     "DynamicAccessors.at": [() => tableRef("probe", "dynamic").col("m"), "k"],
     "DynamicAccessors.tupleAt": [() => tableRef("probe", "dynamic").col("tup"), 1],
+    "DynamicAccessors.lastDayOfMonth": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
+    "DynamicAccessors.isEndOfMonth": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
+    "DynamicAccessors.addMonths": [() => tableRef("probe", "dynamic").col("d"), -1],
+    "DynamicAccessors.addDays": [() => tableRef("probe", "dynamic").col("d"), 7],
+    "DynamicAccessors.startOfQuarter": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
     "Builders.planOf": [() => chdf.build, probe],
     "Builders.exprOf": [() => chdf.build, probe.c.n],
     "Builders.frame": [() => chdf.build, chdf.build.planOf(probe), probe],
@@ -1957,5 +1972,107 @@ test("L1, L10, L12 [fixture]: Frame.tap() inspects intermediate frames synchrono
   assert.throws(() => base.tap(null as never), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE");
   assert.throws(() => (base as any).tap(() => {}, "extra"), (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE");
 });
+
+test("S15, S25, S26, L8, L11 [fixture]: calendar and period-end date primitives build, serialize cleanly, infer params, advise pruning, and enforce S15 (#510)", () => {
+  const cal = tableRef("market", "cal_builder", {
+    as_of_date: t.Date32,
+    d: t.Date,
+    nd: t.Nullable(t.Date),
+    ts: t.DateTime64(3, "America/New_York"),
+    nts: t.Nullable(t.DateTime("UTC")),
+    unzoned: t.DateTime(),
+    offset: t.Int32,
+    noff: t.Nullable(t.Int32),
+    wide128: t.Int128,
+  });
+
+  const q = cal
+    .filter((r) => r.as_of_date.ge(lit("2026-03-31", t.Date32).addMonths(-1)))
+    .filter((r) => r.d.isEndOfMonth())
+    .select((r) => ({
+      ldmD: r.d.lastDayOfMonth(),
+      ldmD32: r.as_of_date.lastDayOfMonth(),
+      ldmTs: r.ts.lastDayOfMonth(),
+      ldmTz: r.ts.lastDayOfMonth({ tz: "UTC" }),
+      eomD32: r.as_of_date.isEndOfMonth(),
+      eomNull: r.nts.isEndOfMonth(),
+      soqD: r.d.startOfQuarter(),
+      soqD32: r.as_of_date.startOfQuarter(),
+      soqNullTs: r.nts.startOfQuarter({ tz: "Europe/Paris" }),
+      amLit: r.as_of_date.addMonths(-1n),
+      amParam: r.as_of_date.addMonths(param("months")),
+      adParam: r.d.addDays(param("days", t.Int64)),
+      amCol: r.ts.addMonths(r.offset),
+      adNullCol: r.as_of_date.addDays(r.noff),
+    }));
+
+  // Schema & nullability checks.
+  assert.deepEqual(schema(q), [
+    "ldmD: Date",
+    "ldmD32: Date32",
+    "ldmTs: Date32",
+    "ldmTz: Date32",
+    "eomD32: Bool",
+    "eomNull: Nullable(Bool)",
+    "soqD: Date",
+    "soqD32: Date32",
+    "soqNullTs: Nullable(Date32)",
+    "amLit: Date32",
+    "amParam: Date32",
+    "adParam: Date",
+    "amCol: DateTime64(3, 'America/New_York')",
+    "adNullCol: Nullable(Date32)",
+  ]);
+
+  // Parameter inference + safe loadPlan + canonical source round-trip.
+  const bound = q.bind({ months: -1, days: -35 });
+  const compiledSql = bound.sql();
+  assert.deepEqual(compiledSql.params.find((p) => p.name === "months"), { name: "months", type: "Int64", value: "-1" });
+  assert.deepEqual(compiledSql.params.find((p) => p.name === "days"), { name: "days", type: "Int64", value: "-35" });
+
+  const ir = q.toIR();
+  const loaded = loadPlan(JSON.parse(canonicalize(ir)), { mode: "safe" });
+  assert.equal(planHash(loaded), planHash(ir));
+
+  const src = chdf.toSource(ir);
+  const parsed = chdf.parseSource(src, { mode: "safe" });
+  assert.equal(planHash(parsed), planHash(ir));
+  assert.equal(chdf.build.frame(parsed.root, q).bind({ months: -1, days: -35 }).sql().sql, compiledSql.sql);
+
+  // advise() recognizes key pruning on Date32 with constant addMonths RHS (no A-KEY-WRAPPED).
+  const advFrame = tableRef("market", "cal_keyed", { as_of_date: t.Date32, v: t.Int32 })
+    .filter((r) => r.as_of_date.ge(lit("2026-03-31", t.Date32).addMonths(-1)));
+  const rolesCal = advFrame.roles();
+  assert.ok(rolesCal);
+  assert.equal(advFrame.advise().some((a) => a.code === "A-KEY-WRAPPED"), false);
+
+  // S15 & type validation refusals.
+  assert.equal(code(() => cal.select((r) => ({ bad: r.unzoned.lastDayOfMonth() }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ bad: r.unzoned.isEndOfMonth() }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ bad: r.unzoned.startOfQuarter() }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ bad: r.unzoned.addMonths(1) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ bad: r.unzoned.addDays(1) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ bad: (r.d as any).lastDayOfMonth({ tz: "UTC" }) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ bad: (r.d as any).isEndOfMonth({ tz: "UTC" }) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ bad: (r.d as any).startOfQuarter({ tz: "UTC" }) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ bad: r.d.addMonths(1.5) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ bad: r.d.addDays(Number.NaN) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ bad: r.d.addMonths(r.wide128) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ bad: r.d.addDays(r.wide128) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ bad: r.d.addMonths(r.offset.sum() as never) }))), "E-COMBO");
+  assert.equal(code(() => cal.agg((r) => ({ bad: (r.d.max() as any).lastDayOfMonth() }))), "E-COMBO");
+  const untypedCal = tableRef("db", "untyped");
+  assert.equal(code(() => untypedCal.select(() => ({ bad: untypedCal.col("d").lastDayOfMonth() })).sql()), "E-TYPE");
+  assert.equal(code(() => untypedCal.select(() => ({ bad: untypedCal.col("d").isEndOfMonth() })).sql()), "E-TYPE");
+  assert.equal(code(() => untypedCal.select(() => ({ bad: untypedCal.col("d").startOfQuarter() })).sql()), "E-TYPE");
+  assert.equal(code(() => untypedCal.select(() => ({ bad: untypedCal.col("d").addMonths(1) })).sql()), "E-TYPE");
+  assert.equal(code(() => untypedCal.select(() => ({ bad: untypedCal.col("d").addDays(1) })).sql()), "E-TYPE");
+  // S26: param.optional in addMonths/addDays works inside filter predicates and refuses in select projections.
+  assert.equal(code(() => cal.select((r) => ({ bad: r.d.addMonths(param.optional("m")) })).sql()), "E-PARAM");
+  const optFilter = cal.filter((r) => r.as_of_date.ge(lit("2026-03-31", t.Date32).addMonths(param.optional("m"))));
+  assert.equal(optFilter.bind({ m: -1 }).sql().params.find((p) => p.name === "m")?.value, "-1");
+  assert.equal(optFilter.bind({ m: undefined }).sql().sql.includes("_chdf_p"), false);
+});
+
 
 
