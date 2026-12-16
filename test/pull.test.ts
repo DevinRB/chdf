@@ -20,7 +20,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
 import { ChdfError, catalog } from "../src/index.ts";
-import { STATEMENTS, constraintsOf, dictionaryOf, projectionsOf, shownConstraints, shownProjections, shownSkipIndexes, skipIndexesOf, snapshotOf, typesOf, type Pulled, type Row } from "../src/pull.ts";
+import { STATEMENTS, constraintsOf, dictionaryOf, projectionsOf, shownConstraints, shownProjections, shownSkipIndexes, skipIndexesOf, snapshotOf, typesOf, viewMetaOf, type Pulled, type Row } from "../src/pull.ts";
 
 const column = (name: string, ordinal: number, type: string, key: boolean): Row => ({
   database: "r8", table: "accounts", name, ordinal: String(ordinal), type, comment: "", default_kind: "", sorting: key ? "1" : "0", primary: key ? "1" : "0", partition: "0", sampling: "0", compressed: "0",
@@ -583,8 +583,11 @@ test("L14 [fixture]: hiddenChecker drops projections and skip indexes referencin
   assert.throws(() => catalog(badProj), (e) => e instanceof ChdfError && e.code === "E-IR");
 });
 
+let liveEngine: Engine | undefined;
+const getEngine = (): Engine => (liveEngine ??= new Engine());
+
 test("§4.1, §13 [fixture]: live ClickHouse pull extracts PROJECTION and INDEX metadata and suppresses A-KEY-FILTER when filtered", () => {
-  const engine = new Engine();
+  const engine = getEngine();
   const dbName = "pull_proj_idx_test";
   engine.create(dbName);
   engine.exec(
@@ -639,5 +642,282 @@ test("§4.1, §13 [fixture]: live ClickHouse pull extracts PROJECTION and INDEX 
   // Unindexed non-key filter still emits A-KEY-FILTER.
   assert.ok(codes(orders.filter((r: any) => r.region.ne("EU"))).includes("A-KEY-FILTER"));
 });
+
+test("§4.1, §4.2, L10, L13 [fixture]: viewMetaOf parses View, MaterializedView, and RMV clauses while ignoring CTEs, ARRAY JOIN, EXTRACT, and withheld DDLs", () => {
+  assert.equal(viewMetaOf("analytics", "", "View"), undefined);
+  assert.equal(viewMetaOf("analytics", null, "MaterializedView"), undefined);
+  assert.equal(viewMetaOf("analytics", "CREATE TABLE analytics.raw (id UInt64) ENGINE = MergeTree ORDER BY id", "MergeTree"), undefined);
+
+  // Regular view resolving unqualified table against view's database + ignoring SQL SECURITY / COMMENT.
+  const regular = viewMetaOf(
+    "analytics",
+    "CREATE VIEW analytics.v_orders (`id` UInt64, `venue_id` UInt32) SQL SECURITY INVOKER COMMENT 'active orders' AS SELECT o.id, o.venue_id FROM raw_orders AS o LEFT JOIN shared.venues v ON o.venue_id = v.id",
+    "View",
+  );
+  assert.deepEqual(regular, {
+    sources: [
+      { database: "analytics", table: "raw_orders" },
+      { database: "shared", table: "venues" },
+    ],
+  });
+
+  // CTEs, scalar subquery, IN subquery, ARRAY JOIN / LEFT ARRAY JOIN, EXTRACT/TRIM FROM, UNION ALL, table function numbers(10).
+  const complex = viewMetaOf(
+    "dw",
+    "CREATE VIEW dw.v_complex AS WITH base AS (SELECT id, tags, ts, note FROM raw.items), enriched AS (SELECT id FROM base) SELECT e.id, tag, EXTRACT(YEAR FROM ts) AS yr, TRIM(BOTH ' ' FROM note) AS clean, (SELECT max(wm) FROM meta.watermark) AS wm FROM enriched e LEFT ARRAY JOIN tags AS tag WHERE e.id IN (SELECT id FROM sec.blocked) UNION ALL SELECT number, '', 2026, '', 0 FROM numbers(10) UNION ALL SELECT id, '', 2026, '', 0 FROM raw.archive",
+    "View",
+  );
+  assert.deepEqual(complex, {
+    sources: [
+      { database: "raw", table: "items" },
+      { database: "meta", table: "watermark" },
+      { database: "sec", table: "blocked" },
+      { database: "raw", table: "archive" },
+    ],
+  });
+
+  // Incremental MV with TO vs inner storage MV having TTL ... TO DISK after ENGINE (not a target!).
+  assert.deepEqual(
+    viewMetaOf("dw", "CREATE MATERIALIZED VIEW dw.mv_to TO dw.dst (`id` UInt64) AS SELECT id FROM dw.src", "MaterializedView"),
+    { target: { database: "dw", table: "dst" }, sources: [{ database: "dw", table: "src" }] },
+  );
+  assert.deepEqual(
+    viewMetaOf(
+      "dw",
+      "CREATE MATERIALIZED VIEW dw.mv_inner (`id` UInt64, `ts` Date) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 30 DAY TO DISK 'cold' AS SELECT id, ts FROM dw.src",
+      "MaterializedView",
+    ),
+    { sources: [{ database: "dw", table: "src" }] },
+  );
+
+  // Full RMV with EVERY, OFFSET, RANDOMIZE FOR, DEPENDS ON, SETTINGS, APPEND, TO, DEFINER, SQL SECURITY.
+  assert.deepEqual(
+    viewMetaOf(
+      "dw",
+      "CREATE MATERIALIZED VIEW dw.rmv_full REFRESH EVERY 1 HOUR OFFSET 15 MINUTE RANDOMIZE FOR 5 MINUTE DEPENDS ON dw.v1, ext.v2 SETTINGS refresh_retries = 3 APPEND TO dw.target_tbl (`id` UInt64) DEFINER = default SQL SECURITY DEFINER COMMENT 'rmv' AS SELECT * FROM dw.v1 -- inline comment",
+      "MaterializedView",
+    ),
+    {
+      target: { database: "dw", table: "target_tbl" },
+      sources: [{ database: "dw", table: "v1" }],
+      refresh: {
+        mode: "every",
+        interval: "1 HOUR",
+        append: true,
+        randomize: "5 MINUTE",
+        dependsOn: [
+          { database: "dw", table: "v1" },
+          { database: "ext", table: "v2" },
+        ],
+      },
+    },
+  );
+
+  // RMV with AFTER multi-unit canonical interval + lowercase plural input + EMPTY inner storage (no TO).
+  assert.deepEqual(
+    viewMetaOf("dw", "CREATE MATERIALIZED VIEW dw.rmv_after REFRESH AFTER 1 MINUTE 30 SECOND EMPTY ENGINE = MergeTree ORDER BY id AS SELECT id FROM raw.src", "MaterializedView"),
+    {
+      sources: [{ database: "raw", table: "src" }],
+      refresh: { mode: "after", interval: "1 MINUTE 30 SECOND" },
+    },
+  );
+  assert.deepEqual(
+    viewMetaOf("dw", "CREATE MATERIALIZED VIEW dw.rmv_plural REFRESH AFTER 30 minutes TO dst AS SELECT id FROM src", "MaterializedView"),
+    {
+      target: { database: "dw", table: "dst" },
+      sources: [{ database: "dw", table: "src" }],
+      refresh: { mode: "after", interval: "30 MINUTE" },
+    },
+  );
+});
+
+test("§4.1, §4.2, L14 [fixture]: snapshotOf classifies View/MV/RMV/Live/Window, cross-links columnless RMVs, omits viewMeta when DDL withheld, and emits JSDoc", () => {
+  const row = (name: string, engine: string, definition: string): Row => ({
+    database: "dw",
+    name,
+    engine,
+    comment: "",
+    sorting_key: engine === "MergeTree" ? "id" : "",
+    primary_key: engine === "MergeTree" ? "id" : "",
+    partition_key: "",
+    sampling_key: "",
+    rows: "0",
+    bytes: "0",
+    definition,
+  });
+  const col = (table: string): Row => ({
+    database: "dw",
+    table,
+    name: "id",
+    ordinal: "1",
+    type: "UInt64",
+    comment: "",
+    default_kind: "",
+    sorting: "1",
+    primary: "1",
+    partition: "0",
+    sampling: "0",
+    compressed: "0",
+  });
+
+  const snap = snapshotOf({
+    serverVersion: "26.11.6.4",
+    pulledAt: "2026-12-16T00:00:00Z",
+    tables: [
+      row("plain_tbl", "MergeTree", "CREATE TABLE dw.plain_tbl (`id` UInt64) ENGINE = MergeTree ORDER BY id"),
+      row("v_open", "View", "CREATE VIEW dw.v_open (`id` UInt64) AS SELECT id FROM dw.plain_tbl"),
+      row("v_hidden", "View", ""),
+      row("mv_inc", "MaterializedView", "CREATE MATERIALIZED VIEW dw.mv_inc TO dw.plain_tbl (`id` UInt64) AS SELECT id FROM dw.plain_tbl"),
+      row("rmv_with_cols", "MaterializedView", "CREATE MATERIALIZED VIEW dw.rmv_with_cols REFRESH EVERY 1 HOUR APPEND TO dw.rmv_dst (`id` UInt64) AS SELECT id FROM dw.v_open"),
+      row("rmv_colless", "MaterializedView", "CREATE MATERIALIZED VIEW dw.rmv_colless REFRESH AFTER 15 MINUTE TO dw.rmv_colless_dst AS SELECT id FROM dw.plain_tbl"),
+      row("rmv_dst", "MergeTree", "CREATE TABLE dw.rmv_dst (`id` UInt64) ENGINE = MergeTree ORDER BY id"),
+      row("rmv_colless_dst", "MergeTree", "CREATE TABLE dw.rmv_colless_dst (`id` UInt64) ENGINE = MergeTree ORDER BY id"),
+      row("lv", "LiveView", "CREATE LIVE VIEW dw.lv (`id` UInt64) AS SELECT id FROM dw.plain_tbl"),
+      row("wv", "WindowView", "CREATE WINDOW VIEW dw.wv (`id` UInt64) TO dw.plain_tbl AS SELECT id FROM dw.plain_tbl"),
+    ],
+    columns: [
+      col("plain_tbl"),
+      col("v_open"),
+      col("v_hidden"),
+      col("mv_inc"),
+      col("rmv_with_cols"),
+      // Note: rmv_colless intentionally has NO rows in system.columns!
+      col("rmv_dst"),
+      col("rmv_colless_dst"),
+      col("lv"),
+      col("wv"),
+    ],
+    stats: false,
+  });
+
+  const byName = new Map(snap.tables.map((t) => [t.table, t]));
+  // Plain table omits all view/RMV fields.
+  const plain = byName.get("plain_tbl")!;
+  assert.equal("isView" in plain, false);
+  assert.equal("viewKind" in plain, false);
+  assert.equal("viewMeta" in plain, false);
+  assert.equal("rmvSourceView" in plain, false);
+
+  // Regular view + withheld DDL view.
+  assert.equal(byName.get("v_open")!.isView, true);
+  assert.equal(byName.get("v_open")!.viewKind, "view");
+  assert.deepEqual(byName.get("v_open")!.viewMeta, { sources: [{ database: "dw", table: "plain_tbl" }] });
+
+  const hidden = byName.get("v_hidden")!;
+  assert.equal(hidden.isView, true);
+  assert.equal(hidden.viewKind, "view");
+  assert.equal("viewMeta" in hidden, false);
+
+  // Incremental MV, LiveView, WindowView.
+  assert.equal(byName.get("mv_inc")!.viewKind, "materialized");
+  assert.equal(byName.get("lv")!.viewKind, "live");
+  assert.equal(byName.get("wv")!.viewKind, "window");
+
+  // RMV + target storage cross-links (including columnless RMV!).
+  assert.equal(byName.get("rmv_with_cols")!.viewKind, "refreshable");
+  assert.deepEqual(byName.get("rmv_dst")!.rmvSourceView, {
+    database: "dw",
+    view: "rmv_with_cols",
+    cadence: "EVERY 1 HOUR",
+    append: true,
+    sources: [{ database: "dw", table: "v_open" }],
+  });
+  assert.equal(byName.has("rmv_colless"), false);
+  assert.deepEqual(byName.get("rmv_colless_dst")!.rmvSourceView, {
+    database: "dw",
+    view: "rmv_colless",
+    cadence: "AFTER 15 MINUTE",
+    sources: [{ database: "dw", table: "plain_tbl" }],
+  });
+
+  // typesOf({ docs: true }) emits concise view & RMV JSDoc annotations.
+  const dts = typesOf(snap, "V1", "../src/index.ts", { docs: true });
+  assert.match(dts, /Refreshable Materialized View \(EVERY 1 HOUR, APPEND -> dw\.rmv_dst\)/);
+  assert.match(dts, /Populated by RMV dw\.rmv_with_cols \(EVERY 1 HOUR, APPEND\)/);
+  assert.match(dts, /Populated by RMV dw\.rmv_colless \(AFTER 15 MINUTE\)/);
+  assert.match(dts, /\* View/);
+  assert.match(dts, /Sources: dw\.plain_tbl/);
+
+  // Catalog loads cleanly.
+  const cat = catalog(snap) as unknown as { info(): { tables: readonly any[] } };
+  const dstSummary = cat.info().tables.find((t) => t.table === "rmv_dst")!;
+  assert.equal(dstSummary.rmvSourceView.view, "rmv_with_cols");
+});
+
+test("§4.1, §4.4, §13 [fixture]: live ClickHouse pull extracts real View, incremental MV, and RMV DDL and links rmvSourceView", () => {
+  const engine = getEngine();
+  const dbName = "pull_view_rmv_live";
+  if (!engine.target.url) engine.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  engine.create(dbName);
+  engine.exec(`CREATE TABLE ${dbName}.raw_events (id UInt64, grp String, val Decimal(18, 2)) ENGINE = MergeTree ORDER BY id`);
+  engine.exec(`INSERT INTO ${dbName}.raw_events VALUES (1, 'a', 10.50), (2, 'b', 20.25)`);
+  engine.exec(`CREATE VIEW ${dbName}.v_events AS SELECT id, grp, val FROM ${dbName}.raw_events`);
+  engine.exec(`CREATE TABLE ${dbName}.inc_dst (grp String, val Decimal(18, 2)) ENGINE = MergeTree ORDER BY grp`);
+  engine.exec(`CREATE MATERIALIZED VIEW ${dbName}.mv_inc TO ${dbName}.inc_dst AS SELECT grp, val FROM ${dbName}.raw_events`);
+  engine.exec(`CREATE TABLE ${dbName}.rmv_dst (grp String, cnt UInt64) ENGINE = MergeTree ORDER BY grp`);
+  engine.exec(`CREATE MATERIALIZED VIEW ${dbName}.rmv_hourly REFRESH EVERY 1 HOUR APPEND TO ${dbName}.rmv_dst AS SELECT grp, count() AS cnt FROM ${dbName}.v_events GROUP BY grp`);
+
+  const tables = engine.query(STATEMENTS.tables, { databases: [dbName] });
+  const columns = engine.query(STATEMENTS.columns, { databases: [dbName] });
+  const snap = snapshotOf({
+    serverVersion: engine.version(),
+    pulledAt: "2026-12-16T00:00:00Z",
+    tables,
+    columns,
+    stats: true,
+  });
+
+  const byName = new Map(snap.tables.map((t) => [t.table, t]));
+  assert.equal(byName.get("raw_events")!.isView, undefined);
+  assert.equal(byName.get("v_events")!.isView, true);
+  assert.equal(byName.get("v_events")!.viewKind, "view");
+  assert.deepEqual(byName.get("v_events")!.viewMeta, { sources: [{ database: dbName, table: "raw_events" }] });
+
+  assert.equal(byName.get("mv_inc")!.isView, true);
+  assert.equal(byName.get("mv_inc")!.viewKind, "materialized");
+  assert.deepEqual(byName.get("mv_inc")!.viewMeta, {
+    target: { database: dbName, table: "inc_dst" },
+    sources: [{ database: dbName, table: "raw_events" }],
+  });
+  assert.equal(byName.get("inc_dst")!.rmvSourceView, undefined);
+
+  assert.equal(byName.get("rmv_hourly")!.isView, true);
+  assert.equal(byName.get("rmv_hourly")!.viewKind, "refreshable");
+  assert.deepEqual(byName.get("rmv_hourly")!.viewMeta, {
+    target: { database: dbName, table: "rmv_dst" },
+    sources: [{ database: dbName, table: "v_events" }],
+    refresh: { mode: "every", interval: "1 HOUR", append: true },
+  });
+  assert.deepEqual(byName.get("rmv_dst")!.rmvSourceView, {
+    database: dbName,
+    view: "rmv_hourly",
+    cadence: "EVERY 1 HOUR",
+    append: true,
+    sources: [{ database: dbName, table: "v_events" }],
+  });
+
+  const cat = catalog(snap) as unknown as { db: Record<string, Record<string, any>>; info(): { tables: readonly any[]; text: string } };
+  const fInfo = cat.db[dbName]!["rmv_dst"]!.info();
+  assert.deepEqual(fInfo.sources, [
+    {
+      database: dbName,
+      table: "rmv_dst",
+      engine: "MergeTree",
+      rmvSourceView: {
+        database: dbName,
+        view: "rmv_hourly",
+        cadence: "EVERY 1 HOUR",
+        append: true,
+        sources: [{ database: dbName, table: "v_events" }],
+      },
+    },
+  ]);
+  assert.match(cat.info().text, /views & rmvs:/);
+
+  const dts = typesOf(snap, "PullLive", "../src/index.ts", { docs: true });
+  assert.match(dts, /Refreshable Materialized View \(EVERY 1 HOUR, APPEND -> pull_view_rmv_live\.rmv_dst\)/);
+  assert.match(dts, /Populated by RMV pull_view_rmv_live\.rmv_hourly \(EVERY 1 HOUR, APPEND\)/);
+});
+
 
 

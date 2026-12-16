@@ -276,7 +276,27 @@ function formatCatalogInfoText(info: CatalogInfo, dictCount = 0): string {
     t.sortingKey.join(", "),
     t.comment ?? "",
   ]);
-  return `${header}\n\n${formatAlignedTable(["table", "engine", "rows", "cols", "sortingKey", "comment"], rows)}`;
+  const base = `${header}\n\n${formatAlignedTable(["table", "engine", "rows", "cols", "sortingKey", "comment"], rows)}`;
+  const viewLines = info.tables
+    .filter((t) => t.isView || t.rmvSourceView)
+    .map((t) => {
+      const tags: string[] = [];
+      if (t.isView) {
+        const label = t.viewKind === "refreshable" ? "refreshable MV"
+          : t.viewKind === "materialized" ? "materialized view"
+          : t.viewKind === "live" ? "live view"
+          : t.viewKind === "window" ? "window view"
+          : "view";
+        tags.push(label);
+      }
+      if (t.rmvSourceView) {
+        const rmv = t.rmvSourceView;
+        const detail = [rmv.cadence, rmv.append ? "APPEND" : ""].filter(Boolean).join(", ");
+        tags.push(`populated by RMV ${rmv.database}.${rmv.view}${detail ? ` (${detail})` : ""}`);
+      }
+      return `  ${t.database}.${t.table}: ${tags.join("; ")}`;
+    });
+  return viewLines.length ? `${base}\n\nviews & rmvs:\n${viewLines.join("\n")}` : base;
 }
 
 function formatFrameInfoText(title: string, info: FrameInfo): string {
@@ -296,7 +316,29 @@ function formatFrameInfoText(title: string, info: FrameInfo): string {
       f.comment ?? "",
     ];
   });
-  return `${title} (${info.fields.length} column(s))\n\n${formatAlignedTable(["column", "type", "keys", "roles", "domain", "comment"], rows)}`;
+  const base = `${title} (${info.fields.length} column(s))\n\n${formatAlignedTable(["column", "type", "keys", "roles", "domain", "comment"], rows)}`;
+  if (!info.sources?.some((s) => s.isView || s.rmvSourceView)) return base;
+  const sourceLines = info.sources.map((s) => {
+    const tags: string[] = [];
+    if (s.isView) {
+      tags.push(
+        s.viewKind === "refreshable" ? "refreshable MV"
+          : s.viewKind === "materialized" ? "materialized view"
+          : s.viewKind === "live" ? "live view"
+          : s.viewKind === "window" ? "window view"
+          : "view",
+      );
+    } else {
+      tags.push(s.engine);
+    }
+    if (s.rmvSourceView) {
+      const rmv = s.rmvSourceView;
+      const detail = [rmv.cadence, rmv.append ? "APPEND" : ""].filter(Boolean).join(", ");
+      tags.push(`populated by RMV ${rmv.database}.${rmv.view}${detail ? ` (${detail})` : ""}`);
+    }
+    return `  ${s.database}.${s.table} (${tags.join("; ")})`;
+  });
+  return `${base}\n\nsources:\n${sourceLines.join("\n")}`;
 }
 
 function formatProfileText(title: string, profile: Profile): string {

@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inspect } from "node:util";
 import { ChdfError, ago, aggFn, asc, canonicalize, catalog, coalesce, connect, count, cumeDist, denseRank, desc, dictGet, expr, fn, greatest, law, least, lit, loadPlan, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, sql, subquery, t, tableRef, when, wireParams, type BindValue, type CompiledQuery } from "../src/index.ts";
+import { STATEMENTS, snapshotOf as pullSnapshotOf, typesOf as pullTypesOf } from "../src/pull.ts";
 import { pull } from "../tools/pull.ts";
 import { corpus } from "./corpus.ts";
 import { setParams, type Row } from "../dogfood/engine.ts";
@@ -6502,4 +6503,212 @@ test("L7, L8, L9, S25 [fixture]: scalar subquery() executes #495 queries, preser
   const opq = tableRef("market", "h5_sub_opq", { pt: t.opaque("Point") });
   assert.equal(refusal(() => acct.assign(() => ({ x: subquery(opq.select("pt").limit(1)) })).sql()).code, "E-CAPABILITY");
 });
+
+test("O-5 [fixture]: exact quantile/median on Decimal(18, 2), Decimal(18, 8), and Decimal(38, 8) across agg, groupBy, where, distinct, over, cum, roll, and empty/all-NULL groups (#514)", () => {
+  db.exec(`DROP TABLE IF EXISTS market.dec_quantile_514`);
+  db.exec(`DROP TABLE IF EXISTS market.dec_quantile_empty_514`);
+  db.exec(`CREATE TABLE market.dec_quantile_514 (id UInt32, grp String, ts DateTime('UTC'), nav Nullable(Decimal(18, 2)), fair_value_usd Decimal(18, 2), accuracy_distance Nullable(Decimal(18, 8)), wide_dec Decimal(38, 8)) ENGINE = Memory`);
+  db.exec(`CREATE TABLE market.dec_quantile_empty_514 (id UInt32, grp String, ts DateTime('UTC'), nav Nullable(Decimal(18, 2)), fair_value_usd Decimal(18, 2), accuracy_distance Nullable(Decimal(18, 8)), wide_dec Decimal(38, 8)) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.dec_quantile_514 VALUES
+    (1, 'A', '2026-01-01 00:00:00', 10.25,  100.00, 0.00000001, 0.00000000),
+    (2, 'A', '2026-01-02 00:00:00', 10.25,  100.00, 0.00000001, 9007199254740992.00000001),
+    (3, 'A', '2026-01-03 00:00:00', 20.50,  200.50, 0.00000003, 9007199254740992.00000002),
+    (4, 'A', '2026-01-04 00:00:00', 40.75,  400.75, 0.00000007, 100.00000005),
+    (5, 'A', '2026-01-05 00:00:00', NULL,   500.00, NULL,       100.00000005),
+    (6, 'B', '2026-01-01 00:00:00', NULL,  -12.50,  NULL,       -5.00000000),
+    (7, 'B', '2026-01-02 00:00:00', NULL,   37.50,  NULL,        5.00000000)`);
+
+  const schema = {
+    id: t.UInt32,
+    grp: t.String,
+    ts: t.DateTime("UTC"),
+    nav: t.Nullable(t.Decimal(18, 2)),
+    fair_value_usd: t.Decimal(18, 2),
+    accuracy_distance: t.Nullable(t.Decimal(18, 8)),
+    wide_dec: t.Decimal(38, 8),
+  };
+  const Q = tableRef("market", "dec_quantile_514", schema).withRoles({ entityKeys: ["id"], uniqueKeys: true });
+  const QE = tableRef("market", "dec_quantile_empty_514", schema);
+
+  const approxEq = (actual: string | null | undefined, expected: number, label: string): void => {
+    assert.ok(actual !== null && actual !== undefined, `${label}: expected numeric result, got ${String(actual)}`);
+    const num = Number(actual);
+    assert.ok(Number.isFinite(num) && Math.abs(num - expected) <= 1e-12, `${label}: ${actual} !≈ ${expected}`);
+  };
+
+  // Keyless aggregate across Decimal(18, 2), Decimal(18, 8), and Decimal(38, 8).
+  const [ungrp] = db.run(
+    Q.agg((r) => ({
+      nav_med: r.nav.median(),
+      nav_q25: r.nav.quantile(0.25),
+      fv_q95: r.fair_value_usd.quantile(0.95),
+      acc_med: r.accuracy_distance.median(),
+      acc_q25: r.accuracy_distance.quantile(0.25),
+      acc_q95: r.accuracy_distance.quantile(0.95),
+      acc_dist_med: r.accuracy_distance.median().distinct(),
+      wide_med: r.wide_dec.median(),
+      nav_approx: r.nav.quantile(0.5, { approx: true }),
+      acc_approx: r.accuracy_distance.quantile(0.5, { approx: true }),
+    })),
+  );
+  assert.equal(ungrp!["nav_med"], "15.375");
+  assert.equal(ungrp!["nav_q25"], "10.25");
+  approxEq(ungrp!["fv_q95"], 470.225, "fv_q95");
+  approxEq(ungrp!["acc_med"], 2e-8, "acc_med");
+  approxEq(ungrp!["acc_q25"], 1e-8, "acc_q25");
+  approxEq(ungrp!["acc_q95"], 6.4e-8, "acc_q95");
+  approxEq(ungrp!["acc_dist_med"], 3e-8, "acc_dist_med");
+  assert.equal(ungrp!["wide_med"], "100.00000005");
+  assert.ok(Number.isFinite(Number(ungrp!["nav_approx"])));
+  assert.ok(Number.isFinite(Number(ungrp!["acc_approx"])));
+
+  // Empty table yields NULL for exact Decimal quantile/median.
+  assert.deepEqual(
+    db.run(QE.agg((r) => ({ nav_med: r.nav.median(), fv_q25: r.fair_value_usd.quantile(0.25), acc_q95: r.accuracy_distance.quantile(0.95), wide_med: r.wide_dec.median() }))),
+    [{ nav_med: null, fv_q25: null, acc_q95: null, wide_med: null }],
+  );
+
+  // Grouped aggregate with .where(), .distinct(), false filter, >2^53 Decimal(38, 8) distinct preservation, and all-NULL group 'B'.
+  const grouped = db.run(
+    Q.groupBy("grp")
+      .agg((r) => ({
+        nav_med: r.nav.median(),
+        nav_dist: r.nav.median().distinct(),
+        nav_gt15: r.nav.quantile(0.25).where(r.nav.gt(15)),
+        nav_none: r.nav.median().where(lit(false, t.Bool)),
+        fv_med: r.fair_value_usd.median(),
+        acc_dist_q25: r.accuracy_distance.quantile(0.25).distinct(),
+        wide_dist_med: r.wide_dec.median().where(r.id.le(3)).distinct(),
+      }))
+      .sortBy("grp"),
+  );
+  assert.equal(grouped[0]!["grp"], "A");
+  assert.equal(grouped[0]!["nav_med"], "15.375");
+  assert.equal(grouped[0]!["nav_dist"], "20.5");
+  assert.equal(grouped[0]!["nav_gt15"], "25.5625");
+  assert.equal(grouped[0]!["nav_none"], null);
+  assert.equal(grouped[0]!["fv_med"], "200.5");
+  approxEq(grouped[0]!["acc_dist_q25"], 2e-8, "A.acc_dist_q25");
+  // [0, 2^53 + 1e-8, 2^53 + 2e-8] stay 3 distinct Decimal(38, 8) values before Float64 conversion, so median is 2^53.
+  assert.equal(grouped[0]!["wide_dist_med"], "9007199254740992");
+  assert.deepEqual(grouped[1], {
+    grp: "B",
+    nav_med: null,
+    nav_dist: null,
+    nav_gt15: null,
+    nav_none: null,
+    fv_med: "12.5",
+    acc_dist_q25: null,
+    wide_dist_med: null,
+  });
+
+  // Windowed quantile / median across .over({ by }), .cum(), .roll({ rows }), and .roll({ window }).
+  const winRows = db.run(
+    Q.assign((r) => ({
+      win_nav_med: r.nav.median().over({ by: r.grp }),
+      win_acc_q25: r.accuracy_distance.quantile(0.25).distinct().over({ by: r.grp }),
+      win_fv_q95: r.fair_value_usd.quantile(0.95).where(r.fair_value_usd.gt(0)).over({ by: r.grp }),
+      cum_nav_med: r.nav.median().distinct().cum({ by: r.grp, orderBy: r.id }),
+      roll_fv_med: r.fair_value_usd.median().roll({ rows: 2, by: r.grp, orderBy: r.id }),
+      roll_time_acc: r.accuracy_distance.median().roll({ window: "2d", on: r.ts, by: r.grp }),
+    }))
+      .select("id", "grp", "win_nav_med", "win_acc_q25", "win_fv_q95", "cum_nav_med", "roll_fv_med", "roll_time_acc")
+      .sortBy("id"),
+  );
+  assert.equal(winRows[0]!["win_nav_med"], "15.375");
+  approxEq(winRows[0]!["win_acc_q25"], 2e-8, "win_acc_q25 A");
+  approxEq(winRows[0]!["win_fv_q95"], 480.15, "win_fv_q95 A");
+  assert.equal(winRows[0]!["cum_nav_med"], "10.25");
+  assert.equal(winRows[2]!["cum_nav_med"], "15.375");
+  assert.equal(winRows[3]!["cum_nav_med"], "20.5");
+  assert.equal(winRows[2]!["roll_fv_med"], "150.25");
+  approxEq(winRows[2]!["roll_time_acc"], 2e-8, "roll_time_acc id=3");
+  assert.equal(winRows[5]!["win_nav_med"], null);
+  assert.equal(winRows[5]!["win_acc_q25"], null);
+  assert.equal(winRows[5]!["win_fv_q95"], "37.5");
+  assert.equal(winRows[5]!["cum_nav_med"], null);
+  assert.equal(winRows[6]!["roll_fv_med"], "12.5");
+  assert.equal(winRows[6]!["roll_time_acc"], null);
+});
+
+test("§4.1, §4.4, L10 [fixture]: live connect(), lazy open(), and pull discover View, incremental MaterializedView, and RMV metadata across info() (#514)", async () => {
+  const dbName = "rmv_live_514";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  db.exec(`CREATE TABLE ${dbName}.raw_ticks (id UInt64, grp String, px Decimal(18, 2)) ENGINE = MergeTree ORDER BY id`);
+  db.exec(`INSERT INTO ${dbName}.raw_ticks VALUES (1, 'A', 10.50), (2, 'A', 20.50)`);
+  db.exec(`CREATE VIEW ${dbName}.v_ticks AS SELECT id, grp, px FROM ${dbName}.raw_ticks`);
+  db.exec(`CREATE TABLE ${dbName}.inc_dst (grp String, px Decimal(18, 2)) ENGINE = MergeTree ORDER BY grp`);
+  db.exec(`CREATE MATERIALIZED VIEW ${dbName}.mv_inc TO ${dbName}.inc_dst AS SELECT grp, px FROM ${dbName}.raw_ticks`);
+  db.exec(`CREATE TABLE ${dbName}.rmv_dst (grp String, cnt UInt64) ENGINE = MergeTree ORDER BY grp`);
+  db.exec(`CREATE MATERIALIZED VIEW ${dbName}.rmv_hourly REFRESH EVERY 1 HOUR APPEND TO ${dbName}.rmv_dst AS SELECT grp, count() AS cnt FROM ${dbName}.v_ticks GROUP BY grp`);
+
+  // 1. Live connect() introspection populates TableSummary + FrameInfo.sources + info().text.
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: [dbName] });
+  const lazyConn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: ["market"] });
+  try {
+    const cInfo = conn.info();
+    const bySummary = new Map(cInfo.tables.map((tb) => [tb.table, tb]));
+    assert.equal(bySummary.get("raw_ticks")!.isView, undefined);
+    assert.equal(bySummary.get("v_ticks")!.isView, true);
+    assert.equal(bySummary.get("v_ticks")!.viewKind, "view");
+    assert.equal(bySummary.get("mv_inc")!.viewKind, "materialized");
+    assert.equal(bySummary.get("inc_dst")!.rmvSourceView, undefined);
+    assert.equal(bySummary.get("rmv_hourly")!.viewKind, "refreshable");
+    assert.deepEqual(bySummary.get("rmv_dst")!.rmvSourceView, {
+      database: dbName,
+      view: "rmv_hourly",
+      cadence: "EVERY 1 HOUR",
+      append: true,
+      sources: [{ database: dbName, table: "v_ticks" }],
+    });
+    assert.match(cInfo.text, /views & rmvs:/);
+    assert.match(cInfo.text, /rmv_dst: populated by RMV rmv_live_514\.rmv_hourly \(EVERY 1 HOUR, APPEND\)/);
+
+    const connDb = conn.db as unknown as Record<string, Record<string, any>>;
+    const viewFrameInfo = connDb[dbName]!["v_ticks"]!.info();
+    assert.deepEqual(viewFrameInfo.sources, [{ database: dbName, table: "v_ticks", engine: "View", isView: true, viewKind: "view" }]);
+    assert.match(viewFrameInfo.text, /\nsources:\n  rmv_live_514\.v_ticks \(view\)$/);
+
+    const rmvTargetInfo = connDb[dbName]!["rmv_dst"]!.agg(() => ({ n: count() })).info();
+    assert.deepEqual(rmvTargetInfo.sources, [
+      {
+        database: dbName,
+        table: "rmv_dst",
+        engine: "MergeTree",
+        rmvSourceView: bySummary.get("rmv_dst")!.rmvSourceView,
+      },
+    ]);
+
+    // 2. Lazy open() outside eager scope preserves RMV and view lineage on frame.info().
+    const openedDst = await lazyConn.table(dbName, "rmv_dst").open();
+    assert.deepEqual(openedDst.info().sources, [
+      {
+        database: dbName,
+        table: "rmv_dst",
+        engine: "MergeTree",
+        rmvSourceView: bySummary.get("rmv_dst")!.rmvSourceView,
+      },
+    ]);
+    const openedView = await lazyConn.table(dbName, "v_ticks").open();
+    assert.deepEqual(openedView.info().sources, [{ database: dbName, table: "v_ticks", engine: "View", isView: true, viewKind: "view" }]);
+
+    // 3. STATEMENTS -> snapshotOf() -> typesOf({ docs: true }) -> catalog() -> frame.info() & chdf.info().
+    const tables = db.query(STATEMENTS.tables, { databases: [dbName] });
+    const columns = db.query(STATEMENTS.columns, { databases: [dbName] });
+    const snap = pullSnapshotOf({ serverVersion: db.version(), pulledAt: "2026-12-16T00:00:00Z", tables, columns, stats: true });
+    const dts = pullTypesOf(snap, "L514", "../src/index.ts", { docs: true });
+    assert.match(dts, /Refreshable Materialized View \(EVERY 1 HOUR, APPEND -> rmv_live_514\.rmv_dst\)/);
+    assert.match(dts, /Populated by RMV rmv_live_514\.rmv_hourly \(EVERY 1 HOUR, APPEND\)/);
+
+    const cat = catalog(snap) as unknown as { db: Record<string, Record<string, any>>; info(): { text: string } };
+    assert.match(cat.info().text, /views & rmvs:/);
+    assert.deepEqual(cat.db[dbName]!["rmv_dst"]!.info().sources, rmvTargetInfo.sources);
+  } finally {
+    await lazyConn.disconnect();
+    await conn.disconnect();
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
 

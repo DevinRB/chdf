@@ -88,6 +88,8 @@ import {
   type FloatCol,
   type Frame,
   type FrameFn,
+  type FrameInfo,
+  type FrameSourceInfo,
   type GuardMode,
   type InsertIntoOptions,
   type InsertIntoTarget,
@@ -110,9 +112,13 @@ import {
   type QueryEvent,
   type QueryEventType,
   type QuerySummary,
+  type RefreshMeta,
   type RequestPolicy,
+  type RmvSourceInfo,
   type SkipIndexInfo,
   type TableInfo,
+  type TableName,
+  type TableSummary,
   type Schema,
   type SealedCall,
   type SealedClientOptions,
@@ -140,6 +146,8 @@ import {
   type TStr,
   type TTime,
   type TypeText,
+  type ViewKind,
+  type ViewMeta,
 } from "./contracts";
 
 type Equal<A, B> =
@@ -2061,6 +2069,51 @@ assert<Equal<typeof tblMeta.skipIndexes, readonly SkipIndexInfo[] | undefined>>(
 assert<Equal<typeof projMeta.orderBy, readonly string[]>>();
 assert<Equal<typeof skipMeta.granularity, number | undefined>>();
 
+declare const tblSummaryMeta: TableSummary;
+declare const frameInfoMeta: FrameInfo;
+declare const frameSrcMeta: FrameSourceInfo;
+declare const viewMetaVal: ViewMeta;
+declare const refreshMetaVal: RefreshMeta;
+declare const rmvSrcMeta: RmvSourceInfo;
+assert<Equal<ViewKind, "view" | "materialized" | "refreshable" | "live" | "window">>();
+assert<Equal<typeof tblMeta.isView, boolean | undefined>>();
+assert<Equal<typeof tblMeta.viewKind, ViewKind | undefined>>();
+assert<Equal<typeof tblMeta.viewMeta, ViewMeta | undefined>>();
+assert<Equal<typeof tblMeta.rmvSourceView, RmvSourceInfo | undefined>>();
+assert<Equal<typeof tblSummaryMeta.isView, boolean | undefined>>();
+assert<Equal<typeof tblSummaryMeta.viewKind, ViewKind | undefined>>();
+assert<Equal<typeof tblSummaryMeta.rmvSourceView, RmvSourceInfo | undefined>>();
+assert<Equal<typeof frameInfoMeta.sources, readonly FrameSourceInfo[] | undefined>>();
+assert<Equal<typeof frameSrcMeta.database, string>>();
+assert<Equal<typeof frameSrcMeta.table, string>>();
+assert<Equal<typeof frameSrcMeta.engine, string>>();
+assert<Equal<typeof frameSrcMeta.isView, boolean | undefined>>();
+assert<Equal<typeof frameSrcMeta.viewKind, ViewKind | undefined>>();
+assert<Equal<typeof frameSrcMeta.rmvSourceView, RmvSourceInfo | undefined>>();
+assert<Equal<typeof viewMetaVal.target, TableName | undefined>>();
+assert<Equal<typeof viewMetaVal.sources, readonly TableName[] | undefined>>();
+assert<Equal<typeof viewMetaVal.refresh, RefreshMeta | undefined>>();
+assert<Equal<typeof refreshMetaVal.mode, "every" | "after">>();
+assert<Equal<typeof refreshMetaVal.interval, string>>();
+assert<Equal<typeof refreshMetaVal.append, boolean | undefined>>();
+assert<Equal<typeof refreshMetaVal.randomize, string | undefined>>();
+assert<Equal<typeof refreshMetaVal.dependsOn, readonly TableName[] | undefined>>();
+assert<Equal<typeof rmvSrcMeta.database, string>>();
+assert<Equal<typeof rmvSrcMeta.view, string>>();
+assert<Equal<typeof rmvSrcMeta.cadence, string | undefined>>();
+assert<Equal<typeof rmvSrcMeta.append, boolean | undefined>>();
+assert<Equal<typeof rmvSrcMeta.sources, readonly TableName[] | undefined>>();
+
+const hDecMed = hTbl.c.dec.median();
+const hDecQ = hTbl.c.dec.quantile(0.25);
+const hDecQDist = hTbl.c.dec.quantile(0.25).distinct();
+const hDecAgg = hTbl.agg((r) => ({ m: r.dec.median(), q: r.dec.quantile(0.25).distinct() }));
+assert<Equal<typeof hDecMed, Agg<TFloat, true>>>();
+assert<Equal<typeof hDecQ, Agg<TFloat, true>>>();
+assert<Equal<typeof hDecQDist, Agg<TFloat, true>>>();
+assert<Equal<typeof hDecAgg.c.m, Expr<TFloat, true>>>();
+assert<Equal<typeof hDecAgg.c.q, Expr<TFloat, true>>>();
+
 declare const hSubLocalTable: Table<{ readonly s: ColType<TStr, false> }>;
 const hSubMax = subquery(hTbl.agg((r) => ({ s: r.s.max() })));
 const hSubLim = subquery(hTbl.select("s").limit(1));
@@ -2159,4 +2212,8 @@ export {
   hSubMax,
   hSubLim,
   hSubLocal,
+  hDecMed,
+  hDecQ,
+  hDecQDist,
+  hDecAgg,
 };

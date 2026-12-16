@@ -112,6 +112,21 @@ const RELATION = shape(
 );
 const PROJECTION = shape({ name: text, orderBy: many(text) }, { groupBy: many(text) });
 const SKIP_INDEX = shape({ name: text, expression: text, type: text }, { granularity: positive });
+const nonEmpty = (what: string) => (value: unknown): unknown => {
+  const s = text(value) as string;
+  return s.trim().length > 0 ? s : refuse(`${what} must not be empty`);
+};
+const TABLE_NAME = shape({ database: name, table: name });
+const VIEW_KIND = among("view", "materialized", "refreshable", "live", "window");
+const REFRESH_META = shape(
+  { mode: among("every", "after"), interval: nonEmpty("refresh interval") },
+  { append: flag, randomize: nonEmpty("randomize interval"), dependsOn: many(TABLE_NAME) },
+);
+const VIEW_META = shape({}, { target: TABLE_NAME, sources: many(TABLE_NAME), refresh: REFRESH_META });
+const RMV_SOURCE = shape(
+  { database: name, view: name },
+  { cadence: nonEmpty("RMV cadence"), append: flag, sources: many(TABLE_NAME) },
+);
 const TABLE = shape(
   {
     database: name,
@@ -123,7 +138,35 @@ const TABLE = shape(
     constraints: many(shape({ name: text, kind: among("check", "assume"), expression: text, recognised: flag })),
     roles: shape({ inferred: ANY_ROLES, annotated: ANY_ROLES }),
   },
-  { comment: text, partitionKey: text, samplingKey: text, rows: text, bytes: text, projections: many(PROJECTION), skipIndexes: many(SKIP_INDEX), measures: many(NAMED_MEASURE), dimensions: many(NAMED_DIMENSION), relations: many(RELATION), unique: many(many(name)) },
+  {
+    comment: text,
+    partitionKey: text,
+    samplingKey: text,
+    rows: text,
+    bytes: text,
+    projections: many(PROJECTION),
+    skipIndexes: many(SKIP_INDEX),
+    isView: flag,
+    viewKind: VIEW_KIND,
+    viewMeta: VIEW_META,
+    rmvSourceView: RMV_SOURCE,
+    measures: many(NAMED_MEASURE),
+    dimensions: many(NAMED_DIMENSION),
+    relations: many(RELATION),
+    unique: many(many(name)),
+  },
+  (made: Record<string, unknown>) => {
+    const isView = made["isView"];
+    const viewKind = made["viewKind"] as string | undefined;
+    const viewMeta = made["viewMeta"] as { readonly refresh?: unknown } | undefined;
+    if (isView === false) refuse("isView when present must be true");
+    if ((viewKind !== undefined || viewMeta !== undefined) && isView !== true) {
+      refuse("viewKind and viewMeta require isView: true");
+    }
+    if (viewMeta?.refresh !== undefined && viewKind !== "refreshable") {
+      refuse("viewMeta.refresh requires viewKind: 'refreshable'");
+    }
+  },
 );
 const STAMP = shape({ at: text, identity: text, complete: among(true, false, "unknown") });
 const SNAPSHOT = shape(

@@ -1085,3 +1085,91 @@ test("§4.1, §5.1, L8 [fixture]: H2 P2 UnopenedTable.explode() throws E-UNOPENE
   ]);
 });
 
+test("L8 [fixture]: catalog() preserves view/RMV metadata and rejects malformed viewMeta or rmvSourceView with E-IR (§4.1)", () => {
+  const baseTable = table("analytics", "src", [["id", "UInt64"]]);
+  const makeSnap = (tables: CatalogSnapshot["tables"]): CatalogSnapshot => ({
+    ...snapshotOf(tables),
+    catalogVersion: versionOf(tables),
+  });
+
+  const validSnap = makeSnap([
+    baseTable,
+    {
+      ...table("analytics", "v_src", [["id", "UInt64"]]),
+      engine: "View",
+      isView: true,
+      viewKind: "view",
+      viewMeta: { sources: [{ database: "analytics", table: "src" }] },
+    },
+    {
+      ...table("analytics", "v_withheld", [["id", "UInt64"]]),
+      engine: "View",
+      isView: true,
+      viewKind: "view",
+    },
+    {
+      ...table("analytics", "rmv_dst", [["id", "UInt64"]]),
+      rmvSourceView: {
+        database: "analytics",
+        view: "rmv_job",
+        cadence: "EVERY 1 HOUR",
+        append: true,
+        sources: [{ database: "analytics", table: "v_src" }],
+      },
+    },
+    {
+      ...table("analytics", "rmv_job", [["id", "UInt64"]]),
+      engine: "MaterializedView",
+      isView: true,
+      viewKind: "refreshable",
+      viewMeta: {
+        target: { database: "analytics", table: "rmv_dst" },
+        sources: [{ database: "analytics", table: "v_src" }],
+        refresh: { mode: "every", interval: "1 HOUR", append: true, randomize: "5 MINUTE", dependsOn: [{ database: "analytics", table: "v_src" }] },
+      },
+    },
+  ]);
+
+  const loaded = load(validSnap) as unknown as { info(): { tables: readonly any[] } };
+  assert.equal(loaded.info().tables.length, 5);
+
+  const reject = (mutatedTable: Record<string, unknown>, label: string): void => {
+    const tables = [mutatedTable as unknown as CatalogSnapshot["tables"][number]];
+    const err = refusal(() => load({ ...snapshotOf([baseTable]), tables, catalogVersion: versionOf(tables) }));
+    assert.equal(err?.code, "E-IR", label);
+  };
+
+  reject({ ...baseTable, isView: false }, "isView false");
+  reject({ ...baseTable, viewKind: "view" }, "viewKind without isView");
+  reject({ ...baseTable, viewMeta: {} }, "viewMeta without isView");
+  reject(
+    { ...baseTable, isView: true, viewKind: "materialized", viewMeta: { refresh: { mode: "every", interval: "1 HOUR" } } },
+    "refresh on non-refreshable viewKind",
+  );
+  reject(
+    { ...baseTable, isView: true, viewKind: "refreshable", viewMeta: { refresh: { mode: "every", interval: "   " } } },
+    "empty refresh interval",
+  );
+  reject(
+    { ...baseTable, isView: true, viewKind: "refreshable", viewMeta: { refresh: { mode: "cron", interval: "1 HOUR" } } },
+    "invalid refresh mode",
+  );
+  reject(
+    { ...baseTable, isView: true, viewKind: "view", viewMeta: { target: { database: "", table: "t" } } },
+    "empty target database name",
+  );
+  reject(
+    { ...baseTable, isView: true, viewKind: "view", viewMeta: { extraField: true } },
+    "extra unknown field in viewMeta",
+  );
+  reject(
+    { ...baseTable, rmvSourceView: { database: "analytics", view: "rmv_job", cadence: "  " } },
+    "empty rmvSourceView cadence",
+  );
+  reject(
+    { ...baseTable, rmvSourceView: { database: "analytics", view: "rmv_job", extra: 1 } },
+    "extra field in rmvSourceView",
+  );
+});
+
+

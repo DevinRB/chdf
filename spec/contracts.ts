@@ -360,6 +360,34 @@ export interface SkipIndexInfo {
   readonly granularity?: number;
 }
 
+/** Classification of a catalog relation that executes or materializes a query (§4.1). */
+export type ViewKind = "view" | "materialized" | "refreshable" | "live" | "window";
+
+/** Refresh cadence and lineage metadata parsed from a Refreshable Materialized View DDL (§4.1). */
+export interface RefreshMeta {
+  readonly mode: "every" | "after";
+  readonly interval: string;
+  readonly append?: boolean;
+  readonly randomize?: string;
+  readonly dependsOn?: readonly TableName[];
+}
+
+/** Query target, source lineage, and refresh metadata parsed from view DDL (§4.1). */
+export interface ViewMeta {
+  readonly target?: TableName;
+  readonly sources?: readonly TableName[];
+  readonly refresh?: RefreshMeta;
+}
+
+/** Back-reference onto a target storage table populated by a Refreshable Materialized View (§4.1). */
+export interface RmvSourceInfo {
+  readonly database: string;
+  readonly view: string;
+  readonly cadence?: string;
+  readonly append?: boolean;
+  readonly sources?: readonly TableName[];
+}
+
 export interface TableInfo {
   readonly database: string;
   readonly table: string;
@@ -379,6 +407,14 @@ export interface TableInfo {
   /** Optional MergeTree projections and data-skipping indexes extracted from table DDL (§4.1). */
   readonly projections?: readonly ProjectionInfo[];
   readonly skipIndexes?: readonly SkipIndexInfo[];
+  /** Present and `true` for View / MaterializedView / LiveView / WindowView / ParameterizedView relations (§4.1). */
+  readonly isView?: boolean;
+  /** Classification for view-backed catalog entries (§4.1). */
+  readonly viewKind?: ViewKind;
+  /** Parsed view target/sources/refresh metadata when server DDL is readable (§4.1). */
+  readonly viewMeta?: ViewMeta;
+  /** Present on storage target tables populated by a Refreshable Materialized View (§4.1). */
+  readonly rmvSourceView?: RmvSourceInfo;
   /** Optional declarative model entries stored as validated IR trees / relation specs (§4.3, decisions 0082, 0137). */
   readonly measures?: readonly NamedMeasure[];
   readonly dimensions?: readonly NamedDimension[];
@@ -2981,12 +3017,22 @@ export interface InferredFact {
   readonly source: string;
 }
 
+/** Source table summary attached to `frame.info()` when resolved from catalog metadata (§4.4). */
+export interface FrameSourceInfo extends TableName {
+  readonly engine: string;
+  readonly isView?: boolean;
+  readonly viewKind?: ViewKind;
+  readonly rmvSourceView?: RmvSourceInfo;
+}
+
 export interface FrameInfo {
   readonly fields: readonly Field[];
   /** Constraints of the origin tables whose shape was not recognised, as text. */
   readonly constraints: readonly ConstraintInfo[];
   /** Inferred roles still in effect on this frame, each with its source (§8.5). Replaced facts are omitted. */
   readonly inferred: readonly InferredFact[];
+  /** Source tables scanned by this frame when catalog metadata is known (§4.4). */
+  readonly sources?: readonly FrameSourceInfo[];
   /** The same as a table, for a console. */
   readonly text: string;
 }
@@ -3928,6 +3974,12 @@ export interface TableSummary extends TableName {
   readonly observedAt?: string;
   /** Absent until opened. */
   readonly columns?: number;
+  /** Present and `true` when this entry is a View / MV / RMV / LiveView / WindowView (§4.1). */
+  readonly isView?: boolean;
+  /** Classification for view-backed entries (§4.1). */
+  readonly viewKind?: ViewKind;
+  /** Present on storage target tables populated by a Refreshable Materialized View (§4.1). */
+  readonly rmvSourceView?: RmvSourceInfo;
 }
 
 /** What is here, from metadata alone (§4.4). */
