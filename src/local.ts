@@ -1,11 +1,11 @@
-// Local execution: listed subset of verbs over a fetched Table (§3.2, §5.7; M5 #49, decisions 0097, 0118, 0122, 0129, 0133, 0151).
+// Local execution: listed subset of verbs over a fetched Table (§3.2, §5.7; M5 #49, decisions 0097, 0118, 0122, 0129, 0133, 0151, 0159).
 //
 // Runs `filter`, `select`, `drop`, `rename`, `assign`, `explode`, `distinct`, `sortBy`, `limit`, `limitBy`,
 // `head`, `show`, `union`, `latestBy`, `pipe`, `tap`, `untyped`, `typed`, `info`, `describe`, whole-frame `agg()`,
 // `groupBy().agg()`, `.over()` (including `rowNumber`, `rank`, `denseRank`, `ntile`, `percentRank`, `cumeDist`,
-// `nthValue`), `shift`/`diff`/`pctChange`, `.cum()`, `.roll()`, all 71 core built-ins, `map.at()`, and
-// `join`/`leftJoin` (`inner`, `left`, `full`, `semi`, `anti`) in memory over a `Table`, parity-tested against
-// ClickHouse on the fixtures. Anything outside the listed subset throws `ChdfError("E-UNSUPPORTED-LOCAL", ...)`.
+// `nthValue`), `shift`/`diff`/`pctChange`, `.cum()`, `.roll()`, all 71 core built-ins, `map.at()`,
+// `join`/`leftJoin` (`inner`, `left`, `full`, `semi`, `anti`), and `asofJoin` in memory over a `Table`, parity-tested
+// against ClickHouse on the fixtures. Anything outside the listed subset throws `ChdfError("E-UNSUPPORTED-LOCAL", ...)`.
 //
 // Pure & synchronous (L10), immutable & non-thenable (L1, L2), zero runtime dependencies,
 // and tree-shakeable when unused by a `chdf` consumer (§3.2, decision 0097).
@@ -34,14 +34,21 @@ import type {
   Table,
 } from "../spec/contracts.ts";
 import { BUILTIN_INFER, BUILTIN_LOCAL } from "./builtins.ts";
+import { userName } from "./classify.ts";
 import { daysFromCivil, parseDtype } from "./dtype.ts";
 import { fail, nearest, notYet } from "./errors.ts";
 import {
+  ASOF_JOINS,
+  DIRECTIONS,
   Ex,
+  FLAGS,
+  INSTANT,
   Placeholder,
+  choice,
   closed,
   isEx,
   list,
+  lit,
   natural,
   resolveDeferred,
   row as assertRow,
@@ -50,6 +57,7 @@ import {
   type Node,
   type SortKey,
 } from "./expr.ts";
+import { fixedDuration } from "./value.ts";
 import { INSPECT, formatProfile, formatTablePreview } from "./format.ts";
 import { within } from "./formula.ts";
 import { said, tabled } from "./info.ts";
@@ -2272,6 +2280,27 @@ interface LocalJoinStep {
   readonly rightKeep: readonly { readonly srcIdx: number; readonly col: LocalCol }[];
 }
 
+interface LocalAsofStep {
+  readonly kind: "asofJoin";
+  readonly right: LocalFrameImpl;
+  readonly on: readonly string[];
+  readonly leftTime: string;
+  readonly rightTime: string;
+  readonly how: "left" | "inner";
+  readonly direction: "backward" | "forward";
+  readonly allowExact: boolean;
+  readonly tolerance: bigint | null;
+  readonly tieBreak: "unique" | readonly SortKey[];
+  readonly validate: { readonly valid: Node; readonly statusAs: string } | null;
+  readonly recordedAt:
+    | { readonly kind: "pair"; readonly left: string; readonly right: string; readonly allowExact: boolean }
+    | { readonly kind: "cutoff"; readonly pred: Node }
+    | null;
+  readonly leftOutCols: readonly LocalCol[];
+  readonly rightKeep: readonly { readonly srcIdx: number; readonly col: LocalCol }[];
+  readonly statusCol: LocalCol | null;
+}
+
 type LocalStep =
   | { readonly kind: "filter"; readonly predicates: readonly Node[] }
   | { readonly kind: "select"; readonly names: readonly string[] }
@@ -2285,7 +2314,8 @@ type LocalStep =
   | { readonly kind: "union"; readonly others: readonly LocalFrameImpl[] }
   | { readonly kind: "latestBy"; readonly key: readonly string[]; readonly orderBy: readonly SortKey[] }
   | { readonly kind: "agg"; readonly keys: readonly string[]; readonly measures: readonly (readonly [string, Node, ResultColumn])[] }
-  | LocalJoinStep;
+  | LocalJoinStep
+  | LocalAsofStep;
 
 /** Hash key for a single scalar join value; returns `null` when the value cannot match (NULL unless `nullsEqual`, or NaN). */
 function joinScalarKey(v: unknown, base: ChDtype, nullsEqual: boolean, fixedNormalized = false): string | null {
@@ -3125,6 +3155,163 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
 
       return { cols: outCols, colData: outData, numRows: outData[0]?.length ?? 0, order: "arbitrary" };
     }
+    case "asofJoin": {
+      const rData = step.right._run();
+      const rColIndex = new Map(rData.cols.map((c, i) => [c.info.name, i]));
+      const lTimeIdx = colIndex.get(step.leftTime)!;
+      const rTimeIdx = rColIndex.get(step.rightTime)!;
+      const lTimeBase = data.cols[lTimeIdx]!.base;
+      const rTimeBase = rData.cols[rTimeIdx]!.base;
+      const localTimeNs = (v: unknown, base: ChDtype): bigint | null =>
+        v === null || v === undefined
+          ? null
+          : base.kind === "date"
+            ? (v as bigint) * 86_400_000_000_000n
+            : (v as bigint) * 10n ** BigInt(9 - instantPrecision(base));
+
+      const lKeyIdxs = step.on.map((k) => colIndex.get(k)!);
+      const rKeyIdxs = step.on.map((k) => rColIndex.get(k)!);
+      const fixedPairs = lKeyIdxs.map((li, i) => {
+        const lb = data.cols[li]!.base;
+        const rb = rData.cols[rKeyIdxs[i]!]!.base;
+        return (lb.kind === "string" && lb.fixed !== undefined) || (rb.kind === "string" && rb.fixed !== undefined);
+      });
+      const compositeKey = (d: LocalData, idxs: readonly number[], row: number): string | null => {
+        let out = "";
+        for (let i = 0; i < idxs.length; i++) {
+          const idx = idxs[i]!;
+          const part = joinScalarKey(d.colData[idx]![row]!, d.cols[idx]!.base, false, fixedPairs[i]!);
+          if (part === null) return null;
+          out += i === 0 ? part : `\u0000${part}`;
+        }
+        return out;
+      };
+
+      const pairRec = step.recordedAt?.kind === "pair" ? step.recordedAt : undefined;
+      const cutoffRec = step.recordedAt?.kind === "cutoff" ? step.recordedAt : undefined;
+      const lRecIdx = pairRec ? colIndex.get(pairRec.left)! : -1;
+      const rRecIdx = pairRec ? rColIndex.get(pairRec.right)! : -1;
+      const lRecBase = pairRec ? data.cols[lRecIdx]!.base : undefined;
+      const rRecBase = pairRec ? rData.cols[rRecIdx]!.base : undefined;
+
+      interface AsofCand {
+        readonly row: number;
+        readonly ns: bigint;
+        readonly recNs?: bigint;
+        readonly ordVals?: readonly TypedVal[];
+      }
+      const reversed = step.tieBreak !== "unique" && step.tieBreak[0]!.dir === "desc";
+      const tbList = step.tieBreak === "unique" ? undefined : step.tieBreak;
+      const beats = (cand: AsofCand, best: AsofCand): boolean => {
+        if (!tbList) return false;
+        for (let i = 0; i < tbList.length; i++) {
+          const c = compareSortKey(cand.ordVals![i]!.v, best.ordVals![i]!.v, cand.ordVals![i]!.base, tbList[i]!);
+          if (c !== 0) return c > 0;
+        }
+        for (let c = 0; c < rData.cols.length; c++) {
+          const cmp = beatsLocalVal(rData.colData[c]![cand.row]!, rData.colData[c]![best.row]!, rData.cols[c]!.base, reversed);
+          if (cmp !== 0) return cmp > 0;
+        }
+        return false;
+      };
+
+      const buckets = new Map<string, AsofCand[]>();
+      const winnersByTime = tbList && !pairRec ? new Map<string, AsofCand>() : undefined;
+      for (let r = 0; r < rData.numRows; r++) {
+        const rNs = localTimeNs(rData.colData[rTimeIdx]![r]!, rTimeBase);
+        if (rNs === null) continue;
+        const key = compositeKey(rData, rKeyIdxs, r);
+        if (key === null) continue;
+        if (cutoffRec && evalRowExpr(cutoffRec.pred, r, rData, rColIndex).v !== true) continue;
+        let recNs: bigint | undefined;
+        if (pairRec) {
+          const parsed = localTimeNs(rData.colData[rRecIdx]![r]!, rRecBase!);
+          if (parsed === null) continue;
+          recNs = parsed;
+        }
+        const ordVals = tbList ? tbList.map((k) => evalRowExpr(k.expr, r, rData, rColIndex)) : undefined;
+        const entry: AsofCand = { row: r, ns: rNs, ...(recNs === undefined ? {} : { recNs }), ...(ordVals === undefined ? {} : { ordVals }) };
+        if (winnersByTime) {
+          const gid = `${key}\u0000${rNs.toString()}`;
+          const prev = winnersByTime.get(gid);
+          if (!prev || beats(entry, prev)) winnersByTime.set(gid, entry);
+        } else {
+          let b = buckets.get(key);
+          if (!b) {
+            b = [];
+            buckets.set(key, b);
+          }
+          b.push(entry);
+        }
+      }
+      if (winnersByTime) {
+        for (const entry of winnersByTime.values()) {
+          const key = compositeKey(rData, rKeyIdxs, entry.row)!;
+          let b = buckets.get(key);
+          if (!b) {
+            b = [];
+            buckets.set(key, b);
+          }
+          b.push(entry);
+        }
+      }
+
+      const outCols: LocalCol[] = [
+        ...step.leftOutCols,
+        ...step.rightKeep.map((k) => k.col),
+        ...(step.statusCol ? [step.statusCol] : []),
+      ];
+      const outData: unknown[][] = outCols.map(() => []);
+      const lCount = step.leftOutCols.length;
+      const rCount = step.rightKeep.length;
+      const statusSlot = step.statusCol ? lCount + rCount : -1;
+
+      for (let l = 0; l < data.numRows; l++) {
+        const lNs = localTimeNs(data.colData[lTimeIdx]![l]!, lTimeBase);
+        const lRecNs = pairRec ? localTimeNs(data.colData[lRecIdx]![l]!, lRecBase!) : null;
+        const key = compositeKey(data, lKeyIdxs, l);
+        let best: AsofCand | undefined;
+        if (lNs !== null && key !== null && (!pairRec || lRecNs !== null)) {
+          const list = buckets.get(key);
+          if (list) {
+            for (const cand of list) {
+              const inDir =
+                step.direction === "backward"
+                  ? step.allowExact ? cand.ns <= lNs : cand.ns < lNs
+                  : step.allowExact ? cand.ns >= lNs : cand.ns > lNs;
+              if (!inDir) continue;
+              if (pairRec && !(pairRec.allowExact ? cand.recNs! <= lRecNs! : cand.recNs! < lRecNs!)) continue;
+              if (!best) {
+                best = cand;
+              } else if (cand.ns === best.ns) {
+                if (pairRec && tbList && beats(cand, best)) best = cand;
+              } else if (step.direction === "backward" ? cand.ns > best.ns : cand.ns < best.ns) {
+                best = cand;
+              }
+            }
+            if (best && step.tolerance !== null) {
+              const diff = step.direction === "backward" ? lNs - best.ns : best.ns - lNs;
+              if (diff > step.tolerance) best = undefined;
+            }
+          }
+        }
+        if (best) {
+          for (let i = 0; i < lCount; i++) outData[i]!.push(data.colData[i]![l]!);
+          for (let j = 0; j < rCount; j++) outData[lCount + j]!.push(rData.colData[step.rightKeep[j]!.srcIdx]![best.row]!);
+          if (step.validate) {
+            outData[statusSlot]!.push(evalRowExpr(step.validate.valid, best.row, rData, rColIndex).v === true ? "valid" : "invalid");
+          }
+        } else if (step.how === "left") {
+          for (let i = 0; i < lCount; i++) outData[i]!.push(data.colData[i]![l]!);
+          for (let j = 0; j < rCount; j++) {
+            const rkCol = step.rightKeep[j]!.col;
+            outData[lCount + j]!.push(isCompositeBase(rkCol.base) ? defaultValueForDtype(rkCol.base) : null);
+          }
+          if (step.statusCol) outData[statusSlot]!.push("unmatched");
+        }
+      }
+      return { cols: outCols, colData: outData, numRows: outData[0]?.length ?? 0, order: "arbitrary" };
+    }
   }
 }
 
@@ -3693,6 +3880,199 @@ class LocalFrameImpl {
     return this.#applyJoin(right, options, "left");
   }
 
+  asofJoin(rightArg: unknown, options: unknown): LocalFrame {
+    const rightFrame = rightArg instanceof LocalFrameImpl ? rightArg : (toLocal(rightArg as Table) as unknown as LocalFrameImpl);
+    const opts = given(options, "asofJoin", "on", "time", "how", "direction", "allowExact", "tolerance", "tieBreak", "validateMatch", "recordedAt", "suffix");
+    const how = choice(opts["how"] ?? "left", "how", ...ASOF_JOINS) as "left" | "inner";
+    const direction = choice(opts["direction"] ?? "backward", "direction", ...DIRECTIONS) as "backward" | "forward";
+    const allowExact = choice(opts["allowExact"] ?? true, "allowExact", ...FLAGS) as boolean;
+    const tolerance = opts["tolerance"] === undefined ? null : BigInt(fixedDuration(opts["tolerance"]).ns);
+    const suffix = opts["suffix"] === undefined ? "_right" : opts["suffix"];
+    if (typeof suffix !== "string") fail("E-TYPE", "asofJoin() suffix must be a string.");
+
+    const rawOn = list(opts["on"]);
+    const onKeys: string[] = [];
+    const seenOn = new Set<string>();
+    for (const rawKey of rawOn) {
+      if (typeof rawKey !== "string") fail("E-TYPE", "asofJoin() on keys must be column names.");
+      const lc = this.#has(rawKey);
+      const rc = rightFrame.#has(rawKey);
+      if (lc.base.kind === "array" || lc.base.kind === "map" || lc.base.kind === "tuple" || rc.base.kind === "array" || rc.base.kind === "map" || rc.base.kind === "tuple") {
+        fail("E-CAPABILITY", `Composite join key ${JSON.stringify(rawKey)} is not supported (cast or join on scalar keys).`);
+      }
+      if (!comparable(lc.rt, rc.rt)) {
+        const fix = castOneSide(lc.rt, rc.rt);
+        fail("E-TYPE", `Join key ${lc.info.name} has incompatible types: ${lc.info.typeText} on the left and ${rc.info.typeText} on the right${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+      }
+      if (seenOn.has(lc.info.name)) fail("E-DUPCOL", `asofJoin() names key ${JSON.stringify(lc.info.name)} twice.`);
+      seenOn.add(lc.info.name);
+      onKeys.push(lc.info.name);
+    }
+
+    const rawTime = list(opts["time"]);
+    if (rawTime.length !== 2) {
+      return fail("E-TYPE", "asofJoin() requires time: [leftCol, rightCol] with comparable date or time columns (S20).");
+    }
+    const [lTimeCol, rTimeCol] = [this.#has(rawTime[0]), rightFrame.#has(rawTime[1])];
+    if (!/time|date|any/.test(lTimeCol.rt.kind) || !comparable(lTimeCol.rt, rTimeCol.rt)) {
+      return fail("E-TYPE", "asofJoin() requires time: [leftCol, rightCol] with comparable date or time columns (S20).");
+    }
+
+    let tieBreak: "unique" | readonly SortKey[];
+    if (opts["tieBreak"] === "unique") {
+      tieBreak = "unique";
+    } else {
+      const rawTb = list(opts["tieBreak"]);
+      if (rawTb.length === 0) fail("E-TYPE", "tieBreak needs at least one column.");
+      const tbSeen = new Set<string>();
+      tieBreak = Object.freeze(
+        rawTb.map((item) => {
+          if (typeof item !== "string") fail("E-TYPE", "tieBreak entries must be column names.");
+          const col = rightFrame.#has(item);
+          if (tbSeen.has(col.info.name)) fail("E-DUPCOL", `tieBreak names ${JSON.stringify(col.info.name)} twice.`);
+          tbSeen.add(col.info.name);
+          return sortKey(col.info.name, () => rightFrame.#ns[col.info.name]!.node);
+        }),
+      );
+    }
+
+    let validate: { readonly valid: Node; readonly statusAs: string } | null = null;
+    if (opts["validateMatch"] !== undefined) {
+      const vm = given(opts["validateMatch"], "validateMatch", "valid", "as");
+      if (typeof vm["valid"] !== "function") fail("E-TYPE", "validateMatch.valid must return a single boolean predicate.");
+      const rawValid = within([rightFrame.#ns], () => (vm["valid"] as (r: Namespace) => unknown)(rightFrame.#ns));
+      if (Array.isArray(rawValid) ? rawValid.length !== 1 : rawValid === undefined) {
+        fail("E-TYPE", "validateMatch.valid must return a single boolean predicate.");
+      }
+      const validItem = Array.isArray(rawValid) ? rawValid[0] : rawValid;
+      const validEx = assertRow(resolveDeferred(validItem, rightFrame.#ns), "A predicate");
+      if (validEx.rt.kind !== "bool" && validEx.rt.kind !== "any") {
+        fail("E-TYPE", "validateMatch.valid must return a single boolean predicate.");
+      }
+      const validNode = closed(validEx.node, "A predicate");
+      validateNode(validNode, false, true);
+      validate = Object.freeze({ valid: validNode, statusAs: userName(vm["as"], "validateMatch") });
+    }
+
+    let recordedAt: LocalAsofStep["recordedAt"] = null;
+    if (opts["recordedAt"] !== undefined) {
+      const rawRec = opts["recordedAt"];
+      if (Array.isArray(rawRec)) {
+        if (rawRec.length !== 2) fail("E-TYPE", "asofJoin() recordedAt tuple must be [leftCol, rightCol].");
+        const [lRec, rRec] = [this.#has(rawRec[0]), rightFrame.#has(rawRec[1])];
+        if (!/time|date|any/.test(lRec.rt.kind) || !comparable(lRec.rt, rRec.rt)) {
+          return fail("E-TYPE", "asofJoin() recordedAt requires comparable date or time columns.");
+        }
+        recordedAt = Object.freeze({ kind: "pair", left: lRec.info.name, right: rRec.info.name, allowExact: true });
+      } else if (typeof rawRec === "object" && rawRec !== null) {
+        const spec = given(rawRec, "asofJoin recordedAt", "left", "right", "cutoff", "allowExact");
+        const allowExactRec = choice(spec["allowExact"] ?? true, "recordedAt.allowExact", ...FLAGS) as boolean;
+        const hasLeft = spec["left"] !== undefined;
+        const hasCutoff = spec["cutoff"] !== undefined;
+        if (hasLeft === hasCutoff) fail("E-TYPE", "asofJoin() recordedAt must specify either left or cutoff, not both.");
+        const rRec = rightFrame.#has(spec["right"]);
+        if (!/time|date|any/.test(rRec.rt.kind)) {
+          fail("E-TYPE", `asofJoin() recordedAt column ${JSON.stringify(rRec.info.name)} must be a date or time column, not ${rRec.info.typeText}.`);
+        }
+        if (hasLeft) {
+          const lRec = this.#has(spec["left"]);
+          if (!/time|date|any/.test(lRec.rt.kind) || !comparable(lRec.rt, rRec.rt)) {
+            return fail("E-TYPE", "asofJoin() recordedAt requires comparable date or time columns.");
+          }
+          recordedAt = Object.freeze({ kind: "pair", left: lRec.info.name, right: rRec.info.name, allowExact: allowExactRec });
+        } else {
+          if (spec["cutoff"] === null || spec["cutoff"] === undefined) {
+            fail("E-TYPE", "asofJoin() recordedAt cutoff cannot be null or undefined.");
+          }
+          if (spec["cutoff"] instanceof Placeholder && !spec["cutoff"].required) {
+            fail("E-PARAM", `Optional parameter ${JSON.stringify(spec["cutoff"].name)} can only be used inside a filter predicate that can be omitted (S26).`);
+          }
+          const cutoffTarget =
+            spec["cutoff"] instanceof Ex || spec["cutoff"] instanceof Placeholder || rRec.rt.kind !== "any"
+              ? spec["cutoff"]
+              : typeof spec["cutoff"] === "string" && /^\d{4}-\d{2}-\d{2}$/.test(spec["cutoff"])
+                ? new Ex(lit(spec["cutoff"], t.Date.rt), "row", t.Date.rt)
+                : new Ex(lit(spec["cutoff"], INSTANT), "row", INSTANT);
+          const rRecEx = rightFrame.#ns[rRec.info.name]!;
+          const cmp = allowExactRec ? rRecEx.le(cutoffTarget) : rRecEx.lt(cutoffTarget);
+          const cutoffNode = closed((cmp.node as Extract<Node, { kind: "bin" }>).rhs, "asofJoin recordedAt.cutoff");
+          const todo: unknown[] = [cutoffNode];
+          while (todo.length) {
+            const part = todo.pop();
+            if (part === null || typeof part !== "object") continue;
+            const k = (part as { kind?: unknown }).kind;
+            if (k === "lit" && (part as { value?: unknown }).value === null) {
+              fail("E-TYPE", "asofJoin() recordedAt cutoff cannot be null.");
+            }
+            if (k === "param" && (part as { optional?: unknown }).optional) {
+              fail("E-PARAM", `Optional parameter ${JSON.stringify((part as { name?: string }).name)} can only be used inside a filter predicate that can be omitted (S26).`);
+            }
+            if (k === "col" || k === "agg" || k === "window" || k === "shift" || k === "aggCall" || k === "subquery" || k === "var" || k === "lambda") {
+              fail("E-TYPE", "asofJoin() recordedAt cutoff must be a constant temporal literal, relative time, or parameter (not a column, aggregate, window, or subquery).");
+            }
+            for (const inner of Array.isArray(part) ? part : Object.values(part)) todo.push(inner);
+          }
+          validateNode(cutoffNode, false, false);
+          const pred = Object.freeze({
+            kind: "bin" as const,
+            op: allowExactRec ? ("LTE" as const) : ("LT" as const),
+            lhs: Object.freeze({ kind: "col" as const, name: rRec.info.name }),
+            rhs: cutoffNode,
+          });
+          recordedAt = Object.freeze({ kind: "cutoff", pred });
+        }
+      } else {
+        fail("E-TYPE", "asofJoin() recordedAt must be [leftCol, rightCol], { left, right, allowExact? }, or { right, cutoff, allowExact? }.");
+      }
+    }
+
+    const leftOutCols: LocalCol[] = [...this.#cols];
+    const leftNames = new Set(leftOutCols.map((c) => c.info.name));
+    const rightKeep: { readonly srcIdx: number; readonly col: LocalCol }[] = [];
+    const outNames = new Set(leftNames);
+    const nextCols: LocalCol[] = [...leftOutCols];
+
+    for (let i = 0; i < rightFrame._cols.length; i++) {
+      const rc = rightFrame._cols[i]!;
+      if (seenOn.has(rc.info.name)) continue;
+      const outName = leftNames.has(rc.info.name) ? `${rc.info.name}${suffix}` : rc.info.name;
+      if (outNames.has(outName)) fail("E-DUPCOL", `Duplicate output column name ${JSON.stringify(outName)}.`);
+      outNames.add(outName);
+      const col = how === "left"
+        ? makeNullableLocalCol(rc, outName)
+        : outName === rc.info.name ? rc : toLocalCol(Object.freeze({ ...rc.info, name: outName }));
+      rightKeep.push(Object.freeze({ srcIdx: i, col }));
+      nextCols.push(col);
+    }
+
+    let statusCol: LocalCol | null = null;
+    if (validate) {
+      if (outNames.has(validate.statusAs)) fail("E-DUPCOL", `Duplicate output column name ${JSON.stringify(validate.statusAs)}.`);
+      const typeText = "Enum8('valid' = 1, 'invalid' = 2, 'unmatched' = 3)";
+      statusCol = toLocalCol(Object.freeze({ name: validate.statusAs, typeText, dtype: parseDtype(typeText) }));
+      nextCols.push(statusCol);
+    }
+
+    const step: LocalAsofStep = Object.freeze({
+      kind: "asofJoin",
+      right: rightFrame,
+      on: Object.freeze(onKeys),
+      leftTime: lTimeCol.info.name,
+      rightTime: rTimeCol.info.name,
+      how,
+      direction,
+      allowExact,
+      tolerance,
+      tieBreak,
+      validate,
+      recordedAt,
+      leftOutCols: Object.freeze(leftOutCols),
+      rightKeep: Object.freeze(rightKeep),
+      statusCol,
+    });
+    return new LocalFrameImpl(this.#source, nextCols, [...this.#steps, step], this.#atMostOneRow) as unknown as LocalFrame;
+  }
+
   union(...others: readonly unknown[]): LocalFrame {
     if (others.length === 0) return this as unknown as LocalFrame;
     const frames: LocalFrameImpl[] = [];
@@ -3962,6 +4342,7 @@ class LocalFrameImpl {
         case "latestBy": return `latestBy(${s.key.join(", ")})`;
         case "agg": return s.keys.length ? `groupBy(${s.keys.join(", ")}) -> agg` : "agg";
         case "join": return s.how === "left" ? "leftJoin" : `join(${s.how})`;
+        case "asofJoin": return `asofJoin(${s.how})`;
       }
     });
     const c = this.#cols.length;
@@ -4011,6 +4392,7 @@ function sealLocalPrototypes(): void {
     agg: 1,
     join: "2 on how nullsEqual suffix",
     leftJoin: "2 on nullsEqual suffix",
+    asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix",
     latestBy: "1 key orderBy",
     pipe: 1,
     tap: 1,
@@ -4028,8 +4410,8 @@ function sealLocalPrototypes(): void {
  * Wrap a fetched `Table` in a `LocalFrame` for in-memory `filter`, `select`, `drop`,
  * `rename`, `assign`, `explode`, `distinct`, `sortBy`, `limit`, `limitBy`, `head`, `show`,
  * `union`, `latestBy`, `pipe`, `tap`, `untyped`, `typed`, `info`, `describe`, `agg`,
- * `groupBy().agg()`, `.over()`/`shift()`/`.cum()`/`.roll()`, built-ins, `map.at()`, and
- * `join`/`leftJoin` (`inner`, `left`, `full`, `semi`, `anti`) (§5.7, decisions 0118, 0122, 0129, 0133, 0151).
+ * `groupBy().agg()`, `.over()`/`shift()`/`.cum()`/`.roll()`, built-ins, `map.at()`,
+ * `join`/`leftJoin` (`inner`, `left`, `full`, `semi`, `anti`), and `asofJoin` (§5.7, decisions 0118, 0122, 0129, 0133, 0151, 0159).
  */
 export function toLocal<S extends Schema>(table: Table<S>): LocalFrame<S> {
   sealLocalPrototypes();

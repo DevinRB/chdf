@@ -133,7 +133,7 @@
       "schema": "keys + reductions",
       "order": "none",
       "notes": "S4, S5",
-      "clocks": "Kept when every column the role names is a group key. `eventTime` and `knownAt` are also preserved on an output computed as the `max` of that column. Roles tied to `eventTime` are kept only when `eventTime` is a group key; `appendOnly` is always dropped. All other clocks are dropped.",
+      "clocks": "Kept when every column the role names is a group key. `eventTime`, `knownAt`, and `recordedAt` are also preserved on an output computed as the `max` of that column. Roles tied to `eventTime` are kept only when `eventTime` is a group key; `appendOnly` is always dropped. All other clocks are dropped.",
       "measures": "`sum` of an additive measure stays additive. A snapshot allows `first`, `last`, and `mean` (remaining a snapshot when its entity key is in the group keys) and allows `sum` only at a single instant when `eventTime` is a group key (producing an unroled output); summing a snapshot otherwise fails with `E-ROLE`. A ratio must aggregate its numerator and denominator separately: `sum`, `mean`, and `ewm` fail with `E-ROLE`, as does `wavg` unless weighted by its denominator.",
       "staging": null
     },
@@ -142,7 +142,7 @@
       "schema": "reductions",
       "order": "one row",
       "notes": "Treats the whole frame as one group, equivalent to `groupBy` with no keys (S4).",
-      "clocks": "Kept when every column the role names is a group key. `eventTime` and `knownAt` are also preserved on an output computed as the `max` of that column. Roles tied to `eventTime` are kept only when `eventTime` is a group key; `appendOnly` is always dropped. All other clocks are dropped.",
+      "clocks": "Kept when every column the role names is a group key. `eventTime`, `knownAt`, and `recordedAt` are also preserved on an output computed as the `max` of that column. Roles tied to `eventTime` are kept only when `eventTime` is a group key; `appendOnly` is always dropped. All other clocks are dropped.",
       "measures": "`sum` of an additive measure stays additive. A snapshot allows `first`, `last`, and `mean` (remaining a snapshot when its entity key is in the group keys) and allows `sum` only at a single instant when `eventTime` is a group key (producing an unroled output); summing a snapshot otherwise fails with `E-ROLE`. A ratio must aggregate its numerator and denominator separately: `sum`, `mean`, and `ewm` fail with `E-ROLE`, as does `wavg` unless weighted by its denominator.",
       "staging": null
     },
@@ -151,7 +151,7 @@
       "schema": "bucket + keys + reductions",
       "order": "none",
       "notes": "S16",
-      "clocks": "`eventTime` becomes the bucket label, with `validInterval = [start, start + step)`. **`knownAt` becomes the maximum member `knownAt`, or the bucket end if none exists.**",
+      "clocks": "`eventTime` becomes the bucket label, with `validInterval = [start, start + step)`. **`knownAt` becomes the maximum member `knownAt`, or the bucket end if none exists.** Existing `recordedAt` follows `groupBy().agg()`.",
       "measures": "Same as `groupBy().agg()`.",
       "staging": null
     },
@@ -160,7 +160,7 @@
       "schema": "merged",
       "order": "none",
       "notes": "S6–S9, S20",
-      "clocks": "Takes the left side's clocks, except: `tieBreakSeq`, `uniqueOrder`, and `uniqueKeys` are dropped if the join can duplicate left rows; `lateness` is dropped; and `appendOnly` is dropped unless the join is `inner` or `semi` and both sides are `appendOnly`. When both sides have `knownAt` (or `assumedLag`), a joined row is known at the later of the two, which neither column holds alone, so `knownAt` is dropped—except for an `anti` join (which has no matching right rows) and an `inner` or `left` join with `knownAt: \"later\"` (which writes the later timestamp into the left column). A `full` join keeps a clock only when all its columns are join keys and both sides agree, and always drops `tieBreakSeq`, `uniqueOrder`, `uniqueKeys`, `appendOnly`, and `lateness`. `knownAt` is marked `collapsed` if either side's is.",
+      "clocks": "Takes the left side's clocks, except: `tieBreakSeq`, `uniqueOrder`, and `uniqueKeys` are dropped if the join can duplicate left rows; `lateness` is dropped; and `appendOnly` is dropped unless the join is `inner` or `semi` and both sides are `appendOnly`. When both sides have `knownAt` (or `assumedLag`) or `recordedAt`, a joined row's clock is the later of the two, which neither column holds alone, so that clock is dropped—except for an `anti` join (which has no matching right rows) and an `inner` or `left` join with `knownAt: \"later\"` or `recordedAt: \"later\"` (which writes the later timestamp into the left column). A `full` join keeps a clock only when all its columns are join keys and both sides agree, and always drops `tieBreakSeq`, `uniqueOrder`, `uniqueKeys`, `appendOnly`, and `lateness`. `knownAt` and `recordedAt` stay `collapsed` if either side's is.",
       "measures": "Keeps each side's measures (using the join's output names on the right side, S9), except additive measures from any side whose rows the join can duplicate. Merged join keys keep the left side's measures in `inner`, `left`, `semi`, and `anti` joins, and only agreed measures in a `full` join.",
       "staging": null
     },
@@ -169,7 +169,7 @@
       "schema": "merged",
       "order": "none",
       "notes": "S6–S9, S20",
-      "clocks": "Takes the left side's clocks, except `appendOnly` and `lateness`; `knownAt` follows the `join` rules.",
+      "clocks": "Takes the left side's clocks, except `appendOnly` and `lateness`; `knownAt` and `recordedAt` follow the `join` rules.",
       "measures": "Same as `join`: right-side rows can be duplicated, but left-side rows cannot.",
       "staging": null
     },
@@ -178,7 +178,7 @@
       "schema": "same",
       "order": "none",
       "notes": "Input schemas must match in column names and types.",
-      "clocks": "Kept where all inputs agree, except `tieBreakSeq`, `uniqueOrder`, and `uniqueKeys`. `knownAt` is marked `collapsed` if any input's is.",
+      "clocks": "Kept where all inputs agree, except `tieBreakSeq`, `uniqueOrder`, and `uniqueKeys`. `knownAt` and `recordedAt` are marked `collapsed` if any input's is.",
       "measures": "Kept where all inputs agree.",
       "staging": null
     },
@@ -187,7 +187,7 @@
       "schema": "same",
       "order": "none",
       "notes": "S10",
-      "clocks": "Kept, except `appendOnly` and `lateness`. `knownAt` is marked `collapsed` unless preceded by a `knownAt <= asOf` filter.",
+      "clocks": "Kept, except `appendOnly` and `lateness`. `knownAt` and `recordedAt` are marked `collapsed` unless preceded by an upper-bound filter on that clock.",
       "measures": "Kept.",
       "staging": null
     },
@@ -205,7 +205,7 @@
       "schema": "same",
       "order": "none",
       "notes": "Applies ClickHouse `FINAL` to a direct table scan (ReplacingMergeTree deduplication; `E-TYPE` after other verbs, decision 0136).",
-      "clocks": "Kept, except `appendOnly` and `lateness`. `knownAt` is marked `collapsed` unless preceded by a `knownAt <= asOf` filter.",
+      "clocks": "Kept, except `appendOnly` and `lateness`. `knownAt` and `recordedAt` are marked `collapsed` unless preceded by an upper-bound filter on that clock.",
       "measures": "Kept.",
       "staging": null
     },
@@ -240,7 +240,7 @@
   "propagation": [
     {
       "name": "FINAL",
-      "clocks": "Kept, except `appendOnly` and `lateness`. `knownAt` is marked `collapsed` unless preceded by a `knownAt <= asOf` filter.",
+      "clocks": "Kept, except `appendOnly` and `lateness`. `knownAt` and `recordedAt` are marked `collapsed` unless preceded by an upper-bound filter on that clock.",
       "measures": "Kept."
     },
     {

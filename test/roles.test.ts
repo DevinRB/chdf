@@ -54,7 +54,7 @@ const NOT_BUILT: Readonly<Record<string, () => unknown>> = {};
 test("L12, L12/time [property]: generated role propagations match spec/data/verbs.json and report every dropped role once at the dropping verb", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
   // The oracle was written against these words. When a cell of the table changes, update test/roles.ts first, then re-pin this hash.
-  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "f85b6dfbdba254a84a6d8f222aac4b34", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
+  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "4739e04b68170bfaf8acdbf72c23b8fc", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
 
   const reached: Record<string, number> = {};
   // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.
@@ -88,7 +88,7 @@ test("L12, L12/time [property]: generated role propagations match spec/data/verb
       if (!after) {
         // Which refusal: the sum of a level, each roll-up of a ratio, a join that keeps the later knownAt of sides that cannot, a
         // declaration with no event time, a default with none.
-        const kind = /join\(\{ knownAt: "later" \}\)/.exec(refused!.message)?.[0] ?? /sums /.exec(refused!.message)?.[0] ?? /cannot apply (\w+)\(\)/.exec(refused!.message)?.[1] ?? /Inconsistent roles|no eventTime role/.exec(refused!.message)![0];
+        const kind = /join\(\{ (?:knownAt|recordedAt): "later" \}\)/.exec(refused!.message)?.[0] ?? /sums /.exec(refused!.message)?.[0] ?? /cannot apply (\w+)\(\)/.exec(refused!.message)?.[1] ?? /Inconsistent roles|no eventTime role/.exec(refused!.message)![0];
         return void (refusals[kind] = (refusals[kind] ?? 0) + 1);
       }
       const lost = after.dropped.slice(before.dropped.length);
@@ -136,9 +136,9 @@ test("L12, L12/time [property]: generated role propagations match spec/data/verb
   assert.deepEqual([...waiting].filter((name) => !NOT_LOWERED.includes(name)), [], "pass 1 rejected an unexpected unlowered node not in NOT_LOWERED");
   // And every outcome: each role lost somewhere and kept somewhere, each refusal, a fold and a pick a filter held, standing through a union and a sum.
   for (const [outcome, n] of Object.entries(seen)) assert.ok(n >= CASES / 250, `${outcome}: ${n} of ${seen.steps} steps`);
-  const ROLES = ["appendOnly", "assumedLag", "dimensions", "entityKeys", "eventTime", "knownAt", "lateness", "measures", "tieBreakSeq", "uniqueKeys", "uniqueOrder", "validInterval"];
+  const ROLES = ["appendOnly", "assumedLag", "dimensions", "entityKeys", "eventTime", "knownAt", "lateness", "measures", "recordedAt", "tieBreakSeq", "uniqueKeys", "uniqueOrder", "validInterval"];
   assert.deepEqual([[...lostRoles].sort(), [...keptRoles].sort()], [ROLES, ROLES]);
-  assert.deepEqual(Object.keys(refusals).sort(), ["Inconsistent roles", "ewm", "join({ knownAt: \"later\" })", "mean", "no eventTime role", "sum", "sums ", "wavg"]);
+  assert.deepEqual(Object.keys(refusals).sort(), ["Inconsistent roles", "ewm", "join({ knownAt: \"later\" })", "join({ recordedAt: \"later\" })", "mean", "no eventTime role", "sum", "sums ", "wavg"]);
   for (const [kind, n] of Object.entries(refusals)) assert.ok(n >= CASES / 1000, `refused for ${kind}: ${n}`);
 
   // The shrinker finds the part that matters: a property that fails on any union shrinks to a union alone, over tables with no role.
@@ -1099,5 +1099,72 @@ test("L12, L8, L11 [fixture]: identifier schemes validate inputs, load via catal
   const reloaded = rolesOf(read(bytes(diffJoined)), roundTripSnap);
   assert.deepEqual(reloaded.roles.identifiers, diffJoined.roles().roles.identifiers);
 });
+
+test("L12 [fixture]: (§8.1) Roles.recordedAt propagates through verbs, folds on unbounded latestBy/FINAL, and composes via join({ recordedAt: 'later' })", () => {
+  const { trades: baseL, quotes: baseR } = tablesOf({
+    trades: { inferred: {}, annotated: { ...DECLARED, recordedAt: { column: "t3" } } },
+    quotes: { inferred: {}, annotated: { eventTime: "ts", knownAt: { column: "t2" }, recordedAt: { column: "t2" } } },
+  });
+  const l = baseL as any;
+  const q = baseR as any;
+
+  assert.deepEqual(l.roles().roles.recordedAt, { column: "t3" });
+  assert.deepEqual(l.select("sym", "ts", "t3").roles().roles.recordedAt, { column: "t3" });
+  assert.deepEqual(l.rename({ t3: "ingested_at" }).roles().roles.recordedAt, { column: "ingested_at" });
+  assert.deepEqual(l.groupBy(["sym", "t3"]).agg((r: any) => ({ qty: r.qty.sum() })).roles().roles.recordedAt, { column: "t3" });
+  assert.deepEqual(l.groupBy("sym").agg((r: any) => ({ rec: r.t3.max() })).roles().roles.recordedAt, { column: "rec" });
+  assert.deepEqual(l.resample("1h", { on: "ts" }).agg((r: any) => ({ rec: r.t3.max() })).roles().roles.recordedAt, { column: "rec" });
+
+  // Dropping or overwriting the recordedAt column drops the role with a reason at the dropping verb.
+  const droppedCol = l.drop("t3").roles();
+  assert.equal(droppedCol.roles.recordedAt, undefined);
+  assert.ok(droppedCol.dropped.some((d: { role: string; column?: string; reason: string }) => d.role === "recordedAt" && d.column === "t3" && d.reason.length > 0));
+  const overwritten = l.assign((r: any) => ({ t3: r.ts })).roles();
+  assert.equal(overwritten.roles.recordedAt, undefined);
+  assert.ok(overwritten.dropped.some((d: { role: string; column?: string }) => d.role === "recordedAt" && d.column === "t3"));
+
+  // latestBy() and FINAL collapse recordedAt unless preceded by an upper-bound filter on recordedAt.
+  assert.deepEqual(l.latestBy({ key: "sym", orderBy: ["ts", "seq"] }).roles().roles.recordedAt, { column: "t3", collapsed: true });
+  assert.deepEqual(l.filter((r: any) => r.t3.le("2026-01-01T00:00:00Z")).latestBy({ key: "sym", orderBy: ["ts", "seq"] }).roles().roles.recordedAt, { column: "t3" });
+  assert.deepEqual(l.final().roles().roles.recordedAt, { column: "t3", collapsed: true });
+  // Bound before FINAL isn't allowed on direct scan; union merges collapsed state if either side is collapsed.
+  assert.deepEqual(l.union(l.latestBy({ key: "sym", orderBy: ["ts", "seq"] })).roles().roles.recordedAt, { column: "t3", collapsed: true });
+
+  // join without recordedAt: "later" drops recordedAt when both sides carry it; with recordedAt: "later" it stays on left column.
+  const noOpt = l.join(q, { on: "sym", expect: "m:1", suffix: "_q" }).roles();
+  assert.equal(noOpt.roles.recordedAt, undefined);
+  assert.ok(noOpt.dropped.some((d: { role: string }) => d.role === "recordedAt"));
+
+  for (const how of ["inner", "left"] as const) {
+    const withBoth = l.join(q, { on: "sym", how, knownAt: "later", recordedAt: "later", suffix: "_q" }).roles();
+    assert.deepEqual(withBoth.roles.knownAt, { column: "t2" });
+    assert.deepEqual(withBoth.roles.recordedAt, { column: "t3" });
+  }
+
+  // Same left column sharing knownAt and recordedAt keeps both roles under { knownAt: "later", recordedAt: "later" }.
+  const sameLeft = tablesOf({
+    trades: { inferred: {}, annotated: { ...DECLARED, knownAt: { column: "t2" }, recordedAt: { column: "t2" } } },
+    quotes: { inferred: {}, annotated: { eventTime: "ts", knownAt: { column: "t2" }, recordedAt: { column: "t2" } } },
+  }).trades as any;
+  const sameJoined = sameLeft.leftJoin(q, { on: "sym", knownAt: "later", recordedAt: "later", suffix: "_q" }).roles();
+  assert.deepEqual(sameJoined.roles.knownAt, { column: "t2" });
+  assert.deepEqual(sameJoined.roles.recordedAt, { column: "t2" });
+
+  // Anti join keeps left's recordedAt; semi/full refuse { recordedAt: "later" }; missing side refuses E-ROLE; mismatched types refuse E-TYPE.
+  assert.deepEqual(l.join(q, { on: "sym", how: "anti", suffix: "_q" }).roles().roles.recordedAt, { column: "t3" });
+  assert.equal(refusal(() => l.join(q, { on: "sym", how: "semi", recordedAt: "later" }))?.code, "E-ROLE");
+  assert.equal(refusal(() => l.join(q, { on: "sym", how: "full", recordedAt: "later" }))?.code, "E-ROLE");
+  const noRecQ = tablesOf({ trades: { inferred: {}, annotated: DECLARED }, quotes: NONE }).quotes as any;
+  assert.equal(refusal(() => l.join(noRecQ, { on: "sym", recordedAt: "later" }))?.code, "E-ROLE");
+
+  const nullableLeft = l.assign((r: any) => ({ nr: r.t3.cast(t.Nullable(t.DateTime64(3, "UTC"))) })).withRoles({ recordedAt: { column: "nr" } });
+  assert.equal(refusal(() => nullableLeft.join(q, { on: "sym", recordedAt: "later" }))?.code, "E-TYPE");
+
+  // Reloaded plan via catalog.frame() matches builder roles.
+  const built = l.join(q, { on: "sym", how: "left", recordedAt: "later", suffix: "_q" });
+  const snap = snapshot({ inferred: {}, annotated: { ...DECLARED, recordedAt: { column: "t3" } } }, { inferred: {}, annotated: { eventTime: "ts", knownAt: { column: "t2" }, recordedAt: { column: "t2" } } });
+  assert.deepEqual((catalog(snap) as any).frame(read(bytes(built))).roles(), built.roles());
+});
+
 
 

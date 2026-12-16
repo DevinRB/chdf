@@ -215,3 +215,7 @@
 - chdf 0.5.0\nscan(market, trades, final: 1)
 + chdf 0.5.0\nscan(market, trades).select(n: null:Nullable(Int64))
 - chdf 0.5.0\nscan(market, trades).select(n: null:)
++ chdf 0.5.0\nscan(market, trades).withRoles({ eventTime: 'ts', knownAt: { column: 'ts' }, recordedAt: { collapsed: true, column: 'rec_at' } }).expect([{ atLeast: 'assumed', law: { granularity: 'time', kind: 'causal', recordedAsOf: 'decision_rec', vintagePolicy: 'allowBackfill' } }])
++ chdf 0.5.0\nscan(market, trades).join(scan(market, quotes), on: ['symbol'], how: 'left', knownAt: ['ts', 'ts'], recordedAt: ['rec_at', 'q_rec'])
++ chdf 0.5.0\nscan(market, trades).asofJoin(scan(market, quotes), on: ['symbol'], time: ['ts', 'ts'], tieBreak: 'unique', recordedAt: { allowExact: false, left: 'rec_at', right: 'q_rec' })
++ chdf 0.5.0\nscan(market, trades).asofJoin(scan(market, quotes), on: ['symbol'], time: ['ts', 'ts'], tieBreak: 'unique', recordedAt: { allowExact: true, cutoff: $cutoff, right: 'q_rec' })

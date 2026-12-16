@@ -256,6 +256,7 @@ const ROLE: Record<string, Type> = {
   tieBreakSeq: id,
   validInterval: { arr: { p: [id, id] }, obj: shape({ column: id, step: DURATION, label: among(...LABELS) }) },
   knownAt: shape({ column: id }, { offset: DURATION, collapsed: among(true) }),
+  recordedAt: shape({ column: id }, { offset: DURATION, collapsed: among(true) }),
   assumedLag: FIXED,
   measures: { l: { p: [id, 2] } },
   dimensions: { l: { p: [id, shape({}, { values: { l: text, c: true }, labels: shape({ dictionary: text, attribute: text }), enabled: flag })] } },
@@ -309,7 +310,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
     sort: shape({ source: 0, keys: order }),
     limit: shape({ source: 0, n: natural, offset: natural }),
     limitBy: shape({ source: 0, n: natural, offset: natural, by: { l: id, c: true } }, undefined, (made: { by: string[] }) => void some(made.by, "limitBy 'by' list")),
-    join: shape({ how: among(...JOINS), left: 0, right: 0, on: { l: id, c: true }, where: { l: 1 }, nullsEqual: flag, expect: among(...CARDINALITIES), validate: flag, rightSuffix: text }, { knownAt: { p: [id, id] } }, (made: { on: string[] }) => void some(made.on, "join 'on' keys")),
+    join: shape({ how: among(...JOINS), left: 0, right: 0, on: { l: id, c: true }, where: { l: 1 }, nullsEqual: flag, expect: among(...CARDINALITIES), validate: flag, rightSuffix: text }, { knownAt: { p: [id, id] }, recordedAt: { p: [id, id] } }, (made: { on: string[] }) => void some(made.on, "join 'on' keys")),
     asofJoin: shape({
       how: among(...ASOF_JOINS),
       left: 0,
@@ -322,7 +323,14 @@ export const TABLES: readonly Record<string, Shape>[] = [
       tieBreak: { q: "unique", t: order },
       validate: orNull(shape({ valid: 1, statusAs: name })),
       rightSuffix: text,
-    }, undefined, (made: { tieBreak: string | unknown[] }) => void some(made.tieBreak, "asofJoin tieBreak")),
+    }, {
+      recordedAt: shape({}, { left: id, right: id, cutoff: 1, allowExact: flag }, (made: Record<string, unknown>) => {
+        if (made["right"] === undefined || made["allowExact"] === undefined) refuse("asofJoin recordedAt requires right and allowExact");
+        const hasLeft = made["left"] !== undefined;
+        const hasCutoff = made["cutoff"] !== undefined;
+        if (hasLeft === hasCutoff) refuse("asofJoin recordedAt must specify either left or cutoff, not both");
+      }),
+    }, (made: { tieBreak: string | unknown[] }) => void some(made.tieBreak, "asofJoin tieBreak")),
     union: shape({ inputs: { l: 0 } }, undefined, (made: { inputs: unknown[] }) => void (made.inputs.length < 2 && refuse("union requires at least two inputs"))),
     latestBy: shape({ source: 0, key: { l: 1 }, orderBy: order }, undefined, (made: { key: unknown[]; orderBy: unknown[] }) => void (some(made.key, "latestBy key"), some(made.orderBy, "latestBy orderBy"))),
     explode: shape({ source: 0, column: id, as: name, outer: flag }),
@@ -487,16 +495,20 @@ export const TABLES: readonly Record<string, Shape>[] = [
   nodes({
     unique: shape({ keys: { l: id, c: true } }, undefined, (made: { keys: unknown[] }) => void some(made.keys, "unique law keys")),
     notNull: shape({ columns: { l: id, c: true } }, undefined, (made: { columns: unknown[] }) => void some(made.columns, "notNull law columns")),
-    causal: shape({ granularity: among(...GRANULARITIES) }, { allowLookahead: { l: id, c: true } }, (made: { allowLookahead?: string[] }) => {
-      if (made.allowLookahead !== undefined) {
-        some(made.allowLookahead, "causal law allowLookahead");
-        for (let i = 1; i < made.allowLookahead.length; i++) {
-          if (!(made.allowLookahead[i - 1]! < made.allowLookahead[i]!)) {
-            refuse("causal law allowLookahead must be sorted without duplicates");
+    causal: shape(
+      { granularity: among(...GRANULARITIES) },
+      { allowLookahead: { l: id, c: true }, recordedAsOf: id, vintagePolicy: among("allowBackfill") },
+      (made: { allowLookahead?: string[] }) => {
+        if (made.allowLookahead !== undefined) {
+          some(made.allowLookahead, "causal law allowLookahead");
+          for (let i = 1; i < made.allowLookahead.length; i++) {
+            if (!(made.allowLookahead[i - 1]! < made.allowLookahead[i]!)) {
+              refuse("causal law allowLookahead must be sorted without duplicates");
+            }
           }
         }
-      }
-    }),
+      },
+    ),
   }),
   nodes({
     // A window over elapsed time on one column, or over a count of rows: the fields of the one, or of the other.

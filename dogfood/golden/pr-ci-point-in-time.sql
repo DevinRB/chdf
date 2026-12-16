@@ -1,0 +1,21 @@
+-- pr-ci-point-in-time: For each pull request, what was its latest CI run recorded by the pull request's updated timestamp (bitemporal audit)?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, pulls)
+--     .withRoles({ eventTime: 'updated_at', knownAt: { column: 'updated_at' }, recordedAt: { column: 'updated_at' } })
+--     .asofJoin(scan(chdf, runs).filter(status.eq('completed':String)).withRoles({ eventTime: 'created_at', knownAt: { column: 'created_at' }, recordedAt: { column: 'created_at' } }), on: ['head_sha'], allowExact: true, direction: 'backward', how: 'left', recordedAt: { allowExact: true, left: 'updated_at', right: 'created_at' }, suffix: '_run', tieBreak: [id@right.asc()], time: ['updated_at', 'created_at'], tolerance: null, validate: null)
+--     .expect([{ atLeast: 'proved', law: { granularity: 'time', kind: 'causal' } }])
+--     .select(number: number, state: state, created_at: created_at, updated_at: updated_at, id: id, workflow: workflow, conclusion: conclusion)
+--     .sortBy(number.asc())
+-- plan ec29f8c4f0b5bd4fc7d0bd6cb46d5831
+SELECT tupleElement(_chdf_5.`_chdf_lv`[1], 1) AS `number`, tupleElement(_chdf_5.`_chdf_lv`[1], 2) AS `state`, tupleElement(_chdf_5.`_chdf_lv`[1], 3) AS `created_at`, tupleElement(_chdf_5.`_chdf_lv`[1], 4) AS `updated_at`, if(notEmpty(_chdf_5.`_chdf_mr`), toNullable(tupleElement(_chdf_5.`_chdf_mr`[1], 2)), NULL) AS `id`, if(notEmpty(_chdf_5.`_chdf_mr`), toNullable(tupleElement(_chdf_5.`_chdf_mr`[1], 3)), NULL) AS `workflow`, if(notEmpty(_chdf_5.`_chdf_mr`), toNullable(tupleElement(_chdf_5.`_chdf_mr`[1], 6)), NULL) AS `conclusion` FROM (SELECT any(_chdf_2.`_chdf_lk1`) AS `_chdf_t`, any(_chdf_2.`_chdf_lk4`) AS `_chdf_lv`, argMaxIf(_chdf_3.`_chdf_rk2`, _chdf_3.`_chdf_rk3`, toUInt8(ifNull((_chdf_3.`_chdf_seen` = 1) AND (_chdf_2.`_chdf_lk3` = 1) AND (_chdf_2.`_chdf_lk1` >= _chdf_3.`_chdf_rk0`) AND (_chdf_3.`_chdf_rk1` <= _chdf_2.`_chdf_lk2`), 0))) AS `_chdf_mr` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`state` AS `_chdf_l1`, _chdf_0.`created_at` AS `_chdf_l2`, _chdf_0.`updated_at` AS `_chdf_l3`, _chdf_0.`head_sha` AS `_chdf_l4`, row_number() OVER () AS `_chdf_lk0`, toInt128(toInt64(_chdf_0.`updated_at`)) * 1000000000 AS `_chdf_lk1`, toInt128(toInt64(_chdf_0.`updated_at`)) * 1000000000 AS `_chdf_lk2`, toUInt8(1) AS `_chdf_lk3`, [tuple(_chdf_0.`number`, _chdf_0.`state`, _chdf_0.`created_at`, _chdf_0.`updated_at`, _chdf_0.`head_sha`)] AS `_chdf_lk4` FROM `chdf`.`pulls` AS _chdf_0) AS _chdf_2 ALL LEFT JOIN (SELECT _chdf_1.`id` AS `_chdf_r0`, _chdf_1.`workflow` AS `_chdf_r1`, _chdf_1.`event` AS `_chdf_r2`, _chdf_1.`status` AS `_chdf_r3`, _chdf_1.`conclusion` AS `_chdf_r4`, _chdf_1.`created_at` AS `_chdf_r5`, _chdf_1.`duration_s` AS `_chdf_r6`, _chdf_1.`head_sha` AS `_chdf_r7`, toInt128(toInt64(_chdf_1.`created_at`)) * 1000000000 AS `_chdf_rk0`, toInt128(toInt64(_chdf_1.`created_at`)) * 1000000000 AS `_chdf_rk1`, [tuple(toInt128(toInt64(_chdf_1.`created_at`)) * 1000000000, _chdf_1.`id`, _chdf_1.`workflow`, _chdf_1.`event`, _chdf_1.`status`, _chdf_1.`conclusion`, _chdf_1.`created_at`, _chdf_1.`duration_s`)] AS `_chdf_rk2`, tuple(toInt128(toInt64(_chdf_1.`created_at`)) * 1000000000, _chdf_1.`id`, _chdf_1.`id`, _chdf_1.`workflow`, _chdf_1.`event`, _chdf_1.`status`, _chdf_1.`conclusion`, _chdf_1.`created_at`, _chdf_1.`duration_s`, _chdf_1.`head_sha`) AS `_chdf_rk3`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`runs` AS _chdf_1 WHERE (_chdf_1.`status` = {_chdf_p0:String})) AS _chdf_3 ON (_chdf_2.`_chdf_l4` = _chdf_3.`_chdf_r7`) GROUP BY _chdf_2.`_chdf_lk0`) AS _chdf_5 ORDER BY tupleElement(_chdf_5.`_chdf_lv`[1], 1) ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- on the fixture:
+--   number	state	created_at	updated_at	id	workflow	conclusion
+--   12	merged	2026-11-21 09:00:00	2026-11-21 11:00:00	\N	\N	\N
+--   13	merged	2026-11-22 08:00:00	2026-11-22 14:00:00	\N	\N	\N
+--   14	open	2026-11-24 10:00:00	2026-11-25 09:00:00	\N	\N	\N
+--   15	closed	2026-11-23 10:00:00	2026-11-23 12:00:00	\N	\N	\N
+--   22	open	2026-11-23 10:00:00	2026-11-23 10:00:00	110	ci	failure
+--   23	open	2026-11-25 08:00:00	2026-11-25 08:00:00	111	ci	success

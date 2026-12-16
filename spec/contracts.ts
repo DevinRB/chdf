@@ -585,6 +585,8 @@ export interface Roles {
    * marks a frame whose revisions were folded without an `asOf` bound (§8.1).
    */
   readonly knownAt?: { readonly column: string; readonly offset?: Duration; readonly collapsed?: true };
+  /** Timestamp when the row was recorded or ingested in storage (system-recording clock, §8.1). */
+  readonly recordedAt?: { readonly column: string; readonly offset?: Duration; readonly collapsed?: true };
   /** Stands in for a missing `knownAt`. Always reported as an assumption. */
   readonly assumedLag?: FixedDuration;
   readonly measures?: readonly (readonly [column: string, measure: Measure])[];
@@ -650,8 +652,16 @@ export interface FrameRoles {
 export interface CausalCheckOptions<Col extends string = string> {
   /** The decision time each row is checked against. Defaults to the frame's event time. */
   readonly asOf?: Col;
+  /** Explicit system-recording cutoff column for `recordedAt` checks; defaults to left's `recordedAt`, else `asOf`. */
+  readonly recordedAsOf?: Col;
   /** "sequence" rejects time-range frames, which include same-timestamp peers (S17). */
   readonly granularity?: "time" | "sequence";
+  /**
+   * Vintage policy when `recordedAt` is annotated (§8.2; decision 0159):
+   * - `"strict"` (default): requires both `knownAt <= asOf` and `recordedAt <= recordedAsOf` (point-in-time).
+   * - `"allowBackfill"`: enforces `knownAt <= asOf` while permitting historical backfills with later `recordedAt`, recorded in `assumptions` and `ledger()`.
+   */
+  readonly vintagePolicy?: "strict" | "allowBackfill";
   /**
    * Output columns explicitly permitted to read future rows (for example, hindsight targets,
    * oracle benchmarks, or counterfactual regret). Non-exempt columns, filters, group keys,
@@ -676,7 +686,7 @@ export interface CausalFinding {
 export interface CausalCertificate {
   readonly ok: boolean;
   readonly granularity: "time" | "sequence";
-  /** Every declared or inferred role, `assumedLag`, and `allowLookahead` exemption the result relies on. */
+  /** Every declared or inferred role, `assumedLag`, `vintagePolicy`, and `allowLookahead` exemption the result relies on. */
   readonly assumptions: readonly string[];
   readonly violations: readonly CausalFinding[];
   /** Nodes the check could not see into: `fn.*`, `aggFn.*`, `sql`. */
@@ -694,6 +704,10 @@ export type Law =
       readonly granularity: "time" | "sequence";
       /** Output columns explicitly permitted to read future rows; canonically sorted without duplicates, omitted when empty (decision 0099). */
       readonly allowLookahead?: readonly Ident[];
+      /** Explicit system-recording cutoff column for dual-clock verification (decision 0159). */
+      readonly recordedAsOf?: Ident;
+      /** Dual-clock vintage policy: omitted when `"strict"` (default), or `"allowBackfill"` (decision 0159). */
+      readonly vintagePolicy?: "strict" | "allowBackfill";
     };
 
 /**
@@ -722,6 +736,7 @@ export interface LawResult {
 export type LedgerSource =
   | "role"
   | "assumedLag"
+  | "vintagePolicy"
   | "uniqueOrder"
   | "uniqueKeys"
   | "law"
@@ -1132,6 +1147,11 @@ export type PlanNode =
        * the left side's column. Absent where the join does not say so (decision 0062).
        */
       readonly knownAt?: readonly [left: Ident, right: Ident];
+      /**
+       * `recordedAt: "later"` (§8.1): the `recordedAt` columns of the two sides, which an inner or a left join writes the later of into
+       * the left side's column. Absent where the join does not say so (decision 0159).
+       */
+      readonly recordedAt?: readonly [left: Ident, right: Ident];
     }
   | {
       readonly kind: "asofJoin";
@@ -1148,6 +1168,10 @@ export type PlanNode =
       readonly tieBreak: readonly SortKey[] | "unique";
       /** Classifies each row as valid, invalid or unmatched after the latest right row is chosen. */
       readonly validate: { readonly valid: ExprNode; readonly statusAs: Ident } | null;
+      /** Optional recording-time guard (`right[rRec] <= left[lRec]` or static/param `cutoff`) (decision 0159). */
+      readonly recordedAt?:
+        | { readonly left: Ident; readonly right: Ident; readonly allowExact: boolean }
+        | { readonly right: Ident; readonly cutoff: ExprNode; readonly allowExact: boolean };
       readonly rightSuffix: string;
     }
   | { readonly kind: "union"; readonly inputs: readonly PlanNode[] }
@@ -2312,10 +2336,12 @@ export declare const law: {
   unique<const K extends string>(...keys: readonly [K, ...K[]]): LawSpec<K>;
   /** These columns hold no NULL. At least one column. */
   notNull<const K extends string>(...columns: readonly [K, ...K[]]): LawSpec<K>;
-  /** `checkCausal` passes (§8.2). Optional `allowLookahead` lists output columns permitted to read future rows (decision 0099). */
+  /** `checkCausal` passes (§8.2). Optional `allowLookahead` lists output columns permitted to read future rows; `recordedAsOf` and `vintagePolicy` configure dual-clock `recordedAt` enforcement (decisions 0099, 0159). */
   causal<const K extends string = never>(options?: {
     readonly granularity?: "time" | "sequence";
     readonly allowLookahead?: readonly K[];
+    readonly recordedAsOf?: K;
+    readonly vintagePolicy?: "strict" | "allowBackfill";
   }): LawSpec<K>;
 };
 
@@ -2843,6 +2869,12 @@ export interface LeftJoinOptions<
    * reported.
    */
   readonly knownAt?: "later";
+  /**
+   * Where both sides have `recordedAt`, an inner or a left join writes the later of the two into the left side's column, and keeps the
+   * role (§8.1, decision 0159): NULL where either is NULL, and the left side's own where the row met nothing. Without it the role is
+   * dropped and reported.
+   */
+  readonly recordedAt?: "later";
 }
 
 export interface JoinOptions<
@@ -2882,6 +2914,11 @@ export interface AsofOptions<
     readonly valid: (right: RowOf<R>) => BoolValue;
     readonly as: Status;
   };
+  /** Optional system-recording clock guard (`right[rRec] <= left[lRec]` or fixed/parameterized `cutoff`, decision 0159). */
+  readonly recordedAt?:
+    | readonly [left: TemporalKey<L>, right: TemporalKey<R>]
+    | { readonly left: TemporalKey<L>; readonly right: TemporalKey<R>; readonly allowExact?: boolean }
+    | { readonly right: TemporalKey<R>; readonly cutoff: Lit<TTime | TDate> | Placeholder<string> | Expr<TTime | TDate, false>; readonly allowExact?: boolean };
   readonly suffix?: RS;
 }
 
@@ -3032,7 +3069,7 @@ export interface Estimate {
 
 // ---- Discovery (§4.4, §4.5) --------------------------------------------------
 
-export type FieldRole = "entityKey" | "eventTime" | "tieBreakSeq" | "knownAt" | "dimension" | "measure";
+export type FieldRole = "entityKey" | "eventTime" | "tieBreakSeq" | "knownAt" | "recordedAt" | "dimension" | "measure";
 
 /** One column of a frame, as `info()` reports it. Derived from the plan and the catalog; no request. */
 export interface Field {
@@ -4972,6 +5009,16 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
     right: LocalFrame<S2> | Table<S2>,
     options: LocalLeftJoinOptions<S, S2, On, RS>,
   ): LocalFrame<Joined<S, S2, On, "left", RS>>;
+  asofJoin<
+    S2 extends Schema,
+    On extends keyof S & keyof S2 & string = never,
+    How extends "left" | "inner" = "left",
+    RS extends string = "_right",
+    Status extends string = never,
+  >(
+    right: LocalFrame<S2> | Table<S2>,
+    options: AsofOptions<S, S2, On, How, RS, Status>,
+  ): LocalFrame<Simplify<Joined<S, S2, On, How, RS> & { readonly [P in Status]: ColType<MatchStatus, false> }>>;
   union(...others: readonly (LocalFrame<S> | Table<S>)[]): LocalFrame<S>;
   latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): LocalFrame<S>;
   /** Pipe through a local transform or a compatible `FrameFn` pack transform (decision 0129). */

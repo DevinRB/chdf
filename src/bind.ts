@@ -216,6 +216,7 @@ function compiles(root: PlanNode, first = false, uniqueOrdered?: ReadonlySet<Nod
         for (let i = 0; i < a.tieBreak.length; i++) todo.push({ val: a.tieBreak[i], verb, place: stepPlace(tbPlace, i) });
       }
       if (a.validate) todo.push({ val: a.validate.valid, verb, place: stepPlace(stepPlace(place, "validate"), "valid") });
+      if (a.recordedAt && "cutoff" in a.recordedAt) todo.push({ val: a.recordedAt.cutoff, verb, place: stepPlace(stepPlace(place, "recordedAt"), "cutoff") });
     } else if (node.kind === "union") {
       const u = value as Extract<PlanNode, { kind: "union" }>;
       const inputsPlace = stepPlace(place, "inputs");
@@ -238,8 +239,9 @@ function compiles(root: PlanNode, first = false, uniqueOrdered?: ReadonlySet<Nod
     } else if (Array.isArray(value)) {
       for (let i = 0; i < value.length; i++) todo.push({ val: value[i], verb, place: stepPlace(place, i) });
     } else {
+      const plan = typeof node.kind === "string" && Object.hasOwn(PLAN_KINDS, node.kind);
       for (const [key, part] of Object.entries(value)) {
-        const childVerb = key === "source" || key === "left" ? verb - 1 : key === "right" ? chainLength(part as PlanNode) - 1 : verb;
+        const childVerb = plan && (key === "source" || key === "left") ? verb - 1 : plan && key === "right" ? chainLength(part as PlanNode) - 1 : verb;
         todo.push({ val: part, verb: childVerb, place: stepPlace(place, key) });
       }
     }
@@ -301,10 +303,11 @@ function placesWindows(root: PlanNode): void {
       continue;
     }
     for (const [key, part] of Object.entries(value)) {
+      const isPlanEdge = plan !== undefined && (key === "source" || key === "left" || key === "right" || key === "inputs");
       const here = plan === undefined ? (node.kind === "window" || node.kind === "shift" || node.kind === "agg" ? "a reduction over a window" : where)
-        : key === "source" || key === "left" || key === "right" || key === "inputs" ? "a plan"
+        : isPlanEdge ? "a plan"
         : PLAN_KINDS[plan]!;
-      const childVerb = key === "source" || key === "left" ? verb - 1 : key === "right" ? chainLength(part as PlanNode) - 1 : verb;
+      const childVerb = plan !== undefined && (key === "source" || key === "left") ? verb - 1 : plan !== undefined && key === "right" ? chainLength(part as PlanNode) - 1 : verb;
       // What a reduction is over, outside a window, is the aggregation's: a window there is a reduction over a window.
       todo.push({ val: part, where: plan === undefined && node.kind === "agg" && where !== "a projection" ? where : here, verb: childVerb, place: stepPlace(place, key) });
     }
@@ -409,6 +412,7 @@ export function missingLowerings(input: PlanNode | { readonly root: PlanNode }):
       const a = node as Extract<PlanNode, { kind: "asofJoin" }>;
       if (a.tieBreak !== "unique") checkExpr(a.tieBreak, where);
       if (a.validate) checkExpr(a.validate.valid, where);
+      if (a.recordedAt && "cutoff" in a.recordedAt) checkExpr(a.recordedAt.cutoff, where);
     } else {
       for (const [key, part] of Object.entries(node)) {
         if (key === "kind" || key === "source" || key === "left" || key === "right" || key === "inputs") continue;
@@ -1270,6 +1274,8 @@ class Binder {
             const res = checkCausalPlan(node.source, scanInfoFrom(this.#sources, DECLARED), {
               granularity: law.granularity,
               ...(law.allowLookahead ? { allowLookahead: law.allowLookahead } : {}),
+              ...(law.recordedAsOf !== undefined ? { recordedAsOf: law.recordedAsOf } : {}),
+              ...(law.vintagePolicy !== undefined ? { vintagePolicy: law.vintagePolicy } : {}),
             });
             for (const lag of res.assumedLags) {
               this.#advice.push(
@@ -1314,10 +1320,22 @@ class Binder {
             this.#sideFacts = prevSideFacts;
           }
         };
-        const joined = frame.join(right, { on: node.on, how: node.how, where, suffix: node.rightSuffix, nullsEqual: node.nullsEqual, expect: node.expect, validate: node.validate, ...(node.knownAt ? { knownAt: "later" } : {}) });
+        const joined = frame.join(right, {
+          on: node.on,
+          how: node.how,
+          where,
+          suffix: node.rightSuffix,
+          nullsEqual: node.nullsEqual,
+          expect: node.expect,
+          validate: node.validate,
+          ...(node.knownAt ? { knownAt: "later" } : {}),
+          ...(node.recordedAt ? { recordedAt: "later" } : {}),
+        });
         // The columns a plan that arrived as data names are the ones the two sides' roles say (decision 0062).
         const said = (joined.node as { knownAt?: readonly string[] }).knownAt;
         if (node.knownAt && (said?.[0] !== node.knownAt[0] || said?.[1] !== node.knownAt[1])) fail("E-ROLE", `Join knownAt specifies [${JSON.stringify(node.knownAt[0])}, ${JSON.stringify(node.knownAt[1])}], which does not match the input roles [${JSON.stringify(said?.[0])}, ${JSON.stringify(said?.[1])}].`, { suggestion: 'Match the left and right knownAt columns declared on the input frames (as written by join({ knownAt: "later" })).' });
+        const saidRec = (joined.node as { recordedAt?: readonly string[] }).recordedAt;
+        if (node.recordedAt && (saidRec?.[0] !== node.recordedAt[0] || saidRec?.[1] !== node.recordedAt[1])) fail("E-ROLE", `Join recordedAt specifies [${JSON.stringify(node.recordedAt[0])}, ${JSON.stringify(node.recordedAt[1])}], which does not match the input roles [${JSON.stringify(saidRec?.[0])}, ${JSON.stringify(saidRec?.[1])}].`, { suggestion: 'Match the left and right recordedAt columns declared on the input frames (as written by join({ recordedAt: "later" })).' });
         // Keys of two types are compared once each is written as a key both share, which compares as eq does (S27).
         for (const key of node.on) {
           const [mine, theirs] = [frame.cols.find((col) => col.name === key)!.rt, right.cols.find((col) => col.name === key)!.rt];
@@ -1406,6 +1424,29 @@ class Binder {
                 ),
             }
           : undefined;
+        let boundRecordedAt:
+          | { readonly left: string; readonly right: string; readonly allowExact?: boolean }
+          | { readonly right: string; readonly cutoff: Ex | Placeholder; readonly allowExact?: boolean }
+          | undefined;
+        if (node.recordedAt) {
+          if ("left" in node.recordedAt) {
+            boundRecordedAt = { left: node.recordedAt.left, right: node.recordedAt.right, allowExact: node.recordedAt.allowExact };
+          } else {
+            const recSpec = node.recordedAt;
+            const rRecCol = right.cols.find((c) => c.name === recSpec.right);
+            if (!rRecCol) fail("E-NAME", `There is no column ${JSON.stringify(recSpec.right)}.`);
+            const cutoffEx = rightOnly(() =>
+              this.#at(["recordedAt", "cutoff"], () => {
+                if (untyped(recSpec.cutoff)) {
+                  if (recSpec.cutoff.kind === "param") this.compared.add(recSpec.cutoff.name);
+                  return this.#use(recSpec.cutoff, rRecCol.rt, false, false);
+                }
+                return this.ex(recSpec.cutoff, right.c, false);
+              }),
+            );
+            boundRecordedAt = { right: recSpec.right, cutoff: cutoffEx, allowExact: recSpec.allowExact };
+          }
+        }
         const builtAsof = frame.asofJoin(right, {
           on: node.on,
           time: node.time,
@@ -1415,6 +1456,7 @@ class Binder {
           ...(node.tolerance ? { tolerance: durationText(node.tolerance) } : {}),
           tieBreak: node.tieBreak === "unique" ? "unique" : (tieBreakCols ?? "unique"),
           ...(validateMatch ? { validateMatch } : {}),
+          ...(boundRecordedAt ? { recordedAt: boundRecordedAt } : {}),
           suffix: node.rightSuffix,
         });
         const joined = node.tieBreak === "unique" || tieBreakCols ? builtAsof : after(frame, node, builtAsof.cols, [right]);
@@ -1983,6 +2025,7 @@ function exprSubplans(node: PlanNode, out: PlanNode[]): void {
     case "asofJoin":
       if (node.validate) roots.push(node.validate.valid);
       for (const k of node.tieBreak) if (typeof k !== "string") roots.push(k.expr);
+      if (node.recordedAt && "cutoff" in node.recordedAt) roots.push(node.recordedAt.cutoff);
       break;
   }
   while (roots.length) {
@@ -2576,9 +2619,19 @@ function adviseScansAndJoins(
           lNeeded.add(node.knownAt[0]); lNG.add(node.knownAt[0]);
           rNeeded.add(node.knownAt[1]); rNG.add(node.knownAt[1]);
         }
+        if (node.recordedAt) {
+          lNeeded.add(node.recordedAt[0]); lNG.add(node.recordedAt[0]);
+          rNeeded.add(node.recordedAt[1]); rNG.add(node.recordedAt[1]);
+        }
       } else {
         lNeeded.add(node.time[0]); lFS.add(node.time[0]); lNG.add(node.time[0]);
         rNeeded.add(node.time[1]); rFS.add(node.time[1]); rNG.add(node.time[1]);
+        if (node.recordedAt) {
+          if ("left" in node.recordedAt) {
+            lNeeded.add(node.recordedAt.left); lFS.add(node.recordedAt.left); lNG.add(node.recordedAt.left);
+          }
+          rNeeded.add(node.recordedAt.right); rFS.add(node.recordedAt.right); rNG.add(node.recordedAt.right);
+        }
         if (node.tieBreak !== "unique") {
           for (const k of node.tieBreak) { exprCols(k.expr, rNeeded); exprCols(k.expr, rFS); exprCols(k.expr, rNG); }
         }
@@ -2683,7 +2736,7 @@ export function compile(
     colKind: (node, name) => frames.get(node)?.find((col) => col.name === name)?.rt.kind,
     failable: (predicate) => failable(predicate, (part) => types.get(part)),
     canSemi: (join, deduped) => {
-      if (join.how !== "inner" || join.knownAt !== undefined) return false;
+      if (join.how !== "inner" || join.knownAt !== undefined || join.recordedAt !== undefined) return false;
       if (join.where.some((one) => sidesOf(one).size > 1 || failable(one, (part) => types.get(part)))) return false;
       const lf = facts.get(join.left);
       const rf = facts.get(join.right);

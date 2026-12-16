@@ -658,3 +658,207 @@ test("R2, §8.2 [fixture]: checkCausal inspects subquery() subplans and flags wh
   assert.equal(res.ok, false);
   assert.ok(res.violations.length >= 1, JSON.stringify(res.violations));
 });
+
+test("L11, L15 [fixture]: (§8.2, §8.3, decision 0159) dual-clock checkCausal() and law.causal() enforce strict vs allowBackfill vintagePolicy, recordedAsOf, collapsed snapshots, and audited ledger assumptions", async () => {
+  const { seal } = await import("../src/seal.ts");
+  const { lit } = await import("../src/index.ts");
+
+  const dcLeft = tableRef("market", "dc_causal_l", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    known_at: t.DateTime64(3, "UTC"),
+    rec_at: t.DateTime64(3, "UTC"),
+    decision_rec: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    px: t.Float64,
+  }).withRoles({
+    entityKeys: ["sym"],
+    eventTime: "ts",
+    tieBreakSeq: "seq",
+    knownAt: { column: "known_at" },
+    recordedAt: { column: "rec_at" },
+  });
+
+  const dcRight = tableRef("market", "dc_causal_r", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    r_known: t.DateTime64(3, "UTC"),
+    r_rec: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    bid: t.Float64,
+  }).withRoles({
+    entityKeys: ["sym"],
+    eventTime: "ts",
+    tieBreakSeq: "seq",
+    knownAt: { column: "r_known" },
+    recordedAt: { column: "r_rec" },
+  });
+
+  // 1. Under "strict" (default), bounding knownAt alone is NOT enough when right also declares recordedAt:
+  //    join bounding r_known <= known_at (but not r_rec <= rec_at) fails "strict".
+  const knownOnlyJoin = dcLeft.join(dcRight, {
+    on: "sym",
+    how: "left",
+    where: (l, r) => r.r_known.le(l.known_at),
+    suffix: "_q",
+  });
+  const cKnownOnly = knownOnlyJoin.checkCausal();
+  assert.equal(cKnownOnly.ok, false);
+  assert.ok(cKnownOnly.violations.some((v) => /right\.recordedAt.*<= left\.recordedAsOf/i.test(v.reason)));
+
+  // Bounding BOTH r_known <= known_at AND r_rec <= rec_at in join({ where }) satisfies "strict".
+  const bothJoin = dcLeft.join(dcRight, {
+    on: "sym",
+    how: "left",
+    where: (l, r) => [r.r_known.le(l.known_at), r.r_rec.le(l.rec_at)],
+    suffix: "_q",
+  });
+  assert.equal(bothJoin.checkCausal().ok, true);
+
+  // Explicit recordedAsOf overrides the comparison target on left: r_rec <= decision_rec passes strict.
+  const explicitRecJoin = dcLeft.join(dcRight, {
+    on: "sym",
+    how: "left",
+    where: (l, r) => [r.r_known.le(l.known_at), r.r_rec.le(l.decision_rec)],
+    suffix: "_q",
+  });
+  assert.equal(explicitRecJoin.checkCausal().ok, false);
+  assert.equal(explicitRecJoin.checkCausal({ recordedAsOf: "decision_rec" }).ok, true);
+  assert.equal(explicitRecJoin.expect(law.causal({ recordedAsOf: "decision_rec" })).ledger().laws[0]!.verdict, "proved");
+
+  // 2. asofJoin(): pair recordedAt, cutoff recordedAt, backward time on recordedAt, and wrong-left/optional-cutoff refusals.
+  assert.equal(dcLeft.asofJoin(dcRight, { on: "sym", time: ["known_at", "r_known"], tieBreak: "seq", suffix: "_q" }).checkCausal().ok, false);
+  const asofPair = dcLeft.asofJoin(dcRight, {
+    on: "sym",
+    time: ["known_at", "r_known"],
+    tieBreak: "seq",
+    recordedAt: ["rec_at", "r_rec"],
+    suffix: "_q",
+  });
+  const cAsofPair = asofPair.checkCausal();
+  assert.equal(cAsofPair.ok, true);
+  assert.ok(cAsofPair.assumptions.some((a) => a.includes('recordedAt: "r_rec" <= "rec_at" (guarded by asofJoin)')));
+
+  const asofCutoff = dcLeft.asofJoin(dcRight, {
+    on: "sym",
+    time: ["known_at", "r_known"],
+    tieBreak: "seq",
+    recordedAt: { right: "r_rec", cutoff: lit("2026-01-01T12:00:00Z", t.DateTime64(3, "UTC")), allowExact: true },
+    suffix: "_q",
+  });
+  assert.equal(asofCutoff.checkCausal().ok, true);
+  assert.ok(asofCutoff.checkCausal().assumptions.some((a) => a.includes("bounded by asofJoin cutoff")));
+
+  // Backward asofJoin where `time` itself aligns left rec_at and right r_rec also guards r_rec <= rec_at when r_known is absent.
+  const dcRightRecOnly = tableRef("market", "dc_causal_rec_only", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    r_rec: t.DateTime64(3, "UTC"),
+    seq: t.UInt64,
+    bid: t.Float64,
+  }).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", recordedAt: { column: "r_rec" } });
+  assert.equal(
+    dcLeft.asofJoin(dcRightRecOnly, { on: "sym", time: ["rec_at", "r_rec"], direction: "backward", tieBreak: "seq", suffix: "_q" }).checkCausal().ok,
+    true,
+  );
+
+  // Wrong left recordedAt column fails under strict default, passes when recordedAsOf matches it.
+  const wrongRecLeft = dcLeft.asofJoin(dcRight, {
+    on: "sym",
+    time: ["known_at", "r_known"],
+    tieBreak: "seq",
+    recordedAt: ["ts", "r_rec"],
+    suffix: "_q",
+  });
+  assert.equal(wrongRecLeft.checkCausal().ok, false);
+  assert.equal(wrongRecLeft.checkCausal({ recordedAsOf: "ts" }).ok, true);
+
+  const { param } = await import("../src/index.ts");
+  assert.throws(
+    () => dcLeft.asofJoin(dcRight, { on: "sym", time: ["ts", "r_known"], tieBreak: "seq", recordedAt: { right: "r_rec", cutoff: param.optional("c"), allowExact: true }, suffix: "_q" }),
+    { code: "E-PARAM" },
+  );
+  assert.equal(
+    dcLeft.asofJoin(dcRight, { on: "sym", time: ["known_at", "r_known"], tieBreak: "seq", recordedAt: { right: "r_rec", cutoff: param("c", t.DateTime64(3, "UTC")), allowExact: true }, suffix: "_q" }).checkCausal().ok,
+    true,
+  );
+
+  // 3. Collapsed recordedAt on scan, latestBy, FINAL, withRoles, and union fails "strict" and passes "allowBackfill".
+  const snapCollapsed: CatalogSnapshot = snapshotOf([
+    {
+      ...table("market", "dc_snap", [["sym", "String"], ["ts", "DateTime64(3, 'UTC')"], ["known_at", "DateTime64(3, 'UTC')"], ["rec_at", "DateTime64(3, 'UTC')"], ["px", "Float64"]]),
+      roles: { inferred: {}, annotated: { eventTime: "ts", knownAt: { column: "known_at" }, recordedAt: { column: "rec_at", collapsed: true } } },
+    },
+    {
+      ...table("market", "dc_snap_rec", [["sym", "String"], ["ts", "DateTime64(3, 'UTC')"], ["rec_at", "DateTime64(3, 'UTC')"], ["px", "Float64"]]),
+      roles: { inferred: {}, annotated: { eventTime: "ts", recordedAt: { column: "rec_at" } } },
+    },
+  ]);
+  const catCollapsed = catalog(snapCollapsed);
+  const collapsedScan = catCollapsed.db["market"]!["dc_snap"]!;
+  assert.equal(collapsedScan.checkCausal().ok, false);
+  assert.equal(collapsedScan.checkCausal({ vintagePolicy: "allowBackfill" }).ok, true);
+
+  const latestUnboundedRec = dcLeft.filter((r) => r.known_at.le("2026-01-01T00:00:00Z")).latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.equal(latestUnboundedRec.checkCausal().ok, false);
+  assert.equal(latestUnboundedRec.checkCausal({ vintagePolicy: "allowBackfill" }).ok, true);
+
+  const latestBoundedBoth = dcLeft.filter((r) => r.known_at.le("2026-01-01T00:00:00Z").and(r.rec_at.le("2026-01-01T00:00:00Z"))).latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.equal(latestBoundedBoth.checkCausal().ok, true);
+
+  const recOnlyFinal = catCollapsed.db["market"]!["dc_snap_rec"]!.final();
+  assert.equal(recOnlyFinal.checkCausal().ok, false);
+  assert.equal(recOnlyFinal.checkCausal({ vintagePolicy: "allowBackfill" }).ok, true);
+  assert.equal(collapsedScan.final().checkCausal({ vintagePolicy: "allowBackfill" }).ok, false, "FINAL also collapses knownAt");
+  assert.equal(dcLeft.withRoles({ recordedAt: { column: "rec_at", collapsed: true } }).checkCausal().ok, false);
+
+  // 4. allowBackfill STILL enforces knownAt <= asOf (never waives knownAt look-ahead or collapsed knownAt!),
+  //    while auditing recordedAt backfill in both CausalCertificate.assumptions and frame.ledger() (source: "vintagePolicy").
+  const brokenKnownOkRec = dcLeft.asofJoin(dcRight, {
+    on: "sym",
+    time: ["ts", "ts"],
+    tieBreak: "seq",
+    recordedAt: ["rec_at", "r_rec"],
+    suffix: "_q",
+  });
+  assert.equal(brokenKnownOkRec.checkCausal({ vintagePolicy: "allowBackfill" }).ok, false, "allowBackfill never excuses knownAt leakage");
+  assert.equal(dcLeft.withRoles({ knownAt: { column: "known_at", collapsed: true } }).checkCausal({ vintagePolicy: "allowBackfill" }).ok, false);
+
+  const backfill = knownOnlyJoin.expect(law.causal({ vintagePolicy: "allowBackfill" }));
+  const certBackfill = knownOnlyJoin.checkCausal({ vintagePolicy: "allowBackfill" });
+  assert.equal(certBackfill.ok, true);
+  assert.ok(certBackfill.assumptions.some((a) => /vintagePolicy: "allowBackfill"/.test(a)));
+  assert.ok(certBackfill.assumptions.some((a) => /backfill permitted by vintagePolicy "allowBackfill"/.test(a)));
+
+  const ledger = backfill.ledger();
+  assert.equal(ledger.laws[0]!.verdict, "proved");
+  assert.ok(ledger.entries.some((e) => e.verdict === "assumed" && e.source === "vintagePolicy" && /allows historical backfill/.test(e.what)));
+
+  // Loaded plan via catalog.frame() + seal() preserve vintagePolicy ledger audit entry identically (L11, L15).
+  const snapPair: CatalogSnapshot = snapshotOf([
+    {
+      ...table("market", "dc_causal_l", [["sym", "String"], ["ts", "DateTime64(3, 'UTC')"], ["known_at", "DateTime64(3, 'UTC')"], ["rec_at", "DateTime64(3, 'UTC')"], ["decision_rec", "DateTime64(3, 'UTC')"], ["seq", "UInt64"], ["px", "Float64"]]),
+      roles: { inferred: {}, annotated: { entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", knownAt: { column: "known_at" }, recordedAt: { column: "rec_at" } } },
+    },
+    {
+      ...table("market", "dc_causal_r", [["sym", "String"], ["ts", "DateTime64(3, 'UTC')"], ["r_known", "DateTime64(3, 'UTC')"], ["r_rec", "DateTime64(3, 'UTC')"], ["seq", "UInt64"], ["bid", "Float64"]]),
+      roles: { inferred: {}, annotated: { entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", knownAt: { column: "r_known" }, recordedAt: { column: "r_rec" } } },
+    },
+  ]);
+  const reloaded = catalog(snapPair).frame(loadPlan(JSON.parse(JSON.stringify(backfill.toIR())), { mode: "safe" }));
+  assert.deepEqual(reloaded.checkCausal({ vintagePolicy: "allowBackfill" }), backfill.checkCausal({ vintagePolicy: "allowBackfill" }));
+  assert.deepEqual(reloaded.ledger(), ledger);
+  const sealed = seal({ backfillQ: backfill as never }, { target: "endpoints" });
+  const sealedEntry = sealed.manifest.queries[0]!;
+  assert.ok(sealedEntry.governance!.ledger.entries.some((e) => e.source === "vintagePolicy" && e.verdict === "assumed"));
+
+  // 5. Validation & canonical omission of default vintagePolicy: "strict".
+  assert.equal(code(() => dcLeft.checkCausal({ recordedAsOf: "no_such" as never })), "E-NAME");
+  assert.equal(code(() => dcLeft.checkCausal({ recordedAsOf: "px" })), "E-TYPE");
+  assert.equal(code(() => dcLeft.expect(law.causal({ recordedAsOf: "px" }))), "E-TYPE");
+  assert.equal(dcLeft.expect(law.causal({ vintagePolicy: "strict" })).sql().planHash, dcLeft.expect(law.causal()).sql().planHash);
+  const taintedAsOf = dcLeft.assign((r) => ({ futRec: r.rec_at.shift(-1, { by: "sym", orderBy: ["ts", "seq"] }) })).checkCausal({ recordedAsOf: "futRec" });
+  assert.equal(taintedAsOf.ok, false);
+  assert.ok(taintedAsOf.violations.some((v) => /recordedAsOf column "futRec"/.test(v.reason)));
+});
+

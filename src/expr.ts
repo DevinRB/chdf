@@ -2075,11 +2075,11 @@ const named = (kind: "unique" | "notNull", field: "keys" | "columns") => (...col
   columns.length ? freeze({ law: freeze({ kind, [field]: freeze(columns.map(ident)) }) }) : fail("E-TYPE", `law.${kind} needs at least one column.`);
 
 /** Laws as a user writes them (spec §8.3). `frame.expect` checks their columns against its schema. */
-export const law = freeze({
-  unique: named("unique", "keys"),
-  notNull: named("notNull", "columns"),
-  /** At the granularity of time unless `"sequence"` is asked for, which is the stricter of the two (spec §8.2; decision 0099). */
-  causal: takes("law.causal", "1 granularity allowLookahead", (options?: { granularity?: unknown; allowLookahead?: unknown }) => {
+export const law = /* @__PURE__ */ freeze({
+  unique: /* @__PURE__ */ named("unique", "keys"),
+  notNull: /* @__PURE__ */ named("notNull", "columns"),
+  /** At the granularity of time unless `"sequence"` is asked for, which is the stricter of the two (spec §8.2; decisions 0099, 0159). */
+  causal: /* @__PURE__ */ takes("law.causal", "1 granularity allowLookahead recordedAsOf vintagePolicy", (options?: { granularity?: unknown; allowLookahead?: unknown; recordedAsOf?: unknown; vintagePolicy?: unknown }) => {
     const granularity = choice(options?.granularity ?? "time", "granularity", ...GRANULARITIES);
     let allowLookahead: readonly string[] | undefined;
     if (options?.allowLookahead !== undefined) {
@@ -2092,7 +2092,17 @@ export const law = freeze({
       }
       if (cols.length) allowLookahead = freeze([...cols].sort());
     }
-    return freeze({ law: freeze({ kind: "causal", granularity, ...(allowLookahead ? { allowLookahead } : {}) }) });
+    const recordedAsOf = options?.recordedAsOf === undefined ? undefined : ident(options.recordedAsOf);
+    const vintagePolicy = choice(options?.vintagePolicy ?? "strict", "vintagePolicy", "strict", "allowBackfill");
+    return freeze({
+      law: freeze({
+        kind: "causal",
+        granularity,
+        ...(allowLookahead ? { allowLookahead } : {}),
+        ...(recordedAsOf !== undefined ? { recordedAsOf } : {}),
+        ...(vintagePolicy === "allowBackfill" ? { vintagePolicy } : {}),
+      }),
+    });
   }),
 });
 

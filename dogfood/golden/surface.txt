@@ -389,6 +389,7 @@ built     LocalFrame.groupBy
 built     LocalFrame.agg
 built     LocalFrame.join
 built     LocalFrame.leftJoin
+built     LocalFrame.asofJoin
 built     LocalFrame.union
 built     LocalFrame.latestBy
 built     LocalFrame.pipe

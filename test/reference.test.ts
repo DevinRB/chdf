@@ -249,6 +249,7 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "LocalFrame.groupBy": "in-memory local groupBy().agg() over a fetched Table (§5.7, M5 #49): test/local.test.ts holds it",
   "LocalFrame.join": "in-memory local S6/S9 equi-join over a fetched Table (§5.7, #357, decision 0118): test/local.test.ts holds it",
   "LocalFrame.leftJoin": "in-memory local left equi-join over a fetched Table (§5.7, #357, decision 0118): test/local.test.ts holds it",
+  "LocalFrame.asofJoin": "in-memory local dual-clock asofJoin over a fetched Table (§5.7, decision 0159): test/local.test.ts holds it",
   "LocalFrame.pipe": "in-memory local pipe transform over a LocalFrame (§5.7, #393, decision 0129): test/local.test.ts holds it",
   "LocalFrame.tap": "in-memory local inspection tap over a LocalFrame (§5.7, #398, decision 0133): test/local.test.ts holds it",
   "LocalFrame.untyped": "static-only dynamic schema cast on LocalFrame (§5.7, #393, decision 0129): test/local.test.ts holds it",

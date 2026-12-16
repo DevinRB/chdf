@@ -300,4 +300,25 @@ test("§4.1, §4.4, L10 [fixture]: frame.info() and catalog.info() surface View 
   assert.equal(offline.info().sources, undefined);
 });
 
+test("L12 [fixture]: (§8.1) frame.info() reports FieldRole 'recordedAt' and updates it across rename, join({ recordedAt: 'later' }), overwrite, and drop", () => {
+  const left = tableRef("m", "l_rec", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    ingested_at: t.DateTime64(3, "UTC"),
+    px: t.Float64,
+  }).withRoles({ entityKeys: ["sym"], eventTime: "ts", recordedAt: { column: "ingested_at" } });
+  const right = tableRef("m", "r_rec", {
+    sym: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    r_ingested: t.DateTime64(3, "UTC"),
+    bid: t.Float64,
+  }).withRoles({ entityKeys: ["sym"], eventTime: "ts", recordedAt: { column: "r_ingested" } });
+
+  assert.deepEqual(fields(left).ingested_at.roles, ["recordedAt"]);
+  assert.deepEqual(fields(left.rename({ ingested_at: "rec_at" })).rec_at.roles, ["recordedAt"]);
+  assert.deepEqual(fields(left.leftJoin(right, { on: "sym", recordedAt: "later", suffix: "_r" })).ingested_at.roles, ["recordedAt"]);
+  assert.deepEqual(fields(left.assign((r) => ({ ingested_at: r.ts }))).ingested_at.roles, []);
+  assert.equal(fields(left.drop("ingested_at")).ingested_at, undefined);
+});
+
 

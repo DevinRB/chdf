@@ -58,14 +58,15 @@ const weakest = (a: Strength, b: Strength): Strength => (RANK[a] >= RANK[b] ? a 
 const quote = (name: string): string => JSON.stringify(name);
 const listed = (names: readonly string[]): string => names.map(quote).join(", ");
 /** A law as its author wrote it. */
-export const lawText = (law: Law): string =>
-  law.kind === "unique"
-    ? `unique(${listed(law.keys)})`
-    : law.kind === "notNull"
-      ? `notNull(${listed(law.columns)})`
-      : law.allowLookahead?.length
-        ? `causal(${quote(law.granularity)}, allowLookahead: [${listed(law.allowLookahead)}])`
-        : `causal(${quote(law.granularity)})`;
+export const lawText = (law: Law): string => {
+  if (law.kind === "unique") return `unique(${listed(law.keys)})`;
+  if (law.kind === "notNull") return `notNull(${listed(law.columns)})`;
+  const opts: string[] = [quote(law.granularity)];
+  if (law.allowLookahead?.length) opts.push(`allowLookahead: [${listed(law.allowLookahead)}]`);
+  if (law.recordedAsOf !== undefined) opts.push(`recordedAsOf: ${quote(law.recordedAsOf)}`);
+  if (law.vintagePolicy !== undefined && law.vintagePolicy !== "strict") opts.push(`vintagePolicy: ${quote(law.vintagePolicy)}`);
+  return `causal(${opts.join(", ")})`;
+};
 
 /** A column a value is, for what tells rows apart: the column itself and nothing else. NaN made NULL is not: two NaNs and a NULL become equal. */
 const columnOf = (node: Node | undefined): string | undefined => (node?.kind === "col" ? node.name : undefined);
@@ -319,28 +320,42 @@ function hold(
   unique: readonly Unique[],
   cols: readonly Col[],
   verb: number,
-  causal?: (granularity: "time" | "sequence", allowLookahead?: readonly string[]) => CausalCertificate,
-): { result: Stated; refused?: ChdfError; set?: Unique; entry?: LedgerEntry } {
+  causal?: (law: Extract<Law, { kind: "causal" }>) => CausalCertificate,
+): { result: Stated; refused?: ChdfError; set?: Unique; entries?: readonly LedgerEntry[] } {
   const { law, atLeast } = requirement;
   const text = lawText(law);
   if (law.kind === "causal") {
-    const cert = causal?.(law.granularity, law.allowLookahead);
+    const cert = causal?.(law);
+    const policyEntry: LedgerEntry | undefined =
+      law.vintagePolicy === "allowBackfill"
+        ? {
+            verdict: "assumed",
+            source: "vintagePolicy",
+            what: `${text}: allows historical backfill (recordedAt may exceed asOf while enforcing knownAt <= asOf).`,
+            verb,
+          }
+        : undefined;
     if (cert?.ok) {
+      const entries: LedgerEntry[] = [];
+      if (law.allowLookahead?.length) {
+        entries.push({
+          verdict: "assumed",
+          source: "law",
+          what: `${text}: permits look-ahead on ${listed(law.allowLookahead)}.`,
+          verb,
+        });
+      }
+      if (policyEntry) entries.push(policyEntry);
       return {
         result: { law, verdict: "proved", verb },
-        ...(law.allowLookahead?.length
-          ? {
-              entry: {
-                verdict: "assumed",
-                source: "law",
-                what: `${text}: permits look-ahead on ${listed(law.allowLookahead)}.`,
-                verb,
-              },
-            }
-          : {}),
+        ...(entries.length ? { entries } : {}),
       };
     }
-    if (atLeast === "assumed") return { result: { law, verdict: "assumed", verb }, entry: { verdict: "assumed", source: "law", what: text, verb } };
+    if (atLeast === "assumed") {
+      const entries: LedgerEntry[] = [{ verdict: "assumed", source: "law", what: text, verb }];
+      if (policyEntry) entries.push(policyEntry);
+      return { result: { law, verdict: "assumed", verb }, entries };
+    }
     const why = cert
       ? cert.violations.length
         ? cert.violations[0]!.reason
@@ -355,8 +370,8 @@ function hold(
           verb,
           suggestion:
             atLeast === "checked"
-              ? "Causality is checked statically against declared roles and has no runtime query check (§8.2, §8.3); fix the findings, exempt hindsight columns with allowLookahead, or pass { assume: true }."
-              : "Fix the findings reported by checkCausal(), exempt intentional hindsight columns with law.causal({ allowLookahead: [...] }), or pass { assume: true } for a whole-frame override (recorded in the ledger).",
+              ? "Causality is checked statically against declared roles and has no runtime query check (§8.2, §8.3); fix the findings, exempt hindsight columns with allowLookahead, pass vintagePolicy: \"allowBackfill\" for audited backfills, or pass { assume: true }."
+              : "Fix the findings reported by checkCausal(), exempt intentional hindsight columns with law.causal({ allowLookahead: [...] }), pass vintagePolicy: \"allowBackfill\" for audited backfills, or pass { assume: true } for a whole-frame override (recorded in the ledger).",
         },
       ),
     };
@@ -380,7 +395,7 @@ function hold(
     };
   }
   if (atLeast === "checked") return { result: { law, verdict: "checked", pending: true, verb }, ...(set ? { set } : {}) };
-  return { result: { law, verdict: "assumed", verb }, ...(set ? { set } : {}), entry: { verdict: "assumed", source: "law", what: text, verb } };
+  return { result: { law, verdict: "assumed", verb }, ...(set ? { set } : {}), entries: [{ verdict: "assumed", source: "law", what: text, verb }] };
 }
 
 /**
@@ -394,7 +409,7 @@ export function prove(
   facts: readonly Facts[],
   cols: readonly Col[],
   verb: number,
-  causal?: (granularity: "time" | "sequence", allowLookahead?: readonly string[]) => CausalCertificate,
+  causal?: (law: Extract<Law, { kind: "causal" }>) => CausalCertificate,
 ): Proof {
   const from = inputs[0] ?? NO_PROOF;
   const own = facts[0];
@@ -475,7 +490,7 @@ export function prove(
         laws.push(held.result);
         if (held.refused) refused ??= held.refused;
         if (held.set) more.push(held.set);
-        if (held.entry) rely(held.entry);
+        for (const entry of held.entries ?? []) rely(entry);
       }
       set = [...set, ...more];
       break;

@@ -114,6 +114,7 @@ export const pushIntoJoin: Rule = (filter, join, context) => {
     for (const name of context.names(join.right)) if (!join.on.includes(name)) outOfRight.set(left.has(name) ? name + join.rightSuffix : name, name);
   }
   if (join.knownAt) left.delete(join.knownAt[0]);
+  if (join.recordedAt) left.delete(join.recordedAt[0]);
   const push: { left: number[]; right: (readonly [number, Node])[] } = { left: [], right: [] };
   filter.predicates.forEach((predicate, i) => {
     const names = reads(predicate);
@@ -500,7 +501,7 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
     if (rules !== RULES) return filter;
     if (ch.kind === "asofJoin") return allowJoin ? pushedAsof(filter, here, ch, childAt, isCopy) : filter;
     if (ch.kind === "project") return pushedProject(filter, here, ch, childAt, isCopy, allowJoin);
-    if (ch.kind === "drop" || ch.kind === "rename" || (ch.kind === "expect" && canCascade(ch.source)) || (ch.kind === "annotate" && canCascade(ch.source) && (isCopy || !ch.roles.knownAt))) {
+    if (ch.kind === "drop" || ch.kind === "rename" || (ch.kind === "expect" && canCascade(ch.source)) || (ch.kind === "annotate" && canCascade(ch.source) && (isCopy || (!ch.roles.knownAt && !ch.roles.recordedAt)))) {
       const chWhere = origin.get(ch)?.at ?? childAt;
       const chOrigBelow = origin.get(ch)?.below;
       const subChildAt = childAtOf(ch, chWhere, "source", ch.source);
@@ -613,6 +614,7 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
 
         const lN = new Set(node.on), lM = new Set(node.on), rN = new Set(node.on), rM = new Set(node.on);
         if (node.knownAt) { lN.add(node.knownAt[0]); lM.add(node.knownAt[0]); rN.add(node.knownAt[1]); rM.add(node.knownAt[1]); }
+        if (node.recordedAt) { lN.add(node.recordedAt[0]); lM.add(node.recordedAt[0]); rN.add(node.recordedAt[1]); rM.add(node.recordedAt[1]); }
         for (const w of node.where) { addCols(w, [lN, lM], "left"); addCols(w, [rN, rM], "right"); }
         for (const c of own) if (lSet.has(c)) lN.add(c);
         for (const c of mustExist) if (lSet.has(c)) lM.add(c);
@@ -636,6 +638,7 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
         keepIfSmaller(i, own, all.length);
 
         const lN = new Set([...node.on, node.time[0]]), lM = new Set([...node.on, node.time[0]]);
+        if (node.recordedAt && "left" in node.recordedAt) { lN.add(node.recordedAt.left); lM.add(node.recordedAt.left); }
         for (const c of own) if (lSet.has(c)) lN.add(c);
         for (const c of mustExist) if (lSet.has(c)) lM.add(c);
 
@@ -644,6 +647,7 @@ export function rewrite(root: PlanNode, rules: readonly Rule[], context: Context
         const rN = canPruneR ? new Set([...node.on, node.time[1]]) : new Set(rNames);
         const rM = canPruneR ? new Set([...node.on, node.time[1]]) : new Set(rNames);
         if (canPruneR) {
+          if (node.recordedAt) { rN.add(node.recordedAt.right); rM.add(node.recordedAt.right); }
           if (Array.isArray(node.tieBreak)) for (const k of node.tieBreak) addCols(k.expr, [rN, rM], "right");
           if (node.validate) addCols(node.validate.valid, [rN, rM], "right");
           for (const c of rNames) if (!onSet.has(c)) {

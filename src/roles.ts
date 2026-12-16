@@ -29,6 +29,10 @@ export interface Facts {
   readonly bounded: boolean;
   /** A pick of the latest row folded the revisions of each key with nothing to hold them to an instant. It is the frame that is folded: a `knownAt` it has, or is given later, is `collapsed`. */
   readonly folded: boolean;
+  /** A filter beneath holds the `recordedAt` column to an instant, so picking the latest row folds no revision after it (§8.1). */
+  readonly boundedRecorded: boolean;
+  /** A pick of the latest row folded revisions along `recordedAt` without an upper bound on it (§8.1). */
+  readonly foldedRecorded: boolean;
   /** Columns pinned to a single constant value by an upstream filter (`eq` to literal or required param under `and`). */
   readonly pinned: ReadonlySet<string>;
   readonly dropped: Drops | null;
@@ -38,10 +42,10 @@ export interface Facts {
 
 const NO_ROLES: Roles = Object.freeze({});
 /** A frame with no roles: one over `tableRef`, which has no catalog to say any. */
-export const NONE: Facts = Object.freeze({ roles: NO_ROLES, inferred: new Set<string>(), bounded: false, folded: false, pinned: new Set<string>(), dropped: null, verb: 0 });
+export const NONE: Facts = Object.freeze({ roles: NO_ROLES, inferred: new Set<string>(), bounded: false, folded: false, boundedRecorded: false, foldedRecorded: false, pinned: new Set<string>(), dropped: null, verb: 0 });
 
 /** The order a frame's roles are written in: the contracts'. */
-const ORDER: readonly Key[] = ["entityKeys", "eventTime", "tieBreakSeq", "validInterval", "knownAt", "assumedLag", "measures", "dimensions", "identifiers", "lateness", "appendOnly", "uniqueOrder", "uniqueKeys"];
+const ORDER: readonly Key[] = ["entityKeys", "eventTime", "tieBreakSeq", "validInterval", "knownAt", "recordedAt", "assumedLag", "measures", "dimensions", "identifiers", "lateness", "appendOnly", "uniqueOrder", "uniqueKeys"];
 /** The roles that are about the event time: each goes when it goes. */
 const TIMED: readonly Key[] = ["tieBreakSeq", "assumedLag", "lateness", "uniqueOrder"];
 /**
@@ -147,7 +151,7 @@ const intervalCols = (v: Roles["validInterval"]): readonly string[] => (v === un
 /** Every column the roles name, for whoever holds them to a schema. */
 export function named(roles: Roles): string[] {
   const names = [...(roles.entityKeys ?? []), ...intervalCols(roles.validInterval)];
-  for (const one of [roles.eventTime, roles.tieBreakSeq, roles.knownAt?.column]) if (one !== undefined) names.push(one);
+  for (const one of [roles.eventTime, roles.tieBreakSeq, roles.knownAt?.column, roles.recordedAt?.column]) if (one !== undefined) names.push(one);
   for (const [column, measure] of roles.measures ?? []) names.push(column, ...beside(measure));
   for (const [column] of roles.dimensions ?? []) names.push(column);
   for (const [column] of roles.identifiers ?? []) names.push(column);
@@ -162,16 +166,18 @@ export function incoherent(roles: Roles): string | undefined {
   return undefined;
 }
 
-/** The roles in force, in their one order, `knownAt` marked as the frame is folded or not, and the one empty value where there are none. */
-function settle(out: Out, folded: boolean): Roles {
+/** The roles in force, in their one order, `knownAt`/`recordedAt` marked as folded or not, and the one empty value where there are none. */
+function settle(out: Out, folded: boolean, foldedRecorded: boolean): Roles {
   const roles: Record<string, unknown> = {};
   for (const key of ORDER) {
     const value = out[key];
     if (value === undefined || value === false || ((key === "measures" || key === "dimensions" || key === "identifiers") && !(value as readonly unknown[]).length)) continue;
-    const known = key === "knownAt" ? (value as NonNullable<Roles["knownAt"]>) : undefined;
-    roles[key] = !known || !!known.collapsed === folded
+    const isClock = key === "knownAt" || key === "recordedAt";
+    const clock = isClock ? (value as NonNullable<Roles["knownAt"]>) : undefined;
+    const isFolded = key === "recordedAt" ? foldedRecorded : folded;
+    roles[key] = !clock || !!clock.collapsed === isFolded
       ? value
-      : Object.freeze({ column: known.column, ...(known.offset ? { offset: known.offset } : {}), ...(folded ? { collapsed: true as const } : {}) });
+      : Object.freeze({ column: clock.column, ...(clock.offset ? { offset: clock.offset } : {}), ...(isFolded ? { collapsed: true as const } : {}) });
   }
   return Object.keys(roles).length ? (Object.freeze(roles) as Roles) : NO_ROLES;
 }
@@ -185,9 +191,21 @@ const after = (
   bounded = from.bounded,
   folded = from.folded,
   pinned: ReadonlySet<string> = from.pinned,
+  boundedRecorded = from.boundedRecorded,
+  foldedRecorded = from.foldedRecorded,
 ): Facts => {
-  const roles = settle(out, folded);
-  return { roles, inferred, bounded: bounded && roles.knownAt !== undefined && roles.knownAt.offset === undefined, folded, pinned, dropped: drops.length ? { before: from.dropped, here: drops } : from.dropped, verb };
+  const roles = settle(out, folded, foldedRecorded);
+  return {
+    roles,
+    inferred,
+    bounded: bounded && roles.knownAt !== undefined && roles.knownAt.offset === undefined,
+    folded,
+    boundedRecorded: boundedRecorded && roles.recordedAt !== undefined && roles.recordedAt.offset === undefined,
+    foldedRecorded,
+    pinned,
+    dropped: drops.length ? { before: from.dropped, here: drops } : from.dropped,
+    verb,
+  };
 };
 
 /**
@@ -228,7 +246,18 @@ function declare(base: Facts, roles: Roles, verb: number): Facts {
   };
   if (roles.eventTime !== undefined && before.eventTime !== undefined && roles.eventTime !== before.eventTime) for (const key of TIMED) again(key, "eventTime");
   if (roles.entityKeys && before.entityKeys && canonicalText(roles.entityKeys) !== canonicalText(before.entityKeys)) for (const key of IDENTIFY) again(key, "entityKeys");
-  return after(base, verb, out, inferred, drops, base.bounded && out.knownAt?.column === before.knownAt?.column && !out.knownAt?.offset, base.folded || roles.knownAt?.collapsed === true);
+  return after(
+    base,
+    verb,
+    out,
+    inferred,
+    drops,
+    base.bounded && out.knownAt?.column === before.knownAt?.column && !out.knownAt?.offset,
+    base.folded || roles.knownAt?.collapsed === true,
+    base.pinned,
+    base.boundedRecorded && out.recordedAt?.column === before.recordedAt?.column && !out.recordedAt?.offset,
+    base.foldedRecorded || roles.recordedAt?.collapsed === true,
+  );
 }
 
 /** The roles of a table of a catalog: the annotated ones over the inferred ones, and each overlay over those, in turn (§8, §8.5). */
@@ -242,13 +271,13 @@ export function scanned(table: TableRoles, overlays: readonly Roles[] = []): Fac
   return Object.freeze([table.annotated, ...overlays].reduce<Facts>((facts, roles) => declare(facts, roles, 0), { ...inferred, inferred: all }));
 }
 
-/** Role propagation for a `FINAL` scan (spec §8.1, decision 0136): drops `appendOnly` and `lateness` and marks `knownAt` collapsed. */
+/** Role propagation for a `FINAL` scan (spec §8.1, decision 0136): drops `appendOnly` and `lateness` and marks `knownAt`/`recordedAt` collapsed. */
 export function finalized(from: Facts): Facts {
-  if (from.roles === NO_ROLES && from.pinned.size === 0) return { ...from, folded: true };
+  if (from.roles === NO_ROLES && from.pinned.size === 0) return { ...from, folded: true, foldedRecorded: true };
   const out: Out = { ...from.roles };
   const drops = ARRIVING.filter((key) => out[key]).map((key) => lost(key, 0, "FINAL collapses replacement/mutated rows at read time."));
   for (const key of ARRIVING) delete out[key];
-  return after(from, 0, out, from.inferred, drops, from.bounded, true);
+  return after(from, 0, out, from.inferred, drops, from.bounded, true, from.pinned, from.boundedRecorded, true);
 }
 
 /**
@@ -287,6 +316,7 @@ function carry(from: Facts, verb: number, to: (column: string, role: Key) => str
     (made) => (Array.isArray(roles.validInterval) ? Object.freeze([made[0]!, made[1]!] as const) : Object.freeze({ ...(roles.validInterval as Exclude<NonNullable<Roles["validInterval"]>, readonly [string, string]>), column: made[0]! })),
   );
   one("knownAt", roles.knownAt && [roles.knownAt.column], ([made]) => Object.freeze({ ...roles.knownAt!, column: made! }));
+  one("recordedAt", roles.recordedAt && [roles.recordedAt.column], ([made]) => Object.freeze({ ...roles.recordedAt!, column: made! }));
   for (const key of ["assumedLag", "lateness", "appendOnly", "uniqueOrder", "uniqueKeys"] as const) if (roles[key] !== undefined && !skip.includes(key)) (out as Record<string, unknown>)[key] = roles[key];
   for (const key of ["measures", "dimensions", "identifiers"] as const) {
     if (skip.includes(key) || !roles[key]) continue;
@@ -482,8 +512,8 @@ function aggregate(node: Extract<PlanNode, { kind: "aggregate" }>, from: Facts, 
   const { out, inferred, drops } = carry(
     from,
     verb,
-    (column, role) => (role === "eventTime" && bucket !== undefined ? bucket : kept.get(column) ?? (role === "eventTime" || role === "knownAt" ? latest(node.measures, column) : undefined)),
-    (column, role) => (role === "eventTime" || role === "knownAt" ? `${quote(column)} is neither a group key nor aggregated with max().` : `${quote(column)} is not a group key.`),
+    (column, role) => (role === "eventTime" && bucket !== undefined ? bucket : kept.get(column) ?? (role === "eventTime" || role === "knownAt" || role === "recordedAt" ? latest(node.measures, column) : undefined)),
+    (column, role) => (role === "eventTime" || role === "knownAt" || role === "recordedAt" ? `${quote(column)} is neither a group key nor aggregated with max().` : `${quote(column)} is not a group key.`),
     bucket !== undefined ? ["measures", "validInterval"] : ["measures"],
   );
   // A resample makes its bucket the event time and validInterval, and the bucket end its knownAt where the input had none (decision 0085, §8.1).
@@ -608,7 +638,7 @@ function project(node: Extract<PlanNode, { kind: "project" }>, from: Facts, verb
 const sameVal = (a: unknown, b: unknown): boolean => canonicalText(a ?? null) === canonicalText(b ?? null);
 const knownKey = (k: Roles["knownAt"]): unknown => (k ? [k.column, k.offset ?? null] : undefined);
 const clockCol = (k: Key, r: Roles): string | undefined =>
-  k === "knownAt" ? r.knownAt?.column : k === "eventTime" || k === "tieBreakSeq" ? (r[k] as string | undefined) : k === "validInterval" && r.validInterval && !Array.isArray(r.validInterval) ? (r.validInterval as { readonly column: string }).column : undefined;
+  k === "knownAt" ? r.knownAt?.column : k === "recordedAt" ? r.recordedAt?.column : k === "eventTime" || k === "tieBreakSeq" ? (r[k] as string | undefined) : k === "validInterval" && r.validInterval && !Array.isArray(r.validInterval) ? (r.validInterval as { readonly column: string }).column : undefined;
 const clockCols = (k: Key, r: Roles): readonly string[] => {
   const v = r[k];
   if (v === undefined) return [];
@@ -632,9 +662,23 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
   const go = (key: Key, reason: string): void => {
     if (out[key] === undefined) return;
     delete out[key];
-    drops.push(lost(key, verb, reason, key === "knownAt" ? left.roles.knownAt!.column : key === "tieBreakSeq" ? left.roles.tieBreakSeq : undefined));
+    drops.push(
+      lost(
+        key,
+        verb,
+        reason,
+        key === "knownAt"
+          ? left.roles.knownAt!.column
+          : key === "recordedAt"
+            ? left.roles.recordedAt!.column
+            : key === "tieBreakSeq"
+              ? left.roles.tieBreakSeq
+              : undefined,
+      ),
+    );
   };
   const later = node.kind === "join" && node.knownAt !== undefined;
+  const recLater = node.kind === "join" && node.recordedAt !== undefined;
   const again = { left: !asof && !none && !once && node.expect !== "1:1" && node.expect !== "m:1", right: asof || (node.expect !== "1:1" && node.expect !== "1:m") };
   if (!asof && node.how === "full") {
     const onSet = new Set(node.on);
@@ -646,7 +690,10 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
       if (k === "measures" || k === "dimensions" || k === "identifiers") continue;
       const [lv, rv] = [left.roles[k], right.roles[k]];
       if (lv === undefined && rv === undefined) continue;
-      const agree = k === "knownAt" ? sameVal(knownKey(left.roles.knownAt), knownKey(right.roles.knownAt)) : sameVal(lv, rv);
+      const agree =
+        k === "knownAt" || k === "recordedAt"
+          ? sameVal(knownKey(left.roles[k]), knownKey(right.roles[k]))
+          : sameVal(lv, rv);
       if (!IDENTIFY.includes(k) && !(ARRIVING as readonly Key[]).includes(k) && lv !== undefined && rv !== undefined && agree && clockCols(k, left.roles).every((c) => onSet.has(c)) && (k !== "assumedLag" || fOut.eventTime !== undefined)) {
         (fOut as Record<string, unknown>)[k] = lv;
         if (left.inferred.has(k) && right.inferred.has(k)) fInf.add(k);
@@ -684,9 +731,12 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
       }
       (fOut as Record<string, unknown>)[kind] = listOf(kept);
     }
-    return after(left, verb, fOut, fInf, fDrops, left.bounded && right.bounded, left.folded || right.folded, new Set());
+    return after(left, verb, fOut, fInf, fDrops, left.bounded && right.bounded, left.folded || right.folded, new Set(), left.boundedRecorded && right.boundedRecorded, left.foldedRecorded || right.foldedRecorded);
   }
   if ((right.roles.knownAt || right.roles.assumedLag) && node.how !== "anti") for (const key of ["knownAt", "assumedLag"] as const) if (!(later && key === "knownAt")) go(key, "Both sides declare row availability; the joined row is available at the later of the two timestamps, which neither single column represents.");
+  if (right.roles.recordedAt && node.how !== "anti" && !recLater) {
+    go("recordedAt", "Both sides declare recording timestamps; the joined row is recorded at the later of the two timestamps, which neither single column represents.");
+  }
   go("lateness", "New rows arriving on the right side can add or modify joined rows for any eventTime.");
   if (again.left) for (const key of IDENTIFY) go(key, "Join may duplicate left-side rows.");
   const counted = (side: "left" | "right", list: Roles["measures"]): readonly (readonly [string, Measure])[] | undefined =>
@@ -740,7 +790,18 @@ function join(node: Extract<PlanNode, { kind: "join" | "asofJoin" }>, left: Fact
       if (mapped !== undefined) nextPinned.add(mapped);
     }
   }
-  return after(left, verb, out, inferred, drops, left.bounded && (!later || right.bounded), left.folded || right.folded, nextPinned);
+  return after(
+    left,
+    verb,
+    out,
+    inferred,
+    drops,
+    left.bounded && (!later || right.bounded),
+    left.folded || right.folded,
+    nextPinned,
+    left.boundedRecorded && (!recLater || right.boundedRecorded),
+    left.foldedRecorded || right.foldedRecorded,
+  );
 }
 
 /** The roles of a union: each where every input has it, and the same (§8.1). */
@@ -765,9 +826,10 @@ function union(inputs: readonly Facts[], verb: number): Facts {
       continue;
     }
     if (inputs.every((input) => input.roles[key] === undefined)) continue;
-    const value = key === "knownAt" ? knownKey(first.roles.knownAt) : first.roles[key];
+    const isClock = key === "knownAt" || key === "recordedAt";
+    const value = isClock ? knownKey(first.roles[key]) : first.roles[key];
     const twice = IDENTIFY.includes(key);
-    if (twice || !rest.every((input) => sameVal(key === "knownAt" ? knownKey(input.roles.knownAt) : input.roles[key], value))) {
+    if (twice || !rest.every((input) => sameVal(isClock ? knownKey(input.roles[key]) : input.roles[key], value))) {
       const held = inputs.find((input) => input.roles[key] !== undefined)!.roles;
       drops.push(lost(key, verb, twice ? "Union inputs may contain duplicate rows across branches." : differ, clockCol(key, held)));
     } else {
@@ -780,7 +842,18 @@ function union(inputs: readonly Facts[], verb: number): Facts {
     drops.push(lost(key, verb, "Requires eventTime, which is not present in the union result.", key === "tieBreakSeq" ? out.tieBreakSeq : undefined));
     delete out[key];
   }
-  return after(first, verb, out, inferred, drops, inputs.every((input) => input.bounded), inputs.some((input) => input.folded), new Set());
+  return after(
+    first,
+    verb,
+    out,
+    inferred,
+    drops,
+    inputs.every((input) => input.bounded),
+    inputs.some((input) => input.folded),
+    new Set(),
+    inputs.every((input) => input.boundedRecorded),
+    inputs.some((input) => input.foldedRecorded),
+  );
 }
 
 /**
@@ -793,23 +866,35 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
   const from = inputs[0]!;
   const verb = from.verb + 1;
   // Nothing in, nothing out: only a declaration, filter (which can pin columns), and bucket make facts where there were none. A frame with no role is
-  // folded all the same by a pick of the latest row, for the `knownAt` it may be given later.
+  // folded all the same by a pick of the latest row, for the `knownAt` / `recordedAt` it may be given later.
   if (inputs.every((input) => input.roles === NO_ROLES && input.pinned.size === 0) && node.kind !== "annotate" && node.kind !== "filter" && !(node.kind === "aggregate" && node.bucket)) {
-    return { ...from, folded: node.kind === "latestBy" || inputs.some((input) => input.folded), verb };
+    return {
+      ...from,
+      folded: node.kind === "latestBy" || inputs.some((input) => input.folded),
+      foldedRecorded: node.kind === "latestBy" || inputs.some((input) => input.foldedRecorded),
+      verb,
+    };
   }
   /** Without `appendOnly` and `lateness`, where a verb can change or remove a row of any event time as rows arrive; folded too, where it folds. */
-  const without = (reason: string, folded = from.folded): Facts => {
+  const without = (reason: string, folded = from.folded, foldedRecorded = from.foldedRecorded): Facts => {
     const out: Out = { ...from.roles };
     const drops = ARRIVING.filter((key) => out[key]).map((key) => lost(key, verb, reason));
     for (const key of ARRIVING) delete out[key];
-    return after(from, verb, out, from.inferred, drops, from.bounded, folded);
+    return after(from, verb, out, from.inferred, drops, from.bounded, folded, from.pinned, from.boundedRecorded, foldedRecorded);
   };
   switch (node.kind) {
     case "filter": {
       const known = from.roles.knownAt && !from.roles.knownAt.offset ? from.roles.knownAt.column : undefined;
+      const rec = from.roles.recordedAt && !from.roles.recordedAt.offset ? from.roles.recordedAt.column : undefined;
       const pinned = new Set(from.pinned);
       for (const predicate of node.predicates) collectPinned(predicate, pinned);
-      return { ...from, bounded: from.bounded || (known !== undefined && node.predicates.some((predicate) => bounds(predicate, known))), pinned, verb };
+      return {
+        ...from,
+        bounded: from.bounded || (known !== undefined && node.predicates.some((predicate) => bounds(predicate, known))),
+        boundedRecorded: from.boundedRecorded || (rec !== undefined && node.predicates.some((predicate) => bounds(predicate, rec))),
+        pinned,
+        verb,
+      };
     }
     case "project":
       return project(node, from, verb);
@@ -832,7 +917,11 @@ export function step(node: PlanNode, inputs: readonly Facts[], taken: (name: str
       return without("limit()/limitBy() can evict existing rows as new rows arrive.");
     case "latestBy":
       // The latest row of each key, and so of every revision of it, unless a filter beneath held them to an instant (§8.1).
-      return without("latestBy() replaces the selected row for a key as newer rows arrive.", from.folded || !(from.roles.knownAt && from.bounded));
+      return without(
+        "latestBy() replaces the selected row for a key as newer rows arrive.",
+        from.folded || !(from.roles.knownAt && from.bounded),
+        from.foldedRecorded || !(from.roles.recordedAt && from.boundedRecorded),
+      );
     case "distinct": {
       // A row of the result stands for every row equal to it, so a column that added up no longer does. A level and a ratio are what they were.
       const measures = from.roles.measures ?? [];
