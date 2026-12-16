@@ -2604,6 +2604,126 @@ test("§5.1, §8.4 [fixture]: toLocal() executes scalar subquery() with server p
   assert.equal(codeOf(() => localAcct.assign(() => ({ arr: subquery(localAcct.select("tags").limit(1)) }))), "E-CAPABILITY");
 });
 
+test("O-5 [fixture]: exact quantile/median on Decimal(18, 2), Decimal(18, 8), and Decimal(38, 8) matches ClickHouse across agg, where, distinct, over, cum, roll, and empty/all-NULL groups", async () => {
+  db.exec(`DROP TABLE IF EXISTS default.local_dec_quantile`);
+  db.exec(`DROP TABLE IF EXISTS default.local_dec_quantile_empty`);
+  db.exec(`
+    CREATE TABLE default.local_dec_quantile (
+      id UInt32,
+      grp String,
+      ts DateTime('UTC'),
+      nav Nullable(Decimal(18, 2)),
+      fair_value_usd Decimal(18, 2),
+      accuracy_distance Nullable(Decimal(18, 8)),
+      wide_dec Decimal(38, 8)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    CREATE TABLE default.local_dec_quantile_empty (
+      id UInt32,
+      grp String,
+      ts DateTime('UTC'),
+      nav Nullable(Decimal(18, 2)),
+      fair_value_usd Decimal(18, 2),
+      accuracy_distance Nullable(Decimal(18, 8)),
+      wide_dec Decimal(38, 8)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.local_dec_quantile VALUES
+      (1, 'A', '2026-01-01 00:00:00', 10.25,  100.00, 0.00000001, 0.00000000),
+      (2, 'A', '2026-01-02 00:00:00', 10.25,  100.00, 0.00000001, 9007199254740992.00000001),
+      (3, 'A', '2026-01-03 00:00:00', 20.50,  200.50, 0.00000003, 9007199254740992.00000002),
+      (4, 'A', '2026-01-04 00:00:00', 40.75,  400.75, 0.00000007, 100.00000005),
+      (5, 'A', '2026-01-05 00:00:00', NULL,   500.00, NULL,       100.00000005),
+      (6, 'B', '2026-01-01 00:00:00', NULL,  -12.50,  NULL,       -5.00000000),
+      (7, 'B', '2026-01-02 00:00:00', NULL,   37.50,  NULL,        5.00000000)
+  `);
+
+  const conn = await getDiffConn();
+  const decSchema = {
+    id: t.UInt32,
+    grp: t.String,
+    ts: t.DateTime("UTC"),
+    nav: t.Nullable(t.Decimal(18, 2)),
+    fair_value_usd: t.Decimal(18, 2),
+    accuracy_distance: t.Nullable(t.Decimal(18, 8)),
+    wide_dec: t.Decimal(38, 8),
+  };
+  const Q = tableRef("default", "local_dec_quantile", decSchema).withRoles({ entityKeys: ["id"], uniqueKeys: true });
+  const QE = tableRef("default", "local_dec_quantile_empty", decSchema);
+  const localQ = toLocal(await conn.attach(Q).collect());
+  const localQE = toLocal(await conn.attach(QE).collect());
+
+  const runBoth = async (buildQ: (frame: any) => any) => {
+    const serverRows = [...(await conn.attach(buildQ(Q)).collect()).rows()].map((r) => ({ ...r }));
+    const localRows = [...buildQ(localQ).collect().rows()].map((r) => ({ ...r }));
+    assert.deepEqual(localRows, serverRows);
+  };
+
+  const runEmptyBoth = async (buildQ: (frame: any) => any) => {
+    const serverRows = [...(await conn.attach(buildQ(QE)).collect()).rows()].map((r) => ({ ...r }));
+    const localRows = [...buildQ(localQE).collect().rows()].map((r) => ({ ...r }));
+    assert.deepEqual(localRows, serverRows);
+  };
+
+  // Keyless aggregate across Decimal(18, 2), Decimal(18, 8), and Decimal(38, 8).
+  await runBoth((f) =>
+    f.agg((r: any) => ({
+      nav_med: r.nav.median(),
+      nav_q25: r.nav.quantile(0.25),
+      fv_q95: r.fair_value_usd.quantile(0.95),
+      acc_med: r.accuracy_distance.median(),
+      acc_q25: r.accuracy_distance.quantile(0.25),
+      acc_dist_med: r.accuracy_distance.median().distinct(),
+      wide_med: r.wide_dec.median(),
+    })),
+  );
+
+  // Empty table returns NULL for Decimal quantile/median.
+  await runEmptyBoth((f) =>
+    f.agg((r: any) => ({
+      nav_med: r.nav.median(),
+      fv_q25: r.fair_value_usd.quantile(0.25),
+      acc_q95: r.accuracy_distance.quantile(0.95),
+      wide_med: r.wide_dec.median(),
+    })),
+  );
+
+  // Grouped aggregate with .where(), .distinct(), false predicate, >2^53 Decimal(38, 8) distinct preservation, and all-NULL group 'B'.
+  await runBoth((f) =>
+    f
+      .groupBy("grp")
+      .agg((r: any) => ({
+        nav_med: r.nav.median(),
+        nav_dist: r.nav.median().distinct(),
+        nav_gt15: r.nav.quantile(0.25).where(r.nav.gt(15)),
+        nav_none: r.nav.median().where(lit(false, t.Bool)),
+        fv_med: r.fair_value_usd.median(),
+        acc_q95: r.accuracy_distance.quantile(0.95),
+        acc_dist: r.accuracy_distance.quantile(0.25).distinct(),
+        wide_dist_med: r.wide_dec.median().where(r.id.le(3)).distinct(),
+      }))
+      .sortBy("grp"),
+  );
+
+  // Windowed quantile / median across .over({ by }), .cum(), .roll({ rows }), and .roll({ window }).
+  await runBoth((f) =>
+    f
+      .assign((r: any) => ({
+        win_nav_med: r.nav.median().over({ by: r.grp }),
+        win_acc_q25: r.accuracy_distance.quantile(0.25).distinct().over({ by: r.grp }),
+        win_fv_q95: r.fair_value_usd.quantile(0.95).where(r.fair_value_usd.gt(0)).over({ by: r.grp }),
+        cum_nav_med: r.nav.median().distinct().cum({ by: r.grp, orderBy: r.id }),
+        roll_fv_med: r.fair_value_usd.median().roll({ rows: 2, by: r.grp, orderBy: r.id }),
+        roll_time_acc: r.accuracy_distance.median().roll({ window: "2d", on: r.ts, by: r.grp }),
+      }))
+      .select("id", "grp", "win_nav_med", "win_acc_q25", "win_fv_q95", "cum_nav_med", "roll_fv_med", "roll_time_acc")
+      .sortBy("id"),
+  );
+});
+
+
 
 
 

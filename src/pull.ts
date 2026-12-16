@@ -24,6 +24,7 @@ import { inferRoles } from "./infer.ts";
 import { ANY_ROLES, FIXED, MAX_DEPTH, MAX_NODES, TABLES, among, flag, name, readOverlays, readRoles, shape, text, walk, type Type } from "./load.ts";
 import type { RType } from "./types.ts";
 import { canonical } from "./value.ts";
+import { OPEN, after, closing, collectRmvTargets, isPunct, isViewEngine, isWord, parseViewMeta, parts, tokens, viewKindOf, type Token } from "./viewmeta.ts";
 
 // ---- the statements ------------------------------------------------------------
 //
@@ -70,126 +71,7 @@ export interface Pulled {
 
 // ---- SQL as tokens (from experiments/E6/parse.mjs) -----------------------------------
 
-interface Token {
-  readonly kind: "word" | "quoted" | "string" | "number" | "punct";
-  /** The source slice. */
-  readonly text: string;
-  /** The decoded name or string. */
-  readonly value: string;
-  readonly from: number;
-  readonly to: number;
-}
-
-const OPERATORS = ["<=>", "<=", ">=", "!=", "<>", "==", "::", "||", "->"];
-const ESCAPES: Readonly<Record<string, string>> = { n: "\n", t: "\t", r: "\r", "0": "\0", b: "\b", f: "\f", a: "\x07", v: "\v", e: "\x1b" };
-
-/** SQL text as tokens. Throws on an unterminated quote, a comment or a character it does not know. */
-export function tokens(sql: string): Token[] {
-  const out: Token[] = [];
-  let i = 0;
-  while (i < sql.length) {
-    const c = sql[i]!;
-    if (/\s/.test(c)) {
-      i++;
-      continue;
-    }
-    const from = i;
-    if (c === "'" || c === "`" || c === '"') {
-      let value = "";
-      i++;
-      for (;;) {
-        if (i >= sql.length) throw new Error(`unterminated ${c} at ${from}`);
-        const d = sql[i]!;
-        if (d === "\\") {
-          const e = sql[i + 1];
-          if (e === undefined) throw new Error(`unterminated ${c} at ${from}`);
-          if (e === "x") {
-            const hex = sql.slice(i + 2, i + 4);
-            if (!/^[0-9a-fA-F]{2}$/.test(hex)) throw new Error(`bad \\x escape at ${i}`);
-            value += String.fromCharCode(parseInt(hex, 16));
-            i += 4;
-          } else {
-            value += ESCAPES[e] ?? e;
-            i += 2;
-          }
-        } else if (d === c) {
-          if (sql[i + 1] === c) {
-            value += c;
-            i += 2;
-          } else {
-            i++;
-            break;
-          }
-        } else {
-          value += d;
-          i++;
-        }
-      }
-      out.push({ kind: c === "'" ? "string" : "quoted", text: sql.slice(from, i), value, from, to: i });
-      continue;
-    }
-    if ((c === "-" && sql[i + 1] === "-") || (c === "/" && sql[i + 1] === "*")) throw new Error(`comment at ${from}`);
-    const number = /^(?:0[xX][0-9a-fA-F]+|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)/.exec(sql.slice(i));
-    if (number && !/[A-Za-z_]/.test(sql[i + number[0].length] ?? "")) {
-      i += number[0].length;
-      out.push({ kind: "number", text: number[0], value: number[0], from, to: i });
-      continue;
-    }
-    const word = /^[\p{L}_$][\p{L}\p{N}_$]*/u.exec(sql.slice(i));
-    if (word) {
-      i += word[0].length;
-      out.push({ kind: "word", text: word[0], value: word[0], from, to: i });
-      continue;
-    }
-    if (number) throw new Error(`number runs into a name at ${from}`);
-    const op = OPERATORS.find((o) => sql.startsWith(o, i));
-    if (op) i += op.length;
-    else if ("()[]{},.;=<>+-*/%?:!@^|&~".includes(c)) i++;
-    else throw new Error(`unexpected character ${JSON.stringify(c)} at ${from}`);
-    out.push({ kind: "punct", text: sql.slice(from, i), value: sql.slice(from, i), from, to: i });
-  }
-  return out;
-}
-
-const isWord = (token: Token | undefined, word: string): boolean => token?.kind === "word" && token.text.toUpperCase() === word;
-const isPunct = (token: Token | undefined, text: string): boolean => token?.kind === "punct" && token.text === text;
-const OPEN: Readonly<Record<string, string>> = { "(": ")", "[": "]", "{": "}" };
-
-/** The index of the bracket that closes the one at `at`. Throws when there is none. */
-function closing(list: readonly Token[], at: number): number {
-  const stack: string[] = [];
-  for (let i = at; i < list.length; i++) {
-    const token = list[i]!;
-    if (token.kind !== "punct") continue;
-    if (OPEN[token.text]) stack.push(OPEN[token.text]!);
-    else if (token.text === ")" || token.text === "]" || token.text === "}") {
-      if (stack.pop() !== token.text) throw new Error(`unbalanced ${token.text} at ${token.from}`);
-      if (stack.length === 0) return i;
-    }
-  }
-  throw new Error(`unclosed ${list[at]!.text} at ${list[at]!.from}`);
-}
-
-/** The index after the token at `at`, or after the bracket it opens. */
-const after = (list: readonly Token[], at: number): number => (list[at]!.kind === "punct" && OPEN[list[at]!.text] ? closing(list, at) + 1 : at + 1);
-
-/** The parts of a list between its commas, each as the tokens it holds: brackets are not looked into. */
-function parts(list: readonly Token[], from = 0, to = list.length): Token[][] {
-  const out: Token[][] = [];
-  let start = from;
-  for (let i = from; i <= to; i++) {
-    const token = list[i];
-    if (i < to && token!.kind === "punct" && OPEN[token!.text]) {
-      i = closing(list, i);
-      continue;
-    }
-    if (i === to || isPunct(token, ",")) {
-      out.push(list.slice(start, i));
-      start = i + 1;
-    }
-  }
-  return out;
-}
+export { parseViewMeta as viewMetaOf, tokens };
 
 // ---- constraints out of a table definition ----------------------------------------
 
@@ -1049,6 +931,14 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
   const semantics = new Map((pulled.semantics ?? []).map((overlay) => [`${JSON.stringify(overlay.database)}.${JSON.stringify(overlay.table)}`, overlay]));
   const used = new Set<string>();
   const dictionaries: DictionaryInfo[] = [];
+  const { viewMetaByKey, rmvByTarget } = collectRmvTargets(
+    pulled.tables.map((row) => ({
+      database: need(row, "database"),
+      table: need(row, "name"),
+      engine: row["engine"] ?? "",
+      definition: row["definition"],
+    })),
+  );
   const tables = pulled.tables.flatMap((row): TableInfo[] => {
     const [database, table] = [need(row, "database"), need(row, "name")];
     if (row["engine"] === "Dictionary") {
@@ -1099,6 +989,11 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
     const partitionKey = shownKeyExpr(row["partition_key"], namesHidden);
     const samplingKey = shownKeyExpr(row["sampling_key"], namesHidden);
     const inferred = inferRoles(engine, sortingKey, partitionKey, columns, row["definition"]);
+    const rawKey = `${database}\0${table}`;
+    const isView = isViewEngine(engine);
+    const viewMeta = isView ? viewMetaByKey.get(rawKey) : undefined;
+    const viewKind = isView ? viewKindOf(engine, Boolean(viewMeta?.refresh)) : undefined;
+    const rmvSourceView = rmvByTarget.get(rawKey);
     return [{
       database,
       table,
@@ -1114,6 +1009,10 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
       roles: { inferred, annotated },
       ...(projections.length ? { projections } : {}),
       ...(skipIndexes.length ? { skipIndexes } : {}),
+      ...(isView ? { isView: true } : {}),
+      ...(viewKind ? { viewKind } : {}),
+      ...(viewMeta ? { viewMeta } : {}),
+      ...(rmvSourceView ? { rmvSourceView } : {}),
       ...(sem?.measures?.length ? { measures: sem.measures } : {}),
       ...(sem?.dimensions?.length ? { dimensions: sem.dimensions } : {}),
       ...(sem?.relations?.length ? { relations: sem.relations } : {}),
@@ -1249,6 +1148,39 @@ function tableJsDoc(table: TableInfo): string {
   const rows = formatRowCount(table.rows);
   if (rows) header.push(rows);
   const lines = [header.join(" · ")];
+  if (table.isView) {
+    const meta = table.viewMeta;
+    const refresh = meta?.refresh;
+    const targetText = meta?.target ? `${meta.target.database}.${meta.target.table}` : "";
+    if (table.viewKind === "refreshable") {
+      const cadence = refresh ? `${refresh.mode.toUpperCase()} ${refresh.interval}` : "";
+      const head = [cadence, refresh?.append ? "APPEND" : ""].filter(Boolean).join(", ");
+      const detail = [head, targetText ? `-> ${targetText}` : ""].filter(Boolean).join(" ");
+      lines.push(escapeJsDocInline(detail ? `Refreshable Materialized View (${detail})` : "Refreshable Materialized View"));
+    } else if (table.viewKind === "materialized") {
+      lines.push(escapeJsDocInline(targetText ? `Materialized View (-> ${targetText})` : "Materialized View"));
+    } else if (table.viewKind === "live") {
+      lines.push("Live View");
+    } else if (table.viewKind === "window") {
+      lines.push(escapeJsDocInline(targetText ? `Window View (-> ${targetText})` : "Window View"));
+    } else {
+      lines.push("View");
+    }
+    if (meta?.sources?.length) {
+      lines.push(`Sources: ${meta.sources.map((s) => escapeJsDocInline(`${s.database}.${s.table}`)).join(", ")}`);
+    }
+    if (refresh?.dependsOn?.length) {
+      lines.push(`Depends on: ${refresh.dependsOn.map((d) => escapeJsDocInline(`${d.database}.${d.table}`)).join(", ")}`);
+    }
+  }
+  if (table.rmvSourceView) {
+    const rmv = table.rmvSourceView;
+    const detail = [rmv.cadence, rmv.append ? "APPEND" : ""].filter(Boolean).join(", ");
+    lines.push(`Populated by RMV ${escapeJsDocInline(`${rmv.database}.${rmv.view}`)}${detail ? ` (${escapeJsDocInline(detail)})` : ""}`);
+    if (rmv.sources?.length) {
+      lines.push(`RMV sources: ${rmv.sources.map((s) => escapeJsDocInline(`${s.database}.${s.table}`)).join(", ")}`);
+    }
+  }
   if (table.sortingKey.length) lines.push(`Sorting key: (${table.sortingKey.map(escapeJsDocInline).join(", ")})`);
   if (table.partitionKey) lines.push(`Partition key: ${escapeJsDocInline(table.partitionKey)}`);
   if (table.projections?.length) {

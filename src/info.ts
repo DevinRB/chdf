@@ -5,7 +5,7 @@
 // keeps the catalog column it came from, and with it that column's comment, key flags and domain. A computed column has none,
 // and the domain of its type.
 
-import type { CatalogInfo, CatalogSnapshot, ColumnOrigin, Domain, Field, FieldRole, FrameInfo, Observations, Roles } from "../spec/contracts.ts";
+import type { CatalogInfo, CatalogSnapshot, ColumnOrigin, Domain, Field, FieldRole, FrameInfo, FrameSourceInfo, Observations, Roles } from "../spec/contracts.ts";
 import { INSPECT } from "./format.ts";
 import { describeInferred } from "./infer.ts";
 import type { PlanNode } from "./plan.ts";
@@ -168,10 +168,99 @@ export function tabled(head: readonly string[], rows: readonly (readonly string[
   return [head, ...rows].map((row) => row.map((cell, i) => cell.padEnd(widths[i]!)).join("  ").trimEnd()).join("\n");
 }
 
+function collectFrameSources(root: PlanNode, sources: ReadonlyMap<string, readonly Col[]>): readonly FrameSourceInfo[] | undefined {
+  const stack: unknown[] = [root];
+  const seen = new Set<string>();
+  const out: FrameSourceInfo[] = [];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (cur === null || typeof cur !== "object") continue;
+    if (Array.isArray(cur)) {
+      for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i]);
+      continue;
+    }
+    const node = cur as Record<string, unknown>;
+    if (node["kind"] === "scan" && typeof node["database"] === "string" && typeof node["table"] === "string") {
+      const key = sourceKey(node["database"], node["table"]);
+      if (!seen.has(key)) {
+        seen.add(key);
+        const cols = sources.get(key);
+        const meta = cols && described.get(cols);
+        if (meta) {
+          out.push(Object.freeze({
+            database: meta.database,
+            table: meta.table,
+            engine: meta.engine,
+            ...(meta.isView ? { isView: true } : {}),
+            ...(meta.viewKind ? { viewKind: meta.viewKind } : {}),
+            ...(meta.rmvSourceView ? { rmvSourceView: meta.rmvSourceView } : {}),
+          }));
+        }
+      }
+      continue;
+    }
+    const vals = Object.values(node);
+    for (let i = vals.length - 1; i >= 0; i--) {
+      const v = vals[i];
+      if (v !== null && typeof v === "object") stack.push(v);
+    }
+  }
+  return out.length ? Object.freeze(out) : undefined;
+}
+
+function formatFrameSourceLine(source: FrameSourceInfo): string {
+  const parts: string[] = [];
+  if (source.isView) {
+    const label = source.viewKind === "refreshable" ? "refreshable MV"
+      : source.viewKind === "materialized" ? "materialized view"
+      : source.viewKind === "live" ? "live view"
+      : source.viewKind === "window" ? "window view"
+      : "view";
+    parts.push(label);
+  } else {
+    parts.push(source.engine);
+  }
+  if (source.rmvSourceView) {
+    const rmv = source.rmvSourceView;
+    const detail = [rmv.cadence, rmv.append ? "APPEND" : ""].filter(Boolean).join(", ");
+    parts.push(`populated by RMV ${rmv.database}.${rmv.view}${detail ? ` (${detail})` : ""}`);
+  }
+  return `  ${source.database}.${source.table} (${parts.join("; ")})`;
+}
+
+function formatCatalogViewLine(table: Described): string {
+  const tags: string[] = [];
+  if (table.isView) {
+    const meta = table.viewMeta;
+    const target = meta?.target ? ` -> ${meta.target.database}.${meta.target.table}` : "";
+    if (table.viewKind === "refreshable") {
+      const r = meta?.refresh;
+      const detail = [r ? `${r.mode.toUpperCase()} ${r.interval}` : "", r?.append ? "APPEND" : ""].filter(Boolean).join(", ");
+      tags.push(`refreshable MV${detail || target ? ` (${[detail, target.trim()].filter(Boolean).join(" ")})` : ""}`);
+    } else if (table.viewKind === "materialized") {
+      tags.push(`materialized view${target ? ` (${target.trim()})` : ""}`);
+    } else if (table.viewKind === "live" || table.viewKind === "window") {
+      tags.push(`${table.viewKind} view${target ? ` (${target.trim()})` : ""}`);
+    } else {
+      tags.push("view");
+    }
+    if (meta?.sources?.length) {
+      tags.push(`from ${meta.sources.map((s) => `${s.database}.${s.table}`).join(", ")}`);
+    }
+  }
+  if (table.rmvSourceView) {
+    const rmv = table.rmvSourceView;
+    const detail = [rmv.cadence, rmv.append ? "APPEND" : ""].filter(Boolean).join(", ");
+    tags.push(`populated by RMV ${rmv.database}.${rmv.view}${detail ? ` (${detail})` : ""}`);
+  }
+  return `  ${table.database}.${table.table}: ${tags.join("; ")}`;
+}
+
 /** `frame.info()` (spec §4.4, §8.5). */
 export function frameInfo(root: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, facts: Facts): FrameInfo {
   const roles = facts.roles;
   const from = origins(root, sources);
+  const frameSources = collectFrameSources(root, sources);
   const tables = new Set<Described>();
   const originTableByCol = new Map<string, Described>();
   const originColByCol = new Map<string, Described["columns"][number]>();
@@ -212,10 +301,19 @@ export function frameInfo(root: PlanNode, cols: readonly Col[], sources: Readonl
     ["column", "type", "roles", "domain", "from", "comment"],
     fields.map((field) => [field.name, field.typeText ?? "", field.roles.join(", "), said(field.domain), field.origin ? `${field.origin.table}.${field.origin.column}` : "", field.comment ?? ""]),
   );
-  const text = inferred.length
+  const withInferred = inferred.length
     ? `${tableText}\ninferred:\n${inferred.map((f) => `  ${f.fact} (${f.columns.join(", ")}): ${f.source}`).join("\n")}`
     : tableText;
-  const info: FrameInfo = { fields: Object.freeze(fields), constraints: Object.freeze(constraints), inferred, text };
+  const text = frameSources?.some((s) => s.isView || s.rmvSourceView)
+    ? `${withInferred}\nsources:\n${frameSources.map(formatFrameSourceLine).join("\n")}`
+    : withInferred;
+  const info: FrameInfo = {
+    fields: Object.freeze(fields),
+    constraints: Object.freeze(constraints),
+    inferred,
+    ...(frameSources ? { sources: frameSources } : {}),
+    text,
+  };
   Object.defineProperty(info, INSPECT, { value: () => info.text });
   return Object.freeze(info);
 }
@@ -240,12 +338,19 @@ export function catalogInfo(
       opened: true,
       ...(obsAt ? { observedAt: obsAt } : {}),
       columns: table.columns.length,
+      ...(table.isView ? { isView: true } : {}),
+      ...(table.viewKind ? { viewKind: table.viewKind } : {}),
+      ...(table.rmvSourceView ? { rmvSourceView: table.rmvSourceView } : {}),
     });
   });
-  const text = tabled(
+  const baseText = tabled(
     ["table", "engine", "sorting key", "rows", "columns", "comment"],
     summaries.map((one) => [`${one.database}.${one.table}`, one.engine, one.sortingKey.join(", "), one.rows ?? "", String(one.columns), one.comment ?? ""]),
   );
+  const annotatedViews = tables.filter((t) => t.isView || t.rmvSourceView);
+  const text = annotatedViews.length
+    ? `${baseText}\nviews & rmvs:\n${annotatedViews.map(formatCatalogViewLine).join("\n")}`
+    : baseText;
   const info: CatalogInfo = { tables: Object.freeze(summaries), dictionaries: Object.freeze([...dictionaries]), text };
   Object.defineProperty(info, INSPECT, { value: () => info.text });
   return Object.freeze(info);

@@ -216,3 +216,80 @@ test("§3.2 [fixture]: chdf <subcommand> --help/-h prints descriptions and usage
   assert.match(badInit.err.join("\n"), /E-TYPE.*--forse/);
   assert.match(badInit.err.join("\n"), /--force/);
 });
+
+test("§4.1, §4.4 [fixture]: chdf info formats View and RMV lineage in both text and JSON modes", async () => {
+  const { versionOf } = await import("../src/catalog.ts");
+  const work = mkdtempSync(join(tmpdir(), "chdf-cli-rmv-"));
+  try {
+    const cols = [
+      {
+        name: "id",
+        position: 1,
+        typeText: "UInt64",
+        dtype: { kind: "int" as const, bits: 64 as const, signed: false },
+        keys: { sorting: true, primary: true, partition: false, sampling: false },
+        domain: {},
+      },
+    ];
+    const tables = [
+      {
+        database: "dw",
+        table: "v_events",
+        engine: "View",
+        sortingKey: [],
+        primaryKey: [],
+        columns: cols,
+        constraints: [],
+        roles: { inferred: {}, annotated: {} },
+        isView: true,
+        viewKind: "view" as const,
+        viewMeta: { sources: [{ database: "dw", table: "raw_events" }] },
+      },
+      {
+        database: "dw",
+        table: "rmv_dst",
+        engine: "MergeTree",
+        sortingKey: ["id"],
+        primaryKey: ["id"],
+        columns: cols,
+        constraints: [],
+        roles: { inferred: {}, annotated: {} },
+        rmvSourceView: {
+          database: "dw",
+          view: "rmv_hourly",
+          cadence: "EVERY 1 HOUR",
+          append: true,
+          sources: [{ database: "dw", table: "v_events" }],
+        },
+      },
+    ];
+    const snap: CatalogSnapshot = {
+      snapshotVersion: "0.5",
+      serverVersion: "26.11.6.4",
+      pulledAt: "2026-12-16T00:00:00Z",
+      catalogVersion: versionOf(tables),
+      tables,
+      dictionaries: [],
+    };
+    const snapPath = join(work, "catalog.json");
+    writeFileSync(snapPath, JSON.stringify(snap), "utf8");
+
+    const catText = captureIo();
+    assert.equal(await runCli(["info", "--snapshot", snapPath], catText.io), 0, catText.err.join("\n"));
+    const catOut = catText.out.join("\n");
+    assert.match(catOut, /views & rmvs:/);
+    assert.match(catOut, /dw\.v_events: view/);
+    assert.match(catOut, /dw\.rmv_dst: populated by RMV dw\.rmv_hourly \(EVERY 1 HOUR, APPEND\)/);
+
+    const frameText = captureIo();
+    assert.equal(await runCli(["info", "dw.rmv_dst", "--snapshot", snapPath], frameText.io), 0, frameText.err.join("\n"));
+    assert.match(frameText.out.join("\n"), /sources:\n  dw\.rmv_dst \(MergeTree; populated by RMV dw\.rmv_hourly \(EVERY 1 HOUR, APPEND\)\)/);
+
+    const frameJson = captureIo();
+    assert.equal(await runCli(["info", "dw.v_events", "--snapshot", snapPath, "--json"], frameJson.io), 0, frameJson.err.join("\n"));
+    const parsed = JSON.parse(frameJson.out.join("\n")) as { readonly sources?: readonly { readonly table: string; readonly viewKind?: string }[] };
+    assert.deepEqual(parsed.sources, [{ database: "dw", table: "v_events", engine: "View", isView: true, viewKind: "view" }]);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});

@@ -173,3 +173,131 @@ test("R1, L12, §8.5 [fixture]: frame.info() lists inferred facts with sources a
   assert.equal(annotated.roles().roles.eventTime, "ts_alt");
 });
 
+test("§4.1, §4.4, L10 [fixture]: frame.info() and catalog.info() surface View and RMV lineage across agg, join, and offline tableRef", async () => {
+  const { versionOf } = await import("../src/catalog.ts");
+  const cols = [
+    { name: "id", position: 1, typeText: "UInt64", dtype: { kind: "int" as const, bits: 64 as const, signed: false }, keys: { sorting: true, primary: true, partition: false, sampling: false }, domain: {} },
+    { name: "val", position: 2, typeText: "Float64", dtype: { kind: "float" as const, bits: 64 as const }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: {} },
+  ];
+  const baseRoles = { inferred: {}, annotated: {} };
+  const rawTables = [
+    {
+      database: "warehouse",
+      table: "raw_events",
+      engine: "MergeTree",
+      sortingKey: ["id"],
+      primaryKey: ["id"],
+      columns: cols,
+      constraints: [],
+      roles: baseRoles,
+    },
+    {
+      database: "warehouse",
+      table: "events_view",
+      engine: "View",
+      sortingKey: [],
+      primaryKey: [],
+      columns: cols,
+      constraints: [],
+      roles: baseRoles,
+      isView: true,
+      viewKind: "view" as const,
+      viewMeta: { sources: [{ database: "warehouse", table: "raw_events" }] },
+    },
+    {
+      database: "warehouse",
+      table: "hourly_rmv",
+      engine: "MaterializedView",
+      sortingKey: [],
+      primaryKey: [],
+      columns: cols,
+      constraints: [],
+      roles: baseRoles,
+      isView: true,
+      viewKind: "refreshable" as const,
+      viewMeta: {
+        target: { database: "warehouse", table: "hourly_agg" },
+        sources: [{ database: "warehouse", table: "events_view" }],
+        refresh: { mode: "every" as const, interval: "1 HOUR", append: true },
+      },
+    },
+    {
+      database: "warehouse",
+      table: "hourly_agg",
+      engine: "MergeTree",
+      sortingKey: ["id"],
+      primaryKey: ["id"],
+      columns: cols,
+      constraints: [],
+      roles: baseRoles,
+      rmvSourceView: {
+        database: "warehouse",
+        view: "hourly_rmv",
+        cadence: "EVERY 1 HOUR",
+        append: true,
+        sources: [{ database: "warehouse", table: "events_view" }],
+      },
+    },
+  ];
+  const snap = {
+    snapshotVersion: "0.5" as const,
+    serverVersion: "26.11.6.4",
+    pulledAt: "2026-12-16T00:00:00Z",
+    catalogVersion: versionOf(rawTables),
+    tables: rawTables,
+    dictionaries: [],
+  };
+
+  const cat = catalog(snap) as Any;
+  const catInfo = cat.info();
+  assert.deepEqual(
+    catInfo.tables.map((tb: Any) => ({
+      table: tb.table,
+      isView: tb.isView,
+      viewKind: tb.viewKind,
+      rmv: tb.rmvSourceView?.view,
+    })),
+    [
+      { table: "raw_events", isView: undefined, viewKind: undefined, rmv: undefined },
+      { table: "events_view", isView: true, viewKind: "view", rmv: undefined },
+      { table: "hourly_rmv", isView: true, viewKind: "refreshable", rmv: undefined },
+      { table: "hourly_agg", isView: undefined, viewKind: undefined, rmv: "hourly_rmv" },
+    ],
+  );
+  assert.match(catInfo.text, /views & rmvs:\n/);
+  assert.match(catInfo.text, /events_view: view; from warehouse\.raw_events/);
+  assert.match(catInfo.text, /hourly_agg: populated by RMV warehouse\.hourly_rmv \(EVERY 1 HOUR, APPEND\)/);
+
+  // Plain table frame has sources[] metadata without altering plain text table format.
+  const rawInfo = cat.db.warehouse.raw_events.select("id").info();
+  assert.deepEqual(rawInfo.sources, [{ database: "warehouse", table: "raw_events", engine: "MergeTree" }]);
+  assert.doesNotMatch(rawInfo.text, /\nsources:/);
+
+  // Stacked View frame surfaces viewKind & concise sources: block.
+  const viewInfo = cat.db.warehouse.events_view.info();
+  assert.deepEqual(viewInfo.sources, [{ database: "warehouse", table: "events_view", engine: "View", isView: true, viewKind: "view" }]);
+  assert.match(viewInfo.text, /\nsources:\n  warehouse\.events_view \(view\)$/);
+
+  // Keyless agg() over RMV target retains scanned source metadata even when no origin columns pass through.
+  const aggInfo = cat.db.warehouse.hourly_agg.agg(() => ({ n: count() })).info();
+  assert.deepEqual(aggInfo.sources, [
+    {
+      database: "warehouse",
+      table: "hourly_agg",
+      engine: "MergeTree",
+      rmvSourceView: rawTables[3]!.rmvSourceView,
+    },
+  ]);
+  assert.match(aggInfo.text, /\nsources:\n  warehouse\.hourly_agg \(MergeTree; populated by RMV warehouse\.hourly_rmv \(EVERY 1 HOUR, APPEND\)\)$/);
+
+  // Join between View and RMV target exposes both sources cleanly.
+  const joinInfo = cat.db.warehouse.events_view.join(cat.db.warehouse.hourly_agg, { on: ["id"] }).info();
+  assert.equal(joinInfo.sources.length, 2);
+  assert.deepEqual(joinInfo.sources.map((s: Any) => s.table), ["events_view", "hourly_agg"]);
+
+  // Offline tableRef frame has no catalog descriptor, so sources is omitted.
+  const offline = tableRef("warehouse", "ad_hoc", { id: t.UInt64 });
+  assert.equal(offline.info().sources, undefined);
+});
+
+

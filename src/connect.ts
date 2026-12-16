@@ -73,6 +73,7 @@ import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValue
 import { Fr, Table, UnopenedTable, attachFrame, boundFrame, cacheOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities } from "./probe.ts";
+import { collectRmvTargets, isViewEngine, viewKindOf } from "./viewmeta.ts";
 import { BYTE_SIZE, IS_DETACHED, SLICE, WITH_META, unwrapDtype, type TableImpl } from "./result.ts";
 import { walkExpr } from "./rewrite.ts";
 import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "./rowbinary.ts";
@@ -359,6 +360,16 @@ async function introspectSnapshot(transport: Transport, capabilities: Capabiliti
 
   const tables: CatalogSnapshot["tables"][number][] = [];
   const dictionaries: CatalogSnapshot["dictionaries"][number][] = [];
+  const rawRows: { database: string; table: string; engine: string; definition: string }[] = [];
+  for (let r = 0; r < tablesRes.rows; r++) {
+    rawRows.push({
+      database: strAt(tablesRes, 0, r),
+      table: strAt(tablesRes, 1, r),
+      engine: strAt(tablesRes, 2, r),
+      definition: tablesRes.columns.length > 10 ? strAt(tablesRes, 10, r) : "",
+    });
+  }
+  const { viewMetaByKey, rmvByTarget } = collectRmvTargets(rawRows);
   const unquote = (s: string): string => {
     const t = s.trim();
     return t.startsWith("`") && t.endsWith("`") ? t.slice(1, -1).replace(/``/g, "`") : t;
@@ -385,11 +396,20 @@ async function introspectSnapshot(transport: Transport, capabilities: Capabiliti
     if (!columns.length) continue;
     const splitCsv = (c: number) => strAt(tablesRes, c, r).split(",").map((s) => s.trim()).filter(Boolean);
     const sortingKey = splitCsv(4), primaryKey = splitCsv(5);
+    const rawKey = `${db}\0${tbl}`;
+    const isView = isViewEngine(engine);
+    const viewMeta = isView ? viewMetaByKey.get(rawKey) : undefined;
+    const viewKind = isView ? viewKindOf(engine, Boolean(viewMeta?.refresh)) : undefined;
+    const rmvSourceView = rmvByTarget.get(rawKey);
     tables.push({
       database: db, table: tbl, engine, ...(comment ? { comment } : {}), sortingKey, primaryKey,
       ...(partitionKey ? { partitionKey } : {}), ...(samplingKey ? { samplingKey } : {}),
       rows: strAt(tablesRes, 8, r), bytes: strAt(tablesRes, 9, r), columns, constraints: [],
       roles: { inferred: inferRoles(engine, sortingKey, partitionKey, columns, definition), annotated: {} },
+      ...(isView ? { isView: true } : {}),
+      ...(viewKind ? { viewKind } : {}),
+      ...(viewMeta ? { viewMeta } : {}),
+      ...(rmvSourceView ? { rmvSourceView } : {}),
     });
   }
 
