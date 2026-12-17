@@ -86,13 +86,13 @@ const CASES: Record<Builtin, BuiltinCase> = {
   jsonPath: { build: (r) => r.j.jsonPath("k", t.Int64), refSupported: false },
   tupleAt: { build: (r) => r.tup.tupleAt(1), refSupported: false },
   keys: { build: (r) => r.mp.keys(), refSupported: true },
-  plus: { build: (r) => r.ts.plus("1h"), refSupported: true },
-  minus: { build: (r) => r.ts.minus("1h"), refSupported: true },
+  plus: { build: (r) => r.ts.plus("1h"), keyCol: "ts", expectedKeyEffect: "monotonic", refSupported: true },
+  minus: { build: (r) => r.ts.minus("1h"), keyCol: "ts", expectedKeyEffect: "monotonic", refSupported: true },
   lastDayOfMonth: { build: (r) => r.ts.lastDayOfMonth({ tz: "UTC" }), refSupported: true },
   isEndOfMonth: { build: (r) => r.ts.isEndOfMonth({ tz: "UTC" }), refSupported: true },
   addMonths: { build: (r) => r.ts.addMonths(-1), refSupported: true },
-  addDays: { build: (r) => r.ts.addDays(7), refSupported: true },
-  startOfQuarter: { build: (r) => r.ts.startOfQuarter({ tz: "UTC" }), refSupported: true },
+  addDays: { build: (r) => r.ts.addDays(7), keyCol: "ts", expectedKeyEffect: "monotonic", refSupported: true },
+  startOfQuarter: { build: (r) => r.ts.startOfQuarter({ tz: "UTC" }), keyCol: "ts", expectedKeyEffect: "monotonic", refSupported: true },
   startOfMonth: { build: (r) => r.ts.startOfMonth({ tz: "UTC" }), refSupported: true },
   startOfYear: { build: (r) => r.ts.startOfYear({ tz: "UTC" }), refSupported: true },
   startOfWeek: { build: (r) => r.ts.startOfWeek({ tz: "UTC" }), refSupported: true },
@@ -114,6 +114,7 @@ const CASES: Record<Builtin, BuiltinCase> = {
   coalesce: { build: (r) => r.x.coalesce(1.5, 0), refSupported: true },
   greatest: { build: (r) => r.x.greatest(1.5, 0), refSupported: true },
   least: { build: (r) => r.x.least(1.5, 0), refSupported: true },
+  unbrand: { build: (r) => r.s.unbrand(), keyCol: "s", expectedKeyEffect: "monotonic", refSupported: true },
 };
 
 function contractBuiltins(): string[] {
@@ -238,9 +239,13 @@ test("L8, L11, L13, L15 [fixture]: every built-in compiles through expr, canonic
     // Sorting-key pruning/wrapping advisory consistency
     if (tc.keyCol && tc.expectedKeyEffect) {
       assert.equal(registry[name].keyEffect, tc.expectedKeyEffect);
-      const pred = name === "dt.floor" || name === "dt.year"
-        ? tsFrame.filter((r) => tc.build(r).eq(name === "dt.year" ? 2025 : lit("2025-01-01T00:00:00Z", t.DateTime64(3, "UTC"))))
-        : sFrame.filter((r) => tc.build(r));
+      const pred = tc.keyCol === "ts"
+        ? tsFrame.filter((r) => tc.build(r).eq(
+            name === "dt.year" ? 2025
+              : name === "startOfQuarter" ? lit("2025-01-01", t.Date32)
+              : lit("2025-01-01T00:00:00Z", t.DateTime64(3, "UTC")),
+          ))
+        : sFrame.filter((r) => (name === "unbrand" ? tc.build(r).eq("ok") : tc.build(r)));
       const codes = pred.advise().map((a) => a.code);
       if (tc.expectedKeyEffect === "wrapped") {
         assert.ok(codes.includes("A-KEY-WRAPPED"), `${name} should trigger A-KEY-WRAPPED`);
@@ -251,7 +256,7 @@ test("L8, L11, L13, L15 [fixture]: every built-in compiles through expr, canonic
   }
 });
 
-test("L5, S19 [fixture]: every built-in matches its registry local support in toLocal() (all 78 supported)", () => {
+test("L5, S19 [fixture]: every built-in matches its registry local support in toLocal() (all 79 supported)", () => {
   const registry = buildBuiltinRegistry();
   const tbl = fromRows(
     [
@@ -320,11 +325,11 @@ test("L5, S19 [fixture]: every built-in matches its registry local support in to
       );
     }
   }
-  assert.equal(supportedCount, 78);
+  assert.equal(supportedCount, 79);
   assert.equal(unsupportedCount, 0);
 });
 
-test("L3, S3 [fixture]: reference interpreter handles all 76 modeled built-ins and cleanly refuses jsonPath/tupleAt", () => {
+test("L3, S3 [fixture]: reference interpreter handles all 77 modeled built-ins and cleanly refuses jsonPath/tupleAt", () => {
   const registry = buildBuiltinRegistry();
   const modeledCols = [
     { name: "s", type: "String" },
@@ -387,7 +392,7 @@ test("L3, S3 [fixture]: reference interpreter handles all 76 modeled built-ins a
       assert.throws(() => interpret(plan, tables), /does not (?:know|model)/, `${name} expected reference interpreter refusal`);
     }
   }
-  assert.equal(refSupported, 76);
+  assert.equal(refSupported, 77);
   assert.equal(refUnsupported, 2);
 });
 

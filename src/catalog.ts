@@ -24,7 +24,7 @@ import { INSPECT } from "./format.ts";
 import { bind } from "./bind.ts";
 import { Fr, Table, declareRoles } from "./frame.ts";
 import { ANY_ROLES, FIXED, MAX_DEPTH, TABLES, among, flag, integer, known, name, natural, nodes, orNull, positive, readOverlays, reason, shape, text, typeOf, walk, type Type } from "./load.ts";
-import { catalogInfo, described, observed } from "./info.ts";
+import { catalogInfo, catalogSources, described, observed } from "./info.ts";
 import { hashOf, type Plan } from "./plan.ts";
 import { registerCatalogSemantics } from "./semantics.ts";
 import { sourceKey, type Col } from "./sql.ts";
@@ -492,6 +492,7 @@ function model(
   const resolvedDicts = dictionaries.length ? buildResolvedDictionaries(dictionaries) : undefined;
   const db = Object.create(null) as Record<string, Record<string, Table>>;
   const sources = new Map<string, readonly Col[]>();
+  const created: { readonly database: string; readonly table: string; readonly cols: readonly Col[] }[] = [];
   for (const table of tables) {
     const over = overlays.get(table);
     // The columns are the key the roles are kept by, so a table with an overlay has an array of its own.
@@ -504,11 +505,15 @@ function model(
     const key = sourceKey(table.database, table.table);
     sources.set(key, cols);
     described.set(cols, table.read);
+    catalogSources.set(cols, sources);
     const tableObs = obsByTable.get(key);
     if (tableObs) observed.set(cols, tableObs);
     if (functions) serverFunctions.set(cols, functions);
     if (resolvedDicts) catalogDictionaries.set(cols, resolvedDicts);
-    (db[table.database] ??= Object.create(null) as Record<string, Table>)[table.table] = new Table(table.database, table.table, cols);
+    created.push({ database: table.database, table: table.table, cols });
+  }
+  for (const entry of created) {
+    (db[entry.database] ??= Object.create(null) as Record<string, Table>)[entry.table] = new Table(entry.database, entry.table, entry.cols, undefined, sources);
   }
   // Namespaces are frozen objects with no prototype, of own data properties (L2).
   for (const database in db) Object.freeze(db[database]);

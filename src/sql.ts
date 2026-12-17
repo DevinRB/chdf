@@ -3902,37 +3902,37 @@ class Printer {
 
   /** Shift a `Date`, `Date32`, `DateTime`, or `DateTime64` by a fixed or calendar duration (`plus` / `minus`, §5.1, T5). */
   #shiftTime(hay: Typed, by: Duration, add: boolean): Typed {
-    const verb = add ? "add" : "subtract";
+    const verb = add ? "plus" : "minus";
     if (hay.rt.kind === "date") {
       if (by.kind === "calendar") {
-        return { sql: [`${verb}Months(`, hay.sql, ", ", this.#litParam("Int64", String(by.months)), ")"], rt: hay.rt };
+        return { sql: [`${verb}(`, hay.sql, ", toIntervalMonth(", this.#litParam("Int64", String(by.months)), "))"], rt: hay.rt };
       }
-      return { sql: [`${verb}Days(`, hay.sql, ", ", this.#litParam("Int64", (BigInt(by.ns) / DAY_NS).toString()), ")"], rt: hay.rt };
+      return { sql: [`${verb}(`, hay.sql, ", toIntervalDay(", this.#litParam("Int64", (BigInt(by.ns) / DAY_NS).toString()), "))"], rt: hay.rt };
     }
     const colTz = zoneOf(hay.rt);
     if (by.kind === "calendar") {
-      return { sql: [`${verb}Months(`, hay.sql, ", ", this.#litParam("Int64", String(by.months)), ")"], rt: hay.rt };
+      return { sql: [`${verb}(`, hay.sql, ", toIntervalMonth(", this.#litParam("Int64", String(by.months)), "))"], rt: hay.rt };
     }
     const ns = BigInt(by.ns);
     const digits = 9 - /0*$/.exec(by.ns.slice(-9).padStart(9, "0"))![0].length;
     const inPrec = hay.rt.precision ?? 0;
     const outPrec = Math.max(inPrec, digits);
     const outRt = digits > inPrec ? nullable(t.DateTime64(outPrec, colTz).rt, hay.rt.nullable) : hay.rt;
-    const shiftBy = (base: Frag, count: bigint, unit: "Seconds" | "Milliseconds" | "Microseconds" | "Nanoseconds"): Frag => [
-      `${verb}${unit}(`, base, ", ", this.#litParam("Int64", count.toString()), ")",
+    const shiftBy = (base: Frag, count: bigint, unit: "Second" | "Millisecond" | "Microsecond" | "Nanosecond"): Frag => [
+      `${verb}(`, base, `, toInterval${unit}(`, this.#litParam("Int64", count.toString()), "))",
     ];
-    if (digits === 0) return { sql: shiftBy(hay.sql, ns / 1_000_000_000n, "Seconds"), rt: outRt };
+    if (digits === 0) return { sql: shiftBy(hay.sql, ns / 1_000_000_000n, "Second"), rt: outRt };
     const [unit, unitPrec, div] =
       digits <= 3
-        ? (["Milliseconds", 3, 1_000_000n] as const)
+        ? (["Millisecond", 3, 1_000_000n] as const)
         : digits <= 6
-          ? (["Microseconds", 6, 1_000n] as const)
-          : (["Nanoseconds", 9, 1n] as const);
+          ? (["Microsecond", 6, 1_000n] as const)
+          : (["Nanosecond", 9, 1n] as const);
     const total = ns / div;
     const raw: Frag =
       total <= INT64_MAX
         ? shiftBy(hay.sql, total, unit)
-        : shiftBy(shiftBy(hay.sql, ns / 1_000_000_000n, "Seconds"), (ns % 1_000_000_000n) / div, unit);
+        : shiftBy(shiftBy(hay.sql, ns / 1_000_000_000n, "Second"), (ns % 1_000_000_000n) / div, unit);
     const gotPrec = Math.max(inPrec, unitPrec);
     const sql: Frag =
       gotPrec === outPrec

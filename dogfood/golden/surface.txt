@@ -185,6 +185,7 @@ compiles  AggOps.distinct
 compiles  AggOps.roll
 compiles  AggOps.cum
 compiles  AggOps.over
+compiles  StringAccessors.unbrand
 compiles  StringAccessors.matches
 compiles  StringAccessors.str.len
 compiles  StringAccessors.str.lower

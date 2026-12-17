@@ -179,3 +179,4 @@ TS2345  toFixed takes optional numeric digits
 TS2322  ConnectOptions.database must be a string
 TS2322  invalid cache mode
 TS2322  invalid arrowCompression method
+TS2339  unbrand() is only defined on string expressions

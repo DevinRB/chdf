@@ -1096,9 +1096,16 @@ test("§13 (#510) [fixture]: advise() / prunesKey recognizes constant RHS bounds
   assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.le(lit("2026-03-15", t.Date32).lastDayOfMonth()))), []);
   assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.ge(lit("2026-03-31", t.Date32).addMonths(param("m"))))), []);
 
-  // Wrapping the sorting key itself on LHS in a non-monotonic calendar helper emits A-KEY-WRAPPED.
+  // Monotonic calendar/duration wrappers on LHS (addDays with constant/param, startOfQuarter, plus, minus) prune without A-KEY-WRAPPED/A-KEY-FILTER.
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.addDays(-35).ge(lit("2026-02-01", t.Date32)))), []);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.startOfQuarter().ge(lit("2026-01-01", t.Date32)))), []);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.plus("1d").ge(lit("2026-02-01", t.Date32)))), []);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.minus("7d").ge(lit("2026-02-01", t.Date32)))), []);
+
+  // Wrapping the sorting key itself on LHS in a non-monotonic calendar helper or column-dependent addDays(col) emits A-KEY-WRAPPED.
   assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.isEndOfMonth().eq(true))), ["A-KEY-WRAPPED"]);
   assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.addMonths(-1).ge(lit("2026-02-01", t.Date32)))), ["A-KEY-WRAPPED"]);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.addDays(r.px.cast(t.Int64)).ge(lit("2026-02-01", t.Date32)))), ["A-KEY-WRAPPED"]);
 });
 
 test("§10, §13, S15, S27 [fixture]: (#529) advise() key pruning for remaining calendar primitives/tz shifts and safe vs refused temporal casts", () => {

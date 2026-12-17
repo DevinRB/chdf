@@ -80,6 +80,7 @@ import {
 } from "./http-wire.ts";
 import { Ex, Placeholder, dictGetImpl, lit, row, type Node } from "./expr.ts";
 import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
+import { catalogSources } from "./info.ts";
 import { Fr, Table, UnopenedTable, attachFrame, boundFrame, cacheOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities, type DoctorDiagnostic } from "./probe.ts";
@@ -2437,12 +2438,15 @@ export function buildConnection(
   const wrapCatalog = (curSnapshot: CatalogSnapshot, cat: Catalog, roles?: readonly RoleOverlay[]): Connection => {
     const db = Object.create(null) as Record<string, Record<string, Table | UnopenedTable>>;
     const baseDb = cat.db as unknown as Record<string, Record<string, Table>>;
+    let catSources: ReadonlyMap<string, readonly Col[]> | undefined;
     for (const dbName of Object.keys(baseDb)) {
       const tblMap = Object.create(null) as Record<string, Table | UnopenedTable>;
       const srcTbls = baseDb[dbName]!;
       for (const tblName of Object.keys(srcTbls)) {
         const tFrame = srcTbls[tblName]!;
-        tblMap[tblName] = new Table(tFrame.database, tFrame.table, tFrame.cols, exec);
+        const sMap = catalogSources.get(tFrame.cols);
+        catSources ??= sMap;
+        tblMap[tblName] = new Table(tFrame.database, tFrame.table, tFrame.cols, exec, sMap);
       }
       db[dbName] = Object.freeze(tblMap);
     }
@@ -2485,7 +2489,7 @@ export function buildConnection(
               if (autoObserve && autoObservedCount < maxTables) {
                 autoObservedCount++;
                 try {
-                  const obs = await observeOneTable(new Table(opened.database, opened.table, opened.cols, exec), found);
+                  const obs = await observeOneTable(new Table(opened.database, opened.table, opened.cols, exec, catalogSources.get(opened.cols)), found);
                   if (obs.length) {
                     subSnap = { ...pulled, observations: obs };
                     subCat = buildCatalog(subSnap, roles ? { roles } : undefined) as Catalog;
@@ -2495,7 +2499,7 @@ export function buildConnection(
                   // §4.5: automatic observation never fails open(); leave table unobserved on error.
                 }
               }
-              const openedTbl = new Table(opened.database, opened.table, opened.cols, exec);
+              const openedTbl = new Table(opened.database, opened.table, opened.cols, exec, catalogSources.get(opened.cols));
               openedTables.set(cacheKey, openedTbl);
               return openedTbl;
             })().finally(() => {
@@ -2534,7 +2538,7 @@ export function buildConnection(
             const pName = paramName(k);
             return Object.freeze([pName, viewArgNode(pName, (rawArgs as Record<string, unknown>)[k])] as const);
           });
-        return sourceFrame({ kind: "view", database, name, args: Object.freeze(entries) }, [], new Map(), exec, resolvedDicts);
+        return sourceFrame({ kind: "view", database, name, args: Object.freeze(entries) }, [], new Map(), exec, resolvedDicts, catSources);
       }),
 
       query: takes("query", 1, (statement: unknown) => {

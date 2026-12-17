@@ -164,6 +164,7 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
   "a search by a parameter, case kept": () => probe.distinctValues("s", { search: param("q"), ignoreCase: false, dropNull: true }),
   "a substring by a parameter, case kept": () => probe.valueCounts("s", { search: param("q"), match: "contains", ignoreCase: false }),
   "names that are not identifiers": () => odd().assign((r) => ({ "2025": r["2024"].add(1) })).rename({ c: "see" } as never).nanToNull(),
+  "an explicitly unbranded identifier": () => probe.assign((r) => ({ raw: r.s.unbrand() })),
   "bounded and matched laws": () => probe.expect(law.between("n", 0, 10, { minExclusive: true, maxExclusive: true }), { assume: true }).expect(law.matches("s", "^a"), { check: true }),
 };
 

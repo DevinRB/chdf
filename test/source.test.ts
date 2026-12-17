@@ -625,3 +625,12 @@ test("§5.1, §5.4, S15 [fixture]: (#529) toSource/parseSource and spec/source.e
   assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, cal_src_529).select(x: ts.addMonths(1, tz: 'Not A Zone'))", SAFE)), "E-IR");
 });
 
+test("§5.4, §8.1 [fixture]: unbrand() round-trips through toSource, spec/source.ebnf, and parseSource (#530)", () => {
+  const tbl = tableRef("erp", "src_530", { id: t.Brand("fund") });
+  const q = tbl.select((r) => ({ raw: r.id.unbrand() }));
+  const src = toSource(q.toIR());
+  assert.ok(src.includes(".unbrand()"), src);
+  assert.ok(grammarReads(src), `spec/source.ebnf rejected:\n${src}`);
+  assert.equal(roundTrip(q.toIR(), SAFE), undefined);
+  assert.equal(toSource(parseSource(src, SAFE)), src);
+});

@@ -952,6 +952,10 @@
     "tupleAt": {
       "summary": "Read the 1-based positional element of a `Tuple` column (`tupleElement`), preserving element dtype and nullability.",
       "example": "r.pair.tupleAt(1)"
+    },
+    "unbrand": {
+      "summary": "Explicitly erase any declared nominal identifier scheme brand as a zero-overhead identity in SQL, suppressing `A-SCHEME-MISMATCH` (§8.1).",
+      "example": "r.fund_id.unbrand()"
     }
   },
   "helpers": {

@@ -4178,6 +4178,82 @@ test("L9, L10 [fixture]: toLocal() evaluates last() and relativeTime (ago/now/re
   }
 });
 
+test("§8.1, S19, L3, L5 [fixture]: toLocal().unbrand() matches ClickHouse and reference interpreter across String, Nullable(String), and FixedString (#530)", async () => {
+  type RefTable = import("./reference.ts").Table;
+  const { interpret } = await import("./reference.ts");
+  const { canonicalize } = await import("../src/index.ts");
+
+  db.exec("DROP TABLE IF EXISTS default.local_unbrand_530");
+  db.exec("CREATE TABLE default.local_unbrand_530 (id UInt8, s String, ns Nullable(String), fs FixedString(4)) ENGINE = Memory");
+  db.exec("INSERT INTO default.local_unbrand_530 VALUES (1, 'fund:alpha', 'x', 'ab'), (2, 'fund:beta', NULL, 'xy')");
+
+  const conn = await getDiffConn();
+  try {
+    const T = tableRef("default", "local_unbrand_530", {
+      id: t.UInt8,
+      s: t.Brand("fund"),
+      ns: t.Nullable(t.String),
+      fs: t.FixedString(4),
+    });
+    const base = await conn.attach(T).collect();
+    const loc = toLocal(base)
+      .assign((r) => ({
+        u_s: r.s.unbrand(),
+        u_ns: r.ns.unbrand(),
+        u_fs: r.fs.unbrand(),
+      }))
+      .select("id", "u_s", "u_ns", "u_fs")
+      .sortBy("id")
+      .collect();
+    const srv = await conn
+      .attach(
+        T.select((r) => ({
+          id: r.id,
+          u_s: r.s.unbrand(),
+          u_ns: r.ns.unbrand(),
+          u_fs: r.fs.unbrand(),
+        })).sortBy("id"),
+      )
+      .collect();
+    assert.deepEqual([...loc.rows()], [...srv.rows()]);
+    assert.equal(srv.meta.schemaDrift, undefined);
+
+    const refTables: ReadonlyMap<string, RefTable> = new Map([
+      [
+        "default.local_unbrand_530",
+        {
+          columns: base.columns.map((c) => ({ name: c.name, type: c.typeText })),
+          rows: [
+            ["1", "fund:alpha", "x", "ab\0\0"],
+            ["2", "fund:beta", null, "xy\0\0"],
+          ],
+        },
+      ],
+    ]);
+    const ir = JSON.parse(
+      canonicalize(
+        T.select((r) => ({
+          id: r.id,
+          u_s: r.s.unbrand(),
+          u_ns: r.ns.unbrand(),
+          u_fs: r.fs.unbrand(),
+        }))
+          .sortBy("id")
+          .toIR(),
+      ),
+    ) as import("../src/index.ts").Plan;
+    const refOut = interpret(ir, refTables);
+    assert.equal(refOut.failure, undefined);
+    assert.deepEqual(refOut.rows, [
+      [1n, "fund:alpha", "x", "ab\0\0"],
+      [2n, "fund:beta", null, "xy\0\0"],
+    ]);
+  } finally {
+    await conn.disconnect();
+    db.exec("DROP TABLE IF EXISTS default.local_unbrand_530");
+  }
+});
+
 
 
 

@@ -20,7 +20,7 @@ import { ChdfError, attachErrorLocation, fail, nearest, notYet } from "./errors.
 import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, SCALAR_LIT, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, list, natural, nodeType, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
 import { JOINED, within } from "./formula.ts";
 import { FRAME_META, INSPECT, formatCompiledSummary, formatFrameSummary } from "./format.ts";
-import { frameInfo } from "./info.ts";
+import { described, frameInfo } from "./info.ts";
 import { known, loadPlan, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { NONE, finalized, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
@@ -1178,6 +1178,18 @@ export class Fr {
           suggestion: "Call .final() immediately on the table handle before filter(), select(), join(), etc.",
         });
       }
+      const desc = described.get(this.cols);
+      if (desc?.isView) {
+        const kindLabel = desc.viewKind === "refreshable" ? "a refreshable materialized view"
+          : desc.viewKind === "materialized" ? "a materialized view"
+          : desc.viewKind ? `a ${desc.viewKind} view`
+          : "a view";
+        fail("E-TYPE", `final() cannot be called on ${desc.database}.${desc.table} because it is ${kindLabel} (${desc.engine}), not a MergeTree-family table.`, {
+          suggestion: desc.viewMeta?.target
+            ? `Call .final() on the underlying target table ${desc.viewMeta.target.database}.${desc.viewMeta.target.table} instead.`
+            : "Remove .final() when querying a view, or query the underlying Replacing/CollapsingMergeTree table directly.",
+        });
+      }
       if (this.node.final) return this;
       const next = Object.freeze({ kind: "scan" as const, database: this.node.database, table: this.node.table, final: true });
       return new Fr(next, this.cols, this.#sources, this.#bindings, this.c, this.#cache, finalized(this.#facts), this.#proof, this.#exec, this.#dicts);
@@ -1573,8 +1585,8 @@ export class Table extends Fr {
   readonly table: string;
   readonly opened = true;
 
-  constructor(database: string, table: string, cols: readonly Col[], exec?: FrameExecutor) {
-    super(scan(database, table), cols, new Map([[sourceKey(database, table), cols]]), new Map(), undefined, undefined, undefined, undefined, exec);
+  constructor(database: string, table: string, cols: readonly Col[], exec?: FrameExecutor, sources?: ReadonlyMap<string, readonly Col[]>) {
+    super(scan(database, table), cols, sources ?? new Map([[sourceKey(database, table), cols]]), new Map(), undefined, undefined, undefined, undefined, exec);
     this.database = database;
     this.table = table;
     Object.freeze(this);
@@ -1658,12 +1670,12 @@ export function tableRef(database: string, table: string, columns?: Record<strin
 }
 
 /** Build a source frame for connection.view, connection.inline, or connection.query. */
-export function sourceFrame(node: PlanNode, cols: readonly Col[], bindings: ReadonlyMap<string, unknown>, exec?: FrameExecutor, dicts?: readonly ResolvedDictionary[]): Fr {
+export function sourceFrame(node: PlanNode, cols: readonly Col[], bindings: ReadonlyMap<string, unknown>, exec?: FrameExecutor, dicts?: readonly ResolvedDictionary[], extraSources?: ReadonlyMap<string, readonly Col[]>): Fr {
   const frozenCols = Object.freeze([...cols]);
   const sources =
     node.kind === "rawQuery" && frozenCols.length > 0
       ? new Map<string, readonly Col[]>([[rawQuerySourceKey(node.parts), frozenCols]])
-      : new Map<string, readonly Col[]>();
+      : (extraSources ?? new Map<string, readonly Col[]>());
   return new Fr(Object.freeze(node), frozenCols, sources, bindings, undefined, undefined, undefined, undefined, exec, dicts);
 }
 

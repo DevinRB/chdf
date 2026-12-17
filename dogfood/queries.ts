@@ -977,4 +977,22 @@ export const questions: readonly Question[] = [
         }))
         .sortBy("number"),
   },
+  {
+    id: "workflow-unbranded-sha-audit",
+    asks: "Which completed workflow runs match a pull request head SHA after explicitly clearing the SHA scheme via .unbrand(), filtered by quarter-aligned dates?",
+    // Exercises explicit .unbrand() scheme erasure and monotonic startOfQuarter/plus pruning (#530).
+    frame: () =>
+      completedRuns()
+        .filter((r) =>
+          r.created_at
+            .startOfQuarter({ tz: "UTC" })
+            .ge(lit("2026-01-01", t.Date32))
+            .and(r.created_at.plus("1d").gt("2026-01-01T00:00:00Z")),
+        )
+        .withRoles({ identifiers: [["head_sha", { scheme: "git_sha" }]] })
+        .assign((r) => ({ head_sha_raw: r.head_sha.unbrand() }))
+        .join(pulls.select("number", "head_sha"), { on: { head_sha_raw: "head_sha" }, expect: "m:1" })
+        .select("id", "number", "workflow", "head_sha_raw", "created_at")
+        .sortBy("id"),
+  },
 ];

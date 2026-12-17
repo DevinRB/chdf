@@ -297,13 +297,13 @@ export const BUILTINS: Readonly<Record<Builtin, BuiltinSpec>> = /* @__PURE__ */ 
     jsonPath: s("", "path! type!"),
     tupleAt: s("", "index!"),
     keys: s(""),
-    plus: s("", "length!"),
-    minus: s("", "length!"),
+    plus: s("", "length!", { keyEffect: "monotonic" }),
+    minus: s("", "length!", { keyEffect: "monotonic" }),
     lastDayOfMonth: s("", "tz"),
     isEndOfMonth: s("", "tz"),
     addMonths: s("expr", "tz"),
-    addDays: s("expr", "tz"),
-    startOfQuarter: s("", "tz"),
+    addDays: s("expr", "tz", { keyEffect: "monotonic" }),
+    startOfQuarter: s("", "tz", { keyEffect: "monotonic" }),
     startOfMonth: s("", "tz"),
     startOfYear: s("", "tz"),
     startOfWeek: s("", "tz"),
@@ -325,6 +325,7 @@ export const BUILTINS: Readonly<Record<Builtin, BuiltinSpec>> = /* @__PURE__ */ 
     coalesce: s("expr expr...?"),
     greatest: s("expr expr...?"),
     least: s("expr expr...?"),
+    unbrand: s("", "", { keyEffect: "monotonic" }),
   } as const satisfies Record<Builtin, BuiltinSpec>);
 })();
 
@@ -463,6 +464,7 @@ export const BUILTIN_INFER: Readonly<Record<Builtin, BuiltinInferFn>> = /* @__PU
       const all = [recv, ...node.args.slice(1).map((a) => ctx.expr(a))];
       return nullable(commonBuiltInType(all, ANY), all.some((r) => r.nullable));
     },
+    unbrand: (recv) => recv,
   } as const satisfies Record<Builtin, BuiltinInferFn>);
 })();
 
@@ -715,6 +717,10 @@ export const BUILTIN_BIND: Readonly<Record<Builtin, BuiltinBindFn>> = /* @__PURE
     coalesce: bindMulti("coalesce"),
     greatest: bindMulti("greatest"),
     least: bindMulti("least"),
+    unbrand: (hay) => {
+      if (hay.rt.kind === "any") return fail("E-TYPE", "unbrand needs a known string type; call .as(...) on the expression first (§6.2).");
+      return hay.unbrand();
+    },
   } as const satisfies Record<Builtin, BuiltinBindFn>);
 })();
 
@@ -1117,7 +1123,19 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
       };
     },
     addMonths: (node, ctx) => sqlCalShift("addMonths", ctx.hay, ctx.argAt(1), node.options.tz, ctx.litParam),
-    addDays: (node, ctx) => sqlCalShift("addDays", ctx.hay, ctx.argAt(1), node.options.tz, ctx.litParam),
+    addDays: (node, ctx) => {
+      const { hay } = ctx;
+      const offset = ctx.argAt(1);
+      const colTz = zoneOf(hay.rt);
+      const tz = node.options.tz ?? colTz;
+      if (hay.rt.kind === "time" && tz !== undefined && tz !== colTz) {
+        return sqlCalShift("addDays", hay, offset, node.options.tz, ctx.litParam);
+      }
+      return {
+        sql: ["plus(", hay.sql, ", toIntervalDay(", offset.sql, "))"],
+        rt: nullable(hay.rt, hay.rt.nullable || offset.rt.nullable),
+      };
+    },
     startOfQuarter: (node, ctx) => {
       const { hay } = ctx;
       const n = hay.rt.nullable;
@@ -1128,10 +1146,7 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
         ? hay.sql
         : ["toDate32(", hay.sql, ", ", ctx.litParam("String", node.options.tz ?? zoneOf(hay.rt) ?? "UTC"), ")"];
       return {
-        sql: ctx.let1(
-          (v) => ["addMonths(toDate32(toInt32(0)), (toInt64(toYear(", v, ")) - 1970) * 12 + intDiv(toInt64(toMonth(", v, ")) - 1, 3) * 3)"],
-          d32,
-        ),
+        sql: ["dateTrunc('quarter', ", d32, ")"],
         rt: nullable(t.Date32.rt, n),
       };
     },
@@ -1228,6 +1243,7 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
     },
     greatest: sqlExtreme("greatest"),
     least: sqlExtreme("least"),
+    unbrand: (_node, ctx) => ctx.hay,
   } as const satisfies Record<Builtin, BuiltinSqlFn>);
 })();
 
@@ -2434,6 +2450,7 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
       }
       return best;
     }),
+    unbrand: localSupported((recv) => recv),
   } as const satisfies Record<Builtin, LocalBuiltinHandler>);
 })();
 

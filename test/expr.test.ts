@@ -655,6 +655,14 @@ test("§5.4, S15 [fixture]: (#529) expr formulas for remaining calendar primitiv
 });
 
 
+test("§5.4, §8.1 [fixture]: unbrand() inside expr formulas matches fluent r.col.unbrand() (#530)", () => {
+  const tbl = tableRef("erp", "e530", { id: t.Brand("fund"), num: t.Int64 });
+  assert.equal(
+    planHash(tbl.select({ u: expr`unbrand(id)` }).toIR()),
+    planHash(tbl.select((r) => ({ u: r.id.unbrand() })).toIR()),
+  );
+  assert.throws(() => tbl.select({ bad: expr`unbrand(num)` }), (e: ChdfError) => e.code === "E-TYPE");
+});
 
 
 

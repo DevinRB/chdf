@@ -522,6 +522,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "AggOps.roll": [() => r.n.sum(), { window: "1h", on: "ts", by: "s" }],
     "AggOps.cum": [() => r.n.sum(), { by: "s", orderBy: "ts", support: "perLeaf" }],
     "AggOps.over": [() => r.x.mean(), { by: ["s", r.e], support: "perLeaf" }],
+    "StringAccessors.unbrand": [() => r.s],
     "StringAccessors.matches": [() => r.s, "^a"],
     "StringAccessors.str.len": [() => r.s],
     "StringAccessors.str.lower": [() => r.s],

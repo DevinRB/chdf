@@ -492,6 +492,7 @@ function replayNode(
         case "sqrt":
         case "erf":
         case "erfc":
+        case "unbrand":
           return recvEx[bName]();
         default:
           return assertNever(bName, "builtin");

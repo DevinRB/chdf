@@ -1,5 +1,5 @@
-// Comprehensive coverage of all 17 spec §13 AdvisoryCode values, including A-INT-WRAP (S14),
-// A-EXACT-LARGE, A-WIDE-STRING, A-RIGHT-UNFILTERED, and A-SCHEME-MISMATCH positive/negative controls and invariants.
+// Comprehensive coverage of all 18 spec §13 AdvisoryCode values, including A-INT-WRAP (S14),
+// A-EXACT-LARGE, A-WIDE-STRING, A-RIGHT-UNFILTERED, A-SCHEME-MISMATCH, and A-VIEW-SCAN positive/negative controls and invariants.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -18,6 +18,7 @@ import {
   type AdvisoryCode,
   type Plan,
 } from "../src/index.ts";
+import { syncMockConnection } from "../src/connect.ts";
 import { seal } from "../src/seal.ts";
 import { panamaAdjust } from "../src/packs/futures.ts";
 import { snapshotOf, table } from "./snapshots.ts";
@@ -40,6 +41,7 @@ const ALL_ADVISORY_CODES: readonly AdvisoryCode[] = [
   "A-MODEL-ASSUMPTION",
   "A-NONCAUSAL",
   "A-SCHEME-MISMATCH",
+  "A-VIEW-SCAN",
 ];
 
 type Row = Record<string, any>;
@@ -391,6 +393,7 @@ test("L14, S14 [fixture]: §13 advise() never alters SQL/planHash, round-trips t
     full
       .withRoles({ identifiers: [["k_lc", { scheme: "acct" }], ["msg", { scheme: "order" }]] })
       .filter((r: Row) => r.k_lc.cast(t.String).eq(r.msg)), // A-SCHEME-MISMATCH
+    (catalog(snapshotOf([{ ...table("adv", "plain_v", [["k", "String"]]), engine: "View", isView: true, viewKind: "view" }])).db as Record<string, Record<string, FrameLike>>)["adv"]!["plain_v"]!, // A-VIEW-SCAN
   ];
   for (const q of sampleQueries) for (const a of q.advise()) observed.add(a.code);
   assert.deepEqual([...observed].sort(), [...ALL_ADVISORY_CODES].sort());
@@ -495,13 +498,18 @@ test("§8.1, §13, L11, L12 [fixture]: advise() emits A-SCHEME-MISMATCH on confl
   );
   assert.equal(mismatches(orders.filter((r: Row) => r.account_no.eq("acct:123"))).length, 0);
 
-  // 3. Union across branches (including reordered columns) with differing schemes:
+  // 3. Union across branches (including reordered columns) with differing schemes or branded vs unbranded:
   const b1 = orders.select("account_no", "ts");
   const b2 = invoices.select("supplier_ref", "ts").rename({ supplier_ref: "account_no" });
   const b2Reordered = invoices.select("ts", "supplier_ref").rename({ supplier_ref: "account_no" });
   assert.equal(mismatches(b1.union(b2)).length, 1);
   assert.equal(mismatches(b1.union(b2Reordered)).length, 1);
-  assert.equal(mismatches(b1.union(invoicesBase.select("account_no", "ts"))).length, 0);
+  assert.equal(mismatches(b1.union(invoicesBase.select("account_no", "ts"))).length, 1);
+  assert.equal(
+    mismatches((b1.assign((r: Row) => ({ account_no: r.account_no.unbrand() })) as FrameLike).union(invoicesBase.select("account_no", "ts"))).length,
+    0,
+  );
+  assert.equal(mismatches(b1.union(invoicesBase.select("account_no", "ts").withRoles({ concordance: true }))).length, 0);
 
   // 4. Advisories never alter SQL/params/planHash, round-trip via loadPlan, and populate seal governance:
   const sample = orders.join(invoices, { on: { account_no: "supplier_ref" }, expect: "1:1" });
@@ -667,5 +675,256 @@ test("§4.2, S25, L14 [fixture]: advise() emits A-VALUE-OUTSIDE on exclusive num
   assert.equal(outside(loans.filter((r) => r.fund_pretium_id.eq(param("id"))).bind({ id: "bad" })).length, 1);
   assert.equal(outside(loans.filter((r) => r.fund_pretium_id.eq(param("id"))).bind({ id: "fund:alpha_2" })).length, 0);
   assert.equal(outside(loans.filter((r) => r.re2_only.eq("anything"))).length, 0);
+});
+
+test("§8.1, §13, L11, L12 [fixture]: explicit unbrand() suppresses A-SCHEME-MISMATCH while cast(t.String) preserves it, and isIn()/union() close scheme blind spots (#530)", () => {
+  const snap = snapshotOf([
+    {
+      ...table("erp", "ids_530", [
+        ["fund_id", "String"],
+        ["acct_id", "String"],
+        ["raw_id", "String"],
+      ]),
+      roles: {
+        inferred: {},
+        annotated: {
+          identifiers: [
+            ["fund_id", { scheme: "fund" }],
+            ["acct_id", { scheme: "account" }],
+          ],
+        },
+      },
+    },
+  ]);
+  const cat = catalog(snap);
+  const tbl = cat.db["erp"]!["ids_530"]! as unknown as FrameLike;
+  const mismatches = (f: FrameLike) => f.advise().filter((a) => a.code === "A-SCHEME-MISMATCH");
+
+  // Intentional cast(t.String) still triggers A-SCHEME-MISMATCH and suggests unbrand():
+  const castCmp = tbl.filter((r: Row) => r.fund_id.cast(t.String).eq(r.raw_id));
+  const castAdvice = mismatches(castCmp);
+  assert.equal(castAdvice.length, 1);
+  assert.match(castAdvice[0]!.suggestion ?? "", /unbrand\(\)/);
+
+  // Explicit unbrand() drops #schemeTarget cleanly (including behind cast()) and lowers as identity SQL:
+  const unbrandCmp = tbl.filter((r: Row) => r.fund_id.unbrand().eq(r.raw_id));
+  assert.equal(mismatches(unbrandCmp).length, 0);
+  assert.equal(mismatches(tbl.filter((r: Row) => r.fund_id.unbrand().cast(t.String).eq(r.acct_id))).length, 0);
+  const baseSql = tbl.filter((r: Row) => r.fund_id.eq(r.raw_id)).sql();
+  assert.deepEqual({ sql: unbrandCmp.sql().sql, params: unbrandCmp.sql().params }, { sql: baseSql.sql, params: baseSql.params });
+
+  // Literals & list parameters in isIn() remain silent:
+  assert.equal(mismatches(tbl.filter((r: Row) => r.fund_id.isIn(["F-1", "F-2"]))).length, 0);
+  assert.equal(mismatches(tbl.filter((r: Row) => r.fund_id.isIn(param("ids"))).bind({ ids: ["F-1"] })).length, 0);
+
+  // IR isIn() comparing column expressions emits A-SCHEME-MISMATCH unless unbranded or concordance:
+  const rawPlan = tbl.filter((r: Row) => r.fund_id.eq(r.acct_id)).toIR() as {
+    root: { kind: string; source: Plan["root"]; predicates: unknown[] };
+  };
+  const makeInPlan = (arg: unknown, values: unknown[]): Plan => ({
+    ...(tbl.toIR() as Plan),
+    root: {
+      kind: "filter",
+      source: rawPlan.root.source,
+      predicates: [{ kind: "in", arg, values }],
+    } as Plan["root"],
+  });
+  const colNode = (name: string) => ({ kind: "col", name });
+  const inConflict = (cat as unknown as { frame(p: Plan): FrameLike }).frame(makeInPlan(colNode("fund_id"), [colNode("acct_id")]));
+  assert.equal(inConflict.advise().filter((a) => a.code === "A-SCHEME-MISMATCH").length, 1);
+
+  const inBrandedVsRaw = (cat as unknown as { frame(p: Plan): FrameLike }).frame(makeInPlan(colNode("fund_id"), [colNode("raw_id")]));
+  assert.equal(inBrandedVsRaw.advise().filter((a) => a.code === "A-SCHEME-MISMATCH").length, 1);
+
+  const inUnbranded = (cat as unknown as { frame(p: Plan): FrameLike }).frame(
+    makeInPlan({ kind: "builtin", name: "unbrand", args: [colNode("fund_id")], options: {} }, [colNode("raw_id")]),
+  );
+  assert.equal(inUnbranded.advise().filter((a) => a.code === "A-SCHEME-MISMATCH").length, 0);
+});
+
+test("§13, L11 [fixture]: advise() emits A-VIEW-SCAN on plain, parameterized, and stacked views (recommending catalog RMV/MV targets) without false positives on RMV target tables, and final() rejects views (#530)", () => {
+  const snap = snapshotOf([
+    {
+      ...table("core", "holdings_raw", [
+        ["as_of_date", "Date32"],
+        ["fund_id", "String"],
+        ["nav", "Float64"],
+      ]),
+      engine: "MergeTree",
+      rows: "500000",
+      sortingKey: ["as_of_date", "fund_id"],
+      primaryKey: ["as_of_date", "fund_id"],
+    },
+    {
+      ...table("core", "holdings_daily_mat", [
+        ["as_of_date", "Date32"],
+        ["fund_id", "String"],
+        ["nav", "Float64"],
+      ]),
+      engine: "ReplacingMergeTree",
+      rows: "500000",
+      sortingKey: ["as_of_date", "fund_id"],
+      primaryKey: ["as_of_date", "fund_id"],
+      rmvSourceView: {
+        database: "core",
+        view: "holdings_daily_rmv",
+        cadence: "EVERY 1 HOUR",
+        sources: [{ database: "core", table: "holdings_raw" }],
+      },
+    },
+    {
+      ...table("core", "v_holdings", [
+        ["as_of_date", "Date32"],
+        ["fund_id", "String"],
+        ["nav", "Float64"],
+      ]),
+      engine: "View",
+      isView: true,
+      viewKind: "view",
+      viewMeta: {
+        sources: [{ database: "core", table: "holdings_raw" }],
+      },
+    },
+    {
+      ...table("core", "v_holdings_stacked", [
+        ["as_of_date", "Date32"],
+        ["fund_id", "String"],
+        ["nav", "Float64"],
+      ]),
+      engine: "View",
+      isView: true,
+      viewKind: "view",
+      viewMeta: {
+        sources: [{ database: "core", table: "v_holdings" }],
+      },
+    },
+    {
+      ...table("core", "v_holdings_param", [
+        ["as_of_date", "Date32"],
+        ["nav", "Float64"],
+      ]),
+      engine: "ParameterizedView",
+      isView: true,
+      viewKind: "view",
+      viewMeta: {
+        sources: [{ database: "core", table: "holdings_raw" }],
+      },
+    },
+    {
+      ...table("core", "holdings_daily_rmv", [
+        ["as_of_date", "Date32"],
+        ["fund_id", "String"],
+        ["nav", "Float64"],
+      ]),
+      engine: "MaterializedView",
+      isView: true,
+      viewKind: "refreshable",
+      viewMeta: {
+        target: { database: "core", table: "holdings_daily_mat" },
+        sources: [{ database: "core", table: "holdings_raw" }],
+        refresh: { mode: "every", interval: "1 HOUR" },
+      },
+    },
+  ]);
+
+  const cat = catalog(snap);
+  const plainView = cat.db["core"]!["v_holdings"]! as unknown as FrameLike;
+  const stackedView = cat.db["core"]!["v_holdings_stacked"]! as unknown as FrameLike;
+  const matTarget = cat.db["core"]!["holdings_daily_mat"]! as unknown as FrameLike;
+  const rmvView = cat.db["core"]!["holdings_daily_rmv"]! as unknown as FrameLike;
+
+  // 1. Plain view emits A-VIEW-SCAN with RMV target suggestion and no bogus A-KEY-FILTER:
+  const plainAdv = plainView.advise();
+  assert.deepEqual(plainAdv.map((a) => a.code), ["A-VIEW-SCAN"]);
+  assert.match(plainAdv[0]!.message, /core\.v_holdings/);
+  assert.match(plainAdv[0]!.suggestion ?? "", /core\.holdings_daily_mat/);
+  assert.match(plainAdv[0]!.suggestion ?? "", /EVERY 1 HOUR/);
+
+  // 2. Stacked view notes upstream view and ClickHouse Code: 572 risk, plus RMV target:
+  const stackedAdv = stackedView.advise();
+  assert.deepEqual(stackedAdv.map((a) => a.code), ["A-VIEW-SCAN"]);
+  assert.match(stackedAdv[0]!.message, /Stacked view core\.v_holdings_stacked/);
+  assert.match(stackedAdv[0]!.message, /core\.v_holdings/);
+  assert.match(stackedAdv[0]!.message, /572/);
+  assert.match(stackedAdv[0]!.suggestion ?? "", /core\.holdings_daily_mat/);
+
+  // 3. Parameterized view (node.kind === "view") emits A-VIEW-SCAN whether cataloged or uncataloged:
+  const conn = syncMockConnection(snap);
+  const paramCatalogedAdv = conn.view("core.v_holdings_param", { as_of: "2026-01-01" }).advise();
+  assert.deepEqual(paramCatalogedAdv.map((a) => a.code), ["A-VIEW-SCAN"]);
+  assert.match(paramCatalogedAdv[0]!.suggestion ?? "", /core\.holdings_daily_mat/);
+  const paramUncatalogedAdv = conn.view("core.ad_hoc_pv", { k: 1 }).advise();
+  assert.deepEqual(paramUncatalogedAdv.map((a) => a.code), ["A-VIEW-SCAN"]);
+
+  // 4. Materialized storage target table (rmvSourceView) NEVER emits A-VIEW-SCAN, and supports .final():
+  const matPrunedCodes = codesOf(matTarget.final().filter((r: Row) => r.as_of_date.ge(lit("2026-01-01", t.Date32))));
+  assert.equal(matPrunedCodes.includes("A-VIEW-SCAN"), false);
+  assert.ok(matPrunedCodes.includes("A-FINAL-LARGE"));
+
+  // 5. .final() rejects all views (isView === true) via builder and loadPlan, while preserving tableRef.final():
+  assert.throws(() => (plainView as unknown as { final(): unknown }).final(), (e: unknown) => (e as { code?: string }).code === "E-TYPE");
+  assert.throws(() => (rmvView as unknown as { final(): unknown }).final(), (e: unknown) => (e as { code?: string }).code === "E-TYPE");
+  const rawFinalPlan = (matTarget as unknown as { final(): { toIR(): Plan } }).final().toIR();
+  const viewFinalPlan: Plan = {
+    ...rawFinalPlan,
+    root: { ...(rawFinalPlan.root as { kind: "scan"; final: true }), database: "core", table: "v_holdings" } as Plan["root"],
+  };
+  assert.throws(() => (cat as unknown as { frame(p: Plan): FrameLike }).frame(viewFinalPlan), (e: unknown) => (e as { code?: string }).code === "E-TYPE");
+  assert.doesNotThrow(() => tableRef("core", "unannotated_rmt", { id: t.UInt64 }).final().sql());
+});
+
+test("§13 [fixture]: keyColOf() ignores non-monotonic hash/modulo sorting keys and monotonic builtins clear A-KEY-WRAPPED (#530)", () => {
+  const mkTable = (tblName: string, sortingKey: string[]) =>
+    catalog(
+      snapshotOf([
+        {
+          ...table("mkt", tblName, [
+            ["user_id", "String"],
+            ["ts", "DateTime('UTC')"],
+            ["d", "Date32"],
+            ["n", "Int64"],
+            ["note", "String"],
+          ]),
+          engine: "MergeTree",
+          rows: "500000",
+          sortingKey,
+          primaryKey: sortingKey,
+        },
+      ]),
+    ).db["mkt"]![tblName]! as unknown as FrameLike;
+
+  for (const exprKey of [
+    "sipHash64(user_id)",
+    "cityHash64(user_id)",
+    "xxHash64(user_id)",
+    "farmHash64(user_id)",
+    "MD5(user_id)",
+    "SHA256(user_id)",
+    "murmurHash2_32(user_id)",
+    "murmurHash3_32(user_id)",
+    "halfMD5(user_id)",
+    "modulo(n, 64)",
+    "n % 64",
+  ]) {
+    const tbl = mkTable(`hash_${exprKey.replace(/[^a-zA-Z0-9]/g, "_")}`, [exprKey]);
+    const eqAdv = codesOf(tbl.filter((r: Row) => r.user_id.eq("u1").and(r.n.eq(1))).select("note"));
+    // Must not falsely assume user_id/n equality prunes granules (A-WIDE-STRING remains, no bogus A-KEY-WRAPPED):
+    assert.ok(eqAdv.includes("A-WIDE-STRING"), `expected A-WIDE-STRING for ${exprKey}, got ${eqAdv.join(",")}`);
+    assert.equal(eqAdv.includes("A-KEY-WRAPPED"), false, `unexpected A-KEY-WRAPPED for ${exprKey}`);
+  }
+
+  // Direct string key with unbrand() does NOT emit A-KEY-WRAPPED:
+  const brandedKey = mkTable("branded_key", ["user_id"]).withRoles({ identifiers: [["user_id", { scheme: "uid" }]] });
+  const unbrandCodes = codesOf(brandedKey.filter((r: Row) => r.user_id.unbrand().eq("u1")));
+  assert.deepEqual(unbrandCodes, []);
+
+  // Bucket-floor modulo and monotonic date expressions still extract sorting keys and prune cleanly:
+  const bucketed = mkTable("bucketed", ["n - (n % 60000)"]);
+  assert.deepEqual(codesOf(bucketed.filter((r: Row) => r.n.ge(0))), []);
+  const dateKeyed = mkTable("date_keyed", ["d"]);
+  assert.deepEqual(codesOf(dateKeyed.filter((r: Row) => r.d.addDays(-35).ge(lit("2026-01-01", t.Date32)))), []);
+  assert.deepEqual(codesOf(dateKeyed.filter((r: Row) => r.d.startOfQuarter().ge(lit("2026-01-01", t.Date32)))), []);
+  assert.deepEqual(codesOf(dateKeyed.filter((r: Row) => r.d.plus("1d").ge(lit("2026-01-01", t.Date32)))), []);
+  assert.deepEqual(codesOf(dateKeyed.filter((r: Row) => r.d.minus("1d").ge(lit("2026-01-01", t.Date32)))), []);
 });
 
