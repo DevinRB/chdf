@@ -12,19 +12,35 @@ import {
   asc,
   canonicalize,
   catalog,
+  coalesce,
   connect,
   count,
+  cumeDist,
+  denseRank,
   desc,
   expr,
+  greatest,
   law,
+  least,
+  lit,
   loadPlan,
+  nthValue,
+  ntile,
+  param,
+  percentRank,
   planHash,
+  rank,
+  rowNumber,
+  subquery,
   t,
   tableRef,
+  when,
   where,
   type CatalogSnapshot,
   type RequestPolicy,
 } from "../src/index.ts";
+import { BUILTINS } from "../src/builtins.ts";
+import { KERNELS } from "../src/expr.ts";
 import * as modelEntry from "../src/model.ts";
 import { createModel, fromRequest, rollup, semanticOverlay, summarize, validateRequest } from "../src/model.ts";
 import { snapshotOf, typesOf } from "../src/pull.ts";
@@ -1993,5 +2009,550 @@ test("§4.3, §8.1, L8, L11, S8, S15, S19 [fixture]: H2 Semantic Layer v2 RLS po
   );
 });
 
+// ---- #522: Exhaustive replayNode() coverage (71 builtins, 24 kernels, subquery) ------------
 
+test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture]: replayNode exhaustively round-trips all 71 builtins, all 24 kernels, and subquery across snapshotOf -> catalog -> createModel -> summarize/fromRequest -> SQL (#522)", () => {
+  const eventsCols = {
+    id: t.UInt32,
+    ts: t.DateTime("UTC"),
+    ts3: t.DateTime64(3, "UTC"),
+    day: t.Date,
+    day32: t.Date32,
+    name: t.String,
+    opt_name: t.Nullable(t.String),
+    date_str: t.String,
+    amount: t.Float64,
+    weight: t.Float64,
+    qty: t.Int64,
+    opt_qty: t.Nullable(t.Int64),
+    dec: t.Decimal(18, 2),
+    tags: t.Array(t.String),
+    nums: t.Array(t.Int64),
+    day_arr: t.Array(t.Date),
+    nested: t.Array(t.Array(t.Int64)),
+    meta: t.Map(t.String, t.String),
+    map_i: t.Map(t.Int64, t.String),
+    pair: t.Tuple(t.String, t.Int64),
+    doc: t.JSON,
+  };
+  const cfgCols = {
+    k: t.String,
+    max_qty: t.Int64,
+  };
+  const events = tableRef("m522", "events", eventsCols);
+  const cfg = tableRef("m522", "cfg", cfgCols);
 
+  const overlays = semanticOverlay(
+    { m522: { events, cfg } },
+    {
+      m522: {
+        events: {
+          roles: {
+            eventTime: "ts",
+            tieBreakSeq: "id",
+          },
+          unique: [["id"]],
+          dimensions: (r) => ({
+            // String (20)
+            s_len: r.name.str.len(),
+            s_lower: r.name.str.lower(),
+            s_upper: r.name.str.upper(),
+            s_slice1: r.name.str.slice(2),
+            s_slice2: r.name.str.slice(1, 3),
+            s_contains_lit: r.name.str.contains("foo"),
+            s_contains_param: r.name.str.contains(param("p_sub")),
+            s_starts: r.name.str.startsWith("a"),
+            s_ends: r.name.str.endsWith("z"),
+            s_like: r.name.str.like("%x%"),
+            s_concat: r.name.str.concat("-", r.date_str),
+            s_replace: r.name.str.replace("a", "b"),
+            s_trim: r.name.str.trim(),
+            s_triml: r.name.str.trimLeft(),
+            s_trimr: r.name.str.trimRight(),
+            s_split: r.name.str.split(","),
+            s_match: r.name.str.match("^a"),
+            s_extract: r.name.str.extract("([0-9]+)"),
+            s_reprep: r.name.str.replaceRegex("[0-9]+", "n"),
+            s_padl1: r.name.str.padLeft(5),
+            s_padl2: r.name.str.padLeft(5, "0"),
+            s_padr1: r.name.str.padRight(5),
+            s_padr2: r.name.str.padRight(5, "_"),
+            s_pos: r.name.str.position("x"),
+            // Bytes (2)
+            b_len: r.name.bytes.len(),
+            b_slice1: r.name.bytes.slice(1),
+            b_slice2: r.name.bytes.slice(1, 2),
+            // DateTime (14)
+            d_floor_fixed: r.ts.dt.floor("1h"),
+            d_floor_tz: r.ts.dt.floor("1d", { tz: "America/New_York" }),
+            d_floor_date: r.day.dt.floorDate("1mo"),
+            d_diff: r.ts.dt.diff(lit("2026-01-01T00:00:00Z", t.DateTime("UTC")), "h"),
+            d_year_date: r.day.dt.year(),
+            d_month_date: r.day.dt.month(),
+            d_day_date: r.day.dt.day(),
+            d_dow_date: r.day.dt.dayOfWeek(),
+            d_week_date: r.day.dt.week(),
+            d_quarter_date: r.day.dt.quarter(),
+            d_year_tz: r.ts.dt.year({ tz: "America/New_York" }),
+            d_hour_tz: r.ts.dt.hour({ tz: "America/New_York" }),
+            d_minute: r.ts.dt.minute(),
+            d_second: r.ts.dt.second(),
+            d_fmt_date: r.day.dt.format("%Y-%m-%d"),
+            d_fmt_tz: r.ts.dt.format(param("p_fmt"), { tz: "America/New_York" }),
+            d_parse_default: r.date_str.dt.parse(),
+            d_parse_opts: r.date_str.dt.parse({ format: "%Y-%m-%d %H:%M:%S", tz: "America/New_York", type: t.DateTime("America/New_York") }),
+            // Array (11)
+            a_len: r.tags.arr.len(),
+            a_at: r.tags.arr.at(1),
+            a_contains_str: r.tags.arr.contains("hot"),
+            a_contains_date: r.day_arr.arr.contains("2026-01-01"),
+            a_map: r.tags.arr.map((s) => s.str.upper()),
+            a_map_nested: r.nested.arr.map((xs) => xs.arr.exists((n) => n.gt(0))),
+            a_filter: r.tags.arr.filter((s) => s.str.len().gt(1)),
+            a_exists: r.tags.arr.exists((s) => s.eq("hot")),
+            a_all: r.tags.arr.all((s) => s.str.len().gt(0)),
+            a_distinct: r.tags.arr.distinct(),
+            a_sort: r.tags.arr.sort(),
+            a_flatten: r.nested.arr.flatten(),
+            a_sum: r.nums.arr.sum(),
+            // Bare / collection / temporal / math / multi-arg (24)
+            j_path: r.doc.jsonPath("k", t.String),
+            t_at: r.pair.tupleAt(2),
+            m_keys: r.meta.keys(),
+            m_at_str: r.meta.at("k"),
+            m_at_i64: r.map_i.at(9007199254740993n),
+            t_plus: r.ts.plus("1h"),
+            t_minus: r.day.minus("1mo"),
+            t_ldom_date: r.day.lastDayOfMonth(),
+            t_ldom_tz: r.ts.lastDayOfMonth({ tz: "America/New_York" }),
+            t_ieom_date: r.day.isEndOfMonth(),
+            t_ieom_tz: r.ts.isEndOfMonth({ tz: "America/New_York" }),
+            t_add_mo: r.day.addMonths(2),
+            t_add_days: r.day32.addDays(-3),
+            t_soq_date: r.day.startOfQuarter(),
+            t_soq_tz: r.ts.startOfQuarter({ tz: "America/New_York" }),
+            m_round0: r.amount.round(),
+            m_round2: r.amount.round(2),
+            m_floor: r.amount.floor(),
+            m_ceil: r.amount.ceil(),
+            m_sign: r.amount.sign(),
+            m_ln: r.amount.ln(),
+            m_log2: r.amount.log2(),
+            m_log10: r.amount.log10(),
+            m_exp: r.amount.exp(),
+            m_sqrt: r.amount.sqrt(),
+            m_erf: r.amount.erf(),
+            m_erfc: r.amount.erfc(),
+            g_coal_row: coalesce(null, r.opt_name, "fallback"),
+            g_great_row: greatest(r.qty, 10),
+            g_least_row: least(100, r.qty),
+            g_fill_row: r.opt_name.fillNull("none"),
+            g_in_date: r.day.isIn(["2026-01-01", "2026-01-02"]),
+            g_when: when([[r.qty.gt(10), "big"], [r.qty.gt(0), "small"]], "zero"),
+            // Ranking kernels in window scopes (7)
+            k_rownum: rowNumber({ orderBy: [asc(r.ts), asc(r.id)] }).over({ by: r.name }),
+            k_rank: rank({ orderBy: [desc(r.amount)] }).over({ by: r.name }),
+            k_dense: denseRank({ orderBy: [desc(r.amount)] }).over({ by: r.name }),
+            k_ntile_ord: ntile(4, { orderBy: [asc(r.amount), asc(r.id)] }).over({ by: r.name }),
+            k_ntile_def: ntile(3).over({ by: r.name }),
+            k_prank: percentRank({ orderBy: [asc(r.amount)] }).over({ by: r.name }),
+            k_cdist: cumeDist({ orderBy: [asc(r.amount)] }).over({ by: r.name }),
+            k_nth: nthValue(r.amount, 2, { orderBy: [asc(r.amount), asc(r.id)] }).over({ by: r.name }),
+            // Uncorrelated scalar subquery in dimension
+            sub_gt: r.qty.gt(subquery(cfg.agg((c) => ({ m: c.max_qty.max() })))),
+          }),
+          measures: (r: any) => ({
+            n_rows: count(),
+            n_col: r.opt_qty.count().distinct().where(r.qty.gt(0)),
+            m_sum: r.qty.sum(),
+            m_sum_min: r.qty.sum({ minCount: 2 }).where(r.qty.gt(0)),
+            m_mean: r.amount.mean(),
+            m_min: r.amount.min(),
+            m_max: r.amount.max(),
+            m_uniq: r.name.nunique(),
+            m_uniq_appx: r.name.nunique({ approx: true }),
+            m_std: r.amount.std(),
+            m_std0: r.amount.std({ ddof: 0 }),
+            m_var: r.amount.var(),
+            m_var0: r.amount.var({ ddof: 0 }),
+            m_cov: r.amount.cov(r.weight),
+            m_cov0: r.amount.cov(r.weight, { ddof: 0 }),
+            m_corr: r.amount.corr(r.weight),
+            m_q50: r.amount.quantile(0.5),
+            m_q95_appx: r.amount.quantile(0.95, { approx: true }),
+            m_wavg: r.amount.wavg(r.weight),
+            m_first_def: r.name.first(),
+            m_first_ord: r.name.first({ orderBy: [desc(r.amount), asc(r.id)] }),
+            m_last: r.name.last({ orderBy: [asc(r.ts), asc(r.id)] }),
+            m_argmax_1: r.name.argMax(r.amount),
+            m_argmax_n: r.name.argMax([r.amount, r.qty]),
+            m_argmin_1: r.name.argMin(r.amount),
+            m_argmin_n: r.name.argMin([r.amount, r.qty]),
+            m_ewm_dur: r.amount.ewm({ halflife: "1d", orderBy: [asc(r.ts), asc(r.id)] }),
+            m_ewm_rows: r.amount.ewm({ halflife: { rows: 3 }, orderBy: [asc(r.ts), asc(r.id)] }),
+            m_coal_agg: coalesce(0, r.opt_qty.sumOrNull()),
+            m_great_agg: greatest(0, r.qty.sum()),
+            m_least_agg: least(100, r.qty.sum()),
+            m_fill_agg: r.opt_qty.sumOrNull().fillNull(0),
+            m_sub_where: count().where(r.qty.gt(subquery(cfg.agg((c) => ({ m: c.max_qty.max() }))))),
+            m_derived_sub: {
+              kind: "derived",
+              expr: (m: any) => m.m_sum.add(subquery(cfg.agg((c) => ({ m: c.max_qty.max() }))).fillNull(0n)),
+            },
+            d_rank: { kind: "derived", expr: (m: any) => rank({ orderBy: [desc(m.m_sum)] }).over({}) },
+            d_dense: { kind: "derived", expr: (m: any) => denseRank({ orderBy: [desc(m.m_sum)] }).over({}) },
+            d_prank: { kind: "derived", expr: (m: any) => percentRank({ orderBy: [asc(m.m_sum)] }).over({}) },
+            d_cdist: { kind: "derived", expr: (m: any) => cumeDist({ orderBy: [asc(m.m_sum)] }).over({}) },
+          }),
+        },
+      },
+    },
+  );
+
+  const toSnapCols = (db: string, tbl: string, specMap: Record<string, { readonly text: string }>) =>
+    Object.entries(specMap).map(([name, sp], i) => ({ database: db, table: tbl, name, type: sp.text, comment: "", position: String(i + 1) }));
+
+  const snap = snapshotOf({
+    serverVersion: "26.8.0",
+    pulledAt: "2026-12-01T00:00:00Z",
+    tables: [
+      { database: "m522", name: "events", engine: "Memory", comment: "" },
+      { database: "m522", name: "cfg", engine: "Memory", comment: "" },
+    ],
+    columns: [
+      ...toSnapCols("m522", "events", eventsCols),
+      ...toSnapCols("m522", "cfg", cfgCols),
+    ],
+    semantics: overlays,
+  });
+
+  // Walk serialized snapshot ASTs and prove 100% coverage of all 71 builtins, all 24 kernels, and subquery.
+  const seenBuiltins = new Set<string>();
+  const seenKernels = new Set<string>();
+  const seenKinds = new Set<string>();
+  const visitAst = (root: unknown): void => {
+    const stack: unknown[] = [root];
+    while (stack.length) {
+      const cur = stack.pop();
+      if (!cur || typeof cur !== "object") continue;
+      if (Array.isArray(cur)) {
+        for (const x of cur) stack.push(x);
+        continue;
+      }
+      const obj = cur as Record<string, unknown>;
+      if (typeof obj["kind"] === "string") seenKinds.add(obj["kind"]);
+      if (obj["kind"] === "builtin" && typeof obj["name"] === "string") seenBuiltins.add(obj["name"]);
+      if (obj["kind"] === "agg" && typeof obj["kernel"] === "string") seenKernels.add(obj["kernel"]);
+      for (const v of Object.values(obj)) stack.push(v);
+    }
+  };
+  visitAst(snap.tables);
+
+  for (const b of Object.keys(BUILTINS)) {
+    assert.ok(seenBuiltins.has(b), `Exhaustive test must serialize builtin ${JSON.stringify(b)}`);
+  }
+  for (const k of Object.keys(KERNELS)) {
+    assert.ok(seenKernels.has(k), `Exhaustive test must serialize kernel ${JSON.stringify(k)}`);
+  }
+  for (const k of ["subquery", "lambda", "var", "case", "in", "at"]) {
+    assert.ok(seenKinds.has(k), `Exhaustive test must serialize ExprNode kind ${JSON.stringify(k)}`);
+  }
+
+  // Inject synthetic LHS untyped param comparison + stringTest node to also verify those replay paths cleanly.
+  const snapClone = JSON.parse(JSON.stringify(snap)) as any;
+  const evSem = snapClone.tables[0];
+  evSem.dimensions.push(
+    {
+      name: "syn_lhs_param_eq",
+      expr: { kind: "bin", op: "EQ", lhs: { kind: "param", name: "p_lhs_eq" }, rhs: { kind: "col", name: "name" } },
+    },
+    {
+      name: "syn_lhs_param_lt",
+      expr: { kind: "bin", op: "LT", lhs: { kind: "param", name: "p_lhs_lt" }, rhs: { kind: "col", name: "qty" } },
+    },
+    {
+      name: "syn_lower_contains",
+      expr: {
+        kind: "builtin",
+        name: "str.contains",
+        args: [
+          { kind: "col", name: "name" },
+          { kind: "builtin", name: "str.lower", args: [{ kind: "lit", type: "String", value: "needle" }], options: {} },
+        ],
+        options: {},
+      },
+    },
+  );
+
+  // Full JSON round-trip through catalog() -> createModel().
+  const cat = catalog(snapClone as CatalogSnapshot);
+  const replayed = createModel(cat);
+  const tbl = replayed.db["m522"]!["events"]!;
+
+  // Compile every dimension (window dims via `where`, all others via `by`) and every measure through summarize() -> safe-mode loadPlan -> sql()!
+  for (const dimName of tbl.dimensions) {
+    const q = dimName.startsWith("k_")
+      ? tbl.summarize({
+          where: { [dimName]: 1 },
+          by: ["name"],
+          measures: ["n_rows"],
+        })
+      : tbl.summarize({
+          by: [dimName],
+          measures: ["n_rows"],
+        });
+    const ir = canonicalize(q.toIR());
+    const reloaded = loadPlan(ir, { mode: "safe" });
+    assert.equal(planHash(reloaded), planHash(q.toIR()), `safe round-trip mismatch on dimension ${dimName}`);
+    assert.ok(q.sql().sql.length > 0, `SQL must compile for dimension ${dimName}`);
+  }
+
+  for (const mName of tbl.measures) {
+    const q = tbl.summarize({
+      by: ["name"],
+      measures: [mName],
+    });
+    const ir = canonicalize(q.toIR());
+    const reloaded = loadPlan(ir, { mode: "safe" });
+    assert.equal(planHash(reloaded), planHash(q.toIR()), `safe round-trip mismatch on measure ${mName}`);
+    assert.ok(q.sql().sql.length > 0, `SQL must compile for measure ${mName}`);
+  }
+
+  // Verify fillNull on nullable agg preserves non-nullable return type & allows downstream integer division / arithmetic.
+  const aggFillPlan = tbl.summarize({ measures: ["m_fill_agg"] });
+  const aggFillCol = (aggFillPlan as unknown as { cols: readonly { readonly name: string; readonly rt: { readonly text: string; readonly nullable: boolean } }[] }).cols.find((c) => c.name === "m_fill_agg");
+  assert.equal(aggFillCol?.rt.text, "Int64");
+  assert.equal(aggFillCol?.rt.nullable, false);
+
+  // Verify direct fromRequest also replays ranking filters/measures, argMax/argMin, bare builtins, and subquery cleanly.
+  const reqFrame = fromRequest(replayed, {
+    from: "events",
+    where: [{ col: "k_ntile_ord", op: "eq", value: 1 }],
+    by: ["t_ldom_date", "d_parse_opts", "sub_gt"],
+    measures: ["m_argmax_1", "m_argmin_n", "m_derived_sub", "d_prank"],
+    orderBy: ["t_ldom_date"],
+  });
+  const reqSql = reqFrame.sql();
+  assert.ok(reqSql.sql.includes("ntile("), "ntile() must appear in generated SQL, never count()");
+  assert.ok(Object.values(core.wireParams(reqSql)).includes("4"), "ntile(4) parameter must carry n=4");
+  assert.ok(reqSql.sql.includes("argMaxOrNull("));
+  assert.ok(reqSql.sql.includes("argMinOrNull("));
+
+  // Verify L8/L11 refusal: rawQuery embedded inside a subquery.plan in a snapshot must be rejected with E-IR.
+  const rawSubSnap = JSON.parse(JSON.stringify(snap)) as any;
+  const subDim = rawSubSnap.tables[0].dimensions.find((d: any) => d.name === "sub_gt");
+  const walkAndCorrupt = (node: any): boolean => {
+    if (!node || typeof node !== "object") return false;
+    if (node.kind === "subquery") {
+      node.plan = { kind: "rawQuery", sql: "SELECT 1", columns: [{ name: "v", type: "Int64" }], params: [] };
+      return true;
+    }
+    for (const v of Object.values(node)) if (walkAndCorrupt(v)) return true;
+    return false;
+  };
+  assert.ok(walkAndCorrupt(subDim.expr));
+  assert.equal(codeOf(() => catalog(rawSubSnap)), "E-IR");
+});
+
+test("§4.3, §5.1, §5.3, L11, S1, S4, S15 [fixture]: live ClickHouse execution of replayed ranking kernels, argMax/argMin, bare math/date builtins, dt.floorDate, dt.parse, lambdas, and subquery via snapshot -> createModel (#522)", () => {
+  const M522_DB = "m522_live_db";
+  eng.exec(`DROP DATABASE IF EXISTS ${M522_DB}`);
+  eng.exec(`CREATE DATABASE ${M522_DB}`);
+  eng.exec(`CREATE TABLE ${M522_DB}.events (
+    id UInt32,
+    grp String,
+    ts DateTime('UTC'),
+    day Date,
+    day_str String,
+    amount Float64,
+    opt Nullable(Int64),
+    tags Array(String)
+  ) ENGINE = Memory`);
+  eng.exec(`CREATE TABLE ${M522_DB}.thresholds (
+    k String,
+    min_amt Float64
+  ) ENGINE = Memory`);
+
+  eng.load(`${M522_DB}.events`, [
+    { id: 1, grp: "A", ts: "2026-01-15 08:00:00", day: "2026-01-15", day_str: "2026-01-15", amount: 10, opt: null, tags: ["alpha", "hot"] },
+    { id: 2, grp: "A", ts: "2026-01-31 12:00:00", day: "2026-01-31", day_str: "2026-01-31", amount: 20, opt: 5, tags: ["ab", "cold"] },
+    { id: 3, grp: "A", ts: "2026-02-10 09:00:00", day: "2026-02-10", day_str: "2026-02-10", amount: 30, opt: null, tags: ["abc", "hot"] },
+    { id: 4, grp: "A", ts: "2026-03-05 18:00:00", day: "2026-03-05", day_str: "2026-03-05", amount: 40, opt: 15, tags: ["a", "x"] },
+  ]);
+  eng.load(`${M522_DB}.thresholds`, [
+    { k: "floor", min_amt: 15 },
+  ]);
+
+  const evCols = {
+    id: t.UInt32,
+    grp: t.String,
+    ts: t.DateTime("UTC"),
+    day: t.Date,
+    day_str: t.String,
+    amount: t.Float64,
+    opt: t.Nullable(t.Int64),
+    tags: t.Array(t.String),
+  };
+  const thCols = { k: t.String, min_amt: t.Float64 };
+  const eventsRef = tableRef(M522_DB, "events", evCols);
+  const thresholdsRef = tableRef(M522_DB, "thresholds", thCols);
+
+  const overlays = semanticOverlay(
+    { [M522_DB]: { events: eventsRef, thresholds: thresholdsRef } },
+    {
+      [M522_DB]: {
+        events: {
+          roles: { eventTime: "ts", tieBreakSeq: "id" },
+          unique: [["id"]],
+          dimensions: (r) => ({
+            bucket_def: ntile(2).over({ by: r.grp }),
+            bucket2_ord: ntile(2, { orderBy: [asc(r.amount), asc(r.id)] }).over({ by: r.grp }),
+            rownum_desc: rowNumber({ orderBy: [desc(r.amount), asc(r.id)] }).over({ by: r.grp }),
+            nth_2nd: nthValue(r.amount, 2, { orderBy: [asc(r.amount), asc(r.id)] }).over({ by: r.grp }),
+            ldom: r.day.lastDayOfMonth(),
+            ieom: r.day.isEndOfMonth(),
+            qtr: r.day.startOfQuarter(),
+            mo_next: r.day.addMonths(1),
+            day_next: r.day.addDays(1),
+            mo_floor: r.day.dt.floorDate("1mo"),
+            parsed_d: r.day_str.dt.parse({ format: "%Y-%m-%d", type: t.Date }),
+            parsed_ny: r.ts.dt.format("%Y-%m-%d %H:%i:%S", { tz: "America/New_York" }).dt.parse({ tz: "America/New_York", type: t.DateTime("America/New_York") }),
+            math_combo: r.amount.floor().add(r.amount.ceil()).add(r.amount.sign()).add(r.amount.log2().round(2)).add(r.amount.log10().round(2)),
+            coal_opt: coalesce(r.opt, 99),
+            great_50: greatest(r.amount, 25),
+            least_25: least(r.amount, 25),
+            tag_chars: r.tags.arr.map((s) => s.str.len().cast(t.Int64)).arr.sum(),
+            a_pref_cnt: r.tags.arr.filter((s) => s.str.startsWith("a")).arr.len(),
+            has_hot: r.tags.arr.exists((s) => s.eq("hot")),
+            all_nonempty: r.tags.arr.all((s) => s.str.len().gt(0)),
+            above_thresh: r.amount.gt(subquery(thresholdsRef.agg((c) => ({ v: c.min_amt.min() })))),
+          }),
+          measures: (r: any) => ({
+            n: count(),
+            amt_sum: r.amount.sum(),
+            top_id: r.id.argMax(r.amount),
+            bottom_id: r.id.argMin([r.amount, r.id]),
+            pos_sum: r.amount.sum({ minCount: 1 }).where(r.amount.gt(15)),
+            opt_sum: coalesce(0, r.opt.sumOrNull()),
+            coal_null_agg: coalesce(null, r.opt.sumOrNull(), 99),
+            coal_agg: r.opt.sumOrNull().fillNull(0),
+            derived_sub: {
+              kind: "derived",
+              expr: (m: any) => m.pos_sum.add(subquery(thresholdsRef.agg((c) => ({ v: c.min_amt.min() }))).fillNull(0)),
+            },
+            d_prank: { kind: "derived", expr: (m: any) => percentRank({ orderBy: [asc(m.amt_sum)] }).over({}) },
+            d_cdist: { kind: "derived", expr: (m: any) => cumeDist({ orderBy: [asc(m.amt_sum)] }).over({}) },
+            d_rank: { kind: "derived", expr: (m: any) => rank({ orderBy: [asc(m.amt_sum)] }).over({}) },
+            d_dense: { kind: "derived", expr: (m: any) => denseRank({ orderBy: [asc(m.amt_sum)] }).over({}) },
+          }),
+        },
+      },
+    },
+  );
+
+  const toSnapCols = (db: string, tbl: string, specMap: Record<string, { readonly text: string }>) =>
+    Object.entries(specMap).map(([name, sp], i) => ({ database: db, table: tbl, name, type: sp.text, comment: "", position: String(i + 1) }));
+
+  const snap = snapshotOf({
+    serverVersion: "26.8.0",
+    pulledAt: "2026-12-01T00:00:00Z",
+    tables: [
+      { database: M522_DB, name: "events", engine: "Memory", comment: "" },
+      { database: M522_DB, name: "thresholds", engine: "Memory", comment: "" },
+    ],
+    columns: [...toSnapCols(M522_DB, "events", evCols), ...toSnapCols(M522_DB, "thresholds", thCols)],
+    semantics: overlays,
+  });
+
+  // JSON snapshot round-trip model -> ClickHouse execution!
+  const snapModel = createModel(catalog(JSON.parse(JSON.stringify(snap)) as CatalogSnapshot));
+  const run = (f: core.Frame<any>) => {
+    const c = f.sql();
+    return eng.query(c.sql, core.wireParams(c));
+  };
+
+  // 1a. ntile(2) window filter dimension (default eventTime+tieBreakSeq order) + argMax/argMin + agg-grain coalesce/fillNull + derived subquery
+  const bucket1Rows = run(
+    snapModel.db[M522_DB]!["events"]!.summarize({
+      where: { bucket_def: 1 },
+      by: ["grp"],
+      measures: ["n", "top_id", "bottom_id", "pos_sum", "opt_sum", "coal_null_agg", "coal_agg", "derived_sub"],
+    }),
+  );
+  assert.deepEqual(bucket1Rows, [
+    { grp: "A", n: "2", top_id: "2", bottom_id: "1", pos_sum: "20", opt_sum: "0", coal_null_agg: "5", coal_agg: "5", derived_sub: "35" },
+  ]);
+
+  // 1b. Explicit-order ntile(2) + rowNumber + nthValue filtered live via ClickHouse
+  const bucket2Row3 = run(
+    snapModel.db[M522_DB]!["events"]!.summarize({
+      where: { bucket2_ord: 2, rownum_desc: 2, nth_2nd: 20 },
+      by: ["grp"],
+      measures: ["n", "top_id", "pos_sum"],
+    }),
+  );
+  assert.deepEqual(bucket2Row3, [
+    { grp: "A", n: "1", top_id: "3", pos_sum: "30" },
+  ]);
+
+  // 2. Derived ranking kernels (percentRank, cumeDist, rank, denseRank), bare builtins, dt.floorDate, dt.parse, lambdas, subquery
+  const rowDimRows = run(
+    fromRequest(snapModel, {
+      from: "events",
+      by: ["id", "ldom", "ieom", "qtr", "mo_next", "day_next", "mo_floor", "parsed_d", "parsed_ny", "coal_opt", "great_50", "least_25", "tag_chars", "a_pref_cnt", "has_hot", "all_nonempty", "above_thresh"],
+      measures: ["n", "amt_sum", "d_prank", "d_cdist", "d_rank", "d_dense"],
+      orderBy: ["id"],
+    }),
+  );
+  assert.equal(rowDimRows.length, 4);
+  const r1 = rowDimRows[0]!;
+  assert.equal(r1["d_prank"], "0");
+  assert.equal(r1["d_cdist"], "0.25");
+  assert.equal(r1["d_rank"], "1");
+  assert.equal(r1["d_dense"], "1");
+  assert.equal(r1["ldom"], "2026-01-31");
+  assert.equal(r1["ieom"], "false");
+  assert.equal(r1["qtr"], "2026-01-01");
+  assert.equal(r1["mo_next"], "2026-02-15");
+  assert.equal(r1["day_next"], "2026-01-16");
+  assert.equal(r1["mo_floor"], "2026-01-01");
+  assert.equal(r1["parsed_d"], "2026-01-15");
+  assert.equal(r1["parsed_ny"], "2026-01-15 03:00:00");
+  assert.equal(r1["coal_opt"], "99");
+  assert.equal(r1["great_50"], "25");
+  assert.equal(r1["least_25"], "10");
+  assert.equal(r1["tag_chars"], "8");
+  assert.equal(r1["a_pref_cnt"], "1");
+  assert.equal(r1["has_hot"], "true");
+  assert.equal(r1["all_nonempty"], "true");
+  assert.equal(r1["above_thresh"], "false");
+
+  const r2 = rowDimRows[1]!;
+  assert.equal(r2["ieom"], "true");
+  assert.equal(r2["coal_opt"], "5");
+  assert.equal(r2["has_hot"], "false");
+  assert.equal(r2["above_thresh"], "true");
+
+  const r4 = rowDimRows[3]!;
+  assert.equal(r4["d_prank"], "1");
+  assert.equal(r4["d_cdist"], "1");
+  assert.equal(r4["d_rank"], "4");
+  assert.equal(r4["d_dense"], "4");
+  assert.equal(r4["ldom"], "2026-03-31");
+  assert.equal(r4["great_50"], "40");
+  assert.equal(r4["least_25"], "25");
+
+  // 3. Direct math_combo execution verifies bare floor/ceil/sign/log2/log10/round replay numerically on ClickHouse.
+  const mathRows = run(
+    snapModel.db[M522_DB]!["events"]!.summarize({
+      where: { id: 1 },
+      by: ["math_combo"],
+      measures: ["n"],
+    }),
+  );
+  // 10 + 10 + 1 + 3.32 + 1 = 25.32
+  assert.equal(mathRows.length, 1);
+  assert.ok(Math.abs(Number(mathRows[0]!["math_combo"]) - 25.32) < 1e-6);
+
+  eng.exec(`DROP DATABASE IF EXISTS ${M522_DB}`);
+});

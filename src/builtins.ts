@@ -506,7 +506,13 @@ export const BUILTIN_BIND: Readonly<Record<Builtin, BuiltinBindFn>> = /* @__PURE
   const bindMulti = (name: "coalesce" | "greatest" | "least"): BuiltinBindFn =>
     (hay, node, ctx) => {
       const rest = node.args.slice(1).map((a, i) => ctx.at(["args", i + 1], () => ctx.bindExpr(a, ctx.isUntyped(a) ? hay.rt : undefined)));
-      return (hay as unknown as Record<string, Call>)[name]!(...rest);
+      const all = [hay, ...rest];
+      if (!all.some((e) => e.grain === "agg")) {
+        return (hay as unknown as Record<string, Call>)[name]!(...rest);
+      }
+      const MakeEx = hay.constructor as new (n: Node, g: Grain, r: RType, accessors?: boolean) => Ex;
+      const aligned = all.map((e, i) => (e.grain === "row" && node.args[i]!.kind === "lit" ? new MakeEx(e.node, "agg", e.rt, false) : e));
+      return (aligned[0] as unknown as Record<string, Call>)[name]!(...aligned.slice(1));
     };
 
   return Object.freeze({

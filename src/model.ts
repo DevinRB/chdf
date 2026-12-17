@@ -8,12 +8,15 @@ import type {
   AggRecord,
   AnalyticalRequest,
   AnyFrame,
+  Builtin as CBuiltin,
   Catalog,
   CatalogOfFrames,
   CatalogTypes,
   CompareSpec,
+  ExprNode,
   FixedDuration,
   Frame,
+  Kernel as CKernel,
   Measure,
   ModelDescription,
   ModelOverlay,
@@ -52,20 +55,27 @@ import {
   isEx,
   law,
   literal,
+  multiBuiltin,
+  nodeType,
+  nthValue,
   param,
   ranking,
   relativeDate,
   resolveDeferred,
   row,
   serverCall,
+  stringTest,
+  subqueryImpl,
   when,
   zoneOf,
+  type Builtin,
+  type Kernel,
   type Node,
 } from "./expr.ts";
-import { call, type Fr } from "./frame.ts";
+import { call, frameFromPlan, type Fr } from "./frame.ts";
 import { MAX_DEPTH, typeOf } from "./load.ts";
-import type { PlanNode, SortKey } from "./plan.ts";
-import { catalogSemantics, framePinned, isFrame } from "./semantics.ts";
+import { canonicalText, type PlanNode, type SortKey } from "./plan.ts";
+import { catalogSemantics, framePinned, isFrame, localSubquery, subqueryFrame } from "./semantics.ts";
 import { given, takes } from "./takes.ts";
 import { ANY, isNumeric, nullable, t, type RType } from "./types.ts";
 import { duration, fixedDuration } from "./value.ts";
@@ -132,14 +142,77 @@ const UNARY_METHOD: Readonly<Record<string, string>> = {
 
 type DynMethods = Record<string, (...args: unknown[]) => Ex>;
 
+type ExactUnion<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
+const _EXHAUSTIVE_EXPR_NODE: ExactUnion<Node["kind"], ExprNode["kind"]> = true;
+const _EXHAUSTIVE_BUILTIN: ExactUnion<Builtin, CBuiltin> = true;
+const _EXHAUSTIVE_KERNEL: ExactUnion<Kernel, CKernel> = true;
+void _EXHAUSTIVE_EXPR_NODE;
+void _EXHAUSTIVE_BUILTIN;
+void _EXHAUSTIVE_KERNEL;
+
+function assertNever(value: never, what: string): never {
+  return fail("E-IR", `Unsupported ${what} ${JSON.stringify(value)} in semantic model.`);
+}
+
+function hasRawPlanNode(root: unknown): boolean {
+  const stack: unknown[] = [root];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (cur === null || typeof cur !== "object") continue;
+    if (Array.isArray(cur)) {
+      for (let i = 0; i < cur.length; i++) stack.push(cur[i]);
+      continue;
+    }
+    const obj = cur as Record<string, unknown>;
+    if (obj["kind"] === "raw" || obj["kind"] === "rawQuery") return true;
+    for (const value of Object.values(obj)) if (value !== null && typeof value === "object") stack.push(value);
+  }
+  return false;
+}
+
+function litToJs(node: Extract<Node, { kind: "lit" }>): unknown {
+  if (node.value === null) return null;
+  const text = String(node.value);
+  const rt = typeOf(node.type);
+  if (rt.kind === "int" && /^-?\d{1,78}$/.test(text)) return BigInt(text);
+  if (rt.kind === "float") return Number(text);
+  if (rt.kind === "bool") return text === "true" ? true : text === "false" ? false : node.value;
+  if (rt.kind === "date" && /^-?\d{1,7}$/.test(text)) {
+    return new Date(Number(text) * 86_400_000).toISOString().slice(0, 10);
+  }
+  if (rt.kind === "time" && /^-?\d{1,19}$/.test(text)) {
+    const precision = rt.precision ?? 0;
+    const scale = 10n ** BigInt(precision);
+    const ticks = BigInt(text);
+    const fraction = ((ticks % scale) + scale) % scale;
+    return `${new Date(Number((ticks - fraction) / scale) * 1000).toISOString().slice(0, 19)}${precision ? `.${fraction.toString().padStart(precision, "0")}` : ""}Z`;
+  }
+  return node.value;
+}
+
+function litToInt(node: Node): number | bigint {
+  if (node.kind !== "lit" || node.value === null) {
+    return fail("E-IR", "Expected non-null integer literal in semantic expression.");
+  }
+  const b = BigInt(String(node.value));
+  const n = Number(b);
+  return Number.isSafeInteger(n) ? n : b;
+}
+
 /**
  * Replays a validated closed IR expression `Node` (stored in a catalog snapshot) into fluent `Ex`
  * calls against `cols`. Depth is bounded by `MAX_DEPTH` (L13) and raw SQL fragments are refused
  * (L8, L11).
  */
-function replayNode(node: Node, cols: Readonly<Record<string, Ex>>, vars: ReadonlyMap<string, Ex> = new Map(), depth = 0): Ex {
+function replayNode(
+  node: Node,
+  cols: Readonly<Record<string, Ex>>,
+  frames: readonly Fr[] = [],
+  vars: ReadonlyMap<string, Ex> = new Map(),
+  depth = 0,
+): Ex {
   if (depth > MAX_DEPTH) fail("E-IR", `Semantic expression is nested deeper than ${MAX_DEPTH} (L13).`);
-  const ex = (n: Node, v = vars): Ex => replayNode(n, cols, v, depth + 1);
+  const ex = (n: Node, v = vars): Ex => replayNode(n, cols, frames, v, depth + 1);
   const sortKeys = (keys: readonly SortKey[]) => keys.map((k) => ({ by: ex(k.expr), dir: k.dir, nulls: k.nulls, ...(k.collate === undefined ? {} : { collate: k.collate }) }));
   const durStr = (d: { readonly kind: "fixed"; readonly ns: string } | { readonly kind: "calendar"; readonly months: number }): string =>
     d.kind === "fixed" ? `${d.ns}ns` : `${d.months}mo`;
@@ -154,8 +227,11 @@ function replayNode(node: Node, cols: Readonly<Record<string, Ex>>, vars: Readon
       const bound = vars.get(node.name);
       return bound ?? fail("E-IR", `Unbound lambda variable ${JSON.stringify(node.name)} in semantic expression.`);
     }
-    case "lit":
-      return new Ex(node, "row", typeOf(node.type), false);
+    case "lit": {
+      const rt = typeOf(node.type);
+      if (!nodeType.has(node)) nodeType.set(node, rt);
+      return new Ex(node, "row", rt, false);
+    }
     case "param":
       if (node.type) return (node.optional ? param.optional(node.name, asTypeSpec(node.type)) : param(node.name, asTypeSpec(node.type))) as unknown as Ex;
       return (node.optional ? param.optional(node.name) : param(node.name)) as unknown as Ex;
@@ -167,6 +243,14 @@ function replayNode(node: Node, cols: Readonly<Record<string, Ex>>, vars: Readon
     case "bin": {
       let lhs = ex(node.lhs);
       let rhs = ex(node.rhs);
+      if (!isEx(lhs) && isEx(rhs)) {
+        if (node.op === "EQ") return rhs.eq(lhs);
+        if (node.op === "NEQ") return rhs.ne(lhs);
+        if (node.op === "LT") return rhs.gt(lhs);
+        if (node.op === "LTE") return rhs.ge(lhs);
+        if (node.op === "GT") return rhs.lt(lhs);
+        if (node.op === "GTE") return rhs.le(lhs);
+      }
       if (lhs.grain === "agg" && node.rhs.kind === "lit") rhs = new Ex(rhs.node, "agg", rhs.rt, false);
       if (rhs.grain === "agg" && node.lhs.kind === "lit") lhs = new Ex(lhs.node, "agg", lhs.rt, false);
       return (lhs as unknown as DynMethods)[BIN_METHOD[node.op]!]!(rhs);
@@ -185,12 +269,28 @@ function replayNode(node: Node, cols: Readonly<Record<string, Ex>>, vars: Readon
         return arg.isIn(p.optional ? param.optional(p.name) : param(p.name));
       }
       const vals = node.values.map((v) => {
-        if (v.kind === "lit") return v.value;
+        if (v.kind === "lit") return litToJs(v);
         return fail("E-IR", "Unsupported non-literal entry in IN list of semantic expression.");
       });
       return arg.isIn(vals);
     }
     case "case": {
+      if (
+        node.branches.length === 1 &&
+        node.branches[0]![0].kind === "unary" &&
+        node.branches[0]![0].op === "IS_NULL" &&
+        node.otherwise !== null &&
+        canonicalText(node.branches[0]![0].arg) === canonicalText(node.otherwise)
+      ) {
+        const base = ex(node.otherwise);
+        let fill = ex(node.branches[0]![1]);
+        if (isEx(base) && isEx(fill) && (base.rt.text === fill.rt.text || base.rt.kind === "any" || fill.rt.kind === "any")) {
+          if (base.grain === "agg" && fill.grain === "row" && node.branches[0]![1].kind === "lit") {
+            fill = new Ex(fill.node, "agg", fill.rt, false);
+          }
+          if (base.grain === fill.grain) return base.fillNull(fill);
+        }
+      }
       const branches = node.branches.map(([c, v]) => [ex(c), ex(v)] as const);
       return when(branches, node.otherwise === null ? undefined : ex(node.otherwise));
     }
@@ -200,8 +300,11 @@ function replayNode(node: Node, cols: Readonly<Record<string, Ex>>, vars: Readon
       return ex(node.arg).as(asTypeSpec(node.type));
     case "at": {
       if (node.key.kind !== "lit") return fail("E-IR", "Dynamic key in at() of semantic expression is not supported.");
-      const key = node.key.type === "String" ? node.key.value : Number(node.key.value);
-      return ex(node.base).at(key);
+      const base = ex(node.base);
+      const key = litToJs(node.key);
+      return base.rt.kind === "any" && typeof key === "bigint"
+        ? base.at(Number.isSafeInteger(Number(key)) ? Number(key) : String(key))
+        : base.at(key);
     }
     case "dictGet": {
       const keys = node.keys.map((k) => ex(k));
@@ -209,92 +312,231 @@ function replayNode(node: Node, cols: Readonly<Record<string, Ex>>, vars: Readon
       return dictGetImpl(node.dictionary, node.attribute, keys.length === 1 ? keys[0]! : keys, opts);
     }
     case "builtin": {
+      const bName = node.name;
+      if (bName === "coalesce" || bName === "greatest" || bName === "least") {
+        const argsEx = node.args.map((a) => ex(a));
+        const agg = argsEx.some((a) => a.grain === "agg");
+        const aligned = agg
+          ? argsEx.map((a, i) => (a.grain === "row" && node.args[i]!.kind === "lit" ? new Ex(a.node, "agg", a.rt, false) : a))
+          : argsEx;
+        return multiBuiltin(bName, aligned);
+      }
       const [recv, ...rest] = node.args;
       const recvEx = ex(recv!);
-      const target = recvEx as unknown as Record<string, DynMethods>;
       const opt = node.options;
-      const argVal = (a: Node): unknown => {
-        if (a.kind === "lit") {
-          if (/^U?Int/.test(a.type)) return Number(a.value);
-          return a.value;
+      const str = recvEx.str as unknown as DynMethods;
+      const bytes = recvEx.bytes as unknown as DynMethods;
+      const dt = recvEx.dt as unknown as DynMethods;
+      const arr = recvEx.arr as unknown as DynMethods;
+      switch (bName) {
+        case "str.len":
+        case "str.lower":
+        case "str.upper":
+        case "str.trim":
+        case "str.trimLeft":
+        case "str.trimRight":
+          return str[bName.slice(4)]!();
+        case "str.slice":
+          return rest.length === 1
+            ? str["slice"]!(litToInt(rest[0]!))
+            : str["slice"]!(litToInt(rest[0]!), litToInt(rest[1]!));
+        case "str.contains":
+        case "str.startsWith":
+        case "str.endsWith":
+        case "str.like": {
+          const needle = rest[0]!;
+          if (needle.kind === "lit" || needle.kind === "param") {
+            return str[bName.slice(4)]!(needle.kind === "lit" ? litToJs(needle) : ex(needle));
+          }
+          return stringTest(bName, recvEx, ex(needle));
         }
-        if (a.kind === "lambda") {
-          const pName = a.params[0]!;
-          return (item: Ex) => {
+        case "str.concat":
+          return str["concat"]!(...rest.map((a) => (a.kind === "lit" ? litToJs(a) : ex(a))));
+        case "str.replace":
+          return str["replace"]!(
+            rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!),
+            rest[1]!.kind === "lit" ? litToJs(rest[1]!) : ex(rest[1]!),
+          );
+        case "str.split":
+        case "str.match":
+        case "str.extract":
+          return str[bName.slice(4)]!(rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!));
+        case "str.replaceRegex":
+          return str["replaceRegex"]!(
+            rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!),
+            rest[1]!.kind === "lit" ? litToJs(rest[1]!) : ex(rest[1]!),
+          );
+        case "str.padLeft":
+        case "str.padRight": {
+          const len = litToInt(rest[0]!);
+          return rest.length > 1
+            ? str[bName.slice(4)]!(len, litToJs(rest[1]! as Extract<Node, { kind: "lit" }>))
+            : str[bName.slice(4)]!(len);
+        }
+        case "str.position":
+          return str["position"]!(rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!));
+        case "bytes.len":
+          return bytes["len"]!();
+        case "bytes.slice":
+          return rest.length === 1
+            ? bytes["slice"]!(litToInt(rest[0]!))
+            : bytes["slice"]!(litToInt(rest[0]!), litToInt(rest[1]!));
+        case "dt.floor":
+          return opt.tz !== undefined
+            ? dt["floor"]!(durStr(opt.every!), { tz: opt.tz })
+            : dt["floor"]!(durStr(opt.every!));
+        case "dt.floorDate":
+          return dt["floorDate"]!(durStr(opt.every!));
+        case "dt.diff":
+          return dt["diff"]!(ex(rest[0]!), opt.unit!);
+        case "dt.year":
+        case "dt.month":
+        case "dt.day":
+        case "dt.hour":
+        case "dt.dayOfWeek":
+        case "dt.week":
+        case "dt.quarter":
+          return opt.tz !== undefined ? dt[bName.slice(3)]!({ tz: opt.tz }) : dt[bName.slice(3)]!();
+        case "dt.minute":
+        case "dt.second":
+          return dt[bName.slice(3)]!();
+        case "dt.format": {
+          const pat = rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!);
+          return opt.tz !== undefined ? dt["format"]!(pat, { tz: opt.tz }) : dt["format"]!(pat);
+        }
+        case "dt.parse": {
+          const parseOpts: Record<string, unknown> = {};
+          if (opt.tz !== undefined) parseOpts["tz"] = opt.tz;
+          if (opt.format !== undefined) parseOpts["format"] = opt.format;
+          if (opt.type !== undefined) parseOpts["type"] = asTypeSpec(opt.type);
+          return Object.keys(parseOpts).length ? dt["parse"]!(parseOpts) : dt["parse"]!();
+        }
+        case "arr.len":
+        case "arr.distinct":
+        case "arr.sort":
+        case "arr.flatten":
+        case "arr.sum":
+          return arr[bName.slice(4)]!();
+        case "arr.at":
+          return arr["at"]!(rest[0]!.kind === "lit" ? litToInt(rest[0]!) : ex(rest[0]!));
+        case "arr.contains":
+          return arr["contains"]!(rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!));
+        case "arr.map":
+        case "arr.filter":
+        case "arr.exists":
+        case "arr.all": {
+          const lam = rest[0]!;
+          if (lam.kind !== "lambda" || lam.params.length !== 1) {
+            return fail("E-IR", `${bName} requires a single-argument lambda.`);
+          }
+          const pName = lam.params[0]!;
+          return arr[bName.slice(4)]!((item: Ex) => {
             const inner = new Map(vars);
             inner.set(pName, item);
-            return ex(a.body, inner);
-          };
+            return ex(lam.body, inner);
+          });
         }
-        return ex(a);
-      };
-      if (node.name === "plus" || node.name === "minus") {
-        return (target as unknown as DynMethods)[node.name]!(durStr(opt.length!));
+        case "jsonPath":
+          return recvEx.jsonPath(opt.path!, asTypeSpec(opt.type!));
+        case "tupleAt":
+          return recvEx.tupleAt(opt.index!);
+        case "keys":
+          return recvEx.keys();
+        case "plus":
+          return recvEx.plus(durStr(opt.length!));
+        case "minus":
+          return recvEx.minus(durStr(opt.length!));
+        case "lastDayOfMonth":
+          return opt.tz !== undefined ? recvEx.lastDayOfMonth({ tz: opt.tz }) : recvEx.lastDayOfMonth();
+        case "isEndOfMonth":
+          return opt.tz !== undefined ? recvEx.isEndOfMonth({ tz: opt.tz }) : recvEx.isEndOfMonth();
+        case "startOfQuarter":
+          return opt.tz !== undefined ? recvEx.startOfQuarter({ tz: opt.tz }) : recvEx.startOfQuarter();
+        case "addMonths":
+          return recvEx.addMonths(rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!));
+        case "addDays":
+          return recvEx.addDays(rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!));
+        case "round":
+          return opt.decimals !== undefined ? recvEx.round(opt.decimals) : recvEx.round();
+        case "floor":
+        case "ceil":
+        case "sign":
+        case "ln":
+        case "log2":
+        case "log10":
+        case "exp":
+        case "sqrt":
+        case "erf":
+        case "erfc":
+          return recvEx[bName]();
+        default:
+          return assertNever(bName, "builtin");
       }
-      if (node.name === "keys") return (target as unknown as DynMethods)["keys"]!();
-      if (node.name === "round") return (target as unknown as DynMethods)["round"]!(opt.decimals);
-      if (node.name === "ln" || node.name === "exp" || node.name === "sqrt" || node.name === "erf" || node.name === "erfc") {
-        return (target as unknown as DynMethods)[node.name]!();
-      }
-      if (node.name === "jsonPath") return recvEx.jsonPath(opt.path, asTypeSpec(opt.type!));
-      if (node.name === "tupleAt") return recvEx.tupleAt(opt.index);
-      const [ns, method] = node.name.split(".") as [string, string];
-      if (node.name === "dt.diff") {
-        return target[ns]![method]!(ex(rest[0]!), opt.unit!);
-      }
-      if (node.name === "str.concat") {
-        return target[ns]![method]!(...rest.map((a) => ex(a)));
-      }
-      const callArgs = rest.map(argVal);
-      if (node.name === "dt.floor") {
-        return target[ns]![method]!(durStr(opt.every!), opt.tz ? { tz: opt.tz } : undefined);
-      }
-      if (opt.tz !== undefined) callArgs.push({ tz: opt.tz });
-      return target[ns]![method]!(...callArgs);
     }
     case "agg": {
       const whereEx = node.where ? ex(node.where) : undefined;
       const args = node.args.map((a) => ex(a));
-      const { p, ddof, minCount, orderBy, halflife, approx } = node.options;
+      const { p, ddof, minCount, orderBy, halflife, approx, n } = node.options;
       const orderOpt = orderBy ? { orderBy: sortKeys(orderBy) } : undefined;
+      const kernel = node.kernel;
       let made: Ex;
-      if (node.kernel === "rowNumber" || node.kernel === "rank" || node.kernel === "denseRank") {
-        made = ranking(node.kernel, orderOpt);
-      } else if (args.length === 0) {
-        made = count();
-      } else {
-        const first = args[0]!;
-        switch (node.kernel) {
-          case "first":
-          case "last":
-            made = first[node.kernel](orderOpt);
-            break;
-          case "ewm":
-            made = first.ewm({ halflife: halflife && "rows" in halflife ? { rows: halflife.rows } : `${halflife!.ns}ns`, ...orderOpt });
-            break;
-          case "quantile":
-            made = first.quantile(Number(p), approx !== undefined ? { approx } : undefined);
-            break;
-          case "sum":
-            made = minCount !== undefined ? first.sum({ minCount }) : first.sum();
-            break;
-          case "nunique":
-            made = approx !== undefined ? first.nunique({ approx }) : first.nunique();
-            break;
-          case "std":
-          case "var":
-            made = ddof !== undefined ? first[node.kernel]({ ddof }) : first[node.kernel]();
-            break;
-          case "cov":
-            made = ddof !== undefined ? first.cov(args[1]!, { ddof }) : first.cov(args[1]!);
-            break;
-          case "corr":
-          case "wavg":
-            made = first[node.kernel](args[1]!);
-            break;
-          default:
-            made = (first as unknown as DynMethods)[node.kernel]!();
+      switch (kernel) {
+        case "rowNumber":
+        case "rank":
+        case "denseRank":
+        case "percentRank":
+        case "cumeDist":
+          made = ranking(kernel, orderOpt);
+          break;
+        case "ntile":
+          made = ranking(kernel, orderOpt, n);
+          break;
+        case "count":
+          made = args.length === 0 ? count() : args[0]!.count();
+          break;
+        case "nthValue":
+          made = nthValue(args[0]!, n, orderOpt);
+          break;
+        case "first":
+        case "last":
+          made = orderOpt ? args[0]![kernel](orderOpt) : args[0]![kernel]();
+          break;
+        case "ewm":
+          made = args[0]!.ewm({ halflife: halflife && "rows" in halflife ? { rows: halflife.rows } : `${halflife!.ns}ns`, ...orderOpt });
+          break;
+        case "quantile":
+          made = approx !== undefined ? args[0]!.quantile(Number(p), { approx }) : args[0]!.quantile(Number(p));
+          break;
+        case "sum":
+          made = minCount !== undefined ? args[0]!.sum({ minCount }) : args[0]!.sum();
+          break;
+        case "nunique":
+          made = approx !== undefined ? args[0]!.nunique({ approx }) : args[0]!.nunique();
+          break;
+        case "std":
+        case "var":
+          made = ddof !== undefined ? args[0]![kernel]({ ddof }) : args[0]![kernel]();
+          break;
+        case "mean":
+        case "min":
+        case "max":
+          made = args[0]![kernel]();
+          break;
+        case "cov":
+          made = ddof !== undefined ? args[0]!.cov(args[1]!, { ddof }) : args[0]!.cov(args[1]!);
+          break;
+        case "corr":
+        case "wavg":
+          made = args[0]![kernel](args[1]!);
+          break;
+        case "argMax":
+        case "argMin": {
+          const byKeys = args.slice(1);
+          made = args[0]![kernel](byKeys.length === 1 ? byKeys[0]! : byKeys);
+          break;
         }
+        default:
+          return assertNever(kernel, "aggregate kernel");
       }
       if (whereEx) made = made.where(whereEx);
       if (node.distinct) made = made.distinct();
@@ -317,10 +559,22 @@ function replayNode(node: Node, cols: Readonly<Record<string, Ex>>, vars: Readon
           : { window: `${scope.frame.length.ns}ns`, on: ex(scope.frame.on), closed: scope.frame.closed };
       return body.roll({ ...shape, by, minPeriods: scope.minPeriods, support: scope.support });
     }
+    case "subquery": {
+      const local = localSubquery(node);
+      if (local) return subqueryImpl(local);
+      if (hasRawPlanNode(node.plan)) {
+        return fail("E-IR", "Raw SQL fragments are not permitted in semantic model expressions (L8, L11).");
+      }
+      const existing = subqueryFrame(node);
+      if (existing) return subqueryImpl(existing);
+      return subqueryImpl(frameFromPlan(node.plan, frames));
+    }
+    case "lambda":
+      return fail("E-IR", "Unexpected standalone lambda expression in semantic model.");
     case "raw":
       return fail("E-IR", "Raw SQL fragments are not permitted in semantic model expressions (L8, L11).");
     default:
-      return fail("E-IR", `Unsupported expression node kind ${(node as { kind?: string }).kind} in semantic model.`);
+      return assertNever(node, "expression node kind");
   }
 }
 
@@ -674,6 +928,7 @@ function expandRelations(
   startFrame: Fr,
   dottedPaths: readonly string[],
 ): JoinedContext {
+  const modelFrames = internals ? [startFrame, ...internals.ordered.map((e) => e.frame)] : [startFrame];
   // Pre-collect referenced leaves and child-relation left keys per hop prefix so each target
   // frame is projected down to only the columns needed before joining (keeps SQL lean and avoids
   // dragging unreferenced Array/Map/Opaque columns across LEFT JOINs under S8).
@@ -883,7 +1138,7 @@ function expandRelations(
       const nested = new Set<string>();
       collectDottedFromNode(dim.node, rec.entry.frame.c, nested);
       for (const sub of nested) ns[sub] = resolveDotted(`${hopPrefix}.${sub}`, target, depth + 1);
-      return replayNode(dim.node, Object.freeze(ns));
+      return replayNode(dim.node, Object.freeze(ns), modelFrames);
     }
     const actual = rec.colMap.get(leaf);
     if (!actual) return fail("E-NAME", `Related table ${tableKey(rec.entry.database, rec.entry.table)} has no column ${JSON.stringify(leaf)}.`);
@@ -901,7 +1156,7 @@ function expandRelations(
   const resolvePath = (path: string, target: Fr = current): Ex => {
     if (!path.includes(".")) {
       const dim = base?.dimensions.get(path);
-      if (dim) return replayNode(dim.node, replayCols(target));
+      if (dim) return replayNode(dim.node, replayCols(target), modelFrames);
       return target.col(path);
     }
     return resolveDotted(path, target);
@@ -1241,6 +1496,7 @@ function summarizeImpl(
   }
 
   // Helper to run base aggregation + derived measures over a source frame (reused for detail, compare prior, and grand total).
+  const modelFrames = internals ? [frame, ...internals.ordered.map((e) => e.frame)] : [frame];
   const requestedMeasureNames = requestedOrder.map((r) => r.name);
   const runAgg = (
     src: Fr,
@@ -1262,7 +1518,7 @@ function summarizeImpl(
             byExprs[item] = ctx.resolvePath(item, work);
             hasComputedBy = true;
           } else if (entry?.dimensions.has(item)) {
-            byExprs[item] = replayNode(entry.dimensions.get(item)!.node, rCols);
+            byExprs[item] = replayNode(entry.dimensions.get(item)!.node, rCols, modelFrames);
             hasComputedBy = true;
           } else {
             byExprs[item] = work.col(item);
@@ -1286,12 +1542,12 @@ function summarizeImpl(
         }
         baseRecord[req.name] = resolved;
       } else if (graph.neededBase.has(req.name)) {
-        baseRecord[req.name] = replayNode(entry!.measures.get(req.name)!.node, rCols);
+        baseRecord[req.name] = replayNode(entry!.measures.get(req.name)!.node, rCols, modelFrames);
       }
     }
     for (const baseName of graph.neededBase) {
       if (!(baseName in baseRecord)) {
-        baseRecord[baseName] = replayNode(entry!.measures.get(baseName)!.node, rCols);
+        baseRecord[baseName] = replayNode(entry!.measures.get(baseName)!.node, rCols, modelFrames);
       }
     }
     let cntName: string | undefined;
@@ -1338,7 +1594,7 @@ function summarizeImpl(
     // Evaluate derived measures in topological order post-aggregation.
     if (graph.derivedOrder.length || cntName !== undefined) {
       for (const dm of graph.derivedOrder) {
-        aggOut = aggOut.assign({ [dm.name]: replayNode(dm.node, aggOut.c) });
+        aggOut = aggOut.assign({ [dm.name]: replayNode(dm.node, aggOut.c, modelFrames) });
       }
       const desired = [...outputKeys, ...requestedMeasureNames];
       const currentNames = aggOut.cols.map((c) => c.name);
@@ -1584,7 +1840,7 @@ function summarizeImpl(
     let combined = current.select(detailSel).union(grandRaw.select(totalSel));
     const outerSort = [
       flagName,
-      ...normalizedSortKeys.map((k) => ({ by: replayNode(k.expr, combined.c), dir: k.dir, nulls: k.nulls, ...(k.collate === undefined ? {} : { collate: k.collate }) })),
+      ...normalizedSortKeys.map((k) => ({ by: replayNode(k.expr, combined.c, modelFrames), dir: k.dir, nulls: k.nulls, ...(k.collate === undefined ? {} : { collate: k.collate }) })),
     ];
     combined = combined.sortBy(...outerSort).select(...finalColNames);
     return combined;
@@ -2505,11 +2761,13 @@ function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
     }
   }
 
+  const modelFrames = draftsOrdered.map((d) => d.frame);
+
   // Pass 3a: Evaluate dimensions across all tables with relation-aware namespaces.
   for (const draft of draftsOrdered) {
     const ns = buildModelNamespace(draftsByKey, draft);
     for (const d of draft.snap?.dimensions ?? []) {
-      const ex = replayNode(d.expr as Node, ns);
+      const ex = replayNode(d.expr as Node, ns, modelFrames);
       if (ex.grain !== "row") fail("E-COMBO", `Snapshot dimension ${JSON.stringify(d.name)} on ${draft.key} is not a row expression.`);
       draft.dimensions.set(d.name, Object.freeze({ name: d.name, node: ex.node, rt: ex.rt, ...(d.description ? { description: d.description } : {}) }));
     }
@@ -2550,7 +2808,7 @@ function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
           ...(m.role ? { role: m.role } : {}),
         });
       } else {
-        const ex = replayNode(m.expr as Node, ns);
+        const ex = replayNode(m.expr as Node, ns, modelFrames);
         if (ex.grain !== "agg") fail("E-COMBO", `Snapshot measure ${JSON.stringify(m.name)} on ${draft.key} is not a reduction.`);
         draft.measures.set(
           m.name,
@@ -2651,7 +2909,7 @@ function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
               }
               resolveDerived(dep);
             }
-            res = replayNode(d.snapNode, Object.freeze({ ...typedM }));
+            res = replayNode(d.snapNode, Object.freeze({ ...typedM }), modelFrames);
           } else if (typeof d.rawExpr === "function") {
             res = call(d.rawExpr as (m: any) => unknown, what, lazyM);
           } else {
