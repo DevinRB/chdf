@@ -3319,6 +3319,45 @@ test("§5.7, S15, A18 [fixture]: toLocal() temporal precision-widening cast() ma
   }
 });
 
+test("L1, L10, L12 [fixture]: LocalFrame.one(), maybeOne(), and scalar({ strict }) enforce exact row cardinality (#534)", async () => {
+  const { fromRows } = await import("../src/io.ts");
+  const emptyTbl = fromRows([] as { v: number | null; label: string }[], {
+    columns: { v: t.Nullable(t.UInt32), label: t.String },
+  });
+  const emptyLf = toLocal(emptyTbl);
+  assert.throws(() => emptyLf.one(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  assert.equal(emptyLf.maybeOne(), undefined);
+  assert.throws(() => emptyLf.scalar("v", { strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  assert.equal(emptyLf.select("v").scalar(), null);
+
+  const nullOneLf = toLocal(
+    fromRows([{ v: null, label: "only" }], {
+      columns: { v: t.Nullable(t.UInt32), label: t.String },
+    }),
+  );
+  assert.deepEqual(nullOneLf.one(), { v: null, label: "only" });
+  assert.deepEqual(nullOneLf.maybeOne(), { v: null, label: "only" });
+  // strict: true distinguishes row-0 NULL from an empty result set.
+  assert.equal(nullOneLf.scalar("v", { strict: true }), null);
+  assert.equal(nullOneLf.select("v").scalar(undefined, { strict: true }), null);
+  assert.equal(nullOneLf.scalar("label", { strict: true }), "only");
+  assert.throws(() => nullOneLf.scalar(undefined, { strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  const multiLf = toLocal(
+    fromRows([{ v: 1 }, { v: 2 }], {
+      columns: { v: t.Nullable(t.UInt32) },
+    }),
+  );
+  assert.throws(() => multiLf.one(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  assert.throws(() => multiLf.maybeOne(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  assert.throws(() => multiLf.scalar("v", { strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  assert.throws(() => multiLf.scalar(undefined, { strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  // Default scalar() remains backward compatible on >1 rows (reads row 0).
+  assert.equal(multiLf.scalar("v"), 1);
+  // Filtered down to 1 row succeeds!
+  assert.deepEqual(multiLf.filter((r) => r.v.eq(2)).one(), { v: 2 });
+  assert.deepEqual(multiLf.filter((r) => r.v.eq(99)).maybeOne(), undefined);
+});
 
 
 

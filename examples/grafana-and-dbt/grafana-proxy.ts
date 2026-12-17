@@ -1,3 +1,4 @@
+import { toSerializableRows } from "@chdf/chdf/io";
 import { createSealedClient } from "@chdf/chdf/sealed";
 import type { SealManifestInput } from "@chdf/chdf/sealed";
 
@@ -11,7 +12,7 @@ export interface GrafanaAdapterConfig {
  *
  * `@chdf/chdf/sealed` speaks compact `RowBinaryWithNamesAndTypes` / `ArrowStream` between
  * `createSealedClient` and `createSealedHandler`. Wrapping `createSealedClient.run()` in a
- * JSON endpoint lets Grafana consume `[...table.rows()]` while preserving sealed SQL hashes,
+ * JSON endpoint lets Grafana consume `toSerializableRows(table)` while preserving sealed SQL hashes,
  * typed parameter validation, and server-enforced RLS inside `createSealedHandler`.
  */
 export function createGrafanaJsonRoute(config: GrafanaAdapterConfig) {
@@ -46,7 +47,7 @@ export function createGrafanaJsonRoute(config: GrafanaAdapterConfig) {
 
     return Response.json({
       columns: table.columns,
-      rows: [...table.rows()],
+      rows: toSerializableRows(table, { bigintAsString: "always" }),
     });
   };
 }

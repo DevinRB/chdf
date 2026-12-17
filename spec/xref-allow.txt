@@ -144,4 +144,9 @@ argMaxOrNull
 argMinOrNull
 argMaxOrNullIf
 argMinOrNullIf
+# ClickHouse HTTP protocol/session parameters cited in spec/spec.md §6.3 (decision 0169).
+session_id
+session_check
+session_timeout
+quota_key
 

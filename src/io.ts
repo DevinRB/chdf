@@ -11,6 +11,7 @@
 // `table.toArrow()`, `table.col()`, `table.rows()`, and `table.detach()`.
 
 import type {
+  AnyTable,
   ChDtype,
   CompiledQuery,
   DateTimePrecision,
@@ -33,6 +34,7 @@ import "./arrow.ts";
 import { getArrowCodec } from "./codec.ts";
 import { daysFromCivil, parseDtype } from "./dtype.ts";
 import { fail, notYet } from "./errors.ts";
+import { formatTableMarkdown, type TableMarkdownOptions } from "./format.ts";
 import { buildColumn } from "./local.ts";
 import {
   DateValueImpl,
@@ -42,6 +44,8 @@ import {
   unwrapDtype,
 } from "./result.ts";
 import type { TypeSpecImpl } from "./types.ts";
+
+export type { TableMarkdownOptions };
 
 // ---- Public option types ----------------------------------------------------
 
@@ -1152,21 +1156,55 @@ export function toTsv(table: Table<Schema>, options?: DelimitedWriteOptions): st
   return writeDelimited(table, "\t", options);
 }
 
-/** Serialize an immutable `chdf` `Table` to a JSON array string without precision loss (L5, L10). */
-export function toJson(table: Table<Schema>, options: JsonWriteOptions = {}): string {
+/** Options controlling JSON-friendly row materialization (`toSerializableRows()`). */
+export type SerializableRowsOptions = Omit<JsonWriteOptions, "pretty">;
+
+/** Convert a `chdf` `Table` or `AnyTable` into plain JSON-safe row objects suitable for `Response.json(...)` or `JSON.stringify(...)` (L5, L10). */
+export function toSerializableRows(table: AnyTable, options: SerializableRowsOptions = {}): Record<string, unknown>[] {
+  if (table === null || typeof table !== "object" || !Array.isArray(table.columns) || typeof table.numRows !== "number" || typeof table.col !== "function") {
+    fail("E-TYPE", "toSerializableRows() expects a chdf Table.");
+  }
   const mode = options.bigintAsString ?? "unsafe";
-  const indent = options.pretty === true ? 2 : typeof options.pretty === "number" ? options.pretty : undefined;
+  if (mode !== "unsafe" && mode !== "always") {
+    fail("E-TYPE", `toSerializableRows() bigintAsString must be "unsafe" or "always", got ${JSON.stringify(mode)}.`);
+  }
   const names = table.columns.map((c) => c.name);
   const cols = names.map((name) => table.col(name));
+  if (cols.length > 0) void cols[0]!.length;
   const out: Record<string, unknown>[] = new Array(table.numRows);
   for (let r = 0; r < table.numRows; r++) {
     const obj: Record<string, unknown> = {};
     for (let c = 0; c < names.length; c++) {
-      obj[names[c]!] = toJsonFriendly(cols[c]!.get(r), mode);
+      Object.defineProperty(obj, names[c]!, {
+        value: toJsonFriendly(cols[c]!.get(r), mode),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     out[r] = obj;
   }
-  return JSON.stringify(out, null, indent);
+  return out;
+}
+
+/** Format an immutable `chdf` `Table` or `AnyTable` as a GitHub-Flavored Markdown table (L10). */
+export function toMarkdown(table: AnyTable, options?: TableMarkdownOptions): string {
+  if (table === null || typeof table !== "object" || !Array.isArray(table.columns) || typeof table.numRows !== "number" || typeof table.col !== "function") {
+    fail("E-TYPE", "toMarkdown() expects a chdf Table.");
+  }
+  if (options?.maxRows !== undefined) {
+    if (typeof options.maxRows !== "number" || !Number.isInteger(options.maxRows) || options.maxRows < 0) {
+      fail("E-TYPE", "toMarkdown() maxRows must be a non-negative integer.");
+    }
+  }
+  if (typeof table.toMarkdown === "function") return table.toMarkdown(options);
+  return formatTableMarkdown(table as never, options);
+}
+
+/** Serialize an immutable `chdf` `Table` or `AnyTable` to a JSON array string without precision loss (L5, L10). */
+export function toJson(table: AnyTable, options: JsonWriteOptions = {}): string {
+  const indent = options.pretty === true ? 2 : typeof options.pretty === "number" ? options.pretty : undefined;
+  return JSON.stringify(toSerializableRows(table, options), null, indent);
 }
 
 /** Serialize an immutable `chdf` `Table` to newline-delimited JSON (NDJSON / JSONEachRow) (L5, L10). */
@@ -1338,42 +1376,49 @@ function applyParamDomain(itemDtype: ChDtype, baseSchema: JsonSchema, domain: Do
   const unwrapped = unwrapSchemaWrappers(itemDtype);
   const isNullable = unwrapped.kind === "nullable";
   const scalarDtype = isNullable ? unwrapSchemaWrappers(unwrapped.inner) : unwrapped;
+  let schema: JsonSchema = baseSchema;
 
   if (domain.list) {
     const coerced = dedupePreserveOrder(domain.list.values.map((v) => coerceDomainValue(v.value, scalarDtype)));
     if (domain.list.standing === "closed") {
-      if (scalarDtype.kind === "enum" || scalarDtype.kind === "bool") return baseSchema;
-      const nonNull = coerced.filter((v) => v !== null);
-      const hasNull = coerced.some((v) => v === null);
-      if (isNullable && baseSchema.anyOf && baseSchema.anyOf.length >= 2) {
-        const inner = baseSchema.anyOf[0]!;
-        const nextInner: JsonSchema = nonNull.length > 0 ? { ...inner, enum: nonNull } : inner;
-        return { anyOf: [nextInner, ...baseSchema.anyOf.slice(1)] };
+      if (scalarDtype.kind !== "enum" && scalarDtype.kind !== "bool") {
+        const nonNull = coerced.filter((v) => v !== null);
+        const hasNull = coerced.some((v) => v === null);
+        if (isNullable && schema.anyOf && schema.anyOf.length >= 2) {
+          const inner = schema.anyOf[0]!;
+          const nextInner: JsonSchema = nonNull.length > 0 ? { ...inner, enum: nonNull } : inner;
+          schema = { anyOf: [nextInner, ...schema.anyOf.slice(1)] };
+        } else if (hasNull) {
+          schema = nonNull.length > 0
+            ? { anyOf: [{ ...schema, enum: nonNull }, { type: "null" }] }
+            : { type: "null" };
+        } else if (nonNull.length > 0) {
+          schema = { ...schema, enum: nonNull };
+        }
       }
-      if (hasNull) {
-        return nonNull.length > 0
-          ? { anyOf: [{ ...baseSchema, enum: nonNull }, { type: "null" }] }
-          : { type: "null" };
-      }
-      if (nonNull.length > 0) return { ...baseSchema, enum: nonNull };
-      return baseSchema;
+    } else if (domain.list.standing === "declared" && coerced.length > 0) {
+      // Spec §4.2: declared domains suggest values via `examples` (never closed-domain `enum`); observed values never enter schemas (L14).
+      schema = { ...schema, examples: coerced };
     }
-    // Spec §4.2: declared domains suggest values via `examples` (never closed-domain `enum`); observed values never enter schemas (L14).
-    if (domain.list.standing === "declared" && coerced.length > 0) {
-      return { ...baseSchema, examples: coerced };
-    }
-    return baseSchema;
-  }
-
-  if (domain.range?.standing === "declared") {
+  } else if (domain.range?.standing === "declared") {
     const rawBounds = [domain.range.min, domain.range.max].filter((v): v is string => v !== undefined);
     const bounds = dedupePreserveOrder(rawBounds.map((v) => coerceDomainValue(v, scalarDtype)));
     if (bounds.length > 0) {
-      return { ...baseSchema, examples: bounds };
+      schema = { ...schema, examples: bounds };
     }
   }
 
-  return baseSchema;
+  if (domain.pattern?.regex !== undefined && scalarDtype.kind === "string") {
+    const regex = domain.pattern.regex;
+    if (isNullable && schema.anyOf && schema.anyOf.length >= 2) {
+      const inner = schema.anyOf[0]!;
+      schema = { ...schema, anyOf: [{ ...inner, pattern: regex }, ...schema.anyOf.slice(1)] };
+    } else {
+      schema = { ...schema, pattern: regex };
+    }
+  }
+
+  return schema;
 }
 
 function buildParametersSchema(
@@ -1453,7 +1498,9 @@ function buildRowSchema(
         dtype = { kind: "nullable", inner: dtype };
       }
     }
-    setProp(properties, col.name, dtypeToJsonSchema(dtype, "row", bigintAsString, draft));
+    const baseColSchema = dtypeToJsonSchema(dtype, "row", bigintAsString, draft);
+    const colDomain = typeof col === "object" && col !== null && "domain" in col ? (col as { readonly domain?: Domain }).domain : undefined;
+    setProp(properties, col.name, applyParamDomain(dtype, baseColSchema, colDomain));
     required.push(col.name);
   }
   return {

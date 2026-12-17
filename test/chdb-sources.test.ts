@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { connectLocal, createChdbTransport } from "../src/chdb.ts";
 import { runCli } from "../src/cli.ts";
-import { ChdfError, count, t } from "../src/index.ts";
+import { ChdfError, count, sql, t } from "../src/index.ts";
 import { typesOf } from "../src/pull.ts";
 import {
   deltaLakeExpr,
@@ -433,4 +433,126 @@ test("L8 [fixture]: Wave G2 chDB async parameterized exec(), multi-chunk Arrow s
     await tr.close();
   }
 });
+
+test("L5, L8, L10 [fixture]: connectLocal().exec(), isolated :memory: sessions, widened settings, and non-masking cleanup (#534)", async () => {
+  // 1. Two concurrent :memory: connectLocal() instances stay isolated on default database, tables, and settings.
+  const c1 = await connectLocal({
+    settings: { max_result_rows: 10, max_threads: 1, allow_experimental_analyzer: true },
+  });
+  const c2 = await connectLocal({
+    settings: { max_result_rows: 5 },
+  });
+  try {
+    await c1.exec("CREATE TABLE iso_tbl (id UInt32, label String) ENGINE = Memory");
+    await c1.exec("INSERT INTO iso_tbl SELECT {id:UInt32}, {label:String}", { id: 7, label: "seven" });
+    await c1.exec("INSERT INTO iso_tbl SELECT {id:UInt32}, {label:String}", { id: 8, label: "eight" });
+
+    // Table created in c1 is visible in c1 via query(), and invisible in c2's default database!
+    const c1Row = await c1.query(sql`SELECT id, label FROM iso_tbl WHERE id = 7`).one();
+    assert.deepEqual(c1Row, { id: 7, label: "seven" });
+
+    const c2Tables = await c2.query(sql`SELECT count() AS cnt FROM system.tables WHERE database = currentDatabase() AND name = 'iso_tbl'`).scalar();
+    assert.equal(Number(c2Tables), 0);
+
+    // c2 can create its own same-named table with different schema without collision.
+    await c2.exec("CREATE TABLE iso_tbl (k String) ENGINE = Memory");
+    await c2.exec("INSERT INTO iso_tbl SELECT {k:String}", { k: "isolated" });
+    assert.equal(await c2.query(sql`SELECT k FROM iso_tbl`).scalar("k", { strict: true }), "isolated");
+    assert.equal(Number(await c1.query(sql`SELECT count() AS cnt FROM iso_tbl`).scalar()), 2);
+
+    // annotate() and observe() preserve .exec() on LocalConnection.
+    const annotated = c1.annotate([]);
+    assert.equal(typeof annotated.exec, "function");
+    await annotated.exec("INSERT INTO iso_tbl SELECT {id:UInt32}, {label:String}", { id: 9, label: "nine" });
+    assert.equal(Number(await c1.query(sql`SELECT count() AS cnt FROM iso_tbl`).scalar()), 3);
+
+    const observed = await annotated.observe([]);
+    assert.equal(typeof observed.exec, "function");
+    await observed.exec("INSERT INTO iso_tbl SELECT {id:UInt32}, {label:String}", { id: 10, label: "ten" });
+    assert.equal(Number(await c1.query(sql`SELECT count() AS cnt FROM iso_tbl`).scalar()), 4);
+  } finally {
+    await c1.disconnect();
+    await c2.disconnect();
+  }
+
+  // After c1/c2 disconnect, exec() rejects cleanly and a fresh sequential connectLocal() starts clean.
+  await assert.rejects(
+    () => c1.exec("SELECT 1"),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-OFFLINE",
+  );
+  const c3 = await connectLocal();
+  try {
+    const leaked = await c3.query(sql`SELECT count() AS cnt FROM system.tables WHERE database = currentDatabase() AND name = 'iso_tbl'`).scalar();
+    assert.equal(Number(leaked), 0);
+  } finally {
+    await c3.disconnect();
+  }
+
+  // 2. Explicit database option in connectLocal() creates/uses that database.
+  const hostTr = createChdbTransport();
+  try {
+    await hostTr.exec("CREATE DATABASE IF NOT EXISTS chdb_opt_534");
+    const dbConn = await connectLocal({ database: "chdb_opt_534", settings: { max_threads: 1 } });
+    try {
+      const curDb = await dbConn.query(sql`SELECT currentDatabase() AS db`).scalar("db", { strict: true });
+      assert.equal(curDb, "chdb_opt_534");
+    } finally {
+      await dbConn.disconnect();
+    }
+    await hostTr.exec("DROP DATABASE IF EXISTS chdb_opt_534");
+  } finally {
+    await hostTr.close();
+  }
+
+  // 3. Cleanup SET ... = DEFAULT failure in finally never masks the upstream query error!
+  let failSetDefault = false;
+  const maskingMockMod = {
+    Session: class MockSession {
+      query(sqlText: string): string {
+        if (sqlText.startsWith("SET ") && sqlText.includes("= DEFAULT") && failSetDefault) {
+          throw new Error("cleanup SET DEFAULT crashed");
+        }
+        return "";
+      }
+      queryAsync(sqlText: string): Promise<{ bytes(): Uint8Array; readonly elapsed: number; readonly rowsRead: number; readonly bytesRead: number }> {
+        if (sqlText.includes("boom_query")) {
+          failSetDefault = true;
+          return Promise.reject(new Error("Code: 47. DB::Exception: UNKNOWN_IDENTIFIER boom_query"));
+        }
+        return Promise.resolve({ bytes: () => new Uint8Array(0), elapsed: 0, rowsRead: 0, bytesRead: 0 });
+      }
+      queryBindAsync(): Promise<{ bytes(): Uint8Array; readonly elapsed: number; readonly rowsRead: number; readonly bytesRead: number }> {
+        return Promise.resolve({ bytes: () => new Uint8Array(0), elapsed: 0, rowsRead: 0, bytesRead: 0 });
+      }
+      cleanup(): void {}
+    },
+  };
+  const maskTr = createChdbTransport({
+    path: "/tmp/unused-mask-534",
+    settings: { max_threads: 2 },
+    chdbModule: maskingMockMod,
+  });
+  await assert.rejects(
+    () =>
+      maskTr.execute({
+        query: {
+          sql: "SELECT boom_query",
+          params: [],
+          unbound: [],
+          map: [],
+          codec: "row_binary",
+          settings: [["max_rows_to_read", "10"]],
+        } as never,
+        queryId: "mask-test-1",
+        small: true,
+      }),
+    (e: unknown) => e instanceof ChdfError && /UNKNOWN_IDENTIFIER boom_query|boom_query/i.test(e.message) && !/cleanup SET DEFAULT/.test(e.message),
+  );
+  await assert.rejects(
+    () => maskTr.exec("SELECT boom_query"),
+    (e: unknown) => e instanceof ChdfError && /boom_query/.test(e.message) && !/cleanup SET DEFAULT/.test(e.message),
+  );
+  await maskTr.close();
+});
+
 

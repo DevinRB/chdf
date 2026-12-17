@@ -4704,6 +4704,50 @@ class LocalFrameImpl {
     return t;
   }
 
+  one(): Record<string, unknown> {
+    const data = this._run();
+    if (data.numRows === 0) fail("E-LAW", "one() expected exactly 1 row, got 0 rows.");
+    if (data.numRows > 1) fail("E-LAW", `one() expected 1 row, got ${data.numRows} rows.`);
+    return buildTable(data, this.#source.meta, this.#resolvedLedger()).toObjects()[0]!;
+  }
+
+  maybeOne(): Record<string, unknown> | undefined {
+    const data = this._run();
+    if (data.numRows === 0) return undefined;
+    if (data.numRows > 1) fail("E-LAW", `maybeOne() expected at most 1 row, got ${data.numRows} rows.`);
+    return buildTable(data, this.#source.meta, this.#resolvedLedger()).toObjects()[0]!;
+  }
+
+  scalar(column?: unknown, options?: { readonly strict?: boolean }): unknown {
+    if (column !== undefined && typeof column !== "string") {
+      fail("E-TYPE", `scalar() takes a column name string, not ${typeof column}.`);
+    }
+    const strictMode = options?.strict;
+    if (strictMode !== undefined && typeof strictMode !== "boolean") {
+      fail("E-TYPE", `scalar() strict option must be a boolean, not ${typeof strictMode}.`);
+    }
+    if (this.cols.length > 0) {
+      if (column === undefined && this.cols.length !== 1) {
+        fail("E-TYPE", `scalar() requires a single-column frame or an explicit column name (frame has ${this.cols.length} columns).`);
+      }
+      if (column !== undefined && !this.cols.some((c) => c.name === column)) {
+        fail("E-NAME", `Frame has no column ${JSON.stringify(column)}.`, {
+          suggestion: `Available columns: ${this.cols.map((c) => c.name).join(", ")}.`,
+        });
+      }
+    }
+    const t = this.head(strictMode ? 2 : 1);
+    if (column === undefined && t.columns.length !== 1) {
+      fail("E-TYPE", `scalar() requires a single-column result or an explicit column name (result has ${t.columns.length} columns).`);
+    }
+    const target = column !== undefined ? t.col(column as never) : t.col(t.columns[0]!.name as never);
+    if (strictMode) {
+      if (t.numRows === 0) fail("E-LAW", "scalar({ strict: true }) expected exactly 1 row, got 0 rows.");
+      if (t.numRows > 1) fail("E-LAW", "scalar({ strict: true }) expected 1 row, got multiple rows.");
+    }
+    return t.numRows === 0 ? null : target.get(0);
+  }
+
   #formatSummary(): string {
     const stepLabels = this.#steps.map((s) => {
       switch (s.kind) {
@@ -4767,6 +4811,9 @@ function sealLocalPrototypes(): void {
     limitBy: "2 by offset",
     head: 1,
     show: 1,
+    one: 0,
+    maybeOne: 0,
+    scalar: "2 strict",
     groupBy: 1,
     agg: 1,
     join: "2 on how nullsEqual suffix",

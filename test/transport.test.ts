@@ -6,7 +6,7 @@ import type { CatalogSnapshot, QueryEvent, QueryProgress, Transport } from "../s
 import { encodeArrowStream } from "../src/arrow.ts";
 import { versionOf } from "../src/catalog.ts";
 import { buildConnection } from "../src/connect.ts";
-import { ChdfError, connect, param, t, tableRef } from "../src/index.ts";
+import { ChdfError, connect, fn, param, t, tableRef } from "../src/index.ts";
 import { readChunkWithIdleTimeout, randomQueryId } from "../src/http-wire.ts";
 import { PROBE_SQL, buildCapabilities, buildDoctorReport, defaultCapabilities } from "../src/probe.ts";
 import { decodeRowBinary } from "../src/rowbinary.ts";
@@ -132,6 +132,18 @@ function createMockClickHouseFetch(profileSettings: readonly (readonly [string, 
           ["comment", "String"], ["default_kind", "String"],
           ["is_in_sorting_key", "UInt8"], ["is_in_primary_key", "UInt8"], ["is_in_partition_key", "UInt8"], ["is_in_sampling_key", "UInt8"],
         ])),
+        { status: 200 },
+      );
+    }
+    if (sql.includes("FROM system.functions")) {
+      return new Response(
+        Buffer.from(encodeEmptyRb([["name", "String"], ["aggregate", "String"]])),
+        { status: 200 },
+      );
+    }
+    if (sql.includes("FROM system.aggregate_function_combinators")) {
+      return new Response(
+        Buffer.from(encodeEmptyRb([["name", "String"]])),
         { status: 200 },
       );
     }
@@ -531,7 +543,13 @@ test("§9.4, §9.6 [fixture]: streamBatches() cancels reader and aborts controll
     if (sql.includes("system.settings")) {
       return new Response(Buffer.from(encodeProbePayload(probeSettings)), { status: 200 });
     }
-    if (sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+    if (
+      sql.includes("currentDatabase()") ||
+      sql.includes("FROM system.tables") ||
+      sql.includes("FROM system.columns") ||
+      sql.includes("FROM system.functions") ||
+      sql.includes("FROM system.aggregate_function_combinators")
+    ) {
       return createMockClickHouseFetch(probeSettings).mockFetch(input, init);
     }
     init?.signal?.addEventListener("abort", () => { fetchAborted = true; }, { once: true });
@@ -573,7 +591,7 @@ test("§9.4, §9.6 [fixture]: streamBatches() cancels reader and aborts controll
   // 2. executeStream() calls verifyRowCount when stream finishes naturally -> E-STREAM-TRUNCATED on summary mismatch!
   const mismatchFetch: typeof globalThis.fetch = async (input, init) => {
     const sql = typeof init?.body === "string" ? init.body : "";
-    if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+    if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns") || sql.includes("FROM system.functions") || sql.includes("FROM system.aggregate_function_combinators")) {
       return createMockClickHouseFetch(probeSettings).mockFetch(input, init);
     }
     return new Response(Buffer.from(arrowFull), {
@@ -602,7 +620,7 @@ test("§9.4, §9.6 [fixture]: streamBatches() cancels reader and aborts controll
     `{"packet":"progress","progress":{"read_rows":"5","result_rows":"5","elapsed_ns":"2000000"}}\n`;
   const framedFetch: typeof globalThis.fetch = async (input, init) => {
     const sql = typeof init?.body === "string" ? init.body : "";
-    if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+    if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns") || sql.includes("FROM system.functions") || sql.includes("FROM system.aggregate_function_combinators")) {
       return createMockClickHouseFetch(probeSettings).mockFetch(input, init);
     }
     return new Response(framedBody, { status: 200 });
@@ -627,7 +645,7 @@ test("§9.4, §9.6 [fixture]: streamBatches() cancels reader and aborts controll
   ];
   const hdrProgFetch: typeof globalThis.fetch = async (input, init) => {
     const sql = typeof init?.body === "string" ? init.body : "";
-    if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+    if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns") || sql.includes("FROM system.functions") || sql.includes("FROM system.aggregate_function_combinators")) {
       return createMockClickHouseFetch(noFrameSettings).mockFetch(input, init);
     }
     return new Response(Buffer.from(arrowFull), {
@@ -857,7 +875,7 @@ test("L8, L9 [fixture]: H1 P0-2/P1/P2 header cache/dedup partitioning, unbuffere
       url: "http://127.0.0.1:8123",
       fetch: async (input, init) => {
         const sql = typeof init?.body === "string" ? init.body : "";
-        if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+        if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns") || sql.includes("FROM system.functions") || sql.includes("FROM system.aggregate_function_combinators")) {
           return rwMock.mockFetch(input, init);
         }
         concurrentExecs++;
@@ -954,7 +972,7 @@ test("L8, L9 [fixture]: H1 P0-2/P1/P2 header cache/dedup partitioning, unbuffere
       url: "http://127.0.0.1:8123",
       fetch: async (input, init) => {
         const sql = typeof init?.body === "string" ? init.body : "";
-        if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+        if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns") || sql.includes("FROM system.functions") || sql.includes("FROM system.aggregate_function_combinators")) {
           return rwMock.mockFetch(input, init);
         }
         return new Response(Buffer.from(arrow5), {
@@ -985,7 +1003,7 @@ test("L8, L9 [fixture]: H1 P0-2/P1/P2 header cache/dedup partitioning, unbuffere
         url: "http://127.0.0.1:8123",
         fetch: async (input, init) => {
           const sql = typeof init?.body === "string" ? init.body : "";
-          if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+          if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns") || sql.includes("FROM system.functions") || sql.includes("FROM system.aggregate_function_combinators")) {
             return createMockClickHouseFetch(framedProgProbe).mockFetch(input, init);
           }
           const stream = new ReadableStream<Uint8Array>({
@@ -1522,7 +1540,7 @@ test("L10 [fixture]: ConnectOptions.onEvent emits start/attempt/retry/headers/en
   let execCalls = 0;
   const mockFetch: typeof globalThis.fetch = async (input, init) => {
     const sql = typeof init?.body === "string" ? init.body : "";
-    if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+    if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns") || sql.includes("FROM system.functions") || sql.includes("FROM system.aggregate_function_combinators")) {
       return baseMock.mockFetch(input, init);
     }
     execCalls++;
@@ -1717,7 +1735,7 @@ test("L8 [fixture]: ExecOptions.queryId and W3C traceparent validation, retry su
   const captureFetch: typeof globalThis.fetch = async (input, init) => {
     const parsed = new URL(String(input));
     const sql = typeof init?.body === "string" ? init.body : "";
-    const isMeta = sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns");
+    const isMeta = sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns") || sql.includes("FROM system.functions") || sql.includes("FROM system.aggregate_function_combinators");
     if (!isMeta) {
       seenQueryIds.push(parsed.searchParams.get("query_id") ?? "");
       seenHeaders.push({ ...(init?.headers as Record<string, string>) });
@@ -1806,7 +1824,7 @@ test("L8 [fixture]: Cloud JWT 401 refresh invokes token({ forceRefresh: true }) 
     const sql = typeof init?.body === "string" ? init.body : "";
     const hdrs = init?.headers as Record<string, string>;
     const authHdr = hdrs["authorization"] ?? "";
-    const isMeta = sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns");
+    const isMeta = sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns") || sql.includes("FROM system.functions") || sql.includes("FROM system.aggregate_function_combinators");
     if (!isMeta) {
       authHeadersSeen.push(authHdr);
       queryIdsSeen.push(parsed.searchParams.get("query_id") ?? "");
@@ -1853,7 +1871,7 @@ test("L8 [fixture]: Cloud JWT 401 refresh invokes token({ forceRefresh: true }) 
   let permHttpCount = 0;
   const always401Fetch: typeof globalThis.fetch = async (input, init) => {
     const sql = typeof init?.body === "string" ? init.body : "";
-    if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+    if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns") || sql.includes("FROM system.functions") || sql.includes("FROM system.aggregate_function_combinators")) {
       return baseMock.mockFetch(input, init);
     }
     permHttpCount++;
@@ -1890,7 +1908,7 @@ test("L8 [fixture]: Cloud JWT 401 refresh invokes token({ forceRefresh: true }) 
     let staticHttpCalls = 0;
     const static401Fetch: typeof globalThis.fetch = async (input, init) => {
       const sql = typeof init?.body === "string" ? init.body : "";
-      if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns")) {
+      if (sql.includes("system.settings") || sql.includes("currentDatabase()") || sql.includes("FROM system.tables") || sql.includes("FROM system.columns") || sql.includes("FROM system.functions") || sql.includes("FROM system.aggregate_function_combinators")) {
         return baseMock.mockFetch(input, init);
       }
       staticHttpCalls++;
@@ -2014,7 +2032,8 @@ test("L8 [fixture]: Wave G2 ConnectOptions.paramsInBody keeps param_* out of URL
         bodyText.includes("FROM system.tables") ||
         bodyText.includes("FROM system.columns") ||
         bodyText.includes("FROM system.dictionaries") ||
-        bodyText.includes("FROM system.functions")
+        bodyText.includes("FROM system.functions") ||
+        bodyText.includes("FROM system.aggregate_function_combinators")
       ) {
         return baseMock.mockFetch(input, { ...init, body: bodyText });
       }
@@ -2062,6 +2081,223 @@ test("L8 [fixture]: Wave G2 ConnectOptions.paramsInBody keeps param_* out of URL
   );
   assert.deepEqual(modes, ["error", "manual"]);
 });
+
+test("L5, L8, L10, L12 [fixture]: ConnectOptions.database, HTTP session params, live introspectSnapshot parity, 497 fallback & UnopenedTable.open() caching (#534)", async () => {
+  const encodeRbRows = (cols: readonly (readonly [string, string])[], rows: readonly (readonly string[])[]): Uint8Array => {
+    const out: number[] = [...encodeEmptyRb(cols)];
+    for (const row of rows) {
+      for (const cell of row) out.push(...encodeRbString(cell));
+    }
+    return new Uint8Array(out);
+  };
+
+  const readonlySettings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["readonly", "1", 0],
+    ["date_time_output_format", "iso", 1],
+    ["allow_experimental_analyzer", "1", 1],
+    ["output_format_arrow_compression_method", "lz4", 1],
+    ["output_format_arrow_low_cardinality_as_dictionary", "0", 1],
+  ];
+
+  const seenUrls: URL[] = [];
+  const seenHeaders: Record<string, string>[] = [];
+  let force497Functions = false;
+  let openTableCalls = 0;
+  let failOpenTable = false;
+
+  const { mockFetch: baseFetch } = createMockClickHouseFetch(readonlySettings);
+  const recordingFetch: typeof globalThis.fetch = async (input, init) => {
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const parsed = new URL(rawUrl);
+    seenUrls.push(parsed);
+    const hdrs: Record<string, string> = {};
+    if (init?.headers && !(init.headers instanceof Headers) && !Array.isArray(init.headers)) {
+      for (const [k, v] of Object.entries(init.headers)) hdrs[k.toLowerCase()] = String(v);
+    } else if (init?.headers instanceof Headers) {
+      init.headers.forEach((v, k) => {
+        hdrs[k.toLowerCase()] = v;
+      });
+    }
+    seenHeaders.push(hdrs);
+
+    const rawSql = parsed.searchParams.get("query") ?? (typeof init?.body === "string" ? init.body : "");
+    const dbsParam = parsed.searchParams.get("param_databases") ?? "";
+
+    if (force497Functions && rawSql.includes("FROM system.functions")) {
+      return new Response("Code: 497. DB::Exception: Not enough privileges (ACCESS_DENIED)", { status: 403 });
+    }
+    if (rawSql.includes("currentDatabase()")) {
+      return new Response(Buffer.from(encodeSingleStringPayload("db", parsed.searchParams.get("database") ?? "default")), { status: 200 });
+    }
+    if (dbsParam.includes("other_db") && rawSql.includes("FROM system.tables")) {
+      openTableCalls++;
+      if (failOpenTable) {
+        return new Response("Code: 500. DB::Exception: transient open failure", { status: 500 });
+      }
+      return new Response(
+        Buffer.from(
+          encodeRbRows(
+            [
+              ["database", "String"], ["name", "String"], ["engine", "String"], ["comment", "String"],
+              ["sorting_key", "String"], ["primary_key", "String"], ["partition_key", "String"], ["sampling_key", "String"],
+              ["rows", "String"], ["bytes", "String"], ["definition", "String"],
+            ],
+            [[
+              "other_db", "lazy_items", "MergeTree", "", "id", "id", "", "", "1", "64",
+              "CREATE TABLE other_db.lazy_items (`id` UInt32) ENGINE = MergeTree ORDER BY id",
+            ]],
+          ),
+        ),
+        { status: 200 },
+      );
+    }
+    if (dbsParam.includes("other_db") && rawSql.includes("FROM system.columns")) {
+      return new Response(
+        Buffer.from(
+          encodeRbRows(
+            [
+              ["database", "String"], ["table", "String"], ["name", "String"], ["ordinal", "String"], ["type", "String"],
+              ["comment", "String"], ["default_kind", "String"], ["sorting", "String"], ["primary", "String"],
+              ["partition", "String"], ["sampling", "String"], ["compressed", "String"],
+            ],
+            [["other_db", "lazy_items", "id", "1", "UInt32", "", "", "1", "1", "0", "0", "8"]],
+          ),
+        ),
+        { status: 200 },
+      );
+    }
+    if (rawSql.includes("FROM system.tables")) {
+      return new Response(
+        Buffer.from(
+          encodeRbRows(
+            [
+              ["database", "String"], ["name", "String"], ["engine", "String"], ["comment", "String"],
+              ["sorting_key", "String"], ["primary_key", "String"], ["partition_key", "String"], ["sampling_key", "String"],
+              ["rows", "String"], ["bytes", "String"], ["definition", "String"],
+            ],
+            [[
+              "analytics_db", "items", "MergeTree", "", "id", "id", "", "", "3", "128",
+              "CREATE TABLE analytics_db.items (`id` UInt32, `s` String, CONSTRAINT c_pos CHECK id > 0, INDEX idx_s s TYPE set(0) GRANULARITY 2, PROJECTION p_s (SELECT s ORDER BY s)) ENGINE = MergeTree ORDER BY id",
+            ]],
+          ),
+        ),
+        { status: 200 },
+      );
+    }
+    if (rawSql.includes("FROM system.columns")) {
+      return new Response(
+        Buffer.from(
+          encodeRbRows(
+            [
+              ["database", "String"], ["table", "String"], ["name", "String"], ["ordinal", "String"], ["type", "String"],
+              ["comment", "String"], ["default_kind", "String"], ["sorting", "String"], ["primary", "String"],
+              ["partition", "String"], ["sampling", "String"], ["compressed", "String"],
+            ],
+            [
+              ["analytics_db", "items", "id", "1", "UInt32", "", "", "1", "1", "0", "0", "16"],
+              ["analytics_db", "items", "s", "2", "String", "", "", "0", "0", "0", "0", "32"],
+            ],
+          ),
+        ),
+        { status: 200 },
+      );
+    }
+    if (rawSql.includes("FROM system.functions") && !force497Functions) {
+      return new Response(
+        Buffer.from(
+          encodeRbRows(
+            [["name", "String"], ["aggregate", "String"]],
+            [["custom_live_fn", "0"]],
+          ),
+        ),
+        { status: 200 },
+      );
+    }
+    return baseFetch(input, init);
+  };
+
+  const conn = await connect({
+    url: "https://ch.example.invalid:8443",
+    database: "analytics_db",
+    retry: false,
+    fetch: recordingFetch,
+    settings: {
+      session_id: "sess_abc_123",
+      session_check: 1,
+      session_timeout: 30,
+      quota_key: "team-a",
+      role: "reader",
+    },
+  });
+
+  // 1. Probe + metadata requests received database + session query params & headers even under readonly=1.
+  assert.ok(seenUrls.length >= 2);
+  for (let i = 0; i < seenUrls.length; i++) {
+    assert.equal(seenUrls[i]!.searchParams.get("database"), "analytics_db");
+    assert.equal(seenHeaders[i]!["x-clickhouse-database"], "analytics_db");
+    assert.equal(seenUrls[i]!.searchParams.get("session_id"), "sess_abc_123");
+    assert.equal(seenUrls[i]!.searchParams.get("session_check"), "1");
+    assert.equal(seenUrls[i]!.searchParams.get("session_timeout"), "30");
+    assert.equal(seenUrls[i]!.searchParams.get("quota_key"), "team-a");
+    assert.equal(seenUrls[i]!.searchParams.get("role"), "reader");
+  }
+
+  // 2. Live introspectSnapshot reused pull parsing for constraints & system.functions.
+  const items = conn.db.analytics_db!.items!;
+  // Parsed CHECK constraint (id > 0) produces A-VALUE-OUTSIDE when filtering id = 0!
+  assert.ok(items.filter((r: any) => r.id.eq(0)).advise().some((a) => a.code === "A-VALUE-OUTSIDE"));
+  // Parsed system.functions validates custom_live_fn while rejecting unknown functions with E-NAME!
+  assert.match(items.select((r: any) => ({ out: fn.custom_live_fn!(r.id) })).sql().sql, /custom_live_fn/);
+  assert.throws(
+    () => items.select((r: any) => ({ out: fn.definitely_unknown_fn!(r.id) })).sql(),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-NAME",
+  );
+
+  // 3. UnopenedTable.open() retry on error + concurrent dedup + caching for outside-scope database.
+  const lazy = conn.table("other_db", "lazy_items");
+  failOpenTable = true;
+  await assert.rejects(() => lazy.open(), (e: unknown) => e instanceof ChdfError);
+  failOpenTable = false;
+  const before = openTableCalls;
+  const [t1, t2] = await Promise.all([lazy.open(), lazy.open()]);
+  const t3 = await lazy.open();
+  assert.equal(t1, t2);
+  assert.equal(t2, t3);
+  assert.equal(openTableCalls, before + 1);
+  // Subsequent conn.table("other_db", "lazy_items") also returns the cached opened table synchronously.
+  assert.equal(conn.table("other_db", "lazy_items"), t1);
+  await conn.disconnect();
+
+  // 4. ACCESS_DENIED (497) fallback on system.functions succeeds cleanly without crashing connect().
+  force497Functions = true;
+  const restrictedConn = await connect({ url: "https://ch.example.invalid:8443", database: "analytics_db", retry: false, fetch: recordingFetch });
+  assert.ok(restrictedConn.db.analytics_db?.items);
+  await restrictedConn.disconnect();
+
+  // 5. Reserved settings.database and invalid HTTP session param values still reject (L8).
+  await assert.rejects(
+    async () => connect({ url: "https://ch.example.invalid:8443", settings: { database: "other" } as never, fetch: baseFetch }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  for (const bad of [
+    { session_id: "bad\nid" },
+    { session_check: "maybe" },
+    { session_timeout: -5 },
+    { quota_key: "" },
+    { role: "bad\0role" },
+  ] as const) {
+    assert.throws(
+      () =>
+        createDirectTransport({
+          url: "https://ch.example.invalid:8443",
+          settings: bad as never,
+          fetch: baseFetch,
+        }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+    );
+  }
+});
+
 
 
 
