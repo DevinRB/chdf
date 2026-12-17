@@ -167,3 +167,5 @@ TS2322  argMax rejects Map expression as `by` key in tuple
 TS2345  argMax rejects JSON expression as `by` key
 TS2345  argMin rejects Tuple column expression as `by` key
 TS2345  argMax rejects agg expression as `by` key
+TS2345  toFixed takes optional numeric digits
+TS2322  ConnectOptions.database must be a string

@@ -1464,6 +1464,12 @@ export interface DecimalValue {
   readonly scale: number;
   /** Exact decimal text, never through a float. */
   toString(): string;
+  /** Canonical exact decimal string for `JSON.stringify` (L4). */
+  toJSON(key?: string): string;
+  /** Lossy conversion to IEEE-754 `number` for charting and UI interop. */
+  toNumber(): number;
+  /** Fixed-scale exact string formatting (rounds half away from zero on `bigint`). */
+  toFixed(digits?: number): string;
 }
 
 export interface InstantValue {
@@ -1471,13 +1477,25 @@ export interface InstantValue {
   readonly ticks: bigint;
   readonly precision: DateTimePrecision;
   readonly tz?: string;
+  /** Milliseconds since the Unix epoch (floored toward `-Infinity` to whole milliseconds). */
+  readonly epochMs: number;
   toISOString(): string;
+  /** Millisecond-precision `Date` for JS interop. */
+  toDate(): Date;
+  /** Canonical UTC ISO-8601 string for `JSON.stringify`. */
+  toJSON(key?: string): string;
 }
 
 export interface DateValue {
   /** Days since the epoch. */
   readonly days: number;
+  /** Milliseconds at `00:00:00.000Z` of this UTC calendar date. */
+  readonly epochMs: number;
   toISOString(): string;
+  /** UTC midnight `Date` (`YYYY-MM-DDT00:00:00.000Z`). */
+  toDate(): Date;
+  /** Canonical `YYYY-MM-DD` string for `JSON.stringify`. */
+  toJSON(key?: string): string;
 }
 
 /** A string type that completes `H` in an editor and accepts any string. Plain `string` when there is no hint. */
@@ -3360,6 +3378,9 @@ export interface AnyFrame {
   collect(options?: ExecOptions & { readonly maxRows?: number }): Promise<AnyTable>;
   head(n?: number, options?: ExecOptions): Promise<AnyTable>;
   show(n?: number, options?: ExecOptions): Promise<AnyTable>;
+  one(options?: ExecOptions): Promise<Readonly<Record<string, unknown>>>;
+  maybeOne(options?: ExecOptions): Promise<Readonly<Record<string, unknown>> | undefined>;
+  scalar(column?: string, options?: ExecOptions & { readonly strict?: boolean }): Promise<unknown>;
   stream(options?: ExecOptions): AsyncIterableIterator<AnyTable>;
   toArrow(options?: ExecOptions): Promise<Uint8Array>;
 }
@@ -3599,8 +3620,12 @@ export interface Frame<S extends Schema = DynamicSchema> {
   head(n?: number, options?: ExecOptions): Promise<Table<S>>;
   /** As `head`, and prints. Anything but a complete result is shown prominently. */
   show(n?: number, options?: ExecOptions): Promise<Table<S>>;
-  /** The first value of one column, or NULL when there are no rows. */
-  scalar<K extends keyof S & string>(column?: K, options?: ExecOptions): Promise<Js<S[K]["dtype"]> | null>;
+  /** Returns the single row; throws `ChdfError` (`E-LAW`) if the result has 0 rows or more than 1 row. */
+  one(options?: ExecOptions): Promise<RowJs<S>>;
+  /** Returns the single row, or `undefined` if empty; throws `ChdfError` (`E-LAW`) if more than 1 row. */
+  maybeOne(options?: ExecOptions): Promise<RowJs<S> | undefined>;
+  /** The first value of one column, or NULL when there are no rows (or throws `E-LAW` when `strict: true` and row count !== 1). */
+  scalar<K extends keyof S & string>(column?: K, options?: ExecOptions & { readonly strict?: boolean }): Promise<Js<S[K]["dtype"]> | null>;
   stream(options?: ExecOptions): AsyncIterableIterator<Table<S>>;
   toArrow(options?: ExecOptions): Promise<Uint8Array>;
 }
@@ -3866,6 +3891,9 @@ export interface Column<C extends ColType = ColType> {
    * unless `allowPrecisionLoss`; throws `E-TYPE` for a non-numeric column.
    */
   toFloat64Array(options?: { readonly allowPrecisionLoss?: boolean }): Float64Array;
+  /** Materializes every element into a plain JS array, preserving nulls and exact scalar wrappers. */
+  toArray(): JsOf<C>[];
+  [Symbol.iterator](): IterableIterator<JsOf<C>>;
 }
 
 export type RowJs<S extends Schema> = {
@@ -3881,7 +3909,13 @@ export interface AnyTable {
   /** The schema that arrived with the data. Authoritative (§6.2). */
   readonly columns: readonly ResultColumn[];
   readonly meta: ResultMeta;
+  col(name: string): Column<ColType<ValidType, boolean>>;
   rows(): IterableIterator<Readonly<Record<string, unknown>>>;
+  [Symbol.iterator](): IterableIterator<Readonly<Record<string, unknown>>>;
+  toObjects(): Record<string, unknown>[];
+  toArrays(): unknown[][];
+  toMarkdown(options?: { readonly maxRows?: number }): string;
+  toString(options?: { readonly maxRows?: number; readonly maxColWidth?: number }): string;
   toArrow(): Uint8Array;
   detach(): readonly ArrayBuffer[];
 }
@@ -3894,6 +3928,14 @@ export interface Table<S extends Schema = DynamicSchema> {
   readonly meta: ResultMeta;
   col<K extends keyof S & string>(name: K): Column<S[K]>;
   rows(): IterableIterator<RowJs<S>>;
+  [Symbol.iterator](): IterableIterator<RowJs<S>>;
+  /** Plain `{}` row objects suitable for charting/table libraries (`hasOwnProperty` works). */
+  toObjects(): RowJs<S>[];
+  /** Row-major array-of-arrays in `columns` order. */
+  toArrays(): unknown[][];
+  /** GitHub-Flavored Markdown table formatting (L10). */
+  toMarkdown(options?: { readonly maxRows?: number }): string;
+  toString(options?: { readonly maxRows?: number; readonly maxColWidth?: number }): string;
   toArrow(): Uint8Array;
   /**
    * Hands the underlying buffers to the caller, for transfer to another
@@ -4127,6 +4169,8 @@ export interface ConnectOptions {
   readonly onEvent?: (event: QueryEvent) => void;
   /** Transmit `param_*` values in a `multipart/form-data` body instead of URL query parameters (§12.6, decision 0147). */
   readonly paramsInBody?: boolean;
+  /** Default ClickHouse database for direct HTTP requests and introspection (§9.2, L8, decision 0169). */
+  readonly database?: string;
 }
 
 /** One table in `chdf.info()`. */
@@ -5291,6 +5335,12 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   describe<const K extends keyof S & string = keyof S & string>(
     options?: { readonly columns?: readonly K[]; readonly top?: number },
   ): Profile<K>;
+  /** Returns the single row; throws `ChdfError` (`E-LAW`) if the result has 0 rows or more than 1 row (L10). */
+  one(): RowJs<S>;
+  /** Returns the single row, or `undefined` if empty; throws `ChdfError` (`E-LAW`) if more than 1 row (L10). */
+  maybeOne(): RowJs<S> | undefined;
+  /** The first value of one column, or `null` when empty (or throws `E-LAW` when `strict: true` and count !== 1) (L10). */
+  scalar<K extends keyof S & string>(column?: K, options?: { readonly strict?: boolean }): Js<S[K]["dtype"]> | null;
   collect(): Table<S>;
 }
 export declare function toLocal<S extends Schema>(table: Table<S>): LocalFrame<S>;

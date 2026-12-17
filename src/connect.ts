@@ -51,10 +51,9 @@ import {
   validateBudget,
   validateCacheOptions,
 } from "./cache.ts";
-import { buildResolvedDictionaries, catalog as buildCatalog, specOf, versionOf } from "./catalog.ts";
+import { buildResolvedDictionaries, catalog as buildCatalog } from "./catalog.ts";
 import { paramName } from "./classify.ts";
 import { getArrowCodec } from "./codec.ts";
-import { inferRoles } from "./infer.ts";
 import { ChdfError, attachErrorLocation, fail, notYet } from "./errors.ts";
 import { lawText } from "./evidence.ts";
 import {
@@ -73,13 +72,14 @@ import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValue
 import { Fr, Table, UnopenedTable, attachFrame, boundFrame, cacheOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities } from "./probe.ts";
-import { collectRmvTargets, isViewEngine, viewKindOf } from "./viewmeta.ts";
+import { STATEMENTS, snapshotOf, type Row as PullRow } from "./pull.ts";
 import { BYTE_SIZE, IS_DETACHED, SLICE, WITH_META, unwrapDtype, type TableImpl } from "./result.ts";
 import { walkExpr } from "./rewrite.ts";
 import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "./rowbinary.ts";
 import { quote as quoteIdent, userName, type Col, type Compiled, type CompiledCheck } from "./sql.ts";
 import { takes } from "./takes.ts";
 import {
+  HTTP_SESSION_PARAMS,
   Scheduler,
   concatBytes,
   createDirectTransport,
@@ -91,7 +91,7 @@ import {
 } from "./transport.ts";
 import { t, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical } from "./value.ts";
-import { civilDate, instantWire, validateHeaders } from "./wire.ts";
+import { civilDate, instantWire, validateDatabaseName, validateHeaders } from "./wire.ts";
 
 const F = Object.freeze;
 /** Fresh random `query_id` per execution (#452); called only on Promise-returning paths (L10). */
@@ -315,109 +315,116 @@ function formatTableForShow(table: ResultTable): string {
   return formatTablePreview(table, { maxRows: table.numRows });
 }
 
-/** Pull a lightweight CatalogSnapshot from ClickHouse system.tables + system.columns for the given databases. */
-async function introspectSnapshot(transport: Transport, capabilities: Capabilities, databases?: readonly string[], signal?: AbortSignal): Promise<CatalogSnapshot> {
+const isDeniedOrMissing = (err: unknown): boolean =>
+  err instanceof ChdfError &&
+  err.code === "E-SERVER" &&
+  (err.server?.code === 497 ||
+    err.server?.code === 60 ||
+    err.httpStatus === 403 ||
+    err.httpStatus === 404 ||
+    /ACCESS_DENIED|Not enough privileges|UNKNOWN_TABLE/i.test(err.message));
+
+const rawToPullRows = (res: Awaited<ReturnType<typeof runMetadataQuery>>): PullRow[] => {
+  const colNames = res.columns.map((c) => c.info.name);
+  const rows: PullRow[] = new Array(res.rows);
+  for (let r = 0; r < res.rows; r++) {
+    const row: Record<string, string | null> = Object.create(null) as Record<string, string | null>;
+    for (let c = 0; c < colNames.length; c++) {
+      const val = res.columns[c]!.readValue(r);
+      row[colNames[c]!] = val === null || val === undefined ? null : String(val);
+    }
+    rows[r] = row;
+  }
+  return rows;
+};
+
+/** Pull a CatalogSnapshot from ClickHouse system tables & definitions using `snapshotOf` (§4.1). */
+const isTooManyRows = (err: unknown): boolean =>
+  err instanceof ChdfError &&
+  err.code === "E-SERVER" &&
+  (err.server?.code === 158 ||
+    err.server?.code === 396 ||
+    /TOO_MANY_ROWS/i.test(err.message));
+
+async function introspectSnapshot(
+  transport: Transport,
+  capabilities: Capabilities,
+  databases?: readonly string[],
+  signal?: AbortSignal,
+  includeFunctions = true,
+  sequential = false,
+): Promise<CatalogSnapshot> {
   const targetDbs = databases?.length
     ? [...databases]
     : [await runMetadataQuery(transport, "SELECT currentDatabase() AS db", [], signal).then((r) => (r.rows > 0 ? String(r.columns[0]!.readValue(0)) : "default"))];
-  const dbsParam = [{ name: "dbs", type: "Array(String)", value: targetDbs }];
-  const tablesRes = await runMetadataQuery(
-    transport,
-    "SELECT database, name, engine, comment, sorting_key, primary_key, partition_key, sampling_key, toString(ifNull(total_rows, 0)) AS rows, toString(ifNull(total_bytes, 0)) AS bytes, create_table_query " +
-      "FROM system.tables WHERE database IN {dbs:Array(String)} AND NOT is_temporary AND NOT startsWith(name, '.inner') AND NOT startsWith(name, '.tmp.inner') ORDER BY database, name",
-    dbsParam, signal,
-  );
-  const colsRes = await runMetadataQuery(
-    transport,
-    "SELECT database, table, name, toUInt32(position) AS position, type, comment, default_kind, is_in_sorting_key, is_in_primary_key, is_in_partition_key, is_in_sampling_key " +
-      "FROM system.columns WHERE database IN {dbs:Array(String)} ORDER BY database, table, position",
-    dbsParam, signal,
-  );
+  const dbsParam = [{ name: "databases", type: "Array(String)", value: targetDbs }];
 
-  const strAt = (res: Awaited<ReturnType<typeof runMetadataQuery>>, c: number, r: number): string => String(res.columns[c]!.readValue(r));
-  const numAt = (res: Awaited<ReturnType<typeof runMetadataQuery>>, c: number, r: number): number => Number(res.columns[c]!.readValue(r));
-  const colsByTable = new Map<string, CatalogSnapshot["tables"][number]["columns"][number][]>();
-  for (let r = 0; r < colsRes.rows; r++) {
-    const db = strAt(colsRes, 0, r), tbl = strAt(colsRes, 1, r), typeStr = strAt(colsRes, 4, r), comment = strAt(colsRes, 5, r), defaultKind = strAt(colsRes, 6, r);
-    const parsed = parseDtype(typeStr);
-    let spec: ReturnType<typeof specOf> | undefined;
-    try { spec = specOf(parsed); } catch { spec = undefined; }
-    const closedList = spec && (spec.rt.kind === "enum" || spec.rt.kind === "bool") && spec.rt.labels
-      ? { standing: "closed" as const, sources: ["type" as const], values: spec.rt.labels.map((v) => ({ value: v })) }
-      : undefined;
-    const key = `${db}\0${tbl}`;
-    let list = colsByTable.get(key);
-    if (!list) colsByTable.set(key, (list = []));
-    list.push({
-      name: strAt(colsRes, 2, r), position: numAt(colsRes, 3, r),
-      typeText: spec ? spec.text : typeStr, dtype: spec ? parsed : ({ kind: "opaque", text: typeStr } as const),
-      ...(comment ? { comment } : {}),
-      ...(defaultKind === "DEFAULT" || defaultKind === "MATERIALIZED" || defaultKind === "ALIAS" ? { defaultKind } : {}),
-      keys: { sorting: numAt(colsRes, 7, r) !== 0, primary: numAt(colsRes, 8, r) !== 0, partition: numAt(colsRes, 9, r) !== 0, sampling: numAt(colsRes, 10, r) !== 0 },
-      domain: closedList ? { list: closedList } : {},
-    });
-  }
-
-  const tables: CatalogSnapshot["tables"][number][] = [];
-  const dictionaries: CatalogSnapshot["dictionaries"][number][] = [];
-  const rawRows: { database: string; table: string; engine: string; definition: string }[] = [];
-  for (let r = 0; r < tablesRes.rows; r++) {
-    rawRows.push({
-      database: strAt(tablesRes, 0, r),
-      table: strAt(tablesRes, 1, r),
-      engine: strAt(tablesRes, 2, r),
-      definition: tablesRes.columns.length > 10 ? strAt(tablesRes, 10, r) : "",
-    });
-  }
-  const { viewMetaByKey, rmvByTarget } = collectRmvTargets(rawRows);
-  const unquote = (s: string): string => {
-    const t = s.trim();
-    return t.startsWith("`") && t.endsWith("`") ? t.slice(1, -1).replace(/``/g, "`") : t;
-  };
-  for (let r = 0; r < tablesRes.rows; r++) {
-    const db = strAt(tablesRes, 0, r), tbl = strAt(tablesRes, 1, r), engine = strAt(tablesRes, 2, r), comment = strAt(tablesRes, 3, r);
-    const definition = tablesRes.columns.length > 10 ? strAt(tablesRes, 10, r) : "";
-    const columns = colsByTable.get(`${db}\0${tbl}`) ?? [];
-    if (engine === "Dictionary") {
-      if (!/^\s*(?:CREATE|ATTACH)\s+DICTIONARY\b/i.test(definition)) continue;
-      const pkMatch = /\bPRIMARY\s+KEY\s+\(?([^)]+?)\)?(?:\s+(?:SOURCE|LAYOUT|LIFETIME|RANGE|SETTINGS|COMMENT)\b|$)/i.exec(definition);
-      if (!pkMatch) continue;
-      const keyNames = pkMatch[1]!.split(",").map(unquote).filter(Boolean);
-      const colByName = new Map(columns.map((c) => [c.name, c.typeText]));
-      const rangeMatch = /\bRANGE\s*\(\s*MIN\s+(`(?:[^`]|``)+`|\S+)\s+MAX\s+(`(?:[^`]|``)+`|\S+)\s*\)/i.exec(definition);
-      const ranged = new Set(rangeMatch ? [unquote(rangeMatch[1]!), unquote(rangeMatch[2]!)] : []);
-      const keySet = new Set(keyNames);
-      const keys = keyNames.filter((n) => colByName.has(n)).map((n) => [n, colByName.get(n)!] as const);
-      const attributes = columns.filter((c) => !keySet.has(c.name) && !ranged.has(c.name)).map((c) => [c.name, c.typeText] as const);
-      if (keys.length) dictionaries.push({ database: db, name: tbl, keys, attributes, ...(comment ? { comment } : {}) });
-      continue;
+  const fetchTables = async (): Promise<PullRow[]> => {
+    try {
+      return rawToPullRows(await runMetadataQuery(transport, STATEMENTS.tables, dbsParam, signal));
+    } catch (err) {
+      if (!isDeniedOrMissing(err)) throw err;
+      const fallbackSql = STATEMENTS.tables.replace("create_table_query AS definition", "'' AS definition");
+      return rawToPullRows(await runMetadataQuery(transport, fallbackSql, dbsParam, signal));
     }
-    const partitionKey = strAt(tablesRes, 6, r) || undefined, samplingKey = strAt(tablesRes, 7, r) || undefined;
-    if (!columns.length) continue;
-    const splitCsv = (c: number) => strAt(tablesRes, c, r).split(",").map((s) => s.trim()).filter(Boolean);
-    const sortingKey = splitCsv(4), primaryKey = splitCsv(5);
-    const rawKey = `${db}\0${tbl}`;
-    const isView = isViewEngine(engine);
-    const viewMeta = isView ? viewMetaByKey.get(rawKey) : undefined;
-    const viewKind = isView ? viewKindOf(engine, Boolean(viewMeta?.refresh)) : undefined;
-    const rmvSourceView = rmvByTarget.get(rawKey);
-    tables.push({
-      database: db, table: tbl, engine, ...(comment ? { comment } : {}), sortingKey, primaryKey,
-      ...(partitionKey ? { partitionKey } : {}), ...(samplingKey ? { samplingKey } : {}),
-      rows: strAt(tablesRes, 8, r), bytes: strAt(tablesRes, 9, r), columns, constraints: [],
-      roles: { inferred: inferRoles(engine, sortingKey, partitionKey, columns, definition), annotated: {} },
-      ...(isView ? { isView: true } : {}),
-      ...(viewKind ? { viewKind } : {}),
-      ...(viewMeta ? { viewMeta } : {}),
-      ...(rmvSourceView ? { rmvSourceView } : {}),
-    });
+  };
+
+  const optionalSystemMeta = async (sqlText: string, requiredCols: readonly string[]): Promise<PullRow[] | undefined> => {
+    try {
+      const res = await runMetadataQuery(transport, sqlText, [], signal);
+      const colNames = new Set(res.columns.map((c) => c.info.name));
+      if (!requiredCols.every((c) => colNames.has(c))) return undefined;
+      return rawToPullRows(res);
+    } catch (err) {
+      if (isDeniedOrMissing(err) || isTooManyRows(err)) return undefined;
+      throw err;
+    }
+  };
+
+  let rawTables: PullRow[];
+  let rawColumns: PullRow[];
+  let functions: PullRow[] | undefined;
+  let combinators: PullRow[] | undefined;
+  if (sequential) {
+    rawTables = await fetchTables();
+    rawColumns = await runMetadataQuery(transport, STATEMENTS.columns, dbsParam, signal).then(rawToPullRows);
+    functions = includeFunctions ? await optionalSystemMeta(STATEMENTS.functions, ["name", "aggregate"]) : undefined;
+    combinators = includeFunctions ? await optionalSystemMeta(STATEMENTS.combinators, ["name"]) : undefined;
+  } else {
+    [rawTables, rawColumns, functions, combinators] = await Promise.all([
+      fetchTables(),
+      runMetadataQuery(transport, STATEMENTS.columns, dbsParam, signal).then(rawToPullRows),
+      includeFunctions ? optionalSystemMeta(STATEMENTS.functions, ["name", "aggregate"]) : Promise.resolve(undefined),
+      includeFunctions ? optionalSystemMeta(STATEMENTS.combinators, ["name"]) : Promise.resolve(undefined),
+    ]);
   }
 
-  return {
-    snapshotVersion: "0.5", serverVersion: capabilities.serverVersion,
-    pulledAt: new Date().toISOString().replace(/\.\d+Z$/, "Z"), catalogVersion: versionOf(tables),
-    tables, dictionaries,
-  };
+  const tables: PullRow[] = rawTables.map((r) => ({
+    ...r,
+    rows: r["rows"] ?? r["total_rows"] ?? null,
+    bytes: r["bytes"] ?? r["total_bytes"] ?? null,
+    definition: r["definition"] ?? r["create_table_query"] ?? null,
+  }));
+
+  const columns: PullRow[] = rawColumns.map((r) => ({
+    ...r,
+    ordinal: r["ordinal"] ?? r["position"] ?? "0",
+    sorting: r["sorting"] ?? r["is_in_sorting_key"] ?? "0",
+    primary: r["primary"] ?? r["is_in_primary_key"] ?? "0",
+    partition: r["partition"] ?? r["is_in_partition_key"] ?? "0",
+    sampling: r["sampling"] ?? r["is_in_sampling_key"] ?? "0",
+    compressed: r["compressed"] ?? r["data_compressed_bytes"] ?? null,
+    default_kind: r["default_kind"] ?? "",
+  }));
+
+  return snapshotOf({
+    serverVersion: capabilities.serverVersion,
+    pulledAt: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+    tables,
+    columns,
+    ...(functions ? { functions } : {}),
+    ...(combinators ? { combinators } : {}),
+  });
 }
 
 /** Format a decoded JS cell value as canonical text for `Profile` min/max/top (§3.1 rule 3, §4.4). */
@@ -582,6 +589,7 @@ export function buildConnection(
     readonly roles?: readonly RoleOverlay[];
     readonly concurrency?: number;
     readonly databases?: readonly string[];
+    readonly database?: string;
     readonly now?: () => string;
     readonly budget?: QueryBudget;
     readonly cache?: { readonly memoryBytes?: number; readonly persistent?: boolean; readonly identity?: string };
@@ -615,12 +623,14 @@ export function buildConnection(
   const baseHeaders = options.headers !== undefined ? validateHeaders(options.headers, "connect({ headers })") : undefined;
   const baseSettings = options.settings !== undefined ? validateUserSettings(options.settings, "connect({ settings })") : undefined;
   const endpoint = options.endpoint ?? "direct";
+  const isHttpTransport = !endpoint.startsWith("chdb://");
   const explicitIdentity = cacheOpts.identity ?? options.identity;
   const identity = identityOfAuth(options.auth, explicitIdentity);
   const allowPersistent = cacheOpts.persistent && !(options.auth && "token" in options.auth && explicitIdentity === undefined);
   const hdrSeed = canonicalHeaders(baseHeaders);
   const opfsSeed = hdrSeed ? `${endpoint}\0${identity}\0${hdrSeed}` : `${endpoint}\0${identity}`;
-  const scheduler = new Scheduler(options.concurrency ?? 4);
+  const sessionLocked = isHttpTransport && baseSettings?.["session_id"] !== undefined;
+  const scheduler = new Scheduler(sessionLocked ? 1 : (options.concurrency ?? 4));
   const schemaCache = new Map<string, readonly ResultColumn[]>();
   const estimateCache = new Map<string, Estimate>();
   const resultCache = new MemoryCache<ResultTable>(cacheOpts.memoryBytes);
@@ -665,7 +675,7 @@ export function buildConnection(
     const merged: Record<string, string> = { ...(baseSettings ?? {}), ...(reqSettings ?? {}) };
     const out: [string, string][] = [];
     for (const [k, v] of Object.entries(merged)) {
-      if (canChangeSetting(k)) out.push([k, v]);
+      if (canChangeSetting(k) || (isHttpTransport && HTTP_SESSION_PARAMS.has(k))) out.push([k, v]);
     }
     return out;
   };
@@ -1238,10 +1248,32 @@ export function buildConnection(
     return executeCollect(frame, { ...execOptions, maxRows: n }, n <= 1000);
   }
 
-  async function executeScalar(frame: Fr, column: unknown, execOptions?: ExecOptions): Promise<unknown> {
+  async function executeOne(frame: Fr, execOptions?: ExecOptions): Promise<Record<string, unknown>> {
+    const table = await executeCollect(frame, { ...execOptions, maxRows: 2 }, true);
+    if (table.numRows === 0) fail("E-LAW", "one() expected exactly 1 row, got 0 rows.");
+    if (table.numRows > 1) fail("E-LAW", "one() expected 1 row, got multiple rows.");
+    return table.toObjects()[0]!;
+  }
+
+  async function executeMaybeOne(frame: Fr, execOptions?: ExecOptions): Promise<Record<string, unknown> | undefined> {
+    const table = await executeCollect(frame, { ...execOptions, maxRows: 2 }, true);
+    if (table.numRows === 0) return undefined;
+    if (table.numRows > 1) fail("E-LAW", "maybeOne() expected at most 1 row, got multiple rows.");
+    return table.toObjects()[0]!;
+  }
+
+  async function executeScalar(
+    frame: Fr,
+    column: unknown,
+    execOptions?: ExecOptions & { readonly strict?: boolean },
+  ): Promise<unknown> {
     checkConnected();
     if (column !== undefined && typeof column !== "string") {
       fail("E-TYPE", `scalar() takes a column name string, not ${typeof column}.`);
+    }
+    const strictMode = execOptions?.strict;
+    if (strictMode !== undefined && typeof strictMode !== "boolean") {
+      fail("E-TYPE", `scalar() strict option must be a boolean, not ${typeof strictMode}.`);
     }
     if (frame.cols.length > 0) {
       if (column === undefined && frame.cols.length !== 1) {
@@ -1256,7 +1288,7 @@ export function buildConnection(
     const budget = mergeBudget(execOptions?.budget);
     const reqExtras = transportExtras(execOptions);
     const customQueryId = validateQueryId(execOptions?.queryId);
-    const compiled = compileForExec(frame.limit(1), "row_binary", nowClock());
+    const compiled = compileForExec(frame.limit(strictMode ? 2 : 1), "row_binary", nowClock());
     await runPreflightGuard(frame, compiled, budget, execOptions ? { ...execOptions, queryId: undefined } : undefined);
     const execQuery: CompiledQuery = { ...compiled, settings: buildSettings(compiled, budget, false, undefined, false, execOptions?.settings) } as unknown as CompiledQuery;
     const { value } = await scheduler.run(
@@ -1275,6 +1307,10 @@ export function buildConnection(
           }
           const target = column !== undefined ? table.col(column as never) : table.col(table.columns[0]!.name as never);
           finishTracked(tracker, wireInfo, bytes.byteLength, table.numRows);
+          if (strictMode) {
+            if (table.numRows === 0) fail("E-LAW", "scalar({ strict: true }) expected exactly 1 row, got 0 rows.");
+            if (table.numRows > 1) fail("E-LAW", "scalar({ strict: true }) expected 1 row, got multiple rows.");
+          }
           return table.numRows === 0 ? null : target.get(0);
         } catch (err) {
           throw failTracked(tracker, err);
@@ -1799,7 +1835,9 @@ export function buildConnection(
       switch (name) {
         case "head": return executeHead(frame, a0, a1);
         case "show": return executeHead(frame, a0, a1).then((t) => (console.log(formatTableForShow(t)), t));
-        case "scalar": return executeScalar(frame, a0, a1);
+        case "one": return executeOne(frame, a0 as ExecOptions | undefined);
+        case "maybeOne": return executeMaybeOne(frame, a0 as ExecOptions | undefined);
+        case "scalar": return executeScalar(frame, a0, a1 as (ExecOptions & { readonly strict?: boolean }) | undefined);
         case "stream": return executeStream(frame, a0 as ExecOptions | undefined);
         case "schema": return executeSchema(frame, a0 as ExecOptions | undefined);
         case "estimate": return executeEstimate(frame, a0 as ExecOptions | undefined);
@@ -1994,6 +2032,8 @@ export function buildConnection(
     const frozenDb = Object.freeze(db);
     const tableInfoByKey = new Map(curSnapshot.tables.map((tb) => [`${tb.database}\0${tb.table}`, tb]));
     const resolvedDicts = curSnapshot.dictionaries.length ? buildResolvedDictionaries(curSnapshot.dictionaries) : undefined;
+    const openedTables = new Map<string, Table>();
+    const openingTables = new Map<string, Promise<Table>>();
 
     const conn: Record<string, unknown> = {
       db: frozenDb,
@@ -2005,30 +2045,47 @@ export function buildConnection(
         const tblStr = userName(tableName, "A table");
         const existing = dbStr in frozenDb ? frozenDb[dbStr]![tblStr] : undefined;
         if (existing) return existing;
-        // Return a lazy UnopenedTable handle outside eager scope (§4.1).
-        return new UnopenedTable(dbStr, tblStr, async () => {
-          checkConnected();
-          const pulled = await introspectSnapshot(transport, capabilities, [dbStr]);
-          const found = pulled.tables.find((tb) => tb.database === dbStr && tb.table === tblStr);
-          if (!found) fail("E-NAME", `Table ${dbStr}.${tblStr} was not found on the server.`);
-          let subSnap: CatalogSnapshot = pulled;
-          let subCat = buildCatalog(subSnap) as Catalog;
-          let opened = (subCat.db as unknown as Record<string, Record<string, Table>>)[dbStr]![tblStr]!;
-          const maxTables = baseBudget.discoveryTables ?? DEFAULT_DISCOVERY_TABLES;
-          if (autoObserve && autoObservedCount < maxTables) {
-            autoObservedCount++;
-            try {
-              const obs = await observeOneTable(new Table(opened.database, opened.table, opened.cols, exec), found);
-              if (obs.length) {
-                subSnap = { ...pulled, observations: obs };
-                subCat = buildCatalog(subSnap) as Catalog;
-                opened = (subCat.db as unknown as Record<string, Record<string, Table>>)[dbStr]![tblStr]!;
+        const cacheKey = `${dbStr}\0${tblStr}`;
+        const cached = openedTables.get(cacheKey);
+        if (cached) return cached;
+        // Return a lazy UnopenedTable handle outside eager scope (§4.1), memoizing successful opens across repeated calls.
+        return new UnopenedTable(dbStr, tblStr, () => {
+          const already = openedTables.get(cacheKey);
+          if (already) return Promise.resolve(already);
+          let inflight = openingTables.get(cacheKey);
+          if (!inflight) {
+            inflight = (async () => {
+              checkConnected();
+              const seqOpen = sessionLocked || (options.concurrency !== undefined && options.concurrency <= 1);
+              const pulled = await introspectSnapshot(transport, capabilities, [dbStr], undefined, false, seqOpen);
+              const found = pulled.tables.find((tb) => tb.database === dbStr && tb.table === tblStr);
+              if (!found) fail("E-NAME", `Table ${dbStr}.${tblStr} was not found on the server.`);
+              let subSnap: CatalogSnapshot = pulled;
+              let subCat = buildCatalog(subSnap, roles ? { roles } : undefined) as Catalog;
+              let opened = (subCat.db as unknown as Record<string, Record<string, Table>>)[dbStr]![tblStr]!;
+              const maxTables = baseBudget.discoveryTables ?? DEFAULT_DISCOVERY_TABLES;
+              if (autoObserve && autoObservedCount < maxTables) {
+                autoObservedCount++;
+                try {
+                  const obs = await observeOneTable(new Table(opened.database, opened.table, opened.cols, exec), found);
+                  if (obs.length) {
+                    subSnap = { ...pulled, observations: obs };
+                    subCat = buildCatalog(subSnap, roles ? { roles } : undefined) as Catalog;
+                    opened = (subCat.db as unknown as Record<string, Record<string, Table>>)[dbStr]![tblStr]!;
+                  }
+                } catch {
+                  // §4.5: automatic observation never fails open(); leave table unobserved on error.
+                }
               }
-            } catch {
-              // §4.5: automatic observation never fails open(); leave table unobserved on error.
-            }
+              const openedTbl = new Table(opened.database, opened.table, opened.cols, exec);
+              openedTables.set(cacheKey, openedTbl);
+              return openedTbl;
+            })().finally(() => {
+              openingTables.delete(cacheKey);
+            });
+            openingTables.set(cacheKey, inflight);
           }
-          return new Table(opened.database, opened.table, opened.cols, exec);
+          return inflight;
         });
       }),
 
@@ -2050,7 +2107,7 @@ export function buildConnection(
         if (typeof rawName !== "string" || !rawName) fail("E-TYPE", "view() takes a view name string.");
         if (rawArgs === null || typeof rawArgs !== "object" || Array.isArray(rawArgs)) fail("E-TYPE", "view() takes a record of arguments.");
         const dot = rawName.indexOf(".");
-        const defaultDb = options.databases?.[0] ?? Object.keys(frozenDb)[0] ?? "default";
+        const defaultDb = options.database ?? options.databases?.[0] ?? Object.keys(frozenDb)[0] ?? "default";
         const database = userName(dot >= 0 ? rawName.slice(0, dot) : defaultDb, "A database");
         const name = userName(dot >= 0 ? rawName.slice(dot + 1) : rawName, "A view");
         const entries = Object.keys(rawArgs as Record<string, unknown>)
@@ -2186,6 +2243,7 @@ export function connectImpl(options: unknown): Promise<Connection> {
   const validatedLogComment = validateLogComment(opts.logComment, "connect({ logComment })");
   const validatedHeaders = opts.headers !== undefined ? validateHeaders(opts.headers, "connect({ headers })") : undefined;
   const validatedSettings = opts.settings !== undefined ? validateUserSettings(opts.settings, "connect({ settings })") : undefined;
+  const validatedDatabase = opts.database !== undefined ? validateDatabaseName(opts.database, "connect({ database })") : undefined;
   const transport =
     opts.transport ??
     createDirectTransport({
@@ -2198,6 +2256,7 @@ export function connectImpl(options: unknown): Promise<Connection> {
       ...(validatedHeaders ? { headers: validatedHeaders } : {}),
       ...(validatedLogComment ? { logComment: validatedLogComment } : {}),
       ...(validatedSettings ? { settings: validatedSettings } : {}),
+      ...(validatedDatabase !== undefined ? { database: validatedDatabase } : {}),
       ...(opts.fetch ? { fetch: opts.fetch } : {}),
       ...(opts.paramsInBody ? { paramsInBody: true } : {}),
     });
@@ -2219,16 +2278,22 @@ export function connectImpl(options: unknown): Promise<Connection> {
       await persistentCache.prepare();
     }
     const probed = await transport.probe();
+    const introspectDbs = opts.databases ?? (validatedDatabase !== undefined ? [validatedDatabase] : undefined);
+    const isHttp = !(opts.url ?? "direct").startsWith("chdb://");
+    const seqIntrospect =
+      (isHttp && validatedSettings?.["session_id"] !== undefined) ||
+      (opts.concurrency !== undefined && opts.concurrency <= 1);
     const snapshot =
       opts.snapshot ??
       probed.catalog ??
-      (await introspectSnapshot(transport, probed.capabilities, opts.databases));
+      (await introspectSnapshot(transport, probed.capabilities, introspectDbs, undefined, true, seqIntrospect));
     const nowOpt = (opts as { readonly now?: () => string }).now;
     let conn = buildConnection(snapshot, probed.capabilities, transport, {
       ...(typeof nowOpt === "function" ? { now: nowOpt } : {}),
       ...(opts.roles ? { roles: opts.roles } : {}),
       ...(opts.concurrency !== undefined ? { concurrency: opts.concurrency } : {}),
       ...(opts.databases ? { databases: opts.databases } : {}),
+      ...(validatedDatabase !== undefined ? { database: validatedDatabase } : {}),
       ...(validatedBudget ? { budget: validatedBudget } : {}),
       ...(validatedCache ? { cache: validatedCache } : {}),
       ...(persistentCache ? { persistentCache } : {}),

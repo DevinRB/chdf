@@ -7796,3 +7796,112 @@ test("L11, L12, S8, S15, S20 [fixture]: mixed-precision join({ knownAt/recordedA
   }
 });
 
+test("§4.1, §5.6, §5.7, §6.3, L5, L8, L12 [fixture]: live ConnectOptions.database, HTTP session params, introspectSnapshot parity, UnopenedTable.open() caching & Value/Table/one/maybeOne/scalar interop (#534)", async () => {
+  const dbName = "ergonomics_live_534";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  db.exec(`
+    CREATE TABLE ${dbName}.items (
+      id UInt32,
+      amt Decimal(12, 2),
+      day Date,
+      ts DateTime64(3, 'UTC'),
+      note Nullable(String),
+      CONSTRAINT c_pos CHECK id > 0,
+      INDEX idx_note note TYPE bloom_filter GRANULARITY 2,
+      PROJECTION p_amt (SELECT amt ORDER BY amt)
+    ) ENGINE = MergeTree ORDER BY id
+  `);
+  db.exec(`
+    INSERT INTO ${dbName}.items VALUES
+      (1, 12.34, '2026-01-15', '2026-01-15 10:20:30.125', 'a | b'),
+      (2, -5.50, '2026-01-16', '2026-01-16 00:00:00.000', NULL)
+  `);
+
+  const engineUrl = process.env["CHDF_ENGINE_URL"];
+  const conn = await connect(
+    engineUrl
+      ? {
+          url: engineUrl,
+          database: dbName,
+          databases: [dbName],
+          settings: {
+            quota_key: "default",
+            session_id: "chdf_534_live",
+            session_check: 0,
+            session_timeout: 30,
+          },
+        }
+      : {
+          url: "http://127.0.0.1:8123",
+          transport: db.transport(),
+          databases: [dbName],
+        },
+  );
+  const systemOnlyConn = await connect(
+    engineUrl
+      ? { url: engineUrl, databases: ["system"] }
+      : { url: "http://127.0.0.1:8123", transport: db.transport(), databases: ["system"] },
+  );
+
+  try {
+    if (engineUrl) {
+      assert.equal(await conn.query(sql`SELECT currentDatabase() AS db`).scalar("db", { strict: true }), dbName);
+    }
+    const items = (conn.db as unknown as Record<string, Record<string, any>>)[dbName]!["items"]!;
+    const [r1, r2] = await Promise.all([
+      items.filter((r: any) => r.id.eq(1)).collect(),
+      items.filter((r: any) => r.id.eq(2)).collect(),
+    ]);
+    assert.deepEqual([[...r1].length, [...r2].length], [1, 1]);
+
+    // Live introspectSnapshot populates constraints & system.functions cleanly without pull snapshot fixture:
+    assert.ok(items.filter((r: any) => r.id.eq(0)).advise().some((a: { code: string }) => a.code === "A-VALUE-OUTSIDE"));
+    assert.equal(await items.filter((r: any) => r.id.eq(1)).select((r: any) => ({ ym: fn.toYYYYMM!(r.day).as(t.UInt32) })).scalar("ym", { strict: true }), 202601);
+
+    // Cached lazy UnopenedTable.open() across repeated calls:
+    const lazy = systemOnlyConn.table(dbName, "items");
+    const [o1, o2] = await Promise.all([lazy.open(), lazy.open()]);
+    assert.equal(o1, o2);
+    assert.equal(systemOnlyConn.table(dbName, "items"), o1);
+
+    // Table, Column, DecimalValue, InstantValue, DateValue interop on real ClickHouse rows:
+    const collected = await items.sortBy("id").collect();
+    assert.deepEqual(collected.col("id").toArray(), [1, 2]);
+    assert.deepEqual([...collected.col("note")], ["a | b", null]);
+    assert.equal([...collected].length, 2);
+
+    const objs = collected.toObjects();
+    assert.equal(objs.length, 2);
+    assert.equal(Object.prototype.hasOwnProperty.call(objs[0], "amt"), true);
+    assert.equal(objs[0]!.amt.toNumber(), 12.34);
+    assert.equal(objs[0]!.amt.toFixed(1), "12.3");
+    assert.equal(objs[0]!.amt.toJSON(), "12.34");
+    assert.equal(objs[0]!.day.toDate().toISOString(), "2026-01-15T00:00:00.000Z");
+    assert.equal(objs[0]!.day.toJSON(), "2026-01-15");
+    assert.equal(objs[0]!.ts.epochMs, Date.parse("2026-01-15T10:20:30.125Z"));
+    assert.equal(objs[0]!.ts.toDate().toISOString(), "2026-01-15T10:20:30.125Z");
+    assert.equal(objs[0]!.ts.toJSON(), "2026-01-15T10:20:30.125Z");
+    assert.doesNotThrow(() => JSON.stringify(objs));
+
+    const arrs = collected.toArrays();
+    assert.equal(arrs[1]![4], null);
+    assert.match(collected.toMarkdown({ maxRows: 1 }), /\| id \| amt \| day \| ts \| note \|/);
+    assert.match(collected.toMarkdown({ maxRows: 1 }), /_… and 1 more row \(2 total\)\._$/);
+
+    // Frame.one(), maybeOne(), scalar({ strict: true }) against live ClickHouse:
+    const single = await items.filter((r: any) => r.id.eq(1)).select("id", "note").one();
+    assert.deepEqual(single, { id: 1, note: "a | b" });
+    assert.equal(await items.filter((r: any) => r.id.eq(999)).maybeOne(), undefined);
+    await assert.rejects(() => items.filter((r: any) => r.id.eq(999)).one(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+    await assert.rejects(() => items.select("note").scalar("note", { strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+    await assert.rejects(() => items.filter((r: any) => r.id.eq(999)).select("note").scalar("note", { strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+    // Row with note IS NULL returns null even under { strict: true }!
+    assert.equal(await items.filter((r: any) => r.id.eq(2)).select("note").scalar("note", { strict: true }), null);
+  } finally {
+    await conn.disconnect();
+    await systemOnlyConn.disconnect();
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+

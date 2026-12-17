@@ -1,9 +1,9 @@
 // Embedded local ClickHouse transport (`@chdf/chdf/chdb`, #360, decision 0120).
 //
 // Runs chdf in-process via the optional peer dependency `chdb` with zero server setup.
-// Supports `:memory:` (default shared session) or a persistent local data directory,
+// Supports isolated `:memory:` sessions or a persistent local data directory,
 // ArrowStream & RowBinaryWithNamesAndTypes decoding, PROBE_SQL capability probing,
-// query execution stats, and `connectLocal()` convenience wrapper.
+// query execution stats, and `connectLocal()` convenience wrapper returning `LocalConnection`.
 
 import type {
   CatalogSnapshot,
@@ -12,6 +12,9 @@ import type {
   ConnectOptions,
   Connection,
   DynamicCatalog,
+  ExecOptions,
+  RoleOverlay,
+  TableName,
   Transport,
   TransportRequest,
   TransportResponse,
@@ -19,8 +22,9 @@ import type {
 import { connectImpl } from "./connect.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { PROBE_SQL, buildCapabilities } from "./probe.ts";
-import { mapServerErrorLocation, parseServerException, responseMeta } from "./transport.ts";
-import { paramText as wireParamText, wireParams } from "./wire.ts";
+import { takes } from "./takes.ts";
+import { HTTP_SESSION_PARAMS, mapServerErrorLocation, parseServerException, responseMeta, validateUserSettings } from "./transport.ts";
+import { paramText as wireParamText, validateDatabaseName, wireParams } from "./wire.ts";
 
 export interface ChdbStreamChunkLike {
   raw(): Uint8Array;
@@ -57,6 +61,7 @@ export interface ChdbSessionLike {
     params: Record<string, unknown>,
     opts?: { readonly format?: string; readonly signal?: AbortSignal },
   ): ChdbQueryStreamLike;
+  close?(): void;
   cleanup?(): void;
 }
 
@@ -66,13 +71,13 @@ export interface ChdbModuleLike {
 
 export interface ChdbTransportOptions {
   /**
-   * Local directory path for persistent storage, or `":memory:"` / omitted for an in-memory session.
-   * Note: `chdb` allows one active session per process; repeated default `:memory:` transports reuse
-   * a shared in-process session cleanly.
+   * Local directory path for persistent storage, or `":memory:"` / omitted for an isolated in-memory session.
    */
   readonly path?: string;
-  /** Default ClickHouse session settings applied to every query (e.g. `{ max_threads: "4" }`). */
-  readonly settings?: Readonly<Record<string, string>>;
+  /** Default ClickHouse database (`USE <database>`) for this transport. */
+  readonly database?: string;
+  /** Default ClickHouse session settings applied to every query (e.g. `{ max_threads: 4 }`). */
+  readonly settings?: Readonly<Record<string, string | number | boolean>>;
   /** Optional custom `chdb` module override (for testing or custom builds). */
   readonly chdbModule?: ChdbModuleLike;
 }
@@ -137,32 +142,45 @@ function normalizeExecParams(raw: unknown): Record<string, unknown> | undefined 
 export interface ConnectLocalOptions extends Omit<ConnectOptions, "url" | "transport" | "auth"> {
   /** Persistent local data directory path, or `":memory:"` (default). */
   readonly path?: string;
-  /** Default ClickHouse session settings applied to every query. */
-  readonly settings?: Readonly<Record<string, string>>;
   /** Optional custom `chdb` module override. */
   readonly chdbModule?: ChdbModuleLike;
 }
 
+export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
+  annotate(overlays: readonly RoleOverlay[]): LocalConnection<C>;
+  observe(
+    tables: readonly TableName[],
+    options?: ExecOptions & { readonly columns?: readonly string[] },
+  ): Promise<LocalConnection<C>>;
+  /** Execute an async (optionally `{name:Type}` parameterized, L8-safe) DDL/DML statement on the embedded session. */
+  exec(statement: string, params?: Readonly<Record<string, unknown>>): Promise<void>;
+} & Connection<C>;
+
 /** HTTP-only settings that do not exist on embedded `chdb` sessions. */
 const HTTP_ONLY_SETTINGS = new Set([
   "wait_end_of_query",
+  "http_wait_end_of_query",
   "enable_http_compression",
   "framing_output_format",
+  "output_format_arrow_compression_method",
+  "output_format_arrow_low_cardinality_as_dictionary",
   "cancel_http_readonly_queries_on_client_close",
   "log_comment",
 ]);
 
-const SETTING_NAME = /^[a-z][a-z0-9_]*$/;
+const SETTING_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const quoteChdbIdent = (name: string): string => `\`${name.replace(/`/g, "``")}\``;
 
 function formatSettingLiteral(value: string): string {
   if (/^-?\d+(?:\.\d+)?$/.test(value)) return value;
   return `'${value.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 }
 
-function sessionOf(raw: Readonly<Record<string, string>>): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [name, value] of Object.entries(raw)) {
-    if (!HTTP_ONLY_SETTINGS.has(name) && SETTING_NAME.test(name)) {
+function sessionOf(raw: Readonly<Record<string, string | number | boolean>>): Record<string, string> {
+  const validated = validateUserSettings(raw, "connectLocal({ settings })");
+  const out: Record<string, string> = Object.create(null) as Record<string, string>;
+  for (const [name, value] of Object.entries(validated)) {
+    if (!HTTP_ONLY_SETTINGS.has(name) && !HTTP_SESSION_PARAMS.has(name)) {
       out[name] = value;
     }
   }
@@ -170,8 +188,9 @@ function sessionOf(raw: Readonly<Record<string, string>>): Record<string, string
 }
 
 let cachedModulePromise: Promise<ChdbModuleLike> | undefined;
-let sharedMemorySession: ChdbSessionLike | undefined;
-let sharedMemoryChain: Promise<unknown> = Promise.resolve();
+let activeMemDir: string | undefined;
+let activeMemRefs = 0;
+let activeMemSeq = 0;
 
 async function loadChdb(override?: ChdbModuleLike): Promise<ChdbModuleLike> {
   if (override) return override;
@@ -207,43 +226,92 @@ async function loadChdb(override?: ChdbModuleLike): Promise<ChdbModuleLike> {
  */
 export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTransport {
   const isMemory = !options.path || options.path === ":memory:";
-  const useSharedMemory = isMemory && !options.chdbModule;
+  const baseDatabase = options.database !== undefined ? validateDatabaseName(options.database, "connectLocal({ database })") : undefined;
+  const isolateMemory = isMemory && !options.chdbModule;
   const baseSettings = sessionOf(options.settings ?? {});
   const probeSql = PROBE_SQL.replace(/\s+FORMAT\s+\S+\s*$/i, "");
 
   let ownedSession: ChdbSessionLike | undefined;
+  let countedMemRef = false;
+  let memDb: string | undefined;
   let initialized = false;
   let closed = false;
+  let closePromise: Promise<void> | undefined;
   let chain: Promise<unknown> = Promise.resolve();
 
   const enqueue = <T>(fn: () => Promise<T>): Promise<T> => {
-    if (useSharedMemory) {
-      const next = sharedMemoryChain.then(fn, fn);
-      sharedMemoryChain = next.catch(() => {});
-      return next;
-    }
     const next = chain.then(fn, fn);
     chain = next.catch(() => {});
     return next;
+  };
+
+  const resetSettingsBestEffort = (session: ChdbSessionLike, applied: readonly string[]): void => {
+    if (!applied.length) return;
+    try {
+      for (const name of applied) {
+        const prev = baseSettings[name];
+        session.query(`SET ${name} = ${prev === undefined ? "DEFAULT" : formatSettingLiteral(prev)}`, "Null");
+      }
+    } catch {
+      // Never mask an upstream query error with cleanup SET failure.
+    }
   };
 
   const getSession = async (): Promise<ChdbSessionLike> => {
     if (closed) fail("E-CAPABILITY", "This chdb transport has been closed.");
     if (ownedSession) return ownedSession;
     const mod = await loadChdb(options.chdbModule);
-    if (useSharedMemory) {
-      sharedMemorySession ??= new mod.Session();
-      ownedSession = sharedMemorySession;
-    } else {
-      ownedSession = isMemory ? new mod.Session() : new mod.Session(options.path);
-    }
-    if (!initialized) {
-      for (const [k, v] of Object.entries(baseSettings)) {
-        ownedSession.query(`SET ${k} = ${formatSettingLiteral(v)}`, "Null");
+    let session: ChdbSessionLike;
+    let addedRef = false;
+    if (isolateMemory) {
+      const { mkdtempSync } = await import("node:fs");
+      const { tmpdir } = await import("node:os");
+      const { join } = await import("node:path");
+      if (!activeMemDir) {
+        activeMemDir = mkdtempSync(join(tmpdir(), "chdf-chdb-mem-"));
       }
-      initialized = true;
+      activeMemRefs += 1;
+      addedRef = true;
+      session = new mod.Session(activeMemDir);
+    } else {
+      session = isMemory ? new mod.Session() : new mod.Session(options.path);
     }
-    return ownedSession;
+    try {
+      if (!initialized) {
+        if (isolateMemory && baseDatabase === undefined) {
+          const isolatedDb = `_chdf_mem_${++activeMemSeq}`;
+          session.query(`CREATE DATABASE IF NOT EXISTS ${quoteChdbIdent(isolatedDb)} ENGINE = Atomic`, "Null");
+          session.query(`USE ${quoteChdbIdent(isolatedDb)}`, "Null");
+          memDb = isolatedDb;
+        } else if (baseDatabase !== undefined) {
+          session.query(`USE ${quoteChdbIdent(baseDatabase)}`, "Null");
+        }
+        for (const [k, v] of Object.entries(baseSettings)) {
+          session.query(`SET ${k} = ${formatSettingLiteral(v)}`, "Null");
+        }
+        initialized = true;
+      }
+      ownedSession = session;
+      if (addedRef) countedMemRef = true;
+      return ownedSession;
+    } catch (err) {
+      try {
+        if (typeof session.close === "function") session.close();
+        else session.cleanup?.();
+      } catch { /* ignore */ }
+      if (addedRef) {
+        activeMemRefs = Math.max(0, activeMemRefs - 1);
+        if (activeMemRefs === 0 && activeMemDir) {
+          const dir = activeMemDir;
+          activeMemDir = undefined;
+          try {
+            const { rmSync } = await import("node:fs");
+            rmSync(dir, { recursive: true, force: true });
+          } catch { /* ignore */ }
+        }
+      }
+      throw err;
+    }
   };
 
   const runBytes = (
@@ -272,10 +340,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
           bytesRead: res.bytesRead,
         };
       } finally {
-        for (const name of applied) {
-          const prev = baseSettings[name];
-          session.query(`SET ${name} = ${prev === undefined ? "DEFAULT" : formatSettingLiteral(prev)}`, "Null");
-        }
+        resetSettingsBestEffort(session, applied);
       }
     });
 
@@ -305,7 +370,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
       const perQuery: Record<string, string> = {};
       if (format === "ArrowStream") perQuery["output_format_arrow_compression_method"] = "none";
       for (const [k, v] of query.settings) {
-        if (!HTTP_ONLY_SETTINGS.has(k) && SETTING_NAME.test(k)) perQuery[k] = v;
+        if (!HTTP_ONLY_SETTINGS.has(k) && !HTTP_SESSION_PARAMS.has(k) && SETTING_NAME.test(k)) perQuery[k] = v;
       }
 
       const rawParams = wireParams(query as never);
@@ -347,10 +412,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
                   : await session.queryAsync(query.sql, opts);
                 yield res.bytes();
               } finally {
-                for (const name of applied) {
-                  const prev = baseSettings[name];
-                  session.query(`SET ${name} = ${prev === undefined ? "DEFAULT" : formatSettingLiteral(prev)}`, "Null");
-                }
+                resetSettingsBestEffort(session, applied);
               }
               return;
             }
@@ -387,10 +449,7 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
               if (stream && !stream.closed) {
                 try { stream.cancel(); } catch { /* ignore */ }
               }
-              for (const name of applied) {
-                const prev = baseSettings[name];
-                session.query(`SET ${name} = ${prev === undefined ? "DEFAULT" : formatSettingLiteral(prev)}`, "Null");
-              }
+              resetSettingsBestEffort(session, applied);
             }
             if (completed) {
               yield ARROW_EOS_BYTES;
@@ -465,14 +524,38 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
     },
 
     async close(): Promise<void> {
-      closed = true;
-      if (!useSharedMemory) {
+      if (closePromise) return closePromise;
+      closePromise = (async () => {
+        closed = true;
         await chain;
-      }
-      if (ownedSession && ownedSession !== sharedMemorySession) {
-        ownedSession.cleanup?.();
-      }
-      ownedSession = undefined;
+        const sess = ownedSession;
+        const dbToDrop = memDb;
+        const hadRef = countedMemRef;
+        ownedSession = undefined;
+        memDb = undefined;
+        countedMemRef = false;
+        if (sess) {
+          if (dbToDrop) {
+            try { sess.query(`DROP DATABASE IF EXISTS ${quoteChdbIdent(dbToDrop)}`, "Null"); } catch { /* ignore */ }
+          }
+          try {
+            if (typeof sess.close === "function") sess.close();
+            else sess.cleanup?.();
+          } catch { /* ignore */ }
+        }
+        if (hadRef) {
+          activeMemRefs = Math.max(0, activeMemRefs - 1);
+          if (activeMemRefs === 0 && activeMemDir) {
+            const dirToClean = activeMemDir;
+            activeMemDir = undefined;
+            try {
+              const { rmSync } = await import("node:fs");
+              rmSync(dirToClean, { recursive: true, force: true });
+            } catch { /* ignore */ }
+          }
+        }
+      })();
+      return closePromise;
     },
   });
 }
@@ -484,16 +567,48 @@ export function createChdbTransport(options: ChdbTransportOptions = {}): ChdbTra
  */
 export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
   options: ConnectLocalOptions = {},
-): Promise<Connection<C>> {
+): Promise<LocalConnection<C>> {
   const { path, settings, chdbModule, ...connectRest } = options;
   const transport = createChdbTransport({
     ...(path !== undefined ? { path } : {}),
     ...(settings !== undefined ? { settings } : {}),
     ...(chdbModule !== undefined ? { chdbModule } : {}),
+    ...(connectRest.database !== undefined ? { database: connectRest.database } : {}),
   });
-  return (await connectImpl({
-    url: path && path !== ":memory:" ? `chdb://${encodeURIComponent(path)}` : "chdb://memory",
-    transport,
-    ...connectRest,
-  })) as unknown as Connection<C>;
+  let baseConn: Connection<C>;
+  try {
+    baseConn = (await connectImpl({
+      url: path && path !== ":memory:" ? `chdb://${encodeURIComponent(path)}` : "chdb://memory",
+      transport,
+      ...connectRest,
+    })) as unknown as Connection<C>;
+  } catch (err) {
+    await transport.close().catch(() => {});
+    throw err;
+  }
+
+  let disconnected = false;
+  const execStmt = takes("exec", 2, async (statement: unknown, params?: unknown) => {
+    if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+    await transport.exec(statement as string, params as Readonly<Record<string, unknown>> | undefined);
+  });
+
+  const wrapLocal = (conn: Connection<C>): LocalConnection<C> => {
+    const out = {
+      ...conn,
+      exec: execStmt,
+      annotate: takes("annotate", 1, (overlays: readonly RoleOverlay[]) => wrapLocal(conn.annotate(overlays))),
+      observe: takes("observe", "2 signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent columns", async (
+        tables: readonly TableName[],
+        obsOptions?: ExecOptions & { readonly columns?: readonly string[] },
+      ) => wrapLocal(await conn.observe(tables, obsOptions))),
+      disconnect: takes("disconnect", 0, async () => {
+        disconnected = true;
+        await conn.disconnect();
+      }),
+    };
+    return Object.freeze(out) as LocalConnection<C>;
+  };
+
+  return wrapLocal(baseConn);
 }

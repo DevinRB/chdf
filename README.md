@@ -185,7 +185,7 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
 
 ## Entry points and CLI
 
-All 425 / 425 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0141](decisions/0141-post-wave-c-security-and-transport-hardening.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
+All 444 / 444 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0141](decisions/0141-post-wave-c-security-and-transport-hardening.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
 
 | Entry point | Purpose | Gzipped |
 | :-- | :-- | --: |

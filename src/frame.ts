@@ -1622,7 +1622,7 @@ for (const name of [
   "col", "filter", "select", "drop", "rename", "assign", "explode", "sortBy", "limit", "limitBy", "distinct", "distinctValues",
   "valueCounts", "nanToNull", "last", "groupBy", "agg", "resample", "join", "leftJoin", "semiJoin", "antiJoin",
   "asofJoin", "union", "latestBy", "pipe", "final", "tap", "untyped", "typed", "cached", "bind", "expect", "withRoles",
-  "checkCausal", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "scalar",
+  "checkCausal", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "one", "maybeOne", "scalar",
   "stream", "toArrow", "schema", "estimate", "explain", "values", "describe",
 ]) {
   Object.defineProperty(UnopenedTable.prototype, name, {
@@ -1669,7 +1669,7 @@ export function sourceFrame(node: PlanNode, cols: readonly Col[], bindings: Read
 
 // A terminal on a frame with no connection is E-OFFLINE (spec §4.1).
 // On an attached frame, built terminals delegate to the connection's FrameExecutor; M3 discovery terminals wait.
-for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "schema", "estimate", "explain", "values", "describe"]) {
+for (const name of ["collect", "head", "show", "one", "maybeOne", "scalar", "stream", "toArrow", "schema", "estimate", "explain", "values", "describe"]) {
   Object.defineProperty(Fr.prototype, name, {
     value(this: Fr, ...args: unknown[]) {
       const exec = execOf(this);
@@ -1696,7 +1696,7 @@ strict(Fr.prototype, {
   antiJoin: "2 on where nullsEqual expect validate",
   asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix", latestBy: "1 key orderBy", explode: "2 as outer", pipe: 1, final: 0, tap: 1,
   untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, checkCausal: "1 asOf recordedAsOf granularity vintagePolicy allowLookahead", sql: "1 codec now rewrites", insertInto: "2 columns codec now rewrites settings", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
-  collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS}`,
+  collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, one: `1 ${EXEC_OPTS}`, maybeOne: `1 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS} strict`,
   stream: `1 ${EXEC_OPTS}`, toArrow: `1 ${EXEC_OPTS}`, schema: `1 ${EXEC_OPTS}`, estimate: `1 ${EXEC_OPTS}`,
   explain: `1 ${EXEC_OPTS} indexes`,
   values: `2 search match ignoreCase dropNull limit scan window counts order ${EXEC_OPTS}`,

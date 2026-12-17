@@ -4,20 +4,26 @@
 
 import type {
   ChDtype,
+  ColType,
+  Column,
   ColumnStorage,
   DateTimePrecision,
   DateValue,
   DecimalValue,
+  DynamicSchema,
   InstantValue,
+  JsOf,
   ResultColumn,
   ResultMeta,
+  RowJs,
+  Schema,
   Table,
 } from "../spec/contracts.ts";
 import { getArrowCodec } from "./codec.ts";
 import { fail, notYet } from "./errors.ts";
 import { strict } from "./takes.ts";
 import { civilDate, instantISO } from "./dtype.ts";
-import { INSPECT, formatColumnPreview, formatTablePreview } from "./format.ts";
+import { INSPECT, formatColumnPreview, formatTableMarkdown, formatTablePreview, type TableMarkdownOptions, type TablePreviewOptions } from "./format.ts";
 
 const MAX_SAFE = 9_007_199_254_740_991n;
 const MIN_SAFE = -9_007_199_254_740_991n;
@@ -94,6 +100,31 @@ export class DecimalValueImpl implements DecimalValue {
     return formatDecimal(this.unscaled, this.scale);
   }
 
+  toJSON(_key?: string): string {
+    return this.toString();
+  }
+
+  toNumber(): number {
+    return Number(this.toString());
+  }
+
+  toFixed(digits?: number): string {
+    if (digits === undefined) return this.toString();
+    if (typeof digits !== "number" || !Number.isInteger(digits) || digits < 0 || digits > 100) {
+      fail("E-TYPE", `toFixed() digits must be an integer between 0 and 100, got ${String(digits)}.`);
+    }
+    if (digits === this.scale) return formatDecimal(this.unscaled, digits);
+    if (digits > this.scale) {
+      return formatDecimal(this.unscaled * 10n ** BigInt(digits - this.scale), digits);
+    }
+    const neg = this.unscaled < 0n;
+    const abs = neg ? -this.unscaled : this.unscaled;
+    const factor = 10n ** BigInt(this.scale - digits);
+    let q = abs / factor;
+    if ((abs % factor) * 2n >= factor) q += 1n;
+    return formatDecimal(neg && q > 0n ? -q : q, digits);
+  }
+
   [INSPECT](): string {
     return `Decimal(${this.toString()})`;
   }
@@ -111,8 +142,24 @@ export class InstantValueImpl implements InstantValue {
     Object.freeze(this);
   }
 
+  get epochMs(): number {
+    if (this.precision <= 3) return Number(this.ticks * 10n ** BigInt(3 - this.precision));
+    const div = 10n ** BigInt(this.precision - 3);
+    let ms = this.ticks / div;
+    if (this.ticks % div < 0n) ms -= 1n;
+    return Number(ms);
+  }
+
+  toDate(): Date {
+    return new Date(this.epochMs);
+  }
+
   toISOString(): string {
     return instantISO(this.ticks, this.precision);
+  }
+
+  toJSON(_key?: string): string {
+    return this.toISOString();
   }
 
   toString(): string {
@@ -132,8 +179,20 @@ export class DateValueImpl implements DateValue {
     Object.freeze(this);
   }
 
+  get epochMs(): number {
+    return this.days * 86_400_000;
+  }
+
+  toDate(): Date {
+    return new Date(this.epochMs);
+  }
+
   toISOString(): string {
     return civilDate(BigInt(this.days)).text;
+  }
+
+  toJSON(_key?: string): string {
+    return this.toISOString();
   }
 
   toString(): string {
@@ -145,9 +204,9 @@ export class DateValueImpl implements DateValue {
   }
 }
 
-strict(DecimalValueImpl.prototype, { toString: 0 });
-strict(InstantValueImpl.prototype, { toISOString: 0, toString: 0 });
-strict(DateValueImpl.prototype, { toISOString: 0, toString: 0 });
+strict(DecimalValueImpl.prototype, { toString: 0, toJSON: 1, toNumber: 0, toFixed: 1 });
+strict(InstantValueImpl.prototype, { toISOString: 0, toString: 0, toDate: 0, toJSON: 1 });
+strict(DateValueImpl.prototype, { toISOString: 0, toString: 0, toDate: 0, toJSON: 1 });
 
 /** Read a 128- or 256-bit integer from little-endian 64-bit limbs. */
 export function readWide(limbs: BigUint64Array, row: number, limbsPerValue: 2 | 4, signed: boolean): bigint {
@@ -314,7 +373,7 @@ function readNumericStorage(
   }
 }
 
-export class ColumnImpl {
+export class ColumnImpl<C extends ColType = ColType> implements Column<C> {
   readonly #info: ResultColumn;
   readonly #length: number;
   readonly #nullCount: number;
@@ -341,13 +400,13 @@ export class ColumnImpl {
   get storage(): ColumnStorage { checkDetached(this.#state); return this.#storage; }
   get validity(): Uint8Array | undefined { checkDetached(this.#state); return this.#validity; }
 
-  get(row: number): unknown {
+  get(row: number): JsOf<C> {
     checkDetached(this.#state);
     if (!Number.isSafeInteger(row) || row < 0 || row >= this.#length) {
       fail("E-TYPE", `Row index ${String(row)} is out of bounds for column ${JSON.stringify(this.#info.name)} of length ${this.#length}.`);
     }
-    if (!isValidBit(this.#validity, row)) return null;
-    return this.#read(row);
+    if (!isValidBit(this.#validity, row)) return null as JsOf<C>;
+    return this.#read(row) as JsOf<C>;
   }
 
   toFloat64Array(options?: { readonly allowPrecisionLoss?: boolean }): Float64Array {
@@ -378,13 +437,25 @@ export class ColumnImpl {
     for (const buf of this.#extraBuffers) out.add(buf);
   }
 
+  toArray(): JsOf<C>[] {
+    checkDetached(this.#state);
+    const out = new Array<JsOf<C>>(this.#length);
+    for (let i = 0; i < this.#length; i++) out[i] = this.get(i);
+    return out;
+  }
+
+  *[Symbol.iterator](): IterableIterator<JsOf<C>> {
+    checkDetached(this.#state);
+    for (let i = 0; i < this.#length; i++) yield this.get(i);
+  }
+
   [INSPECT](): string {
     if (this.#state.detached) return `Column<${this.#info.name}: ${this.#info.typeText}> (detached)`;
     return formatColumnPreview(this);
   }
 }
 
-strict(ColumnImpl.prototype, { get: 1, toFloat64Array: "1 allowPrecisionLoss" });
+strict(ColumnImpl.prototype, { get: 1, toFloat64Array: "1 allowPrecisionLoss", toArray: 0 });
 
 export const WITH_META = Symbol("withMeta");
 export const SLICE = Symbol("slice");
@@ -422,12 +493,12 @@ function sliceStorage(storage: ColumnStorage, limit: number): ColumnStorage {
   }
 }
 
-export class TableImpl {
+export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
   readonly #numRows: number;
   readonly #columns: readonly ResultColumn[];
   readonly #meta: ResultMeta;
-  readonly #cols: readonly ColumnImpl[];
-  readonly #byName: ReadonlyMap<string, ColumnImpl>;
+  readonly #cols: readonly ColumnImpl<ColType>[];
+  readonly #byName: ReadonlyMap<string, ColumnImpl<ColType>>;
   readonly #state: DetachState;
   readonly #inits: readonly ColumnInit[];
 
@@ -457,13 +528,13 @@ export class TableImpl {
   }
 
   /** @internal Return a view over the same buffers and detach state with updated metadata (e.g. cache: "inflight"). */
-  [WITH_META](patch: Partial<ResultMeta>): TableImpl {
+  [WITH_META](patch: Partial<ResultMeta>): TableImpl<S> {
     checkDetached(this.#state);
-    return new TableImpl(this.#numRows, this.#inits, { ...this.#meta, ...patch }, this.#state);
+    return new TableImpl<S>(this.#numRows, this.#inits, { ...this.#meta, ...patch }, this.#state);
   }
 
   /** @internal Zero-copy prefix view over the first `limit` rows, sharing buffers and detach state (§9.5, L6). */
-  [SLICE](limit: number, metaPatch?: Partial<ResultMeta>): TableImpl {
+  [SLICE](limit: number, metaPatch?: Partial<ResultMeta>): TableImpl<S> {
     checkDetached(this.#state);
     const n = Math.max(0, Math.min(limit, this.#numRows));
     const sliced: ColumnInit[] = this.#inits.map((init) => {
@@ -483,22 +554,22 @@ export class TableImpl {
         ...(init.extraBuffers ? { extraBuffers: init.extraBuffers } : {}),
       };
     });
-    return new TableImpl(n, sliced, metaPatch ? { ...this.#meta, ...metaPatch } : this.#meta, this.#state);
+    return new TableImpl<S>(n, sliced, metaPatch ? { ...this.#meta, ...metaPatch } : this.#meta, this.#state);
   }
 
   get numRows(): number { checkDetached(this.#state); return this.#numRows; }
   get columns(): readonly ResultColumn[] { checkDetached(this.#state); return this.#columns; }
   get meta(): ResultMeta { checkDetached(this.#state); return this.#meta; }
 
-  col(name: string): ColumnImpl {
+  col<K extends keyof S & string>(name: K): ColumnImpl<S[K]> {
     checkDetached(this.#state);
     if (typeof name !== "string") fail("E-TYPE", `col() takes a column name string, not ${typeof name}.`);
     const found = this.#byName.get(name);
     if (!found) fail("E-NAME", `Result table has no column ${JSON.stringify(name)}.`, { suggestion: `Available columns: ${this.#columns.map((c) => c.name).join(", ")}.` });
-    return found;
+    return found as ColumnImpl<S[K]>;
   }
 
-  *rows(): IterableIterator<Record<string, unknown>> {
+  *rows(): IterableIterator<RowJs<S>> {
     checkDetached(this.#state);
     const n = this.#numRows;
     const cols = this.#cols;
@@ -507,8 +578,56 @@ export class TableImpl {
       checkDetached(this.#state);
       const obj: Record<string, unknown> = Object.create(null);
       for (let c = 0; c < cols.length; c++) obj[names[c]!] = cols[c]!.get(r);
-      yield obj;
+      yield obj as RowJs<S>;
     }
+  }
+
+  *[Symbol.iterator](): IterableIterator<RowJs<S>> {
+    yield* this.rows();
+  }
+
+  toObjects(): RowJs<S>[] {
+    checkDetached(this.#state);
+    const n = this.#numRows;
+    const cols = this.#cols;
+    const names = cols.map((c) => c.info.name);
+    const out: RowJs<S>[] = new Array(n);
+    for (let r = 0; r < n; r++) {
+      const row: Record<string, unknown> = {};
+      for (let c = 0; c < cols.length; c++) {
+        Object.defineProperty(row, names[c]!, {
+          value: cols[c]!.get(r),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      out[r] = row as RowJs<S>;
+    }
+    return out;
+  }
+
+  toArrays(): unknown[][] {
+    checkDetached(this.#state);
+    const n = this.#numRows;
+    const cols = this.#cols;
+    const out: unknown[][] = new Array(n);
+    for (let r = 0; r < n; r++) {
+      const row = new Array<unknown>(cols.length);
+      for (let c = 0; c < cols.length; c++) row[c] = cols[c]!.get(r);
+      out[r] = row;
+    }
+    return out;
+  }
+
+  toMarkdown(options?: TableMarkdownOptions): string {
+    checkDetached(this.#state);
+    if (options?.maxRows !== undefined) {
+      if (typeof options.maxRows !== "number" || !Number.isInteger(options.maxRows) || options.maxRows < 0) {
+        fail("E-TYPE", "toMarkdown() maxRows must be a non-negative integer.");
+      }
+    }
+    return formatTableMarkdown(this as never, options);
   }
 
   toArrow(): Uint8Array {
@@ -526,8 +645,19 @@ export class TableImpl {
     return Object.freeze([...buffers]);
   }
 
-  toString(): string {
-    return this.#state.detached ? "Table (detached)" : formatTablePreview(this as never, { maxRows: 10 });
+  toString(options?: TablePreviewOptions): string {
+    if (options?.maxRows !== undefined && (typeof options.maxRows !== "number" || !Number.isInteger(options.maxRows) || options.maxRows < 0)) {
+      fail("E-TYPE", "toString() maxRows must be a non-negative integer.");
+    }
+    if (options?.maxColWidth !== undefined && (typeof options.maxColWidth !== "number" || !Number.isInteger(options.maxColWidth) || options.maxColWidth < 1)) {
+      fail("E-TYPE", "toString() maxColWidth must be a positive integer.");
+    }
+    return this.#state.detached
+      ? "Table (detached)"
+      : formatTablePreview(this as never, {
+          maxRows: options?.maxRows ?? 10,
+          ...(options?.maxColWidth !== undefined ? { maxColWidth: options.maxColWidth } : {}),
+        });
   }
 
   [INSPECT](): string {
@@ -535,7 +665,16 @@ export class TableImpl {
   }
 }
 
-strict(TableImpl.prototype, { col: 1, rows: 0, toArrow: 0, detach: 0, toString: 0 });
+strict(TableImpl.prototype, {
+  col: 1,
+  rows: 0,
+  toObjects: 0,
+  toArrays: 0,
+  toMarkdown: "1 maxRows",
+  toArrow: 0,
+  detach: 0,
+  toString: "1 maxRows maxColWidth",
+});
 
 /** Strip `LowCardinality(...)` and `SimpleAggregateFunction(f, ...)` recursively so schema drift ignores storage wrappers (§6.2, decision 0110). */
 export function stripLowCardinality(typeText: string): string {

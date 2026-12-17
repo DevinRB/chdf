@@ -222,6 +222,8 @@ const TERMINALS = new Set([
   "Frame.collect",
   "Frame.head",
   "Frame.show",
+  "Frame.one",
+  "Frame.maybeOne",
   "Frame.scalar",
   "Frame.stream",
   "Frame.toArrow",

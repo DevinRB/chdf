@@ -590,11 +590,15 @@ export default init;
   ConnectOptions,
   Connection,
   DynamicCatalog,
+  ExecOptions,
+  RoleOverlay,
+  TableName,
   Transport,
 } from "./contracts.js";
 
 export interface ChdbSessionLike {
   query(sql: string, format?: string): string;
+  queryBind?(sql: string, params: Record<string, unknown>, format?: string): string;
   queryAsync(sql: string, opts?: { readonly format?: string; readonly signal?: AbortSignal }): Promise<{
     bytes(): Uint8Array;
     readonly elapsed: number;
@@ -611,6 +615,7 @@ export interface ChdbSessionLike {
     readonly rowsRead: number;
     readonly bytesRead: number;
   }>;
+  close?(): void;
   cleanup?(): void;
 }
 
@@ -620,23 +625,32 @@ export interface ChdbModuleLike {
 
 export interface ChdbTransportOptions {
   readonly path?: string;
-  readonly settings?: Readonly<Record<string, string>>;
+  readonly database?: string;
+  readonly settings?: Readonly<Record<string, string | number | boolean>>;
   readonly chdbModule?: ChdbModuleLike;
 }
 
 export interface ChdbTransport extends Transport {
-  exec(statement: string): Promise<void>;
+  exec(statement: string, params?: Readonly<Record<string, unknown>>): Promise<void>;
   close(): Promise<void>;
 }
 
 export interface ConnectLocalOptions extends Omit<ConnectOptions, "url" | "transport" | "auth"> {
   readonly path?: string;
-  readonly settings?: Readonly<Record<string, string>>;
   readonly chdbModule?: ChdbModuleLike;
 }
 
+export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
+  annotate(overlays: readonly RoleOverlay[]): LocalConnection<C>;
+  observe(
+    tables: readonly TableName[],
+    options?: ExecOptions & { readonly columns?: readonly string[] },
+  ): Promise<LocalConnection<C>>;
+  exec(statement: string, params?: Readonly<Record<string, unknown>>): Promise<void>;
+} & Connection<C>;
+
 export declare function createChdbTransport(options?: ChdbTransportOptions): ChdbTransport;
-export declare function connectLocal<C extends CatalogTypes = DynamicCatalog>(options?: ConnectLocalOptions): Promise<Connection<C>>;
+export declare function connectLocal<C extends CatalogTypes = DynamicCatalog>(options?: ConnectLocalOptions): Promise<LocalConnection<C>>;
 `,
   );
 
@@ -768,6 +782,7 @@ export declare function snapshotFromSource(
   writeFileSync(
     resolve(DIST, "io.d.ts"),
     `import type {
+  AnyTable,
   CompiledQuery,
   DynamicSchema,
   EndpointSpec,
@@ -891,9 +906,17 @@ export declare function fromNdjson<S extends Schema = DynamicSchema>(
   options?: RowsReadOptions<undefined>,
 ): Table<S>;
 
+export type SerializableRowsOptions = Omit<JsonWriteOptions, "pretty">;
+
+export interface TableMarkdownOptions {
+  readonly maxRows?: number;
+}
+
 export declare function toCsv(table: Table<Schema>, options?: DelimitedWriteOptions): string;
 export declare function toTsv(table: Table<Schema>, options?: DelimitedWriteOptions): string;
-export declare function toJson(table: Table<Schema>, options?: JsonWriteOptions): string;
+export declare function toSerializableRows(table: AnyTable, options?: SerializableRowsOptions): Record<string, unknown>[];
+export declare function toMarkdown(table: AnyTable, options?: TableMarkdownOptions): string;
+export declare function toJson(table: AnyTable, options?: JsonWriteOptions): string;
 export declare function toNdjson(table: Table<Schema>, options?: Omit<JsonWriteOptions, "pretty">): string;
 
 /** Derive deterministic, deeply frozen JSON Schemas for a query's parameters and result rows (L5, L10). */
@@ -1204,7 +1227,7 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     writeFileSync(
       join(tmpDir, "check.ts"),
       `import { now, ChdfError, tableRef, t, count } from ${JSON.stringify(indexSpecifier)};
-import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions } from ${JSON.stringify(chdbSpecifier)};
+import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions, LocalConnection } from ${JSON.stringify(chdbSpecifier)};
 import {
   createSealedClient,
   createSealedHandler,
@@ -1222,11 +1245,15 @@ import {
 import { seal, sealedTypesOf, synthesizeMv, type MvSynthesisOptions, type MvSynthesisResult, type SealTargetOutput } from ${JSON.stringify(sealSpecifier)};
 import {
   toJsonSchema,
+  toMarkdown,
+  toSerializableRows,
   type JsonSchema,
   type JsonSchemaInput,
   type JsonSchemaObject,
   type JsonSchemaOptions,
   type QueryJsonSchema,
+  type SerializableRowsOptions,
+  type TableMarkdownOptions,
 } from ${JSON.stringify(ioSpecifier)};
 import { sharpe, calmar, bsGreeks, skewness, kurtosis, diff, impliedVol, portfolioReturns, stressGrid, qf, type SharpeOptions, type CalmarOptions, type QfNamespace } from ${JSON.stringify(qfSpecifier)};
 
@@ -1248,8 +1275,16 @@ const badFix = err.fix;
 
 const mod: ChdbModuleLike | undefined = undefined;
 const sess: ChdbSessionLike | undefined = undefined;
-const tOpts: ChdbTransportOptions = { chdbModule: mod };
-const cOpts: ConnectLocalOptions = { chdbModule: mod };
+const tOpts: ChdbTransportOptions = { chdbModule: mod, database: "analytics", settings: { max_threads: 2, enable_analyzer: true } };
+const cOpts: ConnectLocalOptions = { chdbModule: mod, database: "analytics", settings: { max_threads: 2 } };
+const localConnCheck: ((c: LocalConnection) => Promise<void>) | undefined = undefined;
+void localConnCheck;
+const srOpts: SerializableRowsOptions = { bigintAsString: "always" };
+const mdOpts: TableMarkdownOptions = { maxRows: 20 };
+const ioCheck: [typeof toSerializableRows, typeof toMarkdown] = [toSerializableRows, toMarkdown];
+void srOpts;
+void mdOpts;
+void ioCheck;
 const eps: readonly EndpointSpecInput[] = [];
 const corsCfg: CorsOptions = { origin: "https://app.example.com", credentials: true };
 const hOpts: SealedHandlerOptions = { url: "https://ch.example.invalid", waitEndOfQuery: false, arrow: true, cors: corsCfg, cacheableGet: "buffer", publicKey: "deadbeef".repeat(8) };

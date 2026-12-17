@@ -856,6 +856,32 @@ export function formatTablePreview(table: PreviewableTable, options?: TablePrevi
   return lines.join("\n");
 }
 
+export interface TableMarkdownOptions {
+  readonly maxRows?: number;
+}
+
+const escapeMarkdownCell = (s: string): string => s.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+
+/** Format a `PreviewableTable` as a GitHub-Flavored Markdown table (L10). */
+export function formatTableMarkdown(table: PreviewableTable, options?: TableMarkdownOptions): string {
+  if (table.columns.length === 0) return "";
+  const limit = options?.maxRows !== undefined ? Math.max(0, options.maxRows) : table.numRows;
+  const cols = table.columns.map((c) => table.col(c.name as never));
+  const lines: string[] = [
+    `| ${table.columns.map((c) => escapeMarkdownCell(sanitizeInline(c.name))).join(" | ")} |`,
+    `| ${table.columns.map(() => "---").join(" | ")} |`,
+  ];
+  const shown = Math.min(limit, table.numRows);
+  for (let r = 0; r < shown; r++) {
+    lines.push(`| ${cols.map((col) => escapeMarkdownCell(formatCell(col.get(r)))).join(" | ")} |`);
+  }
+  if (table.numRows > shown) {
+    const rest = table.numRows - shown;
+    lines.push("", `_… and ${rest} more row${rest === 1 ? "" : "s"} (${table.numRows} total)._`);
+  }
+  return lines.join("\n");
+}
+
 // ---- Frame, Expr & Compiled summaries ---------------------------------------
 
 function formatRType(rt: RType): string {

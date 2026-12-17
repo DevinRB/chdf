@@ -3,7 +3,7 @@ import test from "node:test";
 import type { CompiledQuery, EndpointSpec, ResultColumn } from "../spec/contracts.ts";
 import { parseDtype } from "../src/dtype.ts";
 import { ChdfError } from "../src/errors.ts";
-import { count, desc, param, t, tableRef, toLocal } from "../src/index.ts";
+import { count, desc, law, param, t, tableRef, toLocal } from "../src/index.ts";
 import {
   fromArrow,
   fromCsv,
@@ -14,7 +14,9 @@ import {
   toCsv,
   toJson,
   toJsonSchema,
+  toMarkdown,
   toNdjson,
+  toSerializableRows,
   toTsv,
   type JsonSchema,
 } from "../src/io.ts";
@@ -812,4 +814,149 @@ test("L5, L10 [property]: toJsonSchema outputs are deeply frozen, byte-determini
     }
   }
 });
+
+test("L5, L10 [fixture]: toSerializableRows(), toMarkdown(), and toJsonSchema() domain.pattern emission (#534)", () => {
+  const tblCols = {
+    big: t.Int64,
+    dec: t.Decimal(10, 2),
+    day: t.Date,
+    ts: t.DateTime64(3, "UTC"),
+    note: t.Nullable(t.String),
+  };
+  const tbl = new TableImpl<import("../spec/contracts.ts").SchemaOfSpec<typeof tblCols>>(
+    2,
+    [
+      {
+        info: { name: "big", typeText: "Int64", dtype: { kind: "int", bits: 64, signed: true } },
+        length: 2,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: (i) => [42n, 9_007_199_254_740_993n][i]!,
+      },
+      {
+        info: { name: "dec", typeText: "Decimal(10, 2)", dtype: { kind: "decimal", precision: 10, scale: 2 } },
+        length: 2,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: (i) => new DecimalValueImpl([1234n, -50n][i]!, 2),
+      },
+      {
+        info: { name: "day", typeText: "Date", dtype: { kind: "date", wide: false } },
+        length: 2,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: (i) => new DateValueImpl([20_000, 20_001][i]!),
+      },
+      {
+        info: { name: "ts", typeText: "DateTime64(3, 'UTC')", dtype: { kind: "datetime64", precision: 3, timezone: "UTC" } },
+        length: 2,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: (i) => new InstantValueImpl([1_700_000_000_125n, 1_700_000_001_000n][i]!, 3, "UTC"),
+      },
+      {
+        info: { name: "note", typeText: "Nullable(String)", dtype: { kind: "nullable", inner: { kind: "string" } } },
+        length: 2,
+        nullCount: 1,
+        storage: { kind: "nested" },
+        readValue: (i) => ["ok", null][i] ?? null,
+      },
+    ],
+    {
+      queryId: "q-io-534",
+      planHash: "0".repeat(32),
+      complete: true,
+      order: "total",
+      approximate: [],
+      cache: "none",
+      advice: [],
+      ledger: { laws: [], entries: [] },
+    },
+  );
+
+  // 1. toSerializableRows handles safe vs always bigintAsString, wrappers, and Response.json round-trip.
+  const rowsDefault = toSerializableRows(tbl);
+  assert.equal(rowsDefault.length, 2);
+  assert.equal(rowsDefault[0]!.big, 42);
+  assert.equal(rowsDefault[1]!.big, "9007199254740993");
+  assert.equal(rowsDefault[0]!.dec, "12.34");
+  assert.equal(rowsDefault[0]!.day, "2024-10-04");
+  assert.equal(rowsDefault[0]!.ts, "2023-11-14T22:13:20.125Z");
+  assert.equal(rowsDefault[1]!.note, null);
+  assert.doesNotThrow(() => JSON.stringify(rowsDefault));
+
+  const rowsAlways = toSerializableRows(tbl, { bigintAsString: "always" });
+  assert.equal(rowsAlways[0]!.big, "42");
+  assert.equal(rowsAlways[1]!.big, "9007199254740993");
+
+  // 2. toMarkdown delegates to table.toMarkdown() and rejects non-table inputs.
+  const md = toMarkdown(tbl, { maxRows: 1 });
+  assert.ok(md.startsWith("| big | dec | day | ts | note |\n"), md);
+  assert.match(md, /_… and 1 more row \(2 total\)\._$/);
+  assert.throws(() => toMarkdown({} as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => toSerializableRows({} as never), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  tbl.detach();
+  assert.throws(() => toSerializableRows(tbl), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => toMarkdown(tbl), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+
+  // 3. toJsonSchema emits JSON Schema `pattern` from domain.pattern?.regex on scalar, nullable, and parameter schemas.
+  const baseCompiled = tableRef("app", "accounts", { code: t.String })
+    .filter((r) => r.code.eq(param("code_p", t.String)))
+    .sql();
+  const compiledWithDomains: CompiledQuery = {
+    ...baseCompiled,
+    unbound: [
+      {
+        name: "code_p",
+        type: "String",
+        required: true,
+        many: false,
+        domain: {
+          list: { standing: "declared", sources: ["annotation"], values: [{ value: "USD" }] },
+          pattern: { regex: "^[A-Z]{3}$", standing: "declared", sources: ["constraint"] },
+        },
+      },
+      {
+        name: "opt_p",
+        type: "Nullable(String)",
+        required: false,
+        many: false,
+        domain: { pattern: { regex: "^[0-9]+$", standing: "declared", sources: ["constraint"] } },
+      },
+    ] as unknown as CompiledQuery["unbound"],
+    schema: [
+      {
+        name: "code",
+        typeText: "String",
+        dtype: { kind: "string" },
+        domain: { pattern: { regex: "^[A-Z]{3}$", standing: "declared", sources: ["constraint"] } },
+      },
+      {
+        name: "opt_code",
+        typeText: "Nullable(String)",
+        dtype: { kind: "nullable", inner: { kind: "string" } },
+        domain: { pattern: { regex: "^[0-9]+$", standing: "declared", sources: ["constraint"] } },
+      },
+    ] as unknown as readonly ResultColumn[],
+  };
+  const schema = toJsonSchema(compiledWithDomains);
+  const codeParamProp = (schema.parameters.properties as Record<string, JsonSchema>)["code_p"]!;
+  assert.equal(codeParamProp.pattern, "^[A-Z]{3}$");
+  assert.deepEqual(codeParamProp.examples, ["USD"]);
+  const optParamProp = (schema.parameters.properties as Record<string, JsonSchema>)["opt_p"]!;
+  assert.ok(Array.isArray(optParamProp.anyOf));
+  assert.equal((optParamProp.anyOf![0] as JsonSchema).pattern, "^[0-9]+$");
+  assert.equal((schema.row.properties as Record<string, JsonSchema>)["code"]!.pattern, "^[A-Z]{3}$");
+  const optProp = (schema.row.properties as Record<string, JsonSchema>)["opt_code"]!;
+  assert.ok(Array.isArray(optProp.anyOf));
+  assert.equal((optProp.anyOf![0] as JsonSchema).pattern, "^[0-9]+$");
+
+  // Sealed query with assumed matches() law converts cleanly via toJsonSchema().
+  const ref = tableRef("app", "accounts", { code: t.String }).expect(law.matches("code", "^[A-Z]{3}$"), { assume: true });
+  const sealed = seal({ q: ref.filter((r) => r.code.eq(param("code_p", t.String))) }, { target: "endpoints" });
+  const sealedSchema = toJsonSchema(sealed.manifest.queries[0]!);
+  assert.equal((sealedSchema.parameters.properties as Record<string, JsonSchema>)["code_p"]!.type, "string");
+});
+
 
