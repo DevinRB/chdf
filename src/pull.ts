@@ -19,6 +19,7 @@
 import type { CatalogSnapshot, ChDtype, ColumnInfo, ConstraintInfo, DictionaryInfo, Domain, DomainSource, ProjectionInfo, RoleOverlay, Roles, SkipIndexInfo, TableInfo, TableSemanticsOverlay } from "../spec/contracts.ts";
 import { specOf, versionOf } from "./catalog.ts";
 import { typeText } from "./classify.ts";
+import { parseDtype } from "./dtype.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { inferRoles } from "./infer.ts";
 import { ANY_ROLES, FIXED, MAX_DEPTH, MAX_NODES, TABLES, among, flag, name, readOverlays, readRoles, shape, text, walk, type Type } from "./load.ts";
@@ -45,6 +46,184 @@ export const STATEMENTS = {
   functions: "SELECT name, toString(is_aggregate) AS aggregate FROM system.functions ORDER BY name",
   combinators: "SELECT name FROM system.aggregate_function_combinators ORDER BY name",
 } as const;
+
+export interface TablePattern {
+  readonly database?: string;
+  readonly table: string;
+}
+
+export interface TableFilter {
+  readonly include: readonly TablePattern[];
+  readonly exclude: readonly TablePattern[];
+}
+
+export interface PullParam {
+  readonly name: string;
+  readonly type: string;
+  readonly value: unknown;
+}
+
+export interface PullQuerySpec {
+  readonly sql: string;
+  readonly params: readonly PullParam[];
+}
+
+const globToRegExp = (pat: string): RegExp =>
+  new RegExp(`^${pat.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);
+
+/** Convert `*` wildcard globs to ClickHouse `LIKE` patterns, escaping literal `\`, `%`, and `_` (L8). */
+export const globToLikePattern = (pat: string): string =>
+  pat.replace(/([%_\\])/g, "\\$1").replace(/\*/g, "%");
+
+/** Parse comma-separated `--table` / `--exclude` patterns (`foo`, `db.foo`, or `*` globs). */
+export function parseTablePatterns(raw: string, flagName = "--table"): TablePattern[] {
+  const rawParts = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  if (!rawParts.length) fail("E-TYPE", `chdf pull ${flagName} requires at least one table pattern.`);
+  return rawParts.map((pat) => {
+    const dot = pat.indexOf(".");
+    if (dot < 0) return { table: pat };
+    const database = pat.slice(0, dot).trim();
+    const table = pat.slice(dot + 1).trim();
+    if (!database || !table) {
+      fail("E-TYPE", `Invalid ${flagName} pattern ${JSON.stringify(pat)}; expected <table> or <db>.<table>.`);
+    }
+    return { database, table };
+  });
+}
+
+/** Compile include/exclude patterns into a pure `(database, table) => boolean` predicate (L10). */
+export function compileTableFilter(filter: TableFilter): (database: string, table: string) => boolean {
+  const compile = (pats: readonly TablePattern[]) =>
+    pats.map((p) => ({
+      dbRe: p.database !== undefined ? globToRegExp(p.database) : undefined,
+      tableRe: globToRegExp(p.table),
+    }));
+  const inc = compile(filter.include);
+  const exc = compile(filter.exclude);
+  return (database: string, table: string): boolean => {
+    if (inc.length > 0 && !inc.some((p) => (p.dbRe === undefined || p.dbRe.test(database)) && p.tableRe.test(table))) {
+      return false;
+    }
+    if (exc.some((p) => (p.dbRe === undefined || p.dbRe.test(database)) && p.tableRe.test(table))) {
+      return false;
+    }
+    return true;
+  };
+}
+
+function buildFilterWhere(
+  filter: TableFilter,
+  tableCol: "name" | "table",
+): { readonly sql: string; readonly params: readonly PullParam[] } {
+  const params: PullParam[] = [];
+  const clauses: string[] = [];
+
+  if (filter.include.length > 0) {
+    if (filter.include.every((p) => p.database === undefined && !p.table.includes("*"))) {
+      params.push({ name: "includeTables", type: "Array(String)", value: filter.include.map((p) => p.table) });
+      clauses.push(`${tableCol} IN {includeTables:Array(String)}`);
+    } else {
+      const orParts: string[] = [];
+      let matchesAll = false;
+      for (let i = 0; i < filter.include.length; i++) {
+        const p = filter.include[i]!;
+        const andParts: string[] = [];
+        if (p.database !== undefined && p.database !== "*") {
+          const pname = `incD${i}`;
+          if (p.database.includes("*")) {
+            params.push({ name: pname, type: "String", value: globToLikePattern(p.database) });
+            andParts.push(`database LIKE {${pname}:String}`);
+          } else {
+            params.push({ name: pname, type: "String", value: p.database });
+            andParts.push(`database = {${pname}:String}`);
+          }
+        }
+        if (p.table !== "*") {
+          const pname = `incT${i}`;
+          if (p.table.includes("*")) {
+            params.push({ name: pname, type: "String", value: globToLikePattern(p.table) });
+            andParts.push(`${tableCol} LIKE {${pname}:String}`);
+          } else {
+            params.push({ name: pname, type: "String", value: p.table });
+            andParts.push(`${tableCol} = {${pname}:String}`);
+          }
+        }
+        if (!andParts.length) {
+          matchesAll = true;
+          break;
+        }
+        orParts.push(andParts.length === 1 ? andParts[0]! : `(${andParts.join(" AND ")})`);
+      }
+      if (!matchesAll && orParts.length > 0) {
+        clauses.push(orParts.length === 1 ? orParts[0]! : `(${orParts.join(" OR ")})`);
+      }
+    }
+  }
+
+  if (filter.exclude.length > 0) {
+    if (filter.exclude.every((p) => p.database === undefined && !p.table.includes("*"))) {
+      params.push({ name: "excludeTables", type: "Array(String)", value: filter.exclude.map((p) => p.table) });
+      clauses.push(`NOT (${tableCol} IN {excludeTables:Array(String)})`);
+    } else {
+      for (let i = 0; i < filter.exclude.length; i++) {
+        const p = filter.exclude[i]!;
+        const andParts: string[] = [];
+        if (p.database !== undefined && p.database !== "*") {
+          const pname = `excD${i}`;
+          if (p.database.includes("*")) {
+            params.push({ name: pname, type: "String", value: globToLikePattern(p.database) });
+            andParts.push(`database LIKE {${pname}:String}`);
+          } else {
+            params.push({ name: pname, type: "String", value: p.database });
+            andParts.push(`database = {${pname}:String}`);
+          }
+        }
+        if (p.table !== "*") {
+          const pname = `excT${i}`;
+          if (p.table.includes("*")) {
+            params.push({ name: pname, type: "String", value: globToLikePattern(p.table) });
+            andParts.push(`${tableCol} LIKE {${pname}:String}`);
+          } else {
+            params.push({ name: pname, type: "String", value: p.table });
+            andParts.push(`${tableCol} = {${pname}:String}`);
+          }
+        }
+        if (!andParts.length) {
+          clauses.push("0 = 1");
+        } else {
+          clauses.push(`NOT (${andParts.join(" AND ")})`);
+        }
+      }
+    }
+  }
+
+  return { sql: clauses.join(" AND "), params };
+}
+
+/** Build parameterized `system.tables` and `system.columns` queries with optional `--table` / `--exclude` pushdown (L8). */
+export function buildPullQueries(
+  databases: readonly string[],
+  filter?: TableFilter,
+): { readonly tables: PullQuerySpec; readonly columns: PullQuerySpec } {
+  const baseDb: PullParam = { name: "databases", type: "Array(String)", value: [...databases] };
+  const tblWhere = filter ? buildFilterWhere(filter, "name") : { sql: "", params: [] };
+  const colWhere = filter ? buildFilterWhere(filter, "table") : { sql: "", params: [] };
+  const tablesSql =
+    "SELECT database, name, engine, comment, sorting_key, primary_key, partition_key, sampling_key, toString(total_rows) AS rows, toString(total_bytes) AS bytes, create_table_query AS definition " +
+    "FROM system.tables WHERE database IN {databases:Array(String)} AND NOT is_temporary AND NOT startsWith(name, '.inner') AND NOT startsWith(name, '.tmp.inner')" +
+    (tblWhere.sql ? ` AND (engine = 'MaterializedView' OR (${tblWhere.sql}))` : "") +
+    " ORDER BY database, name";
+  const columnsSql =
+    "SELECT database, table, name, toString(position) AS ordinal, type, comment, default_kind, toString(is_in_sorting_key) AS sorting, toString(is_in_primary_key) AS `primary`, " +
+    "toString(is_in_partition_key) AS `partition`, toString(is_in_sampling_key) AS sampling, toString(data_compressed_bytes) AS compressed " +
+    "FROM system.columns WHERE database IN {databases:Array(String)}" +
+    (colWhere.sql ? ` AND (${colWhere.sql})` : "") +
+    " ORDER BY database, table, position";
+  return {
+    tables: { sql: tablesSql, params: [baseDb, ...tblWhere.params] },
+    columns: { sql: columnsSql, params: [baseDb, ...colWhere.params] },
+  };
+}
 
 export type Row = Readonly<Record<string, string | null>>;
 
@@ -630,6 +809,7 @@ const BARE: Readonly<Record<string, ChDtype>> = {
   Date: { kind: "date", wide: false },
   Date32: { kind: "date", wide: true },
   DateTime: { kind: "datetime" },
+  JSON: { kind: "json" },
   UUID: { kind: "uuid" },
   IPv4: { kind: "ipv4" },
   IPv6: { kind: "ipv6" },
@@ -668,6 +848,12 @@ function typeFrom(list: readonly Token[]): ChDtype | null {
     case "Decimal": {
       const [precision, scale] = [number(args[0]), number(args[1])];
       return precision !== null && scale !== null && args.length === 2 ? { kind: "decimal", precision, scale } : null;
+    }
+    case "Decimal32": case "Decimal64": case "Decimal128": case "Decimal256": {
+      const scale = number(args[0]);
+      if (scale === null || args.length !== 1) return null;
+      const precision = name === "Decimal32" ? 9 : name === "Decimal64" ? 18 : name === "Decimal128" ? 38 : 76;
+      return { kind: "decimal", precision, scale };
     }
     case "DateTime": {
       const timezone = string(args[0]);
@@ -718,20 +904,48 @@ function printed(d: ChDtype): string {
     case "array": return `Array(${printed(d.item)})`;
     case "map": return `Map(${printed(d.key)}, ${printed(d.value)})`;
     case "tuple": return `Tuple(${d.elements.map((element) => `${element.name === undefined ? "" : `${quoteName(element.name)} `}${printed(element.dtype)}`).join(", ")})`;
+    case "json": return d.text ?? "JSON";
     case "opaque": return d.text;
     default: return specOf(d)!.text;
   }
 }
 
+const expandDecimalAliases = (typeText: string): string =>
+  typeText.replace(/\bDecimal(32|64|128|256)\((0|[1-9]\d*)\)/g, (_, bits: string, scale: string) => {
+    const p = bits === "32" ? 9 : bits === "64" ? 18 : bits === "128" ? 38 : 76;
+    return `Decimal(${p}, ${scale})`;
+  });
+
+const matchesCanonicalTypeText = (read: ChDtype, typeText: string): boolean => {
+  const canon = printed(read);
+  return canon === typeText || expandDecimalAliases(typeText) === canon;
+};
+
+const hasOpaque = (d: ChDtype): boolean => {
+  switch (d.kind) {
+    case "opaque": return true;
+    case "nullable": case "lowCardinality": case "simpleAggregateFunction": return hasOpaque(d.inner);
+    case "array": return hasOpaque(d.item);
+    case "map": return hasOpaque(d.key) || hasOpaque(d.value);
+    case "tuple": return d.elements.some((el) => hasOpaque(el.dtype));
+    default: return false;
+  }
+};
+
 /**
  * The client's model of a server type (contracts: `ChDtype`), from its text. A type is modelled only
- * when it prints back as exactly the text it was read from; anything else is `opaque`, by its text.
+ * when it prints back as the canonical type text (including `Decimal32/64/128/256` shorthand); anything
+ * else is `opaque`, by its text.
  */
 export function dtypeOf(typeText: string): ChDtype {
   try {
     const read = typeFrom(tokens(typeText));
     // `specOf` refuses what `t` refuses, such as a Nullable of a Nullable: the server has no such type.
-    if (read && printed(read) === typeText && (specOf(read), true)) return read;
+    if (read && matchesCanonicalTypeText(read, typeText) && (specOf(read), true)) return read;
+    if (typeText.includes("JSON(")) {
+      const parsed = parseDtype(typeText);
+      if (!hasOpaque(parsed) && matchesCanonicalTypeText(parsed, typeText) && (specOf(parsed), true)) return parsed;
+    }
   } catch {
     // Not a type as this file reads one.
   }
@@ -844,9 +1058,31 @@ export function domainOf(name: string, dtype: ChDtype, shapes: readonly Shape[] 
   const rt = specOf(type)?.rt;
   const found: Declared = { sources: new Set() };
   if (rt) for (const shape of shapes) for (const atom of shape.shape === "and" ? shape.parts : [shape]) if (atom.column === name) narrow(found, atom, rt);
-  if (annotated && type.kind === "string") {
-    found.list = found.list ? found.list.filter((value) => annotated.includes(value)) : [...annotated];
-    found.sources.add("annotation");
+  if (annotated) {
+    if (type.kind === "string") {
+      found.list = found.list ? found.list.filter((value) => annotated.includes(value)) : [...annotated];
+      found.sources.add("annotation");
+    } else if (type.kind === "int" && rt) {
+      const valid: string[] = [];
+      const seen = new Set<string>();
+      for (const raw of annotated) {
+        const trimmed = raw.trim();
+        if (!/^-?\d+$/.test(trimmed)) continue;
+        try {
+          const canon = canonical(BigInt(trimmed), rt);
+          if (typeof canon === "string" && !seen.has(canon)) {
+            seen.add(canon);
+            valid.push(canon);
+          }
+        } catch {
+          // Ignore integer values out of range for this column's bit width/signedness.
+        }
+      }
+      if (valid.length) {
+        found.list = found.list ? found.list.filter((value) => seen.has(value)) : valid;
+        found.sources.add("annotation");
+      }
+    }
   }
   const sources = (["constraint", "annotation"] as const).filter((source) => found.sources.has(source));
   const range = found.min !== undefined || found.max !== undefined
@@ -991,6 +1227,13 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
       definition: row["definition"],
     })),
   );
+  const columnsByTable = new Map<string, Row[]>();
+  for (const column of pulled.columns) {
+    const tableKey = `${column["database"] ?? ""}\0${column["table"] ?? ""}`;
+    let list = columnsByTable.get(tableKey);
+    if (!list) columnsByTable.set(tableKey, (list = []));
+    list.push(column);
+  }
   const tables = pulled.tables.flatMap((row): TableInfo[] => {
     const [database, table] = [need(row, "database"), need(row, "name")];
     if (row["engine"] === "Dictionary") {
@@ -998,7 +1241,7 @@ export function snapshotOf(pulled: Pulled): CatalogSnapshot {
       if (read) dictionaries.push({ database, name: table, ...read, ...optional("comment", row["comment"]) });
       return [];
     }
-    const own = pulled.columns.filter((column) => column["database"] === database && column["table"] === table);
+    const own = columnsByTable.get(`${database}\0${table}`) ?? [];
     if (!own.length) return [];
     const key = `${JSON.stringify(database)}.${JSON.stringify(table)}`;
     const sem = semantics.get(key);
@@ -1148,6 +1391,12 @@ function staticType(
       case "nullable": return of(d.inner);
       case "array": return name(`TArray<${of(d.item)}, ${isNullable(d.item)}>`);
       case "map": return name(`TMap<${of(d.key)}, ${of(d.value)}>`);
+      case "json": return name("TJson");
+      case "tuple":
+        return d.elements.length > 0
+          ? name(`TTuple<readonly [${d.elements.map((el) => `${name("ColType")}<${of(el.dtype)}, ${isNullable(el.dtype)}>`).join(", ")}]>`)
+          : name("TOpaque");
+      case "opaque": return d.text === "JSON" || /^JSON\(/.test(d.text) ? name("TJson") : name("TOpaque");
       default: return name("TOpaque");
     }
   };
@@ -1209,12 +1458,15 @@ function tableJsDoc(table: TableInfo): string {
     const refresh = meta?.refresh;
     const targetText = meta?.target ? `${meta.target.database}.${meta.target.table}` : "";
     if (table.viewKind === "refreshable") {
-      const cadence = refresh ? `${refresh.mode.toUpperCase()} ${refresh.interval}` : "";
-      const head = [cadence, refresh?.append ? "APPEND" : ""].filter(Boolean).join(", ");
+      const cadence = refresh
+        ? `${refresh.mode.toUpperCase()} ${refresh.interval}${refresh.offset ? ` OFFSET ${refresh.offset}` : ""}`
+        : "";
+      const head = [cadence, refresh?.empty ? "EMPTY" : "", refresh?.append ? "APPEND" : ""].filter(Boolean).join(", ");
       const detail = [head, targetText ? `-> ${targetText}` : ""].filter(Boolean).join(" ");
       lines.push(escapeJsDocInline(detail ? `Refreshable Materialized View (${detail})` : "Refreshable Materialized View"));
     } else if (table.viewKind === "materialized") {
-      lines.push(escapeJsDocInline(targetText ? `Materialized View (-> ${targetText})` : "Materialized View"));
+      const detail = [meta?.populate ? "POPULATE" : "", targetText ? `-> ${targetText}` : ""].filter(Boolean).join(" ");
+      lines.push(escapeJsDocInline(detail ? `Materialized View (${detail})` : "Materialized View"));
     } else if (table.viewKind === "live") {
       lines.push("Live View");
     } else if (table.viewKind === "window") {

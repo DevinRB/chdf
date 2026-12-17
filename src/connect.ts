@@ -1868,7 +1868,7 @@ export function buildConnection(
     } else {
       targetCols = tableInfo.columns.filter((col) => {
         const core = unwrapDtype(col.dtype);
-        if (/^(enum|bool|array|map|tuple|opaque)$/.test(core.kind)) return false;
+        if (/^(enum|bool|array|map|tuple|json|opaque)$/.test(core.kind)) return false;
         return dimNames.has(col.name) || col.dtype.kind === "lowCardinality" || core.kind === "string" || (core.kind === "int" && core.bits <= 64);
       });
     }
@@ -1889,7 +1889,7 @@ export function buildConnection(
       const core = unwrapDtype(col.dtype);
       exprs.push(`countIf(isNull(${ref})) AS \`_chdf_null_${i}\``);
       exprs.push(`uniq(${ref}) AS \`_chdf_dist_${i}\``);
-      if (!/^(array|map|tuple|opaque)$/.test(core.kind)) {
+      if (!/^(array|map|tuple|json|opaque)$/.test(core.kind)) {
         exprs.push(`groupUniqArray(${OBSERVE_LIMIT + 1})(${ref}) AS \`_chdf_vals_${i}\``);
       }
       if (isOrderable(core)) {
@@ -1929,7 +1929,7 @@ export function buildConnection(
 
             let values: readonly DomainValue[] | undefined;
             let listCut = false;
-            if (!/^(array|map|tuple|opaque)$/.test(core.kind)) {
+            if (!/^(array|map|tuple|json|opaque)$/.test(core.kind)) {
               const rawVals = readCell(`_chdf_vals_${i}`) as readonly unknown[] | null;
               const seen = new Set<string>();
               if (Array.isArray(rawVals)) {

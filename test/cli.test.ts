@@ -2,12 +2,15 @@
 
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import ts from "ts-floor";
+import { createChdbTransport } from "../src/chdb.ts";
 import { runCli, type CliIo } from "../src/cli.ts";
 import { catalog } from "../src/index.ts";
+import { buildPullQueries, compileTableFilter, globToLikePattern, parseTablePatterns } from "../src/pull.ts";
 import type { CatalogSnapshot } from "../spec/contracts.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -293,3 +296,257 @@ test("§4.1, §4.4 [fixture]: chdf info formats View and RMV lineage in both tex
     rmSync(work, { recursive: true, force: true });
   }
 });
+
+test("§4.1, §4.6, L8, L10 [fixture]: pull table-filter helpers parse bare/db.table/glob patterns and build L8 parameterized SQL", () => {
+  const pats = parseTablePatterns("events, analytics.metrics, concept__*, *_tmp", "--table");
+  assert.deepEqual(pats, [
+    { table: "events" },
+    { database: "analytics", table: "metrics" },
+    { table: "concept__*" },
+    { table: "*_tmp" },
+  ]);
+  assert.equal(globToLikePattern("concept__*"), "concept\\_\\_%");
+  assert.equal(globToLikePattern("100%_a\\b*"), "100\\%\\_a\\\\b%");
+
+  const match = compileTableFilter({
+    include: parseTablePatterns("concept__*,analytics.metrics", "--table"),
+    exclude: parseTablePatterns("*_tmp,analytics.legacy_*", "--exclude"),
+  });
+  assert.equal(match("default", "concept__codes"), true);
+  assert.equal(match("default", "conceptXXcodes"), false);
+  assert.equal(match("default", "concept__tmp"), false);
+  assert.equal(match("analytics", "metrics"), true);
+  assert.equal(match("default", "metrics"), false);
+  assert.equal(match("analytics", "legacy_metrics"), false);
+
+  const q = buildPullQueries(["default", "analytics"], {
+    include: parseTablePatterns("concept__*,analytics.metrics", "--table"),
+    exclude: parseTablePatterns("*_tmp", "--exclude"),
+  });
+  assert.match(q.tables.sql, /AND \(engine = 'MaterializedView' OR \(/);
+  assert.match(q.columns.sql, /name LIKE|table LIKE/);
+  assert.ok(!q.tables.sql.includes("concept__"));
+  assert.ok(!q.columns.sql.includes("_tmp"));
+  assert.ok(q.tables.params.some((p) => p.value === "concept\\_\\_%"));
+  assert.ok(q.columns.params.some((p) => p.value === "%\\_tmp"));
+
+  assert.throws(() => parseTablePatterns(" , ", "--table"), /requires at least one/);
+  assert.throws(() => parseTablePatterns(".foo", "--exclude"), /Invalid --exclude pattern/);
+});
+
+test("§4.1, §4.6, L8 [fixture]: chdf pull --table and --exclude filter local chdb tables, infer qualified DBs, preserve RMV cross-links, and filter overlays", async () => {
+  const work = mkdtempSync(join(tmpdir(), "chdf-cli-pull-"));
+  const transport = createChdbTransport();
+  const db1 = "cli_526_app";
+  const db2 = "cli_526_analytics";
+  try {
+    await transport.exec(`CREATE DATABASE IF NOT EXISTS ${db1}`);
+    await transport.exec(`CREATE DATABASE IF NOT EXISTS ${db2}`);
+    await transport.exec(`CREATE TABLE ${db1}.concept__codes (id UInt32, code String) ENGINE = MergeTree ORDER BY id`);
+    await transport.exec(`CREATE TABLE ${db1}.concept__tmp (id UInt32) ENGINE = MergeTree ORDER BY id`);
+    await transport.exec(`CREATE TABLE ${db1}.conceptXXwrong (id UInt32) ENGINE = MergeTree ORDER BY id`);
+    await transport.exec(`CREATE TABLE ${db1}.rmv_dst (id UInt32) ENGINE = MergeTree ORDER BY id`);
+    await transport.exec(`CREATE MATERIALIZED VIEW ${db1}.rmv_hidden REFRESH EVERY 1 HOUR OFFSET 5 MINUTE TO ${db1}.rmv_dst EMPTY AS SELECT id FROM ${db1}.concept__codes`);
+    await transport.exec(`CREATE TABLE ${db2}.metrics (id UInt32, tag LowCardinality(String)) ENGINE = MergeTree ORDER BY id`);
+    await transport.exec(`CREATE TABLE ${db2}.metrics_tmp (id UInt32) ENGINE = MergeTree ORDER BY id`);
+    await transport.exec(`INSERT INTO ${db1}.concept__codes VALUES (1, 'ok')`);
+
+    const overlayPath = join(work, "overlay.json");
+    writeFileSync(
+      overlayPath,
+      JSON.stringify({
+        annotations: [
+          { database: db1, table: "concept__codes", roles: { dimensions: [["code", { values: ["ok", "skip"] }]] } },
+          { database: db1, table: "concept__tmp", roles: { dimensions: [["id", { values: ["1"] }]] } },
+        ],
+      }),
+      "utf8",
+    );
+
+    const out1 = join(work, "snap1.json");
+    const types1 = join(work, "types1.d.ts");
+    const io1 = captureIo();
+    const rc1 = await runCli(
+      ["pull", "--local", "--db", db1, "--table", "concept__*,rmv_dst", "--exclude", "*_tmp", "--overlay", overlayPath, "--profile", "--out", out1, "--types", types1],
+      io1.io,
+    );
+    assert.equal(rc1, 0, io1.err.join("\n"));
+    const snap1 = JSON.parse(readFileSync(out1, "utf8")) as CatalogSnapshot;
+    assert.deepEqual(
+      snap1.tables.map((tb) => tb.table).sort(),
+      ["concept__codes", "rmv_dst"],
+    );
+    // Excluded RMV still cross-links rmvSourceView onto included target rmv_dst.
+    const dst = snap1.tables.find((tb) => tb.table === "rmv_dst")!;
+    assert.deepEqual(dst.rmvSourceView, {
+      database: db1,
+      view: "rmv_hidden",
+      cadence: "EVERY 1 HOUR OFFSET 5 MINUTE",
+      sources: [{ database: db1, table: "concept__codes" }],
+    });
+    assert.ok((snap1.observations?.length ?? 0) > 0);
+    catalog(snap1);
+
+    // Qualified db.table patterns infer databases cleanly even without --db.
+    const out2 = join(work, "snap2.json");
+    const io2 = captureIo();
+    const rc2 = await runCli(
+      ["pull", "--local", "--table", `${db2}.metrics*,${db1}.concept__codes`, "--exclude", "*_tmp", "--out", out2],
+      io2.io,
+    );
+    assert.equal(rc2, 0, io2.err.join("\n"));
+    const snap2 = JSON.parse(readFileSync(out2, "utf8")) as CatalogSnapshot;
+    assert.deepEqual(
+      snap2.tables.map((tb) => `${tb.database}.${tb.table}`).sort(),
+      [`${db2}.metrics`, `${db1}.concept__codes`],
+    );
+
+    // Invalid combinations reject cleanly with E-TYPE.
+    const badIo = captureIo();
+    const rcBad = await runCli(["pull", "--file", join(work, "x.parquet"), "--exclude", "foo"], badIo.io);
+    assert.equal(rcBad, 1);
+    assert.match(badIo.err.join("\n"), /E-TYPE.*--exclude applies to server\/local pulls, not --file/);
+  } finally {
+    await transport.exec(`DROP DATABASE IF EXISTS ${db1}`);
+    await transport.exec(`DROP DATABASE IF EXISTS ${db2}`);
+    await transport.close();
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("§4.6 [fixture]: chdf pull --profile executes bounded concurrent table observations (<= 4 in-flight) in deterministic catalog order", async () => {
+  const work = mkdtempSync(join(tmpdir(), "chdf-cli-prof-"));
+  const encVarUint = (n: number): Buffer => {
+    const out: number[] = [];
+    let v = n;
+    do { out.push((v & 0x7f) | (v >= 0x80 ? 0x80 : 0)); v >>>= 7; } while (v > 0);
+    return Buffer.from(out);
+  };
+  const encStr = (s: string): Buffer => {
+    const b = Buffer.from(s, "utf8");
+    return Buffer.concat([encVarUint(b.length), b]);
+  };
+  const encU64 = (n: bigint): Buffer => {
+    const b = Buffer.allocUnsafe(8);
+    b.writeBigUInt64LE(n, 0);
+    return b;
+  };
+  const rowBinaryStr = (cols: readonly string[], rows: readonly Record<string, string>[]): Buffer => {
+    const parts: Buffer[] = [Buffer.from([cols.length])];
+    for (const c of cols) parts.push(encStr(c));
+    for (const _ of cols) parts.push(encStr("String"));
+    for (const row of rows) for (const c of cols) parts.push(encStr(row[c] ?? ""));
+    return Buffer.concat(parts);
+  };
+  const rowBinaryObserve = (distinctCount: number): Buffer => {
+    const vals = Array.from({ length: distinctCount }, (_, i) => `v_${i}`);
+    return Buffer.concat([
+      Buffer.from([4]),
+      encStr("_chdf_rows"), encStr("_chdf_null_0"), encStr("_chdf_dist_0"), encStr("_chdf_vals_0"),
+      encStr("UInt64"), encStr("UInt64"), encStr("UInt64"), encStr("Array(String)"),
+      encU64(BigInt(distinctCount)), encU64(0n), encU64(BigInt(distinctCount)),
+      encVarUint(vals.length),
+      ...vals.map((v) => encStr(v)),
+    ]);
+  };
+
+  const tableNames = Array.from({ length: 10 }, (_, i) => `t${String(i).padStart(2, "0")}`);
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  const srv = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const sql = Buffer.concat(chunks).toString("utf8");
+      const send = (buf: Buffer) => {
+        res.writeHead(200, { "content-type": "application/octet-stream" });
+        res.end(buf);
+      };
+      if (/system\.settings/.test(sql) || /system\.functions/.test(sql) || /system\.aggregate_function_combinators/.test(sql)) {
+        res.writeHead(403, { "x-clickhouse-exception-code": "497" });
+        res.end("Code: 497. DB::Exception: restricted_user: Not enough privileges.");
+        return;
+      }
+      if (/SELECT version\(\)/.test(sql)) return send(rowBinaryStr(["v"], [{ v: "26.11.0.0" }]));
+      if (/FROM system\.tables/.test(sql)) {
+        return send(
+          rowBinaryStr(
+            ["database", "name", "engine", "comment", "sorting_key", "primary_key", "partition_key", "sampling_key", "rows", "bytes", "definition"],
+            tableNames.map((name) => ({
+              database: "shop",
+              name,
+              engine: "MergeTree",
+              comment: "",
+              sorting_key: "tag",
+              primary_key: "tag",
+              partition_key: "",
+              sampling_key: "",
+              rows: "10",
+              bytes: "100",
+              definition: `CREATE TABLE shop.${name} (\`tag\` String) ENGINE = MergeTree ORDER BY tag`,
+            })),
+          ),
+        );
+      }
+      if (/FROM system\.columns/.test(sql)) {
+        return send(
+          rowBinaryStr(
+            ["database", "table", "name", "ordinal", "type", "comment", "default_kind", "sorting", "primary", "partition", "sampling", "compressed"],
+            tableNames.map((name) => ({
+              database: "shop",
+              table: name,
+              name: "tag",
+              ordinal: "1",
+              type: "String",
+              comment: "",
+              default_kind: "",
+              sorting: "1",
+              primary: "1",
+              partition: "0",
+              sampling: "0",
+              compressed: "10",
+            })),
+          ),
+        );
+      }
+      const obsMatch = /`shop`\.`([^`]+)`/.exec(sql);
+      if (obsMatch && /_chdf_rows/.test(sql)) {
+        const tbl = obsMatch[1]!;
+        const idx = tableNames.indexOf(tbl);
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        setTimeout(() => {
+          inFlight--;
+          if (tbl === "t09") {
+            res.writeHead(403, { "x-clickhouse-exception-code": "497" });
+            res.end("Code: 497. DB::Exception: restricted_user: Not enough privileges.");
+            return;
+          }
+          send(rowBinaryObserve(idx + 1));
+        }, 30);
+        return;
+      }
+      send(rowBinaryStr(["v"], []));
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    const port = (srv.address() as { port: number }).port;
+    const outPath = join(work, "catalog.json");
+    const io = captureIo();
+    const rc = await runCli(["pull", "--url", `http://127.0.0.1:${port}`, "--db", "shop", "--profile", "--out", outPath], io.io);
+    assert.equal(rc, 0, io.err.join("\n"));
+    assert.ok(maxInFlight > 1 && maxInFlight <= 4, `expected 1 < maxInFlight <= 4, got ${maxInFlight}`);
+    const snap = JSON.parse(readFileSync(outPath, "utf8")) as CatalogSnapshot;
+    assert.deepEqual(
+      snap.observations?.map((o) => [o.table, o.distinct?.count]),
+      tableNames.slice(0, 9).map((t, i) => [t, String(i + 1)]),
+    );
+    assert.match(io.err.join("\n"), /could not profile shop\.t09 \(ACCESS_DENIED 497\)/);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
