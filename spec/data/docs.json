@@ -260,12 +260,12 @@
       "example": ".cached(\"5m\")"
     },
     "expect": {
-      "summary": "Assert or prove a structural law (`law.unique`, `law.notNull`, `law.causal`) and record it in the ledger.",
+      "summary": "Assert or prove a structural law (`law.unique`, `law.notNull`, `law.causal`, `law.between`, `law.matches`) and record it in the ledger.",
       "example": ".expect(law.causal())"
     },
     "withRoles": {
-      "summary": "Declare or retract semantic clock, dimension, and measure additivity roles (`additive`, `nonAdditive`, `ratio`, `snapshot`, `none`).",
-      "example": ".withRoles({ measures: { avgPrice: { kind: \"ratio\", num: \"volume\", den: \"sales\" } } })"
+      "summary": "Declare or retract semantic clock, dimension, identifier, concordance, assumption, and measure additivity roles (`additive`, `nonAdditive`, `ratio`, `snapshot`, `none`).",
+      "example": ".withRoles({ measures: [[\"avgPrice\", { kind: \"ratio\", numerator: \"sales\", denominator: \"volume\" }]] })"
     },
     "explode": {
       "summary": "Unnest an Array column into one row per element (`ARRAY JOIN`, or `LEFT ARRAY JOIN` with `{ outer: true }` preserving empty arrays as `NULL` for scalar elements).",
@@ -963,7 +963,7 @@
       "example": "semanticOverlay(conn, overlay)"
     },
     "toLocal": {
-      "summary": "Wrap a materialized `Table` for zero-network client-side verbs (`filter`, `select`, `assign`, `agg`, `groupBy`, windows/`shift`/`cum`/`roll`, `limitBy`, `latestBy`, `union`, and `inner`/`left`/`full`/`semi`/`anti` joins).",
+      "summary": "Wrap a materialized `Table` for zero-network client-side execution: `filter`, `select`, `drop`, `rename`, `assign`, `explode`, `distinct`, `sortBy`, `limit`, `limitBy`, `head`, `show`, `union`, `latestBy`, `expect` (`unique`/`notNull`/`between`/`matches`), `agg`/`groupBy`, windows (`over`, `shift`, `cum`, `roll`), all `71` core built-ins, `Map.at`, `join` (`inner`/`left`/`full`/`semi`/`anti`), and `asofJoin`.",
       "signature": "toLocal(table)",
       "example": "toLocal(tbl).filter((r) => r.price.gt(500000)).show(5)"
     },

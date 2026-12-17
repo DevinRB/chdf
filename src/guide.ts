@@ -319,7 +319,7 @@ function render(options?: GuideOptions): string {
     "## Option Shapes",
     "SortSpec / OrderSpec: `\"col\" | asc(\"col\") | desc(\"col\")` (or an array `[asc(\"a\"), desc(\"b\")]`; optional `{ nulls: \"first\" | \"last\", collate?: string }`).",
     "DurationInput: fixed strings like `\"500ms\"`, `\"30s\"`, `\"5m\"`, `\"1h\"`, `\"7d\"`, `\"1w\"` (plus calendar `\"1mo\"`, `\"1q\"`, `\"1y\"` where supported).",
-    "withRoles(roles): `{ eventTime?, entityKeys?, uniqueOrder?, uniqueKeys?, tieBreakSeq?, knownAt?, recordedAt?, assumedLag?, lateness?, appendOnly?, measures? }`.",
+    "withRoles(roles): `{ eventTime?, entityKeys?, validInterval?, uniqueOrder?, uniqueKeys?, tieBreakSeq?, knownAt?, recordedAt?, assumedLag?, lateness?, appendOnly?, concordance?, dimensions?, identifiers?, measures?, assumptions? }`.",
     "resample(every, opts): `{ on, by?, tz?, label?: \"left\" | \"right\", fill?: \"none\" | \"locf\" | \"zero\" | \"linear\" | { policy, stalenessCap? } }` (bucket column keeps `on`'s name).",
     "asofJoin(right, opts): `{ on, time: [leftCol, rightCol], tieBreak: \"unique\" | K | K[], how?: \"left\" | \"inner\", direction?: \"backward\" | \"forward\" | \"nearest\", allowExact?: boolean, tolerance?, validateMatch?, recordedAt?, suffix? }`.",
     "roll(opts): row-count `{ rows: number, by?, orderBy?, minPeriods?, support? }` or time-range `{ window: FixedDurationInput, on?, by?, orderBy?, closed?, minPeriods?, support? }` (`by`/`orderBy` inherit `entityKeys`/`eventTime` roles when omitted).",

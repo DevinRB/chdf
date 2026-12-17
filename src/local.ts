@@ -164,7 +164,7 @@ const RANKED_KERNELS = /* @__PURE__ */ new Set([
 const unsupported = (detail: string): never =>
   fail(
     "E-UNSUPPORTED-LOCAL",
-    `${detail} Local execution covers filter, select, drop, rename, assign, explode, distinct, sortBy, limit, limitBy, head, show, union, latestBy, pipe, tap, untyped, typed, info, describe, agg, groupBy().agg(), over/cum/roll/shift windows, built-ins, map.at, and join/leftJoin (inner, left, full, semi, anti).`,
+    `${detail} Local execution covers filter, select, drop, rename, assign, explode, distinct, sortBy, limit, limitBy, head, show, union, latestBy, pipe, tap, untyped, typed, info, describe, expect (unique/notNull/between/matches), agg, groupBy().agg(), over/cum/roll/shift windows, all 71 core built-ins, map.at, join/leftJoin (inner, left, full, semi, anti), and asofJoin.`,
     { suggestion: "Run this operation on the server instead of toLocal()." },
   );
 

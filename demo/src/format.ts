@@ -2,7 +2,7 @@
 // SQL with remapped spans, compact type badges, Monaco TS hover cleaning,
 // exact cell display (L5), understated live telemetry, and canonical source annotations.
 
-import type { ChDtype, Codec } from "../../spec/contracts.ts";
+import type { ChDtype, Codec, Domain, Duration, FrameSourceInfo, Law, PlanNode } from "../../spec/contracts.ts";
 import { civilDate, instantISO, parseDtype } from "../../src/dtype.ts";
 import {
   formatCell,
@@ -1039,3 +1039,160 @@ export function annotateCanonicalSource(source: string): string {
   }
   return out;
 }
+
+// ---- Provenance, Plan Node, Law, Domain & RMV Formatting --------------------
+
+export function labelForPlanNode(node: PlanNode): string {
+  switch (node.kind) {
+    case "scan":
+      return `scan(${node.table})`;
+    case "view":
+      return `view(${node.database}.${node.name})`;
+    case "inline":
+      return `inline(${node.columns.length} cols)`;
+    case "rawQuery":
+      return "query(...)";
+    case "filter":
+      return "filter";
+    case "project":
+      return node.mode === "select" ? "select" : "assign";
+    case "aggregate":
+      if (node.bucket) return "resample + agg";
+      if (node.keys.length > 0) return "groupBy + agg";
+      return "agg";
+    case "sort":
+      return "sortBy";
+    case "limit":
+      return "limit";
+    case "limitBy":
+      return "limitBy";
+    case "latestBy":
+      return "latestBy";
+    case "distinct":
+      return "distinct";
+    case "drop":
+      return "drop";
+    case "rename":
+      return "rename";
+    case "join":
+      return `${node.how}Join`;
+    case "asofJoin":
+      return "asofJoin";
+    case "union":
+      return "union";
+    case "explode":
+      return node.outer ? `explode(${node.column}, outer)` : `explode(${node.column})`;
+    case "annotate":
+      return "withRoles";
+    case "expect":
+      return "expect";
+    default: {
+      const _exhaustive: never = node;
+      return String((_exhaustive as { kind?: unknown }).kind ?? "");
+    }
+  }
+}
+
+export function formatLawText(lawSpec: Law): string {
+  if (lawSpec.kind === "unique") return `law.unique(${lawSpec.keys.map((k) => JSON.stringify(k)).join(", ")})`;
+  if (lawSpec.kind === "notNull") return `law.notNull(${lawSpec.columns.map((c) => JSON.stringify(c)).join(", ")})`;
+  if (lawSpec.kind === "between") {
+    const opts = [lawSpec.minExclusive ? "minExclusive: true" : "", lawSpec.maxExclusive ? "maxExclusive: true" : ""].filter(Boolean);
+    return `law.between(${JSON.stringify(lawSpec.column)}, ${lawSpec.min}, ${lawSpec.max}${opts.length ? `, { ${opts.join(", ")} }` : ""})`;
+  }
+  if (lawSpec.kind === "matches") return `law.matches(${JSON.stringify(lawSpec.column)}, ${JSON.stringify(lawSpec.pattern)})`;
+  const causalOpts: string[] = [`granularity: ${JSON.stringify(lawSpec.granularity)}`];
+  if (lawSpec.allowLookahead?.length) {
+    causalOpts.push(`allowLookahead: [${lawSpec.allowLookahead.map((c) => JSON.stringify(c)).join(", ")}]`);
+  }
+  if (lawSpec.recordedAsOf !== undefined) {
+    causalOpts.push(`recordedAsOf: ${JSON.stringify(lawSpec.recordedAsOf)}`);
+  }
+  if (lawSpec.vintagePolicy !== undefined) {
+    causalOpts.push(`vintagePolicy: ${JSON.stringify(lawSpec.vintagePolicy)}`);
+  }
+  return `law.causal({ ${causalOpts.join(", ")} })`;
+}
+
+export function formatDurationLabel(duration: Duration): string {
+  if (duration.kind === "calendar") {
+    if (duration.months % 12 === 0) return `${duration.months / 12}y`;
+    if (duration.months % 3 === 0) return `${duration.months / 3}q`;
+    return `${duration.months}mo`;
+  }
+  const ns = BigInt(duration.ns);
+  if (ns === 0n) return "0s";
+  const units: readonly [bigint, string][] = [
+    [604_800_000_000_000n, "w"],
+    [86_400_000_000_000n, "d"],
+    [3_600_000_000_000n, "h"],
+    [60_000_000_000n, "m"],
+    [1_000_000_000n, "s"],
+    [1_000_000n, "ms"],
+    [1_000n, "us"],
+  ];
+  for (const [unit, suffix] of units) {
+    if (ns % unit === 0n) return `${ns / unit}${suffix}`;
+  }
+  return `${ns}ns`;
+}
+
+export function formatClockRole(role: {
+  readonly column: string;
+  readonly offset?: Duration;
+  readonly collapsed?: true;
+}): string {
+  let out = role.column;
+  if (role.offset !== undefined) {
+    out += ` + ${formatDurationLabel(role.offset)}`;
+  }
+  if (role.collapsed) {
+    out += " (collapsed)";
+  }
+  return out;
+}
+
+export function formatDomainSummary(domain: Domain): string {
+  const parts: string[] = [];
+  if (domain.list?.values.length) {
+    const vals = domain.list.values
+      .slice(0, 6)
+      .map((v) => v.value ?? "null")
+      .join(", ");
+    const tail = domain.list.values.length > 6 ? ` (+${domain.list.values.length - 6})` : "";
+    parts.push(`${domain.list.standing}: ${vals}${tail}`);
+  }
+  if (domain.range && (domain.range.min !== undefined || domain.range.max !== undefined)) {
+    const loBracket = domain.range.minExclusive ? "(" : "[";
+    const hiBracket = domain.range.maxExclusive ? ")" : "]";
+    const lo = domain.range.min ?? "-inf";
+    const hi = domain.range.max ?? "+inf";
+    parts.push(`${domain.range.standing} range: ${loBracket}${lo}, ${hi}${hiBracket}`);
+  }
+  if (domain.pattern) {
+    parts.push(`${domain.pattern.standing} pattern: /${domain.pattern.regex}/`);
+  }
+  return parts.length ? parts.join(" · ") : "open";
+}
+
+export function formatRmvSourceSummary(rmv: NonNullable<FrameSourceInfo["rmvSourceView"]>): string {
+  const parts: string[] = [`rmv ${rmv.database}.${rmv.view}`];
+  if (rmv.cadence) parts.push(rmv.cadence);
+  if (rmv.append === true) parts.push("append");
+  else if (rmv.append === false) parts.push("replace");
+  if (rmv.sources?.length) {
+    parts.push(`from ${rmv.sources.map((s) => `${s.database}.${s.table}`).join(", ")}`);
+  }
+  return parts.join(" · ");
+}
+
+export function formatFrameSourceSummary(source: FrameSourceInfo): string {
+  const kind = source.viewKind
+    ? `${source.engine} (${source.viewKind} view)`
+    : source.isView
+      ? `${source.engine} (view)`
+      : source.engine;
+  const base = `${source.database}.${source.table} · ${kind}`;
+  return source.rmvSourceView ? `${base} · ${formatRmvSourceSummary(source.rmvSourceView)}` : base;
+}
+

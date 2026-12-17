@@ -60,10 +60,13 @@ import {
   aggFn,
   ago,
   asc,
+  build,
   canonicalize,
   catalog as buildCatalog,
+  coalesce,
   count,
   createModel,
+  cumeDist,
   denseRank,
   desc,
   dictGet,
@@ -71,12 +74,17 @@ import {
   expr,
   fn,
   fromRequest,
+  greatest,
   law,
+  least,
   lit,
   loadPlan,
   now,
+  nthValue,
+  ntile,
   param,
   parseSource,
+  percentRank,
   planHash,
   rank,
   rolesOf,
@@ -84,6 +92,7 @@ import {
   rowNumber,
   semanticOverlay,
   sql,
+  subquery,
   summarize,
   t,
   tableRef,
@@ -93,8 +102,9 @@ import {
   validateRequest,
   when,
   where,
+  wireParams,
 } from "../../src/index.ts";
-import { fromArrow, fromCsv, fromJson, fromNdjson, fromRows, fromTsv, toCsv, toJson, toNdjson, toTsv } from "../../src/io.ts";
+import { fromArrow, fromCsv, fromJson, fromNdjson, fromRows, fromTsv, toCsv, toJson, toJsonSchema, toNdjson, toTsv } from "../../src/io.ts";
 import { versionOf } from "../../src/catalog.ts";
 import { buildConnection } from "../../src/connect.ts";
 import { analytics } from "../../src/packs/analytics.ts";
@@ -1270,6 +1280,7 @@ function buildSandboxBindings(
     ["toCsv", toCsv],
     ["toTsv", toTsv],
     ["toJson", toJson],
+    ["toJsonSchema", toJsonSchema],
     ["toNdjson", toNdjson],
     ["createModel", createModelWrapped],
     ["defineModel", createModelWrapped],
@@ -1285,6 +1296,14 @@ function buildSandboxBindings(
     ["rowNumber", rowNumber],
     ["rank", rank],
     ["denseRank", denseRank],
+    ["ntile", ntile],
+    ["percentRank", percentRank],
+    ["cumeDist", cumeDist],
+    ["nthValue", nthValue],
+    ["coalesce", coalesce],
+    ["greatest", greatest],
+    ["least", least],
+    ["subquery", subquery],
     ["fn", fn],
     ["aggFn", aggFn],
     ["sql", sql],
@@ -1294,6 +1313,9 @@ function buildSandboxBindings(
     ["planHash", planHash],
     ["loadPlan", loadPlan],
     ["rolesOf", rolesOf],
+    ["build", build],
+    ["wireParams", wireParams],
+    ["ChdfError", ChdfError],
     ["toSource", toSource],
     ["parseSource", parseSource],
     ["help", help],
@@ -1374,13 +1396,17 @@ function compileFrameDetails(
     .map((entry) => entry.law)
     .find(
       (l): l is Extract<typeof l, { readonly kind: "causal" }> =>
-        l.kind === "causal" && (!l.allowLookahead || l.allowLookahead.every((c) => outColNames.has(c))),
+        l.kind === "causal" &&
+        (!l.allowLookahead || l.allowLookahead.every((c) => outColNames.has(c))) &&
+        (l.recordedAsOf === undefined || outColNames.has(l.recordedAsOf)),
     );
   const causal = boundFr.checkCausal(
     declaredCausal
       ? {
           granularity: declaredCausal.granularity,
           ...(declaredCausal.allowLookahead ? { allowLookahead: declaredCausal.allowLookahead } : {}),
+          ...(declaredCausal.recordedAsOf !== undefined ? { recordedAsOf: declaredCausal.recordedAsOf } : {}),
+          ...(declaredCausal.vintagePolicy !== undefined ? { vintagePolicy: declaredCausal.vintagePolicy } : {}),
         }
       : undefined,
   );
@@ -1795,11 +1821,18 @@ export async function executeLiveCode(
     return base as ExecOptions;
   };
 
-  const hasInlineNode = (n: PlanNode): boolean => {
-    if (n.kind === "inline") return true;
-    if ("source" in n && n.source) return hasInlineNode(n.source);
-    if (n.kind === "join" || n.kind === "asofJoin") return hasInlineNode(n.left) || hasInlineNode(n.right);
-    if (n.kind === "union") return n.inputs.some(hasInlineNode);
+  const hasInlineNode = (root: PlanNode): boolean => {
+    const stack: unknown[] = [root];
+    const seen = new WeakSet<object>();
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (cur === null || typeof cur !== "object" || seen.has(cur)) continue;
+      seen.add(cur);
+      if ((cur as { readonly kind?: unknown }).kind === "inline") return true;
+      for (const val of Array.isArray(cur) ? cur : Object.values(cur)) {
+        if (val !== null && typeof val === "object") stack.push(val);
+      }
+    }
     return false;
   };
 
@@ -2265,6 +2298,14 @@ export function createDevToolsRepl(
     rowNumber,
     rank,
     denseRank,
+    ntile,
+    percentRank,
+    cumeDist,
+    nthValue,
+    coalesce,
+    greatest,
+    least,
+    subquery,
     fn,
     aggFn,
     sql,
@@ -2274,6 +2315,9 @@ export function createDevToolsRepl(
     planHash,
     loadPlan,
     rolesOf,
+    build,
+    wireParams,
+    ChdfError,
     ts,
     exact,
     qf,
@@ -2293,6 +2337,7 @@ export function createDevToolsRepl(
     toCsv,
     toTsv,
     toJson,
+    toJsonSchema,
     toNdjson,
     createModel,
     defineModel: createModel,
