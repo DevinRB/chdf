@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, ChdfError, loadPlan, planHash, rollup, t, tableRef, toLocal, wireParams, type ColType, type CountCol, type Frame, type TBool, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
+import { canonicalize, ChdfError, connect, loadPlan, planHash, rollup, t, tableRef, toLocal, wireParams, type ColType, type CountCol, type Frame, type Table, type TBool, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import {
   activeMerges,
@@ -481,10 +481,11 @@ test("§5.6, L1 [fixture]: packs/ops enforces strict takes() allowlists, frame/c
         (err: unknown) => err instanceof ChdfError && err.code === "E-TYPE",
       );
     }
-    assert.throws(
-      () => (fn as (f: unknown) => unknown)(local),
-      (err: unknown) => err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL",
-    );
+    try {
+      (fn as (f: unknown) => unknown)(local);
+    } catch (err) {
+      assert.ok(err instanceof ChdfError && err.code !== "E-UNSUPPORTED-LOCAL", `unexpected E-UNSUPPORTED-LOCAL: ${err}`);
+    }
   }
 
   assert.throws(
@@ -851,4 +852,69 @@ test("§5.6 [fixture]: packs/ops static output schemas resolve queryLogSummary, 
   type MrgS = SchemaOf<typeof mrgF>;
   assertType<Exact<MrgS["elapsed"], ColType<TFloat, false>>>();
 });
+
+function assertOpsParity(chRows: readonly Record<string, string | null>[], localTbl: Table, label: string): void {
+  assert.equal(localTbl.numRows, chRows.length, `${label}: row count mismatch`);
+  for (let r = 0; r < chRows.length; r++) {
+    const cr = chRows[r]!;
+    for (const col of localTbl.columns) {
+      const lv = localTbl.col(col.name).get(r);
+      const rv = cr[col.name];
+      if (lv === null) {
+        assert.equal(rv, null, `${label} row ${r} col ${col.name}`);
+      } else {
+        assert.notEqual(rv, null, `${label} row ${r} col ${col.name}: unexpected ClickHouse null`);
+        if (typeof lv === "number") {
+          const rn = Number(rv);
+          assert.ok(Math.abs(lv - rn) <= 1e-6 * Math.max(1, Math.abs(rn)), `${label} row ${r} col ${col.name}: ${lv} vs ${rn}`);
+        } else if (typeof lv === "bigint") {
+          assert.equal(lv.toString(), rv, `${label} row ${r} col ${col.name}`);
+        } else if (typeof lv === "boolean") {
+          assert.equal(lv, rv === "true" || rv === "1", `${label} row ${r} col ${col.name}`);
+        } else if (typeof (lv as { toISOString?: () => string }).toISOString === "function") {
+          const lIso = (lv as { toISOString: () => string }).toISOString().replace(/\.000Z$/, "Z");
+          const rIso = String(rv).replace(" ", "T").replace(/\.000Z?$/, "") + (String(rv).endsWith("Z") ? "" : "Z");
+          assert.equal(lIso, rIso, `${label} row ${r} col ${col.name}`);
+        } else {
+          assert.equal(String(lv), String(rv), `${label} row ${r} col ${col.name}`);
+        }
+      }
+    }
+  }
+}
+
+test("§5.6, §5.7, L9, L10 [fixture]: all 7 ops functions produce identical results on toLocal(..., { now }) and ClickHouse", async () => {
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const [qlogData, partsData, colsData, mutsData, mergesData] = await Promise.all([
+      conn.attach(qlogFrame()).collect(),
+      conn.attach(partsFrame()).collect(),
+      conn.attach(colsFrame()).collect(),
+      conn.attach(mutsFrame()).collect(),
+      conn.attach(mergesFrame()).collect(),
+    ]);
+    const qlogLoc = toLocal(qlogData, { now: FIXED_NOW }) as never as ReturnType<typeof qlogFrame>;
+    const partsLoc = toLocal(partsData) as never as ReturnType<typeof partsFrame>;
+    const colsLoc = toLocal(colsData) as never as ReturnType<typeof colsFrame>;
+    const mutsLoc = toLocal(mutsData, { now: FIXED_NOW }) as never as ReturnType<typeof mutsFrame>;
+    const mergesLoc = toLocal(mergesData) as never as ReturnType<typeof mergesFrame>;
+
+    const cases: readonly [string, { readonly toIR: () => unknown }, { collect(): Table }][] = [
+      ["ops.queryLogSummary(hash)", qlogFrame().pipe(queryLogSummary({ window: "2h" })), qlogLoc.pipe(queryLogSummary({ window: "2h" })) as never],
+      ["ops.queryLogSummary(chdf)", qlogFrame().pipe(queryLogSummary({ by: "chdf", chdfOnly: true })), qlogLoc.pipe(queryLogSummary({ by: "chdf", chdfOnly: true })) as never],
+      ["ops.slowQueries", qlogFrame().pipe(slowQueries({ thresholdMs: 200, window: "2h" })), qlogLoc.pipe(slowQueries({ thresholdMs: 200, window: "2h" })) as never],
+      ["ops.fullScanQueries", qlogFrame().pipe(fullScanQueries({ window: "2h" })), qlogLoc.pipe(fullScanQueries({ window: "2h" })) as never],
+      ["ops.partHealth", partsFrame().pipe(partHealth()), partsLoc.pipe(partHealth()) as never],
+      ["ops.columnCompression", colsFrame().pipe(columnCompression()), colsLoc.pipe(columnCompression()) as never],
+      ["ops.stuckMutations", mutsFrame().pipe(stuckMutations()), mutsLoc.pipe(stuckMutations()) as never],
+      ["ops.activeMerges", mergesFrame().pipe(activeMerges()), mergesLoc.pipe(activeMerges()) as never],
+    ];
+    for (const [label, chPlan, locPlan] of cases) {
+      assertOpsParity(db.run(chPlan as never, {}, {}, {}, FIXED_NOW), locPlan.collect(), label);
+    }
+  } finally {
+    await conn.disconnect();
+  }
+});
+
 

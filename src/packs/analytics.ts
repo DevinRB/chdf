@@ -61,6 +61,7 @@ import {
   safeRoles,
   sortBySpecs,
   strListOf,
+  withOptionalRoles,
 } from "./_shared.ts";
 import type { KeysOf, PackAggSchema, PackAssign, SchemaOfFrame } from "./_types.ts";
 
@@ -1023,7 +1024,7 @@ export const retention: <
     const needsEventCol = typeof startEvent === "string" || typeof returnEvent === "string";
 
     return (<S extends Schema = DynamicSchema>(frame: Frame<S>) => {
-      requireFrame(frame, "analytics.retention", undefined, { serverOnly: true });
+      requireFrame(frame, "analytics.retention");
       const entityCol = resolveSingleEntityCol(frame, opts.entity, "user_id");
       const timeCol = resolveTimeCol(frame, opts.time, "timestamp");
       requireCol(frame, entityCol, { caller: "analytics.retention", label: "entity" });
@@ -1125,7 +1126,7 @@ export const retention: <
         );
       }
 
-      return sortByAsc(withRates.withRoles({ measures: Object.freeze(roleMeasures) }).untyped(), groupKeys);
+      return sortByAsc(withOptionalRoles(withRates, { measures: Object.freeze(roleMeasures) }).untyped(), groupKeys);
     }) as unknown as <S extends Schema = DynamicSchema>(frame: Frame<S>) => Frame<RetentionSchema<S, Periods, By, Time>>;
   },
 );
@@ -1175,7 +1176,7 @@ export const sessionize: <
     const tieBreakCols = dedupe(strListOf(opts.tieBreak, "analytics.sessionize", "tieBreak"));
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "analytics.sessionize", undefined, { serverOnly: true });
+      requireFrame(frame, "analytics.sessionize");
       const entityCols = resolveEntityCols(frame, opts.entity, "user_id");
       const timeCol = resolveTimeCol(frame, opts.time, "timestamp");
       for (const c of entityCols) requireCol(frame, c, { caller: "analytics.sessionize", label: "entity" });
@@ -1184,39 +1185,42 @@ export const sessionize: <
       for (const c of tieBreakCols) requireCol(frame, c, { caller: "analytics.sessionize", label: "tieBreak" });
 
       const raw = (frame as Frame<S>).untyped();
-      const curRoles = raw.roles();
+      const curRoles = safeRoles(raw);
       const partKeys = dedupe([...byCols, ...entityCols]);
       const hasAnnotatedTime =
-        curRoles.roles.eventTime === timeCol && !curRoles.inferred.includes("eventTime");
+        curRoles !== undefined &&
+        curRoles.roles.eventTime === timeCol &&
+        !curRoles.inferred.includes("eventTime");
 
       let cur = raw.filter((r) => r[timeCol]!.notNull()).untyped();
       if (!hasAnnotatedTime) {
-        cur = cur.withRoles({ eventTime: timeCol }).untyped();
+        cur = withOptionalRoles(cur, { eventTime: timeCol }).untyped();
       }
 
       const partSet = new Set(partKeys);
       const declaredOrderCols =
         tieBreakCols.length > 0
           ? tieBreakCols
-          : curRoles.roles.tieBreakSeq !== undefined
+          : curRoles?.roles.tieBreakSeq !== undefined
             ? [curRoles.roles.tieBreakSeq]
             : [];
       const orderCols = dedupe([timeCol, ...declaredOrderCols]);
       const orderSet = new Set([...partKeys, ...orderCols]);
-      const declaredEntities = curRoles.roles.entityKeys ?? [];
+      const declaredEntities = curRoles?.roles.entityKeys ?? [];
       const alreadyUniqueOrdered =
-        (curRoles.roles.uniqueOrder === true &&
+        curRoles !== undefined &&
+        ((curRoles.roles.uniqueOrder === true &&
           curRoles.roles.eventTime === timeCol &&
           declaredEntities.length > 0 &&
           declaredEntities.every((k) => partSet.has(k))) ||
-        (curRoles.roles.uniqueKeys === true &&
-          declaredEntities.length > 0 &&
-          declaredEntities.every((k) => orderSet.has(k))) ||
-        (curRoles.roles.tieBreakSeq !== undefined &&
-          curRoles.roles.eventTime === timeCol &&
-          orderSet.has(curRoles.roles.tieBreakSeq) &&
-          declaredEntities.length > 0 &&
-          declaredEntities.every((k) => partSet.has(k)));
+          (curRoles.roles.uniqueKeys === true &&
+            declaredEntities.length > 0 &&
+            declaredEntities.every((k) => orderSet.has(k))) ||
+          (curRoles.roles.tieBreakSeq !== undefined &&
+            curRoles.roles.eventTime === timeCol &&
+            orderSet.has(curRoles.roles.tieBreakSeq) &&
+            declaredEntities.length > 0 &&
+            declaredEntities.every((k) => partSet.has(k))));
 
       const sPrevTs = "__ana_prev_ts";
       const sIsNew = "__ana_is_new";
@@ -1265,17 +1269,18 @@ export const sessionize: <
         // Computing sessions over distinct (partKeys, timeCol) statically proves total order without fabricating uniqueOrder: true.
         const joinKeys = dedupe([...partKeys, timeCol]);
         const tsSessions = assignSessionIds(
-          cur
-            .select((r) => {
-              const rec: Record<string, C.RowValue> = {};
-              for (const k of joinKeys) rec[k] = r[k]!;
-              return rec;
-            })
-            .untyped()
-            .distinct()
-            .untyped()
-            .withRoles({ eventTime: timeCol })
-            .untyped(),
+          withOptionalRoles(
+            cur
+              .select((r) => {
+                const rec: Record<string, C.RowValue> = {};
+                for (const k of joinKeys) rec[k] = r[k]!;
+                return rec;
+              })
+              .untyped()
+              .distinct()
+              .untyped(),
+            { eventTime: timeCol },
+          ).untyped(),
           { by: partKeys, orderBy: [asc(timeCol)] },
         );
         const curCols = new Set(((cur as unknown as { readonly cols?: readonly { readonly name: string }[] }).cols ?? []).map((c) => c.name));
@@ -1289,19 +1294,20 @@ export const sessionize: <
       }
 
       const summaryKeys = [...partKeys, sessionNumCol, sessionIdCol];
-      const summarized = tagged
-        .groupBy(summaryKeys as never)
-        .agg((r) => ({
-          session_start: r[timeCol]!.min(),
-          session_end: r[timeCol]!.max(),
-          event_count: count(),
-        }))
-        .untyped()
-        .assign((r) => ({
-          duration_s: elapsedSecondsExpr(r["session_end"]!, r["session_start"]!, timeRt),
-        }))
-        .untyped()
-        .withRoles({
+      const summarized = withOptionalRoles(
+        tagged
+          .groupBy(summaryKeys as never)
+          .agg((r) => ({
+            session_start: r[timeCol]!.min(),
+            session_end: r[timeCol]!.max(),
+            event_count: count(),
+          }))
+          .untyped()
+          .assign((r) => ({
+            duration_s: elapsedSecondsExpr(r["session_end"]!, r["session_start"]!, timeRt),
+          }))
+          .untyped(),
+        {
           measures: Object.freeze([
             Object.freeze(["event_count", Object.freeze({ kind: "additive" as const })] as const),
             Object.freeze([
@@ -1313,8 +1319,8 @@ export const sessionize: <
               }),
             ] as const),
           ]),
-        })
-        .untyped();
+        },
+      ).untyped();
       return sortByAsc(summarized, [...partKeys, sessionNumCol]).typed<
         SessionizeSchema<S, SessionNumCol, SessionIdCol, Summarize>
       >();
@@ -1355,7 +1361,7 @@ export const dauMau: <
     const tz = requireTz(opts.tz, "analytics.dauMau");
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "analytics.dauMau", undefined, { serverOnly: true });
+      requireFrame(frame, "analytics.dauMau");
       const entityCol = resolveSingleEntityCol(frame, opts.entity, "user_id");
       const timeCol = resolveTimeCol(frame, opts.time, "timestamp");
       requireCol(frame, entityCol, { caller: "analytics.dauMau", label: "entity" });
@@ -1425,18 +1431,19 @@ export const dauMau: <
         .untyped();
 
       return sortByAsc(
-        grouped
-          .assign((r) => {
-            const dauF = r["dau"]!.cast(t.Float64);
-            const wauF = r["wau"]!.cast(t.Float64);
-            const mauF = r["mau"]!.cast(t.Float64);
-            return {
-              dau_wau_ratio: when([[wauF.gt(0), dauF.div(wauF)]], lit(0, t.Float64)),
-              dau_mau_ratio: when([[mauF.gt(0), dauF.div(mauF)]], lit(0, t.Float64)),
-            };
-          })
-          .untyped()
-          .withRoles({
+        withOptionalRoles(
+          grouped
+            .assign((r) => {
+              const dauF = r["dau"]!.cast(t.Float64);
+              const wauF = r["wau"]!.cast(t.Float64);
+              const mauF = r["mau"]!.cast(t.Float64);
+              return {
+                dau_wau_ratio: when([[wauF.gt(0), dauF.div(wauF)]], lit(0, t.Float64)),
+                dau_mau_ratio: when([[mauF.gt(0), dauF.div(mauF)]], lit(0, t.Float64)),
+              };
+            })
+            .untyped(),
+          {
             measures: Object.freeze([
               Object.freeze([
                 "dau",
@@ -1459,8 +1466,8 @@ export const dauMau: <
                 Object.freeze({ kind: "nonAdditive" as const, reason: "DAU/MAU stickiness ratio cannot be summed or averaged across days." }),
               ] as const),
             ]),
-          })
-          .untyped(),
+          },
+        ).untyped(),
         groupKeys,
       );
     }) as unknown as FrameFn<S, DauMauSchema<S, By, Time>>;
@@ -1505,8 +1512,8 @@ export const attribution: <
     conversions: R,
     opts: AttributionOptions<Channel, By> = {},
   ): Frame<AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>> => {
-    requireFrame(touches, "analytics.attribution", "touches", { serverOnly: true });
-    requireFrame(conversions, "analytics.attribution", "conversions", { serverOnly: true });
+    requireFrame(touches, "analytics.attribution", "touches");
+    requireFrame(conversions, "analytics.attribution", "conversions");
 
     const model = opts.model ?? "last_touch";
     if (!VALID_ATTR_MODELS.has(model)) {
@@ -1580,8 +1587,8 @@ export const attribution: <
     let aggregated: Frame<DynamicSchema>;
 
     if (model === "last_touch") {
-      const cRoled = cClean.withRoles({ eventTime: sConvTs }).untyped();
-      const tRoled = tClean.withRoles({ eventTime: sTouchTs }).untyped();
+      const cRoled = withOptionalRoles(cClean, { eventTime: sConvTs }).untyped();
+      const tRoled = withOptionalRoles(tClean, { eventTime: sTouchTs }).untyped();
       const matched = cRoled
         .asofJoin(tRoled, {
           on: [sEntity] as never,
@@ -1768,21 +1775,19 @@ export const attribution: <
 
     const sortKeys = [...byCols, channelCol];
     return sortByAsc(
-      projected
-        .withRoles({
-          measures: Object.freeze([
-            Object.freeze(["attributed_conversions", Object.freeze({ kind: "additive" as const })] as const),
-            Object.freeze(["attributed_value", Object.freeze({ kind: "additive" as const })] as const),
-            Object.freeze([
-              "conversion_share",
-              Object.freeze({
-                kind: "nonAdditive" as const,
-                reason: "Channel attribution shares cannot be summed or averaged across strata.",
-              }),
-            ] as const),
-          ]),
-        })
-        .untyped(),
+      withOptionalRoles(projected, {
+        measures: Object.freeze([
+          Object.freeze(["attributed_conversions", Object.freeze({ kind: "additive" as const })] as const),
+          Object.freeze(["attributed_value", Object.freeze({ kind: "additive" as const })] as const),
+          Object.freeze([
+            "conversion_share",
+            Object.freeze({
+              kind: "nonAdditive" as const,
+              reason: "Channel attribution shares cannot be summed or averaged across strata.",
+            }),
+          ] as const),
+        ]),
+      }).untyped(),
       sortKeys,
     ) as unknown as Frame<AttributionSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, Channel, By>>;
   },
@@ -1848,7 +1853,7 @@ export const abTest: {
     const zCrit = normalQuantile(1 - alpha / 2);
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "analytics.abTest", undefined, { serverOnly: true });
+      requireFrame(frame, "analytics.abTest");
       requireCol(frame, variantCol, { caller: "analytics.abTest", label: "variant" });
       const outcomeInfo = requireCol(frame, outcomeCol, {
         ...(isContinuous ? { numeric: true } : {}),
@@ -1986,7 +1991,7 @@ export const abTest: {
           Object.freeze(["ci_high", Object.freeze({ kind: "nonAdditive" as const, reason: "Confidence interval bound cannot be summed or averaged across groups." })] as const),
         ]);
 
-        return sortByAsc(withStats.withRoles({ measures: roleMeasures }).untyped(), groupKeys) as unknown as Frame<
+        return sortByAsc(withOptionalRoles(withStats, { measures: roleMeasures }).untyped(), groupKeys) as unknown as Frame<
           AbTestSchema<S, Variant, By, Metric>
         >;
       }
@@ -2156,7 +2161,7 @@ export const abTest: {
         Object.freeze(["ci_high", Object.freeze({ kind: "nonAdditive" as const, reason: "Confidence interval bound cannot be summed or averaged across groups." })] as const),
       ]);
 
-      return sortByAsc(withStats.withRoles({ measures: roleMeasures }).untyped(), groupKeys);
+      return sortByAsc(withOptionalRoles(withStats, { measures: roleMeasures }).untyped(), groupKeys);
     }) as unknown as FrameFn<S, AbTestSchema<S, Variant, By, Metric>>;
   },
 );

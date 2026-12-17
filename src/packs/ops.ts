@@ -63,6 +63,7 @@ import {
   resolveSingleEntityCol,
   resolveTimeCol,
   sortBySpecs,
+  withOptionalRoles,
 } from "./_shared.ts";
 import type { KeysOf, PackAggSchema, QuantileCols } from "./_types.ts";
 
@@ -731,7 +732,7 @@ export const queryLogSummary: <
     }
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "ops.queryLogSummary", undefined, { serverOnly: true });
+      requireFrame(frame, "ops.queryLogSummary");
       const timeCol = resolveTimeCol(frame, opts.time, "event_time");
       const userCol = resolveSingleEntityCol(frame, opts.user, "user");
       const groupCols = groupColsKind === "user" ? [userCol] : customGroupCols;
@@ -816,18 +817,19 @@ export const queryLogSummary: <
         })
         .untyped();
 
-      let out = grouped
-        .assign((r) => {
-          const execs = r["executions"]!.cast(t.Float64);
-          const totRows = r["total_read_rows"]!.cast(t.Float64);
-          const errs = r["error_count"]!.cast(t.Float64);
-          return {
-            avg_read_rows: when([[execs.gt(0), totRows.div(execs)]], lit(0, t.Float64)),
-            error_rate: when([[execs.gt(0), errs.div(execs)]], lit(0, t.Float64)),
-          };
-        })
-        .untyped()
-        .withRoles({
+      let out = withOptionalRoles(
+        grouped
+          .assign((r) => {
+            const execs = r["executions"]!.cast(t.Float64);
+            const totRows = r["total_read_rows"]!.cast(t.Float64);
+            const errs = r["error_count"]!.cast(t.Float64);
+            return {
+              avg_read_rows: when([[execs.gt(0), totRows.div(execs)]], lit(0, t.Float64)),
+              error_rate: when([[execs.gt(0), errs.div(execs)]], lit(0, t.Float64)),
+            };
+          })
+          .untyped(),
+        {
           measures: Object.freeze([
             Object.freeze(["executions", additiveRole()] as const),
             Object.freeze(["total_duration_ms", additiveRole()] as const),
@@ -841,8 +843,8 @@ export const queryLogSummary: <
             Object.freeze(["error_count", additiveRole()] as const),
             Object.freeze(["error_rate", ratioRole("error_count", "executions")] as const),
           ]),
-        })
-        .untyped();
+        },
+      ).untyped();
 
       out = sortBySpecs(out, [desc(sortMetric), ...groupCols.map((c) => asc(c))]);
       if (limit !== undefined) out = out.limit(limit).untyped();
@@ -917,7 +919,7 @@ export const slowQueries: <
     const explicitDateCol = opts.eventDate !== undefined ? ident(opts.eventDate) : undefined;
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "ops.slowQueries", undefined, { serverOnly: true });
+      requireFrame(frame, "ops.slowQueries");
       const timeCol = resolveTimeCol(frame, opts.time, "event_time");
       const userCol = resolveSingleEntityCol(frame, opts.user, "user");
 
@@ -1038,7 +1040,7 @@ export const fullScanQueries: <
     const explicitDateCol = opts.eventDate !== undefined ? ident(opts.eventDate) : undefined;
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "ops.fullScanQueries", undefined, { serverOnly: true });
+      requireFrame(frame, "ops.fullScanQueries");
       const timeCol = resolveTimeCol(frame, opts.time, "event_time");
       const userCol = resolveSingleEntityCol(frame, opts.user, "user");
 
@@ -1091,14 +1093,14 @@ export const fullScanQueries: <
         })
         .untyped()
         .filter((r) => r["selectivity"]!.cast(t.Float64).le(maxSelectivity))
-        .untyped()
-        .withRoles({
-          measures: Object.freeze([
-            Object.freeze(["selectivity", nonAdditiveRole("Query selectivity ratio cannot be summed or averaged.")] as const),
-            Object.freeze(["scan_ratio", nonAdditiveRole("Query scan amplification ratio cannot be summed or averaged.")] as const),
-          ]),
-        })
         .untyped();
+
+      out = withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze(["selectivity", nonAdditiveRole("Query selectivity ratio cannot be summed or averaged.")] as const),
+          Object.freeze(["scan_ratio", nonAdditiveRole("Query scan amplification ratio cannot be summed or averaged.")] as const),
+        ]),
+      }).untyped();
 
       out = sortBySpecs(out, [desc("read_rows"), desc("query_duration_ms"), asc("query_id")]);
       if (limit !== undefined) out = out.limit(limit).untyped();
@@ -1150,7 +1152,7 @@ export const partHealth: <
     const partTypeCol = ident(opts.partTypeCol ?? "part_type");
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "ops.partHealth", undefined, { serverOnly: true });
+      requireFrame(frame, "ops.partHealth");
       requireCol(frame, dbCol, { caller: "ops.partHealth", label: "databaseCol" });
       requireCol(frame, tblCol, { caller: "ops.partHealth", label: "tableCol" });
       requireCol(frame, activeCol, { caller: "ops.partHealth", label: "activeCol" });
@@ -1196,20 +1198,18 @@ export const partHealth: <
         cur = cur.filter((r) => r["part_explosion_warning"]!).untyped();
       }
 
-      let out = cur
-        .withRoles({
-          measures: Object.freeze([
-            Object.freeze(["active_parts", additiveRole()] as const),
-            Object.freeze(["total_rows", additiveRole()] as const),
-            Object.freeze(["bytes_on_disk", additiveRole()] as const),
-            Object.freeze(["uncompressed_bytes", additiveRole()] as const),
-            Object.freeze(["compact_parts", additiveRole()] as const),
-            Object.freeze(["wide_parts", additiveRole()] as const),
-            Object.freeze(["compression_ratio", nonAdditiveRole("Compression ratio cannot be summed or averaged across tables.")] as const),
-            Object.freeze(["avg_rows_per_part", ratioRole("total_rows", "active_parts")] as const),
-          ]),
-        })
-        .untyped();
+      let out = withOptionalRoles(cur, {
+        measures: Object.freeze([
+          Object.freeze(["active_parts", additiveRole()] as const),
+          Object.freeze(["total_rows", additiveRole()] as const),
+          Object.freeze(["bytes_on_disk", additiveRole()] as const),
+          Object.freeze(["uncompressed_bytes", additiveRole()] as const),
+          Object.freeze(["compact_parts", additiveRole()] as const),
+          Object.freeze(["wide_parts", additiveRole()] as const),
+          Object.freeze(["compression_ratio", nonAdditiveRole("Compression ratio cannot be summed or averaged across tables.")] as const),
+          Object.freeze(["avg_rows_per_part", ratioRole("total_rows", "active_parts")] as const),
+        ]),
+      }).untyped();
 
       out = sortBySpecs(out, [desc("active_parts"), desc("bytes_on_disk"), asc(dbCol), asc(tblCol)]);
       if (limit !== undefined) out = out.limit(limit).untyped();
@@ -1261,7 +1261,7 @@ export const columnCompression: <
     const explicitUncompCol = opts.uncompressedBytesCol !== undefined ? ident(opts.uncompressedBytesCol) : undefined;
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "ops.columnCompression", undefined, { serverOnly: true });
+      requireFrame(frame, "ops.columnCompression");
       const colNames = new Set(frameColsOf(frame).map((c) => c.name));
       const isPartsColumns =
         colNames.has("column_data_compressed_bytes") &&
@@ -1324,16 +1324,14 @@ export const columnCompression: <
         out = out.filter((r) => r["data_compressed_bytes"]!.cast(t.Float64).ge(minBytes)).untyped();
       }
 
-      out = out
-        .withRoles({
-          measures: Object.freeze([
-            Object.freeze(["data_compressed_bytes", additiveRole()] as const),
-            Object.freeze(["data_uncompressed_bytes", additiveRole()] as const),
-            Object.freeze(["compression_ratio", nonAdditiveRole("Column compression ratio cannot be summed or averaged.")] as const),
-            Object.freeze(["pct_of_table_bytes", nonAdditiveRole("Table storage share cannot be summed across tables.")] as const),
-          ]),
-        })
-        .untyped();
+      out = withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze(["data_compressed_bytes", additiveRole()] as const),
+          Object.freeze(["data_uncompressed_bytes", additiveRole()] as const),
+          Object.freeze(["compression_ratio", nonAdditiveRole("Column compression ratio cannot be summed or averaged.")] as const),
+          Object.freeze(["pct_of_table_bytes", nonAdditiveRole("Table storage share cannot be summed across tables.")] as const),
+        ]),
+      }).untyped();
 
       out = sortBySpecs(out, [desc("data_compressed_bytes"), asc(dbCol), asc(tblCol), asc(nameCol)]);
       if (limit !== undefined) out = out.limit(limit).untyped();
@@ -1391,7 +1389,7 @@ export const stuckMutations: <
     const failCol = ident(opts.latestFailReasonCol ?? "latest_fail_reason");
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "ops.stuckMutations", undefined, { serverOnly: true });
+      requireFrame(frame, "ops.stuckMutations");
       const createCol = resolveTimeCol(frame, opts.createTimeCol, "create_time");
       requireCol(frame, dbCol, { caller: "ops.stuckMutations", label: "databaseCol" });
       requireCol(frame, tblCol, { caller: "ops.stuckMutations", label: "tableCol" });
@@ -1427,13 +1425,11 @@ export const stuckMutations: <
         out = out.filter((r) => r["age_seconds"]!.cast(t.Float64).ge(minAgeSeconds)).untyped();
       }
 
-      out = out
-        .withRoles({
-          measures: Object.freeze([
-            Object.freeze(["age_seconds", nonAdditiveRole("Mutation elapsed age cannot be summed across mutations.")] as const),
-          ]),
-        })
-        .untyped();
+      out = withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze(["age_seconds", nonAdditiveRole("Mutation elapsed age cannot be summed across mutations.")] as const),
+        ]),
+      }).untyped();
 
       out = sortBySpecs(out, [desc("parts_to_do"), desc("age_seconds"), asc("database"), asc("table"), asc("mutation_id")]);
       if (limit !== undefined) out = out.limit(limit).untyped();
@@ -1495,7 +1491,7 @@ export const activeMerges: <
     const isMutCol = ident(opts.isMutationCol ?? "is_mutation");
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "ops.activeMerges", undefined, { serverOnly: true });
+      requireFrame(frame, "ops.activeMerges");
       requireCol(frame, dbCol, { caller: "ops.activeMerges", label: "databaseCol" });
       requireCol(frame, tblCol, { caller: "ops.activeMerges", label: "tableCol" });
       requireCol(frame, elapsedCol, { numeric: true, caller: "ops.activeMerges", label: "elapsedCol" });
@@ -1530,14 +1526,14 @@ export const activeMerges: <
           memory_usage: r[memCol]!,
           is_mutation: r[isMutCol]!,
         }))
-        .untyped()
-        .withRoles({
-          measures: Object.freeze([
-            Object.freeze(["elapsed", nonAdditiveRole("Merge elapsed wall-clock seconds cannot be summed.")] as const),
-            Object.freeze(["progress", nonAdditiveRole("Merge completion fraction cannot be summed or averaged.")] as const),
-          ]),
-        })
         .untyped();
+
+      out = withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze(["elapsed", nonAdditiveRole("Merge elapsed wall-clock seconds cannot be summed.")] as const),
+          Object.freeze(["progress", nonAdditiveRole("Merge completion fraction cannot be summed or averaged.")] as const),
+        ]),
+      }).untyped();
 
       out = sortBySpecs(out, [desc("elapsed"), desc("total_size_bytes_compressed"), asc("database"), asc("table")]);
       if (limit !== undefined) out = out.limit(limit).untyped();

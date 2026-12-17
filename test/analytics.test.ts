@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, ChdfError, loadPlan, planHash, rollup, t, tableRef, toLocal, type ColType, type CountCol, type Frame, type TBool, type TFloat, type TStr, type TTime } from "../src/index.ts";
+import { canonicalize, ChdfError, connect, loadPlan, planHash, rollup, t, tableRef, toLocal, type ColType, type CountCol, type Frame, type Table, type TBool, type TFloat, type TStr, type TTime } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import {
   abTest,
@@ -796,25 +796,23 @@ test("§5.6, L1 [fixture]: packs/analytics enforces strict takes() allowlists, f
     }),
   );
   const badFrames: unknown[] = [undefined, null, 0, 42, "events", {}, []];
-  const frameFns = [
-    funnel({ steps: ["view", "buy"], window: "1h" }),
+  const funnelFn = funnel({ steps: ["view", "buy"], window: "1h" });
+  const localEnabledFns = [
     retention({ periods: 3 }),
     sessionize({ gap: "30m" }),
     dauMau(),
     abTest(),
   ];
-  for (const fn of frameFns) {
+  for (const fn of [funnelFn, ...localEnabledFns]) {
     for (const bad of badFrames) {
       expectErr(() => (fn as (f: unknown) => unknown)(bad), "E-TYPE", /Frame/);
     }
-    expectErr(() => (fn as (f: unknown) => unknown)(localFrame), "E-UNSUPPORTED-LOCAL", /LocalFrame/);
   }
+  expectErr(() => (funnelFn as (f: unknown) => unknown)(localFrame), "E-UNSUPPORTED-LOCAL", /LocalFrame/);
   for (const bad of badFrames) {
     expectErr(() => attribution(bad as never, convsTbl), "E-TYPE", /Frame/);
     expectErr(() => attribution(touchesTbl, bad as never), "E-TYPE", /Frame/);
   }
-  expectErr(() => attribution(localFrame as never, convsTbl), "E-UNSUPPORTED-LOCAL", /LocalFrame/);
-  expectErr(() => attribution(touchesTbl, localFrame as never), "E-UNSUPPORTED-LOCAL", /LocalFrame/);
 
   // 6. Fuzz inputs across all 7 exports: zero raw TypeError / RangeError / ReferenceError ever!
   const fuzzVals: unknown[] = [null, undefined, 0, -1, NaN, Infinity, "", "bad", true, false, [], {}, { unknownKey: 1 }];
@@ -1354,4 +1352,96 @@ test("§5.6 [fixture]: packs/analytics static output schemas for funnel, retenti
   const _badAbCont = (): unknown => abCont.c.conversions;
   assert.equal(typeof _badAbCont, "function");
 });
+
+function assertAnalyticsParity(remoteTbl: Table, localTbl: Table, label: string): void {
+  assert.deepEqual(
+    localTbl.columns.map((c) => c.name),
+    remoteTbl.columns.map((c) => c.name),
+    `${label}: column names mismatch`,
+  );
+  assert.equal(localTbl.numRows, remoteTbl.numRows, `${label}: row count mismatch`);
+  for (let r = 0; r < remoteTbl.numRows; r++) {
+    for (const col of remoteTbl.columns) {
+      const rv = remoteTbl.col(col.name).get(r);
+      const lv = localTbl.col(col.name).get(r);
+      if (rv === null || lv === null) {
+        assert.equal(lv, rv, `${label} row ${r} col ${col.name}`);
+      } else if (typeof rv === "number" && typeof lv === "number") {
+        assert.ok(Math.abs(lv - rv) <= 1e-6 * Math.max(1, Math.abs(rv)), `${label} row ${r} col ${col.name}: ${lv} vs ${rv}`);
+      } else if (typeof (rv as { toISOString?: () => string }).toISOString === "function") {
+        assert.equal(
+          (lv as { toISOString?: () => string }).toISOString?.(),
+          (rv as { toISOString: () => string }).toISOString(),
+          `${label} row ${r} col ${col.name}`,
+        );
+      } else {
+        assert.equal(lv, rv, `${label} row ${r} col ${col.name}`);
+      }
+    }
+  }
+}
+
+test("§5.6, §5.7, L9 [fixture]: analytics.retention, sessionize, dauMau, attribution, and abTest produce identical results on toLocal() and ClickHouse (while funnel stays serverOnly)", async () => {
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const [retData, sessData, activeData, touchesData, convsData, abData] = await Promise.all([
+      conn.attach(retEvents).collect(),
+      conn.attach(sessEvents).collect(),
+      conn.attach(activeEvents).collect(),
+      conn.attach(touchesTbl).collect(),
+      conn.attach(convsTbl).collect(),
+      conn.attach(abTbl).collect(),
+    ]);
+
+    const retLoc = toLocal(retData) as never as typeof retEvents;
+    assertAnalyticsParity(
+      await conn.attach(retEvents.pipe(retention({ periods: 3, by: "plan" }))).collect(),
+      retLoc.pipe(retention({ periods: 3, by: "plan" })).collect() as unknown as Table,
+      "analytics.retention",
+    );
+
+    const sessLoc = toLocal(sessData) as never as typeof sessEvents;
+    assertAnalyticsParity(
+      await conn.attach(sessEvents.pipe(sessionize({ gap: "30m" })).sortBy("user_id", "timestamp", "event")).collect(),
+      sessLoc.pipe(sessionize({ gap: "30m" })).sortBy("user_id", "timestamp", "event").collect() as unknown as Table,
+      "analytics.sessionize(raw)",
+    );
+    assertAnalyticsParity(
+      await conn.attach(sessEvents.pipe(sessionize({ gap: "30m", summarize: true }))).collect(),
+      sessLoc.pipe(sessionize({ gap: "30m", summarize: true })).collect() as unknown as Table,
+      "analytics.sessionize(summarize)",
+    );
+
+    const activeLoc = toLocal(activeData) as never as typeof activeEvents;
+    assertAnalyticsParity(
+      await conn.attach(activeEvents.pipe(dauMau({ by: "platform" }))).collect(),
+      activeLoc.pipe(dauMau({ by: "platform" })).collect() as unknown as Table,
+      "analytics.dauMau",
+    );
+
+    for (const model of ["last_touch", "first_touch", "time_decay"] as const) {
+      const opts = { model, halfLife: "1d", by: "region", value: "revenue" } as const;
+      assertAnalyticsParity(
+        await conn.attach(attribution(touchesTbl, convsTbl, opts)).collect(),
+        attribution(toLocal(touchesData) as never, toLocal(convsData) as never, opts).collect() as unknown as Table,
+        `analytics.attribution(${model})`,
+      );
+    }
+
+    const abLoc = toLocal(abData) as never as typeof abTbl;
+    assertAnalyticsParity(
+      await conn.attach(abTbl.pipe(abTest({ variant: "variant" }))).collect(),
+      abLoc.pipe(abTest({ variant: "variant" })).collect() as unknown as Table,
+      "analytics.abTest(proportion)",
+    );
+    assertAnalyticsParity(
+      await conn.attach(abTbl.pipe(abTest({ variant: "variant", metric: "spend" }))).collect(),
+      abLoc.pipe(abTest({ variant: "variant", metric: "spend" })).collect() as unknown as Table,
+      "analytics.abTest(continuous)",
+    );
+  } finally {
+    await conn.disconnect();
+  }
+});
+
 

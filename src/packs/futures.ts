@@ -46,7 +46,7 @@ import { ascSpec, descSpec, literal, ranking, when as whenImpl } from "../expr.t
 import { takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { requireCol, requireFrame, requirePrefix } from "./_cols.ts";
-import { INV_SQRT_2, asFloatExpr, byListOf } from "./_shared.ts";
+import { INV_SQRT_2, asFloatExpr, byListOf, safeRoles, withOptionalRoles } from "./_shared.ts";
 import type {
   PackAssign,
   PackFloatExpr,
@@ -757,7 +757,7 @@ export const continuousReturns: <
     const sWipeout = "__fut_cr_wipeout";
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "futures.continuousReturns", undefined, { serverOnly: true });
+      requireFrame(frame, "futures.continuousReturns");
       requireCol(frame, closeCol, { numeric: true, caller: "futures.continuousReturns", label: "close" });
       requireCol(frame, contractCol, { caller: "futures.continuousReturns", label: "contract" });
       if (prevContractCloseCol !== undefined) requireCol(frame, prevContractCloseCol, { numeric: true, caller: "futures.continuousReturns", label: "prevContractClose" });
@@ -767,7 +767,7 @@ export const continuousReturns: <
         ...(byList.length > 0 ? { by: byList } : {}),
         ...(orderSpec !== undefined ? { orderBy: orderSpec } : {}),
       };
-      const inheritedBy = byList.length > 0 ? byList : (frame.roles().roles.entityKeys ?? []);
+      const inheritedBy = byList.length > 0 ? byList : (safeRoles(frame)?.roles.entityKeys ?? []);
       const carryBy = inheritedBy.includes(contractCol) ? inheritedBy : [...inheritedBy, contractCol];
       const lastOpts = orderSpec !== undefined ? { orderBy: orderSpec } : undefined;
       const carryScope = {
@@ -1495,7 +1495,7 @@ export const cheapestToDeliver: <
     const sRank = "__fut_ctd_rank";
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "futures.cheapestToDeliver", undefined, { serverOnly: true });
+      requireFrame(frame, "futures.cheapestToDeliver");
       requireCol(frame, contractCol, { caller: "futures.cheapestToDeliver", label: "contract" });
       if (dateCol !== undefined) requireCol(frame, dateCol, { caller: "futures.cheapestToDeliver", label: "date" });
       requireCol(frame, bondIdCol, { caller: "futures.cheapestToDeliver", label: "bondId" });
@@ -1514,14 +1514,16 @@ export const cheapestToDeliver: <
 
       let u: Frame<DynamicSchema> = frame.untyped();
       if (dateCol !== undefined) {
-        const cur = u.roles();
-        const existingEt = cur.roles.eventTime;
-        if (existingEt === undefined || (existingEt === dateCol && cur.inferred.includes("eventTime"))) {
-          u = u.withRoles({ eventTime: dateCol }).untyped();
+        const cur = safeRoles(u);
+        if (cur !== undefined) {
+          const existingEt = cur.roles.eventTime;
+          if (existingEt === undefined || (existingEt === dateCol && cur.inferred.includes("eventTime"))) {
+            u = withOptionalRoles(u, { eventTime: dateCol }).untyped();
+          }
         }
       }
       const rankKeys = [...new Set([...partKeys, bondIdCol])];
-      u = u.withRoles({ entityKeys: rankKeys, uniqueKeys: true }).untyped();
+      u = withOptionalRoles(u, { entityKeys: rankKeys, uniqueKeys: true }).untyped();
 
       let out: Frame<DynamicSchema> = u
         .assign((r) => {
@@ -1562,10 +1564,10 @@ export const cheapestToDeliver: <
         .drop(sRank as never)
         .untyped();
 
-      if (dateCol !== undefined && dateCol !== contractCol && out.roles().roles.eventTime === dateCol) {
-        out = out.withRoles({ entityKeys: [contractCol], eventTime: dateCol, uniqueOrder: true }).untyped();
+      if (dateCol !== undefined && dateCol !== contractCol && safeRoles(out)?.roles.eventTime === dateCol) {
+        out = withOptionalRoles(out, { entityKeys: [contractCol], eventTime: dateCol, uniqueOrder: true }).untyped();
       } else {
-        out = out.withRoles({ entityKeys: partKeys, uniqueKeys: true }).untyped();
+        out = withOptionalRoles(out, { entityKeys: partKeys, uniqueKeys: true }).untyped();
       }
 
       return out.typed<CheapestToDeliverSchema<S, Dv01>>();

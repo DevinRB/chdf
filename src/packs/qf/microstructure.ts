@@ -61,8 +61,8 @@ export const executionVsMid: <
     quotes: R,
     opts: ExecutionVsMidOptions<On, RS, P, B, A> = {},
   ): Frame<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>> => {
-    requireFrame(trades, "qf.executionVsMid", "trades", { serverOnly: true });
-    requireFrame(quotes, "qf.executionVsMid", "quotes", { serverOnly: true });
+    requireFrame(trades, "qf.executionVsMid", "trades");
+    requireFrame(quotes, "qf.executionVsMid", "quotes");
     const on = opts.on ?? "sym";
     const time = opts.time ?? ["ts", "ts"];
     const priceCol = ident(opts.price ?? "px");

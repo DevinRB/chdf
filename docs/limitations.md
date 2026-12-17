@@ -47,6 +47,7 @@ For architectural rationale and milestone decisions, see [`decisions/`](../decis
 - **`ewm()` with time `halflife` over a `Date` column** — Halflife durations in time require sub-day timestamp precision (`DateTime` / `DateTime64`), not whole-day `Date`.
   - **Workaround:** Cast the `Date` column to `DateTime` (`toDateTime()`) or use a tick/row-based halflife.
   - **Site:** <code>src/expr.ts :: ewm() with a halflife in time over a Date</code>
+  - **Site:** <code>src/local.ts :: ewm() with a halflife in time over a Date</code>
 
 ---
 
