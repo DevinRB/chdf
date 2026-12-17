@@ -7624,3 +7624,313 @@ test("§4.2, §4.6, §8.1, §8.3, §8.5, S25, L8, L9 [fixture]: live pull, nomin
     db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
   }
 });
+
+test("S15, S16, S27 [fixture]: (#529) safe temporal casts handle zones, pre-1970 Date32, NULLs, cast_keep_nullable, zero schemaDrift over RowBinary/ArrowStream, and Code 395 range guards", async () => {
+  const dbName = "e_529_casts";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  db.exec(`
+    CREATE TABLE ${dbName}.t (
+      id Int32,
+      d Date,
+      d32 Date32,
+      nd Nullable(Date),
+      nd32 Nullable(Date32),
+      ts_utc DateTime('UTC'),
+      ts_ny DateTime64(3, 'America/New_York'),
+      nts_ny Nullable(DateTime64(3, 'America/New_York')),
+      ts_p0 DateTime64(0, 'UTC'),
+      ts_p6 DateTime64(6, 'Asia/Tokyo'),
+      ts_unz DateTime,
+      ts64_unz DateTime64(3)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO ${dbName}.t VALUES
+      (1, '1970-01-01', '1969-12-31', '1970-01-01', '1900-01-01', '2026-07-01 12:34:56', '2026-03-08 04:30:00.123', '2026-03-07 23:59:59.999', '1970-01-01 00:00:00', '2026-01-01 00:00:00.123456', '2024-02-29 12:00:00', '2024-02-29 12:00:00.500'),
+      (2, '2024-02-29', '2107-01-01', NULL,         NULL,         '1970-01-01 00:00:00', '2026-03-07 23:59:59.999', NULL,                      '2026-06-15 23:59:59', '1969-12-31 23:59:59.123456', '2026-06-01 00:00:00', '2026-06-01 00:00:00.250'),
+      (3, '2026-12-31', '2262-01-01', '2026-12-31', '2026-03-15', '2026-03-08 05:00:00', '1969-12-31 23:59:59.500', '1969-12-31 23:59:59.500', '2026-12-31 23:59:59', '2026-11-01 01:02:03.654321', '2026-12-31 06:07:08', '2026-12-31 06:07:08.999')
+  `);
+  db.exec(`
+    CREATE TABLE ${dbName}.oor (
+      id Int32,
+      d Date,
+      nd Nullable(Date),
+      d32 Date32,
+      nd32 Nullable(Date32),
+      ts3 DateTime64(3, 'UTC'),
+      ts0 DateTime64(0, 'UTC')
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO ${dbName}.oor VALUES
+      (1, '2026-01-01', NULL,         '2026-01-01', NULL,         '2026-01-01 00:00:00.000', '2026-01-01 00:00:00'),
+      (2, '2140-01-01', '2140-01-01', '2290-01-01', '2290-01-01', '2280-01-01 00:00:00.000', '2200-01-01 00:00:00')
+  `);
+  try {
+    const snap = pull(db, [dbName], { pulledAt: "2026-12-04T00:00:00Z", stats: false });
+    for (const codec of ["row_binary", "arrow_uncompressed"] as const) {
+      const conn = buildConnection(snap, defaultCapabilities({ codec }), db.transport());
+      try {
+        const tbl = (conn.db as any)[dbName].t;
+        const res = await tbl
+          .select((r: any) => ({
+            id: r.id,
+            d_d32: r.d.cast(t.Date32),
+            nd_d32: r.nd.cast(t.Date32),
+            ts_d32: r.ts_utc.cast(t.Date32),
+            tsny_d32: r.ts_ny.cast(t.Date32),
+            ntsny_d32: r.nts_ny.cast(t.Date32),
+            tsp6_d32: r.ts_p6.cast(t.Date32),
+            d_dt_ny: r.d.cast(t.DateTime("America/New_York")),
+            d_dt64_tyo: r.d.cast(t.DateTime64(3, "Asia/Tokyo")),
+            nd_dt64: r.nd.cast(t.DateTime64(3, "UTC")),
+            d32_dt64_ny: r.d32.cast(t.DateTime64(6, "America/New_York")),
+            nd32_dt64_9: r.nd32.cast(t.DateTime64(9, "UTC")),
+            ts_dt64: r.ts_utc.cast(t.DateTime64(3, "America/New_York")),
+            tsny_dt64: r.ts_ny.cast(t.DateTime64(6, "UTC")),
+            tsp0_dt: r.ts_p0.cast(t.DateTime("America/New_York")),
+          }))
+          .sortBy("id")
+          .collect();
+        assert.equal(res.meta.schemaDrift, undefined, `${codec} zoned/date temporal casts must have zero schemaDrift`);
+        const unzRes = await tbl
+          .select((r: any) => ({
+            id: r.id,
+            unz_dt64: r.ts_unz.cast(t.DateTime64(3)),
+            unz64_dt64: r.ts64_unz.cast(t.DateTime64(6)),
+          }))
+          .sortBy("id")
+          .collect();
+        if (codec === "row_binary") assert.equal(unzRes.meta.schemaDrift, undefined, "row_binary unzoned DateTime64 casts must have zero schemaDrift");
+        const rows = [...res.rows()] as Record<string, any>[];
+        const unzRows = [...unzRes.rows()] as Record<string, any>[];
+        assert.equal(rows[0]!.d_d32.toISOString(), "1970-01-01", codec);
+        assert.equal(rows[0]!.d_dt_ny.toISOString(), "1970-01-01T05:00:00Z", codec);
+        assert.equal(rows[0]!.d_dt64_tyo.toISOString(), "1969-12-31T15:00:00.000Z", codec);
+        assert.equal(rows[0]!.d32_dt64_ny.toISOString(), "1969-12-31T05:00:00.000000Z", codec);
+        assert.equal(rows[0]!.nd32_dt64_9.toISOString(), "1900-01-01T00:00:00.000000000Z", codec);
+        assert.equal(rows[0]!.tsny_d32.toISOString(), "2026-03-08", codec);
+        assert.equal(rows[0]!.ntsny_d32.toISOString(), "2026-03-07", codec);
+        assert.equal(rows[0]!.tsp6_d32.toISOString(), "2026-01-01", codec);
+        assert.equal(unzRows[0]!.unz64_dt64.toISOString(), "2024-02-29T12:00:00.500000Z", codec);
+        assert.equal(rows[1]!.nd_d32, null, codec);
+        assert.equal(rows[1]!.ntsny_d32, null, codec);
+        assert.equal(rows[1]!.nd_dt64, null, codec);
+        assert.equal(rows[1]!.nd32_dt64_9, null, codec);
+        assert.equal(rows[1]!.tsny_d32.toISOString(), "2026-03-07", codec);
+        assert.equal(rows[1]!.tsp6_d32.toISOString(), "1969-12-31", codec);
+        assert.equal(rows[2]!.tsny_d32.toISOString(), "1969-12-31", codec);
+
+        // Null-only filtered rows skip out-of-range throwIf guards cleanly.
+        const oorTbl = (conn.db as any)[dbName].oor;
+        const safeNull = await oorTbl
+          .filter((r: any) => r.id.eq(1))
+          .select((r: any) => ({
+            id: r.id,
+            nd_dt: r.nd.cast(t.DateTime("UTC")),
+            nd32_dt9: r.nd32.cast(t.DateTime64(9, "UTC")),
+            d_dt: r.d.cast(t.DateTime("UTC")),
+            d32_dt9: r.d32.cast(t.DateTime64(9, "UTC")),
+            ts3_dt9: r.ts3.cast(t.DateTime64(9, "UTC")),
+            ts0_dt: r.ts0.cast(t.DateTime("UTC")),
+          }))
+          .collect();
+        assert.equal(safeNull.meta.schemaDrift, undefined, `${codec} safe range must have zero schemaDrift`);
+        const nr = [...safeNull.rows()][0] as Record<string, any>;
+        assert.equal(nr.nd_dt, null);
+        assert.equal(nr.nd32_dt9, null);
+        assert.equal(nr.d_dt.toISOString(), "2026-01-01T00:00:00Z");
+        assert.equal(nr.ts3_dt9.toISOString(), "2026-01-01T00:00:00.000000000Z");
+      } finally {
+        await conn.disconnect();
+      }
+    }
+
+    // Out-of-range rows fail loudly (Code 395 / E-SERVER) under both cast_keep_nullable = 0 and 1.
+    const oorRef = tableRef(dbName, "oor", {
+      id: t.Int32,
+      d: t.Date,
+      nd: t.Nullable(t.Date),
+      d32: t.Date32,
+      nd32: t.Nullable(t.Date32),
+      ts3: t.DateTime64(3, "UTC"),
+      ts0: t.DateTime64(0, "UTC"),
+    });
+    const earlyRef = tableRef(dbName, "t", { id: t.Int32, d: t.Date });
+    for (const keep of both) {
+      assert.throws(() => db.run(earlyRef.filter((r) => r.id.eq(1)).select((r) => ({ x: r.d.cast(t.DateTime("Asia/Tokyo")) })), { cast_keep_nullable: keep }), /Code: 395|out of range/i);
+      for (const exprFn of [
+        (r: any) => r.d.cast(t.DateTime("UTC")),
+        (r: any) => r.nd.cast(t.DateTime("UTC")),
+        (r: any) => r.d32.cast(t.DateTime64(9, "UTC")),
+        (r: any) => r.nd32.cast(t.DateTime64(9, "UTC")),
+        (r: any) => r.ts3.cast(t.DateTime64(9, "UTC")),
+        (r: any) => r.ts0.cast(t.DateTime("UTC")),
+      ]) {
+        assert.throws(() => db.run(oorRef.select((r) => ({ x: exprFn(r) })), { cast_keep_nullable: keep }), /Code: 395|out of range/i);
+      }
+      // Invariant across session_timezone and cast_keep_nullable: Date('1970-01-01') -> DateTime64(3, 'Asia/Tokyo') and unzoned upcasts.
+      const refTbl = tableRef(dbName, "t", {
+        id: t.Int32,
+        d: t.Date,
+        d32: t.Date32,
+        nd: t.Nullable(t.Date),
+        nd32: t.Nullable(t.Date32),
+        ts_utc: t.DateTime("UTC"),
+        ts_ny: t.DateTime64(3, "America/New_York"),
+        nts_ny: t.Nullable(t.DateTime64(3, "America/New_York")),
+        ts_p0: t.DateTime64(0, "UTC"),
+        ts_p6: t.DateTime64(6, "Asia/Tokyo"),
+        ts_unz: t.DateTime(),
+        ts64_unz: t.DateTime64(3),
+      });
+      const q = refTbl.filter((r) => r.id.eq(1)).select((r) => ({
+        s1: r.d.cast(t.DateTime64(3, "Asia/Tokyo")),
+        s2: r.ts_unz.cast(t.DateTime64(3)),
+      }));
+      const c = q.sql();
+      const got = db.query(`SELECT toString(toUnixTimestamp64Milli(s1)) AS ms1, toTypeName(s2) AS t2 FROM (${c.sql}) SETTINGS cast_keep_nullable = ${keep}`, wireParams(c), { session_timezone: "Asia/Tokyo" });
+      assert.deepEqual(got, [{ ms1: String(-9 * 3600 * 1000), t2: "DateTime64(3)" }]);
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
+test("S15, S16, S25, L8 [fixture]: (#529) startOfWeek/Month/Year, endOfQuarter/Year, addYears/Weeks, { tz } on addMonths/addDays, calendar dt.diff, zero schemaDrift, and MergeTree pruning", async () => {
+  const dbName = "e_529_cal";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  db.exec(`
+    CREATE TABLE ${dbName}.cal (
+      id Int32,
+      d Date,
+      d32 Date32,
+      nd32 Nullable(Date32),
+      ts_ny DateTime64(3, 'America/New_York'),
+      nts_utc Nullable(DateTime64(3, 'UTC')),
+      ts_unz DateTime,
+      ts64_unz DateTime64(3),
+      n Int32,
+      nn Nullable(Int32)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO ${dbName}.cal VALUES
+      (1, '1970-01-01', '1969-12-31', '2024-02-29', '2026-03-08 01:30:00.000', '2026-12-31 23:30:00.000', '2026-01-31 12:00:00', '2026-01-01 00:00:00.250', 1, -1),
+      (2, '2149-06-06', '2026-04-30', NULL,         '2026-11-01 01:30:00.500', NULL,                      '2024-02-29 23:59:59', '2026-06-30 15:00:00.750', -2, NULL),
+      (3, '2026-03-31', '2200-01-15', '1900-01-01', '1969-12-31 23:00:00.000', '2026-01-01 00:00:00.000', '2026-07-15 04:00:00', '2026-07-15 04:00:00.000', 0, 2)
+  `);
+  db.exec(`
+    CREATE TABLE ${dbName}.mt (
+      as_of_date Date32,
+      v Int32
+    ) ENGINE = MergeTree
+    PARTITION BY toYYYYMM(as_of_date)
+    ORDER BY as_of_date
+    SETTINGS index_granularity = 4
+  `);
+  db.exec(`INSERT INTO ${dbName}.mt SELECT addDays(toDate32('2025-01-01'), number * 3), number FROM numbers(240)`);
+
+  try {
+    const snap = pull(db, [dbName], { pulledAt: "2026-12-04T00:00:00Z", stats: false });
+    for (const codec of ["row_binary", "arrow_uncompressed"] as const) {
+      const conn = buildConnection(snap, defaultCapabilities({ codec }), db.transport());
+      try {
+        const cal = (conn.db as any)[dbName].cal;
+        const res = await cal
+          .select((r: any) => ({
+            id: r.id,
+            sow_d: r.d.startOfWeek(),
+            sow_d32: r.d32.startOfWeek(),
+            sow_nd32: r.nd32.startOfWeek(),
+            sow_ny: r.ts_ny.startOfWeek(),
+            sow_utc: r.ts_ny.startOfWeek({ tz: "UTC" }),
+            sow_unz: r.ts_unz.startOfWeek({ tz: "Asia/Tokyo" }),
+            som_d: r.d.startOfMonth(),
+            som_d32: r.d32.startOfMonth(),
+            som_ny: r.ts_ny.startOfMonth(),
+            soy_d: r.d.startOfYear(),
+            soy_d32: r.d32.startOfYear(),
+            soy_tok: r.nts_utc.startOfYear({ tz: "Asia/Tokyo" }),
+            eoq_d: r.d.endOfQuarter(),
+            eoq_d32: r.d32.endOfQuarter(),
+            eoq_ny: r.ts_ny.endOfQuarter({ tz: "UTC" }),
+            eoy_d: r.d.endOfYear(),
+            eoy_d32: r.d32.endOfYear(),
+            eoy_ny: r.ts_ny.endOfYear({ tz: "America/New_York" }),
+            am_unz: r.ts_unz.addMonths(1, { tz: "America/New_York" }),
+            ay_d: r.d.addYears(-1),
+            ay_nd32: r.nd32.addYears(r.nn),
+            ay_ny: r.ts_ny.addYears(1, { tz: "UTC" }),
+            aw_d32: r.d32.addWeeks(r.n),
+            diff_d_mo: r.d.dt.diff(r.d32, "mo"),
+            diff_d_q: r.d.dt.diff(r.nd32, "q"),
+            diff_d_y: r.d32.dt.diff(r.d, "y"),
+            diff_ts_mo: r.ts_ny.dt.diff(r.nts_utc, "mo", { tz: "America/New_York" }),
+            diff_ts_mo_rev: r.nts_utc.dt.diff(r.ts_ny, "mo", { tz: "America/New_York" }),
+            diff_unz_y: r.ts_unz.dt.diff(r.ts64_unz, "y", { tz: "Asia/Tokyo" }),
+          }))
+          .sortBy("id")
+          .collect();
+        assert.equal(res.meta.schemaDrift, undefined, `${codec} zoned/date calendar primitives must have zero schemaDrift`);
+        const unzRes = await cal
+          .select((r: any) => ({
+            id: r.id,
+            ad_unz: r.ts64_unz.addDays(r.n, { tz: "Asia/Tokyo" }),
+            aw_unz: r.ts64_unz.addWeeks(r.nn, { tz: "America/New_York" }),
+          }))
+          .sortBy("id")
+          .collect();
+        if (codec === "row_binary") assert.equal(unzRes.meta.schemaDrift, undefined, "row_binary unzoned calendar shifts must have zero schemaDrift");
+        const rows = [...res.rows()] as Record<string, any>[];
+        const unzRows = [...unzRes.rows()] as Record<string, any>[];
+        // Date('1970-01-01') ISO Monday is 1969-12-29 (no 1970-01-01 clamp); Date('2149-06-06') ends cleanly in 2149.
+        assert.equal(rows[0]!.sow_d.toISOString(), "1969-12-29", codec);
+        assert.equal(rows[0]!.som_d.toISOString(), "1970-01-01", codec);
+        assert.equal(rows[0]!.soy_d.toISOString(), "1970-01-01", codec);
+        assert.equal(rows[0]!.sow_d32.toISOString(), "1969-12-29", codec);
+        assert.equal(rows[0]!.som_d32.toISOString(), "1969-12-01", codec);
+        assert.equal(rows[0]!.soy_d32.toISOString(), "1969-01-01", codec);
+        assert.equal(rows[0]!.eoq_d32.toISOString(), "1969-12-31", codec);
+        assert.equal(rows[0]!.eoy_d32.toISOString(), "1969-12-31", codec);
+        assert.equal(rows[0]!.soy_tok.toISOString(), "2027-01-01", codec);
+        assert.equal(rows[0]!.diff_ts_mo, -rows[0]!.diff_ts_mo_rev, codec);
+        assert.equal(unzRows[0]!.ad_unz.toISOString(), "2026-01-02T00:00:00.250Z", codec);
+        assert.equal(unzRows[0]!.aw_unz.toISOString(), "2025-12-25T00:00:00.250Z", codec);
+        assert.equal(rows[1]!.eoq_d.toISOString(), "2149-06-30", codec);
+        assert.equal(rows[1]!.eoy_d.toISOString(), "2149-12-31", codec);
+        assert.equal(rows[1]!.ay_nd32, null, codec);
+        assert.equal(rows[1]!.diff_d_q, null, codec);
+      } finally {
+        await conn.disconnect();
+      }
+    }
+
+    // MergeTree EXPLAIN ESTIMATE pruning for RHS constant bounds across remaining calendar primitives.
+    const Mt = tableRef(dbName, "mt", { as_of_date: t.Date32, v: t.Int32 });
+    const est = (frame: { sql(): CompiledQuery }) => {
+      const c = frame.sql();
+      const [row] = db.query(`EXPLAIN ESTIMATE ${c.sql}`, wireParams(c));
+      return { parts: BigInt(row!["parts"]!), rows: BigInt(row!["rows"]!) };
+    };
+    const estAll = est(Mt);
+    const preds = [
+      ["startOfWeek", Mt.filter((r) => r.as_of_date.ge(lit("2026-04-15", t.Date32).startOfWeek()))],
+      ["startOfMonth", Mt.filter((r) => r.as_of_date.ge(lit("2026-04-15", t.Date32).startOfMonth()))],
+      ["startOfYear", Mt.filter((r) => r.as_of_date.ge(lit("2026-04-15", t.Date32).startOfYear()))],
+      ["endOfQuarter", Mt.filter((r) => r.as_of_date.ge(lit("2026-04-15", t.Date32).endOfQuarter()))],
+      ["endOfYear", Mt.filter((r) => r.as_of_date.ge(lit("2026-04-15", t.Date32).endOfYear()))],
+      ["addYears", Mt.filter((r) => r.as_of_date.ge(lit("2027-04-15", t.Date32).addYears(-1)))],
+      ["addWeeks", Mt.filter((r) => r.as_of_date.ge(lit("2026-04-15", t.Date32).addWeeks(-2)))],
+    ] as const;
+    for (const [label, q] of preds) {
+      const got = est(q);
+      assert.ok(got.parts < estAll.parts && got.rows < estAll.rows, `${label} should prune MergeTree parts/rows: ${got.parts}/${estAll.parts} parts, ${got.rows}/${estAll.rows} rows`);
+    }
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+

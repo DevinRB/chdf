@@ -8,7 +8,7 @@
   "E-LAW": "Provide evidence that proves the law, or pass { check: true } or { assume: true } to expect().",
   "E-VALUE": "Use one of the values allowed by the column's type.",
   "E-CAPABILITY": "Use a server or engine that supports this feature, or rewrite the query without it.",
-  "E-UNSUPPORTED-LOCAL": "Run this query on the server: local execution covers filter, select, drop, rename, assign, explode, distinct, sortBy, limit, limitBy, head, show, union, latestBy, pipe, tap, untyped, typed, info, describe, expect (unique/notNull/between/matches), agg, groupBy().agg(), over/cum/roll/shift windows, all 71 core built-ins, map.at, join/leftJoin (inner, left, full, semi, anti), and asofJoin.",
+  "E-UNSUPPORTED-LOCAL": "Run this query on the server: local execution covers filter, select, drop, rename, assign, explode, distinct, sortBy, limit, limitBy, head, show, union, latestBy, pipe, tap, untyped, typed, info, describe, expect (unique/notNull/between/matches), agg, groupBy().agg(), over/cum/roll/shift windows, all 78 core built-ins, map.at, join/leftJoin (inner, left, full, semi, anti), and asofJoin.",
   "E-UNBOUND": "Bind every required parameter with bind() before calling a terminal.",
   "E-PARAM": "Use each parameter consistently, place optional parameters only inside filter criteria, and bind only names the plan uses.",
   "E-OFFLINE": "Attach the frame to a connection, or compile it with sql() and run the SQL with any ClickHouse client.",

@@ -914,6 +914,13 @@ export type Builtin =
   | "addMonths"
   | "addDays"
   | "startOfQuarter"
+  | "startOfMonth"
+  | "startOfYear"
+  | "startOfWeek"
+  | "endOfQuarter"
+  | "endOfYear"
+  | "addYears"
+  | "addWeeks"
   | "round"
   | "floor"
   | "ceil"
@@ -929,18 +936,18 @@ export type Builtin =
   | "greatest"
   | "least";
 
-/** Fixed elapsed-time unit for `dt.diff`. */
-export type TimeDiffUnit = "ns" | "us" | "ms" | "s" | "m" | "h" | "d" | "w";
+/** Fixed elapsed-time or calendar unit for `dt.diff`. */
+export type TimeDiffUnit = "ns" | "us" | "ms" | "s" | "m" | "h" | "d" | "w" | "mo" | "q" | "y";
 
 /** What a built-in takes that is not an expression. Each is written only where it is given. */
 export interface BuiltinOptions {
   /** `dt.floor`, `dt.floorDate`: the step. */
   readonly every?: Duration;
-  /** `dt.floor`, `dt.parse`, `dt.format`, zoned date/time part extractors, and timestamp calendar helpers. */
+  /** `dt.floor`, `dt.parse`, `dt.format`, `dt.diff` (calendar units), zoned date/time part extractors, and timestamp calendar helpers. */
   readonly tz?: TzName;
   /** `plus` and `minus`. */
   readonly length?: Duration;
-  /** `dt.diff`: fixed elapsed-time unit. */
+  /** `dt.diff`: elapsed-time or calendar unit. */
   readonly unit?: TimeDiffUnit;
   /** `round`: decimal places (integer in [-30, 30]; omitted when 0). */
   readonly decimals?: number;
@@ -2134,21 +2141,39 @@ export interface TimeAccessors<T extends TDate | TTime, N extends boolean> {
   lastDayOfMonth(options?: { readonly tz?: string }): Expr<TDate, N>;
   /** True when the calendar date in `tz` or the column's zone is the last day of its month (S15). */
   isEndOfMonth(options?: { readonly tz?: string }): Expr<TBool, N>;
-  /** Shifts by `n` calendar months in the column's zone (`addMonths`, S15). */
-  addMonths(n: IntOffset): Expr<TTime, N>;
-  addMonths<N2 extends boolean>(n: IntOffset<N2>): Expr<TTime, Or<N, N2>>;
-  /** Shifts by `n` calendar days in the column's zone (`addDays`, S15). */
-  addDays(n: IntOffset): Expr<TTime, N>;
-  addDays<N2 extends boolean>(n: IntOffset<N2>): Expr<TTime, Or<N, N2>>;
+  /** Shifts by `n` calendar months in `tz` or the column's zone (`addMonths`, S15). */
+  addMonths(n: IntOffset, options?: { readonly tz?: string }): Expr<TTime, N>;
+  addMonths<N2 extends boolean>(n: IntOffset<N2>, options?: { readonly tz?: string }): Expr<TTime, Or<N, N2>>;
+  /** Shifts by `n` calendar days in `tz` or the column's zone (`addDays`, S15). */
+  addDays(n: IntOffset, options?: { readonly tz?: string }): Expr<TTime, N>;
+  addDays<N2 extends boolean>(n: IntOffset<N2>, options?: { readonly tz?: string }): Expr<TTime, Or<N, N2>>;
   /** First day of the calendar quarter in `tz` or the column's zone (`Date32`; requires a zone per S15). */
   startOfQuarter(options?: { readonly tz?: string }): Expr<TDate, N>;
+  /** First day of the calendar month in `tz` or the column's zone (`Date32`; requires a zone per S15). */
+  startOfMonth(options?: { readonly tz?: string }): Expr<TDate, N>;
+  /** First day of the calendar year in `tz` or the column's zone (`Date32`; requires a zone per S15). */
+  startOfYear(options?: { readonly tz?: string }): Expr<TDate, N>;
+  /** ISO Monday start of the calendar week in `tz` or the column's zone (`Date32`; requires a zone per S15). */
+  startOfWeek(options?: { readonly tz?: string }): Expr<TDate, N>;
+  /** Last day of the calendar quarter in `tz` or the column's zone (`Date32`; requires a zone per S15). */
+  endOfQuarter(options?: { readonly tz?: string }): Expr<TDate, N>;
+  /** Last day of the calendar year (Dec 31) in `tz` or the column's zone (`Date32`; requires a zone per S15). */
+  endOfYear(options?: { readonly tz?: string }): Expr<TDate, N>;
+  /** Shifts by `n` calendar years in `tz` or the column's zone (`addYears`, S15). */
+  addYears(n: IntOffset, options?: { readonly tz?: string }): Expr<TTime, N>;
+  addYears<N2 extends boolean>(n: IntOffset<N2>, options?: { readonly tz?: string }): Expr<TTime, Or<N, N2>>;
+  /** Shifts by `n` calendar weeks in `tz` or the column's zone (`addWeeks`, S15). */
+  addWeeks(n: IntOffset, options?: { readonly tz?: string }): Expr<TTime, N>;
+  addWeeks<N2 extends boolean>(n: IntOffset<N2>, options?: { readonly tz?: string }): Expr<TTime, Or<N, N2>>;
   readonly dt: {
     /** Truncates down to the start of a bucket. Day-or-coarser steps need `tz` unless the column has a zone (S15). */
     floor(every: DurationInput, options?: { readonly tz?: string }): Expr<TTime, N>;
     /**
-     * Elapsed time `this - other` as `Float64` in fixed `unit` (`"ns"` to `"w"`, decision 0107).
-     * Positive when `this` is later than `other`; NULL when either operand is NULL.
+     * Elapsed or calendar difference `this - other` as `Float64` in `unit` (`"ns"` to `"w"`, or `"mo"`, `"q"`, `"y"`).
+     * Calendar units support optional `tz` per S15; fixed units evaluate elapsed duration and reject `tz`.
      */
+    diff(other: Lit<T> | Placeholder<string>, unit: "mo" | "q" | "y", options?: { readonly tz?: string }): Expr<TFloat, N>;
+    diff<N2 extends boolean>(other: TimeBoundExpr<N2, T>, unit: "mo" | "q" | "y", options?: { readonly tz?: string }): Expr<TFloat, Or<N, N2>>;
     diff(other: Lit<T> | Placeholder<string>, unit: TimeDiffUnit): Expr<TFloat, N>;
     diff<N2 extends boolean>(other: TimeBoundExpr<N2, T>, unit: TimeDiffUnit): Expr<TFloat, Or<N, N2>>;
     /**
@@ -2200,14 +2225,30 @@ export interface DateAccessors<N extends boolean> extends Pick<TimeAccessors<TDa
   addDays<N2 extends boolean>(n: IntOffset<N2>): Expr<TDate, Or<N, N2>>;
   /** First day of the calendar quarter (`Date` for `Date`, `Date32` for `Date32`). */
   startOfQuarter(): Expr<TDate, N>;
+  /** First day of the calendar month (`Date` for `Date`, `Date32` for `Date32`). */
+  startOfMonth(): Expr<TDate, N>;
+  /** First day of the calendar year (`Date` for `Date`, `Date32` for `Date32`). */
+  startOfYear(): Expr<TDate, N>;
+  /** ISO Monday start of the calendar week (`Date32`). */
+  startOfWeek(): Expr<TDate, N>;
+  /** Last day of the calendar quarter (`Date32`). */
+  endOfQuarter(): Expr<TDate, N>;
+  /** Last day of the calendar year (`Date32`). */
+  endOfYear(): Expr<TDate, N>;
+  /** Shifts by `n` calendar years (`addYears`). */
+  addYears(n: IntOffset): Expr<TDate, N>;
+  addYears<N2 extends boolean>(n: IntOffset<N2>): Expr<TDate, Or<N, N2>>;
+  /** Shifts by `n` calendar weeks (`addWeeks`). */
+  addWeeks(n: IntOffset): Expr<TDate, N>;
+  addWeeks<N2 extends boolean>(n: IntOffset<N2>): Expr<TDate, Or<N, N2>>;
   readonly dt: {
     /** Floors over calendar dates from 1970-01-01 to the instant that date begins at in `tz` (UTC by default, decisions 0069 and 0085). */
     floor(every: DurationInput, options?: { readonly tz?: string }): Expr<TTime, N>;
     /** Date-preserving floor for whole-day or calendar durations anchored at `1970-01-01` (S16). */
     floorDate(every: DurationInput): Expr<TDate, N>;
-    /** Calendar difference `this - other` as `Float64` in days (`"d"`) or weeks (`"w"`, decision 0107). */
-    diff(other: Lit<TDate> | Placeholder<string>, unit: "d" | "w"): Expr<TFloat, N>;
-    diff<N2 extends boolean>(other: TimeBoundExpr<N2, TDate>, unit: "d" | "w"): Expr<TFloat, Or<N, N2>>;
+    /** Calendar difference `this - other` as `Float64` in days (`"d"`), weeks (`"w"`), months (`"mo"`), quarters (`"q"`), or years (`"y"`, decisions 0107, 0171). */
+    diff(other: Lit<TDate> | Placeholder<string>, unit: "d" | "w" | "mo" | "q" | "y"): Expr<TFloat, N>;
+    diff<N2 extends boolean>(other: TimeBoundExpr<N2, TDate>, unit: "d" | "w" | "mo" | "q" | "y"): Expr<TFloat, Or<N, N2>>;
     /** Calendar year (`UInt16`, e.g. 2025). */
     year(): Expr<TInt<16, false>, N>;
     /** Calendar month (`1–12`). */
@@ -2323,9 +2364,16 @@ export interface DynamicAccessors extends Omit<StringAccessors<boolean>, "dt">, 
   tupleAt(index: number): Expr<TAny, boolean>;
   lastDayOfMonth(options?: { readonly tz?: string }): Expr<TDate, boolean>;
   isEndOfMonth(options?: { readonly tz?: string }): Expr<TBool, boolean>;
-  addMonths(n: IntOffset<boolean>): Expr<TAny, boolean>;
-  addDays(n: IntOffset<boolean>): Expr<TAny, boolean>;
+  addMonths(n: IntOffset<boolean>, options?: { readonly tz?: string }): Expr<TAny, boolean>;
+  addDays(n: IntOffset<boolean>, options?: { readonly tz?: string }): Expr<TAny, boolean>;
   startOfQuarter(options?: { readonly tz?: string }): Expr<TDate, boolean>;
+  startOfMonth(options?: { readonly tz?: string }): Expr<TDate, boolean>;
+  startOfYear(options?: { readonly tz?: string }): Expr<TDate, boolean>;
+  startOfWeek(options?: { readonly tz?: string }): Expr<TDate, boolean>;
+  endOfQuarter(options?: { readonly tz?: string }): Expr<TDate, boolean>;
+  endOfYear(options?: { readonly tz?: string }): Expr<TDate, boolean>;
+  addYears(n: IntOffset<boolean>, options?: { readonly tz?: string }): Expr<TAny, boolean>;
+  addWeeks(n: IntOffset<boolean>, options?: { readonly tz?: string }): Expr<TAny, boolean>;
   readonly dt: TimeAccessors<TTime, boolean>["dt"] & Pick<DateAccessors<boolean>["dt"], "floorDate"> & StringAccessors<boolean>["dt"];
 }
 

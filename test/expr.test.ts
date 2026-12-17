@@ -587,6 +587,74 @@ test("§5.3, §5.4 [fixture]: argMax/argMin in expr formulas match fluent single
   assert.throws(() => quotes.agg({ bad: expr`argMin(val, tags)` }), (e: ChdfError) => e.code === "E-TYPE");
 });
 
+test("§5.4, S15 [fixture]: (#529) expr formulas for remaining calendar primitives, tz shifts, and calendar dt.diff match fluent builders", () => {
+  const cal = tableRef("market", "cal_expr_529", {
+    d: t.Date,
+    d32: t.Date32,
+    ts: t.DateTime64(3, "UTC"),
+    unz: t.DateTime(),
+    n: t.Int32,
+  });
+
+  assert.equal(
+    planHash(
+      cal
+        .select({
+          sowD: expr`startOfWeek(d)`,
+          somD: expr`startOfMonth(d)`,
+          soyD: expr`startOfYear(d)`,
+          eoqD: expr`endOfQuarter(d32)`,
+          eoyD: expr`endOfYear(d32)`,
+          ayD: expr`addYears(d, 1)`,
+          awD: expr`addWeeks(d32, n)`,
+          sowTz: expr`startOfWeek(ts, 'America/New_York')`,
+          somTz: expr`startOfMonth(unz, 'UTC')`,
+          soyTz: expr`startOfYear(ts)`,
+          eoqTz: expr`endOfQuarter(unz, 'UTC')`,
+          eoyTz: expr`endOfYear(ts, 'America/New_York')`,
+          amTz: expr`addMonths(unz, -1, 'UTC')`,
+          adTz: expr`addDays(ts, 5, 'America/New_York')`,
+          ayTz: expr`addYears(unz, 2, 'UTC')`,
+          awTz: expr`addWeeks(ts, -3, 'America/New_York')`,
+          diffMo: expr`dt.diff(d, d32, 'mo')`,
+          diffQTz: expr`dt.diff(unz, ts, 'q', 'UTC')`,
+        })
+        .toIR(),
+    ),
+    planHash(
+      cal
+        .select((r) => ({
+          sowD: r.d.startOfWeek(),
+          somD: r.d.startOfMonth(),
+          soyD: r.d.startOfYear(),
+          eoqD: r.d32.endOfQuarter(),
+          eoyD: r.d32.endOfYear(),
+          ayD: r.d.addYears(1),
+          awD: r.d32.addWeeks(r.n),
+          sowTz: r.ts.startOfWeek({ tz: "America/New_York" }),
+          somTz: r.unz.startOfMonth({ tz: "UTC" }),
+          soyTz: r.ts.startOfYear(),
+          eoqTz: r.unz.endOfQuarter({ tz: "UTC" }),
+          eoyTz: r.ts.endOfYear({ tz: "America/New_York" }),
+          amTz: r.unz.addMonths(-1, { tz: "UTC" }),
+          adTz: r.ts.addDays(5, { tz: "America/New_York" }),
+          ayTz: r.unz.addYears(2, { tz: "UTC" }),
+          awTz: r.ts.addWeeks(-3, { tz: "America/New_York" }),
+          diffMo: r.d.dt.diff(r.d32, "mo"),
+          diffQTz: r.unz.dt.diff(r.ts, "q", { tz: "UTC" }),
+        }))
+        .toIR(),
+    ),
+  );
+
+  assert.throws(() => cal.select({ bad: expr`addYears(unz, 1)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => cal.select({ bad: expr`startOfWeek(unz)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => cal.select({ bad: expr`endOfYear(d, 'UTC')` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => cal.select({ bad: expr`dt.diff(ts, d, 'mo')` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => cal.select({ bad: expr`dt.diff(ts, ts, 'h', 'UTC')` }), (e: ChdfError) => e.code === "E-TYPE");
+});
+
+
 
 
 

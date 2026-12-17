@@ -93,6 +93,13 @@ const CASES: Record<Builtin, BuiltinCase> = {
   addMonths: { build: (r) => r.ts.addMonths(-1), refSupported: true },
   addDays: { build: (r) => r.ts.addDays(7), refSupported: true },
   startOfQuarter: { build: (r) => r.ts.startOfQuarter({ tz: "UTC" }), refSupported: true },
+  startOfMonth: { build: (r) => r.ts.startOfMonth({ tz: "UTC" }), refSupported: true },
+  startOfYear: { build: (r) => r.ts.startOfYear({ tz: "UTC" }), refSupported: true },
+  startOfWeek: { build: (r) => r.ts.startOfWeek({ tz: "UTC" }), refSupported: true },
+  endOfQuarter: { build: (r) => r.ts.endOfQuarter({ tz: "UTC" }), refSupported: true },
+  endOfYear: { build: (r) => r.ts.endOfYear({ tz: "UTC" }), refSupported: true },
+  addYears: { build: (r) => r.ts.addYears(1, { tz: "UTC" }), refSupported: true },
+  addWeeks: { build: (r) => r.ts.addWeeks(-2, { tz: "UTC" }), refSupported: true },
   round: { build: (r) => r.x.round(2), refSupported: true },
   floor: { build: (r) => r.x.floor(), refSupported: true },
   ceil: { build: (r) => r.x.ceil(), refSupported: true },
@@ -244,7 +251,7 @@ test("L8, L11, L13, L15 [fixture]: every built-in compiles through expr, canonic
   }
 });
 
-test("L5, S19 [fixture]: every built-in matches its registry local support in toLocal() (all 71 supported)", () => {
+test("L5, S19 [fixture]: every built-in matches its registry local support in toLocal() (all 78 supported)", () => {
   const registry = buildBuiltinRegistry();
   const tbl = fromRows(
     [
@@ -313,11 +320,11 @@ test("L5, S19 [fixture]: every built-in matches its registry local support in to
       );
     }
   }
-  assert.equal(supportedCount, 71);
+  assert.equal(supportedCount, 78);
   assert.equal(unsupportedCount, 0);
 });
 
-test("L3, S3 [fixture]: reference interpreter handles all 69 modeled built-ins and cleanly refuses jsonPath/tupleAt", () => {
+test("L3, S3 [fixture]: reference interpreter handles all 76 modeled built-ins and cleanly refuses jsonPath/tupleAt", () => {
   const registry = buildBuiltinRegistry();
   const modeledCols = [
     { name: "s", type: "String" },
@@ -380,7 +387,7 @@ test("L3, S3 [fixture]: reference interpreter handles all 69 modeled built-ins a
       assert.throws(() => interpret(plan, tables), /does not (?:know|model)/, `${name} expected reference interpreter refusal`);
     }
   }
-  assert.equal(refSupported, 69);
+  assert.equal(refSupported, 76);
   assert.equal(refUnsupported, 2);
 });
 

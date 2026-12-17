@@ -1227,7 +1227,8 @@ test("L8, L10, L15, S15, S25, S27 [fixture]: now(), dt.diff(), round(), and str.
   assert.equal(code(() => (events as any).select((r: any) => ({ bad: r.d.dt.diff(r.d32, "h") }))), "E-TYPE");
   assert.equal(code(() => (events as any).select((r: any) => ({ bad: r.ts.dt.diff(r.d, "d") }))), "E-TYPE");
   assert.equal(code(() => (events as any).select((r: any) => ({ bad: r.d.dt.diff(r.ts, "d") }))), "E-TYPE");
-  assert.equal(code(() => (events as any).select((r: any) => ({ bad: r.ts.dt.diff(now(), "y") }))), "E-TYPE");
+  assert.equal(code(() => (events as any).select((r: any) => ({ bad: r.ts.dt.diff(now(), "century") }))), "E-TYPE");
+  assert.equal(code(() => (events as any).select((r: any) => ({ bad: r.ts.dt.diff(now(), "s", { tz: "UTC" }) }))), "E-TYPE");
 });
 
 test("L8, L15 [fixture]: Enum comparisons emit String parameters, non-comparison Enum contexts keep Enum types, and equal literals share one deterministic slot (#56, decision 0110)", () => {

@@ -1101,3 +1101,94 @@ test("§13 (#510) [fixture]: advise() / prunesKey recognizes constant RHS bounds
   assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.addMonths(-1).ge(lit("2026-02-01", t.Date32)))), ["A-KEY-WRAPPED"]);
 });
 
+test("§10, §13, S15, S27 [fixture]: (#529) advise() key pruning for remaining calendar primitives/tz shifts and safe vs refused temporal casts", () => {
+  const mk = (extraCols: readonly (readonly [string, string])[] = []) => {
+    const base = table("market", "cal_529_bind", [["as_of_date", "Date32"], ["ts", "DateTime64(3, 'UTC')"], ...extraCols]);
+    return {
+      ...base,
+      rows: "250000",
+      sortingKey: ["as_of_date", "ts"],
+      primaryKey: ["as_of_date", "ts"],
+      columns: base.columns.map((c) =>
+        c.name === "as_of_date" || c.name === "ts" ? { ...c, keys: { ...c.keys, sorting: true, primary: true } } : c,
+      ),
+    };
+  };
+  const cat = catalog(
+    snapshotOf([
+      mk(),
+      table("market", "cal_529_src", [
+        ["d", "Date"],
+        ["d32", "Date32"],
+        ["nd", "Nullable(Date)"],
+        ["ts_u", "DateTime('UTC')"],
+        ["ts_z", "DateTime64(3, 'America/New_York')"],
+        ["ts_p0", "DateTime64(0, 'UTC')"],
+        ["ts_unz", "DateTime"],
+        ["ts64_unz", "DateTime64(3)"],
+        ["nts_z", "Nullable(DateTime64(3, 'UTC'))"],
+      ]),
+    ]),
+  );
+  const keyed = cat.table("market", "cal_529_bind") as unknown as {
+    filter(fn: (r: Row) => any): { advise(): { code: string }[] };
+  };
+  const keyCodes = (f: { advise(): { code: string }[] }) => f.advise().map((a) => a.code).filter((c) => c.startsWith("A-KEY-"));
+
+  // Keyed Date32 RHS constant bounds prune cleanly.
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.ge(lit("2026-04-15", t.Date32).startOfWeek()))), []);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.ge(lit("2026-04-15", t.Date32).startOfMonth()))), []);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.ge(lit("2026-04-15", t.Date32).startOfYear()))), []);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.le(lit("2026-04-15", t.Date32).endOfQuarter()))), []);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.le(lit("2026-04-15", t.Date32).endOfYear()))), []);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.ge(lit("2026-04-15", t.Date32).addYears(-1)))), []);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.ge(lit("2026-04-15", t.Date32).addWeeks(-2)))), []);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.eq(lit("2026-04-15", t.Date32)).and(r.ts.ge(lit("2026-04-15T00:00:00Z", t.DateTime64(3, "UTC")).addMonths(-1, { tz: "America/New_York" }))))), []);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.eq(lit("2026-04-15", t.Date32)).and(r.ts.ge(lit("2026-04-15T00:00:00Z", t.DateTime64(3, "UTC")).addYears(-1, { tz: "UTC" }))))), []);
+  // Wrapped LHS emits A-KEY-WRAPPED.
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.startOfWeek().ge(lit("2026-04-13", t.Date32)))), ["A-KEY-WRAPPED"]);
+  assert.deepEqual(keyCodes(keyed.filter((r: Row) => r.as_of_date.addYears(-1).ge(lit("2025-01-01", t.Date32)))), ["A-KEY-WRAPPED"]);
+
+  // Safe temporal casts compile cleanly without throwing.
+  const src = cat.table("market", "cal_529_src") as unknown as {
+    select(fn: (r: Row) => Record<string, unknown>): { sql(): { sql: string } };
+  };
+  const ok = src.select((r: Row) => ({
+    d_d32: r.d.cast(t.Date32),
+    nd_d32: r.nd.cast(t.Date32),
+    tu_d32: r.ts_u.cast(t.Date32),
+    tz_d32: r.ts_z.cast(t.Date32),
+    ntz_d32: r.nts_z.cast(t.Date32),
+    d_dt: r.d.cast(t.DateTime("UTC")),
+    d_dt64: r.d.cast(t.DateTime64(3, "UTC")),
+    d32_dt64: r.d32.cast(t.DateTime64(6, "Asia/Tokyo")),
+    tu_dt64: r.ts_u.cast(t.DateTime64(3, "America/New_York")),
+    tz_dt64_9: r.ts_z.cast(t.DateTime64(9, "UTC")),
+    p0_dt: r.ts_p0.cast(t.DateTime("America/New_York")),
+    unz_up: r.ts_unz.cast(t.DateTime64(3)),
+    unz64_up: r.ts64_unz.cast(t.DateTime64(6)),
+    unz_same: r.ts_unz.cast(t.DateTime()),
+  }));
+  assert.ok(ok.sql().sql.includes("toDate32"));
+
+  const refused = (fn: (r: Row) => unknown) => {
+    try {
+      src.select((r: Row) => ({ bad: fn(r) })).sql();
+      return "ok";
+    } catch (e) {
+      return (e as ChdfError).code;
+    }
+  };
+  assert.equal(refused((r) => r.d32.cast(t.Date)), "E-CAPABILITY");
+  assert.equal(refused((r) => r.ts_u.cast(t.Date)), "E-CAPABILITY");
+  assert.equal(refused((r) => r.d32.cast(t.DateTime("UTC"))), "E-CAPABILITY");
+  assert.equal(refused((r) => r.ts_unz.cast(t.Date32)), "E-CAPABILITY");
+  assert.equal(refused((r) => r.ts64_unz.cast(t.Date32)), "E-CAPABILITY");
+  assert.equal(refused((r) => r.d.cast(t.DateTime())), "E-CAPABILITY");
+  assert.equal(refused((r) => r.d32.cast(t.DateTime64(3))), "E-CAPABILITY");
+  assert.equal(refused((r) => r.ts_u.cast(t.DateTime())), "E-CAPABILITY");
+  assert.equal(refused((r) => r.ts_z.cast(t.DateTime("UTC"))), "E-CAPABILITY");
+  assert.equal(refused((r) => r.ts_z.cast(t.DateTime64(2, "UTC"))), "E-CAPABILITY");
+});
+
+

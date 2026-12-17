@@ -2836,11 +2836,114 @@ class Printer {
           if (target.kind === "bool" && arg.uint8Bool) return { sql: wrapNull(["toBool(", arg.sql, ")"]), rt: resRt };
           return { sql: resNull && !arg.rt.nullable ? ["toNullable(", arg.sql, ")"] : arg.sql, rt: resRt };
         }
-        if (arg.rt.kind === "date" && target.text === "Date32") {
+        if ((arg.rt.kind === "date" || arg.rt.kind === "time") && target.text === "Date32") {
           return { sql: wrapNull(["toDate32(", arg.sql, ")"]), rt: resRt };
         }
-        if (arg.rt.kind === "time" && target.kind === "time" && arg.rt.precision === target.precision && arg.rt.text.startsWith("DateTime64") === target.text.startsWith("DateTime64") && zoneOf(target) !== undefined) {
-          return { sql: wrapNull(["toTimeZone(", arg.sql, ", ", this.#litParam("String", zoneOf(target)!), ")"]), rt: resRt };
+        const guardNullable = (expr: Frag, build: (nn: Frag) => Frag): Frag => {
+          const out = let1(
+            (x) => (arg.rt.nullable ? ["if(isNull(", x, "), NULL, ", build(["assumeNotNull(", x, ")"]), ")"] : build(x)),
+            expr,
+          );
+          return arg.rt.nullable ? out : wrapNull(out);
+        };
+        if (arg.rt.kind === "date" && target.kind === "time") {
+          const tzSlot = this.#litParam("String", zoneOf(target)!);
+          const d32Expr: Frag = arg.rt.text === "Date32" ? arg.sql : ["toDate32(", arg.sql, ")"];
+          if (target.text.startsWith("DateTime64")) {
+            const tp = target.precision ?? 0;
+            if (tp < 9 || arg.rt.text === "Date") {
+              return { sql: wrapNull(["toDateTime64(", d32Expr, `, ${tp}, `, tzSlot, ")"]), rt: resRt };
+            }
+            const msg = this.#litParam("String", "Timestamp is out of range for DateTime64(9)");
+            return {
+              sql: guardNullable(arg.sql, (nn) => [
+                "toDateTime64(if(throwIf(toInt64(toDateTime64(",
+                nn,
+                ", 0, ",
+                tzSlot,
+                ")) > 9223372036, ",
+                msg,
+                "), toDate32(0), ",
+                nn,
+                "), 9, ",
+                tzSlot,
+                ")",
+              ]),
+              rt: resRt,
+            };
+          }
+          const msg = this.#litParam("String", "Timestamp is out of range for DateTime");
+          const secExpr: Frag = ["toInt64(toDateTime64(toDate32(", arg.sql, "), 0, ", tzSlot, "))"];
+          return {
+            sql: guardNullable(secExpr, (nn) => [
+              "toDateTime(if(throwIf(",
+              nn,
+              " < 0 OR ",
+              nn,
+              " > 4294967295, ",
+              msg,
+              "), toInt64(0), ",
+              nn,
+              "), ",
+              tzSlot,
+              ")",
+            ]),
+            rt: resRt,
+          };
+        }
+        if (arg.rt.kind === "time" && target.kind === "time") {
+          const fp = arg.rt.precision ?? 0;
+          const tp = target.precision ?? 0;
+          const from64 = arg.rt.text.startsWith("DateTime64");
+          const to64 = target.text.startsWith("DateTime64");
+          const toTz = zoneOf(target);
+          const tzArgs: Frag[] = toTz !== undefined ? [", ", this.#litParam("String", toTz)] : [];
+          if (from64 === to64 && fp === tp && toTz !== undefined) {
+            return { sql: wrapNull(["toTimeZone(", arg.sql, ", ", this.#litParam("String", toTz), ")"]), rt: resRt };
+          }
+          if (!to64) {
+            const msg = this.#litParam("String", "Timestamp is out of range for DateTime");
+            return {
+              sql: guardNullable(arg.sql, (nn) => [
+                "toDateTime(if(throwIf(reinterpretAsInt64(",
+                nn,
+                ") < 0 OR reinterpretAsInt64(",
+                nn,
+                ") > 4294967295, ",
+                msg,
+                "), toInt64(0), reinterpretAsInt64(",
+                nn,
+                "))",
+                ...tzArgs,
+                ")",
+              ]),
+              rt: resRt,
+            };
+          }
+          if (tp < 9 || !from64 || fp === 9) {
+            return { sql: wrapNull(["toDateTime64(", arg.sql, `, ${tp}`, ...tzArgs, ")"]), rt: resRt };
+          }
+          const maxTicks = (9223372036854775807n / 10n ** BigInt(9 - fp)).toString();
+          const fromTz = zoneOf(arg.rt);
+          const zeroSrc: Frag = fromTz !== undefined ? [`toDateTime64(0, ${fp}, `, this.#litParam("String", fromTz), ")"] : `toDateTime64(0, ${fp})`;
+          const msg = this.#litParam("String", "Timestamp is out of range for DateTime64(9)");
+          return {
+            sql: guardNullable(arg.sql, (nn) => [
+              `toDateTime64(if(throwIf(reinterpretAsInt64(`,
+              nn,
+              `) > ${maxTicks}, `,
+              msg,
+              "), ",
+              zeroSrc,
+              ", ",
+              nn,
+              ")",
+              `, 9`,
+              ...tzArgs,
+              ")",
+            ]),
+            rt: resRt,
+          };
         }
         const escapeType = (s: string): string => s.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
         const innerType = escapeType(typeText(target.text));

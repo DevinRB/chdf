@@ -144,4 +144,12 @@ argMaxOrNull
 argMinOrNull
 argMaxOrNullIf
 argMinOrNullIf
+# ClickHouse lowering functions cited in spec/spec.md §5.1, §6.1 (decision 0171).
+toStartOfMonth
+toStartOfYear
+toDayOfWeek
+makeDate32
+dateDiff
+toTimeZone
+throwIf
 

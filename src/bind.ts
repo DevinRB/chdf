@@ -16,7 +16,7 @@ import type { Advisory, Builtin, Codec, ColumnOrigin, Domain, Duration, FixedDur
 import { BUILTIN_BIND, builtinKeyEffect, hasBuiltin } from "./builtins.ts";
 import { attachErrorLocation, ChdfError, fail, fixFor, nearest, notYet } from "./errors.ts";
 import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
-import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, count, noNaN, nodeType, nthValue, ranking, rawFrom, serverCall, stringTest, when, widenedType, zoneOf, type Grain, type Node } from "./expr.ts";
+import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, count, noNaN, nodeType, nthValue, ranking, rawFrom, serverCall, stringTest, when, widenedType, type Grain, type Node } from "./expr.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { argByNonUnique, asofPicksUnique, atMostOneRow, ledgerOf, limitByTotal, limitTotal, meets, picksUnique, type Proof } from "./evidence.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf, runWithBinderLocation } from "./frame.ts";
@@ -27,7 +27,7 @@ import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.t
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { report, type Facts } from "./roles.ts";
 import { ROOT_PLACE, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, sidesOf, slotType, sourceKey, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
-import { ANY, fullKeyType, joinKeys, nullable, t, type RType } from "./types.ts";
+import { ANY, fullKeyType, joinKeys, nullable, t, temporalCastRefusal, type RType } from "./types.ts";
 import { canonical, compareCanonical, compileSafeRegex, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
 
@@ -462,11 +462,8 @@ function castRefusal(from: RType, to: RType, rawTo: string): string | undefined 
   }
   if (/^(int|float|decimal)$/.test(from.kind)) return /^(int|float|decimal|bool)$/.test(to.kind) ? undefined : "unsupported numeric conversion";
   if (from.kind === "bool") return /^(int|float|decimal)$/.test(to.kind) ? undefined : "unsupported Bool conversion";
-  if (from.kind === "date" && to.kind === "date") {
-    return from.text === "Date" && to.text === "Date32" ? undefined : "ClickHouse silently wraps out-of-range Date32 values when casting to Date";
-  }
-  if (from.kind === "time" && to.kind === "time" && from.precision === to.precision && from.text.startsWith("DateTime64") === to.text.startsWith("DateTime64") && zoneOf(to) !== undefined) {
-    return undefined;
+  if ((from.kind === "date" || from.kind === "time") && (to.kind === "date" || to.kind === "time")) {
+    return temporalCastRefusal(from, to);
   }
   return "unsupported conversion";
 }

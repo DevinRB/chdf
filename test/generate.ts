@@ -374,7 +374,7 @@ function argument(arg: Arg, row: Row, left?: Row, lam?: Ex): unknown {
 /** The methods a formula writes as operators (spec §5.4). */
 const OPERATORS: Readonly<Record<string, string>> = { add: "+", sub: "-", mul: "*", div: "/", mod: "%", pow: "^", eq: "=", ne: "!=", lt: "<", le: "<=", gt: ">", ge: ">=", and: "and", or: "or" };
 /** The built-ins a formula calls with their receiver first, where their arguments are values. */
-const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "str.concat", "str.replace", "str.trim", "str.trimLeft", "str.trimRight", "str.split", "str.match", "str.extract", "str.replaceRegex", "str.padLeft", "str.padRight", "str.position", "bytes.len", "bytes.slice", "dt.floorDate", "dt.dayOfWeek", "dt.week", "dt.quarter", "dt.format", "dt.parse", "arr.len", "arr.at", "arr.contains", "arr.distinct", "arr.sort", "arr.sum", "keys", "plus", "minus", "lastDayOfMonth", "isEndOfMonth", "addMonths", "addDays", "startOfQuarter", "round", "floor", "ceil", "sign", "ln", "log2", "log10", "exp", "sqrt", "erf", "erfc", "coalesce", "greatest", "least"]);
+const CALLED = new Set(["str.len", "str.lower", "str.upper", "str.slice", "str.contains", "str.startsWith", "str.endsWith", "str.like", "str.concat", "str.replace", "str.trim", "str.trimLeft", "str.trimRight", "str.split", "str.match", "str.extract", "str.replaceRegex", "str.padLeft", "str.padRight", "str.position", "bytes.len", "bytes.slice", "dt.floorDate", "dt.dayOfWeek", "dt.week", "dt.quarter", "dt.format", "dt.parse", "arr.len", "arr.at", "arr.contains", "arr.distinct", "arr.sort", "arr.sum", "keys", "plus", "minus", "lastDayOfMonth", "isEndOfMonth", "addMonths", "addDays", "addYears", "addWeeks", "startOfWeek", "startOfMonth", "startOfQuarter", "startOfYear", "endOfQuarter", "endOfYear", "round", "floor", "ceil", "sign", "ln", "log2", "log10", "exp", "sqrt", "erf", "erfc", "coalesce", "greatest", "least"]);
 
 /**
  * `x` written as a formula and read by `expr` (spec §5.4, decision 0059), held to the tree its fluent form builds: an operator
@@ -1521,7 +1521,7 @@ export function exprCase(seed: number, options: Omit<Options, "accept" | "types"
     if (k === 1) return valid(call("cast", col("n"), { t: pick(["Int8", "UInt16", "Int32", "Float64", "Bool", "String"]) }));
     if (k === 2 && !sRt.text.startsWith("FixedString")) return valid(call("cast", col("s"), { t: pick(["Int32", "Float64", "Decimal(9, 2)", "Bool"]) }));
     if (k === 3 && xRt.kind === "decimal") return valid(call("cast", col("x"), { t: pick(["Int32", "Float64", "Decimal(18, 4)", "String"]) }));
-    if (k === 4 && xRt.kind === "date") return valid(call("cast", col("x"), { t: "Date32" }));
+    if (k === 4 && xRt.kind === "date") return valid(call("cast", col("x"), { t: pick(["Date32", "DateTime64(3, 'UTC')"]) }));
     if (k === 5 && xRt.kind === "bool") return valid(call("cast", col("x"), { t: pick(["Int32", "Float64", "String"]) }));
     return valid(call("cast", col("n"), { t: nRt.bits === 8 ? "Int32" : "Int8" }));
   };
@@ -1621,7 +1621,7 @@ export function temporalCase(seed: number): Case {
     if (k === 2) return valid(call("dt.day", col("d")));
     if (k === 3) return valid(call("plus", col("d"), { v: pick(["1d", "7d", "1mo", "1q", "1y"]) }));
     if (k === 4) return valid(call("minus", col("d"), { v: pick(["1d", "7d", "1mo", "1q", "1y"]) }));
-    if (k === 5) return valid(call("dt.diff", col("d"), { v: "2026-01-01" }, { v: pick(["d", "w"]) }));
+    if (k === 5) return valid(call("dt.diff", col("d"), { v: "2026-01-01" }, { v: pick(["d", "w", "mo", "q", "y"]) }));
     if (k === 6) return valid(call("dt.dayOfWeek", col("d")));
     if (k === 7) return valid(call("dt.week", col("d")));
     if (k === 8) return valid(call("dt.quarter", col("d")));
@@ -1681,9 +1681,31 @@ export function temporalCase(seed: number): Case {
       { verb: "agg", keys: ["bucket"], dropNull: false, measures: [["rows", { x: "count" }], ["total", call("sum", col("n"))]] },
     ];
   } else {
-    const makers = [datePartExpr, timePartExpr, floorExpr, shiftExpr];
+    const calZones = ["UTC", "America/New_York", "Asia/Tokyo"] as const;
+    const cal529Expr = (): X | undefined => {
+      const pickTz = pick(calZones);
+      const timeTarget = next() < 0.5 ? col("ts") : col("ts64");
+      const anyTarget = (seed + Math.floor(next() * 2)) % 2 === 0 ? col("d") : timeTarget;
+      const tzArg = anyTarget.x === "col" && anyTarget.name !== "d" && next() < 0.65 ? [{ o: { tz: pickTz } }] : [];
+      const c = Math.floor(next() * 14);
+      if (c === 0) return valid(call("startOfWeek", anyTarget, ...tzArg));
+      if (c === 1) return valid(call("startOfMonth", anyTarget, ...tzArg));
+      if (c === 2) return valid(call("startOfYear", anyTarget, ...tzArg));
+      if (c === 3) return valid(call("endOfQuarter", anyTarget, ...tzArg));
+      if (c === 4) return valid(call("endOfYear", anyTarget, ...tzArg));
+      if (c === 5) return valid(call("addYears", anyTarget, { v: pick([-1, 0, 1, 2] as const) }, ...tzArg));
+      if (c === 6) return valid(call("addWeeks", anyTarget, { v: pick([-2, 1, 3] as const) }, ...tzArg));
+      if (c === 7) return valid(call("addMonths", timeTarget, { v: pick([-1, 1, 3] as const) }, { o: { tz: pickTz } }));
+      if (c === 8) return valid(call("addDays", timeTarget, { v: pick([-3, 1, 7] as const) }, { o: { tz: pickTz } }));
+      if (c === 9) return valid(call("dt.diff", col("ts64"), col("ts"), { v: pick(["mo", "q", "y"] as const) }, { o: { tz: pickTz } }));
+      if (c === 10) return valid(call("cast", col("ts"), { t: "Date32" }));
+      if (c === 11) return valid(call("cast", col("ts64"), { t: "Date32" }));
+      if (c === 12) return valid(call("cast", col("d"), { t: "DateTime64(3, 'UTC')" }));
+      return valid(call("cast", col("ts"), { t: "DateTime64(6, 'UTC')" }));
+    };
+    const makers = [datePartExpr, timePartExpr, floorExpr, shiftExpr, cal529Expr];
     const exprs: [string, X][] = [];
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < makers.length; i++) {
       const made = makers[i]!();
       if (made) exprs.push([`z${i}`, made]);
     }

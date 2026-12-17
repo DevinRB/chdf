@@ -559,7 +559,14 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   lastDayOfMonth: [{ from: "day", nest: (e) => e.lastDayOfMonth() }, { from: "d32", nest: (e) => e.lastDayOfMonth() }],
   addMonths: [{ from: "day", nest: (e, r) => e.addMonths(r.i) }, { from: "at", nest: (e, r) => e.addMonths(r.i) }, argument("i", (e, r) => r.day.addMonths(e).dt.diff(r.day, "d").cast(t.Int64))],
   addDays: [{ from: "day", nest: (e, r) => e.addDays(r.i) }, { from: "at", nest: (e, r) => e.addDays(r.i) }, argument("i", (e, r) => r.day.addDays(e).dt.diff(r.day, "d").cast(t.Int64))],
+  addYears: [{ from: "day", nest: (e, r) => e.addYears(r.i) }, { from: "at", nest: (e, r) => e.addYears(r.i) }, argument("i", (e, r) => r.day.addYears(e).dt.diff(r.day, "y").cast(t.Int64))],
+  addWeeks: [{ from: "day", nest: (e, r) => e.addWeeks(r.i) }, { from: "at", nest: (e, r) => e.addWeeks(r.i) }, argument("i", (e, r) => r.day.addWeeks(e).dt.diff(r.day, "w").cast(t.Int64))],
+  startOfWeek: [{ from: "day", nest: (e) => e.startOfWeek() }, { from: "d32", nest: (e) => e.startOfWeek() }],
+  startOfMonth: [{ from: "day", nest: (e) => e.startOfMonth() }, { from: "d32", nest: (e) => e.startOfMonth() }],
   startOfQuarter: [{ from: "day", nest: (e) => e.startOfQuarter() }, { from: "d32", nest: (e) => e.startOfQuarter() }],
+  startOfYear: [{ from: "day", nest: (e) => e.startOfYear() }, { from: "d32", nest: (e) => e.startOfYear() }],
+  endOfQuarter: [{ from: "day", nest: (e) => e.endOfQuarter() }, { from: "d32", nest: (e) => e.endOfQuarter() }],
+  endOfYear: [{ from: "day", nest: (e) => e.endOfYear() }, { from: "d32", nest: (e) => e.endOfYear() }],
   dt: [
     { from: "at", nest: (e) => e.dt.floor("1h") },
     { from: "at", nest: (e, r) => e.dt.format("%Y-%m-%dT%H:%M:%SZ", { tz: "UTC" }).dt.parse({ format: "%Y-%m-%dT%H:%M:%SZ", type: t.DateTime("UTC"), tz: "UTC" }).fillNull(r.at) },
@@ -583,7 +590,7 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
  * masked, a fallback guarded): each has a recipe on the argument side as well, or the reason it cannot. The guide's data does not say
  * which operators these are, so they are named here, and checked against its names.
  */
-const TAKES_EXPRESSION = ["add", "sub", "mul", "div", "mod", "floordiv", "pow", "and", "or", "eq", "ne", "ge", "gt", "le", "lt", "fillNull", "coalesce", "between", "greatest", "least", "inRange", "addMonths", "addDays"] as const;
+const TAKES_EXPRESSION = ["add", "sub", "mul", "div", "mod", "floordiv", "pow", "and", "or", "eq", "ne", "ge", "gt", "le", "lt", "fillNull", "coalesce", "between", "greatest", "least", "inRange", "addMonths", "addDays", "addYears", "addWeeks"] as const;
 const ARGUMENT_NOT_NESTED: Readonly<Record<string, string>> = {
   between: "its bounds are literals or parameters, never an expression",
   inRange: "an expression bound is a date or a time, and the result is a Bool, which no operator turns back into either",
@@ -1110,4 +1117,42 @@ test("L11 [fixture]: loadPlan validates argMax/argMin arity, rejects distinct an
   const loadedKey = loadPlan(badKey, SAFE);
   assert.throws(() => compile(loadedKey.root as never, srcMap, new Map()), (e: ChdfError) => e.code === "E-TYPE");
 });
+
+test("L11, S15, S27 [fixture]: (#529) loadPlan/canonicalize/compile validates calendar primitives, tz options, calendar dt.diff, and temporal casts", () => {
+  const cal = chdf.tableRef("market", "cal_load_529", {
+    d: t.Date,
+    d32: t.Date32,
+    ts: t.DateTime64(3, "UTC"),
+    unz: t.DateTime(),
+  });
+  const q = cal.select((r) => ({
+    sow: r.d.startOfWeek(),
+    som: r.ts.startOfMonth({ tz: "America/New_York" }),
+    soy: r.d32.startOfYear(),
+    eoq: r.d.endOfQuarter(),
+    eoy: r.ts.endOfYear({ tz: "UTC" }),
+    ay: r.unz.addYears(1, { tz: "UTC" }),
+    aw: r.unz.addWeeks(-2, { tz: "America/New_York" }),
+    dm: r.ts.dt.diff(chdf.now(), "mo", { tz: "UTC" }),
+    c: r.ts.cast(t.Date32),
+  }));
+  const bytes = canonicalize(q.toIR());
+  const loaded = loadPlan(bytes, SAFE);
+  assert.equal(canonicalize(loaded), bytes);
+  const srcMap = new Map([[sourceKey("market", "cal_load_529"), (cal as unknown as { cols: readonly Col[] }).cols]]);
+  assert.deepEqual(compile(loaded.root as never, srcMap, new Map()), q.sql() as unknown);
+
+  // Refused temporal cast node in loaded IR still throws E-CAPABILITY on compile.
+  const badCast = JSON.parse(bytes);
+  badCast.root.exprs[8][1] = { kind: "cast", arg: { kind: "col", name: "unz" }, to: "Date32" };
+  const loadedBadCast = loadPlan(badCast, SAFE);
+  assert.throws(() => compile(loadedBadCast.root as never, srcMap, new Map()), (e: ChdfError) => e.code === "E-CAPABILITY");
+
+  // Unknown unit or tz on fixed dt.diff unit fails loadPlan/compile cleanly.
+  const badTzOnFixed = JSON.parse(bytes);
+  badTzOnFixed.root.exprs[7][1].options = { unit: "h", tz: "UTC" };
+  const loadedBadDiff = loadPlan(badTzOnFixed, SAFE);
+  assert.throws(() => compile(loadedBadDiff.root as never, srcMap, new Map()), (e: ChdfError) => e.code === "E-TYPE");
+});
+
 
