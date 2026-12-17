@@ -951,4 +951,30 @@ export const questions: readonly Question[] = [
         }))
         .sortBy("workflow"),
   },
+  {
+    id: "issue-calendar-cadence-and-casts",
+    asks: "Per open issue, what are its calendar week/month/year starts, quarter/year ends, zoned shifted dates, calendar month/quarter/year diffs, and safe Date32/DateTime64 casts?",
+    // Exercises startOfWeek, startOfMonth, startOfYear, endOfQuarter, endOfYear, addYears, addWeeks, { tz } on addMonths/addDays, calendar dt.diff, and safe temporal casts (#529).
+    frame: () =>
+      issues
+        .filter((r) => r.state.is.open)
+        .select((r) => ({
+          number: r.number,
+          created_week_start: r.created_at.startOfWeek({ tz: "UTC" }),
+          created_month_start: r.created_at.startOfMonth({ tz: "UTC" }),
+          created_year_start: r.created_at.startOfYear({ tz: "UTC" }),
+          created_quarter_end: r.created_at.endOfQuarter({ tz: "UTC" }),
+          created_year_end: r.created_at.endOfYear({ tz: "UTC" }),
+          ny_next_month_at: r.created_at.addMonths(1, { tz: "America/New_York" }),
+          ny_prev_day_at: r.created_at.addDays(-1, { tz: "America/New_York" }),
+          next_year_date: r.created_at.startOfYear({ tz: "UTC" }).addYears(1),
+          two_weeks_later: r.created_at.startOfWeek({ tz: "UTC" }).addWeeks(2),
+          open_months: now().dt.diff(r.created_at, "mo", { tz: "UTC" }),
+          update_lag_quarters: r.updated_at.dt.diff(r.created_at, "q", { tz: "UTC" }),
+          created_date32: r.created_at.cast(t.Date32),
+          created_ms: r.created_at.cast(t.DateTime64(3, "UTC")),
+          month_end_ts: r.created_at.endOfYear({ tz: "UTC" }).cast(t.DateTime64(3, "UTC")),
+        }))
+        .sortBy("number"),
+  },
 ];

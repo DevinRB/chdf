@@ -656,6 +656,26 @@ class Machine {
       case "cast": {
         const arg = this.prepare(node.arg, cols);
         const target = parseType(node.to);
+        if ((arg.ty.kind === "date" || arg.ty.kind === "time") && (target.kind === "date" || target.kind === "time") && arg.ty.text !== target.text) {
+          const fromTz = zoneOfTy(arg.ty);
+          const toTz = zoneOfTy(target);
+          if (arg.ty.kind === "date" && target.kind === "date" && !(arg.ty.text === "Date" && target.text === "Date32")) {
+            return refuse(`a cast of ${arg.ty.text} to ${target.text}`);
+          }
+          if (arg.ty.kind === "time" && target.kind === "date" && (target.text !== "Date32" || fromTz === undefined)) {
+            return refuse(`a cast of ${arg.ty.text} to ${target.text}`);
+          }
+          if (arg.ty.kind === "date" && target.kind === "time" && (toTz === undefined || (!target.text.startsWith("DateTime64") && arg.ty.text !== "Date"))) {
+            return refuse(`a cast of ${arg.ty.text} to ${target.text}`);
+          }
+          if (arg.ty.kind === "time" && target.kind === "time") {
+            const from64 = arg.ty.text.startsWith("DateTime64");
+            const to64 = target.text.startsWith("DateTime64");
+            if ((fromTz !== undefined && toTz === undefined) || (from64 && !to64 && arg.ty.scale > 0) || (from64 && to64 && target.scale < arg.ty.scale)) {
+              return refuse(`a cast of ${arg.ty.text} to ${target.text}`);
+            }
+          }
+        }
         const ty = orNull(target, arg.ty.nullable || target.nullable);
         return { ty, reduced: arg.reduced === true, approx: arg.approx === true, at: (row, group) => castValue(arg.at(row, group), arg.ty, target) };
       }
@@ -1181,17 +1201,43 @@ class Machine {
       }
       case "lastDayOfMonth":
       case "isEndOfMonth":
-      case "startOfQuarter": {
+      case "startOfQuarter":
+      case "startOfMonth":
+      case "startOfYear":
+      case "startOfWeek":
+      case "endOfQuarter":
+      case "endOfYear": {
         const isBool = node.name === "isEndOfMonth";
-        const dateOutTy = hay.ty.kind === "date" && hay.ty.text === "Date" ? parseType("Date") : parseType("Date32");
+        const forceDate32 = node.name === "startOfWeek" || node.name === "endOfQuarter" || node.name === "endOfYear";
+        const dateOutTy = !forceDate32 && hay.ty.kind === "date" && hay.ty.text === "Date" ? parseType("Date") : parseType("Date32");
         const outTy = orNull(isBool ? BOOL : dateOutTy, hay.ty.nullable);
         const daysInMonthRef = (y: number, m: number): number =>
           m === 2 ? ((y % 4 === 0 && y % 100 !== 0) || y % 400 === 0 ? 29 : 28) : (m === 4 || m === 6 || m === 9 || m === 11 ? 30 : 31);
         const evalYmd = (ymd: { readonly y: number; readonly m: number; readonly d: number }): boolean | bigint => {
           if (isBool) return ymd.d === daysInMonthRef(ymd.y, ymd.m);
-          const targetDay = node.name === "lastDayOfMonth" ? daysInMonthRef(ymd.y, ymd.m) : 1;
-          const targetMonth = node.name === "lastDayOfMonth" ? ymd.m : Math.floor((ymd.m - 1) / 3) * 3 + 1;
-          const out = BigInt(daysFromYMD(ymd.y, targetMonth, targetDay));
+          let out: bigint;
+          if (node.name === "startOfWeek") {
+            const { isoDow } = isoWeekInfo(ymd.y, ymd.m, ymd.d);
+            out = BigInt(daysFromYMD(ymd.y, ymd.m, ymd.d)) - BigInt(isoDow - 1);
+          } else {
+            let targetMonth = ymd.m;
+            let targetDay = 1;
+            if (node.name === "lastDayOfMonth") {
+              targetDay = daysInMonthRef(ymd.y, ymd.m);
+            } else if (node.name === "startOfQuarter") {
+              targetMonth = Math.floor((ymd.m - 1) / 3) * 3 + 1;
+            } else if (node.name === "startOfYear") {
+              targetMonth = 1;
+            } else if (node.name === "endOfQuarter") {
+              const q = Math.floor((ymd.m - 1) / 3);
+              targetMonth = q * 3 + 3;
+              targetDay = q === 1 || q === 2 ? 30 : 31;
+            } else if (node.name === "endOfYear") {
+              targetMonth = 12;
+              targetDay = 31;
+            }
+            out = BigInt(daysFromYMD(ymd.y, targetMonth, targetDay));
+          }
           if (!inTimeRange(out, dateOutTy)) this.indeterminate.add("time-out-of-range");
           return out;
         };
@@ -1222,13 +1268,18 @@ class Machine {
         };
       }
       case "addMonths":
-      case "addDays": {
-        const months = node.name === "addMonths";
+      case "addYears":
+      case "addDays":
+      case "addWeeks": {
+        const isMonths = node.name === "addMonths" || node.name === "addYears";
+        const monthScale = node.name === "addYears" ? 12 : 1;
+        const dayScale = node.name === "addWeeks" ? 7n : 1n;
         const offset = this.prepare(node.args[1]!, cols, INT(64, true));
         if (offset.ty.kind !== "int" || offset.ty.bits > 64) return refuse(`${node.name} offset of ${offset.ty.text}`);
         const outTy = orNull(hay.ty, hay.ty.nullable || offset.ty.nullable);
         const reduced = hay.reduced === true || offset.reduced === true;
         if (hay.ty.kind === "date") {
+          if (node.options.tz !== undefined) return refuse(`${node.name} of ${hay.ty.text} with tz`);
           return {
             ty: outTy,
             reduced,
@@ -1237,11 +1288,11 @@ class Machine {
               if (v === null || nVal === null) return null;
               const delta = nVal as bigint;
               let out: bigint;
-              if (!months) {
-                out = (v as bigint) + delta;
+              if (!isMonths) {
+                out = (v as bigint) + delta * dayScale;
               } else {
                 const { y, m, d } = ymdFromDays(Number(v as bigint));
-                const moved = addMonthsYMD(y, m, d, Number(delta));
+                const moved = addMonthsYMD(y, m, d, Number(delta) * monthScale);
                 out = BigInt(daysFromYMD(moved.y, moved.m, moved.d));
               }
               if (!inTimeRange(out, hay.ty)) this.indeterminate.add("time-out-of-range");
@@ -1250,8 +1301,8 @@ class Machine {
           };
         }
         if (hay.ty.kind !== "time") return refuse(`${node.name} of ${hay.ty.text}`);
-        const colTz = zoneOfTy(hay.ty);
-        if (colTz === undefined) return refuse(`${node.name} on unzoned ${hay.ty.text}`);
+        const tz = node.options.tz ?? zoneOfTy(hay.ty);
+        if (tz === undefined) return refuse(`${node.name} on unzoned ${hay.ty.text}`);
         const per = 10n ** BigInt(hay.ty.scale);
         return {
           ty: outTy,
@@ -1262,11 +1313,11 @@ class Machine {
             const ticks = v as bigint;
             const secs = floorDiv(ticks, per);
             const sub = ticks - secs * per;
-            const w = wallParts(secs, colTz);
-            const moved = months
-              ? addMonthsYMD(w.y, w.m, w.d, Number(nVal as bigint))
-              : ymdFromDays(daysFromYMD(w.y, w.m, w.d) + Number(nVal as bigint));
-            const out = wallToUtc({ ...moved, h: w.h, mi: w.mi, s: w.s }, colTz, "shift") * per + sub;
+            const w = wallParts(secs, tz);
+            const moved = isMonths
+              ? addMonthsYMD(w.y, w.m, w.d, Number(nVal as bigint) * monthScale)
+              : ymdFromDays(Number(BigInt(daysFromYMD(w.y, w.m, w.d)) + (nVal as bigint) * dayScale));
+            const out = wallToUtc({ ...moved, h: w.h, mi: w.mi, s: w.s }, tz, "shift") * per + sub;
             if (!inTimeRange(out, hay.ty)) this.indeterminate.add("time-out-of-range");
             return out;
           },
@@ -1299,8 +1350,27 @@ class Machine {
         const unit = node.options.unit!;
         const reduced = hay.reduced === true || other.reduced === true;
         const nulls = hay.ty.nullable || other.ty.nullable;
+        const isCal = unit === "mo" || unit === "q" || unit === "y";
         if (hay.ty.kind === "date") {
           if (other.ty.kind !== "date") return refuse(`dt.diff of ${hay.ty.text} and ${other.ty.text}`);
+          if (node.options.tz !== undefined) return refuse(`dt.diff of ${hay.ty.text} with tz`);
+          if (isCal) {
+            return {
+              ty: orNull(FLOAT64, nulls),
+              reduced,
+              at: (row, group) => {
+                const [a, b] = [hay.at(row, group), other.at(row, group)];
+                if (a === null || b === null) return null;
+                const wa = ymdFromDays(Number(a as bigint));
+                const wb = ymdFromDays(Number(b as bigint));
+                return unit === "mo"
+                  ? (wa.y * 12 + wa.m) - (wb.y * 12 + wb.m)
+                  : unit === "q"
+                    ? (wa.y * 4 + Math.floor((wa.m - 1) / 3)) - (wb.y * 4 + Math.floor((wb.m - 1) / 3))
+                    : wa.y - wb.y;
+              },
+            };
+          }
           const div = unit === "w" ? 7 : 1;
           return {
             ty: orNull(FLOAT64, nulls),
@@ -1313,6 +1383,30 @@ class Machine {
           };
         }
         if (hay.ty.kind !== "time" || other.ty.kind !== "time") return refuse(`dt.diff of ${hay.ty.text} and ${other.ty.text}`);
+        if (isCal) {
+          const zA = zoneOfTy(hay.ty);
+          const zB = zoneOfTy(other.ty);
+          const tz = node.options.tz ?? (zA !== undefined && zA === zB ? zA : undefined);
+          if (tz === undefined) return refuse(`dt.diff(${unit}) without matching or explicit time zone`);
+          const perA = 10n ** BigInt(hay.ty.scale);
+          const perB = 10n ** BigInt(other.ty.scale);
+          return {
+            ty: orNull(FLOAT64, nulls),
+            reduced,
+            at: (row, group) => {
+              const [a, b] = [hay.at(row, group), other.at(row, group)];
+              if (a === null || b === null) return null;
+              const wa = wallParts(floorDiv(a as bigint, perA), tz);
+              const wb = wallParts(floorDiv(b as bigint, perB), tz);
+              return unit === "mo"
+                ? (wa.y * 12 + wa.m) - (wb.y * 12 + wb.m)
+                : unit === "q"
+                  ? (wa.y * 4 + Math.floor((wa.m - 1) / 3)) - (wb.y * 4 + Math.floor((wb.m - 1) / 3))
+                  : wa.y - wb.y;
+            },
+          };
+        }
+        if (node.options.tz !== undefined) return refuse(`dt.diff(${unit}) with tz`);
         const mulA = 10n ** BigInt(9 - hay.ty.scale);
         const mulB = 10n ** BigInt(9 - other.ty.scale);
         const UNIT_NS: Record<string, number> = { ns: 1, us: 1e3, ms: 1e6, s: 1e9, m: 6e10, h: 3.6e12, d: 8.64e13, w: 6.048e14 };
@@ -3602,11 +3696,49 @@ function castValue(v: Value, from: Ty, target: Ty): Value {
     }
     return refuse(`a cast of ${from.text} to Bool`);
   }
-  if (target.kind === "date" && from.kind === "date" && from.text === "Date" && target.text === "Date32") {
-    return v as bigint;
+  if (target.kind === "date") {
+    if (from.kind === "date" && from.text === "Date" && target.text === "Date32") {
+      return v as bigint;
+    }
+    if (from.kind === "time" && target.text === "Date32") {
+      const tz = zoneOfTy(from) ?? refuse(`a cast of unzoned ${from.text} to Date32`);
+      const secs = floorDiv(v as bigint, 10n ** BigInt(from.scale));
+      const w = wallParts(secs, tz);
+      return BigInt(daysFromYMD(w.y, w.m, w.d));
+    }
+    return refuse(`a cast of ${from.text} to ${target.text}`);
   }
-  if (target.kind === "time" && from.kind === "time") {
-    return target.scale >= from.scale ? (v as bigint) * 10n ** BigInt(target.scale - from.scale) : (v as bigint) / 10n ** BigInt(from.scale - target.scale);
+  if (target.kind === "time") {
+    if (from.kind === "date") {
+      const tz = zoneOfTy(target) ?? refuse(`a cast of ${from.text} to unzoned ${target.text}`);
+      if (!target.text.startsWith("DateTime64") && from.text !== "Date") return refuse(`a cast of ${from.text} to ${target.text}`);
+      const w = ymdFromDays(Number(v as bigint));
+      const secs = wallToUtc({ ...w, h: 0, mi: 0, s: 0 }, tz, "midnight");
+      const out = secs * 10n ** BigInt(target.scale);
+      if (!target.text.startsWith("DateTime64") && (secs < DT_MIN || secs > DT_MAX)) {
+        throw new Failure(395, "Timestamp is out of range for DateTime");
+      }
+      if (target.scale === 9 && out > DT64_9_MAX) {
+        throw new Failure(395, "Timestamp is out of range for DateTime64(9)");
+      }
+      return out;
+    }
+    if (from.kind === "time") {
+      if (zoneOfTy(from) !== undefined && zoneOfTy(target) === undefined) return refuse(`a cast of ${from.text} to unzoned ${target.text}`);
+      const from64 = from.text.startsWith("DateTime64");
+      const to64 = target.text.startsWith("DateTime64");
+      if (from64 && !to64 && from.scale > 0) return refuse(`a cast of ${from.text} to ${target.text}`);
+      if (from64 && to64 && target.scale < from.scale) return refuse(`a cast of ${from.text} to ${target.text}`);
+      const out = (v as bigint) * 10n ** BigInt(target.scale - from.scale);
+      if (!to64 && (out < DT_MIN || out > DT_MAX)) {
+        throw new Failure(395, "Timestamp is out of range for DateTime");
+      }
+      if (target.scale === 9 && from.scale < 9 && out > DT64_9_MAX) {
+        throw new Failure(395, "Timestamp is out of range for DateTime64(9)");
+      }
+      return out;
+    }
+    return refuse(`a cast of ${from.text} to ${target.text}`);
   }
   if (target.kind === "uuid" && from.kind === "string") {
     const s = v as string;

@@ -1641,7 +1641,43 @@ const m2Diff = m2Events.select((r) => ({
   // @ts-expect-error DateAccessors.dt.diff rejects Time expressions
   badMixed2: r.d.dt.diff(r.ts, "d"),
   // @ts-expect-error unknown time diff unit rejected
-  badUnit: r.ts.dt.diff(now(), "y"),
+  badUnit: r.ts.dt.diff(now(), "bad"),
+  diffCalendarMo: r.ts.dt.diff(now(), "mo", { tz: "UTC" }),
+  diffCalendarQ: r.ts.dt.diff(now(), "q"),
+  diffCalendarY: r.ts.dt.diff(now(), "y", { tz: "America/New_York" }),
+  // @ts-expect-error fixed time diff unit rejects tz option
+  badFixedDiffTz: r.ts.dt.diff(now(), "h", { tz: "UTC" }),
+  dateDiffMo: r.d.dt.diff(lit("2026-01-01", t.Date), "mo"),
+  dateDiffQ: r.d.dt.diff(lit("2026-01-01", t.Date), "q"),
+  dateDiffY: r.d.dt.diff(lit("2026-01-01", t.Date), "y"),
+  // @ts-expect-error date diff rejects tz option
+  badDateDiffTz: r.d.dt.diff(lit("2026-01-01", t.Date), "mo", { tz: "UTC" }),
+  addMonthsTz: r.ts.addMonths(1, { tz: "UTC" }),
+  addDaysTz: r.ts.addDays(2, { tz: "America/New_York" }),
+  addYearsTs: r.ts.addYears(1, { tz: "UTC" }),
+  addWeeksTs: r.ts.addWeeks(2),
+  startOfWeekTs: r.ts.startOfWeek({ tz: "UTC" }),
+  startOfMonthTs: r.ts.startOfMonth(),
+  startOfYearTs: r.ts.startOfYear({ tz: "America/New_York" }),
+  endOfQuarterTs: r.ts.endOfQuarter(),
+  endOfYearTs: r.ts.endOfYear({ tz: "UTC" }),
+  addYearsDate: r.d.addYears(1),
+  addWeeksDate: r.d.addWeeks(2),
+  startOfWeekDate: r.d.startOfWeek(),
+  startOfMonthDate: r.d.startOfMonth(),
+  startOfYearDate: r.d.startOfYear(),
+  endOfQuarterDate: r.d.endOfQuarter(),
+  endOfYearDate: r.d.endOfYear(),
+  // @ts-expect-error Date addMonths rejects tz option
+  badDateAddMonthsTz: r.d.addMonths(1, { tz: "UTC" }),
+  // @ts-expect-error Date addDays rejects tz option
+  badDateAddDaysTz: r.d.addDays(1, { tz: "UTC" }),
+  // @ts-expect-error Date addYears rejects tz option
+  badDateAddYearsTz: r.d.addYears(1, { tz: "UTC" }),
+  // @ts-expect-error Date startOfWeek rejects tz option
+  badDateStartOfWeekTz: r.d.startOfWeek({ tz: "UTC" }),
+  // @ts-expect-error Date endOfYear rejects tz option
+  badDateEndOfYearTz: r.d.endOfYear({ tz: "UTC" }),
 }));
 assert<Equal<typeof m2Diff.c.ageH, Expr<TFloat, false>>>();
 assert<Equal<typeof m2Diff.c.ageLit, Expr<TFloat, false>>>();

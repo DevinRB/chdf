@@ -103,7 +103,7 @@ reduction      = "count" | "sum" | "mean" | "min" | "max" | "nunique" | "quantil
                | "wavg" | "first" | "last" | "argMax" | "argMin" | "ewm" ;
 (* A reduction, and only a reduction, takes the rows it reads and whether it reads each value once. *)
 reduced        = { ws, ".", ws, ( "where", ws, one | "distinct", ws, none ) } ;
-builtin        = ( "str" | "dt" | "arr" | "bytes" ), ws, ".", ws, word | "jsonPath" | "tupleAt" | "keys" | "plus" | "minus" | "lastDayOfMonth" | "isEndOfMonth" | "addMonths" | "addDays" | "startOfQuarter" | "round" | "floor" | "ceil" | "sign" | "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc" | "coalesce" | "greatest" | "least" ;
+builtin        = ( "str" | "dt" | "arr" | "bytes" ), ws, ".", ws, word | "jsonPath" | "tupleAt" | "keys" | "plus" | "minus" | "lastDayOfMonth" | "isEndOfMonth" | "addMonths" | "addDays" | "startOfQuarter" | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfQuarter" | "endOfYear" | "addYears" | "addWeeks" | "round" | "floor" | "ceil" | "sign" | "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc" | "coalesce" | "greatest" | "least" ;
 one            = "(", ws, value, ws, ")" ;
 none           = "(", ws, ")" ;
 

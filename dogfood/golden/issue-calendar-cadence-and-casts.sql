@@ -1,0 +1,30 @@
+-- issue-calendar-cadence-and-casts: Per open issue, what are its calendar week/month/year starts, quarter/year ends, zoned shifted dates, calendar month/quarter/year diffs, and safe Date32/DateTime64 casts?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(state.eq('open':Enum8('open' = 1, 'closed' = 2)))
+--     .select(number: number, created_week_start: created_at.startOfWeek(tz: 'UTC'), created_month_start: created_at.startOfMonth(tz: 'UTC'), created_year_start: created_at.startOfYear(tz: 'UTC'), created_quarter_end: created_at.endOfQuarter(tz: 'UTC'), created_year_end: created_at.endOfYear(tz: 'UTC'), ny_next_month_at: created_at.addMonths(1:Int64, tz: 'America/New_York'), ny_prev_day_at: created_at.addDays(-1:Int64, tz: 'America/New_York'), next_year_date: created_at.startOfYear(tz: 'UTC').addYears(1:Int64), two_weeks_later: created_at.startOfWeek(tz: 'UTC').addWeeks(2:Int64), open_months: now().dt.diff(created_at, tz: 'UTC', unit: 'mo'), update_lag_quarters: updated_at.dt.diff(created_at, tz: 'UTC', unit: 'q'), created_date32: created_at.cast(Date32), created_ms: created_at.cast(DateTime64(3, 'UTC')), month_end_ts: created_at.endOfYear(tz: 'UTC').cast(DateTime64(3, 'UTC')))
+--     .sortBy(number.asc())
+-- plan 62ceb84ca42cebb6a444d9e12f061e0f
+SELECT _chdf_0.`number` AS `number`, addDays((toDate32(_chdf_0.`created_at`, {_chdf_p1:String})), 1 - toInt32(toDayOfWeek((toDate32(_chdf_0.`created_at`, {_chdf_p1:String}))))) AS `created_week_start`, addDays((toDate32(_chdf_0.`created_at`, {_chdf_p1:String})), 1 - toInt32(toDayOfMonth((toDate32(_chdf_0.`created_at`, {_chdf_p1:String}))))) AS `created_month_start`, makeDate32(toYear(_chdf_0.`created_at`, {_chdf_p1:String}), 1, 1) AS `created_year_start`, makeDate32(toYear((toDate32(_chdf_0.`created_at`, {_chdf_p1:String}))), intDiv(toMonth((toDate32(_chdf_0.`created_at`, {_chdf_p1:String}))) - 1, 3) * 3 + 3, if(toMonth((toDate32(_chdf_0.`created_at`, {_chdf_p1:String}))) BETWEEN 4 AND 9, 30, 31)) AS `created_quarter_end`, makeDate32(toYear(_chdf_0.`created_at`, {_chdf_p1:String}), 12, 31) AS `created_year_end`, toTimeZone(addMonths(toTimeZone(_chdf_0.`created_at`, {_chdf_p3:String}), {_chdf_p2:Int64}), {_chdf_p1:String}) AS `ny_next_month_at`, toTimeZone(addDays(toTimeZone(_chdf_0.`created_at`, {_chdf_p3:String}), {_chdf_p4:Int64}), {_chdf_p1:String}) AS `ny_prev_day_at`, addYears(makeDate32(toYear(_chdf_0.`created_at`, {_chdf_p1:String}), 1, 1), {_chdf_p2:Int64}) AS `next_year_date`, addWeeks(addDays((toDate32(_chdf_0.`created_at`, {_chdf_p1:String})), 1 - toInt32(toDayOfWeek((toDate32(_chdf_0.`created_at`, {_chdf_p1:String}))))), {_chdf_p5:Int64}) AS `two_weeks_later`, toFloat64(dateDiff('month', _chdf_0.`created_at`, {_chdf_now:DateTime64(9, 'UTC')}, {_chdf_p1:String})) AS `open_months`, toFloat64(dateDiff('quarter', _chdf_0.`created_at`, _chdf_0.`updated_at`, {_chdf_p1:String})) AS `update_lag_quarters`, toDate32(_chdf_0.`created_at`) AS `created_date32`, toDateTime64(_chdf_0.`created_at`, 3, {_chdf_p1:String}) AS `created_ms`, toDateTime64(makeDate32(toYear(_chdf_0.`created_at`, {_chdf_p1:String}), 12, 31), 3, {_chdf_p1:String}) AS `month_end_ts` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) ORDER BY _chdf_0.`number` ASC NULLS LAST
+-- _chdf_p0 String = "open"
+-- _chdf_p1 String = "UTC"
+-- _chdf_p2 Int64 = "1"
+-- _chdf_p3 String = "America/New_York"
+-- _chdf_p4 Int64 = "-1"
+-- _chdf_p5 Int64 = "2"
+-- _chdf_now DateTime64(9, 'UTC') = "1795608000000000000"
+-- on the fixture:
+--   number	created_week_start	created_month_start	created_year_start	created_quarter_end	created_year_end	ny_next_month_at	ny_prev_day_at	next_year_date	two_weeks_later	open_months	update_lag_quarters	created_date32	created_ms	month_end_ts
+--   3	2026-11-16	2026-11-01	2026-01-01	2026-12-31	2026-12-31	2026-12-20 12:00:00	2026-11-19 12:00:00	2027-01-01	2026-11-30	0	0	2026-11-20	2026-11-20 12:00:00.000	2026-12-31 00:00:00.000
+--   4	2026-11-16	2026-11-01	2026-01-01	2026-12-31	2026-12-31	2026-12-20 12:00:00	2026-11-19 12:00:00	2027-01-01	2026-11-30	0	0	2026-11-20	2026-11-20 12:00:00.000	2026-12-31 00:00:00.000
+--   5	2026-11-16	2026-11-01	2026-01-01	2026-12-31	2026-12-31	2026-12-20 12:00:00	2026-11-19 12:00:00	2027-01-01	2026-11-30	0	0	2026-11-20	2026-11-20 12:00:00.000	2026-12-31 00:00:00.000
+--   6	2026-11-16	2026-11-01	2026-01-01	2026-12-31	2026-12-31	2026-12-20 12:00:00	2026-11-19 12:00:00	2027-01-01	2026-11-30	0	0	2026-11-20	2026-11-20 12:00:00.000	2026-12-31 00:00:00.000
+--   7	2026-11-16	2026-11-01	2026-01-01	2026-12-31	2026-12-31	2026-12-20 12:00:00	2026-11-19 12:00:00	2027-01-01	2026-11-30	0	0	2026-11-20	2026-11-20 12:00:00.000	2026-12-31 00:00:00.000
+--   8	2026-11-16	2026-11-01	2026-01-01	2026-12-31	2026-12-31	2026-12-20 12:00:00	2026-11-19 12:00:00	2027-01-01	2026-11-30	0	0	2026-11-20	2026-11-20 12:00:00.000	2026-12-31 00:00:00.000
+--   9	2026-11-16	2026-11-01	2026-01-01	2026-12-31	2026-12-31	2026-12-20 12:00:00	2026-11-19 12:00:00	2027-01-01	2026-11-30	0	0	2026-11-20	2026-11-20 12:00:00.000	2026-12-31 00:00:00.000
+--   11	2026-11-16	2026-11-01	2026-01-01	2026-12-31	2026-12-31	2026-12-20 12:00:00	2026-11-19 12:00:00	2027-01-01	2026-11-30	0	0	2026-11-20	2026-11-20 12:00:00.000	2026-12-31 00:00:00.000
+--   17	2026-11-16	2026-11-01	2026-01-01	2026-12-31	2026-12-31	2026-12-20 12:00:00	2026-11-19 12:00:00	2027-01-01	2026-11-30	0	0	2026-11-20	2026-11-20 12:00:00.000	2026-12-31 00:00:00.000
+--   19	2026-11-16	2026-11-01	2026-01-01	2026-12-31	2026-12-31	2026-12-20 12:00:00	2026-11-19 12:00:00	2027-01-01	2026-11-30	0	0	2026-11-20	2026-11-20 12:00:00.000	2026-12-31 00:00:00.000
+--   21	2026-11-16	2026-11-01	2026-01-01	2026-12-31	2026-12-31	2026-12-20 12:00:00	2026-11-19 12:00:00	2027-01-01	2026-11-30	0	0	2026-11-20	2026-11-20 12:00:00.000	2026-12-31 00:00:00.000

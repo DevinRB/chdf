@@ -388,7 +388,9 @@ function replayNode(
         case "dt.floorDate":
           return dt["floorDate"]!(durStr(opt.every!));
         case "dt.diff":
-          return dt["diff"]!(ex(rest[0]!), opt.unit!);
+          return opt.tz !== undefined
+            ? dt["diff"]!(ex(rest[0]!), opt.unit!, { tz: opt.tz })
+            : dt["diff"]!(ex(rest[0]!), opt.unit!);
         case "dt.year":
         case "dt.month":
         case "dt.day":
@@ -452,10 +454,32 @@ function replayNode(
           return opt.tz !== undefined ? recvEx.isEndOfMonth({ tz: opt.tz }) : recvEx.isEndOfMonth();
         case "startOfQuarter":
           return opt.tz !== undefined ? recvEx.startOfQuarter({ tz: opt.tz }) : recvEx.startOfQuarter();
-        case "addMonths":
-          return recvEx.addMonths(rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!));
-        case "addDays":
-          return recvEx.addDays(rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!));
+        case "startOfMonth":
+          return opt.tz !== undefined ? recvEx.startOfMonth({ tz: opt.tz }) : recvEx.startOfMonth();
+        case "startOfYear":
+          return opt.tz !== undefined ? recvEx.startOfYear({ tz: opt.tz }) : recvEx.startOfYear();
+        case "startOfWeek":
+          return opt.tz !== undefined ? recvEx.startOfWeek({ tz: opt.tz }) : recvEx.startOfWeek();
+        case "endOfQuarter":
+          return opt.tz !== undefined ? recvEx.endOfQuarter({ tz: opt.tz }) : recvEx.endOfQuarter();
+        case "endOfYear":
+          return opt.tz !== undefined ? recvEx.endOfYear({ tz: opt.tz }) : recvEx.endOfYear();
+        case "addMonths": {
+          const offset = rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!);
+          return opt.tz !== undefined ? recvEx.addMonths(offset, { tz: opt.tz }) : recvEx.addMonths(offset);
+        }
+        case "addDays": {
+          const offset = rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!);
+          return opt.tz !== undefined ? recvEx.addDays(offset, { tz: opt.tz }) : recvEx.addDays(offset);
+        }
+        case "addYears": {
+          const offset = rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!);
+          return opt.tz !== undefined ? recvEx.addYears(offset, { tz: opt.tz }) : recvEx.addYears(offset);
+        }
+        case "addWeeks": {
+          const offset = rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!);
+          return opt.tz !== undefined ? recvEx.addWeeks(offset, { tz: opt.tz }) : recvEx.addWeeks(offset);
+        }
         case "round":
           return opt.decimals !== undefined ? recvEx.round(opt.decimals) : recvEx.round();
         case "floor":

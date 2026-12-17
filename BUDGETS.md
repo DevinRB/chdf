@@ -32,7 +32,7 @@ Measured bundle-size and type-check cost budgets for chdf. This file is the sing
 - Rows with a percentage margin track measurements. The gate fails if a value exceeds `pinned × (1 + margin)` (a regression) or drops below `pinned × (1 - margin)` (a stale pin that could mask a future regression). Update pins intentionally with `npm run budgets -- --pin` and explain the change in the PR description.
 - Rows marked `ceiling` are hard upper limits. `--pin` never modifies them; changing a ceiling requires a decision record.
 - Byte sizes and type-instantiation counts are deterministic across runs and across Node 22 and 24; their margins simply avoid re-pinning on minor edits. Wall-clock check times vary substantially on shared machines (1.3–2.3 s across seven runs on the same VM, and up to 12.1 s at load average 20 on four cores where an earlier 8 s limit flaked), so seconds are bounded only by a high ceiling (100× the idle time) to catch non-terminating checks while instantiation count guards type-check cost.
-- All 444 specified contract members are now implemented (`dogfood/golden/surface.txt`). Changes within the margin pass automatically; larger intentional additions require a re-pin visible in the PR diff.
+- All 465 specified contract members are now implemented (`dogfood/golden/surface.txt`). Changes within the margin pass automatically; larger intentional additions require a re-pin visible in the PR diff.
 - Two pull requests that each grow a bundle within the margin can pass independently and exceed it once both merge. Resolve that with a follow-up PR that re-pins (decision 0010).
 
 ## Measured, for reference

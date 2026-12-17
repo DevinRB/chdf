@@ -7,7 +7,7 @@
 // `BUILTIN_LOCAL`) is wrapped in its own `@__PURE__` IIFE so non-local bundles and
 // compiler packs tree-shake out unused tables cleanly.
 
-import type { Builtin, ChDtype, DateTimePrecision, Duration, FixedDuration, TimeDiffUnit } from "../spec/contracts.ts";
+import type { Builtin, ChDtype, DateTimePrecision, Duration, FixedDuration } from "../spec/contracts.ts";
 import { daysFromCivil, parseDtype } from "./dtype.ts";
 import { fail } from "./errors.ts";
 import type { Ex, Grain, Node, Placeholder, SortKey } from "./expr.ts";
@@ -22,12 +22,14 @@ import {
   arrayOf,
   bucketRt,
   fullKeyType,
+  isCalendarDiffUnit,
   nullable,
   numbers,
   stepPrecision,
   sumType,
   t,
   zoneOf,
+  type FixedTimeDiffUnit,
   type RType,
 } from "./types.ts";
 
@@ -269,7 +271,7 @@ export const BUILTINS: Readonly<Record<Builtin, BuiltinSpec>> = /* @__PURE__ */ 
     "bytes.slice": s("Int64 Int64?"),
     "dt.floor": s("", "every! tz", { keyEffect: "monotonic" }),
     "dt.floorDate": s("", "every!", { keyEffect: "monotonic" }),
-    "dt.diff": s("expr", "unit!"),
+    "dt.diff": s("expr", "unit! tz"),
     "dt.year": s("", "tz", { keyEffect: "monotonic" }),
     "dt.month": s("", "tz"),
     "dt.day": s("", "tz"),
@@ -299,9 +301,16 @@ export const BUILTINS: Readonly<Record<Builtin, BuiltinSpec>> = /* @__PURE__ */ 
     minus: s("", "length!"),
     lastDayOfMonth: s("", "tz"),
     isEndOfMonth: s("", "tz"),
-    addMonths: s("expr"),
-    addDays: s("expr"),
+    addMonths: s("expr", "tz"),
+    addDays: s("expr", "tz"),
     startOfQuarter: s("", "tz"),
+    startOfMonth: s("", "tz"),
+    startOfYear: s("", "tz"),
+    startOfWeek: s("", "tz"),
+    endOfQuarter: s("", "tz"),
+    endOfYear: s("", "tz"),
+    addYears: s("expr", "tz"),
+    addWeeks: s("expr", "tz"),
     round: s("", "decimals"),
     floor: s(""),
     ceil: s(""),
@@ -424,6 +433,13 @@ export const BUILTIN_INFER: Readonly<Record<Builtin, BuiltinInferFn>> = /* @__PU
     addMonths: (recv, node, ctx) => nullable(recv, recv.nullable || (node.args[1] ? ctx.expr(node.args[1]).nullable : false)),
     addDays: (recv, node, ctx) => nullable(recv, recv.nullable || (node.args[1] ? ctx.expr(node.args[1]).nullable : false)),
     startOfQuarter: (recv) => nullable(recv.text === "Date" ? t.Date.rt : t.Date32.rt, recv.nullable),
+    startOfMonth: (recv) => nullable(recv.text === "Date" ? t.Date.rt : t.Date32.rt, recv.nullable),
+    startOfYear: (recv) => nullable(recv.text === "Date" ? t.Date.rt : t.Date32.rt, recv.nullable),
+    startOfWeek: (recv) => nullable(t.Date32.rt, recv.nullable),
+    endOfQuarter: (recv) => nullable(t.Date32.rt, recv.nullable),
+    endOfYear: (recv) => nullable(t.Date32.rt, recv.nullable),
+    addYears: (recv, node, ctx) => nullable(recv, recv.nullable || (node.args[1] ? ctx.expr(node.args[1]).nullable : false)),
+    addWeeks: (recv, node, ctx) => nullable(recv, recv.nullable || (node.args[1] ? ctx.expr(node.args[1]).nullable : false)),
     round: keepRecv,
     floor: keepRecv,
     ceil: keepRecv,
@@ -570,7 +586,9 @@ export const BUILTIN_BIND: Readonly<Record<Builtin, BuiltinBindFn>> = /* @__PURE
       if (hay.rt.kind === "any") return fail("E-TYPE", `dt.diff needs a known date or time type; call .as(...) on the expression first (§6.2).`);
       const rhs = node.args[1]!;
       const other = ctx.at(["args", 1], () => (ctx.isUntyped(rhs) ? ctx.bindParam(rhs, hay.rt) : ctx.bindExpr(rhs, hay.rt)));
-      return callNs(hay, "dt", "diff", other, node.options.unit!);
+      return node.options.tz !== undefined
+        ? callNs(hay, "dt", "diff", other, node.options.unit!, { tz: node.options.tz })
+        : callNs(hay, "dt", "diff", other, node.options.unit!);
     },
     "dt.year": bindDtPart("year", true),
     "dt.month": bindDtPart("month", true),
@@ -638,16 +656,50 @@ export const BUILTIN_BIND: Readonly<Record<Builtin, BuiltinBindFn>> = /* @__PURE
     addMonths: (hay, node, ctx) => {
       if (hay.rt.kind === "any") return fail("E-TYPE", `addMonths needs a known date or time type; call .as(...) on the expression first (§6.2).`);
       const arg = node.args[1]!;
-      return hay.addMonths(ctx.at(["args", 1], () => (ctx.isUntyped(arg) ? ctx.bindParam(arg, t.Int64.rt) : ctx.bindExpr(arg, t.Int64.rt, true))));
+      const off = ctx.at(["args", 1], () => (ctx.isUntyped(arg) ? ctx.bindParam(arg, t.Int64.rt) : ctx.bindExpr(arg, t.Int64.rt, true)));
+      return node.options.tz !== undefined ? hay.addMonths(off, { tz: node.options.tz }) : hay.addMonths(off);
     },
     addDays: (hay, node, ctx) => {
       if (hay.rt.kind === "any") return fail("E-TYPE", `addDays needs a known date or time type; call .as(...) on the expression first (§6.2).`);
       const arg = node.args[1]!;
-      return hay.addDays(ctx.at(["args", 1], () => (ctx.isUntyped(arg) ? ctx.bindParam(arg, t.Int64.rt) : ctx.bindExpr(arg, t.Int64.rt, true))));
+      const off = ctx.at(["args", 1], () => (ctx.isUntyped(arg) ? ctx.bindParam(arg, t.Int64.rt) : ctx.bindExpr(arg, t.Int64.rt, true)));
+      return node.options.tz !== undefined ? hay.addDays(off, { tz: node.options.tz }) : hay.addDays(off);
     },
     startOfQuarter: (hay, node) => {
       if (hay.rt.kind === "any") return fail("E-TYPE", `startOfQuarter needs a known date or time type; call .as(...) on the expression first (§6.2).`);
       return node.options.tz !== undefined ? hay.startOfQuarter({ tz: node.options.tz }) : hay.startOfQuarter();
+    },
+    startOfMonth: (hay, node) => {
+      if (hay.rt.kind === "any") return fail("E-TYPE", `startOfMonth needs a known date or time type; call .as(...) on the expression first (§6.2).`);
+      return node.options.tz !== undefined ? hay.startOfMonth({ tz: node.options.tz }) : hay.startOfMonth();
+    },
+    startOfYear: (hay, node) => {
+      if (hay.rt.kind === "any") return fail("E-TYPE", `startOfYear needs a known date or time type; call .as(...) on the expression first (§6.2).`);
+      return node.options.tz !== undefined ? hay.startOfYear({ tz: node.options.tz }) : hay.startOfYear();
+    },
+    startOfWeek: (hay, node) => {
+      if (hay.rt.kind === "any") return fail("E-TYPE", `startOfWeek needs a known date or time type; call .as(...) on the expression first (§6.2).`);
+      return node.options.tz !== undefined ? hay.startOfWeek({ tz: node.options.tz }) : hay.startOfWeek();
+    },
+    endOfQuarter: (hay, node) => {
+      if (hay.rt.kind === "any") return fail("E-TYPE", `endOfQuarter needs a known date or time type; call .as(...) on the expression first (§6.2).`);
+      return node.options.tz !== undefined ? hay.endOfQuarter({ tz: node.options.tz }) : hay.endOfQuarter();
+    },
+    endOfYear: (hay, node) => {
+      if (hay.rt.kind === "any") return fail("E-TYPE", `endOfYear needs a known date or time type; call .as(...) on the expression first (§6.2).`);
+      return node.options.tz !== undefined ? hay.endOfYear({ tz: node.options.tz }) : hay.endOfYear();
+    },
+    addYears: (hay, node, ctx) => {
+      if (hay.rt.kind === "any") return fail("E-TYPE", `addYears needs a known date or time type; call .as(...) on the expression first (§6.2).`);
+      const arg = node.args[1]!;
+      const off = ctx.at(["args", 1], () => (ctx.isUntyped(arg) ? ctx.bindParam(arg, t.Int64.rt) : ctx.bindExpr(arg, t.Int64.rt, true)));
+      return node.options.tz !== undefined ? hay.addYears(off, { tz: node.options.tz }) : hay.addYears(off);
+    },
+    addWeeks: (hay, node, ctx) => {
+      if (hay.rt.kind === "any") return fail("E-TYPE", `addWeeks needs a known date or time type; call .as(...) on the expression first (§6.2).`);
+      const arg = node.args[1]!;
+      const off = ctx.at(["args", 1], () => (ctx.isUntyped(arg) ? ctx.bindParam(arg, t.Int64.rt) : ctx.bindExpr(arg, t.Int64.rt, true)));
+      return node.options.tz !== undefined ? hay.addWeeks(off, { tz: node.options.tz }) : hay.addWeeks(off);
     },
     round: (hay, node) => hay.round(node.options.decimals),
     floor: bindMath("floor"),
@@ -737,7 +789,7 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
     });
     return { sql, rt: outRt };
   };
-  const UNIT_NS: Record<TimeDiffUnit, string> = {
+  const UNIT_NS: Record<FixedTimeDiffUnit, string> = {
     ns: "1",
     us: "1000",
     ms: "1000000",
@@ -746,6 +798,37 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
     h: "3600000000000",
     d: "86400000000000",
     w: "604800000000000",
+  };
+  const sqlCalShift = (
+    fnName: "addMonths" | "addDays" | "addYears" | "addWeeks",
+    hay: Typed,
+    offset: Typed,
+    tzOpt: string | undefined,
+    litParam: (type: string, value: string) => Frag,
+  ): { readonly sql: Frag; readonly rt: RType } => {
+    const outRt = nullable(hay.rt, hay.rt.nullable || offset.rt.nullable);
+    if (hay.rt.kind === "date") {
+      return { sql: [fnName, "(", hay.sql, ", ", offset.sql, ")"], rt: outRt };
+    }
+    const colTz = zoneOf(hay.rt);
+    const tz = tzOpt ?? colTz;
+    if (tz === undefined || tz === colTz) {
+      return { sql: [fnName, "(", hay.sql, ", ", offset.sql, ")"], rt: outRt };
+    }
+    const inTz: Frag = [fnName, "(toTimeZone(", hay.sql, ", ", litParam("String", tz), "), ", offset.sql, ")"];
+    if (colTz !== undefined) {
+      return { sql: ["toTimeZone(", inTz, ", ", litParam("String", colTz), ")"], rt: outRt };
+    }
+    if (!hay.rt.text.startsWith("DateTime64")) {
+      return { sql: ["toDateTime(toInt64(", inTz, "))"], rt: outRt };
+    }
+    const prec = hay.rt.precision ?? 0;
+    return {
+      sql: prec === 0
+        ? ["toDateTime64(toInt64(", inTz, "), 0)"]
+        : ["toDateTime64(toDecimal128(reinterpretAsInt64(", inTz, `), ${prec}) / toDecimal128(${10 ** prec}, 0), ${prec})`],
+      rt: outRt,
+    };
   };
 
   return Object.freeze({
@@ -836,6 +919,17 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
       const other = ctx.argAt(1);
       const unit = node.options.unit!;
       const resRt = nullable(FLOAT, hay.rt.nullable || other.rt.nullable);
+      if (isCalendarDiffUnit(unit)) {
+        const chUnit = unit === "mo" ? "month" : unit === "q" ? "quarter" : "year";
+        if (hay.rt.kind === "date") {
+          return { sql: [`toFloat64(dateDiff('${chUnit}', `, other.sql, ", ", hay.sql, "))"], rt: resRt };
+        }
+        const tz = node.options.tz ?? zoneOf(hay.rt)!;
+        return {
+          sql: [`toFloat64(dateDiff('${chUnit}', `, other.sql, ", ", hay.sql, ", ", ctx.litParam("String", tz), "))"],
+          rt: resRt,
+        };
+      }
       if (hay.rt.kind === "date") {
         const deltaDays: Frag = ["(toInt64(toDate32(", hay.sql, ")) - toInt64(toDate32(", other.sql, ")))"];
         return {
@@ -846,8 +940,8 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
       const isDateTime32 = (rt: RType): boolean => !rt.text.startsWith("DateTime64");
       if (isDateTime32(hay.rt) && isDateTime32(other.rt)) {
         const deltaSec: Frag = ["(toInt64(", hay.sql, ") - toInt64(", other.sql, "))"];
-        const SEC_DIV: Partial<Record<TimeDiffUnit, string>> = { m: "60", h: "3600", d: "86400", w: "604800" };
-        const SEC_MUL: Partial<Record<TimeDiffUnit, string>> = { ms: "1000", us: "1000000", ns: "1000000000" };
+        const SEC_DIV: Partial<Record<FixedTimeDiffUnit, string>> = { m: "60", h: "3600", d: "86400", w: "604800" };
+        const SEC_MUL: Partial<Record<FixedTimeDiffUnit, string>> = { ms: "1000", us: "1000000", ns: "1000000000" };
         if (unit === "s") return { sql: ["toFloat64(", deltaSec, ")"], rt: resRt };
         if (SEC_DIV[unit]) return { sql: ["(toFloat64(", deltaSec, ") / ", ctx.litParam("Float64", SEC_DIV[unit]!), ")"], rt: resRt };
         return { sql: ["(toFloat64(", deltaSec, ") * ", ctx.litParam("Float64", SEC_MUL[unit]!), ")"], rt: resRt };
@@ -862,7 +956,7 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
       };
       const deltaNs: Frag = ["(", toNano128(hay), " - ", toNano128(other), ")"];
       return {
-        sql: unit === "ns" ? ["toFloat64(", deltaNs, ")"] : ["(toFloat64(", deltaNs, ") / ", ctx.litParam("Float64", UNIT_NS[unit]), ")"],
+        sql: unit === "ns" ? ["toFloat64(", deltaNs, ")"] : ["(toFloat64(", deltaNs, ") / ", ctx.litParam("Float64", UNIT_NS[unit as FixedTimeDiffUnit]), ")"],
         rt: resRt,
       };
     },
@@ -1022,20 +1116,8 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
         uint8Bool: true,
       };
     },
-    addMonths: (_node, ctx) => {
-      const offset = ctx.argAt(1);
-      return {
-        sql: ["addMonths(", ctx.hay.sql, ", ", offset.sql, ")"],
-        rt: nullable(ctx.hay.rt, ctx.hay.rt.nullable || offset.rt.nullable),
-      };
-    },
-    addDays: (_node, ctx) => {
-      const offset = ctx.argAt(1);
-      return {
-        sql: ["addDays(", ctx.hay.sql, ", ", offset.sql, ")"],
-        rt: nullable(ctx.hay.rt, ctx.hay.rt.nullable || offset.rt.nullable),
-      };
-    },
+    addMonths: (node, ctx) => sqlCalShift("addMonths", ctx.hay, ctx.argAt(1), node.options.tz, ctx.litParam),
+    addDays: (node, ctx) => sqlCalShift("addDays", ctx.hay, ctx.argAt(1), node.options.tz, ctx.litParam),
     startOfQuarter: (node, ctx) => {
       const { hay } = ctx;
       const n = hay.rt.nullable;
@@ -1053,6 +1135,69 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
         rt: nullable(t.Date32.rt, n),
       };
     },
+    startOfMonth: (node, ctx) => {
+      const { hay } = ctx;
+      const n = hay.rt.nullable;
+      if (hay.rt.kind === "date" && hay.rt.text === "Date") {
+        return sqlCall1("toStartOfMonth", hay.sql, nullable(t.Date.rt, n));
+      }
+      const d32: Frag = hay.rt.kind === "date"
+        ? hay.sql
+        : ["toDate32(", hay.sql, ", ", ctx.litParam("String", node.options.tz ?? zoneOf(hay.rt) ?? "UTC"), ")"];
+      return {
+        sql: ctx.let1((v) => ["addDays(", v, ", 1 - toInt32(toDayOfMonth(", v, ")))"], d32),
+        rt: nullable(t.Date32.rt, n),
+      };
+    },
+    startOfYear: (node, ctx) => {
+      const { hay } = ctx;
+      const n = hay.rt.nullable;
+      if (hay.rt.kind === "date" && hay.rt.text === "Date") {
+        return sqlCall1("toStartOfYear", hay.sql, nullable(t.Date.rt, n));
+      }
+      const yr: Frag = hay.rt.kind === "date"
+        ? ["toYear(", hay.sql, ")"]
+        : ["toYear(", hay.sql, ", ", ctx.litParam("String", node.options.tz ?? zoneOf(hay.rt) ?? "UTC"), ")"];
+      return {
+        sql: ["makeDate32(", yr, ", 1, 1)"],
+        rt: nullable(t.Date32.rt, n),
+      };
+    },
+    startOfWeek: (node, ctx) => {
+      const { hay } = ctx;
+      const d32: Frag = hay.rt.kind === "date"
+        ? (hay.rt.text === "Date32" ? hay.sql : ["toDate32(", hay.sql, ")"])
+        : ["toDate32(", hay.sql, ", ", ctx.litParam("String", node.options.tz ?? zoneOf(hay.rt) ?? "UTC"), ")"];
+      return {
+        sql: ctx.let1((v) => ["addDays(", v, ", 1 - toInt32(toDayOfWeek(", v, ")))"], d32),
+        rt: nullable(t.Date32.rt, hay.rt.nullable),
+      };
+    },
+    endOfQuarter: (node, ctx) => {
+      const { hay } = ctx;
+      const d32: Frag = hay.rt.kind === "date"
+        ? (hay.rt.text === "Date32" ? hay.sql : ["toDate32(", hay.sql, ")"])
+        : ["toDate32(", hay.sql, ", ", ctx.litParam("String", node.options.tz ?? zoneOf(hay.rt) ?? "UTC"), ")"];
+      return {
+        sql: ctx.let1(
+          (v) => ["makeDate32(toYear(", v, "), intDiv(toMonth(", v, ") - 1, 3) * 3 + 3, if(toMonth(", v, ") BETWEEN 4 AND 9, 30, 31))"],
+          d32,
+        ),
+        rt: nullable(t.Date32.rt, hay.rt.nullable),
+      };
+    },
+    endOfYear: (node, ctx) => {
+      const { hay } = ctx;
+      const yr: Frag = hay.rt.kind === "date"
+        ? ["toYear(", hay.sql, ")"]
+        : ["toYear(", hay.sql, ", ", ctx.litParam("String", node.options.tz ?? zoneOf(hay.rt) ?? "UTC"), ")"];
+      return {
+        sql: ["makeDate32(", yr, ", 12, 31)"],
+        rt: nullable(t.Date32.rt, hay.rt.nullable),
+      };
+    },
+    addYears: (node, ctx) => sqlCalShift("addYears", ctx.hay, ctx.argAt(1), node.options.tz, ctx.litParam),
+    addWeeks: (node, ctx) => sqlCalShift("addWeeks", ctx.hay, ctx.argAt(1), node.options.tz, ctx.litParam),
     round: (node, ctx) => {
       const d = node.options.decimals ?? 0;
       return {
@@ -1671,8 +1816,53 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
     }),
     "dt.diff": localSupported((recv, node, ctx) => {
       const other = ctx.arg(1);
-      if (other.v === null) return { v: null, base: L_FLOAT64 };
       const unit = node.options.unit ?? "s";
+      if (isCalendarDiffUnit(unit)) {
+        if (recv.base.kind === "date" && other.base.kind === "date") {
+          if (node.options.tz !== undefined) fail("E-TYPE", "dt.diff() on Date cannot take tz.");
+          if (other.v === null) return { v: null, base: L_FLOAT64 };
+          const a = ctx.ymdFromDays(Number(recv.v as bigint));
+          const b = ctx.ymdFromDays(Number(other.v as bigint));
+          const diff =
+            unit === "mo"
+              ? (a.y * 12 + a.m) - (b.y * 12 + b.m)
+              : unit === "q"
+                ? (a.y * 4 + Math.floor((a.m - 1) / 3)) - (b.y * 4 + Math.floor((b.m - 1) / 3))
+                : a.y - b.y;
+          return { v: diff, base: L_FLOAT64 };
+        }
+        if (
+          (recv.base.kind === "datetime" || recv.base.kind === "datetime64") &&
+          (other.base.kind === "datetime" || other.base.kind === "datetime64")
+        ) {
+          const zA = recv.base.timezone;
+          const zB = other.base.timezone;
+          const tz = node.options.tz ?? (zA !== undefined && zA === zB ? zA : undefined);
+          if (tz === undefined) {
+            return fail(
+              "E-TYPE",
+              zA !== undefined && zB !== undefined && zA !== zB
+                ? `dt.diff() with unit ${JSON.stringify(unit)} across differing time zones (${zA} vs ${zB}) requires { tz } (S15).`
+                : `dt.diff() with unit ${JSON.stringify(unit)} requires an explicit time zone (S15).`,
+            );
+          }
+          if (other.v === null) return { v: null, base: L_FLOAT64 };
+          const perA = 10n ** BigInt(ctx.instantPrecision(recv.base));
+          const perB = 10n ** BigInt(ctx.instantPrecision(other.base));
+          const a = ctx.localWallParts(ctx.floorDivBig(recv.v as bigint, perA), tz);
+          const b = ctx.localWallParts(ctx.floorDivBig(other.v as bigint, perB), tz);
+          const diff =
+            unit === "mo"
+              ? (a.y * 12 + a.m) - (b.y * 12 + b.m)
+              : unit === "q"
+                ? (a.y * 4 + Math.floor((a.m - 1) / 3)) - (b.y * 4 + Math.floor((b.m - 1) / 3))
+                : a.y - b.y;
+          return { v: diff, base: L_FLOAT64 };
+        }
+        return ctx.unsupported(`dt.diff() between ${recv.base.kind} and ${other.base.kind} is not supported in toLocal().`);
+      }
+      if (node.options.tz !== undefined) fail("E-TYPE", `dt.diff() only accepts { tz } with calendar units ('mo', 'q', 'y'), not ${JSON.stringify(unit)}.`);
+      if (other.v === null) return { v: null, base: L_FLOAT64 };
       if (recv.base.kind === "date" && other.base.kind === "date") {
         const div = unit === "w" ? 7 : 1;
         return { v: Number((recv.v as bigint) - (other.v as bigint)) / div, base: L_FLOAT64 };
@@ -1953,45 +2143,52 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
           : ctx.unsupported(`isEndOfMonth() on ${recv.base.kind} is not supported in toLocal().`);
       return { v: ymd.d === daysInMonth(ymd.y, ymd.m), base: L_BOOL };
     }),
-    addMonths: localSupported((recv, _node, ctx) => {
+    addMonths: localSupported((recv, node, ctx) => {
       const arg = ctx.arg(1);
       if (arg.v === null) return { v: null, base: recv.base };
       const delta = Number(arg.v as bigint);
       if (recv.base.kind === "date") {
+        if (node.options.tz !== undefined) fail("E-TYPE", "addMonths() on Date cannot take tz.");
         const { y, m, d } = ctx.ymdFromDays(Number(recv.v as bigint));
         const moved = addMonthsYMD(y, m, d, delta);
-        return { v: daysFromCivil(BigInt(moved.y), BigInt(moved.m), BigInt(moved.d)), base: recv.base };
+        let days = daysFromCivil(BigInt(moved.y), BigInt(moved.m), BigInt(moved.d));
+        if (!recv.base.wide) {
+          if (days < 0n) days = 0n;
+          else if (days > 65535n) days = days & 0xffffn;
+        }
+        return { v: days, base: recv.base };
       }
       if (recv.base.kind === "datetime" || recv.base.kind === "datetime64") {
-        const colTz = recv.base.timezone;
-        if (colTz === undefined) return fail("E-TYPE", "addMonths() requires a time zone (S15).");
+        const tz = node.options.tz ?? recv.base.timezone;
+        if (tz === undefined) return fail("E-TYPE", "addMonths() requires a time zone (S15).");
         const per = 10n ** BigInt(ctx.instantPrecision(recv.base));
         const ticks = recv.v as bigint;
         const secs = ctx.floorDivBig(ticks, per);
         const sub = ticks - secs * per;
-        const w = ctx.localWallParts(secs, colTz);
+        const w = ctx.localWallParts(secs, tz);
         const moved = addMonthsYMD(w.y, w.m, w.d, delta);
-        return { v: ctx.wallToUtc({ ...moved, h: w.h, mi: w.mi, s: w.s }, colTz, "shift") * per + sub, base: recv.base };
+        return { v: ctx.wallToUtc({ ...moved, h: w.h, mi: w.mi, s: w.s }, tz, "shift") * per + sub, base: recv.base };
       }
       return ctx.unsupported(`addMonths() on ${recv.base.kind} is not supported in toLocal().`);
     }),
-    addDays: localSupported((recv, _node, ctx) => {
+    addDays: localSupported((recv, node, ctx) => {
       const arg = ctx.arg(1);
       if (arg.v === null) return { v: null, base: recv.base };
       const delta = arg.v as bigint;
       if (recv.base.kind === "date") {
+        if (node.options.tz !== undefined) fail("E-TYPE", "addDays() on Date cannot take tz.");
         return { v: (recv.v as bigint) + delta, base: recv.base };
       }
       if (recv.base.kind === "datetime" || recv.base.kind === "datetime64") {
-        const colTz = recv.base.timezone;
-        if (colTz === undefined) return fail("E-TYPE", "addDays() requires a time zone (S15).");
+        const tz = node.options.tz ?? recv.base.timezone;
+        if (tz === undefined) return fail("E-TYPE", "addDays() requires a time zone (S15).");
         const per = 10n ** BigInt(ctx.instantPrecision(recv.base));
         const ticks = recv.v as bigint;
         const secs = ctx.floorDivBig(ticks, per);
         const sub = ticks - secs * per;
-        const w = ctx.localWallParts(secs, colTz);
-        const moved = ctx.ymdFromDays(daysYMD(w.y, w.m, w.d) + Number(delta));
-        return { v: ctx.wallToUtc({ ...moved, h: w.h, mi: w.mi, s: w.s }, colTz, "shift") * per + sub, base: recv.base };
+        const w = ctx.localWallParts(secs, tz);
+        const moved = ctx.ymdFromDays(Number(BigInt(daysYMD(w.y, w.m, w.d)) + delta));
+        return { v: ctx.wallToUtc({ ...moved, h: w.h, mi: w.mi, s: w.s }, tz, "shift") * per + sub, base: recv.base };
       }
       return ctx.unsupported(`addDays() on ${recv.base.kind} is not supported in toLocal().`);
     }),
@@ -2009,6 +2206,129 @@ export const BUILTIN_LOCAL: Readonly<Record<Builtin, LocalBuiltinHandler>> = /* 
       const qm = Math.floor((ymd.m - 1) / 3) * 3 + 1;
       const base: ChDtype = { kind: "date", wide: !(recv.base.kind === "date" && !recv.base.wide) };
       return { v: daysFromCivil(BigInt(ymd.y), BigInt(qm), 1n), base };
+    }),
+    startOfMonth: localSupported((recv, node, ctx) => {
+      const ymd = recv.base.kind === "date"
+        ? (node.options.tz !== undefined ? fail("E-TYPE", "startOfMonth() on Date cannot take tz.") : ctx.ymdFromDays(Number(recv.v as bigint)))
+        : recv.base.kind === "datetime" || recv.base.kind === "datetime64"
+          ? (() => {
+              const tz = node.options.tz ?? recv.base.timezone;
+              if (tz === undefined) return fail("E-TYPE", "startOfMonth() requires a time zone (S15).");
+              const per = 10n ** BigInt(ctx.instantPrecision(recv.base));
+              return ctx.localWallParts(ctx.floorDivBig(recv.v as bigint, per), tz);
+            })()
+          : ctx.unsupported(`startOfMonth() on ${recv.base.kind} is not supported in toLocal().`);
+      const base: ChDtype = { kind: "date", wide: !(recv.base.kind === "date" && !recv.base.wide) };
+      return { v: daysFromCivil(BigInt(ymd.y), BigInt(ymd.m), 1n), base };
+    }),
+    startOfYear: localSupported((recv, node, ctx) => {
+      const ymd = recv.base.kind === "date"
+        ? (node.options.tz !== undefined ? fail("E-TYPE", "startOfYear() on Date cannot take tz.") : ctx.ymdFromDays(Number(recv.v as bigint)))
+        : recv.base.kind === "datetime" || recv.base.kind === "datetime64"
+          ? (() => {
+              const tz = node.options.tz ?? recv.base.timezone;
+              if (tz === undefined) return fail("E-TYPE", "startOfYear() requires a time zone (S15).");
+              const per = 10n ** BigInt(ctx.instantPrecision(recv.base));
+              return ctx.localWallParts(ctx.floorDivBig(recv.v as bigint, per), tz);
+            })()
+          : ctx.unsupported(`startOfYear() on ${recv.base.kind} is not supported in toLocal().`);
+      const base: ChDtype = { kind: "date", wide: !(recv.base.kind === "date" && !recv.base.wide) };
+      return { v: daysFromCivil(BigInt(ymd.y), 1n, 1n), base };
+    }),
+    startOfWeek: localSupported((recv, node, ctx) => {
+      const ymd = recv.base.kind === "date"
+        ? (node.options.tz !== undefined ? fail("E-TYPE", "startOfWeek() on Date cannot take tz.") : ctx.ymdFromDays(Number(recv.v as bigint)))
+        : recv.base.kind === "datetime" || recv.base.kind === "datetime64"
+          ? (() => {
+              const tz = node.options.tz ?? recv.base.timezone;
+              if (tz === undefined) return fail("E-TYPE", "startOfWeek() requires a time zone (S15).");
+              const per = 10n ** BigInt(ctx.instantPrecision(recv.base));
+              return ctx.localWallParts(ctx.floorDivBig(recv.v as bigint, per), tz);
+            })()
+          : ctx.unsupported(`startOfWeek() on ${recv.base.kind} is not supported in toLocal().`);
+      const { isoDow } = isoWeekExact(ymd.y, ymd.m, ymd.d, ctx.ymdFromDays);
+      const base: ChDtype = { kind: "date", wide: true };
+      return { v: daysFromCivil(BigInt(ymd.y), BigInt(ymd.m), BigInt(ymd.d)) - BigInt(isoDow - 1), base };
+    }),
+    endOfQuarter: localSupported((recv, node, ctx) => {
+      const ymd = recv.base.kind === "date"
+        ? (node.options.tz !== undefined ? fail("E-TYPE", "endOfQuarter() on Date cannot take tz.") : ctx.ymdFromDays(Number(recv.v as bigint)))
+        : recv.base.kind === "datetime" || recv.base.kind === "datetime64"
+          ? (() => {
+              const tz = node.options.tz ?? recv.base.timezone;
+              if (tz === undefined) return fail("E-TYPE", "endOfQuarter() requires a time zone (S15).");
+              const per = 10n ** BigInt(ctx.instantPrecision(recv.base));
+              return ctx.localWallParts(ctx.floorDivBig(recv.v as bigint, per), tz);
+            })()
+          : ctx.unsupported(`endOfQuarter() on ${recv.base.kind} is not supported in toLocal().`);
+      const q = Math.floor((ymd.m - 1) / 3);
+      const em = q * 3 + 3;
+      const ed = q === 1 || q === 2 ? 30 : 31;
+      const base: ChDtype = { kind: "date", wide: true };
+      return { v: daysFromCivil(BigInt(ymd.y), BigInt(em), BigInt(ed)), base };
+    }),
+    endOfYear: localSupported((recv, node, ctx) => {
+      const ymd = recv.base.kind === "date"
+        ? (node.options.tz !== undefined ? fail("E-TYPE", "endOfYear() on Date cannot take tz.") : ctx.ymdFromDays(Number(recv.v as bigint)))
+        : recv.base.kind === "datetime" || recv.base.kind === "datetime64"
+          ? (() => {
+              const tz = node.options.tz ?? recv.base.timezone;
+              if (tz === undefined) return fail("E-TYPE", "endOfYear() requires a time zone (S15).");
+              const per = 10n ** BigInt(ctx.instantPrecision(recv.base));
+              return ctx.localWallParts(ctx.floorDivBig(recv.v as bigint, per), tz);
+            })()
+          : ctx.unsupported(`endOfYear() on ${recv.base.kind} is not supported in toLocal().`);
+      const base: ChDtype = { kind: "date", wide: true };
+      return { v: daysFromCivil(BigInt(ymd.y), 12n, 31n), base };
+    }),
+    addYears: localSupported((recv, node, ctx) => {
+      const arg = ctx.arg(1);
+      if (arg.v === null) return { v: null, base: recv.base };
+      const delta = Number(arg.v as bigint) * 12;
+      if (recv.base.kind === "date") {
+        if (node.options.tz !== undefined) fail("E-TYPE", "addYears() on Date cannot take tz.");
+        const { y, m, d } = ctx.ymdFromDays(Number(recv.v as bigint));
+        const moved = addMonthsYMD(y, m, d, delta);
+        let days = daysFromCivil(BigInt(moved.y), BigInt(moved.m), BigInt(moved.d));
+        if (!recv.base.wide) {
+          if (days < 0n) days = 0n;
+          else if (days > 65535n) days = days & 0xffffn;
+        }
+        return { v: days, base: recv.base };
+      }
+      if (recv.base.kind === "datetime" || recv.base.kind === "datetime64") {
+        const tz = node.options.tz ?? recv.base.timezone;
+        if (tz === undefined) return fail("E-TYPE", "addYears() requires a time zone (S15).");
+        const per = 10n ** BigInt(ctx.instantPrecision(recv.base));
+        const ticks = recv.v as bigint;
+        const secs = ctx.floorDivBig(ticks, per);
+        const sub = ticks - secs * per;
+        const w = ctx.localWallParts(secs, tz);
+        const moved = addMonthsYMD(w.y, w.m, w.d, delta);
+        return { v: ctx.wallToUtc({ ...moved, h: w.h, mi: w.mi, s: w.s }, tz, "shift") * per + sub, base: recv.base };
+      }
+      return ctx.unsupported(`addYears() on ${recv.base.kind} is not supported in toLocal().`);
+    }),
+    addWeeks: localSupported((recv, node, ctx) => {
+      const arg = ctx.arg(1);
+      if (arg.v === null) return { v: null, base: recv.base };
+      const deltaDays = (arg.v as bigint) * 7n;
+      if (recv.base.kind === "date") {
+        if (node.options.tz !== undefined) fail("E-TYPE", "addWeeks() on Date cannot take tz.");
+        return { v: (recv.v as bigint) + deltaDays, base: recv.base };
+      }
+      if (recv.base.kind === "datetime" || recv.base.kind === "datetime64") {
+        const tz = node.options.tz ?? recv.base.timezone;
+        if (tz === undefined) return fail("E-TYPE", "addWeeks() requires a time zone (S15).");
+        const per = 10n ** BigInt(ctx.instantPrecision(recv.base));
+        const ticks = recv.v as bigint;
+        const secs = ctx.floorDivBig(ticks, per);
+        const sub = ticks - secs * per;
+        const w = ctx.localWallParts(secs, tz);
+        const moved = ctx.ymdFromDays(Number(BigInt(daysYMD(w.y, w.m, w.d)) + deltaDays));
+        return { v: ctx.wallToUtc({ ...moved, h: w.h, mi: w.mi, s: w.s }, tz, "shift") * per + sub, base: recv.base };
+      }
+      return ctx.unsupported(`addWeeks() on ${recv.base.kind} is not supported in toLocal().`);
     }),
     round: localSupported((recv, node, ctx) => {
       const d = node.options.decimals ?? 0;

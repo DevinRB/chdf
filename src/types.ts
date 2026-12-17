@@ -388,9 +388,14 @@ export function laterClockType(a: RType, b: RType): RType | string {
 }
 
 export const DAY = 86_400_000_000_000n;
-export const TIME_DIFF_UNITS = ["ns", "us", "ms", "s", "m", "h", "d", "w"] as const;
-export const DATE_DIFF_UNITS = ["d", "w"] as const;
+export const CALENDAR_DIFF_UNITS = ["mo", "q", "y"] as const;
+export const FIXED_TIME_DIFF_UNITS = ["ns", "us", "ms", "s", "m", "h", "d", "w"] as const;
+export const TIME_DIFF_UNITS = ["ns", "us", "ms", "s", "m", "h", "d", "w", "mo", "q", "y"] as const;
+export const DATE_DIFF_UNITS = ["d", "w", "mo", "q", "y"] as const;
+export type CalendarDiffUnit = (typeof CALENDAR_DIFF_UNITS)[number];
+export type FixedTimeDiffUnit = (typeof FIXED_TIME_DIFF_UNITS)[number];
 export type TimeDiffUnit = (typeof TIME_DIFF_UNITS)[number];
+export const isCalendarDiffUnit = (unit: string): unit is CalendarDiffUnit => unit === "mo" || unit === "q" || unit === "y";
 export const SCALAR_LIT = /^(bool|int|float|decimal|string|enum|date|time|uuid|ip)$/;
 export const isBool = (rt: RType): boolean => rt.kind === "bool" || rt.kind === "any";
 
@@ -487,3 +492,54 @@ export function bucketRt(inRt: RType, step: Duration, tzOpt?: string, isFloor = 
 export const arrayOf = (item: RType): RType =>
   Object.freeze({ kind: "array", nullable: false, text: item.kind === "any" || !item.text ? "" : `Array(${item.nullable ? `Nullable(${item.text})` : item.text})`, item: item.text ? item : ANY });
 
+/**
+ * Checks whether a temporal-to-temporal cast (`date`/`time` -> `date`/`time`) has an exact, zone-explicit,
+ * non-wrapping lowering across ClickHouse SQL, `toLocal()`, and the reference interpreter (S15, A18, decision 0171).
+ * Returns `undefined` when allowed, or the exact refusal reason for `E-CAPABILITY`.
+ */
+export function temporalCastRefusal(from: RType, to: RType): string | undefined {
+  if (from.text === to.text) return undefined;
+  const fromTz = zoneOf(from);
+  const toTz = zoneOf(to);
+  if (from.kind === "date" && to.kind === "date") {
+    return from.text === "Date" && to.text === "Date32"
+      ? undefined
+      : "ClickHouse silently wraps out-of-range Date32 values when casting to Date";
+  }
+  if (from.kind === "time" && to.kind === "date") {
+    if (to.text === "Date") {
+      return "ClickHouse silently clamps pre-1970 and wraps post-2149 values when casting to Date; cast to Date32 instead";
+    }
+    return fromTz !== undefined
+      ? undefined
+      : "Calendar date depends on a time zone (S15); attach a zone with cast(t.DateTime('zone')) first";
+  }
+  if (from.kind === "date" && to.kind === "time") {
+    if (toTz === undefined) {
+      return "Target timestamp type requires an explicit time zone (S15) so midnight does not depend on session_timezone";
+    }
+    if (!to.text.startsWith("DateTime64")) {
+      return from.text === "Date"
+        ? undefined
+        : "ClickHouse silently wraps out-of-range Date32 values when casting to DateTime; cast to DateTime64(0, 'zone') instead";
+    }
+    return undefined;
+  }
+  if (from.kind === "time" && to.kind === "time") {
+    if (fromTz !== undefined && toTz === undefined) {
+      return `Cannot strip an explicit time zone when casting ${from.text} to ${to.text} (S15); specify a time zone on the target type`;
+    }
+    const fp = from.precision ?? 0;
+    const tp = to.precision ?? 0;
+    const from64 = from.text.startsWith("DateTime64");
+    const to64 = to.text.startsWith("DateTime64");
+    if (from64 && !to64) {
+      return fp > 0 ? `Casting ${from.text} to ${to.text} drops sub-second digits` : undefined;
+    }
+    if (from64 && to64 && tp < fp) {
+      return `Narrowing ${from.text} to ${to.text} truncates sub-second digits; target precision must be >= ${fp}`;
+    }
+    return undefined;
+  }
+  return "unsupported conversion";
+}

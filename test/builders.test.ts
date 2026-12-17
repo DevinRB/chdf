@@ -551,11 +551,18 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "TimeAccessors.minus": [() => r.ts, "1mo"],
     "TimeAccessors.lastDayOfMonth": [() => r.ts, { tz: "UTC" }],
     "TimeAccessors.isEndOfMonth": [() => r.ts, { tz: "UTC" }],
-    "TimeAccessors.addMonths": [() => r.ts, -1],
-    "TimeAccessors.addDays": [() => r.ts, 7],
+    "TimeAccessors.addMonths": [() => r.ts, -1, { tz: "UTC" }],
+    "TimeAccessors.addDays": [() => r.ts, 7, { tz: "UTC" }],
+    "TimeAccessors.addYears": [() => r.ts, 1, { tz: "UTC" }],
+    "TimeAccessors.addWeeks": [() => r.ts, 2, { tz: "UTC" }],
+    "TimeAccessors.startOfWeek": [() => r.ts, { tz: "UTC" }],
+    "TimeAccessors.startOfMonth": [() => r.ts, { tz: "UTC" }],
     "TimeAccessors.startOfQuarter": [() => r.ts, { tz: "UTC" }],
+    "TimeAccessors.startOfYear": [() => r.ts, { tz: "UTC" }],
+    "TimeAccessors.endOfQuarter": [() => r.ts, { tz: "UTC" }],
+    "TimeAccessors.endOfYear": [() => r.ts, { tz: "UTC" }],
     "TimeAccessors.dt.floor": [() => r.ts, "1d", { tz: "Europe/Paris" }],
-    "TimeAccessors.dt.diff": [() => r.ts, now(), "h"],
+    "TimeAccessors.dt.diff": [() => r.ts, now(), "mo", { tz: "UTC" }],
     "TimeAccessors.dt.year": [() => r.ts, { tz: "Europe/Paris" }],
     "TimeAccessors.dt.month": [() => r.ts, { tz: "UTC" }],
     "TimeAccessors.dt.day": [() => r.ts, { tz: "UTC" }],
@@ -572,7 +579,14 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "DateAccessors.isEndOfMonth": [() => r.d],
     "DateAccessors.addMonths": [() => r.d, -1],
     "DateAccessors.addDays": [() => r.d, -35],
+    "DateAccessors.addYears": [() => r.d, 1],
+    "DateAccessors.addWeeks": [() => r.d, 2],
+    "DateAccessors.startOfWeek": [() => r.d],
+    "DateAccessors.startOfMonth": [() => r.d],
     "DateAccessors.startOfQuarter": [() => r.d],
+    "DateAccessors.startOfYear": [() => r.d],
+    "DateAccessors.endOfQuarter": [() => r.d],
+    "DateAccessors.endOfYear": [() => r.d],
     "DateAccessors.dt.year": [() => r.d],
     "DateAccessors.dt.month": [() => r.d],
     "DateAccessors.dt.day": [() => r.d],
@@ -703,6 +717,13 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "DynamicAccessors.addMonths": [() => tableRef("probe", "dynamic").col("d"), -1],
     "DynamicAccessors.addDays": [() => tableRef("probe", "dynamic").col("d"), 7],
     "DynamicAccessors.startOfQuarter": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
+    "DynamicAccessors.addYears": [() => tableRef("probe", "dynamic").col("d"), 1],
+    "DynamicAccessors.addWeeks": [() => tableRef("probe", "dynamic").col("d"), 2],
+    "DynamicAccessors.startOfWeek": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
+    "DynamicAccessors.startOfMonth": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
+    "DynamicAccessors.startOfYear": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
+    "DynamicAccessors.endOfQuarter": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
+    "DynamicAccessors.endOfYear": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
     "Builders.planOf": [() => chdf.build, probe],
     "Builders.exprOf": [() => chdf.build, probe.c.n],
     "Builders.frame": [() => chdf.build, chdf.build.planOf(probe), probe],
@@ -2203,6 +2224,121 @@ test("§5.3, L11, L15 [fixture]: argMax/argMin builders validate keys, normalize
   assert.equal(code(() => quotes.agg((r) => ({ x: r.ltv.argMax(r.as_of_date).distinct() }))), "E-COMBO");
   assert.equal(code(() => quotes.agg((r) => ({ x: r.ltv.argMin(r.as_of_date).distinct() }))), "E-COMBO");
 });
+
+test("S15, S27 [fixture]: (#529) calendar primitives, { tz } on addMonths/addDays/addYears/addWeeks, calendar dt.diff, and safe temporal casts", async () => {
+  const cal = tableRef("market", "cal_529_b", {
+    d: t.Date,
+    d32: t.Date32,
+    ts: t.DateTime("America/New_York"),
+    ts2: t.DateTime64(3, "Europe/London"),
+    nts: t.Nullable(t.DateTime64(3, "UTC")),
+    unz: t.DateTime(),
+    unz64: t.DateTime64(3),
+    n: t.Int32,
+    nn: t.Nullable(t.Int64),
+    wide128: t.Int128,
+  });
+
+  const q = cal.select((r) => ({
+    sowD: r.d.startOfWeek(),
+    somD: r.d.startOfMonth(),
+    soyD: r.d.startOfYear(),
+    eoqD: r.d.endOfQuarter(),
+    eoyD: r.d.endOfYear(),
+    ayD: r.d.addYears(1),
+    awD: r.d.addWeeks(-2),
+    sowD32: r.d32.startOfWeek(),
+    somD32: r.d32.startOfMonth(),
+    soyD32: r.d32.startOfYear(),
+    eoqD32: r.d32.endOfQuarter(),
+    eoyD32: r.d32.endOfYear(),
+    sowTs: r.ts.startOfWeek({ tz: "UTC" }),
+    somTs: r.ts.startOfMonth(),
+    soyTs: r.ts.startOfYear({ tz: "UTC" }),
+    eoqTs: r.ts.endOfQuarter(),
+    eoyTs: r.ts.endOfYear({ tz: "UTC" }),
+    ayTs: r.ts.addYears(r.nn),
+    awTs: r.ts.addWeeks(r.n, { tz: "UTC" }),
+    amUnz: r.unz.addMonths(1, { tz: "UTC" }),
+    adUnz: r.unz64.addDays(-3, { tz: "America/New_York" }),
+    ayUnz: r.unz.addYears(2, { tz: "UTC" }),
+    awUnz: r.unz64.addWeeks(-1, { tz: "UTC" }),
+    diffMoD: r.d.dt.diff(r.d32, "mo"),
+    diffQTz: r.ts.dt.diff(r.ts2, "q", { tz: "UTC" }),
+    diffYUnz: r.unz.dt.diff(r.unz64, "y", { tz: "America/New_York" }),
+    castD32: r.d.cast(t.Date32),
+    castTsD32: r.ts2.cast(t.Date32),
+    castNtsD32: r.nts.cast(t.Date32),
+    castDDt64: r.d.cast(t.DateTime64(3, "UTC")),
+  }));
+
+  const cols = new Map(
+    (q as unknown as { cols: readonly { name: string; rt: { text: string; nullable: boolean } }[] }).cols.map((c) => [
+      c.name,
+      c.rt.nullable ? `Nullable(${c.rt.text})` : c.rt.text,
+    ]),
+  );
+  assert.equal(cols.get("sowD"), "Date32");
+  assert.equal(cols.get("somD"), "Date");
+  assert.equal(cols.get("soyD"), "Date");
+  assert.equal(cols.get("eoqD"), "Date32");
+  assert.equal(cols.get("eoyD"), "Date32");
+  assert.equal(cols.get("ayD"), "Date");
+  assert.equal(cols.get("awD"), "Date");
+  assert.equal(cols.get("sowD32"), "Date32");
+  assert.equal(cols.get("somD32"), "Date32");
+  assert.equal(cols.get("soyD32"), "Date32");
+  assert.equal(cols.get("eoqD32"), "Date32");
+  assert.equal(cols.get("eoyD32"), "Date32");
+  assert.equal(cols.get("sowTs"), "Date32");
+  assert.equal(cols.get("somTs"), "Date32");
+  assert.equal(cols.get("soyTs"), "Date32");
+  assert.equal(cols.get("eoqTs"), "Date32");
+  assert.equal(cols.get("eoyTs"), "Date32");
+  assert.equal(cols.get("ayTs"), "Nullable(DateTime('America/New_York'))");
+  assert.equal(cols.get("awTs"), "DateTime('America/New_York')");
+  assert.equal(cols.get("amUnz"), "DateTime");
+  assert.equal(cols.get("adUnz"), "DateTime64(3)");
+  assert.equal(cols.get("ayUnz"), "DateTime");
+  assert.equal(cols.get("awUnz"), "DateTime64(3)");
+  assert.equal(cols.get("diffMoD"), "Float64");
+  assert.equal(cols.get("diffQTz"), "Float64");
+  assert.equal(cols.get("diffYUnz"), "Float64");
+  assert.equal(cols.get("castNtsD32"), "Nullable(Date32)");
+
+  const code = (fn: () => unknown): string => {
+    try {
+      fn();
+      return "ok";
+    } catch (e) {
+      return e instanceof ChdfError ? e.code : String(e);
+    }
+  };
+
+  // S15 refusals: unzoned timestamps require { tz }; calendar dt.diff with mismatched/missing zones requires { tz }; fixed units & Date reject { tz }.
+  assert.equal(code(() => cal.select((r) => ({ x: r.unz.startOfWeek() }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ x: r.unz.startOfMonth() }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ x: r.unz.startOfYear() }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ x: r.unz.endOfQuarter() }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ x: r.unz.endOfYear() }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ x: r.unz.addYears(1) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ x: r.unz64.addWeeks(1) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ x: r.ts.dt.diff(r.ts2, "mo") }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ x: r.unz.dt.diff(r.unz64, "y") }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ x: (r.ts.dt as any).diff(r.ts, "h", { tz: "UTC" }) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ x: (r.d as any).startOfWeek({ tz: "UTC" }) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ x: (r.d as any).addYears(1, { tz: "UTC" }) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ x: (r.d.dt as any).diff(r.d, "mo", { tz: "UTC" }) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ x: r.d.addYears(1.5) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ x: r.d.addWeeks(r.wide128) }))), "E-TYPE");
+  assert.equal(code(() => cal.select((r) => ({ x: r.d.addYears(r.n.sum() as never) }))), "E-COMBO");
+
+  // Refused temporal casts fail cleanly with E-CAPABILITY at SQL compilation.
+  assert.equal(code(() => cal.select((r) => ({ x: r.d32.cast(t.Date) })).sql()), "E-CAPABILITY");
+  assert.equal(code(() => cal.select((r) => ({ x: r.unz.cast(t.Date32) })).sql()), "E-CAPABILITY");
+  assert.equal(code(() => cal.select((r) => ({ x: r.d.cast(t.DateTime()) })).sql()), "E-CAPABILITY");
+});
+
 
 
 

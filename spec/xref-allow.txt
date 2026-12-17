@@ -144,6 +144,14 @@ argMaxOrNull
 argMinOrNull
 argMaxOrNullIf
 argMinOrNullIf
+# ClickHouse lowering functions cited in spec/spec.md §5.1, §6.1 (decision 0171).
+toStartOfMonth
+toStartOfYear
+toDayOfWeek
+makeDate32
+dateDiff
+toTimeZone
+throwIf
 # ClickHouse HTTP protocol/session parameters cited in spec/spec.md §6.3 (decision 0169).
 session_id
 session_check

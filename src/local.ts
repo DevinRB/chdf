@@ -3,7 +3,7 @@
 // Runs `filter`, `select`, `drop`, `rename`, `assign`, `explode`, `distinct`, `sortBy`, `limit`, `limitBy`,
 // `head`, `show`, `union`, `latestBy`, `pipe`, `tap`, `untyped`, `typed`, `info`, `describe`, whole-frame `agg()`,
 // `groupBy().agg()`, `.over()` (including `rowNumber`, `rank`, `denseRank`, `ntile`, `percentRank`, `cumeDist`,
-// `nthValue`), `shift`/`diff`/`pctChange`, `.cum()`, `.roll()`, all 71 core built-ins, `map.at()`,
+// `nthValue`), `shift`/`diff`/`pctChange`, `.cum()`, `.roll()`, all 78 core built-ins, `map.at()`,
 // `join`/`leftJoin` (`inner`, `left`, `full`, `semi`, `anti`), and `asofJoin` in memory over a `Table`, parity-tested
 // against ClickHouse on the fixtures. Anything outside the listed subset throws `ChdfError("E-UNSUPPORTED-LOCAL", ...)`.
 //
@@ -102,6 +102,7 @@ import {
   quotientType,
   quoteLabel,
   t,
+  temporalCastRefusal,
   type RType,
   type TypeSpecImpl,
 } from "./types.ts";
@@ -164,9 +165,92 @@ const RANKED_KERNELS = /* @__PURE__ */ new Set([
 const unsupported = (detail: string): never =>
   fail(
     "E-UNSUPPORTED-LOCAL",
-    `${detail} Local execution covers filter, select, drop, rename, assign, explode, distinct, sortBy, limit, limitBy, head, show, union, latestBy, pipe, tap, untyped, typed, info, describe, expect (unique/notNull/between/matches), agg, groupBy().agg(), over/cum/roll/shift windows, all 71 core built-ins, map.at, join/leftJoin (inner, left, full, semi, anti), and asofJoin.`,
+    `${detail} Local execution covers filter, select, drop, rename, assign, explode, distinct, sortBy, limit, limitBy, head, show, union, latestBy, pipe, tap, untyped, typed, info, describe, expect (unique/notNull/between/matches), agg, groupBy().agg(), over/cum/roll/shift windows, all 78 core built-ins, map.at, join/leftJoin (inner, left, full, semi, anti), and asofJoin.`,
     { suggestion: "Run this operation on the server instead of toLocal()." },
   );
+
+function refuseTemporalCast(fromText: string, toText: string, reason: string): never {
+  return notYet(`Compiling a cast to ${toText} from ${fromText}`, reason);
+}
+
+function checkTemporalCasts(node: Node, cols: readonly LocalCol[], varRts?: ReadonlyMap<string, RType>): void {
+  const walk = (n: Node, v?: ReadonlyMap<string, RType>): void => {
+    switch (n.kind) {
+      case "cast": {
+        const argRt = inferNodeRt(n.arg, cols, v);
+        const targetRt = rtOfTypeText(n.to);
+        if ((argRt.kind === "date" || argRt.kind === "time") && (targetRt.kind === "date" || targetRt.kind === "time")) {
+          const reason = temporalCastRefusal(argRt, targetRt);
+          if (reason) return refuseTemporalCast(argRt.text, n.to, reason);
+        }
+        walk(n.arg, v);
+        return;
+      }
+      case "unary":
+      case "as":
+        walk(n.arg, v);
+        return;
+      case "bin":
+        walk(n.lhs, v);
+        walk(n.rhs, v);
+        return;
+      case "decimalDiv":
+        walk(n.num, v);
+        walk(n.den, v);
+        return;
+      case "in":
+        walk(n.arg, v);
+        for (const val of n.values) walk(val, v);
+        return;
+      case "case":
+        for (const [w, th] of n.branches) {
+          walk(w, v);
+          walk(th, v);
+        }
+        if (n.otherwise) walk(n.otherwise, v);
+        return;
+      case "at":
+        walk(n.base, v);
+        walk(n.key, v);
+        return;
+      case "builtin":
+        for (let i = 0; i < n.args.length; i++) {
+          const arg = n.args[i]!;
+          if (i === 1 && arg.kind === "lambda" && (n.name === "arr.map" || n.name === "arr.filter" || n.name === "arr.exists" || n.name === "arr.all")) {
+            const arrRt = inferNodeRt(n.args[0]!, cols, v);
+            const next = new Map(v);
+            if (arg.params[0] !== undefined) next.set(arg.params[0], arrRt.item ?? ANY);
+            walk(arg.body, next);
+          } else {
+            walk(arg, v);
+          }
+        }
+        return;
+      case "lambda":
+        walk(n.body, v);
+        return;
+      case "agg":
+        for (const arg of n.args) walk(arg, v);
+        if (n.where) walk(n.where, v);
+        return;
+      case "shift":
+        walk(n.arg, v);
+        for (const b of n.by) walk(b, v);
+        for (const k of n.orderBy) walk(k.expr, v);
+        return;
+      case "window":
+        for (const b of n.scope.by) walk(b, v);
+        if (n.scope.kind === "cum") for (const k of n.scope.orderBy) walk(k.expr, v);
+        else if (n.scope.kind === "roll") {
+          if (n.scope.frame.kind === "rows") for (const k of n.scope.frame.orderBy) walk(k.expr, v);
+          else walk(n.scope.frame.on, v);
+        }
+        walk(n.body, v);
+        return;
+    }
+  };
+  walk(node, varRts);
+}
 
 function validateNode(
   node: Node,
@@ -1093,8 +1177,13 @@ function inferNodeRt(node: Node, cols: readonly LocalCol[], varRts?: ReadonlyMap
     case "in":
       return BOOL;
     case "cast": {
-      const toRt = rtOfTypeText(node.to);
-      return nullable(toRt, toRt.nullable || inferNodeRt(node.arg, cols, varRts).nullable);
+      const argRt = inferNodeRt(node.arg, cols, varRts);
+      const targetRt = rtOfTypeText(node.to);
+      if ((argRt.kind === "date" || argRt.kind === "time") && (targetRt.kind === "date" || targetRt.kind === "time")) {
+        const reason = temporalCastRefusal(argRt, targetRt);
+        if (reason) return refuseTemporalCast(argRt.text, node.to, reason);
+      }
+      return nullable(targetRt, targetRt.nullable || argRt.nullable);
     }
     case "as":
       return rtOfTypeText(node.type);
@@ -1551,9 +1640,20 @@ function evalCast(inner: TypedVal, target: ChDtype): TypedVal {
     }
     case "date": {
       let days: bigint;
-      if (inner.base.kind === "date") days = inner.v as bigint;
-      else if (inner.base.kind === "datetime" || inner.base.kind === "datetime64") {
-        days = floorDivBig(floorDivBig(inner.v as bigint, 10n ** BigInt(instantPrecision(inner.base))), 86_400n);
+      if (inner.base.kind === "date") {
+        const fromText = dtypeToText(inner.base);
+        const toText = dtypeToText(target);
+        const reason = temporalCastRefusal(rtOfTypeText(fromText), rtOfTypeText(toText));
+        if (reason) return refuseTemporalCast(fromText, toText, reason);
+        days = inner.v as bigint;
+      } else if (inner.base.kind === "datetime" || inner.base.kind === "datetime64") {
+        const fromText = dtypeToText(inner.base);
+        const toText = dtypeToText(target);
+        const reason = temporalCastRefusal(rtOfTypeText(fromText), rtOfTypeText(toText));
+        if (reason) return refuseTemporalCast(fromText, toText, reason);
+        const secs = floorDivBig(inner.v as bigint, 10n ** BigInt(instantPrecision(inner.base)));
+        const w = localWallParts(secs, inner.base.timezone!);
+        days = daysFromCivil(BigInt(w.y), BigInt(w.m), BigInt(w.d));
       } else if (typeof inner.v === "string") {
         return { v: parseDateString(inner.v, target.wide), base: target };
       } else {
@@ -1567,17 +1667,27 @@ function evalCast(inner: TypedVal, target: ChDtype): TypedVal {
       const tp = instantPrecision(target);
       let ticks: bigint;
       if (inner.base.kind === "datetime" || inner.base.kind === "datetime64") {
+        const fromText = dtypeToText(inner.base);
+        const toText = dtypeToText(target);
+        const reason = temporalCastRefusal(rtOfTypeText(fromText), rtOfTypeText(toText));
+        if (reason) return refuseTemporalCast(fromText, toText, reason);
         const fp = instantPrecision(inner.base);
         const v = inner.v as bigint;
         ticks = tp >= fp ? v * 10n ** BigInt(tp - fp) : floorDivBig(v, 10n ** BigInt(fp - tp));
       } else if (inner.base.kind === "date") {
-        ticks = (inner.v as bigint) * 86_400n * 10n ** BigInt(tp);
+        const fromText = dtypeToText(inner.base);
+        const toText = dtypeToText(target);
+        const reason = temporalCastRefusal(rtOfTypeText(fromText), rtOfTypeText(toText));
+        if (reason) return refuseTemporalCast(fromText, toText, reason);
+        const w = ymdFromDays(Number(inner.v as bigint));
+        ticks = wallToUtc({ y: w.y, m: w.m, d: w.d, h: 0, mi: 0, s: 0 }, target.timezone!, "midnight") * 10n ** BigInt(tp);
       } else if (typeof inner.v === "string") {
         ticks = parseDateTimeString(inner.v, tp);
       } else {
         return fail("E-TYPE", `Cannot cast ${inner.base.kind} to ${dtypeToText(target)}.`);
       }
       if (target.kind === "datetime" && (ticks < 0n || ticks > 4294967295n)) fail("E-TYPE", `Timestamp is out of range for DateTime.`);
+      if (target.kind === "datetime64" && tp === 9 && (ticks < -(1n << 63n) || ticks > (1n << 63n) - 1n)) fail("E-TYPE", `Timestamp is out of range for DateTime64(9).`);
       return { v: ticks, base: target };
     }
     case "string": {
@@ -3660,6 +3770,7 @@ class LocalFrameImpl {
       const ex = assertRow(resolveDeferred(one, scope), "A predicate");
       const node = closed(ex.node, "A predicate");
       validateNode(node, false, true);
+      checkTemporalCasts(node, this.#cols);
       if (ex.rt.kind !== "bool" && ex.rt.kind !== "any") {
         fail("E-TYPE", `A predicate is a boolean, not ${ex.rt.text || ex.rt.kind}.`);
       }
@@ -3681,6 +3792,7 @@ class LocalFrameImpl {
           const expr = Array.isArray(value) ? col.isIn(value) : col.eq(resolveDeferred(value, scope));
           const node = closed(expr.node, "A predicate");
           validateNode(node, false, true);
+          checkTemporalCasts(node, this.#cols);
           nodes.push(node);
         }
       } else {
@@ -3781,6 +3893,7 @@ class LocalFrameImpl {
       const ex = assertRow(resolveDeferred(val, this.#ns), `The column ${name}`);
       const node = closed(ex.node, `The column ${name}`);
       validateNode(node, false, true);
+      checkTemporalCasts(node, this.#cols);
       if (node.kind === "window" && node.scope.kind === "roll") {
         const wBase = inferNodeBase(node.body, this.#cols);
         if (wBase.kind === "array" || wBase.kind === "map" || (wBase.kind === "opaque" && !wBase.text.startsWith("JSON"))) {
@@ -3888,6 +4001,7 @@ class LocalFrameImpl {
       );
       if (k.collate !== undefined) unsupported(`Sort collation ${JSON.stringify(k.collate)} is not supported in toLocal().`);
       validateNode(k.expr, false, true);
+      checkTemporalCasts(k.expr, this.#cols);
       return k;
     });
     if (parsed.length === 0) return this as unknown as LocalFrame;
@@ -3966,6 +4080,7 @@ class LocalFrameImpl {
       const ex = assertAgg(resolveDeferred(val, this.#ns), `The column ${name}`);
       const node = closed(ex.node, `The column ${name}`);
       validateNode(node, true);
+      checkTemporalCasts(node, this.#cols);
       const rt = ex.rt.kind !== "any" && ex.rt.text ? ex.rt : inferNodeRt(node, this.#cols);
       const base = rtToBase(rt);
       const text = rt.text || dtypeToText(base);
