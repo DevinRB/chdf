@@ -2788,6 +2788,430 @@ test("L8, L10 [fixture]: seal() targets handlers and endpoints cleanly with scal
   assert.ok(route.length > 0 && liveHash.length > 0);
 });
 
+test("L11 [fixture]: #523 createSealedHandler catches sync/async authorize() exceptions, isolates throwing onError, and returns sanitized JSON responses without leaks", async () => {
+  const tbl = tableRef("app", "orders", { id: t.UInt32, tenant: t.String });
+  const q = tbl.filter((r) => r.tenant.eq(param("tenant"))).select("id");
+  const sealed = seal({ q }, { target: "endpoints" });
+  const route = (sealed.manifest.queries[0] as { readonly route: string }).route;
+
+  let upstreamCalls = 0;
+  const neverCalledFetch = (async () => {
+    upstreamCalls++;
+    return new Response(new Uint8Array([0]), { status: 200 });
+  }) as typeof globalThis.fetch;
+
+  // 1. Synchronous Error throw -> 500 E-INTERNAL, onError invoked with error, secret/stack never leaked, zero upstream calls.
+  const syncErrors: unknown[] = [];
+  const syncHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    exposeUpstreamErrors: true, // Must STILL sanitize authorize() secrets!
+    onError: (ev) => syncErrors.push(ev),
+    authorize: () => {
+      throw new Error("JWT secret=sk_live_SECRET_999 failed at verifyJwt()");
+    },
+    fetch: neverCalledFetch,
+  });
+  const rSync = await syncHandler(new Request(`https://app.example${route}?tenant=acme`));
+  assert.equal(rSync.status, 500);
+  const syncBody = await rSync.text();
+  assert.deepEqual(JSON.parse(syncBody), { code: "E-INTERNAL", message: "Authorization check failed." });
+  assert.doesNotMatch(syncBody, /sk_live_SECRET_999|verifyJwt|JWT/);
+  assert.equal(syncErrors.length, 1);
+  assert.equal((syncErrors[0] as { status: number }).status, 500);
+  assert.match(String((syncErrors[0] as { error: Error }).error), /sk_live_SECRET_999/);
+
+  // 2. Async rejected ChdfError carrying explicit httpStatus: 401 -> 401 with sanitized message & ChdfError code.
+  const async401Errors: unknown[] = [];
+  const async401Handler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    onError: (ev) => async401Errors.push(ev),
+    authorize: async () => {
+      throw new ChdfError("E-TYPE", "Bearer token_secret_xyz signature invalid", { httpStatus: 401 });
+    },
+    fetch: neverCalledFetch,
+  });
+  const r401 = await async401Handler(new Request(`https://app.example${route}?tenant=acme`));
+  assert.equal(r401.status, 401);
+  const body401 = await r401.text();
+  assert.deepEqual(JSON.parse(body401), { code: "E-TYPE", message: "Unauthorized." });
+  assert.doesNotMatch(body401, /token_secret_xyz|signature/);
+  assert.equal(async401Errors.length, 1);
+  assert.equal((async401Errors[0] as { status: number }).status, 401);
+
+  // 3. Error carrying status: 403 -> 403 E-AUTH sanitized, even when onError itself throws!
+  const onErrorBombHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    onError: () => {
+      throw new Error("audit sink crashed");
+    },
+    authorize: () => Promise.reject(Object.assign(new Error("forbidden role_secret_abc"), { status: 403 })),
+    fetch: neverCalledFetch,
+  });
+  const r403 = await onErrorBombHandler(new Request(`https://app.example${route}?tenant=acme`));
+  assert.equal(r403.status, 403);
+  const body403 = await r403.text();
+  assert.deepEqual(JSON.parse(body403), { code: "E-AUTH", message: "Forbidden." });
+  assert.doesNotMatch(body403, /role_secret_abc|audit sink/);
+
+  // 4. Non-Error / unsafe status rejection (e.g. status: 200 or raw string) -> falls back to sanitized 500 E-INTERNAL.
+  const nonErrHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    authorize: () => Promise.reject("raw_secret_rejection_string"),
+    fetch: neverCalledFetch,
+  });
+  const rNonErr = await nonErrHandler(new Request(`https://app.example${route}?tenant=acme`));
+  assert.equal(rNonErr.status, 500);
+  const nonErrBody = await rNonErr.text();
+  assert.deepEqual(JSON.parse(nonErrBody), { code: "E-INTERNAL", message: "Authorization check failed." });
+  assert.doesNotMatch(nonErrBody, /raw_secret_rejection_string/);
+
+  const unsafeStatusHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    authorize: () => {
+      throw Object.assign(new Error("weird status"), { status: 200 });
+    },
+    fetch: neverCalledFetch,
+  });
+  const rUnsafeStatus = await unsafeStatusHandler(new Request(`https://app.example${route}?tenant=acme`));
+  assert.equal(rUnsafeStatus.status, 500);
+
+  assert.equal(upstreamCalls, 0);
+});
+
+test("L8, L9, L10 [fixture]: #523 createSealedHandler gates cancel_http_readonly_queries_on_client_close and log_comment cleanly on readonly=1 profiles with cached Code 164 fallback", async () => {
+  const tbl = tableRef("app", "orders", { id: t.UInt32, tenant: t.String });
+  const q = tbl.filter((r) => r.tenant.eq(param("tenant"))).select("id");
+  const sealed = seal({ q }, { target: "endpoints" });
+  const route = (sealed.manifest.queries[0] as { readonly route: string }).route;
+
+  const enc = new TextEncoder();
+  const colName = enc.encode("id");
+  const colType = enc.encode("UInt32");
+  const rb1 = new Uint8Array(1 + 1 + colName.length + 1 + colType.length + 4);
+  let off = 0;
+  rb1[off++] = 1;
+  rb1[off++] = colName.length; rb1.set(colName, off); off += colName.length;
+  rb1[off++] = colType.length; rb1.set(colType, off); off += colType.length;
+  new DataView(rb1.buffer).setUint32(off, 99, true);
+
+  // Invalid readonlyProfile type fails synchronously with E-TYPE (L10).
+  assert.throws(
+    () => createSealedHandler(sealed.serverArtifact, { url: "https://ch.invalid", readonlyProfile: "yes" as never }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+
+  // 1. Strict readonly=1 ClickHouse mock (rejects both cancel_http_readonly_queries_on_client_close and log_comment with HTTP 500 Code: 164):
+  //    Request 1 probes & caches blocked settings; requests 2+ omit both on the first try with zero retries!
+  const roCalls: { hasCancel: boolean; hasComment: boolean }[] = [];
+  const strictReadonlyFetch = (async (input: string | URL | Request) => {
+    const u = new URL(String(input));
+    const hasCancel = u.searchParams.has("cancel_http_readonly_queries_on_client_close");
+    const hasComment = u.searchParams.has("log_comment");
+    roCalls.push({ hasCancel, hasComment });
+    if (hasCancel) {
+      return new Response(
+        "Code: 164. DB::Exception: Cannot modify 'cancel_http_readonly_queries_on_client_close' setting in readonly mode. (READONLY)",
+        { status: 500, headers: { "x-clickhouse-exception-code": "164" } },
+      );
+    }
+    if (hasComment) {
+      return new Response(
+        "Code: 164. DB::Exception: Cannot modify 'log_comment' setting in readonly mode. (READONLY)",
+        { status: 500, headers: { "x-clickhouse-exception-code": "164" } },
+      );
+    }
+    return new Response(rb1, { status: 200 });
+  }) as typeof globalThis.fetch;
+
+  const autoHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    logComment: "gw-trace",
+    fetch: strictReadonlyFetch,
+  });
+  const r1 = await autoHandler(new Request(`https://app.example${route}?tenant=acme`));
+  assert.equal(r1.status, 200);
+  assert.equal(roCalls.length, 3, "first request discovers both locked settings");
+  assert.deepEqual(roCalls, [
+    { hasCancel: true, hasComment: true },
+    { hasCancel: false, hasComment: true },
+    { hasCancel: false, hasComment: false },
+  ]);
+
+  const r2 = await autoHandler(new Request(`https://app.example${route}?tenant=beta`));
+  assert.equal(r2.status, 200);
+  const r3 = await autoHandler(new Request(`https://app.example${route}?tenant=gamma`));
+  assert.equal(r3.status, 200);
+  assert.equal(roCalls.length, 5, "subsequent requests hit cached readonly state in 1 attempt each");
+  assert.deepEqual(roCalls.slice(3), [
+    { hasCancel: false, hasComment: false },
+    { hasCancel: false, hasComment: false },
+  ]);
+
+  // 2. Partial CHANGEABLE_IN_READONLY (only cancel_http_readonly_queries_on_client_close locked -> log_comment preserved!).
+  const partialCalls: { hasCancel: boolean; hasComment: boolean }[] = [];
+  const partialHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    logComment: "kept-comment",
+    fetch: (async (input) => {
+      const u = new URL(String(input));
+      const hasCancel = u.searchParams.has("cancel_http_readonly_queries_on_client_close");
+      const hasComment = u.searchParams.has("log_comment");
+      partialCalls.push({ hasCancel, hasComment });
+      if (hasCancel) {
+        return new Response("Code: 164. DB::Exception: Setting cancel_http_readonly_queries_on_client_close should not be changed.", {
+          status: 403,
+          headers: { "x-clickhouse-exception-code": "164" },
+        });
+      }
+      return new Response(rb1, { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+  assert.equal((await partialHandler(new Request(`https://app.example${route}?tenant=acme`))).status, 200);
+  assert.equal((await partialHandler(new Request(`https://app.example${route}?tenant=acme`))).status, 200);
+  assert.deepEqual(partialCalls, [
+    { hasCancel: true, hasComment: true },
+    { hasCancel: false, hasComment: true },
+    { hasCancel: false, hasComment: true },
+  ]);
+
+  // 3. Generic Code: 164 (HTTP 403 without setting name) drops all handler-injected settings cleanly and caches.
+  const genericCalls: { hasCancel: boolean; hasComment: boolean }[] = [];
+  const genericHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    fetch: (async (input) => {
+      const u = new URL(String(input));
+      const hasCancel = u.searchParams.has("cancel_http_readonly_queries_on_client_close");
+      const hasComment = u.searchParams.has("log_comment");
+      genericCalls.push({ hasCancel, hasComment });
+      if (hasCancel || hasComment) {
+        return new Response("Code: 164. DB::Exception: Profile is readonly. (READONLY)", {
+          status: 403,
+          headers: { "x-clickhouse-exception-code": "164" },
+        });
+      }
+      return new Response(rb1, { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+  assert.equal((await genericHandler(new Request(`https://app.example${route}?tenant=acme`))).status, 200);
+  assert.equal((await genericHandler(new Request(`https://app.example${route}?tenant=acme`))).status, 200);
+  assert.deepEqual(genericCalls, [
+    { hasCancel: true, hasComment: true },
+    { hasCancel: false, hasComment: false },
+    { hasCancel: false, hasComment: false },
+  ]);
+
+  // 4. readonlyProfile: true omits both settings from request #1 (zero retries!).
+  const roExplicitCalls: { hasCancel: boolean; hasComment: boolean }[] = [];
+  const roExplicitHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    readonlyProfile: true,
+    logComment: "ignored-in-readonly",
+    fetch: (async (input) => {
+      const u = new URL(String(input));
+      const hasCancel = u.searchParams.has("cancel_http_readonly_queries_on_client_close");
+      const hasComment = u.searchParams.has("log_comment");
+      roExplicitCalls.push({ hasCancel, hasComment });
+      if (hasCancel || hasComment) return new Response("Code: 164", { status: 500, headers: { "x-clickhouse-exception-code": "164" } });
+      return new Response(rb1, { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+  assert.equal((await roExplicitHandler(new Request(`https://app.example${route}?tenant=acme`))).status, 200);
+  assert.deepEqual(roExplicitCalls, [{ hasCancel: false, hasComment: false }]);
+
+  // 5. readonlyProfile: false disables fallback and returns sanitized E-SERVER (serverCode: 164).
+  const strictFailHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    readonlyProfile: false,
+    fetch: strictReadonlyFetch,
+  });
+  const strictCallsBefore = roCalls.length;
+  const strictErrRes = await strictFailHandler(new Request(`https://app.example${route}?tenant=acme`));
+  assert.equal(strictErrRes.status, 500);
+  assert.equal(roCalls.length, strictCallsBefore + 1);
+  assert.deepEqual(await strictErrRes.json(), {
+    code: "E-SERVER",
+    message: "Upstream query execution failed.",
+    serverCode: 164,
+  });
+
+  // 6. Query-level Code: 164 (Cannot execute query in readonly mode) does NOT strip settings or retry.
+  let queryReadonlyCalls = 0;
+  const queryReadonlyHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    fetch: (async () => {
+      queryReadonlyCalls++;
+      return new Response("Code: 164. DB::Exception: Cannot execute query in readonly mode. (READONLY)", {
+        status: 500,
+        headers: { "x-clickhouse-exception-code": "164" },
+      });
+    }) as typeof globalThis.fetch,
+  });
+  const qrRes = await queryReadonlyHandler(new Request(`https://app.example${route}?tenant=acme`));
+  assert.equal(qrRes.status, 500);
+  assert.equal(queryReadonlyCalls, 1);
+
+  // 7. Non-164 headerless 500 error > 8 KiB preserves full body when exposeUpstreamErrors: true and sanitizes when false.
+  const longBody = "ERR_START_" + "x".repeat(10_000) + "_ERR_END";
+  const headerlessStreamFetch = (async () =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(enc.encode(longBody.slice(0, 5000)));
+          c.enqueue(enc.encode(longBody.slice(5000)));
+          c.close();
+        },
+      }),
+      { status: 500 },
+    )) as typeof globalThis.fetch;
+
+  const exposeLongHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    exposeUpstreamErrors: true,
+    fetch: headerlessStreamFetch,
+  });
+  const exposeLongRes = await exposeLongHandler(new Request(`https://app.example${route}?tenant=acme`));
+  assert.equal(exposeLongRes.status, 500);
+  assert.equal(await exposeLongRes.text(), longBody);
+
+  const sanitizedLongHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    exposeUpstreamErrors: false,
+    fetch: headerlessStreamFetch,
+  });
+  const sanLongRes = await sanitizedLongHandler(new Request(`https://app.example${route}?tenant=acme`));
+  assert.equal(sanLongRes.status, 500);
+  const sanLongText = await sanLongRes.text();
+  assert.doesNotMatch(sanLongText, /ERR_START|ERR_END/);
+  assert.equal((JSON.parse(sanLongText) as { code: string }).code, "E-SERVER");
+
+  // 8. Normal upstream keeps sending cancel_http_readonly_queries_on_client_close=1 and structured log_comment.
+  const normalCalls: { cancel: string | null; comment: string | null }[] = [];
+  const normalHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.internal.invalid",
+    fetch: (async (input) => {
+      const u = new URL(String(input));
+      normalCalls.push({
+        cancel: u.searchParams.get("cancel_http_readonly_queries_on_client_close"),
+        comment: u.searchParams.get("log_comment"),
+      });
+      return new Response(rb1, { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+  assert.equal((await normalHandler(new Request(`https://app.example${route}?tenant=acme`))).status, 200);
+  assert.equal(normalCalls.length, 1);
+  assert.equal(normalCalls[0]!.cancel, "1");
+  assert.equal(JSON.parse(normalCalls[0]!.comment!)["chdf"], "sealed");
+});
+
+test("L8, L9 [fixture]: #523 live ClickHouse readonly=1 user succeeds end-to-end through createSealedHandler() with auto-fallback and readonlyProfile", async () => {
+  const liveUrl = process.env["CHDF_ENGINE_URL"] ?? "http://127.0.0.1:28123";
+  let reachable = false;
+  try {
+    reachable = (await fetch(`${liveUrl}/?query=SELECT+1`)).ok;
+  } catch {
+    reachable = false;
+  }
+  if (!reachable) return;
+
+  const suffix = `${process.pid}_${Date.now() % 100_000}`;
+  const dbName = `chdf_ro523_${suffix}`;
+  const roUser = `chdf_ro523_u_${suffix}`;
+  const roPass = "ChdfRo523_2026!";
+
+  const execAdmin = async (sqlStmt: string): Promise<void> => {
+    const res = await fetch(liveUrl, { method: "POST", body: sqlStmt });
+    if (!res.ok) throw new Error(`ClickHouse HTTP ${res.status} for ${sqlStmt}: ${await res.text()}`);
+  };
+
+  try {
+    await execAdmin(`DROP USER IF EXISTS ${roUser}`);
+    await execAdmin(`DROP DATABASE IF EXISTS ${dbName}`);
+    await execAdmin(`CREATE DATABASE ${dbName}`);
+    await execAdmin(`CREATE TABLE ${dbName}.orders (id UInt32, tenant String, label String) ENGINE = Memory`);
+    await execAdmin(`INSERT INTO ${dbName}.orders VALUES (1, 'acme', 'alpha'), (2, 'acme', 'beta'), (3, 'other', 'secret')`);
+    await execAdmin(`CREATE USER ${roUser} IDENTIFIED WITH plaintext_password BY '${roPass}' SETTINGS readonly = 1`);
+    await execAdmin(`GRANT SELECT ON ${dbName}.orders TO ${roUser}`);
+
+    const orders = tableRef(dbName, "orders", { id: t.UInt32, tenant: t.String, label: t.String });
+    const q = orders.filter((r) => r.tenant.eq(param("tenant"))).select("id", "label").sortBy("id");
+    const sealed = seal({ q }, { target: "endpoints" });
+    const roAuth = { headers: { user: roUser, key: roPass } };
+
+    // 1. Default auto-fallback handler: succeeds against real readonly=1 user and caches blocked settings.
+    let upstreamCount = 0;
+    const countingFetch = ((input: string | URL | Request, init?: RequestInit) => {
+      upstreamCount++;
+      return fetch(input, init);
+    }) as typeof globalThis.fetch;
+
+    const autoHandler = createSealedHandler(sealed.serverArtifact, {
+      url: liveUrl,
+      auth: roAuth,
+      authorize: () => ({ tenant: "acme" }),
+      fetch: countingFetch,
+    });
+    const autoClient = createSealedClient(sealed.manifest, {
+      url: "https://gw.example",
+      arrow: false,
+      fetch: ((input, init) => autoHandler(new Request(input, init))) as typeof globalThis.fetch,
+    });
+
+    const t1 = await autoClient.run("q", { tenant: "other" });
+    assert.deepEqual([...t1.rows()].map((r) => ({ ...r })), [
+      { id: 1, label: "alpha" },
+      { id: 2, label: "beta" },
+    ]);
+    const callsAfterFirst = upstreamCount;
+    assert.ok(callsAfterFirst >= 1);
+
+    const t2 = await autoClient.run("q", { tenant: "other" });
+    assert.equal(t2.numRows, 2);
+    assert.equal(upstreamCount, callsAfterFirst + 1, "second query against real readonly=1 user uses cached readonly state (1 upstream call)");
+
+    // 2. Explicit readonlyProfile: true succeeds on the very first upstream call (zero Code 164 retries).
+    let explicitCount = 0;
+    const explicitHandler = createSealedHandler(sealed.serverArtifact, {
+      url: liveUrl,
+      auth: roAuth,
+      readonlyProfile: true,
+      authorize: () => ({ tenant: "acme" }),
+      fetch: ((input, init) => {
+        explicitCount++;
+        return fetch(input, init);
+      }) as typeof globalThis.fetch,
+    });
+    const explicitClient = createSealedClient(sealed.manifest, {
+      url: "https://gw.example",
+      arrow: false,
+      fetch: ((input, init) => explicitHandler(new Request(input, init))) as typeof globalThis.fetch,
+    });
+    const t3 = await explicitClient.run("q", { tenant: "other" });
+    assert.equal(t3.numRows, 2);
+    assert.equal(explicitCount, 1);
+
+    // 3. Strict readonlyProfile: false fails with E-SERVER serverCode 164 on real readonly=1 user.
+    const strictHandler = createSealedHandler(sealed.serverArtifact, {
+      url: liveUrl,
+      auth: roAuth,
+      readonlyProfile: false,
+      authorize: () => ({ tenant: "acme" }),
+    });
+    const strictClient = createSealedClient(sealed.manifest, {
+      url: "https://gw.example",
+      arrow: false,
+      retry: false,
+      fetch: ((input, init) => strictHandler(new Request(input, init))) as typeof globalThis.fetch,
+    });
+    const err = await refusalAsync(() => strictClient.run("q", { tenant: "other" }));
+    assert.equal(err.code, "E-SERVER");
+    assert.equal(err.server?.code, 164);
+  } finally {
+    await execAdmin(`DROP USER IF EXISTS ${roUser}`);
+    await execAdmin(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+
+
 
 
 

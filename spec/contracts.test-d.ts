@@ -1937,6 +1937,7 @@ const g2ClientOpts: SealedClientOptions = {
 };
 const g2HandlerOpts: SealedHandlerOptions = {
   url: "https://ch.example.com:8443",
+  readonlyProfile: true,
   timeoutMs: 10_000,
   headerTimeoutMs: 2_000,
   idleTimeoutMs: 5_000,

@@ -4529,7 +4529,22 @@ export interface SealedHandlerOptions {
   readonly fetch?: typeof globalThis.fetch;
   readonly headers?: Readonly<Record<string, string>>;
   readonly waitEndOfQuery?: boolean;
+  /**
+   * Adapt handler-injected ClickHouse settings (`cancel_http_readonly_queries_on_client_close`,
+   * `log_comment`) for strict `readonly = 1` / ClickHouse Cloud profiles (decision 0165).
+   * - `true`: omit unchangeable handler settings from the first upstream request (zero retry overhead).
+   * - `false`: strictly send handler settings without `Code: 164` fallback.
+   * - omitted (`undefined`): attempt handler settings and automatically cache/retry without rejected
+   *   settings if ClickHouse responds with `Code: 164 (READONLY)`.
+   */
+  readonly readonlyProfile?: boolean;
   readonly arrow?: boolean;
+  /**
+   * Optional request authorization / tenant-binding callback run before parameter parsing or
+   * contacting ClickHouse. Returning a `Response` short-circuits the request; throwing or rejecting
+   * invokes `onError` and returns a sanitized JSON error response (`500`, or `401`/`403` when the
+   * thrown error carries an explicit safe `httpStatus`/`status`) without leaking error details (decision 0165).
+   */
   readonly authorize?: (
     request: Request,
     endpoint: EndpointSpec,
@@ -4566,7 +4581,7 @@ export interface SealedHandlerOptions {
   readonly onRequest?: (event: SealedHandlerAuditEvent) => void;
   /** Audit callback invoked when a response finishes streaming to the client (decision 0147). Exceptions are ignored. */
   readonly onResponse?: (event: SealedHandlerAuditEvent) => void;
-  /** Audit callback invoked on upstream timeout, network error, upstream failure, or aborted stream (decision 0147). Exceptions are ignored. */
+  /** Audit callback invoked on authorization failure, upstream timeout, network error, upstream failure, or aborted stream (decision 0147, 0165). Exceptions are ignored. */
   readonly onError?: (event: SealedHandlerAuditEvent) => void;
 }
 

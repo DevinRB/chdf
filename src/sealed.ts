@@ -2057,7 +2057,7 @@ export const createSealedHandler: (
   options: SealedHandlerOptions,
 ) => (request: Request) => Promise<Response> = /* @__PURE__ */ takes(
   "createSealedHandler",
-  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize maxBodyBytes exposeUpstreamErrors signature verifyKey keyId timeoutMs headerTimeoutMs idleTimeoutMs logComment onRequest onResponse onError",
+  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize maxBodyBytes exposeUpstreamErrors signature verifyKey keyId timeoutMs headerTimeoutMs idleTimeoutMs logComment onRequest onResponse onError readonlyProfile",
   (endpoints: readonly EndpointSpec[] | string, options: SealedHandlerOptions): ((request: Request) => Promise<Response>) => {
     const specs = verifyEndpointSpecs(endpoints, {
       ...(options.signature !== undefined ? { signature: options.signature } : {}),
@@ -2069,6 +2069,13 @@ export const createSealedHandler: (
     if (typeof doFetch !== "function") fail("E-CAPABILITY", "No fetch implementation available.");
     const upstreamHeaders = options.headers !== undefined ? validateHeaders(options.headers, "createSealedHandler({ headers })") : undefined;
     const waitEndOfQuery = options.waitEndOfQuery === true;
+    if (options.readonlyProfile !== undefined && typeof options.readonlyProfile !== "boolean") {
+      fail("E-TYPE", "createSealedHandler({ readonlyProfile }) must be a boolean.");
+    }
+    const blockedSettings = new Set<string>(
+      options.readonlyProfile === true ? ["cancel_http_readonly_queries_on_client_close", "log_comment"] : [],
+    );
+    const autoReadonlyFallback = options.readonlyProfile === undefined;
     const allowArrow = options.arrow !== false;
     const authorize = options.authorize;
     if (authorize !== undefined && typeof authorize !== "function") {
@@ -2161,7 +2168,34 @@ export const createSealedHandler: (
       let serverParams: Readonly<Record<string, BindValue>> | undefined;
       const serverOwned = new Set<string>();
       if (authorize) {
-        const authOut = await authorize(request, endpoint);
+        let authOut: Awaited<ReturnType<typeof authorize>>;
+        try {
+          authOut = await authorize(request, endpoint);
+        } catch (err) {
+          let rawStatus: unknown;
+          try {
+            rawStatus =
+              err !== null && typeof err === "object"
+                ? ((err as { httpStatus?: unknown }).httpStatus ?? (err as { status?: unknown }).status)
+                : undefined;
+          } catch {
+            rawStatus = undefined;
+          }
+          const status = rawStatus === 401 || rawStatus === 403 ? rawStatus : 500;
+          const code = err instanceof ChdfError ? err.code : status === 500 ? "E-INTERNAL" : "E-AUTH";
+          const message =
+            status === 401 ? "Unauthorized." : status === 403 ? "Forbidden." : "Authorization check failed.";
+          emitAudit(onError, {
+            endpoint: endpoint.alias,
+            hash: endpoint.hash,
+            serverQueryId,
+            method,
+            status,
+            durationMs: Date.now() - startMs,
+            error: err,
+          });
+          return jsonResponse(status, { code, message });
+        }
         if (authOut instanceof Response) {
           emitAudit(onResponse, {
             endpoint: endpoint.alias,
@@ -2401,37 +2435,58 @@ export const createSealedHandler: (
       const baseSql = endpoint.sql.replace(/\s+FORMAT\s+[A-Za-z0-9_]+\s*;?\s*$/i, "").replace(/;\s*$/, "");
       const execSql = `${baseSql}\nFORMAT ${chosenFormat}`;
       const chParams = buildWireParamsForTarget(endpoint, sealedCall);
-      const settings: Record<string, string> = {};
-      if (waitEndOfQuery) settings["wait_end_of_query"] = "1";
-      settings["cancel_http_readonly_queries_on_client_close"] = "1";
-      const rawTenant = serverParams?.["tenant"] ?? serverParams?.["tenantId"] ?? serverParams?.["orgId"];
-      const safeTenant =
-        typeof rawTenant === "string" || typeof rawTenant === "number" || typeof rawTenant === "boolean"
-          ? rawTenant
-          : undefined;
-      const commentObj: Record<string, unknown> = {
-        chdf: "sealed",
-        endpoint: endpoint.alias,
-        hash: endpoint.hash,
-        ...(safeTenant !== undefined ? { tenant: safeTenant } : {}),
-      };
-      if (options.logComment !== undefined) {
-        const custom =
-          typeof options.logComment === "function" ? options.logComment(request, endpoint, serverParams) : options.logComment;
-        if (typeof custom === "string") {
-          const cleaned = custom.replace(/[\r\n\0]+/g, " ").trim().slice(0, 512);
-          if (cleaned) commentObj["comment"] = cleaned;
-        } else if (custom !== null && typeof custom === "object" && !Array.isArray(custom)) {
-          for (const [ck, cv] of Object.entries(custom)) {
-            if (FORBIDDEN_KEYS.has(ck) || /pass|secret|token|auth|cookie|key/i.test(ck)) continue;
-            if (typeof cv === "string" || typeof cv === "number" || typeof cv === "boolean") {
-              commentObj[ck] = typeof cv === "string" ? cv.replace(/[\r\n\0]+/g, " ").slice(0, 256) : cv;
+
+      let cachedCommentJson: string | undefined;
+      const getLogCommentJson = (): string => {
+        if (cachedCommentJson !== undefined) return cachedCommentJson;
+        const rawTenant = serverParams?.["tenant"] ?? serverParams?.["tenantId"] ?? serverParams?.["orgId"];
+        const safeTenant =
+          typeof rawTenant === "string" || typeof rawTenant === "number" || typeof rawTenant === "boolean"
+            ? rawTenant
+            : undefined;
+        const commentObj: Record<string, unknown> = {
+          chdf: "sealed",
+          endpoint: endpoint.alias,
+          hash: endpoint.hash,
+          ...(safeTenant !== undefined ? { tenant: safeTenant } : {}),
+        };
+        if (options.logComment !== undefined) {
+          const custom =
+            typeof options.logComment === "function" ? options.logComment(request, endpoint, serverParams) : options.logComment;
+          if (typeof custom === "string") {
+            const cleaned = custom.replace(/[\r\n\0]+/g, " ").trim().slice(0, 512);
+            if (cleaned) commentObj["comment"] = cleaned;
+          } else if (custom !== null && typeof custom === "object" && !Array.isArray(custom)) {
+            for (const [ck, cv] of Object.entries(custom)) {
+              if (FORBIDDEN_KEYS.has(ck) || /pass|secret|token|auth|cookie|key/i.test(ck)) continue;
+              if (typeof cv === "string" || typeof cv === "number" || typeof cv === "boolean") {
+                commentObj[ck] = typeof cv === "string" ? cv.replace(/[\r\n\0]+/g, " ").slice(0, 256) : cv;
+              }
             }
           }
         }
-      }
-      settings["log_comment"] = JSON.stringify(commentObj);
-      for (const [k, v] of endpoint.settings) settings[k] = v;
+        return (cachedCommentJson = JSON.stringify(commentObj));
+      };
+
+      const buildAttemptSettings = (): { readonly settings: Record<string, string>; readonly injected: string[] } => {
+        const settings: Record<string, string> = {};
+        const injected: string[] = [];
+        if (waitEndOfQuery) settings["wait_end_of_query"] = "1";
+        if (!blockedSettings.has("cancel_http_readonly_queries_on_client_close")) {
+          settings["cancel_http_readonly_queries_on_client_close"] = "1";
+          injected.push("cancel_http_readonly_queries_on_client_close");
+        }
+        if (!blockedSettings.has("log_comment")) {
+          settings["log_comment"] = getLogCommentJson();
+          injected.push("log_comment");
+        }
+        for (const [k, v] of endpoint.settings) {
+          settings[k] = v;
+          const idx = injected.indexOf(k);
+          if (idx >= 0) injected.splice(idx, 1);
+        }
+        return { settings, injected };
+      };
 
       let killed = false;
       let upstreamStarted = false;
@@ -2501,24 +2556,89 @@ export const createSealedHandler: (
             }, headerTimeoutMs)
           : undefined;
 
-      let chRes: Response;
+      let chRes!: Response;
+      let finalSettings!: Record<string, string>;
+      let prefetchedErr:
+        | { readonly bytes: Uint8Array<ArrayBuffer>; readonly reader?: ReadableStreamDefaultReader<Uint8Array>; readonly done: boolean }
+        | undefined;
+
       try {
-        const encoded = await encodeHttpRequest({
-          baseUrl,
-          sql: execSql,
-          params: chParams,
-          ...(Object.keys(settings).length ? { settings } : {}),
-          queryId: serverQueryId,
-          auth: options.auth,
-          ...(upstreamHeaders ? { headers: upstreamHeaders } : {}),
-        });
-        upstreamStarted = true;
-        chRes = await fetchWithRedirectBlock(doFetch, encoded.url, {
-          method: encoded.method,
-          headers: encoded.headers,
-          body: encoded.body,
-          signal: upstreamCtrl.signal,
-        });
+        for (let attempt = 0; ; attempt++) {
+          if (request.signal?.aborted) throw new ChdfError("E-ABORTED", "Client request aborted.");
+          if (upstreamCtrl.signal.aborted) {
+            throw upstreamCtrl.signal.reason ?? new ChdfError("E-ABORTED", "Client request aborted.");
+          }
+          const { settings, injected } = buildAttemptSettings();
+          finalSettings = settings;
+          upstreamStarted = false;
+          const encoded = await encodeHttpRequest({
+            baseUrl,
+            sql: execSql,
+            params: chParams,
+            ...(Object.keys(settings).length ? { settings } : {}),
+            queryId: serverQueryId,
+            auth: options.auth,
+            ...(upstreamHeaders ? { headers: upstreamHeaders } : {}),
+          });
+          upstreamStarted = true;
+          chRes = await fetchWithRedirectBlock(doFetch, encoded.url, {
+            method: encoded.method,
+            headers: encoded.headers,
+            body: encoded.body,
+            signal: upstreamCtrl.signal,
+          });
+          const rawExcCode = chRes.headers.get("x-clickhouse-exception-code")?.trim() ?? null;
+          const ok = chRes.status < 400 && rawExcCode === null;
+          if (ok || !autoReadonlyFallback || injected.length === 0 || attempt >= 3) break;
+          if (rawExcCode !== null && rawExcCode !== "164") break;
+          if (rawExcCode === null && chRes.status !== 400 && chRes.status !== 403 && chRes.status !== 500) break;
+
+          let errReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+          let errDone = true;
+          let handedOff = false;
+          let snippetBytes: Uint8Array<ArrayBuffer>;
+          try {
+            if (!chRes.body) {
+              snippetBytes = new Uint8Array(await chRes.arrayBuffer());
+            } else {
+              errReader = chRes.body.getReader();
+              const chunks: Uint8Array[] = [];
+              let total = 0;
+              errDone = false;
+              while (total < 8192) {
+                const { done, value } = await errReader.read();
+                if (done) {
+                  errDone = true;
+                  break;
+                }
+                if (value && value.byteLength > 0) {
+                  chunks.push(value);
+                  total += value.byteLength;
+                }
+              }
+              snippetBytes = concatBytes(chunks) as Uint8Array<ArrayBuffer>;
+            }
+            const errText = decodeUtf8(snippetBytes.subarray(0, 8192));
+            const isCode164 = rawExcCode === "164" || /\bCode:\s*164\b/.test(errText);
+            const isQueryReadonly = /cannot execute query in readonly mode/i.test(errText);
+            if (!isCode164 || isQueryReadonly) {
+              prefetchedErr = { bytes: snippetBytes, ...(errReader ? { reader: errReader } : {}), done: errDone };
+              handedOff = true;
+              break;
+            }
+            const matched = injected.filter((name) => errText.includes(name));
+            for (const name of matched.length > 0 ? matched : injected) {
+              blockedSettings.add(name);
+            }
+          } finally {
+            if (errReader && !handedOff) {
+              if (!errDone) {
+                try { await errReader.cancel(); } catch { /* ignore */ }
+              }
+              try { errReader.releaseLock(); } catch { /* ignore */ }
+            }
+          }
+        }
         if (headerTimer !== undefined) clearTimeout(headerTimer);
       } catch (err) {
         if (headerTimer !== undefined) clearTimeout(headerTimer);
@@ -2546,7 +2666,14 @@ export const createSealedHandler: (
       if (!isOk && !exposeUpstreamErrors) {
         if (totalTimer !== undefined) clearTimeout(totalTimer);
         detachAbort();
-        try { await chRes.body?.cancel(); } catch { /* ignore */ }
+        if (prefetchedErr?.reader) {
+          if (!prefetchedErr.done) {
+            try { await prefetchedErr.reader.cancel(); } catch { /* ignore */ }
+          }
+          try { prefetchedErr.reader.releaseLock(); } catch { /* ignore */ }
+        } else {
+          try { await chRes.body?.cancel(); } catch { /* ignore */ }
+        }
         const outStatus = chRes.status === 401 || chRes.status === 403 || chRes.status < 400 ? 502 : chRes.status;
         const safeHeaders: Record<string, string> = {};
         const rawExcCode = chRes.headers.get("x-clickhouse-exception-code")?.trim();
@@ -2579,7 +2706,7 @@ export const createSealedHandler: (
         resHeaders.set("x-clickhouse-format", chosenFormat);
         const isCredentialed =
           authorize !== undefined || request.headers.has("authorization") || request.headers.has("cookie");
-        const isBuffered = settings["wait_end_of_query"] === "1" || settings["http_wait_end_of_query"] === "1";
+        const isBuffered = finalSettings["wait_end_of_query"] === "1" || finalSettings["http_wait_end_of_query"] === "1";
         const canCache = method === "GET" && isBuffered && endpoint.cacheTtlSeconds !== undefined && endpoint.cacheTtlSeconds > 0;
         if (canCache) {
           resHeaders.set("cache-control", `${isCredentialed ? "private" : "public"}, max-age=${endpoint.cacheTtlSeconds}`);
@@ -2623,15 +2750,19 @@ export const createSealedHandler: (
       };
 
       const rawBody = chRes.body;
-      if (!rawBody) {
-        const buf = await chRes.arrayBuffer();
+      if (!rawBody || (prefetchedErr && (!prefetchedErr.reader || prefetchedErr.done))) {
+        if (prefetchedErr?.reader) {
+          try { prefetchedErr.reader.releaseLock(); } catch { /* ignore */ }
+        }
+        const buf = prefetchedErr ? prefetchedErr.bytes : await chRes.arrayBuffer();
         if (totalTimer !== undefined) clearTimeout(totalTimer);
         detachAbort();
         emitDone(buf.byteLength);
         return new Response(buf, { status: chRes.status, headers: resHeaders });
       }
 
-      const reader = rawBody.getReader();
+      const reader = prefetchedErr?.reader ?? rawBody.getReader();
+      let pendingPrefix: Uint8Array | undefined = prefetchedErr?.bytes;
       let totalBytes = 0;
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
       const clearIdle = (): void => {
@@ -2656,6 +2787,7 @@ export const createSealedHandler: (
       const wrappedStream = new ReadableStream<Uint8Array>({
         async pull(controller) {
           if (upstreamCtrl.signal.aborted || timedOutMsg !== undefined) {
+            pendingPrefix = undefined;
             cleanupAll();
             const reason = timedOutMsg
               ? new ChdfError("E-TIMEOUT", timedOutMsg)
@@ -2664,6 +2796,15 @@ export const createSealedHandler: (
             try { await reader.cancel(reason); } catch { /* ignore */ }
             controller.error(reason);
             return;
+          }
+          if (pendingPrefix !== undefined) {
+            const prefix = pendingPrefix;
+            pendingPrefix = undefined;
+            if (prefix.byteLength > 0) {
+              totalBytes += prefix.byteLength;
+              controller.enqueue(prefix);
+              return;
+            }
           }
           let idleTimedOut = false;
           if (idleTimeoutMs !== undefined) {
@@ -2705,6 +2846,7 @@ export const createSealedHandler: (
           }
         },
         async cancel(reason) {
+          pendingPrefix = undefined;
           cleanupAll();
           fireKillQuery();
           try { await reader.cancel(reason); } catch { /* ignore */ }
