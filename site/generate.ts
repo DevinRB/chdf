@@ -918,9 +918,9 @@ export async function generateDocs(): Promise<{
 
   const budgetsMd = readFileSync(resolve(ROOT, "BUDGETS.md"), "utf8");
   const budgetBytes = parseBudgetBytes(budgetsMd);
-  const coreTypicalKb = formatKb(budgetBytes.get("core.typical.gzip"), "211.5 kB");
-  const coreFullKb = formatKb(budgetBytes.get("core.gzip"), "277.2 kB");
-  const sealedKb = formatKb(budgetBytes.get("sealed.gzip"), "37.5 kB");
+  const coreTypicalKb = formatKb(budgetBytes.get("core.typical.gzip"), "229.8 kB");
+  const coreFullKb = formatKb(budgetBytes.get("core.gzip"), "303.1 kB");
+  const sealedKb = formatKb(budgetBytes.get("sealed.gzip"), "37.6 kB");
   const serverVersionsLabel = readServerVersionsLabel();
   const surfaceMembers = readFileSync(resolve(ROOT, "dogfood/golden/surface.txt"), "utf8")
     .split("\n")
@@ -1195,7 +1195,7 @@ All \`@chdf/chdf\` subpath entry points are shipped as pure ESM modules with zer
 Every \`Frame\` is immutable and lazy: calling \`.filter()\`, \`.assign()\`, \`.groupBy()\`, or even \`await frame\` performs **zero network requests** (\`L1\`). Execution happens only when you invoke an async terminal (\`.collect()\`, \`.head()\`, \`.show()\`, \`.scalar()\`, \`.stream()\`, \`.toArrow()\`).
 
 - **Offline SQL inspection:** \`.sql()\` is a pure function (\`L15\`) of the plan, catalog snapshot, parameter bindings, capability set, codec, \`now\` timestamp, and compiler version — returning a single deterministic line of ClickHouse SQL alongside typed parameters (\`L8\`).
-- **In-memory local execution:** Wrap any materialized \`Table\` (from ClickHouse or \`@chdf/chdf/io\`) with \`toLocal(table)\` to run \`filter\`, \`select\`, \`assign\`, \`drop\`, \`rename\`, \`distinct\`, \`sortBy\`, \`limit\`, \`groupBy().agg()\`, and \`join\` / \`leftJoin\` with zero network traffic.
+- **In-memory local execution:** Wrap any materialized \`Table\` (from ClickHouse or \`@chdf/chdf/io\`) with \`toLocal(table)\` to run \`filter\`, \`select\`, \`drop\`, \`rename\`, \`assign\`, \`explode\`, \`distinct\`, \`sortBy\`, \`limit\`, \`limitBy\`, \`union\`, \`latestBy\`, \`expect\` (\`unique\`, \`notNull\`, \`between\`, \`matches\`), \`agg\`/\`groupBy().agg()\`, windows (\`over\`, \`shift\`, \`cum\`, \`roll\`), all \`71\` core built-ins, \`Map.at\`, \`join\` (\`inner\`, \`left\`, \`full\`, \`semi\`, \`anti\`), and \`asofJoin\` with zero network traffic.
 
 ## 2. Expressions, Formulas & Parameters
 
@@ -1212,16 +1212,16 @@ Promote shared dimensions, measures, and relations with \`createModel()\`, then 
 
 ## 4. Roles, Laws & Proof Ledger (\`L12\`, \`checkCausal\`)
 
-\`chdf\` tracks clock roles (\`eventTime\`, \`knownAt\`, \`entityKeys\`, \`tieBreakSeq\`) and measure additivity (\`additive\`, \`nonAdditive\`, \`ratio\`, \`snapshot\`, \`none\`) through every verb (\`L12\`):
+\`chdf\` tracks clock roles (\`eventTime\`, \`knownAt\`, \`recordedAt\`, \`entityKeys\`, \`tieBreakSeq\`), identifier/concordance schemes (\`withRoles({ identifiers, concordance })\`), and measure additivity (\`additive\`, \`nonAdditive\`, \`ratio\`, \`snapshot\`, \`none\`) through every verb (\`L12\`):
 
-- **Look-ahead detection:** \`checkCausal()\` and \`.expect(law.causal())\` reject forward shifts (\`shift(-1)\`), forward \`asofJoin\`, and post-event \`knownAt\` leakage unless explicitly overridden with \`allowLookahead\`.
-- **Proof & assumption ledger:** \`.expect(law.unique(...))\` and \`.ledger()\` record static proofs, runtime checks, and explicit modeling assumptions (\`A-MODEL-ASSUMPTION\`, \`A-NONCAUSAL\`), enforceable via \`chdf check --require-causal --no-assumptions\`.
+- **Look-ahead & vintage detection:** \`checkCausal()\` and \`.expect(law.causal())\` reject forward shifts (\`shift(-1)\`), forward \`asofJoin\`, post-event \`knownAt\` leakage, and point-in-time \`recordedAt\` violations (\`recordedAsOf\`, \`vintagePolicy\`) unless explicitly overridden with \`allowLookahead\`.
+- **Proof & assumption ledger:** \`.expect(law.unique(...))\`, \`law.notNull(...)\`, \`law.between(...)\`, \`law.matches(...)\`, and \`.ledger()\` record static proofs, runtime checks, declared \`CHECK\` domain bounds/patterns, and explicit modeling assumptions (\`A-MODEL-ASSUMPTION\`, \`A-NONCAUSAL\`), enforceable via \`chdf check --require-causal --no-assumptions\`.
 
 ## 5. Sealed Queries (\`@chdf/chdf/seal\` & \`@chdf/chdf/sealed\`)
 
 Freeze reviewed queries at build time with \`chdf seal\` (targeting \`endpoints\`, \`handlers\`, \`views\`, or \`direct\`):
 
-- Browser bundles import only [\`@chdf/chdf/sealed\`](/api/sealed) (~37.5 kB gzipped, zero SQL generator, zero compiler, zero Arrow codec by default).
+- Browser bundles import only [\`@chdf/chdf/sealed\`](/api/sealed) (~${sealedKb} gzipped, zero SQL generator, zero compiler, zero Arrow codec by default).
 - \`createSealedHandler()\` provides a zero-dependency Web-Fetch gateway with \`authorize()\` tenant parameter injection, \`Cache-Control\` / \`Vary\` isolation, \`maxBodyBytes\` limits, sanitized errors, and HMAC-SHA256 / Ed25519 manifest signature verification (\`sealVersion: "1.0"\`).
 
 ## 6. Offline Materialized View Synthesis (\`synthesizeMv\`)
@@ -1231,6 +1231,7 @@ Freeze reviewed queries at build time with \`chdf seal\` (targeting \`endpoints\
 - \`mv.sql\`: \`CREATE TABLE ... ENGINE = AggregatingMergeTree()\`, \`CREATE MATERIALIZED VIEW ... TO ...\`, and commented backfill \`INSERT INTO ... SELECT\`.
 - \`mv-reads.sql\`: L9-normalized \`...Merge()\` queries matching \`Frame.sql()\` semantics (empty \`sum = 0\`, ratio division post-merge, \`ddof\` guards).
 - \`mv-catalog.json\`: ready-to-load \`CatalogSnapshot\` for querying the synthesized rollup table in \`chdf\`.
+- **View & Refreshable MV lineage:** \`CatalogSnapshot\` captures \`viewKind\` (\`"view" | "materialized" | "refreshable" | "live" | "window"\`), \`viewMeta\`, and \`rmvSourceView\` cadence/source dependencies, surfaced offline via \`frame.info().sources\`.
 `,
   );
 

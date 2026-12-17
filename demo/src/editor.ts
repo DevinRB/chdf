@@ -74,6 +74,14 @@ export const SANDBOX_ENV_DTS = `import type {
   rowNumber as _rowNumber,
   rank as _rank,
   denseRank as _denseRank,
+  ntile as _ntile,
+  percentRank as _percentRank,
+  cumeDist as _cumeDist,
+  nthValue as _nthValue,
+  coalesce as _coalesce,
+  greatest as _greatest,
+  least as _least,
+  subquery as _subquery,
   sql as _sql,
   tableRef as _tableRef,
   catalog as _catalog,
@@ -81,6 +89,9 @@ export const SANDBOX_ENV_DTS = `import type {
   planHash as _planHash,
   loadPlan as _loadPlan,
   rolesOf as _rolesOf,
+  build as _build,
+  wireParams as _wireParams,
+  ChdfError as _ChdfError,
   ts as _ts,
   exact as _exact,
   toLocal as _toLocal,
@@ -110,6 +121,7 @@ import type {
   fromTsv as _fromTsv,
   toCsv as _toCsv,
   toJson as _toJson,
+  toJsonSchema as _toJsonSchema,
   toNdjson as _toNdjson,
   toTsv as _toTsv,
 } from "chdf/io";
@@ -139,13 +151,25 @@ declare global {
   const now: typeof _now;
   const when: typeof _when;
   const dictGet: typeof _dictGet;
-  /** Declarative frame laws (\`law.unique(...)\`, \`law.notNull(...)\`, \`law.causal()\`) checked via \`.expect(...)\`. */
+  /** Declarative frame laws (\`law.unique(...)\`, \`law.notNull(...)\`, \`law.between(...)\`, \`law.matches(...)\`, \`law.causal()\`) checked via \`.expect(...)\`. */
   const law: typeof _law;
   const expr: typeof _expr;
   const where: typeof _where;
   const rowNumber: typeof _rowNumber;
   const rank: typeof _rank;
   const denseRank: typeof _denseRank;
+  const ntile: typeof _ntile;
+  const percentRank: typeof _percentRank;
+  const cumeDist: typeof _cumeDist;
+  const nthValue: typeof _nthValue;
+  /** First non-NULL value across two or more expressions or literals. */
+  const coalesce: typeof _coalesce;
+  /** Maximum across two or more ordered expressions or literals. */
+  const greatest: typeof _greatest;
+  /** Minimum across two or more ordered expressions or literals. */
+  const least: typeof _least;
+  /** Embed an uncorrelated single-column scalar subquery proved to return at most one row (\`NULL\` if empty). */
+  const subquery: typeof _subquery;
   const fn: FnNamespace;
   const aggFn: AggFnNamespace;
   const sql: typeof _sql;
@@ -158,6 +182,13 @@ declare global {
   /** Validate untrusted JSON into a branded chdf Plan (\`{ mode: "safe" }\`). */
   const loadPlan: typeof _loadPlan;
   const rolesOf: typeof _rolesOf;
+  /** Low-level plan and expression AST constructors (\`build.planOf\`, \`build.exprOf\`, \`build.frame\`, ...). */
+  const build: typeof _build;
+  /** Extract ClickHouse wire parameter values from a compiled query. */
+  const wireParams: typeof _wireParams;
+  /** Structured chdf compile/runtime error with error code, suggestion, and offending plan location. */
+  const ChdfError: typeof _ChdfError;
+  type ChdfError = _ChdfError;
   /** Time-series helpers (\`ts.rollingStats\`, \`ts.ohlcv\`, \`ts.returns\`, \`ts.zscore\`, \`ts.vwap\`, \`ts.lagFeatures\`). */
   const ts: typeof _ts;
   /** Overflow-free exact Int256 statistics (\`exact.std\`, \`exact.var\`, \`exact.cov\`, \`exact.wavg\`). */
@@ -196,6 +227,8 @@ declare global {
   const toTsv: typeof _toTsv;
   /** Serialize an immutable Table to a JSON array string without precision loss. */
   const toJson: typeof _toJson;
+  /** Generate deterministic JSON Schema (\`parameters\` and \`row\`) from a compiled or sealed query descriptor. */
+  const toJsonSchema: typeof _toJsonSchema;
   /** Serialize an immutable Table to newline-delimited JSON (NDJSON). */
   const toNdjson: typeof _toNdjson;
   /** Define a reusable semantic model with governed measures, derived dimensions, and m:1 relations. */
@@ -640,6 +673,14 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "rowNumber",
   "rank",
   "denseRank",
+  "ntile",
+  "percentRank",
+  "cumeDist",
+  "nthValue",
+  "coalesce",
+  "greatest",
+  "least",
+  "subquery",
   "fn",
   "aggFn",
   "sql",
@@ -649,6 +690,9 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "planHash",
   "loadPlan",
   "rolesOf",
+  "build",
+  "wireParams",
+  "ChdfError",
   "ts",
   "exact",
   "qf",
@@ -668,6 +712,7 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "toCsv",
   "toTsv",
   "toJson",
+  "toJsonSchema",
   "toNdjson",
   "createModel",
   "defineModel",
@@ -675,7 +720,9 @@ const CHDF_SANDBOX_GLOBALS = new Set<string>([
   "rollup",
   "validateRequest",
   "fromRequest",
+  "semanticOverlay",
   "seal",
+  "createSealedHandler",
   "toSource",
   "parseSource",
   "help",

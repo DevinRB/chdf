@@ -5,9 +5,10 @@
 // Usage:
 //   node demo/build.ts               build demo/dist/ (static SPA + Monaco workers + generated-libs.ts)
 //   node demo/build.ts --standalone  also emit self-contained demo/dist/standalone.html
+//   node demo/build.ts --skip-dist   reuse existing dist/*.d.ts even if source files have newer mtimes
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, relative, resolve } from "node:path";
 import { build, type Plugin } from "esbuild";
 import { buildDist } from "../tools/build.ts";
 
@@ -193,25 +194,88 @@ async function emitStandaloneHtml(): Promise<{ readonly outPath: string; readonl
   return { outPath, bytes: Buffer.byteLength(html, "utf8") };
 }
 
-export async function buildDemo(options: { readonly standalone?: boolean } = {}): Promise<{
+const REQUIRED_DIST_DTS: readonly string[] = [
+  "contracts.d.ts",
+  "index.d.ts",
+  "arrow.d.ts",
+  "io.d.ts",
+  "packs/qf.d.ts",
+  "packs/otel.d.ts",
+  "packs/macro.d.ts",
+  "packs/futures.d.ts",
+  "packs/analytics.d.ts",
+  "packs/genai.d.ts",
+  "packs/ops.d.ts",
+  "seal.d.ts",
+  "sealed.d.ts",
+  "guide.d.ts",
+  "guide/packs.d.ts",
+];
+
+function collectFilesRecursive(dir: string, out: string[] = []): string[] {
+  if (!existsSync(dir)) return out;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const abs = resolve(dir, entry.name);
+    if (entry.isDirectory()) collectFilesRecursive(abs, out);
+    else if (entry.isFile()) out.push(abs);
+  }
+  return out;
+}
+
+/**
+ * Returns a human-readable reason if any required `dist/*.d.ts` is missing or older than
+ * `src/**`, `spec/contracts.ts`, `tools/build.ts`, `package.json`, or `BUDGETS.md`.
+ */
+export function findStaleDistReason(rootDir = ROOT, distDir = DIST): string | null {
+  let oldestDist: { readonly rel: string; readonly mtimeMs: number } | undefined;
+  for (const rel of REQUIRED_DIST_DTS) {
+    const abs = resolve(distDir, rel);
+    if (!existsSync(abs)) return `dist/ declarations missing (${rel})`;
+    const mtimeMs = statSync(abs).mtimeMs;
+    if (!oldestDist || mtimeMs < oldestDist.mtimeMs) {
+      oldestDist = { rel: `dist/${rel}`, mtimeMs };
+    }
+  }
+  if (!oldestDist) return "dist/ declarations missing";
+
+  const inputs: string[] = [
+    ...collectFilesRecursive(resolve(rootDir, "src")),
+    resolve(rootDir, "spec/contracts.ts"),
+    resolve(rootDir, "tools/build.ts"),
+    resolve(rootDir, "package.json"),
+    resolve(rootDir, "BUDGETS.md"),
+  ];
+  let latestInput: { readonly rel: string; readonly mtimeMs: number } | undefined;
+  for (const abs of inputs) {
+    if (!existsSync(abs)) continue;
+    const mtimeMs = statSync(abs).mtimeMs;
+    if (!latestInput || mtimeMs > latestInput.mtimeMs) {
+      latestInput = { rel: relative(rootDir, abs).replaceAll("\\", "/"), mtimeMs };
+    }
+  }
+  if (latestInput && latestInput.mtimeMs > oldestDist.mtimeMs) {
+    return `dist/ declarations stale (${latestInput.rel} is newer than ${oldestDist.rel})`;
+  }
+  return null;
+}
+
+export async function buildDemo(options: { readonly standalone?: boolean; readonly skipDist?: boolean } = {}): Promise<{
   readonly libs: { readonly outPath: string; readonly count: number; readonly bytes: number };
   readonly workers: readonly { readonly name: string; readonly bytes: number }[];
   readonly appBundled: boolean;
   readonly standalone?: { readonly outPath: string; readonly bytes: number };
 }> {
-  // Step A: Ensure dist/contracts.d.ts (and companion dist/*.d.ts) exist.
-  if (
-    !existsSync(resolve(DIST, "contracts.d.ts")) ||
-    !existsSync(resolve(DIST, "sealed.d.ts")) ||
-    !existsSync(resolve(DIST, "packs/macro.d.ts")) ||
-    !existsSync(resolve(DIST, "packs/futures.d.ts")) ||
-    !existsSync(resolve(DIST, "packs/analytics.d.ts")) ||
-    !existsSync(resolve(DIST, "packs/genai.d.ts")) ||
-    !existsSync(resolve(DIST, "packs/ops.d.ts")) ||
-    !existsSync(resolve(DIST, "guide/packs.d.ts"))
-  ) {
-    console.log("dist/ declarations missing — running tools/build.ts ...");
+  // Step A: Ensure dist/*.d.ts declarations exist and are fresher than src/**, spec/contracts.ts, and BUDGETS.md.
+  const missingDts = REQUIRED_DIST_DTS.find((rel) => !existsSync(resolve(DIST, rel)));
+  if (missingDts) {
+    console.log(`dist/ declarations missing (${missingDts}) — running tools/build.ts ...`);
     await buildDist();
+  } else if (!options.skipDist) {
+    const staleReason = findStaleDistReason();
+    if (staleReason) {
+      console.log(`${staleReason} — running tools/build.ts ...`);
+      await buildDist();
+    }
   }
 
   // Step B: Generate demo/src/generated-libs.ts for Monaco TypeScript IntelliSense.
@@ -272,6 +336,7 @@ export async function buildDemo(options: { readonly standalone?: boolean } = {})
 if (import.meta.main) {
   const t0 = performance.now();
   const standalone = process.argv.includes("--standalone");
-  await buildDemo({ standalone });
+  const skipDist = process.argv.includes("--skip-dist");
+  await buildDemo({ standalone, skipDist });
   console.log(`demo:build finished in ${Math.round(performance.now() - t0)} ms.`);
 }

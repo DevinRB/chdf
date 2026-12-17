@@ -21,7 +21,6 @@ import type {
   Connection,
   DateTimePrecision,
   DoctorReport,
-  Law,
   LawResult,
   PlanNode,
   QueryBudget,
@@ -58,12 +57,19 @@ import {
   detectUniformMidnightUtc,
   foldEnumInToken,
   formatCellDisplay,
+  formatClockRole,
   formatCodecLabel,
+  formatDomainSummary,
+  formatDurationLabel,
   formatElapsedMs,
+  formatFrameSourceSummary,
   formatHumanCount,
+  formatLawText,
+  formatRmvSourceSummary,
   formatTablePreview,
   formatTelemetryLine,
   formatTypeBadge,
+  labelForPlanNode,
   shouldShowMicroBar,
   splitMidnightUtc,
   type TelemetryState,
@@ -383,47 +389,6 @@ interface VerbChipInfo {
   readonly label: string;
 }
 
-function labelForPlanNode(node: PlanNode): string {
-  switch (node.kind) {
-    case "scan":
-      return `scan(${node.table})`;
-    case "filter":
-      return "filter";
-    case "project":
-      return node.mode === "select" ? "select" : "assign";
-    case "aggregate":
-      if (node.bucket) return "resample + agg";
-      if (node.keys.length > 0) return "groupBy + agg";
-      return "agg";
-    case "sort":
-      return "sortBy";
-    case "limit":
-      return "limit";
-    case "limitBy":
-      return "limitBy";
-    case "latestBy":
-      return "latestBy";
-    case "distinct":
-      return "distinct";
-    case "drop":
-      return "drop";
-    case "rename":
-      return "rename";
-    case "join":
-      return `${node.how}Join`;
-    case "asofJoin":
-      return "asofJoin";
-    case "union":
-      return "union";
-    case "annotate":
-      return "withRoles";
-    case "expect":
-      return "expect";
-    default:
-      return node.kind;
-  }
-}
-
 function extractVerbChips(outcome: CompileOutcome): readonly VerbChipInfo[] {
   const map = outcome.map;
   if (!map || map.length === 0) return [];
@@ -721,17 +686,6 @@ function buildSealedClientSnippet(alias: string, target: SealTarget, paramNames:
     `const table = await client.run(${JSON.stringify(alias)}${paramsObj});`,
     `for (const row of table.rows()) console.log(row);`,
   ].join("\n");
-}
-
-function formatLawText(lawSpec: Law): string {
-  if (lawSpec.kind === "unique") return `law.unique(${lawSpec.keys.map((k) => JSON.stringify(k)).join(", ")})`;
-  if (lawSpec.kind === "notNull") return `law.notNull(${lawSpec.columns.map((c) => JSON.stringify(c)).join(", ")})`;
-  if (lawSpec.kind === "between") {
-    const opts = [lawSpec.minExclusive ? "minExclusive: true" : "", lawSpec.maxExclusive ? "maxExclusive: true" : ""].filter(Boolean);
-    return `law.between(${JSON.stringify(lawSpec.column)}, ${lawSpec.min}, ${lawSpec.max}${opts.length ? `, { ${opts.join(", ")} }` : ""})`;
-  }
-  if (lawSpec.kind === "matches") return `law.matches(${JSON.stringify(lawSpec.column)}, ${JSON.stringify(lawSpec.pattern)})`;
-  return `law.causal(${JSON.stringify(lawSpec.granularity)})`;
 }
 
 // ---- Main Application State & Controller ------------------------------------
@@ -3192,10 +3146,31 @@ class PlaygroundApp {
       const r = roles.roles;
       if (r.eventTime) roleEntries.push(`eventTime: <code>${escHtml(r.eventTime)}</code>`);
       if (r.entityKeys?.length) roleEntries.push(`entityKeys: <code>[${r.entityKeys.map(escHtml).join(", ")}]</code>`);
+      if (r.tieBreakSeq) roleEntries.push(`tieBreakSeq: <code>${escHtml(r.tieBreakSeq)}</code>`);
       if (r.uniqueOrder) roleEntries.push(`uniqueOrder: <code>true</code>`);
       if (r.uniqueKeys) roleEntries.push(`uniqueKeys: <code>true</code>`);
-      if (r.knownAt) roleEntries.push(`knownAt: <code>${escHtml(r.knownAt.column)}</code>`);
-      if (r.validInterval) roleEntries.push(`validInterval: <code>${escHtml(JSON.stringify(r.validInterval))}</code>`);
+      if (r.knownAt) roleEntries.push(`knownAt: <code>${escHtml(formatClockRole(r.knownAt))}</code>`);
+      if (r.recordedAt) roleEntries.push(`recordedAt: <code>${escHtml(formatClockRole(r.recordedAt))}</code>`);
+      if (r.assumedLag) roleEntries.push(`assumedLag: <code>${escHtml(formatDurationLabel(r.assumedLag))}</code>`);
+      if (r.lateness) roleEntries.push(`lateness: <code>${escHtml(formatDurationLabel(r.lateness))}</code>`);
+      if (r.appendOnly !== undefined) roleEntries.push(`appendOnly: <code>${r.appendOnly ? "true" : "false"}</code>`);
+      if (r.concordance) roleEntries.push(`concordance: <code>true</code>`);
+      if (r.validInterval) {
+        const iv =
+          "column" in r.validInterval
+            ? `${r.validInterval.column} (step ${formatDurationLabel(r.validInterval.step)}, ${r.validInterval.label})`
+            : `[${r.validInterval[0]}, ${r.validInterval[1]})`;
+        roleEntries.push(`validInterval: <code>${escHtml(iv)}</code>`);
+      }
+      if (r.identifiers?.length) {
+        const idSummary = r.identifiers
+          .map(([col, id]) => ("scheme" in id ? `${col}=${id.scheme}` : `${col}=disabled`))
+          .join(", ");
+        roleEntries.push(`identifiers: <code>${escHtml(idSummary)}</code>`);
+      }
+      if (r.assumptions?.length) {
+        roleEntries.push(`assumptions: ${r.assumptions.map((a) => `<code>${escHtml(a)}</code>`).join(", ")}`);
+      }
     }
 
     const rolesCard = roles
@@ -3262,28 +3237,52 @@ class PlaygroundApp {
         })()
       : "";
 
+    const sources = outcome.info?.sources ?? [];
+    const sourcesTable = sources.length
+      ? `<div class="sub-section">
+          <div class="sub-title"><span>Sources (frame.info().sources)</span></div>
+          <table class="kv-table">
+            <thead><tr><th>Source</th><th>Engine / View</th><th>RMV Lineage</th></tr></thead>
+            <tbody>
+              ${sources
+                .map((s) => {
+                  const target = `${s.database}.${s.table}`;
+                  const engineView = s.viewKind
+                    ? `${s.engine} (${s.viewKind} view)`
+                    : s.isView
+                      ? `${s.engine} (view)`
+                      : s.engine;
+                  const rmvText = s.rmvSourceView ? formatRmvSourceSummary(s.rmvSourceView) : "—";
+                  return `<tr>
+                    <td title="${escHtml(formatFrameSourceSummary(s))}">${escHtml(target)}</td>
+                    <td>${escHtml(engineView)}</td>
+                    <td>${escHtml(rmvText)}</td>
+                  </tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>`
+      : "";
+
     const fields = outcome.info?.fields ?? [];
     const fieldsTable = fields.length
       ? `<div class="sub-section">
           <div class="sub-title"><span>Output Columns &amp; Domains (frame.info())</span></div>
           <table class="kv-table">
-            <thead><tr><th>Column</th><th>ClickHouse Type</th><th>Origin</th><th>Domain</th></tr></thead>
+            <thead><tr><th>Column</th><th>ClickHouse Type</th><th>Roles</th><th>Origin</th><th>Domain</th></tr></thead>
             <tbody>
               ${fields
                 .map((f) => {
+                  const colRoles = f.roles.length ? f.roles.join(", ") : "—";
                   const origin = f.origin ? `${f.origin.database}.${f.origin.table}.${f.origin.column}` : "computed";
-                  const dom =
-                    f.domain.list?.values.length
-                      ? `${f.domain.list.standing}: ${f.domain.list.values
-                          .slice(0, 6)
-                          .map((v) => v.value ?? "null")
-                          .join(", ")}${f.domain.list.values.length > 6 ? ` (+${f.domain.list.values.length - 6})` : ""}`
-                      : "open";
+                  const dom = formatDomainSummary(f.domain);
                   const typeStr = f.typeText ?? "";
                   const badge = formatTypeBadge(typeStr);
                   return `<tr>
                     <td>${escHtml(f.name)}</td>
                     <td title="${escHtml(badge.full || "Any")}">${escHtml(badge.short)}</td>
+                    <td>${escHtml(colRoles)}</td>
                     <td>${escHtml(origin)}</td>
                     <td>${escHtml(dom)}</td>
                   </tr>`;
@@ -3303,6 +3302,7 @@ class PlaygroundApp {
           ${advisoriesCard}
           ${ledgerCard}
         </div>
+        ${sourcesTable}
         ${fieldsTable}
       </div>
     `;
