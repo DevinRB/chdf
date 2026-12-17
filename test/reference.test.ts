@@ -16,7 +16,7 @@ import { fixture, NOW } from "../dogfood/fixture.ts";
 import { questions } from "../dogfood/queries.ts";
 import { DATABASE as DOGFOOD, spec as dogfoodSpec } from "../dogfood/tables.ts";
 import { uses } from "../dogfood/uses.ts";
-import { ChdfError, canonicalize, count, lit, loadPlan, param, subquery, t, tableRef, wireParams, type BindValue } from "../src/index.ts";
+import { ChdfError, canonicalize, count, law, lit, loadPlan, param, subquery, t, tableRef, wireParams, type BindValue } from "../src/index.ts";
 import type { Plan } from "../src/plan.ts";
 import { testing } from "../src/rewrite.ts";
 import { corpus } from "./corpus.ts";
@@ -1447,3 +1447,147 @@ test("S25, L13 [fixture]: uncorrelated scalar subquery() matches reference() acr
     /Code: 125\b/,
   );
 });
+
+test("S2, S3, S4, S10 [fixture]: reference() matches ClickHouse across single-float NaN edge cases, composite Array/Map first/last/argMax/argMin, and order-ties (#521)", () => {
+  db.exec(`
+    CREATE TABLE ${FIXTURE}.h5_ref_521 (
+      g Int32,
+      ord Int32,
+      v Nullable(String),
+      k32 Float32,
+      k64 Float64,
+      kn Nullable(Float64),
+      arr Array(Int32),
+      mp Map(String, Int32)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO ${FIXTURE}.h5_ref_521 VALUES
+      (1, 1, 'a_nan',     nan,  nan,  nan,  [1, 2], map('a', 1)),
+      (1, 2, 'b_ninf',    -inf, -inf, -inf, [3],    map('b', 2)),
+      (2, 1, 'a_pinf',    inf,  inf,  inf,  [4],    map('c', 3)),
+      (2, 2, 'b_nan',     nan,  nan,  nan,  [5],    map('d', 4)),
+      (3, 1, 'only_nan',  -nan, -nan, -nan, [6],    map('e', 5)),
+      (4, 1, 'a_nullk',   0,    0,    NULL, [7],    map('f', 6)),
+      (4, 2, 'b_nan',     nan,  nan,  nan,  [8],    map('g', 7)),
+      (5, 1, NULL,        nan,  nan,  nan,  [9],    map('h', 8)),
+      (5, 2, 'ok',        nan,  nan,  nan,  [10],   map('i', 9)),
+      (6, 1, 'only_null', 0,    0,    NULL, [11],   map('j', 10)),
+      (7, 1, 'tie_a',     nan,  nan,  nan,  [12],   map('k', 11)),
+      (7, 2, 'tie_b',     nan,  nan,  nan,  [13],   map('l', 12))
+  `);
+
+  const tbl = tableRef(FIXTURE, "h5_ref_521", {
+    g: t.Int32,
+    ord: t.Int32,
+    v: t.Nullable(t.String),
+    k32: t.Float32,
+    k64: t.Float64,
+    kn: t.Nullable(t.Float64),
+    arr: t.Array(t.Int32),
+    mp: t.Map(t.String, t.Int32),
+  }).expect(law.unique("g", "ord"), { assume: true });
+
+  const refTables = new Map<string, Table>([
+    [
+      `${FIXTURE}.h5_ref_521`,
+      {
+        columns: [
+          { name: "g", type: "Int32" },
+          { name: "ord", type: "Int32" },
+          { name: "v", type: "Nullable(String)" },
+          { name: "k32", type: "Float32" },
+          { name: "k64", type: "Float64" },
+          { name: "kn", type: "Nullable(Float64)" },
+          { name: "arr", type: "Array(Int32)" },
+          { name: "mp", type: "Map(String, Int32)" },
+        ],
+        rows: [
+          ["1", "1", "a_nan", "NaN", "NaN", "NaN", '["1","2"]', '[["a","1"]]'],
+          ["1", "2", "b_ninf", "-Infinity", "-Infinity", "-Infinity", '["3"]', '[["b","2"]]'],
+          ["2", "1", "a_pinf", "Infinity", "Infinity", "Infinity", '["4"]', '[["c","3"]]'],
+          ["2", "2", "b_nan", "NaN", "NaN", "NaN", '["5"]', '[["d","4"]]'],
+          ["3", "1", "only_nan", "NaN", "NaN", "NaN", '["6"]', '[["e","5"]]'],
+          ["4", "1", "a_nullk", "0", "0", null, '["7"]', '[["f","6"]]'],
+          ["4", "2", "b_nan", "NaN", "NaN", "NaN", '["8"]', '[["g","7"]]'],
+          ["5", "1", null, "NaN", "NaN", "NaN", '["9"]', '[["h","8"]]'],
+          ["5", "2", "ok", "NaN", "NaN", "NaN", '["10"]', '[["i","9"]]'],
+          ["6", "1", "only_null", "0", "0", null, '["11"]', '[["j","10"]]'],
+          ["7", "1", "tie_a", "NaN", "NaN", "NaN", '["12"]', '[["k","11"]]'],
+          ["7", "2", "tie_b", "NaN", "NaN", "NaN", '["13"]', '[["l","12"]]'],
+        ],
+      },
+    ],
+  ]);
+
+  const checkParity = (label: string, frame: { sql(): any; toIR(): any }) => {
+    const serverRows = db.run(frame as never);
+    const ans = interpret(frame.toIR() as Plan, refTables);
+    const diff = compare(serverRows, ans);
+    assert.equal(diff, undefined, `${label}: server vs reference mismatch: ${diff}`);
+    return ans;
+  };
+
+  // Single-float NaN cases across groupBy().agg() and .where() (groups 1..6 avoid tie_a/tie_b value tie).
+  checkParity(
+    "single float NaN argMax/argMin",
+    tbl
+      .filter((r) => r.g.le(6))
+      .groupBy("g")
+      .agg((r) => ({
+        am64: r.v.argMax(r.k64),
+        an64: r.v.argMin(r.k64),
+        am32: r.v.argMax(r.k32),
+        an32: r.v.argMin(r.k32),
+        amn: r.v.argMax(r.kn),
+        ann: r.v.argMin(r.kn),
+        amn_where: r.v.argMax(r.kn).where(r.ord.ge(1)),
+      }))
+      .sortBy("g"),
+  );
+
+  // Single float NaN inside over() and cum() windows.
+  checkParity(
+    "single float NaN windows",
+    tbl
+      .filter((r) => r.g.le(6))
+      .assign((r) => ({
+        w_over_am: r.v.argMax(r.k64).over({ by: r.g }),
+        w_over_an: r.v.argMin(r.kn).over({ by: r.g }),
+        w_cum_am: r.v.argMax(r.k64).cum({ by: r.g, orderBy: ["g", "ord"] }),
+      }))
+      .select("g", "ord", "w_over_am", "w_over_an", "w_cum_am")
+      .sortBy("g", "ord"),
+  );
+
+  // Composite Array & Map first/last/argMax/argMin on non-empty and empty groups return non-nullable []/{}.
+  checkParity(
+    "composite Array & Map first/last/argMax/argMin",
+    tbl
+      .filter((r) => r.g.le(3))
+      .groupBy("g")
+      .agg((r) => ({
+        arr_mx: r.arr.argMax(r.ord),
+        arr_empty: r.arr.argMax(r.ord).where(r.ord.gt(99)),
+        arr_f_empty: r.arr.first({ orderBy: r.ord }).where(r.ord.gt(99)),
+        arr_l_nonempty: r.arr.last({ orderBy: r.ord }),
+        mp_mn: r.mp.argMin(r.ord),
+        mp_empty: r.mp.argMin(r.ord).where(r.ord.gt(99)),
+        mp_f_empty: r.mp.first({ orderBy: r.ord }).where(r.ord.gt(99)),
+        mp_l_empty: r.mp.last({ orderBy: r.ord }).where(r.ord.gt(99)),
+      }))
+      .sortBy("g"),
+  );
+
+  // All-NaN group with distinct tied values triggers order-ties indeterminacy in reference().
+  const tiedAns = interpret(
+    tbl
+      .filter((r) => r.g.eq(7))
+      .groupBy("g")
+      .agg((r) => ({ am: r.v.argMax(r.k64), an: r.v.argMin(r.k64) }))
+      .toIR() as Plan,
+    refTables,
+  );
+  assert.ok(tiedAns.indeterminate.includes("order-ties"));
+});
+

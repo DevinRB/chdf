@@ -2140,14 +2140,19 @@ test("§5.3, L11, L15 [fixture]: argMax/argMin builders validate keys, normalize
     s_rate: r.rate.argMin([r.series_id.eq("DGS10"), r.ingested_at]),
     s_tags: r.tags.argMax(r.ingested_at),
     s_meta: r.meta.argMin(r.ingested_at),
+    s_pair: r.pair.argMax(r.ingested_at),
+    s_payload: r.payload.argMin(r.ingested_at),
   }));
   const cols = new Map(
     (built as unknown as { cols: readonly { name: string; rt: { text: string; nullable: boolean } }[] }).cols.map((c) => [c.name, c.rt]),
   );
   assert.deepEqual([cols.get("s_ltv")?.text, cols.get("s_ltv")?.nullable], ["Float64", true]);
   assert.deepEqual([cols.get("s_rate")?.text, cols.get("s_rate")?.nullable], ["Decimal(18, 4)", true]);
-  assert.equal(cols.get("s_tags")?.text, "Array(String)");
-  assert.equal(cols.get("s_meta")?.text, "Map(String, Int32)");
+  assert.deepEqual([cols.get("s_tags")?.text, cols.get("s_tags")?.nullable], ["Array(String)", false]);
+  assert.deepEqual([cols.get("s_meta")?.text, cols.get("s_meta")?.nullable], ["Map(String, Int32)", false]);
+  assert.deepEqual([cols.get("s_pair")?.text, cols.get("s_pair")?.nullable], ["Tuple(Int32, String)", true]);
+  assert.deepEqual([cols.get("s_payload")?.text, cols.get("s_payload")?.nullable], ["JSON", true]);
+  assert.equal(code(() => quotes.assign((r) => ({ bad: r.tags.argMax(r.ingested_at).roll({ rows: 2, orderBy: [r.sym, r.ingested_at] }) })).sql()), "E-CAPABILITY");
 
   // Dynamic untyped accessors work cleanly.
   const dyn = tableRef("market", "dyn_511");

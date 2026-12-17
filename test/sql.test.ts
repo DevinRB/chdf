@@ -102,6 +102,21 @@ test("S3, S4, S21, L8, L9 [fixture]: argMax/argMin compile to argMaxOrNull[If]/a
     .sql();
   assert.match(qWin.sql, /argMaxOrNull\(_chdf_0\.`ltv`, _chdf_0\.`ingested_at`\) OVER \(PARTITION BY _chdf_0\.`loan_id`\) AS `overMx`/);
   assert.match(qWin.sql, /argMinOrNullIf\(_chdf_0\.`ltv`, tuple\(_chdf_0\.`as_of_date`, _chdf_0\.`ingested_at`\), isNotNull\(_chdf_0\.`as_of_date`\)\) OVER \(PARTITION BY _chdf_0\.`loan_id` ORDER BY _chdf_0\.`ingested_at` ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\) AS `cumMn`/);
+
+  // Single scalar float key lowers bare without tuple wrapper; composite first/last .where() lowers via -OrNullIf (not Variant if(..., NULL)) (#521).
+  const q521 = quotes
+    .expect(law.unique("ingested_at"), { assume: true })
+    .agg((r) => ({
+      f_single: r.rate.argMax(r.weight),
+      n_single: r.rate.argMin(r.weight),
+      arr_f_w: r.tags.first({ orderBy: r.ingested_at }).where(r.flag),
+      arr_l_w: r.tags.last({ orderBy: r.ingested_at }).where(r.flag),
+    }))
+    .sql();
+  assert.match(q521.sql, /argMaxOrNull\(_chdf_0\.`rate`, _chdf_0\.`weight`\) AS `f_single`/);
+  assert.match(q521.sql, /argMinOrNull\(_chdf_0\.`rate`, _chdf_0\.`weight`\) AS `n_single`/);
+  assert.match(q521.sql, /argMinOrNullIf\(_chdf_0\.`tags`, tuple\(_chdf_0\.`ingested_at`\), _chdf_0\.`flag`\) AS `arr_f_w`/);
+  assert.match(q521.sql, /argMaxOrNullIf\(_chdf_0\.`tags`, tuple\(_chdf_0\.`ingested_at`\), _chdf_0\.`flag`\) AS `arr_l_w`/);
 });
 
 test("L8 [fixture]: every value is a parameter and every identifier is quoted", () => {
@@ -1473,6 +1488,18 @@ test("§5.1, §5.2, S11, S19, L8 [fixture]: Wave C3 SQL lowering, source maps, a
   assert.match(cSemi.sql, /tupleElement\(_chdf_0\.`pair`, 1\)/);
   assert.match(cSemi.sql, /tupleElement\(_chdf_0\.`pair`, 2\)/);
   assert.deepEqual(mapFaults(cSemi, qSemi.toIR()), []);
+  const qNullJson = tbl
+    .expect(law.unique("px"), { assume: true })
+    .agg((r) => ({ d: r.doc.argMax(r.px) }))
+    .assign((r) => ({
+      k: r.d.jsonPath("user.age", t.Int64),
+      arr: r.d.jsonPath("tags", t.Array(t.String)),
+    }))
+    .drop("d");
+  const cNullJson = qNullJson.sql();
+  assert.match(cNullJson.sql, /if\(isNull\(_chdf_x\), CAST\(NULL AS Nullable\(Int64\)\), accurateCastOrNull\(assumeNotNull\(_chdf_x\)\.`user`\.`age`, 'Nullable\(Int64\)'\)\)/);
+  assert.match(cNullJson.sql, /if\(isNull\(_chdf_x\), CAST\(\[\] AS Array\(String\)\), CAST\(assumeNotNull\(_chdf_x\)\.`tags` AS Array\(String\)\)\)/);
+  assert.deepEqual(mapFaults(cNullJson, qNullJson.toIR()), []);
   assert.equal(code(() => tbl.c.doc.jsonPath("user.age; DROP TABLE x", t.Int64)), "E-TYPE");
   assert.equal(code(() => tbl.c.doc.jsonPath("", t.Int64)), "E-TYPE");
   assert.equal(code(() => tbl.c.doc.jsonPath("1bad.path", t.Int64)), "E-TYPE");

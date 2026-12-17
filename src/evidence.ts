@@ -162,6 +162,36 @@ function sites(root: Node, partition: readonly string[], out: Site[]): void {
 }
 const describe = (node: Node): string => (node.kind === "col" ? quote(node.name) : node.kind === "agg" ? `${node.kernel}()` : "an expression");
 
+interface ArgSite {
+  readonly what: string;
+  readonly partition: readonly string[];
+  readonly keys: readonly Node[];
+}
+
+function argSites(root: Node, partition: readonly string[], out: ArgSite[]): void {
+  const keys = (by: readonly Node[]): string[] => by.flatMap((key) => columnOf(key) ?? []);
+  const todo: (readonly [unknown, readonly string[]])[] = [[root, partition]];
+  while (todo.length) {
+    const [part, within] = todo.pop()!;
+    if (part === null || typeof part !== "object") continue;
+    if (Array.isArray(part)) {
+      for (let i = part.length - 1; i >= 0; i--) todo.push([part[i], within]);
+      continue;
+    }
+    const node = part as Node;
+    if (node.kind === "window") {
+      todo.push([node.body, keys(node.scope.by)]);
+      continue;
+    }
+    if (node.kind === "subquery") continue;
+    if (node.kind === "agg" && (node.kernel === "argMax" || node.kernel === "argMin")) {
+      out.push({ what: `${node.kernel}(${node.args[0] ? describe(node.args[0]) : ""})`, partition: within, keys: node.args.slice(1) });
+    }
+    const values = Object.values(node);
+    for (let i = values.length - 1; i >= 0; i--) todo.push([values[i], within]);
+  }
+}
+
 /** The expressions of a node, each with the partition a reduction at its top is evaluated in. */
 function expressions(node: PlanNode): (readonly [Node, readonly string[]])[] {
   switch (node.kind) {
@@ -258,6 +288,31 @@ export function limitTotal(input: Proof, facts: Facts): boolean {
 /** Whether `proof` and constant-pinned `facts` statically guarantee at most one output row (spec §8.4). */
 export function atMostOneRow(proof: Proof, facts: Facts): boolean {
   return proof.unique.some((u) => u.verdict === "proved" && u.keys.every((k) => facts.pinned.has(k)));
+}
+
+/** Audit `argMax`/`argMin` tie-break keys in `node` against uniqueness evidence on `input` (S10). */
+export function argByNonUnique(node: PlanNode, input: Proof, facts: Facts): readonly string[] {
+  const found: ArgSite[] = [];
+  for (const [expr, partition] of expressions(node)) argSites(expr, partition, found);
+  if (!found.length || atMostOneRow(input, facts)) return [];
+  const roles = declared(facts).map((one) => ({ ...one, verdict: "assumed" as const }));
+  const sets = [...input.unique, ...roles];
+  const messages: string[] = [];
+  for (const site of found) {
+    const byCols = site.keys.flatMap((key) => {
+      const col = columnOf(key);
+      return col !== undefined ? [col] : [];
+    });
+    const columns = new Set([...site.partition, ...byCols, ...facts.pinned]);
+    if (cover(sets, columns)) continue;
+    const keyList = site.keys.map((k) => describe(k)).join(", ");
+    messages.push(
+      site.partition.length
+        ? `${site.what} key ${keyList} within ${listed(site.partition)} has no uniqueness proof; tied extremum rows may resolve arbitrarily (S10).`
+        : `${site.what} key ${keyList} has no uniqueness proof; tied extremum rows may resolve arbitrarily (S10).`,
+    );
+  }
+  return messages;
 }
 
 /**
@@ -769,6 +824,20 @@ export function prove(
             : "Order by columns that uniquely identify rows within each partition, declare eventTime with tieBreakSeq, or add expect(law.unique(...)) before this step.",
         });
       } else if (best.source) rely({ verdict: "assumed", source: best.source, what: best.what!, verb });
+    }
+    const argFound: ArgSite[] = [];
+    for (const [expr, partition] of expressions(node)) argSites(expr, partition, argFound);
+    if (argFound.length && !atMostOneRow(from, own)) {
+      const roles = declared(own).map((one) => ({ ...one, verdict: "assumed" as const }));
+      const evidence = [...from.unique, ...roles];
+      for (const site of argFound) {
+        const byCols = site.keys.flatMap((key) => {
+          const col = columnOf(key);
+          return col !== undefined ? [col] : [];
+        });
+        const best = cover<{ keys: readonly string[]; source?: RoleSource; what?: string }>(evidence, new Set([...site.partition, ...byCols, ...own.pinned]));
+        if (best?.source) rely({ verdict: "assumed", source: best.source, what: best.what!, verb });
+      }
     }
   }
 

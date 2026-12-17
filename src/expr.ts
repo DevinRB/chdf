@@ -14,6 +14,8 @@ import { ANY, BOOL, DATE_DIFF_UNITS, DAY, FLOAT, SCALAR_LIT, TIME_DIFF_UNITS, UI
 import { canonical, duration, fixedDuration, type Canonical } from "./value.ts";
 
 export type Grain = "row" | "agg";
+/** ClickHouse anyOrNull/argMaxOrNull/argMinOrNull keep Array and Map non-nullable; Tuple, JSON, and scalars become Nullable. */
+const aggRt = (rt: RType): RType => (rt.kind === "array" || rt.kind === "map" ? rt : nullable(rt));
 
 // ---- What the builder writes and the loader reads ------------------------------
 //
@@ -1243,8 +1245,8 @@ export class Ex {
     return this.sum({ minCount: 1 });
   }
   /** The first and the last value in the order given, or in the frame's own (S1). */
-  first(options?: { orderBy?: unknown }): Ex { return this.#reduce("first", nullable(this.rt), ordered(options, "first")); }
-  last(options?: { orderBy?: unknown }): Ex { return this.#reduce("last", nullable(this.rt), ordered(options, "last")); }
+  first(options?: { orderBy?: unknown }): Ex { return this.#reduce("first", aggRt(this.rt), ordered(options, "first")); }
+  last(options?: { orderBy?: unknown }): Ex { return this.#reduce("last", aggRt(this.rt), ordered(options, "last")); }
   /** Value at the row maximizing `by` (single comparable key or non-empty priority tuple). */
   argMax(by: unknown): Ex { return this.#argBy("argMax", by); }
   /** Value at the row minimizing `by` (single comparable key or non-empty priority tuple). */
@@ -1351,7 +1353,7 @@ export class Ex {
    * always written: a window is a set of rows, and a reduction over it gives what S4 gives over those rows.
    */
   roll(options: { window?: unknown; on?: unknown; closed?: unknown; rows?: unknown; orderBy?: unknown; by?: unknown; minPeriods?: unknown; support?: unknown }): Ex {
-    if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).roll(options), "row", nullable(this.rt));
+    if (isDeferred(this)) return defer((scope) => resolveDeferred(this, scope).roll(options), "row", aggRt(this.rt));
     const all = given(options, "roll", "window", "on", "closed", "rows", "orderBy", "by", "minPeriods", "support");
     const timed = all["window"] !== undefined;
     if (timed === (all["rows"] !== undefined)) fail("E-TYPE", "roll() requires exactly one of { window } (time-based) or { rows } (row-based).");
@@ -1458,9 +1460,9 @@ export class Ex {
     const items = arr ? by : [by];
     if (by === undefined || (arr && !items.length)) fail("E-TYPE", `${kernel}() needs a key.`);
     if (isDeferred(this) || items.some(isDeferred)) {
-      return defer((s) => (resolveDeferred(this, s) as Ex)[kernel](arr ? items.map((x) => resolveDeferred(x, s)) : resolveDeferred(by, s)), "agg", nullable(this.rt));
+      return defer((s) => (resolveDeferred(this, s) as Ex)[kernel](arr ? items.map((x) => resolveDeferred(x, s)) : resolveDeferred(by, s)), "agg", aggRt(this.rt));
     }
-    return this.#reduce(kernel, nullable(this.rt), {}, ...items.map((x) => {
+    return this.#reduce(kernel, aggRt(this.rt), {}, ...items.map((x) => {
       const ex = row(x, `${kernel} key`);
       if (/^(array|map|json|tuple|opaque)$/.test(ex.rt.kind)) fail("E-TYPE", `${kernel}() key: ${name(ex.rt)}.`);
       return ex.node;

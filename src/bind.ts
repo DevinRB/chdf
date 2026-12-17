@@ -18,7 +18,7 @@ import { attachErrorLocation, ChdfError, fail, fixFor, nearest, notYet } from ".
 import { allowedCalls, catalogDictionaries, checkFunction, ident, resolveDictionary, serverFunctions, type Functions, type ResolvedDictionary } from "./classify.ts";
 import { Ex, INSTANT, ORDERED, Placeholder, RANKED, bucketRt, checkDictLookup, count, noNaN, nodeType, nthValue, ranking, rawFrom, serverCall, stringTest, when, widenedType, zoneOf, type Grain, type Node } from "./expr.ts";
 import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
-import { asofPicksUnique, atMostOneRow, ledgerOf, limitByTotal, limitTotal, meets, picksUnique, type Proof } from "./evidence.ts";
+import { argByNonUnique, asofPicksUnique, atMostOneRow, ledgerOf, limitByTotal, limitTotal, meets, picksUnique, type Proof } from "./evidence.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf, runWithBinderLocation } from "./frame.ts";
 import { bareKeyCol, extractRefs } from "./infer.ts";
 import { described, observed, scanOrigins, stepOrigins } from "./info.ts";
@@ -1154,10 +1154,17 @@ class Binder {
       }
       case "window": {
         const { scope } = node;
-        const body = this.#at(["body"], () => ex(node.body)) as unknown as Scoped;
+        const bodyEx = this.#at(["body"], () => ex(node.body));
+        const body = bodyEx as unknown as Scoped;
         const by = scope.by.map((key, i) => this.#at(["scope", "by", i], () => ex(key)));
         if (scope.kind === "over") return body.over({ by, support: scope.support });
         if (scope.kind === "cum") return body.cum({ by, orderBy: sorted(scope.orderBy, ["scope", "orderBy"]), support: scope.support });
+        if (bodyEx.rt.kind === "array" || bodyEx.rt.kind === "map" || (bodyEx.rt.kind === "opaque" && !bodyEx.rt.nullable)) {
+          return notYet(
+            `Compiling roll() on ${bodyEx.rt.text || bodyEx.rt.kind}`,
+            "ClickHouse cannot make an Array, Map, or non-nullable opaque type NULL below minPeriods or on a NULL time key; use over() or cum() instead.",
+          );
+        }
         const { frame } = scope;
         if (frame.kind === "time") {
           const on = this.#at(["scope", "frame", "on"], () => ex(frame.on));
@@ -1287,15 +1294,34 @@ class Binder {
     const record = (named: readonly Named[], field: "exprs" | "keys" | "measures") => () =>
       listed(named.map(([name, part], i) => [name, this.#at([field, i, 1], () => ex(part))]));
     switch (node.kind) {
-      case "filter":
-        return frame.filter(...node.predicates.map((predicate, i) => this.#at(["predicates", i], () => ex(predicate, true))));
+      case "filter": {
+        const out = frame.filter(...node.predicates.map((predicate, i) => this.#at(["predicates", i], () => ex(predicate, true))));
+        if (this.#advice && out !== frame) {
+          for (const message of argByNonUnique(out.node, proofOf(frame), factsOf(frame))) {
+            this.#advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
+          }
+        }
+        return out;
+      }
       case "project": {
         const made = node.mode === "select" ? frame.select(record(node.exprs, "exprs")) : frame.assign(record(node.exprs, "exprs"));
-        return after(frame, node, made.cols);
+        const out = after(frame, node, made.cols);
+        if (this.#advice && made !== frame) {
+          for (const message of argByNonUnique(made.node, proofOf(frame), factsOf(frame))) {
+            this.#advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
+          }
+        }
+        return out;
       }
       case "drop": return frame.drop(...node.names);
       case "rename": return frame.rename(listed(node.pairs) as never);
       case "aggregate": {
+        const auditArg = (target: PlanNode): void => {
+          if (!this.#advice) return;
+          for (const message of argByNonUnique(target, proofOf(frame), factsOf(frame))) {
+            this.#advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
+          }
+        };
         if (node.bucket) {
           const b = node.bucket;
           if (b.on.kind !== "col") return this.#at(["bucket", "on"], () => fail("E-TYPE", "resample needs a column for on."));
@@ -1327,30 +1353,44 @@ class Binder {
               fill: fillOpt,
             }).agg(record(node.measures, "measures"));
             checkCap(resampled.cols.slice(1 + node.keys.length));
-            return after(frame, node, resampled.cols);
+            const out = after(frame, node, resampled.cols);
+            auditArg(resampled.node);
+            return out;
           }
           const bucketOnly = frame.resample(stepText, { on: b.on.name, ...(b.tz !== undefined ? { tz: b.tz } : {}), label: b.label, fill: fillOpt }).agg(record(node.measures, "measures"));
           const keys = frame.select(record(node.keys, "keys")).cols;
           const measures = bucketOnly.cols.slice(1);
           checkCap(measures);
-          return after(frame, node, [bucketOnly.cols[0]!, ...keys, ...measures]);
+          const out = after(frame, node, [bucketOnly.cols[0]!, ...keys, ...measures]);
+          auditArg({ ...(bucketOnly.node as Extract<PlanNode, { kind: "aggregate" }>), keys: node.keys });
+          return out;
         }
         // The keys are row expressions and the measures reductions, each named once among them all.
         const keys = node.keys.length ? frame.select(record(node.keys, "keys")).cols : [];
         // Typed in their groups where there is no bucket: what a measure may be rests on the keys, a level
         // summed at one instant among them (decision 0057). The roles of the result are `after`'s.
         const grouped = node.keys.length > 0;
-        const measures = !node.measures.length && keys.length ? [] : grouped ? frame.groupBy(record(node.keys, "keys")).agg(record(node.measures, "measures")).cols.slice(node.keys.length) : frame.agg(record(node.measures, "measures")).cols;
-        return after(frame, node, [...keys, ...measures]);
+        const built = !node.measures.length && keys.length ? undefined : grouped ? frame.groupBy(record(node.keys, "keys")).agg(record(node.measures, "measures")) : frame.agg(record(node.measures, "measures"));
+        const measures = built ? built.cols.slice(grouped ? node.keys.length : 0) : [];
+        const out = after(frame, node, [...keys, ...measures]);
+        if (built) auditArg(built.node);
+        return out;
       }
       case "distinct": return frame.distinct();
-      case "sort":
-        return frame.sortBy(...node.keys.map((key, i) => ({
+      case "sort": {
+        const out = frame.sortBy(...node.keys.map((key, i) => ({
           by: this.#at(["keys", i, "expr"], () => ex(key.expr)),
           dir: key.dir,
           nulls: key.nulls,
           ...(key.collate === undefined ? {} : { collate: key.collate }),
         })));
+        if (this.#advice && out !== frame) {
+          for (const message of argByNonUnique(out.node, proofOf(frame), factsOf(frame))) {
+            this.#advice.push(Object.freeze({ code: "A-NONUNIQUE-ORDER", message, suggestion: fixFor("A-NONUNIQUE-ORDER") }));
+          }
+        }
+        return out;
+      }
       case "limit": {
         if (this.#advice && !limitTotal(proofOf(frame), factsOf(frame))) {
           this.#advice.push(Object.freeze({
