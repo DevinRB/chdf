@@ -178,9 +178,16 @@ test("README: test/support.json references only known servers and profiles", () 
 test("nightly: .github/workflows/nightly.yml matrix matches SERVERS, PROFILES, and FILES", () => {
   const workflow = readFileSync(new URL("../.github/workflows/nightly.yml", import.meta.url), "utf8");
   const list = (key: string): string[] => (new RegExp(`^ {8}${key}:\\n((?: {10}- .*\\n)+)`, "m").exec(workflow)?.[1] ?? "").trim().split("\n").map((line) => line.trim().replace(/^- /, ""));
-  assert.deepEqual(list("profile"), [...PROFILES]);
+  assert.doesNotMatch(workflow, /^ {8}profile:\s*$/m, "nightly.yml must loop profiles inside 2 server jobs instead of a 24-job matrix (#528)");
+  const profileBlock = /^ +PROFILES=\(\n((?: +[^\s)]+\n)+) +\)/m.exec(workflow)?.[1] ?? "";
+  const workflowProfiles = profileBlock.trim().split("\n").map((line) => line.trim());
+  assert.deepEqual(workflowProfiles, [...PROFILES]);
   const servers = SERVERS.filter((s) => s.id !== "embedded");
   assert.deepEqual(list("server"), servers.map((s) => `{ id: ${s.id}, image: "${s.image}" }`));
+  assert.match(workflow, /CHDF_ENGINE_RESET:\s*"1"/, "sequential profile loop must reset test databases between profiles");
+  for (const server of servers) {
+    assert.match(server.image, /^mirror\.gcr\.io\//, `server ${server.id} must pull from mirror.gcr.io to avoid Docker Hub 429 (#528)`);
+  }
   for (const pack of ["qf", "macro", "futures", "otel", "analytics", "genai", "ops"]) {
     assert.ok((FILES as readonly string[]).includes(`test/${pack}.test.ts`), `FILES must include test/${pack}.test.ts`);
   }

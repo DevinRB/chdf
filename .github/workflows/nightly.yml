@@ -3,10 +3,13 @@
 # run over HTTP against the baseline LTS and the newest release, once under
 # each settings profile.
 #
-# One cell is one job with a server of its own, so no two cells share a
-# database. A failing cell is named twice: by its job (server and profile) and
-# by the lines tools/conformance.ts prints (the version the server reported,
-# the profile, and each failing test).
+# Each server runs as one job with one ClickHouse container pulled from
+# mirror.gcr.io (2 pulls total instead of 24 against Docker Hub) and loops
+# through all 12 profiles sequentially with CHDF_ENGINE_RESET=1 so each profile
+# drops and recreates its isolated test databases. A failing cell is named twice:
+# by the group header / summary (server and profile) and by the lines
+# tools/conformance.ts prints (the version the server reported, the profile,
+# and each failing test).
 #
 # Nothing here writes to the repository. The last job uploads the matrix that
 # ran as `support.json`; publishing it is a pull request that puts it at
@@ -28,35 +31,22 @@ permissions:
   contents: read
 
 jobs:
-  cell:
-    name: ${{ matrix.server.id }} (${{ matrix.server.image }}) / ${{ matrix.profile }}
+  server:
+    name: ${{ matrix.server.id }} (${{ matrix.server.image }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 40
     strategy:
       fail-fast: false
-      # test/conformance.test.ts fails if these two lists are not the ones in tools/conformance.ts.
+      # test/conformance.test.ts fails if this list is not the one in tools/conformance.ts.
       matrix:
         server:
-          - { id: baseline, image: "clickhouse/clickhouse-server:26.8" }
-          - { id: newest, image: "clickhouse/clickhouse-server:latest" }
-        profile:
-          - default
-          - aggregate_functions_null_for_empty=0
-          - aggregate_functions_null_for_empty=1
-          - prefer_column_name_to_alias=0
-          - prefer_column_name_to_alias=1
-          - sql_compatible_division_for_integers=0
-          - sql_compatible_division_for_integers=1
-          - join_use_nulls=0
-          - join_use_nulls=1
-          - min_count_to_compile_expression=0
-          - min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0
-          - compatibility=25.5
+          - { id: baseline, image: "mirror.gcr.io/clickhouse/clickhouse-server:26.8" }
+          - { id: newest, image: "mirror.gcr.io/clickhouse/clickhouse-server:latest" }
     services:
       clickhouse:
         image: ${{ matrix.server.image }}
         env:
-          # The default user, with no password, reachable from the runner. The server lives for one job.
+          # The default user, with no password, reachable from the runner. The server lives for this job.
           CLICKHOUSE_SKIP_USER_SETUP: 1
         ports:
           - 8123:8123
@@ -67,7 +57,7 @@ jobs:
           --health-retries 30
     env:
       CHDF_ENGINE_URL: http://127.0.0.1:8123
-      CHDF_ENGINE_PROFILE: ${{ matrix.profile }}
+      CHDF_ENGINE_RESET: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -77,12 +67,36 @@ jobs:
       - run: npm ci
       - name: Which server this is
         run: curl --silent --show-error --fail --data-binary "SELECT 'ClickHouse ' || version()" "$CHDF_ENGINE_URL"
-      - name: Run the cell
-        run: node tools/conformance.ts run --server ${{ matrix.server.id }} --out cells
+      - name: Run all profile cells sequentially
+        run: |
+          # test/conformance.test.ts fails if this list is not PROFILES in tools/conformance.ts.
+          PROFILES=(
+            default
+            aggregate_functions_null_for_empty=0
+            aggregate_functions_null_for_empty=1
+            prefer_column_name_to_alias=0
+            prefer_column_name_to_alias=1
+            sql_compatible_division_for_integers=0
+            sql_compatible_division_for_integers=1
+            join_use_nulls=0
+            join_use_nulls=1
+            min_count_to_compile_expression=0
+            min_count_to_compile_expression=0,min_count_to_compile_aggregate_expression=0
+            compatibility=25.5
+          )
+          status=0
+          for profile in "${PROFILES[@]}"; do
+            echo "::group::${{ matrix.server.id }} / ${profile}"
+            if ! CHDF_ENGINE_PROFILE="${profile}" node tools/conformance.ts run --server "${{ matrix.server.id }}" --out cells; then
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "${status}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: cell-${{ matrix.server.id }}-${{ strategy.job-index }}
+          name: cell-${{ matrix.server.id }}
           path: cells/
           if-no-files-found: ignore
 
@@ -90,7 +104,7 @@ jobs:
   support:
     name: support table
     if: always()
-    needs: cell
+    needs: server
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -114,8 +128,8 @@ jobs:
   # Open or update a single issue when a scheduled conformance run fails (#171, decision 0102).
   alert:
     name: alert on scheduled failure
-    if: always() && github.event_name == 'schedule' && (needs.cell.result == 'failure' || needs.support.result == 'failure')
-    needs: [cell, support]
+    if: always() && github.event_name == 'schedule' && (needs.server.result == 'failure' || needs.support.result == 'failure')
+    needs: [server, support]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
