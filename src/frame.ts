@@ -247,6 +247,8 @@ export let cacheOf: (frame: Fr) => Cache | undefined;
 export let boundFrame: (frame: Fr, bound: number) => Fr;
 /** Construct a frame over `node` carrying `like`'s sources, bindings, cache and executor (`build.frame`, §5.6, #237). */
 export let frameFromNode: (node: unknown, like: Fr) => Fr;
+/** Construct a frame over `node` combining sources, bindings, dictionaries, cache and executor across `frames` (used by `model` subquery replay). */
+export let frameFromPlan: (node: unknown, frames: readonly Fr[]) => Fr;
 
 function boundLeaves(node: PlanNode, bound: number): PlanNode {
   if (node.kind === "scan" || node.kind === "view" || node.kind === "inline" || node.kind === "rawQuery") {
@@ -335,6 +337,22 @@ export class Fr {
       const checked = loadPlan({ irVersion: IR_VERSION, root: node }, { mode: "trusted" }).root;
       const bound = bind(checked, like.#sources, like.#bindings, undefined, true, like.#dicts);
       return new Fr(checked, bound.cols, like.#sources, like.#bindings, undefined, like.#cache, bound.facts, bound.proof, like.#exec, like.#dicts);
+    };
+    frameFromPlan = (node, frames) => {
+      const checked = loadPlan({ irVersion: IR_VERSION, root: node }, { mode: "trusted" }).root;
+      const sources = new Map<string, readonly Col[]>();
+      const bindings = new Map<string, unknown>();
+      let cache: Cache | undefined;
+      let exec: FrameExecutor | undefined;
+      for (const f of frames) {
+        for (const [k, v] of f.#sources) sources.set(k, v);
+        for (const [k, v] of f.#bindings) bindings.set(k, v);
+        cache ??= f.#cache;
+        exec ??= f.#exec;
+      }
+      const dicts = dictsOfSources(sources, ...frames.map((f) => f.#dicts));
+      const bound = bind(checked, sources, bindings, undefined, true, dicts);
+      return new Fr(checked, bound.cols, sources, bindings, undefined, cache, bound.facts, bound.proof, exec, dicts);
     };
   }
 

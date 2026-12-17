@@ -441,7 +441,7 @@ function hasRaw(root: unknown): boolean {
       continue;
     }
     const obj = cur as Record<string, unknown>;
-    if (obj["kind"] === "raw") return true;
+    if (obj["kind"] === "raw" || obj["kind"] === "rawQuery") return true;
     for (const value of Object.values(obj)) if (value !== null && typeof value === "object") stack.push(value);
   }
   return false;
