@@ -174,7 +174,7 @@ export const hostile: readonly Hostile[] = [
   retyped("a type whose text and dtype disagree", 0, "String", { kind: "int", bits: 32, signed: false }),
   retyped("a type whose text is spelt another way than the server spells it", 0, "decimal(18,4)", { kind: "decimal", precision: 18, scale: 4 }),
   retyped("an opaque dtype whose text is another type", 0, "String", { kind: "opaque", text: "UInt8" }),
-  retyped("a dtype of a kind the contracts do not name", 0, "JSON", { kind: "json" }),
+  retyped("a dtype of a kind the contracts do not name", 0, "Variant(String, UInt8)", { kind: "variant" }),
   retyped("a dtype with a field the contracts do not name", 0, "String", { kind: "string", hint: ["a"] }),
   retyped("an integer of 12 bits", 0, "UInt12", { kind: "int", bits: 12, signed: false }),
   retyped("a decimal wider than the server has", 0, "Decimal(100, 4)", { kind: "decimal", precision: 100, scale: 4 }),

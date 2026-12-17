@@ -44,6 +44,25 @@ const refuse = (why: string): never => {
 };
 const many = (l: Type): Type => ({ l, c: true });
 
+const isBalancedJsonParamText = (value: unknown): unknown => {
+  const s = text(value) as string;
+  if (!/^JSON\(.*\)$/s.test(s)) return refuse("JSON dtype text must have form JSON(...)");
+  let depth = 0;
+  let quoted = false;
+  for (let i = 5; i < s.length - 1; i++) {
+    const c = s[i]!;
+    if (c === "\\") i++;
+    else if (c === "'") quoted = !quoted;
+    else if (quoted) continue;
+    else if (c === "(") depth++;
+    else if (c === ")") {
+      depth--;
+      if (depth < 0) return refuse("JSON dtype text has unbalanced parentheses");
+    }
+  }
+  return !quoted && depth === 0 ? s : refuse("JSON dtype text has unbalanced parentheses");
+};
+
 /** A server type as the contracts model one (`ChDtype`). */
 const DTYPES = nodes({
   bool: shape({}),
@@ -55,6 +74,7 @@ const DTYPES = nodes({
   datetime: shape({}, { timezone: text }),
   datetime64: shape({ precision: natural }, { timezone: text }),
   enum: shape({ bits: among(8, 16), members: many({ p: [text, integer] }) }),
+  json: shape({}, { text: isBalancedJsonParamText }),
   uuid: shape({}),
   ipv4: shape({}),
   ipv6: shape({}),
@@ -121,9 +141,15 @@ const TABLE_NAME = shape({ database: name, table: name });
 const VIEW_KIND = among("view", "materialized", "refreshable", "live", "window");
 const REFRESH_META = shape(
   { mode: among("every", "after"), interval: nonEmpty("refresh interval") },
-  { append: flag, randomize: nonEmpty("randomize interval"), dependsOn: many(TABLE_NAME) },
+  {
+    offset: nonEmpty("refresh offset"),
+    empty: flag,
+    append: flag,
+    randomize: nonEmpty("randomize interval"),
+    dependsOn: many(TABLE_NAME),
+  },
 );
-const VIEW_META = shape({}, { target: TABLE_NAME, sources: many(TABLE_NAME), refresh: REFRESH_META });
+const VIEW_META = shape({}, { target: TABLE_NAME, sources: many(TABLE_NAME), refresh: REFRESH_META, populate: flag });
 const RMV_SOURCE = shape(
   { database: name, view: name },
   { cadence: nonEmpty("RMV cadence"), append: flag, sources: many(TABLE_NAME) },
@@ -231,6 +257,8 @@ export function specOf(d: ChDtype): TypeSpecImpl | undefined {
       const text = `Tuple(${d.elements.map((el, i) => (el.name !== undefined ? `${el.name} ${inner[i]!.text}` : inner[i]!.text)).join(", ")})`;
       return Object.freeze({ text, rt: Object.freeze({ ...base.rt, text }) });
     }
+    case "json":
+      return d.text ? Object.freeze({ ...t.JSON, text: d.text, rt: Object.freeze({ ...t.JSON.rt, text: d.text }) }) : t.JSON;
     case "opaque":
       return d.text === "JSON" ? t.JSON : undefined;
     default: return make[PLAIN[d.kind]];
@@ -240,11 +268,19 @@ export function specOf(d: ChDtype): TypeSpecImpl | undefined {
 /** `catalogVersion`: the hash of the (database, table, column, type) tuples, in the order the snapshot has them (spec §4.6). */
 export const versionOf = (tables: CatalogSnapshot["tables"]): string => hashOf(tables.flatMap((table) => table.columns.map((c) => [table.database, table.table, c.name, c.typeText])));
 
+const expandDecimalAliasText = (typeText: string): string =>
+  typeText.replace(/\bDecimal(32|64|128|256)\((0|[1-9]\d*)\)/g, (_, bits: string, scale: string) => {
+    const p = bits === "32" ? 9 : bits === "64" ? 18 : bits === "128" ? 38 : 76;
+    return `Decimal(${p}, ${scale})`;
+  });
+
 /** A column of a frame, from the column of a snapshot pulled on the day `pulled`. */
 function column(c: ColumnInfo, pulled: string): Col {
   const spec = specOf(c.dtype);
-  const said = spec ? spec.text : c.dtype.kind === "opaque" ? c.dtype.text : c.typeText;
-  if (said !== c.typeText) refuse(`column ${JSON.stringify(c.name)} typeText ${JSON.stringify(c.typeText)} does not match its dtype ${JSON.stringify(said)}`);
+  const said = spec ? spec.text : c.dtype.kind === "opaque" ? c.dtype.text : c.dtype.kind === "json" ? (c.dtype.text ?? "JSON") : c.typeText;
+  if (said !== c.typeText && said !== expandDecimalAliasText(c.typeText)) {
+    refuse(`column ${JSON.stringify(c.name)} typeText ${JSON.stringify(c.typeText)} does not match its dtype ${JSON.stringify(said)}`);
+  }
   // Preserve positional element types for named Tuple columns (when all elements are modeled) and native JSON(...) columns from pulled catalogs.
   const rt: RType = spec
     ? spec.rt

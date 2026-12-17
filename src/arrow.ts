@@ -940,6 +940,7 @@ function formatDtype(d: ChDtype): string {
     case "map": return `Map(${formatDtype(d.key)}, ${formatDtype(d.value)})`;
     case "tuple":
       return `Tuple(${d.elements.map((el) => (el.name ? `${formatTupleMemberName(el.name)} ${formatDtype(el.dtype)}` : formatDtype(el.dtype))).join(", ")})`;
+    case "json": return d.text ?? "JSON";
     case "opaque": return d.text;
   }
 }
@@ -2039,6 +2040,8 @@ function arrowTypeForBase(base: ChDtype, storage?: ColumnStorage): any {
           metadata: null,
         })),
       };
+    case "json":
+      return { typeId: Type.Utf8 };
     case "opaque":
       return base.text === "Nothing" ? { typeId: Type.Null } : { typeId: Type.Utf8 };
     default:

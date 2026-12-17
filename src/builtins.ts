@@ -167,6 +167,7 @@ export function rtFromTypeText(text: string): RType {
       case "datetime": return t.DateTime(dt.timezone).rt;
       case "datetime64": return t.DateTime64(dt.precision, dt.timezone).rt;
       case "enum": return Object.freeze({ kind: "enum", nullable: false, text, labels: Object.freeze(dt.members.map(([l]) => l)) });
+      case "json": return Object.freeze({ kind: "json", nullable: false, text: dt.text ?? "JSON" });
       case "uuid": return t.UUID.rt;
       case "ipv4": return t.IPv4.rt;
       case "ipv6": return t.IPv6.rt;

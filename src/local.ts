@@ -336,6 +336,7 @@ function specOfDtype(d: ChDtype): TypeSpecImpl | undefined {
       const inner = d.elements.map((e) => specOfDtype(e.dtype));
       return inner.length > 0 && !inner.includes(undefined) ? t.Tuple(...(inner as TypeSpecImpl[])) : undefined;
     }
+    case "json": return d.text ? Object.freeze({ ...t.JSON, text: d.text, rt: Object.freeze({ ...t.JSON.rt, text: d.text }) }) : t.JSON;
     case "opaque": return d.text === "JSON" || d.text.startsWith("JSON(") ? t.JSON : undefined;
     default: return make[PLAIN[d.kind]];
   }
@@ -1254,6 +1255,7 @@ function dtypeToText(d: ChDtype): string {
     case "nullable": return `Nullable(${dtypeToText(d.inner)})`;
     case "lowCardinality": return `LowCardinality(${dtypeToText(d.inner)})`;
     case "simpleAggregateFunction": return `SimpleAggregateFunction(${d.fn}, ${dtypeToText(d.inner)})`;
+    case "json": return d.text ?? "JSON";
     case "opaque": return d.text;
     default: return "String";
   }

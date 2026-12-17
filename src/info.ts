@@ -240,10 +240,12 @@ function formatCatalogViewLine(table: Described): string {
     const target = meta?.target ? ` -> ${meta.target.database}.${meta.target.table}` : "";
     if (table.viewKind === "refreshable") {
       const r = meta?.refresh;
-      const detail = [r ? `${r.mode.toUpperCase()} ${r.interval}` : "", r?.append ? "APPEND" : ""].filter(Boolean).join(", ");
+      const cadence = r ? `${r.mode.toUpperCase()} ${r.interval}${r.offset ? ` OFFSET ${r.offset}` : ""}` : "";
+      const detail = [cadence, r?.empty ? "EMPTY" : "", r?.append ? "APPEND" : ""].filter(Boolean).join(", ");
       tags.push(`refreshable MV${detail || target ? ` (${[detail, target.trim()].filter(Boolean).join(" ")})` : ""}`);
     } else if (table.viewKind === "materialized") {
-      tags.push(`materialized view${target ? ` (${target.trim()})` : ""}`);
+      const detail = [meta?.populate ? "POPULATE" : "", target.trim()].filter(Boolean).join(" ");
+      tags.push(`materialized view${detail ? ` (${detail})` : ""}`);
     } else if (table.viewKind === "live" || table.viewKind === "window") {
       tags.push(`${table.viewKind} view${target ? ` (${target.trim()})` : ""}`);
     } else {

@@ -150,6 +150,7 @@ export type ChDtype =
   | { readonly kind: "datetime"; readonly timezone?: string }
   | { readonly kind: "datetime64"; readonly precision: DateTimePrecision; readonly timezone?: string }
   | { readonly kind: "enum"; readonly bits: 8 | 16; readonly members: readonly (readonly [label: string, value: number])[] }
+  | { readonly kind: "json"; readonly text?: string }
   | { readonly kind: "uuid" }
   | { readonly kind: "ipv4" }
   | { readonly kind: "ipv6" }
@@ -375,6 +376,8 @@ export type ViewKind = "view" | "materialized" | "refreshable" | "live" | "windo
 export interface RefreshMeta {
   readonly mode: "every" | "after";
   readonly interval: string;
+  readonly offset?: string;
+  readonly empty?: boolean;
   readonly append?: boolean;
   readonly randomize?: string;
   readonly dependsOn?: readonly TableName[];
@@ -385,6 +388,7 @@ export interface ViewMeta {
   readonly target?: TableName;
   readonly sources?: readonly TableName[];
   readonly refresh?: RefreshMeta;
+  readonly populate?: boolean;
 }
 
 /** Back-reference onto a target storage table populated by a Refreshable Materialized View (§4.1). */
@@ -1258,7 +1262,7 @@ export declare function rolesOf(plan: Plan, catalog: CatalogSnapshot): FrameRole
 // ============================================================================
 //
 // A deliberately small lattice. `LowCardinality` is erased: it changes
-// storage, not values. Tuples and every type outside §6.1 are `TOpaque`.
+// storage, not values. Types outside §6.1 are `TOpaque`.
 
 export interface TBool { readonly t: "bool" }
 

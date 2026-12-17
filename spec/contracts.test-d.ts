@@ -144,10 +144,12 @@ import {
   type TFloat,
   type TInt,
   type TimeDiffUnit,
+  type TJson,
   type TOpaque,
   type TransportRequest,
   type TStr,
   type TTime,
+  type TTuple,
   type TypeText,
   type ViewKind,
   type ViewMeta,
@@ -2129,11 +2131,28 @@ assert<Equal<typeof frameSrcMeta.rmvSourceView, RmvSourceInfo | undefined>>();
 assert<Equal<typeof viewMetaVal.target, TableName | undefined>>();
 assert<Equal<typeof viewMetaVal.sources, readonly TableName[] | undefined>>();
 assert<Equal<typeof viewMetaVal.refresh, RefreshMeta | undefined>>();
+assert<Equal<typeof viewMetaVal.populate, boolean | undefined>>();
 assert<Equal<typeof refreshMetaVal.mode, "every" | "after">>();
 assert<Equal<typeof refreshMetaVal.interval, string>>();
+assert<Equal<typeof refreshMetaVal.offset, string | undefined>>();
+assert<Equal<typeof refreshMetaVal.empty, boolean | undefined>>();
 assert<Equal<typeof refreshMetaVal.append, boolean | undefined>>();
 assert<Equal<typeof refreshMetaVal.randomize, string | undefined>>();
 assert<Equal<typeof refreshMetaVal.dependsOn, readonly TableName[] | undefined>>();
+declare const jsonDtypeCheck: ChDtype;
+const jsonDtypeOnly: Extract<ChDtype, { readonly kind: "json" }> = { kind: "json" };
+const jsonDtypeParam: Extract<ChDtype, { readonly kind: "json" }> = { kind: "json", text: "JSON(a Int64)" };
+assert<Equal<typeof jsonDtypeOnly.text, string | undefined>>();
+assert<Equal<typeof jsonDtypeParam, { readonly kind: "json"; readonly text?: string }>>();
+assert<Equal<Extract<typeof jsonDtypeCheck, { readonly kind: "json" }>["kind"], "json">>();
+declare const pullTupleCol: Expr<TTuple<readonly [ColType<TInt<8, false>, false>, ColType<TStr, false>]>, false>;
+const pullTupleFirst = pullTupleCol.tupleAt(1);
+const pullTupleSecond = pullTupleCol.tupleAt(2);
+assert<Equal<typeof pullTupleFirst, Expr<TInt<8, false>, false>>>();
+assert<Equal<typeof pullTupleSecond, Expr<TStr, false>>>();
+declare const pullJsonCol: Expr<TJson, false>;
+const pullJsonField = pullJsonCol.jsonPath("$.x", t.String);
+assert<Equal<typeof pullJsonField, Expr<TStr, true>>>();
 assert<Equal<typeof rmvSrcMeta.database, string>>();
 assert<Equal<typeof rmvSrcMeta.view, string>>();
 assert<Equal<typeof rmvSrcMeta.cadence, string | undefined>>();

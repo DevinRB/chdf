@@ -515,6 +515,8 @@ function specFromDtype(d: ChDtype): TypeSpecImpl | undefined {
       const v = specFromDtype(d.value);
       return k && v ? t.Map(k as never, v as never) : undefined;
     }
+    case "json":
+      return d.text ? Object.freeze({ ...t.JSON, text: d.text, rt: Object.freeze({ ...t.JSON.rt, text: d.text }) }) : t.JSON;
     case "tuple":
     case "opaque":
       return undefined;

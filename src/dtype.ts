@@ -42,12 +42,30 @@ const unquoteSqlString = (raw: string): string => {
   });
 };
 
+const hasBalancedParens = (args: string): boolean => {
+  let depth = 0;
+  let quoted = false;
+  for (let i = 0; i < args.length; i++) {
+    const c = args[i]!;
+    if (c === "\\") i++;
+    else if (c === "'") quoted = !quoted;
+    else if (quoted) continue;
+    else if (c === "(") depth++;
+    else if (c === ")") {
+      depth--;
+      if (depth < 0) return false;
+    }
+  }
+  return !quoted && depth === 0;
+};
+
 /** Parse ClickHouse type text into `ChDtype`. */
 export function parseDtype(text: string): ChDtype {
   const trimmed = text.trim();
   const m = /^(\w+)(?:\((.*)\))?$/s.exec(trimmed);
   if (!m) return { kind: "opaque", text: trimmed };
   const head = m[1]!;
+  const hasArgs = m[2] !== undefined;
   const args = m[2] ?? "";
   const im = /^(U?)Int(8|16|32|64|128|256)$/.exec(head);
   if (im) return { kind: "int", bits: Number(im[2]) as 8 | 16 | 32 | 64 | 128 | 256, signed: !im[1] };
@@ -75,6 +93,9 @@ export function parseDtype(text: string): ChDtype {
       });
       return { kind: "enum", bits, members };
     }
+    case "JSON":
+      if (!hasArgs) return { kind: "json" };
+      return hasBalancedParens(args) ? { kind: "json", text: trimmed } : { kind: "opaque", text: trimmed };
     case "UUID": return { kind: "uuid" };
     case "IPv4": return { kind: "ipv4" };
     case "IPv6": return { kind: "ipv6" };
@@ -95,7 +116,7 @@ export function parseDtype(text: string): ChDtype {
     case "Tuple": {
       const elements = splitTopLevel(args).map((part) => {
         const named = /^(`(?:``|[^`])*`|[A-Za-z_]\w*)\s+(.+)$/s.exec(part);
-        if (named && !/^(Int|UInt|Float|Decimal|String|FixedString|Date|DateTime|Enum|Nullable|LowCardinality|SimpleAggregateFunction|Array|Map|Tuple|Bool|UUID|IPv4|IPv6)\b/.test(named[1]!)) {
+        if (named && !/^(Int|UInt|Float|Decimal|String|FixedString|Date|DateTime|Enum|JSON|Nullable|LowCardinality|SimpleAggregateFunction|Array|Map|Tuple|Bool|UUID|IPv4|IPv6)\b/.test(named[1]!)) {
           const rawName = named[1]!;
           const cleanName = rawName.startsWith("`") ? rawName.slice(1, -1).replace(/``/g, "`") : rawName;
           return { name: cleanName, dtype: parseDtype(named[2]!) };

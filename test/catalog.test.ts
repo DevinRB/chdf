@@ -13,7 +13,11 @@
 // compared against fresh pulls in test/dogfood.test.ts and test/fixtures.test.ts.
 
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
+import ts from "ts-floor";
 import { Engine } from "../dogfood/engine.ts";
 import { model as probeModel, snapshot as probeSnapshot } from "../dogfood/uses.ts";
 import { discovery, orders, snapshot as discoverySnapshot, spec as discoverySpec, venues } from "../fixtures/discovery.ts";
@@ -688,8 +692,8 @@ test("dtypeOf parses supported server type strings round-trip and marks all othe
     assert.notEqual(dtype.kind, "opaque", text);
     assert.deepEqual(specOf(dtype), spec, text);
   }
-  // JSON stays opaque in snapshot ChDtype (no ChDtype kind change) while specOf() maps it to t.JSON (decision 0139).
-  assert.deepEqual(dtypeOf("JSON"), { kind: "opaque", text: "JSON" });
+  // JSON and parameterized JSON(...) are modeled as ChDtype kind "json" and map to t.JSON.
+  assert.deepEqual(dtypeOf("JSON"), { kind: "json" });
   assert.deepEqual(specOf(dtypeOf("JSON")), t.JSON);
   // Unmodeled types and non-canonical spellings are returned as opaque.
   for (const text of ["Variant(String, UInt8)", "Time", "Nothing", "AggregateFunction(sum, UInt8)", "Decimal(18,4)", "decimal(18, 4)", "DateTime64(12)", "Enum8('a' = 1, 'a' = 2)", "Enum8('a')", "UInt8 ", "Nullable(Nullable(String))", "FixedString(0)", "Array(String", "String) --", "", "DateTime( 'UTC')", "Enum8('a' = 1 )", "`String`"]) {
@@ -713,7 +717,7 @@ test("typesOf generates closed unions for Enums, suggestion unions for declared 
   const text = typesOf(snapshotOf([table("shop", "orders", columns), table("shop", "2024", [["n", "Int64"]]), table("ref-data", "venues", [["id", "UInt8"]])]), "Shop", "chdf");
   assert.equal(
     text.split("\n").slice(2).join("\n"),
-    `import type { ColType, TArray, TBool, TDate, TDecimal, TEnum, TFloat, TInt, TIp, TMap, TOpaque, TStr, TTime, TUuid } from "chdf";
+    `import type { ColType, TArray, TBool, TDate, TDecimal, TEnum, TFloat, TInt, TIp, TJson, TMap, TStr, TTime, TTuple, TUuid } from "chdf";
 
 export type Shop = {
   shop: {
@@ -727,8 +731,8 @@ export type Shop = {
       readonly at: ColType<TTime, true>;
       readonly tags: ColType<TArray<TStr, true>, false>;
       readonly attrs: ColType<TMap<TStr, TInt<64, false>>, false>;
-      readonly pair: ColType<TOpaque, false>;
-      readonly doc: ColType<TOpaque, false>;
+      readonly pair: ColType<TTuple<readonly [ColType<TInt<8, false>, false>, ColType<TStr, false>]>, false>;
+      readonly doc: ColType<TJson, false>;
       readonly "http.route": ColType<TStr, true>;
       readonly price: ColType<TDecimal, false>;
       readonly day: ColType<TDate, false>;
@@ -910,11 +914,12 @@ test("pull() reads table metadata, keys, comments, defaults, and column types ac
   const pulled = pull(engine, [DB], { pulledAt: "2026-11-26T12:00:00Z", stats: false });
   const typed = pulled.tables.find((one) => one.table === "typed")!;
   assert.deepEqual({ engine: typed.engine, comment: typed.comment, sortingKey: typed.sortingKey, primaryKey: typed.primaryKey, partitionKey: typed.partitionKey, samplingKey: typed.samplingKey }, { engine: "MergeTree", comment: "every type", sortingKey: ["k", "toDate(s)", "z"], primaryKey: ["k", "toDate(s)", "z"], partitionKey: "toYYYYMM(s)", samplingKey: "z" });
-  // Every modeled ClickHouse type round-trips to the exact server typeText; JSON stays opaque.
+  // Every modeled ClickHouse type round-trips to the exact server typeText, including JSON and Tuple.
   const opaque = typed.columns.filter((c) => c.dtype.kind === "opaque").map((c) => c.typeText);
-  assert.deepEqual(opaque, ["JSON"]);
+  assert.deepEqual(opaque, []);
   for (const c of typed.columns) if (c.dtype.kind !== "opaque" && !JSON.stringify(c.dtype).includes('"tuple"')) assert.equal(specOf(c.dtype as ChDtype)!.text, c.typeText, c.name);
   const by = Object.fromEntries(typed.columns.map((c) => [c.name, c]));
+  assert.deepEqual(by["n"]!.dtype, { kind: "json" });
   assert.deepEqual(by["e"]!.dtype, { kind: "enum", bits: 16, members: [["x", -5], ["it's", 300]] });
   assert.equal(by["a"]!.comment, "when, it's said");
   assert.deepEqual([by["o"]!.defaultKind, by["p"]!.defaultKind, by["q"]!.defaultKind, by["a"]!.defaultKind], ["DEFAULT", "MATERIALIZED", "ALIAS", undefined]);
@@ -1007,9 +1012,9 @@ test("annotations merge into snapshot declared domains without overriding closed
   const [tier, status, n] = annotated.tables[0]!.columns;
   // Constraint and annotation lists intersect and record both sources.
   assert.deepEqual(tier!.domain, { list: { standing: "declared", sources: ["constraint", "annotation"], values: [{ value: "gold" }, { value: "silver" }] } });
-  // Annotations never weaken a closed Enum domain and string lists do not apply to numeric columns.
+  // Annotations never weaken a closed Enum domain; integer annotations populate declared domains cleanly.
   assert.deepEqual(status!.domain, { list: { standing: "closed", sources: ["type"], values: [{ value: "new" }] } });
-  assert.deepEqual(n!.domain, {});
+  assert.deepEqual(n!.domain, { list: { standing: "declared", sources: ["annotation"], values: [{ value: "1" }] } });
   assert.deepEqual(annotated.tables[0]!.roles.annotated, { dimensions: [["tier", { values: ["gold", "silver", "lead"] }], ["status", { values: ["new", "old"] }], ["n", { values: ["1"] }]] });
   load(annotated);
   // Unknown annotated columns or tables fail snapshot construction immediately.
@@ -1170,6 +1175,178 @@ test("L8 [fixture]: catalog() preserves view/RMV metadata and rejects malformed 
     { ...baseTable, rmvSourceView: { database: "analytics", view: "rmv_job", extra: 1 } },
     "extra field in rmvSourceView",
   );
+  reject(
+    { ...baseTable, isView: true, viewKind: "refreshable", viewMeta: { refresh: { mode: "every", interval: "1 HOUR", offset: "  " } } },
+    "empty refresh offset",
+  );
+  reject(
+    { ...baseTable, isView: true, viewKind: "refreshable", viewMeta: { refresh: { mode: "every", interval: "1 HOUR", empty: "yes" } } },
+    "non-boolean refresh empty",
+  );
+  reject(
+    { ...baseTable, isView: true, viewKind: "materialized", viewMeta: { populate: "yes" } },
+    "non-boolean viewMeta populate",
+  );
 });
+
+test("§4.1, §4.6, §6.1, L8 [fixture]: dtypeOf models Decimal32/64/128/256 and JSON/JSON(...) while catalog() preserves offset/empty/populate", () => {
+  assert.deepEqual(dtypeOf("Decimal32(2)"), { kind: "decimal", precision: 9, scale: 2 });
+  assert.deepEqual(dtypeOf("Decimal64(4)"), { kind: "decimal", precision: 18, scale: 4 });
+  assert.deepEqual(dtypeOf("Decimal128(10)"), { kind: "decimal", precision: 38, scale: 10 });
+  assert.deepEqual(dtypeOf("Decimal256(20)"), { kind: "decimal", precision: 76, scale: 20 });
+  assert.deepEqual(dtypeOf("Nullable(Decimal64(4))"), { kind: "nullable", inner: { kind: "decimal", precision: 18, scale: 4 } });
+  assert.deepEqual(dtypeOf("Decimal64( 4)"), { kind: "opaque", text: "Decimal64( 4)" });
+  assert.deepEqual(dtypeOf("Decimal64(04)"), { kind: "opaque", text: "Decimal64(04)" });
+  assert.deepEqual(dtypeOf("Decimal32(10)"), { kind: "opaque", text: "Decimal32(10)" });
+
+  const jsonParam = dtypeOf("JSON(max_dynamic_paths=10, a Int64)");
+  assert.deepEqual(jsonParam, { kind: "json", text: "JSON(max_dynamic_paths=10, a Int64)" });
+  assert.equal(specOf(jsonParam)?.text, "JSON(max_dynamic_paths=10, a Int64)");
+  assert.deepEqual(dtypeOf("JSON(a"), { kind: "opaque", text: "JSON(a" });
+
+  const baseSnap = snapshotOf([
+    table("shop", "dec_json", [["d", "Decimal64(4)"], ["j", "JSON(max_dynamic_paths=10, a Int64)"]]),
+  ]);
+  const loaded = load(baseSnap) as unknown as { db: Record<string, Record<string, { cols: readonly { readonly name: string; readonly rt: { readonly kind: string; readonly text: string } }[] }>> };
+  const cols = loaded.db["shop"]!["dec_json"]!.cols;
+  assert.equal(cols.find((c) => c.name === "d")!.rt.text, "Decimal(18, 4)");
+  assert.equal(cols.find((c) => c.name === "j")!.rt.kind, "json");
+  assert.equal(cols.find((c) => c.name === "j")!.rt.text, "JSON(max_dynamic_paths=10, a Int64)");
+
+  // Tampered json dtype text is rejected cleanly with E-IR.
+  const badTables: CatalogSnapshot["tables"] = [{
+    ...baseSnap.tables[0]!,
+    columns: [{ ...baseSnap.tables[0]!.columns[1]!, dtype: { kind: "json", text: "String" } as ChDtype }],
+  }];
+  const err = refusal(() => load({ ...baseSnap, tables: badTables, catalogVersion: versionOf(badTables) }));
+  assert.equal(err?.code, "E-IR");
+
+  // RefreshMeta offset/empty and ViewMeta populate round-trip cleanly through catalog().
+  const viewTable: CatalogSnapshot["tables"][number] = {
+    ...baseSnap.tables[0]!,
+    table: "rmv_tbl",
+    engine: "MaterializedView",
+    isView: true,
+    viewKind: "refreshable",
+    viewMeta: {
+      target: { database: "shop", table: "dec_json" },
+      refresh: { mode: "every", interval: "1 HOUR", offset: "15 MINUTE", empty: true },
+    },
+  };
+  const popTable: CatalogSnapshot["tables"][number] = {
+    ...baseSnap.tables[0]!,
+    table: "pop_tbl",
+    engine: "MaterializedView",
+    isView: true,
+    viewKind: "materialized",
+    viewMeta: { populate: true },
+  };
+  const withViews: CatalogSnapshot = {
+    ...baseSnap,
+    tables: [baseSnap.tables[0]!, viewTable, popTable],
+    catalogVersion: versionOf([baseSnap.tables[0]!, viewTable, popTable]),
+  };
+  const viewInfo = (load(withViews) as unknown as { info(): { readonly tables: readonly unknown[]; readonly text: string } }).info();
+  assert.equal(viewInfo.tables.length, 3);
+  assert.match(viewInfo.text, /EVERY 1 HOUR OFFSET 15 MINUTE, EMPTY -> shop\.dec_json/);
+  assert.match(viewInfo.text, /materialized view \(POPULATE\)/);
+});
+
+test("§4.6, §6.1 [fixture]: pulled .d.ts types Tuple(...), JSON, Decimal64(4), and annotated integer hints cleanly under tsc", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chdf-dts-"));
+  try {
+    const snap = pulledSnapshot({
+      serverVersion: "26.8.1.1",
+      pulledAt: "2026-12-17T00:00:00Z",
+      tables: [{
+        database: "shop",
+        name: "events",
+        engine: "MergeTree",
+        comment: "",
+        sorting_key: "status_code",
+        primary_key: "status_code",
+        partition_key: "",
+        sampling_key: "",
+        rows: "0",
+        bytes: "0",
+        definition: "CREATE TABLE shop.events (status_code UInt16, tup Tuple(String, Int64), named_tup Tuple(a Int64, b String), doc JSON, doc_param JSON(max_dynamic_paths=10, a Int64), dec Decimal64(4)) ENGINE = MergeTree ORDER BY status_code",
+      }],
+      columns: [
+        { database: "shop", table: "events", name: "status_code", ordinal: "1", type: "UInt16", comment: "", default_kind: "", sorting: "1", primary: "1", partition: "0", sampling: "0", compressed: "0" },
+        { database: "shop", table: "events", name: "tup", ordinal: "2", type: "Tuple(String, Int64)", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+        { database: "shop", table: "events", name: "named_tup", ordinal: "3", type: "Tuple(a Int64, b String)", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+        { database: "shop", table: "events", name: "doc", ordinal: "4", type: "JSON", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+        { database: "shop", table: "events", name: "doc_param", ordinal: "5", type: "JSON(max_dynamic_paths=10, a Int64)", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+        { database: "shop", table: "events", name: "dec", ordinal: "6", type: "Decimal64(4)", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      ],
+      annotations: [{
+        database: "shop",
+        table: "events",
+        roles: { dimensions: [["status_code", { values: ["200", "404"] }]] },
+      }],
+    });
+    const dts = typesOf(snap, "PullTypes", "@chdf/chdf", { docs: true });
+    assert.match(dts, /readonly tup: ColType<TTuple<readonly \[ColType<TStr, false>, ColType<TInt<64, true>, false>\]>, false>;/);
+    assert.match(dts, /readonly named_tup: ColType<TTuple<readonly \[ColType<TInt<64, true>, false>, ColType<TStr, false>\]>, false>;/);
+    assert.match(dts, /readonly doc: ColType<TJson, false>;/);
+    assert.match(dts, /readonly doc_param: ColType<TJson, false>;/);
+    assert.match(dts, /readonly dec: ColType<TDecimal, false>;/);
+    assert.match(dts, /readonly status_code: ColType<TInt<16, false, 200 \| 404>, false>;/);
+
+    const root = resolve(import.meta.dirname, "..");
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module" }), "utf8");
+    writeFileSync(join(dir, "catalog.d.ts"), dts, "utf8");
+    const usageFile = join(dir, "check.ts");
+    writeFileSync(
+      usageFile,
+      [
+        `import { catalog, t, type CatalogSnapshot, type ColType, type Expr, type TInt, type TStr } from "@chdf/chdf";`,
+        `import type { PullTypes } from "./catalog.d.ts";`,
+        `declare const snap: CatalogSnapshot;`,
+        `const tbl = catalog<PullTypes>(snap).db.shop.events;`,
+        `const q = tbl.select((r) => ({`,
+        `  first: r.tup.tupleAt(1),`,
+        `  second: r.tup.tupleAt(2),`,
+        `  namedFirst: r.named_tup.tupleAt(1),`,
+        `  namedSecond: r.named_tup.tupleAt(2),`,
+        `  j: r.doc.jsonPath("$.x", t.String),`,
+        `  jp: r.doc_param.jsonPath("$.a", t.Int64),`,
+        `  d: r.dec.add("1.0000"),`,
+        `  code: r.status_code,`,
+        `})).filter((r) => r.code.isIn([200, 404]));`,
+        `const _checkFirst: Expr<TStr, false> = q.c.first;`,
+        `const _checkSecond: Expr<TInt<64, true>, false> = q.c.second;`,
+        `const _checkNamedFirst: Expr<TInt<64, true>, false> = q.c.namedFirst;`,
+        `const _checkJson: Expr<TStr, true> = q.c.j;`,
+        `const _checkHintCol: PullTypes["shop"]["events"]["status_code"] = null as unknown as ColType<TInt<16, false, 200 | 404>, false>;`,
+        `const _filteredHint = tbl.filter((r) => r.status_code.eq(200));`,
+        `// @ts-expect-error tupleAt(3) must fail compile-time bounds checking on 2-element Tuple`,
+        `tbl.c.tup.tupleAt(3);`,
+        `void [_checkFirst, _checkSecond, _checkNamedFirst, _checkJson, _checkHintCol, _filteredHint, q];`,
+      ].join("\n"),
+      "utf8",
+    );
+    const program = ts.createProgram([usageFile, join(dir, "catalog.d.ts")], {
+      target: ts.ScriptTarget.ESNext,
+      module: ts.ModuleKind.NodeNext,
+      moduleResolution: ts.ModuleResolutionKind.NodeNext,
+      strict: true,
+      noEmit: true,
+      skipLibCheck: true,
+      baseUrl: dir,
+      paths: { "@chdf/chdf": [resolve(root, "src/index.ts")] },
+      typeRoots: [resolve(root, "node_modules/@types")],
+      types: ["node"],
+    });
+    const diags = ts.getPreEmitDiagnostics(program, program.getSourceFile(usageFile));
+    assert.deepEqual(
+      diags.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n")),
+      [],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 

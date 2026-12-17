@@ -484,9 +484,12 @@ export function parseViewMeta(defaultDb: string, definition: string | null | und
 
   let refreshMode: "every" | "after" | undefined;
   let refreshInterval: string | undefined;
+  let refreshOffset: string | undefined;
+  let refreshEmpty = false;
   let refreshAppend = false;
   let refreshRandomize: string | undefined;
   let refreshDependsOn: TableName[] | undefined;
+  let populate = false;
   let target: TableName | undefined;
   let sawEngine = false;
   let selectAt = -1;
@@ -519,9 +522,20 @@ export function parseViewMeta(defaultDb: string, definition: string | null | und
     if (isWord(tok, "OFFSET")) {
       const iv = readInterval(list, cur + 1);
       if (iv) {
+        refreshOffset = iv.text;
         cur = iv.next;
         continue;
       }
+    }
+    if (isWord(tok, "EMPTY")) {
+      refreshEmpty = true;
+      cur++;
+      continue;
+    }
+    if (isWord(tok, "POPULATE")) {
+      populate = true;
+      cur++;
+      continue;
     }
     if (isWord(tok, "RANDOMIZE") && isWord(list[cur + 1], "FOR")) {
       const iv = readInterval(list, cur + 2);
@@ -596,6 +610,8 @@ export function parseViewMeta(defaultDb: string, definition: string | null | und
     ? {
         mode: refreshMode,
         interval: refreshInterval,
+        ...(refreshOffset ? { offset: refreshOffset } : {}),
+        ...(refreshEmpty ? { empty: true } : {}),
         ...(refreshAppend ? { append: true } : {}),
         ...(refreshRandomize ? { randomize: refreshRandomize } : {}),
         ...(refreshDependsOn?.length ? { dependsOn: refreshDependsOn } : {}),
@@ -606,12 +622,15 @@ export function parseViewMeta(defaultDb: string, definition: string | null | und
     ...(target ? { target } : {}),
     ...(sources.length ? { sources } : {}),
     ...(refresh ? { refresh } : {}),
+    ...(populate ? { populate: true } : {}),
   };
 }
 
 /** Converts parsed RMV `ViewMeta` into a target storage table's `RmvSourceInfo`. */
 export function toRmvSourceInfo(database: string, view: string, meta: ViewMeta): RmvSourceInfo {
-  const cadence = meta.refresh ? `${meta.refresh.mode.toUpperCase()} ${meta.refresh.interval}` : undefined;
+  const cadence = meta.refresh
+    ? `${meta.refresh.mode.toUpperCase()} ${meta.refresh.interval}${meta.refresh.offset ? ` OFFSET ${meta.refresh.offset}` : ""}`
+    : undefined;
   return {
     database,
     view,

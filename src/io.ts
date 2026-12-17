@@ -1295,8 +1295,10 @@ function dtypeToJsonSchema(
       }
       return { type: "array", items: elements, additionalItems: false, minItems: elements.length, maxItems: elements.length };
     }
+    case "json":
+      return { type: "object" };
     case "opaque":
-      return {};
+      return cur.text === "JSON" || /^JSON\(/.test(cur.text) ? { type: "object" } : {};
   }
 }
 

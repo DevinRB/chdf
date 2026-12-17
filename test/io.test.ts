@@ -666,7 +666,7 @@ test("L5, L10 [fixture]: toJsonSchema maps every ClickHouse type and draft-07 vs
   assert.deepEqual(s2020.row.properties!["fs"], { type: "string" });
   assert.deepEqual(s2020.row.properties!["arr"], { type: "array", items: { type: "integer", minimum: -32768, maximum: 32767 } });
   assert.deepEqual(s2020.row.properties!["kv"], { type: "object", additionalProperties: { type: "number" } });
-  assert.deepEqual(s2020.row.properties!["doc"], {});
+  assert.deepEqual(s2020.row.properties!["doc"], { type: "object" });
 
   // Named Tuple produces fixed-length tuple schema matching toJsonFriendly array serialization
   assert.deepEqual(s2020.row.properties!["namedTuple"], {

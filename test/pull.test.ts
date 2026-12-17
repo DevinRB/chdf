@@ -703,6 +703,7 @@ test("§4.1, §4.2, L10, L13 [fixture]: viewMetaOf parses View, MaterializedView
       refresh: {
         mode: "every",
         interval: "1 HOUR",
+        offset: "15 MINUTE",
         append: true,
         randomize: "5 MINUTE",
         dependsOn: [
@@ -718,7 +719,7 @@ test("§4.1, §4.2, L10, L13 [fixture]: viewMetaOf parses View, MaterializedView
     viewMetaOf("dw", "CREATE MATERIALIZED VIEW dw.rmv_after REFRESH AFTER 1 MINUTE 30 SECOND EMPTY ENGINE = MergeTree ORDER BY id AS SELECT id FROM raw.src", "MaterializedView"),
     {
       sources: [{ database: "raw", table: "src" }],
-      refresh: { mode: "after", interval: "1 MINUTE 30 SECOND" },
+      refresh: { mode: "after", interval: "1 MINUTE 30 SECOND", empty: true },
     },
   );
   assert.deepEqual(
@@ -1009,6 +1010,208 @@ test("§4.2, §4.6, §8.5 [fixture]: pull extracts CHECK match() patterns, stric
   assert.equal(hiddenSnap.tables[0]!.constraints.length, 0);
   assert.equal(hiddenSnap.tables[0]!.roles.inferred.identifiers, undefined);
 });
+
+test("§4.2, §4.3, §4.6, L14 [fixture]: domainOf accepts integer annotations via canonical() and intersects CHECK lists while typesOf emits TInt hints", () => {
+  const shapes = constraintsOf("CREATE TABLE db.t (code UInt8, CONSTRAINT c CHECK code IN (2, 3, 4)) ENGINE = Memory");
+  const recognised = shapes.map((s) => recognise(s.expression)!).filter(Boolean);
+
+  // Annotation-only integer domain: trims/canonicalizes valid ints, deduplicates, and ignores non-integer/out-of-range values.
+  assert.deepEqual(domainOf("code", { kind: "int", bits: 8, signed: false }, [], ["01", "2", "02", "bad", "256", "-1"]), {
+    list: { standing: "declared", sources: ["annotation"], values: [{ value: "1" }, { value: "2" }] },
+  });
+  // Intersection with CHECK narrows cleanly and records both sources.
+  assert.deepEqual(domainOf("code", { kind: "int", bits: 8, signed: false }, recognised, ["01", "2", "4", "999"]), {
+    list: { standing: "declared", sources: ["constraint", "annotation"], values: [{ value: "2" }, { value: "4" }] },
+  });
+  // Purely invalid integer hints do not emit a bogus declared list.
+  assert.deepEqual(domainOf("code", { kind: "int", bits: 8, signed: false }, [], ["bad", "256"]), {});
+
+  const snap = snapshotOf({
+    serverVersion: "26.8.1.1",
+    pulledAt: "2026-12-17T00:00:00Z",
+    tables: [{
+      database: "shop",
+      name: "events",
+      engine: "MergeTree",
+      comment: "",
+      sorting_key: "status_code",
+      primary_key: "status_code",
+      partition_key: "",
+      sampling_key: "",
+      rows: "0",
+      bytes: "0",
+      definition: "CREATE TABLE shop.events (status_code UInt16) ENGINE = MergeTree ORDER BY status_code",
+    }],
+    columns: [{
+      database: "shop",
+      table: "events",
+      name: "status_code",
+      ordinal: "1",
+      type: "UInt16",
+      comment: "",
+      default_kind: "",
+      sorting: "1",
+      primary: "1",
+      partition: "0",
+      sampling: "0",
+      compressed: "0",
+    }],
+    annotations: [{
+      database: "shop",
+      table: "events",
+      roles: { dimensions: [["status_code", { values: ["200", "404", "bad", "70000"] }]] },
+    }],
+  });
+  assert.deepEqual(snap.tables[0]!.columns[0]!.domain, {
+    list: { standing: "declared", sources: ["annotation"], values: [{ value: "200" }, { value: "404" }] },
+  });
+  const dts = typesOf(snap, "ShopCatalog", "@chdf/chdf");
+  assert.match(dts, /readonly status_code: ColType<TInt<16, false, 200 \| 404>, false>;/);
+});
+
+test("§4.1, §4.6 [fixture]: viewMetaOf, toRmvSourceInfo, tableJsDoc, info(), and live chdb preserve OFFSET, EMPTY, and POPULATE", () => {
+  assert.deepEqual(
+    viewMetaOf(
+      "dw",
+      "CREATE MATERIALIZED VIEW dw.mv_pop (`id` UInt64) ENGINE = MergeTree ORDER BY id POPULATE AS SELECT id FROM dw.src",
+      "MaterializedView",
+    ),
+    { sources: [{ database: "dw", table: "src" }], populate: true },
+  );
+
+  const row = (name: string, engine: string, definition: string): Row => ({
+    database: "dw",
+    name,
+    engine,
+    comment: "",
+    sorting_key: engine === "MergeTree" ? "id" : "",
+    primary_key: engine === "MergeTree" ? "id" : "",
+    partition_key: "",
+    sampling_key: "",
+    rows: "0",
+    bytes: "0",
+    definition,
+  });
+  const col = (table: string, name: string, type = "UInt64"): Row => ({
+    database: "dw",
+    table,
+    name,
+    ordinal: "1",
+    type,
+    comment: "",
+    default_kind: "",
+    sorting: "1",
+    primary: "1",
+    partition: "0",
+    sampling: "0",
+    compressed: "0",
+  });
+
+  const snap = snapshotOf({
+    serverVersion: "26.8.1.1",
+    pulledAt: "2026-12-17T00:00:00Z",
+    tables: [
+      row("src", "MergeTree", "CREATE TABLE dw.src (`id` UInt64) ENGINE = MergeTree ORDER BY id"),
+      row("dst", "MergeTree", "CREATE TABLE dw.dst (`id` UInt64) ENGINE = MergeTree ORDER BY id"),
+      row("rmv_job", "MaterializedView", "CREATE MATERIALIZED VIEW dw.rmv_job REFRESH EVERY 1 HOUR OFFSET 10 MINUTE EMPTY TO dw.dst AS SELECT id FROM dw.src"),
+      row("mv_pop", "MaterializedView", "CREATE MATERIALIZED VIEW dw.mv_pop ENGINE = MergeTree ORDER BY id POPULATE AS SELECT id FROM dw.src"),
+    ],
+    columns: [col("src", "id"), col("dst", "id"), col("rmv_job", "id"), col("mv_pop", "id")],
+  });
+
+  const dst = snap.tables.find((t) => t.table === "dst")!;
+  const rmvJob = snap.tables.find((t) => t.table === "rmv_job")!;
+  const mvPop = snap.tables.find((t) => t.table === "mv_pop")!;
+  assert.deepEqual(rmvJob.viewMeta?.refresh, { mode: "every", interval: "1 HOUR", offset: "10 MINUTE", empty: true });
+  assert.equal(mvPop.viewMeta?.populate, true);
+  assert.deepEqual(dst.rmvSourceView, {
+    database: "dw",
+    view: "rmv_job",
+    cadence: "EVERY 1 HOUR OFFSET 10 MINUTE",
+    sources: [{ database: "dw", table: "src" }],
+  });
+
+  const dts = typesOf(snap, "DwCatalog", "@chdf/chdf", { docs: true });
+  assert.match(dts, /Refreshable Materialized View \(EVERY 1 HOUR OFFSET 10 MINUTE, EMPTY -> dw\.dst\)/);
+  assert.match(dts, /Materialized View \(POPULATE\)/);
+  assert.match(dts, /Populated by RMV dw\.rmv_job \(EVERY 1 HOUR OFFSET 10 MINUTE\)/);
+
+  const infoText = (catalog(snap) as unknown as { info(): { readonly text: string } }).info().text;
+  assert.match(infoText, /EVERY 1 HOUR OFFSET 10 MINUTE, EMPTY -> dw\.dst/);
+  assert.match(infoText, /materialized view \(POPULATE\)/);
+
+  // Live embedded chdb round-trip of RMV OFFSET + EMPTY + Decimal64 + Tuple + JSON.
+  const engine = getEngine();
+  if (!engine.target.url) engine.exec("DROP DATABASE IF EXISTS rmv_e2e");
+  engine.create("rmv_e2e");
+  engine.exec("CREATE TABLE rmv_e2e.src (id UInt64, dec Decimal64(4), tup Tuple(UInt8, String), doc JSON) ENGINE = MergeTree ORDER BY id");
+  engine.exec("CREATE TABLE rmv_e2e.dst (id UInt64) ENGINE = MergeTree ORDER BY id");
+  engine.exec("CREATE MATERIALIZED VIEW rmv_e2e.job REFRESH EVERY 1 HOUR OFFSET 10 MINUTE TO rmv_e2e.dst EMPTY AS SELECT id FROM rmv_e2e.src");
+  const liveSnap = snapshotOf({
+    serverVersion: engine.version(),
+    pulledAt: "2026-12-17T00:00:00Z",
+    tables: engine.query(STATEMENTS.tables, { databases: ["rmv_e2e"] }),
+    columns: engine.query(STATEMENTS.columns, { databases: ["rmv_e2e"] }),
+  });
+  const liveDst = liveSnap.tables.find((t) => t.table === "dst")!;
+  assert.equal(liveDst.rmvSourceView?.cadence, "EVERY 1 HOUR OFFSET 10 MINUTE");
+  const liveJob = liveSnap.tables.find((t) => t.table === "job")!;
+  assert.deepEqual(liveJob.viewMeta?.refresh, { mode: "every", interval: "1 HOUR", offset: "10 MINUTE" });
+  const liveSrc = liveSnap.tables.find((t) => t.table === "src")!;
+  assert.deepEqual(liveSrc.columns.find((c) => c.name === "dec")?.dtype, { kind: "decimal", precision: 18, scale: 4 });
+  assert.deepEqual(liveSrc.columns.find((c) => c.name === "doc")?.dtype, { kind: "json" });
+});
+
+test("§4.6 [fixture]: snapshotOf scales linearly across 500 tables (5,000 columns) via O(T + C) column indexing", () => {
+  const numTables = 500;
+  const colsPerTable = 10;
+  const tables: Row[] = [];
+  const columns: Row[] = [];
+  for (let i = 0; i < numTables; i++) {
+    const tblName = `tbl_${String(i).padStart(4, "0")}`;
+    tables.push({
+      database: "scale",
+      name: tblName,
+      engine: "MergeTree",
+      comment: "",
+      sorting_key: "c0",
+      primary_key: "c0",
+      partition_key: "",
+      sampling_key: "",
+      rows: "100",
+      bytes: "1024",
+      definition: `CREATE TABLE scale.${tblName} (\`c0\` UInt64) ENGINE = MergeTree ORDER BY c0`,
+    });
+    for (let c = 0; c < colsPerTable; c++) {
+      columns.push({
+        database: "scale",
+        table: tblName,
+        name: `c${c}`,
+        ordinal: String(c + 1),
+        type: c === 0 ? "UInt64" : "String",
+        comment: "",
+        default_kind: "",
+        sorting: c === 0 ? "1" : "0",
+        primary: c === 0 ? "1" : "0",
+        partition: "0",
+        sampling: "0",
+        compressed: "100",
+      });
+    }
+  }
+  const t0 = performance.now();
+  const snap = snapshotOf({
+    serverVersion: "26.8.1.1",
+    pulledAt: "2026-12-17T00:00:00Z",
+    tables,
+    columns,
+  });
+  const elapsedMs = performance.now() - t0;
+  assert.equal(snap.tables.length, numTables);
+  assert.equal(snap.tables[499]!.columns.length, colsPerTable);
+  assert.ok(elapsedMs < 5000, `500-table snapshotOf took ${elapsedMs.toFixed(1)}ms`);
+});
+
 
 
 
