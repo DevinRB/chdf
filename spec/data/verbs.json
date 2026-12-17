@@ -169,7 +169,7 @@
       "schema": "merged",
       "order": "none",
       "notes": "S6–S9, S20",
-      "clocks": "Takes the left side's clocks, except `appendOnly` and `lateness`; `knownAt` and `recordedAt` follow the `join` rules.",
+      "clocks": "Takes the left side's clocks, except `appendOnly` and `lateness`; `knownAt` follows the `join` rules unless a backward `asofJoin` compares both sides' direct `knownAt` columns via `time` with no right `assumedLag`, and `recordedAt` follows the `join` rules unless `recordedAt` pairs both sides' direct `recordedAt` columns (or backward `time` compares them); in both cases the left clock survives without dropping. `knownAt` and `recordedAt` stay `collapsed` if either side's is.",
       "measures": "Same as `join`: right-side rows can be duplicated, but left-side rows cannot.",
       "staging": null
     },

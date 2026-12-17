@@ -47,7 +47,7 @@ import {
 } from "./http-wire.ts";
 import { buildCapabilities, buildProbeSql, defaultCapabilities, inspectProbeHeaders } from "./probe.ts";
 import { fixedDuration } from "./value.ts";
-import { encodeHttpRequest, fetchWithRedirectBlock, validateBaseUrl, validateHeaders, wireParams } from "./wire.ts";
+import { encodeHttpRequest, fetchWithRedirectBlock, validateBaseUrl, validateDatabaseName, validateHeaders, wireParams } from "./wire.ts";
 
 export {
   concatBytes,
@@ -79,6 +79,15 @@ export function decodeBase64Strict(b64: string): Uint8Array | null {
 const KILL_QUERY_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const SETTING_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const FORBIDDEN_SETTING_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+/** Valid ClickHouse HTTP protocol / session query parameters that are not rows in `system.settings`. */
+export const HTTP_SESSION_PARAMS: ReadonlySet<string> = new Set([
+  "session_id",
+  "session_check",
+  "session_timeout",
+  "quota_key",
+  "role",
+]);
+
 const RESERVED_SETTINGS = new Set([
   "query",
   "query_id",
@@ -117,17 +126,32 @@ export function validateUserSettings(raw: unknown, label = "settings"): Readonly
     if (RESERVED_SETTINGS.has(k)) {
       fail("E-TYPE", `Setting ${JSON.stringify(k)} is managed by chdf and cannot be set in ${label}.`);
     }
+    let normalized: string;
     if (typeof v === "boolean") {
-      out[k] = v ? "1" : "0";
+      normalized = v ? "1" : "0";
     } else if (typeof v === "number") {
       if (!Number.isFinite(v)) fail("E-TYPE", `Setting ${JSON.stringify(k)} in ${label} must be a finite number.`);
-      out[k] = String(v);
+      normalized = String(v);
     } else if (typeof v === "string") {
       if (/[\0\r\n]/.test(v)) fail("E-TYPE", `Setting ${JSON.stringify(k)} in ${label} must be a single-line string without CR, LF, or NUL.`);
-      out[k] = v;
+      normalized = v;
     } else {
       fail("E-TYPE", `Setting ${JSON.stringify(k)} in ${label} must be a string, number, or boolean.`);
     }
+    if (k === "session_id" || k === "quota_key" || k === "role") {
+      if (normalized.trim().length === 0) {
+        fail("E-TYPE", `Setting ${JSON.stringify(k)} in ${label} must be a non-empty string.`);
+      }
+    } else if (k === "session_check") {
+      if (normalized !== "0" && normalized !== "1") {
+        fail("E-TYPE", `Setting "session_check" in ${label} must be 0, 1, or a boolean.`);
+      }
+    } else if (k === "session_timeout") {
+      if (!/^\d+$/.test(normalized)) {
+        fail("E-TYPE", `Setting "session_timeout" in ${label} must be a non-negative integer.`);
+      }
+    }
+    out[k] = normalized;
   }
   return Object.freeze(out);
 }
@@ -461,6 +485,7 @@ export interface DirectTransportOptions {
   readonly headers?: Readonly<Record<string, string>>;
   readonly logComment?: string;
   readonly settings?: Readonly<Record<string, string | number | boolean>>;
+  readonly database?: string;
   readonly fetch?: typeof globalThis.fetch;
   readonly paramsInBody?: boolean;
 }
@@ -487,6 +512,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
   if (options.paramsInBody !== undefined && typeof options.paramsInBody !== "boolean") {
     fail("E-TYPE", "connect({ paramsInBody }) must be a boolean.");
   }
+  const baseDatabase = options.database !== undefined ? validateDatabaseName(options.database, "connect({ database })") : undefined;
   const paramsInBody = options.paramsInBody === true;
   const idleTimeoutMs = parseIdleTimeoutMs(options.idleTimeout);
   const defaultHeaderTimeoutMs = parseOptionalTimeoutMs(options.headerTimeout);
@@ -495,11 +521,63 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
   const baseHeaders = options.headers !== undefined ? validateHeaders(options.headers, "connect({ headers })") : undefined;
   const baseLogComment = validateLogComment(options.logComment, "connect({ logComment })");
   const baseSettings = options.settings !== undefined ? validateUserSettings(options.settings, "connect({ settings })") : undefined;
-  const probeSql = baseSettings ? buildProbeSql(Object.keys(baseSettings)) : buildProbeSql();
+  const probeSettingNames = baseSettings ? Object.keys(baseSettings).filter((k) => !HTTP_SESSION_PARAMS.has(k)) : [];
+  const probeSessionEntries = baseSettings ? Object.entries(baseSettings).filter(([k]) => HTTP_SESSION_PARAMS.has(k)) : [];
+  const probeSessionSettings = probeSessionEntries.length > 0 ? Object.freeze(Object.fromEntries(probeSessionEntries)) : undefined;
+  const probeSql = probeSettingNames.length > 0 ? buildProbeSql(probeSettingNames) : buildProbeSql();
   const doFetch = options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));
   const isTokenAuth = Boolean(options.auth && "token" in options.auth);
   let probedCaps: Capabilities | undefined;
   const killedIds = new Set<string>();
+  const sessionTails = new Map<string, Promise<void>>();
+  const acquireSessionLock = async (sessionId: string | undefined, signal?: AbortSignal): Promise<() => void> => {
+    if (!sessionId) return () => {};
+    if (signal?.aborted) throw toAbortError(signal.reason);
+    const prev = sessionTails.get(sessionId);
+    let resolveGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resolveGate = resolve;
+    });
+    const tail = prev ? prev.then(() => gate, () => gate) : gate;
+    sessionTails.set(sessionId, tail);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      if (sessionTails.get(sessionId) === tail) sessionTails.delete(sessionId);
+      resolveGate();
+    };
+    if (prev) {
+      if (signal) {
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => reject(toAbortError(signal.reason));
+            signal.addEventListener("abort", onAbort, { once: true });
+            prev.then(
+              () => {
+                signal.removeEventListener("abort", onAbort);
+                resolve();
+              },
+              () => {
+                signal.removeEventListener("abort", onAbort);
+                resolve();
+              },
+            );
+          });
+        } catch (err) {
+          release();
+          throw err;
+        }
+      } else {
+        await prev.catch(() => {});
+      }
+    }
+    if (signal?.aborted) {
+      release();
+      throw toAbortError(signal.reason);
+    }
+    return release;
+  };
 
   const fireKillQuery = (queryId: string, reqHeaders?: Readonly<Record<string, string>>): void => {
     if (!KILL_QUERY_ID_RE.test(queryId) || killedIds.has(queryId)) return;
@@ -730,51 +808,58 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
       // Keep query_id on the probe URL (an HTTP protocol parameter allowed under readonly=1, never a
       // ClickHouse setting) so endpoints redirecting bare `/` to `/play` (e.g. play.clickhouse.com)
       // never return 302 on CORS preflights or POSTs with redirect: "error".
-      const queryId = randomQueryId("chdf-probe");
-      const attempt = await fetchWithRetry({
-        baseQueryId: queryId,
-        ...(signal ? { outerSignal: signal } : {}),
-        ...(defaultHeaderTimeoutMs !== undefined ? { headerTimeoutMs: defaultHeaderTimeoutMs } : {}),
-        ...(defaultTotalTimeoutMs !== undefined ? { totalTimeoutMs: defaultTotalTimeoutMs } : {}),
-        allowKillQuery: false,
-        buildRequest: (attemptQueryId, forceRefresh) =>
-          encodeHttpRequest({
-            baseUrl,
-            sql: probeSql,
-            queryId: attemptQueryId,
-            auth: options.auth,
-            ...(forceRefresh ? { forceRefresh: true } : {}),
-            ...(baseHeaders ? { headers: baseHeaders } : {}),
-          }),
-      });
+      const releaseSession = await acquireSessionLock(probeSessionSettings?.["session_id"], signal);
       try {
-        const { res, controller, totalSignal, attemptQueryId } = attempt;
-        const headersInfo = inspectProbeHeaders(res.headers);
-        const body = await readBodyWithIdleTimeout(
-          res,
-          idleTimeoutMs,
-          attemptQueryId,
-          res.headers.get("x-clickhouse-exception-tag"),
-          controller,
-          false,
-          signal,
-          totalSignal,
-        );
-        attempt.markCompleted();
-        const verified = verifyResponsePayload({
-          status: res.status,
-          exceptionCodeHeader: res.headers.get("x-clickhouse-exception-code"),
-          exceptionTagHeader: res.headers.get("x-clickhouse-exception-tag"),
-          summaryHeader: res.headers.get("x-clickhouse-summary"),
-          body,
-          codec: "row_binary",
-          framed: false,
-          queryId: res.headers.get("x-clickhouse-query-id") ?? attemptQueryId,
+        const queryId = randomQueryId("chdf-probe");
+        const attempt = await fetchWithRetry({
+          baseQueryId: queryId,
+          ...(signal ? { outerSignal: signal } : {}),
+          ...(defaultHeaderTimeoutMs !== undefined ? { headerTimeoutMs: defaultHeaderTimeoutMs } : {}),
+          ...(defaultTotalTimeoutMs !== undefined ? { totalTimeoutMs: defaultTotalTimeoutMs } : {}),
+          allowKillQuery: false,
+          buildRequest: (attemptQueryId, forceRefresh) =>
+            encodeHttpRequest({
+              baseUrl,
+              sql: probeSql,
+              queryId: attemptQueryId,
+              auth: options.auth,
+              ...(baseDatabase !== undefined ? { database: baseDatabase } : {}),
+              ...(probeSessionSettings ? { settings: probeSessionSettings } : {}),
+              ...(forceRefresh ? { forceRefresh: true } : {}),
+              ...(baseHeaders ? { headers: baseHeaders } : {}),
+            }),
         });
-        probedCaps = buildCapabilities(verified.payload, headersInfo);
-        return { capabilities: probedCaps };
+        try {
+          const { res, controller, totalSignal, attemptQueryId } = attempt;
+          const headersInfo = inspectProbeHeaders(res.headers);
+          const body = await readBodyWithIdleTimeout(
+            res,
+            idleTimeoutMs,
+            attemptQueryId,
+            res.headers.get("x-clickhouse-exception-tag"),
+            controller,
+            false,
+            signal,
+            totalSignal,
+          );
+          attempt.markCompleted();
+          const verified = verifyResponsePayload({
+            status: res.status,
+            exceptionCodeHeader: res.headers.get("x-clickhouse-exception-code"),
+            exceptionTagHeader: res.headers.get("x-clickhouse-exception-tag"),
+            summaryHeader: res.headers.get("x-clickhouse-summary"),
+            body,
+            codec: "row_binary",
+            framed: false,
+            queryId: res.headers.get("x-clickhouse-query-id") ?? attemptQueryId,
+          });
+          probedCaps = buildCapabilities(verified.payload, headersInfo);
+          return { capabilities: probedCaps };
+        } finally {
+          attempt.cleanup();
+        }
       } finally {
-        attempt.cleanup();
+        releaseSession();
       }
     },
 
@@ -792,7 +877,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
       const canSet = (name: string) => caps?.settings.find((s) => s.name === name)?.changeable === true;
       if (baseSettings) {
         for (const [k, v] of Object.entries(baseSettings)) {
-          if (canSet(k)) settings[k] = v;
+          if (HTTP_SESSION_PARAMS.has(k) || canSet(k)) settings[k] = v;
         }
       }
       for (const [k, v] of q.settings) settings[k] = v;
@@ -837,31 +922,35 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
       const params = wireParams({ params: q.params, unbound: q.unbound });
       const observer = getRequestObserver(request);
 
-      const attempt = await fetchWithRetry({
-        baseQueryId: request.queryId,
-        ...(request.signal ? { outerSignal: request.signal } : {}),
-        ...(headerTimeoutMs !== undefined ? { headerTimeoutMs } : {}),
-        ...(totalTimeoutMs !== undefined ? { totalTimeoutMs } : {}),
-        allowKillQuery: true,
-        ...(mergedHeaders ? { headers: mergedHeaders } : {}),
-        ...(observer ? { observer } : {}),
-        buildRequest: (attemptQueryId, forceRefresh) =>
-          encodeHttpRequest({
-            baseUrl,
-            sql: sqlWithFormat,
-            params,
-            settings,
-            queryId: attemptQueryId,
-            auth: options.auth,
-            ...(forceRefresh ? { forceRefresh: true } : {}),
-            ...(paramsInBody ? { paramsInBody: true } : {}),
-            ...(mergedHeaders ? { headers: mergedHeaders } : {}),
-            ...(reqTraceparent !== undefined ? { traceparent: reqTraceparent } : {}),
-          }),
-      });
-      const maxResultBytes = getRequestLimits(request)?.maxResultBytes;
-      let keepCleanup = false;
+      const releaseSession = await acquireSessionLock(settings["session_id"], request.signal);
+      let keepSessionLock = false;
       try {
+        const attempt = await fetchWithRetry({
+          baseQueryId: request.queryId,
+          ...(request.signal ? { outerSignal: request.signal } : {}),
+          ...(headerTimeoutMs !== undefined ? { headerTimeoutMs } : {}),
+          ...(totalTimeoutMs !== undefined ? { totalTimeoutMs } : {}),
+          allowKillQuery: true,
+          ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+          ...(observer ? { observer } : {}),
+          buildRequest: (attemptQueryId, forceRefresh) =>
+            encodeHttpRequest({
+              baseUrl,
+              sql: sqlWithFormat,
+              params,
+              settings,
+              ...(baseDatabase !== undefined ? { database: baseDatabase } : {}),
+              queryId: attemptQueryId,
+              auth: options.auth,
+              ...(forceRefresh ? { forceRefresh: true } : {}),
+              ...(paramsInBody ? { paramsInBody: true } : {}),
+              ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+              ...(reqTraceparent !== undefined ? { traceparent: reqTraceparent } : {}),
+            }),
+        });
+        const maxResultBytes = getRequestLimits(request)?.maxResultBytes;
+        let keepCleanup = false;
+        try {
         const { res, controller, totalSignal, attemptQueryId, attemptNumber } = attempt;
         const tag = res.headers.get("x-clickhouse-exception-tag");
         const excCode = res.headers.get("x-clickhouse-exception-code");
@@ -1013,13 +1102,18 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
             }
             if (reader) { try { reader.releaseLock(); } catch { /* ignore */ } }
             attempt.cleanup();
+            releaseSession();
           }
         }
         const out: TransportResponse = Object.freeze({ codec, batches: streamBatches(), ...(pQueue ? { progress: pQueue.iterable } : {}) });
         responseMeta.set(out, metaBox);
+        keepSessionLock = true;
         return out;
       } finally {
         if (!keepCleanup) attempt.cleanup();
+      }
+      } finally {
+        if (!keepSessionLock) releaseSession();
       }
     },
   });

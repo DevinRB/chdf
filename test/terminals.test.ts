@@ -1062,3 +1062,93 @@ test("§11.1, L6, L11 [fixture]: client-side maxResultRows enforces limits acros
   assert.equal(h5.numRows, 5);
   assert.equal(h5.meta.complete, false);
 });
+
+test("L1, L12 [fixture]: Frame.one(), maybeOne(), scalar({ strict }), UnopenedTable.open() caching & live introspectSnapshot parity (#534)", async () => {
+  const mkTable = (cols: readonly { name: string; type: string }[], rows: readonly unknown[][]): Uint8Array => {
+    const typeTag = (type: string): string => type;
+    const rowData = rows.map((row) =>
+      row.map((val, cIdx) => {
+        const dt = typeTag(cols[cIdx]!.type);
+        if (dt.startsWith("Nullable(")) {
+          if (val === null) return [1];
+          const inner = dt.slice("Nullable(".length, -1);
+          if (inner === "String") {
+            const bytes = Buffer.from(String(val), "utf8");
+            return [0, bytes.length, ...bytes];
+          }
+          const buf = Buffer.alloc(4);
+          buf.writeUInt32LE(Number(val), 0);
+          return [0, ...buf];
+        }
+        if (dt === "String") {
+          const bytes = Buffer.from(String(val), "utf8");
+          return [bytes.length, ...bytes];
+        }
+        const buf = Buffer.alloc(4);
+        buf.writeUInt32LE(Number(val), 0);
+        return [...buf];
+      }).flat(),
+    ).flat();
+    const header = [
+      cols.length,
+      ...cols.flatMap((c) => {
+        const b = Buffer.from(c.name, "utf8");
+        return [b.length, ...b];
+      }),
+      ...cols.flatMap((c) => {
+        const b = Buffer.from(c.type, "utf8");
+        return [b.length, ...b];
+      }),
+    ];
+    return new Uint8Array([...header, ...rowData]);
+  };
+
+  let nextPayload: () => Uint8Array = () => mkTable([{ name: "v", type: "Nullable(UInt32)" }], []);
+  const tr = createMockTransport({ capabilities: defaultCapabilities({ codec: "row_binary" }), execute: async () => nextPayload() });
+  const conn = buildConnection(emptySnapshot(), defaultCapabilities({ codec: "row_binary" }), tr);
+  const tbl = conn.attach(tableRef("app", "events", { v: t.Nullable(t.UInt32), s: t.String }));
+  const f1 = tbl.select("v");
+  const f2 = tbl.select("v", "s");
+  const anyF1 = f1 as unknown as import("../spec/contracts.ts").AnyFrame;
+
+  // 1. 0 rows: one() throws E-LAW, maybeOne() returns undefined, scalar({ strict: true }) throws E-LAW, default scalar() returns null.
+  await assert.rejects(() => f1.one(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  assert.equal(await f1.maybeOne(), undefined);
+  await assert.rejects(() => f1.scalar("v", { strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  await assert.rejects(() => f1.scalar(undefined, { strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  assert.equal(await f1.scalar(), null);
+
+  // 2. 1 row with NULL cell: scalar({ strict: true }) distinguishes row-0 NULL from 0 rows!
+  nextPayload = () => mkTable([{ name: "v", type: "Nullable(UInt32)" }], [[null]]);
+  assert.deepEqual(await f1.one(), { v: null });
+  assert.deepEqual(await anyF1.one(), { v: null });
+  assert.deepEqual(await f1.maybeOne(), { v: null });
+  assert.deepEqual(await anyF1.maybeOne(), { v: null });
+  assert.equal(await f1.scalar("v", { strict: true }), null);
+  assert.equal(await f1.scalar(undefined, { strict: true }), null);
+  assert.equal(await anyF1.scalar("v", { strict: true }), null);
+
+  // 3. >1 rows: one(), maybeOne(), and scalar({ strict: true }) throw E-LAW.
+  nextPayload = () => mkTable([{ name: "v", type: "Nullable(UInt32)" }], [[7], [8]]);
+  await assert.rejects(() => f1.one(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  await assert.rejects(() => f1.maybeOne(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  await assert.rejects(() => f1.scalar("v", { strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+
+  // 4. Multi-column frame requires explicit column name in scalar().
+  nextPayload = () =>
+    mkTable(
+      [
+        { name: "v", type: "Nullable(UInt32)" },
+        { name: "s", type: "String" },
+      ],
+      [[42, "ok"]],
+    );
+  assert.equal(await f2.scalar("v", { strict: true }), 42);
+  await assert.rejects(() => f2.scalar(undefined, { strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  // 5. UnopenedTable.one() / maybeOne() throw E-UNOPENED.
+  const unopened = conn.table("app", "events") as unknown as import("../spec/contracts.ts").CatalogTable;
+  assert.throws(() => unopened.one(), (e: unknown) => e instanceof ChdfError && e.code === "E-UNOPENED");
+  assert.throws(() => unopened.maybeOne(), (e: unknown) => e instanceof ChdfError && e.code === "E-UNOPENED");
+});
+

@@ -706,7 +706,7 @@ test("util.inspect() formats FrameInfo, CatalogInfo, DoctorReport, Catalog, Conn
     (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && e.suggestion.includes('Did you mean "offset"'),
   );
   assert.throws(
-    () => connect({ url: "http://127.0.0.1:8123", database: "default" } as never),
+    () => connect({ url: "http://127.0.0.1:8123", databeses: ["default"] } as never),
     (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE" && e.suggestion.includes('Did you mean "databases"'),
   );
   // Homogeneous bare JS literals work directly in when() (#356).
@@ -732,5 +732,76 @@ test("util.inspect() formats FrameInfo, CatalogInfo, DoctorReport, Catalog, Conn
   assert.ok(!/\(\s*SELECT\b[\s\S]*FROM\s+system\.settings\b/i.test(PROBE_SQL), "PROBE_SQL must not wrap system.settings in a scalar subquery");
   assert.match(PROBE_SQL, /FROM system\.settings WHERE name IN \(/);
 });
+
+test("L5, L10 [fixture]: Table.toMarkdown() and Table.toString(options) format GFM tables, truncate cleanly, and enforce detached & option bounds (#534)", () => {
+  const mdTbl = new TableImpl(
+    3,
+    [
+      {
+        info: { name: "id", typeText: "UInt32", dtype: { kind: "int", bits: 32, signed: false } },
+        length: 3,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: (i) => [10, 20, 30][i]!,
+      },
+      {
+        info: { name: "note", typeText: "Nullable(String)", dtype: { kind: "nullable", inner: { kind: "string" } } },
+        length: 3,
+        nullCount: 1,
+        storage: { kind: "nested" },
+        readValue: (i) => ["a | b", "line1\nline2", null][i] ?? null,
+      },
+      {
+        info: { name: "price", typeText: "Decimal(10, 2)", dtype: { kind: "decimal", precision: 10, scale: 2 } },
+        length: 3,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: (i) => new DecimalValueImpl(BigInt([1234, -50, 99][i]!), 2),
+      },
+    ],
+    baseMeta(),
+  );
+
+  const mdFull = mdTbl.toMarkdown();
+  const lines = mdFull.split("\n");
+  assert.equal(lines[0], "| id | note | price |");
+  assert.equal(lines[1], "| --- | --- | --- |");
+  assert.equal(lines[2], "| 10 | a \\| b | 12.34 |");
+  assert.equal(lines[3], "| 20 | line1\\nline2 | -0.50 |");
+  assert.equal(lines[4], "| 30 | NULL | 0.99 |");
+
+  const mdTrunc = mdTbl.toMarkdown({ maxRows: 1 });
+  assert.match(mdTrunc, /_… and 2 more rows \(3 total\)\._$/);
+
+  const zeroMd = new TableImpl(
+    0,
+    [
+      {
+        info: { name: "k", typeText: "String", dtype: { kind: "string" } },
+        length: 0,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: () => "",
+      },
+    ],
+    baseMeta(),
+  ).toMarkdown();
+  assert.equal(zeroMd, "| k |\n| --- |");
+
+  // Table.toString({ maxRows, maxColWidth }) honors formatting options.
+  const strCustom = mdTbl.toString({ maxRows: 1, maxColWidth: 8 });
+  assert.ok(strCustom.includes("… +2 more rows"), strCustom);
+
+  // Invalid options fail immediately with E-TYPE.
+  assert.throws(() => mdTbl.toMarkdown({ maxRows: -1 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => mdTbl.toMarkdown({ maxRows: 1.5 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => mdTbl.toString({ maxColWidth: 0 }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  // Detached table: toMarkdown() throws E-DETACHED while toString() returns "Table (detached)".
+  mdTbl.detach();
+  assert.throws(() => mdTbl.toMarkdown(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.equal(mdTbl.toString({ maxRows: 1 }), "Table (detached)");
+});
+
 
 

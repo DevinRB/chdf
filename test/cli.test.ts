@@ -550,3 +550,95 @@ test("§4.6 [fixture]: chdf pull --profile executes bounded concurrent table obs
   }
 });
 
+test("issue #535: chdf seal CLI supports --types/--type-name/--contracts/--no-docs, --sign-ed25519-env, and comma-separated multi-target --target", async () => {
+  const { verifyManifestSignatureAsync } = await import("../src/sealed.ts");
+  const work = mkdtempSync(join(tmpdir(), "chdf-cli-535-"));
+  const prevEnv = process.env["CHDF_TEST_ED25519_KEY"];
+  try {
+    const qFile = join(work, "queries.mjs");
+    const indexPath = join(ROOT, "src/index.ts");
+    writeFileSync(
+      qFile,
+      [
+        `import { count, t, tableRef } from ${JSON.stringify(indexPath)};`,
+        `const orders = tableRef("shop", "orders", { sym: t.String, qty: t.Int64 });`,
+        `export const queries = {`,
+        `  bySym: orders.groupBy("sym").agg((r) => ({ rows: count(), totalQty: r.qty.sum() })),`,
+        `};`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const kp = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+    const pkcs8 = Buffer.from(await crypto.subtle.exportKey("pkcs8", kp.privateKey));
+    const pemPriv = `-----BEGIN PRIVATE KEY-----\n${pkcs8.toString("base64").match(/.{1,64}/g)!.join("\n")}\n-----END PRIVATE KEY-----`;
+    process.env["CHDF_TEST_ED25519_KEY"] = pemPriv;
+
+    const outDir = join(work, "out");
+    const typesOut = join(work, "types", "sealed.d.ts");
+    const io = captureIo();
+    const rc = await runCli(
+      [
+        "seal",
+        qFile,
+        "--target",
+        "endpoints,mv",
+        "--mv-db",
+        "rollups",
+        "--out",
+        outDir,
+        "--types",
+        typesOut,
+        "--type-name",
+        "ShopSealed",
+        "--contracts",
+        "@chdf/chdf",
+        "--no-docs",
+        "--sign-ed25519-env",
+        "CHDF_TEST_ED25519_KEY",
+        "--sign-key-id",
+        "cli-ed1",
+      ],
+      io.io,
+    );
+    assert.equal(rc, 0, io.err.join("\n"));
+
+    // Primary manifest stays endpoints (never clobbered by mv), per-target manifests & signatures exist, and merged artifacts written.
+    const manifest = JSON.parse(readFileSync(join(outDir, "manifest.json"), "utf8")) as { target: string };
+    const epManifest = JSON.parse(readFileSync(join(outDir, "manifest.endpoints.json"), "utf8")) as { target: string };
+    const mvManifest = JSON.parse(readFileSync(join(outDir, "manifest.mv.json"), "utf8")) as { target: string };
+    assert.equal(manifest.target, "endpoints");
+    assert.equal(epManifest.target, "endpoints");
+    assert.equal(mvManifest.target, "direct");
+    assert.ok(existsSync(join(outDir, "endpoints.json")));
+    assert.ok(existsSync(join(outDir, "mv.sql")));
+    assert.ok(existsSync(join(outDir, "mv-reads.sql")));
+    assert.ok(existsSync(join(outDir, "mv-catalog.json")));
+
+    const sig = JSON.parse(readFileSync(join(outDir, "manifest.sig"), "utf8"));
+    const mvSig = JSON.parse(readFileSync(join(outDir, "manifest.mv.sig"), "utf8"));
+    assert.equal(sig.alg, "ed25519");
+    assert.equal(sig.keyId, "cli-ed1");
+    assert.equal(await verifyManifestSignatureAsync(manifest as never, sig, { publicKey: kp.publicKey, keyId: "cli-ed1" }), true);
+    assert.equal(await verifyManifestSignatureAsync(mvManifest as never, mvSig, { publicKey: kp.publicKey, keyId: "cli-ed1" }), true);
+
+    const dtsText = readFileSync(typesOut, "utf8");
+    assert.match(dtsText, /export type ShopSealed =/);
+    assert.match(dtsText, /from "@chdf\/chdf"/);
+    assert.ok(!dtsText.includes("/**"));
+
+    // Flag conflicts reject cleanly with non-zero exit code.
+    const badIo = captureIo();
+    const badRc = await runCli(
+      ["seal", qFile, "--target", "endpoints", "--sign-ed25519-env", "CHDF_TEST_ED25519_KEY", "--sign-algorithm", "hmac-sha256"],
+      badIo.io,
+    );
+    assert.notEqual(badRc, 0);
+  } finally {
+    if (prevEnv === undefined) delete process.env["CHDF_TEST_ED25519_KEY"];
+    else process.env["CHDF_TEST_ED25519_KEY"] = prevEnv;
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+

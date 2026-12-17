@@ -28,6 +28,12 @@ TS2339  the type of a formula is opaque until stated
 TS2322  symbol is not a numeric column
 TS2322  unbranded JSON is not a Plan
 TS2339  a plan has no hash to trust
+TS2769  wrong sealed query alias on typed SealedClient
+TS2769  missing required parameter `side` on typed SealedClient.run
+TS2345  required params cannot be omitted on typed SealedClient.run
+TS2769  invalid Enum literal on typed SealedClient.stream
+TS2345  unknown parameter name on typed SealedClient.options
+TS2345  query without declared options rejected by typed SealedClient.options
 TS2322  a v0.4 manifest is rejected by the v1.0 contracts
 TS2322  a future v2.0 manifest is rejected by the v1.0 contracts
 TS2345  a law may only name columns the frame has
@@ -168,3 +174,5 @@ TS2322  argMax rejects Map expression as `by` key in tuple
 TS2345  argMax rejects JSON expression as `by` key
 TS2345  argMin rejects Tuple column expression as `by` key
 TS2345  argMax rejects agg expression as `by` key
+TS2345  toFixed takes optional numeric digits
+TS2322  ConnectOptions.database must be a string

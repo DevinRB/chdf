@@ -15,6 +15,7 @@ import {
   type CompiledQuery,
 } from "../src/index.ts";
 import { buildCapabilities, buildDoctorReport, defaultCapabilities } from "../src/probe.ts";
+import { ColumnImpl, DateValueImpl, DecimalValueImpl, InstantValueImpl, TableImpl } from "../src/result.ts";
 import { decodeRowBinary, decodeRowBinaryRaw, parseDtype } from "../src/rowbinary.ts";
 import {
   Scheduler,
@@ -694,4 +695,158 @@ test("L8/wire [fixture]: H1 wireParams unwraps Nullable/LowCardinality/SimpleAgg
   assert.throws(() => validateHeaders({ constructor: "bad" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
   assert.throws(() => validateHeaders({ prototype: "bad" }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
 });
+
+test("L4, L5, L8, L10 [property]: DecimalValue, InstantValue, DateValue, Column, Table interop & encodeHttpRequest database (#534)", async () => {
+  // 1. DecimalValue: toNumber(), toFixed() half-away-from-zero bigint rounding, toJSON(), JSON.stringify().
+  const pos = new DecimalValueImpl(12345n, 3); // 12.345
+  assert.equal(pos.toString(), "12.345");
+  assert.equal(pos.toJSON(), "12.345");
+  assert.equal(JSON.stringify({ price: pos }), '{"price":"12.345"}');
+  assert.equal(pos.toNumber(), 12.345);
+  assert.equal(pos.toFixed(), "12.345");
+  assert.equal(pos.toFixed(2), "12.35");
+  assert.equal(pos.toFixed(5), "12.34500");
+  assert.equal(pos.toFixed(0), "12");
+
+  const negHalf = new DecimalValueImpl(-1255n, 3); // -1.255
+  assert.equal(negHalf.toFixed(2), "-1.26");
+  assert.equal(new DecimalValueImpl(-5n, 3).toFixed(2), "-0.01"); // -0.005 -> -0.01
+  assert.equal(new DecimalValueImpl(-4n, 3).toFixed(2), "0.00"); // -0.004 -> 0.00 (no signed zero)
+  const hugeDec = new DecimalValueImpl(1234567890123456789012345n, 6);
+  assert.equal(hugeDec.toFixed(2), "1234567890123456789.01");
+  assert.throws(() => pos.toFixed(-1), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => pos.toFixed(1.5), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.throws(() => pos.toFixed(101), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  // 2. InstantValue & DateValue: epochMs (negative sub-second floored toward -Infinity), toDate(), toJSON().
+  const inst = new InstantValueImpl(1_700_000_000_123_999n, 6, "UTC");
+  assert.equal(inst.epochMs, 1_700_000_000_123);
+  const instDate = inst.toDate();
+  assert.ok(instDate instanceof Date);
+  assert.equal(instDate.getTime(), 1_700_000_000_123);
+  instDate.setTime(0); // Mutating returned Date does not affect InstantValue.
+  assert.equal(inst.toDate().getTime(), 1_700_000_000_123);
+  assert.equal(inst.toJSON(), inst.toISOString());
+  assert.equal(JSON.stringify(inst), JSON.stringify(inst.toISOString()));
+
+  // Negative pre-1970 sub-second ticks floor toward -Infinity (-1 us -> -1 ms, -1001 us -> -2 ms).
+  assert.equal(new InstantValueImpl(-1n, 6, "UTC").epochMs, -1);
+  assert.equal(new InstantValueImpl(-1000n, 6, "UTC").epochMs, -1);
+  assert.equal(new InstantValueImpl(-1001n, 6, "UTC").epochMs, -2);
+  assert.equal(new InstantValueImpl(42n, 0, "UTC").epochMs, 42_000);
+  assert.equal(new InstantValueImpl(1_700_000_000_123_456_789n, 9, "UTC").epochMs, 1_700_000_000_123);
+
+  const epochDay = new DateValueImpl(0);
+  assert.equal(epochDay.epochMs, 0);
+  assert.equal(epochDay.toDate().toISOString(), "1970-01-01T00:00:00.000Z");
+  assert.equal(epochDay.toJSON(), "1970-01-01");
+  assert.equal(JSON.stringify({ day: new DateValueImpl(-1) }), '{"day":"1969-12-31"}');
+
+  // 3. Column.toArray(), Column[Symbol.iterator](), Table[Symbol.iterator](), Table.toObjects(), Table.toArrays(), AnyTable.col().
+  const tblCols = {
+    id: t.UInt32,
+    tag: t.Nullable(t.String),
+    __proto__: t.String,
+  };
+  const tbl = new TableImpl<import("../spec/contracts.ts").SchemaOfSpec<typeof tblCols>>(
+    2,
+    [
+      {
+        info: { name: "id", typeText: "UInt32", dtype: { kind: "int", bits: 32, signed: false } },
+        length: 2,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: (i) => [1, 2][i]!,
+      },
+      {
+        info: { name: "tag", typeText: "Nullable(String)", dtype: { kind: "nullable", inner: { kind: "string" } } },
+        length: 2,
+        nullCount: 1,
+        storage: { kind: "nested" },
+        readValue: (i) => ["alpha", null][i] ?? null,
+      },
+      {
+        info: { name: "__proto__", typeText: "String", dtype: { kind: "string" } },
+        length: 2,
+        nullCount: 0,
+        storage: { kind: "nested" },
+        readValue: (i) => ["p0", "p1"][i]!,
+      },
+    ],
+    {
+      queryId: "q-wire-interop",
+      planHash: "0".repeat(32),
+      complete: true,
+      order: "total",
+      approximate: [],
+      cache: "none",
+      advice: [],
+      ledger: { laws: [], entries: [] },
+    },
+  );
+
+  const idCol = tbl.col("id");
+  assert.ok(idCol instanceof ColumnImpl);
+  assert.deepEqual(idCol.toArray(), [1, 2]);
+  assert.deepEqual([...idCol], [1, 2]);
+  assert.deepEqual(tbl.col("tag").toArray(), ["alpha", null]);
+
+  // Iterating Table yields its rows, toObjects() produces plain Object.prototype objects cleanly, toArrays() produces 2D rows.
+  assert.equal([...tbl].length, 2);
+  const objs = tbl.toObjects();
+  assert.equal(objs.length, 2);
+  assert.equal(Object.getPrototypeOf(objs[0]), Object.prototype);
+  assert.equal(objs[0]!.hasOwnProperty("id"), true);
+  assert.equal(objs[0]!.id, 1);
+  assert.equal(objs[0]!.tag, "alpha");
+  assert.equal(Object.getOwnPropertyDescriptor(objs[0]!, "__proto__")?.value, "p0");
+  assert.equal(({} as Record<string, unknown>)["polluted"], undefined);
+
+  assert.deepEqual(tbl.toArrays(), [
+    [1, "alpha", "p0"],
+    [2, null, "p1"],
+  ]);
+
+  // AnyTable.col(name) resolves valid columns and rejects unknown ones.
+  const anyTbl = tbl as import("../spec/contracts.ts").AnyTable;
+  assert.deepEqual(anyTbl.col("tag").toArray(), ["alpha", null]);
+  assert.throws(() => anyTbl.col("missing"), (e: unknown) => e instanceof ChdfError && e.code === "E-NAME");
+
+  // Detached guards across new Table & Column iterators/materializers.
+  tbl.detach();
+  assert.throws(() => idCol.toArray(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => [...idCol], (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => [...tbl], (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => tbl.toObjects(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+  assert.throws(() => tbl.toArrays(), (e: unknown) => e instanceof ChdfError && e.code === "E-DETACHED");
+
+  // 4. encodeHttpRequest({ database }): query param, X-ClickHouse-Database header, multipart body, and L8 validation.
+  const baseUrl = validateBaseUrl("https://ch.example.invalid:8443");
+  const reqDb = await encodeHttpRequest({
+    baseUrl,
+    sql: "SELECT 1",
+    database: "analytics_prod",
+  });
+  const reqUrl = new URL(reqDb.url);
+  assert.equal(reqUrl.searchParams.get("database"), "analytics_prod");
+  assert.equal(reqDb.headers["x-clickhouse-database"], "analytics_prod");
+
+  const mpDb = await encodeHttpRequest({
+    baseUrl,
+    sql: "SELECT 1",
+    database: "analytics_prod",
+    params: { big: "x".repeat(MULTIPART_THRESHOLD + 64) },
+  });
+  assert.ok(mpDb.body instanceof FormData);
+  assert.equal(mpDb.body.get("database"), "analytics_prod");
+  assert.equal(mpDb.headers["x-clickhouse-database"], "analytics_prod");
+
+  for (const badDb of ["", "db\r\n", "db\0", 123 as unknown as string]) {
+    await assert.rejects(
+      () => encodeHttpRequest({ baseUrl, sql: "SELECT 1", database: badDb }),
+      (e: unknown) => e instanceof ChdfError && (e.code === "E-TYPE" || e.code === "E-NAME"),
+    );
+  }
+});
+
 

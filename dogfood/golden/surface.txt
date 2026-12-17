@@ -44,6 +44,7 @@ built     createSealedHandler (chdf/sealed)
 built     seal (chdf/seal)
 built     pruneHashes (chdf/seal)
 built     synthesizeMv (chdf/seal)
+built     sealedTypesOf (chdf/seal)
 built     toLocal
 built     toSource
 built     parseSource
@@ -61,12 +62,21 @@ built     semanticOverlay
 built     DecimalValue.unscaled
 built     DecimalValue.scale
 built     DecimalValue.toString
+built     DecimalValue.toJSON
+built     DecimalValue.toNumber
+built     DecimalValue.toFixed
 built     InstantValue.ticks
 built     InstantValue.precision
 built     InstantValue.tz
+built     InstantValue.epochMs
 built     InstantValue.toISOString
+built     InstantValue.toDate
+built     InstantValue.toJSON
 built     DateValue.days
+built     DateValue.epochMs
 built     DateValue.toISOString
+built     DateValue.toDate
+built     DateValue.toJSON
 built     TypeSpecs.Bool
 built     TypeSpecs.Int8
 built     TypeSpecs.Int16
@@ -343,6 +353,8 @@ built     Frame.describe
 built     Frame.collect
 built     Frame.head
 built     Frame.show
+built     Frame.one
+built     Frame.maybeOne
 built     Frame.scalar
 built     Frame.stream
 built     Frame.toArrow
@@ -353,11 +365,16 @@ built     Column.storage
 built     Column.validity
 built     Column.get
 built     Column.toFloat64Array
+built     Column.toArray
 built     Table.numRows
 built     Table.columns
 built     Table.meta
 built     Table.col
 built     Table.rows
+built     Table.toObjects
+built     Table.toArrays
+built     Table.toMarkdown
+built     Table.toString
 built     Table.toArrow
 built     Table.detach
 built     TableHandle.database
@@ -382,6 +399,7 @@ built     SealedClient.manifest
 built     SealedClient.queries
 built     SealedClient.call
 built     SealedClient.run
+built     SealedClient.stream
 built     SealedClient.options
 compiles  Builders.planOf
 compiles  Builders.exprOf
@@ -426,6 +444,9 @@ built     LocalFrame.untyped
 built     LocalFrame.typed
 built     LocalFrame.info
 built     LocalFrame.describe
+built     LocalFrame.one
+built     LocalFrame.maybeOne
+built     LocalFrame.scalar
 built     LocalFrame.collect
 built     SemanticTable.database
 built     SemanticTable.table

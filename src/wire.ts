@@ -228,12 +228,21 @@ export function validateHeaders(raw: unknown, label = "headers"): Readonly<Recor
   return Object.freeze(out);
 }
 
+/** Validate a default database name before sending it as an HTTP parameter/header (L8). */
+export function validateDatabaseName(raw: unknown, label = "database"): string {
+  if (typeof raw !== "string" || raw.trim().length === 0 || /[\r\n\0]/.test(raw)) {
+    fail("E-TYPE", `${label} must be a non-empty single-line string without CR, LF, or NUL.`);
+  }
+  return raw;
+}
+
 /** Build a §9.2 HTTP request: POST with SQL in body (or multipart when URL exceeds threshold or paramsInBody), headers-only auth, redirect: "error". */
 export async function encodeHttpRequest(options: {
   readonly baseUrl: URL;
   readonly sql: string;
   readonly params?: Readonly<Record<string, unknown>>;
   readonly settings?: Readonly<Record<string, string>>;
+  readonly database?: string;
   readonly queryId?: string;
   readonly auth?: Auth;
   readonly headers?: Readonly<Record<string, string>>;
@@ -250,6 +259,11 @@ export async function encodeHttpRequest(options: {
   }
 
   const pairs: [string, string][] = [];
+  if (options.database !== undefined) {
+    const db = validateDatabaseName(options.database, "connect({ database })");
+    headers["x-clickhouse-database"] = db;
+    pairs.push(["database", db]);
+  }
   if (options.queryId) pairs.push(["query_id", options.queryId]);
   if (options.settings) {
     for (const [k, v] of Object.entries(options.settings)) pairs.push([k, v]);

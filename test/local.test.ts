@@ -3565,3 +3565,99 @@ test("S15, S16, S25 [fixture]: (#529) toLocal() matches ClickHouse for startOfWe
 
 
 
+test("§5.7, S15, A18 [fixture]: toLocal() temporal precision-widening cast() matches ClickHouse across Date, DateTime, DateTime64, Nullable, and Array.map (#525)", async () => {
+  const tblName = "local_tcast_525";
+  db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  db.exec(`
+    CREATE TABLE default.${tblName} (
+      id UInt8,
+      d Date,
+      dt DateTime('UTC'),
+      dt3 Nullable(DateTime64(3, 'UTC')),
+      arr Array(Nullable(DateTime('UTC')))
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${tblName} VALUES
+      (1, '2026-01-15', '2026-01-15 10:20:30', '2026-01-15 10:20:30.456', ['2026-01-15 10:00:00', NULL]),
+      (2, '2026-02-01', '2026-02-01 00:00:00', NULL, ['2026-02-01 01:02:03'])
+  `);
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: ["default"] });
+  try {
+    const srv = (conn.db as any).default[tblName];
+    const buildCast = (f: any) =>
+      f
+        .assign((r: any) => ({
+          d32: r.d.cast(t.Date32),
+          dt3_from_dt: r.dt.cast(t.Nullable(t.DateTime64(3, "UTC"))),
+          dt6_from_3: r.dt3.cast(t.DateTime64(6, "UTC")),
+          arr6: r.arr.arr.map((x: any) => x.cast(t.DateTime64(3, "UTC"))),
+        }))
+        .select("id", "d32", "dt3_from_dt", "dt6_from_3", "arr6")
+        .sortBy("id");
+    const srvTbl = await buildCast(srv).collect();
+    const rawTbl = await srv.collect();
+    const locTbl = buildCast(toLocal(rawTbl)).collect();
+
+    const fmt = (tbl: any) =>
+      [...tbl.rows()].map((row: any) => ({
+        id: row["id"],
+        d32: row["d32"]?.toISOString() ?? null,
+        dt3_from_dt: row["dt3_from_dt"]?.toISOString() ?? null,
+        dt6_from_3: row["dt6_from_3"]?.toISOString() ?? null,
+        arr6: (row["arr6"] as readonly any[]).map((v) => v?.toISOString() ?? null),
+      }));
+    assert.deepEqual(fmt(locTbl), fmt(srvTbl));
+    assert.equal(locTbl.columns.find((c: { name: string }) => c.name === "dt6_from_3")!.typeText, "Nullable(DateTime64(6, 'UTC'))");
+    assert.equal(locTbl.columns.find((c: { name: string }) => c.name === "dt3_from_dt")!.typeText, "Nullable(DateTime64(3, 'UTC'))");
+    assert.equal(locTbl.columns.find((c: { name: string }) => c.name === "arr6")!.typeText, "Array(Nullable(DateTime64(3, 'UTC')))");
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  }
+});
+
+test("L1, L10, L12 [fixture]: LocalFrame.one(), maybeOne(), and scalar({ strict }) enforce exact row cardinality (#534)", async () => {
+  const { fromRows } = await import("../src/io.ts");
+  const emptyTbl = fromRows([] as { v: number | null; label: string }[], {
+    columns: { v: t.Nullable(t.UInt32), label: t.String },
+  });
+  const emptyLf = toLocal(emptyTbl);
+  assert.throws(() => emptyLf.one(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  assert.equal(emptyLf.maybeOne(), undefined);
+  assert.throws(() => emptyLf.scalar("v", { strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  assert.equal(emptyLf.select("v").scalar(), null);
+
+  const nullOneLf = toLocal(
+    fromRows([{ v: null, label: "only" }], {
+      columns: { v: t.Nullable(t.UInt32), label: t.String },
+    }),
+  );
+  assert.deepEqual(nullOneLf.one(), { v: null, label: "only" });
+  assert.deepEqual(nullOneLf.maybeOne(), { v: null, label: "only" });
+  // strict: true distinguishes row-0 NULL from an empty result set.
+  assert.equal(nullOneLf.scalar("v", { strict: true }), null);
+  assert.equal(nullOneLf.select("v").scalar(undefined, { strict: true }), null);
+  assert.equal(nullOneLf.scalar("label", { strict: true }), "only");
+  assert.throws(() => nullOneLf.scalar(undefined, { strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  const multiLf = toLocal(
+    fromRows([{ v: 1 }, { v: 2 }], {
+      columns: { v: t.Nullable(t.UInt32) },
+    }),
+  );
+  assert.throws(() => multiLf.one(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  assert.throws(() => multiLf.maybeOne(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  assert.throws(() => multiLf.scalar("v", { strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  assert.throws(() => multiLf.scalar(undefined, { strict: true }), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW");
+  // Default scalar() remains backward compatible on >1 rows (reads row 0).
+  assert.equal(multiLf.scalar("v"), 1);
+  // Filtered down to 1 row succeeds!
+  assert.deepEqual(multiLf.filter((r) => r.v.eq(2)).one(), { v: 2 });
+  assert.deepEqual(multiLf.filter((r) => r.v.eq(99)).maybeOne(), undefined);
+});
+
+
+
+
+

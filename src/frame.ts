@@ -28,7 +28,7 @@ import { NO_PROOF, ledgerOf, meets, prove, refusedNode, type Proof } from "./evi
 import { FRAME_BRAND, isFrame as isFrameBrand, localSubquery, registerFrameData, registerFramePinned, subqueryFrame } from "./semantics.ts";
 import { ROOT_PLACE, placePath, quote, rawQuerySourceKey, sourceKey, stepPlace, userName, type Col, type Compiled, type Place } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
-import { ANY, castOneSide, comparable, fullKeyType, isNumeric, nullable, t, tzName, type TypeSpecImpl } from "./types.ts";
+import { ANY, castOneSide, comparable, fullKeyType, isNumeric, laterClockType, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration } from "./value.ts";
 
 /** Cross-realm Frame brand guard using `Symbol.for("chdf.frame")` alongside `instanceof Fr`. */
@@ -922,8 +922,21 @@ export class Fr {
         return this.join(renamedRight, { ...options, on: mapped.map(([lk]) => lk), where: wrappedWhere });
       }
       const { other, on, how, rightSuffix, cols } = this.#pair(right, options, "join", 1, ...JOINS);
-      const knownAt = options.knownAt === "later" ? this.#later(other, how, "knownAt") : undefined;
-      const recordedAt = options.recordedAt === "later" ? this.#later(other, how, "recordedAt") : undefined;
+      const kaLater = options.knownAt === "later" ? this.#later(other, how, "knownAt") : undefined;
+      const recLater = options.recordedAt === "later"
+        ? this.#later(other, how, "recordedAt", kaLater && this.#facts.roles.knownAt!.column === this.#facts.roles.recordedAt?.column ? kaLater.rt : undefined)
+        : undefined;
+      const knownAt = kaLater?.pair;
+      const recordedAt = recLater?.pair;
+      const outCols = (kaLater || recLater)
+        ? cols.map((c, i) => {
+            if (i >= this.cols.length) return c;
+            let rt = c.rt;
+            if (kaLater && c.name === kaLater.pair[0]) rt = kaLater.rt;
+            if (recLater && c.name === recLater.pair[0]) rt = recLater.rt;
+            return rt === c.rt ? c : { ...c, rt };
+          })
+        : cols;
       const where: Node[] = [];
       if (options.where !== undefined) {
         const joinSources = new Map(this.#sources);
@@ -945,7 +958,7 @@ export class Fr {
         ...(knownAt ? { knownAt } : {}),
         ...(recordedAt ? { recordedAt } : {}),
       };
-      return this.#make(node, cols, [other]);
+      return this.#make(node, outCols, [other]);
     });
   }
 
@@ -969,7 +982,7 @@ export class Fr {
    * the declared timestamp columns of the two sides, which must both be there and of one type, NULL or not alike.
    * A semi join's row is available at its earliest/aggregable match, and an anti join's row has nothing beside it: neither takes it.
    */
-  #later(other: Fr, how: string, role: "knownAt" | "recordedAt" = "knownAt"): readonly [string, string] {
+  #later(other: Fr, how: string, role: "knownAt" | "recordedAt" = "knownAt", leftRt?: RType): { readonly pair: readonly [string, string]; readonly rt: RType } {
     const meanwhile = `Omit ${role} to drop the role on join (reported in roles().dropped) and re-declare it afterward with withRoles().`;
     if (how !== "inner" && how !== "left") {
       const why =
@@ -989,11 +1002,14 @@ export class Fr {
       if (r.offset) fail("E-ROLE", `join({ ${role}: "later" }) requires a direct timestamp column on each side, but the ${side} side's ${role} is ${JSON.stringify(r.column)} plus a bucket offset.`, { suggestion: `Resample with label: "right", or assign the bucket end timestamp and declare it with withRoles({ ${role}: { column } }). ${meanwhile}` });
     }
     const pair = Object.freeze([mine[role]!.column, theirs[role]!.column] as const);
-    // Of one type, NULL or not alike: the left side's column keeps its type, which can be NULL where the right side's can.
-    const [a, b] = [this.#has(pair[0]).rt, other.#has(pair[1]).rt];
-    const text = (rt: typeof a): string => (rt.nullable ? `Nullable(${rt.text})` : rt.text);
-    if (text(a) !== text(b)) fail("E-TYPE", `join({ ${role}: "later" }) requires both ${role} columns to have the same type and nullability, but left ${JSON.stringify(pair[0])} is ${text(a)} and right ${JSON.stringify(pair[1])} is ${text(b)}.`, { suggestion: `Cast one side's ${role} column to match the other's type and nullability before joining.` });
-    return pair;
+    const [a, b] = [leftRt ?? this.#has(pair[0]).rt, other.#has(pair[1]).rt];
+    const promoted = laterClockType(a, b);
+    if (typeof promoted === "string") {
+      fail("E-TYPE", `join({ ${role}: "later" }) requires compatible ${role} types: ${promoted}.`, {
+        suggestion: `Cast one side's ${role} column to a compatible type in a shared timezone before joining.`,
+      });
+    }
+    return { pair, rt: promoted };
   }
 
   asofJoin(
@@ -1606,7 +1622,7 @@ for (const name of [
   "col", "filter", "select", "drop", "rename", "assign", "explode", "sortBy", "limit", "limitBy", "distinct", "distinctValues",
   "valueCounts", "nanToNull", "last", "groupBy", "agg", "resample", "join", "leftJoin", "semiJoin", "antiJoin",
   "asofJoin", "union", "latestBy", "pipe", "final", "tap", "untyped", "typed", "cached", "bind", "expect", "withRoles",
-  "checkCausal", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "scalar",
+  "checkCausal", "sql", "insertInto", "toIR", "advise", "roles", "ledger", "info", "collect", "head", "show", "one", "maybeOne", "scalar",
   "stream", "toArrow", "schema", "estimate", "explain", "values", "describe",
 ]) {
   Object.defineProperty(UnopenedTable.prototype, name, {
@@ -1653,7 +1669,7 @@ export function sourceFrame(node: PlanNode, cols: readonly Col[], bindings: Read
 
 // A terminal on a frame with no connection is E-OFFLINE (spec §4.1).
 // On an attached frame, built terminals delegate to the connection's FrameExecutor; M3 discovery terminals wait.
-for (const name of ["collect", "head", "show", "scalar", "stream", "toArrow", "schema", "estimate", "explain", "values", "describe"]) {
+for (const name of ["collect", "head", "show", "one", "maybeOne", "scalar", "stream", "toArrow", "schema", "estimate", "explain", "values", "describe"]) {
   Object.defineProperty(Fr.prototype, name, {
     value(this: Fr, ...args: unknown[]) {
       const exec = execOf(this);
@@ -1680,7 +1696,7 @@ strict(Fr.prototype, {
   antiJoin: "2 on where nullsEqual expect validate",
   asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix", latestBy: "1 key orderBy", explode: "2 as outer", pipe: 1, final: 0, tap: 1,
   untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, checkCausal: "1 asOf recordedAsOf granularity vintagePolicy allowLookahead", sql: "1 codec now rewrites", insertInto: "2 columns codec now rewrites settings", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
-  collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS}`,
+  collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, one: `1 ${EXEC_OPTS}`, maybeOne: `1 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS} strict`,
   stream: `1 ${EXEC_OPTS}`, toArrow: `1 ${EXEC_OPTS}`, schema: `1 ${EXEC_OPTS}`, estimate: `1 ${EXEC_OPTS}`,
   explain: `1 ${EXEC_OPTS} indexes`,
   values: `2 search match ignoreCase dropNull limit scan window counts order ${EXEC_OPTS}`,

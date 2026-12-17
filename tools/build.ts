@@ -428,8 +428,12 @@ export declare const arrowCodec: ArrowCodec;
     `import type * as C from "./contracts.js";
 export type {
   BindValue,
+  CorsOptions,
+  DynamicSealedQueries,
   EndpointSpec,
+  EndpointSpecInput,
   EndpointTransportOptions,
+  LegacyEndpointSpec,
   LegacySealManifest,
   ManifestSignature,
   SealManifest,
@@ -440,7 +444,11 @@ export type {
   SealedDirectEntry,
   SealedEntry,
   SealedGovernance,
+  SealedHandlerAuditEvent,
   SealedHandlerOptions,
+  SealedOptionSpec,
+  SealedQueriesMap,
+  SealedQuerySpec,
   SealedRouteEntry,
   SealedViewEntry,
   SignManifestAsyncOptions,
@@ -477,16 +485,19 @@ export type {
   MvSynthesisResult,
   ParameterOptions,
   SealedGovernance,
+  SealedTypesOptions,
   SealManifest,
   SealManifestInput,
   SealOptions,
   SealOutput,
   SealTarget,
+  SealTargetOutput,
   SealableQuery,
 } from "./contracts.js";
 export declare const seal: typeof C.seal;
 export declare const pruneHashes: typeof C.pruneHashes;
 export declare const synthesizeMv: typeof C.synthesizeMv;
+export declare const sealedTypesOf: typeof C.sealedTypesOf;
 `,
   );
 
@@ -579,11 +590,15 @@ export default init;
   ConnectOptions,
   Connection,
   DynamicCatalog,
+  ExecOptions,
+  RoleOverlay,
+  TableName,
   Transport,
 } from "./contracts.js";
 
 export interface ChdbSessionLike {
   query(sql: string, format?: string): string;
+  queryBind?(sql: string, params: Record<string, unknown>, format?: string): string;
   queryAsync(sql: string, opts?: { readonly format?: string; readonly signal?: AbortSignal }): Promise<{
     bytes(): Uint8Array;
     readonly elapsed: number;
@@ -600,6 +615,7 @@ export interface ChdbSessionLike {
     readonly rowsRead: number;
     readonly bytesRead: number;
   }>;
+  close?(): void;
   cleanup?(): void;
 }
 
@@ -609,23 +625,32 @@ export interface ChdbModuleLike {
 
 export interface ChdbTransportOptions {
   readonly path?: string;
-  readonly settings?: Readonly<Record<string, string>>;
+  readonly database?: string;
+  readonly settings?: Readonly<Record<string, string | number | boolean>>;
   readonly chdbModule?: ChdbModuleLike;
 }
 
 export interface ChdbTransport extends Transport {
-  exec(statement: string): Promise<void>;
+  exec(statement: string, params?: Readonly<Record<string, unknown>>): Promise<void>;
   close(): Promise<void>;
 }
 
 export interface ConnectLocalOptions extends Omit<ConnectOptions, "url" | "transport" | "auth"> {
   readonly path?: string;
-  readonly settings?: Readonly<Record<string, string>>;
   readonly chdbModule?: ChdbModuleLike;
 }
 
+export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
+  annotate(overlays: readonly RoleOverlay[]): LocalConnection<C>;
+  observe(
+    tables: readonly TableName[],
+    options?: ExecOptions & { readonly columns?: readonly string[] },
+  ): Promise<LocalConnection<C>>;
+  exec(statement: string, params?: Readonly<Record<string, unknown>>): Promise<void>;
+} & Connection<C>;
+
 export declare function createChdbTransport(options?: ChdbTransportOptions): ChdbTransport;
-export declare function connectLocal<C extends CatalogTypes = DynamicCatalog>(options?: ConnectLocalOptions): Promise<Connection<C>>;
+export declare function connectLocal<C extends CatalogTypes = DynamicCatalog>(options?: ConnectLocalOptions): Promise<LocalConnection<C>>;
 `,
   );
 
@@ -757,6 +782,7 @@ export declare function snapshotFromSource(
   writeFileSync(
     resolve(DIST, "io.d.ts"),
     `import type {
+  AnyTable,
   CompiledQuery,
   DynamicSchema,
   EndpointSpec,
@@ -880,9 +906,17 @@ export declare function fromNdjson<S extends Schema = DynamicSchema>(
   options?: RowsReadOptions<undefined>,
 ): Table<S>;
 
+export type SerializableRowsOptions = Omit<JsonWriteOptions, "pretty">;
+
+export interface TableMarkdownOptions {
+  readonly maxRows?: number;
+}
+
 export declare function toCsv(table: Table<Schema>, options?: DelimitedWriteOptions): string;
 export declare function toTsv(table: Table<Schema>, options?: DelimitedWriteOptions): string;
-export declare function toJson(table: Table<Schema>, options?: JsonWriteOptions): string;
+export declare function toSerializableRows(table: AnyTable, options?: SerializableRowsOptions): Record<string, unknown>[];
+export declare function toMarkdown(table: AnyTable, options?: TableMarkdownOptions): string;
+export declare function toJson(table: AnyTable, options?: JsonWriteOptions): string;
 export declare function toNdjson(table: Table<Schema>, options?: Omit<JsonWriteOptions, "pretty">): string;
 
 /** Derive deterministic, deeply frozen JSON Schemas for a query's parameters and result rows (L5, L10). */
@@ -1193,25 +1227,33 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
     writeFileSync(
       join(tmpDir, "check.ts"),
       `import { now, ChdfError, tableRef, t, count } from ${JSON.stringify(indexSpecifier)};
-import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions } from ${JSON.stringify(chdbSpecifier)};
+import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions, LocalConnection } from ${JSON.stringify(chdbSpecifier)};
 import {
+  createSealedClient,
   createSealedHandler,
   migrateManifest,
   signManifest,
   verifyManifest,
   verifyManifestSignature,
+  type CorsOptions,
   type EndpointSpec,
+  type EndpointSpecInput,
   type ManifestSignature,
+  type SealedClient,
   type SealedHandlerOptions,
 } from ${JSON.stringify(sealedSpecifier)};
-import { seal, synthesizeMv, type MvSynthesisOptions, type MvSynthesisResult } from ${JSON.stringify(sealSpecifier)};
+import { seal, sealedTypesOf, synthesizeMv, type MvSynthesisOptions, type MvSynthesisResult, type SealTargetOutput } from ${JSON.stringify(sealSpecifier)};
 import {
   toJsonSchema,
+  toMarkdown,
+  toSerializableRows,
   type JsonSchema,
   type JsonSchemaInput,
   type JsonSchemaObject,
   type JsonSchemaOptions,
   type QueryJsonSchema,
+  type SerializableRowsOptions,
+  type TableMarkdownOptions,
 } from ${JSON.stringify(ioSpecifier)};
 import { sharpe, calmar, bsGreeks, skewness, kurtosis, diff, impliedVol, portfolioReturns, stressGrid, qf, type SharpeOptions, type CalmarOptions, type QfNamespace } from ${JSON.stringify(qfSpecifier)};
 
@@ -1233,24 +1275,37 @@ const badFix = err.fix;
 
 const mod: ChdbModuleLike | undefined = undefined;
 const sess: ChdbSessionLike | undefined = undefined;
-const tOpts: ChdbTransportOptions = { chdbModule: mod };
-const cOpts: ConnectLocalOptions = { chdbModule: mod };
-const eps: readonly EndpointSpec[] = [];
-const hOpts: SealedHandlerOptions = { url: "https://ch.example.invalid", waitEndOfQuery: false, arrow: true };
+const tOpts: ChdbTransportOptions = { chdbModule: mod, database: "analytics", settings: { max_threads: 2, enable_analyzer: true } };
+const cOpts: ConnectLocalOptions = { chdbModule: mod, database: "analytics", settings: { max_threads: 2 } };
+const localConnCheck: ((c: LocalConnection) => Promise<void>) | undefined = undefined;
+void localConnCheck;
+const srOpts: SerializableRowsOptions = { bigintAsString: "always" };
+const mdOpts: TableMarkdownOptions = { maxRows: 20 };
+const ioCheck: [typeof toSerializableRows, typeof toMarkdown] = [toSerializableRows, toMarkdown];
+void srOpts;
+void mdOpts;
+void ioCheck;
+const eps: readonly EndpointSpecInput[] = [];
+const corsCfg: CorsOptions = { origin: "https://app.example.com", credentials: true };
+const hOpts: SealedHandlerOptions = { url: "https://ch.example.invalid", waitEndOfQuery: false, arrow: true, cors: corsCfg, cacheableGet: "buffer", publicKey: "deadbeef".repeat(8) };
 const handler: (req: Request) => Promise<Response> = createSealedHandler(eps, hOpts);
 const sigCheck: (m: unknown) => { readonly migrated: ReturnType<typeof migrateManifest>; readonly sig: ManifestSignature; readonly ok: boolean } = (m) => {
   const migrated = migrateManifest(m);
   const sig = signManifest(migrated, { key: "k", keyId: "prod" });
   const ok = verifyManifestSignature(migrated, sig, { key: "k", keyId: "prod" });
   verifyManifest(migrated, { signature: sig, verifyKey: "k", keyId: "prod" });
+  const client: SealedClient = createSealedClient(migrated, { url: "https://gw.example.invalid", method: "auto" });
+  void [client.stream, eps as readonly EndpointSpec[]];
   return { migrated, sig, ok };
 };
 const mvCheck: () => MvSynthesisResult = () => {
   const f = tableRef("d", "t", { k: t.String, x: t.Float64 }).groupBy("k").agg((r) => ({ n: count(), s: r.x.sum() }));
   const opts: MvSynthesisOptions = { database: "rollups", orderBy: ["k"] };
   const mv = synthesizeMv(f, opts);
-  const sealedMv = seal({ q: f }, { target: "mv", mvDatabase: "rollups" });
-  void sealedMv.artifacts;
+  const sealedMv = seal({ q: f }, { targets: ["endpoints", "mv"], mvDatabase: "rollups", signKey: "secret" });
+  const mvOut: SealTargetOutput | undefined = sealedMv.outputs?.mv;
+  const typesStr: string = sealedTypesOf(sealedMv.manifest, "SealedQueries");
+  void [sealedMv.artifacts, mvOut, typesStr];
   return mv;
 };
 const qfCheck = () => {

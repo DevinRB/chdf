@@ -4,26 +4,33 @@
 // Validates manifests, endpoint specs, and parameters (including closed Enum domains) before sending.
 
 import type {
-  Auth,
   BindValue,
   BoundParam,
   Capabilities,
   ChDtype,
   Codec,
+  CorsOptions,
+  DynamicSealedQueries,
   EndpointSpec,
+  EndpointSpecInput,
+  EndpointTransportOptions,
   ExecOptions,
-  FixedDurationInput,
+  LegacyEndpointSpec,
   LegacySealManifest,
   ManifestSignature,
   ParamInfo,
   ResultColumn,
   ResultMeta,
-  RetryOptions,
   SealedCall,
+  SealedClient,
+  SealedClientOptions,
   SealedDirectEntry,
   SealedGovernance,
   SealedHandlerAuditEvent,
   SealedHandlerOptions,
+  SealedOptionSpec,
+  SealedQueriesMap,
+  SealedQuerySpec,
   SealedRouteEntry,
   SealedViewEntry,
   SealManifest,
@@ -84,11 +91,21 @@ import {
 } from "./wire.ts";
 
 export type {
+  CorsOptions,
+  DynamicSealedQueries,
   EndpointSpec,
+  EndpointSpecInput,
+  EndpointTransportOptions,
+  LegacyEndpointSpec,
   LegacySealManifest,
   ManifestSignature,
+  SealedClient,
+  SealedClientOptions,
   SealedHandlerAuditEvent,
   SealedHandlerOptions,
+  SealedOptionSpec,
+  SealedQueriesMap,
+  SealedQuerySpec,
   SealManifestInput,
   SignManifestAsyncOptions,
   SignManifestOptions,
@@ -97,54 +114,6 @@ export type {
   VerifyManifestSignatureOptions,
 };
 export type SealedEntry = SealedRouteEntry | SealedViewEntry | SealedDirectEntry;
-
-export interface EndpointTransportOptions {
-  readonly manifest: SealManifestInput;
-  readonly url: string;
-  readonly auth?: Auth;
-  readonly fetch?: typeof globalThis.fetch;
-  readonly idleTimeoutMs?: number;
-  readonly headerTimeout?: FixedDurationInput;
-  readonly timeout?: FixedDurationInput;
-  readonly retry?: boolean | RetryOptions;
-  readonly headers?: Readonly<Record<string, string>>;
-  readonly waitEndOfQuery?: boolean;
-  readonly arrow?: boolean;
-  readonly signature?: ManifestSignature | string;
-  readonly verifyKey?: string | Uint8Array;
-  readonly keyId?: string;
-  readonly paramsInBody?: boolean;
-}
-
-export interface SealedClientOptions {
-  readonly transport?: Transport;
-  readonly url?: string;
-  readonly auth?: Auth;
-  readonly fetch?: typeof globalThis.fetch;
-  readonly idleTimeoutMs?: number;
-  readonly headerTimeout?: FixedDurationInput;
-  readonly timeout?: FixedDurationInput;
-  readonly retry?: boolean | RetryOptions;
-  readonly headers?: Readonly<Record<string, string>>;
-  readonly waitEndOfQuery?: boolean;
-  readonly arrow?: boolean;
-  readonly cache?: boolean | { readonly maxEntries?: number; readonly maxBytes?: number };
-  readonly signature?: ManifestSignature | string;
-  readonly verifyKey?: string | Uint8Array;
-  readonly keyId?: string;
-  readonly paramsInBody?: boolean;
-}
-
-export interface SealedClient {
-  readonly manifest: SealManifest;
-  readonly queries: Readonly<Record<string, SealedEntry>>;
-  /** Pure parameter validation returning the wire-ready `SealedCall` (L10). */
-  call(aliasOrHash: string, params?: Readonly<Record<string, BindValue>>): SealedCall;
-  /** Execute a sealed query by alias or SHA-256 hash. */
-  run(aliasOrHash: string, params?: Readonly<Record<string, BindValue>>, options?: ExecOptions): Promise<Table>;
-  /** Execute the sealed options query (`distinctValues` / `valueCounts`) bound to a query parameter (§12.2). */
-  options(aliasOrHash: string, paramName: string, params?: Readonly<Record<string, BindValue>>, options?: ExecOptions): Promise<Table>;
-}
 
 const TARGETS: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct"];
 const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent";
@@ -163,7 +132,7 @@ const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MANIFEST_KEYS = new Set(["sealVersion", "target", "queries", "generatedAt", "migratedFrom"]);
 const SIG_KEYS = new Set(["alg", "sig", "keyId"]);
 const BASE_KEYS = new Set(["hash", "planHash", "alias", "compilerVersion", "parameters", "columns", "cacheTtlSeconds", "searchParam", "governance"]);
-const ENDPOINT_KEYS = new Set(["schemaVersion", "hash", "alias", "route", "format", "sql", "parameters", "settings", "cacheTtlSeconds"]);
+const ENDPOINT_KEYS = new Set(["schemaVersion", "migratedFrom", "hash", "alias", "route", "format", "sql", "parameters", "settings", "cacheTtlSeconds"]);
 const PARAM_KEYS = new Set(["name", "type", "required", "many", "options"]);
 const COL_KEYS = new Set(["name", "type"]);
 const GOV_KEYS = new Set(["ledger", "causal", "advisories", "roles"]);
@@ -707,21 +676,21 @@ export const migrateManifest: (raw: unknown) => SealManifest = /* @__PURE__ */ t
   (raw: unknown): SealManifest => validateManifestCore(raw),
 );
 
-/** Deterministic domain-separated canonical JSON signing payload for a `SealManifest` or `EndpointSpec[]` (§12.4, L10). */
-export const canonicalManifestPayload: (manifest: SealManifestInput | readonly EndpointSpec[]) => string = /* @__PURE__ */ takes(
+/** Deterministic domain-separated canonical JSON signing payload for a `SealManifest` or `EndpointSpecInput[]` (§12.4, L10). */
+export const canonicalManifestPayload: (manifest: SealManifestInput | readonly EndpointSpecInput[]) => string = /* @__PURE__ */ takes(
   "canonicalManifestPayload",
   1,
-  (manifest: SealManifestInput | readonly EndpointSpec[]): string => buildCanonicalPayload(manifest),
+  (manifest: SealManifestInput | readonly EndpointSpecInput[]): string => buildCanonicalPayload(manifest),
 );
 
-/** Synchronously sign a `SealManifest` or `EndpointSpec[]` using pure-TS RFC 2104 HMAC-SHA256 (§12.4, L10). */
+/** Synchronously sign a `SealManifest` or `EndpointSpecInput[]` using pure-TS RFC 2104 HMAC-SHA256 (§12.4, L10). */
 export const signManifest: (
-  manifest: SealManifestInput | readonly EndpointSpec[],
+  manifest: SealManifestInput | readonly EndpointSpecInput[],
   options: SignManifestOptions,
 ) => ManifestSignature = /* @__PURE__ */ takes(
   "signManifest",
   "2 alg key keyId",
-  (manifest: SealManifestInput | readonly EndpointSpec[], options: SignManifestOptions): ManifestSignature => {
+  (manifest: SealManifestInput | readonly EndpointSpecInput[], options: SignManifestOptions): ManifestSignature => {
     if (!isPlain(options)) fail("E-TYPE", "signManifest() requires an options object with { key }.");
     if (options.alg !== undefined && options.alg !== "hmac-sha256") {
       fail(
@@ -744,14 +713,14 @@ export const signManifest: (
 
 /** Synchronously verify a detached HMAC-SHA256 signature in constant time (§12.4, L10). */
 export const verifyManifestSignature: (
-  manifest: SealManifestInput | readonly EndpointSpec[],
+  manifest: SealManifestInput | readonly EndpointSpecInput[],
   signature: ManifestSignature | string,
   options: VerifyManifestSignatureOptions,
 ) => boolean = /* @__PURE__ */ takes(
   "verifyManifestSignature",
   "3 key keyId",
   (
-    manifest: SealManifestInput | readonly EndpointSpec[],
+    manifest: SealManifestInput | readonly EndpointSpecInput[],
     signature: ManifestSignature | string,
     options: VerifyManifestSignatureOptions,
   ): boolean => {
@@ -772,15 +741,15 @@ export const verifyManifestSignature: (
   },
 );
 
-/** Asynchronously sign a `SealManifest` or `EndpointSpec[]` using WebCrypto Ed25519 or HMAC-SHA256 (§12.4, L10). */
+/** Asynchronously sign a `SealManifest` or `EndpointSpecInput[]` using WebCrypto Ed25519 or HMAC-SHA256 (§12.4, L10). */
 export const signManifestAsync: (
-  manifest: SealManifestInput | readonly EndpointSpec[],
+  manifest: SealManifestInput | readonly EndpointSpecInput[],
   options: SignManifestAsyncOptions,
 ) => Promise<ManifestSignature> = /* @__PURE__ */ takes(
   "signManifestAsync",
   "2 alg privateKey key keyId",
   async (
-    manifest: SealManifestInput | readonly EndpointSpec[],
+    manifest: SealManifestInput | readonly EndpointSpecInput[],
     options: SignManifestAsyncOptions,
   ): Promise<ManifestSignature> => {
     if (!isPlain(options)) fail("E-TYPE", "signManifestAsync() requires an options object.");
@@ -808,21 +777,26 @@ export const signManifestAsync: (
 
 /** Asynchronously verify a detached WebCrypto Ed25519 or HMAC-SHA256 signature (§12.4, L10). */
 export const verifyManifestSignatureAsync: (
-  manifest: SealManifestInput | readonly EndpointSpec[],
+  manifest: SealManifestInput | readonly EndpointSpecInput[],
   signature: ManifestSignature | string,
   options: VerifyManifestSignatureAsyncOptions,
 ) => Promise<boolean> = /* @__PURE__ */ takes(
   "verifyManifestSignatureAsync",
   "3 publicKey key keyId",
   async (
-    manifest: SealManifestInput | readonly EndpointSpec[],
+    manifest: SealManifestInput | readonly EndpointSpecInput[],
     signature: ManifestSignature | string,
     options: VerifyManifestSignatureAsyncOptions,
   ): Promise<boolean> => {
     if (!isPlain(options)) fail("E-TYPE", "verifyManifestSignatureAsync() requires an options object.");
     if ("publicKey" in options && options.publicKey !== undefined) {
-      if (!options.publicKey || typeof options.publicKey !== "object") {
-        fail("E-TYPE", "verifyManifestSignatureAsync({ publicKey }) requires a WebCrypto CryptoKey.");
+      const pk = options.publicKey;
+      const isValidShape =
+        (typeof pk === "string" && pk.length > 0) ||
+        (pk instanceof Uint8Array && pk.byteLength > 0) ||
+        (typeof pk === "object" && pk !== null && !(pk instanceof Uint8Array) && !Array.isArray(pk));
+      if (!isValidShape) {
+        fail("E-TYPE", "verifyManifestSignatureAsync({ publicKey }) requires a WebCrypto CryptoKey, PEM/base64/hex string, or key bytes.");
       }
       const expectedKeyId = assertKeyId(options.keyId, "verifyManifestSignatureAsync({ keyId })", "E-TYPE");
       const parsed = parseDetachedSignature(signature);
@@ -831,7 +805,7 @@ export const verifyManifestSignatureAsync: (
       const sigBytes = base64UrlToBytes(parsed.sig.sig);
       if (!sigBytes || sigBytes.byteLength !== 64) return false;
       const subtle = globalThis.crypto?.subtle;
-      if (!subtle || typeof subtle.verify !== "function") {
+      if (!subtle || typeof subtle.verify !== "function" || typeof subtle.importKey !== "function") {
         fail("E-CAPABILITY", "WebCrypto SubtleCrypto is required for Ed25519 manifest verification.");
       }
       let envelope: string;
@@ -841,7 +815,9 @@ export const verifyManifestSignatureAsync: (
         return false;
       }
       try {
-        return Boolean(await subtle.verify({ name: "Ed25519" }, options.publicKey, sigBytes, encodeUtf8Buf(envelope)));
+        const cryptoKey = await resolveEd25519CryptoKey(pk, subtle);
+        if (!cryptoKey) return false;
+        return Boolean(await subtle.verify({ name: "Ed25519" }, cryptoKey, sigBytes, encodeUtf8Buf(envelope)));
       } catch {
         return false;
       }
@@ -849,6 +825,173 @@ export const verifyManifestSignatureAsync: (
     return verifyManifestSignature(manifest, signature, options as VerifyManifestSignatureOptions);
   },
 );
+
+const GET_AUTO_URL_LIMIT = 1800;
+
+function validateSealedLogComment(raw: unknown, label = "logComment"): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string" || /[\0\r\n]/.test(raw)) {
+    fail("E-TYPE", `${label} must be a single-line string without CR, LF, or NUL.`);
+  }
+  const trimmed = raw.trim();
+  return trimmed.length ? trimmed : undefined;
+}
+
+function appendTailBytes(prev: Uint8Array, chunk: Uint8Array, maxLen = 8192): Uint8Array {
+  if (chunk.length >= maxLen) return chunk.subarray(chunk.length - maxLen);
+  const keep = Math.min(prev.length, maxLen - chunk.length);
+  const out = new Uint8Array(keep + chunk.length);
+  if (keep > 0) out.set(prev.subarray(prev.length - keep), 0);
+  out.set(chunk, keep);
+  return out;
+}
+
+function decodeBase64Flexible(text: string): Uint8Array<ArrayBuffer> | null {
+  const cleaned = text.replace(/[\r\n\s]+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  if (!cleaned || cleaned.length % 4 === 1) return null;
+  const padded = cleaned.length % 4 === 0 ? cleaned : cleaned + "=".repeat(4 - (cleaned.length % 4));
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(padded)) return null;
+  try {
+    const bin = atob(padded);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function parseHexBytes(hex: string): Uint8Array<ArrayBuffer> | null {
+  if (hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) return null;
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+async function resolveEd25519CryptoKey(
+  publicKey: CryptoKey | string | Uint8Array,
+  subtle: SubtleCrypto,
+): Promise<CryptoKey | null> {
+  if (typeof publicKey === "string") {
+    const trimmed = publicKey.trim();
+    if (!trimmed) return null;
+    if (/BEGIN\s+[^\n-]*PRIVATE\s+KEY/i.test(trimmed)) return null;
+    const pemMatch = /^-----BEGIN PUBLIC KEY-----\s*([\s\S]+?)\s*-----END PUBLIC KEY-----$/.exec(trimmed);
+    if (pemMatch) {
+      const der = decodeBase64Flexible(pemMatch[1]!);
+      if (!der || der.byteLength < 32) return null;
+      return subtle.importKey("spki", der, { name: "Ed25519" }, false, ["verify"]);
+    }
+    if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+      const raw = parseHexBytes(trimmed);
+      if (!raw || raw.byteLength !== 32) return null;
+      return subtle.importKey("raw", raw, { name: "Ed25519" }, false, ["verify"]);
+    }
+    if (/^[0-9a-fA-F]{88}$/.test(trimmed)) {
+      const spki = parseHexBytes(trimmed);
+      if (!spki) return null;
+      return subtle.importKey("spki", spki, { name: "Ed25519" }, false, ["verify"]);
+    }
+    const decoded = decodeBase64Flexible(trimmed);
+    if (!decoded) return null;
+    if (decoded.byteLength === 32) return subtle.importKey("raw", decoded, { name: "Ed25519" }, false, ["verify"]);
+    if (decoded.byteLength >= 44) return subtle.importKey("spki", decoded, { name: "Ed25519" }, false, ["verify"]);
+    return null;
+  }
+  if (publicKey instanceof Uint8Array) {
+    const copy = new Uint8Array(publicKey.byteLength);
+    copy.set(publicKey);
+    if (copy.byteLength === 32) return subtle.importKey("raw", copy, { name: "Ed25519" }, false, ["verify"]);
+    if (copy.byteLength >= 44) return subtle.importKey("spki", copy, { name: "Ed25519" }, false, ["verify"]);
+    return null;
+  }
+  return publicKey;
+}
+
+function prepareRuntimeSigVerifier(
+  target: unknown,
+  options: { readonly signature?: ManifestSignature | string; readonly verifyKey?: string | Uint8Array; readonly publicKey?: CryptoKey | string | Uint8Array; readonly keyId?: string },
+  label: string,
+): {
+  readonly hmacOptions?: VerifyManifestOptions;
+  readonly ensureEd25519Verified?: () => Promise<void>;
+} {
+  const { signature, verifyKey, publicKey, keyId } = options;
+  if (signature === undefined && verifyKey === undefined && publicKey === undefined && keyId === undefined) {
+    return {};
+  }
+  if (verifyKey !== undefined && publicKey !== undefined) {
+    fail("E-TYPE", `${label} accepts either { verifyKey } (HMAC-SHA256) or { publicKey } (Ed25519), not both.`);
+  }
+  if (verifyKey !== undefined) {
+    return {
+      hmacOptions: {
+        ...(signature !== undefined ? { signature } : {}),
+        verifyKey,
+        ...(keyId !== undefined ? { keyId } : {}),
+      },
+    };
+  }
+  if (publicKey === undefined) {
+    fail("E-MANIFEST", `${label} requires { verifyKey } or { publicKey } when { signature } or { keyId } is provided.`);
+  }
+  const isValidPk =
+    (typeof publicKey === "string" && publicKey.length > 0) ||
+    (publicKey instanceof Uint8Array && publicKey.byteLength > 0) ||
+    (typeof publicKey === "object" && publicKey !== null && !(publicKey instanceof Uint8Array) && !Array.isArray(publicKey));
+  if (!isValidPk) {
+    fail("E-MANIFEST", `${label} { publicKey } must be a WebCrypto CryptoKey, PEM/base64/hex string, or key bytes.`);
+  }
+  if (signature === undefined) {
+    fail("E-MANIFEST", `${label} requires { signature } when { publicKey } is provided.`);
+  }
+  const expectedKeyId = assertKeyId(keyId, "keyId", "E-MANIFEST");
+  const parsed = parseDetachedSignature(signature);
+  if (!parsed.ok) fail("E-MANIFEST", `Invalid detached signature: ${parsed.reason}`);
+  if (parsed.sig.alg !== "ed25519") {
+    fail("E-MANIFEST", `${label} requires an "ed25519" signature when { publicKey } is provided, got ${JSON.stringify(parsed.sig.alg)}.`);
+  }
+  if (expectedKeyId !== undefined && parsed.sig.keyId !== expectedKeyId) {
+    fail(
+      "E-MANIFEST",
+      `Manifest signature keyId mismatch: expected ${JSON.stringify(expectedKeyId)}, got ${JSON.stringify(parsed.sig.keyId)}.`,
+    );
+  }
+  const envelope = signingEnvelope(target, parsed.sig.keyId);
+  const sigBytes = base64UrlToBytes(parsed.sig.sig);
+  if (!sigBytes || sigBytes.byteLength !== 64) {
+    fail("E-MANIFEST", "Invalid detached ed25519 signature bytes.");
+  }
+
+  let verifyOnce: Promise<void> | undefined;
+  return {
+    ensureEd25519Verified: (): Promise<void> => {
+      if (!verifyOnce) {
+        verifyOnce = (async () => {
+          const subtle = globalThis.crypto?.subtle;
+          if (!subtle || typeof subtle.verify !== "function" || typeof subtle.importKey !== "function") {
+            fail("E-CAPABILITY", "WebCrypto SubtleCrypto is required for Ed25519 manifest verification.");
+          }
+          let ok = false;
+          try {
+            const cryptoKey = await resolveEd25519CryptoKey(publicKey, subtle);
+            if (cryptoKey) {
+              ok = Boolean(await subtle.verify({ name: "Ed25519" }, cryptoKey, sigBytes, encodeUtf8Buf(envelope)));
+            }
+          } catch {
+            ok = false;
+          }
+          if (!ok) {
+            fail("E-MANIFEST", `${label} Ed25519 signature verification failed (tampered payload or wrong publicKey).`);
+          }
+        })();
+      }
+      return verifyOnce;
+    },
+  };
+}
 
 /** Validate, migrate (from `"0.5"`), and optionally authenticate an untrusted `SealManifest` (§12.2, §12.4, L11). */
 export const verifyManifest: (manifest: unknown, options?: VerifyManifestOptions) => SealManifest = /* @__PURE__ */ takes(
@@ -1166,16 +1309,13 @@ function responseCodecOf(res: Response, fallback: Codec): Codec {
 /** Create a compiler-free `Transport` (`kind: "endpoint"`) that executes only manifest-approved `SealedCall`s (§12.2). */
 export const createEndpointTransport: (options: EndpointTransportOptions) => Transport = /* @__PURE__ */ takes(
   "createEndpointTransport",
-  "1 manifest url auth fetch idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow signature verifyKey keyId paramsInBody",
+  "1 manifest url auth fetch idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow signature verifyKey publicKey keyId paramsInBody method",
   (options: EndpointTransportOptions): Transport => {
-    const manifest =
-      options.signature !== undefined || options.verifyKey !== undefined || options.keyId !== undefined
-        ? verifyManifest(options.manifest, {
-            ...(options.signature !== undefined ? { signature: options.signature } : {}),
-            ...(options.verifyKey !== undefined ? { verifyKey: options.verifyKey } : {}),
-            ...(options.keyId !== undefined ? { keyId: options.keyId } : {}),
-          })
-        : verifyManifest(options.manifest);
+    const sigPrep = prepareRuntimeSigVerifier(options.manifest, options, "createEndpointTransport()");
+    const manifest = sigPrep.hmacOptions
+      ? verifyManifest(options.manifest, sigPrep.hmacOptions)
+      : verifyManifest(options.manifest);
+    const ensureVerified = sigPrep.ensureEd25519Verified;
     const baseUrl = validateBaseUrl(options.url);
     const doFetch = options.fetch ?? globalThis.fetch;
     if (typeof doFetch !== "function") fail("E-CAPABILITY", "No fetch implementation available.");
@@ -1183,6 +1323,13 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
       fail("E-TYPE", "paramsInBody must be a boolean.");
     }
     const paramsInBody = options.paramsInBody === true;
+    const reqMethod = options.method ?? "POST";
+    if (reqMethod !== "POST" && reqMethod !== "GET" && reqMethod !== "auto") {
+      fail("E-TYPE", `createEndpointTransport({ method }) must be "POST", "GET", or "auto", got ${String(options.method)}.`);
+    }
+    if (reqMethod === "GET" && paramsInBody) {
+      fail("E-TYPE", 'createEndpointTransport({ method: "GET" }) cannot be combined with { paramsInBody: true }.');
+    }
     if (options.idleTimeoutMs !== undefined && (typeof options.idleTimeoutMs !== "number" || !Number.isFinite(options.idleTimeoutMs) || options.idleTimeoutMs < 0)) {
       fail("E-TYPE", `idleTimeoutMs must be a non-negative finite number, got ${String(options.idleTimeoutMs)}.`);
     }
@@ -1220,6 +1367,7 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
         return { capabilities };
       },
       async execute(request: TransportRequest): Promise<TransportResponse> {
+        if (ensureVerified) await ensureVerified();
         const q = request.query;
         if ("wireSql" in q) {
           fail("E-CAPABILITY", "Endpoint transport executes SealedCall only, never CompiledQuery SQL (§12.2).");
@@ -1235,6 +1383,7 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             ? Object.freeze({ ...(baseHeaders ?? {}), ...validateHeaders(request.headers) })
             : baseHeaders;
         const reqTraceparent = request.traceparent !== undefined ? validateTraceparent(request.traceparent) : undefined;
+        const reqLogComment = validateSealedLogComment(request.logComment);
         const headerTimeoutMs =
           request.headerTimeout !== undefined ? parseOptionalTimeoutMs(request.headerTimeout) : defaultHeaderTimeoutMs;
         const totalTimeoutMs =
@@ -1243,7 +1392,7 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
 
         const buildAttemptRequest = async (attemptQueryId: string, forceRefresh = false): Promise<{
           readonly url: string;
-          readonly method: "POST";
+          readonly method: "GET" | "POST";
           readonly headers: Readonly<Record<string, string>>;
           readonly body?: string | FormData;
           readonly redirect: "error";
@@ -1253,6 +1402,9 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             const authHdrs = await authHeaders(options.auth, forceRefresh);
             const headers: Record<string, string> = { ...(mergedHeaders ?? {}), ...authHdrs };
             if (reqTraceparent !== undefined) headers["traceparent"] = reqTraceparent;
+            if (reqLogComment !== undefined && !("x-chdf-log-comment" in headers)) {
+              headers["x-chdf-log-comment"] = reqLogComment;
+            }
             if (manifest.target === "endpoints" && wantArrow && !headers["accept"]) {
               headers["accept"] = `${ARROW_MIME}, application/octet-stream`;
             }
@@ -1262,6 +1414,12 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             const originRoute = `${baseUrl.protocol}//${baseUrl.host}${basePath}${routeEntry.route}`;
             const qs = pairs.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&");
             const targetUrl = qs ? `${originRoute}?${qs}` : originRoute;
+            const useGet =
+              reqMethod === "GET" ||
+              (reqMethod === "auto" && !paramsInBody && targetUrl.length <= GET_AUTO_URL_LIMIT);
+            if (useGet) {
+              return { url: targetUrl, method: "GET", headers, redirect: "error" };
+            }
             const paramKeysCount = Object.keys(params).length;
             if ((paramsInBody && paramKeysCount > 0) || targetUrl.length > MULTIPART_THRESHOLD) {
               const form = new FormData();
@@ -1287,11 +1445,16 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
               viewArgs.push(`${p.name} = {${p.name}:${p.type}}`);
             }
             const callExpr = `${quoteIdent(viewEntry.view.database)}.${quoteIdent(viewEntry.view.name)}${viewArgs.length ? `(${viewArgs.join(", ")})` : ""}`;
+            const viewSettings: Record<string, string> = {};
+            if (waitEndOfQuery) viewSettings["wait_end_of_query"] = "1";
+            if (reqLogComment !== undefined) {
+              viewSettings["log_comment"] = entry.planHash ? `chdf:${entry.planHash} ${reqLogComment}` : reqLogComment;
+            }
             return encodeHttpRequest({
               baseUrl,
               sql: `SELECT * FROM ${callExpr} FORMAT ${requestedFormat}`,
               params,
-              ...(waitEndOfQuery ? { settings: { wait_end_of_query: "1" } } : {}),
+              ...(Object.keys(viewSettings).length ? { settings: viewSettings } : {}),
               queryId: attemptQueryId,
               auth: options.auth,
               ...(forceRefresh ? { forceRefresh: true } : {}),
@@ -1304,6 +1467,9 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
           const settings: Record<string, string> = {};
           if (waitEndOfQuery) settings["wait_end_of_query"] = "1";
           for (const [k, v] of directEntry.settings) settings[k] = v;
+          if (reqLogComment !== undefined && !Object.prototype.hasOwnProperty.call(settings, "log_comment")) {
+            settings["log_comment"] = entry.planHash ? `chdf:${entry.planHash} ${reqLogComment}` : reqLogComment;
+          }
           const directBaseSql = directEntry.sql.replace(/\s+FORMAT\s+[A-Za-z0-9_]+\s*;?\s*$/i, "").replace(/;\s*$/, "");
           return encodeHttpRequest({
             baseUrl,
@@ -1346,6 +1512,7 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
               }, totalTimeoutMs)
             : undefined;
 
+        let keepCleanup = false;
         try {
           let res: Response | undefined;
           let attemptController!: AbortController;
@@ -1445,6 +1612,12 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
 
           if (!res) fail("E-NETWORK", "Sealed request failed after exhausting retry attempts.", { retryable: true });
 
+          const cleanupOuterAndListeners = (): void => {
+            if (onTotalAbort) totalController.signal.removeEventListener("abort", onTotalAbort);
+            if (totalTimer !== undefined) clearTimeout(totalTimer);
+            if (request.signal) request.signal.removeEventListener("abort", onOuter);
+          };
+
           try {
             const excCode = res.headers.get("x-clickhouse-exception-code");
             const excTag = res.headers.get("x-clickhouse-exception-tag");
@@ -1454,15 +1627,11 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             const effectiveQueryId = serverQueryId ?? attemptQueryId;
             const isErr = res.status >= 400 || excCode !== null;
             const maxResultBytes = isErr ? undefined : getRequestLimits(request)?.maxResultBytes;
-            const buf = await readSealedBody(res, idleTimeoutMs, effectiveQueryId, excTag, attemptController, request.signal, totalController.signal, maxResultBytes);
 
             if (isErr) {
-              throwServerError(decodeUtf8(buf), effectiveQueryId, excCode, `HTTP ${res.status}`, res.status);
+              const errBuf = await readSealedBody(res, idleTimeoutMs, effectiveQueryId, excTag, attemptController, request.signal, totalController.signal, undefined);
+              throwServerError(decodeUtf8(errBuf), effectiveQueryId, excCode, `HTTP ${res.status}`, res.status);
             }
-
-            // §9.4 Rule 5: always scan for mid-stream ClickHouse `__exception__` blocks (essential when wait_end_of_query=0).
-            const block = findExceptionBlock(buf, excTag);
-            if (block) throwServerError(block.message, effectiveQueryId);
 
             const defaultCodec: Codec =
               manifest.target === "views" || manifest.target === "direct"
@@ -1471,20 +1640,95 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
                   : "row_binary"
                 : "row_binary";
             const codec = responseCodecOf(res, defaultCodec);
-            if (codec !== "row_binary" && codec !== "json_compact") {
-              const arrow = getArrowCodec();
-              if (!arrow) {
-                fail("E-CAPABILITY", "Server returned ArrowStream, but @chdf/chdf/arrow is not imported.", {
-                  suggestion: 'Import "@chdf/chdf/arrow" before creating the sealed client, or pass { arrow: false }.',
-                });
-              }
-              const bad = arrow.checkFraming(buf);
-              if (bad) fail("E-STREAM-TRUNCATED", bad, { retryable: true });
+            const arrow = codec !== "row_binary" && codec !== "json_compact" ? getArrowCodec() : undefined;
+            if (codec !== "row_binary" && codec !== "json_compact" && !arrow) {
+              try { await res.body?.cancel(); } catch { /* ignore */ }
+              fail("E-CAPABILITY", "Server returned ArrowStream, but @chdf/chdf/arrow is not imported.", {
+                suggestion: 'Import "@chdf/chdf/arrow" before creating the sealed client, or pass { arrow: false }.',
+              });
             }
 
             const hdr = parseSummaryHeader(sumHdr);
             const expectedRows =
               hdr?.resultRows !== undefined && (serverBuffered || hdr.resultRows > 0) ? hdr.resultRows : null;
+
+            if (!request.small && codec === "arrow_uncompressed" && arrow?.createBatchDecoder && res.body && typeof res.body.getReader === "function") {
+              keepCleanup = true;
+              const liveRes = res;
+              const reader = liveRes.body!.getReader();
+              async function* streamBatches(): AsyncIterable<Uint8Array> {
+                let tail: Uint8Array = new Uint8Array(0);
+                let receivedBytes = 0;
+                let streamDone = false;
+                try {
+                  for (;;) {
+                    let readRes: ReadableStreamReadResult<Uint8Array>;
+                    try {
+                      readRes = await readChunkWithIdleTimeout(reader, idleTimeoutMs, attemptController);
+                    } catch (err) {
+                      if (err instanceof ChdfError) throw err;
+                      if (request.signal?.aborted) throw toAbortError(request.signal.reason, "Query was cancelled by AbortSignal.");
+                      if (totalController.signal.aborted && totalController.signal.reason instanceof ChdfError) throw totalController.signal.reason;
+                      const block = findExceptionBlock(tail, excTag);
+                      if (block) throwServerError(block.message, effectiveQueryId);
+                      const text = decodeUtf8(tail);
+                      if (/Code:\s*\d+\.\s*DB::Exception:/.test(text)) throwServerError(text, effectiveQueryId);
+                      if (isAbortErr(err)) throw toAbortError(err, "Stream read was aborted.");
+                      fail("E-STREAM-TRUNCATED", `Response body read failed: ${err instanceof Error ? err.message : String(err)}`, {
+                        retryable: true,
+                        cause: err,
+                      });
+                    }
+                    if (readRes.done) {
+                      streamDone = true;
+                      break;
+                    }
+                    const chunk = readRes.value;
+                    if (!chunk || !chunk.length) continue;
+                    receivedBytes += chunk.length;
+                    if (maxResultBytes !== undefined && receivedBytes > maxResultBytes) {
+                      const err = resultBytesBudgetError(receivedBytes, maxResultBytes);
+                      if (!attemptController.signal.aborted) attemptController.abort(err);
+                      throw err;
+                    }
+                    tail = appendTailBytes(tail, chunk);
+                    yield chunk;
+                  }
+                  const block = findExceptionBlock(tail, excTag);
+                  if (block) throwServerError(block.message, effectiveQueryId);
+                } finally {
+                  if (!streamDone) {
+                    if (!attemptController.signal.aborted) {
+                      attemptController.abort(new ChdfError("E-ABORTED", "Stream consumer stopped early.", { retryable: false }));
+                    }
+                    try { await reader.cancel(); } catch { /* ignore */ }
+                  }
+                  try { reader.releaseLock(); } catch { /* ignore */ }
+                  cleanupOuterAndListeners();
+                }
+              }
+              const out: TransportResponse = Object.freeze({ codec, batches: streamBatches() });
+              if (hdr || expectedRows !== null || serverQueryId !== undefined) {
+                sealedResponseMeta.set(out, {
+                  expectedRows,
+                  expectedRowsExact: serverBuffered,
+                  ...(hdr?.summary ? { summary: hdr.summary } : {}),
+                  ...(serverQueryId !== undefined ? { serverQueryId } : {}),
+                });
+              }
+              return out;
+            }
+
+            const buf = await readSealedBody(res, idleTimeoutMs, effectiveQueryId, excTag, attemptController, request.signal, totalController.signal, maxResultBytes);
+
+            // §9.4 Rule 5: always scan for mid-stream ClickHouse `__exception__` blocks (essential when wait_end_of_query=0).
+            const block = findExceptionBlock(buf, excTag);
+            if (block) throwServerError(block.message, effectiveQueryId);
+
+            if (arrow) {
+              const bad = arrow.checkFraming(buf);
+              if (bad) fail("E-STREAM-TRUNCATED", bad, { retryable: true });
+            }
 
             async function* oneBatch(): AsyncIterable<Uint8Array> { yield buf; }
             const out: TransportResponse = Object.freeze({ codec, batches: oneBatch() });
@@ -1498,11 +1742,13 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             }
             return out;
           } finally {
-            if (onTotalAbort) totalController.signal.removeEventListener("abort", onTotalAbort);
+            if (!keepCleanup && onTotalAbort) totalController.signal.removeEventListener("abort", onTotalAbort);
           }
         } finally {
-          if (totalTimer !== undefined) clearTimeout(totalTimer);
-          if (request.signal) request.signal.removeEventListener("abort", onOuter);
+          if (!keepCleanup) {
+            if (totalTimer !== undefined) clearTimeout(totalTimer);
+            if (request.signal) request.signal.removeEventListener("abort", onOuter);
+          }
         }
       },
     });
@@ -1538,19 +1784,27 @@ function resolveCacheConfig(raw: SealedClientOptions["cache"]): {
 }
 
 /** Create a compiler-free client over a verified `SealManifest` (§12.2). */
-export const createSealedClient: (manifest: SealManifestInput, options: SealedClientOptions) => SealedClient = /* @__PURE__ */ takes(
+export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQueries>(
+  manifest: SealManifestInput,
+  options: SealedClientOptions,
+) => SealedClient<M> = /* @__PURE__ */ takes(
   "createSealedClient",
-  "2 transport url auth fetch idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow cache signature verifyKey keyId paramsInBody",
-  (rawManifest: SealManifestInput, options: SealedClientOptions): SealedClient => {
-    const manifest =
-      options.signature !== undefined || options.verifyKey !== undefined || options.keyId !== undefined
-        ? verifyManifest(rawManifest, {
-            ...(options.signature !== undefined ? { signature: options.signature } : {}),
-            ...(options.verifyKey !== undefined ? { verifyKey: options.verifyKey } : {}),
-            ...(options.keyId !== undefined ? { keyId: options.keyId } : {}),
-          })
-        : verifyManifest(rawManifest);
+  "2 transport url auth fetch idleTimeoutMs headerTimeout timeout retry headers waitEndOfQuery arrow cache signature verifyKey publicKey keyId paramsInBody method",
+  <M extends SealedQueriesMap = DynamicSealedQueries>(
+    rawManifest: SealManifestInput,
+    options: SealedClientOptions,
+  ): SealedClient<M> => {
+    const sigPrep = prepareRuntimeSigVerifier(rawManifest, options, "createSealedClient()");
+    const manifest = sigPrep.hmacOptions ? verifyManifest(rawManifest, sigPrep.hmacOptions) : verifyManifest(rawManifest);
+    const ensureVerified = sigPrep.ensureEd25519Verified;
+    if (options.method !== undefined && options.method !== "POST" && options.method !== "GET" && options.method !== "auto") {
+      fail("E-TYPE", `createSealedClient({ method }) must be "POST", "GET", or "auto", got ${String(options.method)}.`);
+    }
+    if (options.method === "GET" && options.paramsInBody === true) {
+      fail("E-TYPE", 'createSealedClient({ method: "GET" }) cannot be combined with { paramsInBody: true }.');
+    }
     const cacheCfg = resolveCacheConfig(options.cache);
+    const allowArrow = options.arrow !== false;
     const transport =
       options.transport ??
       (options.url
@@ -1567,6 +1821,7 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
             ...(options.waitEndOfQuery !== undefined ? { waitEndOfQuery: options.waitEndOfQuery } : {}),
             ...(options.arrow !== undefined ? { arrow: options.arrow } : {}),
             ...(options.paramsInBody !== undefined ? { paramsInBody: options.paramsInBody } : {}),
+            ...(options.method !== undefined ? { method: options.method } : {}),
           })
         : fail("E-TYPE", "createSealedClient() requires { transport } or { url }."));
 
@@ -1613,6 +1868,24 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
       bindSealedParams(resolve(aliasOrHash), params),
     );
 
+    const buildExpectedCols = (entry: SealedEntry): readonly ResultColumn[] =>
+      entry.columns.map((c) => ({
+        name: c.name,
+        typeText: c.type,
+        dtype: parseDtype(c.type),
+      }));
+
+    const verifyExpectedRowCount = (wireInfo: SealedResponseMeta | undefined, numRows: number): void => {
+      if (wireInfo?.expectedRows !== null && wireInfo?.expectedRows !== undefined) {
+        const exact = wireInfo.expectedRowsExact !== false;
+        if (exact ? numRows !== wireInfo.expectedRows : numRows < wireInfo.expectedRows) {
+          fail("E-STREAM-TRUNCATED", `Row count mismatch: received ${numRows} rows, server reported ${exact ? "" : "at least "}${wireInfo.expectedRows} (§9.4).`, {
+            retryable: true,
+          });
+        }
+      }
+    };
+
     const execSealed = async (entry: SealedEntry, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): Promise<Table> => {
       const budget = execOptions?.budget !== undefined ? validateBudget(execOptions.budget) : undefined;
       const sealedCall = bindSealedParams(entry, params);
@@ -1620,6 +1893,9 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
       const queryId = customQueryId ?? nextQueryId();
       const validatedTraceparent = validateTraceparent(execOptions?.traceparent);
       const validatedReqHeaders = execOptions?.headers !== undefined ? validateHeaders(execOptions.headers) : undefined;
+      const validatedLogComment = validateSealedLogComment(execOptions?.logComment);
+      if (ensureVerified) await ensureVerified();
+
       const hdrKey = validatedReqHeaders
         ? JSON.stringify(Object.entries(validatedReqHeaders).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)))
         : "";
@@ -1653,6 +1929,7 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
         ...(execOptions?.signal ? { signal: execOptions.signal } : {}),
         ...(execOptions?.headerTimeout !== undefined ? { headerTimeout: execOptions.headerTimeout } : {}),
         ...(execOptions?.timeout !== undefined ? { timeout: execOptions.timeout } : {}),
+        ...(validatedLogComment !== undefined ? { logComment: validatedLogComment } : {}),
         ...(validatedReqHeaders !== undefined ? { headers: validatedReqHeaders } : {}),
         ...(validatedTraceparent !== undefined ? { traceparent: validatedTraceparent } : {}),
       };
@@ -1680,11 +1957,7 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
       const bytes = concatBytes(chunks);
       const wireInfo = sealedResponseMeta.get(response);
 
-      const expectedCols: readonly ResultColumn[] = entry.columns.map((c) => ({
-        name: c.name,
-        typeText: c.type,
-        dtype: parseDtype(c.type),
-      }));
+      const expectedCols = buildExpectedCols(entry);
       const meta: ResultMeta = Object.freeze({
         queryId: wireInfo?.serverQueryId ?? queryId,
         planHash: entry.planHash,
@@ -1709,14 +1982,7 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
         table = decodeRowBinary(bytes, meta, expectedCols, budget?.maxResultRows);
       }
 
-      if (wireInfo?.expectedRows !== null && wireInfo?.expectedRows !== undefined) {
-        const exact = wireInfo.expectedRowsExact !== false;
-        if (exact ? table.numRows !== wireInfo.expectedRows : table.numRows < wireInfo.expectedRows) {
-          fail("E-STREAM-TRUNCATED", `Row count mismatch: received ${table.numRows} rows, server reported ${exact ? "" : "at least "}${wireInfo.expectedRows} (§9.4).`, {
-            retryable: true,
-          });
-        }
-      }
+      verifyExpectedRowCount(wireInfo, table.numRows);
       if (budget?.maxResultRows !== undefined && table.numRows > budget.maxResultRows) {
         failResultRowsBudget(table.numRows, budget.maxResultRows);
       }
@@ -1732,6 +1998,121 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
       `3 ${EXEC_OPTS}`,
       (aliasOrHash: string, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): Promise<Table> =>
         execSealed(resolve(aliasOrHash), params, execOptions),
+    );
+
+    const stream = takes(
+      "stream",
+      `3 ${EXEC_OPTS}`,
+      (aliasOrHash: string, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): AsyncIterable<Table> => {
+        const entry = resolve(aliasOrHash);
+        const budget = execOptions?.budget !== undefined ? validateBudget(execOptions.budget) : undefined;
+        const sealedCall = bindSealedParams(entry, params);
+        const customQueryId = validateQueryId(execOptions?.queryId);
+        const validatedTraceparent = validateTraceparent(execOptions?.traceparent);
+        const validatedReqHeaders = execOptions?.headers !== undefined ? validateHeaders(execOptions.headers) : undefined;
+        const validatedLogComment = validateSealedLogComment(execOptions?.logComment);
+
+        return (async function* (): AsyncIterable<Table> {
+          if (ensureVerified) await ensureVerified();
+          const startMs = Date.now();
+          const queryId = customQueryId ?? nextQueryId();
+          const arrow = getArrowCodec();
+          const useChunkedArrow = allowArrow && arrow?.createBatchDecoder !== undefined;
+          const req: TransportRequest = {
+            queryId,
+            query: sealedCall,
+            small: !useChunkedArrow,
+            ...(execOptions?.signal ? { signal: execOptions.signal } : {}),
+            ...(execOptions?.headerTimeout !== undefined ? { headerTimeout: execOptions.headerTimeout } : {}),
+            ...(execOptions?.timeout !== undefined ? { timeout: execOptions.timeout } : {}),
+            ...(validatedLogComment !== undefined ? { logComment: validatedLogComment } : {}),
+            ...(validatedReqHeaders !== undefined ? { headers: validatedReqHeaders } : {}),
+            ...(validatedTraceparent !== undefined ? { traceparent: validatedTraceparent } : {}),
+          };
+          if (budget) attachRequestLimits(req, budget);
+          const response = await transport.execute(req);
+          const wireInfo = sealedResponseMeta.get(response);
+          const expectedCols = buildExpectedCols(entry);
+          const meta: ResultMeta = Object.freeze({
+            queryId: wireInfo?.serverQueryId ?? queryId,
+            planHash: entry.planHash,
+            complete: true,
+            order: "arbitrary",
+            approximate: Object.freeze([]),
+            cache: "none",
+            advice: Object.freeze([]),
+            ...(wireInfo?.summary ? { stats: Object.freeze({ source: "server" as const, ...wireInfo.summary }) } : {}),
+            ledger: entry.governance?.ledger ?? Object.freeze({ laws: Object.freeze([]), entries: Object.freeze([]) }),
+          });
+
+          if (response.codec !== "row_binary" && response.codec !== "json_compact") {
+            if (!arrow) {
+              fail("E-CAPABILITY", "Response used ArrowStream, but @chdf/chdf/arrow is not imported.", {
+                suggestion: 'Import "@chdf/chdf/arrow" to decode ArrowStream responses.',
+              });
+            }
+            if (arrow.createBatchDecoder) {
+              const decoder = arrow.createBatchDecoder(meta, expectedCols);
+              let totalBytes = 0;
+              let totalRows = 0;
+              for await (const chunk of response.batches) {
+                if (!chunk.length) continue;
+                totalBytes += chunk.byteLength;
+                if (budget?.maxResultBytes !== undefined && totalBytes > budget.maxResultBytes) {
+                  failResultBytesBudget(totalBytes, budget.maxResultBytes);
+                }
+                for (const batchTable of decoder.push(chunk)) {
+                  totalRows += batchTable.numRows;
+                  if (budget?.maxResultRows !== undefined && totalRows > budget.maxResultRows) {
+                    failResultRowsBudget(totalRows, budget.maxResultRows);
+                  }
+                  execOptions?.onProgress?.(Object.freeze({ source: "client", elapsedMs: Date.now() - startMs, rowsReceived: totalRows }));
+                  if (batchTable.numRows > 0) yield batchTable;
+                }
+              }
+              decoder.finish();
+              verifyExpectedRowCount(sealedResponseMeta.get(response) ?? wireInfo, totalRows);
+              return;
+            }
+            const chunks: Uint8Array[] = [];
+            let totalBytes = 0;
+            for await (const chunk of response.batches) {
+              if (!chunk.length) continue;
+              totalBytes += chunk.byteLength;
+              if (budget?.maxResultBytes !== undefined && totalBytes > budget.maxResultBytes) {
+                failResultBytesBudget(totalBytes, budget.maxResultBytes);
+              }
+              chunks.push(chunk);
+            }
+            const table = arrow.decode(concatBytes(chunks), meta, expectedCols);
+            verifyExpectedRowCount(sealedResponseMeta.get(response) ?? wireInfo, table.numRows);
+            if (budget?.maxResultRows !== undefined && table.numRows > budget.maxResultRows) {
+              failResultRowsBudget(table.numRows, budget.maxResultRows);
+            }
+            execOptions?.onProgress?.(Object.freeze({ source: "client", elapsedMs: Date.now() - startMs, rowsReceived: table.numRows }));
+            if (table.numRows > 0) yield table;
+            return;
+          }
+
+          const chunks: Uint8Array[] = [];
+          let totalBytes = 0;
+          for await (const chunk of response.batches) {
+            if (!chunk.length) continue;
+            totalBytes += chunk.byteLength;
+            if (budget?.maxResultBytes !== undefined && totalBytes > budget.maxResultBytes) {
+              failResultBytesBudget(totalBytes, budget.maxResultBytes);
+            }
+            chunks.push(chunk);
+          }
+          const table = decodeRowBinary(concatBytes(chunks), meta, expectedCols, budget?.maxResultRows);
+          verifyExpectedRowCount(sealedResponseMeta.get(response) ?? wireInfo, table.numRows);
+          if (budget?.maxResultRows !== undefined && table.numRows > budget.maxResultRows) {
+            failResultRowsBudget(table.numRows, budget.maxResultRows);
+          }
+          execOptions?.onProgress?.(Object.freeze({ source: "client", elapsedMs: Date.now() - startMs, rowsReceived: table.numRows }));
+          if (table.numRows > 0) yield table;
+        })();
+      },
     );
 
     const optionsQuery = takes(
@@ -1753,7 +2134,7 @@ export const createSealedClient: (manifest: SealManifestInput, options: SealedCl
       },
     );
 
-    return Object.freeze({ manifest, queries, call, run, options: optionsQuery });
+    return Object.freeze({ manifest, queries, call, run, stream, options: optionsQuery }) as unknown as SealedClient<M>;
   },
 );
 
@@ -1889,7 +2270,7 @@ function coerceJsonValue(raw: unknown, dtype: ChDtype, typeStr: string, what: st
   return raw as BindValue;
 }
 
-function verifyEndpointSpecs(raw: unknown, sigOptions?: VerifyManifestOptions): readonly EndpointSpec[] {
+function parseEndpointSpecsRaw(raw: unknown): unknown[] {
   let parsed: unknown = raw;
   if (typeof raw === "string") {
     try {
@@ -1899,7 +2280,10 @@ function verifyEndpointSpecs(raw: unknown, sigOptions?: VerifyManifestOptions): 
     }
   }
   if (!Array.isArray(parsed)) fail("E-IR", "Endpoint specifications must be an array.");
+  return parsed;
+}
 
+function verifyEndpointSpecs(parsed: unknown[], sigOptions?: VerifyManifestOptions): readonly EndpointSpec[] {
   if (
     sigOptions &&
     (sigOptions.verifyKey !== undefined || sigOptions.signature !== undefined || sigOptions.keyId !== undefined)
@@ -1909,14 +2293,29 @@ function verifyEndpointSpecs(raw: unknown, sigOptions?: VerifyManifestOptions): 
 
   const hashes = new Set<string>();
   const routes = new Set<string>();
+  const optionRefs: string[] = [];
   const out: EndpointSpec[] = [];
 
   for (const item of parsed) {
     if (!isPlain(item)) fail("E-IR", "Every endpoint specification must be a plain object.");
-    if (item["schemaVersion"] !== undefined && item["schemaVersion"] !== "1.0") {
-      fail("E-MANIFEST", `Unsupported endpoint schemaVersion ${JSON.stringify(item["schemaVersion"])}; expected "1.0".`);
+    const rawVersion = item["schemaVersion"];
+    if (rawVersion !== undefined && rawVersion !== "1.0" && rawVersion !== "0.5") {
+      fail("E-MANIFEST", `Unsupported endpoint schemaVersion ${JSON.stringify(rawVersion)}; expected "1.0" (or legacy "0.5").`);
     }
     checkKeys(item, ENDPOINT_KEYS, "endpoint spec");
+
+    let migratedFrom: "0.5" | undefined;
+    if (rawVersion === "0.5") {
+      if (item["migratedFrom"] !== undefined) {
+        fail("E-MANIFEST", `Legacy endpoint schemaVersion "0.5" must not carry migratedFrom.`);
+      }
+      migratedFrom = "0.5";
+    } else if (item["migratedFrom"] !== undefined) {
+      if (item["migratedFrom"] !== "0.5") {
+        fail("E-MANIFEST", `Unsupported migratedFrom ${JSON.stringify(item["migratedFrom"])}; expected "0.5".`);
+      }
+      migratedFrom = "0.5";
+    }
 
     const hash = nonEmptyStr(item["hash"], "endpoint.hash");
     if (!HASH_RE.test(hash)) fail("E-IR", `endpoint.hash must be 64 lowercase hex characters.`);
@@ -1943,7 +2342,7 @@ function verifyEndpointSpecs(raw: unknown, sigOptions?: VerifyManifestOptions): 
       fail("E-IR", `endpoint.sql in ${alias} must be a non-empty SQL string.`);
     }
 
-    const { parameters } = verifyParamList(item["parameters"], alias);
+    const { parameters } = verifyParamList(item["parameters"], alias, optionRefs);
     const settings = verifySettingsList(item["settings"] ?? [], alias);
     verifySqlPayloadHash(hash, sql, parameters, settings, `Endpoint spec ${JSON.stringify(alias)}`);
 
@@ -1958,7 +2357,8 @@ function verifyEndpointSpecs(raw: unknown, sigOptions?: VerifyManifestOptions): 
 
     out.push(
       Object.freeze({
-        ...(item["schemaVersion"] === "1.0" ? { schemaVersion: "1.0" as const } : {}),
+        ...(rawVersion === "1.0" || rawVersion === "0.5" ? { schemaVersion: "1.0" as const } : {}),
+        ...(migratedFrom !== undefined ? { migratedFrom } : {}),
         hash,
         alias,
         route,
@@ -1969,6 +2369,9 @@ function verifyEndpointSpecs(raw: unknown, sigOptions?: VerifyManifestOptions): 
         ...(cacheTtlSeconds !== undefined ? { cacheTtlSeconds } : {}),
       }),
     );
+  }
+  for (const ref of optionRefs) {
+    if (!hashes.has(ref)) fail("E-IR", `Endpoint parameter options references unknown endpoint hash ${ref}.`);
   }
   return Object.freeze(out);
 }
@@ -1990,6 +2393,115 @@ const FORWARD_CH_HEADERS = [
   "x-clickhouse-exception-tag",
   "x-clickhouse-progress",
 ] as const;
+
+const DEFAULT_CORS_ALLOW_METHODS = ["GET", "POST", "OPTIONS"] as const;
+const DEFAULT_CORS_ALLOW_HEADERS = [
+  "Content-Type",
+  "Authorization",
+  "Accept",
+  "Traceparent",
+  "X-Chdf-Log-Comment",
+  "X-ClickHouse-User",
+  "X-ClickHouse-Key",
+] as const;
+const DEFAULT_CORS_EXPOSE_HEADERS = [
+  "x-clickhouse-summary",
+  "x-clickhouse-query-id",
+  "x-clickhouse-exception-code",
+  "x-clickhouse-format",
+  "x-chdf-endpoint",
+  "x-chdf-hash",
+] as const;
+
+const HTTP_METHOD_TOKEN_RE = /^[A-Za-z!#$%&'*+.^_`|~-]+$/;
+const HEADER_TOKEN_RE = /^[A-Za-z0-9-]+$/;
+
+interface ResolvedCorsConfig {
+  readonly origin: string | Set<string> | ((origin: string, request: Request) => boolean | string | null | undefined);
+  readonly credentials: boolean;
+  readonly allowMethodsCsv: string;
+  readonly allowHeadersCsv: string;
+  readonly exposeHeadersCsv: string;
+  readonly maxAgeStr: string;
+}
+
+function resolveCorsConfig(raw: boolean | CorsOptions | undefined): ResolvedCorsConfig | undefined {
+  if (raw === undefined || raw === false) return undefined;
+  const cfg = raw === true ? ({} as CorsOptions) : given(raw, "cors", "origin", "credentials", "allowMethods", "allowHeaders", "exposeHeaders", "maxAge");
+  if (cfg.credentials !== undefined && typeof cfg.credentials !== "boolean") {
+    fail("E-TYPE", "cors.credentials must be a boolean.");
+  }
+  const credentials = cfg.credentials === true;
+
+  let origin: ResolvedCorsConfig["origin"];
+  if (cfg.origin === undefined) {
+    if (credentials) {
+      fail("E-TYPE", 'cors.credentials: true requires an explicit non-wildcard cors.origin (cannot be "*").');
+    }
+    origin = "*";
+  } else if (typeof cfg.origin === "string") {
+    if (!cfg.origin || /[\r\n\0\s]/.test(cfg.origin)) {
+      fail("E-TYPE", "cors.origin string must be a non-empty origin without whitespace or control characters.");
+    }
+    if (cfg.origin === "*" && credentials) {
+      fail("E-TYPE", 'cors.origin cannot be "*" when cors.credentials is true.');
+    }
+    origin = cfg.origin;
+  } else if (Array.isArray(cfg.origin)) {
+    const allowed = new Set<string>();
+    for (const item of cfg.origin) {
+      if (typeof item !== "string" || !item || /[\r\n\0\s]/.test(item)) {
+        fail("E-TYPE", "Every cors.origin array entry must be a non-empty origin string without whitespace or control characters.");
+      }
+      if (item === "*" && credentials) {
+        fail("E-TYPE", 'cors.origin cannot include "*" when cors.credentials is true.');
+      }
+      allowed.add(item);
+    }
+    origin = allowed;
+  } else if (typeof cfg.origin === "function") {
+    origin = cfg.origin as (origin: string, request: Request) => boolean | string | null | undefined;
+  } else {
+    fail("E-TYPE", "cors.origin must be a string, array of strings, or callback function.");
+  }
+
+  const checkTokens = (arr: unknown, name: string, re: RegExp, fallback: readonly string[]): readonly string[] => {
+    if (arr === undefined) return fallback;
+    if (!Array.isArray(arr) || arr.length === 0) fail("E-TYPE", `${name} must be a non-empty array of strings.`);
+    const out: string[] = [];
+    for (const x of arr) {
+      if (typeof x !== "string" || !re.test(x)) fail("E-TYPE", `Invalid token ${JSON.stringify(x)} in ${name}.`);
+      out.push(x);
+    }
+    return out;
+  };
+
+  const allowMethods = checkTokens(cfg.allowMethods, "cors.allowMethods", HTTP_METHOD_TOKEN_RE, DEFAULT_CORS_ALLOW_METHODS);
+  const allowHeaders = checkTokens(cfg.allowHeaders, "cors.allowHeaders", HEADER_TOKEN_RE, DEFAULT_CORS_ALLOW_HEADERS);
+  const extraExpose = cfg.exposeHeaders !== undefined ? checkTokens(cfg.exposeHeaders, "cors.exposeHeaders", HEADER_TOKEN_RE, []) : [];
+  const exposeMap = new Map<string, string>();
+  for (const h of [...DEFAULT_CORS_EXPOSE_HEADERS, ...extraExpose]) {
+    const low = h.toLowerCase();
+    if (!exposeMap.has(low)) exposeMap.set(low, low);
+  }
+
+  let maxAge = 86_400;
+  if (cfg.maxAge !== undefined) {
+    if (typeof cfg.maxAge !== "number" || !Number.isSafeInteger(cfg.maxAge) || cfg.maxAge < 0) {
+      fail("E-TYPE", `cors.maxAge must be a non-negative integer, got ${String(cfg.maxAge)}.`);
+    }
+    maxAge = cfg.maxAge;
+  }
+
+  return {
+    origin,
+    credentials,
+    allowMethodsCsv: allowMethods.join(", "),
+    allowHeadersCsv: allowHeaders.join(", "),
+    exposeHeadersCsv: [...exposeMap.values()].join(", "),
+    maxAgeStr: String(maxAge),
+  };
+}
 
 const DEFAULT_MAX_BODY_BYTES = 1_048_576;
 
@@ -2053,22 +2565,31 @@ function validateServerParamValue(spec: SealedEntry["parameters"][number], rawVa
  * (Next.js App Router, Hono, Cloudflare Workers, Deno, Bun, Fastify, Node; §12.2, L8, L11, decisions 0135 & 0141).
  */
 export const createSealedHandler: (
-  endpoints: readonly EndpointSpec[] | string,
+  endpoints: readonly EndpointSpecInput[] | string,
   options: SealedHandlerOptions,
 ) => (request: Request) => Promise<Response> = /* @__PURE__ */ takes(
   "createSealedHandler",
-  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize maxBodyBytes exposeUpstreamErrors signature verifyKey keyId timeoutMs headerTimeoutMs idleTimeoutMs logComment onRequest onResponse onError readonlyProfile",
-  (endpoints: readonly EndpointSpec[] | string, options: SealedHandlerOptions): ((request: Request) => Promise<Response>) => {
-    const specs = verifyEndpointSpecs(endpoints, {
-      ...(options.signature !== undefined ? { signature: options.signature } : {}),
-      ...(options.verifyKey !== undefined ? { verifyKey: options.verifyKey } : {}),
-      ...(options.keyId !== undefined ? { keyId: options.keyId } : {}),
-    });
+  "2 url auth basePath fetch headers waitEndOfQuery arrow authorize maxBodyBytes exposeUpstreamErrors signature verifyKey publicKey keyId timeoutMs headerTimeoutMs idleTimeoutMs logComment onRequest onResponse onError readonlyProfile cors cacheableGet",
+  (endpoints: readonly EndpointSpecInput[] | string, options: SealedHandlerOptions): ((request: Request) => Promise<Response>) => {
+    const rawSpecs = parseEndpointSpecsRaw(endpoints);
+    const sigPrep = prepareRuntimeSigVerifier(rawSpecs, options, "createSealedHandler()");
+    const specs = verifyEndpointSpecs(rawSpecs, sigPrep.hmacOptions);
+    const ensureVerified = sigPrep.ensureEd25519Verified;
     const baseUrl = validateBaseUrl(options.url);
     const doFetch = options.fetch ?? globalThis.fetch;
     if (typeof doFetch !== "function") fail("E-CAPABILITY", "No fetch implementation available.");
     const upstreamHeaders = options.headers !== undefined ? validateHeaders(options.headers, "createSealedHandler({ headers })") : undefined;
     const waitEndOfQuery = options.waitEndOfQuery === true;
+    const cacheableGet = options.cacheableGet;
+    if (
+      cacheableGet !== undefined &&
+      typeof cacheableGet !== "boolean" &&
+      cacheableGet !== "buffer" &&
+      cacheableGet !== "wait"
+    ) {
+      fail("E-TYPE", `createSealedHandler({ cacheableGet }) must be boolean, "buffer", or "wait", got ${String(cacheableGet)}.`);
+    }
+    const corsCfg = resolveCorsConfig(options.cors);
     if (options.readonlyProfile !== undefined && typeof options.readonlyProfile !== "boolean") {
       fail("E-TYPE", "createSealedHandler({ readonlyProfile }) must be a boolean.");
     }
@@ -2120,6 +2641,94 @@ export const createSealedHandler: (
       }
     };
 
+    const resolveAllowOrigin = (request: Request): string | undefined => {
+      if (!corsCfg) return undefined;
+      const reqOrigin = request.headers.get("origin");
+      const originRule = corsCfg.origin;
+      if (originRule === "*") return "*";
+      if (!reqOrigin || /[\r\n\0\s]/.test(reqOrigin)) return undefined;
+      if (typeof originRule === "string") {
+        return reqOrigin === originRule ? originRule : undefined;
+      }
+      if (originRule instanceof Set) {
+        return originRule.has(reqOrigin) ? reqOrigin : undefined;
+      }
+      try {
+        const res = originRule(reqOrigin, request);
+        if (res === true) return reqOrigin;
+        if (typeof res === "string" && res.length > 0 && !/[\r\n\0\s]/.test(res)) {
+          if (res === "*" && corsCfg.credentials) return undefined;
+          return res;
+        }
+      } catch {
+        return undefined;
+      }
+      return undefined;
+    };
+
+    const mergeVaryHeader = (headers: Headers, extraTokens: readonly string[]): void => {
+      const existing = headers.get("vary");
+      const parts = existing
+        ? existing
+            .split(",")
+            .map((t) => t.trim())
+            .filter(Boolean)
+        : [];
+      const seen = new Set(parts.map((p) => p.toLowerCase()));
+      for (const tok of extraTokens) {
+        if (!seen.has(tok.toLowerCase())) {
+          parts.push(tok);
+          seen.add(tok.toLowerCase());
+        }
+      }
+      if (parts.length > 0) headers.set("vary", parts.join(", "));
+    };
+
+    const buildCorsHeaders = (request: Request, isPreflight: boolean): Headers => {
+      const h = new Headers();
+      if (!corsCfg) return h;
+      const allowOrigin = resolveAllowOrigin(request);
+      if (allowOrigin !== undefined) {
+        h.set("access-control-allow-origin", allowOrigin);
+        if (corsCfg.credentials) h.set("access-control-allow-credentials", "true");
+      }
+      h.set("access-control-expose-headers", corsCfg.exposeHeadersCsv);
+      if (isPreflight) {
+        h.set("access-control-allow-methods", corsCfg.allowMethodsCsv);
+        h.set("access-control-allow-headers", corsCfg.allowHeadersCsv);
+        h.set("access-control-max-age", corsCfg.maxAgeStr);
+      }
+      mergeVaryHeader(h, ["Origin"]);
+      return h;
+    };
+
+    const finalizeHandlerResponse = (request: Request, res: Response, endpoint?: EndpointSpec): Response => {
+      if (!corsCfg && !endpoint) return res;
+      const applyTo = (h: Headers): void => {
+        if (endpoint) {
+          if (!h.has("x-chdf-endpoint")) h.set("x-chdf-endpoint", endpoint.alias);
+          if (!h.has("x-chdf-hash")) h.set("x-chdf-hash", endpoint.hash);
+        }
+        if (corsCfg) {
+          const allowOrigin = resolveAllowOrigin(request);
+          if (allowOrigin !== undefined) {
+            h.set("access-control-allow-origin", allowOrigin);
+            if (corsCfg.credentials) h.set("access-control-allow-credentials", "true");
+          }
+          h.set("access-control-expose-headers", corsCfg.exposeHeadersCsv);
+          mergeVaryHeader(h, ["Origin"]);
+        }
+      };
+      try {
+        applyTo(res.headers);
+        return res;
+      } catch {
+        const cloned = new Headers(res.headers);
+        applyTo(cloned);
+        return new Response(res.body, { status: res.status, statusText: res.statusText, headers: cloned });
+      }
+    };
+
     let basePath: string | undefined;
     if (options.basePath !== undefined) {
       const bp = nonEmptyStr(options.basePath, "basePath");
@@ -2132,7 +2741,7 @@ export const createSealedHandler: (
     const byRoute = new Map<string, EndpointSpec>();
     for (const ep of specs) byRoute.set(ep.route, ep);
 
-    return async (request: Request): Promise<Response> => {
+    const handleCore = async (request: Request, resHolder: { endpoint?: EndpointSpec }): Promise<Response> => {
       const method = request.method.toUpperCase();
       if (method !== "GET" && method !== "POST") {
         return jsonResponse(405, { code: "E-METHOD", message: `Method ${method} not allowed; use GET or POST.` }, { allow: "GET, POST" });
@@ -2156,6 +2765,7 @@ export const createSealedHandler: (
       if (!endpoint) {
         return jsonResponse(404, { code: "E-NAME", message: `Unknown sealed endpoint ${JSON.stringify(pathname)}.` });
       }
+      resHolder.endpoint = endpoint;
 
       const startMs = Date.now();
       const serverQueryId = nextQueryId();
@@ -2444,11 +3054,16 @@ export const createSealedHandler: (
           typeof rawTenant === "string" || typeof rawTenant === "number" || typeof rawTenant === "boolean"
             ? rawTenant
             : undefined;
+        const clientCommentHeader = request.headers.get("x-chdf-log-comment");
+        const safeClientComment = clientCommentHeader
+          ? clientCommentHeader.replace(/[\r\n\0]+/g, " ").trim().slice(0, 256)
+          : "";
         const commentObj: Record<string, unknown> = {
           chdf: "sealed",
           endpoint: endpoint.alias,
           hash: endpoint.hash,
           ...(safeTenant !== undefined ? { tenant: safeTenant } : {}),
+          ...(safeClientComment ? { clientComment: safeClientComment } : {}),
         };
         if (options.logComment !== undefined) {
           const custom =
@@ -2471,7 +3086,9 @@ export const createSealedHandler: (
       const buildAttemptSettings = (): { readonly settings: Record<string, string>; readonly injected: string[] } => {
         const settings: Record<string, string> = {};
         const injected: string[] = [];
-        if (waitEndOfQuery) settings["wait_end_of_query"] = "1";
+        if (waitEndOfQuery || (cacheableGet === "wait" && method === "GET")) {
+          settings["wait_end_of_query"] = "1";
+        }
         if (!blockedSettings.has("cancel_http_readonly_queries_on_client_close")) {
           settings["cancel_http_readonly_queries_on_client_close"] = "1";
           injected.push("cancel_http_readonly_queries_on_client_close");
@@ -2661,8 +3278,29 @@ export const createSealedHandler: (
         return jsonResponse(502, { code: "E-NETWORK", message: msg });
       }
 
-      // 4. Stream upstream ClickHouse response back cleanly with safe Cache-Control/Vary and sanitized errors.
+      // 4. Stream or safely cache-buffer upstream ClickHouse response with safe Cache-Control/Vary and sanitized errors.
       const isOk = chRes.status < 400 && chRes.headers.get("x-clickhouse-exception-code") === null;
+      const formatSanitizedUpstreamError = (errQid?: string | null, errExc?: string | null, retryAfter?: string | null): Response => {
+        const outStatus = chRes.status === 401 || chRes.status === 403 || chRes.status < 400 ? 502 : chRes.status;
+        const safeHeaders: Record<string, string> = {};
+        const cleanExc = errExc?.trim();
+        if (cleanExc && /^\d+$/.test(cleanExc)) safeHeaders["x-clickhouse-exception-code"] = cleanExc;
+        if (errQid) safeHeaders["x-clickhouse-query-id"] = errQid;
+        if (retryAfter && (outStatus === 429 || outStatus === 503)) safeHeaders["retry-after"] = retryAfter;
+        const errPayload = new ChdfError("E-SERVER", "Upstream query execution failed.", { httpStatus: outStatus });
+        emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: outStatus, durationMs: Date.now() - startMs, error: errPayload });
+        return jsonResponse(
+          outStatus,
+          {
+            code: "E-SERVER",
+            message: "Upstream query execution failed.",
+            ...(safeHeaders["x-clickhouse-exception-code"] ? { serverCode: Number(safeHeaders["x-clickhouse-exception-code"]) } : {}),
+            ...(errQid ? { queryId: errQid } : {}),
+          },
+          safeHeaders,
+        );
+      };
+
       if (!isOk && !exposeUpstreamErrors) {
         if (totalTimer !== undefined) clearTimeout(totalTimer);
         detachAbort();
@@ -2674,53 +3312,36 @@ export const createSealedHandler: (
         } else {
           try { await chRes.body?.cancel(); } catch { /* ignore */ }
         }
-        const outStatus = chRes.status === 401 || chRes.status === 403 || chRes.status < 400 ? 502 : chRes.status;
-        const safeHeaders: Record<string, string> = {};
-        const rawExcCode = chRes.headers.get("x-clickhouse-exception-code")?.trim();
-        if (rawExcCode && /^\d+$/.test(rawExcCode)) safeHeaders["x-clickhouse-exception-code"] = rawExcCode;
-        const rawQid = chRes.headers.get("x-clickhouse-query-id");
-        if (rawQid) safeHeaders["x-clickhouse-query-id"] = rawQid;
-        const retryAfter = chRes.headers.get("retry-after");
-        if (retryAfter && (outStatus === 429 || outStatus === 503)) safeHeaders["retry-after"] = retryAfter;
-        const errPayload = new ChdfError("E-SERVER", "Upstream query execution failed.", { httpStatus: outStatus });
-        emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: outStatus, durationMs: Date.now() - startMs, error: errPayload });
-        return jsonResponse(
-          outStatus,
-          {
-            code: "E-SERVER",
-            message: "Upstream query execution failed.",
-            ...(safeHeaders["x-clickhouse-exception-code"] ? { serverCode: Number(safeHeaders["x-clickhouse-exception-code"]) } : {}),
-            ...(rawQid ? { queryId: rawQid } : {}),
-          },
-          safeHeaders,
+        return formatSanitizedUpstreamError(
+          chRes.headers.get("x-clickhouse-query-id"),
+          chRes.headers.get("x-clickhouse-exception-code"),
+          chRes.headers.get("retry-after"),
         );
       }
 
-      const resHeaders = new Headers();
-      for (const h of FORWARD_CH_HEADERS) {
-        const v = chRes.headers.get(h);
-        if (v !== null) resHeaders.set(h, v);
-      }
-      if (isOk) {
-        resHeaders.set("content-type", chosenFormat === "ArrowStream" ? ARROW_MIME : "application/octet-stream");
-        resHeaders.set("x-clickhouse-format", chosenFormat);
-        const isCredentialed =
-          authorize !== undefined || request.headers.has("authorization") || request.headers.has("cookie");
-        const isBuffered = finalSettings["wait_end_of_query"] === "1" || finalSettings["http_wait_end_of_query"] === "1";
-        const canCache = method === "GET" && isBuffered && endpoint.cacheTtlSeconds !== undefined && endpoint.cacheTtlSeconds > 0;
-        if (canCache) {
-          resHeaders.set("cache-control", `${isCredentialed ? "private" : "public"}, max-age=${endpoint.cacheTtlSeconds}`);
-        } else {
-          resHeaders.set("cache-control", "no-store");
+      const ttl = endpoint.cacheTtlSeconds;
+      const hasTtl = ttl !== undefined && ttl > 0;
+      const wantBufferCache =
+        isOk && method === "GET" && hasTtl && (cacheableGet === true || cacheableGet === "buffer");
+      const isCredentialed =
+        authorize !== undefined || request.headers.has("authorization") || request.headers.has("cookie");
+      const serverBuffered = finalSettings["wait_end_of_query"] === "1" || finalSettings["http_wait_end_of_query"] === "1";
+
+      const buildOkHeaders = (canCache: boolean): Headers => {
+        const h = new Headers();
+        for (const name of FORWARD_CH_HEADERS) {
+          const v = chRes.headers.get(name);
+          if (v !== null) h.set(name, v);
         }
+        h.set("content-type", chosenFormat === "ArrowStream" ? ARROW_MIME : "application/octet-stream");
+        h.set("x-clickhouse-format", chosenFormat);
+        h.set("cache-control", canCache ? `${isCredentialed ? "private" : "public"}, max-age=${ttl}` : "no-store");
         const varyParts: string[] = [];
         if (allowArrow) varyParts.push("Accept");
         if (isCredentialed || canCache) varyParts.push("Authorization", "Cookie");
-        if (varyParts.length) resHeaders.set("vary", varyParts.join(", "));
-      } else {
-        resHeaders.set("content-type", chRes.headers.get("content-type") ?? "text/plain; charset=utf-8");
-        resHeaders.set("cache-control", "no-store");
-      }
+        if (varyParts.length) h.set("vary", varyParts.join(", "));
+        return h;
+      };
 
       const emitDone = (bytesCount: number, streamErr?: unknown): void => {
         if (!isOk || streamErr !== undefined) {
@@ -2748,6 +3369,121 @@ export const createSealedHandler: (
           });
         }
       };
+
+      // Handler-side buffering for cacheable GET (compatible with strict readonly=1 profiles):
+      // drains the full body and rejects mid-stream __exception__ blocks before returning HTTP 200.
+      if (wantBufferCache) {
+        let buf: Uint8Array;
+        let idleTimer: ReturnType<typeof setTimeout> | undefined;
+        let idleTimedOut = false;
+        const clearIdle = (): void => {
+          if (idleTimer !== undefined) {
+            clearTimeout(idleTimer);
+            idleTimer = undefined;
+          }
+        };
+        try {
+          if (!chRes.body) {
+            buf = new Uint8Array(await chRes.arrayBuffer());
+          } else {
+            const bReader = chRes.body.getReader();
+            const chunks: Uint8Array[] = [];
+            let doneRead = false;
+            try {
+              for (;;) {
+                if (upstreamCtrl.signal.aborted || timedOutMsg !== undefined) {
+                  throw timedOutMsg !== undefined
+                    ? new ChdfError("E-TIMEOUT", timedOutMsg)
+                    : new ChdfError("E-ABORTED", "Client request aborted.");
+                }
+                if (idleTimeoutMs !== undefined) {
+                  clearIdle();
+                  idleTimer = setTimeout(() => {
+                    idleTimedOut = true;
+                    timedOutMsg ??= `Upstream response body stalled for ${idleTimeoutMs}ms.`;
+                    fireKillQuery();
+                    const err = new ChdfError("E-TIMEOUT", timedOutMsg);
+                    upstreamCtrl.abort(err);
+                    void bReader.cancel(err).catch(() => {});
+                  }, idleTimeoutMs);
+                }
+                const { done, value } = await bReader.read();
+                clearIdle();
+                if (idleTimedOut || timedOutMsg !== undefined) {
+                  throw new ChdfError("E-TIMEOUT", timedOutMsg ?? "Upstream response timed out.");
+                }
+                if (upstreamCtrl.signal.aborted) {
+                  throw new ChdfError("E-ABORTED", "Client request aborted.");
+                }
+                if (done) {
+                  doneRead = true;
+                  break;
+                }
+                if (value && value.byteLength > 0) chunks.push(value);
+              }
+              buf = concatBytes(chunks);
+            } finally {
+              clearIdle();
+              if (!doneRead) {
+                try { await bReader.cancel(); } catch { /* ignore */ }
+              }
+              try { bReader.releaseLock(); } catch { /* ignore */ }
+            }
+          }
+        } catch (err) {
+          if (totalTimer !== undefined) clearTimeout(totalTimer);
+          detachAbort();
+          if (idleTimedOut || timedOutMsg || (err instanceof ChdfError && err.code === "E-TIMEOUT")) {
+            const timeoutErr = new ChdfError("E-TIMEOUT", timedOutMsg ?? (err as ChdfError).message);
+            emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 504, durationMs: Date.now() - startMs, error: timeoutErr });
+            return jsonResponse(504, { code: "E-TIMEOUT", message: timeoutErr.message });
+          }
+          if (abortedByClient) {
+            const abortErr = new ChdfError("E-ABORTED", "Client request aborted.");
+            emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 499, durationMs: Date.now() - startMs, error: abortErr });
+            return jsonResponse(499, { code: "E-ABORTED", message: abortErr.message });
+          }
+          emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 502, durationMs: Date.now() - startMs, error: err });
+          const msg = exposeUpstreamErrors
+            ? `Upstream ClickHouse request failed: ${err instanceof Error ? err.message : String(err)}`
+            : "Upstream query service unavailable.";
+          return jsonResponse(502, { code: "E-NETWORK", message: msg });
+        }
+
+        if (totalTimer !== undefined) clearTimeout(totalTimer);
+        detachAbort();
+
+        const excBlock = findExceptionBlock(buf, chRes.headers.get("x-clickhouse-exception-tag"));
+        if (excBlock) {
+          if (!exposeUpstreamErrors) {
+            return formatSanitizedUpstreamError(chRes.headers.get("x-clickhouse-query-id"), undefined, undefined);
+          }
+          const errPayload = new ChdfError("E-SERVER", excBlock.message, { httpStatus: 502 });
+          emitAudit(onError, { endpoint: endpoint.alias, hash: endpoint.hash, serverQueryId, method, status: 502, durationMs: Date.now() - startMs, bytes: buf.byteLength, error: errPayload });
+          return new Response(excBlock.message, {
+            status: 502,
+            headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+          });
+        }
+
+        const bufCopy = new Uint8Array(buf.byteLength);
+        bufCopy.set(buf);
+        const resHeaders = buildOkHeaders(true);
+        emitDone(bufCopy.byteLength);
+        return new Response(bufCopy, { status: chRes.status, headers: resHeaders });
+      }
+
+      const canCache = isOk && method === "GET" && hasTtl && cacheableGet !== false && serverBuffered;
+      const resHeaders = isOk ? buildOkHeaders(canCache) : (() => {
+        const h = new Headers();
+        for (const name of FORWARD_CH_HEADERS) {
+          const v = chRes.headers.get(name);
+          if (v !== null) h.set(name, v);
+        }
+        h.set("content-type", chRes.headers.get("content-type") ?? "text/plain; charset=utf-8");
+        h.set("cache-control", "no-store");
+        return h;
+      })();
 
       const rawBody = chRes.body;
       if (!rawBody || (prefetchedErr && (!prefetchedErr.reader || prefetchedErr.done))) {
@@ -2853,6 +3589,20 @@ export const createSealedHandler: (
         },
       });
       return new Response(wrappedStream, { status: chRes.status, headers: resHeaders });
+    };
+
+    return async (request: Request): Promise<Response> => {
+      if (ensureVerified) await ensureVerified();
+      const method = request.method.toUpperCase();
+      if (method === "OPTIONS") {
+        if (!corsCfg) {
+          return jsonResponse(405, { code: "E-METHOD", message: `Method ${method} not allowed; use GET or POST.` }, { allow: "GET, POST" });
+        }
+        return new Response(null, { status: 204, headers: buildCorsHeaders(request, true) });
+      }
+      const resHolder: { endpoint?: EndpointSpec } = {};
+      const res = await handleCore(request, resHolder);
+      return finalizeHandlerResponse(request, res, resHolder.endpoint);
     };
   },
 );
