@@ -17,7 +17,7 @@ import type { CausalCertificate, CausalFinding, Duration, FixedDuration, NodePat
 import type { Node } from "./expr.ts";
 import type { PlanNode } from "./plan.ts";
 import { NO_PROOF, meets, prove, type Proof } from "./evidence.ts";
-import { NONE, bounds, finalized, step, type Facts } from "./roles.ts";
+import { NONE, bounds, finalized, peelTemporal, step, type Facts } from "./roles.ts";
 import { sourceKey, type Col } from "./sql.ts";
 
 const RANKED = /^(rowNumber|rank|denseRank)$/;
@@ -42,10 +42,72 @@ function annotated<K extends keyof Roles>(facts: Facts, key: K): Roles[K] | unde
   return facts.inferred.has(key) ? undefined : facts.roles[key];
 }
 
-/** Bare column name (peeling `nanToNull`, matching `roles.ts`). */
-function colOf(node: Node | undefined): { readonly name: string; readonly side?: "left" | "right" } | undefined {
-  const inner = node?.kind === "unary" && node.op === "NAN_TO_NULL" ? node.arg : node;
-  return inner?.kind === "col" ? { name: inner.name, ...(inner.side ? { side: inner.side } : {}) } : undefined;
+const TEMPORAL_CAST = /^(?:Nullable\(|LowCardinality\()*(?:Date(?:32)?|DateTime(?:64)?(?:\([^)]*\))?)\)*$/;
+
+function unwrapTypeWrapper(text: string): string {
+  let s = text.trim();
+  for (;;) {
+    if (s.startsWith("Nullable(") && s.endsWith(")")) s = s.slice(9, -1).trim();
+    else if (s.startsWith("LowCardinality(") && s.endsWith(")")) s = s.slice(15, -1).trim();
+    else break;
+  }
+  return s;
+}
+
+function safeTemporalCastChain(fromRt: Col["rt"], castsOuterToInner: readonly string[]): boolean {
+  let kind = fromRt.kind;
+  let text = fromRt.text;
+  let precision = fromRt.precision ?? 0;
+  for (let i = castsOuterToInner.length - 1; i >= 0; i--) {
+    const to = unwrapTypeWrapper(castsOuterToInner[i]!);
+    if (kind === "any") {
+      if (!TEMPORAL_CAST.test(castsOuterToInner[i]!)) return false;
+      continue;
+    }
+    if (to === "Date") {
+      if (kind !== "date" || text !== "Date") return false;
+    } else if (to === "Date32") {
+      if (kind !== "date") return false;
+      text = "Date32";
+    } else if (to === "DateTime" || to.startsWith("DateTime(")) {
+      if (kind !== "time" || text.startsWith("DateTime64")) return false;
+      text = to;
+      precision = 0;
+    } else if (to.startsWith("DateTime64(")) {
+      const m = /^DateTime64\((\d+)/.exec(to);
+      if (!m || kind !== "time") return false;
+      const toPrec = Number(m[1]);
+      if (toPrec < precision) return false;
+      text = to;
+      precision = toPrec;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Bare column name (peeling `nanToNull` and safe temporal precision/nullability casts, matching `roles.ts`). */
+function colOf(
+  node: Node | undefined,
+  rtOf?: (ref: { readonly name: string; readonly side?: "left" | "right" }) => Col["rt"] | undefined,
+): { readonly name: string; readonly side?: "left" | "right" } | undefined {
+  let cur = node;
+  const casts: string[] = [];
+  while (cur) {
+    if (cur.kind === "unary" && cur.op === "NAN_TO_NULL") cur = cur.arg;
+    else if (cur.kind === "cast" && TEMPORAL_CAST.test(cur.to)) {
+      casts.push(cur.to);
+      cur = cur.arg;
+    } else break;
+  }
+  if (cur?.kind !== "col") return undefined;
+  const ref = { name: cur.name, ...(cur.side ? { side: cur.side } : {}) };
+  if (casts.length && rtOf) {
+    const fromRt = rtOf(ref);
+    if (fromRt && !safeTemporalCastChain(fromRt, casts)) return undefined;
+  }
+  return ref;
 }
 
 /** Fixed duration in nanoseconds, or undefined for calendar durations (not compared as fixed ns). */
@@ -54,11 +116,16 @@ function fixedNs(d: Duration | undefined): bigint | undefined {
 }
 
 /** Extract `col + d` (or bare `col`) on a given side, returning the column name and fixed shift in ns (0n for bare). */
-function shiftedCol(node: Node, side: "left" | "right", dir: "plus" | "minus"): { readonly name: string; readonly shiftNs: bigint } | undefined {
-  const bare = colOf(node);
+function shiftedCol(
+  node: Node,
+  side: "left" | "right",
+  dir: "plus" | "minus",
+  rtOf?: (ref: { readonly name: string; readonly side?: "left" | "right" }) => Col["rt"] | undefined,
+): { readonly name: string; readonly shiftNs: bigint } | undefined {
+  const bare = colOf(node, rtOf);
   if (bare && bare.side === side) return { name: bare.name, shiftNs: 0n };
   if (node.kind === "builtin" && node.name === dir && node.args.length === 1) {
-    const inner = colOf(node.args[0]);
+    const inner = colOf(node.args[0], rtOf);
     const ns = fixedNs(node.options.length);
     if (inner && inner.side === side && ns !== undefined) return { name: inner.name, shiftNs: ns };
   }
@@ -74,9 +141,15 @@ function provesJoinBound(
   rCol: string,
   offsetNs: bigint | undefined,
   lCol: string,
+  leftCols?: readonly Col[],
+  rightCols?: readonly Col[],
 ): boolean {
   if (offsetNs === 0n && rCol === lCol && node.on.includes(lCol)) return true;
   if (offsetNs === undefined) return false; // calendar offset requires explicit bucket-end / knownAt column
+  const rtOf = leftCols && rightCols
+    ? (ref: { readonly name: string; readonly side?: "left" | "right" }): Col["rt"] | undefined =>
+        (ref.side === "left" ? leftCols : rightCols).find((c) => c.name === ref.name)?.rt
+    : undefined;
   const todo: Node[] = [...node.where];
   while (todo.length) {
     const cur = todo.pop()!;
@@ -91,8 +164,8 @@ function provesJoinBound(
       : cur.op === "EQ" ? [[cur.lhs, cur.rhs], [cur.rhs, cur.lhs]]
       : [];
     for (const [rExpr, lExpr] of pairs) {
-      const r = shiftedCol(rExpr, "right", "plus");
-      const l = shiftedCol(lExpr, "left", "minus");
+      const r = shiftedCol(rExpr, "right", "plus", rtOf);
+      const l = shiftedCol(lExpr, "left", "minus", rtOf);
       if (r && l && r.name === rCol && l.name === lCol && r.shiftNs + l.shiftNs >= offsetNs) return true;
     }
   }
@@ -355,6 +428,7 @@ export function checkCausalPlan(
     report: (p: NodePath, v: number, r: string) => void = violate,
   ): void => {
     const timeline = timelineOf(inputState);
+    const rtOf = (ref: { readonly name: string }): Col["rt"] | undefined => inputState.cols.find((x) => x.name === ref.name)?.rt;
     const checkOrder = (
       first: { readonly expr: Node; readonly dir: "asc" | "desc" } | undefined,
       at: NodePath,
@@ -363,7 +437,7 @@ export function checkCausalPlan(
       nonTimeVerb: string,
       recordEventTime: boolean,
     ): boolean => {
-      const firstCol = colOf(first?.expr)?.name;
+      const firstCol = colOf(first?.expr, rtOf)?.name;
       if (first?.dir === "desc") { report(at, verb, descMsg); return false; }
       if (timeline.size > 0 && firstCol !== undefined && !timeline.has(firstCol)) {
         report(at, verb, `${label} ordered by ${quote(firstCol)} rather than the frame's time column ${nonTimeVerb} future rows.`);
@@ -392,7 +466,7 @@ export function checkCausalPlan(
       if (node.kind === "window") {
         const { scope } = node;
         if (scope.kind === "over") {
-          const byTimeCol = scope.by.map((b) => colOf(b)?.name).find((n): n is string => n !== undefined && timeline.has(n));
+          const byTimeCol = scope.by.map((b) => colOf(b, rtOf)?.name).find((n): n is string => n !== undefined && timeline.has(n));
           if (byTimeCol !== undefined && granularity === "time") {
             const et = annotated(inputState.facts, "eventTime");
             const ka = annotated(inputState.facts, "knownAt");
@@ -420,7 +494,7 @@ export function checkCausalPlan(
         } else if (scope.kind === "cum") {
           checkOrder(scope.orderBy[0], at, "cum()", "cum() over a descending order extends into future rows.", "can read", true);
         } else if (scope.frame.kind === "time") {
-          const onCol = colOf(scope.frame.on)?.name;
+          const onCol = colOf(scope.frame.on, rtOf)?.name;
           if (granularity === "sequence") {
             report(at, verb, 'roll({ window }) is a time-range frame that includes same-timestamp peers (S17); with granularity "sequence", use a row frame roll({ rows }) on a total order.');
           } else if (timeline.size > 0 && onCol !== undefined && !timeline.has(onCol)) {
@@ -478,7 +552,8 @@ export function checkCausalPlan(
   ): ColTaint | undefined => {
     const direct: CausalFinding[] = [];
     walkExpr(expr, path, verb, src, (p, v, r) => direct.push(makeFinding(p, v, r)));
-    if (preserveIdentity && direct.length === 0 && colOf(expr)?.name === outName) {
+    const rtOf = (ref: { readonly name: string }): Col["rt"] | undefined => src.cols.find((x) => x.name === ref.name)?.rt;
+    if (preserveIdentity && direct.length === 0 && colOf(expr, rtOf)?.name === outName) {
       return src.colTaint.get(outName);
     }
     const via: TaintVia[] = [];
@@ -597,7 +672,7 @@ export function checkCausalPlan(
         });
         const boundedCols = new Set(src.boundedCols);
         for (const col of src.cols) {
-          if (node.predicates.some((p) => bounds(p, col.name))) boundedCols.add(col.name);
+          if (node.predicates.some((p) => bounds(peelTemporal(p, (name, casts) => { const c = src.cols.find((x) => x.name === name); return c ? safeTemporalCastChain(c.rt, casts) : false; }), col.name))) boundedCols.add(col.name);
         }
         return { facts, proof, cols: src.cols, boundedCols, wholeSample: src.wholeSample, colTaint: src.colTaint, sortTaint: src.sortTaint };
       }
@@ -618,17 +693,18 @@ export function checkCausalPlan(
           if (next) colTaint.set(outName, next);
           else colTaint.delete(outName);
         });
+        const srcRtOf = (ref: { readonly name: string }): Col["rt"] | undefined => src.cols.find((x) => x.name === ref.name)?.rt;
         const boundedCols = new Set<string>();
         if (node.mode === "assign") {
           for (const c of src.boundedCols) boundedCols.add(c);
           for (const [name, e] of node.exprs) {
-            const inner = colOf(e)?.name;
+            const inner = colOf(e, srcRtOf)?.name;
             if (inner !== name) boundedCols.delete(name);
             if (inner !== undefined && src.boundedCols.has(inner)) boundedCols.add(name);
           }
         } else {
           for (const [name, e] of node.exprs) {
-            const inner = colOf(e)?.name;
+            const inner = colOf(e, srcRtOf)?.name;
             if (inner !== undefined && src.boundedCols.has(inner)) boundedCols.add(name);
           }
         }
@@ -701,8 +777,9 @@ export function checkCausalPlan(
           const next = evalColumnTaint(measName, e, [...path, "measures", i, 1], facts.verb, src, false);
           if (next) colTaint.set(measName, next);
         });
+        const srcRtOf = (ref: { readonly name: string }): Col["rt"] | undefined => src.cols.find((x) => x.name === ref.name)?.rt;
         // An un-bucketed aggregate that drops eventTime/knownAt from its group keys collapses the whole sample across time (Check 5).
-        const keyCols = new Set(node.keys.map(([, e]) => colOf(e)?.name).filter((n): n is string => n !== undefined));
+        const keyCols = new Set(node.keys.map(([, e]) => colOf(e, srcRtOf)?.name).filter((n): n is string => n !== undefined));
         const srcEt = annotated(src.facts, "eventTime");
         const srcKa = annotated(src.facts, "knownAt");
         const keepsTimeKey =
@@ -713,8 +790,14 @@ export function checkCausalPlan(
         const wholeSample = !keepsTimeKey;
         const boundedCols = new Set<string>();
         for (const [name, e] of node.keys) {
-          const inner = colOf(e)?.name;
+          const inner = colOf(e, srcRtOf)?.name;
           if (inner !== undefined && src.boundedCols.has(inner)) boundedCols.add(name);
+        }
+        for (const [name, e] of node.measures) {
+          if (e.kind === "agg" && e.kernel === "max" && !e.where) {
+            const inner = colOf(e.args[0], srcRtOf)?.name;
+            if (inner !== undefined && src.boundedCols.has(inner)) boundedCols.add(name);
+          }
         }
         return { facts, proof, cols: outCols, boundedCols, wholeSample, colTaint, sortTaint: NO_SORT_TAINT };
       }
@@ -758,7 +841,7 @@ export function checkCausalPlan(
         const rec = annotated(src.facts, "recordedAt");
         const colNames = new Set(src.cols.map((c) => c.name));
         let isBounded = false;
-        if (ka !== undefined && ka.offset === undefined && src.facts.bounded) {
+        if (ka !== undefined && ka.offset === undefined && src.boundedCols.has(ka.column)) {
           assume(`knownAt: ${quote(ka.column)} (bounded before latestBy)`);
           isBounded = true;
         } else if (explicitAsOf !== undefined && colNames.has(explicitAsOf) && src.boundedCols.has(explicitAsOf)) {
@@ -776,7 +859,7 @@ export function checkCausalPlan(
         }
         if (rec !== undefined) {
           const recBounded =
-            (rec.offset === undefined && src.facts.boundedRecorded) ||
+            (rec.offset === undefined && src.boundedCols.has(rec.column)) ||
             (explicitRecordedAsOf !== undefined && colNames.has(explicitRecordedAsOf) && src.boundedCols.has(explicitRecordedAsOf));
           if (vintagePolicy === "allowBackfill") {
             assume(`recordedAt: ${quote(rec.column)} (backfill permitted by vintagePolicy "allowBackfill")`);
@@ -971,7 +1054,7 @@ export function checkCausalPlan(
             }
           } else {
             const offsetNs = rKnownAt.offset === undefined ? 0n : fixedNs(rKnownAt.offset);
-            if (!provesJoinBound(node, rKnownAt.column, offsetNs, lAsOf)) {
+            if (!provesJoinBound(node, rKnownAt.column, offsetNs, lAsOf, left.cols, right.cols)) {
               joinReport(
                 path,
                 facts.verb,
@@ -1002,7 +1085,7 @@ export function checkCausalPlan(
                 true,
               );
             }
-          } else if (!provesJoinBound(node, rEventTime, lagNs, lAsOf)) {
+          } else if (!provesJoinBound(node, rEventTime, lagNs, lAsOf, left.cols, right.cols)) {
             joinReport(
               path,
               facts.verb,
@@ -1075,7 +1158,7 @@ export function checkCausalPlan(
               );
             } else {
               const recOffsetNs = rRecordedAt.offset === undefined ? 0n : fixedNs(rRecordedAt.offset);
-              if (!provesJoinBound(node, rRecordedAt.column, recOffsetNs, lRecAsOf)) {
+              if (!provesJoinBound(node, rRecordedAt.column, recOffsetNs, lRecAsOf, left.cols, right.cols)) {
                 joinReport(
                   path,
                   facts.verb,
@@ -1089,7 +1172,23 @@ export function checkCausalPlan(
           }
         }
 
-        const boundedCols = new Set(left.boundedCols);
+        let boundedCols: Set<string>;
+        if (node.kind === "join" && node.how === "full") {
+          boundedCols = new Set();
+        } else {
+          boundedCols = new Set(left.boundedCols);
+          if (node.kind === "join" && node.how === "inner") {
+            for (const c of right.boundedCols) {
+              boundedCols.add(onSet.has(c) ? c : taken(c) ? c + node.rightSuffix : c);
+            }
+          }
+          if (node.kind === "join" && node.knownAt && !(right.facts.roles.knownAt && !right.facts.roles.knownAt.offset && right.boundedCols.has(right.facts.roles.knownAt.column))) {
+            boundedCols.delete(node.knownAt[0]);
+          }
+          if (node.kind === "join" && node.recordedAt && !(right.facts.roles.recordedAt && !right.facts.roles.recordedAt.offset && right.boundedCols.has(right.facts.roles.recordedAt.column))) {
+            boundedCols.delete(node.recordedAt[0]);
+          }
+        }
         return { facts, proof, cols: outCols, boundedCols, wholeSample: left.wholeSample && right.wholeSample, colTaint, sortTaint: NO_SORT_TAINT };
       }
       case "union": {

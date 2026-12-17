@@ -119,23 +119,30 @@ test("§8.2 check 1 [fixture]: windows and ordered kernels do not read forward",
   assert.equal(descRank.checkCausal().ok, false);
 });
 
-test("§8.2 check 2 [fixture]: joined input's knownAt <= left.asOf, including across joins whose output drops knownAt (#187, #208)", () => {
-  // Backward asofJoin on [known_at, known_at] satisfies right.knownAt <= left.asOf.
+test("§8.2 check 2 [fixture]: joined input's knownAt <= left.asOf, including across joins whose output drops knownAt (#187, #208) and preserving across backward asofJoin (#525)", () => {
+  // Backward asofJoin on [known_at, known_at] satisfies right.knownAt <= left.asOf and preserves knownAt (#525).
   const goodAsof = trades.asofJoin(quotes, { on: "sym", time: ["known_at", "known_at"], tieBreak: "seq" });
-  // Output dropped knownAt (both sides had one), yet checkCausal reads knownAt at every node!
-  assert.equal(goodAsof.roles().roles.knownAt, undefined);
+  assert.deepEqual(goodAsof.roles().roles.knownAt, { column: "known_at" });
   const cGoodAsof = goodAsof.checkCausal();
   assert.equal(cGoodAsof.ok, true);
   assert.ok(cGoodAsof.assumptions.some((a) => a.includes('knownAt: "known_at"')));
 
-  // Backward asofJoin matching eventTime ["ts", "ts"] ignores right.knownAt -> violation!
+  // Multi-hop backward asofJoin keeps knownAt without needing explicit re-declaration or { asOf }.
+  const quotes2 = quotesBase.withRoles({ eventTime: "ts", knownAt: { column: "known_at" } });
+  const chainedAsof = goodAsof.asofJoin(quotes2, { on: "sym", time: ["known_at", "known_at"], tieBreak: "seq", suffix: "_q2" });
+  assert.deepEqual(chainedAsof.roles().roles.knownAt, { column: "known_at" });
+  assert.equal(chainedAsof.checkCausal().ok, true);
+
+  // Backward asofJoin matching eventTime ["ts", "ts"] ignores right.knownAt -> drops knownAt and reports violation!
   const badAsof = trades.asofJoin(quotes, { on: "sym", time: ["ts", "ts"], tieBreak: "seq" });
+  assert.equal(badAsof.roles().roles.knownAt, undefined);
   const cBadAsof = badAsof.checkCausal();
   assert.equal(cBadAsof.ok, false);
   assert.ok(cBadAsof.violations.some((v) => /right\.knownAt/.test(v.reason)));
 
-  // Regular join enforcing r.known_at <= l.known_at passes; without the predicate it fails.
+  // Regular join enforcing r.known_at <= l.known_at passes (and drops knownAt without knownAt: "later"); without the predicate it fails.
   const goodJoin = trades.join(quotes, { on: "sym", where: (l, r) => r.known_at.le(l.known_at) });
+  assert.equal(goodJoin.roles().roles.knownAt, undefined);
   assert.equal(goodJoin.checkCausal().ok, true);
 
   const badJoin = trades.join(quotes, { on: "sym" });
@@ -144,15 +151,14 @@ test("§8.2 check 2 [fixture]: joined input's knownAt <= left.asOf, including ac
   assert.ok(cBadJoin.violations.some((v) => /right\.knownAt <= left\.asOf/.test(v.reason)));
 
   // Chained join AFTER first join dropped knownAt (#187, #208): checkCausal still checks the second join!
-  const quotes2 = quotesBase.withRoles({ eventTime: "ts", knownAt: { column: "known_at" } });
-  const chainedBad = goodAsof.join(quotes2, { on: "sym", suffix: "_q2" });
+  const chainedBad = goodJoin.join(quotes2, { on: "sym", suffix: "_q2" });
   assert.equal(chainedBad.checkCausal().ok, false);
 
-  const chainedGood = goodAsof.join(quotes2, { on: "sym", where: (l, r) => r.known_at.le(l.known_at), suffix: "_q2" });
-  // Explicit asOf names the left decision time column since goodAsof dropped knownAt (eventTime is still "ts").
+  const chainedGood = goodJoin.join(quotes2, { on: "sym", where: (l, r) => r.known_at.le(l.known_at), suffix: "_q2" });
+  // Explicit asOf names the left decision time column since goodJoin dropped knownAt (eventTime is still "ts").
   assert.equal(chainedGood.checkCausal({ asOf: "known_at" }).ok, true);
   // Unknown asOf column raises E-NAME.
-  assert.equal(code(() => goodAsof.checkCausal({ asOf: "no_such_col" as never })), "E-NAME");
+  assert.equal(code(() => goodJoin.checkCausal({ asOf: "no_such_col" as never })), "E-NAME");
 });
 
 test("§8.2 check 3 [fixture]: every de-duplication (latestBy) is bounded by asOf / knownAt", () => {
@@ -885,3 +891,106 @@ test("R2, §8.2 [fixture]: argMax/argMin are causally transparent in groupBy, ro
   assert.ok(leakRes.violations.length >= 1);
 });
 
+test("L11, L12, L15, S20 [fixture]: filter-before-withRoles, multi-hop bitemporal asofJoin clock preservation, and safe temporal casts in where/filter pass checkCausal() and law.causal() (#525)", () => {
+  const rawTrades = tableRef("m", "raw_t", {
+    sym: t.String,
+    seq: t.UInt64,
+    ts: t.DateTime64(3, "UTC"),
+    ka_ts: t.DateTime("UTC"),
+    rec_ts: t.DateTime64(3, "UTC"),
+    px: t.Float64,
+  });
+  const quotes3 = tableRef("m", "q3", {
+    sym: t.String,
+    seq: t.UInt64,
+    ts: t.DateTime("UTC"),
+    q_ka: t.DateTime("UTC"),
+    q_rec: t.DateTime("UTC"),
+    bid: t.Float64,
+  }).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", knownAt: { column: "q_ka" }, recordedAt: { column: "q_rec" } });
+  const quotes6 = tableRef("m", "q6", {
+    sym: t.String,
+    seq: t.UInt64,
+    ts: t.DateTime64(6, "UTC"),
+    q2_ka: t.DateTime64(6, "UTC"),
+    q2_rec: t.DateTime64(6, "UTC"),
+    ask: t.Float64,
+  }).withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", knownAt: { column: "q2_ka" }, recordedAt: { column: "q2_rec" } });
+
+  // Seam 1: Filter-before-withRoles (including rename + temporal cast + latestBy) clears lookahead and does NOT poison downstream joins with collapsed: true.
+  const deduped = rawTrades
+    .filter((r) => [
+      r.ka_ts.cast(t.Nullable(t.DateTime64(3, "UTC"))).le("2026-01-01T12:00:00Z"),
+      r.rec_ts.le("2026-01-01T12:00:00Z"),
+    ])
+    .rename({ rec_ts: "rec" })
+    .withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "seq", knownAt: { column: "ka_ts" }, recordedAt: { column: "rec" } })
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.deepEqual(deduped.roles().roles.knownAt, { column: "ka_ts" });
+  assert.deepEqual(deduped.roles().roles.recordedAt, { column: "rec" });
+  assert.equal(deduped.checkCausal().ok, true);
+
+  // Seam 2: Multi-hop backward asofJoin preserves both knownAt and recordedAt across hops without losing clocks.
+  const hop1 = deduped.asofJoin(quotes3, {
+    on: "sym",
+    time: ["ka_ts", "q_ka"],
+    recordedAt: ["rec", "q_rec"],
+    tieBreak: "seq",
+  });
+  assert.deepEqual(hop1.roles().roles.knownAt, { column: "ka_ts" });
+  assert.deepEqual(hop1.roles().roles.recordedAt, { column: "rec" });
+
+  const hop2 = hop1.asofJoin(quotes6, {
+    on: "sym",
+    time: ["ka_ts", "q2_ka"],
+    recordedAt: ["rec", "q2_rec"],
+    tieBreak: "seq",
+    suffix: "_q2",
+  });
+  assert.deepEqual(hop2.roles().roles.knownAt, { column: "ka_ts" });
+  assert.deepEqual(hop2.roles().roles.recordedAt, { column: "rec" });
+  const cHop2 = hop2.expect(law.causal()).checkCausal();
+  assert.equal(cHop2.ok, true);
+  assert.equal(cHop2.violations.length, 0);
+
+  // Seam 3: Widening temporal .cast() inside join({ where }) passes provesJoinBound for both knownAt and recordedAt.
+  const castBound = deduped.join(quotes3, {
+    on: "sym",
+    where: (l, r) => [
+      r.q_ka.cast(t.DateTime64(3, "UTC")).le(l.ka_ts),
+      r.q_rec.cast(t.Nullable(t.DateTime64(3, "UTC"))).le(l.rec),
+    ],
+  });
+  assert.equal(castBound.checkCausal().ok, true);
+
+  // Precision-narrowing casts or time->date truncation must NOT satisfy causal proofs.
+  const narrowedBound = deduped.join(quotes6, {
+    on: "sym",
+    where: (l, r) => [
+      r.q2_ka.cast(t.DateTime("UTC")).le(l.ka_ts),
+      r.q2_rec.cast(t.DateTime64(3, "UTC")).le(l.rec),
+    ],
+  });
+  const cNarrow = narrowedBound.checkCausal();
+  assert.equal(cNarrow.ok, false);
+  assert.ok(cNarrow.violations.length >= 1);
+
+  // Joining with knownAt: "later" against an unbounded right clock clears boundedCols before latestBy (sync with roles.ts).
+  const unboundedQ = tableRef("m", "uq525", { sym: t.String, q_ka: t.DateTime("UTC") }).withRoles({ knownAt: { column: "q_ka" } });
+  const clearedByLater = rawTrades
+    .filter((r) => r.ka_ts.le("2026-01-01T12:00:00Z"))
+    .withRoles({ eventTime: "ts", knownAt: { column: "ka_ts" } })
+    .join(unboundedQ, { on: "sym", how: "inner", knownAt: "later", where: (l, r) => r.q_ka.le(l.ka_ts), suffix: "_uq" })
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.equal(clearedByLater.roles().roles.knownAt?.collapsed, true);
+  assert.equal(clearedByLater.checkCausal().ok, false);
+
+  // Narrowing temporal casts in assign() must not carry boundedCols into latestBy.
+  const narrowedAssign = rawTrades
+    .filter((r) => r.rec_ts.le("2026-01-01T12:00:00Z"))
+    .assign((r) => ({ bad_rec: r.rec_ts.cast(t.DateTime("UTC")) }))
+    .withRoles({ eventTime: "ts", knownAt: { column: "ka_ts" }, recordedAt: { column: "bad_rec" } })
+    .filter((r) => r.ka_ts.le("2026-01-01T12:00:00Z"))
+    .latestBy({ key: "sym", orderBy: ["ts", "seq"] });
+  assert.equal(narrowedAssign.checkCausal().ok, false);
+});

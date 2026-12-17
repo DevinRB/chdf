@@ -612,6 +612,31 @@ export const questions: readonly Question[] = [
         .expect(law.causal({ allowLookahead: ["next_duration_s", "hindsight_delta_s"] })),
   },
   {
+    id: "bitemporal-pr-ci-audit",
+    asks: "For pull requests updated by the query cutoff, what was the latest completed CI run before both the PR's update and record timestamps?",
+    // Exercises filter-before-withRoles(), temporal cast unwrapping, and dual-clock backward asofJoin preservation (#525, decision 0167).
+    frame: () =>
+      pulls
+        .filter((r) => [r.updated_at.cast(t.Nullable(t.DateTime64(3, "UTC"))).le(now())])
+        .withRoles({ eventTime: "updated_at", knownAt: { column: "updated_at" }, recordedAt: { column: "updated_at" } })
+        .latestBy({ key: "number", orderBy: ["updated_at", "number"] })
+        .asofJoin(
+          runs
+            .filter({ status: "completed" })
+            .withRoles({ eventTime: "created_at", knownAt: { column: "created_at" }, recordedAt: { column: "created_at" } }),
+          {
+            on: "head_sha",
+            time: ["updated_at", "created_at"],
+            recordedAt: ["updated_at", "created_at"],
+            tieBreak: "id",
+            suffix: "_run",
+          },
+        )
+        .expect(law.causal())
+        .select("number", "state", "created_at", "updated_at", "id", "workflow", "conclusion")
+        .sortBy("number"),
+  },
+  {
     id: "ci-daily-rollup",
     asks: "Across the daily CI rollup table, how many runs and total seconds has each workflow logged, and what was its slowest run?",
     // Reads SimpleAggregateFunction(sum, UInt64) and SimpleAggregateFunction(max, UInt32) columns through a catalog frame (#131, decision 0110).

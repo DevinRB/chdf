@@ -54,7 +54,7 @@ const NOT_BUILT: Readonly<Record<string, () => unknown>> = {};
 test("L12, L12/time [property]: generated role propagations match spec/data/verbs.json and report every dropped role once at the dropping verb", () => {
   const rows = [...verbs.verbs.map((row) => row.name), ...verbs.propagation.map((row) => row.name)];
   // The oracle was written against these words. When a cell of the table changes, update test/roles.ts first, then re-pin this hash.
-  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "31172f09f1f0f918221328be986aaa53", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
+  assert.equal(hashOf([...verbs.verbs, ...verbs.propagation].map((row) => [row.name, row.clocks, row.measures])), "e5d40ab096278dcfc3220dac0b69cc05", "spec/data/verbs.json role effects changed: update the oracle in test/roles.ts before re-pinning this hash");
 
   const reached: Record<string, number> = {};
   // What the cases held. Each is a way a rule can show, and a generator that stops reaching one fails below.
@@ -410,8 +410,16 @@ test("§8.1: join, union, limit, and latestBy propagate clocks, measures, dimens
   assert.deepEqual([folded.withRoles({ knownAt: { column: "t2" } }).roles().roles.knownAt, folded.withRoles({ knownAt: { column: "t3" } }).roles().roles.knownAt], [{ column: "t2", collapsed: true }, { column: "t3", collapsed: true }]);
   const plain = tableRef("m", "t", { k: t.String, at: t.DateTime64(3, "UTC") });
   assert.deepEqual(plain.latestBy({ key: "k", orderBy: "at" }).withRoles({ knownAt: { column: "at" } }).roles().roles, { knownAt: { column: "at", collapsed: true } });
-  // The filter holds the column that is `knownAt` where the filter stands: a role declared after it does not look back.
-  assert.deepEqual(plain.filter((r) => r.at.le("2026-01-01T00:00:00Z")).withRoles({ knownAt: { column: "at" } }).latestBy({ key: "k", orderBy: "at" }).roles().roles, { knownAt: { column: "at", collapsed: true } });
+  // A filter that holds a column BEFORE withRoles() propagates via boundedCols, so latestBy() preserves un-collapsed clocks and downstream joins stay un-poisoned (#525).
+  assert.deepEqual(plain.filter((r) => r.at.le("2026-01-01T00:00:00Z")).withRoles({ knownAt: { column: "at" } }).latestBy({ key: "k", orderBy: "at" }).roles().roles, { knownAt: { column: "at" } });
+  const biPlain = tableRef("m", "bi", { k: t.String, at: t.DateTime64(3, "UTC"), rec_ts: t.DateTime64(3, "UTC") });
+  const biDedup = biPlain
+    .filter((r) => [r.at.le("2026-01-01T00:00:00Z"), r.rec_ts.le("2026-01-01T00:00:00Z")])
+    .rename({ rec_ts: "rec" })
+    .withRoles({ knownAt: { column: "at" }, recordedAt: { column: "rec" } })
+    .latestBy({ key: "k", orderBy: ["at", "rec"] });
+  assert.deepEqual(biDedup.roles().roles, { knownAt: { column: "at" }, recordedAt: { column: "rec" } });
+  assert.equal(biDedup.join(plain.withRoles({ knownAt: { column: "at" }, recordedAt: { column: "at" } }), { on: "k", knownAt: "later", recordedAt: "later" }).roles().roles.recordedAt?.collapsed, undefined);
   assert.deepEqual(plain.withRoles({ knownAt: { column: "at" } }).filter((r) => r.at.le("2026-01-01T00:00:00Z")).latestBy({ key: "k", orderBy: "at" }).roles().roles, { knownAt: { column: "at" } });
   // A union of a folded frame and one that is not is folded.
   assert.deepEqual(left.union(left.latestBy({ key: "sym", orderBy: "ts" })).roles().roles.knownAt, { column: "t2", collapsed: true });
@@ -1163,7 +1171,14 @@ test("L12 [fixture]: (§8.1) Roles.recordedAt propagates through verbs, folds on
   assert.equal(refusal(() => l.join(noRecQ, { on: "sym", recordedAt: "later" }))?.code, "E-ROLE");
 
   const nullableLeft = l.assign((r: any) => ({ nr: r.t3.cast(t.Nullable(t.DateTime64(3, "UTC"))) })).withRoles({ recordedAt: { column: "nr" } });
-  assert.equal(refusal(() => nullableLeft.join(q, { on: "sym", recordedAt: "later" }))?.code, "E-TYPE");
+  const promotedNullable = nullableLeft.join(q, { on: "sym", recordedAt: "later" });
+  assert.deepEqual(promotedNullable.roles().roles.recordedAt, { column: "nr" });
+  assert.equal(promotedNullable.cols.find((c: any) => c.name === "nr")!.rt.nullable, true);
+  // Incompatible temporal kinds or differing timezones stay refused with E-TYPE.
+  const nyLeft = l.assign((r: any) => ({ ny: r.t3.cast(t.DateTime64(3, "America/New_York")) })).withRoles({ recordedAt: { column: "ny" } });
+  assert.equal(refusal(() => nyLeft.join(q, { on: "sym", recordedAt: "later" }))?.code, "E-TYPE");
+  const dateLeft = l.assign((r: any) => ({ d: r.ts.cast(t.Date) })).withRoles({ recordedAt: { column: "d" } });
+  assert.equal(refusal(() => dateLeft.join(q, { on: "sym", recordedAt: "later" }))?.code, "E-TYPE");
 
   // Reloaded plan via catalog.frame() matches builder roles.
   const built = l.join(q, { on: "sym", how: "left", recordedAt: "later", suffix: "_q" });
@@ -1235,5 +1250,74 @@ test("§8.1, L12 [fixture]: argMax/argMin admit additive, ratio, snapshot, and n
   assert.ok(droppedSnap.roles().dropped.some((d: { role: string; column?: string }) => d.role === "measures" && d.column === "bal"));
 });
 
+test("§8.1, L12, S15, S20 [fixture]: filter-before-withRoles propagation, multi-hop bitemporal asofJoin preservation, and compatible precision/nullability later promotion (#525)", () => {
+  // Filter-before-withRoles across rename/select/assign preserves un-collapsed clocks on latestBy and clears downstream join poison;
+  // filtering AFTER latestBy stays collapsed.
+  const plain = tableRef("m", "p525", {
+    sym: t.String,
+    seq: t.UInt64,
+    ts: t.DateTime("UTC"),
+    rec: t.DateTime64(3, "UTC"),
+  });
+  const okChain = plain
+    .filter((r) => [r.ts.le("2026-01-01T00:00:00Z"), r.rec.cast(t.Nullable(t.DateTime64(6, "UTC"))).le("2026-01-01T00:00:00Z")])
+    .select("sym", "seq", "ts", "rec")
+    .assign((r) => ({ alias_rec: r.rec.cast(t.DateTime64(6, "UTC")) }))
+    .withRoles({ eventTime: "ts", knownAt: { column: "ts" }, recordedAt: { column: "alias_rec" } })
+    .latestBy({ key: "sym", orderBy: "seq" });
+  assert.deepEqual(okChain.roles().roles.knownAt, { column: "ts" });
+  assert.deepEqual(okChain.roles().roles.recordedAt, { column: "alias_rec" });
 
+  const collapsedLate = plain
+    .latestBy({ key: "sym", orderBy: "seq" })
+    .filter((r) => r.ts.le("2026-01-01T00:00:00Z"))
+    .withRoles({ knownAt: { column: "ts" }, recordedAt: { column: "rec" } });
+  assert.equal(collapsedLate.roles().roles.knownAt?.collapsed, true);
+  assert.equal(collapsedLate.roles().roles.recordedAt?.collapsed, true);
 
+  // Backward asofJoin preserves both knownAt and recordedAt across multi-hop chains when enforcing right <= left;
+  // forward direction, event-time time pairs, right assumedLag, and cutoff-only recordedAt drop as before.
+  const lSide = tableRef("m", "l525", { sym: t.String, ts: t.DateTime("UTC"), ka: t.DateTime("UTC"), rec: t.DateTime64(3, "UTC") })
+    .withRoles({ eventTime: "ts", knownAt: { column: "ka" }, recordedAt: { column: "rec" } });
+  const rSide = tableRef("m", "r525", { sym: t.String, ts: t.DateTime("UTC"), r_ka: t.DateTime64(3, "UTC"), r_rec: t.DateTime64(6, "UTC") })
+    .withRoles({ eventTime: "ts", knownAt: { column: "r_ka" }, recordedAt: { column: "r_rec" } });
+
+  const keptBoth = lSide.asofJoin(rSide, { on: "sym", time: ["ka", "r_ka"], recordedAt: ["rec", "r_rec"], tieBreak: "unique" });
+  assert.deepEqual(keptBoth.roles().roles.knownAt, { column: "ka" });
+  assert.deepEqual(keptBoth.roles().roles.recordedAt, { column: "rec" });
+  assert.equal(keptBoth.roles().dropped.some((d: { role: string; column?: string }) => (d.role === "knownAt" && d.column === "ka") || (d.role === "recordedAt" && d.column === "rec")), false);
+
+  const keptByTimeRec = lSide
+    .withRoles({ recordedAt: { column: "ka" } })
+    .asofJoin(rSide.withRoles({ recordedAt: { column: "r_ka" } }), { on: "sym", time: ["ka", "r_ka"], tieBreak: "unique" });
+  assert.deepEqual(keptByTimeRec.roles().roles.recordedAt, { column: "ka" });
+
+  const fwdDropped = lSide.asofJoin(rSide, { on: "sym", time: ["ka", "r_ka"], direction: "forward", tieBreak: "unique" });
+  assert.equal(fwdDropped.roles().roles.knownAt, undefined);
+  assert.equal(fwdDropped.roles().roles.recordedAt, undefined);
+
+  const cutoffDropped = lSide.asofJoin(rSide, {
+    on: "sym",
+    time: ["ka", "r_ka"],
+    recordedAt: { right: "r_rec", cutoff: "2026-01-01T00:00:00Z" },
+    tieBreak: "unique",
+  });
+  assert.deepEqual(cutoffDropped.roles().roles.knownAt, { column: "ka" });
+  assert.equal(cutoffDropped.roles().roles.recordedAt, undefined);
+
+  const lagDropped = lSide.asofJoin(rSide.withRoles({ assumedLag: { kind: "fixed", ns: "300000000000" } }), { on: "sym", time: ["ka", "r_ka"], tieBreak: "unique" });
+  assert.equal(lagDropped.roles().roles.knownAt, undefined);
+
+  // Mixed compatible temporal precisions/nullability in join({ knownAt: "later", recordedAt: "later" }):
+  const mixedDt = lSide.join(rSide, { on: "sym", knownAt: "later", recordedAt: "later", suffix: "_r" });
+  assert.deepEqual(mixedDt.roles().roles.knownAt, { column: "ka" });
+  assert.deepEqual(mixedDt.roles().roles.recordedAt, { column: "rec" });
+  assert.equal(mixedDt.info().fields.find((f) => f.name === "ka")!.typeText, "DateTime64(3, 'UTC')");
+  assert.equal(mixedDt.info().fields.find((f) => f.name === "rec")!.typeText, "DateTime64(6, 'UTC')");
+
+  const lDate = tableRef("m", "ld525", { sym: t.String, d: t.Date }).withRoles({ knownAt: { column: "d" } });
+  const rDate32 = tableRef("m", "rd525", { sym: t.String, d: t.Nullable(t.Date32) }).withRoles({ knownAt: { column: "d" } });
+  const mixedDate = lDate.join(rDate32, { on: "sym", knownAt: "later", suffix: "_r" });
+  assert.equal(mixedDate.info().fields.find((f) => f.name === "d")!.typeText, "Nullable(Date32)");
+  assert.equal(mixedDate.info().fields.find((f) => f.name === "d")!.nullable, true);
+});

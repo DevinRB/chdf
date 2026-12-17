@@ -86,7 +86,7 @@ export type Step =
   | { readonly verb: "agg"; readonly measures: readonly Reduction[] }
   | { readonly verb: "resample"; readonly on: string; readonly every: BucketStep; readonly label: "left" | "right"; readonly by: readonly string[]; readonly measures: readonly Reduction[] }
   | { readonly verb: "join"; readonly how: "inner" | "left" | "full" | "semi" | "anti"; readonly expect: "1:1" | "m:1" | "1:m" | "m:m"; readonly on: readonly string[]; readonly suffix: string; readonly knownAt?: true; readonly recordedAt?: true }
-  | { readonly verb: "asofJoin"; readonly how: "left" | "inner"; readonly on: readonly string[]; readonly suffix: string }
+  | { readonly verb: "asofJoin"; readonly how: "left" | "inner"; readonly on: readonly string[]; readonly suffix: string; readonly time?: readonly [string, string]; readonly direction?: "backward" | "forward"; readonly recordedAt?: readonly [string, string] }
   | { readonly verb: "union"; readonly others: readonly Roles[] }
   | { readonly verb: "latestBy"; readonly key: readonly string[]; readonly orderBy: readonly string[] }
   | { readonly verb: "pipe"; readonly inner: Step }
@@ -172,7 +172,7 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
     case "agg": return f.agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
     case "resample": return f.resample(step.every, { on: step.on, ...(step.by.length ? { by: step.by } : {}), tz: "UTC", label: step.label }).agg((r: Row) => Object.fromEntries(step.measures.map((m) => [m.name, reduction(r, m)])));
     case "join": return f.join(quotes, { on: step.on, how: step.how, expect: step.expect, suffix: step.suffix, ...(step.knownAt ? { knownAt: "later" as const } : {}), ...(step.recordedAt ? { recordedAt: "later" as const } : {}) });
-    case "asofJoin": return f.asofJoin(quotes, { on: step.on, time: ["ts", "ts"], how: step.how, tieBreak: "unique", suffix: step.suffix });
+    case "asofJoin": return f.asofJoin(quotes, { on: step.on, time: step.time ?? ["ts", "ts"], ...(step.direction ? { direction: step.direction } : {}), ...(step.recordedAt ? { recordedAt: step.recordedAt } : {}), how: step.how, tieBreak: "unique", suffix: step.suffix });
     // The other inputs are the first table again, with the columns this frame has, and roles of their own.
     case "union": return f.union(...step.others.map((roles) => (Object.keys(roles).length ? (base as any).withRoles(roles) : base)));
     case "latestBy": return f.latestBy({ key: step.key, orderBy: step.orderBy });
@@ -206,6 +206,8 @@ export interface Model {
   readonly boundedRecorded: boolean;
   /** A pick of the latest row folded revisions along `recordedAt` without an upper bound on it. */
   readonly foldedRecorded: boolean;
+  /** Columns upper-bounded by upstream filters. */
+  readonly boundedCols: ReadonlySet<string>;
   /** Where the frame is on its chain, the scan being 0. */
   readonly verb: number;
   /** Every drop so far: the role, its column, the verb. */
@@ -279,7 +281,7 @@ function over(claims: readonly Claim[], more: readonly Claim[]): Claim[] {
 export function scanned(roles: TableRoles): Model {
   const folded = [roles.inferred, roles.annotated].some((said) => said.knownAt?.collapsed === true);
   const foldedRecorded = [roles.inferred, roles.annotated].some((said) => said.recordedAt?.collapsed === true);
-  return { claims: over(claimsOf(roles.inferred, true), claimsOf(roles.annotated, false)), bounded: false, folded, boundedRecorded: false, foldedRecorded, verb: 0, dropped: [] };
+  return { claims: over(claimsOf(roles.inferred, true), claimsOf(roles.annotated, false)), bounded: false, folded, boundedRecorded: false, foldedRecorded, boundedCols: new Set(), verb: 0, dropped: [] };
 }
 
 /** What a step did, as the oracle expects it: the model after it, or the refusal. */
@@ -330,6 +332,7 @@ function next(
   folded = m.folded,
   boundedRecorded = m.boundedRecorded,
   foldedRecorded = m.foldedRecorded,
+  boundedCols: ReadonlySet<string> = m.boundedCols,
 ): Outcome {
   const verb = m.verb + 1;
   // The column of a claim that names one alone, or of a measure or a dimension, is reported. Which column of several went is the implementation's to say.
@@ -343,6 +346,7 @@ function next(
       folded,
       boundedRecorded: boundedRecorded && recClaim !== undefined && !hasOffset(recClaim),
       foldedRecorded,
+      boundedCols,
       verb,
       dropped: [...m.dropped, ...dropped],
     },
@@ -356,7 +360,8 @@ const losing = (
   folded = m.folded,
   boundedRecorded = m.boundedRecorded,
   foldedRecorded = m.foldedRecorded,
-): Outcome => next(m, m.claims.filter((claim) => !goes(claim)), m.claims.filter(goes), bounded, folded, boundedRecorded, foldedRecorded);
+  boundedCols: ReadonlySet<string> = m.boundedCols,
+): Outcome => next(m, m.claims.filter((claim) => !goes(claim)), m.claims.filter(goes), bounded, folded, boundedRecorded, foldedRecorded, boundedCols);
 
 const measureOf = (m: Model, column: string): { m: Measure; inferred: boolean } | undefined => {
   const claim = m.claims.find((one) => one.role === "measures" && one.column === column);
@@ -382,7 +387,12 @@ function projected(m: Model, exprs: readonly (readonly [string, Value])[], selec
   const { kept, lost } = through(m, to);
   // A column that was a measure and is one again, the same, lost nothing.
   const again = (claim: Claim): boolean => claim.role === "measures" && sums.some((sum) => sum.column === claim.column && JSON.stringify(canon(sum.say(sum.names))) === JSON.stringify(canon(claim.say(claim.names))));
-  return next(m, over(kept, sums), lost.filter((claim) => !again(claim)));
+  const nextBounded = new Set<string>();
+  for (const col of m.boundedCols) {
+    const mapped = to(col);
+    if (mapped !== undefined) nextBounded.add(mapped);
+  }
+  return next(m, over(kept, sums), lost.filter((claim) => !again(claim)), m.bounded, m.folded, m.boundedRecorded, m.foldedRecorded, nextBounded);
 }
 
 /** An aggregation by `keys`, each a column of the frame: `groupBy().agg()`, `agg`, and `resample().agg()` (spec §8.1, decision 0085). */
@@ -438,7 +448,11 @@ function aggregated(m: Model, keys: readonly string[], measures: readonly Reduct
     }
     finalKept = over(finalKept, bucketClaims);
   }
-  return next(m, finalKept, [...lost, ...kept.filter(gone), ...measuresLost]);
+  const nextBounded = new Set<string>();
+  for (const col of m.boundedCols) {
+    if (key(col)) nextBounded.add(col);
+  }
+  return next(m, finalKept, [...lost, ...kept.filter(gone), ...measuresLost], m.bounded, m.folded, m.boundedRecorded, m.foldedRecorded, nextBounded);
 }
 
 /**
@@ -470,6 +484,32 @@ function joined(m: Model, right: Model, step: Extract<Step, { verb: "join" | "as
   const leftRec = m.claims.find((claim) => claim.role === "recordedAt");
   const rightRec = right.claims.find((claim) => claim.role === "recordedAt");
   if (recLater && (none || step.how === "full" || !leftRec || !rightRec || hasOffset(leftRec) || hasOffset(rightRec))) return { error: "E-ROLE" };
+  const rightLag = right.claims.find((claim) => claim.role === "assumedLag");
+  const asofTime = step.verb === "asofJoin" ? (step.time ?? (["ts", "ts"] as const)) : undefined;
+  const asofDir = step.verb === "asofJoin" ? (step.direction ?? "backward") : undefined;
+  const asofKeepKnownAt =
+    asof &&
+    asofDir === "backward" &&
+    !rightLag &&
+    leftKnown !== undefined &&
+    !hasOffset(leftKnown) &&
+    rightKnown !== undefined &&
+    !hasOffset(rightKnown) &&
+    asofTime![0] === leftKnown.names[0] &&
+    asofTime![1] === rightKnown.names[0];
+  const asofKeepRecordedAt =
+    asof &&
+    leftRec !== undefined &&
+    !hasOffset(leftRec) &&
+    rightRec !== undefined &&
+    !hasOffset(rightRec) &&
+    ((step.verb === "asofJoin" &&
+      step.recordedAt !== undefined &&
+      step.recordedAt[0] === leftRec.names[0] &&
+      step.recordedAt[1] === rightRec.names[0]) ||
+      (asofDir === "backward" &&
+        asofTime![0] === leftRec.names[0] &&
+        asofTime![1] === rightRec.names[0]));
   const has = (model: Model, role: Key): boolean => model.claims.some((claim) => claim.role === role);
   const expect = step.verb === "join" ? step.expect : undefined;
   // A join can repeat a left row unless it gives it one match at most, and a right row unless one left row at most meets it.
@@ -519,14 +559,14 @@ function joined(m: Model, right: Model, step: Extract<Step, { verb: "join" | "as
         else lost.push(lc ?? rc!);
       }
     }
-    return next(m, kept, lost, m.bounded && right.bounded, m.folded || right.folded, m.boundedRecorded && right.boundedRecorded, m.foldedRecorded || right.foldedRecorded);
+    return next(m, kept, lost, m.bounded && right.bounded, m.folded || right.folded, m.boundedRecorded && right.boundedRecorded, m.foldedRecorded || right.foldedRecorded, new Set());
   }
   const append = !asof && (step.how === "inner" || step.how === "semi") && has(m, "appendOnly") && has(right, "appendOnly");
   // A row is known when both halves are, and a row of a semi join when a match is: no column says when. An anti join's rows have nothing beside them.
   // When a row is known: its `knownAt`, or the `assumedLag` that stands in for one. Where both sides say, the joined row is known at the later.
   const knows = (model: Model): boolean => has(model, "knownAt") || has(model, "assumedLag");
-  const known = (claim: Claim): boolean => (claim.role === "knownAt" || claim.role === "assumedLag") && knows(right) && step.how !== "anti" && !(later && claim.role === "knownAt");
-  const recorded = (claim: Claim): boolean => claim.role === "recordedAt" && has(right, "recordedAt") && step.how !== "anti" && !recLater;
+  const known = (claim: Claim): boolean => (claim.role === "knownAt" || claim.role === "assumedLag") && knows(right) && step.how !== "anti" && !((later || asofKeepKnownAt) && claim.role === "knownAt");
+  const recorded = (claim: Claim): boolean => claim.role === "recordedAt" && has(right, "recordedAt") && step.how !== "anti" && !recLater && !asofKeepRecordedAt;
   // A row of the right side that arrives adds to the rows of any event time or changes them: no join keeps `lateness`.
   const goes = (claim: Claim): boolean => known(claim) || recorded(claim) || claim.role === "lateness" || (TELL_APART.includes(claim.role) && repeats) || (claim.role === "appendOnly" && !append) || counted(claim, repeats);
   // The right side's columns as the join names them (S9): one the left has too takes the suffix. A key is the left side's column, with the left side's roles.
@@ -536,6 +576,18 @@ function joined(m: Model, right: Model, step: Extract<Step, { verb: "join" | "as
   // The right side's clocks are lost, each reported, and `appendOnly` once for the two sides.
   const clocks = right.claims.filter((claim) => claim.role !== "measures" && claim.role !== "dimensions" && claim.role !== "appendOnly");
   const appendLost = !append && !has(m, "appendOnly") ? right.claims.filter((claim) => claim.role === "appendOnly") : [];
+  const nextBounded = new Set<string>(m.boundedCols);
+  if (!asof && step.how === "inner") {
+    for (const c of right.boundedCols) {
+      nextBounded.add(step.on.includes(c) ? c : leftColumns.includes(c) ? c + step.suffix : c);
+    }
+  }
+  if (later && !right.bounded && !(rightKnown && !hasOffset(rightKnown) && right.boundedCols.has(rightKnown.names[0]!))) {
+    nextBounded.delete(leftKnown!.names[0]!);
+  }
+  if (recLater && !right.boundedRecorded && !(rightRec && !hasOffset(rightRec) && right.boundedCols.has(rightRec.names[0]!))) {
+    nextBounded.delete(leftRec!.names[0]!);
+  }
   // What either side folded is folded in what is joined of them.
   return next(
     m,
@@ -545,6 +597,7 @@ function joined(m: Model, right: Model, step: Extract<Step, { verb: "join" | "as
     m.folded || right.folded,
     m.boundedRecorded && (!recLater || right.boundedRecorded),
     m.foldedRecorded || right.foldedRecorded,
+    nextBounded,
   );
 }
 
@@ -564,6 +617,10 @@ function united(m: Model, others: readonly Model[]): Outcome {
     else kept.push({ ...claim, inferred: inputs.every((input) => input.claims.find((other) => sameClaim(other, claim))!.inferred) });
   }
   const settled = through({ claims: kept }, (column) => column);
+  const nextBounded = new Set<string>();
+  for (const c of m.boundedCols) {
+    if (inputs.every((inp) => inp.boundedCols.has(c))) nextBounded.add(c);
+  }
   return next(
     m,
     settled.kept,
@@ -572,6 +629,7 @@ function united(m: Model, others: readonly Model[]): Outcome {
     inputs.some((input) => input.folded),
     inputs.every((input) => input.boundedRecorded),
     inputs.some((input) => input.foldedRecorded),
+    nextBounded,
   );
 }
 
@@ -593,15 +651,20 @@ function declared(m: Model, roles: Roles): Outcome {
   const kept = over(m.claims.filter((claim) => !stale(claim)), more);
   if (!kept.some((claim) => claim.role === "eventTime") && kept.some((claim) => ABOUT_TIME.includes(claim.role))) return { error: "E-TYPE" };
   if (!kept.some((claim) => claim.role === "entityKeys") && kept.some((claim) => claim.role === "uniqueKeys")) return { error: "E-TYPE" };
+  const knownAfter = kept.find((c) => c.role === "knownAt");
+  const recAfter = kept.find((c) => c.role === "recordedAt");
   // A declaration can say that a frame is folded, and cannot say that a folded one is not.
   return next(
     m,
     kept,
     m.claims.filter(stale),
-    m.bounded && names(kept, "knownAt") === names(m.claims, "knownAt") && !hasOffset(kept.find((c) => c.role === "knownAt")),
+    (m.bounded && names(kept, "knownAt") === names(m.claims, "knownAt") && !hasOffset(knownAfter)) ||
+      (knownAfter !== undefined && !hasOffset(knownAfter) && m.boundedCols.has(knownAfter.names[0]!)),
     m.folded || roles.knownAt?.collapsed === true,
-    m.boundedRecorded && names(kept, "recordedAt") === names(m.claims, "recordedAt") && !hasOffset(kept.find((c) => c.role === "recordedAt")),
+    (m.boundedRecorded && names(kept, "recordedAt") === names(m.claims, "recordedAt") && !hasOffset(recAfter)) ||
+      (recAfter !== undefined && !hasOffset(recAfter) && m.boundedCols.has(recAfter.names[0]!)),
     m.foldedRecorded || roles.recordedAt?.collapsed === true,
+    m.boundedCols,
   );
 }
 
@@ -626,7 +689,9 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
   const eventTime = m.claims.find((claim) => claim.role === "eventTime")?.names[0];
   switch (step.verb) {
     // Kept for columns that remain. A filter that holds `knownAt`/`recordedAt` (without bucket offset) to an instant is remembered for `latestBy`.
-    case "filter":
+    case "filter": {
+      const nextBounded = new Set(m.boundedCols);
+      if (BOUNDING.includes(step.hold)) nextBounded.add(step.on);
       return next(
         m,
         m.claims,
@@ -635,21 +700,25 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
         m.folded,
         m.boundedRecorded || (rec === step.on && BOUNDING.includes(step.hold)),
         m.foldedRecorded,
+        nextBounded,
       );
+    }
     // The filter `now − back ≤ t < now`, on the column given or else on the event time, which it needs. Holds `knownAt`/`recordedAt` when matched.
     case "last": {
       const on = step.on ?? eventTime;
-      return on === undefined
-        ? { error: "E-TYPE" }
-        : next(
-            m,
-            m.claims,
-            [],
-            m.bounded || (known !== undefined && known === on),
-            m.folded,
-            m.boundedRecorded || (rec !== undefined && rec === on),
-            m.foldedRecorded,
-          );
+      if (on === undefined) return { error: "E-TYPE" };
+      const nextBounded = new Set(m.boundedCols);
+      nextBounded.add(on);
+      return next(
+        m,
+        m.claims,
+        [],
+        m.bounded || (known !== undefined && known === on),
+        m.folded,
+        m.boundedRecorded || (rec !== undefined && rec === on),
+        m.foldedRecorded,
+        nextBounded,
+      );
     }
     case "sortBy":
       return same(m);
@@ -667,6 +736,7 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
           folded: true,
           boundedRecorded: m.boundedRecorded && recAfter !== undefined && !hasOffset(recAfter),
           foldedRecorded: true,
+          boundedCols: m.boundedCols,
           verb: m.verb,
           dropped: [...m.dropped, ...dropped],
         },
@@ -689,7 +759,8 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
       return losing(m, (claim) => measureIn(claim)?.kind === "additive");
     case "select": {
       const { kept, lost } = through(m, (column) => (step.names.includes(column) ? column : undefined));
-      return next(m, kept, lost);
+      const nextBounded = new Set([...m.boundedCols].filter((c) => step.names.includes(c)));
+      return next(m, kept, lost, m.bounded, m.folded, m.boundedRecorded, m.foldedRecorded, nextBounded);
     }
     case "selectAs": return projected(m, step.exprs, true);
     case "assign": return projected(m, step.exprs, false);
@@ -697,15 +768,19 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
       const target = step.as ?? step.column;
       const { kept, lost } = through(m, (column) => (column === target ? undefined : column));
       const goes = (claim: Claim): boolean => TELL_APART.includes(claim.role) || measureIn(claim)?.kind === "additive";
-      return next(m, kept.filter((claim) => !goes(claim)), [...lost, ...kept.filter(goes)]);
+      const nextBounded = new Set(m.boundedCols);
+      nextBounded.delete(target);
+      return next(m, kept.filter((claim) => !goes(claim)), [...lost, ...kept.filter(goes)], m.bounded, m.folded, m.boundedRecorded, m.foldedRecorded, nextBounded);
     }
     case "drop": {
       const { kept, lost } = through(m, (column) => (step.names.includes(column) ? undefined : column));
-      return next(m, kept, lost);
+      const nextBounded = new Set([...m.boundedCols].filter((c) => !step.names.includes(c)));
+      return next(m, kept, lost, m.bounded, m.folded, m.boundedRecorded, m.foldedRecorded, nextBounded);
     }
     case "rename": {
       const { kept, lost } = through(m, (column) => step.pairs.find(([from]) => from === column)?.[1] ?? column);
-      return next(m, kept, lost);
+      const nextBounded = new Set([...m.boundedCols].map((c) => step.pairs.find(([from]) => from === c)?.[1] ?? c));
+      return next(m, kept, lost, m.bounded, m.folded, m.boundedRecorded, m.foldedRecorded, nextBounded);
     }
     case "groupBy": return aggregated(m, step.keys, step.measures);
     case "agg": return aggregated(m, [], step.measures);
@@ -1021,8 +1096,19 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       };
     }
     case "limitBy": return { verb, by: some(names, 2) };
-    case "join": return { verb, how: pick(arrays.length ? (["inner", "left", "semi", "anti"] as const) : (["inner", "left", "full", "semi", "anti"] as const)), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q", ...(next() < 0.72 ? { knownAt: true as const } : {}), ...(next() < (recorded !== undefined ? 0.65 : 0.12) ? { recordedAt: true as const } : {}) };
-    case "asofJoin": return { verb, how: pick(["left", "inner"] as const), on: ["sym"], suffix: "_q" };
+    case "join": return { verb, how: pick(arrays.length ? (known !== undefined ? (["inner", "left", "inner", "left", "semi", "anti"] as const) : (["inner", "left", "semi", "anti"] as const)) : (known !== undefined ? (["inner", "left", "inner", "left", "full", "semi", "anti"] as const) : (["inner", "left", "full", "semi", "anti"] as const))), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q", ...(next() < (known !== undefined ? 0.85 : 0.25) ? { knownAt: true as const } : {}), ...(next() < (recorded !== undefined ? 0.45 : 0.15) ? { recordedAt: true as const } : {}) };
+    case "asofJoin": {
+      const timePairs = known !== undefined ? ([known, pick(["ts", "t2"])] as const) : undefined;
+      const recPairs = recorded !== undefined ? ([recorded, pick(["ts", "t2"])] as const) : undefined;
+      return {
+        verb,
+        how: pick(["left", "inner"] as const),
+        on: ["sym"],
+        suffix: "_q",
+        ...(timePairs && next() < 0.5 ? { time: timePairs, direction: pick(["backward", "backward", "backward", "forward"] as const) } : {}),
+        ...(recPairs && next() < 0.5 ? { recordedAt: recPairs } : {}),
+      };
+    }
     // The other inputs: the table as it is, the table with its revisions folded, and the table with roles of its own.
     case "union": return { verb, others: Array.from({ length: 1 + Math.floor(next() * 2) }, () => (next() < 0.25 ? {} : !plain && known !== undefined && next() < 0.25 ? { knownAt: { column: known, collapsed: true as const } } : !plain && recorded !== undefined && next() < 0.25 ? { recordedAt: { column: recorded, collapsed: true as const } } : drawDeclared(next, kinds, model, 0.5, plain))) };
     case "latestBy": return { verb, key: some(names, 2), orderBy: some(names, 2) };
@@ -1118,6 +1204,26 @@ function scripted(next: () => number, trades: TableRoles, quotes: TableRoles): P
     const folded: TableRoles = quotes.annotated.knownAt?.collapsed ? quotes : { inferred: quotes.inferred, annotated: { ...quotes.annotated, knownAt: { column: "t2", collapsed: true } } };
     const join: Step = { verb: "join", how: pick(["inner", "left", "semi", "anti"] as const), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: ["sym"], suffix: "_q" };
     return { quotes: folded, steps: [join, declared] };
+  }
+  if (roll < 0.195) {
+    const col = pick(["t2", "t3"]);
+    const hold = pick(BOUNDING);
+    const rename = next() < 0.5 ? [{ verb: "rename" as const, pairs: [[col, "kcol"] as const] }] : [];
+    const target = rename.length ? "kcol" : col;
+    return {
+      trades: { inferred: {}, annotated: {} },
+      steps: [{ verb: "filter", on: col, hold }, ...rename, { verb: "withRoles", roles: { knownAt: { column: target }, recordedAt: { column: target } } }, latest],
+    };
+  }
+  if (roll < 0.21 && known !== undefined) {
+    const lRec = (trades.annotated.recordedAt ?? trades.inferred.recordedAt)?.column ?? known;
+    const rKnown = (quotes.annotated.knownAt ?? quotes.inferred.knownAt)?.column ?? "t2";
+    const rRec = (quotes.annotated.recordedAt ?? quotes.inferred.recordedAt)?.column ?? "t2";
+    return {
+      trades: { inferred: trades.inferred, annotated: { ...trades.annotated, knownAt: { column: known }, recordedAt: { column: lRec } } },
+      quotes: { inferred: {}, annotated: { eventTime: "ts", knownAt: { column: rKnown }, recordedAt: { column: rRec } } },
+      steps: [{ verb: "asofJoin", how: pick(["left", "inner"] as const), on: ["sym"], suffix: "_q", time: [known, rKnown], direction: "backward", recordedAt: [lRec, rRec] }],
+    };
   }
   return undefined;
 }

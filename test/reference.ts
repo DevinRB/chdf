@@ -3202,6 +3202,23 @@ class Machine {
     const later = node.knownAt ? ([at(left.cols, node.knownAt[0]), at(right.cols, node.knownAt[1])] as const) : undefined;
     const recLater = node.recordedAt ? ([at(left.cols, node.recordedAt[0]), at(right.cols, node.recordedAt[1])] as const) : undefined;
     const onSet = new Set(node.on);
+    const laterClockTy = (a: Ty, b: Ty): Ty => {
+      const nulls = a.nullable || b.nullable;
+      if (a.kind === "date" && b.kind === "date") {
+        const base = a.text === "Date" && b.text === "Date" ? "Date" : "Date32";
+        return parseType(nulls ? `Nullable(${base})` : base);
+      }
+      if (a.kind === "time" && b.kind === "time") {
+        const tzA = zoneOfTy(a);
+        const tzB = zoneOfTy(b);
+        if (tzA !== tzB) return refuse(`incompatible later clock timezones ${a.text} and ${b.text}`);
+        const is64 = a.text.startsWith("DateTime64") || b.text.startsWith("DateTime64");
+        const p = Math.max(a.scale, b.scale);
+        const base = is64 ? (tzA ? `DateTime64(${p}, '${tzA}')` : `DateTime64(${p})`) : tzA ? `DateTime('${tzA}')` : "DateTime";
+        return parseType(nulls ? `Nullable(${base})` : base);
+      }
+      return refuse(`incompatible later clock types ${a.text} and ${b.text}`);
+    };
     const fullKeyTy = (a: Ty, b: Ty): Ty => {
       const nulls = a.nullable || b.nullable;
       if (a.text === b.text) return orNull(a, nulls);
@@ -3250,7 +3267,14 @@ class Machine {
           const rCol = right.cols[at(right.cols, col.name)]!;
           return { ...col, ty: fullKeyTy(col.ty, rCol.ty) };
         })
-      : left.cols;
+      : later || recLater
+        ? left.cols.map((col, i) => {
+            let ty = col.ty;
+            if (later && i === later[0]) ty = laterClockTy(ty, right.cols[later[1]]!.ty);
+            if (recLater && i === recLater[0]) ty = laterClockTy(ty, right.cols[recLater[1]]!.ty);
+            return ty === col.ty ? col : { ...col, ty };
+          })
+        : left.cols;
     const cols: Col[] = [...leftColsOut, ...added.map(({ col }) => ({ ...col, name: at(left.cols, col.name) >= 0 ? col.name + node.rightSuffix : col.name, ty: node.how === "left" || node.how === "full" ? orNull(col.ty) : col.ty }))];
     const castKey = (v: Value, fromTy: Ty, toTy: Ty): Value => {
       if (v === null) return null;
@@ -3262,17 +3286,23 @@ class Machine {
     const leftRowOut = (l: Row): Row =>
       node.how === "full"
         ? l.map((v, i) => (onSet.has(left.cols[i]!.name) ? castKey(v, left.cols[i]!.ty, leftColsOut[i]!.ty) : v))
-        : l;
+        : later || recLater
+          ? l.map((v, i) => ((later && i === later[0]) || (recLater && i === recLater[0]) ? castValue(v, left.cols[i]!.ty, leftColsOut[i]!.ty) : v))
+          : l;
     const joinedLeft = (l: Row, r: Row): Row => {
       if (!later && !recLater) return leftRowOut(l);
-      const out = [...l];
+      const out = [...leftRowOut(l)];
       if (later) {
-        const [a, b] = [l[later[0]]!, r[later[1]]!];
-        out[later[0]] = a === null || b === null ? null : this.#order(a, b, left.cols[later[0]]!.ty) >= 0 ? a : b;
+        const targetTy = leftColsOut[later[0]]!.ty;
+        const a = out[later[0]]!;
+        const b = castValue(r[later[1]]!, right.cols[later[1]]!.ty, targetTy);
+        out[later[0]] = a === null || b === null ? null : this.#order(a, b, targetTy) >= 0 ? a : b;
       }
       if (recLater) {
-        const [a, b] = [out[recLater[0]]!, r[recLater[1]]!];
-        out[recLater[0]] = a === null || b === null ? null : this.#order(a, b, left.cols[recLater[0]]!.ty) >= 0 ? a : b;
+        const targetTy = leftColsOut[recLater[0]]!.ty;
+        const a = out[recLater[0]]!;
+        const b = castValue(r[recLater[1]]!, right.cols[recLater[1]]!.ty, targetTy);
+        out[recLater[0]] = a === null || b === null ? null : this.#order(a, b, targetTy) >= 0 ? a : b;
       }
       return out;
     };

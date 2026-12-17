@@ -361,6 +361,32 @@ export function fullKeyType(a: RType, b: RType): RType | string {
   }
 }
 
+/**
+ * Promoted column type for `join({ knownAt: "later" })` / `join({ recordedAt: "later" })`,
+ * or a human-readable mismatch reason when the two clocks cannot share a timeline (S15, S27).
+ */
+export function laterClockType(a: RType, b: RType): RType | string {
+  const show = (rt: RType): string => (rt.nullable ? `Nullable(${rt.text})` : rt.text);
+  const mismatch = `left is ${show(a)} and right is ${show(b)}`;
+  if (a.kind === "any" && b.kind === "any") return a.nullable || b.nullable ? nullable(a, true) : a;
+  if (a.kind !== b.kind || (a.kind !== "date" && a.kind !== "time")) {
+    return `both columns must have compatible date or time types (${mismatch})`;
+  }
+  const nulls = a.nullable || b.nullable;
+  if (a.kind === "date") {
+    return nullable(a.text === "Date" && b.text === "Date" ? t.Date.rt : t.Date32.rt, nulls);
+  }
+  const tzA = tzOf(a);
+  const tzB = tzOf(b);
+  if (tzA !== tzB) {
+    return `both time columns must share the same timezone (${mismatch})`;
+  }
+  const is64 = a.text.startsWith("DateTime64") || b.text.startsWith("DateTime64");
+  const prec = Math.max(a.precision ?? 0, b.precision ?? 0);
+  const base = is64 ? t.DateTime64(prec, tzA).rt : t.DateTime(tzA).rt;
+  return nullable(base, nulls);
+}
+
 export const DAY = 86_400_000_000_000n;
 export const TIME_DIFF_UNITS = ["ns", "us", "ms", "s", "m", "h", "d", "w"] as const;
 export const DATE_DIFF_UNITS = ["d", "w"] as const;

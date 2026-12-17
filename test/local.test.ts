@@ -3267,6 +3267,58 @@ test("§5.7, §8.3, L7 [fixture]: LocalFrame.expect proves filtered domain/regex
   }
 });
 
+test("§5.7, S15, A18 [fixture]: toLocal() temporal precision-widening cast() matches ClickHouse across Date, DateTime, DateTime64, Nullable, and Array.map (#525)", async () => {
+  const tblName = "local_tcast_525";
+  db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  db.exec(`
+    CREATE TABLE default.${tblName} (
+      id UInt8,
+      d Date,
+      dt DateTime('UTC'),
+      dt3 Nullable(DateTime64(3, 'UTC')),
+      arr Array(Nullable(DateTime('UTC')))
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${tblName} VALUES
+      (1, '2026-01-15', '2026-01-15 10:20:30', '2026-01-15 10:20:30.456', ['2026-01-15 10:00:00', NULL]),
+      (2, '2026-02-01', '2026-02-01 00:00:00', NULL, ['2026-02-01 01:02:03'])
+  `);
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: ["default"] });
+  try {
+    const srv = (conn.db as any).default[tblName];
+    const buildCast = (f: any) =>
+      f
+        .assign((r: any) => ({
+          d32: r.d.cast(t.Date32),
+          dt3_from_dt: r.dt.cast(t.Nullable(t.DateTime64(3, "UTC"))),
+          dt6_from_3: r.dt3.cast(t.DateTime64(6, "UTC")),
+          arr6: r.arr.arr.map((x: any) => x.cast(t.DateTime64(3, "UTC"))),
+        }))
+        .select("id", "d32", "dt3_from_dt", "dt6_from_3", "arr6")
+        .sortBy("id");
+    const srvTbl = await buildCast(srv).collect();
+    const rawTbl = await srv.collect();
+    const locTbl = buildCast(toLocal(rawTbl)).collect();
+
+    const fmt = (tbl: any) =>
+      [...tbl.rows()].map((row: any) => ({
+        id: row["id"],
+        d32: row["d32"]?.toISOString() ?? null,
+        dt3_from_dt: row["dt3_from_dt"]?.toISOString() ?? null,
+        dt6_from_3: row["dt6_from_3"]?.toISOString() ?? null,
+        arr6: (row["arr6"] as readonly any[]).map((v) => v?.toISOString() ?? null),
+      }));
+    assert.deepEqual(fmt(locTbl), fmt(srvTbl));
+    assert.equal(locTbl.columns.find((c: { name: string }) => c.name === "dt6_from_3")!.typeText, "Nullable(DateTime64(6, 'UTC'))");
+    assert.equal(locTbl.columns.find((c: { name: string }) => c.name === "dt3_from_dt")!.typeText, "Nullable(DateTime64(3, 'UTC'))");
+    assert.equal(locTbl.columns.find((c: { name: string }) => c.name === "arr6")!.typeText, "Array(Nullable(DateTime64(3, 'UTC')))");
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  }
+});
+
 
 
 

@@ -920,9 +920,19 @@ test("L12, S8 [fixture]: join({ knownAt: \"later\" }) takes the later timestamp 
   }
   // The control: the server's own greatest skips NULL unless told otherwise, so it alone is not the later of the two.
   if (legacy.length === 2) assert.deepEqual(db.query("SELECT greatest(toDateTime('2026-01-01 09:00:00', 'UTC'), CAST(NULL AS Nullable(DateTime('UTC')))) AS g SETTINGS least_greatest_legacy_null_behavior = 0")[0], { g: "2026-01-01 09:00:00" });
-  // Two columns that are not of one type, NULL or not alike, do not make one.
+  // Compatible nullability mix (DateTime('UTC') + Nullable(DateTime('UTC'))) promotes cleanly to Nullable(DateTime('UTC')) (#525).
   const plain = tableRef("market", "kal", { id: t.UInt8, k: t.Int32, at: t.DateTime("UTC") }).withRoles({ knownAt: { column: "at" } });
-  assert.throws(() => plain.join(r, { on: "k", knownAt: "later" }), /^ChdfError: E-TYPE: join\(\{ knownAt: "later" \}\) requires both knownAt columns to have the same type and nullability, but left "at" is DateTime\('UTC'\) and right "at" is Nullable\(DateTime\('UTC'\)\)/);
+  const mixedNull = plain.leftJoin(r, { on: "k", knownAt: "later" });
+  assert.equal(mixedNull.info().fields.find((f) => f.name === "at")!.nullable, true);
+  assert.deepEqual(
+    db.run(mixedNull.select("id", "at").sortBy("id")).map((row) => `${row["id"]} ${row["at"]}`),
+    ["1 2026-01-01 11:00:00", "2 2026-01-01 10:00:00", "3 2026-01-01 12:00:00", "4 null", "5 null"],
+  );
+  // Incompatible temporal kinds or distinct timezones remain refused with E-TYPE (S15, S27).
+  const ny = tableRef("market", "kal_ny", { id: t.UInt8, k: t.Int32, at: t.DateTime("America/New_York") }).withRoles({ knownAt: { column: "at" } });
+  assert.throws(() => ny.join(r, { on: "k", knownAt: "later" }), /^ChdfError: E-TYPE: join\(\{ knownAt: "later" \}\) requires compatible knownAt types: both time columns must share the same timezone/);
+  const dCol = tableRef("market", "kal_d", { id: t.UInt8, k: t.Int32, at: t.Date }).withRoles({ knownAt: { column: "at" } });
+  assert.throws(() => dCol.join(r, { on: "k", knownAt: "later" }), /^ChdfError: E-TYPE: join\(\{ knownAt: "later" \}\) requires compatible knownAt types: both columns must have compatible date or time types/);
 });
 
 test("S27 [fixture]: String vs FixedString and different-width FixedString comparisons pad the shorter side with NUL bytes", () => {
@@ -7624,3 +7634,165 @@ test("§4.2, §4.6, §8.1, §8.3, §8.5, S25, L8, L9 [fixture]: live pull, nomin
     db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
   }
 });
+
+test("L11, L12, S8, S15, S20 [fixture]: mixed-precision join({ knownAt/recordedAt: 'later' }), filter-before-withRoles, multi-hop bitemporal asofJoin, and temporal cast bounds execute with zero schemaDrift (#525)", async () => {
+  db.exec("DROP TABLE IF EXISTS market.b525_l");
+  db.exec("DROP TABLE IF EXISTS market.b525_r");
+  db.exec("DROP TABLE IF EXISTS market.b525_d");
+  db.exec("DROP TABLE IF EXISTS market.b525_d32");
+  db.exec("DROP TABLE IF EXISTS market.b525_q1");
+  db.exec("DROP TABLE IF EXISTS market.b525_q2");
+
+  db.exec("CREATE TABLE market.b525_l (id UInt8, sym String, ka DateTime('UTC'), rec DateTime64(3, 'UTC')) ENGINE = Memory");
+  db.exec("INSERT INTO market.b525_l VALUES (1, 'AAPL', '2026-01-01 10:00:00', '2026-01-01 10:00:00.100'), (2, 'MSFT', '2026-01-01 12:00:00', '2026-01-01 12:00:00.200'), (3, 'GOOG', '2026-01-01 09:00:00', '2026-01-01 09:00:00.300')");
+
+  db.exec("CREATE TABLE market.b525_r (sym String, r_ka DateTime64(3, 'UTC'), r_rec Nullable(DateTime64(6, 'UTC'))) ENGINE = Memory");
+  db.exec("INSERT INTO market.b525_r VALUES ('AAPL', '2026-01-01 11:00:00.250', '2026-01-01 11:00:00.123456'), ('MSFT', '2026-01-01 10:00:00.000', NULL)");
+
+  db.exec("CREATE TABLE market.b525_d (id UInt8, d Date) ENGINE = Memory");
+  db.exec("INSERT INTO market.b525_d VALUES (1, '2026-01-05'), (2, '2026-01-10')");
+  db.exec("CREATE TABLE market.b525_d32 (id UInt8, d Nullable(Date32)) ENGINE = Memory");
+  db.exec("INSERT INTO market.b525_d32 VALUES (1, '2026-02-01'), (2, NULL)");
+
+  db.exec("CREATE TABLE market.b525_q1 (sym String, seq UInt64, q_ka DateTime('UTC'), q_rec DateTime('UTC'), px Float64) ENGINE = Memory");
+  db.exec("INSERT INTO market.b525_q1 VALUES ('AAPL', 1, '2026-01-01 09:59:00', '2026-01-01 09:59:30', 100.5), ('AAPL', 2, '2026-01-01 10:30:00', '2026-01-01 10:30:00', 999.0)");
+
+  db.exec("CREATE TABLE market.b525_q2 (sym String, seq UInt64, q2_ka DateTime64(6, 'UTC'), q2_rec DateTime64(6, 'UTC'), bid Float64) ENGINE = Memory");
+  db.exec("INSERT INTO market.b525_q2 VALUES ('AAPL', 1, '2026-01-01 10:00:00.000000', '2026-01-01 10:00:00.050000', 100.2), ('AAPL', 2, '2026-01-01 10:00:00.000000', '2026-01-01 10:00:00.200000', 888.0)");
+
+  const snap = snapshotOf([
+    table("market", "b525_l", [["id", "UInt8"], ["sym", "String"], ["ka", "DateTime('UTC')"], ["rec", "DateTime64(3, 'UTC')"]]),
+    table("market", "b525_r", [["sym", "String"], ["r_ka", "DateTime64(3, 'UTC')"], ["r_rec", "Nullable(DateTime64(6, 'UTC'))"]]),
+    table("market", "b525_d", [["id", "UInt8"], ["d", "Date"]]),
+    table("market", "b525_d32", [["id", "UInt8"], ["d", "Nullable(Date32)"]]),
+    table("market", "b525_q1", [["sym", "String"], ["seq", "UInt64"], ["q_ka", "DateTime('UTC')"], ["q_rec", "DateTime('UTC')"], ["px", "Float64"]]),
+    table("market", "b525_q2", [["sym", "String"], ["seq", "UInt64"], ["q2_ka", "DateTime64(6, 'UTC')"], ["q2_rec", "DateTime64(6, 'UTC')"], ["bid", "Float64"]]),
+  ]);
+  const conn = await connect({ url: "http://engine.invalid", transport: db.transport(), snapshot: snap });
+
+  try {
+    const lRaw = tableRef("market", "b525_l", { id: t.UInt8, sym: t.String, ka: t.DateTime("UTC"), rec: t.DateTime64(3, "UTC") });
+    const l = lRaw.withRoles({ knownAt: { column: "ka" }, recordedAt: { column: "rec" } });
+    const r = tableRef("market", "b525_r", { sym: t.String, r_ka: t.DateTime64(3, "UTC"), r_rec: t.Nullable(t.DateTime64(6, "UTC")) })
+      .withRoles({ knownAt: { column: "r_ka" }, recordedAt: { column: "r_rec" } });
+
+    // Seam 4a: Mixed DateTime('UTC') + DateTime64(3, 'UTC') and DateTime64(3, 'UTC') + Nullable(DateTime64(6, 'UTC'))
+    // with zero schemaDrift across inner/left joins and unmatched left rows.
+    const mixedLeft = l.leftJoin(r, { on: "sym", knownAt: "later", recordedAt: "later" }).select("id", "ka", "rec").sortBy("id");
+    assert.equal(mixedLeft.info().fields.find((f) => f.name === "ka")!.typeText, "DateTime64(3, 'UTC')");
+    assert.equal(mixedLeft.info().fields.find((f) => f.name === "ka")!.nullable, false);
+    assert.equal(mixedLeft.info().fields.find((f) => f.name === "rec")!.typeText, "Nullable(DateTime64(6, 'UTC'))");
+    assert.equal(mixedLeft.info().fields.find((f) => f.name === "rec")!.nullable, true);
+    const mixedRes = await conn.attach(mixedLeft).collect();
+    assert.equal(mixedRes.meta.schemaDrift, undefined);
+    assert.deepEqual(
+      [...mixedRes.rows()].map((row: any) => `${row["id"]} | ${row["ka"]?.toISOString()} | ${row["rec"]?.toISOString() ?? "null"}`),
+      [
+        "1 | 2026-01-01T11:00:00.250Z | 2026-01-01T11:00:00.123456Z",
+        "2 | 2026-01-01T12:00:00.000Z | null",
+        "3 | 2026-01-01T09:00:00.000Z | 2026-01-01T09:00:00.300000Z",
+      ],
+    );
+    const legacy = db.query("SELECT count() AS n FROM system.settings WHERE name = 'least_greatest_legacy_null_behavior'")[0]?.["n"] === "1" ? both : [undefined];
+    const mixedCompiled = mixedLeft.sql();
+    const twoSidedLeft = l.leftJoin(r, { on: "sym", knownAt: "later", where: (_l, _r) => _l.ka.le(_r.r_ka) }).select("id", "ka").sortBy("id");
+    const twoSidedCompiled = twoSidedLeft.sql();
+    for (const join_use_nulls of both) {
+      const types = db.query(`SELECT toTypeName(ka) AS kt, toTypeName(rec) AS rt FROM (${mixedCompiled.sql}) LIMIT 1`, wireParams(mixedCompiled), { join_use_nulls: String(join_use_nulls) })[0]!;
+      assert.equal(types["kt"], "DateTime64(3, 'UTC')", `mixedLeft ka type join_use_nulls=${join_use_nulls}`);
+      assert.equal(types["rt"], "Nullable(DateTime64(6, 'UTC'))", `mixedLeft rec type join_use_nulls=${join_use_nulls}`);
+      const twoTypes = db.query(`SELECT toTypeName(ka) AS kt FROM (${twoSidedCompiled.sql}) LIMIT 1`, wireParams(twoSidedCompiled), { join_use_nulls: String(join_use_nulls) })[0]!;
+      assert.equal(twoTypes["kt"], "DateTime64(3, 'UTC')", `twoSidedLeft ka type join_use_nulls=${join_use_nulls}`);
+      assert.deepEqual(
+        db.run(twoSidedLeft, { join_use_nulls }).map((row) => `${row["id"]} ${row["ka"]}`),
+        ["1 2026-01-01 11:00:00.250", "2 2026-01-01 12:00:00.000", "3 2026-01-01 09:00:00.000"],
+        `twoSidedLeft join_use_nulls=${join_use_nulls}`,
+      );
+      for (const flag of legacy) {
+        const settings = { join_use_nulls, ...(flag === undefined ? {} : { least_greatest_legacy_null_behavior: flag }) };
+        assert.deepEqual(
+          db.run(mixedLeft, settings).map((row) => `${row["id"]} ${row["ka"]} ${row["rec"]}`),
+          [
+            "1 2026-01-01 11:00:00.250 2026-01-01 11:00:00.123456",
+            "2 2026-01-01 12:00:00.000 null",
+            "3 2026-01-01 09:00:00.000 2026-01-01 09:00:00.300000",
+          ],
+          `mixedLeft ${JSON.stringify(settings)}`,
+        );
+      }
+    }
+
+    // Downstream filter on promoted columns works cleanly under both rewrites on and off.
+    for (const rewrites of [true, false]) {
+      const fCompiled = l
+        .leftJoin(r, { on: "sym", knownAt: "later", recordedAt: "later" })
+        .filter((w: any) => w.ka.ge("2026-01-01T11:00:00.250Z"))
+        .select("id")
+        .sortBy("id")
+        .sql({ rewrites });
+      assert.deepEqual(db.query(fCompiled.sql, wireParams(fCompiled)).map((x) => String(x["id"])), ["1", "2"]);
+    }
+
+    // Seam 4b: Mixed Date + Nullable(Date32) promotes cleanly to Nullable(Date32) with zero schemaDrift.
+    const ld = tableRef("market", "b525_d", { id: t.UInt8, d: t.Date }).withRoles({ knownAt: { column: "d" } });
+    const rd = tableRef("market", "b525_d32", { id: t.UInt8, d: t.Nullable(t.Date32) }).withRoles({ knownAt: { column: "d" } });
+    const dateRes = await conn.attach(ld.join(rd, { on: "id", how: "inner", knownAt: "later" }).select("id", "d").sortBy("id")).collect();
+    assert.equal(dateRes.meta.schemaDrift, undefined);
+    assert.deepEqual(
+      [...dateRes.rows()].map((row: any) => `${row["id"]} | ${row["d"]?.toString() ?? "null"}`),
+      ["1 | 2026-02-01", "2 | null"],
+    );
+
+    // Seams 1 + 2 + 3 combined end-to-end: filter-before-withRoles -> latestBy -> multi-hop bitemporal asofJoin -> cast-bounded join -> expect(law.causal()).
+    const q1 = tableRef("market", "b525_q1", { sym: t.String, seq: t.UInt64, q_ka: t.DateTime("UTC"), q_rec: t.DateTime("UTC"), px: t.Float64 })
+      .withRoles({ eventTime: "q_ka", tieBreakSeq: "seq", knownAt: { column: "q_ka" }, recordedAt: { column: "q_rec" } });
+    const q2 = tableRef("market", "b525_q2", { sym: t.String, seq: t.UInt64, q2_ka: t.DateTime64(6, "UTC"), q2_rec: t.DateTime64(6, "UTC"), bid: t.Float64 })
+      .withRoles({ eventTime: "q2_ka", tieBreakSeq: "seq", knownAt: { column: "q2_ka" }, recordedAt: { column: "q2_rec" } });
+
+    const bitemp = lRaw
+      .filter((row) => [
+        row.ka.le("2026-01-01T12:00:00Z"),
+        row.rec.cast(t.Nullable(t.DateTime64(6, "UTC"))).le("2026-01-01T12:00:00.500Z"),
+      ])
+      .withRoles({ knownAt: { column: "ka" }, recordedAt: { column: "rec" } })
+      .latestBy({ key: "sym", orderBy: ["rec", "id"] })
+      .asofJoin(q1, { on: "sym", time: ["ka", "q_ka"], recordedAt: ["rec", "q_rec"], tieBreak: "seq" })
+      .asofJoin(q2, { on: "sym", time: ["ka", "q2_ka"], recordedAt: ["rec", "q2_rec"], tieBreak: "seq", suffix: "_q2" })
+      .filter((row) => row.sym.eq("AAPL"))
+      .select("id", "sym", "px", "bid")
+      .expect(law.causal());
+
+    const bRes = await conn.attach(bitemp).collect();
+    assert.equal(bRes.meta.schemaDrift, undefined);
+    assert.deepEqual(
+      [...bRes.rows()].map((row: any) => `${row["id"]} | ${row["px"]} | ${row["bid"]}`),
+      ["1 | 100.5 | 100.2"],
+    );
+
+    // Seam 3 standalone precision-widening cast in join({ where }) executes accurately and passes law.causal().
+    const joinCast = l
+      .filter((row) => row.sym.eq("AAPL"))
+      .join(q2, {
+        on: "sym",
+        where: (_l, rQ2) => [
+          rQ2.q2_ka.le(_l.ka),
+          _l.rec.cast(t.DateTime64(6, "UTC")).ge(rQ2.q2_rec),
+        ],
+      })
+      .select("id", "bid")
+      .sortBy("bid")
+      .expect(law.causal());
+    const jcRes = await conn.attach(joinCast).collect();
+    assert.equal(jcRes.meta.schemaDrift, undefined);
+    assert.deepEqual([...jcRes.rows()].map((row: any) => String(row["bid"])), ["100.2"]);
+  } finally {
+    await conn.disconnect();
+    db.exec("DROP TABLE IF EXISTS market.b525_l");
+    db.exec("DROP TABLE IF EXISTS market.b525_r");
+    db.exec("DROP TABLE IF EXISTS market.b525_d");
+    db.exec("DROP TABLE IF EXISTS market.b525_d32");
+    db.exec("DROP TABLE IF EXISTS market.b525_q1");
+    db.exec("DROP TABLE IF EXISTS market.b525_q2");
+  }
+});
+

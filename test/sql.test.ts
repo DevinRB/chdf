@@ -1783,6 +1783,11 @@ test("S20, L8, L12, L15 [fixture]: join({ recordedAt: 'later' }) and asofJoin({ 
   assert.match(recJoin.sql, /greatest\(/);
   assert.match(recJoin.sql, /ALL LEFT JOIN .*FROM `market`.`dc_r`/s);
 
+  const nnL = tableRef("market", "dc_nn_l", { sym: t.String, ts: t.DateTime("UTC") }).withRoles({ knownAt: { column: "ts" } });
+  const nnR = tableRef("market", "dc_nn_r", { sym: t.String, r_ts: t.DateTime64(3, "UTC") }).withRoles({ knownAt: { column: "r_ts" } });
+  const nnLater = nnL.leftJoin(nnR, { on: "sym", knownAt: "later" }).select("sym", "ts").sql();
+  assert.match(nnLater.sql, /greatest\(toDateTime64\([^)]+\), assumeNotNull\(/);
+
   // 2. asofJoin({ recordedAt: { right, cutoff } }) keeps native ASOF JOIN fast path when tieBreak is "unique" / proved unique.
   const rUnique = tableRef("market", "dc_r_uq", {
     sym: t.String,
