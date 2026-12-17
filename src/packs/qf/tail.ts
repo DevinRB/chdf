@@ -38,7 +38,7 @@ import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
 import { requireCol, requireColOrConst, requireFrame, requirePrefix } from "../_cols.ts";
-import { asFloatExpr, byListOf } from "../_shared.ts";
+import { asFloatExpr, byListOf, safeRoles, withOptionalRoles } from "../_shared.ts";
 import { normCdf, normPdf } from "./bs.ts";
 import { aggGuard, asc, count, lit, orderTimeCol, t, when } from "./helpers.ts";
 
@@ -475,7 +475,7 @@ export const portfolioReturns: <
     const costFactor = costBps / 10_000;
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "qf.portfolioReturns", undefined, { serverOnly: true });
+      requireFrame(frame, "qf.portfolioReturns");
       requireCol(frame, retCol, { numeric: true, caller: "qf.portfolioReturns", label: "returns" });
       requireCol(frame, weightCol, { numeric: true, caller: "qf.portfolioReturns", label: "weight" });
       for (const c of assetList) requireCol(frame, c, { caller: "qf.portfolioReturns", label: "asset" });
@@ -483,10 +483,10 @@ export const portfolioReturns: <
       requireCol(frame, timeCol, { caller: "qf.portfolioReturns", label: opts.on !== undefined ? "on" : "orderBy" });
 
       let u = frame.untyped();
-      const curRoles = u.roles();
-      const existingEt = curRoles.roles.eventTime;
-      if (existingEt === undefined || (existingEt === timeCol && curRoles.inferred.includes("eventTime"))) {
-        u = u.withRoles({ eventTime: timeCol }).untyped();
+      const curRoles = safeRoles(u);
+      const existingEt = curRoles?.roles.eventTime;
+      if (existingEt === undefined || (existingEt === timeCol && curRoles?.inferred.includes("eventTime"))) {
+        u = withOptionalRoles(u, { eventTime: timeCol }).untyped();
       }
 
       const panelScope = { by: panelBy, orderBy: orderSpec };
@@ -616,16 +616,18 @@ export const portfolioReturns: <
         ...(volRows !== undefined ? [rVolCol, divRatioCol] : []),
       ];
 
-      return port
-        .drop(...(dropCols as never[]))
-        .untyped()
-        .select(...(selectOrder as [never, ...never[]]))
-        .untyped()
-        .withRoles({
+      return withOptionalRoles(
+        port
+          .drop(...(dropCols as never[]))
+          .untyped()
+          .select(...(selectOrder as [never, ...never[]]))
+          .untyped(),
+        {
           eventTime: timeCol,
           ...(byList.length > 0 ? { entityKeys: Object.freeze([...byList]) } : {}),
           uniqueOrder: true as const,
-        })
+        },
+      )
         .typed<
           PortfolioReturnsSchema<
             S,
@@ -1055,7 +1057,7 @@ export const stressGrid: <
       .join(rightFrame, {
         on: [sKey] as never,
         how: "inner",
-        expect: "m:m",
+        ...(safeRoles(leftFrame) !== undefined ? { expect: "m:m" as const } : {}),
         suffix,
       })
       .untyped()

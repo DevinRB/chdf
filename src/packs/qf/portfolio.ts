@@ -21,7 +21,7 @@ import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
 import { requireCol, requireFrame, requirePrefix } from "../_cols.ts";
-import { asFloatExpr } from "../_shared.ts";
+import { asFloatExpr, safeRoles, withOptionalRoles } from "../_shared.ts";
 import { aggGuard, asc, count, lit, orderTimeCol, t, when } from "./helpers.ts";
 import { realizedVol } from "./microstructure.ts";
 
@@ -106,7 +106,7 @@ export const volTargetWeights: <
     const orderSpec = opts.orderBy ?? (opts.on !== undefined ? [asc(ident(opts.on as string))] : [asc(timeCol)]);
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "qf.volTargetWeights", undefined, { serverOnly: true });
+      requireFrame(frame, "qf.volTargetWeights");
       if (priceCol !== undefined) {
         requireCol(frame, priceCol, { numeric: true, caller: "qf.volTargetWeights", label: "price" });
       } else {
@@ -116,10 +116,10 @@ export const volTargetWeights: <
       requireCol(frame, timeCol, { caller: "qf.volTargetWeights", label: opts.on !== undefined ? "on" : "orderBy" });
       if (budgetCol !== undefined) requireCol(frame, budgetCol, { numeric: true, caller: "qf.volTargetWeights", label: "budget" });
       let u: Frame<DynamicSchema> = frame.untyped();
-      const curRoles = u.roles();
-      const existingEt = curRoles.roles.eventTime;
-      if (existingEt === undefined || (existingEt === timeCol && curRoles.inferred.includes("eventTime"))) {
-        u = u.withRoles({ eventTime: timeCol }).untyped();
+      const curRoles = safeRoles(u);
+      const existingEt = curRoles?.roles.eventTime;
+      if (existingEt === undefined || (existingEt === timeCol && curRoles?.inferred.includes("eventTime"))) {
+        u = withOptionalRoles(u, { eventTime: timeCol }).untyped();
       }
 
       let withVol: Frame<DynamicSchema>;

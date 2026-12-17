@@ -963,8 +963,8 @@
       "example": "semanticOverlay(conn, overlay)"
     },
     "toLocal": {
-      "summary": "Wrap a materialized `Table` for zero-network client-side execution: `filter`, `select`, `drop`, `rename`, `assign`, `explode`, `distinct`, `sortBy`, `limit`, `limitBy`, `head`, `show`, `union`, `latestBy`, `expect` (`unique`/`notNull`/`between`/`matches`), `agg`/`groupBy`, windows (`over`, `shift`, `cum`, `roll`), all `71` core built-ins, `Map.at`, `join` (`inner`/`left`/`full`/`semi`/`anti`), and `asofJoin`.",
-      "signature": "toLocal(table)",
+      "summary": "Wrap a materialized `Table` for zero-network client-side execution: `filter`, `select` (names, alias records, computed), `drop`, `rename`, `assign`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `nanToNull`, `sortBy`, `limit`, `limitBy`, `last`, `head`, `show`, `union`, `latestBy`, `expect` (`unique`/`notNull`/`between`/`matches`), `agg`/`groupBy` (`dropNull`, computed keys), `resample`, `ewm`, windows (`over`, `shift`, `cum`, `roll`), all `71` core built-ins, `Map.at`, `relativeTime` (via explicit `{ now }`), `join` (`inner`/`left`/`full`/`semi`/`anti`, `where`), and `asofJoin`.",
+      "signature": "toLocal(table, { now? })",
       "example": "toLocal(tbl).filter((r) => r.price.gt(500000)).show(5)"
     },
     "toSource": {

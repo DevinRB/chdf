@@ -11,6 +11,7 @@ import { nodeType } from "../src/expr.ts";
 import {
   ChdfError,
   aggFn,
+  ago,
   asc,
   coalesce,
   connect,
@@ -25,6 +26,7 @@ import {
   law,
   least,
   lit,
+  now,
   nthValue,
   ntile,
   param,
@@ -36,6 +38,7 @@ import {
   t,
   tableRef,
   toLocal,
+  when,
   where,
   type DateValue,
   type DecimalValue,
@@ -463,12 +466,10 @@ test("M5 (#49) §5.7 [fixture]: operations outside the listed subset throw E-UNS
   assert.equal(out.col("id").toFloat64Array()[0], 1);
   assert.ok(out.toArrow().byteLength > 0);
 
-  // E-UNSUPPORTED-LOCAL on operations remaining outside the local subset (ewm, aggFn, dictGet, collate, computed select, param, sql, fn).
-  assert.equal(codeOf(() => lf.groupBy("grp").agg((r) => ({ e: r.val.ewm({ halflife: { rows: 2 }, orderBy: "id" }) }))), "E-UNSUPPORTED-LOCAL");
+  // E-UNSUPPORTED-LOCAL on operations remaining outside the local subset (aggFn, dictGet, collate, param, sql, fn).
   assert.equal(codeOf(() => lf.groupBy("grp").agg((r) => ({ u: aggFn.uniqExact(r.label) }))), "E-UNSUPPORTED-LOCAL");
   assert.equal(codeOf(() => lf.assign((r) => ({ d: dictGet("d", "a", r.id) }))), "E-UNSUPPORTED-LOCAL");
   assert.equal(codeOf(() => lf.sortBy({ by: "label", collate: "en" } as never)), "E-UNSUPPORTED-LOCAL");
-  assert.equal(codeOf(() => lf.select(((r: any) => ({ x: r.id })) as never)), "E-UNSUPPORTED-LOCAL");
   assert.equal(codeOf(() => lf.filter((r) => r.id.eq(param("p", t.Int32)))), "E-UNSUPPORTED-LOCAL");
   assert.equal(codeOf(() => lf.filter(() => sql`1 = 1` as never)), "E-UNSUPPORTED-LOCAL");
   assert.equal(codeOf(() => lf.filter((r) => fn.abs!(r.id).as(t.Int32).gt(0))), "E-UNSUPPORTED-LOCAL");
@@ -2475,7 +2476,7 @@ test("S11, S13, S14, S15, S19, L5, L11 [property]: toLocal executes generated Wa
   console.log(`toLocal feature suites compared: ${JSON.stringify(counts)}; builtins=${[...stats.builtins].sort().join(",")}`);
 });
 
-test("L11 [property]: toLocal rejects operations outside its subset (ewm, fn, aggFn, dictGet, computed select) with E-UNSUPPORTED-LOCAL", async () => {
+test("L11 [property]: toLocal rejects operations outside its subset (fn, aggFn, dictGet) with E-UNSUPPORTED-LOCAL", async () => {
   let rejected = 0;
   for (let seed = 1; rejected < 20 && seed <= DIFF_CASES * 2; seed++) {
     const raw = resampleSample(seed);
@@ -2489,11 +2490,6 @@ test("L11 [property]: toLocal rejects operations outside its subset (ewm, fn, ag
       (err: unknown) => err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL",
       `expected E-UNSUPPORTED-LOCAL on fn.abs seed ${seed}`,
     );
-    assert.throws(
-      () => toLocal(baseTable).select(((r: any) => ({ bad: r[col0] })) as never),
-      (err: unknown) => err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL",
-      `expected E-UNSUPPORTED-LOCAL on computed select seed ${seed}`,
-    );
     rejected++;
   }
   for (let seed = 1; rejected < 40 && seed <= DIFF_CASES * 2; seed++) {
@@ -2503,7 +2499,6 @@ test("L11 [property]: toLocal rejects operations outside its subset (ewm, fn, ag
     const conn = await getDiffConn();
     const baseTable = await conn.attach(tableOf(raw, DIFF_DB) as never).collect();
     const col0 = raw.columns[0]![0];
-    const numCol = raw.columns.find(([, ty]) => ty.includes("Float") || ty.includes("Int") || ty.includes("Decimal"))?.[0];
     assert.throws(
       () => toLocal(baseTable).agg((r) => ({ bad: aggFn.uniqExact((r as Record<string, any>)[col0]) })),
       (err: unknown) => err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL",
@@ -2514,13 +2509,6 @@ test("L11 [property]: toLocal rejects operations outside its subset (ewm, fn, ag
       (err: unknown) => err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL",
       `expected E-UNSUPPORTED-LOCAL on dictGet seed ${seed}`,
     );
-    if (numCol) {
-      assert.throws(
-        () => toLocal(baseTable).agg((r) => ({ e: (r as Record<string, any>)[numCol].ewm({ halflife: { rows: 2 }, orderBy: col0 }) })),
-        (err: unknown) => err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL",
-        `expected E-UNSUPPORTED-LOCAL on ewm seed ${seed}`,
-      );
-    }
     rejected++;
   }
   assert.ok(rejected >= 30, `expected >= 30 rejected cases, saw ${rejected}`);
@@ -2721,7 +2709,6 @@ test("S2, S3, S4, S5, S8, S10, S11, S15 [fixture]: toLocal expanded built-ins, m
   assert.equal(codeOf(() => toLocal(leftTbl).join(rightTbl, { on: { id: "r_label" } as never })), "E-TYPE");
   assert.equal(codeOf(() => toLocal(leftTbl).agg((r) => ({ bad: aggFn.uniqExact(r.s) }))), "E-UNSUPPORTED-LOCAL");
   assert.equal(codeOf(() => toLocal(leftTbl).assign((r) => ({ bad: dictGet("d", "a", r.id) }))), "E-UNSUPPORTED-LOCAL");
-  assert.equal(codeOf(() => toLocal(leftTbl).agg((r) => ({ bad: r.x.ewm({ halflife: { rows: 2 }, orderBy: "ts" }) }))), "E-UNSUPPORTED-LOCAL");
 });
 
 test("§5.1, §8.4 [fixture]: toLocal() executes scalar subquery() with server parity and enforces cardinality, mixing, and type bounds (#495)", async () => {
@@ -3178,7 +3165,7 @@ test("S20, S10, L8 [fixture]: (§5.7, decision 0159) toLocal().asofJoin() matche
     }).select("id", "ver", "bid").sortBy("id"),
   );
 
-  // 5. Rejections in LocalFrame.asofJoin(): param/relativeTime in cutoff -> E-UNSUPPORTED-LOCAL; missing column -> E-NAME
+  // 5. Rejections in LocalFrame.asofJoin(): param() in cutoff -> E-UNSUPPORTED-LOCAL; missing { now } on relative cutoff -> E-PARAM; missing column -> E-NAME
   const loc = toLocal(lTbl);
   assert.equal(codeOf(() => loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: { right: "r_rec", cutoff: param("c") } })), "E-UNSUPPORTED-LOCAL");
   assert.equal(codeOf(() => loc.asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: ["missing" as never, "r_rec"] })), "E-NAME");
@@ -3357,6 +3344,540 @@ test("L1, L10, L12 [fixture]: LocalFrame.one(), maybeOne(), and scalar({ strict 
   // Filtered down to 1 row succeeds!
   assert.deepEqual(multiLf.filter((r) => r.v.eq(2)).one(), { v: 2 });
   assert.deepEqual(multiLf.filter((r) => r.v.eq(99)).maybeOne(), undefined);
+});
+
+function assertCloseTables(remoteTbl: Table, localTbl: Table, label: string, floatTol = 1e-11): void {
+  assert.deepEqual(
+    localTbl.columns.map((c) => c.name),
+    remoteTbl.columns.map((c) => c.name),
+    `${label}: column names mismatch`,
+  );
+  assert.equal(localTbl.numRows, remoteTbl.numRows, `${label}: row count mismatch (${localTbl.numRows} vs ${remoteTbl.numRows})`);
+  for (let r = 0; r < remoteTbl.numRows; r++) {
+    for (const col of remoteTbl.columns) {
+      const rv = remoteTbl.col(col.name).get(r);
+      const lv = localTbl.col(col.name).get(r);
+      if (rv === null || lv === null) {
+        assert.equal(lv, rv, `${label} row ${r} col ${col.name}: NULL mismatch`);
+      } else if (typeof rv === "number" && typeof lv === "number") {
+        if (Number.isNaN(rv)) assert.ok(Number.isNaN(lv), `${label} row ${r} col ${col.name}: expected NaN, got ${lv}`);
+        else if (!Number.isFinite(rv)) assert.equal(lv, rv, `${label} row ${r} col ${col.name}`);
+        else assert.ok(Math.abs(lv - rv) <= floatTol * Math.max(1, Math.abs(rv)), `${label} row ${r} col ${col.name}: ${lv} vs ${rv}`);
+      } else if (typeof (rv as { toISOString?: () => string }).toISOString === "function") {
+        assert.equal(
+          (lv as { toISOString?: () => string }).toISOString?.(),
+          (rv as { toISOString: () => string }).toISOString(),
+          `${label} row ${r} col ${col.name}: temporal mismatch`,
+        );
+      } else if (typeof (rv as { unscaled?: bigint }).unscaled === "bigint") {
+        assert.equal(String(lv), String(rv), `${label} row ${r} col ${col.name}: Decimal mismatch`);
+      } else {
+        assert.equal(lv, rv, `${label} row ${r} col ${col.name}`);
+      }
+    }
+  }
+}
+
+test("S18, L9 [fixture]: toLocal() executes ewm() (rows & time halflife across agg, groupBy, over, cum, roll, nulls, ties, desc, errors) identically to ClickHouse", async () => {
+  db.exec("DROP TABLE IF EXISTS default.local_ewm_t");
+  db.exec(`
+    CREATE TABLE default.local_ewm_t (
+      id Int32,
+      grp String,
+      ts DateTime64(3, 'UTC'),
+      dt Date,
+      px Nullable(Float64),
+      dec Nullable(Decimal(18, 4))
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.local_ewm_t VALUES
+      (1, 'g1', '2026-01-01 00:00:00.000', '2026-01-01', 10.0, '10.0000'),
+      (2, 'g1', '2026-01-01 00:30:00.000', '2026-01-01', NULL, NULL),
+      (3, 'g1', '2026-01-01 01:00:00.000', '2026-01-01', 20.0, '20.0000'),
+      (4, 'g1', '2026-01-01 01:00:00.000', '2026-01-01', 30.0, '30.0000'),
+      (5, 'g1', '2026-01-01 03:00:00.000', '2026-01-01', 40.0, '40.0000'),
+      (6, 'g2', '2026-01-01 00:00:00.000', '2026-01-01', 55.0, '55.0000'),
+      (7, 'g3', '2026-01-01 00:00:00.000', '2026-01-01', NULL, NULL)
+  `);
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const ref = tableRef("default", "local_ewm_t", {
+      id: t.Int32,
+      grp: t.String,
+      ts: t.DateTime64(3, "UTC"),
+      dt: t.Date,
+      px: t.Nullable(t.Float64),
+      dec: t.Nullable(t.Decimal(18, 4)),
+    }).expect(law.unique("id"), { assume: true });
+    const remote = conn.attach(ref);
+    const local = toLocal(await remote.collect());
+
+    const runGb = (f: typeof remote | typeof local) =>
+      (f as typeof remote)
+        .groupBy("grp")
+        .agg((r) => ({
+          e_rows: r.px.ewm({ halflife: { rows: 2 }, orderBy: ["ts", "id"] }),
+          e_time: r.px.ewm({ halflife: "1h", orderBy: ["ts", "id"] }),
+          e_dec: r.dec.ewm({ halflife: { rows: 2 }, orderBy: [desc("ts"), asc("id")] }),
+          e_where: r.px.ewm({ halflife: { rows: 2 }, orderBy: ["ts", "id"] }).where(r.id.gt(1)),
+        }))
+        .sortBy("grp");
+    assertCloseTables(await runGb(remote).collect(), runGb(local).collect() as unknown as Table, "ewm groupBy");
+
+    const runAll = (f: typeof remote | typeof local) =>
+      (f as typeof remote).agg((r) => ({
+        e_rows: r.px.ewm({ halflife: { rows: 3 }, orderBy: ["ts", "id"] }),
+        e_time: r.px.ewm({ halflife: "1h", orderBy: ["ts", "id"] }),
+      }));
+    assertCloseTables(await runAll(remote).collect(), runAll(local).collect() as unknown as Table, "ewm whole-frame");
+
+    const runWins = (f: typeof remote | typeof local) =>
+      (f as typeof remote)
+        .assign((r) => ({
+          e_over: r.px.ewm({ halflife: "1h", orderBy: ["ts", "id"] }).over({ by: "grp" }),
+          e_cum: r.px.ewm({ halflife: { rows: 2 }, orderBy: ["ts", "id"] }).cum({ by: "grp", orderBy: ["ts", "id"] }),
+          e_roll: r.px.ewm({ halflife: "30m", orderBy: ["ts", "id"] }).roll({ window: "2h", on: "ts", by: "grp" }),
+          e_roll_rows: r.px.ewm({ halflife: { rows: 2 }, orderBy: ["ts", "id"] }).roll({ rows: 3, by: "grp", orderBy: ["ts", "id"] }),
+        }))
+        .select("id", "e_over", "e_cum", "e_roll", "e_roll_rows")
+        .sortBy("id");
+    assertCloseTables(await runWins(remote).collect(), runWins(local).collect() as unknown as Table, "ewm over/cum/roll");
+
+    assert.equal(codeOf(() => local.agg((r) => ({ bad: r.px.ewm({ halflife: { rows: 2 } } as never) }))), "E-ORDER");
+    assert.equal(codeOf(() => local.agg((r) => ({ bad: r.px.ewm({ halflife: "1d", orderBy: "dt" } as never) }))), "E-CAPABILITY");
+    assert.equal(codeOf(() => local.agg((r) => ({ bad: r.px.ewm({ halflife: "1h", orderBy: "id" } as never) }))), "E-TYPE");
+    assert.equal(codeOf(() => local.agg((r) => ({ bad: (r.grp as never as { ewm(o: unknown): never }).ewm({ halflife: { rows: 2 }, orderBy: "id" }) }))), "E-TYPE");
+  } finally {
+    await conn.disconnect();
+    db.exec("DROP TABLE IF EXISTS default.local_ewm_t");
+  }
+});
+
+test("§5.7, L2, L9 [fixture]: toLocal() supports computed select() (callback + record + swap + window) and computed groupBy() + { dropNull } identically to ClickHouse", async () => {
+  db.exec("DROP TABLE IF EXISTS default.local_comp_sg");
+  db.exec(`
+    CREATE TABLE default.local_comp_sg (
+      id Int32,
+      grp String,
+      ts DateTime64(3, 'UTC'),
+      a Int32,
+      b Float64
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.local_comp_sg VALUES
+      (1, 'alpha', '2026-01-01 01:00:00.000', 10, 1.5),
+      (2, 'alpha', '2026-01-01 12:00:00.000', 20, 2.5),
+      (3, 'beta',  '2026-01-02 05:00:00.000', 30, 3.5),
+      (4, 'beta',  '2026-01-02 22:00:00.000', 40, 4.5)
+  `);
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const ref = tableRef("default", "local_comp_sg", {
+      id: t.Int32,
+      grp: t.String,
+      ts: t.DateTime64(3, "UTC"),
+      a: t.Int32,
+      b: t.Float64,
+    }).expect(law.unique("id"), { assume: true });
+    const remote = conn.attach(ref);
+    const local = toLocal(await remote.collect());
+
+    const runSelectCb = (f: typeof remote | typeof local) =>
+      (f as typeof remote)
+        .select((r) => ({
+          b: r.a.add(100),
+          a: r.b.mul(2),
+          up: r.grp.str.upper(),
+          rn: rowNumber({ orderBy: ["ts", "id"] }).over({ by: "grp" }),
+        }))
+        .sortBy("up", "rn");
+    assert.deepEqual(canonicalRows(runSelectCb(local).collect() as unknown as Table), canonicalRows(await runSelectCb(remote).collect()));
+
+    const runSelectRec = (f: typeof remote | typeof local) =>
+      (f as typeof remote)
+        .select({ ticker: "grp", orig_id: "id", tag: lit("k", t.String) })
+        .sortBy("orig_id");
+    assert.deepEqual(canonicalRows(runSelectRec(local).collect() as unknown as Table), canonicalRows(await runSelectRec(remote).collect()));
+
+    const runGb = (dropNull: boolean) => (f: typeof remote | typeof local) =>
+      (f as typeof remote)
+        .groupBy(
+          (r) => ({
+            day: r.ts.dt.floor("1d"),
+            opt_grp: when([[r.id.mod(2).eq(0), r.grp]], null),
+          }),
+          { dropNull },
+        )
+        .agg((r) => ({ n: count(), sum_a: r.a.sum(), sum_b: r.b.sum() }))
+        .sortBy("day", { by: "opt_grp", nulls: "last" });
+    assert.deepEqual(canonicalRows(runGb(true)(local).collect() as unknown as Table), canonicalRows(await runGb(true)(remote).collect()));
+    assert.deepEqual(canonicalRows(runGb(false)(local).collect() as unknown as Table), canonicalRows(await runGb(false)(remote).collect()));
+  } finally {
+    await conn.disconnect();
+    db.exec("DROP TABLE IF EXISTS default.local_comp_sg");
+  }
+});
+
+test("S16, L9 [fixture]: toLocal() resample() matches ClickHouse across sub-day & calendar steps, tz, label, and all fill modes (none, locf, zero, linear, stalenessCap)", async () => {
+  db.exec("DROP TABLE IF EXISTS default.local_res_ts");
+  db.exec("DROP TABLE IF EXISTS default.local_res_d");
+  db.exec(`
+    CREATE TABLE default.local_res_ts (
+      sym String,
+      ts DateTime64(3, 'UTC'),
+      px Float64,
+      qty Int32
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.local_res_ts VALUES
+      ('A', '2026-01-01 00:10:00.000', 10.0, 1),
+      ('A', '2026-01-01 00:40:00.000', 20.0, 2),
+      ('A', '2026-01-01 03:15:00.000', 50.0, 4),
+      ('B', '2026-01-01 01:05:00.000', 100.0, 5),
+      ('B', '2026-01-01 03:55:00.000', 130.0, 7)
+  `);
+  db.exec(`CREATE TABLE default.local_res_d (sym String, d Date, px Float64) ENGINE = Memory`);
+  db.exec(`
+    INSERT INTO default.local_res_d VALUES
+      ('A', '2026-01-05', 10.0),
+      ('A', '2026-03-10', 30.0)
+  `);
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const tsRef = tableRef("default", "local_res_ts", {
+      sym: t.String,
+      ts: t.DateTime64(3, "UTC"),
+      px: t.Float64,
+      qty: t.Int32,
+    }).expect(law.unique("sym", "ts"), { assume: true });
+    const dRef = tableRef("default", "local_res_d", { sym: t.String, d: t.Date, px: t.Float64 });
+    const remoteTs = conn.attach(tsRef);
+    const localTs = toLocal(await remoteTs.collect());
+    const remoteD = conn.attach(dRef);
+    const localD = toLocal(await remoteD.collect());
+
+    const fills: readonly Parameters<typeof tsRef.resample>[1]["fill"][] = [
+      "none",
+      "locf",
+      "zero",
+      "linear",
+      { policy: "locf", stalenessCap: "2h" },
+      { policy: "linear", stalenessCap: "2h" },
+    ];
+    for (const label of ["left", "right"] as const) {
+      for (const fill of fills) {
+        const run = (f: typeof remoteTs | typeof localTs) =>
+          (f as typeof remoteTs)
+            .resample("1h", { on: "ts", by: ["sym"], label, fill })
+            .agg((r) => ({ last_px: r.px.last({ orderBy: "ts" }), sum_qty: r.qty.sum() }))
+            .sortBy("sym", "ts");
+        assertCloseTables(await run(remoteTs).collect(), run(localTs).collect() as unknown as Table, `resample 1h ${label} ${JSON.stringify(fill)}`);
+      }
+    }
+
+    const runTz = (f: typeof remoteTs | typeof localTs) =>
+      (f as typeof remoteTs)
+        .resample("1d", { on: "ts", by: ["sym"], tz: "America/New_York", label: "left", fill: "locf" })
+        .agg((r) => ({ max_px: r.px.max() }))
+        .sortBy("sym", "ts");
+    assertCloseTables(await runTz(remoteTs).collect(), runTz(localTs).collect() as unknown as Table, "resample 1d NY tz locf");
+
+    const runCal = (f: typeof remoteD | typeof localD) =>
+      (f as typeof remoteD)
+        .resample("1mo", { on: "d", by: ["sym"], tz: "UTC", label: "right", fill: "locf" })
+        .agg((r) => ({ min_px: r.px.min() }))
+        .sortBy("sym", "d");
+    assertCloseTables(await runCal(remoteD).collect(), runCal(localD).collect() as unknown as Table, "resample 1mo Date locf");
+  } finally {
+    await conn.disconnect();
+    db.exec("DROP TABLE IF EXISTS default.local_res_ts");
+    db.exec("DROP TABLE IF EXISTS default.local_res_d");
+  }
+});
+
+test("S3, L9 [fixture]: toLocal() nanToNull(), distinctValues(), valueCounts(), and join/leftJoin({ where }) (§5.7) match ClickHouse cell-for-cell", async () => {
+  db.exec("DROP TABLE IF EXISTS default.local_misc_l");
+  db.exec("DROP TABLE IF EXISTS default.local_misc_r");
+  db.exec(`
+    CREATE TABLE default.local_misc_l (
+      id Int32,
+      k String,
+      tag Nullable(String),
+      kind Enum8('eq' = 1, 'fi' = 2),
+      f64 Float64,
+      f32 Nullable(Float32)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.local_misc_l VALUES
+      (1, 'k1', 'Alpha',   'eq', 1.5,   2.5),
+      (2, 'k1', 'alpha_2', 'fi', nan,   3.5),
+      (3, 'k2', 'Beta',    'eq', 4.5,   nan),
+      (4, 'k3', NULL,      'fi', -inf,  NULL)
+  `);
+  db.exec(`
+    CREATE TABLE default.local_misc_r (
+      rk String,
+      min_px Float64,
+      active Bool
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.local_misc_r VALUES
+      ('k1', 1.0, true),
+      ('k1', 5.0, true),
+      ('k2', 4.0, false)
+  `);
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const lRef = tableRef("default", "local_misc_l", {
+      id: t.Int32,
+      k: t.String,
+      tag: t.Nullable(t.String),
+      kind: t.Enum("eq", "fi"),
+      f64: t.Float64,
+      f32: t.Nullable(t.Float32),
+    });
+    const rRef = tableRef("default", "local_misc_r", {
+      rk: t.String,
+      min_px: t.Float64,
+      active: t.Bool,
+    });
+    const remL = conn.attach(lRef);
+    const locL = toLocal(await remL.collect());
+    const rTbl = await conn.attach(rRef).collect();
+
+    assert.deepEqual(
+      canonicalRows(locL.nanToNull().sortBy("id").collect()),
+      canonicalRows(await remL.nanToNull().sortBy("id").collect()),
+    );
+    assert.deepEqual(
+      canonicalRows(locL.select("id", "k").nanToNull().sortBy("id").collect()),
+      canonicalRows(await remL.select("id", "k").nanToNull().sortBy("id").collect()),
+    );
+
+    assert.deepEqual(
+      canonicalRows(locL.distinctValues("tag", { dropNull: true }).collect()),
+      canonicalRows(await remL.distinctValues("tag", { dropNull: true }).collect()),
+    );
+    assert.deepEqual(
+      canonicalRows(locL.distinctValues("tag", { search: "alp", ignoreCase: true }).collect()),
+      canonicalRows(await remL.distinctValues("tag", { search: "alp", ignoreCase: true }).collect()),
+    );
+    assert.deepEqual(
+      canonicalRows(locL.distinctValues("kind").collect()),
+      canonicalRows(await remL.distinctValues("kind").collect()),
+    );
+
+    assert.deepEqual(
+      canonicalRows(locL.valueCounts("tag", { order: "count", dropNull: true }).collect()),
+      canonicalRows(await remL.valueCounts("tag", { order: "count", dropNull: true }).collect()),
+    );
+    assert.deepEqual(
+      canonicalRows(locL.valueCounts("tag", { order: "value", dropNull: false, search: "a", ignoreCase: true }).collect()),
+      canonicalRows(await remL.valueCounts("tag", { order: "value", dropNull: false, search: "a", ignoreCase: true }).collect()),
+    );
+
+    for (const how of ["inner", "left", "full"] as const) {
+      const chJ = remL
+        .join(rRef, {
+          on: { k: "rk" },
+          how,
+          where: (l, r) => l.f64.gt(r.min_px),
+          expect: "m:m",
+        })
+        .sortBy("id", { by: "min_px", nulls: "last" });
+      const locJ = locL
+        .join(rTbl, {
+          on: { k: "rk" },
+          how,
+          where: (l, r) => l.f64.gt(r.min_px),
+        })
+        .sortBy("id", { by: "min_px", nulls: "last" });
+      assert.deepEqual(canonicalRows(locJ.collect()), canonicalRows(await chJ.collect()), `join ${how} with where`);
+    }
+    for (const how of ["semi", "anti"] as const) {
+      const chJ = remL
+        .join(rRef, {
+          on: { k: "rk" },
+          how,
+          where: (l, r) => l.f64.gt(r.min_px),
+          expect: "m:m",
+        })
+        .sortBy("id");
+      const locJ = locL
+        .join(rTbl, {
+          on: { k: "rk" },
+          how,
+          where: (l, r) => l.f64.gt(r.min_px),
+        })
+        .sortBy("id");
+      assert.deepEqual(canonicalRows(locJ.collect()), canonicalRows(await chJ.collect()), `join ${how} with where`);
+    }
+
+    const chLj = remL
+      .leftJoin(rRef, { on: { k: "rk" }, where: (l, r) => r.active.and(l.id.ge(1)), expect: "m:m" })
+      .sortBy("id", { by: "min_px", nulls: "last" });
+    const locLj = locL
+      .leftJoin(rTbl, { on: { k: "rk" }, where: (l, r) => r.active.and(l.id.ge(1)) })
+      .sortBy("id", { by: "min_px", nulls: "last" });
+    assert.deepEqual(canonicalRows(locLj.collect()), canonicalRows(await chLj.collect()), "leftJoin with where");
+  } finally {
+    await conn.disconnect();
+    db.exec("DROP TABLE IF EXISTS default.local_misc_l");
+    db.exec("DROP TABLE IF EXISTS default.local_misc_r");
+  }
+});
+
+test("L9, L10 [fixture]: toLocal() evaluates last() and relativeTime (ago/now/recordedAt cutoff) via explicit { now }, preserves L10 purity, and throws E-PARAM when omitted", async () => {
+  const { fromRows } = await import("../src/io.ts");
+  db.exec("DROP TABLE IF EXISTS default.local_rel_l");
+  db.exec("DROP TABLE IF EXISTS default.local_rel_r");
+  db.exec(`
+    CREATE TABLE default.local_rel_l (
+      id Int32,
+      sym String,
+      ts DateTime64(3, 'UTC'),
+      d Date
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.local_rel_l VALUES
+      (1, 'A', '2026-01-10 08:30:00.000', '2026-01-08'),
+      (2, 'A', '2026-01-10 10:00:00.000', '2026-01-09'),
+      (3, 'A', '2026-01-10 11:30:00.000', '2026-01-10')
+  `);
+  db.exec(`
+    CREATE TABLE default.local_rel_r (
+      sym String,
+      ts DateTime64(3, 'UTC'),
+      r_rec DateTime64(3, 'UTC'),
+      seq Int32,
+      val Float64
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.local_rel_r VALUES
+      ('A', '2026-01-10 08:00:00.000', '2026-01-10 08:30:00.000', 1, 10.0),
+      ('A', '2026-01-10 09:00:00.000', '2026-01-10 11:30:00.000', 2, 20.0)
+  `);
+
+  const NOW_A = "2026-01-10T12:00:00Z";
+  const NOW_B = "2026-01-10T10:30:00Z";
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const lRef = tableRef("default", "local_rel_l", { id: t.Int32, sym: t.String, ts: t.DateTime64(3, "UTC"), d: t.Date });
+    const rRef = tableRef("default", "local_rel_r", { sym: t.String, ts: t.DateTime64(3, "UTC"), r_rec: t.DateTime64(3, "UTC"), seq: t.Int32, val: t.Float64 });
+    const [lTbl, rTbl] = await Promise.all([conn.attach(lRef).collect(), conn.attach(rRef).collect()]);
+
+    // 1. Compare last(), ago()/now(), and relative recordedAt cutoff against ClickHouse sql({ now })
+    const chLastTs = db.run(lRef.last("2h", { on: "ts" }).sortBy("id"), {}, {}, {}, NOW_A);
+    const locLastTs = toLocal(lTbl).last("2h", { on: "ts", now: NOW_A }).sortBy("id").collect();
+    assert.deepEqual(locLastTs.col("id").toFloat64Array(), Float64Array.from(chLastTs.map((r) => Number(r["id"]))));
+
+    const chLastDate = db.run(lRef.last("1d", { on: "d", tz: "UTC" }).sortBy("id"), {}, {}, {}, NOW_A);
+    const locLastDate = toLocal(lTbl, { now: NOW_A }).last("1d", { on: "d", tz: "UTC" }).sortBy("id").collect();
+    assert.deepEqual(locLastDate.col("id").toFloat64Array(), Float64Array.from(chLastDate.map((r) => Number(r["id"]))));
+
+    const chRelExpr = db.run(
+      lRef.filter((r) => r.ts.ge(ago("2h")).and(r.ts.le(now()))).assign(() => ({ snapshot_ts: now() })).sortBy("id"),
+      {},
+      {},
+      {},
+      NOW_A,
+    );
+    const locRelExpr = toLocal(lTbl)
+      .filter((r) => r.ts.ge(ago("2h")).and(r.ts.le(now())))
+      .assign(() => ({ snapshot_ts: now() }))
+      .sortBy("id")
+      .collect({ now: NOW_A });
+    assert.equal(locRelExpr.numRows, chRelExpr.length);
+    assert.deepEqual(locRelExpr.col("id").toFloat64Array(), Float64Array.from(chRelExpr.map((r) => Number(r["id"]))));
+    assert.equal(locRelExpr.col("snapshot_ts").get(0)?.toString(), "2026-01-10T12:00:00.000000000Z");
+
+    const chAsof = db.run(
+      lRef.asofJoin(rRef, {
+        on: "sym",
+        time: ["ts", "ts"],
+        tieBreak: "seq",
+        recordedAt: { right: "r_rec", cutoff: ago("1h") },
+      }).select("id", "val").sortBy("id"),
+      {},
+      {},
+      {},
+      NOW_A,
+    );
+    const locAsof = toLocal(lTbl, { now: NOW_A })
+      .asofJoin(rTbl, {
+        on: "sym",
+        time: ["ts", "ts"],
+        tieBreak: "seq",
+        recordedAt: { right: "r_rec", cutoff: ago("1h") },
+      })
+      .select("id", "val")
+      .sortBy("id")
+      .collect();
+    assert.deepEqual(
+      Array.from({ length: locAsof.numRows }, (_, i) => locAsof.col("val").get(i)),
+      chAsof.map((r) => (r["val"] === null ? null : Number(r["val"]))),
+    );
+
+    // 2. Precedence: terminal { now } overrides last({ now }) & toLocal({ now }); last({ now }) overrides toLocal({ now })
+    assert.deepEqual(
+      toLocal(lTbl, { now: NOW_A }).last("2h", { on: "ts", now: NOW_B }).sortBy("id").collect().col("id").toFloat64Array(),
+      new Float64Array([1, 2]),
+    );
+    assert.deepEqual(
+      toLocal(lTbl, { now: NOW_A }).last("2h", { on: "ts", now: NOW_A }).sortBy("id").head(10, { now: NOW_B }).col("id").toFloat64Array(),
+      new Float64Array([1, 2]),
+    );
+    const descProf = toLocal(lTbl, { now: NOW_A }).filter((r) => r.ts.le(now())).describe({ now: NOW_B });
+    assert.equal(descProf.rows, 2n);
+
+    // 3. L10 purity: system clock is NEVER accessed
+    const OrigDate = globalThis.Date;
+    class PoisonDate extends OrigDate {
+      constructor(...args: unknown[]) {
+        if (args.length === 0) throw new Error("L10 violation: zero-arg Date() called inside toLocal()");
+        super(...(args as [string | number]));
+      }
+      static override now(): number {
+        throw new Error("L10 violation: Date.now() called inside toLocal()");
+      }
+    }
+    globalThis.Date = PoisonDate as DateConstructor;
+    try {
+      const pureRes = toLocal(fromRows([{ ts: "2026-01-10T11:00:00Z", v: 1 }], { columns: { ts: t.DateTime("UTC"), v: t.Int32 } }), { now: NOW_A })
+        .last("2h", { on: "ts" })
+        .assign(() => ({ mark: now() }))
+        .collect();
+      assert.equal(pureRes.numRows, 1);
+    } finally {
+      globalThis.Date = OrigDate;
+    }
+
+    // 4. Missing { now } throws E-PARAM; malformed { now } throws E-TYPE
+    assert.equal(codeOf(() => toLocal(lTbl).filter((r) => r.ts.ge(ago("1h"))).collect()), "E-PARAM");
+    assert.equal(codeOf(() => toLocal(lTbl).assign(() => ({ x: now() })).collect()), "E-PARAM");
+    assert.equal(codeOf(() => toLocal(lTbl).last("1h", { on: "ts" }).collect()), "E-PARAM");
+    assert.equal(
+      codeOf(() =>
+        toLocal(lTbl)
+          .asofJoin(rTbl, { on: "sym", time: ["ts", "ts"], tieBreak: "seq", recordedAt: { right: "r_rec", cutoff: ago("1h") } })
+          .collect(),
+      ),
+      "E-PARAM",
+    );
+    assert.equal(codeOf(() => toLocal(lTbl, { now: "2026-01-10" })), "E-TYPE");
+    assert.equal(codeOf(() => toLocal(lTbl).collect({ now: 123 as never })), "E-TYPE");
+  } finally {
+    await conn.disconnect();
+    db.exec("DROP TABLE IF EXISTS default.local_rel_l");
+    db.exec("DROP TABLE IF EXISTS default.local_rel_r");
+  }
 });
 
 

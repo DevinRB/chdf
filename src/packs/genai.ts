@@ -67,6 +67,7 @@ import {
   strArrayOf,
   strListOf,
   unitScale,
+  withOptionalRoles,
 } from "./_shared.ts";
 import type { KeysOf, OptionalBucketCol, PackAggSchema, PackAssign, PackDurationUnit, QuantileCols, SchemaOfFrame } from "./_types.ts";
 
@@ -864,7 +865,7 @@ export const tokenUsage: <
     }
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "genai.tokenUsage", undefined, { serverOnly: true });
+      requireFrame(frame, "genai.tokenUsage");
       const timeCol = resolveTimeCol(frame, opts.time, "Timestamp");
       requireCol(frame, modelCol, { caller: "genai.tokenUsage", label: "model" });
       requireCol(frame, inCol, { numeric: true, caller: "genai.tokenUsage", label: "inputTokens" });
@@ -916,25 +917,26 @@ export const tokenUsage: <
         })
         .untyped();
 
-      const withDerived = grouped
-        .assign((r) => {
-          const calls = r["calls"]!.cast(t.Float64);
-          const inTok = r["input_tokens"]!.cast(t.Float64);
-          const outTok = r["output_tokens"]!.cast(t.Float64);
-          const cachedTok = r["cached_tokens"]!.cast(t.Float64);
-          const errs = r[errTmp]!.cast(t.Float64);
-          return {
-            total_tokens: inTok.add(outTok),
-            cache_hit_rate: when([[inTok.gt(0), cachedTok.div(inTok)]], lit(0, t.Float64)),
-            avg_input_tokens: when([[calls.gt(0), inTok.div(calls)]], lit(0, t.Float64)),
-            avg_output_tokens: when([[calls.gt(0), outTok.div(calls)]], lit(0, t.Float64)),
-            error_rate: when([[calls.gt(0), errs.div(calls)]], lit(0, t.Float64)),
-          };
-        })
-        .untyped()
-        .drop(errTmp as never)
-        .untyped()
-        .withRoles({
+      const withDerived = withOptionalRoles(
+        grouped
+          .assign((r) => {
+            const calls = r["calls"]!.cast(t.Float64);
+            const inTok = r["input_tokens"]!.cast(t.Float64);
+            const outTok = r["output_tokens"]!.cast(t.Float64);
+            const cachedTok = r["cached_tokens"]!.cast(t.Float64);
+            const errs = r[errTmp]!.cast(t.Float64);
+            return {
+              total_tokens: inTok.add(outTok),
+              cache_hit_rate: when([[inTok.gt(0), cachedTok.div(inTok)]], lit(0, t.Float64)),
+              avg_input_tokens: when([[calls.gt(0), inTok.div(calls)]], lit(0, t.Float64)),
+              avg_output_tokens: when([[calls.gt(0), outTok.div(calls)]], lit(0, t.Float64)),
+              error_rate: when([[calls.gt(0), errs.div(calls)]], lit(0, t.Float64)),
+            };
+          })
+          .untyped()
+          .drop(errTmp as never)
+          .untyped(),
+        {
           measures: Object.freeze([
             Object.freeze(["calls", additiveRole()] as const),
             Object.freeze(["input_tokens", additiveRole({ unit: "tokens" })] as const),
@@ -946,8 +948,8 @@ export const tokenUsage: <
             Object.freeze(["avg_output_tokens", ratioRole("output_tokens", "calls")] as const),
             Object.freeze(["error_rate", nonAdditiveRole("Error rate is a ratio and cannot be summed or averaged across groups.")] as const),
           ]),
-        })
-        .untyped();
+        },
+      ).untyped();
 
       return sortBySpecs(withDerived, groupKeys.map((k) => asc(k)));
     }) as unknown as FrameFn<S, TokenUsageSchema<S, Model, BucketAs, Every, By>>;
@@ -990,8 +992,8 @@ export const costAttribution: <
     pricing: AnyFrame,
     opts: CostAttributionOptions<Model, Summarize, By, CacheWriteTok, CurrencyCol> = {},
   ): Frame<CostAttributionSchema<SchemaOfFrame<L>, Model, Summarize, By, CacheWriteTok, CurrencyCol>> => {
-    requireFrame(spans, "genai.costAttribution", "spans", { serverOnly: true });
-    requireFrame(pricing, "genai.costAttribution", "pricing", { serverOnly: true });
+    requireFrame(spans, "genai.costAttribution", "spans");
+    requireFrame(pricing, "genai.costAttribution", "pricing");
 
     const modelCol = ident(opts.model ?? "model");
     const pricingModelCol = ident(opts.pricingModel ?? opts.model ?? "model");
@@ -1122,20 +1124,18 @@ export const costAttribution: <
         }
         return rec;
       })
-      .untyped()
-      .withRoles({
-        eventTime: sEff,
-        ...(resolvedTieBreak === "unique" ? { entityKeys: Object.freeze([modelCol]), uniqueOrder: true as const } : {}),
-      })
       .untyped();
+    const pricingPreparedRoled = withOptionalRoles(pricingPrepared, {
+      eventTime: sEff,
+      ...(resolvedTieBreak === "unique" ? { entityKeys: Object.freeze([modelCol]), uniqueOrder: true as const } : {}),
+    }).untyped();
 
-    const spansPrepared = (spans as unknown as Frame<DynamicSchema>)
-      .untyped()
-      .withRoles({ eventTime: timeCol })
-      .untyped();
+    const spansPrepared = withOptionalRoles((spans as unknown as Frame<DynamicSchema>).untyped(), {
+      eventTime: timeCol,
+    }).untyped();
 
     const joined = spansPrepared
-      .asofJoin(pricingPrepared, {
+      .asofJoin(pricingPreparedRoled, {
         on: [modelCol] as never,
         time: [timeCol, sEff] as never,
         direction: "backward",
@@ -1208,17 +1208,15 @@ export const costAttribution: <
     const cleaned = (withCosts as unknown as { drop(...cols: string[]): Frame<DynamicSchema> }).drop(...dropCols).untyped();
 
     if (!summarize) {
-      return cleaned
-        .withRoles({
-          measures: Object.freeze([
-            Object.freeze(["input_cost", additiveRole(costExtra)] as const),
-            Object.freeze(["output_cost", additiveRole(costExtra)] as const),
-            Object.freeze(["cache_cost", additiveRole(costExtra)] as const),
-            Object.freeze(["total_cost", additiveRole(costExtra)] as const),
-            Object.freeze(["cache_savings", additiveRole(costExtra)] as const),
-          ]),
-        })
-        .untyped() as unknown as Frame<CostAttributionSchema<SchemaOfFrame<L>, Model, Summarize, By, CacheWriteTok, CurrencyCol>>;
+      return withOptionalRoles(cleaned, {
+        measures: Object.freeze([
+          Object.freeze(["input_cost", additiveRole(costExtra)] as const),
+          Object.freeze(["output_cost", additiveRole(costExtra)] as const),
+          Object.freeze(["cache_cost", additiveRole(costExtra)] as const),
+          Object.freeze(["total_cost", additiveRole(costExtra)] as const),
+          Object.freeze(["cache_savings", additiveRole(costExtra)] as const),
+        ]),
+      }).untyped() as unknown as Frame<CostAttributionSchema<SchemaOfFrame<L>, Model, Summarize, By, CacheWriteTok, CurrencyCol>>;
     }
 
     const pricedTmp = "__genai_priced_calls";
@@ -1260,29 +1258,29 @@ export const costAttribution: <
       })
       .untyped()
       .drop(pricedTmp as never)
-      .untyped()
-      .withRoles({
-        measures: Object.freeze([
-          Object.freeze(["calls", additiveRole()] as const),
-          Object.freeze(["input_tokens", additiveRole({ unit: "tokens" })] as const),
-          Object.freeze(["output_tokens", additiveRole({ unit: "tokens" })] as const),
-          Object.freeze(["cached_tokens", additiveRole({ unit: "tokens" })] as const),
-          ...(cacheWriteTokCol
-            ? [Object.freeze(["cache_write_tokens", additiveRole({ unit: "tokens" })] as const)]
-            : []),
-          Object.freeze(["input_cost", additiveRole(costExtra)] as const),
-          Object.freeze(["output_cost", additiveRole(costExtra)] as const),
-          Object.freeze(["cache_cost", additiveRole(costExtra)] as const),
-          Object.freeze(["total_cost", additiveRole(costExtra)] as const),
-          Object.freeze(["cache_savings", additiveRole(costExtra)] as const),
-          Object.freeze(["cost_per_call", ratioRole("total_cost", "calls")] as const),
-        ]),
-      })
       .untyped();
 
+    const roledSummary = withOptionalRoles(summary, {
+      measures: Object.freeze([
+        Object.freeze(["calls", additiveRole()] as const),
+        Object.freeze(["input_tokens", additiveRole({ unit: "tokens" })] as const),
+        Object.freeze(["output_tokens", additiveRole({ unit: "tokens" })] as const),
+        Object.freeze(["cached_tokens", additiveRole({ unit: "tokens" })] as const),
+        ...(cacheWriteTokCol
+          ? [Object.freeze(["cache_write_tokens", additiveRole({ unit: "tokens" })] as const)]
+          : []),
+        Object.freeze(["input_cost", additiveRole(costExtra)] as const),
+        Object.freeze(["output_cost", additiveRole(costExtra)] as const),
+        Object.freeze(["cache_cost", additiveRole(costExtra)] as const),
+        Object.freeze(["total_cost", additiveRole(costExtra)] as const),
+        Object.freeze(["cache_savings", additiveRole(costExtra)] as const),
+        Object.freeze(["cost_per_call", ratioRole("total_cost", "calls")] as const),
+      ]),
+    }).untyped();
+
     return (byCols.length > 0
-      ? sortBySpecs(summary, [desc("total_cost"), ...byCols.map((c) => asc(c))])
-      : summary) as unknown as Frame<CostAttributionSchema<SchemaOfFrame<L>, Model, Summarize, By, CacheWriteTok, CurrencyCol>>;
+      ? sortBySpecs(roledSummary, [desc("total_cost"), ...byCols.map((c) => asc(c))])
+      : roledSummary) as unknown as Frame<CostAttributionSchema<SchemaOfFrame<L>, Model, Summarize, By, CacheWriteTok, CurrencyCol>>;
   },
 );
 
@@ -1339,7 +1337,7 @@ export const latencyMetrics: <
     }
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "genai.latencyMetrics", undefined, { serverOnly: true });
+      requireFrame(frame, "genai.latencyMetrics");
       const timeCol = resolveTimeCol(frame, opts.time, "Timestamp");
       requireCol(frame, durationCol, { numeric: true, caller: "genai.latencyMetrics", label: "duration" });
       requireCol(frame, outTokCol, { numeric: true, caller: "genai.latencyMetrics", label: "outputTokens" });
@@ -1443,11 +1441,11 @@ export const latencyMetrics: <
         })
         .untyped()
         .drop(outTmp as never, decSumTmp as never)
-        .untyped()
-        .withRoles({ measures: Object.freeze(roleMeasures) })
         .untyped();
 
-      return groupKeys.length > 0 ? sortBySpecs(out, groupKeys.map((k) => asc(k))) : out;
+      const roled = withOptionalRoles(out, { measures: Object.freeze(roleMeasures) }).untyped();
+
+      return groupKeys.length > 0 ? sortBySpecs(roled, groupKeys.map((k) => asc(k))) : roled;
     }) as unknown as FrameFn<S, LatencyMetricsSchema<S, By, BucketAs, Every, Quantiles, Ttft>>;
   },
 );
@@ -1483,7 +1481,7 @@ export const evalSummary: <
     const byCols = opts.by !== undefined ? dedupe(strListOf(opts.by, "genai.evalSummary", "by")) : ["model"];
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "genai.evalSummary", undefined, { serverOnly: true });
+      requireFrame(frame, "genai.evalSummary");
       requireCol(frame, scoreCol, { numeric: true, caller: "genai.evalSummary", label: "score" });
       for (const c of byCols) requireCol(frame, c, { caller: "genai.evalSummary", label: "by" });
 
@@ -1525,21 +1523,21 @@ export const evalSummary: <
         })
         .untyped()
         .drop(passTmp as never)
-        .untyped()
-        .withRoles({
-          measures: Object.freeze([
-            Object.freeze(["eval_count", additiveRole()] as const),
-            Object.freeze(["mean_score", nonAdditiveRole("Mean evaluation score cannot be re-averaged across groups.")] as const),
-            Object.freeze(["pass_rate", nonAdditiveRole("Evaluation pass rate cannot be re-averaged across groups.")] as const),
-            Object.freeze(["p10_score", nonAdditiveRole("Score quantile cannot be re-averaged across groups.")] as const),
-            Object.freeze(["p50_score", nonAdditiveRole("Score quantile cannot be re-averaged across groups.")] as const),
-            Object.freeze(["p90_score", nonAdditiveRole("Score quantile cannot be re-averaged across groups.")] as const),
-            Object.freeze(["std_score", nonAdditiveRole("Score standard deviation cannot be re-averaged across groups.")] as const),
-          ]),
-        })
         .untyped();
 
-      return byCols.length > 0 ? sortBySpecs(out, byCols.map((c) => asc(c))) : out;
+      const roled = withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze(["eval_count", additiveRole()] as const),
+          Object.freeze(["mean_score", nonAdditiveRole("Mean evaluation score cannot be re-averaged across groups.")] as const),
+          Object.freeze(["pass_rate", nonAdditiveRole("Evaluation pass rate cannot be re-averaged across groups.")] as const),
+          Object.freeze(["p10_score", nonAdditiveRole("Score quantile cannot be re-averaged across groups.")] as const),
+          Object.freeze(["p50_score", nonAdditiveRole("Score quantile cannot be re-averaged across groups.")] as const),
+          Object.freeze(["p90_score", nonAdditiveRole("Score quantile cannot be re-averaged across groups.")] as const),
+          Object.freeze(["std_score", nonAdditiveRole("Score standard deviation cannot be re-averaged across groups.")] as const),
+        ]),
+      }).untyped();
+
+      return byCols.length > 0 ? sortBySpecs(roled, byCols.map((c) => asc(c))) : roled;
     }) as unknown as FrameFn<S, EvalSummarySchema<S, By>>;
   },
 );
@@ -1580,7 +1578,7 @@ export const agentTraceTree: <
     const toolOps = strArrayOf(opts.toolOperations, DEFAULT_TOOL_OPS, "genai.agentTraceTree", "toolOperations");
 
     return ((frame: Frame<S>) => {
-      requireFrame(frame, "genai.agentTraceTree", undefined, { serverOnly: true });
+      requireFrame(frame, "genai.agentTraceTree");
       const { traceIdCol, spanIdCol } = resolveTraceEntityCols(frame, opts.traceId, opts.spanId);
       const timeCol = resolveTimeCol(frame, opts.time, "Timestamp");
       requireCol(frame, traceIdCol, { caller: "genai.agentTraceTree", label: "traceId" });
@@ -1712,8 +1710,10 @@ export const agentTraceTree: <
         }))
         .untyped()
         .drop(rootOpTmp as never, anyOpTmp as never)
-        .untyped()
-        .withRoles({
+        .untyped();
+
+      return sortBySpecs(
+        withOptionalRoles(aggregated, {
           measures: Object.freeze([
             Object.freeze(["span_count", additiveRole()] as const),
             Object.freeze(["llm_calls", additiveRole()] as const),
@@ -1722,10 +1722,9 @@ export const agentTraceTree: <
             Object.freeze(["total_tokens", additiveRole({ unit: "tokens" })] as const),
             Object.freeze(["total_duration_ms", nonAdditiveRole("Trace cumulative span duration is not wall-clock additive across traces.", "ms")] as const),
           ]),
-        })
-        .untyped();
-
-      return sortBySpecs(aggregated, [asc(traceIdCol)]);
+        }).untyped(),
+        [asc(traceIdCol)],
+      );
     }) as unknown as FrameFn<S, AgentTraceTreeSchema<S, TraceId>>;
   },
 );
