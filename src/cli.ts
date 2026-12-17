@@ -21,12 +21,61 @@ import { partHealth, queryLogSummary, stuckMutations } from "./packs/ops.ts";
 import { buildDoctorReport, defaultCapabilities } from "./probe.ts";
 import { buildPullQueries, compileTableFilter, globToLikePattern, parseOverlay, parseTablePatterns, snapshotOf, STATEMENTS, typesOf, type Row, type TableFilter } from "./pull.ts";
 import { decodeRowBinaryRaw } from "./rowbinary.ts";
-import { pruneHashes, seal, type SealableQuery } from "./seal.ts";
+import { pruneHashes, seal, sealedTypesOf, type SealableQuery } from "./seal.ts";
+import { signManifestAsync } from "./sealed.ts";
 import { fileExpr, openSource, snapshotFromSource, sqliteExpr, type SourceDescriptor } from "./sources.ts";
 import { COMPILER_VERSION } from "./sql.ts";
 import { concatBytes, createDirectTransport } from "./transport.ts";
 import { t } from "./types.ts";
 import { canonical } from "./value.ts";
+
+const ED25519_PKCS8_PREFIX = Uint8Array.from([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+  0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+]);
+
+async function importEd25519PrivateKeyCli(raw: string): Promise<CryptoKey> {
+  const trimmed = raw.trim();
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle || typeof subtle.importKey !== "function") {
+    fail("E-CAPABILITY", "WebCrypto SubtleCrypto is required for Ed25519 manifest signing.");
+  }
+  const toBuf = (bytes: Uint8Array): Uint8Array<ArrayBuffer> => {
+    const out = new Uint8Array(bytes.byteLength);
+    out.set(bytes);
+    return out;
+  };
+  const wrapSeed = (seed: Uint8Array): Uint8Array<ArrayBuffer> => {
+    const pkcs8 = new Uint8Array(ED25519_PKCS8_PREFIX.byteLength + seed.byteLength);
+    pkcs8.set(ED25519_PKCS8_PREFIX, 0);
+    pkcs8.set(seed, ED25519_PKCS8_PREFIX.byteLength);
+    return pkcs8;
+  };
+  const failBadKey = (): never =>
+    fail("E-TYPE", "Invalid Ed25519 private key in signing env variable; expected PKCS#8 PEM, PKCS#8 DER base64/hex, or 32-byte seed.");
+
+  let pkcs8: Uint8Array<ArrayBuffer> | undefined;
+  const pemMatch = /^-----BEGIN PRIVATE KEY-----\s*([\s\S]+?)\s*-----END PRIVATE KEY-----$/.exec(trimmed);
+  if (pemMatch) {
+    pkcs8 = toBuf(Buffer.from(pemMatch[1]!.replace(/\s+/g, ""), "base64"));
+  } else if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    pkcs8 = wrapSeed(Buffer.from(trimmed, "hex"));
+  } else if (/^[0-9a-fA-F]{96}$/.test(trimmed)) {
+    pkcs8 = toBuf(Buffer.from(trimmed, "hex"));
+  } else if (/^[A-Za-z0-9+/_-]+=*$/.test(trimmed)) {
+    const norm = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+    const pad = norm.length % 4 === 0 ? norm : norm + "=".repeat(4 - (norm.length % 4));
+    const bytes = Buffer.from(pad, "base64");
+    if (bytes.byteLength === 32) pkcs8 = wrapSeed(bytes);
+    else if (bytes.byteLength >= 46) pkcs8 = toBuf(bytes);
+  }
+  if (!pkcs8 || pkcs8.byteLength < 46) return failBadKey();
+  try {
+    return await subtle.importKey("pkcs8", pkcs8, { name: "Ed25519" }, false, ["sign"]);
+  } catch {
+    return failBadKey();
+  }
+}
 
 export interface CliIo {
   stdout(text: string): void;
@@ -83,7 +132,7 @@ const ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   info: ["help", "snapshot", "url", "local", "path", ...SOURCE_FLAGS, "db", "databases", "table", "json", ...AUTH_FLAGS],
   describe: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "top", "exact", "scan", "window", "json", ...AUTH_FLAGS],
   pull: ["help", "url", "local", "path", ...SOURCE_FLAGS, "db", "databases", "table", "exclude", "overlay", "profile", "profile-rows", "out", "types", "type-name", "contracts", "now", "no-stats", "no-docs", ...AUTH_FLAGS],
-  seal: ["help", "target", "snapshot", "out", "format", "view-db", "view-definer", "reader-role", "mv-db", "now", "allow-raw", "public-origin", "acknowledge-count-disclosure", "require-causal", "no-assumptions", "fail-on-advisory", "strip-governance", "prune", "sign-key-env", "sign-key-id"],
+  seal: ["help", "target", "snapshot", "out", "types", "type-name", "contracts", "no-docs", "format", "view-db", "view-definer", "reader-role", "mv-db", "now", "allow-raw", "public-origin", "acknowledge-count-disclosure", "require-causal", "no-assumptions", "fail-on-advisory", "strip-governance", "prune", "sign-key-env", "sign-ed25519-env", "sign-algorithm", "sign-key-id"],
   check: ["help", "snapshot", "now", "require-causal", "no-assumptions", "fail-on-advisory", "json"],
   head: ["help", "url", "local", "path", ...SOURCE_FLAGS, "table", "snapshot", "db", "databases", "columns", "limit", "max-width", "json", "csv", "ndjson", ...AUTH_FLAGS],
   run: ["help", "export", "url", "local", "path", ...SOURCE_FLAGS, "snapshot", "db", "databases", "param", "limit", "max-width", "now", "sql", "dry-run", "json", "csv", "ndjson", ...AUTH_FLAGS],
@@ -945,15 +994,16 @@ const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
     "  chdf pull --file ./trades.parquet --out catalog.json --types catalog.d.ts",
   ].join("\n"),
   seal: [
-    "Usage: chdf seal <module> --target <handlers|endpoints|views|direct|mv> [--snapshot <catalog.json>] [--out <dir>] [--format <row_binary|arrow|negotiated>] [--view-db <db>] [--view-definer <role>] [--reader-role <role>] [--mv-db <db>] [--now <iso>] [--strip-governance] [--sign-key-env <VAR>] [--sign-key-id <id>] [--prune <deployed.json>] [--allow-raw] [--public-origin] [--acknowledge-count-disclosure] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
+    "Usage: chdf seal <module> --target <t1,t2,...> [--snapshot <catalog.json>] [--out <dir>] [--types <sealed.d.ts>] [--type-name <name>] [--contracts <pkg>] [--no-docs] [--format <row_binary|arrow|negotiated>] [--view-db <db>] [--view-definer <role>] [--reader-role <role>] [--mv-db <db>] [--now <iso>] [--strip-governance] [--sign-key-env <VAR> | --sign-ed25519-env <VAR>] [--sign-algorithm <hmac-sha256|ed25519>] [--sign-key-id <id>] [--prune <deployed.json>] [--allow-raw] [--public-origin] [--acknowledge-count-disclosure] [--require-causal] [--no-assumptions] [--fail-on-advisory]",
     "",
     "Freeze exported query frames into a content-addressed `manifest.json` (plus optional",
-    "HMAC signature `manifest.sig` via `--sign-key-env`) and server execution artifacts.",
+    "typed `.d.ts` manifest contracts via `--types`, detached HMAC/Ed25519 signature",
+    "`manifest.sig`, and multi-target server execution artifacts without clobbering `manifest.json`).",
     "",
     "Examples:",
-    "  chdf seal ./queries.ts --target endpoints --snapshot ./catalog.json --out ./sealed",
-    "  chdf seal ./queries.ts --target views --view-db chdf_views --reader-role analytics_reader --out ./sealed",
-    "  chdf seal ./queries.ts --target mv --mv-db chdf_mv --out ./sealed",
+    "  chdf seal ./queries.ts --target endpoints --snapshot ./catalog.json --out ./sealed --types ./sealed/queries.d.ts",
+    "  chdf seal ./queries.ts --target endpoints,mv --snapshot ./catalog.json --mv-db chdf_mv --out ./sealed",
+    "  chdf seal ./queries.ts --target endpoints --sign-ed25519-env CHDF_ED25519_KEY --sign-key-id k1 --out ./sealed",
   ].join("\n"),
   check: [
     "Usage: chdf check <module> [--snapshot <catalog.json>] [--now <iso>] [--require-causal] [--no-assumptions] [--fail-on-advisory] [--json]",
@@ -1400,28 +1450,58 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     if (cmd === "seal") {
       const entryPath = positional[0];
       if (!entryPath) fail("E-TYPE", "chdf seal requires a query module path: chdf seal <module> --target <target>.");
-      const target = strFlag(flags, "target") as SealTarget | undefined;
-      if (!target) fail("E-TYPE", "chdf seal requires --target <handlers|endpoints|views|direct|mv>.");
+      const rawTarget = strFlag(flags, "target");
+      if (!rawTarget) fail("E-TYPE", "chdf seal requires --target <handlers|endpoints|views|direct|mv>.");
+      const targetList = rawTarget
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean) as SealTarget[];
+      if (!targetList.length) fail("E-TYPE", "chdf seal requires at least one --target value.");
+
       const signKeyEnv = strFlag(flags, "sign-key-env");
+      const signEdEnv = strFlag(flags, "sign-ed25519-env");
+      const rawSignAlg = strFlag(flags, "sign-algorithm");
       const signKeyId = strFlag(flags, "sign-key-id");
-      if (signKeyId !== undefined && signKeyEnv === undefined) {
-        fail("E-TYPE", "chdf seal --sign-key-id requires --sign-key-env <VAR>.");
+      if (signKeyEnv !== undefined && signEdEnv !== undefined) {
+        fail("E-TYPE", "chdf seal accepts either --sign-key-env or --sign-ed25519-env, not both.");
       }
-      let signKey: string | undefined;
-      if (signKeyEnv !== undefined) {
-        const val = process.env[signKeyEnv];
+      if (rawSignAlg !== undefined && rawSignAlg !== "hmac-sha256" && rawSignAlg !== "ed25519") {
+        fail("E-TYPE", `chdf seal --sign-algorithm must be "hmac-sha256" or "ed25519", got ${JSON.stringify(rawSignAlg)}.`);
+      }
+      if (signEdEnv !== undefined && rawSignAlg === "hmac-sha256") {
+        fail("E-TYPE", 'chdf seal --sign-ed25519-env cannot be combined with --sign-algorithm "hmac-sha256".');
+      }
+      const signAlg: "hmac-sha256" | "ed25519" | undefined =
+        signEdEnv !== undefined ? "ed25519" : rawSignAlg ?? (signKeyEnv !== undefined ? "hmac-sha256" : undefined);
+      if (signAlg !== undefined && signKeyEnv === undefined && signEdEnv === undefined) {
+        fail("E-TYPE", `chdf seal --sign-algorithm ${signAlg} requires --sign-key-env <VAR> or --sign-ed25519-env <VAR>.`);
+      }
+      if (signKeyId !== undefined && signKeyEnv === undefined && signEdEnv === undefined) {
+        fail("E-TYPE", "chdf seal --sign-key-id requires --sign-key-env <VAR> or --sign-ed25519-env <VAR>.");
+      }
+
+      let hmacSignKey: string | undefined;
+      let edPrivateKey: CryptoKey | undefined;
+      const envVar = signEdEnv ?? signKeyEnv;
+      if (envVar !== undefined) {
+        const val = process.env[envVar];
         if (!val) {
-          fail("E-TYPE", `chdf seal --sign-key-env ${JSON.stringify(signKeyEnv)} is unset or empty.`);
+          fail("E-TYPE", `chdf seal --${signEdEnv !== undefined ? "sign-ed25519-env" : "sign-key-env"} ${JSON.stringify(envVar)} is unset or empty.`);
         }
-        signKey = val;
+        if (signAlg === "ed25519") {
+          edPrivateKey = await importEd25519PrivateKeyCli(val);
+        } else {
+          hmacSignKey = val;
+        }
       }
+
       const snapPath = strFlag(flags, "snapshot");
       const snapshot = snapPath ? (JSON.parse(readFileSync(resolve(snapPath), "utf8")) as CatalogSnapshot) : undefined;
       const { queries, parameterOptions } = await loadQueryModule(entryPath);
       const formatFlag = strFlag(flags, "format") as "row_binary" | "arrow" | "negotiated" | undefined;
       const stripGovernance = flags["strip-governance"] === true;
       const output = seal(queries, {
-        target,
+        ...(targetList.length === 1 ? { target: targetList[0] } : { targets: targetList }),
         ...(snapshot ? { snapshot } : {}),
         ...(parameterOptions ? { parameterOptions } : {}),
         ...(strFlag(flags, "view-db") ? { viewDatabase: strFlag(flags, "view-db")! } : {}),
@@ -1437,11 +1517,20 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         ...(flags["fail-on-advisory"] === true ? { failOnAdvisory: true } : {}),
         ...(formatFlag ? { format: formatFlag } : {}),
         ...(stripGovernance ? { stripGovernance: true } : {}),
-        ...(signKey !== undefined ? { signKey } : {}),
-        ...(signKeyId !== undefined ? { signKeyId } : {}),
+        ...(hmacSignKey !== undefined ? { signKey: hmacSignKey } : {}),
+        ...(hmacSignKey !== undefined && signKeyId !== undefined ? { signKeyId } : {}),
       });
       const outDir = resolve(strFlag(flags, "out") ?? "sealed");
       mkdirSync(outDir, { recursive: true });
+      const writeSigFile = (path: string, sig: { readonly alg: string; readonly keyId?: string; readonly sig: string }): void => {
+        const canonicalSig = {
+          alg: sig.alg,
+          ...(sig.keyId !== undefined ? { keyId: sig.keyId } : {}),
+          sig: sig.sig,
+        };
+        writeFileSync(path, `${JSON.stringify(canonicalSig, null, 2)}\n`, "utf8");
+      };
+
       const manifestPath = resolve(outDir, "manifest.json");
       writeFileSync(manifestPath, `${JSON.stringify(output.manifest, null, 2)}\n`, "utf8");
       const written = [manifestPath];
@@ -1452,7 +1541,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
           written.push(p);
         }
       } else {
-        const artifactFile = target === "handlers" ? "handlers.xml" : target === "endpoints" ? "endpoints.json" : target === "views" ? "views.sql" : "direct.sql";
+        const singleTarget = targetList[0]!;
+        const artifactFile = singleTarget === "handlers" ? "handlers.xml" : singleTarget === "endpoints" ? "endpoints.json" : singleTarget === "views" ? "views.sql" : "direct.sql";
         const artifactPath = resolve(outDir, artifactFile);
         writeFileSync(artifactPath, output.serverArtifact, "utf8");
         written.push(artifactPath);
@@ -1462,18 +1552,68 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         writeFileSync(governancePath, `${JSON.stringify(output.governance, null, 2)}\n`, "utf8");
         written.push(governancePath);
       }
-      if (output.signature) {
+      let primarySig = output.signature;
+      if (edPrivateKey !== undefined) {
+        primarySig = await signManifestAsync(output.manifest, {
+          alg: "ed25519",
+          privateKey: edPrivateKey,
+          ...(signKeyId !== undefined ? { keyId: signKeyId } : {}),
+        });
+      }
+      if (primarySig) {
         const sigPath = resolve(outDir, "manifest.sig");
-        const canonicalSig = {
-          alg: output.signature.alg,
-          ...(output.signature.keyId !== undefined ? { keyId: output.signature.keyId } : {}),
-          sig: output.signature.sig,
-        };
-        writeFileSync(sigPath, `${JSON.stringify(canonicalSig, null, 2)}\n`, "utf8");
+        writeSigFile(sigPath, primarySig);
         written.push(sigPath);
       }
+      if (output.outputs && Object.keys(output.outputs).length > 1) {
+        for (const [tgt, tOut] of Object.entries(output.outputs)) {
+          if (!tOut) continue;
+          const mPath = resolve(outDir, `manifest.${tgt}.json`);
+          writeFileSync(mPath, `${JSON.stringify(tOut.manifest, null, 2)}\n`, "utf8");
+          written.push(mPath);
+          if (tOut.governance) {
+            const gPath = resolve(outDir, `governance.${tgt}.json`);
+            writeFileSync(gPath, `${JSON.stringify(tOut.governance, null, 2)}\n`, "utf8");
+            written.push(gPath);
+          }
+          let tSig = tOut.signature;
+          if (edPrivateKey !== undefined) {
+            tSig =
+              tOut.manifest === output.manifest && primarySig
+                ? primarySig
+                : await signManifestAsync(tOut.manifest, {
+                    alg: "ed25519",
+                    privateKey: edPrivateKey,
+                    ...(signKeyId !== undefined ? { keyId: signKeyId } : {}),
+                  });
+          }
+          if (tSig) {
+            const sPath = resolve(outDir, `manifest.${tgt}.sig`);
+            writeSigFile(sPath, tSig);
+            written.push(sPath);
+          }
+        }
+      }
+
+      const typesPath = strFlag(flags, "types");
+      if (typesPath) {
+        const resolvedTypes = resolve(typesPath);
+        mkdirSync(dirname(resolvedTypes), { recursive: true });
+        writeFileSync(
+          resolvedTypes,
+          sealedTypesOf(
+            output.manifest,
+            strFlag(flags, "type-name") ?? "SealedQueries",
+            strFlag(flags, "contracts") ?? "@chdf/chdf",
+            { docs: flags["no-docs"] !== true },
+          ),
+          "utf8",
+        );
+        written.push(resolvedTypes);
+      }
+
       for (const w of output.warnings) io.stderr(`WARNING: ${w}`);
-      io.stdout(`Sealed ${output.manifest.queries.length} query(ies) [${target}] -> ${written.join(", ")}`);
+      io.stdout(`Sealed ${output.manifest.queries.length} query(ies) [${targetList.join(",")}] -> ${written.join(", ")}`);
       const prunePath = strFlag(flags, "prune");
       if (prunePath) {
         const deployed = JSON.parse(readFileSync(resolve(prunePath), "utf8")) as readonly string[];

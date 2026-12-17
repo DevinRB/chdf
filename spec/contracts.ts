@@ -4409,7 +4409,7 @@ export type SignManifestAsyncOptions =
 
 /** Async WebCrypto Ed25519 or HMAC-SHA256 verification options for `verifyManifestSignatureAsync()` (§12.4, decision 0142). */
 export type VerifyManifestSignatureAsyncOptions =
-  | { readonly publicKey: CryptoKey; readonly keyId?: string }
+  | { readonly publicKey: CryptoKey | string | Uint8Array; readonly keyId?: string }
   | { readonly key: string | Uint8Array; readonly keyId?: string };
 
 /**
@@ -4425,6 +4425,8 @@ export type ParameterOptions = {
 /** Server-side route specification emitted in `endpoints.json` by `chdf seal --target endpoints` (§12.2, decision 0135). */
 export interface EndpointSpec {
   readonly schemaVersion?: "1.0";
+  /** Present when migrated from a legacy `"0.5"` specification by `createSealedHandler()` (§12.4, decision 0170). */
+  readonly migratedFrom?: "0.5";
   readonly hash: string;
   readonly alias: string;
   readonly route: string;
@@ -4441,6 +4443,43 @@ export interface EndpointSpec {
   readonly cacheTtlSeconds?: number;
 }
 
+/** Legacy v0.5 route specification accepted and migrated to `"1.0"` by `createSealedHandler()` (§12.4, decision 0170). */
+export interface LegacyEndpointSpec extends Omit<EndpointSpec, "schemaVersion" | "migratedFrom"> {
+  readonly schemaVersion: "0.5";
+}
+
+/** Either a frozen v1.0 `EndpointSpec` or a legacy v0.5 specification accepted on input. */
+export type EndpointSpecInput = EndpointSpec | LegacyEndpointSpec;
+
+/** Built-in CORS policy options for `createSealedHandler()` (`chdf/sealed`, decision 0170). */
+export interface CorsOptions {
+  /** Allowed origins: `"*"` (default unless `credentials: true`), an exact origin, an explicit list, or a per-request predicate returning `true`, `false`, or the allowed origin string. */
+  readonly origin?:
+    | string
+    | readonly string[]
+    | ((origin: string, request: Request) => boolean | string | null | undefined);
+  /** Emit `Access-Control-Allow-Credentials: true`. Rejects wildcard `origin: "*"` with `E-TYPE`. */
+  readonly credentials?: boolean;
+  /** Allowed preflight HTTP methods (`Access-Control-Allow-Methods`). Default `["GET", "POST", "OPTIONS"]`. */
+  readonly allowMethods?: readonly string[];
+  /** Allowed preflight request headers (`Access-Control-Allow-Headers`). */
+  readonly allowHeaders?: readonly string[];
+  /** Additional response headers exposed via `Access-Control-Expose-Headers`. */
+  readonly exposeHeaders?: readonly string[];
+  /** Preflight `Access-Control-Max-Age` in seconds. Default `86400`. */
+  readonly maxAge?: number;
+}
+
+/** Per-target compilation result emitted inside `SealOutput.outputs` when sealing multiple targets (§12.2, decision 0170). */
+export interface SealTargetOutput {
+  readonly manifest: SealManifest;
+  readonly serverArtifact: string;
+  readonly warnings: readonly string[];
+  readonly artifacts?: Readonly<Record<string, string>>;
+  readonly governance?: Readonly<Record<string, SealedGovernance>>;
+  readonly signature?: ManifestSignature;
+}
+
 /** What `chdf seal` writes. The runtime never applies `serverArtifact`; an administrator does. */
 export interface SealOutput {
   readonly manifest: SealManifest;
@@ -4452,8 +4491,10 @@ export interface SealOutput {
   readonly artifacts?: Readonly<Record<string, string>>;
   /** Per-alias governance audit map emitted when `stripGovernance: true` (sibling `governance.json`, decision 0135). */
   readonly governance?: Readonly<Record<string, SealedGovernance>>;
-  /** Detached HMAC-SHA256 signature emitted when `signKey` is provided (sibling `manifest.sig`, decision 0142). */
+  /** Detached HMAC-SHA256 or Ed25519 signature emitted when a signing key is provided (sibling `manifest.sig`, decisions 0142, 0170). */
   readonly signature?: ManifestSignature;
+  /** Per-target outputs when sealing multiple targets (`SealOptions.targets` or array `target`, decision 0170). */
+  readonly outputs?: Partial<Record<SealTarget, SealTargetOutput>>;
 }
 
 export type SealedEntry = SealedRouteEntry | SealedViewEntry | SealedDirectEntry;
@@ -4482,14 +4523,18 @@ export interface EndpointTransportOptions {
    * Default `true` (falls back to `RowBinaryWithNamesAndTypes` when Arrow is not imported).
    */
   readonly arrow?: boolean;
-  /** Optional detached signature checked at load time with `verifyKey` (§12.4, decision 0142). */
+  /** Optional detached signature checked against `verifyKey` or `publicKey` (§12.4, decisions 0142, 0170). */
   readonly signature?: ManifestSignature | string;
   /** Shared HMAC-SHA256 key authenticating `manifest` against `signature` (§12.4, decision 0142). */
   readonly verifyKey?: string | Uint8Array;
+  /** Optional Ed25519 public key authenticating `manifest` against `signature` (checked lazily before first query, §12.4, decision 0170). */
+  readonly publicKey?: CryptoKey | string | Uint8Array;
   /** Optional expected `keyId` when verifying `signature` (§12.4, decision 0142). */
   readonly keyId?: string;
   /** Transmit `param_*` values in a `multipart/form-data` body instead of URL query strings (§12.6, decision 0147). */
   readonly paramsInBody?: boolean;
+  /** HTTP method for `"endpoints"` / `"handlers"` routes: `"POST"` (default), `"GET"`, or `"auto"` (`GET` when `!paramsInBody` and URL `<= 1800` bytes, §12.2, decision 0170). */
+  readonly method?: "POST" | "GET" | "auto";
 }
 
 export interface SealedClientOptions {
@@ -4506,14 +4551,18 @@ export interface SealedClientOptions {
   readonly arrow?: boolean;
   /** Bounded in-memory cache for entries carrying `cacheTtlSeconds > 0`. Default `true`; pass `false` to disable (decision 0135). */
   readonly cache?: boolean | { readonly maxEntries?: number; readonly maxBytes?: number };
-  /** Optional detached signature checked at load time with `verifyKey` (§12.4, decision 0142). */
+  /** Optional detached signature checked against `verifyKey` or `publicKey` (§12.4, decisions 0142, 0170). */
   readonly signature?: ManifestSignature | string;
   /** Shared HMAC-SHA256 key authenticating `manifest` against `signature` (§12.4, decision 0142). */
   readonly verifyKey?: string | Uint8Array;
+  /** Optional Ed25519 public key authenticating `manifest` against `signature` (checked lazily before first query, §12.4, decision 0170). */
+  readonly publicKey?: CryptoKey | string | Uint8Array;
   /** Optional expected `keyId` when verifying `signature` (§12.4, decision 0142). */
   readonly keyId?: string;
   /** Transmit `param_*` values in a `multipart/form-data` body instead of URL query strings (§12.6, decision 0147). */
   readonly paramsInBody?: boolean;
+  /** HTTP method for `"endpoints"` / `"handlers"` routes: `"POST"` (default), `"GET"`, or `"auto"` (`GET` when `!paramsInBody` and URL `<= 1800` bytes, §12.2, decision 0170). */
+  readonly method?: "POST" | "GET" | "auto";
 }
 
 /** Structured audit event emitted by `createSealedHandler()` request/response/error hooks (§12.2, decision 0147). */
@@ -4564,10 +4613,12 @@ export interface SealedHandlerOptions {
   readonly maxBodyBytes?: number;
   /** Forward raw upstream ClickHouse error bodies and fetch errors (default `false`, returning sanitized JSON errors; decision 0141). */
   readonly exposeUpstreamErrors?: boolean;
-  /** Optional detached signature checked against `endpoints` at startup with `verifyKey` (§12.4, decision 0142). */
+  /** Optional detached signature checked against `endpoints` using `verifyKey` or `publicKey` (§12.4, decisions 0142, 0170). */
   readonly signature?: ManifestSignature | string;
   /** Shared HMAC-SHA256 key authenticating `endpoints` against `signature` (§12.4, decision 0142). */
   readonly verifyKey?: string | Uint8Array;
+  /** Optional Ed25519 public key authenticating `endpoints` against `signature` (checked lazily before the first request, §12.4, decision 0170). */
+  readonly publicKey?: CryptoKey | string | Uint8Array;
   /** Optional expected `keyId` when verifying `signature` (§12.4, decision 0142). */
   readonly keyId?: string;
   /** Total upstream execution deadline in milliseconds before aborting with HTTP 504 (`E-TIMEOUT`, decision 0147). */
@@ -4590,19 +4641,98 @@ export interface SealedHandlerOptions {
   readonly onResponse?: (event: SealedHandlerAuditEvent) => void;
   /** Audit callback invoked on authorization failure, upstream timeout, network error, upstream failure, or aborted stream (decision 0147, 0165). Exceptions are ignored. */
   readonly onError?: (event: SealedHandlerAuditEvent) => void;
+  /** Built-in CORS policy handling `OPTIONS` preflight, origin matching, `Vary: Origin`, and exposed headers across success and error responses (decision 0170). */
+  readonly cors?: boolean | CorsOptions;
+  /** Cache-Control strategy for `GET` endpoints with `cacheTtlSeconds > 0`: `"buffer"`/`true` buffers upstream bodies safely under `readonly = 1`, `"wait"` enables `wait_end_of_query=1`, `false` forces `no-store` (decision 0170). */
+  readonly cacheableGet?: boolean | "buffer" | "wait";
 }
 
-/** Compiler-free runtime client over a verified `SealManifest` (`chdf/sealed`, decision 0083). */
-export interface SealedClient {
+/** Parameterized typed options lookup shape inside a generated sealed manifest type (§12.2, decision 0170). */
+export type SealedOptionSpec = {
+  readonly params: Readonly<Record<string, BindValue>>;
+  readonly row: Schema;
+};
+
+/** Parameterized typed query entry inside a generated sealed manifest type (§12.2, decision 0170). */
+export type SealedQuerySpec = {
+  readonly params: Readonly<Record<string, BindValue>>;
+  readonly row: Schema;
+  readonly options?: Readonly<Record<string, SealedOptionSpec>>;
+};
+
+/** Map from sealed query alias to parameter, row, and options contracts for `createSealedClient<M>()` (§12.2, decision 0170). */
+export type SealedQueriesMap = {
+  readonly [alias: string]: SealedQuerySpec;
+};
+
+/** Untyped fallback manifest shape preserving dynamic `SealedClient` compatibility when no manifest type argument is supplied. */
+export type DynamicSealedQueries = {
+  readonly [alias: string]: {
+    readonly params: Readonly<Record<string, BindValue>>;
+    readonly row: DynamicSchema;
+    readonly options: Readonly<Record<string, { readonly params: Readonly<Record<string, BindValue>>; readonly row: DynamicSchema }>>;
+  };
+};
+
+type SealedOptionalAliases<M extends SealedQueriesMap> = {
+  [K in keyof M & string]: {} extends M[K]["params"] ? K : never;
+}[keyof M & string];
+
+type SealedQueriesWithOptions<M extends SealedQueriesMap> = {
+  [K in keyof M & string]: M[K]["options"] extends Readonly<Record<string, SealedOptionSpec>>
+    ? (keyof M[K]["options"] & string extends never ? never : K)
+    : never;
+}[keyof M & string];
+
+type SealedOptionsOf<Q extends SealedQuerySpec> = NonNullable<Q["options"]>;
+
+type SealedOptionalOptionKeys<Q extends SealedQuerySpec> = {
+  [P in keyof SealedOptionsOf<Q> & string]: {} extends SealedOptionsOf<Q>[P]["params"] ? P : never;
+}[keyof SealedOptionsOf<Q> & string];
+
+type SealedOptionParams<Q extends SealedQuerySpec, P extends string> =
+  P extends keyof SealedOptionsOf<Q>
+    ? SealedOptionsOf<Q>[P] extends SealedOptionSpec
+      ? SealedOptionsOf<Q>[P]["params"]
+      : Readonly<Record<string, BindValue>>
+    : Readonly<Record<string, BindValue>>;
+
+type SealedOptionRow<Q extends SealedQuerySpec, P extends string> =
+  P extends keyof SealedOptionsOf<Q>
+    ? SealedOptionsOf<Q>[P] extends SealedOptionSpec
+      ? SealedOptionsOf<Q>[P]["row"]
+      : DynamicSchema
+    : DynamicSchema;
+
+/** Compiler-free runtime client over a verified `SealManifest` (`chdf/sealed`, decisions 0083, 0170). */
+export interface SealedClient<M extends SealedQueriesMap = DynamicSealedQueries> {
   readonly manifest: SealManifest;
   readonly queries: Readonly<Record<string, SealedEntry>>;
-  call(aliasOrHash: string, params?: Readonly<Record<string, BindValue>>): SealedCall;
-  run(aliasOrHash: string, params?: Readonly<Record<string, BindValue>>, options?: ExecOptions): Promise<Table>;
-  options(aliasOrHash: string, paramName: string, params?: Readonly<Record<string, BindValue>>, options?: ExecOptions): Promise<Table>;
+  call<K extends SealedOptionalAliases<M>>(aliasOrHash: K, params?: M[K]["params"]): SealedCall;
+  call<K extends keyof M & string>(aliasOrHash: K, params: M[K]["params"]): SealedCall;
+  run<K extends SealedOptionalAliases<M>>(aliasOrHash: K, params?: M[K]["params"], options?: ExecOptions): Promise<Table<M[K]["row"]>>;
+  run<K extends keyof M & string>(aliasOrHash: K, params: M[K]["params"], options?: ExecOptions): Promise<Table<M[K]["row"]>>;
+  stream<K extends SealedOptionalAliases<M>>(aliasOrHash: K, params?: M[K]["params"], options?: ExecOptions): AsyncIterable<Table<M[K]["row"]>>;
+  stream<K extends keyof M & string>(aliasOrHash: K, params: M[K]["params"], options?: ExecOptions): AsyncIterable<Table<M[K]["row"]>>;
+  options<K extends SealedQueriesWithOptions<M>, P extends SealedOptionalOptionKeys<M[K]>>(
+    aliasOrHash: K,
+    paramName: P,
+    params?: SealedOptionParams<M[K], P>,
+    options?: ExecOptions,
+  ): Promise<Table<SealedOptionRow<M[K], P>>>;
+  options<K extends SealedQueriesWithOptions<M>, P extends keyof SealedOptionsOf<M[K]> & string>(
+    aliasOrHash: K,
+    paramName: P,
+    params: SealedOptionParams<M[K], P>,
+    options?: ExecOptions,
+  ): Promise<Table<SealedOptionRow<M[K], P>>>;
 }
 
 export interface SealOptions {
-  readonly target: SealTarget;
+  /** Single target or list of targets to compile together without clobbering manifests (`outputs` receives per-target outputs; decision 0170). */
+  readonly target?: SealTarget | readonly SealTarget[];
+  /** Multiple deployment targets to compile in one pass (alternative to `target: [...]`; decision 0170). */
+  readonly targets?: readonly SealTarget[];
   readonly snapshot?: CatalogSnapshot;
   readonly catalog?: Catalog<any>;
   readonly parameterOptions?: ParameterOptions;
@@ -4629,6 +4759,12 @@ export interface SealOptions {
   readonly signKeyId?: string;
   /** Target database for synthesized rollup tables and materialized views when `target === "mv"` (decision 0143). */
   readonly mvDatabase?: string;
+}
+
+/** Options for `sealedTypesOf()` TypeScript manifest declaration generation (`chdf/seal`, decision 0170). */
+export interface SealedTypesOptions {
+  /** Include JSDoc comments documenting parameters and search options. Default `false`. */
+  readonly docs?: boolean;
 }
 
 /** Options for offline `AggregatingMergeTree` and `MATERIALIZED VIEW` synthesis (`chdf/seal`, §12.5, decision 0143). */
@@ -4682,31 +4818,31 @@ export declare function migrateManifest(raw: unknown): SealManifest;
 /** `chdf/sealed` (§12.2, §12.4, L11, decisions 0083, 0142): validate, migrate, and optionally signature-verify an untrusted `SealManifest`. */
 export declare function verifyManifest(raw: unknown, options?: VerifyManifestOptions): SealManifest;
 
-/** `chdf/sealed` (§12.4, L10, decision 0142): deterministic domain-separated canonical JSON payload for signing a `SealManifest` or `EndpointSpec[]`. */
-export declare function canonicalManifestPayload(manifest: SealManifestInput | readonly EndpointSpec[]): string;
+/** `chdf/sealed` (§12.4, L10, decision 0142): deterministic domain-separated canonical JSON payload for signing a `SealManifest` or `EndpointSpecInput[]`. */
+export declare function canonicalManifestPayload(manifest: SealManifestInput | readonly EndpointSpecInput[]): string;
 
-/** `chdf/sealed` (§12.4, L10, decision 0142): synchronously sign a `SealManifest` or `EndpointSpec[]` using pure-TS RFC 2104 HMAC-SHA256. */
+/** `chdf/sealed` (§12.4, L10, decision 0142): synchronously sign a `SealManifest` or `EndpointSpecInput[]` using pure-TS RFC 2104 HMAC-SHA256. */
 export declare function signManifest(
-  manifest: SealManifestInput | readonly EndpointSpec[],
+  manifest: SealManifestInput | readonly EndpointSpecInput[],
   options: SignManifestOptions,
 ): ManifestSignature;
 
 /** `chdf/sealed` (§12.4, L10, decision 0142): synchronously verify a detached HMAC-SHA256 signature in constant time. */
 export declare function verifyManifestSignature(
-  manifest: SealManifestInput | readonly EndpointSpec[],
+  manifest: SealManifestInput | readonly EndpointSpecInput[],
   signature: ManifestSignature | string,
   options: VerifyManifestSignatureOptions,
 ): boolean;
 
-/** `chdf/sealed` (§12.4, L10, decision 0142): asynchronously sign a `SealManifest` or `EndpointSpec[]` using WebCrypto Ed25519 or HMAC-SHA256. */
+/** `chdf/sealed` (§12.4, L10, decision 0142): asynchronously sign a `SealManifest` or `EndpointSpecInput[]` using WebCrypto Ed25519 or HMAC-SHA256. */
 export declare function signManifestAsync(
-  manifest: SealManifestInput | readonly EndpointSpec[],
+  manifest: SealManifestInput | readonly EndpointSpecInput[],
   options: SignManifestAsyncOptions,
 ): Promise<ManifestSignature>;
 
 /** `chdf/sealed` (§12.4, L10, decision 0142): asynchronously verify a detached WebCrypto Ed25519 or HMAC-SHA256 signature. */
 export declare function verifyManifestSignatureAsync(
-  manifest: SealManifestInput | readonly EndpointSpec[],
+  manifest: SealManifestInput | readonly EndpointSpecInput[],
   signature: ManifestSignature | string,
   options: VerifyManifestSignatureAsyncOptions,
 ): Promise<boolean>;
@@ -4718,11 +4854,14 @@ export declare function bindSealedParams(entry: SealedEntry, values?: Readonly<R
 export declare function createEndpointTransport(options: EndpointTransportOptions): Transport;
 
 /** `chdf/sealed` (§12.2, decision 0083): compiler-free client over a `SealManifest`. */
-export declare function createSealedClient(manifest: SealManifestInput, options: SealedClientOptions): SealedClient;
+export declare function createSealedClient<M extends SealedQueriesMap = DynamicSealedQueries>(
+  manifest: SealManifestInput,
+  options: SealedClientOptions,
+): SealedClient<M>;
 
 /** `chdf/sealed` (§12.2, L8, L11, decision 0135): zero-dependency Web-Fetch server gateway for `endpoints.json`. */
 export declare function createSealedHandler(
-  endpoints: readonly EndpointSpec[] | string,
+  endpoints: readonly EndpointSpecInput[] | string,
   options: SealedHandlerOptions,
 ): (request: Request) => Promise<Response>;
 
@@ -4734,6 +4873,14 @@ export declare function pruneHashes(manifests: readonly SealManifestInput[], dep
 
 /** `chdf/seal` (§12.5, L8, L9, L10, decision 0143): synthesize offline `AggregatingMergeTree` + `MATERIALIZED VIEW` DDL and `...Merge()` rollup read SQL from an aggregation frame. */
 export declare function synthesizeMv(frame: AnyFrame, options?: MvSynthesisOptions): MvSynthesisResult;
+
+/** `chdf/seal` (§12.2, L10, decision 0170): generate a TypeScript `.d.ts` declaration mapping sealed query aliases to parameter, row, and options contracts for `createSealedClient<Manifest>()`. */
+export declare function sealedTypesOf(
+  manifest: SealManifestInput,
+  typeName?: string,
+  contracts?: string,
+  options?: SealedTypesOptions,
+): string;
 
 // ============================================================================
 // 12. Packs, local execution, fixtures

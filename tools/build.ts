@@ -428,8 +428,12 @@ export declare const arrowCodec: ArrowCodec;
     `import type * as C from "./contracts.js";
 export type {
   BindValue,
+  CorsOptions,
+  DynamicSealedQueries,
   EndpointSpec,
+  EndpointSpecInput,
   EndpointTransportOptions,
+  LegacyEndpointSpec,
   LegacySealManifest,
   ManifestSignature,
   SealManifest,
@@ -440,7 +444,11 @@ export type {
   SealedDirectEntry,
   SealedEntry,
   SealedGovernance,
+  SealedHandlerAuditEvent,
   SealedHandlerOptions,
+  SealedOptionSpec,
+  SealedQueriesMap,
+  SealedQuerySpec,
   SealedRouteEntry,
   SealedViewEntry,
   SignManifestAsyncOptions,
@@ -477,16 +485,19 @@ export type {
   MvSynthesisResult,
   ParameterOptions,
   SealedGovernance,
+  SealedTypesOptions,
   SealManifest,
   SealManifestInput,
   SealOptions,
   SealOutput,
   SealTarget,
+  SealTargetOutput,
   SealableQuery,
 } from "./contracts.js";
 export declare const seal: typeof C.seal;
 export declare const pruneHashes: typeof C.pruneHashes;
 export declare const synthesizeMv: typeof C.synthesizeMv;
+export declare const sealedTypesOf: typeof C.sealedTypesOf;
 `,
   );
 
@@ -1195,16 +1206,20 @@ export async function verifyDist(): Promise<{ readonly subpathsChecked: number }
       `import { now, ChdfError, tableRef, t, count } from ${JSON.stringify(indexSpecifier)};
 import type { ChdbModuleLike, ChdbSessionLike, ChdbTransportOptions, ConnectLocalOptions } from ${JSON.stringify(chdbSpecifier)};
 import {
+  createSealedClient,
   createSealedHandler,
   migrateManifest,
   signManifest,
   verifyManifest,
   verifyManifestSignature,
+  type CorsOptions,
   type EndpointSpec,
+  type EndpointSpecInput,
   type ManifestSignature,
+  type SealedClient,
   type SealedHandlerOptions,
 } from ${JSON.stringify(sealedSpecifier)};
-import { seal, synthesizeMv, type MvSynthesisOptions, type MvSynthesisResult } from ${JSON.stringify(sealSpecifier)};
+import { seal, sealedTypesOf, synthesizeMv, type MvSynthesisOptions, type MvSynthesisResult, type SealTargetOutput } from ${JSON.stringify(sealSpecifier)};
 import {
   toJsonSchema,
   type JsonSchema,
@@ -1235,22 +1250,27 @@ const mod: ChdbModuleLike | undefined = undefined;
 const sess: ChdbSessionLike | undefined = undefined;
 const tOpts: ChdbTransportOptions = { chdbModule: mod };
 const cOpts: ConnectLocalOptions = { chdbModule: mod };
-const eps: readonly EndpointSpec[] = [];
-const hOpts: SealedHandlerOptions = { url: "https://ch.example.invalid", waitEndOfQuery: false, arrow: true };
+const eps: readonly EndpointSpecInput[] = [];
+const corsCfg: CorsOptions = { origin: "https://app.example.com", credentials: true };
+const hOpts: SealedHandlerOptions = { url: "https://ch.example.invalid", waitEndOfQuery: false, arrow: true, cors: corsCfg, cacheableGet: "buffer", publicKey: "deadbeef".repeat(8) };
 const handler: (req: Request) => Promise<Response> = createSealedHandler(eps, hOpts);
 const sigCheck: (m: unknown) => { readonly migrated: ReturnType<typeof migrateManifest>; readonly sig: ManifestSignature; readonly ok: boolean } = (m) => {
   const migrated = migrateManifest(m);
   const sig = signManifest(migrated, { key: "k", keyId: "prod" });
   const ok = verifyManifestSignature(migrated, sig, { key: "k", keyId: "prod" });
   verifyManifest(migrated, { signature: sig, verifyKey: "k", keyId: "prod" });
+  const client: SealedClient = createSealedClient(migrated, { url: "https://gw.example.invalid", method: "auto" });
+  void [client.stream, eps as readonly EndpointSpec[]];
   return { migrated, sig, ok };
 };
 const mvCheck: () => MvSynthesisResult = () => {
   const f = tableRef("d", "t", { k: t.String, x: t.Float64 }).groupBy("k").agg((r) => ({ n: count(), s: r.x.sum() }));
   const opts: MvSynthesisOptions = { database: "rollups", orderBy: ["k"] };
   const mv = synthesizeMv(f, opts);
-  const sealedMv = seal({ q: f }, { target: "mv", mvDatabase: "rollups" });
-  void sealedMv.artifacts;
+  const sealedMv = seal({ q: f }, { targets: ["endpoints", "mv"], mvDatabase: "rollups", signKey: "secret" });
+  const mvOut: SealTargetOutput | undefined = sealedMv.outputs?.mv;
+  const typesStr: string = sealedTypesOf(sealedMv.manifest, "SealedQueries");
+  void [sealedMv.artifacts, mvOut, typesStr];
   return mv;
 };
 const qfCheck = () => {

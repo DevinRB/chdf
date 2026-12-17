@@ -44,6 +44,7 @@ built     createSealedHandler (chdf/sealed)
 built     seal (chdf/seal)
 built     pruneHashes (chdf/seal)
 built     synthesizeMv (chdf/seal)
+built     sealedTypesOf (chdf/seal)
 built     toLocal
 built     toSource
 built     parseSource
@@ -361,6 +362,7 @@ built     SealedClient.manifest
 built     SealedClient.queries
 built     SealedClient.call
 built     SealedClient.run
+built     SealedClient.stream
 built     SealedClient.options
 compiles  Builders.planOf
 compiles  Builders.exprOf
