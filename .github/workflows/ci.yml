@@ -54,7 +54,7 @@ jobs:
       - name: Run Playground E2E (--offline)
         run: |
           python3 -m venv "${RUNNER_TEMP}/pw-venv"
-          "${RUNNER_TEMP}/pw-venv/bin/pip" install --quiet playwright
+          "${RUNNER_TEMP}/pw-venv/bin/pip" install --quiet playwright==1.66.0
           if [[ ! -x /usr/bin/google-chrome ]]; then
             "${RUNNER_TEMP}/pw-venv/bin/playwright" install chromium --with-deps
           fi

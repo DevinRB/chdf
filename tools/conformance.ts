@@ -20,8 +20,8 @@ import { parseRun } from "./laws.ts";
 /** Target servers from spec §14 (embedded chdb, baseline LTS, and newest release). */
 export const SERVERS = [
   { id: "embedded", title: "Embedded (chdb)", image: "" },
-  { id: "baseline", title: "26.8 LTS (baseline)", image: "clickhouse/clickhouse-server:26.8" },
-  { id: "newest", title: "Newest release", image: "clickhouse/clickhouse-server:latest" },
+  { id: "baseline", title: "26.8 LTS (baseline)", image: "mirror.gcr.io/clickhouse/clickhouse-server:26.8" },
+  { id: "newest", title: "Newest release", image: "mirror.gcr.io/clickhouse/clickhouse-server:latest" },
 ] as const;
 export type ServerId = (typeof SERVERS)[number]["id"];
 

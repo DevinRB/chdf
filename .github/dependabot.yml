@@ -10,6 +10,27 @@ updates:
     ignore:
       # The floor compiler stays at the oldest TypeScript the public types support.
       - dependency-name: ts-floor
+  - package-ecosystem: npm
+    directory: /site
+    schedule:
+      interval: monthly
+    groups:
+      site:
+        patterns: ["*"]
+  - package-ecosystem: npm
+    directory: /demo
+    schedule:
+      interval: monthly
+    groups:
+      demo:
+        patterns: ["*"]
+  - package-ecosystem: npm
+    directory: /editors/vscode
+    schedule:
+      interval: monthly
+    groups:
+      vscode-extension:
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
