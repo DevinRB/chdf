@@ -72,6 +72,14 @@ export function decodeUtf8Slice(bytes: Uint8Array, start: number, end: number): 
 
 // ---- Exact scalar value objects (§6.3, L5) ----------------------------------
 
+function formatDecimal(unscaled: bigint, scale: number): string {
+  if (scale <= 0) return unscaled.toString();
+  const neg = unscaled < 0n;
+  const digits = (neg ? -unscaled : unscaled).toString().padStart(scale + 1, "0");
+  const split = digits.length - scale;
+  return `${neg ? "-" : ""}${digits.slice(0, split)}.${digits.slice(split)}`;
+}
+
 export class DecimalValueImpl implements DecimalValue {
   readonly unscaled: bigint;
   readonly scale: number;
@@ -83,11 +91,7 @@ export class DecimalValueImpl implements DecimalValue {
   }
 
   toString(): string {
-    if (this.scale === 0) return this.unscaled.toString();
-    const neg = this.unscaled < 0n;
-    const digits = (neg ? -this.unscaled : this.unscaled).toString().padStart(this.scale + 1, "0");
-    const split = digits.length - this.scale;
-    return `${neg ? "-" : ""}${digits.slice(0, split)}.${digits.slice(split)}`;
+    return formatDecimal(this.unscaled, this.scale);
   }
 
   [INSPECT](): string {
@@ -221,6 +225,95 @@ export function unwrapDtype(d: ChDtype): ChDtype {
   return cur;
 }
 
+type NumericDtype = Extract<ChDtype, { readonly kind: "int" | "float" | "decimal" }>;
+
+function decimalToFloat64(
+  v: bigint,
+  scale: number,
+  allow: boolean,
+  colName: string,
+  rowIndex: number,
+): number {
+  if (v === 0n) return 0;
+  if (v <= MAX_SAFE && v >= MIN_SAFE) {
+    if (scale <= 0) return Number(v);
+    if (scale <= 22) return Number(v) / 10 ** scale;
+    return Number(formatDecimal(v, scale));
+  }
+  let reduced = v;
+  let remScale = scale;
+  while (remScale >= 9 && reduced % 1_000_000_000n === 0n) {
+    reduced /= 1_000_000_000n;
+    remScale -= 9;
+  }
+  while (remScale > 0 && reduced % 10n === 0n) {
+    reduced /= 10n;
+    remScale--;
+  }
+  if (reduced > MAX_SAFE || reduced < MIN_SAFE) {
+    if (!allow) {
+      fail("E-CODEC-LOSSY", `Column ${JSON.stringify(colName)} row ${rowIndex} value ${formatDecimal(v, scale)} exceeds 2^53.`);
+    }
+    return Number(formatDecimal(reduced, remScale));
+  }
+  if (remScale <= 0) return Number(reduced);
+  if (remScale <= 22) return Number(reduced) / 10 ** remScale;
+  return Number(formatDecimal(reduced, remScale));
+}
+
+function readNumericStorage(
+  st: ColumnStorage,
+  index: number,
+  base: NumericDtype,
+  allow: boolean,
+  colName: string,
+  rowIndex: number,
+): number {
+  switch (st.kind) {
+    case "int8":
+    case "int16":
+    case "int32":
+    case "uint8":
+    case "uint16":
+    case "uint32": {
+      const v = st.values[index]!;
+      if (base.kind !== "decimal" || base.scale <= 0) return v;
+      return base.scale <= 22 ? v / 10 ** base.scale : Number(formatDecimal(BigInt(v), base.scale));
+    }
+    case "float32":
+    case "float64":
+      return st.values[index]!;
+    case "int64":
+    case "uint64": {
+      const v = st.values[index]!;
+      if (base.kind === "decimal") {
+        return decimalToFloat64(v, base.scale, allow, colName, rowIndex);
+      }
+      if (!allow && (v > MAX_SAFE || v < MIN_SAFE)) {
+        fail("E-CODEC-LOSSY", `Column ${JSON.stringify(colName)} row ${rowIndex} value ${v} exceeds 2^53.`);
+      }
+      return Number(v);
+    }
+    case "wide": {
+      const v = readWide(st.limbs, index, st.limbsPerValue, st.signed);
+      if (base.kind === "decimal") {
+        return decimalToFloat64(v, base.scale, allow, colName, rowIndex);
+      }
+      if (!allow && (v > MAX_SAFE || v < MIN_SAFE)) {
+        fail("E-CODEC-LOSSY", `Column ${JSON.stringify(colName)} row ${rowIndex} value ${v} exceeds 2^53.`);
+      }
+      return Number(v);
+    }
+    case "dictionary": {
+      const idx = st.codes[index]!;
+      if (idx < 0) return Number.NaN;
+      return readNumericStorage(st.dictionary, idx, base, allow, colName, rowIndex);
+    }
+    default:
+      fail("E-TYPE", `toFloat64Array() cannot convert storage kind ${st.kind}.`);
+  }
+}
+
 export class ColumnImpl {
   readonly #info: ResultColumn;
   readonly #length: number;
@@ -267,30 +360,13 @@ export class ColumnImpl {
     const out = new Float64Array(this.#length);
     const st = this.#storage;
     const valid = this.#validity;
-    const scale = base.kind === "decimal" ? 10 ** base.scale : 1;
 
     for (let i = 0; i < this.#length; i++) {
       if (!isValidBit(valid, i)) {
         out[i] = Number.NaN;
         continue;
       }
-      if (st.kind === "int8" || st.kind === "int16" || st.kind === "int32" || st.kind === "uint8" || st.kind === "uint16" || st.kind === "uint32" || st.kind === "float32" || st.kind === "float64") {
-        out[i] = base.kind === "decimal" ? st.values[i]! / scale : st.values[i]!;
-      } else if (st.kind === "int64" || st.kind === "uint64") {
-        const v = st.values[i]!;
-        if (!allow && (v > MAX_SAFE || v < MIN_SAFE)) {
-          fail("E-CODEC-LOSSY", `Column ${JSON.stringify(this.#info.name)} row ${i} value ${v} exceeds 2^53.`);
-        }
-        out[i] = base.kind === "decimal" ? Number(v) / scale : Number(v);
-      } else if (st.kind === "wide") {
-        const v = readWide(st.limbs, i, st.limbsPerValue, st.signed);
-        if (!allow && (v > MAX_SAFE || v < MIN_SAFE)) {
-          fail("E-CODEC-LOSSY", `Column ${JSON.stringify(this.#info.name)} row ${i} value ${v} exceeds 2^53.`);
-        }
-        out[i] = base.kind === "decimal" ? Number(v) / scale : Number(v);
-      } else {
-        fail("E-TYPE", `toFloat64Array() cannot convert storage kind ${st.kind}.`);
-      }
+      out[i] = readNumericStorage(st, i, base, allow, this.#info.name, i);
     }
     return out;
   }
