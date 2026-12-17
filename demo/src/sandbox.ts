@@ -551,15 +551,16 @@ type SealableQuery = AnyFrame | ((cat: Catalog) => AnyFrame);
 
 /** Browser-safe `seal()` implementation producing byte-for-byte identical output to `chdf/seal`. */
 export function seal(queries: Readonly<Record<string, SealableQuery>>, options: SealOptions): SealOutput {
-  if (!options || !SEAL_TARGETS.includes(options.target)) {
+  if (!options || typeof options.target !== "string" || !SEAL_TARGETS.includes(options.target)) {
     fail("E-TYPE", `seal() requires target: ${SEAL_TARGETS.join(" | ")}.`);
   }
+  const singleTarget = options.target;
   if (!queries || typeof queries !== "object" || Array.isArray(queries)) {
     fail("E-TYPE", "seal() takes a record of named frames or factory functions.");
   }
   const cat = options.catalog ?? (options.snapshot ? (buildCatalog(options.snapshot as CatalogSnapshot) as Catalog) : undefined);
   const warnings: string[] = [];
-  if (options.target === "direct" && options.publicOrigin) {
+  if (singleTarget === "direct" && options.publicOrigin) {
     warnings.push("Target `direct` locks neither query shape nor scope and is unsafe on a public browser origin (§12.2); use `handlers` or `endpoints`.");
   }
 

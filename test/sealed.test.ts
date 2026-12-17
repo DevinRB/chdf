@@ -11,10 +11,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { encodeArrowStream } from "../src/arrow.ts";
-import { catalog, ChdfError, law, param, sql, subquery, t, tableRef } from "../src/index.ts";
+import { catalog, ChdfError, count, law, param, sql, subquery, t, tableRef } from "../src/index.ts";
 import { runCli } from "../src/cli.ts";
 import { fromRows } from "../src/io.ts";
-import { pruneHashes, seal } from "../src/seal.ts";
+import { pruneHashes, seal, sealedTypesOf } from "../src/seal.ts";
 import {
   bindSealedParams,
   canonicalManifestPayload,
@@ -3210,6 +3210,521 @@ test("L8, L9 [fixture]: #523 live ClickHouse readonly=1 user succeeds end-to-end
     await execAdmin(`DROP DATABASE IF EXISTS ${dbName}`);
   }
 });
+
+test("issue #535 [fixture]: sealedTypesOf() emits valid TypeScript manifest types verified under tsc for positive & negative createSealedClient<M>() calls", async () => {
+  const trades = tableRef("mkt", "trades", {
+    symbol: t.String,
+    side: t.Enum("buy", "sell"),
+    qty: t.Int64,
+    price: t.Nullable(t.Float64),
+    day: t.Date,
+  });
+  const bySide = trades
+    .filter((r) => [r.side.eq(param("side")), r.qty.ge(param.optional("minQty"))])
+    .select("symbol", "qty", "price", "day")
+    .sortBy("symbol");
+  const summary = trades.agg((r) => ({ totalQty: r.qty.sum(), rows: count() }));
+  const sideOpts = trades.distinctValues("side", { search: param.optional("search") }).limit(10);
+
+  const sealed = seal(
+    { bySide, summary },
+    {
+      target: "endpoints",
+      parameterOptions: { bySide: { side: sideOpts } },
+    },
+  );
+  // Also accept legacy "0.5" manifests in sealedTypesOf().
+  const legacyM = { ...sealed.manifest, sealVersion: "0.5" as const };
+  delete (legacyM as Record<string, unknown>)["migratedFrom"];
+  const dts = sealedTypesOf(legacyM, "AppQueries", join(process.cwd(), "spec/contracts.ts"), { docs: true });
+  const dtsNoDocs = sealedTypesOf(sealed.manifest, "AppQueriesNoDocs", join(process.cwd(), "spec/contracts.ts"), { docs: false });
+  assert.match(dts, /export type AppQueries =/);
+  assert.match(dts, /readonly side: "buy" \| "sell";/);
+  assert.match(dts, /readonly minQty\?: bigint \| number \| undefined;/);
+  assert.match(dts, /readonly price: ColType<TFloat, true>;/);
+  assert.match(dts, /readonly params: Readonly<Record<string, never>>;/);
+  assert.match(dts, /readonly options:/);
+  assert.ok(!dtsNoDocs.includes("/**"));
+
+  assert.equal(refusal(() => sealedTypesOf(sealed.manifest, "123Bad")).code, "E-TYPE");
+  assert.equal(refusal(() => sealedTypesOf(sealed.manifest, "type")).code, "E-TYPE");
+  assert.equal(refusal(() => sealedTypesOf(sealed.manifest, "OkName", "bad\npath")).code, "E-TYPE");
+  assert.equal(refusal(() => sealedTypesOf(sealed.manifest, "OkName", "@chdf/chdf", { docs: "yes" as never })).code, "E-TYPE");
+
+  // Compile generated .d.ts alongside src/sealed.ts contracts under real TypeScript compiler.
+  const tmp = mkdtempSync(join(tmpdir(), "chdf-535-types-"));
+  try {
+    writeFileSync(join(tmp, "package.json"), JSON.stringify({ type: "module" }), "utf8");
+    writeFileSync(join(tmp, "queries.d.ts"), dts, "utf8");
+    writeFileSync(
+      join(tmp, "check.ts"),
+      `import type { AppQueries } from "./queries.js";
+import { createSealedClient } from ${JSON.stringify(join(process.cwd(), "spec/contracts.ts"))};
+
+const client = createSealedClient<AppQueries>(null as never, { url: "https://example.invalid" });
+
+async function ok() {
+  const t1 = await client.run("bySide", { side: "buy" });
+  const p: number | null = t1.col("price").get(0);
+  const d: unknown = t1.col("day").get(0);
+  const t2 = await client.run("summary");
+  for await (const b of client.stream("bySide", { side: "sell", minQty: 5n })) {
+    void b.col("qty").get(0);
+  }
+  const o1 = await client.options("bySide", "side");
+  const o2 = await client.options("bySide", "side", { search: "b" });
+  const c1 = client.call("summary");
+  void [p, d, t2, o1, o2, c1];
+}
+
+// @ts-expect-error unknown alias rejected statically
+client.run("nope", {});
+// @ts-expect-error missing required param side
+client.run("bySide", { minQty: 1 });
+// @ts-expect-error cannot omit required params object
+client.run("bySide");
+// @ts-expect-error wrong Enum member
+client.stream("bySide", { side: "short" });
+// @ts-expect-error unknown param key on zero-param query
+client.run("summary", { extra: 1 });
+// @ts-expect-error unknown column name on typed Table
+client.run("bySide", { side: "buy" }).then((tb) => tb.col("missingCol"));
+// @ts-expect-error options() rejected on query with no options
+client.options("summary", "any");
+void ok;
+`,
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "es2022",
+          module: "nodenext",
+          moduleResolution: "nodenext",
+          lib: ["es2022", "dom"],
+          strict: true,
+          noEmit: true,
+          skipLibCheck: true,
+          allowImportingTsExtensions: true,
+          noUnusedLocals: true,
+        },
+        files: ["check.ts", "queries.d.ts"],
+      }),
+      "utf8",
+    );
+    const { execFileSync } = await import("node:child_process");
+    for (const tscBin of [
+      join(process.cwd(), "node_modules/typescript/bin/tsc"),
+      join(process.cwd(), "node_modules/ts-floor/bin/tsc"),
+    ]) {
+      execFileSync(process.execPath, [tscBin, "-p", join(tmp, "tsconfig.json")], { stdio: "pipe" });
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("L10 [fixture]: issue #535 SealedClient.stream() decodes multi-batch Arrow streams, falls back to RowBinary, enforces budgets, and aborts cleanly", async () => {
+  const rows = tableRef("analytics", "ticks", { symbol: t.String, price: t.Float64 });
+  const q = rows.filter((r) => r.symbol.eq(param("symbol"))).select("symbol", "price");
+  const sealed = seal({ q }, { target: "endpoints" });
+
+  // Build real Arrow IPC chunks split across pull reads (plus trailing EOS chunk so early break cancels unclosed stream).
+  const arrowTbl = fromRows(
+    [
+      { symbol: "AAPL", price: 101.5 },
+      { symbol: "AAPL", price: 102.5 },
+    ],
+    { columns: { symbol: t.String, price: t.Float64 } },
+  );
+  const fullArrow = arrowTbl.toArrow();
+  const splitPoint = Math.floor(fullArrow.byteLength / 2);
+  const eosSplit = Math.max(splitPoint + 1, fullArrow.byteLength - 8);
+
+  let canceledOnEarlyBreak = false;
+  let seenLogComment: string | null = null;
+  const clientArrow = createSealedClient(sealed.manifest, {
+    url: "https://gw.example",
+    arrow: true,
+    fetch: (async (_input, init) => {
+      const hdrs = new Headers(init?.headers);
+      seenLogComment = hdrs.get("x-chdf-log-comment");
+      const parts = [
+        fullArrow.subarray(0, splitPoint),
+        fullArrow.subarray(splitPoint, eosSplit),
+        fullArrow.subarray(eosSplit),
+      ];
+      let idx = 0;
+      const stream = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            if (idx < parts.length) {
+              controller.enqueue(parts[idx++]!);
+            } else {
+              controller.close();
+            }
+          },
+          cancel() {
+            canceledOnEarlyBreak = true;
+          },
+        },
+        new CountQueuingStrategy({ highWaterMark: 0 }),
+      );
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "application/vnd.apache.arrow.stream", "x-clickhouse-format": "ArrowStream" },
+      });
+    }) as typeof globalThis.fetch,
+  });
+
+  // L10: calling stream() before iterating does NOT execute network I/O or throw on lazy stream creation.
+  const idleStream = clientArrow.stream("q", { symbol: "AAPL" }, { logComment: "ui-chart" });
+  assert.equal(seenLogComment, null);
+
+  const gotRows: { symbol: string; price: number }[] = [];
+  const progressEvents: number[] = [];
+  for await (const batch of clientArrow.stream("q", { symbol: "AAPL" }, {
+    logComment: "chart-stream",
+    onProgress: (p) => progressEvents.push(p.rowsReceived),
+  })) {
+    for (const r of batch.rows()) gotRows.push({ symbol: String(r.symbol), price: Number(r.price) });
+  }
+  void idleStream;
+  assert.equal(seenLogComment, "chart-stream");
+  assert.deepEqual(gotRows, [
+    { symbol: "AAPL", price: 101.5 },
+    { symbol: "AAPL", price: 102.5 },
+  ]);
+  assert.deepEqual(progressEvents, [2]);
+
+  // Early break cancels underlying ReadableStream.
+  for await (const batch of clientArrow.stream("q", { symbol: "AAPL" })) {
+    assert.ok(batch.numRows > 0);
+    break;
+  }
+  assert.equal(canceledOnEarlyBreak, true);
+
+  // maxResultRows budget rejects oversized streams.
+  const overRowsErr = await refusalAsync(async () => {
+    for await (const _ of clientArrow.stream("q", { symbol: "AAPL" }, { budget: { maxResultRows: 1 } })) {
+      // consume
+    }
+  });
+  assert.equal(overRowsErr.code, "E-BUDGET");
+
+  // Single-table RowBinary fallback when arrow: false (including zero-row empty stream yielding 0 tables).
+  const rbClient = createSealedClient(sealed.manifest, {
+    url: "https://gw.example",
+    arrow: false,
+    fetch: (async () =>
+      new Response(new Uint8Array([0]), {
+        status: 200,
+        headers: { "content-type": "application/octet-stream", "x-clickhouse-format": "RowBinaryWithNamesAndTypes" },
+      })) as typeof globalThis.fetch,
+  });
+  const emptyTables: number[] = [];
+  for await (const tb of rbClient.stream("q", { symbol: "AAPL" })) {
+    emptyTables.push(tb.numRows);
+  }
+  assert.deepEqual(emptyTables, []);
+});
+
+test("L8, L11 [fixture]: issue #535 createSealedHandler() built-in CORS, preflight, origin allowlists, credentials guard, and x-chdf headers", async () => {
+  const t0 = tableRef("shop", "items", { id: t.UInt32 });
+  const q = t0.select("id");
+  const sealed = seal({ q }, { target: "endpoints" });
+  const specs = JSON.parse(sealed.serverArtifact) as { route: string; hash: string; alias: string }[];
+  const route = specs[0]!.route;
+
+  // Wildcard + credentials rejected synchronously with E-TYPE.
+  assert.equal(
+    refusal(() => createSealedHandler(sealed.serverArtifact, { url: "https://ch.invalid", cors: { origin: "*", credentials: true } })).code,
+    "E-TYPE",
+  );
+  assert.equal(
+    refusal(() => createSealedHandler(sealed.serverArtifact, { url: "https://ch.invalid", cors: { credentials: true } })).code,
+    "E-TYPE",
+  );
+
+  // Disabled CORS returns 405 on OPTIONS.
+  const noCorsHandler = createSealedHandler(sealed.serverArtifact, { url: "https://ch.invalid" });
+  const opt405 = await noCorsHandler(new Request(`https://gw.invalid${route}`, { method: "OPTIONS" }));
+  assert.equal(opt405.status, 405);
+
+  // Origin allowlist + credentials + custom exposeHeaders applies across OPTIONS, 200, 400, 403, 404, 502.
+  const corsHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.invalid",
+    cors: {
+      origin: ["https://allowed.example", "https://admin.example"],
+      credentials: true,
+      allowMethods: ["GET", "POST"],
+      exposeHeaders: ["X-Request-Id"],
+      maxAge: 600,
+    },
+    authorize: (req) => {
+      if (req.headers.get("x-deny")) return new Response("nope", { status: 403 });
+      return undefined;
+    },
+    fetch: (async (input) => {
+      if (String(input).includes("fail=1")) return new Response("Code: 62. DB::Exception: bad", { status: 500 });
+      return new Response(new Uint8Array([0]), {
+        status: 200,
+        headers: { "x-clickhouse-query-id": "up-1", "x-clickhouse-summary": '{"read_rows":"1"}' },
+      });
+    }) as typeof globalThis.fetch,
+  });
+
+  const preflight = await corsHandler(new Request(`https://gw.invalid${route}`, {
+    method: "OPTIONS",
+    headers: { origin: "https://allowed.example" },
+  }));
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get("access-control-allow-origin"), "https://allowed.example");
+  assert.equal(preflight.headers.get("access-control-allow-credentials"), "true");
+  assert.equal(preflight.headers.get("access-control-allow-methods"), "GET, POST");
+  assert.equal(preflight.headers.get("access-control-max-age"), "600");
+  assert.match(preflight.headers.get("vary") ?? "", /\bOrigin\b/);
+  const exposed = preflight.headers.get("access-control-expose-headers") ?? "";
+  for (const h of ["x-clickhouse-summary", "x-clickhouse-query-id", "x-clickhouse-exception-code", "x-clickhouse-format", "x-chdf-endpoint", "x-chdf-hash", "x-request-id"]) {
+    assert.ok(exposed.includes(h), `expected ${h} in ${exposed}`);
+  }
+
+  // Disallowed origin omits allow-origin/credentials while preserving Vary: Origin.
+  const deniedOriginPre = await corsHandler(new Request(`https://gw.invalid${route}`, {
+    method: "OPTIONS",
+    headers: { origin: "https://evil.example" },
+  }));
+  assert.equal(deniedOriginPre.status, 204);
+  assert.equal(deniedOriginPre.headers.get("access-control-allow-origin"), null);
+  assert.equal(deniedOriginPre.headers.get("access-control-allow-credentials"), null);
+
+  // Success response carries x-chdf-endpoint, x-chdf-hash, Vary (Accept, Authorization, Cookie, Origin), and CORS headers.
+  const okRes = await corsHandler(new Request(`https://gw.invalid${route}`, {
+    method: "GET",
+    headers: { origin: "https://admin.example" },
+  }));
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.headers.get("x-chdf-endpoint"), "q");
+  assert.equal(okRes.headers.get("x-chdf-hash"), specs[0]!.hash);
+  assert.equal(okRes.headers.get("access-control-allow-origin"), "https://admin.example");
+  assert.equal(okRes.headers.get("access-control-allow-credentials"), "true");
+  assert.match(okRes.headers.get("vary") ?? "", /\bOrigin\b/);
+  assert.match(okRes.headers.get("vary") ?? "", /\bAccept\b/);
+
+  // Short-circuit authorize() Response and 404 still include CORS headers!
+  const authDenied = await corsHandler(new Request(`https://gw.invalid${route}`, {
+    method: "GET",
+    headers: { origin: "https://allowed.example", "x-deny": "1" },
+  }));
+  assert.equal(authDenied.status, 403);
+  assert.equal(authDenied.headers.get("access-control-allow-origin"), "https://allowed.example");
+  assert.equal(authDenied.headers.get("x-chdf-endpoint"), "q");
+
+  const notFound = await corsHandler(new Request("https://gw.invalid/q/nonexistent", {
+    method: "GET",
+    headers: { origin: "https://allowed.example" },
+  }));
+  assert.equal(notFound.status, 404);
+  assert.equal(notFound.headers.get("access-control-allow-origin"), "https://allowed.example");
+});
+
+test("issue #535 [fixture]: method GET/auto, cacheableGet buffering under readonly=1, and ExecOptions.logComment forwarding", async () => {
+  const orders = tableRef("shop", "orders", { id: t.UInt32, note: t.String }).cached("2m");
+  const q = orders.filter((r) => r.note.eq(param("note"))).select("id", "note");
+  const sealed = seal({ q }, { target: "endpoints" });
+
+  assert.equal(
+    refusal(() => createSealedClient(sealed.manifest, { url: "https://gw.example", method: "GET", paramsInBody: true })).code,
+    "E-TYPE",
+  );
+  assert.equal(
+    refusal(() => createSealedClient(sealed.manifest, { url: "https://gw.example", method: "PUT" as never })).code,
+    "E-TYPE",
+  );
+
+  // cacheableGet: true buffers response under readonlyProfile: true (no wait_end_of_query) and emits public max-age.
+  const seenUpstream: { settings: Record<string, string>; clientMethod: string }[] = [];
+  let injectMidStreamError = false;
+  const cachedHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.invalid",
+    readonlyProfile: true,
+    cacheableGet: "buffer",
+    fetch: (async (input, init) => {
+      const u = new URL(String(input));
+      if (injectMidStreamError) {
+        const msg = "Code: 164. DB::Exception: readonly failure\n";
+        return new Response(
+          `\r\n__exception__\r\ntag-1\r\n${msg}${msg.length} tag-1\r\n__exception__\r\n`,
+          { status: 200, headers: { "x-clickhouse-exception-tag": "tag-1" } },
+        );
+      }
+      const settings: Record<string, string> = {};
+      u.searchParams.forEach((v, k) => {
+        settings[k] = v;
+      });
+      if (init?.body instanceof FormData) {
+        // capture form keys if needed
+      }
+      seenUpstream.push({ settings, clientMethod: "" });
+      return new Response(new Uint8Array([0]), {
+        status: 200,
+        headers: { "x-clickhouse-summary": '{"result_rows":"0"}' },
+      });
+    }) as typeof globalThis.fetch,
+  });
+
+  // Note: handler must pass log_comment ONLY when !readonlyProfile: test default readonly=0 gateway captures clientComment safely!
+  const capturedGatewayComments: Record<string, unknown>[] = [];
+  const commentHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.invalid",
+    cacheableGet: "buffer",
+    fetch: (async (input) => {
+      const u = new URL(String(input));
+      const lc = u.searchParams.get("log_comment");
+      if (lc) capturedGatewayComments.push(JSON.parse(lc) as Record<string, unknown>);
+      if (injectMidStreamError) {
+        const msg = "Code: 62. DB::Exception: late failure\n";
+        return new Response(
+          `{"data":[]}\r\n__exception__\r\ntag1-\r\n${msg}${msg.length} tag1-\r\n__exception__\r\n`,
+          { status: 200, headers: { "x-clickhouse-exception-tag": "tag1-" } },
+        );
+      }
+      return new Response(new Uint8Array([0]), { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+
+  const sentHttpMethods: string[] = [];
+  const autoClient = createSealedClient(sealed.manifest, {
+    url: "https://gw.example",
+    arrow: false,
+    cache: false,
+    method: "auto",
+    fetch: (async (input, init) => {
+      sentHttpMethods.push(init?.method ?? "GET");
+      return commentHandler(new Request(input, init));
+    }) as typeof globalThis.fetch,
+  });
+
+  await autoClient.run("q", { note: "short" }, { logComment: "dashboard-tile" });
+  await autoClient.run("q", { note: "x".repeat(2000) });
+  assert.deepEqual(sentHttpMethods, ["GET", "POST"], "auto picks GET for short URLs and POST when URL > 1800 bytes");
+  assert.equal(capturedGatewayComments[0]?.["chdf"], "sealed");
+  assert.equal(capturedGatewayComments[0]?.["endpoint"], "q");
+  assert.equal(capturedGatewayComments[0]?.["clientComment"], "dashboard-tile");
+  assert.equal(capturedGatewayComments[1]?.["clientComment"], undefined);
+
+  // Direct GET verify Cache-Control: public, max-age=120 when clean, and HTTP 502 no-store on mid-stream exception!
+  const ep = JSON.parse(sealed.serverArtifact)[0] as { route: string };
+  const cleanGet = await cachedHandler(new Request(`https://gw.example${ep.route}?param_note=hi`, { method: "GET" }));
+  assert.equal(cleanGet.status, 200);
+  assert.equal(cleanGet.headers.get("cache-control"), "public, max-age=120");
+
+  injectMidStreamError = true;
+  const poisonedGet = await commentHandler(new Request(`https://gw.example${ep.route}?param_note=hi`, { method: "GET" }));
+  assert.equal(poisonedGet.status, 502);
+  assert.equal(poisonedGet.headers.get("cache-control"), "no-store");
+
+  // Multiline logComment refused synchronously.
+  await refusalAsync(() => autoClient.run("q", { note: "a" }, { logComment: "bad\nline" }));
+});
+
+test("L10, L11 [fixture]: issue #535 lazy WebCrypto Ed25519 verification across PEM/base64/hex/Uint8Array, EndpointSpec 0.5 migration & optionRefs, and multi-target seal()", async () => {
+  const events = tableRef("db", "ev", { sym: t.String, qty: t.Int64 });
+  const symOpts = events.distinctValues("sym").limit(10);
+  const bySym = events.filter((r) => r.sym.eq(param("sym"))).select("sym", "qty");
+  const rollup = events.groupBy("sym").agg((r) => ({ totalQty: r.qty.sum() }));
+
+  // Multi-target seal() without parameterOptions: non-mv primary manifest stays endpoints, artifacts merged cleanly.
+  const multi = seal(
+    { rollup },
+    { targets: ["endpoints", "views", "mv"], mvDatabase: "rollups", stripGovernance: true, signKey: "hmac-secret", signKeyId: "k1" },
+  );
+  assert.equal(multi.manifest.target, "endpoints");
+  assert.ok(multi.outputs?.endpoints && multi.outputs?.views && multi.outputs?.mv);
+  assert.equal(multi.outputs.views.manifest.target, "views");
+  assert.equal(multi.outputs.mv.manifest.target, "direct");
+  assert.ok(multi.artifacts?.["endpoints.json"]);
+  assert.ok(multi.artifacts?.["views.sql"]);
+  assert.ok(multi.artifacts?.["mv.sql"]);
+  assert.ok(multi.artifacts?.["mv-reads.sql"]);
+  assert.ok(multi.artifacts?.["mv-catalog.json"]);
+  assert.ok(multi.signature);
+
+  // Also test target array including handlers & parameterOptions on single-query unparameterized or mv last.
+  const kp = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+  const spkiDer = new Uint8Array(await crypto.subtle.exportKey("spki", kp.publicKey));
+  const spkiB64 = Buffer.from(spkiDer).toString("base64");
+  const pemPub = `-----BEGIN PUBLIC KEY-----\n${spkiB64.match(/.{1,64}/g)!.join("\n")}\n-----END PUBLIC KEY-----`;
+  const hexPub = Buffer.from(rawPub).toString("hex");
+  const b64UrlPub = Buffer.from(rawPub).toString("base64url");
+
+  const epSeal = seal({ bySym }, { target: "endpoints", parameterOptions: { bySym: { sym: symOpts } } });
+  const edManifestSig = await signManifestAsync(epSeal.manifest, { alg: "ed25519", privateKey: kp.privateKey, keyId: "ed1" });
+
+  // verifyManifestSignatureAsync handles PEM, hex, base64url, raw Uint8Array, and CryptoKey.
+  for (const pk of [kp.publicKey, pemPub, hexPub, b64UrlPub, rawPub, spkiDer]) {
+    assert.equal(await verifyManifestSignatureAsync(epSeal.manifest, edManifestSig, { publicKey: pk, keyId: "ed1" }), true);
+  }
+  const kp2 = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const wrongRaw = new Uint8Array(await crypto.subtle.exportKey("raw", kp2.publicKey));
+  assert.equal(await verifyManifestSignatureAsync(epSeal.manifest, edManifestSig, { publicKey: wrongRaw, keyId: "ed1" }), false);
+
+  // Legacy "0.5" EndpointSpec array signed before runtime normalization migrates cleanly & rejects tampered or dangling optionRefs.
+  const parsedSpecs = JSON.parse(epSeal.serverArtifact) as Record<string, unknown>[];
+  const legacySpecs = parsedSpecs.map((s) => ({ ...s, schemaVersion: "0.5" as const }));
+  const edEpSig = await signManifestAsync(legacySpecs as never, { alg: "ed25519", privateKey: kp.privateKey, keyId: "ed-ep" });
+
+  let observedEndpointSpec: Record<string, unknown> | undefined;
+  const handler = createSealedHandler(legacySpecs as never, {
+    url: "https://ch.invalid",
+    publicKey: pemPub,
+    signature: edEpSig,
+    keyId: "ed-ep",
+    authorize: (_req, ep) => {
+      observedEndpointSpec = ep as unknown as Record<string, unknown>;
+      return undefined;
+    },
+    fetch: (async () => new Response(new Uint8Array([0]), { status: 200 })) as typeof globalThis.fetch,
+  });
+
+  // Constructor stays synchronous/L10-pure; runtime client with wrong publicKey throws E-MANIFEST on first run().
+  const badClient = createSealedClient(epSeal.manifest, {
+    url: "https://gw.example",
+    publicKey: wrongRaw,
+    signature: edManifestSig,
+    keyId: "ed1",
+    fetch: (async (input, init) => handler(new Request(input, init))) as typeof globalThis.fetch,
+  });
+  const clientErr = await refusalAsync(() => badClient.run("bySym", { sym: "AAPL" }));
+  assert.equal(clientErr.code, "E-MANIFEST");
+
+  const goodClient = createSealedClient(epSeal.manifest, {
+    url: "https://gw.example",
+    arrow: false,
+    publicKey: hexPub,
+    signature: edManifestSig,
+    keyId: "ed1",
+    fetch: (async (input, init) => handler(new Request(input, init))) as typeof globalThis.fetch,
+  });
+  await goodClient.run("bySym", { sym: "AAPL" });
+  assert.equal(observedEndpointSpec?.["schemaVersion"], "1.0");
+  assert.equal(observedEndpointSpec?.["migratedFrom"], "0.5");
+
+  // Tampered endpoint spec triggers E-MANIFEST on first handler request (failing closed!).
+  const tamperedHandler = createSealedHandler(
+    legacySpecs.map((s, idx) => (idx === 0 ? { ...s, alias: "hijacked" } : s)) as never,
+    { url: "https://ch.invalid", publicKey: pemPub, signature: edEpSig, keyId: "ed-ep" },
+  );
+  const badHandlerErr = await refusalAsync(() => tamperedHandler(new Request("https://gw.example/q/none")));
+  assert.equal(badHandlerErr.code, "E-MANIFEST");
+
+  // Missing optionRef endpoint hash is rejected by verifyEndpointSpecs (E-IR).
+  const dangling = parsedSpecs.filter((s) => s["alias"] === "bySym");
+  assert.equal(refusal(() => createSealedHandler(dangling as never, { url: "https://ch.invalid" })).code, "E-IR");
+});
+
 
 
 

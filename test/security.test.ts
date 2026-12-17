@@ -11,7 +11,7 @@ import * as esbuild from "esbuild";
 import { ChdfError, canonicalize, catalog, connect, loadPlan, param, parseSource, sql, t, tableRef, toSource } from "../src/index.ts";
 import { runCli } from "../src/cli.ts";
 import { seal } from "../src/seal.ts";
-import { bindSealedParams, createEndpointTransport, createSealedClient, createSealedHandler, verifyManifest } from "../src/sealed.ts";
+import { bindSealedParams, createEndpointTransport, createSealedClient, createSealedHandler, signManifestAsync, verifyManifest } from "../src/sealed.ts";
 import {
   decodePermalink,
   encodePermalink,
@@ -864,6 +864,71 @@ test("§12.4, L8, L11 [fixture]: Wave D1 manifest signing rejects version downgr
   // Future schema versions fail closed with E-MANIFEST.
   assert.equal(refusalSync(() => verifyManifest({ sealVersion: "2.0", target: "endpoints", queries: [] })).code, "E-MANIFEST");
 });
+
+test("L8, L11 [fixture]: issue #535 CORS dynamic wildcard with credentials fails closed, x-chdf-log-comment cannot spoof protected fields, and Ed25519 preserves domain separation", async () => {
+  const orders = tableRef("shop", "orders", { id: t.UInt32, tenant: t.String });
+  const q = orders.filter((r) => r.tenant.eq(param("tenant"))).select("id");
+  const sealed = seal({ q }, { target: "endpoints" });
+  const specs = JSON.parse(sealed.serverArtifact) as { route: string }[];
+
+  const kp = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const edManifestSig = await signManifestAsync(sealed.manifest, { alg: "ed25519", privateKey: kp.privateKey, keyId: "sec-ed" });
+
+  // Cross-artifact domain separation under Ed25519: manifest signature fails closed against endpoints.json.
+  const crossHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.invalid",
+    publicKey: kp.publicKey,
+    signature: edManifestSig,
+    keyId: "sec-ed",
+  });
+  let crossErr: unknown;
+  try {
+    await crossHandler(new Request(`https://gw.invalid${specs[0]!.route}`));
+  } catch (e) {
+    crossErr = e;
+  }
+  assert.ok(crossErr instanceof ChdfError && crossErr.code === "E-MANIFEST");
+
+  // Dynamic CORS callback returning "*" with credentials: true must NOT emit Access-Control-Allow-Origin: * or Allow-Credentials.
+  let seenLogComment: Record<string, unknown> | undefined;
+  const corsWildcardHandler = createSealedHandler(sealed.serverArtifact, {
+    url: "https://ch.invalid",
+    cors: { origin: () => "*", credentials: true },
+    authorize: () => ({ tenant: "locked" }),
+    fetch: (async (input) => {
+      const u = new URL(String(input));
+      const lc = u.searchParams.get("log_comment");
+      if (lc) seenLogComment = JSON.parse(lc) as Record<string, unknown>;
+      return new Response(new Uint8Array([0]), { status: 200 });
+    }) as typeof globalThis.fetch,
+  });
+
+  const res = await corsWildcardHandler(
+    new Request(`https://gw.invalid${specs[0]!.route}`, {
+      method: "POST",
+      headers: {
+        origin: "https://evil.example",
+        "content-type": "application/json",
+        "x-chdf-log-comment": "dashboard\tcomment",
+      },
+      body: JSON.stringify({ tenant: "attacker" }),
+    }),
+  );
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("access-control-allow-origin"), null);
+  assert.equal(res.headers.get("access-control-allow-credentials"), null);
+  assert.equal(seenLogComment?.["chdf"], "sealed");
+  assert.equal(seenLogComment?.["tenant"], "locked");
+  assert.equal(seenLogComment?.["clientComment"], "dashboard\tcomment");
+
+  // Client rejects CR/LF/NUL in ExecOptions.logComment before dispatching HTTP request.
+  const secClient = createSealedClient(sealed.manifest, { url: "https://gw.invalid", fetch: (async () => new Response(new Uint8Array([0]))) as typeof globalThis.fetch });
+  await assert.rejects(
+    () => secClient.run("q", { tenant: "ok" }, { logComment: "custom\r\nspoofed" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+});
+
 
 
 

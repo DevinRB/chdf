@@ -45,6 +45,7 @@ import {
   planHash,
   rollup,
   seal,
+  sealedTypesOf,
   semanticOverlay,
   signManifest,
   signManifestAsync,
@@ -98,6 +99,7 @@ import {
   type InstantValue,
   type InvalidVal,
   type LedgerSource,
+  type LegacyEndpointSpec,
   type LegacySealManifest,
   type Lit,
   type LocalFrame,
@@ -132,6 +134,7 @@ import {
   type TableSemanticsOverlay,
   type SealManifest,
   type SealManifestInput,
+  type SealTargetOutput,
   type Simplify,
   type SumCol,
   type Table,
@@ -675,6 +678,8 @@ const sealedClientFromLegacy = createSealedClient(legacyManifest, { url: "https:
 declare const edKey: CryptoKey;
 const asyncSig: Promise<ManifestSignature> = signManifestAsync(migratedManifest, { alg: "ed25519", privateKey: edKey, keyId: "ed1" });
 const asyncOk: Promise<boolean> = verifyManifestSignatureAsync(migratedManifest, hmacSig, { publicKey: edKey, keyId: "ed1" });
+const asyncOkHex: Promise<boolean> = verifyManifestSignatureAsync(migratedManifest, hmacSig, { publicKey: "deadbeef".repeat(8), keyId: "ed1" });
+void asyncOkHex;
 const signedSeal = seal({ bars }, { target: "endpoints", signKey: "secret", signKeyId: "k1" });
 assert<Equal<typeof signedSeal.signature, ManifestSignature | undefined>>();
 assert<Equal<"E-MANIFEST" extends ErrorCode ? true : false, true>>();
@@ -682,7 +687,67 @@ const mvOpts: MvSynthesisOptions = { database: "rollups", partitionBy: "toYYYYMM
 const mvOut: MvSynthesisResult = synthesizeMv(bars, mvOpts);
 const mvSeal = seal({ bars }, { target: "mv", mvDatabase: "rollups", signKey: "secret" });
 assert<Equal<typeof mvSeal.artifacts, Readonly<Record<string, string>> | undefined>>();
-void [payloadStr, syncVerified, verifiedWithSig, sealedClientFromLegacy, asyncSig, asyncOk, mvOut, mvSeal];
+const multiSeal = seal({ bars }, { targets: ["endpoints", "mv"], mvDatabase: "rollups" });
+const mvFromMulti: SealTargetOutput | undefined = multiSeal.outputs?.mv;
+const generatedDts: string = sealedTypesOf(migratedManifest, "DemoSealed", "@chdf/chdf", { docs: true });
+const corsHandler = createSealedHandler(
+  [{ hash: "9f2c41d07a", alias: "bars", route: "/q/bars", format: "RowBinaryWithNamesAndTypes", sql: "SELECT 1", parameters: [], settings: [], schemaVersion: "0.5" }] satisfies readonly LegacyEndpointSpec[],
+  {
+    url: "https://ch.invalid",
+    cors: { origin: ["https://app.example.com"], credentials: true, exposeHeaders: ["x-req-id"] },
+    cacheableGet: "buffer",
+    publicKey: new Uint8Array(32),
+    signature: hmacSig,
+  },
+);
+type SampleSealedManifest = {
+  readonly bySymbol: {
+    readonly params: { readonly side: "buy" | "sell"; readonly minVol?: number | bigint | undefined };
+    readonly row: { readonly symbol: ColType<TStr, false>; readonly qty: ColType<TInt<64, true>, true> };
+    readonly options: {
+      readonly side: {
+        readonly params: { readonly search?: string | undefined };
+        readonly row: { readonly value: ColType<TStr, false> };
+      };
+    };
+  };
+  readonly totals: {
+    readonly params: Readonly<Record<string, never>>;
+    readonly row: { readonly n: ColType<TInt<64, false>, false> };
+  };
+};
+const typedClient = createSealedClient<SampleSealedManifest>(manifest, {
+  url: "https://gw.example.com",
+  method: "auto",
+  publicKey: "BASE64PUBKEY",
+  signature: hmacSig,
+});
+const typedRun = typedClient.run("bySymbol", { side: "buy" });
+assert<Equal<typeof typedRun, Promise<Table<{ readonly symbol: ColType<TStr, false>; readonly qty: ColType<TInt<64, true>, true> }>>>>();
+const typedStream = typedClient.stream("totals");
+assert<Equal<typeof typedStream, AsyncIterable<Table<{ readonly n: ColType<TInt<64, false>, false> }>>>>();
+const typedOpts = typedClient.options("bySymbol", "side", { search: "b" });
+assert<Equal<typeof typedOpts, Promise<Table<{ readonly value: ColType<TStr, false> }>>>>();
+const typedOptsNoParams = typedClient.options("bySymbol", "side");
+void [payloadStr, syncVerified, verifiedWithSig, sealedClientFromLegacy, asyncSig, asyncOk, mvOut, mvSeal, mvFromMulti, generatedDts, corsHandler, typedRun, typedStream, typedOpts, typedOptsNoParams];
+
+// @ts-expect-error wrong sealed query alias on typed SealedClient
+typedClient.run("missingAlias", {});
+
+// @ts-expect-error missing required parameter `side` on typed SealedClient.run
+typedClient.run("bySymbol", { minVol: 10 });
+
+// @ts-expect-error required params cannot be omitted on typed SealedClient.run
+typedClient.run("bySymbol");
+
+// @ts-expect-error invalid Enum literal on typed SealedClient.stream
+typedClient.stream("bySymbol", { side: "hold" });
+
+// @ts-expect-error unknown parameter name on typed SealedClient.options
+typedClient.options("bySymbol", "minVol");
+
+// @ts-expect-error query without declared options rejected by typed SealedClient.options
+typedClient.options("totals", "x");
 
 // @ts-expect-error a v0.4 manifest is rejected by the v1.0 contracts
 const staleManifest: SealManifest = { sealVersion: "0.4", target: "endpoints", queries: [] };

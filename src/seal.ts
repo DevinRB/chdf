@@ -5,21 +5,25 @@ import type {
   AnyFrame,
   Catalog,
   CatalogSnapshot,
+  ChDtype,
   EndpointSpec,
   ManifestSignature,
   MvSynthesisOptions,
   MvSynthesisResult,
-  ParameterOptions,
   SealedDirectEntry,
   SealedGovernance,
   SealedRouteEntry,
+  SealedTypesOptions,
   SealedViewEntry,
   SealManifestInput,
+  SealOptions,
   SealOutput,
   SealTarget,
+  SealTargetOutput,
   TableInfo,
 } from "../spec/contracts.ts";
 import { catalog, versionOf } from "./catalog.ts";
+import { parseDtype } from "./dtype.ts";
 import { fail, notYet } from "./errors.ts";
 import { isFrame } from "./frame.ts";
 import { bakedLiteralSql, synthesizeMv } from "./mv.ts";
@@ -29,46 +33,22 @@ import { quote, type Compiled } from "./sql.ts";
 import { takes } from "./takes.ts";
 
 export { synthesizeMv };
-export type { EndpointSpec, ManifestSignature, MvSynthesisOptions, MvSynthesisResult, SealManifestInput };
-
-export interface SealOptions {
-  readonly target: SealTarget;
-  readonly snapshot?: CatalogSnapshot;
-  readonly catalog?: Catalog;
-  readonly parameterOptions?: ParameterOptions;
-  /** Database for `target: "views"` DDL. Default `"chdf_views"`. */
-  readonly viewDatabase?: string;
-  /** Optional explicit definer user/role for `target: "views"` `DEFINER = ... SQL SECURITY DEFINER`. */
-  readonly viewDefiner?: string;
-  /** Reader role granted `SELECT` on sealed views (`target: "views"`). Default `"chdf_reader"`. */
-  readonly readerRole?: string;
-  /** Allow raw SQL (`sql` template / `connection.query`) nodes. Default `false` (§12.2). */
-  readonly allowRaw?: boolean;
-  /** Suppress the count-disclosure warning when a public target seals a `valueCounts` options query (§12.2). */
-  readonly acknowledgeCountDisclosure?: boolean;
-  /** Emit a warning when sealing `direct` for a public browser origin (§12.2). */
-  readonly publicOrigin?: boolean;
-  /** Optional fixed instant (`YYYY-MM-DDTHH:MM:SSZ`) to resolve relative times at seal time; omitted keeps them relative (§11.3). */
-  readonly now?: string;
-  /** Fail sealing if any query fails `checkCausal()` (§8.2, decision 0131). */
-  readonly requireCausal?: boolean;
-  /** Fail sealing if any query's `ledger()` contains `"assumed"` or `"opaque"` entries (§8.3, decision 0131). */
-  readonly noAssumptions?: boolean;
-  /** Fail sealing if any query produces `advise()` advisories (§13, decision 0131). */
-  readonly failOnAdvisory?: boolean;
-  /** Output format for `handlers` / `endpoints` server artifacts (`"row_binary"` default; decision 0135). */
-  readonly format?: "row_binary" | "arrow" | "negotiated";
-  /** Omit `entry.governance` from `manifest.json` and return it on `SealOutput.governance` (sibling `governance.json`, decision 0135). */
-  readonly stripGovernance?: boolean;
-  /** Optional shared HMAC-SHA256 key to emit a detached `SealOutput.signature` (sibling `manifest.sig`, decision 0142). */
-  readonly signKey?: string | Uint8Array;
-  /** Optional key identifier embedded in `SealOutput.signature.keyId` when `signKey` is set (decision 0142). */
-  readonly signKeyId?: string;
-  /** Target database for synthesized rollup tables and materialized views when `target === "mv"` (decision 0143). */
-  readonly mvDatabase?: string;
-}
+export type {
+  EndpointSpec,
+  ManifestSignature,
+  MvSynthesisOptions,
+  MvSynthesisResult,
+  SealedTypesOptions,
+  SealManifestInput,
+  SealOptions,
+  SealOutput,
+  SealTarget,
+  SealTargetOutput,
+};
 
 export type SealableQuery = AnyFrame | ((cat: Catalog) => AnyFrame);
+
+type SingleSealOptions = Omit<SealOptions, "target" | "targets"> & { readonly target: SealTarget };
 
 const TARGETS: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct", "mv"];
 const FORMATS = new Set(["row_binary", "arrow", "negotiated"]);
@@ -225,7 +205,7 @@ function compileOne(
   alias: string,
   rawFrame: SealableQuery,
   cat: Catalog | undefined,
-  options: SealOptions,
+  options: SingleSealOptions,
   paramOptionHashes?: ReadonlyMap<string, string>,
   isOptionsQuery = false,
 ): CompiledSealRecord {
@@ -391,7 +371,7 @@ function renderMvArtifacts(
   });
 }
 
-function renderServerArtifact(records: readonly CompiledSealRecord[], options: SealOptions): string {
+function renderServerArtifact(records: readonly CompiledSealRecord[], options: SingleSealOptions): string {
   const target = options.target;
   const artifactFormat = options.format === "arrow" ? "ArrowStream" : "RowBinaryWithNamesAndTypes";
   if (target === "handlers") {
@@ -477,146 +457,232 @@ function renderServerArtifact(records: readonly CompiledSealRecord[], options: S
   ].join("\n");
 }
 
-/** Seal exported frames into a verified `SealManifest`, target server artifact, and security warnings (§12.2). */
+const DEFAULT_ARTIFACT_FILES: Readonly<Record<Exclude<SealTarget, "mv">, string>> = {
+  endpoints: "endpoints.json",
+  handlers: "handlers.xml",
+  views: "views.sql",
+  direct: "direct.sql",
+};
+
+function sealSingleTarget(queries: Readonly<Record<string, SealableQuery>>, options: SingleSealOptions): SealTargetOutput {
+  if (options.stripGovernance !== undefined && typeof options.stripGovernance !== "boolean") {
+    fail("E-TYPE", "seal() stripGovernance must be a boolean.");
+  }
+  if (options.signKeyId !== undefined && options.signKey === undefined) {
+    fail("E-TYPE", "seal() signKeyId requires signKey.");
+  }
+
+  const cat = options.catalog ?? (options.snapshot ? (catalog(options.snapshot) as Catalog) : undefined);
+  const warnings: string[] = [];
+
+  if (options.target === "direct" && options.publicOrigin) {
+    warnings.push("Target `direct` locks neither query shape nor scope and is unsafe on a public browser origin (§12.2); use `handlers` or `endpoints`.");
+  }
+
+  const recordsByHash = new Map<string, number>();
+  const userHashes = new Map<string, string>();
+  const orderedRecords: CompiledSealRecord[] = [];
+  const register = (rec: CompiledSealRecord, isUserQuery: boolean): void => {
+    const existingIdx = recordsByHash.get(rec.hash);
+    if (existingIdx === undefined) {
+      recordsByHash.set(rec.hash, orderedRecords.length);
+      orderedRecords.push(rec);
+      if (isUserQuery) userHashes.set(rec.hash, rec.alias);
+      return;
+    }
+    if (!isUserQuery) return;
+    const prevUser = userHashes.get(rec.hash);
+    if (prevUser !== undefined) {
+      fail("E-IR", `Sealed queries ${JSON.stringify(prevUser)} and ${JSON.stringify(rec.alias)} compile to identical hash ${rec.hash}; export a single alias.`);
+    }
+    // User query matches an option-only query: keep its hash and promote the user alias/metadata.
+    const prevOpt = orderedRecords[existingIdx]!;
+    orderedRecords[existingIdx] = prevOpt.searchParam && !rec.searchParam
+      ? { ...rec, searchParam: prevOpt.searchParam }
+      : rec;
+    userHashes.set(rec.hash, rec.alias);
+  };
+
+  // Seal parameter options queries first so parent queries can reference their hashes (§12.2).
+  const optionHashesByQuery = new Map<string, Map<string, string>>();
+  if (options.parameterOptions) {
+    if (options.target === "mv") {
+      fail("E-CAPABILITY", 'seal({ target: "mv" }) does not support parameterOptions (ClickHouse materialized views cannot contain query parameters).');
+    }
+    for (const [qAlias, paramMap] of Object.entries(options.parameterOptions)) {
+      if (FORBIDDEN_KEYS.has(qAlias)) fail("E-IR", `Forbidden key ${JSON.stringify(qAlias)} in parameterOptions.`);
+      if (!(qAlias in queries)) fail("E-NAME", `parameterOptions names unknown query ${JSON.stringify(qAlias)}.`);
+      const map = new Map<string, string>();
+      for (const [pName, optFrame] of Object.entries(paramMap)) {
+        if (FORBIDDEN_KEYS.has(pName)) fail("E-IR", `Forbidden parameter key ${JSON.stringify(pName)} in parameterOptions.`);
+        const optAlias = `${qAlias}__options__${pName}`;
+        const optRec = compileOne(optAlias, optFrame, cat, options, undefined, true);
+        if ((options.target === "endpoints" || options.target === "handlers") && !options.acknowledgeCountDisclosure) {
+          if (optRec.columns.some((c) => c.name === "count")) {
+            warnings.push(
+              `Options query for ${qAlias}.${pName} exposes a \`count\` column on public target ${options.target} (§12.2): prefer distinctValues() to avoid disclosing volume distributions.`,
+            );
+          }
+        }
+        register(optRec, false);
+        map.set(pName, optRec.hash);
+      }
+      optionHashesByQuery.set(qAlias, map);
+    }
+  }
+
+  const queryNames = Object.keys(queries).sort();
+  if (!queryNames.length) fail("E-TYPE", "seal() requires at least one query.");
+  for (const alias of queryNames) {
+    if (FORBIDDEN_KEYS.has(alias)) fail("E-IR", `Forbidden query alias ${JSON.stringify(alias)}.`);
+    const rec = compileOne(alias, queries[alias]!, cat, options, optionHashesByQuery.get(alias));
+    register(rec, true);
+  }
+
+  const stripGov = options.stripGovernance === true;
+  const viewDb = options.viewDatabase ?? "chdf_views";
+  const manifestEntries = orderedRecords.map((r) => {
+    const base = {
+      hash: r.hash,
+      planHash: r.planHash,
+      alias: r.alias,
+      compilerVersion: r.compilerVersion,
+      parameters: r.parameters,
+      columns: r.columns,
+      ...(r.cacheTtlSeconds !== undefined ? { cacheTtlSeconds: r.cacheTtlSeconds } : {}),
+      ...(r.searchParam !== undefined ? { searchParam: r.searchParam } : {}),
+      ...(!stripGov ? { governance: r.governance } : {}),
+    };
+    if (options.target === "endpoints" || options.target === "handlers") {
+      return { ...base, route: `/q/${r.hash}` } as SealedRouteEntry;
+    }
+    if (options.target === "views") {
+      return { ...base, view: { database: viewDb, name: `q_${r.hash}` } } as SealedViewEntry;
+    }
+    return { ...base, sql: r.sql, settings: r.settings } as SealedDirectEntry;
+  });
+
+  const manifest = verifyManifest({
+    sealVersion: "1.0",
+    target: options.target === "mv" ? "direct" : options.target,
+    queries: manifestEntries,
+  });
+
+  const signature =
+    options.signKey !== undefined
+      ? signManifest(manifest, {
+          key: options.signKey,
+          ...(options.signKeyId !== undefined ? { keyId: options.signKeyId } : {}),
+        })
+      : undefined;
+
+  const artifacts = options.target === "mv" ? renderMvArtifacts(orderedRecords, options) : undefined;
+  const serverArtifact = artifacts ? artifacts["mv.sql"]! : renderServerArtifact(orderedRecords, options);
+  let governance: Readonly<Record<string, SealedGovernance>> | undefined;
+  if (stripGov) {
+    const map: Record<string, SealedGovernance> = Object.create(null) as Record<string, SealedGovernance>;
+    for (const r of orderedRecords) map[r.alias] = r.governance;
+    governance = Object.freeze(map);
+  }
+  return Object.freeze({
+    manifest,
+    serverArtifact,
+    warnings: Object.freeze(warnings),
+    ...(artifacts !== undefined ? { artifacts } : {}),
+    ...(governance !== undefined ? { governance } : {}),
+    ...(signature !== undefined ? { signature } : {}),
+  });
+}
+
+function resolveSealTargets(options: SealOptions): { readonly targets: readonly SealTarget[]; readonly multiRequested: boolean } {
+  if (!options) fail("E-TYPE", `seal() requires target: ${TARGETS.join(" | ")}.`);
+  const multiRequested = Array.isArray(options.target) || options.targets !== undefined;
+  if (options.target !== undefined && !Array.isArray(options.target) && (typeof options.target !== "string" || !TARGETS.includes(options.target))) {
+    fail("E-TYPE", `seal() requires target: ${TARGETS.join(" | ")}.`);
+  }
+  if (options.targets !== undefined && !Array.isArray(options.targets)) {
+    fail("E-TYPE", `seal({ targets }) must be an array of: ${TARGETS.join(" | ")}.`);
+  }
+  const rawList: unknown[] = [
+    ...(Array.isArray(options.target) ? options.target : options.target !== undefined ? [options.target] : []),
+    ...(options.targets ?? []),
+  ];
+  if (rawList.length === 0) {
+    fail("E-TYPE", `seal() requires target: ${TARGETS.join(" | ")}.`);
+  }
+  const deduped: SealTarget[] = [];
+  const seen = new Set<SealTarget>();
+  for (const item of rawList) {
+    if (typeof item !== "string" || !TARGETS.includes(item as SealTarget)) {
+      fail("E-TYPE", `Unknown seal target ${JSON.stringify(item)}; expected one of ${TARGETS.join(" | ")}.`);
+    }
+    const t = item as SealTarget;
+    if (!seen.has(t)) {
+      seen.add(t);
+      deduped.push(t);
+    }
+  }
+  return { targets: deduped, multiRequested };
+}
+
+/** Seal exported frames into a verified `SealManifest`, target server artifact(s), and security warnings (§12.2). */
 export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions) => SealOutput = /* @__PURE__ */ takes(
   "seal",
-  "2 target snapshot catalog parameterOptions viewDatabase viewDefiner readerRole allowRaw now publicOrigin acknowledgeCountDisclosure requireCausal noAssumptions failOnAdvisory format stripGovernance signKey signKeyId mvDatabase",
+  "2 target targets snapshot catalog parameterOptions viewDatabase viewDefiner readerRole allowRaw now publicOrigin acknowledgeCountDisclosure requireCausal noAssumptions failOnAdvisory format stripGovernance signKey signKeyId mvDatabase",
   (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions): SealOutput => {
-    if (!options || !TARGETS.includes(options.target)) {
-      fail("E-TYPE", `seal() requires target: ${TARGETS.join(" | ")}.`);
-    }
+    const { targets, multiRequested } = resolveSealTargets(options);
     if (options.format !== undefined && !FORMATS.has(options.format)) {
       fail("E-TYPE", `seal() format must be "row_binary", "arrow", or "negotiated", got ${JSON.stringify(options.format)}.`);
-    }
-    if (options.stripGovernance !== undefined && typeof options.stripGovernance !== "boolean") {
-      fail("E-TYPE", "seal() stripGovernance must be a boolean.");
-    }
-    if (options.signKeyId !== undefined && options.signKey === undefined) {
-      fail("E-TYPE", "seal() signKeyId requires signKey.");
     }
     if (!queries || typeof queries !== "object" || Array.isArray(queries)) {
       fail("E-TYPE", "seal() takes a record of named frames or factory functions.");
     }
 
-    const cat = options.catalog ?? (options.snapshot ? (catalog(options.snapshot) as Catalog) : undefined);
-    const warnings: string[] = [];
-
-    if (options.target === "direct" && options.publicOrigin) {
-      warnings.push("Target `direct` locks neither query shape nor scope and is unsafe on a public browser origin (§12.2); use `handlers` or `endpoints`.");
+    if (targets.length === 1 && !multiRequested) {
+      return sealSingleTarget(queries, { ...options, target: targets[0]! });
     }
 
-    const recordsByHash = new Map<string, number>();
-    const userHashes = new Map<string, string>();
-    const orderedRecords: CompiledSealRecord[] = [];
-    const register = (rec: CompiledSealRecord, isUserQuery: boolean): void => {
-      const existingIdx = recordsByHash.get(rec.hash);
-      if (existingIdx === undefined) {
-        recordsByHash.set(rec.hash, orderedRecords.length);
-        orderedRecords.push(rec);
-        if (isUserQuery) userHashes.set(rec.hash, rec.alias);
-        return;
-      }
-      if (!isUserQuery) return;
-      const prevUser = userHashes.get(rec.hash);
-      if (prevUser !== undefined) {
-        fail("E-IR", `Sealed queries ${JSON.stringify(prevUser)} and ${JSON.stringify(rec.alias)} compile to identical hash ${rec.hash}; export a single alias.`);
-      }
-      // User query matches an option-only query: keep its hash and promote the user alias/metadata.
-      const prevOpt = orderedRecords[existingIdx]!;
-      orderedRecords[existingIdx] = prevOpt.searchParam && !rec.searchParam
-        ? { ...rec, searchParam: prevOpt.searchParam }
-        : rec;
-      userHashes.set(rec.hash, rec.alias);
-    };
+    const outputsMap = Object.create(null) as Partial<Record<SealTarget, SealTargetOutput>>;
+    const allWarnings: string[] = [];
+    const seenWarnings = new Set<string>();
+    const mergedArtifacts = Object.create(null) as Record<string, string>;
 
-    // Seal parameter options queries first so parent queries can reference their hashes (§12.2).
-    const optionHashesByQuery = new Map<string, Map<string, string>>();
-    if (options.parameterOptions) {
-      if (options.target === "mv") {
-        fail("E-CAPABILITY", 'seal({ target: "mv" }) does not support parameterOptions (ClickHouse materialized views cannot contain query parameters).');
-      }
-      for (const [qAlias, paramMap] of Object.entries(options.parameterOptions)) {
-        if (FORBIDDEN_KEYS.has(qAlias)) fail("E-IR", `Forbidden key ${JSON.stringify(qAlias)} in parameterOptions.`);
-        if (!(qAlias in queries)) fail("E-NAME", `parameterOptions names unknown query ${JSON.stringify(qAlias)}.`);
-        const map = new Map<string, string>();
-        for (const [pName, optFrame] of Object.entries(paramMap)) {
-          if (FORBIDDEN_KEYS.has(pName)) fail("E-IR", `Forbidden parameter key ${JSON.stringify(pName)} in parameterOptions.`);
-          const optAlias = `${qAlias}__options__${pName}`;
-          const optRec = compileOne(optAlias, optFrame, cat, options, undefined, true);
-          if ((options.target === "endpoints" || options.target === "handlers") && !options.acknowledgeCountDisclosure) {
-            if (optRec.columns.some((c) => c.name === "count")) {
-              warnings.push(
-                `Options query for ${qAlias}.${pName} exposes a \`count\` column on public target ${options.target} (§12.2): prefer distinctValues() to avoid disclosing volume distributions.`,
-              );
-            }
-          }
-          register(optRec, false);
-          map.set(pName, optRec.hash);
+    for (const t of targets) {
+      // When compiling `mv` alongside query targets, ignore parameterOptions unless `mv` was requested alone.
+      const singleOpts: SingleSealOptions =
+        t === "mv" && targets.length > 1
+          ? { ...options, target: t, parameterOptions: undefined }
+          : { ...options, target: t };
+      const out = sealSingleTarget(queries, singleOpts);
+      outputsMap[t] = out;
+      for (const w of out.warnings) {
+        if (!seenWarnings.has(w)) {
+          seenWarnings.add(w);
+          allWarnings.push(w);
         }
-        optionHashesByQuery.set(qAlias, map);
+      }
+      const targetFiles: Readonly<Record<string, string>> =
+        out.artifacts ?? { [DEFAULT_ARTIFACT_FILES[t as Exclude<SealTarget, "mv">]]: out.serverArtifact };
+      for (const [fileName, content] of Object.entries(targetFiles)) {
+        if (fileName in mergedArtifacts && mergedArtifacts[fileName] !== content) {
+          fail("E-IR", `Multi-target seal() artifact collision on ${JSON.stringify(fileName)}.`);
+        }
+        mergedArtifacts[fileName] = content;
       }
     }
 
-    const queryNames = Object.keys(queries).sort();
-    if (!queryNames.length) fail("E-TYPE", "seal() requires at least one query.");
-    for (const alias of queryNames) {
-      if (FORBIDDEN_KEYS.has(alias)) fail("E-IR", `Forbidden query alias ${JSON.stringify(alias)}.`);
-      const rec = compileOne(alias, queries[alias]!, cat, options, optionHashesByQuery.get(alias));
-      register(rec, true);
-    }
+    // Preserve primary non-`mv` query manifest at top level so `mv` never clobbers parameterized query routes/views.
+    const primaryTarget = targets.find((t) => t !== "mv") ?? targets[0]!;
+    const primary = outputsMap[primaryTarget]!;
 
-    const stripGov = options.stripGovernance === true;
-    const viewDb = options.viewDatabase ?? "chdf_views";
-    const manifestEntries = orderedRecords.map((r) => {
-      const base = {
-        hash: r.hash,
-        planHash: r.planHash,
-        alias: r.alias,
-        compilerVersion: r.compilerVersion,
-        parameters: r.parameters,
-        columns: r.columns,
-        ...(r.cacheTtlSeconds !== undefined ? { cacheTtlSeconds: r.cacheTtlSeconds } : {}),
-        ...(r.searchParam !== undefined ? { searchParam: r.searchParam } : {}),
-        ...(!stripGov ? { governance: r.governance } : {}),
-      };
-      if (options.target === "endpoints" || options.target === "handlers") {
-        return { ...base, route: `/q/${r.hash}` } as SealedRouteEntry;
-      }
-      if (options.target === "views") {
-        return { ...base, view: { database: viewDb, name: `q_${r.hash}` } } as SealedViewEntry;
-      }
-      return { ...base, sql: r.sql, settings: r.settings } as SealedDirectEntry;
-    });
-
-    const manifest = verifyManifest({
-      sealVersion: "1.0",
-      target: options.target === "mv" ? "direct" : options.target,
-      queries: manifestEntries,
-    });
-
-    const signature =
-      options.signKey !== undefined
-        ? signManifest(manifest, {
-            key: options.signKey,
-            ...(options.signKeyId !== undefined ? { keyId: options.signKeyId } : {}),
-          })
-        : undefined;
-
-    const artifacts = options.target === "mv" ? renderMvArtifacts(orderedRecords, options) : undefined;
-    const serverArtifact = artifacts ? artifacts["mv.sql"]! : renderServerArtifact(orderedRecords, options);
-    let governance: Readonly<Record<string, SealedGovernance>> | undefined;
-    if (stripGov) {
-      const map: Record<string, SealedGovernance> = Object.create(null) as Record<string, SealedGovernance>;
-      for (const r of orderedRecords) map[r.alias] = r.governance;
-      governance = Object.freeze(map);
-    }
     return Object.freeze({
-      manifest,
-      serverArtifact,
-      warnings: Object.freeze(warnings),
-      ...(artifacts !== undefined ? { artifacts } : {}),
-      ...(governance !== undefined ? { governance } : {}),
-      ...(signature !== undefined ? { signature } : {}),
+      manifest: primary.manifest,
+      serverArtifact: primary.serverArtifact,
+      warnings: Object.freeze(allWarnings),
+      artifacts: Object.freeze(mergedArtifacts),
+      ...(primary.governance !== undefined ? { governance: primary.governance } : {}),
+      ...(primary.signature !== undefined ? { signature: primary.signature } : {}),
+      outputs: Object.freeze(outputsMap),
     });
   },
 );
@@ -634,5 +700,210 @@ export const pruneHashes: (manifests: readonly SealManifestInput[], deployedHash
     const dead = new Set<string>();
     for (const h of deployedHashes) if (!active.has(h)) dead.add(h);
     return Object.freeze([...dead].sort());
+  },
+);
+
+const SEAL_TYPE_PROP = (name: string): string =>
+  name !== "__proto__" && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) ? name : JSON.stringify(name);
+
+const SEAL_TYPE_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const RESERVED_TS_WORDS = new Set([
+  "__proto__", "break", "case", "catch", "class", "const", "continue", "debugger", "default",
+  "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function",
+  "if", "import", "in", "instanceof", "new", "null", "return", "super", "switch", "this",
+  "throw", "true", "try", "typeof", "var", "void", "while", "with", "as", "implements",
+  "interface", "let", "package", "private", "protected", "public", "static", "yield", "any",
+  "boolean", "constructor", "declare", "get", "module", "require", "number", "set", "string",
+  "symbol", "type", "from", "of", "unknown", "never", "object",
+]);
+
+function sealEscapeDoc(text: string): string {
+  return text.replace(/\*\//g, "*\\/").replace(/[\r\n\u2028\u2029]+/g, " ");
+}
+
+function unwrapParamType(d: ChDtype): { readonly inner: ChDtype; readonly nullable: boolean } {
+  let cur = d;
+  let nullable = false;
+  for (;;) {
+    if (cur.kind === "nullable") {
+      nullable = true;
+      cur = cur.inner;
+    } else if (cur.kind === "lowCardinality" || cur.kind === "simpleAggregateFunction") {
+      cur = cur.inner;
+    } else {
+      return { inner: cur, nullable };
+    }
+  }
+}
+
+function sealedParamScalarTs(d: ChDtype, used: Set<string>): string {
+  switch (d.kind) {
+    case "bool": return "boolean";
+    case "int": return d.bits > 32 ? "bigint | number" : "number | bigint";
+    case "float": return "number";
+    case "decimal": return "string | number | bigint";
+    case "string":
+    case "uuid":
+    case "ipv4":
+    case "ipv6":
+      return "string";
+    case "date":
+    case "datetime":
+    case "datetime64":
+      return "string | Date";
+    case "enum":
+      return d.members.map(([label]) => JSON.stringify(label)).join(" | ");
+    default:
+      used.add("BindValue");
+      return "BindValue";
+  }
+}
+
+function sealedParamTs(rawType: string, many: boolean | undefined, used: Set<string>): string {
+  const { inner, nullable } = unwrapParamType(parseDtype(rawType));
+  if (many || inner.kind === "array") {
+    const elemRaw = inner.kind === "array" ? unwrapParamType(inner.item).inner : inner;
+    const elemTs = sealedParamScalarTs(elemRaw, used);
+    return `readonly (${elemTs})[]`;
+  }
+  const base = sealedParamScalarTs(inner, used);
+  return nullable ? `${base} | null` : base;
+}
+
+function sealedColTypeTs(rawType: string, used: Set<string>): string {
+  const dtype = parseDtype(rawType);
+  const of = (d: ChDtype): string => {
+    const add = (text: string): string => (used.add(/^\w+/.exec(text)![0]!), text);
+    switch (d.kind) {
+      case "bool": return add("TBool");
+      case "int": return add(`TInt<${d.bits}, ${d.signed}>`);
+      case "float": return add("TFloat");
+      case "decimal": return add("TDecimal");
+      case "string": return add("TStr");
+      case "date": return add("TDate");
+      case "datetime":
+      case "datetime64": return add("TTime");
+      case "enum": return add(`TEnum<${d.members.map(([label]) => JSON.stringify(label)).join(" | ")}>`);
+      case "uuid": return add("TUuid");
+      case "ipv4":
+      case "ipv6": return add("TIp");
+      case "lowCardinality":
+      case "simpleAggregateFunction":
+      case "nullable":
+        return of(d.inner);
+      case "array": return add(`TArray<${of(d.item)}, ${isNull(d.item)}>`);
+      case "map": return add(`TMap<${of(d.key)}, ${of(d.value)}>`);
+      case "json": return add("TJson");
+      case "tuple":
+        return d.elements.length > 0
+          ? add(`TTuple<readonly [${d.elements.map((el) => `${add("ColType")}<${of(el.dtype)}, ${isNull(el.dtype)}>`).join(", ")}]>`)
+          : add("TOpaque");
+      case "opaque":
+        return d.text === "JSON" || /^JSON\(/.test(d.text) ? add("TJson") : add("TOpaque");
+      default:
+        return add("TOpaque");
+    }
+  };
+  const isNull = (d: ChDtype): boolean =>
+    d.kind === "nullable" || ((d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") && isNull(d.inner));
+  used.add("ColType");
+  return `ColType<${of(dtype)}, ${isNull(dtype)}>`;
+}
+
+/** Generate a TypeScript `.d.ts` declaration mapping sealed query aliases to parameter, row, and options contracts (`chdf/seal`, §12.2, decision 0170). */
+export const sealedTypesOf: (
+  manifest: SealManifestInput,
+  typeName?: string,
+  contracts?: string,
+  options?: SealedTypesOptions,
+) => string = /* @__PURE__ */ takes(
+  "sealedTypesOf",
+  "4 docs",
+  (
+    manifest: SealManifestInput,
+    typeName = "SealedQueries",
+    contracts = "@chdf/chdf",
+    options?: SealedTypesOptions,
+  ): string => {
+    if (typeof typeName !== "string" || !SEAL_TYPE_NAME_RE.test(typeName) || RESERVED_TS_WORDS.has(typeName)) {
+      fail("E-TYPE", `sealedTypesOf() typeName must be a valid non-reserved TypeScript identifier, got ${JSON.stringify(typeName)}.`);
+    }
+    if (typeof contracts !== "string" || !contracts.length || /[\r\n\0]/.test(contracts)) {
+      fail("E-TYPE", `sealedTypesOf() contracts module path must be a non-empty single-line string.`);
+    }
+    if (options !== undefined) {
+      if (options === null || typeof options !== "object" || Array.isArray(options)) {
+        fail("E-TYPE", "sealedTypesOf() options must be a plain object.");
+      }
+      if (options.docs !== undefined && typeof options.docs !== "boolean") {
+        fail("E-TYPE", "sealedTypesOf({ docs }) must be a boolean.");
+      }
+    }
+    const docs = options?.docs === true;
+    const verified = verifyManifest(manifest);
+    const entryByHash = new Map(verified.queries.map((q) => [q.hash, q] as const));
+    const used = new Set<string>();
+
+    const renderParams = (parameters: readonly { readonly name: string; readonly type: string; readonly required: boolean; readonly many?: true; readonly options?: string }[], indent: string, searchParam?: string): string => {
+      if (parameters.length === 0) return "Readonly<Record<string, never>>";
+      const lines = parameters.map((p) => {
+        const ts = sealedParamTs(p.type, p.many, used);
+        const propLine = p.required
+          ? `${indent}  readonly ${SEAL_TYPE_PROP(p.name)}: ${ts};`
+          : `${indent}  readonly ${SEAL_TYPE_PROP(p.name)}?: ${ts} | undefined;`;
+        if (!docs) return propLine;
+        const notes = [p.type, p.required ? "required" : "optional"];
+        if (p.many) notes.push("many");
+        if (p.options) notes.push("options");
+        if (searchParam === p.name) notes.push("search");
+        return `${indent}  /** ${sealEscapeDoc(notes.join(", "))} */\n${propLine}`;
+      });
+      return `{\n${lines.join("\n")}\n${indent}}`;
+    };
+
+    const renderRow = (columns: readonly { readonly name: string; readonly type: string }[], indent: string): string => {
+      if (columns.length === 0) return "Readonly<Record<string, never>>";
+      const lines = columns.map((c) => {
+        const colTs = sealedColTypeTs(c.type, used);
+        const line = `${indent}  readonly ${SEAL_TYPE_PROP(c.name)}: ${colTs};`;
+        return docs ? `${indent}  /** ${sealEscapeDoc(c.type)} */\n${line}` : line;
+      });
+      return `{\n${lines.join("\n")}\n${indent}}`;
+    };
+
+    const entryLines: string[] = [];
+    for (const entry of verified.queries) {
+      const optEntries = entry.parameters
+        .filter((p) => p.options !== undefined && entryByHash.has(p.options))
+        .map((p) => {
+          const opt = entryByHash.get(p.options!)!;
+          const optParams = renderParams(opt.parameters, "        ", opt.searchParam);
+          const optRow = renderRow(opt.columns, "        ");
+          return `      readonly ${SEAL_TYPE_PROP(p.name)}: {\n        readonly params: ${optParams};\n        readonly row: ${optRow};\n      };`;
+        });
+      const paramsBlock = renderParams(entry.parameters, "    ", entry.searchParam);
+      const rowBlock = renderRow(entry.columns, "    ");
+      const optionsBlock = optEntries.length > 0 ? `\n    readonly options: {\n${optEntries.join("\n")}\n    };` : "";
+      const body = `  readonly ${SEAL_TYPE_PROP(entry.alias)}: {\n    readonly params: ${paramsBlock};\n    readonly row: ${rowBlock};${optionsBlock}\n  };`;
+      if (docs) {
+        const detail = [
+          `hash ${entry.hash.slice(0, 12)}`,
+          entry.cacheTtlSeconds !== undefined ? `ttl ${entry.cacheTtlSeconds}s` : undefined,
+        ]
+          .filter(Boolean)
+          .join(", ");
+        entryLines.push(`  /** Sealed query ${sealEscapeDoc(entry.alias)} (${detail}). */\n${body}`);
+      } else {
+        entryLines.push(body);
+      }
+    }
+
+    const header = [
+      "// Generated by chdf seal --types (do not edit manually).",
+      ...(used.size > 0 ? [`import type { ${[...used].sort().join(", ")} } from ${JSON.stringify(contracts)};`] : []),
+      "",
+    ].join("\n");
+    const typeBody = entryLines.length > 0 ? `{\n${entryLines.join("\n")}\n}` : "Record<string, never>";
+    return `${header}export type ${typeName} = ${typeBody};\n`;
   },
 );
