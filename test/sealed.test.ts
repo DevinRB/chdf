@@ -3725,6 +3725,204 @@ test("L10, L11 [fixture]: issue #535 lazy WebCrypto Ed25519 verification across 
   assert.equal(refusal(() => createSealedHandler(dangling as never, { url: "https://ch.invalid" })).code, "E-IR");
 });
 
+test("§12.2, L8, L9, L10 [fixture]: SealedClient.cache stats/invalidate/clear, ExecOptions.cache, detach subtraction, tenant/endpoint scoping, and buffered E-STREAM-TRUNCATED retry", async () => {
+  const rbPayload = (val: number): Uint8Array => {
+    const buf = new Uint8Array(1 + 1 + 1 + 1 + 5 + 4);
+    const enc = new TextEncoder();
+    const nBytes = enc.encode("n");
+    const tBytes = enc.encode("Int32");
+    let o = 0;
+    buf[o++] = 1;
+    buf[o++] = nBytes.length;
+    buf.set(nBytes, o); o += nBytes.length;
+    buf[o++] = tBytes.length;
+    buf.set(tBytes, o); o += tBytes.length;
+    new DataView(buf.buffer).setInt32(o, val, true);
+    return buf;
+  };
+  const arrowTbl = await (async () => {
+    const tblRef = tableRef("default", "nums", { n: t.Int32 });
+    const c = seal({ q: tblRef.select("n") }, { target: "endpoints" });
+    return c.manifest;
+  })();
+  const qProto = arrowTbl.queries[0]!;
+  const manifest = {
+    sealVersion: "1.0" as const,
+    target: "endpoints" as const,
+    queries: [
+      { ...qProto, hash: "a".repeat(64), planHash: "1".repeat(64), alias: "qA", cacheTtlSeconds: 60, route: `/q/${"a".repeat(64)}` },
+      { ...qProto, hash: "b".repeat(64), planHash: "2".repeat(64), alias: "qB", cacheTtlSeconds: 60, route: `/q/${"b".repeat(64)}` },
+      { ...qProto, hash: "c".repeat(64), planHash: "3".repeat(64), alias: "qC", cacheTtlSeconds: 60, route: `/q/${"c".repeat(64)}` },
+    ],
+  };
+
+  let seq = 0;
+  let fetchCalls = 0;
+  const fullArrow = encodeArrowStream(fromRows([{ n: 42 }], { columns: { n: t.Int32 } }));
+  const truncatedArrow = fullArrow.subarray(0, fullArrow.length - 8);
+  let mode: "rb" | "503" | "trunc-then-ok" | "trunc-stream" = "rb";
+  let attemptInMode = 0;
+
+  const mockFetch: typeof globalThis.fetch = async (input) => {
+    fetchCalls++;
+    attemptInMode++;
+    const u = String(input);
+    if (mode === "503") return new Response("busy", { status: 503 });
+    if (mode === "trunc-then-ok") {
+      const payload = attemptInMode === 1 ? truncatedArrow : fullArrow;
+      return new Response(Buffer.from(payload), {
+        status: 200,
+        headers: { "content-type": "application/vnd.apache.arrow.stream" },
+      });
+    }
+    if (mode === "trunc-stream") {
+      const stream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(truncatedArrow);
+          ctrl.error(new Error("stream dropped mid-body"));
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "application/vnd.apache.arrow.stream" },
+      });
+    }
+    const base = u.includes("b".repeat(64)) ? 200 : u.includes("c".repeat(64)) ? 300 : 100;
+    return new Response(Buffer.from(rbPayload(base + (++seq))), { status: 200 });
+  };
+
+  // 1. SealedClient.cache stats, ExecOptions.cache ("bypass", false, "refresh"), detach subtraction, invalidate({ alias, planHash }), clear().
+  const client = createSealedClient(manifest, {
+    url: "https://gw.example.invalid",
+    auth: { token: () => "tok-a" },
+    retry: { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 2 },
+    fetch: mockFetch,
+    arrow: false,
+  });
+
+  assert.deepEqual(client.cache.stats(), {
+    hits: 0,
+    misses: 0,
+    entries: 0,
+    bytes: 0,
+    maxBytes: 16 * 1024 * 1024,
+    persistentEnabled: false,
+  });
+
+  const a1 = await client.run("qA");
+  const b1 = await client.run("qB");
+  assert.equal(a1.meta.cache, "none");
+  assert.equal(b1.meta.cache, "none");
+  assert.equal(fetchCalls, 2);
+  assert.equal(client.cache.stats().misses, 2);
+  assert.equal(client.cache.stats().hits, 0);
+  assert.equal(client.cache.stats().entries, 2);
+  const bytesTwo = client.cache.stats().bytes;
+  assert.ok(bytesTwo > 0);
+
+  const aHit = await client.run("qA");
+  assert.equal(aHit.meta.cache, "memory");
+  assert.equal(aHit.col("n").get(0), a1.col("n").get(0));
+  assert.equal(fetchCalls, 2);
+  assert.equal(client.cache.stats().hits, 1);
+
+  // bypass and false skip both read AND write (never insert qC into cache).
+  const cBypass = await client.run("qC", undefined, { cache: "bypass" });
+  const cFalse = await client.run("qC", undefined, { cache: false });
+  assert.equal(cBypass.meta.cache, "none");
+  assert.equal(cFalse.meta.cache, "none");
+  assert.equal(fetchCalls, 4);
+  assert.equal(client.cache.stats().entries, 2);
+
+  // refresh skips read, executes fresh query, and updates cached entry.
+  const aRefreshed = await client.run("qA", undefined, { cache: "refresh" });
+  assert.equal(aRefreshed.meta.cache, "none");
+  assert.notEqual(aRefreshed.col("n").get(0), a1.col("n").get(0));
+  assert.equal(fetchCalls, 5);
+  const aHitNew = await client.run("qA");
+  assert.equal(aHitNew.meta.cache, "memory");
+  assert.equal(aHitNew.col("n").get(0), aRefreshed.col("n").get(0));
+
+  // Detaching cached table immediately subtracts bytes and evicts entry.
+  const preDetachBytes = client.cache.stats().bytes;
+  aHitNew.detach();
+  assert.ok(client.cache.stats().bytes < preDetachBytes);
+  assert.equal(client.cache.stats().entries, 1);
+
+  // Selective invalidate by alias and by planHash.
+  await client.run("qA");
+  assert.equal(client.cache.stats().entries, 2);
+  assert.equal(client.cache.invalidate({ alias: "qA" }), 1);
+  assert.equal(client.cache.stats().entries, 1);
+  assert.equal((await client.run("qB")).meta.cache, "memory");
+  assert.equal(client.cache.invalidate({ planHash: "2".repeat(64) }), 1);
+  assert.equal(client.cache.stats().entries, 0);
+
+  // Tenant / header isolation via per-call headers + per-client url/auth/identity scoping.
+  await client.run("qA", undefined, { headers: { "x-tenant": "alpha" } });
+  await client.run("qA", undefined, { headers: { "x-tenant": "beta" } });
+  assert.equal(client.cache.stats().entries, 2);
+  client.cache.clear();
+  assert.equal(client.cache.stats().entries, 0);
+  assert.equal(client.cache.stats().bytes, 0);
+
+  // Different url / auth / identity clients isolate completely.
+  const clientTenantB = createSealedClient(manifest, {
+    url: "https://gw-b.example.invalid",
+    auth: { token: () => "tok-b" },
+    cache: { identity: "tenant-b" },
+    fetch: mockFetch,
+    arrow: false,
+  });
+  await client.run("qA");
+  assert.equal((await clientTenantB.run("qA")).meta.cache, "none");
+
+  // 2. ExecOptions.retry: false disables retry; buffered Arrow run() retries mid-body E-STREAM-TRUNCATED; stream() never retries mid-body!
+  mode = "503";
+  fetchCalls = 0;
+  await assert.rejects(
+    () => client.run("qC", undefined, { cache: "bypass", retry: false }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER",
+  );
+  assert.equal(fetchCalls, 1, "ExecOptions.retry: false must prevent retries on SealedClient.run()");
+
+  const arrowClient = createSealedClient(manifest, {
+    url: "https://gw-arrow.example.invalid",
+    retry: { maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 },
+    fetch: mockFetch,
+    cache: false,
+  });
+  mode = "trunc-then-ok";
+  attemptInMode = 0;
+  const retryEvents: [string, number][] = [];
+  const retriedTbl = await arrowClient.run("qA", undefined, {
+    retry: {
+      maxAttempts: 3,
+      baseDelayMs: 1,
+      maxDelayMs: 2,
+      retryOn: (err, attempt) => {
+        retryEvents.push([err.code, attempt]);
+        return err.code === "E-STREAM-TRUNCATED";
+      },
+    },
+  });
+  assert.equal(retriedTbl.col("n").get(0), 42);
+  assert.equal(attemptInMode, 2);
+  assert.deepEqual(retryEvents, [["E-STREAM-TRUNCATED", 1]]);
+
+  mode = "trunc-stream";
+  attemptInMode = 0;
+  await assert.rejects(
+    async () => {
+      for await (const _b of arrowClient.stream("qA", undefined, { retry: { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 2 } })) {
+        /* consume */
+      }
+    },
+    (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED",
+  );
+  assert.equal(attemptInMode, 1, "SealedClient.stream() must not retry after mid-body chunk error");
+});
+
 
 
 

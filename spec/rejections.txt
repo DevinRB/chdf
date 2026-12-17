@@ -177,3 +177,5 @@ TS2345  argMin rejects Tuple column expression as `by` key
 TS2345  argMax rejects agg expression as `by` key
 TS2345  toFixed takes optional numeric digits
 TS2322  ConnectOptions.database must be a string
+TS2322  invalid cache mode
+TS2322  invalid arrowCompression method

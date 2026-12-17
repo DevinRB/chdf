@@ -3213,6 +3213,10 @@ export interface ExecOptions {
   readonly queryId?: string;
   /** Validated lowercase W3C Trace Context `traceparent` header (`00-<32hex>-<16hex>-<2hex>`) forwarded to ClickHouse (§9.2, decision 0146). */
   readonly traceparent?: string;
+  /** Per-query cache override: `"bypass"`/`false` skips lookup & write; `"refresh"` skips lookup and updates cache. */
+  readonly cache?: "default" | "bypass" | "refresh" | false;
+  /** Per-query retry override (`false` disables retries; `RetryOptions` overrides retry bounds/predicate). */
+  readonly retry?: boolean | RetryOptions;
 }
 
 export interface Estimate {
@@ -4055,6 +4059,8 @@ export interface DoctorReport {
   }[];
   /** The whole report as text, for a console. */
   readonly text: string;
+  /** Non-fatal configuration diagnostics (for example `{ token }` auth disabling persistent OPFS cache without `cache.identity`). */
+  readonly warnings?: readonly string[];
 }
 
 export type Auth =
@@ -4089,6 +4095,8 @@ export interface TransportRequest {
   readonly headers?: Readonly<Record<string, string>>;
   /** Optional validated lowercase W3C Trace Context `traceparent` header forwarded on the HTTP request (§9.2, decision 0146). */
   readonly traceparent?: string;
+  /** Per-request retry policy override (§9.2, decision 0174). */
+  readonly retry?: boolean | RetryOptions;
 }
 
 export interface TransportResponse {
@@ -4098,8 +4106,21 @@ export interface TransportResponse {
   readonly progress?: AsyncIterable<QueryProgress>;
 }
 
-/** Lifecycle phase emitted by `ConnectOptions.onEvent` during async query execution (§9.2, decision 0146). */
-export type QueryEventType = "start" | "attempt" | "retry" | "headers" | "end" | "error";
+/** Lifecycle phase emitted by `ConnectOptions.onEvent` during async query execution (§9.2, decisions 0146, 0174). */
+export type QueryEventType = "start" | "attempt" | "retry" | "headers" | "end" | "error" | "warning";
+
+/** Operation category recorded on `QueryEvent` (§9.2, decision 0174). */
+export type QueryOperation =
+  | "collect"
+  | "stream"
+  | "schema"
+  | "explain"
+  | "estimate"
+  | "describe"
+  | "values"
+  | "check"
+  | "introspect"
+  | "exec";
 
 /** Parsed summary fields extracted from `X-ClickHouse-Summary` (or framed terminal progress). */
 export interface QuerySummary {
@@ -4108,15 +4129,27 @@ export interface QuerySummary {
   readonly bytesRead?: bigint;
 }
 
-/** Structured runtime observability event emitted via `ConnectOptions.onEvent` (§9.2, decision 0146). */
+/** Structured runtime observability event emitted via `ConnectOptions.onEvent` (§9.2, decisions 0146, 0174). */
 export interface QueryEvent {
   readonly type: QueryEventType;
   readonly queryId: string;
   readonly planHash?: string;
+  /** Operation kind (`collect`, `stream`, `schema`, `explain`, `estimate`, `describe`, `values`, `check`, `introspect`, `exec`). */
+  readonly operation?: QueryOperation;
+  /** Cache source (`"memory"`, `"persistent"`, `"inflight"`, or `"none"`). */
+  readonly cache?: "memory" | "persistent" | "inflight" | "none";
+  /** Wire codec selected for execution (for example `"arrow_zstd_worker"`, `"arrow_lz4_worker"`, `"arrow_uncompressed"`, `"row_binary"`). */
+  readonly codec?: string;
   /** 1-based attempt number when in the HTTP attempt lifecycle. */
   readonly attempt?: number;
   /** Wall-clock milliseconds elapsed since query execution started (`0` on `"start"`). */
   readonly elapsedMs: number;
+  /** Milliseconds spent waiting for HTTP response headers (present on `"headers"` and HTTP `"end"`). */
+  readonly headersMs?: number;
+  /** Milliseconds spent reading the HTTP response body (present on `"end"`). */
+  readonly bodyMs?: number;
+  /** Milliseconds spent decoding result columns/batches (present on `"end"`). */
+  readonly decodeMs?: number;
   /** Encoded result wire byte count (present on `"end"`). */
   readonly bytes?: number;
   /** Result row count (present on `"end"`). */
@@ -4127,6 +4160,8 @@ export interface QueryEvent {
   readonly httpStatus?: number;
   /** Retry backoff delay in milliseconds (present on `"retry"`). */
   readonly delayMs?: number;
+  /** Human-readable diagnostic detail (present on `"warning"`). */
+  readonly message?: string;
   /** Error instance or triggering failure (present on `"error"`, or triggering error on `"retry"`). */
   readonly error?: unknown;
 }
@@ -4144,7 +4179,7 @@ export interface Transport {
   execute(request: TransportRequest): Promise<TransportResponse>;
 }
 
-/** Bounded retry policy with exponential backoff and full jitter for idempotent read-only HTTP requests (§9.2, decision 0134). */
+/** Bounded retry policy with exponential backoff and full jitter for idempotent read-only HTTP requests (§9.2, decisions 0134, 0174). */
 export interface RetryOptions {
   /** Maximum total attempts including the initial try (integer >= 1). Default 3. */
   readonly maxAttempts?: number;
@@ -4152,6 +4187,36 @@ export interface RetryOptions {
   readonly baseDelayMs?: number;
   /** Upper bound on backoff delay in milliseconds, including `Retry-After` clamping. Default 2000. */
   readonly maxDelayMs?: number;
+  /** Optional predicate invoked for retryable errors before scheduling a backoff wait (1-based `attempt`). */
+  readonly retryOn?: (error: ChdfError, attempt: number) => boolean;
+}
+
+/** Snapshot of runtime cache usage and hit/miss counters for a connection or sealed client (decision 0174). */
+export interface CacheStats {
+  readonly hits: number;
+  readonly misses: number;
+  readonly entries: number;
+  readonly bytes: number;
+  readonly maxBytes: number;
+  readonly persistentEnabled: boolean;
+  readonly schemaEntries?: number;
+  readonly estimateEntries?: number;
+}
+
+/** Optional filter selecting cached entries to evict cleanly via {@link CacheHandle.invalidate}. */
+export interface CacheInvalidationFilter {
+  readonly planHash?: string;
+  readonly alias?: string;
+}
+
+/** Runtime cache inspection and invalidation handle exposed on {@link Connection} and {@link SealedClient} (decision 0174). */
+export interface CacheHandle {
+  /** Return current cache hit/miss counters, active entry count, live byte footprint, and capacity. */
+  stats(): CacheStats;
+  /** Evict cached entries matching `predicate` (or all entries when omitted) from memory and persistent stores; returns memory entries removed. */
+  invalidate(predicate?: CacheInvalidationFilter): number;
+  /** Remove all cached entries (results and bounded metadata) from memory and persistent stores. */
+  clear(): void;
 }
 
 /** Everything a cached result is keyed by (§11.2). Two identities never share an entry. */
@@ -4215,6 +4280,10 @@ export interface ConnectOptions {
   readonly fetch?: typeof globalThis.fetch;
   /** Structured query execution lifecycle callback (§9.2, decision 0146). Synchronous callback exceptions are isolated and ignored. */
   readonly onEvent?: (event: QueryEvent) => void;
+  /** Default lowercase W3C Trace Context `traceparent` string or per-query factory (§9.2, decision 0174); overridable by `ExecOptions.traceparent`. */
+  readonly traceparent?: string | (() => string | undefined);
+  /** ArrowStream wire compression negotiation preference (`"auto"` prefers `"zstd"`, then `"lz4"`; default `"none"`, decision 0174). */
+  readonly arrowCompression?: "auto" | "zstd" | "lz4" | "none";
   /** Transmit `param_*` values in a `multipart/form-data` body instead of URL query parameters (§12.6, decision 0147). */
   readonly paramsInBody?: boolean;
   /** Default ClickHouse database for direct HTTP requests and introspection (§9.2, L8, decision 0169). */
@@ -4304,6 +4373,8 @@ export declare function catalog<C extends CatalogTypes = DynamicCatalog>(
 
 export interface Connection<C extends CatalogTypes = DynamicCatalog> extends Catalog<C> {
   readonly capabilities: Capabilities;
+  /** Runtime cache statistics, selective invalidation, and clear control (decision 0174). */
+  readonly cache: CacheHandle;
   /**
    * The same frame bound to this connection, for a frame built offline with
    * `tableRef` or `catalog`. Its bindings and options are kept (§4.1).
@@ -4642,7 +4713,7 @@ export interface SealedClientOptions {
   readonly waitEndOfQuery?: boolean;
   readonly arrow?: boolean;
   /** Bounded in-memory cache for entries carrying `cacheTtlSeconds > 0`. Default `true`; pass `false` to disable (decision 0135). */
-  readonly cache?: boolean | { readonly maxEntries?: number; readonly maxBytes?: number };
+  readonly cache?: boolean | { readonly maxEntries?: number; readonly maxBytes?: number; readonly identity?: string };
   /** Optional detached signature checked against `verifyKey` or `publicKey` (§12.4, decisions 0142, 0170). */
   readonly signature?: ManifestSignature | string;
   /** Shared HMAC-SHA256 key authenticating `manifest` against `signature` (§12.4, decision 0142). */
@@ -4800,6 +4871,8 @@ type SealedOptionRow<Q extends SealedQuerySpec, P extends string> =
 export interface SealedClient<M extends SealedQueriesMap = DynamicSealedQueries> {
   readonly manifest: SealManifest;
   readonly queries: Readonly<Record<string, SealedEntry>>;
+  /** Runtime cache statistics, selective invalidation, and clear control (decision 0174). */
+  readonly cache: CacheHandle;
   call<K extends SealedOptionalAliases<M>>(aliasOrHash: K, params?: M[K]["params"]): SealedCall;
   call<K extends keyof M & string>(aliasOrHash: K, params: M[K]["params"]): SealedCall;
   run<K extends SealedOptionalAliases<M>>(aliasOrHash: K, params?: M[K]["params"], options?: ExecOptions): Promise<Table<M[K]["row"]>>;

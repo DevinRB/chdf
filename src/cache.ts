@@ -1,9 +1,10 @@
 // Identity-partitioned in-memory LRU and opt-in OPFS persistent cache (§11.2) plus cost-guard option validation (§11.1).
 
-import type { Auth, CacheKey } from "../spec/contracts.ts";
+import type { Auth, CacheInvalidationFilter, CacheKey } from "../spec/contracts.ts";
 import { fail } from "./errors.ts";
-import { validateBudget } from "./http-wire.ts";
+import { type CacheEntryTags, validateBudget } from "./http-wire.ts";
 import { hash128 } from "./plan.ts";
+import { ON_DETACH } from "./result.ts";
 import { given } from "./takes.ts";
 
 export { validateBudget };
@@ -84,9 +85,12 @@ interface CacheEntry<V> {
   readonly value: V;
   readonly bytes: number;
   readonly expiresAt: number;
+  readonly planHash?: string;
+  readonly aliases?: readonly string[];
+  readonly unsub?: () => void;
 }
 
-/** Byte-bounded in-memory LRU cache with deterministic TTL expiration (§11.2). */
+/** Byte-bounded in-memory LRU cache with deterministic TTL expiration (§11.2, decision 0174). */
 export class MemoryCache<V> {
   readonly #maxBytes: number;
   readonly #entries = new Map<string, CacheEntry<V>>();
@@ -104,6 +108,10 @@ export class MemoryCache<V> {
     return this.#totalBytes;
   }
 
+  get bytes(): number {
+    return this.#totalBytes;
+  }
+
   get size(): number {
     return this.#entries.size;
   }
@@ -112,6 +120,7 @@ export class MemoryCache<V> {
     const entry = this.#entries.get(key);
     if (!entry) return undefined;
     if (entry.expiresAt <= nowMs || (isValid && !isValid(entry.value))) {
+      entry.unsub?.();
       this.#entries.delete(key);
       this.#totalBytes -= entry.bytes;
       return undefined;
@@ -122,11 +131,12 @@ export class MemoryCache<V> {
     return entry.value;
   }
 
-  set(key: string, value: V, bytes: number, expiresAt: number): void {
+  set(key: string, value: V, bytes: number, expiresAt: number, tags?: CacheEntryTags): void {
     const size = Math.max(1, bytes);
     if (this.#maxBytes <= 0 || size > this.#maxBytes) return;
     const prev = this.#entries.get(key);
     if (prev) {
+      prev.unsub?.();
       this.#entries.delete(key);
       this.#totalBytes -= prev.bytes;
     }
@@ -134,14 +144,52 @@ export class MemoryCache<V> {
       const oldest = this.#entries.keys().next();
       if (oldest.done) break;
       const old = this.#entries.get(oldest.value)!;
+      old.unsub?.();
       this.#entries.delete(oldest.value);
       this.#totalBytes -= old.bytes;
     }
-    this.#entries.set(key, { value, bytes: size, expiresAt });
+    let unsub: (() => void) | undefined;
+    if (value !== null && typeof value === "object" && ON_DETACH in (value as object)) {
+      const target = value as unknown as Record<symbol, (fn: () => void) => () => void>;
+      unsub = target[ON_DETACH]!(() => {
+        const cur = this.#entries.get(key);
+        if (cur && cur.value === value) {
+          this.#entries.delete(key);
+          this.#totalBytes -= cur.bytes;
+        }
+      });
+    }
+    this.#entries.set(key, {
+      value,
+      bytes: size,
+      expiresAt,
+      ...(tags?.planHash !== undefined ? { planHash: tags.planHash } : {}),
+      ...(tags?.aliases && tags.aliases.length ? { aliases: tags.aliases } : {}),
+      ...(unsub ? { unsub } : {}),
+    });
     this.#totalBytes += size;
   }
 
+  invalidate(predicate: CacheInvalidationFilter = {}): number {
+    if (predicate.planHash === undefined && predicate.alias === undefined) {
+      const count = this.#entries.size;
+      this.clear();
+      return count;
+    }
+    let removed = 0;
+    for (const [k, entry] of [...this.#entries.entries()]) {
+      if (predicate.planHash !== undefined && entry.planHash !== predicate.planHash) continue;
+      if (predicate.alias !== undefined && (!entry.aliases || !entry.aliases.includes(predicate.alias))) continue;
+      entry.unsub?.();
+      this.#entries.delete(k);
+      this.#totalBytes -= entry.bytes;
+      removed++;
+    }
+    return removed;
+  }
+
   clear(): void {
+    for (const entry of this.#entries.values()) entry.unsub?.();
     this.#entries.clear();
     this.#totalBytes = 0;
   }
@@ -303,6 +351,7 @@ export class PersistentCache {
   readonly #identityToken: string;
   readonly #maxBytes: number;
   readonly #trackedSizes = new Map<string, number>();
+  readonly #entryTags = new Map<string, CacheEntryTags>();
   #trackedTotal = 0;
   #epoch = 0;
   #opQueue: Promise<void> = Promise.resolve();
@@ -463,11 +512,13 @@ export class PersistentCache {
         readonly keyHash?: string;
         readonly expiresAt?: number;
         readonly meta?: M;
+        readonly tags?: CacheEntryTags;
       };
       if (header.v !== 1 || header.keyHash !== kHash || typeof header.expiresAt !== "number" || header.expiresAt <= nowMs) {
         await this.#removeQuiet(dir, fileName);
         return undefined;
       }
+      if (header.tags && epoch === this.#epoch) this.#entryTags.set(fileName, header.tags);
       const payload = buf.slice(8 + headerLen);
       if (epoch === this.#epoch) this.#touchTracked(fileName, buf.byteLength);
       return { meta: unpackTagged(header.meta) as M, payload };
@@ -476,7 +527,7 @@ export class PersistentCache {
     }
   }
 
-  async set<M>(cacheKey: string, meta: M, payload: Uint8Array, expiresAt: number): Promise<void> {
+  async set<M>(cacheKey: string, meta: M, payload: Uint8Array, expiresAt: number, tags?: CacheEntryTags): Promise<void> {
     if (this.#maxBytes <= 0 || payload.byteLength > this.#maxBytes) return;
     const epoch = this.#epoch;
     await this.#enqueue(async () => {
@@ -486,7 +537,15 @@ export class PersistentCache {
       const kHash = keyHashHex(cacheKey);
       const fileName = `e_${kHash}.bin`;
       try {
-        const headerBytes = utf8Enc.encode(JSON.stringify({ v: 1, keyHash: kHash, expiresAt, meta: packTagged(meta) }));
+        const headerBytes = utf8Enc.encode(
+          JSON.stringify({
+            v: 1,
+            keyHash: kHash,
+            expiresAt,
+            meta: packTagged(meta),
+            ...(tags ? { tags } : {}),
+          }),
+        );
         const totalLen = 8 + headerBytes.byteLength + payload.byteLength;
         if (totalLen > this.#maxBytes) return;
 
@@ -503,6 +562,7 @@ export class PersistentCache {
           const oldSize = this.#trackedSizes.get(oldName)!;
           this.#trackedSizes.delete(oldName);
           this.#trackedTotal -= oldSize;
+          this.#entryTags.delete(oldName);
           await this.#removeQuiet(dir, oldName);
         }
         if (epoch !== this.#epoch) return;
@@ -515,9 +575,62 @@ export class PersistentCache {
 
         const handle = await dir.getFileHandle(fileName, { create: true });
         await writeOpfsFile(handle, out);
-        if (epoch === this.#epoch) this.#touchTracked(fileName, totalLen);
+        if (epoch === this.#epoch) {
+          this.#touchTracked(fileName, totalLen);
+          if (tags) this.#entryTags.set(fileName, tags);
+        }
       } catch {
         // Storage quota or permission failures degrade cleanly without breaking queries.
+      }
+    });
+  }
+
+  /** Selectively evict OPFS entries matching `predicate` on the FIFO operation queue. */
+  async invalidate(predicate: CacheInvalidationFilter = {}): Promise<void> {
+    if (predicate.planHash === undefined && predicate.alias === undefined) {
+      await this.clear();
+      return;
+    }
+    const epoch = this.#epoch;
+    await this.#enqueue(async () => {
+      if (epoch !== this.#epoch) return;
+      const dir = await this.#ensureDir(epoch);
+      if (!dir || epoch !== this.#epoch) return;
+      try {
+        const names: { readonly name: string; readonly handle: unknown }[] = [];
+        for await (const [name, handle] of iterOpfsDir(dir)) {
+          if (OPFS_ENTRY_RE.test(name)) names.push({ name, handle });
+        }
+        for (const { name, handle } of names) {
+          if (epoch !== this.#epoch) return;
+          let tags = this.#entryTags.get(name);
+          if (!tags) {
+            try {
+              const fh =
+                handle && typeof (handle as OpfsFileHandle).getFile === "function"
+                  ? (handle as OpfsFileHandle)
+                  : await dir.getFileHandle(name);
+              const buf = new Uint8Array(await (await fh.getFile()).arrayBuffer());
+              if (buf.byteLength >= 8) {
+                const headerLen = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(4, false);
+                if (headerLen > 0 && 8 + headerLen <= buf.byteLength) {
+                  const hdr = JSON.parse(utf8Dec.decode(buf.subarray(8, 8 + headerLen))) as {
+                    readonly tags?: CacheEntryTags;
+                    readonly meta?: { readonly planHash?: string };
+                  };
+                  tags = hdr.tags ?? (hdr.meta?.planHash ? { planHash: hdr.meta.planHash } : undefined);
+                }
+              }
+            } catch {
+              tags = undefined;
+            }
+          }
+          if (predicate.planHash !== undefined && tags?.planHash !== predicate.planHash) continue;
+          if (predicate.alias !== undefined && (!tags?.aliases || !tags.aliases.includes(predicate.alias))) continue;
+          await this.#removeQuiet(dir, name);
+        }
+      } catch {
+        // Storage iteration failures degrade cleanly without breaking callers.
       }
     });
   }
@@ -527,10 +640,12 @@ export class PersistentCache {
     this.#epoch++;
     this.#dirPromise = undefined;
     this.#trackedSizes.clear();
+    this.#entryTags.clear();
     this.#trackedTotal = 0;
     await this.#enqueue(async () => {
       this.#dirPromise = undefined;
       this.#trackedSizes.clear();
+      this.#entryTags.clear();
       this.#trackedTotal = 0;
       const root = await getOpfsRoot();
       if (!root) return;
@@ -553,6 +668,7 @@ export class PersistentCache {
   }
 
   async #removeQuiet(dir: OpfsDirectoryHandle, fileName: string): Promise<void> {
+    this.#entryTags.delete(fileName);
     const prev = this.#trackedSizes.get(fileName);
     if (prev !== undefined) {
       this.#trackedSizes.delete(fileName);

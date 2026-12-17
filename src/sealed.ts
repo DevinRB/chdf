@@ -6,6 +6,9 @@
 import type {
   BindValue,
   BoundParam,
+  CacheHandle,
+  CacheInvalidationFilter,
+  CacheStats,
   Capabilities,
   ChDtype,
   Codec,
@@ -59,23 +62,28 @@ import {
   failResultRowsBudget,
   findExceptionBlock,
   getRequestLimits,
+  hashStringHex,
   isAbortErr,
   parseOptionalTimeoutMs,
   parseRetryAfterMs,
   parseSummaryHeader,
   randomQueryId,
   readChunkWithIdleTimeout,
+  resolveRetryOptions,
   resultBytesBudgetError,
   RETRYABLE_HTTP_STATUS,
+  shouldRetryError,
   sleepAbortable,
   throwServerError,
   toAbortError,
   validateBudget,
+  validateCacheMode,
+  validateInvalidationFilter,
   validateQueryId,
   validateRetryOptions,
   validateTraceparent,
 } from "./http-wire.ts";
-import { BYTE_SIZE, IS_DETACHED, WITH_META, type TableImpl } from "./result.ts";
+import { BYTE_SIZE, IS_DETACHED, ON_DETACH, WITH_META, type TableImpl } from "./result.ts";
 import { decodeRowBinary } from "./rowbinary.ts";
 import { constantTimeEqualHex, hmacSha256Hex, sha256Hex } from "./sha256.ts";
 import { given, takes } from "./takes.ts";
@@ -116,7 +124,7 @@ export type {
 export type SealedEntry = SealedRouteEntry | SealedViewEntry | SealedDirectEntry;
 
 const TARGETS: readonly SealTarget[] = ["endpoints", "handlers", "views", "direct"];
-const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent";
+const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry";
 const HASH_RE = /^[0-9a-f]{64}$/;
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1388,6 +1396,7 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
           request.headerTimeout !== undefined ? parseOptionalTimeoutMs(request.headerTimeout) : defaultHeaderTimeoutMs;
         const totalTimeoutMs =
           request.timeout !== undefined ? parseOptionalTimeoutMs(request.timeout) : defaultTotalTimeoutMs;
+        const reqRetryOpts = resolveRetryOptions(request.retry, retryOpts);
         const isTokenAuth = Boolean(options.auth && "token" in options.auth);
 
         const buildAttemptRequest = async (attemptQueryId: string, forceRefresh = false): Promise<{
@@ -1514,10 +1523,6 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
 
         let keepCleanup = false;
         try {
-          let res: Response | undefined;
-          let attemptController!: AbortController;
-          let attemptQueryId = request.queryId;
-          let onTotalAbort: (() => void) | undefined;
           let transientAttempt = 0;
           let reqIndex = 0;
           let tokenRefreshed = false;
@@ -1528,46 +1533,44 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             if (totalController.signal.aborted) {
               throw classifyFetchError(totalController.signal.reason, request.signal, undefined, totalController.signal);
             }
-            attemptQueryId = reqIndex === 0 ? request.queryId : `${request.queryId}-r${reqIndex}`;
+            const attemptQueryId = reqIndex === 0 ? request.queryId : `${request.queryId}-r${reqIndex}`;
             const forceRefresh = nextForceRefresh;
             nextForceRefresh = false;
             const req = await buildAttemptRequest(attemptQueryId, forceRefresh);
 
-            attemptController = new AbortController();
-            const curCtrl = attemptController;
-            onTotalAbort = () => curCtrl.abort(totalController.signal.reason);
-            if (totalController.signal.aborted) curCtrl.abort(totalController.signal.reason);
+            const attemptController = new AbortController();
+            const onTotalAbort = () => attemptController.abort(totalController.signal.reason);
+            if (totalController.signal.aborted) attemptController.abort(totalController.signal.reason);
             else totalController.signal.addEventListener("abort", onTotalAbort, { once: true });
 
             const headerTimer =
               headerTimeoutMs !== undefined
                 ? setTimeout(() => {
-                    curCtrl.abort(
+                    attemptController.abort(
                       new ChdfError("E-NETWORK", `Timed out waiting ${headerTimeoutMs}ms for response headers.`, { retryable: true }),
                     );
                   }, headerTimeoutMs)
                 : undefined;
 
+            let res: Response;
             try {
               const init: RequestInit = {
                 method: req.method,
                 headers: req.headers,
-                signal: curCtrl.signal,
+                signal: attemptController.signal,
                 ...(req.body !== undefined ? { body: req.body } : {}),
               };
               res = await fetchWithRedirectBlock(doFetch, req.url, init);
             } catch (err) {
               if (headerTimer !== undefined) clearTimeout(headerTimer);
               totalController.signal.removeEventListener("abort", onTotalAbort);
-              const classified = classifyFetchError(err, request.signal, curCtrl.signal, totalController.signal);
+              const classified = classifyFetchError(err, request.signal, attemptController.signal, totalController.signal);
               const canRetry =
-                classified.retryable === true &&
-                classified.code !== "E-ABORTED" &&
                 !request.signal?.aborted &&
                 !totalController.signal.aborted &&
-                transientAttempt + 1 < retryOpts.maxAttempts;
+                shouldRetryError(reqRetryOpts, classified, transientAttempt + 1);
               if (!canRetry) throw classified;
-              const exp = Math.min(retryOpts.maxDelayMs, retryOpts.baseDelayMs * 2 ** transientAttempt);
+              const exp = Math.min(reqRetryOpts.maxDelayMs, reqRetryOpts.baseDelayMs * 2 ** transientAttempt);
               const delay = exp > 0 ? Math.floor(Math.random() * (exp + 1)) : 0;
               await sleepAbortable(delay, totalController.signal, request.signal);
               transientAttempt++;
@@ -1593,32 +1596,28 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
 
             if (
               RETRYABLE_HTTP_STATUS.has(res.status) &&
-              transientAttempt + 1 < retryOpts.maxAttempts &&
               !request.signal?.aborted &&
-              !totalController.signal.aborted
+              !totalController.signal.aborted &&
+              shouldRetryError(
+                reqRetryOpts,
+                new ChdfError("E-NETWORK", `Sealed endpoint responded with retryable HTTP ${res.status}.`, {
+                  retryable: true,
+                  httpStatus: res.status,
+                }),
+                transientAttempt + 1,
+              )
             ) {
-              const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"), retryOpts.maxDelayMs);
+              const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"), reqRetryOpts.maxDelayMs);
               try { await res.body?.cancel(); } catch { /* ignore */ }
               totalController.signal.removeEventListener("abort", onTotalAbort);
-              const exp = Math.min(retryOpts.maxDelayMs, retryOpts.baseDelayMs * 2 ** transientAttempt);
+              const exp = Math.min(reqRetryOpts.maxDelayMs, reqRetryOpts.baseDelayMs * 2 ** transientAttempt);
               const delay = retryAfterMs !== undefined ? retryAfterMs : exp > 0 ? Math.floor(Math.random() * (exp + 1)) : 0;
               await sleepAbortable(delay, totalController.signal, request.signal);
               transientAttempt++;
               reqIndex++;
               continue;
             }
-            break;
-          }
 
-          if (!res) fail("E-NETWORK", "Sealed request failed after exhausting retry attempts.", { retryable: true });
-
-          const cleanupOuterAndListeners = (): void => {
-            if (onTotalAbort) totalController.signal.removeEventListener("abort", onTotalAbort);
-            if (totalTimer !== undefined) clearTimeout(totalTimer);
-            if (request.signal) request.signal.removeEventListener("abort", onOuter);
-          };
-
-          try {
             const excCode = res.headers.get("x-clickhouse-exception-code");
             const excTag = res.headers.get("x-clickhouse-exception-tag");
             const sumHdr = res.headers.get("x-clickhouse-summary");
@@ -1629,8 +1628,12 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             const maxResultBytes = isErr ? undefined : getRequestLimits(request)?.maxResultBytes;
 
             if (isErr) {
-              const errBuf = await readSealedBody(res, idleTimeoutMs, effectiveQueryId, excTag, attemptController, request.signal, totalController.signal, undefined);
-              throwServerError(decodeUtf8(errBuf), effectiveQueryId, excCode, `HTTP ${res.status}`, res.status);
+              try {
+                const errBuf = await readSealedBody(res, idleTimeoutMs, effectiveQueryId, excTag, attemptController, request.signal, totalController.signal, undefined);
+                throwServerError(decodeUtf8(errBuf), effectiveQueryId, excCode, `HTTP ${res.status}`, res.status);
+              } finally {
+                totalController.signal.removeEventListener("abort", onTotalAbort);
+              }
             }
 
             const defaultCodec: Codec =
@@ -1642,6 +1645,7 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             const codec = responseCodecOf(res, defaultCodec);
             const arrow = codec !== "row_binary" && codec !== "json_compact" ? getArrowCodec() : undefined;
             if (codec !== "row_binary" && codec !== "json_compact" && !arrow) {
+              totalController.signal.removeEventListener("abort", onTotalAbort);
               try { await res.body?.cancel(); } catch { /* ignore */ }
               fail("E-CAPABILITY", "Server returned ArrowStream, but @chdf/chdf/arrow is not imported.", {
                 suggestion: 'Import "@chdf/chdf/arrow" before creating the sealed client, or pass { arrow: false }.',
@@ -1651,6 +1655,12 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
             const hdr = parseSummaryHeader(sumHdr);
             const expectedRows =
               hdr?.resultRows !== undefined && (serverBuffered || hdr.resultRows > 0) ? hdr.resultRows : null;
+
+            const cleanupOuterAndListeners = (): void => {
+              totalController.signal.removeEventListener("abort", onTotalAbort);
+              if (totalTimer !== undefined) clearTimeout(totalTimer);
+              if (request.signal) request.signal.removeEventListener("abort", onOuter);
+            };
 
             if (!request.small && codec === "arrow_uncompressed" && arrow?.createBatchDecoder && res.body && typeof res.body.getReader === "function") {
               keepCleanup = true;
@@ -1719,16 +1729,40 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
               return out;
             }
 
-            const buf = await readSealedBody(res, idleTimeoutMs, effectiveQueryId, excTag, attemptController, request.signal, totalController.signal, maxResultBytes);
+            let buf: Uint8Array;
+            try {
+              buf = await readSealedBody(res, idleTimeoutMs, effectiveQueryId, excTag, attemptController, request.signal, totalController.signal, maxResultBytes);
 
-            // §9.4 Rule 5: always scan for mid-stream ClickHouse `__exception__` blocks (essential when wait_end_of_query=0).
-            const block = findExceptionBlock(buf, excTag);
-            if (block) throwServerError(block.message, effectiveQueryId);
+              // §9.4 Rule 5: always scan for mid-stream ClickHouse `__exception__` blocks (essential when wait_end_of_query=0).
+              const block = findExceptionBlock(buf, excTag);
+              if (block) throwServerError(block.message, effectiveQueryId);
 
-            if (arrow) {
-              const bad = arrow.checkFraming(buf);
-              if (bad) fail("E-STREAM-TRUNCATED", bad, { retryable: true });
+              if (arrow) {
+                const bad = arrow.checkFraming(buf);
+                if (bad) fail("E-STREAM-TRUNCATED", bad, { retryable: true });
+              }
+            } catch (err) {
+              totalController.signal.removeEventListener("abort", onTotalAbort);
+              if (
+                request.small === true &&
+                err instanceof ChdfError &&
+                err.code === "E-STREAM-TRUNCATED" &&
+                err.retryable === true &&
+                !request.signal?.aborted &&
+                !totalController.signal.aborted &&
+                shouldRetryError(reqRetryOpts, err, transientAttempt + 1)
+              ) {
+                try { await res.body?.cancel(); } catch { /* ignore */ }
+                const exp = Math.min(reqRetryOpts.maxDelayMs, reqRetryOpts.baseDelayMs * 2 ** transientAttempt);
+                const delay = exp > 0 ? Math.floor(Math.random() * (exp + 1)) : 0;
+                await sleepAbortable(delay, totalController.signal, request.signal);
+                transientAttempt++;
+                reqIndex++;
+                continue;
+              }
+              throw err;
             }
+            totalController.signal.removeEventListener("abort", onTotalAbort);
 
             async function* oneBatch(): AsyncIterable<Uint8Array> { yield buf; }
             const out: TransportResponse = Object.freeze({ codec, batches: oneBatch() });
@@ -1741,8 +1775,6 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
               });
             }
             return out;
-          } finally {
-            if (!keepCleanup && onTotalAbort) totalController.signal.removeEventListener("abort", onTotalAbort);
           }
         } finally {
           if (!keepCleanup) {
@@ -1756,22 +1788,57 @@ export const createEndpointTransport: (options: EndpointTransportOptions) => Tra
 );
 
 interface SealedCacheEntry {
+  readonly hash: string;
+  readonly planHash: string;
+  readonly alias: string;
   readonly table: TableImpl;
   readonly expiresAt: number;
   readonly bytes: number;
   readonly wireBytes: number;
+  readonly detach?: () => void;
+}
+
+function sortedHeaderPairs(hdrs: Readonly<Record<string, string>>): readonly [string, string][] {
+  return Object.entries(hdrs).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+}
+
+function scopeUrlPart(rawUrl: string | undefined): string {
+  if (!rawUrl) return "";
+  try {
+    const u = new URL(rawUrl);
+    return `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function scopeAuthPart(auth: SealedClientOptions["auth"]): string {
+  if (!auth) return "none";
+  if ("basic" in auth) {
+    return `basic:${hashStringHex(`${auth.basic.user}\0${auth.basic.password}`)}`;
+  }
+  if ("token" in auth) {
+    return typeof auth.token === "string" ? `token:${hashStringHex(auth.token)}` : "token:dynamic";
+  }
+  if ("headers" in auth) {
+    return typeof auth.headers === "function"
+      ? "headers:dynamic"
+      : `headers:${hashStringHex(JSON.stringify(sortedHeaderPairs(auth.headers)))}`;
+  }
+  return "custom";
 }
 
 function resolveCacheConfig(raw: SealedClientOptions["cache"]): {
   readonly enabled: boolean;
   readonly maxEntries: number;
   readonly maxBytes: number;
+  readonly identity?: string;
 } {
   if (raw === false) return { enabled: false, maxEntries: 0, maxBytes: 0 };
   if (raw === undefined || raw === true) {
     return { enabled: true, maxEntries: DEFAULT_CACHE_MAX_ENTRIES, maxBytes: DEFAULT_CACHE_MAX_BYTES };
   }
-  const obj = given(raw, "cache", "maxEntries", "maxBytes");
+  const obj = given(raw, "cache", "maxEntries", "maxBytes", "identity");
   const maxEntries = obj["maxEntries"] === undefined ? DEFAULT_CACHE_MAX_ENTRIES : obj["maxEntries"];
   if (typeof maxEntries !== "number" || !Number.isSafeInteger(maxEntries) || maxEntries < 1) {
     fail("E-TYPE", `cache.maxEntries must be a positive integer, got ${String(maxEntries)}.`);
@@ -1780,7 +1847,14 @@ function resolveCacheConfig(raw: SealedClientOptions["cache"]): {
   if (typeof maxBytes !== "number" || !Number.isSafeInteger(maxBytes) || maxBytes < 1) {
     fail("E-TYPE", `cache.maxBytes must be a positive integer, got ${String(maxBytes)}.`);
   }
-  return { enabled: true, maxEntries, maxBytes };
+  let identity: string | undefined;
+  if (obj["identity"] !== undefined) {
+    if (typeof obj["identity"] !== "string" || !obj["identity"]) {
+      fail("E-TYPE", "cache.identity must be a non-empty string.");
+    }
+    identity = obj["identity"];
+  }
+  return { enabled: true, maxEntries, maxBytes, ...(identity !== undefined ? { identity } : {}) };
 }
 
 /** Create a compiler-free client over a verified `SealManifest` (§12.2). */
@@ -1833,23 +1907,57 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
     }
     const queries = Object.freeze(byAlias);
 
+    const clientHeadersScope =
+      options.headers !== undefined
+        ? hashStringHex(JSON.stringify(sortedHeaderPairs(validateHeaders(options.headers))))
+        : "";
+    const clientScope = hashStringHex(
+      JSON.stringify([
+        scopeUrlPart(options.url),
+        manifest.target,
+        clientHeadersScope,
+        scopeAuthPart(options.auth),
+        cacheCfg.identity ?? "",
+      ]),
+    );
+
     const memCache = new Map<string, SealedCacheEntry>();
     let cachedBytes = 0;
+    let cacheHits = 0;
+    let cacheMisses = 0;
 
     const evictCacheKey = (key: string): void => {
       const existing = memCache.get(key);
       if (existing) {
-        cachedBytes -= existing.bytes;
+        cachedBytes = Math.max(0, cachedBytes - existing.bytes);
         memCache.delete(key);
+        existing.detach?.();
       }
     };
 
-    const putCache = (key: string, table: TableImpl, ttlSeconds: number, fallbackBytes: number, wireBytes: number): void => {
+    const putCache = (
+      key: string,
+      entry: SealedEntry,
+      table: TableImpl,
+      ttlSeconds: number,
+      fallbackBytes: number,
+      wireBytes: number,
+    ): void => {
       if (!cacheCfg.enabled || ttlSeconds <= 0) return;
       const bytes = BYTE_SIZE in table ? table[BYTE_SIZE]() : fallbackBytes;
       if (bytes > cacheCfg.maxBytes) return;
       evictCacheKey(key);
-      memCache.set(key, { table, expiresAt: Date.now() + ttlSeconds * 1000, bytes, wireBytes });
+      const detach = ON_DETACH in table ? table[ON_DETACH](() => evictCacheKey(key)) : undefined;
+      memCache.set(key, {
+        hash: entry.hash,
+        planHash: entry.planHash,
+        alias: entry.alias,
+        table,
+        expiresAt: Date.now() + ttlSeconds * 1000,
+        bytes,
+        wireBytes,
+        ...(detach ? { detach } : {}),
+      });
       cachedBytes += bytes;
       while (memCache.size > cacheCfg.maxEntries || cachedBytes > cacheCfg.maxBytes) {
         const oldest = memCache.keys().next().value;
@@ -1857,6 +1965,38 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
         evictCacheKey(oldest);
       }
     };
+
+    const cacheHandle: CacheHandle = Object.freeze({
+      stats: (): CacheStats => ({
+        hits: cacheHits,
+        misses: cacheMisses,
+        entries: memCache.size,
+        bytes: cachedBytes,
+        maxBytes: cacheCfg.maxBytes,
+        persistentEnabled: false,
+      }),
+      invalidate: (predicate?: CacheInvalidationFilter): number => {
+        const filter = validateInvalidationFilter(predicate);
+        if (!filter || (filter.planHash === undefined && filter.alias === undefined)) {
+          const n = memCache.size;
+          for (const key of [...memCache.keys()]) evictCacheKey(key);
+          return n;
+        }
+        let removed = 0;
+        for (const [key, item] of [...memCache.entries()]) {
+          const matchPlan = filter.planHash === undefined || item.planHash === filter.planHash;
+          const matchAlias = filter.alias === undefined || item.alias === filter.alias;
+          if (matchPlan && matchAlias) {
+            evictCacheKey(key);
+            removed++;
+          }
+        }
+        return removed;
+      },
+      clear: (): void => {
+        for (const key of [...memCache.keys()]) evictCacheKey(key);
+      },
+    });
 
     const resolve = (aliasOrHash: string): SealedEntry => {
       const entry = byHash.get(aliasOrHash) ?? (aliasOrHash in queries ? queries[aliasOrHash] : undefined);
@@ -1888,6 +2028,9 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
 
     const execSealed = async (entry: SealedEntry, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): Promise<Table> => {
       const budget = execOptions?.budget !== undefined ? validateBudget(execOptions.budget) : undefined;
+      const cacheMode = validateCacheMode(execOptions?.cache);
+      const retryOverride = execOptions?.retry;
+      if (retryOverride !== undefined) resolveRetryOptions(retryOverride, { maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 });
       const sealedCall = bindSealedParams(entry, params);
       const customQueryId = validateQueryId(execOptions?.queryId);
       const queryId = customQueryId ?? nextQueryId();
@@ -1896,15 +2039,14 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       const validatedLogComment = validateSealedLogComment(execOptions?.logComment);
       if (ensureVerified) await ensureVerified();
 
-      const hdrKey = validatedReqHeaders
-        ? JSON.stringify(Object.entries(validatedReqHeaders).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)))
-        : "";
+      const hdrKey = validatedReqHeaders ? hashStringHex(JSON.stringify(sortedHeaderPairs(validatedReqHeaders))) : "";
       const ttl = entry.cacheTtlSeconds;
-      const cacheKey = cacheCfg.enabled && ttl && ttl > 0
-        ? `${entry.hash}\0${entry.planHash}\0${JSON.stringify(sealedCall.params)}\0${hdrKey}`
-        : undefined;
+      const cacheKey =
+        cacheCfg.enabled && cacheMode !== "bypass" && cacheMode !== false && ttl && ttl > 0
+          ? `${clientScope}\0${entry.hash}\0${entry.planHash}\0${JSON.stringify(sealedCall.params)}\0${hdrKey}`
+          : undefined;
 
-      if (cacheKey) {
+      if (cacheKey && cacheMode === "default") {
         const hit = memCache.get(cacheKey);
         if (hit) {
           if (Date.now() < hit.expiresAt && !hit.table[IS_DETACHED]()) {
@@ -1916,10 +2058,12 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
             }
             memCache.delete(cacheKey);
             memCache.set(cacheKey, hit);
+            cacheHits++;
             return hit.table[WITH_META]({ queryId, cache: "memory" }) as unknown as Table;
           }
           evictCacheKey(cacheKey);
         }
+        cacheMisses++;
       }
 
       const req: TransportRequest = {
@@ -1929,6 +2073,7 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
         ...(execOptions?.signal ? { signal: execOptions.signal } : {}),
         ...(execOptions?.headerTimeout !== undefined ? { headerTimeout: execOptions.headerTimeout } : {}),
         ...(execOptions?.timeout !== undefined ? { timeout: execOptions.timeout } : {}),
+        ...(retryOverride !== undefined ? { retry: retryOverride } : {}),
         ...(validatedLogComment !== undefined ? { logComment: validatedLogComment } : {}),
         ...(validatedReqHeaders !== undefined ? { headers: validatedReqHeaders } : {}),
         ...(validatedTraceparent !== undefined ? { traceparent: validatedTraceparent } : {}),
@@ -1988,7 +2133,7 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       }
 
       if (cacheKey && ttl && WITH_META in (table as unknown as Record<symbol, unknown>)) {
-        putCache(cacheKey, table as unknown as TableImpl, ttl, bytes.byteLength, bytes.byteLength);
+        putCache(cacheKey, entry, table as unknown as TableImpl, ttl, bytes.byteLength, bytes.byteLength);
       }
       return table;
     };
@@ -2006,6 +2151,9 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       (aliasOrHash: string, params?: Readonly<Record<string, BindValue>>, execOptions?: ExecOptions): AsyncIterable<Table> => {
         const entry = resolve(aliasOrHash);
         const budget = execOptions?.budget !== undefined ? validateBudget(execOptions.budget) : undefined;
+        validateCacheMode(execOptions?.cache);
+        const retryOverride = execOptions?.retry;
+        if (retryOverride !== undefined) resolveRetryOptions(retryOverride, { maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 });
         const sealedCall = bindSealedParams(entry, params);
         const customQueryId = validateQueryId(execOptions?.queryId);
         const validatedTraceparent = validateTraceparent(execOptions?.traceparent);
@@ -2025,6 +2173,7 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
             ...(execOptions?.signal ? { signal: execOptions.signal } : {}),
             ...(execOptions?.headerTimeout !== undefined ? { headerTimeout: execOptions.headerTimeout } : {}),
             ...(execOptions?.timeout !== undefined ? { timeout: execOptions.timeout } : {}),
+            ...(retryOverride !== undefined ? { retry: retryOverride } : {}),
             ...(validatedLogComment !== undefined ? { logComment: validatedLogComment } : {}),
             ...(validatedReqHeaders !== undefined ? { headers: validatedReqHeaders } : {}),
             ...(validatedTraceparent !== undefined ? { traceparent: validatedTraceparent } : {}),
@@ -2134,7 +2283,7 @@ export const createSealedClient: <M extends SealedQueriesMap = DynamicSealedQuer
       },
     );
 
-    return Object.freeze({ manifest, queries, call, run, stream, options: optionsQuery }) as unknown as SealedClient<M>;
+    return Object.freeze({ manifest, queries, call, run, stream, options: optionsQuery, cache: cacheHandle }) as unknown as SealedClient<M>;
   },
 );
 

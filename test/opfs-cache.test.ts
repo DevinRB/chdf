@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Transport, TransportRequest } from "../spec/contracts.ts";
+import type { QueryEvent, Transport, TransportRequest } from "../spec/contracts.ts";
 import { Engine } from "../dogfood/engine.ts";
 import { ChdfError, connect, t, tableRef } from "../src/index.ts";
 import { PersistentCache, decodeTaggedJson, encodeTaggedJson, identityOfAuth } from "../src/cache.ts";
@@ -701,4 +701,200 @@ test("L11 [fixture]: H1 P1 PersistentCache serializes set/clear with #epoch, cal
     else delete (globalThis as unknown as { navigator?: unknown }).navigator;
   }
 });
+
+test("L10, L11, §11.2 [fixture]: CacheHandle stats/invalidate/clear, ExecOptions.cache bypass/refresh/false, detach subtraction, bounded schema/estimate caches, and OPFS warning", async () => {
+  await withMockOpfs(async (opfs) => {
+    const engine = getOpfsEngine();
+
+    // 1. Token auth + persistent: true without cache.identity disables OPFS AND emits warning via onEvent & doctor().
+    const warnEvents: QueryEvent[] = [];
+    const warnConn = await connect({
+      url: "http://opfs-warn-test.invalid",
+      auth: { token: () => "jwt-token-secret" },
+      transport: engine.transport(),
+      databases: ["opfs_test"],
+      cache: { persistent: true },
+      onEvent: (e) => warnEvents.push(e),
+    });
+    assert.equal(warnConn.cache.stats().persistentEnabled, false);
+    assert.ok(
+      warnEvents.some((e) => e.type === "warning" && /identity/i.test(e.message ?? "")),
+      "expected onEvent warning when token auth omits cache.identity with persistent: true",
+    );
+    const doc = await warnConn.doctor();
+    assert.ok((doc.warnings ?? []).some((w) => /identity/i.test(w)), "doctor().warnings must include missing identity diagnostic");
+    assert.match(doc.text, /identity/i);
+    assert.equal(opfs.rootNode.children.has("chdf-cache-v1"), false);
+    await warnConn.disconnect();
+
+    // 2. CacheHandle stats/invalidate/clear, ExecOptions.cache ("bypass", false, "refresh"), detach() accounting, and bounded schema/estimate caches.
+    const counted = countingTransport(engine.transport());
+    const conn = await connect({
+      url: "http://opfs-test.invalid",
+      transport: counted.transport,
+      databases: ["opfs_test"],
+      cache: { persistent: true, identity: "acct-main", memoryBytes: 1024 * 1024 },
+    });
+    const items = conn.db["opfs_test"]!["items"]!;
+    const q1 = items.filter((r) => r["sym"]!.eq("AAPL")).sortBy("id").cached("60s");
+    const q2 = items.filter((r) => r["sym"]!.eq("MSFT")).sortBy("id").cached("60s");
+    const q3 = items.filter((r) => r["sym"]!.eq("NVDA")).sortBy("id").cached("60s");
+
+    assert.deepEqual(conn.cache.stats().entries, 0);
+    assert.equal(conn.cache.stats().persistentEnabled, true);
+    assert.equal(conn.cache.stats().hits, 0);
+    assert.equal(conn.cache.stats().misses, 0);
+
+    counted.reset();
+    const r1 = await q1.collect();
+    const r2 = await q2.collect();
+    assert.equal(r1.meta.cache, "none");
+    assert.equal(r2.meta.cache, "none");
+    assert.equal(counted.count, 2);
+    assert.equal(conn.cache.stats().entries, 2);
+    assert.equal(conn.cache.stats().misses, 2);
+    assert.equal(conn.cache.stats().hits, 0);
+    const twoEntryBytes = conn.cache.stats().bytes;
+    assert.ok(twoEntryBytes > 0);
+
+    // Hit checks stats & zero transport calls.
+    const r1Hit = await q1.collect();
+    assert.equal(r1Hit.meta.cache, "memory");
+    assert.equal(counted.count, 2);
+    assert.equal(conn.cache.stats().hits, 1);
+
+    // cache: "bypass" and cache: false skip both read AND write!
+    const bypassRes = await q3.collect({ cache: "bypass" });
+    const falseRes = await q3.collect({ cache: false });
+    assert.equal(bypassRes.meta.cache, "none");
+    assert.equal(falseRes.meta.cache, "none");
+    assert.equal(counted.count, 4);
+    assert.equal(conn.cache.stats().entries, 2, "bypass/false must not populate cache");
+
+    // cache: "refresh" skips read, re-executes, AND updates memory/OPFS cache!
+    const refreshed = await q1.collect({ cache: "refresh" });
+    assert.equal(refreshed.meta.cache, "none");
+    assert.equal(counted.count, 5);
+    const r1AfterRefresh = await q1.collect();
+    assert.equal(r1AfterRefresh.meta.cache, "memory");
+    assert.equal(counted.count, 5);
+
+    // Detaching cached table immediately subtracts its bytes and removes entry from MemoryCache!
+    const bytesBeforeDetach = conn.cache.stats().bytes;
+    assert.ok(bytesBeforeDetach > 0);
+    r1AfterRefresh.detach();
+    assert.ok(conn.cache.stats().bytes < bytesBeforeDetach, "detach() must immediately subtract table bytes from CacheHandle.stats()");
+    assert.equal(conn.cache.stats().entries, 1, "detach() must immediately evict entry from memory cache");
+
+    // Re-populate q1 (from OPFS or transport) then test selective invalidate({ planHash }) across BOTH memory and OPFS!
+    await q1.collect();
+    assert.equal(conn.cache.stats().entries, 2);
+    const removed = conn.cache.invalidate({ planHash: r1.meta.planHash });
+    assert.ok(removed >= 1);
+    assert.equal(conn.cache.stats().entries, 1);
+
+    // After reload with same identity, invalidated q1 misses OPFS while untouched q2 STILL hits OPFS!
+    const countedReload = countingTransport(engine.transport());
+    const connReload = await connect({
+      url: "http://opfs-test.invalid",
+      transport: countedReload.transport,
+      databases: ["opfs_test"],
+      cache: { persistent: true, identity: "acct-main", memoryBytes: 1024 * 1024 },
+    });
+    const q1Reload = connReload.db["opfs_test"]!["items"]!.filter((r) => r["sym"]!.eq("AAPL")).sortBy("id").cached("60s");
+    const q2Reload = connReload.db["opfs_test"]!["items"]!.filter((r) => r["sym"]!.eq("MSFT")).sortBy("id").cached("60s");
+    countedReload.reset();
+    assert.equal((await q2Reload.collect()).meta.cache, "persistent");
+    assert.equal((await q1Reload.collect()).meta.cache, "none", "invalidate({ planHash }) must also evict matching OPFS entry");
+    assert.equal(countedReload.count, 1);
+    await connReload.cache.clear();
+    await connReload.disconnect();
+
+    // Bounded schemaCache & estimateCache (max 256 entries) cleared by cache.clear() & disconnect().
+    const metaConn = await connect({
+      url: "http://opfs-meta-bound.invalid",
+      budget: { maxScanRows: 1_000_000, guardMode: "preflight" },
+      transport: {
+        kind: "mock",
+        probe: async () => {
+          const p = await engine.transport().probe();
+          return { ...p, capabilities: { ...p.capabilities, codec: "row_binary" as const } };
+        },
+        execute: async (req) => {
+          const wireSql = "wireSql" in req.query ? req.query.wireSql : "";
+          if (wireSql.startsWith("DESCRIBE")) {
+            return {
+              codec: "row_binary",
+              batches: (async function* () {
+                yield encodeEmptySchemaPayload();
+              })(),
+            };
+          }
+          if (wireSql.startsWith("EXPLAIN ESTIMATE")) {
+            return {
+              codec: "row_binary",
+              batches: (async function* () {
+                yield encodeEmptyEstimatePayload();
+              })(),
+            };
+          }
+          if (wireSql.includes("FROM `opfs_test`.`items`")) {
+            return {
+              codec: "row_binary",
+              batches: (async function* () {
+                yield new Uint8Array([1, ...encodeRbStr("id"), ...encodeRbStr("Int64")]);
+              })(),
+            };
+          }
+          return engine.transport().execute(req);
+        },
+      },
+      databases: ["opfs_test"],
+    });
+    const metaItems = metaConn.db["opfs_test"]!["items"]!;
+    for (let i = 0; i < 262; i++) {
+      const f = metaItems.filter((r) => r["id"]!.eq(i)).select("id");
+      await f.schema();
+      await f.head(1);
+    }
+    assert.equal(metaConn.cache.stats().schemaEntries, 256, "schemaCache must be bounded at 256 entries");
+    assert.equal(metaConn.cache.stats().estimateEntries, 256, "estimateCache must be bounded at 256 entries");
+    await metaConn.cache.clear();
+    assert.equal(metaConn.cache.stats().schemaEntries, 0);
+    assert.equal(metaConn.cache.stats().estimateEntries, 0);
+    await metaConn.disconnect();
+    await conn.disconnect();
+  });
+});
+
+function encodeRbStr(s: string): number[] {
+  const b = new TextEncoder().encode(s);
+  const out: number[] = [];
+  let n = b.length >>> 0;
+  while (n >= 0x80) {
+    out.push((n & 0x7f) | 0x80);
+    n >>>= 7;
+  }
+  out.push(n);
+  return [...out, ...b];
+}
+
+function encodeEmptySchemaPayload(): Uint8Array {
+  return new Uint8Array([
+    2,
+    ...encodeRbStr("name"), ...encodeRbStr("type"),
+    ...encodeRbStr("String"), ...encodeRbStr("String"),
+    ...encodeRbStr("id"), ...encodeRbStr("Int64"),
+  ]);
+}
+
+function encodeEmptyEstimatePayload(): Uint8Array {
+  const z = new Array(8).fill(0);
+  return new Uint8Array([
+    5,
+    ...encodeRbStr("database"), ...encodeRbStr("table"), ...encodeRbStr("parts"), ...encodeRbStr("rows"), ...encodeRbStr("marks"),
+    ...encodeRbStr("String"), ...encodeRbStr("String"), ...encodeRbStr("UInt64"), ...encodeRbStr("UInt64"), ...encodeRbStr("UInt64"),
+    ...encodeRbStr("opfs_test"), ...encodeRbStr("items"), ...z, ...z, ...z,
+  ]);
+}
 

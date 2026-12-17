@@ -377,6 +377,9 @@ built     Table.toMarkdown
 built     Table.toString
 built     Table.toArrow
 built     Table.detach
+built     CacheHandle.stats
+built     CacheHandle.invalidate
+built     CacheHandle.clear
 built     TableHandle.database
 built     TableHandle.table
 built     TableHandle.opened
@@ -388,6 +391,7 @@ built     Catalog.frame
 compiles  Catalog.annotate
 compiles  Catalog.info
 built     Connection.capabilities
+built     Connection.cache
 built     Connection.attach
 built     Connection.view
 built     Connection.query
@@ -397,6 +401,7 @@ built     Connection.doctor
 built     Connection.disconnect
 built     SealedClient.manifest
 built     SealedClient.queries
+built     SealedClient.cache
 built     SealedClient.call
 built     SealedClient.run
 built     SealedClient.stream
