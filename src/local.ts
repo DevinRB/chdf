@@ -324,7 +324,13 @@ function specOfDtype(d: ChDtype): TypeSpecImpl | undefined {
     case "datetime": return t.DateTime(d.timezone);
     case "datetime64": return t.DateTime64(d.precision, d.timezone);
     case "enum": return enumOf(d.members, d.bits);
-    case "nullable": return of("Nullable", d.inner);
+    case "nullable": {
+      if (d.inner.kind === "tuple" || d.inner.kind === "json" || (d.inner.kind === "opaque" && (d.inner.text === "JSON" || d.inner.text.startsWith("JSON(")))) {
+        const inner = specOfDtype(d.inner);
+        return inner ? Object.freeze({ text: `Nullable(${inner.text})`, rt: nullable(inner.rt, true) }) : undefined;
+      }
+      return of("Nullable", d.inner);
+    }
     case "lowCardinality": return of("LowCardinality", d.inner);
     case "simpleAggregateFunction": {
       const inner = specOfDtype(d.inner);
@@ -1008,7 +1014,7 @@ function rtToBase(rt: RType): ChDtype {
 
 function rtToDtype(rt: RType): ChDtype {
   const base = rtToBase(rt);
-  return rt.nullable && !isCompositeBase(base) ? { kind: "nullable", inner: base } : base;
+  return rt.nullable && base.kind !== "array" && base.kind !== "map" ? { kind: "nullable", inner: base } : base;
 }
 
 function rtOfBase(d: ChDtype): RType {
@@ -1157,14 +1163,14 @@ function inferAggResultCol(name: string, node: Extract<Node, { kind: "agg" }>, c
       return Object.freeze({ name, typeText: "Float64", dtype: FLOAT64_DTYPE });
     case "min":
     case "max":
-    case "first":
-    case "last":
     case "nthValue": {
       const argCol = node.args[0]?.kind === "col" ? cols.find((c) => c.info.name === (node.args[0] as { name: string }).name) : undefined;
       const argBase = argCol ? argCol.base : inferNodeBase(node.args[0]!, cols);
       const argText = argCol ? argCol.info.typeText : dtypeToText(argBase);
       return isCompositeBase(argBase) ? Object.freeze({ name, typeText: argText, dtype: argBase }) : makeNullableCol(name, argBase, argText);
     }
+    case "first":
+    case "last":
     case "argMax":
     case "argMin": {
       const argCol = node.args[0]?.kind === "col" ? cols.find((c) => c.info.name === (node.args[0] as { name: string }).name) : undefined;
@@ -1652,7 +1658,7 @@ function evalSubquery(node: Extract<Node, { kind: "subquery" }>): TypedVal {
   }
   const col = subData.cols[0]!;
   const rt = col.rt as RType;
-  if (isCompositeBase(col.base) || col.base.kind === "opaque") {
+  if (isCompositeBase(col.base) || col.base.kind === "json" || col.base.kind === "opaque") {
     notYet(`Compiling subquery() returning non-scalar ${rt.text || rt.kind}`);
   }
   const out: TypedVal = {
@@ -2089,7 +2095,7 @@ function evalAggNode(
           seen.push({ val, keys });
         }
         if (seen.length === 0) {
-          return { v: isCompositeBase(argBase) ? defaultValueForDtype(argBase) : null, base: argBase };
+          return { v: argBase.kind === "array" || argBase.kind === "map" ? defaultValueForDtype(argBase) : null, base: argBase };
         }
         seen.sort((a, b) => {
           for (let i = 0; i < order.length; i++) {
@@ -2789,7 +2795,7 @@ function evalWindowsForExpr(
       const least = scope.minPeriods;
       const sampledNodes = least > 0 ? leaves.flatMap((leaf) => leaf.args) : [];
       const outBase = inferNodeBase(wNode.body, data.cols);
-      const nullVal: TypedVal = { v: isCompositeBase(outBase) ? defaultValueForDtype(outBase) : null, base: outBase };
+      const nullVal: TypedVal = { v: outBase.kind === "array" || outBase.kind === "map" ? defaultValueForDtype(outBase) : null, base: outBase };
       const meetsMin = (winRows: readonly number[]): boolean => {
         if (least <= 0) return true;
         let ok = 0;
@@ -2960,7 +2966,7 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
           vals[r] = v;
         }
         const unwrapped = unwrapDtype(info.dtype);
-        const finalInfo = sawNull && info.dtype.kind !== "nullable" && !isCompositeBase(unwrapped)
+        const finalInfo = sawNull && info.dtype.kind !== "nullable" && unwrapped.kind !== "array" && unwrapped.kind !== "map"
           ? makeNullableCol(name, unwrapped, info.typeText)
           : info;
         const col = toLocalCol(finalInfo);
@@ -3773,10 +3779,16 @@ class LocalFrameImpl {
       const ex = assertRow(resolveDeferred(val, this.#ns), `The column ${name}`);
       const node = closed(ex.node, `The column ${name}`);
       validateNode(node, false, true);
+      if (node.kind === "window" && node.scope.kind === "roll") {
+        const wBase = inferNodeBase(node.body, this.#cols);
+        if (wBase.kind === "array" || wBase.kind === "map" || (wBase.kind === "opaque" && !wBase.text.startsWith("JSON"))) {
+          notYet(`Compiling roll() on ${wBase.kind}`, "ClickHouse cannot make an Array, Map, or non-nullable opaque type NULL below minPeriods or on a NULL time key; use over() or cum() instead.");
+        }
+      }
       const rt = ex.rt.kind !== "any" && ex.rt.text ? ex.rt : inferNodeRt(node, this.#cols);
       const base = rtToBase(rt);
       const text = rt.text || dtypeToText(base);
-      const info: ResultColumn = rt.nullable && !isCompositeBase(base)
+      const info: ResultColumn = rt.nullable && base.kind !== "array" && base.kind !== "map"
         ? makeNullableCol(name, base, text)
         : Object.freeze({ name, typeText: text, dtype: base });
       assigned.push(Object.freeze([name, node, info] as const));
@@ -3957,7 +3969,7 @@ class LocalFrameImpl {
       const text = rt.text || dtypeToText(base);
       const info = node.kind === "agg"
         ? inferAggResultCol(name, node, this.#cols)
-        : isCompositeBase(base)
+        : base.kind === "array" || base.kind === "map"
           ? Object.freeze({ name, typeText: text, dtype: base })
           : makeNullableCol(name, base, text);
       measures.push(Object.freeze([name, node, info] as const));

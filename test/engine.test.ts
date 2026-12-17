@@ -2537,6 +2537,207 @@ test("S2, S3, S4, L9 [fixture]: (§5.3) argMax()/argMin() cover LTV, priority tu
   }
 });
 
+test("S2, S3, S4 [fixture]: (§5.3) argMax()/argMin()/first()/last() match ClickHouse across single-float NaN edge cases, composite Array/Map/Tuple/JSON nullability, union(), and roll() guards (#521)", async () => {
+  db.exec(`
+    CREATE TABLE market.argmax_521_t (
+      g Int32,
+      ord Int32,
+      ts DateTime64(3, 'UTC'),
+      nts Nullable(DateTime64(3, 'UTC')),
+      v Nullable(String),
+      k32 Float32,
+      k64 Float64,
+      kn Nullable(Float64),
+      arr Array(Int32),
+      mp Map(String, Int32),
+      tup Tuple(Int32, String),
+      doc JSON
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO market.argmax_521_t VALUES
+      (1, 1, '2026-01-01 00:00:00.000', NULL,                       'a_nan',     nan,  nan,  nan,  [1, 2], map('a', 1), tuple(1, 'x'), '{"k":1}'),
+      (1, 2, '2026-01-01 01:00:00.000', '2026-01-01 01:00:00.000',  'b_ninf',    -inf, -inf, -inf, [3],    map('b', 2), tuple(2, 'y'), '{"k":2}'),
+      (2, 1, '2026-01-01 00:00:00.000', '2026-01-01 00:00:00.000',  'a_pinf',    inf,  inf,  inf,  [4],    map('c', 3), tuple(3, 'z'), '{"k":3}'),
+      (2, 2, '2026-01-01 01:00:00.000', '2026-01-01 01:00:00.000',  'b_nan',     nan,  nan,  nan,  [5],    map('d', 4), tuple(4, 'w'), '{"k":4}'),
+      (3, 1, '2026-01-01 00:00:00.000', '2026-01-01 00:00:00.000',  'only_nan',  -nan, -nan, -nan, [6],    map('e', 5), tuple(5, 'u'), '{"k":5}'),
+      (4, 1, '2026-01-01 00:00:00.000', '2026-01-01 00:00:00.000',  'a_nullk',   0,    0,    NULL, [7],    map('f', 6), tuple(6, 't'), '{"k":6}'),
+      (4, 2, '2026-01-01 01:00:00.000', '2026-01-01 01:00:00.000',  'b_nan',     nan,  nan,  nan,  [8],    map('g', 7), tuple(7, 's'), '{"k":7}'),
+      (5, 1, '2026-01-01 00:00:00.000', '2026-01-01 00:00:00.000',  NULL,        nan,  nan,  nan,  [9],    map('h', 8), tuple(8, 'r'), '{"k":8}'),
+      (5, 2, '2026-01-01 01:00:00.000', '2026-01-01 01:00:00.000',  'ok',        nan,  nan,  nan,  [10],   map('i', 9), tuple(9, 'q'), '{"k":9}'),
+      (6, 1, '2026-01-01 00:00:00.000', NULL,                       'only_null', 0,    0,    NULL, [11],   map('j', 10), tuple(10, 'p'), '{"k":10}')
+  `);
+  db.exec(`CREATE TABLE market.argmax_union_521_t (arr Array(Int32), mp Map(String, Int32)) ENGINE = Memory`);
+  db.exec(`INSERT INTO market.argmax_union_521_t VALUES ([99], map('z', 9))`);
+
+  const baseTbl = tableRef("market", "argmax_521_t", {
+    g: t.Int32,
+    ord: t.Int32,
+    ts: t.DateTime64(3, "UTC"),
+    nts: t.Nullable(t.DateTime64(3, "UTC")),
+    v: t.Nullable(t.String),
+    k32: t.Float32,
+    k64: t.Float64,
+    kn: t.Nullable(t.Float64),
+    arr: t.Array(t.Int32),
+    mp: t.Map(t.String, t.Int32),
+    tup: t.Tuple(t.Int32, t.String),
+    doc: t.JSON,
+  });
+  const tbl = baseTbl.expect(law.unique("g", "ord"), { assume: true });
+  const unionPeer = tableRef("market", "argmax_union_521_t", {
+    arr: t.Array(t.Int32),
+    mp: t.Map(t.String, t.Int32),
+  });
+
+  // 1. Single float keys natively prefer finite/±Inf over NaN across Float64, Float32, Nullable(Float64), .where(), and windows.
+  const qNan = tbl
+    .groupBy("g")
+    .agg((r) => ({
+      am64: r.v.argMax(r.k64),
+      an64: r.v.argMin(r.k64),
+      am32: r.v.argMax(r.k32),
+      an32: r.v.argMin(r.k32),
+      amn: r.v.argMax(r.kn),
+      ann: r.v.argMin(r.kn),
+      amn_if: r.v.argMax(r.kn).where(r.ord.ge(1)),
+      ann_if: r.v.argMin(r.kn).where(r.ord.ge(1)),
+    }))
+    .sortBy("g");
+
+  for (const settings of REDUCTION_SETTINGS) {
+    assert.deepEqual(db.run(qNan, settings), [
+      { g: "1", am64: "b_ninf", an64: "b_ninf", am32: "b_ninf", an32: "b_ninf", amn: "b_ninf", ann: "b_ninf", amn_if: "b_ninf", ann_if: "b_ninf" },
+      { g: "2", am64: "a_pinf", an64: "a_pinf", am32: "a_pinf", an32: "a_pinf", amn: "a_pinf", ann: "a_pinf", amn_if: "a_pinf", ann_if: "a_pinf" },
+      { g: "3", am64: "only_nan", an64: "only_nan", am32: "only_nan", an32: "only_nan", amn: "only_nan", ann: "only_nan", amn_if: "only_nan", ann_if: "only_nan" },
+      { g: "4", am64: "a_nullk", an64: "a_nullk", am32: "a_nullk", an32: "a_nullk", amn: "b_nan", ann: "b_nan", amn_if: "b_nan", ann_if: "b_nan" },
+      { g: "5", am64: "ok", an64: "ok", am32: "ok", an32: "ok", amn: "ok", ann: "ok", amn_if: "ok", ann_if: "ok" },
+      { g: "6", am64: "only_null", an64: "only_null", am32: "only_null", an32: "only_null", amn: null, ann: null, amn_if: null, ann_if: null },
+    ], JSON.stringify(settings));
+  }
+
+  // 2. Composite outputs: Array/Map stay non-nullable ([]/{} on empty) and union cleanly; Tuple/JSON become Nullable (null on empty).
+  const qComp = tbl.filter((r) => r.g.eq(1)).agg((r) => ({
+    arr_ok: r.arr.argMax(r.ord),
+    arr_empty: r.arr.argMax(r.ord).where(r.ord.gt(99)),
+    arr_first_empty: r.arr.first({ orderBy: r.ord }).where(r.ord.gt(99)),
+    mp_ok: r.mp.argMin(r.ord),
+    mp_empty: r.mp.argMin(r.ord).where(r.ord.gt(99)),
+    mp_last_empty: r.mp.last({ orderBy: r.ord }).where(r.ord.gt(99)),
+    tup_ok: r.tup.argMax(r.ord),
+    tup_empty: r.tup.argMax(r.ord).where(r.ord.gt(99)),
+    tup_first_empty: r.tup.first({ orderBy: r.ord }).where(r.ord.gt(99)),
+    doc_ok: r.doc.argMax(r.ord),
+    doc_empty: r.doc.argMax(r.ord).where(r.ord.gt(99)),
+    doc_first_empty: r.doc.first({ orderBy: r.ord }).where(r.ord.gt(99)),
+  }));
+  const fieldNulls = Object.fromEntries(qComp.info().fields.map((f) => [f.name, f.nullable]));
+  assert.deepEqual(
+    [fieldNulls["arr_empty"], fieldNulls["arr_first_empty"], fieldNulls["mp_empty"], fieldNulls["mp_last_empty"], fieldNulls["tup_empty"], fieldNulls["tup_first_empty"], fieldNulls["doc_empty"], fieldNulls["doc_first_empty"]],
+    [false, false, false, false, true, true, true, true],
+  );
+  const qCompCheck = qComp.assign((r) => ({ doc_k_ok: r.doc_ok.jsonPath("k", t.Int64), doc_k_empty: r.doc_empty.jsonPath("k", t.Int64) })).drop("doc_ok");
+  for (const settings of REDUCTION_SETTINGS) {
+    assert.deepEqual(db.run(qCompCheck, settings), [
+      {
+        arr_ok: "[3]",
+        arr_empty: "[]",
+        arr_first_empty: "[]",
+        mp_ok: "{'a':1}",
+        mp_empty: "{}",
+        mp_last_empty: "{}",
+        tup_ok: "(2,'y')",
+        tup_empty: null,
+        tup_first_empty: null,
+        doc_empty: null,
+        doc_first_empty: null,
+        doc_k_ok: "2",
+        doc_k_empty: null,
+      },
+    ], JSON.stringify(settings));
+  }
+
+  // Array/Map argMax/first outputs union directly with non-nullable Array/Map table columns without E-TYPE.
+  const qUnion = tbl
+    .filter((r) => r.g.eq(1))
+    .agg((r) => ({ arr: r.arr.argMax(r.ord), mp: r.mp.first({ orderBy: r.ord }) }))
+    .union(unionPeer);
+  assert.equal(db.run(qUnion).length, 2);
+
+  // Rolling windows over Tuple and JSON succeed cleanly; rolling over Array or Map fails at compile time with E-CAPABILITY.
+  const qRollComp = tbl
+    .filter((r) => r.g.eq(1))
+    .assign((r) => ({
+      tup_rows: r.tup.argMax(r.ord).roll({ rows: 2, by: r.g, orderBy: [r.g, r.ord], minPeriods: 2 }),
+      tup_time: r.tup.argMax(r.ord).roll({ window: "2h", on: r.nts, by: r.g }),
+      doc_rows: r.doc.argMax(r.ord).roll({ rows: 2, by: r.g, orderBy: [r.g, r.ord], minPeriods: 2 }),
+    }))
+    .assign((r) => ({ doc_rows_k: r.doc_rows.jsonPath("k", t.Int64) }))
+    .select("ord", "tup_rows", "tup_time", "doc_rows", "doc_rows_k")
+    .sortBy("ord");
+  for (const settings of REDUCTION_SETTINGS) {
+    const rows = db.run(qRollComp, settings);
+    assert.deepEqual(
+      rows.map(({ doc_rows: _docRows, ...rest }) => rest),
+      [
+        { ord: "1", tup_rows: null, tup_time: null, doc_rows_k: null },
+        { ord: "2", tup_rows: "(2,'y')", tup_time: "(2,'y')", doc_rows_k: "2" },
+      ],
+      JSON.stringify(settings),
+    );
+    assert.equal(rows[0]!["doc_rows"], null, JSON.stringify(settings));
+    // compatibility=25.5 defaults output_format_json_quote_64bit_integers=1 so ClickHouse formats JSON Int64 as "2".
+    assert.match(rows[1]!["doc_rows"] ?? "", /^\{"k":(?:"2"|2)\}$/, JSON.stringify(settings));
+  }
+
+  const codeOf = (make: () => unknown): string => {
+    try {
+      (make() as { sql(): unknown }).sql();
+      return "compiled";
+    } catch (err) {
+      return (err as { code: string }).code;
+    }
+  };
+  assert.equal(codeOf(() => tbl.assign((r) => ({ bad: r.arr.argMax(r.ord).roll({ rows: 2, by: r.g, orderBy: [r.g, r.ord] }) })).sql()), "E-CAPABILITY");
+  assert.equal(codeOf(() => tbl.assign((r) => ({ bad: r.mp.first({ orderBy: r.ord }).roll({ window: "1h", on: r.ts, by: r.g }) })).sql()), "E-CAPABILITY");
+
+  // Live connect() Arrow collection over Tuple/Array/Map + JSONEachRow collection over JSON yield zero schemaDrift.
+  const ch = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: ["market"] });
+  try {
+    const liveTbl = ch.attach(baseTbl).expect(law.unique("g", "ord"), { assume: true });
+    const arrowRes = await liveTbl
+      .filter((r) => r.g.eq(1))
+      .agg((r) => ({
+        arr_empty: r.arr.argMax(r.ord).where(r.ord.gt(99)),
+        mp_empty: r.mp.argMin(r.ord).where(r.ord.gt(99)),
+        tup_ok: r.tup.argMax(r.ord),
+        tup_empty: r.tup.first({ orderBy: r.ord }).where(r.ord.gt(99)),
+      }))
+      .collect();
+    assert.equal(arrowRes.meta.schemaDrift, undefined);
+    assert.deepEqual(arrowRes.col("arr_empty").get(0), []);
+    assert.deepEqual(arrowRes.col("mp_empty").get(0), new Map());
+    assert.deepEqual(arrowRes.col("tup_ok").get(0), [2, "y"]);
+    assert.equal(arrowRes.col("tup_empty").get(0), null);
+
+    // Non-empty first/last with .where() on Array/Map/Tuple uses -OrNullIf and decodes with zero schemaDrift over Arrow (#521).
+    const firstWhereRes = await liveTbl
+      .filter((r) => r.g.eq(1))
+      .agg((r) => ({
+        arr_first_where: r.arr.first({ orderBy: r.ord }).where(r.ord.gt(99)),
+        mp_last_where: r.mp.last({ orderBy: r.ord }).where(r.ord.gt(99)),
+        tup_first_where: r.tup.first({ orderBy: r.ord }).where(r.ord.eq(1)),
+      }))
+      .collect();
+    assert.equal(firstWhereRes.meta.schemaDrift, undefined);
+    assert.deepEqual(firstWhereRes.col("arr_first_where").get(0), []);
+    assert.deepEqual(firstWhereRes.col("mp_last_where").get(0), new Map());
+    assert.deepEqual(firstWhereRes.col("tup_first_where").get(0), [1, "x"]);
+  } finally {
+    await ch.disconnect();
+  }
+});
+
 test("S12, S11 [fixture]: var(), std(), cov(), and corr() evaluate Decimal(18) and Decimal(38) inputs as Float64 (decision 0041)", () => {
   db.exec("CREATE TABLE market.decimals (x Decimal(18, 4), y Nullable(Decimal(38, 10))) ENGINE = Memory");
   db.exec("INSERT INTO market.decimals VALUES (1.5, 2), (2.5, 3), (4, 7), (100, NULL)");

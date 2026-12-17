@@ -2387,11 +2387,12 @@ class Machine {
         const ties = (seen: readonly { keys: Value[]; value: Value }[], at: number): boolean =>
           [at - 1, at + 1].some((other) => other >= 0 && other < seen.length && compare(seen[other]!.keys, seen[at]!.keys) === 0 && this.#identity(seen[other]!.value) !== this.#identity(seen[at]!.value));
         if (node.kernel !== "ewm") {
+          const nonNullableComposite = ty.kind === "array" || ty.kind === "map";
           return {
-            ty: orNull(ty),
+            ty: nonNullableComposite ? ty : orNull(ty),
             at: (_, group) => {
               const seen = sorted(group);
-              if (!seen.length) return null;
+              if (!seen.length) return nonNullableComposite ? [] : null;
               const at = node.kernel === "first" ? 0 : seen.length - 1;
               if (ties(seen, at)) this.indeterminate.add("order-ties");
               return seen[at]!.value;

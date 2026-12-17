@@ -483,7 +483,7 @@ A reduction combines a kernel, optional combinators, and an optional window scop
 
 **General reduction semantics.** Unless a specific rule in §7 overrides it, a reduction returns NULL when given too few non-NULL inputs (S4: zero inputs; S12: fewer than `ddof + 1` inputs) and otherwise returns the IEEE 754 result of its formula (decision 0041):
 - **`wavg(w)`** computes $\sum x w / \sum w$ using true division (S14) over rows where both $x$ and $w$ are non-NULL (S21), evaluated in `Float64` (including for integer inputs, per owner ruling in decision 0041; S11, §17). If weights sum to zero, it returns ±Inf (matching the numerator's sign) or NaN (if the numerator is also zero). For exact integer sums, write `x.widen().mul(w.widen()).sum().div(w.widen().sum())` or use `exact.wavg` from `chdf` (§3.2, §17).
-- **`argMax(by)` and `argMin(by)`** return the value of the receiver at the row maximizing or minimizing `by` (a single comparable scalar expression or non-empty priority tuple of comparable expressions, S3/S4; decision 0158). Rows where the receiver (or a single `by` key) is NULL are skipped; `NaN` in the receiver is kept, while inside `by` finite/non-NULL values beat `NaN` and `NULL` (`finite/non-NULL > NaN > NULL` for `argMax`, inverse for `argMin`), matching ClickHouse `argMaxOrNull` / `argMinOrNull` and `argMaxOrNullIf` / `argMinOrNullIf` under `.where()`. Applying `.distinct()` fails with `E-COMBO`.
+- **`argMax(by)` and `argMin(by)`** return the value of the receiver at the row maximizing or minimizing `by` (a single comparable scalar expression or non-empty priority tuple of comparable expressions, S3/S4; decisions 0158, 0163). Rows where the receiver (or a single `by` key) is NULL are skipped; `NaN` in the receiver is kept, while inside `by` finite/non-NULL values beat `NaN` and `NULL` (`finite/non-NULL > NaN > NULL` for `argMax`, inverse for `argMin`), matching ClickHouse `argMaxOrNull` / `argMinOrNull` and `argMaxOrNullIf` / `argMinOrNullIf` under `.where()`. Like `first` and `last`, `Array` and `Map` outputs stay non-nullable (`[]`/`{}` on empty), while `Tuple`, `JSON`, and scalars become `Nullable(...)` (`null` on empty); `.roll()` over `Array`, `Map`, or non-nullable opaque reductions fails with `E-CAPABILITY` (use `.over()` or `.cum()`). When the partition, pinned columns, and column-backed `by` keys do not cover a unique key set (S10), `advise()` raises `A-NONUNIQUE-ORDER` and annotated uniqueness roles record in `ledger()`. Applying `.distinct()` fails with `E-COMBO`.
 - **`.distinct()`** applies the reduction to distinct non-NULL argument values (or argument tuples) under S5 equality, evaluated after `.where`. Under `.distinct()`, `sum({ minCount: k })` counts distinct values; `min`, `max`, and `nunique` are unaffected; and `count()` (which has no argument) fails with `E-COMBO`.
 
 **Ordered reductions (`first`, `last`, `ewm`).**
@@ -849,7 +849,7 @@ Inferred roles never qualify as uniqueness evidence (§8.5).
 
 **When uniqueness evidence is absent:**
 - Order-dependent expressions fail with `E-ORDER` (S1).
-- Row picks (`latestBy`, ASOF deduplication) append a deterministic fallback tie-break and raise `A-NONUNIQUE-ORDER` (S10).
+- Row picks (`latestBy`, ASOF deduplication) append a deterministic fallback tie-break and raise `A-NONUNIQUE-ORDER` (S10); `argMax`/`argMin` record role assumptions when proved and raise `A-NONUNIQUE-ORDER` without altering SQL when unproved (decision 0163).
 - Inner, left, and full joins raise `A-FANOUT` (S7).
 
 ### 8.5 Model inference
@@ -1240,7 +1240,7 @@ Advisories use `A-` codes and never throw.
 | `A-FINAL-LARGE` | `FINAL` on a large table | Filter on the sorting key first so FINAL reads fewer rows. |
 | `A-FANOUT` | An inner, left, or full join whose right side lacks uniqueness evidence for its join keys (S7, §8.4) | Declare the join's expected cardinality with expect, or provide uniqueness evidence for the right side's join keys. |
 | `A-INT-WRAP` | 64-bit integer arithmetic or integer sum that can wrap (S14) | Call widen() on an operand to promote it before the operation. |
-| `A-NONUNIQUE-ORDER` | A row pick made deterministic by a fallback tie-break (S10), or a `limit` or `limitBy` without a total order (S1, §8.4) | Declare a tieBreakSeq or uniqueOrder role, or end the order with a unique column. |
+| `A-NONUNIQUE-ORDER` | A row pick made deterministic by a fallback tie-break (S10), an `argMax`/`argMin` tie key without uniqueness evidence (S10), or a `limit` or `limitBy` without a total order (S1, §8.4) | Declare a tieBreakSeq or uniqueOrder role, or end the order with a unique column. |
 | `A-ASSUMED-LAG` | A causal check that relies on an assumed publication lag (§8.2) | Annotate a knownAt column instead of relying on an assumed lag, or accept the listed assumption. |
 | `A-VALUE-OUTSIDE` | A literal or bound parameter outside a declared domain (list, range, or pattern) or complete observed list (S25) | Check the value against the column's known values, or refresh the list if the data has changed. |
 | `A-CTE-RESCAN` | A repeated subplan or self-join that ClickHouse executes more than once without CTE materialization (E9, §3.1) | Filter before the join or union, or materialize an expensive shared subplan on the server; ClickHouse evaluates each CTE reference separately. |

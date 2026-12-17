@@ -181,6 +181,126 @@ test("S2, S3, S4, L9 [fixture]: (§5.3, §5.7) toLocal() executes argMax/argMin 
   assert.deepEqual(canonicalRows(await winLocal.collect()), canonicalRows(await winRemote.collect()));
 });
 
+test("S2, S3, S4, L9 [fixture]: (§5.3, §5.7) toLocal() matches ClickHouse on single-float NaN edge cases, composite Tuple/Array/Map first/last/argMax/argMin, and roll() guards (#521)", async () => {
+  db.exec("DROP TABLE IF EXISTS default.local_521_t");
+  db.exec(`
+    CREATE TABLE default.local_521_t (
+      grp String,
+      ord Int32,
+      ts DateTime64(3, 'UTC'),
+      nts Nullable(DateTime64(3, 'UTC')),
+      v Nullable(String),
+      k32 Float32,
+      k64 Float64,
+      kn Nullable(Float64),
+      arr Array(Int32),
+      mp Map(String, Int32),
+      tup Tuple(Int32, String)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.local_521_t VALUES
+      ('g1', 1, '2026-01-01 00:00:00.000', NULL,                       'a_nan',     nan,  nan,  nan,  [1, 2], map('a', 1), tuple(1, 'x')),
+      ('g1', 2, '2026-01-01 01:00:00.000', '2026-01-01 01:00:00.000',  'b_ninf',    -inf, -inf, -inf, [3],    map('b', 2), tuple(2, 'y')),
+      ('g2', 1, '2026-01-01 00:00:00.000', '2026-01-01 00:00:00.000',  'a_pinf',    inf,  inf,  inf,  [4],    map('c', 3), tuple(3, 'z')),
+      ('g2', 2, '2026-01-01 01:00:00.000', '2026-01-01 01:00:00.000',  'b_nan',     nan,  nan,  nan,  [5],    map('d', 4), tuple(4, 'w')),
+      ('g3', 1, '2026-01-01 00:00:00.000', '2026-01-01 00:00:00.000',  'only_nan',  -nan, -nan, -nan, [6],    map('e', 5), tuple(5, 'u')),
+      ('g4', 1, '2026-01-01 00:00:00.000', '2026-01-01 00:00:00.000',  'a_nullk',   0,    0,    NULL, [7],    map('f', 6), tuple(6, 't')),
+      ('g4', 2, '2026-01-01 01:00:00.000', '2026-01-01 01:00:00.000',  'b_nan',     nan,  nan,  nan,  [8],    map('g', 7), tuple(7, 's')),
+      ('g5', 1, '2026-01-01 00:00:00.000', '2026-01-01 00:00:00.000',  NULL,        nan,  nan,  nan,  [9],    map('h', 8), tuple(8, 'r')),
+      ('g5', 2, '2026-01-01 01:00:00.000', '2026-01-01 01:00:00.000',  'ok',        nan,  nan,  nan,  [10],   map('i', 9), tuple(9, 'q')),
+      ('g6', 1, '2026-01-01 00:00:00.000', NULL,                       'only_null', 0,    0,    NULL, [11],   map('j', 10), tuple(10, 'p'))
+  `);
+
+  const ch = await connect({ url: "http://127.0.0.1:8123", transport: db.transport(), databases: ["default"] });
+  try {
+    const ref = tableRef("default", "local_521_t", {
+      grp: t.String,
+      ord: t.Int32,
+      ts: t.DateTime64(3, "UTC"),
+      nts: t.Nullable(t.DateTime64(3, "UTC")),
+      v: t.Nullable(t.String),
+      k32: t.Float32,
+      k64: t.Float64,
+      kn: t.Nullable(t.Float64),
+      arr: t.Array(t.Int32),
+      mp: t.Map(t.String, t.Int32),
+      tup: t.Tuple(t.Int32, t.String),
+    });
+    const remote = ch.attach(ref).expect(law.unique("grp", "ord"), { assume: true });
+    const fetched = await ch.attach(ref).collect();
+    const local = toLocal(fetched).expect(law.unique("grp", "ord"), { assume: true });
+
+    const runFloatNan = (f: typeof remote | typeof local) =>
+      (f as typeof remote)
+        .groupBy("grp")
+        .agg((r) => ({
+          am64: r.v.argMax(r.k64),
+          an64: r.v.argMin(r.k64),
+          am32: r.v.argMax(r.k32),
+          an32: r.v.argMin(r.k32),
+          amn: r.v.argMax(r.kn),
+          ann: r.v.argMin(r.kn),
+          amn_where: r.v.argMax(r.kn).where(r.ord.ge(1)),
+          ann_where: r.v.argMin(r.kn).where(r.ord.ge(1)),
+        }))
+        .sortBy("grp");
+
+    assert.deepEqual(canonicalRows(await runFloatNan(local).collect()), canonicalRows(await runFloatNan(remote).collect()));
+
+    const runComposites = (f: typeof remote | typeof local) =>
+      (f as typeof remote)
+        .groupBy("grp")
+        .agg((r) => ({
+          arr_mx: r.arr.argMax(r.ord),
+          arr_empty: r.arr.argMax(r.ord).where(r.ord.gt(99)),
+          arr_f_empty: r.arr.first({ orderBy: r.ord }).where(r.ord.gt(99)),
+          mp_mn: r.mp.argMin(r.ord),
+          mp_empty: r.mp.argMin(r.ord).where(r.ord.gt(99)),
+          mp_l_empty: r.mp.last({ orderBy: r.ord }).where(r.ord.gt(99)),
+          tup_mx: r.tup.argMax(r.ord),
+          tup_empty: r.tup.argMax(r.ord).where(r.ord.gt(99)),
+          tup_f_empty: r.tup.first({ orderBy: r.ord }).where(r.ord.gt(99)),
+          tup_l_nonempty: r.tup.last({ orderBy: r.ord }),
+        }))
+        .sortBy("grp");
+
+    const remoteComp = await runComposites(remote).collect();
+    const localComp = await runComposites(local).collect();
+    assert.equal(remoteComp.meta.schemaDrift, undefined);
+    assert.deepEqual(
+      localComp.columns.map((c) => [c.name, c.typeText]),
+      remoteComp.columns.map((c) => [c.name, c.typeText]),
+    );
+    assert.deepEqual(canonicalRows(localComp), canonicalRows(remoteComp));
+
+    // Rolling windows over Nullable(Tuple) match ClickHouse (including NULL below minPeriods and NULL time key); Array/Map reject roll() with E-CAPABILITY.
+    const rollTup = (f: typeof remote | typeof local) =>
+      (f as typeof remote)
+        .assign((r) => ({
+          w_over: r.tup.argMax(r.ord).over({ by: r.grp }),
+          w_cum: r.tup.argMin(r.ord).cum({ by: r.grp, orderBy: ["grp", "ord"] }),
+          w_roll_rows: r.tup.argMax(r.ord).roll({ rows: 2, by: r.grp, orderBy: ["grp", "ord"], minPeriods: 2 }),
+          w_roll_time: r.tup.argMax(r.ord).roll({ window: "2h", on: r.nts, by: r.grp }),
+        }))
+        .select("grp", "ord", "w_over", "w_cum", "w_roll_rows", "w_roll_time")
+        .sortBy("grp", "ord");
+
+    const rTup = await rollTup(remote).collect();
+    const lTup = await rollTup(local).collect();
+    assert.equal(rTup.meta.schemaDrift, undefined);
+    assert.deepEqual(canonicalRows(lTup), canonicalRows(rTup));
+
+    assert.equal(codeOf(() => remote.assign((r) => ({ bad: r.arr.argMax(r.ord).roll({ rows: 2, by: r.grp, orderBy: ["grp", "ord"] }) })).sql()), "E-CAPABILITY");
+    assert.equal(codeOf(() => local.assign((r) => ({ bad: r.arr.argMax(r.ord).roll({ rows: 2, by: r.grp, orderBy: ["grp", "ord"] }) }))), "E-CAPABILITY");
+    assert.equal(codeOf(() => remote.assign((r) => ({ bad: r.mp.first({ orderBy: r.ord }).roll({ rows: 2, by: r.grp, orderBy: ["grp", "ord"] }) })).sql()), "E-CAPABILITY");
+    assert.equal(codeOf(() => local.assign((r) => ({ bad: r.mp.first({ orderBy: r.ord }).roll({ rows: 2, by: r.grp, orderBy: ["grp", "ord"] }) }))), "E-CAPABILITY");
+  } finally {
+    await ch.disconnect();
+    db.exec("DROP TABLE IF EXISTS default.local_521_t");
+  }
+});
+
 const tableName = "local_parity_t";
 db.exec(`DROP TABLE IF EXISTS default.${tableName}`);
 db.exec(`

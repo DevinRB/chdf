@@ -88,6 +88,11 @@ For architectural rationale and milestone decisions, see [`decisions/`](../decis
 - **`roll()` over time wider than `2,147,483,646` ticks** — ClickHouse `RANGE` window frame offsets are bounded by signed 32-bit integer limits (`INT32_MAX - 1`).
   - **Workaround:** Use a shorter rolling window, or coarsen timestamp resolution (`DateTime` / `DateTime64(3)` instead of `DateTime64(9)`) so the window spans fewer ticks.
   - **Site:** <code>src/bind.ts :: Compiling roll() over time with a window wider than 2,147,483,646 ticks of ${on.rt.text || on.rt.kind}</code>
+- **`roll()` over non-nullable `Array`, `Map`, or opaque reductions** — Rolling frames emit `NULL` below `minPeriods` or on a `NULL` time key (`S21`), which ClickHouse cannot represent for `Array`, `Map`, or non-nullable opaque types without triggering `Code: 43` on `toNullable(...)` or `Variant(...)`.
+  - **Workaround:** Use `.over()` or `.cum()` for non-nullable composite reductions, or extract scalar fields before `.roll()`.
+  - **Site:** <code>src/bind.ts :: Compiling roll() on ${bodyEx.rt.text || bodyEx.rt.kind}</code>
+  - **Site:** <code>src/local.ts :: Compiling roll() on ${wBase.kind}</code>
+  - **Site:** <code>src/sql.ts :: Compiling roll() on ${body.rt.text || body.rt.kind}</code>
 
 ### Scalar subqueries (`subquery()`)
 - **Non-scalar (`Array`, `Map`, `Tuple`, `JSON`, `opaque`) scalar subqueries** — Empty ClickHouse scalar subqueries wrap their result in `Nullable(...)`, which ClickHouse rejects (`Code: 125` / `Code: 44`) for non-scalar composite and opaque types. Only single scalar column subplans proved to yield at most one row are supported.

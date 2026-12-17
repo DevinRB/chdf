@@ -1925,19 +1925,22 @@ export type ArgByExpr =
   | Typed<"row", ArgByType, boolean>
   | readonly [Typed<"row", ArgByType, boolean>, ...Typed<"row", ArgByType, boolean>[]];
 
+/** ClickHouse anyOrNull/argMaxOrNull/argMinOrNull keep Array and Map non-nullable (empty []/{}), while Tuple, JSON, and scalars become Nullable. */
+export type AggNull<T extends ValidType> = [T] extends [TArray | TMap] ? false : true;
+
 export interface CommonKernels<T extends ValidType, N extends boolean> {
   /** Counts non-NULL values. The free function `count()` counts rows (S3). */
   count(): Agg<TInt<64, false>, false>;
   /** Counts distinct non-NULL values; exact unless `approx` (S11). */
   nunique(options?: { readonly approx?: boolean }): Agg<TInt<64, false>, false>;
   /** First non-NULL value in the group or window by an explicit total `orderBy` (S1). */
-  first(options?: { readonly orderBy?: OrderSpec }): Agg<T, true>;
+  first(options?: { readonly orderBy?: OrderSpec }): Agg<T, AggNull<T>>;
   /** Last non-NULL value in the group or window by an explicit total `orderBy` (S1). */
-  last(options?: { readonly orderBy?: OrderSpec }): Agg<T, true>;
+  last(options?: { readonly orderBy?: OrderSpec }): Agg<T, AggNull<T>>;
   /** Value of this expression at the row maximizing `by` (single comparable expression or priority tuple). */
-  argMax(by: ArgByExpr): Agg<T, true>;
+  argMax(by: ArgByExpr): Agg<T, AggNull<T>>;
   /** Value of this expression at the row minimizing `by` (single comparable expression or priority tuple). */
-  argMin(by: ArgByExpr): Agg<T, true>;
+  argMin(by: ArgByExpr): Agg<T, AggNull<T>>;
   /** The value `n` rows earlier in the partition's order. A negative `n` looks ahead. */
   shift(n?: number, options?: PartitionOrder): Expr<T, true>;
 }

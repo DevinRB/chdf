@@ -374,6 +374,7 @@ test("L14, S14 [fixture]: §13 advise() never alters SQL/planHash, round-trips t
     full.filter((r: Row) => r.k_lc.eq("A")).leftJoin(hint, { on: "ts", suffix: "_h" }), // A-RIGHT-UNFILTERED, A-FANOUT
     rmt.final(), // A-FINAL-LARGE
     full.latestBy({ key: "k_lc", orderBy: "ts" }), // A-NONUNIQUE-ORDER
+    full.groupBy("k_lc").agg((r: Row) => ({ p: r.px.argMax(r.ts) })), // A-NONUNIQUE-ORDER (argMax S10)
     full.expect(law.causal()), // A-ASSUMED-LAG
     hint.filter((r: Row) => r.tier.eq("platinum")), // A-VALUE-OUTSIDE
     hint.leftJoin(hint, { on: "k", expect: "1:1", suffix: "_r" }), // A-CTE-RESCAN

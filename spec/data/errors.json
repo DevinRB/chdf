@@ -139,7 +139,7 @@
       "fix": "Call widen() on an operand to promote it before the operation."
     },
     "A-NONUNIQUE-ORDER": {
-      "when": "A row pick made deterministic by a fallback tie-break (S10), or a `limit` or `limitBy` without a total order (S1, §8.4)",
+      "when": "A row pick made deterministic by a fallback tie-break (S10), an `argMax`/`argMin` tie key without uniqueness evidence (S10), or a `limit` or `limitBy` without a total order (S1, §8.4)",
       "fix": "Declare a tieBreakSeq or uniqueOrder role, or end the order with a unique column."
     },
     "A-ASSUMED-LAG": {

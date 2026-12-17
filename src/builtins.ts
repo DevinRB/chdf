@@ -958,10 +958,30 @@ export const BUILTIN_SQL: Readonly<Record<Builtin, BuiltinSqlFn>> = /* @__PURE__
       const segs = node.options.path!.split(".");
       const isNativeJson = hay.rt.kind === "json" || hay.rt.text === "JSON" || hay.rt.text.startsWith("JSON(");
       if (isNativeJson) {
-        const sub: Frag = [hay.sql, ...segs.map((seg) => `.${ctx.quote(seg)}`)];
-        return isScalar
-          ? { sql: ["accurateCastOrNull(", sub, `, ${ctx.quoteLabel(targetText)})`], rt: outRt }
-          : { sql: ["CAST(", sub, ` AS ${targetText})`], rt: outRt };
+        const subSuffix = segs.map((seg) => `.${ctx.quote(seg)}`);
+        if (!hay.rt.nullable) {
+          const sub: Frag = [hay.sql, ...subSuffix];
+          return isScalar
+            ? { sql: ["accurateCastOrNull(", sub, `, ${ctx.quoteLabel(targetText)})`], rt: outRt }
+            : { sql: ["CAST(", sub, ` AS ${targetText})`], rt: outRt };
+        }
+        // Nullable(JSON) subcolumn access: CH 26.8 rejects tupleElement(Nullable(JSON), ...), and bare assumeNotNull(x)
+        // leaks prior non-null row buffers on NULL rows; evaluate once via let1 and branch on isNull() (L13).
+        return {
+          sql: ctx.let1((v) => {
+            const sub: Frag = ["assumeNotNull(", v, ")", ...subSuffix];
+            if (isScalar) {
+              return ["if(isNull(", v, "), ", `CAST(NULL AS ${targetText})`, ", accurateCastOrNull(", sub, `, ${ctx.quoteLabel(targetText)}))`];
+            }
+            const empty = targetRt.kind === "array"
+              ? `CAST([] AS ${targetText})`
+              : targetRt.kind === "map"
+                ? `CAST(map() AS ${targetText})`
+                : `CAST('{}' AS ${targetText})`;
+            return ["if(isNull(", v, "), ", empty, ", CAST(", sub, ` AS ${targetText}))`];
+          }, hay.sql),
+          rt: outRt,
+        };
       }
       const pathParams = segs.map((seg) => ctx.litParam("String", seg));
       return { sql: ["JSONExtract(", hay.sql, ", ", ...ctx.joined(pathParams, ", "), `, ${ctx.quoteLabel(targetText)})`], rt: outRt };

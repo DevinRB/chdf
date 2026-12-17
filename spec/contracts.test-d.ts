@@ -145,6 +145,7 @@ import {
   type TInt,
   type TimeDiffUnit,
   type TJson,
+  type TMap,
   type TOpaque,
   type TransportRequest,
   type TStr,
@@ -2387,6 +2388,12 @@ const argMaxAgg = argMaxTbl.groupBy("id").agg((r) => ({
   filteredRate: r.rate.argMax(r.d).where(r.rate.gt(0)),
   priorityRate: r.rate.argMax([r.series.eq("DGS10"), r.dt]),
   minByUuid: r.b.argMin([r.en, r.uid, r.ip]),
+  latestArr: r.arr.argMax(r.dt),
+  minMap: r.mp.argMin(r.dt),
+  firstArr: r.arr.first({ orderBy: r.dt }),
+  lastMap: r.mp.last({ orderBy: r.dt }),
+  latestTup: r.tup.argMax(r.dt),
+  firstJson: r.js.first({ orderBy: r.dt }),
 }));
 const argMaxWin = argMaxTbl.assign((r) => ({
   winRate: r.rate.argMax(r.dt).over({ by: "series" }),
@@ -2395,6 +2402,12 @@ assert<Equal<typeof argMaxAgg.c.latestRate, Expr<TDecimal, true>>>();
 assert<Equal<typeof argMaxAgg.c.filteredRate, Expr<TDecimal, true>>>();
 assert<Equal<typeof argMaxAgg.c.priorityRate, Expr<TDecimal, true>>>();
 assert<Equal<typeof argMaxAgg.c.minByUuid, Expr<TBool, true>>>();
+assert<Equal<typeof argMaxAgg.c.latestArr, Expr<TArray<TInt<32, true>, false>, false>>>();
+assert<Equal<typeof argMaxAgg.c.minMap, Expr<TMap<TStr, TInt<32, true>>, false>>>();
+assert<Equal<typeof argMaxAgg.c.firstArr, Expr<TArray<TInt<32, true>, false>, false>>>();
+assert<Equal<typeof argMaxAgg.c.lastMap, Expr<TMap<TStr, TInt<32, true>>, false>>>();
+assert<Equal<typeof argMaxAgg.c.latestTup, Expr<TTuple<readonly [ColType<TInt<32, true>, false>, ColType<TStr, false>]>, true>>>();
+assert<Equal<typeof argMaxAgg.c.firstJson, Expr<TJson, true>>>();
 assert<Equal<typeof argMaxWin.c.winRate, Expr<TDecimal, true>>>();
 
 const argMaxDyn = argMaxTbl.untyped().agg((r) => ({ v: r.rate.argMax([r.series.eq("DGS10"), r.dt]) }));

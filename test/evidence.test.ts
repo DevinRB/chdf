@@ -529,4 +529,89 @@ test("§4.2, §8.3, L7 [fixture]: law.between() and law.matches() prove only via
   assert.ok(assumed.ledger().entries.every((e: { verdict: string; source: string }) => e.verdict === "assumed" && e.source === "law"));
 });
 
+test("S10 [fixture]: argMax()/argMin() emit A-NONUNIQUE-ORDER without uniqueness evidence and record role assumptions in ledger() (#521)", () => {
+  const { trades } = tables();
+  const sequenced = tables(SEQUENCED).trades;
+  const nonUnique = (frame: { advise(): readonly { code: string; message?: string }[] }) =>
+    frame.advise().filter((a) => a.code === "A-NONUNIQUE-ORDER");
 
+  // 1. Without uniqueness evidence across groupBy().agg(), agg(), window over/cum/roll, and resample(): raises A-NONUNIQUE-ORDER.
+  const aggUnproved = trades.groupBy("sym").agg((r: any) => ({ px: r.px.argMax(r.ts) }));
+  assert.equal(compiled(aggUnproved), "SQL");
+  assert.equal(nonUnique(aggUnproved).length, 1);
+  assert.match(nonUnique(aggUnproved)[0]!.message ?? "", /argMax\("px"\).*within "sym".*\(S10\)/);
+
+  const wholeUnproved = trades.agg((r: any) => ({ px: r.px.argMin(r.ts) }));
+  assert.equal(nonUnique(wholeUnproved).length, 1);
+  assert.match(nonUnique(wholeUnproved)[0]!.message ?? "", /argMin\("px"\) key "ts" has no uniqueness proof/);
+
+  const overUnproved = trades.select((r: any) => ({ sym: r.sym, px: r.px.argMax(r.ts).over({ by: r.sym }) }));
+  assert.equal(nonUnique(overUnproved).length, 1);
+
+  const resampleUnproved = trades.resample("1h", { on: "ts", by: "sym" }).agg((r: any) => ({ px: r.px.argMax(r.ts) }));
+  assert.equal(nonUnique(resampleUnproved).length, 1);
+
+  // 2. Partial key missing tieBreakSeq still lacks evidence -> A-NONUNIQUE-ORDER and no tieBreakSeq ledger entry.
+  const partialRole = sequenced.groupBy("sym").agg((r: any) => ({ px: r.px.argMax(r.ts) }));
+  assert.equal(nonUnique(partialRole).length, 1);
+  assert.equal(partialRole.ledger().entries.length, 0);
+
+  // 3. Covering annotated tieBreakSeq in groupBy().agg(), .over({ by }), and resample().agg() clears A-NONUNIQUE-ORDER and records role in ledger().
+  const roleAgg = sequenced.groupBy("sym").agg((r: any) => ({ px: r.px.argMax([r.ts, r.seq]) }));
+  assert.deepEqual(nonUnique(roleAgg), []);
+  assert.equal(roleAgg.ledger().entries.length, 1);
+  assert.equal(roleAgg.ledger().entries[0]?.source, "role");
+  assert.match(roleAgg.ledger().entries[0]?.what ?? "", /tieBreakSeq/);
+
+  const roleOver = sequenced.select((r: any) => ({ sym: r.sym, px: r.px.argMin([r.ts, r.seq]).over({ by: r.sym }) }));
+  assert.deepEqual(nonUnique(roleOver), []);
+  assert.equal(roleOver.ledger().entries[0]?.source, "role");
+
+  const roleCum = sequenced.assign((r: any) => ({ px: r.px.argMax([r.ts, r.seq]).cum({ by: r.sym, orderBy: ["ts", "seq"] }) }));
+  assert.deepEqual(nonUnique(roleCum), []);
+  assert.equal(roleCum.ledger().entries.length, 1);
+
+  const roleResample = sequenced.resample("1h", { on: "ts", by: "sym" }).agg((r: any) => ({ px: r.px.argMax([r.ts, r.seq]) }));
+  assert.deepEqual(nonUnique(roleResample), []);
+  assert.equal(roleResample.ledger().entries[0]?.source, "role");
+
+  // 4. Reloaded IR against matching catalog preserves identical SQL, zero A-NONUNIQUE-ORDER, and tieBreakSeq ledger entry.
+  const seqCat = catalog(snapshot({ inferred: {}, annotated: SEQUENCED }, NONE)) as any;
+  const reloaded = seqCat.frame(read(roleAgg));
+  assert.equal(reloaded.sql().sql, roleAgg.sql().sql);
+  assert.deepEqual(nonUnique(reloaded), []);
+  assert.deepEqual(reloaded.ledger(), roleAgg.ledger());
+
+  // 5. uniqueKeys, uniqueOrder, expect(law.unique), pinned filter + remaining key, and atMostOneRow all satisfy S10 without A-NONUNIQUE-ORDER.
+  const uniqueKeyed = tables({ entityKeys: ["sym"], uniqueKeys: true }).trades;
+  assert.deepEqual(nonUnique(uniqueKeyed.select((r: any) => ({ sym: r.sym, px: r.px.argMax(r.ts).over({ by: r.sym }) }))), []);
+  assert.equal(uniqueKeyed.select((r: any) => ({ sym: r.sym, px: r.px.argMax(r.ts).over({ by: r.sym }) })).ledger().entries[0]?.source, "uniqueKeys");
+
+  const ordered = tables({ entityKeys: ["sym"], eventTime: "ts", uniqueOrder: true }).trades;
+  assert.deepEqual(nonUnique(ordered.groupBy("sym").agg((r: any) => ({ px: r.px.argMax(r.ts) }))), []);
+
+  const lawAssumed = trades.expect(law.unique("sym", "ts"), { assume: true }).groupBy("sym").agg((r: any) => ({ px: r.px.argMax(r.ts) }));
+  assert.deepEqual(nonUnique(lawAssumed), []);
+
+  const pinned = trades.expect(law.unique("sym", "ts"), { assume: true }).filter((r: any) => r.sym.eq("AAPL")).agg((r: any) => ({ px: r.px.argMin(r.ts) }));
+  assert.deepEqual(nonUnique(pinned), []);
+
+  const oneRowAgg = trades.agg((r: any) => ({ px: r.px.max() })).agg((r: any) => ({ px: r.px.argMax(r.px) }));
+  assert.deepEqual(nonUnique(oneRowAgg), []);
+
+  const orderedLimit1 = sequenced.sortBy("sym", "ts", "seq").limit(1).agg((r: any) => ({ px: r.px.argMax(r.ts) }));
+  assert.deepEqual(nonUnique(orderedLimit1), []);
+
+  // 6. Windowed argMax()/argMin() inside filter() and sortBy() also audit S10 and record role assumptions.
+  const filterUnproved = trades.filter((r: any) => r.px.eq(r.px.argMax(r.ts).over({ by: r.sym })));
+  assert.equal(nonUnique(filterUnproved).length, 1);
+  const filterRole = sequenced.filter((r: any) => r.px.eq(r.px.argMax([r.ts, r.seq]).over({ by: r.sym })));
+  assert.deepEqual(nonUnique(filterRole), []);
+  assert.equal(filterRole.ledger().entries[0]?.source, "role");
+
+  const sortUnproved = trades.sortBy((r: any) => r.px.argMin(r.ts).over({ by: r.sym }));
+  assert.equal(nonUnique(sortUnproved).length, 1);
+  const sortRole = sequenced.sortBy((r: any) => r.px.argMin([r.ts, r.seq]).over({ by: r.sym }));
+  assert.deepEqual(nonUnique(sortRole), []);
+  assert.equal(sortRole.ledger().entries[0]?.source, "role");
+});

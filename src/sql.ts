@@ -2972,6 +2972,12 @@ class Printer {
           const body = this.expr(node.body, below(at, "body"), stage);
           const u8b = body.uint8Bool ? { uint8Bool: true as const } : {};
           if (scope.kind !== "roll") return { sql: new Windowed(body.sql, clause), rt: body.rt, ...u8b };
+          if (body.rt.kind === "array" || body.rt.kind === "map" || (body.rt.kind === "opaque" && !body.rt.nullable)) {
+            return notYet(
+              `Compiling roll() on ${body.rt.text || body.rt.kind}`,
+              "ClickHouse cannot make an Array, Map, or non-nullable opaque type NULL below minPeriods or on a NULL time key; use over() or cum() instead.",
+            );
+          }
           // A rolling window is NULL below minPeriods values of its joint sample, whatever the support (S21), and NULL for rows
           // with NULL time column (decision 0087), and NULL can stand in it either way (§5.3).
           if (scope.minPeriods === 0) {
@@ -3274,18 +3280,27 @@ class Printer {
         // The value of the first or the last row in the order that has one (S1, S3): argMin or argMax over a tuple that sorts as the
         // order does. A row whose argument is NULL is skipped, NaN is a value, and no row gives NULL (S4) (decision 0058).
         // When orderBy is empty (allowed only when partition + pinned columns cover a unique key set, <= 1 row per group), anyOrNull suffices.
+        // ClickHouse anyOrNull/argMinOrNull/argMaxOrNull keep Array and Map non-nullable (empty []/{}), while Tuple, JSON, and scalars become Nullable.
+        // Use -OrNullIf on non-scalar/any values under .where() so ClickHouse does not wrap Array/Map inside `if(cond, ..., NULL)` -> Variant(...).
+        const outRt = input.rt.kind === "array" || input.rt.kind === "map" ? input.rt : nullable(input.rt);
+        const useIf = condition !== undefined && !SCALAR.test(input.rt.kind);
+        const valSql = useIf ? input.sql : arg;
+        const condArgs = useIf ? [", ", condition] : [];
+        const suffix = useIf ? "OrNullIf(" : "OrNull(";
         if (!node.options.orderBy?.length) {
-          return { sql: [CALL, "anyOrNull(", arg, ")", OVER], rt: nullable(input.rt), ...(input.uint8Bool ? { uint8Bool: true as const } : {}) };
+          return { sql: [CALL, `any${suffix}`, valSql, ...condArgs, ")", OVER], rt: outRt, ...(input.uint8Bool ? { uint8Bool: true as const } : {}) };
         }
         const { tuple, reversed } = this.#ordering(node, at, stage);
         const least = (node.kernel === "first") !== reversed;
-        return { sql: [CALL, least ? "argMinOrNull(" : "argMaxOrNull(", arg, ", ", tuple, ")", OVER], rt: nullable(input.rt), ...(input.uint8Bool ? { uint8Bool: true as const } : {}) };
+        return { sql: [CALL, `${least ? "argMin" : "argMax"}${suffix}`, valSql, ", ", tuple, ...condArgs, ")", OVER], rt: outRt, ...(input.uint8Bool ? { uint8Bool: true as const } : {}) };
       }
       case "argMax": case "argMin": {
         const keys = inputs.slice(1);
         const conds: Frag[] = condition ? [condition] : [];
         if (keys.length > 1) for (const k of keys) if (k.rt.nullable) conds.push(["isNotNull(", k.sql, ")"]);
         const cond = conds.length > 1 ? ["(", ...joined(conds.map((c): Frag => ["(", c, ")"]), " AND "), ")"] : conds[0];
+        // ClickHouse argMaxOrNull/argMinOrNull natively prefer finite/±Inf over NaN on single scalar float keys (26.8 & latest),
+        // matching toLocal()/reference; tuple weights use generic comparison where NaN > finite unless explicitly guarded.
         const by: Frag = keys.length > 1
           ? ["tuple(", ...joined(keys.flatMap((k): Frag[] => {
               if (k.rt.kind !== "float") return [k.sql];
@@ -3293,9 +3308,10 @@ class Printer {
               return [k.rt.nullable ? ["ifNull(", g, ", 0)"] : g, k.sql];
             }), ", "), ")"]
           : keys[0]!.sql;
+        const outRt = input.rt.kind === "array" || input.rt.kind === "map" ? input.rt : nullable(input.rt);
         return {
           sql: [CALL, `${node.kernel}OrNull${cond ? "If" : ""}(`, inputs[0]!.sql, ", ", by, ...(cond ? [", ", cond] : []), ")", OVER],
-          rt: nullable(input.rt),
+          rt: outRt,
           ...(input.uint8Bool ? { uint8Bool: true as const } : {}),
         };
       }
