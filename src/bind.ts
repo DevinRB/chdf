@@ -465,8 +465,14 @@ function castRefusal(from: RType, to: RType, rawTo: string): string | undefined 
   if (from.kind === "date" && to.kind === "date") {
     return from.text === "Date" && to.text === "Date32" ? undefined : "ClickHouse silently wraps out-of-range Date32 values when casting to Date";
   }
-  if (from.kind === "time" && to.kind === "time" && from.precision === to.precision && from.text.startsWith("DateTime64") === to.text.startsWith("DateTime64") && zoneOf(to) !== undefined) {
-    return undefined;
+  if (from.kind === "time" && to.kind === "time") {
+    const fromPrec = from.precision ?? 0;
+    const toPrec = to.precision ?? 0;
+    const from64 = from.text.startsWith("DateTime64");
+    const to64 = to.text.startsWith("DateTime64");
+    if (zoneOf(to) !== undefined && (to64 ? toPrec >= fromPrec : !from64)) {
+      return undefined;
+    }
   }
   return "unsupported conversion";
 }

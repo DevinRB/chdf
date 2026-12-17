@@ -26,7 +26,7 @@ import { IR_VERSION, canonicalText, planHash, type PlanNode } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
 import { ledgerOf, type Proof } from "./evidence.ts";
-import { ANY, BOOL, FLOAT, UINT64, fullKeyType, joinKeys, meetsNothing, nullable, quoteLabel, t, type KeyForm, type RType } from "./types.ts";
+import { ANY, BOOL, FLOAT, UINT64, fullKeyType, joinKeys, laterClockType, meetsNothing, nullable, quoteLabel, t, type KeyForm, type RType } from "./types.ts";
 import type { Canonical } from "./value.ts";
 
 export interface Col {
@@ -2230,8 +2230,29 @@ class Printer {
     // A condition names the columns of the right side by side, which in a join of its own would mean that join's right side.
     if (node.how !== "inner" && node.where.some((one) => !onLeft(one))) right = this.#filter(right.sides ? this.#close(right, at) : right, at, node.where, "where", undefined, (one) => !onLeft(one));
     const leftSchema = this.#live ? new Set((this.bound.seen.frames.get(node.left) ?? []).map((c) => c.name)) : undefined;
-    const laterOf = (lc: Column, theirs: Column): Frag => {
-      const both: Frag = ["greatest(", lc.sql!, ", ", theirs.sql!, ")"];
+    const promoteSql = (val: Frag, from: RType, to: RType): Frag => {
+      let cur = val;
+      if (from.text !== to.text) {
+        if (to.kind === "date" && to.text === "Date32") {
+          cur = ["toDate32(", cur, ")"];
+        } else if (to.kind === "time" && to.text.startsWith("DateTime64")) {
+          const tz = zoneOf(to);
+          cur = tz !== undefined
+            ? ["toDateTime64(", cur, `, ${to.precision ?? 0}, `, this.#litParam("String", tz), ")"]
+            : ["toDateTime64(", cur, `, ${to.precision ?? 0})`];
+        }
+      }
+      return to.nullable && !from.nullable ? ["toNullable(", cur, ")"] : cur;
+    };
+    const promotedType = (a: RType, b: RType): RType => {
+      const res = laterClockType(a, b);
+      return typeof res === "string" ? defect(res) : res;
+    };
+    const laterOf = (lc: Column, theirs: Column, target: RType): Frag => {
+      const rSql = node.how === "left" && !theirs.rt.nullable ? ["assumeNotNull(", theirs.sql!, ")"] : theirs.sql!;
+      const lCast = promoteSql(lc.sql!, lc.rt, nullable(target, lc.rt.nullable));
+      const rCast = promoteSql(rSql, theirs.rt, nullable(target, theirs.rt.nullable));
+      const both: Frag = ["greatest(", lCast, ", ", rCast, ")"];
       return lc.rt.nullable || theirs.rt.nullable ? ["if(isNull(", lc.sql!, ") OR isNull(", theirs.sql!, "), NULL, ", both, ")"] : both;
     };
     if (node.how !== "inner" && boths.length) {
@@ -2247,27 +2268,31 @@ class Printer {
           carry.push({ ...c, name, rt: nullable(c.rt), sql: span(at, "if(", r.seen!, " = 1, ", c.sql!, ", NULL)"), size: 2, named: at });
         }
         const laterIdx = node.knownAt ? carry.length : -1;
+        let latRt: RType | undefined;
         if (node.knownAt) {
           const lc = l.cols.get(node.knownAt[0])!;
           const rc = r.cols.get(node.knownAt[1])!;
-          carry.push({ name: `${RESERVED}lat`, rt: lc.rt, sql: span(at, "if(", r.seen!, " = 1, ", laterOf(lc, rc), ", ", lc.sql!, ")"), size: 3, named: at });
+          latRt = promotedType(lc.rt, rc.rt);
+          carry.push({ name: `${RESERVED}lat`, rt: latRt, sql: span(at, "if(", r.seen!, " = 1, ", laterOf(lc, rc, latRt), ", ", promoteSql(lc.sql!, lc.rt, latRt), ")"), size: 3, named: at });
         }
         const recLaterIdx = node.recordedAt ? carry.length : -1;
+        let recRt: RType | undefined;
         if (node.recordedAt) {
           const lc = l.cols.get(node.recordedAt[0])!;
           const rc = r.cols.get(node.recordedAt[1])!;
           const sameKnown = node.knownAt && node.knownAt[0] === node.recordedAt[0];
-          const lExpr: Column = sameKnown ? { ...lc, sql: carry[laterIdx]!.sql! } : lc;
-          carry.push({ name: `${RESERVED}rec`, rt: lc.rt, sql: span(at, "if(", r.seen!, " = 1, ", laterOf(lExpr, rc), ", ", lc.sql!, ")"), size: 3, named: at });
+          const lExpr: Column = sameKnown ? { ...lc, rt: latRt!, sql: carry[laterIdx]!.sql! } : lc;
+          recRt = promotedType(lExpr.rt, rc.rt);
+          carry.push({ name: `${RESERVED}rec`, rt: recRt, sql: span(at, "if(", r.seen!, " = 1, ", laterOf(lExpr, rc, recRt), ", ", promoteSql(lExpr.sql!, lExpr.rt, recRt), ")"), size: 3, named: at });
         }
         return {
           carry,
           finalize: (refs, mRef) => [
             ...lCols.map((c, i): Column =>
               node.recordedAt && c.name === node.recordedAt[0]
-                ? { name: c.name, rt: c.rt, sql: span(at, "if(", mRef, " = 1, ", refs[recLaterIdx]!, ", ", refs[i]!, ")"), size: 2, named: at }
+                ? { name: c.name, rt: recRt!, sql: span(at, "if(", mRef, " = 1, ", refs[recLaterIdx]!, ", ", promoteSql(refs[i]!, c.rt, recRt!), ")"), size: 2, named: at }
                 : node.knownAt && c.name === node.knownAt[0]
-                  ? { name: c.name, rt: c.rt, sql: span(at, "if(", mRef, " = 1, ", refs[laterIdx]!, ", ", refs[i]!, ")"), size: 2, named: at }
+                  ? { name: c.name, rt: latRt!, sql: span(at, "if(", mRef, " = 1, ", refs[laterIdx]!, ", ", promoteSql(refs[i]!, c.rt, latRt!), ")"), size: 2, named: at }
                   : { name: c.name, rt: c.rt, sql: span(at, refs[i]!), size: 1, named: c.named, ...(c.uint8Bool ? { uint8Bool: true as const } : {}) },
             ),
             ...rEntries.map((e): Column => ({ name: e.name, rt: e.rt, sql: span(at, "if(", mRef, " = 1, ", refs[e.idx]!, ", NULL)"), size: 2, named: at, ...(e.u8b ? { uint8Bool: true as const } : {}) })),
@@ -2280,12 +2305,16 @@ class Printer {
     const cols: Column[] = [...l.cols.values()].map((c) => {
       let cur = c;
       if (node.knownAt && cur.name === node.knownAt[0]) {
-        const later = laterOf(cur, r.cols.get(node.knownAt[1])!);
-        cur = { ...cur, sql: span(at, ...(node.how === "left" ? ["if(", r.seen!, " = 1, ", later, ", ", cur.sql!, ")"] : [later])), size: 3, named: at };
+        const rc = r.cols.get(node.knownAt[1])!;
+        const target = promotedType(cur.rt, rc.rt);
+        const later = laterOf(cur, rc, target);
+        cur = { ...cur, rt: target, sql: span(at, ...(node.how === "left" ? ["if(", r.seen!, " = 1, ", later, ", ", promoteSql(cur.sql!, cur.rt, target), ")"] : [later])), size: 3, named: at };
       }
       if (node.recordedAt && cur.name === node.recordedAt[0]) {
-        const later = laterOf(cur, r.cols.get(node.recordedAt[1])!);
-        cur = { ...cur, sql: span(at, ...(node.how === "left" ? ["if(", r.seen!, " = 1, ", later, ", ", c.sql!, ")"] : [later])), size: 3, named: at };
+        const rc = r.cols.get(node.recordedAt[1])!;
+        const target = promotedType(cur.rt, rc.rt);
+        const later = laterOf(cur, rc, target);
+        cur = { ...cur, rt: target, sql: span(at, ...(node.how === "left" ? ["if(", r.seen!, " = 1, ", later, ", ", promoteSql(c.sql!, c.rt, target), ")"] : [later])), size: 3, named: at };
       }
       return cur;
     });
@@ -2839,8 +2868,15 @@ class Printer {
         if (arg.rt.kind === "date" && target.text === "Date32") {
           return { sql: wrapNull(["toDate32(", arg.sql, ")"]), rt: resRt };
         }
-        if (arg.rt.kind === "time" && target.kind === "time" && arg.rt.precision === target.precision && arg.rt.text.startsWith("DateTime64") === target.text.startsWith("DateTime64") && zoneOf(target) !== undefined) {
-          return { sql: wrapNull(["toTimeZone(", arg.sql, ", ", this.#litParam("String", zoneOf(target)!), ")"]), rt: resRt };
+        if (arg.rt.kind === "time" && target.kind === "time" && zoneOf(target) !== undefined) {
+          const toPrec = target.precision ?? 0;
+          const fromPrec = arg.rt.precision ?? 0;
+          if (toPrec === fromPrec && arg.rt.text.startsWith("DateTime64") === target.text.startsWith("DateTime64")) {
+            return { sql: wrapNull(["toTimeZone(", arg.sql, ", ", this.#litParam("String", zoneOf(target)!), ")"]), rt: resRt };
+          }
+          if (target.text.startsWith("DateTime64") && toPrec >= fromPrec) {
+            return { sql: wrapNull(["toDateTime64(", arg.sql, `, ${toPrec}, `, this.#litParam("String", zoneOf(target)!), ")"]), rt: resRt };
+          }
         }
         const escapeType = (s: string): string => s.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
         const innerType = escapeType(typeText(target.text));

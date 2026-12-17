@@ -1086,8 +1086,10 @@ function inferNodeRt(node: Node, cols: readonly LocalCol[], varRts?: ReadonlyMap
     }
     case "in":
       return BOOL;
-    case "cast":
-      return rtOfTypeText(node.to);
+    case "cast": {
+      const toRt = rtOfTypeText(node.to);
+      return nullable(toRt, toRt.nullable || inferNodeRt(node.arg, cols, varRts).nullable);
+    }
     case "as":
       return rtOfTypeText(node.type);
     case "at": {
