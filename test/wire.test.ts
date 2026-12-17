@@ -184,14 +184,43 @@ test("L5 [fixture]: boundary values of every ClickHouse type arrive exact over R
   // toFloat64Array checked conversion
   assert.throws(() => tbl.col("i64_max").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-CODEC-LOSSY");
   assert.throws(() => tbl.col("u256_max").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-CODEC-LOSSY");
+  assert.throws(() => tbl.col("d64").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-CODEC-LOSSY");
+  assert.throws(() => tbl.col("d128").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-CODEC-LOSSY");
   assert.throws(() => tbl.col("s").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
   const lossy = tbl.col("i64_max").toFloat64Array({ allowPrecisionLoss: true });
   assert.equal(lossy.length, 1);
   assert.ok(Number.isFinite(lossy[0]!));
+  assert.equal(tbl.col("d32").toFloat64Array()[0], -1234567.89);
+  assert.equal(tbl.col("d64").toFloat64Array({ allowPrecisionLoss: true })[0], 999999999999.1234);
   const safeF64 = tbl.col("i32_min").toFloat64Array();
   assert.equal(safeF64[0], -2147483648);
   const withNull = tbl.col("n_null").toFloat64Array();
   assert.ok(Number.isNaN(withNull[0]!));
+
+  // High-scale exact vs lossy Decimals over RowBinary (#524)
+  const decBytes = await chdbRowBinary(`
+    SELECT
+      toDecimal64('0.5', 18) AS d18_half,
+      toDecimal64('0.500000000000000001', 18) AS d18_lossy,
+      toDecimal64('1.0', 17) AS d17_one,
+      toDecimal128('1.0', 18) AS d38_one,
+      toDecimal128('12.5', 18) AS d38_exact,
+      toDecimal128('1.000000000000000001', 18) AS d38_lossy,
+      toDecimal128('12345678901234567890.123456789012345678', 18) AS d38_big,
+      toDecimal64('0.10', 2) AS d_point_one
+  `);
+  const decTbl = decodeRowBinary(decBytes, emptyMeta());
+  assert.equal(decTbl.col("d18_half").toFloat64Array()[0], 0.5);
+  assert.equal(decTbl.col("d17_one").toFloat64Array()[0], 1.0);
+  assert.equal(decTbl.col("d38_one").toFloat64Array()[0], 1.0);
+  assert.equal(decTbl.col("d38_exact").toFloat64Array()[0], 12.5);
+  assert.equal(decTbl.col("d_point_one").toFloat64Array()[0], 0.1);
+  assert.throws(() => decTbl.col("d18_lossy").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-CODEC-LOSSY");
+  assert.equal(decTbl.col("d18_lossy").toFloat64Array({ allowPrecisionLoss: true })[0], 0.5);
+  assert.throws(() => decTbl.col("d38_lossy").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-CODEC-LOSSY");
+  assert.equal(decTbl.col("d38_lossy").toFloat64Array({ allowPrecisionLoss: true })[0], 1.0);
+  assert.throws(() => decTbl.col("d38_big").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-CODEC-LOSSY");
+  assert.equal(decTbl.col("d38_big").toFloat64Array({ allowPrecisionLoss: true })[0], Number("12345678901234567890.123456789012345678"));
 
   // rows() iterator
   const rows = [...tbl.rows()];

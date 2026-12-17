@@ -1282,6 +1282,29 @@ function findDictSegment(segments: readonly DictSegment[], code: number): number
   return lo;
 }
 
+function foldDictValidity(
+  totalLen: number,
+  codes: Int8Array | Int16Array | Int32Array,
+  validity: Uint8Array | undefined,
+  isDictValid: (code: number) => boolean,
+): { readonly validity?: Uint8Array; readonly nullCount: number } {
+  const out = new Uint8Array((totalLen + 7) >> 3);
+  let nulls = 0;
+  for (let r = 0; r < totalLen; r++) {
+    if (!isValidBit(validity, r)) {
+      nulls++;
+      continue;
+    }
+    const code = codes[r]!;
+    if (code < 0 || !isDictValid(code)) {
+      nulls++;
+      continue;
+    }
+    out[r >> 3]! |= 1 << (r & 7);
+  }
+  return nulls === 0 ? { nullCount: 0 } : { validity: out, nullCount: nulls };
+}
+
 function decodeArrowBatches(
   arrowType: any,
   batches: readonly FlBatch[],
@@ -1317,10 +1340,13 @@ function decodeArrowBatches(
       const segs = cachedDict.segments;
       if (segs.length === 1) {
         const dec = segs[0]!.dec;
+        const folded = dec.validity
+          ? foldDictValidity(totalLen, codes, validity, (code) => isValidBit(dec.validity, code))
+          : { validity, nullCount };
         return {
           storage: { kind: "dictionary", codes, dictionary: dec.storage },
-          ...(validity ? { validity } : {}),
-          nullCount,
+          ...(folded.validity ? { validity: folded.validity } : {}),
+          nullCount: folded.nullCount,
           ...(cachedDict.extraBuffers?.length ? { extraBuffers: cachedDict.extraBuffers } : {}),
           readValue: (row) => {
             const code = codes[row]!;
@@ -1330,10 +1356,18 @@ function decodeArrowBatches(
         };
       }
       const seg0End = segs[0]!.end;
+      const hasSegValidity = segs.some((s) => s.dec.validity !== undefined);
+      const folded = hasSegValidity
+        ? foldDictValidity(totalLen, codes, validity, (code) => {
+            const seg = segs[code < seg0End ? 0 : findDictSegment(segs, code)]!;
+            const local = code - seg.start;
+            return !seg.dec.validity || isValidBit(seg.dec.validity, local);
+          })
+        : { validity, nullCount };
       return {
         storage: { kind: "dictionary", codes, dictionary: cachedDict.storage },
-        ...(validity ? { validity } : {}),
-        nullCount,
+        ...(folded.validity ? { validity: folded.validity } : {}),
+        nullCount: folded.nullCount,
         ...(cachedDict.extraBuffers?.length ? { extraBuffers: cachedDict.extraBuffers } : {}),
         readValue: (row) => {
           const code = codes[row]!;
@@ -1365,7 +1399,7 @@ function decodeArrowBatches(
       for (const b of batches) {
         const d = b.dictionary!;
         const src = b.values as Int8Array | Int16Array | Int32Array;
-        for (let i = 0; i < b.length; i++) wideCodes[rowOff + i] = src[i]! + dictOff;
+        for (let i = 0; i < b.length; i++) wideCodes[rowOff + i] = src[i]! < 0 ? -1 : src[i]! + dictOff;
         for (const db of d.data) allDictBatches.push(db);
         rowOff += b.length;
         dictOff += d.length;
@@ -1379,11 +1413,14 @@ function decodeArrowBatches(
     const extra = new Set<ArrayBuffer>();
     if (dictDec.validity) extra.add(dictDec.validity.buffer as ArrayBuffer);
     if (dictDec.extraBuffers) for (const buf of dictDec.extraBuffers) extra.add(buf);
+    const folded = dictDec.validity
+      ? foldDictValidity(totalLen, finalCodes, validity, (code) => isValidBit(dictDec.validity, code))
+      : { validity, nullCount };
 
     return {
       storage: { kind: "dictionary", codes: finalCodes, dictionary: dictDec.storage },
-      ...(validity ? { validity } : {}),
-      nullCount,
+      ...(folded.validity ? { validity: folded.validity } : {}),
+      nullCount: folded.nullCount,
       ...(extra.size ? { extraBuffers: [...extra] } : {}),
       readValue: (row) => {
         const code = finalCodes[row]!;

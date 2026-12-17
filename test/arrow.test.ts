@@ -25,11 +25,13 @@ import { buildConnection } from "../src/connect.ts";
 import {
   ChdfError,
   connect,
+  sql,
   t,
   tableRef,
   wireParams,
 } from "../src/index.ts";
 import { buildCapabilities } from "../src/probe.ts";
+import { DecimalValueImpl, TableImpl } from "../src/result.ts";
 import { decodeRowBinary } from "../src/rowbinary.ts";
 import { bundleEntry, wkGeoJsonStubPlugin } from "../tools/budgets.ts";
 import { asked, built, fixtures } from "../fixtures/index.ts";
@@ -610,12 +612,35 @@ test("arrow live HTTP: connect() uses arrow_uncompressed over direct transport i
   assert.equal(conn.capabilities.codec, "arrow_uncompressed");
 
   const big = await conn.query(
-    (await import("../src/index.ts")).sql`SELECT number AS n, concat('v', toString(number % 7)) AS s FROM numbers(100000)`,
+    sql`SELECT number AS n, concat('v', toString(number % 7)) AS s FROM numbers(100000)`,
   ).collect();
   assert.equal(big.numRows, 100000);
   assert.equal(big.col("n").get(0), 0n);
   assert.equal(big.col("n").get(99999), 99999n);
   assert.equal(big.col("s").get(99999), `v${99999 % 7}`);
+
+  // Live direct transport sets output_format_arrow_low_cardinality_as_dictionary=1 (#524).
+  const lcDec = await conn.query(
+    sql`SELECT
+      toLowCardinality(toInt32(number * 10 - 5)) AS lc_i32,
+      toLowCardinality(toFloat64(number) * 0.5) AS lc_f64,
+      toLowCardinality(if(number % 2 = 0, NULL, toInt64(number * 100))) AS lc_n_i64,
+      toDecimal64(if(number = 0, '0.5', if(number = 1, '-0.5', '0.125')), 18) AS d18_exact,
+      toDecimal128(if(number = 0, '1.0', '12.5'), 18) AS d38_exact,
+      toDecimal128('12345678901234567890.123456789012345678', 18) AS d38_big
+    FROM numbers(3)`,
+  ).collect();
+  assert.equal(lcDec.col("lc_i32").storage.kind, "dictionary");
+  assert.deepEqual(Array.from(lcDec.col("lc_i32").toFloat64Array()), [-5, 5, 15]);
+  assert.deepEqual(Array.from(lcDec.col("lc_f64").toFloat64Array()), [0, 0.5, 1]);
+  const lcNI64 = lcDec.col("lc_n_i64").toFloat64Array();
+  assert.ok(Number.isNaN(lcNI64[0]!));
+  assert.equal(lcNI64[1], 100);
+  assert.ok(Number.isNaN(lcNI64[2]!));
+  assert.deepEqual(Array.from(lcDec.col("d18_exact").toFloat64Array()), [0.5, -0.5, 0.125]);
+  assert.deepEqual(Array.from(lcDec.col("d38_exact").toFloat64Array()), [1, 12.5, 12.5]);
+  assert.throws(() => lcDec.col("d38_big").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-CODEC-LOSSY");
+  assert.equal(lcDec.col("d38_big").toFloat64Array({ allowPrecisionLoss: true })[0], Number("12345678901234567890.123456789012345678"));
 
   const rawArrow = await conn.inline([{ a: 1, b: "hello" }, { a: 2, b: "world" }], { a: t.Int32, b: t.String }).toArrow();
   assert.equal(checkArrowFraming(rawArrow), null);
@@ -1138,3 +1163,293 @@ test("L4, S3 [fixture]: §3.2 bundles stub out @uwdata/wk-geojson cleanly, GeoAr
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("L4, L5 [fixture]: Column.toFloat64Array() converts Arrow dictionary-encoded LowCardinality numerics and high-scale Decimals accurately (#524)", async () => {
+  // 1. Live ClickHouse ArrowStream with output_format_arrow_low_cardinality_as_dictionary=1 across ALL numeric types + Nullables.
+  const lcSql = `
+    SELECT
+      toLowCardinality(toInt8(number * 2 - 4)) AS lc_i8,
+      toLowCardinality(toInt16(number * 10 - 20)) AS lc_i16,
+      toLowCardinality(toInt32(number * 100 - 200)) AS lc_i32,
+      toLowCardinality(toUInt8(number + 1)) AS lc_u8,
+      toLowCardinality(toUInt16(number * 100)) AS lc_u16,
+      toLowCardinality(toUInt32(number * 1000)) AS lc_u32,
+      toLowCardinality(toFloat32(number * 0.5)) AS lc_f32,
+      toLowCardinality(toFloat64(number * 0.25)) AS lc_f64,
+      toLowCardinality(toInt64(number * 1000000)) AS lc_i64,
+      toLowCardinality(toUInt64(number * 2000000)) AS lc_u64,
+      toLowCardinality(toInt128(number * 3 - 5)) AS lc_i128,
+      toLowCardinality(toUInt256(number * 5)) AS lc_u256,
+      toLowCardinality(if(number % 2 = 0, NULL, toInt32(number * 10))) AS lc_n_i32,
+      toLowCardinality(if(number % 2 = 0, NULL, toFloat64(number) * 0.5)) AS lc_n_f64,
+      toLowCardinality(if(number % 2 = 0, NULL, toInt64(number * 100))) AS lc_n_i64,
+      toLowCardinality(if(number % 2 = 0, NULL, toInt128(number * 1000))) AS lc_n_i128,
+      toLowCardinality(concat('s-', toString(number % 3))) AS lc_str
+    FROM numbers(8)
+  `;
+  const rbLc = decodeRowBinary(await runner.queryBytes(lcSql, "RowBinaryWithNamesAndTypes"), META);
+  const arLcBytes = await runner.queryBytes(lcSql, "ArrowStream", {}, {
+    output_format_arrow_compression_method: "none",
+    output_format_arrow_low_cardinality_as_dictionary: "1",
+    max_block_size: "3",
+  });
+  const arLc = decodeArrowStream(arLcBytes, META, rbLc.columns);
+  assert.equal(arLc.numRows, 8);
+
+  for (const name of [
+    "lc_i8", "lc_i16", "lc_i32", "lc_u8", "lc_u16", "lc_u32",
+    "lc_f32", "lc_f64", "lc_i64", "lc_u64", "lc_i128", "lc_u256",
+    "lc_n_i32", "lc_n_f64", "lc_n_i64", "lc_n_i128",
+  ]) {
+    assert.equal(arLc.col(name).storage.kind, "dictionary", `${name} must use Arrow dictionary storage`);
+    const fromArrow = Array.from(arLc.col(name).toFloat64Array());
+    const fromRb = Array.from(rbLc.col(name).toFloat64Array());
+    assert.equal(fromArrow.length, 8, `${name} length`);
+    for (let i = 0; i < 8; i++) {
+      assert.ok(Object.is(fromArrow[i], fromRb[i]), `${name}[${i}]: arrow=${fromArrow[i]} rb=${fromRb[i]}`);
+    }
+  }
+  assert.throws(() => arLc.col("lc_str").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+
+  // Round-trip through Table.toArrow() preserves dictionary numeric toFloat64Array() and NULLs.
+  const rtLc = decodeArrowStream(arLc.toArrow(), META, rbLc.columns);
+  assert.ok(Number.isNaN(rtLc.col("lc_n_i64").toFloat64Array()[0]!));
+  assert.equal(rtLc.col("lc_n_i64").toFloat64Array()[1], 100);
+
+  // Streaming multi-batch decoder (createArrowBatchDecoder) on dictionary-encoded LowCardinality numerics.
+  const dec = createArrowBatchDecoder(META, rbLc.columns);
+  const streamedBatches: Table[] = [];
+  for (let off = 0; off < arLcBytes.byteLength; off += 64) {
+    streamedBatches.push(...dec.push(arLcBytes.subarray(off, Math.min(off + 64, arLcBytes.byteLength))));
+  }
+  dec.finish();
+  assert.ok(streamedBatches.length >= 2);
+  let rowBase = 0;
+  for (const batch of streamedBatches) {
+    const f64 = batch.col("lc_n_i64").toFloat64Array();
+    for (let r = 0; r < batch.numRows; r++, rowBase++) {
+      const expected = rowBase % 2 === 0 ? Number.NaN : rowBase * 100;
+      assert.ok(Object.is(f64[r], expected), `streamed lc_n_i64[${rowBase}]`);
+    }
+  }
+  assert.equal(rowBase, 8);
+
+  // 2. LowCardinality(Int64 / UInt64) > 2^53 enforces E-CODEC-LOSSY without opt-in and converts with allowPrecisionLoss.
+  const lcLossySql = `
+    SELECT
+      toLowCardinality(if(number = 0, toInt64(42), toInt64(9007199254740993))) AS lc_big_i64,
+      toLowCardinality(if(number = 0, toUInt64(7), toUInt64(18446744073709551615))) AS lc_big_u64,
+      toLowCardinality(if(number = 0, NULL, toInt64(9007199254740993))) AS lc_null_big
+    FROM numbers(2)
+  `;
+  const lcLossyTbl = decodeArrowStream(
+    await runner.queryBytes(lcLossySql, "ArrowStream", {}, {
+      output_format_arrow_compression_method: "none",
+      output_format_arrow_low_cardinality_as_dictionary: "1",
+    }),
+    META,
+  );
+  assert.equal(lcLossyTbl.col("lc_big_i64").storage.kind, "dictionary");
+  assert.throws(() => lcLossyTbl.col("lc_big_i64").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-CODEC-LOSSY");
+  assert.throws(() => lcLossyTbl.col("lc_big_u64").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-CODEC-LOSSY");
+  assert.throws(() => lcLossyTbl.col("lc_null_big").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-CODEC-LOSSY");
+  assert.deepEqual(Array.from(lcLossyTbl.col("lc_big_i64").toFloat64Array({ allowPrecisionLoss: true })), [42, 9007199254740992]);
+  assert.equal(lcLossyTbl.col("lc_big_u64").toFloat64Array({ allowPrecisionLoss: true })[0], 7);
+  assert.ok(Number.isFinite(lcLossyTbl.col("lc_big_u64").toFloat64Array({ allowPrecisionLoss: true })[1]!));
+
+  // 3. Dictionary-level validity in Arrow IPC (dict batch contains NULL with >2^53 payload under null slot, outer validity omitted).
+  const { Type, tableToIPC } = await import("@uwdata/flechette");
+  const dictType = {
+    typeId: Type.Dictionary,
+    id: 0,
+    dictionary: { typeId: Type.Int, bitWidth: 64, signed: true },
+    indices: { typeId: Type.Int, bitWidth: 8, signed: true },
+    ordered: false,
+  };
+  const dictIpc = tableToIPC({
+    schema: { fields: [{ name: "v", type: dictType, nullable: true, metadata: null }], metadata: null },
+    children: [{
+      type: dictType,
+      data: [{
+        type: dictType,
+        length: 4,
+        nullCount: 0,
+        validity: new Uint8Array(0),
+        values: new Int8Array([0, 1, 0, 2]),
+        dictionary: {
+          type: dictType.dictionary,
+          data: [{
+            type: dictType.dictionary,
+            length: 3,
+            nullCount: 1,
+            validity: new Uint8Array([0b110]), // index 0 is NULL even though underlying value is > 2^53!
+            values: new BigInt64Array([9007199254740993n, 100n, -50n]),
+          }],
+        },
+      }],
+    }],
+  } as any, { format: "stream" })!;
+  const dictValTbl = decodeArrowStream(dictIpc, META);
+  assert.equal(dictValTbl.col("v").nullCount, 2);
+  assert.deepEqual([0, 1, 2, 3].map((r) => dictValTbl.col("v").get(r)), [null, 100n, null, -50n]);
+  const dictValF64 = dictValTbl.col("v").toFloat64Array();
+  assert.ok(Number.isNaN(dictValF64[0]!));
+  assert.equal(dictValF64[1], 100);
+  assert.ok(Number.isNaN(dictValF64[2]!));
+  assert.equal(dictValF64[3], -50);
+  const dictValRt = decodeArrowStream(dictValTbl.toArrow(), META);
+  assert.equal(dictValRt.col("v").nullCount, 2);
+  assert.ok(Number.isNaN(dictValRt.col("v").toFloat64Array()[0]!));
+  assert.equal(dictValRt.col("v").toFloat64Array()[1], 100);
+
+  // Streaming createArrowBatchDecoder with dictionary-level nulls too.
+  const dictStreamDec = createArrowBatchDecoder(META);
+  const dictStreamTables = dictStreamDec.push(dictIpc);
+  dictStreamDec.finish();
+  assert.equal(dictStreamTables.length, 1);
+  assert.equal(dictStreamTables[0]!.col("v").nullCount, 2);
+  assert.ok(Number.isNaN(dictStreamTables[0]!.col("v").toFloat64Array()[0]!));
+  assert.equal(dictStreamTables[0]!.col("v").toFloat64Array()[3], -50);
+
+  // 4. High-scale Decimals across both ArrowStream (wide Decimal128/256) and RowBinary (Decimal64/128/256).
+  const decSql = `
+    SELECT
+      toDecimal64('0.5', 18) AS d18_half,
+      toDecimal64('-0.5', 18) AS d18_neg_half,
+      toDecimal64('0.0', 18) AS d18_zero,
+      toDecimal64('0.500000000000000001', 18) AS d18_lossy,
+      toDecimal64('-0.500000000000000001', 18) AS d18_neg_lossy,
+      toDecimal64('1.0', 17) AS d17_one,
+      toDecimal64('-1.0', 17) AS d17_neg_one,
+      toDecimal64('1.00000000000000001', 17) AS d17_lossy,
+      toDecimal64('0.5', 8) AS d18_s8_half,
+      toDecimal64('0.10', 2) AS d18_point_one,
+      toDecimal128('1.0', 18) AS d38_one,
+      toDecimal128('1.000000000000000001', 18) AS d38_one_lossy,
+      toDecimal128('12.5', 18) AS d38_exact,
+      toDecimal128('-12.5', 18) AS d38_neg_exact,
+      toDecimal128('9007199254740991.0', 18) AS d38_max_safe,
+      toDecimal128('9007199254740993.0', 18) AS d38_past_safe,
+      toDecimal128('12345678901234567890.123456789012345678', 18) AS d38_big,
+      toDecimal256('0.000000000000000000000000000001', 30) AS d76_tiny,
+      toDecimal256('123.45', 30) AS d76_exact,
+      if(number = 0, CAST(NULL AS Nullable(Decimal(18, 18))), toDecimal64('0.5', 18)) AS d18_null
+    FROM numbers(2)
+  `;
+  const rbDec = decodeRowBinary(await runner.queryBytes(decSql, "RowBinaryWithNamesAndTypes"), META);
+  const arDec = decodeArrowStream(
+    await runner.queryBytes(decSql, "ArrowStream", {}, { output_format_arrow_compression_method: "none" }),
+    META,
+  );
+  for (const tbl of [rbDec, arDec]) {
+    assert.equal(tbl.col("d18_half").toFloat64Array()[0], 0.5);
+    assert.equal(tbl.col("d18_neg_half").toFloat64Array()[0], -0.5);
+    assert.equal(tbl.col("d18_zero").toFloat64Array()[0], 0);
+    assert.equal(tbl.col("d17_one").toFloat64Array()[0], 1);
+    assert.equal(tbl.col("d17_neg_one").toFloat64Array()[0], -1);
+    assert.equal(tbl.col("d18_s8_half").toFloat64Array()[0], 0.5);
+    assert.equal(tbl.col("d18_point_one").toFloat64Array()[0], 0.1);
+    assert.equal(tbl.col("d38_one").toFloat64Array()[0], 1);
+    assert.equal(tbl.col("d38_exact").toFloat64Array()[0], 12.5);
+    assert.equal(tbl.col("d38_neg_exact").toFloat64Array()[0], -12.5);
+    assert.equal(tbl.col("d38_max_safe").toFloat64Array()[0], 9007199254740991);
+    assert.equal(tbl.col("d76_tiny").toFloat64Array()[0], 1e-30);
+    assert.equal(tbl.col("d76_exact").toFloat64Array()[0], 123.45);
+    const nullDec = tbl.col("d18_null").toFloat64Array();
+    assert.ok(Number.isNaN(nullDec[0]!));
+    assert.equal(nullDec[1], 0.5);
+
+    for (const lossyCol of ["d18_lossy", "d18_neg_lossy", "d17_lossy", "d38_one_lossy", "d38_past_safe", "d38_big"]) {
+      assert.throws(() => tbl.col(lossyCol).toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-CODEC-LOSSY", lossyCol);
+    }
+    assert.equal(tbl.col("d18_lossy").toFloat64Array({ allowPrecisionLoss: true })[0], 0.5);
+    assert.equal(tbl.col("d18_neg_lossy").toFloat64Array({ allowPrecisionLoss: true })[0], -0.5);
+    assert.equal(tbl.col("d17_lossy").toFloat64Array({ allowPrecisionLoss: true })[0], 1);
+    assert.equal(tbl.col("d38_one_lossy").toFloat64Array({ allowPrecisionLoss: true })[0], 1);
+    assert.equal(tbl.col("d38_past_safe").toFloat64Array({ allowPrecisionLoss: true })[0], 9007199254740992);
+    assert.equal(tbl.col("d38_big").toFloat64Array({ allowPrecisionLoss: true })[0], Number("12345678901234567890.123456789012345678"));
+  }
+
+  // 5. Direct unit tests for nested dictionaries, -1 sentinel codes, dictionary-backed Decimals, SimpleAggregateFunction, non-numeric storage, and scale > 308.
+  const unitTbl = new TableImpl(3, [
+    {
+      info: { name: "nested_dict", typeText: "LowCardinality(Int32)", dtype: { kind: "lowCardinality", inner: { kind: "int", bits: 32, signed: true } } },
+      length: 3,
+      nullCount: 0,
+      storage: {
+        kind: "dictionary",
+        codes: new Int8Array([1, -1, 0]),
+        dictionary: {
+          kind: "dictionary",
+          codes: new Int16Array([2, 0]),
+          dictionary: { kind: "int32", values: new Int32Array([10, 20, 30]) },
+        },
+      },
+      readValue: () => 0,
+    },
+    {
+      info: { name: "dict_dec", typeText: "LowCardinality(Decimal(18, 18))", dtype: { kind: "lowCardinality", inner: { kind: "decimal", precision: 18, scale: 18 } } },
+      length: 2,
+      nullCount: 0,
+      storage: {
+        kind: "dictionary",
+        codes: new Int8Array([0, 1]),
+        dictionary: { kind: "int64", values: new BigInt64Array([1_000_000_000_000_000_000n, 1_000_000_000_000_000_001n]) },
+      },
+      readValue: (r) => new DecimalValueImpl(r === 0 ? 1_000_000_000_000_000_000n : 1_000_000_000_000_000_001n, 18),
+    },
+    {
+      info: {
+        name: "saf_lc",
+        typeText: "SimpleAggregateFunction(anyLast, LowCardinality(Nullable(Int64)))",
+        dtype: { kind: "simpleAggregateFunction", fn: "anyLast", inner: { kind: "lowCardinality", inner: { kind: "nullable", inner: { kind: "int", bits: 64, signed: true } } } },
+      },
+      length: 3,
+      nullCount: 1,
+      validity: new Uint8Array([0b101]),
+      storage: { kind: "dictionary", codes: new Int8Array([0, -1, 1]), dictionary: { kind: "int64", values: new BigInt64Array([-7n, 99n]) } },
+      readValue: (r) => (r === 0 ? -7n : r === 2 ? 99n : null),
+    },
+    {
+      info: { name: "bad_dict", typeText: "LowCardinality(Int32)", dtype: { kind: "lowCardinality", inner: { kind: "int", bits: 32, signed: true } } },
+      length: 1,
+      nullCount: 0,
+      storage: { kind: "dictionary", codes: new Int8Array([0]), dictionary: { kind: "utf8", offsets: new Int32Array([0, 1]), bytes: new Uint8Array([65]) } },
+      readValue: () => 0,
+    },
+    {
+      info: { name: "huge_scale", typeText: "Decimal(400, 310)", dtype: { kind: "decimal", precision: 400, scale: 310 } },
+      length: 2,
+      nullCount: 0,
+      storage: {
+        kind: "wide",
+        limbs: (() => {
+          const out = new BigUint64Array(8);
+          out[0] = 10n; // 10 * 10^-310 = 1e-309 (subnormal; 10 ** 310 would overflow to Infinity)
+          out[4] = 0n;
+          return out;
+        })(),
+        limbsPerValue: 4,
+        signed: true,
+      },
+      readValue: () => new DecimalValueImpl(10n, 310),
+    },
+  ], META);
+
+  const nestedF64 = unitTbl.col("nested_dict").toFloat64Array();
+  assert.equal(nestedF64[0], 10);
+  assert.ok(Number.isNaN(nestedF64[1]!));
+  assert.equal(nestedF64[2], 30);
+
+  assert.throws(() => unitTbl.col("dict_dec").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-CODEC-LOSSY");
+  assert.deepEqual(Array.from(unitTbl.col("dict_dec").toFloat64Array({ allowPrecisionLoss: true })), [1, 1]);
+
+  const safF64 = unitTbl.col("saf_lc").toFloat64Array();
+  assert.equal(safF64[0], -7);
+  assert.ok(Number.isNaN(safF64[1]!));
+  assert.equal(safF64[2], 99);
+
+  assert.throws(() => unitTbl.col("bad_dict").toFloat64Array(), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+  assert.deepEqual(Array.from(unitTbl.col("huge_scale").toFloat64Array()), [1e-309, 0]);
+});
+
