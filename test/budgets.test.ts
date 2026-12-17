@@ -98,10 +98,10 @@ test("budgets §3.2: typical core and all subpath entry points enforce ±10% siz
     delete unmeasured[id];
     assert.match(verdict(stated, unmeasured).problems.join("\n"), new RegExp(`^${esc}: listed in BUDGETS\\.md but not measured by any gate`));
   }
-  // Core, guide, and pack single-fn ceilings change only via explicit decision records (decisions 0032, 0043, 0056, 0074, 0084, 0095, 0112, 0144, 0145).
+  // Core, guide, and pack single-fn ceilings change only via explicit decision records (decisions 0032, 0043, 0056, 0074, 0084, 0095, 0112, 0144, 0145, 0162).
   assert.deepEqual(at("core.gzip.max"), { id: "core.gzip.max", pinned: 512_000, margin: "ceiling" });
-  assert.deepEqual(at("guide.gzip.max"), { id: "guide.gzip.max", pinned: 35_000, margin: "ceiling" });
-  assert.deepEqual(at("packs.qf.single.gzip.max"), { id: "packs.qf.single.gzip.max", pinned: 25_000, margin: "ceiling" });
+  assert.deepEqual(at("guide.gzip.max"), { id: "guide.gzip.max", pinned: 64_000, margin: "ceiling" });
+  assert.deepEqual(at("packs.qf.single.gzip.max"), { id: "packs.qf.single.gzip.max", pinned: 40_000, margin: "ceiling" });
 });
 
 test("budgets §3.2: measureSize() bundles every entry point uniformly and sets ceiling keys", async () => {
