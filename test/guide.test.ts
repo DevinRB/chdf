@@ -61,7 +61,7 @@ test("§3.2: guide() documents every verb in verbs.json with schema, order, expl
 test("§3.2: guide() documents every built-in signature in functions.json by receiver type with explanation (decisions/0037, 0100)", () => {
   const { functions } = file<FunctionsFile>("functions.json");
   const docsFile = file<DocsFile>("docs.json");
-  assert.equal(Object.keys(functions).length, 78);
+  assert.equal(Object.keys(functions).length, 79);
   const section = under("Built-ins");
   const signatures = Object.values(functions).flat();
   assert.equal(section.filter((line) => line && !line.startsWith("name(")).length, signatures.length);
@@ -106,7 +106,7 @@ test("§3.2: guide() lists every law and semantic rule verbatim from LAWS.md", (
 
 test("§3.2: guide() documents every error and advisory code in errors.json with trigger and fix", () => {
   const { codes } = file<ErrorsFile>("errors.json");
-  assert.equal(Object.keys(codes).length, 43);
+  assert.equal(Object.keys(codes).length, 44);
   for (const [code, entry] of Object.entries(codes)) {
     const line = under("Codes").find((l) => l.startsWith(`${code}. `));
     assert.ok(line?.includes(entry.when) && line.endsWith(` Fix: ${entry.fix}`), `${code}: ${line}`);
