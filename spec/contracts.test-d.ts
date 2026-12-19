@@ -72,6 +72,9 @@ import {
   type AnyFrame,
   type AnyTable,
   type Auth,
+  type CacheHandle,
+  type CacheInvalidationFilter,
+  type CacheStats,
   type CatalogSnapshot,
   type CausalCertificate,
   type CausalCheckOptions,
@@ -80,6 +83,7 @@ import {
   type ColType,
   type Column,
   type CompiledQuery,
+  type Connection,
   type ConnectOptions,
   type CountCol,
   type DateValue,
@@ -119,6 +123,7 @@ import {
   type ProjectionInfo,
   type QueryEvent,
   type QueryEventType,
+  type QueryOperation,
   type QuerySummary,
   type RefreshMeta,
   type RequestPolicy,
@@ -129,6 +134,7 @@ import {
   type TableSummary,
   type Schema,
   type SealedCall,
+  type SealedClient,
   type SealedClientOptions,
   type SealedHandlerAuditEvent,
   type SealedHandlerOptions,
@@ -2757,3 +2763,71 @@ void lpNowHead;
 void lpNowShow;
 void lpNowDesc;
 
+// ---- Issue #536: cache control, rich QueryEvent, OTel traceparent, retryOn, Arrow compression ----
+
+const c536Conn = null as unknown as Connection;
+const c536Stats: CacheStats = c536Conn.cache.stats();
+const c536InvCount: number = c536Conn.cache.invalidate({ planHash: "abc", alias: "db.t" });
+c536Conn.cache.clear();
+
+const c536Sealed = null as unknown as SealedClient;
+const c536SealedCache: CacheHandle = c536Sealed.cache;
+const c536SealedInv: number = c536SealedCache.invalidate({ alias: "q" });
+
+const c536ExecBypass: ExecOptions = {
+  cache: "bypass",
+  retry: {
+    maxAttempts: 2,
+    retryOn: (err, attempt) => err.code === "E-STREAM-TRUNCATED" && attempt < 2,
+  },
+};
+const c536ExecRefresh: ExecOptions = { cache: "refresh", retry: false };
+const c536ExecFalse: ExecOptions = { cache: false, retry: true };
+// @ts-expect-error invalid cache mode
+const c536BadCache: ExecOptions = { cache: "always" };
+
+const c536ConnectOpts: ConnectOptions = {
+  url: "https://ch.example.com:8443",
+  traceparent: () => "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+  arrowCompression: "auto",
+};
+// @ts-expect-error invalid arrowCompression method
+const c536BadComp: ConnectOptions = { url: "https://ch.example.com:8443", arrowCompression: "gzip" };
+
+const c536EventOp: QueryOperation = "check";
+const c536Event: QueryEvent = {
+  type: "end",
+  queryId: "q-1",
+  operation: c536EventOp,
+  cache: "memory",
+  codec: "arrow_zstd_worker",
+  elapsedMs: 12,
+  headersMs: 3,
+  bodyMs: 5,
+  decodeMs: 4,
+};
+const c536WarnType: QueryEventType = "warning";
+const c536WarnEvent: QueryEvent = {
+  type: c536WarnType,
+  queryId: "",
+  elapsedMs: 0,
+  message: "OPFS disabled",
+};
+
+const c536Filter: CacheInvalidationFilter = { planHash: "p1" };
+
+export {
+  c536Stats,
+  c536InvCount,
+  c536SealedCache,
+  c536SealedInv,
+  c536ExecBypass,
+  c536ExecRefresh,
+  c536ExecFalse,
+  c536BadCache,
+  c536ConnectOpts,
+  c536BadComp,
+  c536Event,
+  c536WarnEvent,
+  c536Filter,
+};

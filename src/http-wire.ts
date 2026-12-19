@@ -1,7 +1,7 @@
 // Shared zero-dependency HTTP wire resilience helpers (§9.4, decisions 0134 & 0135).
 // Imported by both `src/transport.ts` and `src/sealed.ts` with zero compiler, Arrow, or Node imports.
 
-import type { FixedDurationInput, GuardMode, NodePath, QueryBudget, QueryEvent, QuerySummary, SourceMapEntry } from "../spec/contracts.ts";
+import type { CacheInvalidationFilter, FixedDurationInput, GuardMode, NodePath, QueryBudget, QueryEvent, QuerySummary, RetryOptions, SourceMapEntry } from "../spec/contracts.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { given } from "./takes.ts";
 
@@ -105,7 +105,8 @@ export function getRequestLimits(req: object): RequestResultLimits | undefined {
 export interface TransportRequestObserver {
   readonly onAttempt?: (info: { readonly queryId: string; readonly attempt: number }) => void;
   readonly onRetry?: (info: { readonly queryId: string; readonly attempt: number; readonly delayMs: number; readonly httpStatus?: number; readonly error?: unknown }) => void;
-  readonly onHeaders?: (info: { readonly queryId: string; readonly attempt: number; readonly httpStatus: number; readonly summary?: QuerySummary }) => void;
+  readonly onHeaders?: (info: { readonly queryId: string; readonly attempt: number; readonly httpStatus: number; readonly summary?: QuerySummary; readonly headersMs?: number; readonly codec?: string }) => void;
+  readonly onBodyTiming?: (info: { readonly bodyMs: number }) => void;
 }
 
 const requestObservers = new WeakMap<object, TransportRequestObserver>();
@@ -177,6 +178,7 @@ export interface ResolvedRetryOptions {
   readonly maxAttempts: number;
   readonly baseDelayMs: number;
   readonly maxDelayMs: number;
+  readonly retryOn?: (error: ChdfError, attempt: number) => boolean;
 }
 
 export const DEFAULT_RETRY: ResolvedRetryOptions = Object.freeze({
@@ -187,11 +189,11 @@ export const DEFAULT_RETRY: ResolvedRetryOptions = Object.freeze({
 
 export const RETRYABLE_HTTP_STATUS = new Set([429, 502, 503, 504]);
 
-/** Validate `retry?: boolean | RetryOptions` strictly (decision 0134). */
+/** Validate `retry?: boolean | RetryOptions` strictly (decisions 0134, 0174). */
 export function validateRetryOptions(raw: unknown): ResolvedRetryOptions {
   if (raw === undefined || raw === true) return DEFAULT_RETRY;
   if (raw === false) return Object.freeze({ maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 });
-  const obj = given(raw, "retry", "maxAttempts", "baseDelayMs", "maxDelayMs");
+  const obj = given(raw, "retry", "maxAttempts", "baseDelayMs", "maxDelayMs", "retryOn");
   const maxAttempts = obj["maxAttempts"] === undefined ? DEFAULT_RETRY.maxAttempts : obj["maxAttempts"];
   if (typeof maxAttempts !== "number" || !Number.isSafeInteger(maxAttempts) || maxAttempts < 1) {
     fail("E-TYPE", `retry.maxAttempts must be a positive integer, got ${String(maxAttempts)}.`);
@@ -204,7 +206,30 @@ export function validateRetryOptions(raw: unknown): ResolvedRetryOptions {
   if (typeof maxDelayMs !== "number" || !Number.isSafeInteger(maxDelayMs) || maxDelayMs < 0) {
     fail("E-TYPE", `retry.maxDelayMs must be a non-negative integer, got ${String(maxDelayMs)}.`);
   }
-  return Object.freeze({ maxAttempts, baseDelayMs, maxDelayMs });
+  const retryOn = obj["retryOn"];
+  if (retryOn !== undefined && typeof retryOn !== "function") {
+    fail("E-TYPE", `retry.retryOn must be a function, got ${typeof retryOn}.`);
+  }
+  return Object.freeze({
+    maxAttempts,
+    baseDelayMs,
+    maxDelayMs,
+    ...(retryOn ? { retryOn: retryOn as (error: ChdfError, attempt: number) => boolean } : {}),
+  });
+}
+
+/** Merge optional per-query `ExecOptions.retry` over a connection/transport default policy. */
+export function resolveRetryOptions(override: boolean | RetryOptions | undefined, fallback: ResolvedRetryOptions): ResolvedRetryOptions {
+  if (override === undefined) return fallback;
+  return validateRetryOptions(override);
+}
+
+/** Determine whether `error` qualifies for another retry after 1-based `attempt`. */
+export function shouldRetryError(cfg: ResolvedRetryOptions, error: unknown, attempt: number): boolean {
+  if (attempt >= cfg.maxAttempts) return false;
+  if (!(error instanceof ChdfError) || !error.retryable) return false;
+  if (cfg.retryOn) return Boolean(cfg.retryOn(error, attempt));
+  return true;
 }
 
 const FIXED_UNIT_NS: Readonly<Record<string, bigint>> = {
@@ -621,4 +646,154 @@ export function readChunkWithIdleTimeout(
       },
     );
   });
+}
+
+export type CacheMode = "default" | "bypass" | "refresh" | false;
+export type ArrowCompressionMode = "auto" | "zstd" | "lz4" | "none";
+
+/** Validate per-query `ExecOptions.cache` mode cleanly. */
+export function validateCacheMode(raw: unknown): CacheMode {
+  if (raw === undefined || raw === "default") return "default";
+  if (raw === false || raw === "bypass" || raw === "refresh") return raw;
+  fail("E-TYPE", `cache must be "default", "bypass", "refresh", or false, got ${JSON.stringify(raw)}.`);
+}
+
+/** Validate `arrowCompression` negotiation preference cleanly. */
+export function validateArrowCompression(raw: unknown): ArrowCompressionMode {
+  if (raw === undefined) return "none";
+  if (raw === "auto" || raw === "zstd" || raw === "lz4" || raw === "none") return raw;
+  fail("E-TYPE", `arrowCompression must be "auto", "zstd", "lz4", or "none", got ${JSON.stringify(raw)}.`);
+}
+
+/** Validate `ConnectOptions.traceparent?: string | (() => string | undefined)` cleanly (L8, L10). */
+export function validateTraceparentHook(raw: unknown): string | (() => string | undefined) | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw === "string") return validateTraceparent(raw);
+  if (typeof raw === "function") return raw as () => string | undefined;
+  fail("E-TYPE", `traceparent must be a valid W3C traceparent string or factory function, got ${typeof raw}.`);
+}
+
+/** Resolve active request `traceparent` header with per-query override taking precedence over connection hook. */
+export function resolveTraceparentValue(
+  hook: string | (() => string | undefined) | undefined,
+  override: unknown,
+): string | undefined {
+  if (override !== undefined) return validateTraceparent(override);
+  if (hook === undefined) return undefined;
+  if (typeof hook === "string") return hook;
+  const produced = hook();
+  if (produced === undefined) return undefined;
+  return validateTraceparent(produced);
+}
+
+/** Validate `CacheHandle.invalidate(predicate?)` options strictly (E-TYPE). */
+export function validateInvalidationFilter(raw: unknown): CacheInvalidationFilter {
+  if (raw === undefined) return {};
+  const obj = given(raw, "cache.invalidate", "planHash", "alias");
+  const planHash = obj["planHash"];
+  if (planHash !== undefined && typeof planHash !== "string") {
+    fail("E-TYPE", `cache.invalidate({ planHash }) expects a string, got ${typeof planHash}.`);
+  }
+  const alias = obj["alias"];
+  if (alias !== undefined && typeof alias !== "string") {
+    fail("E-TYPE", `cache.invalidate({ alias }) expects a string, got ${typeof alias}.`);
+  }
+  return {
+    ...(planHash !== undefined ? { planHash } : {}),
+    ...(alias !== undefined ? { alias } : {}),
+  };
+}
+
+/** Pure synchronous 64-bit dual-FNV-1a digest for non-cryptographic cache scoping without leaking secrets. */
+export function hashStringHex(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch & 0xff;
+    h1 = Math.imul(h1, 0x01000193);
+    h1 ^= ch >>> 8;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch ^ ((i & 0xff) + 1);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
+}
+
+export interface CacheEntryTags {
+  readonly planHash?: string;
+  readonly aliases?: readonly string[];
+}
+
+interface BoundedEntry<V> {
+  readonly value: V;
+  readonly expiresAt: number;
+  readonly planHash?: string;
+  readonly aliases?: readonly string[];
+}
+
+/**
+ * Bounded LRU + TTL map accepting explicit `nowMs` from async callers (preserving L10 purity).
+ */
+export class BoundedLruTtlMap<V> {
+  readonly #entries = new Map<string, BoundedEntry<V>>();
+  readonly #maxEntries: number;
+  readonly #defaultTtlMs: number;
+
+  constructor(maxEntries: number, defaultTtlMs: number) {
+    this.#maxEntries = Math.max(0, maxEntries);
+    this.#defaultTtlMs = Math.max(0, defaultTtlMs);
+  }
+
+  get size(): number {
+    return this.#entries.size;
+  }
+
+  get(key: string, nowMs: number): V | undefined {
+    const entry = this.#entries.get(key);
+    if (!entry) return undefined;
+    if (nowMs >= entry.expiresAt) {
+      this.#entries.delete(key);
+      return undefined;
+    }
+    this.#entries.delete(key);
+    this.#entries.set(key, entry);
+    return entry.value;
+  }
+
+  set(key: string, value: V, nowMs: number, tags?: CacheEntryTags, ttlMs = this.#defaultTtlMs): void {
+    if (this.#maxEntries <= 0 || ttlMs <= 0) return;
+    if (this.#entries.has(key)) this.#entries.delete(key);
+    while (this.#entries.size >= this.#maxEntries) {
+      const oldest = this.#entries.keys().next();
+      if (oldest.done) break;
+      this.#entries.delete(oldest.value);
+    }
+    this.#entries.set(key, {
+      value,
+      expiresAt: nowMs + ttlMs,
+      ...(tags?.planHash !== undefined ? { planHash: tags.planHash } : {}),
+      ...(tags?.aliases && tags.aliases.length ? { aliases: tags.aliases } : {}),
+    });
+  }
+
+  invalidate(predicate: CacheInvalidationFilter = {}): number {
+    if (predicate.planHash === undefined && predicate.alias === undefined) {
+      const count = this.#entries.size;
+      this.#entries.clear();
+      return count;
+    }
+    let removed = 0;
+    for (const [k, entry] of [...this.#entries.entries()]) {
+      if (predicate.planHash !== undefined && entry.planHash !== predicate.planHash) continue;
+      if (predicate.alias !== undefined && (!entry.aliases || !entry.aliases.includes(predicate.alias))) continue;
+      this.#entries.delete(k);
+      removed++;
+    }
+    return removed;
+  }
+
+  clear(): void {
+    this.#entries.clear();
+  }
 }

@@ -2,11 +2,12 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { CatalogSnapshot, QueryEvent, QueryProgress, Transport } from "../spec/contracts.ts";
+import type { CatalogSnapshot, Codec, QueryEvent, QueryProgress, Transport } from "../spec/contracts.ts";
+import { Engine } from "../dogfood/engine.ts";
 import { encodeArrowStream } from "../src/arrow.ts";
 import { versionOf } from "../src/catalog.ts";
 import { buildConnection } from "../src/connect.ts";
-import { ChdfError, connect, fn, param, t, tableRef } from "../src/index.ts";
+import { ChdfError, connect, fn, law, param, t, tableRef } from "../src/index.ts";
 import { readChunkWithIdleTimeout, randomQueryId } from "../src/http-wire.ts";
 import { PROBE_SQL, buildCapabilities, buildDoctorReport, defaultCapabilities } from "../src/probe.ts";
 import { decodeRowBinary } from "../src/rowbinary.ts";
@@ -2295,6 +2296,408 @@ test("L5, L8, L10, L12 [fixture]: ConnectOptions.database, HTTP session params, 
         }),
       (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
     );
+  }
+});
+
+test("L8, L10 [fixture]: QueryEvent emits operation/cache/codec/phase timings, fires on values/describe hits and runChecks, and supports traceparent factory (§9.2)", async () => {
+  // 1. Mock HTTP transport verifies traceparent factory invocation, ExecOptions.traceparent override, L8 factory rejection, and HTTP phase timings + codec.
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const settings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["framing_output_format", "none", 1],
+    ["enable_http_compression", "0", 0],
+    ["http_wait_end_of_query", "1", 0],
+    ["output_format_arrow_compression_method", "none", 0],
+  ];
+  const baseMock = createMockClickHouseFetch(settings);
+  const seenTraceparents: string[] = [];
+  let tpSeq = 0;
+  const httpEvents: QueryEvent[] = [];
+
+  const recordingFetch: typeof globalThis.fetch = async (input, init) => {
+    const hdrs = init?.headers as Record<string, string> | undefined;
+    if (hdrs?.["traceparent"]) seenTraceparents.push(hdrs["traceparent"]);
+    return baseMock.mockFetch(input, init);
+  };
+
+  const httpConn = await connect({
+    url: "https://ch.example.invalid:8443",
+    retry: false,
+    fetch: recordingFetch,
+    traceparent: () => `00-${"a".repeat(32)}-${(++tpSeq).toString(16).padStart(16, "0")}-01`,
+    onEvent: (ev) => httpEvents.push(ev),
+  });
+  try {
+    const beforeTpCount = seenTraceparents.length;
+    await httpConn.attach(tbl.select("n")).collect();
+    await httpConn.attach(tbl.select("n")).collect();
+    const overrideTp = `00-${"c".repeat(32)}-1111222233334444-01`;
+    await httpConn.attach(tbl.select("n")).collect({ traceparent: overrideTp });
+
+    const queryTps = seenTraceparents.slice(beforeTpCount);
+    assert.equal(queryTps.length, 3);
+    assert.equal(queryTps[0], `00-${"a".repeat(32)}-0000000000000001-01`);
+    assert.equal(queryTps[1], `00-${"a".repeat(32)}-0000000000000002-01`);
+    assert.equal(queryTps[2], overrideTp);
+
+    const ends = httpEvents.filter((e) => e.type === "end");
+    assert.equal(ends.length, 3);
+    for (const end of ends) {
+      assert.equal(end.operation, "collect");
+      assert.equal(end.cache, "none");
+      assert.equal(end.codec, "arrow_uncompressed");
+      assert.equal(typeof end.headersMs, "number");
+      assert.equal(typeof end.bodyMs, "number");
+      assert.equal(typeof end.decodeMs, "number");
+      assert.ok((end.headersMs ?? -1) >= 0 && (end.bodyMs ?? -1) >= 0 && (end.decodeMs ?? -1) >= 0);
+    }
+  } finally {
+    await httpConn.disconnect();
+  }
+
+  // Invalid dynamic traceparent fails L8 before issuing any HTTP fetch.
+  let badTpFetched = false;
+  const badTpConn = await connect({
+    url: "https://ch.example.invalid:8443",
+    retry: false,
+    traceparent: () => "NOT-A-VALID-TRACEPARENT",
+    fetch: async (input, init) => {
+      const body = typeof init?.body === "string" ? init.body : "";
+      if (!body.includes("system.") && !body.includes("currentDatabase()")) badTpFetched = true;
+      return baseMock.mockFetch(input, init);
+    },
+  });
+  await assert.rejects(
+    () => badTpConn.attach(tbl.select("n")).collect(),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.equal(badTpFetched, false);
+  await badTpConn.disconnect();
+
+  // 2. Real Engine execution verifies operation across schema/explain/estimate/describe/values/check/collect/stream + cache-hit events.
+  const engine = new Engine({ profile: {}, reset: true });
+  engine.exec("CREATE DATABASE IF NOT EXISTS obs_db");
+  engine.exec("CREATE TABLE obs_db.events (id Int32, tag String) ENGINE = MergeTree() ORDER BY id");
+  engine.exec("INSERT INTO obs_db.events VALUES (1, 'alpha'), (2, 'beta')");
+
+  const opsEvents: QueryEvent[] = [];
+  const engConn = await connect({
+    url: "http://obs-test.invalid",
+    transport: engine.transport(),
+    databases: ["obs_db"],
+    onEvent: (ev) => opsEvents.push(ev),
+  });
+  try {
+    const f = engConn.db["obs_db"]!["events"]!;
+    await f.schema();
+    await f.explain();
+    await f.estimate();
+    const cf = f.cached("60s");
+    await cf.describe();
+    await cf.describe();
+    await cf.values("tag");
+    await cf.values("tag");
+    await f.expect(law.unique("id"), { check: true }).collect();
+    for await (const _batch of f.sortBy("id").stream()) { /* drain */ }
+
+    const endOps = opsEvents.filter((e) => e.type === "end");
+    const hasOp = (op: QueryEvent["operation"], cache?: QueryEvent["cache"]) =>
+      endOps.some((e) => e.operation === op && (cache === undefined || e.cache === cache));
+
+    assert.ok(hasOp("schema", "none"), "expected operation='schema'");
+    assert.ok(hasOp("explain", "none"), "expected operation='explain'");
+    assert.ok(hasOp("estimate", "none"), "expected operation='estimate'");
+    assert.ok(hasOp("describe", "none"), "expected operation='describe' miss");
+    assert.ok(hasOp("describe", "memory"), "expected operation='describe' cache hit onEvent");
+    assert.ok(hasOp("values", "none"), "expected operation='values' miss");
+    assert.ok(hasOp("values", "memory"), "expected operation='values' cache hit onEvent");
+    assert.ok(hasOp("check"), "expected operation='check' for runChecks");
+    assert.ok(hasOp("collect", "none"), "expected operation='collect'");
+    assert.ok(hasOp("stream", "none"), "expected operation='stream'");
+  } finally {
+    await engConn.disconnect();
+  }
+});
+
+test("L9 [fixture]: ExecOptions.retry, RetryOptions.retryOn, and buffered small mid-body E-STREAM-TRUNCATED retry across DirectTransport (§9.2)", async () => {
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const settings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["framing_output_format", "none", 1],
+    ["enable_http_compression", "0", 0],
+    ["http_wait_end_of_query", "1", 0],
+  ];
+  const baseMock = createMockClickHouseFetch(settings);
+  const fullArrow = encodeArrowStream(
+    decodeRowBinary(encodeSingleUInt32Payload("n", 42), {
+      queryId: "mock",
+      planHash: "",
+      complete: true,
+      order: "arbitrary",
+      approximate: [],
+      cache: "none",
+      advice: [],
+      ledger: { laws: [], entries: [] },
+    }),
+  );
+  // Strip the ArrowStream EOS trailer (last 8 bytes) to trigger E-STREAM-TRUNCATED after HTTP 200 headers.
+  const truncatedArrow = fullArrow.subarray(0, fullArrow.length - 8);
+
+  // 1. ExecOptions.retry: false overrides connection-level retry on transient 503.
+  let queryCalls = 0;
+  const connNoRetry = await connect({
+    url: "https://ch.example.invalid:8443",
+    retry: { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 2 },
+    fetch: async (input, init) => {
+      const sql = typeof init?.body === "string" ? init.body : "";
+      if (sql.includes("system.") || sql.includes("currentDatabase()")) return baseMock.mockFetch(input, init);
+      queryCalls++;
+      return new Response("busy", { status: 503 });
+    },
+  });
+  await assert.rejects(
+    () => connNoRetry.attach(tbl.select("n")).collect({ retry: false }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-SERVER" && e.httpStatus === 503,
+  );
+  assert.equal(queryCalls, 1, "ExecOptions.retry: false must disable connection-level retries");
+  await connNoRetry.disconnect();
+
+  // 2. Buffered small: true retries mid-body E-STREAM-TRUNCATED and invokes RetryOptions.retryOn(err, attempt).
+  let bodyAttempt = 0;
+  const retryOnLog: [string, number][] = [];
+  const events: QueryEvent[] = [];
+  const connMidRetry = await connect({
+    url: "https://ch.example.invalid:8443",
+    retry: { maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 },
+    onEvent: (ev) => events.push(ev),
+    fetch: async (input, init) => {
+      const sql = typeof init?.body === "string" ? init.body : "";
+      if (sql.includes("system.") || sql.includes("currentDatabase()")) return baseMock.mockFetch(input, init);
+      bodyAttempt++;
+      const payload = bodyAttempt === 1 ? truncatedArrow : fullArrow;
+      return new Response(Buffer.from(payload), {
+        status: 200,
+        headers: {
+          "x-clickhouse-query-id": new URL(String(input)).searchParams.get("query_id") ?? "q-mid",
+          "x-clickhouse-summary": '{"read_rows":"1","result_rows":"1","elapsed_ns":"1000"}',
+        },
+      });
+    },
+  });
+  const okTbl = await connMidRetry.attach(tbl.select("n")).head(1, {
+    retry: {
+      maxAttempts: 3,
+      baseDelayMs: 1,
+      maxDelayMs: 2,
+      retryOn: (err, attempt) => {
+        retryOnLog.push([err.code, attempt]);
+        return err.code === "E-STREAM-TRUNCATED";
+      },
+    },
+  });
+  assert.equal(okTbl.numRows, 1);
+  assert.equal(okTbl.col("n").get(0), 42);
+  assert.equal(bodyAttempt, 2);
+  assert.deepEqual(retryOnLog, [["E-STREAM-TRUNCATED", 1]]);
+  assert.equal(events.some((e) => e.type === "retry"), true);
+
+  // When retryOn returns false, stop retrying immediately.
+  bodyAttempt = 0;
+  let deniedAttempt = 0;
+  await assert.rejects(
+    () =>
+      connMidRetry.attach(tbl.select("n")).head(1, {
+        retry: {
+          maxAttempts: 3,
+          baseDelayMs: 1,
+          maxDelayMs: 2,
+          retryOn: (_err, attempt) => {
+            deniedAttempt = attempt;
+            return false;
+          },
+        },
+      }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED",
+  );
+  assert.equal(deniedAttempt, 1);
+  assert.equal(bodyAttempt, 1, "retryOn returning false must prevent subsequent attempt");
+  await connMidRetry.disconnect();
+
+  // 3. Streaming (small: false) does NOT retry mid-body truncation; HTTP 500 error body never retries mid-body.
+  let streamAttempts = 0;
+  const streamConn = await connect({
+    url: "https://ch.example.invalid:8443",
+    retry: { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 2 },
+    fetch: async (input, init) => {
+      const sql = typeof init?.body === "string" ? init.body : "";
+      if (sql.includes("system.") || sql.includes("currentDatabase()")) return baseMock.mockFetch(input, init);
+      if (sql.startsWith("KILL QUERY")) return new Response("", { status: 200 });
+      streamAttempts++;
+      const stream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(truncatedArrow);
+          ctrl.error(new Error("socket closed mid-stream"));
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "x-clickhouse-query-id": "q-stream-mid",
+          "x-clickhouse-summary": '{"read_rows":"1","result_rows":"1","elapsed_ns":"1000"}',
+        },
+      });
+    },
+  });
+  await assert.rejects(
+    async () => {
+      for await (const _b of streamConn.attach(tbl.select("n")).stream()) { /* consume */ }
+    },
+    (e: unknown) => e instanceof ChdfError && e.code === "E-STREAM-TRUNCATED",
+  );
+  assert.equal(streamAttempts, 1, "streaming small:false responses must never retry mid-body");
+
+  let errBodyAttempts = 0;
+  const errConn = await connect({
+    url: "https://ch.example.invalid:8443",
+    retry: { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 2 },
+    fetch: async (input, init) => {
+      const sql = typeof init?.body === "string" ? init.body : "";
+      if (sql.includes("system.") || sql.includes("currentDatabase()")) return baseMock.mockFetch(input, init);
+      if (sql.startsWith("KILL QUERY")) return new Response("", { status: 200 });
+      errBodyAttempts++;
+      const stream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(enc.encode("DB::Exception: boom"));
+          ctrl.error(new Error("truncated 500 body"));
+        },
+      });
+      return new Response(stream, { status: 500 });
+    },
+  });
+  await assert.rejects(
+    () => errConn.attach(tbl.select("n")).collect(),
+    (e: unknown) => e instanceof ChdfError,
+  );
+  assert.equal(errBodyAttempts, 1, "non-OK HTTP error response body read failure must never retry mid-body");
+  await streamConn.disconnect();
+  await errConn.disconnect();
+});
+
+test("L4, L9 [fixture]: arrowCompression ('none', 'zstd', 'lz4', 'auto', readonly=1 fallback) negotiates ClickHouse ArrowStream codec (§9.3)", async () => {
+  const tbl = tableRef("default", "nums", { n: t.UInt32 });
+  const frame = tbl.select("n");
+  const changeableSettings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["framing_output_format", "none", 1],
+    ["enable_http_compression", "0", 0],
+    ["http_wait_end_of_query", "1", 0],
+    ["output_format_arrow_compression_method", "lz4_frame", 0],
+  ];
+  const lockedLz4Settings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["framing_output_format", "none", 1],
+    ["enable_http_compression", "0", 0],
+    ["http_wait_end_of_query", "1", 0],
+    ["output_format_arrow_compression_method", "lz4_frame", 1],
+  ];
+  const lockedNoneSettings: readonly (readonly [string, string, 0 | 1])[] = [
+    ["framing_output_format", "none", 1],
+    ["enable_http_compression", "0", 0],
+    ["http_wait_end_of_query", "1", 0],
+    ["output_format_arrow_compression_method", "none", 1],
+  ];
+
+  // 1. Default ('none'): arrow_uncompressed, sends output_format_arrow_compression_method=none when changeable.
+  const mNone = createMockClickHouseFetch(changeableSettings);
+  const tNone = createDirectTransport({ url: "https://ch.example.invalid:8443", fetch: mNone.mockFetch });
+  const pNone = await tNone.probe();
+  assert.equal(pNone.capabilities.codec, "arrow_uncompressed");
+  await (await tNone.execute({ queryId: "ac-none", query: frame.sql({ codec: pNone.capabilities.codec }), small: true })).batches[Symbol.asyncIterator]().next();
+  assert.equal(mNone.requests[1]!.params.get("output_format_arrow_compression_method"), "none");
+
+  // 2. 'zstd' (changeable): arrow_zstd_worker, sends output_format_arrow_compression_method=zstd.
+  const mZstd = createMockClickHouseFetch(changeableSettings);
+  const tZstd = createDirectTransport({ url: "https://ch.example.invalid:8443", fetch: mZstd.mockFetch, arrowCompression: "zstd" });
+  const pZstd = await tZstd.probe();
+  assert.equal(pZstd.capabilities.codec, "arrow_zstd_worker");
+  await (await tZstd.execute({ queryId: "ac-zstd", query: frame.sql({ codec: pZstd.capabilities.codec }), small: true })).batches[Symbol.asyncIterator]().next();
+  assert.equal(mZstd.requests[1]!.params.get("output_format_arrow_compression_method"), "zstd");
+
+  // 3. 'lz4' (changeable): arrow_lz4_worker, sends output_format_arrow_compression_method=lz4_frame (ClickHouse enum value).
+  const mLz4 = createMockClickHouseFetch(changeableSettings);
+  const tLz4 = createDirectTransport({ url: "https://ch.example.invalid:8443", fetch: mLz4.mockFetch, arrowCompression: "lz4" });
+  const pLz4 = await tLz4.probe();
+  assert.equal(pLz4.capabilities.codec, "arrow_lz4_worker");
+  await (await tLz4.execute({ queryId: "ac-lz4", query: frame.sql({ codec: pLz4.capabilities.codec }), small: true })).batches[Symbol.asyncIterator]().next();
+  assert.equal(mLz4.requests[1]!.params.get("output_format_arrow_compression_method"), "lz4_frame");
+
+  // 4. 'auto' prefers 'arrow_zstd_worker' when changeable, and honors locked readonly=1 server settings without Code 164!
+  const mAuto = createMockClickHouseFetch(changeableSettings);
+  const tAuto = createDirectTransport({ url: "https://ch.example.invalid:8443", fetch: mAuto.mockFetch, arrowCompression: "auto" });
+  assert.equal((await tAuto.probe()).capabilities.codec, "arrow_zstd_worker");
+
+  const mLockedLz4 = createMockClickHouseFetch(lockedLz4Settings);
+  const tLockedLz4 = createDirectTransport({ url: "https://ch.example.invalid:8443", fetch: mLockedLz4.mockFetch, arrowCompression: "zstd" });
+  const pLockedLz4 = await tLockedLz4.probe();
+  assert.equal(pLockedLz4.capabilities.codec, "arrow_lz4_worker");
+  await (await tLockedLz4.execute({ queryId: "ac-locked-lz4", query: frame.sql({ codec: pLockedLz4.capabilities.codec }), small: true })).batches[Symbol.asyncIterator]().next();
+  assert.equal(mLockedLz4.requests[1]!.params.has("output_format_arrow_compression_method"), false);
+
+  const mLockedNone = createMockClickHouseFetch(lockedNoneSettings);
+  const tLockedNone = createDirectTransport({ url: "https://ch.example.invalid:8443", fetch: mLockedNone.mockFetch, arrowCompression: "auto" });
+  const pLockedNone = await tLockedNone.probe();
+  assert.equal(pLockedNone.capabilities.codec, "arrow_uncompressed");
+  await (await tLockedNone.execute({ queryId: "ac-locked-none", query: frame.sql({ codec: pLockedNone.capabilities.codec }), small: true })).batches[Symbol.asyncIterator]().next();
+  assert.equal(mLockedNone.requests[1]!.params.has("output_format_arrow_compression_method"), false);
+
+  assert.throws(
+    () => createDirectTransport({ url: "https://ch.example.invalid:8443", arrowCompression: "brotli" as never }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+});
+
+test("L4, L9 [fixture]: live ClickHouse ArrowStream zstd and lz4_frame wire compression end-to-end (§9.3)", async () => {
+  const liveUrl = process.env["CHDF_ENGINE_URL"] ?? "http://127.0.0.1:28123";
+  let reachable = false;
+  try {
+    const ping = await fetch(`${liveUrl}/ping`);
+    reachable = ping.ok;
+  } catch {
+    reachable = false;
+  }
+  if (!reachable) return;
+
+  const numTbl = tableRef("system", "numbers", { number: t.UInt64 });
+  const seenSettings: (string | null)[] = [];
+  const recordingFetch: typeof globalThis.fetch = async (input, init) => {
+    seenSettings.push(new URL(String(input)).searchParams.get("output_format_arrow_compression_method"));
+    return globalThis.fetch(input, init);
+  };
+
+  for (const [pref, expectedCodec, expectedWire] of [
+    ["zstd", "arrow_zstd_worker", "zstd"],
+    ["lz4", "arrow_lz4_worker", "lz4_frame"],
+    ["auto", "arrow_zstd_worker", "zstd"],
+  ] as readonly (readonly ["zstd" | "lz4" | "auto", Codec, string])[]) {
+    seenSettings.length = 0;
+    const events: QueryEvent[] = [];
+    const conn = await connect({
+      url: liveUrl,
+      fetch: recordingFetch,
+      arrowCompression: pref,
+      onEvent: (ev) => events.push(ev),
+    });
+    try {
+      assert.equal(conn.capabilities.codec, expectedCodec);
+      const res = await conn.attach(numTbl).filter((r) => r.number.lt(500)).select("number").sortBy("number").collect();
+      assert.equal(res.numRows, 500);
+      assert.equal(res.col("number").get(0), 0n);
+      assert.equal(res.col("number").get(499), 499n);
+      assert.equal(seenSettings.includes(expectedWire), true, `expected output_format_arrow_compression_method=${expectedWire}`);
+      const endEv = events.find((e) => e.type === "end" && e.operation === "collect");
+      assert.equal(endEv?.codec, expectedCodec);
+      assert.ok((endEv?.headersMs ?? -1) >= 0);
+      assert.ok((endEv?.bodyMs ?? -1) >= 0);
+      assert.ok((endEv?.decodeMs ?? -1) >= 0);
+    } finally {
+      await conn.disconnect();
+    }
   }
 });
 

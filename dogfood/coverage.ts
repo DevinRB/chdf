@@ -113,6 +113,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
   exact: ["Types and constructors", () => lib["exact"]],
   Catalog: ["Catalog and connection", () => model],
   Connection: ["Catalog and connection", mockConn],
+  CacheHandle: ["Catalog and connection", () => mockConn().cache],
   TableHandle: ["Catalog and connection", () => model.table("probe", "listed")],
   SemanticModel: ["Catalog and connection", semanticSample],
   SemanticTable: ["Catalog and connection", () => semanticSample().db["probe"]!["listed"]],
@@ -126,7 +127,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
 };
 
 /** What the caller supplies, so there is nothing of ours to probe. */
-const supplied = new Set(["AnyFrame", "AnyTable", "Transport", "FixtureLab", "FilterJoinOptions", "LeftJoinOptions", "JoinOptions", "LocalLeftJoinOptions", "LocalJoinOptions", "AsofOptions", "ExecOptions", "ConnectOptions", "SealedHandlerOptions"]);
+const supplied = new Set(["AnyFrame", "AnyTable", "Transport", "FixtureLab", "FilterJoinOptions", "LeftJoinOptions", "JoinOptions", "LocalLeftJoinOptions", "LocalJoinOptions", "AsofOptions", "ExecOptions", "ConnectOptions", "RetryOptions", "SealedHandlerOptions"]);
 /**
  * Values that belong to another entry point of the package (spec §3.2, decision 0097).
  * One that is built is probed in its own module and listed under its entry point,

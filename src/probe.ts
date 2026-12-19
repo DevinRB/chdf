@@ -108,8 +108,23 @@ export function inspectProbeHeaders(headers: Headers): ProbeHeaders {
   };
 }
 
+export type ArrowCompressionPreference = "auto" | "zstd" | "lz4" | "none";
+
+export interface DoctorDiagnostic {
+  readonly capability: string;
+  readonly using: string;
+  readonly reason: string;
+  readonly fix?: string;
+  readonly warning: string;
+}
+
 /** Build `Capabilities` from raw probe RowBinary bytes and observed headers. */
-export function buildCapabilities(bytes: Uint8Array, headers: ProbeHeaders, multiReplica: boolean | "unknown" = "unknown"): Capabilities {
+export function buildCapabilities(
+  bytes: Uint8Array,
+  headers: ProbeHeaders,
+  multiReplica: boolean | "unknown" = "unknown",
+  arrowCompression: ArrowCompressionPreference = "none",
+): Capabilities {
   const decoded = decodeRowBinaryRaw(bytes);
   const serverVersion = decoded.rows > 0 ? String(decoded.columns[0]!.readValue(0)) : "unknown";
   const serverTimeZone = decoded.rows > 0 ? String(decoded.columns[1]!.readValue(0)) : "UTC";
@@ -132,14 +147,36 @@ export function buildCapabilities(bytes: Uint8Array, headers: ProbeHeaders, mult
   const cancel: Capabilities["cancel"] =
     cancelSetting && (cancelSetting.value === "1" || cancelSetting.changeable) ? "on-disconnect" : "kill-query";
 
-  // Select default codec based on whether chdf/arrow is loaded and whether Arrow compression is changeable (§9.3).
+  // Select codec based on registered chdf/arrow, negotiated arrowCompression preference, and setting mutability (§9.3, decision 0174).
   let codec: Codec = "row_binary";
   const arrow = getArrowCodec();
   if (arrow) {
     const arrowComp = get("output_format_arrow_compression_method");
-    if (arrowComp?.changeable || arrowComp?.value === "none") codec = "arrow_uncompressed";
-    else if (arrowComp?.value === "zstd") codec = arrow.supportsCompression?.("zstd") ? "arrow_zstd_worker" : "row_binary";
-    else codec = arrow.supportsCompression?.("lz4") ? "arrow_lz4_worker" : "row_binary";
+    if (arrowComp?.changeable) {
+      if (arrowCompression === "zstd") {
+        codec = arrow.supportsCompression?.("zstd")
+          ? "arrow_zstd_worker"
+          : arrow.supportsCompression?.("lz4")
+            ? "arrow_lz4_worker"
+            : "arrow_uncompressed";
+      } else if (arrowCompression === "lz4") {
+        codec = arrow.supportsCompression?.("lz4") ? "arrow_lz4_worker" : "arrow_uncompressed";
+      } else if (arrowCompression === "auto") {
+        codec = arrow.supportsCompression?.("zstd")
+          ? "arrow_zstd_worker"
+          : arrow.supportsCompression?.("lz4")
+            ? "arrow_lz4_worker"
+            : "arrow_uncompressed";
+      } else {
+        codec = "arrow_uncompressed";
+      }
+    } else if (arrowComp?.value === "none") {
+      codec = "arrow_uncompressed";
+    } else if (arrowComp?.value === "zstd") {
+      codec = arrow.supportsCompression?.("zstd") ? "arrow_zstd_worker" : "row_binary";
+    } else {
+      codec = arrow.supportsCompression?.("lz4") ? "arrow_lz4_worker" : "row_binary";
+    }
   }
 
   const overflow: OverflowState[] = OVERFLOW_SPEC.map(([mode, settingName, limitNames]) => {
@@ -204,7 +241,7 @@ export function defaultCapabilities(overrides: Partial<Capabilities> = {}): Capa
 }
 
 /** Build `DoctorReport` with every fallback, its reason, and the ClickHouse profile statement to close it (§9.1). */
-export function buildDoctorReport(capabilities: Capabilities): DoctorReport {
+export function buildDoctorReport(capabilities: Capabilities, diagnostics: readonly DoctorDiagnostic[] = []): DoctorReport {
   const fallbacks: { readonly capability: string; readonly using: string; readonly reason: string; readonly fix?: string }[] = [];
   const add = (capability: string, using: string, reason: string, fix?: string): void => void fallbacks.push(Object.freeze({ capability, using, reason, ...(fix ? { fix } : {}) }));
   const alter = (s: string): string => `ALTER SETTINGS PROFILE <profile> SETTINGS ${s}`;
@@ -238,6 +275,11 @@ export function buildDoctorReport(capabilities: Capabilities): DoctorReport {
       alter(fixParts.join(", ")),
     );
   }
+  const warnings: string[] = [];
+  for (const d of diagnostics) {
+    add(d.capability, d.using, d.reason, d.fix);
+    warnings.push(d.warning);
+  }
 
   const lines: string[] = [
     `ClickHouse ${capabilities.serverVersion} (tz: ${capabilities.serverTimeZone})`,
@@ -257,11 +299,16 @@ export function buildDoctorReport(capabilities: Capabilities): DoctorReport {
   } else {
     lines.push("", "Fallbacks: none (full capability profile)");
   }
+  if (warnings.length) {
+    lines.push("", "Warnings:");
+    for (const w of warnings) lines.push(`  - ${w}`);
+  }
 
   const report: DoctorReport = {
     capabilities,
     fallbacks: Object.freeze(fallbacks),
     text: lines.join("\n"),
+    ...(warnings.length ? { warnings: Object.freeze(warnings) } : {}),
   };
   Object.defineProperty(report, INSPECT, { value: () => report.text });
   return Object.freeze(report);

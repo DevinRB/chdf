@@ -157,4 +157,7 @@ session_id
 session_check
 session_timeout
 quota_key
+# ClickHouse Arrow compression settings cited in spec/spec.md §9.2 (decision 0174).
+output_format_arrow_compression_method
+lz4_frame
 

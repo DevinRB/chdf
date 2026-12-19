@@ -271,6 +271,7 @@ export interface ColumnInit {
 
 export interface DetachState {
   detached: boolean;
+  listeners?: Set<() => void>;
 }
 
 const checkDetached = (state: DetachState): void => {
@@ -461,6 +462,7 @@ export const WITH_META = Symbol("withMeta");
 export const SLICE = Symbol("slice");
 export const IS_DETACHED = Symbol("isDetached");
 export const BYTE_SIZE = Symbol("byteSize");
+export const ON_DETACH = Symbol("onDetach");
 
 function sliceStorage(storage: ColumnStorage, limit: number): ColumnStorage {
   switch (storage.kind) {
@@ -515,6 +517,23 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
   /** @internal True once `detach()` has invalidated this table's buffers (§9.7). */
   [IS_DETACHED](): boolean {
     return this.#state.detached;
+  }
+
+  /** @internal Register a callback invoked immediately when this table (or any shared view) detaches. */
+  [ON_DETACH](listener: () => void): () => void {
+    if (this.#state.detached) {
+      try {
+        listener();
+      } catch {
+        // Detach listeners must not break detach flow.
+      }
+      return () => {};
+    }
+    const listeners = (this.#state.listeners ??= new Set());
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
   }
 
   /** @internal Approximate memory footprint in bytes for LRU cache budgeting (§11.2). */
@@ -642,6 +661,17 @@ export class TableImpl<S extends Schema = DynamicSchema> implements Table<S> {
     const buffers = new Set<ArrayBuffer>();
     for (const c of this.#cols) c.collectBuffers(buffers);
     this.#state.detached = true;
+    const listeners = this.#state.listeners ? [...this.#state.listeners] : undefined;
+    if (this.#state.listeners) this.#state.listeners.clear();
+    if (listeners) {
+      for (const listener of listeners) {
+        try {
+          listener();
+        } catch {
+          // Detach listeners must not prevent buffer transfer return.
+        }
+      }
+    }
     return Object.freeze([...buffers]);
   }
 

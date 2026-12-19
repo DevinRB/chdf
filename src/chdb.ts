@@ -598,7 +598,7 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
       ...conn,
       exec: execStmt,
       annotate: takes("annotate", 1, (overlays: readonly RoleOverlay[]) => wrapLocal(conn.annotate(overlays))),
-      observe: takes("observe", "2 signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent columns", async (
+      observe: takes("observe", "2 signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry columns", async (
         tables: readonly TableName[],
         obsOptions?: ExecOptions & { readonly columns?: readonly string[] },
       ) => wrapLocal(await conn.observe(tables, obsOptions))),

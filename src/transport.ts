@@ -33,13 +33,16 @@ import {
   parseSummaryHeader,
   randomQueryId,
   readChunkWithIdleTimeout,
+  resolveRetryOptions,
   resultBytesBudgetError,
   RETRYABLE_HTTP_STATUS,
   sleepAbortable,
   throwServerError as throwServer,
   toAbortError,
+  validateArrowCompression,
   validateRetryOptions,
   validateTraceparent,
+  type ArrowCompressionMode,
   type ResolvedRetryOptions,
   type ServerErrorMapTarget,
   type ServerExceptionInfo,
@@ -488,7 +491,11 @@ export interface DirectTransportOptions {
   readonly database?: string;
   readonly fetch?: typeof globalThis.fetch;
   readonly paramsInBody?: boolean;
+  readonly arrowCompression?: ArrowCompressionMode;
 }
+
+const nowTimer = (): number =>
+  typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 
 const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 const KILL_QUERY_TIMEOUT_MS = 5_000;
@@ -512,6 +519,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
   if (options.paramsInBody !== undefined && typeof options.paramsInBody !== "boolean") {
     fail("E-TYPE", "connect({ paramsInBody }) must be a boolean.");
   }
+  const arrowCompression = validateArrowCompression(options.arrowCompression);
   const baseDatabase = options.database !== undefined ? validateDatabaseName(options.database, "connect({ database })") : undefined;
   const paramsInBody = options.paramsInBody === true;
   const idleTimeoutMs = parseIdleTimeoutMs(options.idleTimeout);
@@ -620,11 +628,12 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
     readonly totalSignal: AbortSignal;
     readonly attemptQueryId: string;
     readonly attemptNumber: number;
+    readonly headersMs: number;
     readonly markCompleted: () => void;
     readonly cleanup: () => void;
   }
 
-  async function fetchWithRetry(cfg: {
+  async function fetchWithRetry<T = FetchAttemptResult>(cfg: {
     readonly buildRequest: (attemptQueryId: string, forceRefresh: boolean) => Promise<ReturnType<typeof encodeHttpRequest> extends Promise<infer R> ? R : never>;
     readonly baseQueryId: string;
     readonly outerSignal?: AbortSignal;
@@ -633,7 +642,11 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
     readonly allowKillQuery: boolean;
     readonly headers?: Readonly<Record<string, string>>;
     readonly observer?: TransportRequestObserver;
-  }): Promise<FetchAttemptResult> {
+    readonly retryPolicy?: ResolvedRetryOptions;
+    readonly retryMidBody?: boolean;
+    readonly afterHeaders?: (attempt: FetchAttemptResult) => Promise<T>;
+  }): Promise<T> {
+    const policy = cfg.retryPolicy ?? retryOpts;
     const totalController = new AbortController();
     const onOuterAbort = () => totalController.abort(cfg.outerSignal?.reason);
     if (cfg.outerSignal) {
@@ -677,6 +690,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         nextForceRefresh = false;
         const req = await cfg.buildRequest(attemptQueryId, forceRefresh);
         cfg.observer?.onAttempt?.({ queryId: attemptQueryId, attempt: attemptNumber });
+        const attemptStart = nowTimer();
 
         const attemptController = new AbortController();
         const onTotalAbort = () => attemptController.abort(totalController.signal.reason);
@@ -726,14 +740,15 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
             classified.code !== "E-ABORTED" &&
             !cfg.outerSignal?.aborted &&
             !totalController.signal.aborted &&
-            transientAttempt + 1 < retryOpts.maxAttempts;
+            transientAttempt + 1 < policy.maxAttempts &&
+            (!policy.retryOn || policy.retryOn(classified, attemptNumber));
           if (!canRetry) {
             if (!wasAborted && cfg.outerSignal?.aborted) {
               throw toAbortError(cfg.outerSignal.reason, "Query was cancelled by AbortSignal.");
             }
             throw classified;
           }
-          const exp = Math.min(retryOpts.maxDelayMs, retryOpts.baseDelayMs * 2 ** transientAttempt);
+          const exp = Math.min(policy.maxDelayMs, policy.baseDelayMs * 2 ** transientAttempt);
           const delay = exp > 0 ? Math.floor(Math.random() * (exp + 1)) : 0;
           cfg.observer?.onRetry?.({ queryId: attemptQueryId, attempt: attemptNumber, delayMs: delay, error: classified });
           await sleepAbortable(delay, totalController.signal, cfg.outerSignal);
@@ -742,6 +757,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
           continue;
         }
         if (headerTimer !== undefined) clearTimeout(headerTimer);
+        const headersMs = Math.max(0, Math.round(nowTimer() - attemptStart));
 
         if (
           res.status === 401 &&
@@ -760,31 +776,30 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
           continue;
         }
 
-        if (
-          RETRYABLE_HTTP_STATUS.has(res.status) &&
-          transientAttempt + 1 < retryOpts.maxAttempts &&
-          !cfg.outerSignal?.aborted &&
-          !totalController.signal.aborted
-        ) {
-          inFlightOnServer = false;
-          const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"), retryOpts.maxDelayMs);
-          try { await res.body?.cancel(); } catch { /* ignore */ }
-          cleanupAttempt();
-          const exp = Math.min(retryOpts.maxDelayMs, retryOpts.baseDelayMs * 2 ** transientAttempt);
-          const delay = retryAfterMs !== undefined ? retryAfterMs : exp > 0 ? Math.floor(Math.random() * (exp + 1)) : 0;
-          cfg.observer?.onRetry?.({ queryId: attemptQueryId, attempt: attemptNumber, delayMs: delay, httpStatus: res.status });
-          await sleepAbortable(delay, totalController.signal, cfg.outerSignal);
-          transientAttempt++;
-          reqIndex++;
-          continue;
+        if (RETRYABLE_HTTP_STATUS.has(res.status) && !cfg.outerSignal?.aborted && !totalController.signal.aborted && transientAttempt + 1 < policy.maxAttempts) {
+          const statusErr = new ChdfError("E-SERVER", `ClickHouse HTTP ${res.status}.`, { retryable: true, httpStatus: res.status });
+          if (!policy.retryOn || policy.retryOn(statusErr, attemptNumber)) {
+            inFlightOnServer = false;
+            const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"), policy.maxDelayMs);
+            try { await res.body?.cancel(); } catch { /* ignore */ }
+            cleanupAttempt();
+            const exp = Math.min(policy.maxDelayMs, policy.baseDelayMs * 2 ** transientAttempt);
+            const delay = retryAfterMs !== undefined ? retryAfterMs : exp > 0 ? Math.floor(Math.random() * (exp + 1)) : 0;
+            cfg.observer?.onRetry?.({ queryId: attemptQueryId, attempt: attemptNumber, delayMs: delay, httpStatus: res.status, error: statusErr });
+            await sleepAbortable(delay, totalController.signal, cfg.outerSignal);
+            transientAttempt++;
+            reqIndex++;
+            continue;
+          }
         }
 
-        return {
+        const attemptObj: FetchAttemptResult = {
           res,
           controller: attemptController,
           totalSignal: totalController.signal,
           attemptQueryId,
           attemptNumber,
+          headersMs,
           markCompleted: () => {
             inFlightOnServer = false;
           },
@@ -794,6 +809,39 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
             cleanupTotal();
           },
         };
+
+        if (!cfg.afterHeaders) {
+          return attemptObj as T;
+        }
+
+        try {
+          const out = await cfg.afterHeaders(attemptObj);
+          attemptObj.cleanup();
+          return out;
+        } catch (err) {
+          inFlightOnServer = false;
+          cleanupAttempt();
+          const canRetryBody =
+            cfg.retryMidBody === true &&
+            res.ok &&
+            res.headers.get("x-clickhouse-exception-code") === null &&
+            err instanceof ChdfError &&
+            err.code === "E-STREAM-TRUNCATED" &&
+            err.retryable === true &&
+            !cfg.outerSignal?.aborted &&
+            !totalController.signal.aborted &&
+            transientAttempt + 1 < policy.maxAttempts &&
+            (!policy.retryOn || policy.retryOn(err, attemptNumber));
+          if (!canRetryBody) throw err;
+          try { await res.body?.cancel(); } catch { /* ignore */ }
+          const exp = Math.min(policy.maxDelayMs, policy.baseDelayMs * 2 ** transientAttempt);
+          const delay = exp > 0 ? Math.floor(Math.random() * (exp + 1)) : 0;
+          cfg.observer?.onRetry?.({ queryId: attemptQueryId, attempt: attemptNumber, delayMs: delay, httpStatus: res.status, error: err });
+          await sleepAbortable(delay, totalController.signal, cfg.outerSignal);
+          transientAttempt++;
+          reqIndex++;
+          continue;
+        }
       }
     } catch (err) {
       cleanupTotal();
@@ -811,12 +859,13 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
       const releaseSession = await acquireSessionLock(probeSessionSettings?.["session_id"], signal);
       try {
         const queryId = randomQueryId("chdf-probe");
-        const attempt = await fetchWithRetry({
+        return await fetchWithRetry<{ readonly capabilities: Capabilities; readonly catalog?: CatalogSnapshot }>({
           baseQueryId: queryId,
           ...(signal ? { outerSignal: signal } : {}),
           ...(defaultHeaderTimeoutMs !== undefined ? { headerTimeoutMs: defaultHeaderTimeoutMs } : {}),
           ...(defaultTotalTimeoutMs !== undefined ? { totalTimeoutMs: defaultTotalTimeoutMs } : {}),
           allowKillQuery: false,
+          retryMidBody: true,
           buildRequest: (attemptQueryId, forceRefresh) =>
             encodeHttpRequest({
               baseUrl,
@@ -828,36 +877,34 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
               ...(forceRefresh ? { forceRefresh: true } : {}),
               ...(baseHeaders ? { headers: baseHeaders } : {}),
             }),
+          afterHeaders: async (attempt) => {
+            const { res, controller, totalSignal, attemptQueryId } = attempt;
+            const headersInfo = inspectProbeHeaders(res.headers);
+            const body = await readBodyWithIdleTimeout(
+              res,
+              idleTimeoutMs,
+              attemptQueryId,
+              res.headers.get("x-clickhouse-exception-tag"),
+              controller,
+              false,
+              signal,
+              totalSignal,
+            );
+            attempt.markCompleted();
+            const verified = verifyResponsePayload({
+              status: res.status,
+              exceptionCodeHeader: res.headers.get("x-clickhouse-exception-code"),
+              exceptionTagHeader: res.headers.get("x-clickhouse-exception-tag"),
+              summaryHeader: res.headers.get("x-clickhouse-summary"),
+              body,
+              codec: "row_binary",
+              framed: false,
+              queryId: res.headers.get("x-clickhouse-query-id") ?? attemptQueryId,
+            });
+            probedCaps = buildCapabilities(verified.payload, headersInfo, "unknown", arrowCompression);
+            return { capabilities: probedCaps };
+          },
         });
-        try {
-          const { res, controller, totalSignal, attemptQueryId } = attempt;
-          const headersInfo = inspectProbeHeaders(res.headers);
-          const body = await readBodyWithIdleTimeout(
-            res,
-            idleTimeoutMs,
-            attemptQueryId,
-            res.headers.get("x-clickhouse-exception-tag"),
-            controller,
-            false,
-            signal,
-            totalSignal,
-          );
-          attempt.markCompleted();
-          const verified = verifyResponsePayload({
-            status: res.status,
-            exceptionCodeHeader: res.headers.get("x-clickhouse-exception-code"),
-            exceptionTagHeader: res.headers.get("x-clickhouse-exception-tag"),
-            summaryHeader: res.headers.get("x-clickhouse-summary"),
-            body,
-            codec: "row_binary",
-            framed: false,
-            queryId: res.headers.get("x-clickhouse-query-id") ?? attemptQueryId,
-          });
-          probedCaps = buildCapabilities(verified.payload, headersInfo);
-          return { capabilities: probedCaps };
-        } finally {
-          attempt.cleanup();
-        }
       } finally {
         releaseSession();
       }
@@ -895,7 +942,10 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         settings["cancel_http_readonly_queries_on_client_close"] = "1";
       }
       if (codec !== "row_binary") {
-        if (canSet("output_format_arrow_compression_method")) settings["output_format_arrow_compression_method"] = "none";
+        if (canSet("output_format_arrow_compression_method") && settings["output_format_arrow_compression_method"] === undefined) {
+          settings["output_format_arrow_compression_method"] =
+            codec === "arrow_zstd_worker" ? "zstd" : codec === "arrow_lz4_worker" ? "lz4_frame" : "none";
+        }
         if (caps?.dictionaryEncoding && canSet("output_format_arrow_low_cardinality_as_dictionary")) settings["output_format_arrow_low_cardinality_as_dictionary"] = "1";
       }
       const reqComment = request.logComment !== undefined ? validateLogComment(request.logComment) : baseLogComment;
@@ -914,6 +964,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         request.headerTimeout !== undefined ? parseOptionalTimeoutMs(request.headerTimeout) : defaultHeaderTimeoutMs;
       const totalTimeoutMs =
         request.timeout !== undefined ? parseOptionalTimeoutMs(request.timeout) : defaultTotalTimeoutMs;
+      const reqRetryOpts = resolveRetryOptions(request.retry, retryOpts);
 
       const sqlWithFormat = /\bFORMAT\s+\w+\s*;?\s*$/i.test(q.wireSql)
         ? q.wireSql.replace(/;\s*$/, "")
@@ -921,66 +972,60 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
       const mapTarget: ServerErrorMapTarget = { query: q, executedSql: sqlWithFormat };
       const params = wireParams({ params: q.params, unbound: q.unbound });
       const observer = getRequestObserver(request);
+      const maxResultBytes = getRequestLimits(request)?.maxResultBytes;
 
       const releaseSession = await acquireSessionLock(settings["session_id"], request.signal);
       let keepSessionLock = false;
       try {
-        const attempt = await fetchWithRetry({
-          baseQueryId: request.queryId,
-          ...(request.signal ? { outerSignal: request.signal } : {}),
-          ...(headerTimeoutMs !== undefined ? { headerTimeoutMs } : {}),
-          ...(totalTimeoutMs !== undefined ? { totalTimeoutMs } : {}),
-          allowKillQuery: true,
-          ...(mergedHeaders ? { headers: mergedHeaders } : {}),
-          ...(observer ? { observer } : {}),
-          buildRequest: (attemptQueryId, forceRefresh) =>
-            encodeHttpRequest({
-              baseUrl,
-              sql: sqlWithFormat,
-              params,
-              settings,
-              ...(baseDatabase !== undefined ? { database: baseDatabase } : {}),
-              queryId: attemptQueryId,
-              auth: options.auth,
-              ...(forceRefresh ? { forceRefresh: true } : {}),
-              ...(paramsInBody ? { paramsInBody: true } : {}),
-              ...(mergedHeaders ? { headers: mergedHeaders } : {}),
-              ...(reqTraceparent !== undefined ? { traceparent: reqTraceparent } : {}),
-            }),
-        });
-        const maxResultBytes = getRequestLimits(request)?.maxResultBytes;
-        let keepCleanup = false;
-        try {
-        const { res, controller, totalSignal, attemptQueryId, attemptNumber } = attempt;
-        const tag = res.headers.get("x-clickhouse-exception-tag");
-        const excCode = res.headers.get("x-clickhouse-exception-code");
-        const sumHdr = res.headers.get("x-clickhouse-summary");
-        const parsedSum = parseSummaryHeader(sumHdr);
-        const hdrProgress = parseProgressHeader(res.headers.get("x-clickhouse-progress"));
-        observer?.onHeaders?.({
-          queryId: attemptQueryId,
-          attempt: attemptNumber,
-          httpStatus: res.status,
-          ...(parsedSum?.summary ? { summary: parsedSum.summary } : {}),
-        });
-        const verify = (body: Uint8Array, isFramed: boolean, isBuffered: boolean) =>
-          verifyResponsePayload({ status: res.status, exceptionCodeHeader: excCode, exceptionTagHeader: tag, summaryHeader: sumHdr, body, codec, framed: isFramed, buffered: isBuffered, queryId: attemptQueryId, mapTarget });
+        const buildReq = (attemptQueryId: string, forceRefresh: boolean) =>
+          encodeHttpRequest({
+            baseUrl,
+            sql: sqlWithFormat,
+            params,
+            settings,
+            ...(baseDatabase !== undefined ? { database: baseDatabase } : {}),
+            queryId: attemptQueryId,
+            auth: options.auth,
+            ...(forceRefresh ? { forceRefresh: true } : {}),
+            ...(paramsInBody ? { paramsInBody: true } : {}),
+            ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+            ...(reqTraceparent !== undefined ? { traceparent: reqTraceparent } : {}),
+          });
 
-        // Rule 3: immediate HTTP >= 400 or X-ClickHouse-Exception-Code failure on any tier.
-        if (res.status >= 400 || excCode !== null) {
-          attempt.markCompleted();
-          verify(await readBodyWithIdleTimeout(res, idleTimeoutMs, attemptQueryId, tag, controller, framed, request.signal, totalSignal, undefined, mapTarget), framed, buffered);
-        }
+        const serverBuffered =
+          settings["wait_end_of_query"] === "1" ||
+          settings["http_wait_end_of_query"] === "1" ||
+          waitSetting?.value === "1";
 
-        // Tier A: Buffered (wait_end_of_query=1 when changeable) — RowBinary fallback & small interactive queries.
-        if (buffered) {
-          const serverBuffered =
-            settings["wait_end_of_query"] === "1" ||
-            settings["http_wait_end_of_query"] === "1" ||
-            waitSetting?.value === "1";
+        const finishBuffered = async (attempt: FetchAttemptResult): Promise<TransportResponse> => {
+          const { res, controller, totalSignal, attemptQueryId, attemptNumber } = attempt;
+          const tag = res.headers.get("x-clickhouse-exception-tag");
+          const excCode = res.headers.get("x-clickhouse-exception-code");
+          const sumHdr = res.headers.get("x-clickhouse-summary");
+          const parsedSum = parseSummaryHeader(sumHdr);
+          const hdrProgress = parseProgressHeader(res.headers.get("x-clickhouse-progress"));
+          observer?.onHeaders?.({
+            queryId: attemptQueryId,
+            attempt: attemptNumber,
+            httpStatus: res.status,
+            ...(parsedSum?.summary ? { summary: parsedSum.summary } : {}),
+            headersMs: attempt.headersMs,
+            codec,
+          });
+          const verify = (body: Uint8Array, isFramed: boolean, isBuffered: boolean) =>
+            verifyResponsePayload({ status: res.status, exceptionCodeHeader: excCode, exceptionTagHeader: tag, summaryHeader: sumHdr, body, codec, framed: isFramed, buffered: isBuffered, queryId: attemptQueryId, mapTarget });
+
+          if (res.status >= 400 || excCode !== null) {
+            attempt.markCompleted();
+            verify(await readBodyWithIdleTimeout(res, idleTimeoutMs, attemptQueryId, tag, controller, framed, request.signal, totalSignal, undefined, mapTarget), framed, buffered);
+          }
+
+          const bodyStart = nowTimer();
           const body = await readBodyWithIdleTimeout(res, idleTimeoutMs, attemptQueryId, tag, controller, false, request.signal, totalSignal, maxResultBytes, mapTarget);
+          const bodyMs = Math.max(0, Math.round(nowTimer() - bodyStart));
           attempt.markCompleted();
           const verified = verify(body, false, serverBuffered);
+          observer?.onBodyTiming?.({ bodyMs });
           async function* oneBatch(): AsyncIterable<Uint8Array> { yield verified.payload; }
           const singleProgress = hdrProgress
             ? (async function* (): AsyncIterable<QueryProgress> { yield hdrProgress; })()
@@ -999,6 +1044,61 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
             serverQueryId: attemptQueryId,
           });
           return out;
+        };
+
+        if (buffered && request.small) {
+          return await fetchWithRetry<TransportResponse>({
+            baseQueryId: request.queryId,
+            ...(request.signal ? { outerSignal: request.signal } : {}),
+            ...(headerTimeoutMs !== undefined ? { headerTimeoutMs } : {}),
+            ...(totalTimeoutMs !== undefined ? { totalTimeoutMs } : {}),
+            allowKillQuery: true,
+            ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+            ...(observer ? { observer } : {}),
+            retryPolicy: reqRetryOpts,
+            retryMidBody: true,
+            buildRequest: buildReq,
+            afterHeaders: finishBuffered,
+          });
+        }
+
+        const attempt = await fetchWithRetry({
+          baseQueryId: request.queryId,
+          ...(request.signal ? { outerSignal: request.signal } : {}),
+          ...(headerTimeoutMs !== undefined ? { headerTimeoutMs } : {}),
+          ...(totalTimeoutMs !== undefined ? { totalTimeoutMs } : {}),
+          allowKillQuery: true,
+          ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+          ...(observer ? { observer } : {}),
+          retryPolicy: reqRetryOpts,
+          buildRequest: buildReq,
+        });
+        let keepCleanup = false;
+        try {
+        if (buffered) {
+          return await finishBuffered(attempt);
+        }
+        const { res, controller, totalSignal, attemptQueryId, attemptNumber } = attempt;
+        const tag = res.headers.get("x-clickhouse-exception-tag");
+        const excCode = res.headers.get("x-clickhouse-exception-code");
+        const sumHdr = res.headers.get("x-clickhouse-summary");
+        const parsedSum = parseSummaryHeader(sumHdr);
+        const hdrProgress = parseProgressHeader(res.headers.get("x-clickhouse-progress"));
+        observer?.onHeaders?.({
+          queryId: attemptQueryId,
+          attempt: attemptNumber,
+          httpStatus: res.status,
+          ...(parsedSum?.summary ? { summary: parsedSum.summary } : {}),
+          headersMs: attempt.headersMs,
+          codec,
+        });
+        const verify = (body: Uint8Array, isFramed: boolean, isBuffered: boolean) =>
+          verifyResponsePayload({ status: res.status, exceptionCodeHeader: excCode, exceptionTagHeader: tag, summaryHeader: sumHdr, body, codec, framed: isFramed, buffered: isBuffered, queryId: attemptQueryId, mapTarget });
+
+        // Rule 3: immediate HTTP >= 400 or X-ClickHouse-Exception-Code failure on any tier.
+        if (res.status >= 400 || excCode !== null) {
+          attempt.markCompleted();
+          verify(await readBodyWithIdleTimeout(res, idleTimeoutMs, attemptQueryId, tag, controller, framed, request.signal, totalSignal, undefined, mapTarget), framed, buffered);
         }
 
         // Tier B (Framed JSONEachPacketBase64) & Tier C (Raw streaming ArrowStream).
@@ -1015,6 +1115,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
         if (!framed && hdrProgress && pQueue) pQueue.push(hdrProgress);
         keepCleanup = true;
         async function* streamBatches(): AsyncIterable<Uint8Array> {
+          const streamBodyStart = nowTimer();
           const reader = res.body?.getReader();
           let tail: Uint8Array = new Uint8Array(0);
           let pendingText = "";
@@ -1091,6 +1192,7 @@ export function createDirectTransport(options: DirectTransportOptions): Transpor
               if (block) throwServer(block.message, attemptQueryId, undefined, undefined, undefined, mapTarget);
             }
           } finally {
+            observer?.onBodyTiming?.({ bodyMs: Math.max(0, Math.round(nowTimer() - streamBodyStart)) });
             pQueue?.end();
             if (!streamDone) {
               if (!controller.signal.aborted) {
