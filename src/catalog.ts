@@ -492,7 +492,6 @@ function model(
   const resolvedDicts = dictionaries.length ? buildResolvedDictionaries(dictionaries) : undefined;
   const db = Object.create(null) as Record<string, Record<string, Table>>;
   const sources = new Map<string, readonly Col[]>();
-  const created: { readonly database: string; readonly table: string; readonly cols: readonly Col[] }[] = [];
   for (const table of tables) {
     const over = overlays.get(table);
     // The columns are the key the roles are kept by, so a table with an overlay has an array of its own.
@@ -510,10 +509,7 @@ function model(
     if (tableObs) observed.set(cols, tableObs);
     if (functions) serverFunctions.set(cols, functions);
     if (resolvedDicts) catalogDictionaries.set(cols, resolvedDicts);
-    created.push({ database: table.database, table: table.table, cols });
-  }
-  for (const entry of created) {
-    (db[entry.database] ??= Object.create(null) as Record<string, Table>)[entry.table] = new Table(entry.database, entry.table, entry.cols, undefined, sources);
+    (db[table.database] ??= Object.create(null) as Record<string, Table>)[table.table] = new Table(table.database, table.table, cols);
   }
   // Namespaces are frozen objects with no prototype, of own data properties (L2).
   for (const database in db) Object.freeze(db[database]);

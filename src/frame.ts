@@ -20,7 +20,7 @@ import { ChdfError, attachErrorLocation, fail, nearest, notYet } from "./errors.
 import { Ex, ASOF_JOINS, CARDINALITIES, DIRECTIONS, FILLS, FLAGS, GRANULARITIES, INSTANT, JOINS, LABELS, NOW, Placeholder, SCALAR_LIT, ago, bucketRt, choice, relativeDate, closed, count, isEx, lit, list, natural, nodeType, resolveDeferred, row, sortKey, stringTest, withOrder, type FormulaScope, type Node } from "./expr.ts";
 import { JOINED, within } from "./formula.ts";
 import { FRAME_META, INSPECT, formatCompiledSummary, formatFrameSummary } from "./format.ts";
-import { described, frameInfo } from "./info.ts";
+import { catalogSources, described, frameInfo } from "./info.ts";
 import { known, loadPlan, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { NONE, finalized, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
@@ -1585,8 +1585,8 @@ export class Table extends Fr {
   readonly table: string;
   readonly opened = true;
 
-  constructor(database: string, table: string, cols: readonly Col[], exec?: FrameExecutor, sources?: ReadonlyMap<string, readonly Col[]>) {
-    super(scan(database, table), cols, sources ?? new Map([[sourceKey(database, table), cols]]), new Map(), undefined, undefined, undefined, undefined, exec);
+  constructor(database: string, table: string, cols: readonly Col[], exec?: FrameExecutor) {
+    super(scan(database, table), cols, new Map([[sourceKey(database, table), cols]]), new Map(), undefined, undefined, undefined, undefined, exec);
     this.database = database;
     this.table = table;
     Object.freeze(this);
@@ -1670,12 +1670,23 @@ export function tableRef(database: string, table: string, columns?: Record<strin
 }
 
 /** Build a source frame for connection.view, connection.inline, or connection.query. */
-export function sourceFrame(node: PlanNode, cols: readonly Col[], bindings: ReadonlyMap<string, unknown>, exec?: FrameExecutor, dicts?: readonly ResolvedDictionary[], extraSources?: ReadonlyMap<string, readonly Col[]>): Fr {
+export function sourceFrame(node: PlanNode, cols: readonly Col[], bindings: ReadonlyMap<string, unknown>, exec?: FrameExecutor, dicts?: readonly ResolvedDictionary[], catSources?: ReadonlyMap<string, readonly Col[]>): Fr {
   const frozenCols = Object.freeze([...cols]);
-  const sources =
-    node.kind === "rawQuery" && frozenCols.length > 0
-      ? new Map<string, readonly Col[]>([[rawQuerySourceKey(node.parts), frozenCols]])
-      : (extraSources ?? new Map<string, readonly Col[]>());
+  let sources: Map<string, readonly Col[]>;
+  if (node.kind === "rawQuery" && frozenCols.length > 0) {
+    sources = new Map<string, readonly Col[]>([[rawQuerySourceKey(node.parts), frozenCols]]);
+  } else if (node.kind === "view" && catSources) {
+    const vk = sourceKey(node.database, node.name);
+    const viewCols = catSources.get(vk);
+    if (viewCols) {
+      sources = new Map<string, readonly Col[]>([[vk, viewCols]]);
+    } else {
+      catalogSources.set(frozenCols, catSources);
+      sources = new Map<string, readonly Col[]>([[vk, frozenCols]]);
+    }
+  } else {
+    sources = new Map<string, readonly Col[]>();
+  }
   return new Fr(Object.freeze(node), frozenCols, sources, bindings, undefined, undefined, undefined, undefined, exec, dicts);
 }
 

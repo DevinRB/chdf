@@ -2446,7 +2446,7 @@ export function buildConnection(
         const tFrame = srcTbls[tblName]!;
         const sMap = catalogSources.get(tFrame.cols);
         catSources ??= sMap;
-        tblMap[tblName] = new Table(tFrame.database, tFrame.table, tFrame.cols, exec, sMap);
+        tblMap[tblName] = new Table(tFrame.database, tFrame.table, tFrame.cols, exec);
       }
       db[dbName] = Object.freeze(tblMap);
     }
@@ -2489,7 +2489,7 @@ export function buildConnection(
               if (autoObserve && autoObservedCount < maxTables) {
                 autoObservedCount++;
                 try {
-                  const obs = await observeOneTable(new Table(opened.database, opened.table, opened.cols, exec, catalogSources.get(opened.cols)), found);
+                  const obs = await observeOneTable(new Table(opened.database, opened.table, opened.cols, exec), found);
                   if (obs.length) {
                     subSnap = { ...pulled, observations: obs };
                     subCat = buildCatalog(subSnap, roles ? { roles } : undefined) as Catalog;
@@ -2499,7 +2499,7 @@ export function buildConnection(
                   // §4.5: automatic observation never fails open(); leave table unobserved on error.
                 }
               }
-              const openedTbl = new Table(opened.database, opened.table, opened.cols, exec, catalogSources.get(opened.cols));
+              const openedTbl = new Table(opened.database, opened.table, opened.cols, exec);
               openedTables.set(cacheKey, openedTbl);
               return openedTbl;
             })().finally(() => {

@@ -21,7 +21,7 @@ import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { argByNonUnique, asofPicksUnique, atMostOneRow, ledgerOf, limitByTotal, limitTotal, meets, picksUnique, type Proof } from "./evidence.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf, runWithBinderLocation } from "./frame.ts";
 import { bareKeyCol, extractRefs } from "./infer.ts";
-import { described, observed, scanOrigins, stepOrigins } from "./info.ts";
+import { catalogSources, described, observed, scanOrigins, stepOrigins } from "./info.ts";
 import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
@@ -2537,13 +2537,28 @@ function adviseScansAndJoins(
   const sigOf = (s: WalkState): string =>
     `${s.capped ? 1 : 0}|${[...s.needed].sort().join("\0")}|${[...s.filterSort].sort().join("\0")}|${[...s.nonGroup].sort().join("\0")}`;
 
+  const lookupCatalogCols = (database: string, table: string): readonly Col[] | undefined => {
+    const k = sourceKey(database, table);
+    const direct = sources.get(k);
+    if (direct) return direct;
+    for (const cols of sources.values()) {
+      const found = catalogSources.get(cols)?.get(k);
+      if (found) return found;
+    }
+    return undefined;
+  };
   let catalogTablesCache: TableInfo[] | undefined;
   const catalogTables = (): readonly TableInfo[] => {
     if (catalogTablesCache) return catalogTablesCache;
     const byName = new Map<string, TableInfo>();
-    for (const cols of sources.values()) {
+    const add = (cols: readonly Col[]): void => {
       const info = described.get(cols);
       if (info) byName.set(`${info.database}\0${info.table}`, info);
+    };
+    for (const cols of sources.values()) {
+      add(cols);
+      const sibling = catalogSources.get(cols);
+      if (sibling) for (const sCols of sibling.values()) add(sCols);
     }
     catalogTablesCache = [...byName.values()];
     return catalogTablesCache;
@@ -2562,7 +2577,7 @@ function adviseScansAndJoins(
       const sk = `${src.database}\0${src.table}`;
       if (visited.has(sk)) continue;
       visited.add(sk);
-      const sCols = sources.get(sourceKey(src.database, src.table));
+      const sCols = lookupCatalogCols(src.database, src.table);
       const sDesc = sCols && described.get(sCols);
       if (sDesc?.isView) {
         upstreamViews.push(`${src.database}.${src.table}`);
@@ -2605,7 +2620,7 @@ function adviseScansAndJoins(
         if (score > 0) {
           const tgt = cand.viewMeta.target;
           const target = `${tgt.database}.${tgt.table}`;
-          const tgtCols = sources.get(sourceKey(tgt.database, tgt.table));
+          const tgtCols = lookupCatalogCols(tgt.database, tgt.table);
           const tgtDesc = tgtCols && described.get(tgtCols);
           if ((!tgtDesc || !tgtDesc.isView) && !seenTargets.has(target)) {
             seenTargets.add(target);
@@ -2641,7 +2656,7 @@ function adviseScansAndJoins(
       seenSet.add(sig);
     }
     if (node.kind === "view") {
-      const cols = sources.get(sourceKey(node.database, node.name));
+      const cols = lookupCatalogCols(node.database, node.name);
       const desc: TableInfo | undefined = cols && described.get(cols);
       if (!desc || desc.viewKind === "view" || (desc.isView && desc.viewKind === undefined)) {
         emitViewScan(node.database, node.name, desc, true);
