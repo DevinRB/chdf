@@ -105,6 +105,7 @@ import {
   wireParams,
 } from "../../src/index.ts";
 import { fromArrow, fromCsv, fromJson, fromNdjson, fromRows, fromTsv, toCsv, toJson, toJsonSchema, toNdjson, toTsv } from "../../src/io.ts";
+import { catalogTable, icebergS3, icebergS3Expr, r2, r2Expr, s3, s3Expr, s3Tables, s3TablesCatalogDDL, S3_VIRTUAL_COLUMNS } from "../../src/sources.ts";
 import { versionOf } from "../../src/catalog.ts";
 import { buildConnection } from "../../src/connect.ts";
 import { analytics } from "../../src/packs/analytics.ts";
@@ -1309,6 +1310,16 @@ function buildSandboxBindings(
     ["aggFn", aggFn],
     ["sql", sql],
     ["tableRef", tableRef],
+    ["s3", s3],
+    ["r2", r2],
+    ["s3Tables", s3Tables],
+    ["catalogTable", catalogTable],
+    ["icebergS3", icebergS3],
+    ["s3TablesCatalogDDL", s3TablesCatalogDDL],
+    ["s3Expr", s3Expr],
+    ["r2Expr", r2Expr],
+    ["icebergS3Expr", icebergS3Expr],
+    ["S3_VIRTUAL_COLUMNS", S3_VIRTUAL_COLUMNS],
     ["catalog", buildCatalog],
     ["canonicalize", canonicalize],
     ["planHash", planHash],
@@ -2311,6 +2322,16 @@ export function createDevToolsRepl(
     aggFn,
     sql,
     tableRef,
+    s3,
+    r2,
+    s3Tables,
+    catalogTable,
+    icebergS3,
+    s3TablesCatalogDDL,
+    s3Expr,
+    r2Expr,
+    icebergS3Expr,
+    S3_VIRTUAL_COLUMNS,
     catalog: buildCatalog,
     canonicalize,
     planHash,

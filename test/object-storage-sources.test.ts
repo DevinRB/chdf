@@ -1,0 +1,351 @@
+// Unit & SQL snapshot tests for S3, Cloudflare R2, Amazon S3 Tables, catalogTable,
+// and Apache Iceberg on S3 source builders (`@chdf/chdf/sources`).
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { ChdfError, count, t, tableRef } from "../src/index.ts";
+import { seal } from "../src/seal.ts";
+import {
+  catalogTable,
+  detectFileFormat,
+  icebergS3,
+  icebergS3Expr,
+  r2,
+  r2Expr,
+  s3,
+  s3Expr,
+  s3Tables,
+  s3TablesCatalogDDL,
+  S3_VIRTUAL_COLUMNS,
+  type IcebergTimeTravel,
+} from "../src/sources.ts";
+
+test("L8, L10 [fixture]: s3Expr and s3() support all ExternalAuth variants, extraHeaders, Hive partitioning, virtual columns, and Parquet compression guard", () => {
+  // 1. Named collection + Hive partitioning
+  const namedDesc = s3Expr({
+    auth: { kind: "namedCollection", name: "s3_analytics" },
+    url: "https://my-bucket.s3.us-east-1.amazonaws.com/loans/date=*/region=*/*.parquet",
+    format: "Parquet",
+    hivePartitioning: true,
+  });
+  assert.equal(
+    namedDesc.sql,
+    "s3(s3_analytics, url = 'https://my-bucket.s3.us-east-1.amazonaws.com/loans/date=*/region=*/*.parquet', format = 'Parquet')",
+  );
+  assert.deepEqual(namedDesc.settings, [["use_hive_partitioning", "1"]]);
+  assert.equal(namedDesc.advisory, undefined);
+  assert.equal(namedDesc.hasStaticKeys, undefined);
+
+  // 2. IAM role via extra_credentials(role_arn = ..., external_id = ...)
+  const roleDesc = s3Expr({
+    url: "https://my-bucket.s3.us-east-1.amazonaws.com/loans/*.parquet",
+    auth: {
+      kind: "iamRole",
+      roleArn: "arn:aws:iam::123456789012:role/ClickHouseS3Read",
+      externalId: "ext-123",
+    },
+  });
+  assert.equal(
+    roleDesc.sql,
+    "s3('https://my-bucket.s3.us-east-1.amazonaws.com/loans/*.parquet', 'Parquet', extra_credentials(role_arn = 'arn:aws:iam::123456789012:role/ClickHouseS3Read', external_id = 'ext-123'))",
+  );
+  assert.equal(roleDesc.advisory, undefined);
+
+  // 3. hostChain (EC2/EKS instance profile — no inline keys)
+  const hostDesc = s3Expr({
+    url: "https://my-bucket.s3.us-east-1.amazonaws.com/loans/*.parquet",
+    auth: { kind: "hostChain" },
+  });
+  assert.equal(hostDesc.sql, "s3('https://my-bucket.s3.us-east-1.amazonaws.com/loans/*.parquet', 'Parquet')");
+
+  // 4. nosign (public bucket)
+  const publicDesc = s3Expr({
+    url: "https://public-bucket.s3.amazonaws.com/events/*.parquet",
+    auth: { kind: "nosign" },
+  });
+  assert.equal(publicDesc.sql, "s3('https://public-bucket.s3.amazonaws.com/events/*.parquet', NOSIGN, 'Parquet')");
+
+  // 5. staticKeys (dev-only — redacted in displaySql, sets advisory + hasStaticKeys)
+  const staticDesc = s3Expr({
+    url: "https://dev-bucket.s3.amazonaws.com/events/*.parquet",
+    auth: { kind: "staticKeys", accessKeyId: "AKIA_DEV_KEY", secretAccessKey: "SECRET_DEV_VALUE" },
+  });
+  assert.equal(
+    staticDesc.sql,
+    "s3('https://dev-bucket.s3.amazonaws.com/events/*.parquet', 'AKIA_DEV_KEY', 'SECRET_DEV_VALUE', 'Parquet')",
+  );
+  assert.ok(!staticDesc.displaySql.includes("SECRET_DEV_VALUE"));
+  assert.ok(staticDesc.displaySql.includes("'***'"));
+  assert.equal(staticDesc.hasStaticKeys, true);
+  assert.match(staticDesc.advisory ?? "", /namedCollection/);
+
+  // 6. Double-decompression guard on *.parquet.snappy / *.parquet.zstd / *.parquet.gz / *.parquet.lz4
+  assert.deepEqual(detectFileFormat("https://b.s3.amazonaws.com/part-0.parquet.zstd"), { format: "Parquet", compression: "none" });
+  assert.deepEqual(detectFileFormat("https://b.s3.amazonaws.com/part-0.parquet.snappy"), { format: "Parquet", compression: "none" });
+  assert.deepEqual(detectFileFormat("https://b.s3.amazonaws.com/part-0.parquet.gz"), { format: "Parquet", compression: "none" });
+  assert.deepEqual(detectFileFormat("https://b.s3.amazonaws.com/part-0.parquet.lz4"), { format: "Parquet", compression: "none" });
+  assert.equal(
+    s3Expr({ url: "https://b.s3.amazonaws.com/part-0.parquet.zstd", auth: { kind: "nosign" } }).sql,
+    "s3('https://b.s3.amazonaws.com/part-0.parquet.zstd', NOSIGN, 'Parquet', 'auto', 'none')",
+  );
+  assert.equal(
+    s3Expr({
+      auth: { kind: "namedCollection", name: "s3_analytics" },
+      url: "https://b.s3.amazonaws.com/part-0.parquet.snappy",
+      format: "Parquet",
+    }).sql,
+    "s3(s3_analytics, url = 'https://b.s3.amazonaws.com/part-0.parquet.snappy', format = 'Parquet', compression = 'none')",
+  );
+
+  // 7. Offline typed Frame with Hive partitioning + virtual columns
+  const loans = s3({
+    auth: { kind: "namedCollection", name: "s3_analytics" },
+    url: "https://my-bucket.s3.us-east-1.amazonaws.com/loans/date=*/region=*/*.parquet",
+    format: "Parquet",
+    hivePartitioning: true,
+    includeVirtualColumns: true,
+    columns: {
+      date: t.Date,
+      region: t.String,
+      notional: t.Decimal(18, 2),
+    },
+  });
+  assert.deepEqual(Object.keys(S3_VIRTUAL_COLUMNS), ["_path", "_file", "_size", "_time", "_etag"]);
+
+  const compiled = loans
+    .filter((r) => r.date.ge("2026-01-01"), (r) => r.region.eq("US-NE"))
+    .groupBy(["date", "region"])
+    .agg((r) => ({ total_notional: r.notional.sum(), source_files: r._file.nunique() }))
+    .sql();
+
+  assert.match(compiled.sql, /FROM \(SELECT \* FROM s3\(s3_analytics, url = 'https:\/\/my-bucket\.s3\.us-east-1\.amazonaws\.com\/loans\/date=\*\/region=\*\/\*\.parquet', format = 'Parquet'\)\)/);
+  assert.match(compiled.sql, /uniqExact\(_chdf_1\.`_file`\)/);
+  assert.deepEqual(compiled.settings, [["use_hive_partitioning", "1"]]);
+});
+
+test("L8, L10 [fixture]: r2Expr and r2() normalize Cloudflare R2 URLs, strip leading slashes, and support jurisdictions", () => {
+  const defaultR2 = r2Expr({
+    accountId: "abc123def456",
+    bucket: "my-bucket",
+    key: "/events/2026/*/*.parquet",
+    auth: { kind: "namedCollection", name: "r2_lake" },
+    format: "Parquet",
+  });
+  assert.equal(defaultR2.kind, "s3");
+  assert.equal(
+    defaultR2.sql,
+    "s3(r2_lake, url = 'https://abc123def456.r2.cloudflarestorage.com/my-bucket/events/2026/*/*.parquet', format = 'Parquet')",
+  );
+
+  const euR2 = r2Expr({
+    accountId: "abc123def456",
+    bucket: "eu-warehouse",
+    key: "sales/*.parquet",
+    jurisdiction: "eu",
+    auth: { kind: "hostChain" },
+  });
+  assert.equal(
+    euR2.sql,
+    "s3('https://abc123def456.eu.r2.cloudflarestorage.com/eu-warehouse/sales/*.parquet', 'Parquet')",
+  );
+
+  const fedrampR2 = r2Expr({
+    accountId: "gov999",
+    bucket: "audit-logs",
+    key: "2026/*.parquet",
+    jurisdiction: "fedramp",
+    auth: { kind: "namedCollection", name: "r2_gov" },
+  });
+  assert.match(fedrampR2.sql, /https:\/\/gov999\.fedramp\.r2\.cloudflarestorage\.com\/audit-logs\/2026\/\*\.parquet/);
+
+  // Offline typed R2 frame
+  const events = r2({
+    accountId: "abc123def456",
+    bucket: "my-bucket",
+    key: "events/2026/*/*.parquet",
+    auth: { kind: "namedCollection", name: "r2_lake" },
+    format: "Parquet",
+    columns: {
+      event_date: t.Date,
+      user_id: t.UInt64,
+    },
+  });
+  const compiled = events.groupBy("event_date").agg({ events: count() }).sql();
+  assert.match(compiled.sql, /r2\.cloudflarestorage\.com\/my-bucket\/events\/2026\/\*\/\*\.parquet/);
+
+  // Rejects invalid accountId / bucket / empty key
+  assert.throws(
+    () => r2Expr({ accountId: "bad/id", bucket: "b", key: "a.parquet" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-NAME",
+  );
+  assert.throws(
+    () => r2Expr({ accountId: "acc1", bucket: "bad/bucket", key: "a.parquet" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-NAME",
+  );
+  assert.throws(
+    () => r2Expr({ accountId: "acc1", bucket: "b", key: "///" }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+});
+
+test("L8, L10 [fixture]: s3Tables(), catalogTable(), tableRef(), and s3TablesCatalogDDL() preserve backtick-quoted dotted identifiers", () => {
+  // 1. tableRef() itself preserves dotted table names as a single quoted identifier
+  const rawRef = tableRef("retail_s3tables", "retail.purchases", {
+    product_id: t.String,
+    sales_amount: t.Decimal(18, 2),
+  });
+  assert.match(rawRef.sql().sql, /FROM `retail_s3tables`\.`retail\.purchases`/);
+
+  // 2. s3Tables() emits two-part `db`.`namespace.table` by default
+  const purchases = s3Tables({
+    database: "retail_s3tables",
+    namespace: "retail",
+    table: "purchases",
+    columns: {
+      purchased_at: t.DateTime64(3, "UTC"),
+      product_id: t.String,
+      sales_amount: t.Decimal(18, 2),
+    },
+  });
+  const compiled = purchases
+    .filter((r) => r.purchased_at.ge("2026-01-01T00:00:00Z"))
+    .groupBy("product_id")
+    .agg((r) => ({ gross_sales: r.sales_amount.sum() }))
+    .sql();
+  assert.match(compiled.sql, /FROM `retail_s3tables`\.`retail\.purchases`/);
+
+  // 3. s3Tables() with enableTableNamespaces: true emits three-part `db`.`namespace`.`table`
+  const threePart = s3Tables({
+    database: "retail_s3tables",
+    namespace: "retail",
+    table: "purchases",
+    enableTableNamespaces: true,
+    columns: {
+      product_id: t.String,
+      sales_amount: t.Decimal(18, 2),
+    },
+  });
+  assert.match(threePart.select("product_id").sql().sql, /FROM `retail_s3tables`\.`retail`\.`purchases`/);
+
+  // 4. Embedded backticks are safely escaped (L8)
+  const backtickRef = catalogTable({
+    database: "glue_lake",
+    namespace: "ana`lytics",
+    table: "events",
+    columns: { id: t.UInt64 },
+  });
+  assert.match(backtickRef.sql().sql, /FROM `glue_lake`\.`ana\\`lytics\.events`/);
+
+  // 5. s3TablesCatalogDDL()
+  const ddl = s3TablesCatalogDDL({
+    database: "retail_s3tables",
+    region: "us-east-1",
+    warehouseArn: "arn:aws:s3tables:us-east-1:123456789012:bucket/retail-analytics",
+    includeAllowSettings: true,
+    allowInserts: true,
+  });
+  assert.match(ddl, /SET allow_database_iceberg = 1;/);
+  assert.match(ddl, /SET allow_insert_into_iceberg = 1;/);
+  assert.match(ddl, /CREATE DATABASE `retail_s3tables`/);
+  assert.match(ddl, /ENGINE = DataLakeCatalog\('https:\/\/s3tables\.us-east-1\.amazonaws\.com\/iceberg'\)/);
+  assert.match(ddl, /catalog_type = 's3tables'/);
+  assert.match(ddl, /warehouse = 'arn:aws:s3tables:us-east-1:123456789012:bucket\/retail-analytics'/);
+});
+
+test("L8, L10 [fixture]: icebergS3Expr() and icebergS3() emit IAM roles, partition pruning, and mutually exclusive time travel", () => {
+  // 1. IAM role + timestampMs time travel (number)
+  const positions = icebergS3({
+    url: "https://my-lakehouse.s3.us-east-1.amazonaws.com/warehouse/positions/",
+    auth: { kind: "iamRole", roleArn: "arn:aws:iam::123456789012:role/ClickHouseIcebergRead" },
+    timeTravel: { timestampMs: 1764633600000 },
+    columns: {
+      as_of_date: t.Date,
+      account_id: t.String,
+      balance: t.Decimal(18, 2),
+    },
+  });
+  const compiledTs = positions
+    .filter((r) => r.as_of_date.eq("2026-12-01"))
+    .groupBy("account_id")
+    .agg((r) => ({ total_balance: r.balance.sum() }))
+    .sql();
+
+  assert.match(
+    compiledTs.sql,
+    /icebergS3\('https:\/\/my-lakehouse\.s3\.us-east-1\.amazonaws\.com\/warehouse\/positions\/', extra_credentials\(role_arn = 'arn:aws:iam::123456789012:role\/ClickHouseIcebergRead'\)\)/,
+  );
+  assert.deepEqual(compiledTs.settings, [
+    ["iceberg_timestamp_ms", "1764633600000"],
+    ["use_iceberg_partition_pruning", "1"],
+  ]);
+
+  // 2. snapshotId time travel (bigint) + partitionPruning: false
+  const snapDesc = icebergS3Expr({
+    url: "https://my-lakehouse.s3.us-east-1.amazonaws.com/warehouse/positions/",
+    auth: { kind: "namedCollection", name: "iceberg_prod" },
+    partitionPruning: false,
+    timeTravel: { snapshotId: 4938271650123456789n },
+  });
+  assert.equal(
+    snapDesc.sql,
+    "icebergS3(iceberg_prod, url = 'https://my-lakehouse.s3.us-east-1.amazonaws.com/warehouse/positions/')",
+  );
+  assert.deepEqual(snapDesc.settings, [["iceberg_snapshot_id", "4938271650123456789"]]);
+
+  // 3. Date object for timestampMs
+  const dateDesc = icebergS3Expr({
+    url: "https://my-lakehouse.s3.us-east-1.amazonaws.com/warehouse/positions/",
+    timeTravel: { timestampMs: new Date("2026-12-01T00:00:00.000Z") },
+  });
+  assert.deepEqual(dateDesc.settings, [
+    ["use_iceberg_partition_pruning", "1"],
+    ["iceberg_timestamp_ms", String(Date.parse("2026-12-01T00:00:00.000Z"))],
+  ]);
+
+  // 4. Runtime mutual-exclusion check for both snapshotId and timestampMs
+  assert.throws(
+    () =>
+      icebergS3Expr({
+        url: "https://my-lakehouse.s3.us-east-1.amazonaws.com/warehouse/positions/",
+        timeTravel: { snapshotId: "123", timestampMs: 1764633600000 } as unknown as IcebergTimeTravel,
+      }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+});
+
+test("L8 [fixture]: seal() refuses sources with staticKeys even when allowRaw: true unless allowUnsafeStaticKeys: true", () => {
+  const staticFrame = s3({
+    url: "https://dev-bucket.s3.amazonaws.com/events/*.parquet",
+    auth: { kind: "staticKeys", accessKeyId: "AKIA_DEV", secretAccessKey: "SUPER_SECRET" },
+    columns: { id: t.UInt64 },
+  }).select("id");
+
+  // Refused even when allowRaw: true
+  assert.throws(
+    () => seal({ devQuery: staticFrame }, { target: "direct", allowRaw: true }),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-IR" && /static object-storage credentials/i.test(e.message),
+  );
+
+  // Allowed when allowUnsafeStaticKeys: true is explicitly passed alongside allowRaw: true
+  const devSealed = seal(
+    { devQuery: staticFrame },
+    { target: "direct", allowRaw: true, allowUnsafeStaticKeys: true } as never,
+  );
+  assert.equal(devSealed.manifest.queries.length, 1);
+
+  // s3Tables() uses a clean scan node and seals cleanly WITHOUT allowRaw!
+  const s3TableFrame = s3Tables({
+    database: "retail_s3tables",
+    namespace: "retail",
+    table: "purchases",
+    columns: { product_id: t.String, sales_amount: t.Decimal(18, 2) },
+  })
+    .groupBy("product_id")
+    .agg((r) => ({ total: r.sales_amount.sum() }));
+
+  const sealedTable = seal({ dailySales: s3TableFrame }, { target: "direct" });
+  assert.equal(sealedTable.manifest.queries.length, 1);
+  const entry = sealedTable.manifest.queries[0]!;
+  assert.ok("sql" in entry);
+  assert.match(entry.sql, /FROM `retail_s3tables`\.`retail\.purchases`/);
+});

@@ -50,6 +50,7 @@ jobs:
       - run: npm --prefix demo ci
       - run: npm run demo:build
       - run: npm --prefix site ci
+      - run: npm run docs:check-links
       - run: npm run docs:build
       - name: Assemble combined site/dist/ (docs at root, Playground at /play/)
         run: |

@@ -76,6 +76,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm --prefix site ci
+      - run: npm run docs:check-links
       - run: npm run docs:build
       - name: Verify L19 docs site outputs
         run: CHDF_VERIFY_DOCS_DIST=1 node --test test/m6.test.ts
