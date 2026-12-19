@@ -49,7 +49,7 @@ import { ascSpec, count as countImpl, descSpec, law as lawImpl, literal, when as
 import { given, takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { requireCol, requireFrame, requirePrefix } from "./_cols.ts";
-import { asFloatExpr, byListOf } from "./_shared.ts";
+import { asFloatExpr, byListOf, safeRoles, withOptionalRoles } from "./_shared.ts";
 import type { PackAsofSchema, PackAssign, PackFloatExpr, PackFloatFields, PackNumExpr, PackNumInput, SchemaOfFrame } from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
@@ -639,8 +639,8 @@ export const vintageAsOf: <
     macroSeries: R,
     opts: VintageAsOfOptions<By, How, RS> = {},
   ): Frame<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>> => {
-    requireFrame(base, "macro.vintageAsOf", "base", { serverOnly: true });
-    requireFrame(macroSeries, "macro.vintageAsOf", "macroSeries", { serverOnly: true });
+    requireFrame(base, "macro.vintageAsOf", "base");
+    requireFrame(macroSeries, "macro.vintageAsOf", "macroSeries");
     const asOfCol = ident(opts.asOf ?? "date");
     const publishedAtCol = ident(opts.publishedAt ?? "published_at");
     const byList = byListOf(opts.by);
@@ -703,21 +703,23 @@ export const vintageAsOf: <
     }
 
     let leftFrame = base.untyped();
-    const leftRoles = leftFrame.roles();
-    const leftHasAnnotatedTime =
-      (leftRoles.roles.eventTime !== undefined && !leftRoles.inferred.includes("eventTime")) ||
-      (leftRoles.roles.knownAt !== undefined && !leftRoles.inferred.includes("knownAt"));
-    if (!leftHasAnnotatedTime || leftRoles.roles.eventTime === asOfCol) {
-      leftFrame = leftFrame.withRoles({ eventTime: asOfCol }).untyped();
+    const leftRoles = safeRoles(leftFrame);
+    if (leftRoles !== undefined) {
+      const leftHasAnnotatedTime =
+        (leftRoles.roles.eventTime !== undefined && !leftRoles.inferred.includes("eventTime")) ||
+        (leftRoles.roles.knownAt !== undefined && !leftRoles.inferred.includes("knownAt"));
+      if (!leftHasAnnotatedTime || leftRoles.roles.eventTime === asOfCol) {
+        leftFrame = withOptionalRoles(leftFrame, { eventTime: asOfCol }).untyped();
+      }
     }
 
     let rightFrame = macroSeries.untyped();
-    const rightRoles = rightFrame.roles();
-    const rightHasAnnotatedKnownAt =
-      rightRoles.roles.knownAt !== undefined && !rightRoles.inferred.includes("knownAt");
-    if (!rightHasAnnotatedKnownAt) {
-      rightFrame = rightFrame
-        .withRoles({
+    const rightRoles = safeRoles(rightFrame);
+    if (rightRoles !== undefined) {
+      const rightHasAnnotatedKnownAt =
+        rightRoles.roles.knownAt !== undefined && !rightRoles.inferred.includes("knownAt");
+      if (!rightHasAnnotatedKnownAt) {
+        rightFrame = withOptionalRoles(rightFrame, {
           knownAt: Object.freeze({ column: publishedAtCol }),
           ...(rightRoles.roles.eventTime === undefined || rightRoles.inferred.includes("eventTime")
             ? { eventTime: publishedAtCol }
@@ -725,33 +727,33 @@ export const vintageAsOf: <
           assumptions: Object.freeze([
             "macro.vintageAsOf: auto-annotated knownAt on unannotated macroSeries table",
           ]),
-        })
-        .untyped();
+        }).untyped();
+      }
     }
 
     if (useLatestPeriod && periodDateCol !== null) {
-      const rRolesNow = rightFrame.roles();
-      const existingEntities = rRolesNow.roles.entityKeys;
-      const entitiesMatchBy =
-        existingEntities === undefined || existingEntities.every((k) => byList.includes(k));
-      const hasUniqueOnPub =
-        rRolesNow.roles.uniqueOrder === true &&
-        rRolesNow.roles.eventTime === publishedAtCol &&
-        entitiesMatchBy;
-      const frontierKeys = [...new Set([...byList, publishedAtCol, periodDateCol])];
-      if (!hasUniqueOnPub) {
-        if (entitiesMatchBy && periodDateCol !== publishedAtCol && rRolesNow.roles.eventTime === publishedAtCol) {
-          rightFrame = rightFrame
-            .withRoles({
+      const rRolesNow = safeRoles(rightFrame);
+      if (rRolesNow !== undefined) {
+        const existingEntities = rRolesNow.roles.entityKeys;
+        const entitiesMatchBy =
+          existingEntities === undefined || existingEntities.every((k) => byList.includes(k));
+        const hasUniqueOnPub =
+          rRolesNow.roles.uniqueOrder === true &&
+          rRolesNow.roles.eventTime === publishedAtCol &&
+          entitiesMatchBy;
+        const frontierKeys = [...new Set([...byList, publishedAtCol, periodDateCol])];
+        if (!hasUniqueOnPub) {
+          if (entitiesMatchBy && periodDateCol !== publishedAtCol && rRolesNow.roles.eventTime === publishedAtCol) {
+            rightFrame = withOptionalRoles(rightFrame, {
               ...(byList.length > 0 ? { entityKeys: Object.freeze([...byList]) } : {}),
               eventTime: publishedAtCol,
               tieBreakSeq: periodDateCol,
-            })
-            .untyped();
-        } else {
-          rightFrame = rightFrame
-            .expect(law.unique(...(frontierKeys as [string, ...string[]])), { assume: true })
-            .untyped();
+            }).untyped();
+          } else {
+            rightFrame = rightFrame
+              .expect(law.unique(...(frontierKeys as [string, ...string[]])), { assume: true })
+              .untyped();
+          }
         }
       }
 
@@ -1778,8 +1780,8 @@ export const convertCurrency: <
       [CarryCol] extends [string] ? true : [FwdCol] extends [string] ? true : false
     >
   > => {
-    requireFrame(base, "macro.convertCurrency", "base", { serverOnly: true });
-    requireFrame(fxRates, "macro.convertCurrency", "fxRates", { serverOnly: true });
+    requireFrame(base, "macro.convertCurrency", "base");
+    requireFrame(fxRates, "macro.convertCurrency", "fxRates");
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.convertCurrency() takes an options record.");
     const valueCol = ident(opts.value);
     if (typeof opts.baseCurrency !== "string" || opts.baseCurrency.trim().length === 0) {
@@ -1839,8 +1841,8 @@ export const convertCurrency: <
     for (const c of tbCols) requireCol(fxRates, c, { caller: "macro.convertCurrency", label: "tieBreak" });
 
     // Preserve input measure semantics (`snapshot` vs `additive`) while transitioning currencyColumn -> fixed baseCurrency.
-    const baseRolesInfo = base.roles();
-    const valMeasure = (baseRolesInfo.roles.measures ?? []).find(([c]) => c === valueCol)?.[1];
+    const baseRolesInfo = safeRoles(base);
+    const valMeasure = (baseRolesInfo?.roles.measures ?? []).find(([c]) => c === valueCol)?.[1];
     const transitionedMeasure: Measure =
       valMeasure?.kind === "snapshot"
         ? Object.freeze({
@@ -1858,11 +1860,13 @@ export const convertCurrency: <
           });
 
     let leftFrame = base.untyped();
-    const leftHasAnnotatedTime =
-      (baseRolesInfo.roles.eventTime !== undefined && !baseRolesInfo.inferred.includes("eventTime")) ||
-      (baseRolesInfo.roles.knownAt !== undefined && !baseRolesInfo.inferred.includes("knownAt"));
-    if (!leftHasAnnotatedTime || baseRolesInfo.roles.eventTime === asOfCol) {
-      leftFrame = leftFrame.withRoles({ eventTime: asOfCol }).untyped();
+    if (baseRolesInfo !== undefined) {
+      const leftHasAnnotatedTime =
+        (baseRolesInfo.roles.eventTime !== undefined && !baseRolesInfo.inferred.includes("eventTime")) ||
+        (baseRolesInfo.roles.knownAt !== undefined && !baseRolesInfo.inferred.includes("knownAt"));
+      if (!leftHasAnnotatedTime || baseRolesInfo.roles.eventTime === asOfCol) {
+        leftFrame = withOptionalRoles(leftFrame, { eventTime: asOfCol }).untyped();
+      }
     }
 
     const sFxTime = "__macro_fx_time";
@@ -1875,8 +1879,11 @@ export const convertCurrency: <
     const needFxRetOnRight = localRetCol !== undefined && byList.length === 0;
 
     let rightFrame = fxRates.untyped();
-    const fxRolesInfo = rightFrame.roles();
-    const fxHasKnownAt = fxRolesInfo.roles.knownAt !== undefined && !fxRolesInfo.inferred.includes("knownAt");
+    const fxRolesInfo = safeRoles(rightFrame);
+    const fxHasKnownAt =
+      fxRolesInfo !== undefined &&
+      fxRolesInfo.roles.knownAt !== undefined &&
+      !fxRolesInfo.inferred.includes("knownAt");
 
     if (needFxRetOnRight) {
       const fxOrderSpec = [asc(fxTimeCol), ...tbCols.map((c) => asc(c))];
@@ -1926,14 +1933,14 @@ export const convertCurrency: <
       })
       .untyped()
       .select(...(rightAssignCols as [never, ...never[]]))
-      .untyped()
-      .withRoles({
-        eventTime: sFxTime,
-        entityKeys: Object.freeze([currencyCol]),
-        ...(tieBreak === "unique" ? { uniqueOrder: true as const } : {}),
-        ...(fxHasKnownAt ? { knownAt: Object.freeze({ column: sFxTime }) } : {}),
-      })
       .untyped();
+
+    rightFrame = withOptionalRoles(rightFrame, {
+      eventTime: sFxTime,
+      entityKeys: Object.freeze([currencyCol]),
+      ...(tieBreak === "unique" ? { uniqueOrder: true as const } : {}),
+      ...(fxHasKnownAt ? { knownAt: Object.freeze({ column: sFxTime }) } : {}),
+    }).untyped();
 
     const mappedTieBreak =
       tieBreak === "unique" ? "unique" : tbScratch.length === 1 ? tbScratch[0]! : tbScratch;
@@ -2026,13 +2033,9 @@ export const convertCurrency: <
       }
     }
 
-    return joined
-      .drop(...(dropCols as never[]))
-      .untyped()
-      .withRoles({
-        measures: Object.freeze([Object.freeze([outCol, transitionedMeasure] as const)]),
-      })
-      .typed<
+    return withOptionalRoles(joined.drop(...(dropCols as never[])).untyped(), {
+      measures: Object.freeze([Object.freeze([outCol, transitionedMeasure] as const)]),
+    }).typed<
         ConvertCurrencySchema<
           SchemaOfFrame<L>,
           ConvertCurrencyOutCol<Val, BaseCcy, As, Prefix>,

@@ -424,6 +424,10 @@ built     LocalFrame.drop
 built     LocalFrame.rename
 built     LocalFrame.assign
 built     LocalFrame.distinct
+built     LocalFrame.distinctValues
+built     LocalFrame.valueCounts
+built     LocalFrame.nanToNull
+built     LocalFrame.last
 built     LocalFrame.explode
 built     LocalFrame.sortBy
 built     LocalFrame.limit
@@ -432,6 +436,7 @@ built     LocalFrame.head
 built     LocalFrame.show
 built     LocalFrame.groupBy
 built     LocalFrame.agg
+built     LocalFrame.resample
 built     LocalFrame.join
 built     LocalFrame.leftJoin
 built     LocalFrame.asofJoin

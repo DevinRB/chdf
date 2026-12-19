@@ -166,6 +166,7 @@ TS2345  cannot semiJoin differing nominal entity-ID brands
 TS2345  cannot join branded entity ID directly to unbranded String column without concordance
 TS2345  cannot antiJoin branded entity ID to unbranded String column without concordance
 TS2353  cannot asofJoin differing nominal entity-ID brands
+TS2345  LocalFrame.asofJoin rejects differing nominal entity-ID brands
 TS2345  law.between requires a string column name
 TS2345  law.matches requires a string regex pattern
 TS2345  argMax requires at least one key

@@ -9,6 +9,7 @@ import {
   ChdfError,
   asc,
   canonicalize,
+  connect,
   createModel,
   law,
   loadPlan,
@@ -16,6 +17,8 @@ import {
   rollup,
   t,
   tableRef,
+  toLocal,
+  type Table,
 } from "../src/index.ts";
 import {
   balanceSheetRoles,
@@ -1582,3 +1585,116 @@ test("§5.6 [fixture]: macro.regimeAttribution minPeriods alias matches minObs a
     (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
   );
 });
+
+function assertMacroParity(remoteTbl: Table, localTbl: Table, label: string): void {
+  assert.deepEqual(
+    localTbl.columns.map((c) => c.name),
+    remoteTbl.columns.map((c) => c.name),
+    `${label}: column names mismatch`,
+  );
+  assert.equal(localTbl.numRows, remoteTbl.numRows, `${label}: row count mismatch`);
+  for (let r = 0; r < remoteTbl.numRows; r++) {
+    for (const col of remoteTbl.columns) {
+      const rv = remoteTbl.col(col.name).get(r);
+      const lv = localTbl.col(col.name).get(r);
+      if (rv === null || lv === null) {
+        assert.equal(lv, rv, `${label} row ${r} col ${col.name}`);
+      } else if (typeof rv === "number" && typeof lv === "number") {
+        assert.ok(Math.abs(lv - rv) <= 1e-9 * Math.max(1, Math.abs(rv)), `${label} row ${r} col ${col.name}: ${lv} vs ${rv}`);
+      } else if (typeof (rv as { toISOString?: () => string }).toISOString === "function") {
+        assert.equal(
+          (lv as { toISOString?: () => string }).toISOString?.(),
+          (rv as { toISOString: () => string }).toISOString(),
+          `${label} row ${r} col ${col.name}`,
+        );
+      } else {
+        assert.equal(lv, rv, `${label} row ${r} col ${col.name}`);
+      }
+    }
+  }
+}
+
+test("§5.6, §5.7, L9 [fixture]: macro.vintageAsOf and macro.convertCurrency produce identical results on toLocal() and ClickHouse", async () => {
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const mkt = tableRef(DB, "market_panel", { id: t.UInt8, country: t.String, date: t.Date, spy_px: t.Float64 });
+    const vint = tableRef(DB, "gdp_vintages", { country: t.String, period_date: t.Date, published_at: t.Date, gdp_yoy: t.Float64 });
+    const [mktTbl, vintTbl] = await Promise.all([conn.attach(mkt).collect(), conn.attach(vint).collect()]);
+
+    const remVint = await conn
+      .attach(vintageAsOf(mkt, vint, { by: "country", periodDate: "period_date" }).sortBy("id"))
+      .collect();
+    const locVint = vintageAsOf(toLocal(mktTbl) as never, toLocal(vintTbl) as never, {
+      by: "country",
+      periodDate: "period_date",
+    })
+      .sortBy("id")
+      .collect() as unknown as Table;
+    assertMacroParity(remVint, locVint, "macro.vintageAsOf(latestPeriod)");
+
+    const remStrict = await conn
+      .attach(vintageAsOf(mkt, vint, { by: "country", periodDate: "period_date", strictBefore: true }).sortBy("id"))
+      .collect();
+    const locStrict = vintageAsOf(toLocal(mktTbl) as never, toLocal(vintTbl) as never, {
+      by: "country",
+      periodDate: "period_date",
+      strictBefore: true,
+    })
+      .sortBy("id")
+      .collect() as unknown as Table;
+    assertMacroParity(remStrict, locStrict, "macro.vintageAsOf(strictBefore)");
+
+    db.exec(`DROP TABLE IF EXISTS ${DB}.macro_loc_fx_pos`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.macro_loc_fx_rates`);
+    db.exec(`CREATE TABLE ${DB}.macro_loc_fx_pos (pos String, date Date, currency String, mv Float64, pnl Float64, local_ret Float64) ENGINE = Memory`);
+    db.exec(`INSERT INTO ${DB}.macro_loc_fx_pos VALUES
+      ('US_EQ', '2025-01-01', 'USD', 1000.0, 50.0, 0.05),
+      ('EU_EQ', '2025-01-01', 'EUR', 1000.0, 40.0, 0.04),
+      ('JP_EQ', '2025-01-01', 'JPY', 100000.0, 2000.0, 0.02),
+      ('US_EQ', '2025-01-03', 'USD', 1020.0, 20.0, 0.02),
+      ('EU_EQ', '2025-01-03', 'EUR', 1050.0, 50.0, 0.05),
+      ('JP_EQ', '2025-01-03', 'JPY', 101000.0, 1000.0, 0.01)`);
+    db.exec(`CREATE TABLE ${DB}.macro_loc_fx_rates (currency String, quote_date Date, spot Float64, fwd Float64, carry Float64) ENGINE = Memory`);
+    db.exec(`INSERT INTO ${DB}.macro_loc_fx_rates VALUES
+      ('EUR', '2025-01-01', 1.1000, 1.1011, 0.0010),
+      ('EUR', '2025-01-02', 1.1220, 1.124244, 0.0020),
+      ('JPY', '2025-01-01', 0.0065, 0.006513, 0.0020),
+      ('JPY', '2025-01-02', 0.00663, 0.00664326, 0.0020)`);
+    const pos = tableRef(DB, "macro_loc_fx_pos", {
+      pos: t.String,
+      date: t.Date,
+      currency: t.String,
+      mv: t.Float64,
+      pnl: t.Float64,
+      local_ret: t.Float64,
+    });
+    const fx = tableRef(DB, "macro_loc_fx_rates", {
+      currency: t.String,
+      quote_date: t.Date,
+      spot: t.Float64,
+      fwd: t.Float64,
+      carry: t.Float64,
+    });
+    const [posTbl, fxTbl] = await Promise.all([conn.attach(pos).collect(), conn.attach(fx).collect()]);
+
+    const fxOpts = {
+      value: "mv" as const,
+      baseCurrency: "USD",
+      asOf: "date" as const,
+      time: "quote_date" as const,
+      spot: "spot" as const,
+      localReturn: "local_ret" as const,
+      carryRate: "carry" as const,
+    };
+    const remFx = await conn.attach(convertCurrency(pos, fx, fxOpts).sortBy("pos", "date")).collect();
+    const locFx = convertCurrency(toLocal(posTbl) as never, toLocal(fxTbl) as never, fxOpts)
+      .sortBy("pos", "date")
+      .collect() as unknown as Table;
+    assertMacroParity(remFx as never, locFx, "macro.convertCurrency");
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS ${DB}.macro_loc_fx_pos`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.macro_loc_fx_rates`);
+  }
+});
+

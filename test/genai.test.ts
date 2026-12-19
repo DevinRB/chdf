@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { canonicalize, ChdfError, loadPlan, planHash, rollup, t, tableRef, toLocal, type ColType, type CountCol, type Frame, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
+import { canonicalize, ChdfError, connect, loadPlan, planHash, rollup, t, tableRef, toLocal, type ColType, type CountCol, type Frame, type Table, type TFloat, type TInt, type TStr, type TTime } from "../src/index.ts";
 import { fromRows } from "../src/io.ts";
 import {
   agentTraceTree,
@@ -584,17 +584,9 @@ test("§5.6, L1 [fixture]: packs/genai enforces strict takes() allowlists, frame
     );
   }
 
-  // LocalFrame rejected cleanly with E-UNSUPPORTED-LOCAL on server-only functions
-  for (const fn of [tokenUsage(), latencyMetrics(), evalSummary(), agentTraceTree()]) {
-    assert.throws(
-      () => (fn as (f: unknown) => unknown)(local),
-      (err: unknown) => err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL",
-    );
-  }
-  assert.throws(
-    () => costAttribution(local as never, pricingFrame()),
-    (err: unknown) => err instanceof ChdfError && err.code === "E-UNSUPPORTED-LOCAL",
-  );
+  // LocalFrame is supported across tokenUsage / costAttribution / latencyMetrics / evalSummary / agentTraceTree
+  const evalLocal = (evalSummary() as unknown as (f: unknown) => { collect(): { readonly numRows: number } })(local);
+  assert.equal(evalLocal.collect().numRows, 1);
 
   // Missing / non-numeric columns rejected cleanly with E-NAME / E-TYPE
   assert.throws(
@@ -1062,4 +1054,77 @@ test("§5.6 [fixture]: packs/genai static output schemas preserve custom attrs, 
   const _badTree = (): unknown => treeF.c.SpanId;
   assert.equal(typeof _badTree, "function");
 });
+
+function assertGenaiParity(remoteTbl: Table, localTbl: Table, label: string): void {
+  assert.deepEqual(
+    localTbl.columns.map((c) => c.name),
+    remoteTbl.columns.map((c) => c.name),
+    `${label}: column names mismatch`,
+  );
+  assert.equal(localTbl.numRows, remoteTbl.numRows, `${label}: row count mismatch`);
+  for (let r = 0; r < remoteTbl.numRows; r++) {
+    for (const col of remoteTbl.columns) {
+      const rv = remoteTbl.col(col.name).get(r);
+      const lv = localTbl.col(col.name).get(r);
+      if (rv === null || lv === null) {
+        assert.equal(lv, rv, `${label} row ${r} col ${col.name}`);
+      } else if (typeof rv === "number" && typeof lv === "number") {
+        assert.ok(Math.abs(lv - rv) <= 1e-6 * Math.max(1, Math.abs(rv)), `${label} row ${r} col ${col.name}: ${lv} vs ${rv}`);
+      } else if (typeof (rv as { toISOString?: () => string }).toISOString === "function") {
+        assert.equal(
+          (lv as { toISOString?: () => string }).toISOString?.(),
+          (rv as { toISOString: () => string }).toISOString(),
+          `${label} row ${r} col ${col.name}`,
+        );
+      } else {
+        assert.equal(lv, rv, `${label} row ${r} col ${col.name}`);
+      }
+    }
+  }
+}
+
+test("§5.6, §5.7, L9 [fixture]: genai.tokenUsage, costAttribution, latencyMetrics, evalSummary, and agentTraceTree produce identical results on toLocal() and ClickHouse", async () => {
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const [llmData, pricingData, evalData, agentData] = await Promise.all([
+      conn.attach(llmFrame()).collect(),
+      conn.attach(pricingFrame()).collect(),
+      conn.attach(evalFrame()).collect(),
+      conn.attach(agentFrame()).collect(),
+    ]);
+    const llmLoc = toLocal(llmData) as never as ReturnType<typeof llmFrame>;
+    const pricingLoc = toLocal(pricingData) as never as ReturnType<typeof pricingFrame>;
+    const evalLoc = toLocal(evalData) as never as ReturnType<typeof evalFrame>;
+    const agentLoc = toLocal(agentData) as never as ReturnType<typeof agentFrame>;
+
+    assertGenaiParity(
+      await conn.attach(llmFrame().pipe(tokenUsage({ every: "1h", by: "model" }))).collect(),
+      llmLoc.pipe(tokenUsage({ every: "1h", by: "model" })).collect() as unknown as Table,
+      "genai.tokenUsage",
+    );
+    assertGenaiParity(
+      await conn.attach(costAttribution(llmFrame(), pricingFrame(), { summarize: true, by: ["model"] })).collect(),
+      costAttribution(llmLoc as never, pricingLoc as never, { summarize: true, by: ["model"] }).collect() as unknown as Table,
+      "genai.costAttribution",
+    );
+    assertGenaiParity(
+      await conn.attach(llmFrame().pipe(latencyMetrics({ every: "1h", quantiles: [0.5, 0.95] }))).collect(),
+      llmLoc.pipe(latencyMetrics({ every: "1h", quantiles: [0.5, 0.95] })).collect() as unknown as Table,
+      "genai.latencyMetrics",
+    );
+    assertGenaiParity(
+      await conn.attach(evalFrame().pipe(evalSummary({ by: ["model"] }))).collect(),
+      evalLoc.pipe(evalSummary({ by: ["model"] })).collect() as unknown as Table,
+      "genai.evalSummary",
+    );
+    assertGenaiParity(
+      await conn.attach(agentFrame().pipe(agentTraceTree())).collect(),
+      agentLoc.pipe(agentTraceTree()).collect() as unknown as Table,
+      "genai.agentTraceTree",
+    );
+  } finally {
+    await conn.disconnect();
+  }
+});
+
 

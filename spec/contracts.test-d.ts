@@ -2467,6 +2467,8 @@ brandFundTbl.join(brandRawTbl, { on: { fund_pretium_id: "fund_code" } });
 brandFundTbl.antiJoin(brandRawTbl, { on: { fund_pretium_id: "fund_code" } });
 // @ts-expect-error cannot asofJoin differing nominal entity-ID brands
 brandFundTbl.asofJoin(brandEntityTbl, { on: { fund_pretium_id: "entity_pretium_id" }, time: ["ts", "ts"], tieBreak: "unique" });
+// @ts-expect-error LocalFrame.asofJoin rejects differing nominal entity-ID brands
+(null as unknown as LocalFrame<{ readonly fund_pretium_id: ColType<TStr<string, "fund_pretium_id">, false>; readonly ts: ColType<TTime, false> }>).asofJoin(brandEntityTbl, { on: { fund_pretium_id: "entity_pretium_id" }, time: ["ts", "ts"], tieBreak: "unique" });
 // @ts-expect-error law.between requires a string column name
 law.between(123, 0, 1);
 // @ts-expect-error law.matches requires a string regex pattern
@@ -2705,3 +2707,53 @@ export {
   argMaxDyn,
   ergonomics534,
 };
+
+// ---- #532: LocalFrame parity closure (select computed/record, groupBy computed/dropNull, resample, nanToNull, distinctValues, valueCounts, last, join where, now) ----
+declare const localParityTbl: Table<{
+  readonly id: ColType<TInt<64, true>, false>;
+  readonly sym: ColType<TStr, false>;
+  readonly px: ColType<TFloat, true>;
+  readonly ts: ColType<TTime, false>;
+}>;
+declare const localParityRightTbl: Table<{
+  readonly sym: ColType<TStr, false>;
+  readonly bid: ColType<TFloat, false>;
+}>;
+const lpBase = toLocal(localParityTbl, { now: "2026-01-10T00:00:00Z" });
+const lpSelCb = lpBase.select((r) => ({ sym: r.sym, px2: r.px.mul(2) }));
+const lpSelRec = lpBase.select({ ticker: "sym", price: "px" });
+const lpGbComp = lpBase.groupBy((r) => ({ day: r.ts.dt.floor("1d") }), { dropNull: true }).agg((r) => ({
+  ewmPx: r.px.ewm({ halflife: "1h", orderBy: "ts" }),
+}));
+const lpResample = lpBase.resample("1h", { on: "ts", by: ["sym"], label: "right", fill: "linear" }).agg((r) => ({
+  meanPx: r.px.mean(),
+}));
+const lpResampleCap = lpBase.resample("1d", { on: "ts", fill: { policy: "locf", stalenessCap: "2d" } }).agg((r) => ({
+  lastPx: r.px.last({ orderBy: "ts" }),
+}));
+const lpNan = lpBase.nanToNull();
+const lpDv = lpBase.distinctValues("sym", { dropNull: true, search: "S" });
+const lpVc = lpBase.valueCounts("sym", { order: "value", dropNull: true });
+const lpLast = lpBase.last("1d", { on: "ts", now: "2026-01-10T00:00:00Z" });
+const lpJoinWhere = lpBase.leftJoin(localParityRightTbl, {
+  on: "sym",
+  where: (l, r) => l.px.gt(r.bid),
+});
+const lpNowCollect = lpLast.collect({ now: "2026-01-10T00:00:00Z" });
+const lpNowHead = lpLast.head(5, { now: "2026-01-10T00:00:00Z" });
+const lpNowShow = lpLast.show(5, { now: "2026-01-10T00:00:00Z" });
+const lpNowDesc = lpLast.describe({ now: "2026-01-10T00:00:00Z" });
+assert<Equal<typeof lpSelCb extends LocalFrame<infer S> ? keyof S : never, "sym" | "px2">>();
+assert<Equal<typeof lpSelRec extends LocalFrame<infer S> ? keyof S : never, "ticker" | "price">>();
+assert<Equal<typeof lpGbComp extends LocalFrame<infer S> ? keyof S : never, "day" | "ewmPx">>();
+assert<Equal<typeof lpResample extends LocalFrame<infer S> ? keyof S : never, "sym" | "ts" | "meanPx">>();
+assert<Equal<typeof lpResampleCap extends LocalFrame<infer S> ? keyof S : never, "ts" | "lastPx">>();
+assert<Equal<typeof lpJoinWhere extends LocalFrame<infer S> ? S["bid"]["nullable"] : never, true>>();
+void lpNan;
+void lpDv;
+void lpVc;
+void lpNowCollect;
+void lpNowHead;
+void lpNowShow;
+void lpNowDesc;
+

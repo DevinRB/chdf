@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { ChdfError, canonicalize, fn, law, lit, loadPlan, planHash, t, tableRef, ts } from "../src/index.ts";
+import { ChdfError, canonicalize, connect, fn, law, lit, loadPlan, planHash, t, tableRef, toLocal, ts, type Table } from "../src/index.ts";
 import {
   bondMetrics,
   bondPrice,
@@ -3499,4 +3499,130 @@ test("§5.6 [property]: Black-Scholes put-call parity, finite-difference Greeks,
     (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
   );
 });
+
+function assertQfParity(remoteTbl: Table, localTbl: Table, label: string): void {
+  assert.deepEqual(
+    localTbl.columns.map((c) => c.name),
+    remoteTbl.columns.map((c) => c.name),
+    `${label}: column names mismatch`,
+  );
+  assert.equal(localTbl.numRows, remoteTbl.numRows, `${label}: row count mismatch`);
+  for (let r = 0; r < remoteTbl.numRows; r++) {
+    for (const col of remoteTbl.columns) {
+      const rv = remoteTbl.col(col.name).get(r);
+      const lv = localTbl.col(col.name).get(r);
+      if (rv === null || lv === null) {
+        assert.equal(lv, rv, `${label} row ${r} col ${col.name}`);
+      } else if (typeof rv === "number" && typeof lv === "number") {
+        if (Number.isNaN(rv)) assert.ok(Number.isNaN(lv), `${label} row ${r} col ${col.name}: NaN`);
+        else assert.ok(Math.abs(lv - rv) <= 1e-9 * Math.max(1, Math.abs(rv)), `${label} row ${r} col ${col.name}: ${lv} vs ${rv}`);
+      } else if (typeof (rv as { toISOString?: () => string }).toISOString === "function") {
+        assert.equal(
+          (lv as { toISOString?: () => string }).toISOString?.(),
+          (rv as { toISOString: () => string }).toISOString(),
+          `${label} row ${r} col ${col.name}`,
+        );
+      } else {
+        assert.equal(lv, rv, `${label} row ${r} col ${col.name}`);
+      }
+    }
+  }
+}
+
+test("§5.6, §5.7, L9 [fixture]: qf.executionVsMid, qf.volTargetWeights, qf.portfolioReturns, and qf.stressGrid produce identical results on toLocal() and ClickHouse", async () => {
+  db.exec(`DROP TABLE IF EXISTS ${DB}.qf_loc_trades`);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.qf_loc_quotes`);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.qf_loc_panel`);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.qf_loc_hold`);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.qf_loc_scen`);
+
+  db.exec(`CREATE TABLE ${DB}.qf_loc_trades (sym String, ts DateTime('UTC'), price Float64, side String) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.qf_loc_trades VALUES ('AAPL', '2026-01-01 09:30:05', 100.10, 'buy'), ('AAPL', '2026-01-01 09:30:20', 99.95, 'sell')`);
+  db.exec(`CREATE TABLE ${DB}.qf_loc_quotes (sym String, ts DateTime('UTC'), bid Float64, ask Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.qf_loc_quotes VALUES ('AAPL', '2026-01-01 09:30:00', 100.00, 100.20), ('AAPL', '2026-01-01 09:30:15', 99.90, 100.10)`);
+
+  db.exec(`CREATE TABLE ${DB}.qf_loc_panel (asset String, day Date, close Float64, w Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.qf_loc_panel VALUES
+    ('SPY', '2026-01-01', 100.0, 0.6), ('SPY', '2026-01-02', 102.0, 0.5), ('SPY', '2026-01-05', 101.0, 0.7), ('SPY', '2026-01-06', 103.0, 0.6),
+    ('TLT', '2026-01-01',  50.0, 0.4), ('TLT', '2026-01-02',  49.5, 0.5), ('TLT', '2026-01-05',  50.5, 0.3), ('TLT', '2026-01-06',  50.0, 0.4)`);
+
+  db.exec(`CREATE TABLE ${DB}.qf_loc_hold (book String, mv Float64, dv01 Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.qf_loc_hold VALUES ('rates', 1000000, -450), ('rates', 500000, -150), ('credit', 250000, -80)`);
+  db.exec(`CREATE TABLE ${DB}.qf_loc_scen (scenario String, r_bps Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.qf_loc_scen VALUES ('up25', 25), ('dn25', -25)`);
+
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const trades = tableRef(DB, "qf_loc_trades", { sym: t.String, ts: t.DateTime("UTC"), price: t.Float64, side: t.String });
+    const quotes = tableRef(DB, "qf_loc_quotes", { sym: t.String, ts: t.DateTime("UTC"), bid: t.Float64, ask: t.Float64 });
+    const panel = tableRef(DB, "qf_loc_panel", { asset: t.String, day: t.Date, close: t.Float64, w: t.Float64 }).withRoles({
+      eventTime: "day",
+      entityKeys: ["asset"],
+      uniqueOrder: true,
+    });
+    const hold = tableRef(DB, "qf_loc_hold", { book: t.String, mv: t.Float64, dv01: t.Float64 });
+    const scen = tableRef(DB, "qf_loc_scen", { scenario: t.String, r_bps: t.Float64 });
+
+    const [tTbl, qTbl, pTbl, hTbl, sTbl] = await Promise.all([
+      conn.attach(trades).collect(),
+      conn.attach(quotes).collect(),
+      conn.attach(panel).collect(),
+      conn.attach(hold).collect(),
+      conn.attach(scen).collect(),
+    ]);
+
+    const remExec = await conn
+      .attach(executionVsMid(trades, quotes, { on: "sym", time: ["ts", "ts"], price: "price", side: "side" }).sortBy("sym", "ts"))
+      .collect();
+    const locExec = executionVsMid(toLocal(tTbl) as never, toLocal(qTbl) as never, {
+      on: "sym",
+      time: ["ts", "ts"],
+      price: "price",
+      side: "side",
+    })
+      .sortBy("sym", "ts")
+      .collect() as unknown as Table;
+    assertQfParity(remExec, locExec, "qf.executionVsMid");
+
+    const remVt = await conn
+      .attach(panel.pipe(volTargetWeights({ price: "close", by: "asset", orderBy: "day", rows: 3, minPeriods: 2, targetVol: 0.15 })).sortBy("asset", "day"))
+      .collect();
+    const locVt = (toLocal(pTbl) as never as typeof panel)
+      .pipe(volTargetWeights({ price: "close", by: "asset", orderBy: "day", rows: 3, minPeriods: 2, targetVol: 0.15 }))
+      .sortBy("asset", "day")
+      .collect() as unknown as Table;
+    assertQfParity(remVt, locVt, "qf.volTargetWeights");
+
+    const portPanel = panel.assign((r) => ({ ret: r.close.pctChange(1, { by: "asset", orderBy: "day" }) }));
+    const portLocalBase = toLocal(pTbl).assign((r) => ({ ret: r.close.pctChange(1, { by: "asset", orderBy: "day" }) }));
+    const remPort = await conn
+      .attach(
+        portPanel
+          .pipe(portfolioReturns({ returns: "ret", weight: "w", asset: "asset", orderBy: "day", lagWeights: 1, costBps: 5, volRows: 2 }))
+          .sortBy("day"),
+      )
+      .collect();
+    const locPort = (portLocalBase as never as typeof portPanel)
+      .pipe(portfolioReturns({ returns: "ret", weight: "w", asset: "asset", orderBy: "day", lagWeights: 1, costBps: 5, volRows: 2 }))
+      .sortBy("day")
+      .collect() as unknown as Table;
+    assertQfParity(remPort, locPort, "qf.portfolioReturns");
+
+    const remGrid = await conn
+      .attach(stressGrid(hold, scen, { marketValue: "mv", dv01: "dv01", rateShockBps: "r_bps", by: ["scenario", "book"] }).sortBy("scenario", "book"))
+      .collect();
+    const locGrid = stressGrid(toLocal(hTbl) as never, toLocal(sTbl) as never, {
+      marketValue: "mv",
+      dv01: "dv01",
+      rateShockBps: "r_bps",
+      by: ["scenario", "book"],
+    })
+      .sortBy("scenario", "book")
+      .collect() as unknown as Table;
+    assertQfParity(remGrid, locGrid, "qf.stressGrid");
+  } finally {
+    await conn.disconnect();
+  }
+});
+
 

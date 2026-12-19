@@ -5286,6 +5286,12 @@ export declare const exact: {
   ) => Agg<TFloat, true>;
 };
 
+/** Options for synchronous local execution via `toLocal()` and its terminals (L10). */
+export interface LocalFrameOptions {
+  /** Deterministic ISO-8601 instant with timezone used for `ago()`, `now()`, and `last()` (L10: never reads wall clock). */
+  readonly now?: string;
+}
+
 /** Join options for `LocalFrame.leftJoin` (decision 0118). */
 export interface LocalLeftJoinOptions<
   L extends Schema,
@@ -5295,6 +5301,8 @@ export interface LocalLeftJoinOptions<
 > {
   /** Same-named key column(s), or a `{ leftKey: "rightKey" }` map. Left key names stay in the output (S9). */
   readonly on: On;
+  /** Extra conditions beyond key equality. */
+  readonly where?: (left: RowOf<L>, right: RowOf<R>) => BoolValue | readonly BoolValue[];
   /** Makes NULL keys match each other (S6). */
   readonly nullsEqual?: boolean;
   /** Appended to colliding right-side column names. Default `"_right"` (S9). */
@@ -5313,17 +5321,29 @@ export interface LocalJoinOptions<
 }
 
 /**
- * Local execution (§3.2, §5.7; exported from `chdf`, decisions 0097, 0118, 0122, 0129, 0133, 0139, 0151): a listed
- * subset over a fetched table, each verb parity-tested against the server. Anything outside the listed subset
- * throws `E-UNSUPPORTED-LOCAL`.
+ * Local execution (§3.2, §5.7; exported from `chdf`, decisions 0097, 0118, 0122, 0129, 0133, 0139, 0151, 0172):
+ * a listed subset over a fetched table, each verb parity-tested against the server. Anything outside the listed
+ * subset throws `E-UNSUPPORTED-LOCAL`.
  */
 export interface LocalFrame<S extends Schema = DynamicSchema> {
   filter(...predicates: readonly Predicate<S>[]): LocalFrame<S>;
   select<const K extends keyof S & string>(...names: readonly [K, ...K[]]): LocalFrame<Simplify<Pick<S, K>>>;
+  select<R extends ExprRecord>(build: (r: RowOf<S>) => R): LocalFrame<Simplify<SchemaOf<R>>>;
+  select<const R extends SelectRecord<S>>(spec: R): LocalFrame<Simplify<SelectSchema<S, R>>>;
   drop<const K extends keyof S & string>(...names: readonly [K, ...K[]]): LocalFrame<Simplify<Omit<S, K>>>;
   rename<const M extends { readonly [K in keyof S]?: string }>(names: M): LocalFrame<AsSchema<Simplify<Renamed<S, M>>>>;
   assign<R extends ExprRecord>(build: ((r: RowOf<S>) => R) | R): LocalFrame<Assigned<S, R>>;
   distinct(): LocalFrame<S>;
+  distinctValues<K extends keyof S & string>(
+    column: K,
+    options?: DistinctValuesOptions,
+  ): LocalFrame<{ readonly value: S[K] }>;
+  valueCounts<K extends keyof S & string>(
+    column: K,
+    options?: ValueCountsOptions,
+  ): LocalFrame<{ readonly value: S[K]; readonly count: ColType<TInt<64, false>, false> }>;
+  nanToNull(): LocalFrame<NanToNull<S>>;
+  last(back: FixedDurationInput, options?: { readonly on?: TemporalKey<S>; readonly tz?: string; readonly now?: string }): LocalFrame<S>;
   explode<const K extends keyof S & string, const As extends string = K, const Outer extends boolean = false>(
     column: K,
     options?: ExplodeOptions<As, Outer>,
@@ -5331,12 +5351,23 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   sortBy(...keys: readonly SortSpec<S>[]): LocalFrame<S>;
   limit(n: number, options?: { readonly offset?: number }): LocalFrame<S>;
   limitBy<const K extends keyof S & string>(n: number, options: { readonly by: K | readonly K[]; readonly offset?: number }): LocalFrame<S>;
-  head(n?: number): Table<S>;
-  show(n?: number): Table<S>;
-  groupBy<const K extends keyof S & string>(keys: K | readonly K[]): {
+  head(n?: number, options?: LocalFrameOptions): Table<S>;
+  show(n?: number, options?: LocalFrameOptions): Table<S>;
+  groupBy<const K extends keyof S & string>(keys: K | readonly K[], options?: { readonly dropNull?: boolean }): {
     agg<R extends AggRecord>(build: ((r: RowOf<S>) => R) | R): LocalFrame<Simplify<Pick<S, K> & SchemaOf<R>>>;
   };
+  groupBy<K extends ExprRecord>(keys: ((r: RowOf<S>) => K) | K, options?: { readonly dropNull?: boolean }): {
+    agg<R extends AggRecord>(build: ((r: RowOf<S>) => R) | R): LocalFrame<Simplify<SchemaOf<K> & SchemaOf<R>>>;
+  };
   agg<R extends AggRecord>(build: ((r: RowOf<S>) => R) | R): LocalFrame<Simplify<SchemaOf<R>>>;
+  resample<On extends TemporalKey<S>, const K extends keyof S & string = never, const Fill extends ResampleFill = "none">(
+    every: DurationInput,
+    options: ResampleOptions<S, On, K, Fill>,
+  ): {
+    agg<R extends AggRecord>(
+      build: ((r: RowOf<S>) => R) | R,
+    ): LocalFrame<Simplify<Pick<S, K> & { readonly [P in On]: ColType<TTime, false> } & FilledSchema<R, Fill>>>;
+  };
   join<
     S2 extends Schema,
     const On extends JoinOn<S, S2>,
@@ -5362,7 +5393,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
     Status extends string = never,
   >(
     right: LocalFrame<S2> | Table<S2>,
-    options: AsofOptions<S, S2, On, How, RS, Status>,
+    options: AsofOptions<S, S2, On, How, RS, Status> & CheckJoinBrands<S, S2, On>,
   ): LocalFrame<Simplify<Joined<S, S2, On, How, RS> & { readonly [P in Status]: ColType<MatchStatus, false> }>>;
   union(...others: readonly (LocalFrame<S> | Table<S>)[]): LocalFrame<S>;
   latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): LocalFrame<S>;
@@ -5381,7 +5412,7 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   info(): FrameInfo;
   /** Pure synchronous per-column summary statistics (`nulls`, `nans`, `distinct`, `min`, `max`, `mean`, `top`) over the local rows (L10, decision 0129). */
   describe<const K extends keyof S & string = keyof S & string>(
-    options?: { readonly columns?: readonly K[]; readonly top?: number },
+    options?: { readonly columns?: readonly K[]; readonly top?: number; readonly now?: string },
   ): Profile<K>;
   /** Returns the single row; throws `ChdfError` (`E-LAW`) if the result has 0 rows or more than 1 row (L10). */
   one(): RowJs<S>;
@@ -5389,9 +5420,9 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   maybeOne(): RowJs<S> | undefined;
   /** The first value of one column, or `null` when empty (or throws `E-LAW` when `strict: true` and count !== 1) (L10). */
   scalar<K extends keyof S & string>(column?: K, options?: { readonly strict?: boolean }): Js<S[K]["dtype"]> | null;
-  collect(): Table<S>;
+  collect(options?: LocalFrameOptions): Table<S>;
 }
-export declare function toLocal<S extends Schema>(table: Table<S>): LocalFrame<S>;
+export declare function toLocal<S extends Schema>(table: Table<S>, options?: LocalFrameOptions): LocalFrame<S>;
 
 /**
  * Canonical source (§3.2, §5.4; exported from `chdf`, decisions 0060, 0066,

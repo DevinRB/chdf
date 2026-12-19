@@ -8,11 +8,14 @@ import { Engine } from "../dogfood/engine.ts";
 import {
   ChdfError,
   canonicalize,
+  connect,
   law,
   loadPlan,
   planHash,
   t,
   tableRef,
+  toLocal,
+  type Table,
 } from "../src/index.ts";
 import {
   calendarSpread,
@@ -1572,5 +1575,100 @@ test("§5.6 [fixture]: treasuryBasis and cheapestToDeliver match published Hull 
   assert.equal(ctd[1]!.contract, "ZN_CME");
   assert.equal(ctd[1]!.bond_id, "NOTE_A", "CME ZN cheapest-to-deliver is Note A (98.60 / 0.9069)");
 });
+
+function assertFutParity(remoteTbl: Table, localTbl: Table, label: string): void {
+  assert.deepEqual(
+    localTbl.columns.map((c) => c.name),
+    remoteTbl.columns.map((c) => c.name),
+    `${label}: column names mismatch`,
+  );
+  assert.equal(localTbl.numRows, remoteTbl.numRows, `${label}: row count mismatch`);
+  for (let r = 0; r < remoteTbl.numRows; r++) {
+    for (const col of remoteTbl.columns) {
+      const rv = remoteTbl.col(col.name).get(r);
+      const lv = localTbl.col(col.name).get(r);
+      if (rv === null || lv === null) {
+        assert.equal(lv, rv, `${label} row ${r} col ${col.name}`);
+      } else if (typeof rv === "number" && typeof lv === "number") {
+        assert.ok(Math.abs(lv - rv) <= 1e-9 * Math.max(1, Math.abs(rv)), `${label} row ${r} col ${col.name}: ${lv} vs ${rv}`);
+      } else if (typeof (rv as { toISOString?: () => string }).toISOString === "function") {
+        assert.equal(
+          (lv as { toISOString?: () => string }).toISOString?.(),
+          (rv as { toISOString: () => string }).toISOString(),
+          `${label} row ${r} col ${col.name}`,
+        );
+      } else {
+        assert.equal(lv, rv, `${label} row ${r} col ${col.name}`);
+      }
+    }
+  }
+}
+
+test("§5.6, §5.7, L9 [fixture]: futures.continuousReturns and futures.cheapestToDeliver produce identical results on toLocal() and ClickHouse", async () => {
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const bars = tableRef(DB, "active_bars", {
+      root: t.String,
+      date: t.Date,
+      contract: t.String,
+      close: t.Float64,
+      prev_contract_close: t.Nullable(t.Float64),
+    }).expect(law.unique("root", "date"), { assume: true });
+    db.exec(`DROP TABLE IF EXISTS ${DB}.fut_loc_ctd`);
+    db.exec(`CREATE TABLE ${DB}.fut_loc_ctd (contract String, dt Date, bond_id String, clean Float64, fut Float64, cf Float64, days UInt16, repo Float64) ENGINE = Memory`);
+    db.exec(`INSERT INTO ${DB}.fut_loc_ctd VALUES
+      ('US_HULL', '2025-05-01', 'BOND_1', 99.50, 93.25, 1.0382, 60, 0.10),
+      ('US_HULL', '2025-05-01', 'BOND_2', 143.50, 93.25, 1.5188, 60, 0.10),
+      ('US_HULL', '2025-05-01', 'BOND_3', 119.75, 93.25, 1.2615, 60, 0.10),
+      ('ZN_CME',  '2025-05-01', 'NOTE_A', 98.60, 108.25, 0.9069, 90, 0.05),
+      ('ZN_CME',  '2025-05-01', 'NOTE_B', 102.30, 108.25, 0.9365, 90, 0.05)`);
+    const ctdTbl = tableRef(DB, "fut_loc_ctd", {
+      contract: t.String,
+      dt: t.Date,
+      bond_id: t.String,
+      clean: t.Float64,
+      fut: t.Float64,
+      cf: t.Float64,
+      days: t.UInt16,
+      repo: t.Float64,
+    });
+    const [barsData, ctdData] = await Promise.all([conn.attach(bars).collect(), conn.attach(ctdTbl).collect()]);
+
+    const remCont = await conn
+      .attach(
+        bars
+          .pipe(continuousReturns({ close: "close", contract: "contract", prevContractClose: "prev_contract_close", by: "root", orderBy: "date" }))
+          .sortBy("root", "date"),
+      )
+      .collect();
+    const locCont = (toLocal(barsData) as never as typeof bars)
+      .pipe(continuousReturns({ close: "close", contract: "contract", prevContractClose: "prev_contract_close", by: "root", orderBy: "date" }))
+      .sortBy("root", "date")
+      .collect() as unknown as Table;
+    assertFutParity(remCont, locCont, "futures.continuousReturns");
+
+    const ctdSpec = {
+      contract: "contract",
+      date: "dt",
+      bondId: "bond_id",
+      cleanPrice: "clean",
+      futuresPrice: "fut",
+      conversionFactor: "cf",
+      daysToDelivery: "days",
+      repoRate: "repo",
+      criterion: "min_net_basis",
+    } as const;
+    const remCtd = await conn.attach(ctdTbl.pipe(cheapestToDeliver(ctdSpec)).sortBy("contract")).collect();
+    const locCtd = (toLocal(ctdData) as never as typeof ctdTbl)
+      .pipe(cheapestToDeliver(ctdSpec))
+      .sortBy("contract")
+      .collect() as unknown as Table;
+    assertFutParity(remCtd, locCtd, "futures.cheapestToDeliver");
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS ${DB}.fut_loc_ctd`);
+  }
+});
+
 
 
