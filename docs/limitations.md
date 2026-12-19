@@ -10,9 +10,10 @@ For architectural rationale and milestone decisions, see [`decisions/`](../decis
 ## Expressions, Built-ins, and Type Casts
 
 ### Type casts (`cast`)
-- **Refused type casts (`E-CAPABILITY`)** — ClickHouse cannot convert every source/target type pair safely or unambiguously (e.g., unknown `TAny` types, `LowCardinality` / `FixedString` / `SimpleAggregateFunction` wrappers as cast targets, non-scalar casts, `String` to `Date`/`Date32`, `Date32` to `Date`, or conversions between untagged `DateTime`/`DateTime64` timezones).
+- **Refused type casts (`E-CAPABILITY`)** — ClickHouse cannot convert every source/target type pair safely or unambiguously (e.g., unknown `TAny` types, `LowCardinality` / `FixedString` / `SimpleAggregateFunction` wrappers as cast targets, non-scalar casts, `String` to `Date`/`Date32`, `Date32` or `DateTime*` to `Date`, unzoned `DateTime*` to `Date32`, `Date`/`Date32` to unzoned `DateTime*`, zone-stripping casts from zoned timestamps to unzoned timestamps, or lossy `DateTime64` precision downcasts).
   - **Workaround:** Cast to concrete scalar target types with matching timezone tags, or parse string dates explicitly with `dt.parseDate()` / `dt.parseDateTime()`.
   - **Site:** <code>src/bind.ts :: Compiling a cast to ${node.to} from ${arg.rt.text || "an unknown type"}</code>
+  - **Site:** <code>src/local.ts :: Compiling a cast to ${toText} from ${fromText}</code>
 
 ### Conditionals (`when`)
 - **`when()` without `otherwise()` on non-scalar types** — Omitting `otherwise()` turns unmatched rows into `NULL`, and ClickHouse cannot wrap non-scalar values (`Array`, `Map`, `Tuple`, `JSON`) in `Nullable(...)`.

@@ -738,7 +738,7 @@
       "example": "r.date.dt.floorDate(\"1mo\")"
     },
     "dt.diff": {
-      "summary": "Return the signed elapsed time `this - other` as a `Float64` in the chosen fixed unit (`\"ns\"` to `\"w\"`, or `\"d\"`/`\"w\"` on dates).",
+      "summary": "Return the signed elapsed or calendar difference `this - other` as a `Float64` in fixed units (`\"ns\"` to `\"w\"`) or calendar units (`\"mo\"`, `\"q\"`, `\"y\"`, supporting optional `{ tz }` per S15 on timestamps).",
       "example": "r.merged_at.dt.diff(r.created_at, \"h\")"
     },
     "dt.year": {
@@ -830,16 +830,44 @@
       "example": "r.date.isEndOfMonth()"
     },
     "addMonths": {
-      "summary": "Shift by N calendar months.",
+      "summary": "Shift by N calendar months (uses column zone or `{ tz }` on timestamps).",
       "example": "r.date.addMonths(-1)"
     },
     "addDays": {
-      "summary": "Shift by N calendar days.",
+      "summary": "Shift by N calendar days (uses column zone or `{ tz }` on timestamps).",
       "example": "r.date.addDays(-35)"
     },
     "startOfQuarter": {
       "summary": "First calendar day of the quarter.",
       "example": "r.date.startOfQuarter()"
+    },
+    "startOfMonth": {
+      "summary": "First calendar day of the month.",
+      "example": "r.date.startOfMonth()"
+    },
+    "startOfYear": {
+      "summary": "First calendar day of the year.",
+      "example": "r.date.startOfYear()"
+    },
+    "startOfWeek": {
+      "summary": "ISO Monday start of the calendar week (`Date32`).",
+      "example": "r.date.startOfWeek()"
+    },
+    "endOfQuarter": {
+      "summary": "Last calendar day of the quarter (`Date32`).",
+      "example": "r.date.endOfQuarter()"
+    },
+    "endOfYear": {
+      "summary": "Last calendar day of the year (`Date32`).",
+      "example": "r.date.endOfYear()"
+    },
+    "addYears": {
+      "summary": "Shift by N calendar years (uses column zone or `{ tz }` on timestamps).",
+      "example": "r.date.addYears(-1)"
+    },
+    "addWeeks": {
+      "summary": "Shift by N calendar weeks (uses column zone or `{ tz }` on timestamps).",
+      "example": "r.date.addWeeks(2)"
     },
     "round": {
       "summary": "Round a numeric expression to `decimals` places (default 0) using half-to-even tie breaking.",
@@ -963,7 +991,7 @@
       "example": "semanticOverlay(conn, overlay)"
     },
     "toLocal": {
-      "summary": "Wrap a materialized `Table` for zero-network client-side execution: `filter`, `select` (names, alias records, computed), `drop`, `rename`, `assign`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `nanToNull`, `sortBy`, `limit`, `limitBy`, `last`, `head`, `show`, `union`, `latestBy`, `expect` (`unique`/`notNull`/`between`/`matches`), `agg`/`groupBy` (`dropNull`, computed keys), `resample`, `ewm`, windows (`over`, `shift`, `cum`, `roll`), all `71` core built-ins, `Map.at`, `relativeTime` (via explicit `{ now }`), `join` (`inner`/`left`/`full`/`semi`/`anti`, `where`), and `asofJoin`.",
+      "summary": "Wrap a materialized `Table` for zero-network client-side execution: `filter`, `select` (names, alias records, computed), `drop`, `rename`, `assign`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `nanToNull`, `sortBy`, `limit`, `limitBy`, `last`, `head`, `show`, `union`, `latestBy`, `expect` (`unique`/`notNull`/`between`/`matches`), `agg`/`groupBy` (`dropNull`, computed keys), `resample`, `ewm`, windows (`over`, `shift`, `cum`, `roll`), all `78` core built-ins, `Map.at`, `relativeTime` (via explicit `{ now }`), `join` (`inner`/`left`/`full`/`semi`/`anti`, `where`), and `asofJoin`.",
       "signature": "toLocal(table, { now? })",
       "example": "toLocal(tbl).filter((r) => r.price.gt(500000)).show(5)"
     },

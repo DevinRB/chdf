@@ -39,7 +39,8 @@ builtin        = "str.len" | "str.lower" | "str.upper" | "str.slice" | "str.cont
                | "dt.week" | "dt.quarter" | "dt.format" | "dt.parse" | "arr.len" | "arr.at"
                | "arr.contains" | "arr.map" | "arr.filter" | "arr.exists" | "arr.all" | "arr.distinct" | "arr.sort"
                | "arr.flatten" | "arr.sum" | "jsonPath" | "tupleAt" | "keys" | "plus" | "minus"
-               | "lastDayOfMonth" | "isEndOfMonth" | "addMonths" | "addDays" | "startOfQuarter" | "round"
+               | "lastDayOfMonth" | "isEndOfMonth" | "addMonths" | "addDays" | "startOfQuarter"
+               | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfQuarter" | "endOfYear" | "addYears" | "addWeeks" | "round"
                | "floor" | "ceil" | "sign" | "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc"
                | "coalesce" | "greatest" | "least" ;
 reduction      = "count" | "sum" | "sumOrNull" | "mean" | "min" | "max" | "nunique" | "quantile" | "median"

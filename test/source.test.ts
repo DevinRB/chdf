@@ -586,3 +586,42 @@ test("§5.1, §5.3 [fixture]: toSource/parseSource and spec/source.ebnf round-tr
   assert.notEqual(code(() => parseSource("chdf 0.5.0\nscan(market, quotes_src_511).groupBy(loan_id).agg(x: ltv.argMax([]))", SAFE)), "ok");
   assert.notEqual(code(() => parseSource("chdf 0.5.0\nscan(market, quotes_src_511).groupBy(loan_id).agg(x: ltv.argMax())", SAFE)), "ok");
 });
+
+test("§5.1, §5.4, S15 [fixture]: (#529) toSource/parseSource and spec/source.ebnf round-trip remaining calendar primitives, tz-aware shifts, calendar dt.diff, and safe temporal casts", () => {
+  const cal = tableRef("market", "cal_src_529", {
+    d: t.Date,
+    d32: t.Date32,
+    ts: t.DateTime64(3, "America/New_York"),
+    unz: t.DateTime(),
+    n: t.Int32,
+  });
+  const q = cal.select((r) => ({
+    sow_d: r.d.startOfWeek(),
+    som_d: r.d.startOfMonth(),
+    soy_d: r.d.startOfYear(),
+    eoq_d32: r.d32.endOfQuarter(),
+    eoy_d32: r.d32.endOfYear(),
+    ay_d: r.d.addYears(1),
+    aw_d: r.d32.addWeeks(r.n),
+    sow_ts: r.ts.startOfWeek({ tz: "UTC" }),
+    eoy_ts: r.ts.endOfYear({ tz: "UTC" }),
+    am_tz: r.unz.addMonths(-1, { tz: "UTC" }),
+    ad_tz: r.unz.addDays(7, { tz: "America/New_York" }),
+    ay_tz: r.ts.addYears(2, { tz: "UTC" }),
+    aw_tz: r.ts.addWeeks(-3, { tz: "UTC" }),
+    diff_d: r.d.dt.diff(lit("2026-01-01", t.Date), "mo"),
+    diff_ts: r.ts.dt.diff(now(), "y", { tz: "UTC" }),
+    c_d32: r.ts.cast(t.Date32),
+    c_ts64: r.d32.cast(t.DateTime64(6, "UTC")),
+  }));
+  const src = toSource(q.toIR());
+  for (const needle of ["startOfWeek(", "startOfMonth(", "startOfYear(", "endOfQuarter(", "endOfYear(", "addYears(", "addWeeks(", "tz: 'UTC'", ".dt.diff("]) {
+    assert.ok(src.includes(needle), `${needle} missing from:\n${src}`);
+  }
+  assert.ok(grammarReads(src), `spec/source.ebnf rejected:\n${src}`);
+  assert.equal(roundTrip(q.toIR(), SAFE), undefined);
+  assert.equal(toSource(parseSource(src, SAFE)), src);
+  assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, cal_src_529).select(x: d.startOfWeek(foo: 'bar'))", SAFE)), "E-IR");
+  assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, cal_src_529).select(x: ts.addMonths(1, tz: 'Not A Zone'))", SAFE)), "E-IR");
+});
+

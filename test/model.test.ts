@@ -2009,9 +2009,9 @@ test("§4.3, §8.1, L8, L11, S8, S15, S19 [fixture]: H2 Semantic Layer v2 RLS po
   );
 });
 
-// ---- #522: Exhaustive replayNode() coverage (71 builtins, 24 kernels, subquery) ------------
+// ---- #522: Exhaustive replayNode() coverage (78 builtins, 24 kernels, subquery) ------------
 
-test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture]: replayNode exhaustively round-trips all 71 builtins, all 24 kernels, and subquery across snapshotOf -> catalog -> createModel -> summarize/fromRequest -> SQL (#522)", () => {
+test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture]: replayNode exhaustively round-trips all 78 builtins, all 24 kernels, and subquery across snapshotOf -> catalog -> createModel -> summarize/fromRequest -> SQL (#522)", () => {
   const eventsCols = {
     id: t.UInt32,
     ts: t.DateTime("UTC"),
@@ -2128,9 +2128,27 @@ test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture
             t_ieom_date: r.day.isEndOfMonth(),
             t_ieom_tz: r.ts.isEndOfMonth({ tz: "America/New_York" }),
             t_add_mo: r.day.addMonths(2),
+            t_add_mo_tz: r.ts.addMonths(2, { tz: "America/New_York" }),
             t_add_days: r.day32.addDays(-3),
+            t_add_days_tz: r.ts.addDays(-3, { tz: "America/New_York" }),
+            t_add_yr: r.day.addYears(1),
+            t_add_yr_tz: r.ts.addYears(1, { tz: "America/New_York" }),
+            t_add_wk: r.day32.addWeeks(2),
+            t_add_wk_tz: r.ts.addWeeks(2, { tz: "America/New_York" }),
+            t_sow_date: r.day.startOfWeek(),
+            t_sow_tz: r.ts.startOfWeek({ tz: "America/New_York" }),
+            t_som_date: r.day.startOfMonth(),
+            t_som_tz: r.ts.startOfMonth({ tz: "America/New_York" }),
             t_soq_date: r.day.startOfQuarter(),
             t_soq_tz: r.ts.startOfQuarter({ tz: "America/New_York" }),
+            t_soy_date: r.day.startOfYear(),
+            t_soy_tz: r.ts.startOfYear({ tz: "America/New_York" }),
+            t_eoq_date: r.day.endOfQuarter(),
+            t_eoq_tz: r.ts.endOfQuarter({ tz: "America/New_York" }),
+            t_eoy_date: r.day.endOfYear(),
+            t_eoy_tz: r.ts.endOfYear({ tz: "America/New_York" }),
+            t_diff_cal: r.day.dt.diff(lit("2026-01-01", t.Date), "mo"),
+            t_diff_cal_tz: r.ts.dt.diff(lit("2026-01-01T00:00:00Z", t.DateTime64(3, "UTC")), "q", { tz: "America/New_York" }),
             m_round0: r.amount.round(),
             m_round2: r.amount.round(2),
             m_floor: r.amount.floor(),
@@ -2226,7 +2244,7 @@ test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture
     semantics: overlays,
   });
 
-  // Walk serialized snapshot ASTs and prove 100% coverage of all 71 builtins, all 24 kernels, and subquery.
+  // Walk serialized snapshot ASTs and prove 100% coverage of all 78 builtins, all 24 kernels, and subquery.
   const seenBuiltins = new Set<string>();
   const seenKernels = new Set<string>();
   const seenKinds = new Set<string>();

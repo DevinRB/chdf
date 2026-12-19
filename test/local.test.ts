@@ -3254,6 +3254,304 @@ test("§5.7, §8.3, L7 [fixture]: LocalFrame.expect proves filtered domain/regex
   }
 });
 
+test("S15, S16, S27 [fixture]: (#529) toLocal() matches ClickHouse on safe temporal casts across zones/precisions, pre-1970 Date32, NULLs, out-of-range errors, and eager E-CAPABILITY", async () => {
+  const tblName = "local_529_casts";
+  db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  db.exec(`
+    CREATE TABLE default.${tblName} (
+      id Int32,
+      d Date,
+      d32 Date32,
+      nd32 Nullable(Date32),
+      ts_utc DateTime('UTC'),
+      ts_ny DateTime64(3, 'America/New_York'),
+      nts_ny Nullable(DateTime64(3, 'America/New_York')),
+      ts_p0 DateTime64(0, 'UTC'),
+      ts_p6 DateTime64(6, 'Asia/Tokyo'),
+      ts_unz DateTime,
+      ts64_unz DateTime64(3)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${tblName} VALUES
+      (1, '1970-01-01', '1969-12-31', '1900-01-01', '2026-07-01 12:34:56', '2026-03-08 04:30:00.123', '2026-03-07 23:59:59.999', '1970-01-01 00:00:00', '2026-01-01 00:00:00.123456', '2024-02-29 12:00:00', '2024-02-29 12:00:00.500'),
+      (2, '2024-02-29', '2107-01-01', NULL,         '1970-01-01 00:00:00', '2026-03-07 23:59:59.999', NULL,                      '2026-06-15 23:59:59', '1969-12-31 23:59:59.123456', '2026-06-01 00:00:00', '2026-06-01 00:00:00.250'),
+      (3, '2026-12-31', '2262-01-01', '2026-03-15', '2026-03-08 05:00:00', '1969-12-31 23:59:59.500', '1969-12-31 23:59:59.500', '2026-12-31 23:59:59', '2026-11-01 01:02:03.654321', '2026-12-31 06:07:08', '2026-12-31 06:07:08.999')
+  `);
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const schema = {
+      id: t.Int32,
+      d: t.Date,
+      d32: t.Date32,
+      nd32: t.Nullable(t.Date32),
+      ts_utc: t.DateTime("UTC"),
+      ts_ny: t.DateTime64(3, "America/New_York"),
+      nts_ny: t.Nullable(t.DateTime64(3, "America/New_York")),
+      ts_p0: t.DateTime64(0, "UTC"),
+      ts_p6: t.DateTime64(6, "Asia/Tokyo"),
+      ts_unz: t.DateTime(),
+      ts64_unz: t.DateTime64(3),
+    };
+    const remote = conn.attach(tableRef("default", tblName, schema));
+    const base = await remote.sortBy("id").collect();
+    const build = (f: typeof remote) =>
+      f
+        .assign((r) => ({
+          d_d32: r.d.cast(t.Date32),
+          ts_d32: r.ts_utc.cast(t.Date32),
+          tsny_d32: r.ts_ny.cast(t.Date32),
+          ntsny_d32: r.nts_ny.cast(t.Date32),
+          tsp6_d32: r.ts_p6.cast(t.Date32),
+          d_dt_utc: r.d.cast(t.DateTime("UTC")),
+          d_dt_ny: r.d.cast(t.DateTime("America/New_York")),
+          d_dt64: r.d.cast(t.DateTime64(3, "Asia/Tokyo")),
+          d32_dt64: r.d32.cast(t.DateTime64(6, "America/New_York")),
+          nd32_dt64: r.nd32.cast(t.DateTime64(3, "UTC")),
+          ts_dt64: r.ts_utc.cast(t.DateTime64(3, "America/New_York")),
+          tsny_dt64: r.ts_ny.cast(t.DateTime64(6, "UTC")),
+          tsp0_dt: r.ts_p0.cast(t.DateTime("America/New_York")),
+          nullable_in_range: r.nd32.cast(t.DateTime64(9, "UTC")),
+        }))
+        .select(
+          "id",
+          "d_d32",
+          "ts_d32",
+          "tsny_d32",
+          "ntsny_d32",
+          "tsp6_d32",
+          "d_dt_utc",
+          "d_dt_ny",
+          "d_dt64",
+          "d32_dt64",
+          "nd32_dt64",
+          "ts_dt64",
+          "tsny_dt64",
+          "tsp0_dt",
+          "nullable_in_range",
+        )
+        .sortBy("id");
+    const srv = await build(remote).collect();
+    const loc = (build(toLocal(base) as unknown as typeof remote) as unknown as { collect(): Table }).collect();
+    assert.deepEqual(
+      loc.columns.map((c) => [c.name, c.typeText]),
+      srv.columns.map((c) => [c.name, c.typeText]),
+    );
+    assert.deepEqual(canonicalRows(loc), canonicalRows(srv));
+
+    // Unzoned DateTime / DateTime64 precision upcasts via fromRows preserve unzoned schema and match ClickHouse values.
+    const unzSchema = { id: t.Int32, ts_unz: t.DateTime(), ts64_unz: t.DateTime64(3) };
+    const unzSrv = await remote
+      .filter((r) => r.id.eq(1))
+      .assign((r) => ({
+        unz_dt64: r.ts_unz.cast(t.DateTime64(3)),
+        unz64_dt64: r.ts64_unz.cast(t.DateTime64(6)),
+      }))
+      .select("id", "unz_dt64", "unz64_dt64")
+      .collect();
+    const { fromRows } = await import("../src/io.ts");
+    const unzRows = fromRows([{ id: 1, ts_unz: new Date("2024-02-29T12:00:00Z"), ts64_unz: new Date("2024-02-29T12:00:00.500Z") }], { columns: unzSchema });
+    const unzLoc = toLocal(unzRows)
+      .assign((r) => ({
+        unz_dt64: r.ts_unz.cast(t.DateTime64(3)),
+        unz64_dt64: r.ts64_unz.cast(t.DateTime64(6)),
+      }))
+      .select("id", "unz_dt64", "unz64_dt64")
+      .collect();
+    assert.deepEqual(
+      unzLoc.columns.map((c) => [c.name, c.typeText]),
+      [
+        ["id", "Int32"],
+        ["unz_dt64", "DateTime64(3)"],
+        ["unz64_dt64", "DateTime64(6)"],
+      ],
+    );
+    assert.deepEqual(canonicalRows(unzLoc), canonicalRows(unzSrv));
+
+    // Empty Nullable table returns 0 rows cleanly on allowed temporal casts, while refused temporal casts fail eagerly with E-CAPABILITY.
+    const emptyBase = await remote.filter((r) => r.id.lt(0)).collect();
+    const emptyLoc = toLocal(emptyBase) as unknown as typeof remote;
+    for (const bad of [
+      (r: any) => r.d32.cast(t.Date),
+      (r: any) => r.ts_unz.cast(t.Date32),
+      (r: any) => r.d.cast(t.DateTime()),
+      (r: any) => r.ts_ny.cast(t.DateTime("UTC")),
+      (r: any) => r.ts_p6.cast(t.DateTime64(3, "UTC")),
+    ]) {
+      assert.equal(codeOf(() => emptyLoc.assign((r) => ({ x: bad(r) }))), "E-CAPABILITY");
+      assert.equal(codeOf(() => emptyLoc.filter((r) => bad(r).notNull())), "E-CAPABILITY");
+      assert.equal(codeOf(() => emptyLoc.sortBy((r) => bad(r))), "E-CAPABILITY");
+      assert.equal(codeOf(() => emptyLoc.agg((r) => ({ c: bad(r).count() }))), "E-CAPABILITY");
+    }
+
+    // Out-of-range Date -> DateTime (both eastern UTC+ below 1970 and above 2106) and Date32 -> DateTime64(9) throw in both engines.
+    const oorTable = `local_529_oor`;
+    db.exec(`DROP TABLE IF EXISTS default.${oorTable}`);
+    db.exec(`CREATE TABLE default.${oorTable} (d Date, d_early Date, d32 Date32, nd32 Nullable(Date32)) ENGINE = Memory`);
+    db.exec(`INSERT INTO default.${oorTable} VALUES ('2140-01-01', '1970-01-01', '2290-01-01', '2290-01-01')`);
+    try {
+      const oorRemote = conn.attach(tableRef("default", oorTable, { d: t.Date, d_early: t.Date, d32: t.Date32, nd32: t.Nullable(t.Date32) }));
+      const oorLocal = toLocal(await oorRemote.collect()) as unknown as typeof oorRemote;
+      await assert.rejects(oorRemote.assign((r) => ({ x: r.d.cast(t.DateTime("UTC")) })).select("x").collect());
+      assert.equal(codeOf(() => oorLocal.assign((r) => ({ x: r.d.cast(t.DateTime("UTC")) })).select("x").collect()), "E-TYPE");
+      await assert.rejects(oorRemote.assign((r) => ({ x: r.d_early.cast(t.DateTime("Asia/Tokyo")) })).select("x").collect());
+      assert.equal(codeOf(() => oorLocal.assign((r) => ({ x: r.d_early.cast(t.DateTime("Asia/Tokyo")) })).select("x").collect()), "E-TYPE");
+      await assert.rejects(oorRemote.assign((r) => ({ x: r.d32.cast(t.DateTime64(9, "UTC")) })).select("x").collect());
+      assert.equal(codeOf(() => oorLocal.assign((r) => ({ x: r.d32.cast(t.DateTime64(9, "UTC")) })).select("x").collect()), "E-TYPE");
+      await assert.rejects(oorRemote.assign((r) => ({ x: r.nd32.cast(t.DateTime64(9, "UTC")) })).select("x").collect());
+      assert.equal(codeOf(() => oorLocal.assign((r) => ({ x: r.nd32.cast(t.DateTime64(9, "UTC")) })).select("x").collect()), "E-TYPE");
+    } finally {
+      db.exec(`DROP TABLE IF EXISTS default.${oorTable}`);
+    }
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  }
+});
+
+test("S15, S16, S25 [fixture]: (#529) toLocal() matches ClickHouse for startOfWeek/Month/Year, endOfQuarter/Year, addYears/Weeks, { tz } shifts, and calendar dt.diff", async () => {
+  const tblName = "local_529_cal";
+  db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  db.exec(`
+    CREATE TABLE default.${tblName} (
+      id Int32,
+      d Date,
+      d32 Date32,
+      nd32 Nullable(Date32),
+      ts_ny DateTime64(3, 'America/New_York'),
+      nts_utc Nullable(DateTime64(3, 'UTC')),
+      ts_unz DateTime,
+      ts64_unz DateTime64(3),
+      n Int32,
+      nn Nullable(Int32)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO default.${tblName} VALUES
+      (1, '1970-01-01', '1969-12-31', '2024-02-29', '2026-03-08 01:30:00.000', '2026-12-31 23:30:00.000', '2026-01-31 12:00:00', '2026-01-01 00:00:00.250', 1, -1),
+      (2, '2149-06-06', '2026-04-30', NULL,         '2026-11-01 01:30:00.500', NULL,                      '2024-02-29 23:59:59', '2026-06-30 15:00:00.750', -2, NULL),
+      (3, '2026-03-31', '2200-01-15', '1900-01-01', '1969-12-31 23:00:00.000', '2026-01-01 00:00:00.000', '2026-07-15 04:00:00', '2026-07-15 04:00:00.000', 0, 2)
+  `);
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const schema = {
+      id: t.Int32,
+      d: t.Date,
+      d32: t.Date32,
+      nd32: t.Nullable(t.Date32),
+      ts_ny: t.DateTime64(3, "America/New_York"),
+      nts_utc: t.Nullable(t.DateTime64(3, "UTC")),
+      ts_unz: t.DateTime(),
+      ts64_unz: t.DateTime64(3),
+      n: t.Int32,
+      nn: t.Nullable(t.Int32),
+    };
+    const remote = conn.attach(tableRef("default", tblName, schema));
+    const base = await remote.sortBy("id").collect();
+    const build = (f: typeof remote) =>
+      f
+        .filter((r) => r.d32.endOfQuarter().ge(lit("1969-12-31", t.Date32)))
+        .assign((r) => ({
+          sow_d: r.d.startOfWeek(),
+          sow_d32: r.d32.startOfWeek(),
+          sow_nd32: r.nd32.startOfWeek(),
+          sow_ny: r.ts_ny.startOfWeek(),
+          sow_utc: r.ts_ny.startOfWeek({ tz: "UTC" }),
+          sow_unz: r.ts_unz.startOfWeek({ tz: "Asia/Tokyo" }),
+          som_d: r.d.startOfMonth(),
+          som_d32: r.d32.startOfMonth(),
+          som_ny: r.ts_ny.startOfMonth(),
+          som_nts: r.nts_utc.startOfMonth({ tz: "America/New_York" }),
+          soy_d: r.d.startOfYear(),
+          soy_d32: r.d32.startOfYear(),
+          soy_ny: r.ts_ny.startOfYear(),
+          soy_tok: r.nts_utc.startOfYear({ tz: "Asia/Tokyo" }),
+          eoq_d: r.d.endOfQuarter(),
+          eoq_d32: r.d32.endOfQuarter(),
+          eoq_ny: r.ts_ny.endOfQuarter({ tz: "UTC" }),
+          eoy_d: r.d.endOfYear(),
+          eoy_d32: r.d32.endOfYear(),
+          eoy_ny: r.ts_ny.endOfYear({ tz: "America/New_York" }),
+          am_unz: r.ts_unz.addMonths(1, { tz: "America/New_York" }),
+          ad_unz: r.ts64_unz.addDays(r.n, { tz: "Asia/Tokyo" }),
+          am_ovr: r.ts_ny.addMonths(1, { tz: "UTC" }),
+          ad_dst: r.ts_ny.addDays(1, { tz: "America/New_York" }),
+          ay_d: r.d.addYears(-1),
+          ay_nd32: r.nd32.addYears(r.nn),
+          ay_ny: r.ts_ny.addYears(1),
+          ay_unz: r.ts_unz.addYears(1, { tz: "UTC" }),
+          aw_d: r.d.addWeeks(-1),
+          aw_d32: r.d32.addWeeks(r.n),
+          aw_ny: r.ts_ny.addWeeks(2, { tz: "UTC" }),
+          aw_unz: r.ts64_unz.addWeeks(r.nn, { tz: "America/New_York" }),
+          diff_d_mo: r.d.dt.diff(r.d32, "mo"),
+          diff_d_q: r.d.dt.diff(r.nd32, "q"),
+          diff_d_y: r.d32.dt.diff(r.d, "y"),
+          diff_ts_mo: r.ts_ny.dt.diff(r.nts_utc, "mo", { tz: "America/New_York" }),
+          diff_ts_q: r.nts_utc.dt.diff(r.ts_ny, "q", { tz: "UTC" }),
+          diff_unz_y: r.ts_unz.dt.diff(r.ts64_unz, "y", { tz: "Asia/Tokyo" }),
+        }))
+        .select(
+          "id",
+          "sow_d",
+          "sow_d32",
+          "sow_nd32",
+          "sow_ny",
+          "sow_utc",
+          "sow_unz",
+          "som_d",
+          "som_d32",
+          "som_ny",
+          "som_nts",
+          "soy_d",
+          "soy_d32",
+          "soy_ny",
+          "soy_tok",
+          "eoq_d",
+          "eoq_d32",
+          "eoq_ny",
+          "eoy_d",
+          "eoy_d32",
+          "eoy_ny",
+          "am_unz",
+          "ad_unz",
+          "am_ovr",
+          "ad_dst",
+          "ay_d",
+          "ay_nd32",
+          "ay_ny",
+          "ay_unz",
+          "aw_d",
+          "aw_d32",
+          "aw_ny",
+          "aw_unz",
+          "diff_d_mo",
+          "diff_d_q",
+          "diff_d_y",
+          "diff_ts_mo",
+          "diff_ts_q",
+          "diff_unz_y",
+        )
+        .sortBy("id");
+    const srv = await build(remote).collect();
+    const loc = (build(toLocal(base) as unknown as typeof remote) as unknown as { collect(): Table }).collect();
+    assert.deepEqual(
+      loc.columns.map((c) => [c.name, c.typeText]),
+      srv.columns.map((c) => [c.name, c.typeText]),
+    );
+    assert.deepEqual(canonicalRows(loc), canonicalRows(srv));
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS default.${tblName}`);
+  }
+});
+
+
+
+
+
+
+
 test("§5.7, S15, A18 [fixture]: toLocal() temporal precision-widening cast() matches ClickHouse across Date, DateTime, DateTime64, Nullable, and Array.map (#525)", async () => {
   const tblName = "local_tcast_525";
   db.exec(`DROP TABLE IF EXISTS default.${tblName}`);

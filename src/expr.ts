@@ -10,7 +10,7 @@ import { INSPECT, formatExprSummary } from "./format.ts";
 import type { PlanNode } from "./plan.ts";
 import { frameData, localFrameData, registerLocalSubquery, registerSubqueryFrame } from "./semantics.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
-import { ANY, BOOL, DATE_DIFF_UNITS, DAY, FLOAT, SCALAR_LIT, TIME_DIFF_UNITS, UINT64, absoluteType, arithmeticType, arrayOf, bucketRt, castOneSide, comparable, isBool, isNumeric, magnitude, negatedType, nullable, numbers, powerType, quotientType, sumType, t, tzName, zoneOf, widenedType, type RType, type TimeDiffUnit, type TypeSpecImpl } from "./types.ts";
+import { ANY, BOOL, DATE_DIFF_UNITS, DAY, FLOAT, SCALAR_LIT, TIME_DIFF_UNITS, UINT64, absoluteType, arithmeticType, arrayOf, bucketRt, castOneSide, comparable, isBool, isCalendarDiffUnit, isNumeric, magnitude, negatedType, nullable, numbers, powerType, quotientType, sumType, t, tzName, zoneOf, widenedType, type RType, type TimeDiffUnit, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration, type Canonical } from "./value.ts";
 
 export type Grain = "row" | "agg";
@@ -1042,15 +1042,28 @@ export class Ex {
         }
         return this.#builtin("dt.floorDate", "time", "a date", this.rt, [], { every: step });
       }),
-      diff: takes("dt.diff", 2, (other: unknown, unit: unknown): Ex => {
+      diff: takes("dt.diff", this.rt.kind === "date" ? 2 : "3 tz", (other: unknown, unit: unknown, options?: unknown): Ex => {
         if (typeof unit !== "string" || !(TIME_DIFF_UNITS as readonly string[]).includes(unit)) {
           fail("E-TYPE", `dt.diff() unit must be one of ${TIME_DIFF_UNITS.join(", ")}, got ${String(unit)}.`);
         }
         if (this.rt.kind === "date" && !(DATE_DIFF_UNITS as readonly string[]).includes(unit)) {
-          fail("E-TYPE", `dt.diff() on a Date supports only 'd' or 'w', not ${JSON.stringify(unit)}.`, { suggestion: "Cast the Date to a DateTime or DateTime64 first for sub-day units." });
+          fail("E-TYPE", `dt.diff() on a Date supports only 'd', 'w', 'mo', 'q', or 'y', not ${JSON.stringify(unit)}.`, { suggestion: "Cast the Date to a DateTime or DateTime64 first for sub-day units." });
+        }
+        let checkedTz: string | undefined;
+        if (options !== undefined) {
+          const { tz } = given(options, "dt.diff", "tz");
+          if (this.rt.kind === "date") {
+            if (tz !== undefined) fail("E-TYPE", `dt.diff() on ${this.rt.text} cannot take tz: dates have no time zone.`, { suggestion: "Call dt.diff() without { tz } on Date or Date32." });
+            fail("E-TYPE", `dt.diff() on ${this.rt.text} takes no options.`);
+          }
+          if (!isCalendarDiffUnit(unit)) {
+            fail("E-TYPE", `dt.diff() only accepts { tz } with calendar units ('mo', 'q', 'y'), not ${JSON.stringify(unit)}.`, { suggestion: "Omit { tz } for fixed elapsed-time units." });
+          }
+          if (tz !== undefined) checkedTz = tzName(tz);
         }
         let rhsNode: Node;
         let rhsNull = false;
+        let rhsTz: string | undefined = zoneOf(this.rt);
         if (other instanceof Ex) {
           if (other.grain !== "row") fail("E-COMBO", "dt.diff() applies to row expressions.");
           if (this.rt.kind === "time" && other.rt.kind !== "time" && other.rt.kind !== "any") {
@@ -1061,13 +1074,26 @@ export class Ex {
           }
           rhsNode = other.node;
           rhsNull = other.rt.nullable;
+          rhsTz = other.rt.kind === "any" ? zoneOf(this.rt) : zoneOf(other.rt);
         } else if (other instanceof Placeholder) {
           rhsNode = freeze({ kind: "param", name: other.name, ...(other.required ? {} : { optional: true }) });
         } else {
           const targetRt = this.rt.kind === "any" ? (typeof other === "string" && /^\d{4}-\d{2}-\d{2}$/.test(other) ? t.Date32.rt : INSTANT) : this.rt;
           rhsNode = lit(other, targetRt);
         }
-        return this.#builtin("dt.diff", "time", "a date or a time", nullable(FLOAT, this.rt.nullable || rhsNull), [rhsNode], { unit: unit as TimeDiffUnit });
+        if (this.rt.kind === "time" && isCalendarDiffUnit(unit) && checkedTz === undefined) {
+          const zA = zoneOf(this.rt);
+          if (zA === undefined || rhsTz === undefined) {
+            fail("E-TYPE", `dt.diff() with unit ${JSON.stringify(unit)} requires an explicit time zone (S15).`, { suggestion: 'Pass { tz: "UTC" } or use zoned timestamp columns.' });
+          }
+          if (zA !== rhsTz) {
+            fail("E-TYPE", `dt.diff() with unit ${JSON.stringify(unit)} across differing time zones (${zA} vs ${rhsTz}) requires { tz } (S15).`, { suggestion: 'Pass { tz: "UTC" } or align both operand zones.' });
+          }
+        }
+        return this.#builtin("dt.diff", "time", "a date or a time", nullable(FLOAT, this.rt.nullable || rhsNull), [rhsNode], {
+          unit: unit as TimeDiffUnit,
+          ...(checkedTz !== undefined ? { tz: checkedTz } : {}),
+        });
       }),
       year: part("dt.year", t.UInt16.rt, true),
       month: part("dt.month", t.UInt8.rt, true),
@@ -1209,19 +1235,51 @@ export class Ex {
   minus(length: unknown): Ex { return this.#moved("minus", length); }
   /** Last day of the calendar month (`Date` for `Date`, `Date32` for `Date32` or zoned timestamp). */
   lastDayOfMonth(options?: unknown): Ex {
-    return takes("lastDayOfMonth", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("lastDayOfMonth", false, o))(...(arguments as unknown as never[]));
+    return takes("lastDayOfMonth", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("lastDayOfMonth", "preserveDate", o))(...(arguments as unknown as never[]));
   }
   /** True when the calendar date is the last day of its month (`toDayOfMonth(addDays(toDate32(...), 1)) = 1`). */
   isEndOfMonth(options?: unknown): Ex {
-    return takes("isEndOfMonth", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("isEndOfMonth", true, o))(...(arguments as unknown as never[]));
+    return takes("isEndOfMonth", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("isEndOfMonth", "bool", o))(...(arguments as unknown as never[]));
   }
   /** Shifts forward or backward by `n` calendar months (`addMonths`, S15). */
-  addMonths(n: unknown): Ex { return this.#shiftCalendar("addMonths", n); }
+  addMonths(n: unknown, options?: unknown): Ex {
+    return (takes("addMonths", this.rt.kind === "date" ? 1 : "2 tz", (off: unknown, o?: unknown) => this.#shiftCalendar("addMonths", off, o)) as (...args: unknown[]) => Ex)(...(arguments as unknown as unknown[]));
+  }
   /** Shifts forward or backward by `n` calendar days (`addDays`, S15). */
-  addDays(n: unknown): Ex { return this.#shiftCalendar("addDays", n); }
+  addDays(n: unknown, options?: unknown): Ex {
+    return (takes("addDays", this.rt.kind === "date" ? 1 : "2 tz", (off: unknown, o?: unknown) => this.#shiftCalendar("addDays", off, o)) as (...args: unknown[]) => Ex)(...(arguments as unknown as unknown[]));
+  }
   /** First day of the calendar quarter (`Date` for `Date`, `Date32` for `Date32` or zoned timestamp). */
   startOfQuarter(options?: unknown): Ex {
-    return takes("startOfQuarter", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("startOfQuarter", false, o))(...(arguments as unknown as never[]));
+    return takes("startOfQuarter", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("startOfQuarter", "preserveDate", o))(...(arguments as unknown as never[]));
+  }
+  /** First day of the calendar month (`Date` for `Date`, `Date32` for `Date32` or zoned timestamp). */
+  startOfMonth(options?: unknown): Ex {
+    return takes("startOfMonth", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("startOfMonth", "preserveDate", o))(...(arguments as unknown as never[]));
+  }
+  /** First day of the calendar year (`Date` for `Date`, `Date32` for `Date32` or zoned timestamp). */
+  startOfYear(options?: unknown): Ex {
+    return takes("startOfYear", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("startOfYear", "preserveDate", o))(...(arguments as unknown as never[]));
+  }
+  /** ISO Monday start of the calendar week (`Date32`). */
+  startOfWeek(options?: unknown): Ex {
+    return takes("startOfWeek", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("startOfWeek", "date32", o))(...(arguments as unknown as never[]));
+  }
+  /** Last day of the calendar quarter (`Date32`). */
+  endOfQuarter(options?: unknown): Ex {
+    return takes("endOfQuarter", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("endOfQuarter", "date32", o))(...(arguments as unknown as never[]));
+  }
+  /** Last day of the calendar year (Dec 31, `Date32`). */
+  endOfYear(options?: unknown): Ex {
+    return takes("endOfYear", this.rt.kind === "date" ? 0 : "1 tz", (o?: unknown) => this.#calendar("endOfYear", "date32", o))(...(arguments as unknown as never[]));
+  }
+  /** Shifts forward or backward by `n` calendar years (`addYears`, S15). */
+  addYears(n: unknown, options?: unknown): Ex {
+    return (takes("addYears", this.rt.kind === "date" ? 1 : "2 tz", (off: unknown, o?: unknown) => this.#shiftCalendar("addYears", off, o)) as (...args: unknown[]) => Ex)(...(arguments as unknown as unknown[]));
+  }
+  /** Shifts forward or backward by `n` calendar weeks (`addWeeks`, S15). */
+  addWeeks(n: unknown, options?: unknown): Ex {
+    return (takes("addWeeks", this.rt.kind === "date" ? 1 : "2 tz", (off: unknown, o?: unknown) => this.#shiftCalendar("addWeeks", off, o)) as (...args: unknown[]) => Ex)(...(arguments as unknown as unknown[]));
   }
 
   // ---- reductions: offered on row expressions --------------------------------
@@ -1549,8 +1607,12 @@ export class Ex {
     return this.#builtin(name, "time", "a date or a time", rt, [], { length: by });
   }
 
-  /** Calendar month-end (`lastDayOfMonth`, `isEndOfMonth`) and quarter-start (`startOfQuarter`) helpers. */
-  #calendar(name: "lastDayOfMonth" | "isEndOfMonth" | "startOfQuarter", isBool: boolean, options?: unknown): Ex {
+  /** Calendar period-boundary helpers (`lastDayOfMonth`, `isEndOfMonth`, `startOfQuarter`, `startOfMonth`, `startOfYear`, `startOfWeek`, `endOfQuarter`, `endOfYear`). */
+  #calendar(
+    name: "lastDayOfMonth" | "isEndOfMonth" | "startOfQuarter" | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfQuarter" | "endOfYear",
+    mode: "bool" | "preserveDate" | "date32",
+    options?: unknown,
+  ): Ex {
     if (this.grain !== "row") fail("E-COMBO", `${name} applies to a row expression.`);
     if (this.rt.kind !== "date" && this.rt.kind !== "time" && this.rt.kind !== "any") {
       fail("E-TYPE", `${name} needs a date or a time, not ${this.rt.text || this.rt.kind}.`);
@@ -1565,25 +1627,37 @@ export class Ex {
         }
         fail("E-TYPE", `${name}() on ${this.rt.text} takes no options.`);
       }
-      const outRt = isBool ? BOOL : this.rt.text === "Date" ? t.Date.rt : t.Date32.rt;
+      const outRt = mode === "bool" ? BOOL : mode === "preserveDate" && this.rt.text === "Date" ? t.Date.rt : t.Date32.rt;
       return this.#builtin(name, "time", "a date or a time", outRt);
     }
     const { tz } = given(options, name, "tz");
     if (tz === undefined && this.rt.kind === "time" && zoneOf(this.rt) === undefined) {
       fail("E-TYPE", `${name}() requires a time zone, but ${this.rt.text} has none (S15).`, { suggestion: 'Pass a time zone, such as { tz: "UTC" }.' });
     }
-    const outRt = isBool ? BOOL : t.Date32.rt;
+    const outRt = mode === "bool" ? BOOL : t.Date32.rt;
     return this.#builtin(name, "time", "a date or a time", outRt, [], tz !== undefined ? { tz: tzName(tz) } : {});
   }
 
-  /** Integer calendar shifts (`addMonths`, `addDays`) accepting literals, parameters, or <=64-bit integer row expressions. */
-  #shiftCalendar(method: "addMonths" | "addDays", offset: unknown): Ex {
+  /** Integer calendar shifts (`addMonths`, `addDays`, `addYears`, `addWeeks`) accepting literals, parameters, or <=64-bit integer row expressions. */
+  #shiftCalendar(method: "addMonths" | "addDays" | "addYears" | "addWeeks", offset: unknown, options?: unknown): Ex {
     if (this.grain !== "row") fail("E-COMBO", `${method} applies to a row expression.`);
     if (this.rt.kind !== "date" && this.rt.kind !== "time" && this.rt.kind !== "any") {
       fail("E-TYPE", `${method} needs a date or a time, not ${this.rt.text || this.rt.kind}.`);
     }
-    if (this.rt.kind === "time" && zoneOf(this.rt) === undefined) {
-      fail("E-TYPE", `${method}() requires a time zone, but ${this.rt.text} has none (S15).`);
+    if (this.rt.kind === "date") {
+      if (options !== undefined) {
+        const opts = given(options, method, "tz");
+        if (opts.tz !== undefined) {
+          fail("E-TYPE", `${method}() on ${this.rt.text} cannot take tz: dates have no time zone.`, {
+            suggestion: `Call ${method}(n) with no options on a Date or Date32.`,
+          });
+        }
+        fail("E-TYPE", `${method}() on ${this.rt.text} takes no options.`);
+      }
+    }
+    const tzOpt = this.rt.kind === "date" ? undefined : given(options, method, "tz").tz;
+    if (this.rt.kind === "time" && tzOpt === undefined && zoneOf(this.rt) === undefined) {
+      fail("E-TYPE", `${method}() requires a time zone, but ${this.rt.text} has none (S15).`, { suggestion: 'Pass a time zone, such as { tz: "UTC" }.' });
     }
     let argNode: Node;
     let argNull = false;
@@ -1607,7 +1681,7 @@ export class Ex {
     } else {
       return fail("E-TYPE", `${method}() expects an integer literal, integer parameter, or integer expression, not ${typeof offset}.`);
     }
-    return this.#builtin(method, "time", "a date or a time", nullable(this.rt, this.rt.nullable || argNull), [argNode]);
+    return this.#builtin(method, "time", "a date or a time", nullable(this.rt, this.rt.nullable || argNull), [argNode], tzOpt !== undefined ? { tz: tzName(tzOpt) } : {});
   }
 
   /** Ascending sort key for `sortBy` and `orderBy` (§5.2, decision 0080). */
@@ -2393,7 +2467,7 @@ strict(Ex.prototype, {
   asc: "1 nulls collate", desc: "1 nulls collate",
   and: 1, or: 1, not: 0, add: 1, sub: 1, mul: 1, div: 1, pow: 1, floordiv: 1, mod: 1, neg: 0, abs: 0, widen: 0, round: 1,
   floor: 0, ceil: 0, sign: 0, ln: 0, log2: 0, log10: 0, exp: 0, sqrt: 0, erf: 0, erfc: 0, isNaN: 0, nanToNull: 0,
-  at: 1, keys: 0, jsonPath: 2, tupleAt: 1, plus: 1, minus: 1, addMonths: 1, addDays: 1, matches: 1,
+  at: 1, keys: 0, jsonPath: 2, tupleAt: 1, plus: 1, minus: 1, matches: 1,
   count: 0, nunique: "1 approx", sum: 1, sumOrNull: 0, first: "1 orderBy", last: "1 orderBy", argMax: 1, argMin: 1, shift: "2 by orderBy", diff: "2 by orderBy",
   pctChange: "2 by orderBy", mean: 0, min: 0, max: 0, quantile: "2 approx", median: "1 approx", std: "1 ddof", var: "1 ddof", cov: "2 ddof", corr: 1,
   wavg: 1, ewm: "1 halflife orderBy", where: 1, distinct: 0,

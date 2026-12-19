@@ -394,8 +394,13 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
           };
           return Object.keys(opts).length ? (on[space!]![method!]!(opts)) : (on[space!]![method!]!());
         }
-        // A built-in's zone is its last argument, where it takes one: dt.floor(ts, '1h', 'UTC'), dt.year(ts, 'UTC'), dt.format(ts, fmt, 'UTC').
-        const before = name === "dt.floor" || name === "dt.format" ? 1 : 0;
+        // A built-in's zone is its last argument, where it takes one: dt.floor(ts, '1h', 'UTC'), dt.year(ts, 'UTC'), dt.format(ts, fmt, 'UTC'), dt.diff(a, b, 'mo', 'UTC'), addMonths(ts, 1, 'UTC').
+        const before =
+          name === "dt.diff"
+            ? 2
+            : name === "dt.floor" || name === "dt.format" || name === "addMonths" || name === "addDays" || name === "addYears" || name === "addWeeks"
+              ? 1
+              : 0;
         const call = BUILTINS[name].options.includes("tz") && given.length > before ? [...given.slice(0, before), { tz: given[before] }, ...given.slice(before + 1)] : given;
         return (space ? on[space]! : (on as unknown as Methods))[method]!(...call);
       }
