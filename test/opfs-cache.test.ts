@@ -702,7 +702,7 @@ test("L11 [fixture]: H1 P1 PersistentCache serializes set/clear with #epoch, cal
   }
 });
 
-test("L10, L11, §11.2 [fixture]: CacheHandle stats/invalidate/clear, ExecOptions.cache bypass/refresh/false, detach subtraction, bounded schema/estimate caches, and OPFS warning", async () => {
+test("L10, L11 [fixture]: CacheHandle stats/invalidate/clear, ExecOptions.cache bypass/refresh/false, detach subtraction, bounded schema/estimate caches, and OPFS warning (§11.2)", async () => {
   await withMockOpfs(async (opfs) => {
     const engine = getOpfsEngine();
 

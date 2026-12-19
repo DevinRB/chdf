@@ -2299,7 +2299,7 @@ test("L5, L8, L10, L12 [fixture]: ConnectOptions.database, HTTP session params, 
   }
 });
 
-test("L8, L10, §9.2 [fixture]: QueryEvent emits operation/cache/codec/phase timings, fires on values/describe hits and runChecks, and supports traceparent factory", async () => {
+test("L8, L10 [fixture]: QueryEvent emits operation/cache/codec/phase timings, fires on values/describe hits and runChecks, and supports traceparent factory (§9.2)", async () => {
   // 1. Mock HTTP transport verifies traceparent factory invocation, ExecOptions.traceparent override, L8 factory rejection, and HTTP phase timings + codec.
   const tbl = tableRef("default", "nums", { n: t.UInt32 });
   const settings: readonly (readonly [string, string, 0 | 1])[] = [
@@ -2418,7 +2418,7 @@ test("L8, L10, §9.2 [fixture]: QueryEvent emits operation/cache/codec/phase tim
   }
 });
 
-test("L9, §9.2 [fixture]: ExecOptions.retry, RetryOptions.retryOn, and buffered small mid-body E-STREAM-TRUNCATED retry across DirectTransport", async () => {
+test("L9 [fixture]: ExecOptions.retry, RetryOptions.retryOn, and buffered small mid-body E-STREAM-TRUNCATED retry across DirectTransport (§9.2)", async () => {
   const tbl = tableRef("default", "nums", { n: t.UInt32 });
   const settings: readonly (readonly [string, string, 0 | 1])[] = [
     ["framing_output_format", "none", 1],
@@ -2581,7 +2581,7 @@ test("L9, §9.2 [fixture]: ExecOptions.retry, RetryOptions.retryOn, and buffered
   await errConn.disconnect();
 });
 
-test("L4, L9, §9.3 [fixture]: arrowCompression ('none', 'zstd', 'lz4', 'auto', readonly=1 fallback) negotiates ClickHouse ArrowStream codec", async () => {
+test("L4, L9 [fixture]: arrowCompression ('none', 'zstd', 'lz4', 'auto', readonly=1 fallback) negotiates ClickHouse ArrowStream codec (§9.3)", async () => {
   const tbl = tableRef("default", "nums", { n: t.UInt32 });
   const frame = tbl.select("n");
   const changeableSettings: readonly (readonly [string, string, 0 | 1])[] = [
@@ -2652,7 +2652,7 @@ test("L4, L9, §9.3 [fixture]: arrowCompression ('none', 'zstd', 'lz4', 'auto', 
   );
 });
 
-test("L4, L9, §9.3 [fixture]: live ClickHouse ArrowStream zstd and lz4_frame wire compression end-to-end", async () => {
+test("L4, L9 [fixture]: live ClickHouse ArrowStream zstd and lz4_frame wire compression end-to-end (§9.3)", async () => {
   const liveUrl = process.env["CHDF_ENGINE_URL"] ?? "http://127.0.0.1:28123";
   let reachable = false;
   try {
