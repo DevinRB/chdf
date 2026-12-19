@@ -132,6 +132,18 @@ import type { futures as _futures } from "chdf/packs/futures";
 import type { analytics as _analytics } from "chdf/packs/analytics";
 import type { genai as _genai } from "chdf/packs/genai";
 import type { ops as _ops } from "chdf/packs/ops";
+import type {
+  catalogTable as _catalogTable,
+  icebergS3 as _icebergS3,
+  icebergS3Expr as _icebergS3Expr,
+  r2 as _r2,
+  r2Expr as _r2Expr,
+  s3 as _s3,
+  s3Expr as _s3Expr,
+  s3Tables as _s3Tables,
+  s3TablesCatalogDDL as _s3TablesCatalogDDL,
+  S3_VIRTUAL_COLUMNS as _S3_VIRTUAL_COLUMNS,
+} from "chdf/sources";
 import type { Playground } from "./playground.catalog";
 
 declare global {
@@ -174,6 +186,22 @@ declare global {
   const aggFn: AggFnNamespace;
   const sql: typeof _sql;
   const tableRef: typeof _tableRef;
+  /** Typed Amazon S3 (and S3-compatible) object-storage source builder (\`s3()\`). */
+  const s3: typeof _s3;
+  /** Typed Cloudflare R2 object-storage source builder (compiles to ClickHouse \`s3()\`). */
+  const r2: typeof _r2;
+  /** Typed Amazon S3 Tables (\`DataLakeCatalog\`) source builder preserving backticked \`namespace.table\`. */
+  const s3Tables: typeof _s3Tables;
+  /** Generalized catalog table reference for AWS Glue, Iceberg REST, and Cloudflare R2 Data Catalog. */
+  const catalogTable: typeof _catalogTable;
+  /** Typed direct Apache Iceberg on S3 source builder with partition pruning and time travel. */
+  const icebergS3: typeof _icebergS3;
+  /** Generate ClickHouse \`CREATE DATABASE ... ENGINE = DataLakeCatalog\` DDL for Amazon S3 Tables. */
+  const s3TablesCatalogDDL: typeof _s3TablesCatalogDDL;
+  const s3Expr: typeof _s3Expr;
+  const r2Expr: typeof _r2Expr;
+  const icebergS3Expr: typeof _icebergS3Expr;
+  const S3_VIRTUAL_COLUMNS: typeof _S3_VIRTUAL_COLUMNS;
   const catalog: typeof _catalog;
   /** Canonical UTF-8 JSON serializer for a chdf Plan (\`toIR()\`). */
   const canonicalize: typeof _canonicalize;

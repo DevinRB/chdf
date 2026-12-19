@@ -2986,6 +2986,25 @@ class PlaygroundApp {
         </div>`
       : "";
 
+    const hoistedSettings = outcome.compiled?.settings ?? [];
+    const settingsSectionHtml = hoistedSettings.length
+      ? `<div class="sub-section">
+          <div class="sub-title">
+            <span>Hoisted ClickHouse Settings (overrideable via exec options)</span>
+          </div>
+          <table class="kv-table">
+            <thead>
+              <tr><th>Setting</th><th>Value</th></tr>
+            </thead>
+            <tbody>
+              ${hoistedSettings
+                .map(([k, v]) => `<tr><td>${escHtml(k)}</td><td>${escHtml(v)}</td></tr>`)
+                .join("")}
+            </tbody>
+          </table>
+        </div>`
+      : "";
+
     const sourceHtml = outcome.canonicalSource
       ? `<details class="quiet-details">
           <summary>Canonical Source (toSource · planHash ${escHtml((outcome.planHash ?? "").slice(0, 12))})</summary>
@@ -3001,6 +3020,7 @@ class PlaygroundApp {
         </div>
         <pre class="code-block sql-code" data-testid="sql-code" id="sql-code">${sqlHtml}</pre>
         ${paramsSectionHtml}
+        ${settingsSectionHtml}
         ${sourceHtml}
       </div>
     `;

@@ -5023,6 +5023,8 @@ export interface SealOptions {
   readonly viewDefiner?: string;
   readonly readerRole?: string;
   readonly allowRaw?: boolean;
+  /** Opt-in to seal queries containing inline static object-storage credentials (dev-only; decision 0180). */
+  readonly allowUnsafeStaticKeys?: boolean;
   readonly acknowledgeCountDisclosure?: boolean;
   readonly publicOrigin?: boolean;
   readonly now?: string;

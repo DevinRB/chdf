@@ -32,3 +32,5 @@ node examples/node-quickstart/index.ts
 ```
 
 See also the [Documentation Site](https://devinrb.github.io/chdf/) and the [Interactive Browser Playground](https://devinrb.github.io/chdf/play/).
+
+- [`object-storage/`](./object-storage/) — Offline runnable `@chdf/chdf/sources` examples for Amazon S3 Parquet, Cloudflare R2, Amazon S3 Tables, and Apache Iceberg time travel.

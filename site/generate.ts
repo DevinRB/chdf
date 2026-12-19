@@ -564,6 +564,7 @@ function importNameForExport(exportKey: string): string {
 }
 
 const SITE_DOC_ROUTE: Readonly<Record<string, string>> = {
+  "docs/object-storage-and-iceberg.md": "/guide/object-storage-and-iceberg",
   "docs/ide.md": "/guide/ide",
   "docs/semver.md": "/guide/semver",
   "docs/limitations.md": "/guide/limitations",
@@ -575,6 +576,7 @@ const SITE_DOC_ROUTE: Readonly<Record<string, string>> = {
   "README.md": "/",
   "examples/README.md": "/examples/",
   "examples": "/examples/",
+  "examples/object-storage": "/examples/object-storage",
   "examples/node-quickstart": "/examples/node-quickstart",
   "examples/nextjs-sealed-gateway": "/examples/nextjs-sealed-gateway",
   "examples/cloudflare-worker": "/examples/cloudflare-worker",
@@ -1107,7 +1109,7 @@ ${readmeQuickstart}
 - Browse all [17 subpath API references](/api/) generated from \`dist/*.d.ts\`
 - Explore runnable [Examples & Integration Guides](/examples/) (Node.js, Next.js, Cloudflare Workers, \`chdb\`, Arrow + Python, Grafana, \`dbt\`)
 - Explore all [${Object.keys(errorsFile.codes).length} error & advisory codes](/errors/) with stable per-code URLs
-- Launch the [Interactive Playground](/play/){target=_self} directly in your browser (zero install)
+- Launch the [Interactive Playground](/chdf/play/){target=_self} directly in your browser (zero install)
 `,
   );
 
@@ -1178,11 +1180,12 @@ All \`@chdf/chdf\` subpath entry points are shipped as pure ESM modules with zer
 
 ## Next Steps
 
+- Query [S3, Cloudflare R2, Amazon S3 Tables, and Apache Iceberg](/guide/object-storage-and-iceberg) in place
 - Browse CI-typechecked [Examples & Integration Guides](/examples/) (Next.js App Router, Cloudflare Workers, \`chdb\` Parquet, Arrow + Python, Grafana, \`dbt\`)
 - Understand [Core Concepts](/guide/concepts) (Frames, Semantic Layer v2, Causal Checks, Sealed Queries, MV Synthesis)
 - Explore the [CLI Reference](/guide/cli) (\`init\`, \`pull\`, \`check\`, \`seal\`, \`top\`, \`audit\`, \`run\`, \`head\`, \`describe\`)
 - Configure IDE IntelliSense via [IDE & TypeScript 7 Support](/guide/ide)
-- Try chains live in the [Interactive Playground](/play/){target=_self}
+- Try chains live in the [Interactive Playground](/chdf/play/){target=_self}
 `,
   );
 
@@ -1296,6 +1299,7 @@ ${ruleRowsMd}
   );
 
   // Wrapped repository markdown docs
+  write("guide/object-storage-and-iceberg.md", adaptRepoMarkdown(readFileSync(resolve(ROOT, "docs/object-storage-and-iceberg.md"), "utf8"), "docs/object-storage-and-iceberg.md"));
   write("guide/ide.md", adaptRepoMarkdown(readFileSync(resolve(ROOT, "docs/ide.md"), "utf8"), "docs/ide.md"));
   write("guide/semver.md", adaptRepoMarkdown(readFileSync(resolve(ROOT, "docs/semver.md"), "utf8"), "docs/semver.md"));
   write("guide/limitations.md", adaptRepoMarkdown(readFileSync(resolve(ROOT, "docs/limitations.md"), "utf8"), "docs/limitations.md"));
@@ -1758,12 +1762,47 @@ ${readExample("grafana-and-dbt/mv-synthesis.ts")}
 `,
   );
 
+  write(
+    "examples/object-storage.md",
+    `# S3, Cloudflare R2, Amazon S3 Tables & Iceberg
+
+Offline runnable examples using \`@chdf/chdf/sources\` — every file compiles SQL via \`.sql()\` with zero cloud credentials required and is typechecked in CI.
+
+See the full guide: [Connecting to S3, Cloudflare R2, S3 Tables, and Iceberg](/guide/object-storage-and-iceberg).
+
+## Amazon S3 Parquet (Hive Partitioning & Virtual Columns)
+
+\`\`\`ts
+${readExample("object-storage/s3-parquet.ts")}
+\`\`\`
+
+## Cloudflare R2 Parquet
+
+\`\`\`ts
+${readExample("object-storage/r2-parquet.ts")}
+\`\`\`
+
+## Amazon S3 Tables (\`DataLakeCatalog\`)
+
+\`\`\`ts
+${readExample("object-storage/s3-tables.ts")}
+\`\`\`
+
+## Apache Iceberg on S3 (Time Travel)
+
+\`\`\`ts
+${readExample("object-storage/iceberg-s3-timetravel.ts")}
+\`\`\`
+`,
+  );
+
   // ---- 8. Sidebar JSON ----------------------------------------------------
   const sidebar = [
     {
       text: "Guide",
       items: [
         { text: "5-Minute Quickstart", link: "/guide/quickstart" },
+        { text: "Object Storage & Iceberg", link: "/guide/object-storage-and-iceberg" },
         { text: "Core Concepts", link: "/guide/concepts" },
         { text: "CLI Reference", link: "/guide/cli" },
         { text: "Laws & Semantic Rules", link: "/guide/laws" },
@@ -1781,6 +1820,7 @@ ${readExample("grafana-and-dbt/mv-synthesis.ts")}
       items: [
         { text: "Overview", link: "/examples/" },
         { text: "Node.js Quickstart", link: "/examples/node-quickstart" },
+        { text: "S3, R2, S3 Tables & Iceberg", link: "/examples/object-storage" },
         { text: "Next.js Sealed Gateway", link: "/examples/nextjs-sealed-gateway" },
         { text: "Cloudflare Worker", link: "/examples/cloudflare-worker" },
         { text: "Embedded chDB & Parquet", link: "/examples/chdb-parquet" },

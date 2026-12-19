@@ -29,7 +29,7 @@ import { isFrame } from "./frame.ts";
 import { bakedLiteralSql, synthesizeMv } from "./mv.ts";
 import { signManifest, verifyManifest } from "./sealed.ts";
 import { sha256Hex } from "./sha256.ts";
-import { quote, type Compiled } from "./sql.ts";
+import { containsStaticKeyNode, quote, type Compiled } from "./sql.ts";
 import { takes } from "./takes.ts";
 
 export { synthesizeMv };
@@ -215,6 +215,9 @@ function compileOne(
   if (!isFrame(resolved)) fail("E-TYPE", `Query ${JSON.stringify(alias)} must be a Frame.`);
 
   const plan = resolved.toIR();
+  if (containsStaticKeyNode(plan.root) && !options.allowUnsafeStaticKeys) {
+    fail("E-IR", `Sealed query ${JSON.stringify(alias)} embeds static object-storage credentials, which seal() refuses by default. Use a ClickHouse namedCollection or host IAM role, or pass allowUnsafeStaticKeys: true for dev-only sealing.`);
+  }
   if (!options.allowRaw && containsRawSql(plan.root)) {
     fail("E-IR", `Sealed query ${JSON.stringify(alias)} contains raw SQL, which seal() refuses unless allowRaw: true (§12.2).`);
   }
@@ -628,7 +631,7 @@ function resolveSealTargets(options: SealOptions): { readonly targets: readonly 
 /** Seal exported frames into a verified `SealManifest`, target server artifact(s), and security warnings (§12.2). */
 export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions) => SealOutput = /* @__PURE__ */ takes(
   "seal",
-  "2 target targets snapshot catalog parameterOptions viewDatabase viewDefiner readerRole allowRaw now publicOrigin acknowledgeCountDisclosure requireCausal noAssumptions failOnAdvisory format stripGovernance signKey signKeyId mvDatabase",
+  "2 target targets snapshot catalog parameterOptions viewDatabase viewDefiner readerRole allowRaw allowUnsafeStaticKeys now publicOrigin acknowledgeCountDisclosure requireCausal noAssumptions failOnAdvisory format stripGovernance signKey signKeyId mvDatabase",
   (queries: Readonly<Record<string, SealableQuery>>, options: SealOptions): SealOutput => {
     const { targets, multiRequested } = resolveSealTargets(options);
     if (options.format !== undefined && !FORMATS.has(options.format)) {
