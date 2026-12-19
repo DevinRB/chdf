@@ -936,7 +936,7 @@ export function buildConnection(
     ];
     if (frameCache?.ttl && capabilities.serverQueryCache) guard.push(["use_query_cache", "1"]);
     if (framed) guard.push(["framing_output_format", "JSONEachPacketBase64"]);
-    return mergeSettings(mergeSettings(user, compiled.settings), guard);
+    return mergeSettings(mergeSettings(compiled.settings, user), guard);
   };
 
   const execAndRead = async (

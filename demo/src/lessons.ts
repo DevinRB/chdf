@@ -1606,6 +1606,117 @@ macro
 
 export const RECIPES: readonly Recipe[] = [
   {
+    id: "s3-parquet-hive",
+    title: "Amazon S3 Parquet (Hive-Partitioned)",
+    table: "s3://my-bucket/loans",
+    badge: "S3 · Parquet",
+    description: "Query Hive-partitioned Parquet in S3 with a Named Collection, virtual lineage columns (`_file`), and hoisted `use_hive_partitioning = 1`.",
+    code: `// Amazon S3 Parquet with Hive partitioning + virtual columns (compiles offline)
+const loans = s3({
+  auth: { kind: "namedCollection", name: "s3_analytics" },
+  url: "https://my-bucket.s3.us-east-1.amazonaws.com/loans/date=*/region=*/*.parquet",
+  format: "Parquet",
+  hivePartitioning: true,
+  includeVirtualColumns: true,
+  columns: {
+    date: t.Date,
+    region: t.String,
+    notional: t.Decimal(18, 2),
+  },
+});
+
+loans
+  .filter((r) => r.date.ge("2026-01-01"), (r) => r.region.eq("US-NE"))
+  .groupBy(["date", "region"])
+  .agg((r) => ({
+    total_notional: r.notional.sum(),
+    source_files: r._file.nunique(),
+  }))`,
+  },
+  {
+    id: "r2-parquet",
+    title: "Cloudflare R2 Parquet",
+    table: "r2://my-bucket/events",
+    badge: "Cloudflare R2",
+    description: "Compile ergonomic `r2()` source builder directly to ClickHouse `s3()` against the account R2 endpoint.",
+    code: `// Cloudflare R2 Parquet via ergonomic r2() builder (compiles offline to s3())
+const r2Events = r2({
+  accountId: "abc123def456",
+  bucket: "my-bucket",
+  key: "events/2026/*/*.parquet",
+  auth: { kind: "namedCollection", name: "r2_lake" },
+  format: "Parquet",
+  columns: {
+    event_date: t.Date,
+    user_id: t.UInt64,
+  },
+});
+
+r2Events
+  .filter((r) => r.event_date.ge("2026-01-01"))
+  .groupBy("event_date")
+  .agg((r) => ({
+    events: count(),
+    unique_users: r.user_id.nunique(),
+  }))`,
+  },
+  {
+    id: "s3-tables",
+    title: "Amazon S3 Tables (DataLakeCatalog)",
+    table: "retail_s3tables.retail.purchases",
+    badge: "S3 Tables",
+    description: "Query managed Parquet on Amazon S3 Tables with single-identifier backtick quoting (`retail_s3tables`.`retail.purchases`).",
+    code: `// Amazon S3 Tables via mounted DataLakeCatalog (preserves backticked namespace.table)
+const purchases = s3Tables({
+  database: "retail_s3tables",
+  namespace: "retail",
+  table: "purchases",
+  columns: {
+    purchased_at: t.DateTime64(3, "UTC"),
+    product_id: t.String,
+    sales_amount: t.Decimal(18, 2),
+  },
+});
+
+purchases
+  .filter((r) => r.purchased_at.ge("2026-01-01T00:00:00Z"))
+  .groupBy((r) => ({
+    perf_date: r.purchased_at.dt.floor("1d"),
+    product_id: r.product_id,
+  }))
+  .agg((r) => ({
+    gross_sales: r.sales_amount.sum(),
+  }))`,
+  },
+  {
+    id: "iceberg-s3-timetravel",
+    title: "Apache Iceberg on S3 (Time Travel)",
+    table: "icebergS3://warehouse/positions",
+    badge: "Iceberg S3",
+    description: "Direct `icebergS3()` with IAM role (`extra_credentials`), hoisted `use_iceberg_partition_pruning = 1`, and `iceberg_timestamp_ms` time travel.",
+    code: `// Direct Apache Iceberg on S3 with IAM role and timestamp time travel
+const positions = icebergS3({
+  url: "https://my-lakehouse.s3.us-east-1.amazonaws.com/warehouse/positions/",
+  auth: {
+    kind: "iamRole",
+    roleArn: "arn:aws:iam::123456789012:role/ClickHouseIcebergRead",
+  },
+  timeTravel: { timestampMs: 1764633600000 },
+  columns: {
+    as_of_date: t.Date,
+    account_id: t.String,
+    balance: t.Decimal(18, 2),
+  },
+});
+
+positions
+  .filter((r) => r.as_of_date.eq("2026-12-01"))
+  .groupBy("account_id")
+  .agg((r) => ({
+    total_balance: r.balance.sum(),
+  }))`,
+  },
+  {
     id: "uk-london-postcodes",
     title: "London Postcode Districts",
     table: "default.uk_price_paid",
