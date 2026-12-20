@@ -47,15 +47,14 @@ export function bareKeyCol(entry: string, known: ReadonlySet<string>): string | 
   return null;
 }
 
-/** Explicit SummingMergeTree column list from a CREATE TABLE definition, or "all" when omitted, or null for other engines. */
-function summingSpec(engine: string, definition: string | null | undefined, known: ReadonlySet<string>): string[] | "all" | null {
-  if (!/(?:^|Replicated|Shared)SummingMergeTree$/.test(engine)) return null;
-  if (!definition) return "all";
-  const m = /SummingMergeTree\s*\(([\s\S]*?)\)\s*(?:PARTITION|PRIMARY|ORDER|SAMPLE|TTL|SETTINGS|$)/i.exec(definition);
-  if (!m) return "all";
+/** Split top-level comma-separated arguments inside a ClickHouse engine parameter list `Engine(...)`. */
+function engineArgs(definition: string | null | undefined, engineRe: RegExp): string[] | null {
+  if (!definition) return null;
+  const m = engineRe.exec(definition);
+  if (!m) return null;
   const inner = m[1]!.trim();
-  if (!inner) return "all";
-  // Find the last top-level comma-separated argument (ReplicatedSummingMergeTree('/path', 'r', (c1, c2)) or SummingMergeTree((c1, c2))).
+  if (!inner) return [];
+  const args: string[] = [];
   let start = 0;
   let depth = 0;
   let inStr: string | null = null;
@@ -67,16 +66,38 @@ function summingSpec(engine: string, definition: string | null | undefined, know
     } else if (ch === "'" || ch === "`" || ch === '"') inStr = ch;
     else if (ch === "(") depth++;
     else if (ch === ")") depth--;
-    else if (depth === 0 && ch === ",") start = i + 1;
+    else if (depth === 0 && ch === ",") {
+      args.push(inner.slice(start, i).trim());
+      start = i + 1;
+    }
   }
-  const lastArg = inner.slice(start).trim();
+  const tail = inner.slice(start).trim();
+  if (tail) args.push(tail);
+  return args;
+}
+
+/** Non-string-literal trailing arguments of a MergeTree engine (skips Replicated/Shared ZooKeeper path & replica literals). */
+function engineNonStringArgs(definition: string | null | undefined, engineRe: RegExp): string[] {
+  const args = engineArgs(definition, engineRe);
+  if (!args) return [];
+  let idx = 0;
+  while (idx < args.length && args[idx]!.startsWith("'")) idx++;
+  return args.slice(idx);
+}
+
+/** Explicit SummingMergeTree column list from a CREATE TABLE definition, or "all" when omitted, or null for other engines. */
+function summingSpec(engine: string, definition: string | null | undefined, known: ReadonlySet<string>): string[] | "all" | null {
+  if (!/(?:^|Replicated|Shared)SummingMergeTree$/.test(engine)) return null;
+  const args = engineArgs(definition, /SummingMergeTree\s*\(([\s\S]*?)\)\s*(?:PARTITION|PRIMARY|ORDER|SAMPLE|TTL|SETTINGS|$)/i);
+  if (!args || !args.length) return "all";
+  const lastArg = args[args.length - 1]!;
   if (!lastArg || lastArg.startsWith("'")) return "all";
   const cols = extractRefs(lastArg, known);
   return cols.length ? cols : "all";
 }
 
 /**
- * Infer `TableRoles.inferred` from catalog metadata according to the settled rules of §8.5 (decisions/0092).
+ * Infer `TableRoles.inferred` from catalog metadata according to the settled rules of §8.5 (decisions/0092, 0176).
  * Inferred facts set defaults only and are never evidence.
  */
 export function inferRoles(
@@ -121,29 +142,64 @@ export function inferRoles(
     if (prefix.every((c): c is string => c !== null)) entityKeys = prefix;
   }
 
-  // 4. measure: additive from SummingMergeTree or SimpleAggregateFunction(sum, T).
-  const additive: (readonly [string, { readonly kind: "additive" }])[] = [];
-  const seenAdd = new Set<string>();
+  // 4. measure: additive from SummingMergeTree, SimpleAggregateFunction(sum, T),
+  //    or CollapsingMergeTree / VersionedCollapsingMergeTree sign column (decision 0176).
+  const measures: (readonly [string, { readonly kind: "additive" }])[] = [];
+  const seenMeasure = new Set<string>();
   const sum = summingSpec(engine, definition, known);
   if (sum === "all") {
     for (const c of columns) {
       if (!c.keys.primary && !c.keys.sorting && isNumeric(c)) {
-        seenAdd.add(c.name);
-        additive.push([c.name, { kind: "additive" }]);
+        seenMeasure.add(c.name);
+        measures.push([c.name, { kind: "additive" }]);
       }
     }
   } else if (Array.isArray(sum)) {
     for (const col of sum) {
-      if (!seenAdd.has(col)) {
-        seenAdd.add(col);
-        additive.push([col, { kind: "additive" }]);
+      if (!seenMeasure.has(col)) {
+        seenMeasure.add(col);
+        measures.push([col, { kind: "additive" }]);
       }
     }
   }
   for (const c of columns) {
-    if (/^SimpleAggregateFunction\(\s*sum\s*,/i.test(c.typeText) && !seenAdd.has(c.name)) {
-      seenAdd.add(c.name);
-      additive.push([c.name, { kind: "additive" }]);
+    if (/^SimpleAggregateFunction\(\s*sum\s*,/i.test(c.typeText) && !seenMeasure.has(c.name)) {
+      seenMeasure.add(c.name);
+      measures.push([c.name, { kind: "additive" }]);
+    }
+  }
+
+  // 5. ReplacingMergeTree(ver) / CollapsingMergeTree(sign) / VersionedCollapsingMergeTree(sign, ver) (decision 0176).
+  let recordedAt: { readonly column: string } | undefined;
+  let tieBreakSeq: string | undefined;
+  const applyVersionCol = (rawArg: string | undefined): void => {
+    if (!rawArg) return;
+    const col = bareKeyCol(rawArg, known);
+    if (!col) return;
+    const info = byName.get(col)!;
+    if (isTemporal(info)) {
+      recordedAt = { column: col };
+    } else if (isNumeric(info) && eventTime !== undefined && col !== eventTime) {
+      tieBreakSeq = col;
+    }
+  };
+  if (/(?:^|Replicated|Shared)ReplacingMergeTree$/.test(engine)) {
+    const args = engineNonStringArgs(definition, /ReplacingMergeTree\s*\(([\s\S]*?)\)\s*(?:PARTITION|PRIMARY|ORDER|SAMPLE|TTL|SETTINGS|$)/i);
+    applyVersionCol(args[0]);
+  } else if (/(?:^|Replicated|Shared)VersionedCollapsingMergeTree$/.test(engine)) {
+    const args = engineNonStringArgs(definition, /VersionedCollapsingMergeTree\s*\(([\s\S]*?)\)\s*(?:PARTITION|PRIMARY|ORDER|SAMPLE|TTL|SETTINGS|$)/i);
+    const signCol = args[0] ? bareKeyCol(args[0], known) : null;
+    if (signCol && !seenMeasure.has(signCol)) {
+      seenMeasure.add(signCol);
+      measures.push([signCol, { kind: "additive" }]);
+    }
+    applyVersionCol(args[1]);
+  } else if (/(?:^|Replicated|Shared)CollapsingMergeTree$/.test(engine)) {
+    const args = engineNonStringArgs(definition, /CollapsingMergeTree\s*\(([\s\S]*?)\)\s*(?:PARTITION|PRIMARY|ORDER|SAMPLE|TTL|SETTINGS|$)/i);
+    const signCol = args[0] ? bareKeyCol(args[0], known) : null;
+    if (signCol && !seenMeasure.has(signCol)) {
+      seenMeasure.add(signCol);
+      measures.push([signCol, { kind: "additive" }]);
     }
   }
 
@@ -158,13 +214,15 @@ export function inferRoles(
   return {
     ...(entityKeys?.length ? { entityKeys } : {}),
     ...(eventTime !== undefined ? { eventTime } : {}),
-    ...(additive.length ? { measures: additive } : {}),
+    ...(tieBreakSeq !== undefined ? { tieBreakSeq } : {}),
+    ...(recordedAt !== undefined ? { recordedAt } : {}),
+    ...(measures.length ? { measures } : {}),
     ...(dimensions.length ? { dimensions } : {}),
     ...(identifiers.length ? { identifiers } : {}),
   };
 }
 
-/** Describe the catalog rule that produced an inferred role on `frame.info()` (§8.5, decisions/0092). */
+/** Describe the catalog rule that produced an inferred role on `frame.info()` (§8.5, decisions/0092, 0176). */
 export function describeInferred(
   roles: Roles,
   inferred: ReadonlySet<string>,
@@ -187,15 +245,29 @@ export function describeInferred(
     const source = tbl?.sortingKey.length ? "sortingKey prefix before eventTime" : "inferred";
     out.push(Object.freeze({ fact: "entityKeys", columns: Object.freeze([...roles.entityKeys]), source }));
   }
+  if (roles.tieBreakSeq !== undefined && inferred.has("tieBreakSeq")) {
+    const col = roles.tieBreakSeq;
+    const tbl = originTable(col);
+    const source = tbl && /(?:^|Replicated|Shared)(?:Replacing|VersionedCollapsing)MergeTree$/.test(tbl.engine) ? `${tbl.engine}(ver)` : "inferred";
+    out.push(Object.freeze({ fact: "tieBreakSeq", columns: Object.freeze([col]), source }));
+  }
+  if (roles.recordedAt !== undefined && inferred.has("recordedAt")) {
+    const col = roles.recordedAt.column;
+    const tbl = originTable(col);
+    const source = tbl && /(?:^|Replicated|Shared)(?:Replacing|VersionedCollapsing)MergeTree$/.test(tbl.engine) ? `${tbl.engine}(ver)` : "inferred";
+    out.push(Object.freeze({ fact: "recordedAt", columns: Object.freeze([col]), source }));
+  }
   for (const [col] of roles.measures ?? []) {
     if (!inferred.has(`measures\0${col}`)) continue;
     const tbl = originTable(col);
     const orig = originColumn(col);
     const source = orig && /^SimpleAggregateFunction\(\s*sum\s*,/i.test(orig.typeText)
       ? "SimpleAggregateFunction(sum)"
-      : tbl && /(?:^|Replicated|Shared)SummingMergeTree$/.test(tbl.engine)
-        ? tbl.engine
-        : "inferred";
+      : tbl && /(?:^|Replicated|Shared)(?:Versioned)?CollapsingMergeTree$/.test(tbl.engine)
+        ? `${tbl.engine}(sign)`
+        : tbl && /(?:^|Replicated|Shared)SummingMergeTree$/.test(tbl.engine)
+          ? tbl.engine
+          : "inferred";
     out.push(Object.freeze({ fact: "measure", columns: Object.freeze([col]), source }));
   }
   for (const [col] of roles.dimensions ?? []) {

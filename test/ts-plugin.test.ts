@@ -521,3 +521,133 @@ const qExplode = events.explode("tags", { as: "tag" }).filter(where\`ta\`);
   assert.equal(tokenAt("expr`null`", 5, 4), SEM_TOKEN_KEYWORD);
 });
 
+test("decision 0119, 0176 (#538) [fixture]: ts-plugin preserves nominal Brand on TStr, disambiguates colliding CatalogCache columns, and renders SemanticTable/SemanticModel hover cards", () => {
+  // 1. Nominal Brand preserved in cleanChdfTypeAtoms / simplifyChdfQuickInfo (unbranded stays bare String)
+  const branded = simplifyChdfQuickInfo('const id: RowExpr<TStr<string, "figi">, false>', "id", "");
+  assert.ok(branded);
+  assert.match(branded.display, /String<"figi">/);
+
+  const unbranded = simplifyChdfQuickInfo("const s: RowExpr<TStr<string, string>, false>", "s", "");
+  assert.ok(unbranded);
+  assert.match(unbranded.display, /\bString\b/);
+  assert.doesNotMatch(unbranded.display, /String</);
+
+  // 2. SemanticTable & SemanticModel hover cards + colliding CatalogCache bare-column disambiguation
+  const tmpDir = mkdtempSync(join(tmpdir(), "chdf-ts-538-"));
+  try {
+    const catPath = join(tmpDir, "catalog.json");
+    writeFileSync(
+      catPath,
+      JSON.stringify({
+        snapshotVersion: "0.5",
+        serverVersion: "26.8.0",
+        pulledAt: "2026-12-19T00:00:00Z",
+        catalogVersion: "v538",
+        tables: [
+          {
+            database: "shop",
+            table: "orders",
+            engine: "MergeTree",
+            sortingKey: ["id"],
+            primaryKey: ["id"],
+            columns: [
+              { name: "id", position: 1, typeText: "UInt64", dtype: { kind: "int", bits: 64, signed: false }, keys: { sorting: true, primary: true, partition: false, sampling: false }, domain: {} },
+              { name: "status", position: 2, typeText: "String", dtype: { kind: "string" }, comment: "Order lifecycle status", keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: { list: { standing: "declared", sources: ["annotation"], values: [{ value: "open" }, { value: "closed" }] } } },
+              { name: "order_total", position: 3, typeText: "Float64", dtype: { kind: "float", bits: 64 }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: {} },
+            ],
+            constraints: [],
+            roles: { inferred: {}, annotated: {} },
+          },
+          {
+            database: "shop",
+            table: "shipments",
+            engine: "MergeTree",
+            sortingKey: ["id"],
+            primaryKey: ["id"],
+            columns: [
+              { name: "id", position: 1, typeText: "UInt64", dtype: { kind: "int", bits: 64, signed: false }, keys: { sorting: true, primary: true, partition: false, sampling: false }, domain: {} },
+              { name: "status", position: 2, typeText: "String", dtype: { kind: "string" }, comment: "Shipment transit status", keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: { list: { standing: "declared", sources: ["annotation"], values: [{ value: "in_transit" }, { value: "delivered" }] } } },
+              { name: "carrier", position: 3, typeText: "String", dtype: { kind: "string" }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: {} },
+            ],
+            constraints: [],
+            roles: { inferred: {}, annotated: {} },
+          },
+        ],
+        dictionaries: [],
+      }),
+      "utf8",
+    );
+
+    const code = `
+import { count, createModel, t, tableRef, where } from "./src/index.ts";
+
+const orders = tableRef("shop", "orders", {
+  id: t.UInt64,
+  status: t.String,
+  order_total: t.Float64,
+});
+const shipments = tableRef("shop", "shipments", {
+  id: t.UInt64,
+  status: t.String,
+  carrier: t.String,
+});
+const narrow = tableRef("shop", "ambig", {
+  id: t.UInt64,
+  status: t.String,
+});
+
+const qShip = shipments.filter(where\`status = 'delivered'\`);
+const qAmbig = narrow.filter(where\`status = 'open'\`);
+
+const sem = createModel({ shop: { orders, shipments } }, {
+  shop: {
+    orders: {
+      measures: (r) => ({ cnt: count(), rev: r.order_total.sum() }),
+    },
+  },
+});
+const semOrders = sem.db.shop.orders;
+`;
+    const { fileName, service } = createWrappedService(code, { catalog: catPath });
+
+    // Narrowed collision: shipments has `carrier`, so hovering `status` inside `shipments` resolves `shop.shipments` (NOT `shop.orders`!)
+    const shipStatusPos = code.indexOf("where`status = 'delivered'`") + "where`".length + 2;
+    const shipHover = service.getQuickInfoAtPosition(fileName, shipStatusPos);
+    assert.ok(shipHover);
+    const shipDocs = (shipHover.documentation ?? []).map((p) => p.text).join("");
+    assert.match(shipDocs, /shop\.shipments/);
+    assert.match(shipDocs, /Shipment transit status/);
+    assert.doesNotMatch(shipDocs, /Order lifecycle status/);
+
+    // Ambiguous collision: narrow has only `{ id, status }` matching BOTH tables -> shows table-qualified disambiguation for both!
+    const ambigStatusPos = code.indexOf("where`status = 'open'`") + "where`".length + 2;
+    const ambigHover = service.getQuickInfoAtPosition(fileName, ambigStatusPos);
+    assert.ok(ambigHover);
+    const ambigDocs = (ambigHover.documentation ?? []).map((p) => p.text).join("");
+    assert.match(ambigDocs, /shop\.orders/);
+    assert.match(ambigDocs, /shop\.shipments/);
+
+    // SemanticModel hover card lists tables
+    const semPos = code.indexOf("const sem =") + "const ".length + 1;
+    const semHover = service.getQuickInfoAtPosition(fileName, semPos);
+    assert.ok(semHover);
+    const semDisp = (semHover.displayParts ?? []).map((p) => p.text).join("");
+    const semDocs = (semHover.documentation ?? []).map((p) => p.text).join("");
+    assert.match(semDisp, /SemanticModel \(2 tables\)/);
+    assert.match(semDocs, /shop\.orders/);
+    assert.match(semDocs, /shop\.shipments/);
+
+    // SemanticTable hover card lists columns
+    const semOrdersPos = code.indexOf("const semOrders =") + "const ".length + 2;
+    const semOrdersHover = service.getQuickInfoAtPosition(fileName, semOrdersPos);
+    assert.ok(semOrdersHover);
+    const semOrdersDisp = (semOrdersHover.displayParts ?? []).map((p) => p.text).join("");
+    const semOrdersDocs = (semOrdersHover.documentation ?? []).map((p) => p.text).join("");
+    assert.match(semOrdersDisp, /SemanticTable \{/);
+    assert.match(semOrdersDocs, /Columns \(3\)/);
+    assert.match(semOrdersDocs, /order_total/);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

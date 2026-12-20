@@ -149,9 +149,11 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
     const panel = ensurePreviewPanel();
     const cfg = vscode.workspace.getConfiguration("chdf");
     const nodeBinary = cfg.get<string>("nodePath", "").trim();
+    const catalog = cfg.get<string>("catalog", "").trim();
     const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     const result = await compileChainPreview(filePath, symbolName, {
       ...(nodeBinary ? { nodeBinary } : {}),
+      ...(catalog ? { catalog } : {}),
       ...(cwd ? { cwd } : {}),
     });
     if (previewPanel === panel) {
@@ -169,12 +171,14 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
     const url = cfg.get<string>("previewUrl", "").trim();
     const useLocalChdb = cfg.get<boolean>("previewLocalChdb", true);
     const nodeBinary = cfg.get<string>("nodePath", "").trim();
+    const catalog = cfg.get<string>("catalog", "").trim();
     const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     const result = await runChainPreview(filePath, symbolName, {
       limit,
       ...(url ? { url } : {}),
       useLocalChdb,
       ...(nodeBinary ? { nodeBinary } : {}),
+      ...(catalog ? { catalog } : {}),
       ...(cwd ? { cwd } : {}),
     });
     if (previewPanel === panel) {
@@ -262,10 +266,10 @@ export function activate(context: ExtensionContext, vscodeOverride?: VscodeApi):
       if (target === undefined) return;
       const trimmed = target.trim();
       const isUrl = /^https?:\/\//i.test(trimmed);
+      const configuredCatalog = vscode.workspace.getConfiguration("chdf").get<string>("catalog", "").trim();
       const cmd = buildCliCommand("pull", {
         ...(isUrl ? { target: trimmed } : trimmed ? { file: trimmed } : { local: true }),
-        out: "catalog.json",
-        types: "catalog.d.ts",
+        ...(configuredCatalog ? { catalog: configuredCatalog } : { out: "catalog.json", types: "catalog.d.ts" }),
       });
       const term = vscode.window.createTerminal("chdf");
       term.show(false);

@@ -20,7 +20,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
 import { ChdfError, catalog } from "../src/index.ts";
-import { STATEMENTS, constraintsOf, dictionaryOf, domainOf, projectionsOf, recognise, shownConstraints, shownProjections, shownSkipIndexes, skipIndexesOf, snapshotOf, typesOf, viewMetaOf, type Pulled, type Row } from "../src/pull.ts";
+import { STATEMENTS, constraintsOf, dictionaryOf, diffCatalogs, domainOf, formatCatalogDiff, projectionsOf, recognise, shownConstraints, shownProjections, shownSkipIndexes, skipIndexesOf, snapshotOf, typesDirOf, typesOf, viewMetaOf, type Pulled, type Row } from "../src/pull.ts";
 
 const column = (name: string, ordinal: number, type: string, key: boolean): Row => ({
   database: "r8", table: "accounts", name, ordinal: String(ordinal), type, comment: "", default_kind: "", sorting: key ? "1" : "0", primary: key ? "1" : "0", partition: "0", sampling: "0", compressed: "0",
@@ -1210,6 +1210,129 @@ test("§4.6 [fixture]: snapshotOf scales linearly across 500 tables (5,000 colum
   assert.equal(snap.tables.length, numTables);
   assert.equal(snap.tables[499]!.columns.length, colsPerTable);
   assert.ok(elapsedMs < 5000, `500-table snapshotOf took ${elapsedMs.toFixed(1)}ms`);
+});
+
+test("L10 [fixture]: (§4.6, §8.5) inferRoles recognizes ReplacingMergeTree, SharedReplacingMergeTree, CollapsingMergeTree, and VersionedCollapsingMergeTree, plus typesDirOf and diffCatalogs (#538)", () => {
+  const mkCol = (db: string, tbl: string, name: string, ordinal: number, type: string, sorting = false): Row => ({
+    database: db,
+    table: tbl,
+    name,
+    ordinal: String(ordinal),
+    type,
+    comment: "",
+    default_kind: "",
+    sorting: sorting ? "1" : "0",
+    primary: sorting ? "1" : "0",
+    partition: "0",
+    sampling: "0",
+    compressed: "0",
+  });
+  const mkTbl = (db: string, name: string, engine: string, sortingKey: string, def: string): Row => ({
+    database: db,
+    name,
+    engine,
+    comment: "",
+    sorting_key: sortingKey,
+    primary_key: sortingKey,
+    partition_key: "",
+    sampling_key: "",
+    rows: "10",
+    bytes: "100",
+    definition: def,
+  });
+
+  const snapA = snapshotOf({
+    serverVersion: "26.8.1.1",
+    pulledAt: "2026-12-19T00:00:00Z",
+    tables: [
+      mkTbl("core", "r_ts", "ReplacingMergeTree", "id, ts", "CREATE TABLE core.r_ts (id UInt64, ts DateTime('UTC'), updated_at DateTime('UTC'), val Float64) ENGINE = ReplacingMergeTree(updated_at) ORDER BY (id, ts)"),
+      mkTbl("core", "r_ver", "SharedReplacingMergeTree", "id, ts", "CREATE TABLE core.r_ver (id UInt64, ts DateTime('UTC'), ver UInt64, val Float64) ENGINE = SharedReplacingMergeTree(ver) ORDER BY (id, ts)"),
+      mkTbl("core", "c_sign", "CollapsingMergeTree", "id", "CREATE TABLE core.c_sign (id UInt64, sign Int8, val Float64) ENGINE = CollapsingMergeTree(sign) ORDER BY id"),
+      mkTbl("extra", "vc_both", "VersionedCollapsingMergeTree", "id, ts", "CREATE TABLE extra.vc_both (id UInt64, ts DateTime('UTC'), sign Int8, ver UInt64) ENGINE = VersionedCollapsingMergeTree(sign, ver) ORDER BY (id, ts)"),
+    ],
+    columns: [
+      mkCol("core", "r_ts", "id", 1, "UInt64", true),
+      mkCol("core", "r_ts", "ts", 2, "DateTime('UTC')", true),
+      mkCol("core", "r_ts", "updated_at", 3, "DateTime('UTC')"),
+      mkCol("core", "r_ts", "val", 4, "Float64"),
+      mkCol("core", "r_ver", "id", 1, "UInt64", true),
+      mkCol("core", "r_ver", "ts", 2, "DateTime('UTC')", true),
+      mkCol("core", "r_ver", "ver", 3, "UInt64"),
+      mkCol("core", "r_ver", "val", 4, "Float64"),
+      mkCol("core", "c_sign", "id", 1, "UInt64", true),
+      mkCol("core", "c_sign", "sign", 2, "Int8"),
+      mkCol("core", "c_sign", "val", 3, "Float64"),
+      mkCol("extra", "vc_both", "id", 1, "UInt64", true),
+      mkCol("extra", "vc_both", "ts", 2, "DateTime('UTC')", true),
+      mkCol("extra", "vc_both", "sign", 3, "Int8"),
+      mkCol("extra", "vc_both", "ver", 4, "UInt64"),
+    ],
+  });
+
+  const byTbl = new Map(snapA.tables.map((tb) => [tb.table, tb]));
+  assert.deepEqual(byTbl.get("r_ts")!.roles.inferred.recordedAt, { column: "updated_at" });
+  assert.equal(byTbl.get("r_ver")!.roles.inferred.tieBreakSeq, "ver");
+  assert.deepEqual(byTbl.get("c_sign")!.roles.inferred.measures, [["sign", { kind: "additive" }]]);
+  assert.deepEqual(byTbl.get("vc_both")!.roles.inferred.measures, [["sign", { kind: "additive" }]]);
+  assert.equal(byTbl.get("vc_both")!.roles.inferred.tieBreakSeq, "ver");
+
+  // catalog() loads all inferred roles cleanly and frame.info().inferred reports sources
+  const cat = catalog(snapA) as any;
+  assert.ok(cat.db.core.r_ts.info().inferred.some((f: any) => f.fact === "recordedAt" && f.source === "ReplacingMergeTree(ver)"));
+  assert.ok(cat.db.core.r_ver.info().inferred.some((f: any) => f.fact === "tieBreakSeq" && f.source === "SharedReplacingMergeTree(ver)"));
+  assert.ok(cat.db.core.c_sign.info().inferred.some((f: any) => f.fact === "measure" && f.source === "CollapsingMergeTree(sign)"));
+  assert.ok(cat.db.extra.vc_both.info().inferred.some((f: any) => f.fact === "tieBreakSeq" && f.source === "VersionedCollapsingMergeTree(ver)"));
+
+  // typesDirOf() emits per-database modules + clean index.d.ts barrel
+  const files = typesDirOf(snapA, "MyCatalog", "@chdf/chdf", { docs: true });
+  assert.deepEqual(Object.keys(files).sort(), ["core.d.ts", "extra.d.ts", "index.d.ts"]);
+  assert.match(files["core.d.ts"]!, /export type MyCatalog_core =/);
+  assert.match(files["extra.d.ts"]!, /export type MyCatalog_extra =/);
+  assert.match(files["index.d.ts"]!, /from "\.\/core\.js"/);
+  assert.match(files["index.d.ts"]!, /from "\.\/extra\.js"/);
+  assert.match(files["index.d.ts"]!, /export type MyCatalog =/);
+
+  // diffCatalogs(): identical -> no diff; additive -> non-breaking; removed table/changed type -> breaking
+  const same = diffCatalogs(snapA, snapA);
+  assert.equal(same.hasDiff, false);
+  assert.equal(same.hasBreaking, false);
+  assert.match(formatCatalogDiff(same), /No catalog drift/);
+
+  const snapB = snapshotOf({
+    serverVersion: "26.8.1.1",
+    pulledAt: "2026-12-20T00:00:00Z",
+    tables: [
+      mkTbl("core", "r_ts", "ReplacingMergeTree", "id, ts", "CREATE TABLE core.r_ts (id UInt64, ts DateTime('UTC'), updated_at DateTime('UTC'), val Decimal(18, 2), note String) ENGINE = ReplacingMergeTree(updated_at) ORDER BY (id, ts)"),
+      mkTbl("core", "r_ver", "SharedReplacingMergeTree", "id, ts", "CREATE TABLE core.r_ver (id UInt64, ts DateTime('UTC'), ver UInt64, val Float64) ENGINE = SharedReplacingMergeTree(ver) ORDER BY (id, ts)"),
+      mkTbl("core", "new_tbl", "MergeTree", "k", "CREATE TABLE core.new_tbl (k UInt64) ENGINE = MergeTree ORDER BY k"),
+    ],
+    columns: [
+      mkCol("core", "r_ts", "id", 1, "UInt64", true),
+      mkCol("core", "r_ts", "ts", 2, "DateTime('UTC')", true),
+      mkCol("core", "r_ts", "updated_at", 3, "DateTime('UTC')"),
+      mkCol("core", "r_ts", "val", 4, "Decimal(18, 2)"),
+      mkCol("core", "r_ts", "note", 5, "String"),
+      mkCol("core", "r_ver", "id", 1, "UInt64", true),
+      mkCol("core", "r_ver", "ts", 2, "DateTime('UTC')", true),
+      mkCol("core", "r_ver", "ver", 3, "UInt64"),
+      mkCol("core", "r_ver", "val", 4, "Float64"),
+      mkCol("core", "new_tbl", "k", 1, "UInt64", true),
+    ],
+  });
+  const d = diffCatalogs(snapA, snapB);
+  assert.equal(d.hasDiff, true);
+  assert.equal(d.hasBreaking, true);
+  assert.deepEqual(d.addedTables, ["core.new_tbl"]);
+  assert.deepEqual(d.removedTables, ["core.c_sign", "extra.vc_both"]);
+  const rTsDiff = d.changedTables.find((c) => c.table === "core.r_ts")!;
+  assert.deepEqual(rTsDiff.addedColumns, [{ name: "note", typeText: "String" }]);
+  assert.deepEqual(rTsDiff.changedColumns.map((c) => [c.name, c.fromType, c.toType, c.typeChanged, Boolean(c.breakingReason)]), [
+    ["val", "Float64", "Decimal(18, 2)", true, true],
+  ]);
+  const text = formatCatalogDiff(d);
+  assert.match(text, /\+ table core\.new_tbl/);
+  assert.match(text, /- table core\.c_sign/);
+  assert.match(text, /~ col val: Float64 -> Decimal\(18, 2\)/);
 });
 
 

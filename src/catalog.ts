@@ -106,6 +106,15 @@ const COLUMN = shape(
 );
 const NAMED_MEASURE = shape({ name, expr: 1 }, { kind: among("base", "derived"), deps: many(name), description: text, unit: text, role: 2 });
 const NAMED_DIMENSION = shape({ name, expr: 1 }, { description: text });
+const RELATION_RECORDED_AT = shape(
+  { right: name },
+  { left: name, cutoff: text, allowExact: flag },
+  (made: Record<string, unknown>) => {
+    if (made["left"] !== undefined && made["cutoff"] !== undefined) {
+      refuse("asof relation recordedAt cannot specify both left and cutoff");
+    }
+  },
+);
 const RELATION = shape(
   { name, to: shape({ table: name }, { database: name }) },
   {
@@ -118,6 +127,7 @@ const RELATION = shape(
     tolerance: FIXED,
     allowExact: flag,
     tieBreak: { q: "unique", t: many(name) },
+    recordedAt: RELATION_RECORDED_AT,
   },
   (made: Record<string, unknown>) => {
     if (made["kind"] === "asof") {
@@ -125,7 +135,7 @@ const RELATION = shape(
       if (made["expect"] !== undefined) refuse("asof relation does not accept expect");
     } else {
       if (!made["on"] || !made["expect"]) refuse("relation requires on and expect");
-      if (made["time"] !== undefined || made["direction"] !== undefined || made["tolerance"] !== undefined || made["allowExact"] !== undefined || made["tieBreak"] !== undefined) {
+      if (made["time"] !== undefined || made["direction"] !== undefined || made["tolerance"] !== undefined || made["allowExact"] !== undefined || made["tieBreak"] !== undefined || made["recordedAt"] !== undefined) {
         refuse("equi relation does not accept asof fields");
       }
     }
@@ -358,7 +368,7 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
       // that only a person can say was not inferred (spec §8.5).
       const badMeasure = table.roles.inferred.measures?.find(([, measure]) => measure.kind !== "additive")?.[1];
       const badId = table.roles.inferred.identifiers?.find(([, id]) => !("scheme" in id));
-      const said = Object.keys(table.roles.inferred).find((key) => !/^(eventTime|entityKeys|measures|dimensions|identifiers)$/.test(key)) ?? (badMeasure ? (badMeasure.kind === "nonAdditive" ? "non-additive measure" : badMeasure.kind === "none" ? "cleared measure" : "ratio or snapshot measure") : badId ? "retracted identifier" : undefined);
+      const said = Object.keys(table.roles.inferred).find((key) => !/^(eventTime|entityKeys|recordedAt|tieBreakSeq|measures|dimensions|identifiers)$/.test(key)) ?? (badMeasure ? (badMeasure.kind === "nonAdditive" ? "non-additive measure" : badMeasure.kind === "none" ? "cleared measure" : "ratio or snapshot measure") : badId ? "retracted identifier" : undefined);
       if (said) refuse(`table ${JSON.stringify(table.table)} has inferred role ${said}, which cannot be inferred`);
       const why = declareRoles(cols, names, table.roles);
       if (why) refuse(`table ${JSON.stringify(table.table)}: ${why}`);
@@ -378,6 +388,9 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
           used.add(rel.name);
           if (rel.kind === "asof") {
             if (!names.has(rel.time[0])) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown time column ${JSON.stringify(rel.time[0])}`);
+            if (rel.recordedAt && "left" in rel.recordedAt && !names.has(rel.recordedAt.left)) {
+              refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown recordedAt column ${JSON.stringify(rel.recordedAt.left)}`);
+            }
             for (const [leftKey] of rel.on ?? []) if (!names.has(leftKey)) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown column ${JSON.stringify(leftKey)}`);
           } else {
             if (!rel.on.length) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} has no join keys`);
@@ -403,6 +416,9 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
         for (const [, rightKey] of rel.on ?? []) if (!target.names.has(rightKey)) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown target column ${JSON.stringify(rightKey)}`);
         if (rel.kind === "asof") {
           if (!target.names.has(rel.time[1])) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown target time column ${JSON.stringify(rel.time[1])}`);
+          if (rel.recordedAt && !target.names.has(rel.recordedAt.right)) {
+            refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown target recordedAt column ${JSON.stringify(rel.recordedAt.right)}`);
+          }
           if (Array.isArray(rel.tieBreak)) {
             for (const tb of rel.tieBreak) if (!target.names.has(tb)) refuse(`table ${JSON.stringify(table.table)} relation ${JSON.stringify(rel.name)} references unknown tieBreak column ${JSON.stringify(tb)}`);
           }

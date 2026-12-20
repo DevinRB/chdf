@@ -11,6 +11,7 @@
 // `table.toArrow()`, `table.col()`, `table.rows()`, and `table.detach()`.
 
 import type {
+  AnyFrame,
   AnyTable,
   ChDtype,
   CompiledQuery,
@@ -21,13 +22,16 @@ import type {
   DynamicSchema,
   EndpointSpec,
   InstantValue,
+  ModelDescription,
   ParamInfo,
+  RequestPolicy,
   ResultColumn,
   ResultMeta,
   Schema,
   SchemaOfSpec,
   SchemaSpec,
   SealedEntry,
+  SemanticModel,
   Table,
 } from "../spec/contracts.ts";
 import "./arrow.ts";
@@ -102,6 +106,7 @@ export interface JsonWriteOptions {
 /** A single JSON Schema object node emitted by `toJsonSchema()`. */
 export interface JsonSchemaObject {
   readonly $schema?: string;
+  readonly description?: string;
   readonly type?: string | readonly string[];
   readonly properties?: Readonly<Record<string, JsonSchema>>;
   readonly required?: readonly string[];
@@ -123,10 +128,16 @@ export interface JsonSchemaObject {
 /** JSON Schema node returned for query parameters and result row columns. */
 export type JsonSchema = JsonSchemaObject;
 
-/** Query compilation or sealing descriptor accepted by `toJsonSchema()`. */
-export type JsonSchemaInput = CompiledQuery | SealedEntry | EndpointSpec;
+/** Query compilation, sealing, frame, table, or semantic model accepted by `toJsonSchema()` (decision 0176). */
+export type JsonSchemaInput =
+  | CompiledQuery
+  | SealedEntry
+  | EndpointSpec
+  | AnyFrame
+  | AnyTable
+  | SemanticModel<any, any>;
 
-/** Options controlling JSON Schema draft, 64-bit integer row encoding, and strictness. */
+/** Options controlling JSON Schema draft, 64-bit integer row encoding, strictness, and `SemanticModel` policy scoping. */
 export interface JsonSchemaOptions {
   /** Target JSON Schema dialect (`"2020-12"` default, or `"draft-07"`). */
   readonly draft?: "2020-12" | "draft-07";
@@ -134,6 +145,10 @@ export interface JsonSchemaOptions {
   readonly bigintAsString?: "unsafe" | "always";
   /** Whether object schemas for known parameter/column shapes allow extra properties (default `false`). */
   readonly additionalProperties?: boolean;
+  /** Optional `RequestPolicy` constraining `SemanticModel` `AnalyticalRequest` JSON Schemas (decision 0176). */
+  readonly policy?: RequestPolicy;
+  /** Optional table name (`"db.table"` or `"table"`) to scope a `SemanticModel` JSON Schema to one table (decision 0176). */
+  readonly table?: string;
 }
 
 /** Deterministic, deeply frozen JSON Schema pair for a query's parameters and result rows. */
@@ -1511,13 +1526,292 @@ function buildRowSchema(
   };
 }
 
+const REQUEST_WHERE_OPS: readonly string[] = [
+  "eq",
+  "ne",
+  "lt",
+  "lte",
+  "gt",
+  "gte",
+  "in",
+  "notIn",
+  "isNull",
+  "notNull",
+  "contains",
+  "icontains",
+  "startsWith",
+  "endsWith",
+  "matches",
+  "like",
+  "ilike",
+  "between",
+];
+
+function buildSemanticModelJsonSchema(
+  desc: ModelDescription,
+  options: {
+    readonly policy?: RequestPolicy;
+    readonly table?: string;
+    readonly bigintAsString: "unsafe" | "always";
+    readonly draft: "2020-12" | "draft-07";
+    readonly additionalProperties: boolean;
+  },
+): { readonly parameters: JsonSchemaObject; readonly row: JsonSchemaObject } {
+  const { policy, table: focusTable, bigintAsString, draft, additionalProperties } = options;
+  const byFull = new Map<string, ModelDescription["tables"][number]>();
+  for (const tb of desc.tables) byFull.set(`${tb.database}.${tb.table}`, tb);
+
+  let tables = [...desc.tables];
+  if (focusTable !== undefined) {
+    tables = tables.filter((tb) => `${tb.database}.${tb.table}` === focusTable || tb.table === focusTable);
+    if (!tables.length) {
+      fail("E-NAME", `toJsonSchema() table ${JSON.stringify(focusTable)} was not found in SemanticModel.`);
+    }
+  }
+  if (policy?.allowTables) {
+    const allow = new Set(policy.allowTables);
+    tables = tables.filter((tb) => allow.has(`${tb.database}.${tb.table}`) || allow.has(tb.table));
+  }
+
+  const allowedTableNames = tables.map((tb) => `${tb.database}.${tb.table}`);
+  const allowDimSet = policy?.allowDimensions ? new Set(policy.allowDimensions) : undefined;
+  const allowGroupSet = policy?.allowGroupDimensions ? new Set(policy.allowGroupDimensions) : undefined;
+  const allowFilterSet = policy?.allowFilterDimensions ? new Set(policy.allowFilterDimensions) : undefined;
+  const allowMeasureSet = policy?.allowMeasures ? new Set(policy.allowMeasures) : undefined;
+  const allowRelSet = policy?.allowRelations ? new Set(policy.allowRelations) : undefined;
+  const maxHops = policy?.maxHops;
+
+  const allDims = new Set<string>();
+  const allMeasures = new Set<string>();
+  const timeCols = new Set<string>();
+
+  for (const tb of tables) {
+    for (const c of tb.columns) allDims.add(c);
+    for (const d of tb.dimensions) allDims.add(d.name);
+    for (const m of tb.measures) allMeasures.add(m.name);
+    for (const cm of tb.columnMeta ?? []) {
+      if (cm.roles?.includes("eventTime")) timeCols.add(cm.name);
+      else if (cm.typeText && /^(?:Nullable\(|LowCardinality\()*(?:Date(?:32)?|DateTime(?:64)?)/.test(cm.typeText)) {
+        timeCols.add(cm.name);
+      }
+    }
+    if (maxHops === undefined || maxHops >= 1) {
+      for (const rel of tb.relations) {
+        if (allowRelSet && !allowRelSet.has(rel.name)) continue;
+        const target = byFull.get(rel.to);
+        if (!target) continue;
+        for (const tc of target.columns) allDims.add(`${rel.name}.${tc}`);
+        for (const td of target.dimensions) allDims.add(`${rel.name}.${td.name}`);
+      }
+    }
+  }
+
+  const filterList = (items: Iterable<string>, ...sets: (ReadonlySet<string> | undefined)[]): string[] => {
+    const out: string[] = [];
+    for (const item of items) {
+      if (sets.every((s) => s === undefined || s.has(item))) out.push(item);
+    }
+    return out;
+  };
+
+  const selectDims = filterList(allDims, allowDimSet);
+  const groupDims = filterList(allDims, allowDimSet, allowGroupSet);
+  const filterDims = filterList(allDims, allowDimSet, allowFilterSet);
+  const allowedMeasures = filterList(allMeasures, allowMeasureSet);
+  const allowedTimeCols = filterList(timeCols, allowDimSet);
+
+  const buildFilterClauseSchema = (colChoices: readonly string[]): JsonSchemaObject => ({
+    type: "object",
+    properties: {
+      col: colChoices.length ? { type: "string", enum: colChoices } : { type: "string" },
+      op: { type: "string", enum: REQUEST_WHERE_OPS },
+      value: {},
+      values: { type: "array", items: {} },
+      low: {},
+      high: {},
+    },
+    required: ["col", "op"],
+    additionalProperties: false,
+  });
+
+  const buildFilterTreeSchema = (colChoices: readonly string[]): JsonSchemaObject => {
+    const leaf = buildFilterClauseSchema(colChoices);
+    return {
+      anyOf: [
+        leaf,
+        { type: "object", properties: { and: { type: "array", items: leaf, minItems: 1 } }, required: ["and"], additionalProperties: false },
+        { type: "object", properties: { or: { type: "array", items: leaf, minItems: 1 } }, required: ["or"], additionalProperties: false },
+        { type: "object", properties: { not: leaf }, required: ["not"], additionalProperties: false },
+      ],
+    };
+  };
+
+  const orderByColChoices = dedupePreserveOrder([...selectDims, ...groupDims, ...allowedMeasures]) as string[];
+  const orderByItemSchema: JsonSchemaObject = {
+    anyOf: [
+      orderByColChoices.length ? { type: "string", enum: orderByColChoices } : { type: "string" },
+      {
+        type: "object",
+        properties: {
+          by: orderByColChoices.length ? { type: "string", enum: orderByColChoices } : { type: "string" },
+          dir: { type: "string", enum: ["asc", "desc"] },
+          nulls: { type: "string", enum: ["first", "last"] },
+        },
+        required: ["by"],
+        additionalProperties: false,
+      },
+    ],
+  };
+
+  const reqProps: Record<string, JsonSchema> = {};
+  setProp(reqProps, "from", {
+    type: "string",
+    ...(allowedTableNames.length ? { enum: allowedTableNames } : {}),
+    description: "Target semantic model table (database.table).",
+  });
+  setProp(reqProps, "select", {
+    type: "array",
+    items: selectDims.length ? { type: "string", enum: selectDims } : { type: "string" },
+    minItems: 1,
+    description: "Detail / drill-through columns (mutually exclusive with measures and rollup).",
+  });
+  setProp(reqProps, "by", {
+    type: "array",
+    items: groupDims.length ? { type: "string", enum: groupDims } : { type: "string" },
+    ...(policy?.maxGroupBy !== undefined ? { maxItems: policy.maxGroupBy } : {}),
+    description: "Grouping dimensions.",
+  });
+  setProp(reqProps, "measures", {
+    type: "array",
+    items: allowedMeasures.length ? { type: "string", enum: allowedMeasures } : { type: "string" },
+    minItems: 1,
+    description: "Declared measures to aggregate.",
+  });
+  setProp(reqProps, "rollup", {
+    anyOf: [
+      { type: "boolean" },
+      {
+        type: "array",
+        items: allowedMeasures.length ? { type: "string", enum: allowedMeasures } : { type: "string" },
+        minItems: 1,
+      },
+    ],
+    description: "Role-driven safe measure roll-up (boolean or measure column list).",
+  });
+  setProp(reqProps, "where", {
+    type: "array",
+    items: buildFilterTreeSchema(filterDims),
+    ...(policy?.maxWhereClauses !== undefined ? { maxItems: policy.maxWhereClauses } : {}),
+    description: "Pre-aggregation row filter predicates.",
+  });
+  setProp(reqProps, "having", {
+    type: "array",
+    items: buildFilterTreeSchema(allowedMeasures),
+    description: "Post-aggregation measure filter predicates.",
+  });
+  setProp(reqProps, "last", { type: "string", description: "Relative lookback duration (e.g. '7d', '24h')." });
+  setProp(reqProps, "timeRange", {
+    type: "object",
+    properties: { from: { type: "string" }, to: { type: "string" } },
+    required: ["from", "to"],
+    additionalProperties: false,
+    description: "Inclusive bounded time range on eventTime / on.",
+  });
+  setProp(reqProps, "every", { type: "string", description: "Time bucket duration (e.g. '1h', '1d', '1mo')." });
+  setProp(
+    reqProps,
+    "on",
+    allowedTimeCols.length
+      ? { type: "string", enum: allowedTimeCols, description: "Temporal column for bucketing or timeRange." }
+      : { type: "string", description: "Temporal column for bucketing or timeRange." },
+  );
+  setProp(reqProps, "tz", { type: "string", description: "IANA time zone for calendar bucketing." });
+  setProp(reqProps, "recordedAt", {
+    anyOf: [
+      { type: "string", format: "date-time" },
+      { type: "object", additionalProperties: { type: "string", format: "date-time" } },
+    ],
+    description: "Dual-clock system-recording cutoff forwarded to joined as-of relations.",
+  });
+  setProp(reqProps, "orderBy", { type: "array", items: orderByItemSchema, description: "Output sort specification." });
+  setProp(reqProps, "limit", {
+    type: "integer",
+    minimum: 0,
+    ...(policy?.maxLimit !== undefined ? { maximum: policy.maxLimit } : {}),
+    description: "Maximum rows returned.",
+  });
+  setProp(reqProps, "offset", { type: "integer", minimum: 0 });
+  setProp(reqProps, "cursor", { type: "object", additionalProperties: true, description: "Keyset pagination cursor matching orderBy keys." });
+  setProp(reqProps, "totals", { type: "boolean", description: "Append ratio-safe grand totals row." });
+  setProp(reqProps, "compare", {
+    type: "object",
+    properties: { shift: { type: "string" }, suffix: { type: "string" } },
+    required: ["shift"],
+    additionalProperties: false,
+    description: "Period-over-period comparison shift.",
+  });
+
+  const parameters: JsonSchemaObject = {
+    type: "object",
+    properties: reqProps,
+    required: ["from"],
+    additionalProperties,
+  };
+
+  // Build output row schema per allowed table from columnMeta + declared dimensions + declared measures.
+  const tableRowSchemas: JsonSchemaObject[] = tables.map((tb) => {
+    const props: Record<string, JsonSchema> = {};
+    const metaByCol = new Map((tb.columnMeta ?? []).map((cm) => [cm.name, cm]));
+    for (const colName of tb.columns) {
+      if (allowDimSet && !allowDimSet.has(colName) && !(allowMeasureSet?.has(colName))) continue;
+      const cm = metaByCol.get(colName);
+      let dtype: ChDtype = cm?.typeText ? parseDtype(cm.typeText) : { kind: "opaque", text: "" };
+      const unwrapped = unwrapSchemaWrappers(dtype);
+      if (cm?.nullable && unwrapped.kind !== "nullable" && unwrapped.kind !== "opaque") {
+        dtype = { kind: "nullable", inner: dtype };
+      }
+      const baseSchema = applyParamDomain(dtype, dtypeToJsonSchema(dtype, "row", bigintAsString, draft), cm?.domain);
+      setProp(props, colName, cm?.comment ? { ...baseSchema, description: cm.comment } : baseSchema);
+    }
+    for (const dim of tb.dimensions) {
+      if (allowDimSet && !allowDimSet.has(dim.name)) continue;
+      if (!(dim.name in props)) {
+        setProp(props, dim.name, dim.description ? { description: dim.description } : {});
+      }
+    }
+    for (const m of tb.measures) {
+      if (allowMeasureSet && !allowMeasureSet.has(m.name)) continue;
+      const mSchema: JsonSchema = {
+        anyOf: [{ type: "number" }, { type: "string" }, { type: "null" }],
+        ...(m.description ? { description: m.description } : {}),
+      };
+      setProp(props, m.name, mSchema);
+    }
+    return {
+      type: "object",
+      description: `Output row of ${tb.database}.${tb.table}`,
+      properties: props,
+      additionalProperties,
+    };
+  });
+
+  const row: JsonSchemaObject =
+    tableRowSchemas.length === 1
+      ? tableRowSchemas[0]!
+      : tableRowSchemas.length > 1
+        ? { anyOf: tableRowSchemas }
+        : { type: "object", properties: {}, additionalProperties };
+
+  return { parameters, row };
+}
+
 /**
- * Derive deterministic, deeply frozen JSON Schemas for a query's parameters and result rows (L5, L10).
- * Accepts a `CompiledQuery`, a `SealedEntry`, or an `EndpointSpec`.
+ * Derive deterministic, deeply frozen JSON Schemas for query parameters and result rows (L5, L10).
+ * Accepts a `CompiledQuery`, `SealedEntry`, `EndpointSpec`, `Frame`, `Table`, or `SemanticModel` (decision 0176).
  */
 export function toJsonSchema(input: JsonSchemaInput, options: JsonSchemaOptions = {}): QueryJsonSchema {
   if (input === null || typeof input !== "object" || Array.isArray(input)) {
-    fail("E-TYPE", "toJsonSchema() expects a CompiledQuery, SealedEntry, or EndpointSpec.");
+    fail("E-TYPE", "toJsonSchema() expects a CompiledQuery, SealedEntry, EndpointSpec, Frame, Table, or SemanticModel.");
   }
   if (options === null || typeof options !== "object" || Array.isArray(options)) {
     fail("E-TYPE", "toJsonSchema() options must be a plain object.");
@@ -1535,11 +1829,44 @@ export function toJsonSchema(input: JsonSchemaInput, options: JsonSchemaOptions 
     fail("E-TYPE", "toJsonSchema() additionalProperties must be a boolean.");
   }
 
+  const $schema = draft === "2020-12" ? SCHEMA_2020_12 : SCHEMA_DRAFT_07;
+  const rec = input as unknown as Record<string, unknown>;
+
+  // SemanticModel -> AnalyticalRequest parameter schema (constrained by optional RequestPolicy) + output row schema.
+  if (typeof rec["describe"] === "function" && typeof rec["validateRequest"] === "function" && typeof rec["request"] === "function") {
+    const desc = (input as SemanticModel<any, any>).describe();
+    const { parameters, row } = buildSemanticModelJsonSchema(desc, {
+      ...(options.policy !== undefined ? { policy: options.policy } : {}),
+      ...(options.table !== undefined ? { table: options.table } : {}),
+      bigintAsString,
+      draft,
+      additionalProperties,
+    });
+    return deepFreezeSchema({ $schema, parameters, row });
+  }
+
   let params: readonly ParamInfo[] | readonly { readonly name: string; readonly type: string; readonly required: boolean; readonly many?: true }[];
   let columns: readonly ResultColumn[] | readonly { readonly name: string; readonly type: string }[] | undefined;
 
-  const rec = input as unknown as Record<string, unknown>;
-  if ("unbound" in rec && rec["unbound"] !== undefined) {
+  if (typeof rec["sql"] === "function" && typeof rec["toIR"] === "function") {
+    // Frame -> compile offline (L10) and enrich row columns with FrameInfo domains when available.
+    const compiled = (input as AnyFrame).sql();
+    params = compiled.unbound;
+    const infoFields = typeof rec["info"] === "function" ? (input as AnyFrame).info().fields : undefined;
+    if (compiled.schema) {
+      const domainByCol = new Map((infoFields ?? []).map((f) => [f.name, f.domain]));
+      columns = compiled.schema.map((col) => {
+        const domain = domainByCol.get(col.name);
+        return domain ? { ...col, domain } : col;
+      }) as readonly ResultColumn[];
+    } else if (infoFields) {
+      columns = infoFields as unknown as readonly ResultColumn[];
+    }
+  } else if (Array.isArray(rec["columns"]) && typeof rec["numRows"] === "number" && typeof rec["col"] === "function") {
+    // Table -> empty parameters object + column row schema.
+    params = [];
+    columns = rec["columns"] as readonly ResultColumn[];
+  } else if ("unbound" in rec && rec["unbound"] !== undefined) {
     if (!Array.isArray(rec["unbound"])) {
       fail("E-TYPE", "toJsonSchema() expects CompiledQuery.unbound to be an array.");
     }
@@ -1558,10 +1885,9 @@ export function toJsonSchema(input: JsonSchemaInput, options: JsonSchemaOptions 
     params = rec["parameters"] as readonly { readonly name: string; readonly type: string; readonly required: boolean; readonly many?: true }[];
     columns = rec["columns"] as readonly { readonly name: string; readonly type: string }[] | undefined;
   } else {
-    fail("E-TYPE", "toJsonSchema() expects a CompiledQuery, SealedEntry, or EndpointSpec.");
+    fail("E-TYPE", "toJsonSchema() expects a CompiledQuery, SealedEntry, EndpointSpec, Frame, Table, or SemanticModel.");
   }
 
-  const $schema = draft === "2020-12" ? SCHEMA_2020_12 : SCHEMA_DRAFT_07;
   const out: QueryJsonSchema = {
     $schema,
     parameters: buildParametersSchema(params, bigintAsString, draft, additionalProperties),

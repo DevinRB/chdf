@@ -347,3 +347,72 @@ test("§4.2, §4.4, §8.5 [fixture]: frame.info() formats exclusive range bounds
   assert.deepEqual(info.inferred[0], { fact: "identifier", columns: ["fund_id"], source: "CHECK match constraint" });
 });
 
+test("L10, L12 [fixture]: (§4.4, §8.5) frame.info() and catalog.info() surface identifier schemes, concordance, projections, skipIndexes, and RMV viewMeta cadence (#538)", () => {
+  const tables = [
+    {
+      database: "fin",
+      table: "concordance_map",
+      engine: "MergeTree",
+      sortingKey: ["canonical_id"],
+      primaryKey: ["canonical_id"],
+      constraints: [],
+      columns: [
+        { name: "canonical_id", position: 1, typeText: "String", dtype: { kind: "string" as const }, keys: { sorting: true, primary: true, partition: false, sampling: false }, domain: {} },
+        { name: "figi", position: 2, typeText: "String", dtype: { kind: "string" as const }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: {} },
+      ],
+      projections: [{ name: "by_figi", orderBy: ["figi"] }],
+      skipIndexes: [{ name: "idx_figi", type: "bloom_filter", expression: "figi", granularity: 4 }],
+      roles: { inferred: {}, annotated: { concordance: true, identifiers: [["figi", { scheme: "figi" }]] as const } },
+    },
+    {
+      database: "fin",
+      table: "hourly_rmv",
+      engine: "MaterializedView",
+      sortingKey: [],
+      primaryKey: [],
+      constraints: [],
+      columns: [
+        { name: "figi", position: 1, typeText: "String", dtype: { kind: "string" as const }, keys: { sorting: false, primary: false, partition: false, sampling: false }, domain: {} },
+      ],
+      isView: true,
+      viewKind: "refreshable" as const,
+      viewMeta: {
+        target: { database: "fin", table: "concordance_map" },
+        sources: [{ database: "fin", table: "raw_sec" }],
+        refresh: { mode: "every" as const, interval: "30 MINUTE", append: false },
+      },
+      roles: { inferred: {}, annotated: {} },
+    },
+  ];
+  const snap = { ...snapshot, tables, catalogVersion: versionOf(tables) };
+  const cat = catalog(snap as never) as Any;
+
+  const fInfo = cat.db.fin.concordance_map.info();
+  assert.equal(fInfo.concordance, true);
+  assert.equal(fInfo.fields.find((f: Any) => f.name === "figi")?.identifierScheme, "figi");
+  assert.deepEqual(fInfo.sources?.[0]?.projections, [{ name: "by_figi", orderBy: ["figi"] }]);
+  assert.deepEqual(fInfo.sources?.[0]?.skipIndexes, [{ name: "idx_figi", type: "bloom_filter", expression: "figi", granularity: 4 }]);
+  assert.match(fInfo.text, /identifier\(figi\)/);
+  assert.match(fInfo.text, /concordance: true/);
+  assert.match(fInfo.text, /projections: by_figi/);
+  assert.match(fInfo.text, /skip indexes: idx_figi\(bloom_filter\)/);
+
+  const rmvInfo = cat.db.fin.hourly_rmv.info();
+  assert.deepEqual(rmvInfo.sources?.[0]?.viewMeta?.refresh, { mode: "every", interval: "30 MINUTE", append: false });
+  assert.match(rmvInfo.text, /EVERY 30 MINUTE/);
+
+  const catInfo = cat.info();
+  const mapSummary = catInfo.tables.find((tb: Any) => tb.table === "concordance_map");
+  assert.equal(mapSummary.concordance, true);
+  assert.deepEqual(mapSummary.identifiers, [["figi", "figi"]]);
+  assert.equal(mapSummary.projections?.length, 1);
+  assert.equal(mapSummary.skipIndexes?.length, 1);
+  assert.match(catInfo.text, /metadata:/);
+  assert.match(catInfo.text, /concordance/);
+  assert.match(catInfo.text, /identifiers: figi=figi/);
+  assert.match(catInfo.text, /projections: by_figi/);
+  assert.match(catInfo.text, /skip indexes: idx_figi\(bloom_filter\)/);
+  const rmvSummary = catInfo.tables.find((tb: Any) => tb.table === "hourly_rmv");
+  assert.equal(rmvSummary.viewMeta?.refresh?.interval, "30 MINUTE");
+});
+

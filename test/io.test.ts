@@ -3,7 +3,7 @@ import test from "node:test";
 import type { CompiledQuery, EndpointSpec, ResultColumn } from "../spec/contracts.ts";
 import { parseDtype } from "../src/dtype.ts";
 import { ChdfError } from "../src/errors.ts";
-import { count, desc, law, param, t, tableRef, toLocal } from "../src/index.ts";
+import { count, createModel, desc, law, param, t, tableRef, toLocal } from "../src/index.ts";
 import {
   fromArrow,
   fromCsv,
@@ -957,6 +957,91 @@ test("L5, L10 [fixture]: toSerializableRows(), toMarkdown(), and toJsonSchema() 
   const sealed = seal({ q: ref.filter((r) => r.code.eq(param("code_p", t.String))) }, { target: "endpoints" });
   const sealedSchema = toJsonSchema(sealed.manifest.queries[0]!);
   assert.equal((sealedSchema.parameters.properties as Record<string, JsonSchema>)["code_p"]!.type, "string");
+});
+
+test("L5, L10 [fixture]: (§4.3) toJsonSchema accepts Frame, Table, and SemanticModel with RequestPolicy allow-lists (#538)", () => {
+  // 1. Frame -> both parameters AND output row schema (preserving field domains!)
+  const orders = tableRef("shop", "orders", {
+    id: t.UInt64,
+    status: t.Enum("open", "closed"),
+    region: t.String,
+    amount: t.Float64,
+  });
+  const frame = orders
+    .filter((r) => r.region.eq(param("reg", t.String)))
+    .select("id", "status", "amount");
+  const fromFrame = toJsonSchema(frame);
+  assertDeepFrozen(fromFrame);
+  assert.deepEqual(fromFrame.parameters.required, ["reg"]);
+  assert.deepEqual((fromFrame.parameters.properties as Record<string, JsonSchema>)["reg"], { type: "string" });
+  assert.deepEqual(fromFrame.row.required, ["id", "status", "amount"]);
+  assert.deepEqual((fromFrame.row.properties as Record<string, JsonSchema>)["status"], { type: "string", enum: ["open", "closed"] });
+
+  // 2. Materialized Table -> empty parameter schema + typed row schema
+  const tbl = fromRows(
+    [{ id: 1n, label: "alpha", active: true }],
+    { columns: { id: t.Int64, label: t.String, active: t.Bool } },
+  );
+  const fromTable = toJsonSchema(tbl);
+  assertDeepFrozen(fromTable);
+  assert.deepEqual(fromTable.parameters.properties, {});
+  assert.deepEqual(fromTable.row.required, ["id", "label", "active"]);
+  assert.deepEqual((fromTable.row.properties as Record<string, JsonSchema>)["label"], { type: "string" });
+  assert.deepEqual((fromTable.row.properties as Record<string, JsonSchema>)["active"], { type: "boolean" });
+
+  // 3. SemanticModel -> OpenAI/MCP-ready AnalyticalRequest schema + output row schema, constrained by RequestPolicy
+  const customers = tableRef("shop", "customers", { cid: t.UInt32, tier: t.String });
+  const model = createModel(
+    { shop: { orders, customers } },
+    {
+      shop: {
+        orders: {
+          dimensions: (r) => ({ reg_lo: r.region.str.lower() }),
+          measures: (r) => ({
+            order_count: count(),
+            revenue: r.amount.sum(),
+          }),
+        },
+        customers: {
+          measures: () => ({ cust_count: count() }),
+        },
+      },
+    },
+  );
+
+  const unrestricted = toJsonSchema(model);
+  assertDeepFrozen(unrestricted);
+  const uProps = unrestricted.parameters.properties as Record<string, JsonSchema>;
+  assert.deepEqual(unrestricted.parameters.required, ["from"]);
+  assert.deepEqual(uProps["from"]!.enum, ["shop.orders", "shop.customers"]);
+  assert.ok(Array.isArray(((uProps["measures"]!.items as JsonSchema).enum)));
+  assert.ok(((uProps["measures"]!.items as JsonSchema).enum as readonly string[]).includes("revenue"));
+  assert.ok(Array.isArray(((uProps["select"]!.items as JsonSchema).enum)));
+  assert.ok(Array.isArray(unrestricted.row.anyOf) && unrestricted.row.anyOf.length === 2);
+
+  const scoped = toJsonSchema(model, {
+    table: "shop.orders",
+    policy: {
+      allowTables: ["shop.orders"],
+      allowMeasures: ["revenue"],
+      allowDimensions: ["status", "reg_lo"],
+      maxLimit: 100,
+      maxGroupBy: 3,
+      requireTimeRange: false,
+    },
+  });
+  const sProps = scoped.parameters.properties as Record<string, JsonSchema>;
+  assert.deepEqual(sProps["from"]!.enum, ["shop.orders"]);
+  assert.deepEqual((sProps["measures"]!.items as JsonSchema).enum, ["revenue"]);
+  assert.deepEqual((sProps["by"]!.items as JsonSchema).enum, ["status", "reg_lo"]);
+  assert.deepEqual((sProps["select"]!.items as JsonSchema).enum, ["status", "reg_lo"]);
+  assert.equal(sProps["limit"]!.maximum, 100);
+  assert.equal(sProps["by"]!.maxItems, 3);
+  assert.ok((scoped.row.properties as Record<string, JsonSchema>)["status"]);
+  assert.ok((scoped.row.properties as Record<string, JsonSchema>)["revenue"]);
+
+  // Unknown table option rejects cleanly
+  assert.throws(() => toJsonSchema(model, { table: "shop.missing" }), (e) => e instanceof ChdfError && e.code === "E-NAME");
 });
 
 

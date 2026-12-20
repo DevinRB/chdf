@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import ts from "ts-floor";
 import { createChdbTransport } from "../src/chdb.ts";
-import { runCli, type CliIo } from "../src/cli.ts";
+import { formatCatalogInfoText, parseParamEntries, runCli, type CliIo } from "../src/cli.ts";
 import { catalog } from "../src/index.ts";
 import { buildPullQueries, compileTableFilter, globToLikePattern, parseTablePatterns } from "../src/pull.ts";
 import type { CatalogSnapshot } from "../spec/contracts.ts";
@@ -637,6 +637,226 @@ test("issue #535: chdf seal CLI supports --types/--type-name/--contracts/--no-do
   } finally {
     if (prevEnv === undefined) delete process.env["CHDF_TEST_ED25519_KEY"];
     else process.env["CHDF_TEST_ED25519_KEY"] = prevEnv;
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("L8, L10 [fixture]: (§3.2, §4.6) CLI diff, pull --check/--types-dir, explain, consistent --json + error envelopes, Int64/leading-zero params, unbounded CSV/NDJSON run, and unopened info cols (#538)", async () => {
+  const work = mkdtempSync(join(tmpdir(), "chdf-cli-538-"));
+  try {
+    // 1. parseParamEntries preserves >53-bit Int64 as BigInt, leading-zero strings, and respects target param types
+    const parsedUntyped = parseParamEntries([
+      "big=9007199254740993",
+      "negBig=-9007199254740995",
+      "zip=02139",
+      "small=42",
+      "ratio=3.14",
+      "flag=true",
+    ]);
+    assert.equal(parsedUntyped["big"], 9007199254740993n);
+    assert.equal(parsedUntyped["negBig"], -9007199254740995n);
+    assert.equal(parsedUntyped["zip"], "02139");
+    assert.equal(parsedUntyped["small"], 42);
+    assert.equal(parsedUntyped["ratio"], 3.14);
+    assert.equal(parsedUntyped["flag"], true);
+
+    const parsedTyped = parseParamEntries(
+      ["id=42", "code=42", "zip=02139", "bigIds=[9007199254740993,9007199254740994]"],
+      [
+        { name: "id" as never, type: "Int64" as never, required: true, many: false },
+        { name: "code" as never, type: "String" as never, required: true, many: false },
+        { name: "zip" as never, type: "String" as never, required: true, many: false },
+        { name: "bigIds" as never, type: "Array(Int64)" as never, required: true, many: true },
+      ],
+    );
+    assert.equal(parsedTyped["id"], 42n);
+    assert.equal(parsedTyped["code"], "42");
+    assert.equal(parsedTyped["zip"], "02139");
+    assert.deepEqual(parsedTyped["bigIds"], [9007199254740993n, 9007199254740994n]);
+
+    // 2. formatCatalogInfoText prints "-" (never "undefined") for unopened tables
+    const infoTxt = formatCatalogInfoText(
+      {
+        tables: [
+          { database: "big", table: "unopened", engine: "MergeTree", sortingKey: ["id"], opened: false },
+          { database: "big", table: "opened", engine: "MergeTree", sortingKey: ["id"], columns: 4, opened: true },
+        ],
+        dictionaries: [],
+        text: "",
+      },
+      0,
+    );
+    assert.ok(!infoTxt.includes("undefined"), `unexpected "undefined" in:\n${infoTxt}`);
+    assert.match(infoTxt, /big\.unopened\s+MergeTree\s+-\s+id/);
+
+    // 3. Consistent --json across init, guide, doctor, seal + JSON stderr error envelope
+    const initDir = join(work, "init-json");
+    const initIo = captureIo();
+    assert.equal(await runCli(["init", "--dir", initDir, "--dry-run", "--json"], initIo.io), 0, initIo.err.join("\n"));
+    const initJson = JSON.parse(initIo.out.join("\n"));
+    assert.equal(initJson.ok, true);
+    assert.equal(initJson.dryRun, true);
+    assert.ok(Array.isArray(initJson.files) && initJson.files.length >= 3);
+
+    const guideIo = captureIo();
+    assert.equal(await runCli(["guide", "--search", "asof", "--json"], guideIo.io), 0, guideIo.err.join("\n"));
+    const guideJson = JSON.parse(guideIo.out.join("\n"));
+    assert.equal(guideJson.query, "asof");
+    assert.ok(Array.isArray(guideJson.matches) && guideJson.matches.length > 0);
+
+    const docIo = captureIo();
+    assert.equal(await runCli(["doctor", "--local", "--json"], docIo.io), 0, docIo.err.join("\n"));
+    const docJson = JSON.parse(docIo.out.join("\n"));
+    assert.ok(typeof docJson.capabilities?.serverVersion === "string");
+    assert.ok(typeof docJson.text === "string");
+
+    const errIo = captureIo();
+    assert.equal(await runCli(["unknown-cmd", "--json"], errIo.io), 1);
+    const errJson = JSON.parse(errIo.err.join("\n"));
+    assert.equal(errJson.ok, false);
+    assert.equal(errJson.error.code, "E-TYPE");
+
+    // 4. chdf diff <a.json> <b.json> (identical, non-breaking vs --fail-on-diff, breaking, --json)
+    const csvA = join(work, "a.csv");
+    const csvB = join(work, "b.csv");
+    const csvC = join(work, "c.csv");
+    writeFileSync(csvA, "id,name\n1,alice\n2,bob\n", "utf8");
+    writeFileSync(csvB, "id,name,extra\n1,alice,x\n2,bob,y\n", "utf8");
+    writeFileSync(csvC, "id\n1\n2\n", "utf8");
+
+    const snapAPath = join(work, "snap-a.json");
+    const snapBPath = join(work, "snap-b.json");
+    const snapCPath = join(work, "snap-c.json");
+    const typesDir = join(work, "types-dir");
+
+    const pullAIo = captureIo();
+    assert.equal(
+      await runCli(["pull", "--file", csvA, "--table", "users", "--out", snapAPath, "--types-dir", typesDir, "--json"], pullAIo.io),
+      0,
+      pullAIo.err.join("\n"),
+    );
+    const pullAJson = JSON.parse(pullAIo.out.join("\n"));
+    assert.equal(pullAJson.ok, true);
+    assert.ok(existsSync(join(typesDir, "local.d.ts")));
+    assert.ok(existsSync(join(typesDir, "index.d.ts")));
+
+    // pull --check: matching -> exit 0; drifted -> exit 1 without overwriting baseline!
+    const baselineContent = readFileSync(snapAPath, "utf8");
+    const checkOkIo = captureIo();
+    assert.equal(
+      await runCli(["pull", "--file", csvA, "--table", "users", "--out", snapAPath, "--check", "--json"], checkOkIo.io),
+      0,
+      checkOkIo.err.join("\n"),
+    );
+    assert.equal(JSON.parse(checkOkIo.out.join("\n")).ok, true);
+
+    const checkDriftIo = captureIo();
+    assert.equal(
+      await runCli(["pull", "--file", csvB, "--table", "users", "--out", snapAPath, "--check", "--json"], checkDriftIo.io),
+      1,
+    );
+    const checkDriftJson = JSON.parse(checkDriftIo.out.join("\n"));
+    assert.equal(checkDriftJson.ok, false);
+    assert.equal(checkDriftJson.diff.hasDiff, true);
+    assert.equal(readFileSync(snapAPath, "utf8"), baselineContent, "pull --check must never overwrite --out");
+
+    // Pull snapB and snapC for diff tests
+    assert.equal(await runCli(["pull", "--file", csvB, "--table", "users", "--out", snapBPath], captureIo().io), 0);
+    assert.equal(await runCli(["pull", "--file", csvC, "--table", "users", "--out", snapCPath], captureIo().io), 0);
+
+    // Non-breaking additive diff: exit 0 normally, exit 1 with --fail-on-diff
+    const diffAddIo = captureIo();
+    assert.equal(await runCli(["diff", snapAPath, snapBPath, "--json"], diffAddIo.io), 0);
+    const diffAddJson = JSON.parse(diffAddIo.out.join("\n"));
+    assert.equal(diffAddJson.hasDiff, true);
+    assert.equal(diffAddJson.hasBreaking, false);
+
+    const diffFailIo = captureIo();
+    assert.equal(await runCli(["diff", snapAPath, snapBPath, "--fail-on-diff"], diffFailIo.io), 1);
+
+    // Breaking diff (removed column `name`): exit 1
+    const diffBreakIo = captureIo();
+    assert.equal(await runCli(["diff", snapAPath, snapCPath, "--json"], diffBreakIo.io), 1);
+    assert.equal(JSON.parse(diffBreakIo.out.join("\n")).hasBreaking, true);
+
+    // 5. chdf run --csv / --ndjson returns all >20 rows when --limit is omitted, respects explicit --limit, and binds Int64/leading-zero params
+    const bigCsv = join(work, "big.csv");
+    const csvRows = ["id,zip"];
+    for (let i = 1; i <= 25; i++) csvRows.push(`${i},02139`);
+    writeFileSync(bigCsv, `${csvRows.join("\n")}\n`, "utf8");
+
+    const qMod = join(work, "q538.mjs");
+    const indexPath = join(ROOT, "src/index.ts");
+    writeFileSync(
+      qMod,
+      [
+        `import { param, t, tableRef } from ${JSON.stringify(indexPath)};`,
+        `export const allRows = (f) => f;`,
+        `export const byParams = tableRef("shop", "orders", { id: t.Int64, zip: t.String }).filter((r) => r.id.eq(param("id")).and(r.zip.eq(param("zip"))));`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const runCsvIo = captureIo();
+    assert.equal(await runCli(["run", qMod, "allRows", "--file", bigCsv, "--csv"], runCsvIo.io), 0, runCsvIo.err.join("\n"));
+    const csvOutLines = runCsvIo.out.join("\n").trim().split(/\r?\n/);
+    assert.equal(csvOutLines.length, 26, "CSV output without --limit must include header + all 25 rows (not capped at 20)");
+
+    const runNdjsonIo = captureIo();
+    assert.equal(await runCli(["run", qMod, "allRows", "--file", bigCsv, "--ndjson"], runNdjsonIo.io), 0, runNdjsonIo.err.join("\n"));
+    assert.equal(runNdjsonIo.out.join("\n").trim().split(/\r?\n/).length, 25, "NDJSON without --limit must emit all 25 rows");
+
+    const runCsvLimitedIo = captureIo();
+    assert.equal(await runCli(["run", qMod, "allRows", "--file", bigCsv, "--csv", "--limit", "5"], runCsvLimitedIo.io), 0, runCsvLimitedIo.err.join("\n"));
+    assert.equal(runCsvLimitedIo.out.join("\n").trim().split(/\r?\n/).length, 6, "explicit --limit 5 must cap CSV to header + 5 rows");
+
+    const runParamIo = captureIo();
+    assert.equal(
+      await runCli(["run", qMod, "byParams", "--sql", "--json", "--param", "id=9007199254740993", "--param", "zip=02139"], runParamIo.io),
+      0,
+      runParamIo.err.join("\n"),
+    );
+    const runParamJson = JSON.parse(runParamIo.out.join("\n"));
+    assert.equal(runParamJson.params.find((p: any) => p.name === "id")?.value, "9007199254740993");
+    assert.equal(runParamJson.params.find((p: any) => p.name === "zip")?.value, "02139");
+
+    // 6. chdf seal --json
+    const sealMod = join(work, "seal538.mjs");
+    writeFileSync(
+      sealMod,
+      [
+        `import { param, t, tableRef } from ${JSON.stringify(indexPath)};`,
+        `export const byParams = tableRef("shop", "orders", { id: t.Int64, zip: t.String }).filter((r) => r.id.eq(param("id")).and(r.zip.eq(param("zip"))));`,
+      ].join("\n"),
+      "utf8",
+    );
+    const sealOut = join(work, "sealed-json");
+    const sealIo = captureIo();
+    assert.equal(await runCli(["seal", sealMod, "--target", "endpoints", "--out", sealOut, "--json"], sealIo.io), 0, sealIo.err.join("\n"));
+    const sealJson = JSON.parse(sealIo.out.join("\n"));
+    assert.equal(sealJson.ok, true);
+    assert.deepEqual(sealJson.targets, ["endpoints"]);
+    assert.ok(sealJson.files.some((f: string) => f.endsWith("manifest.json")));
+
+    // 7. chdf explain (plan, pipeline, ast, syntax, estimate, --json, and invalid --indexes combo)
+    const expPlanIo = captureIo();
+    assert.equal(await runCli(["explain", qMod, "allRows", "--file", bigCsv, "--json"], expPlanIo.io), 0, expPlanIo.err.join("\n"));
+    const expPlanJson = JSON.parse(expPlanIo.out.join("\n"));
+    assert.equal(expPlanJson.mode, "plan");
+    assert.ok(expPlanJson.output.length > 0);
+
+    const expPipeIo = captureIo();
+    assert.equal(await runCli(["explain", qMod, "allRows", "--file", bigCsv, "--mode", "pipeline", "--json"], expPipeIo.io), 0, expPipeIo.err.join("\n"));
+    assert.equal(JSON.parse(expPipeIo.out.join("\n")).mode, "pipeline");
+
+    const expSyntaxIo = captureIo();
+    assert.equal(await runCli(["explain", qMod, "allRows", "--file", bigCsv, "--mode", "syntax"], expSyntaxIo.io), 0, expSyntaxIo.err.join("\n"));
+    assert.match(expSyntaxIo.out.join("\n"), /SELECT/i);
+
+    const expBadIo = captureIo();
+    assert.equal(await runCli(["explain", qMod, "allRows", "--file", bigCsv, "--mode", "ast", "--indexes", "--json"], expBadIo.io), 1);
+    assert.equal(JSON.parse(expBadIo.err.join("\n")).error.code, "E-TYPE");
+  } finally {
     rmSync(work, { recursive: true, force: true });
   }
 });

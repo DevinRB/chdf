@@ -1125,6 +1125,7 @@ const SEMANTICS_OVERLAY: Type = {
             tolerance: FIXED,
             allowExact: flag,
             tieBreak: { q: "unique", t: { l: name, c: true } },
+            recordedAt: shape({ right: name }, { left: name, cutoff: text, allowExact: flag }),
           },
         ),
         c: true,
@@ -1651,4 +1652,376 @@ export function typesOf(
   }
   out.push("");
   return out.join("\n");
+}
+
+function safeDbStem(database: string, usedStems: Set<string>): string {
+  let base = database.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "db";
+  if (base.toLowerCase() === "index") base = "db_index";
+  let stem = base;
+  let n = 2;
+  while (usedStems.has(stem.toLowerCase())) {
+    stem = `${base}_${n++}`;
+  }
+  usedStems.add(stem.toLowerCase());
+  return stem;
+}
+
+function safeDbTypeIdent(prefix: string, stem: string, usedIdents: Set<string>): string {
+  const cleaned = stem.replace(/[^A-Za-z0-9_]+/g, "_");
+  const base = `${prefix}_${/^[A-Za-z_]/.test(cleaned) ? cleaned : `db_${cleaned}`}`;
+  let out = base;
+  let n = 2;
+  while (usedIdents.has(out)) out = `${base}_${n++}`;
+  usedIdents.add(out);
+  return out;
+}
+
+/**
+ * Emit per-database `.d.ts` modules plus an `index.d.ts` barrel re-exporting `<name>`
+ * (and optional `<name>Semantics` / `<name>Functions`) for large multi-database catalogs (500+ tables; decision 0176).
+ * Pure and deterministic (L10).
+ */
+export function typesDirOf(
+  snapshot: CatalogSnapshot,
+  name: string,
+  contracts: string,
+  options?: { readonly docs?: boolean; readonly functions?: boolean; readonly observed?: boolean },
+): Readonly<Record<string, string>> {
+  const docs = options?.docs === true;
+  const obsByCol = new Map<string, readonly string[]>();
+  if (options?.observed === true) {
+    for (const obs of snapshot.observations ?? []) {
+      const vals = (obs.values ?? []).flatMap((v) => (v.value === null ? [] : [v.value]));
+      if (vals.length) obsByCol.set(`${obs.database}\0${obs.table}\0${obs.column}`, vals);
+    }
+  }
+
+  const tablesByDb = new Map<string, TableInfo[]>();
+  for (const table of snapshot.tables) {
+    let list = tablesByDb.get(table.database);
+    if (!list) tablesByDb.set(table.database, (list = []));
+    list.push(table);
+  }
+
+  const files: Record<string, string> = {};
+  const usedStems = new Set<string>();
+  const usedIdents = new Set<string>([name, `${name}Semantics`, `${name}Functions`]);
+  const dbEntries: {
+    readonly database: string;
+    readonly stem: string;
+    readonly typeIdent: string;
+    readonly hasSemantics: boolean;
+  }[] = [];
+
+  for (const [database, dbTables] of tablesByDb) {
+    const stem = safeDbStem(database, usedStems);
+    const typeIdent = safeDbTypeIdent(name, stem, usedIdents);
+    const used = new Set<string>();
+    const tableBlocks: string[] = [];
+    const semBlocks: string[] = [];
+
+    for (const table of dbTables) {
+      const idBrands = effectiveIdBrands(table);
+      const isConcordance = table.roles.annotated.concordance === true;
+      const columns = table.columns.map((column) => {
+        const observed = obsByCol.get(`${table.database}\0${table.table}\0${column.name}`);
+        const brand = idBrands.get(column.name) ?? (isConcordance ? "*" : undefined);
+        const line = `    readonly ${property(column.name)}: ${staticType(column.dtype, column.domain, used, observed, brand)};`;
+        return docs ? `${columnJsDoc(column, observed, brand).replace(/^ {2}/gm, "")}\n${line}` : line;
+      });
+      const tableBlock = `  ${property(table.table)}: {\n${columns.join("\n")}\n  };`;
+      tableBlocks.push(docs ? `${tableJsDoc(table).replace(/^ {2}/gm, "")}\n${tableBlock}` : tableBlock);
+
+      if (table.measures?.length || table.dimensions?.length || table.relations?.length) {
+        const entries: string[] = [];
+        if (table.measures?.length) entries.push(`    readonly measures: ${union(table.measures.map((m) => m.name))};`);
+        if (table.dimensions?.length) entries.push(`    readonly dimensions: ${union(table.dimensions.map((d) => d.name))};`);
+        if (table.relations?.length) {
+          const rels = table.relations.map((r) => `readonly ${property(r.name)}: ${JSON.stringify(`${r.to.database ?? table.database}.${r.to.table}`)}`);
+          entries.push(`    readonly relations: { ${rels.join("; ")} };`);
+        }
+        semBlocks.push(`  ${property(table.table)}: {\n${entries.join("\n")}\n  };`);
+      }
+    }
+
+    const dbOut = [
+      `// Written by chdf pull --types-dir: database ${JSON.stringify(database)} (catalogVersion ${snapshot.catalogVersion}). Do not edit: pull again.`,
+      "",
+      ...(used.size ? [`import type { ${[...used].sort().join(", ")} } from ${JSON.stringify(contracts)};`, ""] : []),
+      `export type ${typeIdent} = {`,
+      ...tableBlocks,
+      "};",
+    ];
+    if (semBlocks.length) {
+      dbOut.push("", `export type ${typeIdent}Semantics = {`, ...semBlocks, "};");
+    }
+    dbOut.push("");
+    files[`${stem}.d.ts`] = dbOut.join("\n");
+    dbEntries.push({ database, stem, typeIdent, hasSemantics: semBlocks.length > 0 });
+  }
+
+  const indexOut: string[] = [
+    `// Written by chdf pull --types-dir: barrel index (catalogVersion ${snapshot.catalogVersion}). Do not edit: pull again.`,
+    "",
+  ];
+  for (const entry of dbEntries) {
+    const names = entry.hasSemantics ? `${entry.typeIdent}, ${entry.typeIdent}Semantics` : entry.typeIdent;
+    indexOut.push(`import type { ${names} } from ${JSON.stringify(`./${entry.stem}.js`)};`);
+  }
+  if (dbEntries.length) {
+    indexOut.push("");
+    for (const entry of dbEntries) {
+      const names = entry.hasSemantics ? `${entry.typeIdent}, ${entry.typeIdent}Semantics` : entry.typeIdent;
+      indexOut.push(`export type { ${names} } from ${JSON.stringify(`./${entry.stem}.js`)};`);
+    }
+  }
+  indexOut.push("", `export type ${name} = {`);
+  for (const entry of dbEntries) {
+    indexOut.push(`  ${property(entry.database)}: ${entry.typeIdent};`);
+  }
+  indexOut.push("};");
+
+  const semEntries = dbEntries.filter((e) => e.hasSemantics);
+  if (semEntries.length) {
+    indexOut.push("", `export type ${name}Semantics = {`);
+    for (const entry of semEntries) {
+      indexOut.push(`  ${property(entry.database)}: ${entry.typeIdent}Semantics;`);
+    }
+    indexOut.push("};");
+  }
+  if (options?.functions === true && snapshot.functions) {
+    const scalar = snapshot.functions.scalar.length ? union(snapshot.functions.scalar) : "never";
+    const aggregate = snapshot.functions.aggregate.length ? union(snapshot.functions.aggregate) : "never";
+    indexOut.push(
+      "",
+      `export type ${name}Functions = {`,
+      `  readonly scalar: ${scalar};`,
+      `  readonly aggregate: ${aggregate};`,
+      "};",
+    );
+  }
+  indexOut.push("");
+  files["index.d.ts"] = indexOut.join("\n");
+  return Object.freeze(files);
+}
+
+// ---- Catalog snapshot diffing (CI schema-drift detection, decision 0176) --------------------
+
+export interface ColumnDiff {
+  readonly name: string;
+  readonly fromType: string;
+  readonly toType: string;
+  readonly typeChanged: boolean;
+  readonly domainChanged: boolean;
+  readonly breakingReason?: string;
+}
+
+export interface TableDiff {
+  readonly table: string;
+  readonly engineChanged?: { readonly from: string; readonly to: string };
+  readonly sortingKeyChanged?: { readonly from: readonly string[]; readonly to: readonly string[] };
+  readonly addedColumns: readonly { readonly name: string; readonly typeText: string }[];
+  readonly removedColumns: readonly { readonly name: string; readonly typeText: string }[];
+  readonly changedColumns: readonly ColumnDiff[];
+  readonly viewChanged?: {
+    readonly fromViewKind?: string;
+    readonly toViewKind?: string;
+    readonly fromRmv?: unknown;
+    readonly toRmv?: unknown;
+  };
+}
+
+export interface CatalogDiff {
+  readonly fromVersion: string;
+  readonly toVersion: string;
+  readonly catalogVersionChanged: boolean;
+  readonly addedTables: readonly string[];
+  readonly removedTables: readonly string[];
+  readonly changedTables: readonly TableDiff[];
+  readonly addedDictionaries: readonly string[];
+  readonly removedDictionaries: readonly string[];
+  readonly changedDictionaries: readonly string[];
+  readonly breaking: readonly string[];
+  readonly hasDiff: boolean;
+  readonly hasBreaking: boolean;
+}
+
+const stableJson = (v: unknown): string => JSON.stringify(v ?? null);
+
+/** Pure structural, domain, and RMV diff between two `CatalogSnapshot` values (L10, decision 0176). */
+export function diffCatalogs(a: CatalogSnapshot, b: CatalogSnapshot): CatalogDiff {
+  const tablesA = new Map(a.tables.map((t) => [`${t.database}.${t.table}`, t]));
+  const tablesB = new Map(b.tables.map((t) => [`${t.database}.${t.table}`, t]));
+
+  const addedTables: string[] = [];
+  const removedTables: string[] = [];
+  const changedTables: TableDiff[] = [];
+  const breaking: string[] = [];
+
+  for (const key of [...tablesB.keys()].sort()) {
+    if (!tablesA.has(key)) addedTables.push(key);
+  }
+  for (const key of [...tablesA.keys()].sort()) {
+    if (!tablesB.has(key)) {
+      removedTables.push(key);
+      breaking.push(`Removed table ${key}`);
+    }
+  }
+
+  for (const key of [...tablesA.keys()].sort()) {
+    const ta = tablesA.get(key)!;
+    const tb = tablesB.get(key);
+    if (!tb) continue;
+
+    const engineChanged = ta.engine !== tb.engine ? { from: ta.engine, to: tb.engine } : undefined;
+    const sortingKeyChanged =
+      stableJson(ta.sortingKey) !== stableJson(tb.sortingKey)
+        ? { from: ta.sortingKey, to: tb.sortingKey }
+        : undefined;
+
+    const colsA = new Map(ta.columns.map((c) => [c.name, c]));
+    const colsB = new Map(tb.columns.map((c) => [c.name, c]));
+    const addedColumns: { readonly name: string; readonly typeText: string }[] = [];
+    const removedColumns: { readonly name: string; readonly typeText: string }[] = [];
+    const changedColumns: ColumnDiff[] = [];
+
+    for (const c of tb.columns) {
+      if (!colsA.has(c.name)) addedColumns.push({ name: c.name, typeText: c.typeText });
+    }
+    for (const c of ta.columns) {
+      if (!colsB.has(c.name)) {
+        removedColumns.push({ name: c.name, typeText: c.typeText });
+        breaking.push(`Removed column ${key}.${c.name} (${c.typeText})`);
+      }
+    }
+    for (const ca of ta.columns) {
+      const cb = colsB.get(ca.name);
+      if (!cb) continue;
+      const typeChanged = ca.typeText !== cb.typeText;
+      const domainChanged = stableJson(ca.domain) !== stableJson(cb.domain);
+      let breakingReason: string | undefined;
+      if (typeChanged) {
+        breakingReason = `Type changed on ${key}.${ca.name}: ${ca.typeText} -> ${cb.typeText}`;
+      } else if (domainChanged && ca.domain?.list?.standing === "closed") {
+        const afterVals = new Set((cb.domain?.list?.values ?? []).map((v) => v.value));
+        const dropped = ca.domain.list.values.filter((v) => !afterVals.has(v.value)).map((v) => v.value ?? "NULL");
+        if (dropped.length) {
+          breakingReason = `Closed domain values removed on ${key}.${ca.name}: ${dropped.join(", ")}`;
+        }
+      }
+      if (typeChanged || domainChanged) {
+        changedColumns.push({
+          name: ca.name,
+          fromType: ca.typeText,
+          toType: cb.typeText,
+          typeChanged,
+          domainChanged,
+          ...(breakingReason ? { breakingReason } : {}),
+        });
+        if (breakingReason) breaking.push(breakingReason);
+      }
+    }
+
+    const viewDrift =
+      ta.isView !== tb.isView ||
+      ta.viewKind !== tb.viewKind ||
+      stableJson(ta.viewMeta) !== stableJson(tb.viewMeta) ||
+      stableJson(ta.rmvSourceView) !== stableJson(tb.rmvSourceView);
+    const viewChanged = viewDrift
+      ? {
+          ...(ta.viewKind !== undefined ? { fromViewKind: ta.viewKind } : {}),
+          ...(tb.viewKind !== undefined ? { toViewKind: tb.viewKind } : {}),
+          ...(ta.rmvSourceView !== undefined ? { fromRmv: ta.rmvSourceView } : {}),
+          ...(tb.rmvSourceView !== undefined ? { toRmv: tb.rmvSourceView } : {}),
+        }
+      : undefined;
+
+    if (engineChanged || sortingKeyChanged || addedColumns.length || removedColumns.length || changedColumns.length || viewChanged) {
+      changedTables.push({
+        table: key,
+        ...(engineChanged ? { engineChanged } : {}),
+        ...(sortingKeyChanged ? { sortingKeyChanged } : {}),
+        addedColumns,
+        removedColumns,
+        changedColumns,
+        ...(viewChanged ? { viewChanged } : {}),
+      });
+    }
+  }
+
+  const dictsA = new Map((a.dictionaries ?? []).map((d) => [`${d.database}.${d.name}`, d]));
+  const dictsB = new Map((b.dictionaries ?? []).map((d) => [`${d.database}.${d.name}`, d]));
+  const addedDictionaries: string[] = [];
+  const removedDictionaries: string[] = [];
+  const changedDictionaries: string[] = [];
+  for (const key of [...dictsB.keys()].sort()) {
+    if (!dictsA.has(key)) addedDictionaries.push(key);
+  }
+  for (const key of [...dictsA.keys()].sort()) {
+    const da = dictsA.get(key)!;
+    const db = dictsB.get(key);
+    if (!db) {
+      removedDictionaries.push(key);
+      breaking.push(`Removed dictionary ${key}`);
+    } else if (stableJson(da.keys) !== stableJson(db.keys) || stableJson(da.attributes) !== stableJson(db.attributes)) {
+      changedDictionaries.push(key);
+      breaking.push(`Changed dictionary ${key}`);
+    }
+  }
+
+  const catalogVersionChanged = a.catalogVersion !== b.catalogVersion;
+  const hasDiff =
+    catalogVersionChanged ||
+    addedTables.length > 0 ||
+    removedTables.length > 0 ||
+    changedTables.length > 0 ||
+    addedDictionaries.length > 0 ||
+    removedDictionaries.length > 0 ||
+    changedDictionaries.length > 0;
+
+  return Object.freeze({
+    fromVersion: a.catalogVersion,
+    toVersion: b.catalogVersion,
+    catalogVersionChanged,
+    addedTables: Object.freeze(addedTables),
+    removedTables: Object.freeze(removedTables),
+    changedTables: Object.freeze(changedTables),
+    addedDictionaries: Object.freeze(addedDictionaries),
+    removedDictionaries: Object.freeze(removedDictionaries),
+    changedDictionaries: Object.freeze(changedDictionaries),
+    breaking: Object.freeze(breaking),
+    hasDiff,
+    hasBreaking: breaking.length > 0,
+  });
+}
+
+/** Human-readable summary of a `CatalogDiff` for `chdf diff` and `chdf pull --check`. */
+export function formatCatalogDiff(diff: CatalogDiff): string {
+  if (!diff.hasDiff) {
+    return `No catalog drift (catalogVersion ${diff.fromVersion}).`;
+  }
+  const lines: string[] = [
+    `Catalog diff: ${diff.fromVersion} -> ${diff.toVersion}${diff.hasBreaking ? ` (${diff.breaking.length} breaking)` : " (non-breaking)"}`,
+  ];
+  for (const t of diff.addedTables) lines.push(`  + table ${t}`);
+  for (const t of diff.removedTables) lines.push(`  - table ${t} [BREAKING]`);
+  for (const td of diff.changedTables) {
+    lines.push(`  ~ table ${td.table}:`);
+    if (td.engineChanged) lines.push(`      engine: ${td.engineChanged.from} -> ${td.engineChanged.to}`);
+    if (td.sortingKeyChanged) lines.push(`      sortingKey: (${td.sortingKeyChanged.from.join(", ")}) -> (${td.sortingKeyChanged.to.join(", ")})`);
+    for (const c of td.addedColumns) lines.push(`      + col ${c.name}: ${c.typeText}`);
+    for (const c of td.removedColumns) lines.push(`      - col ${c.name}: ${c.typeText} [BREAKING]`);
+    for (const c of td.changedColumns) {
+      const tags: string[] = [];
+      if (c.typeChanged) tags.push(`${c.fromType} -> ${c.toType}`);
+      if (c.domainChanged) tags.push("domain changed");
+      if (c.breakingReason) tags.push("[BREAKING]");
+      lines.push(`      ~ col ${c.name}: ${tags.join(" ")}`);
+    }
+    if (td.viewChanged) lines.push(`      ~ view/RMV metadata changed`);
+  }
+  for (const d of diff.addedDictionaries) lines.push(`  + dictionary ${d}`);
+  for (const d of diff.removedDictionaries) lines.push(`  - dictionary ${d} [BREAKING]`);
+  for (const d of diff.changedDictionaries) lines.push(`  ~ dictionary ${d} [BREAKING]`);
+  return lines.join("\n");
 }
