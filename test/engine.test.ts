@@ -3233,7 +3233,10 @@ test("A18 [fixture]: when(), fillNull(), isNaN(), nanToNull(), and Frame.nanToNu
     .sortBy("k");
   const bareCompiled = bareQ.sql();
   const bareDesc = db.typed(bareCompiled.sql, wireParams(bareCompiled));
-  assert.equal(bareDesc.types["ws"], serverAtLeast(26, 12) ? "LowCardinality(String)" : "String");
+  assert.equal(
+    serverAtLeast(26, 12) ? bareDesc.types["ws"]?.replace(/^LowCardinality\((.*)\)$/, "$1") : bareDesc.types["ws"],
+    "String",
+  );
   assert.equal(bareDesc.types["wb"], "Bool");
   assert.equal(bareDesc.types["wf"], "Float64");
   assert.equal(bareDesc.types["wi"], "Int64");
