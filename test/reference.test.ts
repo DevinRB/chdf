@@ -991,16 +991,22 @@ test("reference interpreter matches pinned engine output for all dogfood queries
     // As of the fixture's now, which the report gives every question (§11.3).
     const answer = interpret(plan, tables, new Map(), undefined, false, BigInt(Date.parse(NOW)) * 1_000_000n);
     if (question.id === "workflow-collection-and-subquery-summary") {
-      // dogfood/report.ts formats Array(String) cells with Array.prototype.toString() (comma-joined),
-      // while groupUniqArray/stringAgg().distinct() order and any()/anyLast() picks are unspecified (S10, decision 0177).
+      // dogfood/report.ts emits canonical ClickHouse array literals (['a','b'], []),
+      // while groupUniqArray/stringAgg().distinct() order and any()/anyLast() picks are unspecified (S10, decisions 0177, 0178).
+      const parseStrArr = (raw: string | null | undefined): string[] => {
+        const s = String(raw ?? "").trim();
+        if (s === "[]") return [];
+        const inner = s.startsWith("[") && s.endsWith("]") ? s.slice(1, -1) : s;
+        return [...inner.matchAll(/'((?:\\.|[^'\\])*)'/g)].map((m) => m[1]!.replace(/\\'/g, "'").replace(/\\\\/g, "\\"));
+      };
       assert.equal(pinned.length, answer.rows.length, question.id);
       const colIdx = (name: string) => answer.columns.findIndex((c) => c.name === name);
       for (let i = 0; i < pinned.length; i++) {
         const p: Record<string, string | null> = pinned[i]!;
         const r = answer.rows[i]!;
         assert.equal(p["workflow"], r[colIdx("workflow")], `${question.id} row ${i} workflow`);
-        assert.deepEqual(String(p["conclusions"]).split(",").sort(), [...(r[colIdx("conclusions")] as string[])].sort(), `${question.id} row ${i} conclusions`);
-        assert.deepEqual(String(p["uniq_events"]).split(",").sort(), [...(r[colIdx("uniq_events")] as string[])].sort(), `${question.id} row ${i} uniq_events`);
+        assert.deepEqual(parseStrArr(p["conclusions"]).sort(), [...(r[colIdx("conclusions")] as string[])].sort(), `${question.id} row ${i} conclusions`);
+        assert.deepEqual(parseStrArr(p["uniq_events"]).sort(), [...(r[colIdx("uniq_events")] as string[])].sort(), `${question.id} row ${i} uniq_events`);
         assert.deepEqual(String(p["events_csv"]).split(",").sort(), String(r[colIdx("events_csv")]).split(",").sort(), `${question.id} row ${i} events_csv`);
         assert.equal(p["sample_id"] === null, r[colIdx("sample_id")] === null, `${question.id} row ${i} sample_id nullability`);
         assert.equal(p["sample_last_id"] === null, r[colIdx("sample_last_id")] === null, `${question.id} row ${i} sample_last_id nullability`);
