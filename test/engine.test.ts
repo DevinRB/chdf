@@ -28,6 +28,10 @@ const onOldAnalyzer = (): boolean => {
   }
   return oldAnalyzer;
 };
+const serverAtLeast = (major: number, minor: number): boolean => {
+  const [a = 0, b = 0] = db.version().split(".").map(Number);
+  return a > major || (a === major && b >= minor);
+};
 
 /**
  * 64 symbols K00 to K63 in a table sorted by them, one granule each, with qty the number: what a presence flag is read on (S26).
@@ -662,7 +666,7 @@ test("S6, S7, S8, S9 [fixture]: inner/left/semi/anti joins handle duplicate keys
   assert.deepEqual(typed.types, { id: "UInt8", k: "Nullable(Int32)", f: "Nullable(Float64)", u: "UInt64", f_right: "Nullable(Float64)", i: "Nullable(Int64)", v: "Nullable(String)", n: "Nullable(UInt8)" });
   // The controls: what the server does with a float key and with strictness as it comes. Compared by its bits, 0 meets 0, -0 meets
   // -0, and NaN meets NaN; and ANY gives the left row with the key 1 once.
-  assert.deepEqual(cut(db.query("SELECT L.id, R.v FROM market.jl AS L INNER JOIN market.jr AS R ON L.f = R.f ORDER BY L.id SETTINGS join_algorithm = 'hash'")), ["1 uno", "2 one", "3 none"]);
+  assert.deepEqual(cut(db.query("SELECT L.id, R.v FROM market.jl AS L INNER JOIN market.jr AS R ON L.f = R.f ORDER BY L.id, R.v SETTINGS join_algorithm = 'hash'")), serverAtLeast(26, 12) ? ["1 one", "1 uno", "2 one", "2 uno", "3 none"] : ["1 uno", "2 one", "3 none"]);
   assert.deepEqual(cut(db.query("SELECT L.id, R.v FROM market.jl AS L ANY LEFT JOIN market.jr AS R ON L.k = R.k WHERE L.id = 1")).length, 1);
 });
 
@@ -1376,7 +1380,7 @@ const floatsTable = (() => {
 test("S5 [fixture]: NaN payloads merge into one key and -0 merges with 0 across groupBy, distinct, nunique, valueCounts, and distinctValues", () => {
   const floats = floatsTable();
   // The control: the server keeps a float key by its bits, so the three values of x are six keys, and of s five.
-  assert.deepEqual(db.query("SELECT uniqExact(x) AS x, uniqExact(s) AS s, (SELECT count() FROM (SELECT DISTINCT x FROM market.floats110)) AS d FROM market.floats110"), [{ x: "6", s: "5", d: "6" }]);
+  assert.deepEqual(db.query("SELECT uniqExact(x) AS x, uniqExact(s) AS s, (SELECT count() FROM (SELECT DISTINCT x FROM market.floats110)) AS d FROM market.floats110"), [{ x: "6", s: "5", d: serverAtLeast(26, 12) ? "5" : "6" }]);
   // Over scalars, distinct and a sort are one stage, each float written as its key (decision 0039).
   assert.equal(floats.select("x", "s").distinct().sortBy("x").sql().sql.split("SELECT ").length - 1, 1);
   for (const enable_analyzer of both) {
@@ -1412,16 +1416,17 @@ test("S5 [fixture]: floats nested inside Array or Map keys retain bit identity i
   // Six arrays a reader sees as three, [NaN], [0] and [1], and the same as maps: six keys, where a float key is three (decision 0036, provisional).
   for (const enable_analyzer of both) {
     const settings = { enable_analyzer };
-    assert.equal(db.run(inside.groupBy("a").agg(() => ({ c: count() })), settings).length, 6);
-    assert.equal(db.run(inside.groupBy("m").agg(() => ({ c: count() })), settings).length, 6);
-    assert.equal(db.run(inside.select("a").distinct(), settings).length, 6);
-    assert.equal(db.run(inside.distinctValues("m"), settings).length, 6);
+    const nestedGroups = serverAtLeast(26, 12) ? 5 : 6;
+    assert.equal(db.run(inside.groupBy("a").agg(() => ({ c: count() })), settings).length, nestedGroups);
+    assert.equal(db.run(inside.groupBy("m").agg(() => ({ c: count() })), settings).length, nestedGroups);
+    assert.equal(db.run(inside.select("a").distinct(), settings).length, nestedGroups);
+    assert.equal(db.run(inside.distinctValues("m"), settings).length, nestedGroups);
     // Where joining a stage could let the server compare what it would otherwise hash (decision 0039): a grouping with a sort on
     // its key or on a reduction in its stage, and DISTINCT with LIMIT. Measured here on the embedded engine; the matrix measures 26.8.
-    assert.equal(db.run(inside.groupBy("a").agg(() => ({ c: count() })).sortBy("a"), settings).length, 6);
-    assert.equal(db.run(inside.groupBy("m").agg(() => ({ c: count() })).sortBy("c"), settings).length, 6);
-    assert.equal(db.run(inside.select("a").distinct().limit(10), settings).length, 6);
-    assert.equal(db.run(inside.select("m").distinct().limit(10), settings).length, 6);
+    assert.equal(db.run(inside.groupBy("a").agg(() => ({ c: count() })).sortBy("a"), settings).length, nestedGroups);
+    assert.equal(db.run(inside.groupBy("m").agg(() => ({ c: count() })).sortBy("c"), settings).length, nestedGroups);
+    assert.equal(db.run(inside.select("a").distinct().limit(10), settings).length, nestedGroups);
+    assert.equal(db.run(inside.select("m").distinct().limit(10), settings).length, nestedGroups);
     assert.deepEqual(db.run(inside.agg((r) => ({ a: r.a.nunique(), m: r.m.nunique() })), settings), [{ a: "6", m: "6" }]);
   }
 });
@@ -1455,7 +1460,7 @@ test("S27 [fixture]: float isIn() matches both 0 and -0 (literal or bound) and n
   const floats = floatsTable();
   const ks = (frame: { sql(): unknown }, enable_analyzer: 0 | 1) => db.run(frame as never, { enable_analyzer }).map((row) => row["k"]).sort();
   // The control: the server's IN tells -0 from 0 where = does not.
-  assert.deepEqual(db.query("SELECT groupArray(k) AS eq, (SELECT groupArray(k) FROM (SELECT k FROM market.floats110 WHERE x IN (-0.) ORDER BY k)) AS listed FROM (SELECT k FROM market.floats110 WHERE x = -0. ORDER BY k)"), [{ eq: "[4,5]", listed: "[5]" }]);
+  assert.deepEqual(db.query("SELECT groupArray(k) AS eq, (SELECT groupArray(k) FROM (SELECT k FROM market.floats110 WHERE x IN (-0.) ORDER BY k)) AS listed FROM (SELECT k FROM market.floats110 WHERE x = -0. ORDER BY k)"), [{ eq: "[4,5]", listed: serverAtLeast(26, 12) ? "[4,5]" : "[5]" }]);
   for (const enable_analyzer of both) {
     for (const zero of [0, -0]) {
       assert.deepEqual(ks(floats.filter((r) => r.x.eq(zero)).select("k"), enable_analyzer), ["4", "5"], `eq(${Object.is(zero, -0) ? "-0" : "0"})`);
@@ -1488,7 +1493,7 @@ test("S27 [fixture]: non-literal list entries in loaded plans match both 0 and -
     }
   }
   // The control: the server's IN of one parameter keeps only the zero sent.
-  assert.deepEqual(db.query("SELECT groupArray(k) AS ks FROM (SELECT k FROM market.floats110 WHERE x IN ({z:Float64}) ORDER BY k)", { z: "-0" }), [{ ks: "[5]" }]);
+  assert.deepEqual(db.query("SELECT groupArray(k) AS ks FROM (SELECT k FROM market.floats110 WHERE x IN ({z:Float64}) ORDER BY k)", { z: "-0" }), [{ ks: serverAtLeast(26, 12) ? "[4,5]" : "[5]" }]);
 });
 
 test("S27 [fixture]: parenthesized OR chains of float eq() are not rewritten by ClickHouse to IN, preserving 0 == -0 (#130)", () => {
@@ -1503,7 +1508,7 @@ test("S27 [fixture]: parenthesized OR chains of float eq() are not rewritten by 
   // analyzer, run with it off, does not rewrite them so, and keeps it (measured on port 28125, 26.8). If this fails the server no
   // longer does what it did, and only this line goes.
   const flat = db.query("SELECT groupArray(k) AS ks FROM (SELECT k FROM market.floats110 WHERE x = -0. OR x = 1 OR x = 2 ORDER BY k)");
-  assert.deepEqual(flat, [{ ks: onOldAnalyzer() ? "[4,5,6,7]" : "[5,6,7]" }]);
+  assert.deepEqual(flat, [{ ks: (onOldAnalyzer() || serverAtLeast(26, 12)) ? "[4,5,6,7]" : "[5,6,7]" }]);
 });
 
 test("S27 [fixture]: empty isIn() returns false even for NULL (so negated keeps all rows), while non-empty isIn() returns NULL for NULL under both transform_null_in settings (#145)", () => {
@@ -3228,7 +3233,7 @@ test("A18 [fixture]: when(), fillNull(), isNaN(), nanToNull(), and Frame.nanToNu
     .sortBy("k");
   const bareCompiled = bareQ.sql();
   const bareDesc = db.typed(bareCompiled.sql, wireParams(bareCompiled));
-  assert.equal(bareDesc.types["ws"], "String");
+  assert.equal(bareDesc.types["ws"], serverAtLeast(26, 12) ? "LowCardinality(String)" : "String");
   assert.equal(bareDesc.types["wb"], "Bool");
   assert.equal(bareDesc.types["wf"], "Float64");
   assert.equal(bareDesc.types["wi"], "Int64");

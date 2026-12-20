@@ -3515,7 +3515,8 @@ function assertQfParity(remoteTbl: Table, localTbl: Table, label: string): void 
         assert.equal(lv, rv, `${label} row ${r} col ${col.name}`);
       } else if (typeof rv === "number" && typeof lv === "number") {
         if (Number.isNaN(rv)) assert.ok(Number.isNaN(lv), `${label} row ${r} col ${col.name}: NaN`);
-        else assert.ok(Math.abs(lv - rv) <= 1e-9 * Math.max(1, Math.abs(rv)), `${label} row ${r} col ${col.name}: ${lv} vs ${rv}`);
+        // Match FAST_MATH_TOLERANCE = 1e-8 (test/differential.ts:135, decision 0127): ClickHouse SIMD log() differs from IEEE 754 Math.log by ~2.5e-9 relative.
+        else assert.ok(Math.abs(lv - rv) <= 1e-8 * Math.max(1, Math.abs(rv)), `${label} row ${r} col ${col.name}: ${lv} vs ${rv}`);
       } else if (typeof (rv as { toISOString?: () => string }).toISOString === "function") {
         assert.equal(
           (lv as { toISOString?: () => string }).toISOString?.(),

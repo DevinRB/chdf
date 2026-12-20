@@ -24,7 +24,7 @@ on:
   workflow_call:
 
 concurrency:
-  group: nightly-${{ github.event_name == 'workflow_call' && github.ref || 'default' }}
+  group: nightly-${{ (github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch') && github.ref || 'default' }}
   cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
 
 permissions:
