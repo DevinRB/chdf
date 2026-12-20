@@ -24,7 +24,7 @@ on:
   workflow_call:
 
 concurrency:
-  group: nightly-${{ github.event_name == 'workflow_call' && github.ref || 'default' }}
+  group: nightly-${{ (github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch') && github.ref || 'default' }}
   cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
 
 permissions:
@@ -48,13 +48,10 @@ jobs:
         env:
           # The default user, with no password, reachable from the runner. The server lives for this job.
           CLICKHOUSE_SKIP_USER_SETUP: 1
+        # ClickHouse 26.12+ :latest is distroless (no /bin/sh), so Docker's CMD-SHELL
+        # --health-cmd fails immediately. Probe /ping from the runner host below instead.
         ports:
           - 8123:8123
-        options: >-
-          --health-cmd "clickhouse-client --query 'SELECT 1'"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
     env:
       CHDF_ENGINE_URL: http://127.0.0.1:8123
       CHDF_ENGINE_RESET: "1"
@@ -66,7 +63,14 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Which server this is
-        run: curl --silent --show-error --fail --data-binary "SELECT 'ClickHouse ' || version()" "$CHDF_ENGINE_URL"
+        run: |
+          for i in $(seq 1 60); do
+            if curl --silent --fail "${CHDF_ENGINE_URL}/ping" >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl --silent --show-error --fail --data-binary "SELECT 'ClickHouse ' || version()" "$CHDF_ENGINE_URL"
       - name: Run all profile cells sequentially
         run: |
           # test/conformance.test.ts fails if this list is not PROFILES in tools/conformance.ts.
