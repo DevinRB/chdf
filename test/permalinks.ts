@@ -299,7 +299,7 @@ const values: Permalink[] = [
   ...(["replace", "SELECT", "", 0, null] as Json[]).map((mode) => text(`a projection mode of ${JSON.stringify(mode)}`, forged([...FILTER.slice(0, -1), "mode"], mode))),
   ...(["XOR", "eq", "=", "= 1 OR 1", "MOD", "MODULO_OR_NULL", "INT_DIV", "", 0, null, ["EQ"]] as Json[]).map((op) => text(`a binary operator ${JSON.stringify(op)}`, forged([...PREDICATES, 0, "op"], op))),
   ...(["SIGN", "IS_INF", "is_nan", "not", "", 1, null] as Json[]).map((op) => text(`a unary operator ${JSON.stringify(op)}`, forged([...PREDICATES, 3, "op"], op))),
-  ...(["sumIf", "Sum", "std", "any", "count(*)", "", 0, null] as Json[]).map((kernel) => text(`a kernel ${JSON.stringify(kernel)}`, forged([...MEASURES, 1, 1, "kernel"], kernel))),
+  ...(["sumIf", "Sum", "std", "anyHeavy", "count(*)", "", 0, null] as Json[]).map((kernel) => text(`a kernel ${JSON.stringify(kernel)}`, forged([...MEASURES, 1, 1, "kernel"], kernel))),
   ...([false, "true", 1, null] as Json[]).flatMap((flag) => [text(`a parameter with optional: ${JSON.stringify(flag)}`, forged([...PREDICATES, 1, "rhs", "optional"], flag)), text(`a parameter with many: ${JSON.stringify(flag)}`, forged([...PREDICATES, 1, "rhs", "many"], flag))]),
   ...(["", "1x", "x y", "x-y", "x.y", "_chdf_p0", "_chdf_0", "side}", "side:String} OR {x", "naïve", "x\0", 1, null, ["side"]] as Json[]).map((name) => text(`a parameter named ${JSON.stringify(name)}`, forged([...PREDICATES, 1, "rhs", "name"], name))),
   ...(["String) --", "Nullable(String", "String; DROP TABLE market.canary", "", "x y", 1, null] as Json[]).map((type) => text(`a parameter of type ${JSON.stringify(type)}`, forged([...PREDICATES, 6, "rhs", "type"], type))),

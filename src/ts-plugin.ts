@@ -461,7 +461,7 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
   if (/\bFrame</.test(rawDisplay) || /\(method\)\s+Frame\b/.test(rawDisplay)) {
     return hits.find((h) => h.category === "verb" || h.category === "terminal") ?? hits[0]!;
   }
-  if (/\b(?:CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|AggOps|TimeAccessors)\b/.test(rawDisplay)) {
+  if (/\b(?:CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|StringKernels|AggOps|TimeAccessors)\b/.test(rawDisplay)) {
     return hits.find((h) => h.category === "operator") ?? hits[0]!;
   }
   if (/\b(?:StringAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|JsonAccessors|TupleAccessors)\b/.test(rawDisplay) || symbolName.includes(".")) {
@@ -470,7 +470,7 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
   return hits.find((h) => h.category === "constructor" || h.category === "helper" || h.category === "pack") ?? hits[0]!;
 }
 
-const CHDF_TYPE_SIGNAL = /\b(?:Frame|LocalFrame|CatalogTable|SemanticTable|SemanticModel|RowExpr|AggExpr|Expr|ColType|CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|AggOps|StringAccessors|TimeAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|JsonAccessors|TupleAccessors|FnNamespace|AggFnNamespace|QfNamespace|MacroNamespace|FuturesNamespace|OtelNamespace|AnalyticsNamespace|GenAiNamespace|OpsNamespace|TypeSpec|TypeSpecs|LawSpec|Val|Typed)\b/;
+const CHDF_TYPE_SIGNAL = /\b(?:Frame|LocalFrame|CatalogTable|SemanticTable|SemanticModel|RowExpr|AggExpr|Expr|ColType|CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|StringKernels|AggOps|StringAccessors|TimeAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|JsonAccessors|TupleAccessors|FnNamespace|AggFnNamespace|QfNamespace|MacroNamespace|FuturesNamespace|OtelNamespace|AnalyticsNamespace|GenAiNamespace|OpsNamespace|TypeSpec|TypeSpecs|LawSpec|Val|Typed)\b/;
 
 /**
  * Simplify verbose chdf TypeScript QuickInfo display text, format compact Frame/LocalFrame/Semantic

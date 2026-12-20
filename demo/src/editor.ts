@@ -550,7 +550,7 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
   if (/\bFrame</.test(rawDisplay) || /\(method\)\s+Frame\b/.test(rawDisplay)) {
     return hits.find((h) => h.category === "verb" || h.category === "terminal") ?? hits[0]!;
   }
-  if (/\b(?:CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|AggOps|TimeAccessors)\b/.test(rawDisplay)) {
+  if (/\b(?:CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|StringKernels|AggOps|TimeAccessors)\b/.test(rawDisplay)) {
     return hits.find((h) => h.category === "operator") ?? hits[0]!;
   }
   if (/\b(?:StringAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|JsonAccessors|TupleAccessors)\b/.test(rawDisplay) || symbolName.includes(".")) {

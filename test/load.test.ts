@@ -608,7 +608,7 @@ const NOT_NESTED: Readonly<Record<string, string>> = {
   keys: "an array of a map's keys, and an array has no keys",
   asc: "a sort key spec for sortBy/orderBy, not an expression",
   desc: "a sort key spec for sortBy/orderBy, not an expression",
-  ...Object.fromEntries(["argMax", "argMin", "corr", "count", "cov", "ewm", "first", "last", "max", "mean", "median", "min", "nunique", "quantile", "std", "sum", "sumOrNull", "var", "wavg"].map((name) => [name, "a reduction, whose argument is a row expression and not a reduction (S4)"])),
+  ...Object.fromEntries(["any", "anyLast", "argMax", "argMin", "corr", "count", "cov", "ewm", "first", "groupArray", "groupUniqArray", "last", "max", "mean", "median", "min", "nunique", "quantile", "std", "stringAgg", "sum", "sumOrNull", "var", "wavg"].map((name) => [name, "a reduction, whose argument is a row expression and not a reduction (S4)"])),
 };
 
 test("L13 [fixture]: nested row operators grow generated SQL linearly in nesting depth", async () => {
