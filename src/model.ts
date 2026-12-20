@@ -623,6 +623,10 @@ interface StoredDimension {
   readonly description?: string;
 }
 
+type StoredAsofRecordedAt =
+  | { readonly left: string; readonly right: string; readonly allowExact: boolean }
+  | { readonly right: string; readonly cutoff?: unknown; readonly allowExact: boolean };
+
 type StoredRelation =
   | {
       readonly kind: "equi";
@@ -645,6 +649,7 @@ type StoredRelation =
       readonly allowExact: boolean;
       readonly how: "left" | "inner";
       readonly tieBreak?: "unique" | readonly string[];
+      readonly recordedAt?: StoredAsofRecordedAt;
     };
 
 interface ModelTableEntry {
@@ -698,6 +703,38 @@ function parseRelationOn(
   return plainEntries(rawOn, `Relation ${JSON.stringify(relName)} on`).map(([l, r]) => [ident(l), ident(r)] as const);
 }
 
+function normalizeAsofRecordedAt(relName: string, raw: unknown): StoredAsofRecordedAt {
+  if (Array.isArray(raw)) {
+    if (raw.length !== 2) fail("E-TYPE", `Asof relation ${JSON.stringify(relName)} recordedAt tuple must be [leftCol, rightCol].`);
+    return Object.freeze({ left: ident(raw[0]), right: ident(raw[1]), allowExact: true });
+  }
+  if (raw === null || typeof raw !== "object") {
+    fail("E-TYPE", `Asof relation ${JSON.stringify(relName)} recordedAt must be [left, right] or { left?, right, cutoff?, allowExact? }.`);
+  }
+  const rec = given(raw, `Asof relation ${JSON.stringify(relName)} recordedAt`, "left", "right", "cutoff", "allowExact") as {
+    left?: unknown;
+    right?: unknown;
+    cutoff?: unknown;
+    allowExact?: unknown;
+  };
+  const right = ident(rec.right);
+  const allowExact = rec.allowExact ?? true;
+  if (typeof allowExact !== "boolean") {
+    fail("E-TYPE", `Asof relation ${JSON.stringify(relName)} recordedAt.allowExact must be boolean.`);
+  }
+  if (rec.left !== undefined && rec.cutoff !== undefined) {
+    fail("E-TYPE", `Asof relation ${JSON.stringify(relName)} recordedAt cannot specify both left and cutoff.`);
+  }
+  if (rec.left !== undefined) {
+    return Object.freeze({ left: ident(rec.left), right, allowExact });
+  }
+  return Object.freeze({
+    right,
+    ...(rec.cutoff !== undefined ? { cutoff: rec.cutoff } : {}),
+    allowExact,
+  });
+}
+
 function normalizeRelation(database: string, relName: string, def: RelationDef | TableRelation): StoredRelation {
   ident(relName);
   const to = typeof def.to === "string" ? { database, table: def.to } : { database: def.to.database ?? database, table: def.to.table };
@@ -707,7 +744,7 @@ function normalizeRelation(database: string, relName: string, def: RelationDef |
   if (how !== "left" && how !== "inner") fail("E-TYPE", `Relation ${JSON.stringify(relName)} has invalid join how ${JSON.stringify(how)}.`);
 
   if (def.kind === "asof") {
-    given(def, `Relation ${JSON.stringify(relName)}`, "kind", "name", "to", "on", "time", "direction", "tolerance", "allowExact", "how", "tieBreak");
+    given(def, `Relation ${JSON.stringify(relName)}`, "kind", "name", "to", "on", "time", "direction", "tolerance", "allowExact", "how", "tieBreak", "recordedAt");
     if (!Array.isArray(def.time) || def.time.length !== 2) {
       fail("E-TYPE", `Asof relation ${JSON.stringify(relName)} requires time: [leftCol, rightCol].`);
     }
@@ -736,6 +773,7 @@ function normalizeRelation(database: string, relName: string, def: RelationDef |
             ? Object.freeze(def.tieBreak.map(ident))
             : Object.freeze([ident(def.tieBreak as string)]);
     }
+    const recordedAt = def.recordedAt !== undefined ? normalizeAsofRecordedAt(relName, def.recordedAt) : undefined;
     const on = parseRelationOn(relName, def.on);
     return Object.freeze({
       kind: "asof" as const,
@@ -749,6 +787,7 @@ function normalizeRelation(database: string, relName: string, def: RelationDef |
       allowExact,
       how,
       ...(tieBreak !== undefined ? { tieBreak } : {}),
+      ...(recordedAt !== undefined ? { recordedAt } : {}),
     });
   }
 
@@ -947,11 +986,30 @@ interface JoinedContext {
   readonly replayCols: (target?: Fr) => Readonly<Record<string, Ex>>;
 }
 
+function resolveRecordedAtOverride(
+  prefix: string,
+  relName: string,
+  overrides: unknown,
+): { readonly value: unknown; readonly explicit: boolean } | undefined {
+  if (overrides === undefined) return undefined;
+  if (isPlainRecord(overrides)) {
+    if (Object.hasOwn(overrides, prefix) && overrides[prefix] !== undefined) {
+      return { value: overrides[prefix], explicit: true };
+    }
+    if (Object.hasOwn(overrides, relName) && overrides[relName] !== undefined) {
+      return { value: overrides[relName], explicit: true };
+    }
+    return undefined;
+  }
+  return { value: overrides, explicit: false };
+}
+
 function expandRelations(
   internals: ModelInternals | undefined,
   base: ModelTableEntry | undefined,
   startFrame: Fr,
   dottedPaths: readonly string[],
+  recordedAtOverrides?: unknown,
 ): JoinedContext {
   const modelFrames = internals ? [startFrame, ...internals.ordered.map((e) => e.frame)] : [startFrame];
   // Pre-collect referenced leaves and child-relation left keys per hop prefix so each target
@@ -1029,9 +1087,18 @@ function expandRelations(
       rel.kind === "asof"
         ? rel.tieBreak ?? (target.frame.roles().roles.tieBreakSeq ? [target.frame.roles().roles.tieBreakSeq!] : "unique")
         : undefined;
+    const recOverride = rel.kind === "asof" ? resolveRecordedAtOverride(prefix, rel.name, recordedAtOverrides) : undefined;
+    const recRightCol =
+      rel.kind === "asof"
+        ? rel.recordedAt?.right ?? (recOverride !== undefined ? target.frame.roles().roles.recordedAt?.column : undefined)
+        : undefined;
     if (rel.kind === "asof") {
       needed.add(rel.time[1]);
       if (Array.isArray(asofTieBreak)) for (const tb of asofTieBreak) needed.add(tb);
+      if (recRightCol !== undefined) needed.add(recRightCol);
+      else if (recOverride !== undefined) {
+        fail("E-ROLE", `Asof relation ${JSON.stringify(rel.name)} cannot apply recordedAt cutoff because neither the relation nor target table ${tableKey(target.database, target.table)} declares a recordedAt column.`);
+      }
     }
     for (const leaf of leavesByPrefix.get(prefix) ?? []) {
       const dim = target.dimensions.get(leaf);
@@ -1042,7 +1109,10 @@ function expandRelations(
       const childRel = target.relations.get(childRelName);
       if (childRel) {
         for (const [lk] of childRel.on) needed.add(lk);
-        if (childRel.kind === "asof") needed.add(childRel.time[0]);
+        if (childRel.kind === "asof") {
+          needed.add(childRel.time[0]);
+          if (childRel.recordedAt && "left" in childRel.recordedAt) needed.add(childRel.recordedAt.left);
+        }
       }
     }
     const available = new Set(target.frame.cols.map((c) => c.name));
@@ -1100,6 +1170,21 @@ function expandRelations(
         }
         rightColsOut = rightFrame.cols;
       }
+      let asofRecordedAt: unknown;
+      if (recRightCol !== undefined) {
+        const actualRightRec = origToJoinedRight.get(recRightCol) ?? recRightCol;
+        const allowExactRec = rel.recordedAt?.allowExact ?? true;
+        if (recOverride !== undefined) {
+          asofRecordedAt = { right: actualRightRec, cutoff: recOverride.value, allowExact: allowExactRec };
+        } else if (rel.recordedAt) {
+          if ("left" in rel.recordedAt) {
+            const actualLeftRec = parent.colMap ? parent.colMap.get(rel.recordedAt.left) ?? rel.recordedAt.left : rel.recordedAt.left;
+            asofRecordedAt = { left: actualLeftRec, right: actualRightRec, allowExact: allowExactRec };
+          } else if (rel.recordedAt.cutoff !== undefined) {
+            asofRecordedAt = { right: actualRightRec, cutoff: rel.recordedAt.cutoff, allowExact: allowExactRec };
+          }
+        }
+      }
       current = current.asofJoin(asofRight, {
         ...(asofOn.length ? { on: asofOn } : {}),
         time: [actualLeftTime, actualRightTime],
@@ -1108,6 +1193,7 @@ function expandRelations(
         allowExact: rel.allowExact,
         ...(rel.tolerance ? { tolerance: `${rel.tolerance.ns}ns` } : {}),
         tieBreak: actualTieBreak,
+        ...(asofRecordedAt !== undefined ? { recordedAt: asofRecordedAt } : {}),
         suffix,
       });
     } else {
@@ -1265,6 +1351,18 @@ function buildWhereClause(col: Ex, clause: WhereClause): Ex {
     }
     case "startsWith": return (col as unknown as { str: { startsWith(v: unknown): Ex } }).str.startsWith(clause.value);
     case "endsWith": return (col as unknown as { str: { endsWith(v: unknown): Ex } }).str.endsWith(clause.value);
+    case "matches": {
+      if (typeof clause.value !== "string") fail("E-TYPE", `Operator "matches" requires a string pattern.`);
+      return (col as unknown as { str: { match(v: string): Ex } }).str.match(clause.value);
+    }
+    case "like": {
+      if (typeof clause.value !== "string") fail("E-TYPE", `Operator "like" requires a string pattern.`);
+      return (col as unknown as { str: { like(v: string): Ex } }).str.like(clause.value);
+    }
+    case "ilike": {
+      if (typeof clause.value !== "string") fail("E-TYPE", `Operator "ilike" requires a string pattern.`);
+      return (col as unknown as { str: { lower(): { str: { like(v: string): Ex } } } }).str.lower().str.like(clause.value.toLowerCase());
+    }
     case "between": return col.between(clause.low, clause.high);
   }
 }
@@ -1360,7 +1458,7 @@ function summarizeImpl(
   rollupTargets?: readonly (readonly [string, Measure])[],
   preExpanded?: JoinedContext,
 ): Fr {
-  given(spec, "summarize", "by", "measures", "where", "having", "last", "timeRange", "every", "on", "tz", "orderBy", "limit", "offset", "cursor", "totals", "compare");
+  given(spec, "summarize", "by", "measures", "where", "having", "last", "timeRange", "every", "on", "tz", "recordedAt", "orderBy", "limit", "offset", "cursor", "totals", "compare");
 
   const byItems = spec.by === undefined ? [] : Array.isArray(spec.by) ? spec.by : [spec.by];
   const measureItems = Array.isArray(spec.measures) ? spec.measures : [spec.measures];
@@ -1413,7 +1511,7 @@ function summarizeImpl(
         collectDottedFromNode(entry.measures.get(baseName)!.node, entry.frame.c, dotted);
       }
     }
-    ctx = expandRelations(internals, entry, frame, [...dotted]);
+    ctx = expandRelations(internals, entry, frame, [...dotted], spec.recordedAt);
   }
   let current = preExpanded ? frame : ctx.frame;
 
@@ -1877,7 +1975,7 @@ function summarizeImpl(
 // ---- role-driven rollup() (§8.1, #168 Part 3) ----------------------------------------------
 
 function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInternals, entry?: ModelTableEntry, preExpanded?: JoinedContext): Fr {
-  given(spec, "rollup", "by", "every", "on", "tz", "where", "having", "last", "timeRange", "columns", "orderBy", "limit", "offset", "cursor", "totals", "compare");
+  given(spec, "rollup", "by", "every", "on", "tz", "where", "having", "last", "timeRange", "recordedAt", "columns", "orderBy", "limit", "offset", "cursor", "totals", "compare");
 
   const { roles } = frame.roles();
   const roleMap = new Map<string, Measure>(roles.measures ?? []);
@@ -1989,6 +2087,7 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
       ...(spec.every !== undefined ? { every: spec.every } : {}),
       ...(spec.on !== undefined ? { on: spec.on } : {}),
       ...(spec.tz !== undefined ? { tz: spec.tz } : {}),
+      ...(spec.recordedAt !== undefined ? { recordedAt: spec.recordedAt } : {}),
       ...(spec.orderBy !== undefined ? { orderBy: spec.orderBy } : {}),
       ...(spec.limit !== undefined ? { limit: spec.limit } : {}),
       ...(spec.offset !== undefined ? { offset: spec.offset } : {}),
@@ -2003,16 +2102,16 @@ function rollupImpl(frame: Fr, spec: RollupSpec<any> = {}, internals?: ModelInte
   );
 }
 
-// ---- validated JSON request-as-data (L8, L11; #168 Part 5, #421) ---------------------------
+// ---- validated JSON request-as-data (L8, L11; #168 Part 5, #421, #538) ----------------------
 
-const REQUEST_KEYS = /* @__PURE__ */ new Set(["from", "by", "measures", "rollup", "where", "having", "last", "timeRange", "every", "on", "tz", "orderBy", "limit", "offset", "cursor", "totals", "compare"]);
+const REQUEST_KEYS = /* @__PURE__ */ new Set(["from", "select", "by", "measures", "rollup", "where", "having", "last", "timeRange", "every", "on", "tz", "recordedAt", "orderBy", "limit", "offset", "cursor", "totals", "compare"]);
 const WHERE_KEYS = /* @__PURE__ */ new Set(["col", "op", "value", "values", "low", "high"]);
 const AND_KEYS = /* @__PURE__ */ new Set(["and"]);
 const OR_KEYS = /* @__PURE__ */ new Set(["or"]);
 const NOT_KEYS = /* @__PURE__ */ new Set(["not"]);
 const ORDER_KEYS = /* @__PURE__ */ new Set(["by", "dir", "nulls"]);
 const COMPARE_KEYS = /* @__PURE__ */ new Set(["shift", "suffix"]);
-const WHERE_OPS = /* @__PURE__ */ new Set<WhereOp>(["eq", "ne", "lt", "lte", "gt", "gte", "in", "notIn", "isNull", "notNull", "contains", "icontains", "startsWith", "endsWith", "between"]);
+const WHERE_OPS = /* @__PURE__ */ new Set<WhereOp>(["eq", "ne", "lt", "lte", "gt", "gte", "in", "notIn", "isNull", "notNull", "contains", "icontains", "startsWith", "endsWith", "matches", "like", "ilike", "between"]);
 
 function checkStringList(val: unknown, what: string): readonly string[] {
   if (!Array.isArray(val) || !val.every((v) => typeof v === "string" && v.length > 0)) {
@@ -2033,7 +2132,7 @@ function validateColumnOrPath(
   col: string,
   policy: RequestPolicy | undefined,
   what: string,
-  role: "group" | "filter" | "none",
+  role: "group" | "filter" | "select" | "none",
   depth = 0,
 ): RType {
   if (depth > MAX_DEPTH) fail("E-IR", `${what} relation dimension expansion exceeds depth ${MAX_DEPTH} (L13).`);
@@ -2259,10 +2358,19 @@ function validateRequestImpl(internals: ModelInternals, raw: unknown, policy?: R
   // Validate policy.requiredFilters eagerly against this table's schema.
   resolveRequiredFilters(internals, entry, policy);
 
+  const hasSelect = obj["select"] !== undefined;
   const hasMeasures = obj["measures"] !== undefined;
   const hasRollup = obj["rollup"] !== undefined && obj["rollup"] !== false;
-  if (hasMeasures === hasRollup) {
-    fail("E-IR", "AnalyticalRequest must specify either `measures` or `rollup`, and not both.");
+  const modeCount = (hasSelect ? 1 : 0) + (hasMeasures ? 1 : 0) + (hasRollup ? 1 : 0);
+  if (modeCount !== 1) {
+    fail("E-IR", "AnalyticalRequest must specify exactly one of `measures`, `rollup`, or `select`.");
+  }
+  if (hasSelect) {
+    for (const forbidden of ["by", "every", "having", "totals", "compare"] as const) {
+      if (obj[forbidden] !== undefined) {
+        fail("E-IR", `AnalyticalRequest.select (detail query) cannot be combined with ${JSON.stringify(forbidden)}.`);
+      }
+    }
   }
 
   for (const field of ["last", "every", "on", "tz"] as const) {
@@ -2271,7 +2379,46 @@ function validateRequestImpl(internals: ModelInternals, raw: unknown, policy?: R
     }
   }
 
+  let recordedAt: string | Readonly<Record<string, string>> | undefined;
+  if (obj["recordedAt"] !== undefined) {
+    const rawRec = obj["recordedAt"];
+    if (typeof rawRec === "string") {
+      if (!rawRec || parseInstantNs(rawRec) === undefined) {
+        fail("E-IR", `AnalyticalRequest.recordedAt must be a valid ISO date or timestamp string, got ${JSON.stringify(rawRec)}.`);
+      }
+      recordedAt = rawRec;
+    } else if (isPlainRecord(rawRec)) {
+      const recMap: Record<string, string> = {};
+      for (const [rk, rv] of Object.entries(rawRec)) {
+        if (!rk || typeof rv !== "string" || !rv || parseInstantNs(rv) === undefined) {
+          fail("E-IR", `AnalyticalRequest.recordedAt[${JSON.stringify(rk)}] must be a valid ISO date or timestamp string.`);
+        }
+        if (policy?.allowRelations && !policy.allowRelations.includes(rk)) {
+          fail("E-IR", `Relation ${JSON.stringify(rk)} in recordedAt is not permitted by request policy (L11).`);
+        }
+        recMap[rk] = rv;
+      }
+      if (!Object.keys(recMap).length) fail("E-IR", "AnalyticalRequest.recordedAt map must not be empty.");
+      recordedAt = Object.freeze(recMap);
+    } else {
+      fail("E-IR", "AnalyticalRequest.recordedAt must be an ISO date/timestamp string or a relation-to-timestamp map.");
+    }
+  }
+
   const outputColRts = new Map<string, RType>();
+  let select: readonly string[] | undefined;
+  if (hasSelect) {
+    select = checkStringList(obj["select"], "AnalyticalRequest.select");
+    if (!select.length) fail("E-IR", "AnalyticalRequest.select must not be empty.");
+    const seenSel = new Set<string>();
+    for (const col of select) {
+      if (seenSel.has(col)) fail("E-IR", `AnalyticalRequest.select lists ${JSON.stringify(col)} twice.`);
+      seenSel.add(col);
+      const rt = validateColumnOrPath(internals, entry, col, policy, "AnalyticalRequest.select", "select");
+      outputColRts.set(col, rt);
+    }
+  }
+
   let by: readonly string[] | undefined;
   if (obj["by"] !== undefined) {
     by = checkStringList(obj["by"], "AnalyticalRequest.by");
@@ -2573,6 +2720,7 @@ function validateRequestImpl(internals: ModelInternals, raw: unknown, policy?: R
 
   return Object.freeze({
     from: fullName,
+    ...(select !== undefined ? { select } : {}),
     ...(by !== undefined ? { by } : {}),
     ...(measures !== undefined ? { measures } : {}),
     ...(rollup !== undefined ? { rollup } : {}),
@@ -2583,6 +2731,7 @@ function validateRequestImpl(internals: ModelInternals, raw: unknown, policy?: R
     ...(obj["every"] !== undefined ? { every: obj["every"] as string } : {}),
     ...(obj["on"] !== undefined ? { on: obj["on"] as string } : {}),
     ...(obj["tz"] !== undefined ? { tz: obj["tz"] as string } : {}),
+    ...(recordedAt !== undefined ? { recordedAt } : {}),
     ...(orderBy !== undefined ? { orderBy } : {}),
     ...(limit !== undefined ? { limit } : {}),
     ...(offset !== undefined ? { offset } : {}),
@@ -2597,8 +2746,12 @@ function fromRequestImpl(internals: ModelInternals, raw: unknown, policy?: Reque
   const entry = resolveTable(internals, req.from);
   const requiredFilters = resolveRequiredFilters(internals, entry, policy);
 
-  // Collect all dotted relation paths across `by`, `requiredFilters`, `where`, and requested measures.
+  // Collect all dotted relation paths across `select`, `by`, `requiredFilters`, `where`, and requested measures.
   const dotted = new Set<string>();
+  for (const col of req.select ?? []) {
+    if (col.includes(".")) dotted.add(col);
+    else if (entry.dimensions.has(col)) collectDottedFromNode(entry.dimensions.get(col)!.node, entry.frame.c, dotted);
+  }
   for (const dim of req.by ?? []) {
     if (dim.includes(".")) dotted.add(dim);
     else if (entry.dimensions.has(dim)) collectDottedFromNode(entry.dimensions.get(dim)!.node, entry.frame.c, dotted);
@@ -2610,7 +2763,7 @@ function fromRequestImpl(internals: ModelInternals, raw: unknown, policy?: Reque
     for (const bn of graph.neededBase) collectDottedFromNode(entry.measures.get(bn)!.node, entry.frame.c, dotted);
   }
 
-  const ctx = expandRelations(internals, entry, entry.frame, [...dotted]);
+  const ctx = expandRelations(internals, entry, entry.frame, [...dotted], req.recordedAt);
   let filtered = ctx.frame;
   // Server-injected RLS predicates are ALWAYS applied first as top-level AND before user `where` (L11).
   if (requiredFilters.length) {
@@ -2620,6 +2773,40 @@ function fromRequestImpl(internals: ModelInternals, raw: unknown, policy?: Reque
   if (req.where?.length) {
     const userPreds = req.where.map((expr) => buildWhereExpr(expr, (col) => ctx.resolvePath(col, filtered)));
     filtered = filtered.filter(...userPreds);
+  }
+
+  // Governed detail / drill-through query (`select` without aggregation, decision 0176).
+  if (req.select) {
+    const timeCol = req.on ?? filtered.roles().roles.eventTime;
+    if (req.last !== undefined) {
+      const lastOpts: { on?: string; tz?: string } = {};
+      if (req.on !== undefined) lastOpts.on = req.on;
+      if (req.tz !== undefined && timeCol && filtered.col(timeCol).rt.kind === "date") lastOpts.tz = req.tz;
+      filtered = filtered.last(req.last as any, Object.keys(lastOpts).length ? lastOpts : undefined);
+    }
+    if (req.timeRange !== undefined) {
+      if (!timeCol) {
+        fail("E-TYPE", "AnalyticalRequest.timeRange requires a time column (pass `on` or declare eventTime role).");
+      }
+      filtered = filtered.filter(filtered.col(timeCol).between(req.timeRange.from, req.timeRange.to));
+    }
+    const selRecord: Record<string, Ex> = Object.create(null);
+    for (const col of req.select) selRecord[col] = ctx.resolvePath(col, filtered);
+    let out = filtered.select(selRecord);
+    const orderItems: unknown[] = req.orderBy !== undefined ? [...req.orderBy] : [];
+    if (req.cursor !== undefined) {
+      if (!orderItems.length) fail("E-TYPE", "AnalyticalRequest.cursor requires a non-empty orderBy.");
+      const sortProbe = out.sortBy(...orderItems);
+      const keys = (sortProbe.node as Extract<PlanNode, { kind: "sort" }>).keys;
+      const cursorPred = buildCursorPredicate(out, keys, req.cursor);
+      out = out.filter(cursorPred).sortBy(...orderItems);
+    } else if (orderItems.length) {
+      out = out.sortBy(...orderItems);
+    }
+    if (req.limit !== undefined) {
+      out = out.limit(req.limit, req.offset !== undefined ? { offset: req.offset } : undefined);
+    }
+    return out;
   }
 
   const specBy = req.by?.map((dim) => (dim.includes(".") ? { [dim]: ctx.resolvePath(dim, filtered) as unknown as RowValue } : dim));
@@ -2632,6 +2819,7 @@ function fromRequestImpl(internals: ModelInternals, raw: unknown, policy?: Reque
     ...(req.every !== undefined ? { every: req.every as any } : {}),
     ...(req.on !== undefined ? { on: req.on } : {}),
     ...(req.tz !== undefined ? { tz: req.tz } : {}),
+    ...(req.recordedAt !== undefined ? { recordedAt: req.recordedAt } : {}),
     ...(req.orderBy !== undefined ? { orderBy: req.orderBy as any } : {}),
     ...(req.limit !== undefined ? { limit: req.limit } : {}),
     ...(req.offset !== undefined ? { offset: req.offset } : {}),
@@ -2781,6 +2969,10 @@ function buildInternals(source: unknown, overlay?: unknown): ModelInternals {
         target!.frame.col(rel.time[1]);
         if (Array.isArray(rel.tieBreak)) {
           for (const tb of rel.tieBreak) target!.frame.col(tb);
+        }
+        if (rel.recordedAt) {
+          if ("left" in rel.recordedAt) draft.frame.col(rel.recordedAt.left);
+          target!.frame.col(rel.recordedAt.right);
         }
       }
     }
@@ -3023,6 +3215,19 @@ function serializeInternals(internals: ModelInternals): readonly TableSemanticsO
     const dimensions: NamedDimension[] = [...entry.dimensions.values()].map((d) =>
       Object.freeze({ name: d.name, expr: d.node, ...(d.description ? { description: d.description } : {}) }),
     );
+    const serializeAsofRecordedAt = (rec: StoredAsofRecordedAt) => {
+      if ("left" in rec) {
+        return Object.freeze({ left: rec.left, right: rec.right, ...(rec.allowExact === false ? { allowExact: false } : {}) });
+      }
+      if (rec.cutoff !== undefined && typeof rec.cutoff !== "string") {
+        return fail("E-IR", "Cannot serialize non-string recordedAt.cutoff into a snapshot overlay (use an ISO timestamp string or pass recordedAt at query time).");
+      }
+      return Object.freeze({
+        right: rec.right,
+        ...(rec.cutoff !== undefined ? { cutoff: rec.cutoff } : {}),
+        ...(rec.allowExact === false ? { allowExact: false } : {}),
+      });
+    };
     const relations: TableRelation[] = [...entry.relations.values()].map((r) =>
       r.kind === "asof"
         ? Object.freeze({
@@ -3036,6 +3241,7 @@ function serializeInternals(internals: ModelInternals): readonly TableSemanticsO
             ...(r.allowExact === false ? { allowExact: false } : {}),
             ...(r.how !== "left" ? { how: r.how } : {}),
             ...(r.tieBreak !== undefined ? { tieBreak: r.tieBreak } : {}),
+            ...(r.recordedAt !== undefined ? { recordedAt: serializeAsofRecordedAt(r.recordedAt) } : {}),
           })
         : Object.freeze({
             name: r.name,
@@ -3060,23 +3266,53 @@ function serializeInternals(internals: ModelInternals): readonly TableSemanticsO
   return Object.freeze(out);
 }
 
+function hasDomainContent(domain: { readonly list?: unknown; readonly range?: unknown; readonly pattern?: unknown; readonly labels?: unknown }): boolean {
+  return domain.list !== undefined || domain.range !== undefined || domain.pattern !== undefined || domain.labels !== undefined;
+}
+
 function describeInternals(internals: ModelInternals): ModelDescription {
   return Object.freeze({
     tables: Object.freeze(
-      internals.ordered.map((e) =>
-        Object.freeze({
+      internals.ordered.map((e) => {
+        const info = e.frame.info();
+        const src = info.sources?.find((s) => s.database === e.database && s.table === e.table);
+        const columnMeta = Object.freeze(
+          info.fields.map((f) =>
+            Object.freeze({
+              name: f.name,
+              ...(f.typeText !== undefined ? { typeText: f.typeText } : {}),
+              ...(f.nullable !== undefined ? { nullable: f.nullable } : {}),
+              ...(f.roles.length ? { roles: f.roles } : {}),
+              ...(hasDomainContent(f.domain) ? { domain: f.domain } : {}),
+              ...(f.comment !== undefined ? { comment: f.comment } : {}),
+              ...(f.identifierScheme !== undefined ? { identifierScheme: f.identifierScheme } : {}),
+            }),
+          ),
+        );
+        const roleByCol = new Map(e.frame.roles().roles.measures ?? []);
+        return Object.freeze({
           database: e.database,
           table: e.table,
           columns: Object.freeze(e.frame.cols.map((c) => c.name)),
+          columnMeta,
+          ...(src?.isView ? { isView: true } : {}),
+          ...(src?.viewKind !== undefined ? { viewKind: src.viewKind } : {}),
+          ...(src?.rmvSourceView !== undefined ? { rmvSourceView: src.rmvSourceView } : {}),
           measures: Object.freeze(
-            [...e.measures.values()].map((m) =>
-              Object.freeze({
+            [...e.measures.values()].map((m) => {
+              const inferredRole =
+                m.role ??
+                (m.kind === "base" && m.node.kind === "agg" && m.node.args[0]?.kind === "col"
+                  ? roleByCol.get(m.node.args[0].name)
+                  : undefined);
+              return Object.freeze({
                 name: m.name,
-                ...(m.kind === "derived" ? { kind: "derived" as const } : {}),
+                kind: m.kind,
                 ...(m.description ? { description: m.description } : {}),
                 ...(m.unit ? { unit: m.unit } : {}),
-              }),
-            ),
+                ...(inferredRole ? { role: inferredRole } : {}),
+              });
+            }),
           ),
           dimensions: Object.freeze([...e.dimensions.values()].map((d) => Object.freeze({ name: d.name, ...(d.description ? { description: d.description } : {}) }))),
           relations: Object.freeze(
@@ -3086,8 +3322,8 @@ function describeInternals(internals: ModelInternals): ModelDescription {
                 : Object.freeze({ name: r.name, to: tableKey(r.targetDb, r.targetTable), expect: r.expect }),
             ),
           ),
-        }),
-      ),
+        });
+      }),
     ),
   });
 }

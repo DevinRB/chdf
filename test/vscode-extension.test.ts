@@ -732,4 +732,80 @@ test("decision 0119 (#446, Wave D3) [fixture]: Marketplace metadata, 128x128 PNG
   assert.match(releaseYml, /\bovsx@\d+\.\d+\.\d+\s+publish/);
 });
 
+test("decision 0119, 0176 (#538) [fixture]: VS Code tmLanguage covers all bare built-ins + argMax/argMin, preview supports factories & CompiledQuery, and buildCliCommand respects catalog", async () => {
+  // 1. tmLanguage grammar matches all 13 newly added bare built-ins + argMax/argMin
+  const grammar = JSON.parse(
+    readFileSync(resolve(ROOT, "editors/vscode/syntaxes/chdf-formula.tmLanguage.json"), "utf8"),
+  ) as { repository: { "builtin-bare": { match: string }; "reduction-call": { match: string } } };
+  const bareRe = new RegExp(grammar.repository["builtin-bare"].match);
+  for (const fnName of [
+    "lastDayOfMonth", "isEndOfMonth", "addMonths", "addDays", "startOfQuarter",
+    "floor", "ceil", "sign", "log2", "log10", "coalesce", "greatest", "least",
+  ]) {
+    assert.ok(bareRe.test(`${fnName}(x)`), `tmLanguage builtin-bare must match ${fnName}()`);
+  }
+  const redRe = new RegExp(grammar.repository["reduction-call"].match);
+  assert.ok(redRe.test("argMax(x, y)"), "tmLanguage reduction-call must match argMax()");
+  assert.ok(redRe.test("argMin(x, y)"), "tmLanguage reduction-call must match argMin()");
+
+  // 2. buildCliCommand respects catalog setting cleanly
+  assert.equal(
+    buildCliCommand("pull", { target: "https://play.clickhouse.com", catalog: "schema/prod.json" }),
+    "npx chdf pull --url https://play.clickhouse.com --out schema/prod.json --types schema/prod.d.ts",
+  );
+  assert.equal(
+    buildCliCommand("pull", { local: true, catalog: "custom/my.json", types: "custom/types.d.ts" }),
+    "npx chdf pull --local --out custom/my.json --types custom/types.d.ts",
+  );
+
+  // 3. findChdfChains detects insertInto() and exported factory functions
+  const src = [
+    "export const load = orders.insertInto(dst);",
+    "export function byCat(cat: any) { return cat.db.shop.orders.filter((r) => r.qty.gt(0)); }",
+  ].join("\n");
+  assert.deepEqual(findChdfChains(src).map((c) => c.name), ["load", "byCat"]);
+
+  // 4. compileChainPreview & runChainPreview support factory exports `(cat) => Frame` and `CompiledQuery` (`insertInto()`)
+  const tmpDir = mkdtempSync(join(tmpdir(), "chdf-vscode-538-"));
+  try {
+    const catPath = join(tmpDir, "my-catalog.json");
+    writeFileSync(catPath, readFileSync(resolve(ROOT, "dogfood/catalog.json"), "utf8"), "utf8");
+    const indexPath = resolve(ROOT, "src/index.ts").replace(/\\/g, "/");
+    const ioPath = resolve(ROOT, "src/io.ts").replace(/\\/g, "/");
+    const qFile = join(tmpDir, "factory-and-insert.ts");
+    writeFileSync(
+      qFile,
+      [
+        `import { t, tableRef } from ${JSON.stringify(indexPath)};`,
+        `import { fromRows } from ${JSON.stringify(ioPath)};`,
+        `const src = tableRef("shop", "src", { id: t.UInt64, qty: t.UInt32 });`,
+        `const dst = tableRef("shop", "dst", { id: t.UInt64, qty: t.UInt32 });`,
+        `export const loadDst = src.filter((r) => r.qty.gt(0)).insertInto(dst);`,
+        `export const fromFactory = (cat: any) => cat.db.chdf.issues.select("number", "title");`,
+        `export const localFactory = () => fromRows([{ k: "a", v: 1 }], { columns: { k: t.String, v: t.Int32 } });`,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const insRes = await compileChainPreview(qFile, "loadDst", { cwd: tmpDir });
+    assert.equal(insRes.ok, true, `expected insertInto CompiledQuery preview ok, got: ${insRes.error}`);
+    assert.match(insRes.sql ?? "", /INSERT INTO `shop`\.`dst`/);
+
+    const insRows = await runChainPreview(qFile, "loadDst", { cwd: tmpDir });
+    assert.equal(insRows.ok, false);
+    assert.match(insRows.error ?? "", /CompiledQuery/);
+    assert.match(insRows.sql ?? "", /INSERT INTO/);
+
+    const facSql = await compileChainPreview(qFile, "fromFactory", { cwd: tmpDir, catalog: "my-catalog.json" });
+    assert.equal(facSql.ok, true, `expected factory preview ok, got: ${facSql.error}`);
+    assert.match(facSql.sql ?? "", /FROM `chdf`\.`issues`/);
+
+    const facRows = await runChainPreview(qFile, "localFactory", { cwd: tmpDir, catalog: "my-catalog.json" });
+    assert.equal(facRows.ok, true, `expected localFactory rows ok, got: ${facRows.error}`);
+    assert.deepEqual(facRows.rows, [["a", "1"]]);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 

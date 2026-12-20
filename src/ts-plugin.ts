@@ -261,7 +261,8 @@ const FRAME_VERB_METHODS = new Set([
   "join", "leftJoin", "semiJoin", "antiJoin", "asofJoin", "having", "distinct",
   "distinctValues", "valueCounts", "limitBy", "latestBy", "expect", "withRoles", "window", "union",
   "tap", "pipe", "roll", "cum", "over", "limit", "nanToNull", "fillNull",
-  "final", "explode", "last", "bind", "cached",
+  "final", "explode", "last", "bind", "cached", "untyped", "typed", "insertInto",
+  "summarize", "rollup", "values", "scalar", "describe", "head", "show", "collect",
 ]);
 
 // Semantic token encodings matching TypeScript classifier2020 (`((typeIdx + 1) << 8) | modifierSet`)
@@ -354,7 +355,22 @@ function cleanChdfTypeAtoms(raw: string): string {
     const signed = parts[1] !== "false";
     return `${signed ? "Int" : "UInt"}${bits}`;
   });
-  s = replaceBalancedGeneric(s, "TStr", () => "String");
+  s = replaceBalancedGeneric(s, "TStr", (inner) => {
+    const parts = splitTopLevelArgs(inner);
+    const brand = parts[1]?.trim();
+    if (
+      brand &&
+      brand !== "string" &&
+      brand !== "any" &&
+      brand !== "never" &&
+      brand !== "unknown" &&
+      brand !== '""' &&
+      brand !== "''"
+    ) {
+      return `String<${brand}>`;
+    }
+    return "String";
+  });
   s = replaceBalancedGeneric(s, "TEnum", (inner) => `Enum(${inner.length > 36 ? `${inner.slice(0, 33)}…` : inner})`);
   s = replaceBalancedGeneric(s, "TArray", (inner) => `Array(${splitTopLevelArgs(inner)[0] ?? inner.trim()})`);
   s = replaceBalancedGeneric(s, "TMap", (inner) => `Map(${inner.trim()})`);
@@ -363,6 +379,7 @@ function cleanChdfTypeAtoms(raw: string): string {
     return stripped ? `Tuple(${stripped})` : "Tuple";
   });
   s = s
+    .replace(/\bTStr\b/g, "String")
     .replace(/\bTBool\b/g, "Bool")
     .replace(/\bTFloat\b/g, "Float64")
     .replace(/\bTDecimal\b/g, "Decimal")
@@ -377,10 +394,46 @@ function cleanChdfTypeAtoms(raw: string): string {
   return s;
 }
 
+export type SemanticHoverInfo =
+  | {
+      readonly kind: "table";
+      readonly columns: readonly FormulaColumnInfo[];
+      readonly measures: readonly string[];
+      readonly dimensions: readonly string[];
+    }
+  | {
+      readonly kind: "model";
+      readonly tables: readonly {
+        readonly name: string;
+        readonly columns: number;
+        readonly measures: number;
+        readonly dimensions: number;
+      }[];
+    };
+
 function formatSchemaCard(columns: readonly FormulaColumnInfo[], maxCols = 10): string {
   const shown = columns.slice(0, maxCols).map((c) => `- \`${c.name}\`: ${c.typeText}`);
   if (columns.length > maxCols) shown.push(`- … +${columns.length - maxCols} more`);
   return `Columns (${columns.length}):\n${shown.join("\n")}`;
+}
+
+function formatSemanticTableCard(info: Extract<SemanticHoverInfo, { readonly kind: "table" }>): string {
+  const sections: string[] = [];
+  if (info.columns.length) sections.push(formatSchemaCard(info.columns));
+  if (info.measures.length) sections.push(`Measures (${info.measures.length}): ${info.measures.map((m) => `\`${m}\``).join(", ")}`);
+  if (info.dimensions.length) sections.push(`Dimensions (${info.dimensions.length}): ${info.dimensions.map((d) => `\`${d}\``).join(", ")}`);
+  return sections.join("\n\n");
+}
+
+function formatSemanticModelCard(info: Extract<SemanticHoverInfo, { readonly kind: "model" }>, maxTables = 12): string {
+  const shown = info.tables.slice(0, maxTables).map((t) => {
+    const details = [`${t.columns} col${t.columns === 1 ? "" : "s"}`];
+    if (t.measures > 0) details.push(`${t.measures} measure${t.measures === 1 ? "" : "s"}`);
+    if (t.dimensions > 0) details.push(`${t.dimensions} dim${t.dimensions === 1 ? "" : "s"}`);
+    return `- \`${t.name}\` (${details.join(", ")})`;
+  });
+  if (info.tables.length > maxTables) shown.push(`- … +${info.tables.length - maxTables} more`);
+  return `Semantic tables (${info.tables.length}):\n${shown.join("\n")}`;
 }
 
 function formatCompactSchemaHeader(columns: readonly FormulaColumnInfo[], maxInline = 4): string {
@@ -420,7 +473,7 @@ function pickGuideDoc(symbolName: string, rawDisplay: string): FunctionDoc | nul
 const CHDF_TYPE_SIGNAL = /\b(?:Frame|LocalFrame|CatalogTable|SemanticTable|SemanticModel|RowExpr|AggExpr|Expr|ColType|CoreOps|OrderOps|NumericOps|FloatOps|BoolOps|CommonKernels|OrderKernels|NumericKernels|BoolKernels|AggOps|StringAccessors|TimeAccessors|DateAccessors|ArrayAccessors|MapAccessors|BytesAccessors|JsonAccessors|TupleAccessors|FnNamespace|AggFnNamespace|QfNamespace|MacroNamespace|FuturesNamespace|OtelNamespace|AnalyticsNamespace|GenAiNamespace|OpsNamespace|TypeSpec|TypeSpecs|LawSpec|Val|Typed)\b/;
 
 /**
- * Simplify verbose chdf TypeScript QuickInfo display text, format compact Frame/LocalFrame
+ * Simplify verbose chdf TypeScript QuickInfo display text, format compact Frame/LocalFrame/Semantic
  * schema cards when column types are provided, and enrich missing JSDoc from `chdf/guide`.
  * Returns `null` when the hover is unrelated to chdf types/symbols.
  */
@@ -429,6 +482,7 @@ export function simplifyChdfQuickInfo(
   symbolName: string,
   existingDocs: string,
   frameColumns?: readonly FormulaColumnInfo[],
+  semanticInfo?: SemanticHoverInfo,
 ): { readonly display: string; readonly docs: string } | null {
   const isChdf =
     CHDF_TYPE_SIGNAL.test(rawDisplay) ||
@@ -436,11 +490,15 @@ export function simplifyChdfQuickInfo(
     Boolean(KNOWN_AGG_FN_DOCS[symbolName] && rawDisplay.includes("AggFnCall"));
   if (!isChdf) return null;
 
+  const isValueDisplay = !rawDisplay.startsWith("(method)") && !rawDisplay.startsWith("function ");
   const isFrameValue =
-    !rawDisplay.startsWith("(method)") &&
-    !rawDisplay.startsWith("function ") &&
+    isValueDisplay &&
     Boolean(frameColumns && frameColumns.length > 0) &&
     /\b(?:Frame|LocalFrame|CatalogTable)</.test(rawDisplay);
+  const isSemanticTableValue =
+    isValueDisplay && semanticInfo?.kind === "table" && /\bSemanticTable</.test(rawDisplay);
+  const isSemanticModelValue =
+    isValueDisplay && semanticInfo?.kind === "model" && /\bSemanticModel</.test(rawDisplay);
 
   let s = cleanChdfTypeAtoms(rawDisplay).replace(/\s+/g, " ").trim();
   s = replaceBalancedGeneric(s, "RowExpr", (inner) => inner.trim());
@@ -456,8 +514,16 @@ export function simplifyChdfQuickInfo(
   s = replaceBalancedGeneric(s, "CatalogTable", () =>
     isFrameValue && frameColumns ? `Table ${formatCompactSchemaHeader(frameColumns)}` : "Table",
   );
-  s = replaceBalancedGeneric(s, "SemanticTable", () => "SemanticTable");
-  s = replaceBalancedGeneric(s, "SemanticModel", () => "SemanticModel");
+  s = replaceBalancedGeneric(s, "SemanticTable", () =>
+    isSemanticTableValue && semanticInfo?.kind === "table" && semanticInfo.columns.length > 0
+      ? `SemanticTable ${formatCompactSchemaHeader(semanticInfo.columns)}`
+      : "SemanticTable",
+  );
+  s = replaceBalancedGeneric(s, "SemanticModel", () =>
+    isSemanticModelValue && semanticInfo?.kind === "model" && semanticInfo.tables.length > 0
+      ? `SemanticModel (${semanticInfo.tables.length} table${semanticInfo.tables.length === 1 ? "" : "s"})`
+      : "SemanticModel",
+  );
   s = replaceBalancedGeneric(s, "CatalogOfFrames", () => "Catalog");
   s = replaceBalancedGeneric(s, "Catalog", () => "Catalog");
   s = replaceBalancedGeneric(s, "Connection", () => "Connection");
@@ -468,6 +534,12 @@ export function simplifyChdfQuickInfo(
   let docs = existingDocs.trim();
   if (isFrameValue && frameColumns && frameColumns.length > 0) {
     const card = formatSchemaCard(frameColumns);
+    docs = docs ? `${docs}\n\n${card}` : card;
+  } else if (isSemanticTableValue && semanticInfo?.kind === "table") {
+    const card = formatSemanticTableCard(semanticInfo);
+    if (card) docs = docs ? `${docs}\n\n${card}` : card;
+  } else if (isSemanticModelValue && semanticInfo?.kind === "model" && semanticInfo.tables.length > 0) {
+    const card = formatSemanticModelCard(semanticInfo);
     docs = docs ? `${docs}\n\n${card}` : card;
   } else if (!docs) {
     if (rawDisplay.includes("ScalarFnCall") && KNOWN_SCALAR_FN_DOCS[symbolName]) {
@@ -682,12 +754,90 @@ function columnsFromRowType(checker: ts.TypeChecker, rowType: ts.Type, loc: ts.N
   return out;
 }
 
-/** Extract column schema from a `Frame` / `LocalFrame` / `CatalogTable` TS type via its `.c` property. */
+/** Extract column schema from a `Frame` / `LocalFrame` / `CatalogTable` / `SemanticTable` TS type. */
 function columnsFromFrameType(checker: ts.TypeChecker, frameType: ts.Type, loc: ts.Node): FormulaColumnInfo[] {
   const cProp = frameType.getProperty("c");
-  if (!cProp) return [];
-  const cType = checker.getTypeOfSymbolAtLocation(cProp, loc);
-  return columnsFromRowType(checker, cType, loc);
+  if (cProp) {
+    const cType = checker.getTypeOfSymbolAtLocation(cProp, loc);
+    return columnsFromRowType(checker, cType, loc);
+  }
+  const frameProp = frameType.getProperty("frame");
+  if (frameProp) {
+    const inner = checker.getTypeOfSymbolAtLocation(frameProp, loc);
+    const innerC = inner.getProperty("c");
+    if (innerC) {
+      return columnsFromRowType(checker, checker.getTypeOfSymbolAtLocation(innerC, loc), loc);
+    }
+  }
+  return [];
+}
+
+function extractStringLiteralUnion(t: ts.Type): string[] {
+  const out: string[] = [];
+  const visit = (cur: ts.Type): void => {
+    if (cur.isStringLiteral()) {
+      out.push(cur.value);
+    } else if (cur.isUnion()) {
+      for (const m of cur.types) visit(m);
+    }
+  };
+  visit(t);
+  return [...new Set(out)];
+}
+
+function extractArrayLiteralElements(checker: ts.TypeChecker, arrType: ts.Type): string[] {
+  const idx = arrType.getNumberIndexType();
+  if (idx) return extractStringLiteralUnion(idx);
+  const args = checker.getTypeArguments(arrType as ts.TypeReference);
+  if (args.length > 0 && args[0]) return extractStringLiteralUnion(args[0]);
+  return [];
+}
+
+function semanticTableInfoFromType(
+  checker: ts.TypeChecker,
+  tableType: ts.Type,
+  loc: ts.Node,
+): Extract<SemanticHoverInfo, { readonly kind: "table" }> | undefined {
+  const frameProp = tableType.getProperty("frame");
+  if (!frameProp) return undefined;
+  const columns = columnsFromFrameType(checker, checker.getTypeOfSymbolAtLocation(frameProp, loc), loc);
+  const measuresProp = tableType.getProperty("measures");
+  const dimensionsProp = tableType.getProperty("dimensions");
+  const measures = measuresProp ? extractArrayLiteralElements(checker, checker.getTypeOfSymbolAtLocation(measuresProp, loc)) : [];
+  const dimensions = dimensionsProp ? extractArrayLiteralElements(checker, checker.getTypeOfSymbolAtLocation(dimensionsProp, loc)) : [];
+  if (!columns.length && !measures.length && !dimensions.length) return undefined;
+  return { kind: "table", columns, measures, dimensions };
+}
+
+function semanticModelInfoFromType(
+  checker: ts.TypeChecker,
+  modelType: ts.Type,
+  loc: ts.Node,
+): Extract<SemanticHoverInfo, { readonly kind: "model" }> | undefined {
+  const dbProp = modelType.getProperty("db");
+  if (!dbProp) return undefined;
+  const dbType = checker.getTypeOfSymbolAtLocation(dbProp, loc);
+  if (dbType.getStringIndexType()) return undefined;
+  const tables: { readonly name: string; readonly columns: number; readonly measures: number; readonly dimensions: number }[] = [];
+  for (const dbSym of dbType.getProperties()) {
+    if (dbSym.name.startsWith("__")) continue;
+    const nsType = checker.getTypeOfSymbolAtLocation(dbSym, loc);
+    if (nsType.getStringIndexType()) continue;
+    for (const tblSym of nsType.getProperties()) {
+      if (tblSym.name.startsWith("__")) continue;
+      const tblType = checker.getTypeOfSymbolAtLocation(tblSym, loc);
+      const info = semanticTableInfoFromType(checker, tblType, loc);
+      if (info) {
+        tables.push({
+          name: `${dbSym.name}.${tblSym.name}`,
+          columns: info.columns.length,
+          measures: info.measures.length,
+          dimensions: info.dimensions.length,
+        });
+      }
+    }
+  }
+  return tables.length ? { kind: "model", tables } : undefined;
 }
 
 /** Extract `RowOf<S>` from a method's callback parameter signature (handles `Grouped.agg`, `Resampled.agg`, etc.). */
@@ -851,6 +1001,7 @@ interface CatalogColumnMeta {
 interface LoadedCatalog {
   readonly functions: CatalogFunctions | null;
   readonly columnMeta: ReadonlyMap<string, readonly CatalogColumnMeta[]>;
+  readonly tableColumns: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 class CatalogCache {
@@ -858,7 +1009,7 @@ class CatalogCache {
   readonly #projectRoot: string;
   #resolvedPath: string | undefined;
   #mtimeMs = -1;
-  #loaded: LoadedCatalog = { functions: null, columnMeta: new Map() };
+  #loaded: LoadedCatalog = { functions: null, columnMeta: new Map(), tableColumns: new Map() };
 
   constructor(explicitPath: string | undefined, projectRoot: string) {
     this.#explicitPath = explicitPath;
@@ -878,7 +1029,7 @@ class CatalogCache {
     if (!target) {
       this.#resolvedPath = undefined;
       this.#mtimeMs = -1;
-      this.#loaded = { functions: null, columnMeta: new Map() };
+      this.#loaded = { functions: null, columnMeta: new Map(), tableColumns: new Map() };
       return this.#loaded;
     }
     try {
@@ -892,12 +1043,15 @@ class CatalogCache {
           ? { scalar: parsed.functions.scalar, aggregate: parsed.functions.aggregate }
           : null;
       const columnMeta = new Map<string, CatalogColumnMeta[]>();
+      const tableColumns = new Map<string, Set<string>>();
       if (Array.isArray(parsed.tables)) {
         for (const tbl of parsed.tables) {
           if (!tbl || !Array.isArray(tbl.columns)) continue;
           const tblName = `${tbl.database}.${tbl.table}`;
+          const colSet = new Set<string>();
           for (const col of tbl.columns) {
             if (!col || typeof col.name !== "string") continue;
+            colSet.add(col.name);
             const rawVals = col.domain?.list?.values as readonly { readonly value: unknown }[] | undefined;
             const listVals = rawVals?.slice(0, 6).map((v) => v.value);
             const domainPreview = listVals && listVals.length
@@ -913,11 +1067,12 @@ class CatalogCache {
             arr.push(meta);
             columnMeta.set(col.name, arr);
           }
+          tableColumns.set(tblName, colSet);
         }
       }
       this.#resolvedPath = target;
       this.#mtimeMs = st.mtimeMs;
-      this.#loaded = { functions, columnMeta };
+      this.#loaded = { functions, columnMeta, tableColumns };
     } catch {
       // Missing or malformed catalog.json: fall back cleanly to built-in curated list.
     }
@@ -1085,15 +1240,70 @@ function detectFnNamespaceAccess(
   return null;
 }
 
-function formatCatalogColumnNote(colName: string, catalog: LoadedCatalog): string | undefined {
+function formatSingleMeta(meta: CatalogColumnMeta): string | undefined {
+  const parts: string[] = [];
+  if (meta.comment) parts.push(meta.comment);
+  if (meta.domainPreview) parts.push(meta.domainPreview);
+  return parts.length ? parts.join(" · ") : undefined;
+}
+
+function formatCatalogColumnNote(
+  colName: string,
+  catalog: LoadedCatalog,
+  activeColumns?: readonly FormulaColumnInfo[],
+): string | undefined {
   const hits = catalog.columnMeta.get(colName);
   if (!hits || !hits.length) return undefined;
-  const parts: string[] = [];
-  const first = hits[0]!;
-  if (first.comment) parts.push(first.comment);
-  if (first.domainPreview) parts.push(first.domainPreview);
-  if (!parts.length) return undefined;
-  return parts.join(" · ");
+  if (hits.length === 1) return formatSingleMeta(hits[0]!);
+
+  let candidates: readonly CatalogColumnMeta[] = hits;
+  if (activeColumns && activeColumns.length > 1 && catalog.tableColumns.size > 0) {
+    const activeNames = activeColumns.map((c) => c.name);
+    const exactSupersets = hits.filter((h) => {
+      const tblCols = catalog.tableColumns.get(h.table);
+      return tblCols !== undefined && activeNames.every((n) => tblCols.has(n));
+    });
+    if (exactSupersets.length === 1) {
+      const only = exactSupersets[0]!;
+      const text = formatSingleMeta(only);
+      return text ? `\`${only.table}\`: ${text}` : undefined;
+    }
+    if (exactSupersets.length > 1) {
+      candidates = exactSupersets;
+    } else {
+      let bestOverlap = 1;
+      let bestHits: CatalogColumnMeta[] = [];
+      for (const h of hits) {
+        const tblCols = catalog.tableColumns.get(h.table);
+        if (!tblCols) continue;
+        let overlap = 0;
+        for (const n of activeNames) if (tblCols.has(n)) overlap++;
+        if (overlap > bestOverlap) {
+          bestOverlap = overlap;
+          bestHits = [h];
+        } else if (overlap === bestOverlap && overlap > 1) {
+          bestHits.push(h);
+        }
+      }
+      if (bestHits.length === 1) {
+        const only = bestHits[0]!;
+        const text = formatSingleMeta(only);
+        return text ? `\`${only.table}\`: ${text}` : undefined;
+      }
+      if (bestHits.length > 1) candidates = bestHits;
+    }
+  }
+
+  const annotated = candidates
+    .map((h) => ({ table: h.table, text: formatSingleMeta(h) }))
+    .filter((entry): entry is { readonly table: string; readonly text: string } => Boolean(entry.text));
+  if (!annotated.length) return undefined;
+  if (annotated.length === 1) {
+    return `\`${annotated[0]!.table}\`: ${annotated[0]!.text}`;
+  }
+  const shown = annotated.slice(0, 5).map((a) => `- \`${a.table}\`: ${a.text}`);
+  if (annotated.length > 5) shown.push(`- … +${annotated.length - 5} more`);
+  return `Catalog matches (${annotated.length} tables):\n${shown.join("\n")}`;
 }
 
 /**
@@ -1115,7 +1325,7 @@ export function createChdfLanguageServiceProxy(
     (proxy as any)[k] = typeof fnVal === "function" ? (...args: unknown[]) => (fnVal as (...a: unknown[]) => unknown).apply(ls, args) : fnVal;
   }
 
-  // 1. Simplified QuickInfo hovers + Frame schema cards + formula token hovers
+  // 1. Simplified QuickInfo hovers + Frame/Semantic schema cards + formula token hovers
   proxy.getQuickInfoAtPosition = (fileName, position) => {
     const program = ls.getProgram();
     const sf = program?.getSourceFile(fileName);
@@ -1130,7 +1340,7 @@ export function createChdfLanguageServiceProxy(
           const cols = extractActiveColumns(tsLib, checker, formulaCtx.tagged);
           const col = cols.find((c) => c.name === tok.text);
           if (col) {
-            const catNote = formatCatalogColumnNote(col.name, catalogCache.get());
+            const catNote = formatCatalogColumnNote(col.name, catalogCache.get(), cols);
             const docText = catNote
               ? `Column of active frame (${col.typeText}).\n\n${catNote}`
               : `Column of active frame (${col.typeText}).`;
@@ -1174,16 +1384,22 @@ export function createChdfLanguageServiceProxy(
     }
 
     let frameColumns: readonly FormulaColumnInfo[] | undefined;
-    if (sf && checker && /\b(?:Frame|LocalFrame|CatalogTable)</.test(rawDisplay)) {
+    let semanticInfo: SemanticHoverInfo | undefined;
+    if (sf && checker) {
       const hit = findNodeAtPosition(tsLib, sf, position);
       if (hit) {
-        const t = checker.getTypeAtLocation(hit);
-        const cols = columnsFromFrameType(checker, t, hit);
-        if (cols.length) frameColumns = cols;
+        if (/\bSemanticModel</.test(rawDisplay)) {
+          semanticInfo = semanticModelInfoFromType(checker, checker.getTypeAtLocation(hit), hit);
+        } else if (/\bSemanticTable</.test(rawDisplay)) {
+          semanticInfo = semanticTableInfoFromType(checker, checker.getTypeAtLocation(hit), hit);
+        } else if (/\b(?:Frame|LocalFrame|CatalogTable)</.test(rawDisplay)) {
+          const cols = columnsFromFrameType(checker, checker.getTypeAtLocation(hit), hit);
+          if (cols.length) frameColumns = cols;
+        }
       }
     }
 
-    const simplified = simplifyChdfQuickInfo(rawDisplay, hovered, existingDocs, frameColumns);
+    const simplified = simplifyChdfQuickInfo(rawDisplay, hovered, existingDocs, frameColumns, semanticInfo);
     if (!simplified) return prior;
     return {
       ...prior,
@@ -1243,7 +1459,7 @@ export function createChdfLanguageServiceProxy(
         const cols = extractActiveColumns(tsLib, checker, formulaCtx.tagged);
         const col = cols.find((c) => c.name === entryName);
         if (col) {
-          const catNote = formatCatalogColumnNote(col.name, catalogCache.get());
+          const catNote = formatCatalogColumnNote(col.name, catalogCache.get(), cols);
           const docText = catNote
             ? `Column of active frame (${col.typeText}).\n\n${catNote}`
             : `Column of active frame (${col.typeText}).`;

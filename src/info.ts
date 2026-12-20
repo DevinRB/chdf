@@ -201,7 +201,10 @@ function collectFrameSources(root: PlanNode, sources: ReadonlyMap<string, readon
             engine: meta.engine,
             ...(meta.isView ? { isView: true } : {}),
             ...(meta.viewKind ? { viewKind: meta.viewKind } : {}),
+            ...(meta.viewMeta?.refresh ? { viewMeta: meta.viewMeta } : {}),
             ...(meta.rmvSourceView ? { rmvSourceView: meta.rmvSourceView } : {}),
+            ...(meta.projections?.length ? { projections: meta.projections } : {}),
+            ...(meta.skipIndexes?.length ? { skipIndexes: meta.skipIndexes } : {}),
           }));
         }
       }
@@ -216,15 +219,28 @@ function collectFrameSources(root: PlanNode, sources: ReadonlyMap<string, readon
   return out.length ? Object.freeze(out) : undefined;
 }
 
+function formatRefreshCadence(meta: Described["viewMeta"]): string {
+  const r = meta?.refresh;
+  if (!r) return "";
+  const cadence = `${r.mode.toUpperCase()} ${r.interval}${r.offset ? ` OFFSET ${r.offset}` : ""}`;
+  return [cadence, r.empty ? "EMPTY" : "", r.append ? "APPEND" : ""].filter(Boolean).join(", ");
+}
+
 function formatFrameSourceLine(source: FrameSourceInfo): string {
   const parts: string[] = [];
   if (source.isView) {
-    const label = source.viewKind === "refreshable" ? "refreshable MV"
-      : source.viewKind === "materialized" ? "materialized view"
-      : source.viewKind === "live" ? "live view"
-      : source.viewKind === "window" ? "window view"
-      : "view";
-    parts.push(label);
+    const target = source.viewMeta?.target ? `-> ${source.viewMeta.target.database}.${source.viewMeta.target.table}` : "";
+    if (source.viewKind === "refreshable") {
+      const detail = [formatRefreshCadence(source.viewMeta), target].filter(Boolean).join(" ");
+      parts.push(detail ? `refreshable MV (${detail})` : "refreshable MV");
+    } else if (source.viewKind === "materialized") {
+      const detail = [source.viewMeta?.populate ? "POPULATE" : "", target].filter(Boolean).join(" ");
+      parts.push(detail ? `materialized view (${detail})` : "materialized view");
+    } else if (source.viewKind === "live" || source.viewKind === "window") {
+      parts.push(target ? `${source.viewKind} view (${target})` : `${source.viewKind} view`);
+    } else {
+      parts.push("view");
+    }
   } else {
     parts.push(source.engine);
   }
@@ -232,6 +248,12 @@ function formatFrameSourceLine(source: FrameSourceInfo): string {
     const rmv = source.rmvSourceView;
     const detail = [rmv.cadence, rmv.append ? "APPEND" : ""].filter(Boolean).join(", ");
     parts.push(`populated by RMV ${rmv.database}.${rmv.view}${detail ? ` (${detail})` : ""}`);
+  }
+  if (source.projections?.length) {
+    parts.push(`projections: ${source.projections.map((p) => p.name).join(", ")}`);
+  }
+  if (source.skipIndexes?.length) {
+    parts.push(`skip indexes: ${source.skipIndexes.map((idx) => `${idx.name}(${idx.type})`).join(", ")}`);
   }
   return `  ${source.database}.${source.table} (${parts.join("; ")})`;
 }
@@ -242,9 +264,7 @@ function formatCatalogViewLine(table: Described): string {
     const meta = table.viewMeta;
     const target = meta?.target ? ` -> ${meta.target.database}.${meta.target.table}` : "";
     if (table.viewKind === "refreshable") {
-      const r = meta?.refresh;
-      const cadence = r ? `${r.mode.toUpperCase()} ${r.interval}${r.offset ? ` OFFSET ${r.offset}` : ""}` : "";
-      const detail = [cadence, r?.empty ? "EMPTY" : "", r?.append ? "APPEND" : ""].filter(Boolean).join(", ");
+      const detail = formatRefreshCadence(meta);
       tags.push(`refreshable MV${detail || target ? ` (${[detail, target.trim()].filter(Boolean).join(" ")})` : ""}`);
     } else if (table.viewKind === "materialized") {
       const detail = [meta?.populate ? "POPULATE" : "", target.trim()].filter(Boolean).join(" ");
@@ -266,6 +286,17 @@ function formatCatalogViewLine(table: Described): string {
   return `  ${table.database}.${table.table}: ${tags.join("; ")}`;
 }
 
+function activeIdentifiersOf(table: Described): readonly (readonly [string, string])[] {
+  const map = new Map<string, string>();
+  for (const src of [table.roles.inferred, table.roles.annotated]) {
+    for (const [col, id] of src.identifiers ?? []) {
+      if ("scheme" in id) map.set(col, id.scheme);
+      else map.delete(col);
+    }
+  }
+  return Object.freeze([...map.entries()].map(([c, s]) => Object.freeze([c, s] as const)));
+}
+
 /** `frame.info()` (spec §4.4, §8.5). */
 export function frameInfo(root: PlanNode, cols: readonly Col[], sources: ReadonlyMap<string, readonly Col[]>, facts: Facts): FrameInfo {
   const roles = facts.roles;
@@ -274,6 +305,10 @@ export function frameInfo(root: PlanNode, cols: readonly Col[], sources: Readonl
   const tables = new Set<Described>();
   const originTableByCol = new Map<string, Described>();
   const originColByCol = new Map<string, Described["columns"][number]>();
+  const idSchemes = new Map<string, string>();
+  for (const [colName, id] of roles.identifiers ?? []) {
+    if ("scheme" in id) idSchemes.set(colName, id.scheme);
+  }
   const fields = cols.map((col): Field => {
     const origin = from.get(col.name);
     const source = origin && sources.get(sourceKey(origin.database, origin.table));
@@ -292,6 +327,7 @@ export function frameInfo(root: PlanNode, cols: readonly Col[], sources: Readonl
     const dimLabels = roles.dimensions?.find(([c]) => c === col.name)?.[1]?.labels;
     const baseDomain = column?.domain ?? domainOf(col.rt);
     const domainWithLabels = dimLabels && !baseDomain.labels ? Object.freeze({ ...baseDomain, labels: dimLabels }) : baseDomain;
+    const identifierScheme = idSchemes.get(col.name);
     return Object.freeze({
       name: col.name,
       // What only the server can type has no text offline (§6.2): a call, or a fragment, until `.as(type)` states one.
@@ -303,24 +339,33 @@ export function frameInfo(root: PlanNode, cols: readonly Col[], sources: Readonl
       ...(column?.comment ? { comment: column.comment } : {}),
       ...(origin ? { origin: Object.freeze(origin) } : {}),
       ...(column ? { keys: column.keys } : {}),
+      ...(identifierScheme !== undefined ? { identifierScheme } : {}),
     });
   });
   const constraints = [...tables].flatMap((table) => table.constraints.filter((one) => !one.recognised));
   const inferred = describeInferred(roles, facts.inferred, (c) => originTableByCol.get(c), (c) => originColByCol.get(c));
+  const isConcordance = roles.concordance === true;
   const tableText = tabled(
     ["column", "type", "roles", "domain", "from", "comment"],
-    fields.map((field) => [field.name, field.typeText ?? "", field.roles.join(", "), said(field.domain), field.origin ? `${field.origin.table}.${field.origin.column}` : "", field.comment ?? ""]),
+    fields.map((field) => {
+      const roleTags = [...field.roles, ...(field.identifierScheme ? [`identifier(${field.identifierScheme})`] : [])];
+      return [field.name, field.typeText ?? "", roleTags.join(", "), said(field.domain), field.origin ? `${field.origin.table}.${field.origin.column}` : "", field.comment ?? ""];
+    }),
   );
-  const withInferred = inferred.length
-    ? `${tableText}\ninferred:\n${inferred.map((f) => `  ${f.fact} (${f.columns.join(", ")}): ${f.source}`).join("\n")}`
-    : tableText;
-  const text = frameSources?.some((s) => s.isView || s.rmvSourceView)
-    ? `${withInferred}\nsources:\n${frameSources.map(formatFrameSourceLine).join("\n")}`
-    : withInferred;
+  const sections = [tableText];
+  if (isConcordance) sections.push("concordance: true");
+  if (inferred.length) {
+    sections.push(`inferred:\n${inferred.map((f) => `  ${f.fact} (${f.columns.join(", ")}): ${f.source}`).join("\n")}`);
+  }
+  if (frameSources?.some((s) => s.isView || s.rmvSourceView || s.projections?.length || s.skipIndexes?.length)) {
+    sections.push(`sources:\n${frameSources.map(formatFrameSourceLine).join("\n")}`);
+  }
+  const text = sections.join("\n");
   const info: FrameInfo = {
     fields: Object.freeze(fields),
     constraints: Object.freeze(constraints),
     inferred,
+    ...(isConcordance ? { concordance: true } : {}),
     ...(frameSources ? { sources: frameSources } : {}),
     text,
   };
@@ -336,6 +381,8 @@ export function catalogInfo(
 ): CatalogInfo {
   const summaries = tables.map((table) => {
     const obsAt = observedAtByTable?.get(sourceKey(table.database, table.table));
+    const identifiers = activeIdentifiersOf(table);
+    const isConcordance = table.roles.annotated.concordance === true;
     return Object.freeze({
       database: table.database,
       table: table.table,
@@ -350,17 +397,36 @@ export function catalogInfo(
       columns: table.columns.length,
       ...(table.isView ? { isView: true } : {}),
       ...(table.viewKind ? { viewKind: table.viewKind } : {}),
+      ...(table.viewMeta ? { viewMeta: table.viewMeta } : {}),
       ...(table.rmvSourceView ? { rmvSourceView: table.rmvSourceView } : {}),
+      ...(table.projections?.length ? { projections: table.projections } : {}),
+      ...(table.skipIndexes?.length ? { skipIndexes: table.skipIndexes } : {}),
+      ...(isConcordance ? { concordance: true } : {}),
+      ...(identifiers.length ? { identifiers } : {}),
     });
   });
   const baseText = tabled(
     ["table", "engine", "sorting key", "rows", "columns", "comment"],
-    summaries.map((one) => [`${one.database}.${one.table}`, one.engine, one.sortingKey.join(", "), one.rows ?? "", String(one.columns), one.comment ?? ""]),
+    summaries.map((one) => [`${one.database}.${one.table}`, one.engine, one.sortingKey.join(", "), one.rows ?? "", one.columns !== undefined ? String(one.columns) : "-", one.comment ?? ""]),
   );
+  const sections = [baseText];
   const annotatedViews = tables.filter((t) => t.isView || t.rmvSourceView);
-  const text = annotatedViews.length
-    ? `${baseText}\nviews & rmvs:\n${annotatedViews.map(formatCatalogViewLine).join("\n")}`
-    : baseText;
+  if (annotatedViews.length) {
+    sections.push(`views & rmvs:\n${annotatedViews.map(formatCatalogViewLine).join("\n")}`);
+  }
+  const metaLines: string[] = [];
+  for (const s of summaries) {
+    const tags: string[] = [];
+    if (s.concordance) tags.push("concordance");
+    if (s.identifiers?.length) tags.push(`identifiers: ${s.identifiers.map(([c, sch]) => `${c}=${sch}`).join(", ")}`);
+    if (s.projections?.length) tags.push(`projections: ${s.projections.map((p) => p.name).join(", ")}`);
+    if (s.skipIndexes?.length) tags.push(`skip indexes: ${s.skipIndexes.map((idx) => `${idx.name}(${idx.type})`).join(", ")}`);
+    if (tags.length) metaLines.push(`  ${s.database}.${s.table}: ${tags.join("; ")}`);
+  }
+  if (metaLines.length) {
+    sections.push(`metadata:\n${metaLines.join("\n")}`);
+  }
+  const text = sections.join("\n");
   const info: CatalogInfo = { tables: Object.freeze(summaries), dictionaries: Object.freeze([...dictionaries]), text };
   Object.defineProperty(info, INSPECT, { value: () => info.text });
   return Object.freeze(info);

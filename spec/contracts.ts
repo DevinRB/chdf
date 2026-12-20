@@ -341,6 +341,9 @@ export type TableRelation =
       readonly allowExact?: boolean;
       readonly how?: "left" | "inner";
       readonly tieBreak?: "unique" | readonly string[];
+      readonly recordedAt?:
+        | { readonly left: string; readonly right: string; readonly allowExact?: boolean }
+        | { readonly right: string; readonly cutoff?: string; readonly allowExact?: boolean };
     };
 
 /** Semantic model overlay passed to `chdf pull` to bake measures, derived dimensions, relations, uniqueness laws, and roles into a snapshot. */
@@ -3250,21 +3253,26 @@ export interface Field {
   readonly origin?: ColumnOrigin;
   /** Key flags of the origin column. */
   readonly keys?: KeyFlags;
+  /** Active nominal identifier numbering scheme when an `identifiers` role applies to this column (§8.1, decision 0176). */
+  readonly identifierScheme?: string;
 }
 
-/** One inferred role currently in effect on a frame, with the catalog rule that produced it (§8.5, decisions/0092). */
+/** One inferred role currently in effect on a frame, with the catalog rule that produced it (§8.5, decisions/0092, 0176). */
 export interface InferredFact {
-  readonly fact: "eventTime" | "entityKeys" | "measure" | "dimension" | "identifier";
+  readonly fact: "eventTime" | "entityKeys" | "measure" | "dimension" | "identifier" | "recordedAt" | "tieBreakSeq";
   readonly columns: readonly string[];
   readonly source: string;
 }
 
-/** Source table summary attached to `frame.info()` when resolved from catalog metadata (§4.4). */
+/** Source table summary attached to `frame.info()` when resolved from catalog metadata (§4.4, decision 0176). */
 export interface FrameSourceInfo extends TableName {
   readonly engine: string;
   readonly isView?: boolean;
   readonly viewKind?: ViewKind;
+  readonly viewMeta?: ViewMeta;
   readonly rmvSourceView?: RmvSourceInfo;
+  readonly projections?: readonly ProjectionInfo[];
+  readonly skipIndexes?: readonly SkipIndexInfo[];
 }
 
 export interface FrameInfo {
@@ -3273,6 +3281,8 @@ export interface FrameInfo {
   readonly constraints: readonly ConstraintInfo[];
   /** Inferred roles still in effect on this frame, each with its source (§8.5). Replaced facts are omitted. */
   readonly inferred: readonly InferredFact[];
+  /** Present and `true` when this frame is declared as an identity concordance bridge (§8.1, decision 0176). */
+  readonly concordance?: boolean;
   /** Source tables scanned by this frame when catalog metadata is known (§4.4). */
   readonly sources?: readonly FrameSourceInfo[];
   /** The same as a table, for a console. */
@@ -4312,8 +4322,18 @@ export interface TableSummary extends TableName {
   readonly isView?: boolean;
   /** Classification for view-backed entries (§4.1). */
   readonly viewKind?: ViewKind;
+  /** View lineage and refresh cadence metadata for view-backed entries (§4.1, decision 0176). */
+  readonly viewMeta?: ViewMeta;
   /** Present on storage target tables populated by a Refreshable Materialized View (§4.1). */
   readonly rmvSourceView?: RmvSourceInfo;
+  /** MergeTree projections extracted from DDL (§4.1, decision 0176). */
+  readonly projections?: readonly ProjectionInfo[];
+  /** Data-skipping indexes extracted from DDL (§4.1, decision 0176). */
+  readonly skipIndexes?: readonly SkipIndexInfo[];
+  /** Present and `true` when this table is declared as an identity concordance bridge (§8.1, decision 0176). */
+  readonly concordance?: boolean;
+  /** Active identifier numbering schemes `[column, scheme]` declared or inferred on this table (§8.1, decision 0176). */
+  readonly identifiers?: readonly (readonly [column: string, scheme: string])[];
 }
 
 /** What is here, from metadata alone (§4.4). */
@@ -5590,7 +5610,17 @@ export interface EquiRelationDef {
   readonly how?: "left" | "inner";
 }
 
-/** TypeScript-level point-in-time as-of relation declaration for `createModel` / `semanticOverlay` (decision 0131). */
+/** Dual-clock `recordedAt` specification on an `AsofRelationDef` (decision 0176). */
+export type AsofRelationRecordedAt =
+  | readonly [left: string, right: string]
+  | { readonly left: string; readonly right: string; readonly allowExact?: boolean }
+  | {
+      readonly right: string;
+      readonly cutoff?: string | Lit<TTime | TDate> | Placeholder<string> | Expr<TTime | TDate, false>;
+      readonly allowExact?: boolean;
+    };
+
+/** TypeScript-level point-in-time as-of relation declaration for `createModel` / `semanticOverlay` (decisions 0131, 0176). */
 export interface AsofRelationDef {
   readonly kind: "asof";
   readonly to: string | { readonly database?: string; readonly table: string };
@@ -5601,6 +5631,8 @@ export interface AsofRelationDef {
   readonly allowExact?: boolean;
   readonly how?: "left" | "inner";
   readonly tieBreak?: "unique" | string | readonly string[];
+  /** Dual-clock system-recording guard forwarded to `asofJoin()` (decision 0176). */
+  readonly recordedAt?: AsofRelationRecordedAt;
 }
 
 /** TypeScript-level relation declaration for `createModel` / `semanticOverlay`. */
@@ -5671,7 +5703,7 @@ export interface CompareSpec {
   readonly suffix?: string;
 }
 
-/** Closed operator set for validated JSON analytical requests (L8, L11). */
+/** Closed operator set for validated JSON analytical requests (L8, L11; decision 0176). */
 export type WhereOp =
   | "eq"
   | "ne"
@@ -5687,6 +5719,9 @@ export type WhereOp =
   | "icontains"
   | "startsWith"
   | "endsWith"
+  | "matches"
+  | "like"
+  | "ilike"
   | "between";
 
 /** One validated filter clause of an `AnalyticalRequest`. */
@@ -5715,7 +5750,10 @@ export type HavingRow<M extends string = string> =
     ? Readonly<Record<string, any>>
     : { readonly [K in M]: Expr<TAny, boolean> } & Readonly<Record<string, any>>;
 
-/** Declarative summary specification (§4.3, decisions 0082, 0137). Expands to core plan nodes (§3.1 rule 7). */
+/** System-recording cutoff value for dual-clock `summarize()` / `rollup()` as-of joins (decision 0176). */
+export type RecordedAtCutoff = string | Lit<TTime | TDate> | Placeholder<string> | Expr<TTime | TDate, false>;
+
+/** Declarative summary specification (§4.3, decisions 0082, 0137, 0176). Expands to core plan nodes (§3.1 rule 7). */
 export interface SummarizeSpec<S extends Schema = Schema, M extends string = string, D extends string = string> {
   readonly by?: (keyof S & string) | D | (string & {}) | readonly ((keyof S & string) | D | (string & {}) | Readonly<Record<string, RowValue>>)[];
   readonly measures: readonly (M | AggRecord)[] | AggRecord;
@@ -5730,6 +5768,8 @@ export interface SummarizeSpec<S extends Schema = Schema, M extends string = str
   readonly every?: DurationInput;
   readonly on?: string;
   readonly tz?: string;
+  /** Dual-clock system-recording cutoff forwarded to joined as-of relations (single cutoff or per-relation map, decision 0176). */
+  readonly recordedAt?: RecordedAtCutoff | Readonly<Record<string, RecordedAtCutoff>>;
   readonly orderBy?: OrderSpec | ((r: RowOf<Schema>) => SortItem<Schema> | readonly SortItem<Schema>[]);
   readonly limit?: number;
   readonly offset?: number;
@@ -5738,7 +5778,7 @@ export interface SummarizeSpec<S extends Schema = Schema, M extends string = str
   readonly compare?: CompareSpec;
 }
 
-/** Role-driven roll-up specification (§4.3, §8.1, decisions 0082, 0137). */
+/** Role-driven roll-up specification (§4.3, §8.1, decisions 0082, 0137, 0176). */
 export interface RollupSpec<S extends Schema = Schema> {
   readonly by?: string | readonly string[];
   readonly every?: DurationInput;
@@ -5752,6 +5792,8 @@ export interface RollupSpec<S extends Schema = Schema> {
     | readonly (((r: HavingRow) => PredicateValue | readonly PredicateValue[]) | PredicateValue | WhereExpr)[];
   readonly last?: FixedDurationInput;
   readonly timeRange?: TimeRange;
+  /** Dual-clock system-recording cutoff forwarded to joined as-of relations (single cutoff or per-relation map, decision 0176). */
+  readonly recordedAt?: RecordedAtCutoff | Readonly<Record<string, RecordedAtCutoff>>;
   /** Optional subset of measure columns to roll up; any listed column lacking a measure role is `E-ROLE`. */
   readonly columns?: readonly (keyof S & string)[];
   readonly orderBy?: OrderSpec | ((r: RowOf<Schema>) => SortItem<Schema> | readonly SortItem<Schema>[]);
@@ -5762,9 +5804,11 @@ export interface RollupSpec<S extends Schema = Schema> {
   readonly compare?: CompareSpec;
 }
 
-/** Validated JSON analytical request for UI controls, AI agents, and M4 sealing (L8, L11; decision 0137). */
+/** Validated JSON analytical request for UI controls, AI agents, and M4 sealing (L8, L11; decisions 0137, 0176). */
 export interface AnalyticalRequest {
   readonly from: string;
+  /** Governed drill-through / detail projection columns (mutually exclusive with `measures` and `rollup`, decision 0176). */
+  readonly select?: readonly string[];
   readonly by?: readonly string[];
   readonly measures?: readonly string[];
   readonly rollup?: boolean | readonly string[];
@@ -5775,6 +5819,8 @@ export interface AnalyticalRequest {
   readonly every?: string;
   readonly on?: string;
   readonly tz?: string;
+  /** Dual-clock system-recording cutoff (ISO timestamp string or per-relation map) forwarded to joined as-of relations (decision 0176). */
+  readonly recordedAt?: string | Readonly<Record<string, string>>;
   readonly orderBy?: readonly (
     | string
     | { readonly by: string; readonly dir?: "asc" | "desc"; readonly nulls?: "first" | "last" }
@@ -5808,15 +5854,41 @@ export interface RequestPolicy {
   readonly maxWhereClauses?: number;
 }
 
-/** Discovery summary of a semantic model for UI controls and AI agents. */
+/** Per-column metadata surfaced by `SemanticModel.describe()` for UI controls, AI agents, and JSON Schema generation (decision 0176). */
+export interface ModelColumnDescription {
+  readonly name: string;
+  readonly typeText?: string;
+  readonly nullable?: boolean;
+  readonly roles?: readonly FieldRole[];
+  readonly domain?: Domain;
+  readonly comment?: string;
+  readonly identifierScheme?: string;
+}
+
+/** Discovery summary of a semantic model for UI controls and AI agents (decision 0176). */
 export interface ModelDescription {
   readonly tables: readonly {
     readonly database: string;
     readonly table: string;
     readonly columns: readonly string[];
-    readonly measures: readonly { readonly name: string; readonly kind?: "base" | "derived"; readonly description?: string; readonly unit?: string }[];
+    readonly columnMeta?: readonly ModelColumnDescription[];
+    readonly isView?: boolean;
+    readonly viewKind?: ViewKind;
+    readonly rmvSourceView?: RmvSourceInfo;
+    readonly measures: readonly {
+      readonly name: string;
+      readonly kind?: "base" | "derived";
+      readonly description?: string;
+      readonly unit?: string;
+      readonly role?: Measure;
+    }[];
     readonly dimensions: readonly { readonly name: string; readonly description?: string }[];
-    readonly relations: readonly { readonly name: string; readonly to: string; readonly kind?: "equi" | "asof"; readonly expect?: "1:1" | "m:1" }[];
+    readonly relations: readonly {
+      readonly name: string;
+      readonly to: string;
+      readonly kind?: "equi" | "asof";
+      readonly expect?: "1:1" | "m:1";
+    }[];
   }[];
 }
 

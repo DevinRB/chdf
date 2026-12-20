@@ -55,6 +55,7 @@ export interface SqlPreviewResult {
 export interface CompilePreviewOptions {
   readonly nodeBinary?: string;
   readonly cwd?: string;
+  readonly catalog?: string;
 }
 
 export interface NodeInvocation {
@@ -224,10 +225,11 @@ export interface RunPreviewOptions {
   readonly useLocalChdb?: boolean;
   readonly nodeBinary?: string;
   readonly cwd?: string;
+  readonly catalog?: string;
 }
 
 const CHDF_CHAIN_HINT =
-  /(?:\b(?:tableRef\s*\(|db\.[A-Za-z_]\w*\.[A-Za-z_]\w*|summarize\s*\(|rollup\s*\(|fromRequest\s*\(|toLocal\s*\(|from(?:Csv|Tsv|Json|Ndjson|Rows|Arrow)\s*\(|(?:openSource|file|sqlite|url|s3|postgres|mysql|iceberg|deltaLake)\s*\()|\.(?:filter|select|assign|groupBy|agg|resample|sortBy|join|leftJoin|asofJoin|latestBy|limitBy|tap|pipe|roll|cum|distinct|union|final|explode)\s*\()/;
+  /(?:\b(?:tableRef\s*\(|createModel\s*\(|db\.[A-Za-z_]\w*\.[A-Za-z_]\w*|summarize\s*\(|rollup\s*\(|fromRequest\s*\(|toLocal\s*\(|from(?:Csv|Tsv|Json|Ndjson|Rows|Arrow)\s*\(|(?:openSource|file|sqlite|url|s3|postgres|mysql|iceberg|deltaLake)\s*\()|\.(?:filter|select|assign|groupBy|agg|resample|sortBy|join|leftJoin|asofJoin|latestBy|limitBy|tap|pipe|roll|cum|distinct|union|final|explode|insertInto)\s*\()/;
 
 /**
  * Scan a TypeScript or JavaScript source file for exported `chdf` query declarations
@@ -236,12 +238,12 @@ const CHDF_CHAIN_HINT =
 export function findChdfChains(sourceText: string): DetectedChain[] {
   const lines = sourceText.split(/\r?\n/);
   const found: DetectedChain[] = [];
-  const declRe = /^export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(.*)$/;
+  const declRe = /^export\s+(?:(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(.*)|(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\((.*))$/;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     const m = declRe.exec(line);
     if (!m) continue;
-    const name = m[1]!;
+    const name = m[1] ?? m[3]!;
     // Collect lines belonging to this declaration (stop after a trailing `;` or before the next top-level declaration).
     const stmtLines: string[] = [line];
     if (!/;\s*(?:\/\/.*)?$/.test(line)) {
@@ -261,7 +263,14 @@ export function findChdfChains(sourceText: string): DetectedChain[] {
 /** Build a safe shell command line for the VS Code integrated terminal. */
 export function buildCliCommand(
   action: "pull" | "doctor",
-  opts: { readonly target?: string; readonly out?: string; readonly types?: string; readonly local?: boolean; readonly file?: string },
+  opts: {
+    readonly target?: string;
+    readonly out?: string;
+    readonly types?: string;
+    readonly catalog?: string;
+    readonly local?: boolean;
+    readonly file?: string;
+  },
 ): string {
   const quoteArg = (v: string): string => (/^[A-Za-z0-9_./:@=-]+$/.test(v) ? v : JSON.stringify(v));
   const parts = ["npx", "chdf", action];
@@ -273,8 +282,17 @@ export function buildCliCommand(
     parts.push("--url", quoteArg(opts.target));
   }
   if (action === "pull") {
-    if (opts.out) parts.push("--out", quoteArg(opts.out));
-    if (opts.types) parts.push("--types", quoteArg(opts.types));
+    const configuredCatalog = opts.catalog?.trim();
+    const outVal = opts.out ?? (configuredCatalog || undefined);
+    const derivedTypes =
+      !opts.types && configuredCatalog
+        ? configuredCatalog.endsWith(".json")
+          ? `${configuredCatalog.slice(0, -5)}.d.ts`
+          : `${configuredCatalog}.d.ts`
+        : undefined;
+    const typesVal = opts.types ?? derivedTypes;
+    if (outVal) parts.push("--out", quoteArg(outVal));
+    if (typesVal) parts.push("--types", quoteArg(typesVal));
   }
   return parts.join(" ");
 }
@@ -549,9 +567,43 @@ function enrichSubprocessError(filePath: string, rawErr: string): { readonly err
   return { error: rawErr };
 }
 
+function resolveCatalogPathForPreview(cwd: string, fileDir: string, configuredCatalog?: string): string | undefined {
+  const trimmed = configuredCatalog?.trim();
+  if (trimmed) {
+    const resolved = isAbsolute(trimmed) ? trimmed : resolve(cwd, trimmed);
+    return existsSync(resolved) ? resolved : undefined;
+  }
+  const inCwd = resolve(cwd, "catalog.json");
+  if (existsSync(inCwd)) return inCwd;
+  const inFileDir = resolve(fileDir, "catalog.json");
+  if (existsSync(inFileDir)) return inFileDir;
+  return undefined;
+}
+
+function findLocalChdfEntry(startDir: string): string | undefined {
+  let cur = resolve(startDir);
+  for (let i = 0; i < 6; i++) {
+    const candidate = resolve(cur, "src/index.ts");
+    const pkgPath = resolve(cur, "package.json");
+    if (existsSync(candidate) && existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { readonly name?: unknown };
+        if (pkg.name === "@chdf/chdf") return pathToFileURL(candidate).href;
+      } catch {
+        // ignore
+      }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return undefined;
+}
+
 /**
  * Compile an exported chdf query from `filePath` in an isolated Node subprocess (`--input-type=module`)
  * so user module errors never crash the VS Code extension host.
+ * Supports `Frame`, `CompiledQuery` (e.g. `insertInto()`), and factory exports `(cat) => Frame | CompiledQuery`.
  */
 export function compileChainPreview(
   filePath: string,
@@ -564,24 +616,78 @@ export function compileChainPreview(
   const absFile = resolve(filePath);
   const fileUrl = pathToFileURL(absFile).href;
   const cwd = opts.cwd ?? dirname(absFile);
+  const catalogPath = resolveCatalogPathForPreview(cwd, dirname(absFile), opts.catalog);
+  const fallbackChdfUrl = findLocalChdfEntry(cwd) ?? findLocalChdfEntry(process.cwd()) ?? "";
   const script = `
 ${NODE_TS_VERSION_GUARD(filePath, symbolName ?? "")}
 ${SERIALIZE_PARAMS_SNIPPET}
+import { readFileSync as __readFileSync } from "node:fs";
 const mod = await import(${JSON.stringify(fileUrl)});
 const wanted = ${JSON.stringify(symbolName ?? "")};
+const catalogPath = ${JSON.stringify(catalogPath ?? "")};
+const fallbackChdfUrl = ${JSON.stringify(fallbackChdfUrl)};
 const isFrame = (v) => v !== null && typeof v === "object" && typeof v.sql === "function" && typeof v.toIR === "function";
+const isCompiled = (v) => v !== null && typeof v === "object" && typeof v.sql === "string" && typeof v.planHash === "string" && Array.isArray(v.params);
+const isCompileTarget = (v) => isFrame(v) || isCompiled(v) || typeof v === "function";
+const loadChdf = async () => {
+  try { return await import("@chdf/chdf"); }
+  catch (err) {
+    if (fallbackChdfUrl) return await import(fallbackChdfUrl);
+    throw err;
+  }
+};
 let name = wanted;
 let target = wanted ? mod[wanted] : undefined;
-if (!isFrame(target)) {
+if (!isCompileTarget(target)) {
   for (const [k, v] of Object.entries(mod)) {
-    if (isFrame(v)) { name = k; target = v; break; }
+    if (k === "parameterOptions") continue;
+    if (isCompileTarget(v)) { name = k; target = v; break; }
   }
 }
-if (!isFrame(target)) {
-  console.log(JSON.stringify({ ok: false, symbol: name || "(none)", fileName: ${JSON.stringify(filePath)}, error: "No exported chdf Frame found in this file. Export a Frame (e.g. export const q = ...) to preview its compiled SQL." }));
+if (!isCompileTarget(target)) {
+  console.log(JSON.stringify({ ok: false, symbol: name || "(none)", fileName: ${JSON.stringify(filePath)}, error: "No exported chdf Frame, CompiledQuery, or query factory found in this file." }));
   process.exit(0);
 }
 try {
+  if (typeof target === "function") {
+    if (catalogPath) {
+      const chdfMod = await loadChdf();
+      const snap = JSON.parse(__readFileSync(catalogPath, "utf8"));
+      target = await target(chdfMod.catalog(snap));
+    } else {
+      try {
+        target = await target();
+      } catch (factoryErr) {
+        console.log(JSON.stringify({
+          ok: false,
+          symbol: name,
+          fileName: ${JSON.stringify(filePath)},
+          error: "Exported query factory requires a catalog snapshot: " + (factoryErr instanceof Error ? factoryErr.message : String(factoryErr)),
+          suggestion: "Run 'chdf pull' to generate catalog.json or set chdf.catalog in VS Code settings.",
+        }));
+        process.exit(0);
+      }
+    }
+  }
+  if (isCompiled(target)) {
+    const params = serializeParams(target.params);
+    const unbound = serializeUnbound(target.unbound);
+    console.log(JSON.stringify({
+      ok: true,
+      symbol: name,
+      fileName: ${JSON.stringify(filePath)},
+      sql: target.sql,
+      params,
+      ...(unbound.length ? { unbound } : {}),
+      planHash: target.planHash,
+      advisories: [],
+    }));
+    process.exit(0);
+  }
+  if (!isFrame(target)) {
+    console.log(JSON.stringify({ ok: false, symbol: name || "(none)", fileName: ${JSON.stringify(filePath)}, error: "Export did not produce a chdf Frame or CompiledQuery." }));
+    process.exit(0);
+  }
   const compiled = target.sql();
   const advisories = typeof target.advise === "function" ? target.advise().map((a) => ({ code: a.code, message: a.message })) : [];
   const params = serializeParams(compiled.params);
@@ -635,8 +741,8 @@ try {
 }
 
 /**
- * Execute an exported `Table`, `LocalFrame`, or `Frame` from `filePath` in an isolated Node
- * subprocess and return up to `limit` formatted rows plus ClickHouse types and telemetry.
+ * Execute an exported `Table`, `LocalFrame`, `Frame`, or query factory `(cat) => Frame` from `filePath`
+ * in an isolated Node subprocess and return up to `limit` formatted rows plus ClickHouse types and telemetry.
  */
 export function runChainPreview(
   filePath: string,
@@ -650,24 +756,47 @@ export function runChainPreview(
   const absFile = resolve(filePath);
   const fileUrl = pathToFileURL(absFile).href;
   const cwd = opts?.cwd ?? dirname(absFile);
+  const catalogPath = resolveCatalogPathForPreview(cwd, dirname(absFile), opts?.catalog);
+  const fallbackChdfUrl = findLocalChdfEntry(cwd) ?? findLocalChdfEntry(process.cwd()) ?? "";
+  const fallbackChdbUrl = fallbackChdfUrl ? fallbackChdfUrl.replace(/\/src\/index\.ts$/, "/src/chdb.ts") : "";
 
   const script = `
 ${NODE_TS_VERSION_GUARD(filePath, symbolName ?? "", `\n      limit: ${JSON.stringify(limit)},`)}
 ${SERIALIZE_PARAMS_SNIPPET}
+import { readFileSync as __readFileSync } from "node:fs";
 const mod = await import(${JSON.stringify(fileUrl)});
 const wanted = ${JSON.stringify(symbolName ?? "")};
 const limit = ${JSON.stringify(limit)};
 const previewUrl = ${JSON.stringify(previewUrl)} || (process.env.CHDF_URL || "").trim();
 const useLocalChdb = ${JSON.stringify(useLocalChdb)};
+const catalogPath = ${JSON.stringify(catalogPath ?? "")};
+const fallbackChdfUrl = ${JSON.stringify(fallbackChdfUrl)};
+const fallbackChdbUrl = ${JSON.stringify(fallbackChdbUrl)};
 const isTable = (v) => v !== null && typeof v === "object" && typeof v.col === "function" && Array.isArray(v.columns) && typeof v.numRows === "number";
 const isFrame = (v) => v !== null && typeof v === "object" && typeof v.sql === "function" && typeof v.toIR === "function";
+const isCompiled = (v) => v !== null && typeof v === "object" && typeof v.sql === "string" && typeof v.planHash === "string" && Array.isArray(v.params);
 const isLocalFrame = (v) => v !== null && typeof v === "object" && !isFrame(v) && typeof v.head === "function" && typeof v.collect === "function";
-const isPreviewable = (v) => isTable(v) || isLocalFrame(v) || isFrame(v);
+const isPreviewable = (v) => isTable(v) || isLocalFrame(v) || isFrame(v) || isCompiled(v) || typeof v === "function";
+const loadChdf = async () => {
+  try { return await import("@chdf/chdf"); }
+  catch (err) {
+    if (fallbackChdfUrl) return await import(fallbackChdfUrl);
+    throw err;
+  }
+};
+const loadChdb = async () => {
+  try { return await import("@chdf/chdf/chdb"); }
+  catch (err) {
+    if (fallbackChdbUrl) return await import(fallbackChdbUrl);
+    throw err;
+  }
+};
 
 let name = wanted;
 let target = wanted ? mod[wanted] : undefined;
 if (!isPreviewable(target)) {
   for (const [k, v] of Object.entries(mod)) {
+    if (k === "parameterOptions") continue;
     if (isPreviewable(v)) { name = k; target = v; break; }
   }
 }
@@ -677,7 +806,7 @@ if (!isPreviewable(target)) {
     symbol: name || "(none)",
     fileName: ${JSON.stringify(filePath)},
     limit,
-    error: "No exported chdf Frame, LocalFrame, or Table found in this file.",
+    error: "No exported chdf Frame, LocalFrame, Table, CompiledQuery, or query factory found in this file.",
   }));
   process.exit(0);
 }
@@ -762,7 +891,30 @@ const extractTable = (table, mode, extra = {}) => {
   };
 };
 
+let conn;
 try {
+  if (typeof target === "function") {
+    if (previewUrl) {
+      const chdfMod = await loadChdf();
+      conn = await chdfMod.connect({ url: previewUrl });
+      target = await target(conn);
+    } else if (catalogPath) {
+      const chdfMod = await loadChdf();
+      const snap = JSON.parse(__readFileSync(catalogPath, "utf8"));
+      target = await target(chdfMod.catalog(snap));
+    } else if (useLocalChdb) {
+      try {
+        const chdbMod = await loadChdb();
+        conn = await chdbMod.connectLocal();
+        target = await target(conn);
+      } catch {
+        target = await target();
+      }
+    } else {
+      target = await target();
+    }
+  }
+
   if (isTable(target)) {
     console.log(JSON.stringify(extractTable(target, "table")));
     process.exit(0);
@@ -772,6 +924,34 @@ try {
     console.log(JSON.stringify(extractTable(table, "local")));
     process.exit(0);
   }
+  if (isCompiled(target)) {
+    const params = serializeParams(target.params);
+    const unbound = serializeUnbound(target.unbound);
+    console.log(JSON.stringify({
+      ok: false,
+      symbol: name,
+      fileName: ${JSON.stringify(filePath)},
+      limit,
+      sql: target.sql,
+      params,
+      ...(unbound.length ? { unbound } : {}),
+      planHash: target.planHash,
+      advisories: [],
+      error: "Exported value is a CompiledQuery (e.g. from insertInto() or sql()), which cannot preview rows.",
+      suggestion: "Use 'Preview SQL' to inspect the compiled statement.",
+    }));
+    process.exit(0);
+  }
+  if (!isFrame(target)) {
+    console.log(JSON.stringify({
+      ok: false,
+      symbol: name || "(none)",
+      fileName: ${JSON.stringify(filePath)},
+      limit,
+      error: "Export did not produce a chdf Frame, LocalFrame, or Table.",
+    }));
+    process.exit(0);
+  }
 
   const compiled = target.sql();
   const advisories = typeof target.advise === "function" ? target.advise().map((a) => ({ code: a.code, message: a.message })) : [];
@@ -779,58 +959,57 @@ try {
   const unbound = serializeUnbound(compiled.unbound);
   const sqlExtra = { sql: compiled.sql, params, ...(unbound.length ? { unbound } : {}), planHash: compiled.planHash, advisories };
 
-  const tryDirect = !previewUrl;
+  const tryDirect = !previewUrl || Boolean(conn);
   if (tryDirect) {
     try {
       const table = await target.head(limit);
-      console.log(JSON.stringify(extractTable(table, "attached", sqlExtra)));
+      console.log(JSON.stringify(extractTable(table, conn ? (previewUrl ? "remote" : "chdb") : "attached", sqlExtra)));
       process.exit(0);
     } catch (err) {
       if (!(err && typeof err === "object" && (err.code === "E-OFFLINE" || err.code === "E-DETACHED"))) throw err;
     }
   }
 
-  let conn;
-  try {
-    if (previewUrl) {
-      const chdfMod = await import("@chdf/chdf");
+  if (previewUrl) {
+    if (!conn) {
+      const chdfMod = await loadChdf();
       conn = await chdfMod.connect({ url: previewUrl });
+    }
+    const table = await conn.attach(target).head(limit);
+    console.log(JSON.stringify(extractTable(table, "remote", sqlExtra)));
+    process.exit(0);
+  }
+  if (useLocalChdb) {
+    try {
+      if (!conn) {
+        const chdbMod = await loadChdb();
+        conn = await chdbMod.connectLocal();
+      }
       const table = await conn.attach(target).head(limit);
-      console.log(JSON.stringify(extractTable(table, "remote", sqlExtra)));
+      console.log(JSON.stringify(extractTable(table, "chdb", sqlExtra)));
+      process.exit(0);
+    } catch (localErr) {
+      console.log(JSON.stringify({
+        ok: false,
+        symbol: name,
+        fileName: ${JSON.stringify(filePath)},
+        limit,
+        ...sqlExtra,
+        error: "Exported Frame is offline and could not execute locally: " + (localErr instanceof Error ? localErr.message : String(localErr)),
+        suggestion: "Attach the frame via connect(), set chdf.previewUrl (or CHDF_URL), or install optional peer dependency chdb.",
+      }));
       process.exit(0);
     }
-    if (useLocalChdb) {
-      try {
-        const chdbMod = await import("@chdf/chdf/chdb");
-        conn = await chdbMod.connectLocal();
-        const table = await conn.attach(target).head(limit);
-        console.log(JSON.stringify(extractTable(table, "chdb", sqlExtra)));
-        process.exit(0);
-      } catch (localErr) {
-        console.log(JSON.stringify({
-          ok: false,
-          symbol: name,
-          fileName: ${JSON.stringify(filePath)},
-          limit,
-          ...sqlExtra,
-          error: "Exported Frame is offline and could not execute locally: " + (localErr instanceof Error ? localErr.message : String(localErr)),
-          suggestion: "Attach the frame via connect(), set chdf.previewUrl (or CHDF_URL), or install optional peer dependency chdb.",
-        }));
-        process.exit(0);
-      }
-    }
-    console.log(JSON.stringify({
-      ok: false,
-      symbol: name,
-      fileName: ${JSON.stringify(filePath)},
-      limit,
-      ...sqlExtra,
-      error: "Exported Frame is offline and needs a ClickHouse connection to preview rows.",
-      suggestion: "Attach the frame via connect(), or configure chdf.previewUrl (or CHDF_URL).",
-    }));
-  } finally {
-    if (conn && typeof conn.disconnect === "function") await conn.disconnect();
   }
+  console.log(JSON.stringify({
+    ok: false,
+    symbol: name,
+    fileName: ${JSON.stringify(filePath)},
+    limit,
+    ...sqlExtra,
+    error: "Exported Frame is offline and needs a ClickHouse connection to preview rows.",
+    suggestion: "Attach the frame via connect(), or configure chdf.previewUrl (or CHDF_URL).",
+  }));
 } catch (err) {
   console.log(JSON.stringify({
     ok: false,
@@ -840,6 +1019,8 @@ try {
     error: err instanceof Error ? err.message : String(err),
     suggestion: err && typeof err === "object" && typeof err.suggestion === "string" ? err.suggestion : undefined,
   }));
+} finally {
+  if (conn && typeof conn.disconnect === "function") await conn.disconnect();
 }
 `;
 

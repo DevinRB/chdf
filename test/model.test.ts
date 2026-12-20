@@ -2575,3 +2575,240 @@ test("§4.3, §5.1, §5.3, L11, S1, S4, S15 [fixture]: live ClickHouse execution
 
   eng.exec(`DROP DATABASE IF EXISTS ${M522_DB}`);
 });
+
+test("L8, L10, L11, S1, S15 [fixture]: (§4.3) model.describe() enrichment, matches/like/ilike WhereOp, governed drill-through select, and dual-clock asof recordedAt (#538)", () => {
+  const M538_DB = "m538_sem_db";
+  eng.exec(`DROP DATABASE IF EXISTS ${M538_DB}`);
+  eng.exec(`CREATE DATABASE ${M538_DB}`);
+  eng.exec(`CREATE TABLE ${M538_DB}.trades (
+    id UInt32,
+    tenant String,
+    sym String,
+    note String,
+    ts DateTime('UTC'),
+    px Float64,
+    qty UInt32
+  ) ENGINE = Memory`);
+  eng.exec(`CREATE TABLE ${M538_DB}.quotes (
+    sym String,
+    ts DateTime('UTC'),
+    recorded_at DateTime('UTC'),
+    bid Float64
+  ) ENGINE = Memory`);
+  eng.load(`${M538_DB}.trades`, [
+    { id: 1, tenant: "t1", sym: "AAPL", note: "Tech-Growth", ts: "2026-01-10 10:00:00", px: 100, qty: 10 },
+    { id: 2, tenant: "t1", sym: "MSFT", note: "cloud-infra", ts: "2026-01-10 11:00:00", px: 200, qty: 5 },
+    { id: 3, tenant: "t2", sym: "AAPL", note: "TECH-VALUE", ts: "2026-01-10 12:00:00", px: 105, qty: 2 },
+  ]);
+  eng.load(`${M538_DB}.quotes`, [
+    { sym: "AAPL", ts: "2026-01-10 09:55:00", recorded_at: "2026-01-10 09:56:00", bid: 99.5 },
+    { sym: "AAPL", ts: "2026-01-10 09:59:00", recorded_at: "2026-01-10 10:05:00", bid: 101.0 },
+    { sym: "MSFT", ts: "2026-01-10 10:50:00", recorded_at: "2026-01-10 10:51:00", bid: 198.0 },
+  ]);
+
+  const tradesRef = tableRef(M538_DB, "trades", {
+    id: t.UInt32,
+    tenant: t.String,
+    sym: t.String,
+    note: t.String,
+    ts: t.DateTime("UTC"),
+    px: t.Float64,
+    qty: t.UInt32,
+  }).withRoles({
+    entityKeys: ["sym"],
+    eventTime: "ts",
+    measures: [
+      ["qty", { kind: "additive" }],
+      ["px", { kind: "snapshot", entityKey: ["sym"] }],
+    ],
+  });
+  const quotesRef = tableRef(M538_DB, "quotes", {
+    sym: t.String,
+    ts: t.DateTime("UTC"),
+    recorded_at: t.DateTime("UTC"),
+    bid: t.Float64,
+  }).withRoles({
+    entityKeys: ["sym"],
+    eventTime: "ts",
+    recordedAt: { column: "recorded_at" },
+  });
+
+  const model = createModel(
+    { [M538_DB]: { trades: tradesRef, quotes: quotesRef } },
+    {
+      [M538_DB]: {
+        trades: {
+          relations: {
+            quote: {
+              kind: "asof",
+              to: "quotes",
+              on: ["sym"],
+              time: ["ts", "ts"],
+              direction: "backward",
+              recordedAt: { right: "recorded_at" },
+            },
+          },
+          dimensions: (r) => ({ sym_lo: r.sym.str.lower() }),
+          measures: (r) => ({
+            total_qty: r.qty.sum(),
+            avg_px: r.px.mean(),
+            notional: { kind: "derived", expr: (m) => m.total_qty.mul(m.avg_px) },
+          }),
+        },
+      },
+    },
+  );
+
+  // 1. Enriched model.describe(): backward-compatible columns[] + columnMeta + measure kind/role
+  const desc = model.describe();
+  const tDesc = desc.tables.find((tb) => tb.table === "trades")!;
+  assert.deepEqual(tDesc.columns, ["id", "tenant", "sym", "note", "ts", "px", "qty"]);
+  assert.ok(tDesc.columnMeta && tDesc.columnMeta.length === 7);
+  const qtyMeta = tDesc.columnMeta.find((c) => c.name === "qty")!;
+  assert.equal(qtyMeta.typeText, "UInt32");
+  assert.equal(qtyMeta.nullable, false);
+  assert.ok(qtyMeta.roles?.includes("measure"));
+  const mTotal = tDesc.measures.find((m) => m.name === "total_qty")!;
+  assert.equal(mTotal.kind, "base");
+  assert.deepEqual(mTotal.role, { kind: "additive" });
+  const mAvg = tDesc.measures.find((m) => m.name === "avg_px")!;
+  assert.equal(mAvg.kind, "base");
+  assert.deepEqual(mAvg.role, { kind: "snapshot", entityKey: ["sym"] });
+  const mNotional = tDesc.measures.find((m) => m.name === "notional")!;
+  assert.equal(mNotional.kind, "derived");
+
+  // Also check catalog-backed describe() surfaces viewKind & rmvSourceView when present
+  const rmvSnap = snapshotOf({
+    serverVersion: "26.8.0",
+    pulledAt: "2026-12-01T00:00:00Z",
+    tables: [
+      { database: "dw", name: "src", engine: "MergeTree", comment: "", sorting_key: "id", primary_key: "id", definition: "CREATE TABLE dw.src (id UInt64) ENGINE = MergeTree ORDER BY id" },
+      { database: "dw", name: "v_src", engine: "View", comment: "", definition: "CREATE VIEW dw.v_src (id UInt64) AS SELECT id FROM dw.src" },
+      { database: "dw", name: "rmv_job", engine: "MaterializedView", comment: "", definition: "CREATE MATERIALIZED VIEW dw.rmv_job REFRESH EVERY 1 HOUR APPEND TO dw.rmv_dst (id UInt64) AS SELECT id FROM dw.src" },
+      { database: "dw", name: "rmv_dst", engine: "MergeTree", comment: "", sorting_key: "id", primary_key: "id", definition: "CREATE TABLE dw.rmv_dst (id UInt64) ENGINE = MergeTree ORDER BY id" },
+    ],
+    columns: [
+      { database: "dw", table: "src", name: "id", ordinal: "1", type: "UInt64", comment: "", sorting: "1", primary: "1", partition: "0", sampling: "0", compressed: "0" },
+      { database: "dw", table: "v_src", name: "id", ordinal: "1", type: "UInt64", comment: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      { database: "dw", table: "rmv_job", name: "id", ordinal: "1", type: "UInt64", comment: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      { database: "dw", table: "rmv_dst", name: "id", ordinal: "1", type: "UInt64", comment: "", sorting: "1", primary: "1", partition: "0", sampling: "0", compressed: "0" },
+    ],
+  });
+  const rmvModel = createModel(catalog(rmvSnap));
+  const rmvDesc = rmvModel.describe();
+  const vDesc = rmvDesc.tables.find((tb) => tb.table === "v_src")!;
+  assert.equal(vDesc.isView, true);
+  assert.equal(vDesc.viewKind, "view");
+  const dstDesc = rmvDesc.tables.find((tb) => tb.table === "rmv_dst")!;
+  assert.equal(dstDesc.rmvSourceView?.view, "rmv_job");
+  assert.equal(dstDesc.rmvSourceView?.cadence, "EVERY 1 HOUR");
+
+  const run = (f: core.Frame<any>) => {
+    const c = f.sql();
+    return eng.query(c.sql, core.wireParams(c));
+  };
+
+  // 2. WhereOp: matches, like, ilike (L8 parameterized + ClickHouse verified)
+  const matchesFrame = fromRequest(model, {
+    from: "trades",
+    where: [{ col: "note", op: "matches", value: "^Tech-" }],
+    by: ["sym"],
+    measures: ["total_qty"],
+  });
+  assert.match(matchesFrame.sql().sql, /match\(/);
+  assert.deepEqual(run(matchesFrame), [{ sym: "AAPL", total_qty: "10" }]);
+
+  const likeFrame = fromRequest(model, {
+    from: "trades",
+    where: [{ col: "note", op: "like", value: "%Growth" }],
+    by: ["sym"],
+    measures: ["total_qty"],
+  });
+  assert.match(likeFrame.sql().sql, /like\(/);
+  assert.deepEqual(run(likeFrame), [{ sym: "AAPL", total_qty: "10" }]);
+
+  const ilikeFrame = fromRequest(model, {
+    from: "trades",
+    where: [{ col: "note", op: "ilike", value: "tech-%" }],
+    by: ["sym"],
+    measures: ["total_qty"],
+  });
+  assert.deepEqual(run(ilikeFrame), [{ sym: "AAPL", total_qty: "12" }]);
+
+  // Non-string column rejects matches/like/ilike cleanly
+  assert.equal(
+    codeOf(() => fromRequest(model, { from: "trades", where: [{ col: "qty", op: "ilike", value: "10%" }], measures: ["total_qty"] })),
+    "E-TYPE",
+  );
+
+  // 3. Governed drill-through detail AnalyticalRequest (`select` without `measures`/`rollup`)
+  const drillPolicy: core.RequestPolicy = {
+    requiredFilters: [{ col: "tenant", op: "eq", value: "t1" }],
+    allowDimensions: ["id", "sym", "sym_lo", "note", "px", "quote.bid"],
+    maxLimit: 10,
+  };
+  const drillFrame = fromRequest(
+    model,
+    {
+      from: "trades",
+      select: ["id", "sym", "sym_lo", "note", "px"],
+      where: [{ col: "note", op: "ilike", value: "%tech%" }],
+      orderBy: ["id"],
+      limit: 5,
+    },
+    drillPolicy,
+  );
+  // RLS requiredFilters restricts to tenant='t1' (excludes id=3 from t2!)
+  assert.deepEqual(run(drillFrame), [
+    { id: "1", sym: "AAPL", sym_lo: "aapl", note: "Tech-Growth", px: "100" },
+  ]);
+
+  // Policy enforcement on drill-through: forbidden column in select, over maxLimit, combining select with measures/by/having
+  assert.equal(
+    codeOf(() => validateRequest(model, { from: "trades", select: ["id", "qty"], limit: 5 }, drillPolicy)),
+    "E-IR",
+  );
+  assert.equal(
+    codeOf(() => validateRequest(model, { from: "trades", select: ["id"], limit: 50 }, drillPolicy)),
+    "E-BUDGET",
+  );
+  assert.equal(
+    codeOf(() => validateRequest(model, { from: "trades", select: ["id"], measures: ["total_qty"] })),
+    "E-IR",
+  );
+  assert.equal(
+    codeOf(() => validateRequest(model, { from: "trades", select: ["id"], by: ["sym"] })),
+    "E-IR",
+  );
+
+  // 4. Dual-clock recordedAt cutoffs on AsofRelationDef + summarize() + fromRequest() + overlay round-trip
+  // At cutoff 10:00:00Z, only the 09:56 quote (bid=99.5) was recorded; the 10:05 late-arriving quote (bid=101.0) is excluded!
+  const earlyRows = run(
+    fromRequest(model, {
+      from: "trades",
+      where: [{ col: "id", op: "eq", value: 1 }],
+      select: ["id", "sym", "quote.bid"],
+      recordedAt: "2026-01-10T10:00:00Z",
+    }),
+  );
+  assert.deepEqual(earlyRows, [{ id: "1", sym: "AAPL", "quote.bid": "99.5" }]);
+
+  // At cutoff 10:10:00Z, the 09:59 quote (recorded at 10:05, bid=101.0) is visible!
+  const lateRows = run(
+    model.db[M538_DB]!["trades"]!.summarize({
+      where: [{ col: "id", op: "eq", value: 1 }],
+      by: ["sym", "quote.bid"],
+      measures: ["total_qty"],
+      recordedAt: { cutoff: "2026-01-10T10:10:00Z" },
+    }),
+  );
+  assert.deepEqual(lateRows, [{ sym: "AAPL", "quote.bid": "101", total_qty: "10" }]);
+
+  // Overlay round-trip preserves asof relation recordedAt metadata
+  const overlay = model.toOverlay();
+  const tradeOverlay = overlay.find((o) => o.table === "trades")!;
+  const quoteRel = tradeOverlay.relations?.find((rel) => rel.name === "quote");
+  assert.deepEqual(quoteRel && "recordedAt" in quoteRel ? quoteRel.recordedAt : undefined, { right: "recorded_at" });
+
+  eng.exec(`DROP DATABASE IF EXISTS ${M538_DB}`);
+});

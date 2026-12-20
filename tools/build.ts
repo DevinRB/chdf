@@ -782,14 +782,17 @@ export declare function snapshotFromSource(
   writeFileSync(
     resolve(DIST, "io.d.ts"),
     `import type {
+  AnyFrame,
   AnyTable,
   CompiledQuery,
   DynamicSchema,
   EndpointSpec,
+  RequestPolicy,
   Schema,
   SchemaOfSpec,
   SchemaSpec,
   SealedEntry,
+  SemanticModel,
   Table,
 } from "./contracts.js";
 
@@ -821,6 +824,7 @@ export interface JsonWriteOptions {
 /** A single JSON Schema object node emitted by \`toJsonSchema()\`. */
 export interface JsonSchemaObject {
   readonly $schema?: string;
+  readonly description?: string;
   readonly type?: string | readonly string[];
   readonly properties?: Readonly<Record<string, JsonSchema>>;
   readonly required?: readonly string[];
@@ -842,14 +846,22 @@ export interface JsonSchemaObject {
 /** JSON Schema node returned for query parameters and result row columns. */
 export type JsonSchema = JsonSchemaObject;
 
-/** Query compilation or sealing descriptor accepted by \`toJsonSchema()\`. */
-export type JsonSchemaInput = CompiledQuery | SealedEntry | EndpointSpec;
+/** Query compilation, sealing, frame, table, or semantic model accepted by \`toJsonSchema()\`. */
+export type JsonSchemaInput =
+  | CompiledQuery
+  | SealedEntry
+  | EndpointSpec
+  | AnyFrame
+  | AnyTable
+  | SemanticModel<any, any>;
 
-/** Options controlling JSON Schema draft, 64-bit integer row encoding, and strictness. */
+/** Options controlling JSON Schema draft, 64-bit integer row encoding, strictness, and SemanticModel policy scoping. */
 export interface JsonSchemaOptions {
   readonly draft?: "2020-12" | "draft-07";
   readonly bigintAsString?: "unsafe" | "always";
   readonly additionalProperties?: boolean;
+  readonly policy?: RequestPolicy;
+  readonly table?: string;
 }
 
 /** Deterministic, deeply frozen JSON Schema pair for a query's parameters and result rows. */

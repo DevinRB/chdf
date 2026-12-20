@@ -70,13 +70,13 @@
       }
     },
     "builtin-bare": {
-      "match": "\\b(ln|exp|sqrt|erf|erfc|round|keys|plus|minus|isNull|notNull|fillNull|jsonPath|tupleAt)(?=\\s*\\()",
+      "match": "\\b(ln|exp|sqrt|erf|erfc|round|floor|ceil|sign|log2|log10|coalesce|greatest|least|keys|plus|minus|lastDayOfMonth|isEndOfMonth|addDays|addWeeks|addMonths|addYears|startOfWeek|startOfMonth|startOfQuarter|startOfYear|endOfQuarter|endOfYear|isNull|notNull|fillNull|jsonPath|tupleAt)(?=\\s*\\()",
       "captures": {
         "1": { "name": "support.function.builtin.chdf" }
       }
     },
     "reduction-call": {
-      "match": "\\b(count|sum|sumOrNull|mean|median|min|max|nunique|std|var|cov|corr|quantile|wavg|first|last|now)(?=\\s*\\()",
+      "match": "\\b(count|sum|sumOrNull|mean|median|min|max|argMax|argMin|nunique|std|var|cov|corr|quantile|wavg|first|last|now)(?=\\s*\\()",
       "captures": {
         "1": { "name": "support.function.aggregate.chdf" }
       }

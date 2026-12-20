@@ -10,6 +10,7 @@ __proto__
 AggregateFunction
 SimpleAggregateFunction
 SummingMergeTree
+VersionedCollapsingMergeTree
 UNKNOWN_QUERY_PARAMETER
 aggregate_functions_null_for_empty
 argMax
