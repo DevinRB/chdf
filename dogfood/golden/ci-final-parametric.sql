@@ -13,4 +13,4 @@ SELECT _chdf_1.`_chdf_a0` AS `top_workflows`, _chdf_1.`_chdf_a1` AS `duration_pc
 -- _chdf_p3 String = "final-rollup"
 -- on the fixture:
 --   top_workflows	duration_pcts	note
---   ci,dogfood	52,65.2	final-rollup
+--   ['ci','dogfood']	[52,65.2]	final-rollup

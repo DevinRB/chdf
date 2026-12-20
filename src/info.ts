@@ -68,7 +68,10 @@ export function stepOrigins(
     case "union": {
       // A column keeps its catalog origin (and declared/observed domain) only when every input shares that origin (§8.1).
       const rest = next.inputs.slice(1).map(originsOf);
-      return new Map([...was].map(([name, from]) => {
+      const allNames = new Set<string>(was.keys());
+      for (const other of rest) for (const name of other.keys()) allNames.add(name);
+      return new Map([...allNames].map((name) => {
+        const from = was.get(name);
         const same = from !== undefined && rest.every((other) => {
           const o = other.get(name);
           return o !== undefined && o.database === from.database && o.table === from.table && o.column === from.column;

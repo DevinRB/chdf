@@ -133,9 +133,9 @@ test("S6, S27 [fixture]: unsupported join key pairs and right-side composites fa
   assert.match(message(() => l.join(r, { on: "d" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "d", which is Decimal\(76, 2\) on the left and Decimal\(9, 4\) on the right/);
   const listed = tableRef("db", "a", { k: t.Array(t.Float64) });
   assert.match(message(() => listed.join(listed, { on: "k" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "k", which is Array\(Float64\) is specified but not implemented yet\. A server joins an array/);
-  // An array, a map or a tuple from the right side of a left join, which the server cannot make NULL (#194).
+  // Array, Map, Tuple, and JSON columns stay non-nullable with ClickHouse empty/type-default values on outer joins (S8, decision 0178).
   const arrays = tableRef("db", "r", { k: t.UInt32, tags: t.Array(t.String), m: t.Map(t.String, t.UInt8) });
-  assert.match(message(() => l.join(arrays, { on: "k", how: "left" }).sql())!, /^E-CAPABILITY: Compiling a left join that carries Array\(String\) from its right side, as the column "tags"/);
+  assert.match(l.join(arrays, { on: "k", how: "left" }).sql().sql, /defaultValueOfTypeName\('Array\(String\)'\).*defaultValueOfTypeName\('Map\(String, UInt8\)'\)/);
   assert.match(l.join(arrays.select("k"), { on: "k", how: "left" }).sql().sql, / ALL LEFT JOIN /);
   assert.match(l.join(arrays, { on: "k" }).sql().sql, / ALL INNER JOIN /);
   // A validation emits a duplicate-count check query on the right side's join keys (W4).
@@ -145,9 +145,15 @@ test("S6, S27 [fixture]: unsupported join key pairs and right-side composites fa
   assert.match(validatedSql.checks[0]!.sql, /GROUP BY _chdf_chk\.`k` HAVING count\(\) > 1 LIMIT 1/);
   // An unsigned integer of 256 bits has no type with a signed one.
   assert.match(message(() => tableRef("db", "a", { k: t.UInt256 }).join(tableRef("db", "b", { k: t.Int8 }), { on: "k" }).sql())!, /^E-CAPABILITY: Compiling a join on the key "k", which is UInt256 on the left and Int8 on the right/);
-  // J4 full join refusals: left-side Array/Map, Int64+Float64 key, knownAt: "later".
-  assert.match(message(() => arrays.join(l, { on: "k", how: "full" }).sql())!, /^E-CAPABILITY: Compiling a full join that carries Array\(String\) from its left side/);
-  assert.match(message(() => l.join(arrays, { on: "k", how: "full" }).sql())!, /^E-CAPABILITY: Compiling a full join that carries Array\(String\) from its right side/);
+  // J4 full join: Array/Map/Tuple/JSON succeed with empty defaults; opaque stays refused; Int64+Float64 key and knownAt: "later" stay refused.
+  assert.match(arrays.join(l, { on: "k", how: "full" }).sql().sql, /defaultValueOfTypeName\('Array\(String\)'\)/);
+  assert.match(l.join(arrays, { on: "k", how: "full" }).sql().sql, /defaultValueOfTypeName\('Array\(String\)'\)/);
+  const opaqueSide = tableRef("db", "op", { k: t.UInt32, state: t.opaque("AggregateFunction(uniq, String)") });
+  assert.match(message(() => l.join(opaqueSide, { on: "k", how: "left" }).sql())!, /^E-CAPABILITY: Compiling a left join that carries AggregateFunction\(uniq, String\) from its right side/);
+  assert.match(message(() => opaqueSide.join(l, { on: "k", how: "full" }).sql())!, /^E-CAPABILITY: Compiling a full join that carries AggregateFunction\(uniq, String\) from its left side/);
+  const opaqueAsofL = tableRef("db", "ol", { k: t.UInt32, ts: t.DateTime("UTC") });
+  const opaqueAsofR = tableRef("db", "oa", { k: t.UInt32, ts: t.DateTime("UTC"), state: t.opaque("AggregateFunction(uniq, String)") });
+  assert.match(message(() => opaqueAsofL.asofJoin(opaqueAsofR, { on: "k", time: ["ts", "ts"], tieBreak: "unique" }).sql())!, /^E-CAPABILITY: Compiling a left as-of join that carries AggregateFunction\(uniq, String\)/);
   assert.match(message(() => tableRef("db", "a", { k: t.Int64 }).join(tableRef("db", "b", { k: t.Float64 }), { on: "k", how: "full" }).sql())!, /^E-CAPABILITY: .*full join/);
   assert.match(message(() => l.join(r, { on: "k", how: "full", knownAt: "later" }).sql())!, /^E-ROLE: /);
 });

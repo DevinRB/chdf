@@ -311,6 +311,7 @@ compiles  Resampled.agg
 compiles  Frame.c
 compiles  Frame.col
 compiles  Frame.filter
+compiles  Frame.qualify
 compiles  Frame.select
 compiles  Frame.drop
 compiles  Frame.rename
@@ -332,6 +333,8 @@ compiles  Frame.semiJoin
 compiles  Frame.antiJoin
 compiles  Frame.asofJoin
 compiles  Frame.union
+compiles  Frame.unionByName
+compiles  Frame.dedup
 compiles  Frame.latestBy
 compiles  Frame.explode
 compiles  Frame.pipe
@@ -430,6 +433,7 @@ built     exact.var
 built     exact.std
 built     exact.cov
 built     LocalFrame.filter
+built     LocalFrame.qualify
 built     LocalFrame.select
 built     LocalFrame.drop
 built     LocalFrame.rename
@@ -452,6 +456,8 @@ built     LocalFrame.join
 built     LocalFrame.leftJoin
 built     LocalFrame.asofJoin
 built     LocalFrame.union
+built     LocalFrame.unionByName
+built     LocalFrame.dedup
 built     LocalFrame.latestBy
 built     LocalFrame.expect
 built     LocalFrame.pipe

@@ -162,6 +162,8 @@ quota_key
 # ClickHouse Arrow compression settings cited in spec/spec.md §9.2 (decision 0174).
 output_format_arrow_compression_method
 lz4_frame
+# ClickHouse lowering functions cited in spec/spec.md S8 (decision 0178).
+defaultValueOfTypeName
 
 # ClickHouse lowering functions cited in spec/spec.md §5.1 (decision 0173).
 dateTrunc

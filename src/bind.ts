@@ -1583,11 +1583,11 @@ class Binder {
           }
         }
         this.#checkKeySchemes(factsOf(frame), factsOf(right), node.on, "Join");
-        // The server makes no array, map, tuple or JSON NULL where no row met it: what S8 gives one waits for the owner (#194).
-        const heldRight = (node.how === "left" || node.how === "full") && right.cols.find((col) => !node.on.includes(col.name) && /^(array|map|tuple|json|opaque)$/.test(col.rt.kind));
-        if (heldRight) notYet(`Compiling a ${node.how} join that carries ${heldRight.rt.text} from its right side, as the column ${JSON.stringify(heldRight.name)}`, "Select only the right-side columns needed, or use an inner join: ClickHouse cannot make Array, Map, Tuple, or JSON columns Nullable on unmatched rows (S8, https://github.com/DevinRB/chdf/issues/194).");
-        const heldLeft = node.how === "full" && frame.cols.find((col) => !node.on.includes(col.name) && /^(array|map|tuple|json|opaque)$/.test(col.rt.kind));
-        if (heldLeft) notYet(`Compiling a full join that carries ${heldLeft.rt.text} from its left side, as the column ${JSON.stringify(heldLeft.name)}`, "Select only the left-side columns needed, or use an inner join: ClickHouse cannot make Array, Map, Tuple, or JSON columns Nullable on unmatched rows (S8, https://github.com/DevinRB/chdf/issues/194).");
+        // Opaque columns have no known empty default or JS value representation; Array/Map/Tuple/JSON stay non-nullable with ClickHouse empty defaults (S8, decision 0178).
+        const heldRight = (node.how === "left" || node.how === "full") && right.cols.find((col) => !node.on.includes(col.name) && col.rt.kind === "opaque");
+        if (heldRight) notYet(`Compiling a ${node.how} join that carries ${heldRight.rt.text} from its right side, as the column ${JSON.stringify(heldRight.name)}`, "Select only the right-side columns needed, or use an inner join: opaque types have no known empty default for unmatched outer-join rows (S8, decision 0178).");
+        const heldLeft = node.how === "full" && frame.cols.find((col) => !node.on.includes(col.name) && col.rt.kind === "opaque");
+        if (heldLeft) notYet(`Compiling a full join that carries ${heldLeft.rt.text} from its left side, as the column ${JSON.stringify(heldLeft.name)}`, "Select only the left-side columns needed, or use an inner join: opaque types have no known empty default for unmatched outer-join rows (S8, decision 0178).");
         // An inner, left or full join whose right side has no uniqueness evidence for its keys is advised so (S7): an expect of 1:1 or m:1,
         // a validation, or what the right side proves or its roles say (§8.4). A semi or an anti join repeats no row (decision 0051).
         if (this.#advice && (node.how === "inner" || node.how === "left" || node.how === "full") && node.expect !== "1:1" && node.expect !== "m:1" && !node.validate && !meets(node, proofOf(right), factsOf(right))) {
@@ -1702,8 +1702,8 @@ class Binder {
           if (typeof meanwhile === "string") notYet(`Compiling an as-of join on the key ${JSON.stringify(key)}, which is ${mine.text === theirs.text ? mine.text : `${mine.text} on the left and ${theirs.text} on the right`}`, meanwhile);
         }
         this.#checkKeySchemes(factsOf(frame), factsOf(right), node.on, "Asof join");
-        const held = node.how === "left" && right.cols.find((col) => !node.on.includes(col.name) && /^(array|map|tuple|json|opaque)$/.test(col.rt.kind));
-        if (held) notYet(`Compiling a left as-of join that carries ${held.rt.text} from its right side, as the column ${JSON.stringify(held.name)}`, "Select only the right-side columns needed, or use an inner join: ClickHouse cannot make Array, Map, Tuple, or JSON columns Nullable on unmatched rows (S8, https://github.com/DevinRB/chdf/issues/194).");
+        const held = node.how === "left" && right.cols.find((col) => !node.on.includes(col.name) && col.rt.kind === "opaque");
+        if (held) notYet(`Compiling a left as-of join that carries ${held.rt.text} from its right side, as the column ${JSON.stringify(held.name)}`, "Select only the right-side columns needed, or use an inner join: opaque types have no known empty default for unmatched outer-join rows (S8, decision 0178).");
         if (node.tieBreak !== "unique" && !asofPicksUnique(node, proofOf(right), factsOf(right))) {
           this.fallbackTieBreak.add(node);
           if (this.#advice) {
@@ -1765,10 +1765,16 @@ class Binder {
       case "union": {
         const inputsPlace = stepPlace(nodePlace, "inputs");
         const others = node.inputs.slice(1).map((inp, i) => this.frame(inp, stepPlace(inputsPlace, i + 1)));
-        const made = frame.union(...others);
+        const made = node.byName
+          ? others.length === 1 && node.allowMissing === false
+            ? frame.unionByName(others[0]!, { allowMissing: false })
+            : node.allowMissing === false
+              ? frame.unionByName(...others, { allowMissing: false })
+              : frame.unionByName(...others)
+          : frame.union(...others);
         if (this.#advice) {
           const branches = [frame, ...others];
-          for (const col of frame.cols) {
+          for (const col of made.cols) {
             const schemes = new Set<string>();
             let hasUnbranded = false;
             for (const branch of branches) {

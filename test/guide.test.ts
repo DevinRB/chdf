@@ -35,13 +35,13 @@ const under = (heading: string): string[] => {
  * Tracks both the standalone `chdf/guide` bundle and its incremental cost when imported alongside core `chdf`.
  * Re-measure with `npm run guide -- --size` when intentional DSL growth exceeds TOLERANCE.
  */
-const MEASURED = { chars: 75_420, gzip: 24_579, entry: 33_661, besideCore: 33_443 };
+const MEASURED = { chars: 83_439, gzip: 26_778, entry: 36_429, besideCore: 36_241 };
 const TOLERANCE = 0.1;
 
 test("§3.2: guide() documents every verb in verbs.json with schema, order, explanation, and role effects", () => {
   const { verbs, propagation } = file<VerbsFile>("verbs.json");
   const docsFile = file<DocsFile>("docs.json");
-  assert.equal(verbs.length, 26);
+  assert.equal(verbs.length, 29);
   const section = under("Verbs");
   for (const verb of verbs) {
     const line = section.find((l) => l.startsWith(`${verb.name}: `));

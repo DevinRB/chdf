@@ -28,7 +28,7 @@ import { NO_PROOF, ledgerOf, meets, prove, refusedNode, type Proof } from "./evi
 import { FRAME_BRAND, isFrame as isFrameBrand, localSubquery, registerFrameData, registerFramePinned, subqueryFrame } from "./semantics.ts";
 import { ROOT_PLACE, placePath, quote, rawQuerySourceKey, sourceKey, stepPlace, userName, type Col, type Compiled, type Place } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
-import { ANY, castOneSide, comparable, fullKeyType, isNumeric, laterClockType, nullable, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
+import { ANY, castOneSide, comparable, fullKeyType, isNumeric, laterClockType, nullable, outerRt, resolveUnionSchema, t, tzName, type RType, type TypeSpecImpl } from "./types.ts";
 import { canonical, duration, fixedDuration } from "./value.ts";
 
 /** Cross-realm Frame brand guard using `Symbol.for("chdf.frame")` alongside `instanceof Fr`. */
@@ -549,6 +549,11 @@ export class Fr {
     });
   }
 
+  /** Filter rows using window (or mixed row/window) predicates without manual staging (sugar for `filter`, decisions 0139, 0178). */
+  qualify(...predicates: unknown[]): Fr {
+    return this.filter(...predicates);
+  }
+
   select(...args: unknown[]): Fr {
     return this.#atVerb(() => {
       if (typeof args[0] === "function") {
@@ -848,13 +853,13 @@ export class Fr {
     if (typeof rightSuffix !== "string" || illFormed(rightSuffix)) return fail("E-TYPE", "Join suffix must be a valid UTF-8 string.");
     const leftCols = how === "full"
       ? this.cols.map((c) => {
-          if (!on.includes(c.name)) return { name: c.name, rt: nullable(c.rt) };
+          if (!on.includes(c.name)) return { name: c.name, rt: outerRt(c.rt) };
           const rCol = right.cols.find((r) => r.name === c.name)!;
           const merged = fullKeyType(c.rt, rCol.rt);
           return { name: c.name, rt: typeof merged === "string" ? nullable(c.rt, c.rt.nullable || rCol.rt.nullable) : merged };
         })
       : this.cols;
-    const added = how === "semi" || how === "anti" ? [] : right.cols.filter((c) => !on.includes(c.name)).map((c) => ({ name: c.name in this.c ? c.name + rightSuffix : c.name, rt: how === "left" || how === "full" ? nullable(c.rt) : c.rt }));
+    const added = how === "semi" || how === "anti" ? [] : right.cols.filter((c) => !on.includes(c.name)).map((c) => ({ name: c.name in this.c ? c.name + rightSuffix : c.name, rt: how === "left" || how === "full" ? outerRt(c.rt) : c.rt }));
     return { other: right, on: Object.freeze(on), how, rightSuffix, cols: how === "full" || added.length ? [...leftCols, ...added] : this.cols };
   }
 
@@ -1136,6 +1141,43 @@ export class Fr {
         if (!(other instanceof Fr) || other.cols.length !== this.cols.length || !this.cols.every(same)) fail("E-TYPE", "union() requires frames with matching schemas (same column names, types, and nullability).");
       }
       return this.#make({ kind: "union", inputs: Object.freeze([this.node, ...(others as Fr[]).map((other) => other.node)]) }, this.cols, others as Fr[]);
+    });
+  }
+
+  /** Schema-widening `UNION ALL` aligning columns by name in first-seen order (`allowMissing` defaults to `true`, decision 0178). */
+  unionByName(...args: readonly unknown[]): Fr {
+    return this.#atVerb(() => {
+      let allowMissing = true;
+      let rest = args;
+      if (args.length > 0) {
+        const last = args[args.length - 1];
+        if (last !== null && typeof last === "object" && !Array.isArray(last) && !(last instanceof Fr)) {
+          const opts = given(last, "unionByName", "allowMissing");
+          if (opts["allowMissing"] !== undefined) allowMissing = choice(opts["allowMissing"], "allowMissing", ...FLAGS) as boolean;
+          rest = args.slice(0, -1);
+        }
+      }
+      if (!rest.length) return this;
+      for (const other of rest) {
+        if (!(other instanceof Fr)) fail("E-TYPE", "unionByName() takes frames.");
+      }
+      const others = rest as Fr[];
+      const cols = resolveUnionSchema([this, ...others].map((f) => f.cols), allowMissing);
+      const node: PlanNode = {
+        kind: "union",
+        inputs: Object.freeze([this.node, ...others.map((other) => other.node)]),
+        byName: true,
+        ...(allowMissing ? {} : { allowMissing: false }),
+      };
+      return this.#make(node, cols, others);
+    });
+  }
+
+  /** Deduplicate rows keeping one whole row per key group (sugar for `limitBy(1, { by: keys })`, S10, decision 0178). */
+  dedup(keys: unknown): Fr {
+    return this.#atVerb(() => {
+      const names = this.#names(keys, "dedup", 1);
+      return this.limitBy(1, { by: names });
     });
   }
 
@@ -1719,7 +1761,7 @@ strict(Fr.prototype, {
   leftJoin: "2 on where suffix nullsEqual expect validate knownAt recordedAt",
   semiJoin: "2 on where nullsEqual expect validate",
   antiJoin: "2 on where nullsEqual expect validate",
-  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix", latestBy: "1 key orderBy", explode: "2 as outer", pipe: 1, final: 0, tap: 1,
+  asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix", dedup: 1, latestBy: "1 key orderBy", explode: "2 as outer", pipe: 1, final: 0, tap: 1,
   untyped: 0, typed: 0, cached: "2 quantize", bind: 1, expect: "2 check assume", withRoles: 1, checkCausal: "1 asOf recordedAsOf granularity vintagePolicy allowLookahead", sql: "1 codec now rewrites", insertInto: "2 columns codec now rewrites settings", toIR: 0, advise: 0, roles: 0, ledger: 0, info: 0,
   collect: `1 ${EXEC_OPTS} maxRows`, head: `2 ${EXEC_OPTS}`, show: `2 ${EXEC_OPTS}`, one: `1 ${EXEC_OPTS}`, maybeOne: `1 ${EXEC_OPTS}`, scalar: `2 ${EXEC_OPTS} strict`,
   stream: `1 ${EXEC_OPTS}`, toArrow: `1 ${EXEC_OPTS}`, schema: `1 ${EXEC_OPTS}`, estimate: `1 ${EXEC_OPTS}`,

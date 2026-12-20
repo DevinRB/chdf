@@ -332,7 +332,14 @@ export const TABLES: readonly Record<string, Shape>[] = [
         if (hasLeft === hasCutoff) refuse("asofJoin recordedAt must specify either left or cutoff, not both");
       }),
     }, (made: { tieBreak: string | unknown[] }) => void some(made.tieBreak, "asofJoin tieBreak")),
-    union: shape({ inputs: { l: 0 } }, undefined, (made: { inputs: unknown[] }) => void (made.inputs.length < 2 && refuse("union requires at least two inputs"))),
+    union: shape(
+      { inputs: { l: 0 } },
+      { byName: among(true), allowMissing: flag },
+      (made: { inputs: unknown[]; byName?: true; allowMissing?: boolean }) => {
+        if (made.inputs.length < 2) refuse("union requires at least two inputs");
+        if (made.allowMissing !== undefined && !made.byName) refuse("union allowMissing requires byName: true");
+      },
+    ),
     latestBy: shape({ source: 0, key: { l: 1 }, orderBy: order }, undefined, (made: { key: unknown[]; orderBy: unknown[] }) => void (some(made.key, "latestBy key"), some(made.orderBy, "latestBy orderBy"))),
     explode: shape({ source: 0, column: id, as: name, outer: flag }),
     annotate: shape({ source: 0, roles: ROLES }),

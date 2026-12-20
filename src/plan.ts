@@ -71,7 +71,7 @@ export type PlanNode =
         | { readonly right: string; readonly cutoff: Node; readonly allowExact: boolean };
       readonly rightSuffix: string;
     }
-  | { readonly kind: "union"; readonly inputs: readonly PlanNode[] }
+  | { readonly kind: "union"; readonly inputs: readonly PlanNode[]; readonly byName?: true; readonly allowMissing?: boolean }
   | { readonly kind: "latestBy"; readonly source: PlanNode; readonly key: readonly Node[]; readonly orderBy: readonly SortKey[] }
   | { readonly kind: "explode"; readonly source: PlanNode; readonly column: string; readonly as: string; readonly outer: boolean }
   | { readonly kind: "annotate"; readonly source: PlanNode; readonly roles: Roles }

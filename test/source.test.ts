@@ -656,3 +656,25 @@ test("L11 [fixture]: toSource/parseSource and spec/source.ebnf round-trip groupA
   assert.equal(roundTrip(q.toIR(), SAFE), undefined);
   assert.equal(toSource(parseSource(src, SAFE)), src);
 });
+
+test("§5.1, §5.2, §5.4 [fixture]: toSource/parseSource, loadPlan, and spec/source.ebnf round-trip unionByName(), dedup(), and qualify() (#533, decision 0178)", () => {
+  const a = tableRef("market", "u533_a", { id: t.Int32, s: t.String });
+  const b = tableRef("market", "u533_b", { s: t.Nullable(t.String), id: t.Int64 });
+  const q1 = a.unionByName(b).dedup("id").qualify((r) => r.id.gt(0));
+  const src1 = toSource(q1.toIR());
+  assert.ok(src1.includes(".unionByName("), src1);
+  assert.ok(grammarReads(src1), `spec/source.ebnf rejected:\n${src1}`);
+  assert.equal(roundTrip(q1.toIR(), SAFE), undefined);
+  assert.equal(toSource(parseSource(src1, SAFE)), src1);
+
+  const q2 = a.unionByName(b, { allowMissing: false });
+  const src2 = toSource(q2.toIR());
+  assert.ok(src2.includes("allowMissing: false"), src2);
+  assert.ok(grammarReads(src2), `spec/source.ebnf rejected:\n${src2}`);
+  assert.equal(roundTrip(q2.toIR(), SAFE), undefined);
+  assert.equal(toSource(parseSource(src2, SAFE)), src2);
+
+  // loadPlan rejects allowMissing without byName: true
+  assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, u533_a).unionByName()", SAFE)), "E-IR");
+  assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, u533_a).unionByName(scan(market, u533_b), badOpt: true)", SAFE)), "E-IR");
+});

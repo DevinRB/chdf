@@ -33,6 +33,7 @@ step           = "filter", ws, values
                | "explode", ws, "(", ws, name, { ws, ",", ws, option }, ws, ")"
                | ( "withRoles" | "expect" ), ws, one
                | "union", ws, "(", ws, [ plan, { ws, ",", ws, plan } ], ws, ")"
+               | "unionByName", ws, "(", ws, plan, { ws, ",", ws, plan }, [ ws, ",", ws, "allowMissing", ws, ":", ws, ( "true" | "false" ) ], ws, ")"
                | ( "join" | "asofJoin" ), ws, "(", ws, plan, { ws, ",", ws, option }, ws, ")" ;
 (* A grouping is finished by agg: a bucket, keys, and dropping the NULL keys, in that order as toSource writes them. *)
 grouping       = ( "resample", ws, named | "groupBy", ws, named | dropnull ),

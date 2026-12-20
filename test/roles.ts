@@ -70,7 +70,7 @@ const STEP_DURATION: Readonly<Record<BucketStep, Duration>> = {
 };
 
 export type Step =
-  | { readonly verb: "filter"; readonly on: string; readonly hold: Hold }
+  | { readonly verb: "filter" | "qualify"; readonly on: string; readonly hold: Hold }
   | { readonly verb: "select"; readonly names: readonly string[] }
   | { readonly verb: "selectAs" | "assign"; readonly exprs: readonly (readonly [string, Value])[] }
   | { readonly verb: "explode"; readonly column: string; readonly as?: string; readonly outer?: boolean }
@@ -78,7 +78,7 @@ export type Step =
   | { readonly verb: "rename"; readonly pairs: readonly (readonly [string, string])[] }
   | { readonly verb: "sortBy"; readonly by: string }
   | { readonly verb: "final" | "limit" | "distinct" | "nanToNull" | "tap" | "untyped" | "typed" | "cached" | "bind" }
-  | { readonly verb: "limitBy"; readonly by: readonly string[] }
+  | { readonly verb: "limitBy" | "dedup"; readonly by: readonly string[] }
   | { readonly verb: "last"; readonly on?: string }
   | { readonly verb: "distinctValues"; readonly column: string; readonly dropNull: boolean }
   | { readonly verb: "valueCounts"; readonly column: string }
@@ -87,7 +87,7 @@ export type Step =
   | { readonly verb: "resample"; readonly on: string; readonly every: BucketStep; readonly label: "left" | "right"; readonly by: readonly string[]; readonly measures: readonly Reduction[] }
   | { readonly verb: "join"; readonly how: "inner" | "left" | "full" | "semi" | "anti"; readonly expect: "1:1" | "m:1" | "1:m" | "m:m"; readonly on: readonly string[]; readonly suffix: string; readonly knownAt?: true; readonly recordedAt?: true }
   | { readonly verb: "asofJoin"; readonly how: "left" | "inner"; readonly on: readonly string[]; readonly suffix: string; readonly time?: readonly [string, string]; readonly direction?: "backward" | "forward"; readonly recordedAt?: readonly [string, string] }
-  | { readonly verb: "union"; readonly others: readonly Roles[] }
+  | { readonly verb: "union" | "unionByName"; readonly others: readonly Roles[] }
   | { readonly verb: "latestBy"; readonly key: readonly string[]; readonly orderBy: readonly string[] }
   | { readonly verb: "pipe"; readonly inner: Step }
   | { readonly verb: "withRoles"; readonly roles: Roles }
@@ -148,6 +148,7 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
   const f = frame as any;
   switch (step.verb) {
     case "filter": return f.filter((r: Row) => criterion(r, step.on, step.hold));
+    case "qualify": return f.qualify((r: Row) => criterion(r, step.on, step.hold));
     case "select": return f.select(...step.names);
     case "selectAs": return f.select((r: Row) => record(r, step.exprs));
     case "assign": return f.assign((r: Row) => record(r, step.exprs));
@@ -158,6 +159,7 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
     case "final": return f.final();
     case "limit": return f.limit(3);
     case "limitBy": return f.limitBy(2, { by: step.by });
+    case "dedup": return f.dedup(step.by);
     case "distinct": return f.distinct();
     case "nanToNull": return f.nanToNull();
     case "tap": return f.tap(() => {});
@@ -175,6 +177,7 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
     case "asofJoin": return f.asofJoin(quotes, { on: step.on, time: step.time ?? ["ts", "ts"], ...(step.direction ? { direction: step.direction } : {}), ...(step.recordedAt ? { recordedAt: step.recordedAt } : {}), how: step.how, tieBreak: "unique", suffix: step.suffix });
     // The other inputs are the first table again, with the columns this frame has, and roles of their own.
     case "union": return f.union(...step.others.map((roles) => (Object.keys(roles).length ? (base as any).withRoles(roles) : base)));
+    case "unionByName": return f.unionByName(...step.others.map((roles) => (Object.keys(roles).length ? (base as any).withRoles(roles) : base)));
     case "latestBy": return f.latestBy({ key: step.key, orderBy: step.orderBy });
     case "pipe": return f.pipe((inner: Fr) => apply(inner, step.inner, quotes, base));
     case "withRoles": return f.withRoles(step.roles);
@@ -689,7 +692,8 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
   const eventTime = m.claims.find((claim) => claim.role === "eventTime")?.names[0];
   switch (step.verb) {
     // Kept for columns that remain. A filter that holds `knownAt`/`recordedAt` (without bucket offset) to an instant is remembered for `latestBy`.
-    case "filter": {
+    case "filter":
+    case "qualify": {
       const nextBounded = new Set(m.boundedCols);
       if (BOUNDING.includes(step.hold)) nextBounded.add(step.on);
       return next(
@@ -753,6 +757,7 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
     // A limit lets a row go as rows arrive, of whatever event time.
     case "limit":
     case "limitBy":
+    case "dedup":
       return losing(m, (claim) => ARRIVING.includes(claim.role));
     // A row of the result stands for every row equal to it: a column that added up no longer does. A level and a ratio are what they were.
     case "distinct":
@@ -794,7 +799,8 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
     case "valueCounts":
       return chain(m, [{ verb: "selectAs", exprs: [["value", { c: step.column }]] }, { verb: "groupBy", keys: ["value"], measures: [{ name: "count", kernel: "count", of: { twice: "value" } }] }, { verb: "sortBy", by: "count" }], kinds, right, base);
     case "join": case "asofJoin": return joined(m, right, step, columns);
-    case "union": {
+    case "union":
+    case "unionByName": {
       const others: Model[] = [];
       for (const roles of step.others) {
         const other = Object.keys(roles).length ? declared(base, roles) : { model: base };
@@ -921,9 +927,9 @@ export function drawRoles(next: () => number, columns: Columns, plenty = 1): Tab
 
 /** The rows of spec/data/verbs.json a step of this file exercises, by the verb a step is. */
 export const ROW_OF: Readonly<Record<Step["verb"], string>> = {
-  filter: "filter", select: "select", selectAs: "select", assign: "assign", explode: "explode", drop: "drop", rename: "rename", sortBy: "sortBy", final: "final", limit: "limit", limitBy: "limitBy", distinct: "distinct",
+  filter: "filter", qualify: "qualify", select: "select", selectAs: "select", assign: "assign", explode: "explode", drop: "drop", rename: "rename", sortBy: "sortBy", final: "final", limit: "limit", limitBy: "limitBy", dedup: "dedup", distinct: "distinct",
   nanToNull: "nanToNull", tap: "tap", untyped: "untyped", typed: "typed", cached: "cached", bind: "bind", last: "last", distinctValues: "distinctValues", valueCounts: "valueCounts",
-  groupBy: "groupBy().agg()", agg: "agg", resample: "resample().agg()", join: "join", asofJoin: "asofJoin", union: "union", latestBy: "latestBy", pipe: "pipe(fn)", withRoles: "withRoles", expect: "expect",
+  groupBy: "groupBy().agg()", agg: "agg", resample: "resample().agg()", join: "join", asofJoin: "asofJoin", union: "union", unionByName: "unionByName", latestBy: "latestBy", pipe: "pipe(fn)", withRoles: "withRoles", expect: "expect",
 };
 
 /**
@@ -1013,8 +1019,8 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       if (gk === "argMax" || gk === "argMin") return { name, kernel: gk, of, by: column(scalars), ...(next() < 0.15 ? { where: true as const } : {}) };
       return { name, kernel: gk, of, ...extra };
     });
-  const verbs: Step["verb"][] = ["select", "selectAs", "assign", "drop", "rename", "sortBy", "limit", "limitBy", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union", "tap"];
-  if (scalars.length) verbs.push("filter");
+  const verbs: Step["verb"][] = ["select", "selectAs", "assign", "drop", "rename", "sortBy", "limit", "limitBy", "dedup", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union", "unionByName", "tap"];
+  if (scalars.length) verbs.push("filter", "qualify");
   if (arrays.length) verbs.push("explode", "explode");
   if (times.length) verbs.push("last", "resample", "resample");
   // Where there is a `knownAt` or `recordedAt`, more filters: one may hold it.
@@ -1027,7 +1033,8 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
   const recorded = model.claims.find((claim) => claim.role === "recordedAt")?.names[0];
   switch (verb) {
     // The `knownAt`/`recordedAt` column often, where there is one: a filter holds it to an instant, or does not.
-    case "filter": {
+    case "filter":
+    case "qualify": {
       const clockTarget = !plain && known !== undefined && kinds.has(known) && recorded !== undefined && kinds.has(recorded)
         ? next() < 0.5 ? known : recorded
         : !plain && known !== undefined && kinds.has(known)
@@ -1095,7 +1102,8 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
         measures: reductions(),
       };
     }
-    case "limitBy": return { verb, by: some(names, 2) };
+    case "limitBy":
+    case "dedup": return { verb, by: some(names, 2) };
     case "join": return { verb, how: pick(arrays.length ? (known !== undefined ? (["inner", "left", "inner", "left", "semi", "anti"] as const) : (["inner", "left", "semi", "anti"] as const)) : (known !== undefined ? (["inner", "left", "inner", "left", "full", "semi", "anti"] as const) : (["inner", "left", "full", "semi", "anti"] as const))), expect: pick(["1:1", "m:1", "1:m", "m:m"] as const), on: next() < 0.5 ? ["sym"] : ["sym", "ts"], suffix: "_q", ...(next() < (known !== undefined ? 0.85 : 0.25) ? { knownAt: true as const } : {}), ...(next() < (recorded !== undefined ? 0.45 : 0.15) ? { recordedAt: true as const } : {}) };
     case "asofJoin": {
       const timePairs = known !== undefined ? ([known, pick(["ts", "t2"])] as const) : undefined;
@@ -1110,7 +1118,8 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       };
     }
     // The other inputs: the table as it is, the table with its revisions folded, and the table with roles of its own.
-    case "union": return { verb, others: Array.from({ length: 1 + Math.floor(next() * 2) }, () => (next() < 0.25 ? {} : !plain && known !== undefined && next() < 0.25 ? { knownAt: { column: known, collapsed: true as const } } : !plain && recorded !== undefined && next() < 0.25 ? { recordedAt: { column: recorded, collapsed: true as const } } : drawDeclared(next, kinds, model, 0.5, plain))) };
+    case "union":
+    case "unionByName": return { verb, others: Array.from({ length: 1 + Math.floor(next() * 2) }, () => (next() < 0.25 ? {} : !plain && known !== undefined && next() < 0.25 ? { knownAt: { column: known, collapsed: true as const } } : !plain && recorded !== undefined && next() < 0.25 ? { recordedAt: { column: recorded, collapsed: true as const } } : drawDeclared(next, kinds, model, 0.5, plain))) };
     case "latestBy": return { verb, key: some(names, 2), orderBy: some(names, 2) };
     case "pipe": return { verb, inner: drawStep(next, kinds, model, fresh, true, prefer, plain) };
     case "withRoles": return { verb, roles: drawDeclared(next, kinds, model, 1, plain) };

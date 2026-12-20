@@ -113,6 +113,7 @@ import {
   powerType,
   quotientType,
   quoteLabel,
+  resolveUnionSchema,
   t,
   temporalCastRefusal,
   tzName,
@@ -184,7 +185,7 @@ const RANKED_KERNELS = /* @__PURE__ */ new Set([
 const unsupported = (detail: string): never =>
   fail(
     "E-UNSUPPORTED-LOCAL",
-    `${detail} Local execution covers filter, select, drop, rename, assign, explode, distinct, distinctValues, valueCounts, nanToNull, last, sortBy, limit, limitBy, head, show, union, latestBy, pipe, tap, untyped, typed, info, describe, expect (unique/notNull/between/matches), agg, groupBy().agg(), resample().agg(), over/cum/roll/shift windows, ewm, all 78 core built-ins, map.at, relativeTime (with explicit { now }), join/leftJoin (inner, left, full, semi, anti, where), and asofJoin.`,
+    `${detail} Local execution covers filter, qualify, select, drop, rename, assign, explode, distinct, distinctValues, valueCounts, nanToNull, last, sortBy, limit, limitBy, dedup, head, show, union, unionByName, latestBy, pipe, tap, untyped, typed, info, describe, expect (unique/notNull/between/matches), agg, groupBy().agg(), resample().agg(), over/cum/roll/shift windows, ewm, all 78 core built-ins, map.at, relativeTime (with explicit { now }), join/leftJoin (inner, left, full, semi, anti, where), and asofJoin.`,
     { suggestion: "Run this operation on the server instead of toLocal()." },
   );
 
@@ -2809,7 +2810,7 @@ type LocalStep =
   | { readonly kind: "sort"; readonly keys: readonly SortKey[] }
   | { readonly kind: "limit"; readonly count: number; readonly offset: number }
   | { readonly kind: "limitBy"; readonly by: readonly string[]; readonly count: number; readonly offset: number }
-  | { readonly kind: "union"; readonly others: readonly LocalFrameImpl[] }
+  | { readonly kind: "union"; readonly others: readonly LocalFrameImpl[]; readonly byName?: true; readonly allowMissing?: boolean; readonly outCols?: readonly LocalCol[] }
   | { readonly kind: "latestBy"; readonly key: readonly string[]; readonly orderBy: readonly SortKey[] }
   | {
       readonly kind: "agg";
@@ -2889,8 +2890,17 @@ function defaultValueForDtype(d: ChDtype): unknown {
   }
 }
 
-function makeNullableLocalCol(col: LocalCol, name: string): LocalCol {
-  if (col.info.dtype.kind === "nullable" || isCompositeBase(col.base)) {
+const isNonScalarOuterBase = (base: ChDtype): boolean => isCompositeBase(base) || base.kind === "json";
+
+function outerDefaultForDtype(d: ChDtype): unknown {
+  if (d.kind === "nullable") return null;
+  if (d.kind === "lowCardinality" || d.kind === "simpleAggregateFunction") return outerDefaultForDtype(d.inner);
+  if (d.kind === "json") return "{}";
+  return defaultValueForDtype(d);
+}
+
+function makeOuterLocalCol(col: LocalCol, name: string): LocalCol {
+  if (col.info.dtype.kind === "nullable" || isNonScalarOuterBase(col.base)) {
     return col.info.name === name ? col : toLocalCol(Object.freeze({ ...col.info, name }));
   }
   return toLocalCol(makeNullableCol(name, col.base, col.info.typeText));
@@ -3274,6 +3284,35 @@ function castFullKeyVal(v: unknown, fromBase: ChDtype, toBase: ChDtype): unknown
   return evalCast({ v, base: fromBase }, toBase).v;
 }
 
+function castUnionVal(v: unknown, fromBase: ChDtype, toBase: ChDtype): unknown {
+  if (v === null || v === undefined) return null;
+  if (fromBase.kind === "array" && toBase.kind === "array") {
+    const fEl = unwrapDtype(fromBase.item);
+    const tEl = unwrapDtype(toBase.item);
+    if (dtypeToText(fEl) === dtypeToText(tEl)) return v;
+    return (v as readonly unknown[]).map((el) => {
+      if (el === null || el === undefined) return null;
+      return fromInternal(castUnionVal(toInternal(el, fEl), fEl, tEl), tEl);
+    });
+  }
+  if (fromBase.kind === "map" && toBase.kind === "map") {
+    const fK = unwrapDtype(fromBase.key);
+    const tK = unwrapDtype(toBase.key);
+    const fV = unwrapDtype(fromBase.value);
+    const tV = unwrapDtype(toBase.value);
+    if (dtypeToText(fK) === dtypeToText(tK) && dtypeToText(fV) === dtypeToText(tV)) return v;
+    const out = new Map<unknown, unknown>();
+    const entries = v instanceof Map ? v.entries() : (v as readonly [unknown, unknown][]);
+    for (const [mk, mv] of entries) {
+      const nk = dtypeToText(fK) === dtypeToText(tK) ? mk : fromInternal(castUnionVal(toInternal(mk, fK), fK, tK), tK);
+      const nv = mv === null || mv === undefined ? null : dtypeToText(fV) === dtypeToText(tV) ? mv : fromInternal(castUnionVal(toInternal(mv, fV), fV, tV), tV);
+      out.set(nk, nv);
+    }
+    return out;
+  }
+  return castFullKeyVal(v, fromBase, toBase);
+}
+
 function beatsLocalVal(a: unknown, b: unknown, base: ChDtype, reversed: boolean): number {
   if (a === null || a === undefined || b === null || b === undefined) {
     const an = a === null || a === undefined;
@@ -3510,6 +3549,32 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
       return { cols: data.cols, colData, numRows: kept.length, order: data.order };
     }
     case "union": {
+      if (step.byName && step.outCols) {
+        const outCols = step.outCols;
+        const outData: unknown[][] = outCols.map(() => []);
+        let numRows = 0;
+        const branches: LocalData[] = [data, ...step.others.map((o) => o._run())];
+        for (const bData of branches) {
+          const bIndex = new Map(bData.cols.map((c, i) => [c.info.name, i]));
+          for (let c = 0; c < outCols.length; c++) {
+            const dst = outCols[c]!;
+            const srcIdx = bIndex.get(dst.info.name);
+            if (srcIdx === undefined) {
+              const fill = isNonScalarOuterBase(dst.base) ? outerDefaultForDtype(dst.base) : null;
+              for (let r = 0; r < bData.numRows; r++) outData[c]!.push(fill);
+            } else {
+              const srcCol = bData.cols[srcIdx]!;
+              const sameType = dtypeToText(srcCol.base) === dtypeToText(dst.base);
+              for (let r = 0; r < bData.numRows; r++) {
+                const raw = bData.colData[srcIdx]![r]!;
+                outData[c]!.push(sameType ? raw : castUnionVal(raw, srcCol.base, dst.base));
+              }
+            }
+          }
+          numRows += bData.numRows;
+        }
+        return { cols: outCols, colData: outData, numRows, order: "arbitrary" };
+      }
       const outData = data.colData.map((col) => [...col]);
       let numRows = data.numRows;
       for (const other of step.others) {
@@ -3903,7 +3968,7 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
           emitLeft(l);
           for (let j = 0; j < step.rightKeep.length; j++) {
             const rkCol = step.rightKeep[j]!.col;
-            outData[lCount + j]!.push(isCompositeBase(rkCol.base) ? defaultValueForDtype(rkCol.base) : null);
+            outData[lCount + j]!.push(isNonScalarOuterBase(rkCol.base) ? outerDefaultForDtype(rkCol.base) : null);
           }
         }
       }
@@ -3917,7 +3982,7 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
             if (rki !== undefined) {
               outData[i]!.push(castFullKeyVal(rData.colData[rki]![r]!, rData.cols[rki]!.base, lOutCol.base));
             } else {
-              outData[i]!.push(isCompositeBase(lOutCol.base) ? defaultValueForDtype(lOutCol.base) : null);
+              outData[i]!.push(isNonScalarOuterBase(lOutCol.base) ? outerDefaultForDtype(lOutCol.base) : null);
             }
           }
           for (let j = 0; j < step.rightKeep.length; j++) {
@@ -4078,7 +4143,7 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
           for (let i = 0; i < lCount; i++) outData[i]!.push(data.colData[i]![l]!);
           for (let j = 0; j < rCount; j++) {
             const rkCol = step.rightKeep[j]!.col;
-            outData[lCount + j]!.push(isCompositeBase(rkCol.base) ? defaultValueForDtype(rkCol.base) : null);
+            outData[lCount + j]!.push(isNonScalarOuterBase(rkCol.base) ? outerDefaultForDtype(rkCol.base) : null);
           }
           if (step.statusCol) outData[statusSlot]!.push("unmatched");
         }
@@ -4474,6 +4539,10 @@ class LocalFrameImpl {
     collectPredicateDomainProofs(nodes, domainProofs);
     const nextProof: LocalProof = { ...this.#proof, domainProofs };
     return this.#derive(this.#cols, [...this.#steps, { kind: "filter", predicates: Object.freeze(nodes) }], this.#atMostOneRow, nextProof);
+  }
+
+  qualify(...predicates: readonly unknown[]): LocalFrame {
+    return this.filter(...predicates);
   }
 
   select(...names: readonly unknown[]): LocalFrame {
@@ -5154,7 +5223,7 @@ class LocalFrameImpl {
     }
 
     const leftOutCols: LocalCol[] = how === "full"
-      ? this.#cols.map((lc) => fullMergedByLeft.get(lc.info.name) ?? makeNullableLocalCol(lc, lc.info.name))
+      ? this.#cols.map((lc) => fullMergedByLeft.get(lc.info.name) ?? makeOuterLocalCol(lc, lc.info.name))
       : [...this.#cols];
     const leftNames = new Set(leftOutCols.map((c) => c.info.name));
     const rightKeep: { readonly srcIdx: number; readonly col: LocalCol }[] = [];
@@ -5169,7 +5238,7 @@ class LocalFrameImpl {
         if (outNames.has(outName)) fail("E-DUPCOL", `join() produces duplicate column ${JSON.stringify(outName)}.`);
         outNames.add(outName);
         const col = how === "left" || how === "full"
-          ? makeNullableLocalCol(rc, outName)
+          ? makeOuterLocalCol(rc, outName)
           : outName === rc.info.name ? rc : toLocalCol(Object.freeze({ ...rc.info, name: outName }));
         rightKeep.push(Object.freeze({ srcIdx: i, col }));
         nextCols.push(col);
@@ -5367,7 +5436,7 @@ class LocalFrameImpl {
       if (outNames.has(outName)) fail("E-DUPCOL", `Duplicate output column name ${JSON.stringify(outName)}.`);
       outNames.add(outName);
       const col = how === "left"
-        ? makeNullableLocalCol(rc, outName)
+        ? makeOuterLocalCol(rc, outName)
         : outName === rc.info.name ? rc : toLocalCol(Object.freeze({ ...rc.info, name: outName }));
       rightKeep.push(Object.freeze({ srcIdx: i, col }));
       nextCols.push(col);
@@ -5433,6 +5502,76 @@ class LocalFrameImpl {
       entries: this.#proof.entries,
     };
     return this.#derive(this.#cols, [...this.#steps, { kind: "union", others: Object.freeze(frames) }], false, unionProof);
+  }
+
+  unionByName(...args: readonly unknown[]): LocalFrame {
+    let allowMissing = true;
+    let rest = args;
+    if (args.length > 0) {
+      const last = args[args.length - 1];
+      if (
+        last !== null &&
+        typeof last === "object" &&
+        !Array.isArray(last) &&
+        !(last instanceof LocalFrameImpl) &&
+        !(last instanceof TableImpl) &&
+        !(typeof (last as { col?: unknown }).col === "function" && "numRows" in last)
+      ) {
+        const opts = given(last, "unionByName", "allowMissing");
+        if (opts["allowMissing"] !== undefined) allowMissing = choice(opts["allowMissing"], "allowMissing", ...FLAGS) as boolean;
+        rest = args.slice(0, -1);
+      }
+    }
+    if (rest.length === 0) return this as unknown as LocalFrame;
+    const frames: LocalFrameImpl[] = rest.map((other) =>
+      other instanceof LocalFrameImpl ? other : (toLocal(other as Table) as unknown as LocalFrameImpl),
+    );
+    const resolved = resolveUnionSchema(
+      [this, ...frames].map((f) => f._cols.map((c) => ({ name: c.info.name, rt: c.rt }))),
+      allowMissing,
+    );
+    const outCols: LocalCol[] = resolved.map((col) => {
+      const typeText = col.rt.text
+        ? (col.rt.nullable ? `Nullable(${col.rt.text})` : col.rt.text)
+        : fail("E-TYPE", `unionByName() cannot determine concrete type for column ${JSON.stringify(col.name)}.`);
+      return toLocalCol(Object.freeze({ name: col.name, typeText, dtype: parseDtype(typeText) }));
+    });
+    const unionDomains = new Map<string, ColumnDomainProof>();
+    for (const [col, p] of this.#proof.domainProofs) {
+      let merged: ColumnDomainProof | undefined = p;
+      for (const f of frames) {
+        merged = unionDomainProof(merged, f._proof.domainProofs.get(col));
+        if (!merged) break;
+      }
+      if (merged) unionDomains.set(col, merged);
+    }
+    const unionProof: LocalProof = {
+      unique: Object.freeze([]),
+      domainProofs: unionDomains,
+      laws: this.#proof.laws,
+      entries: this.#proof.entries,
+    };
+    return this.#derive(
+      outCols,
+      [...this.#steps, { kind: "union", others: Object.freeze(frames), byName: true, ...(allowMissing ? {} : { allowMissing: false }), outCols: Object.freeze(outCols) }],
+      false,
+      unionProof,
+    );
+  }
+
+  dedup(keys: unknown): LocalFrame {
+    const raw = list(keys);
+    if (raw.length === 0) fail("E-TYPE", "dedup() needs at least one column.");
+    const names: string[] = [];
+    const seen = new Set<string>();
+    for (const one of raw) {
+      if (typeof one !== "string") fail("E-TYPE", "dedup() keys must be column names.");
+      const col = this.#has(one);
+      if (seen.has(col.info.name)) fail("E-DUPCOL", `dedup() names ${JSON.stringify(col.info.name)} twice.`);
+      seen.add(col.info.name);
+      names.push(col.info.name);
+    }
+    return this.limitBy(1, { by: names });
   }
 
   latestBy(options: unknown): LocalFrame {
@@ -5857,7 +5996,7 @@ class LocalFrameImpl {
         case "sort": return "sortBy";
         case "limit": return `limit(${s.count}${s.offset ? `, offset: ${s.offset}` : ""})`;
         case "limitBy": return `limitBy(${s.count}, by: ${s.by.join(", ")}${s.offset ? `, offset: ${s.offset}` : ""})`;
-        case "union": return `union(+${s.others.length})`;
+        case "union": return `${s.byName ? "unionByName" : "union"}(+${s.others.length})`;
         case "latestBy": return `latestBy(${s.key.join(", ")})`;
         case "agg": return s.keys.length ? `groupBy(${s.keys.map(([k]) => k).join(", ")}) -> agg` : "agg";
         case "resample": return `resample(${s.on}) -> agg`;
@@ -5924,6 +6063,7 @@ function sealLocalPrototypes(): void {
     join: "2 on where how nullsEqual suffix",
     leftJoin: "2 on where nullsEqual suffix",
     asofJoin: "2 on time how direction allowExact tolerance tieBreak validateMatch recordedAt suffix",
+    dedup: 1,
     latestBy: "1 key orderBy",
     expect: "2 check assume",
     pipe: 1,

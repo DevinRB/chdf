@@ -224,8 +224,20 @@
       "example": ".asofJoin(quotes, { on: \"symbol\", time: \"ts\", direction: \"backward\" })"
     },
     "union": {
-      "summary": "Vertically concatenate two or more frames that share matching column names and types (`UNION ALL`).",
+      "summary": "Vertically concatenate two or more frames that share matching column names, types, and nullability (`UNION ALL`).",
       "example": "frameA.union(frameB)"
+    },
+    "unionByName": {
+      "summary": "Schema-widening `UNION ALL` aligning columns by name in first-seen order (`allowMissing` defaults to `true`, decision 0178).",
+      "example": "frameA.unionByName(frameB)"
+    },
+    "dedup": {
+      "summary": "Deduplicate rows keeping one whole row per key group (`LIMIT 1 BY`, S10, decision 0178).",
+      "example": "trades.sortBy(desc(\"ts\"), desc(\"id\")).dedup(\"symbol\")"
+    },
+    "qualify": {
+      "summary": "Filter rows using window (or mixed row/window) predicates via hidden-column auto-staging (decisions 0139, 0178).",
+      "example": "trades.qualify((r) => rowNumber({ orderBy: desc(\"ts\") }).over({ by: r.symbol }).eq(1))"
     },
     "latestBy": {
       "summary": "Keep the single latest row per entity key according to an explicit total `orderBy`.",

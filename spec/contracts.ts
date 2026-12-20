@@ -1223,7 +1223,7 @@ export type PlanNode =
         | { readonly right: Ident; readonly cutoff: ExprNode; readonly allowExact: boolean };
       readonly rightSuffix: string;
     }
-  | { readonly kind: "union"; readonly inputs: readonly PlanNode[] }
+  | { readonly kind: "union"; readonly inputs: readonly PlanNode[]; readonly byName?: true; readonly allowMissing?: boolean }
   | { readonly kind: "latestBy"; readonly source: PlanNode; readonly key: readonly ExprNode[]; readonly orderBy: readonly SortKey[] }
   /** Expands an `Array(T)` column into one row per element (`ARRAY JOIN`; `outer: true` keeps empty-array rows, decision 0139). */
   | { readonly kind: "explode"; readonly source: PlanNode; readonly column: Ident; readonly as: Ident; readonly outer: boolean }
@@ -3121,6 +3121,52 @@ export interface AsofOptions<
   readonly suffix?: RS;
 }
 
+type OuterCol<C extends ColType> = C["dtype"] extends { readonly t: "array" | "map" | "tuple" | "json" }
+  ? C
+  : ColType<C["dtype"], true>;
+
+export interface UnionByNameOptions<AllowMissing extends boolean = true> {
+  /** Fill columns absent from a branch with typed `NULL` (or empty default for non-scalar composites). Default `true`. */
+  readonly allowMissing?: AllowMissing;
+}
+
+type UnionDType<A extends ValidType, B extends ValidType> =
+  A extends { readonly t: "array"; readonly item: infer AE extends ValidType; readonly itemNullable: infer AN extends boolean }
+    ? B extends { readonly t: "array"; readonly item: infer BE extends ValidType; readonly itemNullable: infer BN extends boolean }
+      ? TArray<FullKeyDType<AE, BE>, Or<AN, BN>>
+      : B extends TAny ? TAny : A
+    : A extends { readonly t: "map"; readonly key: infer AK extends ValidType; readonly value: infer AV extends ValidType }
+      ? B extends { readonly t: "map"; readonly key: infer BK extends ValidType; readonly value: infer BV extends ValidType }
+        ? TMap<FullKeyDType<AK, BK>, FullKeyDType<AV, BV>>
+        : B extends TAny ? TAny : A
+      : FullKeyDType<A, B>;
+
+type UnionCol<A extends ColType, B extends ColType> =
+  A["dtype"] extends { readonly t: "array" | "map" | "tuple" | "json" }
+    ? ColType<UnionDType<A["dtype"], B["dtype"]>, false>
+    : ColType<UnionDType<A["dtype"], B["dtype"]>, Or<A["nullable"], B["nullable"]>>;
+
+export type UnionByName<A extends Schema, B extends Schema, AllowMissing extends boolean = true> = Simplify<
+  {
+    readonly [K in keyof A & string]: K extends keyof B
+      ? UnionCol<A[K], B[K]>
+      : AllowMissing extends true ? OuterCol<A[K]> : A[K];
+  } & {
+    readonly [K in Exclude<keyof B & string, keyof A>]:
+      AllowMissing extends true ? OuterCol<B[K]> : B[K];
+  }
+>;
+
+type UnionByNameMany<S extends Schema, Others extends readonly Frame<any>[]> =
+  Others extends readonly [Frame<infer Head>, ...infer Tail extends readonly Frame<any>[]]
+    ? UnionByNameMany<UnionByName<S, Head extends Schema ? Head : Schema, true>, Tail>
+    : S;
+
+type LocalUnionByNameMany<S extends Schema, Others extends readonly (LocalFrame<any> | Table<any>)[]> =
+  Others extends readonly [LocalFrame<infer Head> | Table<infer Head>, ...infer Tail extends readonly (LocalFrame<any> | Table<any>)[]]
+    ? LocalUnionByNameMany<UnionByName<S, Head extends Schema ? Head : Schema, true>, Tail>
+    : S;
+
 export type Joined<
   L extends Schema,
   R extends Schema,
@@ -3136,16 +3182,16 @@ export type Joined<
             ? RightKeyOf<On, K> extends keyof R
               ? ColType<FullKeyDType<L[K]["dtype"], R[RightKeyOf<On, K>]["dtype"]>, Or<L[K]["nullable"], R[RightKeyOf<On, K>]["nullable"]>>
               : L[K]
-            : ColType<L[K]["dtype"], true>;
+            : OuterCol<L[K]>;
         } & {
           readonly [K in Exclude<keyof R & string, RightKeys<On>> as K extends keyof L ? `${K}${RS}` : K]:
-            ColType<R[K]["dtype"], true>;
+            OuterCol<R[K]>;
         }
       >
     : Simplify<
         L & {
           readonly [K in Exclude<keyof R & string, RightKeys<On>> as K extends keyof L ? `${K}${RS}` : K]:
-            How extends "left" ? ColType<R[K]["dtype"], true> : R[K];
+            How extends "left" ? OuterCol<R[K]> : R[K];
         }
       >;
 
@@ -3511,6 +3557,8 @@ export interface Frame<S extends Schema = DynamicSchema> {
   // ---- verbs ----
   /** Keep only rows matching one or more typed predicates (combined with AND). */
   filter(...predicates: readonly Predicate<S>[]): Frame<S>;
+  /** Filter rows using window (or mixed row/window) predicates without manual `assign -> filter -> drop` staging (decisions 0139, 0178). */
+  qualify(...predicates: readonly Predicate<S>[]): Frame<S>;
   /** Pick output columns, compute projected expressions, or rename via `{ alias: "col" }`. */
   select<const K extends keyof S & string>(...names: readonly [K, ...K[]]): Frame<Simplify<Pick<S, K>>>;
   select<R extends ExprRecord>(build: (r: RowOf<S>) => R): Frame<Simplify<SchemaOf<R>>>;
@@ -3619,6 +3667,16 @@ export interface Frame<S extends Schema = DynamicSchema> {
   ): Frame<Simplify<Joined<S, S2, On, How, RS> & { readonly [P in Status]: ColType<MatchStatus, false> }>>;
   /** Vertically concatenate frames with matching column names and types (`UNION ALL`). */
   union(...others: readonly Frame<S>[]): Frame<S>;
+  /** Schema-widening `UNION ALL` aligning columns by name in first-seen order (`allowMissing` defaults to `true`, decision 0178). */
+  unionByName<S2 extends Schema, const AllowMissing extends boolean = true>(
+    other: Frame<S2>,
+    options?: UnionByNameOptions<AllowMissing>,
+  ): Frame<UnionByName<S, S2, AllowMissing>>;
+  unionByName<const Others extends readonly [Frame<any>, Frame<any>, ...Frame<any>[]]>(
+    ...others: Others
+  ): Frame<UnionByNameMany<S, Others>>;
+  /** Deduplicate rows keeping one whole row per key group (`LIMIT 1 BY`, S10, decision 0178). */
+  dedup<const K extends keyof S & string>(keys: K | readonly K[]): Frame<S>;
   /** One row per key: the last by `orderBy`, with every column taken from that row (S10). */
   latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): Frame<S>;
   /**
@@ -5460,6 +5518,8 @@ export interface LocalJoinOptions<
  */
 export interface LocalFrame<S extends Schema = DynamicSchema> {
   filter(...predicates: readonly Predicate<S>[]): LocalFrame<S>;
+  /** Filter rows using window (or mixed row/window) predicates without manual `assign -> filter -> drop` staging (decisions 0139, 0178). */
+  qualify(...predicates: readonly Predicate<S>[]): LocalFrame<S>;
   select<const K extends keyof S & string>(...names: readonly [K, ...K[]]): LocalFrame<Simplify<Pick<S, K>>>;
   select<R extends ExprRecord>(build: (r: RowOf<S>) => R): LocalFrame<Simplify<SchemaOf<R>>>;
   select<const R extends SelectRecord<S>>(spec: R): LocalFrame<Simplify<SelectSchema<S, R>>>;
@@ -5529,6 +5589,16 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
     options: AsofOptions<S, S2, On, How, RS, Status> & CheckJoinBrands<S, S2, On>,
   ): LocalFrame<Simplify<Joined<S, S2, On, How, RS> & { readonly [P in Status]: ColType<MatchStatus, false> }>>;
   union(...others: readonly (LocalFrame<S> | Table<S>)[]): LocalFrame<S>;
+  /** Schema-widening `UNION ALL` aligning columns by name in first-seen order (`allowMissing` defaults to `true`, decision 0178). */
+  unionByName<S2 extends Schema, const AllowMissing extends boolean = true>(
+    other: LocalFrame<S2> | Table<S2>,
+    options?: UnionByNameOptions<AllowMissing>,
+  ): LocalFrame<UnionByName<S, S2, AllowMissing>>;
+  unionByName<const Others extends readonly [LocalFrame<any> | Table<any>, LocalFrame<any> | Table<any>, ...(LocalFrame<any> | Table<any>)[]]>(
+    ...others: Others
+  ): LocalFrame<LocalUnionByNameMany<S, Others>>;
+  /** Deduplicate rows keeping one whole row per key group (`LIMIT 1 BY`, S10, decision 0178). */
+  dedup<const K extends keyof S & string>(keys: K | readonly K[]): LocalFrame<S>;
   latestBy<const K extends keyof S & string>(options: { readonly key: K | readonly K[]; readonly orderBy: OrderSpec }): LocalFrame<S>;
   /** Assert a structural or column domain law (`law.between`, `law.matches`, `law.unique`, `law.notNull`) on the local frame (§8.3). */
   expect(law: LawSpec<keyof S & string>, options?: ExpectOptions): LocalFrame<S>;

@@ -1557,14 +1557,14 @@ test("S8, S19 [fixture]: H2 P1 Tuple/JSON composite join/resample/latestBy guard
     rdoc: t.JSON,
   }).withRoles({ entityKeys: ["id"], uniqueKeys: true });
 
-  // S8: leftJoin / fullJoin / left asofJoin carrying Tuple or JSON must cleanly reject with E-CAPABILITY.
-  assert.equal(code(() => left.select("id", "ts").leftJoin(rightTup.select("id", "rtup"), { on: "id" }).sql()), "E-CAPABILITY");
-  assert.equal(code(() => left.select("id", "ts").leftJoin(rightJson.select("id", "rdoc"), { on: "id" }).sql()), "E-CAPABILITY");
-  assert.equal(code(() => left.select("id", "ts").join(rightTup.select("id", "rtup"), { on: "id", how: "full" }).sql()), "E-CAPABILITY");
-  assert.equal(code(() => left.select("id", "tup").join(rightTup.select("id", "sym"), { on: "id", how: "full" }).sql()), "E-CAPABILITY");
-  assert.equal(code(() => left.select("id", "doc").join(rightJson.select("id", "sym"), { on: "id", how: "full" }).sql()), "E-CAPABILITY");
-  assert.equal(code(() => left.select("id", "ts").asofJoin(rightTup.select("id", "ts", "rtup"), { on: "id", time: ["ts", "ts"], how: "left", tieBreak: "unique" }).sql()), "E-CAPABILITY");
-  assert.equal(code(() => left.select("id", "ts").asofJoin(rightJson.select("id", "ts", "rdoc"), { on: "id", time: ["ts", "ts"], how: "left", tieBreak: "unique" }).sql()), "E-CAPABILITY");
+  // S8 (ADR 0178, #533): leftJoin / fullJoin / left asofJoin carrying Tuple or JSON now lower via defaultValueOfTypeName(...).
+  assert.match(left.select("id", "ts").leftJoin(rightTup.select("id", "rtup"), { on: "id" }).sql().sql, /defaultValueOfTypeName\(/);
+  assert.match(left.select("id", "ts").leftJoin(rightJson.select("id", "rdoc"), { on: "id" }).sql().sql, /defaultValueOfTypeName\(/);
+  assert.match(left.select("id", "ts").join(rightTup.select("id", "rtup"), { on: "id", how: "full" }).sql().sql, /defaultValueOfTypeName\(/);
+  assert.match(left.select("id", "tup").join(rightTup.select("id", "sym"), { on: "id", how: "full" }).sql().sql, /defaultValueOfTypeName\(/);
+  assert.match(left.select("id", "doc").join(rightJson.select("id", "sym"), { on: "id", how: "full" }).sql().sql, /defaultValueOfTypeName\(/);
+  assert.match(left.select("id", "ts").asofJoin(rightTup.select("id", "ts", "rtup"), { on: "id", time: ["ts", "ts"], how: "left", tieBreak: "unique" }).sql().sql, /defaultValueOfTypeName\(/);
+  assert.match(left.select("id", "ts").asofJoin(rightJson.select("id", "ts", "rdoc"), { on: "id", time: ["ts", "ts"], how: "left", tieBreak: "unique" }).sql().sql, /defaultValueOfTypeName\(/);
 
   // S8: resample with stalenessCap on Tuple/JSON measure must reject with E-CAPABILITY.
   assert.equal(

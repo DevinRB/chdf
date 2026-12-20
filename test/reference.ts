@@ -87,7 +87,7 @@ export const READINGS: readonly string[] = [
 
 // ---- types ---------------------------------------------------------------------------
 
-export type Kind = "bool" | "int" | "float" | "decimal" | "string" | "enum" | "date" | "time" | "uuid" | "ip" | "array" | "map";
+export type Kind = "bool" | "int" | "float" | "decimal" | "string" | "enum" | "date" | "time" | "uuid" | "ip" | "array" | "map" | "tuple" | "json";
 
 export interface Ty {
   readonly kind: Kind;
@@ -103,11 +103,13 @@ export interface Ty {
   readonly item?: Ty;
   /** Key type of a Map. */
   readonly key?: Ty;
+  /** Positional element types of a Tuple. */
+  readonly elements?: readonly Ty[];
   /** The type text with Nullable and LowCardinality removed. */
   readonly text: string;
 }
 
-/** NULL, or: bigint for integers, decimals (scaled), dates (days) and instants (ticks); number for floats; string for text, labels, UUIDs and addresses; array or map entries. */
+/** NULL, or: bigint for integers, decimals (scaled), dates (days) and instants (ticks); number for floats; string for text, labels, UUIDs, addresses, and JSON; array, tuple, or map entries. */
 export type Value = null | bigint | number | boolean | string | readonly Value[] | readonly (readonly [Value, Value])[];
 
 /** Something the interpreter does not evaluate: a node it does not know, a parameter left unbound. */
@@ -116,10 +118,12 @@ const refuse = (why: string): never => {
   throw new Refusal(why);
 };
 
-/** Splits two top-level comma-separated type arguments (e.g. inside `Map(K, V)`). */
-function splitPair(text: string): [string, string] {
+/** Splits top-level comma-separated type arguments (e.g. inside `Map(K, V)` or `Tuple(...)`). */
+function splitList(text: string): string[] {
+  const parts: string[] = [];
   let depth = 0;
   let quoted = false;
+  let start = 0;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
     if (quoted) {
@@ -128,9 +132,19 @@ function splitPair(text: string): [string, string] {
     } else if (ch === "'") quoted = true;
     else if (ch === "(") depth++;
     else if (ch === ")") depth--;
-    else if (ch === "," && depth === 0) return [text.slice(0, i).trim(), text.slice(i + 1).trim()];
+    else if (ch === "," && depth === 0) {
+      parts.push(text.slice(start, i).trim());
+      start = i + 1;
+    }
   }
-  return refuse(`malformed pair type: ${text}`);
+  parts.push(text.slice(start).trim());
+  return parts;
+}
+
+function splitPair(text: string): [string, string] {
+  const parts = splitList(text);
+  if (parts.length !== 2) return refuse(`malformed pair type: ${text}`);
+  return [parts[0]!, parts[1]!];
 }
 
 export function parseType(text: string): Ty {
@@ -152,6 +166,7 @@ export function parseType(text: string): Ty {
   if ((m = /^DateTime64\((\d)(, '[^']*')?\)$/.exec(inner))) return { ...base, kind: "time", scale: Number(m[1]) };
   if (inner === "UUID") return { ...base, kind: "uuid" };
   if (inner === "IPv4" || inner === "IPv6") return { ...base, kind: "ip" };
+  if (inner === "JSON" || /^JSON\(/.test(inner)) return { ...base, kind: "json" };
   if ((m = /^Enum(?:8|16)\((.*)\)$/s.exec(inner))) {
     const members: [string, number][] = [];
     for (const one of m[1]!.matchAll(/'((?:[^'\\]|\\[^])*)' = (-?\d+)(?:, |$)/gs)) members.push([one[1]!.replace(/\\([^])/g, "$1"), Number(one[2])]);
@@ -162,6 +177,13 @@ export function parseType(text: string): Ty {
     const [k, v] = splitPair(m[1]!);
     return { ...base, kind: "map", key: parseType(k), item: parseType(v) };
   }
+  if ((m = /^Tuple\((.*)\)$/s.exec(inner))) {
+    const elements = splitList(m[1]!).map((part) => {
+      const named = /^`((?:[^`]|``)*)`\s+(.*)$/s.exec(part) ?? /^([A-Za-z_][A-Za-z0-9_]*)\s+(.*)$/s.exec(part);
+      return parseType(named ? named[2]! : part);
+    });
+    return { ...base, kind: "tuple", elements };
+  }
   return refuse(`the reference interpreter does not model the type ${text}`);
 }
 
@@ -171,6 +193,23 @@ const BOOL = parseType("Bool");
 const UINT64 = INT(64, false);
 const STRING = parseType("String");
 const orNull = (ty: Ty, nullable = true): Ty => (ty.nullable === nullable ? ty : { ...ty, nullable });
+const isNonScalarOuterTy = (ty: Ty): boolean => ty.kind === "array" || ty.kind === "map" || ty.kind === "tuple" || ty.kind === "json";
+const orOuterNull = (ty: Ty): Ty => (isNonScalarOuterTy(ty) ? ty : orNull(ty));
+function outerDefaultVal(ty: Ty): Value {
+  if (ty.nullable) return null;
+  switch (ty.kind) {
+    case "array": case "map": return [];
+    case "tuple": return (ty.elements ?? []).map(outerDefaultVal);
+    case "json": return "{}";
+    case "int": case "decimal": case "date": case "time": return 0n;
+    case "float": return 0;
+    case "bool": return false;
+    case "string": return "";
+    case "enum": return ty.labels[0] ?? "";
+    case "uuid": return "00000000-0000-0000-0000-000000000000";
+    case "ip": return ty.text === "IPv4" ? "0.0.0.0" : "::";
+  }
+}
 const arrayTy = (item: Ty): Ty => ({ nullable: false, bits: 0, signed: false, scale: 0, labels: [], kind: "array", item, text: `Array(${item.nullable ? `Nullable(${item.text})` : item.text})` });
 
 /** A cell of a table or a literal of a plan: canonical text (spec §3.1 rules 3 and 4) to a value. */
@@ -193,6 +232,7 @@ export function fromCanonical(text: string | null | readonly (string | null)[], 
     }
     case "bool": return s === "true";
     case "map": return (JSON.parse(s) as [string, string | null][]).map(([k, v]) => [fromCanonical(k, ty.key!), fromCanonical(v, ty.item!)] as const);
+    case "tuple": return (JSON.parse(s) as (string | null)[]).map((el, i) => fromCanonical(el, ty.elements![i]!));
     default: return s;
   }
 }
@@ -213,6 +253,7 @@ export function fromBound(value: unknown, ty: Ty): Value {
     case "uuid": return String(value).toLowerCase();
     case "array": return (value as unknown[]).map((el) => (el === null ? null : fromBound(el, ty.item!)));
     case "map": return (value as [unknown, unknown][]).map(([k, v]) => [fromBound(k, ty.key!), v === null ? null : fromBound(v, ty.item!)] as const);
+    case "tuple": return (value as unknown[]).map((el, i) => (el === null ? null : fromBound(el, ty.elements![i]!)));
     default: {
       // A FixedString is its full width: a shorter value is padded with NUL bytes, as the server pads it.
       const fixed = /^FixedString\((\d+)\)$/.exec(ty.text);
@@ -3138,6 +3179,109 @@ class Machine {
       case "asofJoin": return this.#asofJoin(node);
       case "union": {
         const inputs = node.inputs.map((inp) => this.run(inp));
+        if (node.byName) {
+          const unionTy = (a: Ty, b: Ty): Ty => {
+            const nulls = a.nullable || b.nullable;
+            if (isNonScalarOuterTy(a) && a.text === b.text) return a;
+            if (a.text === b.text) return orNull(a, nulls);
+            if (a.kind === "array" && b.kind === "array" && a.item && b.item) return arrayTy(unionTy(a.item, b.item));
+            if (a.kind === "map" && b.kind === "map" && a.key && b.key && a.item && b.item) {
+              const k = unionTy(a.key, b.key);
+              const v = unionTy(a.item, b.item);
+              return parseType(`Map(${k.text}, ${v.nullable ? `Nullable(${v.text})` : v.text})`);
+            }
+            const kinds = `${a.kind} ${b.kind}`;
+            if (kinds === "float float") return parseType(nulls ? "Nullable(Float64)" : "Float64");
+            if (kinds === "int int") {
+              const bits = Math.max(a.bits, b.bits);
+              const to = a.signed === b.signed ? `${a.signed ? "Int" : "UInt"}${bits}` : (() => { const w = Math.max(bits, (a.signed ? b : a).bits * 2); return w <= 256 ? `Int${w}` : undefined; })();
+              if (!to) return refuse("no common int type");
+              return parseType(nulls ? `Nullable(${to})` : to);
+            }
+            if (kinds === "int float" || kinds === "float int") {
+              const intSide = a.kind === "int" ? a : b;
+              if (intSide.bits > 32) return refuse("no lossless int+float union type");
+              return parseType(nulls ? "Nullable(Float64)" : "Float64");
+            }
+            if (kinds === "decimal decimal") {
+              const s = Math.max(a.scale, b.scale);
+              const p = Math.max(a.bits - a.scale, b.bits - b.scale) + s;
+              const w = p <= 9 ? 9 : p <= 18 ? 18 : p <= 38 ? 38 : p <= 76 ? 76 : 0;
+              if (!w) return refuse("no common decimal type");
+              return parseType(nulls ? `Nullable(Decimal(${w}, ${s}))` : `Decimal(${w}, ${s})`);
+            }
+            if (kinds === "decimal int" || kinds === "int decimal") {
+              const [d, n] = a.kind === "decimal" ? [a, b] : [b, a];
+              const digits = n.bits <= 8 ? 3 : n.bits <= 16 ? 5 : n.bits <= 32 ? 10 : n.bits <= 64 ? 20 : n.bits <= 128 ? 39 : 78;
+              const p = Math.max(d.bits - d.scale, digits) + d.scale;
+              const w = p <= 9 ? 9 : p <= 18 ? 18 : p <= 38 ? 38 : p <= 76 ? 76 : 0;
+              if (!w) return refuse("no common decimal+int type");
+              return parseType(nulls ? `Nullable(Decimal(${w}, ${d.scale}))` : `Decimal(${w}, ${d.scale})`);
+            }
+            if (kinds === "string string" || kinds === "enum string" || kinds === "string enum" || kinds === "enum enum") return parseType(nulls ? "Nullable(String)" : "String");
+            if (kinds === "ip ip") return parseType(nulls ? "Nullable(IPv6)" : "IPv6");
+            if (kinds === "date date") return parseType(nulls ? "Nullable(Date32)" : "Date32");
+            if (kinds === "time time") {
+              const tzA = /'([^']*)'/.exec(a.text)?.[1];
+              const tzB = /'([^']*)'/.exec(b.text)?.[1];
+              if (tzA !== tzB) return refuse(`incompatible union timezones ${a.text} and ${b.text}`);
+              const p = Math.max(a.scale, b.scale);
+              const base = tzA ? `DateTime64(${p}, '${tzA}')` : `DateTime64(${p})`;
+              return parseType(nulls ? `Nullable(${base})` : base);
+            }
+            return refuse(`no unionByName type for ${a.text} and ${b.text}`);
+          };
+          const castUnion = (v: Value, fromTy: Ty, toTy: Ty): Value => {
+            if (v === null) return null;
+            if (fromTy.text === toTy.text) return v;
+            if (fromTy.text.startsWith("FixedString") && toTy.text === "String") return (v as string).replace(/\0+$/, "");
+            if (fromTy.text === "IPv4" && toTy.text === "IPv6") return `::ffff:${v as string}`;
+            if (fromTy.kind === "array" && toTy.kind === "array") return (v as readonly Value[]).map((el) => castUnion(el, fromTy.item!, toTy.item!));
+            if (fromTy.kind === "map" && toTy.kind === "map") {
+              return (v as readonly (readonly [Value, Value])[]).map(([k, mv]) => [castUnion(k, fromTy.key!, toTy.key!), castUnion(mv, fromTy.item!, toTy.item!)] as const);
+            }
+            return castValue(v, fromTy, toTy);
+          };
+          const order: string[] = [];
+          const maps = inputs.map((inp) => {
+            const m = new Map<string, { col: Col; idx: number }>();
+            inp.cols.forEach((col, idx) => {
+              if (!order.includes(col.name)) order.push(col.name);
+              m.set(col.name, { col, idx });
+            });
+            return m;
+          });
+          const allowMissing = node.allowMissing ?? true;
+          const cols: Col[] = order.map((name) => {
+            let ty: Ty | undefined;
+            let fastMath = false;
+            let missing = false;
+            for (const m of maps) {
+              const entry = m.get(name);
+              if (!entry) {
+                if (!allowMissing) refuse(`unionByName missing column ${name}`);
+                missing = true;
+                continue;
+              }
+              if (entry.col.fastMath) fastMath = true;
+              ty = ty ? unionTy(ty, entry.col.ty) : entry.col.ty;
+            }
+            const outTy = missing ? orOuterNull(ty!) : ty!;
+            return { name, ty: outTy, loose: false, approx: false, fastMath };
+          });
+          const rows: Row[] = [];
+          inputs.forEach((inp, bi) => {
+            const m = maps[bi]!;
+            for (const row of inp.rows) {
+              rows.push(cols.map((c) => {
+                const entry = m.get(c.name);
+                if (!entry) return isNonScalarOuterTy(c.ty) ? outerDefaultVal(c.ty) : null;
+                return castUnion(row[entry.idx]!, entry.col.ty, c.ty);
+              }));
+            }
+          });
+          return { cols, rows, ranks: null };
+        }
         const cols = inputs[0]!.cols.map((c) => ({ ...c }));
         const rows: Row[] = [...inputs[0]!.rows];
         for (const other of inputs.slice(1)) {
@@ -3318,7 +3462,7 @@ class Machine {
       ...added.map(({ col }) => ({
         ...col,
         name: at(left.cols, col.name) >= 0 ? col.name + node.rightSuffix : col.name,
-        ty: node.how === "left" ? orNull(col.ty) : col.ty,
+        ty: node.how === "left" ? orOuterNull(col.ty) : col.ty,
       })),
       ...statusCol,
     ];
@@ -3370,7 +3514,7 @@ class Machine {
           : [];
         rows.push([...l, ...added.map(({ i }) => best!.row[i]!), ...status]);
       } else if (node.how === "left") {
-        rows.push([...l, ...added.map(() => null), ...(node.validate ? ["unmatched"] : [])]);
+        rows.push([...l, ...added.map(({ col }) => (isNonScalarOuterTy(col.ty) ? outerDefaultVal(col.ty) : null)), ...(node.validate ? ["unmatched"] : [])]);
       }
     }
     return { cols, rows, ranks: null };
@@ -3467,7 +3611,7 @@ class Machine {
     };
     const leftColsOut: readonly Col[] = node.how === "full"
       ? left.cols.map((col) => {
-          if (!onSet.has(col.name)) return { ...col, ty: orNull(col.ty) };
+          if (!onSet.has(col.name)) return { ...col, ty: orOuterNull(col.ty) };
           const rCol = right.cols[at(right.cols, col.name)]!;
           return { ...col, ty: fullKeyTy(col.ty, rCol.ty) };
         })
@@ -3479,7 +3623,7 @@ class Machine {
             return ty === col.ty ? col : { ...col, ty };
           })
         : left.cols;
-    const cols: Col[] = [...leftColsOut, ...added.map(({ col }) => ({ ...col, name: at(left.cols, col.name) >= 0 ? col.name + node.rightSuffix : col.name, ty: node.how === "left" || node.how === "full" ? orNull(col.ty) : col.ty }))];
+    const cols: Col[] = [...leftColsOut, ...added.map(({ col }) => ({ ...col, name: at(left.cols, col.name) >= 0 ? col.name + node.rightSuffix : col.name, ty: node.how === "left" || node.how === "full" ? orOuterNull(col.ty) : col.ty }))];
     const castKey = (v: Value, fromTy: Ty, toTy: Ty): Value => {
       if (v === null) return null;
       if (fromTy.text === toTy.text) return v;
@@ -3520,7 +3664,7 @@ class Machine {
         continue;
       }
       for (const { r } of met) rows.push([...joinedLeft(l, r), ...added.map(({ i }) => r[i]!)]);
-      if (!met.length && (node.how === "left" || node.how === "full")) rows.push([...leftRowOut(l), ...added.map(() => null)]);
+      if (!met.length && (node.how === "left" || node.how === "full")) rows.push([...leftRowOut(l), ...added.map(({ col }) => (isNonScalarOuterTy(col.ty) ? outerDefaultVal(col.ty) : null))]);
     }
     if (node.how === "full") {
       const rKeyAt = new Map(node.on.map((k) => [k, at(right.cols, k)] as const));
@@ -3528,7 +3672,8 @@ class Machine {
         if (matchedRight!.has(ri)) return;
         const leftPart: Value[] = left.cols.map((col, i) => {
           const rki = rKeyAt.get(col.name);
-          return rki === undefined ? null : castKey(r[rki]!, right.cols[rki]!.ty, leftColsOut[i]!.ty);
+          if (rki !== undefined) return castKey(r[rki]!, right.cols[rki]!.ty, leftColsOut[i]!.ty);
+          return isNonScalarOuterTy(col.ty) ? outerDefaultVal(col.ty) : null;
         });
         rows.push([...leftPart, ...added.map(({ i }) => r[i]!)]);
       });

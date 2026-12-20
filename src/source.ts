@@ -70,7 +70,9 @@ function chain(root: Obj, top: boolean, depth: number): string {
     if (kind === "scan" || kind === "view" || kind === "inline" || kind === "rawQuery") break;
     if (kind === "union") {
       const [first, ...rest] = node["inputs"] as Obj[];
-      steps.push(`.union(${rest.map((input) => chain(input, false, depth + 1)).join(", ")})`);
+      const method = node["byName"] ? "unionByName" : "union";
+      const extra = node["byName"] && node["allowMissing"] === false ? ", allowMissing: false" : "";
+      steps.push(`.${method}(${rest.map((input) => chain(input, false, depth + 1)).join(", ")}${extra})`);
       node = first!;
     } else if (kind === "join" || kind === "asofJoin") {
       steps.push(join(node, depth));
@@ -540,6 +542,16 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
         case "withRoles": return { kind: "annotate", source, roles: one() };
         case "expect": return { kind: "expect", source, laws: one() };
         case "union": return { kind: "union", inputs: [source, ...positional(given, method).map(plan)] };
+        case "unionByName": {
+          const pos = given.filter((a) => a.name === undefined);
+          const namedArgs = given.filter((a) => a.name !== undefined);
+          if (!pos.length) refuse("unionByName() requires at least one right-hand plan");
+          const opts = record(namedArgs, method);
+          if (Object.keys(opts).some((k) => k !== "allowMissing")) refuse("unionByName() only accepts allowMissing:");
+          const allowMissing = opts["allowMissing"];
+          if (allowMissing !== undefined && typeof allowMissing !== "boolean") refuse("unionByName() allowMissing must be a boolean");
+          return { kind: "union", inputs: [source, ...pos.map((a) => plan(a.value))], byName: true, ...(allowMissing === false ? { allowMissing: false } : {}) } as Obj;
+        }
         case "join": case "asofJoin": {
           const [right, ...more] = given;
           if (!right || right.name !== undefined || more.some((arg) => arg.name === undefined)) refuse(`${method}() requires a right-hand plan followed by named options`);

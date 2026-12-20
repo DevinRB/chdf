@@ -133,6 +133,9 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "Frame.leftJoin": "sugar for join(..., { how: 'left' }) (§3.1 rule 7, decision 0080): test/syn1.test.ts holds it",
   "Frame.semiJoin": "sugar for join(..., { how: 'semi' }) (§3.1 rule 7, decision 0080): test/syn1.test.ts holds it",
   "Frame.antiJoin": "sugar for join(..., { how: 'anti' }) (§3.1 rule 7, decision 0080): test/syn1.test.ts holds it",
+  "Frame.dedup": "sugar for limitBy(1, { by: keys }) (§5.2, S10, decision 0178): test/engine.test.ts and test/reference-m2.test.ts hold it",
+  "Frame.qualify": "sugar for filter(...) with window predicates (§5.2, decisions 0139, 0178): test/engine.test.ts and test/reference-m2.test.ts hold it",
+  "Frame.unionByName": "schema-widening union (§5.2, decision 0178): test/engine.test.ts and test/reference-m2.test.ts hold it",
   where: "predicate-typed formula sugar over expr (§5.4, decision 0081): test/expr.test.ts holds it to the fluent form",
   "Frame.withRoles": "says what the columns mean and writes no SQL: test/roles.test.ts holds every generated plan with one in it to the SQL of the plan without",
   rolesOf: "the roles of a plan that exists already: test/roles.test.ts holds it to the roles of the chain that wrote the plan",
@@ -289,6 +292,9 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "LocalFrame.limitBy": "in-memory local per-group slice over a fetched Table (§5.7, decision 0151): test/local.test.ts holds it",
   "LocalFrame.agg": "in-memory local whole-frame aggregation over a fetched Table (§5.7, decision 0151): test/local.test.ts holds it",
   "LocalFrame.union": "in-memory local union over a fetched Table (§5.7, decision 0151): test/local.test.ts holds it",
+  "LocalFrame.unionByName": "in-memory local schema-widening union over a fetched Table (§5.7, decision 0178): test/local.test.ts holds it",
+  "LocalFrame.dedup": "in-memory local deduplication over a fetched Table (§5.7, S10, decision 0178): test/local.test.ts holds it",
+  "LocalFrame.qualify": "in-memory local window-predicate filter over a fetched Table (§5.7, decision 0178): test/local.test.ts holds it",
   "LocalFrame.latestBy": "in-memory local latest-row selection over a fetched Table (§5.7, decision 0151): test/local.test.ts holds it",
   "LocalFrame.expect": "in-memory local invariant assertion and runtime check over a fetched Table (§5.7, §8.3, #513, decision 0161): test/local.test.ts holds it",
   "LocalFrame.distinctValues": "in-memory local distinctValues terminal over a fetched Table (§5.7, #532, decision 0172): test/local.test.ts holds it",
@@ -985,16 +991,22 @@ test("reference interpreter matches pinned engine output for all dogfood queries
     // As of the fixture's now, which the report gives every question (§11.3).
     const answer = interpret(plan, tables, new Map(), undefined, false, BigInt(Date.parse(NOW)) * 1_000_000n);
     if (question.id === "workflow-collection-and-subquery-summary") {
-      // dogfood/report.ts formats Array(String) cells with Array.prototype.toString() (comma-joined),
-      // while groupUniqArray/stringAgg().distinct() order and any()/anyLast() picks are unspecified (S10, decision 0177).
+      // dogfood/report.ts emits canonical ClickHouse array literals (['a','b'], []),
+      // while groupUniqArray/stringAgg().distinct() order and any()/anyLast() picks are unspecified (S10, decisions 0177, 0178).
+      const parseStrArr = (raw: string | null | undefined): string[] => {
+        const s = String(raw ?? "").trim();
+        if (s === "[]") return [];
+        const inner = s.startsWith("[") && s.endsWith("]") ? s.slice(1, -1) : s;
+        return [...inner.matchAll(/'((?:\\.|[^'\\])*)'/g)].map((m) => m[1]!.replace(/\\'/g, "'").replace(/\\\\/g, "\\"));
+      };
       assert.equal(pinned.length, answer.rows.length, question.id);
       const colIdx = (name: string) => answer.columns.findIndex((c) => c.name === name);
       for (let i = 0; i < pinned.length; i++) {
         const p: Record<string, string | null> = pinned[i]!;
         const r = answer.rows[i]!;
         assert.equal(p["workflow"], r[colIdx("workflow")], `${question.id} row ${i} workflow`);
-        assert.deepEqual(String(p["conclusions"]).split(",").sort(), [...(r[colIdx("conclusions")] as string[])].sort(), `${question.id} row ${i} conclusions`);
-        assert.deepEqual(String(p["uniq_events"]).split(",").sort(), [...(r[colIdx("uniq_events")] as string[])].sort(), `${question.id} row ${i} uniq_events`);
+        assert.deepEqual(parseStrArr(p["conclusions"]).sort(), [...(r[colIdx("conclusions")] as string[])].sort(), `${question.id} row ${i} conclusions`);
+        assert.deepEqual(parseStrArr(p["uniq_events"]).sort(), [...(r[colIdx("uniq_events")] as string[])].sort(), `${question.id} row ${i} uniq_events`);
         assert.deepEqual(String(p["events_csv"]).split(",").sort(), String(r[colIdx("events_csv")]).split(",").sort(), `${question.id} row ${i} events_csv`);
         assert.equal(p["sample_id"] === null, r[colIdx("sample_id")] === null, `${question.id} row ${i} sample_id nullability`);
         assert.equal(p["sample_last_id"] === null, r[colIdx("sample_last_id")] === null, `${question.id} row ${i} sample_last_id nullability`);

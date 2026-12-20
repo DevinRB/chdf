@@ -15,6 +15,6 @@ SELECT _chdf_0.`workflow` AS `workflow`, groupArray(_chdf_0.`conclusion`) AS `co
 -- _chdf_p3 String = ","
 -- on the fixture:
 --   workflow	conclusions	uniq_events	events_csv	sample_id	sample_last_id	delta_vs_global_s
---   ci	success,success,failure,success,failure,success	pull_request,push	pull_request,push	101	111	4.866666666666667
---   dependabot-updates	success,success	dynamic	dynamic	108	109	3.700000000000003
---   dogfood	success,success	schedule	schedule	105	106	-18.299999999999997
+--   ci	['success','success','failure','success','failure','success']	['pull_request','push']	pull_request,push	101	111	4.866666666666667
+--   dependabot-updates	['success','success']	['dynamic']	dynamic	108	109	3.700000000000003
+--   dogfood	['success','success']	['schedule']	schedule	105	106	-18.299999999999997
