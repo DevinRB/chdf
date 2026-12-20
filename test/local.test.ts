@@ -2784,6 +2784,152 @@ test("§5.1, §8.4 [fixture]: toLocal() executes scalar subquery() with server p
   assert.equal(codeOf(() => localAcct.assign(() => ({ arr: subquery(localAcct.select("tags").limit(1)) }))), "E-CAPABILITY");
 });
 
+test("S3, S4, S5, S27 [fixture]: toLocal() matches ClickHouse for groupArray, groupUniqArray, stringAgg, any, anyLast, agg-grain subquery(), and isIn(frame) (#531)", async () => {
+  db.exec(`DROP TABLE IF EXISTS default.l531_items`);
+  db.exec(`DROP TABLE IF EXISTS default.l531_flt`);
+  db.exec(`DROP TABLE IF EXISTS default.l531_empty`);
+  db.exec(`
+    CREATE TABLE default.l531_items (
+      id UInt32,
+      grp String,
+      tag Nullable(String),
+      val Nullable(Float64),
+      amt Nullable(Int64),
+      flag Bool
+    ) ENGINE = MergeTree() ORDER BY id
+  `);
+  db.exec(`CREATE TABLE default.l531_flt (grp Nullable(String), val Nullable(Float64)) ENGINE = Memory`);
+  db.exec(`CREATE TABLE default.l531_empty AS default.l531_items`);
+  db.exec(`
+    INSERT INTO default.l531_items VALUES
+      (1, 'A', 'x',   1.0,  10,   true),
+      (2, 'A', NULL,  -0.0, 20,   false),
+      (3, 'A', 'x',   0.0,  10,   true),
+      (4, 'A', 'y',   nan,  NULL, true),
+      (5, 'B', NULL,  NULL, NULL, false),
+      (6, 'C', '',    nan,  5,    true)
+  `);
+  db.exec(`INSERT INTO default.l531_flt VALUES ('A', 0.0), (NULL, NULL), ('Z', nan)`);
+
+  const S = tableRef("default", "l531_items", {
+    id: t.UInt32,
+    grp: t.String,
+    tag: t.Nullable(t.String),
+    val: t.Nullable(t.Float64),
+    amt: t.Nullable(t.Int64),
+    flag: t.Bool,
+  });
+  const SF = tableRef("default", "l531_flt", { grp: t.Nullable(t.String), val: t.Nullable(t.Float64) });
+  const SE = tableRef("default", "l531_empty", {
+    id: t.UInt32,
+    grp: t.String,
+    tag: t.Nullable(t.String),
+    val: t.Nullable(t.Float64),
+    amt: t.Nullable(t.Int64),
+    flag: t.Bool,
+  });
+  const conn = await getDiffConn();
+  const L = toLocal(await conn.attach(S).collect());
+  const LF = toLocal(await conn.attach(SF).collect());
+  const LE = toLocal(await conn.attach(SE).collect());
+
+  const codeOf = (fn: () => unknown): string => {
+    try {
+      fn();
+      return "OK";
+    } catch (e) {
+      return e instanceof ChdfError ? e.code : String(e);
+    }
+  };
+
+  // Agg-grain subquery() + groupArray/groupUniqArray/stringAgg/any/anyLast parity.
+  const localAgg = L
+    .groupBy("grp")
+    .agg((r: any) => ({
+      tags_w: r.tag.groupArray().where(r.flag.eq(true)),
+      tags_uniq: r.tag.groupUniqArray(),
+      vals_uniq: r.val.groupUniqArray(),
+      tags_csv: r.tag.stringAgg(","),
+      tags_csv_u: r.tag.stringAgg("|").distinct(),
+      any_tag: r.tag.any(),
+      any_last: r.tag.anyLast(),
+      delta: r.amt.mean().sub(subquery(L.agg((x) => ({ m: x.amt.mean() })))),
+      rev_delta: (subquery(L.agg((x) => ({ m: x.amt.mean() }))) as any).sub(r.amt.mean()),
+    }))
+    .sortBy("grp")
+    .collect();
+  const byGrp = new Map([...localAgg.rows()].map((row) => [row.grp, { ...row }]));
+  assert.deepEqual(byGrp.get("A")!.tags_w, ["x", "x", "y"]);
+  assert.deepEqual(byGrp.get("A")!.tags_uniq, ["x", "y"]);
+  assert.deepEqual(byGrp.get("A")!.vals_uniq, [1, 0, NaN]);
+  assert.equal(byGrp.get("A")!.tags_csv, "x,x,y");
+  assert.equal(byGrp.get("A")!.tags_csv_u, "x|y");
+  assert.equal(byGrp.get("A")!.any_tag, "x");
+  assert.equal(byGrp.get("A")!.any_last, "y");
+  assert.ok(Math.abs((byGrp.get("A")!.delta as number) - (40 / 3 - 11.25)) < 1e-9);
+  assert.ok(Math.abs((byGrp.get("A")!.rev_delta as number) - (11.25 - 40 / 3)) < 1e-9);
+  assert.deepEqual(byGrp.get("B")!.tags_w, []);
+  assert.equal(byGrp.get("B")!.tags_csv, null);
+  assert.equal(byGrp.get("B")!.any_tag, null);
+  assert.equal(byGrp.get("B")!.any_last, null);
+  assert.equal(byGrp.get("C")!.tags_csv, "");
+
+  // Empty table & window parity.
+  const emptyRows = LE.agg((r: any) => ({
+    ga: r.tag.groupArray(),
+    gua: r.tag.groupUniqArray(),
+    sa: r.tag.stringAgg(","),
+    a1: r.tag.any(),
+    a2: r.tag.anyLast(),
+  })).collect();
+  assert.deepEqual([...emptyRows.rows()].map((r) => ({ ...r })), [{ ga: [], gua: [], sa: null, a1: null, a2: null }]);
+
+  const winLocal = L
+    .filter((r: any) => r.grp.eq("A"))
+    .select((r: any) => ({
+      id: r.id,
+      ga_cum: r.tag.groupArray().cum({ by: r.grp, orderBy: r.id }),
+      gua_cum: r.tag.groupUniqArray().cum({ by: r.grp, orderBy: r.id }),
+      sa_roll: r.tag.stringAgg(",").roll({ rows: 2, by: r.grp, orderBy: r.id, minPeriods: 2 }),
+    }))
+    .sortBy("id")
+    .collect();
+  const winList = [...winLocal.rows()];
+  assert.deepEqual(winList.map((r) => r.ga_cum), [["x"], ["x"], ["x", "x"], ["x", "x", "y"]]);
+  assert.deepEqual(winList.map((r) => r.gua_cum), [["x"], ["x"], ["x"], ["x", "y"]]);
+  assert.deepEqual(winList.map((r) => r.sa_roll), [null, null, null, "x,y"]);
+
+  // isIn(LocalFrame) parity with ClickHouse server.
+  const serverIn = await conn.attach(
+    S.select((r) => ({
+      id: r.id,
+      grp_in: r.grp.isIn(SF.select("grp")),
+      grp_or: r.grp.isIn(SF.select("grp")).or(r.grp.eq("C")),
+      grp_not: r.grp.isIn(SF.select("grp")).not(),
+      val_in: r.val.isIn(SF.select("val")),
+      empty_in: r.grp.isIn(SE.select("grp")),
+      label: when([[r.grp.isIn(SF.select("grp")), "hit"]], "miss"),
+    })).sortBy("id"),
+  ).collect();
+  const localIn = L.select((r: any) => ({
+    id: r.id,
+    grp_in: r.grp.isIn(LF.select("grp")),
+    grp_or: r.grp.isIn(LF.select("grp")).or(r.grp.eq("C")),
+    grp_not: r.grp.isIn(LF.select("grp")).not(),
+    val_in: r.val.isIn(LF.select("val")),
+    empty_in: r.grp.isIn(LE.select("grp")),
+    label: when([[r.grp.isIn(LF.select("grp")), "hit"]], "miss"),
+  })).sortBy("id").collect();
+  assert.deepEqual(
+    [...localIn.rows()].map((r) => ({ ...r })),
+    [...serverIn.rows()].map((r) => ({ ...r })),
+  );
+
+  // Mixing server Frame into LocalFrame isIn() throws E-UNSUPPORTED-LOCAL, and LocalFrame into server Frame throws E-TYPE.
+  assert.equal(codeOf(() => L.filter((r: any) => r.grp.isIn(SF.select("grp") as never))), "E-UNSUPPORTED-LOCAL");
+  assert.equal(codeOf(() => S.filter((r) => r.grp.isIn(LF.select("grp") as never))), "E-TYPE");
+});
+
 test("O-5 [fixture]: exact quantile/median on Decimal(18, 2), Decimal(18, 8), and Decimal(38, 8) matches ClickHouse across agg, where, distinct, over, cum, roll, and empty/all-NULL groups", async () => {
   db.exec(`DROP TABLE IF EXISTS default.local_dec_quantile`);
   db.exec(`DROP TABLE IF EXISTS default.local_dec_quantile_empty`);

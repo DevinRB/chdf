@@ -93,7 +93,7 @@ import {
   unwrapDtype,
   type ColumnInit,
 } from "./result.ts";
-import { localFrameData, localSubquery, registerLocalFrameData, subqueryFrame } from "./semantics.ts";
+import { localFrameData, localSubquery, registerLocalFrameData, registerLocalSubquery, registerSubqueryFrame, subqueryFrame } from "./semantics.ts";
 import type { Col } from "./sql.ts";
 import { atMost, given, strict } from "./takes.ts";
 import {
@@ -151,6 +151,11 @@ const ALLOWED_KERNELS = /* @__PURE__ */ new Set([
   "last",
   "argMax",
   "argMin",
+  "groupArray",
+  "groupUniqArray",
+  "stringAgg",
+  "any",
+  "anyLast",
   "std",
   "var",
   "cov",
@@ -215,6 +220,9 @@ function checkTemporalCasts(node: Node, cols: readonly LocalCol[], varRts?: Read
       case "in":
         walk(n.arg, v);
         for (const val of n.values) walk(val, v);
+        return;
+      case "inSubquery":
+        walk(n.arg, v);
         return;
       case "case":
         for (const [w, th] of n.branches) {
@@ -395,6 +403,23 @@ function validateNode(
       const rt = ld.cols[0]!.rt as RType;
       if (rt.kind === "array" || rt.kind === "map" || rt.kind === "tuple" || rt.kind === "json" || rt.kind === "opaque") {
         notYet(`Compiling subquery() returning non-scalar ${rt.text || rt.kind}`);
+      }
+      return;
+    }
+    case "inSubquery": {
+      validateNode(node.arg, allowAgg, allowWindow, windowKind);
+      if (subqueryFrame(node)) {
+        unsupported("Server Frame isIn(frame) cannot be mixed with toLocal().");
+      }
+      const subFrame = localSubquery(node);
+      const ld = localFrameData(subFrame);
+      if (!ld) fail("E-TYPE", "isIn() requires a single-column Frame or LocalFrame.");
+      if (ld.cols.length !== 1) {
+        fail("E-TYPE", `isIn() requires a single-column frame, got ${ld.cols.length} columns.`);
+      }
+      const rt = ld.cols[0]!.rt as RType;
+      if (rt.kind === "array" || rt.kind === "map" || rt.kind === "tuple" || rt.kind === "json" || rt.kind === "opaque") {
+        notYet(`Compiling isIn(frame) over non-scalar ${rt.text || rt.kind}`);
       }
       return;
     }
@@ -1106,6 +1131,7 @@ function buildTable<S extends Schema>(data: LocalData, sourceMeta: ResultMeta, l
 
 const FLOAT64_DTYPE: ChDtype = { kind: "float", bits: 64 };
 const BOOL_DTYPE: ChDtype = { kind: "bool" };
+const STRING_DTYPE: ChDtype = { kind: "string" };
 const UINT64_DTYPE: ChDtype = { kind: "int", bits: 64, signed: false };
 
 function rtToBase(rt: RType): ChDtype {
@@ -1194,6 +1220,8 @@ function inferNodeRt(node: Node, cols: readonly LocalCol[], varRts?: ReadonlyMap
     }
     case "in":
       return BOOL;
+    case "inSubquery":
+      return nullable(BOOL, inferNodeRt(node.arg, cols, varRts).nullable);
     case "cast": {
       const argRt = inferNodeRt(node.arg, cols, varRts);
       const targetRt = rtOfTypeText(node.to);
@@ -1283,7 +1311,9 @@ function inferAggResultCol(name: string, node: Extract<Node, { kind: "agg" }>, c
     case "first":
     case "last":
     case "argMax":
-    case "argMin": {
+    case "argMin":
+    case "any":
+    case "anyLast": {
       const argCol = node.args[0]?.kind === "col" ? cols.find((c) => c.info.name === (node.args[0] as { name: string }).name) : undefined;
       const argBase = argCol ? argCol.base : inferNodeBase(node.args[0]!, cols);
       const argText = argCol ? argCol.info.typeText : dtypeToText(argBase);
@@ -1291,6 +1321,17 @@ function inferAggResultCol(name: string, node: Extract<Node, { kind: "agg" }>, c
         ? Object.freeze({ name, typeText: argText, dtype: argBase })
         : makeNullableCol(name, argBase, argText);
     }
+    case "groupArray":
+    case "groupUniqArray": {
+      const argCol = node.args[0]?.kind === "col" ? cols.find((c) => c.info.name === (node.args[0] as { name: string }).name) : undefined;
+      const rawBase = argCol ? argCol.base : inferNodeBase(node.args[0]!, cols);
+      const itemBase = unwrapDtype(rawBase);
+      const arrDtype: ChDtype = { kind: "array", item: itemBase };
+      const arrText = `Array(${dtypeToText(itemBase)})`;
+      return Object.freeze({ name, typeText: arrText, dtype: arrDtype });
+    }
+    case "stringAgg":
+      return makeNullableCol(name, STRING_DTYPE, "String");
     case "sum": {
       const argBase = inferNodeBase(node.args[0]!, cols);
       let sumDtype: ChDtype;
@@ -1787,6 +1828,7 @@ const INSTANT_BASE: ChDtype = /* @__PURE__ */ Object.freeze({ kind: "datetime64"
 const DATE32_BASE: ChDtype = /* @__PURE__ */ Object.freeze({ kind: "date", wide: true });
 
 let activeSubCache: Map<Node, TypedVal> | undefined;
+let activeInSubCache: Map<Node, readonly TypedVal[]> | undefined;
 let activeNowNs: bigint | undefined;
 let activeDefaultNowNs: bigint | undefined;
 let activeExecNowNs: bigint | undefined;
@@ -1829,6 +1871,32 @@ function evalSubquery(node: Extract<Node, { kind: "subquery" }>): TypedVal {
   return out;
 }
 
+function evalInSubquery(node: Extract<Node, { kind: "inSubquery" }>): readonly TypedVal[] {
+  const cached = activeInSubCache?.get(node);
+  if (cached) return cached;
+  if (subqueryFrame(node)) unsupported("Server Frame isIn(frame) cannot be mixed with toLocal().");
+  const subFrame = localSubquery(node);
+  const ld = localFrameData(subFrame);
+  if (!ld) fail("E-TYPE", "isIn() requires a single-column Frame or LocalFrame.");
+  if (ld.cols.length !== 1) fail("E-TYPE", `isIn() requires a single-column frame, got ${ld.cols.length} columns.`);
+  const subData = ld.run() as LocalData;
+  const col = subData.cols[0]!;
+  const rt = col.rt as RType;
+  if (isCompositeBase(col.base) || col.base.kind === "json" || col.base.kind === "opaque") {
+    notYet(`Compiling isIn(frame) over non-scalar ${rt.text || rt.kind}`);
+  }
+  const values = subData.colData[0]!;
+  const items: TypedVal[] = [];
+  for (let i = 0; i < subData.numRows; i++) {
+    const v = values[i]!;
+    if (v === null) continue;
+    if (typeof v === "number" && Number.isNaN(v)) continue;
+    items.push({ v, base: col.base });
+  }
+  activeInSubCache?.set(node, items);
+  return items;
+}
+
 function evalRowExpr(
   node: Node,
   rowIdx: number,
@@ -1840,6 +1908,18 @@ function evalRowExpr(
   switch (node.kind) {
     case "subquery":
       return evalSubquery(node);
+    case "inSubquery": {
+      const target = evalRowExpr(node.arg, rowIdx, data, colIndex, env, winCache);
+      const items = evalInSubquery(node);
+      if (target.v === null) return { v: null, base: BOOL_DTYPE };
+      if (typeof target.v === "number" && Number.isNaN(target.v)) return { v: false, base: BOOL_DTYPE };
+      for (const item of items) {
+        if (compareNonNull(target.v, target.base, item.v, item.base, false) === 0) {
+          return { v: true, base: BOOL_DTYPE };
+        }
+      }
+      return { v: false, base: BOOL_DTYPE };
+    }
     case "col": {
       const idx = colIndex.get(node.name);
       if (idx === undefined) fail("E-NAME", `There is no column ${JSON.stringify(node.name)}.`);
@@ -2377,6 +2457,68 @@ function evalAggNode(
         }
         return best.val;
       }
+      case "groupArray":
+      case "groupUniqArray": {
+        const rawBase = inferNodeBase(node.args[0]!, data.cols);
+        const itemBase = unwrapDtype(rawBase);
+        const arrBase: ChDtype = { kind: "array", item: itemBase };
+        const uniq = node.kernel === "groupUniqArray" || node.distinct;
+        const seen = uniq ? new Set<string>() : undefined;
+        const out: unknown[] = [];
+        for (const r of matching) {
+          const tv = evalRowExpr(node.args[0]!, r, data, colIndex, undefined, winCache);
+          if (tv.v === null) continue;
+          if (seen) {
+            const key = groupKeyIdentity(tv.v, tv.base);
+            if (seen.has(key)) continue;
+            seen.add(key);
+          }
+          out.push(tv.base.kind === "float" && Object.is(tv.v, -0) ? 0 : tv.v);
+        }
+        return { v: out, base: arrBase };
+      }
+      case "stringAgg": {
+        const sep = node.options.sep ?? "";
+        const seen = node.distinct ? new Set<string>() : undefined;
+        const out: string[] = [];
+        for (const r of matching) {
+          const tv = evalRowExpr(node.args[0]!, r, data, colIndex, undefined, winCache);
+          if (tv.v === null) continue;
+          const s = String(tv.v);
+          if (seen) {
+            if (seen.has(s)) continue;
+            seen.add(s);
+          }
+          out.push(s);
+        }
+        return { v: out.length === 0 ? null : out.join(sep), base: STRING_DTYPE };
+      }
+      case "any":
+      case "anyLast": {
+        const argBase = inferNodeBase(node.args[0]!, data.cols);
+        let picked: TypedVal | undefined;
+        if (node.kernel === "any") {
+          for (const r of matching) {
+            const tv = evalRowExpr(node.args[0]!, r, data, colIndex, undefined, winCache);
+            if (tv.v !== null) {
+              picked = tv;
+              break;
+            }
+          }
+        } else {
+          for (let i = matching.length - 1; i >= 0; i--) {
+            const tv = evalRowExpr(node.args[0]!, matching[i]!, data, colIndex, undefined, winCache);
+            if (tv.v !== null) {
+              picked = tv;
+              break;
+            }
+          }
+        }
+        if (!picked) {
+          return { v: argBase.kind === "array" || argBase.kind === "map" ? defaultValueForDtype(argBase) : null, base: argBase };
+        }
+        return picked;
+      }
       case "mean": {
         const argBase = inferNodeBase(node.args[0]!, data.cols);
         if (argBase.kind === "decimal") {
@@ -2544,6 +2686,7 @@ function evalAggNode(
     node.kind === "bin" ||
     node.kind === "decimalDiv" ||
     node.kind === "in" ||
+    node.kind === "inSubquery" ||
     node.kind === "cast" ||
     node.kind === "as" ||
     node.kind === "at" ||
@@ -2568,6 +2711,15 @@ function evalAggNode(
         case "bin": return { ...n, lhs: rewrite(n.lhs), rhs: rewrite(n.rhs) };
         case "decimalDiv": return { ...n, num: rewrite(n.num), den: rewrite(n.den) };
         case "in": return { ...n, arg: rewrite(n.arg), values: n.values.map(rewrite) };
+        case "inSubquery": {
+          const rewrittenArg = rewrite(n.arg);
+          const made: Node = { ...n, arg: rewrittenArg };
+          const sub = localSubquery(n);
+          if (sub) registerLocalSubquery(made, sub);
+          const srv = subqueryFrame(n);
+          if (srv) registerSubqueryFrame(made, srv);
+          return made;
+        }
         case "cast": return { ...n, arg: rewrite(n.arg) };
         case "as": return { ...n, arg: rewrite(n.arg) };
         case "at": return { ...n, base: rewrite(n.base), key: rewrite(n.key) };
@@ -2784,6 +2936,9 @@ function collectWindows(node: Node, out: Extract<Node, { kind: "window" | "shift
       collectWindows(node.arg, out);
       for (const v of node.values) collectWindows(v, out);
       return;
+    case "inSubquery":
+      collectWindows(node.arg, out);
+      return;
     case "case":
       for (const [w, th] of node.branches) {
         collectWindows(w, out);
@@ -2825,6 +2980,9 @@ function collectAggLeaves(node: Node, out: Extract<Node, { kind: "agg" }>[]): vo
     case "in":
       collectAggLeaves(node.arg, out);
       for (const v of node.values) collectAggLeaves(v, out);
+      return;
+    case "inSubquery":
+      collectAggLeaves(node.arg, out);
       return;
     case "case":
       for (const [w, th] of node.branches) {
@@ -3656,6 +3814,14 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
             case "bin": return { ...n, lhs: rewriteJoinCol(n.lhs), rhs: rewriteJoinCol(n.rhs) };
             case "decimalDiv": return { ...n, num: rewriteJoinCol(n.num), den: rewriteJoinCol(n.den) };
             case "in": return { ...n, arg: rewriteJoinCol(n.arg), values: n.values.map(rewriteJoinCol) };
+            case "inSubquery": {
+              const made: Node = { ...n, arg: rewriteJoinCol(n.arg) };
+              const sub = localSubquery(n);
+              if (sub) registerLocalSubquery(made, sub);
+              const srv = subqueryFrame(n);
+              if (srv) registerSubqueryFrame(made, srv);
+              return made;
+            }
             case "cast": return { ...n, arg: rewriteJoinCol(n.arg) };
             case "as": return { ...n, arg: rewriteJoinCol(n.arg) };
             case "at": return { ...n, base: rewriteJoinCol(n.base), key: rewriteJoinCol(n.key) };
@@ -4184,12 +4350,14 @@ class LocalFrameImpl {
   /** @internal */
   _run(execNowOverride?: bigint): LocalData {
     const prevSub = activeSubCache;
+    const prevInSub = activeInSubCache;
     const prevNow = activeNowNs;
     const prevDefaultNow = activeDefaultNowNs;
     const prevExecNow = activeExecNowNs;
     if (execNowOverride !== undefined) activeExecNowNs = execNowOverride;
     if (activeDefaultNowNs === undefined && this.#nowNs !== undefined) activeDefaultNowNs = this.#nowNs;
     activeSubCache = new Map();
+    activeInSubCache = new Map();
     activeNowNs = activeExecNowNs ?? this.#nowNs ?? activeDefaultNowNs ?? prevNow;
     try {
       let data = readTableData(this.#source);
@@ -4209,6 +4377,7 @@ class LocalFrameImpl {
       return data;
     } finally {
       activeSubCache = prevSub;
+      activeInSubCache = prevInSub;
       activeNowNs = prevNow;
       activeDefaultNowNs = prevDefaultNow;
       activeExecNowNs = prevExecNow;

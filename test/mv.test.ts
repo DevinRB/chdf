@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { build } from "esbuild";
 import { Engine } from "../dogfood/engine.ts";
 import { runCli } from "../src/cli.ts";
-import { ago, catalog, ChdfError, count, createModel, param, sql, subquery, t, tableRef } from "../src/index.ts";
+import { ago, catalog, ChdfError, count, createModel, law, param, sql, subquery, t, tableRef } from "../src/index.ts";
 import { seal, synthesizeMv } from "../src/seal.ts";
 import { verifyManifest, verifyManifestSignature } from "../src/sealed.ts";
 
@@ -366,9 +366,8 @@ test("§12.5, L8 [fixture]: synthesizeMv refuses unsupported plan shapes, parame
   // Windows & order-dependent reductions -> E-CAPABILITY
   assert.equal(refusal(() => synthesizeMv(a.assign((r) => ({ s: r.x.sum().over({ by: "id" }) })).groupBy("id").agg((r) => ({ m: r.s.max() })))).code, "E-CAPABILITY");
   assert.equal(refusal(() => synthesizeMv(a.assign((r) => ({ p: r.x.shift(1, { by: "id", orderBy: "ts" }) })).groupBy("id").agg((r) => ({ m: r.p.max() })))).code, "E-CAPABILITY");
-  assert.equal(refusal(() => synthesizeMv(a.groupBy("id").agg((r) => ({ f: r.x.first({ orderBy: "ts" }) })))).code, "E-CAPABILITY");
-  assert.equal(refusal(() => synthesizeMv(a.groupBy("id").agg((r) => ({ l: r.x.last({ orderBy: "ts" }) })))).code, "E-CAPABILITY");
   assert.equal(refusal(() => synthesizeMv(a.groupBy("id").agg((r) => ({ e: r.x.ewm({ halflife: "1h", orderBy: "ts" }) })))).code, "E-CAPABILITY");
+  assert.equal(refusal(() => synthesizeMv(a.filter((r) => r.id.isIn(a.select("id"))).groupBy("id").agg(() => ({ n: count() })))).code, "E-CAPABILITY");
 
   // Unbound param, bound param, relativeTime, raw SQL -> E-CAPABILITY
   assert.equal(refusal(() => synthesizeMv(a.filter((r) => r.x.gt(param("min_x"))).groupBy("id").agg(() => ({ n: count() })))).code, "E-CAPABILITY");
@@ -580,10 +579,107 @@ test("§5.1, §12.5 [fixture]: synthesizeMv rejects scalar subquery() with E-CAP
   assert.equal(refusal(() => synthesizeMv(q)).code, "E-CAPABILITY");
 });
 
-test("§5.3, §12.5 [fixture]: synthesizeMv rejects argMax/argMin with E-CAPABILITY (#511)", () => {
-  const tbl = tableRef("mkt", "mv_arg_t", { k: t.String, ts: t.UInt32, v: t.Int64 });
-  const qMax = tbl.groupBy("k", { dropNull: true }).agg((r) => ({ m: r.v.argMax(r.ts) }));
-  const qMin = tbl.groupBy("k", { dropNull: true }).agg((r) => ({ m: r.v.argMin([r.k, r.ts]) }));
-  assert.equal(refusal(() => synthesizeMv(qMax)).code, "E-CAPABILITY");
-  assert.equal(refusal(() => synthesizeMv(qMin)).code, "E-CAPABILITY");
+test("S1, S2, S3, S4, S5, L8, L10 [fixture]: synthesizeMv lowers argMax, argMin, first, and last to AggregatingMergeTree State/Merge DDL with multi-batch parity (§5.3, §12.5, #531)", () => {
+  const mvDb = "mv_arg_531";
+  db.exec(`DROP DATABASE IF EXISTS ${mvDb}`);
+  db.create(mvDb);
+  db.exec(`
+    CREATE TABLE ${mvDb}.events (
+      k String,
+      ts DateTime64(3, 'UTC'),
+      seq UInt32,
+      flag Bool,
+      score Nullable(Float64),
+      v Nullable(Int64),
+      dec Decimal(18, 2),
+      tags Array(String),
+      meta Map(String, Int64),
+      status Enum8('ok' = 1, 'err' = 2)
+    ) ENGINE = MergeTree() ORDER BY (k, ts, seq)
+  `);
+  const tbl = tableRef(mvDb, "events", {
+    k: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    seq: t.UInt32,
+    flag: t.Bool,
+    score: t.Nullable(t.Float64),
+    v: t.Nullable(t.Int64),
+    dec: t.Decimal(18, 2),
+    tags: t.Array(t.String),
+    meta: t.Map(t.String, t.Int64),
+    status: t.Enum8({ ok: 1, err: 2 }),
+  }).expect(law.unique("k", "ts", "seq"), { assume: true });
+
+  // 1. Grouped argMax/argMin/first/last across scalar, Nullable, Bool, Decimal, Enum, Array, Map, float NaN keys, priority tuples, mixed asc/desc, and .where().
+  const q = tbl
+    .groupBy("k", { dropNull: true })
+    .agg((r) => ({
+      latest_v: r.v.argMax([r.ts, r.seq]),
+      earliest_v: r.v.argMin([r.ts, r.seq]),
+      latest_score_v: r.v.argMax(r.score),
+      earliest_score_v: r.v.argMin(r.score),
+      pref_v: r.v.argMax([r.flag, r.ts, r.seq]),
+      pref_pos_v: r.v.argMax([r.v.gt(0), r.ts, r.seq]).where(r.flag.eq(true)),
+      latest_pos_bool: r.v.gt(0).argMax([r.ts, r.seq]),
+      latest_dec: r.dec.argMax([r.ts, r.seq]),
+      latest_status: r.status.argMax([r.ts, r.seq]),
+      latest_tags: r.tags.argMax([r.ts, r.seq]).where(r.flag.eq(true)),
+      latest_meta: r.meta.argMax([r.ts, r.seq]).where(r.flag.eq(true)),
+      first_v: r.v.first({ orderBy: [{ by: r.score, nulls: "first" }, { by: r.ts, dir: "asc" }, { by: r.seq, dir: "desc" }] }),
+      last_v: r.v.last({ orderBy: [{ by: r.ts, dir: "desc" }, { by: r.seq, dir: "asc" }] }),
+      first_tags_f: r.tags.first({ orderBy: [r.ts, r.seq] }).where(r.flag.eq(true)),
+    }))
+    .sortBy("k");
+
+  const mv = synthesizeMv(q, { database: mvDb, tableName: "events_mv_tgt", viewName: "events_mv" });
+  assert.match(mv.tableDdl, /AggregateFunction\(argMaxOrNull,/);
+  assert.match(mv.tableDdl, /AggregateFunction\(argMinOrNull,/);
+  assert.match(mv.tableDdl, /AggregateFunction\(argMaxOrNullIf,/);
+  assert.match(mv.viewDdl, /argMaxOrNullState\(/);
+  assert.match(mv.rollupReadSql, /argMaxOrNullMerge\(/);
+
+  db.exec(mv.tableDdl);
+  db.exec(mv.viewDdl);
+
+  // Multi-batch inserts to force separate AggregatingMergeTree parts merged at read time.
+  db.exec(`
+    INSERT INTO ${mvDb}.events VALUES
+      ('A', '2026-01-01 00:00:00.000', 1, true,  1.5,  10, 10.25, ['x'], {'a': 1}, 'ok'),
+      ('A', '2026-01-01 00:00:01.000', 2, false, nan,  20, 20.50, ['y'], {'b': 2}, 'err'),
+      ('B', '2026-01-01 00:00:00.000', 1, false, NULL, NULL, 0.00, [], {}, 'ok')
+  `);
+  db.exec(`
+    INSERT INTO ${mvDb}.events VALUES
+      ('A', '2026-01-01 00:00:02.000', 3, true,  -2.0, NULL, 30.75, ['z'], {'c': 3}, 'ok'),
+      ('A', '2026-01-01 00:00:02.000', 4, false, NULL, 40, 40.00, ['w'], {'d': 4}, 'err'),
+      ('C', '2026-01-01 00:00:00.000', 1, true,  nan,  50, 50.00, ['c'], {'c': 5}, 'ok')
+  `);
+
+  assert.deepEqual(db.query(mv.rollupReadSql), runRaw(db, q));
+
+  // 2. Keyless empty-table argMax/argMin/first/last check (S4).
+  db.exec(`CREATE TABLE ${mvDb}.events_empty AS ${mvDb}.events`);
+  const emptyTbl = tableRef(mvDb, "events_empty", {
+    k: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    seq: t.UInt32,
+    flag: t.Bool,
+    score: t.Nullable(t.Float64),
+    v: t.Nullable(t.Int64),
+    dec: t.Decimal(18, 2),
+    tags: t.Array(t.String),
+    meta: t.Map(t.String, t.Int64),
+    status: t.Enum8({ ok: 1, err: 2 }),
+  });
+  const qEmpty = emptyTbl.agg((r) => ({
+    mx: r.v.argMax(r.ts),
+    mn: r.v.argMin(r.ts),
+    tg: r.tags.argMax(r.ts),
+    mp: r.meta.argMin(r.ts),
+  }));
+  const mvEmpty = synthesizeMv(qEmpty, { database: mvDb, tableName: "empty_mv_tgt", viewName: "empty_mv" });
+  db.exec(mvEmpty.tableDdl);
+  db.exec(mvEmpty.viewDdl);
+  assert.deepEqual(db.query(mvEmpty.rollupReadSql), runRaw(db, qEmpty));
+  db.exec(`DROP DATABASE IF EXISTS ${mvDb}`);
 });

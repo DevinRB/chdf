@@ -104,6 +104,7 @@ const receivers: Record<string, readonly [group: string, receiver: () => unknown
   OrderKernels: ["Reductions", () => probe.c.n],
   NumericKernels: ["Reductions", () => probe.c.n],
   BoolKernels: ["Reductions", () => probe.c.b],
+  StringKernels: ["Reductions", () => probe.c.s],
   AggOps: ["Reductions", () => probe.c.n.sum()],
   TypeSpecs: ["Types and constructors", () => lib["t"]],
   ParamBuilder: ["Types and constructors", () => lib["param"]],

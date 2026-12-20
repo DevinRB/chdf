@@ -545,7 +545,14 @@ function replayNode(
         case "mean":
         case "min":
         case "max":
+        case "groupArray":
+        case "groupUniqArray":
+        case "any":
+        case "anyLast":
           made = args[0]![kernel]();
+          break;
+        case "stringAgg":
+          made = args[0]!.stringAgg(node.options.sep ?? "");
           break;
         case "cov":
           made = ddof !== undefined ? args[0]!.cov(args[1]!, { ddof }) : args[0]!.cov(args[1]!);
@@ -593,6 +600,17 @@ function replayNode(
       const existing = subqueryFrame(node);
       if (existing) return subqueryImpl(existing);
       return subqueryImpl(frameFromPlan(node.plan, frames));
+    }
+    case "inSubquery": {
+      const arg = ex(node.arg);
+      const local = localSubquery(node);
+      if (local) return arg.isIn(local);
+      if (hasRawPlanNode(node.plan)) {
+        return fail("E-IR", "Raw SQL fragments are not permitted in semantic model expressions (L8, L11).");
+      }
+      const existing = subqueryFrame(node);
+      if (existing) return arg.isIn(existing);
+      return arg.isIn(frameFromPlan(node.plan, frames));
     }
     case "lambda":
       return fail("E-IR", "Unexpected standalone lambda expression in semantic model.");
@@ -970,6 +988,10 @@ function nodeCols(root: Node): Set<string> {
     }
     const n = cur as Node;
     if (n.kind === "subquery") continue;
+    if (n.kind === "inSubquery") {
+      stack.push(n.arg);
+      continue;
+    }
     if (n.kind === "col") out.add(n.name);
     else for (const v of Object.values(n)) stack.push(v);
   }

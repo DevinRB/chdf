@@ -6858,6 +6858,240 @@ test("L7, L8, L9, S25 [fixture]: scalar subquery() executes #495 queries, preser
   assert.equal(refusal(() => acct.assign(() => ({ x: subquery(opq.select("pt").limit(1)) })).sql()).code, "E-CAPABILITY");
 });
 
+test("S3, S4, S5, S10, S27, L8, L9 [fixture]: groupArray, groupUniqArray, stringAgg, any, anyLast, agg-grain subquery(), isIn(frame), and scalar subquery CAST AS Nullable (§5.1, §5.3, #531)", async () => {
+  db.exec(`DROP TABLE IF EXISTS market.c531_items`);
+  db.exec(`DROP TABLE IF EXISTS market.c531_empty`);
+  db.exec(`DROP TABLE IF EXISTS market.c531_filter`);
+  db.exec(`
+    CREATE TABLE market.c531_items (
+      id UInt32,
+      grp String,
+      ts DateTime64(3, 'UTC'),
+      tag Nullable(String),
+      val Nullable(Float64),
+      amt Nullable(Int64),
+      flag Bool,
+      dec Decimal(10, 2),
+      uid UUID,
+      ip4 IPv4,
+      ip6 IPv6,
+      st Enum8('a' = 1, 'b' = 2)
+    ) ENGINE = MergeTree() ORDER BY (grp, id)
+  `);
+  db.exec(`CREATE TABLE market.c531_empty AS market.c531_items`);
+  db.exec(`
+    CREATE TABLE market.c531_filter (
+      grp Nullable(String),
+      val Nullable(Float64),
+      st Nullable(String)
+    ) ENGINE = Memory
+  `);
+  db.exec(`
+    INSERT INTO market.c531_items VALUES
+      (1, 'A', '2026-01-01 00:00:00.000', 'x',   1.0,  10,  true,  1.25, '00000000-0000-0000-0000-000000000001', '1.2.3.4', '::1', 'a'),
+      (2, 'A', '2026-01-01 01:00:00.000', NULL,  -0.0, 20,  false, 2.50, '00000000-0000-0000-0000-000000000002', '1.2.3.5', '::2', 'b'),
+      (3, 'A', '2026-01-01 02:00:00.000', 'x',   0.0,  10,  true,  1.25, '00000000-0000-0000-0000-000000000001', '1.2.3.4', '::1', 'a'),
+      (4, 'A', '2026-01-01 03:00:00.000', 'y',   nan,  NULL, true, 3.00, '00000000-0000-0000-0000-000000000003', '1.2.3.6', '::3', 'a'),
+      (5, 'B', '2026-01-01 00:00:00.000', NULL,  NULL, NULL, false, 0.00, '00000000-0000-0000-0000-000000000004', '1.2.3.7', '::4', 'b'),
+      (6, 'C', '2026-01-01 00:00:00.000', '',    nan,  5,    true,  5.00, '00000000-0000-0000-0000-000000000005', '1.2.3.8', '::5', 'a')
+  `);
+  db.exec(`INSERT INTO market.c531_filter VALUES ('A', 0.0, 'a'), (NULL, NULL, NULL), ('Z', nan, 'z')`);
+
+  const items = tableRef("market", "c531_items", {
+    id: t.UInt32,
+    grp: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    tag: t.Nullable(t.String),
+    val: t.Nullable(t.Float64),
+    amt: t.Nullable(t.Int64),
+    flag: t.Bool,
+    dec: t.Decimal(10, 2),
+    uid: t.UUID,
+    ip4: t.IPv4,
+    ip6: t.IPv6,
+    st: t.Enum8({ a: 1, b: 2 }),
+  }).expect(law.unique("id"), { assume: true });
+  const empty = tableRef("market", "c531_empty", {
+    id: t.UInt32,
+    grp: t.String,
+    ts: t.DateTime64(3, "UTC"),
+    tag: t.Nullable(t.String),
+    val: t.Nullable(t.Float64),
+    amt: t.Nullable(t.Int64),
+    flag: t.Bool,
+    dec: t.Decimal(10, 2),
+    uid: t.UUID,
+    ip4: t.IPv4,
+    ip6: t.IPv6,
+    st: t.Enum8({ a: 1, b: 2 }),
+  });
+  const flt = tableRef("market", "c531_filter", {
+    grp: t.Nullable(t.String),
+    val: t.Nullable(t.Float64),
+    st: t.Nullable(t.String),
+  });
+
+  const conn = await connect({ url: "http://engine.invalid", transport: db.transport() });
+  const collectRows = async (frame: any): Promise<Record<string, any>[]> =>
+    [...(await conn.attach(frame).collect()).rows()].map((row) => ({ ...row }));
+  try {
+    // 1. Collection & pick reductions (groupBy, where, distinct, float S5 dedup, empty/all-NULL -> NULL for stringAgg vs "" for [""]).
+    const globalMeanAmt = items.agg((x) => ({ m: x.amt.mean() }));
+    const grouped = await collectRows(
+      items
+        .groupBy("grp")
+        .agg((r) => ({
+          tags_w: r.tag.groupArray().where(r.flag.eq(true)),
+          tags_uniq: r.tag.groupUniqArray(),
+          tags_dist: r.tag.groupArray().distinct(),
+          vals_uniq: r.val.groupUniqArray(),
+          tags_csv: r.tag.stringAgg(","),
+          tags_csv_uniq: r.tag.stringAgg("|").distinct(),
+          st_csv: r.st.stringAgg("-").distinct(),
+          any_tag: r.tag.any(),
+          any_last_tag: r.tag.anyLast(),
+          delta_amt: r.amt.mean().sub(subquery(globalMeanAmt)),
+          rev_delta_amt: subquery(globalMeanAmt).sub(r.amt.mean()),
+          coalesced_delta: r.amt.mean().sub(subquery(globalMeanAmt).coalesce(0)),
+        }))
+        .sortBy("grp"),
+    );
+    assert.equal(grouped.length, 3);
+    const byGrp = new Map(grouped.map((row) => [row["grp"], row]));
+    const rowA = byGrp.get("A")!;
+    assert.deepEqual([...(rowA["tags_w"] as string[])].sort(), ["x", "x", "y"]);
+    assert.deepEqual([...(rowA["tags_uniq"] as string[])].sort(), ["x", "y"]);
+    assert.deepEqual([...(rowA["tags_dist"] as string[])].sort(), ["x", "y"]);
+    // Float S5 dedup: -0.0 and +0.0 collapse into one 0; nan preserved once.
+    const valsA = rowA["vals_uniq"] as (number | null)[];
+    assert.equal(valsA.length, 3, `expected [0, 1, NaN], got ${JSON.stringify(valsA)}`);
+    assert.equal(valsA.filter((v) => v === 0).length, 1);
+    assert.equal(valsA.filter((v) => v === 1).length, 1);
+    assert.equal(valsA.filter((v) => typeof v === "number" && Number.isNaN(v)).length, 1);
+    assert.deepEqual((rowA["tags_csv"] as string).split(",").sort(), ["x", "x", "y"]);
+    assert.deepEqual((rowA["tags_csv_uniq"] as string).split("|").sort(), ["x", "y"]);
+    assert.deepEqual((rowA["st_csv"] as string).split("-").sort(), ["a", "b"]);
+    assert.ok(["x", "y"].includes(rowA["any_tag"] as string));
+    assert.ok(["x", "y"].includes(rowA["any_last_tag"] as string));
+    // mean(amt for A) = (10+20+10)/3 = 13.3333..., globalMean = (10+20+10+5)/4 = 11.25
+    assert.ok(Math.abs((rowA["delta_amt"] as number) - (40 / 3 - 11.25)) < 1e-9);
+    assert.ok(Math.abs((rowA["rev_delta_amt"] as number) - (11.25 - 40 / 3)) < 1e-9);
+    assert.ok(Math.abs((rowA["coalesced_delta"] as number) - (40 / 3 - 11.25)) < 1e-9);
+
+    const rowB = byGrp.get("B")!;
+    assert.deepEqual(rowB["tags_w"], []);
+    assert.deepEqual(rowB["tags_uniq"], []);
+    assert.equal(rowB["tags_csv"], null);
+    assert.equal(rowB["tags_csv_uniq"], null);
+    assert.equal(rowB["any_tag"], null);
+    assert.equal(rowB["any_last_tag"], null);
+    assert.equal(rowB["delta_amt"], null);
+
+    const rowC = byGrp.get("C")!;
+    assert.equal(rowC["tags_csv"], "");
+    assert.equal(rowC["any_tag"], "");
+    assert.equal(rowC["any_last_tag"], "");
+
+    // 2. Empty table: stringAgg/any/anyLast -> NULL, groupArray/groupUniqArray -> [] (S4).
+    const emptyAgg = await collectRows(
+      empty.agg((r) => ({
+        ga: r.tag.groupArray(),
+        gua: r.tag.groupUniqArray(),
+        sa: r.tag.stringAgg(","),
+        a1: r.tag.any(),
+        a2: r.tag.anyLast(),
+      })),
+    );
+    assert.deepEqual(emptyAgg, [{ ga: [], gua: [], sa: null, a1: null, a2: null }]);
+
+    // 3. Windows: over(), cum(), and stringAgg roll({ rows, minPeriods }).
+    const winRows = await collectRows(
+      items
+        .filter((r) => r.grp.eq("A"))
+        .select((r) => ({
+          id: r.id,
+          ga_cum: r.tag.groupArray().cum({ by: r.grp, orderBy: r.id }),
+          gua_cum: r.tag.groupUniqArray().cum({ by: r.grp, orderBy: r.id }),
+          sa_roll: r.tag.stringAgg(",").roll({ rows: 2, by: r.grp, orderBy: r.id, minPeriods: 2 }),
+          sa_over: r.tag.stringAgg(",").over({ by: r.grp }),
+        }))
+        .sortBy("id"),
+    );
+    assert.deepEqual(winRows.map((r) => r["ga_cum"]), [["x"], ["x"], ["x", "x"], ["x", "x", "y"]]);
+    assert.deepEqual(winRows.map((r) => r["gua_cum"]), [["x"], ["x"], ["x"], ["x", "y"]]);
+    assert.deepEqual(winRows.map((r) => r["sa_roll"]), [null, null, null, "x,y"]);
+    assert.deepEqual((winRows[0]!["sa_over"] as string).split(",").sort(), ["x", "x", "y"]);
+
+    // 4. Empty scalar subquery CAST(... AS Nullable(...)) across Bool, Decimal, UUID, IPv4, IPv6, Enum8 (no Code 125 / quoting syntax error).
+    const subTypes = await collectRows(
+      items
+        .filter((r) => r.id.eq(1))
+        .select(() => ({
+          e_bool: subquery(empty.select("flag").limit(1)),
+          e_dec: subquery(empty.select("dec").limit(1)),
+          e_uuid: subquery(empty.select("uid").limit(1)),
+          e_ip4: subquery(empty.select("ip4").limit(1)),
+          e_ip6: subquery(empty.select("ip6").limit(1)),
+          e_enum: subquery(empty.select("st").limit(1)),
+        })),
+    );
+    assert.deepEqual(subTypes, [{ e_bool: null, e_dec: null, e_uuid: null, e_ip4: null, e_ip6: null, e_enum: null }]);
+
+    // 5. col.isIn(singleColFrame) inside OR, NOT, when(), nullable subqueries (L9), float -0/+0/NaN (S5/S27), and Enum vs String.
+    const subRows = await collectRows(
+      items
+        .select((r) => ({
+          id: r.id,
+          grp_in: r.grp.isIn(flt.select("grp")),
+          grp_or: r.grp.isIn(flt.select("grp")).or(r.grp.eq("C")),
+          grp_not: r.grp.isIn(flt.select("grp")).not(),
+          val_in: r.val.isIn(flt.select("val")),
+          st_in: r.st.isIn(flt.select("st")),
+          empty_in: r.grp.isIn(empty.select("grp")),
+          label: when([[r.grp.isIn(flt.select("grp")), "hit"]], "miss"),
+        }))
+        .sortBy("id"),
+    );
+    assert.deepEqual(subRows, [
+      { id: 1, grp_in: true,  grp_or: true,  grp_not: false, val_in: false, st_in: true,  empty_in: false, label: "hit" },
+      // id=2 has val=-0.0 -> matches 0.0 in flt (S5)!
+      { id: 2, grp_in: true,  grp_or: true,  grp_not: false, val_in: true,  st_in: false, empty_in: false, label: "hit" },
+      { id: 3, grp_in: true,  grp_or: true,  grp_not: false, val_in: true,  st_in: true,  empty_in: false, label: "hit" },
+      // id=4 has val=NaN -> does NOT match NaN in flt (S27)!
+      { id: 4, grp_in: true,  grp_or: true,  grp_not: false, val_in: false, st_in: true,  empty_in: false, label: "hit" },
+      // id=5 has val=NULL -> NULL IN (sub) is NULL even though flt contains NULL!
+      { id: 5, grp_in: false, grp_or: false, grp_not: true,  val_in: null,  st_in: false, empty_in: false, label: "miss" },
+      { id: 6, grp_in: false, grp_or: true,  grp_not: true,  val_in: false, st_in: true,  empty_in: false, label: "miss" },
+    ]);
+  } finally {
+    await conn.disconnect();
+  }
+
+  // Refusals: distinct() on groupUniqArray/any/anyLast (E-COMBO), roll() on groupArray/groupUniqArray (E-CAPABILITY),
+  // non-string stringAgg sep (E-TYPE), and multi-column/incompatible isIn(frame) (E-TYPE).
+  const refusal = (run: () => unknown): ChdfError => {
+    try {
+      run();
+      assert.fail("expected ChdfError");
+    } catch (e) {
+      assert.ok(e instanceof ChdfError, String(e));
+      return e;
+    }
+  };
+  assert.equal(refusal(() => items.agg((r) => ({ x: r.tag.groupUniqArray().distinct() })).sql()).code, "E-COMBO");
+  assert.equal(refusal(() => items.agg((r) => ({ x: r.tag.any().distinct() })).sql()).code, "E-COMBO");
+  assert.equal(refusal(() => items.agg((r) => ({ x: r.tag.anyLast().distinct() })).sql()).code, "E-COMBO");
+  assert.equal(refusal(() => items.select((r) => ({ x: r.tag.groupArray().roll({ rows: 2, orderBy: r.id }) })).sql()).code, "E-CAPABILITY");
+  assert.equal(refusal(() => items.select((r) => ({ x: r.tag.groupUniqArray().roll({ rows: 2, orderBy: r.id }) })).sql()).code, "E-CAPABILITY");
+  assert.equal(refusal(() => items.agg((r) => ({ x: r.tag.stringAgg(123 as never) })).sql()).code, "E-TYPE");
+  assert.equal(refusal(() => items.filter((r) => r.grp.isIn(flt.select("grp", "st") as never)).sql()).code, "E-TYPE");
+  assert.equal(refusal(() => items.filter((r) => r.amt.isIn(flt.select("grp") as never)).sql()).code, "E-TYPE");
+  assert.equal(refusal(() => items.agg((r) => ({ x: r.amt.mean().sub(r.amt as never) })).sql()).code, "E-COMBO");
+  // S10 advisory on any()/anyLast() without uniqueness proof.
+  const adv = items.groupBy("grp").agg((r) => ({ a: r.tag.any(), b: r.tag.anyLast() })).advise();
+  assert.ok(adv.filter((x) => x.code === "A-NONUNIQUE-ORDER").length >= 2);
+});
+
 test("O-5 [fixture]: exact quantile/median on Decimal(18, 2), Decimal(18, 8), and Decimal(38, 8) across agg, groupBy, where, distinct, over, cum, roll, and empty/all-NULL groups (#514)", () => {
   db.exec(`DROP TABLE IF EXISTS market.dec_quantile_514`);
   db.exec(`DROP TABLE IF EXISTS market.dec_quantile_empty_514`);

@@ -170,5 +170,37 @@
   },
   "nthValue [where, distinct]": {
     "error": "E-COMBO"
+  },
+  "groupArray []": "ok",
+  "groupArray [where]": "ok",
+  "groupArray [distinct]": "ok",
+  "groupArray [where, distinct]": "ok",
+  "groupUniqArray []": "ok",
+  "groupUniqArray [where]": "ok",
+  "groupUniqArray [distinct]": {
+    "error": "E-COMBO"
+  },
+  "groupUniqArray [where, distinct]": {
+    "error": "E-COMBO"
+  },
+  "stringAgg []": "ok",
+  "stringAgg [where]": "ok",
+  "stringAgg [distinct]": "ok",
+  "stringAgg [where, distinct]": "ok",
+  "any []": "ok",
+  "any [where]": "ok",
+  "any [distinct]": {
+    "error": "E-COMBO"
+  },
+  "any [where, distinct]": {
+    "error": "E-COMBO"
+  },
+  "anyLast []": "ok",
+  "anyLast [where]": "ok",
+  "anyLast [distinct]": {
+    "error": "E-COMBO"
+  },
+  "anyLast [where, distinct]": {
+    "error": "E-COMBO"
   }
 }

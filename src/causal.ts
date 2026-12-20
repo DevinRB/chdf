@@ -361,6 +361,7 @@ export function checkCausalPlan(
       case "bin": fn(n.lhs, [...p, "lhs"]); fn(n.rhs, [...p, "rhs"]); return;
       case "decimalDiv": fn(n.num, [...p, "num"]); fn(n.den, [...p, "den"]); return;
       case "in": fn(n.arg, [...p, "arg"]); n.values.forEach((v, i) => fn(v, [...p, "values", i])); return;
+      case "inSubquery": fn(n.arg, [...p, "arg"]); return;
       case "case":
         n.branches.forEach(([c, v], i) => { fn(c, [...p, "branches", i, 0]); fn(v, [...p, "branches", i, 1]); });
         if (n.otherwise) fn(n.otherwise, [...p, "otherwise"]);
@@ -521,6 +522,14 @@ export function checkCausalPlan(
         const sub = analyze(node.plan, [...at, "plan"]);
         if (!inputState.wholeSample && sub.wholeSample) {
           report(at, verb, "subquery() embeds a whole-sample aggregate in a row-level frame, leaking future rows.");
+        }
+        return;
+      }
+      if (node.kind === "inSubquery") {
+        visit(node.arg, [...at, "arg"]);
+        const sub = analyze(node.plan, [...at, "plan"]);
+        if (!inputState.wholeSample && sub.wholeSample) {
+          report(at, verb, "isIn(frame) embeds a whole-sample frame in a row-level frame, leaking future rows.");
         }
         return;
       }

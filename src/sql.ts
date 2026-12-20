@@ -26,7 +26,7 @@ import { IR_VERSION, canonicalText, planHash, type PlanNode } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
 import { ledgerOf, type Proof } from "./evidence.ts";
-import { ANY, BOOL, FLOAT, UINT64, fullKeyType, joinKeys, laterClockType, meetsNothing, nullable, quoteLabel, t, type KeyForm, type RType } from "./types.ts";
+import { ANY, BOOL, FLOAT, UINT64, arrayOf, fullKeyType, joinKeys, laterClockType, meetsNothing, nullable, quoteLabel, t, type KeyForm, type RType } from "./types.ts";
 import type { Canonical } from "./value.ts";
 
 export interface Col {
@@ -190,6 +190,7 @@ const inside = (node: Node): readonly Node[] => {
     case "bin": return [node.lhs, node.rhs];
     case "decimalDiv": return [node.num, node.den];
     case "in": return [node.arg, ...node.values];
+    case "inSubquery": return [node.arg];
     case "case": return [...node.branches.flat(), ...(node.otherwise ? [node.otherwise] : [])];
     case "at": return [node.base, node.key];
     case "dictGet": return node.default ? [...node.keys, node.default] : node.keys;
@@ -211,6 +212,10 @@ const placed = (node: Node): { readonly leaf: Node; readonly keys: readonly (str
     if (value === null || typeof value !== "object") continue;
     const kind = (value as { kind?: unknown }).kind;
     if (kind === "subquery") continue;
+    if (kind === "inSubquery") {
+      todo.push([(value as Extract<Node, { kind: "inSubquery" }>).arg, [...keys, "arg"]]);
+      continue;
+    }
     if (kind === "agg" || kind === "aggCall") found.push({ leaf: value as Node, keys });
     else if (Array.isArray(value)) value.forEach((part, i) => todo.push([part, [...keys, i]]));
     // By key, so that the leaves come in one order however the plan was read (L15).
@@ -239,6 +244,7 @@ const leaves = (node: Node, found: Node[] = []): Node[] => {
     case "bin": leaves(node.lhs, found); leaves(node.rhs, found); break;
     case "decimalDiv": leaves(node.num, found); leaves(node.den, found); break;
     case "in": for (const part of [node.arg, ...node.values]) leaves(part, found); break;
+    case "inSubquery": leaves(node.arg, found); break;
     case "case": for (const [when, then] of node.branches) { leaves(when, found); leaves(then, found); } if (node.otherwise) leaves(node.otherwise, found); break;
     case "at": case "dictGet": case "lambda": for (const part of inside(node)) leaves(part, found); break;
     case "builtin": case "raw": case "as": for (const part of held(node)) leaves(part, found); break;
@@ -258,6 +264,7 @@ export function mentions(node: Node, among: ReadonlySet<string>, found = new Set
     case "bin": mentions(node.lhs, among, found); mentions(node.rhs, among, found); break;
     case "decimalDiv": mentions(node.num, among, found); mentions(node.den, among, found); break;
     case "in": for (const part of [node.arg, ...node.values]) mentions(part, among, found); break;
+    case "inSubquery": mentions(node.arg, among, found); break;
     case "case": case "at": case "dictGet": case "lambda": for (const part of inside(node)) mentions(part, among, found); break;
     case "agg": for (const part of parts(node)) mentions(part, among, found); break;
     case "window": for (const part of scoped(node)) mentions(part, among, found); break;
@@ -606,7 +613,7 @@ function decimalIn(node: Node, decimal: (column: string) => boolean): boolean {
     case "cast": return node.to.includes("Decimal") || decimalIn(node.arg, decimal);
     case "unary": return decimalIn(node.arg, decimal);
     case "bin": return decimalIn(node.lhs, decimal) || decimalIn(node.rhs, decimal);
-    case "in": case "agg": case "builtin": return false;
+    case "in": case "inSubquery": case "agg": case "builtin": return false;
     case "as": return node.type.includes("Decimal");
     default: return true;
   }
@@ -683,6 +690,9 @@ function uses(nodes: readonly Node[], times: number, into = new Map<string, numb
         for (const v of node.values) visit(v, n);
         break;
       }
+      case "inSubquery":
+        visit(node.arg, n);
+        break;
       // A reduction writes each argument as many times as its lowering does (`writes`), and the condition of its where inside each.
       case "agg": {
         const times = writes(node, node.args.some((part) => decimalIn(part, decimal)));
@@ -2412,6 +2422,7 @@ class Printer {
         : this.#flags(node.lhs, stage) || this.#flags(node.rhs, stage);
       case "decimalDiv": return this.#flags(node.num, stage) || this.#flags(node.den, stage);
       case "in": return [node.arg, ...node.values].some((part) => this.#flags(part, stage));
+      case "inSubquery": return this.#flags(node.arg, stage);
       case "case": return isFillNull(node)
         ? this.#flags(node.otherwise!, stage) || this.#flags(node.branches[0]![1], stage)
         : inside(node).some((part) => this.#flags(part, stage));
@@ -2466,6 +2477,7 @@ class Printer {
       case "builtin": return held(node).reduce((n, part) => n + this.#size(part, stage), isExpensiveBuiltin(node.name) ? REWRITE_MOST : 1);
       case "call": case "aggCall": case "raw": case "as": return held(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "subquery": return REWRITE_MOST + 1;
+      case "inSubquery": return REWRITE_MOST + 1 + this.#size(node.arg, stage);
       default: return 1;
     }
   }
@@ -3174,50 +3186,98 @@ class Printer {
         return { sql: ["(", ...node.parts.map((part, i) => (typeof part === "string" ? part : ["(", this.expr(part, below(at, "parts", i), stage).sql, ")"])), ")"], rt: UNKNOWN };
       case "subquery": {
         const subAt = below(at, "plan");
-        const prevOrigin = this.#origin;
-        const prevLive = this.#live;
-        const prevJoint = this.#joint;
-        const prevExtracted = this.#extracted;
-        const prevAggPlanAt = this.#aggPlanAt;
-        const prevVars = [...this.#vars];
-        this.#origin = new Map();
-        this.#live = undefined;
-        this.#joint = undefined;
-        this.#extracted = undefined;
-        this.#aggPlanAt = undefined;
-        this.#vars.clear();
-        try {
-          let subStage = this.#stage(node.plan, { place: subAt.place, verb: lengthOf(node.plan) - 1 });
+        return this.#withSubStage(node.plan, subAt, (initial) => {
+          let subStage = initial;
           const col = subStage.cols[0]!;
-          if (
-            !col.measure &&
-            (col.rt.kind === "string" || col.rt.kind === "date" || col.rt.kind === "time" || col.rt.kind === "int" || col.rt.kind === "float") &&
-            col.rt.text
-          ) {
+          let outUint8Bool = col.uint8Bool;
+          if (!col.measure && SCALAR.test(col.rt.kind) && col.rt.text) {
             if (subStage.sealed) subStage = this.#close(subStage, subAt);
+            const wrapped = subStage.cols[0]!;
             subStage.cols = [{
-              ...col,
-              sql: ["CAST(", this.#value(col, subStage), `, 'Nullable(${col.rt.text})')`],
-              size: col.size + 1,
+              ...wrapped,
+              sql: ["CAST(", this.#value(wrapped, subStage), ` AS Nullable(${typeText(col.rt.text)}))`],
+              size: wrapped.size + 1,
             }];
+            outUint8Bool = undefined;
           }
           return {
             sql: new Isolated(["(", this.#print(subStage, true), ")"]),
             rt: nullable(col.rt, true),
-            ...(col.uint8Bool ? { uint8Bool: true as const } : {}),
+            ...(outUint8Bool ? { uint8Bool: true as const } : {}),
           };
-        } finally {
-          this.#origin = prevOrigin;
-          this.#live = prevLive;
-          this.#joint = prevJoint;
-          this.#extracted = prevExtracted;
-          this.#aggPlanAt = prevAggPlanAt;
-          this.#vars.clear();
-          for (const [k, v] of prevVars) this.#vars.set(k, v);
-        }
+        });
+      }
+      case "inSubquery": {
+        const lhs = this.expr(node.arg, below(at, "arg"), stage);
+        const subAt = below(at, "plan");
+        const { subSql, floatPair } = this.#withSubStage(node.plan, subAt, (initial) => {
+          let subStage = initial;
+          const col = subStage.cols[0]!;
+          const hasFloat = lhs.rt.kind === "float" || col.rt.kind === "float";
+          if (col.rt.nullable || (hasFloat && col.rt.kind === "float")) {
+            if (subStage.sealed || subStage.group || subStage.limit || subStage.limitBy || subStage.distinct || subStage.having.length || subStage.windowed) {
+              subStage = this.#close(subStage, subAt);
+            }
+            const inner = subStage.cols[0]!;
+            const val = this.#value(inner, subStage);
+            if (inner.rt.nullable) {
+              subStage.where.push({ at: subAt, sql: ["isNotNull(", val, ")"] });
+            }
+            if (hasFloat && inner.rt.kind === "float") {
+              subStage.cols = [{
+                ...inner,
+                sql: identity(val, inner.rt),
+                size: inner.size + 1,
+              }];
+            }
+          }
+          return {
+            subSql: new Isolated(["(", this.#print(subStage, true), ")"]) as Frag,
+            floatPair: hasFloat,
+          };
+        });
+        const buildIn = (x: Frag): Frag => {
+          const argX: Frag = floatPair && lhs.rt.kind === "float" ? identity(x, lhs.rt) : x;
+          let expr: Frag = ["(", argX, " IN ", subSql, ")"];
+          if (lhs.rt.kind === "float") expr = ["if(isNaN(", x, "), 0, ", expr, ")"];
+          if (lhs.rt.nullable) expr = ["if(isNull(", x, "), NULL, ", expr, ")"];
+          return expr;
+        };
+        return {
+          sql: let1(buildIn, lhs.sql),
+          rt: nullable(BOOL, lhs.rt.nullable),
+          uint8Bool: true,
+        };
       }
       default:
         return defect(node.kind);
+    }
+  }
+
+  #withSubStage<T>(plan: PlanNode, subAt: At, fn: (subStage: Stage) => T): T {
+    const prevOrigin = this.#origin;
+    const prevLive = this.#live;
+    const prevJoint = this.#joint;
+    const prevExtracted = this.#extracted;
+    const prevAggPlanAt = this.#aggPlanAt;
+    const prevVars = [...this.#vars];
+    this.#origin = new Map();
+    this.#live = undefined;
+    this.#joint = undefined;
+    this.#extracted = undefined;
+    this.#aggPlanAt = undefined;
+    this.#vars.clear();
+    try {
+      const subStage = this.#stage(plan, { place: subAt.place, verb: lengthOf(plan) - 1 });
+      return fn(subStage);
+    } finally {
+      this.#origin = prevOrigin;
+      this.#live = prevLive;
+      this.#joint = prevJoint;
+      this.#extracted = prevExtracted;
+      this.#aggPlanAt = prevAggPlanAt;
+      this.#vars.clear();
+      for (const [k, v] of prevVars) this.#vars.set(k, v);
     }
   }
 
@@ -3444,6 +3504,34 @@ class Printer {
         const outRt = input.rt.kind === "array" || input.rt.kind === "map" ? input.rt : nullable(input.rt);
         return {
           sql: [CALL, `${node.kernel}OrNull${cond ? "If" : ""}(`, inputs[0]!.sql, ", ", by, ...(cond ? [", ", cond] : []), ")", OVER],
+          rt: outRt,
+          ...(input.uint8Bool ? { uint8Bool: true as const } : {}),
+        };
+      }
+      case "groupArray": case "groupUniqArray": {
+        const uniq = node.kernel === "groupUniqArray" || distinct;
+        const val = uniq ? identity(input.sql, input.rt) : input.sql;
+        const chFn = `${uniq ? "groupUniqArray" : "groupArray"}${condition ? "If" : ""}`;
+        return {
+          sql: [CALL, `${chFn}(`, val, ...(condition ? [", ", condition] : []), ")", OVER],
+          rt: arrayOf(nullable(input.rt, false)),
+        };
+      }
+      case "stringAgg": {
+        const val = distinct ? identity(input.sql, input.rt) : input.sql;
+        const chFn = `${distinct ? "groupUniqArray" : "groupArray"}${condition ? "If" : ""}`;
+        const arrSql: Frag = [CALL, `${chFn}(`, val, ...(condition ? [", ", condition] : []), ")", OVER];
+        const sepSlot = this.#litParam("String", node.options.sep ?? "");
+        return {
+          sql: let1((arr) => ["if(empty(", arr, "), CAST(NULL AS Nullable(String)), arrayStringConcat(", arr, ", ", sepSlot, "))"], arrSql),
+          rt: nullable(t.String.rt),
+        };
+      }
+      case "any": case "anyLast": {
+        const outRt = input.rt.kind === "array" || input.rt.kind === "map" ? input.rt : nullable(input.rt);
+        const chFn = `${node.kernel}OrNull${condition ? "If" : ""}`;
+        return {
+          sql: [CALL, `${chFn}(`, input.sql, ...(condition ? [", ", condition] : []), ")", OVER],
           rt: outRt,
           ...(input.uint8Bool ? { uint8Bool: true as const } : {}),
         };

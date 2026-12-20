@@ -34,6 +34,7 @@ export const KERNELS = {
   std: "1 ddof!", var: "1 ddof!", cov: "2 ddof!", corr: "2", wavg: "2", first: "1 orderBy", last: "1 orderBy", argMax: "2+", argMin: "2+", ewm: "1 halflife! orderBy",
   rowNumber: "0 orderBy", rank: "0 orderBy", denseRank: "0 orderBy",
   ntile: "0 n! orderBy", percentRank: "0 orderBy", cumeDist: "0 orderBy", nthValue: "1 n! orderBy",
+  groupArray: "1", groupUniqArray: "1", stringAgg: "1 sep!", any: "1", anyLast: "1",
 } as const;
 
 export {
@@ -103,6 +104,7 @@ export interface Options {
   readonly p?: string;
   readonly minCount?: number;
   readonly n?: number;
+  readonly sep?: string;
   readonly halflife?: FixedDuration | { readonly rows: number };
   readonly orderBy?: readonly SortKey[];
 }
@@ -148,7 +150,9 @@ export type Node =
   /** The `sql` template: the program's own text, and an expression wherever it interpolated one (§5.5). */
   | { readonly kind: "raw"; readonly parts: readonly (string | Node)[] }
   /** An uncorrelated scalar subquery proved to return at most one row (§5.1). */
-  | { readonly kind: "subquery"; readonly plan: PlanNode };
+  | { readonly kind: "subquery"; readonly plan: PlanNode }
+  /** An uncorrelated single-column semi-subquery membership test (`col.isIn(frame)`, §5.1, decision 0177). */
+  | { readonly kind: "inSubquery"; readonly arg: Node; readonly plan: PlanNode };
 
 /** `param("side")`: a parameter that takes its type from the column beside it (S25). */
 export class Placeholder {
@@ -319,6 +323,10 @@ export function withOrder(root: Node, keys: readonly SortKey[], defaultBy: reado
     if (value === null || typeof value !== "object") return set(value);
     const node = value as { kind?: string; kernel?: string; options?: Options };
     if (node.kind === "lambda" || node.kind === "subquery") return set(value);
+    if (node.kind === "inSubquery") {
+      const sub = value as Extract<Node, { kind: "inSubquery" }>;
+      return enter(sub.arg, (nextArg) => set(nextArg === sub.arg ? sub : freeze({ ...sub, arg: nextArg as Node })));
+    }
     if (node.kind === "agg") return set(keys.length && (ORDERED.test(node.kernel!) || RANKED.test(node.kernel!)) && node.options!.orderBy === undefined ? freeze({ ...node, options: freeze({ ...node.options, orderBy: keys }) }) : value);
     // Ordered windows (`cum`, `roll`) take default orderBy/on from eventTime/tieBreakSeq and default by from entityKeys when omitted (§8.5, decision 0090).
     const scope = (node as { scope?: Scope }).scope;
@@ -695,13 +703,47 @@ export class Ex {
     return this.ge(bound(from)).and(this.lt(bound(to)));
   }
 
-  /** The `or` of `eq` over the list: the empty list holds nothing, NULL included, and a zero in it is both zeros (S27). */
+  /** The `or` of `eq` over the list: the empty list holds nothing, NULL included, and a zero in it is both zeros (S27). A single-column frame emits a semi-subquery over its non-NULL values (decision 0177). */
   isIn(values: unknown): Ex {
     if (values instanceof Placeholder) {
       const node: Node = freeze({ kind: "param", name: values.name, many: true, ...(values.required ? {} : { optional: true }) });
       return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze([node]) }), nullable(BOOL, this.rt.nullable));
     }
-    if (!Array.isArray(values)) fail("E-TYPE", "isIn() expects an array of values or a param() placeholder.");
+    const fd = frameData(values);
+    if (fd) {
+      if (fd.cols.length !== 0 && fd.cols.length !== 1) {
+        fail("E-TYPE", `isIn() requires a single-column frame, got ${fd.cols.length} columns.`, {
+          suggestion: "Select a single column before calling isIn(); for multi-column key filters use semiJoin().",
+        });
+      }
+      if (fd.cols.length === 1) {
+        const colRt = fd.cols[0]!.rt as RType;
+        if (!comparable(this.rt, colRt)) {
+          const fix = castOneSide(this.rt, colRt);
+          fail("E-TYPE", `${name(this.rt)} is not comparable with ${name(colRt)}${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+        }
+      }
+      const node: Node = freeze({ kind: "inSubquery", arg: this.node, plan: fd.node as PlanNode });
+      registerSubqueryFrame(node, values);
+      return this.#derive(node, nullable(BOOL, this.rt.nullable));
+    }
+    const ld = localFrameData(values);
+    if (ld) {
+      if (ld.cols.length !== 1) {
+        fail("E-TYPE", `isIn() requires a single-column frame, got ${ld.cols.length} columns.`, {
+          suggestion: "Select a single column before calling isIn(); for multi-column key filters use semiJoin().",
+        });
+      }
+      const colRt = ld.cols[0]!.rt as RType;
+      if (!comparable(this.rt, colRt)) {
+        const fix = castOneSide(this.rt, colRt);
+        fail("E-TYPE", `${name(this.rt)} is not comparable with ${name(colRt)}${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+      }
+      const node: Node = freeze({ kind: "inSubquery", arg: this.node, plan: LOCAL_SUBQUERY_PLAN });
+      registerLocalSubquery(node, values as object);
+      return this.#derive(node, nullable(BOOL, this.rt.nullable));
+    }
+    if (!Array.isArray(values)) fail("E-TYPE", "isIn() expects an array of values, a param() placeholder, or a single-column Frame.");
     const list = (values as unknown[]).map((value) => compared(lit(value, this.rt), this.rt));
     return this.#derive(freeze({ kind: "in", arg: this.node, values: freeze(list) }), nullable(BOOL, this.rt.nullable));
   }
@@ -715,7 +757,8 @@ export class Ex {
     const rhs = this.#operand(value);
     if (rhs.rt.text !== this.rt.text) fail("E-TYPE", `fillNull() requires a replacement of type ${name(this.rt)}, not ${name(rhs.rt)}.`);
     const isNull: Node = freeze({ kind: "unary", op: "IS_NULL", arg: this.node });
-    return this.#derive(freeze({ kind: "case", branches: freeze([freeze([isNull, rhs.node] as const)]), otherwise: this.node }), nullable(this.rt, rhs.rt.nullable));
+    const outGrain: Grain = this.grain === "agg" || rhs.grain === "agg" ? "agg" : "row";
+    return this.#derive(freeze({ kind: "case", branches: freeze([freeze([isNull, rhs.node] as const)]), otherwise: this.node }), nullable(this.rt, rhs.rt.nullable), outGrain);
   }
   coalesce(...others: readonly unknown[]): Ex { return multiBuiltin("coalesce", [this, ...others]); }
 
@@ -762,15 +805,17 @@ export class Ex {
   div(other: unknown): Ex {
     const rhs = this.#operand(other);
     const rt = quotientType(this.rt, rhs.rt);
-    if (rt.kind === "decimal") return this.#derive(freeze({ kind: "decimalDiv", num: this.node, den: rhs.node, scale: rt.scale ?? 0, rounding: ROUNDINGS[0] }), rt);
-    return this.#derive(freeze({ kind: "bin", op: "DIV", lhs: this.node, rhs: rhs.node }), rt);
+    const outGrain: Grain = this.grain === "agg" || rhs.grain === "agg" ? "agg" : "row";
+    if (rt.kind === "decimal") return this.#derive(freeze({ kind: "decimalDiv", num: this.node, den: rhs.node, scale: rt.scale ?? 0, rounding: ROUNDINGS[0] }), rt, outGrain);
+    return this.#derive(freeze({ kind: "bin", op: "DIV", lhs: this.node, rhs: rhs.node }), rt, outGrain);
   }
 
   /** `Float64`. A JavaScript number is a `Float64` exponent. */
   pow(exponent: unknown): Ex {
     if (exponent === undefined) fail("E-TYPE", "pow() requires an exponent (a number or expression).");
     const rhs = typeof exponent === "number" ? new Ex(lit(exponent, FLOAT), this.grain, FLOAT, false) : this.#operand(exponent);
-    return this.#derive(freeze({ kind: "bin", op: "POW", lhs: this.node, rhs: rhs.node }), powerType(this.rt, rhs.rt));
+    const outGrain: Grain = this.grain === "agg" || rhs.grain === "agg" ? "agg" : "row";
+    return this.#derive(freeze({ kind: "bin", op: "POW", lhs: this.node, rhs: rhs.node }), powerType(this.rt, rhs.rt), outGrain);
   }
   /**
    * The largest whole number not above the quotient. NULL on a zero divisor, and where the quotient leaves the type
@@ -1313,6 +1358,24 @@ export class Ex {
   argMax(by: unknown): Ex { return this.#argBy("argMax", by); }
   /** Value at the row minimizing `by` (single comparable key or non-empty priority tuple). */
   argMin(by: unknown): Ex { return this.#argBy("argMin", by); }
+  /** Collects non-NULL values into a non-nullable `Array(T)` (`[]` on empty/all-NULL; decision 0177). */
+  groupArray(): Ex { return this.#reduce("groupArray", arrayOf(nullable(this.rt, false))); }
+  /** Collects distinct non-NULL values into a non-nullable `Array(T)` under S5 equality (decision 0177). */
+  groupUniqArray(): Ex { return this.#reduce("groupUniqArray", arrayOf(nullable(this.rt, false))); }
+  /** Concatenates non-NULL string or Enum values with `sep`; NULL on empty or all-NULL groups (S3, S4, decision 0177). */
+  stringAgg(sep: unknown): Ex {
+    if (this.rt.kind !== "string" && this.rt.kind !== "enum" && this.rt.kind !== "any") {
+      fail("E-TYPE", `stringAgg() requires a String or Enum expression, not ${name(this.rt)}.`);
+    }
+    if (typeof sep !== "string" || illFormed(sep)) {
+      fail("E-TYPE", "stringAgg() separator must be a valid UTF-8 string.");
+    }
+    return this.#reduce("stringAgg", nullable(t.String.rt), { sep });
+  }
+  /** Arbitrary non-NULL value from the group or window (ClickHouse `anyOrNull`; decision 0177). */
+  any(): Ex { return this.#reduce("any", aggRt(this.rt)); }
+  /** Arbitrary last non-NULL value from the group or window (ClickHouse `anyLastOrNull`; decision 0177). */
+  anyLast(): Ex { return this.#reduce("anyLast", aggRt(this.rt)); }
   /** The value `n` rows earlier in the partition's order; a negative `n` looks ahead. */
   shift(n: unknown = 1, options?: { by?: unknown; orderBy?: unknown }): Ex {
     if (this.grain !== "row") fail("E-COMBO", "shift() can only be called on a row expression.");
@@ -1403,7 +1466,8 @@ export class Ex {
     // The reduction over the distinct values of its argument, or the distinct tuples of its arguments, under S5's equality (decision 0041).
     if (this.node.args.length === 0) return fail("E-COMBO", "count() with no argument counts rows and cannot use distinct().", { suggestion: "Count distinct values of a column with r.x.nunique() or r.x.count().distinct()." });
     // A distinct value stands in many rows, so it has no one place in an order (decision 0058).
-    if (ORDERED.test(this.node.kernel) || /^(argMax|argMin)$/.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel}() depends on row order and cannot be combined with distinct() (spec §5.3).`, { suggestion: `Call ${this.node.kernel}() without distinct(), or deduplicate rows with frame.distinct() before aggregating.` });
+    if (ORDERED.test(this.node.kernel) || /^(argMax|argMin|any|anyLast)$/.test(this.node.kernel)) return fail("E-COMBO", `${this.node.kernel}() depends on row order and cannot be combined with distinct() (spec §5.3).`, { suggestion: `Call ${this.node.kernel}() without distinct(), or deduplicate rows with frame.distinct() before aggregating.` });
+    if (this.node.kernel === "groupUniqArray") return fail("E-COMBO", "groupUniqArray() already deduplicates values and cannot be combined with distinct() (spec §5.3).", { suggestion: "Call groupUniqArray() without distinct()." });
     // Over distinct pairs the exact sums have no lowering yet: the server's sums take distinct values, not distinct pairs.
     if (this.node.kernel === "wavg" && this.rt.kind === "decimal") notYet("wavg of a Decimal under distinct (S13)");
     return this.#derive(freeze({ ...this.node, distinct: true }), this.rt);
@@ -1455,13 +1519,18 @@ export class Ex {
     if (!isBool(this.rt)) fail("E-TYPE", `${what}() requires a boolean expression, not ${this.rt.text || this.rt.kind}.`);
   }
 
-  /** An expression of the same grain, or a literal of this expression's type. */
+  /** An expression of the same grain, an agg-neutral scalar subquery beside an agg, or a literal of this expression's type. */
   #operand(other: unknown): Ex {
     checkBound(this);
     if (this.rt === UNKNOWN) fail("E-TYPE", "The result of a server function or raw SQL fragment has an unknown type until declared with .as(type) (§5.5, §6.2).", { suggestion: "Declare its return type with .as(type)." });
     if (other instanceof Ex) {
       checkBound(other);
-      if (other.grain !== this.grain) fail("E-COMBO", "Cannot mix an aggregate reduction with a row expression; attach a window scope (.over(), .cum(), or .roll()) to the reduction first.");
+      if (other.grain !== this.grain) {
+        if ((this.grain === "agg" && isAggNeutral(other.node)) || (other.grain === "agg" && isAggNeutral(this.node))) {
+          return other;
+        }
+        fail("E-COMBO", "Cannot mix an aggregate reduction with a row expression; attach a window scope (.over(), .cum(), or .roll()) to the reduction first.");
+      }
       return other;
     }
     if (other instanceof Placeholder) fail("E-PARAM", `Parameter ${JSON.stringify(other.name)} requires an explicit type outside comparisons: param(name, type).`);
@@ -1484,7 +1553,8 @@ export class Ex {
     compared(rhs.node, rhs.rt);
     // A literal of another type beside a closed domain is still a value the domain must hold (S25).
     for (const [closed, { node }] of [[this, rhs], [rhs, this]] as const) if (closed.rt.kind === "enum" && node.kind === "lit" && node.value !== null && node.type !== closed.rt.text) canonical(node.value, closed.rt);
-    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), nullable(BOOL, this.rt.nullable || rhs.rt.nullable));
+    const outGrain: Grain = this.grain === "agg" || rhs.grain === "agg" ? "agg" : "row";
+    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), nullable(BOOL, this.rt.nullable || rhs.rt.nullable), outGrain);
   }
 
   #ordered(op: BinOp, other: unknown): Ex {
@@ -1503,13 +1573,17 @@ export class Ex {
   #logic(op: "AND" | "OR", other: unknown): Ex {
     this.#needBool(op.toLowerCase());
     if (!(other instanceof Ex) || !isBool(other.rt)) return fail("E-TYPE", `${op.toLowerCase()}() requires a boolean expression.`);
-    if (other.grain !== this.grain) fail("E-COMBO", "Cannot mix an aggregate reduction with a row expression.");
-    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: other.node }), nullable(BOOL, this.rt.nullable || other.rt.nullable));
+    if (other.grain !== this.grain && !((this.grain === "agg" && isAggNeutral(other.node)) || (other.grain === "agg" && isAggNeutral(this.node)))) {
+      fail("E-COMBO", "Cannot mix an aggregate reduction with a row expression.");
+    }
+    const outGrain: Grain = this.grain === "agg" || other.grain === "agg" ? "agg" : "row";
+    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: other.node }), nullable(BOOL, this.rt.nullable || other.rt.nullable), outGrain);
   }
 
   #arith(op: Arith, other: unknown): Ex {
     const rhs = this.#operand(other);
-    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), arithmeticType(op, this.rt, rhs.rt));
+    const outGrain: Grain = this.grain === "agg" || rhs.grain === "agg" ? "agg" : "row";
+    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), arithmeticType(op, this.rt, rhs.rt), outGrain);
   }
 
   #reduce(kernel: Kernel, rt: RType, options: Options = {}, ...more: readonly Node[]): Ex {
@@ -1557,7 +1631,8 @@ export class Ex {
     if (known && this.rt.kind === "int" && rhs.rt.text !== this.rt.text) {
       fail("E-TYPE", `${what}() on ${name(this.rt)} requires a divisor of the same type (${name(this.rt)}), not ${name(rhs.rt)} (S14).`, { suggestion: "Convert one side with cast() or widen() first." });
     }
-    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), known ? nullable(this.rt) : ANY);
+    const outGrain: Grain = this.grain === "agg" || rhs.grain === "agg" ? "agg" : "row";
+    return this.#derive(freeze({ kind: "bin", op, lhs: this.node, rhs: rhs.node }), known ? nullable(this.rt) : ANY, outGrain);
   }
 
   /** A built-in on this expression: the receiver first in `args`, then what was given (spec §5.1). */
@@ -2335,9 +2410,12 @@ export function multiBuiltin(op: "coalesce" | "greatest" | "least", rawArgs: rea
     }
   }
   if (exs.length === 0) fail("E-TYPE", `${op}() requires at least one column or expression argument.`);
-  const grain = exs[0]!.grain;
+  const aggCount = exs.filter((e) => e.grain === "agg").length;
+  const grain: Grain = aggCount > 0 ? "agg" : "row";
   for (const e of exs) {
-    if (e.grain !== grain) fail("E-COMBO", `Cannot mix an aggregate reduction with a row expression in ${op}().`);
+    if (e.grain !== grain && !(grain === "agg" && isAggNeutral(e.node))) {
+      fail("E-COMBO", `Cannot mix an aggregate reduction with a row expression in ${op}().`);
+    }
     if (op !== "coalesce" && /^(bool|array|map|json|tuple|opaque|uuid|ip|enum)$/.test(e.rt.kind)) {
       fail("E-TYPE", `${op}() requires an orderable expression, not ${name(e.rt)}.`);
     }
@@ -2418,14 +2496,40 @@ export function subqueryImpl(frame: unknown): Ex {
   return fail("E-TYPE", "subquery() requires a single-column Frame or LocalFrame.");
 }
 
+/** True when `node` contains a scalar `subquery` and no row/agg/window/lambda-variable leaves (decision 0177). */
+export function isAggNeutral(root: Node): boolean {
+  let sawSubquery = false;
+  const todo: unknown[] = [root];
+  const seen = new WeakSet<object>();
+  while (todo.length) {
+    const val = todo.pop();
+    if (val === null || typeof val !== "object" || seen.has(val)) continue;
+    seen.add(val);
+    const kind = (val as { kind?: unknown }).kind;
+    if (kind === "subquery") {
+      sawSubquery = true;
+      continue;
+    }
+    if (kind === "inSubquery" || kind === "col" || kind === "agg" || kind === "window" || kind === "shift" || kind === "var" || kind === "aggCall" || kind === "raw") {
+      return false;
+    }
+    for (const part of Array.isArray(val) ? val : Object.values(val)) todo.push(part);
+  }
+  return sawSubquery;
+}
+
 /** The first rank in an expression, or nothing. A loop, so depth costs no stack (L13). */
 export function rankIn(root: Node): string | undefined {
   const todo: unknown[] = [root];
   while (todo.length) {
     const value = todo.pop();
     if (value === null || typeof value !== "object") continue;
-    const node = value as { kind?: string; kernel?: string };
+    const node = value as { kind?: string; kernel?: string; arg?: Node };
     if (node.kind === "subquery") continue;
+    if (node.kind === "inSubquery") {
+      todo.push(node.arg);
+      continue;
+    }
     if (node.kind === "agg" && RANKED.test(node.kernel!)) return node.kernel;
     todo.push(...Object.values(value));
   }
@@ -2472,7 +2576,9 @@ strict(Ex.prototype, {
   and: 1, or: 1, not: 0, add: 1, sub: 1, mul: 1, div: 1, pow: 1, floordiv: 1, mod: 1, neg: 0, abs: 0, widen: 0, round: 1,
   floor: 0, ceil: 0, sign: 0, ln: 0, log2: 0, log10: 0, exp: 0, sqrt: 0, erf: 0, erfc: 0, isNaN: 0, nanToNull: 0,
   at: 1, keys: 0, jsonPath: 2, tupleAt: 1, plus: 1, minus: 1, matches: 1, unbrand: 0,
-  count: 0, nunique: "1 approx", sum: 1, sumOrNull: 0, first: "1 orderBy", last: "1 orderBy", argMax: 1, argMin: 1, shift: "2 by orderBy", diff: "2 by orderBy",
+  count: 0, nunique: "1 approx", sum: 1, sumOrNull: 0, first: "1 orderBy", last: "1 orderBy", argMax: 1, argMin: 1,
+  groupArray: 0, groupUniqArray: 0, stringAgg: 1, any: 0, anyLast: 0,
+  shift: "2 by orderBy", diff: "2 by orderBy",
   pctChange: "2 by orderBy", mean: 0, min: 0, max: 0, quantile: "2 approx", median: "1 approx", std: "1 ddof", var: "1 ddof", cov: "2 ddof", corr: 1,
   wavg: 1, ewm: "1 halflife orderBy", where: 1, distinct: 0,
   roll: "1 window on closed rows orderBy by minPeriods support", cum: "1 by orderBy support", over: "1 by support",

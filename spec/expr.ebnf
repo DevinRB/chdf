@@ -44,7 +44,8 @@ builtin        = "str.len" | "str.lower" | "str.upper" | "str.slice" | "str.cont
                | "floor" | "ceil" | "sign" | "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc"
                | "coalesce" | "greatest" | "least" | "unbrand" ;
 reduction      = "count" | "sum" | "sumOrNull" | "mean" | "min" | "max" | "nunique" | "quantile" | "median"
-               | "std" | "var" | "cov" | "corr" | "wavg" | "first" | "last" | "argMax" | "argMin" ;
+               | "std" | "var" | "cov" | "corr" | "wavg" | "first" | "last" | "argMax" | "argMin"
+               | "groupArray" | "groupUniqArray" | "stringAgg" | "any" | "anyLast" ;
 
 (* A column, by its name: a word that is no keyword, or any name in double quotes, "" for one quote. *)
 identifier     = name - keyword | quoted ;

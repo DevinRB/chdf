@@ -156,6 +156,10 @@ function sites(root: Node, partition: readonly string[], out: Site[]): void {
       continue;
     }
     if (node.kind === "subquery") continue;
+    if (node.kind === "inSubquery") {
+      todo.push([node.arg, within]);
+      continue;
+    }
     if (node.kind === "agg" && KERNEL[node.kernel] !== undefined) out.push({ what: `${node.kernel}(${node.args[0] ? describe(node.args[0]) : ""})`, partition: within, orderBy: node.options.orderBy ?? [], ...(node.kernel === "rank" || node.kernel === "denseRank" ? { partial: true as const } : {}), kernel: node.kernel, node });
     for (const inner of Object.values(node)) todo.push([inner, within]);
   }
@@ -184,8 +188,14 @@ function argSites(root: Node, partition: readonly string[], out: ArgSite[]): voi
       continue;
     }
     if (node.kind === "subquery") continue;
+    if (node.kind === "inSubquery") {
+      todo.push([node.arg, within]);
+      continue;
+    }
     if (node.kind === "agg" && (node.kernel === "argMax" || node.kernel === "argMin")) {
       out.push({ what: `${node.kernel}(${node.args[0] ? describe(node.args[0]) : ""})`, partition: within, keys: node.args.slice(1) });
+    } else if (node.kind === "agg" && (node.kernel === "any" || node.kernel === "anyLast")) {
+      out.push({ what: `${node.kernel}(${node.args[0] ? describe(node.args[0]) : ""})`, partition: within, keys: [] });
     }
     const values = Object.values(node);
     for (let i = values.length - 1; i >= 0; i--) todo.push([values[i], within]);
@@ -307,9 +317,13 @@ export function argByNonUnique(node: PlanNode, input: Proof, facts: Facts): read
     if (cover(sets, columns)) continue;
     const keyList = site.keys.map((k) => describe(k)).join(", ");
     messages.push(
-      site.partition.length
-        ? `${site.what} key ${keyList} within ${listed(site.partition)} has no uniqueness proof; tied extremum rows may resolve arbitrarily (S10).`
-        : `${site.what} key ${keyList} has no uniqueness proof; tied extremum rows may resolve arbitrarily (S10).`,
+      site.keys.length === 0
+        ? site.partition.length
+          ? `${site.what} within ${listed(site.partition)} has no uniqueness proof; arbitrary pick may vary across runs (S10).`
+          : `${site.what} has no uniqueness proof; arbitrary pick may vary across runs (S10).`
+        : site.partition.length
+          ? `${site.what} key ${keyList} within ${listed(site.partition)} has no uniqueness proof; tied extremum rows may resolve arbitrarily (S10).`
+          : `${site.what} key ${keyList} has no uniqueness proof; tied extremum rows may resolve arbitrarily (S10).`,
     );
   }
   return messages;

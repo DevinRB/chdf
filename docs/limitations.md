@@ -101,6 +101,10 @@ For architectural rationale and milestone decisions, see [`decisions/`](../decis
   - **Workaround:** For multi-column equality filtering (such as matching `(year, quarter)` against a reference frame), use `.semiJoin(other, { on: ["year", "quarter"] })` instead of a composite tuple scalar subquery.
   - **Site:** <code>src/bind.ts :: Compiling subquery() returning non-scalar ${col.rt.text || col.rt.kind}</code>
   - **Site:** <code>src/local.ts :: Compiling subquery() returning non-scalar ${rt.text || rt.kind}</code>
+- **Non-scalar (`Array`, `Map`, `Tuple`, `JSON`, `opaque`) `isIn(frame)` semi-subqueries** — Semi-subquery membership tests require a single scalar column on the subplan (matching `subquery()`).
+  - **Workaround:** Extract a scalar key column or use `.semiJoin(other, { on: [...] })` for composite keys.
+  - **Site:** <code>src/bind.ts :: Compiling isIn(frame) over non-scalar ${col.rt.text || col.rt.kind}</code>
+  - **Site:** <code>src/local.ts :: Compiling isIn(frame) over non-scalar ${rt.text || rt.kind}</code>
 
 ---
 

@@ -2177,8 +2177,9 @@ test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture
             k_prank: percentRank({ orderBy: [asc(r.amount)] }).over({ by: r.name }),
             k_cdist: cumeDist({ orderBy: [asc(r.amount)] }).over({ by: r.name }),
             k_nth: nthValue(r.amount, 2, { orderBy: [asc(r.amount), asc(r.id)] }).over({ by: r.name }),
-            // Uncorrelated scalar subquery in dimension
+            // Uncorrelated scalar subquery in dimension and isIn(frame) semi-subquery
             sub_gt: r.qty.gt(subquery(cfg.agg((c) => ({ m: c.max_qty.max() })))),
+            in_sub: r.name.isIn(cfg.select("k")),
           }),
           measures: (r: any) => ({
             n_rows: count(),
@@ -2207,6 +2208,11 @@ test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture
             m_argmax_n: r.name.argMax([r.amount, r.qty]),
             m_argmin_1: r.name.argMin(r.amount),
             m_argmin_n: r.name.argMin([r.amount, r.qty]),
+            m_ga: r.name.groupArray(),
+            m_gua: r.name.groupUniqArray(),
+            m_sa: r.name.stringAgg(",").distinct(),
+            m_any: r.name.any(),
+            m_any_last: r.name.anyLast(),
             m_ewm_dur: r.amount.ewm({ halflife: "1d", orderBy: [asc(r.ts), asc(r.id)] }),
             m_ewm_rows: r.amount.ewm({ halflife: { rows: 3 }, orderBy: [asc(r.ts), asc(r.id)] }),
             m_coal_agg: coalesce(0, r.opt_qty.sumOrNull()),
@@ -2245,7 +2251,7 @@ test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture
     semantics: overlays,
   });
 
-  // Walk serialized snapshot ASTs and prove 100% coverage of all 79 builtins, all 24 kernels, and subquery.
+  // Walk serialized snapshot ASTs and prove 100% coverage of all 79 builtins, all 29 kernels, subquery, and inSubquery.
   const seenBuiltins = new Set<string>();
   const seenKernels = new Set<string>();
   const seenKinds = new Set<string>();
@@ -2273,7 +2279,7 @@ test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture
   for (const k of Object.keys(KERNELS)) {
     assert.ok(seenKernels.has(k), `Exhaustive test must serialize kernel ${JSON.stringify(k)}`);
   }
-  for (const k of ["subquery", "lambda", "var", "case", "in", "at"]) {
+  for (const k of ["subquery", "inSubquery", "lambda", "var", "case", "in", "at"]) {
     assert.ok(seenKinds.has(k), `Exhaustive test must serialize ExprNode kind ${JSON.stringify(k)}`);
   }
 
@@ -2811,4 +2817,65 @@ test("L8, L10, L11, S1, S15 [fixture]: (§4.3) model.describe() enrichment, matc
   assert.deepEqual(quoteRel && "recordedAt" in quoteRel ? quoteRel.recordedAt : undefined, { right: "recorded_at" });
 
   eng.exec(`DROP DATABASE IF EXISTS ${M538_DB}`);
+});
+
+test("L11 [fixture]: createModel replays groupArray, groupUniqArray, stringAgg, any, anyLast, and isIn(frame) cleanly (§4.3, §5.1, §5.3, #531)", () => {
+  const dbName = "m531_model";
+  eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  eng.create(dbName);
+  eng.exec(`CREATE TABLE ${dbName}.items (grp String, tag Nullable(String), amt Int64) ENGINE = Memory`);
+  eng.exec(`CREATE TABLE ${dbName}.allowed (grp String) ENGINE = Memory`);
+  eng.exec(`INSERT INTO ${dbName}.items VALUES ('A', 'x', 10), ('A', 'x', 20), ('A', 'y', 30), ('B', 'z', 5)`);
+  eng.exec(`INSERT INTO ${dbName}.allowed VALUES ('A')`);
+  const itemsCols = { grp: t.String, tag: t.Nullable(t.String), amt: t.Int64 };
+  const allowedCols = { grp: t.String };
+  const items = tableRef(dbName, "items", itemsCols);
+  const allowed = tableRef(dbName, "allowed", allowedCols);
+  const overlays = semanticOverlay(
+    { [dbName]: { items, allowed } },
+    {
+      [dbName]: {
+        items: {
+          dimensions: (r: any) => ({
+            grp: r.grp,
+            is_allowed: r.grp.isIn(allowed.select("grp")),
+          }),
+          measures: (r: any) => ({
+            ga: r.tag.groupArray(),
+            gua: r.tag.groupUniqArray(),
+            sa: r.tag.stringAgg(",").distinct(),
+            a1: r.tag.any(),
+            a2: r.tag.anyLast(),
+          }),
+        },
+      },
+    },
+  );
+  const toSnapCols = (tbl: string, specMap: Record<string, { readonly text: string }>) =>
+    Object.entries(specMap).map(([name, sp], i) => ({ database: dbName, table: tbl, name, type: sp.text, comment: "", position: String(i + 1) }));
+  const snap = snapshotOf({
+    serverVersion: "26.8.0",
+    pulledAt: "2026-12-01T00:00:00Z",
+    tables: [
+      { database: dbName, name: "items", engine: "Memory", comment: "" },
+      { database: dbName, name: "allowed", engine: "Memory", comment: "" },
+    ],
+    columns: [
+      ...toSnapCols("items", itemsCols),
+      ...toSnapCols("allowed", allowedCols),
+    ],
+    semantics: overlays,
+  });
+  const model = createModel(catalog(snap));
+  const q = model.db[dbName]!["items"]!.summarize({ by: ["grp", "is_allowed"], measures: ["ga", "gua", "sa", "a1", "a2"] }).sortBy("grp");
+  const rows = eng.run(q);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0]!["grp"], "A");
+  assert.equal(rows[0]!["is_allowed"], "true");
+  assert.equal(rows[1]!["grp"], "B");
+  assert.equal(rows[1]!["is_allowed"], "false");
+  assert.equal(rows[1]!["sa"], "z");
+  assert.equal(rows[1]!["a1"], "z");
+  assert.equal(rows[1]!["a2"], "z");
+  eng.exec(`DROP DATABASE IF EXISTS ${dbName}`);
 });

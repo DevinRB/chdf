@@ -133,6 +133,10 @@ const SUPPORTED_KERNELS = new Set([
   "std",
   "cov",
   "corr",
+  "argMax",
+  "argMin",
+  "first",
+  "last",
 ]);
 
 /** Walk an arbitrary plan/expression AST iteratively (L13) and reject forbidden nodes in MV definitions. */
@@ -169,10 +173,10 @@ function validateNoForbiddenExprs(root: PlanNode): void {
         `synthesizeMv() does not support raw SQL or opaque server call (${kind}) in a materialized view.`,
       );
     }
-    if (kind === "subquery") {
+    if (kind === "subquery" || kind === "inSubquery") {
       fail(
         "E-CAPABILITY",
-        "synthesizeMv() does not support scalar subquery() expressions in a materialized view.",
+        `synthesizeMv() does not support ${kind === "inSubquery" ? "isIn(frame)" : "scalar subquery()"} expressions in a materialized view.`,
       );
     }
     if (kind === "agg") {
@@ -1022,6 +1026,158 @@ export const synthesizeMv: (frame: AnyFrame, options?: MvSynthesisOptions) => Mv
             postNode: Object.freeze({ kind: "col", name: baseName }),
             outRt,
           };
+        }
+
+        case "argMax":
+        case "argMin": {
+          const valRawSql = `\`_mv_s\`.${quote(argAliases[0]!)}`;
+          const valSql = rt0.kind === "bool" ? `CAST(${valRawSql} AS ${rtSqlType(rt0)})` : valRawSql;
+          const valType = rtSqlType(rt0);
+          const keys = rawArgRts.slice(1);
+          const keyRawSqls = argAliases.slice(1).map((a) => `\`_mv_s\`.${quote(a)}`);
+          const keySqls = keyRawSqls.map((s, i) => (keys[i]!.kind === "bool" ? `CAST(${s} AS ${rtSqlType(keys[i]!)})` : s));
+          const conds: string[] = condU8 ? [condU8] : [];
+          if (keys.length > 1) {
+            for (let i = 0; i < keys.length; i++) {
+              if (keys[i]!.nullable) conds.push(`isNotNull(${keySqls[i]!})`);
+            }
+          }
+          const condExpr = conds.length > 1 ? `(${conds.map((c) => `(${c})`).join(" AND ")})` : conds[0];
+          let bySql: string;
+          let byType: string;
+          if (keys.length === 1) {
+            bySql = keySqls[0]!;
+            byType = rtSqlType(keys[0]!);
+          } else {
+            const parts: string[] = [];
+            const types: string[] = [];
+            for (let i = 0; i < keys.length; i++) {
+              const kRt = keys[i]!;
+              const kSql = keySqls[i]!;
+              if (kRt.kind === "float") {
+                const g = leaf.kernel === "argMax" ? `NOT isNaN(${kSql})` : `isNaN(${kSql})`;
+                parts.push(kRt.nullable ? `ifNull(${g}, 0)` : g);
+                types.push("UInt8");
+              }
+              parts.push(kSql);
+              types.push(rtSqlType(kRt));
+            }
+            bySql = `tuple(${parts.join(", ")})`;
+            byType = typeText(`Tuple(${types.join(", ")})`);
+          }
+          const fn = `${leaf.kernel}OrNull${condExpr ? "If" : ""}`;
+          const outRt = rt0.kind === "array" || rt0.kind === "map" ? rt0 : nullable(rt0, true);
+          const colName = allocStateCol(`${namePrefix}_state`);
+          return singleResult(
+            {
+              colName,
+              stateType: condExpr ? `AggregateFunction(${fn}, ${valType}, ${byType}, UInt8)` : `AggregateFunction(${fn}, ${valType}, ${byType})`,
+              outputType: rtSqlType(outRt),
+              stateSql: condExpr ? `${fn}State(${valSql}, ${bySql}, ${condExpr})` : `${fn}State(${valSql}, ${bySql})`,
+            },
+            `${fn}Merge(\`_mv_t\`.${quote(colName)})`,
+            outRt,
+          );
+        }
+
+        case "first":
+        case "last": {
+          const valRawSql = `\`_mv_s\`.${quote(argAliases[0]!)}`;
+          const valSql = rt0.kind === "bool" ? `CAST(${valRawSql} AS ${rtSqlType(rt0)})` : valRawSql;
+          const valType = rtSqlType(rt0);
+          const outRt = rt0.kind === "array" || rt0.kind === "map" ? rt0 : nullable(rt0, true);
+          const colName = allocStateCol(`${namePrefix}_state`);
+          const ord = leaf.options.orderBy;
+          if (!ord?.length) {
+            const fn = `anyOrNull${condU8 ? "If" : ""}`;
+            return singleResult(
+              {
+                colName,
+                stateType: condU8 ? `AggregateFunction(${fn}, ${valType}, UInt8)` : `AggregateFunction(${fn}, ${valType})`,
+                outputType: rtSqlType(outRt),
+                stateSql: condU8 ? `${fn}State(${valSql}, ${condU8})` : `${fn}State(${valSql})`,
+              },
+              `${fn}Merge(\`_mv_t\`.${quote(colName)})`,
+              outRt,
+            );
+          }
+          const reversed = ord[0]!.dir === "desc";
+          const parts: string[] = [];
+          const types: string[] = [];
+          for (const key of ord) {
+            const kRt = typeOf(key.expr);
+            const kAlias = addPreExpr("o", key.expr);
+            const kRaw = `\`_mv_s\`.${quote(kAlias)}`;
+            const kSql = kRt.kind === "bool" ? `CAST(${kRaw} AS ${rtSqlType(kRt)})` : kRaw;
+            const plain = key.nulls === (reversed ? "first" : "last");
+            if (kRt.nullable) {
+              parts.push(`${plain ? "isNull" : "isNotNull"}(${kSql})`);
+              types.push("UInt8");
+            }
+            if (kRt.kind === "float") {
+              parts.push(`${plain ? "isNaN" : "NOT isNaN"}(${kSql})`);
+              types.push(kRt.nullable ? "Nullable(UInt8)" : "UInt8");
+            }
+            if (key.dir === ord[0]!.dir) {
+              parts.push(kSql);
+              types.push(rtSqlType(kRt));
+            } else {
+              const n = kRt.nullable;
+              const wrapN = (base: string): string => (n ? `Nullable(${base})` : base);
+              switch (kRt.kind) {
+                case "int":
+                  parts.push(`bitNot(${kSql})`);
+                  types.push(rtSqlType(kRt));
+                  break;
+                case "float":
+                case "decimal":
+                  parts.push(`negate(${kSql})`);
+                  types.push(rtSqlType(kRt));
+                  break;
+                case "bool":
+                  parts.push(`not(${kSql})`);
+                  types.push(rtSqlType(kRt));
+                  break;
+                case "date": {
+                  const conv = kRt.text === "Date32" ? "toInt32" : "toUInt16";
+                  parts.push(`bitNot(${conv}(${kSql}))`);
+                  types.push(wrapN(kRt.text === "Date32" ? "Int32" : "UInt16"));
+                  break;
+                }
+                case "time": {
+                  const conv = kRt.text.startsWith("DateTime64") ? "reinterpretAsInt64" : "toUInt32";
+                  parts.push(`bitNot(${conv}(${kSql}))`);
+                  types.push(wrapN(kRt.text.startsWith("DateTime64") ? "Int64" : "UInt32"));
+                  break;
+                }
+                case "enum":
+                  parts.push(`bitNot(toInt16(${kSql}))`);
+                  types.push(wrapN("Int16"));
+                  break;
+                default:
+                  if (kRt.kind === "ip" && kRt.text === "IPv4") {
+                    parts.push(`bitNot(toUInt32(${kSql}))`);
+                    types.push(wrapN("UInt32"));
+                  } else {
+                    fail("E-CAPABILITY", `synthesizeMv() does not support mixed-direction ${leaf.kernel}() key of type ${kRt.text}.`);
+                  }
+              }
+            }
+          }
+          const tupleSql = `tuple(${parts.join(", ")})`;
+          const tupleType = typeText(`Tuple(${types.join(", ")})`);
+          const least = (leaf.kernel === "first") !== reversed;
+          const fn = `${least ? "argMin" : "argMax"}OrNull${condU8 ? "If" : ""}`;
+          return singleResult(
+            {
+              colName,
+              stateType: condU8 ? `AggregateFunction(${fn}, ${valType}, ${tupleType}, UInt8)` : `AggregateFunction(${fn}, ${valType}, ${tupleType})`,
+              outputType: rtSqlType(outRt),
+              stateSql: condU8 ? `${fn}State(${valSql}, ${tupleSql}, ${condU8})` : `${fn}State(${valSql}, ${tupleSql})`,
+            },
+            `${fn}Merge(\`_mv_t\`.${quote(colName)})`,
+            outRt,
+          );
         }
 
         default:

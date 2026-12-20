@@ -320,6 +320,11 @@ const NOT_A_PLAN: Readonly<Record<string, string>> = {
   "DynamicAccessors.endOfYear": "untyped dynamic frame accessor; generator draws typed tables",
   "Frame.insertInto": "compiles a pure parameterized INSERT INTO ... SELECT query without executing writes (§5.2, #464, decision 0150): test/engine.test.ts holds it",
   subquery: "uncorrelated single-column scalar subquery (§5.1, §8.4, #495, decision 0155): test/engine.test.ts, test/local.test.ts, and test/reference.test.ts hold it to ClickHouse and reference parity",
+  "CommonKernels.groupArray": "typed collection reduction (§5.3, #531, decision 0177): tools/reductions.ts, test/engine.test.ts, and test/local.test.ts verify all scopes against ClickHouse and reference",
+  "CommonKernels.groupUniqArray": "typed unique collection reduction (§5.3, #531, decision 0177): tools/reductions.ts, test/engine.test.ts, and test/local.test.ts verify all scopes against ClickHouse and reference",
+  "StringKernels.stringAgg": "typed string aggregation reduction (§5.3, #531, decision 0177): tools/reductions.ts, test/engine.test.ts, and test/local.test.ts verify all scopes against ClickHouse and reference",
+  "CommonKernels.any": "arbitrary pick reduction (§5.3, #531, decision 0177): tools/reductions.ts, test/engine.test.ts, and test/local.test.ts verify all scopes against ClickHouse and reference",
+  "CommonKernels.anyLast": "arbitrary last pick reduction (§5.3, #531, decision 0177): tools/reductions.ts, test/engine.test.ts, and test/local.test.ts verify all scopes against ClickHouse and reference",
 };
 
 /**
@@ -979,6 +984,25 @@ test("reference interpreter matches pinned engine output for all dogfood queries
     }
     // As of the fixture's now, which the report gives every question (§11.3).
     const answer = interpret(plan, tables, new Map(), undefined, false, BigInt(Date.parse(NOW)) * 1_000_000n);
+    if (question.id === "workflow-collection-and-subquery-summary") {
+      // dogfood/report.ts formats Array(String) cells with Array.prototype.toString() (comma-joined),
+      // while groupUniqArray/stringAgg().distinct() order and any()/anyLast() picks are unspecified (S10, decision 0177).
+      assert.equal(pinned.length, answer.rows.length, question.id);
+      const colIdx = (name: string) => answer.columns.findIndex((c) => c.name === name);
+      for (let i = 0; i < pinned.length; i++) {
+        const p: Record<string, string | null> = pinned[i]!;
+        const r = answer.rows[i]!;
+        assert.equal(p["workflow"], r[colIdx("workflow")], `${question.id} row ${i} workflow`);
+        assert.deepEqual(String(p["conclusions"]).split(",").sort(), [...(r[colIdx("conclusions")] as string[])].sort(), `${question.id} row ${i} conclusions`);
+        assert.deepEqual(String(p["uniq_events"]).split(",").sort(), [...(r[colIdx("uniq_events")] as string[])].sort(), `${question.id} row ${i} uniq_events`);
+        assert.deepEqual(String(p["events_csv"]).split(",").sort(), String(r[colIdx("events_csv")]).split(",").sort(), `${question.id} row ${i} events_csv`);
+        assert.equal(p["sample_id"] === null, r[colIdx("sample_id")] === null, `${question.id} row ${i} sample_id nullability`);
+        assert.equal(p["sample_last_id"] === null, r[colIdx("sample_last_id")] === null, `${question.id} row ${i} sample_last_id nullability`);
+        assert.ok(Math.abs(Number(p["delta_vs_global_s"]) - Number(r[colIdx("delta_vs_global_s")])) < 1e-12, `${question.id} row ${i} delta_vs_global_s`);
+      }
+      answered++;
+      continue;
+    }
     assert.equal(compare(pinned, answer), undefined, question.id);
     assert.deepEqual([...answer.unspecified, ...answer.indeterminate], open[question.id] ?? [], question.id);
     answered++;

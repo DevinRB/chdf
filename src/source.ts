@@ -196,6 +196,7 @@ function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set())
     }
     case "raw": return `sql(${(node["parts"] as Json[]).map((part) => (typeof part === "string" ? quote(part) : ex(part))).join(", ")})`;
     case "subquery": return `subquery(${chain(node["plan"] as Obj, false, d)})`;
+    case "inSubquery": return `${ex(node["arg"]!)}.isIn(${chain(node["plan"] as Obj, false, d)})`;
     case "lambda": {
       const params = node["params"] as string[];
       return `(${params.join(", ")}) => ${ex(node["body"]!, new Set([...scope, ...params]))}`;
@@ -575,7 +576,13 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
       case "asc": case "desc": return none(), { expr: node, dir: method, nulls: "last" };
       case "cast": return { kind: "cast", arg: node, to: one() };
       case "as": return { kind: "as", arg: node, type: one() };
-      case "isIn": return { kind: "in", arg: node, values: positional(given, method).map(json) };
+      case "isIn": {
+        const vals = positional(given, method).map(json);
+        if (vals.length === 1 && isObj(vals[0]) && typeof vals[0]["kind"] === "string" && /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|join|asofJoin|union|latestBy|explode|annotate|expect)$/.test(vals[0]["kind"])) {
+          return { kind: "inSubquery", arg: node, plan: plan(vals[0]) };
+        }
+        return { kind: "in", arg: node, values: vals };
+      }
       case "at": return { kind: "at", base: node, key: one() };
       case "decimalDiv": {
         const [den, extra] = leading();
