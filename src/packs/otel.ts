@@ -49,6 +49,7 @@ import {
   frameColsOf,
   nonAdditiveRole,
   nonInferredEntityKeys,
+  optionalCol,
   ratioRole,
   requireBool,
   requireErrorCode,
@@ -204,8 +205,12 @@ export interface SloSummaryOptions<
   readonly approx?: Approx;
 }
 
-export interface TraceSummaryOptions<TraceId extends string | undefined = undefined> extends Omit<OtelTraceColumns, "traceId"> {
+export interface TraceSummaryOptions<
+  TraceId extends string | undefined = undefined,
+  SpanName extends string | undefined = undefined,
+> extends Omit<OtelTraceColumns, "traceId" | "spanName"> {
   readonly traceId?: TraceId;
+  readonly spanName?: SpanName;
 }
 
 export interface ServiceDependenciesOptions<Quantiles extends readonly number[] = readonly [0.95]> extends OtelTraceColumns {
@@ -310,19 +315,28 @@ export type SloSummarySchema<
   ColType<TStr, false>
 >;
 
-export type TraceSummarySchema<S extends Schema, TraceId extends string | undefined = undefined> = PackAggSchema<
+type TraceHasSpanName<S extends Schema, SpanName extends string | undefined> =
+  [SpanName] extends [string] ? true : "SpanName" extends keyof S ? true : false;
+
+export type TraceSummarySchema<
+  S extends Schema,
+  TraceId extends string | undefined = undefined,
+  SpanName extends string | undefined = undefined,
+> = PackAggSchema<
   S,
   [TraceId] extends [undefined] ? ("TraceId" extends keyof S ? "TraceId" : string) : [TraceId] extends [string] ? TraceId : string,
   {
     readonly span_count: CountCol;
     readonly error_spans: CountCol;
     readonly services: CountCol;
-    readonly trace_start: ColType<TTime, true>;
-    readonly trace_end: ColType<TTime, true>;
-    readonly max_span_ms: ColType<TFloat, true>;
-    readonly total_span_ms: ColType<TFloat, false>;
-    readonly has_error: ColType<TBool, false>;
-  },
+    readonly root_service: ColType<TStr, true>;
+  } & (TraceHasSpanName<S, SpanName> extends true ? { readonly root_span_name: ColType<TStr, true> } : {}) & {
+      readonly trace_start: ColType<TTime, true>;
+      readonly trace_end: ColType<TTime, true>;
+      readonly max_span_ms: ColType<TFloat, true>;
+      readonly total_span_ms: ColType<TFloat, false>;
+      readonly has_error: ColType<TBool, false>;
+    },
   ColType<TStr, false>
 >;
 
@@ -929,48 +943,85 @@ export const sloSummary: <
 // ---------------------------------------------------------------------------
 
 /**
- * Summarize spans per `TraceId`: `span_count`, `error_spans`, `services`, `trace_start`, `trace_end`,
+ * Summarize spans per `TraceId`: `span_count`, `error_spans`, `services`, `root_service` (plus `root_span_name` when
+ * `SpanName` is present, picked deterministically from the earliest root span via `argMin`), `trace_start`, `trace_end`,
  * `max_span_ms`, `total_span_ms`, and `has_error`.
  */
 export const traceSummary: <
   S extends Schema = DynamicSchema,
   const TraceId extends string | undefined = undefined,
+  const SpanName extends string | undefined = undefined,
 >(
-  opts?: TraceSummaryOptions<TraceId>,
-) => FrameFn<S, TraceSummarySchema<S, TraceId>> = /* @__PURE__ */ takes(
+  opts?: TraceSummaryOptions<TraceId, SpanName>,
+) => FrameFn<S, TraceSummarySchema<S, TraceId, SpanName>> = /* @__PURE__ */ takes(
   "otel.traceSummary",
   `1 ${TRACE_COLS}`,
-  <S extends Schema = DynamicSchema, const TraceId extends string | undefined = undefined>(
-    opts: TraceSummaryOptions<TraceId> = {},
-  ): FrameFn<S, TraceSummarySchema<S, TraceId>> => {
+  <
+    S extends Schema = DynamicSchema,
+    const TraceId extends string | undefined = undefined,
+    const SpanName extends string | undefined = undefined,
+  >(
+    opts: TraceSummaryOptions<TraceId, SpanName> = {},
+  ): FrameFn<S, TraceSummarySchema<S, TraceId, SpanName>> => {
     const durationCol = ident(opts.duration ?? "Duration");
     const statusCol = ident(opts.status ?? "StatusCode");
     const errorCodes = requireErrorCode(opts.errorCode, "otel.traceSummary");
     const unit = opts.durationUnit ?? "ns";
     unitScale(unit, "ns", "otel.traceSummary");
     const durCol = "__otel_dur_ms";
+    const nonRootCol = "__otel_non_root";
 
     return ((frame: Frame<S>) => {
       const raw = requireFrame(frame, "otel.traceSummary") as Frame<S>;
       const timeCol = resolveTimeCol(raw, opts.time, "Timestamp");
-      const { traceIdCol } = resolveTraceEntityCols(raw, opts.traceId, undefined);
+      const { traceIdCol, spanIdCol: resolvedSpanId } = resolveTraceEntityCols(raw, opts.traceId, opts.spanId);
       const serviceCol = resolveServiceCol(raw, opts.service, "ServiceName");
+      const parentSpanIdCol = optionalCol(raw, opts.parentSpanId, "ParentSpanId", {
+        caller: "otel.traceSummary",
+        label: "parentSpanId",
+      });
+      const spanIdCol = optionalCol(raw, opts.spanId, resolvedSpanId, {
+        caller: "otel.traceSummary",
+        label: "spanId",
+      });
+      const spanNameCol = optionalCol(raw, opts.spanName, "SpanName", {
+        caller: "otel.traceSummary",
+        label: "spanName",
+      });
 
-      const out = raw
+      const staged = raw
         .untyped()
-        .assign((r) => ({
-          [durCol]: durationMsExpr(r[durationCol]!, unit, "otel.traceSummary"),
-        }))
-        .untyped()
+        .assign((r) => {
+          const rec: Record<string, C.RowValue> = {
+            [durCol]: durationMsExpr(r[durationCol]!, unit, "otel.traceSummary"),
+          };
+          if (parentSpanIdCol !== undefined) {
+            const pStr = r[parentSpanIdCol]!.cast(t.String).fillNull("");
+            rec[nonRootCol] = when([[pStr.eq(""), lit(0, t.UInt8)]], lit(1, t.UInt8));
+          }
+          return rec;
+        })
+        .untyped();
+
+      const out = staged
         .groupBy(traceIdCol as never)
         .agg((r) => {
           const isErr = errorStatusPred(r as unknown as Readonly<Record<string, unknown>>, statusCol, errorCodes);
           const d = r[durCol]!.cast(t.Float64);
           const errs = count().where(isErr);
+          const tieKey = spanIdCol !== undefined ? r[spanIdCol]! : r[serviceCol]!;
+          const rootOrder =
+            parentSpanIdCol !== undefined
+              ? [r[nonRootCol]!, r[timeCol]!, tieKey]
+              : [r[timeCol]!, tieKey];
           return {
             span_count: count(),
             error_spans: errs,
             services: r[serviceCol]!.nunique(),
+            root_service: r[serviceCol]!.cast(t.String).argMin(rootOrder as never),
+            ...(spanNameCol !== undefined
+              ? { root_span_name: r[spanNameCol]!.cast(t.String).argMin(rootOrder as never) }
+              : {}),
             trace_start: r[timeCol]!.min(),
             trace_end: r[timeCol]!.max(),
             max_span_ms: d.max(),
@@ -989,7 +1040,7 @@ export const traceSummary: <
           ["total_span_ms", additiveRole({ unit: "ms" })],
         ] as const),
       });
-    }) as unknown as FrameFn<S, TraceSummarySchema<S, TraceId>>;
+    }) as unknown as FrameFn<S, TraceSummarySchema<S, TraceId, SpanName>>;
   },
 );
 

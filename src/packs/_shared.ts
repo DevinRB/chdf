@@ -413,3 +413,60 @@ export function resolveApproxQuantiles(
   return { quantiles: resolveQuantileSpecs(rawQuantiles, defaultQs, caller, suffix), approx };
 }
 
+/** Retract a `nonAdditive` measure role on `col` via `{ kind: "none" }` when a pack explicitly summarizes per-row observations. */
+export function retractNonAdditiveMeasure<S extends Schema>(frame: Frame<S>, col: string): Frame<S> {
+  const m = safeRoles(frame)?.roles.measures?.find(([c]) => c === col)?.[1];
+  if (m?.kind !== "nonAdditive") return frame;
+  return withOptionalRoles(frame, {
+    measures: Object.freeze([Object.freeze([col, Object.freeze({ kind: "none" as const })] as const)]),
+  });
+}
+
+/** Compute calendar month-end or quarter-end `Date`/`Date32` expression using `#510` primitives (`lastDayOfMonth`, `startOfQuarter`, `addMonths`). */
+export function periodEndDateExpr(
+  colExpr: Expr<ValidType, boolean>,
+  period: "month" | "quarter",
+  colRt: RType | undefined,
+  tz: string | undefined,
+): Expr<C.TDate, boolean> {
+  const isTime = colRt?.kind === "time";
+  const resolvedTz = isTime ? (tz ?? (zoneOf(colRt) === undefined ? "UTC" : undefined)) : undefined;
+  const ex = colExpr as unknown as {
+    lastDayOfMonth(o?: { readonly tz?: string }): Expr<C.TDate, boolean>;
+    startOfQuarter(o?: { readonly tz?: string }): Expr<C.TDate, boolean> & {
+      addMonths(n: number): { lastDayOfMonth(): Expr<C.TDate, boolean> };
+    };
+  };
+  if (period === "month") {
+    return isTime && resolvedTz !== undefined ? ex.lastDayOfMonth({ tz: resolvedTz }) : ex.lastDayOfMonth();
+  }
+  const qStart = isTime && resolvedTz !== undefined ? ex.startOfQuarter({ tz: resolvedTz }) : ex.startOfQuarter();
+  return qStart.addMonths(2).lastDayOfMonth();
+}
+
+/** Predicate true when `colExpr` falls on the exact calendar period-end date (`"month"` or `"quarter"`) using `#510` primitives. */
+export function isPeriodEndExpr(
+  colExpr: Expr<ValidType, boolean>,
+  period: "month" | "quarter",
+  colRt: RType | undefined,
+  tz: string | undefined,
+): Expr<TBool, boolean> {
+  const isTime = colRt?.kind === "time";
+  const resolvedTz = isTime ? (tz ?? (zoneOf(colRt) === undefined ? "UTC" : undefined)) : undefined;
+  const ex = colExpr as unknown as {
+    isEndOfMonth(o?: { readonly tz?: string }): Expr<TBool, boolean>;
+    lastDayOfMonth(o?: { readonly tz?: string }): Expr<C.TDate, boolean>;
+    startOfQuarter(o?: { readonly tz?: string }): Expr<C.TDate, boolean> & {
+      addMonths(n: number): { lastDayOfMonth(): Expr<C.TDate, boolean> };
+    };
+  };
+  const eom = isTime && resolvedTz !== undefined ? ex.isEndOfMonth({ tz: resolvedTz }) : ex.isEndOfMonth();
+  if (period === "month") return eom;
+  const monthEnd = isTime && resolvedTz !== undefined ? ex.lastDayOfMonth({ tz: resolvedTz }) : ex.lastDayOfMonth();
+  const qtrEnd = (isTime && resolvedTz !== undefined ? ex.startOfQuarter({ tz: resolvedTz }) : ex.startOfQuarter())
+    .addMonths(2)
+    .lastDayOfMonth();
+  return eom.and(monthEnd.eq(qtrEnd as never));
+}
+
+

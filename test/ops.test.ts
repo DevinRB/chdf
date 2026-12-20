@@ -14,6 +14,7 @@ import {
   ops,
   partHealth,
   queryLogSummary,
+  refreshableViewHealth,
   slowQueries,
   stuckMutations,
 } from "../src/packs/ops.ts";
@@ -916,5 +917,170 @@ test("§5.6, §5.7, L9, L10 [fixture]: all 7 ops functions produce identical res
     await conn.disconnect();
   }
 });
+
+test("§5.6, L8, L9, L10, L11, L12 [fixture]: #537 queryLogSummary uses str.extract (>64-char hashes, zero 66-branch CASE) and ops.refreshableViewHealth audits system.view_refreshes on ClickHouse and LocalFrame", async () => {
+  // 1. queryLogSummary({ by: "chdf" }) uses extract() instead of 66-branch CASE and preserves >64-char plan hashes
+  const longHash = "a".repeat(80);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.ops_long_hash_qlog`);
+  db.exec(`CREATE TABLE ${DB}.ops_long_hash_qlog (
+    type String,
+    event_time DateTime('UTC'),
+    normalized_query_hash UInt64,
+    query_duration_ms UInt64,
+    read_rows UInt64,
+    read_bytes UInt64,
+    memory_usage UInt64,
+    user String,
+    log_comment String
+  ) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.ops_long_hash_qlog VALUES
+    ('QueryFinish', '2026-10-05 11:00:00', 1, 10, 100, 1000, 500, 'u1', 'chdf:${longHash} trailing comment'),
+    ('QueryFinish', '2026-10-05 11:01:00', 2, 20, 200, 2000, 600, 'u1', 'not_chdf:abc'),
+    ('QueryFinish', '2026-10-05 11:02:00', 3, 30, 300, 3000, 700, 'u1', 'chdf:   blank')`);
+  const longTbl = tableRef(DB, "ops_long_hash_qlog", {
+    type: t.String,
+    event_time: t.DateTime("UTC"),
+    normalized_query_hash: t.UInt64,
+    query_duration_ms: t.UInt64,
+    read_rows: t.UInt64,
+    read_bytes: t.UInt64,
+    memory_usage: t.UInt64,
+    user: t.String,
+    log_comment: t.String,
+  });
+  const qChdf = longTbl.pipe(queryLogSummary({ by: "chdf" }));
+  const chdfSql = qChdf.sql().sql;
+  assert.match(chdfSql, /extract\(/, "queryLogSummary({ by: 'chdf' }) must lower via ClickHouse extract()");
+  assert.ok(chdfSql.length < 2500, `expected concise SQL without 66-branch CASE, got ${chdfSql.length} chars`);
+  const longRows = db.run(qChdf);
+  assert.ok(
+    longRows.some((r) => r.chdf_plan_hash === longHash),
+    "80-char chdf plan hash must not be truncated at 64 chars",
+  );
+  assert.ok(
+    longRows.some((r) => r.chdf_plan_hash === null && Number(r.executions) === 2),
+    "non-chdf and whitespace-only chdf comments must map to NULL",
+  );
+
+  // 2. ops.refreshableViewHealth() over system.view_refreshes-shaped table (matching ClickHouse 26.8 & latest schema)
+  db.exec(`DROP TABLE IF EXISTS ${DB}.ops_view_refreshes`);
+  db.exec(`CREATE TABLE ${DB}.ops_view_refreshes (
+    database String,
+    view String,
+    status String,
+    last_success_time Nullable(DateTime('UTC')),
+    last_success_duration_ms Nullable(UInt64),
+    next_refresh_time Nullable(DateTime('UTC')),
+    exception String,
+    retry UInt64,
+    progress Nullable(Float64)
+  ) ENGINE = Memory`);
+  // FIXED_NOW is 2026-10-15T12:00:00Z
+  db.exec(`INSERT INTO ${DB}.ops_view_refreshes VALUES
+    ('analytics', 'mv_healthy', 'Scheduled', '2026-10-15 11:55:00', 420, '2026-10-15 12:05:00', '', 0, NULL),
+    ('analytics', 'mv_overdue', 'Scheduled', '2026-10-15 11:00:00', 800, '2026-10-15 11:50:00', '', 0, NULL),
+    ('analytics', 'mv_failed', 'Scheduled', '2026-10-15 10:00:00', 300, '2026-10-15 12:10:00', 'Code: 60. Table missing', 3, 0.25),
+    ('analytics', 'mv_disabled', 'Disabled', NULL, NULL, '2026-10-15 11:00:00', '', 0, NULL),
+    ('other_db', 'mv_missing_dep', 'MissingDependencies', NULL, NULL, NULL, '', 0, NULL)`);
+  const rmvTbl = tableRef(DB, "ops_view_refreshes", {
+    database: t.String,
+    view: t.String,
+    status: t.String,
+    last_success_time: t.Nullable(t.DateTime("UTC")),
+    last_success_duration_ms: t.Nullable(t.UInt64),
+    next_refresh_time: t.Nullable(t.DateTime("UTC")),
+    exception: t.String,
+    retry: t.UInt64,
+    progress: t.Nullable(t.Float64),
+  });
+
+  const qAll = rmvTbl.pipe(refreshableViewHealth());
+  assert.equal(planHash(loadPlan(canonicalize(qAll.toIR()), { mode: "safe" })), planHash(qAll.toIR()));
+  const rowsAll = db.run(qAll, {}, {}, {}, FIXED_NOW);
+  assert.equal(rowsAll.length, 5);
+  const byView = Object.fromEntries(rowsAll.map((r) => [String(r.view), r]));
+
+  assert.equal(byView["mv_healthy"]!.last_refresh_result, "Finished");
+  assert.equal(Number(byView["mv_healthy"]!.last_success_age_s), 300);
+  assert.equal(Number(byView["mv_healthy"]!.overdue_seconds), 0);
+  assert.equal(boolVal(byView["mv_healthy"]!.is_overdue), false);
+  assert.equal(boolVal(byView["mv_healthy"]!.is_unhealthy), false);
+
+  assert.equal(Number(byView["mv_overdue"]!.overdue_seconds), 600);
+  assert.equal(boolVal(byView["mv_overdue"]!.is_overdue), true);
+  assert.equal(boolVal(byView["mv_overdue"]!.is_unhealthy), true);
+
+  assert.equal(byView["mv_failed"]!.last_refresh_result, "Error");
+  assert.equal(Number(byView["mv_failed"]!.retry), 3);
+  assert.equal(boolVal(byView["mv_failed"]!.is_overdue), false);
+  assert.equal(boolVal(byView["mv_failed"]!.is_unhealthy), true);
+
+  assert.equal(byView["mv_disabled"]!.last_refresh_result, "Unknown");
+  assert.equal(byView["mv_disabled"]!.last_success_age_s, null);
+  assert.equal(boolVal(byView["mv_disabled"]!.is_overdue), false, "Disabled views must not be flagged overdue");
+  assert.equal(boolVal(byView["mv_disabled"]!.is_unhealthy), false);
+
+  assert.equal(boolVal(byView["mv_missing_dep"]!.is_unhealthy), true);
+
+  // Filters: onlyUnhealthy, onlyFailed, overdueGraceSeconds, database, maxAgeSeconds
+  const unhealthy = db.run(rmvTbl.pipe(refreshableViewHealth({ onlyUnhealthy: true })), {}, {}, {}, FIXED_NOW);
+  assert.deepEqual(
+    unhealthy.map((r) => r.view).sort(),
+    ["mv_failed", "mv_missing_dep", "mv_overdue"],
+  );
+  const failed = db.run(rmvTbl.pipe(refreshableViewHealth({ onlyFailed: true })), {}, {}, {}, FIXED_NOW);
+  assert.deepEqual(failed.map((r) => r.view), ["mv_failed"]);
+  const withGrace = db.run(
+    rmvTbl.pipe(refreshableViewHealth({ database: "analytics", overdueGraceSeconds: 900, onlyUnhealthy: true })),
+    {},
+    {},
+    {},
+    FIXED_NOW,
+  );
+  assert.deepEqual(withGrace.map((r) => r.view), ["mv_failed"], "900s grace suppresses 600s overdue view");
+
+  // Non-additive measure role guards (L12)
+  assert.throws(() => qAll.agg((r) => ({ bad: r.last_success_age_s.sum() })), /E-ROLE/);
+  assert.throws(() => qAll.agg((r) => ({ bad: r.overdue_seconds.mean() })), /E-ROLE/);
+  assert.throws(() => qAll.agg((r) => ({ bad: r.progress.mean() })), /E-ROLE/);
+
+  // Real system.view_refreshes query compiles and runs cleanly on ClickHouse
+  const realRmv = tableRef("system", "view_refreshes", {
+    database: t.String,
+    view: t.String,
+    status: t.String,
+    last_success_time: t.Nullable(t.DateTime("UTC")),
+    last_success_duration_ms: t.Nullable(t.UInt64),
+    next_refresh_time: t.Nullable(t.DateTime("UTC")),
+    exception: t.String,
+    retry: t.UInt64,
+    progress: t.Nullable(t.Float64),
+  });
+  const realRows = db.run(realRmv.pipe(refreshableViewHealth()), {}, {}, {}, FIXED_NOW);
+  assert.ok(Array.isArray(realRows));
+
+  // LocalFrame parity
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const rmvData = await conn.attach(rmvTbl).collect();
+    const rmvLoc = toLocal(rmvData, { now: FIXED_NOW }) as never as typeof rmvTbl;
+    assertOpsParity(
+      rowsAll,
+      rmvLoc.pipe(refreshableViewHealth()).collect() as unknown as Table,
+      "ops.refreshableViewHealth",
+    );
+    assertOpsParity(
+      unhealthy,
+      rmvLoc.pipe(refreshableViewHealth({ onlyUnhealthy: true })).collect() as unknown as Table,
+      "ops.refreshableViewHealth(onlyUnhealthy)",
+    );
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS ${DB}.ops_long_hash_qlog`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.ops_view_refreshes`);
+  }
+  assert.equal(ops.refreshableViewHealth, refreshableViewHealth);
+});
+
 
 

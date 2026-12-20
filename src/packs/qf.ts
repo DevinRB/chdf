@@ -43,7 +43,18 @@ import {
   carryRolldown,
 } from "./qf/fixed-income.ts";
 import { creditTriangle, cdsBasis, dts, zSpread, mertonCredit } from "./qf/credit.ts";
-import { volTargetWeights, rollingBeta, sortino, calmar, informationRatio } from "./qf/portfolio.ts";
+import {
+  volTargetWeights,
+  rollingBeta,
+  sortino,
+  calmar,
+  informationRatio,
+  rollingSharpe,
+  rollingSortino,
+  portfolioExposure,
+  brinsonAttribution,
+  periodReturns,
+} from "./qf/portfolio.ts";
 import {
   varHistorical,
   cvar,
@@ -72,6 +83,11 @@ export type {
   ParkinsonVolSchema,
   VolTargetWeightsSchema,
   RollingBetaSchema,
+  RollingSharpeSchema,
+  RollingSortinoSchema,
+  PortfolioExposureSchema,
+  BrinsonAttributionSchema,
+  PeriodReturnsSchema,
   CvarSchema,
   MaxDrawdownDurationSchema,
   PortfolioReturnsTimeCol,
@@ -130,6 +146,11 @@ export type {
   MertonCreditResult,
   VolTargetWeightsOptions,
   RollingBetaOptions,
+  RollingSharpeOptions,
+  RollingSortinoOptions,
+  PortfolioExposureOptions,
+  BrinsonAttributionOptions,
+  PeriodReturnsOptions,
   SortinoOptions,
   CalmarOptions,
   InformationRatioOptions,
@@ -173,7 +194,18 @@ export {
   carryRolldown,
 } from "./qf/fixed-income.ts";
 export { creditTriangle, cdsBasis, dts, zSpread, mertonCredit } from "./qf/credit.ts";
-export { volTargetWeights, rollingBeta, sortino, calmar, informationRatio } from "./qf/portfolio.ts";
+export {
+  volTargetWeights,
+  rollingBeta,
+  sortino,
+  calmar,
+  informationRatio,
+  rollingSharpe,
+  rollingSortino,
+  portfolioExposure,
+  brinsonAttribution,
+  periodReturns,
+} from "./qf/portfolio.ts";
 export {
   varHistorical,
   cvar,
@@ -228,6 +260,11 @@ export interface QfNamespace {
   readonly mertonInvert: typeof mertonInvert;
   readonly volTargetWeights: typeof volTargetWeights;
   readonly rollingBeta: typeof rollingBeta;
+  readonly rollingSharpe: typeof rollingSharpe;
+  readonly rollingSortino: typeof rollingSortino;
+  readonly portfolioExposure: typeof portfolioExposure;
+  readonly brinsonAttribution: typeof brinsonAttribution;
+  readonly periodReturns: typeof periodReturns;
   readonly sortino: typeof sortino;
   readonly calmar: typeof calmar;
   readonly informationRatio: typeof informationRatio;
@@ -284,6 +321,11 @@ export const qf: QfNamespace = /* @__PURE__ */ Object.freeze({
   mertonInvert,
   volTargetWeights,
   rollingBeta,
+  rollingSharpe,
+  rollingSortino,
+  portfolioExposure,
+  brinsonAttribution,
+  periodReturns,
   sortino,
   calmar,
   informationRatio,

@@ -467,7 +467,9 @@ export function checkCausalPlan(
         const { scope } = node;
         if (scope.kind === "over") {
           const byTimeCol = scope.by.map((b) => colOf(b, rtOf)?.name).find((n): n is string => n !== undefined && timeline.has(n));
-          if (byTimeCol !== undefined && granularity === "time") {
+          if (inputState.wholeSample) {
+            // Check 5 forbids whole-sample aggregates feeding a row-level output; input is already a whole-sample summary.
+          } else if (byTimeCol !== undefined && granularity === "time") {
             const et = annotated(inputState.facts, "eventTime");
             const ka = annotated(inputState.facts, "knownAt");
             if (et === byTimeCol) assume(`eventTime: ${quote(et)}`);

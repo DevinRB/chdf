@@ -33,7 +33,7 @@ import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
 import { requireCol, requireFrame, requirePrefix } from "../_cols.ts";
-import { asFloatExpr } from "../_shared.ts";
+import { asFloatExpr, nonAdditiveRole, withOptionalRoles } from "../_shared.ts";
 import { asc, clampExpr, lit, t, when } from "./helpers.ts";
 
 // Volatility surface, term-structure, regime & sizing analytics (decision 0115).
@@ -395,7 +395,7 @@ export const volRegime: <
         ...(opts.minPeriods !== undefined ? { minPeriods: opts.minPeriods } : {}),
       };
 
-      return u
+      const out = u
         .assign((r) => {
           const px = r[priceCol]!.cast(t.Float64).nanToNull();
           const p1 = px.shift(1, shiftOpts);
@@ -463,7 +463,17 @@ export const volRegime: <
           sMax1 as never,
           sSum1 as never,
         )
-        .typed<VolRegimeSchema<S, Prefix>>();
+        .untyped();
+
+      return withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze([rvDailyName, nonAdditiveRole("Annualized daily realized volatility cannot be summed or averaged.")] as const),
+          Object.freeze([rvSlowName, nonAdditiveRole("Annualized multi-step realized volatility cannot be summed or averaged.")] as const),
+          Object.freeze([trName, nonAdditiveRole("Volatility trend ratio cannot be summed or averaged.")] as const),
+          Object.freeze([vrName, nonAdditiveRole("Volatility variance ratio cannot be summed or averaged.")] as const),
+          Object.freeze([vcrName, nonAdditiveRole("Variance concentration ratio cannot be summed or averaged.")] as const),
+        ]),
+      }).typed<VolRegimeSchema<S, Prefix>>();
     }) as FrameFn<S, VolRegimeSchema<S, Prefix>>;
   },
 );
@@ -528,7 +538,7 @@ export const parkinsonVol: <
               ...(opts.minPeriods !== undefined ? { minPeriods: opts.minPeriods } : {}),
             };
 
-      return u
+      const out = u
         .assign((r) => {
           const h = r[highCol]!.cast(t.Float64).nanToNull();
           const l = r[lowCol]!.cast(t.Float64).nanToNull();
@@ -554,7 +564,13 @@ export const parkinsonVol: <
         })
         .untyped()
         .drop(sHl as never, sHlSq as never, sMean as never)
-        .typed<ParkinsonVolSchema<S, As>>();
+        .untyped();
+
+      return withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze([outCol, nonAdditiveRole("Annualized Parkinson volatility cannot be summed or averaged.")] as const),
+        ]),
+      }).typed<ParkinsonVolSchema<S, As>>();
     }) as FrameFn<S, ParkinsonVolSchema<S, As>>;
   },
 );

@@ -12,6 +12,7 @@ import {
   connect,
   createModel,
   law,
+  lit,
   loadPlan,
   planHash,
   rollup,
@@ -35,6 +36,7 @@ import {
   macroQuadrant,
   macroSurprise,
   maturityWall,
+  periodEndSnapshot,
   realExchangeRate,
   regimeAttribution,
   vintageAsOf,
@@ -1697,4 +1699,174 @@ test("§5.6, §5.7, L9 [fixture]: macro.vintageAsOf and macro.convertCurrency pr
     db.exec(`DROP TABLE IF EXISTS ${DB}.macro_loc_fx_rates`);
   }
 });
+
+test("§5.6, §8.2, L9, L11, L12 [fixture]: #537 macro dual-clock recordedAt/recordedAsOf/vintagePolicy, periodEndSnapshot (#510), and uniform measure roles", async () => {
+  // 1. vintageRoles & balanceSheetRoles wire dual-clock recordedAt
+  const vr = vintageRoles({ publishedAt: "published_at", recordedAt: "recorded_at", entityKeys: "series_id", value: "val" });
+  assert.deepEqual(vr.recordedAt, { column: "recorded_at" });
+  const bsr = balanceSheetRoles({ eventTime: "dt", recordedAt: "ingested_at", entityKeys: ["issuer"], stocks: ["debt"], flows: ["ebitda"] });
+  assert.deepEqual(bsr.recordedAt, { column: "ingested_at" });
+
+  // 2. vintageAsOf dual-clock: strict blocks post-recordedAsOf backfills, allowBackfill permits them
+  db.exec(`DROP TABLE IF EXISTS ${DB}.macro_dc_base`);
+  db.exec(`DROP TABLE IF EXISTS ${DB}.macro_dc_vint`);
+  db.exec(`CREATE TABLE ${DB}.macro_dc_base (series_id String, dt Date, rec_as_of Date) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.macro_dc_base VALUES ('GDP', '2025-03-15', '2025-03-20'), ('GDP', '2025-03-15', '2025-06-01')`);
+  db.exec(`CREATE TABLE ${DB}.macro_dc_vint (series_id String, period_date Date, published_at Date, recorded_at Date, val Float64) ENGINE = Memory`);
+  // Initial 2024-Q4 print published 2025-02-01, recorded 2025-02-01 (val = 2.0)
+  // Backfilled 2024-Q4 revision with published_at = 2025-03-01 but recorded_at = 2025-05-01 (val = 2.5)
+  db.exec(`INSERT INTO ${DB}.macro_dc_vint VALUES
+    ('GDP', '2024-12-31', '2025-02-01', '2025-02-01', 2.0),
+    ('GDP', '2024-12-31', '2025-03-01', '2025-05-01', 2.5)`);
+
+  const dcBase = tableRef(DB, "macro_dc_base", { series_id: t.String, dt: t.Date, rec_as_of: t.Date });
+  const dcVint = tableRef(DB, "macro_dc_vint", {
+    series_id: t.String,
+    period_date: t.Date,
+    published_at: t.Date,
+    recorded_at: t.Date,
+    val: t.Float64,
+  }).withRoles(vintageRoles({ publishedAt: "published_at", recordedAt: "recorded_at", entityKeys: "series_id", value: "val" }));
+
+  const qStrict = vintageAsOf(dcBase, dcVint, {
+    asOf: "dt",
+    publishedAt: "published_at",
+    recordedAt: "recorded_at",
+    recordedAsOf: "rec_as_of",
+    by: "series_id",
+  }).sortBy("rec_as_of");
+  assert.equal(qStrict.checkCausal().ok, true, "strict dual-clock vintageAsOf must pass checkCausal()");
+  assert.equal(planHash(loadPlan(canonicalize(qStrict.toIR()), { mode: "safe" })), planHash(qStrict.toIR()));
+  const strictRows = db.run(qStrict);
+  assert.equal(strictRows.length, 2);
+  closeTo(strictRows[0]!.val, 2.0, 1e-12, "rec_as_of 2025-03-20 excludes 2025-05-01 backfill");
+  closeTo(strictRows[1]!.val, 2.5, 1e-12, "rec_as_of 2025-06-01 sees 2025-05-01 backfill");
+
+  // Static cutoff recordedAsOf
+  const qCutoff = vintageAsOf(dcBase, dcVint, {
+    asOf: "dt",
+    publishedAt: "published_at",
+    recordedAt: "recorded_at",
+    recordedAsOf: lit("2025-04-01", t.Date),
+    by: "series_id",
+  });
+  assert.equal(qCutoff.checkCausal().ok, true);
+  for (const r of db.run(qCutoff)) closeTo(r.val, 2.0, 1e-12, "static cutoff 2025-04-01 blocks 2025-05-01 backfill");
+
+  // allowBackfill permits historical backfill while still enforcing publishedAt <= asOf
+  const qBackfill = vintageAsOf(dcBase, dcVint, {
+    asOf: "dt",
+    publishedAt: "published_at",
+    recordedAt: "recorded_at",
+    vintagePolicy: "allowBackfill",
+    by: "series_id",
+  });
+  assert.equal(qBackfill.checkCausal({ vintagePolicy: "allowBackfill" }).ok, true);
+  for (const r of db.run(qBackfill)) closeTo(r.val, 2.5, 1e-12, "allowBackfill includes 2025-05-01 backfill");
+
+  // 3. periodEndSnapshot() month & quarter (last trading bar vs exact calendar end, including leap-year Feb 29)
+  db.exec(`DROP TABLE IF EXISTS ${DB}.macro_daily_pe`);
+  db.exec(`CREATE TABLE ${DB}.macro_daily_pe (country String, dt Date, px Float64) ENGINE = Memory`);
+  db.exec(`INSERT INTO ${DB}.macro_daily_pe VALUES
+    ('US', '2024-02-28', 100.0),
+    ('US', '2024-02-29', 101.0),
+    ('US', '2024-03-28', 105.0),
+    ('US', '2024-04-15', 107.0),
+    ('US', '2024-06-28', 112.0),
+    ('US', '2024-06-30', 113.0)`);
+  const dailyTbl = tableRef(DB, "macro_daily_pe", { country: t.String, dt: t.Date, px: t.Float64 });
+
+  const qMonthLast = dailyTbl.pipe(periodEndSnapshot({ time: "dt", by: "country", period: "month" }));
+  assert.equal(planHash(loadPlan(canonicalize(qMonthLast.toIR()), { mode: "safe" })), planHash(qMonthLast.toIR()));
+  const monthRows = db.run(qMonthLast);
+  assert.deepEqual(
+    monthRows.map((r) => [r.period_end, Number(r.px)]),
+    [
+      ["2024-02-29", 101],
+      ["2024-03-31", 105],
+      ["2024-04-30", 107],
+      ["2024-06-30", 113],
+    ],
+  );
+
+  const qQtrLast = dailyTbl.pipe(periodEndSnapshot({ time: "dt", by: "country", period: "quarter" }));
+  const qtrRows = db.run(qQtrLast);
+  assert.deepEqual(
+    qtrRows.map((r) => [r.period_end, Number(r.px)]),
+    [
+      ["2024-03-31", 105],
+      ["2024-06-30", 113],
+    ],
+  );
+
+  const qMonthExact = dailyTbl.pipe(periodEndSnapshot({ time: "dt", by: "country", period: "month", mode: "exact" }));
+  const exactMonthRows = db.run(qMonthExact);
+  assert.deepEqual(
+    exactMonthRows.map((r) => [r.dt, Number(r.px)]),
+    [
+      ["2024-02-29", 101],
+      ["2024-06-30", 113],
+    ],
+  );
+
+  const qQtrExact = dailyTbl.pipe(periodEndSnapshot({ time: "dt", by: "country", period: "quarter", mode: "exact" }));
+  const exactQtrRows = db.run(qQtrExact);
+  assert.deepEqual(
+    exactQtrRows.map((r) => [r.dt, Number(r.px)]),
+    [["2024-06-30", 113]],
+  );
+
+  // LocalFrame parity for periodEndSnapshot
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const dailyData = await conn.attach(dailyTbl).collect();
+    const dailyLoc = toLocal(dailyData) as never as typeof dailyTbl;
+    assertMacroParity(
+      await conn.attach(qMonthLast).collect(),
+      dailyLoc.pipe(periodEndSnapshot({ time: "dt", by: "country", period: "month" })).collect() as unknown as Table,
+      "macro.periodEndSnapshot(month,last)",
+    );
+    assertMacroParity(
+      await conn.attach(qQtrLast).collect(),
+      dailyLoc.pipe(periodEndSnapshot({ time: "dt", by: "country", period: "quarter" })).collect() as unknown as Table,
+      "macro.periodEndSnapshot(quarter,last)",
+    );
+    assertMacroParity(
+      await conn.attach(qQtrExact).collect(),
+      dailyLoc.pipe(periodEndSnapshot({ time: "dt", by: "country", period: "quarter", mode: "exact" })).collect() as unknown as Table,
+      "macro.periodEndSnapshot(quarter,exact)",
+    );
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS ${DB}.macro_dc_base`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.macro_dc_vint`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.macro_daily_pe`);
+  }
+
+  // 4. Uniform derived output measure roles block unsafe naive rollup/averaging (L12)
+  const mwFrame = tableRef(DB, "macro_debt_sched", {
+    issuer: t.String,
+    bucket: t.String,
+    principal: t.Float64,
+    coupon: t.Float64,
+  }).pipe(maturityWall({ bucket: "bucket", principal: "principal", coupon: "coupon", by: "issuer", refiRate: 0.06 }));
+  assert.throws(() => mwFrame.pipe(rollup({ by: [], columns: ["weighted_avg_coupon"] })), /E-ROLE/);
+  assert.throws(() => mwFrame.agg((r) => ({ bad: r.share_of_total.mean() })), /E-ROLE/);
+  assert.match(mwFrame.pipe(rollup({ by: [], columns: ["maturing_principal", "rate_reset_shock"] })).sql().sql, /\bsum(?:OrNull)?\(/i);
+
+  const regFrame = tableRef(DB, "macro_reg_ret", { regime: t.String, ret: t.Float64 }).pipe(
+    regimeAttribution({ regime: "regime", returns: "ret" }),
+  );
+  assert.throws(() => regFrame.pipe(rollup({ by: [], columns: ["sharpe"] })), /E-ROLE/);
+  assert.throws(() => regFrame.pipe(rollup({ by: [], columns: ["ann_vol"] })), /E-ROLE/);
+  assert.throws(() => regFrame.agg((r) => ({ bad: r.cagr.mean() })), /E-ROLE/);
+  assert.match(regFrame.pipe(rollup({ by: [], columns: ["obs"] })).sql().sql, /\bsum(?:OrNull)?\(/i);
+
+  const surpFrame = tableRef(DB, "macro_surp_t", { dt: t.Date, act: t.Float64, cons: t.Float64 })
+    .withRoles({ eventTime: "dt", uniqueOrder: true })
+    .pipe(macroSurprise({ actual: "act", expected: "cons", on: "dt", rows: 4 }));
+  assert.throws(() => surpFrame.agg((r) => ({ bad: r.surprise_z.mean() })), /E-ROLE/);
+  assert.equal(macro.periodEndSnapshot, periodEndSnapshot);
+});
+
 

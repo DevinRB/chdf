@@ -324,6 +324,44 @@ export interface ActiveMergesOptions<
   readonly isMutationCol?: IsMut;
 }
 
+export interface RefreshableViewHealthOptions<
+  Db extends string = "database",
+  View extends string = "view",
+  Status extends string = "status",
+  LastSuccessTime extends string = "last_success_time",
+  NextRefreshTime extends string = "next_refresh_time",
+  Exc extends string = "exception",
+  Progress extends string = "progress",
+> {
+  /** Optional database name filter. */
+  readonly database?: string;
+  /** Optional view name filter. */
+  readonly view?: string;
+  /** Return only unhealthy views (non-empty `exception`, `last_refresh_result == "Error"`, overdue `next_refresh_time`, or `MissingDependencies`). Default `false`. */
+  readonly onlyUnhealthy?: boolean;
+  /** Return only views with a failed refresh (`exception != ""` or `last_refresh_result == "Error"`). Default `false`. */
+  readonly onlyFailed?: boolean;
+  /** Grace period in seconds past `next_refresh_time` before setting `is_overdue = true` (default `0`). */
+  readonly overdueGraceSeconds?: number;
+  /** Optional staleness filter: return views where `last_success_age_s >= maxAgeSeconds` or `last_success_time IS NULL`. */
+  readonly maxAgeSeconds?: number;
+  /** Optional positive integer row limit. */
+  readonly limit?: number;
+  readonly databaseCol?: Db;
+  readonly viewCol?: View;
+  readonly statusCol?: Status;
+  /** Optional `last_refresh_result` column (auto-detected if present; otherwise derived from `exception`/`last_success_time`). */
+  readonly lastRefreshResultCol?: string;
+  readonly lastSuccessTimeCol?: LastSuccessTime;
+  /** Optional `last_success_duration_ms` column (auto-detected if present; otherwise `NULL`). */
+  readonly lastSuccessDurationMsCol?: string;
+  readonly nextRefreshTimeCol?: NextRefreshTime;
+  readonly exceptionCol?: Exc;
+  /** Optional `retry` column (auto-detected if present; otherwise `0`). */
+  readonly retryCol?: string;
+  readonly progressCol?: Progress;
+}
+
 type OpsOptionalDefaultKey<S extends Schema, Explicit extends string | undefined, Fallback extends string> =
   [Explicit] extends [undefined]
     ? Fallback extends keyof S
@@ -551,6 +589,44 @@ export type ActiveMergesSchema<
   }
 >;
 
+export type RefreshableViewHealthSchema<
+  S extends Schema,
+  Db extends string = "database",
+  View extends string = "view",
+  Status extends string = "status",
+  LastSuccessTime extends string = "last_success_time",
+  NextRefreshTime extends string = "next_refresh_time",
+  Exc extends string = "exception",
+  Progress extends string = "progress",
+> = OpsSelectSchema<
+  S,
+  {
+    readonly database: Db;
+    readonly view: View;
+    readonly status: Status;
+    readonly last_success_time: LastSuccessTime;
+    readonly next_refresh_time: NextRefreshTime;
+    readonly exception: Exc;
+    readonly progress: Progress;
+  }
+> extends infer P extends Schema
+  ? string extends keyof P
+    ? DynamicSchema
+    : AsSchema<
+        Simplify<
+          P & {
+            readonly last_refresh_result: ColType<TStr, false>;
+            readonly last_success_age_s: ColType<TFloat, true>;
+            readonly last_success_duration_ms: ColType<TFloat, true>;
+            readonly overdue_seconds: ColType<TFloat, true>;
+            readonly is_overdue: ColType<TBool, false>;
+            readonly retry: ColType<TInt<64, true>, false>;
+            readonly is_unhealthy: ColType<TBool, false>;
+          }
+        >
+      >
+  : DynamicSchema;
+
 export interface OpsNamespace {
   readonly queryLogSummary: typeof queryLogSummary;
   readonly slowQueries: typeof slowQueries;
@@ -559,6 +635,7 @@ export interface OpsNamespace {
   readonly columnCompression: typeof columnCompression;
   readonly stuckMutations: typeof stuckMutations;
   readonly activeMerges: typeof activeMerges;
+  readonly refreshableViewHealth: typeof refreshableViewHealth;
 }
 
 // ---------------------------------------------------------------------------
@@ -773,20 +850,12 @@ export const queryLogSummary: <
         .untyped();
 
       if (extractChdfHash) {
-        const WS = [" ", "\t", "\n", "\r"];
         cur = cur
           .assign((r) => {
             const cmt = r[logCommentCol]!.cast(t.String);
-            const firstChar = cmt.str.slice(6, 1);
-            const branches: [Expr<TBool, boolean>, Expr<C.TStr, boolean>][] = [
-              [cmt.isNull().or(cmt.str.startsWith("chdf:").not()), lit(null, t.String)],
-              [firstChar.eq("").or(firstChar.isIn(WS)), lit(null, t.String)],
-            ];
-            for (let k = 1; k <= 64; k++) {
-              branches.push([cmt.str.slice(6 + k, 1).isIn(WS), cmt.str.slice(6, k)]);
-            }
+            const extracted = cmt.str.extract("^chdf:([^\\s]+)");
             return {
-              chdf_plan_hash: when(branches as never, cmt.str.slice(6)),
+              chdf_plan_hash: when([[extracted.notNull().and(extracted.ne("")), extracted]], lit(null, t.String)),
             };
           })
           .untyped();
@@ -1542,6 +1611,216 @@ export const activeMerges: <
   },
 );
 
+// ---------------------------------------------------------------------------
+// 8. Refreshable Materialized View Health (`refreshableViewHealth`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Inspect `system.view_refreshes` (`status`, `last_refresh_result`, `exception`, overdue `next_refresh_time`,
+ * `last_success_age_s`, `last_success_duration_ms`, `retry`, `progress`, `is_overdue`, `is_unhealthy`),
+ * complementing catalog RMV metadata (`#514`). Tags derived timing/progress fields `nonAdditive`.
+ */
+export const refreshableViewHealth: <
+  S extends Schema = DynamicSchema,
+  const Db extends string = "database",
+  const View extends string = "view",
+  const Status extends string = "status",
+  const LastSuccessTime extends string = "last_success_time",
+  const NextRefreshTime extends string = "next_refresh_time",
+  const Exc extends string = "exception",
+  const Progress extends string = "progress",
+>(
+  opts?: RefreshableViewHealthOptions<Db, View, Status, LastSuccessTime, NextRefreshTime, Exc, Progress>,
+) => FrameFn<S, RefreshableViewHealthSchema<S, Db, View, Status, LastSuccessTime, NextRefreshTime, Exc, Progress>> =
+  /* @__PURE__ */ takes(
+    "ops.refreshableViewHealth",
+    "1 database view onlyUnhealthy onlyFailed overdueGraceSeconds maxAgeSeconds limit databaseCol viewCol statusCol lastRefreshResultCol lastSuccessTimeCol lastSuccessDurationMsCol nextRefreshTimeCol exceptionCol retryCol progressCol",
+    <
+      S extends Schema = DynamicSchema,
+      const Db extends string = "database",
+      const View extends string = "view",
+      const Status extends string = "status",
+      const LastSuccessTime extends string = "last_success_time",
+      const NextRefreshTime extends string = "next_refresh_time",
+      const Exc extends string = "exception",
+      const Progress extends string = "progress",
+    >(
+      opts: RefreshableViewHealthOptions<Db, View, Status, LastSuccessTime, NextRefreshTime, Exc, Progress> = {},
+    ): FrameFn<S, RefreshableViewHealthSchema<S, Db, View, Status, LastSuccessTime, NextRefreshTime, Exc, Progress>> => {
+      const database = requireOptionalString(opts.database, "ops.refreshableViewHealth", "database");
+      const view = requireOptionalString(opts.view, "ops.refreshableViewHealth", "view");
+      const onlyUnhealthy = requireBool(opts.onlyUnhealthy, false, "ops.refreshableViewHealth", "onlyUnhealthy");
+      const onlyFailed = requireBool(opts.onlyFailed, false, "ops.refreshableViewHealth", "onlyFailed");
+      const overdueGraceSeconds =
+        opts.overdueGraceSeconds !== undefined
+          ? requireNonNegNumber(opts.overdueGraceSeconds, "ops.refreshableViewHealth", "overdueGraceSeconds")
+          : 0;
+      const maxAgeSeconds =
+        opts.maxAgeSeconds !== undefined
+          ? requireNonNegNumber(opts.maxAgeSeconds, "ops.refreshableViewHealth", "maxAgeSeconds")
+          : undefined;
+      const limit = requirePositiveInt(opts.limit, "ops.refreshableViewHealth", "limit");
+
+      const dbCol = ident(opts.databaseCol ?? "database");
+      const viewCol = ident(opts.viewCol ?? "view");
+      const statusCol = ident(opts.statusCol ?? "status");
+      const explicitLastResultCol =
+        opts.lastRefreshResultCol !== undefined ? ident(opts.lastRefreshResultCol) : undefined;
+      const lastSuccessCol = ident(opts.lastSuccessTimeCol ?? "last_success_time");
+      const explicitLastDurCol =
+        opts.lastSuccessDurationMsCol !== undefined ? ident(opts.lastSuccessDurationMsCol) : undefined;
+      const nextRefreshCol = ident(opts.nextRefreshTimeCol ?? "next_refresh_time");
+      const excCol = ident(opts.exceptionCol ?? "exception");
+      const explicitRetryCol = opts.retryCol !== undefined ? ident(opts.retryCol) : undefined;
+      const progressCol = ident(opts.progressCol ?? "progress");
+
+      return ((frame: Frame<S>) => {
+        requireFrame(frame, "ops.refreshableViewHealth");
+        requireCol(frame, dbCol, { caller: "ops.refreshableViewHealth", label: "databaseCol" });
+        requireCol(frame, viewCol, { caller: "ops.refreshableViewHealth", label: "viewCol" });
+        requireCol(frame, statusCol, { caller: "ops.refreshableViewHealth", label: "statusCol" });
+        requireTemporalCol(frame, lastSuccessCol, "ops.refreshableViewHealth", "lastSuccessTimeCol");
+        requireTemporalCol(frame, nextRefreshCol, "ops.refreshableViewHealth", "nextRefreshTimeCol");
+        requireCol(frame, excCol, { caller: "ops.refreshableViewHealth", label: "exceptionCol" });
+        requireCol(frame, progressCol, { numeric: true, caller: "ops.refreshableViewHealth", label: "progressCol" });
+        const lastResultCol = optionalCol(frame, explicitLastResultCol, "last_refresh_result", {
+          caller: "ops.refreshableViewHealth",
+          label: "lastRefreshResultCol",
+        });
+        const lastDurCol = optionalCol(frame, explicitLastDurCol, "last_success_duration_ms", {
+          numeric: true,
+          caller: "ops.refreshableViewHealth",
+          label: "lastSuccessDurationMsCol",
+        });
+        const retryCol = optionalCol(frame, explicitRetryCol, "retry", {
+          numeric: true,
+          caller: "ops.refreshableViewHealth",
+          label: "retryCol",
+        });
+
+        let cur = (frame as Frame<S>).untyped();
+        if (database !== undefined || view !== undefined) {
+          cur = cur
+            .filter((r) => {
+              const preds: Expr<TBool, boolean>[] = [];
+              if (database !== undefined) preds.push(r[dbCol]!.cast(t.String).eq(database));
+              if (view !== undefined) preds.push(r[viewCol]!.cast(t.String).eq(view));
+              return preds.reduce((acc, p) => acc.and(p));
+            })
+            .untyped();
+        }
+
+        const sRawOverdue = "__ops_rmv_raw_overdue";
+        let out = cur
+          .select((r) => {
+            const exc = r[excCol]!.cast(t.String).fillNull("");
+            const lastSuc = r[lastSuccessCol]!;
+            const nextRef = r[nextRefreshCol]!;
+            const lastRes =
+              lastResultCol !== undefined
+                ? r[lastResultCol]!.cast(t.String).fillNull("")
+                : when(
+                    [
+                      [exc.ne(""), lit("Error", t.String)],
+                      [lastSuc.notNull(), lit("Finished", t.String)],
+                    ],
+                    lit("Unknown", t.String),
+                  );
+            return {
+              database: r[dbCol]!,
+              view: r[viewCol]!,
+              status: r[statusCol]!,
+              last_refresh_result: lastRes,
+              last_success_time: lastSuc,
+              last_success_age_s: when(
+                [[lastSuc.notNull(), now().dt.diff(lastSuc as never, "s").cast(t.Float64)]],
+                lit(null, t.Float64),
+              ),
+              last_success_duration_ms:
+                lastDurCol !== undefined ? r[lastDurCol]!.cast(t.Float64) : lit(null, t.Float64),
+              next_refresh_time: nextRef,
+              [sRawOverdue]: when(
+                [[nextRef.notNull(), now().dt.diff(nextRef as never, "s").cast(t.Float64)]],
+                lit(null, t.Float64),
+              ),
+              exception: r[excCol]!,
+              retry: retryCol !== undefined ? r[retryCol]!.cast(t.Int64).fillNull(0) : lit(0, t.Int64),
+              progress: r[progressCol]!,
+            };
+          })
+          .untyped()
+          .assign((r) => {
+            const st = r["status"]!.cast(t.String).fillNull("");
+            const rawOv = r[sRawOverdue]!.cast(t.Float64);
+            const isOverdue = st
+              .ne("Disabled")
+              .and(rawOv.notNull())
+              .and(rawOv.gt(overdueGraceSeconds))
+              .fillNull(false);
+            const overdueSecs = when(
+              [
+                [isOverdue, rawOv],
+                [r["next_refresh_time"]!.notNull(), lit(0, t.Float64)],
+              ],
+              lit(null, t.Float64),
+            );
+            const exc = r["exception"]!.cast(t.String).fillNull("");
+            const lastRes = r["last_refresh_result"]!.cast(t.String).fillNull("");
+            const isUnhealthy = exc
+              .ne("")
+              .or(lastRes.eq("Error"))
+              .or(isOverdue)
+              .or(st.eq("MissingDependencies"))
+              .fillNull(false);
+            return {
+              overdue_seconds: overdueSecs,
+              is_overdue: isOverdue,
+              is_unhealthy: isUnhealthy,
+            };
+          })
+          .untyped()
+          .drop(sRawOverdue as never)
+          .untyped();
+
+        if (onlyFailed || onlyUnhealthy || maxAgeSeconds !== undefined) {
+          out = out
+            .filter((r) => {
+              const preds: Expr<TBool, boolean>[] = [];
+              if (onlyFailed) {
+                preds.push(
+                  r["exception"]!.cast(t.String).fillNull("").ne("").or(r["last_refresh_result"]!.cast(t.String).eq("Error")),
+                );
+              }
+              if (onlyUnhealthy) preds.push(r["is_unhealthy"]!.eq(true));
+              if (maxAgeSeconds !== undefined) {
+                const age = r["last_success_age_s"]!.cast(t.Float64);
+                preds.push(age.isNull().or(age.ge(maxAgeSeconds)));
+              }
+              return preds.reduce((acc, p) => acc.and(p));
+            })
+            .untyped();
+        }
+
+        out = withOptionalRoles(out, {
+          measures: Object.freeze([
+            Object.freeze(["last_success_age_s", nonAdditiveRole("Elapsed seconds since last successful refresh cannot be summed across views.", "s")] as const),
+            Object.freeze(["last_success_duration_ms", nonAdditiveRole("Last refresh duration cannot be summed across views.", "ms")] as const),
+            Object.freeze(["overdue_seconds", nonAdditiveRole("Refresh overdue duration cannot be summed across views.", "s")] as const),
+            Object.freeze(["progress", nonAdditiveRole("Refresh completion fraction cannot be summed or averaged.")] as const),
+            Object.freeze(["retry", nonAdditiveRole("Current refresh retry count cannot be summed across views.")] as const),
+          ]),
+        }).untyped();
+
+        out = sortBySpecs(out, [desc("is_unhealthy"), desc("is_overdue"), desc("last_success_age_s"), asc("database"), asc("view")]);
+        if (limit !== undefined) out = out.limit(limit).untyped();
+        return out;
+      }) as unknown as FrameFn<
+        S,
+        RefreshableViewHealthSchema<S, Db, View, Status, LastSuccessTime, NextRefreshTime, Exc, Progress>
+      >;
+    },
+  );
+
 /** ClickHouse `system.*` operational diagnostics pack (`@chdf/chdf/packs/ops`). */
 export const ops: OpsNamespace = /* @__PURE__ */ Object.freeze({
   queryLogSummary,
@@ -1551,4 +1830,5 @@ export const ops: OpsNamespace = /* @__PURE__ */ Object.freeze({
   columnCompression,
   stuckMutations,
   activeMerges,
+  refreshableViewHealth,
 });

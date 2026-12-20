@@ -24,7 +24,7 @@ import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { given, takes } from "../../takes.ts";
 import { requireColOrConst, requireFrame } from "../_cols.ts";
-import { asFloatExpr } from "../_shared.ts";
+import { asFloatExpr, nonAdditiveRole, withOptionalRoles } from "../_shared.ts";
 import { normCdf } from "./bs.ts";
 import { clampExpr, colOrConst, lit, solveFixedBondYield, t, when } from "./helpers.ts";
 
@@ -356,7 +356,11 @@ export const zSpread: <
           const drops = [sZ, sPv, sFx, sDfx];
           if (!allConst) drops.push(sIdx, sT, sW);
           if (priceColName === undefined) drops.push(sMkt);
-          return cur.drop(...(drops as never[])).typed<ZSpreadSchema<S, As>>();
+          return withOptionalRoles(cur.drop(...(drops as never[])).untyped(), {
+            measures: Object.freeze([
+              Object.freeze([outName, nonAdditiveRole("Bond Z-spread cannot be summed or naively averaged without duration/notional weighting.")] as const),
+            ]),
+          }).typed<ZSpreadSchema<S, As>>();
         }
 
         // Periodic compounding via exact substitution u = z / m, b0_i = 1 + r_i / m, nPer_i = -m * t_i:
@@ -521,7 +525,11 @@ export const zSpread: <
         const drops = [sZ, sPv, sFx, sDfx];
         if (!allConst) drops.push(sIdx, sCf, sR, sNPer, sBad);
         if (priceColName === undefined) drops.push(sMkt);
-        return cur.drop(...(drops as never[])).typed<ZSpreadSchema<S, As>>();
+        return withOptionalRoles(cur.drop(...(drops as never[])).untyped(), {
+          measures: Object.freeze([
+            Object.freeze([outName, nonAdditiveRole("Bond Z-spread cannot be summed or naively averaged without duration/notional weighting.")] as const),
+          ]),
+        }).typed<ZSpreadSchema<S, As>>();
       }) as FrameFn<S, ZSpreadSchema<S, As>>;
     }
 
@@ -544,17 +552,14 @@ export const zSpread: <
     });
     return ((frame: Frame<S>) => {
       const out = bondSolver(frame);
-      if (typeof (out as unknown as { withRoles?: unknown }).withRoles === "function") {
-        return out
-          .untyped()
-          .withRoles({
-            assumptions: Object.freeze([
-              "qf.zSpread(bond): flat zeroRate scalar (G-spread approximation rather than term zero curve)",
-            ]),
-          })
-          .typed<ZSpreadSchema<S, As>>();
-      }
-      return out;
+      return withOptionalRoles(out.untyped(), {
+        assumptions: Object.freeze([
+          "qf.zSpread(bond): flat zeroRate scalar (G-spread approximation rather than term zero curve)",
+        ]),
+        measures: Object.freeze([
+          Object.freeze([asName, nonAdditiveRole("Bond Z-spread cannot be summed or naively averaged without duration/notional weighting.")] as const),
+        ]),
+      }).typed<ZSpreadSchema<S, As>>();
     }) as FrameFn<S, ZSpreadSchema<S, As>>;
   },
 );

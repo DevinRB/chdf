@@ -5,6 +5,7 @@ import type {
   Expr,
   Frame,
   FrameFn,
+  Measure,
   NumericKey,
   OrderSpec,
   Schema,
@@ -38,7 +39,7 @@ import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
 import { requireCol, requireColOrConst, requireFrame, requirePrefix } from "../_cols.ts";
-import { asFloatExpr, byListOf, safeRoles, withOptionalRoles } from "../_shared.ts";
+import { additiveRole, asFloatExpr, byListOf, nonAdditiveRole, safeRoles, withOptionalRoles } from "../_shared.ts";
 import { normCdf, normPdf } from "./bs.ts";
 import { aggGuard, asc, count, lit, orderTimeCol, t, when } from "./helpers.ts";
 
@@ -135,6 +136,12 @@ export const cvar: <
         }))
         .untyped();
 
+      const cvarMeasures = Object.freeze([
+        Object.freeze([varOut, nonAdditiveRole("Value-at-Risk (VaR) is sub-additive and cannot be summed or averaged across groups.")] as const),
+        Object.freeze([cvarOut, nonAdditiveRole("Conditional Value-at-Risk (CVaR / Expected Shortfall) cannot be summed or averaged across groups.")] as const),
+        Object.freeze([tailObsOut, additiveRole()] as const),
+      ]);
+
       if (hasThreshold) {
         const thresh = opts.threshold!;
         const aggBuilder = (r: Readonly<Record<string, any>>) => {
@@ -150,7 +157,7 @@ export const cvar: <
           };
         };
         const out = byList.length > 0 ? staged.groupBy(byList as never).agg(aggBuilder) : staged.agg(aggBuilder);
-        return out.typed<CvarSchema<S, By, Prefix>>();
+        return withOptionalRoles(out.untyped(), { measures: cvarMeasures }).typed<CvarSchema<S, By, Prefix>>();
       }
 
       staged = staged
@@ -176,7 +183,7 @@ export const cvar: <
         };
       };
       const out = byList.length > 0 ? staged.groupBy(byList as never).agg(aggBuilder) : staged.agg(aggBuilder);
-      return out.typed<CvarSchema<S, By, Prefix>>();
+      return withOptionalRoles(out.untyped(), { measures: cvarMeasures }).typed<CvarSchema<S, By, Prefix>>();
     }) as FrameFn<S, CvarSchema<S, By, Prefix>>;
   },
 );
@@ -323,7 +330,7 @@ export const maxDrawdownDuration: <
         ...(byList ? { by: byList } : {}),
         ...(orderSpec ? { orderBy: orderSpec } : {}),
       };
-      return frame
+      const out = frame
         .untyped()
         .assign((r) => ({
           [sV]: r[valCol]!.cast(t.Float64).nanToNull(),
@@ -357,7 +364,14 @@ export const maxDrawdownDuration: <
         }))
         .untyped()
         .drop(sV as never, sIdx as never, sPk as never, sPkIdx as never)
-        .typed<MaxDrawdownDurationSchema<S, Prefix>>();
+        .untyped();
+
+      return withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze([uwCol, nonAdditiveRole("Underwater drawdown duration cannot be summed across bars.")] as const),
+          Object.freeze([maxUwCol, nonAdditiveRole("Running maximum drawdown duration cannot be summed or averaged.")] as const),
+        ]),
+      }).typed<MaxDrawdownDurationSchema<S, Prefix>>();
     }) as FrameFn<S, MaxDrawdownDurationSchema<S, Prefix>>;
   },
 );
@@ -616,6 +630,17 @@ export const portfolioReturns: <
         ...(volRows !== undefined ? [rVolCol, divRatioCol] : []),
       ];
 
+      const portMeasures: (readonly [string, Measure])[] = [
+        Object.freeze([navCol, nonAdditiveRole("Portfolio NAV level cannot be summed across bars.")] as const),
+        Object.freeze([levCol, nonAdditiveRole("Portfolio gross leverage cannot be summed across bars.")] as const),
+      ];
+      if (volRows !== undefined) {
+        portMeasures.push(
+          Object.freeze([rVolCol, nonAdditiveRole("Portfolio realized volatility cannot be summed or averaged.")] as const),
+          Object.freeze([divRatioCol, nonAdditiveRole("Portfolio diversification ratio cannot be summed or averaged.")] as const),
+        );
+      }
+
       return withOptionalRoles(
         port
           .drop(...(dropCols as never[]))
@@ -626,6 +651,7 @@ export const portfolioReturns: <
           eventTime: timeCol,
           ...(byList.length > 0 ? { entityKeys: Object.freeze([...byList]) } : {}),
           uniqueOrder: true as const,
+          measures: Object.freeze(portMeasures),
         },
       )
         .typed<
@@ -816,7 +842,7 @@ export const mertonInvert: <
           .untyped();
       }
 
-      return cur
+      const out = cur
         .assign((r) => {
           const V = r[sV]!.cast(t.Float64) as unknown as QfFloatExpr;
           const sig = r[sSig]!.cast(t.Float64) as unknown as QfFloatExpr;
@@ -913,7 +939,16 @@ export const mertonInvert: <
           sNd2 as never,
           sPdf as never,
         )
-        .typed<MertonInvertSchema<S, Prefix>>();
+        .untyped();
+
+      return withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze([outAssetVal, nonAdditiveRole("Implied firm asset value is a point-in-time snapshot and cannot be summed across dates.")] as const),
+          Object.freeze([outAssetVol, nonAdditiveRole("Implied firm asset volatility cannot be summed or averaged.")] as const),
+          Object.freeze([outDd, nonAdditiveRole("Merton Distance-to-Default cannot be summed or averaged.")] as const),
+          Object.freeze([outPd, nonAdditiveRole("Risk-neutral default probability cannot be summed or averaged.")] as const),
+        ]),
+      }).typed<MertonInvertSchema<S, Prefix>>();
     }) as FrameFn<S, MertonInvertSchema<S, Prefix>>;
   },
 );

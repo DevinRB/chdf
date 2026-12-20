@@ -8,20 +8,42 @@ import type {
   TFloat,
 } from "../../../spec/contracts.ts";
 import type {
-  QfFloatExpr,
-  VolTargetWeightsSchema,
-  RollingBetaSchema,
-  VolTargetWeightsOptions,
-  RollingBetaOptions,
-  SortinoOptions,
+  BrinsonAttributionOptions,
+  BrinsonAttributionSchema,
   CalmarOptions,
   InformationRatioOptions,
+  PeriodReturnsOptions,
+  PeriodReturnsSchema,
+  PortfolioExposureOptions,
+  PortfolioExposureSchema,
+  QfFloatExpr,
+  RollingBetaOptions,
+  RollingBetaSchema,
+  RollingSharpeOptions,
+  RollingSharpeSchema,
+  RollingSortinoOptions,
+  RollingSortinoSchema,
+  SortinoOptions,
+  VolTargetWeightsOptions,
+  VolTargetWeightsSchema,
 } from "./types.ts";
 import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
 import { requireCol, requireFrame, requirePrefix } from "../_cols.ts";
-import { asFloatExpr, safeRoles, withOptionalRoles } from "../_shared.ts";
+import {
+  additiveRole,
+  asFloatExpr,
+  byListOf,
+  nonAdditiveRole,
+  periodEndDateExpr,
+  requireTemporalCol,
+  requireTz,
+  resolveTimeCol,
+  safeRoles,
+  sortBySpecs,
+  withOptionalRoles,
+} from "../_shared.ts";
 import { aggGuard, asc, count, lit, orderTimeCol, t, when } from "./helpers.ts";
 import { realizedVol } from "./microstructure.ts";
 
@@ -234,7 +256,13 @@ export const volTargetWeights: <
             }))
             .untyped();
         }
-        return out.typed<VolTargetWeightsSchema<S, Prefix, TargetVol>>();
+        return withOptionalRoles(out, {
+          measures: Object.freeze([
+            Object.freeze([volCol, nonAdditiveRole("Annualized asset volatility cannot be summed or averaged.")] as const),
+            Object.freeze([rawCol, nonAdditiveRole("Inverse-volatility raw weight cannot be summed or averaged across dates.")] as const),
+            Object.freeze([weightCol, nonAdditiveRole("Portfolio weight cannot be summed across dates or averaged without weighting.")] as const),
+          ]),
+        }).typed<VolTargetWeightsSchema<S, Prefix, TargetVol>>();
       }
 
       let out = withSums
@@ -283,16 +311,19 @@ export const volTargetWeights: <
           }))
           .untyped();
       }
-      if (typeof (out as unknown as { withRoles?: unknown }).withRoles === "function") {
-        out = out
-          .withRoles({
-            assumptions: Object.freeze([
-              "qf.volTargetWeights: diagonal (zero-correlation) portfolio volatility proxy used for targetVol scaling",
-            ]),
-          })
-          .untyped();
-      }
-      return out.typed<VolTargetWeightsSchema<S, Prefix, TargetVol>>();
+      return withOptionalRoles(out, {
+        assumptions: Object.freeze([
+          "qf.volTargetWeights: diagonal (zero-correlation) portfolio volatility proxy used for targetVol scaling",
+        ]),
+        measures: Object.freeze([
+          Object.freeze([volCol, nonAdditiveRole("Annualized asset volatility cannot be summed or averaged.")] as const),
+          Object.freeze([rawCol, nonAdditiveRole("Inverse-volatility raw weight cannot be summed or averaged across dates.")] as const),
+          Object.freeze([weightCol, nonAdditiveRole("Portfolio weight cannot be summed across dates or averaged without weighting.")] as const),
+          Object.freeze([portVolCol, nonAdditiveRole("Portfolio volatility cannot be summed or averaged.")] as const),
+          Object.freeze([levCol, nonAdditiveRole("Target-volatility leverage factor cannot be summed or averaged.")] as const),
+          Object.freeze([scaledCol, nonAdditiveRole("Leverage-scaled portfolio weight cannot be summed across dates.")] as const),
+        ]),
+      }).typed<VolTargetWeightsSchema<S, Prefix, TargetVol>>();
     }) as FrameFn<S, VolTargetWeightsSchema<S, Prefix, TargetVol>>;
   },
 );
@@ -363,7 +394,7 @@ export const rollingBeta: <
               minPeriods,
             };
 
-      return u
+      const out = u
         .assign((r) => {
           const y = r[assetCol]!.cast(t.Float64).nanToNull();
           const x = r[factorCol]!.cast(t.Float64).nanToNull();
@@ -424,7 +455,14 @@ export const rollingBeta: <
           sCov as never,
           sVarX as never,
         )
-        .typed<RollingBetaSchema<S, Prefix>>();
+        .untyped();
+
+      return withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze([betaCol, nonAdditiveRole("Rolling OLS beta cannot be summed or averaged across assets or dates.")] as const),
+          Object.freeze([alphaCol, nonAdditiveRole("Rolling OLS alpha cannot be summed or averaged across assets or dates.")] as const),
+        ]),
+      }).typed<RollingBetaSchema<S, Prefix>>();
     }) as FrameFn<S, RollingBetaSchema<S, Prefix>>;
   },
 );
@@ -523,3 +561,621 @@ export const informationRatio: (opts: InformationRatioOptions) => Agg<TFloat, tr
     return aggGuard(te.gt(0), active.mean().div(te).mul(Math.sqrt(annualize)));
   },
 );
+
+/**
+ * Causal trailing annualized Sharpe ratio over periodic `returns`:
+ * `((mean(r) - riskFree) / std(r)) * sqrt(annualize)` over `rows` (default `20`) or time `window`.
+ * Emits `NULL` (never `±Inf`/`NaN`) when `std <= 0`, fewer than `minPeriods` valid observations exist,
+ * or non-finite values occur. Certified causal by `checkCausal()`.
+ */
+export const rollingSharpe: <
+  S extends Schema = DynamicSchema,
+  const K extends NumericKey<S> = NumericKey<S>,
+  const As extends string = "rolling_sharpe",
+>(
+  opts: RollingSharpeOptions<S, K, As>,
+) => FrameFn<S, RollingSharpeSchema<S, As>> = /* @__PURE__ */ takes(
+  "qf.rollingSharpe",
+  "1 returns riskFree annualize ddof on by orderBy window rows minPeriods as",
+  <
+    S extends Schema = DynamicSchema,
+    const K extends NumericKey<S> = NumericKey<S>,
+    const As extends string = "rolling_sharpe",
+  >(
+    opts: RollingSharpeOptions<S, K, As>,
+  ): FrameFn<S, RollingSharpeSchema<S, As>> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.rollingSharpe() takes an options record.");
+    const retCol = ident(opts.returns);
+    const rf = opts.riskFree ?? 0;
+    if (typeof rf !== "number" || !Number.isFinite(rf)) {
+      fail("E-TYPE", `qf.rollingSharpe({ riskFree }) must be a finite number, got ${String(rf)}.`);
+    }
+    const annualize = opts.annualize ?? 252;
+    if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+      fail("E-TYPE", `qf.rollingSharpe({ annualize }) must be a positive finite number, got ${String(annualize)}.`);
+    }
+    const ddof = opts.ddof ?? 1;
+    if (ddof !== 0 && ddof !== 1) {
+      fail("E-TYPE", `qf.rollingSharpe({ ddof }) must be 0 or 1, got ${String(ddof)}.`);
+    }
+    const minPeriods = opts.minPeriods ?? ddof + 1;
+    if (!Number.isSafeInteger(minPeriods) || minPeriods < ddof + 1) {
+      fail("E-TYPE", `qf.rollingSharpe({ minPeriods }) must be an integer >= ${ddof + 1}, got ${String(minPeriods)}.`);
+    }
+    const outCol = ident(opts.as ?? "rolling_sharpe");
+    const byList = opts.by === undefined ? undefined : byListOf(opts.by as string | readonly string[]);
+    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+    const scale = Math.sqrt(annualize);
+
+    const sRet = "__qf_rs_ret";
+    const sMean = "__qf_rs_mean";
+    const sStd = "__qf_rs_std";
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.rollingSharpe");
+      requireCol(frame, retCol, { numeric: true, caller: "qf.rollingSharpe", label: "returns" });
+      if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.rollingSharpe", label: "by" });
+      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.rollingSharpe", label: "on" });
+      const rollOpts =
+        opts.window !== undefined
+          ? {
+              window: opts.window,
+              ...(opts.on ? { on: ident(opts.on as string) } : {}),
+              ...(byList ? { by: byList } : {}),
+              minPeriods,
+            }
+          : {
+              rows: opts.rows ?? 20,
+              ...(byList ? { by: byList } : {}),
+              ...(orderSpec ? { orderBy: orderSpec } : {}),
+              minPeriods,
+            };
+
+      const out = frame
+        .untyped()
+        .assign((r) => ({ [sRet]: r[retCol]!.cast(t.Float64).nanToNull() }))
+        .untyped()
+        .assign((r) => ({
+          [sMean]: r[sRet]!.cast(t.Float64).mean().roll(rollOpts as never),
+          [sStd]: r[sRet]!.cast(t.Float64).std({ ddof }).roll(rollOpts as never),
+        }))
+        .untyped()
+        .assign((r) => {
+          const m = r[sMean]!.cast(t.Float64);
+          const s = r[sStd]!.cast(t.Float64);
+          const excess = rf === 0 ? m : m.sub(rf);
+          const raw = excess.div(s).mul(scale);
+          const ok = m.notNull().and(s.notNull()).and(s.gt(0)).and(s.mul(0).eq(0)).and(raw.mul(0).eq(0));
+          return { [outCol]: when([[ok, raw]], null) };
+        })
+        .untyped()
+        .drop(sRet as never, sMean as never, sStd as never)
+        .untyped();
+
+      return withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze([outCol, nonAdditiveRole("Rolling Sharpe ratio cannot be summed or averaged across groups or periods.")] as const),
+        ]),
+      }).typed<RollingSharpeSchema<S, As>>();
+    }) as FrameFn<S, RollingSharpeSchema<S, As>>;
+  },
+);
+
+/**
+ * Causal trailing annualized Sortino ratio over periodic `returns`:
+ * `((mean(r) - riskFree) / sqrt(mean(min(0, r - mar)^2))) * sqrt(annualize)` over `rows` (default `20`) or time `window`.
+ * `mar` defaults to `riskFree`. Emits `NULL` (never `±Inf`/`NaN`) when downside deviation is zero or non-finite.
+ * Certified causal by `checkCausal()`.
+ */
+export const rollingSortino: <
+  S extends Schema = DynamicSchema,
+  const K extends NumericKey<S> = NumericKey<S>,
+  const As extends string = "rolling_sortino",
+>(
+  opts: RollingSortinoOptions<S, K, As>,
+) => FrameFn<S, RollingSortinoSchema<S, As>> = /* @__PURE__ */ takes(
+  "qf.rollingSortino",
+  "1 returns riskFree mar annualize on by orderBy window rows minPeriods as",
+  <
+    S extends Schema = DynamicSchema,
+    const K extends NumericKey<S> = NumericKey<S>,
+    const As extends string = "rolling_sortino",
+  >(
+    opts: RollingSortinoOptions<S, K, As>,
+  ): FrameFn<S, RollingSortinoSchema<S, As>> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.rollingSortino() takes an options record.");
+    const retCol = ident(opts.returns);
+    const rf = opts.riskFree ?? 0;
+    if (typeof rf !== "number" || !Number.isFinite(rf)) {
+      fail("E-TYPE", `qf.rollingSortino({ riskFree }) must be a finite number, got ${String(rf)}.`);
+    }
+    const mar = opts.mar ?? rf;
+    if (typeof mar !== "number" || !Number.isFinite(mar)) {
+      fail("E-TYPE", `qf.rollingSortino({ mar }) must be a finite number, got ${String(mar)}.`);
+    }
+    const annualize = opts.annualize ?? 252;
+    if (typeof annualize !== "number" || !Number.isFinite(annualize) || annualize <= 0) {
+      fail("E-TYPE", `qf.rollingSortino({ annualize }) must be a positive finite number, got ${String(annualize)}.`);
+    }
+    const minPeriods = opts.minPeriods ?? 2;
+    if (!Number.isSafeInteger(minPeriods) || minPeriods < 1) {
+      fail("E-TYPE", `qf.rollingSortino({ minPeriods }) must be an integer >= 1, got ${String(minPeriods)}.`);
+    }
+    const outCol = ident(opts.as ?? "rolling_sortino");
+    const byList = opts.by === undefined ? undefined : byListOf(opts.by as string | readonly string[]);
+    const orderSpec = opts.orderBy ?? (opts.on ? [asc(ident(opts.on as string))] : undefined);
+    const scale = Math.sqrt(annualize);
+
+    const sRet = "__qf_rso_ret";
+    const sDownSq = "__qf_rso_dsq";
+    const sMean = "__qf_rso_mean";
+    const sMeanDownSq = "__qf_rso_mdsq";
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.rollingSortino");
+      requireCol(frame, retCol, { numeric: true, caller: "qf.rollingSortino", label: "returns" });
+      if (byList) for (const c of byList) requireCol(frame, c, { caller: "qf.rollingSortino", label: "by" });
+      if (opts.on !== undefined) requireCol(frame, opts.on as string, { caller: "qf.rollingSortino", label: "on" });
+      const rollOpts =
+        opts.window !== undefined
+          ? {
+              window: opts.window,
+              ...(opts.on ? { on: ident(opts.on as string) } : {}),
+              ...(byList ? { by: byList } : {}),
+              minPeriods,
+            }
+          : {
+              rows: opts.rows ?? 20,
+              ...(byList ? { by: byList } : {}),
+              ...(orderSpec ? { orderBy: orderSpec } : {}),
+              minPeriods,
+            };
+
+      const out = frame
+        .untyped()
+        .assign((r) => {
+          const ret = r[retCol]!.cast(t.Float64).nanToNull();
+          const diff = mar === 0 ? ret : ret.sub(mar);
+          const down = when(
+            [
+              [diff.lt(0), diff.mul(diff)],
+              [diff.notNull(), lit(0, t.Float64)],
+            ],
+            null,
+          );
+          return {
+            [sRet]: ret,
+            [sDownSq]: down,
+          };
+        })
+        .untyped()
+        .assign((r) => ({
+          [sMean]: r[sRet]!.cast(t.Float64).mean().roll(rollOpts as never),
+          [sMeanDownSq]: r[sDownSq]!.cast(t.Float64).mean().roll(rollOpts as never),
+        }))
+        .untyped()
+        .assign((r) => {
+          const m = r[sMean]!.cast(t.Float64);
+          const mdsq = r[sMeanDownSq]!.cast(t.Float64);
+          const dd = when([[mdsq.notNull().and(mdsq.gt(0)), mdsq.sqrt()]], null);
+          const excess = rf === 0 ? m : m.sub(rf);
+          const raw = excess.div(dd).mul(scale);
+          const ok = m.notNull().and(dd.notNull()).and(dd.gt(0)).and(dd.mul(0).eq(0)).and(raw.mul(0).eq(0));
+          return { [outCol]: when([[ok, raw]], null) };
+        })
+        .untyped()
+        .drop(sRet as never, sDownSq as never, sMean as never, sMeanDownSq as never)
+        .untyped();
+
+      return withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze([outCol, nonAdditiveRole("Rolling Sortino ratio cannot be summed or averaged across groups or periods.")] as const),
+        ]),
+      }).typed<RollingSortinoSchema<S, As>>();
+    }) as FrameFn<S, RollingSortinoSchema<S, As>>;
+  },
+);
+
+/**
+ * Portfolio exposure & concentration summary per group (`by`):
+ * computes `net_exposure`, `gross_exposure`, `long_exposure`, `short_exposure`, `long_count`, `short_count`,
+ * `position_count`, gross-normalized Herfindahl-Hirschman Index `hhi = sum(w^2) / gross^2`,
+ * `effective_n = 1 / hhi`, and `max_abs_weight`.
+ */
+export const portfolioExposure: <
+  S extends Schema = DynamicSchema,
+  const W extends NumericKey<S> = NumericKey<S>,
+  const By extends keyof S & string = never,
+  const Prefix extends string = "",
+>(
+  opts: PortfolioExposureOptions<S, W, By, Prefix>,
+) => FrameFn<S, PortfolioExposureSchema<S, By, Prefix>> = /* @__PURE__ */ takes(
+  "qf.portfolioExposure",
+  "1 weight by prefix",
+  <
+    S extends Schema = DynamicSchema,
+    const W extends NumericKey<S> = NumericKey<S>,
+    const By extends keyof S & string = never,
+    const Prefix extends string = "",
+  >(
+    opts: PortfolioExposureOptions<S, W, By, Prefix>,
+  ): FrameFn<S, PortfolioExposureSchema<S, By, Prefix>> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.portfolioExposure() takes an options record.");
+    const weightCol = ident(opts.weight);
+    const byList = byListOf(opts.by as string | readonly string[] | undefined);
+    const prefix = requirePrefix(opts.prefix, "qf.portfolioExposure");
+
+    const netCol = ident(`${prefix}net_exposure`);
+    const grossCol = ident(`${prefix}gross_exposure`);
+    const longCol = ident(`${prefix}long_exposure`);
+    const shortCol = ident(`${prefix}short_exposure`);
+    const longCntCol = ident(`${prefix}long_count`);
+    const shortCntCol = ident(`${prefix}short_count`);
+    const posCntCol = ident(`${prefix}position_count`);
+    const hhiCol = ident(`${prefix}hhi`);
+    const effNCol = ident(`${prefix}effective_n`);
+    const maxAbsCol = ident(`${prefix}max_abs_weight`);
+    const sSumSq = "__qf_pe_sum_sq";
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.portfolioExposure");
+      requireCol(frame, weightCol, { numeric: true, caller: "qf.portfolioExposure", label: "weight" });
+      for (const c of byList) requireCol(frame, c, { caller: "qf.portfolioExposure", label: "by" });
+
+      const aggFn = (r: Readonly<Record<string, any>>) => {
+        const w = r[weightCol]!.cast(t.Float64).nanToNull();
+        const absW = w.abs();
+        const isLong = w.notNull().and(w.gt(0));
+        const isShort = w.notNull().and(w.lt(0));
+        const isActive = w.notNull().and(w.ne(0));
+        return {
+          [netCol]: w.sum(),
+          [grossCol]: absW.sum(),
+          [longCol]: when([[isLong, w]], lit(0, t.Float64)).sum(),
+          [shortCol]: when([[isShort, absW]], lit(0, t.Float64)).sum(),
+          [longCntCol]: count().where(isLong),
+          [shortCntCol]: count().where(isShort),
+          [posCntCol]: count().where(isActive),
+          [sSumSq]: w.mul(w).sum(),
+          [maxAbsCol]: absW.max(),
+        };
+      };
+
+      const base = frame.untyped();
+      const grouped =
+        byList.length > 0
+          ? base.groupBy(byList as never).agg(aggFn as never).untyped()
+          : base.agg(aggFn as never).untyped();
+
+      const out = grouped
+        .assign((r) => {
+          const gross = r[grossCol]!.cast(t.Float64);
+          const sumSq = r[sSumSq]!.cast(t.Float64);
+          const gSq = gross.mul(gross);
+          const hasGross = gross.notNull().and(gross.gt(0)).and(sumSq.notNull()).and(sumSq.gt(0));
+          return {
+            [hhiCol]: when([[hasGross, sumSq.div(gSq)]], null),
+            [effNCol]: when([[hasGross, gSq.div(sumSq)]], null),
+          };
+        })
+        .untyped()
+        .drop(sSumSq as never)
+        .untyped();
+
+      const roled = withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze([netCol, nonAdditiveRole("Portfolio net exposure is a cross-sectional snapshot and cannot be summed across dates.")] as const),
+          Object.freeze([grossCol, nonAdditiveRole("Portfolio gross exposure is a cross-sectional snapshot and cannot be summed across dates.")] as const),
+          Object.freeze([longCol, nonAdditiveRole("Portfolio long exposure is a cross-sectional snapshot and cannot be summed across dates.")] as const),
+          Object.freeze([shortCol, nonAdditiveRole("Portfolio short exposure is a cross-sectional snapshot and cannot be summed across dates.")] as const),
+          Object.freeze([longCntCol, nonAdditiveRole("Portfolio long position count is a cross-sectional snapshot and cannot be summed across dates.")] as const),
+          Object.freeze([shortCntCol, nonAdditiveRole("Portfolio short position count is a cross-sectional snapshot and cannot be summed across dates.")] as const),
+          Object.freeze([posCntCol, nonAdditiveRole("Portfolio active position count is a cross-sectional snapshot and cannot be summed across dates.")] as const),
+          Object.freeze([hhiCol, nonAdditiveRole("Herfindahl-Hirschman Index (HHI) cannot be summed or averaged.")] as const),
+          Object.freeze([effNCol, nonAdditiveRole("Effective position count (1/HHI) cannot be summed or averaged.")] as const),
+          Object.freeze([maxAbsCol, nonAdditiveRole("Maximum absolute position weight cannot be summed or averaged.")] as const),
+        ]),
+      }).untyped();
+
+      return (byList.length > 0 ? sortBySpecs(roled, byList.map((c) => asc(c))) : roled).typed<
+        PortfolioExposureSchema<S, By, Prefix>
+      >();
+    }) as FrameFn<S, PortfolioExposureSchema<S, By, Prefix>>;
+  },
+);
+
+/**
+ * Brinson performance attribution vs benchmark by `sector` (and optional `by` outer keys):
+ * - `"bf"` (Brinson-Fachler, default): `allocation = (w_p - w_b) * (r_b - R_b)`, `selection = w_b * (r_p - r_b)`,
+ *   `interaction = (w_p - w_b) * (r_p - r_b)`, where `R_b = sum(w_b * r_b)` over `by` via `.sum().over(...)`.
+ * - `"bhb"` (Brinson-Hood-Beebower): `allocation = (w_p - w_b) * r_b`, `selection = w_b * (r_p - r_b)`,
+ *   `interaction = (w_p - w_b) * (r_p - r_b)`.
+ */
+export const brinsonAttribution: <
+  S extends Schema = DynamicSchema,
+  const Sector extends keyof S & string = keyof S & string,
+  const By extends keyof S & string = never,
+  const Prefix extends string = "",
+>(
+  opts: BrinsonAttributionOptions<S, Sector, By, Prefix>,
+) => FrameFn<S, BrinsonAttributionSchema<S, Sector, By, Prefix>> = /* @__PURE__ */ takes(
+  "qf.brinsonAttribution",
+  "1 sector portfolioWeight benchmarkWeight portfolioReturn benchmarkReturn by model prefix",
+  <
+    S extends Schema = DynamicSchema,
+    const Sector extends keyof S & string = keyof S & string,
+    const By extends keyof S & string = never,
+    const Prefix extends string = "",
+  >(
+    opts: BrinsonAttributionOptions<S, Sector, By, Prefix>,
+  ): FrameFn<S, BrinsonAttributionSchema<S, Sector, By, Prefix>> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.brinsonAttribution() takes an options record.");
+    const sectorCol = ident(opts.sector);
+    const wpCol = ident(opts.portfolioWeight);
+    const wbCol = ident(opts.benchmarkWeight);
+    const rpCol = ident(opts.portfolioReturn);
+    const rbCol = ident(opts.benchmarkReturn);
+    const byList = byListOf(opts.by as string | readonly string[] | undefined).filter((c) => c !== sectorCol);
+    const model = opts.model ?? "bf";
+    if (model !== "bf" && model !== "bhb") {
+      fail("E-TYPE", `qf.brinsonAttribution({ model }) must be "bf" or "bhb", got ${JSON.stringify(model)}.`);
+    }
+    const prefix = requirePrefix(opts.prefix, "qf.brinsonAttribution");
+
+    const outWp = ident(`${prefix}portfolio_weight`);
+    const outWb = ident(`${prefix}benchmark_weight`);
+    const outAw = ident(`${prefix}active_weight`);
+    const outRp = ident(`${prefix}portfolio_return`);
+    const outRb = ident(`${prefix}benchmark_return`);
+    const outAr = ident(`${prefix}active_return`);
+    const outAlloc = ident(`${prefix}allocation`);
+    const outSel = ident(`${prefix}selection`);
+    const outInter = ident(`${prefix}interaction`);
+    const outTot = ident(`${prefix}total_effect`);
+
+    const sWpRp = "__qf_br_wprp";
+    const sWbRb = "__qf_br_wbrb";
+    const sRpMean = "__qf_br_rpm";
+    const sRbMean = "__qf_br_rbm";
+    const sTotalRb = "__qf_br_tot_rb";
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.brinsonAttribution");
+      requireCol(frame, sectorCol, { caller: "qf.brinsonAttribution", label: "sector" });
+      requireCol(frame, wpCol, { numeric: true, caller: "qf.brinsonAttribution", label: "portfolioWeight" });
+      requireCol(frame, wbCol, { numeric: true, caller: "qf.brinsonAttribution", label: "benchmarkWeight" });
+      requireCol(frame, rpCol, { numeric: true, caller: "qf.brinsonAttribution", label: "portfolioReturn" });
+      requireCol(frame, rbCol, { numeric: true, caller: "qf.brinsonAttribution", label: "benchmarkReturn" });
+      for (const c of byList) requireCol(frame, c, { caller: "qf.brinsonAttribution", label: "by" });
+
+      const groupKeys = [...byList, sectorCol];
+      const sectorAgg = frame
+        .untyped()
+        .groupBy(groupKeys as never)
+        .agg((r) => {
+          const wp = r[wpCol]!.cast(t.Float64).nanToNull().fillNull(0);
+          const wb = r[wbCol]!.cast(t.Float64).nanToNull().fillNull(0);
+          const rp = r[rpCol]!.cast(t.Float64).nanToNull();
+          const rb = r[rbCol]!.cast(t.Float64).nanToNull();
+          return {
+            [outWp]: wp.sum(),
+            [outWb]: wb.sum(),
+            [sWpRp]: wp.mul(rp.fillNull(0)).sum(),
+            [sWbRb]: wb.mul(rb.fillNull(0)).sum(),
+            [sRpMean]: rp.mean(),
+            [sRbMean]: rb.mean(),
+          };
+        })
+        .untyped()
+        .assign((r) => {
+          const wp = r[outWp]!.cast(t.Float64);
+          const wb = r[outWb]!.cast(t.Float64);
+          const rp = when([[wp.abs().gt(1e-15), r[sWpRp]!.cast(t.Float64).div(wp)]], r[sRpMean]!.cast(t.Float64).fillNull(0));
+          const rb = when([[wb.abs().gt(1e-15), r[sWbRb]!.cast(t.Float64).div(wb)]], r[sRbMean]!.cast(t.Float64).fillNull(0));
+          return {
+            [outAw]: wp.sub(wb),
+            [outRp]: rp,
+            [outRb]: rb,
+            [outAr]: rp.sub(rb),
+            ...(model === "bf"
+              ? {
+                  [sTotalRb]:
+                    byList.length > 0
+                      ? r[sWbRb]!.cast(t.Float64).sum().over({ by: byList as never })
+                      : r[sWbRb]!.cast(t.Float64).sum().over(),
+                }
+              : {}),
+          };
+        })
+        .untyped()
+        .assign((r) => {
+          const aw = r[outAw]!.cast(t.Float64);
+          const wb = r[outWb]!.cast(t.Float64);
+          const rb = r[outRb]!.cast(t.Float64);
+          const ar = r[outAr]!.cast(t.Float64);
+          const alloc = model === "bf" ? aw.mul(rb.sub(r[sTotalRb]!.cast(t.Float64))) : aw.mul(rb);
+          const sel = wb.mul(ar);
+          const inter = aw.mul(ar);
+          return {
+            [outAlloc]: alloc,
+            [outSel]: sel,
+            [outInter]: inter,
+            [outTot]: alloc.add(sel).add(inter),
+          };
+        })
+        .untyped();
+
+      const dropCols = [sWpRp, sWbRb, sRpMean, sRbMean, ...(model === "bf" ? [sTotalRb] : [])];
+      const cleaned = sectorAgg.drop(...(dropCols as never[])).untyped();
+      const roled = withOptionalRoles(cleaned, {
+        measures: Object.freeze([
+          Object.freeze([outWp, nonAdditiveRole("Portfolio sector weight cannot be summed across periods.")] as const),
+          Object.freeze([outWb, nonAdditiveRole("Benchmark sector weight cannot be summed across periods.")] as const),
+          Object.freeze([outAw, nonAdditiveRole("Active sector weight cannot be summed across periods.")] as const),
+          Object.freeze([outRp, nonAdditiveRole("Sector portfolio return cannot be summed or averaged without weighting.")] as const),
+          Object.freeze([outRb, nonAdditiveRole("Sector benchmark return cannot be summed or averaged without weighting.")] as const),
+          Object.freeze([outAr, nonAdditiveRole("Sector active return cannot be summed or averaged without weighting.")] as const),
+          Object.freeze([outAlloc, additiveRole()] as const),
+          Object.freeze([outSel, additiveRole()] as const),
+          Object.freeze([outInter, additiveRole()] as const),
+          Object.freeze([outTot, additiveRole()] as const),
+        ]),
+      }).untyped();
+
+      return sortBySpecs(roled, groupKeys.map((c) => asc(c))).typed<BrinsonAttributionSchema<S, Sector, By, Prefix>>();
+    }) as FrameFn<S, BrinsonAttributionSchema<S, Sector, By, Prefix>>;
+  },
+);
+
+/**
+ * Calendar month-end or quarter-end period returns using `#510` (`lastDayOfMonth`, `startOfQuarter`, `addMonths`):
+ * - `returns` mode: compounds simple periodic returns within each period (`exp(sum(ln(1 + r))) - 1`, handling `-100%` wipeout and guarding `1 + r < 0`).
+ * - `price` mode: picks the last observation per `(by..., period_end)` via deterministic `argMax([time, ...tieBreak])` and computes `end_price / prev_end_price - 1`.
+ */
+export const periodReturns: <
+  S extends Schema = DynamicSchema,
+  const By extends keyof S & string = never,
+  const PeriodCol extends string = "period_end",
+  const As extends string = "period_return",
+>(
+  opts: PeriodReturnsOptions<S, By, PeriodCol, As>,
+) => FrameFn<S, PeriodReturnsSchema<S, By, PeriodCol, As>> = /* @__PURE__ */ takes(
+  "qf.periodReturns",
+  "1 time price returns by period tz periodCol as tieBreak",
+  <
+    S extends Schema = DynamicSchema,
+    const By extends keyof S & string = never,
+    const PeriodCol extends string = "period_end",
+    const As extends string = "period_return",
+  >(
+    opts: PeriodReturnsOptions<S, By, PeriodCol, As>,
+  ): FrameFn<S, PeriodReturnsSchema<S, By, PeriodCol, As>> => {
+    if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.periodReturns() takes an options record.");
+    const hasPrice = opts.price !== undefined;
+    const hasReturns = opts.returns !== undefined;
+    if (hasPrice === hasReturns) {
+      fail("E-TYPE", "qf.periodReturns() requires exactly one of `price` or `returns`.");
+    }
+    const priceCol = hasPrice ? ident(opts.price!) : undefined;
+    const retCol = hasReturns ? ident(opts.returns!) : undefined;
+    const period = opts.period ?? "month";
+    if (period !== "month" && period !== "quarter") {
+      fail("E-TYPE", `qf.periodReturns({ period }) must be "month" or "quarter", got ${JSON.stringify(period)}.`);
+    }
+    const tz = requireTz(opts.tz, "qf.periodReturns");
+    const periodCol = ident(opts.periodCol ?? "period_end");
+    const outCol = ident(opts.as ?? "period_return");
+    const byList = byListOf(opts.by as string | readonly string[] | undefined).filter((c) => c !== periodCol);
+    const tieBreakList = byListOf(opts.tieBreak);
+
+    const sLogSum = "__qf_pr_log_sum";
+    const sNegCnt = "__qf_pr_neg_cnt";
+    const sZeroCnt = "__qf_pr_zero_cnt";
+    const sEndPx = "__qf_pr_end_px";
+    const sPrevPx = "__qf_pr_prev_px";
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "qf.periodReturns");
+      const timeCol = resolveTimeCol(frame, opts.time as string | undefined, "date");
+      const timeRt = requireTemporalCol(frame, timeCol, "qf.periodReturns", "time");
+      if (priceCol !== undefined) requireCol(frame, priceCol, { numeric: true, caller: "qf.periodReturns", label: "price" });
+      if (retCol !== undefined) requireCol(frame, retCol, { numeric: true, caller: "qf.periodReturns", label: "returns" });
+      for (const c of byList) requireCol(frame, c, { caller: "qf.periodReturns", label: "by" });
+      for (const c of tieBreakList) requireCol(frame, c, { caller: "qf.periodReturns", label: "tieBreak" });
+
+      const groupKeys = [...byList, periodCol];
+      const withPeriod = frame
+        .untyped()
+        .filter((r) => r[timeCol]!.notNull())
+        .untyped()
+        .assign((r) => ({
+          [periodCol]: periodEndDateExpr(r[timeCol]!, period, timeRt, tz),
+        }))
+        .untyped();
+
+      let out: Frame<DynamicSchema>;
+      if (retCol !== undefined) {
+        out = withPeriod
+          .groupBy(groupKeys as never)
+          .agg((r) => {
+            const ret = r[retCol]!.cast(t.Float64).nanToNull();
+            const gross = ret.add(1);
+            const posGross = ret.notNull().and(gross.gt(0));
+            const safeGross = when([[posGross, gross]], lit(1, t.Float64)) as unknown as QfFloatExpr;
+            return {
+              obs: count().where(ret.notNull()),
+              [sLogSum]: when([[posGross, safeGross.ln()]], lit(0, t.Float64)).sum(),
+              [sNegCnt]: count().where(ret.notNull().and(gross.lt(0))),
+              [sZeroCnt]: count().where(ret.notNull().and(gross.eq(0))),
+            };
+          })
+          .untyped()
+          .assign((r) => {
+            const obs = r["obs"]!.cast(t.Int64);
+            const neg = r[sNegCnt]!.cast(t.Int64);
+            const zero = r[sZeroCnt]!.cast(t.Int64);
+            const logSum = r[sLogSum]!.cast(t.Float64);
+            return {
+              [outCol]: when(
+                [
+                  [obs.eq(0).or(neg.gt(0)), lit(null, t.Float64)],
+                  [zero.gt(0), lit(-1, t.Float64)],
+                ],
+                logSum.exp().sub(1),
+              ),
+            };
+          })
+          .untyped()
+          .drop(sLogSum as never, sNegCnt as never, sZeroCnt as never)
+          .untyped();
+      } else {
+        const cleanPx = withPeriod
+          .assign((r) => ({ [sEndPx]: r[priceCol!]!.cast(t.Float64).nanToNull() }))
+          .untyped();
+        const perPeriod = cleanPx
+          .groupBy(groupKeys as never)
+          .agg((r) => {
+            const px = r[sEndPx]!.cast(t.Float64);
+            const argKey =
+              tieBreakList.length > 0
+                ? [r[timeCol]!, ...tieBreakList.map((c) => r[c]!)]
+                : r[timeCol]!;
+            return {
+              obs: count().where(px.notNull()),
+              [sEndPx]: px.argMax(argKey as never).where(px.notNull()),
+            };
+          })
+          .untyped();
+        const shiftScope = {
+          ...(byList.length > 0 ? { by: byList } : {}),
+          orderBy: [asc(periodCol)],
+        };
+        out = perPeriod
+          .assign((r) => ({
+            [sPrevPx]: r[sEndPx]!.cast(t.Float64).shift(1, shiftScope as never),
+          }))
+          .untyped()
+          .assign((r) => {
+            const cur = r[sEndPx]!.cast(t.Float64);
+            const prev = r[sPrevPx]!.cast(t.Float64);
+            return {
+              [outCol]: when([[cur.notNull().and(prev.notNull()).and(prev.gt(0)), cur.div(prev).sub(1)]], null),
+            };
+          })
+          .untyped()
+          .drop(sEndPx as never, sPrevPx as never)
+          .untyped();
+      }
+
+      const roled = withOptionalRoles(out, {
+        eventTime: periodCol,
+        ...(byList.length > 0 ? { entityKeys: Object.freeze([...byList]) } : {}),
+        uniqueOrder: true as const,
+        measures: Object.freeze([Object.freeze(["obs", additiveRole()] as const)]),
+      }).untyped();
+
+      return sortBySpecs(roled, groupKeys.map((c) => asc(c))).typed<PeriodReturnsSchema<S, By, PeriodCol, As>>();
+    }) as FrameFn<S, PeriodReturnsSchema<S, By, PeriodCol, As>>;
+  },
+);
+

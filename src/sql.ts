@@ -1516,6 +1516,7 @@ class Printer {
       if (c.rt.kind === "bool" && c.uint8Bool) return ["toBool(", v, ")"];
       return v;
     };
+    const lOutCols = lIn.cols;
     const rOutCols = rIn.cols.filter((c) => !onSet.has(c.name));
     const rOutNames = rOutCols.map((c) => (leftSchema.has(c.name) ? c.name + node.rightSuffix : c.name));
     const mrName = `${RESERVED}mr`;
@@ -1531,7 +1532,7 @@ class Printer {
       }
 
       const rOffset = 2 + (node.validate ? 1 : 0);
-      const outCols: Column[] = lIn.cols.map((c, i): Column => ({
+      const outCols: Column[] = lOutCols.map((c, i): Column => ({
         name: c.name,
         rt: c.rt,
         sql: span(at, "tupleElement(", oRef(`${RESERVED}lv`), `[1], ${i + 1})`),

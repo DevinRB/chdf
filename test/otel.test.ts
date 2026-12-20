@@ -612,4 +612,34 @@ test("§5.6 [fixture]: otel durationUnit aliases, conflict E-TYPE, and static ou
   assert.equal(typeof _badCorr, "function");
 });
 
+test("§5.6, L9, L11 [fixture]: #537 otel.traceSummary deterministically selects earliest root span via argMin on ClickHouse and LocalFrame", () => {
+  const qTrace = traces.pipe(traceSummary()).sortBy("TraceId");
+  assert.match(qTrace.sql().sql, /argMinOrNull\(/, "otel.traceSummary must lower root selection via argMinOrNull");
+  assert.equal(planHash(loadPlan(canonicalize(qTrace.toIR()), { mode: "safe" })), planHash(qTrace.toIR()));
+  const rows = db.run(qTrace);
+  assert.equal(rows[0]!.TraceId, "t1");
+  assert.equal(rows[0]!.root_service, "gateway");
+  assert.equal(rows[0]!.root_span_name, "GET /orders");
+  assert.equal(rows[1]!.TraceId, "t2");
+  assert.equal(rows[1]!.root_service, "gateway");
+  assert.equal(rows[1]!.root_span_name, "POST /orders");
+
+  // Multi-root & orphan-trace tie-break via argMin on LocalFrame
+  const localSpans = toLocal(
+    fromRows([
+      { Timestamp: new Date("2026-10-05T10:00:01Z"), TraceId: "m1", SpanId: "s1", ParentSpanId: "", ServiceName: "z-edge", SpanName: "POST /entry", Duration: 100_000_000n, StatusCode: "STATUS_CODE_OK" },
+      { Timestamp: new Date("2026-10-05T10:00:05Z"), TraceId: "m1", SpanId: "s2", ParentSpanId: "", ServiceName: "a-late", SpanName: "GET /late", Duration: 100_000_000n, StatusCode: "STATUS_CODE_OK" },
+      { Timestamp: new Date("2026-10-05T10:00:00Z"), TraceId: "m1", SpanId: "s3", ParentSpanId: "s1", ServiceName: "a-child", SpanName: "SELECT 1", Duration: 50_000_000n, StatusCode: "STATUS_CODE_OK" },
+      { Timestamp: new Date("2026-10-05T10:00:02Z"), TraceId: "m2", SpanId: "s4", ParentSpanId: "missing", ServiceName: "z-first", SpanName: "rpc.call", Duration: 50_000_000n, StatusCode: "STATUS_CODE_OK" },
+      { Timestamp: new Date("2026-10-05T10:00:04Z"), TraceId: "m2", SpanId: "s5", ParentSpanId: "missing", ServiceName: "a-second", SpanName: "rpc.next", Duration: 50_000_000n, StatusCode: "STATUS_CODE_OK" },
+    ]),
+  );
+  const locRows = [...localSpans.pipe(traceSummary()).sortBy("TraceId").collect()] as readonly Record<string, unknown>[];
+  assert.equal(locRows[0]!["root_service"], "z-edge", "earliest root wins over later root and earlier child");
+  assert.equal(locRows[0]!["root_span_name"], "POST /entry");
+  assert.equal(locRows[1]!["root_service"], "z-first", "earliest span wins when trace has no root span");
+  assert.equal(locRows[1]!["root_span_name"], "rpc.call");
+});
+
+
 
