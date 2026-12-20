@@ -61,7 +61,7 @@ import {
   requireTz,
   resolveQuantileSpecs,
   resolveTimeCol,
-  safeRoles,
+  retractNonAdditiveMeasure,
   scaledMsExpr,
   sortBySpecs,
   strArrayOf,
@@ -1486,13 +1486,8 @@ export const evalSummary: <
       for (const c of byCols) requireCol(frame, c, { caller: "genai.evalSummary", label: "by" });
 
       const passTmp = "__genai_pass_cnt";
-      const scoreMeasure = safeRoles(frame)?.roles.measures?.find(([c]) => c === scoreCol)?.[1];
-      const perRowEval =
-        scoreMeasure?.kind === "nonAdditive" &&
-        scoreMeasure.reason === "Evaluation scores are non-additive across rows.";
-      const effScoreCol = perRowEval ? "__genai_eval_obs" : scoreCol;
       const aggSpec = (r: C.RowOf<DynamicSchema>) => {
-        const s = r[effScoreCol]!.cast(t.Float64);
+        const s = r[scoreCol]!.cast(t.Float64);
         return {
           eval_count: count().where(s.notNull()),
           [passTmp]: count().where(s.notNull().and(s.ge(passThreshold))),
@@ -1504,10 +1499,7 @@ export const evalSummary: <
         };
       };
 
-      const rawBase = (frame as Frame<S>).untyped();
-      const base = perRowEval
-        ? rawBase.assign((r) => ({ [effScoreCol]: r[scoreCol]!.cast(t.Float64).add(0) })).untyped()
-        : rawBase;
+      const base = retractNonAdditiveMeasure((frame as Frame<S>).untyped(), scoreCol).untyped();
       const grouped =
         byCols.length > 0
           ? base.groupBy(byCols as never).agg(aggSpec as never).untyped()
@@ -1607,8 +1599,7 @@ export const agentTraceTree: <
 
       const durTmp = "__genai_tree_dur";
       const tokTmp = "__genai_tree_tok";
-      const rootOpTmp = "__genai_root_op";
-      const anyOpTmp = "__genai_any_op";
+      const isNonRootTmp = "__genai_non_root";
       const depthTmp = "__genai_depth";
       const pNorm = "__genai_p0";
 
@@ -1617,14 +1608,13 @@ export const agentTraceTree: <
         .assign((r) => {
           const p = r[parentCol]!;
           const pStr = p.cast(t.String).fillNull("");
-          const opStr = r[opCol]!.cast(t.String);
           const inT = inTokCol ? r[inTokCol]!.fillNull(0).cast(t.Float64) : lit(0, t.Float64);
           const outT = outTokCol ? r[outTokCol]!.fillNull(0).cast(t.Float64) : lit(0, t.Float64);
           return {
             [durTmp]: scaledMsExpr(r[durationCol]!, durationUnit, "ns", "genai.agentTraceTree"),
             [tokTmp]: inT.add(outT),
             [pNorm]: pStr,
-            [rootOpTmp]: when([[pStr.eq(""), opStr]], lit(null, t.String)),
+            [isNonRootTmp]: when([[pStr.eq(""), lit(0, t.UInt8)]], lit(1, t.UInt8)),
           };
         })
         .untyped();
@@ -1695,8 +1685,7 @@ export const agentTraceTree: <
             llm_calls: count().where(isLlm),
             tool_calls: count().where(isTool),
             max_depth: r[depthTmp]!.cast(t.Int64).max(),
-            [rootOpTmp]: r[rootOpTmp]!.min(),
-            [anyOpTmp]: r[opCol]!.cast(t.String).min(),
+            root_operation: r[opCol]!.cast(t.String).argMin([r[isNonRootTmp]!, r[timeCol]!, r[spanIdCol]!] as never),
             total_tokens: r[tokTmp]!.cast(t.Float64).sum(),
             total_duration_ms: r[durTmp]!.cast(t.Float64).sum(),
             has_error: errs.gt(0),
@@ -1704,12 +1693,6 @@ export const agentTraceTree: <
             last_ts: r[timeCol]!.max(),
           };
         })
-        .untyped()
-        .assign((r) => ({
-          root_operation: r[rootOpTmp]!.fillNull(r[anyOpTmp]! as never),
-        }))
-        .untyped()
-        .drop(rootOpTmp as never, anyOpTmp as never)
         .untyped();
 
       return sortBySpecs(

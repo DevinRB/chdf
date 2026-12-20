@@ -24,7 +24,7 @@ import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
 import { isDecimalCol, requireCol, requireFrame, requirePrefix } from "../_cols.ts";
-import { asFloatExpr } from "../_shared.ts";
+import { asFloatExpr, nonAdditiveRole, withOptionalRoles } from "../_shared.ts";
 import { aggGuard, asc, lit, t, when } from "./helpers.ts";
 
 // Microstructure & portfolio return transforms.
@@ -112,7 +112,7 @@ export const executionVsMid: <
       })
       .untyped();
 
-    return joined
+    const out = joined
       .assign((r) => {
         if (useDecimal) {
           const bid = r[bidCol]!;
@@ -151,7 +151,15 @@ export const executionVsMid: <
           slippage_bps: slippageBps,
         };
       })
-      .typed<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>>();
+      .untyped();
+
+    return withOptionalRoles(out, {
+      measures: Object.freeze([
+        Object.freeze(["mid", nonAdditiveRole("Quote midpoint price cannot be summed across trades.")] as const),
+        Object.freeze(["spread", nonAdditiveRole("Bid-ask spread cannot be summed across trades.")] as const),
+        Object.freeze(["slippage_bps", nonAdditiveRole("Basis-point execution slippage cannot be summed or naively averaged without notional weighting.")] as const),
+      ]),
+    }).typed<ExecutionVsMidSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, On, RS, P, B, A>>();
   },
 );
 
@@ -193,7 +201,7 @@ export const drawdown: <
         ...(byList ? { by: byList } : {}),
         ...(orderSpec ? { orderBy: orderSpec } : {}),
       };
-      return u
+      const out = u
         .assign((r) => ({
           [peakName]: (keepDecimal ? r[valCol]! : r[valCol]!.cast(t.Float64).nanToNull()).max().cum(cumOpts),
         }))
@@ -220,7 +228,14 @@ export const drawdown: <
             [ddPctName]: ddPct,
           };
         })
-        .typed<DrawdownSchema<S, K, Prefix>>();
+        .untyped();
+      return withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze([peakName, nonAdditiveRole("Running high-water peak cannot be summed across bars.")] as const),
+          Object.freeze([ddName, nonAdditiveRole("Running drawdown cannot be summed or averaged across bars.")] as const),
+          Object.freeze([ddPctName, nonAdditiveRole("Percentage drawdown cannot be summed or averaged across bars.")] as const),
+        ]),
+      }).typed<DrawdownSchema<S, K, Prefix>>();
     }) as FrameFn<S, DrawdownSchema<S, K, Prefix>>;
   },
 );
@@ -303,35 +318,39 @@ export const realizedVol: <
         })
         .untyped();
 
-      if (zeroMean) {
-        return withRet
-          .assign((r) => {
-            const ret = r[scratchRet]!.cast(t.Float64);
-            return { [scratchRetSq]: ret.mul(ret) };
-          })
-          .untyped()
-          .assign((r) => ({
-            [scratchMeanSq]: r[scratchRetSq]!.cast(t.Float64).mean().roll(rollOpts as never),
-          }))
-          .untyped()
-          .assign((r) => {
-            const m = r[scratchMeanSq]!.cast(t.Float64);
-            return {
-              [outCol]: when([[m.notNull().and(m.ge(0)), m.sqrt().mul(scale)]], null),
-            };
-          })
-          .untyped()
-          .drop(scratchRet as never, scratchRetSq as never, scratchMeanSq as never)
-          .typed<RealizedVolSchema<S, As>>();
-      }
+      const out = zeroMean
+        ? withRet
+            .assign((r) => {
+              const ret = r[scratchRet]!.cast(t.Float64);
+              return { [scratchRetSq]: ret.mul(ret) };
+            })
+            .untyped()
+            .assign((r) => ({
+              [scratchMeanSq]: r[scratchRetSq]!.cast(t.Float64).mean().roll(rollOpts as never),
+            }))
+            .untyped()
+            .assign((r) => {
+              const m = r[scratchMeanSq]!.cast(t.Float64);
+              return {
+                [outCol]: when([[m.notNull().and(m.ge(0)), m.sqrt().mul(scale)]], null),
+              };
+            })
+            .untyped()
+            .drop(scratchRet as never, scratchRetSq as never, scratchMeanSq as never)
+            .untyped()
+        : withRet
+            .assign((r) => ({
+              [outCol]: r[scratchRet]!.cast(t.Float64).std({ ddof: opts.ddof ?? 1 }).roll(rollOpts as never).mul(scale),
+            }))
+            .untyped()
+            .drop(scratchRet as never)
+            .untyped();
 
-      return withRet
-        .assign((r) => ({
-          [outCol]: r[scratchRet]!.cast(t.Float64).std({ ddof: opts.ddof ?? 1 }).roll(rollOpts as never).mul(scale),
-        }))
-        .untyped()
-        .drop(scratchRet as never)
-        .typed<RealizedVolSchema<S, As>>();
+      return withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze([outCol, nonAdditiveRole("Annualized realized volatility cannot be summed or averaged.")] as const),
+        ]),
+      }).typed<RealizedVolSchema<S, As>>();
     }) as FrameFn<S, RealizedVolSchema<S, As>>;
   },
 );

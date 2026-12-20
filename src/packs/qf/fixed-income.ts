@@ -1,5 +1,6 @@
 import type {
   DynamicSchema,
+  Frame,
   FrameFn,
   Schema,
 } from "../../../spec/contracts.ts";
@@ -15,9 +16,10 @@ import type {
   CarryRolldownOptions,
   CarryRolldownResult,
 } from "./types.ts";
+import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
-import { asFloatExpr } from "../_shared.ts";
+import { asFloatExpr, nonAdditiveRole, withOptionalRoles } from "../_shared.ts";
 import { lit, solveFixedBondYield, t, when } from "./helpers.ts";
 
 // Fixed Income & Yield Curve (spec/financial-packs.md §3.1, decision 0124).
@@ -163,14 +165,15 @@ export const bondYtm: <
     const As extends string = "ytm",
   >(opts: BondYtmOptions<As>): FrameFn<S, BondYtmSchema<S, As>> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "qf.bondYtm() takes an options record.");
-    return solveFixedBondYield<S, BondYtmSchema<S, As>>({
+    const asCol = ident(opts.as ?? "ytm");
+    const solver = solveFixedBondYield<S, BondYtmSchema<S, As>>({
       caller: "qf.bondYtm",
       price: opts.price,
       couponRate: opts.couponRate,
       maturity: opts.maturity,
       face: opts.face,
       frequency: opts.frequency,
-      as: opts.as ?? "ytm",
+      as: asCol,
       initial: opts.initial,
       min: opts.min ?? -0.99,
       max: opts.max ?? 5.0,
@@ -178,6 +181,12 @@ export const bondYtm: <
       tolerance: opts.tolerance ?? 1e-8,
       nullOnNonConverged: opts.nullOnNonConverged ?? true,
     });
+    return ((frame: Frame<S>) =>
+      withOptionalRoles(solver(frame).untyped(), {
+        measures: Object.freeze([
+          Object.freeze([asCol, nonAdditiveRole("Bond yield-to-maturity cannot be summed or naively averaged without duration/notional weighting.")] as const),
+        ]),
+      }).typed<BondYtmSchema<S, As>>()) as FrameFn<S, BondYtmSchema<S, As>>;
   },
 );
 

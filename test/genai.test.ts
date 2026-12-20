@@ -1127,4 +1127,71 @@ test("§5.6, §5.7, L9 [fixture]: genai.tokenUsage, costAttribution, latencyMetr
   }
 });
 
+test("§5.6, L9, L11, L12 [fixture]: #537 agentTraceTree picks earliest root span deterministically via argMin and evalSummary retracts arbitrary nonAdditive reasons", async () => {
+  db.exec(`DROP TABLE IF EXISTS ${DB}.genai_multi_root`);
+  db.exec(`CREATE TABLE ${DB}.genai_multi_root (
+    Timestamp DateTime64(9, 'UTC'),
+    TraceId String,
+    SpanId String,
+    ParentSpanId String,
+    Duration Int64,
+    operation String,
+    input_tokens Int64,
+    output_tokens Int64,
+    StatusCode String
+  ) ENGINE = Memory`);
+  // Trace t_multi has TWO roots: earlier root has lexicographically LARGER op ("zzz_first_root"), later root has "aaa_later_root".
+  // Trace t_orphan has NO root span: earliest child has "zzz_earliest_child", later child has "aaa_later_child".
+  db.exec(`INSERT INTO ${DB}.genai_multi_root VALUES
+    ('2026-10-05 10:00:01.000000000', 't_multi',  's1', '',   100000000, 'zzz_first_root',    10, 5, 'STATUS_CODE_OK'),
+    ('2026-10-05 10:00:05.000000000', 't_multi',  's2', '',   100000000, 'aaa_later_root',    10, 5, 'STATUS_CODE_OK'),
+    ('2026-10-05 10:00:00.500000000', 't_multi',  's3', 's1', 100000000, 'aaa_child_earlier', 10, 5, 'STATUS_CODE_OK'),
+    ('2026-10-05 10:00:01.000000000', 't_orphan', 'o1', 'x0', 100000000, 'zzz_earliest_child', 10, 5, 'STATUS_CODE_OK'),
+    ('2026-10-05 10:00:02.000000000', 't_orphan', 'o2', 'x0', 100000000, 'aaa_later_child',    10, 5, 'STATUS_CODE_OK')`);
+  const multiTbl = tableRef(DB, "genai_multi_root", {
+    Timestamp: t.DateTime64(9, "UTC"),
+    TraceId: t.String,
+    SpanId: t.String,
+    ParentSpanId: t.String,
+    Duration: t.Int64,
+    operation: t.String,
+    input_tokens: t.Int64,
+    output_tokens: t.Int64,
+    StatusCode: t.String,
+  });
+
+  const qTree = multiTbl.pipe(agentTraceTree());
+  assert.match(qTree.sql().sql, /argMinOrNull\(/, "agentTraceTree must select root_operation via argMinOrNull");
+  verifySafePlan(qTree);
+  const rows = db.run(qTree);
+  const byId = Object.fromEntries(rows.map((r) => [String(r.TraceId), r]));
+  assert.equal(byId["t_multi"]!.root_operation, "zzz_first_root", "earliest root wins over later root and earlier child");
+  assert.equal(byId["t_orphan"]!.root_operation, "zzz_earliest_child", "earliest span wins when trace has no root span");
+
+  // evalSummary retracts ANY nonAdditive score role (regardless of English reason string)
+  const customEval = evalFrame().withRoles({
+    measures: [["score", { kind: "nonAdditive", reason: "Custom rubric judge score cannot be summed." }]],
+  });
+  const qCustomEval = customEval.pipe(evalSummary({ by: ["model"] }));
+  verifySafePlan(qCustomEval);
+  const evRows = db.run(qCustomEval);
+  assert.ok(evRows.length > 0);
+
+  // Local parity for multi-root agentTraceTree
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const data = await conn.attach(multiTbl).collect();
+    const loc = toLocal(data) as never as typeof multiTbl;
+    assertGenaiParity(
+      await conn.attach(qTree).collect(),
+      loc.pipe(agentTraceTree()).collect() as unknown as Table,
+      "genai.agentTraceTree(multi_root)",
+    );
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS ${DB}.genai_multi_root`);
+  }
+});
+
+
 

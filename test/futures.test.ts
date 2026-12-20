@@ -1670,5 +1670,67 @@ test("§5.6, §5.7, L9 [fixture]: futures.continuousReturns and futures.cheapest
   }
 });
 
+test("§5.6, L12 [fixture]: #537 futures transforms tag derived levels, basis, z-scores, and COT outputs as nonAdditive to prevent silent rollup averaging", () => {
+  const barTbl = tableRef(DB, "fut_role_bars", {
+    root: t.String,
+    dt: t.Date,
+    contract: t.String,
+    close: t.Float64,
+    prev_close: t.Float64,
+  }).withRoles({ entityKeys: ["root"], eventTime: "dt", uniqueOrder: true });
+  const cont = barTbl.pipe(
+    continuousReturns({ close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", orderBy: "dt" }),
+  );
+  assert.throws(() => cont.agg((r) => ({ bad: r.index_level.sum() })), /E-ROLE/);
+  assert.throws(() => cont.agg((r) => ({ bad: r.index_level.mean() })), /E-ROLE/);
+  // Per-bar return remains usable for downstream Sharpe/mean calculations
+  assert.match(cont.agg((r) => ({ avg_ret: r.return.mean() })).sql().sql, /\bavg(?:OrNull)?\(/i);
+
+  const pan = barTbl.pipe(
+    panamaAdjust({ close: "close", contract: "contract", prevContractClose: "prev_close", by: "root", orderBy: "dt" }),
+  );
+  assert.throws(() => pan.agg((r) => ({ bad: r.panama_close.sum() })), /E-ROLE/);
+
+  const ctd = tableRef(DB, "fut_role_ctd", {
+    contract: t.String,
+    dt: t.Date,
+    bond_id: t.String,
+    clean: t.Float64,
+    fut: t.Float64,
+    cf: t.Float64,
+    days: t.UInt16,
+    repo: t.Float64,
+    dv01: t.Float64,
+  }).pipe(
+    cheapestToDeliver({
+      contract: "contract",
+      date: "dt",
+      bondId: "bond_id",
+      cleanPrice: "clean",
+      futuresPrice: "fut",
+      conversionFactor: "cf",
+      daysToDelivery: "days",
+      repoRate: "repo",
+      bondDv01: "dv01",
+    }),
+  );
+  assert.throws(() => ctd.agg((r) => ({ bad: r.net_basis.mean() })), /E-ROLE/);
+  assert.throws(() => ctd.agg((r) => ({ bad: r.implied_repo_rate.mean() })), /E-ROLE/);
+  assert.throws(() => ctd.agg((r) => ({ bad: r.futures_dv01.sum() })), /E-ROLE/);
+
+  const sz = tableRef(DB, "fut_role_sz", { dt: t.Date, wk: t.UInt8, val: t.Float64 })
+    .withRoles({ eventTime: "dt", uniqueOrder: true })
+    .pipe(seasonalZScore({ value: "val", seasonKey: "wk", on: "dt", years: 3 }));
+  assert.throws(() => sz.agg((r) => ({ bad: r.seasonal_z.mean() })), /E-ROLE/);
+  assert.throws(() => sz.agg((r) => ({ bad: r.seasonal_std.mean() })), /E-ROLE/);
+
+  const cot = tableRef(DB, "fut_role_cot", { dt: t.Date, l: t.Float64, s: t.Float64, oi: t.Float64 })
+    .withRoles({ eventTime: "dt", uniqueOrder: true })
+    .pipe(cotIndex({ long: "l", short: "s", openInterest: "oi", on: "dt", rows: 5 }));
+  assert.throws(() => cot.agg((r) => ({ bad: r.cot_index.mean() })), /E-ROLE/);
+  assert.throws(() => cot.agg((r) => ({ bad: r.net_position.sum() })), /E-ROLE/);
+});
+
+
 
 

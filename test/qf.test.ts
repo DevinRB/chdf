@@ -5,11 +5,12 @@
 import assert from "node:assert/strict";
 import { before, test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { ChdfError, canonicalize, connect, fn, law, lit, loadPlan, planHash, t, tableRef, toLocal, ts, type Table } from "../src/index.ts";
+import { ChdfError, canonicalize, connect, fn, law, lit, loadPlan, planHash, rollup, t, tableRef, toLocal, ts, type Table } from "../src/index.ts";
 import {
   bondMetrics,
   bondPrice,
   bondYtm,
+  brinsonAttribution,
   bsGreeks,
   bsPrice,
   cagr,
@@ -41,10 +42,14 @@ import {
   normalizedSkew,
   optionPnlDecomp,
   parkinsonVol,
+  periodReturns,
+  portfolioExposure,
   portfolioReturns,
   qf,
   realizedVol,
   rollingBeta,
+  rollingSharpe,
+  rollingSortino,
   sharpe,
   skewness,
   solveRoot,
@@ -1878,10 +1883,15 @@ test("§5.6 [fixture]: nullOnNonConverged emits NULL instead of clamped boundary
   assert.equal(boolVal(ytmClampRows[1]!["ytm_converged"]), false);
   assert.ok(ytmClampRows[1]!["ytm"] !== null && Number.isFinite(Number(ytmClampRows[1]!["ytm"])), "nullOnNonConverged=false returns clamped value");
 
-  // Portfolio mean over default bondYtm is NOT poisoned by row 2's clamped boundary!
+  // Naive portfolio mean(ytm) is blocked by nonAdditive measure role (#537); after explicit retraction it is NOT poisoned by row 2's clamped boundary!
+  const ytmFrame = ncBonds.pipe(bondYtm({ price: "px", couponRate: "c", maturity: "T", iterations: 6 }));
+  assert.throws(
+    () => ytmFrame.agg((r) => ({ mean_ytm: (r["ytm"] as unknown as { mean(): unknown }).mean() as never })),
+    /E-ROLE/,
+  );
   const avgYtmRows = db.run(
-    ncBonds
-      .pipe(bondYtm({ price: "px", couponRate: "c", maturity: "T", iterations: 6 }))
+    ytmFrame
+      .withRoles({ measures: [["ytm", { kind: "none" }]] })
       .agg((r) => ({ mean_ytm: (r["ytm"] as unknown as { mean(): unknown }).mean() as never })),
   );
   closeTo(avgYtmRows[0]!["mean_ytm"], 0.05, 1e-9, "portfolio mean(ytm) ignores non-converged NULL rows");
@@ -3515,7 +3525,7 @@ function assertQfParity(remoteTbl: Table, localTbl: Table, label: string): void 
         assert.equal(lv, rv, `${label} row ${r} col ${col.name}`);
       } else if (typeof rv === "number" && typeof lv === "number") {
         if (Number.isNaN(rv)) assert.ok(Number.isNaN(lv), `${label} row ${r} col ${col.name}: NaN`);
-        // Match FAST_MATH_TOLERANCE = 1e-8 (test/differential.ts:135, decision 0127): ClickHouse SIMD log() differs from IEEE 754 Math.log by ~2.5e-9 relative.
+        // Match FAST_MATH_TOLERANCE = 1e-8 (test/differential.ts:135, decision 0127): ClickHouse SIMD log()/exp() differs from IEEE 754 Math.log/Math.exp by ~2.5e-9 relative.
         else assert.ok(Math.abs(lv - rv) <= 1e-8 * Math.max(1, Math.abs(rv)), `${label} row ${r} col ${col.name}: ${lv} vs ${rv}`);
       } else if (typeof (rv as { toISOString?: () => string }).toISOString === "function") {
         assert.equal(
@@ -3625,5 +3635,235 @@ test("§5.6, §5.7, L9 [fixture]: qf.executionVsMid, qf.volTargetWeights, qf.por
     await conn.disconnect();
   }
 });
+
+test("§5.6, §5.7, L9, L11, L12 [fixture]: #537 qf.rollingSharpe, rollingSortino, portfolioExposure, brinsonAttribution, periodReturns, and uniform measure roles on ClickHouse and LocalFrame", async () => {
+  // 1. rollingSharpe & rollingSortino
+  db.exec(`DROP TABLE IF EXISTS ${DB}.qf_roll_rets`);
+  db.exec(`CREATE TABLE ${DB}.qf_roll_rets (fund String, dt Date, ret Float64) ENGINE = Memory`);
+  // Fund A: returns [0.02, -0.01, 0.03, -0.02, 0.01]; Fund B: constant 0.01 (zero std & zero downside -> NULL)
+  db.exec(`INSERT INTO ${DB}.qf_roll_rets VALUES
+    ('A', '2025-01-01', 0.02),
+    ('A', '2025-01-02', -0.01),
+    ('A', '2025-01-03', 0.03),
+    ('A', '2025-01-04', -0.02),
+    ('A', '2025-01-05', 0.01),
+    ('B', '2025-01-01', 0.01),
+    ('B', '2025-01-02', 0.01),
+    ('B', '2025-01-03', 0.01)`);
+  const retTbl = tableRef(DB, "qf_roll_rets", { fund: t.String, dt: t.Date, ret: t.Float64 })
+    .withRoles({ entityKeys: ["fund"], eventTime: "dt", uniqueOrder: true });
+
+  const qRs = retTbl.pipe(rollingSharpe({ returns: "ret", by: "fund", on: "dt", rows: 3, annualize: 252 })).sortBy("fund", "dt");
+  const qRso = retTbl.pipe(rollingSortino({ returns: "ret", by: "fund", on: "dt", rows: 3, annualize: 252 })).sortBy("fund", "dt");
+  assert.equal(qRs.checkCausal().ok, true, "rollingSharpe must be causal");
+  assert.equal(qRso.checkCausal().ok, true, "rollingSortino must be causal");
+  assert.equal(planHash(loadPlan(canonicalize(qRs.toIR()), { mode: "safe" })), planHash(qRs.toIR()));
+  assert.equal(planHash(loadPlan(canonicalize(qRso.toIR()), { mode: "safe" })), planHash(qRso.toIR()));
+
+  const rsRows = db.run(qRs);
+  // Window [0.02, -0.01, 0.03]: mean = 0.04/3, sample var = ((0.02-0.04/3)^2 + (-0.01-0.04/3)^2 + (0.03-0.04/3)^2)/2
+  const w3 = [0.02, -0.01, 0.03];
+  const m3 = (w3[0]! + w3[1]! + w3[2]!) / 3;
+  const s3 = Math.sqrt(w3.reduce((acc, x) => acc + (x - m3) ** 2, 0) / 2);
+  closeTo(rsRows[2]!.rolling_sharpe, (m3 / s3) * Math.sqrt(252), 1e-9, "rollingSharpe row 3");
+  assert.equal(rsRows[0]!.rolling_sharpe, null, "row 1 < minPeriods=2 -> NULL");
+  assert.equal(rsRows[7]!.rolling_sharpe, null, "constant returns std=0 -> NULL");
+
+  const rsoRows = db.run(qRso);
+  // Downside sq of [0.02, -0.01, 0.03] with mar=0 -> [0, 0.0001, 0], mean = 0.0001/3, dd = sqrt(0.0001/3)
+  const dd3 = Math.sqrt(0.0001 / 3);
+  closeTo(rsoRows[2]!.rolling_sortino, (m3 / dd3) * Math.sqrt(252), 1e-9, "rollingSortino row 3");
+  assert.equal(rsoRows[7]!.rolling_sortino, null, "all-positive returns downside dev=0 -> NULL");
+
+  // 2. portfolioExposure (long/short book: net, gross, long, short, counts, HHI, effective_n, max_abs_weight)
+  db.exec(`DROP TABLE IF EXISTS ${DB}.qf_exp_pos`);
+  db.exec(`CREATE TABLE ${DB}.qf_exp_pos (dt Date, sym String, w Float64) ENGINE = Memory`);
+  // 2025-01-01: [0.6, 0.4, -0.5, 0.0] -> net=0.5, gross=1.5, long=1.0, short=0.5, long_cnt=2, short_cnt=1, pos_cnt=3,
+  // sum(w^2)=0.36+0.16+0.25=0.77, hhi=0.77/2.25, effective_n=2.25/0.77, max_abs=0.6
+  db.exec(`INSERT INTO ${DB}.qf_exp_pos VALUES
+    ('2025-01-01', 'AAPL', 0.6),
+    ('2025-01-01', 'MSFT', 0.4),
+    ('2025-01-01', 'XOM', -0.5),
+    ('2025-01-01', 'CASH', 0.0),
+    ('2025-01-02', 'AAPL', 0.25),
+    ('2025-01-02', 'MSFT', 0.25),
+    ('2025-01-02', 'GOOG', 0.25),
+    ('2025-01-02', 'AMZN', 0.25)`);
+  const expTbl = tableRef(DB, "qf_exp_pos", { dt: t.Date, sym: t.String, w: t.Float64 });
+  const qExp = expTbl.pipe(portfolioExposure({ weight: "w", by: "dt" }));
+  assert.equal(planHash(loadPlan(canonicalize(qExp.toIR()), { mode: "safe" })), planHash(qExp.toIR()));
+  const expRows = db.run(qExp);
+  assert.equal(expRows.length, 2);
+  closeTo(expRows[0]!.net_exposure, 0.5, 1e-12);
+  closeTo(expRows[0]!.gross_exposure, 1.5, 1e-12);
+  closeTo(expRows[0]!.long_exposure, 1.0, 1e-12);
+  closeTo(expRows[0]!.short_exposure, 0.5, 1e-12);
+  assert.equal(Number(expRows[0]!.long_count), 2);
+  assert.equal(Number(expRows[0]!.short_count), 1);
+  assert.equal(Number(expRows[0]!.position_count), 3);
+  closeTo(expRows[0]!.hhi, 0.77 / 2.25, 1e-12);
+  closeTo(expRows[0]!.effective_n, 2.25 / 0.77, 1e-12);
+  closeTo(expRows[0]!.max_abs_weight, 0.6, 1e-12);
+  // Equal-weight 4-asset book -> HHI = 0.25, effective_n = 4
+  closeTo(expRows[1]!.hhi, 0.25, 1e-12);
+  closeTo(expRows[1]!.effective_n, 4.0, 1e-12);
+
+  // 3. brinsonAttribution (Brinson-Fachler "bf" & Brinson-Hood-Beebower "bhb")
+  db.exec(`DROP TABLE IF EXISTS ${DB}.qf_brinson`);
+  db.exec(`CREATE TABLE ${DB}.qf_brinson (sector String, wp Float64, wb Float64, rp Float64, rb Float64) ENGINE = Memory`);
+  // Tech: wp=0.6, wb=0.4, rp=0.10, rb=0.08; Fin: wp=0.4, wb=0.6, rp=0.04, rb=0.05
+  // R_p = 0.6*0.10 + 0.4*0.04 = 0.076; R_b = 0.4*0.08 + 0.6*0.05 = 0.062; active = 0.014
+  db.exec(`INSERT INTO ${DB}.qf_brinson VALUES
+    ('Tech', 0.6, 0.4, 0.10, 0.08),
+    ('Fin',  0.4, 0.6, 0.04, 0.05)`);
+  const brTbl = tableRef(DB, "qf_brinson", {
+    sector: t.String,
+    wp: t.Float64,
+    wb: t.Float64,
+    rp: t.Float64,
+    rb: t.Float64,
+  });
+  const qBf = brTbl.pipe(
+    brinsonAttribution({
+      sector: "sector",
+      portfolioWeight: "wp",
+      benchmarkWeight: "wb",
+      portfolioReturn: "rp",
+      benchmarkReturn: "rb",
+      model: "bf",
+    }),
+  );
+  const qBhb = brTbl.pipe(
+    brinsonAttribution({
+      sector: "sector",
+      portfolioWeight: "wp",
+      benchmarkWeight: "wb",
+      portfolioReturn: "rp",
+      benchmarkReturn: "rb",
+      model: "bhb",
+    }),
+  );
+  assert.equal(planHash(loadPlan(canonicalize(qBf.toIR()), { mode: "safe" })), planHash(qBf.toIR()));
+  const bfRows = db.run(qBf);
+  const bySecBf = Object.fromEntries(bfRows.map((r) => [String(r.sector), r]));
+  // BF Tech: alloc = (0.6-0.4)*(0.08-0.062) = 0.0036, sel = 0.4*(0.10-0.08) = 0.008, inter = 0.2*0.02 = 0.004
+  closeTo(bySecBf["Tech"]!.allocation, 0.0036, 1e-12, "BF Tech allocation");
+  closeTo(bySecBf["Tech"]!.selection, 0.008, 1e-12, "BF Tech selection");
+  closeTo(bySecBf["Tech"]!.interaction, 0.004, 1e-12, "BF Tech interaction");
+  // BF Fin: alloc = (0.4-0.6)*(0.05-0.062) = 0.0024, sel = 0.6*(-0.01) = -0.006, inter = (-0.2)*(-0.01) = 0.002
+  closeTo(bySecBf["Fin"]!.allocation, 0.0024, 1e-12, "BF Fin allocation");
+  closeTo(bySecBf["Fin"]!.selection, -0.006, 1e-12, "BF Fin selection");
+  closeTo(bySecBf["Fin"]!.interaction, 0.002, 1e-12, "BF Fin interaction");
+  // Sum of total_effect across sectors equals exact active return R_p - R_b = 0.014!
+  const bfTotal = bfRows.reduce((acc, r) => acc + Number(r.total_effect), 0);
+  assert.ok(Math.abs(bfTotal - 0.014) < 1e-12, `BF total_effect sum ${bfTotal} must equal active return 0.014`);
+
+  const bhbRows = db.run(qBhb);
+  const bySecBhb = Object.fromEntries(bhbRows.map((r) => [String(r.sector), r]));
+  // BHB Tech: alloc = (0.6-0.4)*0.08 = 0.016; Fin: alloc = (-0.2)*0.05 = -0.010 -> sum alloc = 0.006 (same as BF!)
+  closeTo(bySecBhb["Tech"]!.allocation, 0.016, 1e-12, "BHB Tech allocation");
+  closeTo(bySecBhb["Fin"]!.allocation, -0.010, 1e-12, "BHB Fin allocation");
+  const bhbTotal = bhbRows.reduce((acc, r) => acc + Number(r.total_effect), 0);
+  assert.ok(Math.abs(bhbTotal - 0.014) < 1e-12, `BHB total_effect sum ${bhbTotal} must equal active return 0.014`);
+
+  // 4. periodReturns (month-end & quarter-end, returns compounded mode + price NAV mode via #510)
+  db.exec(`DROP TABLE IF EXISTS ${DB}.qf_period_bars`);
+  db.exec(`CREATE TABLE ${DB}.qf_period_bars (fund String, dt Date, nav Float64, ret Float64) ENGINE = Memory`);
+  // Jan: 100 -> 110 (+10%, ret +0.05 then +0.0476190476...); Feb: 110 -> 121 (+10%); Apr (Q2): 121 -> 133.1 (+10%)
+  db.exec(`INSERT INTO ${DB}.qf_period_bars VALUES
+    ('F1', '2025-01-15', 105.0, 0.05),
+    ('F1', '2025-01-31', 110.0, 0.047619047619047616),
+    ('F1', '2025-02-14', 115.5, 0.05),
+    ('F1', '2025-02-28', 121.0, 0.047619047619047616),
+    ('F1', '2025-04-30', 133.1, 0.10)`);
+  const pBars = tableRef(DB, "qf_period_bars", { fund: t.String, dt: t.Date, nav: t.Float64, ret: t.Float64 })
+    .withRoles({ entityKeys: ["fund"], eventTime: "dt", uniqueOrder: true });
+
+  const qPrRetM = pBars.pipe(periodReturns({ time: "dt", returns: "ret", by: "fund", period: "month" }));
+  const qPrPxM = pBars.pipe(periodReturns({ time: "dt", price: "nav", by: "fund", period: "month" }));
+  const qPrPxQ = pBars.pipe(periodReturns({ time: "dt", price: "nav", by: "fund", period: "quarter" }));
+  assert.equal(planHash(loadPlan(canonicalize(qPrRetM.toIR()), { mode: "safe" })), planHash(qPrRetM.toIR()));
+  assert.equal(planHash(loadPlan(canonicalize(qPrPxM.toIR()), { mode: "safe" })), planHash(qPrPxM.toIR()));
+
+  const retMRows = db.run(qPrRetM);
+  assert.deepEqual(retMRows.map((r) => r.period_end), ["2025-01-31", "2025-02-28", "2025-04-30"]);
+  closeTo(retMRows[0]!.period_return, 0.10, 1e-8, "Jan compounded return = 10%");
+  closeTo(retMRows[1]!.period_return, 0.10, 1e-8, "Feb compounded return = 10%");
+  closeTo(retMRows[2]!.period_return, 0.10, 1e-8, "Apr compounded return = 10%");
+
+  const pxMRows = db.run(qPrPxM);
+  assert.equal(pxMRows[0]!.period_return, null, "first month NAV return is NULL");
+  closeTo(pxMRows[1]!.period_return, 0.10, 1e-12, "Feb NAV return = 121/110 - 1 = 10%");
+  closeTo(pxMRows[2]!.period_return, 0.10, 1e-12, "Apr NAV return = 133.1/121 - 1 = 10%");
+
+  const pxQRows = db.run(qPrPxQ);
+  assert.deepEqual(pxQRows.map((r) => r.period_end), ["2025-03-31", "2025-06-30"]);
+  assert.equal(pxQRows[0]!.period_return, null);
+  closeTo(pxQRows[1]!.period_return, 0.10, 1e-12, "Q2 NAV return = 133.1/121 - 1 = 10%");
+
+  // 5. Uniform measure roles across qf outputs block silent rollup() averaging (L12)
+  assert.throws(() => qRs.pipe(rollup({ by: [], columns: ["rolling_sharpe"] })), /E-ROLE/);
+  assert.throws(() => qRso.pipe(rollup({ by: [], columns: ["rolling_sortino"] })), /E-ROLE/);
+  assert.throws(() => qExp.pipe(rollup({ by: [], columns: ["hhi"] })), /E-ROLE/);
+  assert.throws(() => qExp.pipe(rollup({ by: [], columns: ["effective_n"] })), /E-ROLE/);
+  assert.throws(() => qBf.pipe(rollup({ by: [], columns: ["portfolio_return"] })), /E-ROLE/);
+  assert.match(qBf.pipe(rollup({ by: [], columns: ["allocation", "selection", "interaction", "total_effect"] })).sql().sql, /\bsum\(/i);
+  assert.throws(() => pBars.pipe(realizedVol({ price: "nav", by: "fund", on: "dt", rows: 3 })).pipe(rollup({ by: [], columns: ["realized_vol"] })), /E-ROLE/);
+  assert.throws(() => pBars.pipe(drawdown({ value: "nav", by: "fund", on: "dt" })).pipe(rollup({ by: [], columns: ["drawdown_pct"] })), /E-ROLE/);
+  assert.throws(() => retTbl.pipe(cvar({ returns: "ret", by: "fund", confidence: 0.95 })).pipe(rollup({ by: [], columns: ["cvar"] })), /E-ROLE/);
+
+  // 6. LocalFrame parity for all 5 new qf functions
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const [retData, expData, brData, pData] = await Promise.all([
+      conn.attach(retTbl).collect(),
+      conn.attach(expTbl).collect(),
+      conn.attach(brTbl).collect(),
+      conn.attach(pBars).collect(),
+    ]);
+    assertQfParity(
+      await conn.attach(qRs).collect(),
+      (toLocal(retData) as never as typeof retTbl).pipe(rollingSharpe({ returns: "ret", by: "fund", on: "dt", rows: 3, annualize: 252 })).sortBy("fund", "dt").collect() as unknown as Table,
+      "qf.rollingSharpe",
+    );
+    assertQfParity(
+      await conn.attach(qRso).collect(),
+      (toLocal(retData) as never as typeof retTbl).pipe(rollingSortino({ returns: "ret", by: "fund", on: "dt", rows: 3, annualize: 252 })).sortBy("fund", "dt").collect() as unknown as Table,
+      "qf.rollingSortino",
+    );
+    assertQfParity(
+      await conn.attach(qExp).collect(),
+      (toLocal(expData) as never as typeof expTbl).pipe(portfolioExposure({ weight: "w", by: "dt" })).collect() as unknown as Table,
+      "qf.portfolioExposure",
+    );
+    assertQfParity(
+      await conn.attach(qBf).collect(),
+      (toLocal(brData) as never as typeof brTbl).pipe(brinsonAttribution({ sector: "sector", portfolioWeight: "wp", benchmarkWeight: "wb", portfolioReturn: "rp", benchmarkReturn: "rb", model: "bf" })).collect() as unknown as Table,
+      "qf.brinsonAttribution(bf)",
+    );
+    assertQfParity(
+      await conn.attach(qPrRetM).collect(),
+      (toLocal(pData) as never as typeof pBars).pipe(periodReturns({ time: "dt", returns: "ret", by: "fund", period: "month" })).collect() as unknown as Table,
+      "qf.periodReturns(returns,month)",
+    );
+    assertQfParity(
+      await conn.attach(qPrPxQ).collect(),
+      (toLocal(pData) as never as typeof pBars).pipe(periodReturns({ time: "dt", price: "nav", by: "fund", period: "quarter" })).collect() as unknown as Table,
+      "qf.periodReturns(price,quarter)",
+    );
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP TABLE IF EXISTS ${DB}.qf_roll_rets`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.qf_exp_pos`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.qf_brinson`);
+    db.exec(`DROP TABLE IF EXISTS ${DB}.qf_period_bars`);
+  }
+  assert.equal(qf.rollingSharpe, rollingSharpe);
+  assert.equal(qf.rollingSortino, rollingSortino);
+  assert.equal(qf.portfolioExposure, portfolioExposure);
+  assert.equal(qf.brinsonAttribution, brinsonAttribution);
+  assert.equal(qf.periodReturns, periodReturns);
+});
+
 
 

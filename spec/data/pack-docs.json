@@ -261,20 +261,50 @@
       "signature": "(holdings, scenarios, { marketValue?, dv01?, convexity?, cs01?, delta?, by?, groupBy?, ... })",
       "example": "qf.stressGrid(holdings, scenarios, { marketValue: \"mv\", dv01: \"dv01\", by: \"book\" })"
     },
+    "qf.rollingSharpe": {
+      "summary": "Causal rolling annualized Sharpe ratio over periodic returns (NULL when std <= 0 or < minPeriods).",
+      "signature": "({ returns, riskFree?, annualize?, ddof?, on?, by?, orderBy?, window?, rows?, minPeriods?, as? })",
+      "example": "rets.pipe(qf.rollingSharpe({ returns: \"ret\", by: \"fund\", on: \"dt\", rows: 60 }))"
+    },
+    "qf.rollingSortino": {
+      "summary": "Causal rolling annualized Sortino ratio over periodic returns (mar defaults to riskFree; NULL when downside dev <= 0).",
+      "signature": "({ returns, riskFree?, mar?, annualize?, on?, by?, orderBy?, window?, rows?, minPeriods?, as? })",
+      "example": "rets.pipe(qf.rollingSortino({ returns: \"ret\", by: \"fund\", on: \"dt\", rows: 60 }))"
+    },
+    "qf.portfolioExposure": {
+      "summary": "Cross-sectional portfolio exposure and concentration metrics (net/gross/long/short exposure, counts, HHI, effective_n, max_abs_weight).",
+      "signature": "({ weight, by?, prefix? })",
+      "example": "pos.pipe(qf.portfolioExposure({ weight: \"w\", by: \"dt\" }))"
+    },
+    "qf.brinsonAttribution": {
+      "summary": "Brinson-Fachler (bf) or Brinson-Hood-Beebower (bhb) sector performance attribution into allocation, selection, and interaction effects.",
+      "signature": "({ sector, portfolioWeight, benchmarkWeight, portfolioReturn, benchmarkReturn, by?, model?, prefix? })",
+      "example": "sec.pipe(qf.brinsonAttribution({ sector: \"sector\", portfolioWeight: \"wp\", benchmarkWeight: \"wb\", portfolioReturn: \"rp\", benchmarkReturn: \"rb\" }))"
+    },
+    "qf.periodReturns": {
+      "summary": "Calendar month-end or quarter-end compounded returns (returns mode) or end-of-period NAV returns (price mode) via #510 calendar primitives.",
+      "signature": "({ time?, price?, returns?, by?, period?, tz?, periodCol?, as?, tieBreak? })",
+      "example": "bars.pipe(qf.periodReturns({ time: \"dt\", price: \"nav\", by: \"fund\", period: \"month\" }))"
+    },
     "macro.vintageAsOf": {
-      "summary": "Bitemporal point-in-time alignment to latest macro vintage published <= asOf.",
-      "signature": "(observations, vintages, { asOf, publishedAt, periodDate?, latestPeriod?, strictBefore?, ... })",
-      "example": "macro.vintageAsOf(obs, vintages, { asOf: \"dt\", publishedAt: \"pub_at\", by: \"series\" })"
+      "summary": "Bitemporal point-in-time alignment to latest macro vintage published <= asOf, with optional dual-clock recordedAt / recordedAsOf / vintagePolicy.",
+      "signature": "(observations, vintages, { asOf?, publishedAt?, periodDate?, latestPeriod?, recordedAt?, recordedAsOf?, vintagePolicy?, strictBefore?, ... })",
+      "example": "macro.vintageAsOf(obs, vintages, { asOf: \"dt\", publishedAt: \"pub_at\", recordedAt: \"rec_at\", by: \"series\" })"
     },
     "macro.vintageRoles": {
-      "summary": "Role preset declaring publishedAt as eventTime/knownAt for macro vintages.",
-      "signature": "({ publishedAt?, entityKeys?, uniqueOrder?, value?, unit? }?)",
-      "example": "vintages.withRoles(macro.vintageRoles({ publishedAt: \"pub_at\", entityKeys: \"series\" }))"
+      "summary": "Role preset declaring publishedAt as eventTime/knownAt and optional dual-clock recordedAt for macro vintages.",
+      "signature": "({ publishedAt?, recordedAt?, entityKeys?, uniqueOrder?, value?, unit? }?)",
+      "example": "vintages.withRoles(macro.vintageRoles({ publishedAt: \"pub_at\", recordedAt: \"rec_at\", entityKeys: \"series\" }))"
     },
     "macro.balanceSheetRoles": {
-      "summary": "Role preset tagging stocks, flows, ratios, and currency metadata.",
-      "signature": "({ eventTime, entityKeys?, stocks?, flows?, ratios?, currencyColumn?, ... })",
-      "example": "bs.withRoles(macro.balanceSheetRoles({ eventTime: \"dt\", entityKeys: \"co\", stocks: [\"debt\"], flows: [\"ebitda\"] }))"
+      "summary": "Role preset tagging stocks, flows, ratios, optional dual-clock recordedAt, and currency metadata.",
+      "signature": "({ eventTime?, recordedAt?, entityKeys?, stocks?, flows?, ratios?, currencyColumn?, ... })",
+      "example": "bs.withRoles(macro.balanceSheetRoles({ eventTime: \"dt\", recordedAt: \"rec_at\", entityKeys: \"co\", stocks: [\"debt\"], flows: [\"ebitda\"] }))"
+    },
+    "macro.periodEndSnapshot": {
+      "summary": "Align daily or irregular observations to month-end or quarter-end calendar snapshots (last trading bar or exact calendar period-end).",
+      "signature": "({ time?, period?, mode?, by?, tz?, as?, tieBreak? }?)",
+      "example": "df.pipe(macro.periodEndSnapshot({ time: \"dt\", period: \"quarter\", by: \"country\" }))"
     },
     "macro.macroSurprise": {
       "summary": "Causal macro release surprise (actual - expected) and standardized z-score.",
@@ -615,6 +645,11 @@
       "summary": "Inspect active system.merges (elapsed, progress, num_parts, bytes, memory_usage, is_mutation) sorted slowest-first.",
       "signature": "({ database?, table?, onlyMutations?, minElapsed?, limit?, ... }?)",
       "example": "merges.pipe(ops.activeMerges({ minElapsed: 10 }))"
+    },
+    "ops.refreshableViewHealth": {
+      "summary": "Audit system.view_refreshes status, last_refresh_result, exception, overdue next_refresh_time, last_success_age_s, and progress.",
+      "signature": "({ database?, view?, onlyUnhealthy?, onlyFailed?, overdueGraceSeconds?, maxAgeSeconds?, limit?, ... }?)",
+      "example": "refreshes.pipe(ops.refreshableViewHealth({ onlyUnhealthy: true }))"
     }
   }
 }

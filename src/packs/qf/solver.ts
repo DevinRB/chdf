@@ -19,7 +19,7 @@ import { ident } from "../../classify.ts";
 import { fail } from "../../errors.ts";
 import { takes } from "../../takes.ts";
 import { requireCol, requireColOrConst, requireFrame } from "../_cols.ts";
-import { asFloatExpr } from "../_shared.ts";
+import { asFloatExpr, nonAdditiveRole, withOptionalRoles } from "../_shared.ts";
 import { normCdf, normPdf } from "./bs.ts";
 import { diff } from "./diff.ts";
 import { clampExpr, lit, t, when } from "./helpers.ts";
@@ -323,7 +323,7 @@ export const impliedVol: <
         })
         .untyped();
 
-      return cur
+      const out = cur
         .drop(
           sX as never,
           sSDq as never,
@@ -338,7 +338,13 @@ export const impliedVol: <
           sVega as never,
           sStep as never,
         )
-        .typed<ImpliedVolSchema<S, As>>();
+        .untyped();
+
+      return withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze([outName, nonAdditiveRole("Implied volatility cannot be summed or naively averaged.")] as const),
+        ]),
+      }).typed<ImpliedVolSchema<S, As>>();
     }) as FrameFn<S, ImpliedVolSchema<S, As>>;
   },
 );

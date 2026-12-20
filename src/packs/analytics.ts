@@ -58,6 +58,7 @@ import {
   requireTz,
   resolveSingleEntityCol,
   resolveTimeCol,
+  retractNonAdditiveMeasure,
   safeRoles,
   sortBySpecs,
   strListOf,
@@ -1620,9 +1621,8 @@ export const attribution: <
         }))
         .untyped();
 
-      const touchRight = model === "first_touch" ? tClean.distinct().untyped() : tClean;
       const matched = cGrouped
-        .join(touchRight, {
+        .join(tClean, {
           on: [sEntity] as never,
           how: "inner",
           where: (l, r) => [
@@ -1633,25 +1633,10 @@ export const attribution: <
         .untyped();
 
       if (model === "first_touch") {
-        const sMinTs = "__ana_attr_min_ts";
-        const minTouch = matched
-          .groupBy(perConvKeys as never)
-          .agg((r) => ({
-            [sMinTs]: r[sTouchTs]!.min(),
-          }))
-          .untyped();
-
         const firstTouch = matched
-          .join(minTouch, {
-            on: perConvKeys as never,
-            how: "inner",
-            nullsEqual: true,
-            where: (l, r) => l[sTouchTs]!.eq(r[sMinTs]! as never),
-          })
-          .untyped()
           .groupBy(perConvKeys as never)
           .agg((r) => ({
-            [sChannel]: r[sChannel]!.min(),
+            [sChannel]: r[sChannel]!.argMin([r[sTouchTs]!, r[sChannel]!] as never),
             [sConvCnt]: r[sConvCnt]!.min(),
             [sVal]: r[sVal]!.min(),
           }))
@@ -1716,50 +1701,24 @@ export const attribution: <
     }
 
     const sTotConv = "__ana_attr_tot_conv";
-    const withShare =
-      byAliases.length > 0
-        ? aggregated
-            .leftJoin(
-              aggregated
-                .groupBy(byAliases as never)
-                .agg((r) => ({ [sTotConv]: r["attributed_conversions"]!.cast(t.Float64).sum() }))
-                .untyped(),
-              { on: byAliases as never, nullsEqual: true },
-            )
-            .untyped()
-            .assign((r) => {
-              const tot = r[sTotConv]!.cast(t.Float64);
-              const conv = r["attributed_conversions"]!.cast(t.Float64);
-              return {
-                conversion_share: when([[tot.gt(0), conv.div(tot)]], lit(0, t.Float64)),
-              };
-            })
-            .untyped()
-            .drop(sTotConv as never)
-            .untyped()
-        : aggregated
-            .assign(() => ({ __ana_attr_k: lit(1, t.UInt8) }))
-            .untyped()
-            .leftJoin(
-              aggregated
-                .agg((r) => ({
-                  __ana_attr_k: lit(1, t.UInt8).min(),
-                  [sTotConv]: r["attributed_conversions"]!.cast(t.Float64).sum(),
-                }))
-                .untyped(),
-              { on: "__ana_attr_k" as never },
-            )
-            .untyped()
-            .assign((r) => {
-              const tot = r[sTotConv]!.cast(t.Float64);
-              const conv = r["attributed_conversions"]!.cast(t.Float64);
-              return {
-                conversion_share: when([[tot.gt(0), conv.div(tot)]], lit(0, t.Float64)),
-              };
-            })
-            .untyped()
-            .drop("__ana_attr_k" as never, sTotConv as never)
-            .untyped();
+    const withShare = aggregated
+      .assign((r) => ({
+        [sTotConv]:
+          byAliases.length > 0
+            ? r["attributed_conversions"]!.cast(t.Float64).sum().over({ by: byAliases as never })
+            : r["attributed_conversions"]!.cast(t.Float64).sum().over(),
+      }))
+      .untyped()
+      .assign((r) => {
+        const tot = r[sTotConv]!.cast(t.Float64);
+        const conv = r["attributed_conversions"]!.cast(t.Float64);
+        return {
+          conversion_share: when([[tot.gt(0), conv.div(tot)]], lit(0, t.Float64)),
+        };
+      })
+      .untyped()
+      .drop(sTotConv as never)
+      .untyped();
 
     const projected = withShare
       .select((r) => {
@@ -2013,25 +1972,14 @@ export const abTest: {
       const g5 = (27 * z11 + 339 * z9 + 930 * z7 - 1782 * z5 - 765 * z3 + 17955 * z1) / 368640;
       const df1Crit = 1 / Math.tan((Math.PI * alpha) / 2);
 
-      const outcomeMeasure = safeRoles(frame)?.roles.measures?.find(([c]) => c === outcomeCol)?.[1];
-      const perRowGenAiObs =
-        outcomeMeasure?.kind === "nonAdditive" &&
-        (outcomeMeasure.reason === "Evaluation scores are non-additive across rows." ||
-          outcomeMeasure.reason === "Time-to-first-token is a per-call latency and cannot be summed.");
-      const obsCol = perRowGenAiObs ? "__ana_obs" : outcomeCol;
-      const obsInput = perRowGenAiObs
-        ? (frame as Frame<S>)
-            .untyped()
-            .assign((r) => ({ [obsCol]: r[outcomeCol]!.cast(t.Float64).add(0) }))
-            .untyped()
-        : (frame as Frame<S>).untyped();
+      const obsInput = retractNonAdditiveMeasure((frame as Frame<S>).untyped(), outcomeCol).untyped();
 
       const perVariant = obsInput
         .groupBy(groupKeys as never)
         .agg((r) => {
-          const x = r[obsCol]!.cast(t.Float64);
+          const x = r[outcomeCol]!.cast(t.Float64);
           return {
-            n: r[obsCol]!.count(),
+            n: r[outcomeCol]!.count(),
             mean: x.mean(),
             variance: x.var({ ddof: 1 }),
           };

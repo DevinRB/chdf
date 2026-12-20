@@ -1444,4 +1444,33 @@ test("§5.6, §5.7, L9 [fixture]: analytics.retention, sessionize, dauMau, attri
   }
 });
 
+test("§5.6, L9, L11, L12 [fixture]: #537 attribution eliminates self-joins with argMin/over() (zero A-CTE-RESCAN) and abTest retracts arbitrary nonAdditive reasons", () => {
+  // 1. first_touch uses single-pass argMinOrNull + window OVER() for conversion_share (no self-join, no A-CTE-RESCAN)
+  const qFirst = attribution(touchesTbl, convsTbl, { model: "first_touch", window: "30d", value: "revenue" });
+  const sqlFirst = qFirst.sql().sql;
+  assert.match(sqlFirst, /argMinOrNull\(/, "first_touch must lower via argMinOrNull");
+  assert.match(sqlFirst, /OVER\s*\(/, "conversion_share must lower via window OVER()");
+  assert.equal(
+    qFirst.advise().some((a) => a.code === "A-CTE-RESCAN"),
+    false,
+    "first_touch attribution must not emit A-CTE-RESCAN",
+  );
+  // Last-touch conversion_share also uses window OVER() with zero self-leftJoin and stays causal
+  const qLast = attribution(touchesTbl, convsTbl, { model: "last_touch", window: "30d", value: "revenue" });
+  assert.match(qLast.sql().sql, /OVER\s*\(/, "last_touch conversion_share must lower via window OVER()");
+  assert.equal(qLast.checkCausal().ok, true);
+
+  // 2. abTest retracts ANY nonAdditive measure role on the chosen continuous metric (not just hardcoded English reasons)
+  const customRoled = abTbl.withRoles({
+    measures: [["spend", { kind: "nonAdditive", reason: "Arbitrary domain-specific per-user score reason." }]],
+  });
+  const qCustomAb = customRoled.pipe(abTest({ variant: "variant", metric: "spend" }));
+  assert.equal(planHash(loadPlan(canonicalize(qCustomAb.toIR()), { mode: "safe" })), planHash(qCustomAb.toIR()));
+  const rows = db.run(qCustomAb);
+  assert.equal(rows.length, 3);
+  const tr = rows.find((r) => r.variant === "winner")!;
+  assert.ok(Number(tr.lift) > 0, "winner lift computed cleanly after general nonAdditive role retraction");
+});
+
+
 

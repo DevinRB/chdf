@@ -30,6 +30,7 @@ import type {
   Expr,
   Frame,
   FrameFn,
+  Measure,
   NumericKey,
   OrderSpec,
   Schema,
@@ -46,7 +47,7 @@ import { ascSpec, descSpec, literal, ranking, when as whenImpl } from "../expr.t
 import { takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { requireCol, requireFrame, requirePrefix } from "./_cols.ts";
-import { INV_SQRT_2, asFloatExpr, byListOf, safeRoles, withOptionalRoles } from "./_shared.ts";
+import { INV_SQRT_2, asFloatExpr, byListOf, nonAdditiveRole, safeRoles, withOptionalRoles } from "./_shared.ts";
 import type {
   PackAssign,
   PackFloatExpr,
@@ -858,7 +859,7 @@ export const continuousReturns: <
         })
         .untyped();
 
-      return (
+      const dropped = (
         missingClose === "carry"
           ? withIndex.drop(
               sCleanClose as never,
@@ -877,7 +878,13 @@ export const continuousReturns: <
               sCumLog as never,
               sWipeout as never,
             )
-      ).typed<ContinuousReturnsSchema<S, Prefix>>();
+      ).untyped();
+
+      return withOptionalRoles(dropped, {
+        measures: Object.freeze([
+          Object.freeze([indexCol, nonAdditiveRole("Continuous futures total-return index level cannot be summed across bars.")] as const),
+        ]),
+      }).typed<ContinuousReturnsSchema<S, Prefix>>();
     }) as FrameFn<S, ContinuousReturnsSchema<S, Prefix>>;
   },
 );
@@ -1019,16 +1026,16 @@ export const panamaAdjust: <
           sTotalGap as never,
           sCumMissing as never,
           sTotalMissing as never,
-        );
-      return (
-        typeof (out as unknown as { withRoles?: unknown }).withRoles === "function"
-          ? out.withRoles({
-              assumptions: Object.freeze([
-                "futures.panamaAdjust: backward additive roll shift uses future roll gaps (non-causal display series)",
-              ]),
-            })
-          : out
-      ).typed<PanamaAdjustSchema<S, As>>();
+        )
+        .untyped();
+      return withOptionalRoles(out, {
+        assumptions: Object.freeze([
+          "futures.panamaAdjust: backward additive roll shift uses future roll gaps (non-causal display series)",
+        ]),
+        measures: Object.freeze([
+          Object.freeze([outCol, nonAdditiveRole("Panama-adjusted futures price cannot be summed across bars.")] as const),
+        ]),
+      }).typed<PanamaAdjustSchema<S, As>>();
     }) as FrameFn<S, PanamaAdjustSchema<S, As>>;
   },
 );
@@ -1564,10 +1571,30 @@ export const cheapestToDeliver: <
         .drop(sRank as never)
         .untyped();
 
+      const ctdMeasures: (readonly [string, Measure])[] = [
+        Object.freeze(["dirty_price", nonAdditiveRole("Bond dirty price cannot be summed across contracts or dates.")] as const),
+        Object.freeze(["gross_basis", nonAdditiveRole("Treasury futures gross basis cannot be summed or averaged across contracts.")] as const),
+        Object.freeze(["implied_repo_rate", nonAdditiveRole("Implied repo rate cannot be summed or averaged across contracts.")] as const),
+        Object.freeze(["carry", nonAdditiveRole("Treasury futures carry cannot be summed or averaged across contracts.")] as const),
+        Object.freeze(["net_basis", nonAdditiveRole("Treasury futures net basis cannot be summed or averaged across contracts.")] as const),
+      ];
+      if (dv01Col !== undefined) {
+        ctdMeasures.push(Object.freeze(["futures_dv01", nonAdditiveRole("Per-contract futures DV01 cannot be summed across dates.")] as const));
+      }
+
       if (dateCol !== undefined && dateCol !== contractCol && safeRoles(out)?.roles.eventTime === dateCol) {
-        out = withOptionalRoles(out, { entityKeys: [contractCol], eventTime: dateCol, uniqueOrder: true }).untyped();
+        out = withOptionalRoles(out, {
+          entityKeys: [contractCol],
+          eventTime: dateCol,
+          uniqueOrder: true,
+          measures: Object.freeze(ctdMeasures),
+        }).untyped();
       } else {
-        out = withOptionalRoles(out, { entityKeys: partKeys, uniqueKeys: true }).untyped();
+        out = withOptionalRoles(out, {
+          entityKeys: partKeys,
+          uniqueKeys: true,
+          measures: Object.freeze(ctdMeasures),
+        }).untyped();
       }
 
       return out.typed<CheapestToDeliverSchema<S, Dv01>>();
@@ -1665,7 +1692,7 @@ export const seasonalZScore: <
         minPeriods,
       };
 
-      return frame
+      const out = frame
         .untyped()
         .assign((r) => ({
           [sLag]: r[valueCol]!.cast(t.Float64).nanToNull().shift(1, scope as never),
@@ -1695,7 +1722,16 @@ export const seasonalZScore: <
         })
         .untyped()
         .drop(sLag as never)
-        .typed<SeasonalZScoreSchema<S, Prefix>>();
+        .untyped();
+
+      return withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze([meanCol, nonAdditiveRole("Seasonal baseline mean cannot be summed or re-averaged across periods.")] as const),
+          Object.freeze([stdCol, nonAdditiveRole("Seasonal baseline standard deviation cannot be summed or averaged.")] as const),
+          Object.freeze([zCol, nonAdditiveRole("Seasonal z-score cannot be summed or averaged across periods.")] as const),
+          Object.freeze([pctCol, nonAdditiveRole("Seasonal percentile cannot be summed or averaged across periods.")] as const),
+        ]),
+      }).typed<SeasonalZScoreSchema<S, Prefix>>();
     }) as FrameFn<S, SeasonalZScoreSchema<S, Prefix>>;
   },
 );
@@ -1759,7 +1795,7 @@ export const cotIndex: <
         minPeriods,
       };
 
-      return frame
+      const out = frame
         .untyped()
         .assign((r) => {
           const long = r[longCol]!.cast(t.Float64).nanToNull();
@@ -1791,7 +1827,15 @@ export const cotIndex: <
         })
         .untyped()
         .drop(sMin as never, sMax as never)
-        .typed<CotIndexSchema<S, Prefix>>();
+        .untyped();
+
+      return withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze([netCol, nonAdditiveRole("COT net open-interest position is a point-in-time snapshot and cannot be summed across reports.")] as const),
+          Object.freeze([netPctCol, nonAdditiveRole("COT net % of open interest cannot be summed or averaged across reports.")] as const),
+          Object.freeze([idxCol, nonAdditiveRole("COT positioning index cannot be summed or averaged across reports.")] as const),
+        ]),
+      }).typed<CotIndexSchema<S, Prefix>>();
     }) as FrameFn<S, CotIndexSchema<S, Prefix>>;
   },
 );

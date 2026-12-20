@@ -11,6 +11,7 @@ import type {
   Schema,
   Simplify,
   TBool,
+  TDate,
   TDecimal,
   TFloat,
   TInt,
@@ -1107,3 +1108,213 @@ export interface StressGridOptions<
   /** Suffix for colliding non-key columns from `scenarios` (default `"_scenario"`). */
   readonly suffix?: RS;
 }
+
+export type RollingSharpeSchema<S extends Schema, As extends string = "rolling_sharpe"> = PackSingleFloat<S, As>;
+
+export type RollingSortinoSchema<S extends Schema, As extends string = "rolling_sortino"> = PackSingleFloat<S, As>;
+
+export type PortfolioExposureSchema<
+  S extends Schema,
+  By extends keyof S & string = never,
+  Prefix extends string = "",
+> = string extends keyof S
+  ? DynamicSchema
+  : string extends By
+    ? DynamicSchema
+    : string extends Prefix
+      ? DynamicSchema
+      : AsSchema<
+          Simplify<
+            Pick<S, By> & {
+              readonly [K in
+                | `${Prefix}net_exposure`
+                | `${Prefix}gross_exposure`
+                | `${Prefix}long_exposure`
+                | `${Prefix}short_exposure`
+                | `${Prefix}hhi`
+                | `${Prefix}effective_n`
+                | `${Prefix}max_abs_weight`]: ColType<TFloat, true>;
+            } & {
+              readonly [K in `${Prefix}long_count` | `${Prefix}short_count` | `${Prefix}position_count`]: CountCol;
+            }
+          >
+        >;
+
+export type BrinsonAttributionSchema<
+  S extends Schema,
+  Sector extends keyof S & string,
+  By extends keyof S & string = never,
+  Prefix extends string = "",
+> = string extends keyof S
+  ? DynamicSchema
+  : string extends Sector
+    ? DynamicSchema
+    : string extends By
+      ? DynamicSchema
+      : string extends Prefix
+        ? DynamicSchema
+        : AsSchema<
+            Simplify<
+              Pick<S, By | Sector> & {
+                readonly [K in
+                  | `${Prefix}portfolio_weight`
+                  | `${Prefix}benchmark_weight`
+                  | `${Prefix}active_weight`
+                  | `${Prefix}portfolio_return`
+                  | `${Prefix}benchmark_return`
+                  | `${Prefix}active_return`
+                  | `${Prefix}allocation`
+                  | `${Prefix}selection`
+                  | `${Prefix}interaction`
+                  | `${Prefix}total_effect`]: ColType<TFloat, true>;
+              }
+            >
+          >;
+
+export type PeriodReturnsSchema<
+  S extends Schema,
+  By extends keyof S & string = never,
+  PeriodCol extends string = "period_end",
+  As extends string = "period_return",
+> = string extends keyof S
+  ? DynamicSchema
+  : string extends By
+    ? DynamicSchema
+    : string extends PeriodCol
+      ? DynamicSchema
+      : string extends As
+        ? DynamicSchema
+        : AsSchema<
+            Simplify<
+              Pick<S, By> & {
+                readonly [K in PeriodCol]: ColType<TDate, false>;
+              } & {
+                readonly obs: CountCol;
+              } & {
+                readonly [K in As]: ColType<TFloat, true>;
+              }
+            >
+          >;
+
+export interface RollingSharpeOptions<
+  S extends Schema = DynamicSchema,
+  K extends NumericKey<S> = NumericKey<S>,
+  As extends string = string,
+> {
+  /** Periodic return column name. */
+  readonly returns: K;
+  /** Per-period risk-free rate scalar (default `0`). */
+  readonly riskFree?: number;
+  /** Periods per year for `sqrt(annualize)` scaling (default `252`). */
+  readonly annualize?: number;
+  /** Degrees of freedom for trailing std (`1` sample default, or `0` population). */
+  readonly ddof?: 0 | 1;
+  /** Temporal column name used for time-windowed rolling or ascending order when `orderBy` is omitted. */
+  readonly on?: TemporalKey<S>;
+  /** Optional partition key(s), e.g. `"fund"` or `["fund", "strategy"]`. */
+  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  /** Explicit deterministic total order for row-based windows. */
+  readonly orderBy?: OrderSpec;
+  /** Optional time-range window (e.g. `"30d"`, `"90d"`). Mutually exclusive with `rows`. */
+  readonly window?: FixedDurationInput;
+  /** Trailing observation count (default `20` when `window` is omitted). */
+  readonly rows?: number;
+  /** Minimum observations required before emitting a value (default `ddof + 1`). */
+  readonly minPeriods?: number;
+  /** Output column name (default `"rolling_sharpe"`). */
+  readonly as?: As;
+}
+
+export interface RollingSortinoOptions<
+  S extends Schema = DynamicSchema,
+  K extends NumericKey<S> = NumericKey<S>,
+  As extends string = string,
+> {
+  /** Periodic return column name. */
+  readonly returns: K;
+  /** Per-period risk-free rate scalar (default `0`). */
+  readonly riskFree?: number;
+  /** Per-period minimum acceptable return threshold for downside deviation (defaults to `riskFree`). */
+  readonly mar?: number;
+  /** Periods per year for `sqrt(annualize)` scaling (default `252`). */
+  readonly annualize?: number;
+  /** Temporal column name used for time-windowed rolling or ascending order when `orderBy` is omitted. */
+  readonly on?: TemporalKey<S>;
+  /** Optional partition key(s), e.g. `"fund"` or `["fund", "strategy"]`. */
+  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  /** Explicit deterministic total order for row-based windows. */
+  readonly orderBy?: OrderSpec;
+  /** Optional time-range window (e.g. `"30d"`, `"90d"`). Mutually exclusive with `rows`. */
+  readonly window?: FixedDurationInput;
+  /** Trailing observation count (default `20` when `window` is omitted). */
+  readonly rows?: number;
+  /** Minimum observations required before emitting a value (default `2`). */
+  readonly minPeriods?: number;
+  /** Output column name (default `"rolling_sortino"`). */
+  readonly as?: As;
+}
+
+export interface PortfolioExposureOptions<
+  S extends Schema = DynamicSchema,
+  W extends NumericKey<S> = NumericKey<S>,
+  By extends keyof S & string = never,
+  Prefix extends string = string,
+> {
+  /** Position weight column name (positive = long, negative = short). */
+  readonly weight: W;
+  /** Optional grouping column(s), e.g. `"date"` or `["date", "portfolio"]`. Pass `[]` or omit for whole-frame exposure. */
+  readonly by?: By | readonly By[];
+  /** Optional output column prefix (default `""`). */
+  readonly prefix?: Prefix;
+}
+
+export interface BrinsonAttributionOptions<
+  S extends Schema = DynamicSchema,
+  Sector extends keyof S & string = keyof S & string,
+  By extends keyof S & string = never,
+  Prefix extends string = string,
+> {
+  /** Sector / asset-class bucket column name (e.g. `"sector"`). */
+  readonly sector: Sector;
+  /** Portfolio sector weight column name (`w_p`). */
+  readonly portfolioWeight: NumericKey<S>;
+  /** Benchmark sector weight column name (`w_b`). */
+  readonly benchmarkWeight: NumericKey<S>;
+  /** Portfolio sector return column name (`r_p`). */
+  readonly portfolioReturn: NumericKey<S>;
+  /** Benchmark sector return column name (`r_b`). */
+  readonly benchmarkReturn: NumericKey<S>;
+  /** Optional outer grouping column(s), e.g. `"date"` or `"fund"`. */
+  readonly by?: By | readonly By[];
+  /** Attribution model: `"bf"` (Brinson-Fachler, default) or `"bhb"` (Brinson-Hood-Beebower). */
+  readonly model?: "bf" | "bhb";
+  /** Optional output column prefix (default `""`). */
+  readonly prefix?: Prefix;
+}
+
+export interface PeriodReturnsOptions<
+  S extends Schema = DynamicSchema,
+  By extends keyof S & string = never,
+  PeriodCol extends string = "period_end",
+  As extends string = "period_return",
+> {
+  /** Temporal column name (default annotated `eventTime` or `"date"`). */
+  readonly time?: TemporalKey<S>;
+  /** Price / NAV column name for end-of-period NAV returns (mutually exclusive with `returns`). */
+  readonly price?: NumericKey<S>;
+  /** Periodic simple return column name for compounded period returns (mutually exclusive with `price`). */
+  readonly returns?: NumericKey<S>;
+  /** Optional partition / entity key column(s), e.g. `"fund"` or `["fund", "class"]`. */
+  readonly by?: By | readonly By[];
+  /** Calendar period granularity: `"month"` (default) or `"quarter"`. */
+  readonly period?: "month" | "quarter";
+  /** Optional IANA time zone for `DateTime` / `DateTime64` columns (defaults to column zone or `"UTC"`). */
+  readonly tz?: string;
+  /** Output period-end date column name (default `"period_end"`). */
+  readonly periodCol?: PeriodCol;
+  /** Output period return column name (default `"period_return"`). */
+  readonly as?: As;
+  /** Optional deterministic tie-break column(s) for `price` mode when multiple rows share `(by, time)`. */
+  readonly tieBreak?: string | readonly string[];
+}
+

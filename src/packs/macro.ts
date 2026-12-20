@@ -38,6 +38,7 @@ import type {
   ScopedRoles,
   Simplify,
   SumCol,
+  TDate,
   TFloat,
   TStr,
   TemporalKey,
@@ -49,7 +50,20 @@ import { ascSpec, count as countImpl, descSpec, law as lawImpl, literal, when as
 import { given, takes } from "../takes.ts";
 import { t as tImpl } from "../types.ts";
 import { requireCol, requireFrame, requirePrefix } from "./_cols.ts";
-import { asFloatExpr, byListOf, safeRoles, withOptionalRoles } from "./_shared.ts";
+import {
+  additiveRole,
+  asFloatExpr,
+  byListOf,
+  isPeriodEndExpr,
+  nonAdditiveRole,
+  periodEndDateExpr,
+  requireTemporalCol,
+  requireTz,
+  resolveTimeCol,
+  safeRoles,
+  sortBySpecs,
+  withOptionalRoles,
+} from "./_shared.ts";
 import type { PackAsofSchema, PackAssign, PackFloatExpr, PackFloatFields, PackNumExpr, PackNumInput, SchemaOfFrame } from "./_types.ts";
 
 const t = tImpl as unknown as TypeSpecs;
@@ -209,11 +223,32 @@ export interface VintageAsOfOptions<
   readonly tieBreak?: "unique" | string | readonly string[];
   /** Suffix for overlapping non-key columns from `macroSeries`. */
   readonly suffix?: RS;
+  /** Optional system-recording / ingestion timestamp column on `macroSeries` (dual-clock `#512`). */
+  readonly recordedAt?: string;
+  /**
+   * Optional recording-time cutoff for dual-clock joins (`#512`): either a temporal column name on `base`
+   * (`right[recordedAt] <= left[recordedAsOf]`) or a fixed/parameterized cutoff expression/literal.
+   * When omitted under `vintagePolicy: "strict"` with an active `recordedAt`, defaults to `base`'s annotated
+   * `recordedAt` column else `asOf`.
+   */
+  readonly recordedAsOf?:
+    | string
+    | C.Lit<C.TTime | C.TDate>
+    | C.Placeholder<string>
+    | Expr<C.TTime | C.TDate, false>;
+  /**
+   * Dual-clock vintage policy (`#512`, default `"strict"` when `recordedAt` is active):
+   * - `"strict"` enforces `right.recordedAt <= left.recordedAsOf` via `asofJoin({ recordedAt })`.
+   * - `"allowBackfill"` keeps `publishedAt <= asOf` strictly enforced while permitting historical backfills with later `recordedAt`.
+   */
+  readonly vintagePolicy?: "strict" | "allowBackfill";
 }
 
 export interface VintageRolesOptions {
   /** Publication / release timestamp column (default `"published_at"`). Sets both `eventTime` and `knownAt`. */
   readonly publishedAt?: string;
+  /** Optional system-recording / ingestion timestamp column (dual-clock `recordedAt` role, `#512`). */
+  readonly recordedAt?: string;
   /** Series / entity key column(s) (default `["series_id"]`). */
   readonly entityKeys?: string | readonly string[];
   /** Whether `(entityKeys, publishedAt)` uniquely orders rows (default `true`). */
@@ -238,6 +273,8 @@ export interface BalanceSheetRatioDef {
 export interface BalanceSheetRolesOptions {
   /** Reporting period timestamp column (default `"date"`). */
   readonly eventTime?: string;
+  /** Optional system-recording / ingestion timestamp column (dual-clock `recordedAt` role, `#512`). */
+  readonly recordedAt?: string;
   /** Entity key column(s) identifying each issuer/sovereign (default `["entity"]`). Used as `entityKey` for `snapshot` stock columns. */
   readonly entityKeys?: string | readonly string[];
   /** Whether `(entityKeys, eventTime)` uniquely orders rows (default `true`). */
@@ -256,6 +293,34 @@ export interface BalanceSheetRolesOptions {
   readonly currency?: string;
   /** Optional unit label attached to stock and flow measures. */
   readonly unit?: string;
+}
+
+export type PeriodEndSnapshotSchema<S extends Schema, As extends string = "period_end"> = string extends As
+  ? DynamicSchema
+  : PackAssign<S, { readonly [K in As]: ColType<TDate, false> }>;
+
+export interface PeriodEndSnapshotOptions<
+  S extends Schema = DynamicSchema,
+  As extends string = "period_end",
+> {
+  /** Temporal column name (default annotated `eventTime` or `"date"`). */
+  readonly time?: TemporalKey<S>;
+  /** Target calendar period boundary: `"month"` (default) or `"quarter"`. */
+  readonly period?: "month" | "quarter";
+  /**
+   * Snapshot selection mode:
+   * - `"last"` (default): selects the latest observation per `(by..., period_end)` via `latestBy` (handles trading calendars).
+   * - `"exact"`: filters strictly to rows falling on the exact calendar period-end date (`isEndOfMonth` / quarter-end).
+   */
+  readonly mode?: "last" | "exact";
+  /** Optional partition / entity key column(s), e.g. `"country"` or `["country", "series_id"]`. */
+  readonly by?: (keyof S & string) | readonly (keyof S & string)[];
+  /** Optional IANA time zone for `DateTime` / `DateTime64` columns (defaults to column zone or `"UTC"`). */
+  readonly tz?: string;
+  /** Output period-end date column name (default `"period_end"`). */
+  readonly as?: As;
+  /** Optional deterministic tie-break column(s) when multiple rows share `(by, time)` in `"last"` mode. */
+  readonly tieBreak?: string | readonly string[];
 }
 
 export interface MacroSurpriseOptions<
@@ -566,6 +631,7 @@ export interface MacroNamespace {
   readonly vintageAsOf: typeof vintageAsOf;
   readonly vintageRoles: typeof vintageRoles;
   readonly balanceSheetRoles: typeof balanceSheetRoles;
+  readonly periodEndSnapshot: typeof periodEndSnapshot;
   readonly macroSurprise: typeof macroSurprise;
   readonly macroQuadrant: typeof macroQuadrant;
   readonly regimeAttribution: typeof regimeAttribution;
@@ -627,7 +693,7 @@ export const vintageAsOf: <
   opts?: VintageAsOfOptions<By, How, RS>,
 ) => Frame<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>> = /* @__PURE__ */ takes(
   "macro.vintageAsOf",
-  "3 asOf publishedAt periodDate latestPeriod by tolerance allowExact strictBefore how tieBreak suffix",
+  "3 asOf publishedAt periodDate latestPeriod recordedAt recordedAsOf vintagePolicy by tolerance allowExact strictBefore how tieBreak suffix",
   <
     L extends AnyFrame,
     R extends AnyFrame,
@@ -659,6 +725,11 @@ export const vintageAsOf: <
       fail("E-TYPE", "macro.vintageAsOf() cannot combine strictBefore: true with allowExact: true.");
     }
     const allowExact = strictBefore ? false : (opts.allowExact ?? true);
+
+    if (opts.vintagePolicy !== undefined && opts.vintagePolicy !== "strict" && opts.vintagePolicy !== "allowBackfill") {
+      fail("E-TYPE", `macro.vintageAsOf({ vintagePolicy }) must be "strict" or "allowBackfill", got ${JSON.stringify(opts.vintagePolicy)}.`);
+    }
+    const vintagePolicy = opts.vintagePolicy ?? "strict";
 
     if (opts.latestPeriod !== undefined && typeof opts.latestPeriod !== "boolean") {
       fail("E-TYPE", `macro.vintageAsOf({ latestPeriod }) must be a boolean, got ${String(opts.latestPeriod)}.`);
@@ -715,23 +786,87 @@ export const vintageAsOf: <
 
     let rightFrame = macroSeries.untyped();
     const rightRoles = safeRoles(rightFrame);
+    const rightAnnotatedRec =
+      rightRoles?.roles.recordedAt !== undefined && !rightRoles.inferred.includes("recordedAt")
+        ? rightRoles.roles.recordedAt.column
+        : undefined;
+    const recRightCol =
+      opts.recordedAt !== undefined
+        ? ident(opts.recordedAt)
+        : rightAnnotatedRec;
+    if (opts.recordedAt !== undefined) {
+      requireCol(macroSeries, recRightCol!, { caller: "macro.vintageAsOf", label: "recordedAt" });
+    }
+    if (opts.recordedAsOf !== undefined && recRightCol === undefined) {
+      fail("E-TYPE", "macro.vintageAsOf({ recordedAsOf }) requires a recordedAt column on macroSeries (via option or annotated recordedAt role).");
+    }
+
     if (rightRoles !== undefined) {
       const rightHasAnnotatedKnownAt =
         rightRoles.roles.knownAt !== undefined && !rightRoles.inferred.includes("knownAt");
-      if (!rightHasAnnotatedKnownAt) {
+      const needRecRole = recRightCol !== undefined && rightAnnotatedRec !== recRightCol;
+      if (!rightHasAnnotatedKnownAt || needRecRole) {
         rightFrame = withOptionalRoles(rightFrame, {
-          knownAt: Object.freeze({ column: publishedAtCol }),
-          ...(rightRoles.roles.eventTime === undefined || rightRoles.inferred.includes("eventTime")
-            ? { eventTime: publishedAtCol }
+          ...(!rightHasAnnotatedKnownAt
+            ? {
+                knownAt: Object.freeze({ column: publishedAtCol }),
+                ...(rightRoles.roles.eventTime === undefined || rightRoles.inferred.includes("eventTime")
+                  ? { eventTime: publishedAtCol }
+                  : {}),
+                assumptions: Object.freeze([
+                  "macro.vintageAsOf: auto-annotated knownAt on unannotated macroSeries table",
+                ]),
+              }
             : {}),
-          assumptions: Object.freeze([
-            "macro.vintageAsOf: auto-annotated knownAt on unannotated macroSeries table",
-          ]),
+          ...(needRecRole ? { recordedAt: Object.freeze({ column: recRightCol! }) } : {}),
         }).untyped();
       }
     }
 
+    let asofRecordedAt:
+      | { readonly left: string; readonly right: string; readonly allowExact: boolean }
+      | { readonly right: string; readonly cutoff: unknown; readonly allowExact: boolean }
+      | undefined;
+    let staticRecCutoff: unknown;
+
+    if (recRightCol !== undefined && vintagePolicy === "strict") {
+      if (opts.recordedAsOf !== undefined) {
+        if (typeof opts.recordedAsOf === "string") {
+          const recLeftCol = ident(opts.recordedAsOf);
+          requireCol(base, recLeftCol, { caller: "macro.vintageAsOf", label: "recordedAsOf" });
+          const leftAnnotatedRec =
+            leftRoles?.roles.recordedAt !== undefined && !leftRoles.inferred.includes("recordedAt")
+              ? leftRoles.roles.recordedAt.column
+              : undefined;
+          if (leftAnnotatedRec === undefined) {
+            leftFrame = withOptionalRoles(leftFrame, { recordedAt: Object.freeze({ column: recLeftCol }) }).untyped();
+          }
+          asofRecordedAt = { left: recLeftCol, right: recRightCol, allowExact };
+        } else {
+          staticRecCutoff = opts.recordedAsOf;
+          asofRecordedAt = { right: recRightCol, cutoff: opts.recordedAsOf, allowExact };
+        }
+      } else if (opts.recordedAt !== undefined || leftRoles?.roles.recordedAt !== undefined) {
+        const recLeftCol =
+          leftRoles?.roles.recordedAt !== undefined && !leftRoles.inferred.includes("recordedAt")
+            ? leftRoles.roles.recordedAt.column
+            : asOfCol;
+        asofRecordedAt = { left: recLeftCol, right: recRightCol, allowExact };
+      }
+    }
+
     if (useLatestPeriod && periodDateCol !== null) {
+      // When a static recordedAsOf cutoff is active, filter rightFrame before computing the latestPeriod frontier
+      // so post-cutoff backfilled vintages cannot distort cumMax(periodDate).
+      if (staticRecCutoff !== undefined && recRightCol !== undefined) {
+        rightFrame = rightFrame
+          .filter((r) =>
+            allowExact
+              ? r[recRightCol]!.le(staticRecCutoff as never)
+              : r[recRightCol]!.lt(staticRecCutoff as never),
+          )
+          .untyped();
+      }
       const rRolesNow = safeRoles(rightFrame);
       if (rRolesNow !== undefined) {
         const existingEntities = rRolesNow.roles.entityKeys;
@@ -783,7 +918,7 @@ export const vintageAsOf: <
         .untyped();
     }
 
-    return leftFrame
+    let joined = leftFrame
       .asofJoin(rightFrame, {
         ...(byList.length > 0 ? { on: byList as never } : {}),
         time: [asOfCol, publishedAtCol] as never,
@@ -791,22 +926,35 @@ export const vintageAsOf: <
         how,
         allowExact,
         tieBreak: tieBreak as never,
+        ...(asofRecordedAt !== undefined ? { recordedAt: asofRecordedAt as never } : {}),
         ...(opts.tolerance !== undefined ? { tolerance: opts.tolerance } : {}),
         ...(opts.suffix !== undefined ? { suffix: opts.suffix } : {}),
       })
-      .typed<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>>();
+      .untyped();
+
+    if (recRightCol !== undefined && vintagePolicy === "allowBackfill") {
+      joined = withOptionalRoles(joined, {
+        assumptions: Object.freeze([
+          "macro.vintageAsOf: vintagePolicy=allowBackfill permits historical backfills with later recordedAt",
+        ]),
+      }).untyped();
+    }
+
+    return joined.typed<VintageAsOfSchema<SchemaOfFrame<L>, SchemaOfFrame<R>, By, How, RS>>();
   },
 );
 
 /**
  * Role preset for FRED/ALFRED-style bitemporal vintage tables: sets `eventTime` and `knownAt` to `publishedAt`
- * (default `"published_at"`), `entityKeys` (default `["series_id"]`), and `uniqueOrder` (default `true`).
+ * (default `"published_at"`), optional `recordedAt` (`#512`), `entityKeys` (default `["series_id"]`), and
+ * `uniqueOrder` (default `true`).
  */
 export const vintageRoles: (opts?: VintageRolesOptions) => ScopedRoles<never> = /* @__PURE__ */ takes(
   "macro.vintageRoles",
-  "1 publishedAt entityKeys uniqueOrder value unit",
+  "1 publishedAt recordedAt entityKeys uniqueOrder value unit",
   (opts: VintageRolesOptions = {}): ScopedRoles<never> => {
     const publishedAt = ident(opts.publishedAt ?? "published_at");
+    const recordedAt = opts.recordedAt !== undefined ? ident(opts.recordedAt) : undefined;
     const entityKeys = opts.entityKeys !== undefined ? byListOf(opts.entityKeys) : ["series_id"];
     if (entityKeys.length === 0) fail("E-TYPE", "macro.vintageRoles({ entityKeys }) must be non-empty when provided.");
     const uniqueOrder = opts.uniqueOrder ?? true;
@@ -826,6 +974,7 @@ export const vintageRoles: (opts?: VintageRolesOptions) => ScopedRoles<never> = 
     return Object.freeze({
       eventTime: publishedAt,
       knownAt: Object.freeze({ column: publishedAt }),
+      ...(recordedAt !== undefined ? { recordedAt: Object.freeze({ column: recordedAt }) } : {}),
       entityKeys: Object.freeze(entityKeys),
       ...(uniqueOrder ? { uniqueOrder: true as const } : {}),
       ...(measures.length > 0 ? { measures: Object.freeze(measures) } : {}),
@@ -839,14 +988,16 @@ export const vintageRoles: (opts?: VintageRolesOptions) => ScopedRoles<never> = 
  * - `flows` -> `additive` (summed across periods and entities)
  * - `ratios` -> `ratio` (`rollup()` recomputes `sum(numerator) / sum(denominator)`)
  * - `nonAdditive` -> `nonAdditive`
+ * - `recordedAt` -> optional dual-clock system-recording timestamp (`#512`)
  * - `currencyColumn` -> enforces `L12` currency safety on every declared measure.
  */
 export const balanceSheetRoles: (opts: BalanceSheetRolesOptions) => ScopedRoles<never> = /* @__PURE__ */ takes(
   "macro.balanceSheetRoles",
-  "1 eventTime entityKeys uniqueOrder stocks flows ratios nonAdditive currencyColumn currency unit",
+  "1 eventTime recordedAt entityKeys uniqueOrder stocks flows ratios nonAdditive currencyColumn currency unit",
   (opts: BalanceSheetRolesOptions): ScopedRoles<never> => {
     if (!opts || typeof opts !== "object") fail("E-TYPE", "macro.balanceSheetRoles() takes an options record.");
     const eventTime = ident(opts.eventTime ?? "date");
+    const recordedAt = opts.recordedAt !== undefined ? ident(opts.recordedAt) : undefined;
     const entityKeys = opts.entityKeys !== undefined ? byListOf(opts.entityKeys) : ["entity"];
     if (entityKeys.length === 0) fail("E-TYPE", "macro.balanceSheetRoles({ entityKeys }) must contain at least one column.");
     const uniqueOrder = opts.uniqueOrder ?? true;
@@ -925,10 +1076,90 @@ export const balanceSheetRoles: (opts: BalanceSheetRolesOptions) => ScopedRoles<
 
     return Object.freeze({
       eventTime,
+      ...(recordedAt !== undefined ? { recordedAt: Object.freeze({ column: recordedAt }) } : {}),
       entityKeys: Object.freeze(entityKeys),
       ...(uniqueOrder ? { uniqueOrder: true as const } : {}),
       ...(measures.length > 0 ? { measures: Object.freeze(measures) } : {}),
     });
+  },
+);
+
+/**
+ * Calendar period-end snapshot helper leveraging `#510` (`lastDayOfMonth`, `isEndOfMonth`, `addMonths`, `startOfQuarter`):
+ * aligns daily or irregular observations to month-end (`period: "month"`, default) or quarter-end (`period: "quarter"`)
+ * calendar dates emitted as `as` (default `"period_end"`).
+ * - `mode: "last"` (default): selects the latest observation per `(by..., period_end)` via `latestBy` (handles trading calendars).
+ * - `mode: "exact"`: filters strictly to rows falling on the exact calendar period-end date.
+ */
+export const periodEndSnapshot: <
+  S extends Schema = DynamicSchema,
+  const As extends string = "period_end",
+>(
+  opts?: PeriodEndSnapshotOptions<S, As>,
+) => FrameFn<S, PeriodEndSnapshotSchema<S, As>> = /* @__PURE__ */ takes(
+  "macro.periodEndSnapshot",
+  "1 time period mode by tz as tieBreak",
+  <
+    S extends Schema = DynamicSchema,
+    const As extends string = "period_end",
+  >(
+    opts: PeriodEndSnapshotOptions<S, As> = {},
+  ): FrameFn<S, PeriodEndSnapshotSchema<S, As>> => {
+    const period = opts.period ?? "month";
+    if (period !== "month" && period !== "quarter") {
+      fail("E-TYPE", `macro.periodEndSnapshot({ period }) must be "month" or "quarter", got ${JSON.stringify(period)}.`);
+    }
+    const mode = opts.mode ?? "last";
+    if (mode !== "last" && mode !== "exact") {
+      fail("E-TYPE", `macro.periodEndSnapshot({ mode }) must be "last" or "exact", got ${JSON.stringify(mode)}.`);
+    }
+    const tz = requireTz(opts.tz, "macro.periodEndSnapshot");
+    const outCol = ident(opts.as ?? "period_end");
+    const byList = byListOf(opts.by);
+    const tieBreakList = byListOf(opts.tieBreak);
+
+    return ((frame: Frame<S>) => {
+      requireFrame(frame, "macro.periodEndSnapshot");
+      const timeCol = resolveTimeCol(frame, opts.time as string | undefined, "date");
+      const timeRt = requireTemporalCol(frame, timeCol, "macro.periodEndSnapshot", "time");
+      for (const c of byList) requireCol(frame, c, { caller: "macro.periodEndSnapshot", label: "by" });
+      for (const c of tieBreakList) requireCol(frame, c, { caller: "macro.periodEndSnapshot", label: "tieBreak" });
+
+      let cur = frame
+        .untyped()
+        .filter((r) => r[timeCol]!.notNull())
+        .untyped();
+
+      if (mode === "exact") {
+        cur = cur
+          .filter((r) => isPeriodEndExpr(r[timeCol]!, period, timeRt, tz))
+          .untyped()
+          .assign((r) => ({
+            [outCol]: periodEndDateExpr(r[timeCol]!, period, timeRt, tz),
+          }))
+          .untyped();
+        const sortCols = [...byList, outCol, ...(timeCol !== outCol ? [timeCol] : [])].map((c) => asc(c));
+        return sortBySpecs(cur, sortCols).typed<PeriodEndSnapshotSchema<S, As>>();
+      }
+
+      const withPeriod = cur
+        .assign((r) => ({
+          [outCol]: periodEndDateExpr(r[timeCol]!, period, timeRt, tz),
+        }))
+        .untyped();
+
+      const keyCols = [...byList.filter((c) => c !== outCol), outCol];
+      const orderCols = [asc(timeCol), ...tieBreakList.filter((c) => c !== timeCol).map((c) => asc(c))];
+      const picked = withPeriod.latestBy({ key: keyCols as never, orderBy: orderCols as never }).untyped();
+
+      const roled = withOptionalRoles(picked, {
+        eventTime: outCol,
+        ...(byList.length > 0 ? { entityKeys: Object.freeze([...byList]) } : {}),
+        uniqueKeys: true as const,
+      }).untyped();
+
+      return sortBySpecs(roled, keyCols.map((c) => asc(c))).typed<PeriodEndSnapshotSchema<S, As>>();
+    }) as FrameFn<S, PeriodEndSnapshotSchema<S, As>>;
   },
 );
 
@@ -1037,7 +1268,7 @@ export const macroSurprise: <
           .untyped();
       }
 
-      return withSurprise
+      const out = withSurprise
         .assign((r) => ({
           [sMean]: r[surpriseCol]!.cast(t.Float64).mean().roll(rollOpts as never),
           [sStd]: r[surpriseCol]!.cast(t.Float64).std({ ddof }).roll(rollOpts as never),
@@ -1054,7 +1285,14 @@ export const macroSurprise: <
         })
         .untyped()
         .drop(sMean as never, sStd as never)
-        .typed<MacroSurpriseSchema<S, Prefix>>();
+        .untyped();
+
+      return withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze([surpriseCol, nonAdditiveRole("Macro release surprise cannot be summed or averaged across releases.")] as const),
+          Object.freeze([zCol, nonAdditiveRole("Macro surprise z-score cannot be summed or averaged across releases.")] as const),
+        ]),
+      }).typed<MacroSurpriseSchema<S, Prefix>>();
     }) as FrameFn<S, MacroSurpriseSchema<S, Prefix>>;
   },
 );
@@ -1172,7 +1410,7 @@ export const regimeAttribution: <
       if (dropNull) {
         u = u.filter((r) => r[regimeCol]!.notNull().and(r[retCol]!.notNull())).untyped();
       }
-      return u
+      const out = u
         .groupBy(groupKeys as never)
         .agg((r) => {
           const ret = r[retCol]!.cast(t.Float64);
@@ -1227,7 +1465,18 @@ export const regimeAttribution: <
         })
         .untyped()
         .drop(sMean as never, sStd as never, sHit as never, sLogMean as never, sBadLog as never)
-        .typed<RegimeAttributionSchema<S, Regime, By, Prefix>>();
+        .untyped();
+
+      return withOptionalRoles(out, {
+        measures: Object.freeze([
+          Object.freeze([obsCol, additiveRole()] as const),
+          Object.freeze([hitCol, nonAdditiveRole("Regime hit rate cannot be summed or averaged across regimes.")] as const),
+          Object.freeze([annRetCol, nonAdditiveRole("Annualized regime return cannot be summed or averaged across regimes.")] as const),
+          Object.freeze([cagrCol, nonAdditiveRole("Regime CAGR cannot be summed or averaged across regimes.")] as const),
+          Object.freeze([annVolCol, nonAdditiveRole("Annualized regime volatility cannot be summed or averaged across regimes.")] as const),
+          Object.freeze([sharpeCol, nonAdditiveRole("Regime Sharpe ratio cannot be summed or averaged across regimes.")] as const),
+        ]),
+      }).typed<RegimeAttributionSchema<S, Regime, By, Prefix>>();
     }) as FrameFn<S, RegimeAttributionSchema<S, Regime, By, Prefix>>;
   },
 );
@@ -1439,11 +1688,24 @@ export const maturityWall: <
             })
             .untyped();
 
-      return (
+      const out = (
         refiCol !== undefined
           ? withMetrics.drop(sPcSum as never, sTotal as never, sRefiPc as never)
           : withMetrics.drop(sPcSum as never, sTotal as never)
-      ).typed<MaturityWallSchema<S, Bucket, P, By, RefiRate>>();
+      ).untyped();
+
+      const wallMeasures: (readonly [string, Measure])[] = [
+        Object.freeze(["maturing_principal", additiveRole()] as const),
+        Object.freeze(["share_of_total", nonAdditiveRole("Maturity bucket share of total cannot be summed or averaged across groups.")] as const),
+        Object.freeze(["weighted_avg_coupon", nonAdditiveRole("Weighted average coupon cannot be summed or averaged across buckets without principal weighting.")] as const),
+      ];
+      if (hasRefi) {
+        wallMeasures.push(Object.freeze(["rate_reset_shock", additiveRole()] as const));
+      }
+
+      return withOptionalRoles(out, {
+        measures: Object.freeze(wallMeasures),
+      }).typed<MaturityWallSchema<S, Bucket, P, By, RefiRate>>();
     }) as FrameFn<S, MaturityWallSchema<S, Bucket, P, By, RefiRate>>;
   },
 );
@@ -2034,7 +2296,10 @@ export const convertCurrency: <
     }
 
     return withOptionalRoles(joined.drop(...(dropCols as never[])).untyped(), {
-      measures: Object.freeze([Object.freeze([outCol, transitionedMeasure] as const)]),
+      measures: Object.freeze([
+        Object.freeze([outCol, transitionedMeasure] as const),
+        Object.freeze([fxOutCol, nonAdditiveRole("FX exchange rate cannot be summed or averaged across positions or periods.")] as const),
+      ]),
     }).typed<
         ConvertCurrencySchema<
           SchemaOfFrame<L>,
@@ -2053,6 +2318,7 @@ export const macro: MacroNamespace = /* @__PURE__ */ Object.freeze({
   vintageAsOf,
   vintageRoles,
   balanceSheetRoles,
+  periodEndSnapshot,
   macroSurprise,
   macroQuadrant,
   regimeAttribution,
