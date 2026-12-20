@@ -296,7 +296,7 @@ test("§5.2, S5 [property]: on generated tables, limitBy() across single/multi b
   console.log(`V1 limitBys compared: ${limitBys.length} of ${CASES}; ${JSON.stringify(held)}`);
 });
 
-test("S8, S10, §5.2 [fixture]: interpret() matches expected semantics for non-scalar Array/Map/Tuple/JSON outer joins, unionByName(), dedup(), and qualify() (#533, decision 0178)", () => {
+test("S8, S10 [fixture]: interpret() matches expected semantics for non-scalar Array/Map/Tuple/JSON outer joins, unionByName(), dedup(), and qualify() (#533, decision 0178)", () => {
   const ts1 = String(Date.parse("2026-01-01T00:05:00.000Z"));
   const ts0 = String(Date.parse("2026-01-01T00:04:00.000Z"));
   const tsOld = String(Date.parse("2026-01-01T00:01:00.000Z"));

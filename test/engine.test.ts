@@ -8555,7 +8555,7 @@ test("§8.1, §13, S15 [fixture]: unbrand() suppresses A-SCHEME-MISMATCH with ze
   }
 });
 
-test("S8, S10, §5.2, L9 [fixture]: non-scalar Array/Map/Tuple/JSON outer joins (left/full/asof), unionByName(), dedup(), and qualify() match across join_use_nulls=0/1 and JIT (#533, decision 0178)", async () => {
+test("S8, S10, L9 [fixture]: non-scalar Array/Map/Tuple/JSON outer joins (left/full/asof), unionByName(), dedup(), and qualify() match across join_use_nulls=0/1 and JIT (#533, decision 0178)", async () => {
   const dbName = "ergonomics_533_live";
   db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
   db.exec(`CREATE DATABASE ${dbName}`);

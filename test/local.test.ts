@@ -4400,7 +4400,7 @@ test("§8.1, S19, L3, L5 [fixture]: toLocal().unbrand() matches ClickHouse and r
   }
 });
 
-test("S8, S10, §5.2, §5.7 [fixture]: toLocal() matches ClickHouse for non-scalar JSON/Array/Map/Tuple outer joins, unionByName(), dedup(), and qualify() (#533, decision 0178)", async () => {
+test("S8, S10 [fixture]: toLocal() matches ClickHouse for non-scalar JSON/Array/Map/Tuple outer joins, unionByName(), dedup(), and qualify() (#533, decision 0178)", async () => {
   db.exec("DROP TABLE IF EXISTS default.loc533_l");
   db.exec("DROP TABLE IF EXISTS default.loc533_r");
   db.exec("DROP TABLE IF EXISTS default.loc533_a");
