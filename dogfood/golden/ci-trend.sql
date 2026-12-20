@@ -4,7 +4,7 @@
 --   chdf 0.5.0
 --   scan(chdf, runs)
 --     .filter(status.eq('completed':String))
---     .assign(week_mean_s: duration_s.mean().window({ by: [workflow], frame: { closed: 'right', kind: 'time', length: 1w, on: created_at }, kind: 'roll', minPeriods: 0, support: 'joint' }), change: duration_s.sub(duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])).div(duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])))
+--     .assign(week_mean_s: duration_s.mean().roll(window: 1w, on: created_at, by: [workflow]), change: duration_s.sub(duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])).div(duration_s.shift(1, by: [workflow], orderBy: [created_at.asc(), id.asc()])))
 --     .select(id: id, workflow: workflow, created_at: created_at, duration_s: duration_s, week_mean_s: week_mean_s, change: change)
 --     .sortBy(workflow.asc(), created_at.asc(), id.asc())
 -- plan 96151975cf09b0e49aab51e1f579ffa2

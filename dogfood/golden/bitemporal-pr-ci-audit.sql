@@ -4,10 +4,10 @@
 --   chdf 0.5.0
 --   scan(chdf, pulls)
 --     .filter(updated_at.cast(Nullable(DateTime64(3, 'UTC'))).le(now()))
---     .withRoles({ eventTime: 'updated_at', knownAt: { column: 'updated_at' }, recordedAt: { column: 'updated_at' } })
+--     .withRoles(eventTime: 'updated_at', knownAt: { column: 'updated_at' }, recordedAt: { column: 'updated_at' })
 --     .latestBy(key: [number], orderBy: [updated_at.asc(), number.asc()])
---     .asofJoin(scan(chdf, runs).filter(status.eq('completed':String)).withRoles({ eventTime: 'created_at', knownAt: { column: 'created_at' }, recordedAt: { column: 'created_at' } }), on: ['head_sha'], allowExact: true, direction: 'backward', how: 'left', recordedAt: { allowExact: true, left: 'updated_at', right: 'created_at' }, suffix: '_run', tieBreak: [id@right.asc()], time: ['updated_at', 'created_at'], tolerance: null, validate: null)
---     .expect([{ atLeast: 'proved', law: { granularity: 'time', kind: 'causal' } }])
+--     .asofJoin(scan(chdf, runs).filter(status.eq('completed':String)).withRoles(eventTime: 'created_at', knownAt: { column: 'created_at' }, recordedAt: { column: 'created_at' }), on: ['head_sha'], allowExact: true, direction: 'backward', how: 'left', recordedAt: { allowExact: true, left: 'updated_at', right: 'created_at' }, suffix: '_run', tieBreak: [id@right.asc()], time: ['updated_at', 'created_at'], tolerance: null, validate: null)
+--     .expect(law.causal('time'))
 --     .select(number: number, state: state, created_at: created_at, updated_at: updated_at, id: id, workflow: workflow, conclusion: conclusion)
 --     .sortBy(number.asc())
 -- plan d78f870007d50cc09d6b695ae3e26c57

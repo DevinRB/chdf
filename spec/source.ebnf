@@ -31,10 +31,12 @@ step           = "filter", ws, values
                | "limitBy", ws, "(", ws, value, ws, ",", ws, "by", ws, ":", ws, value, [ ws, ",", ws, "offset", ws, ":", ws, value ], ws, ")"
                | "latestBy", ws, named
                | "explode", ws, "(", ws, name, { ws, ",", ws, option }, ws, ")"
-               | ( "withRoles" | "expect" ), ws, one
+               | "withRoles", ws, "(", ws, ( option, { ws, ",", ws, option } | value ), ws, ")"
+               | "expect", ws, "(", ws, ( lawcall, { ws, ",", ws, lawcall } | list ), ws, ")"
                | "union", ws, "(", ws, [ plan, { ws, ",", ws, plan } ], ws, ")"
                | "unionByName", ws, "(", ws, plan, { ws, ",", ws, plan }, [ ws, ",", ws, "allowMissing", ws, ":", ws, ( "true" | "false" ) ], ws, ")"
                | ( "join" | "asofJoin" ), ws, "(", ws, plan, { ws, ",", ws, option }, ws, ")" ;
+lawcall        = "law", ws, ".", ws, ( "unique" | "notNull" | "causal" | "between" | "matches" | "in" ), ws, arguments, [ ws, ".", ws, ( "check" | "assume" ), ws, none ] ;
 (* A grouping is finished by agg: a bucket, keys, and dropping the NULL keys, in that order as toSource writes them. *)
 grouping       = ( "resample", ws, named | "groupBy", ws, named | dropnull ),
                  { ws, ".", ws, ( "groupBy", ws, named | dropnull ) }, ws, ".", ws, "agg", ws, named ;
@@ -94,6 +96,7 @@ method         = binary, ws, one
                | reduction, ws, arguments, reduced
                | "isIn", ws, values
                | ( "at" | "window" ), ws, one
+               | ( "over" | "cum" | "roll" ), ws, named
                | ( "decimalDiv" | "shift" ), ws, "(", ws, value, { ws, ",", ws, option }, ws, ")"
                | ( "cast" | "as" ), ws, "(", ws, type, ws, ")"
                | builtin, ws, arguments ;
@@ -104,7 +107,7 @@ reduction      = "count" | "sum" | "mean" | "min" | "max" | "nunique" | "quantil
                | "wavg" | "first" | "last" | "argMax" | "argMin" | "ewm" | "groupArray" | "groupUniqArray" | "stringAgg" | "any" | "anyLast" ;
 (* A reduction, and only a reduction, takes the rows it reads and whether it reads each value once. *)
 reduced        = { ws, ".", ws, ( "where", ws, one | "distinct", ws, none ) } ;
-builtin        = ( "str" | "dt" | "arr" | "bytes" ), ws, ".", ws, word | "jsonPath" | "tupleAt" | "keys" | "plus" | "minus" | "lastDayOfMonth" | "isEndOfMonth" | "addMonths" | "addDays" | "startOfQuarter" | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfQuarter" | "endOfYear" | "addYears" | "addWeeks" | "round" | "floor" | "ceil" | "sign" | "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc" | "coalesce" | "greatest" | "least" | "unbrand" ;
+builtin        = ( "str" | "dt" | "arr" | "bytes" | "map" ), ws, ".", ws, word | "jsonPath" | "jsonHas" | "jsonKeys" | "tupleAt" | "tupleField" | "keys" | "plus" | "minus" | "lastDayOfMonth" | "isEndOfMonth" | "addMonths" | "addDays" | "startOfQuarter" | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfQuarter" | "endOfYear" | "addYears" | "addWeeks" | "round" | "floor" | "ceil" | "sign" | "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc" | "coalesce" | "greatest" | "least" | "nullIf" | "clamp" | "unbrand" ;
 one            = "(", ws, value, ws, ")" ;
 none           = "(", ws, ")" ;
 

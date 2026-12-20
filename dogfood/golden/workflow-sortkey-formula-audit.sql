@@ -1,0 +1,31 @@
+-- workflow-sortkey-formula-audit: Per workflow on commits tied to closing PRs, what is the preferred conclusion (push first, newest run, highest id), fastest success id, filtered counts, distinct duration sum, formula tier, and workflow rank?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .join(scan(chdf, pulls).filter(closes.isNull().not()).expect(law.notNull('closes')).select(head_sha: head_sha), on: ['head_sha'], how: 'semi')
+--     .filter(duration_s.ge(0:UInt32).and(duration_s.le(86400:UInt32)).and(conclusion.isIn('success':String, 'failure':String, 'cancelled':String)))
+--     .groupBy(workflow: workflow).agg(preferred_conclusion: conclusion.argMax(orderBy: [event.eq('push':String).desc(), created_at.desc(), id.desc()]), fastest_success_id: id.argMin(orderBy: [duration_s.asc(), id.asc()]).where(conclusion.eq('success':String)), ok_runs: count().where(conclusion.eq('success':String)), distinct_dur: duration_s.sum().distinct(), tier: case([duration_s.sum().gt(600:UInt64), 'heavy':String], [duration_s.sum().gt(60:UInt64), 'medium':String], else: 'fast':String), has_fail: case([count().where(conclusion.eq('failure':String)).gt(0:UInt64), 'yes':String], else: 'no':String))
+--     .assign(rn: rowNumber(orderBy: [workflow.asc()]).over())
+--     .sortBy(workflow.asc())
+-- plan ab797382860e892a870b1ce6583a0d15
+SELECT _chdf_6.`_chdf_b0` AS `workflow`, _chdf_6.`_chdf_b1` AS `preferred_conclusion`, _chdf_6.`_chdf_b2` AS `fastest_success_id`, _chdf_6.`_chdf_b3` AS `ok_runs`, _chdf_6.`_chdf_b4` AS `distinct_dur`, _chdf_6.`_chdf_b5` AS `tier`, _chdf_6.`_chdf_b6` AS `has_fail`, _chdf_6.`_chdf_b7` AS `rn` FROM (SELECT _chdf_5.`_chdf_a0` AS `_chdf_b0`, _chdf_5.`_chdf_a1` AS `_chdf_b1`, _chdf_5.`_chdf_a2` AS `_chdf_b2`, _chdf_5.`_chdf_a3` AS `_chdf_b3`, _chdf_5.`_chdf_a4` AS `_chdf_b4`, _chdf_5.`_chdf_a5` AS `_chdf_b5`, _chdf_5.`_chdf_a6` AS `_chdf_b6`, row_number() OVER (ORDER BY _chdf_5.`_chdf_a0` ASC NULLS LAST) AS `_chdf_b7` FROM (SELECT _chdf_2.`_chdf_l1` AS `_chdf_a0`, argMinOrNull(_chdf_2.`_chdf_l3`, tuple((_chdf_2.`_chdf_l2` = {_chdf_p6:String}), _chdf_2.`_chdf_l4`, _chdf_2.`_chdf_l0`)) AS `_chdf_a1`, argMinOrNullIf(_chdf_2.`_chdf_l0`, tuple(_chdf_2.`_chdf_l5`, _chdf_2.`_chdf_l0`), (_chdf_2.`_chdf_l3` = {_chdf_p3:String})) AS `_chdf_a2`, countIf((_chdf_2.`_chdf_l3` = {_chdf_p3:String})) AS `_chdf_a3`, ifNull(sumDistinct(_chdf_2.`_chdf_l5`), 0) AS `_chdf_a4`, multiIf((ifNull(sum(_chdf_2.`_chdf_l5`), 0) > {_chdf_p7:UInt64}), {_chdf_p8:String}, (ifNull(sum(_chdf_2.`_chdf_l5`), 0) > {_chdf_p9:UInt64}), {_chdf_p10:String}, {_chdf_p11:String}) AS `_chdf_a5`, multiIf((countIf((_chdf_2.`_chdf_l3` = {_chdf_p4:String})) > {_chdf_p12:UInt64}), {_chdf_p13:String}, {_chdf_p14:String}) AS `_chdf_a6` FROM (SELECT _chdf_0.`id` AS `_chdf_l0`, _chdf_0.`workflow` AS `_chdf_l1`, _chdf_0.`event` AS `_chdf_l2`, _chdf_0.`conclusion` AS `_chdf_l3`, _chdf_0.`created_at` AS `_chdf_l4`, _chdf_0.`duration_s` AS `_chdf_l5`, _chdf_0.`head_sha` AS `_chdf_l6` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) AND (((_chdf_0.`duration_s` >= {_chdf_p1:UInt32}) AND (_chdf_0.`duration_s` <= {_chdf_p2:UInt32})) AND (_chdf_0.`conclusion` IN ({_chdf_p3:String}, {_chdf_p4:String}, {_chdf_p5:String})))) AS _chdf_2 ALL INNER JOIN (SELECT DISTINCT _chdf_1.`head_sha` AS `_chdf_r0` FROM `chdf`.`pulls` AS _chdf_1 WHERE (NOT (_chdf_1.`closes` IS NULL))) AS _chdf_3 ON (_chdf_2.`_chdf_l6` = _chdf_3.`_chdf_r0`) GROUP BY _chdf_2.`_chdf_l1`) AS _chdf_5) AS _chdf_6 ORDER BY _chdf_6.`_chdf_b0` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 UInt32 = "0"
+-- _chdf_p2 UInt32 = "86400"
+-- _chdf_p3 String = "success"
+-- _chdf_p4 String = "failure"
+-- _chdf_p5 String = "cancelled"
+-- _chdf_p6 String = "push"
+-- _chdf_p7 UInt64 = "600"
+-- _chdf_p8 String = "heavy"
+-- _chdf_p9 UInt64 = "60"
+-- _chdf_p10 String = "medium"
+-- _chdf_p11 String = "fast"
+-- _chdf_p12 UInt64 = "0"
+-- _chdf_p13 String = "yes"
+-- _chdf_p14 String = "no"
+-- on the fixture:
+--   workflow	preferred_conclusion	fastest_success_id	ok_runs	distinct_dur	tier	has_fail	rn
+--   ci	success	111	1	49	fast	no	1

@@ -118,6 +118,8 @@ export interface JsonSchemaObject {
   readonly maxItems?: number;
   readonly minimum?: number;
   readonly maximum?: number;
+  readonly minLength?: number;
+  readonly maxLength?: number;
   readonly pattern?: string;
   readonly format?: string;
   readonly enum?: readonly unknown[];
@@ -1430,6 +1432,21 @@ function applyParamDomain(itemDtype: ChDtype, baseSchema: JsonSchema, domain: Do
       schema = { ...schema, anyOf: [{ ...inner, pattern: regex }, ...schema.anyOf.slice(1)] };
     } else {
       schema = { ...schema, pattern: regex };
+    }
+  }
+
+  if (domain.length && scalarDtype.kind === "string") {
+    const lenExtra: { readonly minLength?: number; readonly maxLength?: number } = {
+      ...(domain.length.min !== undefined ? { minLength: domain.length.min } : {}),
+      ...(domain.length.max !== undefined ? { maxLength: domain.length.max } : {}),
+    };
+    if (lenExtra.minLength !== undefined || lenExtra.maxLength !== undefined) {
+      if (isNullable && schema.anyOf && schema.anyOf.length >= 2) {
+        const inner = schema.anyOf[0]!;
+        schema = { ...schema, anyOf: [{ ...inner, ...lenExtra }, ...schema.anyOf.slice(1)] };
+      } else {
+        schema = { ...schema, ...lenExtra };
+      }
     }
   }
 

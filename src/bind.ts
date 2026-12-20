@@ -722,6 +722,23 @@ class Binder {
         }
       }
     }
+    if (domain?.length && eqOrIn && baseRt?.kind === "string") {
+      const { min, max } = domain.length;
+      const bounds = `${min ?? ""}..${max ?? ""}`;
+      for (const one of items) {
+        if (typeof one !== "string") continue;
+        const len = one.length;
+        if ((min !== undefined && len < min) || (max !== undefined && len > max)) {
+          this.#advice.push(
+            Object.freeze({
+              code: "A-VALUE-OUTSIDE",
+              message: `${JSON.stringify(one)} (length ${len}) is outside the column's declared length ${bounds} (S25).`,
+              suggestion: "Check the value length against the column's declared length, or refresh the snapshot if the data has changed.",
+            }),
+          );
+        }
+      }
+    }
   }
 
   /**
@@ -748,7 +765,7 @@ class Binder {
     if (peerObs && !base.hint && base.kind !== "enum" && base.kind !== "bool" && !this.paramObs.has(node.name)) {
       this.paramObs.set(node.name, peerObs);
     }
-    if (peerDomain && (peerDomain.range || peerDomain.pattern)) {
+    if (peerDomain && (peerDomain.range || peerDomain.pattern || peerDomain.length)) {
       let checks = this.paramDomains.get(node.name);
       if (!checks) this.paramDomains.set(node.name, (checks = []));
       if (!checks.some((c) => c.domain === peerDomain && c.op === peerOp)) checks.push({ domain: peerDomain, ...(peerOp ? { op: peerOp } : {}) });
@@ -906,11 +923,16 @@ class Binder {
         if (base.rt.kind !== "map") return fail("E-TYPE", `at needs a Map, not ${base.rt.text || base.rt.kind}.`);
         const item = base.rt.item!;
         if (!SCALAR_KIND.test(item.kind)) return notYet(`Compiling at() on Map with non-scalar value ${item.text || item.kind}`);
-        const key = this.#at(["key"], () => this.ex(node.key, c, false, base.rt.key));
-        if (base.rt.key!.kind !== "any" && key.rt.text !== base.rt.key!.text) {
-          return fail("E-TYPE", `at key must be ${base.rt.key!.text}, not ${key.rt.text || key.rt.kind}.`);
+        const keySpec = base.rt.key!;
+        if (untyped(node.key)) {
+          this.#at(["key"], () => this.#use(node.key as Param, keySpec, false, false));
+          return new Ex(node, base.grain, nullable(item), false);
         }
-        return new Ex(node, base.grain, nullable(item), false);
+        const key = this.#at(["key"], () => this.ex(node.key, c, false, keySpec));
+        if (keySpec.kind !== "any" && !comparable(keySpec, key.rt)) {
+          return fail("E-TYPE", `at() key must be comparable with ${keySpec.text}, not ${key.rt.text || key.rt.kind}.`);
+        }
+        return base.at(key);
       }
       case "dictGet": {
         const dict = resolveDictionary(node.dictionary, this.#dictionaries);
@@ -1181,7 +1203,10 @@ class Binder {
           : RANKED.test(node.kernel) ? ranking(node.kernel as "rank", order)
           : !arg ? count()
           : node.kernel === "first" || node.kernel === "last" ? arg[node.kernel](order)
-          : node.kernel === "argMax" || node.kernel === "argMin" ? arg[node.kernel](boundArgs.length === 2 ? boundArgs[1]! : boundArgs.slice(1))
+          : node.kernel === "argMax" || node.kernel === "argMin"
+            ? order
+              ? arg[node.kernel](order.orderBy)
+              : arg[node.kernel](boundArgs.length === 2 ? boundArgs[1]! : boundArgs.slice(1))
           : node.kernel === "stringAgg" ? arg.stringAgg(sep)
           : node.kernel === "ewm" ? arg.ewm({ halflife: halflife && "rows" in halflife ? { rows: halflife.rows } : `${halflife!.ns}ns`, ...order })
           : node.kernel === "quantile" ? arg.quantile(Number(p), approx ? { approx } : undefined)
@@ -1192,7 +1217,7 @@ class Binder {
           : node.kernel === "corr" || node.kernel === "wavg" ? arg[node.kernel](other)
           : (arg as unknown as Call)[node.kernel]!();
         const restricted = where ? made.where(where) : made;
-        if ((node.kernel === "first" || node.kernel === "last" || node.kernel === "ewm") && orderBy?.some((k) => k.collate !== undefined)) {
+        if ((node.kernel === "first" || node.kernel === "last" || node.kernel === "ewm" || node.kernel === "argMax" || node.kernel === "argMin") && orderBy?.some((k) => k.collate !== undefined)) {
           notYet(`Compiling ${node.kernel}() with collate in orderBy`, "ClickHouse argMax/argMin tuple ordering does not support COLLATE (S19).");
         }
         if (
@@ -3120,35 +3145,101 @@ function compileChecks(
         const colRef = `_chdf_chk.${quote(law.column)}`;
         const colRt = spec.cols?.find((c) => c.name === law.column)?.rt;
         const baseRt = colRt ? nullable(colRt, false) : undefined;
-        const boundSlot = (value: number): { readonly type: string; readonly canonical: string; readonly widen: boolean } => {
+        const isFixed = baseRt?.text.includes("FixedString(") ?? false;
+        const boundSlot = (value: number | string): { readonly type: string; readonly canonical: string; readonly colExpr: string } => {
           if (baseRt && baseRt.kind !== "any") {
+            if (isFixed) return { type: "String", canonical: String(value), colExpr: `toString(${colRef})` };
             try {
-              return { type: slotType(baseRt.text), canonical: canonical(value, baseRt) as string, widen: false };
+              const raw = baseRt.kind === "int" && typeof value === "string" ? BigInt(value) : value;
+              return { type: slotType(baseRt.text), canonical: canonical(raw, baseRt) as string, colExpr: colRef };
             } catch {
-              // Bound falls outside column type (e.g. fractional/negative bound on Int/UInt); widen comparison to Float64.
+              // Out-of-range integer bound on narrower/unsigned Int: widen to Int128 when exact, else Float64.
+              if (baseRt.kind === "int") {
+                const intText = typeof value === "string" ? value : Number.isSafeInteger(value) ? String(value) : undefined;
+                if (intText !== undefined && /^-?\d+$/.test(intText)) {
+                  const big = BigInt(intText);
+                  if (big >= -(1n << 127n) && big <= (1n << 127n) - 1n) {
+                    return { type: "Int128", canonical: intText, colExpr: `toInt128(${colRef})` };
+                  }
+                }
+              }
             }
           }
-          return { type: "Float64", canonical: String(value), widen: true };
+          if (typeof value === "string" && (!baseRt || baseRt.kind === "any" || baseRt.kind === "string")) {
+            return { type: "String", canonical: value, colExpr: colRef };
+          }
+          return { type: "Float64", canonical: String(value), colExpr: `toFloat64(${colRef})` };
         };
-        const loSpec = boundSlot(law.min);
-        const hiSpec = boundSlot(law.max);
-        const pLo = nextName();
-        const pHi = nextName();
-        const loCol = loSpec.widen ? `toFloat64(${colRef})` : colRef;
-        const hiCol = hiSpec.widen ? `toFloat64(${colRef})` : colRef;
-        const loOp = law.minExclusive ? ">" : ">=";
-        const hiOp = law.maxExclusive ? "<" : "<=";
-        const pred = `(${colRef} IS NOT NULL) AND NOT coalesce((${loCol} ${loOp} {${pLo}:${loSpec.type}} AND ${hiCol} ${hiOp} {${pHi}:${hiSpec.type}}), 0)`;
+        const conds: string[] = [];
+        const extraParams: BoundParam[] = [];
+        if (law.min !== undefined) {
+          const loSpec = boundSlot(law.min);
+          const pLo = nextName();
+          const loOp = law.minExclusive ? ">" : ">=";
+          conds.push(`${loSpec.colExpr} ${loOp} {${pLo}:${loSpec.type}}`);
+          extraParams.push(Object.freeze({ name: pLo, type: loSpec.type, value: loSpec.canonical }));
+        }
+        if (law.max !== undefined) {
+          const hiSpec = boundSlot(law.max);
+          const pHi = nextName();
+          const hiOp = law.maxExclusive ? "<" : "<=";
+          conds.push(`${hiSpec.colExpr} ${hiOp} {${pHi}:${hiSpec.type}}`);
+          extraParams.push(Object.freeze({ name: pHi, type: hiSpec.type, value: hiSpec.canonical }));
+        }
+        const pred = `(${colRef} IS NOT NULL) AND NOT coalesce((${conds.join(" AND ")}), 0)`;
         const sql = `SELECT toUInt64(count()) AS _chdf_bad FROM (SELECT 1 FROM (${sub.sql}) AS _chdf_chk WHERE ${pred} LIMIT 1) AS _chdf_rng`;
         checks.push(
           Object.freeze({
             law,
             sql,
-            params: Object.freeze([
-              ...sub.params,
-              Object.freeze({ name: pLo, type: loSpec.type, value: loSpec.canonical }),
-              Object.freeze({ name: pHi, type: hiSpec.type, value: hiSpec.canonical }),
-            ]),
+            params: Object.freeze([...sub.params, ...extraParams]),
+          }),
+        );
+      } else if (law.kind === "in") {
+        const usedNames = new Set(sub.params.map((p) => p.name));
+        let seq = 0;
+        while (usedNames.has(`_chdf_chk${seq}`)) seq++;
+        const pIn = `_chdf_chk${seq}`;
+        const colRef = `_chdf_chk.${quote(law.column)}`;
+        const colRt = spec.cols?.find((c) => c.name === law.column)?.rt;
+        const baseRt = colRt ? nullable(colRt, false) : undefined;
+        const isFixed = baseRt?.text.includes("FixedString(") ?? false;
+        const isEnum = baseRt?.kind === "enum";
+        const cmpCol = isFixed || isEnum ? `toString(${colRef})` : colRef;
+        let arrType: string;
+        let items: readonly string[];
+        if (isFixed || isEnum) {
+          arrType = "Array(String)";
+          items = law.values.map((v) => String(v));
+        } else if (baseRt && baseRt.kind !== "any") {
+          arrType = slotType(`Array(${baseRt.text})`);
+          const converted: string[] = [];
+          for (const v of law.values) {
+            try {
+              const raw = baseRt.kind === "int" && typeof v === "string" ? BigInt(v) : v;
+              converted.push(canonical(raw, baseRt) as string);
+            } catch {
+              // Value outside column's representable domain can never match any row.
+            }
+          }
+          items = baseRt.kind === "float" ? bothZeros(converted) : converted;
+        } else {
+          const allStr = law.values.every((v) => typeof v === "string");
+          const allBool = law.values.every((v) => typeof v === "boolean");
+          arrType = allStr ? "Array(String)" : allBool ? "Array(Bool)" : "Array(Float64)";
+          items = law.values.map((v) => String(v));
+        }
+        const pred = items.length === 0
+          ? `(${colRef} IS NOT NULL)`
+          : `(${colRef} IS NOT NULL) AND NOT coalesce((${cmpCol} IN {${pIn}:${arrType}}), 0)`;
+        const sql = `SELECT toUInt64(count()) AS _chdf_bad FROM (SELECT 1 FROM (${sub.sql}) AS _chdf_chk WHERE ${pred} LIMIT 1) AS _chdf_in`;
+        checks.push(
+          Object.freeze({
+            law,
+            sql,
+            params: items.length === 0
+              ? sub.params
+              : Object.freeze([...sub.params, Object.freeze({ name: pIn, type: arrType, value: Object.freeze(items) })]),
           }),
         );
       } else if (law.kind === "matches") {

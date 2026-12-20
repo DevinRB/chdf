@@ -29,7 +29,7 @@ const RESERVED = /* @__PURE__ */ new Set(["true", "false", "null", "fn", "aggFn"
 const BIN: Readonly<Record<string, string>> = { ADD: "add", SUB: "sub", MUL: "mul", DIV: "div", INT_DIV_OR_NULL: "floordiv", MOD_OR_NULL: "mod", POW: "pow", EQ: "eq", NEQ: "ne", LT: "lt", LTE: "le", GT: "gt", GTE: "ge", AND: "and", OR: "or" };
 const UN: Readonly<Record<string, string>> = { NOT: "not", IS_NULL: "isNull", NEG: "neg", ABS: "abs", IS_NAN: "isNaN", NAN_TO_NULL: "nanToNull" };
 const OP = /* @__PURE__ */ (() => Object.fromEntries([...BINARY.map((op) => [BIN[op], ["bin", op]]), ...UNARY.map((op) => [UN[op], ["unary", op]])]) as Record<string, ["bin" | "unary", string]>)();
-const NAMESPACES = /* @__PURE__ */ new Set(["str", "dt", "arr", "bytes"]);
+const NAMESPACES = /* @__PURE__ */ new Set(["str", "dt", "arr", "bytes", "map"]);
 const PLAN_KINDS = /* @__PURE__ */ new Set(["scan", "view", "inline", "rawQuery", "filter", "project", "drop", "rename", "aggregate", "distinct", "sort", "limit", "limitBy", "join", "asofJoin", "union", "latestBy", "explode", "annotate", "expect"]);
 const FIXED: readonly (readonly [string, bigint])[] = [["w", 604_800_000_000_000n], ["d", 86_400_000_000_000n], ["h", 3_600_000_000_000n], ["m", 60_000_000_000n], ["s", 1_000_000_000n], ["ms", 1_000_000n], ["us", 1000n], ["ns", 1n]];
 const NUMBER_LIKE = /^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
@@ -106,6 +106,46 @@ const options = (record: Obj, depth: number, omit: Readonly<Record<string, Json>
     .map((key) => `${WORD.test(key) ? key : quote(key)}: ${val(record[key]!, depth)}`)
     .join(", ");
 
+function printLaw(entry: Obj, d: number): string {
+  const law = entry["law"] as Obj;
+  const suffix = entry["atLeast"] === "checked" ? ".check()" : entry["atLeast"] === "assumed" ? ".assume()" : "";
+  switch (law["kind"]) {
+    case "unique":
+      return `law.unique(${(law["keys"] as string[]).map((k) => quote(k)).join(", ")})${suffix}`;
+    case "notNull":
+      return `law.notNull(${(law["columns"] as string[]).map((c) => quote(c)).join(", ")})${suffix}`;
+    case "causal":
+      return `law.causal(${args(
+        quote(law["granularity"] as string),
+        law["allowLookahead"] !== undefined ? `allowLookahead: ${val(law["allowLookahead"], d)}` : undefined,
+        law["recordedAsOf"] !== undefined ? `recordedAsOf: ${quote(law["recordedAsOf"] as string)}` : undefined,
+        law["vintagePolicy"] !== undefined ? `vintagePolicy: ${quote(law["vintagePolicy"] as string)}` : undefined,
+      )})${suffix}`;
+    case "between":
+      return law["min"] !== undefined && law["max"] !== undefined
+        ? `law.between(${args(
+            quote(law["column"] as string),
+            val(law["min"], d),
+            val(law["max"], d),
+            law["minExclusive"] ? "minExclusive: true" : undefined,
+            law["maxExclusive"] ? "maxExclusive: true" : undefined,
+          )})${suffix}`
+        : `law.between(${args(
+            quote(law["column"] as string),
+            law["min"] !== undefined ? `min: ${val(law["min"], d)}` : undefined,
+            law["max"] !== undefined ? `max: ${val(law["max"], d)}` : undefined,
+            law["minExclusive"] ? "minExclusive: true" : undefined,
+            law["maxExclusive"] ? "maxExclusive: true" : undefined,
+          )})${suffix}`;
+    case "in":
+      return `law.in(${quote(law["column"] as string)}, ${val(law["values"]!, d)})${suffix}`;
+    case "matches":
+      return `law.matches(${quote(law["column"] as string)}, ${quote(law["pattern"] as string)})${suffix}`;
+    default:
+      return fail("E-IR", `toSource() does not support law kind ${JSON.stringify(law["kind"])}.`);
+  }
+}
+
 function verb(node: Obj, depth: number): string {
   const d = depth + 1;
   switch (node["kind"]) {
@@ -124,8 +164,14 @@ function verb(node: Obj, depth: number): string {
     case "limitBy": return `.limitBy(${args(String(node["n"]), `by: ${val(node["by"]!, d)}`, node["offset"] ? `offset: ${node["offset"]}` : undefined)})`;
     case "latestBy": return `.latestBy(key: ${val(node["key"]!, d)}, orderBy: ${val(node["orderBy"]!, d)})`;
     case "explode": return `.explode(${args(name(node["column"] as string), node["as"] !== node["column"] ? `as: ${quote(node["as"] as string)}` : undefined, node["outer"] ? "outer: true" : undefined)})`;
-    case "annotate": return `.withRoles(${val(node["roles"]!, d)})`;
-    case "expect": return `.expect(${val(node["laws"]!, d)})`;
+    case "annotate": {
+      const roles = node["roles"] as Obj;
+      return Object.keys(roles).length ? `.withRoles(${options(roles, d)})` : ".withRoles({})";
+    }
+    case "expect": {
+      const laws = node["laws"] as Obj[];
+      return laws.length ? `.expect(${laws.map((one) => printLaw(one, d)).join(", ")})` : ".expect([])";
+    }
     default: return fail("E-IR", `toSource() does not support plan node kind ${JSON.stringify(node["kind"])}.`);
   }
 }
@@ -214,7 +260,32 @@ function val(value: Json, depth: number, scope: ReadonlySet<string> = new Set())
             : `${ex(receiver)}.${node["kernel"]}(${args(...(tupleBy ? [`[${rest.map((part) => ex(part)).join(", ")}]`] : rest.map((part) => ex(part))), options(node["options"] as Obj, d))})`;
       return `${made}${node["where"] !== null ? `.where(${ex(node["where"]!)})` : ""}${node["distinct"] ? ".distinct()" : ""}`;
     }
-    case "window": return `${ex(node["body"]!)}.window(${ex(node["scope"]!)})`;
+    case "window": {
+      const ws = node["scope"] as Obj;
+      const by = (ws["by"] as Json[] | undefined) ?? [];
+      const sup = ws["support"] as string | undefined;
+      const supArg = sup !== undefined && sup !== "joint" ? `support: ${quote(sup)}` : undefined;
+      const byArg = by.length ? `by: ${ex(by)}` : undefined;
+      if (ws["kind"] === "over") return `${ex(node["body"]!)}.over(${args(byArg, supArg)})`;
+      if (ws["kind"] === "cum") {
+        const orderBy = (ws["orderBy"] as Json[] | undefined) ?? [];
+        return `${ex(node["body"]!)}.cum(${args(byArg, orderBy.length ? `orderBy: ${ex(orderBy)}` : undefined, supArg)})`;
+      }
+      if (ws["kind"] === "roll") {
+        const frame = ws["frame"] as Obj;
+        const mp = ws["minPeriods"] as number | undefined;
+        const mpArg = mp !== undefined && mp !== 0 ? `minPeriods: ${mp}` : undefined;
+        if (frame["kind"] === "time") {
+          const closedArg = frame["closed"] !== undefined && frame["closed"] !== "right" ? `closed: ${quote(frame["closed"] as string)}` : undefined;
+          return `${ex(node["body"]!)}.roll(${args(`window: ${ex(frame["length"]!)}`, `on: ${ex(frame["on"]!)}`, closedArg, byArg, mpArg, supArg)})`;
+        }
+        if (frame["kind"] === "rows") {
+          const orderBy = (frame["orderBy"] as Json[] | undefined) ?? [];
+          return `${ex(node["body"]!)}.roll(${args(`rows: ${frame["n"]}`, orderBy.length ? `orderBy: ${ex(orderBy)}` : undefined, byArg, mpArg, supArg)})`;
+        }
+      }
+      return `${ex(node["body"]!)}.window(${ex(node["scope"]!)})`;
+    }
     case "shift": return `${ex(node["arg"]!)}.shift(${node["n"]}, by: ${ex(node["by"]!)}, orderBy: ${ex(node["orderBy"]!)})`;
     default: return `{ ${options(node, d)} }`;
   }
@@ -318,6 +389,82 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
   const columnName = (value: Read): string => (isObj(value) && value["kind"] === "col" && value["side"] === undefined ? (value["name"] as string) : refuse("expected a column name"));
   const plan = (value: Read): Obj => (isObj(value) && PLAN_KINDS.has(value["kind"] as string) ? (value as Obj) : refuse("expected a plan expression"));
 
+  function parseExpect(sourcePlan: Obj): Obj {
+    if (at("[")) {
+      i++;
+      const laws = positional(list("]"), "a list").map(json);
+      need(")");
+      return { kind: "expect", source: sourcePlan, laws };
+    }
+    const laws: Obj[] = [];
+    do {
+      if (word() !== "law") refuse("expected law.<kind>(...) or [...] in expect()");
+      need(".");
+      const kind = word() ?? refuse("expected a law kind after law.");
+      if (kind !== "unique" && kind !== "notNull" && kind !== "causal" && kind !== "between" && kind !== "matches" && kind !== "in") {
+        refuse(`unknown law kind ${kind}`);
+      }
+      need("(");
+      const lArgs = list(")");
+      let atLeast: "proved" | "checked" | "assumed" = "proved";
+      if (eat(".")) {
+        const mod = word() ?? refuse("expected check() or assume() after '.'");
+        if (mod === "check") atLeast = "checked";
+        else if (mod === "assume") atLeast = "assumed";
+        else refuse(`unknown expect modifier .${mod}()`);
+        need("(");
+        need(")");
+      }
+      const pos = lArgs.filter((a) => a.name === undefined).map((a) => json(a.value));
+      const namedArgs = lArgs.filter((a) => a.name !== undefined);
+      const opts = record(namedArgs, `law.${kind}`);
+      let lawObj: Obj;
+      if (kind === "unique" || kind === "notNull") {
+        const cols = pos.length === 1 && Array.isArray(pos[0]) ? pos[0] : pos;
+        lawObj = kind === "unique" ? { kind, keys: cols, ...opts } : { kind, columns: cols, ...opts };
+      } else if (kind === "causal") {
+        lawObj = {
+          kind,
+          ...(pos.length > 0 ? { granularity: pos[0]! } : {}),
+          ...(pos.length > 1 ? { __extra: pos.slice(1) } : {}),
+          ...opts,
+        };
+      } else if (kind === "between") {
+        if (pos.length === 3) {
+          lawObj = {
+            kind,
+            column: pos[0]!,
+            ...("min" in opts || "max" in opts ? { __dup: true } : { min: pos[1]!, max: pos[2]! }),
+            ...opts,
+          };
+        } else if (pos.length === 1) {
+          lawObj = { kind, column: pos[0]!, ...opts };
+        } else {
+          lawObj = { kind, ...(pos.length > 0 ? { column: pos[0]! } : {}), __args: pos, ...opts };
+        }
+      } else if (kind === "in") {
+        lawObj = {
+          kind,
+          ...(pos.length > 0 ? { column: pos[0]! } : {}),
+          ...(pos.length > 1 ? { values: pos[1]! } : {}),
+          ...(pos.length > 2 ? { __extra: pos.slice(2) } : {}),
+          ...opts,
+        };
+      } else {
+        lawObj = {
+          kind,
+          ...(pos.length > 0 ? { column: pos[0]! } : {}),
+          ...(pos.length > 1 ? { pattern: pos[1]! } : {}),
+          ...(pos.length > 2 ? { __extra: pos.slice(2) } : {}),
+          ...opts,
+        };
+      }
+      laws.push({ law: lawObj, atLeast });
+    } while (eat(","));
+    need(")");
+    return { kind: "expect", source: sourcePlan, laws };
+  }
+
   function value(scope: ReadonlySet<string> = vars): Read {
     if (++depth > limit) refuse(`source exceeds maximum nesting depth of ${limit}`);
     space();
@@ -327,7 +474,12 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
       let method = word() ?? refuse("expected a method name");
       if (NAMESPACES.has(method) && at(".")) method = `${method}.${(i++, word() ?? refuse("expected a method name"))}`;
       need("(");
-      made = method === "cast" || method === "as" ? apply(made, method, [{ value: (() => { const t = type(); need(")"); return t; })() }]) : apply(made, method, list(")"));
+      made =
+        method === "cast" || method === "as"
+          ? apply(made, method, [{ value: (() => { const t = type(); need(")"); return t; })() }])
+          : method === "expect" && isObj(made) && PLAN_KINDS.has(made["kind"] as string)
+            ? parseExpect(made)
+            : apply(made, method, list(")"));
     }
     depth--;
     return made;
@@ -365,7 +517,7 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
                   : String(el)
                 : typeof el === "boolean"
                   ? String(el)
-                  : refuse("array literal elements must be scalar values or null"),
+                  : el,
         );
         return { kind: "lit", type: litType, value: raw };
       }
@@ -539,7 +691,11 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
           const opts = record(rest, method);
           return { kind: "explode", source, column: col, as: opts["as"] === undefined ? col : opts["as"], outer: opts["outer"] === undefined ? false : opts["outer"] } as Obj;
         }
-        case "withRoles": return { kind: "annotate", source, roles: one() };
+        case "withRoles": {
+          if (given.length === 1 && given[0]!.name === undefined) return { kind: "annotate", source, roles: json(given[0]!.value) };
+          if (given.length > 0 && given.every((a) => a.name !== undefined)) return { kind: "annotate", source, roles: record(given, method) };
+          return refuse("withRoles() requires named role arguments or a single roles record");
+        }
         case "expect": return { kind: "expect", source, laws: one() };
         case "union": return { kind: "union", inputs: [source, ...positional(given, method).map(plan)] };
         case "unionByName": {
@@ -601,12 +757,37 @@ function parseSourceImpl(source: string, options: C.LoadOptions): Plan {
         return { kind: "decimalDiv", num: node, den, ...extra };
       }
       case "window": return { kind: "window", body: node, scope: one() };
+      case "over": {
+        const opts = record(given, method);
+        for (const k of Object.keys(opts)) if (k !== "by" && k !== "support") refuse(`over() does not accept ${k}:`);
+        return { kind: "window", body: node, scope: { kind: "over", by: opts["by"] ?? [], support: opts["support"] ?? "joint" } };
+      }
+      case "cum": {
+        const opts = record(given, method);
+        for (const k of Object.keys(opts)) if (k !== "by" && k !== "orderBy" && k !== "support") refuse(`cum() does not accept ${k}:`);
+        return { kind: "window", body: node, scope: { kind: "cum", by: opts["by"] ?? [], orderBy: opts["orderBy"] ?? [], support: opts["support"] ?? "joint" } };
+      }
+      case "roll": {
+        const opts = record(given, method);
+        const hasWin = "window" in opts;
+        const hasRows = "rows" in opts;
+        if (hasWin === hasRows) refuse("roll() requires exactly one of window: or rows:");
+        let frame: Obj;
+        if (hasWin) {
+          for (const k of Object.keys(opts)) if (!/^(window|on|closed|by|minPeriods|support)$/.test(k)) refuse(`roll(window:) does not accept ${k}:`);
+          frame = { kind: "time", on: opts["on"] ?? { kind: "col", name: "" }, length: opts["window"]!, closed: opts["closed"] ?? "right" };
+        } else {
+          for (const k of Object.keys(opts)) if (!/^(rows|orderBy|by|minPeriods|support)$/.test(k)) refuse(`roll(rows:) does not accept ${k}:`);
+          frame = { kind: "rows", orderBy: opts["orderBy"] ?? [], n: opts["rows"]! };
+        }
+        return { kind: "window", body: node, scope: { kind: "roll", by: opts["by"] ?? [], frame, minPeriods: opts["minPeriods"] ?? 0, support: opts["support"] ?? "joint" } };
+      }
       case "shift": {
         const [n, extra] = leading();
         return { kind: "shift", arg: node, n, ...extra };
       }
       default: {
-        if (!/^(str|dt|arr|bytes)\./.test(method) && !hasBuiltin(method)) return refuse(`unknown method ${method}`);
+        if (!/^(str|dt|arr|bytes|map)\./.test(method) && !hasBuiltin(method)) return refuse(`unknown method ${method}`);
         const positionals = given.filter((arg) => arg.name === undefined);
         return { kind: "builtin", name: method, args: [node, ...positionals.map((arg) => json(arg.value))], options: record(given.filter((arg) => arg.name !== undefined), method) };
       }

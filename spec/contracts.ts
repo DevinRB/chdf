@@ -226,10 +226,17 @@ export interface Domain {
     readonly maxExclusive?: boolean;
     readonly observed?: ObservedStamp;
   };
-  /** Regex pattern constraint (RE2 syntax, e.g. from `CHECK match(col, ...)`). */
+  /** Regex pattern constraint (RE2 syntax, e.g. from `CHECK match(col, ...)` or `startsWith(col, ...)`). */
   readonly pattern?: {
     readonly standing: "declared";
     readonly regex: string;
+    readonly sources: readonly DomainSource[];
+  };
+  /** String character/byte length bounds (e.g. from `CHECK length(col) ...`, `notEmpty(col)`, or `col != ''`). */
+  readonly length?: {
+    readonly standing: "declared";
+    readonly min?: number;
+    readonly max?: number;
     readonly sources: readonly DomainSource[];
   };
   readonly labels?: LabelSource;
@@ -712,6 +719,15 @@ export interface CausalCertificate {
 
 // ---- Laws on frames and the ledger (§8.3) -----------------------------------
 
+/** Comparable bound stored in a canonical `Law` (`between`). */
+export type LawBound = number | string;
+/** Bound value accepted by `law.between()` (`Date` and `bigint` serialize canonically to strings). */
+export type LawBetweenInput = number | bigint | string | Date;
+/** Member value stored in a canonical `law.in` IR node. */
+export type LawMember = number | string | boolean;
+/** Member value accepted by `law.in()` (`Date` and `bigint` serialize canonically to strings). */
+export type LawInInput = number | bigint | string | boolean | Date;
+
 /** A statement about a frame's result. */
 export type Law =
   | { readonly kind: "unique"; readonly keys: readonly Ident[] }
@@ -729,8 +745,8 @@ export type Law =
   | {
       readonly kind: "between";
       readonly column: Ident;
-      readonly min: number;
-      readonly max: number;
+      readonly min?: LawBound;
+      readonly max?: LawBound;
       readonly minExclusive?: boolean;
       readonly maxExclusive?: boolean;
     }
@@ -738,6 +754,11 @@ export type Law =
       readonly kind: "matches";
       readonly column: Ident;
       readonly pattern: string;
+    }
+  | {
+      readonly kind: "in";
+      readonly column: Ident;
+      readonly values: readonly LawMember[];
     };
 
 /**
@@ -873,14 +894,17 @@ export type Builtin =
   | "str.startsWith"
   | "str.endsWith"
   | "str.like"
+  | "str.ilike"
   | "str.concat"
   | "str.replace"
+  | "str.replaceOne"
   | "str.trim"
   | "str.trimLeft"
   | "str.trimRight"
   | "str.split"
   | "str.match"
   | "str.extract"
+  | "str.extractAll"
   | "str.replaceRegex"
   | "str.padLeft"
   | "str.padRight"
@@ -912,8 +936,20 @@ export type Builtin =
   | "arr.sort"
   | "arr.flatten"
   | "arr.sum"
+  | "arr.join"
+  | "arr.reverse"
+  | "arr.slice"
+  | "arr.indexOf"
+  | "arr.min"
+  | "arr.max"
+  | "map.values"
+  | "map.contains"
+  | "map.len"
   | "jsonPath"
+  | "jsonHas"
+  | "jsonKeys"
   | "tupleAt"
+  | "tupleField"
   | "keys"
   | "plus"
   | "minus"
@@ -943,6 +979,8 @@ export type Builtin =
   | "coalesce"
   | "greatest"
   | "least"
+  | "nullIf"
+  | "clamp"
   | "unbrand";
 
 /** Fixed elapsed-time or calendar unit for `dt.diff`. */
@@ -960,12 +998,16 @@ export interface BuiltinOptions {
   readonly unit?: TimeDiffUnit;
   /** `round`: decimal places (integer in [-30, 30]; omitted when 0). */
   readonly decimals?: number;
-  /** `jsonPath`: dot-separated identifier path (L8-validated). */
+  /** `jsonPath`, `jsonHas`, `jsonKeys`: dot-separated identifier path (L8-validated). */
   readonly path?: string;
   /** `jsonPath`, `dt.parse`: target ClickHouse type string (L8-validated). */
   readonly type?: TypeText;
   /** `tupleAt`: 1-based positional element index. */
   readonly index?: number;
+  /** `tupleField`: named tuple element identifier (L8-validated). */
+  readonly field?: Ident;
+  /** `arr.sort`: sort direction (`"desc"`; omitted when `"asc"`). */
+  readonly dir?: "asc" | "desc";
   /** `dt.parse`: explicit format string. */
   readonly format?: string;
 }
@@ -1336,10 +1378,14 @@ export interface TMap<MK extends ValidType = ValidType, MV extends ValidType = V
 /** ClickHouse native `JSON` semi-structured object column (decision 0139). */
 export interface TJson { readonly t: "json" }
 
-/** ClickHouse `Tuple(...)` composite column with typed positional elements (decision 0139). */
-export interface TTuple<Items extends readonly ColType[] = readonly ColType[]> {
+/** ClickHouse `Tuple(...)` composite column with typed positional and optional named elements (decisions 0139, 0179). */
+export interface TTuple<
+  Items extends readonly ColType[] = readonly ColType[],
+  Fields extends Readonly<Record<string, ColType>> = Readonly<Record<never, never>>,
+> {
   readonly t: "tuple";
   readonly items: Items;
+  readonly fields?: Fields;
 }
 
 export interface TOpaque { readonly t: "opaque" }
@@ -1662,10 +1708,19 @@ export interface TypeSpecs {
   Map<K extends ValidType, V extends ValidType>(key: TypeSpec<K, false>, value: TypeSpec<V, boolean>): TypeSpec<TMap<K, V>, false>;
   /** ClickHouse native `JSON` semi-structured object type (decision 0139). */
   readonly JSON: TypeSpec<TJson, false>;
-  /** ClickHouse `Tuple(...)` composite type with typed positional elements (decision 0139). */
+  /** ClickHouse `Tuple(...)` composite type with typed positional or named elements (decisions 0139, 0179). */
   Tuple<const Items extends readonly [TypeSpec<ValidType, boolean>, ...TypeSpec<ValidType, boolean>[]]>(
     ...items: Items
   ): TypeSpec<TTuple<{ readonly [K in keyof Items]: Items[K] extends TypeSpec<infer U, infer UN> ? ColType<U, UN> : ColType<TAny, boolean> }>, false>;
+  Tuple<const Fields extends Readonly<Record<string, TypeSpec<ValidType, boolean>>>>(
+    fields: Fields,
+  ): TypeSpec<
+    TTuple<
+      readonly ColType[],
+      { readonly [K in keyof Fields]: Fields[K] extends TypeSpec<infer U, infer UN> ? ColType<U, UN> : ColType<TAny, boolean> }
+    >,
+    false
+  >;
   /** Any other server type, by its text. */
   opaque(typeText: string): TypeSpec<TOpaque, false>;
 }
@@ -1833,6 +1888,18 @@ type AllNull<P extends readonly unknown[]> =
         : false
     : true;
 
+type MapValScalar = string | boolean | bigint | number | Date;
+type MapValType<V> =
+  [V] extends [Typed<Kind, infer U, boolean>] ? U :
+  [V] extends [string] ? TStr :
+  [V] extends [boolean] ? TBool :
+  [V] extends [bigint] ? TInt<64, true> :
+  [V] extends [number] ? TFloat :
+  [V] extends [Date] ? TTime :
+  TAny;
+type MapValNull<V> =
+  [V] extends [Typed<Kind, ValidType, infer VN>] ? VN : false;
+
 export interface CoreOps<K extends Kind, T extends ValidType, N extends boolean> extends Typed<K, T, N> {
   /** Equality comparison (`=`); checks closed Enum domains at compile time. */
   eq(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
@@ -1855,10 +1922,30 @@ export interface CoreOps<K extends Kind, T extends ValidType, N extends boolean>
     const First extends Lit<T> | Typed<K, Peer<T>, boolean> | null,
     const Rest extends readonly (Lit<T> | Typed<K, Peer<T>, boolean> | null)[],
   >(first: First, ...rest: Rest): Val<K, T, AndBool<N, AllNull<readonly [First, ...Rest]>>>;
+  /** Returns NULL when equal to `sentinel`, otherwise this value (`nullIf`; safe division: `num.div(den.nullIf(0))`). */
+  nullIf(sentinel: Lit<T> | Placeholder<string>): Val<K, T, true>;
+  nullIf<K2 extends PeerKind<K>>(sentinel: Typed<K2, Peer<T>, boolean>): Val<CombineKind<K, K2>, T, true>;
+  /** Maps scalar values via a lookup record (`multiIf`), returning `fallback` (or NULL when omitted) for unmatched and NULL inputs. */
+  mapValues<V extends MapValScalar | Typed<PeerKind<K>, ValidType, boolean>>(
+    record: Readonly<Record<string, V>>,
+  ): Val<K, MapValType<V>, true>;
+  mapValues<
+    V extends MapValScalar | Typed<PeerKind<K>, ValidType, boolean>,
+    F extends MapValScalar | Typed<PeerKind<K>, ValidType, boolean> | null,
+  >(
+    record: Readonly<Record<string, V>>,
+    fallback: F,
+  ): Val<K, MapValType<V>, [null] extends [F] ? true : Or<MapValNull<V>, MapValNull<F>>>;
   /** Converts on the server. */
   cast<U extends ValidType, UN extends boolean>(to: TypeSpec<U, UN>): Val<K, U, Or<N, UN>>;
   /** Asserts a type without converting. Checked against the server's schema when one arrives (`schemaDrift`). */
   as<U extends ValidType, UN extends boolean>(type: TypeSpec<U, UN>): Val<K, U, UN>;
+}
+
+/** Endpoint inclusivity options for `between(low, high, options)`. */
+export interface BetweenOptions {
+  readonly minExclusive?: boolean;
+  readonly maxExclusive?: boolean;
 }
 
 export interface OrderOps<K extends Kind, T extends ValidType, N extends boolean> {
@@ -1874,8 +1961,19 @@ export interface OrderOps<K extends Kind, T extends ValidType, N extends boolean
   /** Greater than or equal (`>=`). */
   ge(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
   ge<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, OrderPeer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
-  /** Inclusive range test (`low <= x <= high`), closed at both ends. */
-  between(low: Lit<T> | Placeholder<string>, high: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
+  /** Range test (`low <= x <= high` by default; pass `{ minExclusive, maxExclusive }` for open/half-open bounds). Accepts literals, parameters, or ordered peer expressions. */
+  between(low: Lit<T> | Placeholder<string>, high: Lit<T> | Placeholder<string>, options?: BetweenOptions): Val<K, TBool, N>;
+  between<K1 extends PeerKind<K> = "scalar", N1 extends boolean = false, K2 extends PeerKind<K> = "scalar", N2 extends boolean = false>(
+    low: Lit<T> | Placeholder<string> | Typed<K1, OrderPeer<T>, N1>,
+    high: Lit<T> | Placeholder<string> | Typed<K2, OrderPeer<T>, N2>,
+    options?: BetweenOptions,
+  ): Val<CombineKind<CombineKind<K, K1>, K2>, TBool, Or<N, Or<N1, N2>>>;
+  /** Clamps values into `[lo, hi]` (propagates NULL and float NaN; rejects inverted literal bounds). */
+  clamp(lo: Lit<T> | Placeholder<string>, hi: Lit<T> | Placeholder<string>): Val<K, T, N>;
+  clamp<K1 extends PeerKind<K> = "scalar", N1 extends boolean = false, K2 extends PeerKind<K> = "scalar", N2 extends boolean = false>(
+    lo: Lit<T> | Placeholder<string> | Typed<K1, OrderPeer<T>, N1>,
+    hi: Lit<T> | Placeholder<string> | Typed<K2, OrderPeer<T>, N2>,
+  ): Val<CombineKind<CombineKind<K, K1>, K2>, T, Or<N, Or<N1, N2>>>;
   /** Maximum value across this expression and one or more peers (propagates NULL and float NaN). */
   greatest<
     const First extends Lit<T> | Typed<K, OrderPeer<T>, boolean>,
@@ -1970,12 +2068,16 @@ export interface BoolOps<K extends Kind, N extends boolean> {
 
 // ---- Reductions: kernels are offered on row expressions ---------------------
 
-/** Comparable scalar types accepted as keys in `argMax`/`argMin` (single expression or priority tuple). */
+/** Comparable scalar types accepted as keys in `argMax`/`argMin` (single expression, priority tuple, or sort-key specs). */
 export type ArgByType = TBool | TInt | TFloat | TDecimal | TStr | TEnum | TDate | TTime | TUuid | TIp | TAny;
-/** Single comparable key expression or non-empty priority tuple of comparable key expressions. */
-export type ArgByExpr =
+/** One key expression or explicit sort-key spec (`r.priority.asc()`, `r.ts.desc()`) accepted by `argMax`/`argMin`. */
+export type ArgByItem =
   | Typed<"row", ArgByType, boolean>
-  | readonly [Typed<"row", ArgByType, boolean>, ...Typed<"row", ArgByType, boolean>[]];
+  | SortKeySpec<Typed<"row", ArgByType, boolean> | RowValue>;
+/** Single comparable key expression/sort-key spec or non-empty priority tuple of keys. */
+export type ArgByExpr =
+  | ArgByItem
+  | readonly [ArgByItem, ...ArgByItem[]];
 
 /** ClickHouse anyOrNull/argMaxOrNull/argMinOrNull keep Array and Map non-nullable (empty []/{}), while Tuple, JSON, and scalars become Nullable. */
 export type AggNull<T extends ValidType> = [T] extends [TArray | TMap] ? false : true;
@@ -1989,10 +2091,12 @@ export interface CommonKernels<T extends ValidType, N extends boolean> {
   first(options?: { readonly orderBy?: OrderSpec }): Agg<T, AggNull<T>>;
   /** Last non-NULL value in the group or window by an explicit total `orderBy` (S1). */
   last(options?: { readonly orderBy?: OrderSpec }): Agg<T, AggNull<T>>;
-  /** Value of this expression at the row maximizing `by` (single comparable expression or priority tuple). */
+  /** Value of this expression at the row maximizing `by` (single expression, priority tuple, or sort-key specs like `r.priority.asc(), r.ts.desc()`). */
   argMax(by: ArgByExpr): Agg<T, AggNull<T>>;
-  /** Value of this expression at the row minimizing `by` (single comparable expression or priority tuple). */
+  argMax(first: SortKeySpec<Typed<"row", ArgByType, boolean> | RowValue>, ...tieBreaks: readonly ArgByItem[]): Agg<T, AggNull<T>>;
+  /** Value of this expression at the row minimizing `by` (single expression, priority tuple, or sort-key specs like `r.priority.asc(), r.ts.desc()`). */
   argMin(by: ArgByExpr): Agg<T, AggNull<T>>;
+  argMin(first: SortKeySpec<Typed<"row", ArgByType, boolean> | RowValue>, ...tieBreaks: readonly ArgByItem[]): Agg<T, AggNull<T>>;
   /** Collects non-NULL values into a non-nullable `Array(T)` (`[]` on empty/all-NULL; decision 0177). */
   groupArray(): Agg<TArray<T, false>, false>;
   /** Collects distinct non-NULL values into a non-nullable `Array(T)` under S5 equality (decision 0177). */
@@ -2104,13 +2208,20 @@ export interface StringAccessors<N extends boolean> {
     endsWith(suffix: string | Placeholder<string>): Expr<TBool, N>;
     /** SQL `LIKE` pattern match (`%` and `_` wildcards; string literal or `String` parameter, decision 0110). */
     like(pattern: string | Placeholder<string>): Expr<TBool, N>;
-    /** Concatenates this string with one or more string literals or string expressions. NULL if any operand is NULL (decision 0107). */
+    /** Case-insensitive Unicode SQL `ILIKE` pattern match (`%` and `_` wildcards; string literal or `String` parameter). */
+    ilike(pattern: string | Placeholder<string>): Expr<TBool, N>;
+    /** Concatenates this string with one or more string literals, `String` parameters, or string expressions. NULL if any operand is NULL (decisions 0107, 0179). */
     concat<
-      const First extends string | Typed<"row", TStr<string, string> | TAny, boolean>,
-      const Rest extends readonly (string | Typed<"row", TStr<string, string> | TAny, boolean>)[],
+      const First extends string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>,
+      const Rest extends readonly (string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>)[],
     >(first: First, ...rest: Rest): Expr<TStr, Or<N, AnyPartNull<readonly [First, ...Rest]>>>;
     /** Replaces every occurrence of `find` with `replacement` (`replaceAll`). */
     replace<
+      const Find extends string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>,
+      const Rep extends string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>,
+    >(find: Find, replacement: Rep): Expr<TStr, Or<N, AnyPartNull<readonly [Find, Rep]>>>;
+    /** Replaces only the first occurrence of `find` with `replacement` (`replaceOne`). */
+    replaceOne<
       const Find extends string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>,
       const Rep extends string | Placeholder<string> | Typed<"row", TStr<string, string> | TAny, boolean>,
     >(find: Find, replacement: Rep): Expr<TStr, Or<N, AnyPartNull<readonly [Find, Rep]>>>;
@@ -2126,6 +2237,8 @@ export interface StringAccessors<N extends boolean> {
     match(pattern: string | Placeholder<string>): Expr<TBool, N>;
     /** Extracts first RE2 regex match or capture group `pattern` (`""` when unmatched). */
     extract(pattern: string | Placeholder<string>): Expr<TStr, N>;
+    /** Extracts all non-overlapping RE2 regex matches (or first capture group) as `Array(String)` (`[]` on `NULL`). */
+    extractAll(pattern: string | Placeholder<string>): Expr<TArray<TStr, false>, false>;
     /** Replaces every RE2 regex match of `pattern` with `replacement` (`replaceRegexpAll`). */
     replaceRegex(pattern: string | Placeholder<string>, replacement: string | Placeholder<string>): Expr<TStr, N>;
     /** Pads left with `pad` (default `" "`) to UTF-8 length `length`, truncating if longer (`leftPadUTF8`). */
@@ -2327,10 +2440,24 @@ export interface DateAccessors<N extends boolean> extends Pick<TimeAccessors<TDa
 }
 
 export interface MapAccessors<MK extends ValidType, MV extends ValidType, N extends boolean> {
-  /** Looks up `key`; NULL when the key is absent. */
-  at(key: Lit<MK>): Expr<MV, true>;
+  /** Looks up `key` (literal, parameter, or key-typed row expression); NULL when the key is absent or NULL. */
+  at(key: Lit<MK> | Placeholder<string> | Typed<"row", Peer<MK>, boolean>): Expr<MV, true>;
   /** Array of all keys in the map. */
   keys(): Expr<TArray<MK, false>, N>;
+  /** Map accessors namespace (`map.at`, `map.keys`, `map.values`, `map.contains`, `map.len`). */
+  readonly map: {
+    /** Looks up `key` (literal, parameter, or key-typed row expression); NULL when the key is absent or NULL. */
+    at(key: Lit<MK> | Placeholder<string> | Typed<"row", Peer<MK>, boolean>): Expr<MV, true>;
+    /** Array of all keys in the map (`mapKeys`). */
+    keys(): Expr<TArray<MK, false>, N>;
+    /** Array of all values in the map (`mapValues`). */
+    values(): Expr<TArray<MV, false>, N>;
+    /** True when the map contains `key` (`mapContains`; NULL when `key` is NULL). */
+    contains(key: Lit<MK> | Placeholder<string>): Expr<TBool, N>;
+    contains<N2 extends boolean>(key: Typed<"row", Peer<MK>, N2>): Expr<TBool, Or<N, N2>>;
+    /** Number of key-value entries in the map (`length`). */
+    len(): Expr<TInt<64, false>, N>;
+  };
 }
 
 export type ArraySumOf<E extends ValidType> =
@@ -2343,6 +2470,16 @@ export type ArrayFlattenOf<E extends ValidType> =
   [E] extends [TAny] ? TAny :
   E extends TArray<infer Inner, infer IN> ? TArray<Inner, IN> :
   never;
+
+export type ArrayOrderOf<E extends ValidType> =
+  [E] extends [TAny] ? TAny :
+  E extends OrderableType ? E :
+  never;
+
+export type ArrayJoinOf<E extends ValidType> =
+  [E] extends [TAny] ? TStr :
+  E extends TArray | TMap | TTuple | TJson | TOpaque ? TInvalid<"arr.join() requires an Array of scalar elements"> :
+  TStr;
 
 export interface ArrayAccessors<E extends ValidType, EN extends boolean, N extends boolean> {
   readonly arr: {
@@ -2362,12 +2499,24 @@ export interface ArrayAccessors<E extends ValidType, EN extends boolean, N exten
     all(fn: (item: Expr<E, EN>) => BoolValue): Expr<TBool, N>;
     /** Removes duplicate elements (and NULLs, matching ClickHouse `arrayDistinct`) while keeping first-seen order. */
     distinct(): Expr<TArray<E, false>, N>;
-    /** Sorts elements in ascending order (`arraySort`). */
-    sort(): Expr<TArray<E, EN>, N>;
+    /** Sorts elements in ascending (`arraySort`, default) or descending (`arrayReverseSort`) order, NULLs last (S2). */
+    sort(options?: { readonly dir?: "asc" | "desc" }): Expr<TArray<E, EN>, N>;
     /** Flattens a nested `Array(Array(T))` into `Array(T)` (`arrayFlatten`). */
     flatten(): Expr<ArrayFlattenOf<E>, N>;
     /** Sum of elements in a numeric or Bool array (`0` when empty; ignores NULL elements). */
     sum(): Expr<ArraySumOf<E>, N>;
+    /** Joins string/enum/int/bool scalar array elements with `separator` (default `""`, skipping NULL elements; `arrayStringConcat`). */
+    join(separator?: string | Placeholder<string>): Val<"row", ArrayJoinOf<E>, N>;
+    /** Reverses element order (`arrayReverse`). */
+    reverse(): Expr<TArray<E, EN>, N>;
+    /** 1-based slice (negative `offset` counts from the end; optional `length`; `arraySlice`). */
+    slice(offset: number | bigint | Expr<TInt | TAny, boolean>, length?: number | bigint | Expr<TInt | TAny, boolean>): Expr<TArray<E, EN>, N>;
+    /** 1-based index of the first element matching `value`, or `0` when absent (`indexOf`). */
+    indexOf(value: Lit<E> | Placeholder<string> | Typed<"row", Peer<E>, boolean>): Expr<TInt<64, false>, N>;
+    /** Minimum non-NULL, non-NaN element (`NULL` on empty or all-NULL arrays; S3, S4). */
+    min(): Expr<ArrayOrderOf<E>, true>;
+    /** Maximum non-NULL, non-NaN element (`NULL` on empty or all-NULL arrays; S3, S4). */
+    max(): Expr<ArrayOrderOf<E>, true>;
   };
 }
 
@@ -2377,6 +2526,10 @@ export type JsonPathNull<U extends ValidType, UN extends boolean> =
 export interface JsonAccessors<N extends boolean> {
   /** Extracts a typed subcolumn along a dot-separated identifier path (L8-validated; NULL when absent for scalar types). */
   jsonPath<U extends ValidType, UN extends boolean>(path: string, type: TypeSpec<U, UN>): Expr<U, JsonPathNull<U, UN>>;
+  /** True when the dot-separated identifier path exists in the JSON document (`JSONHas`, L8-validated). */
+  jsonHas(path: string): Expr<TBool, N>;
+  /** Keys of the JSON object at root or at dot-separated `path` (`JSONExtractKeys`, L8-validated; `[]` when absent or NULL). */
+  jsonKeys(path?: string): Expr<TArray<TStr, false>, false>;
 }
 
 type TupleIdx1 = [
@@ -2408,9 +2561,30 @@ export type TupleElemNull<Items extends readonly ColType[], I extends number> =
       : boolean
     : boolean;
 
-export interface TupleAccessors<Items extends readonly ColType[], N extends boolean> {
+export type TupleFieldKey<Fields extends Readonly<Record<string, ColType>>> =
+  string extends keyof Fields ? string : keyof Fields & string;
+
+export type TupleFieldType<Fields extends Readonly<Record<string, ColType>>, Name extends string> =
+  string extends keyof Fields
+    ? TAny
+    : Name extends keyof Fields ? Fields[Name]["dtype"] : TAny;
+
+export type TupleFieldNull<Fields extends Readonly<Record<string, ColType>>, Name extends string> =
+  string extends keyof Fields
+    ? boolean
+    : Name extends keyof Fields ? Fields[Name]["nullable"] : boolean;
+
+export interface TupleAccessors<
+  Items extends readonly ColType[],
+  N extends boolean,
+  Fields extends Readonly<Record<string, ColType>> = Readonly<Record<string, ColType>>,
+> {
   /** 1-based positional element lookup (`tupleElement(col, index)`), preserving element dtype and nullability. */
   tupleAt<I extends TupleValidIndex<Items>>(index: I): Expr<TupleElemType<Items, I>, Or<N, TupleElemNull<Items, I>>>;
+  /** Named field lookup on a named ClickHouse `Tuple(a T1, b T2)` (`tupleElement(col, 'field')`, L8-validated). */
+  tupleField<const Name extends TupleFieldKey<Fields>>(
+    field: Name,
+  ): Expr<TupleFieldType<Fields, Name>, Or<N, TupleFieldNull<Fields, Name>>>;
 }
 
 /** Accessors offered when the type is not known statically. */
@@ -2420,8 +2594,11 @@ export interface DynamicAccessors extends Omit<StringAccessors<boolean>, "dt">, 
     from: string | Date | Placeholder<string> | TimeBoundExpr,
     to: string | Date | Placeholder<string> | TimeBoundExpr,
   ): Expr<TBool, boolean>;
-  at(key: string | number): Expr<TAny, true>;
+  at(key: string | number | Placeholder<string> | RowValue): Expr<TAny, true>;
+  readonly map: MapAccessors<TAny, TAny, boolean>["map"];
+  readonly arr: ArrayAccessors<TAny, boolean, boolean>["arr"];
   tupleAt(index: number): Expr<TAny, boolean>;
+  tupleField(field: string): Expr<TAny, boolean>;
   lastDayOfMonth(options?: { readonly tz?: string }): Expr<TDate, boolean>;
   isEndOfMonth(options?: { readonly tz?: string }): Expr<TBool, boolean>;
   addMonths(n: IntOffset<boolean>, options?: { readonly tz?: string }): Expr<TAny, boolean>;
@@ -2466,8 +2643,8 @@ type OpsFor<K extends Kind, T extends ValidType, N extends boolean> =
     ? IfRow<K, ArrayAccessors<E, EN, N>>
   : T extends TJson
     ? IfRow<K, JsonAccessors<N>>
-  : T extends TTuple<infer Items>
-    ? IfRow<K, TupleAccessors<Items, N>>
+  : T extends TTuple<infer Items, infer Fields>
+    ? IfRow<K, TupleAccessors<Items, N, Fields>>
   : T extends TOpaque
     ? IfRow<K, JsonAccessors<N>>
   : unknown;
@@ -2513,13 +2690,31 @@ export declare const law: {
     readonly recordedAsOf?: K;
     readonly vintagePolicy?: "strict" | "allowBackfill";
   }): LawSpec<K>;
-  /** Every non-NULL value of `column` lies within `[lo, hi]` (inclusive unless `minExclusive`/`maxExclusive` is true). */
+  /** Every non-NULL value of `column` lies within `[lo, hi]` (inclusive unless `minExclusive`/`maxExclusive` is true). Supports numbers, bigints, Dates, ISO timestamps/dates, Strings, and one-sided bounds (`null`/`undefined` or `{ min?, max? }`). */
   between<const K extends string>(
     column: K,
-    lo: number,
-    hi: number,
-    options?: { readonly minExclusive?: boolean; readonly maxExclusive?: boolean },
+    lo: LawBetweenInput,
+    hi: LawBetweenInput,
+    options?: BetweenOptions,
   ): LawSpec<K>;
+  between<const K extends string>(
+    column: K,
+    bounds:
+      | {
+          readonly min: LawBetweenInput;
+          readonly max?: LawBetweenInput;
+          readonly minExclusive?: boolean;
+          readonly maxExclusive?: boolean;
+        }
+      | {
+          readonly min?: LawBetweenInput;
+          readonly max: LawBetweenInput;
+          readonly minExclusive?: boolean;
+          readonly maxExclusive?: boolean;
+        },
+  ): LawSpec<K>;
+  /** Every non-NULL value of `column` belongs to the closed literal set `values`. */
+  in<const K extends string>(column: K, values: readonly [LawInInput, ...LawInInput[]]): LawSpec<K>;
   /** Every non-NULL value of `column` matches RE2 regex `pattern`. */
   matches<const K extends string>(column: K, pattern: string): LawSpec<K>;
 };
@@ -2741,11 +2936,19 @@ export declare function dictGet<T extends ValidType, N extends boolean = boolean
 /** Something a template may interpolate: an expression splices in, anything else binds as a parameter. */
 export type Interpolation = RowValue | number | bigint | string | boolean | Date | null;
 
-/** Values a `where` formula may interpolate: row expressions, placeholders, or bound literals. */
-export type WhereInterpolation = Interpolation | Placeholder<string, boolean>;
+/** Values a `where` formula may interpolate: row expressions, placeholders, value lists, single-column frames (for `in`), or bound literals. */
+export type WhereInterpolation =
+  | Interpolation
+  | Placeholder<string, boolean>
+  | readonly (string | number | bigint | boolean | Date)[]
+  | AnyFrame
+  | LocalFrame<any>;
 
-/** Values an `expr` formula may interpolate: row expressions, reductions, placeholders, or bound literals. */
-export type FormulaInterpolation = WhereInterpolation | AggValue;
+/** Values an `expr` formula may interpolate: row expressions, reductions, placeholders, frames (for `in`/`subquery`), composite keys, or bound literals. */
+export type FormulaInterpolation =
+  | WhereInterpolation
+  | AggValue
+  | readonly Interpolation[];
 
 declare const formulaTag: unique symbol;
 
@@ -2756,7 +2959,7 @@ declare const formulaTag: unique symbol;
  * accepted in `filter()` predicates.
  */
 export type FormulaExpr<T extends ValidType = TOpaque, N extends boolean = boolean> =
-  Expr<T, N> & { readonly [formulaTag]: true };
+  Expr<T, N> & Pick<AggOps<T, N>, "over" | "cum" | "roll"> & { readonly [formulaTag]: true };
 
 /**
  * The formula surface (§5.4). Bare identifiers are column references by
@@ -3565,8 +3768,19 @@ export interface Frame<S extends Schema = DynamicSchema> {
   select<const R extends SelectRecord<S>>(spec: R): Frame<Simplify<SelectSchema<S, R>>>;
   /** Remove one or more columns while keeping all remaining columns. */
   drop<const K extends keyof S & string>(...names: readonly K[]): Frame<Simplify<Omit<S, K>>>;
+  /** Drop every column whose name matches a regex or predicate; desugars to `drop()` (no-op if none match; requires a known schema). */
+  dropMatching(pattern: RegExp | ((name: keyof S & string) => boolean)): Frame<DynamicSchema>;
   /** Rename columns in place without changing their values or order. */
   rename<const M extends { readonly [K in keyof S]?: string }>(names: M): Frame<AsSchema<Simplify<Renamed<S, M>>>>;
+  /** Rename columns via callback, regex replacement, or `{ prefix?, suffix?, match? }`; desugars to `rename()` (no-op if unchanged; requires a known schema). */
+  renameWith<const P extends string = "", const Suf extends string = "">(
+    options: { readonly prefix?: P; readonly suffix?: Suf; readonly match?: never },
+  ): Frame<AsSchema<Simplify<{ readonly [K in keyof S & string as `${P}${K}${Suf}`]: S[K] }>>>;
+  renameWith(
+    options: { readonly prefix?: string; readonly suffix?: string; readonly match: RegExp | ((name: keyof S & string) => boolean) },
+  ): Frame<DynamicSchema>;
+  renameWith(fn: (name: keyof S & string) => string): Frame<DynamicSchema>;
+  renameWith(pattern: RegExp, replacement: string): Frame<DynamicSchema>;
   /** Add new computed columns or replace existing columns while keeping all others. */
   assign<R extends ExprRecord>(build: ((r: RowOf<S>) => R) | R): Frame<Assigned<S, R>>;
   /** Order rows explicitly by column names or `asc()`/`desc()` specs (NULLs last by default, S2). */
@@ -5526,7 +5740,18 @@ export interface LocalFrame<S extends Schema = DynamicSchema> {
   select<R extends ExprRecord>(build: (r: RowOf<S>) => R): LocalFrame<Simplify<SchemaOf<R>>>;
   select<const R extends SelectRecord<S>>(spec: R): LocalFrame<Simplify<SelectSchema<S, R>>>;
   drop<const K extends keyof S & string>(...names: readonly [K, ...K[]]): LocalFrame<Simplify<Omit<S, K>>>;
+  /** Drop every column whose name matches a regex or predicate; desugars to `drop()` (no-op if none match). */
+  dropMatching(pattern: RegExp | ((name: keyof S & string) => boolean)): LocalFrame<DynamicSchema>;
   rename<const M extends { readonly [K in keyof S]?: string }>(names: M): LocalFrame<AsSchema<Simplify<Renamed<S, M>>>>;
+  /** Rename columns via callback, regex replacement, or `{ prefix?, suffix?, match? }`; desugars to `rename()` (no-op if unchanged). */
+  renameWith<const P extends string = "", const Suf extends string = "">(
+    options: { readonly prefix?: P; readonly suffix?: Suf; readonly match?: never },
+  ): LocalFrame<AsSchema<Simplify<{ readonly [K in keyof S & string as `${P}${K}${Suf}`]: S[K] }>>>;
+  renameWith(
+    options: { readonly prefix?: string; readonly suffix?: string; readonly match: RegExp | ((name: keyof S & string) => boolean) },
+  ): LocalFrame<DynamicSchema>;
+  renameWith(fn: (name: keyof S & string) => string): LocalFrame<DynamicSchema>;
+  renameWith(pattern: RegExp, replacement: string): LocalFrame<DynamicSchema>;
   assign<R extends ExprRecord>(build: ((r: RowOf<S>) => R) | R): LocalFrame<Assigned<S, R>>;
   distinct(): LocalFrame<S>;
   distinctValues<K extends keyof S & string>(

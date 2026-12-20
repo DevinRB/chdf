@@ -558,7 +558,7 @@ export function functionsTable(contracts: string, types: TypesFile): FunctionsFi
         const typeNode = param.type!;
         const pName = param.name.getText();
         if (ts.isTypeLiteralNode(typeNode)) for (const field of typeNode.members) opts.push(one(field.name!.getText(), (field as ts.PropertySignature).type!.getText(), true));
-        else (/DurationInput$/.test(typeNode.getText()) || pName === "unit" || pName === "decimals" || pName === "path" || pName === "type" || (name === "tupleAt" && pName === "index") ? opts : args).push(one(pName, typeNode.getText(), param.questionToken !== undefined || param.dotDotDotToken !== undefined));
+        else (/DurationInput$/.test(typeNode.getText()) || pName === "unit" || pName === "decimals" || pName === "path" || pName === "type" || (name === "tupleAt" && pName === "index") || (name === "tupleField" && pName === "field") ? opts : args).push(one(pName, typeNode.getText(), param.questionToken !== undefined || param.dotDotDotToken !== undefined));
       }
       const out = signature.type;
       const isExpr = out && ts.isTypeReferenceNode(out) && out.typeName.getText() === "Expr" && out.typeArguments?.length === 2;
@@ -569,12 +569,16 @@ export function functionsTable(contracts: string, types: TypesFile): FunctionsFi
       return { receivers, args, options: opts, result, nullable: isNull === "true" ? "always" : "receiver" };
     });
   }
-  // Every member of an accessor's namespace is a built-in: nothing is offered that a plan cannot name.
+  // Every member of an accessor's namespace is a built-in (except map.at/map.keys aliases to core at/keys): nothing is offered that a plan cannot name.
+  const NS_ALIASES = new Set(["map.at", "map.keys"]);
   for (const face of contractsFile.statements) {
     if (!ts.isInterfaceDeclaration(face) || !/Accessors$/.test(face.name.text) || /^(Dynamic|Enum)/.test(face.name.text)) continue;
     for (const holder of face.members) {
       if (ts.isPropertySignature(holder) && holder.type && ts.isTypeLiteralNode(holder.type)) {
-        for (const m of holder.type.members) if (!names.includes(`${holder.name.getText()}.${m.name!.getText()}`)) throw new Error(`functions: ${holder.name.getText()}.${m.name!.getText()} is offered and is not in Builtin.`);
+        for (const m of holder.type.members) {
+          const full = `${holder.name.getText()}.${m.name!.getText()}`;
+          if (!names.includes(full) && !NS_ALIASES.has(full)) throw new Error(`functions: ${full} is offered and is not in Builtin.`);
+        }
       }
     }
   }
@@ -811,9 +815,9 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
   const resampledAgg = interfaceSigs(faces.get("Resampled")!, file, taken).get("agg")?.[0] ?? "(build)";
 
   const verbNames = [
-    "filter", "select", "drop", "rename", "assign", "explode", "sortBy", "limit", "limitBy", "distinct",
+    "filter", "qualify", "select", "drop", "dropMatching", "rename", "renameWith", "assign", "explode", "sortBy", "limit", "limitBy", "distinct",
     "distinctValues", "valueCounts", "nanToNull", "last", "groupBy", "agg", "resample",
-    "join", "leftJoin", "semiJoin", "antiJoin", "asofJoin", "union", "latestBy", "pipe", "final", "tap", "untyped", "typed",
+    "join", "leftJoin", "semiJoin", "antiJoin", "asofJoin", "union", "unionByName", "dedup", "latestBy", "pipe", "final", "tap", "untyped", "typed",
     "bind", "cached", "expect", "withRoles",
   ];
   const verbs: Record<string, string> = {};

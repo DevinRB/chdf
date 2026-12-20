@@ -4,7 +4,7 @@
 --   chdf 0.5.0
 --   scan(chdf, runs)
 --     .filter(status.eq('completed':String))
---     .assign(total_s: duration_s.sum().window({ by: [workflow], kind: 'cum', orderBy: [created_at.asc(), id.asc()], support: 'joint' }))
+--     .assign(total_s: duration_s.sum().cum(by: [workflow], orderBy: [created_at.asc(), id.asc()]))
 --     .select(workflow: workflow, created_at: created_at, id: id, duration_s: duration_s, total_s: total_s)
 --     .sortBy(workflow.asc(), created_at.asc(), id.asc())
 -- plan 6d38c96eb3973eff9d94684aec1dc5af

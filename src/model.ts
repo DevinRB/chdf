@@ -299,12 +299,14 @@ function replayNode(
     case "as":
       return ex(node.arg).as(asTypeSpec(node.type));
     case "at": {
-      if (node.key.kind !== "lit") return fail("E-IR", "Dynamic key in at() of semantic expression is not supported.");
       const base = ex(node.base);
-      const key = litToJs(node.key);
-      return base.rt.kind === "any" && typeof key === "bigint"
-        ? base.at(Number.isSafeInteger(Number(key)) ? Number(key) : String(key))
-        : base.at(key);
+      if (node.key.kind === "lit") {
+        const key = litToJs(node.key);
+        return base.rt.kind === "any" && typeof key === "bigint"
+          ? base.at(Number.isSafeInteger(Number(key)) ? Number(key) : String(key))
+          : base.at(key);
+      }
+      return base.at(ex(node.key));
     }
     case "dictGet": {
       const keys = node.keys.map((k) => ex(k));
@@ -328,6 +330,7 @@ function replayNode(
       const bytes = recvEx.bytes as unknown as DynMethods;
       const dt = recvEx.dt as unknown as DynMethods;
       const arr = recvEx.arr as unknown as DynMethods;
+      const map = recvEx.map as unknown as DynMethods;
       switch (bName) {
         case "str.len":
         case "str.lower":
@@ -343,7 +346,8 @@ function replayNode(
         case "str.contains":
         case "str.startsWith":
         case "str.endsWith":
-        case "str.like": {
+        case "str.like":
+        case "str.ilike": {
           const needle = rest[0]!;
           if (needle.kind === "lit" || needle.kind === "param") {
             return str[bName.slice(4)]!(needle.kind === "lit" ? litToJs(needle) : ex(needle));
@@ -353,13 +357,15 @@ function replayNode(
         case "str.concat":
           return str["concat"]!(...rest.map((a) => (a.kind === "lit" ? litToJs(a) : ex(a))));
         case "str.replace":
-          return str["replace"]!(
+        case "str.replaceOne":
+          return str[bName.slice(4)]!(
             rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!),
             rest[1]!.kind === "lit" ? litToJs(rest[1]!) : ex(rest[1]!),
           );
         case "str.split":
         case "str.match":
         case "str.extract":
+        case "str.extractAll":
           return str[bName.slice(4)]!(rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!));
         case "str.replaceRegex":
           return str["replaceRegex"]!(
@@ -415,14 +421,27 @@ function replayNode(
         }
         case "arr.len":
         case "arr.distinct":
-        case "arr.sort":
         case "arr.flatten":
         case "arr.sum":
+        case "arr.reverse":
+        case "arr.min":
+        case "arr.max":
           return arr[bName.slice(4)]!();
+        case "arr.sort":
+          return opt.dir !== undefined ? arr["sort"]!({ dir: opt.dir }) : arr["sort"]!();
+        case "arr.join":
+          return rest.length > 0
+            ? arr["join"]!(rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!))
+            : arr["join"]!();
+        case "arr.slice":
+          return rest.length > 1
+            ? arr["slice"]!(rest[0]!.kind === "lit" ? litToInt(rest[0]!) : ex(rest[0]!), rest[1]!.kind === "lit" ? litToInt(rest[1]!) : ex(rest[1]!))
+            : arr["slice"]!(rest[0]!.kind === "lit" ? litToInt(rest[0]!) : ex(rest[0]!));
         case "arr.at":
           return arr["at"]!(rest[0]!.kind === "lit" ? litToInt(rest[0]!) : ex(rest[0]!));
         case "arr.contains":
-          return arr["contains"]!(rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!));
+        case "arr.indexOf":
+          return arr[bName.slice(4)]!(rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!));
         case "arr.map":
         case "arr.filter":
         case "arr.exists":
@@ -438,12 +457,30 @@ function replayNode(
             return ex(lam.body, inner);
           });
         }
+        case "map.values":
+        case "map.len":
+          return map[bName.slice(4)]!();
+        case "map.contains":
+          return map["contains"]!(rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!));
         case "jsonPath":
           return recvEx.jsonPath(opt.path!, asTypeSpec(opt.type!));
+        case "jsonHas":
+          return recvEx.jsonHas(opt.path!);
+        case "jsonKeys":
+          return opt.path !== undefined ? recvEx.jsonKeys(opt.path) : recvEx.jsonKeys();
         case "tupleAt":
           return recvEx.tupleAt(opt.index!);
+        case "tupleField":
+          return recvEx.tupleField(opt.field!);
         case "keys":
           return recvEx.keys();
+        case "nullIf":
+          return recvEx.nullIf(rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!));
+        case "clamp":
+          return recvEx.clamp(
+            rest[0]!.kind === "lit" ? litToJs(rest[0]!) : ex(rest[0]!),
+            rest[1]!.kind === "lit" ? litToJs(rest[1]!) : ex(rest[1]!),
+          );
         case "plus":
           return recvEx.plus(durStr(opt.length!));
         case "minus":
@@ -563,8 +600,12 @@ function replayNode(
           break;
         case "argMax":
         case "argMin": {
-          const byKeys = args.slice(1);
-          made = args[0]![kernel](byKeys.length === 1 ? byKeys[0]! : byKeys);
+          if (orderOpt) {
+            made = args[0]![kernel](orderOpt.orderBy);
+          } else {
+            const byKeys = args.slice(1);
+            made = args[0]![kernel](byKeys.length === 1 ? byKeys[0]! : byKeys);
+          }
           break;
         }
         default:
@@ -3288,8 +3329,8 @@ function serializeInternals(internals: ModelInternals): readonly TableSemanticsO
   return Object.freeze(out);
 }
 
-function hasDomainContent(domain: { readonly list?: unknown; readonly range?: unknown; readonly pattern?: unknown; readonly labels?: unknown }): boolean {
-  return domain.list !== undefined || domain.range !== undefined || domain.pattern !== undefined || domain.labels !== undefined;
+function hasDomainContent(domain: { readonly list?: unknown; readonly range?: unknown; readonly pattern?: unknown; readonly length?: unknown; readonly labels?: unknown }): boolean {
+  return domain.list !== undefined || domain.range !== undefined || domain.pattern !== undefined || domain.length !== undefined || domain.labels !== undefined;
 }
 
 function describeInternals(internals: ModelInternals): ModelDescription {

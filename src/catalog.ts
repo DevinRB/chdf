@@ -97,6 +97,7 @@ const DOMAIN = shape(
     list: shape({ standing: among("closed", "declared"), sources: many(among("type", "constraint", "annotation", "dictionary")), values: many(VALUE) }),
     range: shape({ standing: among("declared") }, BOUNDS),
     pattern: shape({ standing: among("declared"), regex: text, sources: many(among("type", "constraint", "annotation", "dictionary")) }),
+    length: shape({ standing: among("declared"), sources: many(among("type", "constraint", "annotation", "dictionary")) }, { min: natural, max: natural }),
     labels: shape({ dictionary: text, attribute: text }),
   },
 );
@@ -265,7 +266,8 @@ export function specOf(d: ChDtype): TypeSpecImpl | undefined {
       const base = t.Tuple(...(inner as TypeSpecImpl[]));
       if (d.elements.every((el) => el.name === undefined)) return base;
       const text = `Tuple(${d.elements.map((el, i) => (el.name !== undefined ? `${el.name} ${inner[i]!.text}` : inner[i]!.text)).join(", ")})`;
-      return Object.freeze({ text, rt: Object.freeze({ ...base.rt, text }) });
+      const elementNames = Object.freeze(d.elements.map((el) => el.name));
+      return Object.freeze({ text, rt: Object.freeze({ ...base.rt, text, elementNames }) });
     }
     case "json":
       return d.text ? Object.freeze({ ...t.JSON, text: d.text, rt: Object.freeze({ ...t.JSON.rt, text: d.text }) }) : t.JSON;
@@ -291,7 +293,7 @@ function column(c: ColumnInfo, pulled: string): Col {
   if (said !== c.typeText && said !== expandDecimalAliasText(c.typeText)) {
     refuse(`column ${JSON.stringify(c.name)} typeText ${JSON.stringify(c.typeText)} does not match its dtype ${JSON.stringify(said)}`);
   }
-  // Preserve positional element types for named Tuple columns (when all elements are modeled) and native JSON(...) columns from pulled catalogs.
+  // Preserve positional element types and field names for named Tuple columns (when all elements are modeled) and native JSON(...) columns from pulled catalogs.
   const rt: RType = spec
     ? spec.rt
     : c.dtype.kind === "tuple" && c.dtype.elements.length > 0 && c.dtype.elements.every((el) => specOf(el.dtype) !== undefined)
@@ -300,6 +302,9 @@ function column(c: ColumnInfo, pulled: string): Col {
           nullable: false,
           text: c.typeText,
           elements: Object.freeze(c.dtype.elements.map((el) => specOf(el.dtype)!.rt)),
+          ...(c.dtype.elements.some((el) => el.name !== undefined)
+            ? { elementNames: Object.freeze(c.dtype.elements.map((el) => el.name)) }
+            : {}),
         })
       : c.dtype.kind === "opaque" && /^JSON(?:\(|$)/.test(c.typeText)
         ? Object.freeze({ kind: "json" as const, nullable: false, text: c.typeText })

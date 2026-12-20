@@ -1335,6 +1335,75 @@ test("L10 [fixture]: (§4.6, §8.5) inferRoles recognizes ReplacingMergeTree, Sh
   assert.match(text, /~ col val: Float64 -> Decimal\(18, 2\)/);
 });
 
+test("L14, S25 [fixture]: recognise() extracts startsWith, length, notEmpty, and col != '' CHECK constraints into Domain.pattern and Domain.length (#539)", async () => {
+  // 1. recognise() shapes
+  assert.deepEqual(recognise("startsWith(code, 'US-')"), { shape: "startsWith", column: "code", prefix: "US-" });
+  assert.deepEqual(recognise("startsWithUTF8(code, 'a.b[0]')"), { shape: "startsWith", column: "code", prefix: "a.b[0]" });
+  assert.deepEqual(recognise("length(code) >= 3"), { shape: "length", column: "code", op: ">=", value: 3 });
+  assert.deepEqual(recognise("lengthUTF8(code) < 10"), { shape: "length", column: "code", op: "<", value: 10 });
+  assert.deepEqual(recognise("char_length(code) = 5"), { shape: "length", column: "code", op: "=", value: 5 });
+  assert.deepEqual(recognise("10 >= length(code)"), { shape: "length", column: "code", op: "<=", value: 10 });
+  assert.deepEqual(recognise("length(code) BETWEEN 2 AND 8"), { shape: "lengthBetween", column: "code", low: 2, high: 8 });
+  assert.deepEqual(recognise("notEmpty(code)"), { shape: "notEmpty", column: "code" });
+  assert.deepEqual(recognise("code != ''"), { shape: "compare", column: "code", op: "!=", value: { type: "string", value: "" } });
+  assert.deepEqual(recognise("'' <> code"), { shape: "compare", column: "code", op: "!=", value: { type: "string", value: "" } });
+
+  // 2. snapshotOf populates Domain.pattern (RE2-escaped) and Domain.length, intersects bounds, and surfaces in toJsonSchema / advise
+  const ddl =
+    "CREATE TABLE d.items (" +
+    "  code String, tag String, note String, exact String, " +
+    "  CONSTRAINT c_pre CHECK startsWith(code, 'US.1+'), " +
+    "  CONSTRAINT c_len1 CHECK length(code) >= 5 AND length(code) < 12, " +
+    "  CONSTRAINT c_ne CHECK notEmpty(tag), " +
+    "  CONSTRAINT c_ne2 CHECK note != '', " +
+    "  CONSTRAINT c_ex CHECK length(exact) = 4, " +
+    "  CONSTRAINT c_ass ASSUME length(tag) <= 2" +
+    ") ENGINE = MergeTree ORDER BY code";
+  const snap = snapshotOf({
+    serverVersion: "26.8.1.1",
+    pulledAt: "2026-12-20T00:00:00Z",
+    tables: [{ database: "d", name: "items", engine: "MergeTree", comment: "", sorting_key: "code", primary_key: "code", partition_key: "", sampling_key: "", rows: "0", bytes: "0", definition: ddl }],
+    columns: [
+      { database: "d", table: "items", name: "code", ordinal: "1", type: "String", comment: "", default_kind: "", sorting: "1", primary: "1", partition: "0", sampling: "0", compressed: "0" },
+      { database: "d", table: "items", name: "tag", ordinal: "2", type: "String", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      { database: "d", table: "items", name: "note", ordinal: "3", type: "String", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+      { database: "d", table: "items", name: "exact", ordinal: "4", type: "String", comment: "", default_kind: "", sorting: "0", primary: "0", partition: "0", sampling: "0", compressed: "0" },
+    ],
+  });
+  const cols = Object.fromEntries(snap.tables[0]!.columns.map((c) => [c.name, c.domain]));
+  assert.deepEqual(cols["code"], {
+    pattern: { standing: "declared", regex: "^US\\.1\\+", sources: ["constraint"] },
+    length: { standing: "declared", min: 5, max: 11, sources: ["constraint"] },
+  });
+  assert.deepEqual(cols["tag"], { length: { standing: "declared", min: 1, sources: ["constraint"] } });
+  assert.deepEqual(cols["note"], { length: { standing: "declared", min: 1, sources: ["constraint"] } });
+  assert.deepEqual(cols["exact"], { length: { standing: "declared", min: 4, max: 4, sources: ["constraint"] } });
+
+  // 3. Advisories (A-VALUE-OUTSIDE) and JSON Schema minLength/maxLength + typesOf docs preview
+  const cat = catalog(snap) as any;
+  const tbl = cat.db.d.items;
+  assert.equal(tbl.filter((r: any) => r.code.eq("US.1+ok")).advise().some((a: any) => a.code === "A-VALUE-OUTSIDE"), false);
+  assert.equal(tbl.filter((r: any) => r.code.eq("US.1+")).advise().some((a: any) => a.code === "A-VALUE-OUTSIDE"), false);
+  assert.equal(tbl.filter((r: any) => r.code.eq("hi")).advise().some((a: any) => a.code === "A-VALUE-OUTSIDE"), true);
+  assert.equal(tbl.filter((r: any) => r.code.eq("US.1+waytoolonghere")).advise().some((a: any) => a.code === "A-VALUE-OUTSIDE"), true);
+  assert.equal(tbl.filter((r: any) => r.tag.eq("")).advise().some((a: any) => a.code === "A-VALUE-OUTSIDE"), true);
+  assert.equal(tbl.filter((r: any) => r.note.eq("")).advise().some((a: any) => a.code === "A-VALUE-OUTSIDE"), true);
+
+  const dts = typesOf(snap, "Pull539", "@chdf/chdf", { docs: true });
+  assert.match(dts, /length: 5\.\.11/);
+  assert.match(dts, /length: 1\.\./);
+
+  const { toJsonSchema } = await import("../src/io.ts");
+  const js = toJsonSchema(tbl) as { row?: { properties: Record<string, { minLength?: number; maxLength?: number; pattern?: string }> } };
+  const props = js.row!.properties;
+  assert.equal(props["code"]?.minLength, 5);
+  assert.equal(props["code"]?.maxLength, 11);
+  assert.equal(props["code"]?.pattern, "^US\\.1\\+");
+  assert.equal(props["tag"]?.minLength, 1);
+  assert.equal(props["exact"]?.minLength, 4);
+  assert.equal(props["exact"]?.maxLength, 4);
+});
+
 
 
 

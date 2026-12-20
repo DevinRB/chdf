@@ -15,12 +15,14 @@
 //
 // Like src/roles.ts, everything here is a pure function of a node and of what the frames it reads carry.
 
-import type { CausalCertificate, Law, LawRequirement, LawResult, Ledger, LedgerEntry } from "../spec/contracts.ts";
+import type { CausalCertificate, Law, LawBound, LawMember, LawRequirement, LawResult, Ledger, LedgerEntry } from "../spec/contracts.ts";
+import { daysFromCivil } from "./dtype.ts";
 import { ChdfError } from "./errors.ts";
 import type { Node } from "./expr.ts";
 import type { Named, PlanNode, SortKey } from "./plan.ts";
 import type { Facts } from "./roles.ts";
 import type { Col } from "./sql.ts";
+import type { RType } from "./types.ts";
 
 /** Plan node that first originated a deferred `E-ORDER` or `E-LAW` refusal (used to resolve exact `NodePath` at compile/throw time). */
 export const refusedNode = new WeakMap<ChdfError, PlanNode>();
@@ -34,16 +36,27 @@ interface Unique {
 /** A law as the ledger reports it, with the verb that stated it where it is on this frame's own chain. */
 type Stated = LawResult & { readonly verb?: number };
 
+export type BoundVal =
+  | { readonly k: "num"; readonly n: number }
+  | { readonly k: "big"; readonly v: bigint }
+  | { readonly k: "dec"; readonly s: string }
+  | { readonly k: "date"; readonly days: bigint }
+  | { readonly k: "time"; readonly ns: bigint }
+  | { readonly k: "str"; readonly v: string }
+  | { readonly k: "bool"; readonly v: boolean };
+
 export interface BoundProof {
-  readonly min?: number;
+  readonly min?: BoundVal;
   readonly minExclusive?: boolean;
-  readonly max?: number;
+  readonly max?: BoundVal;
   readonly maxExclusive?: boolean;
 }
 
 export interface ColumnDomainProof {
   readonly bounds?: BoundProof;
   readonly patterns?: ReadonlySet<string>;
+  readonly notNull?: true;
+  readonly allowed?: readonly BoundVal[];
 }
 
 export interface Proof {
@@ -61,7 +74,7 @@ export interface Proof {
   readonly orderCols?: readonly string[];
   /** Order-dependent agg nodes whose empty orderBy is proved total by partition uniqueness alone (S1, §8.4). */
   readonly uniqueOrdered?: ReadonlySet<Node>;
-  /** Static non-NULL column bounds and regex matches established by upstream filters (§8.3). */
+  /** Static non-NULL column bounds, membership sets, not-NULL proofs, and regex matches established by upstream filters (§8.3). */
   readonly domainProofs?: ReadonlyMap<string, ColumnDomainProof>;
 }
 
@@ -71,6 +84,9 @@ const RANK: Readonly<Record<Strength, number>> = { proved: 0, checked: 1, assume
 const weakest = (a: Strength, b: Strength): Strength => (RANK[a] >= RANK[b] ? a : b);
 const quote = (name: string): string => JSON.stringify(name);
 const listed = (names: readonly string[]): string => names.map(quote).join(", ");
+const formatBound = (v: LawBound): string => (typeof v === "string" ? quote(v) : String(v));
+const formatRange = (law: { readonly min?: LawBound; readonly max?: LawBound; readonly minExclusive?: boolean; readonly maxExclusive?: boolean }): string =>
+  `${law.min === undefined ? "(-Inf" : `${law.minExclusive ? "(" : "["}${formatBound(law.min)}`}, ${law.max === undefined ? "+Inf)" : `${formatBound(law.max)}${law.maxExclusive ? ")" : "]"}`}`;
 /** A law as its author wrote it. */
 export const lawText = (law: Law): string => {
   switch (law.kind) {
@@ -86,7 +102,9 @@ export const lawText = (law: Law): string => {
       return `causal(${opts.join(", ")})`;
     }
     case "between":
-      return `between(${quote(law.column)}, ${law.minExclusive ? "(" : "["}${law.min}, ${law.max}${law.maxExclusive ? ")" : "]"})`;
+      return `between(${quote(law.column)}, ${formatRange(law)})`;
+    case "in":
+      return `in(${quote(law.column)}, [${law.values.map((v) => JSON.stringify(v)).join(", ")}])`;
     case "matches":
       return `matches(${quote(law.column)}, ${quote(law.pattern)})`;
   }
@@ -193,7 +211,8 @@ function argSites(root: Node, partition: readonly string[], out: ArgSite[]): voi
       continue;
     }
     if (node.kind === "agg" && (node.kernel === "argMax" || node.kernel === "argMin")) {
-      out.push({ what: `${node.kernel}(${node.args[0] ? describe(node.args[0]) : ""})`, partition: within, keys: node.args.slice(1) });
+      const byKeys = node.options.orderBy?.length ? node.options.orderBy.map((k) => k.expr) : node.args.slice(1);
+      out.push({ what: `${node.kernel}(${node.args[0] ? describe(node.args[0]) : ""})`, partition: within, keys: byKeys });
     } else if (node.kind === "agg" && (node.kernel === "any" || node.kernel === "anyLast")) {
       out.push({ what: `${node.kernel}(${node.args[0] ? describe(node.args[0]) : ""})`, partition: within, keys: [] });
     }
@@ -407,19 +426,182 @@ function unique(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[], 
   }
 }
 
-function tighterMin(a: BoundProof | undefined, b: BoundProof | undefined): { min?: number; minExclusive?: boolean } {
+function numToExactDecimal(n: number): string {
+  const s = String(n === 0 ? 0 : n);
+  const em = /^(-?)(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(s);
+  if (!em) return s;
+  const [, sign = "", whole = "0", frac = "", expStr = "0"] = em;
+  const exp = Number(expStr);
+  const digits = whole + frac;
+  const pos = whole.length + exp;
+  if (pos <= 0) return `${sign}0.${"0".repeat(-pos)}${digits}`;
+  if (pos >= digits.length) return `${sign}${digits}${"0".repeat(pos - digits.length)}`;
+  return `${sign}${digits.slice(0, pos)}.${digits.slice(pos)}`;
+}
+
+function compareDecimalText(a: string, b: string): number {
+  const norm = (s: string): [boolean, string, string] => {
+    const neg = s.startsWith("-");
+    const [wRaw = "0", fRaw = ""] = (neg ? s.slice(1) : s).split(".");
+    const w = wRaw.replace(/^0+(?=\d)/, "");
+    const f = fRaw.replace(/0+$/, "");
+    const zero = w === "0" && f === "";
+    return [zero ? false : neg, w, f];
+  };
+  const [negA, aw, af] = norm(a);
+  const [negB, bw, bf] = norm(b);
+  if (negA !== negB) return negA ? -1 : 1;
+  const wCmp = aw.length !== bw.length ? (aw.length < bw.length ? -1 : 1) : aw < bw ? -1 : aw > bw ? 1 : 0;
+  const fCmp = af < bf ? -1 : af > bf ? 1 : 0;
+  const cmp = wCmp !== 0 ? wCmp : fCmp;
+  return negA ? -cmp : cmp;
+}
+
+const isNumericVal = (v: BoundVal): v is Extract<BoundVal, { readonly k: "num" | "big" | "dec" }> =>
+  v.k === "num" || v.k === "big" || v.k === "dec";
+
+function toDecText(v: Extract<BoundVal, { readonly k: "num" | "big" | "dec" }>): string {
+  return v.k === "big" ? v.v.toString() : v.k === "dec" ? v.s : numToExactDecimal(v.n);
+}
+
+/** Total comparison between compatible `BoundVal`s; `undefined` when kinds are incompatible. */
+export function compareBoundVals(a: BoundVal, b: BoundVal): number | undefined {
+  if (isNumericVal(a) && isNumericVal(b)) {
+    if (a.k === "big" && b.k === "big") return a.v < b.v ? -1 : a.v > b.v ? 1 : 0;
+    if (a.k === "num" && b.k === "num") return a.n < b.n ? -1 : a.n > b.n ? 1 : 0;
+    return compareDecimalText(toDecText(a), toDecText(b));
+  }
+  if (a.k !== b.k) return undefined;
+  switch (a.k) {
+    case "date": return a.days < (b as typeof a).days ? -1 : a.days > (b as typeof a).days ? 1 : 0;
+    case "time": return a.ns < (b as typeof a).ns ? -1 : a.ns > (b as typeof a).ns ? 1 : 0;
+    case "str": return a.v < (b as typeof a).v ? -1 : a.v > (b as typeof a).v ? 1 : 0;
+    case "bool": return a.v === (b as typeof a).v ? 0 : a.v ? 1 : -1;
+  }
+}
+
+export function parseIsoDateDays(s: string): bigint | undefined {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:T00:00:00(?:\.0{1,9})?Z)?$/.exec(s);
+  if (!m) return undefined;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const utc = new Date(Date.UTC(2000, 0, 1)).setUTCFullYear(y, mo - 1, d);
+  if (!Number.isFinite(utc) || new Date(utc).toISOString().slice(0, 10) !== `${m[1]}-${m[2]}-${m[3]}`) return undefined;
+  return daysFromCivil(BigInt(y), BigInt(mo), BigInt(d));
+}
+
+export function parseIsoTimeNs(s: string): bigint | undefined {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:?\d{2})$/.exec(s);
+  if (!m) return undefined;
+  const [, ys, mos, ds, hs, mis, ss = "00", frac = "", zone] = m;
+  const utc = new Date(Date.UTC(2000, 0, 1, +hs!, +mis!, +ss)).setUTCFullYear(+ys!, +mos! - 1, +ds!);
+  if (!Number.isFinite(utc) || new Date(utc).toISOString().slice(0, 19) !== `${ys}-${mos}-${ds}T${hs}:${mis}:${ss}`) return undefined;
+  const offsetMin = zone === "Z" ? 0 : (zone![0] === "-" ? -1 : 1) * (+zone!.slice(1, 3) * 60 + +zone!.slice(-2));
+  const secs = BigInt(utc / 1000) - BigInt(offsetMin * 60);
+  return secs * 1_000_000_000n + BigInt(frac.padEnd(9, "0"));
+}
+
+/** Convert a literal AST node to a comparable `BoundVal`. */
+export function boundValFromLit(node: Node): BoundVal | undefined {
+  if (node.kind !== "lit" || typeof node.value !== "string") return undefined;
+  const ty = node.type;
+  if (/^(?:Int|UInt)(?:8|16|32|64|128|256)$/.test(ty)) {
+    return /^-?\d+$/.test(node.value) ? { k: "big", v: BigInt(node.value) } : undefined;
+  }
+  if (/^Float(?:32|64)$/.test(ty)) {
+    const n = Number(node.value);
+    return Number.isFinite(n) ? { k: "num", n: n + 0 } : undefined;
+  }
+  if (/^Decimal\(/.test(ty)) {
+    return /^-?\d+(?:\.\d+)?$/.test(node.value) ? { k: "dec", s: node.value } : undefined;
+  }
+  if (/^Date(?:32)?$/.test(ty)) {
+    if (/^-?\d+$/.test(node.value)) return { k: "date", days: BigInt(node.value) };
+    const days = parseIsoDateDays(node.value);
+    return days !== undefined ? { k: "date", days } : undefined;
+  }
+  const dt64 = /^DateTime64\((\d+)/.exec(ty);
+  if (dt64) {
+    const p = Number(dt64[1]);
+    if (/^-?\d+$/.test(node.value)) return { k: "time", ns: BigInt(node.value) * 10n ** BigInt(9 - p) };
+    const ns = parseIsoTimeNs(node.value);
+    return ns !== undefined ? { k: "time", ns } : undefined;
+  }
+  if (/^DateTime(?:\(|$)/.test(ty)) {
+    if (/^-?\d+$/.test(node.value)) return { k: "time", ns: BigInt(node.value) * 1_000_000_000n };
+    const ns = parseIsoTimeNs(node.value);
+    return ns !== undefined ? { k: "time", ns } : undefined;
+  }
+  if (ty === "Bool") {
+    return node.value === "true" ? { k: "bool", v: true } : node.value === "false" ? { k: "bool", v: false } : undefined;
+  }
+  if (ty === "String" || /^FixedString\(/.test(ty) || /^Enum(?:8|16)\(/.test(ty) || ty === "UUID" || ty === "IPv4" || ty === "IPv6") {
+    return { k: "str", v: node.value };
+  }
+  return undefined;
+}
+
+/** Convert a canonical `LawBound` or `LawMember` against a column's `RType` into a `BoundVal`. */
+export function boundValFromLaw(val: LawMember, rt?: RType): BoundVal | undefined {
+  if (rt && rt.kind !== "any") {
+    switch (rt.kind) {
+      case "int":
+        if (typeof val === "number" && Number.isFinite(val)) return Number.isSafeInteger(val) ? { k: "big", v: BigInt(val) } : { k: "num", n: val + 0 };
+        if (typeof val === "string" && /^-?\d+$/.test(val)) return { k: "big", v: BigInt(val) };
+        return undefined;
+      case "float":
+        if (typeof val === "number" && Number.isFinite(val)) return { k: "num", n: val + 0 };
+        if (typeof val === "string" && val.trim() !== "" && Number.isFinite(Number(val))) return { k: "num", n: Number(val) + 0 };
+        return undefined;
+      case "decimal":
+        if (typeof val === "number" && Number.isFinite(val)) return { k: "num", n: val + 0 };
+        if (typeof val === "string" && /^-?\d+(?:\.\d+)?$/.test(val)) return { k: "dec", s: val };
+        return undefined;
+      case "date": {
+        if (typeof val !== "string") return undefined;
+        const days = parseIsoDateDays(val);
+        return days !== undefined ? { k: "date", days } : undefined;
+      }
+      case "time": {
+        if (typeof val !== "string") return undefined;
+        const ns = parseIsoTimeNs(val);
+        return ns !== undefined ? { k: "time", ns } : undefined;
+      }
+      case "string":
+      case "enum":
+      case "uuid":
+      case "ip":
+        return typeof val === "string" ? { k: "str", v: val } : undefined;
+      case "bool":
+        return typeof val === "boolean" ? { k: "bool", v: val } : undefined;
+      default:
+        return undefined;
+    }
+  }
+  if (typeof val === "number" && Number.isFinite(val)) return { k: "num", n: val + 0 };
+  if (typeof val === "boolean") return { k: "bool", v: val };
+  if (typeof val === "string") return { k: "str", v: val };
+  return undefined;
+}
+
+function tighterMin(a: BoundProof | undefined, b: BoundProof | undefined): { min?: BoundVal; minExclusive?: boolean } {
   if (a?.min === undefined) return b?.min === undefined ? {} : { min: b.min, ...(b.minExclusive ? { minExclusive: true } : {}) };
   if (b?.min === undefined) return { min: a.min, ...(a.minExclusive ? { minExclusive: true } : {}) };
-  if (b.min > a.min) return { min: b.min, ...(b.minExclusive ? { minExclusive: true } : {}) };
-  if (a.min > b.min) return { min: a.min, ...(a.minExclusive ? { minExclusive: true } : {}) };
+  const cmp = compareBoundVals(b.min, a.min);
+  if (cmp === undefined) return { min: a.min, ...(a.minExclusive ? { minExclusive: true } : {}) };
+  if (cmp > 0) return { min: b.min, ...(b.minExclusive ? { minExclusive: true } : {}) };
+  if (cmp < 0) return { min: a.min, ...(a.minExclusive ? { minExclusive: true } : {}) };
   return { min: a.min, ...(a.minExclusive || b.minExclusive ? { minExclusive: true } : {}) };
 }
 
-function tighterMax(a: BoundProof | undefined, b: BoundProof | undefined): { max?: number; maxExclusive?: boolean } {
+function tighterMax(a: BoundProof | undefined, b: BoundProof | undefined): { max?: BoundVal; maxExclusive?: boolean } {
   if (a?.max === undefined) return b?.max === undefined ? {} : { max: b.max, ...(b.maxExclusive ? { maxExclusive: true } : {}) };
   if (b?.max === undefined) return { max: a.max, ...(a.maxExclusive ? { maxExclusive: true } : {}) };
-  if (b.max < a.max) return { max: b.max, ...(b.maxExclusive ? { maxExclusive: true } : {}) };
-  if (a.max < b.max) return { max: a.max, ...(a.maxExclusive ? { maxExclusive: true } : {}) };
+  const cmp = compareBoundVals(b.max, a.max);
+  if (cmp === undefined) return { max: a.max, ...(a.maxExclusive ? { maxExclusive: true } : {}) };
+  if (cmp < 0) return { max: b.max, ...(b.maxExclusive ? { maxExclusive: true } : {}) };
+  if (cmp > 0) return { max: a.max, ...(a.maxExclusive ? { maxExclusive: true } : {}) };
   return { max: a.max, ...(a.maxExclusive || b.maxExclusive ? { maxExclusive: true } : {}) };
 }
 
@@ -432,24 +614,55 @@ function intersectBounds(a: BoundProof | undefined, b: BoundProof | undefined): 
 
 function unionBounds(a: BoundProof | undefined, b: BoundProof | undefined): BoundProof | undefined {
   if (!a || !b) return undefined;
+  const minCmp = a.min !== undefined && b.min !== undefined ? compareBoundVals(a.min, b.min) : undefined;
   const minPart =
-    a.min !== undefined && b.min !== undefined
-      ? a.min < b.min
-        ? { min: a.min, ...(a.minExclusive ? { minExclusive: true } : {}) }
-        : b.min < a.min
-          ? { min: b.min, ...(b.minExclusive ? { minExclusive: true } : {}) }
-          : { min: a.min, ...(a.minExclusive && b.minExclusive ? { minExclusive: true } : {}) }
+    minCmp !== undefined
+      ? minCmp < 0
+        ? { min: a.min!, ...(a.minExclusive ? { minExclusive: true } : {}) }
+        : minCmp > 0
+          ? { min: b.min!, ...(b.minExclusive ? { minExclusive: true } : {}) }
+          : { min: a.min!, ...(a.minExclusive && b.minExclusive ? { minExclusive: true } : {}) }
       : {};
+  const maxCmp = a.max !== undefined && b.max !== undefined ? compareBoundVals(a.max, b.max) : undefined;
   const maxPart =
-    a.max !== undefined && b.max !== undefined
-      ? a.max > b.max
-        ? { max: a.max, ...(a.maxExclusive ? { maxExclusive: true } : {}) }
-        : b.max > a.max
-          ? { max: b.max, ...(b.maxExclusive ? { maxExclusive: true } : {}) }
-          : { max: a.max, ...(a.maxExclusive && b.maxExclusive ? { maxExclusive: true } : {}) }
+    maxCmp !== undefined
+      ? maxCmp > 0
+        ? { max: a.max!, ...(a.maxExclusive ? { maxExclusive: true } : {}) }
+        : maxCmp < 0
+          ? { max: b.max!, ...(b.maxExclusive ? { maxExclusive: true } : {}) }
+          : { max: a.max!, ...(a.maxExclusive && b.maxExclusive ? { maxExclusive: true } : {}) }
       : {};
   const out: BoundProof = { ...minPart, ...maxPart };
   return out.min === undefined && out.max === undefined ? undefined : out;
+}
+
+function dedupeBoundVals(vals: readonly BoundVal[]): BoundVal[] {
+  const out: BoundVal[] = [];
+  for (const v of vals) {
+    if (!out.some((e) => compareBoundVals(e, v) === 0)) out.push(v);
+  }
+  return out;
+}
+
+function intersectAllowed(a: readonly BoundVal[] | undefined, b: readonly BoundVal[] | undefined): readonly BoundVal[] | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return a.filter((v) => b.some((o) => compareBoundVals(v, o) === 0));
+}
+
+function unionAllowed(a: readonly BoundVal[] | undefined, b: readonly BoundVal[] | undefined): readonly BoundVal[] | undefined {
+  if (!a || !b) return undefined;
+  return dedupeBoundVals([...a, ...b]);
+}
+
+function stripNotNull(p: ColumnDomainProof): ColumnDomainProof | undefined {
+  if (!p.notNull) return p;
+  if (!p.bounds && !p.patterns?.size && !p.allowed) return undefined;
+  return {
+    ...(p.bounds ? { bounds: p.bounds } : {}),
+    ...(p.patterns?.size ? { patterns: p.patterns } : {}),
+    ...(p.allowed ? { allowed: p.allowed } : {}),
+  };
 }
 
 export function mergeDomainProof(a: ColumnDomainProof | undefined, b: ColumnDomainProof): ColumnDomainProof {
@@ -459,7 +672,14 @@ export function mergeDomainProof(a: ColumnDomainProof | undefined, b: ColumnDoma
     a.patterns && b.patterns
       ? new Set([...a.patterns, ...b.patterns])
       : a.patterns ?? b.patterns;
-  return { ...(bounds ? { bounds } : {}), ...(patterns?.size ? { patterns } : {}) };
+  const notNull = a.notNull || b.notNull ? (true as const) : undefined;
+  const allowed = intersectAllowed(a.allowed, b.allowed);
+  return {
+    ...(bounds ? { bounds } : {}),
+    ...(patterns?.size ? { patterns } : {}),
+    ...(notNull ? { notNull } : {}),
+    ...(allowed ? { allowed } : {}),
+  };
 }
 
 export function unionDomainProof(a: ColumnDomainProof | undefined, b: ColumnDomainProof | undefined): ColumnDomainProof | undefined {
@@ -469,28 +689,23 @@ export function unionDomainProof(a: ColumnDomainProof | undefined, b: ColumnDoma
     a.patterns && b.patterns
       ? new Set([...a.patterns].filter((p) => b.patterns!.has(p)))
       : undefined;
-  if (!bounds && !patterns?.size) return undefined;
-  return { ...(bounds ? { bounds } : {}), ...(patterns?.size ? { patterns } : {}) };
+  const notNull = a.notNull && b.notNull ? (true as const) : undefined;
+  const allowed = unionAllowed(a.allowed, b.allowed);
+  if (!bounds && !patterns?.size && !notNull && !allowed) return undefined;
+  return {
+    ...(bounds ? { bounds } : {}),
+    ...(patterns?.size ? { patterns } : {}),
+    ...(notNull ? { notNull } : {}),
+    ...(allowed ? { allowed } : {}),
+  };
 }
 
 const FLIP_CMP: Readonly<Record<string, "LT" | "LTE" | "GT" | "GTE" | "EQ">> = { LT: "GT", LTE: "GTE", GT: "LT", GTE: "LTE", EQ: "EQ" };
-
-function numericBoundLit(node: Node): number | undefined {
-  if (node.kind !== "lit") return undefined;
-  if (typeof node.value === "number" && Number.isFinite(node.value)) return node.value + 0;
-  if (typeof node.value === "string" && /^-?\d+(?:\.\d+)?$/.test(node.value)) {
-    const n = Number(node.value);
-    return Number.isFinite(n) ? n + 0 : undefined;
-  }
-  return undefined;
-}
+const STRICT_STR_PREDS = new Set(["str.match", "str.startsWith", "str.contains", "str.endsWith", "str.like", "str.ilike"]);
 
 export function collectPredicateDomainProofs(predicates: readonly Node[], out: Map<string, ColumnDomainProof>): void {
-  const addBound = (col: string, bounds: BoundProof) => {
-    out.set(col, mergeDomainProof(out.get(col), { bounds }));
-  };
-  const addPattern = (col: string, pat: string) => {
-    out.set(col, mergeDomainProof(out.get(col), { patterns: new Set([pat]) }));
+  const add = (col: string, proof: ColumnDomainProof) => {
+    out.set(col, mergeDomainProof(out.get(col), proof));
   };
   const isNullCol = (n: Node): string | undefined => (n.kind === "unary" && n.op === "IS_NULL" ? columnOf(n.arg) : undefined);
 
@@ -501,6 +716,11 @@ export function collectPredicateDomainProofs(predicates: readonly Node[], out: M
       stack.push(cur.rhs, cur.lhs);
       continue;
     }
+    if (cur.kind === "unary" && cur.op === "NOT" && cur.arg.kind === "unary" && cur.arg.op === "IS_NULL") {
+      const col = columnOf(cur.arg.arg);
+      if (col !== undefined) add(col, { notNull: true });
+      continue;
+    }
     if (cur.kind === "bin" && cur.op === "OR") {
       const nullA = isNullCol(cur.lhs);
       const nullB = isNullCol(cur.rhs);
@@ -509,41 +729,135 @@ export function collectPredicateDomainProofs(predicates: readonly Node[], out: M
         const sub = new Map<string, ColumnDomainProof>();
         collectPredicateDomainProofs([branch[1]], sub);
         const proved = sub.get(branch[0]);
-        if (proved) out.set(branch[0], mergeDomainProof(out.get(branch[0]), proved));
+        // `col.isNull().or(...)` explicitly admits NULL, so strip any notNull proof while retaining non-NULL bounds/patterns/sets.
+        const stripped = proved ? stripNotNull(proved) : undefined;
+        if (stripped) add(branch[0], stripped);
+      } else {
+        const subA = new Map<string, ColumnDomainProof>();
+        const subB = new Map<string, ColumnDomainProof>();
+        collectPredicateDomainProofs([cur.lhs], subA);
+        collectPredicateDomainProofs([cur.rhs], subB);
+        for (const [col, pa] of subA) {
+          const merged = unionDomainProof(pa, subB.get(col));
+          if (merged) add(col, merged);
+        }
       }
       continue;
     }
-    if (cur.kind === "builtin" && cur.name === "str.match") {
-      const col = columnOf(cur.args[0]);
-      const pat = cur.args[1];
-      if (col !== undefined && pat?.kind === "lit" && typeof pat.value === "string") addPattern(col, pat.value);
+    if (cur.kind === "in") {
+      const col = columnOf(cur.arg);
+      if (col !== undefined) {
+        const vals: BoundVal[] = [];
+        let allLits = cur.values.length > 0;
+        for (const v of cur.values) {
+          const bv = boundValFromLit(v);
+          if (!bv) { allLits = false; break; }
+          vals.push(bv);
+        }
+        let bounds: BoundProof | undefined;
+        if (allLits && vals.length > 0 && vals[0]!.k !== "bool") {
+          let lo: BoundVal = vals[0]!;
+          let hi: BoundVal = vals[0]!;
+          let ok = true;
+          for (let i = 1; i < vals.length; i++) {
+            const cLo = compareBoundVals(vals[i]!, lo);
+            const cHi = compareBoundVals(vals[i]!, hi);
+            if (cLo === undefined || cHi === undefined) { ok = false; break; }
+            if (cLo < 0) lo = vals[i]!;
+            if (cHi > 0) hi = vals[i]!;
+          }
+          if (ok) bounds = { min: lo, max: hi };
+        }
+        add(col, { notNull: true, ...(allLits ? { allowed: dedupeBoundVals(vals) } : {}), ...(bounds ? { bounds } : {}) });
+      }
       continue;
     }
-    if (cur.kind === "bin" && (cur.op === "EQ" || cur.op === "LT" || cur.op === "LTE" || cur.op === "GT" || cur.op === "GTE")) {
-      let col = columnOf(cur.lhs);
-      let num = numericBoundLit(cur.rhs);
-      let op = cur.op;
-      if (col === undefined || num === undefined) {
-        col = columnOf(cur.rhs);
-        num = numericBoundLit(cur.lhs);
+    if (cur.kind === "inSubquery") {
+      const col = columnOf(cur.arg);
+      if (col !== undefined) add(col, { notNull: true });
+      continue;
+    }
+    if (cur.kind === "builtin" && STRICT_STR_PREDS.has(cur.name)) {
+      const col = columnOf(cur.args[0]);
+      if (col !== undefined) {
+        if (cur.name === "str.match" && cur.args[1]?.kind === "lit" && typeof cur.args[1].value === "string") {
+          add(col, { notNull: true, patterns: new Set([cur.args[1].value]) });
+        } else {
+          add(col, { notNull: true });
+        }
+      }
+      continue;
+    }
+    if (cur.kind === "bin" && (cur.op === "EQ" || cur.op === "NEQ" || cur.op === "LT" || cur.op === "LTE" || cur.op === "GT" || cur.op === "GTE")) {
+      const lCol = columnOf(cur.lhs);
+      const rCol = columnOf(cur.rhs);
+      if (lCol !== undefined) add(lCol, { notNull: true });
+      if (rCol !== undefined) add(rCol, { notNull: true });
+      if (cur.op === "NEQ") continue;
+      let col = lCol;
+      let val = boundValFromLit(cur.rhs);
+      let op: "EQ" | "LT" | "LTE" | "GT" | "GTE" = cur.op;
+      if (col === undefined || val === undefined) {
+        col = rCol;
+        val = boundValFromLit(cur.lhs);
         op = FLIP_CMP[cur.op]!;
       }
-      if (col !== undefined && num !== undefined) {
-        if (op === "EQ") addBound(col, { min: num, max: num });
-        else if (op === "GT") addBound(col, { min: num, minExclusive: true });
-        else if (op === "GTE") addBound(col, { min: num });
-        else if (op === "LT") addBound(col, { max: num, maxExclusive: true });
-        else if (op === "LTE") addBound(col, { max: num });
+      if (col !== undefined && val !== undefined) {
+        if (op === "EQ") {
+          add(col, { notNull: true, allowed: [val], ...(val.k !== "bool" ? { bounds: { min: val, max: val } } : {}) });
+        } else if (val.k !== "bool") {
+          if (op === "GT") add(col, { notNull: true, bounds: { min: val, minExclusive: true } });
+          else if (op === "GTE") add(col, { notNull: true, bounds: { min: val } });
+          else if (op === "LT") add(col, { notNull: true, bounds: { max: val, maxExclusive: true } });
+          else if (op === "LTE") add(col, { notNull: true, bounds: { max: val } });
+        }
       }
     }
   }
 }
 
-export function boundsSatisfy(proved: BoundProof | undefined, req: { readonly min: number; readonly max: number; readonly minExclusive?: boolean; readonly maxExclusive?: boolean }): boolean {
-  if (proved?.min === undefined || proved?.max === undefined) return false;
-  const loOk = proved.min > req.min || (proved.min === req.min && (!req.minExclusive || proved.minExclusive === true));
-  const hiOk = proved.max < req.max || (proved.max === req.max && (!req.maxExclusive || proved.maxExclusive === true));
-  return loOk && hiOk;
+export function boundsSatisfy(
+  proved: BoundProof | undefined,
+  req: { readonly min?: LawBound; readonly max?: LawBound; readonly minExclusive?: boolean; readonly maxExclusive?: boolean },
+  rt?: RType,
+): boolean {
+  if (!proved) return false;
+  if (req.min !== undefined) {
+    if (proved.min === undefined) return false;
+    const reqMin = boundValFromLaw(req.min, rt);
+    if (!reqMin) return false;
+    const cmp = compareBoundVals(proved.min, reqMin);
+    if (cmp === undefined) return false;
+    if (!(cmp > 0 || (cmp === 0 && (!req.minExclusive || proved.minExclusive === true)))) return false;
+  }
+  if (req.max !== undefined) {
+    if (proved.max === undefined) return false;
+    const reqMax = boundValFromLaw(req.max, rt);
+    if (!reqMax) return false;
+    const cmp = compareBoundVals(proved.max, reqMax);
+    if (cmp === undefined) return false;
+    if (!(cmp < 0 || (cmp === 0 && (!req.maxExclusive || proved.maxExclusive === true)))) return false;
+  }
+  return req.min !== undefined || req.max !== undefined;
+}
+
+export function allowedSatisfies(
+  provedAllowed: readonly BoundVal[] | undefined,
+  reqValues: readonly LawMember[],
+  rt?: RType,
+): boolean {
+  if (!reqValues.length) return false;
+  const reqVals: BoundVal[] = [];
+  for (const v of reqValues) {
+    const bv = boundValFromLaw(v, rt);
+    if (!bv) return false;
+    reqVals.push(bv);
+  }
+  const has = (v: BoundVal): boolean => reqVals.some((r) => compareBoundVals(v, r) === 0);
+  if (rt?.kind === "enum" && rt.labels?.length && rt.labels.every((l) => has({ k: "str", v: l }))) return true;
+  if (rt?.kind === "bool" && has({ k: "bool", v: true }) && has({ k: "bool", v: false })) return true;
+  if (!provedAllowed) return false;
+  return provedAllowed.every(has);
 }
 
 function nextDomainProofs(node: PlanNode, inputs: readonly Proof[], cols: readonly Col[]): ReadonlyMap<string, ColumnDomainProof> | undefined {
@@ -609,28 +923,40 @@ function nextDomainProofs(node: PlanNode, inputs: readonly Proof[], cols: readon
     case "join": {
       if (node.how === "semi" || node.how === "anti") return from;
       const right = inputs[1]?.domainProofs;
-      if (!from?.size && !right?.size) return undefined;
+      if (!from?.size && !right?.size && (node.how !== "inner" || node.nullsEqual)) return undefined;
       const next = new Map<string, ColumnDomainProof>();
       const onSet = new Set(node.on);
-      if (from) for (const [col, p] of from) if (!onSet.has(col)) next.set(col, p);
+      if (from) {
+        for (const [col, p] of from) {
+          if (onSet.has(col)) continue;
+          const kept = node.how === "full" ? stripNotNull(p) : p;
+          if (kept) next.set(col, kept);
+        }
+      }
       if (right) {
         for (const [col, p] of right) {
           if (onSet.has(col)) continue;
           const idxBase = cols.findIndex((c) => c.name === col);
           const idxSuf = cols.findIndex((c) => c.name === col + node.rightSuffix);
           const outName = idxBase >= 0 && idxSuf > idxBase ? col + node.rightSuffix : col;
-          next.set(outName, p);
+          const kept = node.how === "left" || node.how === "full" ? stripNotNull(p) : p;
+          if (kept) next.set(outName, kept);
         }
       }
       for (const key of node.on) {
         const lp = from?.get(key);
         const rp = right?.get(key);
-        const combined =
+        let combined =
           node.how === "inner"
             ? (lp && rp ? mergeDomainProof(lp, rp) : lp ?? rp)
             : node.how === "left"
               ? lp
               : unionDomainProof(lp, rp);
+        if (node.how === "inner" && !node.nullsEqual) {
+          combined = mergeDomainProof(combined, { notNull: true });
+        } else if (node.how === "full" && combined) {
+          combined = stripNotNull(combined);
+        }
         if (combined) next.set(key, combined);
       }
       return next.size ? next : undefined;
@@ -646,7 +972,8 @@ function nextDomainProofs(node: PlanNode, inputs: readonly Proof[], cols: readon
           const idxBase = cols.findIndex((c) => c.name === col);
           const idxSuf = cols.findIndex((c) => c.name === col + node.rightSuffix);
           const outName = idxBase >= 0 && idxSuf > idxBase ? col + node.rightSuffix : col;
-          next.set(outName, p);
+          const kept = node.how === "left" ? stripNotNull(p) : p;
+          if (kept) next.set(outName, kept);
         }
       }
       return next.size ? next : undefined;
@@ -738,12 +1065,22 @@ function hold(
     proved = unique.some((one) => one.verdict === "proved" && one.keys.every((key) => (law.keys as readonly string[]).includes(key)));
     why = "no uniqueness proof covers these keys (aggregation, distinct(), or latestBy() establish uniqueness; joins or unions that can duplicate rows lose it)";
   } else if (law.kind === "notNull") {
-    const nullable = law.columns.filter((name) => cols.find((col) => col.name === name)?.rt.nullable !== false);
-    proved = !nullable.length;
-    why = `${listed(nullable)} can be NULL`;
+    const stillNullable = law.columns.filter((name) => {
+      const col = cols.find((c) => c.name === name);
+      if (col && col.rt.nullable === false) return false;
+      if (domainProofs?.get(name)?.notNull === true) return false;
+      return true;
+    });
+    proved = !stillNullable.length;
+    why = `${listed(stillNullable)} can be NULL`;
   } else if (law.kind === "between") {
-    proved = boundsSatisfy(domainProofs?.get(law.column)?.bounds, law);
-    why = `no filter enforces bounds ${law.minExclusive ? "(" : "["}${law.min}, ${law.max}${law.maxExclusive ? ")" : "]"} on ${quote(law.column)} (ClickHouse CHECK constraints are not verified on pre-existing rows)`;
+    const col = cols.find((c) => c.name === law.column);
+    proved = boundsSatisfy(domainProofs?.get(law.column)?.bounds, law, col?.rt);
+    why = `no filter enforces bounds ${formatRange(law)} on ${quote(law.column)} (ClickHouse CHECK constraints are not verified on pre-existing rows)`;
+  } else if (law.kind === "in") {
+    const col = cols.find((c) => c.name === law.column);
+    proved = allowedSatisfies(domainProofs?.get(law.column)?.allowed, law.values, col?.rt);
+    why = `no filter or closed type restricts ${quote(law.column)} to [${law.values.map((v) => JSON.stringify(v)).join(", ")}] (ClickHouse CHECK constraints are not verified on pre-existing rows)`;
   } else {
     proved = domainProofs?.get(law.column)?.patterns?.has(law.pattern) === true;
     why = `no filter enforces pattern ${quote(law.pattern)} on ${quote(law.column)} (ClickHouse CHECK constraints are not verified on pre-existing rows)`;

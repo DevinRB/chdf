@@ -17,7 +17,9 @@ disjunction    = conjunction, { sep, "or", sep, conjunction } ;
 conjunction    = negation, { sep, "and", sep, negation } ;
 negation       = "not", sep, negation | comparison ;
 (* Comparisons do not chain. *)
-comparison     = sum, [ ws, comparator, ws, sum ] ;
+comparison     = sum, [ ws, comparator, ws, sum
+                      | sep, [ "not", sep ], "in", ( ws, "(", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], ")" | sep, interpolation )
+                      | sep, [ "not", sep ], "between", sep, sum, sep, "and", sep, sum ] ;
 comparator     = "<=" | ">=" | "!=" | "=" | "<" | ">" ;
 sum            = product, { ws, ( "+" | "-" ), ws, product } ;
 product        = unary, { ws, ( "*" | "/" | "%" ), ws, unary } ;
@@ -28,23 +30,29 @@ power          = primary, [ ws, "^", ws, unary ] ;
 primary        = number | string | boolean | "null" | interpolation | call | identifier
                | "(", ws, disjunction, ws, ")" ;
 
-(* A call is a built-in, its receiver first, a reduction, a null helper, or a server function. Anything else is E-NAME. *)
-call           = function, ws, "(", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], ")" ;
-function       = builtin | reduction | "now" | "isNull" | "notNull" | "fillNull" | "fn.", name ;
+(* A call is a reduction (with optional .where()/.distinct() combinators), a built-in (its receiver first), a helper, or a server function. Anything else is E-NAME. *)
+call           = reduction, ws, "(", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], ")", combinator
+               | other-fn, ws, "(", ws, [ disjunction, { ws, ",", ws, disjunction }, ws ], ")" ;
+combinator     = { ws, ".", ws, ( "where", ws, "(", ws, disjunction, ws, ")" | "distinct", ws, "(", ws, ")" ) } ;
+other-fn       = builtin | "map.at" | "map.keys" | "now" | "ago" | "dictGet" | "subquery" | "if" | "when" | "isNull" | "notNull" | "fillNull" | "fn.", name ;
 builtin        = "str.len" | "str.lower" | "str.upper" | "str.slice" | "str.contains" | "str.startsWith"
-               | "str.endsWith" | "str.like" | "str.concat" | "str.replace" | "str.trim" | "str.trimLeft"
-               | "str.trimRight" | "str.split" | "str.match" | "str.extract" | "str.replaceRegex" | "str.padLeft" | "str.padRight"
-               | "str.position" | "bytes.len" | "bytes.slice" | "dt.floor" | "dt.floorDate" | "dt.diff"
+               | "str.endsWith" | "str.like" | "str.ilike" | "str.concat" | "str.replace" | "str.replaceOne"
+               | "str.trim" | "str.trimLeft" | "str.trimRight" | "str.split" | "str.match" | "str.extract"
+               | "str.extractAll" | "str.replaceRegex" | "str.padLeft" | "str.padRight" | "str.position"
+               | "bytes.len" | "bytes.slice" | "dt.floor" | "dt.floorDate" | "dt.diff"
                | "dt.year" | "dt.month" | "dt.day" | "dt.hour" | "dt.minute" | "dt.second" | "dt.dayOfWeek"
                | "dt.week" | "dt.quarter" | "dt.format" | "dt.parse" | "arr.len" | "arr.at"
                | "arr.contains" | "arr.map" | "arr.filter" | "arr.exists" | "arr.all" | "arr.distinct" | "arr.sort"
-               | "arr.flatten" | "arr.sum" | "jsonPath" | "tupleAt" | "keys" | "plus" | "minus"
+               | "arr.flatten" | "arr.sum" | "arr.join" | "arr.reverse" | "arr.slice" | "arr.indexOf" | "arr.min" | "arr.max"
+               | "map.values" | "map.contains" | "map.len"
+               | "jsonPath" | "jsonHas" | "jsonKeys" | "tupleAt" | "tupleField" | "keys" | "plus" | "minus"
                | "lastDayOfMonth" | "isEndOfMonth" | "addMonths" | "addDays" | "startOfQuarter"
                | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfQuarter" | "endOfYear" | "addYears" | "addWeeks" | "round"
                | "floor" | "ceil" | "sign" | "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc"
-               | "coalesce" | "greatest" | "least" | "unbrand" ;
+               | "coalesce" | "greatest" | "least" | "nullIf" | "clamp" | "unbrand" ;
 reduction      = "count" | "sum" | "sumOrNull" | "mean" | "min" | "max" | "nunique" | "quantile" | "median"
-               | "std" | "var" | "cov" | "corr" | "wavg" | "first" | "last" | "argMax" | "argMin"
+               | "std" | "var" | "cov" | "corr" | "wavg" | "first" | "last" | "argMax" | "argMin" | "ewm"
+               | "rowNumber" | "rank" | "denseRank" | "ntile" | "percentRank" | "cumeDist" | "nthValue"
                | "groupArray" | "groupUniqArray" | "stringAgg" | "any" | "anyLast" ;
 
 (* A column, by its name: a word that is no keyword, or any name in double quotes, "" for one quote. *)

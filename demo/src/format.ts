@@ -1100,12 +1100,22 @@ export function labelForPlanNode(node: PlanNode): string {
 }
 
 export function formatLawText(lawSpec: Law): string {
+  const fmtVal = (v: number | bigint | string | boolean): string => (typeof v === "bigint" ? `${v}n` : JSON.stringify(v));
   if (lawSpec.kind === "unique") return `law.unique(${lawSpec.keys.map((k) => JSON.stringify(k)).join(", ")})`;
   if (lawSpec.kind === "notNull") return `law.notNull(${lawSpec.columns.map((c) => JSON.stringify(c)).join(", ")})`;
   if (lawSpec.kind === "between") {
     const opts = [lawSpec.minExclusive ? "minExclusive: true" : "", lawSpec.maxExclusive ? "maxExclusive: true" : ""].filter(Boolean);
-    return `law.between(${JSON.stringify(lawSpec.column)}, ${lawSpec.min}, ${lawSpec.max}${opts.length ? `, { ${opts.join(", ")} }` : ""})`;
+    if (lawSpec.min !== undefined && lawSpec.max !== undefined) {
+      return `law.between(${JSON.stringify(lawSpec.column)}, ${fmtVal(lawSpec.min)}, ${fmtVal(lawSpec.max)}${opts.length ? `, { ${opts.join(", ")} }` : ""})`;
+    }
+    const parts = [
+      lawSpec.min !== undefined ? `min: ${fmtVal(lawSpec.min)}` : "",
+      lawSpec.max !== undefined ? `max: ${fmtVal(lawSpec.max)}` : "",
+      ...opts,
+    ].filter(Boolean);
+    return `law.between(${JSON.stringify(lawSpec.column)}, { ${parts.join(", ")} })`;
   }
+  if (lawSpec.kind === "in") return `law.in(${JSON.stringify(lawSpec.column)}, [${lawSpec.values.map(fmtVal).join(", ")}])`;
   if (lawSpec.kind === "matches") return `law.matches(${JSON.stringify(lawSpec.column)}, ${JSON.stringify(lawSpec.pattern)})`;
   const causalOpts: string[] = [`granularity: ${JSON.stringify(lawSpec.granularity)}`];
   if (lawSpec.allowLookahead?.length) {

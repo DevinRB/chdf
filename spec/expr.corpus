@@ -278,6 +278,59 @@
 + last(price)
 + argMax(price, ts)
 + argMin(price, series_id = 'DGS10', ts)
++ ewm(price, '5d', ts)
++ rowNumber(ts)
++ rank(price)
++ denseRank(price)
++ ntile(4, ts)
++ percentRank(price)
++ cumeDist(price)
++ nthValue(price, 2, ts)
++ groupArray(tag)
++ groupUniqArray(tag)
++ stringAgg(tag, ',')
++ any(region)
++ anyLast(region)
++ sum(price).where(qty > 0)
++ count().where(active)
++ sum(price).distinct()
++ sum(price).where(qty > 0).distinct()
++ sum(price).distinct().where(qty > 0)
++ x in (1, 2, 3)
++ x not in ('a', 'b')
++ x in ${}
++ x not in ${}
++ x in ()
++ x between 0 and 10
++ x not between 0 and 10
++ x between a + 1 and b * 2
++ in + between
++ if(x > 0, 'pos', 'neg')
++ when(x > 10, 'hi', x > 0, 'mid', 'lo')
++ ago('1h')
++ dictGet('market.venues', 'name', venue_id)
++ subquery(${})
++ map.at(m, 'k')
++ map.keys(m)
++ map.values(m)
++ map.contains(m, 'k')
++ map.len(m)
++ nullIf(x, 0)
++ clamp(x, 0, 100)
++ str.ilike(s, 'a%')
++ str.replaceOne(s, 'a', 'b')
++ str.extractAll(s, '([0-9]+)')
++ arr.join(xs, ',')
++ arr.reverse(xs)
++ arr.slice(xs, 1, 2)
++ arr.indexOf(xs, 1)
++ arr.min(xs)
++ arr.max(xs)
++ arr.sort(xs, 'desc')
++ tupleField(tup, 'a')
++ jsonHas(j, 'a.b')
++ jsonKeys(j)
++ jsonKeys(j, 'a')
 + count + sum
 - abs(x)
 - lower(name)
@@ -298,3 +351,12 @@
 - "str.lower"(s)
 - not(x)
 - (x)(y)
+- x in${}
+- x between(1) and 2
+- sum(x).foo()
+- sum(x).where()
+- sum(x).distinct(1)
+- a in (1) = true
+- a between 1 and 2 = true
+- str.lower(s).where(x > 0)
+

@@ -645,20 +645,25 @@ export type Literal = { readonly type: "number"; readonly text: string } | { rea
 export type Comparison = "=" | "!=" | "<" | "<=" | ">" | ">=";
 
 /**
- * `col IN (literals)`, a comparison of a column with a literal, `col BETWEEN a AND b`, and an AND of
- * those. A server stores BETWEEN as two comparisons (decision 0017), so it arrives as an `and`; text
- * that still says BETWEEN is read too.
+ * Recognised CHECK constraint shapes of spec §4.2: `col IN (literals)`, comparisons of a column with a literal,
+ * `col BETWEEN a AND b`, `match(col, '...')`, `startsWith(col, '...')`, `length(col) <op> n` / `BETWEEN`,
+ * `notEmpty(col)`, and conjunctions (`AND`) of those.
  */
 export type Shape =
   | { readonly shape: "in"; readonly column: string; readonly values: readonly Literal[] }
   | { readonly shape: "compare"; readonly column: string; readonly op: Comparison; readonly value: Literal }
   | { readonly shape: "between"; readonly column: string; readonly low: Literal; readonly high: Literal }
   | { readonly shape: "match"; readonly column: string; readonly pattern: string }
+  | { readonly shape: "startsWith"; readonly column: string; readonly prefix: string }
+  | { readonly shape: "length"; readonly column: string; readonly op: Comparison; readonly value: number }
+  | { readonly shape: "lengthBetween"; readonly column: string; readonly low: number; readonly high: number }
+  | { readonly shape: "notEmpty"; readonly column: string }
   | { readonly shape: "and"; readonly parts: readonly Exclude<Shape, { shape: "and" }>[] };
 
 const KEYWORDS = new Set(["AND", "OR", "NOT", "IN", "BETWEEN", "IS", "NULL", "LIKE", "ILIKE", "GLOBAL", "AS", "CASE", "WHEN", "THEN", "ELSE", "END", "TRUE", "FALSE", "DIV", "MOD", "INTERVAL", "SELECT"]);
 const COMPARE: Readonly<Record<string, Comparison>> = { "=": "=", "==": "=", "!=": "!=", "<>": "!=", "<": "<", "<=": "<=", ">": ">", ">=": ">=" };
 const FLIP: Readonly<Record<Comparison, Comparison>> = { "=": "=", "!=": "!=", "<": ">", "<=": ">=", ">": "<", ">=": "<=" };
+const LENGTH_FNS = new Set(["length", "lengthutf8", "char_length", "character_length"]);
 
 /** A constraint's expression as one of the recognised shapes, or null: anything else is kept as text. Never throws. */
 export function recognise(expression: string): Shape | null {
@@ -699,32 +704,100 @@ export function recognise(expression: string): Shape | null {
     }
     return null;
   };
+  const nonNegInt = (): number | null => {
+    const mark = at;
+    const tok = peek();
+    if (tok?.kind === "number" && /^\d+$/.test(tok.text)) {
+      const n = Number(tok.text);
+      if (Number.isSafeInteger(n)) {
+        at++;
+        return n;
+      }
+    }
+    at = mark;
+    return null;
+  };
+  const lengthCall = (): string | null => {
+    const mark = at;
+    const tok = peek();
+    if (tok?.kind === "word" && LENGTH_FNS.has(tok.text.toLowerCase()) && isPunct(list[at + 1], "(")) {
+      at += 2;
+      const name = column();
+      if (name !== null && isPunct(peek(), ")")) {
+        at++;
+        return name;
+      }
+    }
+    at = mark;
+    return null;
+  };
   const comparison = (): Comparison | undefined => (peek()?.kind === "punct" ? COMPARE[peek()!.text] : undefined);
   const atom = (): Exclude<Shape, { shape: "and" }> | null => {
     const mark = at;
     const fnTok = peek();
-    if (fnTok?.kind === "word" && fnTok.text === "match" && isPunct(list[at + 1], "(")) {
-      at += 2;
-      const name = column();
-      if (name !== null && isPunct(peek(), ",")) {
-        at++;
-        const pat = peek();
-        if (pat?.kind === "string") {
+    if (fnTok?.kind === "word" && isPunct(list[at + 1], "(")) {
+      if (fnTok.text === "match" || fnTok.text === "startsWith" || fnTok.text === "startsWithUTF8") {
+        at += 2;
+        const name = column();
+        if (name !== null && isPunct(peek(), ",")) {
           at++;
-          if (isPunct(peek(), ")")) {
+          const pat = peek();
+          if (pat?.kind === "string") {
             at++;
-            return { shape: "match", column: name, pattern: pat.value };
+            if (isPunct(peek(), ")")) {
+              at++;
+              return fnTok.text === "match"
+                ? { shape: "match", column: name, pattern: pat.value }
+                : { shape: "startsWith", column: name, prefix: pat.value };
+            }
           }
         }
+        at = mark;
+        return null;
       }
-      at = mark;
-      return null;
+      if (fnTok.text === "notEmpty") {
+        at += 2;
+        const name = column();
+        if (name !== null && isPunct(peek(), ")")) {
+          at++;
+          return { shape: "notEmpty", column: name };
+        }
+        at = mark;
+        return null;
+      }
+      const lenCol = lengthCall();
+      if (lenCol !== null) {
+        if (isWord(peek(), "BETWEEN")) {
+          at++;
+          const low = nonNegInt();
+          if (low !== null && isWord(peek(), "AND")) {
+            at++;
+            const high = nonNegInt();
+            if (high !== null) return { shape: "lengthBetween", column: lenCol, low, high };
+          }
+          at = mark;
+          return null;
+        }
+        const op = comparison();
+        if (op) {
+          at++;
+          const val = nonNegInt();
+          if (val !== null) return { shape: "length", column: lenCol, op, value: val };
+        }
+        at = mark;
+        return null;
+      }
     }
     const left = literal();
     if (left) {
       const op = comparison();
       if (op) {
         at++;
+        const lenCol = lengthCall();
+        if (lenCol !== null && left.type === "number" && /^\d+$/.test(left.text)) {
+          const val = Number(left.text);
+          if (Number.isSafeInteger(val)) return { shape: "length", column: lenCol, op: FLIP[op], value: val };
+        }
         const name = column();
         if (name !== null) return { shape: "compare", column: name, op: FLIP[op], value: left };
       }
@@ -959,7 +1032,7 @@ function bare(d: ChDtype): ChDtype {
 
 // ---- domains (spec §4.2) -----------------------------------------------------------------
 
-/** What an atom of a recognised CHECK says of its column, in canonical text: a list, bounds, or regex pattern. */
+/** What an atom of a recognised CHECK says of its column, in canonical text: a list, bounds, regex pattern, or length bounds. */
 interface Declared {
   list?: string[];
   min?: string;
@@ -967,8 +1040,12 @@ interface Declared {
   minExclusive?: boolean;
   maxExclusive?: boolean;
   pattern?: string;
+  lengthMin?: number;
+  lengthMax?: number;
   readonly sources: Set<DomainSource>;
 }
+
+const escapeRegex = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** A canonical value as something that has an order, where its type has one this file knows. */
 function ordered(text: string, rt: RType): bigint | number | null {
@@ -1018,6 +1095,15 @@ function narrow(into: Declared, atom: Exclude<Shape, { shape: "and" }>, rt: RTyp
     }
     into.sources.add("constraint");
   };
+  const tightenLength = (side: "min" | "max", bound: number): void => {
+    if (rt.kind !== "string" || !Number.isSafeInteger(bound) || bound < 0) return;
+    if (side === "min") {
+      if (into.lengthMin === undefined || bound > into.lengthMin) into.lengthMin = bound;
+    } else {
+      if (into.lengthMax === undefined || bound < into.lengthMax) into.lengthMax = bound;
+    }
+    into.sources.add("constraint");
+  };
   const listed = (values: readonly Literal[]): void => {
     const texts = values.map((value) => canonicalLiteral(value, rt));
     if (texts.includes(null)) return;
@@ -1033,10 +1119,47 @@ function narrow(into: Declared, atom: Exclude<Shape, { shape: "and" }>, rt: RTyp
     }
     return;
   }
+  if (atom.shape === "startsWith") {
+    if (rt.kind === "string" && atom.prefix.length > 0 && into.pattern === undefined) {
+      into.pattern = `^${escapeRegex(atom.prefix)}`;
+      into.sources.add("constraint");
+    }
+    return;
+  }
+  if (atom.shape === "notEmpty") {
+    tightenLength("min", 1);
+    return;
+  }
+  if (atom.shape === "lengthBetween") {
+    tightenLength("min", atom.low);
+    tightenLength("max", atom.high);
+    return;
+  }
+  if (atom.shape === "length") {
+    if (atom.op === "=") {
+      tightenLength("min", atom.value);
+      tightenLength("max", atom.value);
+    } else if (atom.op === ">=") {
+      tightenLength("min", atom.value);
+    } else if (atom.op === ">") {
+      tightenLength("min", atom.value + 1);
+    } else if (atom.op === "<=") {
+      tightenLength("max", atom.value);
+    } else if (atom.op === "<") {
+      if (atom.value > 0) tightenLength("max", atom.value - 1);
+    } else if (atom.op === "!=" && atom.value === 0) {
+      tightenLength("min", 1);
+    }
+    return;
+  }
   if (atom.shape === "in") return listed(atom.values);
   if (atom.shape === "between") {
     tighten("min", canonicalLiteral(atom.low, rt));
     return tighten("max", canonicalLiteral(atom.high, rt));
+  }
+  if (atom.op === "!=" && atom.value.type === "string" && atom.value.value === "") {
+    tightenLength("min", 1);
+    return;
   }
   const value = canonicalLiteral(atom.value, rt);
   if (atom.op === "=") return listed([atom.value]);
@@ -1094,10 +1217,19 @@ export function domainOf(name: string, dtype: ChDtype, shapes: readonly Shape[] 
         ...(found.max !== undefined && found.maxExclusive ? { maxExclusive: true } : {}),
       }
     : undefined;
+  const length = found.lengthMin !== undefined || found.lengthMax !== undefined
+    ? {
+        standing: "declared" as const,
+        ...(found.lengthMin === undefined ? {} : { min: found.lengthMin }),
+        ...(found.lengthMax === undefined ? {} : { max: found.lengthMax }),
+        sources,
+      }
+    : undefined;
   return {
     ...(found.list ? { list: { standing: "declared", sources, values: found.list.map((value) => ({ value })) } } : {}),
     ...(range ? { range } : {}),
     ...(found.pattern !== undefined ? { pattern: { standing: "declared", regex: found.pattern, sources } } : {}),
+    ...(length ? { length } : {}),
   };
 }
 
@@ -1393,10 +1525,16 @@ function staticType(
       case "array": return name(`TArray<${of(d.item)}, ${isNullable(d.item)}>`);
       case "map": return name(`TMap<${of(d.key)}, ${of(d.value)}>`);
       case "json": return name("TJson");
-      case "tuple":
-        return d.elements.length > 0
-          ? name(`TTuple<readonly [${d.elements.map((el) => `${name("ColType")}<${of(el.dtype)}, ${isNullable(el.dtype)}>`).join(", ")}]>`)
-          : name("TOpaque");
+      case "tuple": {
+        if (d.elements.length === 0) return name("TOpaque");
+        const items = d.elements.map((el) => `${name("ColType")}<${of(el.dtype)}, ${isNullable(el.dtype)}>`);
+        const namedFields = d.elements
+          .map((el, i) => (el.name !== undefined ? `readonly ${property(el.name)}: ${items[i]}` : undefined))
+          .filter((entry): entry is string => entry !== undefined);
+        return namedFields.length > 0
+          ? name(`TTuple<readonly [${items.join(", ")}], { ${namedFields.join("; ")} }>`)
+          : name(`TTuple<readonly [${items.join(", ")}]>`);
+      }
       case "opaque": return d.text === "JSON" || /^JSON\(/.test(d.text) ? name("TJson") : name("TOpaque");
       default: return name("TOpaque");
     }
@@ -1540,6 +1678,10 @@ function domainPreview(column: ColumnInfo, observedValues?: readonly string[]): 
   }
   if (column.domain.pattern) {
     parts.push(`pattern: /${escapeJsDocInline(column.domain.pattern.regex)}/`);
+  }
+  if (column.domain.length) {
+    const l = column.domain.length;
+    parts.push(`length: ${l.min ?? ""}..${l.max ?? ""}`);
   }
   return parts.length ? parts.join(" · ") : undefined;
 }

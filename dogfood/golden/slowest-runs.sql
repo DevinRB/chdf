@@ -4,7 +4,7 @@
 --   chdf 0.5.0
 --   scan(chdf, runs)
 --     .filter(status.eq('completed':String))
---     .assign(place: rank(orderBy: [duration_s.desc()]).window({ by: [workflow], kind: 'over', support: 'joint' }))
+--     .assign(place: rank(orderBy: [duration_s.desc()]).over(by: [workflow]))
 --     .filter(place.le(3:UInt64))
 --     .select(workflow: workflow, place: place, id: id, duration_s: duration_s)
 --     .sortBy(workflow.asc(), place.asc(), id.asc())

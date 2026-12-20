@@ -24,7 +24,7 @@ import { catalogSources, described, frameInfo } from "./info.ts";
 import { known, loadPlan, readRoles } from "./load.ts";
 import { IR_VERSION, canonicalText, type Bucket, type Named, type Plan, type PlanNode, type SortKey } from "./plan.ts";
 import { NONE, finalized, incoherent, named, report, scanned, step, type Facts } from "./roles.ts";
-import { NO_PROOF, ledgerOf, meets, prove, refusedNode, type Proof } from "./evidence.ts";
+import { NO_PROOF, boundValFromLaw, compareBoundVals, ledgerOf, meets, prove, refusedNode, type Proof } from "./evidence.ts";
 import { FRAME_BRAND, isFrame as isFrameBrand, localSubquery, registerFrameData, registerFramePinned, subqueryFrame } from "./semantics.ts";
 import { ROOT_PLACE, placePath, quote, rawQuerySourceKey, sourceKey, stepPlace, userName, type Col, type Compiled, type Place } from "./sql.ts";
 import { atMost, given, strict, takes } from "./takes.ts";
@@ -108,6 +108,57 @@ const LISTED = new WeakSet<object>();
  * hold one twice, and a record can say neither.
  */
 export const listed = <T extends object>(pairs: T): T => (LISTED.add(pairs), pairs);
+
+function nameMatcher(pattern: unknown, what: string): (name: string) => boolean {
+  if (pattern instanceof RegExp) {
+    // Strip global/sticky flags so repeated .test() across columns is stateless.
+    const re = new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ""));
+    return (name) => re.test(name);
+  }
+  if (typeof pattern === "function") return (name) => Boolean((pattern as (n: string) => unknown)(name));
+  return fail("E-TYPE", `${what} expects a RegExp or predicate function (name) => boolean.`);
+}
+
+/** Resolve matched column names for `dropMatching(pattern)`. */
+export function resolveDropMatching(names: readonly string[], pattern: unknown): string[] {
+  const pred = nameMatcher(pattern, "dropMatching()");
+  return names.filter((n) => pred(n));
+}
+
+/** Resolve changed `[from, to]` pairs for `renameWith(fn | pattern, replacement | options)`. */
+export function resolveRenameWith(names: readonly string[], fnOrPattern: unknown, replacement?: unknown): [string, string][] {
+  let transform: (name: string) => string;
+  if (typeof fnOrPattern === "function") {
+    if (replacement !== undefined) fail("E-TYPE", "renameWith(fn) takes a single callback function.");
+    transform = (name) => {
+      const next = (fnOrPattern as (n: string) => unknown)(name);
+      if (typeof next !== "string") fail("E-TYPE", `renameWith() callback must return a string for column ${JSON.stringify(name)}.`);
+      return next;
+    };
+  } else if (fnOrPattern instanceof RegExp) {
+    if (typeof replacement !== "string") fail("E-TYPE", "renameWith(pattern, replacement) requires a string replacement.");
+    const re = new RegExp(fnOrPattern.source, fnOrPattern.flags);
+    transform = (name) => {
+      re.lastIndex = 0;
+      return name.replace(re, replacement);
+    };
+  } else if (fnOrPattern !== null && typeof fnOrPattern === "object" && !Array.isArray(fnOrPattern)) {
+    if (replacement !== undefined) fail("E-TYPE", "renameWith(options) takes a single options object.");
+    const opts = given(fnOrPattern, "renameWith", "prefix", "suffix", "match") as { prefix?: unknown; suffix?: unknown; match?: unknown };
+    const prefix = opts.prefix === undefined ? "" : typeof opts.prefix === "string" ? opts.prefix : fail("E-TYPE", "renameWith() prefix must be a string.");
+    const suffix = opts.suffix === undefined ? "" : typeof opts.suffix === "string" ? opts.suffix : fail("E-TYPE", "renameWith() suffix must be a string.");
+    const pred = opts.match === undefined ? undefined : nameMatcher(opts.match, "renameWith() match");
+    transform = (name) => (!pred || pred(name) ? `${prefix}${name}${suffix}` : name);
+  } else {
+    fail("E-TYPE", "renameWith() expects a callback (name) => string, (pattern, replacement), or { prefix?, suffix?, match? }.");
+  }
+  const pairs: [string, string][] = [];
+  for (const name of names) {
+    const next = userName(transform(name), "renameWith");
+    if (next !== name) pairs.push([name, next]);
+  }
+  return pairs;
+}
 
 /** Criteria, as a callback returns them or as they are passed: each a boolean row expression. */
 function criteria(made: unknown, into: Node[], scope?: FormulaScope): void {
@@ -590,6 +641,14 @@ export class Fr {
     });
   }
 
+  dropMatching(pattern: unknown): Fr {
+    return this.#atVerb(() => {
+      if (this.cols.length === 0) fail("E-TYPE", "dropMatching() requires a known schema.");
+      const matched = resolveDropMatching(this.cols.map((c) => c.name), pattern);
+      return matched.length ? this.drop(...matched) : this;
+    });
+  }
+
   rename(names: Record<string, string>): Fr {
     return this.#atVerb(() => {
       const pairs = entries(names, "rename").map(([from, to]) => [this.#has(from).name, userName(to, "rename")] as const);
@@ -597,6 +656,14 @@ export class Fr {
       unique(pairs.map(([from]) => from), "rename");
       const map = new Map(pairs);
       return this.#make({ kind: "rename", source: this.node, pairs: Object.freeze(pairs) }, this.cols.map((c) => (map.has(c.name) ? { name: map.get(c.name)!, rt: c.rt } : c)));
+    });
+  }
+
+  renameWith(fnOrPattern: unknown, replacement?: unknown): Fr {
+    return this.#atVerb(() => {
+      if (this.cols.length === 0) fail("E-TYPE", "renameWith() requires a known schema.");
+      const pairs = resolveRenameWith(this.cols.map((c) => c.name), fnOrPattern, replacement);
+      return pairs.length ? this.rename(listed(pairs) as unknown as Record<string, string>) : this;
     });
   }
 
@@ -1260,7 +1327,7 @@ export class Fr {
   expect(spec: unknown, options?: { check?: unknown; assume?: unknown }): Fr {
     return this.#atVerb(() => {
       const given = (spec as { law?: Record<string, unknown> } | null | undefined)?.law;
-      const kind = choice(given?.["kind"], "Law kind in expect()", "unique", "notNull", "causal", "between", "matches");
+      const kind = choice(given?.["kind"], "Law kind in expect()", "unique", "notNull", "causal", "between", "in", "matches");
       const columns = (value: unknown): readonly string[] => Object.freeze(this.#names(value, `law.${kind}`));
       let law: Record<string, unknown>;
       if (kind === "causal") {
@@ -1294,20 +1361,93 @@ export class Fr {
         law = { kind, columns: columns(given!["columns"]) };
       } else if (kind === "between") {
         const col = this.#has(typeof given?.["column"] === "string" ? given["column"] : "");
-        if (col.rt.kind !== "any" && !/^(int|float|decimal)$/.test(col.rt.kind)) {
-          fail("E-TYPE", `law.between(${JSON.stringify(col.name)}) requires a numeric column (Int, Float, or Decimal), not ${col.rt.text || col.rt.kind}.`);
+        if (col.rt.kind !== "any" && !/^(int|float|decimal|date|time|string)$/.test(col.rt.kind)) {
+          fail("E-TYPE", `law.between(${JSON.stringify(col.name)}) requires an ordered scalar column (Int, Float, Decimal, Date, DateTime, or String), not ${col.rt.text || col.rt.kind}.`);
         }
-        const min = given!["min"];
-        const max = given!["max"];
-        if (typeof min !== "number" || !Number.isFinite(min) || typeof max !== "number" || !Number.isFinite(max)) {
-          fail("E-TYPE", "law.between bounds must be finite numbers.");
+        const rawMin = given!["min"];
+        const rawMax = given!["max"];
+        if (rawMin === undefined && rawMax === undefined) {
+          fail("E-TYPE", "law.between requires at least one of min or max.");
         }
-        const minExclusive = given!["minExclusive"] === true;
-        const maxExclusive = given!["maxExclusive"] === true;
-        if (min > max || (min === max && (minExclusive || maxExclusive))) {
-          fail("E-TYPE", `law.between lower bound (${min}) must not exceed upper bound (${max}).`);
+        const checkBound = (raw: unknown, side: "min" | "max"): number | string => {
+          if (typeof raw === "number") {
+            if (!Number.isFinite(raw)) fail("E-TYPE", `law.between ${side} bound must be finite.`);
+            const n = raw + 0;
+            if (col.rt.kind !== "any" && boundValFromLaw(n, col.rt) === undefined) {
+              fail("E-TYPE", `law.between ${side} bound ${JSON.stringify(raw)} is incompatible with column ${JSON.stringify(col.name)} (${col.rt.text || col.rt.kind}).`);
+            }
+            return n;
+          }
+          if (typeof raw === "string") {
+            if (col.rt.kind !== "any" && boundValFromLaw(raw, col.rt) === undefined) {
+              fail("E-TYPE", `law.between ${side} bound ${JSON.stringify(raw)} is incompatible with column ${JSON.stringify(col.name)} (${col.rt.text || col.rt.kind}).`);
+            }
+            return raw;
+          }
+          return fail("E-TYPE", `law.between ${side} bound must be a finite number or string.`);
+        };
+        const min = rawMin !== undefined ? checkBound(rawMin, "min") : undefined;
+        const max = rawMax !== undefined ? checkBound(rawMax, "max") : undefined;
+        const minExclusive = min !== undefined && given!["minExclusive"] === true;
+        const maxExclusive = max !== undefined && given!["maxExclusive"] === true;
+        if (min !== undefined && max !== undefined) {
+          const minV = boundValFromLaw(min, col.rt);
+          const maxV = boundValFromLaw(max, col.rt);
+          const cmp = minV && maxV ? compareBoundVals(minV, maxV) : undefined;
+          if (cmp === undefined) {
+            fail("E-TYPE", `law.between lower bound (${JSON.stringify(min)}) and upper bound (${JSON.stringify(max)}) are not comparable.`);
+          }
+          if (cmp > 0 || (cmp === 0 && (minExclusive || maxExclusive))) {
+            fail("E-TYPE", `law.between lower bound (${min}) must not exceed upper bound (${max}).`);
+          }
         }
-        law = { kind, column: col.name, min: min + 0, max: max + 0, ...(minExclusive ? { minExclusive: true } : {}), ...(maxExclusive ? { maxExclusive: true } : {}) };
+        law = {
+          kind,
+          column: col.name,
+          ...(min !== undefined ? { min } : {}),
+          ...(max !== undefined ? { max } : {}),
+          ...(minExclusive ? { minExclusive: true } : {}),
+          ...(maxExclusive ? { maxExclusive: true } : {}),
+        };
+      } else if (kind === "in") {
+        const col = this.#has(typeof given?.["column"] === "string" ? given["column"] : "");
+        if (col.rt.kind !== "any" && !SCALAR_LIT.test(col.rt.kind)) {
+          fail("E-TYPE", `law.in(${JSON.stringify(col.name)}) requires a scalar column, not ${col.rt.text || col.rt.kind}.`);
+        }
+        const rawVals = given!["values"];
+        if (!Array.isArray(rawVals) || rawVals.length === 0) {
+          fail("E-TYPE", "law.in values must be a non-empty array.");
+        }
+        const normVals: (string | number | boolean)[] = [];
+        for (const raw of rawVals) {
+          if (typeof raw === "number") {
+            if (!Number.isFinite(raw)) fail("E-TYPE", "law.in values must be finite numbers, strings, or booleans.");
+            const n = raw + 0;
+            if (col.rt.kind !== "any" && boundValFromLaw(n, col.rt) === undefined) {
+              fail("E-TYPE", `law.in value ${JSON.stringify(raw)} is incompatible with column ${JSON.stringify(col.name)} (${col.rt.text || col.rt.kind}).`);
+            }
+            normVals.push(n);
+          } else if (typeof raw === "string") {
+            if (col.rt.kind === "enum" && col.rt.labels && !col.rt.labels.includes(raw)) {
+              fail("E-VALUE", `law.in value ${JSON.stringify(raw)} is not a member of ${col.rt.text}.`);
+            }
+            if (col.rt.kind === "uuid" || col.rt.kind === "ip") {
+              canonical(raw, col.rt, `law.in(${JSON.stringify(col.name)})`);
+            }
+            if (col.rt.kind !== "any" && boundValFromLaw(raw, col.rt) === undefined) {
+              fail("E-TYPE", `law.in value ${JSON.stringify(raw)} is incompatible with column ${JSON.stringify(col.name)} (${col.rt.text || col.rt.kind}).`);
+            }
+            normVals.push(raw);
+          } else if (typeof raw === "boolean") {
+            if (col.rt.kind !== "any" && boundValFromLaw(raw, col.rt) === undefined) {
+              fail("E-TYPE", `law.in value ${JSON.stringify(raw)} is incompatible with column ${JSON.stringify(col.name)} (${col.rt.text || col.rt.kind}).`);
+            }
+            normVals.push(raw);
+          } else {
+            fail("E-TYPE", "law.in values must be finite numbers, strings, or booleans.");
+          }
+        }
+        law = { kind, column: col.name, values: Object.freeze(normVals) };
       } else {
         const col = this.#has(typeof given?.["column"] === "string" ? given["column"] : "");
         if (col.rt.kind !== "any" && col.rt.kind !== "string") {
@@ -1755,7 +1895,7 @@ for (const name of ["collect", "head", "show", "one", "maybeOne", "scalar", "str
 // `sortBy` and `union` take many: their contracts have a rest parameter.
 const EXEC_OPTS = "signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry";
 strict(Fr.prototype, {
-  col: 1, rename: 1, assign: 1, limit: "2 offset", limitBy: "2 by offset", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
+  col: 1, dropMatching: 1, rename: 1, renameWith: 2, assign: 1, limit: "2 offset", limitBy: "2 by offset", distinct: 0, distinctValues: "2 search match ignoreCase dropNull",
   valueCounts: "2 search match ignoreCase dropNull order", nanToNull: 0, last: "2 on tz", groupBy: "2 dropNull", agg: 1,
   resample: "2 on by tz label fill", join: "2 on how where suffix nullsEqual expect validate knownAt recordedAt",
   leftJoin: "2 on where suffix nullsEqual expect validate knownAt recordedAt",

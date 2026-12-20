@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Ledger, Roles, TableRoles } from "../spec/contracts.ts";
-import { ChdfError, canonicalize, catalog, denseRank, law, loadPlan, rank, rowNumber, subquery, t } from "../src/index.ts";
+import { ChdfError, canonicalize, catalog, denseRank, law, loadPlan, rank, rowNumber, subquery, t, tableRef } from "../src/index.ts";
 import { snapshot, tablesOf } from "./roles.ts";
 import { snapshotOf } from "./snapshots.ts";
 
@@ -615,3 +615,100 @@ test("S10 [fixture]: argMax()/argMin() emit A-NONUNIQUE-ORDER without uniqueness
   assert.deepEqual(nonUnique(sortRole), []);
   assert.equal(sortRole.ledger().entries[0]?.source, "role");
 });
+
+test("L7, S10 [fixture]: extended law.between, law.in, filter-proved law.notNull, and sort-key argMax/argMin evidence (#539)", () => {
+  const f = tableRef("ev", "e539", {
+    id: t.Int64,
+    sym: t.String,
+    opt: t.Nullable(t.Int64),
+    opt2: t.Nullable(t.String),
+    d: t.Date,
+    d32: t.Date32,
+    ts: t.DateTime64(3, "UTC"),
+    px: t.Float64,
+    b: t.Bool,
+    e: t.Enum("A", "B", "C"),
+  });
+
+  // 1. Extended law.between (Date, Date32, DateTime64, bigint, String, and one-sided min/max)
+  const provedBetween = f
+    .filter((r) => [
+      r.d.ge("2025-01-01"),
+      r.d.le("2025-12-31"),
+      r.d32.gt("2024-01-01"),
+      r.ts.ge("2025-01-01T00:00:00Z"),
+      r.ts.lt("2026-01-01T00:00:00Z"),
+      r.id.ge(10n),
+      r.id.le(9007199254740995n),
+      r.sym.ge("A"),
+      r.sym.le("M"),
+    ])
+    .expect(law.between("d", "2025-01-01", "2025-12-31"))
+    .expect(law.between("d32", { min: "2024-01-01", minExclusive: true }))
+    .expect(law.between("ts", "2025-01-01T00:00:00Z", "2026-01-01T00:00:00Z", { maxExclusive: true }))
+    .expect(law.between("id", { min: 10n }))
+    .expect(law.between("id", { max: 9007199254740995n }))
+    .expect(law.between("sym", "A", "Z"));
+  assert.equal(provedBetween.ledger().laws.every((l) => l.verdict === "proved"), true);
+  assert.equal(provedBetween.sql().checks.length, 0);
+
+  // Unproved one-sided / typed between fails with E-LAW unless checked or assumed
+  assert.throws(() => f.expect(law.between("id", { min: 0n })).sql(), (err: unknown) => err instanceof ChdfError && err.code === "E-LAW");
+  assert.throws(() => f.expect(law.between("d", "2025-01-01", "2025-12-31")).sql(), (err: unknown) => err instanceof ChdfError && err.code === "E-LAW");
+  const checkedBetween = f
+    .expect(law.between("d", { min: "2025-01-01" }), { check: true })
+    .expect(law.between("id", { max: 9007199254740995n }), { check: true })
+    .expect(law.between("sym", { min: "A", max: "Z" }), { assume: true });
+  assert.equal(checkedBetween.sql().checks.length, 2);
+  assert.deepEqual(checkedBetween.ledger().laws.map((l) => l.verdict), ["assumed", "checked", "checked"]);
+
+  // 2. law.in proved via filter, closed Enum/Bool domains, checked, assumed, and refused when unproved
+  const provedIn = f
+    .filter((r) => [r.sym.isIn(["AAPL", "MSFT"]), r.id.eq(42n)])
+    .expect(law.in("sym", ["AAPL", "MSFT", "NVDA"]))
+    .expect(law.in("id", [42n, 99n]))
+    .expect(law.in("e", ["A", "B", "C"]))
+    .expect(law.in("b", [true, false]));
+  assert.equal(provedIn.ledger().laws.every((l) => l.verdict === "proved"), true);
+  assert.throws(() => f.expect(law.in("e", ["A", "EXTRA"])), (err: unknown) => err instanceof ChdfError && err.code === "E-VALUE");
+  assert.throws(() => f.expect(law.in("sym", ["AAPL"])).sql(), (err: unknown) => err instanceof ChdfError && err.code === "E-LAW");
+  assert.throws(() => f.expect(law.in("e", ["A", "B"])).sql(), (err: unknown) => err instanceof ChdfError && err.code === "E-LAW");
+  const checkedIn = f.expect(law.in("sym", ["AAPL", "MSFT"]), { check: true });
+  assert.equal(checkedIn.sql().checks.length, 1);
+  assert.equal(checkedIn.ledger().laws[0]?.verdict, "checked");
+
+  // 3. Filter-proved law.notNull: positive proofs and soundness clearances (OR, outer join, union)
+  const nnFilter = f.filter((r) => r.opt.notNull()).expect(law.notNull("opt"));
+  assert.equal(nnFilter.ledger().laws[0]?.verdict, "proved");
+  assert.equal(f.filter((r) => r.opt.gt(0)).expect(law.notNull("opt")).ledger().laws[0]?.verdict, "proved");
+  assert.equal(f.filter((r) => r.opt2.matches("^ok")).expect(law.notNull("opt2")).ledger().laws[0]?.verdict, "proved");
+  assert.equal(f.filter((r) => r.opt.isIn([1n, 2n])).expect(law.notNull("opt")).ledger().laws[0]?.verdict, "proved");
+  assert.equal(f.filter((r) => r.opt.notNull()).rename({ opt: "opt_r" }).expect(law.notNull("opt_r")).ledger().laws[0]?.verdict, "proved");
+  assert.equal(
+    f.filter((r) => r.opt.eq(1n).or(r.opt.eq(2n))).expect(law.notNull("opt")).ledger().laws[0]?.verdict,
+    "proved",
+  );
+  // Soundness: OR with an unproven branch does NOT prove notNull
+  assert.throws(
+    () => f.filter((r) => r.opt.notNull().or(r.id.gt(0))).expect(law.notNull("opt")).sql(),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-LAW",
+  );
+  // Soundness: leftJoin clears right-side filter-proved notNull
+  const rhs = tableRef("ev", "r539", { id: t.Int64, r_opt: t.Nullable(t.Int64) }).filter((r) => r.r_opt.notNull());
+  assert.throws(
+    () => f.leftJoin(rhs, { on: "id", expect: "m:1" }).expect(law.notNull("r_opt")).sql(),
+    (err: unknown) => err instanceof ChdfError && err.code === "E-LAW",
+  );
+  // Soundness: union only preserves notNull when EVERY branch proves it
+  const nnA = f.filter((r) => r.opt.notNull()).select("opt");
+  const nnB = f.select("opt");
+  assert.throws(() => nnA.union(nnB).expect(law.notNull("opt")).sql(), (err: unknown) => err instanceof ChdfError && err.code === "E-LAW");
+  assert.equal(nnA.union(nnA).expect(law.notNull("opt")).ledger().laws[0]?.verdict, "proved");
+
+  // 4. Sort-key argMax/argMin S10 uniqueness evidence
+  const seq = f.withRoles({ entityKeys: ["sym"], eventTime: "ts", tieBreakSeq: "id" });
+  assert.equal(seq.groupBy("sym").agg((r) => ({ p: r.px.argMax(r.ts.desc()) })).advise().some((a) => a.code === "A-NONUNIQUE-ORDER"), true);
+  assert.equal(seq.groupBy("sym").agg((r) => ({ p: r.px.argMax(r.ts.desc(), r.id.asc()) })).advise().some((a) => a.code === "A-NONUNIQUE-ORDER"), false);
+  assert.equal(seq.groupBy("sym").agg((r) => ({ p: r.px.argMin([r.ts.asc({ nulls: "first" }), r.id.desc()]) })).advise().some((a) => a.code === "A-NONUNIQUE-ORDER"), false);
+});
+
