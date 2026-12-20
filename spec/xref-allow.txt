@@ -169,3 +169,8 @@ defaultValueOfTypeName
 dateTrunc
 toInterval
 toIntervalDay
+# ClickHouse CHECK constraint functions cited in spec/spec.md §4.2 (decision 0179).
+startsWithUTF8
+lengthUTF8
+char_length
+

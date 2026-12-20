@@ -5,8 +5,8 @@
 --   scan(chdf, issues)
 --     .filter(state.eq('closed':Enum8('open' = 1, 'closed' = 2)))
 --     .select(number: number, title: title, done: closed_at)
---     .withRoles({ knownAt: { column: 'done' } })
---     .join(scan(chdf, pulls).filter(state.eq('merged':Enum8('open' = 1, 'merged' = 2, 'closed' = 3))).select(number: closes, pull: number, done: merged_at).withRoles({ knownAt: { column: 'done' } }), on: ['number'], how: 'left', knownAt: ['done', 'done'])
+--     .withRoles(knownAt: { column: 'done' })
+--     .join(scan(chdf, pulls).filter(state.eq('merged':Enum8('open' = 1, 'merged' = 2, 'closed' = 3))).select(number: closes, pull: number, done: merged_at).withRoles(knownAt: { column: 'done' }), on: ['number'], how: 'left', knownAt: ['done', 'done'])
 --     .select(number: number, title: title, pull: pull, done: done)
 --     .sortBy(number.asc(), pull.asc())
 -- plan 3a9faa0285b9da938020945f0bd05288

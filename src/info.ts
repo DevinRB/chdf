@@ -163,14 +163,15 @@ function rolesOf(roles: Roles, name: string, observedDim = false): FieldRole[] {
   return has.filter(([, yes]) => yes).map(([role]) => role);
 }
 
-/** A domain in a few words: its standing, and its values, bounds, or pattern. */
+/** A domain in a few words: its standing, and its values, bounds, pattern, or length. */
 export function said(domain: Domain): string {
   const list = domain.list ? `${domain.list.standing}: ${domain.list.values.map((one) => one.value ?? "NULL").join(", ")}` : "";
   const range = domain.range
     ? `${domain.range.standing}: ${domain.range.minExclusive || domain.range.maxExclusive ? `${domain.range.minExclusive ? "(" : "["}${domain.range.min ?? ""}..${domain.range.max ?? ""}${domain.range.maxExclusive ? ")" : "]"}` : `${domain.range.min ?? ""}..${domain.range.max ?? ""}`}`
     : "";
   const pattern = domain.pattern ? `${domain.pattern.standing}: /${domain.pattern.regex}/` : "";
-  return [list, range, pattern].filter(Boolean).join("; ");
+  const length = domain.length ? `${domain.length.standing}: length ${domain.length.min ?? ""}..${domain.length.max ?? ""}` : "";
+  return [list, range, pattern, length].filter(Boolean).join("; ");
 }
 
 /** Rows as a table of columns padded to their widest cell, for a console. */

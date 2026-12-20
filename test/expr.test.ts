@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ChdfError, count, desc, expr as typedExpr, fn, lit, now, param, planHash, t, tableRef, when, where, type TFloat } from "../src/index.ts";
+import { ChdfError, ago, count, cumeDist, denseRank, desc, dictGet, expr as typedExpr, fn, lit, now, nthValue, ntile, param, percentRank, planHash, rank, rowNumber, subquery, t, tableRef, when, where, type TFloat } from "../src/index.ts";
 import { REDUCTIONS, parseFormula } from "../src/formula.ts";
 import { Engine } from "../dogfood/engine.ts";
 import functions from "../spec/data/functions.json" with { type: "json" };
@@ -662,6 +662,193 @@ test("§5.4, §8.1 [fixture]: unbrand() inside expr formulas matches fluent r.co
     planHash(tbl.select((r) => ({ u: r.id.unbrand() })).toIR()),
   );
   assert.throws(() => tbl.select({ bad: expr`unbrand(num)` }), (e: ChdfError) => e.code === "E-TYPE");
+});
+
+test("L8, L11 [fixture]: formula parity covers ranking/ewm kernels, .where()/.distinct(), infix in/between, if/when/ago/dictGet/subquery, and new built-ins (#539)", () => {
+  const tbl = tableRef("erg", "f539", {
+    id: t.Int64,
+    sym: t.String,
+    s: t.String,
+    x: t.Float64,
+    lo: t.Float64,
+    hi: t.Float64,
+    ok: t.Bool,
+    ts: t.DateTime64(3, "UTC"),
+    xs: t.Array(t.Int64),
+    ss: t.Array(t.String),
+    mp: t.Map(t.String, t.Int64),
+    j: t.JSON,
+    tup: t.Tuple({ a: t.Int64, b: t.String }),
+  });
+
+  // 1. 8 missing §5.3 kernels (ranking + ewm) and .over() directly on FormulaExpr
+  const seq = tbl.withRoles({ eventTime: "ts", entityKeys: ["sym"], tieBreakSeq: "id" });
+  assert.equal(
+    planHash(
+      seq
+        .assign({
+          rn: expr`rowNumber(ts, id)`.over({ by: "sym" }),
+          rk: expr`rank(x)`.over({ by: "sym" }),
+          drk: expr`denseRank(x)`.over({ by: "sym" }),
+          nt: expr`ntile(4, ts, id)`.over({ by: "sym" }),
+          pr: expr`percentRank(x)`.over({ by: "sym" }),
+          cd: expr`cumeDist(x)`.over({ by: "sym" }),
+          nv: expr`nthValue(x, 2, ts, id)`.over({ by: "sym" }),
+          ew: expr`ewm(x, '1h', ts, id)`.over({ by: "sym" }),
+        })
+        .toIR(),
+    ),
+    planHash(
+      seq
+        .assign((r) => ({
+          rn: rowNumber({ orderBy: ["ts", "id"] }).over({ by: "sym" }),
+          rk: rank({ orderBy: ["x"] }).over({ by: "sym" }),
+          drk: denseRank({ orderBy: ["x"] }).over({ by: "sym" }),
+          nt: ntile(4, { orderBy: ["ts", "id"] }).over({ by: "sym" }),
+          pr: percentRank({ orderBy: ["x"] }).over({ by: "sym" }),
+          cd: cumeDist({ orderBy: ["x"] }).over({ by: "sym" }),
+          nv: nthValue(r.x, 2, { orderBy: ["ts", "id"] }).over({ by: "sym" }),
+          ew: r.x.ewm({ halflife: "1h", orderBy: ["ts", "id"] }).over({ by: "sym" }),
+        }))
+        .toIR(),
+    ),
+  );
+
+  // 2. .where() and .distinct() combinators on reductions
+  assert.equal(
+    planHash(
+      tbl
+        .groupBy("sym")
+        .agg({
+          a: expr`count().where(ok)`,
+          b: expr`sum(x).where(x > 0)`,
+          c: expr`sum(x).distinct()`,
+          d: expr`sum(x).where(x > 0).distinct()`,
+          e: expr`sum(x).distinct().where(x > 0)`,
+        })
+        .toIR(),
+    ),
+    planHash(
+      tbl
+        .groupBy("sym")
+        .agg((r) => ({
+          a: count().where(r.ok),
+          b: r.x.sum().where(r.x.gt(0)),
+          c: r.x.sum().distinct(),
+          d: r.x.sum().where(r.x.gt(0)).distinct(),
+          e: r.x.sum().distinct().where(r.x.gt(0)),
+        }))
+        .toIR(),
+    ),
+  );
+
+  // 3. Infix [not] in and [not] between, plus bare columns named `in` / `between`
+  const subSyms = tbl.select("sym");
+  assert.equal(
+    planHash(
+      tbl
+        .filter(
+          where`sym in ('A', 'B') and sym not in ('Z') and id in ${[1, 2]} and id not in ${[9]} and sym in ${subSyms} and x between 0 and 10 and x not between lo and hi`,
+        )
+        .toIR(),
+    ),
+    planHash(
+      tbl
+        .filter((r) =>
+          r.sym
+            .isIn(["A", "B"])
+            .and(r.sym.isIn(["Z"]).not())
+            .and(r.id.isIn([1, 2]))
+            .and(r.id.isIn([9]).not())
+            .and(r.sym.isIn(subSyms))
+            .and(r.x.between(0, 10))
+            .and(r.x.between(r.lo, r.hi).not()),
+        )
+        .toIR(),
+    ),
+  );
+  const kwCols = tableRef("erg", "kw539", { in: t.Int64, between: t.Int64 });
+  assert.equal(
+    planHash(kwCols.select({ total: expr`in + between` }).toIR()),
+    planHash(kwCols.select((r) => ({ total: r.in.add(r.between) })).toIR()),
+  );
+
+  // 4. if, when, ago, dictGet, subquery, map.at/keys/values/contains/len, and all new built-ins
+  const maxX = tbl.agg((r) => ({ m: r.x.max() }));
+  assert.equal(
+    planHash(
+      tbl
+        .select({
+          ifv: expr`if(x > 0, 'pos', 'neg')`,
+          wv: expr`when(x > 10, 'hi', x > 0, 'mid', 'lo')`,
+          ag: expr`ts >= ago('1h')`,
+          dg: expr`dictGet('market.venues', 'name', sym)`,
+          sq: expr`x = subquery(${maxX})`,
+          mat: expr`map.at(mp, 'k')`,
+          mk: expr`map.keys(mp)`,
+          mv: expr`map.values(mp)`,
+          mc: expr`map.contains(mp, 'k')`,
+          ml: expr`map.len(mp)`,
+          ni: expr`nullIf(x, 0)`,
+          cl: expr`clamp(x, 0, 100)`,
+          il: expr`str.ilike(s, 'a%')`,
+          ro: expr`str.replaceOne(s, 'a', 'b')`,
+          ea: expr`str.extractAll(s, '([0-9]+)')`,
+          aj: expr`arr.join(ss, ',')`,
+          ar: expr`arr.reverse(xs)`,
+          as: expr`arr.slice(xs, 1, 2)`,
+          ai: expr`arr.indexOf(xs, 1)`,
+          amin: expr`arr.min(xs)`,
+          amax: expr`arr.max(xs)`,
+          asd: expr`arr.sort(xs, 'desc')`,
+          tf: expr`tupleField(tup, 'a')`,
+          jh: expr`jsonHas(j, 'a.b')`,
+          jk: expr`jsonKeys(j)`,
+          jkp: expr`jsonKeys(j, 'a')`,
+        })
+        .toIR(),
+    ),
+    planHash(
+      tbl
+        .select((r) => ({
+          ifv: when([[r.x.gt(0), "pos"]], "neg"),
+          wv: when([[r.x.gt(10), "hi"], [r.x.gt(0), "mid"]], "lo"),
+          ag: r.ts.ge(ago("1h")),
+          dg: dictGet("market.venues", "name", r.sym),
+          sq: r.x.eq(subquery(maxX)),
+          mat: r.mp.at("k"),
+          mk: r.mp.keys(),
+          mv: r.mp.map.values(),
+          mc: r.mp.map.contains("k"),
+          ml: r.mp.map.len(),
+          ni: r.x.nullIf(0),
+          cl: r.x.clamp(0, 100),
+          il: r.s.str.ilike("a%"),
+          ro: r.s.str.replaceOne("a", "b"),
+          ea: r.s.str.extractAll("([0-9]+)"),
+          aj: r.ss.arr.join(","),
+          ar: r.xs.arr.reverse(),
+          as: r.xs.arr.slice(1, 2),
+          ai: r.xs.arr.indexOf(1),
+          amin: r.xs.arr.min(),
+          amax: r.xs.arr.max(),
+          asd: r.xs.arr.sort({ dir: "desc" }),
+          tf: r.tup.tupleField("a"),
+          jh: r.j.jsonHas("a.b"),
+          jk: r.j.jsonKeys(),
+          jkp: r.j.jsonKeys("a"),
+        }))
+        .toIR(),
+    ),
+  );
+
+  // 5. 2-arg if() and Refusals
+  assert.doesNotThrow(() => tbl.select({ twoArg: expr`if(ok, 1)` }));
+  assert.throws(() => tbl.filter(where`sum(x) > 0`), (e: ChdfError) => e.code === "E-COMBO");
+  assert.throws(() => tbl.select({ bad: expr`str.lower(s).where(ok)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => tbl.select({ bad: expr`if(ok)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => tbl.select({ bad: expr`if(ok, 1, 2, 3)` }), (e: ChdfError) => e.code === "E-TYPE");
+  assert.throws(() => tbl.select({ bad: expr`when(ok)` }), (e: ChdfError) => e.code === "E-TYPE");
 });
 
 

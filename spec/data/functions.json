@@ -17,6 +17,7 @@
     "str.startsWith": [{"receivers": ["string"], "args": [{"name": "prefix", "type": "string | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
     "str.endsWith": [{"receivers": ["string"], "args": [{"name": "suffix", "type": "string | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
     "str.like": [{"receivers": ["string"], "args": [{"name": "pattern", "type": "string | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "str.ilike": [{"receivers": ["string"], "args": [{"name": "pattern", "type": "string | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
     "str.concat": [
       {
         "receivers": ["string"],
@@ -27,12 +28,14 @@
       }
     ],
     "str.replace": [{"receivers": ["string"], "args": [{"name": "find", "type": "Find"}, {"name": "replacement", "type": "Rep"}], "options": [], "result": "TStr", "nullable": "receiver"}],
+    "str.replaceOne": [{"receivers": ["string"], "args": [{"name": "find", "type": "Find"}, {"name": "replacement", "type": "Rep"}], "options": [], "result": "TStr", "nullable": "receiver"}],
     "str.trim": [{"receivers": ["string"], "args": [], "options": [], "result": "TStr", "nullable": "receiver"}],
     "str.trimLeft": [{"receivers": ["string"], "args": [], "options": [], "result": "TStr", "nullable": "receiver"}],
     "str.trimRight": [{"receivers": ["string"], "args": [], "options": [], "result": "TStr", "nullable": "receiver"}],
     "str.split": [{"receivers": ["string"], "args": [{"name": "separator", "type": "string | Placeholder<string>"}], "options": [], "result": "TArray<TStr, false>", "nullable": "receiver"}],
     "str.match": [{"receivers": ["string"], "args": [{"name": "pattern", "type": "string | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
     "str.extract": [{"receivers": ["string"], "args": [{"name": "pattern", "type": "string | Placeholder<string>"}], "options": [], "result": "TStr", "nullable": "receiver"}],
+    "str.extractAll": [{"receivers": ["string"], "args": [{"name": "pattern", "type": "string | Placeholder<string>"}], "options": [], "result": "TArray<TStr, false>", "nullable": "receiver"}],
     "str.replaceRegex": [
       {
         "receivers": ["string"],
@@ -160,9 +163,45 @@
     "arr.exists": [{"receivers": ["array"], "args": [{"name": "fn", "type": "(item: Expr<E, EN>) => BoolValue"}], "options": [], "result": "TBool", "nullable": "receiver"}],
     "arr.all": [{"receivers": ["array"], "args": [{"name": "fn", "type": "(item: Expr<E, EN>) => BoolValue"}], "options": [], "result": "TBool", "nullable": "receiver"}],
     "arr.distinct": [{"receivers": ["array"], "args": [], "options": [], "result": "TArray<E, false>", "nullable": "receiver"}],
-    "arr.sort": [{"receivers": ["array"], "args": [], "options": [], "result": "TArray<E, EN>", "nullable": "receiver"}],
+    "arr.sort": [{"receivers": ["array"], "args": [], "options": [{"name": "dir", "type": "\"asc\" | \"desc\"", "optional": true}], "result": "TArray<E, EN>", "nullable": "receiver"}],
     "arr.flatten": [{"receivers": ["array"], "args": [], "options": [], "result": "ArrayFlattenOf<E>", "nullable": "receiver"}],
     "arr.sum": [{"receivers": ["array"], "args": [], "options": [], "result": "ArraySumOf<E>", "nullable": "receiver"}],
+    "arr.join": [
+      {
+        "receivers": ["array"],
+        "args": [{"name": "separator", "type": "string | Placeholder<string>", "optional": true}],
+        "options": [],
+        "result": "ArrayJoinOf<E>",
+        "nullable": "receiver"
+      }
+    ],
+    "arr.reverse": [{"receivers": ["array"], "args": [], "options": [], "result": "TArray<E, EN>", "nullable": "receiver"}],
+    "arr.slice": [
+      {
+        "receivers": ["array"],
+        "args": [
+          {"name": "offset", "type": "number | bigint | Expr<TInt | TAny, boolean>"},
+          {"name": "length", "type": "number | bigint | Expr<TInt | TAny, boolean>", "optional": true}
+        ],
+        "options": [],
+        "result": "TArray<E, EN>",
+        "nullable": "receiver"
+      }
+    ],
+    "arr.indexOf": [
+      {
+        "receivers": ["array"],
+        "args": [{"name": "value", "type": "Lit<E> | Placeholder<string> | Typed<\"row\", Peer<E>, boolean>"}],
+        "options": [],
+        "result": "TInt<64, false>",
+        "nullable": "receiver"
+      }
+    ],
+    "arr.min": [{"receivers": ["array"], "args": [], "options": [], "result": "ArrayOrderOf<E>", "nullable": "always"}],
+    "arr.max": [{"receivers": ["array"], "args": [], "options": [], "result": "ArrayOrderOf<E>", "nullable": "always"}],
+    "map.values": [{"receivers": ["map"], "args": [], "options": [], "result": "TArray<MV, false>", "nullable": "receiver"}],
+    "map.contains": [{"receivers": ["map"], "args": [{"name": "key", "type": "Lit<MK> | Placeholder<string>"}], "options": [], "result": "TBool", "nullable": "receiver"}],
+    "map.len": [{"receivers": ["map"], "args": [], "options": [], "result": "TInt<64, false>", "nullable": "receiver"}],
     "jsonPath": [
       {
         "receivers": ["string", "json", "opaque"],
@@ -172,7 +211,18 @@
         "nullable": "receiver"
       }
     ],
+    "jsonHas": [{"receivers": ["string", "json", "opaque"], "args": [], "options": [{"name": "path", "type": "string"}], "result": "TBool", "nullable": "receiver"}],
+    "jsonKeys": [
+      {
+        "receivers": ["string", "json", "opaque"],
+        "args": [],
+        "options": [{"name": "path", "type": "string", "optional": true}],
+        "result": "TArray<TStr, false>",
+        "nullable": "receiver"
+      }
+    ],
     "tupleAt": [{"receivers": ["tuple"], "args": [], "options": [{"name": "index", "type": "I"}], "result": "TupleElemType<Items, I>", "nullable": "receiver"}],
+    "tupleField": [{"receivers": ["tuple"], "args": [], "options": [{"name": "field", "type": "Name"}], "result": "TupleFieldType<Fields, Name>", "nullable": "receiver"}],
     "keys": [{"receivers": ["map"], "args": [], "options": [], "result": "TArray<MK, false>", "nullable": "receiver"}],
     "plus": [
       {"receivers": ["date"], "args": [], "options": [{"name": "length", "type": "DurationInput"}], "result": "TDate", "nullable": "receiver"},
@@ -263,6 +313,24 @@
       {
         "receivers": ["int", "float", "decimal", "string", "date", "time"],
         "args": [{"name": "first", "type": "First"}, {"name": "rest", "type": "Rest", "optional": true}],
+        "options": [],
+        "result": "T",
+        "nullable": "receiver"
+      }
+    ],
+    "nullIf": [
+      {
+        "receivers": ["bool", "int", "float", "decimal", "string", "enum", "date", "time", "uuid", "ip", "array", "map", "json", "tuple", "opaque"],
+        "args": [{"name": "sentinel", "type": "Lit<T> | Placeholder<string>"}],
+        "options": [],
+        "result": "T",
+        "nullable": "always"
+      }
+    ],
+    "clamp": [
+      {
+        "receivers": ["int", "float", "decimal", "string", "date", "time"],
+        "args": [{"name": "lo", "type": "Lit<T> | Placeholder<string>"}, {"name": "hi", "type": "Lit<T> | Placeholder<string>"}],
         "options": [],
         "result": "T",
         "nullable": "receiver"

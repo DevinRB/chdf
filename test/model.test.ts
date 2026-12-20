@@ -2009,9 +2009,9 @@ test("§4.3, §8.1, L8, L11, S8, S15, S19 [fixture]: H2 Semantic Layer v2 RLS po
   );
 });
 
-// ---- #522: Exhaustive replayNode() coverage (79 builtins, 24 kernels, subquery) ------------
+// ---- #522: Exhaustive replayNode() coverage (96 builtins, 29 kernels, subquery) ------------
 
-test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture]: replayNode exhaustively round-trips all 79 builtins, all 24 kernels, and subquery across snapshotOf -> catalog -> createModel -> summarize/fromRequest -> SQL (#522)", () => {
+test("L8, L11, S1, S4, S11, S15, S19 [fixture]: replayNode exhaustively round-trips all 96 builtins, all 29 kernels, and subquery across snapshotOf -> catalog -> createModel -> summarize/fromRequest -> SQL (#522)", () => {
   const eventsCols = {
     id: t.UInt32,
     ts: t.DateTime("UTC"),
@@ -2032,7 +2032,7 @@ test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture
     nested: t.Array(t.Array(t.Int64)),
     meta: t.Map(t.String, t.String),
     map_i: t.Map(t.Int64, t.String),
-    pair: t.Tuple(t.String, t.Int64),
+    pair: t.Tuple({ k: t.String, v: t.Int64 }),
     doc: t.JSON,
   };
   const cfgCols = {
@@ -2053,7 +2053,7 @@ test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture
           },
           unique: [["id"]],
           dimensions: (r) => ({
-            // String (20)
+            // String (23)
             s_len: r.name.str.len(),
             s_lower: r.name.str.lower(),
             s_upper: r.name.str.upper(),
@@ -2064,14 +2064,17 @@ test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture
             s_starts: r.name.str.startsWith("a"),
             s_ends: r.name.str.endsWith("z"),
             s_like: r.name.str.like("%x%"),
+            s_ilike: r.name.str.ilike("%X%"),
             s_concat: r.name.str.concat("-", r.date_str),
             s_replace: r.name.str.replace("a", "b"),
+            s_replace1: r.name.str.replaceOne("a", "b"),
             s_trim: r.name.str.trim(),
             s_triml: r.name.str.trimLeft(),
             s_trimr: r.name.str.trimRight(),
             s_split: r.name.str.split(","),
             s_match: r.name.str.match("^a"),
             s_extract: r.name.str.extract("([0-9]+)"),
+            s_extract_all: r.name.str.extractAll("([0-9]+)"),
             s_reprep: r.name.str.replaceRegex("[0-9]+", "n"),
             s_padl1: r.name.str.padLeft(5),
             s_padl2: r.name.str.padLeft(5, "0"),
@@ -2102,7 +2105,7 @@ test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture
             d_fmt_tz: r.ts.dt.format(param("p_fmt"), { tz: "America/New_York" }),
             d_parse_default: r.date_str.dt.parse(),
             d_parse_opts: r.date_str.dt.parse({ format: "%Y-%m-%d %H:%M:%S", tz: "America/New_York", type: t.DateTime("America/New_York") }),
-            // Array (11)
+            // Array (17)
             a_len: r.tags.arr.len(),
             a_at: r.tags.arr.at(1),
             a_contains_str: r.tags.arr.contains("hot"),
@@ -2114,14 +2117,33 @@ test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture
             a_all: r.tags.arr.all((s) => s.str.len().gt(0)),
             a_distinct: r.tags.arr.distinct(),
             a_sort: r.tags.arr.sort(),
+            a_sort_desc: r.tags.arr.sort({ dir: "desc" }),
             a_flatten: r.nested.arr.flatten(),
             a_sum: r.nums.arr.sum(),
-            // Bare / collection / temporal / math / multi-arg (24)
+            a_join0: r.tags.arr.join(),
+            a_join1: r.tags.arr.join(","),
+            a_reverse: r.nums.arr.reverse(),
+            a_slice1: r.nums.arr.slice(1),
+            a_slice2: r.nums.arr.slice(1, 2),
+            a_index_of: r.nums.arr.indexOf(1),
+            a_min: r.nums.arr.min(),
+            a_max: r.nums.arr.max(),
+            // Bare / collection / temporal / math / multi-arg (31)
             j_path: r.doc.jsonPath("k", t.String),
+            j_has: r.doc.jsonHas("k"),
+            j_keys0: r.doc.jsonKeys(),
+            j_keys1: r.doc.jsonKeys("sub"),
             t_at: r.pair.tupleAt(2),
+            t_field: r.pair.tupleField("k"),
             m_keys: r.meta.keys(),
+            m_values: r.meta.map.values(),
+            m_contains: r.meta.map.contains("k"),
+            m_len: r.meta.map.len(),
             m_at_str: r.meta.at("k"),
+            m_at_expr: r.meta.map.at(r.name),
             m_at_i64: r.map_i.at(9007199254740993n),
+            s_null_if: r.qty.nullIf(0),
+            s_clamp: r.amount.clamp(0, 100),
             t_plus: r.ts.plus("1h"),
             t_minus: r.day.minus("1mo"),
             t_ldom_date: r.day.lastDayOfMonth(),
@@ -2206,8 +2228,10 @@ test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture
             m_last: r.name.last({ orderBy: [asc(r.ts), asc(r.id)] }),
             m_argmax_1: r.name.argMax(r.amount),
             m_argmax_n: r.name.argMax([r.amount, r.qty]),
+            m_argmax_s: r.name.argMax(r.amount.desc(), r.qty.asc()),
             m_argmin_1: r.name.argMin(r.amount),
             m_argmin_n: r.name.argMin([r.amount, r.qty]),
+            m_argmin_s: r.name.argMin(r.amount.asc(), r.qty.desc()),
             m_ga: r.name.groupArray(),
             m_gua: r.name.groupUniqArray(),
             m_sa: r.name.stringAgg(",").distinct(),

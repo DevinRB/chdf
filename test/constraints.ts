@@ -7,7 +7,12 @@
 export const DB = "exp_e6";
 
 /** A constraint as written: its name, CHECK or ASSUME, its expression, and the shape expected of what the server stores. */
-export type Written = readonly [name: string, type: "CHECK" | "ASSUME", expression: string, shape: "in" | "compare" | "and" | null];
+export type Written = readonly [
+  name: string,
+  type: "CHECK" | "ASSUME",
+  expression: string,
+  shape: "in" | "compare" | "and" | "startsWith" | "length" | "lengthBetween" | "notEmpty" | null,
+];
 
 // prettier-ignore
 export const SHAPES: readonly Written[] = [
@@ -42,14 +47,14 @@ export const SHAPES: readonly Written[] = [
   ["`back\\\\slash`","CHECK","qty <= 2009","compare"],
   ["assumed","ASSUME","qty < 5000","compare"],
   ["assumed_in","ASSUME","venue IN ('NYSE', 'ARCA', 'IEX')","in"],
-  ["fn","CHECK","length(venue) < 10",null],
+  ["fn","CHECK","length(venue) < 10","length"],
   ["not_in","CHECK","venue NOT IN ('X')",null],
   ["two_columns","CHECK","qty < big",null],
   ["arithmetic","CHECK","qty + 1 < 5",null],
   ["cast_fn","CHECK","qty <= toUInt32(1000)",null],
   ["cast_op","CHECK","qty <= 1000::UInt32",null],
   ["not_null","CHECK","note IS NOT NULL",null],
-  ["and_with_fn","CHECK","qty >= 1 AND length(venue) < 10",null],
+  ["and_with_fn","CHECK","qty >= 1 AND length(venue) < 10","and"],
   ["tuple_in","CHECK","(venue, qty) IN (('A', 1))",null],
   ["negated","CHECK","NOT (qty > 5)",null],
   ["lambda","CHECK","arrayAll(x -> x > 0, [qty])",null],
@@ -88,7 +93,7 @@ export const TABLES: readonly CorpusTable[] = [
   { name: "shapes", sql: "CREATE TABLE exp_e6.shapes (venue String, qty UInt32, price Float64, d Date, `odd col` String, code Int32, note Nullable(String),\n  px Decimal(18, 4), big UInt64, `tick\\`col` String, `CONSTRAINT` String, `CHECK` UInt8, CONSTRAINT venue_in CHECK venue IN ('NYSE', 'ARCA'),\n  CONSTRAINT qty_le CHECK qty <= 1000,\n  CONSTRAINT price_between CHECK price BETWEEN 0 AND 1e6,\n  CONSTRAINT both CHECK qty >= 1 AND price > 0,\n  CONSTRAINT neq CHECK code <> 0,\n  CONSTRAINT lt CHECK price < 1.5e3,\n  CONSTRAINT gt CHECK qty > 0,\n  CONSTRAINT ge_negative CHECK code >= -5,\n  CONSTRAINT literal_left CHECK 0 < qty,\n  CONSTRAINT decimal CHECK px <= 99.9999,\n  CONSTRAINT past_2_53 CHECK big <= 18446744073709551615,\n  CONSTRAINT one_in CHECK venue IN ('NYSE'),\n  CONSTRAINT numbers_in CHECK code IN (1, 2, -3),\n  CONSTRAINT and3 CHECK qty >= 1 AND price > 0 AND venue IN ('NYSE', 'ARCA'),\n  CONSTRAINT and_between CHECK (price BETWEEN 1 AND 2) AND qty < 5,\n  CONSTRAINT and_nested CHECK ((qty >= 1) AND ((price > 0) AND (code != 7))),\n  CONSTRAINT parens CHECK (((qty <= 1000))),\n  CONSTRAINT odd_column CHECK `odd col` IN ('a)b', 'CHECK x', 'it''s', 'CONSTRAINT z CHECK (1', 'back\\\\slash', '`tick`', '\"dq\"', 'comma, here', '', 'tab\\there', 'ASSUME'),\n  CONSTRAINT keyword_column CHECK `CHECK` IN (0, 1),\n  CONSTRAINT `qty (max)` CHECK qty <= 2000,\n  CONSTRAINT `it's` CHECK qty <= 2001,\n  CONSTRAINT `\"dq\"` CHECK qty <= 2002,\n  CONSTRAINT `tick\\`tick` CHECK qty <= 2003,\n  CONSTRAINT `CHECK` CHECK qty <= 2004,\n  CONSTRAINT `ASSUME` CHECK qty <= 2005,\n  CONSTRAINT `CONSTRAINT` CHECK qty <= 2006,\n  CONSTRAINT `sp ace, comma) CHECK (` CHECK qty <= 2007,\n  CONSTRAINT `größe` CHECK qty <= 2008,\n  CONSTRAINT `back\\\\slash` CHECK qty <= 2009,\n  CONSTRAINT assumed ASSUME qty < 5000,\n  CONSTRAINT assumed_in ASSUME venue IN ('NYSE', 'ARCA', 'IEX'),\n  CONSTRAINT fn CHECK length(venue) < 10,\n  CONSTRAINT not_in CHECK venue NOT IN ('X'),\n  CONSTRAINT two_columns CHECK qty < big,\n  CONSTRAINT arithmetic CHECK qty + 1 < 5,\n  CONSTRAINT cast_fn CHECK qty <= toUInt32(1000),\n  CONSTRAINT cast_op CHECK qty <= 1000::UInt32,\n  CONSTRAINT not_null CHECK note IS NOT NULL,\n  CONSTRAINT and_with_fn CHECK qty >= 1 AND length(venue) < 10,\n  CONSTRAINT tuple_in CHECK (venue, qty) IN (('A', 1)),\n  CONSTRAINT negated CHECK NOT (qty > 5),\n  CONSTRAINT lambda CHECK arrayAll(x -> x > 0, [qty]),\n  CONSTRAINT case_when CHECK CASE WHEN qty > 1 THEN price > 0 ELSE 1 END,\n  CONSTRAINT in_with_fn CHECK venue IN (upper('a'), 'B'),\n  CONSTRAINT mixed_or_and CHECK qty >= 1 AND price > 0 OR code = 1) ENGINE = MergeTree ORDER BY venue", expect: SHAPES },
   { name: "text_comparisons", sql: "CREATE TABLE exp_e6.text_comparisons (venue String, qty UInt32, price Float64, d Date, `odd col` String, code Int32, note Nullable(String),\n  px Decimal(18, 4), big UInt64, `tick\\`col` String, `CONSTRAINT` String, `CHECK` UInt8, CONSTRAINT eq CHECK venue = 'NYSE',\n  CONSTRAINT date_text CHECK d >= '2020-01-01',\n  CONSTRAINT tick_column CHECK `tick\\`col` != ') ENGINE = Memory',\n  CONSTRAINT either CHECK venue = 'A' OR qty < 5,\n  CONSTRAINT like CHECK venue LIKE 'N%') ENGINE = MergeTree ORDER BY venue", expect: TEXT_COMPARISONS },
   { name: "decoys", sql: "CREATE TABLE exp_e6.decoys (\n      `CONSTRAINT` String DEFAULT 'CONSTRAINT x CHECK y' COMMENT 'CONSTRAINT c CHECK (1 = 1), CONSTRAINT d ASSUME 1',\n      `CHECK` Enum8('CONSTRAINT e CHECK 1' = 1, 'a,b)' = 2),\n      `ASSUME` Tuple(a String, b Decimal(18, 4)),\n      qty UInt32 DEFAULT if(1 > 0, 1, 2) CODEC(Delta(4), ZSTD(1)),\n      venue LowCardinality(String),\n      INDEX `CONSTRAINT i CHECK` (qty) TYPE minmax GRANULARITY 1,\n      PROJECTION p (SELECT venue, count() GROUP BY venue)\n    ) ENGINE = MergeTree ORDER BY venue COMMENT 'CONSTRAINT t CHECK (qty > 0), CONSTRAINT u ASSUME qty < 1'", expect: [] },
-  { name: "mixed", sql: "CREATE TABLE exp_e6.mixed (\n      venue String COMMENT ', CONSTRAINT fake CHECK venue IN (''x'')',\n      CONSTRAINT first CHECK venue IN ('a', 'b'),\n      qty UInt32,\n      INDEX i (qty) TYPE set(10) GRANULARITY 1,\n      CONSTRAINT second ASSUME qty < 10,\n      PROJECTION p (SELECT venue, sum(qty) GROUP BY venue)\n    ) ENGINE = MergeTree ORDER BY venue", after: ["ALTER TABLE exp_e6.mixed ADD CONSTRAINT third CHECK qty BETWEEN 1 AND 9","ALTER TABLE exp_e6.mixed ADD CONSTRAINT `fourth, added` CHECK length(venue) > 0"], expect: [["first","CHECK","","in"],["second","ASSUME","","compare"],["third","CHECK","","and"],["`fourth, added`","CHECK","",null]] },
+  { name: "mixed", sql: "CREATE TABLE exp_e6.mixed (\n      venue String COMMENT ', CONSTRAINT fake CHECK venue IN (''x'')',\n      CONSTRAINT first CHECK venue IN ('a', 'b'),\n      qty UInt32,\n      INDEX i (qty) TYPE set(10) GRANULARITY 1,\n      CONSTRAINT second ASSUME qty < 10,\n      PROJECTION p (SELECT venue, sum(qty) GROUP BY venue)\n    ) ENGINE = MergeTree ORDER BY venue", after: ["ALTER TABLE exp_e6.mixed ADD CONSTRAINT third CHECK qty BETWEEN 1 AND 9","ALTER TABLE exp_e6.mixed ADD CONSTRAINT `fourth, added` CHECK length(venue) > 0"], expect: [["first","CHECK","","in"],["second","ASSUME","","compare"],["third","CHECK","","and"],["`fourth, added`","CHECK","","length"]] },
   { name: "plain", sql: "CREATE TABLE exp_e6.plain (a UInt8, b String) ENGINE = MergeTree ORDER BY a", expect: [] },
   { name: "in_memory", sql: "CREATE TABLE exp_e6.in_memory (a UInt8, CONSTRAINT small CHECK a < 10) ENGINE = Memory", expect: [["small","CHECK","","compare"]] },
   { name: "a_view", sql: "CREATE VIEW exp_e6.a_view AS (SELECT a, 'CONSTRAINT v CHECK a' AS s FROM exp_e6.plain WHERE a IN (1, 2))", expect: [] },

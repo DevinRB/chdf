@@ -39,6 +39,24 @@
       "staging": null
     },
     {
+      "name": "dropMatching",
+      "schema": "subset",
+      "order": "kept",
+      "notes": "Sugar for `drop()` removing every column matching a `RegExp` or predicate `(name) => boolean` (no-op if none match; requires a known schema, decision 0179).",
+      "clocks": "Kept for retained columns (under the new name after `rename`). Dropping a role column drops that role—and any roles tied to `eventTime` if `eventTime` is dropped—and reports the drop.",
+      "measures": "Same.",
+      "staging": null
+    },
+    {
+      "name": "renameWith",
+      "schema": "renamed",
+      "order": "kept",
+      "notes": "Sugar for `rename()` transforming column names via callback `(name) => string`, `(RegExp, replacement)`, or `{ prefix?, suffix?, match? }` (no-op if unchanged; requires a known schema, decision 0179).",
+      "clocks": "Kept for retained columns (under the new name after `rename`). Dropping a role column drops that role—and any roles tied to `eventTime` if `eventTime` is dropped—and reports the drop.",
+      "measures": "Same.",
+      "staging": null
+    },
+    {
       "name": "assign",
       "schema": "adds or replaces",
       "order": "kept",

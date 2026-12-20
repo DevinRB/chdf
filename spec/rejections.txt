@@ -170,14 +170,19 @@ TS2353  cannot asofJoin differing nominal entity-ID brands
 TS2345  LocalFrame.asofJoin rejects differing nominal entity-ID brands
 TS2345  law.between requires a string column name
 TS2345  law.matches requires a string regex pattern
-TS2345  argMax requires at least one key
-TS2345  argMax rejects Array expression as `by` key
-TS2322  argMax rejects Map expression as `by` key in tuple
-TS2345  argMax rejects JSON expression as `by` key
-TS2345  argMin rejects Tuple column expression as `by` key
-TS2345  argMax rejects agg expression as `by` key
+TS2769  argMax requires at least one key
+TS2769  argMax rejects Array expression as `by` key
+TS2769  argMax rejects Map expression as `by` key in tuple
+TS2769  argMax rejects JSON expression as `by` key
+TS2769  argMin rejects Tuple column expression as `by` key
+TS2769  argMax rejects agg expression as `by` key
 TS2345  toFixed takes optional numeric digits
 TS2322  ConnectOptions.database must be a string
 TS2339  unbrand() is only defined on string expressions
 TS2322  invalid cache mode
 TS2322  invalid arrowCompression method
+TS2769  arr.join rejects nested non-scalar arrays
+TS2345  tupleField rejects unknown field name on named Tuple
+TS2769  tupleField unavailable on positional Tuple
+TS2741  variadic argMax requires sort-key specs, not bare expressions
+TS2345  law.between requires at least one of min or max

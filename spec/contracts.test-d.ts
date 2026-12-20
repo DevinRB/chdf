@@ -2893,6 +2893,138 @@ const loc533 = (null as unknown as LocalFrame<U533A>)
 type Loc533 = typeof loc533 extends LocalFrame<infer S> ? S : never;
 assert<Equal<Loc533["extra"], ColType<TInt<16, false>, true>>>();
 
+// Issue #539 (decision 0179): scalar niceties, typed accessors, named Tuples, sort-key argMax/argMin,
+// dropMatching/renameWith, FormulaExpr window scopes, and extended law.between / law.in.
+const tbl539 = tableRef("erg", "items", {
+  id: t.UInt32,
+  code: t.String,
+  opt_code: t.Nullable(t.String),
+  val: t.Float64,
+  lo: t.Float64,
+  hi: t.Float64,
+  opt_val: t.Nullable(t.Float64),
+  tags: t.Array(t.String),
+  nums: t.Array(t.Int32),
+  nested: t.Array(t.Array(t.Int32)),
+  meta: t.Map(t.String, t.Int64),
+  doc: t.JSON,
+  rec: t.Tuple({ a: t.Int64, b: t.Nullable(t.String) }),
+  pos: t.Tuple(t.Int64, t.String),
+  d: t.Date,
+  ts: t.DateTime64(3, "UTC"),
+  big: t.Int64,
+  e: t.Enum("A", "B"),
+});
+
+const q539 = tbl539.select((r) => ({
+  ni: r.val.nullIf(0),
+  niNull: r.opt_val.nullIf(0),
+  cl: r.val.clamp(r.lo, r.hi),
+  clLit: r.val.clamp(0, 100),
+  mvStr: r.code.mapValues({ a: "alpha", b: "beta" }, "other"),
+  mvNoFb: r.code.mapValues({ a: 1, b: 2 }),
+  mvEnum: r.e.mapValues({ A: 1, B: 2 }, 0),
+  btwExpr: r.val.between(r.lo, r.hi, { minExclusive: true, maxExclusive: true }),
+  il: r.code.str.ilike("a%"),
+  ro: r.code.str.replaceOne("a", "b"),
+  ea: r.code.str.extractAll("([0-9]+)"),
+  catParam: r.code.str.concat("-", param("suf", t.String)),
+  aj: r.tags.arr.join(", "),
+  ajNum: r.nums.arr.join(","),
+  ar: r.nums.arr.reverse(),
+  as: r.nums.arr.slice(1, 2),
+  ai: r.nums.arr.indexOf(5),
+  amin: r.nums.arr.min(),
+  amax: r.nums.arr.max(),
+  asort: r.nums.arr.sort({ dir: "desc" }),
+  matExpr: r.meta.at(r.code),
+  matNs: r.meta.map.at(r.opt_code),
+  mkeys: r.meta.map.keys(),
+  mvals: r.meta.map.values(),
+  mhas: r.meta.map.contains(r.code),
+  mhasNull: r.meta.map.contains(r.opt_code),
+  mlen: r.meta.map.len(),
+  tfA: r.rec.tupleField("a"),
+  tfB: r.rec.tupleField("b"),
+  jhas: r.doc.jsonHas("a.b"),
+  jkeys: r.doc.jsonKeys("a"),
+  jkeysRoot: r.doc.jsonKeys(),
+}));
+type Q539 = typeof q539 extends Frame<infer S> ? S : never;
+assert<Equal<Q539["ni"], ColType<TFloat, true>>>();
+assert<Equal<Q539["niNull"], ColType<TFloat, true>>>();
+assert<Equal<Q539["cl"], ColType<TFloat, false>>>();
+assert<Equal<Q539["clLit"], ColType<TFloat, false>>>();
+assert<Equal<Q539["mvStr"], ColType<TStr, false>>>();
+assert<Equal<Q539["mvNoFb"], ColType<TFloat, true>>>();
+assert<Equal<Q539["mvEnum"], ColType<TFloat, false>>>();
+assert<Equal<Q539["btwExpr"], ColType<TBool, false>>>();
+assert<Equal<Q539["il"], ColType<TBool, false>>>();
+assert<Equal<Q539["ro"], ColType<TStr, false>>>();
+assert<Equal<Q539["ea"], ColType<TArray<TStr, false>, false>>>();
+assert<Equal<Q539["catParam"], ColType<TStr, false>>>();
+assert<Equal<Q539["aj"], ColType<TStr, false>>>();
+assert<Equal<Q539["ajNum"], ColType<TStr, false>>>();
+assert<Equal<Q539["ar"], ColType<TArray<TInt<32, true>, false>, false>>>();
+assert<Equal<Q539["as"], ColType<TArray<TInt<32, true>, false>, false>>>();
+assert<Equal<Q539["ai"], ColType<TInt<64, false>, false>>>();
+assert<Equal<Q539["amin"], ColType<TInt<32, true>, true>>>();
+assert<Equal<Q539["amax"], ColType<TInt<32, true>, true>>>();
+assert<Equal<Q539["asort"], ColType<TArray<TInt<32, true>, false>, false>>>();
+assert<Equal<Q539["matExpr"], ColType<TInt<64, true>, true>>>();
+assert<Equal<Q539["matNs"], ColType<TInt<64, true>, true>>>();
+assert<Equal<Q539["mkeys"], ColType<TArray<TStr, false>, false>>>();
+assert<Equal<Q539["mvals"], ColType<TArray<TInt<64, true>, false>, false>>>();
+assert<Equal<Q539["mhas"], ColType<TBool, false>>>();
+assert<Equal<Q539["mhasNull"], ColType<TBool, true>>>();
+assert<Equal<Q539["mlen"], ColType<TInt<64, false>, false>>>();
+assert<Equal<Q539["tfA"], ColType<TInt<64, true>, false>>>();
+assert<Equal<Q539["tfB"], ColType<TStr, true>>>();
+assert<Equal<Q539["jhas"], ColType<TBool, false>>>();
+assert<Equal<Q539["jkeys"], ColType<TArray<TStr, false>, false>>>();
+assert<Equal<Q539["jkeysRoot"], ColType<TArray<TStr, false>, false>>>();
+
+// @ts-expect-error arr.join rejects nested non-scalar arrays
+tbl539.select((r) => ({ bad: r.nested.arr.join(",") }));
+// @ts-expect-error tupleField rejects unknown field name on named Tuple
+tbl539.select((r) => ({ bad: r.rec.tupleField("missing") }));
+// @ts-expect-error tupleField unavailable on positional Tuple
+tbl539.select((r) => ({ bad: r.pos.tupleField("a") }));
+// @ts-expect-error variadic argMax requires sort-key specs, not bare expressions
+tbl539.agg((r) => ({ bad: r.val.argMax(r.id, r.ts) }));
+
+// Sort-key argMax/argMin & FormulaExpr window scopes
+const agg539 = tbl539.groupBy("code").agg((r) => ({
+  best: r.val.argMax(r.id.asc(), r.ts.desc()),
+  worst: r.val.argMin([r.val.desc({ nulls: "first" }), r.id.asc()]),
+}));
+type Agg539 = typeof agg539 extends Frame<infer S> ? S : never;
+assert<Equal<Agg539["best"], ColType<TFloat, true>>>();
+assert<Equal<Agg539["worst"], ColType<TFloat, true>>>();
+
+const win539 = tbl539.assign({ rn: expr`rowNumber(id)`.over({ by: "code" }) });
+
+// dropMatching & renameWith static prefix/suffix typing
+const pre539 = tbl539.select("id", "code").renameWith({ prefix: "p_" });
+type Pre539 = typeof pre539 extends Frame<infer S> ? S : never;
+assert<Equal<Pre539["p_id"], ColType<TInt<32, false>, false>>>();
+assert<Equal<Pre539["p_code"], ColType<TStr, false>>>();
+const suf539 = tbl539.select("id", "code").renameWith({ suffix: "_s" });
+type Suf539 = typeof suf539 extends Frame<infer S> ? S : never;
+assert<Equal<Suf539["id_s"], ColType<TInt<32, false>, false>>>();
+const dm539 = tbl539.dropMatching(/^opt_/);
+
+// Extended law.between (Date/DateTime/bigint/String + one-sided) & law.in
+const law539 = tbl539
+  .expect(law.between("d", "2020-01-01", "2026-12-31"), { check: true })
+  .expect(law.between("ts", { min: new Date("2025-01-01T00:00:00Z"), minExclusive: true }), { check: true })
+  .expect(law.between("big", { max: 100n }), { check: true })
+  .expect(law.between("code", { min: "A", max: "Z" }), { check: true })
+  .expect(law.in("code", ["x", "y"]), { check: true })
+  .expect(law.in("big", [1n, 2n]), { check: true });
+// @ts-expect-error law.between requires at least one of min or max
+law.between("val", {});
+
 export {
   c536Stats,
   c536InvCount,
@@ -2911,4 +3043,11 @@ export {
   u533,
   d533,
   loc533,
+  q539,
+  agg539,
+  win539,
+  pre539,
+  suf539,
+  dm539,
+  law539,
 };

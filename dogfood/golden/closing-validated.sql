@@ -5,7 +5,7 @@
 --   scan(chdf, pulls)
 --     .filter(state.eq('open':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)), closes.isNull().not())
 --     .select(pull: number, number: closes)
---     .expect([{ atLeast: 'checked', law: { keys: ['pull'], kind: 'unique' } }])
+--     .expect(law.unique('pull').check())
 --     .join(scan(chdf, issues).join(scan(chdf, needs).join(scan(chdf, issues).select(blocker_issue: number, blocker_state: state), on: ['blocker_issue'], how: 'left').filter(case([blocker_state.eq('open':Enum8('open' = 1, 'closed' = 2)).isNull(), 'false':Bool], else: blocker_state.eq('open':Enum8('open' = 1, 'closed' = 2))).or(external_open)).groupBy(issue: issue).agg(blocked_by: blocker_key.nunique()).rename(issue: number), on: ['number'], how: 'left').assign(blocked_by: case([blocked_by.isNull(), 0:UInt64], else: blocked_by)).assign(status: case([state.eq('closed':Enum8('open' = 1, 'closed' = 2)).and(dropped), 'dropped':String], [state.eq('closed':Enum8('open' = 1, 'closed' = 2)), 'done':String], [labels.arr.contains('doing':String), 'doing':String], [blocked_by.gt(0:UInt64), 'blocked':String], else: 'ready':String)).select(number: number, status: status), on: ['number'], expect: 'm:1', how: 'left', validate: true)
 --     .sortBy(pull.asc())
 -- plan a0dd1982d1d875b69db820f63d9205d3

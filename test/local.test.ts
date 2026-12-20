@@ -4507,3 +4507,192 @@ test("S8, S10 [fixture]: toLocal() matches ClickHouse for non-scalar JSON/Array/
     db.exec("DROP TABLE IF EXISTS default.loc533_b");
   }
 });
+
+test("L5, L7, S19 [fixture]: toLocal() executes #539 scalar ergonomics, typed accessors, sort-key argMax/argMin, dropMatching/renameWith, and extended laws", async () => {
+  const { fromRows } = await import("../src/io.ts");
+  const tbl = fromRows(
+    [
+      {
+        id: 1n,
+        grp: "G1",
+        prio: 2,
+        ts: "2026-01-01T00:00:00.000Z",
+        d: "2026-01-05",
+        num: 10.0,
+        den: 2.0,
+        lo: 1.0,
+        hi: 8.0,
+        s: "Hello #12 and #34",
+        opt_k: "a",
+        tags: ["b", "a", "c"],
+        nums: [3, 1, 2],
+        empty_nums: [] as number[],
+        mp: new Map([["a", 10n], ["b", 20n]]),
+        tup: [42n, "ok"],
+        doc: '{"user":{"age":30,"name":"Ada"},"extra":1}',
+      },
+      {
+        id: 2n,
+        grp: "G1",
+        prio: 2,
+        ts: "2026-01-02T00:00:00.000Z",
+        d: "2026-01-10",
+        num: 10.0,
+        den: 0.0,
+        lo: 0.0,
+        hi: 10.0,
+        s: "hello world",
+        opt_k: null,
+        tags: ["x"],
+        nums: [5, -1],
+        empty_nums: [] as number[],
+        mp: new Map([["a", 99n]]),
+        tup: [7n, null],
+        doc: '{"other":true}',
+      },
+      {
+        id: 3n,
+        grp: "G1",
+        prio: 1,
+        ts: "2026-01-03T00:00:00.000Z",
+        d: "2026-01-15",
+        num: Number.NaN,
+        den: 4.0,
+        lo: 0.0,
+        hi: 5.0,
+        s: "no match",
+        opt_k: "missing",
+        tags: [] as string[],
+        nums: [] as number[],
+        empty_nums: [] as number[],
+        mp: new Map<string, bigint>(),
+        tup: [0n, "z"],
+        doc: "{}",
+      },
+    ],
+    {
+      columns: {
+        id: t.Int64,
+        grp: t.String,
+        prio: t.Int32,
+        ts: t.DateTime64(3, "UTC"),
+        d: t.Date,
+        num: t.Float64,
+        den: t.Float64,
+        lo: t.Float64,
+        hi: t.Float64,
+        s: t.String,
+        opt_k: t.Nullable(t.String),
+        tags: t.Array(t.String),
+        nums: t.Array(t.Int32),
+        empty_nums: t.Array(t.Int32),
+        mp: t.Map(t.String, t.Int64),
+        tup: t.Tuple({ code: t.Int64, label: t.Nullable(t.String) }),
+        doc: t.JSON,
+      },
+    },
+  );
+
+  // 1. Scalar ergonomics, between options/exprs, and all new typed accessors
+  const res = toLocal(tbl)
+    .select((r) => ({
+      id: r.id,
+      safeDiv: r.num.div(r.den.nullIf(0)),
+      clamped: r.num.clamp(r.lo, r.hi),
+      mapped: r.grp.mapValues({ G1: "GroupOne" }, "Other"),
+      mappedNoFb: r.opt_k.mapValues({ a: 1, missing: 2 }),
+      btwExcl: r.num.between(r.lo, r.hi, { minExclusive: true, maxExclusive: true }),
+      ilike: r.s.str.ilike("HELLO%"),
+      rep1: r.s.str.replaceOne("#", "num-"),
+      extAll: r.s.str.extractAll("#([0-9]+)"),
+      joined: r.tags.arr.join("|"),
+      rev: r.tags.arr.reverse(),
+      sliced: r.tags.arr.slice(2, 2),
+      idx: r.tags.arr.indexOf("a"),
+      amin: r.nums.arr.min(),
+      amax: r.nums.arr.max(),
+      emin: r.empty_nums.arr.min(),
+      sortedDesc: r.nums.arr.sort({ dir: "desc" }),
+      matExpr: r.mp.map.at(r.opt_k),
+      mkeys: r.mp.map.keys(),
+      mvals: r.mp.map.values(),
+      mhas: r.mp.map.contains(r.opt_k),
+      mlen: r.mp.map.len(),
+      tfCode: r.tup.tupleField("code"),
+      tfLabel: r.tup.tupleField("label"),
+      jhas: r.doc.jsonHas("user.age"),
+      jkeysRoot: r.doc.jsonKeys(),
+      jkeysUser: r.doc.jsonKeys("user"),
+    }))
+    .sortBy("id")
+    .collect();
+  const rows = res.toObjects();
+  assert.equal(rows[0]!["safeDiv"], 5);
+  assert.equal(rows[1]!["safeDiv"], null);
+  assert.ok(Number.isNaN(rows[2]!["safeDiv"] as number));
+  assert.equal(rows[0]!["clamped"], 8);
+  assert.equal(rows[1]!["clamped"], 10);
+  assert.ok(Number.isNaN(rows[2]!["clamped"] as number));
+  assert.equal(rows[0]!["mapped"], "GroupOne");
+  assert.deepEqual(rows.map((r) => r["mappedNoFb"]), [1, null, 2]);
+  assert.deepEqual(rows.map((r) => r["btwExcl"]), [false, false, false]);
+  assert.deepEqual(rows.map((r) => r["ilike"]), [true, true, false]);
+  assert.equal(rows[0]!["rep1"], "Hello num-12 and #34");
+  assert.deepEqual(rows.map((r) => r["extAll"]), [["12", "34"], [], []]);
+  assert.deepEqual(rows.map((r) => r["joined"]), ["b|a|c", "x", ""]);
+  assert.deepEqual(rows[0]!["rev"], ["c", "a", "b"]);
+  assert.deepEqual(rows[0]!["sliced"], ["a", "c"]);
+  assert.deepEqual(rows.map((r) => r["idx"]), [2n, 0n, 0n]);
+  assert.deepEqual(rows.map((r) => r["amin"]), [1, -1, null]);
+  assert.deepEqual(rows.map((r) => r["amax"]), [3, 5, null]);
+  assert.deepEqual(rows.map((r) => r["emin"]), [null, null, null]);
+  assert.deepEqual(rows[0]!["sortedDesc"], [3, 2, 1]);
+  assert.deepEqual(rows.map((r) => r["matExpr"]), [10n, null, null]);
+  assert.deepEqual(rows[0]!["mkeys"], ["a", "b"]);
+  assert.deepEqual(rows[0]!["mvals"], [10n, 20n]);
+  assert.deepEqual(rows.map((r) => r["mhas"]), [true, null, false]);
+  assert.deepEqual(rows.map((r) => r["mlen"]), [2n, 1n, 0n]);
+  assert.deepEqual(rows.map((r) => r["tfCode"]), [42n, 7n, 0n]);
+  assert.deepEqual(rows.map((r) => r["tfLabel"]), ["ok", null, "z"]);
+  assert.deepEqual(rows.map((r) => r["jhas"]), [true, false, false]);
+  assert.deepEqual(rows[0]!["jkeysRoot"], ["user", "extra"]);
+  assert.deepEqual(rows[0]!["jkeysUser"], ["age", "name"]);
+
+  // 2. Sort-key argMax (last row in orderBy) / argMin (first row in orderBy) with mixed directions
+  const aggRes = toLocal(tbl)
+    .groupBy("grp")
+    .agg((r) => ({
+      bestMixed: r.id.argMax(r.prio.asc(), r.ts.desc()),
+      bestDescAsc: r.id.argMax(r.prio.desc(), r.ts.asc()),
+      minAscDesc: r.id.argMin(r.prio.asc(), r.ts.desc()),
+      minDescDesc: r.id.argMin(r.prio.desc(), r.ts.desc()),
+    }))
+    .collect()
+    .toObjects()[0]!;
+  assert.equal(aggRes["bestMixed"], 1n);
+  assert.equal(aggRes["bestDescAsc"], 3n);
+  assert.equal(aggRes["minAscDesc"], 3n);
+  assert.equal(aggRes["minDescDesc"], 2n);
+
+  // 3. dropMatching & renameWith on LocalFrame
+  const dm = toLocal(tbl).select("id", "opt_k", "grp").dropMatching(/^opt_/).renameWith({ prefix: "p_" }).collect();
+  assert.deepEqual(dm.columns.map((c) => c.name), ["p_id", "p_grp"]);
+  const rwRegex = toLocal(tbl).select("id", "opt_k").renameWith(/^opt_/, "nullable_").collect();
+  assert.deepEqual(rwRegex.columns.map((c) => c.name), ["id", "nullable_k"]);
+  assert.equal(codeOf(() => toLocal(tbl).select("id").dropMatching(/.*/)), "E-TYPE");
+  assert.equal(codeOf(() => toLocal(tbl).select("id", "grp").renameWith(() => "same")), "E-DUPCOL");
+
+  // 4. Extended law.between, law.in, and filter-proved law.notNull on LocalFrame
+  const okLaw = toLocal(tbl)
+    .expect(law.between("d", "2026-01-01", "2026-01-31"), { check: true })
+    .expect(law.between("id", { min: 1n }), { check: true })
+    .expect(law.between("grp", { max: "Z" }), { check: true })
+    .expect(law.in("grp", ["G1", "G2"]), { check: true })
+    .filter((r) => r.opt_k.notNull())
+    .expect(law.notNull("opt_k"))
+    .collect();
+  assert.equal(okLaw.numRows, 2);
+  assert.equal(codeOf(() => toLocal(tbl).expect(law.in("grp", ["ONLY_G2"]), { check: true }).collect()), "E-LAW");
+  assert.equal(codeOf(() => toLocal(tbl).expect(law.between("d", { min: "2026-01-10" }), { check: true }).collect()), "E-LAW");
+});
+

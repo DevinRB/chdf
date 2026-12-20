@@ -4,10 +4,10 @@
 --   chdf 0.5.0
 --   scan(chdf, runs)
 --     .filter(status.eq('completed':String))
---     .withRoles({ identifiers: [['head_sha', { scheme: 'git_sha' }]] })
+--     .withRoles(identifiers: [['head_sha', { scheme: 'git_sha' }]])
 --     .filter(duration_s.ge(0:UInt32).and(duration_s.le(86400:UInt32)).and(head_sha.str.match('^[0-9a-f]{7,40}$':String)))
---     .expect([{ atLeast: 'proved', law: { column: 'duration_s', kind: 'between', max: 86400, min: 0 } }, { atLeast: 'proved', law: { column: 'head_sha', kind: 'matches', pattern: '^[0-9a-f]{7,40}$' } }])
---     .join(scan(chdf, pulls).withRoles({ concordance: true }).select(number: number, head_sha: head_sha), on: ['head_sha'], expect: 'm:1')
+--     .expect(law.between('duration_s', 0, 86400), law.matches('head_sha', '^[0-9a-f]{7,40}$'))
+--     .join(scan(chdf, pulls).withRoles(concordance: true).select(number: number, head_sha: head_sha), on: ['head_sha'], expect: 'm:1')
 --     .select(id: id, number: number, workflow: workflow, head_sha: head_sha, duration_s: duration_s)
 --     .sortBy(id.asc())
 -- plan 2f08cd5aa406832fa897baafe3af6a0c

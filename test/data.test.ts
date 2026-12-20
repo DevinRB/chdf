@@ -93,7 +93,7 @@ test("§14: fixes.json mirrors errors.json fixes without descriptions and detect
 
 test("§14: verbs.json matches spec §5.2 verbs and §8.1 role effects (L12)", () => {
   assert.deepEqual(verbsProblems(spec, verbs), []);
-  assert.equal(verbs.verbs.length, 29);
+  assert.equal(verbs.verbs.length, 31);
   // L12 requires every verb (including pipe) to declare both clock and measure role effects (decision 0027).
   assert.deepEqual(verbs.verbs.filter((row) => typeof row.clocks !== "string" || typeof row.measures !== "string" || !row.clocks || !row.measures).map((row) => row.name), []);
   const pipe = verbs.verbs.find((row) => row.name === "pipe(fn)")!;
@@ -165,7 +165,7 @@ test("§6.1: types.json matches contract-generated operator/promotion tables (S1
 
   // Verify spec §6.1 opaque-column operator list matches contracts (decision 0027).
   assert.deepEqual(opaqueProblems(spec, generated), []);
-  assert.match(opaqueProblems(spec.replace("`notNull`, `fillNull`", "`fillNull`"), generated).join("\n"), /spec §6\.1 gives an opaque column the operators any, anyLast, argMax, argMin, as, asc, cast, coalesce, count, desc, eq, fillNull, first, groupArray, groupUniqArray, isIn, isNull, jsonPath, last, ne, nunique, shift, and the contracts any, anyLast, argMax, argMin, as, asc, cast, coalesce, count, desc, eq, fillNull, first, groupArray, groupUniqArray, isIn, isNull, jsonPath, last, ne, notNull, nunique, shift/);
+  assert.match(opaqueProblems(spec.replace("`notNull`, `fillNull`", "`fillNull`"), generated).join("\n"), /spec §6\.1 gives an opaque column the operators any, anyLast, argMax, argMin, as, asc, cast, coalesce, count, desc, eq, fillNull, first, groupArray, groupUniqArray, isIn, isNull, jsonHas, jsonKeys, jsonPath, last, mapValues, ne, nullIf, nunique, shift, and the contracts any, anyLast, argMax, argMin, as, asc, cast, coalesce, count, desc, eq, fillNull, first, groupArray, groupUniqArray, isIn, isNull, jsonHas, jsonKeys, jsonPath, last, mapValues, ne, notNull, nullIf, nunique, shift/);
   assert.match(opaqueProblems(spec.replace(/ Its client-side operators are those every type has:.*/, " It has no client-side operators."), generated).join("\n"), /gives an opaque column the operators \(none\), and the contracts any, anyLast, argMax, argMin, as, asc, cast/);
 });
 

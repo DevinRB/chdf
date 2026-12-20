@@ -126,7 +126,7 @@
       "example": "t.DateTime64(3, \"UTC\")"
     },
     "law.*": {
-      "summary": "Declarative frame laws (`law.unique`, `law.notNull`, `law.between`, `law.matches`, `law.causal`) proved or checked via `.expect()`.",
+      "summary": "Declarative frame laws (`law.unique`, `law.notNull`, `law.between`, `law.in`, `law.matches`, `law.causal`) proved or checked via `.expect()`.",
       "example": ".expect(law.unique(\"id\"))"
     },
     "build.*": {
@@ -151,9 +151,17 @@
       "summary": "Remove one or more columns while keeping all remaining columns.",
       "example": ".drop(\"addr1\", \"addr2\")"
     },
+    "dropMatching": {
+      "summary": "Remove every column matching a `RegExp` or name predicate, desugaring to `.drop(...)`.",
+      "example": ".dropMatching(/^tmp_/)"
+    },
     "rename": {
       "summary": "Rename one or more columns in place without changing their values or order.",
       "example": ".rename({ price: \"salePrice\" })"
+    },
+    "renameWith": {
+      "summary": "Rename columns via a transformer callback, `(RegExp, replacement)`, or `{ prefix?, suffix?, match? }`, desugaring to `.rename(...)`.",
+      "example": ".renameWith({ prefix: \"raw_\" })"
     },
     "assign": {
       "summary": "Add new computed columns or replace existing columns while keeping all other columns.",
@@ -272,7 +280,7 @@
       "example": ".cached(\"5m\")"
     },
     "expect": {
-      "summary": "Assert or prove a structural law (`law.unique`, `law.notNull`, `law.causal`, `law.between`, `law.matches`) and record it in the ledger.",
+      "summary": "Assert or prove a structural law (`law.unique`, `law.notNull`, `law.causal`, `law.between`, `law.in`, `law.matches`) and record it in the ledger.",
       "example": ".expect(law.causal())"
     },
     "withRoles": {
@@ -387,6 +395,14 @@
       "summary": "Replace `NULL` values with a fallback literal or expression of matching type.",
       "example": "r.town.fillNull(\"UNKNOWN\")"
     },
+    "nullIf": {
+      "summary": "Return `NULL` when this expression equals `sentinel`, otherwise return the expression (useful for safe division).",
+      "example": "r.num.div(r.den.nullIf(0))"
+    },
+    "mapValues": {
+      "summary": "Map discrete scalar keys in a plain record to replacement values with an optional fallback (desugars to `when` / `multiIf`).",
+      "example": "r.code.mapValues({ D: \"Detached\", F: \"Flat\" }, \"Other\")"
+    },
     "coalesce": {
       "summary": "Return the first non-`NULL` value across this expression and fallback arguments.",
       "example": "r.nick.coalesce(r.name, \"UNKNOWN\")"
@@ -416,8 +432,12 @@
       "example": "r.date.ge(\"2020-01-01\")"
     },
     "between": {
-      "summary": "Test inclusive range membership (`low <= x <= high`).",
-      "example": "r.price.between(100000, 500000)"
+      "summary": "Test range membership against literal, parameter, or peer-expression bounds (`{ minExclusive?, maxExclusive? }`; inclusive by default).",
+      "example": "r.price.between(100000, 500000, { maxExclusive: true })"
+    },
+    "clamp": {
+      "summary": "Clamp an ordered expression between `lo` and `hi` (`greatest(lo, least(x, hi))`, evaluating `x` once).",
+      "example": "r.score.clamp(0, 100)"
     },
     "greatest": {
       "summary": "Return the maximum across this expression and one or more peers/literals.",
@@ -705,13 +725,21 @@
       "summary": "Match the string against a SQL `LIKE` pattern (`%` and `_` wildcards).",
       "example": "r.town.str.like(\"LON%\")"
     },
+    "str.ilike": {
+      "summary": "Case-insensitive SQL `ILIKE` pattern match (`%` and `_` wildcards).",
+      "example": "r.town.str.ilike(\"lon%\")"
+    },
     "str.concat": {
-      "summary": "Concatenate the string with one or more string literals or string expressions, returning NULL if any operand is NULL.",
+      "summary": "Concatenate the string with one or more string literals, parameters, or string expressions, returning NULL if any operand is NULL.",
       "example": "lit(\"#\", t.String).str.concat(r.number.cast(t.String))"
     },
     "str.replace": {
       "summary": "Replace all occurrences of `find` with `replacement` (`replaceAll`).",
       "example": "r.path.str.replace(\"/\", \"_\")"
+    },
+    "str.replaceOne": {
+      "summary": "Replace the first occurrence of `find` with `replacement` (`replaceOne`).",
+      "example": "r.path.str.replaceOne(\"/\", \"_\")"
     },
     "str.trim": {
       "summary": "Trim leading and trailing ASCII whitespace (`trimBoth`).",
@@ -736,6 +764,10 @@
     "str.extract": {
       "summary": "Extract the first capture group (or full match) matching an RE2 pattern (`extract`).",
       "example": "r.url.str.extract(\"id=([0-9]+)\")"
+    },
+    "str.extractAll": {
+      "summary": "Extract all non-overlapping RE2 matches (or first capture group) as `Array(String)` (`extractAll`).",
+      "example": "r.body.str.extractAll(\"#([0-9]+)\")"
     },
     "str.replaceRegex": {
       "summary": "Replace every RE2 regex match with `replacement` (`replaceRegexpAll`).",
@@ -841,9 +873,45 @@
       "summary": "Sum elements of a numeric or Bool array (`0` when empty; ignores `NULL` elements).",
       "example": "r.scores.arr.sum()"
     },
+    "arr.join": {
+      "summary": "Join elements of a string array with an optional delimiter (`arrayStringConcat`).",
+      "example": "r.tags.arr.join(\", \")"
+    },
+    "arr.reverse": {
+      "summary": "Reverse the element order of an array (`arrayReverse`).",
+      "example": "r.tags.arr.reverse()"
+    },
+    "arr.slice": {
+      "summary": "Slice a 1-based subarray starting at `offset` with optional `length` (`arraySlice`).",
+      "example": "r.tags.arr.slice(1, 3)"
+    },
+    "arr.indexOf": {
+      "summary": "Return the 1-based index of the first matching element, or `0` if absent (`indexOf`).",
+      "example": "r.tags.arr.indexOf(\"sql\")"
+    },
+    "arr.min": {
+      "summary": "Return the minimum non-NULL element of an ordered array, or `NULL` when empty (`arrayMin`).",
+      "example": "r.scores.arr.min()"
+    },
+    "arr.max": {
+      "summary": "Return the maximum non-NULL element of an ordered array, or `NULL` when empty (`arrayMax`).",
+      "example": "r.scores.arr.max()"
+    },
     "keys": {
       "summary": "Return an array of all keys present in a `Map` column.",
       "example": "r.labels.keys()"
+    },
+    "map.values": {
+      "summary": "Return an array of all values present in a `Map` column (`mapValues`).",
+      "example": "r.labels.map.values()"
+    },
+    "map.contains": {
+      "summary": "Return true when a `Map` column contains `key` (`mapContains`).",
+      "example": "r.labels.map.contains(\"env\")"
+    },
+    "map.len": {
+      "summary": "Return the number of key-value pairs in a `Map` column (`length`).",
+      "example": "r.labels.map.len()"
     },
     "plus": {
       "summary": "Shift a date or timestamp forward by a fixed or calendar duration.",
@@ -957,6 +1025,14 @@
       "summary": "Return the minimum value across arguments (`NULL` if any input is `NULL`).",
       "example": "least(r.a, r.b, 100)"
     },
+    "nullIf": {
+      "summary": "Return `NULL` when the value equals `sentinel`, otherwise return the value (`nullIf`).",
+      "example": "r.num.div(r.den.nullIf(0))"
+    },
+    "clamp": {
+      "summary": "Clamp an ordered value between `lo` and `hi` (`greatest(lo, least(x, hi))`).",
+      "example": "r.score.clamp(0, 100)"
+    },
     "arr.exists": {
       "summary": "Return true when at least one element of the array satisfies the boolean callback (`arrayExists`).",
       "example": "r.scores.arr.exists((s) => s.gt(100))"
@@ -970,8 +1046,8 @@
       "example": "r.tags.arr.distinct()"
     },
     "arr.sort": {
-      "summary": "Sort elements of an array in ascending order (`arraySort`).",
-      "example": "r.scores.arr.sort()"
+      "summary": "Sort elements of an array in ascending (`arraySort`) or descending (`{ dir: \"desc\" }`, `arrayReverseSort`) order.",
+      "example": "r.scores.arr.sort({ dir: \"desc\" })"
     },
     "arr.flatten": {
       "summary": "Flatten a nested `Array(Array(T))` into `Array(T)` (`arrayFlatten`).",
@@ -981,9 +1057,21 @@
       "summary": "Extract a typed subcolumn along a dot-separated identifier path from a `JSON` or JSON-encoded `String` column (L8-validated; `NULL` when absent for scalar types).",
       "example": "r.payload.jsonPath(\"user.age\", t.Int64)"
     },
+    "jsonHas": {
+      "summary": "Return true when a dot-separated identifier path exists in a `JSON` or JSON-encoded `String` column (`JSONHas`; L8-validated).",
+      "example": "r.payload.jsonHas(\"user.age\")"
+    },
+    "jsonKeys": {
+      "summary": "Return an `Array(String)` of keys at the root or an optional dot-separated identifier path of a `JSON` or JSON-encoded `String` column (`JSONExtractKeys`; L8-validated).",
+      "example": "r.payload.jsonKeys(\"user\")"
+    },
     "tupleAt": {
       "summary": "Read the 1-based positional element of a `Tuple` column (`tupleElement`), preserving element dtype and nullability.",
       "example": "r.pair.tupleAt(1)"
+    },
+    "tupleField": {
+      "summary": "Read a named field from a named `Tuple` column (`tupleElement`), preserving field dtype and nullability.",
+      "example": "r.rec.tupleField(\"price\")"
     },
     "unbrand": {
       "summary": "Explicitly erase any declared nominal identifier scheme brand as a zero-overhead identity in SQL, suppressing `A-SCHEME-MISMATCH` (§8.1).",
@@ -1027,7 +1115,7 @@
       "example": "semanticOverlay(conn, overlay)"
     },
     "toLocal": {
-      "summary": "Wrap a materialized `Table` for zero-network client-side execution: `filter`, `select` (names, alias records, computed), `drop`, `rename`, `assign`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `nanToNull`, `sortBy`, `limit`, `limitBy`, `last`, `head`, `show`, `union`, `latestBy`, `expect` (`unique`/`notNull`/`between`/`matches`), `agg`/`groupBy` (`dropNull`, computed keys), `resample`, `ewm`, windows (`over`, `shift`, `cum`, `roll`), all `78` core built-ins, `Map.at`, `relativeTime` (via explicit `{ now }`), `join` (`inner`/`left`/`full`/`semi`/`anti`, `where`), and `asofJoin`.",
+      "summary": "Wrap a materialized `Table` for zero-network client-side execution: `filter`, `select` (names, alias records, computed), `drop`, `dropMatching`, `rename`, `renameWith`, `assign`, `explode`, `distinct`, `distinctValues`, `valueCounts`, `nanToNull`, `sortBy`, `limit`, `limitBy`, `last`, `head`, `show`, `union`, `latestBy`, `expect` (`unique`/`notNull`/`between`/`in`/`matches`), `agg`/`groupBy` (`dropNull`, computed keys), `resample`, `ewm`, windows (`over`, `shift`, `cum`, `roll`), all `96` core built-ins, `Map.at`, `relativeTime` (via explicit `{ now }`), `join` (`inner`/`left`/`full`/`semi`/`anti`, `where`), and `asofJoin`.",
       "signature": "toLocal(table, { now? })",
       "example": "toLocal(tbl).filter((r) => r.price.gt(500000)).show(5)"
     },

@@ -4,7 +4,7 @@
 --   chdf 0.5.0
 --   scan(chdf, runs)
 --     .filter(status.eq('completed':String))
---     .assign(last3_s: duration_s.mean().window({ by: [workflow], frame: { kind: 'rows', n: 3, orderBy: [created_at.asc(), id.asc()] }, kind: 'roll', minPeriods: 3, support: 'joint' }))
+--     .assign(last3_s: duration_s.mean().roll(rows: 3, orderBy: [created_at.asc(), id.asc()], by: [workflow], minPeriods: 3))
 --     .select(workflow: workflow, created_at: created_at, id: id, duration_s: duration_s, last3_s: last3_s)
 --     .sortBy(workflow.asc(), created_at.asc(), id.asc())
 -- plan a4be14d4d7e5463c60d3b6efdb49025e

@@ -694,14 +694,14 @@ const isFillNull = (node: Extract<Node, { kind: "case" }>): boolean =>
   node.branches[0]![0].op === "IS_NULL" &&
   (node.branches[0]![0].arg === node.otherwise || canonicalText(node.branches[0]![0].arg) === canonicalText(node.otherwise));
 
-/** Whether a `bin` node is a `between`/`inRange` pattern `AND(GTE(x, lo), LTE|LT(x, hi))` over a compound expression with leaf bounds. */
+/** Whether a `bin` node is a `between`/`inRange` pattern `AND(GTE|GT(x, lo), LTE|LT(x, hi))` over a compound expression with leaf bounds. */
 const isBetween = (node: Extract<Node, { kind: "bin" }>): node is Extract<Node, { kind: "bin" }> & {
   lhs: Extract<Node, { kind: "bin" }>;
   rhs: Extract<Node, { kind: "bin" }>;
 } =>
   node.op === "AND" &&
   node.lhs.kind === "bin" && node.rhs.kind === "bin" &&
-  node.lhs.op === "GTE" && (node.rhs.op === "LTE" || node.rhs.op === "LT") &&
+  (node.lhs.op === "GTE" || node.lhs.op === "GT") && (node.rhs.op === "LTE" || node.rhs.op === "LT") &&
   !isLeaf(node.lhs.lhs) && node.lhs.lhs.kind !== "col" &&
   isLeaf(node.lhs.rhs) && isLeaf(node.rhs.rhs) &&
   (node.lhs.lhs === node.rhs.lhs || canonicalText(node.lhs.lhs) === canonicalText(node.rhs.lhs));
@@ -723,11 +723,31 @@ const isClamp = (node: Extract<Node, { kind: "case" }>): node is Extract<Node, {
   (node.branches[0]![0].lhs === node.otherwise || canonicalText(node.branches[0]![0].lhs) === canonicalText(node.otherwise)) &&
   (node.branches[1]![0].lhs === node.otherwise || canonicalText(node.branches[1]![0].lhs) === canonicalText(node.otherwise));
 
+/** Whether a `case` node is a `mapValues` lookup `multiIf(x = k1, v1, x = k2, v2, ..., fb)` over a compound subject with leaf/column keys and outputs (L13). */
+const isMapValues = (node: Extract<Node, { kind: "case" }>): node is Omit<Extract<Node, { kind: "case" }>, "branches"> & {
+  readonly branches: readonly [readonly [Extract<Node, { kind: "bin" }>, Node], ...readonly (readonly [Extract<Node, { kind: "bin" }>, Node])[]];
+} => {
+  if (node.branches.length < 2) return false;
+  const first = node.branches[0]![0];
+  if (first.kind !== "bin" || first.op !== "EQ" || isLeaf(first.lhs) || first.lhs.kind === "col") return false;
+  if (node.otherwise !== null && !isLeaf(node.otherwise) && node.otherwise.kind !== "col") return false;
+  const target = first.lhs;
+  const targetCanon = canonicalText(target);
+  return node.branches.every(
+    ([cond, val]) =>
+      cond.kind === "bin" &&
+      cond.op === "EQ" &&
+      (isLeaf(cond.rhs) || cond.rhs.kind === "col") &&
+      (isLeaf(val) || val.kind === "col") &&
+      (cond.lhs === target || canonicalText(cond.lhs) === targetCanon),
+  );
+};
+
 function uses(nodes: readonly Node[], times: number, into = new Map<string, number>(), decimal: (column: string) => boolean = () => true): Map<string, number> {
   const visit = (node: Node, n: number): void => {
     switch (node.kind) {
       case "col": into.set(node.name, (into.get(node.name) ?? 0) + n); break;
-      // Compound NAN_TO_NULL, at, and between bind their operands via `let1`/`let2`, writing each once (L13).
+      // Compound NAN_TO_NULL, at, between, and mapValues bind their operands via `let1`/`let2`, writing each once (L13).
       case "unary": case "cast": visit(node.arg, n); break;
       case "bin":
         if (isBetween(node)) { visit(node.lhs.lhs, n); visit(node.lhs.rhs, n); visit(node.rhs.rhs, n); }
@@ -736,6 +756,11 @@ function uses(nodes: readonly Node[], times: number, into = new Map<string, numb
       case "decimalDiv": visit(node.num, n); visit(node.den, n); break;
       case "case":
         if (isFillNull(node)) { visit(node.otherwise!, n); visit(node.branches[0]![1], n); }
+        else if (isMapValues(node)) {
+          visit(node.branches[0]![0].lhs, n);
+          for (const [c, v] of node.branches) { visit(c.rhs, n); visit(v, n); }
+          if (node.otherwise !== null) visit(node.otherwise, n);
+        }
         else for (const part of inside(node)) visit(part, n);
         break;
       case "at": visit(node.base, n); visit(node.key, n); break;
@@ -1175,6 +1200,13 @@ class Printer {
                 if (isFillNull(expr)) {
                   collect(expr.otherwise!, below(curAt, "otherwise"));
                   collect(expr.branches[0]![1], below(curAt, "branches", 0, 1));
+                } else if (isMapValues(expr)) {
+                  collect(expr.branches[0]![0].lhs, below(curAt, "branches", 0, 0, "lhs"));
+                  expr.branches.forEach(([c, v], j) => {
+                    collect(c.rhs, below(curAt, "branches", j, 0, "rhs"));
+                    collect(v, below(curAt, "branches", j, 1));
+                  });
+                  if (expr.otherwise !== null) collect(expr.otherwise, below(curAt, "otherwise"));
                 } else {
                   expr.branches.forEach(([c, v], j) => {
                     collect(c, below(curAt, "branches", j, 0));
@@ -2529,7 +2561,11 @@ class Printer {
       case "inSubquery": return this.#flags(node.arg, stage);
       case "case": return isFillNull(node)
         ? this.#flags(node.otherwise!, stage) || this.#flags(node.branches[0]![1], stage)
-        : inside(node).some((part) => this.#flags(part, stage));
+        : isMapValues(node)
+          ? this.#flags(node.branches[0]![0].lhs, stage) ||
+            node.branches.some(([c, v]) => this.#flags(c.rhs, stage) || this.#flags(v, stage)) ||
+            (node.otherwise !== null && this.#flags(node.otherwise, stage))
+          : inside(node).some((part) => this.#flags(part, stage));
       case "at": case "dictGet": case "lambda": case "shift": return inside(node).some((part) => this.#flags(part, stage));
       case "agg": return parts(node).some((part) => this.#flags(part, stage));
       case "window": return scoped(node).some((part) => this.#flags(part, stage));
@@ -2574,7 +2610,12 @@ class Printer {
       case "in": return node.values.reduce((n, v) => n + this.#size(v, stage), 1 + this.#size(node.arg, stage));
       case "case": return isFillNull(node)
         ? 1 + this.#size(node.otherwise!, stage) + this.#size(node.branches[0]![1], stage)
-        : inside(node).reduce((n, part) => n + this.#size(part, stage), 1);
+        : isMapValues(node)
+          ? 1 +
+            this.#size(node.branches[0]![0].lhs, stage) +
+            node.branches.reduce((n, [c, v]) => n + this.#size(c.rhs, stage) + this.#size(v, stage), 0) +
+            (node.otherwise !== null ? this.#size(node.otherwise, stage) : 0)
+          : inside(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "at": case "dictGet": case "lambda": case "shift": return inside(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "agg": return parts(node).reduce((n, part) => n + this.#size(part, stage), 1);
       case "window": return scoped(node).reduce((n, part) => n + this.#size(part, stage), 1);
@@ -2817,6 +2858,39 @@ class Printer {
             return { sql: [`arrayMap(${X} -> multiIf((${X} < `, lo.sql, "), ", lo.sql, `, (${X} > `, hi.sql, "), ", hi.sql, `, ${X}), [`, val.sql, "])[1]"], rt };
           }
         }
+        if (isMapValues(node) && !this.#isSimple(node.branches[0]![0].lhs, stage)) {
+          const subj = this.expr(node.branches[0]![0].lhs, below(at, "branches", 0, 0, "lhs"), stage, true, true);
+          const keys = node.branches.map(([c], i) => this.expr(c.rhs, below(at, "branches", i, 0, "rhs"), stage, true, true));
+          const vals = node.branches.map(([, v], i) => this.expr(v, below(at, "branches", i, 1), stage));
+          const otherwise = node.otherwise !== null ? this.expr(node.otherwise, below(at, "otherwise"), stage) : undefined;
+          const branchRt = vals[0]!.rt;
+          const nulls = otherwise === undefined || otherwise.rt.nullable || vals.some((v) => v.rt.nullable);
+          const u8b = vals.some((v) => v.uint8Bool) || otherwise?.uint8Bool;
+          const sql = let1((x) => {
+            const left: Typed = { sql: x, rt: subj.rt };
+            const args: Frag[] = [
+              ...keys.flatMap((rhs, i): [Frag, Frag] => {
+                const condAt = below(at, "branches", i, 0);
+                const beside = decimalCompared("EQ", left, rhs);
+                let eq: Frag;
+                if (beside) eq = beside;
+                else if (left.rt.kind === "enum" && rhs.rt.kind === "enum" && nullable(left.rt, false).text !== nullable(rhs.rt, false).text) {
+                  eq = ["(toString(", left.sql, ") = toString(", rhs.sql, "))"];
+                } else if ((left.rt.kind === "enum" && rhs.rt.text.startsWith("FixedString")) || (rhs.rt.kind === "enum" && left.rt.text.startsWith("FixedString"))) {
+                  const lSql: Frag = left.rt.kind === "enum" ? ["trimRight(toString(", left.sql, "), char(0))"] : ["toString(", left.sql, ")"];
+                  const rSql: Frag = rhs.rt.kind === "enum" ? ["trimRight(toString(", rhs.sql, "), char(0))"] : ["toString(", rhs.sql, ")"];
+                  eq = ["(", lSql, " = ", rSql, ")"];
+                } else {
+                  eq = ["(", left.sql, " = ", rhs.sql, ")"];
+                }
+                return [span(condAt, eq), vals[i]!.sql];
+              }),
+              otherwise ? otherwise.sql : "NULL",
+            ];
+            return ["multiIf(", ...joined(args, ", "), ")"];
+          }, subj.sql);
+          return { sql, rt: nullable(branchRt, nulls), ...(u8b ? { uint8Bool: true as const } : {}) };
+        }
         const pairs = node.branches.map(([c, v], i) => [this.expr(c, below(at, "branches", i, 0), stage), this.expr(v, below(at, "branches", i, 1), stage)] as const);
         const otherwise = node.otherwise !== null ? this.expr(node.otherwise, below(at, "otherwise"), stage) : undefined;
         const branchRt = pairs[0]![1].rt;
@@ -2831,7 +2905,11 @@ class Printer {
         const item = base.rt.item ?? UNKNOWN;
         return {
           sql: let2(
-            (x, y) => ["if(mapContains(", x, ", ", y, "), ", item.nullable ? [x, "[", y, "]"] : ["toNullable(", x, "[", y, "])"], ", NULL)"],
+            (x, y) => {
+              const k: Frag = key.rt.nullable ? ["assumeNotNull(", y, ")"] : y;
+              const lookup: Frag = ["if(mapContains(", x, ", ", k, "), ", item.nullable ? [x, "[", k, "]"] : ["toNullable(", x, "[", k, "])"], ", NULL)"];
+              return key.rt.nullable ? ["if(isNull(", y, "), NULL, ", lookup, ")"] : lookup;
+            },
             base.sql,
             key.sql,
           ),
@@ -3394,13 +3472,14 @@ class Printer {
       const val = this.expr(node.lhs.lhs, below(lhsAt, "lhs"), stage, true);
       const lo = this.expr(node.lhs.rhs, below(lhsAt, "rhs"), stage, true);
       const hi = this.expr(node.rhs.rhs, below(rhsAt, "rhs"), stage, true);
+      const lop = node.lhs.op as "GTE" | "GT";
       const rop = node.rhs.op as "LTE" | "LT";
       return {
         sql: let1((x) => {
           const ref: Typed = { sql: x, rt: val.rt };
-          const gte = decimalCompared("GTE", ref, lo) ?? ["(", x, " >= ", lo.sql, ")"];
+          const lower = decimalCompared(lop, ref, lo) ?? ["(", x, lop === "GTE" ? " >= " : " > ", lo.sql, ")"];
           const upper = decimalCompared(rop, ref, hi) ?? ["(", x, rop === "LTE" ? " <= " : " < ", hi.sql, ")"];
-          return ["(", span(lhsAt, gte), " AND ", span(rhsAt, upper), ")"];
+          return ["(", span(lhsAt, lower), " AND ", span(rhsAt, upper), ")"];
         }, val.sql),
         rt: nullable(BOOL, val.rt.nullable || lo.rt.nullable || hi.rt.nullable),
         uint8Bool: true,
@@ -3592,6 +3671,34 @@ class Printer {
         return { sql: [CALL, `${least ? "argMin" : "argMax"}${suffix}`, valSql, ", ", tuple, ...condArgs, ")", OVER], rt: outRt, ...(input.uint8Bool ? { uint8Bool: true as const } : {}) };
       }
       case "argMax": case "argMin": {
+        const outRt = input.rt.kind === "array" || input.rt.kind === "map" ? input.rt : nullable(input.rt);
+        if (node.options.orderBy?.length) {
+          const order = node.options.orderBy;
+          const maximize = (node.kernel === "argMax") === (order[0]!.dir === "asc");
+          const orderAt = below(at, "options", "orderBy");
+          const keys = order.map((key, i) => this.expr(key.expr, below(orderAt, i, "expr"), stage));
+          const parts = keys.flatMap((key, i): Frag[] => {
+            const spec = order[i]!;
+            const useIsNull = maximize === (spec.nulls === "first");
+            const nanGuard: Frag | undefined = key.rt.kind === "float"
+              ? (key.rt.nullable
+                ? ["ifNull(", maximize ? "NOT isNaN(" : "isNaN(", key.sql, `), ${maximize ? 0 : 1})`]
+                : [maximize ? "NOT isNaN(" : "isNaN(", key.sql, ")"])
+              : undefined;
+            return [
+              ...(key.rt.nullable ? [[useIsNull ? "isNull(" : "isNotNull(", key.sql, ")"] as Frag] : []),
+              ...(nanGuard ? [nanGuard] : []),
+              spec.dir === order[0]!.dir ? key.sql : against(key, node.kernel),
+            ];
+          });
+          const by: Frag = parts.length === 1 ? parts[0]! : ["tuple(", ...joined(parts, ", "), ")"];
+          const chFn = `${maximize ? "argMax" : "argMin"}OrNull${condition ? "If" : ""}`;
+          return {
+            sql: [CALL, `${chFn}(`, inputs[0]!.sql, ", ", by, ...(condition ? [", ", condition] : []), ")", OVER],
+            rt: outRt,
+            ...(input.uint8Bool ? { uint8Bool: true as const } : {}),
+          };
+        }
         const keys = inputs.slice(1);
         const conds: Frag[] = condition ? [condition] : [];
         if (keys.length > 1) for (const k of keys) if (k.rt.nullable) conds.push(["isNotNull(", k.sql, ")"]);
@@ -3605,7 +3712,6 @@ class Printer {
               return [k.rt.nullable ? ["ifNull(", g, ", 0)"] : g, k.sql];
             }), ", "), ")"]
           : keys[0]!.sql;
-        const outRt = input.rt.kind === "array" || input.rt.kind === "map" ? input.rt : nullable(input.rt);
         return {
           sql: [CALL, `${node.kernel}OrNull${cond ? "If" : ""}(`, inputs[0]!.sql, ", ", by, ...(cond ? [", ", cond] : []), ")", OVER],
           rt: outRt,

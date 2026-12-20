@@ -47,10 +47,14 @@ import { ident, userName } from "./classify.ts";
 import { daysFromCivil, parseDtype } from "./dtype.ts";
 import { fail, nearest, notYet } from "./errors.ts";
 import {
+  allowedSatisfies,
+  boundValFromLaw,
   boundsSatisfy,
   collectPredicateDomainProofs,
+  compareBoundVals,
   lawText,
   unionDomainProof,
+  type BoundVal,
   type ColumnDomainProof,
 } from "./evidence.ts";
 import {
@@ -63,6 +67,7 @@ import {
   LABELS,
   NOW,
   Placeholder,
+  SCALAR_LIT,
   ago,
   choice,
   closed,
@@ -381,6 +386,11 @@ function validateNode(
           if (k.collate !== undefined) unsupported(`Sort collation ${JSON.stringify(k.collate)} is not supported in toLocal().`);
           validateNode(k.expr, false, false);
         }
+      } else if ((node.kernel === "argMax" || node.kernel === "argMin") && node.options.orderBy?.length) {
+        for (const k of node.options.orderBy) {
+          if (k.collate !== undefined) unsupported(`Sort collation ${JSON.stringify(k.collate)} is not supported in toLocal().`);
+          validateNode(k.expr, false, false);
+        }
       }
       for (const arg of node.args) validateNode(arg, false, false);
       if (node.where) validateNode(node.where, false, false);
@@ -465,7 +475,13 @@ function specOfDtype(d: ChDtype): TypeSpecImpl | undefined {
     case "map": return of("Map", d.key, d.value);
     case "tuple": {
       const inner = d.elements.map((e) => specOfDtype(e.dtype));
-      return inner.length > 0 && !inner.includes(undefined) ? t.Tuple(...(inner as TypeSpecImpl[])) : undefined;
+      if (inner.length === 0 || inner.includes(undefined)) return undefined;
+      if (d.elements.every((e) => typeof e.name === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(e.name))) {
+        const rec: Record<string, TypeSpecImpl> = {};
+        for (let i = 0; i < d.elements.length; i++) rec[d.elements[i]!.name!] = inner[i]!;
+        return (t.Tuple as unknown as (fields: Record<string, TypeSpecImpl>) => TypeSpecImpl)(rec);
+      }
+      return t.Tuple(...(inner as TypeSpecImpl[]));
     }
     case "json": return d.text ? Object.freeze({ ...t.JSON, text: d.text, rt: Object.freeze({ ...t.JSON.rt, text: d.text }) }) : t.JSON;
     case "opaque": return d.text === "JSON" || d.text.startsWith("JSON(") ? t.JSON : undefined;
@@ -692,21 +708,6 @@ function compareBigIntFloat(bi: bigint, fl: number): number {
   }
   const lhs = bi << BigInt(-shift);
   const rhs = sign * mant;
-  return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
-}
-
-/** Exact comparison of a scaled Decimal bigint against a finite Float64 without float rounding. */
-function compareDecimalFloat(bi: bigint, scale: number, fl: number): number {
-  if (!Number.isFinite(fl)) return fl > 0 ? -1 : 1;
-  if (fl === 0) return bi < 0n ? -1 : bi > 0n ? 1 : 0;
-  const { sign, mant, shift } = floatParts(fl);
-  const p = 10n ** BigInt(scale);
-  if (shift >= 0) {
-    const rhs = sign * (mant << BigInt(shift)) * p;
-    return bi < rhs ? -1 : bi > rhs ? 1 : 0;
-  }
-  const lhs = bi << BigInt(-shift);
-  const rhs = sign * mant * p;
   return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
 }
 
@@ -2142,7 +2143,7 @@ function evalRowExpr(
         for (const [k, tv] of env) m.set(k, rtOfBase(tv.base));
         return m;
       };
-      if (recv.v === null && node.name !== "coalesce" && node.name !== "str.split") {
+      if (recv.v === null && node.name !== "coalesce" && node.name !== "str.split" && node.name !== "str.extractAll" && node.name !== "jsonKeys") {
         return { v: null, base: rtToBase(inferNodeRt(node, data.cols, envRts())) };
       }
       return handler.eval(recv, node, {
@@ -2420,6 +2421,46 @@ function evalAggNode(
       case "argMax":
       case "argMin": {
         const argBase = inferNodeBase(node.args[0]!, data.cols);
+        const ord = node.options.orderBy;
+        if (ord?.length) {
+          let best: { readonly val: TypedVal; readonly keys: readonly TypedVal[] } | undefined;
+          const beatsOrd = (a: readonly TypedVal[], b: readonly TypedVal[]): boolean => {
+            for (let i = 0; i < ord.length; i++) {
+              const av = a[i]!.v;
+              const bv = b[i]!.v;
+              const base = a[i]!.base;
+              const spec = ord[i]!;
+              if (av === null || bv === null) {
+                if (av === null && bv === null) continue;
+                return spec.nulls === "first" ? av === null : av !== null;
+              }
+              if (base.kind === "float") {
+                const an = Number.isNaN(av as number);
+                const bn = Number.isNaN(bv as number);
+                if (an || bn) {
+                  if (an && bn) continue;
+                  return !an;
+                }
+              }
+              const c = compareNonNull(av, base, bv, base, true);
+              if (c !== 0) {
+                const wantMax = (node.kernel === "argMax") === (spec.dir === "asc");
+                return wantMax ? c > 0 : c < 0;
+              }
+            }
+            return false;
+          };
+          for (const r of matching) {
+            const val = evalRowExpr(node.args[0]!, r, data, colIndex, undefined, winCache);
+            if (val.v === null) continue;
+            const ks = ord.map((k) => evalRowExpr(k.expr, r, data, colIndex, undefined, winCache));
+            if (!best || beatsOrd(ks, best.keys)) best = { val, keys: ks };
+          }
+          if (!best) {
+            return { v: argBase.kind === "array" || argBase.kind === "map" ? defaultValueForDtype(argBase) : null, base: argBase };
+          }
+          return best.val;
+        }
         const keyExprs = node.args.slice(1);
         const singleKey = keyExprs.length === 1;
         const maximize = node.kernel === "argMax";
@@ -4168,37 +4209,69 @@ function runStep(data: LocalData, step: LocalStep): LocalData {
               if (col[r] === null) fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
             }
           }
-        } else if (law.kind === "between") {
+        } else if (law.kind === "between" || law.kind === "in") {
           const idx = colIndex.get(law.column)!;
           const col = data.cols[idx]!;
           const dataCol = data.colData[idx]!;
           const base = col.base;
-          for (let r = 0; r < data.numRows; r++) {
-            const v = dataCol[r];
-            if (v === null) continue;
-            let bad = false;
-            if (base.kind === "float") {
-              const n = v as number;
-              if (Number.isNaN(n)) bad = true;
-              else {
-                const loOk = law.minExclusive ? n > law.min : n >= law.min;
-                const hiOk = law.maxExclusive ? n < law.max : n <= law.max;
-                bad = !(loOk && hiOk);
-              }
-            } else if (base.kind === "int") {
-              const cLo = compareBigIntFloat(v as bigint, law.min);
-              const cHi = compareBigIntFloat(v as bigint, law.max);
-              const loOk = law.minExclusive ? cLo > 0 : cLo >= 0;
-              const hiOk = law.maxExclusive ? cHi < 0 : cHi <= 0;
-              bad = !(loOk && hiOk);
-            } else if (base.kind === "decimal") {
-              const cLo = compareDecimalFloat(v as bigint, base.scale, law.min);
-              const cHi = compareDecimalFloat(v as bigint, base.scale, law.max);
-              const loOk = law.minExclusive ? cLo > 0 : cLo >= 0;
-              const hiOk = law.maxExclusive ? cHi < 0 : cHi <= 0;
-              bad = !(loOk && hiOk);
+          const toBound = (v: unknown): BoundVal | undefined => {
+            switch (base.kind) {
+              case "float":
+                return typeof v === "number" && !Number.isNaN(v) ? { k: "num", n: v + 0 } : undefined;
+              case "int":
+                return { k: "big", v: v as bigint };
+              case "decimal":
+                return { k: "dec", s: new DecimalValueImpl(v as bigint, base.scale).toString() };
+              case "date":
+                return { k: "date", days: v as bigint };
+              case "datetime":
+              case "datetime64":
+                return { k: "time", ns: (v as bigint) * 10n ** BigInt(9 - instantPrecision(base)) };
+              case "string":
+              case "enum":
+              case "uuid":
+              case "ipv4":
+              case "ipv6":
+                return { k: "str", v: String(v) };
+              case "bool":
+                return { k: "bool", v: Boolean(v) };
+              default:
+                return undefined;
             }
-            if (bad) fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
+          };
+          if (law.kind === "between") {
+            const minV = law.min !== undefined ? boundValFromLaw(law.min, col.rt) : undefined;
+            const maxV = law.max !== undefined ? boundValFromLaw(law.max, col.rt) : undefined;
+            for (let r = 0; r < data.numRows; r++) {
+              const v = dataCol[r];
+              if (v === null) continue;
+              const bv = toBound(v);
+              if (!bv) fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
+              if (minV !== undefined) {
+                const cLo = compareBoundVals(bv, minV);
+                if (cLo === undefined || !(law.minExclusive ? cLo > 0 : cLo >= 0)) {
+                  fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
+                }
+              }
+              if (maxV !== undefined) {
+                const cHi = compareBoundVals(bv, maxV);
+                if (cHi === undefined || !(law.maxExclusive ? cHi < 0 : cHi <= 0)) {
+                  fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
+                }
+              }
+            }
+          } else {
+            const allowedVals = law.values
+              .map((m) => boundValFromLaw(m, col.rt))
+              .filter((b): b is BoundVal => b !== undefined);
+            for (let r = 0; r < data.numRows; r++) {
+              const v = dataCol[r];
+              if (v === null) continue;
+              const bv = toBound(v);
+              if (!bv || !allowedVals.some((a) => compareBoundVals(bv, a) === 0)) {
+                fail("E-LAW", `Runtime check failed: data violates ${lawText(law)}.`);
+              }
+            }
           }
         } else if (law.kind === "matches") {
           const idx = colIndex.get(law.column)!;
@@ -4635,6 +4708,20 @@ class LocalFrameImpl {
     return this.#derive(nextCols, [...this.#steps, { kind: "select", names: Object.freeze(nextCols.map((c) => c.info.name)) }], this.#atMostOneRow, nextProof);
   }
 
+  dropMatching(pattern: unknown): LocalFrame {
+    const matcher =
+      pattern instanceof RegExp
+        ? (() => {
+            const re = new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ""));
+            return (name: string) => re.test(name);
+          })()
+        : typeof pattern === "function"
+          ? (name: string) => Boolean((pattern as (n: string) => unknown)(name))
+          : fail("E-TYPE", "dropMatching() expects a RegExp or predicate function (name) => boolean.");
+    const matched = this.#cols.filter((c) => matcher(c.info.name)).map((c) => c.info.name);
+    return matched.length ? this.drop(...matched) : (this as unknown as LocalFrame);
+  }
+
   rename(names: unknown): LocalFrame {
     const entries = plainEntries(names, "rename");
     const mapping = new Map<string, string>();
@@ -4657,6 +4744,54 @@ class LocalFrameImpl {
     const unique = Object.freeze(this.#proof.unique.map((u) => Object.freeze(u.map((k) => mapping.get(k) ?? k))));
     const nextProof: LocalProof = { ...this.#proof, domainProofs, unique };
     return this.#derive(nextCols, [...this.#steps, { kind: "rename", mapping }], this.#atMostOneRow, nextProof);
+  }
+
+  renameWith(fnOrPattern: unknown, replacement?: unknown): LocalFrame {
+    let transform: (name: string) => string;
+    if (typeof fnOrPattern === "function") {
+      if (replacement !== undefined) fail("E-TYPE", "renameWith(fn) takes a single callback function.");
+      transform = (name) => {
+        const next = (fnOrPattern as (n: string) => unknown)(name);
+        if (typeof next !== "string") fail("E-TYPE", `renameWith() callback must return a string for column ${JSON.stringify(name)}.`);
+        return next;
+      };
+    } else if (fnOrPattern instanceof RegExp) {
+      if (typeof replacement !== "string") fail("E-TYPE", "renameWith(pattern, replacement) requires a string replacement.");
+      const re = new RegExp(fnOrPattern.source, fnOrPattern.flags);
+      transform = (name) => {
+        re.lastIndex = 0;
+        return name.replace(re, replacement);
+      };
+    } else if (fnOrPattern !== null && typeof fnOrPattern === "object" && !Array.isArray(fnOrPattern)) {
+      if (replacement !== undefined) fail("E-TYPE", "renameWith(options) takes a single options object.");
+      const opts = given(fnOrPattern, "renameWith", "prefix", "suffix", "match") as { prefix?: unknown; suffix?: unknown; match?: unknown };
+      const prefix = opts.prefix === undefined ? "" : typeof opts.prefix === "string" ? opts.prefix : fail("E-TYPE", "renameWith() prefix must be a string.");
+      const suffix = opts.suffix === undefined ? "" : typeof opts.suffix === "string" ? opts.suffix : fail("E-TYPE", "renameWith() suffix must be a string.");
+      const pred =
+        opts.match === undefined
+          ? undefined
+          : opts.match instanceof RegExp
+            ? (() => {
+                const re = new RegExp(opts.match.source, opts.match.flags.replace(/[gy]/g, ""));
+                return (name: string) => re.test(name);
+              })()
+            : typeof opts.match === "function"
+              ? (name: string) => Boolean((opts.match as (n: string) => unknown)(name))
+              : fail("E-TYPE", "renameWith() match expects a RegExp or predicate function (name) => boolean.");
+      transform = (name) => (!pred || pred(name) ? `${prefix}${name}${suffix}` : name);
+    } else {
+      fail("E-TYPE", "renameWith() expects a callback (name) => string, (pattern, replacement), or { prefix?, suffix?, match? }.");
+    }
+    const rec = Object.create(null) as Record<string, string>;
+    let changed = false;
+    for (const col of this.#cols) {
+      const next = localColName(transform(col.info.name), "renameWith");
+      if (next !== col.info.name) {
+        rec[col.info.name] = next;
+        changed = true;
+      }
+    }
+    return changed ? this.rename(rec) : (this as unknown as LocalFrame);
   }
 
   assign(build: unknown): LocalFrame {
@@ -5612,7 +5747,7 @@ class LocalFrameImpl {
 
   expect(spec: unknown, options?: { check?: unknown; assume?: unknown }): LocalFrame {
     const givenLaw = (spec as { law?: Record<string, unknown> } | null | undefined)?.law;
-    const kind = choice(givenLaw?.["kind"], "Law kind in expect()", "unique", "notNull", "causal", "between", "matches");
+    const kind = choice(givenLaw?.["kind"], "Law kind in expect()", "unique", "notNull", "causal", "between", "in", "matches");
     if (kind === "causal") {
       return unsupported("law.causal() is not supported on LocalFrame (use a catalog-attached Frame).");
     }
@@ -5637,20 +5772,93 @@ class LocalFrameImpl {
       law = Object.freeze({ kind, columns: colNames(givenLaw!["columns"], "law.notNull") });
     } else if (kind === "between") {
       const col = this.#has(typeof givenLaw?.["column"] === "string" ? givenLaw["column"] : "");
-      if (col.rt.kind !== "any" && !/^(int|float|decimal)$/.test(col.rt.kind)) {
-        fail("E-TYPE", `law.between(${JSON.stringify(col.info.name)}) requires a numeric column (Int, Float, or Decimal), not ${col.rt.text || col.rt.kind}.`);
+      if (col.rt.kind !== "any" && !/^(int|float|decimal|date|time|string)$/.test(col.rt.kind)) {
+        fail("E-TYPE", `law.between(${JSON.stringify(col.info.name)}) requires an ordered scalar column (Int, Float, Decimal, Date, DateTime, or String), not ${col.rt.text || col.rt.kind}.`);
       }
-      const min = givenLaw!["min"];
-      const max = givenLaw!["max"];
-      if (typeof min !== "number" || !Number.isFinite(min) || typeof max !== "number" || !Number.isFinite(max)) {
-        fail("E-TYPE", "law.between bounds must be finite numbers.");
+      const rawMin = givenLaw!["min"];
+      const rawMax = givenLaw!["max"];
+      if (rawMin === undefined && rawMax === undefined) {
+        fail("E-TYPE", "law.between requires at least one of min or max.");
       }
-      const minExclusive = givenLaw!["minExclusive"] === true;
-      const maxExclusive = givenLaw!["maxExclusive"] === true;
-      if (min > max || (min === max && (minExclusive || maxExclusive))) {
-        fail("E-TYPE", `law.between lower bound (${min}) must not exceed upper bound (${max}).`);
+      const checkBound = (raw: unknown, side: "min" | "max"): number | string => {
+        if (typeof raw === "number") {
+          if (!Number.isFinite(raw)) fail("E-TYPE", `law.between ${side} bound must be finite.`);
+          const n = raw + 0;
+          if (col.rt.kind !== "any" && boundValFromLaw(n, col.rt) === undefined) {
+            fail("E-TYPE", `law.between ${side} bound ${JSON.stringify(raw)} is incompatible with column ${JSON.stringify(col.info.name)} (${col.rt.text || col.rt.kind}).`);
+          }
+          return n;
+        }
+        if (typeof raw === "string") {
+          if (col.rt.kind !== "any" && boundValFromLaw(raw, col.rt) === undefined) {
+            fail("E-TYPE", `law.between ${side} bound ${JSON.stringify(raw)} is incompatible with column ${JSON.stringify(col.info.name)} (${col.rt.text || col.rt.kind}).`);
+          }
+          return raw;
+        }
+        return fail("E-TYPE", `law.between ${side} bound must be a finite number or string.`);
+      };
+      const min = rawMin !== undefined ? checkBound(rawMin, "min") : undefined;
+      const max = rawMax !== undefined ? checkBound(rawMax, "max") : undefined;
+      const minExclusive = min !== undefined && givenLaw!["minExclusive"] === true;
+      const maxExclusive = max !== undefined && givenLaw!["maxExclusive"] === true;
+      if (min !== undefined && max !== undefined) {
+        const minV = boundValFromLaw(min, col.rt);
+        const maxV = boundValFromLaw(max, col.rt);
+        const cmp = minV && maxV ? compareBoundVals(minV, maxV) : undefined;
+        if (cmp === undefined) {
+          fail("E-TYPE", `law.between lower bound (${JSON.stringify(min)}) and upper bound (${JSON.stringify(max)}) are not comparable.`);
+        }
+        if (cmp > 0 || (cmp === 0 && (minExclusive || maxExclusive))) {
+          fail("E-TYPE", `law.between lower bound (${min}) must not exceed upper bound (${max}).`);
+        }
       }
-      law = Object.freeze({ kind, column: ident(col.info.name), min: min + 0, max: max + 0, ...(minExclusive ? { minExclusive: true } : {}), ...(maxExclusive ? { maxExclusive: true } : {}) });
+      law = Object.freeze({
+        kind,
+        column: ident(col.info.name),
+        ...(min !== undefined ? { min } : {}),
+        ...(max !== undefined ? { max } : {}),
+        ...(minExclusive ? { minExclusive: true } : {}),
+        ...(maxExclusive ? { maxExclusive: true } : {}),
+      });
+    } else if (kind === "in") {
+      const col = this.#has(typeof givenLaw?.["column"] === "string" ? givenLaw["column"] : "");
+      if (col.rt.kind !== "any" && !SCALAR_LIT.test(col.rt.kind)) {
+        fail("E-TYPE", `law.in(${JSON.stringify(col.info.name)}) requires a scalar column, not ${col.rt.text || col.rt.kind}.`);
+      }
+      const rawVals = givenLaw!["values"];
+      if (!Array.isArray(rawVals) || rawVals.length === 0) {
+        fail("E-TYPE", "law.in values must be a non-empty array.");
+      }
+      const normVals: (string | number | boolean)[] = [];
+      for (const raw of rawVals) {
+        if (typeof raw === "number") {
+          if (!Number.isFinite(raw)) fail("E-TYPE", "law.in values must be finite numbers, strings, or booleans.");
+          const n = raw + 0;
+          if (col.rt.kind !== "any" && boundValFromLaw(n, col.rt) === undefined) {
+            fail("E-TYPE", `law.in value ${JSON.stringify(raw)} is incompatible with column ${JSON.stringify(col.info.name)} (${col.rt.text || col.rt.kind}).`);
+          }
+          normVals.push(n);
+        } else if (typeof raw === "string") {
+          if (col.rt.kind === "enum" && col.rt.labels && !col.rt.labels.includes(raw)) {
+            fail("E-VALUE", `law.in value ${JSON.stringify(raw)} is not a member of ${col.rt.text}.`);
+          }
+          if (col.rt.kind === "uuid" || col.rt.kind === "ip") {
+            canonical(raw, col.rt, `law.in(${JSON.stringify(col.info.name)})`);
+          }
+          if (col.rt.kind !== "any" && boundValFromLaw(raw, col.rt) === undefined) {
+            fail("E-TYPE", `law.in value ${JSON.stringify(raw)} is incompatible with column ${JSON.stringify(col.info.name)} (${col.rt.text || col.rt.kind}).`);
+          }
+          normVals.push(raw);
+        } else if (typeof raw === "boolean") {
+          if (col.rt.kind !== "any" && boundValFromLaw(raw, col.rt) === undefined) {
+            fail("E-TYPE", `law.in value ${JSON.stringify(raw)} is incompatible with column ${JSON.stringify(col.info.name)} (${col.rt.text || col.rt.kind}).`);
+          }
+          normVals.push(raw);
+        } else {
+          fail("E-TYPE", "law.in values must be finite numbers, strings, or booleans.");
+        }
+      }
+      law = Object.freeze({ kind, column: ident(col.info.name), values: Object.freeze(normVals) });
     } else {
       const col = this.#has(typeof givenLaw?.["column"] === "string" ? givenLaw["column"] : "");
       if (col.rt.kind !== "any" && col.rt.kind !== "string") {
@@ -5668,12 +5876,19 @@ class LocalFrameImpl {
       proved = this.#atMostOneRow || this.#proof.unique.some((uk) => uk.every((k) => (law.keys as readonly string[]).includes(k)));
       why = "no uniqueness proof covers these keys (aggregation, distinct(), or latestBy() establish uniqueness; joins or unions that can duplicate rows lose it)";
     } else if (law.kind === "notNull") {
-      const nullCols = law.columns.filter((n) => this.#cols.find((c) => c.info.name === n)?.rt.nullable !== false);
+      const nullCols = law.columns.filter(
+        (n) => this.#cols.find((c) => c.info.name === n)?.rt.nullable !== false && this.#proof.domainProofs.get(n)?.notNull !== true,
+      );
       proved = nullCols.length === 0;
       why = `${nullCols.map((n) => JSON.stringify(n)).join(", ")} can be NULL`;
     } else if (law.kind === "between") {
-      proved = boundsSatisfy(this.#proof.domainProofs.get(law.column)?.bounds, law);
-      why = `no filter enforces bounds ${law.minExclusive ? "(" : "["}${law.min}, ${law.max}${law.maxExclusive ? ")" : "]"} on ${JSON.stringify(law.column)}`;
+      const col = this.#cols.find((c) => c.info.name === law.column);
+      proved = boundsSatisfy(this.#proof.domainProofs.get(law.column)?.bounds, law, col?.rt);
+      why = `no filter enforces bounds ${law.min === undefined ? "(-Inf" : `${law.minExclusive ? "(" : "["}${law.min}`}, ${law.max === undefined ? "+Inf)" : `${law.max}${law.maxExclusive ? ")" : "]"}`} on ${JSON.stringify(law.column)}`;
+    } else if (law.kind === "in") {
+      const col = this.#cols.find((c) => c.info.name === law.column);
+      proved = allowedSatisfies(this.#proof.domainProofs.get(law.column)?.allowed, law.values, col?.rt);
+      why = `no filter or closed domain restricts ${JSON.stringify(law.column)} to [${law.values.map((v) => JSON.stringify(v)).join(", ")}]`;
     } else if (law.kind === "matches") {
       proved = this.#proof.domainProofs.get(law.column)?.patterns?.has(law.pattern) === true;
       why = `no filter enforces pattern ${JSON.stringify(law.pattern)} on ${JSON.stringify(law.column)}`;
@@ -6042,7 +6257,9 @@ function sealLocalPrototypes(): void {
   strict(LocalResampledImpl.prototype, { agg: 1 });
   Object.freeze(LocalResampledImpl.prototype);
   strict(LocalFrameImpl.prototype, {
+    dropMatching: 1,
     rename: 1,
+    renameWith: 2,
     assign: 1,
     distinct: 0,
     distinctValues: "2 search match ignoreCase dropNull",

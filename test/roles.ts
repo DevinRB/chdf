@@ -74,8 +74,8 @@ export type Step =
   | { readonly verb: "select"; readonly names: readonly string[] }
   | { readonly verb: "selectAs" | "assign"; readonly exprs: readonly (readonly [string, Value])[] }
   | { readonly verb: "explode"; readonly column: string; readonly as?: string; readonly outer?: boolean }
-  | { readonly verb: "drop"; readonly names: readonly string[] }
-  | { readonly verb: "rename"; readonly pairs: readonly (readonly [string, string])[] }
+  | { readonly verb: "drop" | "dropMatching"; readonly names: readonly string[] }
+  | { readonly verb: "rename" | "renameWith"; readonly pairs: readonly (readonly [string, string])[] }
   | { readonly verb: "sortBy"; readonly by: string }
   | { readonly verb: "final" | "limit" | "distinct" | "nanToNull" | "tap" | "untyped" | "typed" | "cached" | "bind" }
   | { readonly verb: "limitBy" | "dedup"; readonly by: readonly string[] }
@@ -154,7 +154,9 @@ export function apply(frame: Fr, step: Step, quotes: Fr, base: Fr): Fr {
     case "assign": return f.assign((r: Row) => record(r, step.exprs));
     case "explode": return f.explode(step.column, { ...(step.as ? { as: step.as } : {}), ...(step.outer ? { outer: true } : {}) });
     case "drop": return f.drop(...step.names);
+    case "dropMatching": return f.dropMatching((col: string) => step.names.includes(col));
     case "rename": return f.rename(Object.fromEntries(step.pairs));
+    case "renameWith": return f.renameWith((col: string) => step.pairs.find(([from]) => from === col)?.[1] ?? col);
     case "sortBy": return f.sortBy(step.by);
     case "final": return f.final();
     case "limit": return f.limit(3);
@@ -777,12 +779,14 @@ function rowOf(m: Model, step: Exclude<Step, { verb: "pipe" | "expect" }>, kinds
       nextBounded.delete(target);
       return next(m, kept.filter((claim) => !goes(claim)), [...lost, ...kept.filter(goes)], m.bounded, m.folded, m.boundedRecorded, m.foldedRecorded, nextBounded);
     }
-    case "drop": {
+    case "drop":
+    case "dropMatching": {
       const { kept, lost } = through(m, (column) => (step.names.includes(column) ? undefined : column));
       const nextBounded = new Set([...m.boundedCols].filter((c) => !step.names.includes(c)));
       return next(m, kept, lost, m.bounded, m.folded, m.boundedRecorded, m.foldedRecorded, nextBounded);
     }
-    case "rename": {
+    case "rename":
+    case "renameWith": {
       const { kept, lost } = through(m, (column) => step.pairs.find(([from]) => from === column)?.[1] ?? column);
       const nextBounded = new Set([...m.boundedCols].map((c) => step.pairs.find(([from]) => from === c)?.[1] ?? c));
       return next(m, kept, lost, m.bounded, m.folded, m.boundedRecorded, m.foldedRecorded, nextBounded);
@@ -927,7 +931,7 @@ export function drawRoles(next: () => number, columns: Columns, plenty = 1): Tab
 
 /** The rows of spec/data/verbs.json a step of this file exercises, by the verb a step is. */
 export const ROW_OF: Readonly<Record<Step["verb"], string>> = {
-  filter: "filter", qualify: "qualify", select: "select", selectAs: "select", assign: "assign", explode: "explode", drop: "drop", rename: "rename", sortBy: "sortBy", final: "final", limit: "limit", limitBy: "limitBy", dedup: "dedup", distinct: "distinct",
+  filter: "filter", qualify: "qualify", select: "select", selectAs: "select", assign: "assign", explode: "explode", drop: "drop", dropMatching: "dropMatching", rename: "rename", renameWith: "renameWith", sortBy: "sortBy", final: "final", limit: "limit", limitBy: "limitBy", dedup: "dedup", distinct: "distinct",
   nanToNull: "nanToNull", tap: "tap", untyped: "untyped", typed: "typed", cached: "cached", bind: "bind", last: "last", distinctValues: "distinctValues", valueCounts: "valueCounts",
   groupBy: "groupBy().agg()", agg: "agg", resample: "resample().agg()", join: "join", asofJoin: "asofJoin", union: "union", unionByName: "unionByName", latestBy: "latestBy", pipe: "pipe(fn)", withRoles: "withRoles", expect: "expect",
 };
@@ -1019,7 +1023,7 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       if (gk === "argMax" || gk === "argMin") return { name, kernel: gk, of, by: column(scalars), ...(next() < 0.15 ? { where: true as const } : {}) };
       return { name, kernel: gk, of, ...extra };
     });
-  const verbs: Step["verb"][] = ["select", "selectAs", "assign", "drop", "rename", "sortBy", "limit", "limitBy", "dedup", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union", "unionByName", "tap"];
+  const verbs: Step["verb"][] = ["select", "selectAs", "assign", "drop", "dropMatching", "rename", "renameWith", "sortBy", "limit", "limitBy", "dedup", "distinct", "nanToNull", "untyped", "typed", "cached", "bind", "distinctValues", "valueCounts", "groupBy", "groupBy", "agg", "latestBy", "withRoles", "expect", "union", "unionByName", "tap"];
   if (scalars.length) verbs.push("filter", "qualify");
   if (arrays.length) verbs.push("explode", "explode");
   if (times.length) verbs.push("last", "resample", "resample");
@@ -1027,7 +1031,9 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
   if (!plain && scalars.length && model.claims.some((claim) => claim.role === "knownAt" || claim.role === "recordedAt")) verbs.push("filter", "filter");
   if (!inner) verbs.push("pipe");
   // A join needs its keys on both sides, and names of the result that do not collide.
-  if (["sym", "ts"].every((name) => kinds.has(name)) && !names.some((name) => /_q$|^(bid|size|src)$/.test(name))) verbs.push("join", "join", "asofJoin");
+  if (["sym", "ts"].every((name) => kinds.has(name)) && !names.some((name) => /_q$|^(bid|size|src)$/.test(name))) {
+    verbs.push("join", "join", ...(!plain && model.claims.some((claim) => claim.role === "knownAt") ? (["join"] as const) : []), "asofJoin");
+  }
   const verb = prefer && verbs.includes(prefer) ? prefer : pick(verbs);
   const known = model.claims.find((claim) => claim.role === "knownAt")?.names[0];
   const recorded = model.claims.find((claim) => claim.role === "recordedAt")?.names[0];
@@ -1071,8 +1077,10 @@ export function drawStep(next: () => number, kinds: ReadonlyMap<string, string>,
       return { verb, exprs: [...out] };
     }
     case "explode": return { verb, column: pick(arrays), ...(next() < 0.5 ? { as: next() < 0.5 ? column() : fresh() } : {}), ...(next() < 0.5 ? { outer: true } : {}) };
-    case "drop": return names.length > 1 ? { verb, names: some(names, 2).map((name) => (next() < 0.6 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i).slice(0, names.length - 1) } : { verb: "distinct" };
-    case "rename": {
+    case "drop":
+    case "dropMatching": return names.length > 1 ? { verb, names: some(names, 2).map((name) => (next() < 0.6 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i).slice(0, names.length - 1) } : { verb: "distinct" };
+    case "rename":
+    case "renameWith": {
       const from = some(names, 2).map((name) => (next() < 0.7 ? column() : name)).filter((name, i, all) => all.indexOf(name) === i);
       return { verb, pairs: from.map((name) => [name, fresh()] as const) };
     }

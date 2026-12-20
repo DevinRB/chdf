@@ -12,7 +12,7 @@
 
 import { ident } from "./classify.ts";
 import { ChdfError, fail, nearest } from "./errors.ts";
-import { BUILTINS, Ex, NOW, Placeholder, attachDeferred, count, defer, interpolated, isBool, isDeferred, lit, multiBuiltin, nullLit, resolveDeferred, serverCall, type FormulaScope, type Grain } from "./expr.ts";
+import { BUILTINS, Ex, NOW, Placeholder, ago, attachDeferred, count, defer, dictGetImpl, interpolated, isBool, isDeferred, lit, multiBuiltin, nthValue, nullLit, ranking, resolveDeferred, serverCall, subqueryImpl, when, type FormulaScope, type Grain } from "./expr.ts";
 import { MAX_DEPTH } from "./load.ts";
 import { ANY, BOOL, nullable, t } from "./types.ts";
 
@@ -30,14 +30,16 @@ export function within<T>(rows: readonly Names[], fn: () => T): T {
   }
 }
 
-/** The §5.3 reductions callable inside a formula, in the order of spec/expr.ebnf (decision 0081). */
+/** The §5.3 reductions callable inside a formula, in the order of spec/expr.ebnf (decisions 0081, 0179). */
 export const REDUCTIONS: readonly string[] = Object.freeze([
   "count", "sum", "sumOrNull", "mean", "min", "max", "nunique", "quantile", "median",
-  "std", "var", "cov", "corr", "wavg", "first", "last", "argMax", "argMin",
+  "std", "var", "cov", "corr", "wavg", "first", "last", "argMax", "argMin", "ewm",
+  "rowNumber", "rank", "denseRank", "ntile", "percentRank", "cumeDist", "nthValue",
   "groupArray", "groupUniqArray", "stringAgg", "any", "anyLast",
 ]);
 const REDUCTION_SET = new Set(REDUCTIONS);
-const NULL_HELPERS = new Set(["isNull", "notNull", "fillNull"]);
+const RANKING_SET = new Set(["rowNumber", "rank", "denseRank", "percentRank", "cumeDist"]);
+const EXTRA_FNS = new Set(["map.at", "map.keys", "now", "ago", "dictGet", "subquery", "if", "when", "isNull", "notNull", "fillNull"]);
 
 interface Token {
   readonly kind: "num" | "str" | "name" | "quoted" | "dotted" | "word" | "op" | "value" | "end";
@@ -56,7 +58,7 @@ export type Formula =
   | { readonly kind: "call" | "op"; readonly name: string; readonly args: readonly Formula[]; readonly at: number };
 
 const WORDS = new Set(["and", "or", "not", "true", "false", "null"]);
-const OPS = ["<=", ">=", "!=", "=", "<", ">", "+", "-", "*", "/", "%", "^", "(", ")", ","];
+const OPS = ["<=", ">=", "!=", "=", "<", ">", "+", "-", "*", "/", "%", "^", "(", ")", ",", "."];
 const COMPARE = new Set(["=", "!=", "<", "<=", ">", ">="]);
 const WHITE = /[ \t\n\r]/;
 const START = /[\p{L}_]/u;
@@ -121,12 +123,12 @@ function tokens(strings: readonly string[]): Token[] {
   return out;
 }
 
-/** The tree of a formula, as spec/expr.ebnf reads it (decision 0059, 0081). */
+/** The tree of a formula, as spec/expr.ebnf reads it (decisions 0059, 0081, 0179). */
 export function parseFormula(strings: readonly string[]): Formula {
   const list = tokens(strings);
   let k = 0;
   let depth = 0;
-  const peek = (): Token => list[k]!;
+  const peek = (offset = 0): Token => list[k + offset] ?? list[list.length - 1]!;
   const is = (text: string, kind: Token["kind"] = "op"): boolean => peek().kind === kind && peek().text === text;
   const wrong = (why: string, suggestion = "Check the formula syntax in spec/expr.ebnf.", at = peek().at): never =>
     fail("E-TYPE", `Formula ${JSON.stringify(shown(strings))} ${why} at character ${at + 1} (spec §5.4).`, { suggestion });
@@ -159,6 +161,20 @@ export function parseFormula(strings: readonly string[]): Formula {
     }
     return made;
   };
+  const isInOrBetweenAhead = (): boolean => {
+    const t0 = peek();
+    if (t0.kind === "name" && (t0.text === "in" || t0.text === "between")) return true;
+    if (t0.kind === "word" && t0.text === "not") {
+      const t1 = peek(1);
+      return t1.kind === "name" && (t1.text === "in" || t1.text === "between");
+    }
+    return false;
+  };
+  const checkNoChain = (): void => {
+    if ((peek().kind === "op" && COMPARE.has(peek().text)) || isInOrBetweenAhead()) {
+      wrong("chains multiple comparisons", "Combine comparisons with 'and', e.g. a < b and b < c.");
+    }
+  };
   const disjunction = (): Formula => binary(conjunction, "or");
   const conjunction = (): Formula => binary(negation, "and");
   const negation = (): Formula => {
@@ -167,12 +183,54 @@ export function parseFormula(strings: readonly string[]): Formula {
   };
   const comparison = (): Formula => {
     const first = sum();
-    if (!(peek().kind === "op" && COMPARE.has(peek().text))) return first;
-    const { text, at } = list[k++]!;
-    if (is("=")) wrong("uses '==' instead of '='", "Use '=' for equality.");
-    const second = sum();
-    if (peek().kind === "op" && COMPARE.has(peek().text)) wrong("chains multiple comparisons", "Combine comparisons with 'and', e.g. a < b and b < c.");
-    return op(text, at, first, second);
+    if (peek().kind === "op" && COMPARE.has(peek().text)) {
+      const { text, at } = list[k++]!;
+      if (is("=")) wrong("uses '==' instead of '='", "Use '=' for equality.");
+      const second = sum();
+      checkNoChain();
+      return op(text, at, first, second);
+    }
+    if (isInOrBetweenAhead()) {
+      let negAt: number | undefined;
+      if (is("not", "word")) {
+        if (!peek().space) wrong("requires a space before not");
+        negAt = list[k++]!.at;
+        if (!peek().space) wrong("requires a space after not");
+      } else if (!peek().space) {
+        wrong(`requires a space before ${peek().text}`);
+      }
+      const kw = list[k++]!;
+      let made: Formula;
+      if (kw.text === "in") {
+        if (is("(")) {
+          k++;
+          const items = nested(() => {
+            const out: Formula[] = [];
+            if (!is(")")) for (out.push(disjunction()); is(","); k++, out.push(disjunction()));
+            return out;
+          });
+          if (!is(")")) wrong(`has unexpected ${peek().text} where ',' or ')' was expected`);
+          k++;
+          made = op("in", kw.at, first, ...items);
+        } else if (peek().kind === "value") {
+          if (!peek().space) wrong("requires a space after in before interpolation");
+          const valTok = list[k++]!;
+          made = op("inVal", kw.at, first, { kind: "value", index: valTok.index!, at: valTok.at });
+        } else {
+          return wrong(`has unexpected ${peek().text} where '(' or interpolation was expected after 'in'`);
+        }
+      } else {
+        if (!peek().space) wrong("requires a space after between");
+        const lo = nested(sum);
+        if (keyword("and", true) === undefined) wrong(`has unexpected ${peek().text} where 'and' was expected in between`);
+        const hi = nested(sum);
+        made = op("between", kw.at, first, lo, hi);
+      }
+      if (negAt !== undefined) made = op("not", negAt, made);
+      checkNoChain();
+      return made;
+    }
+    return first;
   };
   const sum = (): Formula => left(product, "+", "-");
   const product = (): Formula => left(unary, "*", "/", "%");
@@ -208,8 +266,8 @@ export function parseFormula(strings: readonly string[]): Formula {
       if (token.kind === "dotted") wrong(`uses member access ${token.text}, which is not supported in formulas`, "Pass the receiver as the first argument (e.g. str.lower(name)), or quote column names containing dots.", at);
       return { kind: "name", text: token.text, at };
     }
-    if (!Object.hasOwn(BUILTINS, token.text) && !REDUCTION_SET.has(token.text) && !NULL_HELPERS.has(token.text) && token.text !== "now" && !FN.test(token.text)) {
-      const near = nearest(token.text, [...Object.keys(BUILTINS), ...REDUCTIONS, ...NULL_HELPERS, "now"]);
+    if (!Object.hasOwn(BUILTINS, token.text) && !REDUCTION_SET.has(token.text) && !EXTRA_FNS.has(token.text) && !FN.test(token.text)) {
+      const near = nearest(token.text, [...Object.keys(BUILTINS), ...REDUCTIONS, ...EXTRA_FNS]);
       fail("E-NAME", `Formula ${JSON.stringify(shown(strings))} calls unknown function ${token.text} at character ${at + 1} (spec §5.4).`, {
         suggestion: `${near ? `Did you mean ${near}? ` : ""}Call expression methods on the result (expr\`x\`.${token.text}()), or prefix server functions with fn.${token.text}.`,
       });
@@ -222,7 +280,31 @@ export function parseFormula(strings: readonly string[]): Formula {
     });
     if (!is(")")) wrong(`has unexpected ${peek().text} where ',' or ')' was expected`);
     k++;
-    return { kind: "call", name: token.text, args, at };
+    let made: Formula = { kind: "call", name: token.text, args, at };
+    if (REDUCTION_SET.has(token.text)) {
+      while (is(".")) {
+        const dotAt = list[k++]!.at;
+        const comb = peek();
+        if (comb.kind !== "name" || (comb.text !== "where" && comb.text !== "distinct")) {
+          wrong(`has unexpected ${comb.text} where 'where' or 'distinct' was expected after '.'`, "Only .where(predicate) and .distinct() combinators may follow a reduction call.", comb.at);
+        }
+        k++;
+        if (!is("(")) wrong(`expected '(' after .${comb.text}`);
+        k++;
+        if (comb.text === "distinct") {
+          if (!is(")")) wrong(`has unexpected ${peek().text} where ')' was expected in .distinct()`);
+          k++;
+          made = op(".distinct", dotAt, made);
+        } else {
+          if (is(")")) wrong("requires a predicate inside .where()");
+          const pred = nested(disjunction);
+          if (!is(")")) wrong(`has unexpected ${peek().text} where ')' was expected in .where()`);
+          k++;
+          made = op(".where", dotAt, made, pred);
+        }
+      }
+    }
+    return made;
   };
   if (peek().kind === "end") wrong("is empty");
   const tree = disjunction();
@@ -247,13 +329,47 @@ function number(text: string, decimal: boolean): unknown {
 const valueOf = (part: Exclude<Part, Ex>, beside?: Ex): unknown => (part.text === undefined ? part.value : number(part.text, beside?.rt.kind === "decimal"));
 /** A value with nothing typed beside it: a literal of its own type, as an argument of fn is (decision 0055). */
 const alone = (part: Part, what: string): Ex => (part instanceof Ex ? part : interpolated(valueOf(part), what));
+const isSortSpecVal = (v: unknown): boolean => v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof Ex) && "by" in (v as object);
+const orderArg = (part: Part, what: string): unknown =>
+  part instanceof Ex ? part : isSortSpecVal(part.value) ? part.value : alone(part, what);
 
-/** Delegate a §5.3 reduction call inside a formula directly to its fluent builder (decision 0081). */
+/** Delegate a §5.3 reduction call inside a formula directly to its fluent builder (decisions 0081, 0179). */
 function buildReduction(name: string, args: readonly Part[]): Ex {
   if (name === "count") {
     if (args.length === 0) return count();
     if (args.length === 1) return alone(args[0]!, "The argument of count").count();
     return fail("E-TYPE", "count takes at most one argument in a formula (spec §5.4).");
+  }
+  if (RANKING_SET.has(name)) {
+    const orderBy = args.map((p, i) => orderArg(p, `Order key ${i + 1} of ${name}`));
+    return ranking(name as "rowNumber", orderBy.length ? { orderBy } : undefined);
+  }
+  if (name === "ntile") {
+    if (args.length < 1) return fail("E-TYPE", "ntile takes a bucket count and optional order keys in a formula: ntile(4, ts) (spec §5.4).");
+    if (args[0] instanceof Ex) return fail("E-TYPE", "ntile bucket count must be a positive integer, not an expression (spec §5.4).");
+    const orderBy = args.slice(1).map((p, i) => orderArg(p, `Order key ${i + 1} of ntile`));
+    return ranking("ntile", orderBy.length ? { orderBy } : undefined, valueOf(args[0]!));
+  }
+  if (name === "nthValue") {
+    if (args.length < 2) return fail("E-TYPE", "nthValue takes an expression, 1-based position n, and optional order keys: nthValue(x, 2, ts) (spec §5.4).");
+    if (args[1] instanceof Ex) return fail("E-TYPE", "nthValue position must be a positive integer, not an expression (spec §5.4).");
+    const orderBy = args.slice(2).map((p, i) => orderArg(p, `Order key ${i + 1} of nthValue`));
+    return nthValue(alone(args[0]!, "The first argument of nthValue"), valueOf(args[1]!), orderBy.length ? { orderBy } : undefined);
+  }
+  if (name === "ewm") {
+    if (args.length < 2) return fail("E-TYPE", "ewm takes an expression, halflife (duration or row count), and optional order keys: ewm(x, '1h', ts) (spec §5.4).");
+    if (args[1] instanceof Ex) return fail("E-TYPE", "ewm halflife must be a duration string or positive row count, not an expression (spec §5.4).");
+    const hlRaw = valueOf(args[1]!);
+    const halflife = typeof hlRaw === "number" ? { rows: hlRaw } : hlRaw;
+    const orderBy = args.slice(2).map((p, i) => orderArg(p, `Order key ${i + 1} of ewm`));
+    return alone(args[0]!, "The first argument of ewm").ewm({ halflife, ...(orderBy.length ? { orderBy } : {}) });
+  }
+  if (name === "first" || name === "last") {
+    if (args.length < 1) return fail("E-TYPE", `${name} takes an expression and optional order keys in a formula (spec §5.4).`);
+    const target = alone(args[0]!, `The first argument of ${name}`) as unknown as Methods;
+    if (args.length === 1) return target[name]!();
+    const orderBy = args.slice(1).map((p, i) => orderArg(p, `Order key ${i + 1} of ${name}`));
+    return target[name]!({ orderBy });
   }
   if (name === "quantile") {
     if (args.length !== 2) return fail("E-TYPE", "quantile takes an expression and a level in a formula: quantile(x, 0.95) (spec §5.4).");
@@ -284,7 +400,7 @@ function buildReduction(name: string, args: readonly Part[]): Ex {
   if (name === "argMax" || name === "argMin") {
     if (args.length < 2) return fail("E-TYPE", `${name} takes a value expression and at least one key expression in a formula (spec §5.4).`);
     const a = alone(args[0]!, `The first argument of ${name}`) as unknown as Methods;
-    const keys = args.slice(1).map((part, i) => alone(part, `Key ${i + 1} of ${name}`));
+    const keys = args.slice(1).map((part, i) => orderArg(part, `Key ${i + 1} of ${name}`));
     return a[name]!(keys.length === 1 ? keys[0]! : keys);
   }
   if (name === "stringAgg") {
@@ -325,6 +441,7 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
     const near = nearest(name, Object.keys(cols));
     return fail("E-NAME", `${what} references unknown column ${JSON.stringify(name)}.`, near ? { suggestion: `Did you mean ${JSON.stringify(near)}?` } : {});
   };
+  const isNullPart = (p: Part): boolean => !(p instanceof Ex) && p.text === undefined && p.value === null;
   // The tree is no deeper than parseFormula allows, so building it by recursion is bounded (L13).
   const build = (node: Formula): Part => {
     switch (node.kind) {
@@ -345,11 +462,84 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
           if (args.length !== 0) return fail("E-TYPE", `now() takes no arguments, got ${args.length}.`);
           return NOW;
         }
+        if (node.name === "ago") {
+          if (args.length !== 1) return fail("E-TYPE", `ago() takes one duration argument, got ${args.length}.`);
+          if (args[0] instanceof Ex) return fail("E-TYPE", "ago() duration must be a string literal, not an expression.");
+          return ago(valueOf(args[0]!));
+        }
+        if (node.name === "subquery") {
+          if (args.length !== 1 || args[0] instanceof Ex) {
+            return fail("E-TYPE", "subquery() requires an interpolated single-column Frame or LocalFrame: subquery(${frame}).");
+          }
+          return subqueryImpl(valueOf(args[0]!));
+        }
+        if (node.name === "dictGet") {
+          if (args.length < 3 || args.length > 4) {
+            return fail("E-TYPE", "dictGet() takes (dictionary, attribute, key[, defaultOrNull]) in a formula (spec §5.4).");
+          }
+          if (args[0] instanceof Ex || args[1] instanceof Ex) {
+            return fail("E-TYPE", "dictGet() dictionary and attribute must be string literals, not expressions.");
+          }
+          const dictArg = valueOf(args[0]!);
+          const attrArg = valueOf(args[1]!);
+          const keyArg = args[2] instanceof Ex ? args[2] : valueOf(args[2]!);
+          if (args.length === 3) return dictGetImpl(dictArg, attrArg, keyArg);
+          const optPart = args[3]!;
+          if (isNullPart(optPart)) return dictGetImpl(dictArg, attrArg, keyArg, { orNull: true });
+          if (optPart instanceof Ex) return dictGetImpl(dictArg, attrArg, keyArg, { default: optPart });
+          const rawOpt = valueOf(optPart);
+          if (rawOpt !== null && typeof rawOpt === "object" && !Array.isArray(rawOpt) && !(rawOpt instanceof Placeholder) && ("orNull" in (rawOpt as object) || "default" in (rawOpt as object))) {
+            return dictGetImpl(dictArg, attrArg, keyArg, rawOpt as { readonly orNull?: unknown; readonly default?: unknown });
+          }
+          return dictGetImpl(dictArg, attrArg, keyArg, { default: rawOpt });
+        }
+        if (node.name === "if") {
+          if (args.length !== 2 && args.length !== 3) {
+            return fail("E-TYPE", "if() takes 2 or 3 arguments in a formula: if(cond, then[, else]) (spec §5.4).");
+          }
+          const cond = alone(args[0]!, "The condition of if");
+          const peer = args[1] instanceof Ex ? args[1] : args[2] instanceof Ex ? args[2] : undefined;
+          const thenVal = args[1] instanceof Ex ? args[1] : isNullPart(args[1]!) ? null : valueOf(args[1]!, peer);
+          if (args.length === 2) return when([[cond, thenVal]]);
+          const elseVal = args[2] instanceof Ex ? args[2] : isNullPart(args[2]!) ? null : valueOf(args[2]!, peer);
+          return when([[cond, thenVal]], elseVal);
+        }
+        if (node.name === "when") {
+          if (args.length < 2) {
+            return fail("E-TYPE", "when() takes condition/value pairs and an optional else value: when(c1, v1[, c2, v2, ...][, else]) (spec §5.4).");
+          }
+          const hasElse = args.length % 2 === 1;
+          const pairCount = Math.floor(args.length / 2);
+          const outcomeParts = [];
+          for (let i = 0; i < pairCount; i++) outcomeParts.push(args[i * 2 + 1]!);
+          if (hasElse) outcomeParts.push(args[args.length - 1]!);
+          const peer = outcomeParts.find((p): p is Ex => p instanceof Ex);
+          const pairs: [Ex, unknown][] = [];
+          for (let i = 0; i < pairCount; i++) {
+            const c = alone(args[i * 2]!, `Condition ${i + 1} of when`);
+            const vPart = args[i * 2 + 1]!;
+            const v = vPart instanceof Ex ? vPart : isNullPart(vPart) ? null : valueOf(vPart, peer);
+            pairs.push([c, v]);
+          }
+          if (!hasElse) return when(pairs);
+          const ePart = args[args.length - 1]!;
+          const elseVal = ePart instanceof Ex ? ePart : isNullPart(ePart) ? null : valueOf(ePart, peer);
+          return when(pairs, elseVal);
+        }
+        if (node.name === "map.at") {
+          if (args.length !== 2) return fail("E-TYPE", "map.at() takes a map expression and a key in a formula: map.at(m, key) (spec §5.4).");
+          const recv = alone(args[0]!, "The receiver of map.at");
+          const keyPeer = recv.rt.key ? new Ex(recv.node, "row", recv.rt.key, false) : undefined;
+          return recv.at(args[1] instanceof Ex ? args[1] : valueOf(args[1]!, keyPeer));
+        }
+        if (node.name === "map.keys") {
+          if (args.length !== 1) return fail("E-TYPE", "map.keys() takes one map expression in a formula (spec §5.4).");
+          return alone(args[0]!, "The receiver of map.keys").keys();
+        }
         if (node.name === "isNull" || node.name === "notNull") {
           if (args.length !== 1) return fail("E-TYPE", `${node.name} takes one expression in a formula (spec §5.4).`);
           return (alone(args[0]!, `The argument of ${node.name}`) as unknown as Methods)[node.name]!();
         }
-        const isNullPart = (p: Part): boolean => !(p instanceof Ex) && p.text === undefined && p.value === null;
         if (node.name === "fillNull") {
           if (args.length !== 2) return fail("E-TYPE", "fillNull takes an expression and a fallback value in a formula: fillNull(x, 0) (spec §5.4).");
           const a0 = args[0]!, fb = args[1]!;
@@ -379,20 +569,26 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
         const [receiver, ...rest] = args;
         if (receiver === undefined) return fail("E-TYPE", `${name} requires its receiver as the first argument in a formula: ${name}(x${BUILTINS[name].args.length ? ", ..." : ""}).`);
         const recvVal = name === "str.concat" && !(receiver instanceof Ex) ? valueOf(receiver) : undefined;
-        const on = (
+        const onEx =
           name === "str.concat" && !(receiver instanceof Ex) && (typeof recvVal === "string" || recvVal === null)
             ? recvVal === null
               ? nullLit(t.String.rt, "lit")
               : new Ex(lit(recvVal, t.String.rt), "row", t.String.rt, false)
-            : alone(receiver, `The receiver of ${name}`)
-        ) as unknown as Record<string, Methods>;
+            : alone(receiver, `The receiver of ${name}`);
+        const on = onEx as unknown as Record<string, Methods>;
         const [space, method] = name.includes(".") ? (name.split(".") as [string, string]) : [undefined, name];
+        const peerForArg = name === "nullIf" || name === "clamp" ? onEx : undefined;
         const given = rest.map((arg) => {
           if (arg instanceof Ex) return arg;
-          const v = valueOf(arg);
+          const v = valueOf(arg, peerForArg);
           if (name === "str.concat" && v === null) return nullLit(t.String.rt, "lit");
           return v;
         });
+        if (name === "arr.sort") {
+          if (given.length === 0) return on[space!]![method!]!();
+          if (given.length === 1 && typeof given[0] === "string") return on[space!]![method!]!({ dir: given[0] });
+          return on[space!]![method!]!(...given);
+        }
         if (name === "dt.parse") {
           const [tzArg, formatArg] = given;
           const opts = {
@@ -412,6 +608,32 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
         return (space ? on[space]! : (on as unknown as Methods))[method]!(...call);
       }
       case "op": {
+        if (node.name === ".where") {
+          const [aggPart, predPart] = node.args.map(build) as [Part, Part];
+          return alone(aggPart, "The reduction before .where()").where(alone(predPart, "The predicate of .where()"));
+        }
+        if (node.name === ".distinct") {
+          const [aggPart] = node.args.map(build) as [Part];
+          return alone(aggPart, "The reduction before .distinct()").distinct();
+        }
+        if (node.name === "in") {
+          const [lhsPart, ...itemParts] = node.args.map(build);
+          const target = alone(lhsPart!, "The left operand of in");
+          const vals = itemParts.map((p) => (p instanceof Ex ? p : isNullPart(p) ? null : valueOf(p, target)));
+          return target.isIn(vals);
+        }
+        if (node.name === "inVal") {
+          const [lhsPart, rhsPart] = node.args.map(build) as [Part, Part];
+          const target = alone(lhsPart, "The left operand of in");
+          return target.isIn(rhsPart instanceof Ex ? rhsPart : valueOf(rhsPart, target));
+        }
+        if (node.name === "between") {
+          const [lhsPart, loPart, hiPart] = node.args.map(build) as [Part, Part, Part];
+          const target = alone(lhsPart, "The left operand of between");
+          const lo = loPart instanceof Ex ? loPart : isNullPart(loPart) ? null : valueOf(loPart, target);
+          const hi = hiPart instanceof Ex ? hiPart : isNullPart(hiPart) ? null : valueOf(hiPart, target);
+          return target.between(lo, hi);
+        }
         const [a, b] = node.args.map(build) as [Part, Part | undefined];
         if (node.name === "neg") {
           if (a instanceof Ex) return a.neg();
@@ -420,7 +642,6 @@ function evalFormula(tree: Formula, whole: string, values: readonly unknown[], s
         }
         if (node.name === "not") return alone(a, `${what}: what its not takes`).not();
         const method = METHOD[node.name]!;
-        const isNullPart = (p: Part): boolean => !(p instanceof Ex) && p.text === undefined && p.value === null;
         const typedNullFor = (peer: Ex): Ex => {
           if (peer.rt.kind === "any") return fail("E-TYPE", "Cannot type NULL literal beside column of type unknown (S23).");
           const out = nullLit(peer.rt, "lit");

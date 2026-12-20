@@ -35,6 +35,8 @@ export interface RType {
   readonly key?: RType;
   /** A `Tuple`: the runtime type of each positional element (1-based in `tupleAt`). */
   readonly elements?: readonly RType[];
+  /** Optional element field names for named ClickHouse tuples (`Tuple(a T1, b T2)`). */
+  readonly elementNames?: readonly (string | undefined)[];
 }
 
 /** A server type as a value. `text` is the declared type; `rt` is what the client models. */
@@ -178,13 +180,43 @@ const specs = {
   },
   /** ClickHouse native `JSON` semi-structured object column (decision 0139). */
   JSON: spec("JSON", { kind: "json" }),
-  /** ClickHouse `Tuple(...)` composite column with typed positional elements (decision 0139). */
-  Tuple(...items: readonly TypeSpecImpl[]): TypeSpecImpl {
+  /** ClickHouse `Tuple(...)` composite column with typed positional or named elements (decisions 0139, 0179). */
+  Tuple(...items: readonly unknown[]): TypeSpecImpl {
     if (items.length === 0) fail("E-TYPE", "Tuple() requires at least one element type.");
-    for (const item of items) {
-      if (!item || typeof item !== "object" || !("rt" in item)) fail("E-TYPE", "Tuple() element must be a type spec from t.");
+    const isTypeSpec = (x: unknown): x is TypeSpecImpl =>
+      typeof x === "object" &&
+      x !== null &&
+      typeof (x as TypeSpecImpl).text === "string" &&
+      typeof (x as TypeSpecImpl).rt === "object" &&
+      (x as TypeSpecImpl).rt !== null &&
+      typeof (x as TypeSpecImpl).rt.kind === "string";
+    if (items.length === 1 && typeof items[0] === "object" && items[0] !== null && !Array.isArray(items[0]) && !isTypeSpec(items[0])) {
+      const rec = items[0] as Record<string, unknown>;
+      const proto = Object.getPrototypeOf(rec);
+      if (proto !== Object.prototype && proto !== null) fail("E-TYPE", "Tuple() named fields must be a plain object mapping field names to type specs from t.");
+      const entries = Object.entries(rec);
+      if (entries.length === 0) fail("E-TYPE", "Tuple() requires at least one field.");
+      const elements: RType[] = [];
+      const names: string[] = [];
+      const parts: string[] = [];
+      for (const [field, val] of entries) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(field)) fail("E-TYPE", `Tuple() field name ${JSON.stringify(field)} must be a valid identifier.`);
+        if (!isTypeSpec(val)) fail("E-TYPE", `Tuple() field ${JSON.stringify(field)} must be a type spec from t.`);
+        names.push(field);
+        elements.push(val.rt);
+        parts.push(`${field} ${val.text}`);
+      }
+      return spec(`Tuple(${parts.join(", ")})`, {
+        kind: "tuple",
+        elements: Object.freeze(elements),
+        elementNames: Object.freeze(names),
+      });
     }
-    return spec(`Tuple(${items.map((item) => item.text).join(", ")})`, { kind: "tuple", elements: Object.freeze(items.map((item) => item.rt)) });
+    const typed = items as readonly TypeSpecImpl[];
+    for (const item of typed) {
+      if (!isTypeSpec(item)) fail("E-TYPE", "Tuple() element must be a type spec from t.");
+    }
+    return spec(`Tuple(${typed.map((item) => item.text).join(", ")})`, { kind: "tuple", elements: Object.freeze(typed.map((item) => item.rt)) });
   },
   /** A type outside the modelled subset. Its text passes the type grammar (L8). */
   opaque(text: string): TypeSpecImpl {

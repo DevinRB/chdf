@@ -108,6 +108,7 @@ function specOfText(text: string): TypeSpecImpl | undefined {
     const parts = splitTypeArgs(inside);
     let named = false;
     const canonParts: string[] = [];
+    const elemNames: (string | undefined)[] = [];
     const items: (TypeSpecImpl | undefined)[] = parts.map((part) => {
       const fm = /^([A-Za-z_][A-Za-z0-9_]*) (.+)$/s.exec(part);
       if (fm) {
@@ -115,11 +116,13 @@ function specOfText(text: string): TypeSpecImpl | undefined {
         if (inner && inner.text === fm[2]) {
           named = true;
           canonParts.push(`${fm[1]!} ${inner.text}`);
+          elemNames.push(fm[1]!);
           return inner;
         }
       }
       const inner = specOfText(part);
       if (inner) canonParts.push(inner.text);
+      elemNames.push(undefined);
       return inner;
     });
     if (!items.length || items.includes(undefined)) return undefined;
@@ -127,7 +130,7 @@ function specOfText(text: string): TypeSpecImpl | undefined {
     if (!made) return undefined;
     if (!named) return made;
     const canon = `Tuple(${canonParts.join(", ")})`;
-    return canon === text ? Object.freeze({ text, rt: Object.freeze({ ...made.rt, text }) }) : undefined;
+    return canon === text ? Object.freeze({ text, rt: Object.freeze({ ...made.rt, text, elementNames: Object.freeze(elemNames) }) }) : undefined;
   }
   if (/^Enum(8|16)$/.test(name)) {
     const members: [string, number][] = [];
@@ -416,6 +419,8 @@ export const TABLES: readonly Record<string, Shape>[] = [
             type: (value) => { typeOf(string(value)); return value; },
             format: string,
             index: (value) => (typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : wrong(value, "a positive 1-based integer")),
+            field: id,
+            dir: among(...DIRS),
           },
         ),
       },
@@ -424,13 +429,13 @@ export const TABLES: readonly Record<string, Shape>[] = [
         // Each entry of `args` after the receiver is what the builder's table says it writes there: a literal, of the type
         // the table fixes where it fixes one, a lambda of one variable, or an expression (`expr` / `expr...`). What depends
         // on the receiver or the value (the element's type, a start of 1 or more) is a plan-compile check (spec §5.1). The
-        // The text a string matcher (`str.contains`, `str.startsWith`, `str.endsWith`, `str.like`, and `search`) looks for may
+        // text a string matcher (`str.contains`, `str.startsWith`, `str.endsWith`, `str.like`, `str.ilike`, and `search`) looks for may
         // also be a `String` parameter, or the `str.lower` of one or of a literal (decision 0110).
         const { args, options } = BUILTINS[made.name];
         const given = made.args.slice(1);
         const text = (arg: Written): boolean => (arg.kind === "lit" || arg.kind === "param") && (arg.type === "String" || arg.type === undefined);
-        const sought = made.name === "str.startsWith" || made.name === "str.contains" || made.name === "str.endsWith" || made.name === "str.like";
-        const strParam = sought || made.name === "str.split" || made.name === "str.match" || made.name === "str.extract" || made.name === "str.replaceRegex" || made.name === "dt.format";
+        const sought = made.name === "str.startsWith" || made.name === "str.contains" || made.name === "str.endsWith" || made.name === "str.like" || made.name === "str.ilike";
+        const strParam = sought || made.name === "str.split" || made.name === "str.match" || made.name === "str.extract" || made.name === "str.extractAll" || made.name === "str.replaceRegex" || made.name === "dt.format" || made.name === "arr.join";
         const variadic = args.length >= 1 && args[args.length - 1]!.startsWith("expr...");
         const fits = (arg: Written, token: string): boolean =>
           token === "expr"
@@ -475,14 +480,21 @@ export const TABLES: readonly Record<string, Shape>[] = [
     agg: shape(
       { kernel: among(...Object.keys(KERNELS)), args: { l: 1 }, options: shape({}, { approx: among(true), ddof: among(0, 1), p: string, minCount: natural, n: positive, sep: string, halflife: length("kind,ns", "rows"), orderBy: order }), where: orNull(1), distinct: flag },
       undefined,
-      (made: { kernel: keyof typeof KERNELS; args: unknown[]; options: { p?: string } }) => {
+      (made: { kernel: keyof typeof KERNELS; args: unknown[]; options: { p?: string; orderBy?: unknown[] } }) => {
         // What the builder's table says of this kernel: how many arguments, the options it may carry, and those it always does.
         // `count()` with none counts rows. A quantile's level is written as the builder writes it.
         const [args, ...options] = KERNELS[made.kernel].split(" ");
         const p = made.options.p;
         const level = Number(p);
         const minArgs = args!.endsWith("+") ? Number(args!.slice(0, -1)) : undefined;
+        const isArgBy = made.kernel === "argMax" || made.kernel === "argMin";
+        const argByOk = !isArgBy || (
+          made.options.orderBy !== undefined
+            ? made.args.length === 1 && made.options.orderBy.length >= 1
+            : made.args.length >= 2
+        );
         if (
+          !argByOk ||
           (minArgs !== undefined ? made.args.length < minArgs : made.args.length !== Number(args) && (made.kernel !== "count" || made.args.length)) ||
           Object.keys(made.options).some((option) => !options.includes(option) && !options.includes(`${option}!`)) ||
           options.some((option) => option.endsWith("!") && !Object.hasOwn(made.options, option.slice(0, -1))) ||
@@ -519,11 +531,28 @@ export const TABLES: readonly Record<string, Shape>[] = [
         }
       },
     ),
-    between: shape({ column: id, min: number, max: number }, { minExclusive: flag, maxExclusive: flag }, (made: { min: number; max: number; minExclusive?: boolean; maxExclusive?: boolean }) => {
-      if (made.min > made.max || (made.min === made.max && (made.minExclusive || made.maxExclusive))) {
-        refuse("between law bounds are empty or inverted");
-      }
-    }),
+    between: shape(
+      { column: id },
+      {
+        min: (value) => (typeof value === "number" ? number(value) : text(value)),
+        max: (value) => (typeof value === "number" ? number(value) : text(value)),
+        minExclusive: flag,
+        maxExclusive: flag,
+      },
+      (made: { min?: number | string; max?: number | string; minExclusive?: boolean; maxExclusive?: boolean }) => {
+        if (made.min === undefined && made.max === undefined) refuse("between law requires at least one bound (min or max)");
+        if (made.minExclusive && made.min === undefined) refuse("between law minExclusive requires min");
+        if (made.maxExclusive && made.max === undefined) refuse("between law maxExclusive requires max");
+        if (typeof made.min === "number" && typeof made.max === "number" && (made.min > made.max || (made.min === made.max && (made.minExclusive || made.maxExclusive)))) {
+          refuse("between law bounds are empty or inverted");
+        }
+      },
+    ),
+    in: shape(
+      { column: id, values: { l: (value) => (typeof value === "boolean" ? value : typeof value === "number" ? number(value) : text(value)), c: true } },
+      undefined,
+      (made: { values: unknown[] }) => void some(made.values, "in law values"),
+    ),
     matches: shape({ column: id, pattern: text }),
   }),
   nodes({

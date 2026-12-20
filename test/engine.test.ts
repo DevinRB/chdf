@@ -8790,3 +8790,224 @@ test("S8, S10, L9 [fixture]: non-scalar Array/Map/Tuple/JSON outer joins (left/f
     db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
   }
 });
+
+test("L7, L8, L9, S19 [fixture]: #539 scalar ergonomics, typed accessors, sort-key argMax/argMin, dropMatching/renameWith, formula parity, and extended law SQL checks on ClickHouse", () => {
+  const dbName = "chdf_t539";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.create(dbName);
+  try {
+    db.exec(`CREATE TABLE ${dbName}.items (
+      id Int64,
+      grp String,
+      prio Int32,
+      opt_prio Nullable(Int32),
+      ts DateTime64(3, 'UTC'),
+      d Date,
+      num Float64,
+      den Float64,
+      lo Float64,
+      hi Float64,
+      opt_val Nullable(Float64),
+      s String,
+      opt_k Nullable(String),
+      fx FixedString(4),
+      tags Array(String),
+      nums Array(Int32),
+      empty_nums Array(Int32),
+      mp Map(String, Int64),
+      tup Tuple(code Int64, label Nullable(String)),
+      doc JSON,
+      doc_s String
+    ) ENGINE = MergeTree ORDER BY id`);
+
+    db.exec(`INSERT INTO ${dbName}.items VALUES
+      (1, 'G1', 2, 2, '2026-01-01 00:00:00.000', '2026-01-05', 10.0, 2.0, 1.0, 8.0, 100.0, 'Hello #12 and #34', 'a', 'ab\\0\\0', ['b', 'a', 'c'], [3, 1, 2], [], {'a': 10, 'b': 20}, (42, 'ok'), '{"user":{"age":30,"name":"Ada"},"extra":1}', '{"user":{"age":30,"name":"Ada"},"extra":1}'),
+      (2, 'G1', 2, NULL, '2026-01-02 00:00:00.000', '2026-01-10', 10.0, 0.0, 0.0, 10.0, 200.0, 'hello world', NULL, 'cd\\0\\0', ['x'], [5, -1], [], {'a': 99}, (7, NULL), '{"other":true}', '{"other":true}'),
+      (3, 'G1', 1, 1, '2026-01-03 00:00:00.000', '2026-01-15', nan, 4.0, 0.0, 5.0, NULL, 'no match', 'missing', 'ef\\0\\0', [], [], [], {}, (0, 'z'), '{}', '{}')
+    `);
+
+    const items = tableRef(dbName, "items", {
+      id: t.Int64,
+      grp: t.String,
+      prio: t.Int32,
+      opt_prio: t.Nullable(t.Int32),
+      ts: t.DateTime64(3, "UTC"),
+      d: t.Date,
+      num: t.Float64,
+      den: t.Float64,
+      lo: t.Float64,
+      hi: t.Float64,
+      opt_val: t.Nullable(t.Float64),
+      s: t.String,
+      opt_k: t.Nullable(t.String),
+      fx: t.FixedString(4),
+      tags: t.Array(t.String),
+      nums: t.Array(t.Int32),
+      empty_nums: t.Array(t.Int32),
+      mp: t.Map(t.String, t.Int64),
+      tup: t.Tuple({ code: t.Int64, label: t.Nullable(t.String) }),
+      doc: t.JSON,
+      doc_s: t.String,
+    });
+
+    const hostile = "'; DROP TABLE x; --";
+    const qScalar = items
+      .select((r) => ({
+        id: r.id,
+        safe_div: r.num.div(r.den.nullIf(0)),
+        clamped: r.num.clamp(r.lo, r.hi),
+        mapped: r.grp.mapValues({ G1: hostile }, "Other"),
+        mapped_nofb: r.opt_k.mapValues({ a: 1, missing: 2 }),
+        btw_incl: r.num.between(r.lo, r.hi),
+        btw_excl: r.num.between(r.lo, r.hi, { minExclusive: true, maxExclusive: true }),
+        ilike: r.s.str.ilike("HELLO%"),
+        rep1: r.s.str.replaceOne("#", "num-"),
+        ext_all: r.s.str.extractAll("#([0-9]+)"),
+        cat_p: r.grp.str.concat("-", param("suf", t.String)),
+        joined: r.tags.arr.join("|"),
+        rev: r.tags.arr.reverse(),
+        sliced: r.tags.arr.slice(2, 2),
+        idx: r.tags.arr.indexOf("a"),
+        amin: r.nums.arr.min(),
+        amax: r.nums.arr.max(),
+        emin: r.empty_nums.arr.min(),
+        sdesc: r.nums.arr.sort({ dir: "desc" }),
+        mat: r.mp.map.at(r.opt_k),
+        mkeys: r.mp.map.keys(),
+        mvals: r.mp.map.values(),
+        mhas: r.mp.map.contains(r.opt_k),
+        mlen: r.mp.map.len(),
+        tf_code: r.tup.tupleField("code"),
+        tf_label: r.tup.tupleField("label"),
+        jhas_n: r.doc.jsonHas("user.age"),
+        jhas_s: r.doc_s.jsonHas("user.age"),
+        jkeys_s: r.doc_s.jsonKeys("user"),
+        jkeys_n: r.doc.jsonKeys("user"),
+      }))
+      .bind({ suf: "OK" })
+      .sortBy("id");
+
+    const qAgg = items
+      .groupBy("grp")
+      .agg((r) => ({
+        // argMax (last in orderBy) & argMin (first in orderBy) with mixed directions and NULLs placement
+        max_asc_desc: r.id.argMax(r.prio.asc(), r.ts.desc()),
+        max_desc_asc: r.id.argMax(r.prio.desc(), r.ts.asc()),
+        min_asc_desc: r.id.argMin(r.prio.asc(), r.ts.desc()),
+        min_desc_desc: r.id.argMin(r.prio.desc(), r.ts.desc()),
+        max_nulls_last: r.id.argMax(r.opt_prio.asc()),
+        max_nulls_first: r.id.argMax(r.opt_prio.asc({ nulls: "first" })),
+        min_nulls_first: r.id.argMin(r.opt_prio.asc({ nulls: "first" })),
+        // Skips rows where value is NULL (id 3 has opt_val = NULL, prio = 1)
+        val_skip_null: r.opt_val.argMin(r.prio.asc(), r.ts.asc()),
+      }))
+      .sortBy("grp");
+
+    const qFormula = items
+      .filter((r) => r.id.gt(0))
+      .groupBy("grp")
+      .agg({
+        cnt_pos: expr`count().where(den > 0)`,
+        sum_dist: expr`sum(prio).distinct()`,
+        tier: expr`when(sum(prio) > 4, 'high', sum(prio) > 2, 'mid', 'low')`,
+        flag: expr`if(count().where(den = 0) > 0, 'zero_seen', 'clean')`,
+      })
+      .assign({ rn: expr`rowNumber(grp)`.over() })
+      .sortBy("grp");
+
+    const qCols = items
+      .select("id", "opt_k", "opt_val", "grp")
+      .dropMatching(/^opt_/)
+      .renameWith({ prefix: "c_" })
+      .sortBy("c_id");
+
+    const profiles: readonly (Record<string, string | number> | undefined)[] = [undefined, { min_count_to_compile_expression: 0 }];
+    for (const settings of profiles) {
+      const tag = JSON.stringify(settings ?? {});
+      const sRows = db.run(qScalar, settings);
+      assert.equal(sRows.length, 3, tag);
+      assert.equal(sRows[0]!["safe_div"], "5", tag);
+      assert.equal(sRows[1]!["safe_div"], null, tag);
+      assert.equal(sRows[2]!["safe_div"], "nan", tag);
+      assert.equal(sRows[0]!["clamped"], "8", tag);
+      assert.equal(sRows[1]!["clamped"], "10", tag);
+      assert.equal(sRows[2]!["clamped"], "nan", tag);
+      assert.equal(sRows[0]!["mapped"], hostile, tag);
+      assert.deepEqual(sRows.map((r) => r["mapped_nofb"]), ["1", null, "2"], tag);
+      assert.deepEqual(sRows.map((r) => r["btw_incl"]), ["false", "true", "false"], tag);
+      assert.deepEqual(sRows.map((r) => r["btw_excl"]), ["false", "false", "false"], tag);
+      assert.deepEqual(sRows.map((r) => r["ilike"]), ["true", "true", "false"], tag);
+      assert.equal(sRows[0]!["rep1"], "Hello num-12 and #34", tag);
+      assert.deepEqual(sRows.map((r) => r["ext_all"]), ["['12','34']", "[]", "[]"], tag);
+      assert.equal(sRows[0]!["cat_p"], "G1-OK", tag);
+      assert.deepEqual(sRows.map((r) => r["joined"]), ["b|a|c", "x", ""], tag);
+      assert.equal(sRows[0]!["rev"], "['c','a','b']", tag);
+      assert.equal(sRows[0]!["sliced"], "['a','c']", tag);
+      assert.deepEqual(sRows.map((r) => r["idx"]), ["2", "0", "0"], tag);
+      assert.deepEqual(sRows.map((r) => r["amin"]), ["1", "-1", null], tag);
+      assert.deepEqual(sRows.map((r) => r["amax"]), ["3", "5", null], tag);
+      assert.deepEqual(sRows.map((r) => r["emin"]), [null, null, null], tag);
+      assert.equal(sRows[0]!["sdesc"], "[3,2,1]", tag);
+      assert.deepEqual(sRows.map((r) => r["mat"]), ["10", null, null], tag);
+      assert.equal(sRows[0]!["mkeys"], "['a','b']", tag);
+      assert.equal(sRows[0]!["mvals"], "[10,20]", tag);
+      assert.deepEqual(sRows.map((r) => r["mhas"]), ["true", null, "false"], tag);
+      assert.deepEqual(sRows.map((r) => r["mlen"]), ["2", "1", "0"], tag);
+      assert.deepEqual(sRows.map((r) => r["tf_code"]), ["42", "7", "0"], tag);
+      assert.deepEqual(sRows.map((r) => r["tf_label"]), ["ok", null, "z"], tag);
+      assert.deepEqual(sRows.map((r) => r["jhas_n"]), ["true", "false", "false"], tag);
+      assert.deepEqual(sRows.map((r) => r["jhas_s"]), ["true", "false", "false"], tag);
+      assert.equal(sRows[0]!["jkeys_s"], "['age','name']", tag);
+      assert.deepEqual(JSON.parse((sRows[0]!["jkeys_n"] as string).replace(/'/g, '"')).sort(), ["age", "name"], tag);
+
+      const aRows = db.run(qAgg, settings);
+      assert.deepEqual(aRows, [
+        {
+          grp: "G1",
+          max_asc_desc: "1",
+          max_desc_asc: "3",
+          min_asc_desc: "3",
+          min_desc_desc: "2",
+          max_nulls_last: "1",
+          max_nulls_first: "2",
+          min_nulls_first: "2",
+          val_skip_null: "100",
+        },
+      ], tag);
+
+      const fRows = db.run(qFormula, settings);
+      assert.deepEqual(fRows, [
+        { grp: "G1", cnt_pos: "2", sum_dist: "3", tier: "high", flag: "zero_seen", rn: "1" },
+      ], tag);
+
+      const cRows = db.run(qCols, settings);
+      assert.deepEqual(cRows, [
+        { c_id: "1", c_grp: "G1" },
+        { c_id: "2", c_grp: "G1" },
+        { c_id: "3", c_grp: "G1" },
+      ], tag);
+    }
+
+    // Extended law.between & law.in runtime SQL checks on ClickHouse (passing = 0, failing = 1 via LIMIT 1)
+    const runChecks = (compiled: CompiledQuery): number[] =>
+      compiled.checks.map((chk) => Number(db.query(chk.sql, wireParams(chk))[0]?.["_chdf_bad"] ?? -1));
+
+    const passingLaws = items
+      .expect(law.between("d", "2026-01-01", "2026-01-31"), { check: true })
+      .expect(law.between("ts", { min: "2026-01-01T00:00:00Z" }), { check: true })
+      .expect(law.between("id", { min: 1n, max: 3n }), { check: true })
+      .expect(law.between("grp", { min: "A", max: "Z" }), { check: true })
+      .expect(law.in("grp", ["G1", "G2"]), { check: true })
+      .expect(law.in("id", [1n, 2n, 3n]), { check: true });
+    assert.deepEqual(runChecks(passingLaws.sql()), [0, 0, 0, 0, 0, 0]);
+
+    const failingLaws = items
+      .expect(law.between("d", { min: "2026-01-10" }), { check: true })
+      .expect(law.between("id", { max: 1n }), { check: true })
+      .expect(law.in("grp", ["ONLY_G2"]), { check: true });
+    assert.deepEqual(runChecks(failingLaws.sql()), [1, 1, 1]);
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+

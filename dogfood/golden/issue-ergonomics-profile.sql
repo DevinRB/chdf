@@ -1,0 +1,48 @@
+-- issue-ergonomics-profile: For open issues with valid non-null closing PRs or positive issue numbers, how do their labels, clamped age, mapped state labels, and cleaned titles look?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, issues)
+--     .filter(state.isIn('open':Enum8('open' = 1, 'closed' = 2), 'closed':Enum8('open' = 1, 'closed' = 2)), number.gt(0:UInt32).and(number.lt(100000:UInt32)), title.str.ilike('%':String))
+--     .expect(law.between('number', min: 0, minExclusive: true), law.in('state', ['open', 'closed']))
+--     .assign(tmp_raw_title: title.str.replaceOne('#':String, 'issue-':String), hash_refs: title.str.extractAll('#([0-9]+)':String), state_label: case([state.eq('open':Enum8('open' = 1, 'closed' = 2)), 'Active':String], [state.eq('closed':Enum8('open' = 1, 'closed' = 2)), 'Done':String], else: 'Other':String), labels_desc_csv: labels.arr.sort(dir: 'desc').arr.slice(1:Int64, 3:Int64).arr.join(', ':String), labels_rev_first: labels.arr.reverse().arr.min(), labels_max: labels.arr.max(), doing_pos: labels.arr.indexOf('doing':String), clamped_num: number.cast(Float64).clamp(1:Float64, 1000:Float64), inv_num: 1:Float64.div(number.nullIf(0:UInt32)))
+--     .drop(tmp_raw_title)
+--     .select(number: number, state_label: state_label, labels_desc_csv: labels_desc_csv, labels_rev_first: labels_rev_first, labels_max: labels_max, doing_pos: doing_pos, clamped_num: clamped_num, inv_num: inv_num, hash_refs: hash_refs)
+--     .rename(state_label: iss_state_label, clamped_num: iss_clamped_num)
+--     .sortBy(number.asc())
+-- plan 99d0721d00bc3b9af3a1dc9ffc2725d2
+SELECT _chdf_0.`number` AS `number`, multiIf((_chdf_0.`state` = {_chdf_p0:String}), {_chdf_p6:String}, (_chdf_0.`state` = {_chdf_p1:String}), {_chdf_p7:String}, {_chdf_p8:String}) AS `iss_state_label`, arrayStringConcat(arraySlice(arrayReverseSort(_chdf_0.`labels`), {_chdf_p9:Int64}, {_chdf_p10:Int64}), {_chdf_p11:String}) AS `labels_desc_csv`, if(empty((arrayReverse(_chdf_0.`labels`))), CAST(NULL AS Nullable(String)), toNullable(arrayMin((arrayReverse(_chdf_0.`labels`))))) AS `labels_rev_first`, if(empty(_chdf_0.`labels`), CAST(NULL AS Nullable(String)), toNullable(arrayMax(_chdf_0.`labels`))) AS `labels_max`, indexOf(_chdf_0.`labels`, {_chdf_p12:String}) AS `doing_pos`, if(or(isNaN((materialize(toFloat64(_chdf_0.`number`)))), isNaN((materialize({_chdf_p13:Float64}))), isNaN((materialize({_chdf_p14:Float64})))), CAST(nan AS Float64), if((materialize(toFloat64(_chdf_0.`number`))) > (materialize({_chdf_p14:Float64})), if((materialize({_chdf_p14:Float64})) < (materialize({_chdf_p13:Float64})), (materialize({_chdf_p13:Float64})), (materialize({_chdf_p14:Float64}))), if((materialize(toFloat64(_chdf_0.`number`))) < (materialize({_chdf_p13:Float64})), (materialize({_chdf_p13:Float64})), (materialize(toFloat64(_chdf_0.`number`)))))) AS `iss_clamped_num`, (toFloat64({_chdf_p13:Float64}) / toFloat64(nullIf(_chdf_0.`number`, {_chdf_p2:UInt32}))) AS `inv_num`, extractAll(_chdf_0.`title`, {_chdf_p5:String}) AS `hash_refs` FROM `chdf`.`issues` AS _chdf_0 WHERE (_chdf_0.`state` IN ({_chdf_p0:String}, {_chdf_p1:String})) AND ((_chdf_0.`number` > {_chdf_p2:UInt32}) AND (_chdf_0.`number` < {_chdf_p3:UInt32})) AND ilike(_chdf_0.`title`, {_chdf_p4:String}) ORDER BY _chdf_0.`number` ASC NULLS LAST
+-- _chdf_p0 String = "open"
+-- _chdf_p1 String = "closed"
+-- _chdf_p2 UInt32 = "0"
+-- _chdf_p3 UInt32 = "100000"
+-- _chdf_p4 String = "%"
+-- _chdf_p5 String = "#([0-9]+)"
+-- _chdf_p6 String = "Active"
+-- _chdf_p7 String = "Done"
+-- _chdf_p8 String = "Other"
+-- _chdf_p9 Int64 = "1"
+-- _chdf_p10 Int64 = "3"
+-- _chdf_p11 String = ", "
+-- _chdf_p12 String = "doing"
+-- _chdf_p13 Float64 = "1"
+-- _chdf_p14 Float64 = "1000"
+-- on the fixture:
+--   number	iss_state_label	labels_desc_csv	labels_rev_first	labels_max	doing_pos	iss_clamped_num	inv_num	hash_refs
+--   1	Done	kind:package	kind:package	kind:package	0	1	1	[]
+--   2	Done	kind:package	kind:package	kind:package	0	2	0.5	[]
+--   3	Active	kind:experiment, doing	doing	kind:experiment	2	3	0.3333333333333333	[]
+--   4	Active	kind:experiment	kind:experiment	kind:experiment	0	4	0.25	[]
+--   5	Active	kind:experiment	kind:experiment	kind:experiment	0	5	0.2	[]
+--   6	Active	kind:package	kind:package	kind:package	0	6	0.16666666666666666	[]
+--   7	Active	kind:package	kind:package	kind:package	0	7	0.14285714285714285	[]
+--   8	Active	kind:package	kind:package	kind:package	0	8	0.125	[]
+--   9	Active	kind:friction	kind:friction	kind:friction	0	9	0.1111111111111111	[]
+--   10	Done	kind:friction	kind:friction	kind:friction	0	10	0.1	[]
+--   11	Active	owner, kind:decision	kind:decision	owner	0	11	0.09090909090909091	[]
+--   17	Active	kind:experiment, doing	doing	kind:experiment	2	17	0.058823529411764705	[]
+--   18	Done	kind:experiment	kind:experiment	kind:experiment	0	18	0.05555555555555555	[]
+--   19	Active	kind:experiment	kind:experiment	kind:experiment	0	19	0.05263157894736842	[]
+--   20	Done	kind:package	kind:package	kind:package	0	20	0.05	[]
+--   21	Active	kind:package	kind:package	kind:package	0	21	0.047619047619047616	[]
+--   24	Done	kind:friction	kind:friction	kind:friction	0	24	0.041666666666666664	[]

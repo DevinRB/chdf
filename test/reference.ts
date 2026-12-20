@@ -105,6 +105,8 @@ export interface Ty {
   readonly key?: Ty;
   /** Positional element types of a Tuple. */
   readonly elements?: readonly Ty[];
+  /** Optional element field names for a named ClickHouse Tuple. */
+  readonly elementNames?: readonly (string | undefined)[];
   /** The type text with Nullable and LowCardinality removed. */
   readonly text: string;
 }
@@ -178,11 +180,27 @@ export function parseType(text: string): Ty {
     return { ...base, kind: "map", key: parseType(k), item: parseType(v) };
   }
   if ((m = /^Tuple\((.*)\)$/s.exec(inner))) {
+    const elementNames: (string | undefined)[] = [];
     const elements = splitList(m[1]!).map((part) => {
-      const named = /^`((?:[^`]|``)*)`\s+(.*)$/s.exec(part) ?? /^([A-Za-z_][A-Za-z0-9_]*)\s+(.*)$/s.exec(part);
-      return parseType(named ? named[2]! : part);
+      const quotedNamed = /^`((?:[^`]|``)*)`\s+(.*)$/s.exec(part);
+      const bareNamed = !quotedNamed ? /^([A-Za-z_][A-Za-z0-9_]*)\s+(.*)$/s.exec(part) : null;
+      if (quotedNamed) {
+        elementNames.push(quotedNamed[1]!.replace(/``/g, "`"));
+        return parseType(quotedNamed[2]!);
+      }
+      if (bareNamed) {
+        elementNames.push(bareNamed[1]!);
+        return parseType(bareNamed[2]!);
+      }
+      elementNames.push(undefined);
+      return parseType(part);
     });
-    return { ...base, kind: "tuple", elements };
+    return {
+      ...base,
+      kind: "tuple",
+      elements,
+      ...(elementNames.some((n) => n !== undefined) ? { elementNames } : {}),
+    };
   }
   return refuse(`the reference interpreter does not model the type ${text}`);
 }
@@ -925,6 +943,7 @@ class Machine {
       case "str.endsWith":
       case "str.contains":
       case "str.like":
+      case "str.ilike":
       case "bytes.len":
       case "bytes.slice": {
         if (hay.ty.kind !== "string") return refuse(`${node.name} of ${hay.ty.text}`);
@@ -956,7 +975,8 @@ class Machine {
           case "str.startsWith": return both((a, b) => a.startsWith(b));
           case "str.endsWith": return both((a, b) => a.endsWith(b));
           case "str.contains": return both((a, b) => a.includes(b));
-          case "str.like": return both((a, b) => likeRegex(b).test(a));
+          case "str.like": return both((a, b) => likeRegex(b, false).test(a));
+          case "str.ilike": return both((a, b) => likeRegex(b, true).test(a));
           case "bytes.len": return { ty: orNull(UINT64, hay.ty.nullable), reduced, at: (row, group) => ((v) => (v === null ? null : BigInt(utf8.encode(v as string).length)))(hay.at(row, group)) };
           case "bytes.slice": return {
             ty: orNull(STRING, hay.ty.nullable),
@@ -1120,7 +1140,7 @@ class Machine {
       case "arr.sort": {
         if (hay.ty.kind !== "array") return refuse(`arr.sort of ${hay.ty.text}`);
         const itemTy = hay.ty.item!;
-        const spec: SortKey = { expr: node.args[0]!, dir: "asc", nulls: "last" };
+        const spec: SortKey = { expr: node.args[0]!, dir: node.options.dir === "desc" ? "desc" : "asc", nulls: "last" };
         return {
           ty: hay.ty,
           reduced: hay.reduced === true,
@@ -1879,6 +1899,265 @@ class Machine {
           },
         };
       }
+      case "str.replaceOne": {
+        if (hay.ty.kind !== "string") return refuse(`str.replaceOne of ${hay.ty.text}`);
+        const find = this.prepare(node.args[1]!, cols);
+        const rep = this.prepare(node.args[2]!, cols);
+        if (find.ty.kind !== "string" || rep.ty.kind !== "string") return refuse("str.replaceOne with non-string");
+        return {
+          ty: orNull(STRING, hay.ty.nullable || find.ty.nullable || rep.ty.nullable),
+          reduced: hay.reduced === true || find.reduced === true || rep.reduced === true,
+          at: (row, group) => {
+            const [s, f, r] = [hay.at(row, group), find.at(row, group), rep.at(row, group)];
+            if (s === null || f === null || r === null) return null;
+            return (f as string) === "" ? s : (s as string).replace(f as string, () => r as string);
+          },
+        };
+      }
+      case "str.extractAll": {
+        if (hay.ty.kind !== "string") return refuse(`str.extractAll of ${hay.ty.text}`);
+        const pat = this.prepare(node.args[1]!, cols);
+        if (pat.ty.kind !== "string") return refuse(`str.extractAll with ${pat.ty.text}`);
+        return {
+          ty: arrayTy(STRING),
+          reduced: hay.reduced === true || pat.reduced === true,
+          at: (row, group) => {
+            const [s, p] = [hay.at(row, group), pat.at(row, group)];
+            if (s === null || p === null || (p as string) === "") return [];
+            const re = new RegExp(p as string, "gsu");
+            const out: string[] = [];
+            for (const m of (s as string).matchAll(re)) {
+              out.push(m.length > 1 ? (m[1] ?? "") : m[0]!);
+            }
+            return out;
+          },
+        };
+      }
+      case "arr.join": {
+        if (hay.ty.kind !== "array") return refuse(`arr.join of ${hay.ty.text}`);
+        const sep = node.args[1] ? this.prepare(node.args[1], cols) : null;
+        return {
+          ty: orNull(STRING, hay.ty.nullable || sep?.ty.nullable === true),
+          reduced: hay.reduced === true || sep?.reduced === true,
+          at: (row, group) => {
+            const arr = hay.at(row, group) as readonly Value[] | null;
+            const d = sep ? sep.at(row, group) : "";
+            if (arr === null || d === null) return null;
+            const parts: string[] = [];
+            for (const el of arr) {
+              if (el === null) continue;
+              parts.push(typeof el === "boolean" ? (el ? "true" : "false") : String(el));
+            }
+            return parts.join(d as string);
+          },
+        };
+      }
+      case "arr.reverse": {
+        if (hay.ty.kind !== "array") return refuse(`arr.reverse of ${hay.ty.text}`);
+        return {
+          ty: hay.ty,
+          reduced: hay.reduced === true,
+          at: (row, group) => [...(hay.at(row, group) as readonly Value[])].reverse(),
+        };
+      }
+      case "arr.slice": {
+        if (hay.ty.kind !== "array") return refuse(`arr.slice of ${hay.ty.text}`);
+        const offP = this.prepare(node.args[1]!, cols);
+        const lenP = node.args[2] ? this.prepare(node.args[2], cols) : null;
+        return {
+          ty: hay.ty,
+          reduced: hay.reduced === true || offP.reduced === true || lenP?.reduced === true,
+          at: (row, group) => {
+            const arr = hay.at(row, group) as readonly Value[];
+            const rawOff = offP.at(row, group);
+            const off = rawOff === null ? 1 : Number(rawOff as bigint);
+            const rawLen = lenP ? lenP.at(row, group) : null;
+            const len = rawLen === null ? undefined : Number(rawLen as bigint);
+            if (off === 0) return [];
+            const from = off > 0 ? off - 1 : arr.length + off;
+            if (from < 0 || from >= arr.length) return [];
+            if (len === undefined) return arr.slice(from);
+            if (len === 0) return [];
+            if (len < 0) {
+              const end = arr.length + len;
+              return end <= from ? [] : arr.slice(from, end);
+            }
+            return arr.slice(from, from + len);
+          },
+        };
+      }
+      case "arr.indexOf": {
+        if (hay.ty.kind !== "array") return refuse(`arr.indexOf of ${hay.ty.text}`);
+        const val = this.prepare(node.args[1]!, cols, hay.ty.item);
+        return {
+          ty: UINT64,
+          reduced: hay.reduced === true || val.reduced === true,
+          at: (row, group) => {
+            const arr = hay.at(row, group) as readonly Value[];
+            const target = val.at(row, group);
+            if (target === null) {
+              const idx = arr.findIndex((el) => el === null);
+              return idx < 0 ? 0n : BigInt(idx + 1);
+            }
+            if (typeof target === "number" && Number.isNaN(target)) return 0n;
+            for (let idx = 0; idx < arr.length; idx++) {
+              const el = arr[idx]!;
+              if (el !== null && !(typeof el === "number" && Number.isNaN(el)) && this.#compare(el, hay.ty.item!, target, val.ty, false) === 0) {
+                return BigInt(idx + 1);
+              }
+            }
+            return 0n;
+          },
+        };
+      }
+      case "arr.min":
+      case "arr.max": {
+        if (hay.ty.kind !== "array") return refuse(`${node.name} of ${hay.ty.text}`);
+        const itemTy = hay.ty.item!;
+        const wantMax = node.name === "arr.max";
+        return {
+          ty: orNull(itemTy, true),
+          reduced: hay.reduced === true,
+          at: (row, group) => {
+            const arr = (hay.at(row, group) as readonly Value[]).filter((el): el is Exclude<Value, null> => el !== null);
+            if (!arr.length) return null;
+            const nonNan = itemTy.kind === "float" ? arr.filter((el) => !(typeof el === "number" && Number.isNaN(el))) : arr;
+            if (!nonNan.length) return NaN;
+            let best = nonNan[0]!;
+            for (let idx = 1; idx < nonNan.length; idx++) {
+              const c = this.#order(nonNan[idx]!, best, itemTy);
+              if (wantMax ? c > 0 : c < 0) best = nonNan[idx]!;
+            }
+            return best;
+          },
+        };
+      }
+      case "map.values":
+        if (hay.ty.kind !== "map") return refuse(`map.values of ${hay.ty.text}`);
+        return {
+          ty: arrayTy(orNull(hay.ty.item!, false)),
+          reduced: hay.reduced === true,
+          at: (row, group) => (hay.at(row, group) as readonly (readonly [Value, Value])[]).map(([, v]) => v),
+        };
+      case "map.contains": {
+        if (hay.ty.kind !== "map") return refuse(`map.contains of ${hay.ty.text}`);
+        const key = this.prepare(node.args[1]!, cols, hay.ty.key);
+        return {
+          ty: orNull(BOOL, hay.ty.nullable || key.ty.nullable),
+          reduced: hay.reduced === true || key.reduced === true,
+          at: (row, group) => {
+            const m = hay.at(row, group) as readonly (readonly [Value, Value])[] | null;
+            const k = key.at(row, group);
+            if (m === null || k === null) return null;
+            if (typeof k === "number" && Number.isNaN(k)) return false;
+            return m.some(([ek]) => ek !== null && !(typeof ek === "number" && Number.isNaN(ek)) && this.#compare(ek, hay.ty.key!, k, key.ty, false) === 0);
+          },
+        };
+      }
+      case "map.len":
+        if (hay.ty.kind !== "map") return refuse(`map.len of ${hay.ty.text}`);
+        return {
+          ty: UINT64,
+          reduced: hay.reduced === true,
+          at: (row, group) => BigInt((hay.at(row, group) as readonly (readonly [Value, Value])[]).length),
+        };
+      case "tupleField": {
+        if (hay.ty.kind !== "tuple" || !hay.ty.elements || !hay.ty.elementNames) return refuse(`tupleField of ${hay.ty.text}`);
+        const idx = hay.ty.elementNames.indexOf(node.options.field!);
+        if (idx < 0) return refuse(`tupleField(${JSON.stringify(node.options.field)}) not found on ${hay.ty.text}`);
+        const elemTy = hay.ty.elements[idx]!;
+        return {
+          ty: orNull(elemTy, hay.ty.nullable || elemTy.nullable),
+          reduced: hay.reduced === true,
+          at: (row, group) => {
+            const v = hay.at(row, group) as readonly Value[] | null;
+            return v === null ? null : v[idx]!;
+          },
+        };
+      }
+      case "jsonHas": {
+        if (hay.ty.kind !== "string" && hay.ty.kind !== "json") return refuse(`jsonHas of ${hay.ty.text}`);
+        const segs = node.options.path!.split(".");
+        return {
+          ty: orNull(BOOL, hay.ty.nullable),
+          reduced: hay.reduced === true,
+          at: (row, group) => {
+            const raw = hay.at(row, group);
+            if (raw === null) return null;
+            let cur: unknown;
+            try {
+              cur = JSON.parse(raw as string);
+            } catch {
+              return false;
+            }
+            for (const seg of segs) {
+              if (cur === null || typeof cur !== "object" || Array.isArray(cur) || !Object.hasOwn(cur as object, seg)) return false;
+              cur = (cur as Record<string, unknown>)[seg];
+            }
+            return true;
+          },
+        };
+      }
+      case "jsonKeys": {
+        if (hay.ty.kind !== "string" && hay.ty.kind !== "json") return refuse(`jsonKeys of ${hay.ty.text}`);
+        const segs = node.options.path ? node.options.path.split(".") : [];
+        return {
+          ty: arrayTy(STRING),
+          reduced: hay.reduced === true,
+          at: (row, group) => {
+            const raw = hay.at(row, group);
+            if (raw === null) return [];
+            let cur: unknown;
+            try {
+              cur = JSON.parse(raw as string);
+            } catch {
+              return [];
+            }
+            for (const seg of segs) {
+              if (cur === null || typeof cur !== "object" || Array.isArray(cur) || !Object.hasOwn(cur as object, seg)) return [];
+              cur = (cur as Record<string, unknown>)[seg];
+            }
+            return cur !== null && typeof cur === "object" && !Array.isArray(cur) ? Object.keys(cur as object) : [];
+          },
+        };
+      }
+      case "nullIf": {
+        const sent = this.prepare(node.args[1]!, cols, hay.ty);
+        return {
+          ty: orNull(hay.ty, true),
+          reduced: hay.reduced === true || sent.reduced === true,
+          at: (row, group) => {
+            const a = hay.at(row, group);
+            if (a === null) return null;
+            const b = sent.at(row, group);
+            if (b === null) return a;
+            if ((typeof a === "number" && Number.isNaN(a)) || (typeof b === "number" && Number.isNaN(b))) return a;
+            return this.#compare(a, hay.ty, b, sent.ty, false) === 0 ? null : a;
+          },
+        };
+      }
+      case "clamp": {
+        const loP = this.prepare(node.args[1]!, cols, hay.ty);
+        const hiP = this.prepare(node.args[2]!, cols, hay.ty);
+        const outTy = orNull(commonBuiltInTyRef([hay.ty, loP.ty, hiP.ty]), hay.ty.nullable || loP.ty.nullable || hiP.ty.nullable);
+        return {
+          ty: outTy,
+          reduced: hay.reduced === true || loP.reduced === true || hiP.reduced === true,
+          at: (row, group) => {
+            const [x, lo, hi] = [hay.at(row, group), loP.at(row, group), hiP.at(row, group)];
+            if (x === null || lo === null || hi === null) return null;
+            const xc = hay.ty.text === outTy.text ? x : castValue(x, hay.ty, outTy);
+            const loc = loP.ty.text === outTy.text ? lo : castValue(lo, loP.ty, outTy);
+            const hic = hiP.ty.text === outTy.text ? hi : castValue(hi, hiP.ty, outTy);
+            if (outTy.kind === "float" && ((typeof xc === "number" && Number.isNaN(xc)) || (typeof loc === "number" && Number.isNaN(loc)) || (typeof hic === "number" && Number.isNaN(hic)))) {
+              return NaN;
+            }
+            if (this.#compare(xc!, outTy, loc!, outTy, false) < 0) return loc;
+            if (this.#compare(xc!, outTy, hic!, outTy, false) > 0) return hic;
+            return xc;
+          },
+        };
+      }
       case "unbrand": {
         if (hay.ty.kind !== "string") return refuse(`unbrand of ${hay.ty.text}`);
         return hay;
@@ -2605,6 +2884,66 @@ class Machine {
       }
       case "argMax": case "argMin": {
         if (node.distinct) return refuse(`${node.kernel} with distinct, which does not compile (spec §5.3)`);
+        const ord = node.options.orderBy;
+        if (ord?.length) {
+          const keys = ord.map((k) => this.prepare(k.expr, cols));
+          for (const k of keys) {
+            if (/^(array|map|tuple|json|opaque)$/.test(k.ty.kind)) return refuse(`${node.kernel} by ${k.ty.text}`);
+          }
+          const compareOrd = (a: readonly Value[], b: readonly Value[]): number => {
+            for (let i = 0; i < ord.length; i++) {
+              const av = a[i]!;
+              const bv = b[i]!;
+              const kty = keys[i]!.ty;
+              const spec = ord[i]!;
+              if (av === null || bv === null) {
+                if (av === null && bv === null) continue;
+                return spec.nulls === "first" ? (av === null ? 1 : -1) : (av !== null ? 1 : -1);
+              }
+              if (kty.kind === "float") {
+                const an = Number.isNaN(av as number);
+                const bn = Number.isNaN(bv as number);
+                if (an || bn) {
+                  if (an && bn) continue;
+                  return !an ? 1 : -1;
+                }
+              }
+              const c = this.#order(av, bv, kty);
+              if (c !== 0) {
+                const wantMax = (node.kernel === "argMax") === (spec.dir === "asc");
+                return wantMax ? c : -c;
+              }
+            }
+            return 0;
+          };
+          return {
+            ty: ty.kind === "array" || ty.kind === "map" ? ty : orNull(ty),
+            at: (_, group) => {
+              const rows = matching(group);
+              let best: { readonly val: Exclude<Value, null>; readonly ks: readonly Value[] } | undefined;
+              let tiedDiff = false;
+              for (const row of rows) {
+                const val = arg.at(row, null);
+                if (val === null) continue;
+                const ks = keys.map((k) => k.at(row, null));
+                if (!best) {
+                  best = { val, ks };
+                  continue;
+                }
+                const c = compareOrd(ks, best.ks);
+                if (c > 0) {
+                  best = { val, ks };
+                  tiedDiff = false;
+                } else if (c === 0 && this.#identity(val) !== this.#identity(best.val)) {
+                  tiedDiff = true;
+                }
+              }
+              if (!best) return ty.kind === "array" || ty.kind === "map" ? [] : null;
+              if (tiedDiff) this.indeterminate.add("order-ties");
+              return best.val;
+            },
+          };
+        }
         const keys = node.args.slice(1).map((k) => this.prepare(k, cols));
         if (!keys.length) return refuse(`${node.kernel} without key arguments`);
         for (const k of keys) {
@@ -3050,23 +3389,84 @@ class Machine {
             const at = (law.kind === "unique" ? law.keys : law.columns).map((name) => source.cols.findIndex((col) => col.name === name));
             const ids = source.rows.map((row) => at.map((i) => this.#identity(row[i]!)).join("\u0000"));
             broken = law.kind === "unique" ? new Set(ids).size !== ids.length : source.rows.some((row) => at.some((i) => row[i] === null));
-          } else if (law.kind === "between") {
+          } else if (law.kind === "between" || law.kind === "in") {
             const i = source.cols.findIndex((col) => col.name === law.column);
             const ty = source.cols[i]!.ty;
-            broken = source.rows.some((row) => {
-              const v = row[i]!;
-              if (v === null) return false;
-              if (typeof v === "number" && Number.isNaN(v)) return true;
-              if (v === Infinity || v === -Infinity) return true;
-              const [nv, dv] = fraction(v as bigint | number, ty);
-              const [nMin, dMin] = fraction(law.min, FLOAT64);
-              const [nMax, dMax] = fraction(law.max, FLOAT64);
-              const cmpMin = nv * dMin - nMin * dv;
-              const cmpMax = nv * dMax - nMax * dv;
-              const loOk = law.minExclusive ? cmpMin > 0n : cmpMin >= 0n;
-              const hiOk = law.maxExclusive ? cmpMax < 0n : cmpMax <= 0n;
-              return !(loOk && hiOk);
-            });
+            const boundFraction = (b: number | string | boolean): readonly [bigint, bigint] | undefined => {
+              if (typeof b === "number") return fraction(b, FLOAT64);
+              if (typeof b === "string") {
+                if (/^-?\d+$/.test(b)) return [BigInt(b), 1n];
+                if (/^-?\d+\.\d+$/.test(b)) {
+                  const [w, f] = b.split(".") as [string, string];
+                  return [BigInt(w + f), 10n ** BigInt(f.length)];
+                }
+                const n = Number(b);
+                if (Number.isFinite(n)) return fraction(n, FLOAT64);
+              }
+              return undefined;
+            };
+            const parseDateDays = (s: string): bigint | undefined => {
+              const m = /^(-?\d{4,6})-(\d{2})-(\d{2})$/.exec(s);
+              return m ? BigInt(daysFromYMD(Number(m[1]), Number(m[2]), Number(m[3]))) : undefined;
+            };
+            const parseTimeNs = (s: string): bigint | undefined => {
+              const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:?\d{2})$/.exec(s);
+              if (!m) return undefined;
+              const ms = Date.parse(`${m[1]}T${m[2]}${m[4]}`);
+              if (!Number.isFinite(ms)) return undefined;
+              return BigInt(ms) * 1_000_000n + BigInt((m[3] ?? "").padEnd(9, "0"));
+            };
+            const cmpVal = (v: Exclude<Value, null>, b: number | string | boolean): number | undefined => {
+              if (ty.kind === "int" || ty.kind === "float" || ty.kind === "decimal") {
+                if (typeof v === "number" && Number.isNaN(v)) return undefined;
+                if (v === Infinity) return 1;
+                if (v === -Infinity) return -1;
+                const bf = boundFraction(b);
+                if (!bf) return undefined;
+                const [nv, dv] = fraction(v as bigint | number, ty);
+                const diff = nv * bf[1] - bf[0] * dv;
+                return diff < 0n ? -1 : diff > 0n ? 1 : 0;
+              }
+              if (ty.kind === "date") {
+                const d = typeof b === "string" ? parseDateDays(b) : undefined;
+                if (d === undefined) return undefined;
+                return (v as bigint) < d ? -1 : (v as bigint) > d ? 1 : 0;
+              }
+              if (ty.kind === "time") {
+                const ns = typeof b === "string" ? parseTimeNs(b) : undefined;
+                if (ns === undefined) return undefined;
+                const vNs = (v as bigint) * 10n ** BigInt(9 - ty.scale);
+                return vNs < ns ? -1 : vNs > ns ? 1 : 0;
+              }
+              if (ty.kind === "string" || ty.kind === "enum" || ty.kind === "uuid" || ty.kind === "ip") {
+                return typeof b === "string" ? this.#order(v, b, ty) : undefined;
+              }
+              if (ty.kind === "bool") {
+                return typeof b === "boolean" ? (v === b ? 0 : (v ? 1 : -1)) : undefined;
+              }
+              return undefined;
+            };
+            if (law.kind === "between") {
+              broken = source.rows.some((row) => {
+                const v = row[i]!;
+                if (v === null) return false;
+                if (law.min !== undefined) {
+                  const c = cmpVal(v, law.min);
+                  if (c === undefined || !(law.minExclusive ? c > 0 : c >= 0)) return true;
+                }
+                if (law.max !== undefined) {
+                  const c = cmpVal(v, law.max);
+                  if (c === undefined || !(law.maxExclusive ? c < 0 : c <= 0)) return true;
+                }
+                return false;
+              });
+            } else {
+              broken = source.rows.some((row) => {
+                const v = row[i]!;
+                if (v === null) return false;
+                return !law.values.some((m) => cmpVal(v, m) === 0);
+              });
+            }
           } else {
             const i = source.cols.findIndex((col) => col.name === law.column);
             const re = new RegExp(law.pattern, "su");
@@ -3809,8 +4209,8 @@ function sliceSeq<T>(items: readonly T[], start: number, len?: number): T[] {
   return items.slice(from, from + len);
 }
 
-/** SQL LIKE pattern (`%` any sequence, `_` one Unicode code point, `\` escape) as a JS RegExp. */
-function likeRegex(pattern: string): RegExp {
+/** SQL LIKE/ILIKE pattern (`%` any sequence, `_` one Unicode code point, `\` escape) as a JS RegExp. */
+function likeRegex(pattern: string, ignoreCase = false): RegExp {
   let out = "^";
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i]!;
@@ -3821,7 +4221,7 @@ function likeRegex(pattern: string): RegExp {
     else if (ch === "_") out += ".";
     else out += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
-  return new RegExp(`${out}$`, "su");
+  return new RegExp(`${out}$`, ignoreCase ? "sui" : "su");
 }
 
 const formatDay = (days: bigint): string => new Date(Number(days) * 86_400_000).toISOString().slice(0, 10);

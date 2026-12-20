@@ -4,8 +4,8 @@
 --   chdf 0.5.0
 --   scan(chdf, pulls)
 --     .filter(state.eq('open':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)))
---     .withRoles({ identifiers: [['number', { scheme: 'github_pr_number' }], ['head_sha', { scheme: 'git_sha' }]] })
---     .join(scan(chdf, runs).filter(status.eq('completed':String)).withRoles({ identifiers: [['id', { scheme: 'github_run_id' }], ['head_sha', { scheme: 'git_sha' }]] }), on: ['head_sha'], expect: '1:m')
+--     .withRoles(identifiers: [['number', { scheme: 'github_pr_number' }], ['head_sha', { scheme: 'git_sha' }]])
+--     .join(scan(chdf, runs).filter(status.eq('completed':String)).withRoles(identifiers: [['id', { scheme: 'github_run_id' }], ['head_sha', { scheme: 'git_sha' }]]), on: ['head_sha'], expect: '1:m')
 --     .groupBy(number: number, head_sha: head_sha).agg(runs: count())
 --     .sortBy(number.asc())
 -- plan 3d230f7ff0b062b6dee0080a63f46e4e

@@ -145,7 +145,7 @@ test("§5.4 [fixture]: toSource formats fluent chains, typed literals, parameter
       "scan(market, trades)",
       "  .filter(price.gt(10:Float64), symbol.isIn('SPY':String, 'QQQ':String))",
       "  .assign(notional: price.mul(qty), `x y`: `it's`.add(1:Int32))",
-      "  .withRoles({ eventTime: 'ts', tieBreakSeq: 'seq' })",
+      "  .withRoles(eventTime: 'ts', tieBreakSeq: 'seq')",
       "  .groupBy(symbol: symbol).agg(v: notional.sum(), last: price.last(orderBy: [ts.asc(), seq.asc()]), big: qty.count().where(qty.gt(100:UInt32)))",
       "  .sortBy(v.desc().nullsFirst(), symbol.asc())",
       "  .limit(10, offset: 5)",
@@ -552,8 +552,8 @@ test("§5.1, §5.4, §8.3 [fixture]: toSource/parseSource and spec/source.ebnf r
   const src = toSource(q.toIR());
   assert.ok(src.includes("str.match"), src);
   assert.ok(src.includes("concordance: true"), src);
-  assert.ok(src.includes("kind: 'between'"), src);
-  assert.ok(src.includes("kind: 'matches'"), src);
+  assert.ok(src.includes("law.between('rate', 0, 0.25, minExclusive: true)"), src);
+  assert.ok(src.includes("law.matches('fund_id', '^fund:[a-z0-9_.-]+$')"), src);
   assert.ok(grammarReads(src), `spec/source.ebnf rejected:\n${src}`);
   assert.equal(roundTrip(q.toIR(), SAFE), undefined);
   assert.equal(toSource(parseSource(src, SAFE)), src);
@@ -678,3 +678,82 @@ test("§5.1, §5.2, §5.4 [fixture]: toSource/parseSource, loadPlan, and spec/so
   assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, u533_a).unionByName()", SAFE)), "E-IR");
   assert.equal(code(() => parseSource("chdf 0.5.0\nscan(market, u533_a).unionByName(scan(market, u533_b), badOpt: true)", SAFE)), "E-IR");
 });
+
+test("L11, L15 [fixture]: readable toSource() DSL for withRoles, expect, window scopes, sort-key argMax/argMin, and legacy compatibility (#539)", () => {
+  const tbl = tableRef("erg", "src539", {
+    id: t.Int64,
+    sym: t.String,
+    law: t.Int64,
+    ts: t.DateTime64(3, "UTC"),
+    px: t.Float64,
+    mp: t.Map(t.String, t.Int64),
+    xs: t.Array(t.Int64),
+    j: t.JSON,
+    tup: t.Tuple({ a: t.Int64, b: t.String }),
+  });
+
+  // 1. Readable .withRoles(...), .expect(law.*...), .over(...), .cum(...), .roll(...), and column named `law`
+  const q1 = tbl
+    .withRoles({ eventTime: "ts", tieBreakSeq: "id", entityKeys: ["sym"] })
+    .filter((r) => r.law.gt(0))
+    .expect(core.law.unique("sym", "ts", "id"), { assume: true })
+    .expect(core.law.notNull("sym"), { check: true })
+    .expect(core.law.between("px", { min: 0, minExclusive: true }), { check: true })
+    .expect(core.law.in("sym", ["A", "B"]), { check: true })
+    .assign((r) => ({
+      ov: r.px.sum().over({ by: r.sym }),
+      cm: r.px.sum().cum({ by: r.sym, orderBy: [r.ts.asc(), r.id.asc()] }),
+      rl: r.px.mean().roll({ window: "1h", on: r.ts, by: r.sym }),
+      rr: r.px.mean().roll({ rows: 3, orderBy: [r.ts.asc(), r.id.asc()] }),
+      ni: r.px.nullIf(0),
+      cl: r.px.clamp(0, 100),
+      mv: r.mp.map.values(),
+      mc: r.mp.map.contains("k"),
+      ml: r.mp.map.len(),
+      as: r.xs.arr.sort({ dir: "desc" }),
+      tf: r.tup.tupleField("a"),
+      jh: r.j.jsonHas("a.b"),
+      jk: r.j.jsonKeys("a"),
+    }));
+  const src1 = toSource(q1.toIR());
+  assert.ok(src1.includes(".withRoles(entityKeys: ['sym'], eventTime: 'ts', tieBreakSeq: 'id')"), src1);
+  assert.ok(src1.includes("law.unique('sym', 'ts', 'id').assume()"), src1);
+  assert.ok(src1.includes("law.notNull('sym').check()"), src1);
+  assert.ok(src1.includes("law.between('px', min: 0, minExclusive: true).check()"), src1);
+  assert.ok(src1.includes("law.in('sym', ['A', 'B']).check()"), src1);
+  assert.ok(src1.includes(".over(by: [sym])"), src1);
+  assert.ok(src1.includes(".cum(by: [sym], orderBy: [ts.asc(), id.asc()])"), src1);
+  assert.ok(src1.includes(".roll(window: 1h, on: ts, by: [sym])"), src1);
+  assert.ok(src1.includes(".roll(rows: 3, orderBy: [ts.asc(), id.asc()], by: [sym])"), src1);
+  assert.ok(!src1.includes(".window({"), `expected readable over/cum/roll instead of .window({}):\n${src1}`);
+  assert.ok(grammarReads(src1), `spec/source.ebnf rejected:\n${src1}`);
+  assert.equal(roundTrip(q1.toIR(), SAFE), undefined);
+  assert.equal(toSource(parseSource(src1, SAFE)), src1);
+
+  // 2. Sort-key argMax/argMin round-trip
+  const q2 = tbl.groupBy("sym").agg((r) => ({
+    best: r.px.argMax(r.ts.desc({ nulls: "first" }), r.id.asc()),
+    worst: r.px.argMin([r.ts.asc(), r.id.desc()]),
+  }));
+  const src2 = toSource(q2.toIR());
+  assert.ok(src2.includes(".argMax(orderBy: [ts.desc().nullsFirst(), id.asc()])"), src2);
+  assert.ok(src2.includes(".argMin(orderBy: [ts.asc(), id.desc()])"), src2);
+  assert.ok(grammarReads(src2), `spec/source.ebnf rejected:\n${src2}`);
+  assert.equal(roundTrip(q2.toIR(), SAFE), undefined);
+  assert.equal(toSource(parseSource(src2, SAFE)), src2);
+
+  // 3. Legacy JSON-blob withRoles / expect / window syntax remains parseable and canonicalizes to identical IR
+  const legacy =
+    "chdf 0.5.0\nscan(erg, src539)" +
+    ".withRoles({ eventTime: 'ts', tieBreakSeq: 'id' })" +
+    ".expect([{ atLeast: 'checked', law: { column: 'sym', kind: 'in', values: ['A', 'B'] } }])" +
+    ".select(ov: px.sum().window({ by: [sym], kind: 'over', support: 'joint' }))";
+  assert.ok(grammarReads(legacy), legacy);
+  const parsedLegacy = parseSource(legacy, SAFE);
+  const printedLegacy = toSource(parsedLegacy);
+  assert.ok(printedLegacy.includes(".withRoles(eventTime: 'ts', tieBreakSeq: 'id')"), printedLegacy);
+  assert.ok(printedLegacy.includes(".expect(law.in('sym', ['A', 'B']).check())"), printedLegacy);
+  assert.ok(printedLegacy.includes(".over(by: [sym])"), printedLegacy);
+  assert.equal(planHash(parseSource(printedLegacy, SAFE)), planHash(parsedLegacy));
+});
+

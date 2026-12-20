@@ -1040,4 +1040,55 @@ export const questions: readonly Question[] = [
         .sortBy("number", "title");
     },
   },
+  {
+    id: "issue-ergonomics-profile",
+    asks: "For open issues with valid non-null closing PRs or positive issue numbers, how do their labels, clamped age, mapped state labels, and cleaned titles look?",
+    // Exercises nullIf, clamp, mapValues, between options, str.ilike/extractAll/replaceOne, arr.join/reverse/slice/indexOf/min/max/sort(desc),
+    // dropMatching, renameWith, and filter-proved law.notNull / law.in / one-sided law.between (#539, decision 0179).
+    frame: () =>
+      issues
+        .filter((r) => [
+          r.state.isIn(["open", "closed"]),
+          r.number.between(0, 100_000, { minExclusive: true, maxExclusive: true }),
+          r.title.str.ilike("%"),
+        ])
+        .expect(law.in("state", ["open", "closed"]))
+        .expect(law.between("number", { min: 0, minExclusive: true }))
+        .assign((r) => ({
+          tmp_raw_title: r.title.str.replaceOne("#", "issue-"),
+          hash_refs: r.title.str.extractAll("#([0-9]+)"),
+          state_label: r.state.mapValues({ open: "Active", closed: "Done" }, "Other"),
+          labels_desc_csv: r.labels.arr.sort({ dir: "desc" }).arr.slice(1, 3).arr.join(", "),
+          labels_rev_first: r.labels.arr.reverse().arr.min(),
+          labels_max: r.labels.arr.max(),
+          doing_pos: r.labels.arr.indexOf("doing"),
+          clamped_num: r.number.cast(t.Float64).clamp(1, 1000),
+          inv_num: lit(1, t.Float64).div(r.number.nullIf(0)),
+        }))
+        .dropMatching(/^tmp_/)
+        .select("number", "state_label", "labels_desc_csv", "labels_rev_first", "labels_max", "doing_pos", "clamped_num", "inv_num", "hash_refs")
+        .renameWith({ prefix: "iss_", match: /^(state_label|clamped_num)$/ })
+        .sortBy("number"),
+  },
+  {
+    id: "workflow-sortkey-formula-audit",
+    asks: "Per workflow on commits tied to closing PRs, what is the preferred conclusion (push first, newest run, highest id), fastest success id, filtered counts, distinct duration sum, formula tier, and workflow rank?",
+    // Exercises sort-key argMax/argMin, formula parity (if, when, in, between, .where(), .distinct(), rowNumber), and filter-proved law.notNull (#539, decision 0179).
+    frame: () =>
+      completedRuns()
+        .semiJoin(pulls.filter((r) => r.closes.notNull()).expect(law.notNull("closes")).select("head_sha"), { on: "head_sha" })
+        .filter(where`duration_s between 0 and 86400 and conclusion in ('success', 'failure', 'cancelled')`)
+        .groupBy("workflow")
+        .agg((r) => ({
+          preferred_conclusion: r.conclusion.argMax(r.event.eq("push").desc(), r.created_at.desc(), r.id.desc()),
+          fastest_success_id: r.id.argMin(r.duration_s.asc(), r.id.asc()).where(r.conclusion.eq("success")),
+          ok_runs: expr`count().where(conclusion = 'success')`,
+          distinct_dur: expr`sum(duration_s).distinct()`,
+          tier: expr`when(sum(duration_s) > 600, 'heavy', sum(duration_s) > 60, 'medium', 'fast')`,
+          has_fail: expr`if(count().where(conclusion = 'failure') > 0, 'yes', 'no')`,
+        }))
+        .assign({ rn: expr`rowNumber(workflow)`.over() })
+        .sortBy("workflow"),
+  },
 ];
+

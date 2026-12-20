@@ -65,12 +65,12 @@
           "typeText": "String",
           "dtype": {"kind":"string"},
           "keys": {"sorting":false,"primary":false,"partition":false,"sampling":false},
-          "domain": {}
+          "domain": {"length":{"max":16,"sources":["constraint"],"standing":"declared"}}
         }
       ],
       "constraints": [
         {"name":"tier_known","kind":"check","expression":"tier IN ('gold', 'silver', 'bronze')","recognised":true},
-        {"name":"note_short","kind":"check","expression":"length(note) <= 16","recognised":false},
+        {"name":"note_short","kind":"check","expression":"length(note) <= 16","recognised":true},
         {"name":"qty_positive","kind":"assume","expression":"qty > 0","recognised":false}
       ],
       "roles": {"inferred":{"dimensions":[["status",{}],["region",{}]]},"annotated":{}}

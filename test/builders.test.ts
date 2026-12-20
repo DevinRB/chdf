@@ -187,7 +187,7 @@ function census(): { fields: Map<string, Set<string>>; ops: Set<string>; kernels
   const add = (into: Map<string, Set<string>>, key: string, names: readonly string[]): void => void names.forEach((name) => into.set(key, (into.get(key) ?? new Set()).add(name)));
   for (const make of Object.values(frames)) {
     everyNode(JSON.parse(bytes(make())), (node, key) => {
-      if (typeof node["kind"] === "string") add(fields, node["kind"], Object.keys(node));
+      if (typeof node["kind"] === "string") add(fields, key === "law" ? `law:${node["kind"]}` : node["kind"], Object.keys(node));
       else if (["bucket", "fill", "roles", "knownAt", "labels", "validate"].includes(key)) add(shapes, key, Object.keys(node));
       if (typeof node["op"] === "string") ops.add(node["op"]);
       if (typeof node["kernel"] === "string") add(kernels, node["kernel"], [`${(node["args"] as Json[]).length}`, ...Object.keys(node["options"] as object)]);
@@ -205,8 +205,10 @@ test("loadPlan schema tables match the exact node kinds, fields, operators, kern
   const seen = census();
   const sorted = (names: Iterable<string>): string[] => [...names].sort();
   // Every loader node kind and field (required and optional) appears in the builder suite.
-  const rows = Object.assign({}, ...TABLES) as Record<string, { f: object; o?: object }>;
-  assert.equal(Object.keys(rows).length, TABLES.reduce((n, table) => n + Object.keys(table).length, 0), "no node kind appears in two tables");
+  // TABLES[3] holds law kinds (which include "in", distinct from EXPR "in"); namespace them as `law:<kind>`.
+  const lawTable = Object.fromEntries(Object.entries(TABLES[3]!).map(([k, v]) => [`law:${k}`, v]));
+  const rows = Object.assign({}, TABLES[0], TABLES[1], TABLES[2], lawTable, TABLES[4]) as Record<string, { f: object; o?: object }>;
+  assert.equal(Object.keys(rows).length, TABLES.reduce((n, table) => n + Object.keys(table).length, 0), "no node kind appears in two non-law tables");
   for (const [kind, shape] of Object.entries(rows)) {
     assert.deepEqual(sorted(seen.fields.get(kind) ?? []), sorted([...Object.keys(shape.f), ...Object.keys(shape.o ?? {})]), `node kind ${kind}`);
   }
@@ -455,6 +457,8 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "CoreOps.isNull": [() => r.q],
     "CoreOps.notNull": [() => r.q],
     "CoreOps.fillNull": [() => r.q, 0],
+    "CoreOps.nullIf": [() => r.n, 0],
+    "CoreOps.mapValues": [() => r.s, { a: "alpha" }, "other"],
     "CoreOps.coalesce": [() => r.q, 0, 1],
     "CoreOps.cast": [() => r.n, t.Float64],
     "CoreOps.as": [() => r.s, t.UUID],
@@ -462,7 +466,8 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "OrderOps.le": [() => r.n, 1],
     "OrderOps.gt": [() => r.n, 1],
     "OrderOps.ge": [() => r.n, 1],
-    "OrderOps.between": [() => r.n, 1, 9],
+    "OrderOps.between": [() => r.n, 1, 9, { minExclusive: true }],
+    "OrderOps.clamp": [() => r.x, 0, 100],
     "OrderOps.greatest": [() => r.n, 1, 2],
     "OrderOps.least": [() => r.n, 1, 2],
     "SortOps.asc": [() => r.n, { nulls: "first" }],
@@ -497,8 +502,8 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "CommonKernels.nunique": [() => r.s, { approx: true }],
     "CommonKernels.first": [() => r.s, { orderBy: "ts" }],
     "CommonKernels.last": [() => r.s, { orderBy: ["ts", { by: "n", dir: "desc", nulls: "first" }] }],
-    "CommonKernels.argMax": [() => r.s, r.n],
-    "CommonKernels.argMin": [() => r.s, [r.b, r.n]],
+    "CommonKernels.argMax": [() => r.s, r.n.desc(), r.ts.asc()],
+    "CommonKernels.argMin": [() => r.s, r.b.asc(), r.n.desc()],
     "CommonKernels.groupArray": [() => r.s],
     "CommonKernels.groupUniqArray": [() => r.s],
     "CommonKernels.any": [() => r.s],
@@ -537,14 +542,17 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "StringAccessors.str.startsWith": [() => r.s, "a"],
     "StringAccessors.str.endsWith": [() => r.s, "z"],
     "StringAccessors.str.like": [() => r.s, "a_%"],
+    "StringAccessors.str.ilike": [() => r.s, "a_%"],
     "StringAccessors.str.concat": [() => r.s, "-", "ok"],
     "StringAccessors.str.replace": [() => r.s, "a", "b"],
+    "StringAccessors.str.replaceOne": [() => r.s, "a", "b"],
     "StringAccessors.str.trim": [() => r.s],
     "StringAccessors.str.trimLeft": [() => r.s],
     "StringAccessors.str.trimRight": [() => r.s],
     "StringAccessors.str.split": [() => r.s, ","],
     "StringAccessors.str.match": [() => r.s, "^a"],
     "StringAccessors.str.extract": [() => r.s, "(\\w+)"],
+    "StringAccessors.str.extractAll": [() => r.s, "(\\w+)"],
     "StringAccessors.str.replaceRegex": [() => r.s, "[^a-z]", ""],
     "StringAccessors.str.padLeft": [() => r.s, 4, "0"],
     "StringAccessors.str.padRight": [() => r.s, 4, " "],
@@ -605,6 +613,11 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "DateAccessors.dt.diff": [() => r.d, "2026-01-01", "d"],
     "MapAccessors.at": [() => r.m, "key"],
     "MapAccessors.keys": [() => r.m],
+    "MapAccessors.map.at": [() => r.m, "key"],
+    "MapAccessors.map.keys": [() => r.m],
+    "MapAccessors.map.values": [() => r.m],
+    "MapAccessors.map.contains": [() => r.m, "key"],
+    "MapAccessors.map.len": [() => r.m],
     "ArrayAccessors.arr.len": [() => r.a],
     "ArrayAccessors.arr.at": [() => r.a, -1],
     "ArrayAccessors.arr.contains": [() => r.a, 3],
@@ -613,14 +626,24 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "ArrayAccessors.arr.exists": [() => r.a, (item: typeof r.n) => item.gt(1)],
     "ArrayAccessors.arr.all": [() => r.a, (item: typeof r.n) => item.ge(0)],
     "ArrayAccessors.arr.distinct": [() => r.a],
-    "ArrayAccessors.arr.sort": [() => r.a],
+    "ArrayAccessors.arr.sort": [() => r.a, { dir: "desc" }],
     "ArrayAccessors.arr.flatten": [() => r.aa],
     "ArrayAccessors.arr.sum": [() => r.a],
+    "ArrayAccessors.arr.join": [() => r.as, ","],
+    "ArrayAccessors.arr.reverse": [() => r.a],
+    "ArrayAccessors.arr.slice": [() => r.a, 1, 2],
+    "ArrayAccessors.arr.indexOf": [() => r.a, 1],
+    "ArrayAccessors.arr.min": [() => r.a],
+    "ArrayAccessors.arr.max": [() => r.a],
     "JsonAccessors.jsonPath": [() => r.j, "user.age", t.Int64],
+    "JsonAccessors.jsonHas": [() => r.j, "user.age"],
+    "JsonAccessors.jsonKeys": [() => r.j, "user"],
     "TupleAccessors.tupleAt": [() => r.tup, 2],
+    "TupleAccessors.tupleField": [() => r.tup, "label"],
     "law.unique": [() => law, "n", "s"],
     "law.notNull": [() => law, "n", "s"],
     "law.between": [() => law, "n", 0, 10, { minExclusive: true, maxExclusive: true }],
+    "law.in": [() => law, "s", ["a", "b"]],
     "law.matches": [() => law, "s", "^a"],
     "law.causal": [() => law, { granularity: "sequence" }],
     "ParamBuilder.optional": [() => param, "n", t.UInt32],
@@ -631,7 +654,9 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "Frame.qualify": [() => probe, (row: typeof r) => row.n.gt(1), r.b],
     "Frame.select": [() => probe, "n", "s", "x"],
     "Frame.drop": [() => probe, "a", "m"],
+    "Frame.dropMatching": [() => probe, /^a/],
     "Frame.rename": [() => probe, { n: "count" }],
+    "Frame.renameWith": [() => probe, { prefix: "p_" }],
     "Frame.assign": [() => probe, (row: typeof r) => ({ twice: row.n.mul(2) })],
     "Frame.explode": [() => probe, "a", { as: "el", outer: true }],
     "Frame.sortBy": [() => probe, "s", { by: "n", dir: "desc", nulls: "first" }, r.x],
@@ -724,6 +749,7 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "DynamicAccessors.inRange": [() => tableRef("probe", "dynamic").col("ts"), "2026-01-01T00:00:00Z", ago("1h")],
     "DynamicAccessors.at": [() => tableRef("probe", "dynamic").col("m"), "k"],
     "DynamicAccessors.tupleAt": [() => tableRef("probe", "dynamic").col("tup"), 1],
+    "DynamicAccessors.tupleField": [() => tableRef("probe", "dynamic").col("tup"), "label"],
     "DynamicAccessors.lastDayOfMonth": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
     "DynamicAccessors.isEndOfMonth": [() => tableRef("probe", "dynamic").col("d"), { tz: "UTC" }],
     "DynamicAccessors.addMonths": [() => tableRef("probe", "dynamic").col("d"), -1],
@@ -758,7 +784,9 @@ test("issue #154: every built callable member rejects extra arguments and unknow
     "LocalFrame.qualify": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), (row: any) => row.n.gt(0), { n: 1 }],
     "LocalFrame.select": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "n", "m"],
     "LocalFrame.drop": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }, { info: { name: "k", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([3]) }, readValue: () => 3 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "m", "k"],
+    "LocalFrame.dropMatching": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }, { info: { name: "m", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([2]) }, readValue: () => 2 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), /^m/],
     "LocalFrame.rename": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { n: "n2" }],
+    "LocalFrame.renameWith": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), { prefix: "p_" }],
     "LocalFrame.assign": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), (row: any) => ({ doubled: row.n.mul(2) })],
     "LocalFrame.explode": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "a", typeText: "Array(Int32)", dtype: { kind: "array", item: { kind: "int", bits: 32, signed: true } } }, length: 1, nullCount: 0, storage: { kind: "nested" }, readValue: () => [1, 2] }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never), "a", { as: "el", outer: true }],
     "LocalFrame.distinct": [() => chdf.toLocal(new TableImpl(1, [{ info: { name: "n", typeText: "Int32", dtype: { kind: "int", bits: 32, signed: true } }, length: 1, nullCount: 0, storage: { kind: "int32", values: new Int32Array([1]) }, readValue: () => 1 }], { queryId: "q", planHash: "h", complete: true, order: "arbitrary", approximate: [], cache: "none", advice: [], ledger: { laws: [], entries: [] } }) as never)],
@@ -1000,7 +1028,7 @@ test("issue #114: floordiv arity, unknown array element types, and receiver-spec
     return "no error";
   };
   assert.match(message(() => r.a.arr.contains(r.n as never)), /^E-TYPE: arr\.contains requires a literal JavaScript value here, not an expression\./);
-  assert.match(message(() => r.a.arr.map((x) => r.m.at(x as never))), /^E-TYPE: at\(\) requires a literal key value, not an expression\./);
+  assert.match(message(() => r.a.arr.map((x) => r.m.at(x as never))), /^E-TYPE: at\(\) key must be comparable with String, not UInt8\./);
   assert.match(message(() => (r.d.dt as unknown as { year(options: object): unknown }).year({ foo: 1 })), /^E-TYPE: dt\.year takes no argument, and was given 1\./);
   assert.doesNotMatch(message(() => (r.d.dt as unknown as { year(options: object): unknown }).year({ foo: 1 })), /it takes tz/);
   assert.match(message(() => (r.d.dt as unknown as { year(options?: unknown): unknown }).year(undefined)), /^E-TYPE: dt\.year takes no argument, and was given 1\./);
@@ -1059,7 +1087,8 @@ const NULLABLE = new Set(["bucket", "otherwise", "where", "tolerance", "validate
 const outcome = (plan: unknown): string => code(() => loadPlan(plan, { mode: "safe" }));
 
 test("L11 [fixture]: forged plans with extra fields, missing required fields, or wrong value types fail with E-IR", () => {
-  const rows = Object.assign({}, ...TABLES) as Record<string, { f: object; o?: object }>;
+  const nonLawRows = Object.assign({}, TABLES[0], TABLES[1], TABLES[2], TABLES[4]) as Record<string, { f: object; o?: object }>;
+  const lawRows = TABLES[3] as Record<string, { f: object; o?: object }>;
   let tried = 0;
   const loaded: string[] = [];
   for (const [name, make] of Object.entries(more)) {
@@ -1085,12 +1114,19 @@ test("L11 [fixture]: forged plans with extra fields, missing required fields, or
       const where = path.join(".") || "root";
       if (value !== null && typeof value === "object" && !Array.isArray(value)) {
         for (const extra of ["extra", "hash", "kind_", "0"]) expect(`extra field ${extra} at ${where}`, forged([...path, extra], (parent, key) => (parent[key] = 1)));
-        // Required fields fail when deleted; optional fields still load cleanly when deleted.
-        const row = typeof value["kind"] === "string" ? rows[value["kind"]] : undefined;
+        // Required fields fail when deleted; optional fields still load cleanly when deleted (unless coupled to another field).
+        const isLaw = path.at(-1) === "law";
+        const row = typeof value["kind"] === "string" ? (isLaw ? lawRows[value["kind"]] : nonLawRows[value["kind"]]) : undefined;
         if (row) {
           for (const field of Object.keys(row.f)) expect(`${where} missing required field ${field}`, forged([...path, field], (parent, key) => delete parent[key]));
           for (const field of Object.keys(row.o ?? {})) {
-            if (field in value && !(value["kind"] === "param")) expect(`${where} missing optional field ${field}`, forged([...path, field], (parent, key) => delete parent[key]), "no error");
+            if (!(field in value) || value["kind"] === "param") continue;
+            const coupledBetween =
+              isLaw &&
+              value["kind"] === "between" &&
+              ((field === "min" && (Boolean(value["minExclusive"]) || !("max" in value))) ||
+                (field === "max" && (Boolean(value["maxExclusive"]) || !("min" in value))));
+            expect(`${where} missing optional field ${field}`, forged([...path, field], (parent, key) => delete parent[key]), coupledBetween ? "E-IR" : "no error");
           }
         }
       }
@@ -1098,6 +1134,9 @@ test("L11 [fixture]: forged plans with extra fields, missing required fields, or
       for (const wrong of OTHER) {
         if (jsonType(wrong) === jsonType(value)) continue;
         if (wrong === null && NULLABLE.has(String(path.at(-1)))) continue;
+        // law.between min/max validly accept both numbers and strings; law.in values validly accept booleans, numbers, or strings.
+        if (path.at(-2) === "law" && (path.at(-1) === "min" || path.at(-1) === "max") && (typeof wrong === "number" || typeof wrong === "string")) continue;
+        if (path.at(-3) === "law" && path.at(-2) === "values" && (typeof wrong === "boolean" || typeof wrong === "number" || typeof wrong === "string")) continue;
         expect(`${JSON.stringify(wrong)} at ${where}`, forged(path, (parent, key) => (parent[key] = wrong)));
       }
     }
@@ -1166,7 +1205,7 @@ test("L11 [fixture]: loadPlan enforces canonical spelling and non-empty invarian
 // ---- derived schemas, types, and canonicalization -------------------------------------
 
 test("join and asofJoin merge keys, apply suffixes, mark left-join right columns nullable, and type validateMatch as a closed Enum (S9)", () => {
-  const left = ["n: UInt32", "x: Float64", "q: Nullable(Float64)", "b: Bool", "s: String", "e: Enum8('up' = 1, 'down' = 2)", "ts: DateTime64(3, 'UTC')", "d: Date", "m: Map(String, UInt8)", "a: Array(UInt8)", "aa: Array(Array(UInt8))", "j: JSON", "tup: Tuple(UInt32, String)"];
+  const left = ["n: UInt32", "x: Float64", "q: Nullable(Float64)", "b: Bool", "s: String", "e: Enum8('up' = 1, 'down' = 2)", "ts: DateTime64(3, 'UTC')", "d: Date", "m: Map(String, UInt8)", "a: Array(UInt8)", "as: Array(String)", "aa: Array(Array(UInt8))", "j: JSON", "tup: Tuple(id UInt32, label String)"];
   assert.deepEqual(schema(probe), left);
   assert.deepEqual(schema(probe.join(other, { on: "n" })), [...left, "ts_right: DateTime64(3, 'UTC')", "seq: UInt64", "x_right: Float64", "y: String"]);
   assert.deepEqual(schema(probe.join(other, { on: "n", how: "left", suffix: "2" })), [...left, "ts2: Nullable(DateTime64(3, 'UTC'))", "seq: Nullable(UInt64)", "x2: Nullable(Float64)", "y: Nullable(String)"]);

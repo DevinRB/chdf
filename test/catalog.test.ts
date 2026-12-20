@@ -870,7 +870,7 @@ test("E6 constraint corpus matches system.constraints on the embedded engine and
   }
   // ClickHouse rewrites BETWEEN into two comparisons when storing constraints (decision 0017).
   assert.equal(corpus.tables.flatMap((one) => one.constraints).some((c) => /BETWEEN/i.test(c.expression)), false);
-  assert.deepEqual([recognised, kept], [35, 20]);
+  assert.deepEqual([recognised, kept], [38, 17]);
   // Confirm the ClickHouse quirk that requires text comparisons in a separate table.
   assert.throws(() => engine.exec(QUIRK));
 });
@@ -879,8 +879,8 @@ test("recognized CHECK constraints intersect into canonical declared domains whi
   const domains = (name: string): Record<string, unknown> => Object.fromEntries(corpus.tables.find((one) => one.table === name)!.columns.filter((c) => Object.keys(c.domain).length).map((c) => [c.name, c.domain]));
   const list = (...values: string[]): unknown => ({ standing: "declared", sources: ["constraint"], values: values.map((value) => ({ value })) });
   assert.deepEqual(domains("shapes"), {
-    // Multiple IN constraints intersect: ('NYSE', 'ARCA') ∩ ('NYSE') = ('NYSE').
-    venue: { list: list("NYSE") },
+    // Multiple IN constraints intersect: ('NYSE', 'ARCA') ∩ ('NYSE') = ('NYSE'); length(venue) < 10 yields length.max = 9.
+    venue: { list: list("NYSE"), length: { standing: "declared", max: 9, sources: ["constraint"] } },
     // Integer strict inequalities tighten to inclusive integer bounds.
     qty: { range: { standing: "declared", min: "1", max: "4" } },
     // Strict float bounds have no exact inclusive form, so only inclusive bounds apply.
@@ -894,8 +894,11 @@ test("recognized CHECK constraints intersect into canonical declared domains whi
   });
   // Date bounds normalize to epoch days; string equality yields a singleton list; string != yields nothing.
   assert.deepEqual(domains("text_comparisons"), { venue: { list: list("NYSE") }, d: { range: { standing: "declared", min: "18262" } } });
-  // ASSUME constraints contribute no domain bounds; CHECK BETWEEN does.
-  assert.deepEqual(domains("mixed"), { venue: { list: list("a", "b") }, qty: { range: { standing: "declared", min: "1", max: "9" } } });
+  // ASSUME constraints contribute no domain bounds; CHECK BETWEEN and length(venue) > 0 do.
+  assert.deepEqual(domains("mixed"), {
+    venue: { list: list("a", "b"), length: { standing: "declared", min: 1, sources: ["constraint"] } },
+    qty: { range: { standing: "declared", min: "1", max: "9" } },
+  });
   assert.deepEqual(domains("in_memory"), { a: { range: { standing: "declared", max: "9" } } });
   // Constraint-like text inside defaults, comments, or Enum labels is ignored; Enum stays closed.
   assert.deepEqual(domains("decoys"), { CHECK: { list: { standing: "closed", sources: ["type"], values: [{ value: "CONSTRAINT e CHECK 1" }, { value: "a,b)" }] } } });
@@ -1287,7 +1290,7 @@ test("§4.6, §6.1 [fixture]: pulled .d.ts types Tuple(...), JSON, Decimal64(4),
     });
     const dts = typesOf(snap, "PullTypes", "@chdf/chdf", { docs: true });
     assert.match(dts, /readonly tup: ColType<TTuple<readonly \[ColType<TStr, false>, ColType<TInt<64, true>, false>\]>, false>;/);
-    assert.match(dts, /readonly named_tup: ColType<TTuple<readonly \[ColType<TInt<64, true>, false>, ColType<TStr, false>\]>, false>;/);
+    assert.match(dts, /readonly named_tup: ColType<TTuple<readonly \[ColType<TInt<64, true>, false>, ColType<TStr, false>\], \{ readonly a: ColType<TInt<64, true>, false>; readonly b: ColType<TStr, false> \}>, false>;/);
     assert.match(dts, /readonly doc: ColType<TJson, false>;/);
     assert.match(dts, /readonly doc_param: ColType<TJson, false>;/);
     assert.match(dts, /readonly dec: ColType<TDecimal, false>;/);

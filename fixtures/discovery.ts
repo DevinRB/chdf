@@ -306,7 +306,7 @@ export const discovery: DatabaseFixture = {
         build: () => catalog(snapshot).db.discovery!.orders!.info(),
         waits: null,
         flatten: domains,
-        why: "`status` is closed by its type and lists `cancelled`, which no row holds. `tier` is declared by the recognised CHECK and lists `bronze`. No other column has a list: `note_short` is not a recognised shape, and the ASSUME on `qty` declares nothing that is relied on. Flattened: one row per value of each column's `domain.list`.",
+        why: "`status` is closed by its type and lists `cancelled`, which no row holds. `tier` is declared by the recognised CHECK and lists `bronze`. No other column has a list: `note_short` declares a `length.max` bound rather than a value list (#539), and the ASSUME on `qty` declares nothing that is relied on. Flattened: one row per value of each column's `domain.list`.",
         chose: ["That an ASSUME gives no declared range. Spec §4.2 says chdf shows an ASSUME and never relies on it, and does not say whether it shows it as a domain."],
       },
       expected: rows(["column", "standing", "source", "value"], [
@@ -326,11 +326,11 @@ export const discovery: DatabaseFixture = {
         build: () => connect({ url: "http://localhost:8123" }),
         waits: null,
         flatten: constraints,
-        why: "One CHECK has a recognised shape, `col IN (literals)`; the other is kept as text; the ASSUME is shown (spec §4.2). The rows are `ConstraintInfo` values of the contracts. The engine test reads the three expressions back from the server, so the text is the server's.",
+        why: "Both CHECK constraints have recognised shapes (`col IN (literals)` and `length(col) <= N`, #539); the ASSUME is shown as unrecognised (spec §4.2). The rows are `ConstraintInfo` values of the contracts. The engine test reads the three expressions back from the server, so the text is the server's.",
       },
       expected: rows(["name", "kind", "expression", "recognised"], [
         ["tier_known", "check", "tier IN ('gold', 'silver', 'bronze')", "true"],
-        ["note_short", "check", "length(note) <= 16", "false"],
+        ["note_short", "check", "length(note) <= 16", "true"],
         ["qty_positive", "assume", "qty > 0", "false"],
       ]),
     },

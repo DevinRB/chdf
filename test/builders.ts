@@ -91,7 +91,7 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
     }),
   "the latest by an expression": () => probe.latestBy({ key: "s", orderBy: probe.c.ts }),
   "reductions with every option left out": () =>
-    probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" }).agg((r) => ({ a: r.n.sum(), b: r.s.nunique(), c: r.x.quantile(0.5, { approx: true }), d: r.x.cov(r.n, { ddof: 0 }), e: r.x.ewm({ halflife: { rows: 10 } }), f: r.s.first(), g: r.n.count().where(r.b).distinct(), h: r.x.std({ ddof: 0 }), amx1: r.x.argMax(r.n), amx2: r.x.argMax([r.b, r.n]), amn1: r.x.argMin(r.n), amn2: r.x.argMin([r.b, r.n]) })),
+    probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" }).agg((r) => ({ a: r.n.sum(), b: r.s.nunique(), c: r.x.quantile(0.5, { approx: true }), d: r.x.cov(r.n, { ddof: 0 }), e: r.x.ewm({ halflife: { rows: 10 } }), f: r.s.first(), g: r.n.count().where(r.b).distinct(), h: r.x.std({ ddof: 0 }), amx1: r.x.argMax(r.n), amx2: r.x.argMax([r.b, r.n]), amxS: r.x.argMax(r.b.desc(), r.n.asc()), amn1: r.x.argMin(r.n), amn2: r.x.argMin([r.b, r.n]), amnS: r.x.argMin(r.b.asc(), r.n.desc()) })),
   // With no orderBy the order is the event time and the tie-break (S1), which the frame declares.
   "scopes with every option left out": () =>
     probe.withRoles({ eventTime: "ts", tieBreakSeq: "n" }).assign((r) => ({ ahead: r.n.shift(-2), back: r.n.shift(), running: r.n.sum().cum(), share: r.n.sum().over(), beta: r.x.cov(r.n).div(r.n.var()).over({ by: "s" }), change: r.x.diff() })),
@@ -139,6 +139,10 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
       j: r.a.arr.at(0),
       l: r.ts.dt.month({ tz: "UTC" }),
       m: r.ts.dt.day({ tz: "America/New_York" }),
+      arrSlice1: r.a.arr.slice(1),
+      arrSortDesc: r.a.arr.sort({ dir: "desc" }),
+      arrJoin0: r.as.arr.join(),
+      jsonKeysPath: r.j.jsonKeys("user"),
     })),
   "a grid given by quantize": () => probe.filter((r) => r.ts.ge(ago("1h"))).cached("10m", { quantize: "30s" }),
   "a grid that is the ttl, under buckets of a month": () => probe.cached("1h").resample("1mo", { on: "ts", tz: "UTC" }).agg(() => ({ rows: count() })),
@@ -165,7 +169,7 @@ export const more: Readonly<Record<string, () => AnyFrame>> = {
   "a substring by a parameter, case kept": () => probe.valueCounts("s", { search: param("q"), match: "contains", ignoreCase: false }),
   "names that are not identifiers": () => odd().assign((r) => ({ "2025": r["2024"].add(1) })).rename({ c: "see" } as never).nanToNull(),
   "an explicitly unbranded identifier": () => probe.assign((r) => ({ raw: r.s.unbrand() })),
-  "bounded and matched laws": () => probe.expect(law.between("n", 0, 10, { minExclusive: true, maxExclusive: true }), { assume: true }).expect(law.matches("s", "^a"), { check: true }),
+  "bounded and matched laws": () => probe.expect(law.between("n", 0, 10, { minExclusive: true, maxExclusive: true }), { assume: true }).expect(law.matches("s", "^a"), { check: true }).expect(law.in("s", ["a", "b"]), { check: true }),
 };
 
 /**

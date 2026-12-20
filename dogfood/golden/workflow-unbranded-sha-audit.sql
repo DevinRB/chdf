@@ -5,7 +5,7 @@
 --   scan(chdf, runs)
 --     .filter(status.eq('completed':String))
 --     .filter(created_at.startOfQuarter(tz: 'UTC').ge(20454:Date32).and(created_at.plus(length: 1d).gt(1767225600:DateTime('UTC'))))
---     .withRoles({ identifiers: [['head_sha', { scheme: 'git_sha' }]] })
+--     .withRoles(identifiers: [['head_sha', { scheme: 'git_sha' }]])
 --     .assign(head_sha_raw: head_sha.unbrand())
 --     .join(scan(chdf, pulls).select(number: number, head_sha: head_sha).rename(head_sha: head_sha_raw), on: ['head_sha_raw'], expect: 'm:1')
 --     .select(id: id, number: number, workflow: workflow, head_sha_raw: head_sha_raw, created_at: created_at)

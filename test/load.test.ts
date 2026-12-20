@@ -529,6 +529,11 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   isNull: [{ from: "nb", nest: (e) => e.isNull() }, { from: "nb", nest: (e) => e.isNull().isIn([]) }],
   notNull: [{ from: "nb", nest: (e) => e.notNull() }],
   fillNull: [{ from: "nf", nest: (e, r) => e.fillNull(r.nf) }, { from: "nf", nest: (e) => e.fillNull(0).nanToNull() }, argument("nf", (e, r) => r.nf.fillNull(e))],
+  nullIf: [{ from: "nf", nest: (e, r) => e.nullIf(r.nf) }, argument("nf", (e, r) => r.nf.nullIf(e))],
+  mapValues: [
+    { from: "s", nest: (e) => e.mapValues({ a: "b", b: "a" }, "c") },
+    argument("s", (e, r) => r.s.mapValues({ a: e, b: "b" }, "c")),
+  ],
   coalesce: [{ from: "nf", nest: (e, r) => e.coalesce(r.nf, 0).nanToNull() }, argument("nf", (e, r) => r.nf.coalesce(e, r.nf))],
   nanToNull: [{ from: "nf", nest: (e) => e.nanToNull().fillNull(0) }],
   // A test of a number is a Bool, which a cast brings back to a number.
@@ -537,7 +542,18 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
   gt: [{ from: "f", nest: (e, r) => e.gt(r.f).cast(t.Float64) }, argument("f", (e, r) => r.f.gt(e).cast(t.Float64))],
   le: [{ from: "f", nest: (e, r) => e.le(r.f).cast(t.Float64) }, argument("f", (e, r) => r.f.le(e).cast(t.Float64))],
   lt: [{ from: "f", nest: (e, r) => e.lt(r.f).cast(t.Float64) }, argument("f", (e, r) => r.f.lt(e).cast(t.Float64))],
-  between: [{ from: "f", nest: (e) => e.between(0, 1).cast(t.Float64) }],
+  between: [
+    { from: "f", nest: (e) => e.between(0, 1).cast(t.Float64) },
+    argument("f", (e, r) => r.f.between(e, r.f).cast(t.Float64)),
+    argument("f", (e, r) => r.f.between(r.f, e).cast(t.Float64)),
+  ],
+  clamp: [
+    { from: "f", nest: (e, r) => e.clamp(r.f, r.f) },
+    { from: "nf", nest: (e, r) => e.clamp(r.nf, r.nf) },
+    argument("f", (e, r) => r.f.clamp(e, r.f)),
+    argument("f", (e, r) => r.f.clamp(r.f, e)),
+    argument("nf", (e, r) => r.nf.clamp(e, r.nf)),
+  ],
   greatest: [
     { from: "f", nest: (e, r) => e.greatest(r.f) },
     { from: "nf", nest: (e, r) => e.greatest(r.nf) },
@@ -575,11 +591,19 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
     { from: "s", nest: (e) => e.str.lower() },
     { from: "s", nest: (e) => e.str.slice(1, 3) },
     { from: "s", nest: (e) => e.str.concat("-") },
-    { from: "s", nest: (e) => e.str.replace("a", "b").str.trim().str.padLeft(5, "0") },
+    { from: "s", nest: (e) => e.str.replace("a", "b").str.replaceOne("b", "c").str.trim().str.padLeft(5, "0") },
   ],
   bytes: [{ from: "s", nest: (e) => e.bytes.slice(1, 3) }],
   unbrand: [{ from: "s", nest: (e) => e.unbrand() }],
-  arr: [{ from: "a", nest: (e) => e.arr.map((x: any) => x.add(1)) }, { from: "a", nest: (e) => e.arr.filter((x: any) => x.gt(1)) }, { from: "a", nest: (e) => e.arr.distinct() }, { from: "a", nest: (e) => e.arr.sort() }],
+  arr: [
+    { from: "a", nest: (e) => e.arr.map((x: any) => x.add(1)) },
+    { from: "a", nest: (e) => e.arr.filter((x: any) => x.gt(1)) },
+    { from: "a", nest: (e) => e.arr.distinct() },
+    { from: "a", nest: (e) => e.arr.sort() },
+    { from: "a", nest: (e) => e.arr.sort({ dir: "desc" }) },
+    { from: "a", nest: (e) => e.arr.reverse() },
+    { from: "a", nest: (e) => e.arr.slice(1, 2) },
+  ],
   jsonPath: [{ from: "s", nest: (e) => e.jsonPath("a", t.String) }],
   // Windows over windows.
   shift: [{ from: "f", nest: (e) => e.shift(1) }],
@@ -591,9 +615,8 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
  * masked, a fallback guarded): each has a recipe on the argument side as well, or the reason it cannot. The guide's data does not say
  * which operators these are, so they are named here, and checked against its names.
  */
-const TAKES_EXPRESSION = ["add", "sub", "mul", "div", "mod", "floordiv", "pow", "and", "or", "eq", "ne", "ge", "gt", "le", "lt", "fillNull", "coalesce", "between", "greatest", "least", "inRange", "addMonths", "addDays", "addYears", "addWeeks"] as const;
+const TAKES_EXPRESSION = ["add", "sub", "mul", "div", "mod", "floordiv", "pow", "and", "or", "eq", "ne", "ge", "gt", "le", "lt", "fillNull", "nullIf", "mapValues", "coalesce", "between", "clamp", "greatest", "least", "inRange", "addMonths", "addDays", "addYears", "addWeeks"] as const;
 const ARGUMENT_NOT_NESTED: Readonly<Record<string, string>> = {
-  between: "its bounds are literals or parameters, never an expression",
   inRange: "an expression bound is a date or a time, and the result is a Bool, which no operator turns back into either",
 };
 /** Operators that cannot take their own result, or reach it through another operator that compiles or is specified, and why. */
@@ -604,7 +627,11 @@ const NOT_NESTED: Readonly<Record<string, string>> = {
   is: "a Bool, which no operator turns back into an Enum",
   values: "the labels of an Enum, constants that take no argument",
   at: "a map's value, and a value of a map is no map: `map.at(k).at(k)` needs a map of maps, which no operator builds",
+  map: "map accessors return values, arrays, booleans, or counts; no operator constructs a Map",
   tupleAt: "a tuple element is not a tuple unless the tuple itself nests tuples",
+  tupleField: "a named tuple field is not a tuple unless the tuple itself nests tuples",
+  jsonHas: "a Bool, which no operator turns back into JSON",
+  jsonKeys: "an Array(String), which no operator turns back into JSON",
   keys: "an array of a map's keys, and an array has no keys",
   asc: "a sort key spec for sortBy/orderBy, not an expression",
   desc: "a sort key spec for sortBy/orderBy, not an expression",

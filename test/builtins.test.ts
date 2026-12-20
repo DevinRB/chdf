@@ -44,14 +44,17 @@ const CASES: Record<Builtin, BuiltinCase> = {
   "str.startsWith": { build: (r) => r.s.str.startsWith("a"), keyCol: "s", expectedKeyEffect: "prefix", refSupported: true },
   "str.endsWith": { build: (r) => r.s.str.endsWith("a"), keyCol: "s", expectedKeyEffect: "wrapped", refSupported: true },
   "str.like": { build: (r) => r.s.str.like("a%"), keyCol: "s", expectedKeyEffect: "wrapped", refSupported: true },
+  "str.ilike": { build: (r) => r.s.str.ilike("A%"), keyCol: "s", expectedKeyEffect: "wrapped", refSupported: true },
   "str.concat": { build: (r) => r.s.str.concat("-", r.s2), refSupported: true },
   "str.replace": { build: (r) => r.s.str.replace("a", "z"), refSupported: true },
+  "str.replaceOne": { build: (r) => r.s.str.replaceOne("a", "z"), refSupported: true },
   "str.trim": { build: (r) => r.s.str.trim(), refSupported: true },
   "str.trimLeft": { build: (r) => r.s.str.trimLeft(), refSupported: true },
   "str.trimRight": { build: (r) => r.s.str.trimRight(), refSupported: true },
   "str.split": { build: (r) => r.s.str.split(","), refSupported: true },
   "str.match": { build: (r) => r.s.str.match("^a"), keyCol: "s", expectedKeyEffect: "wrapped", refSupported: true },
   "str.extract": { build: (r) => r.s.str.extract("(a)"), refSupported: true },
+  "str.extractAll": { build: (r) => r.s.str.extractAll("([a-z])"), refSupported: true },
   "str.replaceRegex": { build: (r) => r.s.str.replaceRegex("[^a-z]", ""), refSupported: true },
   "str.padLeft": { build: (r) => r.s.str.padLeft(4, "0"), refSupported: true },
   "str.padRight": { build: (r) => r.s.str.padRight(4, "_"), refSupported: true },
@@ -83,8 +86,20 @@ const CASES: Record<Builtin, BuiltinCase> = {
   "arr.sort": { build: (r) => r.arr.arr.sort(), refSupported: true },
   "arr.flatten": { build: (r) => r.arr2.arr.flatten(), refSupported: true },
   "arr.sum": { build: (r) => r.arr.arr.sum(), refSupported: true },
+  "arr.join": { build: (r) => r.arrStr.arr.join(","), refSupported: true },
+  "arr.reverse": { build: (r) => r.arr.arr.reverse(), refSupported: true },
+  "arr.slice": { build: (r) => r.arr.arr.slice(1, 2), refSupported: true },
+  "arr.indexOf": { build: (r) => r.arr.arr.indexOf(2), refSupported: true },
+  "arr.min": { build: (r) => r.arr.arr.min(), refSupported: true },
+  "arr.max": { build: (r) => r.arr.arr.max(), refSupported: true },
+  "map.values": { build: (r) => r.mp.map.values(), refSupported: true },
+  "map.contains": { build: (r) => r.mp.map.contains("a"), refSupported: true },
+  "map.len": { build: (r) => r.mp.map.len(), refSupported: true },
   jsonPath: { build: (r) => r.j.jsonPath("k", t.Int64), refSupported: false },
+  jsonHas: { build: (r) => r.j.jsonHas("k"), refSupported: true },
+  jsonKeys: { build: (r) => r.j.jsonKeys(), refSupported: true },
   tupleAt: { build: (r) => r.tup.tupleAt(1), refSupported: false },
+  tupleField: { build: (r) => r.tup.tupleField("a"), refSupported: true },
   keys: { build: (r) => r.mp.keys(), refSupported: true },
   plus: { build: (r) => r.ts.plus("1h"), keyCol: "ts", expectedKeyEffect: "monotonic", refSupported: true },
   minus: { build: (r) => r.ts.minus("1h"), keyCol: "ts", expectedKeyEffect: "monotonic", refSupported: true },
@@ -114,6 +129,8 @@ const CASES: Record<Builtin, BuiltinCase> = {
   coalesce: { build: (r) => r.x.coalesce(1.5, 0), refSupported: true },
   greatest: { build: (r) => r.x.greatest(1.5, 0), refSupported: true },
   least: { build: (r) => r.x.least(1.5, 0), refSupported: true },
+  nullIf: { build: (r) => r.x.nullIf(0), refSupported: true },
+  clamp: { build: (r) => r.x.clamp(0, 1), refSupported: true },
   unbrand: { build: (r) => r.s.unbrand(), keyCol: "s", expectedKeyEffect: "monotonic", refSupported: true },
 };
 
@@ -137,9 +154,10 @@ const schema = {
   n: t.Int64,
   x: t.Float64,
   arr: t.Array(t.Int64),
+  arrStr: t.Array(t.String),
   arr2: t.Array(t.Array(t.Int64)),
   j: t.String,
-  tup: t.Tuple(t.Int64, t.String),
+  tup: t.Tuple({ a: t.Int64, b: t.String }),
   mp: t.Map(t.String, t.Int64),
 };
 
@@ -256,7 +274,7 @@ test("L8, L11, L13, L15 [fixture]: every built-in compiles through expr, canonic
   }
 });
 
-test("L5, S19 [fixture]: every built-in matches its registry local support in toLocal() (all 79 supported)", () => {
+test("L5, S19 [fixture]: every built-in matches its registry local support in toLocal() (all 96 supported)", () => {
   const registry = buildBuiltinRegistry();
   const tbl = fromRows(
     [
@@ -269,6 +287,7 @@ test("L5, S19 [fixture]: every built-in matches its registry local support in to
         n: 2n,
         x: 0.5,
         arr: [3n, 1n, 2n],
+        arrStr: ["x", "y"],
         arr2: [[1n, 2n], [3n]],
         j: '{"k":42}',
         tup: [7n, "ok"],
@@ -325,11 +344,11 @@ test("L5, S19 [fixture]: every built-in matches its registry local support in to
       );
     }
   }
-  assert.equal(supportedCount, 79);
+  assert.equal(supportedCount, 96);
   assert.equal(unsupportedCount, 0);
 });
 
-test("L3, S3 [fixture]: reference interpreter handles all 77 modeled built-ins and cleanly refuses jsonPath/tupleAt", () => {
+test("L3, S3 [fixture]: reference interpreter handles all 94 modeled built-ins and cleanly refuses jsonPath/tupleAt", () => {
   const registry = buildBuiltinRegistry();
   const modeledCols = [
     { name: "s", type: "String" },
@@ -340,6 +359,7 @@ test("L3, S3 [fixture]: reference interpreter handles all 77 modeled built-ins a
     { name: "n", type: "Int64" },
     { name: "x", type: "Float64" },
     { name: "arr", type: "Array(Int64)" },
+    { name: "arrStr", type: "Array(String)" },
     { name: "arr2", type: "Array(Array(Int64))" },
     { name: "j", type: "String" },
     { name: "mp", type: "Map(String, Int64)" },
@@ -353,6 +373,7 @@ test("L3, S3 [fixture]: reference interpreter handles all 77 modeled built-ins a
     "2",
     "0.5",
     '["3","1","2"]',
+    '["x","y"]',
     '[["1","2"],["3"]]',
     '{"k":42}',
     '[["a","1"]]',
@@ -366,6 +387,7 @@ test("L3, S3 [fixture]: reference interpreter handles all 77 modeled built-ins a
     n: schema.n,
     x: schema.x,
     arr: schema.arr,
+    arrStr: schema.arrStr,
     arr2: schema.arr2,
     j: schema.j,
     mp: schema.mp,
@@ -373,14 +395,14 @@ test("L3, S3 [fixture]: reference interpreter handles all 77 modeled built-ins a
   const tupFrame = tableRef("db", "tbl_tup", { tup: schema.tup });
   const tables = new Map([
     ["db.tbl", { columns: modeledCols, rows: [modeledRow] }],
-    ["db.tbl_tup", { columns: [{ name: "tup", type: "Tuple(Int64, String)" }], rows: [['["7","ok"]']] }],
+    ["db.tbl_tup", { columns: [{ name: "tup", type: "Tuple(a Int64, b String)" }], rows: [['["7","ok"]']] }],
   ]);
 
   let refSupported = 0;
   let refUnsupported = 0;
   for (const name of Object.keys(registry) as Builtin[]) {
     const tc = CASES[name];
-    const targetFrame = name === "tupleAt" ? (tupFrame as unknown as typeof modeledFrame) : modeledFrame;
+    const targetFrame = name === "tupleAt" || name === "tupleField" ? (tupFrame as unknown as typeof modeledFrame) : modeledFrame;
     const plan = JSON.parse(canonicalize(targetFrame.assign((r) => ({ out: tc.build(r) })).toIR())) as Plan;
     if (tc.refSupported) {
       refSupported++;
@@ -392,7 +414,7 @@ test("L3, S3 [fixture]: reference interpreter handles all 77 modeled built-ins a
       assert.throws(() => interpret(plan, tables), /does not (?:know|model)/, `${name} expected reference interpreter refusal`);
     }
   }
-  assert.equal(refSupported, 77);
+  assert.equal(refSupported, 94);
   assert.equal(refUnsupported, 2);
 });
 

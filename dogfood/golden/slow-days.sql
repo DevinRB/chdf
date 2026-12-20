@@ -4,7 +4,7 @@
 --   chdf 0.5.0
 --   scan(chdf, runs)
 --     .filter(status.eq('completed':String))
---     .assign(mean_s: duration_s.mean().window({ by: [workflow], kind: 'over', support: 'joint' }))
+--     .assign(mean_s: duration_s.mean().over(by: [workflow]))
 --     .filter(duration_s.gt(mean_s.mul(2:Float64)))
 --     .select(workflow: workflow, created_at: created_at, duration_s: duration_s)
 -- plan d17d1e512bd252ddfbfba42991c4c3ad
