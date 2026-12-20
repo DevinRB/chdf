@@ -110,7 +110,7 @@ export function peelTemporal(node: Node, allowCast?: (fromCol: string, castsOute
       const rhs = peelColTemporal(node.rhs, allowCast);
       return lhs === node.lhs && rhs === node.rhs ? node : { ...node, lhs, rhs };
     }
-  } else if (node.kind === "in") {
+  } else if (node.kind === "in" || node.kind === "inSubquery") {
     const arg = peelColTemporal(node.arg, allowCast);
     return arg === node.arg ? node : { ...node, arg };
   }

@@ -6,23 +6,23 @@ Measured bundle-size and type-check cost budgets for chdf. This file is the sing
 
 | Budget | Pinned | Margin | What it is |
 | :-- | --: | --: | :-- |
-| `core.gzip` | 337 585 B | 10 % | Full `chdf` entry point (all core + folded exports and auto-registered `ArrowStream` + LZ4 codec), bundled and minified with esbuild, gzipped; pure folded modules (`model`, `local`, `source`, `ts`, `exact`) remain tree-shakeable when unused (decision 0097) |
-| `core.typical.gzip` | 253 006 B | 10 % | Realistic tree-shaken app import (`export { tableRef, connect, t, fn, aggFn, count } from "./src/index.ts"`), bundled and minified with esbuild, gzipped; drops unused folded helpers (`model`, `local`, `source`, `ts`, `exact`) while retaining auto-registered `ArrowStream` (decision 0145) |
+| `core.gzip` | 340 419 B | 10 % | Full `chdf` entry point (all core + folded exports and auto-registered `ArrowStream` + LZ4 codec), bundled and minified with esbuild, gzipped; pure folded modules (`model`, `local`, `source`, `ts`, `exact`) remain tree-shakeable when unused (decision 0097) |
+| `core.typical.gzip` | 254 917 B | 10 % | Realistic tree-shaken app import (`export { tableRef, connect, t, fn, aggFn, count } from "./src/index.ts"`), bundled and minified with esbuild, gzipped; drops unused folded helpers (`model`, `local`, `source`, `ts`, `exact`) while retaining auto-registered `ArrowStream` (decision 0145) |
 | `core.gzip.max` | 512 000 B | ceiling | Core bundle ceiling (spec §3.2), raised from 30 000 B via decisions 0032 (40 KB), 0043 (60 KB), 0056 (75 KB), 0074 (100 KB), 0084 (130 KB), 0095 (256 KB), finalized in decision 0105 (E11), and raised to 512 KB in decision 0145 (keeping `toLocal`/`model`/`source` in core without breaking subpath splits) |
-| `guide.gzip` | 35 602 B | 10 % | Full `chdf/guide` entry point (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs` and its seven data files including `docs.json`), bundled and gzipped; tracked separately from `core.gzip` (decisions 0022, 0100, 0112) |
+| `guide.gzip` | 35 975 B | 10 % | Full `chdf/guide` entry point (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs` and its seven data files including `docs.json`), bundled and gzipped; tracked separately from `core.gzip` (decisions 0022, 0100, 0112) |
 | `guide.gzip.max` | 64 000 B | ceiling | Hard ceiling on standalone `chdf/guide` gzip size so `chdf guide` remains complete in a single AI context read (O-19, raised from 35 KB in decision 0162; previously set in decision 0112) |
 | `arrow.gzip` | 38 683 B | 10 % | Standalone `chdf/arrow` entry point (Flechette codec, framing checks, batched UTF-8 strings, LZ4 Frame decompression), bundled and gzipped; auto-registered by `chdf` and retained standalone so `chdf/sealed` apps can opt in without pulling the compiler (decisions 0011, 0029, 0078, 0097) |
 | `sealed.gzip` | 45 406 B | 10 % | Full `chdf/sealed` compiler-free, Arrow-free, Node-free runtime (`verifyManifest`, `bindSealedParams`, `createEndpointTransport`, `createSealedClient`, `createSealedHandler`), bundled and gzipped; imports zero compiler, Arrow/Flechette, or `node:*` code (decisions 0083, 0097, 0135) |
-| `packs.qf.gzip` | 58 239 B | 10 % | Full `@chdf/chdf/packs/qf` quantitative finance domain pack, bundled and gzipped (`/* @__PURE__ */`-annotated for subpath tree-shaking, decision 0144) |
-| `packs.qf.single.gzip` | 25 879 B | 10 % | Single-function tree-shaken import (`export { sharpe } from "./src/packs/qf.ts"`), bundled and gzipped to guard pack `@__PURE__` annotations against tree-shaking regressions (decision 0144) |
+| `packs.qf.gzip` | 62 953 B | 10 % | Full `@chdf/chdf/packs/qf` quantitative finance domain pack, bundled and gzipped (`/* @__PURE__ */`-annotated for subpath tree-shaking, decision 0144) |
+| `packs.qf.single.gzip` | 26 616 B | 10 % | Single-function tree-shaken import (`export { sharpe } from "./src/packs/qf.ts"`), bundled and gzipped to guard pack `@__PURE__` annotations against tree-shaking regressions (decision 0144) |
 | `packs.qf.single.gzip.max` | 40 000 B | ceiling | Hard ceiling on single-function `packs/qf` (`sharpe`) tree-shaken gzip size (raised from 25 KB in decision 0162; previously set in decision 0144) |
-| `packs.macro.gzip` | 35 413 B | 10 % | Full `@chdf/chdf/packs/macro` macroeconomic & sovereign rates pack, bundled and gzipped (decision 0144) |
-| `packs.futures.gzip` | 33 595 B | 10 % | Full `@chdf/chdf/packs/futures` futures & commodities curve pack, bundled and gzipped (decision 0144) |
-| `packs.otel.gzip` | 32 139 B | 10 % | Full `@chdf/chdf/packs/otel` OpenTelemetry traces & logs pack, bundled and gzipped (decision 0144) |
-| `packs.analytics.gzip` | 36 763 B | 10 % | Full `@chdf/chdf/packs/analytics` product analytics & experimentation pack, bundled and gzipped (decision 0144) |
-| `packs.genai.gzip` | 34 710 B | 10 % | Full `@chdf/chdf/packs/genai` GenAI telemetry & cost attribution pack, bundled and gzipped (decision 0144) |
-| `packs.ops.gzip` | 33 014 B | 10 % | Full `@chdf/chdf/packs/ops` ClickHouse observability & operations pack, bundled and gzipped (decision 0144) |
-| `types.current.instantiations` | 371 329 | 5 % | TypeScript 7.0 type instantiations (single-threaded checker) for the wide-catalog program against the contracts |
+| `packs.macro.gzip` | 37 618 B | 10 % | Full `@chdf/chdf/packs/macro` macroeconomic & sovereign rates pack, bundled and gzipped (decision 0144) |
+| `packs.futures.gzip` | 34 764 B | 10 % | Full `@chdf/chdf/packs/futures` futures & commodities curve pack, bundled and gzipped (decision 0144) |
+| `packs.otel.gzip` | 33 120 B | 10 % | Full `@chdf/chdf/packs/otel` OpenTelemetry traces & logs pack, bundled and gzipped (decision 0144) |
+| `packs.analytics.gzip` | 37 354 B | 10 % | Full `@chdf/chdf/packs/analytics` product analytics & experimentation pack, bundled and gzipped (decision 0144) |
+| `packs.genai.gzip` | 35 445 B | 10 % | Full `@chdf/chdf/packs/genai` GenAI telemetry & cost attribution pack, bundled and gzipped (decision 0144) |
+| `packs.ops.gzip` | 34 644 B | 10 % | Full `@chdf/chdf/packs/ops` ClickHouse observability & operations pack, bundled and gzipped (decision 0144) |
+| `types.current.instantiations` | 430 443 | 5 % | TypeScript 7.0 type instantiations (single-threaded checker) for the wide-catalog program against the contracts |
 | `types.current.seconds.max` | 60 s | ceiling | Maximum check time for the wide-catalog program on TypeScript 7.0 (~0.6 s idle, up to 12.1 s under heavy machine load) |
 
 **The wide-catalog program** consists of three files generated by `tools/widecatalog.ts` and checked together: a 1,600-column table with five chains (filtered resample, left join, as-of join, grouped aggregate, and drop/rename/select); a catalog of 300 tables × 40 columns (matching `chdf pull` output) with three chains; and five columns suggesting 200 values each.
@@ -32,7 +32,7 @@ Measured bundle-size and type-check cost budgets for chdf. This file is the sing
 - Rows with a percentage margin track measurements. The gate fails if a value exceeds `pinned × (1 + margin)` (a regression) or drops below `pinned × (1 - margin)` (a stale pin that could mask a future regression). Update pins intentionally with `npm run budgets -- --pin` and explain the change in the PR description.
 - Rows marked `ceiling` are hard upper limits. `--pin` never modifies them; changing a ceiling requires a decision record.
 - Byte sizes and type-instantiation counts are deterministic across runs and across Node 22 and 24; their margins simply avoid re-pinning on minor edits. Wall-clock check times vary substantially on shared machines (1.3–2.3 s across seven runs on the same VM, and up to 12.1 s at load average 20 on four cores where an earlier 8 s limit flaked), so seconds are bounded only by a high ceiling (100× the idle time) to catch non-terminating checks while instantiation count guards type-check cost.
-- All 476 specified contract members are now implemented (`dogfood/golden/surface.txt`). Changes within the margin pass automatically; larger intentional additions require a re-pin visible in the PR diff.
+- All 481 specified contract members are now implemented (`dogfood/golden/surface.txt`). Changes within the margin pass automatically; larger intentional additions require a re-pin visible in the PR diff.
 - Two pull requests that each grow a bundle within the margin can pass independently and exceed it once both merge. Resolve that with a follow-up PR that re-pins (decision 0010).
 
 ## Measured, for reference

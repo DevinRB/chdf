@@ -833,7 +833,7 @@ export function signaturesTable(contracts: string, pkgText: string, surfaceText:
   }
 
   // Expression operators, reductions & window scopes (non-namespace members).
-  const opFaces = ["CoreOps", "OrderOps", "SortOps", "NumericOps", "FloatOps", "BoolOps", "CommonKernels", "OrderKernels", "NumericKernels", "BoolKernels", "AggOps"];
+  const opFaces = ["CoreOps", "OrderOps", "SortOps", "NumericOps", "FloatOps", "BoolOps", "CommonKernels", "OrderKernels", "NumericKernels", "BoolKernels", "StringKernels", "AggOps"];
   const operators: Record<string, string> = {};
   for (const faceName of opFaces) {
     const face = faces.get(faceName);

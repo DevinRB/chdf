@@ -164,6 +164,7 @@ import {
   type TTime,
   type TTuple,
   type TypeText,
+  type Val,
   type ViewKind,
   type ViewMeta,
 } from "./contracts";
@@ -2284,9 +2285,22 @@ declare const hSubLocalTable: Table<{ readonly s: ColType<TStr, false> }>;
 const hSubMax = subquery(hTbl.agg((r) => ({ s: r.s.max() })));
 const hSubLim = subquery(hTbl.select("s").limit(1));
 const hSubLocal = subquery(toLocal(hSubLocalTable).select("s").limit(1));
-assert<Equal<typeof hSubMax, Expr<TStr, true>>>();
-assert<Equal<typeof hSubLim, Expr<TStr, true>>>();
-assert<Equal<typeof hSubLocal, Expr<TStr, true>>>();
+assert<Equal<typeof hSubMax, Val<"scalar", TStr, true>>>();
+assert<Equal<typeof hSubLim, Val<"scalar", TStr, true>>>();
+assert<Equal<typeof hSubLocal, Val<"scalar", TStr, true>>>();
+const hSubNum = subquery(hTbl.agg((r) => ({ m: r.f.mean() })));
+const hSubAgg = hTbl.agg((r) => ({
+  d1: r.f.mean().sub(hSubNum),
+  d2: hSubNum.sub(r.f.mean()),
+  d3: r.f.mean().sub(hSubNum.coalesce(0)),
+}));
+assert<Equal<typeof hSubAgg.c.d1, Expr<TFloat, true>>>();
+assert<Equal<typeof hSubAgg.c.d2, Expr<TFloat, true>>>();
+assert<Equal<typeof hSubAgg.c.d3, Expr<TFloat, true>>>();
+hTbl.agg((r) => ({
+  // @ts-expect-error cannot mix row column with agg reduction
+  bad: r.f.mean().sub(r.f),
+}));
 // @ts-expect-error subquery requires a single-column frame
 subquery(hTbl.select("s", "f"));
 

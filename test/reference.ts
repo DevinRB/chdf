@@ -463,6 +463,7 @@ class Machine {
       case "bin": return this.#mentionsOmitted(node.lhs) || this.#mentionsOmitted(node.rhs);
       case "decimalDiv": return this.#mentionsOmitted(node.num) || this.#mentionsOmitted(node.den);
       case "in": return this.#mentionsOmitted(node.arg) || node.values.some((value) => this.#mentionsOmitted(value));
+      case "inSubquery": return this.#mentionsOmitted(node.arg);
       case "case": return node.branches.some(([c, v]) => this.#mentionsOmitted(c) || this.#mentionsOmitted(v)) || (node.otherwise !== null && this.#mentionsOmitted(node.otherwise));
       case "at": return this.#mentionsOmitted(node.base) || this.#mentionsOmitted(node.key);
       case "dictGet": return node.keys.some((k) => this.#mentionsOmitted(k)) || (node.default !== undefined && this.#mentionsOmitted(node.default));
@@ -483,6 +484,7 @@ class Machine {
       case "bin": return this.#loose(node.lhs, cols) || this.#loose(node.rhs, cols);
       case "decimalDiv": return this.#loose(node.num, cols) || this.#loose(node.den, cols);
       case "in": return this.#loose(node.arg, cols);
+      case "inSubquery": return this.#loose(node.arg, cols);
       case "case": return node.branches.some(([c, v]) => this.#loose(c, cols) || this.#loose(v, cols)) || (node.otherwise !== null && this.#loose(node.otherwise, cols));
       case "at": return this.#loose(node.base, cols) || this.#loose(node.key, cols);
       case "dictGet": return node.keys.some((k) => this.#loose(k, cols)) || (node.default !== undefined && this.#loose(node.default, cols));
@@ -503,6 +505,7 @@ class Machine {
       case "bin": return this.#fastMath(node.lhs, cols) || this.#fastMath(node.rhs, cols);
       case "decimalDiv": return this.#fastMath(node.num, cols) || this.#fastMath(node.den, cols);
       case "in": return this.#fastMath(node.arg, cols);
+      case "inSubquery": return this.#fastMath(node.arg, cols);
       case "case": return node.branches.some(([c, v]) => this.#fastMath(c, cols) || this.#fastMath(v, cols)) || (node.otherwise !== null && this.#fastMath(node.otherwise, cols));
       case "at": return this.#fastMath(node.base, cols) || this.#fastMath(node.key, cols);
       case "dictGet": return node.keys.some((k) => this.#fastMath(k, cols)) || (node.default !== undefined && this.#fastMath(node.default, cols));
@@ -779,6 +782,41 @@ class Machine {
           reduced: col.reduced === true,
           approx: col.approx === true,
           at: () => value,
+        };
+      }
+      case "inSubquery": {
+        const arg = this.prepare(node.arg, cols);
+        const prevSides = this.#sides;
+        const prevRelation = this.#relation;
+        const savedVars = [...this.#vars.entries()];
+        this.#sides = undefined;
+        this.#relation = null;
+        this.#vars.clear();
+        let rel: Rel;
+        try {
+          rel = this.run(node.plan);
+        } finally {
+          this.#sides = prevSides;
+          this.#relation = prevRelation;
+          this.#vars.clear();
+          for (const [k, v] of savedVars) this.#vars.set(k, v);
+        }
+        if (rel.cols.length !== 1) return refuse(`isIn(frame) subquery with ${rel.cols.length} columns`);
+        const col = rel.cols[0]!;
+        if (col.ty.kind === "array" || col.ty.kind === "map") {
+          return refuse(`isIn(frame) over ${col.ty.text}`);
+        }
+        const itemTy = orNull(col.ty, false);
+        const items = rel.rows.map((r) => r[0]!).filter((v) => v !== null && !(typeof v === "number" && Number.isNaN(v)));
+        return {
+          ty: orNull(BOOL, arg.ty.nullable),
+          reduced: arg.reduced === true,
+          at: (row, group) => {
+            const v = arg.at(row, group);
+            if (v === null) return null;
+            if (typeof v === "number" && Number.isNaN(v)) return false;
+            return items.some((x) => this.#compare(v, arg.ty, x, itemTy, false) === 0);
+          },
         };
       }
       case "builtin": return this.#builtin(node, cols);
@@ -2583,6 +2621,74 @@ class Machine {
             if (!best) return ty.kind === "array" || ty.kind === "map" ? [] : null;
             if (tiedDiff) this.indeterminate.add("order-ties");
             return best.val;
+          },
+        };
+      }
+      case "groupArray": case "groupUniqArray": {
+        if (node.kernel === "groupUniqArray" && node.distinct) return refuse("groupUniqArray with distinct, which does not compile (spec §5.3)");
+        const uniq = node.kernel === "groupUniqArray" || node.distinct;
+        const itemTy = orNull(ty, false);
+        const arrTy = arrayTy(itemTy);
+        return {
+          ty: arrTy,
+          at: (_, group) => {
+            const rows = matching(group);
+            const seen = uniq ? new Set<string>() : undefined;
+            const out: Value[] = [];
+            for (const row of rows) {
+              const v = arg.at(row, null);
+              if (v === null) continue;
+              if (seen) {
+                const k = this.#identity(v);
+                if (seen.has(k)) continue;
+                seen.add(k);
+              }
+              out.push(ty.kind === "float" && Object.is(v, -0) ? 0 : v);
+            }
+            return out;
+          },
+        };
+      }
+      case "stringAgg": {
+        const sep = node.options.sep ?? "";
+        return {
+          ty: orNull(parseType("String"), true),
+          at: (_, group) => {
+            const rows = matching(group);
+            const seen = node.distinct ? new Set<string>() : undefined;
+            const out: string[] = [];
+            for (const row of rows) {
+              const v = arg.at(row, null);
+              if (v === null) continue;
+              const s = String(v);
+              if (seen) {
+                if (seen.has(s)) continue;
+                seen.add(s);
+              }
+              out.push(s);
+            }
+            return out.length === 0 ? null : out.join(sep);
+          },
+        };
+      }
+      case "any": case "anyLast": {
+        if (node.distinct) return refuse(`${node.kernel} with distinct, which does not compile (spec §5.3)`);
+        return {
+          ty: ty.kind === "array" || ty.kind === "map" ? ty : orNull(ty),
+          at: (_, group) => {
+            const rows = matching(group);
+            if (node.kernel === "any") {
+              for (const row of rows) {
+                const v = arg.at(row, null);
+                if (v !== null) return v;
+              }
+            } else {
+              for (let i = rows.length - 1; i >= 0; i--) {
+                const v = arg.at(rows[i]!, null);
+                if (v !== null) return v;
+              }
+            }
+            return ty.kind === "array" || ty.kind === "map" ? [] : null;
           },
         };
       }

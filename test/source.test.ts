@@ -634,3 +634,25 @@ test("§5.4, §8.1 [fixture]: unbrand() round-trips through toSource, spec/sourc
   assert.equal(roundTrip(q.toIR(), SAFE), undefined);
   assert.equal(toSource(parseSource(src, SAFE)), src);
 });
+
+test("L11 [fixture]: toSource/parseSource and spec/source.ebnf round-trip groupArray, groupUniqArray, stringAgg, any, anyLast, and isIn(frame) (§5.1, §5.3, #531)", () => {
+  const items = tableRef("market", "items_src_531", { grp: t.String, tag: t.Nullable(t.String), flag: t.Bool });
+  const allowed = tableRef("market", "allowed_src_531", { grp: t.String });
+  const q = items
+    .filter((r) => r.grp.isIn(allowed.select("grp")).or(r.flag.eq(true)))
+    .groupBy("grp")
+    .agg((r) => ({
+      ga: r.tag.groupArray().where(r.flag),
+      gua: r.tag.groupUniqArray(),
+      sa: r.tag.stringAgg(",").distinct(),
+      a1: r.tag.any(),
+      a2: r.tag.anyLast(),
+    }));
+  const src = toSource(q.toIR());
+  for (const needle of [".isIn(scan(market, allowed_src_531)", ".groupArray().where(flag)", ".groupUniqArray()", ".stringAgg(sep: ',').distinct()", ".any()", ".anyLast()"]) {
+    assert.ok(src.includes(needle), `${needle} missing from:\n${src}`);
+  }
+  assert.ok(grammarReads(src), `spec/source.ebnf rejected:\n${src}`);
+  assert.equal(roundTrip(q.toIR(), SAFE), undefined);
+  assert.equal(toSource(parseSource(src, SAFE)), src);
+});

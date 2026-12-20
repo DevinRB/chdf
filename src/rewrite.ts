@@ -64,6 +64,10 @@ export function walkExpr(root: Node, visit: (node: { kind?: string; name?: strin
     seen.add(value);
     if (visit(value as { kind?: string; name?: string; side?: string })) return true;
     if ((value as { kind?: unknown }).kind === "subquery") continue;
+    if ((value as { kind?: unknown }).kind === "inSubquery") {
+      todo.push((value as { arg: unknown }).arg);
+      continue;
+    }
     for (const part of Object.values(value)) todo.push(part);
   }
   return false;
@@ -85,7 +89,7 @@ function addCols(root: Node, targets: readonly Set<string>[], side?: "left" | "r
   });
 }
 
-const NON_DROPPABLE = /^(param|relativeTime|window|shift|call|aggCall|raw|as|subquery)$/;
+const NON_DROPPABLE = /^(param|relativeTime|window|shift|call|aggCall|raw|as|subquery|inSubquery)$/;
 const isDroppable = (root: Node, failable: (expr: Node) => boolean, allowAgg = false): boolean =>
   !walkExpr(root, (n) => n.kind !== undefined && (NON_DROPPABLE.test(n.kind) || (!allowAgg && n.kind === "agg"))) && !failable(root);
 
@@ -94,9 +98,15 @@ function renamed(root: Node, names: ReadonlyMap<string, string>): Node {
   const copy = (value: unknown): unknown => {
     if (value === null || typeof value !== "object") return value;
     if (Array.isArray(value)) return Object.freeze(value.map(copy));
-    const node = value as { kind?: string; name?: string };
+    const node = value as { kind?: string; name?: string; arg?: Node };
     if (node.kind === "subquery") return value;
-    const made = Object.freeze(node.kind === "col" && names.has(node.name!) ? { ...node, name: names.get(node.name!)! } : Object.fromEntries(Object.entries(value).map(([key, part]) => [key, copy(part)])));
+    const made = Object.freeze(
+      node.kind === "inSubquery"
+        ? { ...node, arg: copy(node.arg) as Node }
+        : node.kind === "col" && names.has(node.name!)
+          ? { ...node, name: names.get(node.name!)! }
+          : Object.fromEntries(Object.entries(value).map(([key, part]) => [key, copy(part)])),
+    );
     const type = nodeType.get(value as Node);
     if (type) nodeType.set(made as Node, type);
     if (allowedCalls.has(value)) allowedCalls.add(made);

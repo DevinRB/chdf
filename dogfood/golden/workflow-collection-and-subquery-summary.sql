@@ -1,0 +1,20 @@
+-- workflow-collection-and-subquery-summary: For workflows seen on successful runs or pull-request events, what are their collected conclusions, unique events, concatenated event summary, arbitrary sample run id, and mean duration delta vs the overall mean?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, runs)
+--     .filter(status.eq('completed':String))
+--     .filter(workflow.isIn(scan(chdf, runs).filter(status.eq('completed':String)).filter(conclusion.eq('success':String)).select(workflow: workflow)).or(event.eq('pull_request':String)))
+--     .groupBy(workflow: workflow).agg(conclusions: conclusion.groupArray(), uniq_events: event.groupUniqArray(), events_csv: event.stringAgg(sep: ',').distinct(), sample_id: id.any(), sample_last_id: id.anyLast(), delta_vs_global_s: duration_s.mean().sub(subquery(scan(chdf, runs).filter(status.eq('completed':String)).agg(avg_s: duration_s.mean()))))
+--     .sortBy(workflow.asc())
+-- plan ad019df4ec04dec21cc8e3adf9d550d1
+SELECT _chdf_0.`workflow` AS `workflow`, groupArray(_chdf_0.`conclusion`) AS `conclusions`, groupUniqArray(_chdf_0.`event`) AS `uniq_events`, arrayMap(_chdf_x -> if(empty(_chdf_x), CAST(NULL AS Nullable(String)), arrayStringConcat(_chdf_x, {_chdf_p3:String})), [groupUniqArray(_chdf_0.`event`)])[1] AS `events_csv`, anyOrNull(_chdf_0.`id`) AS `sample_id`, anyLastOrNull(_chdf_0.`id`) AS `sample_last_id`, (avgOrNull(toUInt128(_chdf_0.`duration_s`)) - (SELECT avgOrNull(toUInt128(_chdf_2.`duration_s`)) AS `_chdf_a0` FROM `chdf`.`runs` AS _chdf_2 WHERE (_chdf_2.`status` = {_chdf_p0:String}))) AS `delta_vs_global_s` FROM `chdf`.`runs` AS _chdf_0 WHERE (_chdf_0.`status` = {_chdf_p0:String}) AND ((_chdf_0.`workflow` IN (SELECT _chdf_1.`workflow` AS `_chdf_b0` FROM `chdf`.`runs` AS _chdf_1 WHERE (_chdf_1.`status` = {_chdf_p0:String}) AND (_chdf_1.`conclusion` = {_chdf_p1:String}))) OR (_chdf_0.`event` = {_chdf_p2:String})) GROUP BY _chdf_0.`workflow` ORDER BY _chdf_0.`workflow` ASC NULLS LAST
+-- _chdf_p0 String = "completed"
+-- _chdf_p1 String = "success"
+-- _chdf_p2 String = "pull_request"
+-- _chdf_p3 String = ","
+-- on the fixture:
+--   workflow	conclusions	uniq_events	events_csv	sample_id	sample_last_id	delta_vs_global_s
+--   ci	success,success,failure,success,failure,success	pull_request,push	pull_request,push	101	111	4.866666666666667
+--   dependabot-updates	success,success	dynamic	dynamic	108	109	3.700000000000003
+--   dogfood	success,success	schedule	schedule	105	106	-18.299999999999997

@@ -145,6 +145,7 @@ argMaxOrNull
 argMinOrNull
 argMaxOrNullIf
 argMinOrNullIf
+groupUniqArrayIf
 # ClickHouse lowering functions cited in spec/spec.md §5.1, §6.1 (decision 0171).
 toStartOfMonth
 toStartOfYear

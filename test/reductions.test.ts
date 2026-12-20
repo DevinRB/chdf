@@ -17,18 +17,19 @@ test("§5.3 [property]: every cell in reductions.json matches engine SQL executi
   assert.deepEqual(derived.problems, [], `on ${derived.server}`);
   assert.deepEqual(derived.cells.map((cell) => [id(cell), cell.result]), file.cells.map((cell) => [id(cell), cell.result]), `on ${derived.server}: derived cells differ from reductions.json`);
   assert.deepEqual(derived.unknown.map((cell) => [id(cell), cell.waits]), file.unknown.map((cell) => [id(cell), cell.waits]));
-  // All 5 scopes (none, over, cum, roll.rows, roll.time) across all 24 kernels established (#253, #254, #255, #256, #259, #459, #511).
-  assert.equal(file.cells.length, 480);
+  // All 5 scopes (none, over, cum, roll.rows, roll.time) across all 29 kernels (568 established, 12 rolling groupArray/groupUniqArray cells unknown; #531).
+  assert.equal(file.cells.length, 568);
   assert.ok(file.servers.length >= 3, `established on ${file.servers.join(", ")}`);
 });
 
 test("§5.3 [fixture]: pass 1 compiles unscoped reductions where reductions.json is ok and rejects unestablished cells with E-CAPABILITY", () => {
   // An event time and a tie-break, so that first, last and ewm have a total order (S1), which the builder writes into the plan.
-  const table = tableRef(DATABASE, "reductions", { x: t.Nullable(t.Float64), y: t.Float64, k: t.UInt8, ts: t.DateTime64(3, "UTC"), seq: t.UInt64 }).withRoles({ eventTime: "ts", tieBreakSeq: "seq" });
+  const table = tableRef(DATABASE, "reductions", { g: t.String, x: t.Nullable(t.Float64), y: t.Float64, k: t.UInt8, ts: t.DateTime64(3, "UTC"), seq: t.UInt64 }).withRoles({ eventTime: "ts", tieBreakSeq: "seq" });
   const kernel = (name: string, r: any): any => {
     switch (name) {
       case "cov": case "corr": case "wavg": case "argMax": case "argMin": return r.x[name](r.y);
       case "quantile": return r.x.quantile(0.5);
+      case "stringAgg": return r.g.stringAgg(",");
       case "ewm": return r.x.ewm({ halflife: { rows: 2 } });
       case "ntile": return ntile(3);
       case "nthValue": return nthValue(r.x, 2);
@@ -62,5 +63,5 @@ test("§5.3 [fixture]: pass 1 compiles unscoped reductions where reductions.json
     else if (result === "unknown") assert.equal(refused?.code, "E-CAPABILITY", `${cell} is unestablished, but pass 1 ${refused ? `rejected it with ${refused.code}` : "compiled it"}`);
     else assert.equal(refused?.code, (result as { error: string }).error, cell);
   }
-  assert.equal(asked, 96);
+  assert.equal(asked, 116);
 });

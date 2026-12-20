@@ -551,6 +551,26 @@
       "summary": "Value at row minimizing `by`.",
       "example": "r.px.argMin(r.ts)"
     },
+    "groupArray": {
+      "summary": "Collect non-NULL values into an `Array(T)` (returns `[]` on empty input; order is unspecified without an ordered window).",
+      "example": "r.tag.groupArray()"
+    },
+    "groupUniqArray": {
+      "summary": "Collect distinct non-NULL values into an `Array(T)` (returns `[]` on empty input; order is unspecified).",
+      "example": "r.tag.groupUniqArray()"
+    },
+    "any": {
+      "summary": "Pick an arbitrary non-NULL value in the group or window (returns `NULL` on empty input; non-deterministic unless the group has a single distinct value).",
+      "example": "r.region.any()"
+    },
+    "anyLast": {
+      "summary": "Pick an arbitrary last-seen non-NULL value in the group or window (returns `NULL` on empty input; non-deterministic unless ordered or single-valued).",
+      "example": "r.region.anyLast()"
+    },
+    "stringAgg": {
+      "summary": "Concatenate non-NULL string values using `sep` (returns `NULL` on empty or all-NULL input; `\"\"` when only empty strings are present).",
+      "example": "r.tag.stringAgg(\", \")"
+    },
     "shift": {
       "summary": "Read the value `n` rows earlier in the partition (`shift(1)` is previous row; `shift(-1)` looks ahead).",
       "example": "r.close.shift(1, { by: \"symbol\", orderBy: asc(\"date\") })"

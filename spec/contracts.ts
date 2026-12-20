@@ -852,7 +852,12 @@ export type Kernel =
   | "ntile"
   | "percentRank"
   | "cumeDist"
-  | "nthValue";
+  | "nthValue"
+  | "groupArray"
+  | "groupUniqArray"
+  | "stringAgg"
+  | "any"
+  | "anyLast";
 
 /**
  * The closed set of built-in functions (§5.1): chdf's own names, as a user
@@ -978,6 +983,8 @@ export interface KernelOptions {
   readonly halflife?: FixedDuration | { readonly rows: number };
   /** `ntile`, `nthValue`: positive integer bucket count or 1-based position. */
   readonly n?: number;
+  /** `stringAgg`: separator string placed between non-NULL elements. */
+  readonly sep?: string;
   /** `first`, `last`, `ewm`, `rowNumber`, `ntile`, `nthValue`: must be total within the group (L7). `rank`, `denseRank`, `percentRank`, `cumeDist`: rank tie order. */
   readonly orderBy?: readonly SortKey[];
 }
@@ -1128,7 +1135,9 @@ export type ExprNode =
   /** The `sql` template: raw text interleaved with expressions. Always opaque. */
   | { readonly kind: "raw"; readonly parts: readonly (RawSql | ExprNode)[] }
   /** An uncorrelated scalar subquery proved to return at most one row (§5.1). */
-  | { readonly kind: "subquery"; readonly plan: PlanNode };
+  | { readonly kind: "subquery"; readonly plan: PlanNode }
+  /** An uncorrelated single-column semi-subquery membership test (`col.isIn(frame)`, §5.1, decision 0177). */
+  | { readonly kind: "inSubquery"; readonly arg: ExprNode; readonly plan: PlanNode };
 
 export interface Bucket {
   readonly on: ExprNode;
@@ -1698,8 +1707,21 @@ export type AsSchema<T> = T extends Schema ? T : never;
 // 6. Expressions and reductions
 // ============================================================================
 
-/** "row" is a per-row expression. "agg" is a reduction or a composite of reductions. */
-export type Kind = "row" | "agg";
+/** "row" is a per-row expression. "agg" is a reduction or a composite of reductions. "scalar" is an uncorrelated scalar subquery usable beside either (decision 0177). */
+export type Kind = "row" | "agg" | "scalar";
+
+type PeerKindMap = {
+  readonly row: "row" | "scalar";
+  readonly agg: "agg" | "scalar";
+  readonly scalar: Kind;
+};
+type PeerKind<K extends Kind> = "scalar" | PeerKindMap[K];
+type CombineKindMap = {
+  readonly row: { readonly row: "row"; readonly agg: "agg"; readonly scalar: "row" };
+  readonly agg: { readonly row: "agg"; readonly agg: "agg"; readonly scalar: "agg" };
+  readonly scalar: { readonly row: "row"; readonly agg: "agg"; readonly scalar: "scalar" };
+};
+type CombineKind<A extends Kind, B extends Kind> = CombineKindMap[A][B];
 
 /**
  * The part of an expression that verbs look at. Parameters are typed with
@@ -1716,9 +1738,9 @@ export interface InvalidVal<Message extends string = string> {
   readonly error: Message;
 }
 
-export type RowValue = Typed<"row", ValidType, boolean>;
-export type AggValue = Typed<"agg", ValidType, boolean>;
-export type BoolValue = Typed<"row", TBool | TAny, boolean>;
+export type RowValue = Typed<"row" | "scalar", ValidType, boolean>;
+export type AggValue = Typed<"agg" | "scalar", ValidType, boolean>;
+export type BoolValue = Typed<"row" | "scalar", TBool | TAny, boolean>;
 
 /** A column named by string, or any row expression. Names are checked at compile (`E-NAME`). */
 export type ColumnRef = string | RowValue;
@@ -1814,19 +1836,20 @@ type AllNull<P extends readonly unknown[]> =
 export interface CoreOps<K extends Kind, T extends ValidType, N extends boolean> extends Typed<K, T, N> {
   /** Equality comparison (`=`); checks closed Enum domains at compile time. */
   eq(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
-  eq<N2 extends boolean>(other: Typed<K, Peer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  eq<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, Peer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Inequality comparison (`!=`). */
   ne(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
-  ne<N2 extends boolean>(other: Typed<K, Peer<T>, N2>): Val<K, TBool, Or<N, N2>>;
-  /** Membership test (`IN`). A placeholder here stands for a list: a multi-select control. */
+  ne<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, Peer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
+  /** Membership test (`IN`). A placeholder here stands for a list: a multi-select control. A single-column frame emits a semi-subquery over its non-NULL values (decision 0177). */
   isIn(values: readonly Lit<T>[] | Placeholder<string>): Val<K, TBool, N>;
+  isIn<S extends Schema>(frame: SingleColFrame<S>): Val<K, TBool, N>;
   /** Tests NULL only. NaN is a value (S3). */
   isNull(): Val<K, TBool, false>;
   /** True when the value is not SQL NULL. */
   notNull(): Val<K, TBool, false>;
   /** Replaces SQL NULL with a fallback literal or expression. */
   fillNull(value: Lit<T>): Val<K, T, false>;
-  fillNull<N2 extends boolean>(value: Typed<K, T, N2>): Val<K, T, N2>;
+  fillNull<K2 extends PeerKind<K>, N2 extends boolean>(value: Typed<K2, T, N2>): Val<CombineKind<K, K2>, T, N2>;
   /** First non-NULL value across this expression and fallbacks (`coalesce`). */
   coalesce<
     const First extends Lit<T> | Typed<K, Peer<T>, boolean> | null,
@@ -1841,16 +1864,16 @@ export interface CoreOps<K extends Kind, T extends ValidType, N extends boolean>
 export interface OrderOps<K extends Kind, T extends ValidType, N extends boolean> {
   /** Strictly less than (`<`). */
   lt(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
-  lt<N2 extends boolean>(other: Typed<K, OrderPeer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  lt<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, OrderPeer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Less than or equal (`<=`). */
   le(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
-  le<N2 extends boolean>(other: Typed<K, OrderPeer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  le<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, OrderPeer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Strictly greater than (`>`). */
   gt(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
-  gt<N2 extends boolean>(other: Typed<K, OrderPeer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  gt<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, OrderPeer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Greater than or equal (`>=`). */
   ge(other: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
-  ge<N2 extends boolean>(other: Typed<K, OrderPeer<T>, N2>): Val<K, TBool, Or<N, N2>>;
+  ge<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, OrderPeer<T>, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Inclusive range test (`low <= x <= high`), closed at both ends. */
   between(low: Lit<T> | Placeholder<string>, high: Lit<T> | Placeholder<string>): Val<K, TBool, N>;
   /** Maximum value across this expression and one or more peers (propagates NULL and float NaN). */
@@ -1868,31 +1891,31 @@ export interface OrderOps<K extends Kind, T extends ValidType, N extends boolean
 export interface NumericOps<K extends Kind, T extends NumLike, N extends boolean> {
   /** Addition (`+`). */
   add(other: Lit<T>): Val<K, Arith<"add", T, T>, N>;
-  add<T2 extends NumLike, N2 extends boolean>(other: Typed<K, T2, N2>): Val<K, Arith<"add", T, T2>, Or<N, N2>>;
+  add<K2 extends PeerKind<K>, T2 extends NumLike, N2 extends boolean>(other: Typed<K2, T2, N2>): Val<CombineKind<K, K2>, Arith<"add", T, T2>, Or<N, N2>>;
   /** Subtraction (`-`). */
   sub(other: Lit<T>): Val<K, Arith<"sub", T, T>, N>;
-  sub<T2 extends NumLike, N2 extends boolean>(other: Typed<K, T2, N2>): Val<K, Arith<"sub", T, T2>, Or<N, N2>>;
+  sub<K2 extends PeerKind<K>, T2 extends NumLike, N2 extends boolean>(other: Typed<K2, T2, N2>): Val<CombineKind<K, K2>, Arith<"sub", T, T2>, Or<N, N2>>;
   /** Multiplication (`*`). */
   mul(other: Lit<T>): Val<K, Arith<"mul", T, T>, N>;
-  mul<T2 extends NumLike, N2 extends boolean>(other: Typed<K, T2, N2>): Val<K, Arith<"mul", T, T2>, Or<N, N2>>;
+  mul<K2 extends PeerKind<K>, T2 extends NumLike, N2 extends boolean>(other: Typed<K2, T2, N2>): Val<CombineKind<K, K2>, Arith<"mul", T, T2>, Or<N, N2>>;
   /**
    * True division. `Float64` whatever `sql_compatible_division_for_integers` says (S14). With a decimal on either side and no
    * float it is a decimal, rounded half away from zero at the places of the dividend, or of the divisor where the dividend is
    * an integer, and NULL on a zero divisor (S13).
    */
   div(other: Lit<T>): Val<K, Quotient<T, T>, QuotientNull<Quotient<T, T>, N>>;
-  div<T2 extends NumLike, N2 extends boolean>(other: Typed<K, T2, N2>): Val<K, Quotient<T, T2>, QuotientNull<Quotient<T, T2>, Or<N, N2>>>;
+  div<K2 extends PeerKind<K>, T2 extends NumLike, N2 extends boolean>(other: Typed<K2, T2, N2>): Val<CombineKind<K, K2>, Quotient<T, T2>, QuotientNull<Quotient<T, T2>, Or<N, N2>>>;
   /**
    * Rounds toward minus infinity. NULL on a zero divisor, never an exception,
    * and where the quotient leaves the type (S14). An integer takes a divisor
    * of its own type.
    */
-  floordiv(other: Lit<T> | Typed<K, Divisor<T>, boolean>): Val<K, FloorQuotient<T>, true>;
+  floordiv<K2 extends PeerKind<K> = "scalar">(other: Lit<T> | Typed<K2, Divisor<T>, boolean>): Val<CombineKind<K, K2>, FloorQuotient<T>, true>;
   /** What `floordiv` leaves, `a − b · floordiv(a, b)`: it has the sign of the divisor (S14). */
-  mod(other: Lit<T> | Typed<K, Divisor<T>, boolean>): Val<K, Remainder<T>, true>;
+  mod<K2 extends PeerKind<K> = "scalar">(other: Lit<T> | Typed<K2, Divisor<T>, boolean>): Val<CombineKind<K, K2>, Remainder<T>, true>;
   /** Exponentiation (`x ^ exponent`). NULL when the base or the exponent is (decisions/0026). */
   pow(exponent: number): Val<K, FloatOf<T>, N>;
-  pow<N2 extends boolean>(exponent: Typed<K, NumLike, N2>): Val<K, FloatOf<T>, Or<N, N2>>;
+  pow<K2 extends PeerKind<K>, N2 extends boolean>(exponent: Typed<K2, NumLike, N2>): Val<CombineKind<K, K2>, FloatOf<T>, Or<N, N2>>;
   /** Arithmetic negation (`-x`). */
   neg(): Val<K, Negated<T>, N>;
   /** Absolute value (`|x|`). */
@@ -1938,9 +1961,9 @@ export interface FloatOps<K extends Kind, N extends boolean> {
 
 export interface BoolOps<K extends Kind, N extends boolean> {
   /** Logical conjunction (`AND`). */
-  and<N2 extends boolean>(other: Typed<K, TBool | TAny, N2>): Val<K, TBool, Or<N, N2>>;
+  and<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, TBool | TAny, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Logical disjunction (`OR`). */
-  or<N2 extends boolean>(other: Typed<K, TBool | TAny, N2>): Val<K, TBool, Or<N, N2>>;
+  or<K2 extends PeerKind<K>, N2 extends boolean>(other: Typed<K2, TBool | TAny, N2>): Val<CombineKind<K, K2>, TBool, Or<N, N2>>;
   /** Logical negation (`NOT`). */
   not(): Val<K, TBool, N>;
 }
@@ -1970,8 +1993,21 @@ export interface CommonKernels<T extends ValidType, N extends boolean> {
   argMax(by: ArgByExpr): Agg<T, AggNull<T>>;
   /** Value of this expression at the row minimizing `by` (single comparable expression or priority tuple). */
   argMin(by: ArgByExpr): Agg<T, AggNull<T>>;
+  /** Collects non-NULL values into a non-nullable `Array(T)` (`[]` on empty/all-NULL; decision 0177). */
+  groupArray(): Agg<TArray<T, false>, false>;
+  /** Collects distinct non-NULL values into a non-nullable `Array(T)` under S5 equality (decision 0177). */
+  groupUniqArray(): Agg<TArray<T, false>, false>;
+  /** Arbitrary non-NULL value from the group or window (ClickHouse `anyOrNull`; decision 0177). */
+  any(): Agg<T, AggNull<T>>;
+  /** Arbitrary last non-NULL value from the group or window (ClickHouse `anyLastOrNull`; decision 0177). */
+  anyLast(): Agg<T, AggNull<T>>;
   /** The value `n` rows earlier in the partition's order. A negative `n` looks ahead. */
   shift(n?: number, options?: PartitionOrder): Expr<T, true>;
+}
+
+export interface StringKernels {
+  /** Concatenates non-NULL string or Enum values with `sep`; NULL on empty or all-NULL groups (S3, S4, decision 0177). */
+  stringAgg(sep: string): Agg<TStr, true>;
 }
 
 export interface OrderKernels<T extends ValidType> {
@@ -2403,12 +2439,12 @@ export interface DynamicAccessors extends Omit<StringAccessors<boolean>, "dt">, 
 
 // ---- Assembly ---------------------------------------------------------------
 
-type IfRow<K extends Kind, X> = K extends "row" ? X : unknown;
+type IfRow<K extends Kind, X> = K extends "agg" ? unknown : X;
 
 type OpsFor<K extends Kind, T extends ValidType, N extends boolean> =
   [T] extends [TAny]
     ? NumericOps<K, TAny, N> & OrderOps<K, TAny, N> & BoolOps<K, N> & FloatOps<K, N> &
-      IfRow<K, NumericKernels<TAny> & OrderKernels<TAny> & DynamicAccessors>
+      IfRow<K, NumericKernels<TAny> & OrderKernels<TAny> & StringKernels & DynamicAccessors>
   : T extends TFloat
     ? NumericOps<K, TFloat, N> & OrderOps<K, TFloat, N> & FloatOps<K, N> &
       IfRow<K, NumericKernels<TFloat> & OrderKernels<TFloat>>
@@ -2417,9 +2453,9 @@ type OpsFor<K extends Kind, T extends ValidType, N extends boolean> =
   : T extends TBool
     ? BoolOps<K, N> & IfRow<K, BoolKernels>
   : T extends TStr<infer H, infer B>
-    ? OrderOps<K, TStr<H, B>, N> & IfRow<K, OrderKernels<TStr<H, B>> & StringAccessors<N> & JsonAccessors<N> & (string extends H ? unknown : EnumAccessors<H, N>)>
+    ? OrderOps<K, TStr<H, B>, N> & IfRow<K, OrderKernels<TStr<H, B>> & StringKernels & StringAccessors<N> & JsonAccessors<N> & (string extends H ? unknown : EnumAccessors<H, N>)>
   : T extends TEnum<infer L>
-    ? IfRow<K, EnumAccessors<L, N>>
+    ? IfRow<K, StringKernels & EnumAccessors<L, N>>
   : T extends TDate
     ? OrderOps<K, T, N> & IfRow<K, OrderKernels<T> & DateAccessors<N>>
   : T extends TTime
@@ -2446,7 +2482,7 @@ export type Val<K extends Kind, T extends DType, N extends boolean> =
   [T] extends [TInvalid<infer Msg>]
     ? InvalidVal<Msg>
     : T extends ValidType
-      ? CoreOps<K, T, N> & OpsFor<K, T, N> & (K extends "row" ? CommonKernels<T, N> & SortOps : AggOps<T, N>)
+      ? CoreOps<K, T, N> & OpsFor<K, T, N> & (K extends "row" ? CommonKernels<T, N> & SortOps : K extends "agg" ? AggOps<T, N> : unknown)
       : never;
 
 /** A per-row expression. */
@@ -2558,7 +2594,7 @@ export type SingleColFrame<S extends Schema = Schema> =
 export type SingleColType<S extends Schema> = S[keyof S & string]["dtype"];
 
 /** Embed an uncorrelated single-column scalar subquery proved to return at most one row (NULL when empty). */
-export declare function subquery<S extends Schema>(frame: SingleColFrame<S>): Expr<SingleColType<S>, true>;
+export declare function subquery<S extends Schema>(frame: SingleColFrame<S>): Val<"scalar", SingleColType<S>, true>;
 
 /** Maximum value across two or more ordered expressions or literals; propagates NULL and float NaN. */
 export declare function greatest<

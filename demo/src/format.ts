@@ -270,6 +270,7 @@ const OPS_MIXIN_NAMES = new Set([
   "NumericKernels",
   "OrderKernels",
   "BoolKernels",
+  "StringKernels",
   "CommonKernels",
   "StringAccessors",
   "EnumAccessors",
@@ -365,10 +366,15 @@ function collapseCoreOpsIntersections(text: string): string {
     const rawT = (args[1] ?? "Any").trim();
     const rawN = (args[2] ?? "false").trim();
 
-    // Advance across `& <Mixin>(<...>)?` terms that belong to Val<K, T, N>
+    // Advance across `& <Mixin>(<...>)?` (and TS `& ... N more ...` truncation) terms that belong to Val<K, T, N>
     let end = close + 1;
     for (;;) {
       const rest = text.slice(end);
+      const more = /^\s*&\s*\.\.\.\s*\d+\s+more\s*\.\.\./.exec(rest);
+      if (more) {
+        end += more[0].length;
+        continue;
+      }
       const amp = /^\s*&\s*([A-Za-z_]\w*)/.exec(rest);
       if (!amp) break;
       const ident = amp[1]!;

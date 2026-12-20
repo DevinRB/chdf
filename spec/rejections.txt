@@ -42,7 +42,7 @@ TS2322  allowLookahead on checkCausal may only name columns the frame has
 TS2339  unknown table
 TS2339  `.is` lists known values only
 TS2339  a plain string column has no list to complete
-TS2322  a closed domain rejects an unknown label, in a list as well (S25)
+TS2769  a closed domain rejects an unknown label, in a list as well (S25)
 TS2345  unknown column
 TS2345  unknown column
 TS2353  `order` belongs to valueCounts, not distinctValues
@@ -146,6 +146,7 @@ TS2345  replaceRegex rejects numeric replacement
 TS2769  ntile must be scoped with .over() before projection
 TS2769  nthValue must be scoped with .over() before projection
 TS2345  insertInto requires a TableRef/Frame or { database?, table }, never a raw string
+TS2769  cannot mix row column with agg reduction
 TS2345  subquery requires a single-column frame
 TS2322  unknown recordedAsOf column
 TS2322  invalid vintagePolicy value
@@ -160,7 +161,7 @@ TS2769  cannot compare differing nominal entity-ID brands
 TS2769  cannot test inequality across differing nominal entity-ID brands
 TS2769  cannot compare branded entity ID directly with unbranded String column
 TS2769  cannot test inequality between branded entity ID and unbranded String column
-TS2322  isIn on branded String rejects non-string values
+TS2769  isIn on branded String rejects non-string values
 TS2345  cannot join differing nominal entity-ID brands
 TS2345  cannot semiJoin differing nominal entity-ID brands
 TS2345  cannot join branded entity ID directly to unbranded String column without concordance

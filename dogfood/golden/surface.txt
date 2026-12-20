@@ -162,7 +162,12 @@ compiles  CommonKernels.first
 compiles  CommonKernels.last
 compiles  CommonKernels.argMax
 compiles  CommonKernels.argMin
+compiles  CommonKernels.groupArray
+compiles  CommonKernels.groupUniqArray
+compiles  CommonKernels.any
+compiles  CommonKernels.anyLast
 compiles  CommonKernels.shift
+compiles  StringKernels.stringAgg
 compiles  OrderKernels.min
 compiles  OrderKernels.max
 compiles  NumericKernels.sum

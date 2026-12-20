@@ -27,7 +27,7 @@ import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.t
 import { RULES, rewrite, testing } from "./rewrite.ts";
 import { report, type Facts } from "./roles.ts";
 import { ROOT_PLACE, isApart, keep, mentions, placePath, print, quote, rawQuerySourceKey, sidesOf, slotType, sourceKey, stepPlace, type Bound, type BoundParam, type Col, type Compiled, type CompiledCheck, type ParamInfo, type PendingCheckSpec, type Place, type ResolvedDict, type Seen, type UserParam } from "./sql.ts";
-import { ANY, fullKeyType, joinKeys, nullable, t, temporalCastRefusal, type RType } from "./types.ts";
+import { ANY, BOOL, castOneSide, comparable, fullKeyType, joinKeys, nullable, t, temporalCastRefusal, type RType } from "./types.ts";
 import { canonical, compareCanonical, compileSafeRegex, type Canonical } from "./value.ts";
 import cells from "../spec/data/cells.json" with { type: "json" };
 
@@ -41,15 +41,15 @@ import cells from "../spec/data/cells.json" with { type: "json" };
 // and never half of it.
 
 /** The node kinds with a lowering. */
-const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|explode|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|case|at|dictGet|subquery|lambda|var|agg|shift|call|aggCall|raw)$/;
+const LOWERED = /^(scan|view|inline|rawQuery|filter|project|drop|rename|aggregate|distinct|sort|limit|limitBy|annotate|expect|join|asofJoin|union|latestBy|explode|col|param|lit|relativeTime|unary|bin|decimalDiv|cast|as|in|inSubquery|case|at|dictGet|subquery|lambda|var|agg|shift|call|aggCall|raw)$/;
 const DAY = 86_400_000_000_000n;
 const INT64_MAX = 9_223_372_036_854_775_807n;
 const INT128_MAX = (1n << 127n) - 1n;
 const durationText = (d: Duration): string => (d.kind === "calendar" ? `${d.months}mo` : `${d.ns}ns`);
 /** The kernels the printer lowers (`#agg` in sql.ts). Which of their combinations compile is data: the cells below. */
-const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg|first|last|argMax|argMin|ewm|rowNumber|rank|denseRank|ntile|percentRank|cumeDist|nthValue)$/;
-/** The options a lowered kernel may carry (including `approx` on nunique and quantile, S11). */
-const OPTIONS = /^(p|ddof|minCount|n|orderBy|halflife|approx)$/;
+const KERNELS = /^(count|sum|mean|min|max|nunique|std|var|cov|corr|quantile|wavg|first|last|argMax|argMin|groupArray|groupUniqArray|stringAgg|any|anyLast|ewm|rowNumber|rank|denseRank|ntile|percentRank|cumeDist|nthValue)$/;
+/** The options a lowered kernel may carry (including `approx` on nunique and quantile, S11, and `sep` on stringAgg). */
+const OPTIONS = /^(p|ddof|minCount|n|sep|orderBy|halflife|approx)$/;
 /**
  * The established cells of scope `none` (spec §5.3): `ok`, or an error with its code, from spec/data/cells.json, which is generated
  * from reductions.json. A reduction whose cell is not established refuses by name, whatever the printer could write, until a run of
@@ -234,6 +234,10 @@ function compiles(root: PlanNode, first = false, uniqueOrdered?: ReadonlySet<Nod
     } else if (node.kind === "subquery") {
       const sq = value as Extract<Node, { kind: "subquery" }>;
       todo.push({ val: sq.plan, verb: chainLength(sq.plan) - 1, place: stepPlace(place, "plan") });
+    } else if (node.kind === "inSubquery") {
+      const sq = value as Extract<Node, { kind: "inSubquery" }>;
+      todo.push({ val: sq.arg, verb, place: stepPlace(place, "arg") });
+      todo.push({ val: sq.plan, verb: chainLength(sq.plan) - 1, place: stepPlace(place, "plan") });
     } else if (ordered || node.kind === "agg" || node.kind === "window") {
       pushTrackedExpr(value as Node, verb, place, todo);
     } else if (Array.isArray(value)) {
@@ -293,6 +297,12 @@ function placesWindows(root: PlanNode): void {
       todo.push({ val: sq.plan, where: "a plan", verb: chainLength(sq.plan) - 1, place: stepPlace(place, "plan") });
       continue;
     }
+    if (node.kind === "inSubquery") {
+      const sq = value as Extract<Node, { kind: "inSubquery" }>;
+      todo.push({ val: sq.arg, where, verb, place: stepPlace(place, "arg") });
+      todo.push({ val: sq.plan, where: "a plan", verb: chainLength(sq.plan) - 1, place: stepPlace(place, "plan") });
+      continue;
+    }
     if (node.kind === "union") {
       const inputs = (value as Extract<PlanNode, { kind: "union" }>).inputs;
       const inputsPlace = stepPlace(place, "inputs");
@@ -346,6 +356,12 @@ export function missingLowerings(input: PlanNode | { readonly root: PlanNode }):
       }
       if (node.kind === "subquery") {
         for (const reason of missingLowerings((value as Extract<Node, { kind: "subquery" }>).plan)) record(reason);
+        continue;
+      }
+      if (node.kind === "inSubquery") {
+        const sq = value as Extract<Node, { kind: "inSubquery" }>;
+        todo.push([sq.arg, where]);
+        for (const reason of missingLowerings(sq.plan)) record(reason);
         continue;
       }
       if (node.kind === "window") {
@@ -429,8 +445,12 @@ function leavesOf(node: Node, found: Node[] = []): Node[] {
   while (todo.length) {
     const value = todo.pop();
     if (value === null || typeof value !== "object") continue;
-    const one = value as { kind?: string };
+    const one = value as { kind?: string; arg?: unknown };
     if (one.kind === "subquery") continue;
+    if (one.kind === "inSubquery") {
+      todo.push(one.arg);
+      continue;
+    }
     if (one.kind === "agg" || one.kind === "aggCall") found.push(one as Node);
     else for (const part of Object.values(value)) todo.push(part);
   }
@@ -948,6 +968,34 @@ class Binder {
         }
         return new Ex(node, "row", nullable(col.rt, true), false);
       }
+      case "inSubquery": {
+        const arg = this.#at(["arg"], () => ex(node.arg));
+        const savedSides = this.#sides;
+        this.#sides = undefined;
+        let sub: Fr;
+        try {
+          sub = this.#at(["plan"], () => this.frame(node.plan, this.#place));
+        } finally {
+          this.#sides = savedSides;
+        }
+        if (sub.cols.length !== 1) {
+          fail("E-TYPE", `isIn() requires a single-column frame, got ${sub.cols.length} columns.`, {
+            suggestion: "Select a single column before calling isIn(); for multi-column key filters use semiJoin().",
+          });
+        }
+        const subProof = proofOf(sub);
+        if (subProof.refused) throw subProof.refused;
+        this.subProofs.push(subProof);
+        const col = sub.cols[0]!;
+        if (col.rt.kind !== "any" && !SCALAR_KIND.test(col.rt.kind)) {
+          return notYet(`Compiling isIn(frame) over non-scalar ${col.rt.text || col.rt.kind}`, "Use semiJoin() for multi-column or non-scalar membership filtering.");
+        }
+        if (!comparable(arg.rt, col.rt)) {
+          const fix = castOneSide(arg.rt, col.rt);
+          fail("E-TYPE", `${arg.rt.text || arg.rt.kind} is not comparable with ${col.rt.text || col.rt.kind}${fix ? " (S27)" : ""}.`, fix ? { suggestion: fix } : {});
+        }
+        return new Ex(node, arg.grain, nullable(BOOL, arg.rt.nullable), false);
+      }
       case "builtin": {
         const bindFn = BUILTIN_BIND[node.name as Builtin];
         if (!bindFn) return notYet(`Compiling ${node.name}()`);
@@ -1118,7 +1166,7 @@ class Binder {
         const where = node.where && this.#at(["where"], () => this.ex(node.where!, c, true));
         const boundArgs = node.args.map((part, i) => this.#at(["args", i], () => ex(part)));
         const [arg, other] = boundArgs;
-        const { p, ddof, minCount, n, orderBy, halflife, approx } = node.options;
+        const { p, ddof, minCount, n, sep, orderBy, halflife, approx } = node.options;
         // An order, where one was written: it is held to the frame's uniqueness evidence before any lowering is (S1).
         const order = orderBy && { orderBy: orderBy.map((key, i) => ({ by: this.#at(["options", "orderBy", i, "expr"], () => ex(key.expr)), dir: key.dir, nulls: key.nulls, ...(key.collate === undefined ? {} : { collate: key.collate }) })) };
         const made =
@@ -1134,6 +1182,7 @@ class Binder {
           : !arg ? count()
           : node.kernel === "first" || node.kernel === "last" ? arg[node.kernel](order)
           : node.kernel === "argMax" || node.kernel === "argMin" ? arg[node.kernel](boundArgs.length === 2 ? boundArgs[1]! : boundArgs.slice(1))
+          : node.kernel === "stringAgg" ? arg.stringAgg(sep)
           : node.kernel === "ewm" ? arg.ewm({ halflife: halflife && "rows" in halflife ? { rows: halflife.rows } : `${halflife!.ns}ns`, ...order })
           : node.kernel === "quantile" ? arg.quantile(Number(p), approx ? { approx } : undefined)
           : node.kernel === "nunique" ? arg.nunique(approx ? { approx } : undefined)
@@ -1888,6 +1937,10 @@ function exprHasKind(root: Node, predicate: (obj: Record<string, unknown>) => bo
     const obj = cur as Record<string, unknown>;
     if (predicate(obj)) return true;
     if (obj["kind"] === "subquery") continue;
+    if (obj["kind"] === "inSubquery") {
+      stack.push(obj["arg"]);
+      continue;
+    }
     for (const v of Object.values(obj)) if (v !== null && typeof v === "object") stack.push(v);
   }
   return false;
@@ -2242,6 +2295,11 @@ function exprSubplans(node: PlanNode, out: PlanNode[]): void {
       out.push(obj["plan"] as PlanNode);
       continue;
     }
+    if (obj["kind"] === "inSubquery") {
+      out.push(obj["plan"] as PlanNode);
+      roots.push(obj["arg"]);
+      continue;
+    }
     for (const v of Object.values(obj)) if (v !== null && typeof v === "object") roots.push(v);
   }
 }
@@ -2269,6 +2327,10 @@ function substituteCols(root: Node, mapping: ReadonlyMap<string, Node>): Node {
     if (Array.isArray(value)) return value.map(copy);
     const obj = value as Record<string, unknown>;
     if (obj["kind"] === "subquery") return value;
+    if (obj["kind"] === "inSubquery") {
+      budget--;
+      return { ...obj, arg: copy(obj["arg"]) };
+    }
     if (obj["kind"] === "col" && !obj["side"] && mapping.has(obj["name"] as string)) {
       budget--;
       return mapping.get(obj["name"] as string)!;
@@ -2385,6 +2447,10 @@ function exprCols(root: unknown, out: Set<string>, side?: "left" | "right"): voi
     }
     const obj = cur as Record<string, unknown>;
     if (obj["kind"] === "subquery") continue;
+    if (obj["kind"] === "inSubquery") {
+      stack.push(obj["arg"]);
+      continue;
+    }
     if (obj["kind"] === "col" && (side ? obj["side"] === side : !obj["side"])) {
       out.add(obj["name"] as string);
       continue;
@@ -3189,7 +3255,7 @@ function failable(root: Node, typeOf: (part: Node) => RType | null | undefined):
     if (value === null || typeof value !== "object" || seen.has(value)) continue;
     seen.add(value);
     const node = value as Node & { kind: string; op?: string; lhs?: Node; rhs?: Node; arg?: Node; to?: string; kernel?: string; args?: readonly Node[] };
-    if (node.kind === "subquery") return true;
+    if (node.kind === "subquery" || node.kind === "inSubquery") return true;
     if (node.kind === "decimalDiv") return true;
     // A sum, a difference or a product with a decimal on either side and no float is a decimal (S13).
     if (node.kind === "bin" && /^(ADD|SUB|MUL)$/.test(node.op!) && (typeOf(node)?.kind ?? "decimal") === "decimal") return true;

@@ -169,7 +169,7 @@ test("§5.4 [fixture]: invalid formulas fail with structured error codes and cha
   assert.equal(inside`symbol = 'SPY`, `E-TYPE: Formula "symbol = 'SPY" has an unclosed string literal at character 10 (spec §5.4). Close it with ' (escape a literal ' as '').`);
   assert.equal(inside`price > ${1} and ${2} &`, 'E-TYPE: Formula "price > ${…} and ${…} &" contains unexpected character "&" at character 23 (spec §5.4). Use the keywords not, and, or separated by spaces.');
   // Unknown function calls fail E-NAME with guidance to use methods or fn.<name>.
-  assert.equal(inside`abs(price)`, "E-NAME: Formula \"abs(price)\" calls unknown function abs at character 1 (spec §5.4). Call expression methods on the result (expr`x`.abs()), or prefix server functions with fn.abs.");
+  assert.equal(inside`abs(price)`, "E-NAME: Formula \"abs(price)\" calls unknown function abs at character 1 (spec §5.4). Did you mean any? Call expression methods on the result (expr`x`.abs()), or prefix server functions with fn.abs.");
   assert.match(inside`lower(symbol)`, /^E-NAME: .* calls unknown function lower/);
   // Comparisons with null reject with E-TYPE (S3: test with isNull()), standalone null requires explicit type, and higher-order array lambdas are rejected with clear errors.
   assert.match(inside`fee = null`, /^E-TYPE: NULL is tested with isNull\(\), never compared\./);

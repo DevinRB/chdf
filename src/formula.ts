@@ -34,6 +34,7 @@ export function within<T>(rows: readonly Names[], fn: () => T): T {
 export const REDUCTIONS: readonly string[] = Object.freeze([
   "count", "sum", "sumOrNull", "mean", "min", "max", "nunique", "quantile", "median",
   "std", "var", "cov", "corr", "wavg", "first", "last", "argMax", "argMin",
+  "groupArray", "groupUniqArray", "stringAgg", "any", "anyLast",
 ]);
 const REDUCTION_SET = new Set(REDUCTIONS);
 const NULL_HELPERS = new Set(["isNull", "notNull", "fillNull"]);
@@ -285,6 +286,12 @@ function buildReduction(name: string, args: readonly Part[]): Ex {
     const a = alone(args[0]!, `The first argument of ${name}`) as unknown as Methods;
     const keys = args.slice(1).map((part, i) => alone(part, `Key ${i + 1} of ${name}`));
     return a[name]!(keys.length === 1 ? keys[0]! : keys);
+  }
+  if (name === "stringAgg") {
+    if (args.length !== 2) return fail("E-TYPE", "stringAgg takes an expression and a separator string in a formula (spec §5.4).");
+    const a = alone(args[0]!, "The first argument of stringAgg") as unknown as { stringAgg(sep: unknown): Ex };
+    if (args[1] instanceof Ex) return fail("E-TYPE", "stringAgg separator must be a string literal, not an expression (spec §5.4).");
+    return a.stringAgg(valueOf(args[1]!));
   }
   if (args.length !== 1) return fail("E-TYPE", `${name} takes one expression in a formula (spec §5.4).`);
   return (alone(args[0]!, `The argument of ${name}`) as unknown as Methods)[name]!();

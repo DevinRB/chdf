@@ -391,6 +391,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
     in: shape({ arg: 1, values: { l: 1 } }),
     at: shape({ base: 1, key: 1 }),
     subquery: shape({ plan: 0 }),
+    inSubquery: shape({ arg: 1, plan: 0 }),
     // chdf's own functions, from a closed list, in safe mode too (L11): what the builder's table says of each (expr.ts).
     builtin: shape(
       {
@@ -465,7 +466,7 @@ export const TABLES: readonly Record<string, Shape>[] = [
     lambda: shape({ params: { l: (value) => checkParamName(string(value)) }, body: 1 }, undefined, (made: { params: unknown[] }) => void (some(made.params, "lambda params"), (scoped = true))),
     var: shape({ name: (value) => checkParamName(string(value)) }, undefined, () => void (scoped = true)),
     agg: shape(
-      { kernel: among(...Object.keys(KERNELS)), args: { l: 1 }, options: shape({}, { approx: among(true), ddof: among(0, 1), p: string, minCount: natural, n: positive, halflife: length("kind,ns", "rows"), orderBy: order }), where: orNull(1), distinct: flag },
+      { kernel: among(...Object.keys(KERNELS)), args: { l: 1 }, options: shape({}, { approx: among(true), ddof: among(0, 1), p: string, minCount: natural, n: positive, sep: string, halflife: length("kind,ns", "rows"), orderBy: order }), where: orNull(1), distinct: flag },
       undefined,
       (made: { kernel: keyof typeof KERNELS; args: unknown[]; options: { p?: string } }) => {
         // What the builder's table says of this kernel: how many arguments, the options it may carry, and those it always does.

@@ -995,4 +995,25 @@ export const questions: readonly Question[] = [
         .select("id", "number", "workflow", "head_sha_raw", "created_at")
         .sortBy("id"),
   },
+  {
+    id: "workflow-collection-and-subquery-summary",
+    asks: "For workflows seen on successful runs or pull-request events, what are their collected conclusions, unique events, concatenated event summary, arbitrary sample run id, and mean duration delta vs the overall mean?",
+    // Exercises groupArray, groupUniqArray, stringAgg, any, anyLast, scalar subquery() in agg(), and col.isIn(frame) (#531).
+    frame: () => {
+      const globalMean = completedRuns().agg((c) => ({ avg_s: c.duration_s.mean() }));
+      const activeWorkflows = completedRuns().filter((c) => c.conclusion.eq("success")).select("workflow");
+      return completedRuns()
+        .filter((r) => r.workflow.isIn(activeWorkflows).or(r.event.eq("pull_request")))
+        .groupBy("workflow")
+        .agg((r) => ({
+          conclusions: r.conclusion.groupArray(),
+          uniq_events: r.event.groupUniqArray(),
+          events_csv: r.event.stringAgg(",").distinct(),
+          sample_id: r.id.any(),
+          sample_last_id: r.id.anyLast(),
+          delta_vs_global_s: r.duration_s.mean().sub(subquery(globalMean)),
+        }))
+        .sortBy("workflow");
+    },
+  },
 ];

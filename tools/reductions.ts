@@ -21,8 +21,8 @@ import { establish } from "../src/bind.ts";
 import { ChdfError, count, cumeDist, denseRank, law, nthValue, ntile, percentRank, rank, rowNumber, t, tableRef } from "../src/index.ts";
 import { canonicalize, type Plan } from "../src/plan.ts";
 import { wireParams } from "../src/wire.ts";
-import { cellSql, compare, tableData } from "../test/differential.ts";
-import { interpret, parseType } from "../test/reference.ts";
+import { cellSql, compare, serverText, tableData } from "../test/differential.ts";
+import { interpret, parseType, type Ty, type Value } from "../test/reference.ts";
 import { cellsTable, reductionCells, render, waitsFor, type Cell, type ReductionsFile } from "./data.ts";
 
 export const DATABASE = "chdf_reductions";
@@ -68,6 +68,11 @@ const MEASURES: Readonly<Record<string, (r: Row) => readonly any[]>> = {
   last: (r) => [r.x.last({ orderBy: "n" }), r.w.last({ orderBy: { by: "n", dir: "desc" } }), r.i.last({ orderBy: [{ by: "ts", nulls: "first" }, "n"] })],
   argMax: (r) => [r.x.argMax(r.n), r.w.argMax([r.g.eq("a"), r.n]), r.i.argMax([r.ts, r.n])],
   argMin: (r) => [r.x.argMin(r.n), r.w.argMin([r.g.eq("a"), r.n]), r.i.argMin([r.ts, r.n])],
+  groupArray: (r) => [r.x.groupArray(), r.w.groupArray(), r.g.groupArray()],
+  groupUniqArray: (r) => [r.x.groupUniqArray(), r.w.groupUniqArray(), r.g.groupUniqArray()],
+  stringAgg: (r) => [r.g.stringAgg(",")],
+  any: (r) => [r.x.any(), r.w.any(), r.i.any()],
+  anyLast: (r) => [r.x.anyLast(), r.w.anyLast(), r.i.anyLast()],
   ewm: (r) => [r.x.ewm({ halflife: { rows: 2 }, orderBy: "n" }), r.i.ewm({ halflife: { rows: 1 }, orderBy: { by: "n", dir: "desc" } }), r.w.ewm({ halflife: "1h", orderBy: ["ts", "n"] })],
   // rowNumber in an order n makes total; rank and denseRank by x, whose NaN, NULLs and two zeros tie where S2 and S5 say, and by the
   // time, descending, which ties too, with NULLs first (decision 0073).
@@ -88,6 +93,81 @@ export interface Derived {
   readonly unknown: ReductionsFile["unknown"];
   /** Chains whose answer on the engine is not the reference's. A cell with one is not established. */
   readonly problems: readonly string[];
+}
+
+const normAtom = (raw: string): string => {
+  const s = raw.trim();
+  if (/^nan$/i.test(s)) return "nan";
+  if (s === "Infinity") return "inf";
+  if (s === "-Infinity") return "-inf";
+  if (s === "-0" || s === "-0.0") return "0";
+  return s;
+};
+const formatRefCell = (v: Value, ty: Ty): string | null => {
+  if (v === null) return null;
+  if (ty.kind === "float") return normAtom(String(v));
+  return serverText(v, ty);
+};
+const normalizeArr = (cell: string | null): string | null => {
+  if (cell === null || !cell.startsWith("[") || !cell.endsWith("]")) return cell;
+  const inner = cell.slice(1, -1);
+  if (!inner) return "[]";
+  return `[${inner.split(",").map(normAtom).sort().join(",")}]`;
+};
+const normalizeCsv = (cell: string | null): string | null => (cell === null ? null : cell.split(",").sort().join(","));
+
+function compareUnordered(
+  kernel: string,
+  distinct: boolean,
+  scope: string,
+  rows: readonly Record<string, string | null>[],
+  answer: ReturnType<typeof interpret>,
+): string | undefined {
+  if (kernel === "groupArray" || kernel === "groupUniqArray") {
+    const sortElems = kernel === "groupUniqArray" || distinct || scope === "none" || scope === "over" || scope === "roll.time";
+    if (!sortElems) return compare(rows, answer);
+    const cols = answer.columns;
+    const key = (r: (string | null)[]): string => JSON.stringify(r);
+    const sSorted = rows.map((r) => key(cols.map(({ name }) => {
+      const val = r[name] ?? null;
+      return val === null ? null : name.startsWith("m") ? normalizeArr(val) : normAtom(val);
+    }))).sort();
+    const rSorted = answer.rows.map((r) => key(r.map((v, i) => {
+      const val = formatRefCell(v, cols[i]!.type);
+      return val === null ? null : cols[i]!.name.startsWith("m") ? normalizeArr(val) : normAtom(val);
+    }))).sort();
+    if (sSorted.length !== rSorted.length) return `row count ${sSorted.length} != ${rSorted.length}`;
+    for (let i = 0; i < sSorted.length; i++) if (sSorted[i] !== rSorted[i]) return `row ${i}: server=${sSorted[i]} ref=${rSorted[i]}`;
+    return undefined;
+  }
+  if (kernel === "stringAgg") {
+    const sortTokens = distinct || scope === "none" || scope === "over" || scope === "roll.time";
+    if (!sortTokens) return compare(rows, answer);
+    const cols = answer.columns;
+    const key = (r: (string | null)[]): string => JSON.stringify(r);
+    const sSorted = rows.map((r) => key(cols.map(({ name }) => {
+      const val = r[name] ?? null;
+      return val === null ? null : name.startsWith("m") ? normalizeCsv(val) : normAtom(val);
+    }))).sort();
+    const rSorted = answer.rows.map((r) => key(r.map((v, i) => {
+      const val = formatRefCell(v, cols[i]!.type);
+      return val === null ? null : cols[i]!.name.startsWith("m") ? normalizeCsv(val) : normAtom(val);
+    }))).sort();
+    if (sSorted.length !== rSorted.length) return `row count ${sSorted.length} != ${rSorted.length}`;
+    for (let i = 0; i < sSorted.length; i++) if (sSorted[i] !== rSorted[i]) return `row ${i}: server=${sSorted[i]} ref=${rSorted[i]}`;
+    return undefined;
+  }
+  if (kernel === "any" || kernel === "anyLast") {
+    // any/anyLast pick an arbitrary non-NULL value per group/window: verify exact row count, key alignment, and nullability match.
+    const cols = answer.columns;
+    if (rows.length !== answer.rows.length) return `row count ${rows.length} != ${answer.rows.length}`;
+    const mask = (vals: (string | null)[]): string => JSON.stringify(vals.map((v, i) => (v === null ? null : cols[i]!.name.startsWith("m") ? "NON_NULL" : normAtom(v))));
+    const sMask = rows.map((r) => mask(cols.map(({ name }) => (r[name] ?? null)))).sort();
+    const rMask = answer.rows.map((r) => mask(r.map((v, i) => formatRefCell(v, cols[i]!.type)))).sort();
+    for (let i = 0; i < sMask.length; i++) if (sMask[i] !== rMask[i]) return `nullability mismatch row ${i}: server=${sMask[i]} ref=${rMask[i]}`;
+    return undefined;
+  }
+  return compare(rows, answer);
 }
 
 /** The cells of scope `none`, `over`, `cum` and `roll.rows`, derived on `db` under its profile. */
@@ -134,7 +214,7 @@ export function derive(db: Engine = new Engine()): Derived {
         const rows = db.query(compiled.sql, wireParams(compiled));
         const answer = interpret(JSON.parse(canonicalize(frame.toIR())) as Plan, tables);
         const open = [...answer.unspecified, ...answer.indeterminate];
-        const why = open.length ? `the reference leaves it open: ${open.join(", ")}` : compare(rows, answer);
+        const why = open.length ? `the reference leaves it open: ${open.join(", ")}` : compareUnordered(cell.kernel, distinct, cell.scope, rows, answer);
         if (why) problems.push(`${cell.kernel} [${cell.combinators.join(", ")}]: ${why}\n  ${compiled.sql}`);
       }
     } catch (error) {

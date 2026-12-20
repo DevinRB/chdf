@@ -397,12 +397,14 @@ export class Fr {
       const cur = todo.pop();
       if (cur === null || typeof cur !== "object" || seen.has(cur)) continue;
       seen.add(cur);
-      if ((cur as { kind?: unknown }).kind === "subquery") {
+      const k = (cur as { kind?: unknown }).kind;
+      if (k === "subquery" || k === "inSubquery") {
         if (localSubquery(cur)) {
-          fail("E-TYPE", "Cannot embed a LocalFrame subquery inside a server Frame; pass a Frame to subquery().");
+          fail("E-TYPE", `Cannot embed a LocalFrame subquery inside a server Frame; pass a Frame to ${k === "inSubquery" ? "isIn" : "subquery"}().`);
         }
         const sub = subqueryFrame(cur);
         if (sub instanceof Fr) out.push(sub);
+        if (k === "inSubquery") todo.push((cur as { arg: unknown }).arg);
         continue;
       }
       if (Array.isArray(cur)) {
