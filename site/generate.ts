@@ -1181,6 +1181,8 @@ All \`@chdf/chdf\` subpath entry points are shipped as pure ESM modules with zer
 ## Next Steps
 
 - Query [S3, Cloudflare R2, Amazon S3 Tables, and Apache Iceberg](/guide/object-storage-and-iceberg) in place
+- Follow the [ClickHouse Cloud & Bitemporal Finance Cookbook](/guide/cloud-bitemporal-cookbook)
+- Migrate existing queries with the [Raw SQL & \`@clickhouse/client\` Migration Guide](/guide/migration-from-sql)
 - Browse CI-typechecked [Examples & Integration Guides](/examples/) (Next.js App Router, Cloudflare Workers, \`chdb\` Parquet, Arrow + Python, Grafana, \`dbt\`)
 - Understand [Core Concepts](/guide/concepts) (Frames, Semantic Layer v2, Causal Checks, Sealed Queries, MV Synthesis)
 - Explore the [CLI Reference](/guide/cli) (\`init\`, \`pull\`, \`check\`, \`seal\`, \`top\`, \`audit\`, \`run\`, \`head\`, \`describe\`)
@@ -1772,11 +1774,15 @@ See the full guide: [Connecting to S3, Cloudflare R2, S3 Tables, and Iceberg](/g
 
 ## Amazon S3 Parquet (Hive Partitioning & Virtual Columns)
 
+[Open in Playground](/chdf/play/#lesson=s3-parquet-hive){target=_self}
+
 \`\`\`ts
 ${readExample("object-storage/s3-parquet.ts")}
 \`\`\`
 
 ## Cloudflare R2 Parquet
+
+[Open in Playground](/chdf/play/#lesson=r2-parquet){target=_self}
 
 \`\`\`ts
 ${readExample("object-storage/r2-parquet.ts")}
@@ -1790,9 +1796,140 @@ ${readExample("object-storage/s3-tables.ts")}
 
 ## Apache Iceberg on S3 (Time Travel)
 
+[Open in Playground](/chdf/play/#lesson=iceberg-s3-timetravel){target=_self}
+
 \`\`\`ts
 ${readExample("object-storage/iceberg-s3-timetravel.ts")}
 \`\`\`
+`,
+  );
+
+  // ---- 7b. Cookbooks (#540) -------------------------------------------------
+  write(
+    "guide/cloud-bitemporal-cookbook.md",
+    `# ClickHouse Cloud & Bitemporal Finance Cookbook
+
+End-to-end patterns for ClickHouse Cloud observability, dual-clock bitemporal finance, calendar boundaries, and branded identifier safety — all compiled to single, setting-independent SQL.
+
+[Open the interactive Bitemporal Finance Showcase in the Playground](/chdf/play/#lesson=bitemporal-finance-showcase){target=_self}
+
+## 1. Dual-Clock Bitemporal Ledger (\`recordedAt\` + \`vintagePolicy\`)
+
+Declare both \`eventTime\` and \`recordedAt\` roles on your table so \`chdf\` tracks point-in-time causality and lets you audit restatements cleanly:
+
+\`\`\`ts
+import { law, tableRef, t } from "@chdf/chdf";
+
+const Cusip = t.Brand("CUSIP");
+
+const positions = tableRef("finance", "positions", {
+  cusip: Cusip,
+  desk: t.String,
+  effective_date: t.Date,
+  recorded_at: t.DateTime64(3, "UTC"),
+  notional: t.Decimal(18, 2),
+  coupon_bps: t.Float64,
+}).withRoles({
+  eventTime: "effective_date",
+  recordedAt: { column: "recorded_at" },
+});
+
+const q = positions
+  .expect(law.between("coupon_bps", 0, 2500), { check: true })
+  .assign((r) => ({
+    month_end: r.effective_date.lastDayOfMonth(),
+    next_quarter: r.effective_date.addMonths(3),
+    quarter_start: r.effective_date.startOfQuarter(),
+  }))
+  .groupBy(["desk", "month_end"])
+  .agg((r) => ({
+    latest_notional: r.notional.argMax(r.recorded_at),
+    earliest_notional: r.notional.argMin(r.recorded_at),
+    total_notional: r.notional.sum(),
+    names: r.cusip.nunique(),
+  }));
+\`\`\`
+
+When joining across branded identifier schemes (for example \`CUSIP\` vs \`ISIN\`), pass \`{ concordance: true }\` on the bridge join so \`chdf\` verifies the identifier mapping explicitly rather than silently mixing schemes.
+
+## 2. Macro Vintages (\`macro.vintageAsOf\`)
+
+Use \`@chdf/chdf/packs/macro\` to reconstruct exact point-in-time economic releases without look-ahead bias:
+
+\`\`\`ts
+import { macro } from "@chdf/chdf/packs/macro";
+
+const asOfSnapshot = macro.vintageAsOf(releasesFrame, {
+  series: "series_id",
+  period: "obs_date",
+  releasedAt: "recorded_at",
+  asOf: "2026-06-30T00:00:00Z",
+});
+\`\`\`
+
+## 3. ClickHouse Cloud Observability & Refreshable Views (\`@chdf/chdf/packs/ops\`)
+
+Inspect ClickHouse Cloud query budgets, scan ratios, and Refreshable Materialized View health directly from \`system.query_log\` and \`system.view_refreshes\`:
+
+\`\`\`ts
+import { ops } from "@chdf/chdf/packs/ops";
+
+const summary = ops.queryLogSummary(conn.db.system.query_log);
+const rmvHealth = ops.refreshableViewHealth(conn.db.system.view_refreshes);
+\`\`\`
+
+All \`ops\` recipes respect \`readonly = 1\` ClickHouse Cloud roles automatically via capability probing.
+`,
+  );
+
+  write(
+    "guide/migration-from-sql.md",
+    `# Migrating from Raw SQL & \`@clickhouse/client\`
+
+A side-by-side guide for moving existing \`@clickhouse/client\` queries into \`@chdf/chdf\` without changing your ClickHouse cluster or schema.
+
+[Try live TypeScript chains in the Interactive Playground](/chdf/play/){target=_self}
+
+## 1. \`JSONEachRow\` String Queries → Typed \`RowBinary\` / \`ArrowStream\`
+
+**Before (\`@clickhouse/client\`):**
+
+\`\`\`ts
+const rs = await client.query({
+  query: \`SELECT town, avg(price) AS avg_price FROM uk_price_paid WHERE town = '\${town}' GROUP BY town\`,
+  format: "JSONEachRow",
+});
+const rows = await rs.json(); // untyped any[], vulnerable to SQL injection
+\`\`\`
+
+**After (\`@chdf/chdf\`):**
+
+\`\`\`ts
+import { param, t } from "@chdf/chdf";
+
+const townParam = param("town", t.String);
+const q = conn.db.default.uk_price_paid
+  .filter((r) => r.town.eq(townParam))
+  .groupBy("town")
+  .agg((r) => ({ avg_price: r.price.mean() }));
+
+// Typed rows, zero string interpolation (L8), RowBinary / ArrowStream wire transport
+const table = await q.values({ town: "LONDON" }).collect();
+\`\`\`
+
+## 2. Manual \`argMax\` / \`ASOF JOIN\` Deduplication → \`latestBy()\` & \`asofJoin()\`
+
+- Replace hand-written \`argMax(price, ts)\` + \`GROUP BY symbol\` boilerplate with \`.latestBy({ key: "symbol", orderBy: "ts" })\` or \`.agg((r) => ({ last: r.price.argMax(r.ts) }))\`.
+- Replace \`ASOF JOIN\` queries with \`.asofJoin(quotes, { on: "symbol", time: "ts", direction: "backward" })\` — \`chdf\` automatically enforces nullability, guards against \`join_use_nulls = 0\` silent defaults (S8), and tracks causal roles.
+
+## 3. Post-Query JavaScript Loops → Push-Down Expressions & \`toLocal()\`
+
+- Replace \`.map()\` / \`.filter()\` loops on fetched rows with \`.assign(...)\`, \`.filter(...)\`, \`.qualify(...)\`, and \`.dedup(...)\` so ClickHouse executes them in vectorized C++ before sending bytes over the wire.
+- For small in-memory DataFrames or unit tests without a ClickHouse server, call \`.toLocal()\` on the exact same \`Frame\` pipeline.
+
+## 4. Production Endpoints → \`seal()\`
+
+Instead of exposing ad-hoc SQL builders in an API route, seal your named queries at build time with \`seal({ topTowns: q }, { target: "next" })\` and execute them through the generated typed manifest with zero compiler bundle weight at runtime.
 `,
   );
 
@@ -1803,6 +1940,8 @@ ${readExample("object-storage/iceberg-s3-timetravel.ts")}
       items: [
         { text: "5-Minute Quickstart", link: "/guide/quickstart" },
         { text: "Object Storage & Iceberg", link: "/guide/object-storage-and-iceberg" },
+        { text: "Cloud & Bitemporal Cookbook", link: "/guide/cloud-bitemporal-cookbook" },
+        { text: "Migrating from Raw SQL", link: "/guide/migration-from-sql" },
         { text: "Core Concepts", link: "/guide/concepts" },
         { text: "CLI Reference", link: "/guide/cli" },
         { text: "Laws & Semantic Rules", link: "/guide/laws" },

@@ -17,7 +17,8 @@ import {
   formatRmvSourceSummary,
   labelForPlanNode,
 } from "../demo/src/format.ts";
-import { createDevToolsRepl, evaluateOffline, executeLiveCode } from "../demo/src/sandbox.ts";
+import { createDevToolsRepl, decodeCodePermalink, encodeCodePermalink, evaluateOffline, executeLiveCode } from "../demo/src/sandbox.ts";
+import { RECIPES } from "../demo/src/lessons.ts";
 import type { Ident, ParamName, TypeText } from "../spec/contracts.ts";
 import { versionOf } from "../src/catalog.ts";
 import { buildConnection } from "../src/connect.ts";
@@ -555,4 +556,24 @@ test("§3.2, §4.3, §5.7, §8.1 [fixture]: docs.json withRoles example compiles
   assert.match(docs.verbs.expect.summary, /law\.matches/);
   assert.match(docs.helpers.toLocal.summary, /expect/);
   assert.match(docs.helpers.toLocal.summary, /asofJoin/);
+});
+
+
+test("§12.3, L11 [fixture]: #code= permalink codec round-trips UTF-8 safely, rejects invalid tokens, and bitemporal-finance-showcase compiles offline (#540)", () => {
+  const sample = `// Bitemporal UTF-8 comment — €100\nconst x = 1;`;
+  const encoded = encodeCodePermalink(sample);
+  assert.match(encoded, /^[A-Za-z0-9_-]+$/);
+  assert.equal(decodeCodePermalink(encoded), sample);
+
+  assert.throws(
+    () => decodeCodePermalink("not valid base64!"),
+    (e: unknown) => typeof e === "object" && e !== null && (e as { code?: string }).code === "E-IR",
+  );
+
+  const recipe = RECIPES.find((r) => r.id === "bitemporal-finance-showcase");
+  assert.ok(recipe, "bitemporal-finance-showcase recipe must exist");
+  const { cat } = makeTestCatalog();
+  const out = evaluateOffline(recipe.code, (code) => code, cat);
+  assert.equal(out.ok, true, out.error?.message);
+  assert.ok(out.sql && /argMax/i.test(out.sql) && /argMin/i.test(out.sql) && /replaceRegexpAll|replaceRegexpOne/i.test(out.sql));
 });
