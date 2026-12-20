@@ -26,8 +26,16 @@ import { IR_VERSION, canonicalText, planHash, type PlanNode } from "./plan.ts";
 import type { Origin } from "./rewrite.ts";
 import type { Facts } from "./roles.ts";
 import { ledgerOf, type Proof } from "./evidence.ts";
-import { ANY, BOOL, FLOAT, UINT64, arrayOf, fullKeyType, joinKeys, laterClockType, meetsNothing, nullable, quoteLabel, t, type KeyForm, type RType } from "./types.ts";
+import { ANY, BOOL, FLOAT, UINT64, arrayOf, fullKeyType, isNonScalarOuter, joinKeys, laterClockType, meetsNothing, nullable, quoteLabel, resolveUnionSchema, t, type KeyForm, type RType } from "./types.ts";
 import type { Canonical } from "./value.ts";
+
+const escapeType = (s: string): string => s.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
+const outerDefault = (rt: RType): Frag => `defaultValueOfTypeName('${escapeType(typeText(nullable(rt, false).text))}')`;
+/** Project a column from a possibly unmatched outer-join side under S8 (decision 0178). */
+const outerExpr = (matchedCond: Frag, val: Frag, rt: RType, guardCond = false, wrapNullable = false): Frag =>
+  isNonScalarOuter(rt)
+    ? ["if(", ...(guardCond ? ["ifNull(", matchedCond, ", 0)"] : [matchedCond]), ", assumeNotNull(", val, "), ", outerDefault(rt), ")"]
+    : ["if(", matchedCond, ", ", wrapNullable && !rt.nullable ? ["toNullable(", val, ")"] : val, ", NULL)"];
 
 export interface Col {
   readonly name: string;
@@ -1513,8 +1521,7 @@ class Printer {
         if (node.how === "inner") {
           cols.push({ name, rt: c.rt, sql: span(at, val), size: 1, named: at });
         } else {
-          const rhs: Frag = c.rt.nullable ? val : ["toNullable(", val, ")"];
-          cols.push({ name, rt: nullable(c.rt), sql: span(at, "if(", matched, ", ", rhs, ", NULL)"), size: 2, named: at });
+          cols.push({ name, rt: isNonScalarOuter(c.rt) ? c.rt : nullable(c.rt), sql: span(at, outerExpr(matched, val, c.rt, false, true)), size: 2, named: at });
         }
       }
       return this.#mkJoinStage(node.how === "inner" ? "ASOF INNER JOIN" : "ASOF LEFT JOIN", a, b, ons, cols, where, at);
@@ -1556,8 +1563,7 @@ class Printer {
           const val: Frag = !c.rt.nullable && !/^(array|map|opaque)$/.test(c.rt.kind) ? ["assumeNotNull(", elem, ")"] : elem;
           outCols.push({ name, rt: c.rt, sql: span(at, val), size: 1, named: at });
         } else {
-          const rhs: Frag = c.rt.nullable ? elem : ["toNullable(", elem, ")"];
-          outCols.push({ name, rt: nullable(c.rt), sql: span(at, "if(", matched, ", ", rhs, ", NULL)"), size: 2, named: at });
+          outCols.push({ name, rt: isNonScalarOuter(c.rt) ? c.rt : nullable(c.rt), sql: span(at, outerExpr(matched, elem, c.rt, false, true)), size: 2, named: at });
         }
       });
       if (node.validate) {
@@ -1880,6 +1886,46 @@ class Printer {
   #union(node: Extract<PlanNode, { kind: "union" }>, at: At, first: Stage): Stage {
     const rest = node.inputs.slice(1).map((inp, j) => this.#stage(inp, this.#downUnion(node, at, j + 1, inp)));
     const live = this.#live?.get(node);
+    if (node.byName) {
+      const fullTarget = resolveUnionSchema([first, ...rest].map((s) => s.cols), node.allowMissing ?? true);
+      const target = live && fullTarget.length > 1
+        ? (() => {
+            const kept = fullTarget.filter((c) => live.has(c.name));
+            return kept.length ? kept : [fullTarget[0]!];
+          })()
+        : fullTarget;
+      const tag = Number(first.alias.slice(RESERVED.length)) % 2 ? "v" : "u";
+      const uNames = target.map((_, i) => `${RESERVED}${tag}${i}`);
+      const floatTarget = target.some((c) => hasFloat(c.rt));
+      const branchFrag = (raw: Stage): Frag => {
+        const s = raw.sealed || raw.distinct || raw.cols.length !== target.length || (raw.group && raw.group.keys.length === 0 && floatTarget) || raw.cols.some((c, i) => c.name !== target[i]?.name || c.rt.text !== target[i]?.rt.text || c.rt.nullable !== target[i]?.rt.nullable)
+          ? this.#close(raw, at)
+          : raw;
+        const byName = new Map(s.cols.map((c) => [c.name, c]));
+        const aligned: Column[] = target.map((tCol) => {
+          const c = byName.get(tCol.name);
+          if (!c) {
+            const fill: Frag = isNonScalarOuter(tCol.rt)
+              ? outerDefault(tCol.rt)
+              : ["CAST(NULL AS ", typeText(`Nullable(${nullable(tCol.rt, false).text})`), ")"];
+            return { name: tCol.name, rt: tCol.rt, sql: span(at, hasFloat(tCol.rt) ? ["materialize(", fill, ")"] : fill), size: 1, named: at };
+          }
+          const rawVal = this.#value(c, s);
+          if (c.rt.text === tCol.rt.text && c.rt.nullable === tCol.rt.nullable) {
+            if (hasFloat(tCol.rt)) return { ...c, input: undefined, sql: span(at, "materialize(", rawVal, ")") };
+            if (c.rt.kind === "bool" && c.uint8Bool) return { ...c, input: undefined, sql: span(at, "toBool(", rawVal, ")"), uint8Bool: undefined };
+            return c;
+          }
+          return { name: tCol.name, rt: tCol.rt, input: undefined, sql: span(at, this.#castFullKey(rawVal, c.rt, tCol.rt, c.uint8Bool)), size: 2, named: at };
+        });
+        return ["(", this.#print({ ...s, cols: aligned }, true, (i) => uNames[i]!), ")"];
+      };
+      const branches = [first, ...rest].map(branchFrag);
+      const joined: Frag = branches.flatMap((b, i) => (i ? [" UNION ALL ", b] : [b]));
+      const next = this.#open(["(", span(at, joined), ")"], target.map((c) => ({ name: c.name, rt: c.rt })), at, (_, i) => uNames[i]!);
+      next.verbs = 1;
+      return next;
+    }
     const target = live && first.cols.length > 1
       ? (() => {
           const kept = first.cols.filter((c) => live.has(c.name));
@@ -2133,14 +2179,15 @@ class Printer {
     const leftSchema = this.#live ? new Set((this.bound.seen.frames.get(node.left) ?? []).map((c) => c.name)) : undefined;
     const rName = (name: string): string => ((leftSchema?.size ? leftSchema.has(name) : left.cols.some((c) => c.name === name)) ? name + node.rightSuffix : name);
     const fullSchema = [
-      ...left.cols.map((c) => ({ name: c.name, rt: keys.has(c.name) ? mergedKeyRt.get(c.name)! : nullable(c.rt), src: (keys.has(c.name) ? "key" : "left") as "key" | "left", col: c })),
-      ...right.cols.filter((c) => !keys.has(c.name)).map((c) => ({ name: rName(c.name), rt: nullable(c.rt), src: "right" as const, col: c })),
+      ...left.cols.map((c) => ({ name: c.name, rt: keys.has(c.name) ? mergedKeyRt.get(c.name)! : isNonScalarOuter(c.rt) ? c.rt : nullable(c.rt), src: (keys.has(c.name) ? "key" : "left") as "key" | "left", col: c })),
+      ...right.cols.filter((c) => !keys.has(c.name)).map((c) => ({ name: rName(c.name), rt: isNonScalarOuter(c.rt) ? c.rt : nullable(c.rt), src: "right" as const, col: c })),
     ];
     const live = this.#live?.get(node);
     const outSpec = live && fullSchema.length > 1 ? (fullSchema.filter((s) => live.has(s.name)).length ? fullSchema.filter((s) => live.has(s.name)) : [fullSchema[0]!]) : fullSchema;
     const packNull = (sql: Frag, rt: RType, u8b?: true): Frag => {
       let out: Frag = rt.kind === "bool" && u8b ? ["toBool(", sql, ")"] : sql;
-      if (!rt.nullable) out = ["toNullable(", out, ")"];
+      if (isNonScalarOuter(rt)) out = ["assumeNotNull(", out, ")"];
+      else if (!rt.nullable) out = ["toNullable(", out, ")"];
       return hasFloat(rt) ? ["materialize(", out, ")"] : out;
     };
     const [lCte, rCte] = [`${RESERVED}fl${this.#stages++}`, `${RESERVED}fr${this.#stages++}`];
@@ -2151,7 +2198,9 @@ class Printer {
     const b1ColsOf = (a: Side, b: Side): Column[] => outSpec.map((spec) => {
       if (spec.src === "right") {
         const rc = b.cols.get(spec.col.name)!;
-        const body: Frag = ["if(", b.seen!, " = 1, ", packNull(rc.sql!, rc.rt, rc.uint8Bool), ", NULL)"];
+        const body: Frag = isNonScalarOuter(spec.rt)
+          ? ["if(ifNull(", b.seen!, " = 1, 0), ", packNull(rc.sql!, rc.rt, rc.uint8Bool), ", ", outerDefault(spec.rt), ")"]
+          : ["if(", b.seen!, " = 1, ", packNull(rc.sql!, rc.rt, rc.uint8Bool), ", NULL)"];
         return { name: spec.name, rt: spec.rt, sql: span(at, hasFloat(spec.rt) ? ["materialize(", body, ")"] : body), size: 2, named: at };
       }
       const lc = a.cols.get(spec.name)!;
@@ -2159,7 +2208,9 @@ class Printer {
     });
     const b2ColsOf = (a: Side): Column[] => outSpec.map((spec) => {
       if (spec.src === "left") {
-        const body: Frag = ["CAST(NULL AS ", typeText(`Nullable(${nullable(spec.col.rt, false).text})`), ")"];
+        const body: Frag = isNonScalarOuter(spec.rt)
+          ? outerDefault(spec.rt)
+          : ["CAST(NULL AS ", typeText(`Nullable(${nullable(spec.col.rt, false).text})`), ")"];
         return { name: spec.name, rt: spec.rt, sql: span(at, hasFloat(spec.rt) ? ["materialize(", body, ")"] : body), size: 1, named: at };
       }
       const rc = a.cols.get(spec.src === "key" ? spec.name : spec.col.name)!;
@@ -2181,7 +2232,9 @@ class Printer {
         carry: b1ColsOf(a, b),
         finalize: (refs, mRef) => outSpec.map((spec, i) => {
           if (spec.src !== "right") return { name: spec.name, rt: spec.rt, sql: span(at, refs[i]!), size: 1, named: at };
-          const body: Frag = ["if(", mRef, " = 1, ", refs[i]!, ", NULL)"];
+          const body: Frag = isNonScalarOuter(spec.rt)
+            ? ["if(", mRef, " = 1, ", refs[i]!, ", ", outerDefault(spec.rt), ")"]
+            : ["if(", mRef, " = 1, ", refs[i]!, ", NULL)"];
           return { name: spec.name, rt: spec.rt, sql: span(at, hasFloat(spec.rt) ? ["materialize(", body, ")"] : body), size: 2, named: at };
         }),
       }));
@@ -2275,8 +2328,9 @@ class Printer {
         for (const c of r.cols.values()) {
           if (keys.has(c.name) || c.name === SEEN) continue;
           const name = (leftSchema?.size ? leftSchema.has(c.name) : l.cols.has(c.name)) ? c.name + node.rightSuffix : c.name;
-          rEntries.push({ name, rt: nullable(c.rt), idx: carry.length, ...(c.uint8Bool ? { u8b: true as const } : {}) });
-          carry.push({ ...c, name, rt: nullable(c.rt), sql: span(at, "if(", r.seen!, " = 1, ", c.sql!, ", NULL)"), size: 2, named: at });
+          const rt = isNonScalarOuter(c.rt) ? c.rt : nullable(c.rt);
+          rEntries.push({ name, rt, idx: carry.length, ...(c.uint8Bool ? { u8b: true as const } : {}) });
+          carry.push({ ...c, name, rt, sql: span(at, outerExpr([r.seen!, " = 1"], c.sql!, c.rt, true)), size: 2, named: at });
         }
         const laterIdx = node.knownAt ? carry.length : -1;
         let latRt: RType | undefined;
@@ -2306,7 +2360,7 @@ class Printer {
                   ? { name: c.name, rt: latRt!, sql: span(at, "if(", mRef, " = 1, ", refs[laterIdx]!, ", ", promoteSql(refs[i]!, c.rt, latRt!), ")"), size: 2, named: at }
                   : { name: c.name, rt: c.rt, sql: span(at, refs[i]!), size: 1, named: c.named, ...(c.uint8Bool ? { uint8Bool: true as const } : {}) },
             ),
-            ...rEntries.map((e): Column => ({ name: e.name, rt: e.rt, sql: span(at, "if(", mRef, " = 1, ", refs[e.idx]!, ", NULL)"), size: 2, named: at, ...(e.u8b ? { uint8Bool: true as const } : {}) })),
+            ...rEntries.map((e): Column => ({ name: e.name, rt: e.rt, sql: span(at, outerExpr([mRef, " = 1"], refs[e.idx]!, e.rt)), size: 2, named: at, ...(e.u8b ? { uint8Bool: true as const } : {}) })),
           ],
         };
       });
@@ -2333,7 +2387,7 @@ class Printer {
       for (const c of r.cols.values()) {
         if (keys.has(c.name) || c.name === SEEN) continue;
         const name = (leftSchema?.size ? leftSchema.has(c.name) : l.cols.has(c.name)) ? c.name + node.rightSuffix : c.name;
-        cols.push(node.how === "left" ? { ...c, name, rt: nullable(c.rt), sql: span(at, "if(", r.seen!, " = 1, ", c.sql!, ", NULL)"), size: 2, named: at } : { ...c, name, named: at });
+        cols.push(node.how === "left" ? { ...c, name, rt: isNonScalarOuter(c.rt) ? c.rt : nullable(c.rt), sql: span(at, outerExpr([r.seen!, " = 1"], c.sql!, c.rt, true)), size: 2, named: at } : { ...c, name, named: at });
       }
     }
     const stage = this.#mkJoinStage(node.how === "inner" || node.how === "semi" ? "ALL INNER JOIN" : "ALL LEFT JOIN", l, r, ons, cols, [], at);
@@ -4570,6 +4624,7 @@ function hasFloat(rt: RType): boolean {
   if (rt.kind === "float") return true;
   if (rt.kind === "array") return rt.item !== undefined && hasFloat(rt.item);
   if (rt.kind === "map") return (rt.key !== undefined && hasFloat(rt.key)) || (rt.item !== undefined && hasFloat(rt.item));
+  if (rt.kind === "tuple") return rt.elements !== undefined && rt.elements.some(hasFloat);
   if (rt.kind === "opaque") return /\bFloat(?:32|64)\b/.test(rt.text);
   return false;
 }

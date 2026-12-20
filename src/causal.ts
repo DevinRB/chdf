@@ -19,6 +19,7 @@ import type { PlanNode } from "./plan.ts";
 import { NO_PROOF, meets, prove, type Proof } from "./evidence.ts";
 import { NONE, bounds, finalized, peelTemporal, step, type Facts } from "./roles.ts";
 import { sourceKey, type Col } from "./sql.ts";
+import { resolveUnionSchema } from "./types.ts";
 
 const RANKED = /^(rowNumber|rank|denseRank)$/;
 
@@ -1205,7 +1206,9 @@ export function checkCausalPlan(
       case "union": {
         const inputs = node.inputs.map((inp, i) => analyze(inp, [...path, "inputs", i]));
         const facts = step(node, inputs.map((s) => s.facts));
-        const outCols = inputs[0]!.cols;
+        const outCols = node.byName
+          ? resolveUnionSchema(inputs.map((s) => s.cols), node.allowMissing ?? true)
+          : inputs[0]!.cols;
         const proof = prove(node, inputs.map((s) => s.proof), inputs.map((s) => s.facts), outCols, facts.verb);
         const boundedCols = new Set([...inputs[0]!.boundedCols].filter((c) => inputs.every((s) => s.boundedCols.has(c))));
         const colTaint = new Map<string, ColTaint>();

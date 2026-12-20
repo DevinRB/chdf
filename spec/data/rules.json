@@ -30,7 +30,7 @@
     {"id": "S5", "rule": "NULL is a group key and forms a group, unless `dropNull` is set. All NaN values collapse into one group key, and −0 collapses into 0."},
     {"id": "S6", "rule": "A NULL join key matches nothing, unless `nullsEqual` is set and supported by the server."},
     {"id": "S7", "rule": "An inner or left join whose right side lacks uniqueness evidence for its join keys raises `A-FANOUT`. `ANY` strictness is never emitted implicitly."},
-    {"id": "S8", "rule": "A right-side column of an outer or as-of join is NULL if and only if no right row matched, under both values of `join_use_nulls`."},
+    {"id": "S8", "rule": "A scalar column from an unmatched side of an outer or as-of join is NULL if and only if no row matched, and a non-scalar composite column (`Array`, `Map`, `Tuple`, `JSON`) stays non-nullable with its empty/type-default value, under both values of `join_use_nulls`."},
     {"id": "S9", "rule": "Join keys merge into one column. Other duplicate column names receive the configured suffix on the right side. Any remaining name collision fails with `E-DUPCOL`."},
     {"id": "S10", "rule": "A row pick takes all attributes from a single row. Without uniqueness evidence, it remains deterministic via a fallback tie-break and raises `A-NONUNIQUE-ORDER`."},
     {"id": "S11", "rule": "Distinct counts and quantiles are exact by default unless `approx` is set. Approximate results flag their output column."},

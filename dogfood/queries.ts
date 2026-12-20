@@ -1016,4 +1016,28 @@ export const questions: readonly Question[] = [
         .sortBy("workflow");
     },
   },
+  {
+    id: "issue-pull-work-stream",
+    asks: "Across open issues (with labels) and their latest open pull request, plus a unified work-item stream and newest completed run per workflow, what is active?",
+    // Exercises non-scalar outer join (issues.labels Array(LowCardinality(String))), schema-widening unionByName(), dedup(), and qualify() (#533, decision 0178).
+    frame: () => {
+      const latestPrPerIssue = pulls
+        .filter({ state: "open" }, (r) => r.closes.notNull())
+        .sortBy(desc("updated_at"), desc("number"))
+        .dedup("closes");
+      const issuesWithLabels = issues.select("number", "title", "labels");
+      const prRows = latestPrPerIssue
+        .leftJoin(issuesWithLabels, { on: { closes: "number" } })
+        .select((r) => ({ number: r.number, title: r.title, labels: r.labels, closes: r.closes }));
+      const latestRun = completedRuns()
+        .qualify((r) => rowNumber({ orderBy: [desc("created_at"), desc("id")] }).over({ by: r.workflow }).eq(1))
+        .select((r) => ({ number: r.id, title: r.workflow }));
+      return prRows
+        .unionByName(
+          issues.filter({ state: "open" }).select("title", "number", "labels"),
+          latestRun,
+        )
+        .sortBy("number", "title");
+    },
+  },
 ];

@@ -935,7 +935,7 @@ function planSteps(root: PlanNode): string[] {
         cur = cur.left;
         break;
       case "asofJoin": steps.push(`asofJoin(${cur.time[0]})`); cur = cur.left; break;
-      case "union": steps.push(`union(${cur.inputs.length})`); cur = cur.inputs[0]; break;
+      case "union": steps.push(`${cur.byName ? "unionByName" : "union"}(${cur.inputs.length})`); cur = cur.inputs[0]; break;
       case "latestBy": steps.push("latestBy"); cur = cur.source; break;
       case "explode": steps.push(cur.outer ? `explode(${cur.column}, outer)` : `explode(${cur.column})`); cur = cur.source; break;
       case "annotate": steps.push("withRoles"); cur = cur.source; break;

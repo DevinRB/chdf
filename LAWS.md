@@ -71,7 +71,7 @@ Each rule is verified by fixtures run across the settings matrix (L9): the Evide
 | S5 | NULL is a group key and forms a group, unless `dropNull` is set. All NaN values collapse into one group key, and −0 collapses into 0. | fixture | `semantics/S05` | M1A |
 | S6 | A NULL join key matches nothing, unless `nullsEqual` is set and supported by the server. | fixture | `semantics/S06` | M1A |
 | S7 | An inner or left join whose right side lacks uniqueness evidence for its join keys raises `A-FANOUT`. `ANY` strictness is never emitted implicitly. | fixture | `semantics/S07` | M1A |
-| S8 | A right-side column of an outer or as-of join is NULL if and only if no right row matched, under both values of `join_use_nulls`. | fixture | `semantics/S08` | M1A |
+| S8 | A scalar column from an unmatched side of an outer or as-of join is NULL if and only if no row matched, and a non-scalar composite column (`Array`, `Map`, `Tuple`, `JSON`) stays non-nullable with its empty/type-default value, under both values of `join_use_nulls`. | fixture | `semantics/S08` | M1A |
 | S9 | Join keys merge into one column. Other duplicate column names receive the configured suffix on the right side. Any remaining name collision fails with `E-DUPCOL`. | fixture | `semantics/S09` | M1A |
 | S10 | A row pick takes all attributes from a single row. Without uniqueness evidence, it remains deterministic via a fallback tie-break and raises `A-NONUNIQUE-ORDER`. | fixture | `semantics/S10` | M2 |
 | S11 | Distinct counts and quantiles are exact by default unless `approx` is set. Approximate results flag their output column. | fixture | `semantics/S11` | M1A |

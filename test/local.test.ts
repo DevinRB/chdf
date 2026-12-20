@@ -4400,7 +4400,110 @@ test("§8.1, S19, L3, L5 [fixture]: toLocal().unbrand() matches ClickHouse and r
   }
 });
 
+test("S8, S10, §5.2, §5.7 [fixture]: toLocal() matches ClickHouse for non-scalar JSON/Array/Map/Tuple outer joins, unionByName(), dedup(), and qualify() (#533, decision 0178)", async () => {
+  db.exec("DROP TABLE IF EXISTS default.loc533_l");
+  db.exec("DROP TABLE IF EXISTS default.loc533_r");
+  db.exec("DROP TABLE IF EXISTS default.loc533_a");
+  db.exec("DROP TABLE IF EXISTS default.loc533_b");
+  db.exec("CREATE TABLE default.loc533_l (k UInt32, ts DateTime64(3, 'UTC'), lx Int32, ldoc JSON) ENGINE = Memory");
+  db.exec("INSERT INTO default.loc533_l VALUES (1, '2026-01-01 00:05:00.000', 10, '{\"l\":1}'), (2, '2026-01-01 00:05:00.000', 20, '{\"l\":2}')");
+  db.exec("CREATE TABLE default.loc533_r (k UInt32, ts DateTime64(3, 'UTC'), seq UInt32, rx Int32, tags Array(String), meta Map(String, Int32), pair Tuple(Int32, String), doc JSON) ENGINE = Memory");
+  db.exec("INSERT INTO default.loc533_r VALUES (1, '2026-01-01 00:04:00.000', 1, 5, ['a'], map('x', 1), tuple(3, 'hi'), '{\"r\":1}'), (1, '2026-01-01 00:04:00.000', 2, 15, ['b'], map('y', 2), tuple(7, 'ok'), '{\"r\":2}'), (3, '2026-01-01 00:01:00.000', 1, 30, ['c'], map('z', 3), tuple(9, 'go'), '{\"r\":3}')");
+  db.exec("CREATE TABLE default.loc533_a (id Int32, s String, arr Array(Int32), only_a UInt16, doc JSON) ENGINE = Memory");
+  db.exec("INSERT INTO default.loc533_a VALUES (1, 'hi', [1, 2], 7, '{\"k\":1}')");
+  db.exec("CREATE TABLE default.loc533_b (arr Array(Nullable(Int64)), s Nullable(String), id Int64, only_b Tuple(Int32, String)) ENGINE = Memory");
+  db.exec("INSERT INTO default.loc533_b VALUES ([10, NULL], NULL, 9007199254740993, tuple(4, 'ok'))");
+  const conn = await connect({ url: "http://127.0.0.1:8123", transport: db.transport() });
+  try {
+    const lRef = tableRef("default", "loc533_l", { k: t.UInt32, ts: t.DateTime64(3, "UTC"), lx: t.Int32, ldoc: t.JSON });
+    const rRef = tableRef("default", "loc533_r", { k: t.UInt32, ts: t.DateTime64(3, "UTC"), seq: t.UInt32, rx: t.Int32, tags: t.Array(t.String), meta: t.Map(t.String, t.Int32), pair: t.Tuple(t.Int32, t.String), doc: t.JSON });
+    const aRef = tableRef("default", "loc533_a", { id: t.Int32, s: t.String, arr: t.Array(t.Int32), only_a: t.UInt16, doc: t.JSON });
+    const bRef = tableRef("default", "loc533_b", { arr: t.Array(t.Nullable(t.Int64)), s: t.Nullable(t.String), id: t.Int64, only_b: t.Tuple(t.Int32, t.String) });
 
+    const [lTbl, rTbl, aTbl, bTbl] = await Promise.all([
+      conn.attach(lRef).collect(),
+      conn.attach(rRef).collect(),
+      conn.attach(aRef).collect(),
+      conn.attach(bRef).collect(),
+    ]);
 
+    // Arrow decoding from embedded ClickHouse preserves Array/Map/Tuple dtypes, while JSON arrives as String
+    // (tested separately below via fromRows with explicit t.JSON).
+    const rDedupLoc = toLocal(rTbl).sortBy(desc("seq")).dedup("k");
+    const lj = toLocal(lTbl).leftJoin(rDedupLoc, { on: "k", suffix: "_r" }).sortBy("k").collect();
+    assert.deepEqual(lj.col("tags").get(1), []);
+    assert.equal((lj.col("meta").get(1) as Map<string, number>).size, 0);
+    assert.deepEqual(lj.col("pair").get(1), [0, ""]);
+    assert.equal(lj.col("rx").get(1), null);
+    assert.equal(lj.col("tags").info.dtype.kind, "array");
+    assert.equal(lj.col("meta").info.dtype.kind, "map");
+    assert.equal(lj.col("pair").info.dtype.kind, "tuple");
 
+    const fj = toLocal(lTbl).join(rDedupLoc, { on: "k", how: "full", suffix: "_r" }).sortBy("k").collect();
+    assert.equal(fj.numRows, 3);
+    assert.deepEqual(fj.col("tags").get(1), []);
+    assert.deepEqual(fj.col("pair").get(1), [0, ""]);
 
+    const af = toLocal(lTbl).asofJoin(rTbl, { on: "k", time: ["ts", "ts"], tieBreak: "seq", suffix: "_r" }).sortBy("k").collect();
+    assert.deepEqual(af.col("tags").get(1), []);
+    assert.deepEqual(af.col("pair").get(0), [7, "ok"]);
+    assert.deepEqual(af.col("pair").get(1), [0, ""]);
+
+    // Explicit t.JSON tables keep dtype { kind: "json" } and default to "{}" (non-nullable) on unmatched outer rows.
+    const { fromRows } = await import("../src/io.ts");
+    const lJson = fromRows(
+      [
+        { k: 1, ts: "2026-01-01T00:05:00.000Z", ldoc: "{\"l\":1}" },
+        { k: 2, ts: "2026-01-01T00:05:00.000Z", ldoc: "{\"l\":2}" },
+      ],
+      { columns: { k: t.UInt32, ts: t.DateTime64(3, "UTC"), ldoc: t.JSON } },
+    );
+    const rJson = fromRows(
+      [
+        { k: 1, ts: "2026-01-01T00:04:00.000Z", seq: 1, doc: "{\"r\":1}" },
+        { k: 1, ts: "2026-01-01T00:04:00.000Z", seq: 2, doc: "{\"r\":2}" },
+        { k: 3, ts: "2026-01-01T00:01:00.000Z", seq: 1, doc: "{\"r\":3}" },
+      ],
+      { columns: { k: t.UInt32, ts: t.DateTime64(3, "UTC"), seq: t.UInt32, doc: t.JSON } },
+    );
+    const rJsonDedup = toLocal(rJson).sortBy(desc("seq")).dedup("k");
+    const ljJson = toLocal(lJson).leftJoin(rJsonDedup, { on: "k", suffix: "_r" }).sortBy("k").collect();
+    assert.equal(ljJson.col("doc").get(1), "{}");
+    assert.equal(ljJson.col("doc").info.dtype.kind, "json");
+    const fjJson = toLocal(lJson).join(rJsonDedup, { on: "k", how: "full", suffix: "_r" }).sortBy("k").collect();
+    assert.equal(fjJson.col("ldoc").get(2), "{}");
+    assert.equal(fjJson.col("doc").get(1), "{}");
+    const afJson = toLocal(lJson).asofJoin(rJson, { on: "k", time: ["ts", "ts"], tieBreak: "seq", suffix: "_r" }).sortBy("k").collect();
+    assert.equal(afJson.col("doc").get(1), "{}");
+
+    // 2. unionByName() widening, reordering, missing scalar NULL + composite empty defaults, and allowMissing: false
+    const uLoc = toLocal(aTbl).unionByName(bTbl).sortBy("id").collect();
+    assert.deepEqual(uLoc.col("id").toArray(), [1n, 9007199254740993n]);
+    assert.deepEqual(uLoc.col("s").toArray(), ["hi", null]);
+    assert.deepEqual(uLoc.col("arr").get(0), [1n, 2n]);
+    assert.deepEqual(uLoc.col("arr").get(1), [10n, null]);
+    assert.deepEqual(uLoc.col("only_a").toArray(), [7, null]);
+    assert.deepEqual(uLoc.col("only_b").get(0), [0, ""]);
+    assert.equal(codeOf(() => toLocal(aTbl).unionByName(bTbl, { allowMissing: false })), "E-TYPE");
+
+    const aJson = fromRows([{ id: 1, doc: "{\"k\":1}" }], { columns: { id: t.Int32, doc: t.JSON } });
+    const bJson = fromRows([{ id: 2 }], { columns: { id: t.Int64 } });
+    const uJson = toLocal(aJson).unionByName(bJson).sortBy("id").collect();
+    assert.equal(uJson.col("doc").get(1), "{}");
+    assert.equal(uJson.col("doc").info.dtype.kind, "json");
+
+    // 3. qualify() window predicate without leaked columns
+    const ql = toLocal(rTbl)
+      .qualify((r) => rowNumber({ orderBy: [desc("seq")] }).over({ by: r.k }).eq(1))
+      .select("k", "seq", "rx")
+      .sortBy("k")
+      .collect();
+    assert.deepEqual(ql.toObjects(), [{ k: 1, seq: 2, rx: 15 }, { k: 3, seq: 1, rx: 30 }]);
+  } finally {
+    await conn.disconnect();
+    db.exec("DROP TABLE IF EXISTS default.loc533_l");
+    db.exec("DROP TABLE IF EXISTS default.loc533_r");
+    db.exec("DROP TABLE IF EXISTS default.loc533_a");
+    db.exec("DROP TABLE IF EXISTS default.loc533_b");
+  }
+});

@@ -2843,6 +2843,56 @@ const c536WarnEvent: QueryEvent = {
 
 const c536Filter: CacheInvalidationFilter = { planHash: "p1" };
 
+// Issue #533: non-scalar outer joins keep nullable: false; unionByName widens & fills; dedup/qualify preserve schema.
+type Left533 = {
+  readonly k: ColType<TInt<32, false>, false>;
+  readonly x: ColType<TInt<32, true>, false>;
+};
+type Right533 = {
+  readonly k: ColType<TInt<32, false>, false>;
+  readonly rx: ColType<TInt<32, true>, false>;
+  readonly tags: ColType<TArray<TStr, false>, false>;
+  readonly meta: ColType<TMap<TStr, TInt<32, true>>, false>;
+  readonly pair: ColType<TTuple<readonly [ColType<TInt<32, true>, false>, ColType<TStr, false>]>, false>;
+  readonly doc: ColType<TJson, false>;
+};
+const l533 = null as unknown as Frame<Left533>;
+const r533 = null as unknown as Frame<Right533>;
+const j533 = l533.leftJoin(r533, { on: "k" });
+type J533 = typeof j533 extends Frame<infer S> ? S : never;
+assert<Equal<J533["rx"], ColType<TInt<32, true>, true>>>();
+assert<Equal<J533["tags"], ColType<TArray<TStr, false>, false>>>();
+assert<Equal<J533["meta"], ColType<TMap<TStr, TInt<32, true>>, false>>>();
+assert<Equal<J533["pair"], ColType<TTuple<readonly [ColType<TInt<32, true>, false>, ColType<TStr, false>]>, false>>>();
+assert<Equal<J533["doc"], ColType<TJson, false>>>();
+
+type U533A = {
+  readonly id: ColType<TInt<32, true>, false>;
+  readonly s: ColType<TStr, false>;
+  readonly tags: ColType<TArray<TStr, false>, false>;
+};
+type U533B = {
+  readonly s: ColType<TStr, true>;
+  readonly id: ColType<TInt<64, true>, false>;
+  readonly extra: ColType<TInt<16, false>, false>;
+};
+const u533 = (null as unknown as Frame<U533A>).unionByName(null as unknown as Frame<U533B>);
+type U533 = typeof u533 extends Frame<infer S> ? S : never;
+assert<Equal<U533["id"], ColType<TInt<64, true>, false>>>();
+assert<Equal<U533["s"], ColType<TStr, true>>>();
+assert<Equal<U533["tags"], ColType<TArray<TStr, false>, false>>>();
+assert<Equal<U533["extra"], ColType<TInt<16, false>, true>>>();
+
+const d533 = l533.dedup("k").qualify((row) => row.x.gt(0));
+assert<Equal<typeof d533, Frame<Left533>>>();
+
+const loc533 = (null as unknown as LocalFrame<U533A>)
+  .unionByName(null as unknown as LocalFrame<U533B>)
+  .dedup("id")
+  .qualify((row) => row.id.gt(0));
+type Loc533 = typeof loc533 extends LocalFrame<infer S> ? S : never;
+assert<Equal<Loc533["extra"], ColType<TInt<16, false>, true>>>();
+
 export {
   c536Stats,
   c536InvCount,
@@ -2857,4 +2907,8 @@ export {
   c536Event,
   c536WarnEvent,
   c536Filter,
+  j533,
+  u533,
+  d533,
+  loc533,
 };

@@ -361,6 +361,100 @@ export function fullKeyType(a: RType, b: RType): RType | string {
   }
 }
 
+/** Whether a type is a non-scalar composite (`Array`, `Map`, `Tuple`, `JSON`) that stays non-nullable with an empty/type default on outer joins (S8, decision 0178). */
+export const isNonScalarOuter = (rt: RType): boolean =>
+  rt.kind === "array" || rt.kind === "map" || rt.kind === "tuple" || rt.kind === "json";
+
+/** Output runtime type for a column from an unmatched outer-join side or absent `unionByName` branch (S8, decision 0178). */
+export const outerRt = (rt: RType): RType => (isNonScalarOuter(rt) ? rt : nullable(rt, true));
+
+/** Lossless common ClickHouse type uniting two columns by name (`unionByName`, decision 0178), or a refusal message. */
+export function unionColType(a: RType, b: RType): RType | string {
+  if (a.kind === "any" || b.kind === "any") return ANY;
+  if (isNonScalarOuter(a) && a.text === b.text && a.text) return a;
+  if (a.text === b.text && a.text) return isNonScalarOuter(a) ? a : nullable(a, a.nullable || b.nullable);
+  if (a.kind === "array" && b.kind === "array" && a.item && b.item) {
+    const elem = unionColType(a.item, b.item);
+    if (typeof elem === "string") return elem;
+    return elem.kind === "any" || !elem.text
+      ? ANY
+      : Object.freeze({ kind: "array", nullable: false, text: `Array(${elem.nullable ? `Nullable(${elem.text})` : elem.text})`, item: elem });
+  }
+  if (a.kind === "map" && b.kind === "map" && a.key && b.key && a.item && b.item) {
+    const k = unionColType(a.key, b.key);
+    if (typeof k === "string") return k;
+    if (k.nullable) return "Map keys cannot be Nullable in ClickHouse.";
+    const v = unionColType(a.item, b.item);
+    if (typeof v === "string") return v;
+    return k.kind === "any" || v.kind === "any" || !k.text || !v.text
+      ? ANY
+      : Object.freeze({ kind: "map", nullable: false, text: `Map(${k.text}, ${v.nullable ? `Nullable(${v.text})` : v.text})`, key: k, item: v });
+  }
+  if (a.kind === "time" && b.kind === "time") {
+    const tzA = tzOf(a);
+    const tzB = tzOf(b);
+    if (tzA !== tzB) return `Cannot unite ${a.text} and ${b.text} with differing time zones: cast one side to a shared time zone before unionByName().`;
+  }
+  const merged = fullKeyType(a, b);
+  return typeof merged === "string" ? merged.replaceAll("full join", "unionByName()") : merged;
+}
+
+/** Resolve unified column list (first-seen order, widened types, S8 missing defaults) across `unionByName` branches (decision 0178). */
+export function resolveUnionSchema(
+  branches: readonly (readonly { readonly name: string; readonly rt: RType }[])[],
+  allowMissing: boolean,
+): readonly { readonly name: string; readonly rt: RType }[] {
+  const order: string[] = [];
+  const maps = branches.map((cols) => {
+    const map = new Map<string, RType>();
+    for (const c of cols) {
+      if (!map.has(c.name)) {
+        if (!order.includes(c.name)) order.push(c.name);
+        map.set(c.name, c.rt);
+      }
+    }
+    return map;
+  });
+  if (!allowMissing) {
+    for (let i = 0; i < maps.length; i++) {
+      const m = maps[i]!;
+      for (const name of order) {
+        if (!m.has(name)) {
+          fail("E-TYPE", `unionByName({ allowMissing: false }) requires all branches to share the same column set, but branch ${i + 1} is missing column ${JSON.stringify(name)}.`);
+        }
+      }
+    }
+  }
+  return order.map((name) => {
+    let acc: RType | undefined;
+    let missing = false;
+    for (const m of maps) {
+      const rt = m.get(name);
+      if (rt === undefined) {
+        missing = true;
+        continue;
+      }
+      if (acc === undefined) {
+        acc = rt;
+      } else {
+        const merged = unionColType(acc, rt);
+        if (typeof merged === "string") {
+          fail("E-TYPE", `unionByName() cannot unite column ${JSON.stringify(name)} (${acc.nullable ? `Nullable(${acc.text})` : acc.text} vs ${rt.nullable ? `Nullable(${rt.text})` : rt.text}): ${merged}`);
+        }
+        acc = merged;
+      }
+    }
+    let finalRt = acc!;
+    if (missing) {
+      if (finalRt.kind === "opaque") {
+        fail("E-TYPE", `unionByName() cannot fill missing opaque column ${JSON.stringify(name)} (${finalRt.text || finalRt.kind}).`);
+      }
+      finalRt = finalRt.kind === "any" ? ANY : outerRt(finalRt);
+    }
+    return { name, rt: finalRt };
+  });
+}
+
 /**
  * Promoted column type for `join({ knownAt: "later" })` / `join({ recordedAt: "later" })`,
  * or a human-readable mismatch reason when the two clocks cannot share a timeline (S15, S27).

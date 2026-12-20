@@ -6,9 +6,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Engine } from "../dogfood/engine.ts";
-import { ChdfError } from "../src/index.ts";
+import { ChdfError, desc, law, rowNumber, t, tableRef } from "../src/index.ts";
 import { Lab, asofSample, exprSample, limitBySample, orderedRowSample, resampleSample, rollTimeSample, temporalSample, unionSample, type Verdict } from "./differential.ts";
 import { frameOf, show, shrink, sizeOf, type Case } from "./generate.ts";
+import { interpret, type Table as RefTable } from "./reference.ts";
 import { mapFaults } from "./sourcemap.ts";
 
 const CASES = Number(process.env["CHDF_REFERENCE_CASES"] ?? 250);
@@ -294,3 +295,132 @@ test("§5.2, S5 [property]: on generated tables, limitBy() across single/multi b
   for (const [what, n] of Object.entries(held)) assert.ok(n >= 1, `no V1 limitBy case held ${what}: ${JSON.stringify(held)}`);
   console.log(`V1 limitBys compared: ${limitBys.length} of ${CASES}; ${JSON.stringify(held)}`);
 });
+
+test("S8, S10, §5.2 [fixture]: interpret() matches expected semantics for non-scalar Array/Map/Tuple/JSON outer joins, unionByName(), dedup(), and qualify() (#533, decision 0178)", () => {
+  const ts1 = String(Date.parse("2026-01-01T00:05:00.000Z"));
+  const ts0 = String(Date.parse("2026-01-01T00:04:00.000Z"));
+  const tsOld = String(Date.parse("2026-01-01T00:01:00.000Z"));
+
+  const lTable: RefTable = {
+    columns: [
+      { name: "k", type: "UInt32" },
+      { name: "ts", type: "DateTime64(3, 'UTC')" },
+      { name: "lx", type: "Int32" },
+      { name: "ltags", type: "Array(String)" },
+      { name: "ldoc", type: "JSON" },
+    ],
+    rows: [
+      ["1", ts1, "10", '["a"]', '{"side":"l1"}'],
+      ["2", ts1, "20", '["b"]', '{"side":"l2"}'],
+    ],
+  };
+  const rTable: RefTable = {
+    columns: [
+      { name: "k", type: "UInt32" },
+      { name: "ts", type: "DateTime64(3, 'UTC')" },
+      { name: "seq", type: "UInt32" },
+      { name: "rx", type: "Int32" },
+      { name: "tags", type: "Array(Nullable(String))" },
+      { name: "meta", type: "Map(String, Float64)" },
+      { name: "pair", type: "Tuple(Nullable(Int32), Enum8('a' = 1, 'b' = 2))" },
+      { name: "doc", type: "JSON" },
+    ],
+    rows: [
+      ["1", ts0, "1", "5", '["t1",null]', '[["q","0.5"]]', '[null,"b"]', '{"p":1}'],
+      ["1", ts0, "2", "15", '["t2"]', '[["w","2.5"]]', '[7,"b"]', '{"p":2}'],
+      ["3", tsOld, "1", "30", '["t3"]', '[["q","1"]]', '[9,"a"]', '{"p":3}'],
+    ],
+  };
+  const uATable: RefTable = {
+    columns: [
+      { name: "id", type: "Int32" },
+      { name: "s", type: "String" },
+      { name: "arr", type: "Array(Int32)" },
+      { name: "only_a", type: "UInt16" },
+      { name: "doc", type: "JSON" },
+    ],
+    rows: [
+      ["1", "hi", '["1","2"]', "7", '{"k":1}'],
+    ],
+  };
+  const uBTable: RefTable = {
+    columns: [
+      { name: "arr", type: "Array(Nullable(Int64))" },
+      { name: "s", type: "Nullable(String)" },
+      { name: "id", type: "Int64" },
+      { name: "only_b", type: "Tuple(Int32, String)" },
+    ],
+    rows: [
+      ['["10",null]', null, "9007199254740993", '["4","ok"]'],
+    ],
+  };
+
+  const tables = new Map<string, RefTable>([
+    [`${DB}.j_left`, lTable],
+    [`${DB}.j_right`, rTable],
+    [`${DB}.u_a`, uATable],
+    [`${DB}.u_b`, uBTable],
+  ]);
+
+  const lRef = tableRef(DB, "j_left", { k: t.UInt32, ts: t.DateTime64(3, "UTC"), lx: t.Int32, ltags: t.Array(t.String), ldoc: t.JSON });
+  const rRef = tableRef(DB, "j_right", {
+    k: t.UInt32,
+    ts: t.DateTime64(3, "UTC"),
+    seq: t.UInt32,
+    rx: t.Int32,
+    tags: t.Array(t.Nullable(t.String)),
+    meta: t.Map(t.String, t.Float64),
+    pair: t.Tuple(t.Nullable(t.Int32), t.Enum8("a", "b")),
+    doc: t.JSON,
+  });
+  const uA = tableRef(DB, "u_a", { id: t.Int32, s: t.String, arr: t.Array(t.Int32), only_a: t.UInt16, doc: t.JSON });
+  const uB = tableRef(DB, "u_b", { arr: t.Array(t.Nullable(t.Int64)), s: t.Nullable(t.String), id: t.Int64, only_b: t.Tuple(t.Int32, t.String) });
+
+  const pick = (ans: ReturnType<typeof interpret>, cols: string[]) => {
+    const idxs = cols.map((c) => ans.columns.findIndex((col) => col.name === c));
+    return ans.rows.map((row) => Object.fromEntries(cols.map((c, i) => [c, row[idxs[i]!]])));
+  };
+
+  // 1. leftJoin, fullJoin, and left asofJoin keep non-scalar columns non-nullable with empty/type defaults.
+  const rDedup = rRef.sortBy(desc("seq")).dedup("k");
+  const ljAns = interpret(lRef.leftJoin(rDedup, { on: "k", suffix: "_r" }).sortBy("k").toIR(), tables);
+  assert.deepEqual(
+    ljAns.columns.filter((c) => ["tags", "meta", "pair", "doc", "rx"].includes(c.name)).map((c) => [c.name, c.type.nullable]),
+    [["rx", true], ["tags", false], ["meta", false], ["pair", false], ["doc", false]],
+  );
+  assert.deepEqual(pick(ljAns, ["k", "rx", "tags", "meta", "pair", "doc"]), [
+    { k: 1n, rx: 15n, tags: ["t2"], meta: [["w", 2.5]], pair: [7n, "b"], doc: '{"p":2}' },
+    { k: 2n, rx: null, tags: [], meta: [], pair: [null, "a"], doc: "{}" },
+  ]);
+
+  const fjAns = interpret(lRef.join(rDedup, { on: "k", how: "full", suffix: "_r" }).sortBy("k").toIR(), tables);
+  assert.deepEqual(pick(fjAns, ["k", "lx", "ltags", "ldoc", "rx", "tags", "meta", "pair", "doc"]), [
+    { k: 1n, lx: 10n, ltags: ["a"], ldoc: '{"side":"l1"}', rx: 15n, tags: ["t2"], meta: [["w", 2.5]], pair: [7n, "b"], doc: '{"p":2}' },
+    { k: 2n, lx: 20n, ltags: ["b"], ldoc: '{"side":"l2"}', rx: null, tags: [], meta: [], pair: [null, "a"], doc: "{}" },
+    { k: 3n, lx: null, ltags: [], ldoc: "{}", rx: 30n, tags: ["t3"], meta: [["q", 1]], pair: [9n, "a"], doc: '{"p":3}' },
+  ]);
+
+  const afAns = interpret(lRef.asofJoin(rRef, { on: "k", time: ["ts", "ts"], tieBreak: "seq", suffix: "_r" }).sortBy("k").toIR(), tables);
+  assert.deepEqual(pick(afAns, ["k", "rx", "tags", "meta", "pair", "doc"]), [
+    { k: 1n, rx: 15n, tags: ["t2"], meta: [["w", 2.5]], pair: [7n, "b"], doc: '{"p":2}' },
+    { k: 2n, rx: null, tags: [], meta: [], pair: [null, "a"], doc: "{}" },
+  ]);
+
+  // 2. unionByName() reorders, widens, and fills missing scalar NULL + non-scalar empty/type defaults.
+  const uAns = interpret(uA.unionByName(uB).sortBy("id").toIR(), tables);
+  assert.deepEqual(pick(uAns, ["id", "s", "arr", "only_a", "doc", "only_b"]), [
+    { id: 1n, s: "hi", arr: [1n, 2n], only_a: 7n, doc: '{"k":1}', only_b: [0n, ""] },
+    { id: 9007199254740993n, s: null, arr: [10n, null], only_a: null, doc: "{}", only_b: [4n, "ok"] },
+  ]);
+
+  // 3. qualify() filters by window predicate without leaking internal helper columns.
+  const qAns = interpret(
+    rRef.expect(law.unique("k", "seq"), { assume: true }).qualify((r) => rowNumber({ orderBy: [desc("seq")] }).over({ by: r.k }).eq(1), (r) => r.rx.gt(0)).select("k", "seq", "rx").sortBy("k").toIR(),
+    tables,
+  );
+  assert.deepEqual(pick(qAns, ["k", "seq", "rx"]), [
+    { k: 1n, seq: 2n, rx: 15n },
+    { k: 3n, seq: 1n, rx: 30n },
+  ]);
+});
+

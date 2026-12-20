@@ -8555,3 +8555,238 @@ test("§8.1, §13, S15 [fixture]: unbrand() suppresses A-SCHEME-MISMATCH with ze
   }
 });
 
+test("S8, S10, §5.2, L9 [fixture]: non-scalar Array/Map/Tuple/JSON outer joins (left/full/asof), unionByName(), dedup(), and qualify() match across join_use_nulls=0/1 and JIT (#533, decision 0178)", async () => {
+  const dbName = "ergonomics_533_live";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  try {
+    db.exec(`
+      CREATE TABLE ${dbName}.j_left (
+        k UInt32,
+        ts DateTime64(3, 'UTC'),
+        lx Int32,
+        ltags Array(String),
+        ldoc JSON
+      ) ENGINE = Memory
+    `);
+    db.exec(`
+      INSERT INTO ${dbName}.j_left VALUES
+        (1, '2026-01-01 00:05:00.000', 10, ['a'], '{"side":"l1"}'),
+        (2, '2026-01-01 00:05:00.000', 20, ['b'], '{"side":"l2"}')
+    `);
+    db.exec(`
+      CREATE TABLE ${dbName}.j_right (
+        k UInt32,
+        ts DateTime64(3, 'UTC'),
+        seq UInt32,
+        rx Int32,
+        tags Array(Nullable(String)),
+        meta Map(String, Float64),
+        pair Tuple(Nullable(Int32), Enum8('a' = 1, 'b' = 2)),
+        doc JSON
+      ) ENGINE = Memory
+    `);
+    db.exec(`
+      INSERT INTO ${dbName}.j_right VALUES
+        (1, '2026-01-01 00:04:00.000', 1, 5, ['t1', NULL], map('z', -0.0), tuple(NULL, 'b'), '{"p":1}'),
+        (1, '2026-01-01 00:04:00.000', 2, 15, ['t2'], map('w', 2.5), tuple(7, 'b'), '{"p":2}'),
+        (3, '2026-01-01 00:01:00.000', 1, 30, ['t3'], map('q', 1.0), tuple(9, 'a'), '{"p":3}')
+    `);
+    db.exec(`
+      CREATE TABLE ${dbName}.u_a (
+        id Int32,
+        s String,
+        d Decimal(9, 2),
+        f Float32,
+        dt Date,
+        ts DateTime('UTC'),
+        ip IPv4,
+        arr Array(Int32),
+        mp Map(String, Int32),
+        doc JSON,
+        only_a UInt16
+      ) ENGINE = Memory
+    `);
+    db.exec(`
+      INSERT INTO ${dbName}.u_a VALUES
+        (1, 'hi', 1.25, 1.5, '2026-01-02', '2026-01-02 03:04:05', '1.2.3.4', [1, 2], map('x', 1), '{"a":1}', 7)
+    `);
+    db.exec(`
+      CREATE TABLE ${dbName}.u_b (
+        mp Map(String, Nullable(Int64)),
+        arr Array(Nullable(Int64)),
+        ip IPv6,
+        ts DateTime64(3, 'UTC'),
+        dt Date32,
+        f Float64,
+        d Decimal(18, 4),
+        s Nullable(String),
+        id Int64,
+        fx FixedString(4),
+        en Enum8('x' = 1, 'y' = 2)
+      ) ENGINE = Memory
+    `);
+    db.exec(`
+      INSERT INTO ${dbName}.u_b VALUES
+        (map('y', NULL), [10, NULL], '::1', '2026-01-02 03:04:05.250', '2026-01-03', 2.5, 3.1250, NULL, 9007199254740993, 'ab', 'y')
+    `);
+    db.exec(`
+      CREATE TABLE ${dbName}.u_c (
+        id UInt32,
+        s FixedString(4),
+        en String,
+        only_c Tuple(Int32, String)
+      ) ENGINE = Memory
+    `);
+    db.exec(`
+      INSERT INTO ${dbName}.u_c VALUES
+        (3, 'cd', 'z', tuple(4, 'ok'))
+    `);
+
+    const lRef = tableRef(dbName, "j_left", {
+      k: t.UInt32,
+      ts: t.DateTime64(3, "UTC"),
+      lx: t.Int32,
+      ltags: t.Array(t.String),
+      ldoc: t.JSON,
+    });
+    const rRef = tableRef(dbName, "j_right", {
+      k: t.UInt32,
+      ts: t.DateTime64(3, "UTC"),
+      seq: t.UInt32,
+      rx: t.Int32,
+      tags: t.Array(t.Nullable(t.String)),
+      meta: t.Map(t.String, t.Float64),
+      pair: t.Tuple(t.Nullable(t.Int32), t.Enum8("a", "b")),
+      doc: t.JSON,
+    });
+    const uA = tableRef(dbName, "u_a", {
+      id: t.Int32,
+      s: t.String,
+      d: t.Decimal(9, 2),
+      f: t.Float32,
+      dt: t.Date,
+      ts: t.DateTime("UTC"),
+      ip: t.IPv4,
+      arr: t.Array(t.Int32),
+      mp: t.Map(t.String, t.Int32),
+      doc: t.JSON,
+      only_a: t.UInt16,
+    });
+    const uB = tableRef(dbName, "u_b", {
+      mp: t.Map(t.String, t.Nullable(t.Int64)),
+      arr: t.Array(t.Nullable(t.Int64)),
+      ip: t.IPv6,
+      ts: t.DateTime64(3, "UTC"),
+      dt: t.Date32,
+      f: t.Float64,
+      d: t.Decimal(18, 4),
+      s: t.Nullable(t.String),
+      id: t.Int64,
+      fx: t.FixedString(4),
+      en: t.Enum8("x", "y"),
+    });
+    const uC = tableRef(dbName, "u_c", {
+      id: t.UInt32,
+      s: t.FixedString(4),
+      en: t.String,
+      only_c: t.Tuple(t.Int32, t.String),
+    });
+
+    const settingsList: Record<string, string | number>[] = [
+      {},
+      { join_use_nulls: 0 },
+      { join_use_nulls: 1 },
+      { join_use_nulls: 0, min_count_to_compile_expression: 0 },
+      { join_use_nulls: 1, min_count_to_compile_expression: 0 },
+    ];
+
+    // 1. leftJoin (normal + two-sided where), fullJoin (normal + two-sided where), and asofJoin (native + fallback)
+    const rDedup = rRef.sortBy(desc("seq")).dedup("k");
+    const qLeft = lRef.leftJoin(rDedup, { on: "k", suffix: "_r" }).sortBy("k");
+    const qLeftWhere = lRef.leftJoin(rRef, { on: "k", suffix: "_r", where: (l, r) => l.lx.lt(r.rx) }).sortBy("k", "seq");
+    const qFull = lRef.join(rDedup, { on: "k", how: "full", suffix: "_r" }).sortBy("k");
+    const qFullWhere = lRef.join(rRef, { on: "k", how: "full", suffix: "_r", where: (l, r) => l.lx.lt(r.rx) }).sortBy("k", "seq");
+    const qAsofFallback = lRef.asofJoin(rRef, { on: "k", time: ["ts", "ts"], tieBreak: "seq", suffix: "_r" }).sortBy("k");
+    const qAsofNative = lRef.asofJoin(rRef.expect(law.unique("k", "ts"), { assume: true }).filter((r) => r.seq.eq(2).or(r.k.eq(3))), { on: "k", time: ["ts", "ts"], tieBreak: "unique", suffix: "_r" }).sortBy("k");
+
+    // Non-scalar columns stay non-nullable in info().fields; scalar columns become nullable.
+    const leftNulls = Object.fromEntries(qLeft.info().fields.map((f) => [f.name, f.nullable]));
+    assert.deepEqual([leftNulls["tags"], leftNulls["meta"], leftNulls["pair"], leftNulls["doc"], leftNulls["rx"]], [false, false, false, false, true]);
+    const fullNulls = Object.fromEntries(qFull.info().fields.map((f) => [f.name, f.nullable]));
+    assert.deepEqual([fullNulls["ltags"], fullNulls["ldoc"], fullNulls["lx"], fullNulls["tags"], fullNulls["meta"], fullNulls["pair"], fullNulls["doc"], fullNulls["rx"]], [false, false, true, false, false, false, false, true]);
+
+    for (const settings of settingsList) {
+      const tag = JSON.stringify(settings);
+      const lRows = db.run(qLeft.assign((r) => ({ p: r.doc.jsonPath("p", t.Int64) })).drop("ldoc", "doc"), settings);
+      assert.deepEqual(lRows, [
+        { k: "1", ts: "2026-01-01 00:05:00.000", lx: "10", ltags: "['a']", ts_r: "2026-01-01 00:04:00.000", seq: "2", rx: "15", tags: "['t2']", meta: "{'w':2.5}", pair: "(7,'b')", p: "2" },
+        { k: "2", ts: "2026-01-01 00:05:00.000", lx: "20", ltags: "['b']", ts_r: null, seq: null, rx: null, tags: "[]", meta: "{}", pair: "(NULL,'a')", p: null },
+      ], tag);
+
+      const lwRows = db.run(qLeftWhere.select("k", "seq", "tags", "meta", "pair", "rx"), settings);
+      assert.deepEqual(lwRows, [
+        { k: "1", seq: "2", tags: "['t2']", meta: "{'w':2.5}", pair: "(7,'b')", rx: "15" },
+        { k: "2", seq: null, tags: "[]", meta: "{}", pair: "(NULL,'a')", rx: null },
+      ], tag);
+
+      const fRows = db.run(qFull.assign((r) => ({ lp: r.ldoc.jsonPath("side", t.String), rp: r.doc.jsonPath("p", t.Int64) })).select("k", "lx", "ltags", "lp", "rx", "tags", "meta", "pair", "rp"), settings);
+      assert.deepEqual(fRows, [
+        { k: "1", lx: "10", ltags: "['a']", lp: "l1", rx: "15", tags: "['t2']", meta: "{'w':2.5}", pair: "(7,'b')", rp: "2" },
+        { k: "2", lx: "20", ltags: "['b']", lp: "l2", rx: null, tags: "[]", meta: "{}", pair: "(NULL,'a')", rp: null },
+        { k: "3", lx: null, ltags: "[]", lp: null, rx: "30", tags: "['t3']", meta: "{'q':1}", pair: "(9,'a')", rp: "3" },
+      ], tag);
+
+      const fwRows = db.run(qFullWhere.select("k", "lx", "ltags", "rx", "tags", "pair"), settings);
+      assert.deepEqual(fwRows, [
+        { k: "1", lx: null, ltags: "[]", rx: "5", tags: "['t1',NULL]", pair: "(NULL,'b')" },
+        { k: "1", lx: "10", ltags: "['a']", rx: "15", tags: "['t2']", pair: "(7,'b')" },
+        { k: "2", lx: "20", ltags: "['b']", rx: null, tags: "[]", pair: "(NULL,'a')" },
+        { k: "3", lx: null, ltags: "[]", rx: "30", tags: "['t3']", pair: "(9,'a')" },
+      ], tag);
+
+      const afRows = db.run(qAsofFallback.assign((r) => ({ rp: r.doc.jsonPath("p", t.Int64) })).select("k", "rx", "tags", "meta", "pair", "rp"), settings);
+      assert.deepEqual(afRows, [
+        { k: "1", rx: "15", tags: "['t2']", meta: "{'w':2.5}", pair: "(7,'b')", rp: "2" },
+        { k: "2", rx: null, tags: "[]", meta: "{}", pair: "(NULL,'a')", rp: null },
+      ], tag);
+
+      const anRows = db.run(qAsofNative.assign((r) => ({ rp: r.doc.jsonPath("p", t.Int64) })).select("k", "rx", "tags", "meta", "pair", "rp"), settings);
+      assert.deepEqual(anRows, [
+        { k: "1", rx: "15", tags: "['t2']", meta: "{'w':2.5}", pair: "(7,'b')", rp: "2" },
+        { k: "2", rx: null, tags: "[]", meta: "{}", pair: "(NULL,'a')", rp: null },
+      ], tag);
+    }
+
+    // 2. unionByName() across 3 branches with reordering, widening, and missing scalar + non-scalar columns
+    const qUnion = uA.unionByName(uB, uC).sortBy("id");
+    assert.throws(() => uA.unionByName(uB, { allowMissing: false }).sql(), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    const uFields = Object.fromEntries(qUnion.info().fields.map((f) => [f.name, { nullable: f.nullable, typeText: f.typeText }]));
+    assert.equal(uFields["only_a"]?.nullable, true);
+    assert.equal(uFields["only_c"]?.nullable, false);
+    assert.equal(uFields["doc"]?.nullable, false);
+    assert.equal(uFields["d"]?.typeText, "Nullable(Decimal(18, 4))");
+    const uRows = db.run(qUnion.select("id", "s", "d", "f", "dt", "ts", "ip", "arr", "mp", "only_a", "fx", "en", "only_c"), { join_use_nulls: 1, min_count_to_compile_expression: 0 });
+    assert.deepEqual(uRows, [
+      { id: "1", s: "hi", d: "1.25", f: "1.5", dt: "2026-01-02", ts: "2026-01-02 03:04:05.000", ip: "::ffff:1.2.3.4", arr: "[1,2]", mp: "{'x':1}", only_a: "7", fx: null, en: null, only_c: "(0,'')" },
+      { id: "3", s: "cd", d: null, f: null, dt: null, ts: null, ip: null, arr: "[]", mp: "{}", only_a: null, fx: null, en: "z", only_c: "(4,'ok')" },
+      { id: "9007199254740993", s: null, d: "3.125", f: "2.5", dt: "2026-01-03", ts: "2026-01-02 03:04:05.250", ip: "::1", arr: "[10,NULL]", mp: "{'y':NULL}", only_a: null, fx: "ab\0\0", en: "y", only_c: "(0,'')" },
+    ]);
+
+    // 3. dedup() advisory + uniqueness proof, and qualify() without leaked helper columns
+    assert.equal(rRef.dedup("k").advise().some((a) => a.code === "A-NONUNIQUE-ORDER"), true);
+    assert.equal(rRef.sortBy(desc("seq")).dedup("k").expect(law.unique("k")).ledger().laws[0]?.verdict, "proved");
+    const qQualify = rRef
+      .expect(law.unique("k", "seq"), { assume: true })
+      .qualify((r) => rowNumber({ orderBy: [desc("seq")] }).over({ by: r.k }).eq(1), (r) => r.rx.gt(0))
+      .select("k", "seq", "rx", "tags")
+      .sortBy("k");
+    assert.deepEqual(qQualify.info().fields.map((f) => f.name), ["k", "seq", "rx", "tags"]);
+    assert.deepEqual(db.run(qQualify, { min_count_to_compile_expression: 0 }), [
+      { k: "1", seq: "2", rx: "15", tags: "['t2']" },
+      { k: "3", seq: "1", rx: "30", tags: "['t3']" },
+    ]);
+  } finally {
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});

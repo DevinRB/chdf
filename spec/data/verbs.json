@@ -177,9 +177,36 @@
       "name": "union",
       "schema": "same",
       "order": "none",
-      "notes": "Input schemas must match in column names and types.",
+      "notes": "Input schemas must match in column names, types, and nullability.",
       "clocks": "Kept where all inputs agree, except `tieBreakSeq`, `uniqueOrder`, and `uniqueKeys`. `knownAt` and `recordedAt` are marked `collapsed` if any input's is.",
       "measures": "Kept where all inputs agree.",
+      "staging": null
+    },
+    {
+      "name": "unionByName",
+      "schema": "merged & widened",
+      "order": "none",
+      "notes": "Schema-widening `UNION ALL` aligning columns by name in first-seen order (`allowMissing` defaults to `true`, decision 0178).",
+      "clocks": "Kept where all inputs agree, except `tieBreakSeq`, `uniqueOrder`, and `uniqueKeys`. `knownAt` and `recordedAt` are marked `collapsed` if any input's is.",
+      "measures": "Kept where all inputs agree.",
+      "staging": null
+    },
+    {
+      "name": "dedup",
+      "schema": "same",
+      "order": "kept",
+      "notes": "Sugar for `limitBy(1, { by: keys })`: one whole row per key without mandatory `latestBy` `orderBy` (S10, decision 0178).",
+      "clocks": "Kept, except `appendOnly` and `lateness`.",
+      "measures": "Kept.",
+      "staging": null
+    },
+    {
+      "name": "qualify",
+      "schema": "same",
+      "order": "kept",
+      "notes": "Sugar for `filter(...predicates)` filtering on window (or mixed row/window) predicates via hidden-column auto-staging (decisions 0139, 0178).",
+      "clocks": "Kept.",
+      "measures": "Kept.",
       "staging": null
     },
     {

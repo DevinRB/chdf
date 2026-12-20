@@ -75,6 +75,9 @@ function capabilitiesOf(engine: Engine): Promise<Capabilities> {
 
 function formatCell(value: unknown): string | null {
   if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) {
+    return `[${value.map((el) => (el === null || el === undefined ? "NULL" : typeof el === "string" ? `'${el.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'` : formatCell(el))).join(",")}]`;
+  }
   if (typeof value === "object") {
     if ("ticks" in value && "precision" in value && "toISOString" in value) {
       return (value as { toISOString(): string }).toISOString().replace("T", " ").replace(/Z$/, "");

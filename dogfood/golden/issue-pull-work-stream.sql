@@ -1,0 +1,35 @@
+-- issue-pull-work-stream: Across open issues (with labels) and their latest open pull request, plus a unified work-item stream and newest completed run per workflow, what is active?
+-- rung 4, native
+-- source:
+--   chdf 0.5.0
+--   scan(chdf, pulls)
+--     .filter(state.eq('open':Enum8('open' = 1, 'merged' = 2, 'closed' = 3)), closes.isNull().not())
+--     .sortBy(updated_at.desc(), number.desc())
+--     .limitBy(1, by: ['closes'])
+--     .join(scan(chdf, issues).select(number: number, title: title, labels: labels).rename(number: closes), on: ['closes'], how: 'left')
+--     .select(number: number, title: title, labels: labels, closes: closes)
+--     .unionByName(scan(chdf, issues).filter(state.eq('open':Enum8('open' = 1, 'closed' = 2))).select(title: title, number: number, labels: labels), scan(chdf, runs).filter(status.eq('completed':String)).filter(rowNumber(orderBy: [created_at.desc(), id.desc()]).window({ by: [workflow], kind: 'over', support: 'joint' }).eq(1:UInt64)).select(number: id, title: workflow))
+--     .sortBy(number.asc(), title.asc())
+-- plan bbf04c1f05106ae3e7c5260dcf8bc30b
+SELECT _chdf_11.`_chdf_u0` AS `number`, _chdf_11.`_chdf_u1` AS `title`, _chdf_11.`_chdf_u2` AS `labels`, _chdf_11.`_chdf_u3` AS `closes` FROM ((SELECT CAST(_chdf_8.`_chdf_a0` AS UInt64) AS `_chdf_u0`, _chdf_8.`_chdf_a1` AS `_chdf_u1`, _chdf_8.`_chdf_a2` AS `_chdf_u2`, _chdf_8.`_chdf_a3` AS `_chdf_u3` FROM (SELECT _chdf_2.`_chdf_l0` AS `_chdf_a0`, _chdf_2.`_chdf_l1` AS `_chdf_a1`, if(ifNull(_chdf_3.`_chdf_seen` = 1, 0), assumeNotNull(_chdf_3.`_chdf_r1`), defaultValueOfTypeName('Array(LowCardinality(String))')) AS `_chdf_a2`, _chdf_2.`_chdf_l2` AS `_chdf_a3` FROM (SELECT _chdf_0.`number` AS `_chdf_l0`, _chdf_0.`title` AS `_chdf_l1`, _chdf_0.`closes` AS `_chdf_l2` FROM `chdf`.`pulls` AS _chdf_0 WHERE (_chdf_0.`state` = {_chdf_p0:String}) AND (NOT (_chdf_0.`closes` IS NULL)) ORDER BY _chdf_0.`updated_at` DESC NULLS LAST, _chdf_0.`number` DESC NULLS LAST LIMIT 1 BY _chdf_0.`closes`) AS _chdf_2 ALL LEFT JOIN (SELECT _chdf_1.`number` AS `_chdf_r0`, _chdf_1.`labels` AS `_chdf_r1`, toUInt8(1) AS `_chdf_seen` FROM `chdf`.`issues` AS _chdf_1) AS _chdf_3 ON (_chdf_2.`_chdf_l2` = _chdf_3.`_chdf_r0`)) AS _chdf_8) UNION ALL (SELECT CAST(_chdf_9.`_chdf_b1` AS UInt64) AS `_chdf_u0`, _chdf_9.`_chdf_b0` AS `_chdf_u1`, _chdf_9.`_chdf_b2` AS `_chdf_u2`, CAST(NULL AS Nullable(UInt32)) AS `_chdf_u3` FROM (SELECT _chdf_5.`title` AS `_chdf_b0`, _chdf_5.`number` AS `_chdf_b1`, _chdf_5.`labels` AS `_chdf_b2` FROM `chdf`.`issues` AS _chdf_5 WHERE (_chdf_5.`state` = {_chdf_p0:String})) AS _chdf_9) UNION ALL (SELECT _chdf_10.`_chdf_b0` AS `_chdf_u0`, _chdf_10.`_chdf_b1` AS `_chdf_u1`, defaultValueOfTypeName('Array(LowCardinality(String))') AS `_chdf_u2`, CAST(NULL AS Nullable(UInt32)) AS `_chdf_u3` FROM (SELECT _chdf_7.`_chdf_a0` AS `_chdf_b0`, _chdf_7.`_chdf_a1` AS `_chdf_b1` FROM (SELECT _chdf_6.`id` AS `_chdf_a0`, _chdf_6.`workflow` AS `_chdf_a1`, _chdf_6.`created_at` AS `_chdf_a2`, toUInt8(ifNull((row_number() OVER (PARTITION BY _chdf_6.`workflow` ORDER BY _chdf_6.`created_at` DESC NULLS LAST, _chdf_6.`id` DESC NULLS LAST) = {_chdf_p2:UInt64}), 0)) AS `_chdf_a3` FROM `chdf`.`runs` AS _chdf_6 WHERE (_chdf_6.`status` = {_chdf_p1:String})) AS _chdf_7 WHERE (_chdf_7.`_chdf_a3` = 1)) AS _chdf_10)) AS _chdf_11 ORDER BY _chdf_11.`_chdf_u0` ASC NULLS LAST, _chdf_11.`_chdf_u1` ASC NULLS LAST
+-- _chdf_p0 String = "open"
+-- _chdf_p1 String = "completed"
+-- _chdf_p2 UInt64 = "1"
+-- on the fixture:
+--   number	title	labels	closes
+--   3	E1: Namespaces and completion	['kind:experiment','doing']	\N
+--   4	E2: Codecs	['kind:experiment']	\N
+--   5	E7: Plan hash	['kind:experiment']	\N
+--   6	A1: Canonical values	['kind:package']	\N
+--   7	A2: Plan nodes and loadPlan	['kind:package']	\N
+--   8	A6: Pass 1, bind and type	['kind:package']	\N
+--   9	No verb for the time between two instants	['kind:friction']	\N
+--   11	Choose a licence	['kind:decision','owner']	\N
+--   14	E1: namespaces	['kind:experiment','doing']	3
+--   17	E3: The type table	['kind:experiment','doing']	\N
+--   19	E4: Wire formats	['kind:experiment']	\N
+--   21	A7: Pass 2, lower	['kind:package']	\N
+--   23	E2: codecs	['kind:experiment']	4
+--   106	dogfood	[]	\N
+--   109	dependabot-updates	[]	\N
+--   111	ci	[]	\N
