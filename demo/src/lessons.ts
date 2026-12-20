@@ -1611,10 +1611,10 @@ export const RECIPES: readonly Recipe[] = [
     table: "finance.positions",
     badge: "Bitemporal",
     description:
-      "Combines subquery(), argMax/argMin, lastDayOfMonth/addMonths, dual-clock recordedAt, t.Brand, law.between/law.matches, and str.replaceRegex.",
+      "Combines subquery(), sort-key argMax/argMin, nullIf/clamp, lastDayOfMonth/addMonths, dual-clock recordedAt, t.Brand, law.between/law.in/law.matches, and str.replaceRegex.",
     code: `// Bitemporal Finance & Calendar Showcase (#540)
-// Combines subquery(), argMax/argMin, calendar primitives, dual-clock recordedAt,
-// branded identifiers, law.between/law.matches, and str.replaceRegex — 100% offline.
+// Combines subquery(), sort-key argMax/argMin, nullIf/clamp, calendar primitives,
+// dual-clock recordedAt, branded IDs, law.between/law.in/law.matches, and str.replaceRegex — 100% offline.
 const Cusip = t.Brand("CUSIP");
 
 const positions = tableRef("finance", "positions", {
@@ -1637,16 +1637,19 @@ const avgNotional = subquery(
 
 positions
   .expect(law.between("coupon_bps", 0, 2500), { check: true })
+  .expect(law.in("desk", ["RATES", "CREDIT", "MACRO"]), { check: true })
   .expect(law.matches("desk", "^[A-Z]{2,8}$"), { check: true })
   .assign((r) => ({
     month_end: r.effective_date.lastDayOfMonth(),
     next_quarter: r.effective_date.addMonths(3),
+    bounded_coupon: r.coupon_bps.clamp(0, 2500),
+    safe_ratio: r.coupon_bps.div(r.coupon_bps.nullIf(0)),
     ticker_clean: r.ticker_raw.str.replaceRegex("[^A-Z0-9]", ""),
   }))
   .filter((r) => r.notional.gt(avgNotional))
   .groupBy(["desk", "month_end"])
   .agg((r) => ({
-    latest_notional: r.notional.argMax(r.recorded_at),
+    latest_notional: r.notional.argMax(r.recorded_at.asc(), r.bounded_coupon.desc()),
     earliest_notional: r.notional.argMin(r.recorded_at),
     total_notional: r.notional.sum(),
     names: r.cusip.nunique(),

@@ -1035,10 +1035,15 @@ export async function generateDocs(): Promise<{
     `ClickHouse ${serverVersionsLabel}`,
   ];
 
+  const specimenPlaygroundCode = specimenTs
+    .replace("const compiled = trades", "trades")
+    .replace(/\n\s*\.sql\(\);$/, ";");
+  const specimenCodeToken = Buffer.from(specimenPlaygroundCode, "utf8").toString("base64url");
+
   const specimenPayload = {
     eyebrow: "One chain → One deterministic SELECT",
-    tryLabel: "Open Playground →",
-    tryHref: "/play/",
+    tryLabel: "Open in Playground →",
+    tryHref: `/play/#code=${specimenCodeToken}`,
     leftLabel: "TypeScript chain",
     rightLabel: "Compiled ClickHouse SQL",
     tsHtml: tintSpecimenTs(specimenTs),
@@ -1836,46 +1841,54 @@ const positions = tableRef("finance", "positions", {
 
 const q = positions
   .expect(law.between("coupon_bps", 0, 2500), { check: true })
+  .expect(law.in("desk", ["RATES", "CREDIT", "MACRO"]), { check: true })
   .assign((r) => ({
     month_end: r.effective_date.lastDayOfMonth(),
     next_quarter: r.effective_date.addMonths(3),
     quarter_start: r.effective_date.startOfQuarter(),
+    bounded_coupon: r.coupon_bps.clamp(0, 2500),
   }))
   .groupBy(["desk", "month_end"])
   .agg((r) => ({
-    latest_notional: r.notional.argMax(r.recorded_at),
+    latest_notional: r.notional.argMax(r.recorded_at.asc(), r.bounded_coupon.desc()),
     earliest_notional: r.notional.argMin(r.recorded_at),
     total_notional: r.notional.sum(),
     names: r.cusip.nunique(),
   }));
 \`\`\`
 
-When joining across branded identifier schemes (for example \`CUSIP\` vs \`ISIN\`), pass \`{ concordance: true }\` on the bridge join so \`chdf\` verifies the identifier mapping explicitly rather than silently mixing schemes.
+When joining across branded identifier schemes (for example \`CUSIP\` vs \`ISIN\`), mark the mapping table with \`.withRoles({ concordance: true })\` so \`chdf\` verifies the identifier bridge explicitly rather than silently mixing schemes (or call \`r.cusip.unbrand()\` when deliberately crossing schemes).
 
 ## 2. Macro Vintages (\`macro.vintageAsOf\`)
 
-Use \`@chdf/chdf/packs/macro\` to reconstruct exact point-in-time economic releases without look-ahead bias:
+Use \`@chdf/chdf/packs/macro\` to align macro releases to a base series with point-in-time \`publishedAt\` and \`recordedAt\` guards (zero look-ahead bias):
 
 \`\`\`ts
 import { macro } from "@chdf/chdf/packs/macro";
 
-const asOfSnapshot = macro.vintageAsOf(releasesFrame, {
-  series: "series_id",
-  period: "obs_date",
-  releasedAt: "recorded_at",
-  asOf: "2026-06-30T00:00:00Z",
+const asOfSnapshot = macro.vintageAsOf(positions, releasesFrame, {
+  by: "series_id",
+  asOf: "effective_date",
+  publishedAt: "published_at",
+  periodDate: "obs_date",
+  recordedAt: "recorded_at",
+  vintagePolicy: "strict",
 });
 \`\`\`
 
 ## 3. ClickHouse Cloud Observability & Refreshable Views (\`@chdf/chdf/packs/ops\`)
 
-Inspect ClickHouse Cloud query budgets, scan ratios, and Refreshable Materialized View health directly from \`system.query_log\` and \`system.view_refreshes\`:
+Inspect ClickHouse Cloud query budgets, scan ratios, and Refreshable Materialized View health directly from \`system.query_log\` and \`system.view_refreshes\` (and inspect pulled View/RMV lineage metadata via \`frame.info()\`, including \`rmvSourceView\`):
 
 \`\`\`ts
 import { ops } from "@chdf/chdf/packs/ops";
 
-const summary = ops.queryLogSummary(conn.db.system.query_log);
-const rmvHealth = ops.refreshableViewHealth(conn.db.system.view_refreshes);
+const summary = conn.db.system.query_log.pipe(
+  ops.queryLogSummary({ window: "1h", initialOnly: true }),
+);
+const rmvHealth = conn.db.system.view_refreshes.pipe(
+  ops.refreshableViewHealth({ onlyUnhealthy: false }),
+);
 \`\`\`
 
 All \`ops\` recipes respect \`readonly = 1\` ClickHouse Cloud roles automatically via capability probing.
@@ -1914,22 +1927,22 @@ const q = conn.db.default.uk_price_paid
   .agg((r) => ({ avg_price: r.price.mean() }));
 
 // Typed rows, zero string interpolation (L8), RowBinary / ArrowStream wire transport
-const table = await q.values({ town: "LONDON" }).collect();
+const table = await q.bind({ town: "LONDON" }).collect();
 \`\`\`
 
 ## 2. Manual \`argMax\` / \`ASOF JOIN\` Deduplication → \`latestBy()\` & \`asofJoin()\`
 
 - Replace hand-written \`argMax(price, ts)\` + \`GROUP BY symbol\` boilerplate with \`.latestBy({ key: "symbol", orderBy: "ts" })\` or \`.agg((r) => ({ last: r.price.argMax(r.ts) }))\`.
-- Replace \`ASOF JOIN\` queries with \`.asofJoin(quotes, { on: "symbol", time: "ts", direction: "backward" })\` — \`chdf\` automatically enforces nullability, guards against \`join_use_nulls = 0\` silent defaults (S8), and tracks causal roles.
+- Replace \`ASOF JOIN\` queries with \`.asofJoin(quotes, { on: "symbol", time: ["ts", "ts"], direction: "backward", tieBreak: "seq" })\` — \`chdf\` automatically enforces nullability, guards against \`join_use_nulls = 0\` silent defaults (S8), and tracks causal roles.
 
 ## 3. Post-Query JavaScript Loops → Push-Down Expressions & \`toLocal()\`
 
 - Replace \`.map()\` / \`.filter()\` loops on fetched rows with \`.assign(...)\`, \`.filter(...)\`, \`.qualify(...)\`, and \`.dedup(...)\` so ClickHouse executes them in vectorized C++ before sending bytes over the wire.
-- For small in-memory DataFrames or unit tests without a ClickHouse server, call \`.toLocal()\` on the exact same \`Frame\` pipeline.
+- For small in-memory DataFrames or unit tests without a ClickHouse server, pass a fetched \`Table\` (or \`fromRows(...)\`) to \`toLocal(table)\` and run the exact same chain idioms in memory.
 
 ## 4. Production Endpoints → \`seal()\`
 
-Instead of exposing ad-hoc SQL builders in an API route, seal your named queries at build time with \`seal({ topTowns: q }, { target: "next" })\` and execute them through the generated typed manifest with zero compiler bundle weight at runtime.
+Instead of exposing ad-hoc SQL builders in an API route, seal your named queries at build time with \`seal({ topTowns: q }, { target: "handlers" })\` (or \`target: "endpoints"\`) and execute them through \`@chdf/chdf/sealed\` with zero compiler bundle weight at runtime.
 `,
   );
 

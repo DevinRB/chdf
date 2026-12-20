@@ -3104,13 +3104,18 @@ class PlaygroundApp {
   #renderSqlPanel(): void {
     const outcome = this.#compileOutcome;
     if (!outcome || !outcome.ok || !outcome.sql) {
+      const errVerb = outcome?.error?.verb;
+      const verbBadge = errVerb !== undefined
+        ? `<span class="verb-step verb-error" data-error-verb="${errVerb}" title="Compile error occurred at plan verb #${errVerb}">verb #${errVerb}</span> `
+        : "";
       const msg = outcome?.error ? `${outcome.error.code}: ${outcome.error.message}` : "Write a chdf expression to inspect compiled ClickHouse SQL.";
-      this.#elPanelSql.innerHTML = `<div class="panel-pad"><div class="prov-empty">${escHtml(msg)}</div></div>`;
+      this.#elPanelSql.innerHTML = `<div class="panel-pad"><div class="prov-empty">${verbBadge}${escHtml(msg)}</div></div>`;
       return;
     }
 
     const chips = extractVerbChips(outcome);
-    const activeVerb = this.#hoverVerb ?? this.#pinnedVerb;
+    const errorVerb = this.#liveOutcome && !this.#liveOutcome.ok ? this.#liveOutcome.error?.verb : undefined;
+    const activeVerb = this.#hoverVerb ?? this.#pinnedVerb ?? errorVerb ?? null;
     const sqlHtml = renderHighlightedSql(outcome.sql, outcome.map ?? [], activeVerb);
 
     const trailHtml = chips.length
@@ -3118,7 +3123,7 @@ class PlaygroundApp {
           ${chips
             .map(
               (c) =>
-                `<button type="button" class="verb-step${activeVerb === c.verb ? " active" : ""}" data-verb-idx="${c.verb}" title="Highlight SQL emitted by ${escHtml(c.label)}">${escHtml(c.label)}</button>`,
+                `<button type="button" class="verb-step${activeVerb === c.verb ? " active" : ""}${errorVerb === c.verb ? " verb-error" : ""}" data-verb-idx="${c.verb}" title="Highlight SQL emitted by ${escHtml(c.label)}">${escHtml(c.label)}</button>`,
             )
             .join(`<span class="verb-arrow" aria-hidden="true">→</span>`)}
         </div>`
