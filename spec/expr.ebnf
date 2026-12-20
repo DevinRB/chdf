@@ -42,7 +42,7 @@ builtin        = "str.len" | "str.lower" | "str.upper" | "str.slice" | "str.cont
                | "lastDayOfMonth" | "isEndOfMonth" | "addMonths" | "addDays" | "startOfQuarter"
                | "startOfMonth" | "startOfYear" | "startOfWeek" | "endOfQuarter" | "endOfYear" | "addYears" | "addWeeks" | "round"
                | "floor" | "ceil" | "sign" | "ln" | "log2" | "log10" | "exp" | "sqrt" | "erf" | "erfc"
-               | "coalesce" | "greatest" | "least" ;
+               | "coalesce" | "greatest" | "least" | "unbrand" ;
 reduction      = "count" | "sum" | "sumOrNull" | "mean" | "min" | "max" | "nunique" | "quantile" | "median"
                | "std" | "var" | "cov" | "corr" | "wavg" | "first" | "last" | "argMax" | "argMin" ;
 

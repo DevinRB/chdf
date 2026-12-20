@@ -2611,6 +2611,17 @@ const ergonomics534 = (
   };
 };
 
+const bUnbrandEq = brandFundTbl.c.fund_pretium_id.unbrand().eq(brandRawTbl.c.fund_code);
+const unbrandSame = brandFundTbl
+  .filter((r) => r.fund_pretium_id.unbrand().eq("raw"))
+  .assign((r) => ({ plain_id: r.fund_pretium_id.unbrand(), dyn_id: brandFundTbl.untyped().col("fund_pretium_id").unbrand() }));
+type UnbrandSchema = typeof unbrandSame extends Frame<infer S> ? S : never;
+assert<Equal<typeof bUnbrandEq, Expr<TBool, false>>>();
+assert<Equal<UnbrandSchema["plain_id"], ColType<TStr, false>>>();
+assert<Equal<UnbrandSchema["dyn_id"], ColType<TStr, boolean>>>();
+// @ts-expect-error unbrand() is only defined on string expressions
+brandFundTbl.select((r) => ({ bad: r.ts.unbrand() }));
+
 export {
   b1Connect,
   b1Exec,
@@ -2712,6 +2723,8 @@ export {
   argMaxAgg,
   argMaxDyn,
   ergonomics534,
+  bUnbrandEq,
+  unbrandSame,
 };
 
 // ---- #532: LocalFrame parity closure (select computed/record, groupBy computed/dropNull, resample, nanToNull, distinctValues, valueCounts, last, join where, now) ----

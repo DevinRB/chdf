@@ -934,7 +934,8 @@ export type Builtin =
   | "erfc"
   | "coalesce"
   | "greatest"
-  | "least";
+  | "least"
+  | "unbrand";
 
 /** Fixed elapsed-time or calendar unit for `dt.diff`. */
 export type TimeDiffUnit = "ns" | "us" | "ms" | "s" | "m" | "h" | "d" | "w" | "mo" | "q" | "y";
@@ -2042,6 +2043,8 @@ export interface AggOps<T extends ValidType, N extends boolean> {
 // ---- Accessors: hang off expressions, never off column namespaces (L2) ------
 
 export interface StringAccessors<N extends boolean> {
+  /** Explicitly erase any declared identifier scheme brand for intentional unbranded comparisons/unions (§8.1). */
+  unbrand(): Expr<TStr, N>;
   /** True when string matches RE2 regex `pattern` (`match`, alias of `str.match`). */
   matches(pattern: string | Placeholder<string>): Expr<TBool, N>;
   /** UTF-8 aware (S19). */
@@ -3836,7 +3839,8 @@ export type AdvisoryCode =
   | "A-LC-REDUNDANT-KEY" // eq combined with another comparison on the same LowCardinality key column (§17)
   | "A-MODEL-ASSUMPTION" // financial pack or plan annotation recorded a modeling assumption (§8.3, decision 0131)
   | "A-NONCAUSAL"        // explicit non-causal display adjustment or assumed causality violation (§8.2, decision 0131)
-  | "A-SCHEME-MISMATCH"; // join key, equality comparison, or union lines up conflicting or branded/unbranded columns (§8.1)
+  | "A-SCHEME-MISMATCH" // join key, comparison (eq/ne/isIn), or union lines up conflicting or branded/unbranded columns (§8.1)
+  | "A-VIEW-SCAN"; // query scans a plain or stacked View instead of a materialized/MergeTree table (§13)
 
 /** Advisories never throw. */
 export interface Advisory {

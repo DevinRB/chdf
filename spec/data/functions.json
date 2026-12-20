@@ -267,6 +267,7 @@
         "result": "T",
         "nullable": "receiver"
       }
-    ]
+    ],
+    "unbrand": [{"receivers": ["string"], "args": [], "options": [], "result": "TStr", "nullable": "receiver"}]
   }
 }

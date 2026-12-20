@@ -8222,3 +8222,102 @@ test("§4.1, §5.6, §5.7, §6.3, L5, L8, L12 [fixture]: live ConnectOptions.dat
   }
 });
 
+test("§8.1, §13, S15 [fixture]: unbrand() suppresses A-SCHEME-MISMATCH with zero SQL overhead, A-VIEW-SCAN & .final() enforce ClickHouse View/RMV metadata, and plus/minus/addDays/startOfQuarter prune MergeTree granules (#530)", async () => {
+  const dbName = "m530_live";
+  db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  db.exec(`CREATE DATABASE ${dbName}`);
+  db.exec(`CREATE TABLE ${dbName}.orders (
+    id UInt32,
+    d Date,
+    d32 Date32,
+    ts DateTime('UTC'),
+    fund_id String,
+    raw_id String,
+    CONSTRAINT chk_fund CHECK match(fund_id, '^fund:[a-z0-9_]+$')
+  ) ENGINE = MergeTree ORDER BY (d32, d, ts, id) SETTINGS index_granularity = 4`);
+  db.exec(`INSERT INTO ${dbName}.orders SELECT
+    number,
+    addDays(toDate('2025-01-01'), number),
+    addDays(toDate32('2025-01-01'), number),
+    addSeconds(toDateTime('2025-01-01 00:00:00', 'UTC'), number * 86400),
+    concat('fund:f', toString(number)),
+    concat('fund:f', toString(number))
+  FROM numbers(200)`);
+  db.exec(`CREATE TABLE ${dbName}.orders_rmt (id UInt32, v UInt64) ENGINE = ReplacingMergeTree ORDER BY id`);
+  db.exec(`INSERT INTO ${dbName}.orders_rmt VALUES (1, 10), (1, 20)`);
+  db.exec(`CREATE VIEW ${dbName}.v_orders AS SELECT id, d32, fund_id, raw_id FROM ${dbName}.orders`);
+  db.exec(`CREATE VIEW ${dbName}.v_orders_stacked AS SELECT id, d32, fund_id FROM ${dbName}.v_orders`);
+  db.exec(`CREATE TABLE ${dbName}.orders_mat (id UInt32, d32 Date32) ENGINE = MergeTree ORDER BY id`);
+  db.exec(`CREATE MATERIALIZED VIEW ${dbName}.orders_mv TO ${dbName}.orders_mat AS SELECT id, d32 FROM ${dbName}.orders`);
+
+  const snap = pull(db, [dbName], { pulledAt: "2026-12-17T00:00:00Z", stats: false });
+  const conn = buildConnection(snap, defaultCapabilities(), db.transport());
+  try {
+    const orders = (conn.db as unknown as Record<string, Record<string, any>>)[dbName]!["orders"]!;
+    const ordersRmt = (conn.db as unknown as Record<string, Record<string, any>>)[dbName]!["orders_rmt"]!;
+    const plainView = (conn.db as unknown as Record<string, Record<string, any>>)[dbName]!["v_orders"]!;
+    const stackedView = (conn.db as unknown as Record<string, Record<string, any>>)[dbName]!["v_orders_stacked"]!;
+    const matView = (conn.db as unknown as Record<string, Record<string, any>>)[dbName]!["orders_mv"]!;
+
+    // 1. unbrand() suppresses A-SCHEME-MISMATCH while cast(t.String) emits it, producing identical results:
+    const qCast = orders.filter((r: any) => r.fund_id.cast(t.String).eq(r.raw_id)).select("id").limit(3);
+    const qUnbrand = orders.filter((r: any) => r.fund_id.unbrand().eq(r.raw_id)).select("id").limit(3);
+    assert.equal(qCast.advise().filter((a: { code: string }) => a.code === "A-SCHEME-MISMATCH").length, 1);
+    assert.equal(qUnbrand.advise().filter((a: { code: string }) => a.code === "A-SCHEME-MISMATCH").length, 0);
+    assert.equal(qUnbrand.sql().sql, orders.filter((r: any) => r.fund_id.eq(r.raw_id)).select("id").limit(3).sql().sql);
+    const unbrandRes = await qUnbrand.collect();
+    assert.equal(unbrandRes.meta.schemaDrift, undefined);
+    assert.equal(unbrandRes.numRows, 3);
+
+    // 2. Views emit A-VIEW-SCAN (with stacked Code 572 warning) and reject .final() while ReplacingMergeTree accepts .final():
+    assert.deepEqual(plainView.advise().map((a: { code: string }) => a.code), ["A-VIEW-SCAN"]);
+    const stackedAdv = stackedView.advise();
+    assert.deepEqual(stackedAdv.map((a: { code: string }) => a.code), ["A-VIEW-SCAN"]);
+    assert.match(stackedAdv[0].message, /572/);
+    assert.throws(() => plainView.final(), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    assert.throws(() => matView.final(), (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE");
+    const rmtRows = await ordersRmt.final().select("id", "v").collect();
+    assert.deepEqual([...rmtRows.rows()].map((r: any) => String(r.v)), ["20"]);
+
+    // 3. Monotonic lowerings on LHS actually prune ClickHouse granules (EXPLAIN indexes = 1):
+    const T_d = tableRef(dbName, "orders", { id: t.UInt32, d: t.Date, d32: t.Date32, ts: t.DateTime("UTC") });
+    const d32Prunes = [
+      ["addDays", T_d.filter((r) => r.d32.addDays(-1).ge(lit("2025-05-01", t.Date32)))],
+      ["plus", T_d.filter((r) => r.d32.plus("1d").ge(lit("2025-05-01", t.Date32)))],
+      ["minus", T_d.filter((r) => r.d32.minus("1d").ge(lit("2025-05-01", t.Date32)))],
+      ["startOfQuarter(Date32)", T_d.filter((r) => r.d32.startOfQuarter().ge(lit("2025-04-01", t.Date32)))],
+    ] as const;
+    for (const [label, frame] of d32Prunes) {
+      const g = granules(frame, {}, "", "none");
+      assert.notEqual(g, "none", `${label} must report PrimaryKey granules`);
+      const [readG, totalG] = g.split("/").map(Number);
+      assert.ok(readG! > 0 && readG! < totalG!, `${label} expected partial granule pruning, got ${g}`);
+    }
+
+    // Also verify Date, DateTime lead-key tables prune on EXPLAIN indexes = 1:
+    db.exec(`CREATE TABLE ${dbName}.lead_d (d Date, ts DateTime('UTC')) ENGINE = MergeTree ORDER BY d SETTINGS index_granularity = 4`);
+    db.exec(`CREATE TABLE ${dbName}.lead_dt (d Date, ts DateTime('UTC')) ENGINE = MergeTree ORDER BY ts SETTINGS index_granularity = 4`);
+    db.exec(`INSERT INTO ${dbName}.lead_d SELECT addDays(toDate('2025-01-01'), number), addSeconds(toDateTime('2025-01-01 00:00:00', 'UTC'), number * 86400) FROM numbers(200)`);
+    db.exec(`INSERT INTO ${dbName}.lead_dt SELECT d, ts FROM ${dbName}.lead_d`);
+    const TD = tableRef(dbName, "lead_d", { d: t.Date, ts: t.DateTime("UTC") });
+    const TDT = tableRef(dbName, "lead_dt", { d: t.Date, ts: t.DateTime("UTC") });
+    for (const [label, frame] of [
+      ["Date.startOfQuarter", TD.filter((r) => r.d.startOfQuarter().ge(lit("2025-04-01", t.Date)))],
+      ["Date.plus", TD.filter((r) => r.d.plus("1d").ge(lit("2025-05-01", t.Date)))],
+      ["Date.addDays", TD.filter((r) => r.d.addDays(-1).ge(lit("2025-05-01", t.Date)))],
+      ["DateTime.plus", TDT.filter((r) => r.ts.plus("1h").ge("2025-05-01T00:00:00Z"))],
+      ["DateTime.minus", TDT.filter((r) => r.ts.minus("1h").ge("2025-05-01T00:00:00Z"))],
+      ["DateTime.addDays", TDT.filter((r) => r.ts.addDays(1).ge("2025-05-01T00:00:00Z"))],
+      ["DateTime.startOfQuarter", TDT.filter((r) => r.ts.startOfQuarter({ tz: "UTC" }).ge(lit("2025-04-01", t.Date32)))],
+    ] as const) {
+      const g = granules(frame, {}, "", "none");
+      assert.notEqual(g, "none", `${label} must report PrimaryKey granules`);
+      const [readG, totalG] = g.split("/").map(Number);
+      assert.ok(readG! > 0 && readG! < totalG!, `${label} expected partial granule pruning, got ${g}`);
+    }
+  } finally {
+    await conn.disconnect();
+    db.exec(`DROP DATABASE IF EXISTS ${dbName}`);
+  }
+});
+

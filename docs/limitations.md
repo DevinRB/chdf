@@ -115,7 +115,7 @@ For architectural rationale and milestone decisions, see [`decisions/`](../decis
   - **Workaround:** Explicitly cast both keys to a shared compatible supertype (such as `Float64` or matching `Decimal` precision) before `.join(..., { how: "full" })`.
   - **Site:** <code>src/bind.ts :: Compiling a full join on the key ${JSON.stringify(key)}, which is ${mine.text} on the left and ${theirs.text} on the right</code>
 
-- **Identifier schemes are advisory, not errors** — Equi-joins, `asofJoin`, `eq`/`ne`, and `union` pairing columns of compatible SQL types with different declared `identifiers` schemes still compile; `advise()` emits `A-SCHEME-MISMATCH` rather than throwing (`§8.1`).
+- **Identifier schemes are advisory, not errors** — Equi-joins, `asofJoin`, `eq`/`ne`/`isIn`, and `union` pairing columns of compatible SQL types with differing declared `identifiers` schemes (or branded vs unbranded outside `concordance: true`) still compile; `advise()` emits `A-SCHEME-MISMATCH` rather than throwing (`§8.1`; use `.unbrand()` to intentionally drop a column's scheme).
 
 ### Carrying non-scalar columns across nullable join / resample boundaries (`S8`)
 - **Outer joins (`left`, `right`, `full`) and `left` `asofJoin` carrying non-scalar unmatched columns (`#194`)** — ClickHouse cannot wrap `Array`, `Map`, `Tuple`, `JSON`, or opaque columns in `Nullable` for unmatched rows.

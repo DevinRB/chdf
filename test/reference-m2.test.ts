@@ -92,10 +92,10 @@ test("S15 [property]: on generated tables of dates and zoned times, dt.year..sec
     "floor day/cal": /\btoDate32\(/,
     "dt.diff": /\btoFloat64\(/,
     "now": /_chdf_now:/,
-    "add/sub days": /\b(add|subtract)Days\(/,
-    "add/sub months": /\b(add|subtract)Months\(/,
-    "add/sub seconds": /\b(add|subtract)Seconds\(/,
-    "add/sub sub-second": /\b(add|subtract)(Milliseconds|Microseconds|Nanoseconds)\(/,
+    "add/sub days": /\b(plus|minus)\([^;\n]*?\btoIntervalDay\(/,
+    "add/sub months": /\b(addMonths|subtractMonths|toIntervalMonth)\(/,
+    "add/sub seconds": /\b(plus|minus)\([^;\n]*?\btoIntervalSecond\(/,
+    "add/sub sub-second": /\b(plus|minus)\([^;\n]*?\btoInterval(Millisecond|Microsecond|Nanosecond)\(/,
   };
   const held: Record<string, number> = Object.fromEntries(Object.keys(shapes).map((what) => [what, 0]));
   for (const [seed, c] of temporals) {

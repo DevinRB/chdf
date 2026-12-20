@@ -21,7 +21,7 @@ import { checkCausalPlan, scanInfoFrom } from "./causal.ts";
 import { argByNonUnique, asofPicksUnique, atMostOneRow, ledgerOf, limitByTotal, limitTotal, meets, picksUnique, type Proof } from "./evidence.ts";
 import { DECLARED, Fr, after, factsOf, listed, proofOf, runWithBinderLocation } from "./frame.ts";
 import { bareKeyCol, extractRefs } from "./infer.ts";
-import { described, observed, scanOrigins, stepOrigins } from "./info.ts";
+import { catalogSources, described, observed, scanOrigins, stepOrigins } from "./info.ts";
 import { typeOf } from "./load.ts";
 import { canonicalText, type Named, type PlanNode, type SortKey } from "./plan.ts";
 import { RULES, rewrite, testing } from "./rewrite.ts";
@@ -554,6 +554,7 @@ class Binder {
   }
 
   /** Declared identifier scheme for a column reference, unwrapping `cast` and `NAN_TO_NULL`, plus concordance awareness (§8.1, ADR 0161). */
+  /** Resolves column identity for scheme checks, unwrapping cast/NAN_TO_NULL while intentionally stopping at unbrand(). */
   #schemeTarget(expr: Node): { readonly scheme: string | undefined; readonly concordance: boolean } | undefined {
     if (!this.#advice) return undefined;
     let cur: Node | undefined = expr;
@@ -1073,8 +1074,34 @@ class Binder {
         const arg = this.#at(["arg"], () => ex(node.arg));
         const argObs = this.#obsOf(node.arg);
         const argDomain = this.#domainOf(node.arg);
+        const checkInScheme = () => {
+          if (!this.#advice || this.#seenSchemeMismatch.has(node)) return;
+          const lt = this.#schemeTarget(node.arg);
+          if (!lt || lt.concordance) return;
+          for (const value of node.values) {
+            const rt = this.#schemeTarget(value);
+            if (rt && !rt.concordance && (lt.scheme !== undefined || rt.scheme !== undefined) && lt.scheme !== rt.scheme) {
+              this.#seenSchemeMismatch.add(node);
+              const detail =
+                lt.scheme !== undefined && rt.scheme !== undefined
+                  ? `differing identifier schemes (${JSON.stringify(lt.scheme)} vs ${JSON.stringify(rt.scheme)})`
+                  : `identifier scheme ${JSON.stringify((lt.scheme ?? rt.scheme)!)} with an unbranded column`;
+              this.#advice.push(
+                Object.freeze({
+                  code: "A-SCHEME-MISMATCH",
+                  message: `Comparison (isIn) pairs ${detail} (§8.1).`,
+                  suggestion: fixFor("A-SCHEME-MISMATCH"),
+                }),
+              );
+              break;
+            }
+          }
+        };
         const [first] = node.values;
-        if (first && untyped(first) && first.many && node.values.length === 1) return arg.isIn(this.#at(["values", 0], () => this.#use(first, arg.rt, criterion, true, argObs, argDomain, "IN")));
+        if (first && untyped(first) && first.many && node.values.length === 1) {
+          checkInScheme();
+          return arg.isIn(this.#at(["values", 0], () => this.#use(first, arg.rt, criterion, true, argObs, argDomain, "IN")));
+        }
         // Each value is compared with the argument, so it meets what a comparison meets.
         for (let i = 0; i < node.values.length; i++) {
           const value = node.values[i]!;
@@ -1083,6 +1110,7 @@ class Binder {
             else arg.eq(ex(value, arg, argObs, argDomain, "IN"));
           });
         }
+        checkInScheme();
         return arg.isIn([]);
       }
       case "agg": {
@@ -1222,6 +1250,18 @@ class Binder {
         if (node.kind === "scan") {
           const found = this.#sources.get(sourceKey(node.database, node.table));
           if (!found) return fail("E-NAME", `No schema found for table ${node.database}.${node.table}.`);
+          const desc = described.get(found);
+          if (node.final && desc?.isView) {
+            const kindLabel = desc.viewKind === "refreshable" ? "a refreshable materialized view"
+              : desc.viewKind === "materialized" ? "a materialized view"
+              : desc.viewKind ? `a ${desc.viewKind} view`
+              : "a view";
+            fail("E-TYPE", `final() cannot be called on ${desc.database}.${desc.table} because it is ${kindLabel} (${desc.engine}), not a MergeTree-family table.`, {
+              suggestion: desc.viewMeta?.target
+                ? `Call .final() on the underlying target table ${desc.viewMeta.target.database}.${desc.viewMeta.target.table} instead.`
+                : "Remove .final() when querying a view, or query the underlying Replacing/CollapsingMergeTree table directly.",
+            });
+          }
           cols = found;
         } else if (node.kind === "view") {
           for (let i = 0; i < node.args.length; i++) {
@@ -1681,15 +1721,23 @@ class Binder {
           const branches = [frame, ...others];
           for (const col of frame.cols) {
             const schemes = new Set<string>();
+            let hasUnbranded = false;
             for (const branch of branches) {
-              const id = factsOf(branch).roles.identifiers?.find(([c]) => c === col.name)?.[1];
+              const bRoles = factsOf(branch).roles;
+              if (bRoles.concordance) continue;
+              const id = bRoles.identifiers?.find(([c]) => c === col.name)?.[1];
               if (id && "scheme" in id) schemes.add(id.scheme);
+              else hasUnbranded = true;
             }
-            if (schemes.size > 1) {
+            if (schemes.size > 1 || (schemes.size === 1 && hasUnbranded)) {
+              const detail =
+                schemes.size > 1
+                  ? `branches with differing identifier schemes (${[...schemes].map((s) => JSON.stringify(s)).join(" vs ")})`
+                  : `identifier scheme ${JSON.stringify([...schemes][0]!)} with an unbranded branch`;
               this.#advice.push(
                 Object.freeze({
                   code: "A-SCHEME-MISMATCH",
-                  message: `Union column ${JSON.stringify(col.name)} aligns branches with differing identifier schemes (${[...schemes].map((s) => JSON.stringify(s)).join(" vs ")}) (§8.1).`,
+                  message: `Union column ${JSON.stringify(col.name)} aligns ${detail} (§8.1).`,
                   suggestion: fixFor("A-SCHEME-MISMATCH"),
                 }),
               );
@@ -2138,10 +2186,11 @@ function advisePlan(
   }
 
   const needsPass2Advice = order.some((node) => {
+    if (node.kind === "view") return true;
     if (node.kind !== "scan") return false;
     const cols = sources.get(sourceKey(node.database, node.table));
     const desc = cols && described.get(cols);
-    return Boolean(desc && (desc.sortingKey.length > 0 || desc.rows !== undefined));
+    return Boolean(desc && (desc.sortingKey.length > 0 || desc.rows !== undefined || desc.isView));
   });
   if (needsPass2Advice) adviseScansAndJoins(root, sources, advice, omitted, flagged, seen);
 
@@ -2198,11 +2247,15 @@ function exprSubplans(node: PlanNode, out: PlanNode[]): void {
 }
 
 const KEY_EXPAND_MAX = 64;
+const NON_MONOTONIC_KEY_EXPR = /\b(?:sipHash(?:64|128|128Reference)(?:Keyed)?|cityHash64|xxHash(?:32|64)|xxh3|farmHash64|farmFingerprint64|wyHash64|metroHash64|intHash(?:32|64)|javaHash(?:UTF16(?:LE|BE))?|hiveHash|URLHash|(?:kostik|yandex|jump)ConsistentHash|murmurHash[23]_(?:32|64|128)|(?:gcc|kafka)MurmurHash|md[45]|halfMD5|sha(?:1|224|256|384|512(?:_256)?)|blake3|keccak256|crc32(?:ieee)?|crc64|modulo(?:OrZero|Legacy)?|positiveModulo)\s*\(/i;
+const BUCKET_FLOOR_MOD = /^\(?\s*([A-Za-z_][A-Za-z0-9_]*)\s*-\s*\(\s*\1\s*%\s*\d+\s*\)\s*\)?$/;
 
 function keyColOf(entry: string, known: ReadonlySet<string>): string | undefined {
   const cleaned = entry.trim().replace(/\s+(?:ASC|DESC)$/i, "").trim();
   const bare = bareKeyCol(cleaned, known);
   if (bare !== null) return bare;
+  if (NON_MONOTONIC_KEY_EXPR.test(cleaned)) return undefined;
+  if (cleaned.startsWith("-") || (cleaned.includes("%") && !BUCKET_FLOOR_MOD.test(cleaned))) return undefined;
   const refs = extractRefs(cleaned, known);
   return refs.length === 1 ? refs[0] : undefined;
 }
@@ -2231,10 +2284,15 @@ function substituteCols(root: Node, mapping: ReadonlyMap<string, Node>): Node {
 const exprHasAnyCol = (root: Node): boolean => exprHasKind(root, (obj) => obj["kind"] === "col");
 const exprMentionsCol = (root: Node, col: string): boolean => exprHasKind(root, (obj) => obj["kind"] === "col" && !obj["side"] && obj["name"] === col);
 
-/** True when `expr` is `col` itself or a ClickHouse primary-index-monotonic wrapper of `col` (`dt.year`, `dt.floor`). */
+/** True when `expr` is `col` itself or a ClickHouse primary-index-monotonic wrapper of `col` (`dt.year`, `dt.floor`, etc.). */
 function isMonotonicKey(expr: Node, col: string): boolean {
   let cur: Node = expr;
-  while (cur.kind === "builtin" && builtinKeyEffect(cur.name) === "monotonic" && cur.args.length >= 1) {
+  while (
+    cur.kind === "builtin" &&
+    builtinKeyEffect(cur.name) === "monotonic" &&
+    cur.args.length >= 1 &&
+    cur.args.slice(1).every((a) => !exprHasAnyCol(a))
+  ) {
     cur = cur.args[0]!;
   }
   return cur.kind === "col" && !cur.side && cur.name === col;
@@ -2273,7 +2331,13 @@ function skipIndexPrunes(atom: Node, indexType: string, col: string, bareOnly: b
   if (!isBloom && !isStringBf) return false;
   const isTarget = (expr: Node): boolean => {
     let cur: Node = expr;
-    while (!bareOnly && cur.kind === "builtin" && (cur.name === "str.lower" || cur.name === "str.upper" || builtinKeyEffect(cur.name) === "monotonic") && cur.args.length >= 1) {
+    while (
+      !bareOnly &&
+      cur.kind === "builtin" &&
+      (cur.name === "str.lower" || cur.name === "str.upper" || builtinKeyEffect(cur.name) === "monotonic") &&
+      cur.args.length >= 1 &&
+      cur.args.slice(1).every((a) => !exprHasAnyCol(a))
+    ) {
       cur = cur.args[0]!;
     }
     return cur.kind === "col" && !cur.side && cur.name === col;
@@ -2473,6 +2537,114 @@ function adviseScansAndJoins(
   const sigOf = (s: WalkState): string =>
     `${s.capped ? 1 : 0}|${[...s.needed].sort().join("\0")}|${[...s.filterSort].sort().join("\0")}|${[...s.nonGroup].sort().join("\0")}`;
 
+  const lookupCatalogCols = (database: string, table: string): readonly Col[] | undefined => {
+    const k = sourceKey(database, table);
+    const direct = sources.get(k);
+    if (direct) return direct;
+    for (const cols of sources.values()) {
+      const found = catalogSources.get(cols)?.get(k);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  let catalogTablesCache: TableInfo[] | undefined;
+  const catalogTables = (): readonly TableInfo[] => {
+    if (catalogTablesCache) return catalogTablesCache;
+    const byName = new Map<string, TableInfo>();
+    const add = (cols: readonly Col[]): void => {
+      const info = described.get(cols);
+      if (info) byName.set(`${info.database}\0${info.table}`, info);
+    };
+    for (const cols of sources.values()) {
+      add(cols);
+      const sibling = catalogSources.get(cols);
+      if (sibling) for (const sCols of sibling.values()) add(sCols);
+    }
+    catalogTablesCache = [...byName.values()];
+    return catalogTablesCache;
+  };
+  const emitViewScan = (viewDb: string, viewTable: string, desc: TableInfo | undefined, isParamView: boolean): void => {
+    const dedup = `${viewDb}\0${viewTable}\0VIEW`;
+    if (reported.has(dedup)) return;
+    reported.add(dedup);
+    const upstreamViews: string[] = [];
+    const baseSources: string[] = [];
+    const visited = new Set<string>([`${viewDb}\0${viewTable}`]);
+    const baseSeen = new Set<string>();
+    const queue = [...(desc?.viewMeta?.sources ?? [])];
+    while (queue.length) {
+      const src = queue.shift()!;
+      const sk = `${src.database}\0${src.table}`;
+      if (visited.has(sk)) continue;
+      visited.add(sk);
+      const sCols = lookupCatalogCols(src.database, src.table);
+      const sDesc = sCols && described.get(sCols);
+      if (sDesc?.isView) {
+        upstreamViews.push(`${src.database}.${src.table}`);
+        if (sDesc.viewMeta?.sources) queue.push(...sDesc.viewMeta.sources);
+      } else {
+        const fq = `${src.database}.${src.table}`;
+        if (!baseSeen.has(fq)) {
+          baseSeen.add(fq);
+          baseSources.push(fq);
+        }
+      }
+    }
+    const candidates: { readonly score: number; readonly target: string; readonly note: string }[] = [];
+    const directSrcKeys = new Set((desc?.viewMeta?.sources ?? []).map((s) => `${s.database}\0${s.table}`));
+    const scoreSources = (candSources: readonly { readonly database: string; readonly table: string }[] | undefined): number => {
+      if (!candSources?.length) return 0;
+      if (candSources.some((s) => s.database === viewDb && s.table === viewTable)) return 3;
+      if (directSrcKeys.size > 0 && [...directSrcKeys].every((k) => candSources.some((cs) => `${cs.database}\0${cs.table}` === k))) return 2;
+      if (candSources.some((cs) => visited.has(`${cs.database}\0${cs.table}`))) return 1;
+      return 0;
+    };
+    const seenTargets = new Set<string>();
+    for (const cand of catalogTables()) {
+      if (!cand.isView && cand.rmvSourceView) {
+        const score = scoreSources(cand.rmvSourceView.sources);
+        if (score > 0) {
+          const target = `${cand.database}.${cand.table}`;
+          if (!seenTargets.has(target)) {
+            seenTargets.add(target);
+            const rmv = cand.rmvSourceView;
+            candidates.push({
+              score,
+              target,
+              note: `populated by RMV ${rmv.database}.${rmv.view}${rmv.cadence ? `, ${rmv.cadence}` : ""}`,
+            });
+          }
+        }
+      } else if (cand.isView && (cand.viewKind === "materialized" || cand.viewKind === "refreshable") && cand.viewMeta?.target) {
+        const score = scoreSources(cand.viewMeta.sources);
+        if (score > 0) {
+          const tgt = cand.viewMeta.target;
+          const target = `${tgt.database}.${tgt.table}`;
+          const tgtCols = lookupCatalogCols(tgt.database, tgt.table);
+          const tgtDesc = tgtCols && described.get(tgtCols);
+          if ((!tgtDesc || !tgtDesc.isView) && !seenTargets.has(target)) {
+            seenTargets.add(target);
+            candidates.push({
+              score,
+              target,
+              note: `populated by ${cand.viewKind === "refreshable" ? "RMV" : "MV"} ${cand.database}.${cand.table}`,
+            });
+          }
+        }
+      }
+    }
+    candidates.sort((a, b) => (b.score - a.score) || (a.target < b.target ? -1 : a.target > b.target ? 1 : 0));
+    const message = upstreamViews.length > 0
+      ? `Stacked view ${viewDb}.${viewTable} reads from upstream view(s) ${listed(upstreamViews.slice(0, 4))}, risking ClickHouse Code: 572 errors and full upstream scans (§13).`
+      : `${isParamView ? "Parameterized view" : "View"} ${viewDb}.${viewTable} executes its defining query on every scan without a primary key (§13).`;
+    const suggestion = candidates.length > 0
+      ? `Query materialized target table ${candidates.slice(0, 2).map((c) => `${c.target} (${c.note})`).join(" or ")} instead, or query the underlying MergeTree table directly.`
+      : baseSources.length > 0
+        ? `Query underlying source table(s) ${listed(baseSources.slice(0, 4))} directly with sorting-key filters, or materialize this view via a Refreshable Materialized View.`
+        : fixFor("A-VIEW-SCAN");
+    advice.push(Object.freeze({ code: "A-VIEW-SCAN", message, suggestion }));
+  };
+
   while (stack.length) {
     const st = stack.pop()!;
     const { node, filters, capped, needed, filterSort, nonGroup } = st;
@@ -2483,10 +2655,24 @@ function adviseScansAndJoins(
       if (seenSet.has(sig)) continue;
       seenSet.add(sig);
     }
+    if (node.kind === "view") {
+      const cols = lookupCatalogCols(node.database, node.name);
+      const desc: TableInfo | undefined = cols && described.get(cols);
+      if (!desc || desc.viewKind === "view" || (desc.isView && desc.viewKind === undefined)) {
+        emitViewScan(node.database, node.name, desc, true);
+      }
+      continue;
+    }
     if (node.kind === "scan") {
       const cols = sources.get(sourceKey(node.database, node.table));
       const desc: TableInfo | undefined = cols && described.get(cols);
       if (!desc) continue;
+      if (desc.isView) {
+        if (desc.viewKind === "view" || desc.viewKind === undefined) {
+          emitViewScan(desc.database, desc.table, desc, desc.engine === "ParameterizedView");
+        }
+        continue;
+      }
       const hasRows = desc.rows !== undefined && /^\d+$/.test(desc.rows);
       const rowCount = hasRows ? BigInt(desc.rows!) : undefined;
       if (node.final && rowCount !== undefined && rowCount > EWM_LARGE_ROWS) {

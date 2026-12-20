@@ -2009,9 +2009,9 @@ test("§4.3, §8.1, L8, L11, S8, S15, S19 [fixture]: H2 Semantic Layer v2 RLS po
   );
 });
 
-// ---- #522: Exhaustive replayNode() coverage (78 builtins, 24 kernels, subquery) ------------
+// ---- #522: Exhaustive replayNode() coverage (79 builtins, 24 kernels, subquery) ------------
 
-test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture]: replayNode exhaustively round-trips all 78 builtins, all 24 kernels, and subquery across snapshotOf -> catalog -> createModel -> summarize/fromRequest -> SQL (#522)", () => {
+test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture]: replayNode exhaustively round-trips all 79 builtins, all 24 kernels, and subquery across snapshotOf -> catalog -> createModel -> summarize/fromRequest -> SQL (#522)", () => {
   const eventsCols = {
     id: t.UInt32,
     ts: t.DateTime("UTC"),
@@ -2078,6 +2078,7 @@ test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture
             s_padr1: r.name.str.padRight(5),
             s_padr2: r.name.str.padRight(5, "_"),
             s_pos: r.name.str.position("x"),
+            s_unbrand: r.name.unbrand(),
             // Bytes (2)
             b_len: r.name.bytes.len(),
             b_slice1: r.name.bytes.slice(1),
@@ -2244,7 +2245,7 @@ test("§3.1 rule 7, §4.3, §5.1, §5.3, L8, L11, S1, S4, S11, S15, S19 [fixture
     semantics: overlays,
   });
 
-  // Walk serialized snapshot ASTs and prove 100% coverage of all 78 builtins, all 24 kernels, and subquery.
+  // Walk serialized snapshot ASTs and prove 100% coverage of all 79 builtins, all 24 kernels, and subquery.
   const seenBuiltins = new Set<string>();
   const seenKernels = new Set<string>();
   const seenKinds = new Set<string>();

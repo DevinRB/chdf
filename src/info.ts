@@ -15,6 +15,9 @@ import type { RType } from "./types.ts";
 
 type Described = CatalogSnapshot["tables"][number];
 
+/** Full catalog source map keyed by a catalog table's columns so advisories see upstream views and RMV targets (§13). */
+export const catalogSources = new WeakMap<readonly Col[], ReadonlyMap<string, readonly Col[]>>();
+
 /** What a catalog's snapshot says of a table, kept by the columns a frame's sources hold for it. */
 export const described = new WeakMap<readonly Col[], Described>();
 

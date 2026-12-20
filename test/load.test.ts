@@ -578,6 +578,7 @@ const NESTED: Readonly<Record<string, readonly Nest[]>> = {
     { from: "s", nest: (e) => e.str.replace("a", "b").str.trim().str.padLeft(5, "0") },
   ],
   bytes: [{ from: "s", nest: (e) => e.bytes.slice(1, 3) }],
+  unbrand: [{ from: "s", nest: (e) => e.unbrand() }],
   arr: [{ from: "a", nest: (e) => e.arr.map((x: any) => x.add(1)) }, { from: "a", nest: (e) => e.arr.filter((x: any) => x.gt(1)) }, { from: "a", nest: (e) => e.arr.distinct() }, { from: "a", nest: (e) => e.arr.sort() }],
   jsonPath: [{ from: "s", nest: (e) => e.jsonPath("a", t.String) }],
   // Windows over windows.

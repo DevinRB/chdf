@@ -1800,6 +1800,10 @@ class Machine {
           },
         };
       }
+      case "unbrand": {
+        if (hay.ty.kind !== "string") return refuse(`unbrand of ${hay.ty.text}`);
+        return hay;
+      }
       default: return refuse(`the built-in ${node.name}, which the reference interpreter does not know`);
     }
   }

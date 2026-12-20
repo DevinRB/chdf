@@ -1321,3 +1321,21 @@ test("§8.1, L12, S15, S20 [fixture]: filter-before-withRoles propagation, multi
   assert.equal(mixedDate.info().fields.find((f) => f.name === "d")!.typeText, "Nullable(Date32)");
   assert.equal(mixedDate.info().fields.find((f) => f.name === "d")!.nullable, true);
 });
+
+test("§8.1, L12 [fixture]: unbrand() explicitly drops identifier schemes in select()/assign() while cast(t.String) preserves them (#530)", () => {
+  const tbl = tableRef("erp", "ids", { id: t.String, raw: t.String }).withRoles({
+    identifiers: [["id", { scheme: "account" }]],
+  }) as unknown as Fr;
+
+  const castAssignKept = tbl.assign((r: any) => ({ id: r.id.cast(t.String) }));
+  assert.deepEqual(castAssignKept.roles().roles.identifiers, [["id", { scheme: "account" }]]);
+  const castSelectKept = tbl.select((r: any) => ({ id_cast: r.id.cast(t.String) }));
+  assert.deepEqual(castSelectKept.roles().roles.identifiers, [["id_cast", { scheme: "account" }]]);
+
+  const unbranded = tbl.assign((r: any) => ({ id: r.id.unbrand(), unbranded_copy: r.id.unbrand() }));
+  assert.equal(unbranded.roles().roles.identifiers, undefined);
+  assert.ok(unbranded.roles().dropped.some((d: { role: string; column?: string }) => d.role === "identifiers" && d.column === "id"));
+
+  const selectedUnbrand = tbl.select((r: any) => ({ id: r.id.unbrand(), raw: r.raw }));
+  assert.equal(selectedUnbrand.roles().roles.identifiers, undefined);
+});

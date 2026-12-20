@@ -80,6 +80,7 @@ import {
 } from "./http-wire.ts";
 import { Ex, Placeholder, dictGetImpl, lit, row, type Node } from "./expr.ts";
 import { INSPECT, formatEstimate, formatProfile, formatTablePreview, formatValueList } from "./format.ts";
+import { catalogSources } from "./info.ts";
 import { Fr, Table, UnopenedTable, attachFrame, boundFrame, cacheOf, proofOf, sourceFrame, type FrameExecutor } from "./frame.ts";
 import type { PlanNode } from "./plan.ts";
 import { OVERFLOW_SETTING_NAME, buildDoctorReport, defaultCapabilities, type DoctorDiagnostic } from "./probe.ts";
@@ -2437,11 +2438,14 @@ export function buildConnection(
   const wrapCatalog = (curSnapshot: CatalogSnapshot, cat: Catalog, roles?: readonly RoleOverlay[]): Connection => {
     const db = Object.create(null) as Record<string, Record<string, Table | UnopenedTable>>;
     const baseDb = cat.db as unknown as Record<string, Record<string, Table>>;
+    let catSources: ReadonlyMap<string, readonly Col[]> | undefined;
     for (const dbName of Object.keys(baseDb)) {
       const tblMap = Object.create(null) as Record<string, Table | UnopenedTable>;
       const srcTbls = baseDb[dbName]!;
       for (const tblName of Object.keys(srcTbls)) {
         const tFrame = srcTbls[tblName]!;
+        const sMap = catalogSources.get(tFrame.cols);
+        catSources ??= sMap;
         tblMap[tblName] = new Table(tFrame.database, tFrame.table, tFrame.cols, exec);
       }
       db[dbName] = Object.freeze(tblMap);
@@ -2534,7 +2538,7 @@ export function buildConnection(
             const pName = paramName(k);
             return Object.freeze([pName, viewArgNode(pName, (rawArgs as Record<string, unknown>)[k])] as const);
           });
-        return sourceFrame({ kind: "view", database, name, args: Object.freeze(entries) }, [], new Map(), exec, resolvedDicts);
+        return sourceFrame({ kind: "view", database, name, args: Object.freeze(entries) }, [], new Map(), exec, resolvedDicts, catSources);
       }),
 
       query: takes("query", 1, (statement: unknown) => {

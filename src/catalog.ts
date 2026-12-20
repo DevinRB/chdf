@@ -24,7 +24,7 @@ import { INSPECT } from "./format.ts";
 import { bind } from "./bind.ts";
 import { Fr, Table, declareRoles } from "./frame.ts";
 import { ANY_ROLES, FIXED, MAX_DEPTH, TABLES, among, flag, integer, known, name, natural, nodes, orNull, positive, readOverlays, reason, shape, text, typeOf, walk, type Type } from "./load.ts";
-import { catalogInfo, described, observed } from "./info.ts";
+import { catalogInfo, catalogSources, described, observed } from "./info.ts";
 import { hashOf, type Plan } from "./plan.ts";
 import { registerCatalogSemantics } from "./semantics.ts";
 import { sourceKey, type Col } from "./sql.ts";
@@ -504,6 +504,7 @@ function model(
     const key = sourceKey(table.database, table.table);
     sources.set(key, cols);
     described.set(cols, table.read);
+    catalogSources.set(cols, sources);
     const tableObs = obsByTable.get(key);
     if (tableObs) observed.set(cols, tableObs);
     if (functions) serverFunctions.set(cols, functions);
