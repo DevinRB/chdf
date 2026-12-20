@@ -562,11 +562,17 @@ test("W4 §8.3, §8.4: runtime law checks and join({ validate: true }) throw E-L
   await assert.rejects(async () => { for await (const _ of uniqBad.stream()) { /* drain */ } }, isELaw);
   await assert.rejects(() => uniqBad.toArrow(), isELaw);
 
-  // law.notNull({ check: true }): passes when filtered to non-null, fails when NULL present.
-  const notNullOk = conn.attach(itemsRef.filter((r) => r.note.notNull()).expect(law.notNull("note"), { check: true }).sortBy("id"));
-  const nnTbl = await notNullOk.collect();
-  assert.equal(nnTbl.numRows, 4);
-  assert.deepEqual(nnTbl.meta.ledger.laws, [{ law: { kind: "notNull", columns: ["note"] }, verdict: "checked" }]);
+  // law.notNull({ check: true }): statically proved when filtered with notNull() (#539), runtime-checked when non-null via value filter, fails when NULL present.
+  const notNullProved = conn.attach(itemsRef.filter((r) => r.note.notNull()).expect(law.notNull("note"), { check: true }).sortBy("id"));
+  const nnProvedTbl = await notNullProved.collect();
+  assert.equal(nnProvedTbl.numRows, 4);
+  assert.deepEqual(nnProvedTbl.meta.ledger.laws, [{ law: { kind: "notNull", columns: ["note"] }, verdict: "proved" }]);
+
+  const notNullChecked = conn.attach(itemsRef.filter((r) => r.id.eq(1)).expect(law.notNull("note"), { check: true }).sortBy("id"));
+  assert.equal(notNullChecked.sql().checks.length, 1);
+  const nnCheckedTbl = await notNullChecked.collect();
+  assert.equal(nnCheckedTbl.numRows, 1);
+  assert.deepEqual(nnCheckedTbl.meta.ledger.laws, [{ law: { kind: "notNull", columns: ["note"] }, verdict: "checked" }]);
 
   const notNullBad = conn.attach(itemsRef.expect(law.notNull("note"), { check: true }));
   await assert.rejects(() => notNullBad.collect(), (e: unknown) => e instanceof ChdfError && e.code === "E-LAW" && /notNull\("note"\)/.test(e.message));

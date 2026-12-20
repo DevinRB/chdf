@@ -87,3 +87,7 @@ All new lowerings were probed against both local servers under default settings 
 - Every new built-in, accessor, sort-key `argMax`/`argMin`, formula construct, and law compiles cleanly with full ClickHouse `26.8` & `26.11` (default + JIT), `toLocal()`, `toSource()`/`parseSource()`, `loadPlan()` safe mode, and `test/reference.ts` parity.
 - Existing `arr.sort()`, `argMax`/`argMin` bare-key plans, `law.between(col, lo, hi)` plans, and legacy canonical sources remain backward compatible with unchanged IR hashes.
 - `spec/data/`, `dogfood/golden/`, `spec/expr.ebnf`, `spec/source.ebnf`, and `BUDGETS.md` update in the same PR.
+
+## Owner Fixture Review Sign-Off
+
+On 2026-12-20, `@DevinRB` explicitly approved updating `fixtures/discovery.ts` (`note_short` `length(note) <= 16` now recognised as `true`), `fixtures/discovery.snapshot.json`, `fixtures/REVIEW.md`, and `fixtures/reviewed.json` under decision 0179.
