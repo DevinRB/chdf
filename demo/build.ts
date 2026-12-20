@@ -35,6 +35,7 @@ const CHDF_ENTRY_MAP: Readonly<Record<string, string>> = {
   "chdf/packs/ops": resolve(ROOT, "src/packs/ops.ts"),
   "chdf/seal": resolve(ROOT, "src/seal.ts"),
   "chdf/sealed": resolve(ROOT, "src/sealed.ts"),
+  "chdf/sources": resolve(ROOT, "src/sources.ts"),
 };
 
 /** Resolve bare `"chdf"` / `"chdf/*"` imports directly to `src/` so every import shares one singleton graph. */
@@ -68,6 +69,7 @@ function generateExtraLibs(): { readonly outPath: string; readonly count: number
     ["file:///node_modules/chdf/packs/ops.d.ts", resolve(DIST, "packs/ops.d.ts")],
     ["file:///node_modules/chdf/seal.d.ts", resolve(DIST, "seal.d.ts")],
     ["file:///node_modules/chdf/sealed.d.ts", resolve(DIST, "sealed.d.ts")],
+    ["file:///node_modules/chdf/sources.d.ts", resolve(DIST, "sources.d.ts")],
     ["file:///node_modules/chdf/guide.d.ts", resolve(DIST, "guide.d.ts")],
     ["file:///node_modules/chdf/guide/packs.d.ts", resolve(DIST, "guide/packs.d.ts")],
     ["file:///playground.catalog.d.ts", resolve(DEMO, "catalog/playground.catalog.d.ts")],

@@ -152,6 +152,56 @@ export function quote(name: string): string {
 /** The key of a table in a map of schemas: its quoted name, which no other table has. */
 export const sourceKey = (database: string, table: string): string => `${quote(database)}.${quote(table)}`;
 
+/** Per-source ClickHouse query settings attached by external source builders (`@chdf/chdf/sources`) and hoisted into `Compiled.settings`. */
+const SOURCE_SETTINGS = new WeakMap<object, readonly (readonly [string, string])[]>();
+/** Plan nodes carrying inline static credentials (dev-only), refused by `seal()` unless explicitly opted in. */
+const UNSAFE_STATIC_KEY_NODES = new WeakSet<object>();
+
+export function registerSourceSettings(node: object, settings: readonly (readonly [string, string])[]): void {
+  if (settings.length > 0) SOURCE_SETTINGS.set(node, Object.freeze(settings.map(([k, v]) => Object.freeze([k, v] as const))));
+}
+
+export function registerStaticKeyNode(node: object): void {
+  UNSAFE_STATIC_KEY_NODES.add(node);
+}
+
+export function containsStaticKeyNode(root: unknown): boolean {
+  const todo: unknown[] = [root];
+  const seen = new WeakSet<object>();
+  while (todo.length) {
+    const cur = todo.pop();
+    if (cur === null || typeof cur !== "object" || seen.has(cur)) continue;
+    seen.add(cur);
+    if (UNSAFE_STATIC_KEY_NODES.has(cur)) return true;
+    for (const v of Array.isArray(cur) ? cur : Object.values(cur)) todo.push(v);
+  }
+  return false;
+}
+
+function collectSourceSettings(root: unknown): readonly (readonly [string, string])[] {
+  const found = new Map<string, string>();
+  const todo: unknown[] = [root];
+  const seen = new WeakSet<object>();
+  while (todo.length) {
+    const cur = todo.pop();
+    if (cur === null || typeof cur !== "object" || seen.has(cur)) continue;
+    seen.add(cur);
+    const attached = SOURCE_SETTINGS.get(cur);
+    if (attached) {
+      for (const [k, v] of attached) {
+        const prev = found.get(k);
+        if (prev !== undefined && prev !== v) {
+          fail("E-IR", `Conflicting hoisted source settings for ${JSON.stringify(k)}: ${JSON.stringify(prev)} vs ${JSON.stringify(v)}.`);
+        }
+        found.set(k, v);
+      }
+    }
+    for (const v of Array.isArray(cur) ? cur : Object.values(cur)) todo.push(v);
+  }
+  if (found.size === 0) return Object.freeze([]);
+  return Object.freeze([...found.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => Object.freeze([k, v] as const)));
+}
+
 /** The key of a typed rawQuery source in a map of schemas (NUL-prefixed so it cannot collide with any table key). */
 export const rawQuerySourceKey = (parts: readonly unknown[]): string =>
   `\0rawQuery\0${JSON.stringify(parts, (_, v) => (typeof v === "bigint" ? `${v}n` : v))}`;
@@ -4517,9 +4567,18 @@ export function print(
     Object.isFrozen(p) && (!Array.isArray(p.value) || Object.isFrozen(p.value))
       ? p
       : Object.freeze({ ...p, value: freezeVal(p.value) as Canonical });
+  const sourceSettings = collectSourceSettings(root);
+  const hashInput = quantize || sourceSettings.length
+    ? {
+        irVersion: IR_VERSION,
+        root,
+        ...(quantize ? { quantize } : {}),
+        ...(sourceSettings.length ? { settings: sourceSettings } : {}),
+      }
+    : { irVersion: IR_VERSION, root };
   const out: Compiled = {
-    // The hash of the plan as `toIR()` finishes it: a cached frame's grid is in it (spec §11.3).
-    planHash: planHash(quantize ? { irVersion: IR_VERSION, root, quantize } : { irVersion: IR_VERSION, root }),
+    // The hash of the plan as `toIR()` finishes it: a cached frame's grid (spec §11.3) and hoisted source settings (decision 0180) are in it.
+    planHash: planHash(hashInput),
     irVersion: IR_VERSION,
     compilerVersion: COMPILER_VERSION,
     sql,
@@ -4530,7 +4589,7 @@ export function print(
       [...printer.params, ...(written?.bound ?? bound).params, ...(asOf === undefined ? [] : relative.map((one) => resolved(one, asOf)))].map(freezeParam),
     ),
     unbound: Object.freeze((written?.bound ?? bound).unbound.map((u) => (Object.isFrozen(u) ? u : Object.freeze(u)))),
-    settings: Object.freeze([]),
+    settings: sourceSettings,
     opaque: opaqueIn(root),
     // Made when first read: its paths are as long as the plan is deep (`sourceMap`).
     get map(): readonly SourceMapEntry[] {

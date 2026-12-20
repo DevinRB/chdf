@@ -1190,7 +1190,7 @@ export function buildConnection(
     ];
     if (frameCache?.ttl && capabilities.serverQueryCache) guard.push(["use_query_cache", "1"]);
     if (framed) guard.push(["framing_output_format", "JSONEachPacketBase64"]);
-    return mergeSettings(mergeSettings(user, compiled.settings), guard);
+    return mergeSettings(mergeSettings(compiled.settings, user), guard);
   };
 
   const execAndRead = async (
@@ -1896,7 +1896,7 @@ export function buildConnection(
         else if (st && st.value !== "0") locked.push(settingName);
       }
     }
-    const extraSettings = mergeSettings(mergeSettings(gatedUserSettings(execOptions?.settings), compiled.settings), indexOverrides);
+    const extraSettings = mergeSettings(mergeSettings(compiled.settings, gatedUserSettings(execOptions?.settings)), indexOverrides);
     const { value } = await scheduler.run(
       async (signal) => {
         const queryId = customQueryId ?? makeQueryId();

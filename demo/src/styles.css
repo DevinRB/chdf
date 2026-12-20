@@ -2564,3 +2564,99 @@ details.quiet-details .code-block {
     box-shadow: 4px 0 18px rgba(0, 0, 0, 0.12);
   }
 }
+
+/* ---- Quick Start Visual Parity Overrides (VitePress --vp-* tokens) -------- */
+
+:root,
+:root[data-theme="dark"] {
+  --vp-font-family-base: var(--font-sans);
+  --vp-font-family-mono: var(--font-mono);
+  --vp-c-bg: var(--bg-canvas);
+  --vp-c-bg-soft: var(--bg-inset);
+  --vp-c-bg-alt: var(--bg-surface);
+  --vp-c-divider: var(--border);
+  --vp-c-text-1: var(--ink-primary);
+  --vp-c-text-2: var(--ink-secondary);
+  --vp-c-brand-1: var(--accent);
+}
+
+body {
+  background: var(--vp-c-bg);
+  color: var(--vp-c-text-1);
+  font-family: var(--vp-font-family-base);
+}
+
+.topbar {
+  height: 52px;
+  min-height: 52px;
+  background: var(--vp-c-bg-alt);
+  border-bottom: 1px solid var(--vp-c-divider);
+  padding: 0 20px;
+  gap: 12px;
+  box-shadow: none;
+}
+
+.brand-name {
+  font-family: var(--vp-font-family-mono);
+  font-size: 14.5px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+
+.inline-switch button,
+.link-btn {
+  font-size: 13px;
+}
+
+.editor-toolbar {
+  min-height: 44px;
+  padding: 6px 16px;
+  background: var(--vp-c-bg);
+  border-bottom: 1px solid var(--vp-c-divider);
+}
+
+.rail {
+  background: var(--vp-c-bg-soft);
+  border-right: 1px solid var(--vp-c-divider);
+}
+
+.code-block,
+.sql-code {
+  background: var(--vp-c-bg-soft);
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 8px;
+  font-family: var(--vp-font-family-mono);
+  font-size: 13.5px;
+  line-height: 1.62;
+  padding: 14px 16px;
+  box-shadow: none;
+}
+
+.btn {
+  border-radius: 6px;
+  height: 28px;
+  padding: 0 11px;
+  font-size: 12.5px;
+  box-shadow: none;
+}
+
+.btn-sm {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+.btn-primary {
+  background: var(--vp-c-brand-1);
+  border-color: var(--vp-c-brand-1);
+}
+
+.output-tabs {
+  background: var(--vp-c-bg);
+  border-bottom: 1px solid var(--vp-c-divider);
+  padding: 0 16px;
+}
+
+.panel-pad {
+  padding: 16px 20px;
+}
