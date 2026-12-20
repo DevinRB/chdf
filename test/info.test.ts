@@ -29,8 +29,9 @@ test("L12, S25 [fixture]: frame.info() exposes catalog types, roles, domains, or
   });
   // Recognised CHECK constraint yields a declared (advisory, non-closed) list domain (S25).
   assert.deepEqual(by.tier.domain, { list: { standing: "declared", sources: ["constraint"], values: [{ value: "gold" }, { value: "silver" }, { value: "bronze" }] } });
+  assert.deepEqual(by.note.domain, { length: { standing: "declared", max: 16, sources: ["constraint"] } });
   assert.equal(by.region.typeText, "LowCardinality(String)");
-  assert.deepEqual(info.constraints.map((one: Any) => one.name), ["note_short", "qty_positive"]);
+  assert.deepEqual(info.constraints.map((one: Any) => one.name), ["qty_positive"]);
   assert.match(info.text, /^column +type +roles +domain +from +comment\nid +UInt32 +orders\.id\nstatus +Enum8\('new' = 1, 'filled' = 2, 'cancelled' = 3\) +dimension +closed: new, filled, cancelled +orders\.status/);
   for (const field of info.fields) assert.ok(Object.isFrozen(field), field.name);
 });
