@@ -368,7 +368,11 @@ export function catalog(snapshot: unknown, options?: { readonly roles?: unknown 
       // that only a person can say was not inferred (spec §8.5).
       const badMeasure = table.roles.inferred.measures?.find(([, measure]) => measure.kind !== "additive")?.[1];
       const badId = table.roles.inferred.identifiers?.find(([, id]) => !("scheme" in id));
-      const said = Object.keys(table.roles.inferred).find((key) => !/^(eventTime|entityKeys|recordedAt|tieBreakSeq|measures|dimensions|identifiers)$/.test(key)) ?? (badMeasure ? (badMeasure.kind === "nonAdditive" ? "non-additive measure" : badMeasure.kind === "none" ? "cleared measure" : "ratio or snapshot measure") : badId ? "retracted identifier" : undefined);
+      const hasVersionEngine = /(?:^|Replicated|Shared)(?:Replacing|VersionedCollapsing)MergeTree$/.test(table.engine);
+      const allowInferredKey = (key: string): boolean =>
+        /^(eventTime|entityKeys|measures|dimensions|identifiers)$/.test(key) ||
+        (hasVersionEngine && (key === "recordedAt" || key === "tieBreakSeq"));
+      const said = Object.keys(table.roles.inferred).find((key) => !allowInferredKey(key)) ?? (badMeasure ? (badMeasure.kind === "nonAdditive" ? "non-additive measure" : badMeasure.kind === "none" ? "cleared measure" : "ratio or snapshot measure") : badId ? "retracted identifier" : undefined);
       if (said) refuse(`table ${JSON.stringify(table.table)} has inferred role ${said}, which cannot be inferred`);
       const why = declareRoles(cols, names, table.roles);
       if (why) refuse(`table ${JSON.stringify(table.table)}: ${why}`);
