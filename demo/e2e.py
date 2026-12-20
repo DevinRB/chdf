@@ -737,6 +737,42 @@ def main() -> None:
                 assert sub_page.evaluate("() => window.__chdfDemo.compileOutcome?.ok === true"), "Lesson 7 failed to compile under /chdf/"
                 assert len(sub_play_requests) == 0, f"Expected 0 Playground requests under /chdf/ in --offline mode, got {sub_play_requests}"
                 print("[11-offline] GitHub Pages subpath /chdf/ assets & offline compile OK (0 Playground requests)")
+
+                # 11b. #540 deep links (#lesson=, #code=, #plan= Safe Mode isolation) and UX toolbar controls
+                import base64
+                # Verify toolbar Share, Explain, Download .sql, and Local Database / Test Connection controls
+                assert sub_page.locator('[data-testid="share-btn"]').count() == 1, "Missing topbar Share button"
+                assert sub_page.locator('[data-testid="explain-btn"]').count() == 1, "Missing Explain button"
+                assert sub_page.locator('[data-testid="download-sql-btn"]').count() == 1, "Missing Download .sql button"
+                assert sub_page.locator('#local-db-input').count() == 1, "Missing Local Database input"
+                assert sub_page.locator('#local-test-btn').count() == 1, "Missing Local Test Connection button"
+
+                # Load curated #lesson=bitemporal-finance-showcase deep link
+                sub_page.goto("http://127.0.0.1:4184/chdf/#lesson=bitemporal-finance-showcase", wait_until="networkidle")
+                wait_ts_worker(sub_page)
+                time.sleep(0.3)
+                lesson_sql = sub_page.evaluate("() => window.__chdfDemo.compileOutcome?.ok ? window.__chdfDemo.compileOutcome.sql : ''")
+                assert "argMax" in lesson_sql and "argMin" in lesson_sql and "replaceRegexp" in lesson_sql, (
+                    f"#lesson=bitemporal-finance-showcase failed to compile expected SQL: {lesson_sql[:200]}"
+                )
+
+                # Load shareable #code=<base64url> permalink (offline, 0 network, no auto-execute)
+                sample_code = 'const t0 = tableRef("m", "p", { k: t.String, x: t.Float64 });\nt0.select((r) => ({ k: r.k, y: r.x.clamp(0, 100) }));'
+                token = base64.urlsafe_b64encode(sample_code.encode("utf-8")).decode("ascii").rstrip("=")
+                sub_page.goto(f"http://127.0.0.1:4184/chdf/#code={token}", wait_until="networkidle")
+                wait_ts_worker(sub_page)
+                time.sleep(0.3)
+                code_ok = sub_page.evaluate("() => ({ ok: window.__chdfDemo.compileOutcome?.ok, live: !!window.__chdfDemo.liveOutcome, val: window.__chdfDemo.editor.getValue() })")
+                assert code_ok["ok"] is True and code_ok["live"] is False and "clamp(0, 100)" in code_ok["val"], f"#code= failed: {code_ok}"
+
+                # Verify #plan= remains strictly locked in Safe Mode (L11)
+                bad_plan_token = base64.urlsafe_b64encode(b'{"notAPlan":true}').decode("ascii").rstrip("=")
+                sub_page.goto(f"http://127.0.0.1:4184/chdf/#plan={bad_plan_token}", wait_until="networkidle")
+                time.sleep(0.25)
+                safe_state = sub_page.evaluate("() => ({ ok: window.__chdfDemo.compileOutcome?.ok, tel: document.querySelector('[data-testid=\"telemetry-bar\"]')?.textContent || '' })")
+                assert safe_state["ok"] is False and "Safe Mode" in safe_state["tel"], f"#plan= must stay locked to Safe Mode: {safe_state}"
+                assert len(sub_play_requests) == 0, f"Expected 0 Playground requests across #540 deep links, got {sub_play_requests}"
+                print("[11b-offline] #540 #lesson=, #code=, #plan= Safe Mode isolation, and UX controls OK")
             else:
                 run_live_and_wait(sub_page, "table")
                 sub_tel = sub_page.locator('[data-testid="telemetry-bar"]').inner_text()

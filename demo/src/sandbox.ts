@@ -1680,6 +1680,41 @@ export function evaluateOffline(
 // ---- Safe-mode console & URL permalinks (§12.3, L11 — ZERO eval / Function) --
 
 /** Encode canonical Plan JSON into a URL-safe base64url permalink token (UTF-8 safe in browser & Node). */
+/** Maximum decoded byte length accepted for a `#code=` TypeScript permalink (64 KiB). */
+const MAX_CODE_PERMALINK_BYTES = 64 * 1024;
+
+/** Encode TypeScript source into a URL-safe base64url `#code=` permalink token (UTF-8 safe). */
+export function encodeCodePermalink(code: string): string {
+  const bytes = new TextEncoder().encode(code);
+  if (bytes.length > MAX_CODE_PERMALINK_BYTES) {
+    fail("E-IR", `Code permalink exceeds ${MAX_CODE_PERMALINK_BYTES} bytes (${bytes.length} bytes).`);
+  }
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+/** Decode a URL-safe base64url `#code=` permalink token back to UTF-8 TypeScript source. */
+export function decodeCodePermalink(encoded: string): string {
+  const cleaned = encoded.trim();
+  if (!cleaned || !/^[A-Za-z0-9_-]+$/.test(cleaned)) {
+    fail("E-IR", "Invalid #code= permalink token: expected URL-safe base64url characters.");
+  }
+  const padded = cleaned.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (cleaned.length % 4)) % 4);
+  let binary: string;
+  try {
+    binary = atob(padded);
+  } catch {
+    fail("E-IR", "Invalid #code= permalink token: malformed base64url payload.");
+  }
+  if (binary.length > MAX_CODE_PERMALINK_BYTES) {
+    fail("E-IR", `Code permalink exceeds ${MAX_CODE_PERMALINK_BYTES} bytes.`);
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
 export function encodePermalink(planJson: string): string {
   const bytes = new TextEncoder().encode(planJson);
   let binary = "";

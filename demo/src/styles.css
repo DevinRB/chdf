@@ -1909,6 +1909,12 @@ a.brand:hover .brand-name {
   border-bottom-color: var(--hl-border);
 }
 
+.verb-step.verb-error {
+  color: var(--err);
+  border-bottom-color: var(--err);
+  background: color-mix(in srgb, var(--err) 10%, transparent);
+}
+
 .verb-arrow {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -2659,4 +2665,46 @@ body {
 
 .panel-pad {
   padding: 16px 20px;
+}
+
+
+/* Issue #540: SQL stage hover cue, SQL toolbar action group, and <640px mobile wrapping */
+.sql-toolbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.sql-stage-hit {
+  cursor: pointer;
+  border-radius: 2px;
+  transition: background-color 0.12s ease;
+}
+
+.sql-stage-hit:hover {
+  background: color-mix(in srgb, var(--vp-c-brand-1) 14%, transparent);
+}
+
+@media (max-width: 640px) {
+  .topbar {
+    height: auto;
+    min-height: 48px;
+    flex-wrap: wrap;
+    row-gap: 6px;
+    padding: 8px 12px;
+  }
+
+  .editor-toolbar,
+  .local-conn-bar,
+  .sql-toolbar {
+    height: auto;
+    flex-wrap: wrap;
+    row-gap: 6px;
+    padding: 8px 12px;
+  }
+
+  .local-conn-bar input {
+    max-width: 140px;
+  }
 }

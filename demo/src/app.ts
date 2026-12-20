@@ -34,7 +34,7 @@ import type {
 import { daysFromCivil, parseDtype } from "../../src/dtype.ts";
 import "../../src/guide-packs.ts";
 import { functionDocs, searchDocs } from "../../src/guide.ts";
-import { asc, catalog, connect, desc, t, toLocal, toSource, wireParams } from "../../src/index.ts";
+import { asc, catalog, connect, desc, t, toLocal, loadPlan, toSource, wireParams } from "../../src/index.ts";
 import { fromArrow, fromCsv, fromJson, fromNdjson, fromTsv, toCsv, toJson } from "../../src/io.ts";
 import {
   DateValueImpl,
@@ -77,7 +77,9 @@ import {
 import { LESSON_PHASES, LESSONS, RECIPES, type Lesson, type Recipe } from "./lessons.ts";
 import {
   createDevToolsRepl,
+  decodeCodePermalink,
   decodePermalink,
+  encodeCodePermalink,
   encodePermalink,
   evaluateOffline,
   evaluateSafeOffline,
@@ -111,6 +113,23 @@ const SHORTCUT_RUN = IS_MAC ? "⌘↵" : "Ctrl+↵";
 const STORAGE_THEME_KEY = "chdf.playground.theme";
 const STORAGE_VP_THEME_KEY = "vitepress-theme-appearance";
 const STORAGE_DONE_KEY = "chdf.playground.completedLessons";
+const STORAGE_LOCAL_CONN_KEY = "chdf.playground.localConn";
+const STORAGE_SCRATCHPAD_KEY = "chdf.playground.scratchpadDraft";
+
+function readSavedLocalConn(): { url: string; user: string; database: string } {
+  const raw = readStorage(STORAGE_LOCAL_CONN_KEY);
+  if (!raw) return { url: "http://localhost:8123", user: "default", database: "" };
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      url: typeof parsed["url"] === "string" && parsed["url"].trim() ? parsed["url"].trim() : "http://localhost:8123",
+      user: typeof parsed["user"] === "string" && parsed["user"].trim() ? parsed["user"].trim() : "default",
+      database: typeof parsed["database"] === "string" ? parsed["database"].trim() : "",
+    };
+  } catch {
+    return { url: "http://localhost:8123", user: "default", database: "" };
+  }
+}
 
 const playgroundSnapshot = playgroundSnapshotRaw as unknown as CatalogSnapshot;
 const offlineCatalog: Catalog = catalog(playgroundSnapshot);
@@ -547,33 +566,50 @@ function tintSqlChunk(chunk: string): string {
 }
 
 function renderHighlightedSql(sql: string, spans: readonly FormattedSqlSpan[], activeVerb: number | null): string {
-  if (activeVerb === null || spans.length === 0) {
+  if (spans.length === 0) {
     return tintSqlChunk(sql);
   }
-  const rawRanges = spans
-    .filter((s) => s.verb === activeVerb && s.end > s.start)
-    .map((s) => [Math.max(0, Math.min(sql.length, s.start)), Math.max(0, Math.min(sql.length, s.end))] as const)
-    .sort((a, b) => a[0] - b[0]);
+  if (activeVerb !== null) {
+    const rawRanges = spans
+      .filter((s) => s.verb === activeVerb && s.end > s.start)
+      .map((s) => [Math.max(0, Math.min(sql.length, s.start)), Math.max(0, Math.min(sql.length, s.end))] as const)
+      .sort((a, b) => a[0] - b[0]);
 
-  if (rawRanges.length === 0) return tintSqlChunk(sql);
-
-  // Merge overlapping or adjacent spans
-  const merged: [number, number][] = [];
-  for (const [start, end] of rawRanges) {
-    const last = merged[merged.length - 1];
-    if (last && start <= last[1]) {
-      if (end > last[1]) last[1] = end;
-    } else {
-      merged.push([start, end]);
+    if (rawRanges.length > 0) {
+      const merged: [number, number][] = [];
+      for (const [start, end] of rawRanges) {
+        const last = merged[merged.length - 1];
+        if (last && start <= last[1]) {
+          if (end > last[1]) last[1] = end;
+        } else {
+          merged.push([start, end]);
+        }
+      }
+      let out = "";
+      let cursor = 0;
+      for (const [start, end] of merged) {
+        if (start > cursor) out += tintSqlChunk(sql.slice(cursor, start));
+        out += `<mark class="sql-hl sql-stage-hit" data-sql-verb="${activeVerb}">${tintSqlChunk(sql.slice(start, end))}</mark>`;
+        cursor = end;
+      }
+      if (cursor < sql.length) out += tintSqlChunk(sql.slice(cursor));
+      return out;
     }
   }
 
+  // Non-overlapping stage spans for bidirectional hover/click from SQL -> verb pill
+  const sorted = spans
+    .filter((s) => s.end > s.start)
+    .map((s) => ({ verb: s.verb, start: Math.max(0, Math.min(sql.length, s.start)), end: Math.max(0, Math.min(sql.length, s.end)) }))
+    .sort((a, b) => a.start - b.start || (a.end - a.start) - (b.end - b.start));
+
   let out = "";
   let cursor = 0;
-  for (const [start, end] of merged) {
-    if (start > cursor) out += tintSqlChunk(sql.slice(cursor, start));
-    out += `<mark class="sql-hl">${tintSqlChunk(sql.slice(start, end))}</mark>`;
-    cursor = end;
+  for (const seg of sorted) {
+    if (seg.start < cursor) continue;
+    if (seg.start > cursor) out += tintSqlChunk(sql.slice(cursor, seg.start));
+    out += `<span class="sql-stage-hit" data-sql-verb="${seg.verb}">${tintSqlChunk(sql.slice(seg.start, seg.end))}</span>`;
+    cursor = seg.end;
   }
   if (cursor < sql.length) out += tintSqlChunk(sql.slice(cursor));
   return out;
@@ -704,9 +740,10 @@ class PlaygroundApp {
   #cacheEnabled = true;
   #activeTab: OutputTab = "sql";
 
-  // Local ClickHouse settings
-  #localUrl = "http://localhost:8123";
-  #localUser = "default";
+  // Local ClickHouse settings (non-secret URL/user/database persisted in localStorage)
+  #localUrl = readSavedLocalConn().url;
+  #localUser = readSavedLocalConn().user;
+  #localDatabase = readSavedLocalConn().database;
   #localPassword = "";
   #localUseProxy = isLocalHttpOrigin();
 
@@ -819,40 +856,91 @@ class PlaygroundApp {
    */
   #loadFromLocationHash(): boolean {
     const hash = window.location.hash || "";
-    const match = /(?:^#|&)plan=([^&]+)/.exec(hash);
-    if (!match?.[1]) return false;
-    this.#setWorkspaceMode("safe", false);
-    try {
-      const plan = decodePermalink(decodeURIComponent(match[1]));
-      const src = toSource(plan);
-      this.#editor.setValue(src);
-      this.#liveOutcome = undefined;
-      this.#baseTable = null;
-      this.#displayTable = null;
-      this.#compileOffline();
-      this.#setActiveTab("sql", false);
-      this.#renderResultsPanel();
-      if (this.#compileOutcome?.ok) {
-        this.#setTelemetryRaw(
-          `Safe Mode permalink loaded (plan ${(this.#compileOutcome.planHash ?? "").slice(0, 12)} · 0 network) — inspect SQL & Provenance before clicking Run`,
-          "",
-        );
+    // 1. Strict Safe Mode `#plan=` always takes precedence and stays isolated (L11, §12.3, zero eval, zero network).
+    const planMatch = /(?:^#|&)plan=([^&]+)/.exec(hash);
+    if (planMatch?.[1]) {
+      this.#setWorkspaceMode("safe", false);
+      try {
+        const plan = decodePermalink(decodeURIComponent(planMatch[1]));
+        const src = toSource(plan);
+        this.#editor.setValue(src);
+        this.#liveOutcome = undefined;
+        this.#baseTable = null;
+        this.#displayTable = null;
+        this.#compileOffline();
+        this.#setActiveTab("sql", false);
+        this.#renderResultsPanel();
+        if (this.#compileOutcome?.ok) {
+          this.#setTelemetryRaw(
+            `Safe Mode permalink loaded (plan ${(this.#compileOutcome.planHash ?? "").slice(0, 12)} · 0 network) — inspect SQL & Provenance before clicking Run`,
+            "",
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.#editor.setValue("");
+        this.#compileOutcome = {
+          ok: false,
+          compileMs: 0,
+          catalogVersion: offlineCatalog.catalogVersion,
+          error: { code: "E-IR", message: msg, kind: "chdf" },
+        };
+        this.#setTelemetryRaw(`Permalink rejected in Safe Mode · ${msg}`, "error");
+        this.#renderSqlPanel();
+        this.#renderProvenancePanel();
+        this.#renderResultsPanel();
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.#editor.setValue("");
-      this.#compileOutcome = {
-        ok: false,
-        compileMs: 0,
-        catalogVersion: offlineCatalog.catalogVersion,
-        error: { code: "E-IR", message: msg, kind: "chdf" },
-      };
-      this.#setTelemetryRaw(`Permalink rejected in Safe Mode · ${msg}`, "error");
-      this.#renderSqlPanel();
-      this.#renderProvenancePanel();
-      this.#renderResultsPanel();
+      return true;
     }
-    return true;
+
+    // 2. Shareable TypeScript `#code=<base64url>` permalink (compiles offline, never auto-executes on arrival).
+    const codeMatch = /(?:^#|&)code=([^&]+)/.exec(hash);
+    if (codeMatch?.[1]) {
+      this.#setWorkspaceMode("scratchpad", false);
+      try {
+        const code = decodeCodePermalink(decodeURIComponent(codeMatch[1]));
+        this.#editor.setValue(code);
+        this.#liveOutcome = undefined;
+        this.#baseTable = null;
+        this.#displayTable = null;
+        this.#compileOffline();
+        this.#setActiveTab("sql", false);
+        this.#renderResultsPanel();
+        this.#setTelemetryRaw("Shared TypeScript permalink loaded · 0 network — inspect SQL before clicking Run", "");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.#setTelemetryRaw(`Invalid #code= permalink · ${msg}`, "error");
+      }
+      return true;
+    }
+
+    // 3. Curated `#lesson=<id>` deep link (matches either a Walkthrough lesson or a Scratchpad recipe).
+    const lessonMatch = /(?:^#|&)lesson=([^&]+)/.exec(hash);
+    if (lessonMatch?.[1]) {
+      const targetId = decodeURIComponent(lessonMatch[1]).trim();
+      const lessonIdx = LESSONS.findIndex((l) => l.id === targetId);
+      if (lessonIdx >= 0) {
+        this.#setWorkspaceMode("walkthrough", false);
+        this.#loadLesson(lessonIdx, false);
+        return true;
+      }
+      const recipe = RECIPES.find((r) => r.id === targetId);
+      if (recipe) {
+        this.#setWorkspaceMode("scratchpad", false);
+        this.#editor.setValue(recipe.code);
+        this.#elDatasetLabel.textContent = recipe.table;
+        this.#liveOutcome = undefined;
+        this.#baseTable = null;
+        this.#displayTable = null;
+        this.#compileOffline();
+        this.#setActiveTab("sql", false);
+        this.#renderResultsPanel();
+        this.#setTelemetryRaw(`Loaded preset "${recipe.title}" · 0 network`, "");
+        return true;
+      }
+    }
+
+    return false;
   }
 
   #setWorkspaceMode(next: AppMode, populateSafeFromCurrent = true): void {
@@ -938,6 +1026,8 @@ class PlaygroundApp {
           <span>Cache 5m</span>
         </label>
         <span class="topbar-dot" aria-hidden="true">·</span>
+        <button type="button" class="link-btn" data-testid="share-btn" id="share-btn" title="Copy a shareable permalink (#plan= in Safe Mode, #code= otherwise)">Share</button>
+        <span class="topbar-dot" aria-hidden="true">·</span>
         <button type="button" class="link-btn" data-testid="doctor-btn" id="doctor-btn">Doctor</button>
         <span class="topbar-dot" aria-hidden="true">·</span>
         <button type="button" class="link-btn" data-testid="theme-toggle" id="theme-toggle">${this.#theme === "dark" ? "Light" : "Dark"}</button>
@@ -946,21 +1036,26 @@ class PlaygroundApp {
       <div class="local-conn-bar hidden" id="local-conn-bar">
         <label class="inline-field">
           <span>URL</span>
-          <input type="text" id="local-url-input" value="${escHtml(this.#localUrl)}" style="width: 190px">
+          <input type="text" id="local-url-input" value="${escHtml(this.#localUrl)}" style="width: 175px">
         </label>
         <label class="inline-field">
           <span>User</span>
-          <input type="text" id="local-user-input" value="${escHtml(this.#localUser)}" style="width: 96px">
+          <input type="text" id="local-user-input" value="${escHtml(this.#localUser)}" style="width: 86px">
         </label>
         <label class="inline-field">
           <span>Password</span>
-          <input type="password" id="local-pass-input" value="" placeholder="(empty)" style="width: 104px">
+          <input type="password" id="local-pass-input" value="" placeholder="(empty)" style="width: 96px">
+        </label>
+        <label class="inline-field">
+          <span>Database</span>
+          <input type="text" id="local-db-input" value="${escHtml(this.#localDatabase)}" placeholder="default" style="width: 88px">
         </label>
         <label class="check-toggle" title="${canProxy ? "Route requests through local demo/server.ts /ch-proxy to avoid CORS headers" : "/ch-proxy is only available when running via local npm run demo server"}">
           <input type="checkbox" id="local-proxy-toggle" ${this.#localUseProxy ? "checked" : ""} ${canProxy ? "" : "disabled"}>
           <span>Use /ch-proxy</span>
         </label>
-        <span class="conn-status-note" id="local-conn-note">Connects lazily on Run Live or Doctor</span>
+        <button type="button" class="btn btn-sm" id="local-test-btn" data-testid="local-test-btn">Test Connection</button>
+        <span class="conn-status-note" id="local-conn-note">${canProxy ? "Connects lazily on Run Live or Doctor" : "CORS hint: run npm run demo locally for /ch-proxy or enable add_http_cors_header=1"}</span>
       </div>
 
       <div class="shell">
@@ -976,6 +1071,7 @@ class PlaygroundApp {
             <button type="button" class="link-btn" data-testid="available-btn" id="available-btn" title="Show available tables, columns, models, and helpers (${SHORTCUT_AVAILABLE})">Available <span class="kbd-hint">${SHORTCUT_AVAILABLE}</span></button>
             <span class="topbar-dot" aria-hidden="true">·</span>
             <button type="button" class="link-btn" id="autocomplete-btn" title="${SHORTCUT_SUGGEST_TITLE}">Autocomplete <span class="kbd-hint">${SHORTCUT_SUGGEST}</span></button>
+            <button type="button" class="btn btn-sm" data-testid="explain-btn" id="explain-btn" title="Run ClickHouse EXPLAIN on the compiled query">Explain</button>
             <button type="button" class="btn btn-danger btn-sm" data-testid="cancel-btn" id="cancel-btn" style="display:none">Cancel</button>
             <button type="button" class="btn btn-primary" data-testid="run-btn" id="run-btn">Run Live <span class="kbd-hint">${SHORTCUT_RUN}</span></button>
           </div>
@@ -1198,6 +1294,23 @@ class PlaygroundApp {
       this.#applyTheme();
     });
 
+    this.#elTopbar.querySelector<HTMLButtonElement>("#share-btn")!.addEventListener("click", (e) => {
+      const btn = e.currentTarget as HTMLButtonElement;
+      const base = `${window.location.origin}${window.location.pathname}`;
+      try {
+        if (this.#mode === "safe" && this.#compileOutcome?.canonicalPlanJson) {
+          const url = `${base}#plan=${encodePermalink(this.#compileOutcome.canonicalPlanJson)}`;
+          void copyText(url, btn);
+        } else {
+          const url = `${base}#code=${encodeCodePermalink(this.#editor.getValue())}`;
+          void copyText(url, btn);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.#setTelemetryRaw(`Could not create share link · ${msg}`, "error");
+      }
+    });
+
     this.#elTopbar.querySelector("#doctor-btn")!.addEventListener("click", () => {
       void this.#openDoctorModal();
     });
@@ -1206,12 +1319,20 @@ class PlaygroundApp {
     const urlInput = this.#elLocalConnBar.querySelector<HTMLInputElement>("#local-url-input")!;
     const userInput = this.#elLocalConnBar.querySelector<HTMLInputElement>("#local-user-input")!;
     const passInput = this.#elLocalConnBar.querySelector<HTMLInputElement>("#local-pass-input")!;
+    const dbInput = this.#elLocalConnBar.querySelector<HTMLInputElement>("#local-db-input")!;
     const proxyToggle = this.#elLocalConnBar.querySelector<HTMLInputElement>("#local-proxy-toggle")!;
+    const testBtn = this.#elLocalConnBar.querySelector<HTMLButtonElement>("#local-test-btn")!;
     const resetLocalConn = (): void => {
       this.#localUrl = urlInput.value.trim() || "http://localhost:8123";
       this.#localUser = userInput.value.trim() || "default";
+      this.#localDatabase = dbInput.value.trim();
       this.#localPassword = passInput.value;
       this.#localUseProxy = proxyToggle.checked;
+      writeStorage(STORAGE_LOCAL_CONN_KEY, JSON.stringify({
+        url: this.#localUrl,
+        user: this.#localUser,
+        database: this.#localDatabase,
+      }));
       if (this.#liveConnKey.startsWith("local:")) {
         void this.#liveConn?.disconnect().catch(() => {});
         this.#liveConn = null;
@@ -1222,7 +1343,23 @@ class PlaygroundApp {
     urlInput.addEventListener("change", resetLocalConn);
     userInput.addEventListener("change", resetLocalConn);
     passInput.addEventListener("change", resetLocalConn);
+    dbInput.addEventListener("change", resetLocalConn);
     proxyToggle.addEventListener("change", resetLocalConn);
+    testBtn.addEventListener("click", async () => {
+      resetLocalConn();
+      const note = this.#elLocalConnBar.querySelector("#local-conn-note");
+      testBtn.disabled = true;
+      if (note) note.textContent = "Testing connection…";
+      try {
+        const conn = await this.#getLiveConnection();
+        if (note) note.textContent = `Connected · ClickHouse ${conn.capabilities.serverVersion}`;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (note) note.textContent = `Connection failed: ${msg}`;
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
 
     // Editor toolbar
     const availableBtn = this.#root.querySelector("#available-btn")!;
@@ -1238,6 +1375,9 @@ class PlaygroundApp {
     });
     autocompleteBtn.addEventListener("click", () => {
       this.#editor.triggerSuggest();
+    });
+    this.#root.querySelector("#explain-btn")!.addEventListener("click", () => {
+      void this.#explainCurrent();
     });
     this.#elRunBtn.addEventListener("click", () => {
       void this.#runCurrent();
@@ -1379,7 +1519,7 @@ class PlaygroundApp {
     }
 
     // Local ClickHouse target
-    const key = `local:${this.#localUrl}:${this.#localUser}:${this.#localPassword}:${this.#localUseProxy}`;
+    const key = `local:${this.#localUrl}:${this.#localUser}:${this.#localDatabase}:${this.#localPassword}:${this.#localUseProxy}`;
     if (this.#liveConn && this.#liveConnKey === key) return this.#liveConn;
     if (this.#liveConn) {
       await this.#liveConn.disconnect().catch(() => {});
@@ -1410,6 +1550,7 @@ class PlaygroundApp {
     const conn = await connect({
       url: this.#localUrl,
       ...(auth ? { auth } : {}),
+      ...(this.#localDatabase ? { database: this.#localDatabase } : {}),
       transport,
       cache: { memoryBytes: 32 * 1024 * 1024 },
       idleTimeout: "25s",
@@ -1421,6 +1562,31 @@ class PlaygroundApp {
     const note = this.#elLocalConnBar.querySelector("#local-conn-note");
     if (note) note.textContent = `Connected · ClickHouse ${conn.capabilities.serverVersion}`;
     return conn;
+  }
+
+  async #explainCurrent(): Promise<void> {
+    if (!this.#compileOutcome?.ok || !this.#compileOutcome.canonicalPlanJson) {
+      this.#setTelemetryRaw("Compile a valid query first before running Explain.", "error");
+      return;
+    }
+    this.#setTelemetryRaw("Running ClickHouse EXPLAIN…", "");
+    try {
+      const conn = await this.#getLiveConnection();
+      const plan = loadPlan(this.#compileOutcome.canonicalPlanJson, { mode: this.#mode === "safe" ? "safe" : "trusted" });
+      const explainRes = await conn.frame(plan).explain({ indexes: true });
+      const text = typeof explainRes === "string"
+        ? explainRes
+        : Array.isArray((explainRes as { lines?: readonly string[] }).lines)
+          ? (explainRes as { lines: readonly string[] }).lines.join("\n")
+          : JSON.stringify(explainRes, null, 2);
+      this.#liveOutcome = { ok: true, kind: "explain", elapsedMs: 0, text, rows: [], columns: [], consoleText: text };
+      this.#setActiveTab("results", false);
+      this.#renderResultsPanel();
+      this.#setTelemetryRaw("EXPLAIN indexes = 1 complete", "");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.#setTelemetryRaw(`Explain failed · ${msg}`, "error");
+    }
   }
 
   #activeBudget(): QueryBudget {
@@ -1498,6 +1664,9 @@ class PlaygroundApp {
   // ---- Offline Compilation (0 ms, Zero Network) -----------------------------
 
   #compileOffline(): void {
+    if (this.#mode === "scratchpad") {
+      writeStorage(STORAGE_SCRATCHPAD_KEY, this.#editor.getValue());
+    }
     const code = this.#editor.getValue();
     const outcome =
       this.#mode === "safe"
@@ -2935,13 +3104,18 @@ class PlaygroundApp {
   #renderSqlPanel(): void {
     const outcome = this.#compileOutcome;
     if (!outcome || !outcome.ok || !outcome.sql) {
+      const errVerb = outcome?.error?.verb;
+      const verbBadge = errVerb !== undefined
+        ? `<span class="verb-step verb-error" data-error-verb="${errVerb}" title="Compile error occurred at plan verb #${errVerb}">verb #${errVerb}</span> `
+        : "";
       const msg = outcome?.error ? `${outcome.error.code}: ${outcome.error.message}` : "Write a chdf expression to inspect compiled ClickHouse SQL.";
-      this.#elPanelSql.innerHTML = `<div class="panel-pad"><div class="prov-empty">${escHtml(msg)}</div></div>`;
+      this.#elPanelSql.innerHTML = `<div class="panel-pad"><div class="prov-empty">${verbBadge}${escHtml(msg)}</div></div>`;
       return;
     }
 
     const chips = extractVerbChips(outcome);
-    const activeVerb = this.#hoverVerb ?? this.#pinnedVerb;
+    const errorVerb = this.#liveOutcome && !this.#liveOutcome.ok ? this.#liveOutcome.error?.verb : undefined;
+    const activeVerb = this.#hoverVerb ?? this.#pinnedVerb ?? errorVerb ?? null;
     const sqlHtml = renderHighlightedSql(outcome.sql, outcome.map ?? [], activeVerb);
 
     const trailHtml = chips.length
@@ -2949,7 +3123,7 @@ class PlaygroundApp {
           ${chips
             .map(
               (c) =>
-                `<button type="button" class="verb-step${activeVerb === c.verb ? " active" : ""}" data-verb-idx="${c.verb}" title="Highlight SQL emitted by ${escHtml(c.label)}">${escHtml(c.label)}</button>`,
+                `<button type="button" class="verb-step${activeVerb === c.verb ? " active" : ""}${errorVerb === c.verb ? " verb-error" : ""}" data-verb-idx="${c.verb}" title="Highlight SQL emitted by ${escHtml(c.label)}">${escHtml(c.label)}</button>`,
             )
             .join(`<span class="verb-arrow" aria-hidden="true">→</span>`)}
         </div>`
@@ -3016,7 +3190,10 @@ class PlaygroundApp {
       <div class="panel-pad">
         <div class="sql-toolbar">
           ${trailHtml}
-          <button type="button" class="btn btn-sm" id="copy-sql-btn">Copy SQL</button>
+          <div class="sql-toolbar-actions">
+            <button type="button" class="btn btn-sm" id="copy-sql-btn">Copy SQL</button>
+            <button type="button" class="btn btn-sm" id="download-sql-btn" data-testid="download-sql-btn">Download .sql</button>
+          </div>
         </div>
         <pre class="code-block sql-code" data-testid="sql-code" id="sql-code">${sqlHtml}</pre>
         ${paramsSectionHtml}
@@ -3027,6 +3204,18 @@ class PlaygroundApp {
 
     this.#elPanelSql.querySelector<HTMLButtonElement>("#copy-sql-btn")?.addEventListener("click", (e) => {
       void copyText(outcome.sql ?? "", e.currentTarget as HTMLButtonElement);
+    });
+    this.#elPanelSql.querySelector<HTMLButtonElement>("#download-sql-btn")?.addEventListener("click", () => {
+      const header = `-- Generated by @chdf/chdf (planHash: ${outcome.planHash ?? "offline"})\n`;
+      const blob = new Blob([header + (outcome.sql ?? "") + "\n"], { type: "application/sql;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `chdf-${(outcome.planHash ?? "query").slice(0, 8)}.sql`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
     });
 
     const sqlCodeEl = this.#elPanelSql.querySelector("#sql-code")!;
@@ -3052,6 +3241,37 @@ class PlaygroundApp {
         this.#pinnedVerb = this.#pinnedVerb === v ? null : v;
         refreshSqlHighlight();
       });
+    });
+
+    // Bidirectional highlight: hover/click SQL stage spans to highlight matching verb pills
+    sqlCodeEl.addEventListener("mouseover", (ev) => {
+      const hit = (ev.target as HTMLElement | null)?.closest<HTMLElement>("[data-sql-verb]");
+      if (!hit) return;
+      const v = Number(hit.dataset["sqlVerb"]);
+      if (Number.isFinite(v) && this.#hoverVerb !== v) {
+        this.#hoverVerb = v;
+        this.#elPanelSql.querySelectorAll<HTMLButtonElement>("[data-verb-idx]").forEach((b) => {
+          b.classList.toggle("active", Number(b.dataset["verbIdx"]) === v);
+        });
+      }
+    });
+    sqlCodeEl.addEventListener("mouseleave", () => {
+      if (this.#hoverVerb !== null) {
+        this.#hoverVerb = null;
+        const v = this.#pinnedVerb;
+        this.#elPanelSql.querySelectorAll<HTMLButtonElement>("[data-verb-idx]").forEach((b) => {
+          b.classList.toggle("active", Number(b.dataset["verbIdx"]) === v);
+        });
+      }
+    });
+    sqlCodeEl.addEventListener("click", (ev) => {
+      const hit = (ev.target as HTMLElement | null)?.closest<HTMLElement>("[data-sql-verb]");
+      if (!hit) return;
+      const v = Number(hit.dataset["sqlVerb"]);
+      if (Number.isFinite(v)) {
+        this.#pinnedVerb = this.#pinnedVerb === v ? null : v;
+        refreshSqlHighlight();
+      }
     });
   }
 

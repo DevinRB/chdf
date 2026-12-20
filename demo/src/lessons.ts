@@ -1606,6 +1606,60 @@ macro
 
 export const RECIPES: readonly Recipe[] = [
   {
+    id: "bitemporal-finance-showcase",
+    title: "Bitemporal Finance & Calendar Showcase",
+    table: "finance.positions",
+    badge: "Bitemporal",
+    description:
+      "Combines subquery(), sort-key argMax/argMin, nullIf/clamp, lastDayOfMonth/addMonths, dual-clock recordedAt, t.Brand, law.between/law.in/law.matches, and str.replaceRegex.",
+    code: `// Bitemporal Finance & Calendar Showcase (#540)
+// Combines subquery(), sort-key argMax/argMin, nullIf/clamp, calendar primitives,
+// dual-clock recordedAt, branded IDs, law.between/law.in/law.matches, and str.replaceRegex — 100% offline.
+const Cusip = t.Brand("CUSIP");
+
+const positions = tableRef("finance", "positions", {
+  cusip: Cusip,
+  desk: t.String,
+  effective_date: t.Date,
+  recorded_at: t.DateTime64(3, "UTC"),
+  notional: t.Decimal(18, 2),
+  coupon_bps: t.Float64,
+  ticker_raw: t.String,
+}).withRoles({
+  eventTime: "effective_date",
+  recordedAt: { column: "recorded_at" },
+});
+
+// Scalar subquery for desk-wide benchmark notional
+const avgNotional = subquery(
+  positions.agg((r) => ({ avg_not: r.notional.mean() })),
+);
+
+positions
+  .expect(law.between("coupon_bps", 0, 2500), { check: true })
+  .expect(law.in("desk", ["RATES", "CREDIT", "MACRO"]), { check: true })
+  .expect(law.matches("desk", "^[A-Z]{2,8}$"), { check: true })
+  .assign((r) => ({
+    month_end: r.effective_date.lastDayOfMonth(),
+    next_quarter: r.effective_date.addMonths(3),
+    bounded_coupon: r.coupon_bps.clamp(0, 2500),
+    safe_ratio: r.coupon_bps.div(r.coupon_bps.nullIf(0)),
+    ticker_clean: r.ticker_raw.str.replaceRegex("[^A-Z0-9]", ""),
+  }))
+  .filter((r) => r.notional.gt(avgNotional))
+  .groupBy(["desk", "month_end"])
+  .agg((r) => ({
+    latest_notional: r.notional.argMax(r.recorded_at.asc(), r.bounded_coupon.desc()),
+    earliest_notional: r.notional.argMin(r.recorded_at),
+    total_notional: r.notional.sum(),
+    names: r.cusip.nunique(),
+    tickers: r.ticker_clean.nunique(),
+  }))
+  .sortBy((r) => [r.total_notional.desc()])
+  .limit(25);
+`,
+  },
+  {
     id: "s3-parquet-hive",
     title: "Amazon S3 Parquet (Hive-Partitioned)",
     table: "s3://my-bucket/loans",
