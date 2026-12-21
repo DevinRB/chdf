@@ -2,6 +2,17 @@
 
 All notable changes to the **chdf — ClickHouse Typed Analytics** VS Code / OpenVSX extension are documented in this file.
 
+## [0.4.0-beta.0] — 2026-12-21
+
+### Added
+
+- **Synced `@chdf/chdf/ts-plugin` and TextMate formula grammar with `0.4.0-beta.0` DSL** (`decisions/0176`): Added completions, hovers, and formula syntax highlighting for `dedup()`, `qualify()`, `unionByName()`, `subquery()`, `argMax()`/`argMin()`, `groupArray`/`groupUniqArray`/`stringAgg`/`any`/`anyLast`, `nullIf`, `clamp`, `mapValues`, extended `between`, calendar/string/array/map/tuple/JSON built-ins, `formula.ts` parity constructs (`if`/`when`/`in`/`between`/`dictGet`/`ago`/`subquery`/`.where()`/`.distinct()`), and `expr.unbrand()`.
+- **Updated `chdf` CLI and docs awareness**: Aligned extension helpers with `chdf diff`, `chdf explain`, `chdf pull --table`/`--exclude`, and `chdf seal --types`.
+
+### Fixed
+
+- **Compact `StringKernels` hover formatting** (`#531`): Handled `StringKernels` and skipped TypeScript `& ... N more ...` truncation clauses in hover collapse logic so completion details and QuickInfo stay readable.
+
 ## [0.3.0-beta.0] — 2026-12-10
 
 ### Added
