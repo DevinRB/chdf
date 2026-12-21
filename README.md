@@ -17,9 +17,9 @@ Typed data models and analytics over ClickHouse in TypeScript and JavaScript.
   byCounty.pipe(rollup({ by: ["type"] })); // recomputes sum(price) / count(), not avg(avgPrice)
   ```
 
-- **One query moves from exploration to a sealed production bundle.** Prototype with `db.default.uk_price_paid...collect()`, promote shared metrics with `createModel()`, and run `chdf seal` so browser apps import only `@chdf/chdf/sealed` (~37.6 kB gzipped, zero SQL or compiler in the client).
+- **One query moves from exploration to a sealed production bundle.** Prototype with `db.default.uk_price_paid...collect()`, promote shared metrics with `createModel()`, and run `chdf seal` so browser apps import only `@chdf/chdf/sealed` (~45.4 kB gzipped, zero SQL or compiler in the client).
 
-`0.3.0-beta.0` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Documentation](https://devinrb.github.io/chdf/) · [Interactive Playground](https://devinrb.github.io/chdf/play/) · [S3, R2, S3 Tables & Iceberg Guide](docs/object-storage-and-iceberg.md)
+`0.4.0-beta.0` · beta · zero runtime dependencies · Node 22.18+ and browsers · [Documentation](https://devinrb.github.io/chdf/) · [Interactive Playground](https://devinrb.github.io/chdf/play/) · [S3, R2, S3 Tables & Iceberg Guide](docs/object-storage-and-iceberg.md)
 
 ```bash
 npm install @chdf/chdf
@@ -175,7 +175,7 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
 
 - **Consistent results across ClickHouse settings (L9).** Lowered `SELECT` queries normalize empty sums (`0`), floating-point division, NULL ordering, and join nullability regardless of session settings — verified weekly (and on demand for SQL-changing branches) across the 22 active server/profile cells covering ClickHouse 26.8 LTS and the newest release.
 
-- **Exploration to sealed production.** Promote shared metrics with `createModel()`, freeze reviewed chains at build time with `chdf seal`, and execute content-addressed queries from `@chdf/chdf/sealed` (~37.6 kB gzipped, zero SQL or compiler in browser bundles):
+- **Exploration to sealed production.** Promote shared metrics with `createModel()`, freeze reviewed chains at build time with `chdf seal`, and execute content-addressed queries from `@chdf/chdf/sealed` (~45.4 kB gzipped, zero SQL or compiler in browser bundles):
 
   ```ts
   // chdf seal ./queries.ts --target endpoints --out ./sealed
@@ -185,26 +185,26 @@ Line breaks in the SQL above are for reading; `compiled.sql` is a single canonic
 
 ## Entry points and CLI
 
-All 515 / 515 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0141](decisions/0141-post-wave-c-security-and-transport-hardening.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
+All 515 / 515 contract members are built with zero runtime dependencies across the core entry points ([decisions 0097](decisions/0097-consolidate-entry-points.md), [0100](decisions/0100-guide-function-explanations.md), [0101](decisions/0101-scoped-npm-package-name.md)) and optional subpath packs/plugins ([0119](decisions/0119-pull-metadata-and-ts-plugin.md)–[0180](decisions/0180-object-storage-sources-and-seal-static-keys.md)). Gzipped sizes below match [`BUDGETS.md`](BUDGETS.md).
 
 | Entry point | Purpose | Gzipped |
 | :-- | :-- | --: |
-| `@chdf/chdf` | Core typed query DSL, SQL compiler, `connect()`, `ArrowStream` + LZ4/Zstd codec, `createModel`/`summarize`/`rollup`/`fromRequest`, `toLocal`, `toSource`/`parseSource`, `ts` & `exact` packs, `dictGet`, causal checks, and query ledger | ~303.1 kB full / ~229.8 kB typical (tree-shaken) |
-| `@chdf/chdf/sealed` | Compiler-free, Arrow-free, Node-free runtime for sealed manifests, parameter binding, endpoint transport, and zero-dependency Web-Fetch server gateway (`createSealedHandler`) | ~37.6 kB |
-| `@chdf/chdf/arrow` | Standalone `ArrowStream` codec (`@uwdata/flechette`) with framing checks and pure-TS LZ4 & Zstd decompression for opting `@chdf/chdf/sealed` into Arrow without pulling the compiler | ~37.0 kB |
+| `@chdf/chdf` | Core typed query DSL, SQL compiler, `connect()`, `ArrowStream` + LZ4/Zstd codec, `createModel`/`summarize`/`rollup`/`fromRequest`, `toLocal`, `toSource`/`parseSource`, `ts` & `exact` packs, `dictGet`, causal checks, and query ledger | ~359.1 kB full / ~266.0 kB typical (tree-shaken) |
+| `@chdf/chdf/sealed` | Compiler-free, Arrow-free, Node-free runtime for sealed manifests, typed `createSealedClient<Manifest>()` (`--types`), built-in CORS & cacheable GET, Ed25519 verification, endpoint transport, and Web-Fetch server gateway (`createSealedHandler`) | ~45.4 kB |
+| `@chdf/chdf/arrow` | Standalone `ArrowStream` codec (`@uwdata/flechette`) with framing checks and pure-TS LZ4 & Zstd decompression for opting `@chdf/chdf/sealed` into Arrow without pulling the compiler | ~38.7 kB |
 | `@chdf/chdf/seal` | Build-time sealing (`seal`, `pruneHashes`) emitting manifests and server artifacts (`handlers`, `endpoints`, `views`, `direct`, zero `node:*`) | build-time |
-| `@chdf/chdf/guide` | Optional DSL reference & plain-English function explanations (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) covering core docs only, rendered from [`spec/data/`](spec/data/) (0 B in core) | ~34.6 kB |
-| `@chdf/chdf/guide/packs` | Optional pack documentation catalog registering all 7 domain packs (`qf`, `macro`, `futures`, `otel`, `analytics`, `genai`, `ops`) into `@chdf/chdf/guide`'s `guide()`, `help()`, and `searchDocs()` | ~10.5 kB |
-| `@chdf/chdf/packs/qf` | Quantitative finance, fixed-income, credit & portfolio analytics pack (`qf.*`: Black-Scholes, Greeks, IV/YTM/Z-spread solvers, bond duration/convexity, credit triangle/Merton PD & inversion, vol-target & risk-parity weights, portfolio returns, VaR/CVaR/CAGR, stress grids, drawdowns, Sharpe/Sortino/Calmar/IR) | optional subpath |
-| `@chdf/chdf/packs/macro` | Macro-fundamentals, regimes & debt-cycles pack (`macro.*`: point-in-time vintage alignment, vintage/balance-sheet roles, macro surprises & 4-quadrant regimes, debt dynamics & BIS DSR, maturity walls, credit fundamentals, Fisher/breakeven inflation, CME FedWatch, FX carry & conversion) | optional subpath |
+| `@chdf/chdf/guide` | Optional DSL reference & plain-English function explanations (`guide`, `help`, `functionDocs`, `lookupDoc`, `searchDocs`) covering core docs only, rendered from [`spec/data/`](spec/data/) (0 B in core) | ~38.4 kB |
+| `@chdf/chdf/guide/packs` | Optional pack documentation catalog registering all 7 domain packs (`qf`, `macro`, `futures`, `otel`, `analytics`, `genai`, `ops`) into `@chdf/chdf/guide`'s `guide()`, `help()`, and `searchDocs()` | ~11.3 kB |
+| `@chdf/chdf/packs/qf` | Quantitative finance, fixed-income, credit & portfolio analytics pack (`qf.*`: Black-Scholes, Greeks, IV/YTM/Z-spread solvers, bond duration/convexity, credit triangle/Merton PD & inversion, vol-target & risk-parity weights, portfolio returns, `rollingSharpe`, `exposure`, Brinson attribution, VaR/CVaR/CAGR, stress grids, drawdowns, Sharpe/Sortino/Calmar/IR) | optional subpath |
+| `@chdf/chdf/packs/macro` | Macro-fundamentals, regimes & debt-cycles pack (`macro.*`: dual-clock point-in-time vintage alignment, `periodEndSnapshot`, vintage/balance-sheet roles, macro surprises & 4-quadrant regimes, debt dynamics & BIS DSR, maturity walls, credit fundamentals, Fisher/breakeven inflation, CME FedWatch, FX carry & conversion) | optional subpath |
 | `@chdf/chdf/packs/futures` | Multi-expiry futures curves, commodity spreads & CME rates/Treasury basis pack (`futures.*`: roll/convenience yield, causal continuous returns, Panama display shift, crack/soybean/oilshare/cattle/spark/dark spreads, SOFR futures, Treasury basis & CTD, seasonal z-score, CFTC COT index) | optional subpath |
 | `@chdf/chdf/packs/otel` | OpenTelemetry traces and logs analytics pack (`otel.*` over `otel_traces`/`otel_logs`: RED metrics from spans, latency percentiles, slow/error spans, flat trace summaries, service map, log correlation) | optional subpath |
 | `@chdf/chdf/packs/analytics` | Product, web & event analytics pack (`analytics.*`: `eventRoles`, `windowFunnel` conversion funnels, N-period cohort retention, causal `sessionize`, `dauMau` stickiness, causal `attribution`, and two-sample proportion/Welch `abTest`) | optional subpath |
 | `@chdf/chdf/packs/genai` | OpenTelemetry GenAI / LLM telemetry analytics pack (`genai.*`: `genaiRoles`, `withGenAiAttrs`, `tokenUsage`, causal `costAttribution` via `asofJoin`, `latencyMetrics` TTFT/TPS, `evalSummary`, and `agentTraceTree`) | optional subpath |
-| `@chdf/chdf/packs/ops` | ClickHouse `system.*` operational diagnostics pack (`ops.*`: `queryLogSummary`, `slowQueries`, `fullScanQueries`, `partHealth`, `columnCompression`, `stuckMutations`, and `activeMerges`) | optional subpath |
+| `@chdf/chdf/packs/ops` | ClickHouse `system.*` operational diagnostics pack (`ops.*`: `queryLogSummary`, `slowQueries`, `fullScanQueries`, `partHealth`, `columnCompression`, `stuckMutations`, `activeMerges`, and `refreshableViewHealth`) | optional subpath |
 | `@chdf/chdf/ts-plugin` | TypeScript Language Service plugin for VS Code / JetBrains / Neovim / Zed: schema-card `Frame` hovers + `chdf/guide` summaries, ``expr``/``where`` completions, hovers, Go-to-Definition, `Cmd+.` Quick Fixes, semantic highlighting, opt-in inlay hints, and reloading `catalog.json` `fn.*`/`aggFn.*` IntelliSense | IDE plugin |
 | `@chdf/chdf/chdb` | Embedded in-process ClickHouse transport (`createChdbTransport`, `connectLocal`) via optional peer `chdb` for zero-server local analytics in Node & CLI | Node (optional `chdb`) |
-| `@chdf/chdf/sources` | L8-safe, schema-discovering local file & federated DB source builders (`file`, `url`, `s3`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `snapshotFromSource`) | optional subpath |
+| `@chdf/chdf/sources` | L8-safe, schema-discovering local file, object-storage & federated DB source builders (`file`, `url`, `s3`, `r2`, `s3Tables`, `icebergS3`, `catalogTable`, `sqlite`, `postgres`, `mysql`, `iceberg`, `deltaLake`, `snapshotFromSource`) | optional subpath |
 | `@chdf/chdf/io` | Pure client-side & browser Table I/O (`fromCsv`, `fromTsv`, `fromJson`, `fromNdjson`, `fromRows`, `fromArrow`, `toCsv`, `toTsv`, `toJson`, `toNdjson`, `toJsonSchema`) for `toLocal()`, lossless export, and JSON Schema generation | optional subpath |
 
 **CommonJS:** All 17 entry points ship without top-level `await` and expose a `"default"` condition alongside `"import"` (plus `"require"` on `@chdf/chdf/ts-plugin`), so `require("@chdf/chdf")` and `require("@chdf/chdf/sealed")` work directly from CommonJS modules on Node `>= 22.18`:
@@ -241,21 +241,23 @@ CLI commands (`src/cli.ts`, shipped as `chdf`, or run via `npx @chdf/chdf <comma
 | Command | Purpose |
 | :-- | :-- |
 | `chdf init [--dir <path>] [--url <url>] [--pull] [--force] [--dry-run]` | Scaffold a starter project (`catalog.json`, `catalog.d.ts`, `chdf.example.ts`, and `tsconfig.chdf.json` with `@chdf/chdf/ts-plugin`); offline and non-destructive by default |
-| `chdf pull (--url <url> \| --local \| --file <path>)` | Pull a catalog snapshot (`catalog.json`) and JSDoc `.d.ts` declarations (`--types catalog.d.ts`) from ClickHouse, embedded `chdb`, or a local file, with optional `--overlay` and `--profile` |
+| `chdf pull (--url <url> \| --local \| --file <path>) [--table <db.t>] [--exclude <pat>]` | Pull a catalog snapshot (`catalog.json`) and JSDoc `.d.ts` declarations (`--types catalog.d.ts`) from ClickHouse, embedded `chdb`, or a local file, with optional `--table`/`--exclude`, `--overlay`, and `--profile` |
+| `chdf diff <old> <new> [--json]` | Diff two catalog snapshots or pulled schemas to report added, removed, and changed tables and columns |
 | `chdf info [--snapshot <file> \| --url <url> \| --local \| --file <path>]` | Inspect databases, tables, columns, roles, and domains from a snapshot, live server, local `chdb`, or local file (`--table`, `--json`) |
 | `chdf describe (--url <url> \| --local \| --file <path>) [--table <db.table>]` | Run bounded column profiling (nulls, distinct counts, min/max, top values) with `--columns`, `--top`, `--window`, `--scan`, and `--json` |
 | `chdf head (--url <url> \| --local \| --file <path>) [--table <db.table>]` | Pretty-print sample rows (`--limit`, `--columns`, `--max-width`, `--json`, `--csv`, `--ndjson`) from a ClickHouse table, local `chdb`, or local file |
 | `chdf run <module> [export]` | Execute an exported `Frame`, `LocalFrame`, or `Table` from a `.ts`/`.js` module and pretty-print results (`--url`, `--local`, `--param k=v`, `--limit`, `--json`, `--csv`, `--ndjson`) |
+| `chdf explain <module> [export] [--snapshot <file>] [--url <url>] [--json]` | Compile an exported query offline (or run `EXPLAIN` against ClickHouse) showing SQL, plan hash, advisories, and optional server plan output |
 | `chdf top (--url <url> \| --local)` | Summarize hottest ClickHouse queries from `system.query_log` via `ops.queryLogSummary()` (`--window`, `--limit`, `--by hash\|chdf\|user`, `--chdf-only`, `--json`) |
 | `chdf audit (--url <url> \| --local)` | Audit MergeTree part health (`ops.partHealth()`) and stuck mutations (`ops.stuckMutations()`) across `system.parts` and `system.mutations` (`--database`, `--warn-parts`, `--limit`, `--json`) |
 | `chdf check <module>` | Compile every exported query offline against an optional `--snapshot`, printing plan hashes, unbound parameters, and advisories (`--require-causal`, `--no-assumptions`, `--fail-on-advisory`) |
-| `chdf seal <module> --target <target>` | Freeze queries into `manifest.json` (with `governance` metadata and optional `--sign-key-env` `manifest.sig`) and server artifacts (`handlers.xml`, `endpoints.json`, `views.sql`, `direct.sql`, or `--target mv` emitting `mv.sql`, `mv-reads.sql`, and `mv-catalog.json`), with `--mv-db`, `--prune`, `--require-causal`, `--no-assumptions`, and `--fail-on-advisory` |
+| `chdf seal <module> --target <target> [--types <file>]` | Freeze queries into `manifest.json` (with `governance` metadata, optional `--types` TypeScript manifest declarations for `createSealedClient<Manifest>()`, and optional `--sign-key-env` `manifest.sig`) and server artifacts (`handlers.xml`, `endpoints.json`, `views.sql`, `direct.sql`, or `--target mv` emitting `mv.sql`, `mv-reads.sql`, and `mv-catalog.json`), with `--mv-db`, `--prune`, `--require-causal`, `--no-assumptions`, and `--fail-on-advisory` |
 | `chdf doctor (--url <url> \| --local)` | Probe a ClickHouse server (or embedded `chdb`) and print its version, settings, and capability report |
 | `chdf guide [name] [--search <q>]` | Print the full DSL guide, explain a specific function (`chdf guide wavg`), or search functions in plain English |
 
 ## Interactive Playground
 
-Try the [live interactive Playground](https://devinrb.github.io/chdf/play/) in your browser, or run it locally with Monaco TypeScript autocomplete (backed by `chdf pull` declarations), an 11-step walkthrough (**Explore & Research → Declarative → Stamp & Publish → Domain Packs**) plus 18 standalone recipes covering all 7 optional packs (**`@chdf/chdf/packs/qf`**, **`@chdf/chdf/packs/macro`**, **`@chdf/chdf/packs/futures`**, **`@chdf/chdf/packs/otel`**, **`@chdf/chdf/packs/analytics`**, **`@chdf/chdf/packs/genai`**, and **`@chdf/chdf/packs/ops`**), and live execution against the public [ClickHouse Playground](https://clickhouse.com/docs/get-started/sample-datasets/playground) (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows):
+Try the [live interactive Playground](https://devinrb.github.io/chdf/play/) in your browser (with `#code=`/`#lesson=` shareable permalinks, **Share**, **Explain SQL**, and **Download `.sql`**), or run it locally with Monaco TypeScript autocomplete (backed by `chdf pull` declarations), an 11-step walkthrough (**Explore & Research → Declarative → Stamp & Publish → Domain Packs**) plus 23 standalone recipes covering all 7 optional packs (**`@chdf/chdf/packs/qf`**, **`@chdf/chdf/packs/macro`**, **`@chdf/chdf/packs/futures`**, **`@chdf/chdf/packs/otel`**, **`@chdf/chdf/packs/analytics`**, **`@chdf/chdf/packs/genai`**, and **`@chdf/chdf/packs/ops`**), S3/R2/S3 Tables/Iceberg sources, and the bitemporal finance showcase, with live execution against the public [ClickHouse Playground](https://clickhouse.com/docs/get-started/sample-datasets/playground) (`uk_price_paid` 30.2M rows, `github_events` 11.2B rows, `stock` 14.9M rows, `hackernews` 37.2M rows):
 
 ```bash
 npm run build
@@ -270,7 +272,7 @@ The Playground also supports an offline snapshot mode with zero external network
 Engine tests, dogfood queries, the type table, and differential tests comparing the compiler against a reference interpreter run on every commit using embedded ClickHouse, and weekly (plus on-demand branch dispatch) over HTTP against baseline LTS and latest ClickHouse server containers under each settings profile ([`nightly.yml`](.github/workflows/nightly.yml), spec §14). The table below is generated from the recorded matrix and verified by tests; cells report observed results ("not run" means that profile has not been executed yet).
 
 <!-- support: generated from test/support.json by `npm run support`. Do not edit by hand. -->
-| Settings profile | Embedded (chdb)<br>26.11.1.1 | 26.8 LTS (baseline)<br>26.8.61.11 | Newest release<br>26.11.16.15 |
+| Settings profile | Embedded (chdb)<br>26.11.1.1 | 26.8 LTS (baseline)<br>26.8.71.3 | Newest release<br>26.12.2.9 |
 | :-- | :-- | :-- | :-- |
 | server defaults | pass | pass | pass |
 | `aggregate_functions_null_for_empty=0` | not run | pass | pass |
@@ -286,8 +288,8 @@ Engine tests, dogfood queries, the type table, and differential tests comparing 
 | `compatibility=25.5` | not run | pass | pass |
 
 - **Embedded (chdb)**: run on every commit, by `npm run gates`.
-- **26.8 LTS (baseline)**: run on 2026-12-11 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/48721703587).
-- **Newest release**: run on 2026-12-11 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/48721703587).
+- **26.8 LTS (baseline)**: run on 2026-12-21 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/50714011289).
+- **Newest release**: run on 2026-12-21 [by the nightly workflow](https://github.com/DevinRB/chdf/actions/runs/50714011289).
 <!-- /support -->
 
 ## Development

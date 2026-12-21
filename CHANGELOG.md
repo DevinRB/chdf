@@ -4,6 +4,56 @@ All notable changes to `chdf` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) — see [`docs/semver.md`](docs/semver.md) for 1.0 stability tiers, exclusions, support windows, and deprecation policy.
 
+## [0.4.0-beta.0] — 2026-12-21
+
+### Added
+
+- **Expressiveness, built-ins, reductions & formula parity (`358 → 515` contract members, `96` closed built-ins, `31` verbs, `44` error/advisory codes):**
+  - Centralized built-in registry (`src/builtins.ts`), Wave H built-ins & window kernels, typed `str.replaceRegex` ([`decisions/0150`](decisions/0150-wave-h-builtins-and-insert-into.md), [`decisions/0153`](decisions/0153-str-replace-regex.md)), and compile-only `insertInto()`.
+  - Typed uncorrelated scalar `subquery()` usable inside `filter()`, `agg()`, and `col.isIn(frame)` ([`decisions/0155`](decisions/0155-scalar-subquery.md), [`decisions/0177`](decisions/0177-group-array-mv-argmax-subquery.md)).
+  - Typed collection & pick reductions (`groupArray`, `groupUniqArray`, `stringAgg`, `any`, `anyLast`), composable `argMax`/`argMin` with `.where()` and sort keys, plus `synthesizeMv()` support for `argMax`/`argMin`/`first`/`last` ([`decisions/0158`](decisions/0158-typed-argmax-argmin-reducers.md), [`decisions/0177`](decisions/0177-group-array-mv-argmax-subquery.md)).
+  - Non-scalar `Array`/`Map`/`Tuple`/`JSON` outer joins (`left`, `right`, `full`, and `left asofJoin`) via ClickHouse empty defaults (`S8`), schema-widening `unionByName()`, `dedup()`, and `qualify()` ([`decisions/0178`](decisions/0178-nonscalar-outer-joins-unionbyname-dedup-qualify.md)).
+  - Scalar ergonomics (`nullIf`, `clamp`, `mapValues`, `between` expression bounds & exclusive options, 17 new `str`/`arr`/`map`/`tupleField`/`jsonHas`/`jsonKeys` built-ins), `dropMatching`/`renameWith`, readable `toSource()`, full `formula.ts` parity (`if`/`when`/`in`/`between`/`dictGet`/`ago`/`subquery`/`.where()`/`.distinct()`), extended `law.between`/`law.in`, filter-proved `law.notNull`, and expanded `CHECK` recognition ([`decisions/0179`](decisions/0179-scalar-ergonomics-formula-parity-law-proofs.md)).
+  - Calendar & period-end date primitives, safe temporal casts (`DateTime` → `Date32`, precision upcasts), and `{ tz }` on `addMonths`/`addDays` ([`decisions/0157`](decisions/0157-calendar-period-end-date-primitives.md), [`decisions/0171`](decisions/0171-temporal-casts-tz-and-calendar-primitives.md)).
+  - Exact `Decimal(P,S)` quantiles/median (O-5) and View vs. Refreshable Materialized View (RMV) catalog metadata ([`decisions/0160`](decisions/0160-view-and-rmv-catalog-metadata.md)).
+- **Roles, branding, causality, and static advisor intelligence:**
+  - Identifier numbering schemes (`A-SCHEME-MISMATCH` across joins, `eq`/`ne`/`isIn`, and `union`), nominal entity-ID branding with explicit `expr.unbrand()`, column domain/regex contracts, `PROJECTION`/`INDEX` extraction in `chdf pull` (`A-KEY-FILTER`), `A-VIEW-SCAN`, view `.final()` guard, and monotonic key pruning fixes ([`decisions/0152`](decisions/0152-projections-and-skip-indexes-in-snapshots.md), [`decisions/0154`](decisions/0154-identifier-schemes-and-advisory.md), [`decisions/0161`](decisions/0161-entity-id-branding-and-domain-contracts.md), [`decisions/0173`](decisions/0173-unbrand-view-scan-and-pruning-advice.md)).
+  - Dual-clock bitemporal support (`knowable_at` + `recorded_at`/`ingested_at`) in `checkCausal()` and `asofJoin()` ([`decisions/0159`](decisions/0159-dual-clock-bitemporal-causal-and-asof.md), [`decisions/0167`](decisions/0167-causal-roles-bitemporal-seams.md)).
+  - `A-INT-WRAP`, `A-EXACT-LARGE`, `A-WIDE-STRING`, and `A-RIGHT-UNFILTERED` advisories.
+- **Object storage & data lake sources (`@chdf/chdf/sources`):**
+  - Added L8-safe `r2`, `s3Tables`, `icebergS3`, and `catalogTable` builders, S3 virtual columns, static seal key validation, and [`docs/object-storage-and-iceberg.md`](docs/object-storage-and-iceberg.md) ([`decisions/0180`](decisions/0180-object-storage-sources-and-seal-static-keys.md)).
+- **Runtime, caching, transport, sealed gateway & local analytics:**
+  - Typed `createSealedClient<Manifest>()` (`chdf seal --types`), built-in opt-in `cors` & cacheable `GET`, Ed25519 runtime verification, multi-target `seal()`, and `chdf seal` / `createSealedHandler()` hardening ([`decisions/0147`](decisions/0147-sealed-hardening-secrets-hygiene-and-chdb-async.md), [`decisions/0170`](decisions/0170-sealed-typed-client-cors-ed25519-multitarget.md)).
+  - `CacheHandle` stats/invalidation/bypass, bounded schema/estimate caches, rich `QueryEvent` & OTel `traceparent` hook, custom `fetch`, Cloud JWT 401 refresh, buffered stream retry, client-side `maxResultBytes`/`maxResultRows`, and Arrow LZ4/Zstd negotiation ([`decisions/0146`](decisions/0146-runtime-observability-fetch-and-jwt-refresh.md), [`decisions/0174`](decisions/0174-cache-telemetry-retry-arrow-compression.md)).
+  - `Table`/`Value` JS interop (`toNumber`/`toDate`/`toJSON`/`toObjects`/`toMarkdown`/`one`/`maybeOne`/`AnyTable.col`), `connectLocal().exec()` & isolated `:memory:`, HTTP default database/session parity, and `toLocal()` differential parity across built-ins, windows, full joins, and all 7 domain packs ([`decisions/0151`](decisions/0151-tolocal-coverage-expansion.md), [`decisions/0169`](decisions/0169-table-chdb-connect-io-ergonomics.md), [`decisions/0172`](decisions/0172-tolocal-parity-and-packs-local-execution.md)).
+  - Deterministic `toJsonSchema()` for query parameters and rows in `@chdf/chdf/io` and semantic layer (`matches`/`like`/`ilike`/drill-through/`recordedAt`) ([`decisions/0176`](decisions/0176-model-cli-info-ide-dx.md)).
+- **Domain packs (`qf`, `macro`, `futures`, `otel`, `analytics`, `genai`, `ops`):**
+  - `@__PURE__` tree-shaking annotations and per-pack size budgets ([`decisions/0144`](decisions/0144-pack-treeshaking-budgets-and-wk-geojson-stub.md)), naming conventions ([`decisions/0148`](decisions/0148-pack-naming-conventions.md)), modularized `src/packs/qf.ts`, aligned `qf` metric conventions & reference oracles, static output schemas, and Wave H fidelity updates across `otel`, `ops`, `analytics`, and `genai`.
+  - `qf` portfolio analytics (`rollingSharpe`, `exposure`, Brinson attribution), `macro` dual-clock & `periodEndSnapshot`, `ops.refreshableViewHealth()`, pack optimizations using `argMin`/`str.extract`/`.over()`, and uniform measure roles (`#537`).
+- **CLI, docs site, Playground, IDE & release readiness (M6 prep):**
+  - Added `chdf init`, `chdf diff`, `chdf explain`, `--json` outputs, Int64 params, rich `info()` metadata, and `chdf pull --table`/`--exclude` ([`decisions/0166`](decisions/0166-pull-table-filter-tuple-json-and-rmv-clauses.md), [`decisions/0176`](decisions/0176-model-cli-info-ide-dx.md)).
+  - Launched VitePress docs site (`site/`, generated API/pack/error pages, CI-typechecked `examples/`, `docs/semver.md`, `docs/ide.md`, `docs/limitations.md`, `tools/check-links.ts`), unified Tufte design system across Docs & Playground, and Cloud/Bitemporal & Raw SQL Migration cookbooks ([`decisions/0149`](decisions/0149-m6-1-0-scope-semver-and-open-questions.md)).
+  - Upgraded Interactive Playground to **23 standalone recipes** (S3/R2/S3 Tables/Iceberg & enriched bitemporal finance showcase), `#code=`/`#lesson=` shareable permalinks (preserving `#plan=` Safe Mode `L11` isolation), Share/Explain/Download `.sql`, Local DB **Test Connection**, and `ChdfError.verb` highlighting.
+
+### Changed
+
+- Raised `core.gzip.max` to `512 kB` (adding `core.typical.gzip` tree-shaken tracking), `guide.gzip.max` to `64 kB`, and `packs.qf.single.gzip.max` to `40 kB` ([`decisions/0145`](decisions/0145-core-budget-512kb-and-spec-rulings.md), [`decisions/0162`](decisions/0162-raise-guide-and-pack-single-ceilings.md)); struck unimplemented pandas-parity claim from `spec/spec.md`.
+- Added `"default"` condition to all ESM exports for direct Node `>= 22.18` CommonJS `require("@chdf/chdf")` compatibility (`#499`).
+- Updated devDependencies (`typescript` `7.0.2` → `7.1.2`, `@types/node` `26.6.11` → `26.6.12`, Demo `@fontsource/*` patches) and upgraded GitHub Pages deployment actions to Node 24 (`#544`, `#545`, `#566`).
+- Switched `nightly.yml` and `release.yml` to `mirror.gcr.io` + 2-container profile loop with distroless ClickHouse `26.12+` `/ping` health checks and per-branch concurrency (`#528`, `#559`).
+
+### Fixed
+
+- Isolated compound-only keyless `agg()` measures into two stages (`#159`, [`decisions/0156`](decisions/0156-keyless-aggregate-fold-isolation.md)).
+- Aligned single-float `argMax`/`argMin` NaN handling, composite nullability, and S10 tie-break audit (`#521`, [`decisions/0163`](decisions/0163-argmax-argmin-nan-composite-s10.md)).
+- Made `createModel()` `replayNode()` exhaustive across `Builtin`, `Kernel`, `ExprNode`, and `subquery()` (`#522`).
+- Gated `readonly=1` settings and isolated `authorize()` errors in `createSealedHandler()` (`#523`, [`decisions/0165`](decisions/0165-sealed-handler-readonly-and-auth-error-handling.md)).
+- Fixed `Column.toFloat64Array()` dictionary `LowCardinality` numerics and high-scale `Decimal` lossy checks (`#524`), plus replaced `O(N^2)` streaming Arrow chunk joins and per-batch dictionary re-decoding (`#453`).
+- Preserved pre-filter bounds, dual-clock ASOF roles, safe temporal casts, and mixed-precision later clocks (`#525`, [`decisions/0167`](decisions/0167-causal-roles-bitemporal-seams.md)).
+- Fixed `chdf pull --table`/`--exclude`, Tuple/JSON/Decimal aliases, integer hints, RMV clauses, and `O(T+C)` catalog scaling (`#526`, [`decisions/0166`](decisions/0166-pull-table-filter-tuple-json-and-rmv-clauses.md)).
+- Fixed missing Playground exports, stale `dist/.d.ts`, provenance/explode formatting, and docs/spec drift (`#527`, [`decisions/0168`](decisions/0168-demo-exports-provenance-and-docs-sync.md)).
+- Generated `>= 96`-bit `query_id` via `getRandomValues()` and ignored client `query_id` in sealed handlers (`#452`); guarded `qf` ratios against zero variance and non-finite outputs (`#470`); fixed `fullJoin` `Decimal` + 128/256-bit integer `CAST` overflow (`#485`); attached `ChdfError` `verb`/`path` and mapped `E-SERVER` offsets.
+
 ## [0.3.0-beta.0] — 2026-12-10
 
 ### Added

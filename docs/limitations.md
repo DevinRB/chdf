@@ -122,8 +122,8 @@ For architectural rationale and milestone decisions, see [`decisions/`](../decis
 - **Identifier schemes are advisory, not errors** — Equi-joins, `asofJoin`, `eq`/`ne`/`isIn`, and `union` pairing columns of compatible SQL types with differing declared `identifiers` schemes (or branded vs unbranded outside `concordance: true`) still compile; `advise()` emits `A-SCHEME-MISMATCH` rather than throwing (`§8.1`; use `.unbrand()` to intentionally drop a column's scheme).
 
 ### Carrying non-scalar columns across nullable join / resample boundaries (`S8`)
-- **Outer joins (`left`, `right`, `full`) and `left` `asofJoin` carrying non-scalar unmatched columns (`#194`)** — ClickHouse cannot wrap `Array`, `Map`, `Tuple`, `JSON`, or opaque columns in `Nullable` for unmatched rows.
-  - **Workaround:** Project away non-scalar columns from the nullable side via `.select(...)` before joining, use an `inner` join / `asofJoin`, or serialize/summarize into scalar columns first.
+- **Outer joins (`left`, `right`, `full`) and `left` `asofJoin` carrying opaque unmatched columns (`S8`, decision 0178)** — `Array`, `Map`, `Tuple`, and `JSON` columns are allowed on nullable outer-join sides using ClickHouse empty defaults, whereas opaque types have no known empty default or JS value representation for unmatched rows.
+  - **Workaround:** Project away opaque columns from the nullable side via `.select(...)` before joining, or use an `inner` join / `asofJoin`.
   - **Site:** <code>src/bind.ts :: Compiling a ${node.how} join that carries ${heldRight.rt.text} from its right side, as the column ${JSON.stringify(heldRight.name)}</code>
   - **Site:** <code>src/bind.ts :: Compiling a full join that carries ${heldLeft.rt.text} from its left side, as the column ${JSON.stringify(heldLeft.name)}</code>
   - **Site:** <code>src/bind.ts :: Compiling a left as-of join that carries ${held.rt.text} from its right side, as the column ${JSON.stringify(held.name)}</code>
