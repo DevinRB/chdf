@@ -9,7 +9,7 @@ Every `.ts` file under `examples/` is type-checked against the built `dist/*.d.t
 | Example | Target Environment | Key APIs |
 | :-- | :-- | :-- |
 | [`node-quickstart/`](node-quickstart/) | Node.js 22+ CLI / Script | `catalog<Chdf>()`, `connect()`, `param.optional()`, `.sql()`, `.collect()` |
-| [`nextjs-sealed-gateway/`](nextjs-sealed-gateway/) | Next.js App Router (Edge / Node) | `@chdf/chdf/seal` (`seal()`), `@chdf/chdf/sealed` (`createSealedHandler`, `createSealedClient`), `authorize()` tenant RLS, HMAC signatures, `timeoutMs`, `logComment` |
+| [`nextjs-sealed-gateway/`](nextjs-sealed-gateway/) | Next.js App Router (Edge / Node) | `@chdf/chdf/seal` (`seal()`), `@chdf/chdf/sealed` (`createSealedHandler`, `createSealedClient`), `authorize()` tenant RLS, HMAC signatures, `timeout`, `logComment` |
 | [`cloudflare-worker/`](cloudflare-worker/) | Cloudflare Workers (WinterCG Web Fetch) | `@chdf/chdf/sealed` (`createSealedHandler`, zero compiler, zero Arrow, zero Node polyfills) |
 | [`chdb-parquet/`](chdb-parquet/) | Local Embedded ClickHouse (`chdb`) | `@chdf/chdf/chdb` (`connectLocal()`), `@chdf/chdf/sources` (`file()`, `fileExpr()`, `snapshotFromSource()`) |
 | [`arrow-python/`](arrow-python/) | TypeScript -> Python (`pyarrow` / `polars` / `pandas`) | `@chdf/chdf/arrow`, `table.toArrow()` (Arrow IPC stream), `pyarrow.ipc.open_stream()`, `polars.read_ipc_stream()` |

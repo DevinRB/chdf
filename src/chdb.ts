@@ -6,14 +6,20 @@
 // query execution stats, and `connectLocal()` convenience wrapper returning `LocalConnection`.
 
 import type {
+  AnyConnection,
   CatalogSnapshot,
   CatalogTypes,
   Codec,
   ConnectOptions,
   Connection,
   DynamicCatalog,
+  DynamicSchema,
   ExecOptions,
+  Frame,
   RoleOverlay,
+  Schema,
+  SchemaOfSpec,
+  SchemaSpec,
   TableName,
   Transport,
   TransportRequest,
@@ -22,6 +28,15 @@ import type {
 import { connectImpl } from "./connect.ts";
 import { ChdfError, fail } from "./errors.ts";
 import { PROBE_SQL, buildCapabilities } from "./probe.ts";
+import {
+  file as openFile,
+  s3 as openS3,
+  sqlite as openSqlite,
+  type FileSourceOptions,
+  type S3SourceOptions,
+  type S3VirtualColumnsSpec,
+  type SqliteSourceOptions,
+} from "./sources.ts";
 import { takes } from "./takes.ts";
 import { HTTP_SESSION_PARAMS, mapServerErrorLocation, parseServerException, responseMeta, validateUserSettings } from "./transport.ts";
 import { paramText as wireParamText, validateDatabaseName, wireParams } from "./wire.ts";
@@ -154,6 +169,19 @@ export type LocalConnection<C extends CatalogTypes = DynamicCatalog> = {
   ): Promise<LocalConnection<C>>;
   /** Execute an async (optionally `{name:Type}` parameterized, L8-safe) DDL/DML statement on the embedded session. */
   exec(statement: string, params?: Readonly<Record<string, unknown>>): Promise<void>;
+  /** Open a local file (Parquet, CSV, TSV, JSON/NDJSON, Arrow, ORC, Avro, Native) as an attached `Frame` via `@chdf/chdf/sources`. */
+  file<S extends Schema = DynamicSchema>(path: string, options?: FileSourceOptions<undefined>): Promise<Frame<S>>;
+  file<Spec extends SchemaSpec>(path: string, options: FileSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  /** Open an S3 or S3-compatible object path as an attached `Frame` via `@chdf/chdf/sources`. */
+  s3<S extends Schema = DynamicSchema>(options: S3SourceOptions<undefined>): Promise<Frame<S>>;
+  s3<Spec extends SchemaSpec>(options: S3SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  s3<Spec extends SchemaSpec>(options: S3SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
+  s3<S extends Schema = DynamicSchema>(url: string, options?: Omit<S3SourceOptions<undefined>, "url">): Promise<Frame<S>>;
+  s3<Spec extends SchemaSpec>(url: string, options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns?: false }): Promise<Frame<SchemaOfSpec<Spec>>>;
+  s3<Spec extends SchemaSpec>(url: string, options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns: true }): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
+  /** Open a local SQLite table as an attached `Frame` via `@chdf/chdf/sources`. */
+  sqlite<S extends Schema = DynamicSchema>(path: string, table: string, options?: SqliteSourceOptions<undefined>): Promise<Frame<S>>;
+  sqlite<Spec extends SchemaSpec>(path: string, table: string, options: SqliteSourceOptions<Spec> & { readonly columns: Spec }): Promise<Frame<SchemaOfSpec<Spec>>>;
 } & Connection<C>;
 
 /** HTTP-only settings that do not exist on embedded `chdb` sessions. */
@@ -594,9 +622,27 @@ export async function connectLocal<C extends CatalogTypes = DynamicCatalog>(
   });
 
   const wrapLocal = (conn: Connection<C>): LocalConnection<C> => {
+    const connAny = conn as unknown as AnyConnection;
     const out = {
       ...conn,
       exec: execStmt,
+      file: async (path: string, fileOpts?: FileSourceOptions<SchemaSpec | undefined>) => {
+        if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        return openFile(connAny, path, fileOpts as never);
+      },
+      s3: async (
+        urlOrOpts: string | S3SourceOptions<SchemaSpec | undefined>,
+        s3Opts?: Omit<S3SourceOptions<SchemaSpec | undefined>, "url">,
+      ) => {
+        if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        return typeof urlOrOpts === "string"
+          ? openS3(connAny, urlOrOpts, s3Opts as never)
+          : openS3(connAny, urlOrOpts as never);
+      },
+      sqlite: async (path: string, table: string, sqliteOpts?: SqliteSourceOptions<SchemaSpec | undefined>) => {
+        if (disconnected) fail("E-OFFLINE", "This connection has been disconnected.");
+        return openSqlite(connAny, path, table, sqliteOpts as never);
+      },
       annotate: takes("annotate", 1, (overlays: readonly RoleOverlay[]) => wrapLocal(conn.annotate(overlays))),
       observe: takes("observe", "2 signal slot budget skipEstimate verify onProgress headerTimeout timeout logComment headers settings queryId traceparent cache retry columns", async (
         tables: readonly TableName[],

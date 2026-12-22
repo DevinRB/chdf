@@ -4971,6 +4971,8 @@ export interface SealTargetOutput {
   readonly serverArtifact: string;
   readonly warnings: readonly string[];
   readonly artifacts?: Readonly<Record<string, string>>;
+  /** Parsed, frozen `EndpointSpec[]` emitted when sealing the `"endpoints"` target (decision 0185). */
+  readonly endpoints?: readonly EndpointSpec[];
   readonly governance?: Readonly<Record<string, SealedGovernance>>;
   readonly signature?: ManifestSignature;
 }
@@ -4984,6 +4986,8 @@ export interface SealOutput {
   readonly warnings: readonly string[];
   /** Additional build-time artifact files emitted by multi-file targets such as `target: "mv"` (`mv.sql`, `mv-reads.sql`, `mv-catalog.json`, decision 0143). */
   readonly artifacts?: Readonly<Record<string, string>>;
+  /** Parsed, frozen `EndpointSpec[]` emitted when `"endpoints"` is sealed (single-target or multi-target, decision 0185). */
+  readonly endpoints?: readonly EndpointSpec[];
   /** Per-alias governance audit map emitted when `stripGovernance: true` (sibling `governance.json`, decision 0135). */
   readonly governance?: Readonly<Record<string, SealedGovernance>>;
   /** Detached HMAC-SHA256 or Ed25519 signature emitted when a signing key is provided (sibling `manifest.sig`, decisions 0142, 0170). */
@@ -4999,6 +5003,9 @@ export interface EndpointTransportOptions {
   readonly url: string;
   readonly auth?: Auth;
   readonly fetch?: typeof globalThis.fetch;
+  /** Maximum idle gap between response body chunks before failing with `E-STREAM-TRUNCATED` (§9.4, decision 0185). Default `"30s"`. */
+  readonly idleTimeout?: FixedDurationInput;
+  /** @deprecated Use `idleTimeout` (`FixedDurationInput`, e.g. `"30s"`) instead (decision 0185). */
   readonly idleTimeoutMs?: number;
   /** Per-attempt timeout before HTTP response headers arrive (§9.4, decision 0134). */
   readonly headerTimeout?: FixedDurationInput;
@@ -5037,6 +5044,9 @@ export interface SealedClientOptions {
   readonly url?: string;
   readonly auth?: Auth;
   readonly fetch?: typeof globalThis.fetch;
+  /** Maximum idle gap between response body chunks before failing with `E-STREAM-TRUNCATED` (§9.4, decision 0185). Default `"30s"`. */
+  readonly idleTimeout?: FixedDurationInput;
+  /** @deprecated Use `idleTimeout` (`FixedDurationInput`, e.g. `"30s"`) instead (decision 0185). */
   readonly idleTimeoutMs?: number;
   readonly headerTimeout?: FixedDurationInput;
   readonly timeout?: FixedDurationInput;
@@ -5116,11 +5126,17 @@ export interface SealedHandlerOptions {
   readonly publicKey?: CryptoKey | string | Uint8Array;
   /** Optional expected `keyId` when verifying `signature` (§12.4, decision 0142). */
   readonly keyId?: string;
-  /** Total upstream execution deadline in milliseconds before aborting with HTTP 504 (`E-TIMEOUT`, decision 0147). */
+  /** Total upstream execution deadline before aborting with HTTP 504 (`E-TIMEOUT`, decision 0185). */
+  readonly timeout?: FixedDurationInput;
+  /** Maximum time waiting for upstream ClickHouse response headers before HTTP 504 (`E-TIMEOUT`, decision 0185). */
+  readonly headerTimeout?: FixedDurationInput;
+  /** Maximum idle gap between upstream response body chunks (decision 0185). */
+  readonly idleTimeout?: FixedDurationInput;
+  /** @deprecated Use `timeout` (`FixedDurationInput`, e.g. `"10s"`) instead (decisions 0147, 0185). */
   readonly timeoutMs?: number;
-  /** Maximum time in milliseconds waiting for upstream ClickHouse response headers before HTTP 504 (`E-TIMEOUT`, decision 0147). */
+  /** @deprecated Use `headerTimeout` (`FixedDurationInput`, e.g. `"3s"`) instead (decisions 0147, 0185). */
   readonly headerTimeoutMs?: number;
-  /** Maximum idle gap in milliseconds between upstream response body chunks (decision 0147). */
+  /** @deprecated Use `idleTimeout` (`FixedDurationInput`, e.g. `"15s"`) instead (decisions 0147, 0185). */
   readonly idleTimeoutMs?: number;
   /** Custom non-secret `log_comment` text or builder merged into structured gateway attribution JSON (decision 0147). */
   readonly logComment?:
@@ -5199,7 +5215,7 @@ type SealedOptionRow<Q extends SealedQuerySpec, P extends string> =
       : DynamicSchema
     : DynamicSchema;
 
-/** Compiler-free runtime client over a verified `SealManifest` (`chdf/sealed`, decisions 0083, 0170). */
+/** Compiler-free runtime client over a verified `SealManifest` (`chdf/sealed`, decisions 0083, 0170, 0185). */
 export interface SealedClient<M extends SealedQueriesMap = DynamicSealedQueries> {
   readonly manifest: SealManifest;
   readonly queries: Readonly<Record<string, SealedEntry>>;
@@ -5209,6 +5225,23 @@ export interface SealedClient<M extends SealedQueriesMap = DynamicSealedQueries>
   call<K extends keyof M & string>(aliasOrHash: K, params: M[K]["params"]): SealedCall;
   run<K extends SealedOptionalAliases<M>>(aliasOrHash: K, params?: M[K]["params"], options?: ExecOptions): Promise<Table<M[K]["row"]>>;
   run<K extends keyof M & string>(aliasOrHash: K, params: M[K]["params"], options?: ExecOptions): Promise<Table<M[K]["row"]>>;
+  /** Returns the single row; throws `ChdfError` (`E-LAW`) if the result has 0 rows or more than 1 row (decision 0185). */
+  one<K extends SealedOptionalAliases<M>>(aliasOrHash: K, params?: M[K]["params"], options?: ExecOptions): Promise<RowJs<M[K]["row"]>>;
+  one<K extends keyof M & string>(aliasOrHash: K, params: M[K]["params"], options?: ExecOptions): Promise<RowJs<M[K]["row"]>>;
+  /** Returns the single row, or `undefined` if empty; throws `ChdfError` (`E-LAW`) if more than 1 row (decision 0185). */
+  maybeOne<K extends SealedOptionalAliases<M>>(aliasOrHash: K, params?: M[K]["params"], options?: ExecOptions): Promise<RowJs<M[K]["row"]> | undefined>;
+  maybeOne<K extends keyof M & string>(aliasOrHash: K, params: M[K]["params"], options?: ExecOptions): Promise<RowJs<M[K]["row"]> | undefined>;
+  /** Returns the first value of one column, or `null` when empty (or throws `E-LAW` when `strict: true` and row count !== 1; decision 0185). */
+  scalar<K extends SealedOptionalAliases<M>, C extends keyof M[K]["row"] & string = keyof M[K]["row"] & string>(
+    aliasOrHash: K,
+    params?: M[K]["params"],
+    options?: ExecOptions & { readonly column?: C; readonly strict?: boolean },
+  ): Promise<Js<M[K]["row"][C]["dtype"]> | null>;
+  scalar<K extends keyof M & string, C extends keyof M[K]["row"] & string = keyof M[K]["row"] & string>(
+    aliasOrHash: K,
+    params: M[K]["params"],
+    options?: ExecOptions & { readonly column?: C; readonly strict?: boolean },
+  ): Promise<Js<M[K]["row"][C]["dtype"]> | null>;
   stream<K extends SealedOptionalAliases<M>>(aliasOrHash: K, params?: M[K]["params"], options?: ExecOptions): AsyncIterable<Table<M[K]["row"]>>;
   stream<K extends keyof M & string>(aliasOrHash: K, params: M[K]["params"], options?: ExecOptions): AsyncIterable<Table<M[K]["row"]>>;
   options<K extends SealedQueriesWithOptions<M>, P extends SealedOptionalOptionKeys<M[K]>>(

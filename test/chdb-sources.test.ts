@@ -14,17 +14,23 @@ import { runCli } from "../src/cli.ts";
 import { ChdfError, count, sql, t } from "../src/index.ts";
 import { typesOf } from "../src/pull.ts";
 import {
+  deltaLake,
   deltaLakeExpr,
   detectFileFormat,
   file,
   fileExpr,
+  iceberg,
   icebergExpr,
+  mysql,
   mysqlExpr,
+  postgres,
   postgresExpr,
+  s3,
   s3Expr,
   snapshotFromSource,
   sqlite,
   sqliteExpr,
+  url,
   urlExpr,
 } from "../src/sources.ts";
 
@@ -554,5 +560,100 @@ test("L5, L8, L10 [fixture]: connectLocal().exec(), isolated :memory: sessions, 
   );
   await maskTr.close();
 });
+
+test("L8, L10 [fixture]: (decision 0185, #579) symmetric offline source overloads and LocalConnection.file/s3/sqlite convenience helpers", async () => {
+  // 1. Offline 1-arg/2-arg overloads return pure synchronous Frames (not Promises, L10) across all sources
+  const fOff = file("/data/trades.parquet", { columns: { id: t.UInt64, price: t.Float64 } });
+  const uOff = url("https://example.com/events.csv.gz", { columns: { id: t.UInt64, event: t.String } });
+  const sqOff = sqlite("/data/app.db", "users", { columns: { id: t.UInt64, name: t.String } });
+  const pgOff = postgres({ namedCollection: "pg_prod", table: "orders", schema: "billing", columns: { id: t.UInt64, total: t.Float64 } });
+  const myOff = mysql({ namedCollection: "mysql_prod", table: "events", columns: { id: t.UInt64, kind: t.String } });
+  const icOff = iceberg({ namedCollection: "lake_iceberg", columns: { id: t.UInt64, ts: t.DateTime("UTC") } });
+  const dlOff = deltaLake({ namedCollection: "lake_delta", columns: { id: t.UInt64, score: t.Float64 } });
+  const s3Off = s3("https://bucket.s3.amazonaws.com/data.parquet", { auth: { kind: "nosign" }, columns: { id: t.UInt64 } });
+
+  for (const frame of [fOff, uOff, sqOff, pgOff, myOff, icOff, dlOff, s3Off]) {
+    assert.equal(typeof (frame as unknown as PromiseLike<unknown>).then, "undefined", "offline source helper must be synchronous (L10)");
+  }
+  assert.match(fOff.filter((r) => r.price.gt(5)).sql().sql, /FROM file\('\/data\/trades\.parquet', 'Parquet'\)/);
+  assert.match(uOff.sql().sql, /FROM url\('https:\/\/example\.com\/events\.csv\.gz', 'CSVWithNames', 'auto', 'gzip'\)/);
+  assert.match(sqOff.sql().sql, /FROM sqlite\('\/data\/app\.db', 'users'\)/);
+  assert.match(pgOff.sql().sql, /FROM postgresql\(pg_prod, table = 'orders', schema = 'billing'\)/);
+  assert.match(myOff.sql().sql, /FROM mysql\(mysql_prod, table = 'events'\)/);
+  assert.match(icOff.sql().sql, /FROM iceberg\(lake_iceberg\)/);
+  assert.match(dlOff.sql().sql, /FROM deltaLake\(lake_delta\)/);
+  assert.match(s3Off.sql().sql, /FROM s3\('https:\/\/bucket\.s3\.amazonaws\.com\/data\.parquet', NOSIGN, 'Parquet'\)/);
+
+  // Offline cross-source join compiles cleanly with zero connection
+  const joinedSql = fOff.join(sqOff, { on: "id" }).select("id", "name", "price").sql().sql;
+  assert.match(joinedSql, /file\('\/data\/trades\.parquet'/);
+  assert.match(joinedSql, /sqlite\('\/data\/app\.db', 'users'\)/);
+
+  // 2. LocalConnection.file(), .s3(), and .sqlite() end-to-end against embedded chdb
+  const dir = mkdtempSync(join(tmpdir(), "chdf-local-helpers-"));
+  try {
+    const csvPath = join(dir, "trades.csv");
+    const sqlitePath = join(dir, "accounts.db");
+    writeFileSync(csvPath, "id,account_id,amount\n1,10,120.5\n2,20,80.0\n3,10,29.5\n", "utf8");
+    execFileSync("python3", [
+      "-c",
+      `import sqlite3, sys; con = sqlite3.connect(sys.argv[1]); cur = con.cursor(); cur.execute("CREATE TABLE accounts (account_id INTEGER PRIMARY KEY, desk TEXT)"); cur.executemany("INSERT INTO accounts VALUES (?, ?)", [(10, "Equities"), (20, "Tech")]); con.commit(); con.close()`,
+      sqlitePath,
+    ]);
+
+    const ch = await connectLocal();
+    try {
+      const trades = await ch.file(csvPath);
+      const accounts = await ch.sqlite(sqlitePath, "accounts");
+      const byDesk = await trades
+        .join(accounts, { on: "account_id" })
+        .groupBy("desk")
+        .agg((r) => ({ total: r.amount!.sum(), n: count() }))
+        .sortBy("desk")
+        .collect();
+      assert.deepEqual(
+        [...byDesk.rows()].map((r) => ({ ...r })),
+        [
+          { desk: "Equities", total: 150, n: 2n },
+          { desk: "Tech", total: 80, n: 1n },
+        ],
+      );
+
+      // ch.s3() with URL shorthand + explicit columns attaches without network DESCRIBE
+      const s3Frame = await ch.s3("https://bucket.s3.amazonaws.com/events.parquet", {
+        auth: { kind: "nosign" },
+        columns: { id: t.UInt64, amount: t.Float64 },
+      });
+      assert.match(s3Frame.sql().sql, /FROM s3\('https:\/\/bucket\.s3\.amazonaws\.com\/events\.parquet', NOSIGN, 'Parquet'\)/);
+
+      // Helpers are preserved through annotate()
+      const annotated = ch.annotate([]);
+      assert.equal(typeof annotated.file, "function");
+      assert.equal(typeof annotated.s3, "function");
+      assert.equal(typeof annotated.sqlite, "function");
+      const tradesAnnotated = await annotated.file(csvPath, { columns: { id: t.Int64, account_id: t.Int64, amount: t.Float64 } });
+      assert.equal(await tradesAnnotated.agg(() => ({ n: count() })).scalar(), 3n);
+    } finally {
+      await ch.disconnect();
+    }
+
+    // Disconnected LocalConnection rejects .file(), .s3(), and .sqlite() with E-OFFLINE
+    await assert.rejects(
+      () => ch.file(csvPath),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-OFFLINE",
+    );
+    await assert.rejects(
+      () => ch.s3("https://bucket.s3.amazonaws.com/a.parquet", { columns: { id: t.UInt64 } }),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-OFFLINE",
+    );
+    await assert.rejects(
+      () => ch.sqlite(sqlitePath, "accounts"),
+      (e: unknown) => e instanceof ChdfError && e.code === "E-OFFLINE",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 

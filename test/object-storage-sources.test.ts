@@ -424,3 +424,95 @@ test("L8, L10 [fixture]: nested staticKeys refusal, join hoisted settings & conf
     ["use_iceberg_partition_pruning", "1"],
   ]);
 });
+
+test("L8, L10 [fixture]: (decision 0185, #579) s3() URL string shorthand and symmetric connected s3Tables/catalogTable overloads", async () => {
+  // 1. s3Expr(url, opts?) and offline s3(url, opts?) string shorthand
+  const urlStr = "https://bucket.s3.us-east-1.amazonaws.com/events/*.parquet";
+  const shortExpr = s3Expr(urlStr, { auth: { kind: "nosign" }, hivePartitioning: true });
+  const objExpr = s3Expr({ url: urlStr, auth: { kind: "nosign" }, hivePartitioning: true });
+  assert.equal(shortExpr.sql, objExpr.sql);
+  assert.deepEqual(shortExpr.settings, objExpr.settings);
+
+  const offlineS3 = s3(urlStr, {
+    auth: { kind: "nosign" },
+    columns: { id: t.UInt64, amount: t.Float64 },
+  });
+  assert.equal(typeof (offlineS3 as unknown as PromiseLike<unknown>).then, "undefined", "1-arg s3(url) must be synchronous and pure");
+  const s3Compiled = offlineS3.filter((r) => r.amount.gt(10)).sql();
+  assert.match(s3Compiled.sql, /FROM s3\('https:\/\/bucket\.s3\.us-east-1\.amazonaws\.com\/events\/\*\.parquet', NOSIGN, 'Parquet'\)/);
+
+  // Bare 1-arg s3(url) with default options works offline
+  const bareS3 = s3("https://bucket.s3.us-east-1.amazonaws.com/raw.parquet");
+  assert.match(bareS3.sql().sql, /FROM s3\('https:\/\/bucket\.s3\.us-east-1\.amazonaws\.com\/raw\.parquet', 'Parquet'\)/);
+
+  // Passing duplicate url in options object with string shorthand fails cleanly with E-TYPE
+  assert.throws(
+    () => s3Expr(urlStr, { url: urlStr } as never),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+  assert.throws(
+    () => s3(urlStr, { url: urlStr } as never),
+    (e: unknown) => e instanceof ChdfError && e.code === "E-TYPE",
+  );
+
+  // 2. Connected 2-arg s3(conn, url, opts?), s3Tables(conn, opts), and catalogTable(conn, opts)
+  const { connectLocal } = await import("../src/chdb.ts");
+  const ch = await connectLocal();
+  try {
+    // Connected s3(conn, url, { columns }) skips DESCRIBE and attaches cleanly
+    const connS3 = await s3(ch, urlStr, {
+      auth: { kind: "nosign" },
+      columns: { id: t.UInt64, amount: t.Float64 },
+    });
+    assert.match(connS3.sql().sql, /FROM s3\('https:\/\/bucket\.s3\.us-east-1\.amazonaws\.com\/events\/\*\.parquet', NOSIGN, 'Parquet'\)/);
+
+    // Create a local ClickHouse table using the exact DataLakeCatalog naming convention (`db`.`ns.table`)
+    // to exercise connected s3Tables(conn, opts) and catalogTable(conn, opts) both with and without explicit columns!
+    await ch.exec("CREATE DATABASE IF NOT EXISTS retail_s3tables");
+    await ch.exec(
+      "CREATE TABLE retail_s3tables.`retail.purchases` (product_id String, sales_amount Float64) ENGINE = Memory",
+    );
+    await ch.exec(
+      "INSERT INTO retail_s3tables.`retail.purchases` VALUES ('sku-1', 12.5), ('sku-1', 7.5), ('sku-2', 30.0)",
+    );
+
+    const typedS3Table = await s3Tables(ch, {
+      database: "retail_s3tables",
+      namespace: "retail",
+      table: "purchases",
+      columns: { product_id: t.String, sales_amount: t.Float64 },
+    });
+    const typedRows = await typedS3Table
+      .groupBy("product_id")
+      .agg((r) => ({ total: r.sales_amount.sum() }))
+      .sortBy("product_id")
+      .collect();
+    assert.deepEqual(
+      [...typedRows.rows()].map((r) => ({ ...r })),
+      [
+        { product_id: "sku-1", total: 20 },
+        { product_id: "sku-2", total: 30 },
+      ],
+    );
+
+    // Auto-discovered columns via DESCRIBE on connected catalogTable(conn, opts)
+    const discoveredCat = await catalogTable(ch, {
+      database: "retail_s3tables",
+      namespace: "retail",
+      table: "purchases",
+      enableTableNamespaces: false,
+    });
+    const discoveredInfo = discoveredCat.info();
+    assert.deepEqual(
+      discoveredInfo.fields.map((c) => c.name),
+      ["product_id", "sales_amount"],
+    );
+    const totalSales = await discoveredCat.agg((r) => ({ s: r.sales_amount!.sum() })).scalar();
+    assert.equal(totalSales, 50);
+
+    await ch.exec("DROP DATABASE IF EXISTS retail_s3tables");
+  } finally {
+    await ch.disconnect();
+  }
+});
+

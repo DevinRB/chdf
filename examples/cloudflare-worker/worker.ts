@@ -42,9 +42,9 @@ function getHandler(env: WorkerEnv): (request: Request) => Promise<Response> {
     ...(env.SEALED_MANIFEST_SIG && env.CHDF_SEAL_VERIFY_KEY
       ? { signature: env.SEALED_MANIFEST_SIG, verifyKey: env.CHDF_SEAL_VERIFY_KEY }
       : {}),
-    timeoutMs: 8_000,
-    headerTimeoutMs: 2_500,
-    idleTimeoutMs: 10_000,
+    timeout: "8s",
+    headerTimeout: "2500ms",
+    idleTimeout: "10s",
     maxBodyBytes: 65_536,
     exposeUpstreamErrors: false,
     logComment: (_request, endpoint) => ({

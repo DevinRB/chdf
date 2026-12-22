@@ -35,7 +35,7 @@ export const topTowns = catalog<Chdf>(snapshot)
 export function inspectOffline(fromDate: string, town?: string) {
   const bound = topTowns.bind({
     fromDate,
-    ...(town !== undefined ? { town } : {}),
+    town,
   });
   return {
     compiled: bound.sql(),
@@ -58,7 +58,7 @@ export async function runQuickstart(fromDate = "2024-01-01", town?: string) {
   try {
     const query = topTowns.bind({
       fromDate,
-      ...(town !== undefined ? { town } : {}),
+      town,
     });
     const table = await ch.attach(query).collect();
     return [...table.rows()];

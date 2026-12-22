@@ -30,9 +30,9 @@ export function createNextSealedRoute(config: GatewayConfig) {
     ...(config.verifyKey !== undefined ? { verifyKey: config.verifyKey, keyId: "gw-v1" } : {}),
     maxBodyBytes: 65_536,
     exposeUpstreamErrors: false,
-    timeoutMs: 10_000,
-    headerTimeoutMs: 3_000,
-    idleTimeoutMs: 15_000,
+    timeout: "10s",
+    headerTimeout: "3s",
+    idleTimeout: "15s",
     logComment: (_request, endpoint, serverParams) => ({
       app: "nextjs-sealed-gateway",
       alias: endpoint.alias,

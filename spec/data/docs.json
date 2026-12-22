@@ -1193,24 +1193,24 @@
       "example": "bindSealedParams(manifest.queries[0], { minPx: 100 })"
     },
     "createEndpointTransport": {
-      "summary": "Create a browser-safe HTTP transport for sealed `endpoints`, `handlers`, `views`, or `direct` targets (`@chdf/chdf/sealed`).",
-      "signature": "createEndpointTransport({ manifest, url, headers?, waitEndOfQuery?, timeout?, retry?, signature?, verifyKey?, keyId? })",
-      "example": "createEndpointTransport({ manifest, url: \"/api/chdf\" })"
+      "summary": "Create a browser-safe HTTP transport for sealed `endpoints`, `handlers`, `views`, or `direct` targets with unified `FixedDurationInput` timeouts (`@chdf/chdf/sealed`).",
+      "signature": "createEndpointTransport({ manifest, url, headers?, waitEndOfQuery?, timeout?, headerTimeout?, idleTimeout?, retry?, signature?, verifyKey?, keyId? })",
+      "example": "createEndpointTransport({ manifest, url: \"/api/chdf\", timeout: \"15s\" })"
     },
     "createSealedClient": {
-      "summary": "Create a compiler-free, Arrow-free browser client to execute sealed queries by alias or hash with client caching (`@chdf/chdf/sealed`).",
-      "signature": "createSealedClient(manifest, { url, headers?, cache?, waitEndOfQuery?, signature?, verifyKey?, keyId? })",
-      "example": "await createSealedClient(manifest, { url: \"/api/chdf\" }).run(\"topSales\", { since: \"2025-01-01\" })"
+      "summary": "Create a compiler-free, Arrow-free browser client to execute sealed queries by alias or hash (`.run()`, `.one()`, `.maybeOne()`, `.scalar()`, `.stream()`, `.options()`) with client caching (`@chdf/chdf/sealed`).",
+      "signature": "createSealedClient(manifest, { url, headers?, cache?, waitEndOfQuery?, timeout?, headerTimeout?, idleTimeout?, signature?, verifyKey?, keyId? })",
+      "example": "await createSealedClient(manifest, { url: \"/api/chdf\" }).one(\"topSales\", { since: \"2025-01-01\" })"
     },
     "createSealedHandler": {
-      "summary": "Create a zero-dependency Web-Fetch server gateway for `chdf seal --target endpoints` with `authorize()` tenant binding, `maxBodyBytes` DoS cap, safe `Cache-Control`, and sanitized errors (`@chdf/chdf/sealed`).",
-      "signature": "createSealedHandler(endpoints, { url, auth?, basePath?, authorize?, waitEndOfQuery?, arrow?, maxBodyBytes?, exposeUpstreamErrors?, signature?, verifyKey?, keyId? })",
-      "example": "export const POST = createSealedHandler(endpoints, { url, authorize: async (req) => ({ tenant: user.org }) })"
+      "summary": "Create a zero-dependency Web-Fetch server gateway for `chdf seal --target endpoints` (`sealed.endpoints`) with `authorize()` tenant binding, unified `FixedDurationInput` timeouts, `maxBodyBytes` DoS cap, safe `Cache-Control`, and sanitized errors (`@chdf/chdf/sealed`).",
+      "signature": "createSealedHandler(endpoints, { url, auth?, basePath?, authorize?, waitEndOfQuery?, arrow?, timeout?, headerTimeout?, idleTimeout?, maxBodyBytes?, exposeUpstreamErrors?, signature?, verifyKey?, keyId? })",
+      "example": "export const POST = createSealedHandler(endpoints, { url, timeout: \"15s\", authorize: async (req) => ({ tenant: user.org }) })"
     },
     "connectLocal": {
-      "summary": "Connect to an embedded in-process ClickHouse engine (`@chdf/chdf/chdb`, optional peer `chdb`) for zero-server local analytics.",
-      "signature": "connectLocal({ path?, databases?, budget?, cache?, roles? }?)",
-      "example": "const ch = await connectLocal()"
+      "summary": "Connect to an embedded in-process ClickHouse engine (`@chdf/chdf/chdb`, optional peer `chdb`) for zero-server local analytics with `.file()`, `.s3()`, `.sqlite()`, and `.exec()` helpers.",
+      "signature": "connectLocal({ path?, databases?, database?, settings?, budget?, cache?, roles? }?)",
+      "example": "const ch = await connectLocal(); const trades = await ch.file(\"./trades.parquet\")"
     },
     "createChdbTransport": {
       "summary": "Create a `Transport` backed by in-process ClickHouse (`chdb`) with optional persistent path, default database, and session settings (`@chdf/chdf/chdb`).",
@@ -1218,24 +1218,24 @@
       "example": "const transport = createChdbTransport({ path: \"./analytics.chdb\" })"
     },
     "file": {
-      "summary": "Open a local Parquet, CSV, TSV, JSON/NDJSON, Arrow, ORC, or Avro file as a typed Frame via ClickHouse `file()` (`@chdf/chdf/sources`).",
-      "signature": "file(conn, path, { format?, compression?, structure?, columns? }?)",
+      "summary": "Build an offline typed Frame (pure L10) or open a connected Frame over a local Parquet, CSV, TSV, JSON/NDJSON, Arrow, ORC, or Avro file via ClickHouse `file()` (`@chdf/chdf/sources`).",
+      "signature": "file(conn?, path, { format?, compression?, structure?, columns? }?)",
       "example": "const trades = await file(ch, \"./trades.parquet\")"
     },
     "sqlite": {
-      "summary": "Open a local SQLite table as a typed Frame via ClickHouse `sqlite()` (`@chdf/chdf/sources`).",
-      "signature": "sqlite(conn, path, table, { columns? }?)",
+      "summary": "Build an offline typed Frame (pure L10) or open a connected Frame over a local SQLite table via ClickHouse `sqlite()` (`@chdf/chdf/sources`).",
+      "signature": "sqlite(conn?, path, table, { columns? }?)",
       "example": "const users = await sqlite(ch, \"./app.db\", \"users\")"
     },
     "url": {
-      "summary": "Open an HTTP/HTTPS file URL as a typed Frame via ClickHouse `url()` (`@chdf/chdf/sources`).",
-      "signature": "url(conn, targetUrl, { format?, compression?, headers?, columns? }?)",
+      "summary": "Build an offline typed Frame (pure L10) or open a connected Frame over an HTTP/HTTPS file URL via ClickHouse `url()` (`@chdf/chdf/sources`).",
+      "signature": "url(conn?, targetUrl, { format?, compression?, headers?, columns? }?)",
       "example": "const df = await url(ch, \"https://example.com/data.parquet\")"
     },
     "s3": {
-      "summary": "Open an S3 object or glob as a typed Frame via ClickHouse `s3()` with named-collection and L8 secret-redaction support (`@chdf/chdf/sources`).",
-      "signature": "s3(conn, { url?, namedCollection?, format?, compression?, columns? })",
-      "example": "const df = await s3(ch, { namedCollection: \"analytics_s3\", format: \"Parquet\" })"
+      "summary": "Build an offline typed Frame (pure L10) or open a connected Frame over an S3 object or glob via ClickHouse `s3()` (options object or URL string shorthand) with named-collection and L8 secret-redaction support (`@chdf/chdf/sources`).",
+      "signature": "s3(conn?, urlOrOptions, options?)",
+      "example": "const df = await s3(ch, \"https://bucket.s3.amazonaws.com/data.parquet\", { auth: { kind: \"nosign\" } })"
     },
     "r2": {
       "summary": "Build an offline typed Frame (1-arg, pure L10) or open a connected Frame (2-arg async) over Cloudflare R2 objects via ClickHouse `s3()` (`@chdf/chdf/sources`).",
@@ -1243,28 +1243,28 @@
       "example": "r2({ accountId: \"acct123\", bucket: \"lake\", key: \"events/*.parquet\", auth: { kind: \"namedCollection\", name: \"r2_creds\" } })"
     },
     "s3Tables": {
-      "summary": "Build a pure offline typed Frame referencing an Amazon S3 Tables Iceberg table mounted via `DataLakeCatalog` (`@chdf/chdf/sources`).",
-      "signature": "s3Tables({ database, namespace, table, columns?, enableTableNamespaces? })",
+      "summary": "Build a pure offline typed Frame (1-arg, L10) or open a connected Frame (2-arg async) referencing an Amazon S3 Tables Iceberg table mounted via `DataLakeCatalog` (`@chdf/chdf/sources`).",
+      "signature": "s3Tables(conn?, { database, namespace, table, columns?, enableTableNamespaces? })",
       "example": "s3Tables({ database: \"retail_s3tables\", namespace: \"sales\", table: \"orders\" })"
     },
     "catalogTable": {
-      "summary": "Build a pure offline typed Frame for AWS Glue, Iceberg REST, or Cloudflare R2 Data Catalog tables mounted via `DataLakeCatalog` (`@chdf/chdf/sources`).",
-      "signature": "catalogTable({ database, namespace, table, columns?, enableTableNamespaces? })",
+      "summary": "Build a pure offline typed Frame (1-arg, L10) or open a connected Frame (2-arg async) for AWS Glue, Iceberg REST, or Cloudflare R2 Data Catalog tables mounted via `DataLakeCatalog` (`@chdf/chdf/sources`).",
+      "signature": "catalogTable(conn?, { database, namespace, table, columns?, enableTableNamespaces? })",
       "example": "catalogTable({ database: \"glue_cat\", namespace: \"analytics\", table: \"events\" })"
     },
     "postgres": {
-      "summary": "Open a federated PostgreSQL table as a typed Frame via ClickHouse `postgresql()` (`@chdf/chdf/sources`).",
-      "signature": "postgres(conn, { namedCollection?, host?, database?, table?, schema?, columns? })",
+      "summary": "Build an offline typed Frame (pure L10) or open a connected Frame over a federated PostgreSQL table via ClickHouse `postgresql()` (`@chdf/chdf/sources`).",
+      "signature": "postgres(conn?, { namedCollection?, host?, database?, table?, schema?, columns? })",
       "example": "const df = await postgres(ch, { namedCollection: \"pg_prod\", table: \"orders\" })"
     },
     "mysql": {
-      "summary": "Open a federated MySQL table as a typed Frame via ClickHouse `mysql()` (`@chdf/chdf/sources`).",
-      "signature": "mysql(conn, { namedCollection?, host?, database?, table?, columns? })",
+      "summary": "Build an offline typed Frame (pure L10) or open a connected Frame over a federated MySQL table via ClickHouse `mysql()` (`@chdf/chdf/sources`).",
+      "signature": "mysql(conn?, { namedCollection?, host?, database?, table?, columns? })",
       "example": "const df = await mysql(ch, { namedCollection: \"mysql_prod\", table: \"events\" })"
     },
     "iceberg": {
-      "summary": "Open an Apache Iceberg table as a typed Frame via ClickHouse `iceberg()` (`@chdf/chdf/sources`).",
-      "signature": "iceberg(conn, { url?, namedCollection?, columns? })",
+      "summary": "Build an offline typed Frame (pure L10) or open a connected Frame over an Apache Iceberg table via ClickHouse `iceberg()` (`@chdf/chdf/sources`).",
+      "signature": "iceberg(conn?, { url?, namedCollection?, columns? })",
       "example": "const df = await iceberg(ch, { namedCollection: \"lake_iceberg\" })"
     },
     "icebergS3": {
@@ -1273,8 +1273,8 @@
       "example": "icebergS3({ namedCollection: \"lake_iceberg\", timeTravel: { snapshotId: \"123456\" } })"
     },
     "deltaLake": {
-      "summary": "Open a Delta Lake table as a typed Frame via ClickHouse `deltaLake()` (`@chdf/chdf/sources`).",
-      "signature": "deltaLake(conn, { url?, namedCollection?, columns? })",
+      "summary": "Build an offline typed Frame (pure L10) or open a connected Frame over a Delta Lake table via ClickHouse `deltaLake()` (`@chdf/chdf/sources`).",
+      "signature": "deltaLake(conn?, { url?, namedCollection?, columns? })",
       "example": "const df = await deltaLake(ch, { namedCollection: \"lake_delta\" })"
     },
     "frameFromSource": {

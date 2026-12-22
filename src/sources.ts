@@ -163,15 +163,13 @@ export interface R2SourceOptions<Spec extends SchemaSpec | undefined = undefined
   readonly jurisdiction?: R2Jurisdiction;
 }
 
-export interface S3TablesOptions<Spec extends SchemaSpec | undefined = undefined> {
+export interface S3TablesOptions<Spec extends SchemaSpec | undefined = undefined> extends OpenSourceOptions<Spec> {
   /** Mounted ClickHouse `DataLakeCatalog` database name. */
   readonly database: string;
   /** S3 Tables / Iceberg namespace name. */
   readonly namespace: string;
   /** Table name within the namespace. */
   readonly table: string;
-  /** Optional explicit static schema spec (`t.*`) for compile-time column typing. */
-  readonly columns?: Spec;
   /**
    * When false or omitted (default), emits `` `database`.`namespace.table` `` as a single backtick-quoted table identifier.
    * Set true only when ClickHouse's `enable_table_namespaces = 1` setting is enabled to emit `` `database`.`namespace`.`table` ``.
@@ -495,8 +493,24 @@ export function urlExpr(url: string, options: UrlSourceOptions<SchemaSpec | unde
   });
 }
 
+function mergeS3UrlOption(
+  url: string,
+  options?: Omit<S3SourceOptions<SchemaSpec | undefined>, "url"> & { readonly url?: string },
+): S3SourceOptions<SchemaSpec | undefined> {
+  if (options !== undefined && "url" in options && options.url !== undefined) {
+    fail("E-TYPE", "s3(url, options) cannot also specify `options.url`.");
+  }
+  return { ...(options ?? {}), url };
+}
+
 /** Build an L8-safe ClickHouse `s3(...)` table function expression. */
-export function s3Expr(options: S3SourceOptions<SchemaSpec | undefined>): SourceDescriptor {
+export function s3Expr(options: S3SourceOptions<SchemaSpec | undefined>): SourceDescriptor;
+export function s3Expr(url: string, options?: Omit<S3SourceOptions<SchemaSpec | undefined>, "url">): SourceDescriptor;
+export function s3Expr(
+  urlOrOptions: string | S3SourceOptions<SchemaSpec | undefined>,
+  maybeOptions?: Omit<S3SourceOptions<SchemaSpec | undefined>, "url">,
+): SourceDescriptor {
+  const options = typeof urlOrOptions === "string" ? mergeS3UrlOption(urlOrOptions, maybeOptions) : urlOrOptions;
   const auth = resolveExternalAuth(options, "s3");
   const args: string[] = [];
   let format: string | undefined;
@@ -990,7 +1004,18 @@ export async function openSource(
 
 // ---- Ergonomic source builders & openers ------------------------------------
 
-/** Open a local file (Parquet, CSV, TSV, JSON/NDJSON, Arrow, ORC, Avro, Native) as a typed `Frame`. */
+/**
+ * Build an offline typed `Frame` (pure L10) or open a connected `Frame` (async)
+ * over a local file (Parquet, CSV, TSV, JSON/NDJSON, Arrow, ORC, Avro, Native).
+ */
+export function file<S extends Schema = DynamicSchema>(
+  path: string,
+  options?: FileSourceOptions<undefined>,
+): Frame<S>;
+export function file<Spec extends SchemaSpec>(
+  path: string,
+  options: FileSourceOptions<Spec> & { readonly columns: Spec },
+): Frame<SchemaOfSpec<Spec>>;
 export function file<S extends Schema = DynamicSchema>(
   conn: AnyConnection,
   path: string,
@@ -1002,14 +1027,31 @@ export function file<Spec extends SchemaSpec>(
   options: FileSourceOptions<Spec> & { readonly columns: Spec },
 ): Promise<Frame<SchemaOfSpec<Spec>>>;
 export function file(
-  conn: AnyConnection,
-  path: string,
-  options: FileSourceOptions<SchemaSpec | undefined> = {},
-): Promise<unknown> {
-  return openSource(conn, fileExpr(path, options), options as never);
+  connOrPath: AnyConnection | string,
+  pathOrOptions?: string | FileSourceOptions<SchemaSpec | undefined>,
+  maybeOptions?: FileSourceOptions<SchemaSpec | undefined>,
+): unknown {
+  if (isConnection(connOrPath)) {
+    const path = pathOrOptions as string;
+    const opts = maybeOptions ?? {};
+    return openSource(connOrPath, fileExpr(path, opts), opts as never);
+  }
+  const opts = (pathOrOptions as FileSourceOptions<SchemaSpec | undefined> | undefined) ?? {};
+  return frameFromSource(fileExpr(connOrPath, opts), opts as never);
 }
 
-/** Open an HTTP/HTTPS file URL as a typed `Frame`. */
+/**
+ * Build an offline typed `Frame` (pure L10) or open a connected `Frame` (async)
+ * over an HTTP/HTTPS file URL.
+ */
+export function url<S extends Schema = DynamicSchema>(
+  targetUrl: string,
+  options?: UrlSourceOptions<undefined>,
+): Frame<S>;
+export function url<Spec extends SchemaSpec>(
+  targetUrl: string,
+  options: UrlSourceOptions<Spec> & { readonly columns: Spec },
+): Frame<SchemaOfSpec<Spec>>;
 export function url<S extends Schema = DynamicSchema>(
   conn: AnyConnection,
   targetUrl: string,
@@ -1021,15 +1063,21 @@ export function url<Spec extends SchemaSpec>(
   options: UrlSourceOptions<Spec> & { readonly columns: Spec },
 ): Promise<Frame<SchemaOfSpec<Spec>>>;
 export function url(
-  conn: AnyConnection,
-  targetUrl: string,
-  options: UrlSourceOptions<SchemaSpec | undefined> = {},
-): Promise<unknown> {
-  return openSource(conn, urlExpr(targetUrl, options), options as never);
+  connOrUrl: AnyConnection | string,
+  urlOrOptions?: string | UrlSourceOptions<SchemaSpec | undefined>,
+  maybeOptions?: UrlSourceOptions<SchemaSpec | undefined>,
+): unknown {
+  if (isConnection(connOrUrl)) {
+    const targetUrl = urlOrOptions as string;
+    const opts = maybeOptions ?? {};
+    return openSource(connOrUrl, urlExpr(targetUrl, opts), opts as never);
+  }
+  const opts = (urlOrOptions as UrlSourceOptions<SchemaSpec | undefined> | undefined) ?? {};
+  return frameFromSource(urlExpr(connOrUrl, opts), opts as never);
 }
 
 /**
- * Build an offline typed `Frame` (1-arg, pure L10) or open a connected `Frame` (2-arg async)
+ * Build an offline typed `Frame` (1-arg or `(url, opts?)`, pure L10) or open a connected `Frame` (async)
  * over Amazon S3 or any S3-compatible object storage via ClickHouse `s3()`.
  */
 export function s3<S extends Schema = DynamicSchema>(
@@ -1045,6 +1093,22 @@ export function s3(
   options: S3SourceOptions<undefined> & { readonly includeVirtualColumns: true },
 ): Frame<SchemaOfSpec<S3VirtualColumnsSpec>>;
 export function s3<S extends Schema = DynamicSchema>(
+  url: string,
+  options?: Omit<S3SourceOptions<undefined>, "url"> & { readonly includeVirtualColumns?: false },
+): Frame<S>;
+export function s3<Spec extends SchemaSpec>(
+  url: string,
+  options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns?: false },
+): Frame<SchemaOfSpec<Spec>>;
+export function s3<Spec extends SchemaSpec>(
+  url: string,
+  options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns: true },
+): Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>;
+export function s3(
+  url: string,
+  options: Omit<S3SourceOptions<undefined>, "url"> & { readonly includeVirtualColumns: true },
+): Frame<SchemaOfSpec<S3VirtualColumnsSpec>>;
+export function s3<S extends Schema = DynamicSchema>(
   conn: AnyConnection,
   options: S3SourceOptions<undefined>,
 ): Promise<Frame<S>>;
@@ -1056,15 +1120,37 @@ export function s3<Spec extends SchemaSpec>(
   conn: AnyConnection,
   options: S3SourceOptions<Spec> & { readonly columns: Spec; readonly includeVirtualColumns: true },
 ): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
+export function s3<S extends Schema = DynamicSchema>(
+  conn: AnyConnection,
+  url: string,
+  options?: Omit<S3SourceOptions<undefined>, "url">,
+): Promise<Frame<S>>;
+export function s3<Spec extends SchemaSpec>(
+  conn: AnyConnection,
+  url: string,
+  options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns?: false },
+): Promise<Frame<SchemaOfSpec<Spec>>>;
+export function s3<Spec extends SchemaSpec>(
+  conn: AnyConnection,
+  url: string,
+  options: Omit<S3SourceOptions<Spec>, "url"> & { readonly columns: Spec; readonly includeVirtualColumns: true },
+): Promise<Frame<SchemaOfSpec<Spec & S3VirtualColumnsSpec>>>;
 export function s3(
-  connOrOptions: AnyConnection | S3SourceOptions<SchemaSpec | undefined>,
-  maybeOptions?: S3SourceOptions<SchemaSpec | undefined>,
+  connOrUrlOrOptions: AnyConnection | string | S3SourceOptions<SchemaSpec | undefined>,
+  urlOrOptions?: string | S3SourceOptions<SchemaSpec | undefined>,
+  maybeOptions?: Omit<S3SourceOptions<SchemaSpec | undefined>, "url">,
 ): unknown {
-  if (isConnection(connOrOptions)) {
-    const opts = maybeOptions!;
-    return openSource(connOrOptions, s3Expr(opts), opts as never);
+  if (isConnection(connOrUrlOrOptions)) {
+    const opts =
+      typeof urlOrOptions === "string"
+        ? mergeS3UrlOption(urlOrOptions, maybeOptions)
+        : (urlOrOptions as S3SourceOptions<SchemaSpec | undefined>);
+    return openSource(connOrUrlOrOptions, s3Expr(opts), opts as never);
   }
-  const opts = connOrOptions;
+  const opts =
+    typeof connOrUrlOrOptions === "string"
+      ? mergeS3UrlOption(connOrUrlOrOptions, urlOrOptions as Omit<S3SourceOptions<SchemaSpec | undefined>, "url"> | undefined)
+      : connOrUrlOrOptions;
   return frameFromSource(s3Expr(opts), opts as never);
 }
 
@@ -1108,20 +1194,7 @@ export function r2(
   return frameFromSource(r2Expr(opts), opts as never);
 }
 
-/**
- * Build a pure offline typed `Frame` referencing a Parquet table on Amazon S3 Tables
- * mounted via `ENGINE = DataLakeCatalog(...)` (`catalog_type = 's3tables'`).
- *
- * By default emits a two-part identifier `` `database`.`namespace.table` `` (preserving the dot
- * inside the backtick-quoted table identifier). Set `enableTableNamespaces: true` to emit three parts.
- */
-export function s3Tables<S extends Schema = DynamicSchema>(
-  options: S3TablesOptions<undefined>,
-): Frame<S>;
-export function s3Tables<Spec extends SchemaSpec>(
-  options: S3TablesOptions<Spec> & { readonly columns: Spec },
-): Frame<SchemaOfSpec<Spec>>;
-export function s3Tables(options: S3TablesOptions<SchemaSpec | undefined>): unknown {
+function buildS3TablesFrameOffline(options: S3TablesOptions<SchemaSpec | undefined>): unknown {
   const database = checkCleanText(options.database, "database");
   const namespace = checkCleanText(options.namespace, "namespace");
   const table = checkCleanText(options.table, "table");
@@ -1139,9 +1212,74 @@ export function s3Tables(options: S3TablesOptions<SchemaSpec | undefined>): unkn
   return tableRef(database, dottedTable, options.columns as Record<string, TypeSpecImpl> | undefined);
 }
 
+async function openS3TablesFrame(
+  conn: AnyConnection,
+  options: S3TablesOptions<SchemaSpec | undefined>,
+): Promise<unknown> {
+  const database = checkCleanText(options.database, "database");
+  const namespace = checkCleanText(options.namespace, "namespace");
+  const table = checkCleanText(options.table, "table");
+  if (options.columns) {
+    const offline = buildS3TablesFrameOffline(options);
+    return conn.attach(offline as unknown as Frame<DynamicSchema>);
+  }
+  const dottedTable = `${namespace}.${table}`;
+  const tableSql = options.enableTableNamespaces
+    ? `${quote(database)}.${quote(namespace)}.${quote(table)}`
+    : `${quote(database)}.${quote(dottedTable)}`;
+  const raw = rawFrom([`SELECT * FROM ${tableSql}`]);
+  const discovered = (await conn.query(raw as never).schema(options.signal ? { signal: options.signal } : undefined)).map((col) =>
+    Object.freeze({ name: col.name, rt: rtFromResultCol(col) }),
+  );
+  if (options.enableTableNamespaces) {
+    const node = Object.freeze({
+      kind: "rawQuery" as const,
+      parts: raw.node.kind === "raw" ? raw.node.parts : Object.freeze([`SELECT * FROM ${tableSql}`]),
+    });
+    return conn.attach(sourceFrame(node, discovered, new Map()) as unknown as Frame<DynamicSchema>);
+  }
+  // Validate identifiers identically to tableRef() before constructing the scan node.
+  tableRef(database, dottedTable);
+  const scanNode = Object.freeze({ kind: "scan" as const, database, table: dottedTable, final: false });
+  return conn.attach(sourceFrame(scanNode, discovered, new Map()) as unknown as Frame<DynamicSchema>);
+}
+
 /**
- * Generalized catalog table reference for AWS Glue, Iceberg REST (Polaris, Lakekeeper, Nessie),
- * and Cloudflare R2 Data Catalog (`ENGINE = DataLakeCatalog(...)`), reusing `s3Tables()` quoting rules.
+ * Build a pure offline typed `Frame` (1-arg, L10) or open a connected `Frame` (2-arg async)
+ * referencing a Parquet table on Amazon S3 Tables mounted via `ENGINE = DataLakeCatalog(...)`
+ * (`catalog_type = 's3tables'`).
+ *
+ * By default emits a two-part identifier `` `database`.`namespace.table` `` (preserving the dot
+ * inside the backtick-quoted table identifier). Set `enableTableNamespaces: true` to emit three parts.
+ */
+export function s3Tables<S extends Schema = DynamicSchema>(
+  options: S3TablesOptions<undefined>,
+): Frame<S>;
+export function s3Tables<Spec extends SchemaSpec>(
+  options: S3TablesOptions<Spec> & { readonly columns: Spec },
+): Frame<SchemaOfSpec<Spec>>;
+export function s3Tables<S extends Schema = DynamicSchema>(
+  conn: AnyConnection,
+  options: S3TablesOptions<undefined>,
+): Promise<Frame<S>>;
+export function s3Tables<Spec extends SchemaSpec>(
+  conn: AnyConnection,
+  options: S3TablesOptions<Spec> & { readonly columns: Spec },
+): Promise<Frame<SchemaOfSpec<Spec>>>;
+export function s3Tables(
+  connOrOptions: AnyConnection | S3TablesOptions<SchemaSpec | undefined>,
+  maybeOptions?: S3TablesOptions<SchemaSpec | undefined>,
+): unknown {
+  if (isConnection(connOrOptions)) {
+    return openS3TablesFrame(connOrOptions, maybeOptions!);
+  }
+  return buildS3TablesFrameOffline(connOrOptions);
+}
+
+/**
+ * Generalized catalog table reference (1-arg offline pure L10 or 2-arg connected async) for AWS Glue,
+ * Iceberg REST (Polaris, Lakekeeper, Nessie), and Cloudflare R2 Data Catalog (`ENGINE = DataLakeCatalog(...)`),
+ * reusing `s3Tables()` quoting rules.
  */
 export function catalogTable<S extends Schema = DynamicSchema>(
   options: CatalogTableOptions<undefined>,
@@ -1149,8 +1287,22 @@ export function catalogTable<S extends Schema = DynamicSchema>(
 export function catalogTable<Spec extends SchemaSpec>(
   options: CatalogTableOptions<Spec> & { readonly columns: Spec },
 ): Frame<SchemaOfSpec<Spec>>;
-export function catalogTable(options: CatalogTableOptions<SchemaSpec | undefined>): unknown {
-  return s3Tables(options as never);
+export function catalogTable<S extends Schema = DynamicSchema>(
+  conn: AnyConnection,
+  options: CatalogTableOptions<undefined>,
+): Promise<Frame<S>>;
+export function catalogTable<Spec extends SchemaSpec>(
+  conn: AnyConnection,
+  options: CatalogTableOptions<Spec> & { readonly columns: Spec },
+): Promise<Frame<SchemaOfSpec<Spec>>>;
+export function catalogTable(
+  connOrOptions: AnyConnection | CatalogTableOptions<SchemaSpec | undefined>,
+  maybeOptions?: CatalogTableOptions<SchemaSpec | undefined>,
+): unknown {
+  if (isConnection(connOrOptions)) {
+    return openS3TablesFrame(connOrOptions, maybeOptions!);
+  }
+  return buildS3TablesFrameOffline(connOrOptions);
 }
 
 /**
@@ -1183,7 +1335,20 @@ export function icebergS3(
   return frameFromSource(icebergS3Expr(opts), opts as never);
 }
 
-/** Open a local SQLite table as a typed `Frame`. */
+/**
+ * Build an offline typed `Frame` (pure L10) or open a connected `Frame` (async)
+ * over a local SQLite table via ClickHouse `sqlite()`.
+ */
+export function sqlite<S extends Schema = DynamicSchema>(
+  path: string,
+  table: string,
+  options?: SqliteSourceOptions<undefined>,
+): Frame<S>;
+export function sqlite<Spec extends SchemaSpec>(
+  path: string,
+  table: string,
+  options: SqliteSourceOptions<Spec> & { readonly columns: Spec },
+): Frame<SchemaOfSpec<Spec>>;
 export function sqlite<S extends Schema = DynamicSchema>(
   conn: AnyConnection,
   path: string,
@@ -1197,15 +1362,31 @@ export function sqlite<Spec extends SchemaSpec>(
   options: SqliteSourceOptions<Spec> & { readonly columns: Spec },
 ): Promise<Frame<SchemaOfSpec<Spec>>>;
 export function sqlite(
-  conn: AnyConnection,
-  path: string,
-  table: string,
-  options: SqliteSourceOptions<SchemaSpec | undefined> = {},
-): Promise<unknown> {
-  return openSource(conn, sqliteExpr(path, table), options as never);
+  connOrPath: AnyConnection | string,
+  pathOrTable: string,
+  tableOrOptions?: string | SqliteSourceOptions<SchemaSpec | undefined>,
+  maybeOptions?: SqliteSourceOptions<SchemaSpec | undefined>,
+): unknown {
+  if (isConnection(connOrPath)) {
+    const path = pathOrTable;
+    const table = tableOrOptions as string;
+    const opts = maybeOptions ?? {};
+    return openSource(connOrPath, sqliteExpr(path, table), opts as never);
+  }
+  const opts = (tableOrOptions as SqliteSourceOptions<SchemaSpec | undefined> | undefined) ?? {};
+  return frameFromSource(sqliteExpr(connOrPath, pathOrTable), opts as never);
 }
 
-/** Open a federated PostgreSQL table as a typed `Frame`. */
+/**
+ * Build an offline typed `Frame` (1-arg, pure L10) or open a connected `Frame` (2-arg async)
+ * over a federated PostgreSQL table via ClickHouse `postgresql()`.
+ */
+export function postgres<S extends Schema = DynamicSchema>(
+  options: PostgresSourceOptions<undefined>,
+): Frame<S>;
+export function postgres<Spec extends SchemaSpec>(
+  options: PostgresSourceOptions<Spec> & { readonly columns: Spec },
+): Frame<SchemaOfSpec<Spec>>;
 export function postgres<S extends Schema = DynamicSchema>(
   conn: AnyConnection,
   options: PostgresSourceOptions<undefined>,
@@ -1215,13 +1396,26 @@ export function postgres<Spec extends SchemaSpec>(
   options: PostgresSourceOptions<Spec> & { readonly columns: Spec },
 ): Promise<Frame<SchemaOfSpec<Spec>>>;
 export function postgres(
-  conn: AnyConnection,
-  options: PostgresSourceOptions<SchemaSpec | undefined>,
-): Promise<unknown> {
-  return openSource(conn, postgresExpr(options), options as never);
+  connOrOptions: AnyConnection | PostgresSourceOptions<SchemaSpec | undefined>,
+  maybeOptions?: PostgresSourceOptions<SchemaSpec | undefined>,
+): unknown {
+  if (isConnection(connOrOptions)) {
+    const opts = maybeOptions!;
+    return openSource(connOrOptions, postgresExpr(opts), opts as never);
+  }
+  return frameFromSource(postgresExpr(connOrOptions), connOrOptions as never);
 }
 
-/** Open a federated MySQL table as a typed `Frame`. */
+/**
+ * Build an offline typed `Frame` (1-arg, pure L10) or open a connected `Frame` (2-arg async)
+ * over a federated MySQL table via ClickHouse `mysql()`.
+ */
+export function mysql<S extends Schema = DynamicSchema>(
+  options: MysqlSourceOptions<undefined>,
+): Frame<S>;
+export function mysql<Spec extends SchemaSpec>(
+  options: MysqlSourceOptions<Spec> & { readonly columns: Spec },
+): Frame<SchemaOfSpec<Spec>>;
 export function mysql<S extends Schema = DynamicSchema>(
   conn: AnyConnection,
   options: MysqlSourceOptions<undefined>,
@@ -1231,13 +1425,26 @@ export function mysql<Spec extends SchemaSpec>(
   options: MysqlSourceOptions<Spec> & { readonly columns: Spec },
 ): Promise<Frame<SchemaOfSpec<Spec>>>;
 export function mysql(
-  conn: AnyConnection,
-  options: MysqlSourceOptions<SchemaSpec | undefined>,
-): Promise<unknown> {
-  return openSource(conn, mysqlExpr(options), options as never);
+  connOrOptions: AnyConnection | MysqlSourceOptions<SchemaSpec | undefined>,
+  maybeOptions?: MysqlSourceOptions<SchemaSpec | undefined>,
+): unknown {
+  if (isConnection(connOrOptions)) {
+    const opts = maybeOptions!;
+    return openSource(connOrOptions, mysqlExpr(opts), opts as never);
+  }
+  return frameFromSource(mysqlExpr(connOrOptions), connOrOptions as never);
 }
 
-/** Open an Apache Iceberg table as a typed `Frame`. */
+/**
+ * Build an offline typed `Frame` (1-arg, pure L10) or open a connected `Frame` (2-arg async)
+ * over an Apache Iceberg table via ClickHouse `iceberg()`.
+ */
+export function iceberg<S extends Schema = DynamicSchema>(
+  options: LakeSourceOptions<undefined>,
+): Frame<S>;
+export function iceberg<Spec extends SchemaSpec>(
+  options: LakeSourceOptions<Spec> & { readonly columns: Spec },
+): Frame<SchemaOfSpec<Spec>>;
 export function iceberg<S extends Schema = DynamicSchema>(
   conn: AnyConnection,
   options: LakeSourceOptions<undefined>,
@@ -1247,13 +1454,26 @@ export function iceberg<Spec extends SchemaSpec>(
   options: LakeSourceOptions<Spec> & { readonly columns: Spec },
 ): Promise<Frame<SchemaOfSpec<Spec>>>;
 export function iceberg(
-  conn: AnyConnection,
-  options: LakeSourceOptions<SchemaSpec | undefined>,
-): Promise<unknown> {
-  return openSource(conn, icebergExpr(options), options as never);
+  connOrOptions: AnyConnection | LakeSourceOptions<SchemaSpec | undefined>,
+  maybeOptions?: LakeSourceOptions<SchemaSpec | undefined>,
+): unknown {
+  if (isConnection(connOrOptions)) {
+    const opts = maybeOptions!;
+    return openSource(connOrOptions, icebergExpr(opts), opts as never);
+  }
+  return frameFromSource(icebergExpr(connOrOptions), connOrOptions as never);
 }
 
-/** Open a Delta Lake table as a typed `Frame`. */
+/**
+ * Build an offline typed `Frame` (1-arg, pure L10) or open a connected `Frame` (2-arg async)
+ * over a Delta Lake table via ClickHouse `deltaLake()`.
+ */
+export function deltaLake<S extends Schema = DynamicSchema>(
+  options: LakeSourceOptions<undefined>,
+): Frame<S>;
+export function deltaLake<Spec extends SchemaSpec>(
+  options: LakeSourceOptions<Spec> & { readonly columns: Spec },
+): Frame<SchemaOfSpec<Spec>>;
 export function deltaLake<S extends Schema = DynamicSchema>(
   conn: AnyConnection,
   options: LakeSourceOptions<undefined>,
@@ -1263,10 +1483,14 @@ export function deltaLake<Spec extends SchemaSpec>(
   options: LakeSourceOptions<Spec> & { readonly columns: Spec },
 ): Promise<Frame<SchemaOfSpec<Spec>>>;
 export function deltaLake(
-  conn: AnyConnection,
-  options: LakeSourceOptions<SchemaSpec | undefined>,
-): Promise<unknown> {
-  return openSource(conn, deltaLakeExpr(options), options as never);
+  connOrOptions: AnyConnection | LakeSourceOptions<SchemaSpec | undefined>,
+  maybeOptions?: LakeSourceOptions<SchemaSpec | undefined>,
+): unknown {
+  if (isConnection(connOrOptions)) {
+    const opts = maybeOptions!;
+    return openSource(connOrOptions, deltaLakeExpr(opts), opts as never);
+  }
+  return frameFromSource(deltaLakeExpr(connOrOptions), connOrOptions as never);
 }
 
 /**

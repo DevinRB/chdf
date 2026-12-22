@@ -374,7 +374,29 @@ function renderMvArtifacts(
   });
 }
 
-function renderServerArtifact(records: readonly CompiledSealRecord[], options: SingleSealOptions): string {
+function buildEndpointSpecs(records: readonly CompiledSealRecord[], options: SingleSealOptions): readonly EndpointSpec[] {
+  const artifactFormat = options.format === "arrow" ? "ArrowStream" : "RowBinaryWithNamesAndTypes";
+  return Object.freeze(
+    records.map((r) =>
+      Object.freeze({
+        hash: r.hash,
+        alias: r.alias,
+        route: `/q/${r.hash}`,
+        format: artifactFormat,
+        sql: r.sql,
+        parameters: r.parameters,
+        settings: r.settings,
+        ...(r.cacheTtlSeconds !== undefined ? { cacheTtlSeconds: r.cacheTtlSeconds } : {}),
+      }) as EndpointSpec,
+    ),
+  );
+}
+
+function renderServerArtifact(
+  records: readonly CompiledSealRecord[],
+  options: SingleSealOptions,
+  endpoints?: readonly EndpointSpec[],
+): string {
   const target = options.target;
   const artifactFormat = options.format === "arrow" ? "ArrowStream" : "RowBinaryWithNamesAndTypes";
   if (target === "handlers") {
@@ -429,20 +451,7 @@ function renderServerArtifact(records: readonly CompiledSealRecord[], options: S
   }
 
   if (target === "endpoints") {
-    return `${JSON.stringify(
-      records.map((r) => ({
-        hash: r.hash,
-        alias: r.alias,
-        route: `/q/${r.hash}`,
-        format: artifactFormat,
-        sql: r.sql,
-        parameters: r.parameters,
-        settings: r.settings,
-        ...(r.cacheTtlSeconds !== undefined ? { cacheTtlSeconds: r.cacheTtlSeconds } : {}),
-      })),
-      null,
-      2,
-    )}\n`;
+    return `${JSON.stringify(endpoints ?? buildEndpointSpecs(records, options), null, 2)}\n`;
   }
 
   return [
@@ -580,7 +589,8 @@ function sealSingleTarget(queries: Readonly<Record<string, SealableQuery>>, opti
       : undefined;
 
   const artifacts = options.target === "mv" ? renderMvArtifacts(orderedRecords, options) : undefined;
-  const serverArtifact = artifacts ? artifacts["mv.sql"]! : renderServerArtifact(orderedRecords, options);
+  const endpoints = options.target === "endpoints" ? buildEndpointSpecs(orderedRecords, options) : undefined;
+  const serverArtifact = artifacts ? artifacts["mv.sql"]! : renderServerArtifact(orderedRecords, options, endpoints);
   let governance: Readonly<Record<string, SealedGovernance>> | undefined;
   if (stripGov) {
     const map: Record<string, SealedGovernance> = Object.create(null) as Record<string, SealedGovernance>;
@@ -592,6 +602,7 @@ function sealSingleTarget(queries: Readonly<Record<string, SealableQuery>>, opti
     serverArtifact,
     warnings: Object.freeze(warnings),
     ...(artifacts !== undefined ? { artifacts } : {}),
+    ...(endpoints !== undefined ? { endpoints } : {}),
     ...(governance !== undefined ? { governance } : {}),
     ...(signature !== undefined ? { signature } : {}),
   });
@@ -677,12 +688,14 @@ export const seal: (queries: Readonly<Record<string, SealableQuery>>, options: S
     // Preserve primary non-`mv` query manifest at top level so `mv` never clobbers parameterized query routes/views.
     const primaryTarget = targets.find((t) => t !== "mv") ?? targets[0]!;
     const primary = outputsMap[primaryTarget]!;
+    const endpoints = outputsMap.endpoints?.endpoints;
 
     return Object.freeze({
       manifest: primary.manifest,
       serverArtifact: primary.serverArtifact,
       warnings: Object.freeze(allWarnings),
       artifacts: Object.freeze(mergedArtifacts),
+      ...(endpoints !== undefined ? { endpoints } : {}),
       ...(primary.governance !== undefined ? { governance: primary.governance } : {}),
       ...(primary.signature !== undefined ? { signature: primary.signature } : {}),
       outputs: Object.freeze(outputsMap),
